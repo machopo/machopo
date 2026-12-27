@@ -139,7 +139,6 @@ impl PictureDecoderFactory for VaapiVideoDecoders {
             max_pixels: MAX_VIDEO_PIXELS,
         };
         let decoder = VaapiVideoDecoder::new(
-            &config.extra_data,
             &driver.display,
             limits,
             // Of another size than the file says, the stream may say later.
@@ -323,7 +322,8 @@ impl UnfinishedPicture for Unfinished {
         let colors = frame.color_space();
         let info = DecodedPictureInfo {
             size: Size::new(visible.width, visible.height),
-            pixel_aspect: frame.pixel_aspect(),
+            // VP9 says nothing of that.
+            pixel_aspect: None,
             matrix: colors.matrix,
             is_full_range: colors.full_range,
         };

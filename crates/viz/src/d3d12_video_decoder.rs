@@ -7,14 +7,13 @@ use std::time::Duration;
 
 use gfx::{Rect, Size};
 use media_ffmpeg::{D3d12VideoDecoder, UnfinishedVideoFrame, VideoLimits};
-use protocol::video_decoder::{DecodedPictureInfo, VideoDecoderConfig, is_for_gpu};
+use protocol::video_decoder::{DecodedPictureInfo, is_for_gpu};
 use protocol::viz::{MAX_TEXTURE_SIZE, MAX_VIDEO_PIXELS};
 use viz_platform::windows::{d3d12_device, nv12_texture};
 
 use crate::decoded_pictures::{DecodedPlanes, DecodingDevice};
 use crate::video_decoders::{
-    CantDecode, Decoded, PictureDecoder, UnfinishedPicture, ffmpeg_codec, time_of, timestamp_of,
-    why_not_sent,
+    CantDecode, Decoded, PictureDecoder, UnfinishedPicture, time_of, timestamp_of, why_not_sent,
 };
 
 /// Makes the decoders that the GPU's driver has.
@@ -31,7 +30,6 @@ impl D3d12VideoDecoders {
     pub(crate) fn create(
         &self,
         device: DecodingDevice,
-        config: &VideoDecoderConfig,
     ) -> Result<Box<dyn PictureDecoder>, CantDecode> {
         let limits = VideoLimits {
             max_side: MAX_TEXTURE_SIZE,
@@ -40,8 +38,6 @@ impl D3d12VideoDecoders {
         let raw_device = d3d12_device(device.device())?;
         let making = self.making.lock().unwrap_or_else(PoisonError::into_inner);
         let decoder = D3d12VideoDecoder::new(
-            ffmpeg_codec(config.codec),
-            &config.extra_data,
             &raw_device,
             limits,
             // Of another size than the file says, the stream may say later.
@@ -91,7 +87,8 @@ impl UnfinishedPicture for Unfinished {
         let colors = frame.color_space();
         let info = DecodedPictureInfo {
             size: Size::new(visible.width, visible.height),
-            pixel_aspect: frame.pixel_aspect(),
+            // VP9 says nothing of that.
+            pixel_aspect: None,
             matrix: colors.matrix,
             is_full_range: colors.full_range,
         };
@@ -120,9 +117,6 @@ impl UnfinishedPicture for Unfinished {
 mod tests {
     use std::sync::{Arc, Barrier};
 
-    use protocol::BoundedBigBuffer;
-    use protocol::video_decoder::{DecodedBy, VideoCodec};
-
     use super::*;
     use crate::video_decoders::MOST_DECODERS;
     use crate::wgpu_renderer::drawing_tests::gpu;
@@ -141,16 +135,10 @@ mod tests {
         let all_there = Barrier::new(MOST_DECODERS);
         let made: Vec<bool> = std::thread::scope(|scope| {
             let make = |_| {
-                let config = VideoDecoderConfig {
-                    by: DecodedBy::Hardware,
-                    codec: VideoCodec::Vp9,
-                    extra_data: BoundedBigBuffer::default(),
-                    size,
-                };
                 let (device, decoders, all_there) = (device.clone(), &decoders, &all_there);
                 scope.spawn(move || {
                     all_there.wait();
-                    decoders.create(device, &config).is_ok()
+                    decoders.create(device).is_ok()
                 })
             };
             let threads: Vec<_> = (0..MOST_DECODERS).map(make).collect();

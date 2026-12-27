@@ -1,39 +1,15 @@
-//! H.264 and VP9.
+//! VP9.
 
 use std::ffi::c_int;
 use std::marker::PhantomData;
 
 use base::numerics::saturated_cast;
 
-use crate::context::{self, Context};
+use crate::context::Context;
 use crate::error::Error;
 use crate::ffi;
 use crate::frame::{RawFrame, Rows};
 use crate::memory;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum VideoCodec {
-    /// Extradata: MP4's `avcC`, with packets as MP4 has them; or none, with
-    /// packets of start codes (Annex B).
-    H264,
-    /// No extradata.
-    Vp9,
-}
-
-impl VideoCodec {
-    pub(crate) fn id(self) -> ffi::AVCodecID::Type {
-        match self {
-            Self::H264 => ffi::AVCodecID::AV_CODEC_ID_H264,
-            Self::Vp9 => ffi::AVCodecID::AV_CODEC_ID_VP9,
-        }
-    }
-
-    /// Whether this FFmpeg decodes it: without, a [`VideoDecoder`] of it is
-    /// [`Error::Unsupported`].
-    pub fn has_decoder(self) -> bool {
-        context::has_decoder(self.id())
-    }
-}
 
 /// How large a picture may be: a stream says its size, and memory for several
 /// pictures of it is allocated before any is decoded.
@@ -48,6 +24,7 @@ pub struct VideoLimits {
 
 impl VideoLimits {
     /// Whether the pictures are larger that `context`'s stream says it has.
+    #[cfg(any(windows, target_os = "linux"))]
     pub(crate) fn are_passed_by(&self, context: &Context) -> bool {
         let (width, height) = context.picture_size();
         let (width, height) = (width.unsigned_abs(), height.unsigned_abs());
@@ -59,6 +36,7 @@ impl VideoLimits {
 /// More threads than this gain nothing, and each holds a picture more.
 pub(crate) const MAX_THREADS: u32 = 16;
 
+/// VP9's, decoded by the CPU.
 pub struct VideoDecoder {
     context: Context,
     limits: VideoLimits,
@@ -67,14 +45,9 @@ pub struct VideoDecoder {
 impl VideoDecoder {
     /// `threads` is how many decode at once, from 1 to 16 (out of it, the
     /// nearest): each more than one may put the pictures off by a packet.
-    pub fn new(
-        codec: VideoCodec,
-        extradata: &[u8],
-        limits: VideoLimits,
-        threads: u32,
-    ) -> Result<Self, Error> {
+    pub fn new(limits: VideoLimits, threads: u32) -> Result<Self, Error> {
         memory::give_large_blocks_back();
-        let context = Context::new(codec.id(), extradata, |context| {
+        let context = Context::new(ffi::AVCodecID::AV_CODEC_ID_VP9, &[], |context| {
             context.thread_count = threads.clamp(1, MAX_THREADS).cast_signed();
             context.max_pixels = limits.max_pixels.into();
         })?;
@@ -84,31 +57,16 @@ impl VideoDecoder {
     /// Gives the decoder a packet: one picture, as the container has it.
     /// `timestamp` comes back with the picture, in whatever unit it is.
     pub fn send(&mut self, packet: &[u8], timestamp: i64) -> Result<(), Error> {
-        self.context
-            .send(packet, timestamp)
-            .map_err(|error| self.refused(error))
+        self.context.send(packet, timestamp)
     }
 
     /// The next picture in the order they are shown, `None` when it takes
     /// another packet to give one. After a `send`, until it gives `None`.
     pub fn receive(&mut self) -> Result<Option<VideoFrame>, Error> {
-        let frame = self
-            .context
-            .receive()
-            .map_err(|error| self.refused(error))?;
+        let frame = self.context.receive()?;
         frame
             .map(|frame| VideoFrame::new(frame, self.limits.max_side))
             .transpose()
-    }
-
-    /// `error`, or that the pictures are over the limits: H.264's decoder
-    /// only says such data is broken.
-    fn refused(&self, error: Error) -> Error {
-        if error == Error::InvalidData && self.limits.are_passed_by(&self.context) {
-            Error::Unsupported
-        } else {
-            error
-        }
     }
 
     /// Says there are no more packets: `receive` gives the pictures the
@@ -147,12 +105,7 @@ impl VideoFrame {
         if width > max_side || height > max_side {
             return Err(Error::Unsupported);
         }
-        // The second is what H.264 calls the first when its colors are the
-        // full range's.
-        if !matches!(
-            fields.format,
-            ffi::AVPixelFormat::AV_PIX_FMT_YUV420P | ffi::AVPixelFormat::AV_PIX_FMT_YUVJ420P
-        ) {
+        if fields.format != ffi::AVPixelFormat::AV_PIX_FMT_YUV420P {
             return Err(Error::Unsupported);
         }
         let plane = |at: usize| {
@@ -171,18 +124,13 @@ impl VideoFrame {
         })
     }
 
-    /// In pixels, without what the stream says to crop.
+    /// In pixels.
     pub fn width(&self) -> u32 {
         self.width
     }
 
     pub fn height(&self) -> u32 {
         self.height
-    }
-
-    /// How wide a pixel is, and how high, if the stream says so.
-    pub fn pixel_aspect(&self) -> Option<(u32, u32)> {
-        pixel_aspect_of(self.frame.fields())
     }
 
     /// Its packet's.
@@ -211,12 +159,6 @@ impl VideoFrame {
     pub fn color_space(&self) -> ColorSpace {
         ColorSpace::of(self.frame.fields())
     }
-}
-
-/// How wide a pixel is of a picture, and how high, if its stream says so.
-pub(crate) fn pixel_aspect_of(fields: &ffi::AVFrame) -> Option<(u32, u32)> {
-    let ratio = fields.sample_aspect_ratio;
-    positive(ratio.num).zip(positive(ratio.den))
 }
 
 /// A plane of a picture: a byte for each pixel, or for each two by two of
@@ -369,19 +311,6 @@ mod tests {
         assert_eq!(error(|frame| frame.height = 9), Some(Error::Unsupported));
         let format = error(|frame| frame.format = ffi::AVPixelFormat::AV_PIX_FMT_YUV420P + 1);
         assert_eq!(format, Some(Error::Unsupported));
-    }
-
-    #[test]
-    fn a_pixel_is_as_wide_and_high_as_is_said() {
-        let aspect = |num, den| {
-            let frame = small(|frame| frame.sample_aspect_ratio = ffi::AVRational { num, den });
-            frame.unwrap().pixel_aspect()
-        };
-        assert_eq!(aspect(16, 15), Some((16, 15)));
-        assert_eq!(aspect(1, i32::MAX), Some((1, i32::MAX as u32)));
-        for (num, den) in [(0, 1), (1, 0), (-1, 1), (1, i32::MIN), (-4, -3)] {
-            assert_eq!(aspect(num, den), None, "{num}:{den}");
-        }
     }
 
     #[test]

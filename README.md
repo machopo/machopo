@@ -68,8 +68,8 @@ x86-64; elsewhere, build it with `ci.py v8`, below),
 [vello](https://github.com/wusyong/vello) and
 [wasmtime](https://github.com/wusyong/wasmtime), as git dependencies at
 the commits `Cargo.toml` pins (rusty_v8's is one its CI makes without
-V8's sources). FFmpeg's decoders come prebuilt too, for the same three
-platforms, from [our fork's](https://github.com/machopo/grempreg) releases,
+V8's sources). FFmpeg's decoders of VP9 and Opus come prebuilt too, for the same
+three platforms, from [our fork's](https://github.com/machopo/grempreg) releases,
 through the system's `curl` (`crates/prebuilt/README.md`), and so does
 [ANGLE](https://github.com/machopo/mangle). The tests and benchmarks also read WPT, Speedometer and
 Blink's perf tests, which `ci.py third-party` checks out in

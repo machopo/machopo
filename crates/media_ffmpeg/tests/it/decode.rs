@@ -1,8 +1,8 @@
 //! What each decoder gives is what `ffmpeg` gives.
 
-use media_ffmpeg::{AudioCodec, AudioDecoder, VideoCodec, VideoDecoder, VideoPlane};
+use media_ffmpeg::{AudioCodec, AudioDecoder, ColorSpace, VideoDecoder};
 
-use crate::clip::{Clip, LIMITS, bytes, clip, pictures, sounds};
+use crate::clip::{Clip, LIMITS, bytes, clip, decoded, pictures, sounds};
 
 /// Its line of `expected.txt`: how many, and the pictures' hash.
 pub(crate) fn expected(name: &str) -> (usize, Option<u64>) {
@@ -25,11 +25,11 @@ pub(crate) fn hash(bytes: impl Iterator<Item = u8>) -> u64 {
     })
 }
 
-/// H.264 and VP9 say every decoder's pictures are the same to the byte.
-fn check_pictures(name: &str, codec: VideoCodec, clip: &Clip, size: (u32, u32)) {
+/// VP9 says every decoder's pictures are the same to the byte.
+fn check_pictures(name: &str, clip: &Clip, size: (u32, u32)) {
     let (count, wanted) = expected(name);
     for threads in [1, 4] {
-        let mut decoder = VideoDecoder::new(codec, &clip.extradata, LIMITS, threads).unwrap();
+        let mut decoder = VideoDecoder::new(LIMITS, threads).unwrap();
         let frames = pictures(&mut decoder, clip).unwrap();
         assert_eq!(frames.len(), count, "{name}, {threads} threads");
         assert!(
@@ -41,94 +41,22 @@ fn check_pictures(name: &str, codec: VideoCodec, clip: &Clip, size: (u32, u32)) 
         let found = hash(frames.iter().flat_map(bytes));
         assert_eq!(Some(found), wanted, "{name}, {threads} threads");
         // Each packet's timestamp came back with its picture.
-        let mut times: Vec<_> = frames.iter().map(|frame| frame.timestamp()).collect();
-        times.sort_unstable();
-        assert!(
-            times
-                .iter()
-                .copied()
-                .eq((0..count as i64).map(|at| at * 10)),
-            "{name}: {times:?}"
-        );
+        let times = frames.iter().map(|frame| frame.timestamp());
+        assert!(times.eq((0..count as i64).map(|at| at * 10)), "{name}");
     }
 }
 
 #[test]
-fn h264_is_as_ffmpeg_decodes_it() {
-    check_pictures("h264", VideoCodec::H264, &clip!("h264"), (178, 146));
-}
-
-#[test]
 fn vp9_is_as_ffmpeg_decodes_it() {
-    check_pictures("vp9", VideoCodec::Vp9, &clip!("vp9"), (177, 145));
+    check_pictures("vp9", &clip!("vp9"), (177, 145));
 }
 
 /// Several of its frames are only there for others, or are shown long after they were
 /// decoded.
 #[test]
 fn vp9_that_hides_frames_is_as_ffmpeg_decodes_it() {
-    let clip = clip!("vp9_hidden");
-    check_pictures("vp9_hidden", VideoCodec::Vp9, &clip, (640, 360));
-    let clip = clip!("vp9_full_range");
-    check_pictures("vp9_full_range", VideoCodec::Vp9, &clip, (501, 363));
-}
-
-#[test]
-fn h264_is_decoded_interlaced() {
-    check_pictures(
-        "h264_interlaced",
-        VideoCodec::H264,
-        &clip!("h264_interlaced"),
-        (96, 64),
-    );
-}
-
-/// Cropped where the stream says, two pixels in from the left.
-#[test]
-fn h264_is_cropped_to_the_pixel() {
-    check_pictures(
-        "h264_cropped",
-        VideoCodec::H264,
-        &clip!("h264_cropped"),
-        (92, 58),
-    );
-}
-
-#[test]
-fn h264_may_be_cropped_to_less_than_a_block() {
-    let clip = clip!("h264_narrow");
-    check_pictures("h264_narrow", VideoCodec::H264, &clip, (6, 130));
-}
-
-/// What a GPU's decoder is held against is itself right.
-#[test]
-fn h264_in_slices_with_pictures_from_others_is_as_ffmpeg_decodes_it() {
-    let clip = clip!("h264_large");
-    check_pictures("h264_large", VideoCodec::H264, &clip, (636, 362));
-}
-
-#[test]
-fn h264_whose_black_is_0_is_as_ffmpeg_decodes_it() {
-    let clip = clip!("h264_full_range");
-    check_pictures("h264_full_range", VideoCodec::H264, &clip, (502, 374));
-}
-
-/// Of one gray each: whoever sees any of a picture knows which it is.
-#[test]
-fn h264_grays_are_as_they_were_made() {
-    let clip = clip!("h264_grays");
-    check_pictures("h264_grays", VideoCodec::H264, &clip, (640, 360));
-    let mut decoder = VideoDecoder::new(VideoCodec::H264, &clip.extradata, LIMITS, 1).unwrap();
-    for (packet, gray) in clip.packets.iter().zip((30..).step_by(8)) {
-        decoder.send(packet, 0).unwrap();
-        let frame = decoder.receive().unwrap().expect("one for each packet");
-        let is = |plane: VideoPlane<'_>, sample| plane.rows().flatten().all(|at| *at == sample);
-        assert!(is(frame.y(), gray), "{gray}");
-        assert!(is(frame.u(), 128) && is(frame.v(), 128), "{gray}");
-        let colors = frame.color_space();
-        assert_eq!((colors.matrix, colors.full_range), (1, false));
-        assert_eq!(frame.pixel_aspect(), Some((1, 1)));
-    }
+    check_pictures("vp9_hidden", &clip!("vp9_hidden"), (640, 360));
+    check_pictures("vp9_full_range", &clip!("vp9_full_range"), (501, 363));
 }
 
 /// A sound's samples, a channel's after the other's for each moment, are
@@ -175,6 +103,7 @@ macro_rules! check_sound {
     };
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn aac_is_as_ffmpeg_decodes_it() {
     check_sound!("aac", AudioCodec::Aac, 1024);
@@ -183,6 +112,7 @@ fn aac_is_as_ffmpeg_decodes_it() {
 /// Twice the samples of a packet of plain AAC's, at twice the rate the first
 /// numbers of its header say; and the second version makes two channels of
 /// its one.
+#[cfg(target_os = "linux")]
 #[test]
 fn he_aac_is_as_ffmpeg_decodes_it() {
     check_sound!("he_aac", AudioCodec::Aac, 2048);
@@ -194,29 +124,49 @@ fn opus_is_as_ffmpeg_decodes_it() {
     check_sound!("opus", AudioCodec::Opus, 960);
 }
 
-/// H.264 has a pixel format of its own for the full range, as well as a flag.
+/// By which any system's decoder can be held to it, as the program has none of H.264.
+#[test]
+fn what_h264_decodes_to_is_here_too() {
+    for (name, clip) in [
+        ("h264", decoded!("h264")),
+        ("h264_colors", decoded!("h264_colors")),
+        ("h264_cropped", decoded!("h264_cropped")),
+        ("h264_full_range", decoded!("h264_full_range")),
+        ("h264_grays", decoded!("h264_grays")),
+        ("h264_interlaced", decoded!("h264_interlaced")),
+        ("h264_large", decoded!("h264_large")),
+        ("h264_narrow", decoded!("h264_narrow")),
+    ] {
+        let (count, wanted) = expected(name);
+        let mut decoder = VideoDecoder::new(LIMITS, 1).unwrap();
+        let frames = pictures(&mut decoder, &clip).unwrap();
+        assert_eq!(frames.len(), count, "{name}");
+        let found = hash(frames.iter().flat_map(bytes));
+        assert_eq!(Some(found), wanted, "{name}");
+        let mut places = clip.extradata;
+        places.sort_unstable();
+        assert!(places.into_iter().map(usize::from).eq(0..count), "{name}");
+    }
+}
+
 #[test]
 fn colors_are_what_the_stream_says() {
-    let first = |codec, clip: Clip| {
-        let mut decoder = VideoDecoder::new(codec, &clip.extradata, LIMITS, 1).unwrap();
+    let first = |clip: Clip| {
+        let mut decoder = VideoDecoder::new(LIMITS, 1).unwrap();
         pictures(&mut decoder, &clip).unwrap()[0].color_space()
     };
-    let named = |space: media_ffmpeg::ColorSpace| {
-        (
-            space.primaries,
-            space.transfer,
-            space.matrix,
-            space.full_range,
-        )
+    let nothing_said = ColorSpace {
+        primaries: 2,
+        transfer: 2,
+        matrix: 2,
+        full_range: false,
     };
-    assert_eq!(
-        named(first(VideoCodec::H264, clip!("h264"))),
-        (2, 2, 2, false),
-        "nothing said"
-    );
-    // BT.2020's primaries, sRGB's transfer, BT.709's matrix.
-    assert_eq!(
-        named(first(VideoCodec::H264, clip!("h264_colors"))),
-        (9, 13, 1, true)
-    );
+    assert_eq!(first(clip!("vp9")), nothing_said);
+    // BT.601's matrix.
+    let said = ColorSpace {
+        matrix: 6,
+        full_range: true,
+        ..nothing_said
+    };
+    assert_eq!(first(clip!("vp9_full_range")), said);
 }

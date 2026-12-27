@@ -11,9 +11,9 @@ use super::library::{self, ContextStart, Functions, Library, library};
 use crate::error::Error;
 use crate::ffi::{self, VADisplay, VASurfaceID};
 use crate::hardware::ON_THE_GPU;
-use crate::libva::VaDisplay;
+use crate::libva::{VaDisplay, VideoCodec};
 use crate::vaapi::{Nv12Memory, memory_of};
-use crate::video::{VideoCodec, positive};
+use crate::video::positive;
 
 /// Decodes pictures of one size, each into one of a few surfaces, which stay the same for
 /// as long as this is there.

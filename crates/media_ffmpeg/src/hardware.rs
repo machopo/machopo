@@ -1,7 +1,7 @@
-//! Video that the GPU decodes: FFmpeg reads the stream, as it does for
+//! VP9 that the GPU decodes: FFmpeg reads the stream, as it does for
 //! [`VideoDecoder`](crate::VideoDecoder), and has the driver decode each picture
-//! (Chromium's `AcceleratedVideoDecoder`, with FFmpeg for what its `H264Decoder` and
-//! `VP9Decoder` do). What is here is the same whatever the driver is asked through;
+//! (Chromium's `AcceleratedVideoDecoder`, with FFmpeg for what its `VP9Decoder`
+//! does). What is here is the same whatever the driver is asked through;
 //! the rest is in `d3d12.rs`, on Windows, and `vaapi.rs`, on Linux.
 
 use std::ffi::{c_int, c_void};
@@ -11,7 +11,7 @@ use crate::context::Context;
 use crate::error::Error;
 use crate::ffi;
 use crate::frame::RawFrame;
-use crate::video::{VideoCodec, VideoLimits, positive};
+use crate::video::{VideoLimits, positive};
 
 /// What a picture is to FFmpeg that the driver decodes.
 #[cfg(windows)]
@@ -40,13 +40,11 @@ impl HardwareDecoder {
     /// decoded, blocks that are cropped among it: the memory of each picture is as
     /// large.
     pub fn new(
-        codec: VideoCodec,
-        extradata: &[u8],
         device: DeviceContext,
         limits: VideoLimits,
         is_for_gpu: IsForGpu,
     ) -> Result<Self, Error> {
-        let context = Context::new(codec.id(), extradata, |context| {
+        let context = Context::new(ffi::AVCodecID::AV_CODEC_ID_VP9, &[], |context| {
             context.hw_device_ctx = device.into_raw();
             context.get_format = Some(get_format);
             context.opaque = is_for_gpu as *mut c_void;
@@ -67,7 +65,7 @@ impl HardwareDecoder {
     /// Gives the decoder a packet: one picture, as the container has it.
     /// `timestamp` comes back with the picture, in whatever unit it is.
     ///
-    /// With VP9 it fails with [`Error::SizeChanged`] once the pictures are of
+    /// It fails with [`Error::SizeChanged`] once the pictures are of
     /// another size, before the driver has heard of it, and takes no more after
     /// that. Another decoder that is sent the same packet goes on, if that is
     /// made from no picture before it.
@@ -173,18 +171,17 @@ impl Drop for DeviceContext {
 /// Has the driver decode, or no one: FFmpeg would do it by itself if it were
 /// let.
 ///
-/// It asks again when the size changes. A picture of VP9 may then be made from
+/// It asks again when the size changes. A picture may then be made from
 /// ones of the size before: FFmpeg makes another decoder of the driver's, which
 /// doesn't know those. Through Direct3D 12 it has that make the picture from the
 /// texture that it is writing to, without a word (`ff_d3d12va_get_surface_index`);
 /// through VA-API it gives the driver what another decoder made, of which nothing
-/// says what comes. So the driver is given no VP9 of a second size. H.264 changes its
-/// size only where nothing before is needed.
+/// says what comes. So the driver is given nothing of a second size.
 unsafe extern "C" fn get_format(
     context: *mut ffi::AVCodecContext,
     offered: *const ffi::AVPixelFormat::Type,
 ) -> ffi::AVPixelFormat::Type {
-    use ffi::AVPixelFormat::{AV_PIX_FMT_NONE, AV_PIX_FMT_YUV420P, AV_PIX_FMT_YUVJ420P};
+    use ffi::AVPixelFormat::{AV_PIX_FMT_NONE, AV_PIX_FMT_YUV420P};
     // SAFETY: FFmpeg calls it on the thread that has it decode, with the
     // decoder's context, which it leaves alone meanwhile. `opaque` is what
     // `HardwareDecoder::new` had put there before FFmpeg had the context, or the
@@ -192,8 +189,7 @@ unsafe extern "C" fn get_format(
     let (width, height, by_the_cpu, asked) = unsafe {
         let context = &mut *context;
         // What it answered before stays there.
-        let is_again = context.pix_fmt == ON_THE_GPU;
-        if is_again && context.codec_id == VideoCodec::Vp9.id() {
+        if context.pix_fmt == ON_THE_GPU {
             context.opaque = std::ptr::null_mut();
         }
         let asked = std::mem::transmute::<*mut c_void, Asked>(context.opaque);
@@ -213,7 +209,7 @@ unsafe extern "C" fn get_format(
         }
     };
     // The driver would leave pictures of more bits in memory of another format.
-    let is_nv12 = matches!(by_the_cpu, AV_PIX_FMT_YUV420P | AV_PIX_FMT_YUVJ420P);
+    let is_nv12 = by_the_cpu == AV_PIX_FMT_YUV420P;
     let size = positive(width).zip(positive(height));
     if is_offered && is_nv12 && size.is_some_and(|(width, height)| is_for_gpu(width, height)) {
         ON_THE_GPU
@@ -258,7 +254,7 @@ mod tests {
     use crate::frame::made;
     use ffi::AVPixelFormat::{
         AV_PIX_FMT_NONE, AV_PIX_FMT_NV12, AV_PIX_FMT_YUV420P, AV_PIX_FMT_YUV420P10LE,
-        AV_PIX_FMT_YUV444P, AV_PIX_FMT_YUVJ420P,
+        AV_PIX_FMT_YUV444P,
     };
 
     fn is_wide(width: u32, height: u32) -> bool {
@@ -268,12 +264,11 @@ mod tests {
     /// What FFmpeg is told to decode to, of `offered`, pictures of `size`: the
     /// last is what it has them in if it decodes them itself.
     fn picked(offered: &[ffi::AVPixelFormat::Type], size: (c_int, c_int)) -> c_int {
-        picked_in_turn(VideoCodec::H264, offered, &[size])[0]
+        picked_in_turn(offered, &[size])[0]
     }
 
-    /// The same of `codec`, as the size of its pictures becomes each of `sizes`.
+    /// The same as the size of the pictures becomes each of `sizes`.
     fn picked_in_turn(
-        codec: VideoCodec,
         offered: &[ffi::AVPixelFormat::Type],
         sizes: &[(c_int, c_int)],
     ) -> Vec<c_int> {
@@ -282,7 +277,6 @@ mod tests {
         // SAFETY: a context of our own, never opened, freed once.
         unsafe {
             let mut context = ffi::avcodec_alloc_context3(ptr::null());
-            (*context).codec_id = codec.id();
             (*context).sw_pix_fmt = by_the_cpu;
             (*context).opaque = is_wide as IsForGpu as *mut c_void;
             let pick = |size: &(c_int, c_int)| {
@@ -305,7 +299,7 @@ mod tests {
     fn only_the_gpu_decodes() {
         let offered = [ON_THE_GPU, AV_PIX_FMT_YUV420P];
         assert_eq!(picked(&offered, (640, 360)), ON_THE_GPU);
-        let after_another = [AV_PIX_FMT_NV12, ON_THE_GPU, AV_PIX_FMT_YUVJ420P];
+        let after_another = [AV_PIX_FMT_NV12, ON_THE_GPU, AV_PIX_FMT_YUV420P];
         assert_eq!(picked(&after_another, (640, 360)), ON_THE_GPU);
         assert_eq!(picked(&offered, (360, 640)), AV_PIX_FMT_NONE);
         // What the driver couldn't be set up for.
@@ -321,20 +315,18 @@ mod tests {
         }
     }
 
-    /// The driver hears of one size of VP9, which may be odd, and of nothing after
-    /// another, not even of the first again. Of H.264 it hears of any.
+    /// The driver hears of one size, which may be odd, and of nothing after another, not
+    /// even of the first again.
     #[test]
-    fn the_driver_is_given_one_size_of_vp9() {
+    fn the_driver_is_given_one_size() {
         let offered = [ON_THE_GPU, AV_PIX_FMT_YUV420P];
         let sizes = [(853, 481), (640, 360), (853, 481)];
-        let of_vp9 = [ON_THE_GPU, AV_PIX_FMT_NONE, AV_PIX_FMT_NONE];
-        assert_eq!(picked_in_turn(VideoCodec::Vp9, &offered, &sizes), of_vp9);
-        let of_h264 = [ON_THE_GPU; 3];
-        assert_eq!(picked_in_turn(VideoCodec::H264, &offered, &sizes), of_h264);
+        let one = [ON_THE_GPU, AV_PIX_FMT_NONE, AV_PIX_FMT_NONE];
+        assert_eq!(picked_in_turn(&offered, &sizes), one);
         // One that wasn't for the GPU doesn't count: the driver had none of it.
         let sizes = [(360, 640), (640, 360)];
-        let of_vp9 = [AV_PIX_FMT_NONE, ON_THE_GPU];
-        assert_eq!(picked_in_turn(VideoCodec::Vp9, &offered, &sizes), of_vp9);
+        let second = [AV_PIX_FMT_NONE, ON_THE_GPU];
+        assert_eq!(picked_in_turn(&offered, &sizes), second);
     }
 
     /// The packets of a file that `tests/samples` has.
@@ -370,13 +362,13 @@ mod tests {
     /// It says so at the packet that has the other size, which another decoder
     /// goes on from if it needs none before it, and is of no use after that.
     #[test]
-    fn a_decoder_of_vp9_ends_at_another_size() {
+    fn a_decoder_ends_at_another_size() {
         let limits = VideoLimits {
             max_side: 8192,
             max_pixels: 8192 * 4352,
         };
         let decoder = || HardwareDecoder {
-            context: Context::new(VideoCodec::Vp9.id(), &[], |context| {
+            context: Context::new(ffi::AVCodecID::AV_CODEC_ID_VP9, &[], |context| {
                 context.get_format = Some(as_if_by_the_driver);
                 context.opaque = is_wide as IsForGpu as *mut c_void;
                 context.thread_count = 1;

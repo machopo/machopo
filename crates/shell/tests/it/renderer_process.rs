@@ -364,16 +364,16 @@ fn a_renderers_standard_output_is_the_browsers() {
     assert_eq!(exit_of(&mut browser), Some(0));
 }
 
-/// The attempt of the sandbox's probe that decodes a video of four pictures.
+/// The attempt of the sandbox's probe that decodes four pictures of a video.
 pub(crate) fn decode_four_pictures() -> Vec<String> {
-    let clip = include_bytes!("../../../media_ffmpeg/tests/samples/h264_cropped.packets");
-    let (extradata, packets) = packets_of(clip);
-    let mut attempt = vec!["decode".to_owned(), extradata];
-    attempt.extend(packets);
+    let clip = include_bytes!("../../../media_ffmpeg/tests/samples/vp9.packets");
+    let (_, packets) = packets_of(clip);
+    let mut attempt = vec!["decode".to_owned()];
+    attempt.extend(packets.into_iter().take(4));
     attempt
 }
 
-/// The one that has the system decode them.
+/// The one that has the system decode a video of as many, of H.264.
 #[cfg(any(target_os = "linux", windows))]
 pub(crate) fn decode_four_by_system() -> Vec<String> {
     use base64::prelude::{BASE64_STANDARD, Engine as _};

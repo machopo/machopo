@@ -247,7 +247,7 @@ mod tests {
 
     use super::*;
     use crate::test_decoder::{
-        PictureTextures, SoftwareDecoders, Track, grays, hidden, lower, moving,
+        PictureTextures, SoftwareDecoders, Track, h264_grays, hidden, lower, moving,
     };
     use crate::wgpu_renderer::drawing_tests::gpu;
     use crate::{GpuSharedImages, WgpuRenderer};
@@ -334,7 +334,7 @@ mod tests {
     fn a_picture_that_comes_too_late_is_left_out() {
         let _gpu = gpu();
         // Of which none is shown before one that came earlier, as it says.
-        let track = grays();
+        let track = h264_grays();
         let images = GpuSharedImages::new();
         let _renderer = WgpuRenderer::offscreen(track.size, Arc::clone(&images)).unwrap();
         let device = images.decoding_device().unwrap();

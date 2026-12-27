@@ -10,6 +10,31 @@ mod by_the_gpu;
 #[cfg(target_os = "macos")]
 mod by_the_systems_software;
 
+/// What tests have in place of the GPU's decoders of H.264, the system's on the CPU, against
+/// what is known of each track, one that is cropped at the left and the top among them.
+#[cfg(any(windows, target_os = "linux"))]
+#[test]
+fn a_stand_in_decodes_what_the_tracks_have() {
+    use protocol::video_decoder::DecodedBy;
+
+    use crate::test_decoder::{PictureTextures, SoftwareDecoders, full_range, h264_grays, moving};
+
+    let _gpu = gpu();
+    let (grays, moving, full_range) = (h264_grays(), moving(), full_range());
+    let mut tracks = vec![(&grays, 0), (&moving, 0), (&full_range, 0)];
+    tracks.push((&moving, by_the_gpu::KEY_MIDWAY));
+    // OpenH264, which is all that some Linuxes have, makes those that are made from later
+    // ones a little off.
+    #[cfg(target_os = "linux")]
+    if !media_ffmpeg::SystemH264Decoder::takes_fields() {
+        tracks.truncate(1);
+    }
+    for textures in PictureTextures::ALL {
+        let decoders = SoftwareDecoders::new(*textures);
+        by_the_gpu::decode_the_same((DecodedBy::Hardware, &decoders), &tracks);
+    }
+}
+
 /// The textures a decoder left a picture in.
 #[derive(Debug)]
 pub(super) enum Textures {

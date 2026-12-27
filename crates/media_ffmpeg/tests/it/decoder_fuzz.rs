@@ -1,8 +1,7 @@
 //! What the fuzzers run on a decoder (`fuzz/fuzz_targets/` include this
 //! file): any extradata and any packets, with whatever its user may do in
 //! between. Nothing crashes or goes on forever, what is given out is within
-//! the limits and can all be read, and a picture given out stays as it was,
-//! but for the bug of FFmpeg's that `soundness.md` tells of.
+//! the limits and can all be read, and a picture given out stays as it was.
 //!
 //! An input is a `.packets` file (`tests/samples/README.md`), so that the
 //! clips are what the fuzzers start from, with the bytes that are zero in
@@ -12,7 +11,7 @@
 use std::collections::VecDeque;
 
 use media_ffmpeg::{
-    AudioCodec, AudioDecoder, AudioFrame, Error, VideoCodec, VideoDecoder, VideoFrame, VideoLimits,
+    AudioCodec, AudioDecoder, AudioFrame, Error, VideoDecoder, VideoFrame, VideoLimits,
 };
 
 /// Room for the clips and little more: a large picture only takes longer.
@@ -129,9 +128,6 @@ decoder!(AudioDecoder, AudioFrame);
 trait Frame {
     /// All there is in it, which is as much as it says.
     fn read(&self) -> Vec<u8>;
-    /// Whether it is still what it `was`; with `fields`, but for every other
-    /// row, those of the other field of an H.264 picture.
-    fn stayed(&self, was: &[u8], fields: bool) -> bool;
 }
 
 impl Frame for VideoFrame {
@@ -149,18 +145,6 @@ impl Frame for VideoFrame {
         }
         all
     }
-
-    fn stayed(&self, mut was: &[u8], fields: bool) -> bool {
-        [self.y(), self.u(), self.v()].into_iter().all(|plane| {
-            // By plane: cropping may leave the same field on the even rows of
-            // one and the odd rows of another.
-            let mut changed = [false; 2];
-            for (at, row) in plane.rows().enumerate() {
-                changed[at % 2] |= was.split_off(..row.len()) != Some(row);
-            }
-            changed == [false; 2] || (fields && changed != [true; 2])
-        })
-    }
 }
 
 impl Frame for AudioFrame {
@@ -175,16 +159,11 @@ impl Frame for AudioFrame {
         }
         all
     }
-
-    fn stayed(&self, was: &[u8], _fields: bool) -> bool {
-        self.read() == was
-    }
 }
 
 /// The frames a user holds, each with what was in it when it came.
 struct Kept<F> {
     frames: VecDeque<(Vec<u8>, F)>,
-    fields: bool,
 }
 
 impl<F: Frame> Kept<F> {
@@ -197,16 +176,15 @@ impl<F: Frame> Kept<F> {
     fn let_go(&mut self, left: usize) {
         while self.frames.len() > left {
             let (was, frame) = self.frames.pop_front().expect("one more");
-            assert!(frame.stayed(&was, self.fields), "a frame given out changed");
+            assert!(frame.read() == was, "a frame given out changed");
         }
     }
 }
 
-fn run<D: Decoder>(mut decoder: D, input: Input<'_>, fields: bool) -> Outcome {
+fn run<D: Decoder>(mut decoder: D, input: Input<'_>) -> Outcome {
     let mut outcome = Outcome::default();
     let mut kept = Kept {
         frames: VecDeque::new(),
-        fields,
     };
     let receive = |decoder: &mut D, outcome: &mut Outcome, kept: &mut Kept<D::Frame>| {
         for _ in 0..MANY {
@@ -246,21 +224,16 @@ fn run<D: Decoder>(mut decoder: D, input: Input<'_>, fields: bool) -> Outcome {
     outcome
 }
 
-pub fn video(codec: VideoCodec, data: &[u8]) -> Outcome {
+pub fn vp9(data: &[u8]) -> Outcome {
     let input = Input::new(data);
-    match VideoDecoder::new(codec, input.extradata, LIMITS, input.threads) {
-        Ok(decoder) => run(decoder, input, codec == VideoCodec::H264),
-        Err(_) => Outcome {
-            frames: 0,
-            errors: 1,
-        },
-    }
+    let decoder = VideoDecoder::new(LIMITS, input.threads).expect("a decoder");
+    run(decoder, input)
 }
 
-pub fn audio(codec: AudioCodec, data: &[u8]) -> Outcome {
+pub fn opus(data: &[u8]) -> Outcome {
     let input = Input::new(data);
-    match AudioDecoder::new(codec, input.extradata) {
-        Ok(decoder) => run(decoder, input, false),
+    match AudioDecoder::new(AudioCodec::Opus, input.extradata) {
+        Ok(decoder) => run(decoder, input),
         Err(_) => Outcome {
             frames: 0,
             errors: 1,
@@ -290,17 +263,8 @@ mod tests {
     #[test]
     fn the_clips_are_inputs() {
         let frames = |frames| Outcome { frames, errors: 0 };
-        for name in ["h264", "h264_cropped", "h264_interlaced"] {
-            let clip = sample(name);
-            let count = Clip::parse(&clip).packets.len();
-            assert_eq!(video(VideoCodec::H264, &clip), frames(count), "{name}");
-        }
-        assert_eq!(video(VideoCodec::Vp9, &sample("vp9")), frames(24));
-        for name in ["aac", "he_aac"] {
-            let outcome = audio(AudioCodec::Aac, &sample(name));
-            assert!(outcome.frames > 10 && outcome.errors == 0, "{outcome:?}");
-        }
-        assert_eq!(audio(AudioCodec::Opus, &sample("opus")), frames(21));
+        assert_eq!(vp9(&sample("vp9")), frames(24));
+        assert_eq!(opus(&sample("opus")), frames(21));
     }
 
     #[test]
@@ -311,7 +275,7 @@ mod tests {
             for at in packets {
                 input[word(&clip, at) + 2] = 1 << (bit - 16);
             }
-            video(VideoCodec::Vp9, &input)
+            vp9(&input)
         };
         // Until the next key picture there is nothing to show.
         let flushed = with(16, 8..9);
@@ -330,14 +294,16 @@ mod tests {
         let mut threaded = clip.clone();
         threaded[1] = 3;
         assert_eq!(Input::new(&threaded).threads, 4);
-        assert_eq!(video(VideoCodec::Vp9, &threaded).frames, 24);
+        assert_eq!(vp9(&threaded).frames, 24);
     }
 
     #[test]
     fn half_an_input_is_one() {
-        let clip = sample("h264");
-        for len in 0..200 {
-            video(VideoCodec::H264, &clip[..len]);
+        for (name, run) in TARGETS {
+            let clip = sample(name);
+            for len in 0..200 {
+                run(&clip[..len]);
+            }
         }
     }
 
@@ -347,9 +313,6 @@ mod tests {
         fn read(&self) -> Vec<u8> {
             self.borrow().0.clone()
         }
-        fn stayed(&self, was: &[u8], _fields: bool) -> bool {
-            self.borrow().0 == was
-        }
     }
 
     #[test]
@@ -358,7 +321,6 @@ mod tests {
         let frame = std::rc::Rc::new(std::cell::RefCell::new(Still(vec![1])));
         let mut kept = Kept {
             frames: VecDeque::new(),
-            fields: false,
         };
         kept.keep(frame.clone());
         frame.borrow_mut().0[0] = 2;
@@ -399,12 +361,7 @@ mod tests {
         count
     }
 
-    const TARGETS: [(&str, Run); 4] = [
-        ("h264", |input| video(VideoCodec::H264, input)),
-        ("vp9", |input| video(VideoCodec::Vp9, input)),
-        ("aac", |input| audio(AudioCodec::Aac, input)),
-        ("opus", |input| audio(AudioCodec::Opus, input)),
-    ];
+    const TARGETS: [(&str, Run); 2] = [("vp9", vp9), ("opus", opus)];
 
     #[test]
     fn regressions_run() {
@@ -412,18 +369,6 @@ mod tests {
         for (target, run) in TARGETS {
             replay(&std::path::Path::new(regressions).join(target), run);
         }
-    }
-
-    /// The bug of FFmpeg's we live with is an input that passes, and only as
-    /// the pictures are of fields.
-    #[test]
-    #[should_panic = "a frame given out changed"]
-    fn a_field_drawn_later_is_seen() {
-        let input = include_bytes!("../../fuzz/regressions/h264/a_field_given_out_alone.bin");
-        assert_eq!(video(VideoCodec::H264, input).frames, 3);
-        let input = Input::new(input);
-        let decoder = VideoDecoder::new(VideoCodec::H264, input.extradata, LIMITS, 1).unwrap();
-        run(decoder, input, false);
     }
 
     /// The fuzzers run an FFmpeg with checks and without assembly: what they

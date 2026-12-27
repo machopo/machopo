@@ -22,8 +22,10 @@ impl Decoders {
     pub fn of_this_process() -> Self {
         #[cfg(any(target_os = "macos", windows))]
         let aac = media_platform::has_aac();
-        #[cfg(not(any(target_os = "macos", windows)))]
-        let aac = media_ffmpeg::AudioCodec::Aac.has_decoder();
+        #[cfg(target_os = "linux")]
+        let aac = media_ffmpeg::has_aac();
+        #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+        let aac = false;
         #[cfg(windows)]
         let h264 = media_platform::has_h264();
         #[cfg(target_os = "linux")]

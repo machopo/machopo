@@ -13,6 +13,7 @@ mod bad_data;
 mod clip;
 mod decode;
 mod decoder_fuzz;
+#[cfg(target_os = "linux")]
 mod h264_fields;
 mod h264_parser;
 #[cfg(all(target_os = "linux", target_env = "gnu"))]

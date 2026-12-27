@@ -1,9 +1,11 @@
 //! H.264 whose pictures come a field at a time, written here a bit at a time:
-//! no encoder at hand makes one, let alone one with fields missing.
+//! no encoder at hand makes one, let alone one with fields missing. OpenH264, which
+//! some systems have alone, decodes none of it: nothing is tested there.
 
-use media_ffmpeg::{VideoCodec, VideoDecoder, VideoFrame};
+use media_ffmpeg::{SystemH264Decoder, SystemVideoFrame};
 
-use crate::clip::{LIMITS, Random, bytes};
+use crate::clip::{LIMITS, Random};
+use crate::system_h264::bytes;
 
 #[derive(Default)]
 struct Bits(Vec<bool>);
@@ -142,21 +144,32 @@ impl Picture {
     }
 }
 
+/// A decoder, if the system has one of fields.
+fn decoder(threads: u32) -> Option<SystemH264Decoder> {
+    let has_one = SystemH264Decoder::takes_fields();
+    has_one.then(|| SystemH264Decoder::new(LIMITS, threads).unwrap())
+}
+
 /// Decodes `pictures` and keeps what comes out, with the bytes it had when it
 /// did; the packets that are broken to the decoder are left out.
-fn decode(pictures: &[Picture], rows: u32, held: u32, threads: u32) -> Vec<(Vec<u8>, VideoFrame)> {
-    let mut decoder =
-        VideoDecoder::new(VideoCodec::H264, &parameters(rows, held), LIMITS, threads).unwrap();
+fn decode(
+    mut decoder: SystemH264Decoder,
+    pictures: &[Picture],
+    rows: u32,
+    held: u32,
+) -> Vec<(Vec<u8>, SystemVideoFrame)> {
     let mut kept = Vec::new();
-    let mut take = |decoder: &mut VideoDecoder| {
+    let mut take = |decoder: &mut SystemH264Decoder| {
         while let Some(frame) = decoder.receive().transpose() {
             if let Ok(frame) = frame {
                 kept.push((bytes(&frame), frame));
             }
         }
     };
+    let mut before = parameters(rows, held);
     for (at, picture) in pictures.iter().enumerate() {
-        let _ = decoder.send(&picture.nal(rows), at as i64);
+        let packet = [std::mem::take(&mut before), picture.nal(rows)].concat();
+        let _ = decoder.send(&packet, at as i64);
         take(&mut decoder);
     }
     decoder.finish();
@@ -164,8 +177,8 @@ fn decode(pictures: &[Picture], rows: u32, held: u32, threads: u32) -> Vec<(Vec<
     kept
 }
 
-fn first_rows(frame: &VideoFrame) -> [u8; 2] {
-    [0, 1].map(|row| frame.y().row(row).unwrap()[0])
+fn first_rows(frame: &SystemVideoFrame) -> [u8; 2] {
+    [0, 1].map(|row| frame.planes()[0].row(row).unwrap()[0])
 }
 
 const TOP: Picture = Picture {
@@ -201,7 +214,10 @@ fn two_fields_are_one_picture() {
         },
     ];
     for threads in [1, 4] {
-        let shown: Vec<_> = decode(&pictures, 1, 0, threads)
+        let Some(decoder) = decoder(threads) else {
+            return;
+        };
+        let shown: Vec<_> = decode(decoder, &pictures, 1, 0)
             .iter()
             .map(|(_, frame)| first_rows(frame))
             .collect();
@@ -211,11 +227,13 @@ fn two_fields_are_one_picture() {
 
 /// A bug of FFmpeg's that we live with (`soundness.md`): it gives out a field
 /// alone when the ones before it had no other half, and draws the other half
-/// of this one into it when it comes after all. When this fails, FFmpeg has
-/// mended it: have it expect `[90, 90]`, let `a_picture_given_out_stays_as_it_was`
-/// have no exception, and take the bug out of `soundness.md`.
+/// of this one into it when it comes after all. One that has it mended leaves the
+/// field as it was.
 #[test]
-fn ffmpeg_still_draws_into_a_field_given_out_alone() {
+fn a_field_given_out_alone_may_get_its_other_half() {
+    let Some(decoder) = decoder(1) else {
+        return;
+    };
     let pictures = [
         Picture {
             idr: true,
@@ -244,22 +262,23 @@ fn ffmpeg_still_draws_into_a_field_given_out_alone() {
             ..BOTTOM
         },
     ];
-    let kept = decode(&pictures, 1, 0, 1);
+    let kept = decode(decoder, &pictures, 1, 0);
     let (was, alone) = &kept[1];
     assert!(
-        was.iter()
-            .take(alone.y().width() * 2)
-            .all(|&gray| gray == 90)
+        was[..alone.width() as usize * 2]
+            .iter()
+            .all(|gray| *gray == 90)
     );
-    assert_eq!(first_rows(alone), [90, 100]);
-    assert_eq!(rows_changed(was, alone), [false, true]);
+    let is_mended = first_rows(alone) == [90, 90];
+    assert!(is_mended || first_rows(alone) == [90, 100]);
+    assert_eq!(rows_changed(was, alone), [false, !is_mended]);
     assert_eq!(first_rows(&kept[0].1), [50, 60]);
 }
 
 /// Whether any of the even rows, and any of the odd ones, isn't what it `was`.
-fn rows_changed(was: &[u8], frame: &VideoFrame) -> [bool; 2] {
+fn rows_changed(was: &[u8], frame: &SystemVideoFrame) -> [bool; 2] {
     let (mut was, mut changed) = (was, [false; 2]);
-    for plane in [frame.y(), frame.u(), frame.v()] {
+    for plane in frame.planes() {
         for (at, row) in plane.rows().enumerate() {
             changed[at % 2] |= was.split_off(..row.len()).unwrap() != row;
         }
@@ -272,7 +291,9 @@ fn rows_changed(was: &[u8], frame: &VideoFrame) -> [bool; 2] {
 /// missing before.
 #[test]
 fn two_fields_of_a_packet_are_one_picture_after_missing_ones() {
-    let mut decoder = VideoDecoder::new(VideoCodec::H264, &parameters(1, 0), LIMITS, 1).unwrap();
+    let Some(mut decoder) = decoder(1) else {
+        return;
+    };
     let packets = [
         vec![
             Picture {
@@ -306,11 +327,10 @@ fn two_fields_of_a_packet_are_one_picture_after_missing_ones() {
         ],
     ];
     let mut shown = Vec::new();
+    let mut before = parameters(1, 0);
     for packet in packets {
-        let packet: Vec<u8> = packet
-            .into_iter()
-            .flat_map(|picture| picture.nal(1))
-            .collect();
+        let its = packet.into_iter().flat_map(|picture| picture.nal(1));
+        let packet: Vec<u8> = before.drain(..).chain(its).collect();
         decoder.send(&packet, 0).unwrap();
         while let Some(frame) = decoder.receive().unwrap() {
             shown.push(first_rows(&frame));
@@ -327,6 +347,9 @@ fn a_picture_given_out_stays_as_it_was() {
     let (mut given_out, mut changed) = (0, Vec::new());
     for round in 0..600 {
         let (rows, held, threads) = (1 + random.below(3), random.below(3), 1 + random.below(4));
+        let Some(decoder) = decoder(threads) else {
+            return;
+        };
         let mut frame_num = 0;
         let pictures: Vec<_> = (0..24)
             .map(|at| {
@@ -349,7 +372,7 @@ fn a_picture_given_out_stays_as_it_was() {
                 }
             })
             .collect();
-        let kept = decode(&pictures, rows, held, threads);
+        let kept = decode(decoder, &pictures, rows, held);
         given_out += kept.len();
         if kept
             .iter()
@@ -369,6 +392,9 @@ fn a_picture_given_out_stays_as_it_was() {
 /// The decoder reads the size again for each picture.
 #[test]
 fn the_size_may_change_midway() {
+    let Some(mut decoder) = decoder(1) else {
+        return;
+    };
     let (small, large) = (
         [
             parameters(1, 0),
@@ -392,7 +418,6 @@ fn the_size_may_change_midway() {
         ]
         .concat(),
     );
-    let mut decoder = VideoDecoder::new(VideoCodec::H264, &[], LIMITS, 1).unwrap();
     let mut sizes = Vec::new();
     for packet in [&small, &Picture { gray: 60, ..BOTTOM }.nal(1), &large] {
         decoder.send(packet, 0).unwrap();

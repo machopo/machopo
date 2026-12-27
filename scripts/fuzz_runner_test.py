@@ -254,16 +254,24 @@ class MediaFfmpegFuzz(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertEqual((given["crate"], given["minutes"], given["jobs"]), ("media_ffmpeg", 30, 1))
         self.assertTrue(given["side_by_side"] and given["shrink"])
-        self.assertEqual(given["targets"], ["h264", "vp9", "aac", "opus"])
+        self.assertEqual(given["targets"], ["vp9", "opus"])
         seeds = {target: flags[0].removeprefix("-seed_inputs=").split(",") for target, flags in given["flags"].items()}
         for target, paths in seeds.items():
             self.assertTrue(all(Path(path).is_file() for path in paths), paths)
             self.assertIn(f"{target}.packets", [Path(path).name for path in paths])
-        self.assertIn("he_aac_v2.packets", [Path(path).name for path in seeds["aac"]])
-        self.assertIn("a_field_given_out_alone.bin", [Path(path).name for path in seeds["h264"]])
+        self.assertIn("vp9_hidden.packets", [Path(path).name for path in seeds["vp9"]])
         # Not the one the fuzzers were given.
         self.assertNotIn("GREMPREG_DIR", replayed["env"])
         self.assertTrue(replayed["env"]["MEDIA_FFMPEG_CORPORA"].endswith("media_ffmpeg-fuzz"))
+
+    def test_from_what_was_found_before(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            found = Path(folder) / "fuzz" / "regressions" / "vp9" / "found.bin"
+            found.parent.mkdir(parents=True)
+            found.touch()
+            with mock.patch.object(test_py, "MEDIA_FFMPEG", Path(folder)):
+                _, given, _, _ = self.main(0, "")
+        self.assertEqual(given["flags"]["vp9"][0], f"-seed_inputs={found}")
 
     def test_either_failing_fails_it(self) -> None:
         code, _, replayed, _ = self.main(1, "")

@@ -241,7 +241,7 @@ jobs:
             target/browser-fuzz/*/fuzz.log
 
   # The fuzzers of FFmpeg's decoders (`crates/media_ffmpeg/fuzz`), whose
-  # FFmpeg has ASan and coverage in it: one process for each of the four, a
+  # FFmpeg has ASan and coverage in it: one process for each of the two, a
   # CPU each. The corpus carries over from day to day as the browser's does,
   # and at the end runs on the FFmpeg machopo links, which has the assembly.
   media-fuzz:

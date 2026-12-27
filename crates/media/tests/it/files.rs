@@ -19,9 +19,17 @@ pub(crate) fn data(name: &str) -> Vec<u8> {
 
 /// `media_ffmpeg`'s clip `name`: what a decoder is told of it, and its packets.
 pub(crate) fn clip(name: &str) -> (Vec<u8>, Vec<Vec<u8>>) {
-    let clip = data(&format!(
-        "../../../media_ffmpeg/tests/samples/{name}.packets"
-    ));
+    sample(&format!("{name}.packets"))
+}
+
+/// What `media_ffmpeg`'s clip `name` of H.264 decodes to: the place among them of each
+/// packet's picture, and all of them as VP9, which loses nothing.
+pub(crate) fn decoded_clip(name: &str) -> (Vec<u8>, Vec<Vec<u8>>) {
+    sample(&format!("{name}.pictures"))
+}
+
+fn sample(name: &str) -> (Vec<u8>, Vec<Vec<u8>>) {
+    let clip = data(&format!("../../../media_ffmpeg/tests/samples/{name}"));
     let mut rest = &clip[..];
     let mut take = |len: usize| rest.split_off(..len).unwrap();
     let number = |four: &[u8]| u32::from_le_bytes(four.try_into().unwrap()) as usize;

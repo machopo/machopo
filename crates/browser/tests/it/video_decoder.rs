@@ -121,7 +121,7 @@ pub(crate) fn plays() -> ! {
         assert_eq!(time, Duration::from_secs(n));
         let expected = DecodedPictureInfo {
             size: player.track.size,
-            pixel_aspect: Some((1, 1)),
+            pixel_aspect: None,
             matrix: 1,
             is_full_range: false,
         };

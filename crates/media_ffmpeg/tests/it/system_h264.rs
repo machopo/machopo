@@ -4,7 +4,7 @@ use media_base::h264::{ParameterSets, length_bytes, to_annex_b};
 use media_ffmpeg::{Error, SystemH264Decoder, SystemVideoFrame, VideoLimits};
 
 use crate::bad_data::broken;
-use crate::clip::{Clip, LIMITS, Random, clip};
+use crate::clip::{Clip, LIMITS, Random, clip, decoded};
 use crate::decode::{expected, hash};
 
 /// The packets of `clip` as the decoder takes them, the first with the sets of all.
@@ -35,7 +35,7 @@ fn pictures(decoder: &mut SystemH264Decoder, clip: &Clip) -> Result<Vec<SystemVi
     Ok(all)
 }
 
-fn bytes(frame: &SystemVideoFrame) -> Vec<u8> {
+pub(crate) fn bytes(frame: &SystemVideoFrame) -> Vec<u8> {
     let planes = frame.planes();
     let rows = planes.iter().flat_map(|plane| plane.rows());
     rows.flatten().copied().collect()
@@ -62,19 +62,19 @@ fn it_may_start_at_a_key_that_others_go_back_past() {
 #[test]
 fn it_is_as_ffmpeg_decodes_it() {
     let is_ffmpegs = SystemH264Decoder::takes_fields();
-    for (name, clip, size, is_a_little_off) in [
-        ("h264", clip!("h264"), (178, 146), true),
-        ("h264_cropped", clip!("h264_cropped"), (92, 58), false),
-        ("h264_narrow", clip!("h264_narrow"), (6, 130), false),
-        ("h264_colors", clip!("h264_colors"), (64, 64), false),
-        ("h264_grays", clip!("h264_grays"), (640, 360), false),
-        ("h264_large", clip!("h264_large"), (636, 362), true),
-        (
-            "h264_full_range",
-            clip!("h264_full_range"),
-            (502, 374),
-            true,
-        ),
+    macro_rules! both {
+        ($name:literal) => {
+            ($name, clip!($name), decoded!($name).extradata)
+        };
+    }
+    for ((name, clip, places), size, is_a_little_off) in [
+        (both!("h264"), (178, 146), true),
+        (both!("h264_cropped"), (92, 58), false),
+        (both!("h264_narrow"), (6, 130), false),
+        (both!("h264_colors"), (64, 64), false),
+        (both!("h264_grays"), (640, 360), false),
+        (both!("h264_large"), (636, 362), true),
+        (both!("h264_full_range"), (502, 374), true),
     ] {
         let (count, wanted) = expected(name);
         for threads in [1, 4] {
@@ -87,9 +87,8 @@ fn it_is_as_ffmpeg_decodes_it() {
                 let found = hash(frames.iter().flat_map(bytes));
                 assert_eq!(Some(found), wanted, "{name}, {threads} threads");
             }
-            let mut numbers: Vec<_> = frames.iter().map(SystemVideoFrame::number).collect();
-            numbers.sort_unstable();
-            assert!(numbers.into_iter().eq(0..count as i64), "{name}");
+            let place = |frame: &SystemVideoFrame| places[frame.number() as usize];
+            assert!(frames.iter().map(place).eq(0..count as u8), "{name}");
         }
     }
 }

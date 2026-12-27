@@ -7,6 +7,11 @@ Short clips, taken out of their container (the crate reads none), and what an
   3 Opus), the sample rate, the channels, the length of the extradata and the
   count of the packets; the extradata; then each packet, its length (`u32`)
   before its bytes.
+- `<name>.pictures`: what a clip of H.264 decodes to, as VP9 that loses nothing,
+  so that a system's decoder can be held to it on a platform where nothing else
+  decodes H.264. It is laid out as a `.packets` is; in place of the extradata is a
+  byte for each of the clip's packets, the place of its picture in the order they
+  are shown in, which is the order these are in.
 - `<name>.s16`: a sound's samples, 16 bits, the channels' in turn, with those
   the container says to leave out at the start.
 - `expected.txt`: a line for each clip. A video's pictures and the FNV-1a 64 of
@@ -27,14 +32,15 @@ Short clips, taken out of their container (the crate reads none), and what an
 | `vp9_full_range` | 501 by 363, both odd; black is 0 and white 255, and the colors are BT.601's; two of its packets have a picture that isn't shown |
 | `h264_10bit`, `vp9_444` | What the crate says it doesn't support |
 
-The first four, all made by us from generated pictures and tones, are the
-FFmpeg fork's (`machopo/make_samples.py` in github.com/machopo/grempreg, whose
-CI decodes them with each build). `make.py` made the others the same way:
+`vp9` and `opus`, made by us from generated pictures and tones as all of them are,
+are the FFmpeg fork's (`machopo/make_samples.py` in github.com/machopo/grempreg,
+whose CI decodes them with each build). `make.py` makes the others the same way:
 
 ```sh
 python3 crates/media_ffmpeg/tests/samples/make.py h264_grays
 ```
 
-It needs an `ffmpeg` with libx264 and libvpx-vp9, and macOS for `he_aac` and
+With `--pictures` it makes only the `.pictures` of clips that are here. It needs an
+`ffmpeg` with libx264, libvpx-vp9 and FFmpeg's own decoder of H.264, and macOS for `he_aac` and
 `he_aac_v2` (its `afconvert` encodes them). Encoders of another version write
 other bytes, so run it to add a clip, not to check these.

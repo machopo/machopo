@@ -16,7 +16,10 @@ mod chunks;
 mod download;
 mod files;
 mod flac;
+#[cfg(any(target_os = "linux", windows))]
 mod h264;
+#[cfg(any(target_os = "linux", windows))]
+mod h264_decoder;
 mod hardware;
 mod mp3;
 mod mp3_frames;

@@ -1,61 +1,57 @@
 //! What `media_base` reads out of H.264 is what FFmpeg makes of the same: it is
 //! what the pictures of a decoder that doesn't say so itself are taken for.
 
-use media_base::h264::{ParameterSets, Sps, length_bytes};
-use media_ffmpeg::{ColorSpace, VideoCodec, VideoDecoder};
+use media_base::h264::{ParameterSets, Sps};
 
-use crate::clip::{Clip, LIMITS, clip, pictures};
+use crate::clip::{clip, decoded};
 
 /// How many pictures at most were decoded before one that is shown before all of
-/// them, if they are shown in the order of these numbers.
-fn depth(shown: &[usize]) -> usize {
-    let before = |at: usize| {
-        let its = shown[at];
-        shown[at..].iter().filter(|other| **other < its).count()
+/// them, where each is shown at such a place.
+fn depth(places: &[u8]) -> usize {
+    let after = |(at, place): (usize, &u8)| {
+        let before = places[..at].iter();
+        before.filter(|other| *other > place).count()
     };
-    (0..shown.len()).map(before).max().unwrap()
+    places.iter().enumerate().map(after).max().unwrap()
 }
+
+/// What FFmpeg says of each clip: how wide a picture is and how high, the same of a
+/// pixel, the colors' matrix and whether they are of the full range.
+type Said = ((u32, u32), (u32, u32), u8, bool);
 
 #[test]
 fn a_set_says_what_ffmpeg_does() {
-    let clips: [(&str, Clip, usize); 8] = [
-        ("h264", clip!("h264"), 2),
-        ("h264_cropped", clip!("h264_cropped"), 2),
-        ("h264_narrow", clip!("h264_narrow"), 2),
-        ("h264_colors", clip!("h264_colors"), 2),
-        ("h264_interlaced", clip!("h264_interlaced"), 1),
-        ("h264_grays", clip!("h264_grays"), 0),
-        ("h264_large", clip!("h264_large"), 2),
-        ("h264_full_range", clip!("h264_full_range"), 2),
+    macro_rules! both {
+        ($name:literal) => {
+            ($name, clip!($name), decoded!($name).extradata)
+        };
+    }
+    let square = (1, 1);
+    // The last is how many pictures it holds back at most.
+    let clips: [(_, Said, usize); 8] = [
+        (both!("h264"), ((178, 146), square, 2, false), 2),
+        (both!("h264_colors"), ((64, 64), square, 1, true), 2),
+        (both!("h264_cropped"), ((92, 58), square, 2, false), 2),
+        (both!("h264_full_range"), ((502, 374), (4, 3), 6, true), 2),
+        (both!("h264_grays"), ((640, 360), square, 1, false), 0),
+        (both!("h264_interlaced"), ((96, 64), square, 2, false), 1),
+        (both!("h264_large"), ((636, 362), square, 2, false), 2),
+        (both!("h264_narrow"), ((6, 130), square, 2, false), 2),
     ];
-    for (name, clip, reorder_depth) in clips {
+    for ((name, clip, places), said, reorder_depth) in clips {
         let sets = ParameterSets::of_record(&clip.extradata).unwrap();
         let sps = Sps::read(sets.sps[0]).unwrap();
-        let mut decoder = VideoDecoder::new(VideoCodec::H264, &clip.extradata, LIMITS, 1).unwrap();
-        let frames = pictures(&mut decoder, &clip).unwrap();
-        for frame in &frames {
-            let size = (sps.visible_rect.width, sps.visible_rect.height);
-            assert_eq!(size, (frame.width(), frame.height()), "{name}");
-            assert_eq!(sps.pixel_aspect, frame.pixel_aspect(), "{name}");
-            let ColorSpace {
-                matrix, full_range, ..
-            } = frame.color_space();
-            let colors = (sps.matrix, sps.is_full_range);
-            assert_eq!(colors, (matrix, full_range), "{name}");
-        }
+        let read = (
+            (sps.visible_rect.width, sps.visible_rect.height),
+            sps.pixel_aspect.unwrap(),
+            sps.matrix,
+            sps.is_full_range,
+        );
+        assert_eq!(read, said, "{name}");
         assert!(sps.samples.is_8_bit_420(), "{name}");
         assert_eq!(sps.has_fields, name == "h264_interlaced", "{name}");
-        // Each has its packet's place for a time.
-        let shown: Vec<_> = frames
-            .iter()
-            .map(|frame| frame.timestamp() as usize / 10)
-            .collect();
-        assert!(depth(&shown) <= sps.reorder_depth, "{name}, {shown:?}");
         assert_eq!(sps.reorder_depth, reorder_depth, "{name}");
-        // A decoder of the record made of them gives as many.
-        let record = sets.to_record(length_bytes(&clip.extradata)).unwrap();
-        let mut decoder = VideoDecoder::new(VideoCodec::H264, &record, LIMITS, 1).unwrap();
-        assert_eq!(pictures(&mut decoder, &clip).unwrap().len(), frames.len());
+        assert!(depth(&places) <= reorder_depth, "{name}");
     }
     let clip = clip!("h264_10bit");
     let sets = ParameterSets::of_record(&clip.extradata).unwrap();

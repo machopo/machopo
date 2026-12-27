@@ -10,8 +10,8 @@ use crate::error::Error;
 use crate::ffi::{self, VADRMPRIMESurfaceDescriptor, VAStatus, VASurfaceID};
 use crate::frame::RawFrame;
 use crate::hardware::{DeviceContext, HardwareDecoder, IsForGpu, ON_THE_GPU, VisibleRect};
-use crate::libva::{self, VaDisplay};
-use crate::video::{ColorSpace, VideoCodec, VideoLimits, pixel_aspect_of};
+use crate::libva::{self, VaDisplay, VideoCodec};
+use crate::video::{ColorSpace, VideoLimits};
 
 pub struct VaapiVideoDecoder {
     decoder: HardwareDecoder,
@@ -23,7 +23,6 @@ impl VaapiVideoDecoder {
     /// of what is decoded, blocks that are cropped among it: the memory of each
     /// picture is as large.
     pub fn new(
-        extradata: &[u8],
         display: &Arc<VaDisplay>,
         limits: VideoLimits,
         is_for_gpu: IsForGpu,
@@ -32,7 +31,7 @@ impl VaapiVideoDecoder {
             return Err(Error::Unsupported);
         }
         let device = device_context(display)?;
-        let decoder = HardwareDecoder::new(VideoCodec::Vp9, extradata, device, limits, is_for_gpu)?;
+        let decoder = HardwareDecoder::new(device, limits, is_for_gpu)?;
         Ok(Self {
             decoder,
             display: Arc::clone(display),
@@ -208,11 +207,6 @@ impl VaapiVideoFrame {
         self.visible
     }
 
-    /// How wide a pixel is, and how high, if the stream says so.
-    pub fn pixel_aspect(&self) -> Option<(u32, u32)> {
-        pixel_aspect_of(self.frame.fields())
-    }
-
     /// Its packet's.
     pub fn timestamp(&self) -> i64 {
         self.frame.fields().pts
@@ -330,7 +324,7 @@ mod tests {
     #[test]
     fn a_display_is_let_go_of() {
         for display in displays() {
-            let made = VaapiVideoDecoder::new(&[], &display, LIMITS, |_, _| true);
+            let made = VaapiVideoDecoder::new(&display, LIMITS, |_, _| true);
             assert_eq!(made.is_ok(), display.decodes(VideoCodec::Vp9));
             // The decoder has two, its own and FFmpeg's.
             let has = 2 * usize::from(made.is_ok());

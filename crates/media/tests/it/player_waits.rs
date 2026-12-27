@@ -5,7 +5,7 @@
 use std::sync::Arc;
 
 use ipc::TimeTicks;
-use media::{Error, MediaThreads, PlayerEvent, Ready, VideoPixels};
+use media::{Error, MediaThreads, PlayerEvent, Ready, Tracks, VideoPixels};
 
 use crate::files::data;
 use crate::hardware::{Hardware, Kind};
@@ -13,7 +13,8 @@ use crate::mp4::RATE;
 use crate::mp4_pictures::Movie;
 use crate::player_seek::until_sought;
 use crate::player_video::{Cinema, FRAMES, LONG, Parts, hardware, times};
-use crate::video_decoder::{content, expected, pictures};
+use crate::speaker::Slow;
+use crate::video_decoder::{Real, content, is_same};
 
 /// How many pictures it has.
 const COUNT: usize = 99;
@@ -200,11 +201,12 @@ fn there_may_be_none_from_the_start() {
 /// as well.
 #[test]
 fn this_process_goes_on_at_once() {
-    let [decoded, _] = expected(&pictures().1);
+    let Real { name, decoded, .. } = Real::of_this_process();
+    let file = media::open(Slow::whole(data(name)), Tracks::Sound).unwrap();
     let is_own = |cinema: &Cinema, at: usize| {
         let seen = cinema.screen.until_seen(decoded[at].0);
         assert!(matches!(seen.pixels, VideoPixels::InMemory(_)), "{at}");
-        assert!(content(&seen) == decoded[at].1, "{at}");
+        assert!(is_same(&content(&seen), &decoded[at].1), "{at}");
     };
     let goes: [Option<fn(&Hardware)>; 3] =
         [None, Some(Hardware::goes), Some(Hardware::is_replaced)];
@@ -213,8 +215,7 @@ fn this_process_goes_on_at_once() {
         if goes_as_it_plays.is_none() {
             hardware.goes();
         }
-        let bytes = data("pictures.mp4");
-        let rate = 22_050;
+        let (bytes, rate) = (data(name), file.rate());
         let of = decoded.iter().map(|(time, _)| *time).collect();
         let mut cinema = Parts::of(bytes, Some(hardware.clone())).plays(of, rate);
         cinema.told.until(Ready::Enough);
