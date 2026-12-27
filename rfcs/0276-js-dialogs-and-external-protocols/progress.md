@@ -10,7 +10,8 @@
 | 1b. `ui` 的文字框、按鈕、勾選框，和用 `Tab` 走訪焦點 | ✅ | 2026-12-27 |
 | 1c. 三個方法、同步的訊息、Browser 的規則、hang monitor | ✅ | 2026-12-27 |
 | 1d. 對話框的卡片，情境，整段的檢查 | ✅ | 2026-12-27 |
-| 2. 自動化和 WebDriver | | |
+| 2a. CDP 的事件和命令，machopodriver 的 `unhandledPromptBehavior` | ✅ | 2026-12-27 |
+| 2b. WebDriver 的四個指令，情境的指令 | ✅ | 2026-12-27 |
 | 3. 外部網址（先接 macOS） | | |
 | 4. 外部網址的 Windows 和 Linux | | |
 
@@ -33,6 +34,11 @@
 | 卡片：標題的每一種、訊息截到 24 行、位置、窄的和矮的視窗、按鈕和鍵盤、焦點、換下一個對話框 | `cargo test -p shell --lib javascript_dialog` |
 | 接進視窗：疊放順序、點擊、輸入法、網址列、切分頁、選單、側邊欄和氣泡在上面、每一種開分頁的方法、自動化時不顯示 | `cargo test -p shell --test it browser_view::`；`cargo test -p shell --lib browser_window` |
 | 使用者看到的整條路：三個對話框的滑鼠和鍵盤、切分頁、背景的、導覽、關分頁、兩種版面 | `python3 scripts/test.py scenarios javascript-dialogs`；加 `--window` 是真的視窗 |
+| CDP：誰聽得到、每一種回答、先回答的算、沒有人聽時取消（`Page.disable`、detach、斷線）、和視窗一起問的、輸入、導覽、別的分頁和別的 process 的 iframe 的 session | `cargo test -p shell --test it javascript_dialogs::`；`cargo test -p browser --test it javascript_dialogs`；`cargo test -p protocol --test it automation` |
+| CDP 的對話框和 Chrome 一樣 | `python3 scripts/test.py cdp dialogs` |
+| machopodriver 的 `unhandledPromptBehavior`、指令進行中出現的對話框、四個對話框指令 | `cargo test -p shell --test it webdriver::a_`；`cargo test -p driver` |
+| 四個對話框指令和 `unhandledPromptBehavior` 照規範 | `python3 scripts/test.py wdspec webdriver/tests/classic/accept_alert`（`dismiss_alert`、`get_alert_text`、`send_alert_text`，和每個目錄的 `user_prompts.py`） |
+| 情境的 `wait-dialog`、`click-dialog` | `cargo test -p shell --lib -- automation:: scenario::`；`cargo test -p shell --test it javascript_dialogs::the_dialog_shown` |
 | sandbox 沒有 `allow-modals` 的 iframe 不開對話框 | `python3 scripts/test.py wpt html/semantics/embedded-content/the-iframe-element/iframe_sandbox_block_modals-1.html`（`-2`、`-3` 一樣；`-4` 測的是 `print()`，還沒有） |
 
 ## 做過的檢查
@@ -68,7 +74,7 @@
   - `content-security-policy/inheritance/inheritance-from-initiator.sub.html?scheme=blob` 有時候 5 項失敗（`3f1d668c` 上四次有一次）。失敗時 blob 的文件沒有擋下任何圖片。照程式看，原因是 `<meta>` 加的 CSP 由 UI thread 記下，`RegisterBlobUrl` 在 IO thread 當場查：頁面剛加完就建 blob 網址時，會拿到沒有那條 CSP 的 policy。還沒有另外寫測試證實。
   - `content-security-policy/inheritance/history.sub.html` 逾時，而且幾個彈出視窗共用的跨站 renderer 因為 `UnknownLocalRoot` 被結束，頁面並沒有做錯什麼。
 - **測試數字**：`protocol`、`dom`、`dom_api`、`dom_js`、`dom_wasm`、`renderer`、`browser`、`shell` 共 5,116 個過；WPT 1,463 項沒有非預期的結果；workspace 的 clippy、`cargo fmt --check` 和 `sanity.py` 的八項過。
-- **一個測試整套一起跑時失敗**：`browser` 的 `a_renderers_video_is_decoded_in_the_gpu_process`，單獨跑六次都過，同時只跑 4 個或 8 個測試也過。它用真的顯示卡解碼，VideoToolbox 10 秒內沒交出畫面就當成解碼器沒了（`viz` 的 `video_toolbox_video_decoder.rs` 的 `NEVER`）。和這一步無關：同一天稍早整套是過的，後來拿開始做這份 RFC 之前編的測試執行檔跑三次，也是同一個失敗。為什麼那時解碼變慢還不知道。
+- **一個測試整套一起跑時失敗**：`browser` 的 `a_renderers_video_is_decoded_in_the_gpu_process`，單獨跑六次都過，同時只跑 4 個或 8 個測試也過。它用真的顯示卡解碼，VideoToolbox 10 秒內沒交出畫面就當成解碼器沒了（`viz` 的 `video_toolbox_video_decoder.rs` 的 `NEVER`）。和這一步無關：同一天稍早整套是過的，後來拿開始做這份 RFC 之前編的測試執行檔跑三次，也是同一個失敗。原因後來找到了，寫在最下面第 2 階段整段的檢查。
 
 ### 1d（2026-12-27，macOS，Apple M4）
 
@@ -95,3 +101,48 @@
   - `the-dialog-element/inertness-with-modal-dialogs-and-iframes.html` 7 項失敗：`<dialog>` 用 `showModal()` 打開後，選取它裡面的文字，`toString()` 是空字串。
   - `iframe_sandbox_navigation_download_allow_downloads.sub.tentative.html` 的 `<object>` 那一項逾時（預期是失敗）。
   - 其餘是預期寫失敗、現在會過的：sandbox 的下載、彈出視窗和 CSP。
+
+### 2a（2026-12-27，macOS，Apple M4）
+
+- **接上了**：自動化時，有開了 `Page` 的連線，頁面就停在對話框裡等它回答；machopodriver 照 `unhandledPromptBehavior` 處理沒有回答的對話框。
+- **和 Chrome 152 比**（`test.py cdp dialogs`）：每種對話框、每種回答、子 frame 的、導覽關掉的、沒有對話框時的錯誤。剩下 14 處不同，都在清單裡附了理由：10 處是 `hasBrowserHandler`（拿來比的 Chrome 會顯示對話框，machopo 的自動化不會），取消時的 `userInput` 和缺參數時的錯誤文字各 2 處。
+- **比的時候發現決定 2 的前提不對**：Chrome 不擋不同 origin 的 iframe 的對話框。決定 2 因此改了，程式見下面的 2b。
+- **弄壞程式**（`mutants-2a.toml`）：64 條都抓到。
+  - 第一輪 67 條漏了 11 條。九條補了測試，主要是別的分頁、別的 process 的 iframe、沒開 `Page` 的 session 不能插手，和最後一個在聽的連線用三種方式離開。
+  - 兩條弄壞的是多餘的程式，拿掉了。補測試之後還漏的兩條，一條也是多餘的程式（子 frame 的 session 本來就不會記成開了 `Page`），另一條是 spec 跑錯了測試指令。
+  - 改完之後重跑了受影響的 34 條，其餘 30 條之前就抓到了，它們的程式後來沒有再改。
+- **一個測試不穩定**：`a_command_ends_as_a_dialog_opens` 在機器很忙時 40 次失敗 1 次。滑鼠按下時打開對話框，指令就先回答，「放開」照樣送出去但沒有人等它；測試馬上讀頁面的記錄，可能比「放開」早到。改成等到記錄出現，6 個並行共跑 60 次都過。
+- **WPT**：文字裡用到這三個方法的檔案、`html/webappapis/timers/` 和 `iframe_sandbox_block_modals-1` 到 `-3`，184 項沒有非預期的結果。
+- **wdspec**：跑了 8 個目錄，948 項裡 11 項非預期，都是 `user_prompts.py` 的 `test_ignore`，從 FAIL 變成 ERROR。前一項用 `ignore` 留著對話框，收掉它要用 2b 的指令，下一項的準備就失敗了。2b 做完後都通過。
+- **測試數字**：`protocol`、`driver`、`browser` 1,135 個過（`browser` 用 `--test-threads 4`），`shell` 1,365 個過；情境 `javascript-dialogs`、`popup-blocker` 過；clippy、`cargo fmt --check` 和 `sanity.py` 的八項過。
+
+### 2b（2026-12-27，macOS，Apple M4）
+
+- **先照改過的決定 2 改程式**：跨 origin 的 iframe 的對話框照樣顯示，標題寫「An embedded page at … says」。
+  - Browser 只拿掉一個檢查。iframe 被移除、換頁、renderer 結束時關掉對話框的程式本來就有，補了測試。
+  - 情境加了一段：別的網站的 iframe 問問題，外面的頁面照常畫。
+  - `mutants-1c.toml` 拿掉 5 條、加 4 條、改 1 條，現在 101 條；新的和改過的 5 條都抓到。
+  - `test.py cdp dialogs` 加了跨網站 iframe 的，現在 15 處不同，都附了理由（11 處是 `hasBrowserHandler`）。
+- **machopodriver 的四個指令**：Accept Alert、Dismiss Alert、Get Alert Text、Send Alert Text。
+- **情境的指令**：`wait-dialog`、`click-dialog`（`details.md` 的「自動化」）。`javascript-dialogs.txt` 不再寫死按鈕的座標，也不用靠比截圖知道對話框出現了沒有；每一種卡片仍然各比一次。
+- **wdspec**：四個目錄 48 項全部通過，加進了清單。有對話框的另外 39 個檔案 763 項裡，659 項從預期失敗變成通過，36 份預期檔整份刪掉。剩下的 30 項和對話框無關，理由寫在預期檔裡：
+  - `element_click` 的 18 項用 Get Active Element 看結果，machopodriver 還沒有。
+  - `fullscreen_window` 的 6 項看非標準的 `window.fullScreen`。
+  - `get_all_cookies` 的 6 項要 `sameSite` 是 `None`，machopodriver 照 chromedriver 回答 `Lax`。
+- **弄壞程式**（`mutants-2b.toml`）：34 條都抓到。
+- **做到一半改的一處**：`click-dialog` 原本算「給了輸入」，後面接 `wait-change` 時會在點之前先問網頁，而對話框開著時網頁答不了，會等到逾時。改成不算。
+- **自己寫的一個測試不穩定**：`the_page_goes_on_under_another_sites_dialog` 100 次失敗 9 次，換了更快的跑法才看到。
+  - iframe 的 script 在對話框關掉後送 `postMessage`，但等著的導覽同時 commit，舊文件排好的訊息就跟著不見（多等 2 秒也不會來）。
+  - 送給別的 process 的視窗，訊息本來就是送出者的一個 task，文件換掉就沒有了，所以不是程式錯。
+  - 測試不再看那個訊息。改完跑 400 次都過，相關的 2 條 mutation 重跑也都抓到。
+
+### 第 2 階段整段（2026-12-27，macOS，Apple M4）
+
+- `cargo test --workspace`：10,719 個過，2 個測試失敗，都不是這一階段造成的：`browser` 的 `a_renderers_video_is_decoded_in_the_gpu_process` 和 `net` 的 `wss_handshake_uses_additional_trust_anchor_host_mapping_and_sec_fetch_headers`。
+  - **原因**：抽樣看到，macOS 第一次驗證憑證時會列出執行檔所在的目錄（`CFBundleGetMainBundle`）。測試的執行檔在 `target/debug/deps`，開發機上那裡有 66 萬個檔案。
+  - **同一個執行檔放到空的目錄**：`net` 的從 1.2 秒變成 0.03 秒，影像解碼的從 3.8 秒變成 0.07 秒（這個只量了時間，沒有抽樣），`browser` 整套從 106 秒變成 14 秒、全部通過。
+  - 平常一起跑時大家都在讀那個目錄，就超過測試的期限。`cargo clean` 之後會好。
+- clippy、`cargo fmt --check`、`sanity.py` 的八項、`protocol_overview.py --check` 過。
+- `test.py boundary`：84 個都和預期一樣；`--explore 20` 的 20 個新 seed 都過。
+- 情境：`javascript-dialogs`、`popup-blocker`、`storage-access` 都過；前兩個加 `--window` 也過。
+- WPT：`iframe_sandbox_block_modals-1` 到 `-3` 和 `html/webappapis/timers/`，68 項沒有非預期的結果。

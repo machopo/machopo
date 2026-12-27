@@ -1,8 +1,6 @@
 # alert(), confirm() and prompt(): the card on the page, its buttons and
 # keys, and what the page is told. Script waits for the answer, so while a
-# dialog is open nothing can be asked about the page: `now`, and points. The
-# card is 448 wide in the middle of the page, from 4 above its top (70 here):
-# OK is at (570, y), Cancel at (485, y).
+# dialog is open nothing can be asked about the page: `now`, and points.
 window size=800x600 javascript-dialogs=on
 navigate-site a.localhost pages/javascript-dialogs.html
 wait-loaded
@@ -11,43 +9,39 @@ wait-text #result "nothing yet"
 # alert(): Enter closes it, and the script goes on.
 capture page
 click #alert
+wait-dialog "Saved.\nNothing else to do."
 expect-differs page
 screenshot alert now
 # The page under it gets neither the click (on "confirm") nor the key.
 click-at 125 392
 key Tab
 key Enter
+wait-dialog none
 wait-text #result "alert closed"
 # So does its button.
 click #reset
 wait-text #result "nothing yet"
-capture page
 click #alert
-expect-differs page
-click-at 570 176
+click-dialog ok
 wait-text #result "alert closed"
 
 # confirm(): OK is true, Cancel and Escape false.
 capture page
 click #confirm
+wait-dialog "Delete this file?"
 expect-differs page
 screenshot confirm now
 key Enter
 wait-text #result "confirm: true"
-capture page
 click #confirm
-expect-differs page
+wait-dialog "Delete this file?"
 key Escape
 wait-text #result "confirm: false"
-capture page
 click #confirm
-expect-differs page
-click-at 570 158
+click-dialog ok
 wait-text #result "confirm: true"
-capture page
 click #confirm
-expect-differs page
-click-at 485 158
+click-dialog cancel
 wait-text #result "confirm: false"
 # Tab goes from OK around to Cancel. There, Enter is still OK on macOS, and
 # Cancel elsewhere; Space is Cancel on each.
@@ -78,6 +72,7 @@ wait-text #result "confirm: false"
 # prompt(): what is in the field, all of it selected at first.
 capture page
 click #prompt
+wait-dialog "What is its name?"
 expect-differs page
 screenshot prompt now
 type "a new"
@@ -86,16 +81,26 @@ wait-text #result "prompt: a new"
 capture page
 click #prompt
 expect-differs page
-# After its last letter.
+# After its last letter: the field is over the buttons, OK's at the right.
 click-at 560 160
 type " one"
-click-at 570 200
+click-dialog ok
 wait-text #result "prompt: untitled one"
-capture page
 click #prompt
-expect-differs page
+wait-dialog "What is its name?"
 key Escape
 wait-text #result "prompt: null"
+
+# Another site's frame asks as itself, and the page around it goes on.
+capture page
+click #embedded
+wait-text #result "embedded asks"
+wait-dialog "Continue?"
+expect-differs page #result
+expect-differs page
+screenshot embedded now
+key Enter
+wait-text #result "embedded heard: true"
 
 # A long message scrolls over the buttons, which stay.
 capture page
@@ -105,13 +110,12 @@ capture long-top now
 wheel-at 400 300 0 60
 expect-differs long-top
 screenshot long-scrolled now
-key Enter
+click-dialog ok
 wait-text #result "long closed"
 
 # The address field works while one is open, and gives the keys back to it.
-capture page
 click #prompt
-expect-differs page
+wait-dialog "What is its name?"
 key primary+l
 type "elsewhere"
 screenshot address-field now
@@ -123,27 +127,28 @@ wait-text #result "prompt: typed"
 
 # Leaving the page's tab: a confirm is canceled; an alert lets the script go
 # on, and is there when the tab is shown again.
-capture page
 click #confirm
-expect-differs page
+wait-dialog "Delete this file?"
 key primary+t
 wait-title "about:blank"
+wait-dialog none
 navigate-site a.localhost pages/javascript-dialogs-front.html
 wait-loaded
 key ctrl+shift+Tab
 wait-title "Dialogs"
 wait-text #result "confirm: false"
-capture page
+wait-dialog none
 click #alert
-expect-differs page
+wait-dialog "Saved.\nNothing else to do."
 key ctrl+shift+Tab
 wait-title "Front"
+wait-dialog none
 key ctrl+shift+Tab
 wait-title "Dialogs"
 wait-text #result "alert closed"
-capture alert-back now
+wait-dialog "Saved.\nNothing else to do."
 key Enter
-expect-differs alert-back
+wait-dialog none
 
 # One opened while the tab isn't in front: the same. The page in front hears
 # that it went on: back any sooner, the confirm may be shown.
@@ -152,13 +157,14 @@ wait-text #result "waiting"
 key ctrl+shift+Tab
 wait-title "Front"
 wait-text #heard "went on behind: false"
+wait-dialog none
 key ctrl+shift+Tab
 wait-title "Dialogs"
 wait-text #result "went on behind: false"
+wait-dialog "From behind."
 screenshot from-behind
-capture alert-back now
 key Enter
-expect-differs alert-back
+wait-dialog none
 
 # Beside a sidebar.
 key primary+shift+,
@@ -173,13 +179,12 @@ capture sidebar now
 key primary+shift+,
 expect-differs sidebar
 screenshot prompt-moved now
-click-at 570 200
+click-dialog ok
 wait-text #result "prompt: untitled"
 
 # A page that leaves and then says so is read first.
-capture page
 click #away
-expect-differs page
+wait-dialog "Leaving next."
 screenshot leaving now
 key Enter
 wait-title "two"
@@ -187,17 +192,17 @@ wait-title "two"
 # Another page asked for, or the tab closed: the dialog goes with the page.
 navigate-site a.localhost pages/javascript-dialogs.html
 wait-loaded
-capture page
 click #confirm
-expect-differs page
+wait-dialog "Delete this file?"
 navigate-site a.localhost pages/nav-two.html
 wait-loaded
 wait-title "two"
+wait-dialog none
 screenshot gone
 navigate-site a.localhost pages/javascript-dialogs.html
 wait-loaded
-capture page
 click #confirm
-expect-differs page
+wait-dialog "Delete this file?"
 key primary+w
 wait-title "Front"
+wait-dialog none

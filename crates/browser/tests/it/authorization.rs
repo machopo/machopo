@@ -2459,10 +2459,11 @@ fn a_dialog_of_a_sandboxed_frame_or_through_another_root_is_refused() {
     world.shutdown();
 }
 
-/// Another site's frame shows none, whatever is open; its frames wait for
-/// the page's, as the page itself does.
+/// A tab has one dialog, whichever renderer's: another site's frame waits
+/// for the page's as the page itself does, and one of its own takes that
+/// one's place.
 #[test]
-fn a_cross_site_frame_shows_no_dialog_and_waits_for_the_pages() {
+fn a_cross_site_frame_waits_for_the_pages_dialog_or_takes_its_place() {
     let srv = simple_server();
     let mut world = DetachedWorld::new();
     let tab = world.new_tab();
@@ -2484,27 +2485,6 @@ fn a_cross_site_frame_shows_no_dialog_and_waits_for_the_pages() {
     let shown = world.tabs[tab].javascript_dialog().expect("shows").id;
     world.clear_heard(a.renderer);
     world.clear_heard(b.renderer);
-    world.send_from(
-        b.renderer,
-        Some(b.local_root),
-        run_modal_dialog(2, b.frame, JavaScriptDialogType::Alert),
-    );
-    assert_eq!(
-        dialog_replies(&world, b.renderer),
-        [(2, JavaScriptDialogReply::Canceled)]
-    );
-    assert_eq!(world.tabs[tab].javascript_dialog().unwrap().id, shown);
-    assert!(
-        world.heard_for(a.renderer).iter().any(|(_, msg)| matches!(
-            msg,
-            RendererMsg::AddMessageToConsole { frame, text, .. }
-                if *frame == a.frame
-                    && text.starts_with("A different origin subframe tried to create a JavaScript dialog. ")
-                    && text.ends_with("feature/5148698084376576 for more details.")
-        )),
-        "the page's console says so: {:?}",
-        world.heard_for(a.renderer)
-    );
 
     // Even one the user started, in a frame.
     let to = srv.url_for_host("b.test", "/c");
@@ -2544,8 +2524,31 @@ fn a_cross_site_frame_shows_no_dialog_and_waits_for_the_pages() {
         !world.tabs[tab].frame_tree().held_navigations().is_empty()
     }));
     assert_eq!(commits(&world), 0);
-    world.tabs[tab].respond_javascript_dialog(shown, JavaScriptDialogReply::Canceled);
+
+    world.send_from(
+        b.renderer,
+        Some(b.local_root),
+        run_modal_dialog(2, b.frame, JavaScriptDialogType::Confirm),
+    );
+    assert_eq!(
+        dialog_replies(&world, a.renderer),
+        [(1, JavaScriptDialogReply::Canceled)]
+    );
+    let dialog = world.tabs[tab].javascript_dialog().expect("shows").clone();
+    assert_ne!(dialog.id, shown);
+    assert_eq!(dialog.origin.ascii_serialization(), {
+        let url = url::Url::parse(&srv.url_for_host("b.test", "/")).unwrap();
+        url.origin().ascii_serialization()
+    });
+    assert!(!dialog.same_origin_as_main_frame);
     world.settle();
+    assert_eq!(commits(&world), 0, "waits for this one now");
+    let accepted = JavaScriptDialogReply::Accepted {
+        user_input: protocol::BoundedDialogText::default(),
+    };
+    world.tabs[tab].respond_javascript_dialog(dialog.id, accepted.clone());
+    world.settle();
+    assert_eq!(dialog_replies(&world, b.renderer), [(2, accepted)]);
     assert_eq!(commits(&world), 1);
     world.shutdown();
 }

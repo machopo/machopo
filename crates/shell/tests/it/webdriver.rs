@@ -7,7 +7,7 @@ use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::time::{Duration, Instant};
 
-use net::test_server::{Route, TestServer};
+use net::test_server::{Gate, Route, TestServer};
 use serde_json::{Value, json};
 
 /// A driver for the `machopo` this test was built with.
@@ -2161,5 +2161,445 @@ fn fullscreen_window_and_set_window_rect_exit_fullscreen() {
         (404, "no such window".into())
     );
     ok(session.post("/window", json!({ "handle": second })));
+    session.delete();
+}
+
+/// An answer that a dialog that says `text` is open.
+fn unexpected_dialog(answer: (u16, Value), text: &str) {
+    assert_eq!(answer.0, 500, "{}", answer.1);
+    let value = &answer.1["value"];
+    assert_eq!(value["error"], "unexpected alert open", "{value}");
+    assert_eq!(value["data"], json!({ "text": text }));
+    assert_eq!(value["message"], format!("{{Alert text : {text}}}"));
+}
+
+/// The dialog a command's script opens ends the command, with no value; the
+/// next about the page finds it, and it closes or stays, and the command
+/// fails or goes on, as `unhandledPromptBehavior` says. Those about the
+/// session and its windows leave it.
+#[test]
+fn a_dialog_is_handled_as_the_session_says() {
+    let server = server(&[(
+        "/",
+        Route::ok("text/html", "<!DOCTYPE html><title>Page</title>"),
+    )]);
+    let addr = driver();
+    for (behavior, fails, entered) in [
+        (Value::Null, true, Some(Value::Null)),
+        (json!("dismiss and notify"), true, Some(Value::Null)),
+        (json!("dismiss"), false, Some(Value::Null)),
+        (json!("accept"), false, Some(json!("entered"))),
+        (json!("accept and notify"), true, Some(json!("entered"))),
+        (json!("ignore"), true, None),
+        (
+            json!({ "prompt": "accept", "default": "ignore" }),
+            false,
+            Some(json!("entered")),
+        ),
+        (
+            json!({ "alert": "accept", "default": "ignore" }),
+            true,
+            None,
+        ),
+    ] {
+        let asked = match &behavior {
+            Value::Null => json!({}),
+            behavior => json!({ "unhandledPromptBehavior": behavior }),
+        };
+        let (session, capabilities) = Session::new(addr, asked);
+        let told = &capabilities["unhandledPromptBehavior"];
+        match &behavior {
+            Value::Null => assert_eq!(told, "dismiss and notify"),
+            behavior => assert_eq!(told, behavior),
+        }
+        ok(session.navigate(&server.url("/")));
+        let ask = "window.got = 'waits'; got = prompt('cheese', 'entered'); return 'done'";
+        assert_eq!(ok(session.execute(ask)), Value::Null, "{behavior}");
+
+        ok(session.post("/timeouts", json!({ "script": 20000 })));
+        assert_eq!(session.get("/timeouts")["script"], 20000);
+        let window = session.get("/window");
+        assert_eq!(session.get("/window/handles"), json!([window]));
+        ok(session.post("/window", json!({ "handle": window })));
+
+        let title = session.call("GET", "/title", None);
+        if fails {
+            unexpected_dialog(title, "cheese");
+        } else {
+            assert_eq!(ok(title), "Page");
+        }
+        let got = session.execute("return got");
+        match entered {
+            Some(entered) => assert_eq!(ok(got), entered, "{behavior}"),
+            None => {
+                unexpected_dialog(got, "cheese");
+                unexpected_dialog(session.navigate(&server.url("/")), "cheese");
+            }
+        }
+        session.delete();
+    }
+}
+
+impl Session {
+    fn alert_text(&self) -> (u16, Value) {
+        self.call("GET", "/alert/text", None)
+    }
+
+    fn send_alert_text(&self, text: &str) -> (u16, Value) {
+        self.post("/alert/text", json!({ "text": text }))
+    }
+
+    /// Accept Alert, or Dismiss Alert.
+    fn close_alert(&self, how: &str) -> (u16, Value) {
+        self.call("POST", &format!("/alert/{how}"), None)
+    }
+
+    /// Each of the four commands about a dialog fails, with `why`.
+    fn no_alert(&self, why: &str) {
+        for answer in [
+            self.alert_text(),
+            self.send_alert_text("x"),
+            self.close_alert("accept"),
+            self.close_alert("dismiss"),
+        ] {
+            assert_eq!(error(answer), (404, why.into()));
+        }
+    }
+
+    /// Script opens a dialog, whose answer is to be `got`.
+    fn ask(&self, dialog: &str) {
+        let ask = format!("window.got = 'waits'; got = {dialog}");
+        assert_eq!(ok(self.execute(&ask)), Value::Null);
+    }
+
+    /// What script had for the last dialog it opened.
+    fn got(&self) -> Value {
+        ok(self.execute("return got === undefined ? 'nothing' : got"))
+    }
+}
+
+/// The four commands about a dialog: its text, what `prompt()`'s field is
+/// to have, and its two ends. The session's `unhandledPromptBehavior` leaves
+/// the dialog to them.
+#[test]
+fn a_dialog_is_read_typed_into_and_closed() {
+    let server = server(&[(
+        "/",
+        Route::ok("text/html", "<!DOCTYPE html><title>Page</title>"),
+    )]);
+    let (session, _) = Session::new(driver(), json!({ "unhandledPromptBehavior": "accept" }));
+    ok(session.navigate(&server.url("/")));
+    session.no_alert("no such alert");
+
+    for (dialog, how, got) in [
+        ("alert('says')", "accept", json!("nothing")),
+        ("alert('says')", "dismiss", json!("nothing")),
+        ("confirm('says')", "accept", json!(true)),
+        ("confirm('says')", "dismiss", json!(false)),
+        ("prompt('says', 'default')", "accept", json!("default")),
+        ("prompt('says')", "accept", json!("")),
+        ("prompt('says', 'default')", "dismiss", Value::Null),
+    ] {
+        session.ask(dialog);
+        assert_eq!(ok(session.alert_text()), "says", "{dialog}");
+        if !dialog.starts_with("prompt") {
+            assert_eq!(
+                error(session.send_alert_text("x")),
+                (400, "element not interactable".into())
+            );
+        }
+        assert_eq!(ok(session.close_alert(how)), Value::Null, "{dialog}");
+        session.no_alert("no such alert");
+        assert_eq!(session.got(), got, "{dialog}, {how}");
+    }
+
+    // The text is the whole of the field's, the last one sent, and the
+    // dialog's own: the next starts over.
+    for text in ["typed", "", " two\tw\u{f6}rds "] {
+        session.ask("prompt('says', 'default')");
+        assert_eq!(ok(session.send_alert_text("another")), Value::Null);
+        assert_eq!(ok(session.send_alert_text(text)), Value::Null);
+        assert_eq!(ok(session.alert_text()), "says");
+        ok(session.close_alert("accept"));
+        assert_eq!(session.got(), text);
+    }
+    session.ask("prompt('says', 'default')");
+    ok(session.send_alert_text("typed"));
+    ok(session.close_alert("dismiss"));
+    assert_eq!(session.got(), Value::Null);
+    session.ask("prompt('says', 'default')");
+    let bad = session.post("/alert/text", json!({ "text": 1 }));
+    assert_eq!(error(bad), (400, "invalid argument".into()));
+    ok(session.close_alert("accept"));
+    assert_eq!(session.got(), "default");
+
+    // The next command's handler accepts it as Accept Alert does.
+    session.ask("prompt('says', 'default')");
+    ok(session.send_alert_text("typed"));
+    assert_eq!(session.got(), "typed");
+    session.delete();
+}
+
+/// A dialog is the window's, whichever of its frames is the current one, or
+/// was, and whichever opened it, another site's too; a closed window has
+/// none, nor is it one.
+#[test]
+fn a_dialog_is_the_windows() {
+    let page = "<!DOCTYPE html><iframe></iframe>";
+    let server = server(&[
+        ("/", Route::ok("text/html", page)),
+        ("/child", Route::ok("text/html", "<!DOCTYPE html>Child")),
+    ]);
+    let (session, _) = Session::new(driver(), json!({}));
+    ok(session.navigate(&server.url("/")));
+    let child = server.url_for_host("localhost", "/child");
+    let load = "const f = document.querySelector('iframe'); \
+                f.onload = () => arguments[1](); f.src = arguments[0]";
+    ok(session.post("/execute/async", json!({ "script": load, "args": [child] })));
+    ok(session.post("/frame", json!({ "id": 0 })));
+    session.ask("confirm('of the child')");
+    assert_eq!(ok(session.alert_text()), "of the child");
+    ok(session.close_alert("accept"));
+    assert_eq!(session.got(), true);
+
+    // The page takes the frame away, and asks.
+    ok(session.post("/frame", json!({ "id": null })));
+    let listen = "onmessage = () => { \
+                    document.querySelector('iframe').remove(); confirm('of the page') }";
+    ok(session.execute(listen));
+    ok(session.post("/frame", json!({ "id": 0 })));
+    session.execute("parent.postMessage('go', '*')");
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let text = loop {
+        assert!(Instant::now() < deadline, "the page never asks");
+        let (status, answer) = session.alert_text();
+        if status == 200 {
+            break answer["value"].clone();
+        }
+        assert_eq!(answer["value"]["error"], "no such alert");
+    };
+    assert_eq!(text, "of the page");
+    ok(session.close_alert("dismiss"));
+    session.no_alert("no such alert");
+
+    let other = ok(session.post("/window/new", json!({ "type": "tab" })));
+    ok(session.post("/window", json!({ "handle": other["handle"] })));
+    ok(session.call("DELETE", "/window", None));
+    session.no_alert("no such window");
+    session.delete();
+}
+
+/// A dialog ends whatever command its script runs in, or that waits for the
+/// page: a click (whose button is let go of all the same), keys, a
+/// navigation's load, an asynchronous script; but a screenshot is of
+/// nothing, and fails.
+#[test]
+fn a_command_ends_as_a_dialog_opens() {
+    let server = server(&[
+        (
+            "/",
+            Route::ok(
+                "text/html",
+                "<!DOCTYPE html><title>Page</title><style>div { height: 40px }</style>\
+                 <div id=click onclick=\"log.push(confirm('click'))\"></div>\
+                 <div id=down onmousedown=\"log.push(confirm('down'))\"\
+                 onmouseup=\"log.push('up')\"></div>\
+                 <input id=text onkeydown=\"log.push(confirm('key'))\">\
+                 <script>window.log = []</script>",
+            ),
+        ),
+        (
+            "/asks",
+            Route::ok(
+                "text/html",
+                "<!DOCTYPE html><title>Asks</title><script>window.log = [confirm('load')]</script>",
+            ),
+        ),
+    ]);
+    let addr = driver();
+    let (session, _) = Session::new(
+        addr,
+        json!({ "unhandledPromptBehavior": "accept and notify" }),
+    );
+    ok(session.navigate(&server.url("/")));
+    let ended = |answer: (u16, Value), text: &str| {
+        assert_eq!(ok(answer), Value::Null);
+        unexpected_dialog(session.call("GET", "/title", None), text);
+    };
+    let click = |selector: &str| {
+        let found = element(&ok(session.find(selector)));
+        session.call("POST", &format!("/element/{found}/click"), None)
+    };
+    ended(click("#click"), "click");
+    assert_eq!(session.log(), json!([true]));
+    ended(click("#down"), "down");
+    // No one waits for the release, which a script may come before.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let mut log = Vec::new();
+    while log.len() < 2 {
+        assert!(Instant::now() < deadline, "the button stays down: {log:?}");
+        log.extend(session.log().as_array().unwrap().iter().cloned());
+    }
+    assert_eq!(log, [json!(true), json!("up")]);
+    ended(session.send_keys("#text", "a"), "key");
+    assert_eq!(session.log(), json!([true]));
+    let script = json!({ "script": "arguments[0](confirm('async'))", "args": [] });
+    ended(session.post("/execute/async", script), "async");
+    ended(session.navigate(&server.url("/asks")), "load");
+    assert_eq!(session.get("/title"), "Asks");
+    assert_eq!(session.log(), json!([true]));
+    // A screenshot waits for the page's next frame, and so for the dialog.
+    // Asked for while script is busy, as here, or, on a slow machine, with
+    // the dialog there already: it fails the same.
+    let busy = "requestAnimationFrame(() => { const end = Date.now() + 500; \
+                while (Date.now() < end); confirm('late'); })";
+    ok(session.execute(busy));
+    unexpected_dialog(session.call("GET", "/screenshot", None), "late");
+    session.delete();
+}
+
+/// A dialog the page opens as it is on its way out may end Navigate To
+/// before the next page is there, as chromedriver's, but not the
+/// navigation: the next page takes the dialog away.
+#[test]
+fn a_navigation_goes_on_over_a_dialog() {
+    let (started, asked) = (Gate::new(), Gate::new());
+    let server = server(&[
+        (
+            "/",
+            Route::ok(
+                "text/html",
+                "<!DOCTYPE html><title>Page</title><script>\
+                 fetch('/started').then(() => { fetch('/asked'); confirm('late'); })</script>",
+            ),
+        ),
+        ("/started", Route::ok("text/plain", "").held(&started)),
+        ("/asked", Route::ok("text/plain", "")),
+        (
+            "/next",
+            Route::ok("text/html", "<!DOCTYPE html><title>Next</title>")
+                .held(&asked)
+                .with_delay(Duration::from_millis(300)),
+        ),
+    ]);
+    let (session, _) = Session::new(driver(), json!({ "unhandledPromptBehavior": "dismiss" }));
+    ok(session.navigate(&server.url("/")));
+    let requested = |path: &str| {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !server
+            .requests()
+            .iter()
+            .any(|request| request.target == path)
+        {
+            assert!(Instant::now() < deadline, "no request for {path}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            requested("/next");
+            started.open();
+            requested("/asked");
+            asked.open();
+        });
+        ok(session.navigate(&server.url("/next")));
+    });
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while session.get("/title") != "Next" {
+        assert!(Instant::now() < deadline, "the next page never comes");
+    }
+    session.delete();
+}
+
+/// Switch To Parent Frame has left the frame where a dialog opens before its
+/// parent's renderer says that the parent is there.
+#[test]
+fn a_frame_is_left_as_a_dialog_opens() {
+    let server = server(&[
+        (
+            "/",
+            Route::ok("text/html", "<!DOCTYPE html><iframe src='/child'></iframe>"),
+        ),
+        ("/child", Route::ok("text/html", "<!DOCTYPE html>Child")),
+    ]);
+    let (session, _) = Session::new(
+        driver(),
+        json!({ "unhandledPromptBehavior": "accept and notify" }),
+    );
+    ok(session.navigate(&server.url("/")));
+    ok(session.post("/frame", json!({ "id": 0 })));
+    let busy = "setTimeout(() => { const end = Date.now() + 500; \
+                while (Date.now() < end); confirm('late'); })";
+    // On a slow machine the dialog is there first: the command fails, in
+    // the frame still.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        assert!(Instant::now() < deadline, "the dialog is always first");
+        assert_eq!(ok(session.execute(busy)), Value::Null);
+        let left = session.post("/frame/parent", json!({}));
+        if left.0 == 200 {
+            break;
+        }
+        unexpected_dialog(left, "late");
+    }
+    // Past the dialog, whenever it opens.
+    let at_top = loop {
+        assert!(Instant::now() < deadline, "the page never goes on");
+        let (status, answer) = session.execute("return window === top");
+        if status == 200 && answer["value"].is_boolean() {
+            break answer["value"].clone();
+        }
+    };
+    assert_eq!(at_top, true);
+    session.delete();
+}
+
+/// A window whose page asks without end is switched to (its script waits
+/// from then on, no longer canceled at once), and its dialog is the next
+/// command's.
+#[test]
+fn a_window_that_keeps_asking_is_switched_to() {
+    let server = server(&[
+        (
+            "/",
+            Route::ok("text/html", "<!DOCTYPE html><title>Page</title>"),
+        ),
+        (
+            "/asks",
+            Route::ok(
+                "text/html",
+                "<!DOCTYPE html><title>Asks</title><script>while (!confirm('?'));</script>",
+            ),
+        ),
+    ]);
+    let addr = driver();
+    let (session, _) = Session::new(
+        addr,
+        json!({ "unhandledPromptBehavior": "accept and notify" }),
+    );
+    ok(session.navigate(&server.url("/")));
+    let first = session.get("/window");
+    ok(session.execute("window.open('/asks', '', 'noopener')"));
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let second = loop {
+        let handles = session.get("/window/handles");
+        let other = handles.as_array().unwrap().iter().find(|&h| *h != first);
+        if let Some(other) = other {
+            break other.clone();
+        }
+        assert!(Instant::now() < deadline, "the window opens");
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    ok(session.post("/window", json!({ "handle": second })));
+    // The page may not have come yet.
+    let title = loop {
+        let title = session.call("GET", "/title", None);
+        if title.0 != 200 || title.1["value"] == "Asks" {
+            break title;
+        }
+        assert!(Instant::now() < deadline, "the page asks");
+    };
+    unexpected_dialog(title, "?");
+    assert_eq!(session.get("/title"), "Asks");
     session.delete();
 }

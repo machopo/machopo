@@ -60,21 +60,24 @@ use std::sync::Arc;
 use base::SequenceNumber;
 use base::numerics::{clamp_round, f32_from_f64};
 use base64::Engine;
-use browser::{ContentsEvent, PermissionChange, PermissionName, PermissionState, WebContents};
+use browser::{
+    ContentsEvent, JavaScriptDialogEvent, PermissionChange, PermissionName, PermissionState,
+    WebContents,
+};
 use crossbeam_channel::Sender;
 use gfx::{PointF, RectF};
 use ipc::TimeTicks;
 use protocol::automation::{
     self, CaptureResult, Command, DispatchKeyEvent, DispatchMouseEvent, Error, Event, EventKind,
-    INVALID_PARAMS, METHOD_NOT_FOUND, Message, Method, NavigateResult, NavigationEntry,
-    NavigationHistory, QueriedElement, QueryResult, Rect, Response, SERVER_ERROR,
-    SESSION_NOT_FOUND, TargetInfo, WindowInput, WindowState,
+    INVALID_PARAMS, JavaScriptDialogResult, METHOD_NOT_FOUND, Message, Method, NavigateResult,
+    NavigationEntry, NavigationHistory, QueriedElement, QueryResult, Rect, Response, SERVER_ERROR,
+    SESSION_NOT_FOUND, ShownJavaScriptDialog, TargetInfo, WindowInput, WindowState,
 };
 use protocol::control_channel::SendError;
 use protocol::devtools_network::{request_json, response_json, wall_time};
 use protocol::input::{InputEvent, KeyboardEvent, Modifiers, MouseButton, ScrollDelta};
 use protocol::network::{CompletionStatus, RequestDestination, ResourceRequest};
-use protocol::renderer::RendererHostMsg;
+use protocol::renderer::{JavaScriptDialogReply, JavaScriptDialogType, RendererHostMsg};
 use protocol::request::{ReplyWay, RequestFailure, Responder};
 use protocol::viz::CopyOutputResult;
 use protocol::webdriver::{ErrorKind, Locator, WebDriverCommand, WebDriverError, WebDriverValue};
@@ -83,8 +86,10 @@ use serde_json::{Value, json};
 use url::Url;
 use winit::keyboard::{Key, ModifiersState};
 
+use crate::browser_view::BrowserView;
 use crate::browser_window::BrowserWindow;
 use crate::devtools_pipe_handler::Read;
+use crate::javascript_dialog;
 
 /// machopo's one window (`Browser.getWindowForTarget`).
 const WINDOW_ID: u64 = 1;
@@ -227,8 +232,13 @@ struct Attached {
     /// `Target.setAutoAttach`: a frame that becomes a target right below
     /// this one's is given a session of its own, told on this one.
     auto_attach: bool,
-    /// `Page.enable`.
+    /// `Page.enable`, of a page's session (a frame's is its renderer's to
+    /// note): it is told of the page's navigations, and of the dialogs its
+    /// script, or a frame's in it, opens.
     page: bool,
+    /// The dialog the session was told of, which it may close (Chromium's
+    /// `PageHandler::pending_dialog_`).
+    dialog: Option<u64>,
     /// `Page.setLifecycleEventsEnabled`, which the renderer answers: noted
     /// for a new renderer of the tab.
     lifecycle: bool,
@@ -794,6 +804,52 @@ fn windows_exit_status(code: u32) -> &'static str {
     }
 }
 
+/// `event` as CDP tells it, and the dialog that may be closed from then on.
+fn dialog_event(event: JavaScriptDialogEvent) -> (Option<u64>, EventKind) {
+    match event {
+        JavaScriptDialogEvent::Opened {
+            dialog,
+            frame,
+            url,
+            embedder_shows,
+        } => {
+            let (kind, default_prompt) = match &dialog.kind {
+                JavaScriptDialogType::Alert => ("alert", ""),
+                JavaScriptDialogType::Confirm => ("confirm", ""),
+                JavaScriptDialogType::Prompt { default_value } => {
+                    ("prompt", default_value.as_str())
+                }
+            };
+            let event = EventKind::JavascriptDialogOpening {
+                url,
+                frame_id: frame.to_string(),
+                message: dialog.message,
+                kind: kind.into(),
+                has_browser_handler: embedder_shows,
+                default_prompt: default_prompt.into(),
+            };
+            (Some(dialog.id), event)
+        }
+        JavaScriptDialogEvent::Closed { frame, reply } => {
+            let (result, user_input) = match &reply {
+                JavaScriptDialogReply::Accepted { user_input } => (true, user_input.as_str()),
+                JavaScriptDialogReply::Canceled => (false, ""),
+            };
+            let event = EventKind::JavascriptDialogClosed {
+                frame_id: frame.to_string(),
+                result,
+                user_input: user_input.into(),
+            };
+            (None, event)
+        }
+    }
+}
+
+/// Chromium's `PageHandler::HandleJavaScriptDialog`, verbatim.
+fn no_dialog() -> Error {
+    Error::new(INVALID_PARAMS, "No dialog is showing")
+}
+
 fn no_target() -> Error {
     Error::new(SERVER_ERROR, "No target with given id found")
 }
@@ -818,6 +874,19 @@ fn rect(rect: RectF) -> Rect {
         width: rect.width,
         height: rect.height,
     }
+}
+
+/// The active tab's dialog, as the user sees it.
+fn shown_dialog(view: &BrowserView) -> Option<ShownJavaScriptDialog> {
+    let dialog = view.javascript_dialog()?;
+    let button = |name| view.javascript_dialog_button_rect(name).map(rect);
+    Some(ShownJavaScriptDialog {
+        title: dialog.title.clone(),
+        message: dialog.message.clone(),
+        // Not laid out yet: it doesn't show yet.
+        ok: button(javascript_dialog::OK)?,
+        cancel: button(javascript_dialog::CANCEL),
+    })
 }
 
 /// `Machopo.dispatchWindowInput`'s input as the window takes it.
@@ -996,6 +1065,7 @@ impl AutomationSession {
             contents.devtools_detach(session);
         }
         self.update_cache_disabled(browser, tab);
+        self.update_handles_dialogs(browser, tab);
         for (_, forwarded) in self.forwarded.extract_if(|(of, _), _| of == session) {
             forwarded.reply.forget();
         }
@@ -1014,6 +1084,40 @@ impl AutomationSession {
             .any(|attached| attached.tab == tab && attached.cache_disabled);
         if let Some(contents) = browser.view_mut().contents_mut(tab) {
             contents.set_cache_disabled(disabled);
+        }
+    }
+
+    /// Tells `tab`'s web contents whether a session of its page has `Page`
+    /// on: such a one hears of its dialogs and may answer them (Chromium's
+    /// `DevToolsJavaScriptDialogManager::HasEnabledPageHandlers`).
+    fn update_handles_dialogs(&self, browser: &mut BrowserWindow, tab: TabId) {
+        let handles = self
+            .sessions
+            .values()
+            .any(|attached| attached.tab == tab && attached.page);
+        if let Some(contents) = browser.view_mut().contents_mut(tab) {
+            contents.set_devtools_handles_dialogs(handles);
+        }
+    }
+
+    /// Tells the sessions that hear of dialogs what became of each tab's
+    /// (Chromium's `PageHandler::DidRunJavaScriptDialog` and
+    /// `DidCloseJavaScriptDialog`).
+    fn tell_dialogs(&mut self, browser: &mut BrowserWindow) {
+        let tabs: Vec<TabId> = browser.view().tabs().map(WebContents::tab).collect();
+        for tab in tabs {
+            let Some(contents) = browser.view_mut().contents_mut(tab) else {
+                continue;
+            };
+            for event in contents.take_javascript_dialog_events() {
+                let (id, event) = dialog_event(event);
+                for attached in self.sessions.values_mut() {
+                    if attached.tab == tab && attached.page {
+                        attached.dialog = id;
+                    }
+                }
+                self.to_pages(tab, |attached| attached.page, event);
+            }
         }
     }
 
@@ -1096,6 +1200,7 @@ impl AutomationSession {
                 parent: parent.clone(),
                 auto_attach: false,
                 page: false,
+                dialog: None,
                 lifecycle: false,
                 network: false,
                 cache_disabled: false,
@@ -1395,6 +1500,12 @@ impl AutomationSession {
             method @ (Method::PageEnable | Method::PageSetLifecycleEventsEnabled(_)) => {
                 self.forward(client, command, method.name(), &method.params(), browser)
             }
+            // The page's sessions are told of its frames' dialogs
+            // (Chromium's `PageHandler::AssureTopLevelActiveFrame`).
+            Method::PageHandleJavaScriptDialog(_) => Dispatched::Now(Err(Error::new(
+                SERVER_ERROR,
+                "Command can only be executed on top-level targets",
+            ))),
             method => Dispatched::Now(Err(Error::new(
                 METHOD_NOT_FOUND,
                 format!("'{}' wasn't found", method.name()),
@@ -1420,6 +1531,7 @@ impl AutomationSession {
         }
         for (_, tab) in gone {
             self.update_cache_disabled(browser, tab);
+            self.update_handles_dialogs(browser, tab);
         }
         // Its commands' answers have no one to go to.
         let sessions = &self.sessions;
@@ -1565,6 +1677,7 @@ impl AutomationSession {
                 parent: None,
                 auto_attach: false,
                 page: false,
+                dialog: None,
                 lifecycle: false,
                 network: false,
                 cache_disabled: false,
@@ -2420,6 +2533,9 @@ impl AutomationSession {
     /// (whatever ended the renderer: it crashed, `about:crash`) or closed,
     /// loaders started.
     fn changes(&mut self, browser: &mut BrowserWindow) {
+        // First: script went on, or a navigation began, after its dialog
+        // closed.
+        self.tell_dialogs(browser);
         self.webdriver_answers(browser);
         self.sync_frame_targets(browser);
         let view = browser.view();
@@ -3327,6 +3443,9 @@ impl AutomationSession {
                     .filter(|attached| attached.client == client)
             {
                 attached.page = false;
+                attached.dialog = None;
+                let tab = attached.tab;
+                self.update_handles_dialogs(browser, tab);
             }
             // Noted for the navigations' requests, which the browser tells
             // of, and passed on: the renderer tells of the rest
@@ -3681,6 +3800,10 @@ impl AutomationSession {
             Method::MachopoGetCursor => Dispatched::Now(Ok(
                 json!({ "cursor": crate::browser_view::cursor_name(browser.view().cursor()) }),
             )),
+            Method::MachopoGetJavaScriptDialog => {
+                let dialog = shown_dialog(browser.view());
+                Dispatched::Now(Ok(json!(JavaScriptDialogResult { dialog })))
+            }
             Method::MachopoWaitForInputHandled => {
                 if input_done(contents, true) {
                     return Dispatched::Now(Ok(json!({})));
@@ -4087,6 +4210,21 @@ impl AutomationSession {
         match &command.method {
             Method::PageEnable => {
                 attached.page = true;
+                self.update_handles_dialogs(browser, tab);
+                Ok(json!({}))
+            }
+            Method::PageHandleJavaScriptDialog(params) => {
+                let dialog = attached.dialog.ok_or_else(no_dialog)?;
+                let reply = if params.accept {
+                    let text = params.prompt_text.as_deref().unwrap_or_default();
+                    JavaScriptDialogReply::Accepted {
+                        user_input: protocol::bounded_dialog_text(text),
+                    }
+                } else {
+                    JavaScriptDialogReply::Canceled
+                };
+                let contents = view.contents_mut(tab).ok_or_else(no_target)?;
+                contents.respond_javascript_dialog(dialog, reply);
                 Ok(json!({}))
             }
             Method::PageReload(params) => {

@@ -1,0 +1,474 @@
+# DevTools clients and machopodriver hear of the dialogs and answer them (step 2a).
+test = ["cargo", "test", "-q", "-p", "shell", "--test", "it", "--", "javascript_dialogs::", "webdriver::a_dialog", "webdriver::a_command_ends", "webdriver::a_window_that", "webdriver::a_frame_is_left", "webdriver::a_navigation_goes"]
+timeout = 120
+
+[[mutant]]
+name = "DevTools alone answers none"
+file = "crates/browser/src/javascript_dialog.rs"
+from = '''self.enabled || self.devtools'''
+to = '''self.enabled'''
+test = ["cargo", "test", "-q", "-p", "browser", "--test", "it", "--", "javascript_dialogs"]
+
+[[mutant]]
+name = "the embedder alone answers none"
+file = "crates/browser/src/javascript_dialog.rs"
+from = '''self.enabled || self.devtools'''
+to = '''self.devtools'''
+test = ["cargo", "test", "-q", "-p", "browser", "--test", "it", "--", "javascript_dialogs"]
+
+[[mutant]]
+name = "the dialog stays as the last client goes"
+file = "crates/browser/src/javascript_dialog.rs"
+from = '''!self.enabled && self.close(JavaScriptDialogReply::Canceled)'''
+to = '''false'''
+test = ["cargo", "test", "-q", "-p", "browser", "--test", "it", "--", "javascript_dialogs"]
+
+[[mutant]]
+name = "the embedder's dialog goes with the last client"
+file = "crates/browser/src/javascript_dialog.rs"
+from = '''!self.enabled && self.close(JavaScriptDialogReply::Canceled)'''
+to = '''self.close(JavaScriptDialogReply::Canceled)'''
+test = ["cargo", "test", "-q", "-p", "browser", "--test", "it", "--", "javascript_dialogs"]
+
+[[mutant]]
+name = "a client that comes closes the dialog"
+file = "crates/browser/src/javascript_dialog.rs"
+from = '''        self.devtools = devtools;
+        if devtools {
+            return false;
+        }'''
+to = '''        self.devtools = devtools;'''
+test = ["cargo", "test", "-q", "-p", "browser", "--test", "it", "--", "javascript_dialogs"]
+
+[[mutant]]
+name = "what no client heard is kept for the next"
+file = "crates/browser/src/javascript_dialog.rs"
+from = '''        self.events.clear();
+'''
+to = ''''''
+test = ["cargo", "test", "-q", "-p", "browser", "--test", "it", "--", "javascript_dialogs"]
+
+[[mutant]]
+name = "nobody hears one opened"
+file = "crates/browser/src/javascript_dialog.rs"
+from = '''        if self.devtools {
+            self.events.push(JavaScriptDialogEvent::Opened {'''
+to = '''        if false {
+            self.events.push(JavaScriptDialogEvent::Opened {'''
+test = ["cargo", "test", "-q", "-p", "browser", "--test", "it", "--", "javascript_dialogs"]
+
+[[mutant]]
+name = "it is kept that one opened, nobody hearing"
+file = "crates/browser/src/javascript_dialog.rs"
+from = '''        if self.devtools {
+            self.events.push(JavaScriptDialogEvent::Opened {'''
+to = '''        if true {
+            self.events.push(JavaScriptDialogEvent::Opened {'''
+test = ["cargo", "test", "-q", "-p", "browser", "--test", "it", "--", "javascript_dialogs"]
+
+[[mutant]]
+name = "the embedder is said to show none"
+file = "crates/browser/src/javascript_dialog.rs"
+from = '''embedder_shows: self.enabled,'''
+to = '''embedder_shows: false,'''
+test = ["cargo", "test", "-q", "-p", "browser", "--test", "it", "--", "javascript_dialogs"]
+
+[[mutant]]
+name = "the embedder is said to show it"
+file = "crates/browser/src/javascript_dialog.rs"
+from = '''embedder_shows: self.enabled,'''
+to = '''embedder_shows: true,'''
+test = ["cargo", "test", "-q", "-p", "browser", "--test", "it", "--", "javascript_dialogs"]
+
+[[mutant]]
+name = "nobody hears one closed"
+file = "crates/browser/src/javascript_dialog.rs"
+from = '''        if self.devtools {
+            self.events.push(JavaScriptDialogEvent::Closed {'''
+to = '''        if false {
+            self.events.push(JavaScriptDialogEvent::Closed {'''
+test = ["cargo", "test", "-q", "-p", "browser", "--test", "it", "--", "javascript_dialogs"]
+
+[[mutant]]
+name = "it is kept that one closed, nobody hearing"
+file = "crates/browser/src/javascript_dialog.rs"
+from = '''        if self.devtools {
+            self.events.push(JavaScriptDialogEvent::Closed {'''
+to = '''        if true {
+            self.events.push(JavaScriptDialogEvent::Closed {'''
+test = ["cargo", "test", "-q", "-p", "browser", "--test", "it", "--", "javascript_dialogs"]
+
+[[mutant]]
+name = "the embedder shows what only DevTools is asked"
+file = "crates/browser/src/javascript_dialog.rs"
+from = '''self.shown().filter(|_| self.enabled)'''
+to = '''self.shown()'''
+test = ["cargo", "test", "-q", "-p", "browser", "--test", "it", "--", "javascript_dialogs"]
+
+[[mutant]]
+name = "events are told again"
+file = "crates/browser/src/javascript_dialog.rs"
+from = '''std::mem::take(&mut self.events)'''
+to = '''self.events.clone()'''
+test = ["cargo", "test", "-q", "-p", "browser", "--test", "it", "--", "javascript_dialogs"]
+
+[[mutant]]
+name = "the page hears no input though nothing is over it"
+file = "crates/browser/src/web_contents.rs"
+from = '''        if self.dialogs.embedder_shows().is_some() {
+            return self.input_router.ignore_input_event'''
+to = '''        if self.dialogs.shown().is_some() {
+            return self.input_router.ignore_input_event'''
+test = ["cargo", "test", "-q", "-p", "browser", "--test", "it", "--", "javascript_dialogs"]
+
+[[mutant]]
+name = "the page hears input under a dialog"
+file = "crates/browser/src/web_contents.rs"
+from = '''        if self.dialogs.embedder_shows().is_some() {
+            return self.input_router.ignore_input_event'''
+to = '''        if false {
+            return self.input_router.ignore_input_event'''
+test = ["cargo", "test", "-q", "-p", "browser", "--test", "it", "--", "javascript_dialogs"]
+
+[[mutant]]
+name = "the pointer leaves the page though nothing is over it"
+file = "crates/browser/src/web_contents.rs"
+from = '''        if self.dialogs.embedder_shows().is_some() {
+            let mut host'''
+to = '''        if true {
+            let mut host'''
+test = ["cargo", "test", "-q", "-p", "browser", "--test", "it", "--", "javascript_dialogs"]
+
+[[mutant]]
+name = "the pointer stays in the page under a dialog"
+file = "crates/browser/src/web_contents.rs"
+from = '''        if self.dialogs.embedder_shows().is_some() {
+            let mut host'''
+to = '''        if false {
+            let mut host'''
+test = ["cargo", "test", "-q", "-p", "browser", "--test", "it", "--", "javascript_dialogs"]
+
+[[mutant]]
+name = "nothing is told as the last client goes"
+file = "crates/browser/src/web_contents.rs"
+from = '''        if self.dialogs.set_devtools(handles) {
+            self.post(ContentsEvent::JavaScriptDialogChanged);
+        }'''
+to = '''        self.dialogs.set_devtools(handles);'''
+test = ["cargo", "test", "-q", "-p", "browser", "--test", "it", "--", "javascript_dialogs"]
+
+[[mutant]]
+name = "the document's URL isn't told"
+file = "crates/browser/src/web_contents.rs"
+from = '''url: self.frame_tree.url(node).unwrap_or_default().to_owned(),'''
+to = '''url: String::new(),'''
+test = ["cargo", "test", "-q", "-p", "browser", "--test", "it", "--", "javascript_dialogs"]
+
+[[mutant]]
+name = "the text of a prompt isn't sent"
+file = "crates/protocol/src/automation.rs"
+from = '''            Method::PageHandleJavaScriptDialog(p) => serde_json::to_value(p),'''
+to = '''            Method::PageHandleJavaScriptDialog(p) => serde_json::to_value(HandleJavaScriptDialog { prompt_text: None, ..p.clone() }),'''
+test = ["cargo", "test", "-q", "-p", "protocol", "--test", "it", "--", "automation"]
+
+[[mutant]]
+name = "a session of another tab counts"
+file = "crates/shell/src/automation_session.rs"
+from = '''attached.tab == tab && attached.page);'''
+to = '''attached.page);'''
+
+[[mutant]]
+name = "detaching leaves the dialog"
+file = "crates/shell/src/automation_session.rs"
+from = '''        self.update_cache_disabled(browser, tab);
+        self.update_handles_dialogs(browser, tab);
+        for'''
+to = '''        self.update_cache_disabled(browser, tab);
+        for'''
+
+[[mutant]]
+name = "disconnecting leaves the dialog"
+file = "crates/shell/src/automation_session.rs"
+from = '''            self.update_cache_disabled(browser, tab);
+            self.update_handles_dialogs(browser, tab);
+        }
+        // Its'''
+to = '''            self.update_cache_disabled(browser, tab);
+        }
+        // Its'''
+
+[[mutant]]
+name = "Page.disable leaves the session its dialog"
+file = "crates/shell/src/automation_session.rs"
+from = '''                attached.dialog = None;
+                let tab'''
+to = '''                let tab'''
+
+[[mutant]]
+name = "Page.disable leaves the dialog"
+file = "crates/shell/src/automation_session.rs"
+from = '''                let tab = attached.tab;
+                self.update_handles_dialogs(browser, tab);
+'''
+to = ''''''
+
+[[mutant]]
+name = "Page.enable doesn't make a session hear"
+file = "crates/shell/src/automation_session.rs"
+from = '''                attached.page = true;
+                self.update_handles_dialogs(browser, tab);'''
+to = '''                attached.page = true;'''
+
+[[mutant]]
+name = "another tab's sessions may close the dialog"
+file = "crates/shell/src/automation_session.rs"
+from = '''if attached.tab == tab && attached.page {'''
+to = '''if attached.page {'''
+
+[[mutant]]
+name = "a session without Page may close the dialog"
+file = "crates/shell/src/automation_session.rs"
+from = '''if attached.tab == tab && attached.page {'''
+to = '''if attached.tab == tab {'''
+
+[[mutant]]
+name = "dialogs are told late"
+file = "crates/shell/src/automation_session.rs"
+from = '''        self.tell_dialogs(browser);
+        self.webdriver_answers(browser);'''
+to = '''        self.webdriver_answers(browser);'''
+
+[[mutant]]
+name = "a dismissed dialog is accepted"
+file = "crates/shell/src/automation_session.rs"
+from = '''let reply = if params.accept {'''
+to = '''let reply = if true {'''
+
+[[mutant]]
+name = "an accepted dialog is dismissed"
+file = "crates/shell/src/automation_session.rs"
+from = '''let reply = if params.accept {'''
+to = '''let reply = if false {'''
+
+[[mutant]]
+name = "what is entered is lost"
+file = "crates/shell/src/automation_session.rs"
+from = '''let text = params.prompt_text.as_deref().unwrap_or_default();'''
+to = '''let text = "";'''
+
+[[mutant]]
+name = "a confirm is told as an alert"
+file = "crates/shell/src/automation_session.rs"
+from = '''("confirm", "")'''
+to = '''("alert", "")'''
+
+[[mutant]]
+name = "the default isn't told"
+file = "crates/shell/src/automation_session.rs"
+from = '''("prompt", default_value.as_str())'''
+to = '''("prompt", "")'''
+
+[[mutant]]
+name = "a command waits through a dialog"
+file = "crates/driver/src/machopo.rs"
+from = '''let page = session.filter(|_| waits_for_page(&method));'''
+to = '''let page = None;'''
+
+[[mutant]]
+name = "closing the dialog is kept from its end by the dialog"
+file = "crates/driver/src/machopo.rs"
+from = '''            | Method::PageHandleJavaScriptDialog(_)
+'''
+to = ''''''
+
+[[mutant]]
+name = "a load waits through a dialog"
+file = "crates/driver/src/machopo.rs"
+from = '''            self.no_dialog_of(Some(page))?;
+'''
+to = ''''''
+
+[[mutant]]
+name = "a closed dialog is open still"
+file = "crates/driver/src/machopo.rs"
+from = '''                    self.dialogs.remove(page);'''
+to = '''                    let _ = page;'''
+
+[[mutant]]
+name = "a prompt is accepted empty"
+file = "crates/driver/src/machopo.rs"
+from = '''.filter(|_| accept)'''
+to = '''.filter(|_| false)'''
+
+[[mutant]]
+name = "a dialog has no text"
+file = "crates/driver/src/machopo.rs"
+from = '''message: message.clone(),'''
+to = '''message: String::new(),'''
+
+[[mutant]]
+name = "a dialog has no kind"
+file = "crates/driver/src/machopo.rs"
+from = '''kind: kind.clone(),'''
+to = '''kind: String::new(),'''
+
+[[mutant]]
+name = "nothing is told to handle prompts"
+file = "crates/driver/src/session.rs"
+from = '''        if handles_user_prompts(&message.command) {'''
+to = '''        if false {'''
+
+[[mutant]]
+name = "Get Window Handle handles prompts"
+file = "crates/driver/src/session.rs"
+from = '''            | WebDriverCommand::GetWindowHandle
+'''
+to = ''''''
+
+[[mutant]]
+name = "Get Window Handles handles prompts"
+file = "crates/driver/src/session.rs"
+from = '''            | WebDriverCommand::GetWindowHandles
+'''
+to = ''''''
+
+[[mutant]]
+name = "Get Timeouts handles prompts"
+file = "crates/driver/src/session.rs"
+from = '''            | WebDriverCommand::GetTimeouts
+'''
+to = ''''''
+
+[[mutant]]
+name = "Set Timeouts handles prompts"
+file = "crates/driver/src/session.rs"
+from = '''            | WebDriverCommand::SetTimeouts(_)
+'''
+to = ''''''
+
+[[mutant]]
+name = "Switch To Window handles prompts"
+file = "crates/driver/src/session.rs"
+from = '''            | WebDriverCommand::SwitchToWindow(_)
+'''
+to = ''''''
+
+[[mutant]]
+name = "a command that opened a dialog fails"
+file = "crates/driver/src/session.rs"
+from = '''Err(failure) if failure.dialog_opened && !is_screenshot =>'''
+to = '''Err(failure) if false && failure.dialog_opened && !is_screenshot =>'''
+
+[[mutant]]
+name = "a screenshot of nothing succeeds"
+file = "crates/driver/src/session.rs"
+from = '''Err(failure) if failure.dialog_opened && !is_screenshot =>'''
+to = '''Err(failure) if failure.dialog_opened =>'''
+
+[[mutant]]
+name = "any failure is a success"
+file = "crates/driver/src/session.rs"
+from = '''Err(failure) if failure.dialog_opened && !is_screenshot =>'''
+to = '''Err(_) if !is_screenshot =>'''
+test = ["cargo", "test", "-q", "-p", "shell", "--test", "it", "--", "webdriver::"]
+
+[[mutant]]
+name = "attaching fails for a dialog"
+file = "crates/driver/src/session.rs"
+from = '''            Err(failure) if failure.dialog_opened => {}
+            answer => drop(answer?.map'''
+to = '''            answer => drop(answer?.map'''
+
+[[mutant]]
+name = "the dialog isn't closed"
+file = "crates/driver/src/session.rs"
+from = '''self.machopo.close_dialog(&page, accept)?;'''
+to = '''let _ = accept;'''
+
+[[mutant]]
+name = "the dialog is always dismissed"
+file = "crates/driver/src/session.rs"
+from = '''self.machopo.close_dialog(&page, accept)?;'''
+to = '''self.machopo.close_dialog(&page, accept && false)?;'''
+
+[[mutant]]
+name = "the command never fails for it"
+file = "crates/driver/src/session.rs"
+from = '''if handler.notify {'''
+to = '''if false {'''
+
+[[mutant]]
+name = "the button stays down"
+file = "crates/driver/src/session.rs"
+from = '''                self.machopo.send_and_leave(Some(&page), method)?;
+                continue;'''
+to = '''                continue;'''
+
+[[mutant]]
+name = "a session's handler isn't read"
+file = "crates/driver/src/session.rs"
+from = '''UserPromptHandler::from_capability(capabilities.get("unhandledPromptBehavior"))'''
+to = '''UserPromptHandler::from_capability(None)'''
+
+[[mutant]]
+name = "a kind's own handler isn't looked for"
+file = "crates/driver/src/prompts.rs"
+from = '''            .get(kind)
+'''
+to = '''            .get("")
+'''
+test = ["cargo", "test", "-q", "-p", "driver"]
+
+[[mutant]]
+name = "default is no fallback"
+file = "crates/driver/src/prompts.rs"
+from = '''fallback: handlers.get("default").and_then(handler),'''
+to = '''fallback: None,'''
+test = ["cargo", "test", "-q", "-p", "driver"]
+
+[[mutant]]
+name = "the failure has no data"
+file = "crates/driver/src/error.rs"
+from = '''            value["data"] = data.clone();'''
+to = '''            let _ = data;'''
+
+[[mutant]]
+name = "a command is answered before what it did is told"
+file = "crates/shell/src/automation_session.rs"
+from = '''        self.changes(browser);
+        // A traversal within the document started no loader.'''
+to = '''        // A traversal within the document started no loader.'''
+
+[[mutant]]
+name = "a dialog keeps a frame from being left"
+file = "crates/driver/src/session.rs"
+from = '''Err(failure) if !failure.dialog_opened => {
+                self.frames.push(current);'''
+to = '''Err(failure) => {
+                self.frames.push(current);'''
+
+[[mutant]]
+name = "a dialog is told to sessions without Page"
+file = "crates/shell/src/automation_session.rs"
+from = '''self.to_pages(tab, |attached| attached.page, event);
+            }
+        }
+    }
+
+    /// Tells `client` its session'''
+to = '''self.to_pages(tab, |_| true, event);
+            }
+        }
+    }
+
+    /// Tells `client` its session'''
+
+[[mutant]]
+name = "a frame's session is told there is no such method"
+file = "crates/shell/src/automation_session.rs"
+from = '''            Method::PageHandleJavaScriptDialog(_) => Dispatched::Now(Err(Error::new(
+                SERVER_ERROR,
+                "Command can only be executed on top-level targets",
+            ))),
+'''
+to = ''''''

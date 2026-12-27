@@ -7,7 +7,7 @@
 use std::borrow::Cow;
 
 use hyper::StatusCode;
-use serde_json::json;
+use serde_json::{Value, json};
 use webdriver::error::{ErrorStatus, WebDriverError};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -15,6 +15,10 @@ pub struct Failure {
     pub status: StatusCode,
     pub error: Cow<'static, str>,
     pub message: String,
+    /// The spec's "error data dictionary": an unexpected dialog's text.
+    pub data: Option<Value>,
+    /// A dialog that opened as the command ran keeps it from its end.
+    pub dialog_opened: bool,
 }
 
 pub type Result<T> = std::result::Result<T, Failure>;
@@ -31,6 +35,21 @@ impl Failure {
             status,
             error: Cow::Borrowed(error.error_code()),
             message: message.into(),
+            data: None,
+            dialog_opened: false,
+        }
+    }
+
+    /// A dialog that says `text` is open, which the command isn't about: the
+    /// spec's "annotated unexpected alert open error", its message
+    /// chromedriver's.
+    pub fn unexpected_alert_open(text: &str) -> Self {
+        Self {
+            data: Some(json!({ "text": text })),
+            ..Self::new(
+                ErrorStatus::UnexpectedAlertOpen,
+                format!("{{Alert text : {text}}}"),
+            )
         }
     }
 
@@ -40,6 +59,8 @@ impl Failure {
             status: StatusCode::INTERNAL_SERVER_ERROR,
             error: Cow::Borrowed("tab crashed"),
             message: "the tab's renderer has gone".into(),
+            data: None,
+            dialog_opened: false,
         }
     }
 
@@ -49,19 +70,22 @@ impl Failure {
             status: StatusCode::INTERNAL_SERVER_ERROR,
             error: Cow::Borrowed("disconnected"),
             message: "machopo has ended".into(),
+            data: None,
+            dialog_opened: false,
         }
     }
 
     /// The answer's body.
     pub fn body(&self) -> String {
-        json!({
-            "value": {
-                "error": self.error,
-                "message": self.message,
-                "stacktrace": "",
-            }
-        })
-        .to_string()
+        let mut value = json!({
+            "error": self.error,
+            "message": self.message,
+            "stacktrace": "",
+        });
+        if let Some(data) = &self.data {
+            value["data"] = data.clone();
+        }
+        json!({ "value": value }).to_string()
     }
 }
 

@@ -36,6 +36,7 @@ PAGES = {
         "<iframe src='data:text/html,<title>Data</title>'></iframe>"
     ),
     "/child.html": "<!DOCTYPE html><title>Child</title>child",
+    "/asks.html": "<!DOCTYPE html><title>Asks</title><script>confirm('of another site')</script>",
     "/add.html": (
         "<!DOCTYPE html>\n<script>\nfunction add(a, b) {\n  const sum = a + b;\n  return sum;\n}\n</script>"
     ),
@@ -170,6 +171,15 @@ KNOWN: dict[tuple[str, str], str] = {
     ("contexts", "[4]: machopo has none"): "the same",
     ("page", "[3]."): "machopo keeps every document's markup; Chrome answers from its caches, which the test server's "
     "responses don't go in",
+    **{
+        ("dialogs", f"[{index}].params.hasBrowserHandler"): "machopo's automation shows no dialogs, as Chrome's "
+        "headless shell; this Chrome is the browser without a window, which shows them"
+        for index in (*range(1, 34, 4), 39, 42)
+    },
+    ("dialogs", "[15].params.userInput"): "a dismissed dialog: Chrome tells the text its answer came with, which "
+    "script never hears; machopo, none",
+    ("dialogs", "[31].params.userInput"): "the same",
+    ("dialogs", "[38].error"): "how each says which parameter is missing",
     ("dom_objects", "[1].result.result.className"): "machopo has no HTMLDocument: an HTML document's object is a "
     "Document",
     ("overlay", "[6].result.highlight.elementInfo.accessibleName"): "machopo has no accessibility tree: the "
@@ -457,6 +467,56 @@ def case_page(run: Run, url: Callable[[str], str]) -> list:
     run.call("Runtime.evaluate", {"expression": "f.remove(); 0"})
     removed = run.events(("Page.frameDetached",), settle=0.5)
     return [tree, content_off, enabled, content, *added, *removed]
+
+
+def case_dialogs(run: Run, url: Callable[[str], str]) -> list:
+    """The dialogs script opens, answered each way, a child frame's, one a
+    navigation closes, answers to none, and another site's frame's."""
+    transcript = []
+
+    def handle(**params) -> dict:
+        return run.call("Page.handleJavaScriptDialog", params)
+
+    def ask(expression: str, **answer) -> None:
+        asked = run.send("Runtime.evaluate", {"expression": expression, "returnByValue": True})
+        transcript.append(run.wait_for("Page.javascriptDialogOpening"))
+        transcript.append(handle(**answer))
+        transcript.append(run.wait_for("Page.javascriptDialogClosed"))
+        transcript.append(run.answer(asked))
+
+    run.load(url("/frames.html"))
+    transcript.append(handle(accept=True))
+    run.call("Page.enable")
+    ask("alert()", accept=True)
+    ask("alert('a\\r\\nb\\rc')", accept=False)
+    ask("confirm('?')", accept=True)
+    ask("confirm('?')", accept=False, promptText="x")
+    ask("prompt('?')", accept=True)
+    ask("prompt('?', 'default')", accept=True)
+    ask("prompt('?', 'default')", accept=True, promptText="entered")
+    ask("prompt('?', 'default')", accept=False, promptText="entered")
+    ask("frames[0].confirm('of the frame')", accept=True)
+    transcript.append(handle(accept=True))
+    transcript.append(handle())
+    run.call("Runtime.evaluate", {"expression": "setTimeout(() => prompt('stay', 'default')); 0"})
+    transcript.append(run.wait_for("Page.javascriptDialogOpening"))
+    run.call("Page.navigate", {"url": url("/")})
+    transcript.append(run.wait_for("Page.javascriptDialogClosed"))
+    # Loaded: while one page takes the other's place, Chrome's session is
+    # attached to neither.
+    run.load(url("/"))
+    transcript.append(handle(accept=True))
+    # A frame of another site asks too, the page going on meanwhile. (The
+    # load turned the domain off.)
+    run.call("Page.enable")
+    asks = url("/asks.html").replace("127.0.0.1", "localhost")
+    embed = f"const f = document.createElement('iframe'); f.src = '{asks}'; document.body.append(f); 0"
+    run.call("Runtime.evaluate", {"expression": embed})
+    transcript.append(run.wait_for("Page.javascriptDialogOpening"))
+    transcript.append(run.call("Runtime.evaluate", {"expression": "1 + 41"}))
+    transcript.append(handle(accept=True))
+    transcript.append(run.wait_for("Page.javascriptDialogClosed"))
+    return transcript
 
 
 def case_lifecycle(run: Run, url: Callable[[str], str]) -> list:
@@ -1058,6 +1118,7 @@ CASES: dict[str, Callable[[Run, Callable[[str], str]], list]] = {
     "navigation": case_navigation,
     "debugger": case_debugger,
     "page": case_page,
+    "dialogs": case_dialogs,
     "lifecycle": case_lifecycle,
     "network": case_network,
     "log": case_log,

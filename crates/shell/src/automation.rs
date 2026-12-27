@@ -29,15 +29,16 @@ use crossbeam_channel::{Receiver, RecvTimeoutError};
 use gfx::{PointF, RectF, Size};
 use protocol::automation::{
     self, Bounds, CaptureResult, CaptureWindow, Command as AutomationCommand, Error, FindElements,
-    Message, Method, Navigate, QueryElement, QueryResult, SetBlockPopups, SetJavaScriptDialogs,
-    SetStorageAccessPrompts, SetWindowBounds, SwitchToFrame, WindowInput,
+    JavaScriptDialogResult, Message, Method, Navigate, QueryElement, QueryResult, SetBlockPopups,
+    SetJavaScriptDialogs, SetStorageAccessPrompts, SetWindowBounds, ShownJavaScriptDialog,
+    SwitchToFrame, WindowInput,
 };
 use protocol::viz::CopyOutputResult;
 use protocol::webdriver::ELEMENT_KEY;
 use serde_json::Value;
 use winit::keyboard::ModifiersState;
 
-use crate::scenario::{Command, Platform, Step, Target};
+use crate::scenario::{Command, DialogButton, Platform, Step, Target};
 
 /// The host mapping (`--host-resolver-rules`) a scenario's browser has:
 /// every name under `.test` and `.localhost` is this machine, where
@@ -252,7 +253,8 @@ pub fn run(steps: &[Step], context: &Context, client: &Client) -> Result<(), Fai
     Ok(())
 }
 
-/// Whether `command` gives the window input.
+/// Whether `command` gives the window input. Not `click-dialog`: the page it
+/// would be compared with answers nothing before.
 fn gives_input(command: &Command) -> bool {
     matches!(
         command,
@@ -497,6 +499,41 @@ impl Runner<'_> {
                     e.or(format!(
                         "the tab's title never was {title:?}; it was {last:?}"
                     ))
+                })
+            }
+            Command::WaitDialog(message) => {
+                let mut last = None;
+                self.poll(|runner| {
+                    last = runner.dialog()?.map(|dialog| dialog.message);
+                    Ok(last == *message)
+                })
+                .map_err(|e| {
+                    e.or(match (message, last) {
+                        (None, last) => format!("the dialog {:?} stayed", last.unwrap_or_default()),
+                        (Some(message), None) => format!("no dialog showed, saying {message:?}"),
+                        (Some(message), Some(last)) => {
+                            format!("no dialog said {message:?}; one said {last:?}")
+                        }
+                    })
+                })
+            }
+            Command::ClickDialog(button) => {
+                let mut shown = None;
+                self.poll(|runner| {
+                    shown = runner.dialog()?;
+                    Ok(shown.is_some())
+                })
+                .map_err(|e| e.or("no dialog showed".into()))?;
+                let rect = shown.and_then(|dialog| match button {
+                    DialogButton::Ok => Some(dialog.ok),
+                    DialogButton::Cancel => dialog.cancel,
+                });
+                let button = rect.ok_or("the dialog has no such button")?;
+                self.give(WindowInput {
+                    kind: "click".into(),
+                    x: button.x + button.width / 2.0,
+                    y: button.y + button.height / 2.0,
+                    ..Default::default()
                 })
             }
             Command::WaitChange(selector) => {
@@ -750,6 +787,18 @@ impl Runner<'_> {
             "no answer about the title: the window is gone",
         )?;
         Ok(title["title"].as_str().unwrap_or_default().to_owned())
+    }
+
+    /// The page's dialog, as the user sees it: the browser's, as the title
+    /// is.
+    fn dialog(&self) -> Result<Option<ShownJavaScriptDialog>, String> {
+        let result = self.call(
+            Method::MachopoGetJavaScriptDialog,
+            "no answer about the dialog: the window is gone",
+        )?;
+        let result: JavaScriptDialogResult =
+            serde_json::from_value(result).map_err(|e| format!("a bad answer: {e}"))?;
+        Ok(result.dialog)
     }
 
     /// Whether the renderer's main thread leaves a query unanswered for
@@ -1182,6 +1231,124 @@ mod tests {
             failure.message.contains("\"never\"") && failure.message.contains("\"third\""),
             "{}",
             failure.message
+        );
+    }
+
+    /// `wait-dialog` waits for a dialog with its message, or for none, and
+    /// `click-dialog` for any, to press its button in the middle; each
+    /// fails telling what showed.
+    #[test]
+    fn a_dialog_is_waited_for_and_clicked() {
+        use std::collections::VecDeque;
+        use std::sync::{Arc, Mutex};
+
+        use crossbeam_channel::unbounded;
+        use protocol::automation::Response;
+        use serde_json::json;
+
+        // Runs `commands` with a window that shows `dialogs` in turn, the
+        // last from then on: what it was clicked at, or the failure.
+        let run_all = |commands: &[Command], dialogs: &[Option<(&str, bool)>]| {
+            let clicks = Arc::new(Mutex::new(Vec::new()));
+            let (answers, answers_rx) = unbounded();
+            let shown: VecDeque<_> = dialogs
+                .iter()
+                .map(|dialog| {
+                    let rect = |x| automation::Rect {
+                        x,
+                        y: 20.0,
+                        width: 40.0,
+                        height: 10.0,
+                    };
+                    dialog.map(|(message, cancels)| ShownJavaScriptDialog {
+                        title: "a.test says".into(),
+                        message: message.into(),
+                        ok: rect(100.0),
+                        cancel: cancels.then(|| rect(50.0)),
+                    })
+                })
+                .collect();
+            let client = {
+                let (clicks, shown) = (clicks.clone(), Mutex::new(shown));
+                Client::new(
+                    Box::new(move |command| {
+                        let result = match command.method {
+                            Method::MachopoGetJavaScriptDialog => {
+                                let mut shown = shown.lock().unwrap();
+                                let dialog = shown.front().cloned().flatten();
+                                if shown.len() > 1 {
+                                    shown.pop_front();
+                                }
+                                json!(JavaScriptDialogResult { dialog })
+                            }
+                            Method::MachopoDispatchWindowInput(input) => {
+                                clicks.lock().unwrap().push((input.kind, input.x, input.y));
+                                json!({})
+                            }
+                            Method::MachopoWaitForInputHandled => json!({}),
+                            // The page answers once the dialog is clicked.
+                            Method::MachopoQueryElement(_) => {
+                                assert!(!clicks.lock().unwrap().is_empty());
+                                json!(QueryResult {
+                                    element: None,
+                                    page: None,
+                                    scale: 1.0,
+                                })
+                            }
+                            other => panic!("not asked for: {other:?}"),
+                        };
+                        let answer = Message::Response(Response {
+                            id: command.id,
+                            session_id: None,
+                            result: Ok(result),
+                        });
+                        answers.send(answer).is_ok()
+                    }),
+                    answers_rx,
+                )
+            };
+            let step = |command| Step { line: 1, command };
+            let mut steps = vec![step(Command::Timeout(Duration::from_millis(100)))];
+            steps.extend(commands.iter().cloned().map(step));
+            let ran = run(&steps, &Context::default(), &client);
+            let clicks = clicks.lock().unwrap().clone();
+            ran.map(|()| clicks).map_err(|failure| failure.message)
+        };
+        let run_with =
+            |command: Command, dialogs: &[Option<(&str, bool)>]| run_all(&[command], dialogs);
+        let says = |message: &str| Command::WaitDialog(Some(message.into()));
+        let click = |x: f32| Ok(vec![("click".to_owned(), x, 25.0)]);
+        let failed = |why: &str| Err(why.to_owned());
+        let (one, two) = (Some(("one", true)), Some(("two", false)));
+
+        assert_eq!(run_with(says("two"), &[None, one, two]), Ok(vec![]));
+        assert_eq!(
+            run_with(says("two"), &[None]),
+            failed("no dialog showed, saying \"two\"")
+        );
+        assert_eq!(
+            run_with(says("two"), &[None, one]),
+            failed("no dialog said \"two\"; one said \"one\"")
+        );
+        let none = || Command::WaitDialog(None);
+        assert_eq!(run_with(none(), &[one, None]), Ok(vec![]));
+        assert_eq!(
+            run_with(none(), &[one]),
+            failed("the dialog \"one\" stayed")
+        );
+        let ok = || Command::ClickDialog(DialogButton::Ok);
+        let cancel = || Command::ClickDialog(DialogButton::Cancel);
+        assert_eq!(run_with(ok(), &[None, one]), click(120.0));
+        assert_eq!(run_with(cancel(), &[None, one]), click(70.0));
+        assert_eq!(run_with(ok(), &[None]), failed("no dialog showed"));
+        assert_eq!(
+            run_with(cancel(), &[two]),
+            failed("the dialog has no such button")
+        );
+        // The page isn't asked before: it answers nothing while it asks.
+        assert_eq!(
+            run_all(&[ok(), Command::WaitChange("#a".into())], &[one]),
+            failed("#a didn't change from None")
         );
     }
 

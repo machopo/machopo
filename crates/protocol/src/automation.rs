@@ -146,6 +146,9 @@ pub enum Method {
     PageGetNavigationHistory,
     /// `Page.navigateToHistoryEntry`.
     PageNavigateToHistoryEntry(NavigateToHistoryEntry),
+    /// `Page.handleJavaScriptDialog`: closes the dialog the session was told
+    /// of (`Page.javascriptDialogOpening`).
+    PageHandleJavaScriptDialog(HandleJavaScriptDialog),
     /// `Page.captureScreenshot`: the page's view as the next frame that
     /// shows it draws it, physical px; `{data}`, a PNG in base64. Only
     /// `format: "png"`; the tab must be shown.
@@ -190,6 +193,10 @@ pub enum Method {
     /// window, as the CSS keyword for it (`default` for the arrow,
     /// `pointer` for the hand, `text` for the I-beam); `{cursor}`.
     MachopoGetCursor,
+    /// `Machopo.getJavaScriptDialog`: what the dialog that the tab shown's
+    /// page has open says, and where its buttons are, as the user sees it;
+    /// a [`JavaScriptDialogResult`].
+    MachopoGetJavaScriptDialog,
     /// `Machopo.getRendererBudgets`: what the browser keeps for each
     /// renderer against its budgets, every live renderer's and an ended
     /// one's that isn't all given back; `{renderers: [{rendererId, pid?,
@@ -293,6 +300,7 @@ impl Method {
             Method::PageReload(_) => "Page.reload",
             Method::PageGetNavigationHistory => "Page.getNavigationHistory",
             Method::PageNavigateToHistoryEntry(_) => "Page.navigateToHistoryEntry",
+            Method::PageHandleJavaScriptDialog(_) => "Page.handleJavaScriptDialog",
             Method::PageCaptureScreenshot(_) => "Page.captureScreenshot",
             Method::InputDispatchMouseEvent(_) => "Input.dispatchMouseEvent",
             Method::InputDispatchKeyEvent(_) => "Input.dispatchKeyEvent",
@@ -306,6 +314,7 @@ impl Method {
             Method::MachopoWaitForInputHandled => "Machopo.waitForInputHandled",
             Method::MachopoGetTitle => "Machopo.getTitle",
             Method::MachopoGetCursor => "Machopo.getCursor",
+            Method::MachopoGetJavaScriptDialog => "Machopo.getJavaScriptDialog",
             Method::MachopoGetRendererBudgets => "Machopo.getRendererBudgets",
             Method::MachopoCaptureWindow(_) => "Machopo.captureWindow",
             Method::MachopoSetBlockPopups(_) => "Machopo.setBlockPopups",
@@ -344,6 +353,7 @@ impl Method {
             Method::PageNavigate(p) => serde_json::to_value(p),
             Method::PageReload(p) => serde_json::to_value(p),
             Method::PageNavigateToHistoryEntry(p) => serde_json::to_value(p),
+            Method::PageHandleJavaScriptDialog(p) => serde_json::to_value(p),
             Method::PageCaptureScreenshot(p) => serde_json::to_value(p),
             Method::InputDispatchMouseEvent(p) => serde_json::to_value(p),
             Method::InputDispatchKeyEvent(p) => serde_json::to_value(p),
@@ -385,6 +395,7 @@ impl Method {
             | Method::MachopoWaitForInputHandled
             | Method::MachopoGetTitle
             | Method::MachopoGetCursor
+            | Method::MachopoGetJavaScriptDialog
             | Method::MachopoGetRendererBudgets => return Value::Object(Map::new()),
         };
         #[expect(
@@ -418,6 +429,7 @@ impl Method {
             "Page.reload" => Method::PageReload(typed(params)?),
             "Page.getNavigationHistory" => none(params, Method::PageGetNavigationHistory)?,
             "Page.navigateToHistoryEntry" => Method::PageNavigateToHistoryEntry(typed(params)?),
+            "Page.handleJavaScriptDialog" => Method::PageHandleJavaScriptDialog(typed(params)?),
             "Page.captureScreenshot" => Method::PageCaptureScreenshot(typed(params)?),
             "Input.dispatchMouseEvent" => Method::InputDispatchMouseEvent(typed(params)?),
             "Input.dispatchKeyEvent" => Method::InputDispatchKeyEvent(typed(params)?),
@@ -435,6 +447,7 @@ impl Method {
             "Machopo.waitForInputHandled" => none(params, Method::MachopoWaitForInputHandled)?,
             "Machopo.getTitle" => none(params, Method::MachopoGetTitle)?,
             "Machopo.getCursor" => none(params, Method::MachopoGetCursor)?,
+            "Machopo.getJavaScriptDialog" => none(params, Method::MachopoGetJavaScriptDialog)?,
             "Machopo.getRendererBudgets" => none(params, Method::MachopoGetRendererBudgets)?,
             "Machopo.captureWindow" => Method::MachopoCaptureWindow(typed(params)?),
             "Machopo.setBlockPopups" => Method::MachopoSetBlockPopups(typed(params)?),
@@ -583,6 +596,17 @@ pub struct Reload {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct NavigateToHistoryEntry {
     pub entry_id: u64,
+}
+
+/// `Page.handleJavaScriptDialog`'s: whether to accept the dialog (OK) or
+/// dismiss it, and with which text in `prompt()`'s (empty if not given,
+/// whatever its default).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct HandleJavaScriptDialog {
+    pub accept: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_text: Option<String>,
 }
 
 /// `Page.captureScreenshot`'s: only PNG (the default).
@@ -917,6 +941,24 @@ pub struct QueryResult {
     pub scale: f32,
 }
 
+/// `Machopo.getJavaScriptDialog`'s result: none while no dialog shows, to
+/// the user, that is: one only a DevTools client is asked is nowhere.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct JavaScriptDialogResult {
+    pub dialog: Option<ShownJavaScriptDialog>,
+}
+
+/// A dialog as it is on the tab.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ShownJavaScriptDialog {
+    /// Who asks.
+    pub title: String,
+    pub message: String,
+    /// Its buttons, in the window's CSS px; an `alert()` has no `cancel`.
+    pub ok: Rect,
+    pub cancel: Option<Rect>,
+}
+
 /// `Machopo.captureWindow`'s result: the frame's size in physical px and its
 /// pixels, RGBA, premultiplied, row by row, in base64 (CDP's binary data
 /// is base64 strings).
@@ -1050,6 +1092,25 @@ pub enum EventKind {
         name: String,
         timestamp: f64,
     },
+    /// `Page.javascriptDialogOpening`: script of the document at `url`, in
+    /// the frame `frame_id`, waits in a dialog. `kind` (`type`) is `alert`,
+    /// `confirm` or `prompt`; with `has_browser_handler` the browser asks
+    /// the user too, and the first answer is the one script gets.
+    JavascriptDialogOpening {
+        url: String,
+        frame_id: String,
+        message: String,
+        kind: String,
+        has_browser_handler: bool,
+        default_prompt: String,
+    },
+    /// `Page.javascriptDialogClosed`: it closed, whoever closed it; `result`
+    /// is whether it was accepted.
+    JavascriptDialogClosed {
+        frame_id: String,
+        result: bool,
+        user_input: String,
+    },
     /// `Inspector.detached`: the target a client connected straight to
     /// (DevTools' `/devtools/page/<id>`) has gone; `reason` is
     /// `target_closed`. The connection closes after it.
@@ -1067,6 +1128,8 @@ impl EventKind {
             EventKind::FrameStartedNavigating { .. } => "Page.frameStartedNavigating",
             EventKind::NavigatedWithinDocument { .. } => "Page.navigatedWithinDocument",
             EventKind::LifecycleEvent { .. } => "Page.lifecycleEvent",
+            EventKind::JavascriptDialogOpening { .. } => "Page.javascriptDialogOpening",
+            EventKind::JavascriptDialogClosed { .. } => "Page.javascriptDialogClosed",
             EventKind::InspectorDetached { .. } => "Inspector.detached",
         }
     }
@@ -1126,6 +1189,26 @@ impl EventKind {
                 "name": name,
                 "timestamp": timestamp,
             }),
+            EventKind::JavascriptDialogOpening {
+                url,
+                frame_id,
+                message,
+                kind,
+                has_browser_handler,
+                default_prompt,
+            } => json!({
+                "url": url,
+                "frameId": frame_id,
+                "message": message,
+                "type": kind,
+                "hasBrowserHandler": has_browser_handler,
+                "defaultPrompt": default_prompt,
+            }),
+            EventKind::JavascriptDialogClosed {
+                frame_id,
+                result,
+                user_input,
+            } => json!({ "frameId": frame_id, "result": result, "userInput": user_input }),
             EventKind::InspectorDetached { reason } => json!({ "reason": reason }),
         }
     }
@@ -1169,6 +1252,19 @@ impl EventKind {
                 loader_id: s("loaderId")?,
                 name: s("name")?,
                 timestamp: params.get("timestamp")?.as_f64()?,
+            },
+            "Page.javascriptDialogOpening" => EventKind::JavascriptDialogOpening {
+                url: s("url")?,
+                frame_id: s("frameId")?,
+                message: s("message")?,
+                kind: s("type")?,
+                has_browser_handler: params.get("hasBrowserHandler")?.as_bool()?,
+                default_prompt: s("defaultPrompt")?,
+            },
+            "Page.javascriptDialogClosed" => EventKind::JavascriptDialogClosed {
+                frame_id: s("frameId")?,
+                result: params.get("result")?.as_bool()?,
+                user_input: s("userInput")?,
             },
             "Inspector.detached" => EventKind::InspectorDetached {
                 reason: s("reason")?,

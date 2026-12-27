@@ -99,7 +99,7 @@ pub use gpu_host::{
 };
 pub use gpu_memory::{shared_image_limits, tile_memory_limit};
 pub use hang_monitor::{HangTimeouts, Overdue};
-pub use javascript_dialog::JavaScriptDialog;
+pub use javascript_dialog::{JavaScriptDialog, JavaScriptDialogEvent};
 pub use navigation_controller::{
     FrameNavigationEntry, MAX_SESSION_HISTORY_ENTRIES, MAX_TAB_HISTORY_STATE_BYTES,
     NavigationController, NavigationEntry,

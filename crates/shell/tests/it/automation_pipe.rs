@@ -60,6 +60,9 @@ pub(crate) struct Browser {
     messages: Receiver<Message>,
     next_id: i32,
     events: Vec<Event>,
+    /// The commands whose answers may come at any time
+    /// ([`Self::send_for_later`]), with those that came.
+    later: HashMap<i32, Option<Result<Value, Error>>>,
 }
 
 /// Whether `object`, a message from a renderer, is an event of its
@@ -70,7 +73,7 @@ fn renderer_event(object: &serde_json::Map<String, Value>) -> bool {
 }
 
 impl Browser {
-    fn start() -> Self {
+    pub(crate) fn start() -> Self {
         Self::start_with(&[])
     }
 
@@ -197,6 +200,7 @@ impl Browser {
             messages,
             next_id: 0,
             events: Vec::new(),
+            later: HashMap::new(),
         }
     }
 
@@ -220,7 +224,7 @@ impl Browser {
     }
 
     /// Sends `method` for `session`, not waiting for its answer: its id.
-    fn send(&mut self, session: Option<&str>, method: &str, params: Value) -> i32 {
+    pub(crate) fn send(&mut self, session: Option<&str>, method: &str, params: Value) -> i32 {
         self.next_id += 1;
         let id = self.next_id;
         let mut command = json!({ "id": id, "method": method, "params": params });
@@ -231,17 +235,38 @@ impl Browser {
         id
     }
 
-    fn answer(&mut self, id: i32) -> Result<Value, Error> {
+    /// [`Self::send`], its answer coming before or after the other
+    /// commands', whichever: [`Self::answer`] has it.
+    pub(crate) fn send_for_later(
+        &mut self,
+        session: Option<&str>,
+        method: &str,
+        params: Value,
+    ) -> i32 {
+        let id = self.send(session, method, params);
+        self.later.insert(id, None);
+        id
+    }
+
+    /// The answer to command `id`, which is the next to come, but for those
+    /// sent for later.
+    pub(crate) fn answer(&mut self, id: i32) -> Result<Value, Error> {
         loop {
+            if let Some(Some(_)) = self.later.get(&id) {
+                return self.later.remove(&id).flatten().expect("just seen");
+            }
             match self
                 .messages
                 .recv_timeout(TIMEOUT)
                 .expect("machopo answers")
             {
-                Message::Response(response) => {
-                    assert_eq!(response.id, id);
-                    return response.result;
-                }
+                Message::Response(response) => match self.later.get_mut(&response.id) {
+                    Some(later) => *later = Some(response.result),
+                    None => {
+                        assert_eq!(response.id, id);
+                        return response.result;
+                    }
+                },
                 Message::Event(event) => self.events.push(event),
                 // The renderer's `Page` events (`frameNavigated`...).
                 Message::Raw { object, .. } if renderer_event(&object) => {}
@@ -250,9 +275,15 @@ impl Browser {
         }
     }
 
+    /// The events that came before the last answer, [`Self::wait_for`] not
+    /// having had them.
+    pub(crate) fn heard(&self) -> &[Event] {
+        &self.events
+    }
+
     /// The first event since the last call (kept or to come) that `wanted`
     /// picks, and the ones before it are dropped.
-    fn wait_for<T>(&mut self, mut wanted: impl FnMut(&Event) -> Option<T>) -> T {
+    pub(crate) fn wait_for<T>(&mut self, mut wanted: impl FnMut(&Event) -> Option<T>) -> T {
         while !self.events.is_empty() {
             let event = self.events.remove(0);
             if let Some(found) = wanted(&event) {
@@ -266,7 +297,10 @@ impl Browser {
                         return found;
                     }
                 }
-                Message::Response(response) => panic!("unasked answer {response:?}"),
+                Message::Response(response) => match self.later.get_mut(&response.id) {
+                    Some(later) => *later = Some(response.result),
+                    None => panic!("unasked answer {response:?}"),
+                },
                 // The renderer's `Page` events (`frameNavigated`...).
                 Message::Raw { object, .. } if renderer_event(&object) => {}
                 Message::Raw { object, .. } => panic!("unasked {object:?}"),
@@ -282,7 +316,7 @@ impl Browser {
     }
 
     /// The tabs' target ids, in the tab strip's order.
-    fn targets(&mut self) -> Vec<String> {
+    pub(crate) fn targets(&mut self) -> Vec<String> {
         let targets = self.call(None, "Target.getTargets", json!({})).unwrap();
         targets["targetInfos"]
             .as_array()
@@ -340,7 +374,7 @@ impl Browser {
     /// heard of it (`Machopo.waitForLoad`), as machopodriver does. The page
     /// may not be drawn yet: automation's input reaches it all the same,
     /// and a capture asks for a frame of its own (`drawn`).
-    fn load(&mut self, loader: &str) {
+    pub(crate) fn load(&mut self, loader: &str) {
         self.wait_for(|event| match &event.event {
             EventKind::LifecycleEvent {
                 loader_id, name, ..

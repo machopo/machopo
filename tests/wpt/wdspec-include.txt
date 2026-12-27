@@ -44,3 +44,7 @@
 /webdriver/tests/classic/delete_cookie
 /webdriver/tests/classic/get_all_cookies
 /webdriver/tests/classic/get_named_cookie
+/webdriver/tests/classic/dismiss_alert
+/webdriver/tests/classic/accept_alert
+/webdriver/tests/classic/get_alert_text
+/webdriver/tests/classic/send_alert_text

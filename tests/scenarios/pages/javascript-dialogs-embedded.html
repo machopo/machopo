@@ -1,0 +1,11 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Embedded</title>
+<script>
+  parent.postMessage('asks', '*');
+  // In a task of its own: a message to another site's page is sent once the
+  // script is over, which here waits.
+  setTimeout(() => parent.postMessage(`heard: ${confirm('Continue?')}`, '*'));
+</script>
+</html>

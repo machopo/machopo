@@ -135,6 +135,12 @@ pub enum Command {
     /// Until the active tab's title, as its tab shows it (its URL while
     /// the page has none), is this (Chromium's `TitleWatcher`).
     WaitTitle(String),
+    /// Until the page's dialog shows, its message this, or, `None`, until
+    /// none shows.
+    WaitDialog(Option<String>),
+    /// The primary button down and up on a button of the page's dialog, once
+    /// it shows.
+    ClickDialog(DialogButton),
     /// Until the element's text or box is other than when the wait began,
     /// or, right after input, than before the input.
     WaitChange(String),
@@ -169,6 +175,13 @@ pub enum Command {
     /// first iframe matching the selector in the one picked so far, or,
     /// `None`, the document shown again.
     Frame(Option<String>),
+}
+
+/// A button of the page's dialog.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DialogButton {
+    Ok,
+    Cancel,
 }
 
 /// What is wrong with a scenario's text.
@@ -385,6 +398,9 @@ fn parse_command(name: &str, rest: &str) -> Result<Vec<Command>, String> {
         "key" => key(rest)?,
         "type" => {
             let text = quoted(rest)?;
+            if text.contains('\n') {
+                return Err("`type` has no new lines: they are `key Enter`".into());
+            }
             return Ok(text.chars().map(typed).collect());
         }
         "wait-text" => {
@@ -398,6 +414,13 @@ fn parse_command(name: &str, rest: &str) -> Result<Vec<Command>, String> {
             }
         }
         "wait-title" => Command::WaitTitle(quoted(rest)?),
+        "wait-dialog" if rest == "none" => Command::WaitDialog(None),
+        "wait-dialog" => Command::WaitDialog(Some(quoted(rest)?)),
+        "click-dialog" => Command::ClickDialog(match rest {
+            "ok" => DialogButton::Ok,
+            "cancel" => DialogButton::Cancel,
+            _ => return Err(format!("`click-dialog` is `ok` or `cancel`, not {rest:?}")),
+        }),
         "wait-change" => Command::WaitChange(nonempty("a selector")?),
         "scroll-to" => Command::ScrollTo(nonempty("a selector")?),
         "wait-busy" => {
@@ -575,8 +598,8 @@ fn trailing_numbers<const N: usize>(rest: &str) -> Result<(&str, [f32; N]), Stri
     Ok((rest[..end].trim(), numbers(&rest[end..])?))
 }
 
-/// A string in double quotes, with `\"` and `\\` escapes, that is all of
-/// `text`.
+/// A string in double quotes, with `\"`, `\\` and `\n` escapes, that is all
+/// of `text`.
 fn quoted(text: &str) -> Result<String, String> {
     let inner = text
         .strip_prefix('"')
@@ -587,7 +610,8 @@ fn quoted(text: &str) -> Result<String, String> {
         match c {
             '\\' => match chars.next() {
                 Some(escaped @ ('"' | '\\')) => out.push(escaped),
-                _ => return Err(r#"only \" and \\ are escapes"#.into()),
+                Some('n') => out.push('\n'),
+                _ => return Err(r#"only \", \\ and \n are escapes"#.into()),
             },
             '"' if chars.as_str().is_empty() => return Ok(out),
             '"' => return Err(format!("text after the closing quote in {text:?}")),
@@ -916,6 +940,11 @@ mod tests {
                 "wait-text a[title=\"x y\"] \"say \\\"hi\\\" \\\\ \"\n",
                 "wait-text #empty \"\"\n",
                 "wait-title \"A \\\"page\\\"\"\n",
+                "wait-dialog \"Two\\nlines\"\n",
+                "wait-dialog \"none\"\n",
+                "wait-dialog none\n",
+                "click-dialog ok\n",
+                "click-dialog cancel\n",
                 "wait-change #clock\n",
                 "scroll-to #far .item\n",
                 "capture before\n",
@@ -939,6 +968,11 @@ mod tests {
                     text: "".into()
                 },
                 Command::WaitTitle("A \"page\"".into()),
+                Command::WaitDialog(Some("Two\nlines".into())),
+                Command::WaitDialog(Some("none".into())),
+                Command::WaitDialog(None),
+                Command::ClickDialog(DialogButton::Ok),
+                Command::ClickDialog(DialogButton::Cancel),
                 Command::WaitChange("#clock".into()),
                 Command::ScrollTo("#far .item".into()),
                 Command::Capture {
@@ -1177,6 +1211,13 @@ mod tests {
             "navigate-site a_b.test a.html",
             "navigate-site a.test:80 a.html",
             "wait-loaded now",
+            "wait-dialog",
+            "wait-dialog Two",
+            "wait-dialog none now",
+            r#"wait-dialog "a tab\t""#,
+            "click-dialog",
+            "click-dialog OK",
+            r#"type "two\nlines""#,
             "click",
             "click-at 1",
             "dblclick",

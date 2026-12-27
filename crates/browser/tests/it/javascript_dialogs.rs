@@ -7,7 +7,7 @@
 
 use std::time::{Duration, Instant};
 
-use browser::{BadMessageReason, HangTimeouts, JavaScriptDialog};
+use browser::{BadMessageReason, HangTimeouts, JavaScriptDialog, JavaScriptDialogEvent};
 use net::test_server::{Gate, Route};
 use protocol::input::InputEvent;
 use protocol::renderer::{
@@ -321,6 +321,172 @@ fn a_debugged_tab_shows_each_wherever_it_is() {
     r.settle();
     assert!(shown(&r).is_some());
     assert_eq!(replies(&r), []);
+    r.shutdown();
+}
+
+/// `page`, whose dialogs a DevTools client hears of; the embedder shows them
+/// too if `embedder`.
+fn devtools_tab_at(url: &str, embedder: bool) -> (FakeRenderer, Committed) {
+    let (mut r, page) = tab_at(url);
+    r.web_contents.set_javascript_dialogs_enabled(embedder);
+    r.web_contents.devtools_attach("session");
+    r.web_contents.set_devtools_handles_dialogs(true);
+    (r, page)
+}
+
+/// The dialog DevTools is told opened: which, where, and whether the
+/// embedder shows it.
+fn told_of(r: &mut FakeRenderer) -> (JavaScriptDialog, String, bool) {
+    let events = r.web_contents.take_javascript_dialog_events();
+    let [
+        JavaScriptDialogEvent::Opened {
+            dialog,
+            frame,
+            url,
+            embedder_shows,
+        },
+    ] = &events[..]
+    else {
+        panic!("{events:?}");
+    };
+    assert_eq!(*frame, r.web_contents.devtools_frame_token());
+    (dialog.clone(), url.clone(), *embedder_shows)
+}
+
+/// The replies DevTools is told dialogs closed with, nothing opened.
+fn told_closed(r: &mut FakeRenderer) -> Vec<JavaScriptDialogReply> {
+    let frame = r.web_contents.devtools_frame_token();
+    r.web_contents
+        .take_javascript_dialog_events()
+        .into_iter()
+        .map(|event| match event {
+            JavaScriptDialogEvent::Closed { frame: of, reply } if of == frame => reply,
+            event => panic!("{event:?}"),
+        })
+        .collect()
+}
+
+/// Where the embedder shows none, a DevTools client alone is asked: nothing
+/// is on the tab, and the page hears its input once script goes on.
+#[test]
+fn devtools_answers_a_dialog_the_embedder_doesnt_show() {
+    let srv = pages();
+    let (mut r, page) = devtools_tab_at(&srv.url("/"), false);
+    r.web_contents.resize(gfx::Size::new(400, 300), 1.0);
+    r.web_contents
+        .forward_input_event(InputEvent::mouse_move(1.0, 1.0));
+    r.settle();
+    let in_flight = r.web_contents.input_in_flight();
+    open(&mut r, page.frame, 1, prompt("b"), "a\r\nc");
+    assert_eq!(shown(&r), None);
+    assert_eq!(r.web_contents.input_in_flight(), in_flight);
+    r.web_contents
+        .forward_input_event(InputEvent::mouse_move(2.0, 2.0));
+    r.settle();
+    assert_eq!(r.web_contents.input_in_flight(), in_flight + 1);
+    assert_eq!(replies(&r), []);
+
+    let (dialog, url, embedder_shows) = told_of(&mut r);
+    assert_eq!(
+        (dialog.kind, dialog.message.as_str()),
+        (prompt("b"), "a\nc")
+    );
+    assert_eq!((url, embedder_shows), (srv.url("/"), false));
+    assert_eq!(told_closed(&mut r), [], "told once");
+    r.web_contents
+        .respond_javascript_dialog(dialog.id, accepted("d"));
+    r.settle();
+    assert_eq!(replies(&r), [(1, accepted("d"))]);
+    assert_eq!(told_closed(&mut r), [accepted("d")]);
+
+    // The tab goes behind another: it is debugged still.
+    open(&mut r, page.frame, 2, Confirm, "");
+    r.web_contents.was_hidden();
+    r.settle();
+    assert_eq!(replies(&r).len(), 1);
+    told_of(&mut r);
+    // And the one before closes as another opens.
+    open(&mut r, page.frame, 3, Confirm, "");
+    let events = r.web_contents.take_javascript_dialog_events();
+    assert!(
+        matches!(
+            events[..],
+            [
+                JavaScriptDialogEvent::Closed {
+                    reply: Canceled,
+                    ..
+                },
+                JavaScriptDialogEvent::Opened { .. }
+            ]
+        ),
+        "{events:?}"
+    );
+    r.shutdown();
+}
+
+/// Where the embedder shows them too, the first answer closes both.
+#[test]
+fn devtools_hears_of_a_dialog_the_embedder_shows() {
+    let srv = pages();
+    let (mut r, page) = devtools_tab_at(&srv.url("/"), true);
+    open(&mut r, page.frame, 1, Confirm, "");
+    let (dialog, _, embedder_shows) = told_of(&mut r);
+    assert!(embedder_shows);
+    assert_eq!(shown(&r), Some(&dialog));
+    answer(&mut r, accepted(""));
+    assert_eq!(told_closed(&mut r), [accepted("")]);
+    r.web_contents
+        .respond_javascript_dialog(dialog.id, Canceled);
+    assert_eq!(told_closed(&mut r), []);
+    assert_eq!(replies(&r), [(1, accepted(""))]);
+    r.shutdown();
+}
+
+/// With the last client that would answer goes the dialog, unless the
+/// embedder shows it; without one, nothing is told.
+#[test]
+fn a_dialog_goes_with_the_last_that_would_answer_it() {
+    let srv = pages();
+    for embedder in [false, true] {
+        let (mut r, page) = devtools_tab_at(&srv.url("/"), embedder);
+        open(&mut r, page.frame, 1, Confirm, "");
+        // Another client: nothing changes.
+        r.web_contents.set_devtools_handles_dialogs(true);
+        r.settle();
+        assert_eq!(replies(&r), []);
+        r.web_contents.set_devtools_handles_dialogs(false);
+        r.settle();
+        assert_eq!(r.web_contents.take_javascript_dialog_events(), []);
+        if embedder {
+            assert!(shown(&r).is_some());
+            answer(&mut r, accepted(""));
+            assert_eq!(replies(&r), [(1, accepted(""))]);
+            open(&mut r, page.frame, 2, Confirm, "");
+            assert!(shown(&r).is_some());
+        } else {
+            assert_eq!(replies(&r), [(1, Canceled)]);
+            open(&mut r, page.frame, 2, Confirm, "");
+            assert_eq!(replies(&r)[1..], [(2, Canceled)]);
+        }
+        assert_eq!(r.web_contents.take_javascript_dialog_events(), []);
+        r.shutdown();
+    }
+}
+
+/// So does what waited for the dialog, as after an answer.
+#[test]
+fn a_held_navigation_goes_on_as_devtools_goes() {
+    let srv = pages();
+    let (mut r, page) = devtools_tab_at(&srv.url("/"), false);
+    let before = commits(&r).len();
+    begin_navigation(&mut r, &page, &srv.url("/two"), false);
+    open(&mut r, page.frame, 2, Confirm, "leave?");
+    end_task(&mut r);
+    assert!(r.wait_for(TIMEOUT, held), "ready to commit");
+    assert_eq!(commits(&r).len(), before, "held");
+    r.web_contents.set_devtools_handles_dialogs(false);
+    r.settle();
+    assert_eq!(commits(&r)[before..], [srv.url("/two")]);
     r.shutdown();
 }
 
@@ -695,10 +861,10 @@ fn a_page_asks_and_goes_on_with_the_answer() {
     tab.shutdown();
 }
 
-/// A page can't speak through another it is embedded in: its dialogs are
-/// canceled, one with no origin of its own aside.
+/// A frame asks as itself: the title is to tell the page from one embedded
+/// in it.
 #[test]
-fn another_sites_frame_shows_none() {
+fn a_dialog_says_whose_it_is() {
     let srv = pages();
     let mut tab = OopifTab::start(in_process_launcher());
     tab.contents.set_javascript_dialogs_enabled(true);
@@ -729,21 +895,65 @@ fn another_sites_frame_shows_none() {
                 }
             },
         );
-        match frame {
-            f if f.contains("b.test") => {
-                assert_eq!(answered, "false");
-                assert_eq!(asked, []);
-            }
-            f if f.contains("a.test") => {
-                assert_eq!(answered, "true");
-                assert_eq!(asked, [(true, true)]);
-            }
-            _ => {
-                assert_eq!(answered, "true");
-                assert_eq!(asked, [(false, false)]);
-            }
-        }
+        assert_eq!(answered, "true");
+        let whose = match frame {
+            f if f.contains("b.test") => (true, false),
+            f if f.contains("a.test") => (true, true),
+            _ => (false, false),
+        };
+        assert_eq!(asked, [whose]);
     }
+    tab.shutdown();
+}
+
+/// The page around another site's frame goes on under the frame's dialog,
+/// which goes with the frame, whoever takes it away.
+#[test]
+fn the_page_goes_on_under_another_sites_dialog() {
+    let srv = pages();
+    let mut tab = OopifTab::start(in_process_launcher());
+    tab.contents.set_javascript_dialogs_enabled(true);
+    let top = srv.url_for_host("a.test", "/");
+    tab.navigate(top.clone());
+    tab.wait_for(|tab| tab.contents.last_committed_url() == Some(top.as_str()));
+    let asks = srv.url_for_host("b.test", "/asks");
+    let embed = format!(
+        "f = document.createElement('iframe'); f.src = '{asks}'; document.body.append(f); 0"
+    );
+    tab.eval_main(&embed);
+    tab.wait_for(|tab| tab.contents.javascript_dialog().is_some());
+    assert_eq!(tab.eval_main("1 + 41"), 42);
+    tab.eval_main("f.remove(); 0");
+    tab.wait_for(|tab| tab.contents.javascript_dialog().is_none());
+
+    // Its renderer ends, with the dialog open.
+    tab.eval_main(&embed);
+    tab.wait_for(|tab| tab.contents.javascript_dialog().is_some());
+    let tree = tab.contents.frame_tree();
+    let child = tree.children(tree.root())[0];
+    let renderer = tree.renderer_id(child).unwrap();
+    tab.contents.received_bad_message_from(
+        &mut tab.hosts,
+        renderer,
+        browser::BadMessageReason::ProcessLockMismatch,
+    );
+    assert_eq!(tab.contents.javascript_dialog(), None);
+    assert!(!tab.contents.is_crashed());
+    assert_eq!(tab.eval_main("f.remove(); 1 + 41"), 42);
+
+    // Another page for the frame waits, as one in the page's renderer does.
+    tab.eval_main(&embed);
+    tab.wait_for(|tab| tab.contents.javascript_dialog().is_some());
+    let next = srv.url_for_host("b.test", "/");
+    tab.eval_main(&format!("f.src = '{next}'; 0"));
+    tab.wait_for(|tab| !tab.contents.frame_tree().held_navigations().is_empty());
+    let id = tab.contents.javascript_dialog().expect("stays").id;
+    tab.contents.respond_javascript_dialog(id, accepted(""));
+    tab.wait_for(|tab| {
+        let tree = tab.contents.frame_tree();
+        let child = tree.children(tree.root())[0];
+        tree.url(child) == Some(next.as_str())
+    });
     tab.shutdown();
 }
 

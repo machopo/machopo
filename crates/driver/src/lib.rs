@@ -30,6 +30,7 @@ mod actions;
 mod error;
 mod http;
 mod machopo;
+mod prompts;
 mod session;
 
 use std::net::{SocketAddr, TcpListener};

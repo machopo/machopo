@@ -1,0 +1,244 @@
+# machopodriver's four commands about a dialog, and the scenarios' two (step 2b).
+test = ["cargo", "test", "-q", "-p", "shell", "--test", "it", "--", "webdriver::a_dialog"]
+timeout = 120
+
+[[mutant]]
+name = "Accept Alert dismisses"
+file = "crates/driver/src/session.rs"
+from = '''session.close_alert(true)?'''
+to = '''session.close_alert(false)?'''
+
+[[mutant]]
+name = "Dismiss Alert accepts"
+file = "crates/driver/src/session.rs"
+from = '''session.close_alert(false)?'''
+to = '''session.close_alert(true)?'''
+
+[[mutant]]
+name = "Accept and Dismiss Alert need no dialog"
+file = "crates/driver/src/session.rs"
+from = '''        self.current_user_prompt()?;
+        let page'''
+to = '''        let page'''
+
+[[mutant]]
+name = "a closed window has no such alert"
+file = "crates/driver/src/session.rs"
+from = '''        // by then.
+        self.window_info()?;'''
+to = '''        // by then.
+        self.window_info().ok();'''
+
+[[mutant]]
+name = "no dialog is another error"
+file = "crates/driver/src/session.rs"
+from = '''ErrorStatus::NoSuchAlert'''
+to = '''ErrorStatus::NoSuchWindow'''
+
+[[mutant]]
+name = "Get Alert Text tells the field's text"
+file = "crates/driver/src/session.rs"
+from = '''session.current_user_prompt()?.message'''
+to = '''session.current_user_prompt()?.text'''
+
+[[mutant]]
+name = "text goes to a dialog without a field"
+file = "crates/driver/src/session.rs"
+from = '''if dialog.kind != "prompt" {'''
+to = '''if false {'''
+
+[[mutant]]
+name = "text goes to no prompt"
+file = "crates/driver/src/session.rs"
+from = '''if dialog.kind != "prompt" {'''
+to = '''if true {'''
+
+[[mutant]]
+name = "no field is another error"
+file = "crates/driver/src/session.rs"
+from = '''ErrorStatus::ElementNotInteractable,
+                format!'''
+to = '''ErrorStatus::InvalidArgument,
+                format!'''
+
+[[mutant]]
+name = "the text sent is dropped"
+file = "crates/driver/src/session.rs"
+from = '''        self.machopo.set_dialog_text(&page, text);
+'''
+to = '''        let _ = (page, text);
+'''
+
+[[mutant]]
+name = "the text is appended"
+file = "crates/driver/src/machopo.rs"
+from = '''            dialog.text = text;'''
+to = '''            dialog.text.push_str(&text);'''
+
+[[mutant]]
+name = "a prompt is accepted without its text"
+file = "crates/driver/src/machopo.rs"
+from = '''.map(|dialog| dialog.text.clone());'''
+to = '''.map(|_| String::new());'''
+
+[[mutant]]
+name = "an open dialog is handled before Accept Alert"
+file = "crates/driver/src/session.rs"
+from = '''            | WebDriverCommand::AcceptAlert
+'''
+to = ''''''
+
+[[mutant]]
+name = "an open dialog is handled before Dismiss Alert"
+file = "crates/driver/src/session.rs"
+from = '''            | WebDriverCommand::DismissAlert
+'''
+to = ''''''
+
+[[mutant]]
+name = "an open dialog is handled before Get Alert Text"
+file = "crates/driver/src/session.rs"
+from = '''            | WebDriverCommand::GetAlertText
+'''
+to = ''''''
+
+[[mutant]]
+name = "an open dialog is handled before Send Alert Text"
+file = "crates/driver/src/session.rs"
+from = '''            | WebDriverCommand::SendAlertText(_)
+'''
+to = ''''''
+
+[[mutant]]
+name = "the shown dialog has another name"
+file = "crates/protocol/src/automation.rs"
+from = '''"Machopo.getJavaScriptDialog" => none('''
+to = '''"Machopo.getDialog" => none('''
+test = ["cargo", "test", "-q", "-p", "protocol", "--test", "it", "--", "automation::"]
+
+[[mutant]]
+name = "no dialog is told"
+file = "crates/shell/src/automation_session.rs"
+from = '''    let dialog = view.javascript_dialog()?;
+'''
+to = '''    let dialog = view.javascript_dialog().filter(|_| false)?;
+'''
+test = ["cargo", "test", "-q", "-p", "shell", "--test", "it", "--", "javascript_dialogs::the_dialog_shown"]
+
+[[mutant]]
+name = "the title is the message"
+file = "crates/shell/src/automation_session.rs"
+from = '''        title: dialog.title.clone(),'''
+to = '''        title: dialog.message.clone(),'''
+test = ["cargo", "test", "-q", "-p", "shell", "--test", "it", "--", "javascript_dialogs::the_dialog_shown"]
+
+[[mutant]]
+name = "the message is the title"
+file = "crates/shell/src/automation_session.rs"
+from = '''        message: dialog.message.clone(),'''
+to = '''        message: dialog.title.clone(),'''
+test = ["cargo", "test", "-q", "-p", "shell", "--test", "it", "--", "javascript_dialogs::the_dialog_shown"]
+
+[[mutant]]
+name = "OK is where Cancel is"
+file = "crates/shell/src/automation_session.rs"
+from = '''        ok: button(javascript_dialog::OK)?,'''
+to = '''        ok: button(javascript_dialog::CANCEL).or(button(javascript_dialog::OK))?,'''
+test = ["cargo", "test", "-q", "-p", "shell", "--test", "it", "--", "javascript_dialogs::the_dialog_shown"]
+
+[[mutant]]
+name = "Cancel is where OK is"
+file = "crates/shell/src/automation_session.rs"
+from = '''        cancel: button(javascript_dialog::CANCEL),'''
+to = '''        cancel: button(javascript_dialog::OK),'''
+test = ["cargo", "test", "-q", "-p", "shell", "--test", "it", "--", "javascript_dialogs::the_dialog_shown"]
+
+[[mutant]]
+name = "`none` is a message"
+file = "crates/shell/src/scenario.rs"
+from = '''        "wait-dialog" if rest == "none" => Command::WaitDialog(None),
+'''
+to = ''''''
+test = ["cargo", "test", "-q", "-p", "shell", "--lib", "--", "automation::", "scenario::"]
+
+[[mutant]]
+name = "Cancel is OK"
+file = "crates/shell/src/scenario.rs"
+from = '''"cancel" => DialogButton::Cancel'''
+to = '''"cancel" => DialogButton::Ok'''
+test = ["cargo", "test", "-q", "-p", "shell", "--lib", "--", "automation::", "scenario::"]
+
+[[mutant]]
+name = "OK is Cancel"
+file = "crates/shell/src/scenario.rs"
+from = '''"ok" => DialogButton::Ok'''
+to = '''"ok" => DialogButton::Cancel'''
+test = ["cargo", "test", "-q", "-p", "shell", "--lib", "--", "automation::", "scenario::"]
+
+[[mutant]]
+name = "a new line is an n"
+file = "crates/shell/src/scenario.rs"
+from = '''Some('n') => out.push('\n')'''
+to = '''Some('n') => out.push('n')'''
+test = ["cargo", "test", "-q", "-p", "shell", "--lib", "--", "automation::", "scenario::"]
+
+[[mutant]]
+name = "a new line is typed"
+file = "crates/shell/src/scenario.rs"
+from = '''if text.contains('\n') {'''
+to = '''if false {'''
+test = ["cargo", "test", "-q", "-p", "shell", "--lib", "--", "automation::", "scenario::"]
+
+[[mutant]]
+name = "any dialog will do"
+file = "crates/shell/src/automation.rs"
+from = '''Ok(last == *message)'''
+to = '''Ok(last.is_some() == message.is_some())'''
+test = ["cargo", "test", "-q", "-p", "shell", "--lib", "--", "automation::", "scenario::"]
+
+[[mutant]]
+name = "a dialog is waited for no longer"
+file = "crates/shell/src/automation.rs"
+from = '''                    shown = runner.dialog()?;
+                    Ok(shown.is_some())'''
+to = '''                    shown = runner.dialog()?;
+                    Ok(true)'''
+test = ["cargo", "test", "-q", "-p", "shell", "--lib", "--", "automation::", "scenario::"]
+
+[[mutant]]
+name = "OK's click is Cancel's"
+file = "crates/shell/src/automation.rs"
+from = '''DialogButton::Ok => Some(dialog.ok)'''
+to = '''DialogButton::Ok => dialog.cancel'''
+test = ["cargo", "test", "-q", "-p", "shell", "--lib", "--", "automation::", "scenario::"]
+
+[[mutant]]
+name = "Cancel's click is OK's"
+file = "crates/shell/src/automation.rs"
+from = '''DialogButton::Cancel => dialog.cancel'''
+to = '''DialogButton::Cancel => Some(dialog.ok)'''
+test = ["cargo", "test", "-q", "-p", "shell", "--lib", "--", "automation::", "scenario::"]
+
+[[mutant]]
+name = "the click is at the button's left"
+file = "crates/shell/src/automation.rs"
+from = '''button.x + button.width / 2.0'''
+to = '''button.x'''
+test = ["cargo", "test", "-q", "-p", "shell", "--lib", "--", "automation::", "scenario::"]
+
+[[mutant]]
+name = "the click is at the button's top"
+file = "crates/shell/src/automation.rs"
+from = '''button.y + button.height / 2.0'''
+to = '''button.y'''
+test = ["cargo", "test", "-q", "-p", "shell", "--lib", "--", "automation::", "scenario::"]
+
+[[mutant]]
+name = "the page is asked before a click on its dialog"
+file = "crates/shell/src/automation.rs"
+from = '''            | Command::DoubleClick(_)
+            | Command::Wheel'''
+to = '''            | Command::DoubleClick(_)
+            | Command::ClickDialog(_)
+            | Command::Wheel'''
+test = ["cargo", "test", "-q", "-p", "shell", "--lib", "--", "automation::", "scenario::"]

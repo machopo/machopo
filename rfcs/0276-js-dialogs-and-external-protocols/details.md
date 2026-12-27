@@ -32,14 +32,18 @@ Chromium 的行為是 2026-12-27 讀 `main` 分支的原始碼整理的，沒有
 | 文件要離開時 | `beforeunload`、`pagehide`、`unload` 分派中不開 | `chrome_client.cc` |
 | 等 | 三則 `[Sync]` 的 mojo 訊息；`ScopedPagePauser` 停住頁面 | `frame.mojom`、`chrome_client.cc` |
 | Browser | 對話框開著時延後 commit；先強制畫出新頁面的第一個畫面；退出全螢幕；換行正規化 | `web_contents_impl.cc` |
-| 不同 origin 的 iframe | 和最上層不同、而且不是 opaque 的就擋，寫 console | `web_contents_impl.cc` |
+| 不同 origin 的 iframe | 照樣顯示。有擋的程式（和最上層不同、而且不是 opaque 的就擋，寫 console），但預設關著 | `web_contents_impl.cc`；`content_features.cc` 的 `kSuppressDifferentOriginSubframeJSDialogs` |
 | 分頁 | 一個分頁一個；新的先關掉舊的；背景分頁和切換分頁的規則見 README 的表 | `tab_modal_dialog_manager.cc` |
 | 文字的上限 | 顯示 24 行、每行 80 個字；`prompt` 的預設值 2,000 個字 | `tab_modal_dialog_manager.cc` |
 | 標題 | 「`<網站>` says」；iframe 是「An embedded page at `<網站>` says」；沒有像樣的網址時是「This page says」 | `javascript_dialogs_strings.grdp` |
 | 不要再顯示 | 分頁層級的對話框沒有這個勾選框：使用者可以直接關分頁 | `tab_modal_dialog_manager.cc` |
 | DevTools | `Page.javascriptDialogOpening`、`Page.handleJavaScriptDialog`；沒有對話框時後者回「No dialog is showing」 | `devtools_javascript_dialog_manager.cc`；細節見「自動化」 |
 
-「不同 origin 的 iframe」只看不是 opaque 的 origin，所以沒有 `allow-same-origin`、有 `allow-modals` 的 sandbox iframe 還是能開。標題這時不能寫 origin，用「An embedded page on this page says」。
+**不同 origin 的 iframe 為什麼不擋**（2026-12-27 查證）：Chromium 的 `kSuppressDifferentOriginSubframeJSDialogs` 在 152 版和 main 都是 `FEATURE_DISABLED_BY_DEFAULT`，chromestatus 寫「No longer pursuing」。拿 Chrome 152 試，跨網站的 iframe 的 `confirm()` 會送 `Page.javascriptDialogOpening` 並等回答，用 `--enable-features` 打開之後才擋。
+
+別的瀏覽器也不擋（2026-12-27 看 main 的原始碼，沒有實際跑）：WebKit 在 2021-02 加了、2021-09 因為 Salesforce 壞掉拿掉（`008eb05401`），Firefox 的 `nsGlobalWindowOuter::AreDialogsEnabled` 沒有看 origin。HTML 規格在 2021-02 寫進這一條，2026-08-18 刪掉，理由是相容性的問題讓它從來沒有真的推出（`40814ebfef`）。
+
+沒有 `allow-same-origin`、有 `allow-modals` 的 sandbox iframe 也能開。標題這時不能寫 origin，用「An embedded page on this page says」。
 
 ### 要另外小心的情況
 
@@ -146,10 +150,20 @@ Chromium 看兩件事：最上層的 target 有沒有開了 `Page` 的連線（`
 
 - **連線斷掉或關掉 `Page`**：沒有別的連線在聽、瀏覽器也不顯示時，當成取消。最上層開始導覽時一樣。
 - **關掉之後**：每個開了 `Page` 的連線都收到 `Page.javascriptDialogClosed`，不管是誰回答的。
-- **和 origin 有關的規則照舊**：不同 origin 的 iframe 的對話框，有工具在聽也不開。
+- **別的 renderer 的 iframe 的對話框**：告訴分頁的 session，不告訴 iframe 自己的；`frameId` 是那個 iframe。
 - **WebDriver 的難處是「正在等的指令」**：`execute_script("alert('x')")` 送出去的 `Machopo.executeScript` 要等對話框關了才會回答，但規格要這個指令在對話框出現時就先回答。所以 machopodriver 等回答時要一起聽 `Page.javascriptDialogOpening`。
+  - 規格只對執行 script 的指令這樣寫。chromedriver 對每個指令都一樣：回答成功、值是 `null`，截圖例外（`unexpected alert open`）。machopodriver 照 chromedriver，因為點擊、按鍵、等載入也會卡在同一個地方。
+  - 點擊的「按下」讓對話框出現時，「放開」照樣送出去，不等回答。不送的話，網頁繼續之後按鈕還按著。
+  - 舊頁面在離開的路上打開對話框時，Navigate To 可能在新頁面來之前就回答（chromedriver 一樣），導覽照樣進行。想過忽略那個對話框、繼續等，但導覽如果又被取代，它就一直開著而 machopodriver 以為沒有，下一個指令會等不到回答。
+- **先確認視窗還在，再處理對話框**：規格的順序。machopodriver 為此多一次 `Target.getTargetInfo`，由 Browser 回答，頁面停在對話框裡也不影響；它的回答來的時候，在那之前發生的對話框事件也都到了。
+- **輸入**：瀏覽器不顯示時，沒有東西蓋著網頁，輸入照樣交給它，script 繼續之後才收到。瀏覽器會顯示時照舊擋下。
 - **`unhandledPromptBehavior`**：收到下一個指令時對話框還開著，就照設定關掉它，需要通知的回 `unexpected alert open`。預設值現在就是規格的 `dismiss and notify`。
-- **情境**：要有「對話框寫著什麼」「按哪個按鈕」「外部網址記到什麼」的指令，名稱在第 2、3 階段定。
+- **WebDriver 的四個指令**：打進 `prompt` 的字由 machopodriver 記著，接受時經過 `Page.handleJavaScriptDialog` 的 `promptText` 一次給（chromedriver 一樣）。
+- **情境**：`wait-dialog "<文字>"`、`wait-dialog none`、`click-dialog ok`、`click-dialog cancel`。
+  - 問的是使用者在視窗上看到的那一個（`Machopo.getJavaScriptDialog`），不是 CDP 的事件：情境要測的是卡片。只問 DevTools、沒有畫出來的不算。
+  - 點的是按鈕的位置，和使用者一樣經過視窗。打字用原有的 `type`，因為文字框一出現就有焦點。
+  - 對話框開著時網頁回答不了，所以 `click-dialog` 之後不能接 `wait-change`（它要先問點之前的樣子）。
+  - 外部網址記到什麼的指令在第 3 階段定。
 - **WPT 會受影響的範圍**：`html/`、`dom/`、`css/`、`content-security-policy/` 裡有 38 個檔案的文字像是呼叫這三個函式（只用文字比對，含不會真的執行到的）。
 
 ## 使用率
@@ -176,5 +190,5 @@ chromestatus 的 feature popularity，2026-12-25，載入的頁面的百分比�
 - HTML 規格的「Hand-off to external software」：<https://html.spec.whatwg.org/multipage/browsing-the-web.html#hand-off-to-external-software>
 - WebDriver 的「User prompts」：<https://w3c.github.io/webdriver/#user-prompts>
 - RFC 8252「OAuth 2.0 for Native Apps」，7.1 節是 private-use URI scheme：<https://www.rfc-editor.org/rfc/rfc8252#section-7.1>
-- 不同 origin 的 iframe 不能開對話框：<https://www.chromestatus.com/feature/5148698084376576>
+- 不讓不同 origin 的 iframe 開對話框的提案，Chrome 已經不再推動：<https://www.chromestatus.com/feature/5148698084376576>
 - DevTools protocol 的 `Page`：<https://chromedevtools.github.io/devtools-protocol/tot/Page/>

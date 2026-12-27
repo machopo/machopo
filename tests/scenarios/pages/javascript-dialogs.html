@@ -13,6 +13,7 @@
 <button id="long">long</button>
 <button id="hidden">when hidden</button>
 <button id="away">leave, then alert</button>
+<button id="embedded">another site's</button>
 <button id="reset">reset</button>
 <p id="result">nothing yet</p>
 <script>
@@ -46,6 +47,19 @@
       result.textContent = `went on behind: ${confirmed}`;
       new BroadcastChannel('dialogs').postMessage(result.textContent);
     }, { once: true });
+  });
+  // A frame of another site asks as it loads: this page isn't stopped.
+  on('#embedded', () => {
+    const frame = document.createElement('iframe');
+    frame.style.display = 'block';
+    frame.src = `http://b.localhost:${location.port}/javascript-dialogs-embedded.html`;
+    addEventListener('message', event => {
+      result.textContent = `embedded ${event.data}`;
+      if (event.data !== 'asks') {
+        frame.remove();
+      }
+    });
+    document.body.append(frame);
   });
   on('#away', () => {
     location.href = 'nav-two.html';

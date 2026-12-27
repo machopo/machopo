@@ -69,7 +69,8 @@ use crate::Options;
 use crate::actions::{self, Input, InputState, Viewport};
 use crate::error::{Failure, Result};
 use crate::http::{Call, MachopoCommand, MachopoRoute};
-use crate::machopo::Machopo;
+use crate::machopo::{Dialog, Machopo};
+use crate::prompts::UserPromptHandler;
 
 /// WebDriver's default timeouts, in ms.
 const DEFAULT_SCRIPT_TIMEOUT: u64 = 30_000;
@@ -115,6 +116,7 @@ struct Session {
     frames: Vec<String>,
     timeouts: Timeouts,
     page_load_strategy: PageLoadStrategy,
+    prompt_handler: UserPromptHandler,
     /// Each window's input state, by handle, made by its first Perform
     /// Actions.
     inputs: HashMap<String, InputState>,
@@ -170,7 +172,30 @@ impl Dispatcher {
                 ));
             }
         };
-        match message.command {
+        if handles_user_prompts(&message.command) {
+            session.handle_user_prompts()?;
+        }
+        let is_screenshot = matches!(
+            message.command,
+            WebDriverCommand::TakeScreenshot | WebDriverCommand::TakeElementScreenshot(_)
+        );
+        match self.carry_out(message.command) {
+            // The dialog is the next command's to handle, and this one, which
+            // may have opened it, is done (the spec's "execute a function
+            // body"; chromedriver's `ExecuteWindowCommand`, for the others
+            // too, but one whose picture there is none of).
+            Err(failure) if failure.dialog_opened && !is_screenshot => Ok(WebDriverResponse::Void),
+            answer => answer,
+        }
+    }
+
+    /// Carries out `command` in the session, which there is.
+    fn carry_out(
+        &mut self,
+        command: WebDriverCommand<MachopoCommand>,
+    ) -> Result<WebDriverResponse> {
+        let session = self.session.as_mut().expect("the command's");
+        match command {
             WebDriverCommand::DeleteSession => {
                 let session = self.session.take().expect("checked");
                 session.machopo.close();
@@ -263,6 +288,21 @@ impl Dispatcher {
             }
             WebDriverCommand::ElementClick(element) => {
                 session.click(element.0)?;
+                Ok(WebDriverResponse::Void)
+            }
+            WebDriverCommand::AcceptAlert => {
+                session.close_alert(true)?;
+                Ok(WebDriverResponse::Void)
+            }
+            WebDriverCommand::DismissAlert => {
+                session.close_alert(false)?;
+                Ok(WebDriverResponse::Void)
+            }
+            WebDriverCommand::GetAlertText => {
+                Ok(value(json!(session.current_user_prompt()?.message)))
+            }
+            WebDriverCommand::SendAlertText(params) => {
+                session.send_alert_text(params.text)?;
                 Ok(WebDriverResponse::Void)
             }
             WebDriverCommand::TakeScreenshot => session.screenshot().map(value),
@@ -465,6 +505,8 @@ impl Dispatcher {
                 "implicit": timeouts.implicit,
             }),
         );
+        let prompt_handler =
+            UserPromptHandler::from_capability(capabilities.get("unhandledPromptBehavior"));
         capabilities
             .entry("unhandledPromptBehavior")
             .or_insert(json!("dismiss and notify"));
@@ -477,6 +519,7 @@ impl Dispatcher {
             frames: Vec::new(),
             timeouts,
             page_load_strategy,
+            prompt_handler,
             inputs: HashMap::new(),
         });
         Ok(WebDriverResponse::NewSession(NewSessionResponse::new(
@@ -484,6 +527,29 @@ impl Dispatcher {
             Value::Object(capabilities),
         )))
     }
+}
+
+/// Whether `command` starts with the spec's "try to handle any user
+/// prompts": each that is about the page does; those about the session, its
+/// windows or a dialog, and machopo's own about the browser, go ahead while a
+/// dialog is open.
+fn handles_user_prompts(command: &WebDriverCommand<MachopoCommand>) -> bool {
+    !matches!(
+        command,
+        WebDriverCommand::DeleteSession
+            | WebDriverCommand::GetTimeouts
+            | WebDriverCommand::SetTimeouts(_)
+            | WebDriverCommand::GetWindowHandle
+            | WebDriverCommand::GetWindowHandles
+            | WebDriverCommand::SwitchToWindow(_)
+            | WebDriverCommand::DismissAlert
+            | WebDriverCommand::AcceptAlert
+            | WebDriverCommand::GetAlertText
+            | WebDriverCommand::SendAlertText(_)
+            | WebDriverCommand::Extension(
+                MachopoCommand::ClearCookies | MachopoCommand::ResetPermissions
+            )
+    )
 }
 
 fn value(value: Value) -> WebDriverResponse {
@@ -506,15 +572,16 @@ fn attach(machopo: &mut Machopo, window: &str) -> Result<String> {
         .as_str()
         .unwrap_or_default()
         .to_owned();
-    machopo
-        .call(Some(&page), Method::PageEnable)?
-        .map_err(|_| no_such_window())?;
-    machopo
-        .call(
-            Some(&page),
-            Method::PageSetLifecycleEventsEnabled(SetLifecycleEventsEnabled { enabled: true }),
-        )?
-        .map_err(|_| no_such_window())?;
+    for method in [
+        Method::PageEnable,
+        Method::PageSetLifecycleEventsEnabled(SetLifecycleEventsEnabled { enabled: true }),
+    ] {
+        match machopo.call(Some(&page), method) {
+            // The browser has it, and the renderer will once script goes on.
+            Err(failure) if failure.dialog_opened => {}
+            answer => drop(answer?.map_err(|_| no_such_window())?),
+        }
+    }
     Ok(page)
 }
 
@@ -571,6 +638,62 @@ impl Session {
         if let Some(script) = params.script {
             self.timeouts.script = script;
         }
+        Ok(())
+    }
+
+    /// The spec's "handle any user prompts": the dialog the window has open,
+    /// if it has one, closes or stays, and the command goes on or fails, as
+    /// the session's handler says.
+    fn handle_user_prompts(&mut self) -> Result<()> {
+        let Some(dialog) = self.open_dialog()? else {
+            return Ok(());
+        };
+        let handler = self.prompt_handler.of(&dialog.kind);
+        if let Some(accept) = handler.accept {
+            let page = self.page();
+            self.machopo.close_dialog(&page, accept)?;
+        }
+        if handler.notify {
+            return Err(Failure::unexpected_alert_open(&dialog.message));
+        }
+        Ok(())
+    }
+
+    /// The dialog the window has open, if it has one; `no such window` if
+    /// its tab is gone, which a command about either finds out first.
+    fn open_dialog(&mut self) -> Result<Option<Dialog>> {
+        // What machopo told before it answered, a dialog included, has come
+        // by then.
+        self.window_info()?;
+        Ok(self.machopo.dialog(&self.page()).cloned())
+    }
+
+    /// The spec's "current user prompt", which the four commands about it
+    /// need: `no such alert` with none.
+    fn current_user_prompt(&mut self) -> Result<Dialog> {
+        let none = || Failure::new(ErrorStatus::NoSuchAlert, "no dialog is open");
+        self.open_dialog()?.ok_or_else(none)
+    }
+
+    /// Accept Alert, Dismiss Alert.
+    fn close_alert(&mut self, accept: bool) -> Result<()> {
+        self.current_user_prompt()?;
+        let page = self.page();
+        self.machopo.close_dialog(&page, accept)
+    }
+
+    /// Send Alert Text: the whole text of the field, which only a
+    /// `prompt()` has.
+    fn send_alert_text(&mut self, text: String) -> Result<()> {
+        let dialog = self.current_user_prompt()?;
+        if dialog.kind != "prompt" {
+            return Err(Failure::new(
+                ErrorStatus::ElementNotInteractable,
+                format!("{}() has no text field", dialog.kind),
+            ));
+        }
+        let page = self.page();
+        self.machopo.set_dialog_text(&page, text);
         Ok(())
     }
 
@@ -739,11 +862,14 @@ impl Session {
             frame: self.frame(),
             ..SwitchToFrame::default()
         }));
-        if let Err(failure) = checked {
-            self.frames.push(current);
-            return Err(failure);
+        match checked {
+            // A dialog opened first: the next command finds out.
+            Err(failure) if !failure.dialog_opened => {
+                self.frames.push(current);
+                Err(failure)
+            }
+            _ => Ok(()),
         }
-        Ok(())
     }
 
     /// The current browsing context is still there: `no such window` if
@@ -779,6 +905,7 @@ impl Session {
         let deadline = self.deadline();
         self.machopo.forget_events();
         let page = self.page();
+        let mut dialog_opened = false;
         // The primary button's bit while it is down, and the first press of
         // a series, as chromedriver sends them.
         for (kind, button, buttons, click_count) in [
@@ -795,8 +922,17 @@ impl Session {
                 click_count,
                 ..DispatchMouseEvent::default()
             };
-            self.machopo
-                .call_ok(Some(&page), Method::InputDispatchMouseEvent(event))?;
+            let method = Method::InputDispatchMouseEvent(event);
+            // One of the events before opened a dialog, and the page hears
+            // the rest once that closes: the button isn't to stay down.
+            if dialog_opened {
+                self.machopo.send_and_leave(Some(&page), method)?;
+                continue;
+            }
+            match self.machopo.call_ok(Some(&page), method) {
+                Err(failure) if failure.dialog_opened => dialog_opened = true,
+                answer => drop(answer?),
+            }
         }
         // The renderer handled the click before it answered: what the
         // click started has been told by now.
@@ -1296,9 +1432,10 @@ impl Session {
             return Ok(());
         }
         let window = self.window.clone();
+        let page = self.page();
         let started = self
             .machopo
-            .wait_for(deadline, |event| match &event.event {
+            .wait_for(&page, deadline, |event| match &event.event {
                 EventKind::FrameStartedNavigating {
                     frame_id,
                     loader_id,
@@ -1329,9 +1466,10 @@ impl Session {
         else {
             return Ok(());
         };
+        let page = self.page();
         let reached = self
             .machopo
-            .wait_for(deadline, |event| waiter.observe(&event.event))?;
+            .wait_for(&page, deadline, |event| waiter.observe(&event.event))?;
         match reached {
             None => Err(self.timed_out()),
             Some(Err(failure)) => Err(failure),

@@ -55,6 +55,7 @@ mod ime;
 mod indexed_db;
 mod inserted_scripts;
 mod intersection_observers;
+mod javascript_dialogs;
 mod keepalive;
 mod keys;
 mod lazy_images;

@@ -4,10 +4,10 @@
 
 use protocol::automation::{
     AttachToTarget, Bounds, Command, CreateTarget, ElementParams, Error, Event, EventKind,
-    ExecuteScript, GetTargetInfo, INVALID_PARAMS, INVALID_REQUEST, METHOD_NOT_FOUND, Message,
-    Method, Navigate, NavigateToHistoryEntry, Reload, Response, SetBlockPopups, SetDiscoverTargets,
-    SetJavaScriptDialogs, SetLifecycleEventsEnabled, SetWindowBounds, SwitchToFrame, TargetInfo,
-    TargetParams, WindowState,
+    ExecuteScript, GetTargetInfo, HandleJavaScriptDialog, INVALID_PARAMS, INVALID_REQUEST,
+    METHOD_NOT_FOUND, Message, Method, Navigate, NavigateToHistoryEntry, Reload, Response,
+    SetBlockPopups, SetDiscoverTargets, SetJavaScriptDialogs, SetLifecycleEventsEnabled,
+    SetWindowBounds, SwitchToFrame, TargetInfo, TargetParams, WindowState,
 };
 use serde_json::{Value, json};
 
@@ -38,6 +38,14 @@ fn every_method() -> Vec<Method> {
         }),
         Method::PageGetNavigationHistory,
         Method::PageNavigateToHistoryEntry(NavigateToHistoryEntry { entry_id: 3 }),
+        Method::PageHandleJavaScriptDialog(HandleJavaScriptDialog {
+            accept: true,
+            prompt_text: Some("typed".into()),
+        }),
+        Method::PageHandleJavaScriptDialog(HandleJavaScriptDialog {
+            accept: false,
+            prompt_text: None,
+        }),
         Method::TargetCreateTarget(CreateTarget {
             url: "about:blank".into(),
             background: true,
@@ -85,6 +93,7 @@ fn every_method() -> Vec<Method> {
         Method::MachopoSetBlockPopups(SetBlockPopups { enabled: false }),
         Method::MachopoSetJavaScriptDialogs(SetJavaScriptDialogs { enabled: true }),
         Method::MachopoSetJavaScriptDialogs(SetJavaScriptDialogs { enabled: false }),
+        Method::MachopoGetJavaScriptDialog,
         Method::MachopoGetRendererBudgets,
     ]
 }
@@ -254,6 +263,19 @@ fn messages_go_both_ways() {
             loader_id: "1".into(),
             name: "DOMContentLoaded".into(),
             timestamp: 0.25,
+        },
+        EventKind::JavascriptDialogOpening {
+            url: "about:blank".into(),
+            frame_id: "F".into(),
+            message: "a?".into(),
+            kind: "prompt".into(),
+            has_browser_handler: false,
+            default_prompt: "b".into(),
+        },
+        EventKind::JavascriptDialogClosed {
+            frame_id: "F".into(),
+            result: true,
+            user_input: "c".into(),
         },
         EventKind::InspectorDetached {
             reason: "target_closed".into(),

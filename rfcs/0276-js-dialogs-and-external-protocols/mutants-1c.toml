@@ -348,37 +348,42 @@ to = '''            self.forget_fallback();
 '''
 
 [[mutant]]
-name = "another origin's frame opens one"
+name = "another origin's frame opens none"
 file = "crates/browser/src/web_contents.rs"
-from = '''        if origin.is_tuple() && !same_origin_as_main_frame {'''
-to = '''        if false && !same_origin_as_main_frame {'''
+from = '''        let same_origin_as_main_frame = origin == *main_origin;
+'''
+to = '''        let same_origin_as_main_frame = origin == *main_origin;
+        if !same_origin_as_main_frame {
+            return crate::javascript_dialog::canceled(answer);
+        }
+'''
 
 [[mutant]]
-name = "one of no origin opens none"
+name = "every frame asks as the page"
 file = "crates/browser/src/web_contents.rs"
-from = '''        if origin.is_tuple() && !same_origin_as_main_frame {'''
-to = '''        if !same_origin_as_main_frame {'''
+from = '''        let same_origin_as_main_frame = origin == *main_origin;
+'''
+to = '''        let same_origin_as_main_frame = origin.is_tuple() || origin == *main_origin;
+'''
 
 [[mutant]]
-name = "the console isn't told of another origin's"
+name = "a dialog outlives a frame that isn't the page"
 file = "crates/browser/src/web_contents.rs"
-from = '''            self.warn_of_dialog(root, CROSS_ORIGIN_DIALOG.to_owned());
+from = '''        if gone.contains(&self.frame_tree.root()) || self.dialogs.is_of_any(gone) {'''
+to = '''        if gone.contains(&self.frame_tree.root()) {'''
+
+[[mutant]]
+name = "a crashed frame's dialog stays"
+file = "crates/browser/src/web_contents.rs"
+from = '''        self.on_fullscreen_frames_gone(&crashed_roots);
 '''
 to = ''''''
 
 [[mutant]]
-name = "the frame's console is told, not the page's"
-file = "crates/browser/src/web_contents.rs"
-from = '''self.warn_of_dialog(root, CROSS_ORIGIN_DIALOG'''
-to = '''self.warn_of_dialog(node, CROSS_ORIGIN_DIALOG'''
-
-[[mutant]]
 name = "none is shown and script waits"
 file = "crates/browser/src/web_contents.rs"
-from = '''        if !self.dialogs.enabled {
-            return'''
-to = '''        if false {
-            return'''
+from = '''(self.dialogs.has_handler(), devtools_frame)'''
+to = '''(true, devtools_frame)'''
 
 [[mutant]]
 name = "the one before is dropped, not closed"
@@ -458,14 +463,6 @@ from = '''        if self.dialogs.tab_shown() {
             self.dialog_shown();'''
 to = '''        if self.dialogs.tab_shown() {
 '''
-
-[[mutant]]
-name = "the page hears input under a dialog"
-file = "crates/browser/src/web_contents.rs"
-from = '''        if self.dialogs.shown().is_some() {
-            return self.input_router'''
-to = '''        if false {
-            return self.input_router'''
 
 [[mutant]]
 name = "the page takes the screen under a dialog"

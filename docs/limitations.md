@@ -653,7 +653,7 @@
   - 消耗 activation 的 API 目前為 `window.open`（與 script 觸發的開窗連結，成功開窗後消耗整頁的 transient user activation）、`showPicker()` 與 `Element.requestFullscreen()`。
   - 最近一次在什麼時候只記在 renderer 的 DOM 裡（每個 window 一份），Browser 只記每個 frame 有沒有被啟動過；開窗、導覽與全螢幕請求時由 renderer 隨訊息把當時的 transient user activation 上報給 browser（Chromium 在 browser 端也維護獨立狀態機，供驗證）。
 - `alert`、`confirm`、`prompt`：
-  - 自動化時（`--remote-debugging-pipe`、WebDriver、`--headless`）不顯示，三個都立刻當成取消：`alert` 直接繼續，`confirm` 是 `false`，`prompt` 是 `null`。CDP 的 `Page.javascriptDialogOpening`、`Page.handleJavaScriptDialog` 和 WebDriver 的四個指令還沒有。
+  - 自動化時（`--remote-debugging-pipe`、WebDriver、`--headless`）不顯示：沒有開了 `Page` 的 DevTools session 時，三個都立刻當成取消（`alert` 直接繼續，`confirm` 是 `false`，`prompt` 是 `null`）；有的時候頁面停到它回答（Chrome 的 headless shell 一樣）。
   - 背景分頁的 `alert` 等分頁切回來才顯示，等的時候分頁列上沒有記號（Chrome 在分頁上畫一個點）。
   - `prompt` 打到一半時在橫式和側邊欄的版面之間切換，文字回到預設值。
   - 頁面停在對話框裡時不排版也不畫：這時改視窗大小或換版面，網頁停在舊的樣子，關掉對話框才跟上（Chrome 一樣）。
@@ -743,7 +743,7 @@ iframe 照同源、同 process 的情形做：有自己的 browsing context、wi
 ## WebDriver 和自動化
 
 - **DevTools 和 WebDriver 對外的通道沒有上限**：client 不讀的時候，Browser 給它的輸出一直排著；一則指令最大 64 MiB，還沒做的指令沒有個數上限；`machopodriver` 的 HTTP 請求沒有 body 的上限。對端是使用者自己接上的工具，不是網頁。
-- machopodriver 的指令見 `crates/driver/README.md` 的「有的指令」，其他的回答 `unknown command`：沒有 Get Element Text、Get Active Element、user prompt、Print、最大化與最小化。Set Permission（testdriver 的 `set_permission`）只收背後真的有功能的（上面 `navigator.permissions.query()` 的那四個），其他名字是 `invalid argument`：WPT 的 `geolocation/` 大多先用它設權限，在 machopo 上停在那裡。
+- machopodriver 的指令見 `crates/driver/README.md` 的「有的指令」，其他的回答 `unknown command`：沒有 Get Element Text、Get Active Element、Print、最大化與最小化。Set Permission（testdriver 的 `set_permission`）只收背後真的有功能的（上面 `navigator.permissions.query()` 的那四個），其他名字是 `invalid argument`：WPT 的 `geolocation/` 大多先用它設權限，在 machopo 上停在那裡。
 - Element Click 只照元素的框（`<option>`、`type=file` 的 `<input>` 沒有規範裡的特別處理）。點擊開始的導覽只等在點擊處理完之前就開始的（`setTimeout` 之後才導覽的不等，chromedriver 也大致如此）。截圖只截顯示中的分頁，大小是 physical px（device pixel ratio 不是 1 時比 CSS px 大）。
 - WebDriver 的視窗都是分頁：New Window 不管要求的種類都開分頁（規範允許）。Switch To Window 會把分頁切到前面（和 chromedriver 一樣；背景的分頁不跑 rAF，也截不到圖）。
 - 視窗的大小包括分頁列和工具列：800×600 的視窗裡網頁的 viewport 是 800×526，和 Chrome 的 headless 一樣（它跑的是完整的瀏覽器，UI 照樣在；沒有 UI、視窗多大 viewport 就多大的是 `chrome-headless-shell`）。WPT 的 reftest 不受影響：wptrunner 先量出 UI 佔掉的大小，把視窗加大到 viewport 是 800×600。testharness.js 的測試不調大小，寫死 600 高的 viewport 的測試因此不同（`intersection-observer/v2/` 的幾份比對 `rootBounds`；2026-11-15 的 Chrome stable 在 wpt.fyi 上這幾份也只過了一部分）。
@@ -755,9 +755,9 @@ iframe 照同源、同 process 的情形做：有自己的 browsing context、wi
 - WebDriver 的 `javascript error` 只有例外的 `ToString`（`Error: …`），`stacktrace` 是空的。script 逾時之後還在跑（規範也不中止它），之後的結果丟掉；script 還沒 settle 就導覽走了，回答 `javascript error`（document 不見了）。WebDriver 雙向傳遞的 JSON／script 值（`WebDriverValue`）巢狀深度上限為 32 層（`protocol::webdriver::MAX_WEBDRIVER_VALUE_DEPTH`，預留 `ipc::codec::MAX_DEPTH` 餘裕），超限或自我／無限 `toJSON()` 遞迴回報 `invalid argument` 或 `javascript error`。wasm 的文件不執行 WebDriver 的 script，Get Element Property 也不行。
 - script 停在斷點、而它是從排版裡跑的（那時 frame 借給它用著）時，要等一張 frame 的請求（`Page.captureScreenshot`、等 frame 的 `Machopo.captureWindow`、`Machopo.scrollIntoViewIfNeeded`）以 `Inspected target navigated or closed` 失敗：暫停時畫不出那一張，請求不留到暫停之後。從一般的 task 跑的 script 停住時照樣畫。
 - DevTools 的 heap snapshot 裡，DOM 的物件照 elise 的型別命名：節點都叫 `Node`（和它的 wrapper 併成一個），不是 Chrome 的 `HTMLDivElement` 這樣的類別名，Memory 面板的 Summary 因此把所有節點列在同一組；不在任何文件的樹裡的節點標成 detached，其他物件（event、listener 的資料……）不標。物件的大小是它在 elise 的 heap 裡的 bytes，不含 heap 外的字串和 `External` 的資料。
-- WPT 的 wdspec 裡不少失敗是 machopo 的 DOM 還沒有的 API，不是 WebDriver 的：使用者用滑鼠選取文字（三連擊），machopodriver 也還不給 shadow root 的參照；還有 `alert` 等 user prompt、拖放。鍵盤的測試大多先點 `<input>` 讓它有焦點，文字控制項沒有大小時點不到，測試在 fixture 就失敗，有了 Chrome 的大小之後還沒在本機重跑（每天的 CI 跑 wdspec）；`test_actions.html` 的座標照 Chrome 的版面寫死，版面和 Chrome 不同時點不到。在 Wayland 的 Linux 上，`set_window_rect/set.py` 的 `test_partial_input` 失敗：測試的 `is_wayland_headful` 看 wptrunner 的設定有沒有 `headless`，machopo 的 product 沒有給，測試因此以為視窗是 Wayland 上真的視窗、位置不能改，但 machopodriver 的 machopo 沒有平台視窗，位置照樣記下來（metadata 是 macOS 上的結果）。
+- WPT 的 wdspec 裡不少失敗是 machopo 的 DOM 還沒有的 API，不是 WebDriver 的：使用者用滑鼠選取文字（三連擊），machopodriver 也還不給 shadow root 的參照；還有拖放。鍵盤的測試大多先點 `<input>` 讓它有焦點，文字控制項沒有大小時點不到，測試在 fixture 就失敗，有了 Chrome 的大小之後還沒在本機重跑（每天的 CI 跑 wdspec）；`test_actions.html` 的座標照 Chrome 的版面寫死，版面和 Chrome 不同時點不到。在 Wayland 的 Linux 上，`set_window_rect/set.py` 的 `test_partial_input` 失敗：測試的 `is_wayland_headful` 看 wptrunner 的設定有沒有 `headless`，machopo 的 product 沒有給，測試因此以為視窗是 Wayland 上真的視窗、位置不能改，但 machopodriver 的 machopo 沒有平台視窗，位置照樣記下來（metadata 是 macOS 上的結果）。
 - machopodriver 對 machopo 的呼叫只有導覽的等待（`pageLoad`）、script 的逾時和 implicit wait 有期限，其他的沒有：machopo 活著卻少回答一次，driver 就一直等。machopo 結束時照樣回答 `disconnected`。
-- 一次一個 session，每個 session 一個新的 machopo。沒有 WebDriver BiDi（`webSocketUrl`）、proxy、user prompt；cookie 的指令照 chromedriver（沒標 `SameSite` 的回報成 `Lax`，WPT 期待 `None`）；`acceptInsecureCerts` 只能是 `false`。
+- 一次一個 session，每個 session 一個新的 machopo。沒有 WebDriver BiDi（`webSocketUrl`）、proxy；cookie 的指令照 chromedriver（沒標 `SameSite` 的回報成 `Lax`，WPT 期待 `None`）；`acceptInsecureCerts` 只能是 `false`。
 - profile 的資料夾同時只給一個 machopo：第二個開同一個資料夾的拒絕啟動、印出原因（Chrome 把網址交給已經開著的那個，由它開新視窗）。環境變數沒說使用者的資料夾在哪（macOS、Linux 沒有 `HOME`，Windows 沒有 `LOCALAPPDATA`）時，視窗的 profile 只在記憶體，log 裡有一筆警告。
 - `machopo --remote-debugging-pipe`（沒有 `--headless`：真的視窗）期間不理會平台的滑鼠和鍵盤（自動化的結果才穩定），視窗在最上層；人不能一起操作（Chrome 經過 pipe 驅動時照樣收使用者的輸入，Playwright 不開 headless 時使用者常在視窗裡操作）。`--headless`、`--host-resolver-rules`、`--additional-trust-anchors`、`--remote-debugging-io-pipes` 只在 `--remote-debugging-pipe` 時有用，一般的視窗不收（Chrome 的 `--headless` 也可以只配 `--remote-debugging-port`）。`--host-resolver-rules` 只有 `MAP <pattern> <IP 位址>[:<port>]` 和 `^NOTFOUND`（沒有 `EXCLUDE`、換成別的主機名稱、pattern 裡的 port）；規則的 port 只用在沒寫 port 的網址（Chromium 連網址自己寫的也換掉），直接寫 IP 位址的網址不換。
 - machopo 只有一個視窗：`Browser.setWindowBounds` 改位置、大小與 `windowState`（`"normal"`／`"fullscreen"`），沒有最小化與最大化。`Machopo` domain 的操作都作用在目前的分頁。
