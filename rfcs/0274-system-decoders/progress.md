@@ -3,7 +3,7 @@
 <!-- 設計理由寫在 README.md，支撐決定的查證和量測寫在 details.md，目前仍然成立的限制寫在 docs/limitations.md。 -->
 
 開始日期：2026-12-27
-完成日期：2026-12-27（macOS 26、M4；Windows 11，RX 7900 XTX；Fedora 45，Radeon 890M。各平台自己的段落在自己的電腦上跑過；之後改到的，macOS 和 Windows 上沒有再跑，見「沒有試的」）
+完成日期：2026-12-27（macOS 26、M4；Windows 11，RX 7900 XTX；Fedora 45，Radeon 890M。各平台自己的段落在自己的電腦上跑過；之後改到的，macOS 在 2026-12-28 補跑過，Windows 上沒有再跑，見「沒有試的」）
 
 ## 步驟
 
@@ -192,6 +192,8 @@ Linux：
   - `shell` 的 `renderer_sandbox_macos.rs`、`renderer_sandbox_windows.rs` 改用共用的樣本：在 Linux 上連編都編不了，只用眼睛對過。
 
   要補跑時，下面的都應該過：`cargo test --workspace`；`python3 scripts/test.py media_ffmpeg fuzz`；用顯示卡的，一次一個、沒有別的影片在播的時候，`cargo test -p viz --lib by_the_gpu -- --ignored --test-threads=1`、`cargo test -p shell --test it accelerated_video -- --ignored`。
+
+  **macOS 補跑過了**（2026-12-28，M4，macOS 26.7.3，在 RFC 0275 的 branch 上），都過：`cargo test --workspace` 10,689 項，0 失敗；`media_ffmpeg fuzz --minutes 1`，VP9 約 8 萬次、Opus 約 32 萬次；`by_the_gpu` 5 個，32 個解碼器同時的那個也是；`accelerated_video` 1 個。Windows 還沒有。
 - **別的顯示卡**：Windows 上的 NVIDIA 和 Intel（正式發布前各試一次），Linux 上的 Intel 和別張 AMD，Intel 的 Mac。
 - **別的系統版本**：macOS 26 和 Windows 11 以外的，沒有 Media Foundation 的 N 版，試過的四個之外的 Linux 發行版。
 - 播好幾個小時、Viz 自己畫得很重時；在視窗裡用耳朵聽；只有 2 到 4 個核心的電腦（Windows 用 CPU 解的比以前多用 1.5 到 2 倍）。
