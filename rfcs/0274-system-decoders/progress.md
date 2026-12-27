@@ -16,7 +16,7 @@
 | 2a Windows 的 AAC：`media_platform` 的 Media Foundation，接進 `media` 和 renderer 的 sandbox | ✅ | 2026-12-27 |
 | 2b Windows 的 H.264，用 CPU：`media_platform` 的 Media Foundation，接進 `media` 和 renderer 的 sandbox | ✅ | 2026-12-27 |
 | 2c Windows 的 H.264，用顯示卡：Media Foundation 配 D3D11，接進 `viz` | ✅ | 2026-12-27 |
-| 3 Linux，動手之前：系統的 `libavcodec` 的原型 | 🚧 由誰解定了（「已決定的事項」第 13 條），放在哪裡還沒 | |
+| 3 Linux，動手之前：系統的 `libavcodec` 的原型 | 🚧 H.264 由誰解、放在哪裡定了（「已決定的事項」第 13、14 條），AAC 由誰解還沒 | |
 | 3 Linux | | |
 | 4 收尾：`grempreg` 一次拿掉三個平台的 H.264 和 AAC | | |
 
