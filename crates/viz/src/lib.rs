@@ -57,7 +57,9 @@ mod filters;
 pub mod gpu_context;
 pub mod gpu_driver_bug_list;
 mod gpu_watchdog;
-#[cfg(any(windows, target_os = "macos", test))]
+#[cfg(any(windows, target_os = "linux"))]
+mod h264_pictures;
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 mod h264_stream;
 pub mod hit_test;
 #[cfg(windows)]

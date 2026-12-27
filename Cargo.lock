@@ -613,6 +613,7 @@ dependencies = [
  "indexed_db",
  "ipc",
  "media",
+ "media_ffmpeg",
  "net",
  "os_crypt",
  "protocol",

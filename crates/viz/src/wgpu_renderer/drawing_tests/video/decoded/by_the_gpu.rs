@@ -55,8 +55,9 @@ fn decoders() -> impl PictureDecoderFactory {
     decoders
 }
 
-/// Whether the GPU decodes what `track` is of. On Linux its driver may have been built
-/// without H.264, for the patents on it: nothing is wrong then, but nothing is tested.
+/// Whether the GPU decodes what `track` is of. On Linux its driver or the system's FFmpeg
+/// may have been built without H.264, for the patents on it: nothing is wrong then, but
+/// nothing is tested.
 fn has_decoder_of(track: &Track) -> bool {
     if !cfg!(target_os = "linux") || track.codec != VideoCodec::H264 {
         return true;
@@ -357,10 +358,7 @@ pub(super) fn goes_on(decoders: By<'_>, tracks: &[Track]) {
     // Of one that doesn't say what its colors are, FFmpeg says what the one before did,
     // or the next one, once it has read that. So each is decoded by itself, but where
     // FFmpeg reads the packets for the GPU too, and says the same.
-    let reads_it_too = match track.codec {
-        VideoCodec::H264 => cfg!(target_os = "linux"),
-        VideoCodec::Vp9 => cfg!(any(windows, target_os = "linux")),
-    };
+    let reads_it_too = track.codec == VideoCodec::Vp9 && cfg!(any(windows, target_os = "linux"));
     let parts = if !reads_it_too {
         tracks
     } else {

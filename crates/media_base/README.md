@@ -35,7 +35,7 @@ resampler.finish();                                        // 後面沒有了：
 
 ## `H264Stream`
 
-系統的 H.264 解碼器會自己拆封包，但是要先告訴它畫面是什麼樣子，有些封包給了它反而會出錯。`H264Stream` 一包一包看，說每一包要不要給、給之前要先說什麼：`viz` 給 VideoToolbox 和 Media Foundation（用顯示卡解的）、`media` 給 Media Foundation（用 CPU 解的）用的是同一份。
+系統的 H.264 解碼器會自己拆封包，但是要先告訴它畫面是什麼樣子，有些封包給了它反而會出錯。`H264Stream` 一包一包看，說每一包要不要給、給之前要先說什麼：`viz` 給 VideoToolbox、Media Foundation 和 Linux 系統的 FFmpeg（用顯示卡解的）、`media` 給 Media Foundation（用 CPU 解的）用的是同一份。
 
 ```rust
 let mut stream = H264Stream::new(avcc, rules)?;            // 哪些收、要不要拿掉裁切、換了參數能不能接著解，由解碼器的 `H264Rules` 說

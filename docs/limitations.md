@@ -276,10 +276,10 @@
   - 色彩是 BT.2020 的 8 bit 影片照 BT.709 畫，顏色比較淡。
   - MP4 照檔案寫的方向轉四個方向，鏡像的（少見）沒有左右翻過來。WebM 寫的旋轉（`Projection`）和裁切（`PixelCrop`）不看。
   - WebM 裡透明的影片（alpha）當成不透明的畫。
-  - 同一部 H.264 中途換了設定、其中一段沒寫色彩時（少見），那一段的顏色照前一段的，最後幾張可能照後一段的。只有 Linux 上由顯示卡解的會（FFmpeg 這樣補）。
   - 拖曳時，從之後的畫面才解得出來的 key frame（open GOP）只有檔案標了（`rap ` 的 sample group）才認得，沒標的到了那裡可能先有幾張是壞的。
 - `<video>` 由硬體解碼的只有 H.264 和 VP9，寬 128、高 360 以上（macOS 的 H.264 是 64 × 64 以上），其他的都由 CPU。Linux 上還要看驅動：
-  - 發行版常把 H.264 從 Mesa 拿掉（專利），那時 H.264 由 CPU 解，VP9 照舊。Fedora 要另外裝 RPM Fusion 的 `mesa-va-drivers-freeworld`。
+  - 發行版常把 H.264 從 Mesa 拿掉（專利），那時 H.264 由 CPU 解，VP9 照舊。Fedora 要另外裝 RPM Fusion 的 `mesa-va-drivers-freeworld` 和 `libavcodec-freeworld`，兩個都要：它自己的 `libavcodec` 只有 OpenH264，不會叫顯示卡解。
+  - Linux 上由顯示卡解的 H.264，檔案本來就少了幾張別張要參考的畫面、又有 B-frame 時（把分層的影片抽掉一層做成的，少見），系統的 FFmpeg 是 9.1 之前的會解出壞的畫面：它告訴驅動的順序是錯的。拖進度條不會。
   - NVIDIA 的顯示卡、25.0.5 之前的 Mesa（影片可以讓它寫過陣列的結尾）、Intel 舊的 `i965`（2013 年的 Haswell 和更早的只有它）都不用。
   - 只在一張 AMD 的內顯上試過；Intel 的沒有電腦可以試。
   - 在那張內顯上，4K 60 fps 的 H.264 偶爾掉幾張，一半是因為連著幾張都解得慢，先解好的 4 張不夠用（Chrome 不夠用時會加到 8 張）。試過三部，掉得最多的一部在視窗裡多半掉 0.1%，最多 0.6%；同一台的 Chrome 最多 0.2%。
@@ -301,7 +301,7 @@
     - 參數寫壞的（SPS 不完整）播不了。壞到一張都解不出來的封包跳過去接著播，不是解碼錯誤（在 Linux 上是）。
   - Linux 上顯示卡不解的 H.264 由系統裝的 `libavcodec`（和 AAC 用的是同一份）在 renderer 裡解，沒有別的。所以：
     - 沒有裝或版本不對時 H.264 都播不了，顯示卡解得了的也是，`canPlayType()` 也這樣回答。它裝了但是沒有 H.264 的也一樣（例如 Fedora 沒有裝 `openh264` 時）。
-    - Fedora 自己的那一份用 OpenH264 解：交錯的影片（電視的錄影）和 level 6 以上的（4K、每秒超過 60 張）播不了，用的 CPU 是 FFmpeg 自己的 2 倍（1080p 一張約 11 ms），有 B-frame 的影片每一點可能差一點點（看不出來）。裝 RPM Fusion 的 `libavcodec-freeworld` 就都沒有了。
+    - Fedora 自己的那一份用 OpenH264 解：交錯的影片（電視的錄影）和 level 6 以上的（4K、每秒超過 60 張）播不了；拖進度條時如果要從不是 IDR 的 key frame 開始解（open GOP 的檔案），會變成播放錯誤，因為它只能從 IDR 開始（Firefox 用它時也沒有處理這種）；用的 CPU 是 FFmpeg 自己的 2 倍（1080p 一張約 11 ms），有 B-frame 的影片每一點可能差一點點（看不出來）。裝 RPM Fusion 的 `libavcodec-freeworld` 就都沒有了。
     - 參數寫壞的（SPS 不完整）播不了。
   - Linux 上每個 renderer 啟動時都載入 `libavcodec`，不管之後有沒有影音：新的分頁多約 10 ms、3 MiB。進了 sandbox 就載入不了。
   - Linux 上載入 `libavcodec`（或它用到的函式庫）時如果自己開了 thread，renderer 進不了 sandbox，分頁會打不開；用過的那幾種發行版都不會。

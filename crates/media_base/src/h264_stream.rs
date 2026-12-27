@@ -30,6 +30,12 @@ pub trait H264Rules {
     fn takes_other_sets(&self) -> bool {
         true
     }
+
+    /// Whether it is to have the pictures too that are made from others of before the key
+    /// that decoding started at: it gives none of them, and goes on past what is missing.
+    fn takes_those_before_start(&self) -> bool {
+        false
+    }
 }
 
 /// Why a stream isn't for its decoder.
@@ -218,7 +224,7 @@ impl<R: H264Rules> H264Stream<R> {
         packet: &'a [u8],
         time: Option<Duration>,
     ) -> Result<H264Step<'a>, H264Error> {
-        if self.is_before_start(time) {
+        if !self.rules.takes_those_before_start() && self.is_before_start(time) {
             return Ok(H264Step::Skip);
         }
         let sets = ParameterSets::of_packet(packet, self.length_bytes);
@@ -308,7 +314,7 @@ impl<R: H264Rules> H264Stream<R> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use Rules::{Hardware, OneSet, Software};
+    use Rules::{All, Hardware, OneSet, Software};
 
     /// As the decoders have them that this is for.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -319,6 +325,8 @@ mod tests {
         Software,
         /// None that goes on with another set of parameters.
         OneSet,
+        /// All that there is.
+        All,
     }
 
     impl H264Rules for Rules {
@@ -336,6 +344,10 @@ mod tests {
 
         fn takes_other_sets(&self) -> bool {
             *self != OneSet
+        }
+
+        fn takes_those_before_start(&self) -> bool {
+            *self == All
         }
     }
 
@@ -454,6 +466,17 @@ mod tests {
         assert_eq!(decoded(&[at(9), at(9), None]), [0, 1, 2]);
         // From a key that isn't shown itself, nothing says which are.
         assert_eq!(decoded(&[None, None, at(3), at(1), None]), [0, 1, 2, 3, 4]);
+    }
+
+    /// A decoder that knows by itself what it doesn't have is given all.
+    #[test]
+    fn what_is_of_before_the_start_may_be_decoded() {
+        let track = moving();
+        let mut stream = H264Stream::new(&track.extra_data, All).unwrap();
+        for time in [at(9), at(7), None, at(12), at(8)] {
+            let step = stream.next(&track.packets[1], time).unwrap();
+            assert_ne!(step, H264Step::Skip, "{time:?}");
+        }
     }
 
     /// The first is made of the file's record, and only what changes the pictures' size or

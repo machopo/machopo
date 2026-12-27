@@ -3,12 +3,13 @@
 //! with its own).
 //!
 //! Which version is there isn't known as this is built. So nothing is linked with it,
-//! and only that is read and written which all of its versions here have in the same
-//! place: what differs is said and asked by the functions for that.
+//! and hardly anything is read and written but what all of its versions here have in the
+//! same place: what differs is said and asked by the functions for that.
 
 mod decoder;
 mod h264;
 mod library;
+mod vaapi;
 
 pub(crate) use decoder::{Context, Frame};
 pub use h264::{SystemH264Decoder, SystemVideoFrame};
@@ -16,6 +17,7 @@ pub use h264::{SystemH264Decoder, SystemVideoFrame};
 pub(crate) use library::FrameStart;
 pub use library::load;
 pub(crate) use library::{aac_decoder, library};
+pub use vaapi::{VaapiH264Decoder, VaapiH264Frame};
 
 #[cfg(test)]
 pub(crate) mod tests {

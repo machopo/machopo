@@ -12,12 +12,35 @@ use crate::ffi;
 /// The versions of `libavcodec` that this knows, the newest first, each with the
 /// `libavutil` that it comes with: FFmpeg 9 and 8 to 6. One of another number may have
 /// anything anywhere.
-const VERSIONS: [(&CStr, &CStr); 4] = [
-    (c"libavcodec.so.63", c"libavutil.so.61"),
-    (c"libavcodec.so.62", c"libavutil.so.60"),
-    (c"libavcodec.so.61", c"libavutil.so.59"),
-    (c"libavcodec.so.60", c"libavutil.so.58"),
+const VERSIONS: [(&CStr, &CStr, Places); 4] = [
+    (c"libavcodec.so.63", c"libavutil.so.61", SINCE_61),
+    (c"libavcodec.so.62", c"libavutil.so.60", SINCE_61),
+    (c"libavcodec.so.61", c"libavutil.so.59", SINCE_61),
+    (c"libavcodec.so.60", c"libavutil.so.58", IN_60),
 ];
+
+/// Where the fields are, in bytes, that aren't in the same place in all versions, and
+/// that nothing but the struct has: for the GPU to decode.
+#[derive(Clone, Copy)]
+pub(super) struct Places {
+    /// Of an `AVCodecContext`.
+    pub get_format: usize,
+    pub hw_device_ctx: usize,
+    /// Of an `AVHWDeviceContext`.
+    pub hwctx: usize,
+}
+
+const SINCE_61: Places = Places {
+    get_format: 192,
+    hw_device_ctx: 560,
+    hwctx: 16,
+};
+
+const IN_60: Places = Places {
+    get_format: 152,
+    hw_device_ctx: 864,
+    hwctx: 24,
+};
 
 /// FFmpeg's own decoder of AAC. Others that it may be built with give samples of another
 /// kind.
@@ -26,8 +49,17 @@ const AAC: &CStr = c"aac";
 /// The decoders of H.264 that do it on the CPU, the best first: FFmpeg's own, and
 /// Cisco's OpenH264, which is all that some systems have. By their names, as the others
 /// ask for a device.
-const H264: [&CStr; 2] = [c"h264", OPENH264];
+const H264: [&CStr; 2] = [OWN_H264, OPENH264];
+pub(super) const OWN_H264: &CStr = c"h264";
 const OPENH264: &CStr = c"libopenh264";
+
+/// What an `AVCodecContext` starts with.
+#[repr(C)]
+pub(super) struct ContextStart {
+    _others: [u64; 6],
+    /// Nothing of FFmpeg's.
+    pub opaque: *mut c_void,
+}
 
 /// What an `AVPacket` starts with.
 #[repr(C)]
@@ -66,6 +98,10 @@ pub(crate) struct ParametersStart {
 
 // Each is where our own FFmpeg has it, whose version is one of these.
 const _: () = {
+    assert!(offset_of!(ContextStart, opaque) == offset_of!(ffi::AVCodecContext, opaque));
+    assert!(SINCE_61.get_format == offset_of!(ffi::AVCodecContext, get_format));
+    assert!(SINCE_61.hw_device_ctx == offset_of!(ffi::AVCodecContext, hw_device_ctx));
+    assert!(SINCE_61.hwctx == offset_of!(ffi::AVHWDeviceContext, hwctx));
     assert!(offset_of!(PacketStart, pts) == offset_of!(ffi::AVPacket, pts));
     assert!(offset_of!(PacketStart, data) == offset_of!(ffi::AVPacket, data));
     assert!(offset_of!(PacketStart, size) == offset_of!(ffi::AVPacket, size));
@@ -127,9 +163,12 @@ functions! {
     codec: av_packet_alloc() -> *mut PacketStart;
     codec: av_new_packet(*mut PacketStart, c_int) -> c_int;
     codec: av_packet_free(*mut *mut PacketStart);
+    util: av_buffer_unref(*mut *mut ffi::AVBufferRef);
     util: av_frame_alloc() -> *mut FrameStart;
     util: av_frame_free(*mut *mut FrameStart);
     util: av_frame_get_plane_buffer(*const FrameStart, c_int) -> *mut ffi::AVBufferRef;
+    util: av_hwdevice_ctx_alloc(ffi::AVHWDeviceType::Type) -> *mut ffi::AVBufferRef;
+    util: av_hwdevice_ctx_init(*mut ffi::AVBufferRef) -> c_int;
     util: av_mallocz(usize) -> *mut c_void;
     util: av_opt_set(*mut c_void, *const c_char, *const c_char, c_int) -> c_int;
     util: av_opt_set_int(*mut c_void, *const c_char, i64, c_int) -> c_int;
@@ -138,10 +177,10 @@ functions! {
 }
 
 impl Functions {
-    fn load() -> Option<Self> {
-        VERSIONS.iter().find_map(|(codec, util)| {
+    fn load() -> Option<(Self, Places)> {
+        VERSIONS.iter().find_map(|(codec, util, places)| {
             let codec = Opened::open(codec)?;
-            Self::of(codec, Opened::open(util)?)
+            Some((Self::of(codec, Opened::open(util)?)?, *places))
         })
     }
 }
@@ -173,6 +212,7 @@ impl Opened {
 /// The system's FFmpeg, and what it decodes.
 pub(crate) struct Library {
     pub(super) functions: &'static Functions,
+    pub(super) places: Places,
     /// The best of [`H264`] that works.
     h264: Option<&'static CStr>,
     has_aac: bool,
@@ -203,8 +243,8 @@ pub(crate) fn aac_decoder(extradata: &[u8]) -> Result<Context, Error> {
 
 impl Library {
     fn open() -> Option<Self> {
-        static FUNCTIONS: OnceLock<Option<Functions>> = OnceLock::new();
-        let functions = FUNCTIONS.get_or_init(Functions::load).as_ref()?;
+        static FUNCTIONS: OnceLock<Option<(Functions, Places)>> = OnceLock::new();
+        let (functions, places) = FUNCTIONS.get_or_init(Functions::load).as_ref()?;
         // What it says of a broken stream isn't for the page's console, nor for ours.
         // SAFETY: it sets a number of the library's, atomically.
         unsafe { (functions.av_log_set_level)(ffi::AV_LOG_QUIET) };
@@ -213,6 +253,7 @@ impl Library {
         let works = |name: &&CStr| Context::new(functions, name, &[], |_| Ok(())).is_ok();
         Some(Self {
             functions,
+            places: *places,
             h264: H264.into_iter().find(works),
             has_aac: works(&AAC),
         })
@@ -229,7 +270,7 @@ impl Library {
 
     /// Whether that is FFmpeg's own, which decodes all that there is.
     pub(super) fn has_own_h264(&self) -> bool {
-        self.h264.is_some_and(|name| name != OPENH264)
+        self.h264.is_some_and(|name| name == OWN_H264)
     }
 
     pub(crate) fn has_aac(&self) -> bool {
@@ -251,6 +292,36 @@ mod tests {
         );
         assert_eq!(library.has_own_h264(), opens(c"h264"));
         assert!(library.has_aac() && opens(AAC) && !opens(c"no such decoder"));
+    }
+
+    /// Each version has one of FFmpeg's own where a decoder is told what is asked for a
+    /// format, till it is told another.
+    #[test]
+    fn the_fields_are_where_that_version_has_them() {
+        let library = library().expect("the system's FFmpeg");
+        let functions = library.functions;
+        // SAFETY: names, a context of our own that is larger than where this is read, and a
+        // device of our own that is never opened; each is freed once.
+        unsafe {
+            let own = VERSIONS
+                .iter()
+                .find_map(|(codec, ..)| Opened::open(codec)?.symbol(c"avcodec_default_get_format"));
+            let mut context = (functions.avcodec_alloc_context3)(ptr::null());
+            let field = |at| context.byte_add(at).cast::<*mut c_void>().read();
+            assert_eq!(field(library.places.get_format), own.unwrap().as_ptr());
+            assert!(field(library.places.hw_device_ctx).is_null());
+            assert!((*context.cast::<ContextStart>()).opaque.is_null());
+            (functions.avcodec_free_context)(&mut context);
+
+            let kind = ffi::AVHWDeviceType::AV_HWDEVICE_TYPE_VAAPI;
+            let mut device = (functions.av_hwdevice_ctx_alloc)(kind);
+            assert!(!device.is_null(), "it knows nothing of VA-API");
+            let fields = (*device).data;
+            // Its kind is right before it, in every version.
+            let before = fields.byte_add(library.places.hwctx).byte_sub(8);
+            assert_eq!(before.cast::<ffi::AVHWDeviceType::Type>().read(), kind);
+            (functions.av_buffer_unref)(&mut device);
+        }
     }
 
     /// The linker gives a library what the program has by a name, if that shows it. The

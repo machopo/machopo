@@ -18,7 +18,7 @@
 | 2c Windows 的 H.264，用顯示卡：Media Foundation 配 D3D11，接進 `viz` | ✅ | 2026-12-27 |
 | 3 Linux，動手之前：系統的 `libavcodec` 的原型 | ✅ 由誰解、放在哪裡都定了（「已決定的事項」第 13 到 15 條） | 2026-12-27 |
 | 3a Linux 的 AAC，和用 CPU 解的 H.264：系統的 `libavcodec`，接進 `media` 和 renderer 的 sandbox | ✅ | 2026-12-27 |
-| 3b Linux 的 H.264，用顯示卡：系統的 `libavcodec` 配 VA-API，接進 `viz` | | |
+| 3b Linux 的 H.264，用顯示卡：系統的 `libavcodec` 配 VA-API，接進 `viz` | ✅ | 2026-12-27 |
 | 4 收尾：`grempreg` 一次拿掉三個平台的 H.264 和 AAC | | |
 
 ## 驗收
@@ -62,7 +62,7 @@
 | | 在 renderer 的 sandbox 裡解得了，sandbox 的設定沒有改 | `cargo test -p shell --test it a_video_is_decoded_by_the_system_in_the_sandbox` |
 | Windows 的 H.264，用顯示卡 | 每張複製到 Viz 的 device 也打得開的 texture，每個 byte 都對；還有人在看的不會被蓋掉，解碼器放掉之後也在 | `cargo test -p media_platform --lib d3d11`（CPU 的 device） |
 | | 不是畫面的 texture、太大的、別張顯示卡的不收；不解影片的 device 會報錯、不卡住 | 同上 |
-| | 換了一組參數就換一個解碼器：前一個先收完、交出去、放掉，才建下一個 | `cargo test -p viz --lib media_foundation`（假的解碼器） |
+| | 換了一組參數就換一個解碼器：前一個先收完、交出去、放掉，才建下一個 | `cargo test -p viz --lib h264_pictures`（假的解碼器；Linux 用同一段） |
 | | 沒有那個 device 時說沒有，有的時候最多 8 個；那個 device 壞了之後不再給任何東西 | `cargo test -p viz --lib d3d_video`、`loses_its_own` |
 | | 像素、時間、大小和色彩都和 CPU 解的一樣；換大小、從中間開始、8 個同時 | 手動，一次一個：`cargo test -p viz --lib by_the_gpu -- --ignored` 的四個有 H.264 的 |
 | | 真的 `machopo`，解碼在 sandbox 裡的 GPU process | 手動：`cargo test -p shell --test it accelerated_video -- --ignored` |
@@ -70,6 +70,10 @@
 | Linux 的 H.264，用 CPU | 每一張和 FFmpeg 解的一樣（OpenH264 解有 B-frame 的，平均差不到 0.25 / 255） | `cargo test -p media_ffmpeg`，`system_h264.rs`；`cargo test -p media --test it video_decoder` |
 | | 中途換大小、換參數，拖曳，結尾：留著的都交出來，之前的不再出現 | `cargo test -p media --test it video_decoder` |
 | | 改壞的封包：是錯誤，或完整的畫面；交出去的之後不變 | `cargo test -p media_ffmpeg broken_packets` |
+| Linux 的 H.264，用顯示卡 | 建解碼器、選格式、檢查畫面，一直到驅動之前；壞的、太大的封包在驅動看到之前就是錯誤 | `cargo test -p media_ffmpeg --lib system::vaapi` |
+| | 像素、時間、大小和色彩都和 CPU 解的一樣；換大小、從中間開始、32 個同時 | 手動，一次一個：`cargo test -p viz --lib by_the_gpu -- --ignored`，四個大版本各一次 |
+| | 驅動或系統的 `libavcodec` 沒有 H.264 時，一開始就說沒有 | 同上，用 Fedora 沒有 H.264 的那兩份 |
+| | 真的 `machopo`，解碼在 sandbox 裡的 GPU process | 手動：`cargo test -p shell --test it accelerated_video -- --ignored`、`python3 scripts/test.py players --gpu-decode` |
 | Linux 的兩種 | 在 renderer 的 sandbox 裡解得了，sandbox 的設定沒有改 | `cargo test -p shell --test it renderer_sandbox` |
 | | 沒裝 `libavcodec` 時網頁問得到播不了，VP9 照播 | `cargo test -p shell --test it without_the_systems_ffmpeg` |
 | | 四個大版本都能用 | 手動，換版本用 `LD_LIBRARY_PATH`（下面「3a」） |
@@ -430,7 +434,7 @@
 | `cargo clippy`（這三個 crate，連測試）、`cargo fmt --check`、`sanity.py` 的八項 | 都過 |
 | `media`、`media_ffmpeg` 給 macOS、Windows 編的部分（`cargo clippy --target`，連測試） | 都過。沒有在那裡跑。第一次抓到一個：macOS 的測試少一個 `use` |
 
-`cargo test --workspace` 等 3b 做完再跑。
+`cargo test --workspace` 在 3b 做完時跑（下面）。
 
 **別的版本**（從發行版的套件拆出來，不安裝；細節在 `details.md` 的「系統的 `libavcodec`：每個版本」）
 
@@ -464,3 +468,49 @@
 - 別的發行版，和使用者自己編的 FFmpeg。版本認不得時當作沒裝。
 - 電視錄影那種交錯的影片，在 Fedora 預設的上面播不了（`docs/limitations.md`）；完整的試過。
 - 在 macOS 和 Windows 上跑。`media` 的 `platform_video_decoder` 拆成每個平台一個檔案，Windows 的規則沒有改；`shell` 的 `renderer_sandbox_macos.rs`、`renderer_sandbox_windows.rs` 改用共用的樣本，這裡連編都編不了（有依賴要那個平台的 C 編譯器），只用眼睛對過。下次在那兩個平台上跑 `cargo test -p media`、`cargo test -p shell --test it renderer_sandbox` 確認。
+
+### 3b：Linux 的 H.264，用顯示卡
+
+2026-12-27，同一台（Radeon 890M，Mesa 26.3.2 的 `mesa-va-drivers-freeworld`）。RPM Fusion 的 `libavcodec-freeworld` 拆出來用，沒有安裝。
+
+**測試**（最後的程式）
+
+| 跑了什麼 | 結果 |
+| --- | --- |
+| `cargo test --workspace` | 10,720 個過，13 個略過，1 個失敗：`browser` 的，3a 就有了，那時沒有跑到（下面的「只能從 IDR 開始」） |
+| 修好之後的 `browser` 和 `media_ffmpeg` 的整合測試 | 522 個、56 個，都過；`browser` 的用 Fedora 預設的和完整的 `libavcodec` 各跑一次 |
+| `media_ffmpeg` 的單元測試，五份 `libavcodec` | 每份 45 個都過 |
+| `viz` 的 `by_the_gpu`，用顯示卡，一次一個 | FFmpeg 6.1.1、7.1.5、8.0.1、9.0.3 各 8 個都過，每個 byte 都和 CPU 解的一樣 |
+| 同上，Fedora 自己的 `libavcodec`（只有 OpenH264），和它沒有 H.264 的驅動 | H.264 的部分跳過，VP9 照過 |
+| `shell` 的 `accelerated_video`，連平常不跑的那一個 | 都過 |
+| `python3 scripts/test.py players --gpu-decode` | 21 種都過，都由顯示卡解，322 秒 |
+| `cargo clippy --workspace`、`cargo fmt --check`、`sanity.py` 的八項、`protocol_overview.py --check` | 都過 |
+| `viz`、`media_ffmpeg`、`media_base` 給 macOS、Windows 編的部分（`cargo clippy --target`，連測試） | 都過。沒有在那裡跑 |
+
+核心的記錄裡沒有顯示卡的錯誤。
+
+**mutation test**：24 條，抓到 17 條。
+
+| 沒抓到的 | 最後怎麼處理 |
+| --- | --- |
+| 驅動不會 H.264 也說有；遇到壞的東西繼續解 | 補測試，都抓到了（前一條要用沒有 H.264 的驅動） |
+| 只用一條 thread | 拿掉：每一版的預設就是 1 |
+| surface 不多要；說用的人一張都不拿 | 要一部真的參考 16 張、中間又有沒人參考的畫面的影片，樣本沒有。另外寫了一部手動試：6.1 不多要就解不了，多要就過；7.1 起自己會加 |
+| 做 device 失敗時不管 | 拿到的 display 都有驅動，做不出失敗的；審查 |
+| 不等顯示卡做完 | 本來就看不出（`docs/test-gaps.md`） |
+
+**找到的問題**
+
+- **9.1 之前的 FFmpeg 補空缺時會告訴驅動錯的順序**，從中間的 key 開始時後面的畫面都是壞的：我們自己的是 9.1，所以以前沒有看到。改成 key 之前的畫面也給它（`details.md` 的「系統的 `libavcodec` 用顯示卡解」）。
+- 沒有解碼器時，原本先給一個、第一包才說不行：改成一開始就說。
+- **OpenH264 只能從 IDR 開始**（3a 漏掉的）：open GOP 的檔案，拖曳之後要從別種 key frame 開始，會變成播放錯誤。外面改不了，Firefox 也沒有處理；記在 `docs/limitations.md`，`media_ffmpeg` 有一個測試看著，`browser` 比對畫面的那一個在只有 OpenH264 的電腦上跳過 H.264。完整的 `libavcodec` 沒有這個問題，CI 的 Ubuntu 就是。
+
+**和以前不同的**
+
+- 交錯的 H.264 不再給顯示卡，由 CPU 解，和 macOS、Windows、Chromium 的 `H264Decoder` 一樣。
+- 只裝了有 H.264 的驅動、沒有裝完整的 `libavcodec` 的 Fedora，H.264 從顯示卡解變成 CPU 解（`docs/limitations.md`）。
+
+**沒有試的**
+
+- Intel 的顯示卡，和別的 AMD 顯示卡。
+- 在 Windows 上跑：換一組參數就換解碼器的那一段從 `media_foundation_video_decoder.rs` 搬到 `h264_pictures.rs`，和 Linux 共用，Windows 的規則沒有改。下次在那裡跑 `cargo test -p viz --lib` 和 `by_the_gpu` 確認。

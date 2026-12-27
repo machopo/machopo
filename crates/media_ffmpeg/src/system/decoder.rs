@@ -3,12 +3,13 @@
 use std::ffi::{CStr, c_int};
 use std::ptr::{self, NonNull};
 
-use super::library::{FrameStart, Functions, PacketStart, ParametersStart};
+use super::library::{FrameStart, Functions, PacketStart, ParametersStart, Places};
+use super::vaapi::Device;
 use crate::error::Error;
 use crate::ffi;
 use crate::frame::{Rows, rows_in};
 
-/// An `AVCodecContext` of the system's. It isn't known what is where in one.
+/// An `AVCodecContext` of the system's. Little is known of what is where in one.
 pub(crate) struct Context {
     functions: &'static Functions,
     context: NonNull<ffi::AVCodecContext>,
@@ -186,7 +187,7 @@ impl Options<'_> {
     }
 
     /// Adds to the flags `name` what `flag` says, a `+` before it.
-    fn set_flag(&mut self, name: &CStr, flag: &CStr) -> Result<(), Error> {
+    pub fn set_flag(&mut self, name: &CStr, flag: &CStr) -> Result<(), Error> {
         // SAFETY: as for `set`; both are strings.
         let set = unsafe {
             (self.0.functions.av_opt_set)(
@@ -197,6 +198,27 @@ impl Options<'_> {
             )
         };
         if set < 0 { Err(Error::of(set)) } else { Ok(()) }
+    }
+}
+
+/// What FFmpeg asks which of the formats that it gives the pictures are to be in: a list
+/// that ends with none.
+type GetFormat = unsafe extern "C" fn(*mut ffi::AVCodecContext, *const c_int) -> c_int;
+
+impl Options<'_> {
+    /// Has the pictures decoded by `device`, if `get_format` says so.
+    pub(super) fn decode_on(&mut self, device: Device, get_format: GetFormat, places: &Places) {
+        let context = self.0.context.as_ptr();
+        // SAFETY: a context that isn't open, which has these fields where `places` says: a
+        // reference, null till now, which it lets go of, and a function of this type.
+        unsafe {
+            let field = context.byte_add(places.hw_device_ctx);
+            field
+                .cast::<*mut ffi::AVBufferRef>()
+                .write(device.into_raw());
+            let field = context.byte_add(places.get_format);
+            field.cast::<GetFormat>().write(get_format);
+        }
     }
 }
 

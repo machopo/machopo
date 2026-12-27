@@ -3,9 +3,7 @@
 use gfx::Size;
 use media_base::H264Rules;
 use media_base::h264::Sps;
-#[cfg(any(windows, target_os = "macos"))]
-use protocol::video_decoder::DecodedPictureInfo;
-use protocol::video_decoder::{DecodedBy, VideoCodec};
+use protocol::video_decoder::{DecodedBy, DecodedPictureInfo, VideoCodec};
 
 /// The system's software fails with any whose pictures are cropped to less than a block.
 const LEAST_CROPPED_TO: u32 = 16;
@@ -38,7 +36,6 @@ impl H264Rules for Rules {
 }
 
 /// What a picture is that `sps` is of.
-#[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn info_of(sps: &Sps) -> DecodedPictureInfo {
     DecodedPictureInfo {
         size: Size::new(sps.visible_rect.width, sps.visible_rect.height),
