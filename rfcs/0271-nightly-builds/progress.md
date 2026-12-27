@@ -13,10 +13,10 @@
 | 2a `--version`、圖示、Windows 的 console（manifest） | ✅ | 2026-12-27 |
 | 2b 授權全文、`dist.py package`，試跑解開的下載檔 | ✅ 三個平台都在 runner 上打包、試跑過 | 2026-12-27 |
 | 3a 發佈的 workflow 和要附的原始碼：`nightly-release.yml` 的 prepare、publish，`dist.py sources` | ✅ | 2026-12-28 |
-| 3b 下載頁（`machopo.org` 的 repo） | ✅ 只在本機看過，還沒有上線 | 2026-12-28 |
+| 3b 下載頁（`machopo.org` 的 repo） | ✅ | 2026-12-28 |
 | 3c 建 `nightly-builds`，試著發佈一次，確認完刪掉 | ✅ | 2026-12-28 |
 | 3d 接回 `main` | ✅ | 2026-12-28 |
-| 3e 第一次真的發佈，下載頁上線，打開排程 | | |
+| 3e 第一次真的發佈，下載頁上線，打開排程 | ✅ 排程還沒有自己跑過 | 2026-12-28 |
 | 4 簽章 | | |
 
 ## 驗收
@@ -81,5 +81,7 @@
   - 下載頁在本機讀 GitHub 真的 API（跨網域），日期、commit、大小和 SHA-256 都對。
   - 確認完把 Release 和 tag 刪掉，`latest.txt` 改回 `none yet`。
 - **接回 `main` 前**（Windows 11，2026-12-28）：`main` 沒有新的 commit，不用 rebase。`cargo test --workspace` 10,707 個過、1 個失敗，就是第 2 段寫的 `player_video::a_file_may_have_pictures_that_are_broken`，`main` 上本來就這樣，修正在 `0275`。`hot_paths` 的那個這次過了。clippy、fmt、`sanity.py` 的八項和 CI 跑的其他腳本都過。
-- **沒有試的**：排程；`github-actions[bot]` 的 commit 算不算 60 天的活動（文件沒有說）；從瀏覽器下載之後 Gatekeeper 和 SmartScreen 的樣子（頁面照文件寫的）。
-- **上線時才改的**：`nightly-builds` 的 workflow 從 `@0271` 改成 `@main`，README 最上面「還沒有發佈東西」那一行拿掉；根目錄的 `README.md` 加下載頁的連結；`docs/limitations.md` 寫 machopo 不會自己更新。
+- **第一次真的發佈**，2026-12-28（從 `nightly-builds` 手動開始，run 52162137602，`275ea3d9`）：39 分鐘，macOS 這次馬上就排到。名字是 `2026-12-27`，因為用的是 UTC 的日期。照 `latest/download/` 的網址下載回來，7 個檔案的 `SHA256SUMS` 都對；Windows 的用 `dist.py smoke` 過，再用它開了 Wikipedia 和 machopo.org（HTTPS）。
+- **上線前更新 rustls**，2026-12-28：0.23.45 有 4 個公開的安全問題，會跟著下載檔出去，換成 0.23.47。沒有換到最新的：0.23.48 起改了交握預設的金鑰，和 Chrome 不一樣，也比較慢，要換得先決定送哪幾種。
+- **下載頁上線**，2026-12-28：在 https://machopo.org/download/ 看過，寬的和 375 的都對，日期、commit、大小、SHA-256 都讀得到，每個連結都通。上線前補了一句：拿舊版來試時要另外給一個資料夾。
+- **沒有試的**：排程（2026-12-28 打開，還沒有自己跑過）；`github-actions[bot]` 的 commit 算不算 60 天的活動（文件沒有說）；從瀏覽器下載之後 Gatekeeper 和 SmartScreen 的樣子（頁面照文件寫的）。

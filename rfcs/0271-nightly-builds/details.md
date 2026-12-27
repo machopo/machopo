@@ -127,7 +127,7 @@ workflow 的 `GITHUB_TOKEN` 只能寫自己的 repo。
 | `windows-2025` | 29 分 | 量不到（page file 最多用了 1.0 GB） | `VCRUNTIME140.dll`、`VCRUNTIME140_1.dll` 要附，其他的 Windows 都有 |
 | `ubuntu-22.04` | 20 分 | 5.8 GB | glibc 2.35、`libasound.so.2`、`libfontconfig.so.1`、`libgcc_s.so.1` |
 
-第 2 段再編一次（連同打包）：macOS 33 分、Windows 36 分、Linux 15 分。第 3 段又編了兩次，整個 job 是 macOS 24、28 分，Windows 22、25 分，Linux 14、22 分：每次差好幾分鐘。
+第 2 段再編一次（連同打包）：macOS 33 分、Windows 36 分、Linux 15 分。第 3 段又編了兩次，整個 job 是 macOS 24、28 分，Windows 22、25 分，Linux 14、22 分；第一次真的發佈是 28、38、22 分。每次差好幾分鐘，Windows 的差最多。
 
 - **macOS 的 7 GB 夠**，不用少幾條 thread、調高 `codegen-units` 或拿掉 LTO。
 - **為什麼是 `ubuntu-22.04`**：在哪一版編，要的 glibc 就差不多是那一版的。Debian 12（2.36）【推論】和 Ubuntu 22.04 打得開；在 24.04 上編最高可能要到 2.39【推論】，這兩個就打不開了。`libavcodec` 是執行時才找的，和在哪裡編無關；這兩個發行版自己的都比 60 舊（22.04 的是 58），打得開但播不了 H.264 和 AAC。

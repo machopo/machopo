@@ -60,7 +60,7 @@ prepare ──┬─ build macOS ───┐
 
 先建 draft、傳完全部的檔案才發佈，所以 `latest` 是整份一次換過去，看不到傳到一半的；傳到一半失敗留下的 draft，再跑一次時刪掉重來。傳完之後先在 `nightly-builds` 的 `latest.txt` commit 這一版的日期和 machopo 的 commit，再發佈，tag 指到那個 commit：公開的 repo 60 天沒有活動，GitHub 會停掉它的排程。發佈時還是明確指定它是 latest。那個日期的 Release 已經有了就失敗，不覆蓋。
 
-排程在 `nightly-builds` 建好、第一次手動發佈成功之後才打開。
+每天 01:23 UTC 開始，避開整點。Release 用開始那時的 UTC 日期命名，而 GitHub 的排程會晚好幾個小時（主 repo 的 `nightly.yml` 晚過 11 小時）：排在一天的開頭，晚了也不會跨到隔天、占掉隔天的名字。
 
 ### 編譯
 

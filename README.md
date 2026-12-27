@@ -9,6 +9,9 @@ A WebAssembly browser from the future: wasmtime runs WebAssembly scripts,
 V8 runs JavaScript, and the DOM lives on its own garbage collector
 ([elise](https://github.com/wusyong/elise)), which wasm's GC objects share.
 
+To try it, [download the newest nightly build](https://machopo.org/download/),
+for macOS (Apple silicon), Windows 11 and Linux.
+
 The documentation is in Traditional Chinese. Start with
 `docs/architecture.md` (how it is built), `docs/limitations.md` (what it
 doesn't do yet), `docs/testing.md` (the kinds of tests and how to run them)
