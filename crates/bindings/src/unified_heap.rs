@@ -868,11 +868,11 @@ impl<'s> crate::NoGc<'_, 's, '_> {
         weak.to_local(self.scope)
     }
 
-    /// A string's ASCII characters as V8 lends them in place
-    /// (`LentString::ascii`): no copy, valid while no GC runs.
+    /// A string's text (`StringText`), copied out of V8's heap: nothing
+    /// allocates in it.
     #[inline]
-    pub fn ascii<'a>(&mut self, string: &'a crate::LentString<'_>) -> Option<&'a str> {
-        string.ascii(self.scope)
+    pub fn text<'a>(&mut self, string: &'a crate::StringText<'_>) -> &'a str {
+        string.text(self.scope)
     }
 
     /// The callback's result from a weak handle, if it still has its value.
@@ -1073,11 +1073,11 @@ impl<'s> crate::InfoNoGc<'_, 's> {
         self.rv.set_weak(self.isolate, weak)
     }
 
-    /// A string's ASCII characters as V8 lends them in place
-    /// (`LentString::ascii`): no copy, valid while no GC runs.
+    /// A string's text (`StringText`), copied out of V8's heap: nothing
+    /// allocates in it.
     #[inline]
-    pub fn ascii<'a>(&mut self, string: &'a crate::LentString<'_>) -> Option<&'a str> {
-        string.ascii(self.isolate)
+    pub fn text<'a>(&mut self, string: &'a crate::StringText<'_>) -> &'a str {
+        string.text(self.isolate)
     }
 }
 
@@ -1247,8 +1247,8 @@ pub fn unwrap_receiver<'gc, T: elise::HeapType>(
         RECEIVER_UNWRAPS.set(RECEIVER_UNWRAPS.get().wrapping_add(1));
     }
     // SAFETY: an API wrapper, as a `Receiver` is (made only where V8
-    // checked it); this V8 has no sandbox (the fork's function exists only
-    // without it).
+    // checked it). Were it written over since, in V8's sandbox, this is
+    // another live object of `T`'s tag, or none (V8's table's entry says).
     let address = unsafe { v8::machopo::unwrap_receiver(isolate, this.object(), tag::<T>()) }?;
     // SAFETY: as `unwrap_object`'s: only `wrap` wraps with `T`'s tag, with
     // the address of a live `T` of the isolate's heap, which the wrapper

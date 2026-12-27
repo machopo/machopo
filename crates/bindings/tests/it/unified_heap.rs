@@ -17,6 +17,7 @@
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 use std::time::Duration;
 
 use bindings::{EmbedderRegistration, V8PerIsolateData};
@@ -211,6 +212,17 @@ fn global<'s>(scope: &mut v8::PinScope<'s, '_>, name: &str) -> v8::Local<'s, v8:
     global.get(scope, key.into()).unwrap()
 }
 
+/// Where a wrapper keeps the handle of what it wraps, after its header
+/// (three compressed fields): in V8's heap, so whoever broke V8 writes it.
+fn handle_of<'s>(wrapper: v8::Local<'s, v8::Object>) -> &'s AtomicU32 {
+    // SAFETY: a local is where V8 keeps its object's address, tagged with 1;
+    // the callers run nothing that collects while they have the field.
+    unsafe {
+        let object = (&raw const *wrapper).cast::<usize>().read();
+        &*std::ptr::with_exposed_provenance(object - 1 + 3 * size_of::<u32>())
+    }
+}
+
 #[test]
 fn a_wrapped_object_lives_while_script_holds_its_wrapper() {
     let mut env = setup();
@@ -378,6 +390,119 @@ fn unwrap_reads_its_types_wrappers_only() {
         assert!(!bindings::is_wrapper::<Node>(scope, other_wrapper.into()));
         let number = v8::Integer::new(scope, 1);
         assert!(!bindings::is_wrapper::<Node>(scope, number.into()));
+    });
+}
+
+/// Whatever a wrapper's handle is written to be, the wrapper gives an object
+/// of the type asked for, or none: V8's table, outside its sandbox, says of
+/// each entry what it holds.
+#[test]
+fn a_wrapper_written_over_gives_no_other_types_object() {
+    const ENTRIES: u32 = (64 << 10) / 8;
+    let mut env = setup();
+    env.run(|scope, env| {
+        let wrapper = env.new_wrapper(scope);
+        assert_eq!(handle_of(wrapper).load(Relaxed), 0, "wraps nothing");
+        let _node = env.wrap_node(scope, wrapper, 3, None, true);
+        let second_wrapper = env.new_wrapper(scope);
+        let _second = env.wrap_node(scope, second_wrapper, 4, None, true);
+        let other_wrapper = env.new_wrapper(scope);
+        let heap = env.heap.borrow();
+        heap.read(|cx| {
+            let other = cx.alloc(OtherInit { wrapper: () });
+            bindings::wrap(scope, cx, other_wrapper, other);
+            let handle = handle_of(wrapper);
+            let mut read = |to: u32| {
+                handle.store(to, Relaxed);
+                let node = bindings::unwrap::<Node>(scope, cx, wrapper.into());
+                let other = bindings::unwrap::<Other>(scope, cx, wrapper.into());
+                (node.map(|node| node.value.get()), other.is_some())
+            };
+            let own = handle_of(wrapper).load(Relaxed);
+            assert_eq!(read(own), (Some(3), false));
+            assert_eq!(
+                read(handle_of(second_wrapper).load(Relaxed)),
+                (Some(4), false)
+            );
+            assert_eq!(read(handle_of(other_wrapper).load(Relaxed)), (None, true));
+            assert_eq!(read(0), (None, false));
+            // Every entry of the segment of the table theirs are in (64 KiB,
+            // of 8 bytes each), a handle being an index after 6 zero bits.
+            let segment = (own >> 6) & !(ENTRIES - 1);
+            let (mut nodes, mut others) = (0, 0);
+            for index in segment..segment + ENTRIES {
+                let (node, other) = read(index << 6);
+                assert!(matches!(node, None | Some(3 | 4)), "{index}: {node:?}");
+                assert!(node.is_none() || !other, "{index}");
+                nodes += u32::from(node.is_some());
+                others += u32::from(other);
+            }
+            assert_eq!((nodes, others), (2, 1));
+            read(own);
+        });
+    });
+}
+
+/// An object a wrapper gives lives, whichever wrapper it was made for: V8
+/// marks an entry with what it holds, and frees the entries it didn't mark.
+#[test]
+fn an_object_a_written_over_wrapper_gives_lives() {
+    let mut env = setup();
+    let (first, second, own) = env.run(|scope, env| {
+        let wrapper = env.new_wrapper(scope);
+        set_global(scope, "kept", wrapper.into());
+        let first = env.wrap_node(scope, wrapper, 1, None, false);
+        let dropped = env.new_wrapper(scope);
+        let second = env.wrap_node(scope, dropped, 2, None, false);
+        let own = handle_of(wrapper).swap(handle_of(dropped).load(Relaxed), Relaxed);
+        (first, second, own)
+    });
+    for _ in 0..3 {
+        env.full_gc();
+    }
+    assert!(env.alive(&second), "held by the first's wrapper");
+    assert!(!env.alive(&first), "held by none");
+    let read = |env: &mut Env, to: Option<u32>| {
+        env.run(|scope, env| {
+            let kept: v8::Local<v8::Object> = global(scope, "kept").try_into().unwrap();
+            if let Some(to) = to {
+                handle_of(kept).store(to, Relaxed);
+            }
+            let heap = env.heap.borrow();
+            heap.read(|cx| {
+                bindings::unwrap::<Node>(scope, cx, kept.into()).map(|node| node.value.get())
+            })
+        })
+    };
+    assert_eq!(read(&mut env, None), Some(2));
+    // The first's entry went with it.
+    assert_eq!(read(&mut env, Some(own)), None);
+}
+
+/// V8's scavenge asks for a reference to be reset by where it keeps it: not
+/// another to the same object, whose node another thread may be freeing.
+#[test]
+fn only_the_reference_asked_for_is_reset() {
+    let mut env = setup();
+    env.run(|scope, env| {
+        let object = env.new_wrapper(scope);
+        let [asked, another] = [(); 2].map(|()| v8::cppgc::TracedSlot::<v8::Object>::empty());
+        // SAFETY: on the isolate's thread, and nothing collects before they
+        // are reset.
+        unsafe {
+            asked.set(scope, Some(object));
+            another.set(scope, Some(object));
+        }
+        // SAFETY: V8's handle is a `TracedReference`, which a slot is; the
+        // isolate's thread writes both.
+        unsafe {
+            let handle = &*(&raw const asked).cast::<v8::machopo::RootHandle>();
+            assert!(!handle.reset_if_same(&another));
+            assert!(another.refers_to(object));
+            assert!(handle.reset_if_same(&asked));
+            assert!(!asked.refers_to(object));
+            another.set(scope, None);
+        }
     });
 }
 
