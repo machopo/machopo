@@ -1,7 +1,8 @@
 //! What the tests share: ANGLE, which a process opens once and uses on one
 //! thread, and a picture to draw to.
 
-use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
+use std::cell::RefCell;
+use std::panic::{AssertUnwindSafe, catch_unwind, set_hook, take_hook};
 use std::sync::mpsc::{Sender, channel};
 use std::sync::{LazyLock, Mutex};
 
@@ -9,8 +10,18 @@ use gl_angle::{Current, Display, Gpu, gl};
 
 type Turn = Box<dyn FnOnce(&mut Display) + Send>;
 
+thread_local! {
+    /// What the last panic on this thread said, and where it was.
+    static SAID: RefCell<String> = RefCell::default();
+}
+
 static TURNS: LazyLock<Mutex<Sender<Turn>>> = LazyLock::new(|| {
     let (turns, waiting) = channel::<Turn>();
+    let usual = take_hook();
+    set_hook(Box::new(move |panic| {
+        SAID.replace(panic.to_string());
+        usual(panic);
+    }));
     std::thread::spawn(move || {
         let mut display = Display::open(Gpu::Any).expect("this computer has a driver");
         for turn in waiting {
@@ -25,11 +36,13 @@ pub fn with_angle(test: impl FnOnce(&mut Display) + Send + 'static) {
     let (done, ended) = channel();
     let turn: Turn = Box::new(move |display| {
         let end = catch_unwind(AssertUnwindSafe(|| test(display)));
-        done.send(end).unwrap();
+        done.send(end.map_err(|_| SAID.take())).unwrap();
     });
     TURNS.lock().unwrap().send(turn).unwrap();
-    if let Err(panic) = ended.recv().expect("ANGLE's thread is there") {
-        resume_unwind(panic);
+    if let Err(said) = ended.recv().expect("ANGLE's thread is there") {
+        // ANGLE's thread says it as the test that started it, which may well pass, and
+        // then nobody sees it.
+        panic!("on ANGLE's thread: {said}");
     }
 }
 
