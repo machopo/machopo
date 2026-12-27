@@ -6,6 +6,9 @@
 disallowed-methods = [
     { path = "v8::platform::Platform::pump_message_loop", reason = "use V8PerIsolateData::pump_platform_tasks" },
     { path = "v8::platform::Platform::run_idle_tasks", reason = "use V8PerIsolateData::pump_platform_tasks" },
+    { path = "v8::String::to_rust_cow_lossy", reason = "reads V8's characters twice, which another thread may write (V8's sandbox): to_rust_string_lossy, or bindings::StringText" },
+    { path = "v8::String::write_utf8_into", reason = "reads V8's characters twice, which another thread may write (V8's sandbox): to_rust_string_lossy, or bindings::StringText" },
+    { path = "v8::ValueView::new", reason = "reads V8's characters twice, which another thread may write (V8's sandbox): to_rust_string_lossy, or bindings::StringText" },
     { path = "std::sync::atomic::Atomic::fetch_add", reason = "wraps silently: base::AtomicSequenceNumber, or #[expect] why wrapping is fine" },
 ]
 

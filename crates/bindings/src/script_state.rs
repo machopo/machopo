@@ -53,7 +53,6 @@ impl V8PerIsolateData {
         // `console` reaches the page through it.
         let devtools = crate::devtools::install(&mut isolate);
         // A string's text read in place (`borrow_ascii`) is safe on it.
-        crate::v8_text::guard_gcs(&mut isolate);
         Self { devtools, isolate }
     }
 
@@ -494,7 +493,7 @@ fn check_wrap_tags(isolate: &mut v8::Isolate) {
         checks_tags,
         "this V8 doesn't check v8::Object::wrap tags (built without pointer \
          compression?); machopo's DOM bindings are unsound without it. Link the \
-         `_ptrcomp` V8 (the `v8_enable_pointer_compression` feature)."
+         `_ptrcomp_sandbox` V8 (the `v8_enable_sandbox` feature)."
     );
 }
 

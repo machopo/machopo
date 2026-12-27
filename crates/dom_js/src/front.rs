@@ -1808,8 +1808,7 @@ impl<'a, 's, 'i, 'r, A: CallArgs<'s>> Scoped<'a, 's, 'i, 'r, A> {
         crate::handlers::compile_event_handler(&mut self.scope, target, event_type);
     }
 
-    /// The pixels made the `ImageData`'s array: its buffer's bytes, no
-    /// copy.
+    /// The pixels made the `ImageData`'s array: its buffer's bytes.
     pub(crate) fn finish_image_data_pixels(
         &mut self,
         image_data: Persistent<dom::ImageData>,
@@ -1817,8 +1816,7 @@ impl<'a, 's, 'i, 'r, A: CallArgs<'s>> Scoped<'a, 's, 'i, 'r, A> {
     ) {
         let len = bytes.len();
         let scope = self.scope.scope();
-        let store = v8::ArrayBuffer::new_backing_store_from_vec(bytes).make_shared();
-        let buffer = v8::ArrayBuffer::with_backing_store(scope, &store);
+        let buffer = bindings::new_array_buffer(scope, &bytes);
         let array = v8::Uint8ClampedArray::new(scope, buffer, 0, len)
             .expect("an array of a buffer's length");
         let (state, mut no_gc) = self.scope.state();
@@ -2336,8 +2334,7 @@ impl<'a, 's, 'i, 'r, A: CallArgs<'s>> Scoped<'a, 's, 'i, 'r, A> {
     pub(crate) fn finish_new_uint8_array(&mut self, bytes: Vec<u8>) {
         let len = bytes.len();
         let scope = self.scope.scope();
-        let store = v8::ArrayBuffer::new_backing_store_from_vec(bytes).make_shared();
-        let buffer = v8::ArrayBuffer::with_backing_store(scope, &store);
+        let buffer = bindings::new_array_buffer(scope, &bytes);
         let array = v8::Uint8Array::new(scope, buffer, 0, len)
             .expect("a Uint8Array of its backing buffer's length");
         self.rv().set(array.into());
@@ -2349,8 +2346,7 @@ impl<'a, 's, 'i, 'r, A: CallArgs<'s>> Scoped<'a, 's, 'i, 'r, A> {
             bytes.extend_from_slice(&v.to_ne_bytes());
         }
         let scope = self.scope.scope();
-        let store = v8::ArrayBuffer::new_backing_store_from_vec(bytes).make_shared();
-        let buffer = v8::ArrayBuffer::with_backing_store(scope, &store);
+        let buffer = bindings::new_array_buffer(scope, &bytes);
         let array = v8::Float32Array::new(scope, buffer, 0, 16)
             .expect("a Float32Array of its backing buffer's length");
         self.rv().set(array.into());
@@ -2362,8 +2358,7 @@ impl<'a, 's, 'i, 'r, A: CallArgs<'s>> Scoped<'a, 's, 'i, 'r, A> {
             bytes.extend_from_slice(&v.to_ne_bytes());
         }
         let scope = self.scope.scope();
-        let store = v8::ArrayBuffer::new_backing_store_from_vec(bytes).make_shared();
-        let buffer = v8::ArrayBuffer::with_backing_store(scope, &store);
+        let buffer = bindings::new_array_buffer(scope, &bytes);
         let array = v8::Float64Array::new(scope, buffer, 0, 16)
             .expect("a Float64Array of its backing buffer's length");
         self.rv().set(array.into());
@@ -2582,8 +2577,7 @@ impl<'a, 's, 'i, 'r, A: CallArgs<'s>> Scoped<'a, 's, 'i, 'r, A> {
     pub(crate) fn finish_resolved_bytes(&mut self, bytes: Vec<u8>, view: bool) {
         let len = bytes.len();
         let scope = self.scope.scope();
-        let store = v8::ArrayBuffer::new_backing_store_from_vec(bytes).make_shared();
-        let buffer = v8::ArrayBuffer::with_backing_store(scope, &store);
+        let buffer = bindings::new_array_buffer(scope, &bytes);
         let value: v8::Local<'_, v8::Value> = if view {
             v8::Uint8Array::new(scope, buffer, 0, len)
                 .expect("an array of a buffer's length")
@@ -3435,9 +3429,7 @@ fn reader_buffer<'s>(
         Err(dom::FileReaderResult::Bytes(bytes)) => bytes,
         Ok(None) | Err(_) => return v8::null(scope.scope()).into(),
     };
-    let store = v8::ArrayBuffer::new_backing_store_from_vec(bytes.to_vec()).make_shared();
-    let buffer: v8::Local<'s, v8::Value> =
-        v8::ArrayBuffer::with_backing_store(scope.scope(), &store).into();
+    let buffer: v8::Local<'s, v8::Value> = bindings::new_array_buffer(scope.scope(), &bytes).into();
     let (state, mut no_gc) = scope.state();
     state.dom.read(|cx| {
         let reader = reader.get(cx.gc);
@@ -3461,9 +3453,11 @@ fn xhr_response_value<'s>(
             if computed {
                 Ok((!is_null).then(|| no_gc.strong_value(edge)).flatten())
             } else {
-                let (ty, bytes) =
-                    cx.with_xhr_state(xhr, |s| (s.response_type, s.received_bytes.clone()));
-                Err((ty, bytes))
+                // Taken: the request is done, and the value made of them is
+                // kept, so nothing reads them again (Blink lets go of them too).
+                Err(cx.with_xhr_state(xhr, |s| {
+                    (s.response_type, std::mem::take(&mut s.received_bytes))
+                }))
             }
         })
     };
@@ -3474,8 +3468,7 @@ fn xhr_response_value<'s>(
     };
     let value: Option<v8::Local<'s, v8::Value>> = match response_type {
         dom::XhrResponseType::ArrayBuffer => {
-            let store = v8::ArrayBuffer::new_backing_store_from_vec(bytes).make_shared();
-            Some(v8::ArrayBuffer::with_backing_store(scope.scope(), &store).into())
+            Some(bindings::new_array_buffer(scope.scope(), &bytes).into())
         }
         dom::XhrResponseType::Json => {
             let trimmed = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&bytes);
@@ -3691,8 +3684,7 @@ pub(crate) fn resolve_promise_with_read(
         dom::BlobRead::Error => return,
         dom::BlobRead::Bytes { bytes, view } => {
             let len = bytes.len();
-            let store = v8::ArrayBuffer::new_backing_store_from_vec(bytes).make_shared();
-            let buffer = v8::ArrayBuffer::with_backing_store(scope, &store);
+            let buffer = bindings::new_array_buffer(scope, &bytes);
             if view {
                 v8::Uint8Array::new(scope, buffer, 0, len)
                     .expect("an array of a buffer's length")
@@ -4090,17 +4082,15 @@ pub(crate) fn look_up_attribute_name(
     name: &ArgString<'_>,
 ) -> dom_api::typed::AttributeLookup {
     use dom_api::typed::AttributeLookup;
-    name.peek_ascii(isolate, |text| {
-        if text
-            .bytes()
-            .any(|byte| byte.is_ascii_uppercase() || byte == b':')
-        {
-            AttributeLookup::Unread
-        } else {
-            AttributeLookup::Lowercase(dom::names::find(text))
-        }
-    })
-    .unwrap_or(AttributeLookup::Unread)
+    let text = name.peek(isolate);
+    if text
+        .bytes()
+        .any(|byte| byte.is_ascii_uppercase() || byte == b':')
+    {
+        AttributeLookup::Unread
+    } else {
+        AttributeLookup::Lowercase(dom::names::find(text))
+    }
 }
 
 /// What `createElement`'s local name says of its element in an HTML
@@ -4126,22 +4116,17 @@ fn foresee_element_parts(
     isolate: &v8::Isolate,
     name: &ArgString<'_>,
 ) -> (Option<dom::NameId>, usize) {
-    name.peek_ascii(isolate, |text| {
-        if text.bytes().any(|byte| byte.is_ascii_uppercase()) {
-            return None;
-        }
-        Some(match dom::names::find(text) {
-            Some(id) => (Some(id), dom_api::html_element_interface(id)),
-            // A name no element had yet: as `html_element_interface`
-            // says of one past the fixed ones.
-            None if dom::is_valid_custom_element_name(text) => {
-                (None, dom_api::declare::HTML_ELEMENT)
-            }
-            None => (None, dom_api::declare::HTML_UNKNOWN_ELEMENT),
-        })
-    })
-    .flatten()
-    .unwrap_or((None, dom_api::declare::HTML_ELEMENT))
+    let text = name.peek(isolate);
+    if text.bytes().any(|byte| byte.is_ascii_uppercase()) {
+        return (None, dom_api::declare::HTML_ELEMENT);
+    }
+    match dom::names::find(text) {
+        Some(id) => (Some(id), dom_api::html_element_interface(id)),
+        // A name no element had yet: as `html_element_interface` says of
+        // one past the fixed ones.
+        None if dom::is_valid_custom_element_name(text) => (None, dom_api::declare::HTML_ELEMENT),
+        None => (None, dom_api::declare::HTML_UNKNOWN_ELEMENT),
+    }
 }
 
 /// The name `id`'s V8 string (`text`), made now and kept in the isolate's

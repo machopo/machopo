@@ -98,7 +98,7 @@ pub use unified_heap::{
     return_wrapper, set_isolate_state_with_embedder_heap, set_strong, set_strong_value,
     set_wrapper, strong, strong_value, unwrap, unwrap_object, unwrap_receiver, wrap, wrapper,
 };
-pub use v8_text::{LentString, ascii_scans_for_testing, borrowed_texts};
+pub use v8_text::StringText;
 
 /// Throws `exception` in `scope`'s isolate (`Isolate::ThrowException`),
 /// unless its script is being stopped (`TerminateExecution`, a worker's

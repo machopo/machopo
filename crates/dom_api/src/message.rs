@@ -284,7 +284,6 @@ pub fn call_remote_window_post_message<F: crate::typed::Front>(front: &mut F) {
         let window = <F as crate::typed::Front>::op_window(op, cx);
         remote_window_post_message(cx, window, this, message)
     });
-    crate::typed::release(message);
     match result {
         Ok(()) => front.finish(),
         Err(error) => front.throw(error),

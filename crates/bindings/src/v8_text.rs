@@ -1,80 +1,63 @@
-//! A V8 string's characters read in place, not copied (Blink reads a
-//! string's characters through V8's header, inline): an ASCII one-byte
-//! string's bytes, lent as a `&str` ([`LentString`]) while no GC runs, as
-//! a GC may move the string. That is checked, not assumed: every isolate
-//! machopo makes (`V8PerIsolateData`) has a GC prologue that aborts while any
-//! string has lent its text on its thread, as V8's `ValueView` disallows
-//! GCs while it lives (but counted, so that loans needn't nest).
+//! A V8 string's text, copied out of V8's heap once and read from the copy
+//! ([`StringText`]). V8's heap is not trusted: whoever broke V8 may write
+//! all of its sandbox, from another thread (a worker's) too, so what is
+//! checked of a string's characters holds only of a copy of ours. Blink
+//! reads a string's characters in place, as its strings have no invalid
+//! ones; a `&str` does.
 
-use std::cell::Cell;
-use std::ffi::c_void;
-use std::marker::PhantomData;
-use std::ptr::{self, NonNull};
+use std::cell::{Cell, OnceCell, UnsafeCell};
+use std::mem::MaybeUninit;
 
-/// The isolate data slot (after rusty_v8's own and the state's) marking
-/// an isolate whose GCs check that no text is borrowed (`guard_gcs`).
-const GUARDED_SLOT: u32 = 1;
+/// The bytes of a text kept with the argument itself, in words: names, and
+/// most values. A longer one is on the heap.
+const INLINE_WORDS: usize = 8;
+const WORD: usize = size_of::<u64>();
+const INLINE: usize = INLINE_WORDS * WORD;
 
-thread_local! {
-    /// The texts borrowed on this thread: V8's GC prologue on it aborts
-    /// unless none.
-    static BORROWED: Cell<usize> = const { Cell::new(0) };
-    /// The strings' characters scanned for ASCII on this thread, for the
-    /// tests. Counted in debug builds only.
-    static ASCII_SCANS: Cell<u64> = const { Cell::new(0) };
-}
+/// `StringText::len`'s value of a text not in `inline`.
+const NOT_INLINE: usize = usize::MAX;
 
-/// Gives `isolate` the GC prologue that aborts while a text is borrowed
-/// on its thread, and marks it: [`borrow_ascii`] borrows none of an
-/// isolate without it.
-pub(crate) fn guard_gcs(isolate: &mut v8::Isolate) {
-    isolate.add_gc_prologue_callback(no_text_borrowed, ptr::null_mut(), v8::GCType::kGCTypeAll);
-    isolate.set_data(GUARDED_SLOT, NonNull::<c_void>::dangling().as_ptr());
-}
+/// Any byte of a word that isn't ASCII.
+const NOT_ASCII: u64 = 0x8080_8080_8080_8080;
 
-/// V8's GC prologue (any GC: a scavenge moves strings too), on the
-/// isolate's thread, before anything moves.
-unsafe extern "C" fn no_text_borrowed(
-    _: v8::UnsafeRawIsolatePtr,
-    _: v8::GCType,
-    _: v8::GCCallbackFlags,
-    _: *mut c_void,
-) {
-    if BORROWED.get() != 0 {
-        eprintln!("V8 collects garbage while a string's text is borrowed in place");
-        std::process::abort();
-    }
-}
-
-/// `LentString::flags`' bits.
-const LENT: usize = 1;
-const ASCII: usize = 2;
-
-/// A V8 string whose text may be lent in place ([`LentString::ascii`]):
-/// from the first loan until it drops, V8's GCs abort.
-pub struct LentString<'s> {
+/// A V8 string and its text as UTF-8: a flat one-byte string's copied as it
+/// is first read (nothing of V8's is called: no GC), another's given with
+/// it, as V8 flattens a string to read it, which allocates.
+pub struct StringText<'s> {
     string: v8::Local<'s, v8::String>,
-    /// `LENT`: whether it lent its text (counted in `BORROWED`). `ASCII`:
-    /// whether its characters were found ASCII, on a guarded isolate: a
-    /// V8 string's characters never change (a GC may move them, or make it
-    /// thin, forwarding to the same ones), so later reads find where they
-    /// are and scan them no more. One word, not two bytes: a call's code
-    /// moves this by the word, and a word read after a narrower write of
-    /// it is one the CPU can't forward (some 15 cycles).
-    flags: Cell<usize>,
-    /// The count is this thread's.
-    _thread: PhantomData<*const ()>,
+    /// The bytes of the text in `inline`, once copied there. Copied where
+    /// the argument stays, as it is first read, not as it is made: what was
+    /// just written in words and is then moved whole is a read the CPU
+    /// can't forward (some 15 cycles).
+    len: Cell<usize>,
+    inline: UnsafeCell<[MaybeUninit<u64>; INLINE_WORDS]>,
+    /// A text not in `inline`: too long, or not ASCII.
+    heap: OnceCell<String>,
 }
 
-impl<'s> LentString<'s> {
-    /// `string`, which must be the isolate's that it is later read with (as
-    /// `v8::ValueView::new` takes it): machopo's bindings read a callback's
-    /// arguments on its isolate.
-    pub fn new(string: v8::Local<'s, v8::String>) -> Self {
+impl<'s> StringText<'s> {
+    /// `string`, its text copied as it is first read, if it is a flat
+    /// one-byte string: what `text` reads with no allocation of V8's.
+    #[inline(always)]
+    pub fn flat(string: v8::Local<'s, v8::String>, isolate: &v8::Isolate) -> Option<Self> {
+        // SAFETY: the string is `isolate`'s (a callback's own argument),
+        // rooted by its handle; its characters aren't read.
+        let flat = unsafe { v8::machopo::one_byte_chars(isolate, &string) }.is_some();
+        flat.then_some(Self {
+            string,
+            len: Cell::new(NOT_INLINE),
+            inline: UnsafeCell::new([MaybeUninit::uninit(); INLINE_WORDS]),
+            heap: OnceCell::new(),
+        })
+    }
+
+    /// `string` of the text `text`, read already.
+    pub fn with_text(string: v8::Local<'s, v8::String>, text: String) -> Self {
         Self {
             string,
-            flags: Cell::new(0),
-            _thread: PhantomData,
+            len: Cell::new(NOT_INLINE),
+            inline: UnsafeCell::new([MaybeUninit::uninit(); INLINE_WORDS]),
+            heap: OnceCell::from(text),
         }
     }
 
@@ -82,144 +65,172 @@ impl<'s> LentString<'s> {
         self.string
     }
 
-    /// Its text in place, if it is a flat one-byte ASCII string of an
-    /// isolate whose GCs check loans (`V8PerIsolateData`'s); else `None`,
-    /// and the caller reads it otherwise (V8's `ValueView`, a copy). V8's
-    /// GCs abort from now until it drops.
+    /// Its text.
     #[inline]
-    pub fn ascii(&self, isolate: &v8::Isolate) -> Option<&str> {
-        let chars = self.chars(isolate)?;
-        if self.flags.get() & LENT == 0 {
-            BORROWED.set(
-                BORROWED
-                    .get()
-                    .checked_add(1)
-                    .expect("fewer than usize::MAX loans"),
-            );
-            self.flags.set(self.flags.get() | LENT);
+    pub fn text(&self, isolate: &v8::Isolate) -> &str {
+        if self.len.get() == NOT_INLINE && !self.copy_inline(isolate) {
+            return self.heap.get_or_init(|| copy_long(isolate, &self.string));
         }
-        // SAFETY: the characters live while no GC runs (`chars`), which
-        // the count makes so until `self` drops, past the borrow of it.
-        Some(unsafe { &*chars })
+        // SAFETY: `len` bytes were copied to `inline` and found ASCII in it,
+        // which is UTF-8 (`copy_inline`), and it is never written again:
+        // only while `len` says none are there.
+        unsafe {
+            std::str::from_utf8_unchecked(std::slice::from_raw_parts(
+                self.inline.get().cast::<u8>(),
+                self.len.get(),
+            ))
+        }
     }
 
-    /// `f` of its text in place, lent for the call alone (the count up
-    /// meanwhile: a GC in `f` aborts), if `ascii` would lend it: a peek
-    /// before what may collect (a wrapper made), with no loan kept.
+    /// Copies the text to `inline`, if it fits it and is ASCII.
     #[inline]
-    pub fn peek_ascii<R>(&self, isolate: &v8::Isolate, f: impl FnOnce(&str) -> R) -> Option<R> {
-        let chars = self.chars(isolate)?;
-        BORROWED.set(
-            BORROWED
-                .get()
-                .checked_add(1)
-                .expect("fewer than usize::MAX loans"),
-        );
-        // SAFETY: the characters live while no GC runs (`chars`), which the
-        // count makes so until it goes down below, after `f` (which the
-        // borrow can't outlive) returns; a panic in `f` aborts with the
-        // count up, as any GC on the thread would.
-        let result = f(unsafe { &*chars });
-        BORROWED.set(BORROWED.get().saturating_sub(1));
-        Some(result)
-    }
-
-    /// Its text as UTF-8, a copy, if it is a flat one-byte string of an
-    /// isolate whose GCs check loans: its Latin-1 characters read where
-    /// they are and converted (simdutf), instead of through V8's
-    /// `ValueView`. For a string that isn't ASCII (which `ascii` won't
-    /// lend: Latin-1 isn't UTF-8).
-    pub fn latin1_to_utf8(&self, isolate: &v8::Isolate) -> Option<String> {
-        if isolate.get_data(GUARDED_SLOT).is_null() {
-            return None;
+    fn copy_inline(&self, isolate: &v8::Isolate) -> bool {
+        if self.heap.get().is_some() {
+            return false;
         }
-        // SAFETY: as `chars`': the string is `isolate`'s, rooted by its
-        // handle; the slice is read below, before anything of V8's is
-        // called (nothing allocates between: no GC).
-        let chars = unsafe { v8::machopo::one_byte_chars(isolate, &self.string) }?;
-        let capacity = chars.len().checked_mul(2)?;
-        let mut utf8 = vec![0; capacity];
-        // SAFETY: the output has twice the input's length, simdutf's
-        // bound for Latin-1 (a character is one or two bytes of UTF-8).
-        let written = unsafe { v8::simdutf::convert_latin1_to_utf8(chars, &mut utf8) };
-        utf8.truncate(written);
-        // SAFETY: simdutf wrote `written` bytes of valid UTF-8 (any
-        // Latin-1 input converts).
-        Some(unsafe { String::from_utf8_unchecked(utf8) })
+        // SAFETY: the string is `isolate`'s (a callback's own argument),
+        // rooted by its handle for `'s`.
+        let Some(chars) = (unsafe { v8::machopo::one_byte_chars(isolate, &self.string) }) else {
+            return false;
+        };
+        let len = chars.len();
+        if len > INLINE {
+            return false;
+        }
+        // SAFETY: `len` characters at `chars`, which no GC moves meanwhile
+        // (nothing of V8's is called); `inline` holds as many in whole
+        // words, and nothing borrows it: `text` lends it only once `len` is
+        // set, below.
+        let ascii = unsafe { copy_words(chars.cast(), len, self.inline.get().cast()) };
+        if ascii {
+            self.len.set(len);
+        }
+        ascii
     }
+}
 
-    /// Whether `ascii` would lend its text: lending none yet.
-    pub fn lends(&self, isolate: &v8::Isolate) -> bool {
-        self.chars(isolate).is_some()
+/// `string`'s text, on the heap: too long for `StringText::inline`, or
+/// Latin-1 characters, which are converted.
+#[cold]
+#[inline(never)]
+fn copy_long(isolate: &v8::Isolate, string: &v8::String) -> String {
+    // SAFETY: as in `copy_inline`.
+    let Some(chars) = (unsafe { v8::machopo::one_byte_chars(isolate, string) }) else {
+        // `StringText::flat` found it one, and a flat string stays flat:
+        // V8's heap is broken. Any text will do.
+        return String::new();
+    };
+    let len = chars.len();
+    let mut bytes: Vec<u64> = Vec::with_capacity(len.div_ceil(WORD));
+    // SAFETY: as in `copy_inline`; the vector has as many whole words.
+    let ascii = unsafe { copy_words(chars.cast(), len, bytes.as_mut_ptr()) };
+    // SAFETY: `len` bytes of it were written.
+    let copy = unsafe { std::slice::from_raw_parts(bytes.as_ptr().cast::<u8>(), len) };
+    if ascii {
+        // SAFETY: the copy was found ASCII, which is UTF-8.
+        return unsafe { std::str::from_utf8_unchecked(copy) }.to_owned();
     }
+    let mut utf8 = vec![0; len.saturating_mul(2)];
+    // SAFETY: the output has twice the input's length, simdutf's bound for
+    // Latin-1 (a character is one or two bytes of UTF-8).
+    let written = unsafe { v8::simdutf::convert_latin1_to_utf8(copy, &mut utf8) };
+    utf8.truncate(written);
+    // SAFETY: simdutf wrote `written` bytes of valid UTF-8 (any Latin-1
+    // input converts, and the copy is ours: none changes meanwhile).
+    unsafe { String::from_utf8_unchecked(utf8) }
+}
 
-    /// `string` if `ascii` would lend its text (as `new`, then `lends`),
-    /// known ASCII from the start. Made where it is taken, after the
-    /// check: a string made first and marked through a reference is
-    /// written in pieces (its handle, then a flag), and a caller that then
-    /// moves it whole reads what no one store wrote, which the CPU can't
-    /// forward (some 15 cycles a string argument).
+/// Copies `len` bytes from `from` to `to` in words, the last one filled up
+/// with zeros, and says whether the copy is ASCII. Each word is read once
+/// (volatile: the compiler reads none of `from` again in place of the copy).
+///
+/// # Safety
+///
+/// `len` bytes at `from`, and `len` rounded up to words at `to`, which
+/// nothing else reads or writes meanwhile; `from`'s may be written.
+#[expect(
+    clippy::arithmetic_side_effects,
+    reason = "every offset is below `len`, and the shifts are of 1 to 7 bytes (`rest`, not 0)"
+)]
+#[inline(always)]
+unsafe fn copy_words(from: *const u8, len: usize, to: *mut u64) -> bool {
+    /// A `T` read at any address.
+    #[repr(C, packed)]
+    struct Unaligned<T>(T);
+    /// # Safety
+    ///
+    /// A `T`'s bytes at `from`.
     #[inline(always)]
-    pub fn lending(string: v8::Local<'s, v8::String>, isolate: &v8::Isolate) -> Option<Self> {
-        Self::text_lends(string, isolate).then_some(Self {
-            string,
-            flags: Cell::new(ASCII),
-            _thread: PhantomData,
-        })
+    unsafe fn read<T: Copy>(from: *const u8) -> T {
+        // SAFETY: as the caller promises; aligned to one byte.
+        unsafe { from.cast::<Unaligned<T>>().read_volatile() }.0
     }
-
-    /// Whether `string`'s text can be lent in place: a flat one-byte ASCII
-    /// string of an isolate whose GCs check loans (what `chars` finds of
-    /// one not yet known).
-    fn text_lends(string: v8::Local<'s, v8::String>, isolate: &v8::Isolate) -> bool {
-        Self::new(string).chars(isolate).is_some()
+    let whole = len / WORD;
+    let rest = len % WORD;
+    let mut seen = 0;
+    for index in 0..whole {
+        // SAFETY: the word lies in the first `len` bytes.
+        let word = unsafe { read::<u64>(from.add(index * WORD)) };
+        seen |= word;
+        // SAFETY: as many words at `to`.
+        unsafe { to.add(index).write(word) };
     }
-
-    /// Its ASCII characters in place: valid while no GC runs. Found ASCII
-    /// once (`lends`, before the operation), they are found again with no
-    /// scan (Blink reads a string's characters once it knows them).
-    #[inline]
-    fn chars(&self, isolate: &v8::Isolate) -> Option<*const str> {
-        let known = self.flags.get() & ASCII != 0;
-        if !known && isolate.get_data(GUARDED_SLOT).is_null() {
-            return None;
-        }
-        // SAFETY: the string is `isolate`'s (`new`'s contract), rooted by
-        // its handle for `'s`; the slice is used only to make a pointer,
-        // dereferenced while no GC runs (`ascii`).
-        let chars = unsafe { v8::machopo::one_byte_chars(isolate, &self.string) }?;
-        if !known {
-            if cfg!(debug_assertions) {
-                ASCII_SCANS.set(ASCII_SCANS.get().wrapping_add(1));
+    if rest != 0 {
+        let start = whole * WORD;
+        // SAFETY: every read lies in the first `len` bytes.
+        let word = unsafe {
+            if whole != 0 {
+                // The last word's worth of bytes, those copied shifted out.
+                read::<u64>(from.add(len - WORD)) >> (8 * (WORD - rest))
+            } else if rest >= 4 {
+                let low = u64::from(read::<u32>(from.add(start)));
+                let high = u64::from(read::<u32>(from.add(len - 4)));
+                low | high << (8 * (rest - 4))
+            } else {
+                // One to three: the first, the middle and the last (one of
+                // them twice, of fewer).
+                let first = u64::from(read::<u8>(from.add(start)));
+                let middle = u64::from(read::<u8>(from.add(start + rest / 2)));
+                let last = u64::from(read::<u8>(from.add(len - 1)));
+                first | middle << (8 * (rest / 2)) | last << (8 * (rest - 1))
             }
-            if !chars.is_ascii() {
-                return None;
+        };
+        seen |= word;
+        // SAFETY: the last, partial word.
+        unsafe { to.add(whole).write(word) };
+    }
+    seen & NOT_ASCII == 0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_the_characters_are_read_and_each_is() {
+        for len in 1..=40 {
+            // What is around them isn't ASCII: read, it would tell.
+            let mut chars = vec![0xff; len + 2 * WORD];
+            let text: Vec<u8> = (0..len).map(|i| b'a' + (i % 26) as u8).collect();
+            chars[WORD..WORD + len].copy_from_slice(&text);
+            let copy = |chars: &[u8]| {
+                let mut to = vec![u64::MAX; len.div_ceil(WORD)];
+                // SAFETY: `len` bytes from the first word on, and as many
+                // words as they take.
+                let ascii = unsafe { copy_words(chars[WORD..].as_ptr(), len, to.as_mut_ptr()) };
+                let bytes: Vec<u8> = to.iter().flat_map(|word| word.to_ne_bytes()).collect();
+                (ascii, bytes)
+            };
+            let (ascii, bytes) = copy(&chars);
+            assert!(ascii, "{len}");
+            assert_eq!(bytes[..len], text);
+            assert!(bytes[len..].iter().all(|&byte| byte == 0), "{len}");
+            for at in 0..len {
+                chars[WORD + at] = 0xe9;
+                let (ascii, bytes) = copy(&chars);
+                assert!(!ascii && bytes[at] == 0xe9, "{at} of {len}");
+                chars[WORD + at] = text[at];
             }
-            self.flags.set(self.flags.get() | ASCII);
-        }
-        // SAFETY: ASCII is UTF-8: these characters, or the same ones moved
-        // or forwarded to (`ascii`'s field), were found ASCII.
-        Some(unsafe { std::str::from_utf8_unchecked(chars) } as *const str)
-    }
-}
-
-impl Drop for LentString<'_> {
-    #[inline]
-    fn drop(&mut self) {
-        if self.flags.get() & LENT != 0 {
-            BORROWED.set(BORROWED.get().saturating_sub(1));
         }
     }
-}
-
-/// How many texts are borrowed on this thread, for the tests.
-pub fn borrowed_texts() -> usize {
-    BORROWED.get()
-}
-
-/// How many times, on this thread, a string's characters were scanned for
-/// ASCII: what tells one found ASCII is not scanned again. `None` in
-/// release builds. For tests.
-pub fn ascii_scans_for_testing() -> Option<u64> {
-    cfg!(debug_assertions).then(|| ASCII_SCANS.get())
 }

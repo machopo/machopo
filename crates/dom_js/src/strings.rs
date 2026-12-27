@@ -18,13 +18,14 @@
 //! its address goes with the call, so none would be found again.
 //!
 //! From V8: an argument converted by WebIDL's `ToString`, which may run
-//! script, unless it is a string already (a member's: `arg_string`); V8's one-byte strings by their bytes when ASCII (rusty_v8's
-//! `ValueView`). A lone surrogate becomes U+FFFD, until the DOM's strings
-//! keep them (WTF-8). A member's string argument (`ArgString`) is read in
-//! the DOM's operation: an ASCII one in place, V8's own characters
-//! (`bindings::LentString`), so that a name or a value the DOM holds
-//! already is found with no copy, and compared with bytes V8 wrote long
-//! ago, not ones copied just now (which a wide read can't forward from).
+//! script, unless it is a string already (a member's: `arg_string`). A lone
+//! surrogate becomes U+FFFD, until the DOM's strings keep them (WTF-8). A
+//! member's string argument (`ArgString`) is read in the DOM's operation: a
+//! flat one-byte one's characters copied to the argument itself
+//! (`bindings::StringText`), so that a name or a value the DOM holds already
+//! is found with nothing allocated. Not in place, as Blink reads them: V8's
+//! heap may be written at any time by whoever broke V8, and a `&str` checked
+//! there may not be one anymore as it is read.
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -186,14 +187,9 @@ pub fn string_arg(
 
 /// A member's string argument (`dom_api::Front::Str`): converted by
 /// `ToString` before the operation, its text read in the operation
-/// (`text`): an ASCII flat one-byte string's in place, V8's GCs aborting
-/// while it is lent (the call drops its arguments once the operation is
-/// over, before V8 allocates again); another's copied before the
-/// operation, as flattening a cons string allocates.
-pub struct ArgString<'s> {
-    string: bindings::LentString<'s>,
-    copied: Option<String>,
-}
+/// (`text`): a flat one-byte string's copied then, as it is first read;
+/// another's before the operation, as flattening a cons string allocates.
+pub struct ArgString<'s>(bindings::StringText<'s>);
 
 /// Argument `value` as a member's `DOMString`: itself if it is a string
 /// (most are; told inline, as Blink's bindings tell with V8's
@@ -212,70 +208,45 @@ pub fn arg_string<'s>(
             value.to_string(scope)?
         }
     };
-    let string = bindings::LentString::new(string);
-    let copied = (!string.lends(scope)).then(|| string.string().to_rust_string_lossy(scope));
-    Some(ArgString { string, copied })
+    Some(ArgString::flat(scope, string).unwrap_or_else(|| ArgString::copied(scope, string)))
 }
 
 impl<'s> ArgString<'s> {
-    /// `string`, which lends its text in place (`LentString::lends`).
-    pub(crate) fn lent(string: bindings::LentString<'s>) -> Self {
-        Self {
-            string,
-            copied: None,
-        }
+    /// `string`, if it is flat and one-byte (`bindings::StringText::flat`).
+    #[inline(always)]
+    pub(crate) fn flat(isolate: &v8::Isolate, string: v8::Local<'s, v8::String>) -> Option<Self> {
+        bindings::StringText::flat(string, isolate).map(Self)
     }
 
-    /// `string`, which doesn't lend its text in place (not ASCII, or
-    /// not flat: a cons string, which reading flattens), copied now as
-    /// UTF-8: with the isolate alone, no scope made.
+    /// `string`, which isn't (two-byte, or a cons string, which reading
+    /// flattens), copied now as UTF-8 through V8's view of it: with the
+    /// isolate alone, no scope made.
     pub(crate) fn copied(isolate: &v8::Isolate, string: v8::Local<'s, v8::String>) -> Self {
-        let string = bindings::LentString::new(string);
-        // A flat one-byte string that isn't ASCII (Latin-1) is read where
-        // it is; another (two-byte, or not flat yet) through V8's view of
-        // it.
-        let copied = string
-            .latin1_to_utf8(isolate)
-            .unwrap_or_else(|| string.string().to_rust_string_lossy(isolate));
-        Self {
-            string,
-            copied: Some(copied),
-        }
+        let text = string.to_rust_string_lossy(isolate);
+        Self(bindings::StringText::with_text(string, text))
     }
 
     /// `text`, for a holder of the state borrowed from the callback's
     /// info.
-    pub(crate) fn text_lent(&self, no_gc: &mut bindings::InfoNoGc<'_, '_>) -> &str {
-        match &self.copied {
-            Some(copied) => copied,
-            // A flat string stays flat, and stays V8's that lends it.
-            None => no_gc
-                .ascii(&self.string)
-                .expect("a string that lent its text lends it again"),
-        }
+    #[inline]
+    pub(crate) fn text_in_info(&self, no_gc: &mut bindings::InfoNoGc<'_, '_>) -> &str {
+        no_gc.text(&self.0)
     }
 
-    /// `f` of its text if it lends it in place (an ASCII one-byte one),
-    /// lent for the call alone (`bindings::LentString::peek_ascii`): before
-    /// what may collect.
-    pub fn peek_ascii<R>(&self, isolate: &v8::Isolate, f: impl FnOnce(&str) -> R) -> Option<R> {
-        self.string.peek_ascii(isolate, f)
+    /// Its text, before the operation.
+    #[inline]
+    pub fn peek(&self, isolate: &v8::Isolate) -> &str {
+        self.0.text(isolate)
     }
 
     /// The V8 string itself.
     pub fn v8_string(&self) -> v8::Local<'s, v8::String> {
-        self.string.string()
+        self.0.string()
     }
 
     /// Its text, in the operation.
     pub fn text(&self, no_gc: &mut bindings::NoGc<'_, '_, '_>) -> &str {
-        match &self.copied {
-            Some(copied) => copied,
-            // A flat string stays flat, and stays V8's that lends it.
-            None => no_gc
-                .ascii(&self.string)
-                .expect("a string that lent its text lends it again"),
-        }
+        no_gc.text(&self.0)
     }
 }
 

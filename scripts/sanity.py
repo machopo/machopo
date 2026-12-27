@@ -420,7 +420,6 @@ STATICS_ALLOWED = {
     ("crates/bindings/src/trace.rs", "RECORDING"):
         "whether the process's trace records: the trace is a process's (Perfetto's session, as V8's platform), so "
         "a renderer in a process of its own has its own flag, set as its own trace starts",
-    ("crates/bindings/src/v8_text.rs", "ASCII_SCANS"): "tests' counters (thread-local)",
     ("crates/renderer/src/worker_thread.rs", "ENGINE_GONE"):
         "a unit test's flag, set as its worker's engine goes (its module is the tests')",
     ("crates/bindings/src/unified_heap.rs", "RECEIVER_UNWRAPS"): "tests' counters (thread-local)",
@@ -448,8 +447,6 @@ STATICS_ALLOWED = {
     ("crates/dom_api/src/typed.rs", "PLAIN"):
         "which fixed names are plain element names, computed once from the fixed names' table: the same in every "
         "process",
-    ("crates/bindings/src/v8_text.rs", "BORROWED"):
-        "the V8 strings lending their text on a thread, which V8's GC prologue on it checks (thread-local)",
     ("crates/css/src/rule_set.rs", "RULES_ADDED"): "tests' counters (thread-local)",
     ("crates/css/src/stylesheet.rs", "RULES_RESOLVED"): "tests' counters (thread-local)",
     ("crates/dom/src/names.rs", "TABLE"):
