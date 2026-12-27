@@ -208,62 +208,27 @@ impl Current<'_> {
     /// bound stays so.
     pub fn create_texture_in(&mut self, dmabuf: &Dmabuf<'_>) -> Result<u32, Error> {
         let attributes = dmabuf.attributes()?;
-        self.request_extension(c"GL_OES_EGL_image");
         self.request_extension(c"GL_EXT_clear_texture");
-        // SAFETY: it takes nothing. The context is current, and so its display is the
-        // thread's.
-        let display = unsafe { ffi::eglGetCurrentDisplay() };
-        // SAFETY: the display is open; it is of no context's, nor any object of the
-        // caller's. The list ends with `EGL_NONE`, and ANGLE reads it only during the
-        // call. The file is open that long, and ANGLE has one of its own from then on.
-        let image = unsafe {
-            ffi::eglCreateImage(
-                display,
-                null_mut(),
-                ffi::EGL_LINUX_DMA_BUF_EXT,
-                null_mut(),
-                attributes.as_ptr(),
-            )
-        };
-        if image.is_null() {
-            return Err(Error::last());
-        }
-        let bound = self.bound_texture();
-        let texture = self.create_texture();
-        self.bind_texture(ffi::GL_TEXTURE_2D, texture);
-        // SAFETY: the context is current, and the image was made just now. The texture
-        // keeps what is in it when the image's own name goes. With no address there are no
-        // pixels to read: it is cleared to 0.
+        // SAFETY: a dmabuf has no buffer, and all of it is in the list, which ends with
+        // `EGL_NONE`. The file is open that long, and ANGLE has one of its own from then
+        // on.
+        let texture = unsafe {
+            self.create_texture_of_image(ffi::EGL_LINUX_DMA_BUF_EXT, null_mut(), &attributes)
+        }?;
+        // SAFETY: the context is current, and the texture was made just now. With no
+        // address there are no pixels to read: it is cleared to 0.
         unsafe {
-            ffi::glEGLImageTargetTexture2DOES(ffi::GL_TEXTURE_2D, image);
-            ffi::eglDestroyImage(display, image);
             ffi::glClearTexImageEXT(texture, 0, ffi::GL_RGBA, ffi::GL_UNSIGNED_BYTE, null());
         }
-        self.bind_texture(ffi::GL_TEXTURE_2D, bound);
         Ok(texture)
-    }
-
-    /// What is bound to `GL_TEXTURE_2D`.
-    fn bound_texture(&mut self) -> u32 {
-        let mut bound = 0;
-        // SAFETY: the context is current. ANGLE writes one number, to `bound`.
-        unsafe {
-            ffi::glGetIntegervRobustANGLE(
-                ffi::GL_TEXTURE_BINDING_2D,
-                1,
-                null_mut(),
-                &raw mut bound,
-            );
-        }
-        bound.cast_unsigned()
     }
 
     /// Has the GPU begin with what was asked for, as [`flush`](Self::flush), and gives
     /// what says when it is done: a sync_file. Without one, it is done already: this
     /// waited for it, where the driver gives none (Mesa's on the CPU).
     pub fn flush_with_fence(&mut self) -> Option<OwnedFd> {
-        // SAFETY: as in `create_texture_in`; it is made with no attributes, of
-        // what was asked of the context so far.
+        // SAFETY: the context is current, and so its display is the thread's, and open.
+        // The sync is made with no attributes, of what was asked of the context so far.
         let (display, sync) = unsafe {
             let display = ffi::eglGetCurrentDisplay();
             let kind = ffi::EGL_SYNC_NATIVE_FENCE_ANDROID;

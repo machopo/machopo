@@ -1,12 +1,19 @@
 //! The pictures that WebGL draws and Viz shows, with no copy: memory that ANGLE's device
 //! and Viz's both have, one at a time (Chromium's shared images of a `DrawingBuffer`,
-//! which are `OzoneImageBacking`s then).
+//! which are `OzoneImageBacking`s then, and on macOS `IOSurfaceImageBacking`s).
+
+#[cfg(target_os = "linux")]
+#[path = "pictures/linux.rs"]
+mod platform;
+#[cfg(target_os = "macos")]
+#[path = "pictures/macos.rs"]
+mod platform;
 
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 
 use gfx::Size;
-use gl_angle::{Current, Display, Dmabuf, DmabufPlane};
-use viz_platform::linux::{AcquiredTexture, SharedMemory, SharedTexture, SharedTextures};
+use gl_angle::{Current, Display};
+use platform::{AcquiredTexture, Maker, SharedTexture, acquire};
 
 use crate::display::SharedImageHandle;
 use crate::gpu_context::GpuContext;
@@ -15,8 +22,7 @@ use crate::wgpu_renderer::{GpuSharedImages, UploadedResource, shared_image_of_an
 /// One context's: it draws to one while Viz shows another.
 pub struct Pictures {
     images: Arc<GpuSharedImages>,
-    /// How ANGLE's driver can have them laid out.
-    modifiers: Vec<u64>,
+    maker: Maker,
     done: Arc<DoneWith>,
 }
 
@@ -67,7 +73,7 @@ impl Pictures {
     pub fn new(display: &Display, images: Arc<GpuSharedImages>) -> Self {
         Self {
             images,
-            modifiers: display.dmabuf_modifiers(),
+            maker: Maker::new(display),
             done: Arc::default(),
         }
     }
@@ -97,12 +103,7 @@ impl Pictures {
     }
 
     fn make(&self, gl: &mut Current<'_>, gpu: &GpuContext, size: Size) -> Result<Picture, String> {
-        let shared = SharedTextures::new(&gpu.device, &gpu.queue, &gpu.submit_lock)?
-            .make(size, &self.modifiers)?;
-        let memory = shared.memory();
-        let texture = gl
-            .create_texture_in(&dmabuf_of(&memory, &planes_of(&memory)))
-            .map_err(|err| format!("ANGLE: {err}"))?;
+        let (shared, texture) = self.maker.make(gl, gpu, size)?;
         Ok(Picture {
             shared,
             texture,
@@ -123,7 +124,7 @@ impl Pictures {
             gl.delete_texture(picture.texture);
             return None;
         };
-        let acquired = picture.shared.acquire(gl.flush_with_fence());
+        let acquired = acquire(gl, picture.shared);
         let drawn_by = picture
             .drawn_by
             .unwrap_or_else(|| gpu.sampled(picture.size, acquired.texture().clone()));
@@ -143,26 +144,6 @@ impl Picture {
     fn is_of(&self, size: Size, gpu: &GpuContext) -> bool {
         self.size == size && self.generation == gpu.generation
     }
-}
-
-/// `memory` as ANGLE is told of it, with its `planes`.
-fn dmabuf_of<'a>(memory: &SharedMemory<'a>, planes: &'a [DmabufPlane]) -> Dmabuf<'a> {
-    Dmabuf {
-        memory: memory.dmabuf,
-        width: memory.size.width,
-        height: memory.size.height,
-        modifier: memory.modifier,
-        planes,
-    }
-}
-
-fn planes_of(memory: &SharedMemory<'_>) -> Vec<DmabufPlane> {
-    let planes = memory.planes.iter();
-    let as_angles = planes.map(|plane| DmabufPlane {
-        offset: plane.offset,
-        stride: plane.stride,
-    });
-    as_angles.collect()
 }
 
 /// One that Viz shows, till this is dropped.
@@ -226,9 +207,14 @@ mod tests {
         TransferableResource,
     };
 
+    #[cfg(target_os = "linux")]
     use viz_platform::linux::test_decoder::HeldQueue;
+    #[cfg(target_os = "macos")]
+    use viz_platform::macos::test_decoder::HeldQueue;
 
     use super::super::tests::{TIMEOUT, with_angle};
+    #[cfg(target_os = "linux")]
+    use super::platform::{dmabuf_of, planes_of};
     use super::*;
     use crate::display::DirectRenderer as _;
     use crate::surface_aggregator::AggregatedFrame;
@@ -380,6 +366,7 @@ mod tests {
     }
 
     /// In every way that the two drivers can both have a picture laid out.
+    #[cfg(target_os = "linux")]
     #[test]
     fn viz_shows_what_webgl_drew() {
         let _gpu = drawing_tests::gpu();
@@ -387,14 +374,16 @@ mod tests {
         let images = Arc::clone(&viz.images);
         let shown = with_angle(move |display| {
             let all = Pictures::new(display, images);
-            assert!(!all.modifiers.is_empty());
+            assert!(!all.maker.modifiers.is_empty());
             let mut context = display.create_context(WebGl::Two).unwrap();
             let mut gl = display.make_current(&mut context).unwrap();
             let mut shown = Vec::new();
-            for modifier in &all.modifiers {
+            for modifier in &all.maker.modifiers {
                 let laid_out_so = Pictures {
                     images: Arc::clone(&all.images),
-                    modifiers: vec![*modifier],
+                    maker: Maker {
+                        modifiers: vec![*modifier],
+                    },
                     done: Arc::default(),
                 };
                 // Some of ANGLE's Viz's driver doesn't have for this.
@@ -413,6 +402,40 @@ mod tests {
             assert!(viz.pixels(image) == drawn(7), "laid out by {modifier:#x}");
         }
         println!("laid out in {} ways", shown.len());
+    }
+
+    /// Each time once the GPU has drawn it.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn viz_shows_what_webgl_drew() {
+        let _gpu = drawing_tests::gpu();
+        let mut viz = Viz::new();
+        for webgl in [WebGl::One, WebGl::Two] {
+            let images = Arc::clone(&viz.images);
+            let (nothing, shown, waits) = with_angle(move |display| {
+                let pictures = Pictures::new(display, images);
+                let mut context = display.create_context(webgl).unwrap();
+                let mut gl = display.make_current(&mut context).unwrap();
+                let nothing = pictures.next(&mut gl, SIZE).unwrap();
+                let nothing = pictures.show(&mut gl, nothing).unwrap();
+                let picture = pictures.next(&mut gl, SIZE).unwrap();
+                assert_eq!(picture.size(), SIZE);
+                onto(&mut gl, picture.texture());
+                gl.clear_color(1.0, 0.0, 51.0 / 255.0, 1.0);
+                gl.clear(gl::GL_COLOR_BUFFER_BIT);
+                let (_, value) = picture.shared.to_signal();
+                let acquired = acquire(&mut gl, picture.shared);
+                let shared = acquired.release();
+                let waits = shared.to_signal().1 > value;
+                let picture = Picture { shared, ..picture };
+                (nothing, pictures.show(&mut gl, picture).unwrap(), waits)
+            });
+            assert!(waits, "Viz was told of what is drawn");
+            let seen = viz.pixels(&shown);
+            assert!(seen.iter().all(|pixel| *pixel == [255, 0, 51, 255]));
+            let seen = viz.pixels_over(&nothing, Color::rgb(50, 100, 200));
+            assert!(seen.iter().all(|pixel| *pixel == [50, 100, 200, 255]));
+        }
     }
 
     /// It draws to one as Viz shows another, and to the first again after.
@@ -476,6 +499,11 @@ mod tests {
             let gpu = pictures.images.gpu().unwrap();
             gpu.finish();
             let held = HeldQueue::new(&gpu.queue).unwrap();
+            // As Viz draws something from it.
+            {
+                let _submitting = gpu.submit_lock.lock().unwrap();
+                gpu.queue.submit([]);
+            }
             drop(shown);
             assert!(gpu.still_reads());
             let other = pictures.next(&mut gl, SIZE).unwrap();
@@ -492,6 +520,7 @@ mod tests {
 
     /// Another program may have left its pixels there: nothing of them is shown, nor drawn
     /// with, if the page draws nothing.
+    #[cfg(target_os = "linux")]
     #[test]
     fn a_new_picture_is_transparent_whatever_its_memory_had() {
         let _gpu = drawing_tests::gpu();

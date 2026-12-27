@@ -79,6 +79,10 @@ mod dmabuf;
 mod error;
 mod ffi;
 pub mod gl;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod image;
+#[cfg(target_os = "macos")]
+mod metal;
 
 pub use context::{Context, WebGl};
 pub use current::Current;

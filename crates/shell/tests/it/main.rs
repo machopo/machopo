@@ -92,7 +92,7 @@ mod wasm_documents;
 mod web_animations;
 mod web_fonts;
 mod webdriver;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 mod webgl;
 mod websocket;
 mod wheel;

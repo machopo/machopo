@@ -28,6 +28,7 @@ Viz 的平台視窗呈現與系統 VSync 邊界（對應 Chromium 的 `//ui/gfx`
   - `DecodedImage`（`src/macos/io_surface.rs`）：一張解好的畫面。`textures` 把 Y 和 UV 兩個 plane 各包成一張 wgpu 的 texture，同一塊記憶體、不複製；它自己要留到 GPU 讀完，丟掉之後系統會把那塊記憶體拿去寫下一張。
   - `test_decoder`（`src/macos/test_decoder.rs`）：測試裡代替解碼器的 `decoded_image`，用給的樣本做一張一樣的畫面；和擋住 wgpu 的 queue 的 `HeldQueue`。上層 crate 的測試也要用，所以一直編進去；產品的程式不呼叫。
   - `MacOSVSyncSource`、`create_macos_vsync_source` 與 `preferred_frame_rate_range_values`（`src/macos/vsync.rs`）：於 macOS 14+ 在 UI 主執行緒透過 `NSView::displayLinkWithTarget:selector:` 建立 `CADisplayLink`（設 `CAFrameRateRange` 上限至少 240 Hz 以支援 120 Hz ProMotion 與高刷外接螢幕跨屏切換），移交獨立 `VizVSyncMac` 執行緒加入專屬 `CFRunLoop`/`NSRunLoop`，以 version-0 `CFRunLoopSource` 實現零丟失喚醒、0% 閒置休眠與關窗零死鎖 `Drop`；每拍以 `targetTimestamp - timestamp`（退回 `duration`）更新刷新週期，設了 `forward_ticks` 之後每拍（含被遮住時的心跳）只送到那裡，macOS 13 以下或無顯示器環境自動退回 `SoftwareVSyncSource`。
+  - `SharedTextures`、`SharedTexture`、`AcquiredTexture` 與 `registry_id`（`src/macos/shared_texture.rs`，Chromium 的 `IOSurfaceImageBacking`）：ANGLE 畫、Viz 取樣的 BGRA8 texture，不複製，放在 `IOSurface` 裡。`make` 給的是透明的，先是對方的；`memory()` 是給對方畫的 `MTLTexture`，要同一個 `MTLDevice`（`registry_id` 說是哪一個）；對方畫完時 GPU 要把 `to_signal()` 的 event 設成那個數字，`acquire(true)` 換成 Viz 的，之後 submit 的由 GPU 等它，`acquire(false)` 是對方已經畫完了；`release` 交回去，**GPU 把之前 submit 的都做完了才可以給對方**。每張圖自己一個 event：不同的圖誰先畫完不一定。
 - Linux 原生後端（`src/linux/`，僅於 `cfg(target_os = "linux")` 編譯；只有 Wayland：machopo 在 X11 和缺協定的 compositor 上不開視窗）：
   - `create_wayland_window`、`WaylandWindow` 與 `WaylandWindowExtent`（`src/linux/wayland.rs`）：presenter 和 VSync source **一起建立**（都有或都沒有）。在宿主的 `wl_display` 上另開一條 event queue，需要 `wl_compositor`、`wl_subcompositor`、`wp_viewporter`、`wp_single_pixel_buffer_manager_v1`（`wp_presentation` 可有可無）；視窗不是 Wayland、或缺任何一個時回 `Err`，不在視窗上留下任何東西（`wayland_window_supported` 在開視窗之前就查過）。`WaylandWindowExtent::set` 讓宿主在 UI 執行緒一知道視窗新的大小和 compositor 的真實縮放就告訴 presenter；宿主自己建 extent 交給它，GPU process 的 buffer 的子 surface 換成 Browser 自己畫的那一個時（退回 thread），新的 presenter 拿同一個 extent。
   - `WaylandSubsurfacePresenter`（`src/linux/wayland.rs`）：內容畫在宿主 `wl_surface` 底下自己的 desync `wl_subsurface`（空的 input region，輸入全部落在宿主的 surface），用自己的 `wp_viewport` 每幀把 buffer 以 1:1 貼在左上角（`viewport_extent`：source 是 buffer 與視窗大小的交集，destination 是 source 除以真實縮放），所以視窗大小改變時畫面不被拉伸，也不凸出視窗（子 surface 不會被父 surface 裁切）。宿主的 surface 只放一個 1×1 的主題底色 buffer，由宿主自己的 viewport 鋪滿視窗，補在內容還沒畫到的地方；它在第一次 present 才 attach，之後每次 present 之後 commit 一次，把宿主（`winit`）累積的 pending 狀態（window geometry、viewport）一起套用。`PresentMode::Mailbox`：節拍已經是 compositor 的 frame callback，present 不再等一次。
@@ -46,7 +47,7 @@ Viz 的平台視窗呈現與系統 VSync 邊界（對應 Chromium 的 `//ui/gfx`
 
 解碼器的畫面（`src/windows/nv12.rs`、`src/linux/nv12.rs`）：不經過 texture 寫進記憶體，包成 texture、用 shader 讀出來，每個樣本都要一樣，寫上新的再讀也是（寫和讀的工具兩邊共用，`src/test_planes.rs`）。Linux 上每張收得下 dmabuf 的 GPU 都跑，沒有顯示卡時是 llvmpipe；它要 `/dev/udmabuf` 才行，沒有就跳過。
 
-和另一個驅動共用的 texture（`src/linux/shared_texture.rs`）：在每張收得下 dmabuf 的 GPU 上，配出來的和說的一樣、來回換手、放掉時什麼都不留；GPU 真的等對方：對方是一條只算不畫的 queue 上很慢的工作，這裡做完時它一定也做完了（GPU 沒有這種 queue 就跳過）。像素對不對在 `viz` 測，那裡有 ANGLE。
+和另一個驅動共用的 texture（`src/linux/shared_texture.rs`）：在每張收得下 dmabuf 的 GPU 上，配出來的和說的一樣、來回換手、放掉時什麼都不留；GPU 真的等對方：對方是一條只算不畫的 queue 上很慢的工作，這裡做完時它一定也做完了（GPU 沒有這種 queue 就跳過）。像素對不對在 `viz` 測，那裡有 ANGLE。macOS 的（`src/macos/shared_texture.rs`）：寫髒的記憶體做出來也是透明的；event 由測試自己設，還沒設之前 Viz 的 queue 上什麼都做不完。
 
 ```sh
 cargo test -p viz_platform

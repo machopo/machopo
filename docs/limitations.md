@@ -7,7 +7,7 @@
 - 驗收和視窗模式的手動確認只在 macOS（Apple Silicon）上做過。自動測試在開發機和每天的 CI 上跑（`docs/testing.md` 的「CI」）。真視窗的情境（`test.py scenarios --window`）在 Windows 11 和 macOS 上跑過（macOS 從 2026-10-07 起，Metal 的 surface 讀得回畫面）。Linux（Fedora 44、Wayland、AMD 的 Mesa）2026-10-08 第一次跑，修掉兩個視窗那一層的 bug 和三份情境的假設之後全部通過。真視窗的情境用情境自己的縮放（`window scale=`，預設 1；`machopo --scale`），不用螢幕的：螢幕的縮放是小數時（GNOME 的 133%），情境給的點和大小換成實際的像素時取整數，回來就差一點。Wayland 的 compositor 在第一次 configure 時會把視窗改回建立時的大小，蓋掉在那之前要的大小（情境的 `window size=`）：視窗在要了大小之後一秒內被改成別的，就再要一次。真視窗用系統的字型和螢幕給的大小，所以情境不能假設視窗的高度（放不下時 `click` 會把頁面捲走），測試頁也要留夠文字的行高（溢出到捲動框上會讓 compositor 把滾輪交給主執行緒），也不能量會跟著字型的 ascent 變的位置（一行字的 box 可能高出它的容器）。macOS 的視窗不會比螢幕高，`window size=` 超過螢幕的高度時開出來的比較矮。2026-11-25 在 Fedora 45（Wayland、133%、AMD 的 Mesa）上 74 份兩輪都通過。從原始碼編 V8 在 macOS、Linux（Fedora 44，2026-10-16，用 Perfetto 編）和 Windows 11（2026-10-22，只有 release：rustc 在 Windows 上連結不了 debug 的 V8）上跑過；fork 的 CI 在三個平台上都編過。
 - V8 的 prebuilt 只有 rusty_v8 fork 的 CI 編的平台：Windows x86-64（只有 release）、macOS arm64、Linux x86-64。其他平台要先 `python3 scripts/ci.py fork rusty_v8` 拉下完整的 fork（幾 GB），用 `python3 scripts/ci.py v8` 自己編，再設 `RUSTY_V8_ARCHIVE`。
 - FFmpeg 的 prebuilt（`media_ffmpeg`）也只有這三個平台。其他平台要用 https://github.com/machopo/grempreg 的 `machopo/build.py` 自己編，再設 `GREMPREG_DIR`。現在連結的 `machopo-v9.1-4`，machopo 的測試只在 Linux 上跑過，Windows 和 macOS 上還沒有（fork 的 CI 在三個平台上都解過樣本；和前一版只差 Linux 多編了 VA-API）。Windows 的硬體解碼器有一部分搬去和 Linux 共用，之後也只查過編得過，沒有在顯示卡上跑過。下次在那兩個平台上時跑 `cargo test --workspace`、`python3 scripts/test.py media_ffmpeg fuzz`，和 `docs/testing.md` 裡用顯示卡解碼的那幾項。
-- ANGLE 的 prebuilt（`gl_angle`）也一樣，其他平台用 https://github.com/machopo/mangle 的 `machopo/build.py` 自己編，再設 `MANGLE_DIR`。`gl_angle` 的測試只在 Linux 上跑過（AMD 的 Mesa 和 lavapipe）；Windows 和 macOS 上只有 fork 的 CI 用它畫過一個三角形。
+- ANGLE 的 prebuilt（`gl_angle`）也一樣，其他平台用 https://github.com/machopo/mangle 的 `machopo/build.py` 自己編，再設 `MANGLE_DIR`。`gl_angle` 的測試在 Linux（AMD 的 Mesa 和 lavapipe）和 macOS（M4）上過；Windows 上（RX 7900 XTX）有一個失敗，原因還沒查：`a_draw_beyond_the_buffers_end_sees_nothing_of_anothers` 的 context 變成 lost。
 - H.264 的畫面拆成兩半（單數行和雙數行）分開送、前面又連續少了幾個一半時，`media_ffmpeg` 交出去的畫面可能有一半之後變成新的內容：FFmpeg 的 bug，等上游修（`crates/media_ffmpeg/soundness.md` 的「已知的例外」；修好了測試會失敗）。
 - 下載的 V8 沒有雜湊驗證：rusty_v8 的 `RUSTY_V8_ARCHIVE_SHA256` 只能釘一個檔案。
 - `python3 scripts/ci.py guests`（編 repo 裡的 wasm guest）現在編的 DOM 的 guest（WASI 0.3，`wasm32-wasip3`）在 macOS（Apple Silicon，2026-11-10）和 Linux（x86_64，2026-12-04）上跑過，repo 裡的 `.wasm` 是 macOS 上編的，Linux 上編出來的和它們逐 byte 相同；Windows 上沒有跑過（WASI 0.2 時的在 Linux 上編過，更早的其他 guest 在 macOS 和 Windows 11 上也跑過）。更早的 Rust 的 guest 在不同平台上編出的 `.wasm` 不逐 byte 相同：它們 帶著 std 和 crate 的原始碼路徑（panic 的訊息用），Windows 上是 `\` 分隔。
@@ -418,8 +418,9 @@
   - GPU process 拿回 compositor 放掉的 buffer 時，等的是 dmabuf 上 compositor 讀它的 fence：compositor 的 driver 沒放（不做 implicit sync）時，GPU process 可能畫在它還在讀的上面。只在 AMD 的 Mesa、GNOME 上試過。
   - frame 畫完放不上 dmabuf 時（ioctl 失敗），之後每個 frame 都在 GPU process 的 `CrGpuMain` 等 GPU 畫完才交給 Browser（記一行 error）。
   - buffer 的 modifier 只照 compositor 預設的清單挑，不照每個 surface 的 dmabuf feedback 換：挑到螢幕硬體讀不了的那種時，全螢幕的內容 compositor 每個 frame 還要再合成一次，不能直接送上螢幕（畫面是對的，多用一點 GPU）。在 AMD 的內顯（Radeon 890M）、GNOME 上量到的。
-- WebGL 的底層只有 Linux 的 GPU process 有（ANGLE 畫、Viz 不複製就顯示），網頁上還沒有：
-  - 只在 AMD 的 Mesa 和 lavapipe 上跑過。驅動要 Vulkan 1.3 以上、說得出自己是誰（`driverId`），和 Chromium 用 ANGLE 的 Vulkan 後端時一樣；沒有顯示卡的電腦沒有 WebGL。
+- WebGL 的底層只有 Linux 和 macOS 的 GPU process 有（ANGLE 畫、Viz 不複製就顯示），網頁上還沒有：
+  - Linux 上只在 AMD 的 Mesa 和 lavapipe 上跑過。驅動要 Vulkan 1.3 以上、說得出自己是誰（`driverId`），和 Chromium 用 ANGLE 的 Vulkan 後端時一樣；沒有顯示卡的電腦沒有 WebGL。
+  - macOS 上只在 M4 上跑過。Intel 的 Mac、有兩張顯示卡的沒有試過。
   - 打開它的驅動時 GPU process 不見了，那一次的 machopo 之後都沒有 WebGL，要重開 machopo 才會再試。
   - ANGLE 自己的錯誤直接印在 stderr（release 也是），不經過 machopo 的 log，也不照 `RUST_LOG`。
 - 截圖（Viz 讀回的輸出）最多是一則訊息裝得下的（`protocol::viz::MAX_COPY_OUTPUT_BYTES`，約 128 MiB，8192×4096 實體像素）：更大的輸出沒有截圖（Viz 不讀回，automation 回錯誤），Viz 是 thread 時也一樣，兩種跑法才沒有差別。automation 設的大小每邊夾到 8192，所以 8192×8192 的截不到。Chromium 的截圖照輸出的大小放進共用記憶體，沒有這個上限。

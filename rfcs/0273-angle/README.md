@@ -134,6 +134,10 @@ ANGLE 有自己的 device，和 Viz 的（wgpu）不是同一個，所以圖要�
 
 13. **WebGL 在 GPU process 裡自己一條 thread，所有網頁共用**（Firefox、WebKit 也是）。驅動在第一次畫的時候才編譯 shader，那條 thread 就卡住：這台上小的 32 ms，故意寫重的 9 秒。和畫視窗的分開，網頁在編 shader 時視窗照樣捲動、播影片。不選和 Viz 畫視窗的同一條（Chromium）：整個視窗跟著停，要另外寫排程器決定先做誰的，而且一個呼叫卡住時還是沒辦法。不選每個 canvas 一條：沒有查到誰這樣做，好處只多了網頁之間不互相等，但要推翻第 12 條。代價：多一條沒事時睡著的 thread，畫好的圖要交給另一條，卡死的偵測也要看它；一個網頁編得久，別的網頁的 WebGL 要等。GPU 是同一顆，網頁畫得太重時視窗還是會慢。量的在 `details.md` 的「WebGL 在哪條 thread 上」。
 
+2026-12-27 確認（第 4 段）：
+
+14. **macOS 上畫好的圖放在 IOSurface 裡**，由 `viz_platform` 配、做成 `MTLTexture`，ANGLE 匯入同一個；記號是 `MTLSharedEvent`。三家的 WebGL 都這樣，而且只有 IOSurface 能直接交給系統當一層，全螢幕的時候之後可以不經過 Viz 合成，比較省電。不選同一張顯示卡上直接共用的 Metal texture：在 M4 上畫滿一次 4K 快約 0.15 ms（0.16 對 0.31 ms），記憶體一樣，但是要直接交給系統時就得重做。交接的時間兩種一樣。量的在 `details.md` 的「macOS 上的記憶體」。
+
 ## 待決定
 
 無。

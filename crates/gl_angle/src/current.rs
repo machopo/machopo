@@ -202,7 +202,7 @@ impl<'a> Current<'a> {
     }
 
     /// Turns on what only those who use this crate need of OpenGL ES, and no web page.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub(crate) fn request_extension(&mut self, name: &CStr) {
         // SAFETY: the context is current. ANGLE looks up the name, which ends with a
         // NUL, during the call.

@@ -36,9 +36,11 @@ trace_event.workspace = true
 crossbeam-channel.workspace = true
 vello_common.workspace = true
 
-[target.'cfg(target_os = "linux")'.dependencies]
 # What draws WebGL (`webgl`).
+[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
 gl_angle.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
 # A GPU process told to crash leaves no core dump (`viz_main`).
 rustix = { workspace = true, features = ["process"] }
 

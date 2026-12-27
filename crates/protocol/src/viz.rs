@@ -1765,7 +1765,8 @@ pub enum VizHostMsg {
     /// process ends in between, that may be why.
     DecodesVideos(bool),
     /// A GPU process is about to open the driver that WebGL is drawn by, or has: before
-    /// it says what it draws with. If the process ends in between, that may be why.
+    /// it says what it draws with, or on macOS once a page draws. If the process ends in
+    /// between, that may be why.
     OpensWebGl(bool),
 }
 

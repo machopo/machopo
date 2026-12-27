@@ -812,14 +812,14 @@ enum TextureOwner {
     /// Its device's pool, while there is that device.
     Pool(Weak<crate::gpu_context::TexturePool>),
     /// Another that draws to it, which has it again as this is dropped.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     Another(#[expect(dead_code, reason = "it is dropped")] Box<dyn std::any::Any + Send + Sync>),
 }
 
 /// The texture of `drawn_by`, on the device of `generation`, as a shared image: another
 /// drew it, and may again once `shown` is dropped, which it is as the image is let go. What
 /// was drawn from the image by then may be on its way to the screen yet.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) fn shared_image_of_another(
     generation: u64,
     drawn_by: UploadedResource,
@@ -847,7 +847,7 @@ impl Drop for SharedImageBacking {
                     pool.put(self.uploaded.clone());
                 }
             }
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
             TextureOwner::Another(_) => {}
         }
     }
