@@ -1,0 +1,159 @@
+//! ANGLE on a device of Direct3D 11's that another opened, drawing to textures that another
+//! made on it, and saying when that is done (`gl::GLDisplayEGL` with an
+//! `EGL_PLATFORM_DEVICE_EXT`, `gl::ScopedEGLImage` of an `EGL_D3D11_TEXTURE_ANGLE`,
+//! `gfx::D3DSharedFence`).
+
+use std::ptr::{null, with_exposed_provenance_mut};
+
+use windows::Win32::Graphics::Direct3D11::{
+    D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX,
+    D3D11_TEXTURE2D_DESC, ID3D11Device, ID3D11DeviceContext4, ID3D11Fence, ID3D11Texture2D,
+};
+use windows::Win32::Graphics::Dxgi::Common::{
+    DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM,
+};
+use windows::core::Interface as _;
+
+use crate::current::Current;
+use crate::error::Error;
+use crate::ffi;
+
+/// What EGL gives for a display that draws by `device`, yet to be opened.
+pub(crate) fn display_on(device: &ID3D11Device) -> Result<ffi::EGLDisplay, Error> {
+    // SAFETY: it is a device of Direct3D 11's, as its type says, and ANGLE has a reference
+    // of its own from then on. No list is given.
+    let angles = unsafe { ffi::eglCreateDeviceANGLE(DEVICE, device.as_raw(), null()) };
+    if angles.is_null() {
+        return Err(Error::last());
+    }
+    // SAFETY: ANGLE made it just now. The display has it from here on, and never goes. The
+    // list ends with `EGL_NONE`, and ANGLE reads it only during the call.
+    Ok(unsafe { ffi::eglGetPlatformDisplay(ffi::EGL_PLATFORM_DEVICE_EXT, angles, [END].as_ptr()) })
+}
+
+impl Current<'_> {
+    /// The device that ANGLE draws by: what [`create_texture_in`](Self::create_texture_in)
+    /// and [`flush_and_signal`](Self::flush_and_signal) take is made on it, which any
+    /// thread may do. Its immediate context is ANGLE's.
+    pub fn device(&mut self) -> Result<ID3D11Device, Error> {
+        let mut angles = 0;
+        let mut device = 0;
+        // SAFETY: the context is current, and so its display is the thread's, and open.
+        // ANGLE writes one number each time, to where it is told to.
+        let is_known = unsafe {
+            let display = ffi::eglGetCurrentDisplay();
+            ffi::eglQueryDisplayAttribEXT(display, ITS_DEVICE, &raw mut angles) == ffi::EGL_TRUE
+                && ffi::eglQueryDeviceAttribEXT(address(angles), DEVICE, &raw mut device)
+                    == ffi::EGL_TRUE
+        };
+        if !is_known {
+            return Err(Error::last());
+        }
+        let device = address(device);
+        // SAFETY: that is the address of ANGLE's `ID3D11Device`, which it has a reference
+        // to as long as the display is there. What is given has one of its own.
+        let device = unsafe { ID3D11Device::from_raw_borrowed(&device) };
+        device.cloned().ok_or(Error::ContextLost)
+    }
+
+    /// A new texture, which is `texture`, of [`device`](Self::device): one picture of 8
+    /// bits each of red, green, blue and alpha, to be drawn to and sampled. It holds on to
+    /// it. The texture that is bound stays so.
+    ///
+    /// It is transparent, whatever was in it: that may be what another program drew.
+    pub fn create_texture_in(&mut self, texture: &ID3D11Texture2D) -> Result<u32, Error> {
+        let device = self.device()?;
+        // SAFETY: it only says which.
+        let its = unsafe { texture.GetDevice() };
+        if its.as_ref() != Ok(&device) || !is_a_picture(texture) {
+            return Err(Error::Texture);
+        }
+        clear(&device, texture).map_err(|_| Error::Texture)?;
+        let texture = texture.as_raw();
+        // SAFETY: it is a texture of Direct3D 11's, borrowed until this returns, and ANGLE
+        // takes a reference. The list is empty.
+        unsafe { self.create_texture_of_image(ffi::EGL_D3D11_TEXTURE_ANGLE, texture, &[END]) }
+    }
+
+    /// Has the GPU begin with what was asked for, as [`flush`](Self::flush), and set
+    /// `fence`, of [`device`](Self::device), to `value` when it is done: whether it will.
+    /// If not, it is done already: this waited for it.
+    pub fn flush_and_signal(&mut self, fence: &ID3D11Fence, value: u64) -> bool {
+        let is_told = self.signal(fence, value);
+        if is_told {
+            // Without it the GPU isn't told of any.
+            self.flush();
+        } else {
+            self.finish();
+        }
+        is_told
+    }
+
+    /// ANGLE has told the device's immediate context of all that it was asked for, as it
+    /// was: what that is told now comes after.
+    fn signal(&mut self, fence: &ID3D11Fence, value: u64) -> bool {
+        let Ok(device) = self.device() else {
+            return false;
+        };
+        // SAFETY: the fence is of this device, or else nothing is asked for. This is the
+        // thread that uses the device's immediate context, and nobody does meanwhile. The
+        // context has a reference to the fence until the GPU is done with it.
+        unsafe {
+            fence.GetDevice().as_ref() == Ok(&device)
+                && device
+                    .GetImmediateContext()
+                    .and_then(|context| context.cast::<ID3D11DeviceContext4>())
+                    .and_then(|context| context.Signal(fence, value))
+                    .is_ok()
+        }
+    }
+}
+
+/// Has all of `texture` be transparent, before what ANGLE draws to it from here on.
+fn clear(device: &ID3D11Device, texture: &ID3D11Texture2D) -> windows::core::Result<()> {
+    let mut whole = None;
+    // SAFETY: the texture is of this device. `whole` is a place for the one that is made.
+    // This is the thread that uses the device's immediate context, and nobody does
+    // meanwhile; that changes nothing of what ANGLE has set there.
+    unsafe {
+        device.CreateRenderTargetView(texture, None, Some(&raw mut whole))?;
+        let whole = whole.ok_or_else(windows::core::Error::empty)?;
+        device
+            .GetImmediateContext()?
+            .ClearRenderTargetView(&whole, &[0.0; 4]);
+    }
+    Ok(())
+}
+
+/// Whether ANGLE can draw to it and sample it, as nothing but a picture.
+fn is_a_picture(texture: &ID3D11Texture2D) -> bool {
+    let mut made_as = D3D11_TEXTURE2D_DESC::default();
+    // SAFETY: it writes what the texture was made as, to `made_as`.
+    unsafe { texture.GetDesc(&raw mut made_as) };
+    let binds = |to: u32| made_as.BindFlags & to == to;
+    let format = made_as.Format;
+    (format == DXGI_FORMAT_B8G8R8A8_UNORM || format == DXGI_FORMAT_R8G8B8A8_UNORM)
+        && binds(D3D11_BIND_RENDER_TARGET.0.cast_unsigned())
+        && binds(D3D11_BIND_SHADER_RESOURCE.0.cast_unsigned())
+        && (made_as.MipLevels, made_as.ArraySize) == (1, 1)
+        && made_as.SampleDesc.Count == 1
+        // One to be locked before each use, which nobody would.
+        && made_as.MiscFlags & D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX.0.cast_unsigned() == 0
+}
+
+/// What is at the address that EGL has as a number.
+fn address(number: ffi::EGLAttrib) -> *mut std::ffi::c_void {
+    with_exposed_provenance_mut(number.cast_unsigned())
+}
+
+const DEVICE: ffi::EGLint = name(ffi::EGL_D3D11_DEVICE_ANGLE);
+const ITS_DEVICE: ffi::EGLint = name(ffi::EGL_DEVICE_EXT);
+const END: ffi::EGLAttrib = name(ffi::EGL_NONE) as ffi::EGLAttrib;
+
+#[expect(
+    clippy::cast_possible_wrap,
+    reason = "EGL's own constants, all below 0x10000"
+)]
+const fn name(number: u32) -> ffi::EGLint {
+    number as ffi::EGLint
+}

@@ -73,13 +73,14 @@
 
 mod context;
 mod current;
+#[cfg(windows)]
+mod d3d11;
 mod display;
 #[cfg(target_os = "linux")]
 mod dmabuf;
 mod error;
 mod ffi;
 pub mod gl;
-#[cfg(any(target_os = "linux", target_os = "macos"))]
 mod image;
 #[cfg(target_os = "macos")]
 mod metal;

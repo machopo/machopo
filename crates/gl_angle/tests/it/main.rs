@@ -5,8 +5,8 @@
 //! `VK_DRIVER_FILES` names (Mesa's lavapipe, where there is no GPU).
 
 #![cfg_attr(
-    target_os = "macos",
-    allow(unsafe_code, reason = "textures of Metal's, for ANGLE to draw to")
+    any(target_os = "macos", windows),
+    allow(unsafe_code, reason = "textures of the system's, for ANGLE to draw to")
 )]
 #![allow(
     clippy::arithmetic_side_effects,
@@ -18,6 +18,8 @@
 
 mod angle;
 mod contexts;
+#[cfg(windows)]
+mod d3d11;
 #[cfg(target_os = "linux")]
 mod dmabuf;
 mod draw;

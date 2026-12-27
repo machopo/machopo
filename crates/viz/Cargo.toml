@@ -37,7 +37,7 @@ crossbeam-channel.workspace = true
 vello_common.workspace = true
 
 # What draws WebGL (`webgl`).
-[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
+[target.'cfg(any(target_os = "linux", target_os = "macos", windows))'.dependencies]
 gl_angle.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]

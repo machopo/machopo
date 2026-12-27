@@ -76,7 +76,7 @@ mod video_toolbox_video_decoder;
 mod viz_main;
 #[cfg(any(target_os = "macos", test))]
 mod vp9_stream;
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 mod webgl;
 mod wgpu_renderer;
 
@@ -113,7 +113,7 @@ pub use viz_main::{
     BeforeDevice, BesideViz, EnterSandbox, GpuExit, GpuSandbox, MadeDevice, RendererChannels,
     run_gpu_process, serve_gpu_channel,
 };
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub use webgl::{Picture as WebGlPicture, Pictures as WebGlPictures, WebGl};
 pub use wgpu_renderer::{GpuSharedImages, MakeSurface, WgpuRenderer};
 // What drives `VizCompositorThread`'s `BeginFrame`s, for whoever starts it.

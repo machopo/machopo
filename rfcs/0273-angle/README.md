@@ -72,7 +72,7 @@ ANGLE 有自己的 device，和 Viz 的（wgpu）不是同一個，所以圖要�
 | --- | --- | --- | --- |
 | Linux | dmabuf | sync_file（`EGL_ANDROID_native_fence_sync`） | 硬體解碼把 dmabuf 變成 Viz 的 texture；dmabuf 和 sync_file 給 Wayland |
 | macOS | IOSurface，或同一張卡上直接共用的 Metal texture | `MTLSharedEvent` | 硬體解碼把 IOSurface 變成 Viz 的 texture |
-| Windows | 共用的 texture，D3D11 和 D3D12 都打得開 | 共用的 fence | Viz 是 D3D12，這一種沒有做過 |
+| Windows | D3D11 配的共用 texture，D3D12 打開 | 共用的 fence | Viz 是 D3D12，這一種沒有做過 |
 
 解碼的畫面是「在 CPU 上等它做完才說有這一張」，所以不用記號。WebGL 每個 frame 都要畫，不能這樣等。
 
@@ -123,7 +123,7 @@ ANGLE 有自己的 device，和 Viz 的（wgpu）不是同一個，所以圖要�
 7. **跟 Chrome 的 Extended Stable 的分支，每個月取一次修正**，從 160（`chromium/8195`）開始，約每 8 週換到下一條。每天的 CI 比對：用的版本落後超過一個月就失敗，和 `ffmpeg-release` 同一種做法；不設成一有新的就失敗，因為幾乎每週都有。已經有人在利用的漏洞不等一個月。不選 Stable（Chrome）：2 到 3 週就換一次分支，每次幾百個改動都要在三個平台重新確認，而同一段時間拿到的修正沒有比較多（`details.md` 的「分支」）。不選 Beta（Firefox）和 `main`（WebKit）：還沒經過大量使用者，`main` 也沒有只含修正的分支。代價：新功能和加速最多晚約兩個月。
 8. **新的 crate `gl_angle`，只包 ANGLE**，是第五個可以寫 `unsafe` 的，和 `media_ffmpeg` 同一種做法：安全論證只談 ANGLE，每次升級要重看的範圍清楚。把共用的記憶體變成 Viz 的 texture 照舊在 `viz_platform`（影片的畫面已經在那裡做），兩個 crate 互不依賴，由 `viz` 接起來。不選放進 `viz_platform`：它的 `unsafe` 已經是最多的，視窗和 OpenGL 是兩件事。做到第 2 段時改 `CLAUDE.md`、`sanity.py` 的清單和 `docs/architecture.md`。
 9. **ANGLE 和 Viz 各有自己的 device，圖放在兩邊都打得開的記憶體裡**，由 `viz_platform` 配、ANGLE 匯入，另外交一個「畫好了」的記號；驅動沒有這種記號時，畫完在 CPU 上等。在這台上用 machopo 的 wgpu 試過是對的，1080p 每個 frame 交接 0.04 ms（`details.md` 的「畫好的圖怎麼給 Viz」）。不選兩邊用同一個 device（Chromium 在兩邊的 API 一樣時）：Windows 上一個是 D3D11、一個是 D3D12，要繞路；macOS 幾乎沒有差別；Linux 上省約 3 MiB 和開啟的 22 到 45 ms，但是網頁的程式把 device 弄壞時 Viz 跟著壞，每次送指令也都要鎖。不選讀回 CPU 再上傳：每個 frame 複製兩次。這是 `gl_angle` 和 `viz_platform` 裡面的事，之後要替 Linux 改也不影響 WebGL 那一層。
-10. **Linux 和 Windows 上，GPU process 啟動時就打開 ANGLE**（`eglInitialize`），在進 sandbox 之前；context、shader、畫圖等網頁用到才做，在 sandbox 裡都試過可以。macOS 第一次用到才開，因為它的 sandbox 一直准許打開驅動。代價是每次開瀏覽器一次，這台約 30 ms、3 MiB，和分頁的數目無關；Chrome 的統計裡約三分之一的網頁瀏覽會建 WebGL 的 context，多數人很快就用到。打開時當掉的話，下一個 GPU process 不開它，只是沒有 WebGL（和硬體解碼同一種做法）。不選用到才開：進了 sandbox 打不開驅動，試過是失敗的；要讓它開得了，得讓 sandbox 一直准許那些檔案，或多一個替它開檔案的 process。不選第一次用到時換一個 GPU process：畫面會白一下，影片要重新解碼。不選 WebGL 自己一個 process：多一種 process、它的 sandbox 和一直佔著的記憶體。量的數字在 `details.md` 的「什麼時候打開 ANGLE」。
+10. **Linux 和 Windows 上，GPU process 啟動時就打開 ANGLE**（`eglInitialize`），在進 sandbox 之前（Windows 上在那之前要做完的是 D3D11 的 device，第 15 條）；context、shader、畫圖等網頁用到才做，在 sandbox 裡都試過可以。macOS 第一次用到才開，因為它的 sandbox 一直准許打開驅動。代價是每次開瀏覽器一次，這台約 30 ms、3 MiB，和分頁的數目無關；Chrome 的統計裡約三分之一的網頁瀏覽會建 WebGL 的 context，多數人很快就用到。打開時當掉的話，下一個 GPU process 不開它，只是沒有 WebGL（和硬體解碼同一種做法）。不選用到才開：進了 sandbox 打不開驅動，試過是失敗的；要讓它開得了，得讓 sandbox 一直准許那些檔案，或多一個替它開檔案的 process。不選第一次用到時換一個 GPU process：畫面會白一下，影片要重新解碼。不選 WebGL 自己一個 process：多一種 process、它的 sandbox 和一直佔著的記憶體。量的數字在 `details.md` 的「什麼時候打開 ANGLE」。
 11. **哪些電腦沒有 WebGL，照 Chromium**：Linux 上驅動要有 Vulkan 1.3 以上，而且說得出自己是誰（`driverId`）；沒有顯示卡時，Linux 上沒有（測試用一個開關打開 lavapipe），Windows 上用 WARP；另外有一份已知有問題的顯示卡和驅動的清單，從 Chromium 的抄和我們有關的，做法和硬體解碼的 `gpu_driver_bug_list` 一樣。macOS 只看清單。不選 ANGLE 自己的最低要求（Vulkan 1.1）：多出來的是舊驅動，我們沒有那些電腦可以測。查到的在 `details.md` 的「哪些驅動不用」。
 
 2026-12-27 確認（第 2 段）：
@@ -137,6 +137,14 @@ ANGLE 有自己的 device，和 Viz 的（wgpu）不是同一個，所以圖要�
 2026-12-27 確認（第 4 段）：
 
 14. **macOS 上畫好的圖放在 IOSurface 裡**，由 `viz_platform` 配、做成 `MTLTexture`，ANGLE 匯入同一個；記號是 `MTLSharedEvent`。三家的 WebGL 都這樣，而且只有 IOSurface 能直接交給系統當一層，全螢幕的時候之後可以不經過 Viz 合成，比較省電。不選同一張顯示卡上直接共用的 Metal texture：在 M4 上畫滿一次 4K 快約 0.15 ms（0.16 對 0.31 ms），記憶體一樣，但是要直接交給系統時就得重做。交接的時間兩種一樣。量的在 `details.md` 的「macOS 上的記憶體」。
+
+2026-12-27 確認（第 5 段）：
+
+15. **Windows 上 ANGLE 用的 D3D11 device 由我們開好，再交給它**（`eglCreateDeviceANGLE`）。`CrGpuMain` 開完 Viz 的 device，趁還在 sandbox 之外接著開這個、載入編 shader 的 `d3dcompiler_47.dll`，然後進 sandbox；WebGL 的 thread 拿到 device 之後自己打開 ANGLE、編 shader、畫，都不用權限。在和 GPU process 一樣的 sandbox 設定裡試過，每個像素都對。不選 ANGLE 在 WebGL 的 thread 上自己開（Linux 的寫法）：能載入驅動的 token 一次只能在一條 thread 上，要改 `sunaba`、發新版，那部分的安全論證也要重寫。不選 ANGLE 在 `CrGpuMain` 上自己開、再把開好的 ANGLE 交過去：也畫得對、時間一樣，但是之後就不能和別人共用一個 device。另一個好處是一定和 Viz 同一張顯示卡，不用再照編號找。代價：哪張卡、什麼 feature level 由我們選，不是 ANGLE 選。試的在 `details.md` 的「Windows 上由誰打開 device」。
+16. **Windows 上 WebGL 的 D3D11 device 先自己一個，之後和解影片的共用**。用顯示卡解 H.264 也要一個 D3D11 的 device，也只能在啟動時開。最後共用：分開的話，WebGL 預設打開之後，每個人每次啟動都多付約 25 ms 和 25 MiB；共用只有在驅動編特別大的 shader 時影片會等（約 120 ms），一般的在 33 ms 以內，先解好的 4 張撐得住。現在先分開：解影片的那個還沒有 merge 到這裡，而且 WebGL 預設關著，沒有人付這個代價。換過去只要改成把那一個交給 ANGLE（第 15 條）；時機是兩邊都在 `main` 上之後、WebGL 預設打開之前，那時用真的影片確認不會頓。不選一直分開：要換掉整個 GPU process 才能從 device 壞掉恢復，所以分開也保不住正在播的影片。量的在 `details.md` 的「和解影片的共用 device」。
+17. **Windows 上畫好的圖由 D3D11 配，D3D12 打開**（`viz_platform` 用第 15 條的 device 配 `SHARED_NTHANDLE` 的 texture，ANGLE 匯入同一個，Viz 的 device 用 handle 打開）；記號是共用的 `ID3D11Fence`，Viz 的 D3D12 queue 等它。Chromium、Firefox 的 WebGL 和用顯示卡解的 H.264 都由 D3D11 配，各家的驅動在這條路上都有人先走過，我們只有一張 AMD 可以試。不選 D3D12 配、D3D11 打開（和 Linux、macOS 一樣由 Viz 的 device 配）：在這張卡上對錯、速度、記憶體都量不出差別，但是沒有查到 WebGL 有誰這樣做。量的在 `details.md` 的「Windows 上的記憶體」。
+
+做的時候定的小事（第 5 段，照各平台原本的樣子）：圖是 RGBA8，和 Linux 一樣；新的圖由 `gl_angle` 匯入時清成透明，在 ANGLE 的 thread 上，這樣 D3D11 的 immediate context 從頭到尾只有那條 thread 用；`d3d11.dll` 要用時才載入，不連結，renderer 不會載入它；device 的 feature level 是 11_1，沒有的話 11_0；不用 WebGL 的顯示卡只有 VMware 和 Matrox 的，Chromium 清單裡其他的 Windows 項目都是沒有 Direct3D 12 的舊驅動，Viz 本來就用不了。
 
 ## 待決定
 

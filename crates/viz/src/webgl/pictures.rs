@@ -1,12 +1,16 @@
 //! The pictures that WebGL draws and Viz shows, with no copy: memory that ANGLE's device
 //! and Viz's both have, one at a time (Chromium's shared images of a `DrawingBuffer`,
-//! which are `OzoneImageBacking`s then, and on macOS `IOSurfaceImageBacking`s).
+//! which are `OzoneImageBacking`s then, on macOS `IOSurfaceImageBacking`s and on Windows
+//! `D3DImageBacking`s).
 
 #[cfg(target_os = "linux")]
 #[path = "pictures/linux.rs"]
 mod platform;
 #[cfg(target_os = "macos")]
 #[path = "pictures/macos.rs"]
+mod platform;
+#[cfg(windows)]
+#[path = "pictures/windows.rs"]
 mod platform;
 
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
@@ -211,6 +215,8 @@ mod tests {
     use viz_platform::linux::test_decoder::HeldQueue;
     #[cfg(target_os = "macos")]
     use viz_platform::macos::test_decoder::HeldQueue;
+    #[cfg(windows)]
+    use viz_platform::windows::test_decoder::HeldQueue;
 
     use super::super::tests::{TIMEOUT, with_angle};
     #[cfg(target_os = "linux")]
@@ -405,7 +411,7 @@ mod tests {
     }
 
     /// Each time once the GPU has drawn it.
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", windows))]
     #[test]
     fn viz_shows_what_webgl_drew() {
         let _gpu = drawing_tests::gpu();
@@ -518,9 +524,22 @@ mod tests {
         });
     }
 
+    /// The memory of `shared`, as one that is new to ANGLE.
+    #[cfg(target_os = "linux")]
+    fn as_new(gl: &mut Current<'_>, shared: &SharedTexture) -> u32 {
+        let memory = shared.memory();
+        let planes = planes_of(&memory);
+        gl.create_texture_in(&dmabuf_of(&memory, &planes)).unwrap()
+    }
+
+    #[cfg(windows)]
+    fn as_new(gl: &mut Current<'_>, shared: &SharedTexture) -> u32 {
+        gl.create_texture_in(shared.memory()).unwrap()
+    }
+
     /// Another program may have left its pixels there: nothing of them is shown, nor drawn
     /// with, if the page draws nothing.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     #[test]
     fn a_new_picture_is_transparent_whatever_its_memory_had() {
         let _gpu = drawing_tests::gpu();
@@ -536,12 +555,9 @@ mod tests {
                 picture
             });
             gl.finish();
-            // As one that is new, of the same memory.
-            let memory = after.shared.memory();
-            let planes = planes_of(&memory);
             let bound = gl.create_texture();
             gl.bind_texture(gl::GL_TEXTURE_2D, bound);
-            after.texture = gl.create_texture_in(&dmabuf_of(&memory, &planes)).unwrap();
+            after.texture = as_new(&mut gl, &after.shared);
             assert_eq!(gl.get_error(), gl::GL_NO_ERROR);
             // The page's own texture is the one that it still has.
             let (rgba, byte) = (gl::GL_RGBA, gl::GL_UNSIGNED_BYTE);

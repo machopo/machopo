@@ -17,6 +17,12 @@ path = "src/main.rs"
 name = "scenarios"
 harness = false
 
+# WebGL in the GPU process's sandbox on Windows; its own `main`, not libtest: the process's
+# first thread has to give up its token before anything else.
+[[test]]
+name = "webgl_sandbox_windows"
+harness = false
+
 # No doc examples: skip rustdoc's pass in `cargo test`.
 [lib]
 doctest = false
@@ -102,7 +108,7 @@ windows-registry = "0.6"
 [target.'cfg(target_os = "macos")'.dev-dependencies]
 libc.workspace = true
 
-[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dev-dependencies]
+[target.'cfg(any(target_os = "linux", target_os = "macos", windows))'.dev-dependencies]
 # What a page would draw by, for the test that draws in the GPU process's sandbox.
 gl_angle.workspace = true
 

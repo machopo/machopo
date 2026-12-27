@@ -115,7 +115,7 @@ pub fn nv12_texture(
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use std::sync::{Mutex, MutexGuard, PoisonError};
 
     use gfx::Size;
@@ -134,13 +134,13 @@ mod tests {
     /// them all.
     static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
 
-    fn one_at_a_time() -> MutexGuard<'static, ()> {
+    pub fn one_at_a_time() -> MutexGuard<'static, ()> {
         ONE_AT_A_TIME.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// A device on the adapter every machine has, WARP, and with its GPU if
     /// it has any.
-    fn devices(features: wgpu::Features) -> Vec<(wgpu::Device, wgpu::Queue)> {
+    pub fn devices(features: wgpu::Features) -> Vec<(wgpu::Device, wgpu::Queue)> {
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
             backends: wgpu::Backends::DX12,
             ..wgpu::InstanceDescriptor::new_without_display_handle()
@@ -168,7 +168,7 @@ mod tests {
 
     /// What Direct3D 12's debug layer says was done wrong on `device`:
     /// nothing if it isn't there to say.
-    fn complaints(device: &wgpu::Device) -> Vec<String> {
+    pub fn complaints(device: &wgpu::Device) -> Vec<String> {
         let device = d3d12_device(device).unwrap();
         let Ok(said) = device.cast::<ID3D12InfoQueue>() else {
             return Vec::new();

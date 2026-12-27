@@ -117,9 +117,10 @@ UI_DEPENDENCIES = {"base", "gfx", "compositor_paint", "text", "taffy"}
 # `unsafe` is read without the rest of machopo. `windows` is for the device that it
 # has the GPU decode on, `libc` for what it tells the platform's `malloc`.
 MEDIA_FFMPEG_DEPENDENCIES = {"base", "libc", "windows"}
-# `gl_angle` only draws, and nothing but ANGLE is behind its `unsafe`. The two are the
-# types of a texture and an event of Metal's, which others make and it hands to ANGLE.
-GL_ANGLE_DEPENDENCIES = {"objc2", "objc2-metal"}
+# `gl_angle` only draws, and nothing but ANGLE is behind its `unsafe`. These have the types
+# of a texture and an event of Metal's, or of Direct3D 11's, which others make and it hands
+# to ANGLE.
+GL_ANGLE_DEPENDENCIES = {"objc2", "objc2-metal", "windows"}
 # The crates whose [dependencies] are only these.
 ONLY_DEPENDENCIES = {
     "ui": UI_DEPENDENCIES,

@@ -100,14 +100,51 @@ fn numbers(of: &[u8]) -> Vec<u8> {
         .collect()
 }
 
+/// A picture, and a buffer of `OWN`'s numbers, each vertex a point of its own whose color
+/// is its number.
+fn points(display: &mut Display) -> Context {
+    let mut context = webgl2(display);
+    let mut gl = display.make_current(&mut context).unwrap();
+    picture(&mut gl, None);
+    let program = program_of(
+        &mut gl,
+        &format!(
+            "#version 300 es
+            layout(location = 0) in float number;
+            out float shown;
+            void main() {{
+                ivec2 at = ivec2(gl_VertexID % {SIDE}, gl_VertexID / {SIDE} % {SIDE});
+                gl_Position = vec4((vec2(at) + 0.5) / {SIDE}.0 * 2.0 - 1.0, 0.0, 1.0);
+                gl_PointSize = 1.0;
+                shown = number;
+            }}"
+        ),
+        "#version 300 es
+        precision highp float;
+        in float shown;
+        out vec4 color;
+        void main() { color = vec4(shown); }",
+    );
+    gl.use_program(program);
+    let buffer = gl.create_buffer();
+    gl.bind_buffer(gl::GL_ARRAY_BUFFER, buffer);
+    gl.buffer_data(gl::GL_ARRAY_BUFFER, &numbers(&OWN), gl::GL_STATIC_DRAW);
+    gl.enable_vertex_attrib_array(0);
+    context
+}
+
 /// Either nothing is drawn, or what the shader is given for the vertices
 /// beyond the end is zeros, ones, or from elsewhere in the same buffer:
 /// WebGL allows both, and which it is depends on the driver.
+///
+/// On Direct3D 11, which has 32 bits for how far a vertex is, ANGLE gives up the context
+/// that asks for one beyond that, and no other: on purpose, as for all that goes wrong in
+/// a WebGL's context and no page should bring about.
 #[test]
 fn a_draw_beyond_the_buffers_end_sees_nothing_of_anothers() {
     with_angle(|display| {
         // Another page's numbers, before and after.
-        let others: Vec<Context> = (0..2)
+        let mut others: Vec<Context> = (0..2)
             .map(|_| {
                 let mut context = webgl2(display);
                 let mut gl = display.make_current(&mut context).unwrap();
@@ -121,39 +158,20 @@ fn a_draw_beyond_the_buffers_end_sees_nothing_of_anothers() {
                 context
             })
             .collect();
-        let mut context = webgl2(display);
-        let mut gl = display.make_current(&mut context).unwrap();
-        picture(&mut gl, None);
-        // Each vertex is a point of its own, whose color is its number.
-        let program = program_of(
-            &mut gl,
-            &format!(
-                "#version 300 es
-                layout(location = 0) in float number;
-                out float shown;
-                void main() {{
-                    ivec2 at = ivec2(gl_VertexID % {SIDE}, gl_VertexID / {SIDE} % {SIDE});
-                    gl_Position = vec4((vec2(at) + 0.5) / {SIDE}.0 * 2.0 - 1.0, 0.0, 1.0);
-                    gl_PointSize = 1.0;
-                    shown = number;
-                }}"
-            ),
-            "#version 300 es
-            precision highp float;
-            in float shown;
-            out vec4 color;
-            void main() { color = vec4(shown); }",
-        );
-        gl.use_program(program);
-        let buffer = gl.create_buffer();
-        gl.bind_buffer(gl::GL_ARRAY_BUFFER, buffer);
-        gl.buffer_data(gl::GL_ARRAY_BUFFER, &numbers(&OWN), gl::GL_STATIC_DRAW);
-        gl.enable_vertex_attrib_array(0);
+        let mut context = points(display);
         for offset in [0, 8, 12, 4096] {
-            gl.vertex_attrib_pointer(0, 1, gl::GL_FLOAT, false, 0, offset);
             for first in [0, 1, 1024, 65536, i32::MAX - SIDE * SIDE] {
+                let mut gl = display.make_current(&mut context).unwrap();
+                gl.vertex_attrib_pointer(0, 1, gl::GL_FLOAT, false, 0, offset);
                 gl.clear(gl::GL_COLOR_BUFFER_BIT);
                 gl.draw_arrays(gl::GL_POINTS, first, SIDE * SIDE);
+                if gl.get_graphics_reset_status() != gl::GL_NO_ERROR {
+                    let from = first as u64 * 4 + offset as u64;
+                    let is_too_far = u32::try_from(from).is_err();
+                    assert!(cfg!(windows) && is_too_far, "vertex {first} at {offset}");
+                    context = points(display);
+                    continue;
+                }
                 let error = gl.get_error();
                 assert!([gl::GL_NO_ERROR, gl::GL_INVALID_OPERATION].contains(&error));
                 for (at, [shown, ..]) in read(&mut gl).into_iter().enumerate() {
@@ -165,6 +183,7 @@ fn a_draw_beyond_the_buffers_end_sees_nothing_of_anothers() {
             }
         }
         // And the ones that are there are what they are.
+        let mut gl = display.make_current(&mut context).unwrap();
         let mut shown = |kind, normalized, stride, offset, count| {
             gl.vertex_attrib_pointer(0, 1, kind, normalized, stride, offset);
             gl.clear(gl::GL_COLOR_BUFFER_BIT);
@@ -185,7 +204,13 @@ fn a_draw_beyond_the_buffers_end_sees_nothing_of_anothers() {
         let bytes = 0.2f32.to_ne_bytes();
         assert_eq!(shown(gl::GL_UNSIGNED_BYTE, true, 0, 0, 4), bytes);
         assert_eq!(shown(gl::GL_UNSIGNED_BYTE, false, 0, 0, 4), [255; 4]);
-        drop(others);
+        for context in &mut others {
+            let mut gl = display.make_current(context).unwrap();
+            picture(&mut gl, None);
+            gl.clear_color(1.0, 0.0, 0.0, 1.0);
+            gl.clear(gl::GL_COLOR_BUFFER_BIT);
+            assert!(read(&mut gl).iter().all(|pixel| *pixel == [255, 0, 0, 255]));
+        }
     });
 }
 

@@ -19,6 +19,8 @@ Viz 的平台視窗呈現與系統 VSync 邊界（對應 Chromium 的 `//ui/gfx`
   - `WindowsDCompPresenter`（`src/windows/dcomp.rs`）：畫的那一半，在 Viz 所在的 process（Browser 或 GPU process），只拿 `WindowSurfaces`，不碰樹；第一個 frame present 之後說一次（`first_frame`）。以 `SurfaceTargetUnsafe::SurfaceHandle` 在兩個 surface 上建 DX12 swapchain，內容配 `CompositeAlphaMode::Opaque` 與 `PresentMode::Mailbox`，1×1 底色僅於啟動、深淺色切換與 device lost 重建時重畫一次；present 直接到 DWM，不用 commit 樹。一個 surface 同時只能有一個 swapchain，device lost 時先放掉舊的（和還在舊 device 上的東西）再於 `CrGpuMain` 重建，中間視窗留著舊畫面。設 `WGPU_DX12_PRESENTATION_SYSTEM=hwnd` 可切回一般 HWND `SurfacePresenter` 供 RenderDoc 等工具除錯。
   - `nv12_texture`（`src/windows/nv12.rs`）：把影片解碼器寫的 NV12 texture（`ID3D12Resource`）包成 wgpu 的，同一塊記憶體、不複製，讓 Viz 取樣。要是同一個 device 的、單獨一張、能取樣的，不是就回 `Err`。D3D12 不排解碼的 queue 和 wgpu 的 queue 的先後，所以呼叫者要守：畫它的東西 submit 之前已經寫完，GPU 讀完之前不再寫。
   - `test_decoder`（`src/windows/test_decoder.rs`）：測試裡代替解碼器的 `TestDecoder`（用自己的 queue 把一張圖寫進 NV12 的 texture，寫完才回來：wgpu 不能寫 NV12）和擋住 wgpu 的 queue 的 `HeldQueue`。上層 crate 的測試也要用，而它們不能有 `unsafe`，所以一直編進去；產品的程式不呼叫。
+  - `open_d3d11_device`（`src/windows/d3d11.rs`）：在 wgpu 那張顯示卡上另外開一個 Direct3D 11 的 device，給 ANGLE 畫 WebGL。它要讀驅動的檔案，所以進 sandbox 之前、在能開檔案的那條 thread 上叫；ANGLE 編 shader 要的 `d3dcompiler_47.dll` 也在這時候載入。
+  - `SharedTextures`、`SharedTexture` 與 `AcquiredTexture`（`src/windows/shared_texture.rs`，Chromium 的 `D3DImageBacking`）：ANGLE 畫、Viz 取樣的 RGBA8 texture，不複製。在 ANGLE 的 device 上配，兩個 device 要在同一張顯示卡上，不是就回 `Err`。`make` 給的先是對方的，`memory()` 是給對方畫的 `ID3D11Texture2D`，**裡面可能有別的程式留下的，對方要先清**；換手和 macOS 的一樣，`to_signal()` 是一個 `ID3D11Fence` 和要設成的數字。
   - `gpu_listed`（`src/windows/adapters.rs`）：機器有的第一張 GPU 的名字（DXGI 列的，WARP 不算），不管 D3D12 在它上面建不建得出 device：wgpu 跳過建不出的、不說原因，GPU process 用它分辨「沒有 GPU」和「有 GPU 卻用不了」。
 - macOS 原生後端（`src/macos/`，僅於 `cfg(target_os = "macos")` 編譯）：
   - `MacOSCoreAnimationPresenter`、`create_ca_presenter` 與 `visual_top_left_gravity`（`src/macos/ca.rs`）：維持 layer-backed `NSView`（`wantsLayer = YES`，保住 `winit` 的 IME／`drawRect:` 與 `wgpu-hal` 沿 `superlayer` 檢查 `NSWindow.occlusionState`），於 backing `root_layer` 下掛載自有 `CAMetalLayer` 子類 `MachopoMetalLayer`（以 `Weak<CALayer>` KVO 即時同步 `bounds` 與真實螢幕 `contentsScale`、依 `contentsAreFlipped()` 設視覺左上角 `contentsGravity` 消除拉伸、以 `actions = NSNull` 字典與顯式 `CATransaction` 關掉隱式動畫、同步主題 `backgroundColor` 至 `MachopoMetalLayer`／`root_layer`／初始 `NSWindow`，並保持 `presentsWithTransaction = false` 與 `PresentMode::Fifo`）。另於 `src/macos/mod.rs` 提供 `set_window_background_color` 供深淺色切換時在 UI 主執行緒同步 `NSWindow.backgroundColor`。
@@ -47,7 +49,7 @@ Viz 的平台視窗呈現與系統 VSync 邊界（對應 Chromium 的 `//ui/gfx`
 
 解碼器的畫面（`src/windows/nv12.rs`、`src/linux/nv12.rs`）：不經過 texture 寫進記憶體，包成 texture、用 shader 讀出來，每個樣本都要一樣，寫上新的再讀也是（寫和讀的工具兩邊共用，`src/test_planes.rs`）。Linux 上每張收得下 dmabuf 的 GPU 都跑，沒有顯示卡時是 llvmpipe；它要 `/dev/udmabuf` 才行，沒有就跳過。
 
-和另一個驅動共用的 texture（`src/linux/shared_texture.rs`）：在每張收得下 dmabuf 的 GPU 上，配出來的和說的一樣、來回換手、放掉時什麼都不留；GPU 真的等對方：對方是一條只算不畫的 queue 上很慢的工作，這裡做完時它一定也做完了（GPU 沒有這種 queue 就跳過）。像素對不對在 `viz` 測，那裡有 ANGLE。macOS 的（`src/macos/shared_texture.rs`）：寫髒的記憶體做出來也是透明的；event 由測試自己設，還沒設之前 Viz 的 queue 上什麼都做不完。
+和另一個驅動共用的 texture（`src/linux/shared_texture.rs`）：在每張收得下 dmabuf 的 GPU 上，配出來的和說的一樣、來回換手、放掉時什麼都不留；GPU 真的等對方：對方是一條只算不畫的 queue 上很慢的工作，這裡做完時它一定也做完了（GPU 沒有這種 queue 就跳過）。像素對不對在 `viz` 測，那裡有 ANGLE。macOS 的（`src/macos/shared_texture.rs`）：寫髒的記憶體做出來也是透明的；event 由測試自己設，還沒設之前 Viz 的 queue 上什麼都做不完。Windows 的（`src/windows/shared_texture.rs`）在 WARP 和顯示卡上都跑：Direct3D 11 寫進去的就是 wgpu 取樣到的，每個像素；fence 由測試自己設，還沒設之前什麼都做不完；還在等的 fence 不會先放掉，等到了就放。
 
 ```sh
 cargo test -p viz_platform

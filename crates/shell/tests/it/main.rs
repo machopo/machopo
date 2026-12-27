@@ -1,6 +1,7 @@
 //! `shell`'s integration tests, one binary (each file was one): a change
-//! below `shell` links this once, not once per file. `scenarios` has its
-//! own `main`, so it is a binary of its own.
+//! below `shell` links this once, not once per file. `scenarios` and
+//! `webgl_sandbox_windows` have their own `main`, so they are binaries of
+//! their own.
 
 #![allow(
     clippy::arithmetic_side_effects,
@@ -92,8 +93,10 @@ mod wasm_documents;
 mod web_animations;
 mod web_fonts;
 mod webdriver;
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 mod webgl;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod webgl_drawing;
 mod websocket;
 mod wheel;
 mod window_apis;

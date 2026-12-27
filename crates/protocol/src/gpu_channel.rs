@@ -143,7 +143,8 @@ pub enum WebGlDrivers {
     /// None: there is no WebGL.
     #[default]
     Off,
-    /// A GPU's.
+    /// A GPU's. On Windows also WARP's, which draws on the CPU, where there is no GPU: it
+    /// is the system's own, and kept up with it.
     Gpu,
     /// Also one that draws on the CPU, as where there is no GPU: for tests, as it is
     /// slow, and a page's shaders are compiled to machine code by it.

@@ -127,7 +127,7 @@ ANGLE 的 repo 替每一版 Chromium 開一條 `chromium/<號碼>` 的分支（c
 | 麻煩的地方 | 圖的格式和排法要兩邊都收 | device 要由 ANGLE 開、擴充要兩邊都夠；ANGLE 和 wgpu 送指令給同一個 queue，每次都要鎖（`eglLockVulkanQueueANGLE`）；一邊把 device 弄壞，另一邊跟著壞 | 慢 |
 | 誰這樣做 | Firefox（`gfx/gl/SharedSurface*`：dmabuf 和 D3D11 都有 fence）、WebKit（macOS：IOSurface 和 `MTLSharedEvent`）、Chromium 兩邊的 API 不同時 | Chromium 兩邊的 API 一樣時：Windows 都是 D3D11（`QueryD3D11DeviceObjectFromANGLE`），Vulkan 打開時（`InitializeFromANGLE`） | 沒有人平常這樣做 |
 
-**B 在 Windows 上繞過去的兩種辦法**：(1) D3D11On12：微軟的轉接層，讓 D3D11 的程式跑在 D3D12 的 device 上；ANGLE 有這個選項（`EGL_ANGLE_platform_angle_d3d11on12`），Chromium 只當成手動的開關，不是預設。多一層轉換。(2) 兩邊都改用 Vulkan：ANGLE 和 wgpu 在 Windows 上都有，但是 Viz 的視窗呈現和硬體解碼都是照 D3D12 做的，要重做。
+**B 在 Windows 上繞過去的兩種辦法**：(1) D3D11On12：微軟的轉接層，讓 D3D11 的程式跑在 D3D12 的 device 上；ANGLE 有這個選項（`EGL_ANGLE_platform_angle_d3d11on12`），Chromium 只當成手動的開關，不是預設。多一層轉換，也沒有比較省：疊在一個已經開好的 D3D12 device 上，ANGLE 打得開，多約 34 MiB，自己一個 D3D11 device 是約 30 MiB（2026-12-27，RX 7900 XTX，只試了打開，沒有畫）。(2) 兩邊都改用 Vulkan：ANGLE 和 wgpu 在 Windows 上都有，但是 Viz 的視窗呈現和硬體解碼都是照 D3D12 做的，要重做。
 
 **誰配置那塊圖**：Firefox（`CreateDMABufSurface`、`CreateTexture2D`）和 Chromium（shared image 的 factory）都是瀏覽器自己配、ANGLE 匯入，不是 ANGLE 配。
 
@@ -188,6 +188,24 @@ ANGLE 的 repo 替每一版 Chromium 開一條 `chromium/<號碼>` 的分支（c
 - **新的圖由配它的人（`viz_platform`）清成透明**，不像 Linux 由 `gl_angle` 匯入時清：ANGLE 的 Metal 後端沒有 `GL_EXT_clear_texture`，用 framebuffer 清要先存、後還原網頁設的一堆狀態，漏一個就是清不乾淨或弄壞網頁的設定。清的那一次在自己新開的 queue 上做、等它做完：排在 Viz 的 queue 後面的話，Viz 忙的時候要一張新的圖就得等。
 - **IOSurface 給 ANGLE 的兩種接法**都對：做成 pbuffer 再 `eglBindTexImage`（WebKit），或由 Viz 做成 `MTLTexture` 再變成 EGLImage（`EGL_ANGLE_metal_texture_client_buffer`）。用後一種：和 Linux 的 `create_texture_in` 是同一條路，不用多管一個 EGL surface。它要求 texture 是 ANGLE 的 `MTLDevice` 做的；用 `registryID` 指定顯示卡（`EGL_ANGLE_platform_angle_device_id`），兩邊拿到的是同一個。
 - 沒有試：Intel 的 Mac 和有兩張顯示卡的；GPU 重置。
+
+### Windows 上的記憶體
+
+2026-12-27，Windows 11，RX 7900 XTX 和 WARP，`gl_angle` 用的那一份 ANGLE 和一個 D3D12 device 在同一個 process，release 的小程式（沒有放進 repo）。
+
+| | A. D3D11 配，D3D12 打開 | B. D3D12 配，D3D11 打開 |
+| --- | --- | --- |
+| 誰這樣做 | Chromium（`D3DImageBackingFactory`）、Firefox（`SharedSurface_ANGLEShareHandle`） | 沒有查到 WebGL 有誰 |
+| 畫滿一次（1080p／4K） | 0.02 ms／0.044 到 0.048 ms | 0.02 ms／0.047 到 0.049 ms |
+| 複製一次（1080p／4K） | 0.014 ms／0.043 到 0.049 ms | 0.014 ms／0.042 到 0.043 ms |
+| 兩張的大小（1080p／4K） | 17／64 MiB | 17／64 MiB |
+| 之後能不能直接交給系統當一層（`IDCompositionDevice4::CreateCompositionTexture`） | 系統收 | 系統收 |
+
+- **兩種都對**：RGBA 和 BGRA，61×37 和 1080p，每張換顏色，每個像素都比；進了 sandbox 之後配的也對。
+- **記號**：ANGLE 的 device 的 immediate context 給一個共用的 `ID3D11Fence`（先 `glFlush`，之後 `Flush`），Viz 的 D3D12 queue 用 `Wait` 等。交接的 CPU 時間：ANGLE 畫和給記號約 0.1 ms，Viz 等和送出 0.02 ms。Chromium 也是這樣給（`GLFenceWin`）。
+- **不等就是錯的**：1080p，8 張裡錯 2 張（讀到前一張或空的）。和 Linux、macOS 的那兩張卡不同，這裡忘了等看得出來。
+- **D3D11 的 texture 要用 `eglCreateImageKHR` 的 `EGL_D3D11_TEXTURE_ANGLE` 匯入**，它要是 ANGLE 的 device 配的。
+- 給系統當一層的只試到它收下，沒有顯示出來。沒有試：別家的驅動、有兩張顯示卡的。
 
 ## 現在的 context
 
@@ -260,6 +278,46 @@ ANGLE 的 repo 替每一版 Chromium 開一條 `chromium/<號碼>` 的分支（c
 - 比之前單獨量的（31 到 47 ms、約 14 MiB）記憶體少，因為驅動 Viz 已經載入過了。
 - **做好之後在 machopo 裡量**（`progress.md` 的 3e）：第一個畫面晚約 40 ms，GPU process 多 1 MiB。
 - 24 條 thread 是第一次編 shader 時才有的。可以用 ANGLE 的 `postWorkerTask` 改成交給我們的 thread，但是 GPU process 裡沒有別的工作要用一群 thread，換了只是自己再養一群，所以留著 ANGLE 的。
+
+### Windows 上由誰打開 device
+
+GPU process 啟動時的 token 才載得了驅動，它一次只在一條 thread 上（`sunaba` 的 `InitialToken`），現在是 `CrGpuMain`；WebGL 的 thread 從頭到尾打不開檔案，也載不了 DLL。
+
+2026-12-27，Windows 11，RX 7900 XTX，`gl_angle` 用的那一份 ANGLE，release 的小程式（沒有放進 repo），`sunaba` 0.1.4 和 GPU process 一樣的設定：`CrGpuMain` 開好 D3D12 和 D3D11、進 sandbox，之後另一條 thread 打開 ANGLE、編 shader、配共用的圖、畫，D3D12 讀回來比。
+
+| 做法 | 顯示卡 | WARP |
+| --- | --- | --- |
+| `CrGpuMain` 開好 D3D11 的 device，交給 ANGLE | 對（重複跑 20 次；1080p、RGBA 和 BGRA 也對） | 對 |
+| 同上，但是沒有先載入 `d3dcompiler_47.dll` | 第一個 shader 就連結失敗 | 沒有試 |
+| ANGLE 在 WebGL 的 thread 上自己開 | `eglInitialize` 失敗 | 沒有試 |
+| ANGLE 在 `CrGpuMain` 上自己開（39 到 44 ms），進 sandbox 之後交給 WebGL 的 thread | 對（3 次） | 對 |
+
+- **編譯器要先載入**：ANGLE 到第一次編 shader 才載入它（`HLSLCompiler::ensureInitialized`），那時已經在 sandbox 裡。用系統資料夾裡的那一份，是微軟簽章的；先載入約 1 ms。在 machopo 裡，Viz 的 wgpu 現在也用它編 shader，所以已經載入了；我們照樣自己載入，不靠 wgpu 用哪一個編譯器。
+- **時間**：D3D11 的 device 約 25 到 55 ms、30 MiB，是代價的全部；拿到它之後 ANGLE 打開只要 1 到 2 ms、不到 1 MiB。所以進 sandbox 之前只要等 device，不用等 ANGLE。
+- **device 壞掉之後，在 sandbox 裡開不了新的**：顯示卡上再開一個是 `DXGI_ERROR_UNSUPPORTED`（3 次都是；不在 sandbox 裡就開得了），WARP 可以。和 Linux 一樣，要換一個新的 GPU process。
+- **別家**：Chromium 由 ANGLE 開，自己再向 ANGLE 要（`QueryD3D11DeviceObjectFromANGLE`）。把開好的交給 ANGLE，Firefox 有這條路（`GLLibraryEGL::CreateDisplay(ID3D11Device*)`），它的 WebGL 用的是 ANGLE 自己開的。
+
+### 和解影片的共用 device
+
+用顯示卡解 H.264 時（Media Foundation 配 D3D11），每張解好的圖要在 device 的 immediate context 上複製一次。共用一個 device 時，那個 context 有一把鎖（`ID3D11Multithread`），WebGL 在用它時解碼器要等。
+
+2026-12-27，Windows 11，RX 7900 XTX，release 的小程式（沒有放進 repo）。沒有真的解影片，用「每 8 ms 複製一張 1080p 的圖、給一個 fence」代替；寫的是一次複製從送出到做完最久多久，每種 1 到 7 輪。shader 每次都是新的，驅動沒有存過。
+
+| 網頁在做什麼 | 各自的 device | 共用 |
+| --- | --- | --- |
+| 沒事 | 2 到 5 ms | 2 到 5 ms |
+| 一直畫很重的圖（一張約 30 ms） | 97 到 100 ms | 75 到 91 ms |
+| 一口氣畫 20 到 60 種新的 shader，先都連結好（場景第一次出現） | 2 到 5 ms | 9 到 33 ms |
+| 一個接一個編、畫：10 到 120 行的 shader | 2 到 5 ms | 3 到 25 ms |
+| 同上，220 行 | 2 到 4 ms | 48 到 88 ms |
+| 同上，400 行 | 2 ms | 118 到 120 ms |
+
+- **等的是驅動編 shader**：第一次畫的時候 context 的鎖一直被拿著【推論：等的時間和那一次畫的時間一樣長】。一口氣畫很多種時反而不久。
+- **畫得很重時兩種一樣慢**，因為顯示卡只有一顆。
+- **看不看得到**：播放器先解好 4 張存著（`media` 的 `MOST_READY`），60 fps 撐約 67 ms，30 fps 約 133 ms。
+- **分開多付的**：第二個 D3D11 device 約 25 ms、25 MiB（已經有一個時量的）。
+- 沒有試：別家的驅動；真的影片。
+- **別家**：Chromium 的畫面、WebGL 用 ANGLE 的同一個。Firefox 的 WebGL 用 ANGLE 自己開的，解影片的可以和畫視窗的共用（`DeviceManagerDx::CreateDecoderDevice`）。
 
 ## 哪些驅動不用
 

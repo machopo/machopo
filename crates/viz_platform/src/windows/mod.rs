@@ -7,8 +7,10 @@
 //! would break Windows renderer AppContainer startup before sandbox lowering).
 
 pub mod adapters;
+pub mod d3d11;
 pub mod dcomp;
 pub mod nv12;
+pub mod shared_texture;
 pub mod surface_host;
 pub mod test_decoder;
 pub mod vsync;
@@ -28,8 +30,10 @@ use windows::Win32::System::Threading::{
 use windows::core::{GUID, HRESULT, Interface as _, PCWSTR, s, w};
 
 pub use adapters::gpu_listed;
+pub use d3d11::open_d3d11_device;
 pub use dcomp::WindowsDCompPresenter;
 pub use nv12::{d3d12_device, is_device_removed, nv12_texture};
+pub use shared_texture::{AcquiredTexture, SharedTexture, SharedTextures};
 pub use surface_host::{SurfaceHost, WindowSurfaces, composition_surfaces_supported};
 pub use vsync::{WindowsVSyncBackend, WindowsVSyncSource, create_windows_vsync_source};
 
