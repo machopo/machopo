@@ -6743,7 +6743,7 @@ dependencies = [
 [[package]]
 name = "v8"
 version = "158.1.0"
-source = "git+https://github.com/wusyong/rusty_v8?rev=00fd78f2e3ca15529beaab35b9aaa93e793eb315#00fd78f2e3ca15529beaab35b9aaa93e793eb315"
+source = "git+https://github.com/wusyong/rusty_v8?rev=8aba0a74c61a62b56e4fa2d09b2c1fc891a45a9f#8aba0a74c61a62b56e4fa2d09b2c1fc891a45a9f"
 dependencies = [
  "bindgen",
  "bitflags 2.13.2",
