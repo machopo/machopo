@@ -47,6 +47,7 @@ mod oom;
 mod platform;
 mod platform_tasks;
 mod promise_resolvers;
+mod sandbox_allocator;
 mod script_state;
 pub mod trace;
 mod unified_heap;

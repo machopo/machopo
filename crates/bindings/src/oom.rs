@@ -33,6 +33,16 @@ pub(crate) unsafe extern "C" fn out_of_memory(location: *const c_char, details: 
     } else {
         b"the memory it could have"
     };
+    end_process(what, location, detail)
+}
+
+/// The end of a process whose V8 can't go on without memory that its sandbox
+/// has none left of (`sandbox_allocator`).
+pub(crate) extern "C" fn out_of_sandbox_memory() -> ! {
+    end_process(b"the memory it could have", b"in its sandbox", b"")
+}
+
+fn end_process(what: &[u8], location: &[u8], detail: &[u8]) -> ! {
     // Stderr is unbuffered: each piece is written as it is, nothing kept.
     let mut stderr = std::io::stderr().lock();
     let pieces: [&[u8]; 5] = [b"V8 ran out of memory: ", what, b" (", location, b")"];

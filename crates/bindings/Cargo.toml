@@ -33,6 +33,8 @@ serde_json.workspace = true
 getrandom.workspace = true
 # Ending the process at once when V8 runs out of memory (`oom`).
 ipc.workspace = true
+# The used blocks of V8's memory in its sandbox (`sandbox_allocator`).
+rustc-hash.workspace = true
 
 [dev-dependencies]
 

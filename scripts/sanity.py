@@ -414,6 +414,11 @@ STATICS_ALLOWED = {
     ("crates/dom/src/names.rs", "SERIAL"): "the thread's serial (thread-local)",
     ("crates/style/src/lib.rs", "USER_AGENT"):
         "the UA stylesheet's index, made once on a thread (thread-local: its names are numbered on that thread)",
+    ("crates/bindings/src/sandbox_allocator.rs", "ALLOCATOR"):
+        "what gives `ArrayBuffer`s their memory: V8's sandbox is a process's, and has one allocator (as Chrome's "
+        "partition for them); it holds free memory, zeroed before anyone gets it",
+    ("crates/bindings/src/sandbox_allocator.rs", "NEXT"):
+        "which part of that memory a new thread takes from first: only spreads the threads",
     ("crates/bindings/src/trace.rs", "SCRIPT_DEPTH"): "how deep in script a thread is (thread-local)",
     ("crates/bindings/src/trace.rs", "STOPPED_AGAIN"):
         "the thread's isolate asked to stop again until its next script (thread-local)",
