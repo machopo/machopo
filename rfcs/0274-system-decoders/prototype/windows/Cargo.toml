@@ -1,0 +1,22 @@
+# A prototype (not merged): see README.md.
+[package]
+name = "mfprobe"
+version = "0.0.0"
+edition = "2024"
+publish = false
+default-run = "mfprobe"
+
+[workspace]
+
+[dependencies]
+media_base = { path = "../../../../crates/media_base" }
+sunaba = "0.1"
+windows = { version = "0.62", features = [
+    "Win32_Foundation", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_LibraryLoader",
+    "Win32_System_ProcessStatus", "Win32_System_Threading", "Win32_System_WindowsProgramming", "Win32_System_Variant",
+    "Win32_Media_MediaFoundation", "Win32_Media_DirectShow", "Win32_Security",
+    "Win32_Graphics_Direct3D", "Win32_Graphics_Direct3D12", "Win32_Graphics_Dxgi", "Win32_Graphics_Dxgi_Common",
+] }
+
+[profile.release]
+debug = "line-tables-only"
