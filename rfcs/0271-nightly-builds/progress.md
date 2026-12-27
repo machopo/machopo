@@ -56,7 +56,7 @@
 - **像使用者一樣打開**：解開後用 `ShellExecute` 開（和按兩下一樣），只多一個 machopo 的視窗，沒有 console；browser、GPU process、renderer 都在，視窗拿到了圖示，關掉之後沒有留下 process。
 - **寫的時候改掉的**：`ubuntu-22.04` 的 Python 是 3.10，沒有 `tomllib`，兩個腳本改成不用它。連結器（`rust-lld`）不支援 `/PDBSTRIPPED`，所以 Windows 的函式名字沒辦法用小的 `.pdb` 附在下載檔裡，整份另外留。
 - **`cargo test --workspace`**：10,706 個過、2 個失敗，都不是這份改的程式。這是 Windows 換成只有 VP9 和 Opus 的 FFmpeg（RFC 0274）之後第一次跑整套。
-  - `media` 的 `player_video::a_file_may_have_pictures_that_are_broken`，每次都失敗，在 `0275` 上修好了（`352b9359`）：畫面整個是壞的 H.264，Linux 的解碼器說出錯，Windows 的 Media Foundation 不出聲、也不給畫面，player 就說可以播。測試期待的是 Linux 的。`docs/limitations.md` 的「影音」還寫著它失敗，接到那個修正後面時拿掉。
+  - `media` 的 `player_video::a_file_may_have_pictures_that_are_broken`，每次都失敗，RFC 0275 修好了（`e123aedb`）：畫面整個是壞的 H.264，Linux 的解碼器說出錯，Windows 的 Media Foundation 不出聲、也不給畫面，player 就說可以播。測試期待的是 Linux 的。
   - `shell` 的 `hot_paths::a_large_message_to_another_sites_frame`，100 次有 1 次，修好了：頁面的時間粗化到 100 µs，mark 可能記得比實際早約 0.2 ms，而它前面 0.04 到 0.38 ms 才剛收到一則訊息，偶爾被算進來。現在 mark 之前先安靜 5 ms，量到的距離都在 9.6 ms 以上。RFC 0273 那次修的是另一個原因。
 - **檢查**：`cargo clippy --workspace --all-targets`、`cargo fmt --check`、`sanity.py` 的八項都過。
 - **在 runner 上**（`dbfcc21f`，run 52126969371）：三個平台都打包、解開、試跑過，這次 macOS 馬上就排到機器。macOS 讀得懂 `icon.py` 寫的 `.icns`（`iconutil`）。下載檔的大小和時間在 `details.md` 的「大小」和「runner」；試跑時系統有的解碼器：macOS 和 Windows 的 runner 有 H.264 和 AAC，`ubuntu-22.04` 都沒有。
@@ -80,7 +80,7 @@
   - 再手動開始一次：認出是同一個 commit，不到一分鐘就成功結束，沒有重編。
   - 下載頁在本機讀 GitHub 真的 API（跨網域），日期、commit、大小和 SHA-256 都對。
   - 確認完把 Release 和 tag 刪掉，`latest.txt` 改回 `none yet`。
-- **接回 `main` 前**（Windows 11，2026-12-28）：`main` 沒有新的 commit，不用 rebase。`cargo test --workspace` 10,707 個過、1 個失敗，就是第 2 段寫的 `player_video::a_file_may_have_pictures_that_are_broken`，`main` 上本來就這樣，修正在 `0275`。`hot_paths` 的那個這次過了。clippy、fmt、`sanity.py` 的八項和 CI 跑的其他腳本都過。
+- **接回 `main` 前**（Windows 11，2026-12-28）：`main` 沒有新的 commit，不用 rebase。`cargo test --workspace` 10,707 個過、1 個失敗，就是第 2 段寫的 `player_video::a_file_may_have_pictures_that_are_broken`，`main` 上本來就這樣，修正跟著 RFC 0275 進來。`hot_paths` 的那個這次過了。clippy、fmt、`sanity.py` 的八項和 CI 跑的其他腳本都過。
 - **第一次真的發佈**，2026-12-28（從 `nightly-builds` 手動開始，run 52162137602，`275ea3d9`）：39 分鐘，macOS 這次馬上就排到。名字是 `2026-12-27`，因為用的是 UTC 的日期。照 `latest/download/` 的網址下載回來，7 個檔案的 `SHA256SUMS` 都對；Windows 的用 `dist.py smoke` 過，再用它開了 Wikipedia 和 machopo.org（HTTPS）。
 - **上線前更新 rustls**，2026-12-28：0.23.45 有 4 個公開的安全問題，會跟著下載檔出去，換成 0.23.47。沒有換到最新的：0.23.48 起改了交握預設的金鑰，和 Chrome 不一樣，也比較慢，要換得先決定送哪幾種。
 - **下載頁上線**，2026-12-28：在 https://machopo.org/download/ 看過，寬的和 375 的都對，日期、commit、大小、SHA-256 都讀得到，每個連結都通。上線前補了一句：拿舊版來試時要另外給一個資料夾。
