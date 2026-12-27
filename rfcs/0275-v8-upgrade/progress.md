@@ -92,6 +92,7 @@ machopo 連結本機編的 V8 16.0（`RUSTY_V8_ARCHIVE`）。`Cargo.toml` 和 `C
 
 - `browser` 的 `render_process_host::tests::a_sync_loads_body_comes_by_its_pipe_and_answers_its_wait_once` 不穩定：它要一個沒有人聽的埠，做法是開一個再關掉，同時跑的別的測試可能剛好拿到同一個。之後單獨跑 8 次都過。
 - WPT 的「A subclass instance will be received as its closest transferable superclass」4 個變體，預期是 `PRECONDITION_FAILED`，實際上過了；舊的 V8 也過，是預期過時。
+- WPT 另外 7 個預期過時的，`main` 上也一樣。擋混合內容（RFC 0249）之後變的 6 個：`beacon/headers` 的 4 個 `https` 頁面向 `http` 送 beacon，現在被擋，等不到結果；`fetch/cross-origin-resource-policy/scheme-restriction` 的 `http` 圖片不通過；`fetch/api/redirect/redirect-keepalive` 的「mixed content redirect」現在會過。剩下一個是 `fetch/api/basic/mediasource`，現在會過。
 - 沒有 `Content-Type` 的空回應，`Network.responseReceived` 的 `mimeType` 我們是空字串，Chrome 是 `text/plain`；Chrome 152 和舊的 machopo 也是這樣。
 
 ### 第 3 步（2026-12-27）
@@ -134,6 +135,8 @@ fork 的 CI 試編一次（`0a99206`，沒有開 sandbox），不發 release：
   - 那個測試原本給固定的 1200 MB，V8 的 thread 的 stack 也算在裡面，CPU 多的機器會不夠；改成照當時用掉的加。
 
 **整個 workspace**：10,655 項都過，0 失敗；clippy 乾淨。
+
+**WPT**：第 2 步的目錄加上 `fetch`、`FileAPI`、`xhr`、`encoding`、`compression`、`url`、`media-source`、`beacon`、`html/canvas`，5,024 個測試，沒有退步。和預期不同的 11 個在 `main`（V8 15.2）上也一樣，是預期過時（第 2 步的「碰到、和 V8 無關、還沒改的」）。
 
 **Speedometer**：和沒開 sandbox 的 16.0 比，20 個 suite 的幾何平均 −0.3%，分不出差別；記憶體的峰值 +2.9%。每個 suite 的數字在 RFC 0012 的 `progress.md`。
 
