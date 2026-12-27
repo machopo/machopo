@@ -584,6 +584,7 @@ Ladybird 接 Media Foundation 和 D3D12 時碰到的（`72ac7cfa1d`），做的�
 | 自己的記憶體 | 約 3 MB |
 | 帶進來的函式庫 | 約 105 個 |
 
+- **真的 `machopo` 開一個新分頁**（`Target.createTarget` 到第一句 script 的回答，三種交錯各 40 次，用 `LD_PRELOAD` 讓每個 process 都載入）：沒有載入 15.0 ms，Fedora 預設的 24.4 ms，完整的 25.7 ms；renderer 自己的記憶體從 24.5 變成 27.4、27.9 MB。所以每個 renderer 多約 10 ms、3 MB，比原型單獨量的少。
 - 改用 `RTLD_LAZY` 一樣慢：Fedora 的函式庫都編成一載入就要對好符號（約兩萬個）。
 - 載入一次之後再 `fork` 出來的，1.1 ms、52 kB。Chromium 在 Linux 上的 renderer 就是這樣起來的（zygote），我們沒有。
 - 比較：啟動一個 renderer 原本約 12 ms（`../0124-cross-site-process-swap/details.md` 的「量的：啟動一個 renderer process 要多久」）。
