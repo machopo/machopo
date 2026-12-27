@@ -112,16 +112,16 @@ to = ''''''
 [[mutant]]
 name = "the shown dialog has another name"
 file = "crates/protocol/src/automation.rs"
-from = '''"Machopo.getJavaScriptDialog" => none('''
-to = '''"Machopo.getDialog" => none('''
+from = '''"Machopo.getDialog" => none('''
+to = '''"Machopo.getShownDialog" => none('''
 test = ["cargo", "test", "-q", "-p", "protocol", "--test", "it", "--", "automation::"]
 
 [[mutant]]
 name = "no dialog is told"
 file = "crates/shell/src/automation_session.rs"
-from = '''    let dialog = view.javascript_dialog()?;
+from = '''    let dialog = view.dialog()?;
 '''
-to = '''    let dialog = view.javascript_dialog().filter(|_| false)?;
+to = '''    let dialog = view.dialog().filter(|_| false)?;
 '''
 test = ["cargo", "test", "-q", "-p", "shell", "--test", "it", "--", "javascript_dialogs::the_dialog_shown"]
 
@@ -142,15 +142,15 @@ test = ["cargo", "test", "-q", "-p", "shell", "--test", "it", "--", "javascript_
 [[mutant]]
 name = "OK is where Cancel is"
 file = "crates/shell/src/automation_session.rs"
-from = '''        ok: button(javascript_dialog::OK)?,'''
-to = '''        ok: button(javascript_dialog::CANCEL).or(button(javascript_dialog::OK))?,'''
+from = '''        ok: button(dialog::OK)?,'''
+to = '''        ok: button(dialog::CANCEL).or(button(dialog::OK))?,'''
 test = ["cargo", "test", "-q", "-p", "shell", "--test", "it", "--", "javascript_dialogs::the_dialog_shown"]
 
 [[mutant]]
 name = "Cancel is where OK is"
 file = "crates/shell/src/automation_session.rs"
-from = '''        cancel: button(javascript_dialog::CANCEL),'''
-to = '''        cancel: button(javascript_dialog::OK),'''
+from = '''        cancel: button(dialog::CANCEL),'''
+to = '''        cancel: button(dialog::OK),'''
 test = ["cargo", "test", "-q", "-p", "shell", "--test", "it", "--", "javascript_dialogs::the_dialog_shown"]
 
 [[mutant]]

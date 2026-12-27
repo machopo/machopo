@@ -5,9 +5,10 @@
 use protocol::automation::{
     AttachToTarget, Bounds, Command, CreateTarget, ElementParams, Error, Event, EventKind,
     ExecuteScript, GetTargetInfo, HandleJavaScriptDialog, INVALID_PARAMS, INVALID_REQUEST,
-    METHOD_NOT_FOUND, Message, Method, Navigate, NavigateToHistoryEntry, Reload, Response,
-    SetBlockPopups, SetDiscoverTargets, SetJavaScriptDialogs, SetLifecycleEventsEnabled,
-    SetWindowBounds, SwitchToFrame, TargetInfo, TargetParams, WindowState,
+    METHOD_NOT_FOUND, Message, Method, Navigate, NavigateToHistoryEntry, RegisterApplication,
+    Reload, Response, SetBlockPopups, SetDiscoverTargets, SetJavaScriptDialogs,
+    SetLifecycleEventsEnabled, SetWindowBounds, SwitchToFrame, TargetInfo, TargetParams,
+    WindowState,
 };
 use serde_json::{Value, json};
 
@@ -93,7 +94,12 @@ fn every_method() -> Vec<Method> {
         Method::MachopoSetBlockPopups(SetBlockPopups { enabled: false }),
         Method::MachopoSetJavaScriptDialogs(SetJavaScriptDialogs { enabled: true }),
         Method::MachopoSetJavaScriptDialogs(SetJavaScriptDialogs { enabled: false }),
-        Method::MachopoGetJavaScriptDialog,
+        Method::MachopoGetDialog,
+        Method::MachopoRegisterApplication(RegisterApplication {
+            scheme: "slack".into(),
+            name: "Slack".into(),
+        }),
+        Method::MachopoGetLaunchedUrl,
         Method::MachopoGetRendererBudgets,
     ]
 }

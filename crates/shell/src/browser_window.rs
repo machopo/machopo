@@ -9,8 +9,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use browser::{
-    ContentsEvent, ContentsEventCallback, GpuHost, GpuHostOutcome, GpuLauncher,
-    NetworkContextParams, RenderProcessHosts, RendererFlags, StoragePartition, WebContents,
+    ContentsEvent, ContentsEventCallback, ExternalProtocolHandler, GpuHost, GpuHostOutcome,
+    GpuLauncher, NetworkContextParams, RenderProcessHosts, RendererFlags, StoragePartition,
+    WebContents,
 };
 use gfx::{Color, Size};
 use protocol::TabId;
@@ -18,6 +19,7 @@ use protocol::renderer::RendererHostMsg;
 use protocol::viz::{CaContextId, CopyOutputResult, GpuInfo, VizInit, VizMsg, VizSender};
 
 use crate::browser_view::{BROWSER_FRAME_SINK, BrowserView, TabFactory, UiFrameSinkEvent};
+use crate::external_protocols::SystemApplications;
 use crate::omnibox::Clipboard;
 
 /// How the window's tabs run.
@@ -163,6 +165,7 @@ impl BrowserWindow {
             },
             viz: gpu_host.viz().clone(),
             partition: partition.clone(),
+            external_protocol_handler: ExternalProtocolHandler::new(Box::new(SystemApplications)),
             on_message,
         };
         let mut hosts = RenderProcessHosts::new();
@@ -180,6 +183,7 @@ impl BrowserWindow {
         if options.automation {
             // A driver does nothing by mistake.
             view.set_paste_menu_interval(Duration::ZERO);
+            view.set_dialog_protection_interval(Duration::ZERO);
         }
         view.resize(size, scale);
         Ok(Self {
@@ -506,18 +510,21 @@ struct WindowTabs {
     /// The window's profile's storage, which holds the profile (its
     /// folder the window's while it is up).
     partition: StoragePartition,
+    /// Has the system's programs open the URLs of theirs, for every tab.
+    external_protocol_handler: ExternalProtocolHandler,
     /// Shared by every tab's renderer.
     on_message: Arc<Mutex<ContentsEventCallback>>,
 }
 
 impl WindowTabs {
-    /// A tab that a person looks at asks them; nobody answers in one that a
-    /// program drives.
+    /// A tab that a person looks at asks them, and may start other programs;
+    /// nobody answers in one that a program drives, and it starts none.
     fn set_up(&self, contents: &mut WebContents) {
         if !self.flags.automation {
             contents.enable_interactive_ask_timeout();
             contents.set_storage_access_prompt_enabled(true);
             contents.set_javascript_dialogs_enabled(true);
+            contents.set_external_protocol_handler(self.external_protocol_handler.clone());
         }
     }
 }
@@ -616,6 +623,7 @@ mod tests {
                 },
             )
             .unwrap(),
+            external_protocol_handler: ExternalProtocolHandler::default(),
             on_message: Arc::new(Mutex::new(Box::new(|_, _| {}))),
         };
         (tabs, viz_rx)
@@ -642,9 +650,9 @@ mod tests {
         );
     }
 
-    /// The dialogs pages open are shown to a person, in a tab opened by
-    /// them and in one that a page opened; a program's tabs have nobody to
-    /// answer them.
+    /// The dialogs pages open are shown to a person, and other programs
+    /// started for them, in a tab opened by them and in one that a page
+    /// opened; a program's tabs have nobody to answer, and start none.
     #[test]
     fn a_persons_tabs_show_dialogs() {
         for automation in [false, true] {
@@ -652,6 +660,9 @@ mod tests {
             let mut hosts = RenderProcessHosts::new();
             let mut opener = tabs.create(&mut hosts, TabId(0)).unwrap();
             assert_eq!(opener.javascript_dialogs_enabled(), !automation);
+            let systems = tabs.external_protocol_handler.clone();
+            let has_it = |tab: &WebContents| *tab.external_protocol_handler() == systems;
+            assert_eq!(has_it(&opener), !automation);
             opener.set_opens_windows(true);
             let asked = RendererHostMsg::CreateNewWindow {
                 request_id: 1,
@@ -671,6 +682,7 @@ mod tests {
                 .create_window(&mut hosts, TabId(1), &opener, &params)
                 .unwrap();
             assert_eq!(opened.javascript_dialogs_enabled(), !automation);
+            assert_eq!(has_it(&opened), !automation);
             tabs.destroy(&mut hosts, opened);
             tabs.destroy(&mut hosts, opener);
         }

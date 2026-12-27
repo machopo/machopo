@@ -19,9 +19,9 @@ use std::time::{Duration, Instant};
 
 use base::SequenceNumber;
 use browser::{
-    BadMessageReason, ClipboardReadAnswer, ContentsEvent, InitiatedElsewhere, NewWindowParams,
-    OpenUrlParams, Peers, PermissionChange, RenderProcessHosts, RendererId, Route,
-    StorageAccessDecision, WebContents,
+    BadMessageReason, ClipboardReadAnswer, ContentsEvent, ExternalProtocolHandler,
+    InitiatedElsewhere, NewWindowParams, OpenUrlParams, Peers, PermissionChange,
+    RenderProcessHosts, RendererId, Route, StorageAccessDecision, WebContents,
 };
 use compositor::mojo_embedder::ChannelLayerTreeFrameSink;
 use compositor::{
@@ -45,9 +45,13 @@ use winit::keyboard::{Key, ModifiersState, NamedKey, PhysicalKey};
 
 use crate::browser_view_layout::tab_strip_height;
 use crate::chrome::{Chrome, CustomLayout, UiLayout, UiMessage, UiState};
+use crate::dialog::{DialogId, DialogState};
+use crate::external_protocol_dialog;
 use crate::fullscreen_bubble;
-use crate::javascript_dialog::JavaScriptDialogState;
+use crate::input_event_activation_protector::InputEventActivationProtector;
+use crate::javascript_dialog;
 use crate::keyboard::{self, KeyInput};
+use crate::mouse::double_click_interval;
 use crate::omnibox::Clipboard;
 use crate::omnibox::Omnibox;
 use crate::paste_menu::{PasteMenu, PasteMenuKey};
@@ -414,6 +418,11 @@ pub struct BrowserView {
     /// Whether the tabs show the dialogs their pages open, where that isn't
     /// what the tab was made with (`Machopo.setJavaScriptDialogs`).
     javascript_dialogs_override: Option<bool>,
+    /// What opens other programs' URLs for the tabs, where that isn't what
+    /// each was made with (`Machopo.registerApplication`).
+    external_protocol_handler_override: Option<ExternalProtocolHandler>,
+    /// Keeps a click that was the page's from starting another program.
+    dialog_protector: InputEventActivationProtector,
     /// One-shot hint from `AutomationSession` when direct page key injection
     /// (`Input.dispatchKeyEvent` or WebDriver `ElementSendKeys`) bypassed
     /// `BrowserView::key`: wrap the next `TakeFocus` back into this tab
@@ -567,6 +576,8 @@ impl BrowserView {
             storage_access_bubble: None,
             storage_access_prompts_override: None,
             javascript_dialogs_override: None,
+            external_protocol_handler_override: None,
+            dialog_protector: InputEventActivationProtector::new(double_click_interval()),
             wrap_next_take_focus: None,
             browser_fullscreen: false,
             saved_normal_bounds: None,
@@ -906,19 +917,36 @@ impl BrowserView {
         }
     }
 
+    /// What opens other programs' URLs for the tabs of this window, those
+    /// open and those opened later.
+    pub fn set_external_protocol_handler_override(&mut self, handler: ExternalProtocolHandler) {
+        for contents in self.tabs.iter_mut() {
+            contents.set_external_protocol_handler(handler.clone());
+        }
+        self.external_protocol_handler_override = Some(handler);
+    }
+
+    /// How soon after a dialog that has another program start is shown a
+    /// click or a key may answer it: as long as the user may take for a
+    /// double click, unless a program drives the window, which knows what it
+    /// clicks.
+    pub fn set_dialog_protection_interval(&mut self, interval: Duration) {
+        self.dialog_protector.set_interval(interval);
+    }
+
     /// The active tab's dialog, as it is shown.
-    pub fn javascript_dialog(&self) -> Option<&JavaScriptDialogState> {
-        self.chrome.state().javascript_dialog.as_ref()
+    pub fn dialog(&self) -> Option<&DialogState> {
+        self.chrome.state().dialog.as_ref()
     }
 
     /// Its card, CSS px of the window.
-    pub fn javascript_dialog_rect(&self) -> Option<RectF> {
-        self.chrome.javascript_dialog_card_rect()
+    pub fn dialog_rect(&self) -> Option<RectF> {
+        self.chrome.dialog_card_rect()
     }
 
-    /// Its button `name`d so ([`crate::javascript_dialog::OK`], or
-    /// [`CANCEL`](crate::javascript_dialog::CANCEL)), CSS px of the window.
-    pub fn javascript_dialog_button_rect(&self, name: &str) -> Option<RectF> {
+    /// Its button `name`d so ([`crate::dialog::OK`], or
+    /// [`CANCEL`](crate::dialog::CANCEL)), CSS px of the window.
+    pub fn dialog_button_rect(&self, name: &str) -> Option<RectF> {
         let button = self.chrome.dialog_button(name)?;
         self.chrome.tree.absolute_bounds(button)
     }
@@ -1300,6 +1328,9 @@ impl BrowserView {
         }
         if let Some(enabled) = self.javascript_dialogs_override {
             contents.set_javascript_dialogs_enabled(enabled);
+        }
+        if let Some(handler) = &self.external_protocol_handler_override {
+            contents.set_external_protocol_handler(handler.clone());
         }
     }
 
@@ -1804,6 +1835,7 @@ impl BrowserView {
         // The active tab's alone are shown: its script would wait for an
         // answer nobody is asked for.
         web_contents.set_javascript_dialogs_enabled(false);
+        web_contents.set_external_protocol_handler(ExternalProtocolHandler::default());
         web_contents.set_mac(self.mac);
         web_contents.set_hit_test_regions(Arc::clone(&self.hit_test_regions));
         self.others.push(web_contents);
@@ -2146,7 +2178,7 @@ impl BrowserView {
         }
         // The page's dialog is over the page, under both.
         if self
-            .javascript_dialog_rect()
+            .dialog_rect()
             .is_some_and(|dialog| dialog.contains(point))
         {
             return Some((Target::Chrome, self.in_target(Target::Chrome, point)?));
@@ -2232,6 +2264,8 @@ impl BrowserView {
         if !focused {
             self.close_popup(PopupMenuResult::Canceled { by_press: false });
             self.close_popup_bubble();
+        } else {
+            self.dialog_protector.window_activated(Instant::now());
         }
         self.update();
     }
@@ -2552,6 +2586,29 @@ impl BrowserView {
         }
     }
 
+    /// The user pressed OK (`accepts`) or Cancel on the active tab's dialog
+    /// `id`.
+    fn answer_dialog(&mut self, id: DialogId, accepts: bool) {
+        let contents = self.tabs.active_mut();
+        match id {
+            DialogId::JavaScript(id) => {
+                let reply = if accepts {
+                    let typed = self.chrome.dialog_text().unwrap_or_default();
+                    let user_input = protocol::bounded_dialog_text(typed);
+                    JavaScriptDialogReply::Accepted { user_input }
+                } else {
+                    JavaScriptDialogReply::Canceled
+                };
+                contents.respond_javascript_dialog(id, reply);
+            }
+            DialogId::ExternalProtocol(id) => {
+                if !self.dialog_protector.is_possibly_unintended(Instant::now()) {
+                    contents.respond_external_protocol_dialog(&self.hosts, id, accepts);
+                }
+            }
+        }
+    }
+
     /// Does what the UI's views asked, in order.
     fn handle_ui_messages(&mut self) {
         for message in self.chrome.tree.take_messages() {
@@ -2593,16 +2650,8 @@ impl BrowserView {
                         self.navigate(&url);
                     }
                 }
-                UiMessage::AcceptJavaScriptDialog(id) => {
-                    let typed = self.chrome.javascript_dialog_text().unwrap_or_default();
-                    let user_input = protocol::bounded_dialog_text(typed);
-                    let reply = JavaScriptDialogReply::Accepted { user_input };
-                    self.tabs.active_mut().respond_javascript_dialog(id, reply);
-                }
-                UiMessage::CancelJavaScriptDialog(id) => {
-                    let reply = JavaScriptDialogReply::Canceled;
-                    self.tabs.active_mut().respond_javascript_dialog(id, reply);
-                }
+                UiMessage::AcceptDialog(id) => self.answer_dialog(id, true),
+                UiMessage::CancelDialog(id) => self.answer_dialog(id, false),
                 UiMessage::TogglePopupBubble => self.toggle_popup_bubble(),
                 UiMessage::ClosePopupBubble => self.close_popup_bubble(),
                 UiMessage::SetPopupAllowed(allow) => {
@@ -3291,7 +3340,11 @@ impl BrowserView {
                 let Some(tab) = tab else {
                     return Vec::new();
                 };
-                let is_dialog_changed = matches!(event, ContentsEvent::JavaScriptDialogChanged);
+                let is_dialog_changed = matches!(
+                    event,
+                    ContentsEvent::JavaScriptDialogChanged
+                        | ContentsEvent::ExternalProtocolDialogChanged
+                );
                 let is_frame_token_changed = matches!(event, ContentsEvent::FrameTokenChanged(..));
                 let was_resize_pending = self
                     .contents(tab)
@@ -3602,9 +3655,14 @@ impl BrowserView {
                         card_max_height,
                     })
                 });
-        let javascript_dialog = active
+        // The page's own first: its script waits in it.
+        let of_page = active
             .javascript_dialog()
-            .map(|dialog| JavaScriptDialogState::new(active.tab(), dialog));
+            .map(|dialog| javascript_dialog::dialog_state(active.tab(), dialog));
+        let dialog = of_page.or_else(|| {
+            let dialog = active.external_protocol_dialog()?;
+            Some(external_protocol_dialog::dialog_state(active.tab(), dialog))
+        });
         UiState {
             titles: self.tabs.iter().map(tab_title).collect(),
             active: self.tabs.active_index(),
@@ -3625,7 +3683,7 @@ impl BrowserView {
             popup_bubble,
             storage_access_indicator,
             storage_access_bubble,
-            javascript_dialog,
+            dialog,
             fullscreen: self.tab_fullscreen.is_some(),
             fullscreen_bubble: self.is_fullscreen_bubble_visible(),
             layout: self.ui_layout,
@@ -3641,7 +3699,12 @@ impl BrowserView {
     fn sync_ui(&mut self) {
         let state = self.ui_state();
         self.sidebar_floating = state.sidebar_floating;
+        let dialog = self.chrome.open_dialog();
         self.chrome.update(state);
+        let shown = self.chrome.open_dialog();
+        if shown.is_some() && shown != dialog {
+            self.dialog_protector.shown(Instant::now());
+        }
     }
 
     /// Whether the collapsed sidebar floats over the page now (Zen's
@@ -3835,7 +3898,7 @@ impl BrowserView {
             ));
         }
         if self.chrome.has_focus() {
-            return self.chrome.javascript_dialog_ime_area();
+            return self.chrome.dialog_ime_area();
         }
         let state = self
             .contents(self.focused)
@@ -3927,7 +3990,7 @@ impl BrowserView {
             let mut dialog_layers: Vec<Layer> = Vec::new();
             let mut floating_layers: Vec<Layer> = Vec::new();
             let mut bubble_layers: Vec<Layer> = Vec::new();
-            let dialog = self.chrome.javascript_dialog_view();
+            let dialog = self.chrome.dialog_view();
             let floating = self.chrome.floating_panel();
             let bubble = self.chrome.popup_bubble_view();
             let sa_bubble = self.chrome.storage_access_bubble_view();

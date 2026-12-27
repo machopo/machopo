@@ -61,17 +61,17 @@ use base::SequenceNumber;
 use base::numerics::{clamp_round, f32_from_f64};
 use base64::Engine;
 use browser::{
-    ContentsEvent, JavaScriptDialogEvent, PermissionChange, PermissionName, PermissionState,
-    WebContents,
+    ContentsEvent, ExternalProtocolHandler, JavaScriptDialogEvent, PermissionChange,
+    PermissionName, PermissionState, WebContents,
 };
 use crossbeam_channel::Sender;
 use gfx::{PointF, RectF};
 use ipc::TimeTicks;
 use protocol::automation::{
-    self, CaptureResult, Command, DispatchKeyEvent, DispatchMouseEvent, Error, Event, EventKind,
-    INVALID_PARAMS, JavaScriptDialogResult, METHOD_NOT_FOUND, Message, Method, NavigateResult,
-    NavigationEntry, NavigationHistory, QueriedElement, QueryResult, Rect, Response, SERVER_ERROR,
-    SESSION_NOT_FOUND, ShownJavaScriptDialog, TargetInfo, WindowInput, WindowState,
+    self, CaptureResult, Command, DialogResult, DispatchKeyEvent, DispatchMouseEvent, Error, Event,
+    EventKind, INVALID_PARAMS, METHOD_NOT_FOUND, Message, Method, NavigateResult, NavigationEntry,
+    NavigationHistory, QueriedElement, QueryResult, Rect, Response, SERVER_ERROR,
+    SESSION_NOT_FOUND, ShownDialog, TargetInfo, WindowInput, WindowState,
 };
 use protocol::control_channel::SendError;
 use protocol::devtools_network::{request_json, response_json, wall_time};
@@ -89,7 +89,8 @@ use winit::keyboard::{Key, ModifiersState};
 use crate::browser_view::BrowserView;
 use crate::browser_window::BrowserWindow;
 use crate::devtools_pipe_handler::Read;
-use crate::javascript_dialog;
+use crate::dialog;
+use crate::external_protocols::PretendApplications;
 
 /// machopo's one window (`Browser.getWindowForTarget`).
 const WINDOW_ID: u64 = 1;
@@ -549,6 +550,9 @@ pub struct AutomationSession {
     unresponsive: HashMap<TabId, browser::Overdue>,
     /// Each tab's latest navigation that has loaded (`DidFinishLoad`).
     loaded: HashMap<TabId, u64>,
+    /// The programs that only pretend to open URLs, once there is one
+    /// (`Machopo.registerApplication`).
+    applications: Option<PretendApplications>,
     /// `Machopo.waitForLoad`s, by tab and the navigation they wait for.
     loads: Vec<(TabId, u64, Reply)>,
     /// `Page.navigate`s, by tab and their navigation, answered as it is
@@ -877,15 +881,15 @@ fn rect(rect: RectF) -> Rect {
 }
 
 /// The active tab's dialog, as the user sees it.
-fn shown_dialog(view: &BrowserView) -> Option<ShownJavaScriptDialog> {
-    let dialog = view.javascript_dialog()?;
-    let button = |name| view.javascript_dialog_button_rect(name).map(rect);
-    Some(ShownJavaScriptDialog {
+fn shown_dialog(view: &BrowserView) -> Option<ShownDialog> {
+    let dialog = view.dialog()?;
+    let button = |name| view.dialog_button_rect(name).map(rect);
+    Some(ShownDialog {
         title: dialog.title.clone(),
         message: dialog.message.clone(),
         // Not laid out yet: it doesn't show yet.
-        ok: button(javascript_dialog::OK)?,
-        cancel: button(javascript_dialog::CANCEL),
+        ok: button(dialog::OK)?,
+        cancel: button(dialog::CANCEL),
     })
 }
 
@@ -966,6 +970,7 @@ impl AutomationSession {
             crashed: Vec::new(),
             unresponsive: HashMap::new(),
             loaded: HashMap::new(),
+            applications: None,
             loads: Vec::new(),
             navigates: Vec::new(),
             responded: std::collections::HashSet::new(),
@@ -2217,7 +2222,9 @@ impl AutomationSession {
             | ContentsEvent::FullscreenChanged(_)
             | ContentsEvent::StorageAccessPrompt { .. }
             | ContentsEvent::StorageAccessPromptDismissed
-            | ContentsEvent::JavaScriptDialogChanged => {}
+            | ContentsEvent::JavaScriptDialogChanged
+            | ContentsEvent::ExternalProtocolLookedUp { .. }
+            | ContentsEvent::ExternalProtocolDialogChanged => {}
             // Nothing says what the page shows: what waited for it fails,
             // as one whose renderer went.
             ContentsEvent::VisualStateFailed { request_id } => {
@@ -3800,9 +3807,9 @@ impl AutomationSession {
             Method::MachopoGetCursor => Dispatched::Now(Ok(
                 json!({ "cursor": crate::browser_view::cursor_name(browser.view().cursor()) }),
             )),
-            Method::MachopoGetJavaScriptDialog => {
+            Method::MachopoGetDialog => {
                 let dialog = shown_dialog(browser.view());
-                Dispatched::Now(Ok(json!(JavaScriptDialogResult { dialog })))
+                Dispatched::Now(Ok(json!(DialogResult { dialog })))
             }
             Method::MachopoWaitForInputHandled => {
                 if input_done(contents, true) {
@@ -3873,6 +3880,22 @@ impl AutomationSession {
                     .view_mut()
                     .set_javascript_dialogs_override(Some(params.enabled));
                 Dispatched::Now(Ok(json!({})))
+            }
+            Method::MachopoRegisterApplication(params) => {
+                let applications = self.applications.get_or_insert_with(|| {
+                    let applications = PretendApplications::default();
+                    let handler = ExternalProtocolHandler::new(Box::new(applications.clone()));
+                    let view = browser.view_mut();
+                    view.set_external_protocol_handler_override(handler);
+                    applications
+                });
+                applications.register(params.scheme.clone(), params.name.clone());
+                Dispatched::Now(Ok(json!({})))
+            }
+            Method::MachopoGetLaunchedUrl => {
+                let applications = self.applications.as_ref();
+                let url = applications.and_then(PretendApplications::last_opened);
+                Dispatched::Now(Ok(json!({ "url": url })))
             }
             Method::MachopoSetPermission(params) => {
                 let target_tab = match &command.session_id {

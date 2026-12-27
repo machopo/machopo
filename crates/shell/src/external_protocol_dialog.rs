@@ -1,0 +1,95 @@
+//! What the card says that asks the user before another program opens a
+//! page's URL ([`crate::dialog`]; Chromium's `ExternalProtocolDialog`).
+
+use browser::ExternalProtocolDialog;
+use protocol::TabId;
+
+use crate::dialog::{DialogButton, DialogId, DialogState};
+
+/// As much of a program's name as is shown, in characters (Chromium's
+/// `kMaxCommandCharsToDisplay`).
+const MAX_NAME_LENGTH: usize = 32;
+
+/// `dialog`, which `tab` shows. What a page can have asked for a click or a
+/// key on is as good as Cancel: that is the default.
+pub fn dialog_state(tab: TabId, dialog: &ExternalProtocolDialog) -> DialogState {
+    let application = elide(&dialog.application);
+    // With its scheme, as the site may be one that anybody can write to on
+    // the way (`http:`).
+    let site = dialog.origin.as_ref().map(url::Origin::ascii_serialization);
+    let site = site.as_deref().unwrap_or("A website");
+    DialogState {
+        tab,
+        id: DialogId::ExternalProtocol(dialog.id),
+        title: format!("Open {application}?"),
+        message: format!("{site} wants to open this application."),
+        field: None,
+        ok: format!("Open {application}"),
+        cancel: Some("Cancel".to_owned()),
+        default_button: DialogButton::Cancel,
+    }
+}
+
+/// `name`, its middle left out if it is long (Chromium's `gfx::ElideString`).
+fn elide(name: &str) -> String {
+    const ELLIPSIS: &str = "...";
+    const RIGHT: usize = (MAX_NAME_LENGTH - ELLIPSIS.len()) / 2;
+    const LEFT: usize = MAX_NAME_LENGTH - ELLIPSIS.len() - RIGHT;
+    let length = name.chars().count();
+    if length <= MAX_NAME_LENGTH {
+        return name.to_owned();
+    }
+    let left = name.chars().take(LEFT);
+    let right = name.chars().skip(length.saturating_sub(RIGHT));
+    left.chain(ELLIPSIS.chars()).chain(right).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_card_names_the_program_and_the_site() {
+        let state = |url: Option<&str>| {
+            let origin = url.map(|url| url::Url::parse(url).unwrap().origin());
+            dialog_state(
+                TabId(3),
+                &ExternalProtocolDialog {
+                    id: 9,
+                    application: "Slack".to_owned(),
+                    origin,
+                },
+            )
+        };
+        let message = |url| state(url).message;
+        assert_eq!(
+            state(Some("https://a.example/b")),
+            DialogState {
+                tab: TabId(3),
+                id: DialogId::ExternalProtocol(9),
+                title: "Open Slack?".to_owned(),
+                message: "https://a.example wants to open this application.".to_owned(),
+                field: None,
+                ok: "Open Slack".to_owned(),
+                cancel: Some("Cancel".to_owned()),
+                default_button: DialogButton::Cancel,
+            }
+        );
+        assert_eq!(
+            message(Some("http://а.example:81/")),
+            "http://xn--80a.example:81 wants to open this application."
+        );
+        assert_eq!(message(None), "A website wants to open this application.");
+    }
+
+    #[test]
+    fn a_long_name_loses_its_middle() {
+        let name = |length| "é".repeat(length);
+        assert_eq!(elide(""), "");
+        assert_eq!(elide(&name(32)), name(32));
+        assert_eq!(elide(&name(33)), format!("{}...{}", name(15), name(14)));
+        let long = format!("{}{}{}", "a".repeat(15), "b".repeat(90), "c".repeat(14));
+        let elided = format!("{}...{}", "a".repeat(15), "c".repeat(14));
+        assert_eq!(elide(&long), elided);
+    }
+}

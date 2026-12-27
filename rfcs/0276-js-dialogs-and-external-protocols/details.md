@@ -117,6 +117,25 @@ Chromium 的行為是 2026-12-27 讀 `main` 分支的原始碼整理的，沒有
 
 console 的三句：`Launched external handler for 'x:'.`、`Failed to launch 'x:' because the scheme does not have a registered handler.`、`Not allowed to launch 'x:' because a user gesture is required.`。
 
+### 實作時的選擇
+
+和 Chromium 不同的：
+
+| 項目 | machopo | Chromium | 為什麼 |
+| --- | --- | --- | --- |
+| 在哪裡交出去 | 導覽開始之前（`WebContents::begin_initiated_navigation`） | 導覽已經開始，要連線時才發現（`navigation_url_loader_impl.cc`） | 不用造一個一定會失敗的導覽再取消 |
+| 那個 frame 正在走的導覽 | 不動 | 被新的導覽取代 | Firefox 也不動。`location = 'slack:…'` 之後頁面多半還要去下一頁 |
+| `frame-src` 不准 | 那個 frame 留著原樣 | 顯示錯誤頁 | 同上，沒有導覽可以失敗 |
+| 卡片開著時再來一個 | 不准，寫 console | 防洪已經擋下大部分，沒擋下的再開一張 | 換掉使用者正在看的卡片，點擊就可能落在別的問題上 |
+| 查程式名稱時再來一個 | 後來的取代前一個 | 兩個都問 | 一個分頁一次一張 |
+| 防洪的「手勢」 | Browser 自己轉送的滑鼠按下和按鍵按下 | 一樣，另外算上觸控 | machopo 還沒有觸控 |
+
+- **順序**：CSP 先，再來是擋單和「已經有一張卡片」，然後 sandbox、防洪。前面擋下的不會用掉防洪的那一次。
+- **看不到 origin 的文件**（被 sandbox 的 iframe）：用它的文件網址的網站；連網址都推不出來時寫「A website」。
+- **什麼時候收掉卡片**：最上層 commit 到不同的網站（registrable domain）、renderer 當掉、分頁關掉。同一個網站的下一頁留著：登入和會議的頁面常常一邊開程式、一邊換到「正在開啟…」的頁面。
+- **剛出現時不收點擊**：真的視窗用系統的雙擊間隔；切回視窗時重新算，連續點擊時一直往後延。自動化的視窗是 0，因為程式點的就是它要點的。
+- **沒有做**：Chromium 在「預設的程式就是自己」時不理，machopo 沒有登記成任何 scheme 的程式，碰不到。
+
 ### 記在哪裡
 
 `ContentSettings` 加一張表，欄位是 origin 和 scheme（多一版 migration），和 Storage Access 的一樣另外在記憶體放一份，檢查時不讀資料庫。
@@ -198,10 +217,10 @@ Chromium 看兩件事：最上層的 target 有沒有開了 `Page` 的連線（`
 - **`unhandledPromptBehavior`**：收到下一個指令時對話框還開著，就照設定關掉它，需要通知的回 `unexpected alert open`。預設值現在就是規格的 `dismiss and notify`。
 - **WebDriver 的四個指令**：打進 `prompt` 的字由 machopodriver 記著，接受時經過 `Page.handleJavaScriptDialog` 的 `promptText` 一次給（chromedriver 一樣）。
 - **情境**：`wait-dialog "<文字>"`、`wait-dialog none`、`click-dialog ok`、`click-dialog cancel`。
-  - 問的是使用者在視窗上看到的那一個（`Machopo.getJavaScriptDialog`），不是 CDP 的事件：情境要測的是卡片。只問 DevTools、沒有畫出來的不算。
+  - 問的是使用者在視窗上看到的那一個（`Machopo.getDialog`），不是 CDP 的事件：情境要測的是卡片。外部網址的卡片也是同一個指令。只問 DevTools、沒有畫出來的不算。
   - 點的是按鈕的位置，和使用者一樣經過視窗。打字用原有的 `type`，因為文字框一出現就有焦點。
   - 對話框開著時網頁回答不了，所以 `click-dialog` 之後不能接 `wait-change`（它要先問點之前的樣子）。
-  - 外部網址記到什麼的指令在第 3 階段定。
+- **情境的外部網址**：`register-application <scheme> "<名稱>"` 說有哪個程式，`wait-launched "<網址>"` 等它收到這個網址（`Machopo.registerApplication`、`Machopo.getLaunchedUrl`）。程式都是假的，只記下網址；自動化的分頁沒有登記時就是沒有程式認得，所以不可能開到真的。
 - **WPT 會受影響的範圍**：`html/`、`dom/`、`css/`、`content-security-policy/` 裡有 38 個檔案的文字像是呼叫這三個函式（只用文字比對，含不會真的執行到的）。
 
 ## 使用率

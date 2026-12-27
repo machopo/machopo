@@ -18,8 +18,8 @@ use std::time::{Duration, Instant};
 
 use base::AtomicSequenceNumber;
 use browser::{
-    BadMessageReason, ContentsEvent, JavaScriptDialog, RenderProcessHosts, RendererLauncher, Route,
-    StoragePartition, WebContents,
+    BadMessageReason, ContentsEvent, ExternalProtocolDialog, JavaScriptDialog, RenderProcessHosts,
+    RendererLauncher, Route, StoragePartition, WebContents,
 };
 use crossbeam_channel::{Receiver, unbounded};
 use protocol::renderer::{RendererHostMsg, RendererMsg};
@@ -49,6 +49,12 @@ pub struct FakeRenderer {
     /// The dialog an embedder has on the tab: the tab's as of the last
     /// `ContentsEvent::JavaScriptDialogChanged`.
     pub dialog: Option<JavaScriptDialog>,
+    /// What it asks the user of another program: the tab's as of the last
+    /// `ContentsEvent::ExternalProtocolDialogChanged`.
+    pub external_protocol_dialog: Option<ExternalProtocolDialog>,
+    /// How many times it heard which program opens a URL
+    /// (`ContentsEvent::ExternalProtocolLookedUp`).
+    pub external_protocols_looked_up: usize,
 }
 
 /// A document the browser had the renderer commit, and the renderer did.
@@ -113,6 +119,8 @@ impl FakeRenderer {
             fullscreen_events: Vec::new(),
             clipboard_events: Vec::new(),
             dialog: None,
+            external_protocol_dialog: None,
+            external_protocols_looked_up: 0,
         };
         renderer.settle();
         renderer
@@ -237,6 +245,8 @@ impl FakeRenderer {
             fullscreen_events,
             clipboard_events,
             dialog,
+            external_protocol_dialog,
+            external_protocols_looked_up,
             ..
         } = self;
         match event {
@@ -287,6 +297,12 @@ impl FakeRenderer {
             event => {
                 if matches!(event, ContentsEvent::JavaScriptDialogChanged) {
                     *dialog = web_contents.javascript_dialog().cloned();
+                }
+                if matches!(event, ContentsEvent::ExternalProtocolDialogChanged) {
+                    *external_protocol_dialog = web_contents.external_protocol_dialog().cloned();
+                }
+                if matches!(event, ContentsEvent::ExternalProtocolLookedUp { .. }) {
+                    *external_protocols_looked_up += 1;
                 }
                 web_contents.on_navigation_event(hosts, event);
             }

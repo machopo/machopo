@@ -7,7 +7,7 @@
 use std::time::{Duration, Instant};
 
 use net::test_server::{Route, TestServer};
-use protocol::automation::{Error, Event, EventKind, INVALID_PARAMS, JavaScriptDialogResult, Rect};
+use protocol::automation::{DialogResult, Error, Event, EventKind, INVALID_PARAMS, Rect};
 use serde_json::{Value, json};
 
 use crate::automation_pipe::{Browser, script, server};
@@ -426,7 +426,7 @@ fn the_user_and_a_session_are_both_asked() {
     assert!(browser.end().success());
 }
 
-/// `Machopo.getJavaScriptDialog` tells the dialog as the user has it on the
+/// `Machopo.getDialog` tells the dialog as the user has it on the
 /// window: none where only a session is asked, nor on another tab; its
 /// buttons are where a click presses them.
 #[test]
@@ -436,8 +436,8 @@ fn the_dialog_shown_is_read_and_clicked() {
     let session = browser.attach();
     browser.navigate(&session, &server.url("/"));
     let shown = |browser: &mut Browser| {
-        let answer = browser.call(Some(&session), "Machopo.getJavaScriptDialog", json!({}));
-        serde_json::from_value::<JavaScriptDialogResult>(answer.unwrap())
+        let answer = browser.call(Some(&session), "Machopo.getDialog", json!({}));
+        serde_json::from_value::<DialogResult>(answer.unwrap())
             .unwrap()
             .dialog
     };

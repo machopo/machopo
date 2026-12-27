@@ -49,6 +49,12 @@ fn label(text: &mut TextContexts, label: &str) -> TextLine {
     text.label_styled(label, LabelStyle::new(FONT_SIZE).bold(true))
 }
 
+impl<M> Button<M> {
+    pub fn is_prominent(&self) -> bool {
+        self.props.prominent
+    }
+}
+
 impl<A> Component<A> for Button<A::Message>
 where
     A: App<Theme: ControlTheme, Message: Clone + PartialEq>,

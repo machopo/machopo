@@ -193,10 +193,18 @@ pub enum Method {
     /// window, as the CSS keyword for it (`default` for the arrow,
     /// `pointer` for the hand, `text` for the I-beam); `{cursor}`.
     MachopoGetCursor,
-    /// `Machopo.getJavaScriptDialog`: what the dialog that the tab shown's
-    /// page has open says, and where its buttons are, as the user sees it;
-    /// a [`JavaScriptDialogResult`].
-    MachopoGetJavaScriptDialog,
+    /// `Machopo.getDialog`: what the dialog on the tab shown says, one its
+    /// page has open or one about what its page wants, and where its buttons
+    /// are, as the user sees it; a [`DialogResult`].
+    MachopoGetDialog,
+    /// `Machopo.registerApplication`: from now on this window's tabs find
+    /// that a program opens the URLs of a scheme. It only pretends to, and
+    /// so does any other: nothing of the system's is asked or started. In
+    /// automation mode there are none until then.
+    MachopoRegisterApplication(RegisterApplication),
+    /// `Machopo.getLaunchedUrl`: the URL such a program last had to open;
+    /// `{url}`, `null` if none has had any.
+    MachopoGetLaunchedUrl,
     /// `Machopo.getRendererBudgets`: what the browser keeps for each
     /// renderer against its budgets, every live renderer's and an ended
     /// one's that isn't all given back; `{renderers: [{rendererId, pid?,
@@ -314,7 +322,9 @@ impl Method {
             Method::MachopoWaitForInputHandled => "Machopo.waitForInputHandled",
             Method::MachopoGetTitle => "Machopo.getTitle",
             Method::MachopoGetCursor => "Machopo.getCursor",
-            Method::MachopoGetJavaScriptDialog => "Machopo.getJavaScriptDialog",
+            Method::MachopoGetDialog => "Machopo.getDialog",
+            Method::MachopoRegisterApplication(_) => "Machopo.registerApplication",
+            Method::MachopoGetLaunchedUrl => "Machopo.getLaunchedUrl",
             Method::MachopoGetRendererBudgets => "Machopo.getRendererBudgets",
             Method::MachopoCaptureWindow(_) => "Machopo.captureWindow",
             Method::MachopoSetBlockPopups(_) => "Machopo.setBlockPopups",
@@ -372,6 +382,7 @@ impl Method {
             Method::MachopoSetBlockPopups(p) => serde_json::to_value(p),
             Method::MachopoSetStorageAccessPrompts(p) => serde_json::to_value(p),
             Method::MachopoSetJavaScriptDialogs(p) => serde_json::to_value(p),
+            Method::MachopoRegisterApplication(p) => serde_json::to_value(p),
             Method::MachopoSetPermission(p) => serde_json::to_value(p),
             Method::MachopoExecuteScript(p) => serde_json::to_value(p),
             Method::MachopoFindElements(p) => serde_json::to_value(p),
@@ -395,7 +406,8 @@ impl Method {
             | Method::MachopoWaitForInputHandled
             | Method::MachopoGetTitle
             | Method::MachopoGetCursor
-            | Method::MachopoGetJavaScriptDialog
+            | Method::MachopoGetDialog
+            | Method::MachopoGetLaunchedUrl
             | Method::MachopoGetRendererBudgets => return Value::Object(Map::new()),
         };
         #[expect(
@@ -447,7 +459,9 @@ impl Method {
             "Machopo.waitForInputHandled" => none(params, Method::MachopoWaitForInputHandled)?,
             "Machopo.getTitle" => none(params, Method::MachopoGetTitle)?,
             "Machopo.getCursor" => none(params, Method::MachopoGetCursor)?,
-            "Machopo.getJavaScriptDialog" => none(params, Method::MachopoGetJavaScriptDialog)?,
+            "Machopo.getDialog" => none(params, Method::MachopoGetDialog)?,
+            "Machopo.registerApplication" => Method::MachopoRegisterApplication(typed(params)?),
+            "Machopo.getLaunchedUrl" => none(params, Method::MachopoGetLaunchedUrl)?,
             "Machopo.getRendererBudgets" => none(params, Method::MachopoGetRendererBudgets)?,
             "Machopo.captureWindow" => Method::MachopoCaptureWindow(typed(params)?),
             "Machopo.setBlockPopups" => Method::MachopoSetBlockPopups(typed(params)?),
@@ -785,6 +799,15 @@ pub struct SetJavaScriptDialogs {
     pub enabled: bool,
 }
 
+/// `Machopo.registerApplication`'s: the scheme, in lower case, and what the
+/// program that opens its URLs is called.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct RegisterApplication {
+    pub scheme: String,
+    pub name: String,
+}
+
 /// `Machopo.setPermission`'s: sets the permission `name` (one of
 /// `site::PermissionName`) to `state`, or, when `reset` is `true`, every one
 /// back to what it is of itself. `storage-access`'s is a decision for an
@@ -941,17 +964,16 @@ pub struct QueryResult {
     pub scale: f32,
 }
 
-/// `Machopo.getJavaScriptDialog`'s result: none while no dialog shows, to
+/// `Machopo.getDialog`'s result: none while no dialog shows, to
 /// the user, that is: one only a DevTools client is asked is nowhere.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct JavaScriptDialogResult {
-    pub dialog: Option<ShownJavaScriptDialog>,
+pub struct DialogResult {
+    pub dialog: Option<ShownDialog>,
 }
 
 /// A dialog as it is on the tab.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ShownJavaScriptDialog {
-    /// Who asks.
+pub struct ShownDialog {
     pub title: String,
     pub message: String,
     /// Its buttons, in the window's CSS px; an `alert()` has no `cancel`.

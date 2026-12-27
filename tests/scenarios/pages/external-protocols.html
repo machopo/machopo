@@ -1,0 +1,52 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Other programs</title>
+<style>
+  /* What is clicked is under where the question shows. */
+  body { margin: 0; padding: 300px 20px 20px; font: 16px/1.5 sans-serif; background: #d8ecd8; }
+  button { font: inherit; padding: 4px 12px; }
+  iframe { display: block; width: 300px; height: 60px; border: 1px solid #888; }
+</style>
+<p><a id="slack" href="slack://open?team=a b">Open in Slack</a>
+<p><a id="mail" href="mailto:someone@b.example?subject=Hello there">Write to someone</a>
+<button id="many">many at once</button>
+<button id="start">start, then go on</button>
+<button id="embed">another site's</button>
+<p id="result">nothing yet</p>
+<script>
+  const result = document.querySelector('#result');
+  const on = (id, run) => document.querySelector(id).addEventListener('click', run);
+  on('#many', () => {
+    let count = 0;
+    const next = () => {
+      count += 1;
+      location.href = `slack://many/${count}`;
+      if (count < 5) {
+        setTimeout(next, 0);
+      } else {
+        result.textContent = 'asked for five';
+      }
+    };
+    next();
+  });
+  // As sign-in and meeting pages do.
+  on('#start', () => {
+    location.href = 'slack://start';
+    setTimeout(() => {
+      location.href = 'external-protocols-started.html';
+    }, 100);
+  });
+  on('#embed', () => {
+    const frame = document.createElement('iframe');
+    frame.src = `http://b.localhost:${location.port}/external-protocols-embedded.html`;
+    frame.onload = () => {
+      result.textContent = 'embedded';
+    };
+    document.body.append(frame);
+  });
+  document.addEventListener('keydown', event => {
+    result.textContent = `heard ${event.key}`;
+  });
+</script>
+</html>

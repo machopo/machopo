@@ -70,7 +70,8 @@ input given it so far: one that changed the page, with the frame that shows
 the change (`RenderWidgetHostImpl`'s in-flight events). So a `click` right
 after a click that moves its element goes where the element is now. `wait-busy`,
 `click-at`, `dblclick-at`, `wheel-at`, `hover-at`, `key`, `type`, `wait-cursor`,
-`wait-title`, `wait-dialog`, `click-dialog` and `capture … now` don't wait.
+`wait-title`, `wait-dialog`, `click-dialog`, `wait-launched` and `capture … now`
+don't wait.
 
 | Command | What it does |
 | --- | --- |
@@ -92,8 +93,10 @@ after a click that moves its element goes where the element is now. `wait-busy`,
 | `type "<text>"` | A key for each character, typing it. Escapes as for `wait-text`, without `\n`: that is `key Enter`. |
 | `wait-text <selector> "<text>"` | Waits until the element's `textContent` is exactly `<text>`. In quotes, `\"`, `\\` and `\n` (a new line) are escapes. |
 | `wait-title "<text>"` | Waits until the active tab's title, as its tab shows it (the page's title, or its URL while it has none), is exactly `<text>`. Escapes as for `wait-text`. |
-| `wait-dialog "<text>"` / `wait-dialog none` | Waits until the active tab shows a dialog of the page's (`alert()`, `confirm()`, `prompt()`; the window's `javascript-dialogs=on`) whose message, as the card has it (a very long one is cut off, with `…`), is exactly `<text>`, or until it shows none. Escapes as for `wait-text`. It is the browser that says so: that the card is drawn is for `expect-differs` and a `screenshot`. |
+| `wait-dialog "<text>"` / `wait-dialog none` | Waits until the active tab shows a dialog (the page's `alert()`, `confirm()` or `prompt()`, with the window's `javascript-dialogs=on`; or whether another program may open a URL) whose message, as the card has it (a very long one is cut off, with `…`), is exactly `<text>`, or until it shows none. Escapes as for `wait-text`. It is the browser that says so: that the card is drawn is for `expect-differs` and a `screenshot`. |
 | `click-dialog ok` / `cancel` | The primary button down and up on that button of the dialog, once one shows. An `alert()` has no `cancel`. Then `wait-text` for what it changed: `wait-change` would have to ask the page before the click, which only answers once the dialog is gone. What is typed in a `prompt()` is typed with `type`: its field has the keys as it opens, all of its text selected. |
+| `register-application <scheme> "<name>"` | There is a program called `<name>` that opens the URLs of `<scheme>` (`slack`, `mailto`), as far as the window's tabs know. No program is ever started: what it would have to open is kept for `wait-launched`. Without it, no program opens any. |
+| `wait-launched "<url>"` | Waits until the URL a registered program last had to open is exactly `<url>`, escaped as programs get it (a space is `%20`). |
 | `wait-change <selector>` | Waits until the element's text or box differs from when the wait began; right after input (`platform` lines between don't count), from before the input, which has changed it by the time the page is looked at. |
 | `wait-busy` | Waits until the renderer's main thread is busy: a query goes unanswered for 300 ms. |
 | `capture <name> [now]` | Keeps a frame as `<name>`: one that shows what the page has changed so far (it waits for the frame the renderer already wants, and forces none, so a change that asked for no frame stays undrawn, as for the user). With `now`, the next frame drawn, whatever the main thread is doing: while script keeps the page busy. |

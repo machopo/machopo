@@ -20,10 +20,8 @@ use ui::{
 
 use crate::browser_view::Command;
 use crate::card::SHADOW_MARGIN;
+use crate::dialog::{self, DialogId, DialogState, DialogView, describe_dialog};
 use crate::fullscreen_bubble::{self, FullscreenBubble};
-use crate::javascript_dialog::{
-    self, JavaScriptDialogState, JavaScriptDialogView, describe_dialog,
-};
 use crate::omnibox::{Omnibox, OmniboxProps};
 use crate::popup_bubble::{
     PopupBlockedButton, PopupBlockedButtonProps, PopupBubble, PopupBubbleState, PopupIndicator,
@@ -87,10 +85,10 @@ pub enum UiMessage {
     },
     /// The user removed an existing site's Storage Access decision (back to Prompt).
     ClearStorageAccessEntry(String),
-    /// OK on the active tab's dialog of this id, with what is in its field.
-    AcceptJavaScriptDialog(u64),
+    /// OK on this dialog of the active tab's, with what is in its field.
+    AcceptDialog(DialogId),
     /// Cancel on it.
-    CancelJavaScriptDialog(u64),
+    CancelDialog(DialogId),
 }
 
 /// Which way the UI is laid out.
@@ -143,8 +141,8 @@ pub struct UiState {
     pub storage_access_indicator: StorageAccessIndicator,
     /// Open Storage Access permission/management bubble snapshot, or `None` when closed.
     pub storage_access_bubble: Option<StorageAccessBubbleState>,
-    /// The dialog the active tab's page has open.
-    pub javascript_dialog: Option<JavaScriptDialogState>,
+    /// The dialog the active tab shows.
+    pub dialog: Option<DialogState>,
     /// Tab fullscreen active: hides browser chrome and expands the web view
     /// to fill the window with square corners (`radius = 0`).
     pub fullscreen: bool,
@@ -175,7 +173,7 @@ impl Default for UiState {
             popup_bubble: None,
             storage_access_indicator: StorageAccessIndicator::Hidden,
             storage_access_bubble: None,
-            javascript_dialog: None,
+            dialog: None,
             fullscreen: false,
             fullscreen_bubble: false,
         }
@@ -540,7 +538,7 @@ fn first_web_view(state: &UiState, card: Option<Card>) -> Option<Element<Browser
         })
         .children(
             state
-                .javascript_dialog
+                .dialog
                 .as_ref()
                 .map(|dialog| describe_dialog(dialog, state.mac)),
         ),
@@ -915,8 +913,8 @@ impl Chrome {
     }
 
     /// Which dialog is shown.
-    fn open_dialog(&self) -> Option<(TabId, u64)> {
-        let dialog = self.state.javascript_dialog.as_ref()?;
+    pub fn open_dialog(&self) -> Option<(TabId, DialogId)> {
+        let dialog = self.state.dialog.as_ref()?;
         Some((dialog.tab, dialog.id))
     }
 
@@ -929,17 +927,20 @@ impl Chrome {
     }
 
     /// Gives the dialog shown the keys, if there is one: its field, or else
-    /// its OK button.
+    /// its default button.
     fn focus_dialog(&mut self) {
         let field = self.dialog_field().map(ViewId::any);
-        let into = field.or_else(|| self.dialog_button(javascript_dialog::OK));
+        let into = field.or_else(|| {
+            let dialog = self.state.dialog.as_ref()?;
+            self.dialog_button(dialog.default_button.name())
+        });
         if into.is_some() {
             self.tree.set_focus(into);
         }
     }
 
     fn dialog_field(&self) -> Option<ViewId<TextField>> {
-        self.tree.find(javascript_dialog::FIELD)
+        self.tree.find(dialog::FIELD)
     }
 
     pub fn dialog_field_focused(&self) -> bool {
@@ -953,25 +954,25 @@ impl Chrome {
         Some(button.any())
     }
 
-    /// The page's dialog, while it is shown.
-    pub fn javascript_dialog_view(&self) -> Option<ViewId<JavaScriptDialogView>> {
-        self.tree.find(javascript_dialog::DIALOG)
+    /// The active tab's dialog, while it is shown.
+    pub fn dialog_view(&self) -> Option<ViewId<DialogView>> {
+        self.tree.find(dialog::DIALOG)
     }
 
     /// Its card, CSS px of the window.
-    pub fn javascript_dialog_card_rect(&self) -> Option<RectF> {
-        let bounds = self.tree.absolute_bounds(self.javascript_dialog_view()?)?;
+    pub fn dialog_card_rect(&self) -> Option<RectF> {
+        let bounds = self.tree.absolute_bounds(self.dialog_view()?)?;
         Some(bounds.inset(SHADOW_MARGIN))
     }
 
     /// What is typed in its field, if it has one.
-    pub fn javascript_dialog_text(&self) -> Option<&str> {
+    pub fn dialog_text(&self) -> Option<&str> {
         Some(self.tree.get(self.dialog_field()?)?.text())
     }
 
     /// While its field has the keys, where the input method's window should
     /// keep off, CSS px of the window.
-    pub fn javascript_dialog_ime_area(&mut self) -> Option<RectF> {
+    pub fn dialog_ime_area(&mut self) -> Option<RectF> {
         if !self.dialog_field_focused() {
             return None;
         }

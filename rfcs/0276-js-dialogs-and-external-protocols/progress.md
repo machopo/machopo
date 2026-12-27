@@ -12,7 +12,9 @@
 | 1d. 對話框的卡片，情境，整段的檢查 | ✅ | 2026-12-27 |
 | 2a. CDP 的事件和命令，machopodriver 的 `unhandledPromptBehavior` | ✅ | 2026-12-27 |
 | 2b. WebDriver 的四個指令，情境的指令 | ✅ | 2026-12-27 |
-| 3. 外部網址（先接 macOS） | | |
+| 3a. 外部網址的檢查、詢問的卡片、macOS 開程式 | ✅ | 2026-12-27 |
+| 3b. 記住和收回 | | |
+| 3c. 開新視窗和轉址 | | |
 | 4. 外部網址的 Windows 和 Linux | | |
 
 ## 驗收
@@ -31,7 +33,7 @@
 | 停在對話框裡不算沒有回應 | `cargo test -p browser --lib hang_monitor`；`cargo test -p browser --test it javascript_dialogs` |
 | 訊息的上限、拒絕時的回答 | `cargo test -p protocol` |
 | 文字斷行：字和字之間、字裡面、`\n`、從右邊開始的 | `cargo test -p ui`（`text::`、`paragraph::`） |
-| 卡片：標題的每一種、訊息截到 24 行、位置、窄的和矮的視窗、按鈕和鍵盤、焦點、換下一個對話框 | `cargo test -p shell --lib javascript_dialog` |
+| 卡片：標題的每一種、訊息截到 24 行、位置、窄的和矮的視窗、按鈕和鍵盤、焦點、換下一個對話框 | `cargo test -p shell --lib dialog` |
 | 接進視窗：疊放順序、點擊、輸入法、網址列、切分頁、選單、側邊欄和氣泡在上面、每一種開分頁的方法、自動化時不顯示 | `cargo test -p shell --test it browser_view::`；`cargo test -p shell --lib browser_window` |
 | 使用者看到的整條路：三個對話框的滑鼠和鍵盤、切分頁、背景的、導覽、關分頁、兩種版面 | `python3 scripts/test.py scenarios javascript-dialogs`；加 `--window` 是真的視窗 |
 | CDP：誰聽得到、每一種回答、先回答的算、沒有人聽時取消（`Page.disable`、detach、斷線）、和視窗一起問的、輸入、導覽、別的分頁和別的 process 的 iframe 的 session | `cargo test -p shell --test it javascript_dialogs::`；`cargo test -p browser --test it javascript_dialogs`；`cargo test -p protocol --test it automation` |
@@ -39,6 +41,11 @@
 | machopodriver 的 `unhandledPromptBehavior`、指令進行中出現的對話框、四個對話框指令 | `cargo test -p shell --test it webdriver::a_`；`cargo test -p driver` |
 | 四個對話框指令和 `unhandledPromptBehavior` 照規範 | `python3 scripts/test.py wdspec webdriver/tests/classic/accept_alert`（`dismiss_alert`、`get_alert_text`、`send_alert_text`，和每個目錄的 `user_prompts.py`） |
 | 情境的 `wait-dialog`、`click-dialog` | `cargo test -p shell --lib -- automation:: scenario::`；`cargo test -p shell --test it javascript_dialogs::the_dialog_shown` |
+| 外部網址的檢查：擋單、CSP、sandbox、防洪、有沒有程式、一次一張卡片，和 console 的文字 | `cargo test -p browser --lib external_protocol`；`cargo test -p browser --test it external_protocols` |
+| 詢問的卡片：寫什麼、預設是 Cancel、剛出現時不收點擊、和網頁自己的對話框誰在上面、每個分頁各自的 | `cargo test -p shell --lib -- dialog input_event`；`cargo test -p shell --test it browser_view::` |
+| macOS 查得到程式的名稱；自動化的分頁不會碰到系統 | `cargo test -p shell --lib -- external_protocols browser_window` |
+| 使用者看到的整條路：連結、`mailto:`、連續好幾個、別的網站的 iframe、切分頁、換頁、側邊欄、本機的檔案 | `python3 scripts/test.py scenarios external-protocols`；加 `--window` 是真的視窗 |
+| 真的開程式（macOS） | 手動，還沒做：`cargo run`，在 `about:demo` 點「A mailto: link」和「a facetime: one」 |
 | sandbox 沒有 `allow-modals` 的 iframe 不開對話框 | `python3 scripts/test.py wpt html/semantics/embedded-content/the-iframe-element/iframe_sandbox_block_modals-1.html`（`-2`、`-3` 一樣；`-4` 測的是 `print()`，還沒有） |
 
 ## 做過的檢查
@@ -146,3 +153,25 @@
 - `test.py boundary`：84 個都和預期一樣；`--explore 20` 的 20 個新 seed 都過。
 - 情境：`javascript-dialogs`、`popup-blocker`、`storage-access` 都過；前兩個加 `--window` 也過。
 - WPT：`iframe_sandbox_block_modals-1` 到 `-3` 和 `html/webappapis/timers/`，68 項沒有非預期的結果。
+
+### 3a（2026-12-27，macOS，Apple M4）
+
+- **接上了**：頁面的連結和 `location` 到 `mailto:` 直接開程式，到 `slack:` 這類先問，按了才開。真的會開程式的只有 macOS 上使用者自己開的視窗。
+- **還沒做的，現在怎麼樣**：
+  - 卡片沒有「一律允許」（3b）。
+  - `target=_blank` 和 `noopener` 的只開出一個空白分頁，不問；其他 `window.open` 的在新分頁上問，按了會開，但空白分頁留著。被封鎖的彈出視窗也一樣，按了只開空白分頁（3c）。
+  - 轉址到外部的 scheme 照舊是 `ERR_UNSAFE_REDIRECT`（3c）。
+  - Windows 和 Linux 當成沒有程式認得，只寫 console（第 4 階段）。
+- **照 Chromium 的原始碼核對過規則、順序和 console 的文字**，不同的地方和理由在 `details.md` 的「實作時的選擇」。
+- **寫測試時找到的問題**：主 renderer 當掉時卡片沒有收掉，按「Open」還會開程式。收掉的程式放錯了函式，改了。
+- **弄壞程式**（`mutants-3a.toml`）：91 條都抓到（`browser` 的規則和分頁、`shell` 的卡片、輸入保護、自動化）。
+  - 第一輪 97 條漏了 13 條。七條補了測試：送出去的網址有跳脫、晚到的回答不算在後來的請求上、`about:blank` 說不出網站、sandbox 的訊息寫在最上層的 console、兩種卡片不共用元件、卡片一有就畫、網頁自己的對話框在上面。
+  - 五條弄壞的是多餘的程式，拿掉了：最上層的 sandbox（只有 `allow-popups` 開得出來，本來就准）、當掉的分頁另外檢查一次、輸入保護在卡片換掉和收掉時的重設。
+  - 一條怎麼弄壞結果都一樣（沒有路徑的網址本來就查不到名稱），拿掉了。
+  - 另外發現一個測試等錯了東西，第二個請求會蓋掉第一個，所以什麼都沒測到。改成數分頁聽到幾次回答。
+  - 卡片搬到共用的 `dialog.rs`，`mutants-1d.toml`、`2a`、`2b` 有 35 條跟著改，重跑都抓到。
+- **情境**：新的 `external-protocols`；`javascript-dialogs`、`popup-blocker`、`storage-access`、`demo-` 開頭的，共 16 輪都過；前兩份加 `--window` 也過。截圖看過橫式、側邊欄、別的網站的 iframe（淺色）。
+- **WPT**：`navigating-across-documents/` 和 `iframe_sandbox_block_modals-1`，394 項沒有非預期的結果。
+- **測試數字**：`shell` 1,383 個過；`browser` 959 個過；`protocol`、`ui`、`driver` 都過；五個 crate 的 clippy、`cargo fmt --check`、`sanity.py` 的八項、`protocol_overview.py --check` 過，`browser` 的 fuzz 目標編得過。
+  - `browser` 的整合測試第一次有 4 個失敗，都是啟動 GPU process 的（影片解碼、換一個 GPU process）。原因和第 2 階段整段的一樣，`target/debug/deps` 現在有 76 萬個檔案；同一個執行檔放到空的目錄跑，567 個都過，27 秒。
+- **還沒有人試過**：在 macOS 上真的把程式開起來。

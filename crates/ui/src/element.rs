@@ -44,6 +44,8 @@ impl<A: App> Component<A> for Container {
 pub enum ElementKey {
     Name(&'static str),
     Number(u64),
+    /// A number among those of a name.
+    Numbered(&'static str, u64),
 }
 
 impl From<&'static str> for ElementKey {
@@ -55,6 +57,12 @@ impl From<&'static str> for ElementKey {
 impl From<u64> for ElementKey {
     fn from(number: u64) -> Self {
         ElementKey::Number(number)
+    }
+}
+
+impl From<(&'static str, u64)> for ElementKey {
+    fn from((name, number): (&'static str, u64)) -> Self {
+        ElementKey::Numbered(name, number)
     }
 }
 

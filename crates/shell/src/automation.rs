@@ -28,9 +28,9 @@ use base64::Engine;
 use crossbeam_channel::{Receiver, RecvTimeoutError};
 use gfx::{PointF, RectF, Size};
 use protocol::automation::{
-    self, Bounds, CaptureResult, CaptureWindow, Command as AutomationCommand, Error, FindElements,
-    JavaScriptDialogResult, Message, Method, Navigate, QueryElement, QueryResult, SetBlockPopups,
-    SetJavaScriptDialogs, SetStorageAccessPrompts, SetWindowBounds, ShownJavaScriptDialog,
+    self, Bounds, CaptureResult, CaptureWindow, Command as AutomationCommand, DialogResult, Error,
+    FindElements, Message, Method, Navigate, QueryElement, QueryResult, RegisterApplication,
+    SetBlockPopups, SetJavaScriptDialogs, SetStorageAccessPrompts, SetWindowBounds, ShownDialog,
     SwitchToFrame, WindowInput,
 };
 use protocol::viz::CopyOutputResult;
@@ -536,6 +536,29 @@ impl Runner<'_> {
                     ..Default::default()
                 })
             }
+            Command::RegisterApplication { scheme, name } => {
+                let method = Method::MachopoRegisterApplication(RegisterApplication {
+                    scheme: scheme.clone(),
+                    name: name.clone(),
+                });
+                self.call(method, "the window didn't take the application")?;
+                Ok(())
+            }
+            Command::WaitLaunched(url) => {
+                let mut last = None;
+                self.poll(|runner| {
+                    last = runner.launched_url()?;
+                    Ok(last.as_ref() == Some(url))
+                })
+                .map_err(|e| {
+                    e.or(match last {
+                        None => format!("no application was to open {url:?}, nor any other URL"),
+                        Some(last) => {
+                            format!("no application was to open {url:?}; one was, {last:?}")
+                        }
+                    })
+                })
+            }
             Command::WaitChange(selector) => {
                 let first = match self.before_input.take() {
                     Some(before) => before,
@@ -789,16 +812,25 @@ impl Runner<'_> {
         Ok(title["title"].as_str().unwrap_or_default().to_owned())
     }
 
-    /// The page's dialog, as the user sees it: the browser's, as the title
+    /// The tab's dialog, as the user sees it: the browser's, as the title
     /// is.
-    fn dialog(&self) -> Result<Option<ShownJavaScriptDialog>, String> {
+    fn dialog(&self) -> Result<Option<ShownDialog>, String> {
         let result = self.call(
-            Method::MachopoGetJavaScriptDialog,
+            Method::MachopoGetDialog,
             "no answer about the dialog: the window is gone",
         )?;
-        let result: JavaScriptDialogResult =
+        let result: DialogResult =
             serde_json::from_value(result).map_err(|e| format!("a bad answer: {e}"))?;
         Ok(result.dialog)
+    }
+
+    /// The URL a registered application last had to open.
+    fn launched_url(&self) -> Result<Option<String>, String> {
+        let result = self.call(
+            Method::MachopoGetLaunchedUrl,
+            "no answer about the applications: the window is gone",
+        )?;
+        Ok(result["url"].as_str().map(str::to_owned))
     }
 
     /// Whether the renderer's main thread leaves a query unanswered for
@@ -1260,7 +1292,7 @@ mod tests {
                         width: 40.0,
                         height: 10.0,
                     };
-                    dialog.map(|(message, cancels)| ShownJavaScriptDialog {
+                    dialog.map(|(message, cancels)| ShownDialog {
                         title: "a.test says".into(),
                         message: message.into(),
                         ok: rect(100.0),
@@ -1273,13 +1305,13 @@ mod tests {
                 Client::new(
                     Box::new(move |command| {
                         let result = match command.method {
-                            Method::MachopoGetJavaScriptDialog => {
+                            Method::MachopoGetDialog => {
                                 let mut shown = shown.lock().unwrap();
                                 let dialog = shown.front().cloned().flatten();
                                 if shown.len() > 1 {
                                     shown.pop_front();
                                 }
-                                json!(JavaScriptDialogResult { dialog })
+                                json!(DialogResult { dialog })
                             }
                             Method::MachopoDispatchWindowInput(input) => {
                                 clicks.lock().unwrap().push((input.kind, input.x, input.y));
@@ -1410,6 +1442,78 @@ mod tests {
         let failure = run(&steps, &Context::default(), &slow(false)).expect_err("no change");
         assert_eq!(failure.message, "the window still looks as it did at \"a\"");
         run(&steps, &Context::default(), &slow(true)).expect("the change shows");
+    }
+
+    /// `register-application` says which programs there are, and
+    /// `wait-launched` waits till one had to open its URL; it fails telling
+    /// what one had to.
+    #[test]
+    fn an_application_is_registered_and_its_url_waited_for() {
+        use std::sync::{Arc, Mutex};
+
+        use crossbeam_channel::unbounded;
+        use protocol::automation::Response;
+        use serde_json::json;
+
+        // With a window whose applications have had `urls` to open, in turn.
+        let run_all = |commands: &[Command], urls: &[Option<&'static str>]| {
+            let registered = Arc::new(Mutex::new(Vec::new()));
+            let (answers, answers_rx) = unbounded();
+            let mut urls: Vec<_> = urls.iter().rev().copied().collect();
+            let last = urls.remove(0);
+            let (seen, urls) = (Arc::clone(&registered), Mutex::new(urls));
+            let client = Client::new(
+                Box::new(move |command| {
+                    let result = match command.method {
+                        Method::MachopoRegisterApplication(application) => {
+                            seen.lock().unwrap().push(application);
+                            json!({})
+                        }
+                        Method::MachopoGetLaunchedUrl => {
+                            json!({ "url": urls.lock().unwrap().pop().unwrap_or(last) })
+                        }
+                        other => panic!("not asked for: {other:?}"),
+                    };
+                    let answer = Message::Response(Response {
+                        id: command.id,
+                        session_id: None,
+                        result: Ok(result),
+                    });
+                    answers.send(answer).is_ok()
+                }),
+                answers_rx,
+            );
+            let step = |(line, command)| Step { line, command };
+            let steps: Vec<_> = (1..).zip(commands.iter().cloned()).map(step).collect();
+            let result = run(&steps, &Context::default(), &client);
+            let registered = registered.lock().unwrap().clone();
+            result.map(|()| registered).map_err(|e| e.message)
+        };
+        let register = Command::RegisterApplication {
+            scheme: "slack".into(),
+            name: "Slack".into(),
+        };
+        let wait = Command::WaitLaunched("slack:b".into());
+        let slack = RegisterApplication {
+            scheme: "slack".into(),
+            name: "Slack".into(),
+        };
+        assert_eq!(
+            run_all(
+                &[register, wait.clone()],
+                &[None, Some("slack:a"), Some("slack:b")]
+            ),
+            Ok(vec![slack])
+        );
+        let impatient = [Command::Timeout(Duration::from_millis(50)), wait];
+        assert_eq!(
+            run_all(&impatient, &[Some("slack:a")]).unwrap_err(),
+            "no application was to open \"slack:b\"; one was, \"slack:a\""
+        );
+        assert_eq!(
+            run_all(&impatient, &[None]).unwrap_err(),
+            "no application was to open \"slack:b\", nor any other URL"
+        );
     }
 
     /// What `Context` says of the window is told it before any scenario

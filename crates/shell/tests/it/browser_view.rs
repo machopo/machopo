@@ -10,7 +10,9 @@ use std::time::{Duration, Instant};
 
 use crate::site_per_process::{begin_frames_to, viz_tells_the_browser};
 use base::AtomicSequenceNumber;
-use browser::{ContentsEvent, NetworkContextParams, RenderProcessHosts, WebContents};
+use browser::{
+    ContentsEvent, ExternalProtocolHandler, NetworkContextParams, RenderProcessHosts, WebContents,
+};
 use crossbeam_channel::{Receiver, Sender, unbounded};
 use gfx::{Color, PointF, Rect, RectF, Size, SizeF};
 use net::test_server::{Route, TestServer};
@@ -25,6 +27,8 @@ use protocol::viz::{
 use shell::browser_view::{BROWSER_FRAME_SINK, BrowserView, TabFactory, UiFrameSinkEvent};
 use shell::browser_view_layout::{tab_strip_height, toolbar_height};
 use shell::chrome::{self, CustomLayout, UiLayout, UiState, WebViewSlot, WebViewSlotProps};
+use shell::dialog::DialogId;
+use shell::external_protocols::PretendApplications;
 use shell::omnibox::Clipboard;
 use shell::popup_bubble::PopupIndicator;
 use shell::sad_tab::SadTab;
@@ -4139,9 +4143,15 @@ impl Window {
     /// Until the window shows a dialog, or none: script waits in it, so
     /// nothing can be asked of the page.
     fn until_dialog(&mut self, shown: bool) {
+        let what = format!("a dialog is shown: {shown}");
+        self.until_view(&what, |view| view.dialog().is_some() == shown);
+    }
+
+    /// Until `done`, which is of `what` the browser knows by itself.
+    fn until_view(&mut self, what: &str, done: impl Fn(&BrowserView) -> bool) {
         let start = Instant::now();
-        while self.view.javascript_dialog().is_some() != shown {
-            assert!(start.elapsed() < TIMEOUT, "a dialog is shown: {shown}");
+        while !done(&self.view) {
+            assert!(start.elapsed() < TIMEOUT, "{what}");
             while let Ok(msg) = self.viz.try_recv() {
                 self.viz_message(msg);
             }
@@ -4159,11 +4169,11 @@ impl Window {
     }
 
     fn message(&self) -> &str {
-        &self.view.javascript_dialog().expect("a dialog").message
+        &self.view.dialog().expect("a dialog").message
     }
 
     fn click_dialog(&mut self, button: &str) {
-        let rect = self.view.javascript_dialog_button_rect(button).unwrap();
+        let rect = self.view.dialog_button_rect(button).unwrap();
         self.click(rect.x + rect.width / 2.0, rect.y + rect.height / 2.0);
     }
 }
@@ -4179,10 +4189,10 @@ const FIELD: f32 = 640.0;
 fn a_dialog_is_over_the_page_and_the_toolbar() {
     let server = server(&[("/", DIALOGS)]);
     let mut window = Window::with_dialogs(&server.url("/"));
-    assert_eq!(window.view.javascript_dialog_rect(), None);
+    assert_eq!(window.view.dialog_rect(), None);
     window.open_dialog(CONFIRM);
     let white = [255, 255, 255, 255];
-    let card = window.view.javascript_dialog_rect().unwrap();
+    let card = window.view.dialog_rect().unwrap();
     let (x, right) = (card.x as u32, card.right() as u32);
     // Over the toolbar's last rows, and then over the page.
     assert_eq!(window.pixel(x + 40, TOP as u32 - 2), white);
@@ -4196,13 +4206,13 @@ fn a_dialog_is_over_the_page_and_the_toolbar() {
     assert_eq!(window.pixel(x + 40, TOP as u32 + 2), [41, 42, 45, 255]);
     window.view.set_color_mode(ColorMode::Light);
     // Answered, it goes, and the page is as it was.
-    window.click_dialog(shell::javascript_dialog::OK);
-    assert!(window.view.javascript_dialog().is_none());
-    assert_eq!(window.view.javascript_dialog_rect(), None);
+    window.click_dialog(shell::dialog::OK);
+    assert!(window.view.dialog().is_none());
+    assert_eq!(window.view.dialog_rect(), None);
     window.until_out(TabId(0), "confirm true");
     assert_eq!(window.pixel(x + 40, TOP as u32 + 40), GREEN);
     window.open_dialog(CONFIRM);
-    window.click_dialog(shell::javascript_dialog::CANCEL);
+    window.click_dialog(shell::dialog::CANCEL);
     window.until_out(TabId(0), "confirm false");
     window.close();
 }
@@ -4247,7 +4257,7 @@ fn a_prompts_field_takes_what_is_typed_and_composed() {
     let mut window = Window::with_dialogs(&server.url("/before"));
     window.load(&server.url("/"));
     window.open_dialog(PROMPT);
-    let card = window.view.javascript_dialog_rect().unwrap();
+    let card = window.view.dialog_rect().unwrap();
     let at = window.view.ime_area().expect("where it is composed");
     assert!(card.contains(PointF::new(at.x, at.y)), "{at:?} in {card:?}");
     window
@@ -4337,7 +4347,7 @@ fn a_dialog_goes_with_its_tab_and_closes_the_list() {
     // The tab shown is another one, which opens none.
     window.open_dialog(LATER);
     window.shortcut("t");
-    assert!(window.view.javascript_dialog().is_none());
+    assert!(window.view.dialog().is_none());
     window.load(&server.url("/blue"));
     window.until_pixel(700, 500, BLUE);
     assert_eq!(window.pixel(400, TOP as u32 + 20), BLUE);
@@ -4351,7 +4361,9 @@ fn a_dialog_goes_with_its_tab_and_closes_the_list() {
     assert_eq!(title(&window), "false later");
     // Closed by something else than the user, it goes at once. (The page,
     // which didn't wait for it, has nothing to say to that.)
-    let id = window.view.javascript_dialog().unwrap().id;
+    let DialogId::JavaScript(id) = window.view.dialog().unwrap().id else {
+        panic!("the page's own");
+    };
     window
         .view
         .contents_mut(TabId(0))
@@ -4365,7 +4377,7 @@ fn a_dialog_goes_with_its_tab_and_closes_the_list() {
             break;
         }
     }
-    assert!(window.view.javascript_dialog().is_none());
+    assert!(window.view.dialog().is_none());
     window.until_out(TabId(0), "later");
     assert_eq!(title(&window), "true later");
     window.close();
@@ -4380,10 +4392,7 @@ fn bubbles_and_the_floating_sidebar_are_over_a_dialog() {
     window.view.set_block_popups_override(Some(true));
     window.load(&server.url("/"));
     window.open_dialog(LATER);
-    let ok = window
-        .view
-        .javascript_dialog_button_rect(shell::javascript_dialog::OK)
-        .unwrap();
+    let ok = window.view.dialog_button_rect(shell::dialog::OK).unwrap();
     // The button's blue, right of its text.
     let (x, y) = (ok.right() - 8.0, ok.y + ok.height / 2.0);
     let button = window.pixel(x as u32, y as u32);
@@ -4401,7 +4410,7 @@ fn bubbles_and_the_floating_sidebar_are_over_a_dialog() {
     window.view.pointer_moved(PointF::new(500.0, 500.0));
     window.toggle_sidebar();
     toggle_collapsed(&mut window);
-    let card = window.view.javascript_dialog_rect().unwrap();
+    let card = window.view.dialog_rect().unwrap();
     let new_tab = PointF::new(200.0, 100.0);
     assert!(card.contains(new_tab), "{card:?}");
     // Viz waits this long for the page's frame of its new size, which comes
@@ -4415,6 +4424,211 @@ fn bubbles_and_the_floating_sidebar_are_over_a_dialog() {
     window.until_pixel(200, 124, SIDEBAR);
     window.click(new_tab.x, new_tab.y);
     assert_eq!(window.view.tab_count(), 2);
+    window.close();
+}
+
+/// A green page whose links are to another program's URLs: the second's
+/// comes with an alert.
+const EXTERNAL: &str = "<!DOCTYPE html>
+     <style>html, body { margin: 0; background: green; height: 100% }
+       a { position: fixed; top: 420px; width: 100px; height: 40px }</style>
+     <a href='slack:one' style='left: 20px'></a>
+     <a href='slack:two' style='left: 140px' onclick=\"setTimeout(() => alert('Hi'), 0)\"></a>
+     <div id=out>ready</div>
+     <script>addEventListener('keydown', event => {
+       document.getElementById('out').textContent = event.key;
+     })</script>";
+const ONE: f32 = 70.0;
+const TWO: f32 = 190.0;
+
+impl Window {
+    /// 800x600, with `EXTERNAL` loaded on a machine that has Slack, a dialog
+    /// about which may be answered `protection` after it shows.
+    fn with_slack(protection: Duration) -> (Self, PretendApplications, TestServer) {
+        let server = server(&[("/", EXTERNAL), ("/blue", BLUE_PAGE)]);
+        let mut window = Self::open(Size::new(800, 600), 1.0);
+        let applications = PretendApplications::default();
+        applications.register("slack".to_owned(), "Slack".to_owned());
+        let handler = ExternalProtocolHandler::new(Box::new(applications.clone()));
+        window.view.set_external_protocol_handler_override(handler);
+        window.view.set_dialog_protection_interval(protection);
+        window.load(&server.url("/"));
+        window.until_pixel(700, 500, GREEN);
+        (window, applications, server)
+    }
+
+    /// Until `applications` had to open `url` last.
+    fn until_opened(&mut self, applications: &PretendApplications, url: &str) {
+        let start = Instant::now();
+        while applications.last_opened().as_deref() != Some(url) {
+            let last = applications.last_opened();
+            assert!(start.elapsed() < TIMEOUT, "{url:?} is opened, not {last:?}");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+}
+
+#[test]
+fn another_program_starts_once_the_user_says_so() {
+    let (mut window, applications, server) = Window::with_slack(Duration::ZERO);
+    window.open_dialog(ONE);
+    let site = url::Url::parse(&server.url("/")).unwrap().origin();
+    let asks = format!(
+        "{} wants to open this application.",
+        site.ascii_serialization()
+    );
+    assert_eq!(window.message(), asks);
+    assert_eq!(window.view.dialog().unwrap().title, "Open Slack?");
+    // Enter is no, as Escape is, and they aren't the page's.
+    for key in [NamedKey::Enter, NamedKey::Escape] {
+        window.key(key);
+        window.until_dialog(false);
+        assert_eq!(applications.last_opened(), None);
+        window.open_dialog(ONE);
+    }
+    window.click_dialog(shell::dialog::CANCEL);
+    window.until_dialog(false);
+    assert_eq!(applications.last_opened(), None);
+    window.until_out(TabId(0), "ready");
+    window.open_dialog(ONE);
+    window.click_dialog(shell::dialog::OK);
+    window.until_dialog(false);
+    window.until_opened(&applications, "slack:one");
+    window.type_text("b");
+    window.until_out(TabId(0), "b");
+    window.close();
+}
+
+/// Nothing else may come that has the window look at its tab again.
+#[test]
+fn the_question_shows_as_the_browser_says_there_is_one() {
+    let (mut window, _applications, _server) = Window::with_slack(Duration::ZERO);
+    window.click(ONE, TOP + 440.0);
+    loop {
+        let (tab, event) = window.host.recv_timeout(TIMEOUT).expect("it is asked");
+        let is_asked = matches!(event, ContentsEvent::ExternalProtocolDialogChanged);
+        window.view.on_contents_event(tab, event);
+        if is_asked {
+            break;
+        }
+    }
+    assert!(window.view.dialog().is_some());
+    window.close();
+}
+
+/// The page may have the user click, or type, where the question is about to
+/// be.
+#[test]
+fn a_press_right_after_the_question_shows_is_no_answer() {
+    let hour = Duration::from_secs(3600);
+    let (mut window, applications, _server) = Window::with_slack(hour);
+    window.open_dialog(ONE);
+    window.click_dialog(shell::dialog::OK);
+    window.click_dialog(shell::dialog::CANCEL);
+    window.key(NamedKey::Escape);
+    window.view.set_dialog_protection_interval(Duration::ZERO);
+    window.click_dialog(shell::dialog::OK);
+    window.until_opened(&applications, "slack:one");
+    window.until_dialog(false);
+
+    // It starts over as the window comes to the front, and as the tab does;
+    // nothing less does that.
+    let gap = Duration::from_secs(1);
+    window.open_dialog(ONE);
+    std::thread::sleep(gap);
+    window.view.set_dialog_protection_interval(gap);
+    window.click_dialog(shell::dialog::CANCEL);
+    window.until_dialog(false);
+    window.view.set_dialog_protection_interval(Duration::ZERO);
+    for way in ["window", "tab"] {
+        window.open_dialog(ONE);
+        std::thread::sleep(gap);
+        window.view.set_dialog_protection_interval(gap);
+        let start = Instant::now();
+        if way == "window" {
+            window.view.set_window_focused(false);
+            window.view.set_window_focused(true);
+        } else {
+            window.shortcut("t");
+            assert!(window.view.dialog().is_none());
+            window.view.activate(TabId(0));
+        }
+        window.click_dialog(shell::dialog::CANCEL);
+        // A machine that took this long here has given the user the time.
+        if start.elapsed() < gap {
+            window.view.set_dialog_protection_interval(Duration::ZERO);
+            window.click_dialog(shell::dialog::CANCEL);
+        }
+        window.until_dialog(false);
+    }
+    window.close();
+}
+
+/// Its script waits for the answer to its own; the other question is there
+/// after it.
+#[test]
+fn the_pages_own_dialog_is_over_the_question_about_a_program() {
+    let (mut window, applications, _server) = Window::with_slack(Duration::ZERO);
+    window.view.set_javascript_dialogs_override(Some(true));
+    window.click(TWO, TOP + 440.0);
+    let message = |view: &BrowserView| view.dialog().map(|dialog| dialog.message.clone());
+    // Whichever came first.
+    window.until_view("both are there", |view| {
+        let asks = view.web_contents().external_protocol_dialog().is_some();
+        asks && message(view).as_deref() == Some("Hi")
+    });
+    // Not as it was before the browser heard of the other.
+    window.view.set_window_focused(true);
+    assert_eq!(message(&window.view).as_deref(), Some("Hi"));
+    window.key(NamedKey::Enter);
+    window.until_view("the alert closes", |view| {
+        message(view).as_deref() != Some("Hi")
+    });
+    assert_eq!(window.view.dialog().unwrap().title, "Open Slack?");
+    assert_eq!(applications.last_opened(), None);
+    window.click_dialog(shell::dialog::OK);
+    window.until_opened(&applications, "slack:two");
+    window.close();
+}
+
+/// A tab opened later has it too; a page beside the tab shown, which can't
+/// ask, has nothing opened.
+#[test]
+fn every_tab_asks_for_itself() {
+    let (mut window, applications, server) = Window::with_slack(Duration::ZERO);
+    window.open_dialog(ONE);
+    window.shortcut("t");
+    assert!(window.view.dialog().is_none());
+    window.load(&server.url("/"));
+    window.until_pixel(700, 500, GREEN);
+    window.open_dialog(ONE);
+    window.click_dialog(shell::dialog::OK);
+    window.until_opened(&applications, "slack:one");
+    window.until_dialog(false);
+    // The first still asks.
+    window.view.activate(TabId(0));
+    assert_eq!(window.view.dialog().unwrap().tab, TabId(0));
+    // Gone to another page of its site, it does; elsewhere, no more.
+    window.load(&server.url("/blue"));
+    assert!(window.view.dialog().is_some());
+    window.view.navigate("about:blank");
+    window.until_dialog(false);
+
+    let mut beside = start_contents(
+        window.view.hosts_mut(),
+        TabId(9),
+        &window.viz_tx,
+        &window.host_tx,
+    );
+    let handler = ExternalProtocolHandler::new(Box::new(applications.clone()));
+    beside.set_external_protocol_handler(handler.clone());
+    window
+        .view
+        .set_external_protocol_handler_override(handler.clone());
+    window.view.add_web_view(beside);
+    let has_it = |contents: &WebContents| *contents.external_protocol_handler() == handler;
+    assert!(window.view.tabs().all(has_it));
+    assert!(!has_it(window.view.contents(TabId(9)).unwrap()));
     window.close();
 }
 
@@ -4495,7 +4709,7 @@ fn tabs_opened_every_way(shown: bool) {
             window.key(NamedKey::Enter);
         }
         until_after(&mut window, tab);
-        assert!(window.view.javascript_dialog().is_none(), "way {way}");
+        assert!(window.view.dialog().is_none(), "way {way}");
         window.shortcut("w");
     }
     window.close();

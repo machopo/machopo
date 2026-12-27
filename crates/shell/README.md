@@ -52,6 +52,8 @@ UI 的深淺色跟著系統，系統切換時跟著換；`--ui-theme=light` 或 
 
 網頁的對話框（`alert()`、`confirm()`、`prompt()`）開著時，目前的分頁上有一張卡片，按鍵都給它：Enter 是 OK，Esc 是 Cancel，Tab、Shift+Tab 在文字框和按鈕之間繞，空白鍵按下有焦點的按鈕；焦點在 Cancel 上時按 Enter，macOS 上仍然是 OK，Windows、Linux 上是 Cancel。`prompt()` 的文字框一開始全選，編輯和網址列一樣（Cmd+← 在 macOS 上是移到行首，不是上一頁）。長的訊息用滾輪捲動，最多顯示 24 行。網頁這時收不到滑鼠和鍵盤；網址列、其他分頁和所有快捷鍵照常，從網址列按 Esc 或 Tab 回到卡片。換到別的分頁、導覽到別處、關掉分頁都會關掉它（算 Cancel），只有 `alert()` 換分頁時留著。
 
+網頁要別的程式開網址時（`slack:`、`facetime:`；`mailto:` 直接開，不問），同樣的卡片寫著程式的名稱和哪個網站要開，按鈕是「Open <程式>」和 Cancel。Enter 和 Esc 都是 Cancel；剛出現的一小段時間（系統的雙擊間隔）按了不算。換到別的分頁再回來它還在；換到別的網站、關掉分頁就收掉。現在只有 macOS 會開程式。
+
 網頁進入 DOM 全螢幕（`Element.requestFullscreen()`）時：分頁列、工具列與側邊欄（含浮出側邊欄）全面隱藏，網頁鋪滿視窗（圓角歸零），關閉開啟中的下拉清單與 popup blocker 氣泡，並於互動真視窗頂部中央顯示 3 秒自動隱藏的固定深色半透明退出提示氣泡（`"Press Esc to exit full screen"`，獨立圖層疊在網頁之上、滑鼠穿透、不搶焦點；自動化模式關閉）。全螢幕期間按單次實體 `Escape`（忽略長按重複）由 Browser 端強制攔截並直接退出全螢幕，不送往網頁（網頁無法取消）；切換或關閉分頁、主框架跨文件導覽或透過系統手勢離開 OS 全螢幕時同步退出。
 
 **網址列**（有 focus 時）
@@ -155,7 +157,7 @@ UI 的深淺色跟著系統，系統切換時跟著換；`--ui-theme=light` 或 
 | `Machopo.waitForInputHandled` | 給目前的分頁的輸入都處理完（ack），而且 Tab 交給別的 process 的 iframe 的焦點落地了（或走出頁面）才回答：Browser 不扣住交接期間的輸入，接著打的字要等它才會落在新的 frame 上；分頁換了 renderer（導覽到別的網站）或輸入處理期間分頁關閉（例如 `click` 呼叫 `window.close()`）時，不再繼續等待並立即回答 |
 | `Machopo.getTitle` | 目前的分頁的標題，分頁列上顯示的（`title`） |
 | `Machopo.getCursor` | 滑鼠所在的地方的游標，用 CSS 的關鍵字（`cursor`：`default` 是箭頭、`pointer` 是手指、`text` 是 I 形；`all-scroll` 和 `move` 一樣）：網頁上是 renderer 要的，工具列上是工具列的 |
-| `Machopo.getJavaScriptDialog` | 目前的分頁上顯示的網頁對話框（`dialog`，沒有是 `null`）：標題（`title`）、照卡片上顯示的文字（`message`，太長的截短）、按鈕的位置（`ok`、`cancel`，視窗的 CSS px；`alert()` 沒有 `cancel`）。只問 DevTools、沒有顯示的不算 |
+| `Machopo.getDialog` | 目前的分頁上顯示的對話框：網頁的，或要不要開別的程式的（`dialog`，沒有是 `null`）：標題（`title`）、照卡片上顯示的文字（`message`，太長的截短）、按鈕的位置（`ok`、`cancel`，視窗的 CSS px；`alert()` 沒有 `cancel`）。只問 DevTools、沒有顯示的不算 |
 | `Machopo.getRendererBudgets` | Browser 替每個 renderer 留著的東西照它的預算記的帳：每個還在的 renderer，和已經結束、但記在它身上的還沒還清的（`renderers`：`rendererId`、有自己的 process 時的 `pid`、`ended`、`budgets`：每一項的 `name`（`blobs` 是它建立、還有人拿著的 blob，位元組；`playingSounds` 是它同時在播的聲音，幾條）、`used`、`peak`、`limit`）。Chrome 沒有這種預算 |
 | `Machopo.queryElement` | `selector` 在 `frame`（frame 的 id，沒給是頁面自己）的文件裡找到的元素：視窗座標的框（沒有框是 `null`）和 `textContent`，以及網頁 view 在視窗裡的位置、視窗的 scale。在 renderer 裡是 WebDriver 的一個原生指令（不跑頁面的 script），和 WebDriver 的方法走同一條路送到 frame 的文件所在的 renderer |
 | `Machopo.scrollIntoViewIfNeeded` | 把 `frame` 裡的元素捲進畫面（在它的 frame 裡，再把外面每一層 iframe 捲進來，到它的 renderer 最上面那一層為止），畫出捲完的 frame 之後回答 |
@@ -163,6 +165,8 @@ UI 的深淺色跟著系統，系統切換時跟著換；`--ui-theme=light` 或 
 | `Machopo.setBlockPopups` | 覆寫整個視窗（現有與之後開啟的分頁）是否封鎖無手勢彈出視窗（`enabled`），供自動化情境驗證 popup blocker |
 | `Machopo.setStorageAccessPrompts` | 覆寫整個視窗（現有與之後開啟的分頁）是否啟用互動式 Storage Access 權限氣泡（`enabled`；自動化模式預設關閉採 fail-closed），供情境驗證權限氣泡 |
 | `Machopo.setJavaScriptDialogs` | 覆寫整個視窗（現有與之後開啟的分頁）是否顯示網頁的 `alert()`、`confirm()`、`prompt()`（`enabled`；自動化模式預設不顯示，只有開了 `Page` 的 session 回答得了），供情境照使用者的方式回答：對話框開著時網頁停住，問網頁的方法都要等它關掉 |
+| `Machopo.registerApplication` | 有一個叫 `name` 的程式認得 `scheme`（小寫）的網址。只是假裝有：之後整個視窗的分頁都不問系統，要它開的網址只記下來。沒有登記時，自動化的分頁當成沒有程式認得任何 scheme |
+| `Machopo.getLaunchedUrl` | 登記的程式最後一次要開的網址（`url`，沒有是 `null`） |
 | `Machopo.setPermission` | 把權限 `name`（`site::PermissionName` 有的：`"storage-access"`、`"screen-wake-lock"`、`"clipboard-read"`、`"clipboard-write"`；其他是 `INVALID_PARAMS`）設成 `state`（`"granted"` / `"denied"` / `"prompt"`），每個分頁相符的 frame 都會收到 `PermissionStatus` 的 `change`。`storage-access` 可顯式給成對 `embeddedSite` + `topLevelSite` 或依 `frame` 自動推導（沒有 `frame` 是最上層，它一定有權限，沒有東西可設；同站的 iframe 也一定有，設了只改 `query()` 的回答），改為非 `"granted"` 時立即撤銷存活分頁授權；其他的是當前 session／`frame` 的 origin 的，只在記憶體裡。`reset: true` 全部恢復原狀，連同持久化與存活分頁的 Storage Access 授權 |
 | `Machopo.executeScript` | session 的分頁的 top-level 文件（或 `frame` 的文件）裡，`script` 當成 async 函式的本體，用 `args`（WebDriver 的 JSON，參照換回元素和 window）呼叫；`async: true` 時最後多一個函式，第一次被呼叫時 settle。settle 之後回答 JSON clone 的值，reject 是 `javascript error` |
 | `Machopo.findElements` | `using`（`css selector`、`tag name`）和 `value` 找到的元素，從文件或 `element` 開始，照樹的順序；`querySelectorAll` 的 selector 錯了是 `invalid selector`，`link text`、`partial link text`、`xpath` 是 `unsupported operation`，不認得的方式是 `invalid argument` |

@@ -135,12 +135,17 @@ pub enum Command {
     /// Until the active tab's title, as its tab shows it (its URL while
     /// the page has none), is this (Chromium's `TitleWatcher`).
     WaitTitle(String),
-    /// Until the page's dialog shows, its message this, or, `None`, until
-    /// none shows.
+    /// Until the tab shows a dialog, its message this, or, `None`, until
+    /// it shows none.
     WaitDialog(Option<String>),
-    /// The primary button down and up on a button of the page's dialog, once
+    /// The primary button down and up on a button of the tab's dialog, once
     /// it shows.
     ClickDialog(DialogButton),
+    /// From now on there is a program called `name` that opens the URLs of
+    /// `scheme`; it only says which it was to open.
+    RegisterApplication { scheme: String, name: String },
+    /// Until such a program had to open this URL, and none after it.
+    WaitLaunched(String),
     /// Until the element's text or box is other than when the wait began,
     /// or, right after input, than before the input.
     WaitChange(String),
@@ -177,7 +182,7 @@ pub enum Command {
     Frame(Option<String>),
 }
 
-/// A button of the page's dialog.
+/// A button of the tab's dialog.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DialogButton {
     Ok,
@@ -421,6 +426,17 @@ fn parse_command(name: &str, rest: &str) -> Result<Vec<Command>, String> {
             "cancel" => DialogButton::Cancel,
             _ => return Err(format!("`click-dialog` is `ok` or `cancel`, not {rest:?}")),
         }),
+        "register-application" => {
+            let (scheme, name) = trailing_quoted(rest)?;
+            if scheme.is_empty() {
+                return Err("`register-application` needs a scheme".into());
+            }
+            Command::RegisterApplication {
+                scheme: scheme.to_owned(),
+                name,
+            }
+        }
+        "wait-launched" => Command::WaitLaunched(quoted(rest)?),
         "wait-change" => Command::WaitChange(nonempty("a selector")?),
         "scroll-to" => Command::ScrollTo(nonempty("a selector")?),
         "wait-busy" => {
@@ -945,6 +961,8 @@ mod tests {
                 "wait-dialog none\n",
                 "click-dialog ok\n",
                 "click-dialog cancel\n",
+                "register-application slack \"Slack \\\"4\\\"\"\n",
+                "wait-launched \"slack://open\"\n",
                 "wait-change #clock\n",
                 "scroll-to #far .item\n",
                 "capture before\n",
@@ -973,6 +991,11 @@ mod tests {
                 Command::WaitDialog(None),
                 Command::ClickDialog(DialogButton::Ok),
                 Command::ClickDialog(DialogButton::Cancel),
+                Command::RegisterApplication {
+                    scheme: "slack".into(),
+                    name: "Slack \"4\"".into()
+                },
+                Command::WaitLaunched("slack://open".into()),
                 Command::WaitChange("#clock".into()),
                 Command::ScrollTo("#far .item".into()),
                 Command::Capture {
@@ -1217,6 +1240,9 @@ mod tests {
             r#"wait-dialog "a tab\t""#,
             "click-dialog",
             "click-dialog OK",
+            "register-application slack",
+            r#"register-application "Slack""#,
+            "wait-launched slack:a",
             r#"type "two\nlines""#,
             "click",
             "click-at 1",

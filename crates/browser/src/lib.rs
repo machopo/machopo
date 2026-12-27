@@ -44,6 +44,7 @@ mod cookie_crypto;
 mod cross_origin_opener_policy;
 mod debug_urls;
 mod dom_storage;
+mod external_protocol_handler;
 mod font_data_service;
 mod frame_lifecycle;
 mod frame_tree;
@@ -92,6 +93,9 @@ pub use cookie_crypto::{
     failing_cookie_crypto, mock_cookie_crypto, mock_cookie_crypto_with_key, system_cookie_crypto,
 };
 pub use dom_storage::{CommitOptions, DomStorageContext, DomStorageLimits, OpenAnswer, ToRenderer};
+pub use external_protocol_handler::{
+    ExternalProtocolDelegate, ExternalProtocolDialog, ExternalProtocolHandler,
+};
 pub use frame_tree::{FrameTree, FrameTreeNodeId, MAX_TAB_SRCDOC_BYTES};
 pub use gpu_host::{
     CopyOutputCallback, GpuConnected, GpuFallBack, GpuHost, GpuHostEvent, GpuHostOutcome,

@@ -100,12 +100,22 @@ libc.workspace = true
 media_platform.workspace = true
 sunaba.workspace = true
 objc2.workspace = true
-# The system's double-click interval (`mouse`), and how often what is on the
-# pasteboard changed and who may read it (`window`).
+# The system's double-click interval (`mouse`), how often what is on the
+# pasteboard changed and who may read it (`window`), and the programs that
+# open other programs' URLs (`external_protocols`).
 objc2-app-kit = { version = "0.3", default-features = false, features = [
     "std",
     "NSEvent",
     "NSPasteboard",
+    "NSRunningApplication",
+    "NSWorkspace",
+    "block2",
+] }
+objc2-foundation = { version = "0.3", default-features = false, features = [
+    "std",
+    "NSFileManager",
+    "NSString",
+    "NSURL",
 ] }
 
 # The system colors (`system_colors`): the registry, through a safe API.

@@ -23,6 +23,7 @@ mod cross_origin_isolation;
 mod cross_origin_opener_policy;
 mod devtools_session;
 mod dom_storage;
+mod external_protocols;
 mod fake_renderer;
 mod fullscreen;
 mod gpu_message_fuzz;

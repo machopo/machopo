@@ -115,7 +115,7 @@ test = ["cargo", "test", "-q", "-p", "browser", "--test", "it", "--", "javascrip
 [[mutant]]
 name = "the page hears no input though nothing is over it"
 file = "crates/browser/src/web_contents.rs"
-from = '''        if self.dialogs.embedder_shows().is_some() {
+from = '''        if self.dialogs.embedder_shows().is_some() || self.external_protocols.dialog().is_some() {
             return self.input_router.ignore_input_event'''
 to = '''        if self.dialogs.shown().is_some() {
             return self.input_router.ignore_input_event'''
@@ -124,7 +124,7 @@ test = ["cargo", "test", "-q", "-p", "browser", "--test", "it", "--", "javascrip
 [[mutant]]
 name = "the page hears input under a dialog"
 file = "crates/browser/src/web_contents.rs"
-from = '''        if self.dialogs.embedder_shows().is_some() {
+from = '''        if self.dialogs.embedder_shows().is_some() || self.external_protocols.dialog().is_some() {
             return self.input_router.ignore_input_event'''
 to = '''        if false {
             return self.input_router.ignore_input_event'''
@@ -133,7 +133,7 @@ test = ["cargo", "test", "-q", "-p", "browser", "--test", "it", "--", "javascrip
 [[mutant]]
 name = "the pointer leaves the page though nothing is over it"
 file = "crates/browser/src/web_contents.rs"
-from = '''        if self.dialogs.embedder_shows().is_some() {
+from = '''        if self.dialogs.embedder_shows().is_some() || self.external_protocols.dialog().is_some() {
             let mut host'''
 to = '''        if true {
             let mut host'''
@@ -142,7 +142,7 @@ test = ["cargo", "test", "-q", "-p", "browser", "--test", "it", "--", "javascrip
 [[mutant]]
 name = "the pointer stays in the page under a dialog"
 file = "crates/browser/src/web_contents.rs"
-from = '''        if self.dialogs.embedder_shows().is_some() {
+from = '''        if self.dialogs.embedder_shows().is_some() || self.external_protocols.dialog().is_some() {
             let mut host'''
 to = '''        if false {
             let mut host'''

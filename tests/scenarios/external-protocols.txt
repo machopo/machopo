@@ -1,0 +1,109 @@
+# URLs that other programs open: the question on the page before one starts,
+# its buttons and keys, and what the program is given. The programs only
+# pretend to be there: nothing is started.
+window size=800x600
+register-application slack "Slack"
+register-application mailto "Mail"
+navigate-site a.localhost pages/external-protocols.html
+wait-loaded
+wait-text #result "nothing yet"
+
+# A link: the user is asked. Enter is Cancel, and isn't the page's.
+capture page
+click #slack
+expect-differs page
+screenshot asks now
+key Enter
+wait-dialog none
+wait-text #result "nothing yet"
+# The page stays, and has the keys again.
+type "a"
+wait-text #result "heard a"
+click #slack
+click-dialog cancel
+wait-dialog none
+click #slack
+click-dialog ok
+wait-launched "slack://open?team=a%20b"
+wait-dialog none
+
+# A letter starts nothing but itself: nobody is asked.
+click #mail
+wait-launched "mailto:someone@b.example?subject=Hello%20there"
+
+# The first of many is asked about; the others are nothing.
+click #many
+wait-text #result "asked for five"
+click-dialog ok
+wait-launched "slack://many/1"
+wait-dialog none
+click #slack
+click-dialog ok
+wait-launched "slack://open?team=a%20b"
+wait-dialog none
+
+# Another site's frame asks as itself.
+click #embed
+wait-text #result "embedded"
+frame iframe
+capture page
+click #slack
+expect-differs page
+frame top
+screenshot embedded now
+click-dialog ok
+wait-launched "slack://embedded"
+wait-dialog none
+
+# The question is its tab's: gone with it, and back with it.
+click #slack
+click-dialog cancel
+wait-dialog none
+capture page
+click #slack
+expect-differs page
+key primary+t
+wait-title "about:blank"
+wait-dialog none
+key ctrl+shift+Tab
+wait-title "Other programs"
+click-dialog ok
+wait-launched "slack://open?team=a%20b"
+wait-dialog none
+
+# It stays as the page goes on to another of its site.
+click #start
+wait-title "Started"
+screenshot started
+click-dialog ok
+wait-launched "slack://start"
+wait-dialog none
+click #again
+click-dialog ok
+wait-launched "slack://again"
+wait-dialog none
+# Not of another: the page the user sees didn't ask.
+capture page
+click #again
+expect-differs page
+navigate-site b.localhost pages/external-protocols.html
+wait-title "Other programs"
+wait-dialog none
+
+# Beside a sidebar.
+key primary+shift+,
+capture page
+click #slack
+expect-differs page
+screenshot sidebar now
+key Escape
+wait-dialog none
+
+# A page that is of no site.
+navigate pages/external-protocols.html
+wait-loaded
+click #slack
+wait-dialog "A website wants to open this application."
+screenshot no-site now
+click-dialog ok
+wait-launched "slack://open?team=a%20b"
