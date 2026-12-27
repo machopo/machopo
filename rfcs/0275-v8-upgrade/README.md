@@ -6,7 +6,7 @@
 
 ## 摘要
 
-把 machopo 的 V8 從 15.2（2026-07-29）升到 16.0，也就是 Chrome 160 的分支，取它最新的修正；順便把「V8 內部的東西放在哪裡」這種寫死的數字改成由編譯器檢查，並定下之後多久取一次修正、誰來提醒。升完、merge 之後，再打開 V8 自己的 sandbox。
+把 machopo 的 V8 從 15.2（2026-07-29）升到 16.0，也就是 Chrome 160 的分支，取它最新的修正；順便把「V8 內部的東西放在哪裡」這種寫死的數字改成由編譯器檢查，並定下之後多久取一次修正、誰來提醒。升完之後，再打開 V8 自己的 sandbox。
 
 ## 動機
 
@@ -111,12 +111,12 @@ DOM 的 heap（`elise`）和 wasm 的 heap 都在 V8 的 sandbox 外面，和 Bl
 
 1. **兩個 fork 搬到 16.0**（Linux）：V8 和 `rusty_v8` 在本機編出 debug 和 release，常數由編譯器檢查，`bindings` 的測試過。
 2. **machopo 用上它**（Linux）：其他 crate 跟著改，`soundness.md` 逐條重看，版本號換成 160，全部的測試，量快慢。
-3. **發 release、三個平台**：fork 的 CI 編三個平台，machopo 換過去；Windows 和 macOS 的測試。
+3. **發 release**：fork 的 CI 編三個平台，machopo 換過去（Linux 的測試）。
 4. **每天的 CI 提醒 V8 舊了**，和 `docs/` 的升級步驟。
 
-5. **打開 V8 的 sandbox**：三個平台，第二次量 Speedometer。
+5. **打開 V8 的 sandbox**，第二次量 Speedometer；Windows 和 macOS 的測試，連同升級的一次做完。
 
-第 3 段做完就先 merge 回 `main`，修正先到；sandbox 不和升級一起做，出錯或變慢時才分得出是哪一個造成的。第一次的 Speedometer 在第 2 段做完時量。
+整份做完才 merge 回 `main`（「已決定的事項」第 3 條）。sandbox 等第 3 段在 Linux 上做完才開始，不和升級混在一起，出錯或變慢時才分得出是哪一個造成的。第一次的 Speedometer 在第 2 段做完時量。
 
 ## 缺點
 
@@ -144,7 +144,7 @@ DOM 的 heap（`elise`）和 wasm 的 heap 都在 V8 的 sandbox 外面，和 Bl
 
 1. **升到 V8 16.0（Chrome 160 的分支）**，和 ANGLE 同一條（RFC 0273 第 7 條）。Chrome 160 預計 2027-01-05 進 Stable，之後是 Extended Stable，修正會持續最久。不選 15.8、`rusty_v8` 158.1.0 和只補 15.2：見「理由和其他做法」。
 2. **跟 Extended Stable，每個月取一次修正**，落後超過一個月每天的 CI 失敗，已經有人在利用的不等；和 ANGLE 同一套（RFC 0273 第 7 條）。不選 Stable（Chrome）：每 2 到 3 週換一次分支，每次都要重接介面、重看安全的假設。不選跟 `rusty_v8` 的 release（Deno）：最省事，但修正晚，現在最新的一版就少了 81 個。
-3. **V8 的 sandbox 也在這份做，等升級 merge 之後，是最後一段**。升級和打開 sandbox 各量一次 Speedometer，和現在的 `main` 對照。不選兩件事一次做完：修正會晚到，出錯或變慢時分不出是哪一個造成的。不選另外一份 RFC：要的比較本來就跨兩件事。
+3. **V8 的 sandbox 也在這份做，等升級做完之後，是最後一段；整份做完才 merge 回 `main`**。升級和打開 sandbox 各量一次 Speedometer，和現在的 `main` 對照。不選兩件事混在一起做：出錯或變慢時分不出是哪一個造成的。不選另外一份 RFC：要的比較本來就跨兩件事。原本定的是升級做完就先 merge，讓修正先到；同一天使用者改成不先 merge，所以在那之前 `main` 還是 15.2，沒有這些修正。
 4. **`rusty_v8` 的 90 個 commit 整理成一件事一個，再放到新版上**（第 1 段）。90 個加起來動了約 1 萬行，留下的約 4,500 行；照原樣搬有 11 個會衝突，有些是後來已經刪掉的程式，而且約每 8 週換一次分支時都要再來一遍。不選照原樣搬，也不選全部壓成一個（看不出哪段是為了什麼，上游接了其中一項也難單獨拿掉）。舊的頂端打 tag 留著，machopo 之前的 commit 釘的版本照樣拿得到。V8 的 fork 照同樣的做法。
 5. **V8 的 fork 自己維護，直接從 Chromium 的分支來，不再以 Deno 的 fork 為底**（2026-12-27，使用者決定）。`build` 也換回 Chromium 原樣的。Deno 在 V8 上的 4 個修改只留 Apple Silicon 的 `mprotect` 那一個；理由在 `details.md` 的「和 Deno 脫鉤」。`rusty_v8` 照舊以上游為底：它的 Rust 介面是上游在維護的，我們用得上。
 6. **Turbolev（V8 新的最高一級編譯器）照 V8 16.0 的預設，不開**（2026-12-27）。它在 V8 的 `main` 上從 2026-12-15 起預設開，下一次換分支時就有。不選現在打開：Chrome 160 自己的預設也沒開，只在試；編譯器的錯誤常常就是漏洞，預設關著的功能，修正不一定送回 16.0。不選先量再決定：變快了風險也還在。Chrome for Testing 會套用 Chrome 正在試的設定，所以和它比的數字，它那一側是開著的。
