@@ -268,7 +268,7 @@
 
 2026-12-27，Windows 11（build 26300），RX 7900 XTX。
 
-**第 1 段的 branch 在 Windows 上**（`346c805c`）
+**第 1 段的 branch 在 Windows 上**（`d9d41fcf`）
 
 - `cargo test --workspace`：10,613 個通過，1 個失敗，12 個略過。失敗的是 `gl_angle` 的 `a_draw_beyond_the_buffers_end_sees_nothing_of_anothers`（`GL_CONTEXT_LOST`，單獨跑 3 次都一樣），是 RFC 0273 的，這份沒有動到，記在那邊。
 - `test.py scenarios` 169 次都過；`cargo fmt --check`、clippy 和 `sanity.py` 都過。
@@ -417,7 +417,7 @@
 
 2026-12-27，Fedora 45、Radeon 890M。
 
-- **1、2 兩段的程式在 Linux 上**（`3f3afbd9`；那兩段只用 `cargo clippy --target` 看過 Linux 的部分）：`cargo test --workspace` 10,686 個通過，0 個失敗，13 個略過。沒有要修的。
+- **1、2 兩段的程式在 Linux 上**（`6839e6b1`；那兩段只用 `cargo clippy --target` 看過 Linux 的部分）：`cargo test --workspace` 10,686 個通過，0 個失敗，13 個略過。沒有要修的。
 - 系統的 `libavcodec` 的原型：`details.md` 的「系統的 `libavcodec`：原型」。
 
 ### 3a：Linux 的 AAC，和用 CPU 解的 H.264
@@ -552,6 +552,14 @@
 - 上表用它重跑一次，結果一樣。`media` 和 `media_ffmpeg` 只跑了系統的和 9.0.3 的 `libavcodec`，最後一列沒有重跑：那兩項看的是系統的 FFmpeg。
 - `master` 上 12 月 23 日之後和 VP9 有關的三個修正沒有帶進來，`release/9.1` 也還沒有：`df5b32256b`（換解碼器之前等 VA-API 的最後一張）只有用多條執行緒時才需要，我們交給顯示卡的只用一條；`bc3004a256`（解完之後回報的格式是舊的）我們不看那個值，倒回去一定從關鍵畫面開始；`ff2139650f` 是我們沒用的選項。
 
+**接到 `main` 後面**（2026-12-27，`main` 多了 RFC 0273 的 macOS 和 Windows）
+
+- 先合進 `main`，Windows 和 macOS 之後在 `main` 上測（使用者決定的）。八個檔案有衝突，都是兩邊各加了東西；比對過前後的改動，沒有少。
+- 整個專案 10,714 個通過（單元和整合測試 10,701 個、文件測試 13 個），13 個略過，沒有失敗；clippy、`sanity.py` 的八項、給 macOS 和 Windows 編的部分也過（多了 `viz_platform` 和 `gl_angle`）。完整的 `libavcodec` 和顯示卡的那幾列重跑過，一樣。
+- 五個測試程式同時跑的那一次，有兩個偶發的失敗，單獨跑 60 次和 30 次都過，都是 `main` 上本來就有的，程式沒有錯：
+  - `blob_storage` 的 `reader_item_streams_slices_composites_errors_and_releases_lease_before_closed_by`：讀完最後一段就檢查租約放掉了沒，背景的讀取工作還差一步才放。要改成等它（同一個檔案的 `wait_dropped`）。
+  - `shell` 的 `event_loop::a_parser_parses_on_while_responses_keep_coming`：單獨跑 5 秒，CPU 被搶到五倍時 23 秒，那一次超過 30 秒的期限。
+
 **mutation test**：38 條，抓到 35 條，補了一個測試之後都抓到。
 
 | 在哪裡 | 沒抓到的，最後怎麼處理 |
@@ -566,7 +574,7 @@
 - `viz` 裡代替顯示卡的 H.264 解碼器沒有測試比對過畫面：`browser` 的那一個比了，但是在只有 OpenH264 的電腦上會跳過。補了一個 `viz` 自己的。
 - `scripts/fuzz_runner_test.py` 還在找四個 fuzzer。它不在 `cargo test` 裡，CI 才跑；這次有跑到。
 
-**Windows 和 macOS 要測的**（換到 `grempreg` 的新 release 之後，各跑一次；3a、3b 沒有試的也在裡面）
+**Windows 和 macOS 要測的**（在 `main` 上，各跑一次；3a、3b 沒有試的也在裡面）
 
 - 兩個平台：`cargo test --workspace`。特別看 `media`、`media_ffmpeg`、`viz` 和 `shell` 的 `renderer_sandbox`：標準答案換成了 `.pictures`，代替顯示卡的解碼器換成了系統的，`shell` 的那幾個檔案在 Linux 上編不了。
 - 兩個平台，用顯示卡，一次一個、沒有別的影片在播的時候：`cargo test -p viz --lib by_the_gpu -- --ignored --test-threads=1`、`cargo test -p shell --test it accelerated_video -- --ignored`。
