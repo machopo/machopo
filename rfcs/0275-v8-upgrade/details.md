@@ -47,15 +47,51 @@ Extended Stable 的分支上修正不少：15.6 在 2026 年 11 月有 47 個、
 
 沒有衝突不表示對：下面兩節是合併看不出來的。
 
+## 和 Deno 脫鉤
+
+V8 和 `build` 以前用的是 Deno 改過的版本，那兩份只跟到 15.8。逐一看過 Deno 的修改，需要的才留：
+
+| 修改 | 怎麼處理 |
+| --- | --- |
+| V8：Apple Silicon 上 `mprotect` 會失敗，V8 卻當成錯誤 | 留著，macOS 要靠它 |
+| V8：`rusty_v8` 的目錄結構裡，googletest 的設定會重複宣告 | 不用：`.gn` 的 `root_patterns` 只載入我們要編的目標 |
+| V8：讓編好的 V8 能連進共享函式庫（`V8_TLS_USED_IN_LIBRARY`） | 不用：machopo 只連執行檔。關掉之後在 Linux 上讀「目前的 isolate」不必經過函式呼叫，和 Chrome 一樣 |
+| V8：riscv 的一個警告 | 不用：不是我們的平台 |
+| `build`：產生 `gclient_args.gni` 和 `LASTCHANGE.committime` | `build.rs` 在 `gn gen` 之前寫（`machopo/gclient_files.py`），`build` 的 `.gitignore` 本來就忽略它們 |
+| `build`：bindgen 那一步看到環境變數 `TARGET` 就停 | `build.rs` 執行 ninja 時拿掉它 |
+| `build`：musl、Windows 的 ARM | 不用：不是我們的平台 |
+| `build`：Windows 的 SDK 退回 GitHub 的機器有的那一版 | 不用：CI 裝 Chromium 指定的那一版，和 ANGLE 的 fork 一樣 |
+
+V8 16.0 新用了 BoringSSL（只為了 SHA-256）：用 V8 給的開關關掉，換成它自己的實作，因為 machopo 連的 aws-lc 有同名的函式。
+
+`rusty_v8` 為 Deno 和 Node 改掉的 V8 設定也回到 V8 的預設，也就是 Chrome 的：
+
+| 設定 | Deno 為什麼要 | 拿掉的好處 |
+| --- | --- | --- |
+| `v8_enable_javascript_promise_hooks` | `node:async_hooks` | promise 的每一步少檢查一個開關。fork 裡測它的兩項測試標成 `#[ignore]` |
+| `v8_promise_internal_field_count = 1` | 同上 | 每個 promise 少一格 |
+| `v8_array_buffer_internal_field_count = 2`、`v8_array_buffer_view_internal_field_count = 2` | Node 的 `Buffer` | 每個 `ArrayBuffer` 和 view 少兩格 |
+| `v8_enable_private_mapping_fork_optimization` | `fork()` 之後不複製 heap | machopo 不 `fork()` |
+
+編好的函式庫不帶除錯資訊（`symbol_level = 0`）：Chromium 原本的 `build` 在 `symbol_level = 1` 時會多寫內嵌函式的行號，函式庫是 381 MB，而 V8 的機器碼只有 43 MB；拿掉後是 153 MB，比現在用的 217 MB 小。函式的名字還在，crash 的 stack 和 `perf` 照樣看得懂。
+
+其他工具也用 V8 的 `DEPS` 指定的，不用另外裝：編譯器和 bindgen 要的 libclang 都由 `build.rs` 下載。所有 submodule 用 `rusty_v8` 本來就有的 `tools/update_deps.py` 換到 `DEPS` 的 commit。
+
 ## 介面的變化
 
-15.8 到 16.0，`rusty_v8` 158.1.0 的 `binding.cc` 用到、16.0 拿掉或改了的（對過標頭檔，還沒有編過，編的時候可能再多）：
+15.8 到 16.0 之間，`rusty_v8` 158.1.0 用到而 V8 改了的。編譯器會說的：
 
-- `Context::SetEmbedderData`、帶 tag 的 `SetAlignedPointerInEmbedderData`：換成新的名字。embedder data 也搬進了 `NativeContext` 裡。
+- `Context::SetEmbedderData`、帶 tag 的 `SetAlignedPointerInEmbedderData`：換成新的名字。
 - callback info 的 `Data()`：回傳的型別從 `Value` 變成 `Data`。
-- `ArrayBufferView::Buffer()`：換成 `GetBuffer()`，回傳 `ArrayBufferBase`，不一定是 `ArrayBuffer`。
-- `RegExp::Exec`：回傳的型別從 `Object` 變成 `Value`。
+- `ArrayBufferView::Buffer()`、`WasmMemoryObject::Buffer()`：換成 `GetBuffer()`，回傳 `ArrayBufferBase`，不一定是 `ArrayBuffer`。
+- `RegExp::Exec`：回傳的型別從 `Object` 變成 `Value`，沒有符合時是 `null`。
 - `IndexedProperty…CallbackV2` 這幾個型別的名字：拿掉了，用沒有 `V2` 的。
+
+編得過、跑測試才看得到的：
+
+- context 的 embedder data 固定 5 格（V8 的 `v8_embedder_data_array_size`），不再自動長大；`rusty_v8` 自己用掉兩格。machopo 只用 `rusty_v8` 的 slot，不受影響。
+- `v8::External` 的指標帶型別的標記，V8 會檢查，fast API 只認其中一個：`binding.cc` 一律用那一個。machopo 兩樣都沒用。
+- 串流編譯 WebAssembly 完成時，V8 改在自己的 task 裡通知，不在 `finish()` 裡。machopo 不用串流編譯。
 
 上游 `rusty_v8` 在 152.2.0 到 158.1.0 之間加的、可能擋下我們用法的：
 
