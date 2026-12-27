@@ -500,7 +500,7 @@ Ladybird 接 Media Foundation 和 D3D12 時碰到的（`72ac7cfa1d`），做的�
 
 ## Linux 系統的 FFmpeg 不是同一個
 
-2026-12-26 查的，沒有在 Linux 上試。版本是 Repology 記的。
+2026-12-26 查的；試的結果在下一節。版本是 Repology 記的。
 
 | 發行版 | FFmpeg | `libavcodec` | H.264 |
 | --- | --- | --- | --- |
@@ -519,27 +519,27 @@ Ladybird 接 Media Foundation 和 D3D12 時碰到的（`72ac7cfa1d`），做的�
 - Fedora 的 Firefox 套件建議一起裝 `ffmpeg-free`。它的 `libavcodec` 沒有 FFmpeg 自己的 H.264，但是接了 OpenH264，並且建議一起裝 Cisco 的那一份；沒裝時是一個空的代替品，解不了。
 - Firefox 優先用 FFmpeg 自己的，沒有才用 OpenH264（`media.ffmpeg.allow-openh264`，只有 Nightly 預設關著，註解說它有些影片解得不對）。
 - 授權：OpenH264 編好的那一份由 Cisco 散布，授權費由 Cisco 付。
-- OpenH264 的 README 只寫 Constrained Baseline，但是 2.0.0 起的發行說明有 Main 和 High 的 B-frame。X 用的 Main 和 High 它解不解得對，沒有試。
+- OpenH264 的 README 只寫 Constrained Baseline，但是 2.0.0 起的發行說明有 Main 和 High 的 B-frame。X 用的 Main 和 High 它解得對多少，看下一節。
 - 裝了 RPM Fusion 的 `ffmpeg` 或 `libavcodec-freeworld` 時，就是 FFmpeg 自己的，也才能用顯示卡解：`configure` 裡 VA-API 的 H.264 要有 FFmpeg 自己的 H.264 解碼器。
 
 所以顯示卡解不了時說播不了的話，同一台 Fedora 上 Firefox 播得了、machopo 播不了；用系統的 `libavcodec` 就和它一樣。
 
 要做的：
 
-- **接它的程式**：只用 CPU 解的一份就夠四版用，用顯示卡解的要每一版各一份（下面）。
-- **每個 renderer 和 GPU process 都要在進 sandbox 之前載入**，和現在的 libva 一樣（RFC 0270）。`libavcodec` 會再拉進很多別的：Debian 13 的直接依賴 36 個套件。多花的時間和記憶體沒有量。
+- **接它的程式**：四版用一份，加一張欄位位置的表（下一節）。
+- **每個 renderer 和 GPU process 都要在進 sandbox 之前載入**，和現在的 libva 一樣（RFC 0270）。`libavcodec` 會再拉進很多別的：Debian 13 的直接依賴 36 個套件。多花的時間和記憶體看下一節。
 - **兩份 FFmpeg 在同一個 process 裡**：我們的是靜態連結的，另外還自己定義了 `va` 開頭的函式，系統的會不會叫錯要試，Alpine 這種用 musl 的尤其是（Ladybird 在那裡當掉過）。
 - **CI 在每個發行版的容器裡各跑一次**，CPU 解的不用顯示卡。
 - **沒裝或太新時**：`canPlayType()` 說播不了，安裝說明寫要裝什麼。
 
-**複雜的大多是用顯示卡解的那一半**（看的是 Ladybird 的程式和四版的 `frame.h`）：
+**複雜的大多是用顯示卡解的那一半**（看的是 Ladybird 的程式和四版的標頭）：
 
 | | 只用 CPU 解 | 也用顯示卡解（VA-API） |
 | --- | --- | --- |
-| 碰到的結構 | `AVFrame` 和 `AVPacket` 開頭的幾個欄位，四版的位置一樣；其他的用 FFmpeg 的函式讀寫（`av_opt_*`） | `AVCodecContext`、`AVFrame` 後面的欄位和 VA-API 的結構，每一版不同 |
-| 要編幾份 | 一份，載入時檢查欄位的位置對不對，不對就當成沒有 | 每一版各一份（Ladybird 也是） |
-| FFmpeg 出新的大版本 | 檢查過、把收的上限加一 | 再加一份綁定 |
-| 要在哪裡載入 | 只有 renderer | renderer 和 GPU process |
+| 碰到的結構 | `AVFrame` 和 `AVPacket` 開頭的幾個欄位，四版的位置一樣；其他的用 FFmpeg 的函式讀寫（`av_opt_*`） | 另外還有 `AVCodecContext`、`AVFrame` 後面和 `AVHWDeviceContext` 的幾個欄位，位置分成三種 |
+| 要編幾份 | 一份，載入時檢查欄位的位置對不對，不對就當成沒有 | 一份加一張表。Firefox 和 Ladybird 是每一版各編一份，原本以為我們也要 |
+| FFmpeg 出新的大版本 | 檢查過、把收的上限加一 | 再加一列 |
+| 要在哪裡載入 | 看放在哪裡解 | GPU process |
 | 在 CI 上測得到嗎 | 可以，每個發行版一個容器 | 要有顯示卡 |
 | 失去什麼 | AMD、Intel 的 H.264 從顯示卡退回 CPU，比較耗電，4K 可能跟不上；VP9 照舊用顯示卡 | — |
 
@@ -550,6 +550,57 @@ Ladybird 接 Media Foundation 和 D3D12 時碰到的（`72ac7cfa1d`），做的�
 - FFmpeg 每出一個大版本就要跟，Arch 這種滾動更新的會最先壞：沒跟上之前，H.264 在那裡播不了。
 - 安全修正跟著發行版，我們的 fork 先挑進來的那些它不一定有。
 - 每台電腦的 FFmpeg 不同，出問題時要先問是哪一版。
+
+## 系統的 `libavcodec`：原型
+
+`prototype/linux/`，2026-12-27，Fedora 45、Ryzen AI 9 HX 370、FFmpeg 9.0.3（`libavcodec` 63）。比兩種：Fedora 預設的 `libavcodec-free`（H.264 由 OpenH264 2.6.0 解），和 RPM Fusion 的 `libavcodec-freeworld`（FFmpeg 自己的）。標準答案是後一種解的。
+
+**在 renderer 的 sandbox 裡能用**，設定不用改，條件是進去之前先載入；沒有先載入就找不到檔案。載入時不會多出 thread 或開著的檔案。
+
+**像素**，自己用 x264 編的影片（Baseline、Main、High，2 × 2 到 4096 × 2304）和 WPT 的：
+
+| 影片 | Fedora 預設的 |
+| --- | --- |
+| 沒有 B-frame 的 | 每個 byte 相同，20 秒中間沒有 key frame 的也是 |
+| 有 B-frame 的 | 張數和時間都對，像素差一點點，下一個 key frame 之前會越差越多：一般約 45 dB 以上，最差的一段（20 秒沒有 key frame）36 dB |
+| 交錯的、10-bit | 一張都沒有，每一包都說錯 |
+
+**CPU**，每張幾 ms，自己做的影片：
+
+| | Fedora 預設的，1 條或 3 條 thread | 完整的，1 條 | 完整的，3 條 |
+| --- | --- | --- | --- |
+| 1080p | 11 | 5.3 | 2.0 |
+| 4K | 38 | 17 | 6.4 |
+
+- OpenH264 沒有用到多條 thread，4K 每秒 30 張跟不上。
+- 完整的經過 VA-API 解同一段 1080p（10 秒）用 0.2 秒的 CPU，自己解要 1.9 秒。預設的沒有 VA-API 的 H.264，指定了也是用 CPU 解。
+- 改壞的封包：完整的 27,000 個、預設的 18,000 個，都有回答，之後從頭解都和原來一樣多張。預設的壞了一個之後，到下一個 key frame 之前全部說錯，所以那一項看到的不多。
+
+**載入的代價**，每個 process：
+
+| | |
+| --- | --- |
+| 時間 | 8 到 17 ms，多半 14 ms |
+| 自己的記憶體 | 約 3 MB |
+| 帶進來的函式庫 | 約 105 個 |
+
+- 改用 `RTLD_LAZY` 一樣慢：Fedora 的函式庫都編成一載入就要對好符號（約兩萬個）。
+- 載入一次之後再 `fork` 出來的，1.1 ms、52 kB。Chromium 在 Linux 上的 renderer 就是這樣起來的（zygote），我們沒有。
+- 比較：啟動一個 renderer 原本約 12 ms（`../0124-cross-site-process-swap/details.md` 的「量的：啟動一個 renderer process 要多久」）。
+
+**四個大版本的欄位**（用 6.1.2、7.1.2、8.1、9.1 的標頭編出來的位置）：
+
+| | 60 | 61 | 62、63 |
+| --- | --- | --- | --- |
+| `AVPacket` 的 `pts`、`data`、`size`；`AVFrame` 的 `data`、`linesize`、`width`、`height`、`format`、`pts` | 一樣 | 一樣 | 一樣 |
+| `AVCodecContext` 的 `opaque` | 48 | 48 | 48 |
+| `width`、`height` | 116、120 | 116、120 | 112、116 |
+| `pix_fmt`、`sw_pix_fmt` | 136、712 | 140、144 | 136、140 |
+| `get_format`、`hw_device_ctx` | 152、864 | 192、560 | 192、560 |
+| `AVFrame` 的 `hw_frames_ctx` | 392 | 352 | 328 |
+| `AVHWDeviceContext` 的 `hwctx` | 24 | 16 | 16 |
+
+畫面的大小、裁切、比例和色彩不用問它：`media_base` 的 `H264Stream` 從參數讀得到，macOS 和 Windows 就是這樣做的。`thread` 的數量、最大的 pixel 數、`flags` 用 `av_opt_set_int` 設。
 
 ## 其他格式也有這個問題嗎
 
