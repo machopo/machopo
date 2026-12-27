@@ -1,0 +1,53 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Bytes to and from V8's memory</title>
+<!-- What a page gets as an ArrayBuffer, in ms (the median, the least): open it
+     with a `perf` build of machopo and wait for "done". -->
+<style>body { font: 16px sans-serif } td { padding: 2px 16px 2px 0 }</style>
+<table id="table"><tr><td>working…</table>
+<script>
+const rows = [];
+function report(name, times) {
+  times.sort((a, b) => a - b);
+  rows.push([name, times[times.length >> 1].toFixed(3), times[0].toFixed(3)]);
+  console.log(...rows.at(-1));
+}
+function show(last) {
+  table.replaceChildren(...[...rows, [last]].map(row => {
+    const line = document.createElement('tr');
+    line.append(...row.map(text => Object.assign(document.createElement('td'), { textContent: text })));
+    return line;
+  }));
+}
+function time(name, count, act) {
+  const times = [];
+  for (let i = 0; i <= count; i++) {
+    const start = performance.now();
+    act();
+    if (i) times.push(performance.now() - start);
+  }
+  report(name, times);
+}
+onload = async () => {
+  for (const [w, h, count] of [[300, 150, 500], [1920, 1080, 60], [3840, 2160, 25]]) {
+    const context = Object.assign(document.createElement('canvas'), { width: w, height: h })
+      .getContext('2d', { willReadFrequently: true });
+    context.fillRect(0, 0, w, h);
+    context.getImageData(0, 0, 1, 1);
+    time(`getImageData ${w}×${h}`, count, () => context.getImageData(0, 0, w, h));
+    time(`new ImageData ${w}×${h}`, count, () => new ImageData(w, h));
+  }
+  for (const [size, count] of [[1e3, 200], [1e6, 60], [3e7, 15]]) {
+    const url = URL.createObjectURL(new Blob([new Uint8Array(size)]));
+    const times = [];
+    for (let i = 0; i <= count; i++) {
+      const start = performance.now();
+      await (await fetch(url)).arrayBuffer();
+      if (i) times.push(performance.now() - start);
+    }
+    report(`fetch ${size} bytes`, times);
+  }
+  show('done');
+  console.log('done');
+};
+</script>

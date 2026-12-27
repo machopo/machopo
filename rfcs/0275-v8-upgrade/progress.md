@@ -23,6 +23,17 @@
 | V8 的 heap 被改壞時碰不到外面 | `--sandbox-testing` 的回歸測試和我們自己的 |
 | 各自快慢多少 | `bench.py speedometer --against`，數字在 RFC 0012 的 `progress.md` |
 
+## Windows 和 macOS 要測的
+
+拉 `0275`，V8 會自己下載，不用設定什麼。修了東西就 commit 在 `0275`；結果填在這裡。
+
+| 要跑的 | 為什麼 | Windows 11 | macOS |
+| --- | --- | --- | --- |
+| `cargo test --workspace` | V8 換了版本、開了 sandbox；`renderer_sandbox`、`gpu_sandbox` 和配置器的測試都在裡面 | | |
+| `V8_FORCE_DEBUG=1 CARGO_TARGET_DIR=<絕對路徑，另一個目錄> cargo test -p bindings -p dom_js` | V8 的 `DCHECK` 只在 debug 的 V8 有 | 沒有 debug 的 V8，不用跑 | |
+| 開視窗用幾個平常的網站 | 三個平台的 V8 是分開編的 | | |
+| `perf` 的 `machopo` 開 `rfcs/0275-v8-upgrade/copies.html`，`main` 的和 `0275` 的各兩次，輪流 | 配置器向系統拿、還記憶體的方式每個系統不同，Linux 上和 `main` 差不多（下面的「真的頁面」） | | |
+
 ## 做過的檢查
 
 ### 第 1 步（2026-12-27，Linux）
@@ -75,7 +86,7 @@ machopo 連結本機編的 V8 16.0（`RUSTY_V8_ARCHIVE`）。`Cargo.toml` 和 `C
 
 **Speedometer**：和升級之前的 `main` 比，20 個 suite 的幾何平均 −2.3%，沒有一個確定變慢；每個 suite 的數字、記憶體和對 Chrome 160 的比值在 RFC 0012 的 `progress.md`。
 
-還沒做的：Windows 和 macOS（第 5 步，最後一次測完）。
+還沒做的：Windows 和 macOS（「Windows 和 macOS 要測的」）。
 
 碰到、和 V8 無關、還沒改的：
 
