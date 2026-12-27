@@ -22,7 +22,7 @@
 | 去掉除錯資訊（`strip -S`） | 159.9 MB | 54.9 MB | |
 | 符號也去掉（`strip`） | 126.3 MB | 51.0 MB | 34.0 MB |
 
-machopo 的原始碼（`git archive`，gzip）是 24.3 MB，每個 Release 都要附。
+machopo 的原始碼（`git archive`，gzip）是 24.3 MB，每個 Release 都要附。2026-12-28 是 25.8 MB，`grempreg` 的（FFmpeg 整份）是 18.2 MB；一個 Release 全部約 330 MB。
 
 2026-12-27，runner 編的 `perf` build（有 ANGLE，沒有 H.264 和 AAC）：
 
@@ -31,6 +31,8 @@ machopo 的原始碼（`git archive`，gzip）是 24.3 MB，每個 Release 都�
 | macOS | 169.6 MB | 158.4 MB | 54.3 MB |
 | Windows | 152.4 MB（除錯資訊本來就在 `.pdb`） | 152.4 MB | 57.6 MB |
 | Linux | 655.1 MB | 197.4 MB | 65.7 MB |
+
+打包好的下載檔（2026-12-27，runner，連同授權全文）：macOS 的 `.dmg` 61.7 MB，Windows 的 `.zip` 57.9 MB（另外的 `.pdb` 102.5 MB），Linux 的 `.tar.gz` 66.0 MB。
 
 GitHub 的限制是每個檔案 2 GiB、每個 Release 1000 個檔案，總大小和流量沒有上限，所以舊的不用清。
 
@@ -94,11 +96,18 @@ workflow 的 `GITHUB_TOKEN` 只能寫自己的 repo。
 
 | | 優點 | 缺點 |
 | --- | --- | --- |
-| **GitHub App**（2026-12-26 的看法） | GitHub 對長期使用的建議；每次換到的 token 一小時就過期；不綁在某個人身上 | 要建一個 App，保管它的私鑰 |
+| **`nightly-builds` 只放排程，呼叫主 repo 的 workflow**（選的，2026-12-28） | 不用任何鑰匙；workflow 和打包的程式都在主 repo、同一個 commit；cache 也有自己的 10 GB | 執行紀錄在另一個 repo；公開的 repo 60 天沒有活動，排程會被停掉（發 Release 算不算活動，沒有查到） |
+| GitHub App（2026-12-26 的看法） | GitHub 對長期使用的建議；每次換到的 token 一小時就過期；不綁在某個人身上 | 要建一個 App，保管它的私鑰 |
 | fine-grained PAT | 設定最快 | 綁在建的人身上；有期限的話到期那天會停（最長 366 天，也可以不設） |
-| workflow 放在 `nightly-builds` | 不用任何鑰匙；cache 也有自己的 10 GB | 打包的改動和程式不在同一個 commit；公開的 repo 60 天沒有活動，排程會被停掉（發 Release 算不算活動，沒有查到） |
+| 整個 workflow 放在 `nightly-builds` | 不用任何鑰匙 | 打包的改動和程式不在同一個 commit；60 天的問題同上 |
 
-不管哪一種：build 的 job 拿不到鑰匙，publish 不執行 repo 裡的程式，用到的 action 釘在 commit（`grempreg` 的做法）。
+選的那一種靠 GitHub 文件寫明的三件事（2026-12-28 查的，還沒有試過）：
+
+- 公開的 repo 的 workflow，別的 repo 可以用 `workflow_call` 呼叫。
+- 被呼叫的拿到呼叫那一方的 `github.token`，權限只能往下減、不能加。所以那邊給 `contents: write`，主 repo 的 workflow 裡除了 publish 都減成唯讀。
+- `github` 的內容都是呼叫那一方的（`github.sha` 是 `nightly-builds` 的），`job.workflow_sha` 才是 workflow 自己的 commit。checkout 用它，不能用預設的。
+
+不管哪一種：build 的 job 沒有寫入的權限，publish 不執行 repo 裡的程式，用到的 action 釘在 commit（`grempreg` 的做法）。
 
 ## runner
 
@@ -117,6 +126,8 @@ workflow 的 `GITHUB_TOKEN` 只能寫自己的 repo。
 | `macos-15` | 28 分 | 3.9 GB，沒有用到 swap | 系統的 framework |
 | `windows-2025` | 29 分 | 量不到（page file 最多用了 1.0 GB） | `VCRUNTIME140.dll`、`VCRUNTIME140_1.dll` 要附，其他的 Windows 都有 |
 | `ubuntu-22.04` | 20 分 | 5.8 GB | glibc 2.35、`libasound.so.2`、`libfontconfig.so.1`、`libgcc_s.so.1` |
+
+第 2 段再編一次（連同打包）：macOS 33 分、Windows 36 分、Linux 15 分，每次差好幾分鐘。
 
 - **macOS 的 7 GB 夠**，不用少幾條 thread、調高 `codegen-units` 或拿掉 LTO。
 - **為什麼是 `ubuntu-22.04`**：在哪一版編，要的 glibc 就差不多是那一版的。Debian 12（2.36）【推論】和 Ubuntu 22.04 打得開；在 24.04 上編最高可能要到 2.39【推論】，這兩個就打不開了。`libavcodec` 是執行時才找的，和在哪裡編無關；這兩個發行版自己的都比 60 舊（22.04 的是 58），打得開但播不了 H.264 和 AAC。

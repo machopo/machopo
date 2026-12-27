@@ -40,13 +40,13 @@ https://github.com/machopo/nightly-builds/releases/latest/download/machopo-aarch
 
 **回報問題的人**跑 `machopo --version`，得到 `machopo 0.0.1 (nightly 2026-12-26, 946beb0c)`。要找哪一天壞的，到 `nightly-builds` 的 Releases 下載那幾天的來試。
 
-**開發 machopo 的人**不用做任何事。某天沒有發佈時，看 Actions 的 `Nightly release` 是哪個平台、哪一步失敗。改到打包的東西時，手動跑同一個 workflow，它只編和試跑、不發佈。
+**開發 machopo 的人**不用做任何事。某天沒有發佈時，看 `nightly-builds` 的 Actions 是哪個平台、哪一步失敗。改到打包的東西時，在主 repo 手動跑同一個 workflow，它只編和試跑、不發佈。
 
 ## 詳細設計
 
 ### 流程
 
-主 repo 加一個 workflow `nightly-release.yml`。和現有的 `nightly.yml`（每天的測試）分開：兩個的失敗要看的東西不一樣，也不用互相等。
+主 repo 加一個 workflow `nightly-release.yml`；`nightly-builds` 只放一個很短的，定下每天幾點，呼叫主 repo 的那一個（`workflow_call`，已決定的事項第 7 條）。被呼叫的用的是呼叫那一方的 `GITHUB_TOKEN`，所以寫得進 `nightly-builds`，不用另外的鑰匙。和現有的 `nightly.yml`（每天的測試）分開：兩個的失敗要看的東西不一樣，也不用互相等。
 
 ```
 prepare ──┬─ build macOS ───┐
@@ -54,11 +54,11 @@ prepare ──┬─ build macOS ───┐
           └─ build Linux ───┘
 ```
 
-- **prepare**：定下日期（UTC）和 commit，傳給後面每一個 job。`main` 和上一個 Release 是同一個 commit 時，到這裡就結束。日期只在這裡定一次：GitHub 的排程會晚好幾個小時才開始（`details.md` 的「現況」），各 job 自己看時間的話可能跨過午夜。
+- **prepare**：定下日期（UTC）和 commit，傳給後面每一個 job。commit 是這份 workflow 自己的（`job.workflow_sha`），所以 workflow、打包的腳本和 machopo 一定是同一份。`main` 和上一個 Release 是同一個 commit 時，到這裡就結束；是別的 commit、但是那一天已經有 Release 時失敗。要附的原始碼也在這裡打包。日期只在這裡定一次：GitHub 的排程會晚好幾個小時才開始（`details.md` 的「現況」），各 job 自己看時間的話可能跨過午夜。
 - **build**：每個平台編、打包、試跑，結果留成那次執行的 artifact。
 - **publish**：三個平台都成功才跑。它只下載 artifact 再建 Release，不 checkout 也不執行 machopo 的程式，因為只有它拿得到寫 `nightly-builds` 的權限。
 
-先建 draft、傳完全部的檔案才發佈，所以 `latest` 是整份一次換過去，看不到傳到一半的。發佈時明確指定它是 latest：GitHub 的「最新」照 `created_at` 排，那是 tag 指到的 commit 的時間，而 `nightly-builds` 的 tag 全都指到同一個 commit。那個日期的 Release 已經有了就失敗，不覆蓋。
+先建 draft、傳完全部的檔案才發佈，所以 `latest` 是整份一次換過去，看不到傳到一半的；傳到一半失敗留下的 draft，再跑一次時刪掉重來。傳完之後先在 `nightly-builds` 的 `latest.txt` commit 這一版的日期和 machopo 的 commit，再發佈，tag 指到那個 commit：公開的 repo 60 天沒有活動，GitHub 會停掉它的排程。發佈時還是明確指定它是 latest。那個日期的 Release 已經有了就失敗，不覆蓋。
 
 排程在 `nightly-builds` 建好、第一次手動發佈成功之後才打開。
 
@@ -81,7 +81,7 @@ prepare ──┬─ build macOS ───┐
 
 - 檔名不帶日期，`latest/download/` 的網址才會固定。
 - 每一份都有 `licenses/`：machopo 的、執行檔裡每個 crate 的、Rust 標準函式庫、V8、FFmpeg、ANGLE 和內建字型的授權全文；和一份 `README.txt`，寫明版本、FFmpeg 的 tag 和怎麼換掉它重新編。macOS 的兩樣都在 `Machopo.app` 的 `Contents/Resources`，`README.txt` 在 dmg 裡另外有一份。
-- 每個 Release 另外有 `SHA256SUMS`，和 machopo、`grempreg` 在那個 commit 的原始碼（下面的「授權」）。GitHub 自動附的原始碼是 `nightly-builds` 自己的，不算。
+- 每個 Release 另外有 `SHA256SUMS`，和 machopo、`grempreg` 在那個 commit 的原始碼：`machopo-source.tar.gz`、`grempreg-source.tar.gz`，由 `python3 scripts/dist.py sources` 包（下面的「授權」）。GitHub 自動附的原始碼是 `nightly-builds` 自己的，不算。
 - 打包是 `python3 scripts/dist.py package`，在本機也能跑，workflow 只是叫它。少了任何一份授權、`--version` 說的不是這一天和這個 commit、Windows 的執行檔沒有圖示或 manifest、要的 C runtime 不是附上的那兩個，都停下來。
 
 為了打包，`machopo` 要多幾樣東西：`--version`、圖示、macOS 的 `Info.plist`，和 Windows 上從檔案總管打開時不要跳出 console 視窗（從終端機跑時照樣要印得出來）：執行檔裡嵌一份 manifest，`consoleAllocationPolicy` 設成 `detached`（已決定的事項第 3 條）。自己編的也嵌，和圖示用同一份 Windows 的 resource。
@@ -133,7 +133,7 @@ prepare ──┬─ build macOS ───┐
 ## 缺點
 
 - **多一件每天會壞的事**：三個平台任何一個編不過就沒有新版，要有人看。
-- **多一個 repo 和一把能寫它的鑰匙**要保管。拿到鑰匙的人能換掉大家下載的執行檔。
+- **多一個 repo**，每天有沒有發佈要到那裡的 Actions 看。沒有鑰匙要保管，但是改得了 `main` 上這個 workflow 的人，就換得掉大家下載的執行檔。
 - **會有人拿它當真的瀏覽器用**，回報的問題會變多，安全問題也會有人受影響。
 - **播不播得了 MP4 和 HLS 看那台電腦**（主要是 Linux），有人回報影片的問題時要先問系統和裝了哪一版的 `libavcodec`。
 - **第 4 段之前，macOS 和 Windows 都會警告**，使用者要自己放行。
@@ -159,18 +159,14 @@ prepare ──┬─ build macOS ───┐
 4. **profile 和自己編的 machopo 共用**（2026-12-27），照現在的，和 Servo 一樣；登入狀態是同一份。不選分開（下載檔用 `machopo Nightly`，照 Chrome 的每一種 channel 各有自己的）。代價是兩種不能同時開，要用 `--user-data-dir` 給其中一個別的資料夾；還有下載檔升級過資料庫之後，比較舊的版本打不開它（`details.md` 的「換回舊版」）。
 5. **已經有一個 machopo 開著、又從檔案總管打開一次時，先不處理**（2026-12-27）：印在終端機就結束，照現在的，從檔案總管看起來什麼都沒發生，下載頁寫明。其他啟動失敗的原因也一樣，要從終端機跑才看得到。不選跳出訊息窗（建議的），也不選照 Chrome 交給已經開著的那個。
 6. **圖示是橘底白色的 M**（2026-12-27），照網站上現在的那個，用幾何圖形畫，不用字型。在 16 像素也看得清楚，之後隨時能換。不選分頁列裡的 M（小尺寸要另外畫）和深色底、折起來的 M（網站要跟著換）。
+7. **由 `nightly-builds` 每天呼叫主 repo 的 workflow，不用鑰匙**（2026-12-28）。被呼叫的 workflow 用呼叫那一方的權限，只有 publish 那個 job 拿得到寫入的；沒有東西可以外洩，也沒有要換的。不選 GitHub App（2026-12-26 的看法）：要保管一把不會過期的私鑰。不選 PAT（Servo）：綁在一個人的帳號上，組織預設最長 366 天，忘了換就停。原本不選「workflow 放在 `nightly-builds`」，是因為打包的改動和程式不在同一個 commit；只把排程放過去就沒有這個問題。代價是執行紀錄在另一個 repo，還有它的排程會因為 60 天沒有活動被停掉，所以每次發佈都 commit 一行。比較在 `details.md` 的「怎麼寫另一個 repo」。
+8. **macOS 等不到 runner 的那天就沒有新版**（2026-12-28），一天只排一次，和 Servo 一樣；下載頁停在前一個好的版本，要補的話在 `nightly-builds` 手動跑。不選一天排三次、發過了就結束（建議的）：真的編不過的那天會失敗三次。不選另外一個 workflow 只重跑 macOS：要多給它重跑的權限，也最難測。代價是缺版的日子比較多（`details.md` 的「runner」）。
 
 ## 待決定
 
-第 3 段之前：
-
-1. **怎麼寫 `nightly-builds`**。2026-12-26 的看法：GitHub App，只裝在那個 repo、只給 contents 的寫入，鑰匙放在只有 `main` 能用的 environment 裡。另外兩種是有期限的 PAT，和把 workflow 放在 `nightly-builds` 裡（完全不用鑰匙，但是打包和程式不在同一個 commit 裡改）。
-
-   **macOS 等不到 runner 時怎麼辦**：三個平台都成功才發佈，所以等不到的那天沒有新版（`details.md` 的「runner」）。可以照舊停在前一天，或是隔一段時間自動重跑那個 job。
-
 第 4 段之前：
 
-2. **要不要付 Apple 每年 99 美元**。沒有 Developer ID 時，macOS 15 以後使用者要到「系統設定」放行；每天的簽章都不同，Keychain 多半每次更新後都會再問一次密碼。
+1. **要不要付 Apple 每年 99 美元**。沒有 Developer ID 時，macOS 15 以後使用者要到「系統設定」放行；每天的簽章都不同，Keychain 多半每次更新後都會再問一次密碼。
 
 用實測回答的（第 1 段，結果在 `details.md` 的「大小」和「runner」）：三個平台各要多久、macOS 的 7 GB 夠不夠、Windows 的執行檔要帶哪些 DLL、`ubuntu-22.04` 上編不編得過。
 

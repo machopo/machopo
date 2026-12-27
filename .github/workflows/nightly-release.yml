@@ -1,6 +1,12 @@
 # machopo for people to download, built from `main` for each platform it runs
-# on. For now it is only built, packed and tried, and the downloads kept as
-# the run's artifacts.
+# on. Started here, it is only built, packed and tried, and the downloads kept
+# as the run's artifacts.
+#
+# github.com/machopo/nightly-builds calls it every day, to publish them there:
+# the token of whoever calls is what a called workflow has, so nothing here
+# holds a key to that repository. `github` is the caller's too (its commit,
+# its repository), and `job.workflow_sha` this file's own commit, which is the
+# machopo that is built.
 #
 # Not nightly.yml, whose suites say whether `main` is right: a failure here
 # says that it doesn't build, or doesn't run at all, on some platform.
@@ -11,20 +17,86 @@ on:
     # Before it is on `main`, only a push can start it.
     branches: ["0271"]
   workflow_dispatch:
+  workflow_call:
+    inputs:
+      publish:
+        description: Publish what is built as a release of the repository that calls
+        type: boolean
+        default: false
 
 permissions:
   contents: read
 
 concurrency:
   group: nightly-release-${{ github.ref }}
-  cancel-in-progress: true
+  # One that publishes is let finish: cut short, it leaves half a release.
+  cancel-in-progress: ${{ !inputs.publish }}
 
 env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  prepare:
+    name: Which machopo this is
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    outputs:
+      day: ${{ steps.which.outputs.day }}
+      sha: ${{ steps.which.outputs.sha }}
+      commit: ${{ steps.which.outputs.commit }}
+      new: ${{ steps.which.outputs.new }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      # Said once, for every job: they may start hours apart, on two days.
+      - name: The day, the commit, and whether it is out already
+        id: which
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          SHA: ${{ job.workflow_sha }}
+          PUBLISH: ${{ inputs.publish }}
+        run: |
+          day=$(date -u +%F)
+          commit=${SHA::8}
+          new=true
+          if [ "$PUBLISH" = true ]; then
+            latest=$(gh release list --exclude-drafts --limit 100 --json name,isLatest --jq '.[] | select(.isLatest).name')
+            days=$(gh release list --exclude-drafts --limit 100 --json tagName --jq '.[].tagName')
+            if [[ $latest == *"($commit)" ]]; then
+              echo "::notice::$commit is the latest release already"
+              new=false
+            elif grep -qxF "$day" <<< "$days"; then
+              echo "::error::$day has a release already, of another commit"
+              exit 1
+            fi
+          fi
+          printf '%s\n' "day=$day" "sha=$SHA" "commit=$commit" "new=$new" | tee -a "$GITHUB_OUTPUT"
+      - if: steps.which.outputs.new == 'true'
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          persist-credentials: false
+      - name: Pack the source
+        if: steps.which.outputs.new == 'true'
+        env:
+          MACHOPO_COMMIT: ${{ steps.which.outputs.commit }}
+        run: python3 scripts/dist.py sources
+      - if: steps.which.outputs.new == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: sources
+          path: target/dist/*-source.tar.gz
+          if-no-files-found: error
+          retention-days: 7
+          overwrite: true
+
   build:
     name: ${{ matrix.target }}
+    needs: prepare
+    if: needs.prepare.outputs.new == 'true'
     strategy:
       # One platform that fails says nothing of the others.
       fail-fast: false
@@ -43,22 +115,25 @@ jobs:
             file: machopo-x86_64-unknown-linux-gnu.tar.gz
     runs-on: ${{ matrix.os }}
     timeout-minutes: 350
+    env:
+      MACHOPO_NIGHTLY: ${{ needs.prepare.outputs.day }}
+      MACHOPO_COMMIT: ${{ needs.prepare.outputs.commit }}
+      PYTHON: ${{ matrix.os == 'windows-2025' && 'python' || 'python3' }}
     defaults:
       run:
         shell: bash
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ needs.prepare.outputs.sha }}
+          persist-credentials: false
       # No build cache: the repository's 10 GB hold those of ci.yml and
       # nightly.yml, which this one's would push out.
       - uses: ./.github/actions/setup
         with:
           gpu: "true"
           third-party: "false"
-      - name: Which machopo this is
-        run: |
-          echo "MACHOPO_NIGHTLY=$(date -u +%F)" >> "$GITHUB_ENV"
-          echo "MACHOPO_COMMIT=${GITHUB_SHA::8}" >> "$GITHUB_ENV"
-          if [ "$RUNNER_OS" = Windows ]; then echo "PYTHON=python"; else echo "PYTHON=python3"; fi >> "$GITHUB_ENV"
       # `perf`, as Speedometer measures machopo: ThinLTO and one codegen unit
       # a crate, whose last steps take the most memory. `time` says how much
       # the largest process had (Windows has none).
@@ -104,9 +179,79 @@ jobs:
       - name: Try it
         run: '"$PYTHON" scripts/dist.py smoke "target/dist/${{ matrix.file }}"'
       - if: ${{ !cancelled() }}
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: machopo-${{ matrix.target }}
           path: target/dist/machopo-*
           if-no-files-found: error
           retention-days: 7
+          overwrite: true
+
+  # Only when every platform's is there, and as one: a release that is seen
+  # has all of its files. This job alone may write to the repository, so it
+  # runs nothing of machopo's.
+  publish:
+    name: Publish
+    needs: [prepare, build]
+    if: inputs.publish
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: write
+    defaults:
+      run:
+        shell: bash
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      DAY: ${{ needs.prepare.outputs.day }}
+      SHA: ${{ needs.prepare.outputs.sha }}
+      COMMIT: ${{ needs.prepare.outputs.commit }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          path: files
+          merge-multiple: true
+      - name: Whether every file is there
+        working-directory: files
+        run: |
+          cat > ../expected <<'END'
+          grempreg-source.tar.gz
+          machopo-aarch64-apple-darwin.dmg
+          machopo-source.tar.gz
+          machopo-x86_64-pc-windows-msvc-symbols.zip
+          machopo-x86_64-pc-windows-msvc.zip
+          machopo-x86_64-unknown-linux-gnu.tar.gz
+          END
+          find . -type f -printf '%P\n' | LC_ALL=C sort | diff ../expected -
+          sha256sum * | tee ../SHA256SUMS
+          mv ../SHA256SUMS .
+      - name: Draft the release
+        run: |
+          # What a try that failed halfway left, which nobody has seen.
+          case "$(gh release view "$DAY" --json isDraft --jq .isDraft || true)" in
+            true) gh release delete "$DAY" --yes ;;
+            false) echo "::error::$DAY has a release already"; exit 1 ;;
+          esac
+          cat > notes.md <<END
+          Machopo as its \`main\` was on $DAY, at machopo/machopo@$SHA. It is an experiment, built every day and tried only for whether it runs: don't use it as your main browser. What it needs and how to open it the first time: https://machopo.org/download/
+
+          | | |
+          | --- | --- |
+          | macOS, Apple silicon | \`machopo-aarch64-apple-darwin.dmg\` |
+          | Windows 11, x86-64 | \`machopo-x86_64-pc-windows-msvc.zip\` |
+          | Linux, x86-64 | \`machopo-x86_64-unknown-linux-gnu.tar.gz\` |
+
+          \`machopo-source.tar.gz\` and \`grempreg-source.tar.gz\` are the source it was built from: machopo's, and that of the FFmpeg in it (LGPL 2.1 or later). What GitHub calls "Source code" is only this repository's. The \`symbols.zip\` is for reading a crash on Windows.
+          END
+          gh release create "$DAY" files/* --draft --title "Nightly $DAY ($COMMIT)" --notes-file notes.md
+      # The release's tag is on a commit of its own, which keeps the
+      # repository active: GitHub stops the schedule of one that isn't for 60
+      # days.
+      - name: Publish it
+        run: |
+          file="repos/$GH_REPO/contents/latest.txt"
+          was=$(gh api "$file" --jq .sha)
+          tagged=$(gh api --method PUT "$file" -f message="Nightly $DAY ($COMMIT)" -f sha="$was" \
+            -f content="$(printf '%s %s\n' "$DAY" "$SHA" | base64 -w 0)" --jq .commit.sha)
+          gh release edit "$DAY" --draft=false --latest --target "$tagged"

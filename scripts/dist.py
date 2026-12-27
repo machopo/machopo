@@ -4,6 +4,7 @@ builds it every day):
 
     python3 scripts/dist.py package         # what this platform's people download, into target/dist/
     python3 scripts/dist.py smoke FILE      # whether that, or an executable, runs at all
+    python3 scripts/dist.py sources         # the source it was built from, into target/dist/
 
 `package` builds machopo as it is measured (the `perf` profile), without its
 debug info, and puts what it needs and every license beside it: a `.dmg` with
@@ -17,6 +18,9 @@ process, as its users have it, but no window (`--headless`), and opens a page
 of JS and one whose script is WebAssembly. It says what the pages hold and
 what was drawn, rather than that there was a screenshot: one of a page whose
 renderer crashed is a fine screenshot, of "This page crashed".
+
+`sources` packs machopo's and our FFmpeg's, which the LGPL has us give out in
+the place the downloads are given out in.
 
 Standard library only, and of Python 3.10, which the Linux runner that builds
 the download has. Exits non-zero on failure.
@@ -96,6 +100,11 @@ ARCHIVES = {"aarch64-apple-darwin": "machopo-aarch64-apple-darwin.dmg",
 # What the Windows executable needs that Windows doesn't have: Microsoft's C
 # runtime, which it lets anyone give out with their program.
 WINDOWS_RUNTIME = ["vcruntime140.dll", "vcruntime140_1.dll"]
+# Our FFmpeg's source, at a tag, and what a source must have for README.txt
+# to be right about it: how to build it, and with what.
+GREMPREG = "https://github.com/machopo/grempreg/archive/refs/tags/"
+SOURCES = {"machopo-source.tar.gz": ["Cargo.lock", "README.md", "crates/media_ffmpeg/build.rs"],
+           "grempreg-source.tar.gz": ["COPYING.LGPLv2.1", "README.machopo.md", "configure"]}
 
 
 def first_row(png: bytes) -> list[tuple[int, ...]]:
@@ -255,10 +264,15 @@ def check_version(said: str, day: str, commit: str) -> str:
     return said
 
 
+def grempreg_tag() -> str:
+    """The release of our FFmpeg that machopo is linked with."""
+    pinned = (ROOT / "crates" / "media_ffmpeg" / "grempreg.txt").read_text(encoding="utf-8")
+    return re.search(r"^tag (\S+)$", pinned, re.MULTILINE)[1]
+
+
 def read_me(version: str, target: str) -> str:
     """What is written beside machopo, in words."""
-    ffmpeg = re.search(r"^tag (\S+)$", (ROOT / "crates" / "media_ffmpeg" / "grempreg.txt").read_text(encoding="utf-8"),
-                       re.MULTILINE)[1]
+    ffmpeg = grempreg_tag()
     platform = {
         "aarch64-apple-darwin": "A Mac with Apple silicon. It is built for macOS 11 or later, and tried on 15.",
         "x86_64-pc-windows-msvc": "Windows 11 (x86-64). Before 24H2, a console window opens with it. The two DLLs\n"
@@ -511,6 +525,38 @@ def cmd_package(_: argparse.Namespace) -> int:
     return 0
 
 
+def check_source(archive: Path) -> None:
+    """Whether a source is all there: one folder, with what README.txt tells
+    people to use of it."""
+    with tarfile.open(archive) as file:
+        names = {entry.name for entry in file if entry.isfile()}
+    folders = {name.split("/")[0] for name in names}
+    missing = [name for name in SOURCES[archive.name] if f"{min(folders, default='')}/{name}" not in names]
+    if len(folders) != 1 or missing:
+        raise RuntimeError(f"{archive.name} has the folders {sorted(folders)}, and not {missing}")
+
+
+def cmd_sources(_: argparse.Namespace) -> int:
+    commit = os.environ.get("MACHOPO_COMMIT", "")
+    machopo, grempreg = (OUT / name for name in SOURCES)
+    try:
+        OUT.mkdir(parents=True, exist_ok=True)
+        head = subprocess.run(["git", "rev-parse", "HEAD"], cwd=ROOT, check=True, capture_output=True,
+                              text=True).stdout.strip()
+        if not head.startswith(commit):
+            raise RuntimeError(f"the source here is of {head}, not {commit}")
+        run(["git", "-C", ROOT, "archive", "--format=tar.gz", f"--prefix=machopo-{head[:8]}/", "-o", machopo, "HEAD"])
+        run(["curl", "--fail", "--silent", "--show-error", "--location", "--retry", "5", "--output", grempreg,
+             f"{GREMPREG}{grempreg_tag()}.tar.gz"])
+        for archive in (machopo, grempreg):
+            check_source(archive)
+            print(f"{archive.relative_to(ROOT).as_posix()}: {archive.stat().st_size:,} bytes")
+    except (RuntimeError, OSError, tarfile.TarError, subprocess.CalledProcessError) as error:
+        print(f"FAILED: {error}")
+        return 1
+    return 0
+
+
 def cmd_smoke(args: argparse.Namespace) -> int:
     file = args.file.resolve()
     if not file.is_file():
@@ -555,6 +601,7 @@ def main() -> int:
     smoke_parser = sub.add_parser("smoke", help="whether a machopo runs: JS, a WebAssembly script, drawing")
     smoke_parser.add_argument("file", type=Path, help="a download, or a machopo")
     smoke_parser.set_defaults(run=cmd_smoke)
+    sub.add_parser("sources", help="packs the source of machopo and its FFmpeg").set_defaults(run=cmd_sources)
     args = parser.parse_args()
     return args.run(args)
 

@@ -11,8 +11,11 @@
 | 1a 試跑的工具：`scripts/dist.py smoke` | ✅ | 2026-12-26 |
 | 1b `nightly-release.yml`：三個平台編、試跑、量時間、記憶體和大小 | ✅ 接到 RFC 0273、0274 之後的 `main` 再跑過一次 | 2026-12-27 |
 | 2a `--version`、圖示、Windows 的 console（manifest） | ✅ | 2026-12-27 |
-| 2b 授權全文、`dist.py package`，試跑解開的下載檔 | 🚧 Windows 過了；macOS 和 Linux 的打包還沒有在 runner 上跑過 | |
-| 3 發佈和下載頁 | | |
+| 2b 授權全文、`dist.py package`，試跑解開的下載檔 | ✅ 三個平台都在 runner 上打包、試跑過 | 2026-12-27 |
+| 3a 發佈的 workflow 和要附的原始碼：`nightly-release.yml` 的 prepare、publish，`dist.py sources` | ✅ 只在本機試過 | 2026-12-28 |
+| 3b 下載頁（`machopo.org` 的 repo） | ✅ 只在本機看過，還沒有上線 | 2026-12-28 |
+| 3c 建 `nightly-builds`，試著發佈一次，確認完刪掉 | | |
+| 3d 接回 `main`，第一次真的發佈，下載頁上線，打開排程 | | |
 | 4 簽章 | | |
 
 ## 驗收
@@ -24,6 +27,7 @@
 | 打包：少了授權、版本或 commit 不對、C runtime 沒有附齊就停；包起來的解得開；說放不了 VP9 或 Opus 的試跑不過 | `python3 scripts/dist_test.py` |
 | 執行檔裡的 crate 都有准許的授權和全文；存著的 V8 的授權是這一版的 | `python3 scripts/licenses_test.py` |
 | 存著的圖示就是 `icon.py` 畫的；執行檔裡有圖示和 manifest；`--version` | `python3 scripts/icon_test.py`、`cargo test -p shell --test it executable::` |
+| 附的原始碼：別的 commit、少了檔案就停 | `python3 scripts/dist_test.py`；真的：`python3 scripts/dist.py sources` |
 | 下載檔解開來跑得起來 | `python3 scripts/dist.py package`，再 `python3 scripts/dist.py smoke target/dist/<檔名>` |
 
 ## 做過的檢查
@@ -43,7 +47,7 @@
 
 ### 第 2 段
 
-2026-12-27，Windows 11（26300）、RX 7900 XTX。
+2026-12-27。前面幾項在 Windows 11（26300）、RX 7900 XTX 上，最後的在 runner 上。
 
 - **測試**：`dist_test.py` 26 個、`licenses_test.py` 10 個、`icon_test.py` 7 個都過；`shell` 加了 `executable.rs` 的 2 個和 `version_info` 的 2 個。
 - **mutation test**：`mutants-2.toml`（腳本）29 條、`mutants-2-shell.toml`（Rust）7 條，都抓到。第一次漏了 3 條，都是 `icon.py` 寫檔案的地方：測試只看存著的圖檔，沒有看它現在會寫出什麼；改成兩邊都看。
@@ -51,7 +55,21 @@
 - **像使用者一樣打開**：解開後用 `ShellExecute` 開（和按兩下一樣），只多一個 machopo 的視窗，沒有 console；browser、GPU process、renderer 都在，視窗拿到了圖示，關掉之後沒有留下 process。
 - **寫的時候改掉的**：`ubuntu-22.04` 的 Python 是 3.10，沒有 `tomllib`，兩個腳本改成不用它。連結器（`rust-lld`）不支援 `/PDBSTRIPPED`，所以 Windows 的函式名字沒辦法用小的 `.pdb` 附在下載檔裡，整份另外留。
 - **`cargo test --workspace`**：10,706 個過、2 個失敗，都不是這份改的程式。這是 Windows 換成只有 VP9 和 Opus 的 FFmpeg（RFC 0274）之後第一次跑整套。
-  - `media` 的 `player_video::a_file_may_have_pictures_that_are_broken`，每次都失敗，還沒有修：畫面整個是壞的 H.264，Linux 的解碼器說出錯，Windows 的 Media Foundation 不出聲、也不給畫面，player 就說可以播。測試期待的是 Linux 的。寫在 `docs/limitations.md` 的「影音」。
+  - `media` 的 `player_video::a_file_may_have_pictures_that_are_broken`，每次都失敗，在 `0275` 上修好了（`352b9359`）：畫面整個是壞的 H.264，Linux 的解碼器說出錯，Windows 的 Media Foundation 不出聲、也不給畫面，player 就說可以播。測試期待的是 Linux 的。`docs/limitations.md` 的「影音」還寫著它失敗，接到那個修正後面時拿掉。
   - `shell` 的 `hot_paths::a_large_message_to_another_sites_frame`，100 次有 1 次，修好了：頁面的時間粗化到 100 µs，mark 可能記得比實際早約 0.2 ms，而它前面 0.04 到 0.38 ms 才剛收到一則訊息，偶爾被算進來。現在 mark 之前先安靜 5 ms，量到的距離都在 9.6 ms 以上。RFC 0273 那次修的是另一個原因。
 - **檢查**：`cargo clippy --workspace --all-targets`、`cargo fmt --check`、`sanity.py` 的八項都過。
-- **沒有試的**：macOS 和 Linux 的打包（等 runner）；沒有裝開發工具的 Windows；Linux 桌面上的圖示。
+- **在 runner 上**（`dbfcc21f`，run 52126969371）：三個平台都打包、解開、試跑過，這次 macOS 馬上就排到機器。macOS 讀得懂 `icon.py` 寫的 `.icns`（`iconutil`）。下載檔的大小和時間在 `details.md` 的「大小」和「runner」；試跑時系統有的解碼器：macOS 和 Windows 的 runner 有 H.264 和 AAC，`ubuntu-22.04` 都沒有。
+- **沒有試的**：沒有裝開發工具的 Windows；別台 Mac 上下載回來的 dmg；Linux 桌面上的圖示。
+
+### 第 3 段
+
+2026-12-28，Windows 11。都在本機，還沒有 push、也還沒有建 `nightly-builds`。
+
+- **測試**：`dist_test.py` 28 個都過。真的包了一次原始碼（6 秒），兩份都有該有的檔案。
+- **mutation test**：`mutants-3.toml` 9 條，都抓到。第一次漏了一條：該有的檔案換成同名的資料夾也算數，補進了測試。
+- **workflow 的 shell**：從 YAML 拿出來，用假的 `gh` 跑（每次呼叫都記下來）：
+  - prepare：不發佈時不問 GitHub；第一次發佈；和上一個 Release 同一個 commit 就結束；那一天有別的 commit 的 Release 就失敗。讀 Release 的那幾行另外用真的 `gh` 對 `grempreg` 跑過。
+  - publish：少一個或多一個檔案都停在建 draft 之前；先傳完、再 commit、最後才發佈；上次留下的 draft 會刪掉重來，已經發佈的不動；`SHA256SUMS` 對得上。
+- **下載頁**：在本機用編好的網站看過三種情形。GitHub 有回答時有日期、commit、大小和 SHA-256；回答 403 時這些都不出現，連結照樣在；不准跑 JS 時三個連結都在。Windows、macOS、Linux 的 user agent 各自排在前面，手機、iPad 和 ChromeOS 不排。寬度 1280、375、320 都沒有超出去；導覽列多了一項，所以手機上「Web Platform Tests」縮成「WPT」。
+- **沒有試的**：從另一個 repo 呼叫、`job.workflow_sha`、真的建 Release 和 commit，都要等 `nightly-builds` 建好（3c）；下載頁的連結要等第一次發佈。
+- **上線時才改的**：根目錄的 `README.md` 加下載頁的連結；`docs/limitations.md` 寫 machopo 不會自己更新；拿掉 workflow 裡 push 到 `0271` 就跑的那幾行。

@@ -1,0 +1,61 @@
+# Stage 3: the source that is given out with the downloads (`scripts/dist.py sources`).
+test = ["python3", "scripts/dist_test.py"]
+timeout = 60
+
+[[mutant]]
+name = "a source with a file missing is let pass"
+file = "scripts/dist.py"
+from = '''    if len(folders) != 1 or missing:'''
+to = '''    if len(folders) != 1:'''
+
+[[mutant]]
+name = "a source of two folders is let pass"
+file = "scripts/dist.py"
+from = '''    if len(folders) != 1 or missing:'''
+to = '''    if missing:'''
+
+[[mutant]]
+name = "a folder counts as the file it should be"
+file = "scripts/dist.py"
+from = '''        names = {entry.name for entry in file if entry.isfile()}'''
+to = '''        names = {entry.name for entry in file}'''
+
+[[mutant]]
+name = "the source of another commit is packed"
+file = "scripts/dist.py"
+from = '''        if not head.startswith(commit):'''
+to = '''        if not head:'''
+
+[[mutant]]
+name = "a download that is an error page is let pass"
+file = "scripts/dist.py"
+from = '''        run(["curl", "--fail", "--silent",'''
+to = '''        run(["curl", "--silent",'''
+
+[[mutant]]
+name = "FFmpeg's source is of its branch, not of the release"
+file = "scripts/dist.py"
+from = '''             f"{GREMPREG}{grempreg_tag()}.tar.gz"])'''
+to = '''             f"{GREMPREG}machopo.tar.gz"])'''
+
+[[mutant]]
+name = "only machopo's source is checked"
+file = "scripts/dist.py"
+from = '''        for archive in (machopo, grempreg):'''
+to = '''        for archive in (machopo,):'''
+
+[[mutant]]
+name = "the folder in it doesn't say which commit"
+file = "scripts/dist.py"
+from = '''f"--prefix=machopo-{head[:8]}/"'''
+to = '''"--prefix=machopo/"'''
+
+[[mutant]]
+name = "a failure ends as a success"
+file = "scripts/dist.py"
+from = '''    except (RuntimeError, OSError, tarfile.TarError, subprocess.CalledProcessError) as error:
+        print(f"FAILED: {error}")
+        return 1'''
+to = '''    except (RuntimeError, OSError, tarfile.TarError, subprocess.CalledProcessError) as error:
+        print(f"FAILED: {error}")
+        return 0'''

@@ -2,7 +2,8 @@
 WebAssembly or its GPU process, draws something else, or crashes, and passes
 on one that does: the machopo is a stand-in that answers as told. `package`
 stops at a license that isn't there or a machopo of another version, and what
-it packs is what `smoke` unpacks; nothing is built here.
+it packs is what `smoke` unpacks; `sources` stops at another commit and at a
+source with something missing. Nothing is built or downloaded here.
 
     python3 scripts/dist_test.py [-k NAME]
 """
@@ -10,12 +11,16 @@ it packs is what `smoke` unpacks; nothing is built here.
 from __future__ import annotations
 
 import base64
+import contextlib
 import importlib.util
+import io
 import json
 import os
 import plistlib
 import queue
+import shutil
 import struct
+import subprocess
 import sys
 import tarfile
 import tempfile
@@ -305,6 +310,74 @@ class Package(unittest.TestCase):
     def test_what_is_no_download(self):
         with self.assertRaisesRegex(RuntimeError, "no download"):
             dist.unpack(self.folder / "machopo.rar", self.folder)
+
+    def test_a_source_that_is_all_there(self):
+        for name, needs in dist.SOURCES.items():
+            for file in needs:
+                (self.stage / file).parent.mkdir(parents=True, exist_ok=True)
+                (self.stage / file).write_text(file, encoding="utf-8")
+            archive = self.folder / name
+
+            def pack(*folders: str) -> None:
+                with tarfile.open(archive, "w:gz") as file:
+                    for folder in folders:
+                        file.add(self.stage, folder)
+
+            pack("a-folder")
+            dist.check_source(archive)
+            pack("a-folder", "another")
+            with self.assertRaisesRegex(RuntimeError, "has the folders"):
+                dist.check_source(archive)
+            for file in needs:
+                with self.subTest(name, without=file):
+                    (self.stage / file).unlink()
+                    pack("a-folder")
+                    with self.assertRaisesRegex(RuntimeError, file.replace(".", r"\.")):
+                        dist.check_source(archive)
+                    # Nor is a folder that is named like it.
+                    (self.stage / file).mkdir()
+                    pack("a-folder")
+                    with self.assertRaisesRegex(RuntimeError, file.replace(".", r"\.")):
+                        dist.check_source(archive)
+                    (self.stage / file).rmdir()
+                    (self.stage / file).write_text(file, encoding="utf-8")
+        with tarfile.open(archive, "w:gz"):
+            pass
+        with self.assertRaisesRegex(RuntimeError, "has the folders"):
+            dist.check_source(archive)
+
+    def sources(self, commit: str) -> tuple[int, str, list[list[str]]]:
+        """What `sources` ends with, says and runs, told to pack `commit`."""
+        ran, said = [], io.StringIO()
+        out = dist.ROOT / "target" / "dist-test"
+        self.addCleanup(shutil.rmtree, out, ignore_errors=True)
+
+        def packs(command: list) -> None:
+            command = [str(part) for part in command]
+            ran.append(command)
+            Path(command[command.index("-o" if command[0] == "git" else "--output") + 1]).write_bytes(b"packed")
+
+        with (mock.patch.object(dist, "OUT", out), mock.patch.object(dist, "run", packs),
+              mock.patch.object(dist, "check_source") as check,
+              mock.patch.dict(os.environ, {"MACHOPO_COMMIT": commit}), contextlib.redirect_stdout(said)):
+            code = dist.cmd_sources(None)
+        if code == 0:
+            self.assertEqual([call.args[0].name for call in check.call_args_list], list(dist.SOURCES))
+        return code, said.getvalue(), ran
+
+    def test_the_source_it_was_built_from(self):
+        head = subprocess.run(["git", "rev-parse", "HEAD"], cwd=dist.ROOT, check=True, capture_output=True,
+                              text=True).stdout.strip()
+        code, said, (machopo, grempreg) = self.sources(head[:8])
+        self.assertEqual(code, 0, said)
+        self.assertIn(f"--prefix=machopo-{head[:8]}/", machopo)
+        self.assertEqual(machopo[-1], "HEAD")
+        self.assertIn("--fail", grempreg)
+        self.assertTrue(grempreg[-1].endswith(f"/machopo/grempreg/archive/refs/tags/{dist.grempreg_tag()}.tar.gz"))
+        # Of another commit, nothing is packed.
+        code, said, ran = self.sources("0" * 8)
+        self.assertEqual((code, ran), (1, []))
+        self.assertIn("FAILED: the source here is of", said)
 
     def test_what_macos_reads(self):
         said = "machopo 0.0.1 (nightly 2026-12-27, d55b693b)"
