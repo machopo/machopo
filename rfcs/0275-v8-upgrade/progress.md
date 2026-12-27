@@ -7,7 +7,7 @@
 | 步驟 | 狀態 | 完成日期 |
 | --- | --- | --- |
 | 1. 兩個 fork 搬到 16.0（Linux） | ✅ | 2026-12-27 |
-| 2. machopo 用上它（Linux），第一次量 Speedometer | 🚧 | |
+| 2. machopo 用上它（Linux），第一次量 Speedometer | ✅ | 2026-12-27 |
 | 3. release 和三個平台，merge 回 `main` | | |
 | 4. 每天的 CI 提醒 V8 舊了 | | |
 | 5. 打開 V8 的 sandbox，第二次量 Speedometer | | |
@@ -36,7 +36,7 @@
 - **`machopo/make_crate_test.py`**：9 項過。
 - **還沒有做的**：Windows 和 macOS 的（第 3 步）；`machopo-release.yml` 的改動要等 push 才跑得到。
 
-### 第 2 步（Linux）
+### 第 2 步（2026-12-27，Linux）
 
 machopo 連結本機編的 V8 16.0（`RUSTY_V8_ARCHIVE`）。`Cargo.toml` 和 `Cargo.lock` 要等第 3 步的 release 才換，在那之前這條 branch 只能這樣編。
 
@@ -73,7 +73,9 @@ machopo 連結本機編的 V8 16.0（`RUSTY_V8_ARCHIVE`）。`Cargo.toml` 和 `C
 
 `list[0]` 多的在 V8 自己的 `PropertyCallbackArguments::CallIndexedGetter`（取樣：每次 12 → 26 個指令），我們的部分沒有變多，週期也沒變，不改。`firstChild` 舊版的 91 個週期應該是那一次量測的雜訊：同樣的指令數，別的成員沒有這樣的差。
 
-還沒做的：第一次 Speedometer；Windows 和 macOS（第 3 步）。
+**Speedometer**：和升級之前的 `main` 比，20 個 suite 的幾何平均 −2.3%，沒有一個確定變慢；每個 suite 的數字、記憶體和對 Chrome 160 的比值在 RFC 0012 的 `progress.md`。
+
+還沒做的：Windows 和 macOS（第 3 步）。
 
 碰到、和 V8 無關、還沒改的：
 
