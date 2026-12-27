@@ -1,0 +1,153 @@
+# RFC 0276 的細節：`alert`、`confirm`、`prompt` 和交給系統開的網址
+
+這份是 `README.md` 的補充，放支撐它的細節。`README.md` 裡的結論和決定以那邊為準，這裡不重複。
+
+Chromium 的行為是 2026-12-27 讀 `main` 分支的原始碼整理的，沒有另外在 Chrome 裡操作確認。
+
+## 現況盤點
+
+`main` 的 `421a2cdb`：
+
+| 部分 | 現在 | 在哪裡 |
+| --- | --- | --- |
+| `Window` 的介面 | 沒有 `alert`、`confirm`、`prompt`、`print`（實測 `'alert' in window` 是 `false`） | `crates/dom_api/src/interfaces.rs` |
+| 同步等 Browser | `sync_call_of`；要關閉或 local root 被拿掉時立刻放棄 | `crates/renderer/src/task_queue.rs` |
+| 可以照抄的例子 | `create_new_window`：等 UI thread 回答，失敗當成被擋 | `crates/renderer/src/render_thread/documents.rs` |
+| sandbox 的旗標 | `MODALS`、`TOP_NAVIGATION_TO_CUSTOM_PROTOCOLS` 已經解析、記在文件上，沒有人讀 | `crates/site/src/sandbox.rs` |
+| scheme 的檢查 | `page_may_navigate_to`，四個呼叫的地方：頁面發起的導覽、開新分頁、`window.open`、記下被擋的彈出視窗 | `crates/browser/src/web_contents.rs` |
+| 轉址的檢查 | 只准 `http`、`https`，其他是 `UnsafeRedirect` | `crates/net/src/url_loader.rs` |
+| Browser 寫頁面的 console | `RendererMsg::AddMessageToConsole` 已經有 | `crates/protocol/src/renderer.rs` |
+| 記住網站的設定 | `ContentSettings` 的 SQLite，已經有兩版 migration | `crates/browser/src/content_settings.rs` |
+| 沒有回應的判斷 | 輸入 15 秒、commit 30 秒沒有回答；停在 DevTools 的中斷點時不算 | `crates/browser/src/hang_monitor.rs` |
+| 浮在網頁上的 UI | 兩個氣泡（彈出視窗、Storage Access），有陰影、`Esc`、切分頁收合；重複的元件見「兩個氣泡重複的元件」 | `crates/shell/src/popup_bubble.rs`、`storage_access_bubble.rs` |
+| 文字編輯 | `SingleLineEditor` 有游標、選取和 IME；畫它、把鍵盤接上的部分寫在網址列裡 | `crates/ui/src/text_editor.rs`、`crates/shell/src/omnibox.rs` |
+| 焦點 | 樹有焦點，但沒有用 `Tab` 走訪；工具列的按鈕拿不到焦點 | `crates/ui/README.md` 的「還沒有的」 |
+| WebDriver | `webdriver` crate 已經有四個指令和 `no such alert`、`unexpected alert open`；machopodriver 沒有接 | `crates/driver/src/session.rs` |
+
+## Chromium 的對話框
+
+| 項目 | 做法 | 原始碼 |
+| --- | --- | --- |
+| renderer 的檢查 | 沒有 frame 就回；sandbox 沒有 `allow-modals` 時寫 console 再回 | `local_dom_window.cc` |
+| 文件要離開時 | `beforeunload`、`pagehide`、`unload` 分派中不開 | `chrome_client.cc` |
+| 等 | 三則 `[Sync]` 的 mojo 訊息；`ScopedPagePauser` 停住頁面 | `frame.mojom`、`chrome_client.cc` |
+| Browser | 對話框開著時延後 commit；先強制畫出新頁面的第一個畫面；退出全螢幕；換行正規化 | `web_contents_impl.cc` |
+| 不同 origin 的 iframe | 和最上層不同、而且不是 opaque 的就擋，寫 console | `web_contents_impl.cc` |
+| 分頁 | 一個分頁一個；新的先關掉舊的；背景分頁和切換分頁的規則見 README 的表 | `tab_modal_dialog_manager.cc` |
+| 文字的上限 | 顯示 24 行、每行 80 個字；`prompt` 的預設值 2,000 個字 | `tab_modal_dialog_manager.cc` |
+| 標題 | 「`<網站>` says」；iframe 是「An embedded page at `<網站>` says」；沒有像樣的網址時是「This page says」 | `javascript_dialogs_strings.grdp` |
+| 不要再顯示 | 分頁層級的對話框沒有這個勾選框：使用者可以直接關分頁 | `tab_modal_dialog_manager.cc` |
+| DevTools | `Page.javascriptDialogOpening`、`Page.handleJavaScriptDialog`；沒有對話框時後者回「No dialog is showing」 | `devtools_javascript_dialog_manager.cc` |
+
+「不同 origin 的 iframe」只看不是 opaque 的 origin，所以沒有 `allow-same-origin`、有 `allow-modals` 的 sandbox iframe 還是能開。標題這時不能寫 origin，用「An embedded page on this page says」。
+
+### 要另外小心的情況
+
+- **`while (true) alert()`**：關掉分頁後 `sync_call_of` 會立刻放棄，迴圈就變成不停地空轉，讀不到「結束」的訊息。要確認關分頁之後那個 renderer 真的結束，不是留在背景用 CPU。
+- **先導覽再 `alert`**：`location = '/next'; alert('存好了')` 很常見。machopo 的導覽本來就等發起它的 task 結束才 commit，所以同一個 task 裡的不用另外處理；更早開始的導覽才要延後。
+- **對話框開著時 renderer 當掉**：對話框收掉，顯示 sad tab。
+- **畫面**：第一個畫面還沒出來就 `alert` 的頁面，卡片後面可能還是上一頁的內容。標題寫的是新的網站，兩個對不上會誤導人，所以這時把後面清空。
+- **仿冒**：網頁畫得出一張一模一樣的卡片。卡片的上緣蓋到網頁畫不到的工具列，看得出是瀏覽器的；側邊欄的版面沒有上面的工具列，第 1 階段要找對應的位置。
+
+## 對話框畫在哪裡的比較
+
+| | A. 自己畫在分頁上 | B. 系統的對話框 | C. 網址列的氣泡 |
+| --- | --- | --- | --- |
+| 擋住什麼 | 一個分頁 | 整個視窗，看平台 | 一個分頁 |
+| 平台的程式 | 一份 | 三份，Linux 還要看桌面環境 | 一份 |
+| `unsafe` | 沒有 | 有 | 沒有 |
+| 情境和 WebDriver | 按得到 | 按不到，要另外一條假的路 | 按得到 |
+| 螢幕報讀 | 沒有 | 有 | 沒有 |
+| 要新做的 | 文字框、按鈕的焦點 | 三個平台的呼叫、和 winit 的事件迴圈接起來 | 文字框、按鈕的焦點、不能點外面收掉的模式 |
+| 給 `beforeunload` 和外部網址用 | 可以 | 可以 | 勉強 |
+| 執行的成本 | 開著時多一個 layer | 沒有 | 開著時多一個 layer |
+
+三種都只在對話框開著時才有成本。Chromium 是 A。
+
+## 兩個氣泡重複的元件
+
+2026-12-27 逐行比對 `crates/shell/src/popup_bubble.rs` 和 `storage_access_bubble.rs`：
+
+| 元件 | 每一份的行數 | 差別 |
+| --- | --- | --- |
+| `BubbleTitle` | 43 | 沒有 |
+| `BubbleCloseButton` | 73 | 只有一行：按下時送出的訊息（`ClosePopupBubble`、`CloseStorageAccessBubble`） |
+| `BubbleSeparator` | 25 | 沒有 |
+
+所以合併時只有關閉鈕要多一個 Props：按下時送什麼。標題用到的 `bold_label` 跟著搬。
+
+這次不合併的：其他同名的小函式（`fixed_row_style`、`paint_faded_label`），和 Storage Access 氣泡自己的按鈕（`PromptActionButton` 等）。後者可以之後換成 `ui` 的按鈕，但外觀要先對過。
+
+## Chromium 的外部網址
+
+| 項目 | 做法 | 原始碼 |
+| --- | --- | --- |
+| 擋單 | `afp`、`applescript`、`data`、`disk`、`disks`、`file`、`hcp`、`ie.http`、`javascript`、`mk`、`ms-help`、`nntp`、`res`、`shell`、`vbscript`、`view-source`、`vnd.ms.radio` | `external_protocol_handler.cc` |
+| 其他擋的 | 一個字母的 scheme、`local+` 開頭的 | 同上 |
+| 不問的 | `mailto` | 同上 |
+| 防洪 | 開一次就關掉，下一個使用者的手勢才重開；整個瀏覽器共用一個 | 同上 |
+| 記住 | 照 (origin, scheme)，只有 potentially trustworthy 的 origin | 同上 |
+| 送出前 | 網址先跳脫一次；預設的程式就是自己時不理；查名稱的期間發起的文件換了就放棄 | 同上 |
+| 卡片 | 標題「Open `<程式>`?」，名稱最多 32 個字；預設按鈕 Cancel；剛出現時不收點擊 | `external_protocol_dialog.cc` |
+| 不收點擊的時間 | 系統的雙擊間隔 | `input_event_activation_protector.cc` |
+| sandbox | 見 README 的「外部網址的路」 | `chrome_content_browser_client.cc` |
+| 轉址 | 不認得的 scheme 當成安全的轉址，再走一樣的檢查；詢問時算是轉址的那個網站發起的 | `url_request_job_factory.cc`、`navigation_url_loader_impl.cc` |
+| 導覽的結果 | 有處理是 `ERR_ABORTED`，沒有是 `ERR_UNKNOWN_URL_SCHEME` | `navigation_url_loader_impl.cc` |
+
+console 的三句：`Launched external handler for 'x:'.`、`Failed to launch 'x:' because the scheme does not have a registered handler.`、`Not allowed to launch 'x:' because a user gesture is required.`。
+
+### 記在哪裡
+
+`ContentSettings` 現在是 (origin, setting) 對一個值。兩個放法：
+
+- 新的一張表，欄位是 origin 和 scheme（2026-12-27 的看法）：多一版 migration，scheme 是自己的欄位。
+- 放進現有的表，setting 寫成 `external-protocol:slack`：不用 migration，但網頁給的字串變成設定名稱的一部分，之後列出清單時要拆字串。
+
+## 交給系統的比較
+
+| | macOS | Linux | Windows |
+| --- | --- | --- | --- |
+| Chromium | `NSWorkspace` 的 `openURL:configuration:completionHandler:` | `xdg-open`；在 Flatpak、Snap 裡用 portal | `ShellExecute`，在自己的 thread 上，工作目錄設成 `system32` |
+| 查名稱（Chromium） | `URLForApplicationToOpenURL:` 加 `displayNameAtPath:` | `xdg-settings`，不行再用 `xdg-mime query default` | `AssocQueryString` |
+| machopo 自己寫要 `unsafe` 嗎 | 不用：`objc2-app-kit` 和 `objc2-foundation` 0.3 的這幾個函式是 safe 的，shell 已經依賴前者 | 不用：跑指令 | 要 |
+| `opener` 0.9.0 | 跑 `open` | 跑 `xdg-open`，沒有時用它自己帶的一份 | `ShellExecuteW`，`unsafe` 在它裡面 |
+| `open` 5.4.5 | 沒有查 | 沒有查 | 跑 PowerShell，不行再跑 `explorer.exe` |
+
+- `opener` 是 MIT／Apache-2.0，`open` 是 MIT（crates.io，2026-12-27）。Windows 上不選 `open`：為了開一個網址啟動 PowerShell 又慢又多一層要跳脫的字串。
+- `opener` 沒有把工作目錄換成 `system32`。Chromium 這樣做是怕從目前的目錄載入別人放的 DLL，第 4 階段要確認對我們有沒有影響。
+- 這些呼叫都可能等很久（`open` 和 `xdg-open` 要等另一個程式），所以放在自己的 thread 上，不放在 UI thread。
+- 傳給指令的網址一定以 scheme 和 `:` 開頭，不會被當成選項；直接給參數、不經過 shell。
+
+## 自動化
+
+- **WebDriver 的難處是「正在等的指令」**：`execute_script("alert('x')")` 送出去的 `Runtime.evaluate` 要等對話框關了才會回答，但規格要這個指令在對話框出現時就先回答。所以 machopodriver 等回答時要一起聽 `Page.javascriptDialogOpening`。
+- **`unhandledPromptBehavior`**：收到下一個指令時對話框還開著，就照設定關掉它，需要通知的回 `unexpected alert open`。預設值現在就是規格的 `dismiss and notify`。
+- **情境**：要有「對話框寫著什麼」「按哪個按鈕」「外部網址記到什麼」的指令，名稱在第 2、3 階段定。
+- **WPT 會受影響的範圍**：`html/`、`dom/`、`css/`、`content-security-policy/` 裡有 38 個檔案的文字像是呼叫這三個函式（只用文字比對，含不會真的執行到的）。
+
+## 使用率
+
+chromestatus 的 feature popularity，2026-12-25，載入的頁面的百分比：
+
+| 計數器 | 百分比 |
+| --- | --- |
+| `V8Window_Alert_Method` | 0.2435% |
+| `V8Window_Confirm_Method` | 0.2076% |
+| `BeforeUnloadShowedDialog` | 0.1939% |
+| `V8Window_Print_Method` | 0.0804% |
+| `During_Microtask_Alert` | 0.0307% |
+| `During_Microtask_Confirm` | 0.0198% |
+| `SameOriginIframeWindowAlert` | 0.0141% |
+| `SameOriginIframeWindowConfirm` | 0.0111% |
+| `V8Window_Prompt_Method` | 0.0061% |
+
+外部網址沒有找到公開的計數器。`During_Microtask_*` 說明在 microtask 裡開對話框的頁面不少，測試要包含這個情況。
+
+## 參考資料
+
+- HTML 規格的「Simple dialogs」：<https://html.spec.whatwg.org/multipage/timers-and-user-prompts.html#simple-dialogs>
+- HTML 規格的「Hand-off to external software」：<https://html.spec.whatwg.org/multipage/browsing-the-web.html#hand-off-to-external-software>
+- WebDriver 的「User prompts」：<https://w3c.github.io/webdriver/#user-prompts>
+- RFC 8252「OAuth 2.0 for Native Apps」，7.1 節是 private-use URI scheme：<https://www.rfc-editor.org/rfc/rfc8252#section-7.1>
+- 不同 origin 的 iframe 不能開對話框：<https://www.chromestatus.com/feature/5148698084376576>
+- DevTools protocol 的 `Page`：<https://chromedevtools.github.io/devtools-protocol/tot/Page/>

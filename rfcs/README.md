@@ -352,3 +352,4 @@ rfcs/
 | 0273 | [ANGLE，和它畫的圖怎麼給 Viz](0273-angle/README.md) | 🚧 已排程：2026-12-26（WebGL 的第一份：編出三個平台的 ANGLE、包成安全的 crate，GPU process 用它畫圖，不複製就給 Viz；網頁用的 WebGL 1 和 2 在第二份；確認決定第 1 到 13 條） |
 | 0274 | [H.264 和 AAC 用系統的解碼器](0274-system-decoders/README.md) | 👍 已接受：2026-12-26（machopo 不再自己帶 H.264 和 AAC 的軟體解碼：macOS 用 VideoToolbox 和 AudioToolbox，AAC 在 Windows 用 Media Foundation、在 Linux 用 Symphonia；先做 macOS，Windows 和 Linux 的 H.264 試過原型再定） |
 | 0275 | [V8 升到 16.0，打開它的 sandbox，之後跟著修正走](0275-v8-upgrade/README.md) | 📝 草稿：2026-12-27（V8 停在 2026-07-29 的 15.2，少了五個月的修正，兩個已經有人在利用；升到 Chrome 160 的 16.0，寫死的 V8 內部位置改成由編譯器檢查，merge 之後再打開 V8 的 sandbox，之後每個月取修正、落後時每天的 CI 提醒；確認決定第 1 到 3 條） |
+| 0276 | [`alert`、`confirm`、`prompt` 和交給系統開的網址](0276-js-dialogs-and-external-protocols/README.md) | 📝 草稿：2026-12-27（三個對話框畫在分頁上、頁面停下來等；`mailto:`、`slack:` 這類網址問過使用者才交給系統，含登入用的轉址；規則照 Chromium，分四段；確認決定第 1、2 條） |
