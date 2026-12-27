@@ -1,0 +1,45 @@
+# What Windows' run of the tests found: a file of nothing but broken H.264. Only on
+# Windows.
+test = ["cargo", "test", "-q", "-p", "media", "--lib", "platform_video_decoder::tests"]
+timeout = 300
+
+[[mutant]]
+name = "nothing but broken packets is no error"
+file = "crates/media/src/platform_video_decoder.rs"
+from = '''Err(Error::Malformed)
+                } else {'''
+to = '''Ok(None)
+                } else {'''
+
+[[mutant]]
+name = "it is one before there are no more packets"
+file = "crates/media/src/platform_video_decoder.rs"
+from = '''let is_nothing = self.is_finished && '''
+to = '''let is_nothing = '''
+
+[[mutant]]
+name = "it is one after pictures, too"
+file = "crates/media/src/platform_video_decoder.rs"
+from = ''' && !self.has_given && '''
+to = ''' && '''
+
+[[mutant]]
+name = "that there were pictures isn't kept"
+file = "crates/media/src/platform_video_decoder.rs"
+from = '''            self.has_given = true;
+'''
+to = ''''''
+
+[[mutant]]
+name = "it is one without any packets"
+file = "crates/media/src/platform_video_decoder.rs"
+from = ''' && !self.coming.is_empty();'''
+to = ''';'''
+
+[[mutant]]
+name = "there are always none coming"
+file = "crates/media_base/src/coming_pictures.rs"
+from = '''        self.coming.is_empty()
+'''
+to = '''        true
+'''

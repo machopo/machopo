@@ -49,6 +49,11 @@ impl<T> ComingPictures<T> {
         self.coming.remove(at).map(|(_, what)| what)
     }
 
+    /// Whether there are none.
+    pub fn is_empty(&self) -> bool {
+        self.coming.is_empty()
+    }
+
     /// None of them come.
     pub fn clear(&mut self) {
         self.coming.clear();

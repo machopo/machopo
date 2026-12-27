@@ -6,7 +6,7 @@
 
 - 驗收和視窗模式的手動確認只在 macOS（Apple Silicon）上做過。自動測試在開發機和每天的 CI 上跑（`docs/testing.md` 的「CI」）。真視窗的情境（`test.py scenarios --window`）在 Windows 11 和 macOS 上跑過（macOS 從 2026-10-07 起，Metal 的 surface 讀得回畫面）。Linux（Fedora 44、Wayland、AMD 的 Mesa）2026-10-08 第一次跑，修掉兩個視窗那一層的 bug 和三份情境的假設之後全部通過。真視窗的情境用情境自己的縮放（`window scale=`，預設 1；`machopo --scale`），不用螢幕的：螢幕的縮放是小數時（GNOME 的 133%），情境給的點和大小換成實際的像素時取整數，回來就差一點。Wayland 的 compositor 在第一次 configure 時會把視窗改回建立時的大小，蓋掉在那之前要的大小（情境的 `window size=`）：視窗在要了大小之後一秒內被改成別的，就再要一次。真視窗用系統的字型和螢幕給的大小，所以情境不能假設視窗的高度（放不下時 `click` 會把頁面捲走），測試頁也要留夠文字的行高（溢出到捲動框上會讓 compositor 把滾輪交給主執行緒），也不能量會跟著字型的 ascent 變的位置（一行字的 box 可能高出它的容器）。macOS 的視窗不會比螢幕高，`window size=` 超過螢幕的高度時開出來的比較矮。2026-11-25 在 Fedora 45（Wayland、133%、AMD 的 Mesa）上 74 份兩輪都通過。從原始碼編 V8 在 macOS、Linux（Fedora 44，2026-10-16，用 Perfetto 編）和 Windows 11（2026-10-22，只有 release：rustc 在 Windows 上連結不了 debug 的 V8）上跑過；fork 的 CI 在三個平台上都編過。
 - V8 的 prebuilt 只有 rusty_v8 fork 的 CI 編的平台：Windows x86-64（只有 release）、macOS arm64、Linux x86-64。其他平台要先 `python3 scripts/ci.py fork rusty_v8` 拉下完整的 fork（幾 GB），用 `python3 scripts/ci.py v8` 自己編，再設 `RUSTY_V8_ARCHIVE`。
-- FFmpeg 的 prebuilt（`media_ffmpeg`）也只有這三個平台。其他平台要用 https://github.com/machopo/grempreg 的 `machopo/build.py` 自己編，再設 `GREMPREG_DIR`。現在連結的 `machopo-v9.1-5` 只有 VP9 和 Opus，machopo 的測試在 Linux 和 Windows 上跑過（Windows 上 2026-12-27 跑了 `cargo test --workspace`，只有「影音」裡壞的 H.264 那一個失敗；fuzz 和用顯示卡解碼的還沒有），macOS 上還沒有（fork 的 CI 在三個平台上都解過樣本）。這一版同時把測試的標準答案和代替顯示卡的解碼器換成不靠 FFmpeg 的 H.264，Windows 用顯示卡解 H.264 的程式也有一部分搬去和 Linux 共用，在那兩個平台上都只查過編得過。下次在那裡時跑 `cargo test --workspace`、`python3 scripts/test.py media_ffmpeg fuzz`，和 `docs/testing.md` 裡用顯示卡解碼的那幾項。
+- FFmpeg 的 prebuilt（`media_ffmpeg`）也只有這三個平台。其他平台要用 https://github.com/machopo/grempreg 的 `machopo/build.py` 自己編，再設 `GREMPREG_DIR`。現在連結的 `machopo-v9.1-5` 只有 VP9 和 Opus，machopo 的測試在 Linux 和 Windows 上跑過（Windows 上用顯示卡解碼的還沒有），macOS 上還沒有（fork 的 CI 在三個平台上都解過樣本）。這一版同時把測試的標準答案和代替顯示卡的解碼器換成不靠 FFmpeg 的 H.264，Windows 用顯示卡解 H.264 的程式也有一部分搬去和 Linux 共用，那一部分和 macOS 上的全部都只查過編得過。下次在 Windows 上時跑 `docs/testing.md` 裡用顯示卡解碼的那幾項；在 macOS 上時再加上 `cargo test --workspace` 和 `python3 scripts/test.py media_ffmpeg fuzz`。
 - ANGLE 的 prebuilt（`gl_angle`）也一樣，其他平台用 https://github.com/machopo/mangle 的 `machopo/build.py` 自己編，再設 `MANGLE_DIR`。`gl_angle` 的測試在 Linux（AMD 的 Mesa 和 lavapipe）、macOS（M4）和 Windows（RX 7900 XTX）上過。
 - Linux 上，H.264 的畫面拆成兩半（單數行和雙數行）分開送、前面又連續少了幾個一半時，`media_ffmpeg` 交出去的畫面可能有一半之後變成新的內容：系統裝的 FFmpeg 的 bug，等上游修（`crates/media_ffmpeg/soundness.md` 的「已知的例外」）。
 - 下載的 V8 沒有雜湊驗證：rusty_v8 的 `RUSTY_V8_ARCHIVE_SHA256` 只能釘一個檔案。
@@ -281,7 +281,6 @@
   - MP4 照檔案寫的方向轉四個方向，鏡像的（少見）沒有左右翻過來。WebM 寫的旋轉（`Projection`）和裁切（`PixelCrop`）不看。
   - WebM 裡透明的影片（alpha）當成不透明的畫。
   - 拖曳時，從之後的畫面才解得出來的 key frame（open GOP）只有檔案標了（`rap ` 的 sample group）才認得，沒標的到了那裡可能先有幾張是壞的。
-- Windows 上由系統用 CPU 解的 H.264，畫面的資料整個是壞的時候，網頁不會收到錯誤：Media Foundation 不說出錯，也不給畫面，影片說可以播、卻什麼都沒有（Linux 上會有 `MediaError`）。`media` 的 `a_file_may_have_pictures_that_are_broken` 因此在 Windows 上失敗。
 - `<video>` 由硬體解碼的只有 H.264 和 VP9，寬 128、高 360 以上（macOS 的 H.264 是 64 × 64 以上），其他的都由 CPU。Linux 上還要看驅動：
   - 發行版常把 H.264 從 Mesa 拿掉（專利），那時 H.264 由 CPU 解，VP9 照舊。Fedora 要另外裝 RPM Fusion 的 `mesa-va-drivers-freeworld` 和 `libavcodec-freeworld`，兩個都要：它自己的 `libavcodec` 只有 OpenH264，不會叫顯示卡解。
   - Linux 上由顯示卡解的 H.264，檔案本來就少了幾張別張要參考的畫面、又有 B-frame 時（把分層的影片抽掉一層做成的，少見），系統的 FFmpeg 是 9.1 之前的會解出壞的畫面：它告訴驅動的順序是錯的。拖進度條不會。
@@ -303,7 +302,7 @@
     - 編碼的寬不到 48、高不到 32（都是 16 的倍數：看得到的是 32 × 任何大小，或任何大小 × 16 以下）的播不了，當成載入失敗；Chrome 播得了。網頁上的影片不會這麼小，常見的是測試用的檔案。
     - 系統沒有 Media Foundation 時（沒裝媒體功能的 N 版）H.264 都播不了，顯示卡解得了的也是，`canPlayType()` 也這樣回答。只在 Windows 11 上試過。
     - 用的 CPU 是 FFmpeg 的 1.5 到 2 倍。在一台 32 條 thread 的電腦上，1080p 一張約 7 ms、4K 約 14 ms。
-    - 參數寫壞的（SPS 不完整）播不了。壞到一張都解不出來的封包跳過去接著播，不是解碼錯誤（在 Linux 上是）。
+    - 參數寫壞的（SPS 不完整）播不了。壞到一張都解不出來的封包跳過去接著播，不是解碼錯誤（在 Linux 上是）；整部都這樣的，到了結尾才是錯誤。
   - Linux 上顯示卡不解的 H.264 由系統裝的 `libavcodec`（和 AAC 用的是同一份）在 renderer 裡解，沒有別的。所以：
     - 沒有裝或版本不對時 H.264 都播不了，顯示卡解得了的也是，`canPlayType()` 也這樣回答。它裝了但是沒有 H.264 的也一樣（例如 Fedora 沒有裝 `openh264` 時）。
     - Fedora 自己的那一份用 OpenH264 解：交錯的影片（電視的錄影）和 level 6 以上的（4K、每秒超過 60 張）播不了；拖進度條時如果要從不是 IDR 的 key frame 開始解（open GOP 的檔案），會變成播放錯誤，因為它只能從 IDR 開始（Firefox 用它時也沒有處理這種）；用的 CPU 是 FFmpeg 自己的 2 倍（1080p 一張約 11 ms），有 B-frame 的影片每一點可能差一點點（看不出來）。裝 RPM Fusion 的 `libavcodec-freeworld` 就都沒有了。

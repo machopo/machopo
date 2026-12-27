@@ -86,6 +86,8 @@ pub(crate) struct PlatformVideoDecoder {
     /// There are no more packets.
     is_finished: bool,
     coming: ComingPictures<Coming>,
+    /// The decoder has given a picture, whichever it was of.
+    has_given: bool,
     /// One that came as a packet was sent.
     ready: Option<VideoFrame>,
 }
@@ -103,6 +105,7 @@ impl PlatformVideoDecoder {
             next: None,
             is_finished: false,
             coming: ComingPictures::default(),
+            has_given: false,
             ready: None,
         })
     }
@@ -115,7 +118,14 @@ impl PlatformVideoDecoder {
                 return Ok(picture);
             }
             let Some(next) = self.next.take() else {
-                return Ok(None);
+                // Media Foundation's says nothing of broken packets. A few are passed over,
+                // but if there never was a picture, it is the file that is broken.
+                let is_nothing = self.is_finished && !self.has_given && !self.coming.is_empty();
+                return if is_nothing {
+                    Err(Error::Malformed)
+                } else {
+                    Ok(None)
+                };
             };
             self.decoder = None;
             self.decode(&next)?;
@@ -140,6 +150,7 @@ impl PlatformVideoDecoder {
             return Ok(None);
         };
         while let Some((number, frame)) = system::receive(decoder)? {
+            self.has_given = true;
             let Some(Coming { time, sps }) = self.coming.take(number) else {
                 continue;
             };
@@ -259,9 +270,11 @@ mod tests {
     use super::*;
     use crate::video::VideoCodec;
 
-    /// Nothing is said of those that no picture comes of, however many there are.
-    #[test]
-    fn broken_packets_are_forgotten() {
+    /// A slice of a picture, of which nothing else is there.
+    const BROKEN: &[u8] = &[0, 0, 0, 2, 0x65, 0x88];
+
+    /// A decoder of a clip, and its packets.
+    fn of_clip() -> (PlatformVideoDecoder, Vec<Vec<u8>>) {
         let samples = Path::new(env!("CARGO_MANIFEST_DIR")).join("../media_ffmpeg/tests/samples");
         let clip = std::fs::read(samples.join("h264_grays.packets")).unwrap();
         let mut rest = &clip[12..];
@@ -269,10 +282,10 @@ mod tests {
         let mut number = || u32::from_le_bytes(take(4).try_into().unwrap()) as usize;
         let (len, count) = (number(), number());
         let extra_data = take(len);
-        let packets: Vec<_> = (0..count)
+        let packets = (0..count)
             .map(|_| {
                 let len = u32::from_le_bytes(take(4).try_into().unwrap());
-                take(len as usize)
+                take(len as usize).to_vec()
             })
             .collect();
         let config = VideoConfig {
@@ -284,26 +297,33 @@ mod tests {
             is_pushed: false,
             extra_data: extra_data.into(),
         };
-        let mut decoder = PlatformVideoDecoder::new(&config).unwrap();
-        let mut send = |at: u64, data: &[u8]| {
-            let packet = VideoPacket {
-                data: data.into(),
-                time: Some(Duration::from_secs(at)),
-                duration: Duration::from_secs(1),
-                is_key: at == 0,
-            };
-            assert_eq!(decoder.send(&packet), Ok(Sent::Taken));
-            decoder.next_picture().unwrap().map(|frame| frame.time)
+        (PlatformVideoDecoder::new(&config).unwrap(), packets)
+    }
+
+    /// Gives `decoder` the packet of a second: when what comes of it is shown.
+    fn send(decoder: &mut PlatformVideoDecoder, at: u64, data: &[u8]) -> Option<Duration> {
+        let packet = VideoPacket {
+            data: data.into(),
+            time: Some(Duration::from_secs(at)),
+            duration: Duration::from_secs(1),
+            is_key: at == 0,
         };
-        // A slice of a picture, of which nothing else is there.
+        assert_eq!(decoder.send(&packet), Ok(Sent::Taken));
+        decoder.next_picture().unwrap().map(|frame| frame.time)
+    }
+
+    /// Nothing is said of those that no picture comes of, however many there are.
+    #[test]
+    fn broken_packets_are_forgotten() {
+        let (mut decoder, packets) = of_clip();
         for at in 0..200 {
-            assert_eq!(send(at, &[0, 0, 0, 2, 0x65, 0x88]), None);
+            assert_eq!(send(&mut decoder, at, BROKEN), None);
         }
         // The first picture after them has the time of the first of them, which nobody
         // knows any more. The others come as ever.
         let mut found = Vec::new();
         for (at, packet) in (200..).zip(&packets) {
-            found.extend(send(at, packet));
+            found.extend(send(&mut decoder, at, packet));
         }
         decoder.finish();
         while let Some(frame) = decoder.next_picture().unwrap() {
@@ -311,5 +331,33 @@ mod tests {
         }
         let expected: Vec<_> = (201..224).map(Duration::from_secs).collect();
         assert_eq!(found, expected);
+    }
+
+    /// But if there is nothing else, that is an error, once no more come.
+    #[test]
+    fn nothing_but_broken_packets_is_an_error() {
+        let (mut decoder, packets) = of_clip();
+        for at in 0..3 {
+            assert_eq!(send(&mut decoder, at, BROKEN), None);
+        }
+        decoder.finish();
+        assert!(matches!(decoder.next_picture(), Err(Error::Malformed)));
+
+        // Of no packets, there is none.
+        decoder.reset();
+        decoder.finish();
+        assert!(matches!(decoder.next_picture(), Ok(None)));
+
+        // One that had pictures before has a file that is broken only here.
+        decoder.reset();
+        let mut has_come = false;
+        for (at, packet) in (0..).zip(&packets) {
+            has_come |= send(&mut decoder, at, packet).is_some();
+        }
+        assert!(has_come);
+        decoder.reset();
+        assert_eq!(send(&mut decoder, 0, BROKEN), None);
+        decoder.finish();
+        assert!(matches!(decoder.next_picture(), Ok(None)));
     }
 }
