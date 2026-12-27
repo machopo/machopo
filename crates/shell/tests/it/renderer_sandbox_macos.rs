@@ -10,7 +10,9 @@ use std::path::PathBuf;
 use std::process::Command;
 
 use crate::automation_pipe::{Browser, renderer_pids, script};
-use crate::renderer_process::{MACHOPO, RunningRenderer, decode_four_pictures, packets_of};
+use crate::renderer_process::{
+    MACHOPO, RunningRenderer, decode_four_pictures, decode_twelve_packets,
+};
 
 #[test]
 fn a_renderer_process_is_in_the_sandbox() {
@@ -441,10 +443,7 @@ fn a_video_is_decoded_in_the_sandbox() {
 /// and the upper half from the lower.
 #[test]
 fn a_sound_is_decoded_in_the_sandbox() {
-    let clip = include_bytes!("../../../media_ffmpeg/tests/samples/he_aac_v2.packets");
-    let (_, packets) = packets_of(clip);
-    assert_eq!(packets.len(), 12);
-    let mut attempt = vec!["decode-sound"];
-    attempt.extend(packets.iter().map(String::as_str));
+    let attempt = decode_twelve_packets();
+    let attempt: Vec<&str> = attempt.iter().map(String::as_str).collect();
     assert_eq!(probe(&attempt), Outcome::Ok(12 * 2_048));
 }

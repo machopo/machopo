@@ -168,11 +168,12 @@ decoder.finish();                                          // 沒有下一包了
 
 ## 拆和解怎麼運作
 
-- **`Demuxer` 和 `AudioDecoder` 是自己的介面**：解碼的是 Symphonia（`symphonia_decoder`），AAC 和 Opus 是 FFmpeg（`ffmpeg_audio_decoder`），macOS 和 Windows 的 AAC 是系統的（`platform_audio_decoder`）；拆檔案的 WAV、FLAC、Ogg 是 Symphonia（`symphonia_demuxer`），MP3 和 `.aac`（`mpeg_audio_demuxer`、`mp3_frame`、`adts`）、MP4（`mp4_demuxer`）和 WebM（`webm_demuxer`）是自己的。同一種檔案可以換解碼器，也可以換拆檔案的。
+- **`Demuxer` 和 `AudioDecoder` 是自己的介面**：解碼的是 Symphonia（`symphonia_decoder`），Opus 是 FFmpeg（`ffmpeg_audio_decoder`），AAC 是系統的：macOS 和 Windows 的在 `platform_audio_decoder`，Linux 的是系統裝的 FFmpeg，用起來和自己的一樣，所以也在 `ffmpeg_audio_decoder`；拆檔案的 WAV、FLAC、Ogg 是 Symphonia（`symphonia_demuxer`），MP3 和 `.aac`（`mpeg_audio_demuxer`、`mp3_frame`、`adts`）、MP4（`mp4_demuxer`）和 WebM（`webm_demuxer`）是自己的。同一種檔案可以換解碼器，也可以換拆檔案的。
 - **認檔案看開頭 8 個位元組**：認不得的當成 MP3 或 `.aac`，在前 64 KiB 找得到連續兩個同一種的 frame 才算（和 FFmpeg 一樣），找不到就是播不了的檔案。
-- **VP9 由 FFmpeg 解**（`ffmpeg_video_decoder`），H.264 在 Linux 上也是；在 Windows 上由系統解（`platform_video_decoder`），macOS 的不在這個 process 裡解。FFmpeg 開幾條 thread 照畫面的大小（Chromium 對 H.264 的算法，VP9 也用它），每條各拿到一包之後才會有第一張；系統的小於 720p 用 1 條，其他 3 條，再多不會更快。
-- **系統的解碼器只說畫面多大，不說看哪裡、什麼色彩，解不了的也不說**（Windows）：這些由自己讀串流（`media_base` 的 `H264Stream`，和 `viz` 給 macOS 的硬體用的是同一份），每一包給一個流水號，畫面回來時照號碼找回它的時間和 SPS。解不了的先擋：10 bit、4:2:2、4:4:4，和編碼的寬不到 48、高不到 32 的。壞到一張都解不出來的封包它也不說，所以是跳過去接著播，不像 FFmpeg 是錯誤；完全沒有畫面的封包自己看，和 FFmpeg 一樣是錯誤。
-- **畫面留在解碼器放的地方**（`PictureInMemory`）：系統的帶著裁掉的邊，`VideoPlane` 只給看得到的那幾列，不另外複製。
+- **VP9 由 FFmpeg 解**（`ffmpeg_video_decoder`），H.264 由系統解（`platform_video_decoder`，每個平台一個模組：Windows 是 Media Foundation，Linux 是系統裝的 `libavcodec`），macOS 的不在這個 process 裡解。FFmpeg 開幾條 thread 照畫面的大小（Chromium 對 H.264 的算法，VP9 和 Linux 的 H.264 也用它），每條各拿到一包之後才會有第一張；Windows 的小於 720p 用 1 條，其他 3 條，再多不會更快。
+- **系統的解碼器只說畫面多大，不說看哪裡、什麼色彩，解不了的也不說**（Windows，和 Linux 上用 OpenH264 的）：這些由自己讀串流（`media_base` 的 `H264Stream`，和 `viz` 給 macOS 的硬體用的是同一份），每一包給一個流水號，畫面回來時照號碼找回它的時間和 SPS。解不了的先擋：10 bit、4:2:2、4:4:4，Windows 上編碼的寬不到 48、高不到 32 的，Linux 上只有 OpenH264 時交錯的。壞到一張都解不出來的封包 Windows 的也不說，所以是跳過去接著播，不像 FFmpeg 是錯誤；完全沒有畫面的封包自己看，和 FFmpeg 一樣是錯誤。
+- **Linux 的 H.264 換大小、拖曳時換一個解碼器**：OpenH264 換大小時會丟掉留著的幾張，有的版本的 `flush` 忘不掉之前的。所以換大小時先讓舊的把留著的都給完（`next` 是等著新解碼器的那一包），再建新的；拖曳時直接丟掉。
+- **畫面留在解碼器放的地方**（`PictureInMemory`）：Windows 的帶著裁掉的邊，`VideoPlane` 只給看得到的那幾列，不另外複製。
 - **畫面怎麼顯示只在 `VideoFrame::new` 決定**：解碼器說的是串流寫了什麼，顯示時多大、什麼色彩由它算，誰解的看起來才會一樣。像素的形狀先聽檔案的，色彩先聽串流的（Chromium 的順序）；色彩都沒說時，開檔案的照高度猜，不到 720 是 BT.601，其他的是 BT.709；網頁一段一段給的一律是 BT.709（`VideoConfig::is_pushed`），中途換大小時顏色才不會跳。
 - **一張畫面也是一張圖片**（`VideoFrame::image`，`video_image`）：轉正的 RGBA，raster 第一次畫到時才轉，留到沒有人拿著那張為止，所以同一張不管畫幾次、問幾次都只轉一次。像素不是正方形的不在這裡拉開，由畫的人照 `shown_size` 縮放。一次做 16 個像素，用 `i16` 的整數，1080p 一張約 3 ms。
 - **FFmpeg 的聲音解碼器跳了之後重開一個**（約 0.1 ms）：它自己的 `flush` 會留著 HE-AAC 的一點聲音，回到檔案開頭時聽得到（最大到 0.5，43 ms）。跳到別的地方有多解的那 1 秒蓋過去。
@@ -226,7 +227,7 @@ decoder.finish();                                          // 沒有下一包了
 
 在 `mime`，和 Chromium 的 `media::MimeUtil` 一樣。H.264 的 `codecs` 寫著 profile、限制和 level（`avc1.640028`），由 `h264::can_play` 看：Chrome 解得了的裡面，10 bit、4:2:2、4:4:4 的這裡解不了，回答空字串。VP9 的寫著 profile、level 和位元數（`vp09.00.10.08`），由 `vp9::can_play` 看，只有 profile 0 播得了；`vp9` 這種舊的寫法只有 `video/webm` 認得。VP8 和 AV1 是空字串。加一種格式時，`Cargo.toml` 的 `symphonia` 的 feature、`AudioCodec`、這張表和測試一起改。
 
-**H.264 和 AAC 要有解碼器才播得了**（`Decoders`，Chromium 的 `media::MediaClient` 回答的那一部分）：這兩種不是每台電腦、每種跑法都有。`Decoders::of_this_process()` 是這個 process 自己有的：FFmpeg 編的時候有沒有帶；macOS 和 Windows 的 AAC、Windows 的 H.264 是系統的有沒有載入成功；macOS 的 H.264 一律沒有。GPU process 裡有沒有 H.264 的，由 `renderer` 加上去（`render_thread::media_player::decoders`）。`codecs` 裡有一個沒有解碼器就是空字串；沒寫 `codecs` 的類型，裡面可能有的都解不了才是空字串（沒有 AAC 時的 `audio/aac`）。給 `<video>` 多一種 H.264 或 AAC 的解碼器時，這裡和 `media_player::decoders` 要一起改，不然網頁以為播不了。
+**H.264 和 AAC 要有解碼器才播得了**（`Decoders`，Chromium 的 `media::MediaClient` 回答的那一部分）：這兩種不是每台電腦、每種跑法都有。`Decoders::of_this_process()` 是這個 process 自己有的：AAC 和 Windows、Linux 的 H.264 是系統的有沒有載入成功（Linux 的另外真的開一次：Fedora 沒有裝 OpenH264 時放著一個空殼）；macOS 的 H.264 一律沒有。GPU process 裡有沒有 H.264 的，由 `renderer` 加上去（`render_thread::media_player::decoders`）。`codecs` 裡有一個沒有解碼器就是空字串；沒寫 `codecs` 的類型，裡面可能有的都解不了才是空字串（沒有 AAC 時的 `audio/aac`）。給 `<video>` 多一種 H.264 或 AAC 的解碼器時，這裡和 `media_player::decoders` 要一起改，不然網頁以為播不了。
 
 `mime::can_be_pushed` 是一段一段給時的（`MediaSource.isTypeSupported()`）：一定要說 `codecs`，每一個都要播得了；只有 MP4 和 WebM。MP4 裡的 MP3 收，Chromium 不收：瀏覽器不收 `audio/mpeg` 時，hls.js 就是這樣包的。
 

@@ -55,7 +55,8 @@ dom_js.workspace = true
 dom_wasm.workspace = true
 # V8's trace events, beside the spans (`trace`).
 html.workspace = true
-# What `renderer_sandbox`'s probe decodes with, as a renderer is to.
+# What `renderer_sandbox`'s probe decodes with, as a renderer is to, and what
+# finds Linux's decoders before one enters.
 media_ffmpeg.workspace = true
 viz.workspace = true
 viz_platform.workspace = true
@@ -116,7 +117,7 @@ libc.workspace = true
 # What a page would draw by, for the test that draws in the GPU process's sandbox.
 gl_angle.workspace = true
 
-[target.'cfg(windows)'.dev-dependencies]
+[target.'cfg(any(target_os = "linux", windows))'.dev-dependencies]
 # H.264 as the system's decoder has it, for the test that it decodes in the sandbox.
 media_base.workspace = true
 

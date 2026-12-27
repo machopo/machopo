@@ -43,23 +43,32 @@ impl RawFrame {
     /// one of this frame's buffers. No decoder here gives a picture stored
     /// upside down (a negative stride), so that is `None` too.
     pub fn rows(&self, data: *mut u8, stride: c_int, row: usize, rows: usize) -> Option<Rows> {
-        let stride = usize::try_from(stride).ok()?;
-        let data = NonNull::new(data)?;
-        let held = self.fields().buf.iter().any(|buffer| {
-            // SAFETY: a buffer of the frame's is null or a reference it holds.
-            unsafe { buffer.as_ref() }.is_some_and(|buffer| {
-                let start = buffer.data.addr();
-                let end = start.checked_add(buffer.size);
-                end.is_some_and(|end| within(start..end, data.addr().get(), stride, row, rows))
-            })
-        });
-        held.then_some(Rows {
-            data,
-            stride,
-            row,
-            rows,
-        })
+        // SAFETY: a buffer of the frame's is null or a reference it holds.
+        let mut buffers = self.fields().buf.iter().map(|at| unsafe { at.as_ref() });
+        buffers.find_map(|buffer| rows_in(buffer, data, stride, row, rows))
     }
+}
+
+/// The rows that [`RawFrame::rows`] says, if they are all in `buffer`, which their frame
+/// holds.
+pub(crate) fn rows_in(
+    buffer: Option<&ffi::AVBufferRef>,
+    data: *mut u8,
+    stride: c_int,
+    row: usize,
+    rows: usize,
+) -> Option<Rows> {
+    let buffer = buffer?;
+    let stride = usize::try_from(stride).ok()?;
+    let data = NonNull::new(data)?;
+    let start = buffer.data.addr();
+    let end = start.checked_add(buffer.size)?;
+    within(start..end, data.addr().get(), stride, row, rows).then_some(Rows {
+        data,
+        stride,
+        row,
+        rows,
+    })
 }
 
 impl Drop for RawFrame {
@@ -80,7 +89,7 @@ fn within(buffer: Range<usize>, data: usize, stride: usize, row: usize, rows: us
     (stride >= row || rows == 1) && data >= buffer.start && end.is_some_and(|end| end <= buffer.end)
 }
 
-/// Rows of bytes in a frame's memory, which `RawFrame::rows` checked are
+/// Rows of bytes in a frame's memory, which `rows_in` checked are
 /// there. Whoever keeps it keeps the frame.
 #[derive(Clone, Copy)]
 pub(crate) struct Rows {
@@ -97,6 +106,11 @@ unsafe impl Send for Rows {}
 unsafe impl Sync for Rows {}
 
 impl Rows {
+    /// Where the first of them is.
+    pub fn start(&self) -> NonNull<u8> {
+        self.data
+    }
+
     pub fn width(&self) -> usize {
         self.row
     }
@@ -119,7 +133,7 @@ impl Rows {
             reason = "at < rows, whose last row's offset `within` computed without overflow"
         )]
         let offset = at * self.stride;
-        // SAFETY: `RawFrame::rows` found every row in one buffer that the
+        // SAFETY: `rows_in` found every row in one buffer that the
         // frame holds, which lives for `'a`. FFmpeg wrote all of it (its
         // pools' memory is written as it is allocated) and writes none of it
         // now that the frame is out.

@@ -271,8 +271,8 @@ impl ChildSwitches {
 
 /// A renderer process enters its sandbox, unless told not to: nothing
 /// comes first, whatever its fonts (the browser hands it the system's),
-/// but the system's decoders, on macOS and Windows. Called
-/// before the process has a second thread.
+/// but the system's decoders. Called before the process has a second
+/// thread.
 ///
 /// An error is why the process isn't in a sandbox, and it is not to go on.
 pub fn enter(switches: &ChildSwitches) -> Result<(), String> {
@@ -280,10 +280,14 @@ pub fn enter(switches: &ChildSwitches) -> Result<(), String> {
         return Ok(());
     }
     #[cfg(target_os = "linux")]
-    sunaba::linux::enter(&linux::policy(linux::reads_time_zone_files(
-        std::env::var_os("TZ").as_deref(),
-    )))
-    .map_err(|error| error.to_string())?;
+    {
+        // Inside, it opens no file. A system may have none, which is no reason
+        // not to go on.
+        media_ffmpeg::load();
+        let zone = std::env::var_os("TZ");
+        let policy = linux::policy(linux::reads_time_zone_files(zone.as_deref()));
+        sunaba::linux::enter(&policy).map_err(|error| error.to_string())?;
+    }
     #[cfg(target_os = "macos")]
     {
         // It reads a file, which the sandbox refuses, and asks no other
@@ -318,6 +322,8 @@ pub fn probe(arguments: impl IntoIterator<Item = OsString>) -> ! {
             Ok(_) if !switches.no_sandbox => {
                 let attempt = words(arguments);
                 decode_and_exit(&attempt);
+                decode_sound_and_exit(&attempt);
+                decode_by_system_and_exit(&attempt);
                 sunaba::linux::probe::attempt_and_exit(attempt)
             }
             Ok(_) => eprintln!("machopo: {NO_SANDBOX_SWITCH}: there is no sandbox to probe"),
@@ -432,7 +438,7 @@ fn decode(extradata: &str, packets: &[String]) -> Result<usize, Box<dyn std::err
 /// Another attempt that `sunaba`'s probe doesn't know: `decode-sound PACKET...`,
 /// AAC in base64 of one channel at 24,000 Hz, as far as its file would say. The
 /// number is how many frames came of it. Returns when `attempt` is another one.
-#[cfg(any(target_os = "macos", windows))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 fn decode_sound_and_exit(attempt: &[String]) {
     let Some((_, packets)) = attempt
         .split_first()
@@ -490,11 +496,30 @@ fn decode_sound(packets: &[String]) -> Result<usize, Box<dyn std::error::Error>>
     is_heard.then_some(frames).ok_or("it is silent".into())
 }
 
+#[cfg(target_os = "linux")]
+fn decode_sound(packets: &[String]) -> Result<usize, Box<dyn std::error::Error>> {
+    use base64::prelude::{BASE64_STANDARD, Engine as _};
+    use media_ffmpeg::{AudioCodec, AudioDecoder};
+
+    // The low complexity's kind, 24,000 Hz, one channel.
+    let mut decoder = AudioDecoder::new(AudioCodec::Aac, &[0x13, 0x08])?;
+    let (mut frames, mut is_heard) = (0_usize, false);
+    for packet in packets {
+        decoder.send(&BASE64_STANDARD.decode(packet)?, 0)?;
+        while let Some(frame) = decoder.receive()? {
+            let samples = frame.samples(0).unwrap_or_default();
+            is_heard |= samples.iter().any(|sample| sample.abs() > 0.1);
+            frames = frames.saturating_add(frame.len());
+        }
+    }
+    is_heard.then_some(frames).ok_or("it is silent".into())
+}
+
 /// The last that `sunaba`'s probe doesn't know: `decode-by-system PACKET...`, H.264 in
 /// base64, with a mark before each unit, that the system decodes on three threads. The
 /// number is how many pictures came of it that aren't of one color. Returns when `attempt`
 /// is another one.
-#[cfg(windows)]
+#[cfg(any(target_os = "linux", windows))]
 fn decode_by_system_and_exit(attempt: &[String]) {
     let Some((_, packets)) = attempt
         .split_first()
@@ -535,6 +560,36 @@ fn decode_by_system(packets: &[String]) -> Result<usize, Box<dyn std::error::Err
     }
     decoder.finish().map_err(why)?;
     take(&mut decoder).map_err(why)?;
+    Ok(pictures)
+}
+
+#[cfg(target_os = "linux")]
+fn decode_by_system(packets: &[String]) -> Result<usize, Box<dyn std::error::Error>> {
+    use base64::prelude::{BASE64_STANDARD, Engine as _};
+    use media_ffmpeg::{Error, SystemH264Decoder, VideoLimits};
+
+    let limits = VideoLimits {
+        max_side: 1024,
+        max_pixels: 1024 * 1024,
+    };
+    let mut decoder = SystemH264Decoder::new(limits, 3)?;
+    let mut pictures: usize = 0;
+    let mut take = |decoder: &mut SystemH264Decoder| {
+        while let Some(frame) = decoder.receive()? {
+            let [y, ..] = frame.planes();
+            let mut bytes = y.rows().flatten();
+            let first = bytes.next();
+            let is_seen = bytes.any(|byte| Some(byte) != first);
+            pictures = pictures.saturating_add(is_seen.into());
+        }
+        Ok::<_, Error>(())
+    };
+    for packet in packets {
+        decoder.send(&BASE64_STANDARD.decode(packet)?, 0)?;
+        take(&mut decoder)?;
+    }
+    decoder.finish();
+    take(&mut decoder)?;
     Ok(pictures)
 }
 

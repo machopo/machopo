@@ -65,11 +65,13 @@ impl Gray {
     /// What says how all of them are decoded, and how each is.
     fn sets(&self) -> [Vec<u8>; 2] {
         let (wide, high) = self.blocks();
+        // The highest level that all decoders know, unless they are larger than it has them.
+        let level = if wide * high <= 36_864 { 52 } else { 62 };
         let mut sequence = Bits::default()
-            // The simplest profile, and the level without limits.
+            // The simplest profile.
             .of(66, 8)
             .of(0, 8)
-            .of(62, 8)
+            .of(level, 8)
             .number(0)
             // Pictures are numbered with 4 bits, and shown as they are decoded.
             .number(0)

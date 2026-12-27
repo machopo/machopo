@@ -9,7 +9,9 @@ use std::path::PathBuf;
 use std::process::Command;
 
 use crate::automation_pipe::{Browser, renderer_pids, script, server};
-use crate::renderer_process::{MACHOPO, RunningRenderer, decode_four_pictures};
+use crate::renderer_process::{
+    MACHOPO, RunningRenderer, decode_four_by_system, decode_four_pictures, decode_twelve_packets,
+};
 
 /// `name`'s number in every thread's `/proc/<pid>/task/<tid>/status`.
 pub(crate) fn of_every_thread(pid: u32, name: &str) -> Vec<u32> {
@@ -896,11 +898,29 @@ fn a_renderer_process_is_told_the_zone_a_copied_localtime_is() {
     assert!(root.ends_with("fdinfo"), "{root:?}");
 }
 
-/// A renderer decodes the page's video itself: FFmpeg starts its threads and
-/// asks what the processor can do, inside.
+/// A renderer has this program's own FFmpeg decode what the system doesn't: that
+/// starts its threads and asks what the processor can do, inside.
 #[test]
 fn a_video_is_decoded_in_the_sandbox() {
     let attempt = decode_four_pictures();
     let attempt: Vec<&str> = attempt.iter().map(String::as_str).collect();
     assert_eq!(probe(&attempt), Outcome::Ok(4));
+}
+
+/// H.264 is for the system's, which decodes inside with nothing but what was loaded
+/// before, on threads of its own.
+#[test]
+fn a_video_is_decoded_by_the_system_in_the_sandbox() {
+    let attempt = decode_four_by_system();
+    let attempt: Vec<&str> = attempt.iter().map(String::as_str).collect();
+    assert_eq!(probe(&attempt), Outcome::Ok(4));
+}
+
+/// So is AAC: this one has all that there is to it, two channels made from one and the
+/// upper half from the lower.
+#[test]
+fn a_sound_is_decoded_in_the_sandbox() {
+    let attempt = decode_twelve_packets();
+    let attempt: Vec<&str> = attempt.iter().map(String::as_str).collect();
+    assert_eq!(probe(&attempt), Outcome::Ok(12 * 2_048));
 }

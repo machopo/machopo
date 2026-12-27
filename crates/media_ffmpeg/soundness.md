@@ -4,7 +4,7 @@
 
 ## 要保證的
 
-**用這個 crate 的 safe 程式，不管怎麼用、不管封包裡是什麼，都不會造成 undefined behavior，只要 FFmpeg 守住下面「相信 FFmpeg 的」那幾條，Linux 上由顯示卡解時還有「相信 libva 和驅動的」。** 已知有一條它沒有完全守住：A3 的 H.264，見「已知的例外」。
+**用這個 crate 的 safe 程式，不管怎麼用、不管封包裡是什麼，都不會造成 undefined behavior，只要 FFmpeg 守住下面「相信 FFmpeg 的」那幾條，Linux 上還有「相信系統的 FFmpeg 的」，由顯示卡解時還有「相信 libva 和驅動的」。** 已知有一條它沒有完全守住：A3 的 H.264，見「已知的例外」。
 
 FFmpeg 自己的記憶體錯誤（解析壞資料時越界）不在這個保證裡，也沒有辦法在這一層擋：解碼在 renderer 裡做，靠 renderer 的 sandbox 關住。顯示卡解的（`d3d12.rs`、`vaapi.rs`）在 GPU process 裡做，解析也是 FFmpeg，靠 GPU process 的 sandbox；驅動的錯誤也一樣不在保證裡。
 
@@ -31,6 +31,21 @@ FFmpeg 自己的記憶體錯誤（解析壞資料時越界）不在這個保證�
 | A10 | `get_format` 只在呼叫 `avcodec_send_packet`、`avcodec_receive_frame` 的 thread 上、在呼叫之中被叫（`thread_count` 是 1）；給的清單以 `AV_PIX_FMT_NONE` 結尾 | `libavcodec/decode.c` 的 `ff_get_format` |
 | A11 | 還在解的畫面隨時可以放掉：重用它的 texture 之前，FFmpeg 先等它的 fence；解碼器關掉、換大小或重建時，先等自己的 queue 做完，才放掉 texture 和 command list | `libavcodec/d3d12va_decode.c` 的 `ff_d3d12va_common_end_frame`、`ff_d3d12va_decode_uninit` |
 
+## 相信系統的 FFmpeg 的
+
+只有 Linux，H.264 和 AAC 用（`system/`）。它是使用者裝的，執行時才載入，版本不是我們決定的，也可能自己改過，所以盡量不靠它的 struct 長什麼樣子：只讀寫每一版都在同一個地方的欄位，其他的叫它的函式去設、去問。只認得下面這幾版，別的當作沒有。
+
+| | 假設 | 看過的地方 |
+| --- | --- | --- |
+| S1 | `libavcodec.so` 的 60 到 63（配 `libavutil.so` 的 58 到 61，FFmpeg 6 到 9）裡這些名字的函式，型別就是 `library.rs` 的表寫的 | 主版號不變就保證介面相容（`doc/APIchanges` 開頭）；6.1.2、7.1.2、8.1、9.1 的標頭檔 |
+| S2 | `AVPacket`、`AVFrame`、`AVCodecParameters` 的開頭在這四版都和 `PacketStart`、`FrameStart`、`ParametersStart` 一樣，都由它自己的函式配置（所以後面多長都沒關係） | 對著四版的標頭檔各編一個程式印出位置；9.1 的另外在編譯時和綁定比對 |
+| S3 | A1 到 A7 對它也成立，連同 A3 的例外 | 同樣的檔案，6.1.2、7.1.2、8.1、9.1；OpenH264 的是 `libavcodec/libopenh264dec.c`：每張都複製到新的一塊 |
+| S4 | `AVCodecContext` 的第一個欄位是說明它有哪些選項的 `AVClass`，所以可以拿去叫 `av_opt_*`；沒有的選項、不行的值是錯誤 | `libavcodec/avcodec.h`、`libavutil/opt.c` |
+| S5 | `av_frame_get_plane_buffer` 給的是 null，或 frame 拿著的參考；聲音超過聲道數的是 null | `libavutil/frame.c` |
+| S6 | `avcodec_parameters_to_context` 複製 `extradata`，自己補後面的零；`avcodec_parameters_free` 用 `av_freep` 放掉我們放進去的 | `libavcodec/codec_par.c` |
+
+它的記憶體錯誤一樣不在保證裡，由 renderer 的 sandbox 關住。載入它時跑的程式（它和它用到的函式庫的 constructor）是使用者裝的，在進 sandbox 之前跑，和執行檔連結的系統函式庫一樣。
+
 ## 相信 libva 和驅動的
 
 只有 Linux。libva 是系統的，執行時才載入（`libva.rs`），驅動由它載入；版本不是我們決定的，所以只列哪一版都該成立的。
@@ -50,10 +65,10 @@ FFmpeg 自己的記憶體錯誤（解析壞資料時越界）不在這個保證�
 | --- | --- | --- |
 | I1 | 函式庫和綁定是同一次編的 | 在同一個壓縮檔裡，SHA-256 相符才解開；測試比對 `avcodec_version()` 和綁定的版本號 |
 | I2 | 給 FFmpeg 的壓縮資料後面有 64 個零 | 封包用 `av_new_packet`、extradata 用 `av_mallocz` 配置，複製進去；不把呼叫者的 slice 交給 FFmpeg |
-| I3 | 交出去的每一列、每一段都完全在這個 frame 拿著的同一個 buffer 裡 | `RawFrame::rows` 是產生 `Rows` 的唯一地方，用 checked 的運算檢查（`within`）；行寬是負的、比一列短、溢位都拒絕。聲音另外檢查 `f32` 的對齊 |
-| I4 | 看大小、格式、聲道數用的是這一張自己的 | `VideoFrame::new`、`AudioFrame::new` 每次從 `AVFrame` 讀，不看解碼器的、不看上一張的；讀完之後 `AVFrame` 不再變（沒有給出 `&mut`） |
-| I5 | 指標不會活得比記憶體久 | `VideoFrame`、`AudioFrame` 把 `RawFrame` 和指標放在一起；給出去的 slice 借用它們的生命週期 |
-| I6 | 同一個解碼器不會同時用 | `Context` 是 `Send`、不是 `Sync`，每個呼叫 FFmpeg 的方法都要 `&mut self` |
+| I3 | 交出去的每一列、每一段都完全在這個 frame 拿著的同一個 buffer 裡 | `rows_in` 是產生 `Rows` 的唯一地方，自己的和系統的 FFmpeg 都經過它，用 checked 的運算檢查（`within`）；行寬是負的、比一列短、溢位都拒絕。聲音另外檢查 `f32` 的對齊 |
+| I4 | 看大小、格式、聲道數用的是這一張自己的 | `VideoFrame::new`、`AudioFrame::new`、`SystemVideoFrame::new` 每次從 `AVFrame` 讀，不看解碼器的、不看上一張的；讀完之後 `AVFrame` 不再變（沒有給出 `&mut`）。例外是系統的 FFmpeg 的取樣率，在每個版本的位置不同，問的是解碼器：只拿來說給用的人聽，不拿來算位置或長度 |
+| I5 | 指標不會活得比記憶體久 | `VideoFrame`、`AudioFrame`、`SystemVideoFrame` 把 frame 和指標放在一起；給出去的 slice 借用它們的生命週期 |
+| I6 | 同一個解碼器不會同時用 | `Context`（兩個都是）是 `Send`、不是 `Sync`，每個呼叫 FFmpeg 的方法都要 `&mut self` |
 | I7 | 沒有開成功的 `AVCodecContext` 不會拿去解碼，也不會漏放 | `Context::new` 配置完就包成 `Context`，失敗時由 `Drop` 放掉 |
 
 ## 每一處 `unsafe`
@@ -68,11 +83,19 @@ FFmpeg 自己的記憶體錯誤（解析壞資料時越界）不在這個保證�
 | `context.rs` | `Packet` 的 `of`、`drop` | 自己的 `AVPacket`，每一包一個；只複製 `av_new_packet` 配置的長度 |
 | `frame.rs` | `RawFrame` 的 `new`、`fields`、`drop` | 自己的 `AVFrame`；只有 `receive` 經過 `as_ptr` 寫它，在交出去之前 |
 | `frame.rs` | `RawFrame` 的 `Send`、`Sync` | A2、A3；`&RawFrame` 只讀 |
-| `frame.rs` | `RawFrame::rows` | 讀 `buf[]` 指到的 `AVBufferRef`（A1） |
+| `frame.rs` | `RawFrame::rows` | 讀 `buf[]` 指到的 `AVBufferRef`（A1）；檢查在 `rows_in`，它自己沒有 `unsafe` |
 | `frame.rs` | `Rows` 的 `Send`、`Sync`、`get` | I3；`get` 是 `unsafe fn`：呼叫的人保證 frame 還在（I5）；A3、A4 |
-| `video.rs` | `VideoPlane::row` | 借用 `VideoFrame`（I5） |
+| `video.rs` | `VideoPlane` 的 `of`、`row` | `of` 是 `unsafe fn`：呼叫的人保證 frame 活得比它久，`VideoFrame`、`SystemVideoFrame` 都借用自己（I5） |
 | `memory.rs` | `give_large_blocks_back` 的 `mallopt` | 只有 Linux 的 glibc。man page 說它不是 thread-safe；它在 lock 裡改 glibc 自己的兩個數字（`mp_.mmap_threshold`、`mp_.no_dyn_threshold`），而 `free` 本來就在任何 thread、不加 lock 改第一個、讀第二個（2.44 的 `malloc/malloc.c`）。兩個數字只決定下一塊記憶體從哪裡來，碰巧同時改到時最多是這次的設定沒有用，下一次開解碼器會再設 |
 | `audio.rs` | `AudioFrame` 的 `Send`、`Sync`、`samples` | I3、I5、A2 到 A4；任何 bit 都是合法的 `f32` |
+| `system/library.rs` | `Opened` 的 `open`、`symbol`，`Functions::of` 的 `transmute` | 名字是字串常數；null 的函式庫不拿去 `dlsym`；開了就不關，函式指標一直有效；少了任何一個函式就當作沒有。`RTLD_LOCAL`，而且執行檔不把自己的 FFmpeg 的名字給動態連結器看（測試看著），兩份不會叫到對方的。型別照 S1 |
+| `system/library.rs` | `av_log_set_level` | A7 |
+| `system/decoder.rs` | `Context` 的 `Send`、`new`、`drop`、`send`、`finish`、`receive`、`flush` | 和 `context.rs` 的同樣理由（I6、I7），對系統的 FFmpeg（S3）；`Context` 的內容從來不讀也不寫 |
+| `system/decoder.rs` | `set_extradata` | 自己的 `AVCodecParameters`，兩個 null 都檢查；欄位照 S2，`extradata` 照 I2 用 `av_mallocz` 配置，之後照 S6 放掉 |
+| `system/decoder.rs` | `Options` 的 `set`、`set_flag`，`sample_rate` | S4；選項在開之前設；問取樣率時寫的是自己的 `i64` |
+| `system/decoder.rs` | `Packet` 的 `of`、`drop`，`Frame` 的 `new`、`fields`、`drop`、`Send`、`Sync` | 和 `context.rs`、`frame.rs` 的同樣理由，欄位照 S2 |
+| `system/decoder.rs` | `Frame::buffer` | S5；給的參考借用 `Frame` |
+| `system/h264.rs` | `SystemVideoFrame::planes` | 借用自己（I5） |
 | `hardware.rs` | `DeviceContext` 的 `new`、`into_raw`、`drop` | `new` 是 `unsafe fn`：呼叫的人保證 `hwctx` 的型別就是那個種類的，而且 `set` 之後可以 init。配置之後檢查 null；init 之前沒有別人拿著它，可以改欄位。參考交給 codec 的 context 之後由它放掉，沒交的由 `Drop` 放 |
 | `hardware.rs` | `get_format` | A10，所以那時沒有別人在讀寫 context；`opaque` 是 `new` 在 FFmpeg 拿到 context 之前放的 `IsForGpu`，之後只有 `get_format` 自己改，改成 null（VP9 換了大小）。所以轉回 `Option<IsForGpu>`：null 就是 `None`，不是 null 的是同一個型別的函式指標。FFmpeg 只保留這個欄位，不讀也不寫 |
 | `d3d12.rs` | `device_context` | 型別照種類（`AV_HWDEVICE_TYPE_D3D12VA`）；device 的參考照 A8 |
@@ -107,5 +130,7 @@ A3 有一種情況不成立：H.264 的畫面交出去之後又被寫。這是 F
 1. 對著新版重看「相信 FFmpeg 的」每一條，特別是 A3：`libavcodec/h264_slice.c` 的 `h264_field_start`、`h264_select_output_frame`，和 VP9 有沒有多出重用 frame 的地方。
 2. `AVFrame`、`AVPacket`、`AVCodecContext` 我們用到的欄位的說明有沒有改。
 3. 新的 `unsafe` 或改了論證：更新這份的表。
+
+系統的 FFmpeg 出了新的主版號時（`VERSIONS` 沒有的，那時 Linux 上播不了 H.264 和 AAC）：對著它的標頭檔重看 S1、S2，照「相信系統的 FFmpeg 的」每一條看過那一版的檔案，再加進 `VERSIONS`；拿那個版本跑 `cargo test -p media_ffmpeg` 和 `shell` 的 `renderer_sandbox`。
 
 測試守不住、要人看的：A2、A3 和 A6 的同步（工具看不到 C 那一側的 data race）；A8a 到 A11（CI 上沒有會解碼的顯示卡）；V3（Mesa 或 Intel 的驅動換了鎖的做法時）。

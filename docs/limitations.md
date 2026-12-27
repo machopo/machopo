@@ -246,12 +246,13 @@
 ## 影音
 
 - `<audio>` 只播 MP3、WAV、FLAC、Ogg（裡面是 Vorbis、Opus 或 FLAC）、MP4（裡面是 AAC、MP3、Opus 或 FLAC）、WebM（裡面是 Opus 或 Vorbis）和 AAC（ADTS，`.aac`），其他的檔案當成載入失敗（`MEDIA_ERR_SRC_NOT_SUPPORTED`）。
-- macOS 和 Windows 上的 AAC 由系統的解碼器解，和 Linux 不一樣的：
-  - 播不了 Main、SSR、LTP，一個封包 960 個 frame 的，和 7,350 Hz 的。網路上的 AAC 幾乎都是 LC 和 HE-AAC，不受影響。
+- AAC 由系統的解碼器解：
+  - macOS、Windows：播不了 Main、SSR、LTP，一個封包 960 個 frame 的，和 7,350 Hz 的。網路上的 AAC 幾乎都是 LC 和 HE-AAC，不受影響。
   - macOS：3 個和 5 個聲道的 HE-AAC 只有下半部的頻率，聲音比較悶。
   - macOS：系統沒有 `library.rs` 裡那三個名字的解碼器時，AAC 都播不了。只在 macOS 26 上試過。
   - Windows：播不了 8 個聲道（7.1）的；Chrome 自己帶解碼器，播得了。
   - Windows：系統沒有 Media Foundation 時（沒裝媒體功能的 N 版），AAC 都播不了，`canPlayType()` 也這樣回答。只在 Windows 11 上試過。
+  - Linux：用的是系統裝的 `libavcodec`，版本要是 60 到 63（FFmpeg 6 到 9）；沒有裝或是別的版本時 AAC 都播不了，`canPlayType()` 也這樣回答。用過的是 Fedora 45、Ubuntu 24.04 和 26.04、Debian 13 的。
   - Windows：解碼器要看到下一包才給聲音，所以 `MediaSource` 還沒叫 `endOfStream()`、後面又沒有資料時，會停在離結尾一包（21 到 43 ms，取樣率低的更長）的地方；資料來了就接著播，叫了 `endOfStream()` 就播完。
 - 沒有字幕，只有字幕的軌（`<track>`、`textTracks`、`addTextTrack()`、軌的模式和事件，`default` 的會自己選）：
   - 讀不了 WebVTT：要用到 `<track>` 的檔案時不發請求，直接是 `error` 事件和 `readyState` 3。`cues`、`activeCues` 一直是空的，`cuechange` 不會發。
@@ -275,7 +276,7 @@
   - 色彩是 BT.2020 的 8 bit 影片照 BT.709 畫，顏色比較淡。
   - MP4 照檔案寫的方向轉四個方向，鏡像的（少見）沒有左右翻過來。WebM 寫的旋轉（`Projection`）和裁切（`PixelCrop`）不看。
   - WebM 裡透明的影片（alpha）當成不透明的畫。
-  - 同一部 H.264 中途換了設定、其中一段沒寫色彩時（少見），那一段的顏色照前一段的，最後幾張可能照後一段的。FFmpeg 這樣補；macOS 和 Windows 由系統解的 H.264 不會。
+  - 同一部 H.264 中途換了設定、其中一段沒寫色彩時（少見），那一段的顏色照前一段的，最後幾張可能照後一段的。只有 Linux 上由顯示卡解的會（FFmpeg 這樣補）。
   - 拖曳時，從之後的畫面才解得出來的 key frame（open GOP）只有檔案標了（`rap ` 的 sample group）才認得，沒標的到了那裡可能先有幾張是壞的。
 - `<video>` 由硬體解碼的只有 H.264 和 VP9，寬 128、高 360 以上（macOS 的 H.264 是 64 × 64 以上），其他的都由 CPU。Linux 上還要看驅動：
   - 發行版常把 H.264 從 Mesa 拿掉（專利），那時 H.264 由 CPU 解，VP9 照舊。Fedora 要另外裝 RPM Fusion 的 `mesa-va-drivers-freeworld`。
@@ -297,7 +298,13 @@
     - 編碼的寬不到 48、高不到 32（都是 16 的倍數：看得到的是 32 × 任何大小，或任何大小 × 16 以下）的播不了，當成載入失敗；Chrome 播得了。網頁上的影片不會這麼小，常見的是測試用的檔案。
     - 系統沒有 Media Foundation 時（沒裝媒體功能的 N 版）H.264 都播不了，顯示卡解得了的也是，`canPlayType()` 也這樣回答。只在 Windows 11 上試過。
     - 用的 CPU 是 FFmpeg 的 1.5 到 2 倍。在一台 32 條 thread 的電腦上，1080p 一張約 7 ms、4K 約 14 ms。
-    - 參數寫壞的（SPS 不完整）播不了。壞到一張都解不出來的封包跳過去接著播，不是解碼錯誤（在 Linux 上由 FFmpeg 解時是）。
+    - 參數寫壞的（SPS 不完整）播不了。壞到一張都解不出來的封包跳過去接著播，不是解碼錯誤（在 Linux 上是）。
+  - Linux 上顯示卡不解的 H.264 由系統裝的 `libavcodec`（和 AAC 用的是同一份）在 renderer 裡解，沒有別的。所以：
+    - 沒有裝或版本不對時 H.264 都播不了，顯示卡解得了的也是，`canPlayType()` 也這樣回答。它裝了但是沒有 H.264 的也一樣（例如 Fedora 沒有裝 `openh264` 時）。
+    - Fedora 自己的那一份用 OpenH264 解：交錯的影片（電視的錄影）和 level 6 以上的（4K、每秒超過 60 張）播不了，用的 CPU 是 FFmpeg 自己的 2 倍（1080p 一張約 11 ms），有 B-frame 的影片每一點可能差一點點（看不出來）。裝 RPM Fusion 的 `libavcodec-freeworld` 就都沒有了。
+    - 參數寫壞的（SPS 不完整）播不了。
+  - Linux 上每個 renderer 啟動時都載入 `libavcodec`，不管之後有沒有影音：新的分頁多約 10 ms、3 MiB。進了 sandbox 就載入不了。
+  - Linux 上載入 `libavcodec`（或它用到的函式庫）時如果自己開了 thread，renderer 進不了 sandbox，分頁會打不開；用過的那幾種發行版都不會。
 - `<audio>` 的 MP4：
   - 分段的（fragmented）檔案沒說多長、也沒有目錄（開頭的 `sidx`，或最後面的 `mfra`）時，`duration` 先照開頭 2 秒的大小猜，讀到最後才是準的（量過的差 2% 到 18%，看開頭是不是和後面一樣大；有影像的差得更多，量到 30 秒的猜成 63 秒）；跳到還沒讀過的地方要一段一段走過去。伺服器給不了檔案的一段時不看最後面的目錄，只照第一段猜。Chromium 打開時就走過全部的分段，一開始就準。
   - 裡面有影像時，`duration` 是聲音的長度，不是整個檔案的。

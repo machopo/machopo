@@ -70,7 +70,7 @@ mod packet_times;
 mod places;
 #[cfg(any(target_os = "macos", windows))]
 mod platform_audio_decoder;
-#[cfg(windows)]
+#[cfg(any(target_os = "linux", windows))]
 mod platform_video_decoder;
 mod player;
 mod source_buffer_stream;
@@ -111,7 +111,7 @@ use mp4_demuxer::Mp4Demuxer;
 use mpeg_audio_demuxer::MpegAudioDemuxer;
 #[cfg(any(target_os = "macos", windows))]
 use platform_audio_decoder::PlatformAudioDecoder;
-#[cfg(windows)]
+#[cfg(any(target_os = "linux", windows))]
 use platform_video_decoder::PlatformVideoDecoder;
 use symphonia_decoder::SymphoniaDecoder;
 use symphonia_demuxer::{Format, SymphoniaDemuxer};
@@ -183,14 +183,14 @@ pub fn video_decoder(config: &VideoConfig) -> Result<Box<dyn VideoDecoder>, Erro
     if !Decoders::of_this_process().can_decode_pictures(config.codec) {
         return Err(Error::NotSupported);
     }
-    #[cfg(windows)]
+    #[cfg(any(target_os = "linux", windows))]
     if config.codec == VideoCodec::H264 {
         return Ok(Box::new(PlatformVideoDecoder::new(config)?));
     }
     ffmpeg_video_decoder(config)
 }
 
-/// The same by FFmpeg, though it isn't to be used for that where the system has a
+/// The same by our own FFmpeg, though it isn't to be used for that where the system has a
 /// decoder: tests see by it what the others are to make of a file.
 #[doc(hidden)]
 pub fn ffmpeg_video_decoder(config: &VideoConfig) -> Result<Box<dyn VideoDecoder>, Error> {

@@ -1,6 +1,7 @@
 //! H.264 and VP9.
 
 use std::ffi::c_int;
+use std::marker::PhantomData;
 
 use base::numerics::saturated_cast;
 
@@ -56,7 +57,7 @@ impl VideoLimits {
 }
 
 /// More threads than this gain nothing, and each holds a picture more.
-const MAX_THREADS: u32 = 16;
+pub(crate) const MAX_THREADS: u32 = 16;
 
 pub struct VideoDecoder {
     context: Context,
@@ -202,10 +203,8 @@ impl VideoFrame {
     }
 
     fn plane(&self, at: usize) -> VideoPlane<'_> {
-        VideoPlane {
-            rows: self.rows[at],
-            _frame: self,
-        }
+        // SAFETY: the rows are of `frame`, which is there as long as `self` is borrowed.
+        unsafe { VideoPlane::of(self.rows[at]) }
     }
 
     /// What the stream says its colors are.
@@ -225,10 +224,20 @@ pub(crate) fn pixel_aspect_of(fields: &ffi::AVFrame) -> Option<(u32, u32)> {
 #[derive(Clone, Copy)]
 pub struct VideoPlane<'a> {
     rows: Rows,
-    _frame: &'a VideoFrame,
+    _frame: PhantomData<&'a ()>,
 }
 
 impl<'a> VideoPlane<'a> {
+    /// # Safety
+    ///
+    /// The frame that `rows` are of must live for `'a`.
+    pub(crate) unsafe fn of(rows: Rows) -> Self {
+        Self {
+            rows,
+            _frame: PhantomData,
+        }
+    }
+
     /// Bytes in a row.
     pub fn width(&self) -> usize {
         self.rows.width()
@@ -241,7 +250,7 @@ impl<'a> VideoPlane<'a> {
 
     /// The row `at` from the top, `None` past the last.
     pub fn row(&self, at: usize) -> Option<&'a [u8]> {
-        // SAFETY: the rows are `_frame`'s, borrowed for `'a`.
+        // SAFETY: whoever made it said that the frame lives for `'a`.
         unsafe { self.rows.get(at) }
     }
 

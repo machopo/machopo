@@ -160,6 +160,8 @@
 | `media_ffmpeg` 改 glibc 的設定時（`crates/media_ffmpeg/src/memory.rs` 的 `mallopt`），別的 thread 正在 `malloc`、`free` | man page 說它不是 thread-safe；glibc 沒有 ThreadSanitizer 的標記，碰巧同時發生時也看不出來 | `crates/media_ffmpeg/soundness.md` 寫著讀過 glibc 的哪裡：`free` 本來就在任何 thread 不加 lock 改同樣的數字 | 換到別的 libc（例如 musl），或 glibc 改寫 `malloc` 時重看 |
 | FFmpeg 的解碼器的四個 fuzzer（`python3 scripts/test.py media_ffmpeg fuzz`） | 每天的 CI 只跑 20 分鐘，一種格式一個 process；帶檢查的 FFmpeg 沒有組合語言，組合語言裡的越界只在剛好當掉時看得到；同一個 struct 裡面的越界、讀到封包後面 64 個零裡面的，AddressSanitizer 看不到；data race 看不到 | 語料每天留下來接著用；找到的輸入全部再用平常的那一份跑一次；上游自己的 fuzz（OSS-Fuzz）也在找同樣的東西；renderer 的 sandbox 關住剩下的 | 有新的功能（交錯、多個 slice 這類）沒有走到時加一個用到它的樣本 |
 | `media_platform` 相信系統的 AAC 解碼器的部分裡，開失敗時自己放掉記憶體、可以換 thread（`crates/media_platform/soundness.md` 的 A2、A3） | 系統的程式沒有原始碼，也沒有 AddressSanitizer 和 ThreadSanitizer 的標記 | 開失敗時不再碰它，猜錯只是漏一塊記憶體；換 thread 的測試跑過 8 條 | 系統換大版本時照 `soundness.md` 的「換了系統版本時」重看 |
+| 每一版系統的 `libavcodec` 的 struct 和函式都是我們寫的那樣（`crates/media_ffmpeg/soundness.md` 的 S1、S2） | 一台電腦只裝得了一版，CI 也只有 Ubuntu 24.04 的 60；編譯時只和我們自己的 9.1 比對 | 對著四版的標頭檔印出位置比過；`cargo test -p media_ffmpeg` 和 renderer 的 sandbox 的測試在 60（Ubuntu 24.04）、61（Debian 13）、62（Ubuntu 26.04）、63（Fedora 45）上都跑過一次 | 加新的版本時，照 `soundness.md` 的「升級時」拿那一版跑一次 |
+| 系統的 `libavcodec` 給超過 8 個聲道的 AAC 時不收（`media_ffmpeg` 的 `audio.rs` 的 `of_system`） | 沒有做得出這種檔案的編碼器 | 聲道最多數到 9 個，和自己的 FFmpeg 走同一個檢查，那邊有測試 | 有樣本時加上 |
 | Windows 的 AAC 和 H.264 解碼器可以換 thread、不會寫到給它的空間以外（`crates/media_platform/soundness.md` 的 W3、W5） | 同上。空間裡面多寫了什麼看得到，外面看不到 | 給的空間至少是最多會用到的，解碼器也說得出空間多大；改壞的封包 AAC 和 H.264 都跑過約 5 萬次，沒有當掉 | 同上 |
 | Windows 上解 H.264 的 D3D11 device 自己壞了（`media_platform` 的 `d3d11.rs` 的 `check`、`wait_for`，`viz` 的 `D3dVideoDecoders::is_lost`） | D3D11 沒有 D3D12 的 `RemoveDevice`，測試弄不壞它；驅動真的出錯時整台電腦的影片引擎可能要重開機才會好 | 壞了之後不再給它東西有測試（`viz` 的 `a_driver_that_loses_its_own_device_is_given_nothing_more`，用假的）；問 device 的那一句和等的迴圈靠審查，device 還在時等得到有測試（`the_gpu_is_waited_for`） | 不處理 |
 | Windows 的 `D3d11H264Decoder` 呼叫解碼器的順序：低延遲、前一張做完才給下一包、丟掉之前先收完、換成 CPU 解時報錯（`receive_its_own`） | 要真的顯示卡；少了前三個多半也看不出來，只是比較容易讓驅動出錯，而試一次的代價是重開機。解碼器自己換成 CPU 解的情形，在試過的顯示卡上沒有發生過 | 審查：和 `viz` 的 `media_foundation_video_decoder` 一起看；解得對由手動的 `by_the_gpu.rs` 看，用 WARP 時看得到不解影片的 device 會報錯（`a_device_that_decodes_no_video_is_an_error`） | 不把這幾個弄壞來試；換到沒試過的顯示卡時手動跑 `by_the_gpu.rs` |
@@ -475,6 +477,10 @@
 - 畫面有沒有寫滿，buffer 的大小和裡面有多少兩個都看（`VideoFrame::new`）：少看前一個也一樣，裡面的不會比 buffer 多。
 - 畫面用完沒有 `Unlock`：它的 buffer 是一般的記憶體，鎖著一樣能寫。別種 buffer 不是這樣。
 - 用顯示卡解的，texture 有幾個 mip、幾個 sample 不看（`d3d11.rs` 的 `copy_layer`）：解碼器只給一個的，防著別的驅動。
+
+**Linux 的 H.264 重新開始時不丟掉還在等解碼器的那一包（`media` 的 `platform_video_decoder.rs` 的 `reset`）**
+
+- 換解碼器時留著的那一包，拖曳之後還會被解出來，但是號碼對不上，一樣丟掉；丟掉它只是少解一張。
 
 **聲音的通道的 renderer 那一端說 Browser 可以附 handle（`protocol` 的 `audio.rs` 的 `config` 的 `peer_may_attach`）**
 

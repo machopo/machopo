@@ -16,7 +16,9 @@ use sunaba::windows::{
 };
 
 use crate::automation_pipe::{Browser, renderer_pids, script};
-use crate::renderer_process::{MACHOPO, RunningRenderer, decode_four_pictures, packets_of};
+use crate::renderer_process::{
+    MACHOPO, RunningRenderer, decode_four_by_system, decode_four_pictures, decode_twelve_packets,
+};
 
 /// The flags of mitigation `which` of the process `id`.
 pub(crate) fn flags(id: u32, which: Mitigation) -> u32 {
@@ -538,20 +540,7 @@ fn a_video_is_decoded_in_the_sandbox() {
 /// loaded before, on threads of its own.
 #[test]
 fn a_video_is_decoded_by_the_system_in_the_sandbox() {
-    use base64::prelude::{BASE64_STANDARD, Engine as _};
-    use media_base::h264::{ParameterSets, length_bytes, to_annex_b};
-
-    let clip = include_bytes!("../../../media_ffmpeg/tests/samples/h264_cropped.packets");
-    let (extradata, packets) = packets_of(clip);
-    let bytes = |base64: &String| BASE64_STANDARD.decode(base64).unwrap();
-    let extradata = bytes(&extradata);
-    let mut stream = ParameterSets::of_record(&extradata).unwrap().to_annex_b();
-    let mut attempt = vec!["decode-by-system".to_owned()];
-    for packet in &packets {
-        stream.extend(to_annex_b(&bytes(packet), length_bytes(&extradata)));
-        attempt.push(BASE64_STANDARD.encode(&stream));
-        stream.clear();
-    }
+    let attempt = decode_four_by_system();
     let attempt: Vec<&str> = attempt.iter().map(String::as_str).collect();
     assert_eq!(probe(&attempt), Outcome::Ok(4));
 }
@@ -561,10 +550,7 @@ fn a_video_is_decoded_by_the_system_in_the_sandbox() {
 /// and the upper half from the lower.
 #[test]
 fn a_sound_is_decoded_in_the_sandbox() {
-    let clip = include_bytes!("../../../media_ffmpeg/tests/samples/he_aac_v2.packets");
-    let (_, packets) = packets_of(clip);
-    assert_eq!(packets.len(), 12);
-    let mut attempt = vec!["decode-sound"];
-    attempt.extend(packets.iter().map(String::as_str));
+    let attempt = decode_twelve_packets();
+    let attempt: Vec<&str> = attempt.iter().map(String::as_str).collect();
     assert_eq!(probe(&attempt), Outcome::Ok(12 * 2_048));
 }
