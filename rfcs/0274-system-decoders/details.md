@@ -625,9 +625,35 @@ Ladybird 接 Media Foundation 和 D3D12 時碰到的（`72ac7cfa1d`），做的�
 | --- | --- |
 | 中途換大小 | 留著還沒給的幾張不見了；只換參數、大小一樣時不會 |
 | 重新開始 | FFmpeg 7.1 的沒有 `flush` |
+| 從中間開始 | 只能從 IDR；從別種 key frame（open GOP 的）開始，每一包都是錯誤。FFmpeg 包它的那一層把容錯關了（`ERROR_CON_DISABLE`），外面改不了 |
 | level | 認到 5.2，寫 6 以上的不解 |
 | 像素 | 後面的畫面要參考前面的影片，平均最多差 0.08 / 255；沒有那種參考的完全一樣 |
 | 裁切 | FFmpeg 要設 `+unaligned` 才裁到剛好的 pixel，兩種都一樣 |
+
+## 系統的 `libavcodec` 用顯示卡解
+
+2026-12-27，同一台電腦（Radeon 890M，Mesa 的 `mesa-va-drivers-freeworld`），正式的程式。
+
+**照版本記位置的只有三個欄位**（`get_format`、`hw_device_ctx`、`hwctx`，「系統的 `libavcodec`：原型」的表）：沒有函式可以設。61 到 63 是同一組，編譯時和我們自己的 9.1 的標頭檔比對；60 的另外記。`AVFrame` 的 `hw_frames_ctx` 不用讀：原本拿它看解碼器有沒有換一批 surface，現在一個解碼器只解一組參數，`get_format` 又只答應一次，所以從頭到尾是同一批。
+
+**一組參數一個解碼器**，和 Windows 用同一段程式（`viz` 的 `h264_pictures`）。時間、大小、裁切、比例和色彩從參數讀，系統的 FFmpeg 只說是第幾包的、多大，所以不用管這些欄位在每一版的哪裡。
+
+**9.1 之前的 FFmpeg 補空缺時會告訴驅動錯的順序**。那段程式原本會跳過 key 之前才顯示的畫面（Media Foundation 要這樣），被跳過的如果別張要參考，編號（`frame_num`）就有空缺。FFmpeg 補一張假的，但是到 9.1 才把它的 `field_poc` 填好（`h264_slice.c` 的 `h264_field_start`）；之前的留著 `INT_MAX`，`vaapi_h264.c` 就填 0，驅動排出來的參考順序因此是錯的。試的那一部，key 之後的 11 張每張有 8 萬到 11 萬個 byte 不一樣，看得出來壞掉。它自己用 CPU 解時沒事。所以 Linux 上改成全部都給它，和原本的 FFmpeg、Firefox、mpv 一樣：它知道哪些解不完整，自己不交出來。
+
+檔案本來就有空缺的（分層的影片抽掉一層）還是會碰到，記在 `docs/limitations.md`。
+
+**surface 要多要幾個**：6.1 的一開始就定好有幾個，用的人拿著 8 張、還有 2 張在解時會不夠，用 `extra_hw_frames` 說要多 11 個；7.1 起不夠時自己加。
+
+**四個版本都試過**（`by_the_gpu` 的 8 個測試，一次一個，都過，和 CPU 解的每個 byte 都一樣）：
+
+| 來自 | FFmpeg |
+| --- | --- |
+| Ubuntu 24.04 | 6.1.1 |
+| Debian 13 | 7.1.5 |
+| Ubuntu 26.04 | 8.0.1 |
+| Fedora 45，RPM Fusion | 9.0.3 |
+
+別的發行版的只補這台沒有的函式庫：整個目錄都指過去的話，它們的 `libdrm`、`libstdc++` 會讓這台的 Mesa 載入不了。
 
 ## 其他格式也有這個問題嗎
 

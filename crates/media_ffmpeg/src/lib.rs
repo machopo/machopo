@@ -50,9 +50,7 @@ pub use hardware::{IsForGpu, VisibleRect};
 #[cfg(target_os = "linux")]
 pub use libva::{CantOpen, VaDisplay};
 #[cfg(target_os = "linux")]
-pub use system::{SystemH264Decoder, SystemVideoFrame, load};
+pub use system::{SystemH264Decoder, SystemVideoFrame, VaapiH264Decoder, VaapiH264Frame, load};
 #[cfg(target_os = "linux")]
-pub use vaapi::{
-    Dmabuf, Nv12Memory, SurfaceId, UnfinishedVideoFrame, VaapiVideoDecoder, VaapiVideoFrame,
-};
+pub use vaapi::{Dmabuf, Nv12Memory, UnfinishedVideoFrame, VaapiVideoDecoder, VaapiVideoFrame};
 pub use video::{ColorSpace, VideoCodec, VideoDecoder, VideoFrame, VideoLimits, VideoPlane};

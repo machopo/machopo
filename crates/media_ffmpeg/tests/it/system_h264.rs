@@ -41,6 +41,22 @@ fn bytes(frame: &SystemVideoFrame) -> Vec<u8> {
     rows.flatten().copied().collect()
 }
 
+/// From a key midway that others go back past, which isn't an IDR: OpenH264 starts at no
+/// such, and has nothing till the next that is one.
+#[test]
+fn it_may_start_at_a_key_that_others_go_back_past() {
+    let mut clip = clip!("h264_large");
+    clip.packets.drain(..9);
+    let mut decoder = SystemH264Decoder::new(LIMITS, 1).unwrap();
+    let found = pictures(&mut decoder, &clip);
+    if SystemH264Decoder::takes_fields() {
+        // Three that are shown before it are made from what isn't there.
+        assert_eq!(found.unwrap().len(), clip.packets.len() - 3);
+    } else {
+        assert_eq!(found.err(), Some(Error::InvalidData));
+    }
+}
+
 /// To the byte, by FFmpeg's own decoder. OpenH264, which some systems have in its place,
 /// makes a little else of some.
 #[test]

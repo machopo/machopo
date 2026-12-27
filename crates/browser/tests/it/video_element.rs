@@ -768,6 +768,15 @@ onpopstate = () => visit([9, 23, 1, 17]);
 v.src = location.search.slice(1);
 </script>";
 
+/// Whether the renderer goes on from every key of `moving.mp4`, as OpenH264 doesn't, which
+/// is all that some Linuxes have.
+fn starts_at_every_key() -> bool {
+    #[cfg(target_os = "linux")]
+    return media_ffmpeg::SystemH264Decoder::takes_fields();
+    #[cfg(not(target_os = "linux"))]
+    true
+}
+
 /// Of either codec, the GPU process is sent the video, and what comes back is what the
 /// renderer makes of it by itself: as it does once the GPU process is gone, and from the
 /// start if that has no decoder of the codec. What the renderer doesn't decode, as macOS
@@ -781,7 +790,12 @@ fn a_video_looks_the_same_whichever_process_decodes_it() {
         ("/h264", Route::ok("video/mp4", mp4)),
         ("/vp9", Route::ok("video/webm", webm)),
     ]);
-    for path in ["/h264", "/vp9"] {
+    let mut paths = vec!["/h264", "/vp9"];
+    if !starts_at_every_key() {
+        println!("skipped: this system's decoder of H.264 starts at an IDR alone");
+        paths.remove(0);
+    }
+    for path in paths {
         let seen = |role: &'static str| {
             let mut drawn = Drawn::new(role);
             drawn.tab.navigate(server.url(&format!("/?{path}")));

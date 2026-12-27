@@ -1,6 +1,6 @@
 //! Decodes the renderers' videos through VA-API (Chromium's
 //! `media::VaapiVideoDecoder`): each picture is in memory of the GPU's that Viz draws
-//! as it is.
+//! as it is. VP9 is taken apart by our own FFmpeg, and H.264 by the one that is installed.
 
 use std::cell::OnceCell;
 use std::collections::HashMap;
@@ -10,18 +10,26 @@ use std::time::Duration;
 
 use gfx::{Rect, Size};
 use media_ffmpeg::{
-    Dmabuf, Nv12Memory, SurfaceId, UnfinishedVideoFrame, VaDisplay, VaapiVideoDecoder, VideoLimits,
+    Dmabuf, Nv12Memory, UnfinishedVideoFrame, VaDisplay, VaapiH264Decoder, VaapiH264Frame,
+    VaapiVideoDecoder, VideoLimits,
 };
-use protocol::video_decoder::{DecodedPictureInfo, VideoCodec, VideoDecoderConfig, is_for_gpu};
+use protocol::video_decoder::{
+    DecodedPictureInfo, MAX_PICTURES_HELD, VideoCodec, VideoDecoderConfig, is_for_gpu,
+};
 use protocol::viz::{MAX_TEXTURE_SIZE, MAX_VIDEO_PIXELS, chroma_size};
 use viz_platform::linux::{DmabufPlane, ImportedPlane, PlaneMemory, open_render_node};
 
-use crate::decoded_pictures::{DecodedPlanes, DecodingDevice};
+use crate::decoded_pictures::{DecodedPicture, DecodedPlanes, DecodingDevice};
 use crate::gpu_driver_bug_list::{has_no_good_vaapi_driver, vaapi_driver_goes_wrong};
+use crate::h264_pictures::{self, Numbered, NumbersPictures};
 use crate::video_decoders::{
-    CantDecode, Decoded, MOST_DECODERS, PictureDecoder, PictureDecoderFactory, UnfinishedPicture,
-    ffmpeg_codec, time_of, timestamp_of, why_not_sent,
+    CantDecode, Decoded, MOST_DECODERS, MOST_UNFINISHED, PictureDecoder, PictureDecoderFactory,
+    UnfinishedPicture, time_of, timestamp_of, why_not_sent,
 };
+
+/// How many pictures are kept of a decoder at the most: by its client, and those that the
+/// GPU may be at, one more of which is there before the first is waited for.
+const MOST_KEPT: usize = MAX_PICTURES_HELD + MOST_UNFINISHED + 1;
 
 /// Makes the decoders of H.264 and VP9 that the GPU's driver has.
 #[derive(Debug, Default)]
@@ -36,6 +44,16 @@ struct Driver {
     display: Arc<VaDisplay>,
     /// The PCI address of its GPU.
     gpu: String,
+}
+
+impl Driver {
+    /// Whether it has a decoder of `codec`, and there is what takes that apart for it.
+    fn decodes(&self, codec: VideoCodec) -> bool {
+        match codec {
+            VideoCodec::H264 => VaapiH264Decoder::is_there(&self.display),
+            VideoCodec::Vp9 => self.display.decodes(media_ffmpeg::VideoCodec::Vp9),
+        }
+    }
 }
 
 /// The driver of `gpu`, or why nothing is decoded by it. It is of the GPU that Viz
@@ -59,14 +77,17 @@ impl VaapiVideoDecoders {
         let _span = trace_event::trace_event!("VaapiVideoDecoders::open");
         match open_display(gpu) {
             Ok(display) => {
+                let gpu = gpu.device_pci_bus_id.clone();
+                let driver = Driver { display, gpu };
+                // It finds the installed FFmpeg too, if the driver has H.264: that opens
+                // files, as the driver did.
                 let codecs: Vec<_> = [VideoCodec::H264, VideoCodec::Vp9]
                     .into_iter()
-                    .filter(|codec| display.decodes(ffmpeg_codec(*codec)))
+                    .filter(|codec| driver.decodes(*codec))
                     .collect();
-                let name = display.name();
+                let name = driver.display.name();
                 tracing::info!("viz: the GPU decodes {codecs:?}, by {name}");
-                let gpu = gpu.device_pci_bus_id.clone();
-                if self.driver.set(Driver { display, gpu }).is_err() {
+                if self.driver.set(driver).is_err() {
                     tracing::warn!("viz: the driver that decodes is opened already");
                 }
             }
@@ -79,7 +100,7 @@ impl PictureDecoderFactory for VaapiVideoDecoders {
     fn most(&self, gpu: &wgpu::AdapterInfo, codec: VideoCodec) -> usize {
         let decodes = self.driver.get().is_some_and(|driver| {
             // Viz may have made its device again, on another.
-            driver.gpu == gpu.device_pci_bus_id && driver.display.decodes(ffmpeg_codec(codec))
+            driver.gpu == gpu.device_pci_bus_id && driver.decodes(codec)
         });
         if decodes { MOST_DECODERS } else { 0 }
     }
@@ -98,12 +119,26 @@ impl PictureDecoderFactory for VaapiVideoDecoders {
         config: &VideoDecoderConfig,
     ) -> Result<Box<dyn PictureDecoder>, CantDecode> {
         let driver = self.driver.get().ok_or("the GPU decodes no videos")?;
+        if config.codec == VideoCodec::H264 {
+            // What it is made for is only known with the first packet.
+            if !driver.decodes(config.codec) {
+                return Err("no decoder of H.264 is installed".into());
+            }
+            let display = Arc::clone(&driver.display);
+            let make = move |_| {
+                let decoder = VaapiH264Decoder::new(&display, MAX_VIDEO_PIXELS, MOST_KEPT)?;
+                Ok(H264Decoder {
+                    decoder,
+                    surfaces: OfSurfaces::default(),
+                })
+            };
+            return h264_pictures::decoder(&config.extra_data, device, make);
+        }
         let limits = VideoLimits {
             max_side: MAX_TEXTURE_SIZE,
             max_pixels: MAX_VIDEO_PIXELS,
         };
         let decoder = VaapiVideoDecoder::new(
-            ffmpeg_codec(config.codec),
             &config.extra_data,
             &driver.display,
             limits,
@@ -118,6 +153,7 @@ impl PictureDecoderFactory for VaapiVideoDecoders {
     }
 }
 
+/// Of VP9: one ends where the pictures are of another size.
 struct Decoder {
     decoder: VaapiVideoDecoder,
     device: DecodingDevice,
@@ -147,33 +183,70 @@ impl PictureDecoder for Decoder {
     }
 }
 
-/// What there is one of for each surface that a decoder decodes to, made as the first
-/// picture in it is waited for. Chromium has as much of each frame of its decoders'
-/// (`MailboxVideoFrameConverter::shared_images_`).
-struct OfSurfaces<T> {
-    /// The pool that they are of. What is of another before it is let go of, with its
-    /// memory: its surfaces aren't decoded to again, and their numbers are others' now.
-    pool: Option<u64>,
-    /// Shared with the pictures that aren't waited for yet, on the same thread: those
-    /// may outlive the decoder, and the pool.
-    made: HashMap<u32, Rc<OnceCell<T>>>,
+/// One of H.264, whose pictures are of one size.
+struct H264Decoder {
+    decoder: VaapiH264Decoder,
+    surfaces: OfSurfaces<Planes>,
 }
+
+struct H264Picture {
+    frame: VaapiH264Frame,
+    planes: Rc<OnceCell<Planes>>,
+}
+
+impl NumbersPictures for H264Decoder {
+    type Picture = H264Picture;
+
+    fn send(&mut self, packet: &[u8], number: i64) -> Result<(), CantDecode> {
+        Ok(self.decoder.send(packet, number)?)
+    }
+
+    fn receive(&mut self) -> Result<Option<H264Picture>, CantDecode> {
+        let frame = self.decoder.receive()?;
+        Ok(frame.map(|frame| H264Picture {
+            planes: self.surfaces.of(frame.surface()),
+            frame,
+        }))
+    }
+
+    fn finish(&mut self) -> Result<(), CantDecode> {
+        self.decoder.finish();
+        Ok(())
+    }
+}
+
+impl Numbered for H264Picture {
+    fn number(&self) -> i64 {
+        self.frame.number()
+    }
+
+    fn size(&self) -> Size {
+        Size::new(self.frame.width(), self.frame.height())
+    }
+
+    fn wait(self, device: &DecodingDevice, visible: Rect) -> Result<DecodedPicture, CantDecode> {
+        let memory = self.frame.wait()?;
+        picture(device, &self.planes, memory, visible, self.frame)
+    }
+}
+
+/// What there is one of for each surface that a decoder decodes to, by the surface's
+/// number, made as the first picture in it is waited for. Chromium has as much of each
+/// frame of its decoders' (`MailboxVideoFrameConverter::shared_images_`).
+///
+/// Shared with the pictures that aren't waited for yet, on the same thread: those may
+/// outlive the decoder.
+struct OfSurfaces<T>(HashMap<u32, Rc<OnceCell<T>>>);
 
 impl<T> Default for OfSurfaces<T> {
     fn default() -> Self {
-        Self {
-            pool: None,
-            made: HashMap::new(),
-        }
+        Self(HashMap::new())
     }
 }
 
 impl<T> OfSurfaces<T> {
-    fn of(&mut self, SurfaceId { pool, surface }: SurfaceId) -> Rc<OnceCell<T>> {
-        if self.pool.replace(pool) != Some(pool) {
-            self.made.clear();
-        }
-        Rc::clone(self.made.entry(surface).or_default())
+    fn of(&mut self, surface: u32) -> Rc<OnceCell<T>> {
+        Rc::clone(self.0.entry(surface).or_default())
     }
 }
 
@@ -216,6 +289,22 @@ impl Planes {
     }
 }
 
+/// What is `visible` of a picture in `memory`, whose surface has the `planes`, for as long
+/// as it has its `frame`.
+fn picture(
+    device: &DecodingDevice,
+    planes: &OnceCell<Planes>,
+    memory: Nv12Memory,
+    visible: Rect,
+    frame: impl Send + Sync + 'static,
+) -> Result<DecodedPicture, CantDecode> {
+    let planes = get_or_try_init(planes, || Planes::import(device.device(), memory))?;
+    let (y, uv) = (planes.y.texture()?, planes.uv.texture()?);
+    let planes = DecodedPlanes::Apart { y: &y, uv: &uv };
+    let picture = device.picture(planes, visible, frame);
+    picture.ok_or_else(|| "a picture that Viz doesn't draw".into())
+}
+
 struct Unfinished {
     frame: UnfinishedVideoFrame,
     planes: Rc<OnceCell<Planes>>,
@@ -230,8 +319,6 @@ impl UnfinishedPicture for Unfinished {
             device,
         } = *self;
         let (frame, memory) = frame.wait()?;
-        let planes = get_or_try_init(&planes, || Planes::import(device.device(), memory))?;
-        let (y, uv) = (planes.y.texture()?, planes.uv.texture()?);
         let visible = frame.visible_rect();
         let colors = frame.color_space();
         let info = DecodedPictureInfo {
@@ -241,18 +328,13 @@ impl UnfinishedPicture for Unfinished {
             is_full_range: colors.full_range,
         };
         let time = time_of(frame.timestamp());
-        let picture = device
-            .picture(
-                DecodedPlanes::Apart { y: &y, uv: &uv },
-                Rect::new(
-                    visible.x.try_into()?,
-                    visible.y.try_into()?,
-                    visible.width,
-                    visible.height,
-                ),
-                frame,
-            )
-            .ok_or("a picture that Viz doesn't draw")?;
+        let rect = Rect::new(
+            visible.x.try_into()?,
+            visible.y.try_into()?,
+            visible.width,
+            visible.height,
+        );
+        let picture = picture(&device, &planes, memory, rect, frame)?;
         Ok(Decoded {
             picture,
             time,
@@ -265,27 +347,24 @@ impl UnfinishedPicture for Unfinished {
 mod tests {
     use super::*;
 
-    /// What is made of a surface is there for each picture in it, till the decoder goes on
-    /// in another pool: what has the same number there is another surface.
+    /// What is made of a surface is there for each picture in it, and as long as the last.
     #[test]
     fn what_is_of_a_surface_is_made_once() {
         let mut surfaces = OfSurfaces::default();
-        let id = |pool, surface| SurfaceId { pool, surface };
-        let first = surfaces.of(id(0, 7));
+        let first = surfaces.of(7);
         // Two pictures may be waited for in turn before either is.
-        assert!(Rc::ptr_eq(&first, &surfaces.of(id(0, 7))));
+        assert!(Rc::ptr_eq(&first, &surfaces.of(7)));
         assert!(get_or_try_init(&first, || Err("not yet".into())).is_err());
         assert_eq!(get_or_try_init(&first, || Ok("made")).unwrap(), &"made");
         assert_eq!(get_or_try_init(&first, || panic!()).unwrap(), &"made");
-        assert_eq!(surfaces.of(id(0, 8)).get(), None);
-        assert_eq!(surfaces.of(id(0, 7)).get(), Some(&"made"));
+        assert_eq!(surfaces.of(8).get(), None);
+        assert_eq!(surfaces.of(7).get(), Some(&"made"));
 
         let there = Rc::downgrade(&first);
-        assert_eq!(surfaces.of(id(1, 8)).get(), None);
+        drop(surfaces);
         assert_eq!(first.get(), Some(&"made"), "a picture still has it");
         drop(first);
-        assert_eq!(there.strong_count(), 0, "the last of its pool");
-        assert_eq!(surfaces.of(id(1, 7)).get(), None);
+        assert_eq!(there.strong_count(), 0);
     }
 
     /// One that isn't on the PCI bus, such as a CPU that draws, or that wgpu doesn't

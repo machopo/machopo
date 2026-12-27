@@ -134,29 +134,40 @@ impl SystemVideoFrame {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use media_base::h264::{ParameterSets, length_bytes, to_annex_b};
 
     use super::*;
     use crate::system::library::FrameStart;
     use crate::system::tests::start_of;
 
-    /// One of 92 by 58, as if its decoder had `set` it so.
-    fn picture(set: impl FnOnce(&mut FrameStart)) -> Result<SystemVideoFrame, Error> {
+    const LIMITS: VideoLimits = VideoLimits {
+        max_side: 92,
+        max_pixels: 1 << 16,
+    };
+
+    /// A picture of 92 by 58, out of 96 by 64, as a decoder is sent it.
+    pub fn first_packet() -> Vec<u8> {
         let clip = include_bytes!("../../tests/samples/h264_cropped.packets");
         let (said, first) = start_of(clip);
         let mut stream = ParameterSets::of_record(said).unwrap().to_annex_b();
         stream.extend(to_annex_b(first, length_bytes(said)));
-        let limits = VideoLimits {
-            max_side: 92,
-            max_pixels: 1 << 16,
-        };
-        let mut decoder = SystemH264Decoder::new(limits, 1).unwrap();
-        decoder.send(&stream, 0).unwrap();
+        stream
+    }
+
+    /// That one, of the packet 3.
+    pub fn first_frame() -> Frame {
+        let mut decoder = SystemH264Decoder::new(LIMITS, 1).unwrap();
+        decoder.send(&first_packet(), 3).unwrap();
         decoder.finish();
-        let mut frame = decoder.context.receive().unwrap().expect("a picture");
+        decoder.context.receive().unwrap().expect("a picture")
+    }
+
+    /// That one, as if its decoder had `set` it so.
+    fn picture(set: impl FnOnce(&mut FrameStart)) -> Result<SystemVideoFrame, Error> {
+        let mut frame = first_frame();
         set(frame.fields_mut());
-        SystemVideoFrame::new(frame, limits.max_side)
+        SystemVideoFrame::new(frame, LIMITS.max_side)
     }
 
     #[test]

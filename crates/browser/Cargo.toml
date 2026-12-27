@@ -60,3 +60,7 @@ compositor.workspace = true
 media.workspace = true
 # The tests pick the renderer's script engine.
 dom_js.workspace = true
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+# Which decoder of H.264 this system has.
+media_ffmpeg.workspace = true

@@ -41,7 +41,7 @@ pub(crate) const MOST_DECODERS: usize = 32;
 /// the first: with the next one there already, the GPU has no gap between them,
 /// and more make it no faster (Ladybird's `MAX_FRAMES_DECODING`; Chromium's
 /// `D3DVideoDecoder` takes four packets).
-const MOST_UNFINISHED: usize = 2;
+pub(crate) const MOST_UNFINISHED: usize = 2;
 
 /// A driver that hasn't come back from a call for so long may never: no video
 /// is given to it any more, till it does.
