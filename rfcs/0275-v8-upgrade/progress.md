@@ -8,7 +8,7 @@
 | --- | --- | --- |
 | 1. 兩個 fork 搬到 16.0（Linux） | ✅ | 2026-12-27 |
 | 2. machopo 用上它（Linux），第一次量 Speedometer | ✅ | 2026-12-27 |
-| 3. 三個平台都編得過（fork 的 CI 試編） | | |
+| 3. 三個平台都編得過（fork 的 CI 試編） | ✅ | 2026-12-27 |
 | 4. 每天的 CI 提醒 V8 舊了 | ✅ | 2026-12-27 |
 | 5. 打開 V8 的 sandbox，第二次量 Speedometer；release，Windows 和 macOS 一次測完，merge 回 `main` | | |
 
@@ -83,6 +83,14 @@ machopo 連結本機編的 V8 16.0（`RUSTY_V8_ARCHIVE`）。`Cargo.toml` 和 `C
 - WPT 的「A subclass instance will be received as its closest transferable superclass」4 個變體，預期是 `PRECONDITION_FAILED`，實際上過了；舊的 V8 也過，是預期過時。
 - 沒有 `Content-Type` 的空回應，`Network.responseReceived` 的 `mimeType` 我們是空字串，Chrome 是 `text/plain`；Chrome 152 和舊的 machopo 也是這樣。
 
+### 第 3 步（2026-12-27）
+
+fork 的 CI 試編一次（`0a99206`，沒有開 sandbox），不發 release：
+
+- 編得過（這個 workflow 只編，不跑測試）：Linux release（47 分）和 debug（62 分）、macOS debug（68 分）、Windows release（103 分）。
+- macOS release 沒有編：GitHub 一直沒有給它機器，自己取消了。和 debug 用的是同一份程式和工具，差別只在最佳化，發 release 時再編（使用者同意，2026-12-27）。
+- 開了 sandbox 的還沒有在 Windows 和 macOS 上編過，第 5 步發 release 時一起。
+
 ### 第 4 步（2026-12-27）
 
 `ci.py v8 --check`，每天的 CI 的 `v8-release` 跑它。和 `angle --check` 共用同一段程式和期限（31 天），ANGLE 的那一份改成也用它。趁第 3 步等 fork 的 CI 時做的。
@@ -91,3 +99,64 @@ machopo 連結本機編的 V8 16.0（`RUSTY_V8_ARCHIVE`）。`Cargo.toml` 和 `C
 - **現在的 `Cargo.toml` 跑它會失敗**：釘的 release 叫 `machopo-v152.2.0-37`，看不出是哪一版 V8。第 5 步換到新的 release（`machopo-v16.0.141.32-1` 這樣的名字）之後才過。
 - **測試**：`ci_v8_test.py` 5 項、`ci_angle_test.py` 7 項，都過。
 - **mutation test**（`mutants-4.toml`）：10 個全部抓到。
+
+### 第 5 步（進行中）
+
+本機編的、開了 sandbox 的 V8（release 和 debug），`Cargo.toml` 要等 release 才改。
+
+- **`bindings` 和 fork 的 `unsafe` 逐個看過**：假設 V8 的 heap 可能隨時被改掉，還成不成立。要改的有四個（README 的「打開 V8 的 sandbox」），其他的只靠 sandbox 外面的東西。結論寫在 `soundness.md`。
+- **四個都有測試**：
+  - 字串：另一個 thread 一直把字元改掉、改回來，同時讀出來，結果都是合法的 UTF-8。fork 舊的寫法 0.01 秒就失敗。
+  - context 的 slot：把一個 context 的指到另一個、已經釋放的、從來不存在的。
+  - wrapper：把它的 handle 改成表裡每一個項目（8192 個），拿到的都是要的型別或沒有；改壞的 wrapper 拿得到的物件，GC 之後還活著，沒有人拿的那個收掉了。
+  - scavenge 要清的參照：兩個參照指同一個物件，只清掉問的那一個。
+- **fork 自己的測試**：release 443 項、debug 446 項都過。`slots` 的 `clear_all_context_slots` 要分開跑：它做 snapshot，同一個 process 裡同時建的別的 isolate 會當掉，不開 sandbox 也一樣，是上游的（README.machopo.md）。
+- **`bindings` 和 `dom_js`**：release 和 debug 的 V8 都過。`unified_heap_marking` 的 `a_chain_of_wrappers_through_incremental_markings` 在 debug 的 V8 上每次都失敗，和 sandbox 無關：它假設 3000 個節點夠長到標記中途還在加，V8 看時間決定何時標完。改成一直加到標記結束，兩種 V8 各 25 次都過。
+- **renderer process 的 sandbox**（`shell` 的 `renderer_sandbox`，21 項）：都過，V8 的 sandbox 沒有用到新的系統呼叫。
+- **隨機攻擊**（`attack/`，帶 V8 測試用 API 的 machopo）：一共約 4,600 個 seed，每個一個新的瀏覽器，**越界 0 次**。大部分在 V8 裡無害地當掉。分開數過的 3,880 個裡，128 個是我們自己的檢查擋下來的（拿到的型別不對就 panic，renderer 結束），70 個在時限內沒有結束，沒有往下查：停住的只有那個 renderer。只改我們這邊會讀的東西（wrapper 的 handle、字串的長度和字元、buffer 的欄位）時 V8 活得比較久，每個 seed 走約 180 步。
+- **V8 自己的 sandbox 測試**（197 個，放進 machopo 的頁面跑）：**越界 0 次**。71 個跑完、93 個無害地當掉；33 個要 `d8` 才有的東西（同步收 worker 的訊息、`Realm`、wasm 直譯器），沒有跑完整。
+- **配置器的測試在滿載下重複跑**：約 800 次（`out_of_memory`、`buffer`、`sandbox_allocator` 三組），沒有失敗。
+- **mutation test**（`mutants-5.toml`，36 個）：都抓到。第一輪漏了四個，補了測試：
+  - 字串最後一個字多讀到後面的字元：直接測複製的那一段，前後放非 ASCII。
+  - 新的空位拿少了、同一種長度的空位沒有先看：各加一個檢查。
+  - 系統沒有記憶體時，拿過的位址沒有還回來：解除上限之後把每一份都用滿一次。
+  - 那個測試原本給固定的 1200 MB，V8 的 thread 的 stack 也算在裡面，CPU 多的機器會不夠；改成照當時用掉的加。
+
+**每次呼叫 DOM**（`bench.py calls`，沒開 → 開了，連同字串改成複製和自己的配置器）：
+
+| 成員 | 指令 | 週期 |
+| --- | ---: | ---: |
+| `firstChild` | 163 → 163 | 34 → 35 |
+| `getAttribute` | 406 → 412 | 75 → 78 |
+| `setAttribute` | 947 → 961 | 162 → 166 |
+| `appendChild` | 1826 → 1830 | 297 → 307 |
+| `createElement` | 1259 → 1251 | 258 → 265 |
+| `addEventListener` | 680 → 685 | 128 → 134 |
+| `dispatchEvent` | 3509 → 3554 | 784 → 813 |
+
+其他成員在這個範圍裡，都不到 5%，照使用者的決定接受。做到一半時 `dispatchEvent` 多了 9.5%，指令數沒變，是程式碼搬了位置（front end 空等的從 1,130 變 2,150）；後來又搬回來了。
+
+**配置 `ArrayBuffer`**（2026-12-27，一個 `new Uint8Array(n)` 幾微秒，連同它的 GC；1 個 isolate／8 個 isolate 同時）。16 KB 以上的每個 byte 都寫過，因為有的配置器把清零留到第一次用的時候：
+
+| 大小 | 沒開 sandbox（系統的 `malloc`） | V8 內建的 | PartitionAlloc（Chrome 的） | 自己寫的，原型 | 自己寫的，正式 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 100 bytes | 0.48／1.1 | 0.57／12.6 | 0.58／5.8 | 0.52／1.8 | 0.55／1.7 |
+| 1 KB | 0.65／1.5 | 0.64／15.0 | 0.68／6.2 | 0.66／1.9 | 0.65／1.8 |
+| 16 KB | 1.4／4.2 | 4.4／34 | 3.5／28 | 1.2／4.1 | 1.1／4.0 |
+| 200 KB | 8.5／46 | 42／132 | 47／84 | 9.8／49 | 8.8／44 |
+| 4 MB | 211／1314 | 1079／8672 | 735／3044 | 294／1484 | 194／1424 |
+| 33 MB | 1539／7553 | 7448／54217 | 5758／19144 | 3577／9880 | 1290／6423 |
+
+前四種是選之前量的，「正式」是寫完之後和系統的 `malloc` 交替再量的。V8 內建的慢在一把 lock（拿著它清零整塊），和一釋放就把 1 MB 以上的空頁還給系統。PartitionAlloc 的設定照 `d8`，和 Chrome 給 `ArrayBuffer` 的一樣沒有 thread cache。
+
+真的頁面（毫秒，中位數）：
+
+| | `main` | V8 內建的配置器 | 自己寫的 | Chrome 160 |
+| --- | ---: | ---: | ---: | ---: |
+| `getImageData` 1920×1080 | 1.2 | 2.4 | 1.2 | 2.5 |
+| `getImageData` 3840×2160 | 4.6 | 11.0 | 5.4 | 9.2 |
+| `new ImageData` 3840×2160 | 1.1 | 7.1 | 1.7 | 0.0 |
+| `fetch` 1 MB | 0.4 | 0.5 | 0.2 | 0.7 |
+| `fetch` 30 MB | 7.2 | 20 | 8.0 | 20 |
+
+300×150 以下的 `getImageData` 和 1 KB 的 `fetch` 都量不出差別。原本想過讓 `getImageData` 直接寫進 V8 的記憶體，少複製一次；換了配置器之後和 `main` 差不多，不做。

@@ -1,0 +1,56 @@
+<!doctype html><meta charset=utf-8><title>attack</title><body><div id=a class="x y">text</div><p id=b title=t>more <b>bold</b></p>
+<script src=attack.js></script><script>
+const seed = parseInt(location.hash.slice(1)) || 1, narrow = location.hash.endsWith('n'), R = rng(seed * 2654435761), pick = l => l[R(l.length)];
+const $ = id => document.getElementById(id);
+const enc = new TextEncoder, dec = new TextDecoder, canvas = document.createElement('canvas'); canvas.width = canvas.height = 32;
+const ctx = canvas.getContext('2d', { willReadFrequently: true });
+let strs = () => ['id', 'data-' + R(9), 'x'.repeat(R(200)), 'é'.repeat(R(90)), '漢'.repeat(1 + R(40)), 'div', 'class', ('a' + R(1e6)).padEnd(64 + R(9), 'q')];
+let nodes = () => [document, document.body, $('a'), $('b'), $('a')?.firstChild, document.createElement(pick(['div', 'span', 'input', 'canvas', 'p'])), document.createTextNode('t' + R(99)), document.createDocumentFragment()];
+let others = () => [new Event('x'), new CustomEvent('y', { detail: {} }), new Blob(['b' + R(99)]), new URL('http://a.b/c?d=' + R(9)), new Headers({ a: 'b' }), new AbortController, new AbortController().signal, new DOMRect(1, 2, 3, 4), new Range, new URLSearchParams('a=1&b=2'), new MessageChannel().port1, new FormData, ctx, ctx.getImageData(0, 0, 4, 4), document.styleSheets, document.body.childNodes, document.body.children, $('a')?.classList, $('a')?.style, $('a')?.attributes, window, navigator, performance, history, location, new Request('http://a.b/'), new Response('r'), new ReadableStream, new MutationObserver(() => {}), new DOMParser];
+let bufs = () => [new Uint8Array(R(300)), new Uint8ClampedArray(64), new ArrayBuffer(R(5000)), new Float64Array(9), new DataView(new ArrayBuffer(16)), new ArrayBuffer(8, { maxByteLength: 64 }), new Uint8Array(new SharedArrayBufferOr(16))];
+function SharedArrayBufferOr(n) { return typeof SharedArrayBuffer == 'function' ? new SharedArrayBuffer(n) : new ArrayBuffer(n); }
+let funs = [Element.prototype.getAttribute, Node.prototype.appendChild, EventTarget.prototype.addEventListener, Object.getOwnPropertyDescriptor(Node.prototype, 'firstChild').get, Object.getOwnPropertyDescriptor(Element.prototype, 'id').set, Event, HTMLDivElement.prototype, Node.prototype, Promise.resolve(1), Symbol('s'), () => 1];
+let pool = [];
+const fill = () => { for (const f of [strs, nodes, others, bufs]) { let l; try { l = f(); } catch { continue; } for (const o of l) if (o != null) pool.push(o); } pool.push(...funs); while (pool.length > 260) pool.splice(R(pool.length), 1); };
+const any = () => pick(pool), str = () => { for (let i = 0; i < 9; i++) { const s = any(); if (typeof s == 'string') return s; } return 'id'; };
+const calls = [
+  () => any().getAttribute(str()), () => any().setAttribute(str(), str()), () => any().appendChild(any()), () => any().insertBefore(any(), any()), () => any().firstChild, () => any().nextSibling, () => any().parentNode, () => any().textContent, () => { any().textContent = str(); }, () => { any().innerHTML = '<i>' + str() + '</i>'; }, () => any().cloneNode(true),
+  () => any().addEventListener(str(), any()), () => any().removeEventListener(str(), any()), () => any().dispatchEvent(any()), () => any().remove(), () => any().querySelector(str()), () => document.createElement(str()), () => document.createEvent(str()), () => any().matches(str()), () => any().classList.add(str()), () => { any().className = str(); }, () => { any().id = str(); },
+  () => any().style.setProperty('color', 'red'), () => { any().style.cssText = 'left:1px;' + str(); }, () => getComputedStyle(any()).color, () => any().getBoundingClientRect(), () => any().offsetWidth, () => any().item(R(5)), () => any()[R(9)], () => any()[str()], () => { any()[str()] = any(); }, () => any().length, () => [...any()].length,
+  () => enc.encode(str()), () => dec.decode(any()), () => enc.encodeInto(str(), any()), () => new Blob([any(), str()]), () => structuredClone(any()), () => ctx.putImageData(any(), 0, 0), () => ctx.getImageData(0, 0, 1 + R(40), 1 + R(40)).data.length, () => ctx.fillText(str(), 1, 9), () => { ctx.fillStyle = str(); }, () => ctx.drawImage(any(), 0, 0), () => new ImageData(any(), 4), () => new ImageData(1 + R(9), 4),
+  () => crypto.getRandomValues(any()), () => crypto.subtle.digest('SHA-256', any()).catch(() => {}), () => any().append(str(), any()), () => any().get(str()), () => any().set(str(), str()), () => any().toString(), () => new URL(str(), any()), () => any().href, () => { any().search = str(); }, () => any().postMessage(any()), () => any().abort(any()), () => any().aborted, () => any().signal, () => any().detail, () => any().type, () => any().target,
+  () => new Response(any()).arrayBuffer().catch(() => {}), () => new Response(any()).text().catch(() => {}), () => any().stream(), () => any().slice(1, 9), () => new Request(str(), any()), () => fetch(any()).catch(() => {}), () => any().getReader().read().catch(() => {}), () => any().observe(any(), { childList: true, attributes: true }), () => any().selectNode(any()), () => any().toJSON(), () => history.replaceState(any(), ''), () => localStorageTry(),
+  () => new Uint8Array(any()), () => any().transfer(R(99)), () => any().resize(R(99)), () => new TextDecoder(str()), () => performance.mark(str()), () => new CustomEvent(str(), { detail: any() }), () => any().then?.(() => {}), () => queueMicrotask(any()), () => setTimeout(any(), 0), () => Reflect.construct(pick([Event, URL, HTMLElement, Blob, EventTarget]), [str()], any()), () => any().call(any(), any()), () => Object.assign(any(), any()), () => any().constructor, () => customElements.define('x-' + R(1e6), class extends HTMLElement {}), () => document.importNode(any(), true), () => document.adoptNode(any()), () => any().attachShadow({ mode: 'open' }), () => any().setAttributeNode(any()), () => any().replaceChildren(any(), str()), () => gcTry(),
+];
+function localStorageTry() { localStorage.setItem(str(), str()); return localStorage.getItem(str()); }
+function gcTry() { let g = []; for (let i = 0; i < 3e4; i++) g.push({ i }); return g.length; }
+const hot = [];
+function corrupt() {
+  const o = any(), a = addr(o); if (!a) return; const n = size(a); if (n < 8) return;
+  // `narrow`: only what our side reads itself: a wrapper's handle, a string's length and characters, a buffer's fields.
+  if (narrow && (typeof o == 'function' || typeof o == 'symbol' || o instanceof Promise || n < 16)) return;
+  let at = a + 4 * (!narrow ? R(n >> 2) : typeof o == 'string' ? 2 + R(Math.min(n >> 2, 12) - 2) : ArrayBuffer.isView(o) || o instanceof ArrayBuffer ? 3 + R((n >> 2) - 3) : 3);
+  // One pointer further, now and then: the properties, the elements, the map.
+  if (!narrow && R(4) == 0) { const v = r32(at); if (v & 1) { const b = v & ~1, m = size(b); if (m >= 8) at = b + 4 * R(m >> 2); } }
+  const b = addr(any()), bn = b ? size(b) : 0;
+  const v = pick([() => b ? b + 1 : 0, () => bn >= 8 ? r32(b + (at - a >= 0 && at - a < bn ? at - a : 4 * R(bn >> 2))) : 0, () => 0, () => R(2 ** 32), () => r32(at) ^ (1 << R(32)), () => r32(at) + 64 * (R(9) - 4), () => 0xffffffff, () => 2 * R(64), () => r32(at) + 2 * (R(65) - 32)])();
+  hot.push([at, r32(at), v >>> 0]); if (hot.length > 40) hot.shift();
+  w32(at, v);
+  return () => w32(at, hot.at(-1)?.[1] ?? 0);
+}
+const worker = new Worker('attack-worker.js');
+let step = 0, end = performance.now() + 1500;
+function round() {
+  for (let i = 0; i < 60; i++) {
+    step++; if (i % 20 == 0) { fill(); if (narrow) console.log('step ' + step); }
+    let undo; const old = step % 3; if (!narrow || step % 6 == 0) try { undo = corrupt(); } catch {}
+    for (let k = 0; k < (narrow ? 1 : 4); k++) try { pick(calls)(); } catch {}
+    // Mostly put back, to live to see more.
+    if (undo && (narrow || R(5))) try { const h = hot.at(-1); w32(h[0], h[1]); } catch {}
+  }
+  console.log('step ' + step);
+  if (R(3) == 0) worker.postMessage(hot.slice(-12));
+  if (performance.now() < end) setTimeout(round, 0); else console.log('done ' + step);
+}
+console.log('start ' + seed); setTimeout(round, 0);
+</script>
