@@ -505,7 +505,10 @@ mod tests {
             let gpu = pictures.images.gpu().unwrap();
             gpu.finish();
             let held = HeldQueue::new(&gpu.queue).unwrap();
-            // As Viz draws something from it.
+            // As Viz draws something from it. Not on Linux, where to give the picture back is
+            // submitted, too: a queue that is held takes one, and has whoever comes with
+            // another wait, which is who lets it go on.
+            #[cfg(not(target_os = "linux"))]
             {
                 let _submitting = gpu.submit_lock.lock().unwrap();
                 gpu.queue.submit([]);
