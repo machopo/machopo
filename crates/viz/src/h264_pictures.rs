@@ -224,7 +224,7 @@ mod tests {
     use std::rc::Rc;
 
     use super::*;
-    use crate::test_decoder::{Track, full_range, grays, moving};
+    use crate::test_decoder::{Track, full_range, h264_grays, moving};
 
     /// What became of the decoders, each by its number.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -374,7 +374,7 @@ mod tests {
     /// Though its pictures are as large, and one of the same set goes on.
     #[test]
     fn one_decoder_has_one_set_of_parameters() {
-        let joined = Track::joined(&[moving(), moving(), grays()]);
+        let joined = Track::joined(&[moving(), moving(), h264_grays()]);
         let (mut pictures, log) = pictures(&joined);
         for (time, packet) in joined.packets.iter().enumerate() {
             pictures.send(packet, at(time)).unwrap();

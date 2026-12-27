@@ -1,6 +1,6 @@
-//! What the GPU decodes, against what the CPU does: each picture is drawn from
-//! the texture that the driver left it in, and is to be the same to the last
-//! pixel.
+//! What the GPU decodes, against what the CPU does, or of H.264 what is known of the
+//! track: each picture is drawn from the texture that the driver left it in, and is to be
+//! the same to the last pixel.
 //!
 //! A driver that goes wrong takes more than its process with it: one did till
 //! the machine was started again. So none of these is run with the others, but
@@ -10,14 +10,16 @@ use std::collections::VecDeque;
 use std::ops::Range;
 use std::time::Duration;
 
+use media_base::h264::{ParameterSets, Sps};
 use protocol::BoundedBigBuffer;
 use protocol::video_decoder::{
     DecodedBy, DecodedPictureInfo, MAX_PICTURES_HELD, VideoCodec, VideoDecoderConfig,
 };
 
 use super::*;
+use crate::h264_stream::info_of;
 use crate::test_decoder::{
-    PictureTextures, SoftwareDecoders, Track, full_range, grays, hidden, moving, odd,
+    PictureTextures, SoftwareDecoders, Track, full_range, h264_grays, hidden, moving, odd,
 };
 #[cfg(target_os = "linux")]
 use crate::video_decoders::MOST_DECODERS;
@@ -29,12 +31,17 @@ use crate::{
 #[cfg(target_os = "macos")]
 macro_rules! small {
     ($name:literal, $width:literal, $height:literal) => {{
-        let file = include_bytes!(concat!(
-            "../../../../../../media_ffmpeg/tests/samples/",
-            $name,
-            ".packets"
-        ));
-        Track::read(Size::new($width, $height), file).unwrap()
+        macro_rules! file {
+            ($kind:literal) => {
+                include_bytes!(concat!(
+                    "../../../../../../media_ffmpeg/tests/samples/",
+                    $name,
+                    $kind
+                ))
+            };
+        }
+        let size = Size::new($width, $height);
+        crate::test_decoder::Track::known(size, file!(".packets"), file!(".pictures"))
     }};
 }
 #[cfg(target_os = "macos")]
@@ -212,8 +219,21 @@ fn decode(
     Ok(())
 }
 
-/// What the CPU makes of those of `track`'s packets.
+/// What is to be made of those of `track`'s packets: by the CPU, but of H.264, for which
+/// this program has no decoder, what is known of it.
 fn by_the_cpu(screen: &mut Screen, track: &Track, packets: Range<usize>) -> Vec<Drawn> {
+    if let Some(known) = &track.decoded {
+        assert_eq!(packets.end, track.packets.len());
+        let start = track.times()[packets.start];
+        let sets = ParameterSets::of_record(track.extra_data).unwrap();
+        let info = info_of(&Sps::read(sets.sps[0]).unwrap());
+        let drawn = by_the_cpu(screen, known, 0..known.packets.len()).into_iter();
+        // Those of before it are made from others that aren't there.
+        return drawn
+            .filter(|drawn| drawn.time >= start)
+            .map(|drawn| Drawn { info, ..drawn })
+            .collect();
+    }
     let textures = PictureTextures::ALL.last().unwrap();
     let decoders = SoftwareDecoders::new(*textures);
     let maker = &screen.maker((DecodedBy::Hardware, &decoders), track);
@@ -246,7 +266,7 @@ fn assert_same(by_the_gpu: &[Drawn], by_the_cpu: &[Drawn]) {
 #[ignore = "the GPU's driver decodes: by hand, one at a time"]
 fn the_gpu_decodes_what_the_cpu_does() {
     let _gpu = gpu();
-    let (grays, moving, full_range) = (grays(), moving(), full_range());
+    let (grays, moving, full_range) = (h264_grays(), moving(), full_range());
     let mut tracks = vec![(&grays, 0), (&moving, 0), (&full_range, 0)];
     tracks.push((&moving, KEY_MIDWAY));
     let (hidden, odd) = (hidden(), odd());
@@ -255,8 +275,7 @@ fn the_gpu_decodes_what_the_cpu_does() {
     decode_the_same((DecodedBy::Hardware, &decoders()), &tracks);
 }
 
-/// Where this program has no decoder of its own for them, down to the smallest that the
-/// hardware is given.
+/// Where this process decodes them, down to the smallest that the hardware is given.
 #[cfg(target_os = "macos")]
 #[test]
 #[ignore = "the GPU's driver decodes: by hand, one at a time"]
@@ -342,7 +361,7 @@ fn a_stream_goes_on_as_another() {
     let _gpu = gpu();
     // The second is decoded to as large pictures as the first, but shows more of them,
     // and shows them as they come.
-    let h264 = [moving(), grays(), full_range(), moving()];
+    let h264 = [moving(), h264_grays(), full_range(), moving()];
     if has_decoder_of(&h264[0]) {
         goes_on((DecodedBy::Hardware, &decoders()), &h264);
     }
@@ -355,9 +374,9 @@ fn a_stream_goes_on_as_another() {
 pub(super) fn goes_on(decoders: By<'_>, tracks: &[Track]) {
     let track = &Track::joined(tracks);
     let mut screen = Screen::new(track);
-    // Of one that doesn't say what its colors are, FFmpeg says what the one before did,
-    // or the next one, once it has read that. So each is decoded by itself, but where
-    // FFmpeg reads the packets for the GPU too, and says the same.
+    // Of VP9 that doesn't say what its colors are, FFmpeg says what the one before did.
+    // So each is decoded by itself, but where FFmpeg reads the packets for the GPU too,
+    // and says the same.
     let reads_it_too = track.codec == VideoCodec::Vp9 && cfg!(any(windows, target_os = "linux"));
     let parts = if !reads_it_too {
         tracks

@@ -1,17 +1,16 @@
-//! Pictures decoded by FFmpeg (Chromium's `media::FFmpegVideoDecoder`).
+//! Pictures of VP9, decoded by FFmpeg (Chromium's `media::FFmpegVideoDecoder`).
 
 use std::thread::available_parallelism;
 use std::time::Duration;
 
 use gfx::Size;
 use media_ffmpeg::{
-    Error as FfmpegError, VideoCodec as Codec, VideoDecoder as Decoder, VideoFrame as Frame,
-    VideoLimits,
+    Error as FfmpegError, VideoDecoder as Decoder, VideoFrame as Frame, VideoLimits,
 };
 use protocol::viz::{MAX_TEXTURE_SIZE, MAX_VIDEO_PIXELS, is_video_size};
 
 use crate::Error;
-use crate::video::{VideoCodec, VideoConfig, VideoPacket};
+use crate::video::{VideoConfig, VideoPacket};
 use crate::video_decoder::{Received, Sent, VideoDecoder, VideoDecoderError};
 use crate::video_frame::{DecodedInfo, VideoFrame, VideoPixels};
 use crate::video_planes::PictureInMemory;
@@ -33,13 +32,9 @@ pub(crate) struct FfmpegVideoDecoder {
 
 impl FfmpegVideoDecoder {
     pub(crate) fn new(config: &VideoConfig) -> Result<Self, Error> {
-        let codec = match config.codec {
-            VideoCodec::H264 => Codec::H264,
-            VideoCodec::Vp9 => Codec::Vp9,
-        };
         let cpus = available_parallelism().map_or(1, |cpus| cpus.get());
         let threads = threads(config.size, cpus.try_into().unwrap_or(u32::MAX));
-        let decoder = Decoder::new(codec, &config.extra_data, LIMITS, threads).map_err(of_file)?;
+        let decoder = Decoder::new(LIMITS, threads).map_err(of_file)?;
         Ok(Self {
             decoder,
             config: config.clone(),
@@ -54,7 +49,8 @@ impl FfmpegVideoDecoder {
         let colors = frame.color_space();
         let info = DecodedInfo {
             size: Size::new(frame.width(), frame.height()),
-            pixel_aspect: frame.pixel_aspect(),
+            // VP9 says nothing of that.
+            pixel_aspect: None,
             matrix: colors.matrix,
             is_full_range: colors.full_range,
         };

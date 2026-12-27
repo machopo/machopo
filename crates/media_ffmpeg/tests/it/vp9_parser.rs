@@ -2,7 +2,7 @@
 //! the pictures of a decoder that doesn't say so itself are taken for.
 
 use media_base::vp9::{FrameHeader, KeyFrame, frames};
-use media_ffmpeg::{ColorSpace, VideoCodec, VideoDecoder};
+use media_ffmpeg::{ColorSpace, VideoDecoder};
 
 use crate::clip::{Clip, LIMITS, clip, pictures};
 
@@ -15,7 +15,7 @@ fn a_key_says_what_ffmpeg_does() {
         ("vp9_full_range", clip!("vp9_full_range"), &[0], 2),
     ];
     for (name, clip, keys, hidden) in clips {
-        let mut decoder = VideoDecoder::new(VideoCodec::Vp9, &clip.extradata, LIMITS, 1).unwrap();
+        let mut decoder = VideoDecoder::new(LIMITS, 1).unwrap();
         let pictures = pictures(&mut decoder, &clip).unwrap();
         assert_eq!(pictures.len(), clip.packets.len(), "{name}");
         let (mut last, mut keys_found, mut not_shown) = (None, Vec::new(), 0);
@@ -41,7 +41,6 @@ fn a_key_says_what_ffmpeg_does() {
             } = picture.color_space();
             let colors = (last.matrix, last.is_full_range);
             assert_eq!(colors, (matrix, full_range), "{name}, {at}");
-            assert_eq!(picture.pixel_aspect(), None, "{name}, {at}");
         }
         assert_eq!(keys_found, keys, "{name}");
         assert_eq!(not_shown, hidden, "{name}");

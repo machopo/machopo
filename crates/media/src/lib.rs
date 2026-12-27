@@ -187,13 +187,6 @@ pub fn video_decoder(config: &VideoConfig) -> Result<Box<dyn VideoDecoder>, Erro
     if config.codec == VideoCodec::H264 {
         return Ok(Box::new(PlatformVideoDecoder::new(config)?));
     }
-    ffmpeg_video_decoder(config)
-}
-
-/// The same by our own FFmpeg, though it isn't to be used for that where the system has a
-/// decoder: tests see by it what the others are to make of a file.
-#[doc(hidden)]
-pub fn ffmpeg_video_decoder(config: &VideoConfig) -> Result<Box<dyn VideoDecoder>, Error> {
     Ok(Box::new(FfmpegVideoDecoder::new(config)?))
 }
 

@@ -24,7 +24,7 @@ use crate::player::{long_ago, playing};
 use crate::player_video::{Cinema, Device, FRAMES, LONG, Parts, hardware, times};
 use crate::screen::Shown;
 use crate::speaker::{Call, Sinks, Speaker, client};
-use crate::video_decoder::{content, expected, expected_of_vp9, pictures};
+use crate::video_decoder::{HAS_H264, Real, content, is_same};
 
 /// One of a page's `SourceBuffer`s, and what there is to give it.
 struct Buffer {
@@ -834,7 +834,7 @@ fn heard_of(chunks: &ChunkDemuxer, times: Vec<Duration>, count: u64) -> (Vec<i32
 #[test]
 fn webm_is_played_as_the_file_is() {
     let file = data("pictures.webm");
-    let [decoded, _] = expected_of_vp9();
+    let decoded = Real::vp9().decoded;
     let chunks = ChunkDemuxer::new();
     let mut buffer = Buffer::of(&chunks, OF_WEBM, &file);
     buffer.init();
@@ -896,7 +896,7 @@ fn it_comes_through_all_that_a_page_does() {
     let packets = movie.pictures.packets();
     // Its pictures are none that a decoder in earnest would take: that is only for the
     // others.
-    let decoded = [expected(&pictures().1), expected_of_vp9()];
+    let decoded = [Real::h264(), Real::vp9()].map(|real| [real.decoded, real.sent]);
     let real = [
         (OF_MP4, "pictures-fragments.mp4"),
         (OF_WEBM, "pictures.webm"),
@@ -930,7 +930,8 @@ fn it_comes_through_all_that_a_page_does() {
             let device = (&mut device, count / rate + 1);
             let sent = does_anything(&mut random, &chunks, &mut buffer, &cinema, device);
             seeks = seeks.max(sent);
-            if is_real && random.below(2) == 0 {
+            // This process is to go on then, whichever file it is by now.
+            if is_real && HAS_H264 && random.below(2) == 0 {
                 hardware.lose();
             }
         }
@@ -963,7 +964,7 @@ fn it_comes_through_all_that_a_page_does() {
         let seen = cinema.screen.until_seen(time(at));
         let is_in_memory = matches!(seen.pixels, VideoPixels::InMemory(_));
         let is_it = if is_real {
-            content(&seen) == decoded[usize::from(!is_in_memory)][at].1
+            is_same(&content(&seen), &decoded[usize::from(!is_in_memory)][at].1)
         } else {
             let mut packets = packets.iter();
             let packet = packets.find(|packet| packet.time == Some(seen.time));

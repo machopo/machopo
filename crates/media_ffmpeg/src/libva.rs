@@ -17,7 +17,6 @@ use crate::ffi::{
     VAEntrypoint, VAImage, VAImageFormat, VAImageID, VAMessageCallback, VAProfile, VAStatus,
     VASurfaceAttrib, VASurfaceID,
 };
-use crate::video::VideoCodec;
 
 pub(crate) const SUCCESS: VAStatus = ffi::VA_STATUS_SUCCESS.cast_signed();
 const UNIMPLEMENTED: VAStatus = ffi::VA_STATUS_ERROR_UNIMPLEMENTED.cast_signed();
@@ -175,6 +174,13 @@ impl fmt::Display for CantOpen {
 }
 
 impl std::error::Error for CantOpen {}
+
+/// What a driver may have been built to have the GPU decode.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VideoCodec {
+    H264,
+    Vp9,
+}
 
 /// The driver by which a GPU decodes, for as many decoders as there are (Chromium's
 /// `VADisplayStateSingleton`).

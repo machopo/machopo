@@ -2,7 +2,7 @@
 
 use std::process::Command;
 
-use media_ffmpeg::{VideoCodec, VideoDecoder};
+use media_ffmpeg::VideoDecoder;
 
 use crate::clip::LIMITS;
 
@@ -35,7 +35,7 @@ fn large_blocks_are_the_systems_again() {
     }
     // The second finds it done.
     for _ in 0..2 {
-        VideoDecoder::new(VideoCodec::Vp9, &[], LIMITS, 1).unwrap();
+        VideoDecoder::new(LIMITS, 1).unwrap();
         // By itself glibc would take what is smaller for small from here on.
         drop(vec![1_u8; 16 << 20]);
         // One after the other in its heap, not each would be at the start of a page.

@@ -9,7 +9,7 @@ pub const LIMITS: VideoLimits = VideoLimits {
     max_pixels: 8192 * 4352,
 };
 
-/// A `.packets` file.
+/// A `.packets` file, or a `.pictures` one.
 pub struct Clip {
     pub extradata: Vec<u8>,
     pub packets: Vec<Vec<u8>>,
@@ -40,6 +40,15 @@ macro_rules! clip {
     };
 }
 pub(crate) use clip;
+
+/// What a clip of H.264 decodes to, as VP9. Its extradata is the place of each of the
+/// clip's packets among them.
+macro_rules! decoded {
+    ($name:literal) => {
+        crate::clip::Clip::parse(include_bytes!(concat!("../samples/", $name, ".pictures")))
+    };
+}
+pub(crate) use decoded;
 
 /// Every frame of `clip`, until something fails; each packet's timestamp is
 /// ten times its place.

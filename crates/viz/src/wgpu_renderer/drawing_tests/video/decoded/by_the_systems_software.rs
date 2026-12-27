@@ -1,4 +1,4 @@
-//! What the system's software decodes, against what this program's does: the same as is
+//! What the system's software decodes, against what is known of each track: the same as is
 //! asked of the GPU, but the CPU does it, and no driver has a part in it. So these are
 //! run with the others.
 
@@ -9,14 +9,14 @@ use super::by_the_gpu::{
 };
 use super::*;
 use crate::VideoToolboxDecoders;
-use crate::test_decoder::{Track, full_range, grays, moving};
+use crate::test_decoder::{full_range, h264_grays, moving};
 
 const BY: By<'_> = (Software, &VideoToolboxDecoders);
 
 #[test]
-fn it_decodes_what_this_programs_does() {
+fn it_decodes_what_the_tracks_have() {
     let _gpu = gpu();
-    let (grays, moving, full_range) = (grays(), moving(), full_range());
+    let (grays, moving, full_range) = (h264_grays(), moving(), full_range());
     let tracks = [
         (&grays, 0),
         (&moving, 0),
@@ -42,7 +42,7 @@ fn it_decodes_small_pictures_and_those_of_fields() {
 #[test]
 fn a_stream_goes_on_as_another() {
     let _gpu = gpu();
-    let tracks = [moving(), grays(), full_range(), moving()];
+    let tracks = [moving(), h264_grays(), full_range(), moving()];
     goes_on(BY, &tracks);
     // The packets say how it is cropped, too.
     let narrow = || small!("h264_narrow", 6, 130);

@@ -386,19 +386,14 @@ fn words(arguments: impl Iterator<Item = OsString>) -> Vec<String> {
 }
 
 /// The one attempt `sunaba`'s probe doesn't know, made and told as it does
-/// its own: `decode EXTRADATA PACKET...`, H.264 in base64, on two threads.
-/// The number is how many pictures came of it. Returns when `attempt` is
-/// another one.
+/// its own: `decode PACKET...`, VP9 in base64, on two threads. The number is how
+/// many pictures came of it. Returns when `attempt` is another one.
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 fn decode_and_exit(attempt: &[String]) {
-    let Some((extradata, packets)) = attempt
-        .split_first()
-        .filter(|(word, _)| *word == "decode")
-        .and_then(|(_, clip)| clip.split_first())
-    else {
+    let Some((_, packets)) = attempt.split_first().filter(|(word, _)| *word == "decode") else {
         return;
     };
-    match decode(extradata, packets) {
+    match decode(packets) {
         Ok(pictures) => println!("ok {pictures}"),
         Err(error) => {
             eprintln!("machopo: it didn't decode: {error}");
@@ -409,16 +404,15 @@ fn decode_and_exit(attempt: &[String]) {
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-fn decode(extradata: &str, packets: &[String]) -> Result<usize, Box<dyn std::error::Error>> {
+fn decode(packets: &[String]) -> Result<usize, Box<dyn std::error::Error>> {
     use base64::prelude::{BASE64_STANDARD, Engine as _};
-    use media_ffmpeg::{VideoCodec, VideoDecoder, VideoLimits};
+    use media_ffmpeg::{VideoDecoder, VideoLimits};
 
     let limits = VideoLimits {
         max_side: 1024,
         max_pixels: 1024 * 1024,
     };
-    let extradata = BASE64_STANDARD.decode(extradata)?;
-    let mut decoder = VideoDecoder::new(VideoCodec::H264, &extradata, limits, 2)?;
+    let mut decoder = VideoDecoder::new(limits, 2)?;
     let mut pictures: usize = 0;
     let mut take = |decoder: &mut VideoDecoder| {
         while decoder.receive()?.is_some() {

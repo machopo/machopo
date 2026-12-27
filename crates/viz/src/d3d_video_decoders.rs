@@ -79,7 +79,7 @@ impl PictureDecoderFactory for D3dVideoDecoders {
                 let system = self.h264.get().ok_or("the GPU decodes no H.264")?;
                 media_foundation_video_decoder::create(system, device, &config.extra_data)
             }
-            VideoCodec::Vp9 => self.vp9.create(device, config),
+            VideoCodec::Vp9 => self.vp9.create(device),
         }
     }
 }

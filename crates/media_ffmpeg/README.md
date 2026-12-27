@@ -1,8 +1,8 @@
 # media_ffmpeg
 
-FFmpeg 的 H.264、VP9、AAC、Opus 解碼器，包成 safe 的 API（Chromium 的 `//media/ffmpeg`，和它的 `FFmpegVideoDecoder`、`FFmpegAudioDecoder` 對封包做的事）。它只解碼：壓縮的封包進來，畫面或聲音出去；不認得檔案格式（MP4、WebM）、網頁和畫面怎麼顯示，只依賴 `base`，Windows 上另外有 `windows`，Linux 上有 `libc`（`sanity.py deps` 檢查）。
+FFmpeg 的 VP9 和 Opus 解碼器，Linux 上還有系統裝的 FFmpeg 的 H.264 和 AAC 解碼器，包成 safe 的 API（Chromium 的 `//media/ffmpeg`，和它的 `FFmpegVideoDecoder`、`FFmpegAudioDecoder` 對封包做的事）。它只解碼：壓縮的封包進來，畫面或聲音出去；不認得檔案格式（MP4、WebM）、網頁和畫面怎麼顯示，只依賴 `base`，Windows 上另外有 `windows`，Linux 上有 `libc`（`sanity.py deps` 檢查）。
 
-連結進來的 FFmpeg 是我們的 fork 編的。Linux 上的 H.264 和 AAC 不用它，是執行時載入使用者裝的那一份（下面的「系統的 FFmpeg」）。
+連結進來的 FFmpeg 是我們的 fork 編的，只有 VP9 和 Opus。H.264 和 AAC 有專利，所以裡面沒有，由系統的解碼器解：Linux 上是執行時載入使用者裝的 FFmpeg（下面的「系統的 FFmpeg」），macOS 和 Windows 的不在這個 crate（`media_platform`、`viz_platform`）。
 
 FFmpeg 是 C，所以這個 crate 可以寫 `unsafe`，論證在 `soundness.md`。
 
@@ -10,7 +10,7 @@ FFmpeg 是 C，所以這個 crate 可以寫 `unsafe`，論證在 `soundness.md`�
 
 ```rust
 let limits = VideoLimits { max_side: 8192, max_pixels: 8192 * 4352 };
-let mut decoder = VideoDecoder::new(VideoCodec::H264, &avcc, limits, threads)?;
+let mut decoder = VideoDecoder::new(limits, threads)?; // VP9
 for (packet, timestamp) in packets {
     decoder.send(packet, timestamp)?;
     while let Some(frame) = decoder.receive()? {
@@ -28,26 +28,26 @@ decoder.finish(); // 之後 receive 到 None：解碼器還留著的
 - **`VideoLimits` 由用的人給**，沒有預設值：檔案說自己多大，解碼器就先配置好幾張那麼大的記憶體。整張的上限（`max_pixels`，寬度先補到 64 的倍數）在配置之前檢查，每一邊的（`max_side`）在拿到畫面時檢查。
 - **執行緒數由用的人給**（1 到 16）：只有它知道畫面多大、同時有幾個影片、分頁是不是在背景。多一條，畫面就可能晚一包出來，也多佔一張畫面的記憶體。
 - **聲音開頭多出來的 sample 沒有丟**：Opus 的寫在 `OpusHead`、AAC 的寫在容器裡，由用的人丟。
-- **`extradata`**：H.264 是 MP4 的 `avcC`（封包就是 MP4 裡的樣子）；AAC 是 `AudioSpecificConfig`；Opus 是 `OpusHead`（MP4 的 `dOps` 內容相同、順序不同，要先轉）；VP9 沒有。
+- **`extradata`**（只有聲音的要）：AAC 是 `AudioSpecificConfig`；Opus 是 `OpusHead`（MP4 的 `dOps` 內容相同、順序不同，要先轉）。
 - **`flush`** 用在拖曳：之前送的都忘掉，下一包要是 key frame。例外是 HE-AAC：FFmpeg 只清掉 AAC 的，它的上半部（SBR）還在，下一包有前面的聲音。不要的話重開一個解碼器（約 0.1 ms）。
 - 畫面和聲音可以留著、交給別的 thread，解碼器先關掉也沒關係。留著的畫面是解碼器的記憶體，多留一張就多配置一張。
 - **解碼器關掉、畫面都放掉之後，記憶體還給系統**。Linux 的 glibc 平常會自己留著大部分，所以開影像的解碼器時改它的設定（`src/memory.rs`）：整個 process 裡用 `malloc` 的，128 KiB 以上的都直接向系統要。
 
 ### 系統的 FFmpeg（Linux）
 
-H.264 和 AAC 有專利，所以在 Linux 上用使用者自己裝的 `libavcodec`，不用連結進來的這一份（`src/system/`）。
+H.264 和 AAC 用使用者自己裝的 `libavcodec`（`src/system/`）。
 
 - **`load` 在進 sandbox 之前叫一次**：它找 `libavcodec.so` 的 60 到 63，要讀檔案；之後的解碼什麼都不用再開。沒有叫的話，第一次用到時才找。
-- **AAC 還是 `AudioDecoder`**，用法和結果都一樣。
+- **AAC 也是 `AudioDecoder`**（`AudioCodec::Aac`，只有 Linux 有），用法和 Opus 一樣。
 - **H.264 是 `SystemH264Decoder`**：封包是 Annex B，第一包（和換參數時）前面要帶著 SPS、PPS。它只說畫面多大、是第幾包的，已經照串流裁好；色彩、像素的形狀由用的人自己讀串流，因為 OpenH264 不說。
 - **它用哪個解碼器看系統**：先用 FFmpeg 自己的，沒有時用 OpenH264（Fedora 自己的那一份只有它）。`takes_fields` 說會不會解交錯的，也就是是不是前者。
 - **OpenH264 只能從 IDR 開始解**：從別種 key frame 開始的話，每一包都是 `InvalidData`，到下一個 IDR 為止。
 - **換大小、拖曳時換一個**（換大小時先 `finish`、收完）：OpenH264 會丟掉留著的，或忘不掉之前的。
-- **沒有裝、版本不認得、裝了卻打不開，都是沒有這種解碼器**（`SystemH264Decoder::is_there`、`AudioCodec::has_decoder`），`new` 是 `Unsupported`。
+- **沒有裝、版本不認得、裝了卻打不開，都是沒有這種解碼器**（`SystemH264Decoder::is_there`、`has_aac`），`new` 是 `Unsupported`。
 
 ### 顯示卡解（Windows、Linux）
 
-`D3d12VideoDecoder`（Direct3D 12）和 `VaapiVideoDecoder`（VA-API，只有 VP9）的用法一樣（`send` 一次、`receive` 到 `None`、`finish`），解析照舊是 FFmpeg，像素由顯示卡的驅動解，在 GPU process 裡用。Linux 的 H.264 是另一個，`VaapiH264Decoder`（最後面）。不一樣的：
+`D3d12VideoDecoder`（Direct3D 12）和 `VaapiVideoDecoder`（VA-API）解 VP9，用法一樣（`send` 一次、`receive` 到 `None`、`finish`），解析照舊是 FFmpeg，像素由顯示卡的驅動解，在 GPU process 裡用。Linux 的 H.264 是另一個，`VaapiH264Decoder`（最後面）。不一樣的：
 
 - **顯示卡解不了的不會改用 CPU 解**，一律說錯：沒有影片解碼器、不是 8 bit 的 4:2:0、大小不行。`is_for_gpu` 由用的人給，每次串流說出大小時都會問，還沒碰到驅動。
 - **VP9 中途換了大小就不能再用**：換大小的那一包，`send` 說 `Error::SizeChanged`，驅動沒有聽到新的大小。之前給的畫面照樣等得到。再建一個、同一包再送一次就接得下去，只要那一包不用前面的畫面（key frame）；要用到的是 `InvalidData`。VP9 換大小之後可以拿之前大小的畫面來畫，FFmpeg 換大小時重建的驅動解碼器卻不認得它們，不會說錯，畫出來是壞的。
@@ -82,21 +82,22 @@ fuzzer（`--cfg fuzzing`）在 Linux 上連結同一個 release 的另一份（`
 
 | 檔案 | 測什麼 |
 | --- | --- |
-| `decode.rs` | 每種格式解出來的和 `ffmpeg` 的相同：畫面逐位元組（1 條和 4 條執行緒），聲音差在 16 bit 的 2 階以內 |
+| `decode.rs` | 每種格式解出來的和 `ffmpeg` 的相同：畫面逐位元組（1 條和 4 條執行緒），聲音差在 16 bit 的 2 階以內。H.264 的 `.pictures` 也真的是 `ffmpeg` 解出來的那些（`tests/samples/README.md`） |
 | `use_of_it.rs` | 用的人能做的事：關掉解碼器之後的畫面、`flush`、沒收就再送、上限、不支援的格式 |
-| `system_h264.rs` | 系統的 FFmpeg 解的 H.264：和 `ffmpeg` 的相同、太大的和 10 bit 的是錯誤、改壞的封包（只有 Linux）。AAC 的在其他幾個檔案裡，那裡的 `AudioCodec::Aac` 在 Linux 上就是系統的 |
+| `system_h264.rs` | 系統的 FFmpeg 解的 H.264：和 `.pictures` 的相同、太大的和 10 bit 的是錯誤、改壞的封包（只有 Linux）。AAC 的在 `decode.rs`、`use_of_it.rs` 和 `bad_data.rs`，也只有 Linux |
+| `h264_parser.rs`、`vp9_parser.rs` | `media_base` 自己讀出來的（大小、色彩、哪幾張留著）和 FFmpeg 說的一樣 |
 | `memory.rs` | 放掉的大塊記憶體還給系統（只有 Linux 的 glibc） |
-| `h264_fields.rs` | 自己寫出來的 H.264 小串流，單數行和雙數行分開送、少了一半、中途換大小：交出去的畫面不會再變，除了 FFmpeg 的一個已知的 bug（`soundness.md` 的「已知的例外」） |
+| `h264_fields.rs` | 自己寫出來的 H.264 小串流，單數行和雙數行分開送、少了一半、中途換大小：系統的 FFmpeg 交出去的畫面不會再變，除了它的一個已知的 bug（`soundness.md` 的「已知的例外」；只有 Linux，OpenH264 解不了所以跳過） |
 | `bad_data.rs` | 固定的幾百組改壞的封包 |
 | `decoder_fuzz.rs` | fuzzer 對解碼器做的事，和它自己的測試；重放 `fuzz/regressions/` |
 
-顯示卡解的部分，單元測試（`src/hardware.rs`、`src/d3d12.rs`、`src/libva.rs`、`src/vaapi.rs`、`src/system/vaapi.rs`）只到驅動之前：Windows 用 CPU 的 device（WARP），它不會解碼；Linux 上有驅動時打開它、建解碼器再放掉，不送封包。真的解出來和 CPU 解的比，在 `viz` 的 `drawing_tests::video::decoded::by_the_gpu`，要自己指定才跑（`docs/testing.md` 的「測試的種類」）。
+顯示卡解的部分，單元測試（`src/hardware.rs`、`src/d3d12.rs`、`src/libva.rs`、`src/vaapi.rs`、`src/system/vaapi.rs`）只到驅動之前：Windows 用 CPU 的 device（WARP），它不會解碼；Linux 上有驅動時打開它、建解碼器再放掉，不送封包。真的解出來和 CPU 解的（H.264 是 `.pictures`）比，在 `viz` 的 `drawing_tests::video::decoded::by_the_gpu`，要自己指定才跑（`docs/testing.md` 的「測試的種類」）。
 
 FFmpeg 不會給、但是要擋住的畫面（行寬太短或是負的、超出記憶體、對不齊）用手做的 `AVFrame` 測，在 `src/` 各檔案的單元測試。樣本怎麼來的見 `tests/samples/README.md`。renderer 的 sandbox 裡真的解一段在 `shell` 的 `renderer_sandbox*` 測試。
 
 ### Fuzz
 
-`python3 scripts/test.py media_ffmpeg fuzz` 跑四個 fuzzer，每種格式一個（`fuzz/`，cargo-fuzz）；每天的 CI 也跑。輸入是 extradata 和一串封包，加上用的人在中間做的事：幾條執行緒、`flush`、`finish`、先不收、留著或放掉之前的畫面。看的是：不當掉、不越界、一分鐘內跑得完，交出去的都在上限之內、讀得到，而且之後不變（除了「已知的例外」）。
+`python3 scripts/test.py media_ffmpeg fuzz` 跑兩個 fuzzer，VP9 和 Opus 各一個（`fuzz/`，cargo-fuzz）；每天的 CI 也跑。輸入是 extradata 和一串封包，加上用的人在中間做的事：幾條執行緒、`flush`、`finish`、先不收、留著或放掉之前的畫面。看的是：不當掉、不越界、一分鐘內跑得完，交出去的都在上限之內、讀得到，而且之後不變。系統的 FFmpeg 沒有 fuzzer：那一份沒有 AddressSanitizer，也不是我們編的，出錯了只能由發行版換；它只跑 `bad_data.rs` 和 `system_h264.rs` 固定的幾百組。
 
 輸入的格式就是樣本的 `.packets`，所以 fuzzer 從 `tests/samples/` 開始；加一個用到新功能的樣本，它就走得到更多地方。跑完之後，找到的輸入全部再用 machopo 平常連結的那一份跑一次，看組合語言會不會當掉。
 

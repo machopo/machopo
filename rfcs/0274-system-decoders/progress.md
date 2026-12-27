@@ -19,7 +19,8 @@
 | 3 Linux，動手之前：系統的 `libavcodec` 的原型 | ✅ 由誰解、放在哪裡都定了（「已決定的事項」第 13 到 15 條） | 2026-12-27 |
 | 3a Linux 的 AAC，和用 CPU 解的 H.264：系統的 `libavcodec`，接進 `media` 和 renderer 的 sandbox | ✅ | 2026-12-27 |
 | 3b Linux 的 H.264，用顯示卡：系統的 `libavcodec` 配 VA-API，接進 `viz` | ✅ | 2026-12-27 |
-| 4 收尾：`grempreg` 一次拿掉三個平台的 H.264 和 AAC | | |
+| 4a 收尾，Linux：`grempreg` 只編 VP9 和 Opus，測試不再靠它的 H.264 和 AAC；換到 `machopo-v9.1-5` | ✅ | 2026-12-27 |
+| 4b 收尾，Windows 和 macOS 上跑一次（「做過的檢查」的「4：收尾」） | | |
 
 ## 驗收
 
@@ -77,6 +78,8 @@
 | Linux 的兩種 | 在 renderer 的 sandbox 裡解得了，sandbox 的設定沒有改 | `cargo test -p shell --test it renderer_sandbox` |
 | | 沒裝 `libavcodec` 時網頁問得到播不了，VP9 照播 | `cargo test -p shell --test it without_the_systems_ffmpeg` |
 | | 四個大版本都能用 | 手動，換版本用 `LD_LIBRARY_PATH`（下面「3a」） |
+| 執行檔裡沒有 FFmpeg 的 H.264 和 AAC | 連結的 FFmpeg 找不到這兩種解碼器 | `cargo test -p media_ffmpeg --lib it_has_no_decoder`；`grempreg` 的 `machopo/smoke.rs` |
+| | 每個平台自己的 H.264 解碼器和存下來的畫面比，不用另一個 H.264 解碼器 | `cargo test -p media_ffmpeg --test it system_h264`、`cargo test -p media --test it decoder`、`cargo test -p viz --lib decoded` |
 | 網頁問播不播得了 | 22 種寫法，各在三種情形（都有、沒有 AAC、沒有 H.264）下的回答 | `cargo test -p media --lib mime` |
 | | `canPlayType()`、`<source type>`、`isTypeSupported()`、`addSourceBuffer()`、`changeType()` 都照 host 說的，每次重新問 | `cargo test -p dom_api --test it decoders` |
 | | 自己的和 GPU process 的合起來；GPU process 換新的途中照樣算有，退回 Browser 的 process 就沒有 | `cargo test -p renderer --lib decoder`、`cargo test -p protocol --lib frame_sink_channel` |
@@ -451,7 +454,7 @@
 
 | 在哪裡 | 沒抓到的，最後怎麼處理 |
 | --- | --- |
-| `media_ffmpeg`：找函式庫、選解碼器、設選項、檢查畫面和聲音 | 補測試：不照編碼器的名字丟掉開頭（`+skip_manual`）、晚一點才說的錯誤。拿掉：`extradata` 的種類，每個版本都不看。樣本做不出來：超過 8 個聲道（`docs/test-gaps.md`）。分不出來：AAC 改用我們自己的 FFmpeg，要等 `grempreg` 拿掉它 |
+| `media_ffmpeg`：找函式庫、選解碼器、設選項、檢查畫面和聲音 | 補測試：不照編碼器的名字丟掉開頭（`+skip_manual`）、晚一點才說的錯誤。拿掉：`extradata` 的種類，每個版本都不看。樣本做不出來：超過 8 個聲道（`docs/test-gaps.md`）。當時分不出來：AAC 改用我們自己的 FFmpeg；第 4 段從 `grempreg` 拿掉它之後抓到 |
 | `media`：換解碼器、留著的畫面、哪些收 | 補測試：最後一包剛好換大小、收完又重新開始。拿掉：一條多餘的規則和一個多餘的條件。等價的：重新開始時不丟掉還在等的那一包（`docs/test-gaps.md` 的「等價、不用處理的 mutation」） |
 | `shell`：降權之前載入；播不播得了 | 都抓到 |
 
@@ -514,3 +517,57 @@
 
 - Intel 的顯示卡，和別的 AMD 顯示卡。
 - 在 Windows 上跑：換一組參數就換解碼器的那一段從 `media_foundation_video_decoder.rs` 搬到 `h264_pictures.rs`，和 Linux 共用，Windows 的規則沒有改。下次在那裡跑 `cargo test -p viz --lib` 和 `by_the_gpu` 確認。
+
+### 4：收尾
+
+2026-12-27，同一台。下面的測試先用本機編的 `grempreg` 跑過（`GREMPREG_DIR`），發了 `machopo-v9.1-5` 之後的在「換到 release 之後」。
+
+**`grempreg`**：`DECODERS` 只剩 VP9 和 Opus，硬體的只剩 VP9 的。兩種（平常的和 fuzzer 用的）都編好、樣本都解得對。Linux 的壓縮檔從 2.18 MB 變成 1.43 MB。
+
+**machopo 的執行檔**（release，Linux）：和這兩種有關的符號只剩 `ff_h264_profiles`、`ff_aac_profiles`、`ff_hevc_profiles`，是 profile 名稱的表。以前測試用的「我們自己的 H.264」都不在了。
+
+**測試怎麼改的**
+
+- H.264 該解出什麼，存成無損的 VP9（`.pictures`，八份，共 0.86 MB）。做的時候比過：和 `ffmpeg` 解的每個 byte 都一樣，雜湊也和 `expected.txt` 原本的一樣。
+- `viz` 的測試代替顯示卡的那個解碼器，H.264 改由系統的解：Linux 是裝著的 `libavcodec`，Windows 是 Media Foundation，macOS 是 VideoToolbox 的軟體解碼器。
+- `media` 的測試要一個有影像的檔案時，用這個 process 解得了的：Linux 和 Windows 是 H.264 的，macOS 是 VP9 的。在 Linux 上把它改成 macOS 的樣子跑過一次，找到五個只適合 H.264 那份檔案的測試，都改好了。
+- fuzzer 從四個變兩個：系統的解碼器不是我們編的，沒有 AddressSanitizer。
+
+**測試**（最後的程式）
+
+| 跑了什麼 | 結果 |
+| --- | --- |
+| `cargo test --workspace` | 10,714 個過，13 個略過，沒有失敗 |
+| `media_ffmpeg`、`media`，五份 `libavcodec`（Fedora 預設的 OpenH264、FFmpeg 6.1.1、7.1.5、8.0.1、9.0.3） | 每份都過：91 個、675 個 |
+| `browser` 和 `shell` 有影片、聲音、sandbox 的，完整的 `libavcodec` | 都過，和影片比畫面的這次沒有跳過 |
+| `viz` 的 `by_the_gpu`，用顯示卡，一次一個，完整的 `libavcodec` | 8 個都過，H.264 和 `.pictures` 每個 byte 都一樣 |
+| `python3 scripts/test.py media_ffmpeg fuzz --minutes 1` | 兩個都過；找到的輸入再用平常的那一份跑一次也過 |
+| `cargo clippy --workspace`、`cargo fmt --check`、`sanity.py` 的八項、`protocol_overview.py --check`、`scripts/` 的 `fuzz_runner_test.py`、`ci_ffmpeg_test.py` | 都過 |
+| `viz`、`media`、`media_ffmpeg`、`media_base`、`media_platform` 給 macOS、Windows 編的部分（`cargo clippy --target`，連測試） | 都過。沒有在那裡跑 |
+| 系統的 FFmpeg 會把另一半畫進交出去的畫面的那個 bug（`crates/media_ffmpeg/soundness.md`） | 四個大版本都還有 |
+
+**換到 release 之後**（`machopo-v9.1-5`，fork 的 commit `a7fa2edc26`；三個平台和 fuzzer 用的，fork 的 CI 都編好、解過樣本）
+
+- 下載下來的四份都查過：解碼器只有 `ff_vp9_decoder` 和 `ff_opus_decoder`，沒有 `h264` 或 `aac` 的 object；用顯示卡的只有 VP9 的（Windows 的 D3D12、Linux 的 VA-API）。
+- 上表用它重跑一次，結果一樣。`media` 和 `media_ffmpeg` 只跑了系統的和 9.0.3 的 `libavcodec`，最後一列沒有重跑：那兩項看的是系統的 FFmpeg。
+- `master` 上 12 月 23 日之後和 VP9 有關的三個修正沒有帶進來，`release/9.1` 也還沒有：`df5b32256b`（換解碼器之前等 VA-API 的最後一張）只有用多條執行緒時才需要，我們交給顯示卡的只用一條；`bc3004a256`（解完之後回報的格式是舊的）我們不看那個值，倒回去一定從關鍵畫面開始；`ff2139650f` 是我們沒用的選項。
+
+**mutation test**：38 條，抓到 35 條，補了一個測試之後都抓到。
+
+| 在哪裡 | 沒抓到的，最後怎麼處理 |
+| --- | --- |
+| `media_ffmpeg` 自己的解碼器（15 條），和 3a 分不出來的那一條（AAC 改用我們自己的 FFmpeg） | 都抓到 |
+| `media` 的兩種解碼器（14 條；兩條是測試卡住） | VP9 的色彩和範圍不照影片寫的：以前由 H.264 的測試守著，補了 `vp9s_colors_are_its_streams` |
+| `viz` 的顯示卡和代替它的解碼器（6 條） | 代替的那個位置裁錯：另外加的 `a_stand_in_decodes_what_the_tracks_have` 抓到，第一次跑的範圍沒有包含它 |
+| `media` 說有沒有解碼器（2 條，由 `shell` 測） | 都抓到 |
+
+**找到的問題**
+
+- `viz` 裡代替顯示卡的 H.264 解碼器沒有測試比對過畫面：`browser` 的那一個比了，但是在只有 OpenH264 的電腦上會跳過。補了一個 `viz` 自己的。
+- `scripts/fuzz_runner_test.py` 還在找四個 fuzzer。它不在 `cargo test` 裡，CI 才跑；這次有跑到。
+
+**Windows 和 macOS 要測的**（換到 `grempreg` 的新 release 之後，各跑一次；3a、3b 沒有試的也在裡面）
+
+- 兩個平台：`cargo test --workspace`。特別看 `media`、`media_ffmpeg`、`viz` 和 `shell` 的 `renderer_sandbox`：標準答案換成了 `.pictures`，代替顯示卡的解碼器換成了系統的，`shell` 的那幾個檔案在 Linux 上編不了。
+- 兩個平台，用顯示卡，一次一個、沒有別的影片在播的時候：`cargo test -p viz --lib by_the_gpu -- --ignored --test-threads=1`、`cargo test -p shell --test it accelerated_video -- --ignored`。
+- Windows：`h264_pictures.rs` 是 3b 從 Windows 的程式搬出來和 Linux 共用的，上面兩項都會用到。

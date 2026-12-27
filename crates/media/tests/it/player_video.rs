@@ -16,18 +16,17 @@ use media::{
 };
 use protocol::audio::StopReason;
 
-use crate::files::{Sound, data};
-use crate::h264::Gray;
+use crate::files::{File, data, decode};
 use crate::hardware::{HELD, Hardware, Kind, gray_of};
 use crate::mp3_frames::Random;
-use crate::mp4::{Index, RATE, counting, entry, mp4_box};
+use crate::mp4::{Index, RATE, counting, entry};
 use crate::mp4_forms::place;
-use crate::mp4_pictures::{Movie, Pictures, TICKS, look, picture_entry, shown};
+use crate::mp4_pictures::{Movie, Pictures, TICKS, shown};
 use crate::player::{Kept, at_rest, far_off, player_of, playing, stopped};
 use crate::player_seek::until_sought;
 use crate::screen::{Screen, Shown};
 use crate::speaker::{Call, Sinks, Slow, Speaker, Told, client};
-use crate::video_decoder::{Ffmpegs, Seen, content, expected, expected_of_vp9, pictures};
+use crate::video_decoder::{HAS_H264, OwnDecoders, Real, Seen, content, is_same};
 
 /// How long a picture of a [`Movie`] is seen, and how many frames of its sound that
 /// is.
@@ -68,7 +67,7 @@ impl Parts {
         Self {
             source: Slow::whole(bytes),
             decoders: decoders.into_iter().collect(),
-            own: Arc::new(Ffmpegs),
+            own: Arc::new(OwnDecoders),
             preload: Preload::Auto,
             threads: MediaThreads::new(4),
             screen: Screen::new(),
@@ -487,12 +486,15 @@ fn a_file_without_pictures_has_none_to_ask_for() {
 
 #[test]
 fn what_is_seen_is_what_the_file_has() {
-    let [decoded, _] = expected(&pictures().1);
+    let (h264, vp9) = (Real::h264().decoded, Real::vp9().decoded);
     for (name, decoded) in [
-        ("pictures.mp4", &decoded),
-        ("pictures-fragments.mp4", &decoded),
-        ("pictures.webm", &expected_of_vp9()[0]),
+        ("pictures.mp4", &h264),
+        ("pictures-fragments.mp4", &h264),
+        ("pictures.webm", &vp9),
     ] {
+        if !HAS_H264 && name != "pictures.webm" {
+            continue;
+        }
         // Each one by itself, there and back, from the moment on in which it starts.
         let cinema = Cinema::of_file(name, None, decoded);
         for (seeks, at) in (1..).zip((0..48).map(|at| at * 29 % 48)) {
@@ -502,7 +504,7 @@ fn what_is_seen_is_what_the_file_has() {
             cinema.player.seek(seconds);
             cinema.sought(seeks);
             let seen = cinema.screen.until_seen(*time);
-            assert!(content(&seen) == *expected, "{name}, {at}");
+            assert!(is_same(&content(&seen), expected), "{name}, {at}");
             assert_eq!(cinema.player.position(TimeTicks::now()), seconds);
         }
 
@@ -512,7 +514,7 @@ fn what_is_seen_is_what_the_file_has() {
         for (time, expected) in decoded {
             cinema.plays_to((time.as_secs_f64() * f64::from(cinema.rate)).ceil() as u64);
             let seen = cinema.screen.until_seen(*time);
-            assert!(content(&seen) == *expected, "{name}, {time:?}");
+            assert!(is_same(&content(&seen), expected), "{name}, {time:?}");
         }
         assert_eq!(cinema.screen.seen(), cinema.times, "{name}");
     }
@@ -686,14 +688,13 @@ fn sound_does_not_wait_for_a_slow_decoder() {
 
 #[test]
 fn pictures_go_round_with_the_sound() {
-    let [decoded, _] = expected(&pictures().1);
+    let Real { name, decoded, .. } = Real::of_this_process();
     // In each round their decoder has to give all it has, and to start anew.
-    let mut cinema = Cinema::of_file("pictures.mp4", None, &decoded);
+    let mut cinema = Cinema::of_file(name, None, &decoded);
     cinema.player.set_loop(true);
     cinema.player.play();
     // The sound is a bit longer than they are.
-    let file = media::open(Slow::whole(data("pictures.mp4")), Tracks::Sound).unwrap();
-    let frames = file.sound().frames.unwrap();
+    let frames = decode(File::new(data(name))).unwrap().frames() as u64;
     assert!(frames > u64::from(cinema.rate) * 2);
     let once = std::mem::take(&mut cinema.times);
     let starts = |round| Duration::from_micros(frames * round * 1_000_000 / u64::from(cinema.rate));
@@ -703,7 +704,7 @@ fn pictures_go_round_with_the_sound() {
         let time = cinema.times[at];
         cinema.plays_to((time.as_secs_f64() * f64::from(cinema.rate)).ceil() as u64);
         let seen = cinema.screen.until_seen(time);
-        assert!(content(&seen) == decoded[at % 48].1, "{at}");
+        assert!(is_same(&content(&seen), &decoded[at % 48].1), "{at}");
         let asked = cinema.player.picture(TimeTicks::now()).unwrap();
         assert_eq!(asked.frame.number as usize, at + 1);
         // To a microsecond, as the start of a round isn't one.
@@ -1263,10 +1264,15 @@ fn script_may_keep_one_of_each_place_it_goes_to() {
 /// Another decoder goes on, and none is missing, wherever that happens.
 #[test]
 fn a_decoder_may_be_lost_at_any_moment() {
-    let [decoded, sent] = expected(&pictures().1);
+    let Real {
+        name,
+        decoded,
+        sent,
+        ..
+    } = Real::of_this_process();
     for lost_at in [0, 1, 5, 20, 24, 25, 40, 47] {
         let hardware = hardware(Kind::Works);
-        let mut cinema = Cinema::of_file("pictures.mp4", Some(hardware.clone()), &decoded);
+        let mut cinema = Cinema::of_file(name, Some(hardware.clone()), &decoded);
         cinema.player.play();
         for (at, (time, _)) in decoded.iter().enumerate() {
             let what = format!("{lost_at}, {at}");
@@ -1280,12 +1286,14 @@ fn a_decoder_may_be_lost_at_any_moment() {
             assert!(at >= lost_at || !is_in_memory, "{what}");
             assert!(at < lost_at + 4 || is_in_memory, "{what}");
             let expected = if is_in_memory { &decoded } else { &sent };
-            assert!(content(&seen) == expected[at].1, "{what}");
+            assert!(is_same(&content(&seen), &expected[at].1), "{what}");
         }
         assert_eq!(cinema.screen.seen(), cinema.times, "{lost_at}");
         assert_eq!(hardware.made(), 1, "it isn't tried again");
         let told = cinema.told.rest();
-        let is_fine = |event: &PlayerEvent| matches!(event, PlayerEvent::Ready(_));
+        // Not every file says to the end how long its sound is.
+        let is_fine =
+            |event: &PlayerEvent| matches!(event, PlayerEvent::Ready(_) | PlayerEvent::Duration(_));
         assert!(told.iter().all(is_fine), "{told:?}");
     }
 }
@@ -1294,10 +1302,15 @@ fn a_decoder_may_be_lost_at_any_moment() {
 /// none is tried twice, or before it has to be, and no picture is missing.
 #[test]
 fn whoever_is_next_goes_on() {
-    let [decoded, sent] = expected(&pictures().1);
+    let Real {
+        name,
+        decoded,
+        sent,
+        ..
+    } = Real::of_this_process();
     let [missing, first, second] = [Kind::Missing, Kind::Works, Kind::Works].map(hardware);
     let mut cinema = Cinema::of_file_by(
-        "pictures.mp4",
+        name,
         vec![missing.clone(), first.clone(), second.clone()],
         &decoded,
     );
@@ -1316,7 +1329,7 @@ fn whoever_is_next_goes_on() {
         assert!(at >= 30 || !is_in_memory, "{at}");
         assert!(at < 34 || is_in_memory, "{at}");
         let expected = if is_in_memory { &decoded } else { &sent };
-        assert!(content(&seen) == expected[at].1, "{at}");
+        assert!(is_same(&content(&seen), &expected[at].1), "{at}");
         // Some were ready by then.
         if (14..30).contains(&at) {
             assert_eq!(made(), [0, 1, 1], "{at}");
@@ -1334,10 +1347,15 @@ fn whoever_is_next_goes_on() {
 /// One that turns out not to be for it is as good as none.
 #[test]
 fn whoever_is_next_does_it_all() {
-    let [decoded, sent] = expected(&pictures().1);
+    let Real {
+        name,
+        decoded,
+        sent,
+        ..
+    } = Real::of_this_process();
     let [broken, works, unused] = [Kind::Broken, Kind::Works, Kind::Works].map(hardware);
     let mut cinema = Cinema::of_file_by(
-        "pictures.mp4",
+        name,
         vec![broken.clone(), works.clone(), unused.clone()],
         &decoded,
     );
@@ -1345,18 +1363,18 @@ fn whoever_is_next_does_it_all() {
     cinema.plays_out();
     assert_eq!(cinema.screen.seen(), cinema.times);
     let last = cinema.screen.until_seen(sent[47].0);
-    assert!(content(&last) == sent[47].1);
+    assert!(is_same(&content(&last), &sent[47].1));
     assert_eq!([broken.made(), works.made(), unused.made()], [1, 1, 0]);
 }
 
 #[test]
 fn there_may_be_no_hardware_that_does_it() {
-    let [decoded, _] = expected(&pictures().1);
+    let Real { name, decoded, .. } = Real::of_this_process();
     for kind in [Kind::Missing, Kind::Broken] {
         let decoders: Decoders = Some(hardware(kind));
-        let mut cinema = Cinema::of_file("pictures.mp4", decoders, &decoded);
+        let mut cinema = Cinema::of_file(name, decoders, &decoded);
         let first = cinema.screen.until_seen(Duration::ZERO);
-        assert!(content(&first) == decoded[0].1, "{kind:?}");
+        assert!(is_same(&content(&first), &decoded[0].1), "{kind:?}");
         cinema.player.play();
         cinema.plays_out();
         assert_eq!(cinema.screen.seen(), cinema.times, "{kind:?}");
@@ -1377,8 +1395,8 @@ fn a_screen_that_has_lost_its_pictures_gets_them_again() {
         assert!(content(&before[0].0) == content(&after[0].0));
     }
 
-    let [decoded, _] = expected(&pictures().1);
-    let in_memory = Cinema::of_file("pictures.mp4", None, &decoded);
+    let Real { name, decoded, .. } = Real::of_this_process();
+    let in_memory = Cinema::of_file(name, None, &decoded);
     for (mut cinema, are_in_memory) in [(Cinema::of(27), false), (in_memory, true)] {
         // Before it plays, paused, where it was sent to, and at its end.
         loses(&cinema, are_in_memory);
@@ -1418,10 +1436,10 @@ fn a_screen_that_has_lost_its_pictures_gets_them_again() {
 /// As the process that has them all is gone, in one order or the other.
 #[test]
 fn the_screen_and_the_decoder_may_be_lost_at_once() {
-    let [decoded, _] = expected(&pictures().1);
+    let Real { name, decoded, .. } = Real::of_this_process();
     for screen_first in [true, false] {
         let hardware = hardware(Kind::Works);
-        let mut cinema = Cinema::of_file("pictures.mp4", Some(hardware.clone()), &decoded);
+        let mut cinema = Cinema::of_file(name, Some(hardware.clone()), &decoded);
         cinema.player.play();
         cinema.plays_to(u64::from(cinema.rate) * 3 / 2);
         if screen_first {
@@ -1435,55 +1453,14 @@ fn the_screen_and_the_decoder_may_be_lost_at_once() {
         for (one, _) in cinema.screen.pictures() {
             assert!(matches!(one.pixels, VideoPixels::InMemory(_)));
             let of_file = decoded.iter().find(|(time, _)| *time == one.time);
-            assert!(content(&one) == of_file.unwrap().1, "{:?}", one.time);
+            assert!(
+                is_same(&content(&one), &of_file.unwrap().1),
+                "{:?}",
+                one.time
+            );
         }
         assert_eq!(hardware.held(), 0);
     }
-}
-
-/// A decoder may find them to be of another size than the file says, and that may
-/// change. It is told as they are seen.
-#[test]
-fn how_large_it_is_shows_in_its_pictures() {
-    let (small, mut wide) = (Gray::new(64, 32), Gray::new(96, 32));
-    // Its pixels are twice as high as they are wide.
-    wide.aspect = Some((1, 2));
-    let mut movie = Movie::new(18);
-    let mp4 = &mut movie.pictures.mp4;
-    // It is a quarter turned.
-    mp4.look = look([0, 1, -1, 0], (64, 48));
-    let record = mp4_box(b"avcC", &[&small.record()]);
-    mp4.entry = picture_entry(b"avc1", (64, 48), &record);
-    mp4.edits.clear();
-    for (at, (data, _)) in (0..).zip(&mut mp4.samples) {
-        *data = match at {
-            0..10 => small.packet(at % 2),
-            10 => wide.packet_after_others(0),
-            _ => wide.packet(at % 2),
-        };
-    }
-    movie.pictures.offsets = vec![0; 18];
-    movie.pictures.keys = (0..18).collect();
-    let mut cinema = Parts::of(movie.file(Index::First), None).plays(times(18), RATE);
-    let PlayerEvent::Metadata { video, .. } = cinema.told.next() else {
-        panic!("it is told first");
-    };
-    let expected = VideoInfo {
-        size: Size::new(48, 64),
-        rotation: VideoRotation::Quarter,
-    };
-    assert_eq!(video, Some(expected));
-    let resized = |width, height| PlayerEvent::Resized(Size::new(width, height));
-    assert_eq!(cinema.told.next(), resized(32, 64));
-    cinema.told.until(Ready::Enough);
-    cinema.player.play();
-    cinema.plays_to(FRAMES * 9);
-    // The next is ready.
-    assert!(cinema.told.has_none());
-    cinema.plays_to(FRAMES * 10);
-    assert_eq!(cinema.told.next(), resized(64, 96));
-    cinema.plays_to(FRAMES * 17);
-    assert!(cinema.told.has_none());
 }
 
 #[test]
@@ -1494,7 +1471,12 @@ fn a_file_may_have_pictures_that_are_broken() {
     parts.threads = threads.clone();
     let cinema = parts.plays(times(99), RATE);
     assert!(matches!(cinema.told.next(), PlayerEvent::Metadata { .. }));
-    assert_eq!(cinema.told.next(), PlayerEvent::Error(Error::Malformed));
+    let why = if HAS_H264 {
+        Error::Malformed
+    } else {
+        Error::NotSupported
+    };
+    assert_eq!(cinema.told.next(), PlayerEvent::Error(why));
     cinema.player.play();
     cinema.player.seek(1.0);
     pictures_are_at_rest(&threads);
@@ -1896,13 +1878,18 @@ impl Device {
 /// other time, nobody else decodes it when its decoder goes, but another comes.
 #[test]
 fn it_comes_through_anything() {
-    let [decoded, sent] = expected(&pictures().1);
+    let Real {
+        name,
+        decoded,
+        sent,
+        ..
+    } = Real::of_this_process();
     for seed in 0..60 {
         let mut random = Random((seed + 1) * 0x9e37_79b9);
         let hardware = hardware(Kind::Works);
         let decoders: Decoders = Some(hardware.clone());
         let mut parts = Parts::of(Vec::new(), decoders);
-        let (source, file) = kept(data("pictures.mp4"));
+        let (source, file) = kept(data(name));
         parts.source = source;
         let waits = seed % 2 == 1;
         if waits {
@@ -1946,13 +1933,14 @@ fn it_comes_through_anything() {
         cinema.told.until_known();
         player.pause();
         let at = random.below(48);
-        let to = at as f64 / 24.0;
+        // One file says it a little too early, the other to the millisecond.
+        let to = decoded[at].0.as_secs_f64().max(at as f64 / 24.0);
         assert_eq!(player.seek(to), seeks + 1, "{seed}");
         cinema.sought(seeks + 1);
         let seen = cinema.screen.until_seen(decoded[at].0);
         let is_in_memory = matches!(seen.pixels, VideoPixels::InMemory(_));
         let expected = if is_in_memory { &decoded } else { &sent };
-        assert!(content(&seen) == expected[at].1, "{seed}");
+        assert!(is_same(&content(&seen), &expected[at].1), "{seed}");
         drop(seen);
         assert_eq!(player.position(TimeTicks::now()), to, "{seed}");
 

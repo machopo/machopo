@@ -1,38 +1,23 @@
 //! What a caller may do with a decoder, in whatever order.
 
 use media_ffmpeg::{
-    AudioCodec, AudioDecoder, AudioFrame, Error, VideoCodec, VideoDecoder, VideoFrame, VideoLimits,
+    AudioCodec, AudioDecoder, AudioFrame, Error, VideoDecoder, VideoFrame, VideoLimits,
 };
 
-use crate::clip::{Clip, LIMITS, bytes, clip, pictures, sounds};
-
-fn decoder(clip: &Clip, limits: VideoLimits, threads: u32) -> VideoDecoder {
-    VideoDecoder::new(VideoCodec::H264, &clip.extradata, limits, threads).unwrap()
-}
-
-/// As it is built for this program (one built without is `Unsupported`, as `new` says).
-#[test]
-fn it_says_what_it_decodes() {
-    for codec in [VideoCodec::H264, VideoCodec::Vp9] {
-        assert!(codec.has_decoder(), "{codec:?}");
-    }
-    for codec in [AudioCodec::Aac, AudioCodec::Opus] {
-        assert!(codec.has_decoder(), "{codec:?}");
-    }
-}
+use crate::clip::{LIMITS, bytes, clip, pictures, sounds};
 
 #[test]
 fn a_frame_outlives_its_decoder_on_another_thread() {
-    let clip = clip!("h264");
-    let mut decoder = decoder(&clip, LIMITS, 4);
+    let clip = clip!("vp9");
+    let mut decoder = VideoDecoder::new(LIMITS, 4).unwrap();
     let frames = pictures(&mut decoder, &clip).unwrap();
     let was: Vec<_> = frames.iter().map(bytes).collect();
     drop(decoder);
     let is = std::thread::spawn(move || frames.iter().map(bytes).collect::<Vec<_>>());
     assert!(was == is.join().unwrap());
 
-    let clip = clip!("aac");
-    let mut decoder = AudioDecoder::new(AudioCodec::Aac, &clip.extradata).unwrap();
+    let clip = clip!("opus");
+    let mut decoder = AudioDecoder::new(AudioCodec::Opus, &clip.extradata).unwrap();
     let samples = |frames: &[AudioFrame]| -> Vec<f32> {
         frames
             .iter()
@@ -48,9 +33,9 @@ fn a_frame_outlives_its_decoder_on_another_thread() {
 
 #[test]
 fn after_a_flush_it_decodes_from_the_start() {
-    let clip = clip!("h264");
+    let clip = clip!("vp9");
     for threads in [1, 4] {
-        let mut decoder = decoder(&clip, LIMITS, threads);
+        let mut decoder = VideoDecoder::new(LIMITS, threads).unwrap();
         let all: Vec<_> = pictures(&mut decoder, &clip)
             .unwrap()
             .iter()
@@ -80,8 +65,8 @@ fn after_a_flush_it_decodes_from_the_start() {
 
 #[test]
 fn a_packet_waits_for_the_frames_before_it() {
-    let clip = clip!("aac");
-    let mut decoder = AudioDecoder::new(AudioCodec::Aac, &clip.extradata).unwrap();
+    let clip = clip!("opus");
+    let mut decoder = AudioDecoder::new(AudioCodec::Opus, &clip.extradata).unwrap();
     let whole = sounds(&mut decoder, &clip).unwrap().len();
     decoder.flush();
     let mut frames = 0;
@@ -109,8 +94,8 @@ fn a_packet_waits_for_the_frames_before_it() {
 
 #[test]
 fn an_empty_packet_is_not_the_end() {
-    let clip = clip!("h264");
-    let mut decoder = decoder(&clip, LIMITS, 1);
+    let clip = clip!("vp9");
+    let mut decoder = VideoDecoder::new(LIMITS, 1).unwrap();
     assert_eq!(decoder.send(&[], 0), Err(Error::InvalidData));
     assert_eq!(
         pictures(&mut decoder, &clip).unwrap().len(),
@@ -118,46 +103,26 @@ fn an_empty_packet_is_not_the_end() {
     );
 }
 
-/// 178 by 146, which FFmpeg counts as 192 by 146; VP9's is 177 by 145.
+/// 177 by 145, which FFmpeg counts as 192 by 145.
 #[test]
 fn a_picture_over_the_limits_is_unsupported() {
-    let clips = [
-        (VideoCodec::H264, clip!("h264"), 178, 192 * 146),
-        (VideoCodec::Vp9, clip!("vp9"), 177, 192 * 145),
-    ];
-    for (codec, clip, side, pixels) in clips {
-        for threads in [1, 4] {
-            let decode = |max_side, max_pixels| {
-                let limits = VideoLimits {
-                    max_side,
-                    max_pixels,
-                };
-                let mut decoder =
-                    VideoDecoder::new(codec, &clip.extradata, limits, threads).unwrap();
-                pictures(&mut decoder, &clip).map(|frames| frames.len())
+    let clip = clip!("vp9");
+    let (side, pixels) = (177, 192 * 145);
+    for threads in [1, 4] {
+        let decode = |max_side, max_pixels| {
+            let limits = VideoLimits {
+                max_side,
+                max_pixels,
             };
-            let what = format!("{codec:?}, {threads} threads");
-            assert_eq!(
-                decode(side, pixels),
-                Ok(clip.packets.len()),
-                "{what}: at the limits"
-            );
-            assert_eq!(
-                decode(side - 1, pixels),
-                Err(Error::Unsupported),
-                "{what}: a side"
-            );
-            assert_eq!(
-                decode(side, pixels - 1),
-                Err(Error::Unsupported),
-                "{what}: the whole"
-            );
-            assert_eq!(
-                decode(0, 0),
-                Err(Error::Unsupported),
-                "{what}: nothing is allowed"
-            );
-        }
+            let mut decoder = VideoDecoder::new(limits, threads).unwrap();
+            pictures(&mut decoder, &clip).map(|frames| frames.len())
+        };
+        let all = Ok(clip.packets.len());
+        assert_eq!(decode(side, pixels), all, "{threads}: at the limits");
+        let refused = Err(Error::Unsupported);
+        assert_eq!(decode(side - 1, pixels), refused, "{threads}: a side");
+        assert_eq!(decode(side, pixels - 1), refused, "{threads}: the whole");
+        assert_eq!(decode(0, 0), refused, "{threads}: nothing is allowed");
     }
 }
 
@@ -165,12 +130,12 @@ fn a_picture_over_the_limits_is_unsupported() {
 /// hold them all.
 #[test]
 fn over_the_limits_is_said_when_the_packets_end() {
-    let clip = clip!("h264");
+    let clip = clip!("vp9");
     let limits = VideoLimits {
         max_pixels: 100,
         ..LIMITS
     };
-    let mut decoder = decoder(&clip, limits, 4);
+    let mut decoder = VideoDecoder::new(limits, 4).unwrap();
     decoder.send(&clip.packets[0], 0).unwrap();
     assert!(decoder.receive().unwrap().is_none());
     decoder.finish();
@@ -179,39 +144,23 @@ fn over_the_limits_is_said_when_the_packets_end() {
     assert_eq!(decoder.send(&clip.packets[0], 0), Err(Error::Finished));
 }
 
+/// Which says nothing of the stream: what comes after it is decoded.
 #[test]
-fn a_broken_packet_at_the_limits_is_broken() {
-    let clip = clip!("h264");
-    for limits in [
-        VideoLimits {
-            max_side: 178,
-            ..LIMITS
-        },
-        VideoLimits {
-            max_pixels: 192 * 146,
-            ..LIMITS
-        },
-    ] {
-        let mut decoder = decoder(&clip, limits, 1);
-        decoder.send(&clip.packets[0], 0).unwrap();
+fn a_broken_packet_is_an_error() {
+    let clip = clip!("vp9");
+    let mut decoder = VideoDecoder::new(LIMITS, 1).unwrap();
+    for packet in &clip.packets[..2] {
+        decoder.send(packet, 0).unwrap();
+        assert!(decoder.receive().unwrap().is_some());
         assert_eq!(decoder.send(&[0xff; 32], 0), Err(Error::InvalidData));
     }
 }
 
 #[test]
 fn a_pixel_format_we_do_not_show_is_unsupported() {
-    let decode = |codec, clip: Clip| {
-        let mut decoder = VideoDecoder::new(codec, &clip.extradata, LIMITS, 1).unwrap();
-        pictures(&mut decoder, &clip).map(|frames| frames.len())
-    };
-    assert_eq!(
-        decode(VideoCodec::H264, clip!("h264_10bit")),
-        Err(Error::Unsupported)
-    );
-    assert_eq!(
-        decode(VideoCodec::Vp9, clip!("vp9_444")),
-        Err(Error::Unsupported)
-    );
+    let mut decoder = VideoDecoder::new(LIMITS, 1).unwrap();
+    let decoded = pictures(&mut decoder, &clip!("vp9_444"));
+    assert_eq!(decoded.err(), Some(Error::Unsupported));
 }
 
 /// Each thread more puts the first picture off by a packet.
@@ -219,8 +168,7 @@ fn a_pixel_format_we_do_not_show_is_unsupported() {
 fn threads_are_from_one_to_sixteen() {
     let clip = clip!("vp9");
     for (threads, held) in [(0, 0), (1, 0), (2, 1), (16, 15), (17, 15), (u32::MAX, 15)] {
-        let mut decoder =
-            VideoDecoder::new(VideoCodec::Vp9, &clip.extradata, LIMITS, threads).unwrap();
+        let mut decoder = VideoDecoder::new(LIMITS, threads).unwrap();
         let first = clip.packets.iter().position(|packet| {
             decoder.send(packet, 0).unwrap();
             decoder.receive().unwrap().is_some()
@@ -241,7 +189,7 @@ fn broken_extradata_is_an_error() {
 #[test]
 fn planes_have_the_rows_they_say() {
     let clip = clip!("vp9");
-    let mut decoder = VideoDecoder::new(VideoCodec::Vp9, &clip.extradata, LIMITS, 1).unwrap();
+    let mut decoder = VideoDecoder::new(LIMITS, 1).unwrap();
     let frame = &pictures(&mut decoder, &clip).unwrap()[0];
     for (plane, size) in [
         (frame.y(), (177, 145)),
@@ -269,6 +217,7 @@ fn decoders_are_send_and_frames_are_sync() {
 
 /// Libfaac starts with 1,024 samples that aren't of the sound, and says its name. How many
 /// to leave out is for whoever reads the file, all the same.
+#[cfg(target_os = "linux")]
 #[test]
 fn no_sound_is_left_out_for_who_made_it() {
     let clip = clip!("aac");

@@ -7,14 +7,16 @@ use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::Duration;
 
 use gfx::{Rect, Size};
-use media_ffmpeg::{VideoDecoder, VideoFrame, VideoLimits};
+use media_ffmpeg::{VideoDecoder, VideoLimits};
+#[cfg(target_os = "macos")]
+use protocol::video_decoder::DecodedBy;
 use protocol::video_decoder::{DecodedPictureInfo, VideoCodec, VideoDecoderConfig};
 use protocol::viz::{MAX_TEXTURE_SIZE, MAX_VIDEO_PIXELS, chroma_size};
 
 use crate::decoded_pictures::{DecodedPicture, DecodedPlanes, DecodingDevice};
 use crate::video_decoders::{
-    CantDecode, Decoded, PictureDecoder, PictureDecoderFactory, UnfinishedPicture, ffmpeg_codec,
-    time_of, timestamp_of,
+    CantDecode, Decoded, PictureDecoder, PictureDecoderFactory, UnfinishedPicture, time_of,
+    timestamp_of,
 };
 
 /// What a decoder leaves a picture in.
@@ -91,17 +93,24 @@ impl TexturePool {
     /// each texture is written once.
     pub fn gray(&mut self, gray: u8) -> Result<DecodedPicture, CantDecode> {
         let samples = |y, uv| (vec![gray; y], vec![128; uv]);
-        self.picture(Some(gray), |coded_size| {
+        self.picture(Some(gray), self.all(), |coded_size| {
             let y = area(coded_size)?;
             Some(samples(y, y / 2))
         })
     }
 
+    /// Where a picture is that is all to be seen.
+    fn all(&self) -> Rect {
+        Rect::new(0, 0, self.size.width, self.size.height)
+    }
+
     /// The picture whose samples `samples` gives, unless it is of `gray` and
     /// they are there already: in rows of the texture's size, which it is given.
+    /// What is `visible` of it is seen.
     fn picture(
         &mut self,
         gray: Option<u8>,
+        visible: Rect,
         samples: impl FnOnce(Size) -> Option<(Vec<u8>, Vec<u8>)>,
     ) -> Result<DecodedPicture, CantDecode> {
         // A decoder's are of whole blocks, the picture at their top left.
@@ -140,8 +149,7 @@ impl TexturePool {
             [y, uv] => DecodedPlanes::Apart { y, uv },
             _ => return Err("no such planes".into()),
         };
-        let visible_rect = Rect::new(0, 0, self.size.width, self.size.height);
-        let picture = self.device.picture(planes, visible_rect, held);
+        let picture = self.device.picture(planes, visible, held);
         picture.ok_or_else(|| "Viz draws no such picture".into())
     }
 }
@@ -211,7 +219,13 @@ fn together(device: &DecodingDevice, size: Size) -> Result<Textures, CantDecode>
     })
 }
 
-/// Makes decoders that work on the CPU.
+const LIMITS: VideoLimits = VideoLimits {
+    max_side: MAX_TEXTURE_SIZE,
+    max_pixels: MAX_VIDEO_PIXELS,
+};
+
+/// Makes decoders that work on the CPU: this program's own of VP9, and the system's of
+/// H.264.
 #[derive(Clone)]
 pub struct SoftwareDecoders {
     textures: PictureTextures,
@@ -228,9 +242,41 @@ impl SoftwareDecoders {
     }
 
     /// How many of their pictures something may read: the renderer has it, or
-    /// Viz draws it.
+    /// Viz draws it. (On macOS those of H.264 aren't counted.)
     pub fn pictures_out(&self) -> usize {
         Arc::weak_count(&self.out)
+    }
+
+    fn pool(&self, device: DecodingDevice, size: Size) -> TexturePool {
+        TexturePool {
+            out: Arc::clone(&self.out),
+            ..TexturePool::new(device, self.textures, size)
+        }
+    }
+
+    #[cfg(any(windows, target_os = "linux"))]
+    fn h264(
+        &self,
+        device: DecodingDevice,
+        config: &VideoDecoderConfig,
+    ) -> Result<Box<dyn PictureDecoder>, CantDecode> {
+        let (made_by, of_pool) = (self.clone(), device.clone());
+        let make = move |size| systems_h264::Decoder::new(made_by.pool(of_pool.clone(), size));
+        crate::h264_pictures::decoder(&config.extra_data, device, make)
+    }
+
+    /// It has them in memory that it shares with the GPU.
+    #[cfg(target_os = "macos")]
+    fn h264(
+        &self,
+        device: DecodingDevice,
+        config: &VideoDecoderConfig,
+    ) -> Result<Box<dyn PictureDecoder>, CantDecode> {
+        let config = VideoDecoderConfig {
+            by: DecodedBy::Software,
+            ..config.clone()
+        };
+        crate::VideoToolboxDecoders.create(device, &config)
     }
 }
 
@@ -240,12 +286,11 @@ impl PictureDecoderFactory for SoftwareDecoders {
         device: DecodingDevice,
         config: &VideoDecoderConfig,
     ) -> Result<Box<dyn PictureDecoder>, CantDecode> {
-        let limits = VideoLimits {
-            max_side: MAX_TEXTURE_SIZE,
-            max_pixels: MAX_VIDEO_PIXELS,
-        };
-        let codec = ffmpeg_codec(config.codec);
-        let decoder = VideoDecoder::new(codec, &config.extra_data, limits, 1)?;
+        #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+        if config.codec == VideoCodec::H264 {
+            return self.h264(device, config);
+        }
+        let decoder = VideoDecoder::new(LIMITS, 1)?;
         Ok(Box::new(SoftwareDecoder {
             decoder,
             device,
@@ -302,22 +347,18 @@ impl PictureDecoder for SoftwareDecoder {
         let size = Size::new(frame.width(), frame.height());
         let pool = match &mut self.pool {
             Some(pool) if pool.size == size => pool,
-            pool => {
-                let kind = self.made_by.textures;
-                pool.insert(TexturePool {
-                    out: Arc::clone(&self.made_by.out),
-                    ..TexturePool::new(self.device.clone(), kind, size)
-                })
-            }
+            pool => pool.insert(self.made_by.pool(self.device.clone(), size)),
         };
-        let picture = pool.picture(None, |coded_size| samples_of(&frame, coded_size))?;
+        let planes = [frame.y(), frame.u(), frame.v()].map(|plane| plane.rows());
+        let picture = pool.picture(None, pool.all(), |coded| samples_of(planes, coded))?;
         let colors = frame.color_space();
         Ok(Some(Box::new(Decoded {
             picture,
             time: time_of(frame.timestamp()),
             info: DecodedPictureInfo {
                 size,
-                pixel_aspect: frame.pixel_aspect(),
+                // VP9 says nothing of that.
+                pixel_aspect: None,
                 matrix: colors.matrix,
                 is_full_range: colors.full_range,
             },
@@ -325,16 +366,19 @@ impl PictureDecoder for SoftwareDecoder {
     }
 }
 
-/// `frame`'s samples of Y, and those of U and V in turn, at the top left of
-/// `coded_size`.
-fn samples_of(frame: &VideoFrame, coded_size: Size) -> Option<(Vec<u8>, Vec<u8>)> {
+/// The samples of Y of a picture whose planes have these rows, and those of U and V in
+/// turn, at the top left of `coded_size`.
+fn samples_of<'a>(
+    [its_y, its_u, its_v]: [impl Iterator<Item = &'a [u8]>; 3],
+    coded_size: Size,
+) -> Option<(Vec<u8>, Vec<u8>)> {
     let row = usize::try_from(coded_size.width).ok()?;
     let mut y = vec![0; area(coded_size)?];
-    for (to, from) in y.chunks_exact_mut(row).zip(frame.y().rows()) {
+    for (to, from) in y.chunks_exact_mut(row).zip(its_y) {
         to.get_mut(..from.len())?.copy_from_slice(from);
     }
     let mut uv = vec![0; y.len() / 2];
-    let colors = frame.u().rows().zip(frame.v().rows());
+    let colors = its_u.zip(its_v);
     for (to, (u, v)) in uv.chunks_exact_mut(row).zip(colors) {
         let (pairs, _) = to.as_chunks_mut();
         for (to, (u, v)) in pairs.iter_mut().zip(u.iter().zip(v)) {
@@ -344,6 +388,107 @@ fn samples_of(frame: &VideoFrame, coded_size: Size) -> Option<(Vec<u8>, Vec<u8>)
     Some((y, uv))
 }
 
+/// The system's decoder of H.264 on the CPU, with its pictures copied to the GPU, in the
+/// place of those that decode there.
+#[cfg(any(windows, target_os = "linux"))]
+mod systems_h264 {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    #[cfg(target_os = "linux")]
+    use media_ffmpeg::{SystemH264Decoder, SystemVideoFrame};
+    #[cfg(windows)]
+    use media_platform::{H264Decoder as SystemH264Decoder, VideoFrame as SystemVideoFrame};
+
+    use super::*;
+    use crate::h264_pictures::{Numbered, NumbersPictures};
+
+    /// Not each system's error is one that is told.
+    fn of_system(error: impl std::fmt::Debug) -> CantDecode {
+        format!("{error:?}").into()
+    }
+
+    pub struct Decoder {
+        decoder: SystemH264Decoder,
+        pool: Rc<RefCell<TexturePool>>,
+    }
+
+    pub struct Picture {
+        frame: SystemVideoFrame,
+        pool: Rc<RefCell<TexturePool>>,
+    }
+
+    impl Decoder {
+        /// One of pictures of which so much is coded as `pool`'s are large.
+        pub fn new(pool: TexturePool) -> Result<Self, CantDecode> {
+            #[cfg(target_os = "linux")]
+            let decoder = SystemH264Decoder::new(LIMITS, 1);
+            #[cfg(windows)]
+            let decoder = {
+                let Size { width, height } = pool.size;
+                SystemH264Decoder::new((width, height), MAX_VIDEO_PIXELS, 1)
+            };
+            Ok(Self {
+                decoder: decoder.map_err(of_system)?,
+                pool: Rc::new(RefCell::new(pool)),
+            })
+        }
+    }
+
+    impl NumbersPictures for Decoder {
+        type Picture = Picture;
+
+        fn send(&mut self, packet: &[u8], number: i64) -> Result<(), CantDecode> {
+            self.decoder.send(packet, number).map_err(of_system)
+        }
+
+        fn receive(&mut self) -> Result<Option<Picture>, CantDecode> {
+            let frame = self.decoder.receive().map_err(of_system)?;
+            Ok(frame.map(|frame| Picture {
+                frame,
+                pool: Rc::clone(&self.pool),
+            }))
+        }
+
+        fn finish(&mut self) -> Result<(), CantDecode> {
+            #[cfg(target_os = "linux")]
+            self.decoder.finish();
+            #[cfg(windows)]
+            self.decoder.finish().map_err(of_system)?;
+            Ok(())
+        }
+    }
+
+    impl Numbered for Picture {
+        fn number(&self) -> i64 {
+            #[cfg(target_os = "linux")]
+            let number = self.frame.number();
+            #[cfg(windows)]
+            let number = self.frame.time();
+            number
+        }
+
+        fn size(&self) -> Size {
+            Size::new(self.frame.width(), self.frame.height())
+        }
+
+        fn wait(self, _: &DecodingDevice, visible: Rect) -> Result<DecodedPicture, CantDecode> {
+            // All that is coded is there, and its sides are even.
+            #[cfg(target_os = "linux")]
+            let planes = self.frame.planes().map(|plane| plane.rows());
+            #[cfg(windows)]
+            let planes = {
+                let width = usize::try_from(self.frame.width())?;
+                let [y, u, v] = self.frame.planes();
+                [(y, width), (u, width / 2), (v, width / 2)]
+                    .map(|(plane, row)| plane.chunks_exact(row.max(1)))
+            };
+            let mut pool = self.pool.try_borrow_mut()?;
+            pool.picture(None, visible, |coded| samples_of(planes, coded))
+        }
+    }
+}
+
 /// A track, out of its file.
 pub struct Track {
     pub codec: VideoCodec,
@@ -351,30 +496,61 @@ pub struct Track {
     /// What the file has for the decoder.
     pub extra_data: &'static [u8],
     pub packets: Vec<&'static [u8]>,
+    /// Of H.264, what its packets decode to, as VP9 that loses nothing of it. The extra data
+    /// of that is the place of each packet's picture there.
+    #[cfg(test)]
+    pub(crate) decoded: Option<Box<Track>>,
 }
 
 /// One whose pictures are each of one gray, as [`nth_gray`] says, and are shown
 /// in the order that they come in. The first is a key, the only one: after the
 /// last, it may come again.
 pub fn grays() -> Track {
-    let file = include_bytes!("../../media_ffmpeg/tests/samples/h264_grays.packets");
+    let file = include_bytes!("../../media_ffmpeg/tests/samples/h264_grays.pictures");
     #[expect(
         clippy::expect_used,
         reason = "no other file is ever read, only by tests"
     )]
-    Track::read(Size::new(640, 360), file).expect("a whole file")
+    let track = Track::read(Size::new(640, 360), file).expect("a whole file");
+    Track {
+        // What is there isn't for a decoder.
+        extra_data: &[],
+        ..track
+    }
+}
+
+/// The clip `$name` of H.264, whose pictures are of `$width` by `$height` pixels.
+#[cfg(test)]
+macro_rules! h264 {
+    ($name:literal, $width:literal, $height:literal) => {
+        Track::known(
+            Size::new($width, $height),
+            include_bytes!(concat!(
+                "../../media_ffmpeg/tests/samples/",
+                $name,
+                ".packets"
+            )),
+            include_bytes!(concat!(
+                "../../media_ffmpeg/tests/samples/",
+                $name,
+                ".pictures"
+            )),
+        )
+    };
+}
+
+/// The same as [`grays`], of H.264.
+#[cfg(test)]
+pub(crate) fn h264_grays() -> Track {
+    h264!("h264_grays", 640, 360)
 }
 
 /// One whose pictures are made from others, of before and after them, in four
 /// slices each: 636 by 362 of the 640 by 368 that are decoded, from two pixels
 /// in and four down.
-pub fn moving() -> Track {
-    let file = include_bytes!("../../media_ffmpeg/tests/samples/h264_large.packets");
-    #[expect(
-        clippy::expect_used,
-        reason = "no other file is ever read, only by tests"
-    )]
-    Track::read(Size::new(636, 362), file).expect("a whole file")
+#[cfg(test)]
+pub(crate) fn moving() -> Track {
+    h264!("h264_large", 636, 362)
 }
 
 /// One whose black is 0 and white 255, each pixel of which is wider than it is high,
@@ -382,8 +558,7 @@ pub fn moving() -> Track {
 /// the 512 by 384 that are decoded, from four pixels in and two down.
 #[cfg(test)]
 pub(crate) fn full_range() -> Track {
-    let file = include_bytes!("../../media_ffmpeg/tests/samples/h264_full_range.packets");
-    Track::read(Size::new(502, 374), file).expect("a whole file")
+    h264!("h264_full_range", 502, 374)
 }
 
 /// One of VP9, most of whose packets have pictures that aren't shown, or show one that
@@ -469,12 +644,28 @@ impl Track {
             size,
             extra_data,
             packets,
+            #[cfg(test)]
+            decoded: None,
         })
     }
 }
 
 #[cfg(test)]
 impl Track {
+    /// One of H.264, and what is known to be made of it.
+    pub(crate) fn known(size: Size, file: &'static [u8], decoded: &'static [u8]) -> Self {
+        let [track, decoded] = [file, decoded].map(|file| Self::read(size, file).unwrap());
+        assert_eq!(
+            [track.codec, decoded.codec],
+            [VideoCodec::H264, VideoCodec::Vp9]
+        );
+        assert_eq!(track.packets.len(), decoded.extra_data.len());
+        Self {
+            decoded: Some(Box::new(decoded)),
+            ..track
+        }
+    }
+
     /// All of `tracks`, which are of one codec, as one, as large as the largest: it
     /// starts as the first of them and goes on as the others, as the first packet of each
     /// says.
@@ -506,33 +697,22 @@ impl Track {
             size,
             extra_data: tracks[0].extra_data,
             packets,
+            decoded: None,
         }
     }
 
     /// When the picture of each packet is shown, as a file says: a millisecond after
-    /// the one before. The CPU's decoder finds the order in the packets.
+    /// the one before.
     #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     pub(crate) fn times(&self) -> Vec<Option<Duration>> {
-        let limits = VideoLimits {
-            max_side: MAX_TEXTURE_SIZE,
-            max_pixels: MAX_VIDEO_PIXELS,
-        };
-        let codec = ffmpeg_codec(self.codec);
-        let mut decoder = VideoDecoder::new(codec, self.extra_data, limits, 1).unwrap();
-        let mut times = vec![None; self.packets.len()];
-        let mut shown = (0..).map(Duration::from_millis);
-        let mut take = |decoder: &mut VideoDecoder| {
-            while let Some(frame) = decoder.receive().unwrap() {
-                times[frame.timestamp() as usize] = shown.next();
-            }
-        };
-        for (at, packet) in self.packets.iter().enumerate() {
-            decoder.send(packet, at as i64).unwrap();
-            take(&mut decoder);
+        let at = |place: usize| Some(Duration::from_millis(place as u64));
+        if let Some(decoded) = &self.decoded {
+            let places = decoded.extra_data.iter();
+            return places.map(|place| at(usize::from(*place))).collect();
         }
-        decoder.finish();
-        take(&mut decoder);
-        times
+        // Each packet of VP9 has one picture that is shown, as it comes.
+        assert_eq!(self.codec, VideoCodec::Vp9);
+        (0..self.packets.len()).map(at).collect()
     }
 }
 
@@ -542,19 +722,14 @@ mod tests {
     use crate::wgpu_renderer::drawing_tests::gpu;
     use crate::{GpuSharedImages, WgpuRenderer};
 
-    /// Each track is decoded as what its file says that it is.
+    /// Each track is decoded as what its file says that it is, and nothing is left of it but
+    /// what is kept.
     #[test]
     fn tracks_of_either_codec_are_decoded() {
         let _gpu = gpu();
         let images = GpuSharedImages::new();
         let _renderer = WgpuRenderer::offscreen(Size::new(4, 4), Arc::clone(&images)).unwrap();
-        let vp9 = include_bytes!("../../media_ffmpeg/tests/samples/vp9.packets");
-        let vp9 = Track::read(Size::new(177, 145), vp9).unwrap();
-        assert_eq!(
-            [vp9.codec, grays().codec],
-            [VideoCodec::Vp9, VideoCodec::H264]
-        );
-        for track in [vp9, grays()] {
+        for track in [odd(), grays(), h264_grays(), moving()] {
             let config = VideoDecoderConfig {
                 by: protocol::video_decoder::DecodedBy::Hardware,
                 codec: track.codec,
@@ -565,15 +740,27 @@ mod tests {
             let decoders = SoftwareDecoders::new(PictureTextures::Apart);
             let device = images.decoding_device().unwrap();
             let mut decoder = decoders.create(device, &config).unwrap();
-            let mut pictures = 0;
-            for packet in &track.packets {
-                decoder.send(packet, Some(Duration::ZERO)).unwrap();
+            let mut times = Vec::new();
+            let mut take = |decoder: &mut Box<dyn PictureDecoder>| {
                 while let Some(picture) = decoder.receive().unwrap() {
-                    assert_eq!(picture.wait().unwrap().info.size, track.size);
-                    pictures += 1;
+                    let decoded = picture.wait().unwrap();
+                    assert_eq!(decoded.info.size, track.size);
+                    if !(cfg!(target_os = "macos") && track.codec == VideoCodec::H264) {
+                        assert_eq!(decoders.pictures_out(), 1);
+                    }
+                    times.push(decoded.time);
                 }
+            };
+            for (packet, time) in track.packets.iter().zip(track.times()) {
+                decoder.send(packet, time).unwrap();
+                take(&mut decoder);
             }
-            assert_eq!(pictures, 24);
+            decoder.finish().unwrap();
+            take(&mut decoder);
+            let mut expected = track.times();
+            expected.sort_unstable();
+            assert_eq!(times, expected);
+            assert_eq!(decoders.pictures_out(), 0);
         }
     }
 }

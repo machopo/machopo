@@ -1,9 +1,9 @@
-//! AAC and Opus. On Linux the system's FFmpeg decodes the first.
+//! Opus, and on Linux AAC, which the system's FFmpeg decodes.
 
 use std::ffi::c_int;
 use std::ptr::NonNull;
 
-use crate::context::{self, Context};
+use crate::context::Context;
 use crate::error::Error;
 use crate::ffi;
 use crate::frame::{RawFrame, Rows};
@@ -14,29 +14,18 @@ use crate::system;
 pub enum AudioCodec {
     /// LC, and HE-AAC of either version. Extradata: MP4's
     /// `AudioSpecificConfig`.
+    #[cfg(target_os = "linux")]
     Aac,
     /// Extradata: the `OpusHead` WebM and Ogg have. MP4's `dOps` says the same
     /// in another order, and has to be turned into one.
     Opus,
 }
 
-impl AudioCodec {
-    fn id(self) -> ffi::AVCodecID::Type {
-        match self {
-            Self::Aac => ffi::AVCodecID::AV_CODEC_ID_AAC,
-            Self::Opus => ffi::AVCodecID::AV_CODEC_ID_OPUS,
-        }
-    }
-
-    /// Whether this FFmpeg decodes it: without, an [`AudioDecoder`] of it is
-    /// [`Error::Unsupported`].
-    pub fn has_decoder(self) -> bool {
-        #[cfg(target_os = "linux")]
-        if self == Self::Aac {
-            return system::library().is_some_and(|library| library.has_aac());
-        }
-        context::has_decoder(self.id())
-    }
+/// Whether AAC is decoded: without the system's FFmpeg, an [`AudioDecoder`] of it is
+/// [`Error::Unsupported`].
+#[cfg(target_os = "linux")]
+pub fn has_aac() -> bool {
+    system::library().is_some_and(|library| library.has_aac())
 }
 
 pub struct AudioDecoder(Decoder);
@@ -51,12 +40,14 @@ enum Decoder {
 impl AudioDecoder {
     pub fn new(codec: AudioCodec, extradata: &[u8]) -> Result<Self, Error> {
         // Neither of them decodes on threads.
-        #[cfg(target_os = "linux")]
-        if codec == AudioCodec::Aac {
-            return system::aac_decoder(extradata).map(|context| Self(Decoder::Systems(context)));
-        }
-        let context = Context::new(codec.id(), extradata, |context| context.thread_count = 1)?;
-        Ok(Self(Decoder::Own(context)))
+        let opus = ffi::AVCodecID::AV_CODEC_ID_OPUS;
+        Ok(Self(match codec {
+            #[cfg(target_os = "linux")]
+            AudioCodec::Aac => Decoder::Systems(system::aac_decoder(extradata)?),
+            AudioCodec::Opus => Decoder::Own(Context::new(opus, extradata, |context| {
+                context.thread_count = 1;
+            })?),
+        }))
     }
 
     /// Gives the decoder a packet, as the container has it. `timestamp` comes

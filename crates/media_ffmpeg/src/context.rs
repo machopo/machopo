@@ -21,11 +21,6 @@ fn find(codec: ffi::AVCodecID::Type) -> Option<NonNull<ffi::AVCodec>> {
     NonNull::new(codec.cast_mut())
 }
 
-/// Whether FFmpeg was built with a decoder of `codec`.
-pub(crate) fn has_decoder(codec: ffi::AVCodecID::Type) -> bool {
-    find(codec).is_some()
-}
-
 impl Context {
     /// A decoder of `codec`, which `set_up` may set the fields of before it
     /// is opened.
@@ -48,12 +43,9 @@ impl Context {
         // SAFETY: just allocated, and nothing else has it until it is opened.
         let fields = unsafe { this.0.as_mut() };
         // Every sample, those a sound starts with to be left out too: whoever
-        // reads the container knows how many (Opus's header says, AAC's
-        // doesn't), and leaves out some of its own after a seek.
+        // reads the container knows how many (Opus's header says), and leaves
+        // out some of its own after a seek.
         fields.flags2 |= ffi::AV_CODEC_FLAG2_SKIP_MANUAL.cast_signed();
-        // A picture is cropped where the stream says, not at the nearest place
-        // whose address is aligned.
-        fields.flags |= ffi::AV_CODEC_FLAG_UNALIGNED.cast_signed();
         set_up(fields);
         this.set_extradata(extradata)?;
         // SAFETY: allocated for this codec, not opened yet, with no options.
@@ -126,6 +118,7 @@ impl Context {
 
     /// The last size of a picture the stream said, whether or not one of it
     /// was decoded; 0 before it says one.
+    #[cfg(any(windows, target_os = "linux"))]
     pub fn picture_size(&self) -> (c_int, c_int) {
         // SAFETY: the struct is written during calls only, on this thread.
         let context = unsafe { self.0.as_ref() };
@@ -193,9 +186,18 @@ impl Drop for Packet {
 mod tests {
     use super::*;
 
+    /// What is patented isn't in the program: only the system decodes that.
     #[test]
-    fn it_has_what_it_was_built_with() {
-        assert!(has_decoder(ffi::AVCodecID::AV_CODEC_ID_OPUS));
-        assert!(!has_decoder(ffi::AVCodecID::AV_CODEC_ID_MP3));
+    fn it_has_no_decoder_of_h264_or_aac() {
+        use ffi::AVCodecID::{
+            AV_CODEC_ID_AAC, AV_CODEC_ID_AAC_LATM, AV_CODEC_ID_H264, AV_CODEC_ID_OPUS,
+            AV_CODEC_ID_VP9,
+        };
+        for codec in [AV_CODEC_ID_VP9, AV_CODEC_ID_OPUS] {
+            assert!(find(codec).is_some(), "{codec}");
+        }
+        for codec in [AV_CODEC_ID_H264, AV_CODEC_ID_AAC, AV_CODEC_ID_AAC_LATM] {
+            assert!(find(codec).is_none(), "{codec}");
+        }
     }
 }

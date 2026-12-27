@@ -1,7 +1,7 @@
 //! Broken packets: an error or a frame, and nothing worse. A fixed set of
 //! them; what looks for more is the fuzzers'.
 
-use media_ffmpeg::{AudioCodec, AudioDecoder, VideoCodec, VideoDecoder};
+use media_ffmpeg::{AudioCodec, AudioDecoder, VideoDecoder};
 
 use crate::clip::{Clip, LIMITS, Random, bytes, clip};
 
@@ -37,16 +37,14 @@ pub(crate) fn broken(clip: &Clip, random: &mut Random) -> Clip {
     Clip { extradata, packets }
 }
 
-fn video(codec: VideoCodec, clip: &Clip) {
+#[test]
+fn vp9() {
+    let whole = clip!("vp9");
     let mut random = Random::new(1);
     let (mut frames, mut errors) = (0, 0);
     for round in 0..150 {
-        let clip = broken(clip, &mut random);
-        let Ok(mut decoder) = VideoDecoder::new(codec, &clip.extradata, LIMITS, 1 + round % 4)
-        else {
-            errors += 1;
-            continue;
-        };
+        let clip = broken(&whole, &mut random);
+        let mut decoder = VideoDecoder::new(LIMITS, 1 + round % 4).unwrap();
         let mut kept = Vec::new();
         for packet in clip.packets.iter().map(Some).chain([None]) {
             match packet {
@@ -72,22 +70,12 @@ fn video(codec: VideoCodec, clip: &Clip) {
     );
 }
 
-#[test]
-fn h264() {
-    video(VideoCodec::H264, &clip!("h264"));
-}
-
-#[test]
-fn vp9() {
-    video(VideoCodec::Vp9, &clip!("vp9"));
-}
-
 /// What FFmpeg has to say of all that isn't for the browser's own output.
 #[test]
 fn nothing_is_printed() {
     let mut test = std::process::Command::new(std::env::current_exe().unwrap());
     let output = test
-        .args(["--exact", "bad_data::h264", "--nocapture"])
+        .args(["--exact", "bad_data::vp9", "--nocapture"])
         .output()
         .unwrap();
     let stdout = String::from_utf8_lossy(&output.stdout);
@@ -135,11 +123,13 @@ fn sound(codec: AudioCodec, clip: &Clip) {
     );
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn aac() {
     sound(AudioCodec::Aac, &clip!("aac"));
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn he_aac() {
     sound(AudioCodec::Aac, &clip!("he_aac_v2"));

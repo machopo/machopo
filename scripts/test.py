@@ -2015,9 +2015,7 @@ def cmd_browser(args: argparse.Namespace) -> int:
 MEDIA_FFMPEG = ROOT / "crates" / "media_ffmpeg"
 # Each fuzzer and the clips it starts from (`tests/samples/`).
 MEDIA_FFMPEG_FUZZ_TARGETS = {
-    "h264": "h264*.packets",
     "vp9": "vp9*.packets",
-    "aac": "*aac*.packets",
     "opus": "opus*.packets",
 }
 
@@ -2038,7 +2036,7 @@ def cmd_media_ffmpeg(args: argparse.Namespace) -> int:
     crates/media_ffmpeg/fuzz/regressions/<codec>/ with the fix, and `cargo
     test -p media_ffmpeg` replays it. Needs `cargo install cargo-fuzz`.
 
-    The nightly run (`nightly.yml`) runs the four side by side
+    The nightly run (`nightly.yml`) runs the two side by side
     (`--side-by-side`) for 30 minutes and shrinks the corpora after
     (`--shrink`), which it keeps from day to day.
 

@@ -22,8 +22,11 @@ pub(crate) struct FfmpegAudioDecoder {
 /// A decoder of tracks like `config`, that has decoded nothing.
 fn open(config: &AudioConfig) -> Result<Decoder, Error> {
     let codec = match config.codec {
+        #[cfg(target_os = "linux")]
         AudioCodec::Aac => Codec::Aac,
         AudioCodec::Opus => Codec::Opus,
+        #[cfg(not(target_os = "linux"))]
+        AudioCodec::Aac => return Err(Error::NotSupported),
         AudioCodec::Mp3
         | AudioCodec::Flac
         | AudioCodec::Vorbis

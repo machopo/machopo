@@ -4,7 +4,7 @@
 
 ## 要保證的
 
-**用這個 crate 的 safe 程式，不管怎麼用、不管封包裡是什麼，都不會造成 undefined behavior，只要 FFmpeg 守住下面「相信 FFmpeg 的」那幾條，Linux 上還有「相信系統的 FFmpeg 的」，由顯示卡解時還有「相信 libva 和驅動的」。** 已知有一條它沒有完全守住：A3 的 H.264，見「已知的例外」。
+**用這個 crate 的 safe 程式，不管怎麼用、不管封包裡是什麼，都不會造成 undefined behavior，只要 FFmpeg 守住下面「相信 FFmpeg 的」那幾條，Linux 上還有「相信系統的 FFmpeg 的」，由顯示卡解時還有「相信 libva 和驅動的」。** 已知有一條系統的 FFmpeg 沒有完全守住：交出去的 H.264 的畫面，見「已知的例外」。
 
 FFmpeg 自己的記憶體錯誤（解析壞資料時越界）不在這個保證裡，也沒有辦法在這一層擋：解碼在 renderer 裡做，靠 renderer 的 sandbox 關住。顯示卡解的（`d3d12.rs`、`vaapi.rs`、`system/vaapi.rs`）在 GPU process 裡做，解析也是 FFmpeg（Linux 的 H.264 是系統的那一份），靠 GPU process 的 sandbox；驅動的錯誤也一樣不在保證裡。
 
@@ -12,13 +12,13 @@ FFmpeg 自己的記憶體錯誤（解析壞資料時越界）不在這個保證�
 
 ## 相信 FFmpeg 的
 
-對的是 `grempreg.txt` 釘住的那一版（FFmpeg 9.1）；讀過的地方寫在後面。
+對的是 `grempreg.txt` 釘住的那一版（FFmpeg 9.1，只有 VP9 和 Opus）；讀過的地方寫在後面。
 
 | | 假設 | 看過的地方 |
 | --- | --- | --- |
 | A1 | `avcodec_receive_frame` 成功時，`AVFrame` 的 `buf[]` 每個不是 null 的都是這個 frame 拿著的參考，指到 `size` 個位元組；放掉參考之前記憶體都在，解碼器關掉也一樣 | `libavutil/buffer.c`、`frame.c` |
 | A2 | 參考計數是 atomic 的，可以在任何 thread 放掉 | `libavutil/buffer.c` |
-| A3 | 交出去的畫面和聲音，FFmpeg 之後只讀不寫 | `libavcodec/h264_slice.c`、`vp9.c`、`aac/aacdec.c`、`opus/dec.c`。**H.264 有一個例外**，見「已知的例外」 |
+| A3 | 交出去的畫面和聲音，FFmpeg 之後只讀不寫 | `libavcodec/vp9.c`、`opus/dec.c` |
 | A4 | 交出去的每個位元組都寫過（沒有未初始化的）：pool 的記憶體配置時就清成零 | `libavcodec/get_buffer.c` |
 | A5 | 讀壓縮資料時，最多讀到結尾之後 `AV_INPUT_BUFFER_PADDING_SIZE`（64）個位元組 | `libavcodec/packet.h`、`defs.h` 的說明 |
 | A6 | 一個 `AVCodecContext` 可以在不同的 thread 之間換手，只要不同時用；它自己開的 thread 由它自己同步，不在呼叫之外寫使用者的那個 `AVCodecContext` | `libavcodec/pthread_frame.c` |
@@ -39,7 +39,7 @@ FFmpeg 自己的記憶體錯誤（解析壞資料時越界）不在這個保證�
 | --- | --- | --- |
 | S1 | `libavcodec.so` 的 60 到 63（配 `libavutil.so` 的 58 到 61，FFmpeg 6 到 9）裡這些名字的函式，型別就是 `library.rs` 的表寫的 | 主版號不變就保證介面相容（`doc/APIchanges` 開頭）；6.1.2、7.1.2、8.1、9.1 的標頭檔 |
 | S2 | `AVPacket`、`AVFrame`、`AVCodecParameters` 的開頭在這四版都和 `PacketStart`、`FrameStart`、`ParametersStart` 一樣，都由它自己的函式配置（所以後面多長都沒關係） | 對著四版的標頭檔各編一個程式印出位置；9.1 的另外在編譯時和綁定比對 |
-| S3 | A1 到 A7 對它也成立，連同 A3 的例外 | 同樣的檔案，6.1.2、7.1.2、8.1、9.1；OpenH264 的是 `libavcodec/libopenh264dec.c`：每張都複製到新的一塊 |
+| S3 | A1 到 A7 對它也成立。**A3 在 H.264 有一個例外**，見「已知的例外」 | 同樣的檔案，加上 H.264 的 `h264_slice.c` 和 AAC 的 `aacdec.c`，6.1.2、7.1.2、8.1、9.1；OpenH264 的是 `libavcodec/libopenh264dec.c`：每張都複製到新的一塊 |
 | S4 | `AVCodecContext` 的第一個欄位是說明它有哪些選項的 `AVClass`，所以可以拿去叫 `av_opt_*`；沒有的選項、不行的值是錯誤 | `libavcodec/avcodec.h`、`libavutil/opt.c` |
 | S5 | `av_frame_get_plane_buffer` 給的是 null，或 frame 拿著的參考；聲音超過聲道數的是 null | `libavutil/frame.c` |
 | S6 | `avcodec_parameters_to_context` 複製 `extradata`，自己補後面的零；`avcodec_parameters_free` 用 `av_freep` 放掉我們放進去的 | `libavcodec/codec_par.c` |
@@ -122,7 +122,7 @@ FFmpeg 自己的記憶體錯誤（解析壞資料時越界）不在這個保證�
 
 ## 已知的例外
 
-A3 有一種情況不成立：H.264 的畫面交出去之後又被寫。這是 FFmpeg 的 bug，2026-12-22 決定不修、等上游：FFmpeg 9.0.2、9.1 和當天的 `master` 都有。
+只有 Linux，系統的 FFmpeg 用自己的解碼器解 H.264 時（OpenH264 沒有這個問題）：S3 說的 A3 有一種情況不成立，畫面交出去之後又被寫。這是 FFmpeg 的 bug，2026-12-22 決定等上游：2026-12-22 的 `master` 和支援的每一版都有，而且那一份不是我們編的，修不了。
 
 **什麼時候發生**：H.264 可以把一張畫面拆成兩半（field：單數行一半、雙數行一半）分開送。連續少了兩個以上的一半之後，FFmpeg 會把單獨的一半先交出去，而另一半如果隨後來了，就畫進**已經交出去的那一張**：`h264_field_start` 用 `DELAYED_PIC_REF` 判斷「已經交出去、不能再畫」，但是這樣交出去的畫面沒有那個記號。一般的影片碰不到（MP4 把兩半放在同一包），惡意的網頁做得出來。
 
@@ -130,16 +130,16 @@ A3 有一種情況不成立：H.264 的畫面交出去之後又被寫。這是 F
 
 **用的人要守的**：畫面的內容只當成顏色，複製或上傳，不拿來算位置或長度，也不假設讀兩次會一樣。
 
-`tests/it/h264_fields.rs` 的 `ffmpeg_still_draws_into_a_field_given_out_alone` 確認它還在：升級之後失敗了，就是 FFmpeg 修好了，照那個測試的註解把例外拿掉。`a_picture_given_out_stays_as_it_was` 的六百組隨機的串流確認沒有更糟的（最多變一半）。
+`tests/it/h264_fields.rs` 的 `a_field_given_out_alone_may_get_its_other_half` 看的是這一種：裝著的那一版修好了也過。`a_picture_given_out_stays_as_it_was` 的六百組隨機的串流確認沒有更糟的（最多變一半）。支援的每一版都修好之後，這個例外才能拿掉。
 
 ## 升級時
 
 換 `grempreg.txt` 之前：
 
-1. 對著新版重看「相信 FFmpeg 的」每一條，特別是 A3：`libavcodec/h264_slice.c` 的 `h264_field_start`、`h264_select_output_frame`，和 VP9 有沒有多出重用 frame 的地方。
+1. 對著新版重看「相信 FFmpeg 的」每一條，特別是 A3：VP9 有沒有多出重用 frame 的地方。
 2. `AVFrame`、`AVPacket`、`AVCodecContext` 我們用到的欄位的說明有沒有改。
 3. 新的 `unsafe` 或改了論證：更新這份的表。
 
-系統的 FFmpeg 出了新的主版號時（`VERSIONS` 沒有的，那時 Linux 上播不了 H.264 和 AAC）：對著它的標頭檔重看 S1、S2、S7，照「相信系統的 FFmpeg 的」每一條看過那一版的檔案，再加進 `VERSIONS`；拿那個版本跑 `cargo test -p media_ffmpeg` 和 `shell` 的 `renderer_sandbox`。
+系統的 FFmpeg 出了新的主版號時（`VERSIONS` 沒有的，那時 Linux 上播不了 H.264 和 AAC）：對著它的標頭檔重看 S1、S2、S7，照「相信系統的 FFmpeg 的」每一條看過那一版的檔案（S3 的 A3 看 `libavcodec/h264_slice.c` 的 `h264_field_start`、`h264_select_output_frame`），再加進 `VERSIONS`；拿那個版本跑 `cargo test -p media_ffmpeg` 和 `shell` 的 `renderer_sandbox`。
 
 測試守不住、要人看的：A2、A3 和 A6 的同步（工具看不到 C 那一側的 data race）；A8a 到 A11、S8 到 S10（CI 上沒有會解碼的顯示卡）；V3（Mesa 或 Intel 的驅動換了鎖的做法時）。

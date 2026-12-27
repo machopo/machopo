@@ -107,14 +107,6 @@ pub struct Decoded {
     pub info: DecodedPictureInfo,
 }
 
-/// `codec` as FFmpeg's decoders are asked for it, by the GPU or not.
-pub(crate) fn ffmpeg_codec(codec: VideoCodec) -> media_ffmpeg::VideoCodec {
-    match codec {
-        VideoCodec::H264 => media_ffmpeg::VideoCodec::H264,
-        VideoCodec::Vp9 => media_ffmpeg::VideoCodec::Vp9,
-    }
-}
-
 /// `error`, which a packet came to with a decoder of FFmpeg's, as whoever may make
 /// another decoder for it knows it.
 #[cfg(any(windows, target_os = "linux", test))]

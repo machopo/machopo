@@ -1,4 +1,4 @@
-//! Video that the GPU decodes, through Direct3D 12: the driver decodes each
+//! VP9 that the GPU decodes, through Direct3D 12: the driver decodes each
 //! picture into a texture of its own, on the device that it is given (Chromium's
 //! `D3D12VideoDecoderWrapper`).
 
@@ -10,7 +10,7 @@ use crate::error::Error;
 use crate::ffi;
 use crate::frame::RawFrame;
 use crate::hardware::{DeviceContext, HardwareDecoder, IsForGpu, ON_THE_GPU, VisibleRect};
-use crate::video::{ColorSpace, VideoCodec, VideoLimits, pixel_aspect_of};
+use crate::video::{ColorSpace, VideoLimits};
 
 pub struct D3d12VideoDecoder(HardwareDecoder);
 
@@ -19,20 +19,18 @@ impl D3d12VideoDecoder {
     /// first packet. `limits` are of what is decoded, blocks that are cropped
     /// among it: the texture of each picture is as large.
     pub fn new(
-        codec: VideoCodec,
-        extradata: &[u8],
         device: &ID3D12Device,
         limits: VideoLimits,
         is_for_gpu: IsForGpu,
     ) -> Result<Self, Error> {
         let device = device_context(device)?;
-        HardwareDecoder::new(codec, extradata, device, limits, is_for_gpu).map(Self)
+        HardwareDecoder::new(device, limits, is_for_gpu).map(Self)
     }
 
     /// Gives the decoder a packet: one picture, as the container has it.
     /// `timestamp` comes back with the picture, in whatever unit it is.
     ///
-    /// With VP9 it fails with [`Error::SizeChanged`] once the pictures are of
+    /// It fails with [`Error::SizeChanged`] once the pictures are of
     /// another size, before the driver has heard of it, and takes no more after
     /// that. Another decoder that is sent the same packet goes on, if that is
     /// made from no picture before it.
@@ -144,11 +142,6 @@ impl D3d12VideoFrame {
         self.visible
     }
 
-    /// How wide a pixel is, and how high, if the stream says so.
-    pub fn pixel_aspect(&self) -> Option<(u32, u32)> {
-        pixel_aspect_of(self.frame.fields())
-    }
-
     /// Its packet's.
     pub fn timestamp(&self) -> i64 {
         self.frame.fields().pts
@@ -255,7 +248,7 @@ mod tests {
             max_side: 8192,
             max_pixels: 8192 * 4352,
         };
-        let made = D3d12VideoDecoder::new(VideoCodec::H264, &[], &device, limits, |_, _| true);
+        let made = D3d12VideoDecoder::new(&device, limits, |_, _| true);
         assert_eq!(made.err(), Some(Error::Unsupported));
         assert_eq!(references(), before);
     }
