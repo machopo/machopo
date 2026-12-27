@@ -112,17 +112,52 @@ Chromium 的行為是 2026-12-27 讀 `main` 分支的原始碼整理的，沒有
 | 卡片 | 標題「Open `<程式>`?」，名稱最多 32 個字；預設按鈕 Cancel；剛出現時不收點擊 | `external_protocol_dialog.cc` |
 | 不收點擊的時間 | 系統的雙擊間隔 | `input_event_activation_protector.cc` |
 | sandbox | 見 README 的「外部網址的路」 | `chrome_content_browser_client.cc` |
-| 轉址 | 不認得的 scheme 當成安全的轉址，再走一樣的檢查；詢問時算是轉址的那個網站發起的 | `url_request_job_factory.cc`、`navigation_url_loader_impl.cc` |
+| 轉址 | 不認得的 scheme 當成安全的轉址，再走一樣的檢查；詢問時算是轉址的那個網站發起的 | `url_request_job_factory.cc`、`url_utils.cc`、`navigation_url_loader_impl.cc` |
 | 導覽的結果 | 有處理是 `ERR_ABORTED`，沒有是 `ERR_UNKNOWN_URL_SCHEME` | `navigation_url_loader_impl.cc` |
 
 console 的三句：`Launched external handler for 'x:'.`、`Failed to launch 'x:' because the scheme does not have a registered handler.`、`Not allowed to launch 'x:' because a user gesture is required.`。
 
 ### 記在哪裡
 
-`ContentSettings` 現在是 (origin, setting) 對一個值。兩個放法：
+`ContentSettings` 加一張表，欄位是 origin 和 scheme（多一版 migration），和 Storage Access 的一樣另外在記憶體放一份，檢查時不讀資料庫。
 
-- 新的一張表，欄位是 origin 和 scheme（2026-12-27 的看法）：多一版 migration，scheme 是自己的欄位。
-- 放進現有的表，setting 寫成 `external-protocol:slack`：不用 migration，但網頁給的字串變成設定名稱的一部分，之後列出清單時要拆字串。
+不放進現有的 (origin, setting) 表、把 setting 寫成 `external-protocol:slack`：不用 migration，但網頁給的字串變成設定名稱的一部分，氣泡列出清單時要拆字串。
+
+### 其他瀏覽器怎麼記
+
+2026-12-27 看的，Chromium 和 Firefox 是 `main` 的原始碼：
+
+| | 記住 | 收回 |
+| --- | --- | --- |
+| Chromium | 照 (origin, scheme)，只記允許 | 清除瀏覽資料時一次清掉全部（`chrome_browsing_data_remover_delegate.cc`）；沒有找到一項一項收回的畫面 |
+| Edge | 同上 | 86 起設定頁列得出來、可以一項一項刪 |
+| Firefox | 照 (網站, scheme) | 沒有查 |
+| Safari | 不記，每次都問（使用者的回報，不是 Apple 的文件） | 不需要 |
+
+Chromium 的勾選框原本不分網站，77 拿掉，之後改成照網站記、加回來。從 84 開始是從 Edge 開發者的文章推的，沒有找到 Chromium 自己的說明。
+
+### 開新視窗
+
+`window.open('slack:…')` 和 `target=_blank` 的連結（2026-12-27 看的原始碼）：
+
+| | `window.open` | `target=_blank` 的連結 | 開好的空白分頁 |
+| --- | --- | --- | --- |
+| Chromium | 先開分頁，在它上面問 | 一樣 | 交給系統之後關掉（還沒載入過東西、而且不是最後一個分頁）；按取消、沒有程式、被防洪擋下時留著（`external_protocol_handler.cc`、`external_protocol_dialog.cc`） |
+| Firefox | 先開 | 不開，直接交給外部網址的處理（`nsDocShell::OnLinkClickSync`） | 沒有查 |
+
+- `window.open` 回 `null` 時，網頁通常當成被彈出視窗的封鎖擋下，會叫使用者去改設定。
+- `noopener` 時 `window.open` 本來就回 `null`，連結沒有回傳值，所以不開分頁網頁也分不出來。`target=_blank` 的連結預設就是 `noopener`。
+- machopo 在開分頁之前就檢查 `noopener` 的網址（`create_new_window`、`open_url`），拿得到視窗的由新視窗自己導覽時才檢查，剛好是同一條界線。
+- 空白的分頁被網頁寫過東西（`document.write`）時，Browser 會收到 `DidOpenDocumentInputStream`，就不算空白。
+
+### 轉址
+
+2026-12-27 看的原始碼：
+
+- **Chromium**：`about:`、`file:`、`filesystem:`、`blob:`、`data:` 和 WebUI 的 scheme 是 `ERR_UNSAFE_REDIRECT`（`url_utils.cc` 的 `IsSafeRedirectTarget`），其他不認得的都交給外部網址的檢查。發起的網站是轉址鏈上倒數第二個網址的 origin（`navigation_url_loader_impl.cc`）。不另外要求使用者的手勢，只有防洪那一條。
+- **Firefox**：也支援，詢問時算是最後一個轉址的網站（`nsExternalProtocolHandler.cpp` 的 `redirectPrincipal`）。
+- **machopo**：導覽的載入已經會在每次轉址停下來，等 Browser 回答（`AtRedirects::Wait`、`WebContents::on_navigation_redirected`）。要改的是 `net` 的 `redirect_target` 對導覽放行不認得的 scheme，Browser 收到時不叫它繼續，交給 `ExternalProtocolHandler`，再用現有的 `abort_navigation` 讓頁面留在原地。
+- 轉址的回應帶的 cookie 照樣存，`form-action` 等 CSP 的檢查也照樣先做：兩者都在這之前。
 
 ## 交給系統的比較
 
@@ -130,13 +165,16 @@ console 的三句：`Launched external handler for 'x:'.`、`Failed to launch 'x
 | --- | --- | --- | --- |
 | Chromium | `NSWorkspace` 的 `openURL:configuration:completionHandler:` | `xdg-open`；在 Flatpak、Snap 裡用 portal | `ShellExecute`，在自己的 thread 上，工作目錄設成 `system32` |
 | 查名稱（Chromium） | `URLForApplicationToOpenURL:` 加 `displayNameAtPath:` | `xdg-settings`，不行再用 `xdg-mime query default` | `AssocQueryString` |
-| machopo 自己寫要 `unsafe` 嗎 | 不用：`objc2-app-kit` 和 `objc2-foundation` 0.3 的這幾個函式是 safe 的，shell 已經依賴前者 | 不用：跑指令 | 要 |
+| machopo 自己寫要 `unsafe` 嗎 | 不用：在 `forbid(unsafe_code)` 的小程式裡編得過、查得到名稱（2026-12-27）。套件都已經在 `Cargo.lock` 裡，只要多開 feature | 不用：跑指令 | 要 |
 | `opener` 0.9.0 | 跑 `open` | 跑 `xdg-open`，沒有時用它自己帶的一份 | `ShellExecuteW`，`unsafe` 在它裡面 |
 | `open` 5.4.5 | 沒有查 | 沒有查 | 跑 PowerShell，不行再跑 `explorer.exe` |
 
 - `opener` 是 MIT／Apache-2.0，`open` 是 MIT（crates.io，2026-12-27）。Windows 上不選 `open`：為了開一個網址啟動 PowerShell 又慢又多一層要跳脫的字串。
-- `opener` 沒有把工作目錄換成 `system32`。Chromium 這樣做是怕從目前的目錄載入別人放的 DLL，第 4 階段要確認對我們有沒有影響。
-- 這些呼叫都可能等很久（`open` 和 `xdg-open` 要等另一個程式），所以放在自己的 thread 上，不放在 UI thread。
+- `opener` 在 Windows 上和 Chromium 有三個不同，第 4 階段要在實機上確認對我們有沒有影響，有的話改成在 `viz_platform` 自己呼叫 `ShellExecuteW`：
+  - 工作目錄沒有換成 `system32`。Chromium 這樣做是怕開起來的程式從目前的目錄載入別人放的 DLL。
+  - 網址沒有加引號，Chromium 有。
+  - 失敗時會把網址當成檔案路徑再試一次。
+- 不放在 UI thread：`xdg-open` 要等另一個程式。macOS 的 `openURL:configuration:completionHandler:` 不等，但查名稱第一次要 11 ms，之後不到 0.5 ms（2026-12-27，在 M 系列的 Mac 上量一次；在別的 thread 上也能查）。
 - 傳給指令的網址一定以 scheme 和 `:` 開頭，不會被當成選項；直接給參數、不經過 shell。
 
 ## 自動化
@@ -191,4 +229,6 @@ chromestatus 的 feature popularity，2026-12-25，載入的頁面的百分比�
 - WebDriver 的「User prompts」：<https://w3c.github.io/webdriver/#user-prompts>
 - RFC 8252「OAuth 2.0 for Native Apps」，7.1 節是 private-use URI scheme：<https://www.rfc-editor.org/rfc/rfc8252#section-7.1>
 - 不讓不同 origin 的 iframe 開對話框的提案，Chrome 已經不再推動：<https://www.chromestatus.com/feature/5148698084376576>
+- Chromium 77 為什麼拿掉「一律允許」、Edge 怎麼加回來：<https://textslashplain.com/2020/02/20/bypassing-appprotocol-prompts/>
+- Safari 每次都問：<https://discussions.apple.com/thread/255072427>
 - DevTools protocol 的 `Page`：<https://chromedevtools.github.io/devtools-protocol/tot/Page/>
