@@ -210,6 +210,11 @@ pub enum Method {
     /// Storage Access permission prompts are enabled in this window (even in
     /// automation mode, for scenario testing).
     MachopoSetStorageAccessPrompts(SetStorageAccessPrompts),
+    /// `Machopo.setJavaScriptDialogs`: overrides whether the tabs of this
+    /// window show the dialogs their pages open, for a scenario to answer
+    /// as a person does. In automation mode they don't, and each is canceled
+    /// at once.
+    MachopoSetJavaScriptDialogs(SetJavaScriptDialogs),
     /// `Machopo.setPermission`: sets a permission in `ContentSettings`, or
     /// resets them all, and synchronizes live tab state.
     MachopoSetPermission(SetPermission),
@@ -305,6 +310,7 @@ impl Method {
             Method::MachopoCaptureWindow(_) => "Machopo.captureWindow",
             Method::MachopoSetBlockPopups(_) => "Machopo.setBlockPopups",
             Method::MachopoSetStorageAccessPrompts(_) => "Machopo.setStorageAccessPrompts",
+            Method::MachopoSetJavaScriptDialogs(_) => "Machopo.setJavaScriptDialogs",
             Method::MachopoSetPermission(_) => "Machopo.setPermission",
             Method::MachopoExecuteScript(_) => "Machopo.executeScript",
             Method::MachopoFindElements(_) => "Machopo.findElements",
@@ -355,6 +361,7 @@ impl Method {
             Method::MachopoCaptureWindow(p) => serde_json::to_value(p),
             Method::MachopoSetBlockPopups(p) => serde_json::to_value(p),
             Method::MachopoSetStorageAccessPrompts(p) => serde_json::to_value(p),
+            Method::MachopoSetJavaScriptDialogs(p) => serde_json::to_value(p),
             Method::MachopoSetPermission(p) => serde_json::to_value(p),
             Method::MachopoExecuteScript(p) => serde_json::to_value(p),
             Method::MachopoFindElements(p) => serde_json::to_value(p),
@@ -434,6 +441,7 @@ impl Method {
             "Machopo.setStorageAccessPrompts" => {
                 Method::MachopoSetStorageAccessPrompts(typed(params)?)
             }
+            "Machopo.setJavaScriptDialogs" => Method::MachopoSetJavaScriptDialogs(typed(params)?),
             "Machopo.setPermission" => Method::MachopoSetPermission(typed(params)?),
             "Machopo.executeScript" => Method::MachopoExecuteScript(typed(params)?),
             "Machopo.findElements" => Method::MachopoFindElements(typed(params)?),
@@ -742,6 +750,14 @@ pub struct SetBlockPopups {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SetStorageAccessPrompts {
+    pub enabled: bool,
+}
+
+/// `Machopo.setJavaScriptDialogs`'s: whether this window's tabs show the
+/// dialogs their pages open.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SetJavaScriptDialogs {
     pub enabled: bool,
 }
 

@@ -87,6 +87,21 @@ pub trait View<A: App>: Any {
         let _ = (ctx, focused);
     }
 
+    /// Whether Tab stops at the view (Chromium's `View::IsFocusable`). It
+    /// can be given the focus either way ([`crate::ViewTree::set_focus`],
+    /// [`EventCtx::request_focus`]).
+    fn is_focusable(&self) -> bool {
+        false
+    }
+
+    /// Whether Tab goes around the views in this one, from the last to the
+    /// first, while one of them has the focus, and never out of it: a
+    /// dialog. A Tab no view around the focused one wants, with none of
+    /// them such a view, is whoever drives the tree's to handle.
+    fn cycles_focus(&self) -> bool {
+        false
+    }
+
     /// What the pointer looks like at `position`.
     fn cursor(&self, position: PointF) -> Cursor {
         let _ = position;

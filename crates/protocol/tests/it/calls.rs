@@ -3,7 +3,10 @@
 
 use protocol::LocalFrameToken;
 use protocol::control_channel::SendError;
-use protocol::renderer::{CreateNewWindowReply, RendererHostMsg, RendererMsg, StorageKind};
+use protocol::renderer::{
+    CreateNewWindowReply, JavaScriptDialog, JavaScriptDialogReply, JavaScriptDialogType,
+    RendererHostMsg, RendererMsg, StorageKind,
+};
 use protocol::viz::{CompositorFrameSinkMsg, CompositorFrameSinkSender, FrameSinkId, VizMsg};
 
 #[test]
@@ -61,6 +64,22 @@ fn process_level_and_refusal_messages() {
         Some(RendererMsg::NewWindowCreated {
             request_id: 77,
             reply: CreateNewWindowReply::Blocked,
+        })
+    ));
+    let dialog = RendererHostMsg::RunModalDialog {
+        request_id: 78,
+        frame: LocalFrameToken([2; 16]),
+        dialog: JavaScriptDialog {
+            message: protocol::bounded_dialog_text("Leave?"),
+            kind: JavaScriptDialogType::Confirm,
+        },
+    };
+    assert!(!dialog.is_process_level());
+    assert!(matches!(
+        dialog.refusal(),
+        Some(RendererMsg::ModalDialogClosed {
+            request_id: 78,
+            reply: JavaScriptDialogReply::Canceled,
         })
     ));
     let rename = RendererHostMsg::DidChangeName {

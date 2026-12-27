@@ -426,18 +426,35 @@ impl OopifTab {
     }
 
     pub(crate) fn eval_main(&mut self, expression: &str) -> Value {
+        self.eval_main_meanwhile(expression, |_| {})
+    }
+
+    /// The value of `expression` in the main frame (a promise's, once it is
+    /// settled), `meanwhile` called as each event comes: what script waits
+    /// for of the embedder.
+    pub(crate) fn eval_main_meanwhile(
+        &mut self,
+        expression: &str,
+        mut meanwhile: impl FnMut(&mut Self),
+    ) -> Value {
         let id = self.next_cdp_id;
         self.next_cdp_id += 1;
         let msg = json!({
             "id": id,
             "method": "Runtime.evaluate",
-            "params": { "expression": expression, "returnByValue": true }
+            "params": { "expression": expression, "returnByValue": true, "awaitPromise": true }
         })
         .to_string();
         self.contents
             .devtools_message("s1", msg, false)
             .expect("the command is sent");
-        self.wait_for(|tab| tab.devtools_answers.contains_key(&id));
+        let deadline = Instant::now() + TIMEOUT;
+        while !self.devtools_answers.contains_key(&id) {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            assert!(!remaining.is_zero(), "timed out evaluating {expression}");
+            let _ = self.step(remaining.min(Duration::from_millis(20)));
+            meanwhile(self);
+        }
         self.devtools_answers.remove(&id).expect("answer present")["result"]["result"]["value"]
             .clone()
     }

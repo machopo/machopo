@@ -1,0 +1,56 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Dialogs</title>
+<style>
+  /* The buttons are under where the dialogs show. */
+  body { margin: 0; padding: 300px 20px 20px; font: 16px/1.5 sans-serif; background: #fde9c8; }
+  button { font: inherit; padding: 4px 12px; }
+</style>
+<button id="alert">alert</button>
+<button id="confirm">confirm</button>
+<button id="prompt">prompt</button>
+<button id="long">long</button>
+<button id="hidden">when hidden</button>
+<button id="away">leave, then alert</button>
+<button id="reset">reset</button>
+<p id="result">nothing yet</p>
+<script>
+  const result = document.querySelector('#result');
+  const on = (id, run) => document.querySelector(id).addEventListener('click', run);
+  on('#reset', () => {
+    result.textContent = 'nothing yet';
+  });
+  on('#alert', () => {
+    alert('Saved.\nNothing else to do.');
+    result.textContent = 'alert closed';
+  });
+  on('#confirm', () => {
+    result.textContent = `confirm: ${confirm('Delete this file?')}`;
+  });
+  on('#prompt', () => {
+    result.textContent = `prompt: ${prompt('What is its name?', 'untitled')}`;
+  });
+  on('#long', () => {
+    const line = 'This is one line too long for the card, so it is broken where it may be. ';
+    alert(line.repeat(4) + '\n' + 'x'.repeat(200) + '\n' + 'and more\n'.repeat(40));
+    result.textContent = 'long closed';
+  });
+  // Its tab isn't in front: the page isn't stopped, and only the alert is
+  // shown, once it is.
+  on('#hidden', () => {
+    result.textContent = 'waiting';
+    document.addEventListener('visibilitychange', () => {
+      const confirmed = confirm('Nobody sees this');
+      alert('From behind.');
+      result.textContent = `went on behind: ${confirmed}`;
+      new BroadcastChannel('dialogs').postMessage(result.textContent);
+    }, { once: true });
+  });
+  on('#away', () => {
+    location.href = 'nav-two.html';
+    alert('Leaving next.');
+    result.textContent = 'left';
+  });
+</script>
+</html>

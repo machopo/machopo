@@ -1,0 +1,167 @@
+# The controls `ui` took over from the two bubbles (step 1a).
+test = ["cargo", "test", "-q", "-p", "ui"]
+timeout = 180
+
+[[mutant]]
+name = "a title isn't bold"
+file = "crates/ui/src/controls.rs"
+from = '''LabelStyle::new(TITLE_FONT_SIZE).bold(true));
+        let top = area.y'''
+to = '''LabelStyle::new(TITLE_FONT_SIZE).bold(false));
+        let top = area.y'''
+
+[[mutant]]
+name = "a title at the top, not in the middle"
+file = "crates/ui/src/controls.rs"
+from = '''let top = area.y + ((area.height - layout.height()) / 2.0).round();'''
+to = '''let top = area.y;'''
+
+[[mutant]]
+name = "a title isn't cut off at its width"
+file = "crates/ui/src/controls.rs"
+from = '''            rect: area,
+            anti_alias: false,
+        });
+        crate::text::paint_glyphs('''
+to = '''            rect: RectF::new(0.0, 0.0, 9999.0, 24.0),
+            anti_alias: false,
+        });
+        crate::text::paint_glyphs('''
+
+[[mutant]]
+name = "a title keeps its first text"
+file = "crates/ui/src/controls.rs"
+from = '''self.text.clone_from(&props.text);'''
+to = '''let _ = &props.text;'''
+
+[[mutant]]
+name = "a title with another text isn't painted again"
+file = "crates/ui/src/controls.rs"
+from = '''            self.text.clone_from(&props.text);
+            ctx.request_paint();'''
+to = '''            self.text.clone_from(&props.text);
+            let _ = &ctx;'''
+
+[[mutant]]
+name = "a title is hit"
+file = "crates/ui/src/controls.rs"
+from = '''impl<A: App<Theme: ControlTheme>> View<A> for Title {
+    fn hit_test(&self, _: PointF) -> bool {
+        false'''
+to = '''impl<A: App<Theme: ControlTheme>> View<A> for Title {
+    fn hit_test(&self, _: PointF) -> bool {
+        true'''
+
+[[mutant]]
+name = "a separator is hit"
+file = "crates/ui/src/controls.rs"
+from = '''impl<A: App<Theme: ControlTheme>> View<A> for Separator {
+    fn hit_test(&self, _: PointF) -> bool {
+        false'''
+to = '''impl<A: App<Theme: ControlTheme>> View<A> for Separator {
+    fn hit_test(&self, _: PointF) -> bool {
+        true'''
+
+[[mutant]]
+name = "a separator has the title's color"
+file = "crates/ui/src/controls.rs"
+from = '''control_color(ControlColor::Separator);'''
+to = '''control_color(ControlColor::Text);'''
+
+[[mutant]]
+name = "the close button keeps its first message"
+file = "crates/ui/src/controls.rs"
+from = '''        self.on_press = props.on_press.clone();
+    }'''
+to = '''        let _ = props;
+    }'''
+
+[[mutant]]
+name = "any button of the mouse clicks a control"
+file = "crates/ui/src/controls.rs"
+from = '''            PointerEvent::Down {
+                button: PointerButton::Primary,
+                ..
+            } => {
+                self.down = true;
+                (Handled::Yes, false)
+            }
+            PointerEvent::Up {
+                button: PointerButton::Primary,
+                position,'''
+to = '''            PointerEvent::Down { .. } => {
+                self.down = true;
+                (Handled::Yes, false)
+            }
+            PointerEvent::Up {
+                position,'''
+
+[[mutant]]
+name = "let go of beside it, a control is clicked"
+file = "crates/ui/src/controls.rs"
+from = '''(Handled::Yes, RectF::from_size(size).contains(position))'''
+to = '''(Handled::Yes, position.x.is_finite() && size.width > 0.0)'''
+
+[[mutant]]
+name = "a press on a control never ends"
+file = "crates/ui/src/controls.rs"
+from = '''                self.down = false;
+'''
+to = '''                self.down = true;
+'''
+
+[[mutant]]
+name = "the close button is painted the same under the pointer"
+file = "crates/ui/src/controls.rs"
+from = '''            self.hovered = hovered;
+            ctx.request_paint();'''
+to = '''            self.hovered = hovered;
+            let _ = &ctx;'''
+
+[[mutant]]
+name = "what is behind the close button has its glyph's color"
+file = "crates/ui/src/controls.rs"
+from = '''control_color(ControlColor::IconHover)'''
+to = '''control_color(ControlColor::Icon)'''
+
+[[mutant]]
+name = "the popup bubble's close button closes the other bubble"
+file = "crates/shell/src/popup_bubble.rs"
+from = '''on_press: UiMessage::ClosePopupBubble,'''
+to = '''on_press: UiMessage::CloseStorageAccessBubble,'''
+test = ["cargo", "test", "-q", "-p", "shell", "--lib", "--", "bubble", "theme", "omnibox"]
+
+[[mutant]]
+name = "the other bubble's close button closes the popup bubble"
+file = "crates/shell/src/storage_access_bubble.rs"
+from = '''on_press: UiMessage::CloseStorageAccessBubble,'''
+to = '''on_press: UiMessage::ClosePopupBubble,'''
+test = ["cargo", "test", "-q", "-p", "shell", "--lib", "--", "bubble", "theme", "omnibox"]
+
+[[mutant]]
+name = "the browser's theme gives the separator the text's color"
+file = "crates/shell/src/theme.rs"
+from = '''ui::ControlColor::Separator => ColorToken::BubbleSeparator,'''
+to = '''ui::ControlColor::Separator => ColorToken::BubbleText,'''
+test = ["cargo", "test", "-q", "-p", "shell", "--lib", "--", "bubble", "theme", "omnibox"]
+
+[[mutant]]
+name = "the browser's theme gives text a muted color"
+file = "crates/shell/src/theme.rs"
+from = '''ui::ControlColor::Text => ColorToken::BubbleText,'''
+to = '''ui::ControlColor::Text => ColorToken::BubbleMutedText,'''
+test = ["cargo", "test", "-q", "-p", "shell", "--lib", "--", "bubble", "theme", "omnibox"]
+
+[[mutant]]
+name = "the browser's theme gives an icon the text's color"
+file = "crates/shell/src/theme.rs"
+from = '''ui::ControlColor::Icon => ColorToken::Icon,'''
+to = '''ui::ControlColor::Icon => ColorToken::BubbleText,'''
+test = ["cargo", "test", "-q", "-p", "shell", "--lib", "--", "bubble", "theme", "omnibox"]
+
+[[mutant]]
+name = "the browser's theme gives what is behind an icon the separator's color"
+file = "crates/shell/src/theme.rs"
+from = '''ui::ControlColor::IconHover => ColorToken::ButtonHover,'''
+to = '''ui::ControlColor::IconHover => ColorToken::BubbleSeparator,'''
+test = ["cargo", "test", "-q", "-p", "shell", "--lib", "--", "bubble", "theme", "omnibox"]

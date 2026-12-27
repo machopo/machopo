@@ -1,0 +1,12 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Front</title>
+<p id="heard">nothing yet</p>
+<script>
+  // What the page in the tab behind this one says.
+  new BroadcastChannel('dialogs').onmessage = event => {
+    document.querySelector('#heard').textContent = event.data;
+  };
+</script>
+</html>

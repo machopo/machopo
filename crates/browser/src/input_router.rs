@@ -526,6 +526,25 @@ impl InputRouter {
         self.route_event(host, event, now);
     }
 
+    /// A dialog took the page's place under the pointer: it captures no
+    /// more, and leaves the page. The page won't hear the release of a
+    /// button that is down (`ignore_input_event`).
+    pub(crate) fn dialog_shown(&mut self, host: &mut impl InputHost) {
+        self.mouse_capture = None;
+        self.pointer_left(host);
+    }
+
+    /// An input event no local root is to have, a dialog showing: taken as
+    /// one handled.
+    pub(crate) fn ignore_input_event(&mut self, host: &mut impl InputHost, event: &InputEvent) {
+        // A press that found its target only since the dialog showed
+        // captured the pointer: its release ends that.
+        if matches!(event, InputEvent::MouseUp { buttons: 0, .. }) {
+            self.mouse_capture = None;
+        }
+        host.post_input_ack(None, false);
+    }
+
     /// Notifies the router that the pointer left the tab's web view (into
     /// browser chrome, a popup, another tab, or outside the OS window).
     pub(crate) fn pointer_left(&mut self, host: &mut impl InputHost) {
@@ -1978,6 +1997,52 @@ mod tests {
             host.sent_input,
             vec![(ROOT_B, InputEvent::mouse_move(20.0, 25.0))]
         );
+    }
+
+    #[test]
+    fn a_dialog_ends_the_capture_and_leaves_the_page() {
+        let t0 = Instant::now();
+        let mut host = FakeHost::new();
+        host.add_root(ROOT_B, SINK_B);
+        let mut router = InputRouter::default();
+        // B's (0, 0) is A's (50, 40).
+        router.set_hit_test_regions(snapshot_a_b(HitTestFlags::MINE));
+        let down = |x, y| InputEvent::mouse_down(x, y, MouseButton::Left, Modifiers::NONE);
+        let up = InputEvent::mouse_up(300.0, 5.0, MouseButton::Left, Modifiers::NONE);
+
+        router.forward_input_event(&mut host, down(60.0, 60.0), t0);
+        router.dialog_shown(&mut host);
+        assert_eq!(
+            host.sent_input,
+            [(ROOT_B, down(10.0, 20.0)), (ROOT_B, InputEvent::MouseLeave)]
+        );
+        // At once: the button may be let go of where the tab never hears it.
+        assert!(router.mouse_capture.is_none());
+        router.ignore_input_event(&mut host, &InputEvent::mouse_move(300.0, 5.0));
+        router.ignore_input_event(&mut host, &up);
+        assert_eq!(host.sent_input.len(), 2, "no frame hears them");
+        assert_eq!(host.posted_acks, [(None, false), (None, false)]);
+        // The next goes to what is under it.
+        let over_a = InputEvent::mouse_move(300.0, 5.0);
+        router.forward_input_event(&mut host, over_a.clone(), t0);
+        assert_eq!(host.sent_input[2], (ROOT_A, over_a));
+
+        // A press that got its target only after: its release ends the
+        // capture, though ignored; one of a button while another is down
+        // doesn't.
+        router.forward_input_event(&mut host, down(60.0, 60.0), t0);
+        let one_still_down = InputEvent::MouseUp {
+            x: 300.0,
+            y: 5.0,
+            button: MouseButton::Right,
+            buttons: 1,
+            modifiers: Modifiers::NONE,
+            click_count: 1,
+        };
+        router.ignore_input_event(&mut host, &one_still_down);
+        assert!(router.mouse_capture.is_some());
+        router.ignore_input_event(&mut host, &up);
+        assert!(router.mouse_capture.is_none());
     }
 
     #[test]

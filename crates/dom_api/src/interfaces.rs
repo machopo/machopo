@@ -102,10 +102,10 @@ use crate::{
     markup, media_element, media_query_list, media_source, menu_list, message, mutation_observer,
     navigator, navigator_clipboard, node, notification, parent_node, performance, permissions,
     permissions_policy, popover, query, range, reflect, reporting, request, resize_observer,
-    response, screen, script, scroll, select, selection, shadow_root, slot, storage,
-    storage_access, storage_manager, svg, svg_geometry, table, text_control, text_encoding,
-    text_track, timer, token_list, traversal, ui_event, url, validity, wake_lock, webgl, websocket,
-    window, window_or_worker_global_scope, worker, xhr,
+    response, screen, script, scroll, select, selection, shadow_root, simple_dialogs, slot,
+    storage, storage_access, storage_manager, svg, svg_geometry, table, text_control,
+    text_encoding, text_track, timer, token_list, traversal, ui_event, url, validity, wake_lock,
+    webgl, websocket, window, window_or_worker_global_scope, worker, xhr,
 };
 
 crate::declare! {
@@ -1373,6 +1373,15 @@ crate::declare! {
         attribute toolbar: BarProp, get = screen::toolbar;
         #[calls_script]
         method stop() = frame_ops::window_stop;
+        // HTML's simple dialogs: the host asks the browser and waits.
+        #[calls_script]
+        method alert() = simple_dialogs::alert_empty;
+        #[calls_script]
+        method alert(message: DomString) = simple_dialogs::alert;
+        #[calls_script]
+        method confirm(message?: EmptyStringDefault) -> bool = simple_dialogs::confirm;
+        #[calls_script]
+        method prompt(message?: EmptyStringDefault, default?: EmptyStringDefault) -> Option<DomString> = simple_dialogs::prompt;
         // Opened by the host, waiting for the browser, the first time.
         #[calls_script]
         attribute localStorage: Option<Storage>, get = storage::local_storage;

@@ -18,15 +18,16 @@ use ui::taffy::{
     Size, Style,
 };
 use ui::{
-    Component, CreateCtx, Cursor, Element, EventCtx, Handled, LabelStyle, MeasureCtx, PaintCtx,
-    PointerButton, PointerEvent, ScrollView, TextContexts, TextLine, View,
+    CloseButton, CloseButtonProps, Component, CreateCtx, Cursor, Element, EventCtx, Handled,
+    LabelStyle, MeasureCtx, PaintCtx, PointerButton, PointerEvent, ScrollView, Separator,
+    TextContexts, TextLine, Title, TitleProps, View,
 };
 
+use crate::card::{SHADOW_MARGIN, card_rect, paint_card};
 use crate::chrome::{BrowserUi, UiMessage};
-use crate::popup_bubble::{OUTER_WIDTH, SHADOW_MARGIN};
+use crate::popup_bubble::OUTER_WIDTH;
 use crate::theme::{ColorToken, SizeToken};
 
-const CARD_RADIUS: f32 = 8.0;
 const CARD_PADDING: f32 = 12.0;
 const HEADER_HEIGHT: f32 = 24.0;
 const CLOSE_SIZE: f32 = 20.0;
@@ -229,7 +230,7 @@ pub fn describe_bubble(state: &StorageAccessBubbleState) -> Element<BrowserUi> {
             ..Style::default()
         })
         .child(
-            Element::new::<BubbleTitle>(BubbleTitleProps {
+            Element::new::<Title>(TitleProps {
                 text: title_text.to_owned(),
             })
             .style(Style {
@@ -243,16 +244,18 @@ pub fn describe_bubble(state: &StorageAccessBubbleState) -> Element<BrowserUi> {
             }),
         )
         .child(
-            Element::new::<BubbleCloseButton>(())
-                .name("storage-access-bubble-close")
-                .style(Style {
-                    flex_shrink: 0.0,
-                    size: Size {
-                        width: length(CLOSE_SIZE),
-                        height: length(CLOSE_SIZE),
-                    },
-                    ..Style::default()
-                }),
+            Element::new::<CloseButton<UiMessage>>(CloseButtonProps {
+                on_press: UiMessage::CloseStorageAccessBubble,
+            })
+            .name("storage-access-bubble-close")
+            .style(Style {
+                flex_shrink: 0.0,
+                size: Size {
+                    width: length(CLOSE_SIZE),
+                    height: length(CLOSE_SIZE),
+                },
+                ..Style::default()
+            }),
         );
 
     let mut content = Element::container()
@@ -365,7 +368,7 @@ pub fn describe_bubble(state: &StorageAccessBubbleState) -> Element<BrowserUi> {
     }
 
     if state.pending.is_some() && !state.entries.is_empty() {
-        content = content.child(Element::new::<BubbleSeparator>(()).style(Style {
+        content = content.child(Element::new::<Separator>(()).style(Style {
             flex_shrink: 0.0,
             size: Size {
                 width: auto(),
@@ -519,12 +522,6 @@ pub struct StorageAccessBubble {
     size: SizeF,
 }
 
-impl StorageAccessBubble {
-    fn card_rect(size: SizeF) -> RectF {
-        RectF::from_size(size).inset(SHADOW_MARGIN)
-    }
-}
-
 impl Component<BrowserUi> for StorageAccessBubble {
     type Props = ();
 
@@ -547,42 +544,11 @@ impl View<BrowserUi> for StorageAccessBubble {
     }
 
     fn hit_test(&self, point: PointF) -> bool {
-        Self::card_rect(self.size).contains(point)
+        card_rect(self.size).contains(point)
     }
 
     fn paint(&mut self, ctx: &mut PaintCtx<'_, BrowserUi>, list: &mut DisplayItemList) {
-        let card = Self::card_rect(ctx.size());
-        if card.is_empty() {
-            return;
-        }
-        let theme = ctx.theme();
-        let rrect = RRectF::uniform(card, CARD_RADIUS);
-        let shadow_flags = PaintFlags {
-            blur: 4.0,
-            ..PaintFlags::fill(theme.color(ColorToken::BubbleShadow))
-        };
-        list.push_op(PaintOp::DrawShadow {
-            shape: RRectF::uniform(card.offset(0.0, 2.0), CARD_RADIUS),
-            hole: None,
-            clip: rrect,
-            inside: false,
-            flags: shadow_flags,
-        });
-        list.push(
-            PaintOp::DrawRRect {
-                rrect,
-                flags: PaintFlags::fill(theme.color(ColorToken::BubbleBackground)),
-            },
-            Some(card),
-        );
-        let border = card.inset(0.5);
-        list.push(
-            PaintOp::DrawRRect {
-                rrect: RRectF::uniform(border, (CARD_RADIUS - 0.5).max(0.0)),
-                flags: PaintFlags::stroke(theme.color(ColorToken::BubbleBorder), 1.0),
-            },
-            Some(card),
-        );
+        paint_card(ctx, list);
     }
 
     fn on_pointer(&mut self, _: &mut EventCtx<'_, BrowserUi>, event: &PointerEvent) -> Handled {
@@ -592,134 +558,6 @@ impl View<BrowserUi> for StorageAccessBubble {
                 ..
             } => Handled::Yes,
             _ => Handled::No,
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct BubbleTitleProps {
-    text: String,
-}
-
-struct BubbleTitle {
-    text: String,
-}
-
-impl Component<BrowserUi> for BubbleTitle {
-    type Props = BubbleTitleProps;
-
-    fn create(props: &BubbleTitleProps, _: &mut CreateCtx<'_, BrowserUi>) -> Self {
-        Self {
-            text: props.text.clone(),
-        }
-    }
-
-    fn set_props(&mut self, props: &BubbleTitleProps, ctx: &mut EventCtx<'_, BrowserUi>) {
-        if self.text != props.text {
-            self.text = props.text.clone();
-            ctx.request_paint();
-        }
-    }
-}
-
-impl View<BrowserUi> for BubbleTitle {
-    fn hit_test(&self, _: PointF) -> bool {
-        false
-    }
-
-    fn paint(&mut self, ctx: &mut PaintCtx<'_, BrowserUi>, list: &mut DisplayItemList) {
-        let area = RectF::from_size(ctx.size());
-        let (text, theme) = ctx.text_and_theme();
-        let layout = bold_label(text, &self.text, 13.5);
-        let top = area.y + ((area.height - layout.height()) / 2.0).round();
-        list.push_op(PaintOp::Save);
-        list.push_op(PaintOp::ClipRect {
-            rect: area,
-            anti_alias: false,
-        });
-        ui::text::paint_glyphs(
-            list,
-            &layout,
-            PointF::new(area.x, top),
-            theme.color(ColorToken::BubbleText),
-        );
-        list.push_op(PaintOp::Restore);
-    }
-}
-
-/// Small `×` close button in the top-right corner of the bubble header.
-pub struct BubbleCloseButton {
-    hovered: bool,
-    pressed: bool,
-}
-
-impl Component<BrowserUi> for BubbleCloseButton {
-    type Props = ();
-
-    fn create(_: &(), _: &mut CreateCtx<'_, BrowserUi>) -> Self {
-        Self {
-            hovered: false,
-            pressed: false,
-        }
-    }
-
-    fn set_props(&mut self, _: &(), _: &mut EventCtx<'_, BrowserUi>) {}
-}
-
-impl View<BrowserUi> for BubbleCloseButton {
-    fn paint(&mut self, ctx: &mut PaintCtx<'_, BrowserUi>, list: &mut DisplayItemList) {
-        let rect = RectF::from_size(ctx.size());
-        let theme = ctx.theme();
-        if self.hovered {
-            list.push(
-                PaintOp::DrawRRect {
-                    rrect: RRectF::uniform(rect, rect.width / 2.0),
-                    flags: PaintFlags::fill(theme.color(ColorToken::ButtonHover)),
-                },
-                Some(rect),
-            );
-        }
-        let cx = rect.width / 2.0;
-        let cy = rect.height / 2.0;
-        let d = 4.0;
-        let color = theme.color(ColorToken::Icon);
-        for (from, to) in [((-d, -d), (d, d)), ((-d, d), (d, -d))] {
-            list.push_op(PaintOp::DrawLine {
-                p0: PointF::new(cx + from.0, cy + from.1),
-                p1: PointF::new(cx + to.0, cy + to.1),
-                flags: PaintFlags::stroke(color, 1.5),
-            });
-        }
-    }
-
-    fn on_pointer(&mut self, ctx: &mut EventCtx<'_, BrowserUi>, event: &PointerEvent) -> Handled {
-        match *event {
-            PointerEvent::Down {
-                button: PointerButton::Primary,
-                ..
-            } => {
-                self.pressed = true;
-                Handled::Yes
-            }
-            PointerEvent::Up {
-                button: PointerButton::Primary,
-                position,
-                ..
-            } if self.pressed => {
-                self.pressed = false;
-                if RectF::from_size(ctx.size()).contains(position) {
-                    ctx.submit(UiMessage::CloseStorageAccessBubble);
-                }
-                Handled::Yes
-            }
-            _ => Handled::No,
-        }
-    }
-
-    fn on_hover(&mut self, ctx: &mut EventCtx<'_, BrowserUi>, hovered: bool) {
-        if self.hovered != hovered {
-            self.hovered = hovered;
-            ctx.request_paint();
         }
     }
 }
@@ -1104,35 +942,6 @@ impl View<BrowserUi> for EntryRemoveButton {
     }
 }
 
-struct BubbleSeparator;
-
-impl Component<BrowserUi> for BubbleSeparator {
-    type Props = ();
-
-    fn create(_: &(), _: &mut CreateCtx<'_, BrowserUi>) -> Self {
-        Self
-    }
-
-    fn set_props(&mut self, _: &(), _: &mut EventCtx<'_, BrowserUi>) {}
-}
-
-impl View<BrowserUi> for BubbleSeparator {
-    fn hit_test(&self, _: PointF) -> bool {
-        false
-    }
-
-    fn paint(&mut self, ctx: &mut PaintCtx<'_, BrowserUi>, list: &mut DisplayItemList) {
-        let rect = RectF::from_size(ctx.size());
-        list.push(
-            PaintOp::DrawRect {
-                rect,
-                flags: PaintFlags::fill(ctx.theme().color(ColorToken::BubbleSeparator)),
-            },
-            Some(rect),
-        );
-    }
-}
-
 fn bold_label(text: &mut TextContexts, label: &str, font_size: f32) -> TextLine {
     text.label_styled(label, LabelStyle::new(font_size).bold(true))
 }
@@ -1366,7 +1175,7 @@ mod tests {
         let remove_1 = row1_children[2];
         let close_btn = chrome
             .tree
-            .find::<BubbleCloseButton>("storage-access-bubble-close")
+            .find::<CloseButton<UiMessage>>("storage-access-bubble-close")
             .unwrap();
 
         let allow_pos = center(chrome.tree.absolute_bounds(allow_btn).unwrap());

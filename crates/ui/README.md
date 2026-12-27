@@ -11,10 +11,18 @@ machopo 自己的 UI 框架：瀏覽器的分頁列、工具列、網址列是�
 - **捲動**：`View::scroll_offset` 回傳 `Some` 的 view（`ScrollView`）的子 view 畫在另一個 layer：layer 有內容的大小、畫在哪裡（樹的座標，已經扣掉位移）和裁切的範圍（那個 view 的範圍，再和外層的裁切取交集），變了的範圍算在那個 layer 自己的座標裡。捲動只改位移：沒有 view 重畫，只給一個新的 `Frame`，每個 layer 變了的範圍是空的。hit test、`absolute_bounds` 和事件的座標都扣掉位移。版面排完之後，大小或內容的大小變了的 view 收到 `on_layout`，`ScrollView` 在那裡把位移夾回範圍裡。
 - **自己的 layer**：`View::paints_to_layer` 回傳 `true` 的 view 和它的子 view 畫在另一個 layer（它自己的大小和位置），使用的一方可以把它放在別的東西上面（瀏覽器把浮出的側邊欄放在網頁上面）；`ViewTree::is_within` 判斷一個 layer 的 view 在不在它裡面。
 - **事件**：指標給收住它的 view，或 hit test 找到的最深的 view，不處理（`Handled::No`）就往父 view 找；處理了按下的 view 收住指標，直到那個按鈕放開。滾輪（`PointerEvent::Wheel`，CSS px，正的往右、往下）一律給指標底下的 view，不管誰收住指標，往上找到能捲的 `ScrollView`（捲到底的不收，交給外層），捲完再算一次 hover。hover 的進出比較前後兩次指標下面的路徑（離開的從深到淺，進來的從淺到深）。按鍵和輸入法給有焦點的 view，同樣往上找。
+- **焦點**：一次一個 view 有。`View::is_focusable` 回傳 `true` 的是 `Tab` 會停的；`View::cycles_focus` 回傳 `true` 的 view（對話框的卡片）把 `Tab` 留在自己裡面：沒有 view 要的 `Tab`、`Shift+Tab`，由樹把焦點移到最近的這種 view 裡的下一個、上一個，照畫的順序，過了頭尾就繞回去，隱藏的跳過。外面沒有這種 view 時 `Tab` 不處理，交給使用的一方（瀏覽器的網址列就是這樣把焦點交給網頁）。使用的一方也可以自己移：`ViewTree::advance_focus`、`set_focus`。
 - **宣告式的一層**：app 從它的狀態描述 UI，是一棵 `Element` 的樹（每個節點是一種 view 的 Props、它的 `Style`，可以帶 key 和名字），交給 `ViewTree::describe`。比對前一次的描述：同一種 view、同一個 key（沒有 key 的照兄弟之間的位置）的留著，Props 不相等才呼叫它的 `set_props`，換了位置的搬過去；其他的建新的，或拿掉。名字在描述裡唯一，`find::<T>(名字)` 拿到帶型別的 id，給命令式的操作（讓網址列取得焦點）和測試用；`find_all::<T>()` 照畫的順序拿到某一種 view 的全部（瀏覽器用它收集網頁的位置）。用描述管理的子 view 不要再用 `append_child` 手動加。
 - **訊息**：view 處理事件時 `ctx.submit(message)`，使用的一方在分派完之後 `take_messages()`，照順序處理。元件內部的狀態（編輯中的文字、hover 的樣子）留在 view 自己。
 - **主題**：app 用 `tokens!` 宣告 token 的 enum，`TokenTable` 是每份主題的值（用 `match` 建，少一個 token 編不過）。
-- **文字**：樹擁有一份 `TextContexts`（`text` 的字型和 shaping 快取），view 在量測、畫、處理事件時借；樹外面要畫字的也可以借（`ViewTree::text`）。建一份 `FontContext` 就重新掃一次系統字型，所以不要每個 view 各建一份。單行純文字編輯狀態在 `text_editor::SingleLineEditor`（游標、選取、視覺 Bidi 方向鍵與 IME preedit）。
+- **通用元件**（`controls.rs`）：
+  - `Paragraph`：寬度多少就換成幾行的文字，`\n` 也換行。在字和字之間斷，一個字就比一行長時在字裡面斷。每一段照開頭的字決定從左邊還是右邊開始。
+  - `Title`（一行粗體字）、`Separator`（分隔線）、`CloseButton`（`×`，點了送 Props 裡的訊息）。
+  - `Button`：一行字，一般的有邊框，`prominent` 的填滿強調色。點它、或有焦點時按空白鍵，就送 Props 裡的訊息；`Enter` 在 macOS 上留給外面（對話框的預設動作），其他平台上也算按它（`mac`）。按住不放只算一次。點它不會拿走焦點。
+  - `Checkbox`：方框和一行字，點哪裡都算，有焦點時按空白鍵也是。勾了沒有是它自己的狀態，要用的時候問 `is_checked`。
+  - `TextField`：一行文字的輸入框。內容是它自己的狀態，要用的時候問 `text`。拿到焦點時全選，用滑鼠點進來的則把游標放在點的地方；`Enter`、`Esc`、上下鍵、`Tab` 留給外面。
+- **元件的顏色**：元件不認得 app 的 token，畫的時候用 `ControlTheme` 問主題每一種顏色（`ControlColor`），所以用到它們的 app 的主題要實作它。顏色不放在 Props：換主題只重畫，不重新描述。和瀏覽器無關的元件放這裡，瀏覽器自己的放 `shell`。
+- **文字**：樹擁有一份 `TextContexts`（`text` 的字型和 shaping 快取），view 在量測、畫、處理事件時借；樹外面要畫字的也可以借（`ViewTree::text`）。建一份 `FontContext` 就重新掃一次系統字型，所以不要每個 view 各建一份。`TextContexts::lines` 把文字斷成行：每一行都從頭試，給人讀的長度夠用，不要拿來排整頁的文字。單行純文字編輯狀態在 `text_editor::SingleLineEditor`（游標、選取、視覺 Bidi 方向鍵與 IME preedit）。把鍵盤、滑鼠、剪貼簿和輸入法接到它上面、捲動和畫出來的是 `TextInput`：`TextField` 用它，外觀不一樣的輸入框（網址列）也用它，自己只決定外框和 `Enter`、`Esc` 這些鍵。
 
 ## 用法
 
@@ -62,8 +70,8 @@ if let Some(frame) = tree.paint() { /* frame.layers[0].display_list、invalidati
 
 - 排版：block 的容器、自己寫排法的容器（排版時 view 要能叫子 view 排）。
 - 動畫；畫在 `ScrollView` 或 `paints_to_layer` 的 view 之後、和它重疊的 view（後面的兄弟）在樹的 layer 裡，被它的 layer 蓋住。捲軸、平滑捲動、捲動的動畫。
-- 焦點的走訪（Tab 鍵）、無障礙、動畫、拖放。
+- 無障礙、拖放。文字框的游標不會閃爍，沒有雙擊選詞、三擊全選、右鍵選單和復原。
 
 ## 測試
 
-`cargo test -p ui`：描述（第一次建立、Props 相等不碰、新的 Props、有 key 的搬動、沒有 key 的照位置、換型別、拿掉、名字）、id 和世代、flex 的排版和要求重排、hit test、事件往上找、收住指標（連同那個 view 被拿掉時）、hover 的順序、焦點和按鍵、游標、只重畫變了的 view 和各種變了的範圍、debug build 的錄製檢查、token 表；捲動（滾輪捲到底交給外層、子 view 自己的 layer 和裁切、捲動不重畫、layer 裡的變了的範圍、hit test 和位置跟著位移、捲完的 hover、收住指標時的滾輪、內容變小時夾住、捲到看得到、巢狀的裁切和位移）。瀏覽器的 view 的測試在 `shell` 的 `chrome.rs`、`omnibox.rs`、`tab_strip.rs` 和整合測試的 `browser_view`。
+`cargo test -p ui`：描述（第一次建立、Props 相等不碰、新的 Props、有 key 的搬動、沒有 key 的照位置、換型別、拿掉、名字）、id 和世代、flex 的排版和要求重排、hit test、事件往上找、收住指標（連同那個 view 被拿掉時）、hover 的順序、焦點和按鍵、`Tab` 走訪（順序、繞回去、隱藏的、巢狀的、沒有地方停、帶修飾鍵的）、游標、只重畫變了的 view 和各種變了的範圍、debug build 的錄製檢查、token 表；文字斷行；通用元件（每種顏色、換主題、點擊、滑過和有焦點的樣子、按鍵照平台、文字框的編輯、剪貼簿、輸入法和捲動、多行文字）；捲動（滾輪捲到底交給外層、子 view 自己的 layer 和裁切、捲動不重畫、layer 裡的變了的範圍、hit test 和位置跟著位移、捲完的 hover、收住指標時的滾輪、內容變小時夾住、捲到看得到、巢狀的裁切和位移）。瀏覽器的 view 的測試在 `shell` 的 `chrome.rs`、`omnibox.rs`、`tab_strip.rs` 和整合測試的 `browser_view`。

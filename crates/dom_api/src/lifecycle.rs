@@ -339,9 +339,9 @@ pub fn unload_document<H: ScriptHost>(
     // HTML's unload counter: no child frame made, no navigation, as they
     // fire.
     host.mutate(|cx| cx.change_unload_counter(document.get(cx.gc), true));
-    fire_event(host, &window, event::PAGEHIDE, false, false);
+    fire_dismissal_event(host, document, &window, event::PAGEHIDE);
     let start = Instant::now();
-    fire_event(host, &window, event::UNLOAD, false, false);
+    fire_dismissal_event(host, document, &window, event::UNLOAD);
     let end = Instant::now();
     host.mutate(|cx| cx.change_unload_counter(document.get(cx.gc), false));
     // It shuts down: the images it used go, but those others use.
@@ -362,6 +362,19 @@ pub fn unload_document<H: ScriptHost>(
         }
     }
     Some((start, end))
+}
+
+/// Fires `event`, one that tells `document` it goes, at its `window`; no
+/// frame of its page opens a dialog meanwhile (`simple_dialogs`).
+fn fire_dismissal_event<H: ScriptHost>(
+    host: &mut H,
+    document: &NodeRoot,
+    window: &TargetRoot,
+    event: dom::NameId,
+) {
+    host.mutate(|cx| cx.set_dismissal_event(document.get(cx.gc), Some(event)));
+    fire_event(host, window, event, false, false);
+    host.mutate(|cx| cx.set_dismissal_event(document.get(cx.gc), None));
 }
 
 /// The window's `load`, its target the document (HTML's "fire an event

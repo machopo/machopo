@@ -6,8 +6,8 @@ use protocol::automation::{
     AttachToTarget, Bounds, Command, CreateTarget, ElementParams, Error, Event, EventKind,
     ExecuteScript, GetTargetInfo, INVALID_PARAMS, INVALID_REQUEST, METHOD_NOT_FOUND, Message,
     Method, Navigate, NavigateToHistoryEntry, Reload, Response, SetBlockPopups, SetDiscoverTargets,
-    SetLifecycleEventsEnabled, SetWindowBounds, SwitchToFrame, TargetInfo, TargetParams,
-    WindowState,
+    SetJavaScriptDialogs, SetLifecycleEventsEnabled, SetWindowBounds, SwitchToFrame, TargetInfo,
+    TargetParams, WindowState,
 };
 use serde_json::{Value, json};
 
@@ -83,6 +83,8 @@ fn every_method() -> Vec<Method> {
         Method::MachopoSwitchToFrame(SwitchToFrame::default()),
         Method::MachopoSetBlockPopups(SetBlockPopups { enabled: true }),
         Method::MachopoSetBlockPopups(SetBlockPopups { enabled: false }),
+        Method::MachopoSetJavaScriptDialogs(SetJavaScriptDialogs { enabled: true }),
+        Method::MachopoSetJavaScriptDialogs(SetJavaScriptDialogs { enabled: false }),
         Method::MachopoGetRendererBudgets,
     ]
 }
@@ -408,14 +410,15 @@ fn wrong_commands_get_cdps_errors() {
         code(r#"{"id": 1, "method": "Page.enable", "params": {"x": 1}}"#),
         (Some(1), INVALID_PARAMS)
     );
-    for params in [
-        r#"{}"#,
-        r#"{"enabled": "on"}"#,
-        r#"{"enabled": true, "extra": 1}"#,
-    ] {
-        let text =
-            format!(r#"{{"id": 1, "method": "Machopo.setBlockPopups", "params": {params}}}"#);
-        assert_eq!(code(&text), (Some(1), INVALID_PARAMS), "{params}");
+    for method in ["Machopo.setBlockPopups", "Machopo.setJavaScriptDialogs"] {
+        for params in [
+            r#"{}"#,
+            r#"{"enabled": "on"}"#,
+            r#"{"enabled": true, "extra": 1}"#,
+        ] {
+            let text = format!(r#"{{"id": 1, "method": "{method}", "params": {params}}}"#);
+            assert_eq!(code(&text), (Some(1), INVALID_PARAMS), "{method} {params}");
+        }
     }
 }
 

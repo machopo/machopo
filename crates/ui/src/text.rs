@@ -1,6 +1,6 @@
 //! Text in views, laid out with `text` apart from Blink's (Chromium's
 //! `gfx::RenderText`, which Views uses): the fonts, a label on one line,
-//! and glyph runs as paint ops. A tree has one [`TextContexts`], which its
+//! text broken into lines, and glyph runs as paint ops. A tree has one [`TextContexts`], which its
 //! views borrow to measure and paint; whatever else draws next to the tree
 //! can borrow it too ([`crate::ViewTree::text`]).
 
@@ -9,8 +9,9 @@ use std::sync::Arc;
 use compositor_paint::{DisplayItemList, PaintFlags, PaintOp};
 use gfx::{Color, PointF, RectF};
 use text::{
-    Attributes, BaseDirection, FamilyId, FontContext, FontFamily, FontWeight, GenericFamily,
-    ScaledMetrics, ShapeContext, ShapeStyle, ShapedLine, selected_font_metrics, shape_line,
+    AnalysisOptions, Analyzer, Attributes, BaseDirection, FamilyId, FontContext, FontFamily,
+    FontWeight, GenericFamily, ScaledMetrics, ShapeContext, ShapeStyle, ShapedLine, TextAnalysis,
+    selected_font_metrics, shape_line,
 };
 
 /// Style options for a single-line UI label.
@@ -92,6 +93,12 @@ impl TextLine {
     pub fn baseline(&self) -> f32 {
         self.ascent + (self.leading * 0.5).floor()
     }
+
+    /// Whether it is read from its right end.
+    #[inline]
+    pub fn is_rtl(&self) -> bool {
+        self.shaped.is_rtl_paragraph()
+    }
 }
 
 /// What text is laid out with: the fonts, the shaping cache, and the resolved
@@ -101,6 +108,8 @@ impl TextLine {
 pub struct TextContexts {
     pub(crate) fonts: FontContext,
     pub(crate) shaper: ShapeContext,
+    /// Where lines may break.
+    analyzer: Analyzer,
     ui_families: Vec<FamilyId>,
 }
 
@@ -121,6 +130,7 @@ impl TextContexts {
         Self {
             fonts,
             shaper: ShapeContext::new(),
+            analyzer: Analyzer::new(),
             ui_families,
         }
     }
@@ -160,6 +170,72 @@ impl TextContexts {
             ScaledMetrics::default()
         };
         TextLine::from_shaped(shaped, fallback)
+    }
+
+    /// `text` over as many lines as it takes, none wider than `width` CSS px
+    /// but for a single letter that is. A `\n` ends a line. Each such stretch
+    /// goes the way its first letters say, whatever `style` does.
+    ///
+    /// Tries each place a line may break on the line before it, so it is for
+    /// what a person reads, not for a page's worth of text.
+    pub fn lines(&mut self, text: &str, style: LabelStyle, width: f32) -> Vec<TextLine> {
+        let mut lines = Vec::new();
+        for stretch in text.split('\n') {
+            let options = AnalysisOptions {
+                base_direction: BaseDirection::Auto,
+                ..AnalysisOptions::default()
+            };
+            let analysis = self.analyzer.analyze(stretch, options);
+            let style = style.rtl(analysis.paragraph_level % 2 == 1);
+            let whole = self.label_styled(stretch, style);
+            if whole.width() <= width {
+                lines.push(whole);
+                continue;
+            }
+            let mut start = 0;
+            while start < stretch.len() {
+                let (end, line) = self.first_line(stretch, &analysis, start, style, width);
+                lines.push(line);
+                start = end;
+            }
+        }
+        lines
+    }
+
+    /// The line that starts at byte `start` of `text`, and where it ends:
+    /// before the last word that fits `width`, or in the first if that
+    /// alone doesn't.
+    fn first_line(
+        &mut self,
+        text: &str,
+        analysis: &TextAnalysis,
+        start: usize,
+        style: LabelStyle,
+        width: f32,
+    ) -> (usize, TextLine) {
+        let ends = |ends_at: fn(&TextAnalysis, usize) -> bool| {
+            text[start..]
+                .char_indices()
+                .skip(1)
+                .map(move |(at, _)| start.saturating_add(at))
+                .filter(move |&at| ends_at(analysis, at))
+                .chain([text.len()])
+        };
+        let mut fits = |end: usize| {
+            // The spaces a line ends in take no room.
+            let line = self.label_styled(text[start..end].trim_end_matches(' '), style);
+            (line.width() <= width).then_some((end, line))
+        };
+        let words = ends(|analysis, at| analysis.flags(at).is_line_break_opportunity());
+        if let Some(line) = words.map_while(&mut fits).last() {
+            return line;
+        }
+        let mut letters = ends(TextAnalysis::starts_grapheme);
+        let first = letters.next().unwrap_or(text.len());
+        letters
+            .map_while(&mut fits)
+            .last()
+            .unwrap_or_else(|| (first, self.label_styled(&text[start..first], style)))
     }
 
     /// Computes fallback metrics for an empty line from the primary UI font.
@@ -257,5 +333,75 @@ mod tests {
         assert!(is_bold);
         assert!((bold_pos.x - (reg_pos.x + 25.0)).abs() < 1e-3);
         assert!((bold_pos.y - (reg_pos.y + 10.0)).abs() < 1e-3);
+    }
+
+    /// What each of the lines `text` is broken into has in it.
+    fn broken(ctx: &mut TextContexts, text: &str, width: f32) -> Vec<String> {
+        ctx.lines(text, LabelStyle::new(14.0), width)
+            .iter()
+            .map(|line| line.shaped.text().to_owned())
+            .collect()
+    }
+
+    #[test]
+    fn text_is_broken_between_words_as_late_as_fits() {
+        let mut ctx = TextContexts::new(true);
+        let text = "one two three four";
+        let mut width = |text: &str| ctx.label(text, 14.0).width();
+        let (two, three, all) = (width("one two"), width("one two three"), width(text));
+        assert_eq!(broken(&mut ctx, text, all), [text]);
+        assert_eq!(broken(&mut ctx, text, all - 0.5), ["one two three", "four"]);
+        assert_eq!(broken(&mut ctx, text, three), ["one two three", "four"]);
+        assert_eq!(
+            broken(&mut ctx, text, three - 0.5),
+            ["one two", "three four"]
+        );
+        // The space it is broken at takes no room.
+        assert_eq!(broken(&mut ctx, text, two)[0], "one two");
+        // Those it starts with do, and stay.
+        assert_eq!(broken(&mut ctx, "  one", all), ["  one"]);
+    }
+
+    #[test]
+    fn a_newline_ends_a_line_and_two_leave_an_empty_one() {
+        let mut ctx = TextContexts::new(true);
+        assert_eq!(broken(&mut ctx, "a\n\nb\n", 100.0), ["a", "", "b", ""]);
+        assert_eq!(broken(&mut ctx, "", 100.0), [""]);
+        let empty = &ctx.lines("", LabelStyle::new(14.0), 100.0)[0];
+        assert!(empty.height() > 0.0);
+    }
+
+    #[test]
+    fn a_word_too_long_is_broken_between_letters_seen_whole() {
+        let mut ctx = TextContexts::new(true);
+        let three = ctx.label("www", 14.0).width();
+        assert_eq!(broken(&mut ctx, "wwwwwww", three), ["www", "www", "w"]);
+        // After the words before it, not with them.
+        assert_eq!(broken(&mut ctx, "a wwwww", three), ["a", "www", "ww"]);
+        // Not between a letter and its accent; and nothing narrower than a
+        // letter.
+        let accented = "e\u{301}e\u{301}";
+        assert_eq!(broken(&mut ctx, accented, 1.0), ["e\u{301}", "e\u{301}"]);
+        assert_eq!(broken(&mut ctx, "ww", 0.0), ["w", "w"]);
+    }
+
+    #[test]
+    fn letters_that_are_words_are_broken_between_each_other() {
+        let mut ctx = TextContexts::new(true);
+        let two = ctx.label("刪除", 14.0).width();
+        assert_eq!(broken(&mut ctx, "刪除檔案？", two), ["刪除", "檔", "案？"]);
+    }
+
+    #[test]
+    fn each_stretch_goes_the_way_its_first_letters_do() {
+        let mut ctx = TextContexts::new(true);
+        let lines = ctx.lines("שלום a\nabc ש", LabelStyle::new(14.0).rtl(true), 200.0);
+        let rtl: Vec<bool> = lines.iter().map(TextLine::is_rtl).collect();
+        assert_eq!(rtl, [true, false]);
+        // All of its lines do, whatever they start with.
+        let word = ctx.label("abcde", 14.0).width();
+        let lines = ctx.lines("שלום abcde", LabelStyle::new(14.0), word);
+        let rtl: Vec<bool> = lines.iter().map(TextLine::is_rtl).collect();
+        assert_eq!(rtl, [true, true]);
     }
 }

@@ -32,7 +32,9 @@ use gfx::{Color, PointF, Rect, RectF, Size, SizeF};
 use protocol::control_channel::SendError;
 use protocol::input::{InputEvent, Modifiers, MouseButton, ScrollDelta};
 use protocol::message_name::Named;
-use protocol::renderer::{CursorType, PopupMenuResult, RendererHostMsg, WindowOpenDisposition};
+use protocol::renderer::{
+    CursorType, JavaScriptDialogReply, PopupMenuResult, RendererHostMsg, WindowOpenDisposition,
+};
 use protocol::viz::{
     AggregatedHitTestRegion, ChildProcessId, CompositorFrameSinkClientMsg,
     CompositorFrameSinkSender, DEFAULT_ACTIVATION_DEADLINE_IN_FRAMES, FrameSinkClient, FrameSinkId,
@@ -44,6 +46,7 @@ use winit::keyboard::{Key, ModifiersState, NamedKey, PhysicalKey};
 use crate::browser_view_layout::tab_strip_height;
 use crate::chrome::{Chrome, CustomLayout, UiLayout, UiMessage, UiState};
 use crate::fullscreen_bubble;
+use crate::javascript_dialog::JavaScriptDialogState;
 use crate::keyboard::{self, KeyInput};
 use crate::omnibox::Clipboard;
 use crate::omnibox::Omnibox;
@@ -408,6 +411,9 @@ pub struct BrowserView {
     /// Window-wide Storage Access prompt override set by automation
     /// (`Machopo.setStorageAccessPrompts`), applied to existing and newly opened tabs.
     storage_access_prompts_override: Option<bool>,
+    /// Whether the tabs show the dialogs their pages open, where that isn't
+    /// what the tab was made with (`Machopo.setJavaScriptDialogs`).
+    javascript_dialogs_override: Option<bool>,
     /// One-shot hint from `AutomationSession` when direct page key injection
     /// (`Input.dispatchKeyEvent` or WebDriver `ElementSendKeys`) bypassed
     /// `BrowserView::key`: wrap the next `TakeFocus` back into this tab
@@ -560,6 +566,7 @@ impl BrowserView {
             block_popups_override: None,
             storage_access_bubble: None,
             storage_access_prompts_override: None,
+            javascript_dialogs_override: None,
             wrap_next_take_focus: None,
             browser_fullscreen: false,
             saved_normal_bounds: None,
@@ -886,6 +893,34 @@ impl BrowserView {
                 contents.set_storage_access_prompt_enabled(enabled);
             }
         }
+    }
+
+    /// Whether the tabs of this window, those open and those opened later,
+    /// show the dialogs their pages open (`None`: as each was made).
+    pub fn set_javascript_dialogs_override(&mut self, enabled: Option<bool>) {
+        self.javascript_dialogs_override = enabled;
+        if let Some(enabled) = enabled {
+            for contents in self.tabs.iter_mut() {
+                contents.set_javascript_dialogs_enabled(enabled);
+            }
+        }
+    }
+
+    /// The active tab's dialog, as it is shown.
+    pub fn javascript_dialog(&self) -> Option<&JavaScriptDialogState> {
+        self.chrome.state().javascript_dialog.as_ref()
+    }
+
+    /// Its card, CSS px of the window.
+    pub fn javascript_dialog_rect(&self) -> Option<RectF> {
+        self.chrome.javascript_dialog_card_rect()
+    }
+
+    /// Its button `name`d so ([`crate::javascript_dialog::OK`], or
+    /// [`CANCEL`](crate::javascript_dialog::CANCEL)), CSS px of the window.
+    pub fn javascript_dialog_button_rect(&self, name: &str) -> Option<RectF> {
+        let button = self.chrome.dialog_button(name)?;
+        self.chrome.tree.absolute_bounds(button)
     }
 
     /// Revokes active Storage Access across every tab in this window matching
@@ -1256,6 +1291,18 @@ impl BrowserView {
         tab
     }
 
+    /// Every tab of this window is so, however it was opened.
+    fn set_up(&self, contents: &mut WebContents) {
+        contents.set_opens_windows(true);
+        contents.set_block_popups_override(self.block_popups_override);
+        if let Some(enabled) = self.storage_access_prompts_override {
+            contents.set_storage_access_prompt_enabled(enabled);
+        }
+        if let Some(enabled) = self.javascript_dialogs_override {
+            contents.set_javascript_dialogs_enabled(enabled);
+        }
+    }
+
     /// `chrome::NewTab`: `about:blank` after the other tabs, shown, the
     /// address field focused (Chrome opens its new tab page).
     fn new_tab(&mut self) {
@@ -1270,11 +1317,7 @@ impl BrowserView {
                 return;
             }
         };
-        contents.set_opens_windows(true);
-        contents.set_block_popups_override(self.block_popups_override);
-        if let Some(enabled) = self.storage_access_prompts_override {
-            contents.set_storage_access_prompt_enabled(enabled);
-        }
+        self.set_up(&mut contents);
         contents.set_mac(self.mac);
         contents.set_hit_test_regions(Arc::clone(&self.hit_test_regions));
         contents.navigate(&mut self.hosts, "about:blank");
@@ -1339,11 +1382,7 @@ impl BrowserView {
                 return;
             }
         };
-        contents.set_opens_windows(true);
-        contents.set_block_popups_override(self.block_popups_override);
-        if let Some(enabled) = self.storage_access_prompts_override {
-            contents.set_storage_access_prompt_enabled(enabled);
-        }
+        self.set_up(&mut contents);
         // A tab opened behind is hidden before it shows anything
         // (Chromium's `WebContents::CreateParams::initially_hidden`): its
         // first document starts hidden.
@@ -1383,11 +1422,7 @@ impl BrowserView {
                     return;
                 }
             };
-            contents.set_opens_windows(true);
-            contents.set_block_popups_override(self.block_popups_override);
-            if let Some(enabled) = self.storage_access_prompts_override {
-                contents.set_storage_access_prompt_enabled(enabled);
-            }
+            self.set_up(&mut contents);
             contents.navigate_opened(&mut self.hosts, &params.open_url_params());
             let answered = self
                 .contents(opener)
@@ -1414,11 +1449,7 @@ impl BrowserView {
                 return;
             }
         };
-        contents.set_opens_windows(true);
-        contents.set_block_popups_override(self.block_popups_override);
-        if let Some(enabled) = self.storage_access_prompts_override {
-            contents.set_storage_access_prompt_enabled(enabled);
-        }
+        self.set_up(&mut contents);
         // Reply before `add_opened`: activating the new tab sends `Resize`,
         // `WasShown`, and `SetFocus` to its local root, which must arrive
         // after `NewWindowCreated` unblocks the renderer and creates the root.
@@ -1574,11 +1605,7 @@ impl BrowserView {
                 return None;
             }
         };
-        contents.set_opens_windows(true);
-        contents.set_block_popups_override(self.block_popups_override);
-        if let Some(enabled) = self.storage_access_prompts_override {
-            contents.set_storage_access_prompt_enabled(enabled);
-        }
+        self.set_up(&mut contents);
         contents.set_mac(self.mac);
         contents.set_hit_test_regions(Arc::clone(&self.hit_test_regions));
         // Hidden before it shows anything, as `open_from`'s.
@@ -1774,6 +1801,9 @@ impl BrowserView {
         if let Some(enabled) = self.storage_access_prompts_override {
             web_contents.set_storage_access_prompt_enabled(enabled);
         }
+        // The active tab's alone are shown: its script would wait for an
+        // answer nobody is asked for.
+        web_contents.set_javascript_dialogs_enabled(false);
         web_contents.set_mac(self.mac);
         web_contents.set_hit_test_regions(Arc::clone(&self.hit_test_regions));
         self.others.push(web_contents);
@@ -2114,6 +2144,13 @@ impl BrowserView {
         {
             return Some((Target::Chrome, self.in_target(Target::Chrome, point)?));
         }
+        // The page's dialog is over the page, under both.
+        if self
+            .javascript_dialog_rect()
+            .is_some_and(|dialog| dialog.contains(point))
+        {
+            return Some((Target::Chrome, self.in_target(Target::Chrome, point)?));
+        }
         let at = PointF::new(point.x * self.scale, point.y * self.scale);
         let target = self
             .web_views
@@ -2202,10 +2239,10 @@ impl BrowserView {
     /// Which page has the system's focus (Chromium's
     /// `RenderWidgetHostImpl::SetFocus`, which `WebContentsImpl` calls as
     /// views take and lose the focus): the web view that has the keys, if
-    /// the window is active and the address field doesn't have them.
+    /// the window is active and neither the address field nor a dialog has
+    /// them.
     fn sync_focus(&mut self) {
-        let focused =
-            (self.window_focused && !self.chrome.omnibox_focused()).then_some(self.focused);
+        let focused = (self.window_focused && !self.chrome.has_focus()).then_some(self.focused);
         for contents in self.tabs.iter_mut().chain(self.others.iter_mut()) {
             contents.set_focus(Some(contents.tab()) == focused);
         }
@@ -2556,6 +2593,16 @@ impl BrowserView {
                         self.navigate(&url);
                     }
                 }
+                UiMessage::AcceptJavaScriptDialog(id) => {
+                    let typed = self.chrome.javascript_dialog_text().unwrap_or_default();
+                    let user_input = protocol::bounded_dialog_text(typed);
+                    let reply = JavaScriptDialogReply::Accepted { user_input };
+                    self.tabs.active_mut().respond_javascript_dialog(id, reply);
+                }
+                UiMessage::CancelJavaScriptDialog(id) => {
+                    let reply = JavaScriptDialogReply::Canceled;
+                    self.tabs.active_mut().respond_javascript_dialog(id, reply);
+                }
                 UiMessage::TogglePopupBubble => self.toggle_popup_bubble(),
                 UiMessage::ClosePopupBubble => self.close_popup_bubble(),
                 UiMessage::SetPopupAllowed(allow) => {
@@ -2673,11 +2720,12 @@ impl BrowserView {
         }
     }
 
-    /// A key went down or up. The browser's shortcuts and the address
-    /// field (while it has the keys) take what they want; any other key
-    /// goes to the web view that has the keys (its key-up too, if its
-    /// key-down went there). Tab in the address field moves into the page:
-    /// to its first focusable element (its last with Shift+Tab). The keys
+    /// A key went down or up. The browser's shortcuts, and the address
+    /// field or the page's dialog (while it has the keys), take what they
+    /// want; any other key goes to the web view that has the keys (its
+    /// key-up too, if its key-down went there). Tab in the address field
+    /// moves into the page: to its first focusable element (its last with
+    /// Shift+Tab), or to the dialog over it. The keys
     /// are listed for users in the crate's README.md ("鍵盤和滑鼠"); keep
     /// it in step.
     pub fn key(&mut self, input: &KeyInput) {
@@ -2747,18 +2795,20 @@ impl BrowserView {
         }
         let key = &input.logical;
         let omnibox_focused = self.chrome.omnibox_focused();
-        let page_editable = !omnibox_focused
-            && self
-                .contents(self.focused)
-                .is_some_and(|c| !c.is_crashed() && c.text_input_state().editable);
-        let in_field = omnibox_focused || page_editable;
+        let in_field = if self.chrome.has_focus() {
+            omnibox_focused || self.chrome.dialog_field_focused()
+        } else {
+            self.contents(self.focused)
+                .is_some_and(|c| !c.is_crashed() && c.text_input_state().editable)
+        };
         if let Some(command) = command_for(key, self.modifiers, self.mac, in_field) {
             self.run(command);
             return;
         }
-        if omnibox_focused {
+        if self.chrome.has_focus() {
             let m = self.modifiers;
-            if *key == Key::Named(NamedKey::Tab)
+            if omnibox_focused
+                && *key == Key::Named(NamedKey::Tab)
                 && !(m.super_key() || m.control_key() || m.alt_key())
             {
                 // `BrowserView` hands the focus to the web contents, which
@@ -2766,13 +2816,16 @@ impl BrowserView {
                 // (`WebContentsImpl::FocusThroughTabTraversal`).
                 self.chrome.blur_omnibox();
                 self.update();
-                if let Some(contents) = self.contents_mut(self.focused).filter(|c| !c.is_crashed())
+                if !self.chrome.has_focus()
+                    && let Some(contents) =
+                        self.contents_mut(self.focused).filter(|c| !c.is_crashed())
                 {
                     contents.set_initial_focus(m.shift_key());
                 }
                 return;
             }
-            // Every key goes to the field while it has them, used or not.
+            // Every key goes to the field or the dialog that has them, used
+            // or not.
             let event = keyboard::ui_key_event(input, self.modifiers);
             self.chrome.tree.key(&event);
             // Escape in the field of the floating sidebar puts it away too,
@@ -2812,10 +2865,10 @@ impl BrowserView {
         }
     }
 
-    /// `Ime::Preedit`, routed to the address field when focused or to the
-    /// focused web view's active local root otherwise.
+    /// `Ime::Preedit`, routed to the address field or the page's dialog when
+    /// focused or to the focused web view's active local root otherwise.
     pub fn ime_preedit(&mut self, text: &str, cursor: Option<(usize, usize)>) {
-        if self.chrome.omnibox_focused() {
+        if self.chrome.has_focus() {
             self.chrome.tree.ime(&ui::ImeEvent::Preedit {
                 text: text.to_owned(),
                 cursor,
@@ -2838,10 +2891,10 @@ impl BrowserView {
         }
     }
 
-    /// `Ime::Commit`, routed to the address field when focused or to the
-    /// focused web view's active local root otherwise.
+    /// `Ime::Commit`, routed to the address field or the page's dialog when
+    /// focused or to the focused web view's active local root otherwise.
     pub fn ime_commit(&mut self, text: &str) {
-        if self.chrome.omnibox_focused() {
+        if self.chrome.has_focus() {
             self.chrome.tree.ime(&ui::ImeEvent::Commit(text.to_owned()));
             self.update();
             return;
@@ -3232,11 +3285,13 @@ impl BrowserView {
                 Vec::new()
             }
             // A navigation's (or FirstFrame / FrameTokenChanged): its commit
-            // may be in another renderer.
+            // may be in another renderer. A dialog's, which may let one go
+            // on.
             event => {
                 let Some(tab) = tab else {
                     return Vec::new();
                 };
+                let is_dialog_changed = matches!(event, ContentsEvent::JavaScriptDialogChanged);
                 let is_frame_token_changed = matches!(event, ContentsEvent::FrameTokenChanged(..));
                 let was_resize_pending = self
                     .contents(tab)
@@ -3249,6 +3304,9 @@ impl BrowserView {
                     && self
                         .contents(tab)
                         .is_some_and(|c| !c.is_resize_ack_pending());
+                if is_dialog_changed {
+                    self.update();
+                }
                 if cleared_resize_ack
                     && self
                         .contents_mut(tab)
@@ -3544,6 +3602,9 @@ impl BrowserView {
                         card_max_height,
                     })
                 });
+        let javascript_dialog = active
+            .javascript_dialog()
+            .map(|dialog| JavaScriptDialogState::new(active.tab(), dialog));
         UiState {
             titles: self.tabs.iter().map(tab_title).collect(),
             active: self.tabs.active_index(),
@@ -3564,6 +3625,7 @@ impl BrowserView {
             popup_bubble,
             storage_access_indicator,
             storage_access_bubble,
+            javascript_dialog,
             fullscreen: self.tab_fullscreen.is_some(),
             fullscreen_bubble: self.is_fullscreen_bubble_visible(),
             layout: self.ui_layout,
@@ -3752,8 +3814,8 @@ impl BrowserView {
         tab_title(self.tabs.active())
     }
 
-    /// While the address field or a web text control (other than password) has
-    /// focus, where the IME's candidate window should avoid (CSS px of the
+    /// While the address field, a dialog's field or a web text control (other
+    /// than password) has focus, where the IME's candidate window should avoid (CSS px of the
     /// window); `None` turns the IME off, so keys go to the page as they are.
     pub fn ime_area(&mut self) -> Option<RectF> {
         if self.chrome.omnibox_focused() {
@@ -3771,6 +3833,9 @@ impl BrowserView {
                 area.width,
                 area.height,
             ));
+        }
+        if self.chrome.has_focus() {
+            return self.chrome.javascript_dialog_ime_area();
         }
         let state = self
             .contents(self.focused)
@@ -3857,10 +3922,12 @@ impl BrowserView {
             self.chrome_layer_ids
                 .retain(|owner, _| layers_now.iter().any(|layer| layer.owner == Some(*owner)));
             let mut layers: Vec<Layer> = Vec::new();
-            // Floating sidebar layers and the popup blocker bubble go after
-            // the web views in paint order.
+            // The page's dialog, the floating sidebar's layers and the
+            // bubbles go after the web views in paint order.
+            let mut dialog_layers: Vec<Layer> = Vec::new();
             let mut floating_layers: Vec<Layer> = Vec::new();
             let mut bubble_layers: Vec<Layer> = Vec::new();
+            let dialog = self.chrome.javascript_dialog_view();
             let floating = self.chrome.floating_panel();
             let bubble = self.chrome.popup_bubble_view();
             let sa_bubble = self.chrome.storage_access_bubble_view();
@@ -3907,10 +3974,14 @@ impl BrowserView {
                                 .is_some_and(|b| self.chrome.tree.is_within(owner, b));
                         let is_floating =
                             floating.is_some_and(|panel| self.chrome.tree.is_within(owner, panel));
+                        let is_dialog =
+                            dialog.is_some_and(|dialog| self.chrome.tree.is_within(owner, dialog));
                         let target = if is_bubble {
                             &mut bubble_layers
                         } else if is_floating {
                             &mut floating_layers
+                        } else if is_dialog {
+                            &mut dialog_layers
                         } else {
                             &mut layers
                         };
@@ -4011,6 +4082,7 @@ impl BrowserView {
                     hit_test_ask: false,
                 }));
             }
+            layers.extend(dialog_layers);
             // The sidebar floated over the page, and what scrolls in it.
             layers.extend(floating_layers);
             // The popup blocker bubble and its scrolled list, above web views

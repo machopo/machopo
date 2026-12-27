@@ -7,7 +7,8 @@
 //! script is paused at a DevTools breakpoint isn't counted: what it doesn't
 //! answer then is the debugger's doing (what Chromium's
 //! `ShouldIgnoreUnresponsiveRenderer` means to look at; it looks at whether
-//! DevTools is attached, which every automation client is).
+//! DevTools is attached, which every automation client is). Nor is one
+//! whose script waits for the user to answer its dialog.
 
 use std::time::{Duration, Instant};
 
@@ -76,6 +77,9 @@ pub(crate) struct Responsiveness {
     /// epoch), the pause expires even if the renderer never sends
     /// `ScriptPaused { paused: false }`.
     paused_epoch: Option<u64>,
+    /// The tab whose dialog (`alert()`) its script waits for the user to
+    /// close: one at most, its script waiting in it.
+    dialog_of: Option<TabId>,
     /// When its script last ran again after a pause: what it was asked
     /// before waits from then.
     resumed_at: Option<Instant>,
@@ -92,7 +96,7 @@ impl Responsiveness {
     }
 
     /// When a wait that began at `since` counts from: not at all while its
-    /// script is paused under a live DevTools session of the same attachment
+    /// script waits in a dialog, or is paused under a live DevTools session of the same attachment
     /// epoch, and from when it ran again (or when the last DevTools session
     /// detached) after a pause.
     pub(crate) fn counted_from_with_session(
@@ -102,6 +106,9 @@ impl Responsiveness {
         current_detach_epoch: u64,
         last_devtools_detached_at: Option<Instant>,
     ) -> Option<Instant> {
+        if self.dialog_of.is_some() {
+            return None;
+        }
         if let Some(paused_epoch) = self.paused_epoch {
             if has_devtools_session && paused_epoch == current_detach_epoch {
                 return None;
@@ -152,6 +159,26 @@ impl Responsiveness {
         self.log_change(renderer, was);
     }
 
+    /// Its script waits in a dialog of `tab`, or no longer does, at `now`:
+    /// what it left unanswered isn't counted while it waits.
+    pub(crate) fn dialog_open(
+        &mut self,
+        renderer: RendererId,
+        tab: TabId,
+        open: bool,
+        now: Instant,
+    ) {
+        let was = self.unresponsive();
+        if open {
+            self.dialog_of = Some(tab);
+            self.overdue.clear();
+        } else if self.dialog_of == Some(tab) {
+            self.dialog_of = None;
+            self.resumed_at = Some(now);
+        }
+        self.log_change(renderer, was);
+    }
+
     fn log_change(&self, renderer: RendererId, was: Option<Overdue>) {
         match (was, self.unresponsive()) {
             (None, Some(reason)) => {
@@ -190,6 +217,26 @@ mod tests {
         );
         state.set_overdue(R, TabId(2), &[]);
         assert_eq!(state.unresponsive(), None);
+    }
+
+    #[test]
+    fn what_a_renderer_in_a_dialog_leaves_unanswered_counts_from_its_close() {
+        let mut state = Responsiveness::default();
+        let t0 = Instant::now();
+        let counted =
+            |state: &Responsiveness, since| state.counted_from_with_session(since, false, 0, None);
+        state.set_overdue(R, TabId(1), &[Overdue::Input]);
+        state.dialog_open(R, TabId(2), true, t0);
+        assert_eq!(state.unresponsive(), None);
+        assert_eq!(counted(&state, t0), None);
+        // A tab with none says so too.
+        let closed = t0 + Duration::from_secs(60);
+        state.dialog_open(R, TabId(1), false, closed);
+        assert_eq!(counted(&state, t0), None, "the other's is still open");
+        state.dialog_open(R, TabId(2), false, closed);
+        assert_eq!(counted(&state, t0), Some(closed));
+        state.dialog_open(R, TabId(2), false, closed + Duration::from_secs(1));
+        assert_eq!(counted(&state, t0), Some(closed), "it had closed");
     }
 
     #[test]

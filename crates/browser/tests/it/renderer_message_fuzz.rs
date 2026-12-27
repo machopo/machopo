@@ -69,6 +69,7 @@ fn url(bytes: &[u8]) -> String {
 /// bytes.
 pub fn run(data: &[u8]) -> Outcome {
     let mut renderer = FakeRenderer::new(partition());
+    renderer.web_contents.set_javascript_dialogs_enabled(true);
     let mut delivered = 0;
     let mut rest = data;
     while let [op, low, high, after @ ..] = rest {

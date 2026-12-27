@@ -156,6 +156,7 @@ onload = () => {
         mac: false,
         block_popups: None,
         storage_access_prompts: None,
+        javascript_dialogs: None,
     };
     windowless::run(&scenario, &context, &crate::windowless::options())
         .expect("top-level resize fires window before visualViewport");

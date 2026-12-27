@@ -125,6 +125,10 @@ pub(crate) struct NavigationRequest {
     /// A page asked for it (Chromium's `IsRendererInitiated`): it goes if
     /// the renderer does, which may have been ended for what it sent.
     pub(crate) renderer_initiated: bool,
+    /// The user acted on the page that asked for it (Chromium's
+    /// `HasUserGesture`): it doesn't wait for a dialog (`WebContents::
+    /// dialog_defers_commit`).
+    pub(crate) user_gesture: bool,
     /// Renderer hosting the initiating frame (when renderer-initiated in this
     /// tab), used to keep inline `data:` / opaque `blob:` navigations in their
     /// initiator's process.
@@ -144,8 +148,8 @@ pub(crate) struct NavigationRequest {
     /// that task is over (Chromium's `RendererCancellationThrottle`,
     /// `NavigationCancellationWindowEnded`).
     pub(crate) cancellation_window: bool,
-    /// What it commits with as its cancellation window ends, if it was
-    /// ready before.
+    /// What it commits with as its cancellation window ends, and script
+    /// has its dialog's answer, if it was ready before.
     pub(crate) held: Option<HeldCommit>,
     /// A top-level navigation's opener policy so far, from the document it
     /// replaces through each of its responses (Chromium's `coop_status_`):
@@ -192,7 +196,7 @@ pub(crate) struct NavigationRequest {
 }
 
 /// A navigation's commit, ready but held till its cancellation window
-/// ends: what it commits with then.
+/// ends, or script goes on after a dialog: what it commits with then.
 pub(crate) enum HeldCommit {
     /// Its response and the start of its body (`NavigationRequest::
     /// response`).

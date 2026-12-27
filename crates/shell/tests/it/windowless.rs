@@ -67,6 +67,7 @@ fn run_with_options(
         mac,
         block_popups: None,
         storage_access_prompts: None,
+        javascript_dialogs: None,
     };
     windowless::run(&scenario, &context, options)
 }

@@ -80,6 +80,7 @@ pub fn run_file(
         mac,
         block_popups: None,
         storage_access_prompts: None,
+        javascript_dialogs: None,
     };
     run(&scenario, &context, options)
 }
@@ -209,6 +210,9 @@ pub fn run(scenario: &Scenario, context: &Context, options: &Options) -> Result<
         storage_access_prompts: context
             .storage_access_prompts
             .or(scenario.window.storage_access_prompts),
+        javascript_dialogs: context
+            .javascript_dialogs
+            .or(scenario.window.javascript_dialogs),
         ..context.clone()
     };
     let ended = std::thread::scope(|scope| {

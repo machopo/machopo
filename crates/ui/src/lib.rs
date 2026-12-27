@@ -27,16 +27,23 @@
     )
 )]
 
+mod controls;
 mod element;
 pub mod event;
 mod id;
 mod scroll_view;
 pub mod text;
 pub mod text_editor;
+mod text_input;
 mod theme;
 mod tree;
 mod view;
 
+pub use controls::{
+    Button, ButtonProps, Checkbox, CheckboxProps, CloseButton, CloseButtonProps, ControlColor,
+    ControlTheme, Paragraph, ParagraphProps, Separator, TextField, TextFieldProps, Title,
+    TitleProps,
+};
 pub use element::{Component, Element, ElementKey};
 pub use event::{
     Clipboard, Cursor, Handled, ImeEvent, Key, KeyEvent, Modifiers, NamedKey, PointerButton,
@@ -47,6 +54,7 @@ pub use scroll_view::ScrollView;
 pub use taffy;
 pub use text::{LabelStyle, TextContexts, TextLine};
 pub use text_editor::SingleLineEditor;
+pub use text_input::{TextInput, TextInputColors};
 pub use theme::{Token, TokenTable};
 pub use tree::{Frame, FrameLayer, ViewTree};
 pub use view::{App, Container, CreateCtx, EventCtx, MeasureCtx, PaintCtx, View};

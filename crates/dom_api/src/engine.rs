@@ -593,6 +593,19 @@ pub trait FrameClient {
         NewWindow::Blocked
     }
 
+    /// Script in `frame` opened `dialog` (`alert()`, `confirm()`,
+    /// `prompt()`; Blink's `ChromeClient::OpenJavaScriptDialog`, which asks
+    /// the browser and waits): how it was closed. The renderer runs nothing
+    /// else meanwhile. Canceled by default, never shown.
+    fn run_modal_dialog(
+        &mut self,
+        frame: crate::LocalFrameToken,
+        dialog: protocol::renderer::JavaScriptDialog,
+    ) -> protocol::renderer::JavaScriptDialogReply {
+        let _ = (frame, dialog);
+        protocol::renderer::JavaScriptDialogReply::Canceled
+    }
+
     /// Child frame `frame` navigated to a `javascript:` URL
     /// (`NavigationHere::JavaScript`), booked on it: the host commits an
     /// empty document in it in a task of its own, as a response's would

@@ -96,6 +96,7 @@ pub fn run(data: &[u8]) -> Outcome {
     let (_, partition) = shared();
     let page = page();
     let mut renderer = FakeRenderer::new(partition.clone());
+    renderer.web_contents.set_javascript_dialogs_enabled(true);
     let mut outcome = Outcome {
         committed: usize::from(renderer.commit(&page, COMMIT).is_some()),
         ..Outcome::default()
@@ -239,6 +240,7 @@ fn messages_made_reach_what_takes_the_pages_loader() {
     let mut registered = 0;
     for seed in 0..3000 {
         let mut renderer = FakeRenderer::new(partition.clone());
+        renderer.web_contents.set_javascript_dialogs_enabled(true);
         renderer.commit(&page, COMMIT).expect("the page committed");
         let mut input = crate::message_generator::bytes(seed, 256);
         input[0] = u8::try_from(variant).expect("fewer than 256 variants");

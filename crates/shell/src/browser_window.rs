@@ -510,6 +510,18 @@ struct WindowTabs {
     on_message: Arc<Mutex<ContentsEventCallback>>,
 }
 
+impl WindowTabs {
+    /// A tab that a person looks at asks them; nobody answers in one that a
+    /// program drives.
+    fn set_up(&self, contents: &mut WebContents) {
+        if !self.flags.automation {
+            contents.enable_interactive_ask_timeout();
+            contents.set_storage_access_prompt_enabled(true);
+            contents.set_javascript_dialogs_enabled(true);
+        }
+    }
+}
+
 impl TabFactory for WindowTabs {
     fn create(
         &mut self,
@@ -530,10 +542,7 @@ impl TabFactory for WindowTabs {
             }),
         )
         .map_err(|e| format!("failed to start renderer: {e}"))?;
-        if !self.flags.automation {
-            contents.enable_interactive_ask_timeout();
-            contents.set_storage_access_prompt_enabled(true);
-        }
+        self.set_up(&mut contents);
         Ok(contents)
     }
 
@@ -559,10 +568,7 @@ impl TabFactory for WindowTabs {
             }),
         )
         .ok_or_else(|| "opener renderer is gone".to_owned())?;
-        if !self.flags.automation {
-            contents.enable_interactive_ask_timeout();
-            contents.set_storage_access_prompt_enabled(true);
-        }
+        self.set_up(&mut contents);
         Ok((contents, initial_loader))
     }
 
@@ -579,12 +585,10 @@ impl TabFactory for WindowTabs {
 mod tests {
     use super::*;
 
-    /// Viz hears of a tab's frame sink when the tab is made, and that it
-    /// has gone when the tab is closed.
-    #[test]
-    fn window_tabs_tell_viz_of_their_frame_sinks() {
+    /// A window's tabs, driven by a program or not, and what Viz hears.
+    fn window_tabs(automation: bool) -> (WindowTabs, crossbeam_channel::Receiver<VizMsg>) {
         let (viz, viz_rx) = crossbeam_channel::unbounded();
-        let mut tabs = WindowTabs {
+        let tabs = WindowTabs {
             launcher: crate::renderer_launcher(false, None, true),
             flags: RendererFlags {
                 test_fonts: true,
@@ -592,7 +596,7 @@ mod tests {
                 hide_scrollbars: false,
                 autoplay_without_gesture: false,
                 wait_for_all_pipeline_stages_before_draw: false,
-                automation: false,
+                automation,
                 user_agent: browser::user_agent(),
                 system_colors: gfx::SystemColors::DEFAULT,
                 num_raster_threads: None,
@@ -614,6 +618,14 @@ mod tests {
             .unwrap(),
             on_message: Arc::new(Mutex::new(Box::new(|_, _| {}))),
         };
+        (tabs, viz_rx)
+    }
+
+    /// Viz hears of a tab's frame sink when the tab is made, and that it
+    /// has gone when the tab is closed.
+    #[test]
+    fn window_tabs_tell_viz_of_their_frame_sinks() {
+        let (mut tabs, viz_rx) = window_tabs(false);
         let mut hosts = RenderProcessHosts::new();
         let contents = tabs.create(&mut hosts, TabId(3)).unwrap();
         let sink = contents.frame_sink_id();
@@ -628,6 +640,40 @@ mod tests {
                 .try_iter()
                 .any(|msg| matches!(msg, VizMsg::InvalidateFrameSinkId(id) if id == sink))
         );
+    }
+
+    /// The dialogs pages open are shown to a person, in a tab opened by
+    /// them and in one that a page opened; a program's tabs have nobody to
+    /// answer them.
+    #[test]
+    fn a_persons_tabs_show_dialogs() {
+        for automation in [false, true] {
+            let (mut tabs, _viz) = window_tabs(automation);
+            let mut hosts = RenderProcessHosts::new();
+            let mut opener = tabs.create(&mut hosts, TabId(0)).unwrap();
+            assert_eq!(opener.javascript_dialogs_enabled(), !automation);
+            opener.set_opens_windows(true);
+            let asked = RendererHostMsg::CreateNewWindow {
+                request_id: 1,
+                opener: opener.frame_tree().root_local_token(),
+                url: protocol::BoundedUrl::try_new(String::new()).unwrap(),
+                name: protocol::BoundedFrameName::new(),
+                user_gesture: true,
+                noopener: false,
+                noreferrer: false,
+                referrer_policy: Default::default(),
+                post_data: None,
+                form_submission: false,
+            };
+            opener.on_renderer_message(&mut hosts, &asked);
+            let params = opener.take_new_windows().pop().expect("a window asked for");
+            let (opened, _) = tabs
+                .create_window(&mut hosts, TabId(1), &opener, &params)
+                .unwrap();
+            assert_eq!(opened.javascript_dialogs_enabled(), !automation);
+            tabs.destroy(&mut hosts, opened);
+            tabs.destroy(&mut hosts, opener);
+        }
     }
 
     #[test]

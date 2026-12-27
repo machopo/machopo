@@ -379,6 +379,17 @@ impl SingleLineEditor {
         self.line = None;
     }
 
+    /// Keeps the text of any active IME composition as if it had been typed,
+    /// with the caret after it (Chromium's `ConfirmCompositionText`).
+    pub fn confirm_compose(&mut self) {
+        let Some(range) = self.compose.take() else {
+            return;
+        };
+        self.anchor = range.end;
+        self.focus = range.end;
+        self.affinity = Affinity::Upstream;
+    }
+
     /// Visual caret rectangle (`width` px wide, full line height) relative to
     /// the text origin, or `None` if layout has not been refreshed yet.
     pub fn cursor_geometry(&self, width: f32) -> Option<RectF> {
@@ -731,6 +742,25 @@ mod tests {
         let ime = ed.ime_cursor_area(&mut ctx);
         assert_eq!(ime.x, 0.0);
         assert_eq!(ime.height, height);
+    }
+
+    #[test]
+    fn a_composition_confirmed_is_text_with_the_caret_after_it() {
+        let mut ed = SingleLineEditor::new(14.0);
+        ed.insert_or_replace_selection("ad");
+        ed.move_to_line_start();
+        ed.set_compose("bc", Some((0, 1)));
+        assert!(ed.is_composing());
+        ed.confirm_compose();
+        assert!(!ed.is_composing());
+        assert_eq!((ed.text(), ed.selected_text()), ("bcad", None));
+        ed.insert_or_replace_selection("x");
+        assert_eq!(ed.text(), "bcxad");
+        // With nothing composed the caret stays.
+        ed.move_to_line_start();
+        ed.confirm_compose();
+        ed.insert_or_replace_selection("y");
+        assert_eq!(ed.text(), "ybcxad");
     }
 
     #[test]

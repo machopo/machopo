@@ -50,6 +50,13 @@ pub enum BadMessageReason {
     /// (Chromium's `RFH_CREATE_NEW_WINDOW_FROM_SANDBOXED_FRAME`: its
     /// renderer is to refuse it first).
     NewTabOfSandboxedFrame,
+    /// A dialog (`RunModalDialog`) of a frame the tab doesn't have, or
+    /// routed through the wrong local root.
+    DialogOfUnknownFrame,
+    /// A dialog of a frame sandboxed without `allow-modals` (Chromium's
+    /// `RFH_MODAL_DIALOG_FROM_SANDBOXED_FRAME`: its renderer is to refuse
+    /// it first).
+    DialogOfSandboxedFrame,
     /// A scroll restoration mode or scroll offset (`UpdateState`) of a frame
     /// the tab doesn't have (Chromium's comes from the frame's own host).
     StateOfUnknownFrame,
@@ -356,6 +363,14 @@ impl BadMessageReason {
                 check: "dom_api::frame::may_open_window enforces SandboxFlags::POPUPS before CreateNewWindow and hyperlink NewTab never requests new_window",
                 test: "crates/browser/tests/it/bad_messages.rs; crates/browser/tests/it/navigation.rs",
             },
+            Self::DialogOfUnknownFrame => BadMessageGuard::SenderChecked {
+                check: "dom_api::simple_dialogs::open names the frame showing the window's document, and RendererFrameClient::run_modal_dialog sends it on that frame's local root; Retired and Speculative frames are answered as canceled",
+                test: "crates/browser/tests/it/javascript_dialogs.rs",
+            },
+            Self::DialogOfSandboxedFrame => BadMessageGuard::SenderChecked {
+                check: "dom_api::simple_dialogs::may_open enforces SandboxFlags::MODALS before RunModalDialog",
+                test: "crates/browser/tests/it/authorization.rs; crates/dom_js/tests/it/simple_dialogs.rs",
+            },
             Self::StateOfUnknownFrame => BadMessageGuard::SenderChecked {
                 check: "renderer only sends DidChangeName/UpdateState for live local frames; DidChangeName accepts Current/Speculative and absorbs Retired, and UpdateState absorbs Retired/Speculative until AckFrameLifecycleEpoch",
                 test: "crates/browser/src/web_contents.rs; crates/browser/src/frame_tree.rs",
@@ -575,6 +590,8 @@ impl BadMessageReason {
             Self::FramePolicyOfUnknownFrame => "FramePolicyOfUnknownFrame",
             Self::InvalidFramePolicy => "InvalidFramePolicy",
             Self::NewTabOfSandboxedFrame => "NewTabOfSandboxedFrame",
+            Self::DialogOfUnknownFrame => "DialogOfUnknownFrame",
+            Self::DialogOfSandboxedFrame => "DialogOfSandboxedFrame",
             Self::StateOfUnknownFrame => "StateOfUnknownFrame",
             Self::FocusUnknownFrame => "FocusUnknownFrame",
             Self::ReferrerPolicyOfUnknownFrame => "ReferrerPolicyOfUnknownFrame",
@@ -653,6 +670,8 @@ mod tests {
         BadMessageReason::FramePolicyOfUnknownFrame,
         BadMessageReason::InvalidFramePolicy,
         BadMessageReason::NewTabOfSandboxedFrame,
+        BadMessageReason::DialogOfUnknownFrame,
+        BadMessageReason::DialogOfSandboxedFrame,
         BadMessageReason::StateOfUnknownFrame,
         BadMessageReason::FocusUnknownFrame,
         BadMessageReason::ReferrerPolicyOfUnknownFrame,

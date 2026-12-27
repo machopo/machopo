@@ -7312,6 +7312,28 @@ impl dom_api::FrameClient for RendererFrameClient {
         let _ = self.to_browser.send(RendererHostMsg::StopLoading { frame });
     }
 
+    fn run_modal_dialog(
+        &mut self,
+        frame: LocalFrameToken,
+        dialog: protocol::renderer::JavaScriptDialog,
+    ) -> protocol::renderer::JavaScriptDialogReply {
+        let reply = self
+            .scheduler
+            .sync_call_of(Some(self.local_root), |request_id| {
+                self.to_browser.send(RendererHostMsg::RunModalDialog {
+                    request_id,
+                    frame,
+                    dialog,
+                })
+            });
+        match reply {
+            Ok(protocol::renderer::RendererMsg::ModalDialogClosed { reply, .. }) => reply,
+            // A call that failed (the tab closed as it waited, say) has no
+            // answer: as if canceled.
+            Ok(_) | Err(_) => protocol::renderer::JavaScriptDialogReply::Canceled,
+        }
+    }
+
     fn create_new_window(&mut self, asked: &dom_api::NewWindowAsked<'_>) -> dom_api::NewWindow {
         use protocol::renderer::{CreateNewWindowReply, RendererMsg};
         let Ok(url) = protocol::BoundedUrl::try_new(asked.url) else {

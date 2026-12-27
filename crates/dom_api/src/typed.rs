@@ -4467,6 +4467,13 @@ impl<'gc> Unroot<'gc, Gc<'gc, dom::NodeList>> for Persistent<dom::NodeList> {
     }
 }
 
+/// A `DOMString?` (`prompt()`'s), which roots nothing.
+impl<'gc> Unroot<'gc, NullableStr<'gc>> for Option<DomString> {
+    fn unroot(self, _: &ApiCx<'_, 'gc>) -> NullableStr<'gc> {
+        self.into()
+    }
+}
+
 /// An object that isn't a node, as its root.
 impl<'gc> Unroot<'gc, Option<Gc<'gc, dom::Storage>>> for Option<Persistent<dom::Storage>> {
     fn unroot(self, cx: &ApiCx<'_, 'gc>) -> Option<Gc<'gc, dom::Storage>> {

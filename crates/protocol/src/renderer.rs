@@ -1995,6 +1995,14 @@ pub enum RendererMsg {
         request_id: u64,
         reply: CreateNewWindowReply,
     },
+    /// The answer to `RendererHostMsg::RunModalDialog` (the reply of
+    /// `[Sync]` `RunModalAlertDialog` and the other two): how the dialog
+    /// was closed. Not a task, as `StorageAreaOpened`.
+    /// @boundary size=bounded(30KiB); reply=for RendererHostMsg::RunModalDialog (sync); auth=browser->renderer
+    ModalDialogClosed {
+        request_id: u64,
+        reply: JavaScriptDialogReply,
+    },
     /// The answer to `RendererHostMsg::GetCookies` (`[Sync]
     /// GetCookiesString`): the `Cookie` string script sees, empty for none.
     /// Not a task: the main thread waits for it alone, as for
@@ -2566,6 +2574,40 @@ pub enum CreateNewWindowReply {
     },
 }
 
+/// A dialog script opens (`RendererHostMsg::RunModalDialog`): what it says,
+/// and which of the three it is.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, MaxWireLen)]
+pub struct JavaScriptDialog {
+    pub message: crate::BoundedDialogText,
+    pub kind: JavaScriptDialogType,
+}
+
+/// Which dialog script opens (content's `JavaScriptDialogType`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, MaxWireLen)]
+pub enum JavaScriptDialogType {
+    /// `alert()`: told, not asked.
+    Alert,
+    /// `confirm()`: OK or Cancel.
+    Confirm,
+    /// `prompt()`: text to enter, `default_value` to begin with.
+    Prompt {
+        default_value: crate::BoundedDialogText,
+    },
+}
+
+/// How a dialog script opened was closed (`RendererMsg::ModalDialogClosed`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, MaxWireLen)]
+pub enum JavaScriptDialogReply {
+    /// Cancel, or it was closed with no answer (the tab was closed, it
+    /// navigated away), or it wasn't shown at all: `confirm()` returns
+    /// false, `prompt()` null.
+    Canceled,
+    /// OK, with what the user entered in `prompt()`'s (empty of the others').
+    Accepted {
+        user_input: crate::BoundedDialogText,
+    },
+}
+
 /// `WindowOpenDisposition`: where a followed link opens, out of its tab.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, MaxWireLen)]
 pub enum WindowOpenDisposition {
@@ -2960,6 +3002,18 @@ pub enum RendererHostMsg {
         /// `CreateNewWindowParams::is_form_submission`): the browser asks
         /// the navigation it makes of the opener's `form-action`.
         form_submission: bool,
+    },
+    /// `LocalFrameHost::RunModalAlertDialog`, `RunModalConfirmDialog` and
+    /// `RunModalPromptDialog` (`[Sync]`): script in `frame` opened `dialog`.
+    /// The browser answers `RendererMsg::ModalDialogClosed` with the same
+    /// `request_id`, which the main thread waits for, once the user closed
+    /// it, or at once if it shows none (or an `alert()` later). A frame
+    /// sandboxed without `allow-modals` may not ask.
+    /// @boundary size=bounded(60KiB); reply=RendererMsg::ModalDialogClosed (sync); retain=javascript-dialog; auth=frame-owner
+    RunModalDialog {
+        request_id: u64,
+        frame: crate::LocalFrameToken,
+        dialog: JavaScriptDialog,
     },
     /// `LocalMainFrameHost::ClosePage`: script called `window.close()` on a
     /// script-closable top-level window. Routed by `local_root` to the tab
@@ -3730,6 +3784,7 @@ impl RendererHostMsg {
     pub fn sync_request_id(&self) -> Option<u64> {
         match self {
             Self::CreateNewWindow { request_id, .. }
+            | Self::RunModalDialog { request_id, .. }
             | Self::FetchResourceSync { request_id, .. }
             | Self::OpenStorageArea { request_id, .. }
             | Self::GetCookies { request_id, .. }
@@ -3755,6 +3810,10 @@ impl RendererHostMsg {
             Self::CreateNewWindow { request_id, .. } => Some(RendererMsg::NewWindowCreated {
                 request_id: *request_id,
                 reply: CreateNewWindowReply::Blocked,
+            }),
+            Self::RunModalDialog { request_id, .. } => Some(RendererMsg::ModalDialogClosed {
+                request_id: *request_id,
+                reply: JavaScriptDialogReply::Canceled,
             }),
             _ => None,
         }

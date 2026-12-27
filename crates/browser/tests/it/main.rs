@@ -29,6 +29,7 @@ mod gpu_message_fuzz;
 mod gpu_process;
 mod gpu_to_renderer_fuzz;
 mod hsts;
+mod javascript_dialogs;
 mod loaders;
 mod message_generator;
 mod multi_local_root;

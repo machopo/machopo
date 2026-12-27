@@ -144,6 +144,7 @@ mod reflect;
 pub mod reporting;
 mod request;
 mod screen;
+mod simple_dialogs;
 pub use image::element_referrer_policy;
 mod resize_observer;
 mod response;

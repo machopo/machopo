@@ -21,7 +21,10 @@ use taffy::{
 };
 
 use crate::element::{AnyProps, Element, ElementKey};
-use crate::event::{Clipboard, Cursor, Handled, ImeEvent, KeyEvent, PointerButton, PointerEvent};
+use crate::event::{
+    Clipboard, Cursor, Handled, ImeEvent, Key, KeyEvent, Modifiers, NamedKey, PointerButton,
+    PointerEvent,
+};
 use crate::id::{AnyViewId, ViewId};
 use crate::text::TextContexts;
 use crate::view::{
@@ -1109,6 +1112,24 @@ impl<A: App> ViewTree<A> {
         out
     }
 
+    /// [`Self::descendants`] but for those hidden (`Display::None`), with
+    /// what is under them.
+    fn shown_descendants(&self, id: AnyViewId) -> Vec<AnyViewId> {
+        let mut out = Vec::new();
+        let mut stack = vec![id];
+        while let Some(id) = stack.pop() {
+            let Some(node) = self.node(id) else {
+                continue;
+            };
+            if node.style.display == Display::None {
+                continue;
+            }
+            out.push(id);
+            stack.extend(node.children.iter().rev().copied());
+        }
+        out
+    }
+
     // --- Hit testing and events ---------------------------------------------
 
     /// The deepest view at `point` (the tree's coordinates) that is hit,
@@ -1297,10 +1318,78 @@ impl<A: App> ViewTree<A> {
         }
     }
 
+    /// Gives the focus to the view in `within` that Tab goes to from the
+    /// focused one: the next one it stops at ([`View::is_focusable`]) in
+    /// the order they are drawn, or `backwards` the one before, around the
+    /// ends. If the focus is elsewhere, to the first, or the last. Returns
+    /// which; `None`, the focus where it was, if Tab stops nowhere in it
+    /// (Chromium's `FocusManager::AdvanceFocus`).
+    pub fn advance_focus(
+        &mut self,
+        within: impl Into<AnyViewId>,
+        backwards: bool,
+    ) -> Option<AnyViewId> {
+        let mut order = self.shown_descendants(within.into());
+        if backwards {
+            order.reverse();
+        }
+        let after = self
+            .focused()
+            .and_then(|focused| order.iter().position(|&id| id == focused))
+            .map_or(0, |at| at.saturating_add(1));
+        let (before, after) = order.split_at(after);
+        let next = after
+            .iter()
+            .chain(before)
+            .copied()
+            .find(|&id| self.is_focusable(id))?;
+        self.set_focus(Some(next));
+        Some(next)
+    }
+
+    fn is_focusable(&self, id: AnyViewId) -> bool {
+        self.views[id.slot()]
+            .as_deref()
+            .is_some_and(|view| view.is_focusable())
+    }
+
     /// A key, to the focused view, then up its ancestors until one handles
-    /// it. Not handled if no view has the focus.
+    /// it; a Tab none of them does moves the focus, in a view that
+    /// [`View::cycles_focus`]. Not handled if no view has the focus.
     pub fn key(&mut self, event: &KeyEvent) -> Handled {
-        self.bubble_focused(|view, ctx| view.on_key(ctx, event))
+        let handled = self.bubble_focused(|view, ctx| view.on_key(ctx, event));
+        if handled.is_handled() {
+            return handled;
+        }
+        self.traverse_focus(event)
+    }
+
+    /// Tab, or Shift+Tab, where it goes around. With another modifier it is
+    /// a shortcut (Ctrl+Tab, the next tab).
+    fn traverse_focus(&mut self, event: &KeyEvent) -> Handled {
+        let Modifiers {
+            shift,
+            ctrl,
+            alt,
+            meta,
+        } = event.modifiers;
+        if !event.pressed || event.key != Key::Named(NamedKey::Tab) || ctrl || alt || meta {
+            return Handled::No;
+        }
+        let Some(focused) = self.focused() else {
+            return Handled::No;
+        };
+        let around = self.path(focused).into_iter().rfind(|id| {
+            self.views[id.slot()]
+                .as_deref()
+                .is_some_and(|view| view.cycles_focus())
+        });
+        let Some(around) = around else {
+            return Handled::No;
+        };
+        self.advance_focus(around, shift);
+        // Even with nowhere to go: it doesn't leave a dialog.
+        Handled::Yes
     }
 
     /// The input method's, as a key goes.

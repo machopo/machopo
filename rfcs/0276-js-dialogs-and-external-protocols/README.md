@@ -1,8 +1,8 @@
 # RFC 0276：`alert`、`confirm`、`prompt` 和交給系統開的網址
 
 - 開始日期：2026-12-27
-- 狀態：📝 草稿
-- 細節：`details.md`
+- 狀態：🚧 已排程：2026-12-27
+- 細節：`details.md`；進度：`progress.md`
 
 ## 摘要
 
@@ -54,8 +54,8 @@
 └──────────────────────────────────────┘
 ```
 
-- 標題是網站，由 Browser 照它記的 origin 寫，頁面改不了。`prompt` 多一個文字框。
-- `Enter` 是 OK，`Esc` 是 Cancel，`Tab` 在按鈕之間走。
+- 標題是網站，由 Browser 照它記的 origin 寫，頁面改不了；再長也換行全部顯示，截短了可能看成別的網站。`prompt` 多一個文字框。
+- `Enter` 是 OK，`Esc` 是 Cancel，`Tab` 在卡片裡的文字框和按鈕之間走。焦點在 Cancel 上時按 `Enter`，照 Chromium 分平台：macOS 上仍然是 OK，Windows 和 Linux 上是 Cancel。
 - 只擋這個分頁：網址列、其他分頁、關分頁都照常。關掉分頁或導覽到別處，對話框跟著消失，頁面拿到「取消」。
 
 **外部的網址**：點 `slack://channel?id=1`：
@@ -83,26 +83,29 @@ UI 的字先用英文，和現有的氣泡一樣。
 
 1. **renderer**（`dom_api`、`renderer`）：`Window` 加三個方法。文件沒有 frame、被 sandbox 擋下（沒有 `allow-modals`）、或正在分派 `pagehide`／`unload` 時不問，直接回「取消」的值（`confirm` 是 `false`，`prompt` 是 `null`）；sandbox 的情況照 Chromium 的原文寫 console。
 2. **等**：main thread 用現有的 `sync_call_of` 送一則 `RunModalDialog`，等 `ModalDialogClosed`，和 `window.open` 同一條路。Chromium 也是一則 `[Sync]` 的訊息。等的期間其他 task 照順序留著；同一個 renderer 的其他分頁也停住，Chromium 也是。
-3. **Browser**（`WebContents`）：記著目前的對話框（一個分頁最多一個，新的先把舊的當成取消），決定要不要顯示，交給 embedder；embedder 說怎麼關的，它回答 renderer。
+3. **Browser**（`WebContents`）：記著目前的對話框（一個分頁最多一個，新的先把舊的當成取消），決定要不要顯示。embedder 先打開 `set_javascript_dialogs_enabled`，之後收到同一個事件 `JavaScriptDialogChanged` 就來看現在有沒有對話框、照著顯示或收掉；使用者的回答帶著對話框的編號，晚到的、已經換掉的不算。沒有打開的 embedder（還沒接上卡片的、只跑測試的）立刻當成取消，頁面不會停在沒有人看得到的對話框上。
 4. **shell**：畫卡片、收鍵盤和滑鼠，切分頁時收起來。
 
 要一起處理的：
 
 - **hang monitor**：對話框開著時頁面本來就不會回答，不能標成「沒有回應」。
-- **commit**：對話框開著時，這個分頁裡在它之前就開始的導覽等它關了才 commit。
-- **輸入**：對話框開著時不把滑鼠、滾輪和鍵盤交給這一頁。
-- **全螢幕**：先退出網頁的全螢幕，網址列才看得到。
+- **commit**：script 停在對話框裡時，這個分頁裡在它之前就開始的導覽等它關了才 commit。最上層的導覽是使用者發起的（網址列、上一頁，或帶著使用者的手勢）就不等：先關掉對話框再 commit，因為停在對話框裡的 renderer 收不到 commit。發起導覽的 task 還沒結束時照舊等它，所以 `location = '/next'; alert('存好了')` 的訊息看得完。`alert` 在背景等著顯示時 script 沒有停住，不用等。
+- **輸入**：對話框開著時不把滑鼠、滾輪和鍵盤交給這一頁；出現時讓指標離開頁面、放掉拖曳，收掉 `<select>` 的選單。
+- **全螢幕**：先退出網頁的全螢幕，網址列才看得到；開著時也不准再進去。
 - **長度**：訊息和預設值在 renderer 截到上限才送；Browser 收到超過的當成 bad message。
 
 ### 元件放在哪裡
 
 照現有的界線（決定 1）：`ui` 是不知道瀏覽器的框架和通用元件，`shell` 是用它做出來的瀏覽器 UI。
 
-- **`ui` 新增**：文字框（`prompt` 用；編輯狀態是現有的 `SingleLineEditor`）、按鈕、勾選框，和用 `Tab` 走訪焦點。
+- **`ui` 新增**：文字框（`prompt` 用；編輯狀態是現有的 `SingleLineEditor`）、按鈕、勾選框，和用 `Tab` 走訪焦點。文字框和網址列共用同一份編輯的程式（`TextInput`：鍵盤、滑鼠、剪貼簿、輸入法、捲動、畫）。
 - **`ui` 收進來**：兩個氣泡各寫了一份的標題、關閉鈕和分隔線，併成一份，兩個氣泡改用它。看起來和按起來都不變。
 - **`shell` 新增**：對話框的卡片：哪個網站說的、按鈕的文字、什麼時候顯示和關掉。
 
-`ui` 不知道瀏覽器的主題和訊息，所以通用元件的顏色、按下時送出的訊息都由 `shell` 從 Props 傳進去。
+`ui` 不知道瀏覽器的主題和訊息，所以：
+
+- **按下時送什麼**由 `shell` 從 Props 傳進去。
+- **顏色**由元件在畫的時候問主題：`ui` 的 `ControlTheme` 列出元件要哪幾種顏色，`shell` 的 `BrowserTheme` 回答（Chromium 的元件也是拿 `ColorId` 問 `ColorProvider`）。草稿原本要連顏色也放在 Props，不行：切換深淺色時只換主題、重畫，不重新描述 UI，放在 Props 的顏色會留在舊的主題。
 
 ### 什麼時候不顯示
 
@@ -149,7 +152,7 @@ UI 的字先用英文，和現有的氣泡一樣。
 每一階段開始前只決定那一階段的事（「待決定」的編號）。
 
 1. **對話框**：先合併兩個氣泡的重複元件（只搬動，不改行為），再做 `ui` 的文字框、按鈕、勾選框和焦點，然後是三個方法、同步的訊息、Browser 的規則、卡片、hang monitor。決定 1、2（都已確認）。
-2. **自動化**：CDP 的事件和命令、machopodriver 的四個指令和 `unhandledPromptBehavior`、情境的指令。決定 3。
+2. **自動化**：CDP 的事件和命令、machopodriver 的四個指令和 `unhandledPromptBehavior`、情境的指令。決定 3（已確認）。CDP 和 `unhandledPromptBehavior` 要同一步做完，理由見決定 3 的代價。
 3. **外部網址**：規則、詢問、記住、轉址，先接 macOS。決定 4、5、6。
 4. **Windows 和 Linux**：開程式和查程式的名稱，在實機上跑。決定 7。
 
@@ -190,12 +193,16 @@ Chromium 的規則照做，console 的文字也照抄（連同它附的 chromest
    - 代價：切走之後頁面才問的 `confirm` 當成取消，只在 console 說明。
    - 不選只擋 iframe、背景分頁等切回來才顯示：不會漏掉背景的 `confirm`，但頁面要一直停著，拖住同一個 renderer 的其他分頁。
    - 不選都不擋：標題寫明是內嵌的哪個網站，廣告還是跳得出來。
+3. **自動化時，有開 `Page` 的 CDP 連線才等它回答，沒有就立刻當成取消。** 照 Chromium 的 headless shell，卡片不畫；細節見 `details.md` 的「自動化」。
+   - 為什麼：開了 `Page` 表示有工具在聽。Playwright、Puppeteer 這類工具不用改就能用；沒在聽的工具不會停在對話框；CDP 的名字相同，行為就要相同。
+   - 代價：machopodriver 對每個分頁都開 `Page`，所以 `unhandledPromptBehavior` 要和 CDP 的事件、命令同一步做完，否則 WPT 裡開對話框的頁面會停住。開了 `Page` 卻不回答的工具也會停住，Chrome 一樣。
+   - 不選自動化也一律顯示卡片（Chrome 的一般視窗）：自動化沒有人在看視窗，沒有處理對話框的工具會一直停著。
+   - 不選維持一律取消、要用的工具用 `Machopo` 的命令打開：現成的工具不認得這個命令，等於不能用。
 
 ## 待決定
 
 下面的看法都是 2026-12-27 的，還沒確認。編號接著「已決定的事項」。
 
-3. **自動化時沒有人處理對話框怎麼辦**（第 2 階段）：看法是沒有開 `Page` 的 CDP session 時立刻當成取消，測試才不會停在那裡；有的話等它的 `Page.handleJavaScriptDialog`。
 4. **外部網址什麼時候問、記住什麼**（第 3 階段）：看法是照 Chromium：`mailto:` 不問，其他的每次問，可以勾「一律允許」，照 (origin, scheme) 記在 profile，只有可信的 origin（`https` 等）能記。
 5. **轉址到外部的 scheme 要不要支援**（第 3 階段）：看法是要，桌面程式的登入靠它。代價是 network service 多一種「停下來、不跟著走」的轉址。
 6. **怎麼交給系統**（第 3 階段）

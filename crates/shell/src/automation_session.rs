@@ -2103,7 +2103,8 @@ impl AutomationSession {
             | ContentsEvent::TextInputStateChanged(_)
             | ContentsEvent::FullscreenChanged(_)
             | ContentsEvent::StorageAccessPrompt { .. }
-            | ContentsEvent::StorageAccessPromptDismissed => {}
+            | ContentsEvent::StorageAccessPromptDismissed
+            | ContentsEvent::JavaScriptDialogChanged => {}
             // Nothing says what the page shows: what waited for it fails,
             // as one whose renderer went.
             ContentsEvent::VisualStateFailed { request_id } => {
@@ -3742,6 +3743,12 @@ impl AutomationSession {
                 browser
                     .view_mut()
                     .set_storage_access_prompts_override(Some(params.enabled));
+                Dispatched::Now(Ok(json!({})))
+            }
+            Method::MachopoSetJavaScriptDialogs(params) => {
+                browser
+                    .view_mut()
+                    .set_javascript_dialogs_override(Some(params.enabled));
                 Dispatched::Now(Ok(json!({})))
             }
             Method::MachopoSetPermission(params) => {

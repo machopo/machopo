@@ -41,6 +41,10 @@ pub struct WindowSettings {
     /// (`storage-access-prompts=on|off`); `None` keeps automation's fail-closed
     /// default.
     pub storage_access_prompts: Option<bool>,
+    /// Whether the dialogs pages open (`alert()`, `confirm()`, `prompt()`)
+    /// are shown (`javascript-dialogs=on|off`); `None` keeps automation's
+    /// default (each canceled at once).
+    pub javascript_dialogs: Option<bool>,
     /// Viz where machopo has it by default (`gpu=default`), not where the
     /// run says: a GPU process, falling back to threads of the browser's
     /// once none can run, as it does for a person; for the scenarios about
@@ -212,7 +216,8 @@ pub fn parse(text: &str) -> Result<Scenario, ParseError> {
 }
 
 /// `window` settings: `scale=<n>`, `size=<w>x<h>`, `caret-blink=<ms>`,
-/// `block-popups=on|off`, `storage-access-prompts=on|off`, `gpu=default`.
+/// `block-popups=on|off`, `storage-access-prompts=on|off`,
+/// `javascript-dialogs=on|off`, `gpu=default`.
 fn window(rest: &str, settings: &mut WindowSettings) -> Result<(), String> {
     if rest.is_empty() {
         return Err("`window` needs settings, like `scale=2`".into());
@@ -255,6 +260,15 @@ fn window(rest: &str, settings: &mut WindowSettings) -> Result<(), String> {
                     ));
                 }
             },
+            "javascript-dialogs" => match value {
+                "on" => settings.javascript_dialogs = Some(true),
+                "off" => settings.javascript_dialogs = Some(false),
+                _ => {
+                    return Err(format!(
+                        "`javascript-dialogs` is `on` or `off`, not {value:?}"
+                    ));
+                }
+            },
             "gpu" => match value {
                 "default" => settings.gpu_by_default = true,
                 _ => {
@@ -266,7 +280,7 @@ fn window(rest: &str, settings: &mut WindowSettings) -> Result<(), String> {
             _ => {
                 return Err(format!(
                     "unknown setting `{name}`: scale, size, caret-blink, block-popups, \
-                     storage-access-prompts or gpu"
+                     storage-access-prompts, javascript-dialogs or gpu"
                 ));
             }
         }
@@ -1097,6 +1111,7 @@ mod tests {
                 caret_blink: Some(std::time::Duration::from_millis(250)),
                 block_popups: Some(true),
                 storage_access_prompts: None,
+                javascript_dialogs: None,
                 gpu_by_default: true,
             }
         );
@@ -1107,6 +1122,11 @@ mod tests {
                 .block_popups,
             Some(false)
         );
+        for (text, on) in [("on", true), ("off", false)] {
+            let text = format!("window javascript-dialogs={text}");
+            let settings = parse(&text).unwrap().window;
+            assert_eq!(settings.javascript_dialogs, Some(on));
+        }
         assert_eq!(scenario.steps.len(), 1);
         assert_eq!(
             parse("wait-loaded").unwrap().window,
@@ -1123,6 +1143,7 @@ mod tests {
             "window caret-blink=0",
             "window size=0x10",
             "window site-per-process=on",
+            "window javascript-dialogs=yes",
             "window block-popups",
             "window block-popups=yes",
             "window gpu",

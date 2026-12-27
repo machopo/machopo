@@ -290,6 +290,25 @@ impl BrowserTheme {
     }
 }
 
+impl ui::ControlTheme for BrowserTheme {
+    fn control_color(&self, color: ui::ControlColor) -> Color {
+        self.color(match color {
+            ui::ControlColor::Text => ColorToken::BubbleText,
+            ui::ControlColor::Separator => ColorToken::BubbleSeparator,
+            ui::ControlColor::Icon => ColorToken::Icon,
+            ui::ControlColor::IconHover => ColorToken::ButtonHover,
+            ui::ControlColor::ButtonHover => ColorToken::BubbleRowHover,
+            ui::ControlColor::Border => ColorToken::BubbleBorder,
+            ui::ControlColor::CheckboxBorder => ColorToken::BubbleMutedText,
+            ui::ControlColor::Accent => ColorToken::BubbleAccent,
+            ui::ControlColor::OnAccent => ColorToken::PopupBadgeGlyph,
+            ui::ControlColor::Field => ColorToken::FieldFocused,
+            ui::ControlColor::Selection => ColorToken::FieldSelection,
+            ui::ControlColor::FocusRing => ColorToken::FocusRing,
+        })
+    }
+}
+
 /// Both themes': only the colors differ.
 fn sizes() -> TokenTable<SizeToken, f32> {
     TokenTable::new(|token| match token {
@@ -360,5 +379,74 @@ mod tests {
             Color::rgba(32, 33, 36, 224)
         );
         assert_eq!(light.color(ColorToken::FullscreenBubbleText), Color::WHITE);
+    }
+
+    /// How far apart two opaque colors are (WCAG 2's contrast ratio): 4.5
+    /// is enough to read text, 3 to see a control.
+    fn contrast(a: Color, b: Color) -> f32 {
+        let luminance = |color: Color| {
+            assert_eq!(color.a, 255);
+            let [r, g, b] = [color.r, color.g, color.b].map(|c| {
+                let c = f32::from(c) / 255.0;
+                if c <= 0.04045 {
+                    c / 12.92
+                } else {
+                    ((c + 0.055) / 1.055).powf(2.4)
+                }
+            });
+            0.2126 * r + 0.7152 * g + 0.0722 * b
+        };
+        let (a, b) = (luminance(a), luminance(b));
+        (a.max(b) + 0.05) / (a.min(b) + 0.05)
+    }
+
+    #[test]
+    fn controls_are_seen_and_their_text_read_in_both_themes() {
+        use ui::ControlColor::{
+            Accent, Border, ButtonHover, CheckboxBorder, Field, FocusRing, Icon, IconHover,
+            OnAccent, Selection, Separator, Text,
+        };
+        use ui::ControlTheme as _;
+        for theme in [BrowserTheme::light(), BrowserTheme::dark()] {
+            let mode = theme.mode();
+            // They are on a bubble's card.
+            let card = theme.color(ColorToken::BubbleBackground);
+            let color = |c| theme.control_color(c);
+            for (text, behind) in [
+                (Text, card),
+                (Text, color(ButtonHover)),
+                (Text, color(Field)),
+                (Text, color(Selection)),
+                (OnAccent, color(Accent)),
+            ] {
+                let ratio = contrast(color(text), behind);
+                assert!(ratio >= 4.5, "{mode:?} {text:?} on {behind:?}: {ratio}");
+            }
+            for (part, behind) in [
+                (Accent, card),
+                (CheckboxBorder, card),
+                (FocusRing, card),
+                (FocusRing, color(Field)),
+                (Icon, card),
+                (Icon, color(IconHover)),
+            ] {
+                let ratio = contrast(color(part), behind);
+                assert!(ratio >= 3.0, "{mode:?} {part:?} on {behind:?}: {ratio}");
+            }
+            // Fainter: the control is known without them. But not the
+            // same, nor as strong as text.
+            for (faint, behind) in [
+                (Border, card),
+                (Border, color(Field)),
+                (Separator, card),
+                (ButtonHover, card),
+                (IconHover, card),
+                (Selection, color(Field)),
+            ] {
+                let ratio = contrast(color(faint), behind);
+                let range = 1.1..4.5;
+                assert!(range.contains(&ratio), "{mode:?} {faint:?}: {ratio}");
+            }
+        }
     }
 }

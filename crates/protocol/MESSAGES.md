@@ -8,9 +8,9 @@
 
 | 頂層 Enum | 方向 | 變體數 | 非預設標註數 | 含舊無界欄位 |
 | --- | --- | ---: | ---: | ---: |
-| `RendererMsg` | Browser -> Renderer | 92 | 60 | 20 |
+| `RendererMsg` | Browser -> Renderer | 93 | 61 | 20 |
 | `CompositorMsg` | Browser/Viz -> Compositor | 5 | 2 | 1 |
-| `RendererHostMsg` | Renderer -> Browser | 105 | 71 | 18 |
+| `RendererHostMsg` | Renderer -> Browser | 106 | 72 | 18 |
 | `CompositorFrameSinkMsg` | Compositor -> Viz | 9 | 5 | 0 |
 | `VizHostMsg` | Viz -> Browser | 14 | 5 | 0 |
 | `ToGpu` | Browser -> GPU process | 9 | 2 | 0 |
@@ -87,6 +87,7 @@
 | `SharedWorkerContentSecurityPolicyViolations` | `bounded(69MiB)` | part of RendererHostMsg::ConnectSharedWorker's | — | browser->renderer |
 | `StorageAreaOpened` | `bounded(20MiB)` | for RendererHostMsg::OpenStorageArea (sync) | — | browser->renderer |
 | `NewWindowCreated` | `fixed` | for RendererHostMsg::CreateNewWindow (sync) | — | browser->renderer |
+| `ModalDialogClosed` | `bounded(30KiB)` | for RendererHostMsg::RunModalDialog (sync) | — | browser->renderer |
 | `Cookies` | `legacy-unbounded` | for RendererHostMsg::GetCookies (sync) | — | browser->renderer |
 | `CookiesEnabled` | `fixed` | for RendererHostMsg::CookiesEnabled (sync) | — | browser->renderer |
 | `FontFamily` | `legacy-unbounded` | for RendererHostMsg::GetFontFamily (sync) | — | browser->renderer |
@@ -174,6 +175,7 @@
 | `BeginNavigation` | `legacy-unbounded` | RendererMsg::CommitNavigation/NavigationDropped | nav-request | frame-owner |
 | `OpenUrl` | `bounded(2MiB)` | — | — | frame-owner |
 | `CreateNewWindow` | `legacy-unbounded` | RendererMsg::NewWindowCreated (sync) | popup-blocker | frame-owner |
+| `RunModalDialog` | `bounded(60KiB)` | RendererMsg::ModalDialogClosed (sync) | javascript-dialog | frame-owner |
 | `RequestClose` | `fixed` | — | — | — |
 | `RequestFocus` | `fixed` | — | — | — |
 | `DidCreateChildFrame` | `bounded` | — | frame-tree | frame-owner |

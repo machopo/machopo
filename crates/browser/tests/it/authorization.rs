@@ -26,8 +26,9 @@ use protocol::input::{InputEvent, Modifiers, MouseButton};
 use protocol::network::{CredentialsMode, LoadFlags, ReferrerPolicy};
 use protocol::permissions_policy::WireContainerPolicy;
 use protocol::renderer::{
-    BeginNavigationKind, CreateNewWindowReply, MenuItem, MenuItemKind, PopupMenu, PopupMenuResult,
-    RemoteHitTestResult, RendererHostMsg, RendererMsg, TransferableMessage, WindowOpenDisposition,
+    BeginNavigationKind, CreateNewWindowReply, JavaScriptDialog, JavaScriptDialogReply,
+    JavaScriptDialogType, MenuItem, MenuItemKind, PopupMenu, PopupMenuResult, RemoteHitTestResult,
+    RendererHostMsg, RendererMsg, TransferableMessage, WindowOpenDisposition,
 };
 use protocol::sandbox::SandboxFlags;
 use protocol::viz::{AggregatedHitTestRegion, FrameSinkId, HitTestFlags, LocalSurfaceId, VizMsg};
@@ -2370,6 +2371,249 @@ fn sandboxed_frame_open_url_and_create_new_window_rejected() {
         assert!(world.tabs[tab].take_new_windows().is_empty());
         world.shutdown();
     }
+}
+
+fn run_modal_dialog(
+    request_id: u64,
+    frame: LocalFrameToken,
+    kind: JavaScriptDialogType,
+) -> RendererHostMsg {
+    RendererHostMsg::RunModalDialog {
+        request_id,
+        frame,
+        dialog: JavaScriptDialog {
+            message: protocol::bounded_dialog_text("?"),
+            kind,
+        },
+    }
+}
+
+/// What `renderer`'s script heard of its dialogs, by request.
+fn dialog_replies(
+    world: &DetachedWorld,
+    renderer: RendererId,
+) -> Vec<(u64, JavaScriptDialogReply)> {
+    world
+        .heard_for(renderer)
+        .iter()
+        .filter_map(|(_, msg)| match msg {
+            RendererMsg::ModalDialogClosed { request_id, reply } => {
+                Some((*request_id, reply.clone()))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// A renderer refuses a dialog of a frame sandboxed without `allow-modals`
+/// before it asks, and names each frame through its own local root.
+#[test]
+fn a_dialog_of_a_sandboxed_frame_or_through_another_root_is_refused() {
+    let srv = simple_server();
+    for (sandbox, refused) in [
+        (
+            SandboxFlags::MODALS,
+            Some(BadMessageReason::DialogOfSandboxedFrame),
+        ),
+        (SandboxFlags::POPUPS, None),
+    ] {
+        let mut world = DetachedWorld::new();
+        let tab = world.new_tab();
+        let a = world.commit_main(tab, &srv.url_for_host("a.test", "/a"));
+        let b = world
+            .create_child_frame(&a, "b", sandbox, &srv.url_for_host("b.test", "/b"))
+            .doc;
+        world.send_from(
+            b.renderer,
+            Some(b.local_root),
+            run_modal_dialog(1, b.frame, JavaScriptDialogType::Alert),
+        );
+        assert_eq!(
+            world.refused,
+            Vec::from_iter(refused.map(|reason| (b.renderer, reason)))
+        );
+        world.shutdown();
+    }
+
+    let mut world = DetachedWorld::new();
+    let tab = world.new_tab();
+    let a = world.commit_main(tab, &srv.url_for_host("a.test", "/a"));
+    let mut child = |name, path| {
+        let url = srv.url_for_host("b.test", path);
+        world
+            .create_child_frame(&a, name, SandboxFlags::NONE, &url)
+            .doc
+    };
+    let (one, two) = (child("one", "/b"), child("two", "/c"));
+    assert_eq!(one.renderer, two.renderer);
+    assert_ne!(one.local_root, two.local_root);
+    world.send_from(
+        one.renderer,
+        Some(two.local_root),
+        run_modal_dialog(1, one.frame, JavaScriptDialogType::Alert),
+    );
+    assert_eq!(
+        world.refused,
+        [(one.renderer, BadMessageReason::DialogOfUnknownFrame)]
+    );
+    world.shutdown();
+}
+
+/// Another site's frame shows none, whatever is open; its frames wait for
+/// the page's, as the page itself does.
+#[test]
+fn a_cross_site_frame_shows_no_dialog_and_waits_for_the_pages() {
+    let srv = simple_server();
+    let mut world = DetachedWorld::new();
+    let tab = world.new_tab();
+    world.tabs[tab].set_javascript_dialogs_enabled(true);
+    let a = world.commit_main(tab, &srv.url_for_host("a.test", "/a"));
+    let b = world
+        .create_child_frame(
+            &a,
+            "b",
+            SandboxFlags::NONE,
+            &srv.url_for_host("b.test", "/b"),
+        )
+        .doc;
+    world.send_from(
+        a.renderer,
+        Some(a.local_root),
+        run_modal_dialog(1, a.frame, JavaScriptDialogType::Confirm),
+    );
+    let shown = world.tabs[tab].javascript_dialog().expect("shows").id;
+    world.clear_heard(a.renderer);
+    world.clear_heard(b.renderer);
+    world.send_from(
+        b.renderer,
+        Some(b.local_root),
+        run_modal_dialog(2, b.frame, JavaScriptDialogType::Alert),
+    );
+    assert_eq!(
+        dialog_replies(&world, b.renderer),
+        [(2, JavaScriptDialogReply::Canceled)]
+    );
+    assert_eq!(world.tabs[tab].javascript_dialog().unwrap().id, shown);
+    assert!(
+        world.heard_for(a.renderer).iter().any(|(_, msg)| matches!(
+            msg,
+            RendererMsg::AddMessageToConsole { frame, text, .. }
+                if *frame == a.frame
+                    && text.starts_with("A different origin subframe tried to create a JavaScript dialog. ")
+                    && text.ends_with("feature/5148698084376576 for more details.")
+        )),
+        "the page's console says so: {:?}",
+        world.heard_for(a.renderer)
+    );
+
+    // Even one the user started, in a frame.
+    let to = srv.url_for_host("b.test", "/c");
+    world.send_from(
+        b.renderer,
+        Some(b.local_root),
+        RendererHostMsg::BeginNavigation {
+            frame: FrameToken::Local(b.frame),
+            initiator: b.frame,
+            id: 900,
+            kind: BeginNavigationKind::To {
+                url: BoundedUrl::try_new(&to).unwrap(),
+                replace: false,
+                post_data: None,
+                form_submission: false,
+            },
+            devtools_initiator: None,
+            history_in_new_child_frame: false,
+            load_flags: LoadFlags::default(),
+            has_user_activation: true,
+            referrer_policy: ReferrerPolicy::Default,
+        },
+    );
+    world.send_from(
+        b.renderer,
+        Some(b.local_root),
+        RendererHostMsg::NavigationCancellationWindowEnded { ids: vec![900] },
+    );
+    let commits = |world: &DetachedWorld| {
+        world
+            .heard_for(b.renderer)
+            .iter()
+            .filter(|(_, msg)| matches!(msg, RendererMsg::CommitNavigation { .. }))
+            .count()
+    };
+    assert!(world.wait_for(TIMEOUT, |world| {
+        !world.tabs[tab].frame_tree().held_navigations().is_empty()
+    }));
+    assert_eq!(commits(&world), 0);
+    world.tabs[tab].respond_javascript_dialog(shown, JavaScriptDialogReply::Canceled);
+    world.settle();
+    assert_eq!(commits(&world), 1);
+    world.shutdown();
+}
+
+/// Two tabs in one renderer: the one with a dialog closes, and the other's
+/// script goes on, and is held to answer again.
+#[test]
+fn a_dialog_goes_with_its_tab_and_not_with_another_of_its_renderer() {
+    let srv = simple_server();
+    let mut world = DetachedWorld::new();
+    let tab1 = world.new_tab();
+    let doc = world.commit_main(tab1, &srv.url_for_host("a.test", "/a"));
+    world.send_from(
+        doc.renderer,
+        Some(doc.local_root),
+        RendererHostMsg::CreateNewWindow {
+            request_id: 1,
+            opener: doc.frame,
+            url: BoundedUrl::try_new("").unwrap(),
+            name: BoundedFrameName::new(),
+            user_gesture: true,
+            noopener: false,
+            noreferrer: false,
+            referrer_policy: ReferrerPolicy::NoReferrerWhenDowngrade,
+            post_data: None,
+            form_submission: false,
+        },
+    );
+    let params = world.tabs[tab1].take_new_windows().pop().expect("asked");
+    let tab2 = world.open_popup_tab(tab1, &params).expect("opened");
+    world.tabs[tab2].set_javascript_dialogs_enabled(true);
+    let elsewhere = world.new_tab();
+    let other = world.commit_main(elsewhere, &srv.url_for_host("b.test", "/b"));
+    assert_ne!(other.renderer, doc.renderer);
+    let popup = world.tabs[tab2].frame_tree().root_local_token();
+    world.send_from(
+        doc.renderer,
+        Some(popup),
+        run_modal_dialog(2, popup, JavaScriptDialogType::Confirm),
+    );
+    assert!(world.tabs[tab2].javascript_dialog().is_some());
+
+    for tab in [tab1, elsewhere] {
+        world.tabs[tab].forward_input_event(InputEvent::mouse_move(1.0, 1.0));
+    }
+    assert_eq!(world.tabs[tab1].next_hang_deadline(&world.hosts), None);
+    assert!(
+        world.tabs[elsewhere]
+            .next_hang_deadline(&world.hosts)
+            .is_some(),
+        "another renderer's script isn't in the dialog"
+    );
+    // What the other tab hears of the renderer changes nothing.
+    world.send_from(
+        doc.renderer,
+        Some(doc.local_root),
+        RendererHostMsg::HidePopupMenu,
+    );
+    assert_eq!(world.tabs[tab1].next_hang_deadline(&world.hosts), None);
+
+    world.tabs[tab2].shutdown(&mut world.hosts);
+    world.drain_renderer_messages();
+    assert_eq!(
+        dialog_replies(&world, doc.renderer),
+        [(2, JavaScriptDialogReply::Canceled)]
+    );
+    assert!(world.tabs[tab1].next_hang_deadline(&world.hosts).is_some());
+    world.shutdown();
 }
 
 /// Z5 (`RequestFocus` & `UpdateUserActivationState`): non-main frames —

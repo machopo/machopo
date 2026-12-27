@@ -6,8 +6,8 @@ use taffy::prelude::{auto, length};
 use taffy::{AlignItems, AvailableSpace, FlexDirection, Size, Style};
 
 use crate::{
-    AnyViewId, App, Cursor, EventCtx, Handled, Key, KeyEvent, MeasureCtx, Modifiers, PaintCtx,
-    PointerButton, PointerEvent, ScrollView, TextContexts, View, ViewId, ViewTree,
+    AnyViewId, App, Cursor, EventCtx, Handled, Key, KeyEvent, MeasureCtx, Modifiers, NamedKey,
+    PaintCtx, PointerButton, PointerEvent, ScrollView, TextContexts, View, ViewId, ViewTree,
 };
 
 struct TestApp;
@@ -534,6 +534,225 @@ fn keys_go_to_the_focused_view_then_up_and_nowhere_without_one() {
     tree.remove(group);
     assert_eq!(tree.focused(), None);
     assert_eq!(tree.key(&key), Handled::No);
+}
+
+/// What Tab does with it.
+#[derive(Default)]
+struct Stop {
+    focusable: bool,
+    cycles: bool,
+    /// Tab is a key it wants, as text does in an editor of code.
+    wants_tab: bool,
+}
+
+impl View<TestApp> for Stop {
+    fn is_focusable(&self) -> bool {
+        self.focusable
+    }
+
+    fn cycles_focus(&self) -> bool {
+        self.cycles
+    }
+
+    fn on_key(&mut self, _: &mut EventCtx<'_, TestApp>, _: &KeyEvent) -> Handled {
+        if self.wants_tab {
+            Handled::Yes
+        } else {
+            Handled::No
+        }
+    }
+}
+
+fn stop(tree: &mut ViewTree<TestApp>, parent: AnyViewId, stop: Stop) -> AnyViewId {
+    let id = tree.insert(stop);
+    tree.append_child(parent, id);
+    id.any()
+}
+
+fn focusable() -> Stop {
+    Stop {
+        focusable: true,
+        ..Stop::default()
+    }
+}
+
+fn tab(modifiers: Modifiers) -> KeyEvent {
+    KeyEvent {
+        key: Key::Named(NamedKey::Tab),
+        text: Some("\t".into()),
+        modifiers,
+        pressed: true,
+        repeat: false,
+    }
+}
+
+const SHIFT: Modifiers = Modifiers {
+    shift: true,
+    ..Modifiers::NONE
+};
+
+/// A field beside a dialog of two groups, `a` in the first, `b` and `c` in
+/// the second, with a view Tab doesn't stop at between them.
+struct Dialog {
+    tree: ViewTree<TestApp>,
+    field: AnyViewId,
+    dialog: AnyViewId,
+    groups: [AnyViewId; 2],
+    stops: [AnyViewId; 3],
+}
+
+impl Dialog {
+    fn new() -> Self {
+        let mut tree = tree();
+        let root = tree.root();
+        let field = stop(&mut tree, root, focusable());
+        let dialog = Stop {
+            cycles: true,
+            ..Stop::default()
+        };
+        let dialog = stop(&mut tree, root, dialog);
+        let groups = [(); 2].map(|()| stop(&mut tree, dialog, Stop::default()));
+        let a = stop(&mut tree, groups[0], focusable());
+        let b = stop(&mut tree, groups[1], focusable());
+        stop(&mut tree, groups[1], Stop::default());
+        let c = stop(&mut tree, groups[1], focusable());
+        Self {
+            tree,
+            field,
+            dialog,
+            groups,
+            stops: [a, b, c],
+        }
+    }
+
+    /// Where the focus is after Tab with `modifiers`.
+    fn tab(&mut self, modifiers: Modifiers) -> (Handled, Option<AnyViewId>) {
+        let handled = self.tree.key(&tab(modifiers));
+        (handled, self.tree.focused())
+    }
+}
+
+#[test]
+fn tab_goes_around_a_dialog_in_the_order_it_is_drawn_and_shift_tab_back() {
+    let mut d = Dialog::new();
+    let [a, b, c] = d.stops;
+    d.tree.set_focus(Some(a));
+    for at in [b, c, a, b] {
+        assert_eq!(d.tab(Modifiers::NONE), (Handled::Yes, Some(at)));
+    }
+    for at in [a, c, b, a] {
+        assert_eq!(d.tab(SHIFT), (Handled::Yes, Some(at)));
+    }
+}
+
+#[test]
+fn tab_skips_what_is_hidden() {
+    let mut d = Dialog::new();
+    let [a, b, c] = d.stops;
+    let hidden = Style {
+        display: taffy::Display::None,
+        ..Style::default()
+    };
+    d.tree.set_style(b, hidden.clone());
+    d.tree.set_focus(Some(a));
+    assert_eq!(d.tab(Modifiers::NONE), (Handled::Yes, Some(c)));
+    // And what is in something hidden: `a` alone is left.
+    d.tree.set_style(b, Style::default());
+    d.tree.set_style(d.groups[1], hidden);
+    d.tree.set_focus(Some(a));
+    assert_eq!(d.tab(Modifiers::NONE), (Handled::Yes, Some(a)));
+}
+
+#[test]
+fn a_dialog_with_nothing_to_stop_at_keeps_the_focus_and_the_key() {
+    let mut tree = tree();
+    let root = tree.root();
+    let field = stop(&mut tree, root, focusable());
+    let dialog = Stop {
+        cycles: true,
+        ..Stop::default()
+    };
+    let dialog = stop(&mut tree, root, dialog);
+    tree.set_focus(Some(dialog));
+    assert_eq!(tree.key(&tab(Modifiers::NONE)), Handled::Yes);
+    assert_eq!(tree.focused(), Some(dialog));
+    assert_eq!(tree.advance_focus(dialog, false), None);
+    assert_eq!(tree.focused(), Some(dialog));
+    assert_ne!(tree.focused(), Some(field));
+}
+
+#[test]
+fn the_innermost_view_that_cycles_the_focus_keeps_it() {
+    let mut d = Dialog::new();
+    let [_, b, c] = d.stops;
+    let menu = Stop {
+        cycles: true,
+        ..Stop::default()
+    };
+    let menu = stop(&mut d.tree, d.dialog, menu);
+    let items = [(); 2].map(|()| stop(&mut d.tree, menu, focusable()));
+    d.tree.set_focus(Some(items[0]));
+    assert_eq!(d.tab(Modifiers::NONE), (Handled::Yes, Some(items[1])));
+    assert_eq!(d.tab(Modifiers::NONE), (Handled::Yes, Some(items[0])));
+    // Around it, the outer one goes through it.
+    d.tree.set_focus(Some(b));
+    assert_eq!(d.tab(Modifiers::NONE), (Handled::Yes, Some(c)));
+    assert_eq!(d.tab(Modifiers::NONE), (Handled::Yes, Some(items[0])));
+}
+
+#[test]
+fn tab_is_left_to_whoever_drives_the_tree_where_nothing_cycles_the_focus() {
+    let mut d = Dialog::new();
+    assert_eq!(d.tab(Modifiers::NONE), (Handled::No, None));
+    d.tree.set_focus(Some(d.field));
+    assert_eq!(d.tab(Modifiers::NONE), (Handled::No, Some(d.field)));
+}
+
+#[test]
+fn only_a_tab_pressed_that_no_view_wants_moves_the_focus() {
+    let mut d = Dialog::new();
+    let a = d.stops[0];
+    d.tree.set_focus(Some(a));
+    let stays = (Handled::No, Some(a));
+    let (ctrl, alt, meta) = (true, true, true);
+    let none = Modifiers::NONE;
+    assert_eq!(d.tab(Modifiers { ctrl, ..none }), stays);
+    assert_eq!(d.tab(Modifiers { alt, ..none }), stays);
+    assert_eq!(d.tab(Modifiers { meta, ..none }), stays);
+    let up = KeyEvent {
+        pressed: false,
+        ..tab(none)
+    };
+    assert_eq!(d.tree.key(&up), Handled::No);
+    let space = KeyEvent {
+        key: Key::Named(NamedKey::Space),
+        ..tab(none)
+    };
+    assert_eq!(d.tree.key(&space), Handled::No);
+    assert_eq!(d.tree.focused(), Some(a));
+    let editor = Stop {
+        wants_tab: true,
+        ..focusable()
+    };
+    let editor = stop(&mut d.tree, d.dialog, editor);
+    d.tree.set_focus(Some(editor));
+    assert_eq!(d.tab(none), (Handled::Yes, Some(editor)));
+}
+
+#[test]
+fn the_focus_comes_in_from_elsewhere_at_the_first_or_the_last() {
+    let mut d = Dialog::new();
+    let [a, _, c] = d.stops;
+    for from in [None, Some(d.field)] {
+        d.tree.set_focus(from);
+        assert_eq!(d.tree.advance_focus(d.dialog, false), Some(a));
+        assert_eq!(d.tree.focused(), Some(a));
+        d.tree.set_focus(from);
+        assert_eq!(d.tree.advance_focus(d.dialog, true), Some(c));
+        assert_eq!(d.tree.focused(), Some(c));
+    }
+    d.tree.remove(d.dialog);
+    assert_eq!(d.tree.advance_focus(d.dialog, false), None);
 }
 
 #[test]

@@ -2161,6 +2161,17 @@ impl FrameTree {
             .collect()
     }
 
+    /// The frames' navigations ready to commit but held
+    /// (`NavigationRequest::held`).
+    pub fn held_navigations(&self) -> Vec<(FrameTreeNodeId, u64)> {
+        self.all_nodes()
+            .filter_map(|(frame, node)| {
+                let navigation = node.navigation.as_ref()?;
+                navigation.held.is_some().then_some((frame, navigation.id))
+            })
+            .collect()
+    }
+
     /// `frame`'s navigation on its way, if it is `navigation_id`.
     pub(crate) fn navigation_mut(
         &mut self,
@@ -4112,6 +4123,7 @@ mod tests {
                 sandbox,
             ),
             renderer_initiated: false,
+            user_gesture: false,
             initiator_renderer: None,
             parent_asked: false,
             load: crate::navigation_request::Loading::default(),
@@ -4665,6 +4677,7 @@ mod tests {
                     SandboxFlags::NONE,
                 ),
                 renderer_initiated: true,
+                user_gesture: false,
                 initiator_renderer: Some(RendererId(renderer)),
                 parent_asked: false,
                 load: crate::navigation_request::Loading::default(),
@@ -5334,6 +5347,7 @@ mod tests {
                 SandboxFlags::NONE,
             ),
             renderer_initiated: true,
+            user_gesture: false,
             initiator_renderer: None,
             parent_asked: false,
             load: crate::navigation_request::Loading::default(),

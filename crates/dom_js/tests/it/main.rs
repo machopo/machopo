@@ -101,6 +101,7 @@ mod selections;
 mod send_beacon;
 mod shadow_dom;
 mod shared_memory;
+mod simple_dialogs;
 mod sri;
 mod storage_access;
 mod storage_manager;

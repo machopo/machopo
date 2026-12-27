@@ -29,8 +29,8 @@ use crossbeam_channel::{Receiver, RecvTimeoutError};
 use gfx::{PointF, RectF, Size};
 use protocol::automation::{
     self, Bounds, CaptureResult, CaptureWindow, Command as AutomationCommand, Error, FindElements,
-    Message, Method, Navigate, QueryElement, QueryResult, SetBlockPopups, SetStorageAccessPrompts,
-    SetWindowBounds, SwitchToFrame, WindowInput,
+    Message, Method, Navigate, QueryElement, QueryResult, SetBlockPopups, SetJavaScriptDialogs,
+    SetStorageAccessPrompts, SetWindowBounds, SwitchToFrame, WindowInput,
 };
 use protocol::viz::CopyOutputResult;
 use protocol::webdriver::ELEMENT_KEY;
@@ -175,6 +175,10 @@ pub struct Context {
     /// Optional interactive Storage Access prompts override
     /// (`Machopo.setStorageAccessPrompts`) applied before stepping.
     pub storage_access_prompts: Option<bool>,
+    /// Whether the window shows the dialogs its pages open
+    /// (`Machopo.setJavaScriptDialogs`), set before stepping (`None` leaves
+    /// automation's default: each is canceled at once).
+    pub javascript_dialogs: Option<bool>,
 }
 
 /// The scenario's half: runs `steps`, through `client`. Blocks until done.
@@ -202,6 +206,14 @@ pub fn run(steps: &[Step], context: &Context, client: &Client) -> Result<(), Fai
             .call(
                 Method::MachopoSetStorageAccessPrompts(SetStorageAccessPrompts { enabled }),
                 "the window didn't apply storage-access-prompts",
+            )
+            .map_err(|message| Failure { line: 0, message })?;
+    }
+    if let Some(enabled) = context.javascript_dialogs {
+        runner
+            .call(
+                Method::MachopoSetJavaScriptDialogs(SetJavaScriptDialogs { enabled }),
+                "the window didn't apply javascript-dialogs",
             )
             .map_err(|message| Failure { line: 0, message })?;
     }
@@ -1233,17 +1245,17 @@ mod tests {
         run(&steps, &Context::default(), &slow(true)).expect("the change shows");
     }
 
-    /// When `Context::block_popups` is set, `Machopo.setBlockPopups` is sent
-    /// before any scenario step; when `None`, it is not sent.
+    /// What `Context` says of the window is told it before any scenario
+    /// step; what it doesn't isn't.
     #[test]
-    fn block_popups_override_is_sent_before_steps() {
+    fn the_windows_settings_are_sent_before_steps() {
         use std::sync::{Arc, Mutex};
 
         use crossbeam_channel::unbounded;
         use protocol::automation::Response;
         use serde_json::json;
 
-        let run_with_setting = |block_popups: Option<bool>| -> Vec<Method> {
+        let run_in = |context: Context| -> Vec<Method> {
             let seen = Arc::new(Mutex::new(Vec::new()));
             let seen_clone = Arc::clone(&seen);
             let (answers, answers_rx) = unbounded();
@@ -1251,7 +1263,9 @@ mod tests {
                 Box::new(move |command| {
                     seen_clone.lock().unwrap().push(command.method.clone());
                     let result = match command.method {
-                        Method::MachopoSetBlockPopups(_) => Ok(json!({})),
+                        Method::MachopoSetBlockPopups(_)
+                        | Method::MachopoSetStorageAccessPrompts(_)
+                        | Method::MachopoSetJavaScriptDialogs(_) => Ok(json!({})),
                         Method::MachopoGetTitle => Ok(json!({ "title": "done" })),
                         other => panic!("unexpected method: {other:?}"),
                     };
@@ -1269,28 +1283,42 @@ mod tests {
                 line: 1,
                 command: Command::WaitTitle("done".into()),
             }];
-            let context = Context {
-                block_popups,
-                ..Context::default()
-            };
             run(&steps, &context, &client).expect("runs cleanly");
             seen.lock().unwrap().clone()
         };
 
-        assert_eq!(
-            run_with_setting(Some(true)),
-            vec![
-                Method::MachopoSetBlockPopups(SetBlockPopups { enabled: true }),
-                Method::MachopoGetTitle,
-            ]
-        );
-        assert_eq!(
-            run_with_setting(Some(false)),
-            vec![
-                Method::MachopoSetBlockPopups(SetBlockPopups { enabled: false }),
-                Method::MachopoGetTitle,
-            ]
-        );
-        assert_eq!(run_with_setting(None), vec![Method::MachopoGetTitle]);
+        for enabled in [true, false] {
+            assert_eq!(
+                run_in(Context {
+                    block_popups: Some(enabled),
+                    ..Context::default()
+                }),
+                [
+                    Method::MachopoSetBlockPopups(SetBlockPopups { enabled }),
+                    Method::MachopoGetTitle,
+                ]
+            );
+            assert_eq!(
+                run_in(Context {
+                    storage_access_prompts: Some(enabled),
+                    ..Context::default()
+                }),
+                [
+                    Method::MachopoSetStorageAccessPrompts(SetStorageAccessPrompts { enabled }),
+                    Method::MachopoGetTitle,
+                ]
+            );
+            assert_eq!(
+                run_in(Context {
+                    javascript_dialogs: Some(enabled),
+                    ..Context::default()
+                }),
+                [
+                    Method::MachopoSetJavaScriptDialogs(SetJavaScriptDialogs { enabled }),
+                    Method::MachopoGetTitle,
+                ]
+            );
+        }
+        assert_eq!(run_in(Context::default()), [Method::MachopoGetTitle]);
     }
 }

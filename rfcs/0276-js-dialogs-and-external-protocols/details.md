@@ -37,17 +37,20 @@ Chromium 的行為是 2026-12-27 讀 `main` 分支的原始碼整理的，沒有
 | 文字的上限 | 顯示 24 行、每行 80 個字；`prompt` 的預設值 2,000 個字 | `tab_modal_dialog_manager.cc` |
 | 標題 | 「`<網站>` says」；iframe 是「An embedded page at `<網站>` says」；沒有像樣的網址時是「This page says」 | `javascript_dialogs_strings.grdp` |
 | 不要再顯示 | 分頁層級的對話框沒有這個勾選框：使用者可以直接關分頁 | `tab_modal_dialog_manager.cc` |
-| DevTools | `Page.javascriptDialogOpening`、`Page.handleJavaScriptDialog`；沒有對話框時後者回「No dialog is showing」 | `devtools_javascript_dialog_manager.cc` |
+| DevTools | `Page.javascriptDialogOpening`、`Page.handleJavaScriptDialog`；沒有對話框時後者回「No dialog is showing」 | `devtools_javascript_dialog_manager.cc`；細節見「自動化」 |
 
 「不同 origin 的 iframe」只看不是 opaque 的 origin，所以沒有 `allow-same-origin`、有 `allow-modals` 的 sandbox iframe 還是能開。標題這時不能寫 origin，用「An embedded page on this page says」。
 
 ### 要另外小心的情況
 
-- **`while (true) alert()`**：關掉分頁後 `sync_call_of` 會立刻放棄，迴圈就變成不停地空轉，讀不到「結束」的訊息。要確認關分頁之後那個 renderer 真的結束，不是留在背景用 CPU。
-- **先導覽再 `alert`**：`location = '/next'; alert('存好了')` 很常見。machopo 的導覽本來就等發起它的 task 結束才 commit，所以同一個 task 裡的不用另外處理；更早開始的導覽才要延後。
+- **`while (true) alert()`**：關掉分頁後 `sync_call_of` 會立刻放棄，迴圈就變成不停地空轉，讀不到「結束」的訊息。關分頁時 Browser 本來就會打斷或結束不回答的 renderer，這種頁面也一樣（`a_page_that_never_stops_asking_ends_with_its_tab`）。
+- **先導覽再 `alert`**：`location = '/next'; alert('存好了')` 很常見。machopo 的導覽本來就等發起它的 task 結束才 commit，所以同一個 task 裡的不用另外處理；更早開始的導覽才要延後。使用者發起、比對話框早開始的導覽，Chromium 直接 commit，新頁面在同一個 process 時要等對話框關了才收得到（它的 `JavaScriptDialogCommitDeferringCondition` 的註解有寫）；machopo 先關掉對話框，使用者要去的頁面當場就來。
 - **對話框開著時 renderer 當掉**：對話框收掉，顯示 sad tab。
-- **畫面**：第一個畫面還沒出來就 `alert` 的頁面，卡片後面可能還是上一頁的內容。標題寫的是新的網站，兩個對不上會誤導人，所以這時把後面清空。
-- **仿冒**：網頁畫得出一張一模一樣的卡片。卡片的上緣蓋到網頁畫不到的工具列，看得出是瀏覽器的；側邊欄的版面沒有上面的工具列，第 1 階段要找對應的位置。
+- **畫面**：第一個畫面還沒出來就 `alert` 的頁面，卡片後面可能還是上一頁的內容。標題寫的是新的網站，兩個對不上會誤導人，所以這時把後面清空：Browser 忘掉為了過渡留著的舊畫面（`forget_fallback`）。只有最上層的 local root 開的對話框要這樣做。
+- **仿冒**：網頁畫得出一張一模一樣的卡片。卡片的上緣往上多 4 CSS px，蓋到網頁畫不到的工具列，看得出是瀏覽器的；側邊欄的版面沒有上面的工具列，蓋到的是網頁四周的間隙（8 px）的一半。
+- **文字框的長度**：`prompt` 的預設值不另外截到 2,000 字。它在 renderer 已經截到 10,240 個 UTF-16 單位，文字框會捲動，放得下；Chromium 從中間截掉，使用者直接按 OK 會送回一段改過的文字。使用者打的超過同一個上限時截掉後面的。
+- **按著不放的鍵**：`while (confirm())` 或連續兩個 `alert` 時，`Enter` 按著不放會把後面的也一起回答掉。從之前就按著的（`repeat`）不算回答。
+- **停住的頁面改了大小**：Viz 等網頁畫出新的大小，最多等 4 個 frame 就先畫瀏覽器的 UI，所以卡片照樣跟著視窗移動。
 
 ## 對話框畫在哪裡的比較
 
@@ -74,9 +77,23 @@ Chromium 的行為是 2026-12-27 讀 `main` 分支的原始碼整理的，沒有
 | `BubbleCloseButton` | 73 | 只有一行：按下時送出的訊息（`ClosePopupBubble`、`CloseStorageAccessBubble`） |
 | `BubbleSeparator` | 25 | 沒有 |
 
-所以合併時只有關閉鈕要多一個 Props：按下時送什麼。標題用到的 `bold_label` 跟著搬。
+所以合併時只有關閉鈕要多一個 Props：按下時送什麼。合併後的三個元件是 `crates/ui/src/controls.rs` 的 `Title`、`CloseButton`、`Separator`。
 
 這次不合併的：其他同名的小函式（`fixed_row_style`、`paint_faded_label`），和 Storage Access 氣泡自己的按鈕（`PromptActionButton` 等）。後者可以之後換成 `ui` 的按鈕，但外觀要先對過。
+
+## 元件的鍵盤和焦點，和 Chromium 比
+
+2026-12-27 讀 `main` 分支的 `ui/views`：
+
+| 項目 | Chromium | 我們的 `ui` | 原始碼 |
+| --- | --- | --- | --- |
+| 有焦點的按鈕按 `Enter` | macOS 上是對話框的預設動作，其他平台按那個按鈕 | 一樣 | `platform_style.h` 的 `kReturnClicksFocusedControl` |
+| 有焦點的按鈕按空白鍵 | macOS 上按下時算，其他平台放開時算 | 都是按下時算，按住不放只算一次 | `platform_style.h` 的 `kKeyClickActionOnSpace` |
+| 有焦點的勾選框按 `Enter` | macOS 以外會打勾 | 都留給對話框，和系統的對話框、網頁的勾選框一樣 | `checkbox.cc` 沒有另外處理，照 `button.cc` |
+| 點按鈕 | 預設不拿走焦點 | 一樣 | `button.cc` 的 `RequestFocusFromEvent` |
+| 文字框失去焦點時還在組字 | 組到一半的字留下來 | 一樣 | `textfield.cc` 的 `OnBlur` |
+
+空白鍵不照平台分：放開時才算，要把放開的鍵也送進 UI，換來的只是按下後還能反悔。
 
 ## Chromium 的外部網址
 
@@ -120,7 +137,17 @@ console 的三句：`Launched external handler for 'x:'.`、`Failed to launch 'x
 
 ## 自動化
 
-- **WebDriver 的難處是「正在等的指令」**：`execute_script("alert('x')")` 送出去的 `Runtime.evaluate` 要等對話框關了才會回答，但規格要這個指令在對話框出現時就先回答。所以 machopodriver 等回答時要一起聽 `Page.javascriptDialogOpening`。
+Chromium 看兩件事：最上層的 target 有沒有開了 `Page` 的連線（`DevToolsJavaScriptDialogManager::HasEnabledPageHandlers`），和瀏覽器自己會不會顯示（`WebContentsDelegate::GetJavaScriptDialogManager`）。
+
+| | 有連線開 `Page` | 沒有 |
+| --- | --- | --- |
+| 瀏覽器不顯示（headless shell；machopo 的自動化） | 送 `Page.javascriptDialogOpening`（`hasBrowserHandler: false`），頁面停到 `Page.handleJavaScriptDialog` | 立刻當成取消 |
+| 瀏覽器會顯示（一般的視窗；情境的 `javascript-dialogs=on`） | 送事件（`hasBrowserHandler: true`）也顯示，先回答的算 | 只顯示 |
+
+- **連線斷掉或關掉 `Page`**：沒有別的連線在聽、瀏覽器也不顯示時，當成取消。最上層開始導覽時一樣。
+- **關掉之後**：每個開了 `Page` 的連線都收到 `Page.javascriptDialogClosed`，不管是誰回答的。
+- **和 origin 有關的規則照舊**：不同 origin 的 iframe 的對話框，有工具在聽也不開。
+- **WebDriver 的難處是「正在等的指令」**：`execute_script("alert('x')")` 送出去的 `Machopo.executeScript` 要等對話框關了才會回答，但規格要這個指令在對話框出現時就先回答。所以 machopodriver 等回答時要一起聽 `Page.javascriptDialogOpening`。
 - **`unhandledPromptBehavior`**：收到下一個指令時對話框還開著，就照設定關掉它，需要通知的回 `unexpected alert open`。預設值現在就是規格的 `dismiss and notify`。
 - **情境**：要有「對話框寫著什麼」「按哪個按鈕」「外部網址記到什麼」的指令，名稱在第 2、3 階段定。
 - **WPT 會受影響的範圍**：`html/`、`dom/`、`css/`、`content-security-policy/` 裡有 38 個檔案的文字像是呼叫這三個函式（只用文字比對，含不會真的執行到的）。

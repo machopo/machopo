@@ -3954,6 +3954,7 @@ impl RenderThread {
             | RendererMsg::FontFiles { .. }
             | RendererMsg::FontUniqueName { .. }
             | RendererMsg::NewWindowCreated { .. }
+            | RendererMsg::ModalDialogClosed { .. }
             | RendererMsg::SyncResourceResponse { .. } => {}
             RendererMsg::StorageAreaChangeFailed {
                 area,

@@ -371,6 +371,11 @@
       <p><span id="worker" class="button" onclick="busyWorker()">A worker busy for 3 seconds</span>
          <span id="worker-note">A dedicated worker keeps its own thread busy: the page
          doesn't wait for it (click "Click me" meanwhile, the clock keeps going).</span></p>
+      <p><span id="ask-alert" class="button" onclick="ask(() => alert('Hello from the page.'))">alert()</span>
+         <span id="ask-confirm" class="button" onclick="ask(() => confirm('Do you like it?'))">confirm()</span>
+         <span id="ask-prompt" class="button" onclick="ask(() => prompt('What is your name?', 'machopo'))">prompt()</span>
+         <span id="ask-note">Each asks on a card over the page, and script waits for the answer:
+         the clock stops, the address field and the other tabs work.</span></p>
       <p>Type <code>about:gpulost</code> in the address field to lose the GPU device, as a
          driver reset would: the page and the toolbar are drawn again on a new one. With
          <code>--gpu-process</code>, <code>about:gpucrash</code> crashes the GPU process,
@@ -3465,6 +3470,10 @@
     const end = Date.now() + 3000;
     while (Date.now() < end) {}
     document.getElementById("stall-note").textContent = "Done: the page was busy for 3 seconds.";
+  }
+  function ask(question) {
+    document.getElementById("ask-note").textContent =
+      `Answered: ${JSON.stringify(question()) ?? "nothing to say"}.`;
   }
   function busyWorker() {
     const note = document.getElementById("worker-note");

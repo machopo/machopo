@@ -136,6 +136,18 @@ impl<'gc> Cx<'_, 'gc> {
         page.main_frame.set(self.gc, frame);
     }
 
+    /// The event of a document of `page` that goes (`pagehide` or
+    /// `unload`), while one is being dispatched: the page may open no
+    /// dialog, whichever of its frames asks (Blink's
+    /// `ChromeClient::CanOpenUIElementIfDuringPageDismissal`).
+    pub fn page_dismissal_event(&self, page: Gc<'gc, Page>) -> Option<crate::NameId> {
+        let main = self.page_main_frame(page)?;
+        std::iter::once(main)
+            .chain(self.frame_descendants(main))
+            .filter_map(|frame| self.frame_document(frame))
+            .find_map(|document| self.document_data(document)?.dismissal_event.get())
+    }
+
     /// Whether `frame` is its page's main frame.
     pub fn frame_is_main_frame(&self, frame: Gc<'gc, Frame>) -> bool {
         self.frame_page(frame)

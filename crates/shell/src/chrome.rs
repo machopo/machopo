@@ -10,18 +10,24 @@ use base::numerics::{clamp_round, saturated_cast};
 use gfx::{PointF, Rect, RectF, SizeF};
 use protocol::TabId;
 use ui::taffy::prelude::{fr, length, line, minmax, percent};
-use ui::taffy::{AlignItems, Display, FlexDirection, JustifyContent, Overflow, Point, Size, Style};
+use ui::taffy::{
+    AlignItems, Display, FlexDirection, JustifyContent, Overflow, Point, Position, Size, Style,
+};
 use ui::{
-    Clipboard, Component, CreateCtx, Element, EventCtx, ScrollView, TextContexts, View, ViewId,
-    ViewTree,
+    AnyViewId, Clipboard, Component, CreateCtx, Element, EventCtx, ScrollView, TextContexts,
+    TextField, View, ViewId, ViewTree,
 };
 
 use crate::browser_view::Command;
+use crate::card::SHADOW_MARGIN;
 use crate::fullscreen_bubble::{self, FullscreenBubble};
+use crate::javascript_dialog::{
+    self, JavaScriptDialogState, JavaScriptDialogView, describe_dialog,
+};
 use crate::omnibox::{Omnibox, OmniboxProps};
 use crate::popup_bubble::{
     PopupBlockedButton, PopupBlockedButtonProps, PopupBubble, PopupBubbleState, PopupIndicator,
-    SHADOW_MARGIN, describe_bubble,
+    describe_bubble,
 };
 use crate::sidebar::{
     NewTabRow, SidebarBackdrop, SidebarEdge, SidebarEdgeProps, SidebarPanel, SidebarPanelProps,
@@ -81,6 +87,10 @@ pub enum UiMessage {
     },
     /// The user removed an existing site's Storage Access decision (back to Prompt).
     ClearStorageAccessEntry(String),
+    /// OK on the active tab's dialog of this id, with what is in its field.
+    AcceptJavaScriptDialog(u64),
+    /// Cancel on it.
+    CancelJavaScriptDialog(u64),
 }
 
 /// Which way the UI is laid out.
@@ -133,6 +143,8 @@ pub struct UiState {
     pub storage_access_indicator: StorageAccessIndicator,
     /// Open Storage Access permission/management bubble snapshot, or `None` when closed.
     pub storage_access_bubble: Option<StorageAccessBubbleState>,
+    /// The dialog the active tab's page has open.
+    pub javascript_dialog: Option<JavaScriptDialogState>,
     /// Tab fullscreen active: hides browser chrome and expands the web view
     /// to fill the window with square corners (`radius = 0`).
     pub fullscreen: bool,
@@ -163,6 +175,7 @@ impl Default for UiState {
             popup_bubble: None,
             storage_access_indicator: StorageAccessIndicator::Hidden,
             storage_access_bubble: None,
+            javascript_dialog: None,
             fullscreen: false,
             fullscreen_bubble: false,
         }
@@ -497,7 +510,7 @@ struct Card {
 /// The active tab's web view, taking the rest of its parent: the layouts
 /// show one web contents (another, like a docked DevTools', needs a layout
 /// of its own). As a card, with gaps above, right and below it (the one
-/// left of it is its parent's).
+/// left of it is its parent's). The page's dialog is in it, which places it.
 fn first_web_view(state: &UiState, card: Option<Card>) -> Option<Element<BrowserUi>> {
     let &tab = state.shown.first()?;
     let gap = card.map_or(0.0, |card| card.gap);
@@ -508,6 +521,8 @@ fn first_web_view(state: &UiState, card: Option<Card>) -> Option<Element<Browser
         })
         .key(u64::from(tab.0))
         .style(Style {
+            // What is in it is placed by it.
+            position: Position::Relative,
             flex_grow: 1.0,
             flex_shrink: 1.0,
             flex_basis: length(0.0),
@@ -522,7 +537,13 @@ fn first_web_view(state: &UiState, card: Option<Card>) -> Option<Element<Browser
                 bottom: length(gap),
             },
             ..Style::default()
-        }),
+        })
+        .children(
+            state
+                .javascript_dialog
+                .as_ref()
+                .map(|dialog| describe_dialog(dialog, state.mac)),
+        ),
     )
 }
 
@@ -668,11 +689,20 @@ impl Chrome {
     }
 
     /// Describes the UI again from `state`, if it changed: only the views
-    /// whose props changed are touched.
+    /// whose props changed are touched. A dialog that opened has the keys,
+    /// whatever had them.
     pub fn update(&mut self, state: UiState) {
-        if state == self.state {
-            return;
+        if state != self.state {
+            let dialog = self.open_dialog();
+            self.take_state(state);
+            if self.open_dialog() != dialog {
+                self.focus_dialog();
+            }
         }
+        self.keep_dialog_focused();
+    }
+
+    fn take_state(&mut self, state: UiState) {
         let (list, active) = (
             self.tab_list,
             self.state.tabs.get(self.state.active).copied(),
@@ -856,6 +886,12 @@ impl Chrome {
         self.tree.focused() == Some(self.omnibox.any())
     }
 
+    /// Whether something of the UI has the keys, the address field or a
+    /// dialog, and not the page.
+    pub fn has_focus(&self) -> bool {
+        self.tree.focused().is_some()
+    }
+
     /// Gives the address field the keys, everything in it selected (again,
     /// what was typed kept, if it has them already: Cmd+L while editing).
     pub fn focus_omnibox(&mut self) {
@@ -870,11 +906,81 @@ impl Chrome {
     }
 
     /// The address field gives the keys up, if it has them: the URL comes
-    /// back.
+    /// back. To the page's dialog, if it has one open.
     pub fn blur_omnibox(&mut self) {
         if self.omnibox_focused() {
             self.tree.set_focus(None);
+            self.keep_dialog_focused();
         }
+    }
+
+    /// Which dialog is shown.
+    fn open_dialog(&self) -> Option<(TabId, u64)> {
+        let dialog = self.state.javascript_dialog.as_ref()?;
+        Some((dialog.tab, dialog.id))
+    }
+
+    /// While a dialog is shown, the page under it gets no key: they are the
+    /// dialog's, unless something else of the UI has them.
+    fn keep_dialog_focused(&mut self) {
+        if !self.has_focus() {
+            self.focus_dialog();
+        }
+    }
+
+    /// Gives the dialog shown the keys, if there is one: its field, or else
+    /// its OK button.
+    fn focus_dialog(&mut self) {
+        let field = self.dialog_field().map(ViewId::any);
+        let into = field.or_else(|| self.dialog_button(javascript_dialog::OK));
+        if into.is_some() {
+            self.tree.set_focus(into);
+        }
+    }
+
+    fn dialog_field(&self) -> Option<ViewId<TextField>> {
+        self.tree.find(javascript_dialog::FIELD)
+    }
+
+    pub fn dialog_field_focused(&self) -> bool {
+        let field = self.dialog_field().map(ViewId::any);
+        field.is_some() && self.tree.focused() == field
+    }
+
+    /// The dialog's button `name`d so.
+    pub fn dialog_button(&self, name: &str) -> Option<AnyViewId> {
+        let button: ViewId<ui::Button<UiMessage>> = self.tree.find(name)?;
+        Some(button.any())
+    }
+
+    /// The page's dialog, while it is shown.
+    pub fn javascript_dialog_view(&self) -> Option<ViewId<JavaScriptDialogView>> {
+        self.tree.find(javascript_dialog::DIALOG)
+    }
+
+    /// Its card, CSS px of the window.
+    pub fn javascript_dialog_card_rect(&self) -> Option<RectF> {
+        let bounds = self.tree.absolute_bounds(self.javascript_dialog_view()?)?;
+        Some(bounds.inset(SHADOW_MARGIN))
+    }
+
+    /// What is typed in its field, if it has one.
+    pub fn javascript_dialog_text(&self) -> Option<&str> {
+        Some(self.tree.get(self.dialog_field()?)?.text())
+    }
+
+    /// While its field has the keys, where the input method's window should
+    /// keep off, CSS px of the window.
+    pub fn javascript_dialog_ime_area(&mut self) -> Option<RectF> {
+        if !self.dialog_field_focused() {
+            return None;
+        }
+        let field = self.dialog_field()?;
+        let at = self.tree.absolute_bounds(field)?;
+        let area = self
+            .tree
+            .update(field, |field, ctx| field.ime_cursor_area(ctx))?;
+        Some(area.offset(at.x, at.y))
     }
 
     /// Whether back and forward are enabled.

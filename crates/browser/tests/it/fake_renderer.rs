@@ -18,8 +18,8 @@ use std::time::{Duration, Instant};
 
 use base::AtomicSequenceNumber;
 use browser::{
-    BadMessageReason, ContentsEvent, RenderProcessHosts, RendererLauncher, Route, StoragePartition,
-    WebContents,
+    BadMessageReason, ContentsEvent, JavaScriptDialog, RenderProcessHosts, RendererLauncher, Route,
+    StoragePartition, WebContents,
 };
 use crossbeam_channel::{Receiver, unbounded};
 use protocol::renderer::{RendererHostMsg, RendererMsg};
@@ -46,6 +46,9 @@ pub struct FakeRenderer {
     pub fullscreen_events: Vec<bool>,
     /// What the tab asked of whoever has the clipboard, or no longer asks.
     pub clipboard_events: Vec<ContentsEvent>,
+    /// The dialog an embedder has on the tab: the tab's as of the last
+    /// `ContentsEvent::JavaScriptDialogChanged`.
+    pub dialog: Option<JavaScriptDialog>,
 }
 
 /// A document the browser had the renderer commit, and the renderer did.
@@ -109,6 +112,7 @@ impl FakeRenderer {
             heard: Vec::new(),
             fullscreen_events: Vec::new(),
             clipboard_events: Vec::new(),
+            dialog: None,
         };
         renderer.settle();
         renderer
@@ -232,6 +236,7 @@ impl FakeRenderer {
             refused,
             fullscreen_events,
             clipboard_events,
+            dialog,
             ..
         } = self;
         match event {
@@ -279,7 +284,12 @@ impl FakeRenderer {
             | ContentsEvent::CspViolation { .. }
             | ContentsEvent::StorageAccessPrompt { .. }
             | ContentsEvent::StorageAccessPromptDismissed => {}
-            event => web_contents.on_navigation_event(hosts, event),
+            event => {
+                if matches!(event, ContentsEvent::JavaScriptDialogChanged) {
+                    *dialog = web_contents.javascript_dialog().cloned();
+                }
+                web_contents.on_navigation_event(hosts, event);
+            }
         }
     }
 }

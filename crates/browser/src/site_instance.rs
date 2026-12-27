@@ -1054,9 +1054,23 @@ impl RenderProcessHosts {
         changed
     }
 
+    /// `waiting`'s script waits in a dialog of `tab`, and no other
+    /// renderer's does.
+    pub(crate) fn set_dialog_of(&mut self, tab: TabId, waiting: Option<RendererId>) {
+        let now = Instant::now();
+        for (&renderer, hosted) in &mut self.hosts {
+            hosted.host.responsiveness_mut().dialog_open(
+                renderer,
+                tab,
+                waiting == Some(renderer),
+                now,
+            );
+        }
+    }
+
     /// When `renderer`'s wait that began at `since` counts from: none while
-    /// its script is paused under an attached DevTools session, or once it has
-    /// gone from the table.
+    /// its script waits in a dialog, or is paused under an attached DevTools
+    /// session, or once it has gone from the table.
     pub(crate) fn counted_from(&self, renderer: RendererId, since: Instant) -> Option<Instant> {
         let host = self.host_by_id(renderer)?;
         host.responsiveness().counted_from_with_session(

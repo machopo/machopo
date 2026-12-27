@@ -1556,6 +1556,15 @@ impl<'gc> Cx<'_, 'gc> {
         });
     }
 
+    /// `event` (`pagehide` or `unload`) is being dispatched to `document`'s
+    /// window, or none is any more (Blink's `load_event_progress_`, as
+    /// `Document::PageDismissalEventBeingDispatched` reads it).
+    pub fn set_dismissal_event(&self, document: NodeRef<'gc>, event: Option<crate::NameId>) {
+        self.ensure_document_data(document)
+            .dismissal_event
+            .set(event);
+    }
+
     /// Whether `document.write()`, `open()` and `close()` throw in
     /// `document` now (HTML's throw-on-dynamic-markup-insertion counter
     /// above 0): its parser is constructing a custom element, whose
@@ -2532,6 +2541,7 @@ pub(crate) fn new_document_data<'gc>() -> DocumentDataInit<'gc> {
         frame_loads: elise::External::new(RefCell::new(Vec::new())),
         owner_load: Cell::new(0),
         unload_counter: Cell::new(0),
+        dismissal_event: Cell::new(None),
         throw_on_dynamic_markup_insertion: Cell::new(0),
         write_depth: Cell::new(0),
         write_too_deep: Cell::new(false),

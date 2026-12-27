@@ -519,6 +519,19 @@ pub const MAX_FRAME_NAME_BYTES: usize = 64 * 1024;
 /// [`MAX_FRAME_NAME_BYTES`] UTF-8 bytes.
 pub type BoundedFrameName = BoundedString<MAX_FRAME_NAME_BYTES>;
 
+/// Maximum UTF-16 code-unit length of a JavaScript dialog's message, of
+/// `prompt()`'s default and of what the user entered in it (Blink's
+/// `kMaxMessageLength`, which Chromium has of the message alone).
+pub const MAX_DIALOG_TEXT_UTF16_UNITS: usize = 10 * 1024;
+
+/// Worst-case UTF-8 byte length of a string with at most
+/// [`MAX_DIALOG_TEXT_UTF16_UNITS`] UTF-16 code units.
+const MAX_DIALOG_TEXT_UTF8_BYTES: usize = checked_mul(MAX_DIALOG_TEXT_UTF16_UNITS, 3);
+
+/// Cross-process string of a JavaScript dialog's, capped at the UTF-8 bytes
+/// [`MAX_DIALOG_TEXT_UTF16_UNITS`] UTF-16 code units may take.
+pub type BoundedDialogText = BoundedString<MAX_DIALOG_TEXT_UTF8_BYTES>;
+
 /// Maximum UTF-8 byte length of an `<iframe srcdoc>` payload crossing the
 /// process boundary (16 MiB).
 pub const MAX_SRCDOC_BYTES: usize = 16 << 20;
@@ -553,6 +566,14 @@ pub type BoundedStorageString = BoundedString<MAX_STORAGE_ENTRY_UTF8_BYTES>;
 /// truncated prefix.
 pub fn bounded_frame_name(name: &str) -> BoundedFrameName {
     BoundedFrameName::try_new(name).unwrap_or_default()
+}
+
+/// Packs a JavaScript dialog's string for IPC: what is past
+/// [`MAX_DIALOG_TEXT_UTF16_UNITS`] is cut off, as Blink does a message
+/// (`TrimMessageIfNeeded`): a page doesn't notice, and no one reads that far.
+pub fn bounded_dialog_text(text: &str) -> BoundedDialogText {
+    BoundedDialogText::try_new(truncate_utf16_units(text, MAX_DIALOG_TEXT_UTF16_UNITS))
+        .unwrap_or_default()
 }
 
 /// Returns [`BLOCKED_URL`] as a [`BoundedUrl`].
@@ -1612,6 +1633,13 @@ mod tests {
         assert_eq!(truncate_utf16_units("a😀b", 2), "a");
         assert_eq!(truncate_utf16_units("a😀b", 3), "a😀");
         assert_eq!(truncate_utf16_units("a😀b", 4), "a😀b");
+        // A dialog's text, whose every character may take three bytes.
+        let longest = "字".repeat(MAX_DIALOG_TEXT_UTF16_UNITS);
+        assert_eq!(bounded_dialog_text(&longest).as_str(), longest);
+        assert_eq!(
+            bounded_dialog_text(&format!("{longest}字")).as_str(),
+            longest
+        );
         assert!(utf16_len_within("a😀b", 4));
         assert!(!utf16_len_within("a😀b", 3));
         assert!(utf16_len_within("a😀", 3));

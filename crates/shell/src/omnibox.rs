@@ -1,16 +1,16 @@
 //! The address bar's text field (`OmniboxViewViews`, a Views `Textfield`),
-//! a view of the toolbar. Editing is [`ui::SingleLineEditor`]: the caret,
-//! selection, deleting by character or word, and IME composition. Its text
-//! is laid out through `ui::text`, apart from Blink's, as Views uses
-//! `gfx::RenderText`, with the fonts the tree lends.
+//! a view of the toolbar. Editing is [`ui::TextInput`], as any text field's:
+//! the caret, selection, deleting by character or word, and IME
+//! composition. What is its own is the URL it goes back to, Enter that
+//! navigates, and its look.
 
 use compositor_paint::{DisplayItemList, PaintFlags, PaintOp};
 use gfx::{PointF, RRectF, RectF, SizeF};
 use ui::taffy::{AvailableSpace, Size};
 use ui::{
     Component, CreateCtx, Cursor, EventCtx, Handled, ImeEvent, Key, KeyEvent, MeasureCtx,
-    Modifiers, NamedKey, PaintCtx, PointerButton, PointerEvent, SingleLineEditor, TextContexts,
-    View,
+    Modifiers, NamedKey, PaintCtx, PointerButton, PointerEvent, TextContexts, TextInput,
+    TextInputColors, View,
 };
 
 use crate::chrome::{BrowserUi, UiMessage};
@@ -53,16 +53,10 @@ pub struct OmniboxProps {
 }
 
 pub struct Omnibox {
-    editor: SingleLineEditor,
+    input: TextInput,
     focused: bool,
     /// The URL shown while not editing, and what Escape goes back to.
     url: String,
-    /// How far the text is scrolled left to keep the caret in view.
-    scroll_x: f32,
-    /// The primary button is down in the field: moving selects.
-    selecting: bool,
-    /// Editing keys as on macOS, or not.
-    mac: bool,
     /// Width reserved on the right side for trailing action icons.
     trailing_inset: f32,
 }
@@ -71,18 +65,15 @@ impl Omnibox {
     /// Its text `font_size` CSS px.
     pub fn new(font_size: f32) -> Self {
         Self {
-            editor: SingleLineEditor::new(font_size),
+            input: TextInput::new(font_size, cfg!(target_os = "macos")),
             focused: false,
             url: String::new(),
-            scroll_x: 0.0,
-            selecting: false,
-            mac: cfg!(target_os = "macos"),
             trailing_inset: 0.0,
         }
     }
 
     pub fn text(&self) -> String {
-        self.editor.text().to_owned()
+        self.input.editor.text().to_owned()
     }
 
     pub fn is_focused(&self) -> bool {
@@ -90,18 +81,18 @@ impl Omnibox {
     }
 
     pub fn selected_text(&self) -> Option<&str> {
-        self.editor.selected_text()
+        self.input.editor.selected_text()
     }
 
     /// Editing keys as on macOS (`mac`) or as elsewhere.
     pub fn set_mac(&mut self, mac: bool) {
-        self.mac = mac;
+        self.input.set_mac(mac);
     }
 
     /// The page's URL, truncated to [`MAX_URL_DISPLAY_CHARS`] UTF-16 code
     /// units. Shown unless the user is editing. Whether the field shows
     /// anything differently.
-    pub fn set_url(&mut self, text: &mut TextContexts, url: &str) -> bool {
+    pub fn set_url(&mut self, _text: &mut TextContexts, url: &str) -> bool {
         let shown = display_url(url);
         if self.url == shown {
             return false;
@@ -110,53 +101,37 @@ impl Omnibox {
         if self.focused {
             return false;
         }
-        self.show_url(text);
+        self.input.show(&self.url);
         true
-    }
-
-    fn show_url(&mut self, _text: &mut TextContexts) {
-        self.editor.set_text(&self.url);
-        self.editor.move_to_text_start();
-        self.scroll_x = 0.0;
     }
 
     /// Focus, with everything selected (Cmd+L, or a click while
     /// unfocused), so typing replaces the URL.
     pub fn focus(&mut self, _text: &mut TextContexts) {
         self.focused = true;
-        self.editor.select_all();
+        self.input.editor.select_all();
     }
 
     /// Focus goes elsewhere (the page): the URL comes back.
-    pub fn blur(&mut self, text: &mut TextContexts) {
+    pub fn blur(&mut self, _text: &mut TextContexts) {
         self.focused = false;
-        self.selecting = false;
-        self.editor.clear_compose();
-        self.show_url(text);
+        self.input.mouse_up();
+        self.input.show(&self.url);
     }
 
     /// The primary button went down at `point`, in the text's coordinates
     /// (see [`Omnibox::paint_text`]), the field already focused: it places
     /// the caret and starts selecting.
     pub fn mouse_down(&mut self, text: &mut TextContexts, point: PointF, shift: bool) {
-        let x = point.x + self.scroll_x;
-        if shift {
-            self.editor.shift_click_extension(text, x);
-        } else {
-            self.editor.move_to_point(text, x);
-        }
-        self.selecting = true;
+        self.input.mouse_down(text, point, shift);
     }
 
     pub fn mouse_move(&mut self, text: &mut TextContexts, point: PointF) {
-        if self.selecting {
-            let x = point.x + self.scroll_x;
-            self.editor.extend_selection_to_point(text, x);
-        }
+        self.input.mouse_move(text, point);
     }
 
     pub fn mouse_up(&mut self) {
-        self.selecting = false;
+        self.input.mouse_up();
     }
 
     /// A key while focused (listed for users in the crate's README.md,
@@ -170,102 +145,20 @@ impl Omnibox {
         modifiers: Modifiers,
         clipboard: Option<&mut (dyn Clipboard + 'static)>,
     ) -> KeyResult {
-        let mac = self.mac;
-        let shift = modifiers.shift;
-        // Cmd on macOS, Ctrl elsewhere: select all, copy, cut, paste.
-        let primary = if mac { modifiers.meta } else { modifiers.ctrl };
-        // A word at a time: Option on macOS, Ctrl elsewhere.
-        let word = if mac { modifiers.alt } else { modifiers.ctrl };
-        // To the line's end: Cmd+arrow on macOS.
-        let line = mac && modifiers.meta;
         match key {
-            Key::Named(NamedKey::Enter) => {
-                return KeyResult::Navigate(self.editor.text().to_owned());
-            }
+            Key::Named(NamedKey::Enter) => KeyResult::Navigate(self.text()),
             Key::Named(NamedKey::Escape) => {
-                self.editor.set_text(&self.url);
-                self.editor.select_all();
+                self.input.editor.set_text(&self.url);
+                self.input.editor.select_all();
+                KeyResult::Handled
             }
-            Key::Named(NamedKey::Backspace) => match () {
-                _ if line => {
-                    self.editor.select_to_line_start();
-                    self.editor.delete_selection();
-                }
-                _ if word => self.editor.backdelete_word(),
-                _ => self.editor.backdelete(),
-            },
-            Key::Named(NamedKey::Delete) => match () {
-                _ if line => {
-                    self.editor.select_to_line_end();
-                    self.editor.delete_selection();
-                }
-                _ if word => self.editor.delete_word(),
-                _ => self.editor.delete(),
-            },
-            Key::Named(NamedKey::ArrowLeft) => match (shift, line, word) {
-                (true, true, _) => self.editor.select_to_line_start(),
-                (true, _, true) => self.editor.select_word_left(text),
-                (true, _, _) => self.editor.select_left(text),
-                (false, true, _) => self.editor.move_to_line_start(),
-                (false, _, true) => self.editor.move_word_left(text),
-                (false, _, _) => self.editor.move_left(text),
-            },
-            Key::Named(NamedKey::ArrowRight) => match (shift, line, word) {
-                (true, true, _) => self.editor.select_to_line_end(),
-                (true, _, true) => self.editor.select_word_right(text),
-                (true, _, _) => self.editor.select_right(text),
-                (false, true, _) => self.editor.move_to_line_end(),
-                (false, _, true) => self.editor.move_word_right(text),
-                (false, _, _) => self.editor.move_right(text),
-            },
-            Key::Named(NamedKey::Home) if shift => self.editor.select_to_line_start(),
-            Key::Named(NamedKey::Home) => self.editor.move_to_line_start(),
-            Key::Named(NamedKey::End) if shift => self.editor.select_to_line_end(),
-            Key::Named(NamedKey::End) => self.editor.move_to_line_end(),
             // Chrome's omnibox moves through suggestions; there are none.
-            Key::Named(NamedKey::ArrowUp | NamedKey::ArrowDown) => {}
-            Key::Character(c) if primary => match c.to_lowercase().as_str() {
-                "a" => self.editor.select_all(),
-                "c" => {
-                    if let (Some(selected), Some(clipboard)) =
-                        (self.editor.selected_text(), clipboard)
-                    {
-                        clipboard.write(selected);
-                    }
-                }
-                "x" => {
-                    if let (Some(selected), Some(clipboard)) =
-                        (self.editor.selected_text(), clipboard)
-                    {
-                        clipboard.write(selected);
-                        self.editor.delete_selection();
-                    }
-                }
-                "v" => {
-                    if let Some(pasted) = clipboard.and_then(|clipboard| clipboard.read()) {
-                        // One line, as Chrome's omnibox makes it.
-                        let line: String = pasted
-                            .chars()
-                            .map(|c| if c == '\n' || c == '\r' { ' ' } else { c })
-                            .collect();
-                        self.editor.insert_or_replace_selection(line.trim());
-                    }
-                }
-                _ => return KeyResult::Ignored,
-            },
-            _ => match typed {
-                // Ctrl or Cmd with a key types nothing.
-                Some(typed)
-                    if !modifiers.ctrl
-                        && !modifiers.meta
-                        && !typed.chars().any(char::is_control) =>
-                {
-                    self.editor.insert_or_replace_selection(typed);
-                }
-                _ => return KeyResult::Ignored,
+            Key::Named(NamedKey::ArrowUp | NamedKey::ArrowDown) => KeyResult::Handled,
+            _ => match self.input.key(text, key, typed, modifiers, clipboard) {
+                Handled::Yes => KeyResult::Handled,
+                Handled::No => KeyResult::Ignored,
             },
         }
-        KeyResult::Handled
     }
 
     /// `Ime::Preedit`: text being composed, shown underlined in place;
@@ -276,29 +169,22 @@ impl Omnibox {
         composed: &str,
         cursor: Option<(usize, usize)>,
     ) {
-        if composed.is_empty() {
-            self.editor.clear_compose();
-        } else {
-            self.editor.set_compose(composed, cursor);
-        }
+        self.input.preedit(composed, cursor);
     }
 
     /// `Ime::Commit`: text the input method finished.
     pub fn commit(&mut self, _text: &mut TextContexts, committed: &str) {
-        self.editor.clear_compose();
-        self.editor.insert_or_replace_selection(committed);
+        self.input.commit(committed);
     }
 
     /// Where the IME's candidate window should avoid, in the text's
     /// coordinates.
     pub fn ime_cursor_area(&mut self, text: &mut TextContexts) -> RectF {
-        let area = self.editor.ime_cursor_area(text);
-        RectF::new(area.x - self.scroll_x, area.y, area.width, area.height)
+        self.input.ime_cursor_area(text)
     }
 
-    /// Paints the field's text into `area` (its top left is the text's
-    /// origin; the text is centred vertically and clipped to it): the
-    /// selection, the glyphs, the IME's underline and the caret.
+    /// Paints the field's text into `area`, in the theme's colors
+    /// ([`TextInput::paint`]).
     pub fn paint_text(
         &mut self,
         text: &mut TextContexts,
@@ -306,72 +192,11 @@ impl Omnibox {
         list: &mut DisplayItemList,
         area: RectF,
     ) {
-        let color = theme.color(ColorToken::FieldText);
-        self.editor.refresh_layout(text);
-        let layout = self.editor.try_layout().expect("just laid out");
-        let top = area.y + ((area.height - layout.height()) / 2.0).round();
-        // Keep the caret in view.
-        if self.focused {
-            if let Some(caret) = self.editor.cursor_geometry(1.0) {
-                let x = caret.x;
-                if x - self.scroll_x > area.width - 1.0 {
-                    self.scroll_x = x - area.width + 1.0;
-                } else if x < self.scroll_x {
-                    self.scroll_x = x;
-                }
-            }
-        } else {
-            self.scroll_x = 0.0;
-        }
-        let origin = PointF::new(area.x - self.scroll_x, top);
-        let at = |r: RectF| RectF::new(origin.x + r.x, origin.y + r.y, r.width, r.height);
-        list.push_op(PaintOp::Save);
-        list.push_op(PaintOp::ClipRect {
-            rect: area,
-            anti_alias: false,
-        });
-        if self.focused {
-            for rect in self.editor.selection_geometry() {
-                let rect = at(rect);
-                list.push(
-                    PaintOp::DrawRect {
-                        rect,
-                        flags: PaintFlags::fill(theme.color(ColorToken::FieldSelection)),
-                    },
-                    Some(rect),
-                );
-            }
-        }
-        ui::text::paint_glyphs(list, layout, origin, color);
-        // Under the text being composed, a line.
-        for rect in self.editor.compose_geometry() {
-            let underline = RectF::new(
-                origin.x + rect.x,
-                origin.y + rect.bottom() - 1.0,
-                rect.width,
-                1.0,
-            );
-            list.push(
-                PaintOp::DrawRect {
-                    rect: underline,
-                    flags: PaintFlags::fill(color),
-                },
-                Some(underline),
-            );
-        }
-        if self.focused
-            && let Some(caret) = self.editor.cursor_geometry(1.0)
-        {
-            let rect = at(caret);
-            list.push(
-                PaintOp::DrawRect {
-                    rect,
-                    flags: PaintFlags::fill(color),
-                },
-                Some(rect),
-            );
-        }
-        list.push_op(PaintOp::Restore);
+        let colors = TextInputColors {
+            text: theme.color(ColorToken::FieldText),
+            selection: theme.color(ColorToken::FieldSelection),
+        };
+        self.input.paint(text, list, area, self.focused, colors);
     }
 }
 
@@ -480,7 +305,7 @@ impl View<BrowserUi> for Omnibox {
                 }
                 Handled::Yes
             }
-            PointerEvent::Move { .. } if self.selecting => {
+            PointerEvent::Move { .. } if self.input.is_selecting() => {
                 self.mouse_move(ctx.text(), in_text);
                 ctx.request_paint();
                 Handled::Yes
@@ -710,11 +535,11 @@ mod tests {
         field.focus();
         field.type_text("a");
         field.omnibox.preedit(&mut field.text, "ㄗˋ", Some((0, 0)));
-        assert!(field.omnibox.editor.is_composing());
+        assert!(field.omnibox.input.editor.is_composing());
         field.omnibox.preedit(&mut field.text, "", None);
         field.omnibox.commit(&mut field.text, "字");
         assert_eq!(field.text(), "a字");
-        assert!(!field.omnibox.editor.is_composing());
+        assert!(!field.omnibox.input.editor.is_composing());
     }
 
     #[test]
@@ -811,6 +636,54 @@ mod tests {
                 .iter()
                 .any(|op| matches!(op, PaintOp::DrawGlyphs { .. }))
         );
+    }
+
+    #[test]
+    fn up_and_down_are_the_fields_and_escape_selects_the_url_again() {
+        let mut field = Field::new("https://a.test/", true);
+        field.focus();
+        for key in [NamedKey::ArrowUp, NamedKey::ArrowDown] {
+            assert_eq!(field.named(key, NONE), KeyResult::Handled);
+            assert_eq!(field.omnibox.selected_text(), Some("https://a.test/"));
+        }
+        assert_eq!(field.named(NamedKey::Tab, NONE), KeyResult::Ignored);
+        // Escape selects the URL it goes back to, as the focus did.
+        field.type_text("b");
+        assert_eq!(field.named(NamedKey::Escape, NONE), KeyResult::Handled);
+        assert_eq!(field.omnibox.selected_text(), Some("https://a.test/"));
+    }
+
+    #[test]
+    fn text_and_selection_have_the_fields_colors_and_a_press_ends_with_the_focus() {
+        let mut field = Field::new("abc", true);
+        field.focus();
+        let theme = BrowserTheme::light();
+        let mut list = DisplayItemList::new();
+        let area = RectF::new(0.0, 0.0, 100.0, 30.0);
+        field
+            .omnibox
+            .paint_text(&mut field.text, &theme, &mut list, area);
+        let colors: Vec<_> = list
+            .ops()
+            .iter()
+            .filter_map(|op| match op {
+                PaintOp::DrawRect { flags, .. } | PaintOp::DrawGlyphs { flags, .. } => {
+                    Some(flags.color)
+                }
+                _ => None,
+            })
+            .collect();
+        let text = theme.color(ColorToken::FieldText);
+        let selection = theme.color(ColorToken::FieldSelection);
+        assert_eq!(colors, [selection, text, text], "selection, glyphs, caret");
+        // The focus lost with the button down: moving selects nothing.
+        let press = PointF::new(0.0, 5.0);
+        field.omnibox.mouse_down(&mut field.text, press, false);
+        field.omnibox.blur(&mut field.text);
+        field
+            .omnibox
+            .mouse_move(&mut field.text, PointF::new(90.0, 5.0));
+        assert_eq!(field.omnibox.selected_text(), None);
     }
 
     #[test]

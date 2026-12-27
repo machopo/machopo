@@ -4085,3 +4085,446 @@ fn main_root_cannot_spoof_devtools_message_and_fallback_sink_ticks_out() {
 
     window.close();
 }
+
+/// Each of its buttons, 100x40 from 20 below the page's top 400, opens a
+/// dialog and says what it was told. Every key that comes to the page is
+/// told after that. The title says whether the page has the focus, and where
+/// in it. Enter in the text field opens one too.
+const DIALOGS: &str = "<!DOCTYPE html>
+     <style>html, body { margin: 0; background: green; height: 100% }
+       button { position: fixed; top: 420px; width: 100px; height: 40px }</style>
+     <button id=confirm style='left: 20px'></button>
+     <button id=prompt style='left: 140px'></button>
+     <button id=twice style='left: 260px'></button>
+     <button id=later style='left: 380px'></button>
+     <select id=list style='position: fixed; left: 500px; top: 420px; width: 100px; height: 40px'>
+       <option>one<option>two</select>
+     <input id=field style='position: fixed; left: 620px; top: 420px; width: 40px; height: 30px'>
+     <div id=out>ready</div>
+     <script>
+       let log = '';
+       const out = document.getElementById('out');
+       const tell = text => { out.textContent = text; log = ''; };
+       const on = (id, run) => document.getElementById(id).addEventListener('click', run);
+       on('confirm', () => tell('confirm ' + confirm('Sure?')));
+       on('prompt', () => {
+         const name = prompt('Name?', 'abc');
+         tell(name !== null && name.length > 20 ? 'prompt of ' + name.length : 'prompt ' + name);
+       });
+       on('twice', () => { alert('one'); alert('two'); tell('twice'); });
+       on('later', () => setTimeout(() => { alert('late'); tell('later'); }, 0));
+       document.getElementById('list').addEventListener('mousedown',
+         () => setTimeout(() => { alert('over the list'); tell('list'); }, 300));
+       document.getElementById('field').addEventListener('keydown',
+         event => { if (event.key === 'Enter') tell('field ' + confirm('Field?')); });
+       const where = () => {
+         document.title = document.hasFocus() + ' ' + document.activeElement.id;
+       };
+       for (const type of ['focus', 'blur', 'focusin']) addEventListener(type, where);
+       const say = event => { log += ' ' + event.type + ':' + event.key; out.textContent = log; };
+       addEventListener('keydown', say);
+       addEventListener('keyup', say);
+     </script>";
+
+impl Window {
+    /// 800x600, the dialogs pages open shown, with `url` loaded.
+    fn with_dialogs(url: &str) -> Self {
+        let mut window = Self::open(Size::new(800, 600), 1.0);
+        window.view.set_javascript_dialogs_override(Some(true));
+        window.load(url);
+        window.until_pixel(700, 500, GREEN);
+        window
+    }
+
+    /// Until the window shows a dialog, or none: script waits in it, so
+    /// nothing can be asked of the page.
+    fn until_dialog(&mut self, shown: bool) {
+        let start = Instant::now();
+        while self.view.javascript_dialog().is_some() != shown {
+            assert!(start.elapsed() < TIMEOUT, "a dialog is shown: {shown}");
+            while let Ok(msg) = self.viz.try_recv() {
+                self.viz_message(msg);
+            }
+            self.send_begin_frames();
+            if let Ok((tab, event)) = self.host.recv_timeout(Duration::from_millis(5)) {
+                self.view.on_contents_event(tab, event);
+            }
+        }
+    }
+
+    /// Presses the page's button there, and waits for the dialog.
+    fn open_dialog(&mut self, x: f32) {
+        self.click(x, TOP + 440.0);
+        self.until_dialog(true);
+    }
+
+    fn message(&self) -> &str {
+        &self.view.javascript_dialog().expect("a dialog").message
+    }
+
+    fn click_dialog(&mut self, button: &str) {
+        let rect = self.view.javascript_dialog_button_rect(button).unwrap();
+        self.click(rect.x + rect.width / 2.0, rect.y + rect.height / 2.0);
+    }
+}
+
+const CONFIRM: f32 = 70.0;
+const PROMPT: f32 = 190.0;
+const TWICE: f32 = 310.0;
+const LATER: f32 = 430.0;
+const LIST: f32 = 550.0;
+const FIELD: f32 = 640.0;
+
+#[test]
+fn a_dialog_is_over_the_page_and_the_toolbar() {
+    let server = server(&[("/", DIALOGS)]);
+    let mut window = Window::with_dialogs(&server.url("/"));
+    assert_eq!(window.view.javascript_dialog_rect(), None);
+    window.open_dialog(CONFIRM);
+    let white = [255, 255, 255, 255];
+    let card = window.view.javascript_dialog_rect().unwrap();
+    let (x, right) = (card.x as u32, card.right() as u32);
+    // Over the toolbar's last rows, and then over the page.
+    assert_eq!(window.pixel(x + 40, TOP as u32 - 2), white);
+    assert_eq!(window.pixel(x + 40, TOP as u32 + 2), white);
+    assert_eq!(window.pixel(x + 2, card.bottom() as u32 - 12), white);
+    // The page is around it, below its shadow.
+    assert_eq!(window.pixel(x - 40, TOP as u32 + 2), GREEN);
+    assert_eq!(window.pixel(right + 40, TOP as u32 + 2), GREEN);
+    // In the dark.
+    window.view.set_color_mode(ColorMode::Dark);
+    assert_eq!(window.pixel(x + 40, TOP as u32 + 2), [41, 42, 45, 255]);
+    window.view.set_color_mode(ColorMode::Light);
+    // Answered, it goes, and the page is as it was.
+    window.click_dialog(shell::javascript_dialog::OK);
+    assert!(window.view.javascript_dialog().is_none());
+    assert_eq!(window.view.javascript_dialog_rect(), None);
+    window.until_out(TabId(0), "confirm true");
+    assert_eq!(window.pixel(x + 40, TOP as u32 + 40), GREEN);
+    window.open_dialog(CONFIRM);
+    window.click_dialog(shell::javascript_dialog::CANCEL);
+    window.until_out(TabId(0), "confirm false");
+    window.close();
+}
+
+#[test]
+fn a_dialog_has_the_keys_and_then_the_page_has_them() {
+    let server = server(&[("/", DIALOGS)]);
+    let mut window = Window::with_dialogs(&server.url("/"));
+    window.open_dialog(CONFIRM);
+    window.key(NamedKey::Tab);
+    window.type_text("x");
+    window.key(NamedKey::Escape);
+    window.until_out(TabId(0), "confirm false");
+    // Neither the key that closed it going up nor those before came to the
+    // page; the next one does.
+    window.type_text("b");
+    window.until_out(TabId(0), " keydown:b keyup:b");
+    // Enter held on: the second dialog isn't answered by it.
+    window.open_dialog(TWICE);
+    assert_eq!(window.message(), "one");
+    let enter = shell::keyboard::KeyInput::press(Key::Named(NamedKey::Enter), None);
+    window.view.key(&enter);
+    window.until_dialog(false);
+    window.until_dialog(true);
+    assert_eq!(window.message(), "two");
+    let held = shell::keyboard::KeyInput {
+        repeat: true,
+        ..enter.clone()
+    };
+    window.view.key(&held);
+    window.view.key(&held);
+    window.view.key(&enter.release());
+    assert_eq!(window.message(), "two");
+    window.key(NamedKey::Enter);
+    window.until_out(TabId(0), "twice");
+    window.close();
+}
+
+#[test]
+fn a_prompts_field_takes_what_is_typed_and_composed() {
+    let server = server(&[("/", DIALOGS), ("/before", GREEN_PAGE)]);
+    let mut window = Window::with_dialogs(&server.url("/before"));
+    window.load(&server.url("/"));
+    window.open_dialog(PROMPT);
+    let card = window.view.javascript_dialog_rect().unwrap();
+    let at = window.view.ime_area().expect("where it is composed");
+    assert!(card.contains(PointF::new(at.x, at.y)), "{at:?} in {card:?}");
+    window
+        .view
+        .pointer_moved(PointF::new(at.x + 1.0, at.y + 1.0));
+    assert_eq!(window.view.cursor(), CursorType::IBeam);
+    // What is composed goes over the default, all of it selected.
+    window.view.ime_preedit("ming ming", Some((9, 9)));
+    let composing = window.view.ime_area().unwrap();
+    assert!(composing.width > at.width, "{composing:?} after {at:?}");
+    window.view.ime_preedit("", None);
+    window.view.ime_commit("名");
+    window.type_text("a");
+    // On macOS, Cmd+Left is the start of the field, not the page before.
+    window.view.set_modifiers(ModifiersState::SUPER);
+    window.key(NamedKey::ArrowLeft);
+    window.view.set_modifiers(ModifiersState::empty());
+    window.type_text("b");
+    window.key(NamedKey::Enter);
+    window.until_out(TabId(0), "prompt b名a");
+    // As much of it as a dialog's text may be, in UTF-16.
+    window.open_dialog(PROMPT);
+    window.view.ime_commit(&"𝒳".repeat(6000));
+    window.key(NamedKey::Enter);
+    window.until_out(TabId(0), "prompt of 10240");
+    // Off the field, there is nothing to compose in, and Cmd+Left goes back:
+    // the dialog goes with its page.
+    window.open_dialog(PROMPT);
+    window.key(NamedKey::Tab);
+    assert_eq!(window.view.ime_area(), None);
+    window.view.set_modifiers(ModifiersState::SUPER);
+    window.key(NamedKey::ArrowLeft);
+    window.view.set_modifiers(ModifiersState::empty());
+    window.until_dialog(false);
+    window.until_loaded();
+    assert_eq!(window.url(), Some(server.url("/before").as_str()));
+    // Nor is there on a confirm's buttons, over a page's text field.
+    window.load(&server.url("/"));
+    window.click(FIELD, TOP + 435.0);
+    window.until_out(TabId(0), "ready");
+    assert!(window.view.ime_area().is_some(), "in the page's field");
+    window.key(NamedKey::Enter);
+    window.until_dialog(true);
+    assert_eq!(window.view.ime_area(), None);
+    window.key(NamedKey::Enter);
+    window.close();
+}
+
+#[test]
+fn the_address_field_gives_the_keys_back_to_the_dialog() {
+    let server = server(&[("/", DIALOGS)]);
+    let mut window = Window::with_dialogs(&server.url("/"));
+    window.open_dialog(PROMPT);
+    window.shortcut("l");
+    assert!(window.view.omnibox().is_focused());
+    let at = window.view.ime_area().unwrap();
+    assert!(at.y < TOP, "in the address field: {at:?}");
+    window.type_text("q");
+    assert_eq!(window.field_text(), "q");
+    // Tab goes to the dialog, not into the page.
+    window.key(NamedKey::Tab);
+    assert!(!window.view.omnibox().is_focused());
+    window.type_text("w");
+    // A press on the page is the dialog's to ignore, the keys stay with it.
+    window.click(20.0, TOP + 300.0);
+    window.type_text("e");
+    window.key(NamedKey::Enter);
+    window.until_out(TabId(0), "prompt we");
+    // What had the focus in the page still has it.
+    assert_eq!(window.view.web_contents().title(), "true prompt");
+    window.close();
+}
+
+/// A renderer that draws while the dialog is over it (its alert didn't wait:
+/// the tab was behind), and one that opens it while its list is shown.
+#[test]
+fn a_dialog_goes_with_its_tab_and_closes_the_list() {
+    let server = server(&[("/", DIALOGS), ("/blue", BLUE_PAGE)]);
+    let mut window = Window::with_dialogs(&server.url("/"));
+    window.click(LIST, TOP + 440.0);
+    window.until(|msg| matches!(msg, RendererHostMsg::ShowPopupMenu { .. }));
+    assert!(window.view.popup_menu().is_some());
+    window.until_dialog(true);
+    assert!(window.view.popup_menu().is_none());
+    window.key(NamedKey::Enter);
+    window.until_out(TabId(0), "list");
+    // The tab shown is another one, which opens none.
+    window.open_dialog(LATER);
+    window.shortcut("t");
+    assert!(window.view.javascript_dialog().is_none());
+    window.load(&server.url("/blue"));
+    window.until_pixel(700, 500, BLUE);
+    assert_eq!(window.pixel(400, TOP as u32 + 20), BLUE);
+    // The page went on; its alert is there still.
+    window.view.activate(TabId(0));
+    assert_eq!(window.message(), "late");
+    window.until_out(TabId(0), "later");
+    assert_eq!(window.message(), "late");
+    // Though it goes on, it hasn't the focus: the dialog has.
+    let title = |window: &Window| window.view.web_contents().title().to_owned();
+    assert_eq!(title(&window), "false later");
+    // Closed by something else than the user, it goes at once. (The page,
+    // which didn't wait for it, has nothing to say to that.)
+    let id = window.view.javascript_dialog().unwrap().id;
+    window
+        .view
+        .contents_mut(TabId(0))
+        .unwrap()
+        .respond_javascript_dialog(id, protocol::renderer::JavaScriptDialogReply::Canceled);
+    loop {
+        let (tab, event) = window.host.recv_timeout(TIMEOUT).expect("it is told");
+        let changed = matches!(event, ContentsEvent::JavaScriptDialogChanged);
+        window.view.on_contents_event(tab, event);
+        if changed {
+            break;
+        }
+    }
+    assert!(window.view.javascript_dialog().is_none());
+    window.until_out(TabId(0), "later");
+    assert_eq!(title(&window), "true later");
+    window.close();
+}
+
+#[test]
+fn bubbles_and_the_floating_sidebar_are_over_a_dialog() {
+    let page = format!("{DIALOGS}<script>open('/green')</script>");
+    let server = server(&[("/", &page), ("/green", GREEN_PAGE)]);
+    let mut window = Window::open(Size::new(800, 600), 1.0);
+    window.view.set_javascript_dialogs_override(Some(true));
+    window.view.set_block_popups_override(Some(true));
+    window.load(&server.url("/"));
+    window.open_dialog(LATER);
+    let ok = window
+        .view
+        .javascript_dialog_button_rect(shell::javascript_dialog::OK)
+        .unwrap();
+    // The button's blue, right of its text.
+    let (x, y) = (ok.right() - 8.0, ok.y + ok.height / 2.0);
+    let button = window.pixel(x as u32, y as u32);
+    assert_eq!(button, [26, 115, 232, 255]);
+    let indicator = window.view.popup_indicator_rect().expect("the indicator");
+    let on_indicator = (indicator.x + 12.0, indicator.y + 12.0);
+    window.click(on_indicator.0, on_indicator.1);
+    let bubble = window.view.popup_bubble_rect().expect("the bubble");
+    assert!(bubble.contains(PointF::new(x, y)), "{bubble:?} over {ok:?}");
+    assert_ne!(window.pixel(x as u32, y as u32), button);
+    window.key(NamedKey::Escape);
+    assert!(!window.view.is_popup_bubble_open());
+    assert_eq!(window.message(), "late");
+    // The sidebar, over the page and what is on it.
+    window.view.pointer_moved(PointF::new(500.0, 500.0));
+    window.toggle_sidebar();
+    toggle_collapsed(&mut window);
+    let card = window.view.javascript_dialog_rect().unwrap();
+    let new_tab = PointF::new(200.0, 100.0);
+    assert!(card.contains(new_tab), "{card:?}");
+    // Viz waits this long for the page's frame of its new size, which comes
+    // only once the dialog is answered.
+    let start = Instant::now();
+    while window.try_pixel(200, 100) != Some([255, 255, 255, 255]) {
+        assert!(start.elapsed() < TIMEOUT, "the card moves with the page");
+        window.display.tick_deadlines();
+    }
+    window.view.pointer_moved(PointF::new(2.0, 300.0));
+    window.until_pixel(200, 124, SIDEBAR);
+    window.click(new_tab.x, new_tab.y);
+    assert_eq!(window.view.tab_count(), 2);
+    window.close();
+}
+
+/// Its title says when its script has gone on.
+const ALERT: &str = "<!DOCTYPE html><title>before</title>
+     <script>alert('Hi'); document.title = 'after'</script>";
+
+fn until_after(window: &mut Window, tab: TabId) {
+    let start = Instant::now();
+    while window.view.contents(tab).unwrap().title() != "after" {
+        assert!(start.elapsed() < TIMEOUT, "{tab:?}'s script goes on");
+        window.until(|_| true);
+    }
+}
+
+/// However a tab is opened, its page's dialogs are shown, or not, as the
+/// window is told.
+#[test]
+fn every_tab_of_the_window_shows_dialogs() {
+    tabs_opened_every_way(true);
+}
+
+#[test]
+fn no_tab_of_the_window_shows_dialogs() {
+    tabs_opened_every_way(false);
+}
+
+fn tabs_opened_every_way(shown: bool) {
+    let opener = "<!DOCTYPE html><style>html, body { margin: 0; background: green; height: 100% }
+           a, div { display: block; height: 50px }</style>
+         <a href='/alert' target=_blank rel=opener></a><a href='/alert' target=_blank></a>
+         <a href='/alert'></a>";
+    let server = server(&[("/", opener), ("/alert", ALERT)]);
+    let mut window = Window::open(Size::new(800, 600), 1.0);
+    // The last it is told counts, for the tab there already too.
+    window.view.set_javascript_dialogs_override(Some(!shown));
+    window.view.set_javascript_dialogs_override(Some(shown));
+    window.view.navigate(&server.url("/alert"));
+    if shown {
+        window.until_dialog(true);
+        window.key(NamedKey::Enter);
+    }
+    until_after(&mut window, TabId(0));
+    // `window.open` with its opener and without; behind, by the middle
+    // button; and by the keyboard.
+    for way in 0..4 {
+        window.view.activate(TabId(0));
+        window.load(&server.url("/"));
+        let tabs = window.view.tab_count();
+        match way {
+            0 => window.click(10.0, TOP + 25.0),
+            1 => window.click(10.0, TOP + 75.0),
+            2 => {
+                window.view.pointer_moved(PointF::new(10.0, TOP + 125.0));
+                window.view.mouse_input(MouseButton::Middle, true);
+                window.view.mouse_input(MouseButton::Middle, false);
+            }
+            _ => {
+                window.shortcut("t");
+                window.view.navigate(&server.url("/alert"));
+            }
+        }
+        let start = Instant::now();
+        while window.view.tab_count() == tabs {
+            assert!(start.elapsed() < TIMEOUT, "way {way} opens a tab");
+            window.until(|_| true);
+        }
+        let tab = if way == 2 {
+            let mut tabs = window.view.tabs().map(|contents| contents.tab());
+            tabs.find(|tab| *tab != TabId(0)).unwrap()
+        } else {
+            window.view.web_contents().tab()
+        };
+        window.view.activate(tab);
+        if shown {
+            window.until_dialog(true);
+            assert_eq!(window.message(), "Hi", "way {way}");
+            window.key(NamedKey::Enter);
+        }
+        until_after(&mut window, tab);
+        assert!(window.view.javascript_dialog().is_none(), "way {way}");
+        window.shortcut("w");
+    }
+    window.close();
+}
+
+/// Beside the tab shown, a page would wait for an answer nobody is asked
+/// for: it opens none, whatever the window is told.
+#[test]
+fn a_page_beside_the_tab_shown_opens_no_dialog() {
+    let server = server(&[("/alert", ALERT)]);
+    // As it was made: nor does this one.
+    let mut window = Window::open(Size::new(800, 600), 1.0);
+    window.view.set_javascript_dialogs_override(None);
+    window.view.navigate(&server.url("/alert"));
+    until_after(&mut window, TabId(0));
+    let mut beside = start_contents(
+        window.view.hosts_mut(),
+        SECOND,
+        &window.viz_tx,
+        &window.host_tx,
+    );
+    beside.set_javascript_dialogs_enabled(true);
+    window.view.set_javascript_dialogs_override(Some(true));
+    window.view.set_layout(Some(side_by_side_layout(false)));
+    window.view.add_web_view(beside);
+    let url = server.url("/alert");
+    window
+        .view
+        .update_contents(SECOND, |contents, hosts| contents.navigate(hosts, url));
+    until_after(&mut window, SECOND);
+    window.close();
+}

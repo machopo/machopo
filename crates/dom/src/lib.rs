@@ -838,6 +838,9 @@ pub struct DocumentData {
     /// (`window`'s `unloading`), while which it makes no child frame and
     /// navigates nowhere.
     pub(crate) unload_counter: Cell<u32>,
+    /// The one of the two being dispatched now (`page`'s
+    /// `page_dismissal_event`).
+    pub(crate) dismissal_event: Cell<Option<NameId>>,
     /// HTML's throw-on-dynamic-markup-insertion counter: above 0 while
     /// its parser constructs a custom element, or runs what upgrades one
     /// it was written (`window`'s `throws_on_dynamic_markup_insertion`).

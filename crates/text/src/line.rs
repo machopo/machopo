@@ -48,6 +48,12 @@ pub struct ShapedLine {
 }
 
 impl ShapedLine {
+    /// The text it is of.
+    #[inline]
+    pub fn text(&self) -> &str {
+        &self.text
+    }
+
     /// Total line height (`ascent + descent + leading`).
     #[inline]
     pub fn height(&self) -> f32 {

@@ -1815,6 +1815,7 @@ impl RendererSender {
         | RendererMsg::FontFiles { request_id, .. }
         | RendererMsg::FontUniqueName { request_id, .. }
         | RendererMsg::NewWindowCreated { request_id, .. }
+        | RendererMsg::ModalDialogClosed { request_id, .. }
         | RendererMsg::SyncResourceResponse { request_id, .. } = msg
         {
             return scheduler.post_reply(request_id, msg).map(drop);
