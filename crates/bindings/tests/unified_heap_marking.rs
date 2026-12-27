@@ -238,9 +238,10 @@ fn a_chain_of_wrappers_through_incremental_markings() {
         env.markings.get() > 0,
         "V8 ran markings of the heap meanwhile"
     );
-    // (Bounded generously, for the same reason.)
+    // (Bounded generously, for the same reason: a debug V8 takes about 200
+    // rounds on an M4.)
     let markings = env.markings.get();
-    for _ in 0..200 {
+    for _ in 0..2000 {
         if env.markings.get() > markings {
             break;
         }
