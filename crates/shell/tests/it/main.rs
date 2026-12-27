@@ -32,6 +32,7 @@ mod devtools_overlay;
 mod documents;
 mod event_loop;
 mod eventsource;
+mod executable;
 mod fetch;
 mod file_reader;
 mod focus;

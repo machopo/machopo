@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Machopo
+GenericName=Web Browser
+Comment=An experimental web browser
+Exec=machopo %u
+Icon=machopo
+Terminal=false
+Categories=Network;WebBrowser;
+StartupWMClass=machopo

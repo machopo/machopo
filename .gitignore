@@ -4,4 +4,5 @@
 **/target/
 *.png
 !tests/**/*.png
+!resources/icon/*.png
 __pycache__/

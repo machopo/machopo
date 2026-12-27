@@ -22,7 +22,17 @@
 | 去掉除錯資訊（`strip -S`） | 159.9 MB | 54.9 MB | |
 | 符號也去掉（`strip`） | 126.3 MB | 51.0 MB | 34.0 MB |
 
-machopo 的原始碼（`git archive`，gzip）是 24.3 MB，每個 Release 都要附。Windows 和 Linux 沒有量。GitHub 的限制是每個檔案 2 GiB、每個 Release 1000 個檔案，總大小和流量沒有上限，所以舊的不用清。
+machopo 的原始碼（`git archive`，gzip）是 24.3 MB，每個 Release 都要附。
+
+2026-12-27，runner 編的 `perf` build（有 ANGLE，沒有 H.264 和 AAC）：
+
+| | 原樣 | 去掉除錯資訊 | 再 gzip -9 |
+| --- | --- | --- | --- |
+| macOS | 169.6 MB | 158.4 MB | 54.3 MB |
+| Windows | 152.4 MB（除錯資訊本來就在 `.pdb`） | 152.4 MB | 57.6 MB |
+| Linux | 655.1 MB | 197.4 MB | 65.7 MB |
+
+GitHub 的限制是每個檔案 2 GiB、每個 Release 1000 個檔案，總大小和流量沒有上限，所以舊的不用清。
 
 ## hardened runtime
 
@@ -39,6 +49,25 @@ Notarization 要求 hardened runtime【推論：Apple 的文件頁沒有讀到�
 - renderer 和 GPU process 是同一個執行檔再開一次，所以 entitlement 是共用的。Chromium 是分成好幾個 helper app，各給各的。
 - **試跑時踩到的**：第一次的腳本對 wasm 腳本那一頁只看有沒有截到圖，四種都「成功」。看 log 才發現 renderer 被 signal 9 結束，截到的是「This page crashed」。
 - 沒有試：真的 Developer ID、notarization、硬體解碼、`.app` 裡面。
+
+## Windows 的 console
+
+2026-12-27 在 Windows 11（26300）上，用一個會印字、再開一個子 process 的小程式試。「檔案總管」是 `ShellExecute`，「PowerShell」讀的是 console 的畫面：
+
+| | 檔案總管 | PowerShell |
+| --- | --- | --- |
+| console 程式（現在） | 有 console | 都印得出來，等它結束 |
+| 視窗程式 | 沒有 | 什麼都沒有，不等它結束 |
+| 視窗程式，啟動時 `AttachConsole` | 沒有 | 自己印的有，子 process 的沒有；不等它結束，之後印的接在提示字元後面 |
+| console 程式，啟動時 `FreeConsole` 再 `AttachConsole`（Servo） | 先有再關掉；子 process 開不起來 | 都印得出來，等它結束 |
+| console 程式，manifest 是 `detached` | 沒有 | 都印得出來，等它結束 |
+
+- 輸出導到 pipe 時，五種都一樣，都收得到。
+- 把 manifest 加進 `machopo.exe`（`c7d65ad2` 的 release）的複本，用 `ShellExecute` 開：原本的多一個 Windows Terminal 的視窗，加了的沒有；網頁照常，browser、GPU process、renderer 都在，`dist.py smoke` 也過。
+- `FreeConsole` 之後開不了子 process，多半是 Rust 的標準函式庫還拿著關掉的 console 的 handle【推論：ludusavi 的 `main.rs` 記了一樣的問題和繞過的寫法，指到 rust-lang/rust#113277】。
+- Chrome、Edge、Firefox、VS Code 的執行檔都是視窗程式。Chrome 的正式版要 `--enable-logging` 或 `--headless` 才接回終端機（`content_main.cc`）；Firefox 的 launcher 和子 process 都會接（`UseParentConsole`）。用 `consoleAllocationPolicy` 的有 syncthing、darktable、ludusavi。
+- 進到執行檔的方式：`shell` 的 `build.rs` 自己寫出 `.res`（圖示和 manifest），交給連結器。格式只是一個個帶標頭的項目，不用 Windows SDK 的 `rc.exe`，也不用多一個 crate。圖示放進執行檔之後，檔案總管就看得到；視窗和工作列的要另外設，winit 註冊的視窗類別沒有圖示。
+- Windows 11 24H2（26100）以上才有這個設定，更舊的忽略它。2026-12-27 微軟還支援的家用版和專業版是 25H2 和 26H2。
 
 ## 沒有簽章時會怎樣
 
@@ -79,9 +108,20 @@ workflow 的 `GITHUB_TOKEN` 只能寫自己的 repo。
 | --- | --- | --- |
 | `macos-15`、`macos-26`（arm64） | 3（M1） | 7 GB |
 | `windows-2025` | 4 | 16 GB |
-| `ubuntu-24.04` | 4 | 16 GB |
+| `ubuntu-22.04`、`ubuntu-24.04` | 4 | 16 GB |
 
-一個 job 最多 6 小時。macOS 的 7 GB 不夠時可以試的，依序：連結時少幾條 thread、`codegen-units` 調高、那個平台不用 LTO。最後一種會讓它和 Speedometer 量的不是同一種 build。
+一個 job 最多 6 小時。不用 cache 從頭編 `perf`（ThinLTO），第 1 段量到的：
+
+| | 編譯 | 最大的 process 用的記憶體 | 執行檔要系統有的 |
+| --- | --- | --- | --- |
+| `macos-15` | 28 分 | 3.9 GB，沒有用到 swap | 系統的 framework |
+| `windows-2025` | 29 分 | 量不到（page file 最多用了 1.0 GB） | `VCRUNTIME140.dll`、`VCRUNTIME140_1.dll` 要附，其他的 Windows 都有 |
+| `ubuntu-22.04` | 20 分 | 5.8 GB | glibc 2.35、`libasound.so.2`、`libfontconfig.so.1`、`libgcc_s.so.1` |
+
+- **macOS 的 7 GB 夠**，不用少幾條 thread、調高 `codegen-units` 或拿掉 LTO。
+- **為什麼是 `ubuntu-22.04`**：在哪一版編，要的 glibc 就差不多是那一版的。Debian 12（2.36）【推論】和 Ubuntu 22.04 打得開；在 24.04 上編最高可能要到 2.39【推論】，這兩個就打不開了。`libavcodec` 是執行時才找的，和在哪裡編無關；這兩個發行版自己的都比 60 舊（22.04 的是 58），打得開但播不了 H.264 和 AAC。
+- **`ubuntu-22.04` 之後會被拿掉**：GitHub 最多留兩個正式的版本（`runner-images` 的 README，2026-12-27），而 26.04 已經有了；還沒有查到公告的日期。到時候在新的 runner 上用 Ubuntu 22.04 的容器編。
+- **macOS 的 runner 會等不到**：2026-12-27 連續兩次排了 15 分鐘沒有空的機器，GitHub 把那個 job 取消了，另外兩個平台照樣做完；第三次才排到。這是 GitHub 的機器不夠（[runner-images#15291](https://github.com/actions/runner-images/issues/15291)，2026-11-10 開的，GitHub 的人回答是容量的問題，重跑不一定有用；`macos-15` 和 `macos-26` 都會）。那裡有人統計自己三個公開 repo 的 macOS job：11 月有 2% 等不到，12 月到 22 日是 13%。
 
 branch 上試的時候，`workflow_dispatch` 要那個檔案已經在 `main` 上才按得到，所以第 1 段先加上 `push` 到 `0271` 的觸發，merge 前拿掉。
 
@@ -103,13 +143,20 @@ branch 上試的時候，`workflow_dispatch` 要那個檔案已經在 `main` 上
 
 - **MPL 2.0，16 個**：`cssparser`、`cssparser-macros`、`selectors`、`dtoa-short`、`webdriver`、`audio_thread_priority` 和 Symphonia 的 10 個。要告訴人原始碼在哪裡。
 - **可以選的**：`ittapi`、`ittapi-sys`（GPL-2.0 或 BSD-3-Clause）選 BSD；`r-efi` 選 MIT 或 Apache。
-- **不在 `cargo metadata` 裡的**：V8 和它帶的函式庫、FFmpeg、SQLite、mimalloc、aws-lc 裡的 C。第 2 段要一個一個確認有收到。
+- **不在 `cargo metadata` 裡的**：V8 和它帶的函式庫、FFmpeg、ANGLE。mimalloc、aws-lc、ring、zstd 的 C 放在各自的 crate 裡，它們的授權檔在比較深的資料夾，一起收；SQLite 是公有領域，沒有要附的。
 
-產生授權全文的工具：2026-12-26 的看法是 `cargo-about`，第 2 段開始時定。
+**用自己的 `scripts/licenses.py` 收**，不用 `cargo-about`（2026-12-27）。`cargo-about` 也只看 crate：V8、FFmpeg、ANGLE、標準函式庫都要另外處理，還要在三個 runner 上各裝一個工具。自己的約 300 行、只用標準函式庫，從 `cargo metadata` 找出真的連進執行檔的 crate，讀每一個自己帶的檔案。要補的有兩種，放在 `resources/licenses/`：
+
+- **沒有附全文的 crate**：Windows 上 27 個、Linux 26 個、macOS 52 個（多半是 `objc2` 的），`Cargo.toml` 只寫了是哪一種。用 SPDX 的標準全文，填上作者。
+- **V8**：prebuilt 的函式庫沒有帶任何授權。照函式庫裡有的東西，從 fork 的 submodule 在那個 commit 的檔案讀，一共 30 份；換 V8 的版本之後沒有重讀，打包會失敗。
+
+`zstd` 可以選 BSD 或 GPL 2，選 BSD，不附它的 GPL 全文。
 
 **LGPL 2.1 第 6 條**：靜態連結時，6(a) 要附上函式庫的完整原始碼，和用它的程式（原始碼或 object 都可以），讓人改了函式庫能重新連結；6(d) 說如果是讓人從某個地方下載，就在同一個地方提供這些。還要有明顯的說明和授權全文。FFmpeg 自己的建議是動態連結，那是 6(b)，比較省事但不是唯一的；我們不選，因為 Windows 的 renderer 只載入 Microsoft 簽章的 DLL。
 
 ## H.264 和 AAC
+
+2026-12-26 的比較，那時 machopo 還自己帶這兩種的解碼器。之後 RFC 0274 讓三個平台都改用系統的，下面的「現在」是那之前的樣子，選的「都不帶」也變成「不帶解碼器，用系統的」（已決定的事項第 2 條）。
 
 不是法律意見。Via LA 網頁上的（原本 MPEG LA 的專利池）：
 
@@ -139,15 +186,16 @@ branch 上試的時候，`workflow_dispatch` 要那個檔案已經在 `main` 上
 其他：
 
 - 只關掉 machopo 的開關不夠：FFmpeg 的解碼器都在一張表裡，照樣會連結進執行檔【推論】，所以要另外編一份。
-- **`grempreg` 的 release 本身就是公開的、編好的 H.264 和 AAC**，自己編 machopo 的人都從那裡下載。第 2 條只管 machopo 的下載檔，沒有改變這件事。
+- **`grempreg` 的 release 本身就是公開的、編好的 H.264 和 AAC**，自己編 machopo 的人都從那裡下載。RFC 0274 之後的 `machopo-v9.1-5` 沒有這兩種了；舊的四個還在，刪不刪在那份的「之後的可能」。
 - Chromium 預設 `proprietary_codecs = false`、`ffmpeg_branding = "Chromium"`，不帶 H.264 和 AAC。Cisco 的 OpenH264 是另一種做法：由 Cisco 編好、付授權費，程式執行時才下載；只有 H.264。
 
 ## 換回舊版
 
-nightly 和自己編的 machopo 用同一個 profile 的資料夾。新的版本升級過資料庫之後，舊的版本打開它會得到 `Newer` 的錯誤（`sql` 的 `migrate`；cache 的則是整份重來）。所以找哪一天壞的時候要用 `--user-data-dir` 給它自己的資料夾，下載頁和 `nightly-builds` 的 README 都要寫。
+nightly 和自己編的 machopo 用同一個 profile 的資料夾。新的版本升級過資料庫之後，舊的版本打開它會得到 `Newer` 的錯誤（`sql` 的 `migrate`；cache 的則是整份重來）。Cookie 的那時只放在記憶體裡，資料庫不動：看起來像登出了，換回新的版本就回來。所以找哪一天壞的時候要用 `--user-data-dir` 給它自己的資料夾，下載頁和 `nightly-builds` 的 README 都要寫。
 
 ## 參考資料
 
+- [Console Allocation Policy](https://learn.microsoft.com/en-us/windows/console/console-allocation-policy)、[Application manifests](https://learn.microsoft.com/en-us/windows/win32/sbscs/application-manifests)
 - Servo：https://servo.org/download/ 、https://github.com/servo/servo/blob/main/.github/workflows/release-github.yml 、https://github.com/servo/servo/blob/main/etc/ci/upload_nightly.py 、https://github.com/servo/servo-nightly-builds
 - GitHub：[Release 的限制](https://docs.github.com/en/repositories/releasing-projects-on-github/about-releases)、[latest 的連結](https://docs.github.com/en/repositories/releasing-projects-on-github/linking-to-releases)、[Releases 的 API](https://docs.github.com/en/rest/releases/releases)、[runner](https://docs.github.com/en/actions/reference/runners/github-hosted-runners)、[token 的種類](https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/managing-your-personal-access-tokens)
 - Apple：[macOS 15 的 Gatekeeper](https://developer.apple.com/news/?id=saqachfa)、[Developer Program](https://developer.apple.com/programs/)

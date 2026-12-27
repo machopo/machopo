@@ -1,0 +1,198 @@
+# Stage 2: packing (`scripts/dist.py package`), the licenses and the icon.
+test = ["python3", "scripts/dist_test.py"]
+timeout = 60
+
+[[mutant]]
+name = "a page that plays nothing is let pass"
+file = "scripts/dist.py"
+from = '''    if not all(own):'''
+to = '''    if not any(own):'''
+
+[[mutant]]
+name = "the commit it says isn't looked at when it runs"
+file = "scripts/dist.py"
+from = '''    if commit not in version["revision"]:'''
+to = '''    if version["revision"] is None:'''
+
+[[mutant]]
+name = "the day it says isn't looked at"
+file = "scripts/dist.py"
+from = '''    for expected in (f"nightly {day}" if day else "", commit):'''
+to = '''    for expected in (commit,):'''
+
+[[mutant]]
+name = "the commit it says isn't looked at"
+file = "scripts/dist.py"
+from = '''    for expected in (f"nightly {day}" if day else "", commit):'''
+to = '''    for expected in (f"nightly {day}" if day else "",):'''
+
+[[mutant]]
+name = "anything is a version"
+file = "scripts/dist.py"
+from = '''    if not re.fullmatch(r"machopo \S+( \(.+\))?", said):'''
+to = '''    if said is None:'''
+
+[[mutant]]
+name = "a build without a machopo is let pass"
+file = "scripts/dist.py"
+from = '''    if executable is None:
+        raise'''
+to = '''    if messages is None:
+        raise'''
+
+[[mutant]]
+name = "a dependency's build script is taken for one of machopo's"
+file = "scripts/dist.py"
+from = '''re.search(r"/crates/(\w+)#",'''
+to = '''re.search(r"[/#](\w+)[#@]",'''
+
+[[mutant]]
+name = "a license of nothing is let pass"
+file = "scripts/dist.py"
+from = '''        if not source.is_file() or source.stat().st_size == 0:'''
+to = '''        if not source.is_file():'''
+
+[[mutant]]
+name = "the crates' licenses aren't written"
+file = "scripts/dist.py"
+from = '''    licenses.write(target, folder)
+    ffmpeg'''
+to = '''    ffmpeg'''
+
+[[mutant]]
+name = "the zip has no folder of its own"
+file = "scripts/dist.py"
+from = '''                file.write(path, Path("machopo") / path.relative_to(stage))'''
+to = '''                file.write(path, path.relative_to(stage))'''
+
+[[mutant]]
+name = "nothing in the tar runs"
+file = "scripts/dist.py"
+from = '''0o755 if entry.isdir() or entry.name == "machopo/machopo" else 0o644'''
+to = '''0o755 if entry.isdir() else 0o644'''
+
+[[mutant]]
+name = "the tar says who packed it"
+file = "scripts/dist.py"
+from = '''        entry.uid = entry.gid = 0
+        entry.uname = entry.gname = "root"'''
+to = '''        entry.uname = entry.gname = "runner"'''
+
+[[mutant]]
+name = "each day's app has the same version"
+file = "scripts/dist.py"
+from = '''day.replace("-", ".") or version'''
+to = '''version'''
+
+[[mutant]]
+name = "one more of Visual Studio's DLLs is let pass"
+file = "scripts/dist.py"
+from = '''    if needs != set(WINDOWS_RUNTIME):'''
+to = '''    if not needs >= set(WINDOWS_RUNTIME):'''
+
+[[mutant]]
+name = "the C runtimes are compared as text"
+file = "scripts/dist.py"
+from = '''    return max(found, key=version).parent'''
+to = '''    return max(found, key=lambda path: path.parents[2].name).parent'''
+
+[[mutant]]
+name = "a crate without a license is let pass"
+file = "scripts/licenses.py"
+test = ["python3", "scripts/licenses_test.py"]
+from = '''    if not package["license"]:
+        raise ValueError(f"{name}: names no license")'''
+to = '''    if not package["license"]:
+        return name'''
+
+[[mutant]]
+name = "one license of two is enough"
+file = "scripts/licenses.py"
+test = ["python3", "scripts/licenses_test.py"]
+from = '''        if licenses <= ALLOWED:'''
+to = '''        if licenses & ALLOWED:'''
+
+[[mutant]]
+name = "AND is taken for OR"
+file = "scripts/licenses.py"
+test = ["python3", "scripts/licenses_test.py"]
+from = '''            found = [left | right for right in term() for left in found]'''
+to = '''            found = found + term()'''
+
+[[mutant]]
+name = "the C's license is taken for the crate's own"
+file = "scripts/licenses.py"
+test = ["python3", "scripts/licenses_test.py"]
+from = '''    if not any("/" not in where for where, _ in texts):'''
+to = '''    if not texts:'''
+
+[[mutant]]
+name = "a source file is taken for a license"
+file = "scripts/licenses.py"
+test = ["python3", "scripts/licenses_test.py"]
+from = '''if LICENSE_FILE.fullmatch(name) and not SOURCE_FILE.fullmatch(name)]'''
+to = '''if LICENSE_FILE.fullmatch(name)]'''
+
+[[mutant]]
+name = "the authors aren't named in the kept text"
+file = "scripts/licenses.py"
+test = ["python3", "scripts/licenses_test.py"]
+from = '''read(kept).replace("<copyright holders>", authors)'''
+to = '''read(kept)'''
+
+[[mutant]]
+name = "zstd's GPL is given too"
+file = "scripts/licenses.py"
+test = ["python3", "scripts/licenses_test.py"]
+from = '''NOT_TAKEN = {("zstd-sys", "zstd/COPYING")}'''
+to = '''NOT_TAKEN = {("zstd", "zstd/COPYING")}'''
+
+[[mutant]]
+name = "only the first wrong crate is named"
+file = "scripts/licenses.py"
+test = ["python3", "scripts/licenses_test.py"]
+from = '''            wrong.append(str(error))'''
+to = '''            wrong.append(str(error))
+            break'''
+
+[[mutant]]
+name = "what builds machopo is taken for what is in it"
+file = "scripts/licenses.py"
+test = ["python3", "scripts/licenses_test.py"]
+from = '''if any(kind["kind"] is None for kind in dep["dep_kinds"])]'''
+to = '''if any(kind["kind"] != "dev" for kind in dep["dep_kinds"])]'''
+
+[[mutant]]
+name = "another V8's licenses are let pass"
+file = "scripts/licenses.py"
+test = ["python3", "scripts/licenses_test.py"]
+from = '''    if kept != v8_version():'''
+to = '''    if not kept:'''
+
+[[mutant]]
+name = "the bitmaps are upside down"
+file = "scripts/icon.py"
+test = ["python3", "scripts/icon_test.py"]
+from = '''                      for row in reversed(rows))'''
+to = '''                      for row in rows)'''
+
+[[mutant]]
+name = "the bitmaps are red for blue"
+file = "scripts/icon.py"
+test = ["python3", "scripts/icon_test.py"]
+from = '''for channel in (2, 1, 0, 3))'''
+to = '''for channel in (0, 1, 2, 3))'''
+
+[[mutant]]
+name = "the committed icon is another"
+file = "scripts/icon.py"
+test = ["python3", "scripts/icon_test.py"]
+from = '''MAC_FILL = 824 / 1024'''
+to = '''MAC_FILL = 860 / 1024'''
+
+[[mutant]]
+name = "the length of the icns is of its images alone"
+file = "scripts/icon.py"
+test = ["python3", "scripts/icon_test.py"]
+from = '''struct.pack(">I", len(body) + 8) + body'''
+to = '''struct.pack(">I", len(body)) + body'''

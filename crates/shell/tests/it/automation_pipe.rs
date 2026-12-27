@@ -1560,6 +1560,7 @@ fn the_version_tells_a_browser_without_a_window() {
     let version = browser.call(None, "Browser.getVersion", json!({})).unwrap();
     let product = version["product"].as_str().unwrap();
     assert!(product.starts_with("Headlessmachopo/"), "{product}");
+    assert_eq!(version["revision"], shell::version_info::revision());
     assert!(!version["userAgent"].as_str().unwrap().contains("Headless"));
     assert!(browser.end().success());
 }

@@ -276,6 +276,7 @@ Options:
                       Block web requests (HTTP/HTTPS/WebSocket, including DNS
                       rebinding to loopback/unspecified addresses) to loopback
                       TCP PORT (1..=65535). Repeatable up to 64 ports.
+  --version           Print which machopo this is.
   -h, --help          Print this help.
 
 Environment (a renderer in a process of its own is given these, the other
@@ -337,6 +338,7 @@ Keyboard and mouse shortcuts in the window: see crates/shell/README.md.",
 #[derive(Debug, PartialEq)]
 enum Command {
     Help,
+    Version,
     Run(Box<Args>),
 }
 
@@ -625,6 +627,7 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Command, String>
             }
             "--use-mock-keychain" => use_mock_keychain = true,
             "-h" | "--help" => return Ok(Command::Help),
+            "--version" => return Ok(Command::Version),
             s if s.starts_with('-') => return Err(format!("unknown option {s:?}")),
             _ if url.is_none() => url = Some(arg),
             _ => return Err(format!("more than one URL or path: {arg:?}")),
@@ -1082,6 +1085,10 @@ fn main() -> ExitCode {
         Ok(Command::Run(args)) => *args,
         Ok(Command::Help) => {
             println!("{}", help());
+            return ExitCode::SUCCESS;
+        }
+        Ok(Command::Version) => {
+            println!("{}", shell::version_info::version_line());
             return ExitCode::SUCCESS;
         }
         Err(e) => {
@@ -1546,6 +1553,7 @@ mod tests {
         assert!(!args.use_mock_keychain);
         assert_eq!(parse(&["x", "--help"]), Ok(Command::Help));
         assert_eq!(parse(&["-h"]), Ok(Command::Help));
+        assert_eq!(parse(&["--version"]), Ok(Command::Version));
     }
 
     /// The switch that put a cross-site iframe in a renderer of its own
@@ -2134,6 +2142,7 @@ mod tests {
             "--use-mock-keychain",
             "--no-sandbox",
             "--allow-third-party-modules",
+            "--version",
             "--help",
         ] {
             assert!(help.contains(option), "{option}");

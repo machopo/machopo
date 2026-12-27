@@ -1,7 +1,6 @@
 # machopo for people to download, built from `main` for each platform it runs
-# on. For now it is only built and tried, and what was built kept as the run's
-# artifacts: how long that takes a runner, whether its memory is enough, and
-# what the executable needs of the system it runs on.
+# on. For now it is only built, packed and tried, and the downloads kept as
+# the run's artifacts.
 #
 # Not nightly.yml, whose suites say whether `main` is right: a failure here
 # says that it doesn't build, or doesn't run at all, on some platform.
@@ -33,12 +32,15 @@ jobs:
         include:
           - target: aarch64-apple-darwin
             os: macos-15
+            file: machopo-aarch64-apple-darwin.dmg
           - target: x86_64-pc-windows-msvc
             os: windows-2025
+            file: machopo-x86_64-pc-windows-msvc.zip
           # The oldest there is: what links against its glibc runs on any
           # newer.
           - target: x86_64-unknown-linux-gnu
             os: ubuntu-22.04
+            file: machopo-x86_64-unknown-linux-gnu.tar.gz
     runs-on: ${{ matrix.os }}
     timeout-minutes: 350
     defaults:
@@ -52,17 +54,22 @@ jobs:
         with:
           gpu: "true"
           third-party: "false"
+      - name: Which machopo this is
+        run: |
+          echo "MACHOPO_NIGHTLY=$(date -u +%F)" >> "$GITHUB_ENV"
+          echo "MACHOPO_COMMIT=${GITHUB_SHA::8}" >> "$GITHUB_ENV"
+          if [ "$RUNNER_OS" = Windows ]; then echo "PYTHON=python"; else echo "PYTHON=python3"; fi >> "$GITHUB_ENV"
       # `perf`, as Speedometer measures machopo: ThinLTO and one codegen unit
       # a crate, whose last steps take the most memory. `time` says how much
       # the largest process had (Windows has none).
-      - name: Build
+      - name: Build and pack
         run: |
           case "$RUNNER_OS" in
             macOS) measure=(/usr/bin/time -l) ;;
             Linux) sudo apt-get install -y -q --no-install-recommends time; measure=(/usr/bin/time -v) ;;
             *) measure=() ;;
           esac
-          "${measure[@]}" cargo build --locked --profile perf -p shell --bin machopo --timings
+          "${measure[@]}" "$PYTHON" scripts/dist.py package
       - name: Memory and disk after the build
         if: ${{ !cancelled() }}
         run: |
@@ -72,24 +79,14 @@ jobs:
             Linux) free -h ;;
             Windows) powershell -Command "Get-CimInstance Win32_PageFileUsage | Format-List Name, AllocatedBaseSize, PeakUsage" ;;
           esac
-      - name: Size
-        run: |
-          binary=target/perf/machopo
-          if [ "$RUNNER_OS" = Windows ]; then binary+=.exe; fi
-          ls -l "$binary"
-          cp "$binary" "$RUNNER_TEMP/stripped"
-          # Windows' debug info is in a file of its own.
-          case "$RUNNER_OS" in
-            macOS) strip -S "$RUNNER_TEMP/stripped" ;;
-            Linux) strip --strip-debug "$RUNNER_TEMP/stripped" ;;
-          esac
-          ls -l "$RUNNER_TEMP/stripped"
-          echo "gzip -9: $(gzip -9 -c "$RUNNER_TEMP/stripped" | wc -c)"
       - name: What it needs of the system (macOS)
         if: runner.os == 'macOS'
         run: |
           otool -L target/perf/machopo
           otool -l target/perf/machopo | grep -A4 LC_BUILD_VERSION
+          # The icon is written by scripts/icon.py: whether macOS reads it.
+          iconutil -c iconset resources/icon/machopo.icns -o "$RUNNER_TEMP/machopo.iconset"
+          ls -l "$RUNNER_TEMP/machopo.iconset"
       - name: What it needs of the system (Linux)
         if: runner.os == 'Linux'
         run: |
@@ -105,18 +102,11 @@ jobs:
           & $dumpbin /nologo /dependents target\perf\machopo.exe
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
       - name: Try it
-        run: |
-          python=$([ "$RUNNER_OS" = Windows ] && echo python || echo python3)
-          binary=target/perf/machopo
-          if [ "$RUNNER_OS" = Windows ]; then binary+=.exe; fi
-          "$python" scripts/dist.py smoke "$binary"
+        run: '"$PYTHON" scripts/dist.py smoke "target/dist/${{ matrix.file }}"'
       - if: ${{ !cancelled() }}
         uses: actions/upload-artifact@v4
         with:
           name: machopo-${{ matrix.target }}
-          path: |
-            target/perf/machopo
-            target/perf/machopo.exe
-            target/cargo-timings/
-          if-no-files-found: warn
+          path: target/dist/machopo-*
+          if-no-files-found: error
           retention-days: 7

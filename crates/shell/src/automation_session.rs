@@ -1537,7 +1537,7 @@ impl AutomationSession {
         } else {
             "Headlessmachopo"
         };
-        format!("{product}/{}", env!("CARGO_PKG_VERSION"))
+        format!("{product}/{}", crate::version_info::VERSION)
     }
 
     fn new_session_id(&mut self) -> String {
@@ -2946,7 +2946,7 @@ impl AutomationSession {
                 return Dispatched::Now(Ok(json!({
                     "protocolVersion": "1.3",
                     "product": self.product(),
-                    "revision": "",
+                    "revision": crate::version_info::revision(),
                     "userAgent": browser::user_agent(),
                     "jsVersion": "",
                 })));

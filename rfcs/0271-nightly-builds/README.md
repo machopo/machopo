@@ -6,7 +6,7 @@
 
 ## 摘要
 
-每天把 `main` 編成 macOS arm64、Windows x86-64、Linux x86-64 三個平台的下載檔，試跑過之後，在獨立的 repo `machopo/nightly-builds` 發一個以日期命名的 GitHub Release。machopo.org 加一頁 `/download/`，連結固定指向最新的 Release，所以網站不用每天更新。做法照 Servo，但不用 S3。發佈的版本不帶 H.264 和 AAC。
+每天把 `main` 編成 macOS arm64、Windows x86-64、Linux x86-64 三個平台的下載檔，試跑過之後，在獨立的 repo `machopo/nightly-builds` 發一個以日期命名的 GitHub Release。machopo.org 加一頁 `/download/`，連結固定指向最新的 Release，所以網站不用每天更新。做法照 Servo，但不用 S3。下載檔和自己編的是同一種 machopo：不帶 H.264 和 AAC 的解碼器，用系統的。
 
 ## 動機
 
@@ -64,10 +64,11 @@ prepare ──┬─ build macOS ───┐
 
 ### 編譯
 
-- **profile**：新的 `dist`，繼承 `perf`（ThinLTO、`codegen-units = 1`），所以和 machopo.org 上 Speedometer 量的是同樣最佳化的程式。去掉除錯資訊、留下函式的名字，panic 的 backtrace 才看得懂（macOS 上壓縮後多約 4 MB，`details.md` 的「大小」）。
+- **profile**：用現有的 `perf`（ThinLTO、`codegen-units = 1`），和 machopo.org 上 Speedometer 量的是同一種程式。除錯資訊在打包時去掉，不影響最佳化。原本打算另外開一個 `dist` profile：它只差在不留除錯資訊，但是在 Windows 上那樣編就沒有 `.pdb`，之後看不懂當掉的地方。
+- **函式的名字**：macOS 和 Linux 的留在執行檔裡，panic 的 backtrace 看得懂（macOS 上壓縮後多約 4 MB，`details.md` 的「大小」）。Windows 的只在 `.pdb` 裡，下載檔的 backtrace 沒有名字（panic 的檔案和行號照樣有），所以打包時另外留一份 `machopo-x86_64-pc-windows-msvc-symbols.zip`。
 - **Linux 在最舊的 Ubuntu runner 上編**：連結到它的 glibc 的，在更新的發行版上都能跑；`grempreg` 的 CI 也是這個理由用 `ubuntu-22.04`。
 - **不用 build cache**：主 repo 的 10 GB 已經滿了，再放會把 `ci.yml` 和 `nightly.yml` 的擠掉。
-- **不帶 H.264 和 AAC**（已決定的事項第 2 條）：一個 Cargo feature，照 Chromium 叫 `proprietary_codecs`，自己編的預設打開，`dist` 關掉。關掉時 `canPlayType()` 和 `MediaSource.isTypeSupported()` 對這兩種說不行，硬體的 H.264（macOS 的 VideoToolbox 也是）不用，連結的 FFmpeg 換成只有 VP9 和 Opus 的那一份，由 `grempreg` 多編。
+- **功能和自己編的一樣**（已決定的事項第 2 條）：H.264 和 AAC 用系統的解碼器，連結的 FFmpeg 只有 VP9 和 Opus（[RFC 0274](../0274-system-decoders/README.md)）。原本打算加一個照 Chromium 叫 `proprietary_codecs` 的 Cargo feature，下載檔關掉、另外連結一份 FFmpeg；RFC 0274 把解碼器整個拿掉之後就不用了。
 - **版本**：workflow 用環境變數把日期和 commit 給編譯，`machopo --version` 和 CDP 的 `Browser.getVersion`（`revision` 現在是空的）說出來。自己編的只有版本號。
 
 ### 下載檔裡有什麼
@@ -79,19 +80,19 @@ prepare ──┬─ build macOS ───┐
 | Linux x86-64 | `machopo-x86_64-unknown-linux-gnu.tar.gz` | `machopo`、`.desktop`、圖示 |
 
 - 檔名不帶日期，`latest/download/` 的網址才會固定。
-- 每一份都有 `licenses/`：machopo 的、所有 crate 的、V8 和 FFmpeg 的授權全文，和一份寫明 commit、FFmpeg 的 tag 和怎麼換掉它重新編的說明。
+- 每一份都有 `licenses/`：machopo 的、執行檔裡每個 crate 的、Rust 標準函式庫、V8、FFmpeg、ANGLE 和內建字型的授權全文；和一份 `README.txt`，寫明版本、FFmpeg 的 tag 和怎麼換掉它重新編。macOS 的兩樣都在 `Machopo.app` 的 `Contents/Resources`，`README.txt` 在 dmg 裡另外有一份。
 - 每個 Release 另外有 `SHA256SUMS`，和 machopo、`grempreg` 在那個 commit 的原始碼（下面的「授權」）。GitHub 自動附的原始碼是 `nightly-builds` 自己的，不算。
-- 打包和試跑寫在 `scripts/dist.py`，在本機也能跑，workflow 只是叫它。
+- 打包是 `python3 scripts/dist.py package`，在本機也能跑，workflow 只是叫它。少了任何一份授權、`--version` 說的不是這一天和這個 commit、Windows 的執行檔沒有圖示或 manifest、要的 C runtime 不是附上的那兩個，都停下來。
 
-為了打包，`machopo` 要多幾樣東西：`--version`、圖示、macOS 的 `Info.plist`，和 Windows 上從檔案總管打開時不要跳出 console 視窗（從終端機跑時照樣要印得出來）。
+為了打包，`machopo` 要多幾樣東西：`--version`、圖示、macOS 的 `Info.plist`，和 Windows 上從檔案總管打開時不要跳出 console 視窗（從終端機跑時照樣要印得出來）：執行檔裡嵌一份 manifest，`consoleAllocationPolicy` 設成 `detached`（已決定的事項第 3 條）。自己編的也嵌，和圖示用同一份 Windows 的 resource。
 
 ### 發佈前的試跑
 
-`python3 scripts/dist.py smoke <執行檔>`，在編它的 runner 上，跑從下載檔解開來的（不是 `target/` 裡的；第 1 段還沒有打包，先跑 `target/` 裡的）。用 `scripts/bench/common.py` 的 pipe headless 開，sandbox 和 GPU process 照預設：
+`python3 scripts/dist.py smoke <下載檔>`，在編它的 runner 上，像使用者一樣解開（macOS 是掛上 dmg、把 `.app` 複製出來）再跑裡面的 `machopo`，不是 `target/` 裡的。給它執行檔也可以。用 `scripts/bench/common.py` 的 pipe headless 開，sandbox 和 GPU process 照預設：
 
 1. 一頁 JS：跑一段會進 JIT 的迴圈和一個小的 `WebAssembly` 模組，比對算出來的值；頁面只有一個底色，看截圖真的是那個顏色。
 2. 一頁 wasm 腳本：用 `DOM.getDocument` 看它加的文字在不在文件裡。原本打算和存好的截圖比，但是三個平台畫出來的字不保證一樣；wasm 文件沒有 `Runtime`，而 `DOM` 讀得到。
-3. `canPlayType()` 對 H.264 和 AAC 說不行，對 VP9 和 Opus 說可以：發佈的真的是關掉的那一種。
+3. `canPlayType()` 對 VP9 和 Opus 說可以。H.264 和 AAC 只印出來、不判斷：看那台 runner 的系統有沒有解碼器（`ubuntu-22.04` 的 `libavcodec` 是 58，machopo 用 60 以上的，所以沒有）。
 4. 全程沒有 `Target.targetCrashed`，GPU process 沒有重開，`machopo` 自己正常結束。
 
 **不能只看有沒有截到圖**：renderer 當掉時，截圖照樣成功，拍到的是「This page crashed」（實測遇到的，`details.md` 的「hardened runtime」）。
@@ -105,19 +106,19 @@ prepare ──┬─ build macOS ───┐
 - 連結寫死在 HTML 裡，沒有 JS 也能下載。
 - 日期、commit、大小和 SHA-256 由頁面向 GitHub 的 API 讀（`/repos/machopo/nightly-builds/releases/latest`，允許跨網域，每個 IP 每小時 60 次）。讀不到就不顯示，連結不受影響。
 - 照 user agent 把這個平台的排在前面。
-- 寫明：這是每天自動編的實驗版本，不要當主要的瀏覽器；每個平台要什麼（Linux 要 Wayland）、第一次打開要做什麼；沒有 H.264 和 AAC，所以大部分的 MP4 播不了，要的話自己編。
+- 寫明：這是每天自動編的實驗版本，不要當主要的瀏覽器；每個平台要什麼（Linux 要 Wayland）、第一次打開要做什麼；同時只能開一個 machopo（自己編的也算，共用 profile），已經開著時再打開不會有反應，要一起開就用 `--user-data-dir`；大部分的 MP4 要系統有 H.264 和 AAC 的解碼器：macOS 和一般的 Windows 都有，Windows 的 N 版要裝 Media Feature Pack，Linux 要裝 `libavcodec` 60 以上（Ubuntu 22.04 的太舊）。
 
 ### 授權
 
 - **FFmpeg 是 LGPL 2.1，而且是靜態連結**：第 6 條要求拿到的人能改掉 FFmpeg 重新連結。machopo 全部開源，`GREMPREG_DIR` 也能換成自己編的 FFmpeg，所以用 6(a) 加 6(d)：在同一個地方（同一個 Release）提供兩邊的原始碼，附上授權全文和說明。
-- **其他 crate**：都是寬鬆的授權或 MPL 2.0（16 個），附上全文和原始碼的位置就好。
-- **H.264 和 AAC 有專利**，附授權檔解決不了，所以不帶（已決定的事項第 2 條）。
+- **其他 crate**：都是寬鬆的授權或 MPL 2.0（16 個），附上全文和原始碼的位置就好。由 `scripts/licenses.py` 收，出現清單以外的授權、或找不到全文時打包失敗（`details.md` 的「授權」）。
+- **ANGLE**（RFC 0273）：`mangle` 的 release 裡有整理好的 `LICENSES.txt`，照附。
+- **H.264 和 AAC 有專利**，附授權檔解決不了，所以不帶解碼器（已決定的事項第 2 條）。
 
 ### 測試
 
-- `dist.py` 的單元測試（和 `scripts/` 裡其他工具一樣，不編 machopo）：少了授權檔、版本對不上時停下來；試跑遇到當掉的頁面會失敗。
-- `machopo --version` 和 `Browser.getVersion`：`shell` 的測試。
-- `proprietary_codecs` 關掉時：`media` 回答哪些格式的測試，和那一份 FFmpeg 裡真的找不到 H.264 和 AAC 的解碼器。CI 平常只編打開的，關掉的由這個 workflow 每天編。
+- `dist.py`、`licenses.py`、`icon.py` 的單元測試（和 `scripts/` 裡其他工具一樣，不編 machopo）：少了授權檔、版本對不上時停下來；試跑遇到當掉的頁面會失敗；包起來的解得開；存著的圖示就是 `icon.py` 畫的。
+- `machopo --version`、`Browser.getVersion`、Windows 執行檔裡的圖示和 manifest：`shell` 的測試。
 - workflow 本身：手動跑一次不發佈的。發佈先在 `nightly-builds` 上試一次，確認完刪掉。
 - **只能手動確認**：下載回來的檔案在乾淨的機器上打得開（Gatekeeper、SmartScreen、沒有裝開發工具的 Windows、別的 Linux 發行版），還有真的視窗。CI 的 runner 上只試 headless。
 - 下載頁：在本機看有資料、API 讀不到、沒有 JS 三種情形。
@@ -125,7 +126,7 @@ prepare ──┬─ build macOS ───┐
 ### 分階段
 
 1. **三個平台編得出來**：workflow 只編和試跑，不打包、不發佈；用現有的 `perf`；量時間、記憶體和大小。macOS 和 Windows 從來沒有在 CI 上編過 machopo，macOS 的 runner 只有 7 GB 記憶體，ThinLTO 可能不夠。這一段的結果可能改變後面的設計。
-2. **打包**：`proprietary_codecs` 和 `grempreg` 多編的那一份、`dist` profile、`--version`、圖示、`.app`、Windows 的 console、`licenses/`、`dist.py`。
+2. **打包**：`--version`、圖示、`.app`、Windows 的 console、`licenses/`、`dist.py package`；workflow 改成打包、試跑解開的。
 3. **發佈和下載頁**：`nightly-builds`、寫入的權限、第一個 Release、machopo.org 的頁面、打開排程。
 4. **簽章**：macOS 的 Developer ID 和 notarization；Windows 的看那時的情況。
 
@@ -134,8 +135,7 @@ prepare ──┬─ build macOS ───┐
 - **多一件每天會壞的事**：三個平台任何一個編不過就沒有新版，要有人看。
 - **多一個 repo 和一把能寫它的鑰匙**要保管。拿到鑰匙的人能換掉大家下載的執行檔。
 - **會有人拿它當真的瀏覽器用**，回報的問題會變多，安全問題也會有人受影響。
-- **下載的版本播不了大部分的 MP4 和 HLS**，和自己編的不一樣，有人回報影片的問題時要先問是哪一種。
-- **多一種 build 要顧**：平常開發和 CI 測的都是有 H.264 和 AAC 的那一種。
+- **播不播得了 MP4 和 HLS 看那台電腦**（主要是 Linux），有人回報影片的問題時要先問系統和裝了哪一版的 `libavcodec`。
 - **第 4 段之前，macOS 和 Windows 都會警告**，使用者要自己放行。
 - **發佈編好的程式有法律上的責任**（LGPL、專利），只發佈原始碼時沒有那麼直接。
 
@@ -154,7 +154,11 @@ prepare ──┬─ build macOS ───┐
 ## 已決定的事項
 
 1. **下載檔放在獨立的 repo，照 Servo，每天一個以日期命名的 Release**（2026-12-26）。舊的留著，能找出是哪一天壞的；整份一次換過去；主 repo 的 Releases 和 tag 不會每天多一個。不選主 repo 的滾動 `nightly` tag：不用另外的權限、最簡單，但沒有舊版，檔案一個一個覆蓋時新舊會混在一起。不選 S3 或 R2：多一份費用和鑰匙，現在用不到。
-2. **發佈的版本不帶 H.264 和 AAC，三個平台都一樣，硬體解的 H.264 也不帶**（2026-12-26）。照 Chromium 的預設。兩種都有專利，已經發出去的收不回來，之後要加隨時可以加。不選「H.264 用系統的、AAC 只帶 LC」：只有 macOS 的 H.264 現在就能完全不經過 FFmpeg，Windows 和 Linux 要先自己寫解析，AAC-LC 的專利也沒有定論。不選都帶：風險最大。代價是大部分的 MP4 和 HLS 播不了；YouTube 有 VP9 和 Opus，不受影響。自己編的照舊兩種都有。比較在 `details.md` 的「H.264 和 AAC」。
+2. **下載檔不帶 H.264 和 AAC 的解碼器，用系統的，和自己編的一樣**（2026-12-26，2026-12-27 照 RFC 0274 的結果改）。兩種都有專利，已經發出去的收不回來。原本決定下載檔完全沒有這兩種（照 Chromium 的預設，硬體解的 H.264 也不用），自己編的才有；因為那樣播不了大部分的 MP4 和 X 的影片，又要一直顧兩種 build，所以這份停在第 1 段，先做 RFC 0274，讓三個平台都改用系統的解碼器。不選「H.264 用系統的、AAC 只帶 LC」：AAC-LC 的專利沒有定論。不選都帶：風險最大。代價是 Linux 上沒有裝 `libavcodec` 60 以上的播不了；YouTube 有 VP9 和 Opus，不受影響。2026-12-26 的比較在 `details.md` 的「H.264 和 AAC」。
+3. **Windows 的 console 用 manifest 的 `consoleAllocationPolicy`**（2026-12-27）。machopo 照舊是 console 程式，只是請 Windows 不要自動開 console：從檔案總管打開不跳視窗，從終端機跑和現在一樣，renderer 和 GPU process 印的也看得到，不用改程式，也不用 `unsafe`。不選 Chrome 和 Firefox 的做法（視窗程式，需要時用 `AttachConsole` 接回去）：PowerShell 不等它結束，輸出和提示字元混在一起，子 process 印的要另外處理；machopo 現在主要是開發的人從終端機開。之後一般的使用者多了，再換過去不難。不選 Servo 的做法（先有 console 再 `FreeConsole`）：會閃一下，之後開子 process 會失敗。代價是要 Windows 11 24H2 以上，更舊的照舊多一個視窗，不另外處理；還有從檔案總管打開時，印出來的錯誤沒有地方看。試的結果在 `details.md` 的「Windows 的 console」。
+4. **profile 和自己編的 machopo 共用**（2026-12-27），照現在的，和 Servo 一樣；登入狀態是同一份。不選分開（下載檔用 `machopo Nightly`，照 Chrome 的每一種 channel 各有自己的）。代價是兩種不能同時開，要用 `--user-data-dir` 給其中一個別的資料夾；還有下載檔升級過資料庫之後，比較舊的版本打不開它（`details.md` 的「換回舊版」）。
+5. **已經有一個 machopo 開著、又從檔案總管打開一次時，先不處理**（2026-12-27）：印在終端機就結束，照現在的，從檔案總管看起來什麼都沒發生，下載頁寫明。其他啟動失敗的原因也一樣，要從終端機跑才看得到。不選跳出訊息窗（建議的），也不選照 Chrome 交給已經開著的那個。
+6. **圖示是橘底白色的 M**（2026-12-27），照網站上現在的那個，用幾何圖形畫，不用字型。在 16 像素也看得清楚，之後隨時能換。不選分頁列裡的 M（小尺寸要另外畫）和深色底、折起來的 M（網站要跟著換）。
 
 ## 待決定
 
@@ -162,20 +166,17 @@ prepare ──┬─ build macOS ───┐
 
 1. **怎麼寫 `nightly-builds`**。2026-12-26 的看法：GitHub App，只裝在那個 repo、只給 contents 的寫入，鑰匙放在只有 `main` 能用的 environment 裡。另外兩種是有期限的 PAT，和把 workflow 放在 `nightly-builds` 裡（完全不用鑰匙，但是打包和程式不在同一個 commit 裡改）。
 
-第 2 段之前：
-
-2. **圖示**：machopo 現在沒有，網站上用的是字母 M。要有人設計或選一個。
-3. **Windows 的 console** 怎麼處理，和 **profile 要不要和自己編的 machopo 分開**（現在共用同一個資料夾，也只能同時開一個）。
+   **macOS 等不到 runner 時怎麼辦**：三個平台都成功才發佈，所以等不到的那天沒有新版（`details.md` 的「runner」）。可以照舊停在前一天，或是隔一段時間自動重跑那個 job。
 
 第 4 段之前：
 
-4. **要不要付 Apple 每年 99 美元**。沒有 Developer ID 時，macOS 15 以後使用者要到「系統設定」放行；每天的簽章都不同，Keychain 多半每次更新後都會再問一次密碼。
+2. **要不要付 Apple 每年 99 美元**。沒有 Developer ID 時，macOS 15 以後使用者要到「系統設定」放行；每天的簽章都不同，Keychain 多半每次更新後都會再問一次密碼。
 
-用實測回答的（第 1 段）：三個平台各要多久、macOS 的 7 GB 夠不夠、Windows 的執行檔要帶哪些 DLL、`ubuntu-22.04` 上編不編得過。
+用實測回答的（第 1 段，結果在 `details.md` 的「大小」和「runner」）：三個平台各要多久、macOS 的 7 GB 夠不夠、Windows 的執行檔要帶哪些 DLL、`ubuntu-22.04` 上編不編得過。
 
 ## 之後的可能
 
-- 讓發佈的版本播得了 MP4：macOS 的 H.264 交給系統，Windows 和 Linux 自己寫解析、只用顯示卡解；AAC 用系統的或只帶 LC（`details.md` 的「H.264 和 AAC」）。
+- 啟動失敗時不是從終端機開的，就跳出訊息窗說原因；已經有一個開著時，照 Chrome（`ProcessSingleton`）交給它開新分頁。
 - 用 `actions/attest-build-provenance` 證明檔案是這個 repo 的 CI 編的。
 - machopo 自己檢查有沒有新版。
 - 正式的版本、Homebrew、Flatpak、winget。

@@ -1,6 +1,8 @@
-"""Tests of `dist.py smoke`: that it fails on a machopo that doesn't run
-JS, WebAssembly or its GPU process, draws something else, or crashes, and
-passes on one that does. The machopo is a stand-in that answers as told.
+"""Tests of `dist.py`. `smoke` fails on a machopo that doesn't run JS,
+WebAssembly or its GPU process, draws something else, or crashes, and passes
+on one that does: the machopo is a stand-in that answers as told. `package`
+stops at a license that isn't there or a machopo of another version, and what
+it packs is what `smoke` unpacks; nothing is built here.
 
     python3 scripts/dist_test.py [-k NAME]
 """
@@ -9,12 +11,19 @@ from __future__ import annotations
 
 import base64
 import importlib.util
+import json
+import os
+import plistlib
 import queue
 import struct
 import sys
+import tarfile
+import tempfile
 import unittest
+import zipfile
 import zlib
 from pathlib import Path
+from unittest import mock
 
 _spec = importlib.util.spec_from_file_location("machopo_dist_py", Path(__file__).resolve().parent / "dist.py")
 dist = importlib.util.module_from_spec(_spec)
@@ -49,6 +58,8 @@ class Machopo:
         self.shots = [plain(dist.COLOR)]
         self.gpu = [7, 7]
         self.wasm_text = dist.WASM_TEXT
+        self.plays = ["probably", "probably", "maybe", ""]
+        self.revision = ""
         self.crash_on: str | None = None
 
     def crash(self) -> None:
@@ -64,11 +75,13 @@ class Machopo:
     def evaluate(self, expression: str, _session: str):
         if expression == dist.SCRIPT:
             return self.answer
+        if expression == dist.MEDIA_SCRIPT:
+            return self.plays
         return "data:complete"
 
     def call(self, method: str, _params=None, _session=None, timeout: float = 30) -> dict:
         if method == "Browser.getVersion":
-            return {"product": "machopo/0"}
+            return {"product": "machopo/0", "revision": self.revision}
         if method == "Target.setDiscoverTargets":
             self.discovers = True
             return {}
@@ -91,7 +104,24 @@ class Smoke(unittest.TestCase):
         done = dist.smoke(Machopo(), limit=0.2)
         self.assertEqual(done[0], "runs: machopo/0")
         self.assertIn("draws, in a GPU process", done)
-        self.assertEqual(len(done), 4)
+        self.assertIn("plays VP9 and Opus; what the system decodes: H.264: yes, AAC: no", done)
+        self.assertEqual(len(done), 5)
+
+    def test_what_it_decodes_itself(self):
+        for plays in (["", "probably", "maybe", "maybe"], ["probably", "", "maybe", "maybe"]):
+            with self.subTest(plays):
+                machopo = Machopo()
+                machopo.plays = plays
+                self.fails(machopo, "can't play")
+
+    def test_the_commit_it_was_built_from(self):
+        machopo = Machopo()
+        machopo.revision = "@d55b693b"
+        with mock.patch.dict(os.environ, {"MACHOPO_COMMIT": "d55b693b"}):
+            self.assertEqual(dist.smoke(machopo, limit=0.2)[0], "runs: machopo/0@d55b693b")
+        machopo = Machopo()
+        with mock.patch.dict(os.environ, {"MACHOPO_COMMIT": "d55b693b"}):
+            self.fails(machopo, "of the commit ''")
 
     def test_no_gpu_process_is_said(self):
         machopo = Machopo()
@@ -175,6 +205,135 @@ class FirstRow(unittest.TestCase):
             with self.subTest(color_type=color_type, depth=depth), \
                     self.assertRaisesRegex(RuntimeError, "of another kind"):
                 dist.first_row(png([bytes(7)], 3, color_type, depth))
+
+
+class Build(unittest.TestCase):
+    MESSAGES = [
+        {"reason": "build-script-executed", "package_id": "path+file:///C:/m/crates/media_ffmpeg#0.0.1", "out_dir": "f"},
+        {"reason": "build-script-executed", "package_id": "registry+https://github.com/x#ring@0.17", "out_dir": "r"},
+        {"reason": "compiler-artifact", "target": {"name": "shell"}, "executable": None},
+        {"reason": "compiler-artifact", "target": {"name": "machopo"}, "executable": "target/perf/machopo"},
+        {"reason": "build-finished", "success": True},
+    ]
+
+    def said(self, messages: list[dict]) -> str:
+        return "not json\n" + "\n".join(json.dumps(message) for message in messages)
+
+    def test_what_cargo_built(self):
+        built = dist.built_from(self.said(self.MESSAGES))
+        self.assertEqual(built, dist.Built(Path("target/perf/machopo"), {"media_ffmpeg": Path("f")}))
+
+    def test_it_built_no_machopo(self):
+        with self.assertRaisesRegex(RuntimeError, "no machopo"):
+            dist.built_from(self.said(self.MESSAGES[:3]))
+
+    def test_the_version_it_says(self):
+        nightly = "machopo 0.0.1 (nightly 2026-12-27, d55b693b)"
+        self.assertEqual(dist.check_version(f"{nightly}\n", "2026-12-27", "d55b693b"), nightly)
+        self.assertEqual(dist.check_version("machopo 0.0.1\r\n", "", ""), "machopo 0.0.1")
+        for said, day, commit in ((nightly, "2026-12-28", "d55b693b"), (nightly, "2026-12-27", "ffffffff"),
+                                  ("machopo 0.0.1", "2026-12-27", "d55b693b"), ("", "", ""), ("other 1", "", "")):
+            with self.subTest(said=said, day=day, commit=commit), self.assertRaises(RuntimeError):
+                dist.check_version(said, day, commit)
+
+
+class Package(unittest.TestCase):
+    def setUp(self) -> None:
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.folder = Path(folder.name)
+        self.stage = self.folder / "stage"
+        (self.stage / "licenses").mkdir(parents=True)
+        for name in ("machopo", "machopo.exe", "README.txt", "licenses/V8.txt"):
+            (self.stage / name).write_text(name, encoding="utf-8")
+
+    def test_the_licenses_of_what_the_build_unpacks(self):
+        files = ["media_ffmpeg/grempreg/COPYING.LGPLv2.1", "media_ffmpeg/grempreg/LICENSE.md",
+                 "gl_angle/mangle/LICENSES.txt"]
+        for file in files:
+            (self.folder / file).parent.mkdir(parents=True, exist_ok=True)
+            (self.folder / file).write_text(file, encoding="utf-8")
+        built = dist.Built(Path("machopo"), {name: self.folder / name for name in ("media_ffmpeg", "gl_angle")})
+        to = self.stage / "licenses"
+        with mock.patch.object(dist.licenses, "write") as write:
+            dist.write_licenses(to, "a-target", built)
+            write.assert_called_once_with("a-target", to)
+            self.assertEqual((to / "FFmpeg-LGPL-2.1.txt").read_text(encoding="utf-8"), files[0])
+            self.assertEqual((to / "ANGLE.txt").read_text(encoding="utf-8"), files[2])
+            for file in files:
+                with self.subTest(file):
+                    (self.folder / file).write_text("", encoding="utf-8")
+                    with self.assertRaisesRegex(RuntimeError, "no license at"):
+                        dist.write_licenses(to, "a-target", built)
+                    (self.folder / file).unlink()
+                    with self.assertRaisesRegex(RuntimeError, "no license at"):
+                        dist.write_licenses(to, "a-target", built)
+                    (self.folder / file).write_text(file, encoding="utf-8")
+
+    def test_the_words_beside_it(self):
+        tag = next(line for line in (dist.ROOT / "crates/media_ffmpeg/grempreg.txt").read_text(encoding="utf-8")
+                   .splitlines() if line.startswith("tag ")).removeprefix("tag ")
+        for target in dist.ARCHIVES:
+            with self.subTest(target):
+                said = dist.read_me("machopo 0.0.1 (nightly 2026-12-27, d55b693b)", target)
+                self.assertTrue(said.startswith("machopo 0.0.1 (nightly 2026-12-27, d55b693b)\n"))
+                self.assertIn(tag, said)
+                self.assertIn("GREMPREG_DIR", said)
+                self.assertLessEqual(max(map(len, said.splitlines())), 80)
+
+    def test_a_zip(self):
+        archive = self.folder / "machopo.zip"
+        dist.zip_folder(self.stage, archive)
+        with zipfile.ZipFile(archive) as file:
+            self.assertIn("machopo/licenses/V8.txt", file.namelist())
+        machopo = dist.unpack(archive, self.folder / "out")
+        self.assertEqual(machopo.read_text(encoding="utf-8"), "machopo.exe")
+
+    def test_a_tar(self):
+        archive = self.folder / "machopo.tar.gz"
+        dist.tar_folder(self.stage, archive)
+        with tarfile.open(archive) as file:
+            entries = {entry.name: entry for entry in file.getmembers()}
+        self.assertEqual(entries["machopo/machopo"].mode, 0o755)
+        self.assertEqual(entries["machopo/licenses"].mode, 0o755)
+        self.assertEqual(entries["machopo/licenses/V8.txt"].mode, 0o644)
+        self.assertEqual({(entry.uid, entry.gid, entry.uname, entry.gname) for entry in entries.values()},
+                         {(0, 0, "root", "root")})
+        machopo = dist.unpack(archive, self.folder / "out")
+        self.assertEqual(machopo.read_text(encoding="utf-8"), "machopo")
+
+    def test_what_is_no_download(self):
+        with self.assertRaisesRegex(RuntimeError, "no download"):
+            dist.unpack(self.folder / "machopo.rar", self.folder)
+
+    def test_what_macos_reads(self):
+        said = "machopo 0.0.1 (nightly 2026-12-27, d55b693b)"
+        plist = plistlib.loads(plistlib.dumps(dist.info_plist(said, "2026-12-27")))
+        self.assertEqual(plist["CFBundleVersion"], "2026.12.27")
+        self.assertEqual(plist["CFBundleShortVersionString"], "0.0.1")
+        self.assertTrue((dist.RESOURCES / "icon" / f"{plist['CFBundleIconFile']}.icns").is_file())
+        self.assertEqual(dist.info_plist("machopo 0.0.1", "")["CFBundleVersion"], "0.0.1")
+
+    def test_the_c_runtime_it_needs(self):
+        dist.check_runtime(b"\0VCRUNTIME140.dll\0VCRUNTIME140_1.dll\0KERNEL32.dll\0")
+        for needs in (b"\0VCRUNTIME140.dll\0", b"\0VCRUNTIME140.dll\0VCRUNTIME140_1.dll\0MSVCP140.dll\0"):
+            with self.subTest(needs), self.assertRaisesRegex(RuntimeError, "are packed"):
+                dist.check_runtime(needs)
+
+    def test_the_newest_c_runtime(self):
+        def runtime(version: str) -> Path:
+            return Path(f"VC/Redist/MSVC/{version}/x64/Microsoft.VC145.CRT/vcruntime140_1.dll")
+
+        found = [runtime("14.9.30133"), runtime("14.51.36231"), runtime("14.29.30133")]
+        self.assertEqual(dist.newest(found), found[1].parent)
+        with self.assertRaisesRegex(RuntimeError, "no C runtime"):
+            dist.newest([])
+
+    def test_what_a_linux_desktop_reads(self):
+        """The names it uses are those of the files beside it."""
+        desktop = (dist.RESOURCES / "linux" / "machopo.desktop").read_text(encoding="utf-8")
+        self.assertIn("\nExec=machopo %u\n", desktop)
+        self.assertIn("\nIcon=machopo\n", desktop)
 
 
 if __name__ == "__main__":

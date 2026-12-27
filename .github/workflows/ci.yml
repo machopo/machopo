@@ -61,6 +61,8 @@ jobs:
       - run: python3 scripts/ci_ffmpeg_test.py
       - run: python3 scripts/ci_angle_test.py
       - run: python3 scripts/dist_test.py
+      - run: python3 scripts/icon_test.py
+      - run: python3 scripts/licenses_test.py
       - run: python3 scripts/mutate_test.py
 
   test:

@@ -2,15 +2,24 @@
 """The machopo that is built for people to download (`nightly-release.yml`
 builds it every day):
 
-    python3 scripts/dist.py smoke BINARY    # whether BINARY runs at all
+    python3 scripts/dist.py package         # what this platform's people download, into target/dist/
+    python3 scripts/dist.py smoke FILE      # whether that, or an executable, runs at all
 
-`smoke` starts it as its users have it, with its sandboxes and its GPU
-process, but with no window (`--headless`), and opens a page of JS and one
-whose script is WebAssembly. It says what the pages hold and what was drawn,
-rather than that there was a screenshot: one of a page whose renderer crashed
-is a fine screenshot, of "This page crashed".
+`package` builds machopo as it is measured (the `perf` profile), without its
+debug info, and puts what it needs and every license beside it: a `.dmg` with
+`Machopo.app` on macOS, a `.zip` on Windows, a `.tar.gz` on Linux.
+`MACHOPO_NIGHTLY` (a day) and `MACHOPO_COMMIT` in the environment are what it
+then says it is.
 
-Standard library only. Exits non-zero on failure.
+`smoke` unpacks a download first, and starts the machopo in it, with what it
+came with rather than what is in `target/`. It has its sandboxes and its GPU
+process, as its users have it, but no window (`--headless`), and opens a page
+of JS and one whose script is WebAssembly. It says what the pages hold and
+what was drawn, rather than that there was a screenshot: one of a page whose
+renderer crashed is a fine screenshot, of "This page crashed".
+
+Standard library only, and of Python 3.10, which the Linux runner that builds
+the download has. Exits non-zero on failure.
 """
 
 from __future__ import annotations
@@ -19,21 +28,27 @@ import argparse
 import base64
 import json
 import os
+import plistlib
 import queue
+import re
+import shutil
 import struct
 import subprocess
 import sys
+import tarfile
 import tempfile
 import time
 import typing
 import urllib.parse
+import zipfile
 import zlib
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-sys.path.insert(0, str(ROOT / "scripts" / "bench"))
+sys.path[:0] = [str(ROOT / "scripts" / "bench"), str(ROOT / "scripts")]
 
 import common  # noqa: E402  (scripts/bench/common.py)
+import licenses  # noqa: E402  (scripts/licenses.py)
 
 # What each step waits at most, seconds: far longer than any takes, on a
 # runner with neither a GPU nor much of a CPU too.
@@ -61,6 +76,26 @@ ANSWER = [7 * TIMES * (TIMES - 1) // 2 % 1000003, 5]
 # The page whose script is WebAssembly, and the text the script adds to it.
 WASM_PAGE = ROOT / "tests" / "scenarios" / "pages" / "wasm-hello.html"
 WASM_TEXT = "hello from wasm"
+
+# What `canPlayType()` is asked. The first two machopo decodes itself; the
+# others are the system's to decode, and not every system can.
+OWN_MEDIA = ['video/webm; codecs="vp9"', 'audio/webm; codecs="opus"']
+SYSTEM_MEDIA = {"H.264": 'video/mp4; codecs="avc1.42E01E"', "AAC": 'audio/mp4; codecs="mp4a.40.2"'}
+MEDIA_SCRIPT = f"""(() => {{
+  const video = document.createElement("video");
+  return {json.dumps(OWN_MEDIA + list(SYSTEM_MEDIA.values()))}.map((type) => video.canPlayType(type));
+}})()"""
+
+OUT = ROOT / "target" / "dist"
+RESOURCES = ROOT / "resources"
+# What each platform's file is named: with no date in it, so that a link to
+# the newest never changes.
+ARCHIVES = {"aarch64-apple-darwin": "machopo-aarch64-apple-darwin.dmg",
+            "x86_64-pc-windows-msvc": "machopo-x86_64-pc-windows-msvc.zip",
+            "x86_64-unknown-linux-gnu": "machopo-x86_64-unknown-linux-gnu.tar.gz"}
+# What the Windows executable needs that Windows doesn't have: Microsoft's C
+# runtime, which it lets anyone give out with their program.
+WINDOWS_RUNTIME = ["vcruntime140.dll", "vcruntime140_1.dll"]
 
 
 def first_row(png: bytes) -> list[tuple[int, ...]]:
@@ -128,7 +163,11 @@ def gpu_process(pipe) -> int | None:
 def smoke(pipe, limit: float = LIMIT) -> list[str]:
     """What the machopo behind `pipe` did right, a line each; `RuntimeError`
     at the first thing it doesn't."""
-    done = [f"runs: {pipe.call('Browser.getVersion')['product']}"]
+    version = pipe.call("Browser.getVersion")
+    commit = os.environ.get("MACHOPO_COMMIT", "")
+    if commit not in version["revision"]:
+        raise RuntimeError(f"it is of the commit {version['revision']!r}, not {commit}")
+    done = [f"runs: {version['product']}{version['revision']}"]
     pipe.call("Target.setDiscoverTargets", {"discover": True})
 
     session = pipe.navigate(JS_PAGE)
@@ -138,6 +177,13 @@ def smoke(pipe, limit: float = LIMIT) -> list[str]:
     if answer != ANSWER:
         raise RuntimeError(f"JS and WebAssembly answer {answer}, not {ANSWER}")
     done.append("runs JS and WebAssembly, compiled")
+
+    plays = pipe.evaluate(MEDIA_SCRIPT, session)
+    own, system = plays[:len(OWN_MEDIA)], dict(zip(SYSTEM_MEDIA, plays[len(OWN_MEDIA):]))
+    if not all(own):
+        raise RuntimeError(f"it can't play what it decodes itself: {dict(zip(OWN_MEDIA, own))}")
+    said = ", ".join(f"{name}: {'yes' if answer else 'no'}" for name, answer in system.items())
+    done.append(f"plays VP9 and Opus; what the system decodes: {said}")
 
     def drawn() -> bool:
         shot = pipe.call("Page.captureScreenshot", {}, session, timeout=limit)["data"]
@@ -159,11 +205,324 @@ def smoke(pipe, limit: float = LIMIT) -> list[str]:
     return done
 
 
-def cmd_smoke(args: argparse.Namespace) -> int:
-    binary = args.binary.resolve()
-    if not binary.is_file():
-        print(f"no machopo at {binary}")
+class Built(typing.NamedTuple):
+    """What cargo built: machopo, and the folders with the libraries that it
+    is linked with, by the crate whose build script unpacked them there."""
+    executable: Path
+    unpacked: dict[str, Path]
+
+
+def built_from(messages: str) -> Built:
+    """Reads what `cargo build --message-format=json` says."""
+    executable, unpacked = None, {}
+    for line in messages.splitlines():
+        message = json.loads(line) if line.startswith("{") else {}
+        if message.get("reason") == "compiler-artifact" and message["target"]["name"] == "machopo":
+            executable = message["executable"] and Path(message["executable"])
+        elif message.get("reason") == "build-script-executed":
+            # `path+file:///…/crates/media_ffmpeg#0.0.1`
+            crate = re.search(r"/crates/(\w+)#", message["package_id"])
+            if crate:
+                unpacked[crate[1]] = Path(message["out_dir"])
+    if executable is None:
+        raise RuntimeError("cargo built no machopo")
+    return Built(executable, unpacked)
+
+
+def build() -> Built:
+    command = ["cargo", "build", "--locked", "--profile", "perf", "-p", "shell", "--bin", "machopo",
+               "--message-format=json-render-diagnostics"]
+    result = subprocess.run(command, cwd=ROOT, stdout=subprocess.PIPE, encoding="utf-8")
+    if result.returncode:
+        raise RuntimeError("machopo doesn't build")
+    return built_from(result.stdout)
+
+
+def host() -> str:
+    said = subprocess.run(["rustc", "-vV"], cwd=ROOT, check=True, capture_output=True, text=True).stdout
+    return re.search(r"^host: (\S+)$", said, re.MULTILINE)[1]
+
+
+def check_version(said: str, day: str, commit: str) -> str:
+    """What `machopo --version` said, if it is the one to pack: of `day` and
+    `commit`, where they are given."""
+    said = said.strip()
+    if not re.fullmatch(r"machopo \S+( \(.+\))?", said):
+        raise RuntimeError(f"`machopo --version` says {said!r}")
+    for expected in (f"nightly {day}" if day else "", commit):
+        if expected not in said:
+            raise RuntimeError(f"it was built as {said!r}, without {expected!r}")
+    return said
+
+
+def read_me(version: str, target: str) -> str:
+    """What is written beside machopo, in words."""
+    ffmpeg = re.search(r"^tag (\S+)$", (ROOT / "crates" / "media_ffmpeg" / "grempreg.txt").read_text(encoding="utf-8"),
+                       re.MULTILINE)[1]
+    platform = {
+        "aarch64-apple-darwin": "A Mac with Apple silicon. It is built for macOS 11 or later, and tried on 15.",
+        "x86_64-pc-windows-msvc": "Windows 11 (x86-64). Before 24H2, a console window opens with it. The two DLLs\n"
+                                  "beside machopo.exe are Microsoft's C runtime, which it needs.",
+        "x86_64-unknown-linux-gnu": "x86-64, glibc 2.35 or later, a Wayland desktop, and the system's\n"
+                                    "libasound, libfontconfig and libgcc_s. H.264 and AAC need FFmpeg's\n"
+                                    "libavcodec, version 60 or later, from your distribution.",
+    }[target]
+    where = ("in `Machopo.app`, in `Contents/Resources/licenses`" if target.endswith("darwin")
+             else "in the folder `licenses`")
+    return f"""{version}
+
+An experimental web browser: https://machopo.org
+
+It is built every day from what its developers have that day, and tried only
+for whether it runs. Don't use it as your main browser.
+
+
+What it needs
+
+{platform}
+
+Only one machopo runs at a time: started again, it ends at once, saying so in
+the terminal it was started in, if it was. For another at the same time, give
+that one a folder of its own with --user-data-dir.
+
+
+Licenses
+
+machopo is under the MIT license or Apache 2.0, as you choose. The licenses of
+all that is in it are {where}.
+
+machopo contains the VP9 and Opus decoders of FFmpeg (https://ffmpeg.org), which
+is under the GNU Lesser General Public License, version 2.1 or later
+(FFmpeg-LGPL-2.1.txt there). You may change FFmpeg and use machopo with yours:
+
+  1. Get the source of our build of it, github.com/machopo/grempreg at the tag
+     {ffmpeg}, change it, and build it as its README.machopo.md says.
+  2. Get machopo's source, github.com/machopo/machopo at the commit above.
+  3. Build machopo with GREMPREG_DIR set to the folder your FFmpeg is in:
+     cargo build --profile perf -p shell --bin machopo
+
+Both are also with the release this file came from, as they were for it.
+"""
+
+
+def write_licenses(folder: Path, target: str, built: Built) -> None:
+    """Every license there is something of in machopo. Fails without one."""
+    licenses.write(target, folder)
+    ffmpeg, angle = built.unpacked["media_ffmpeg"] / "grempreg", built.unpacked["gl_angle"] / "mangle"
+    for source, name in ((ffmpeg / "COPYING.LGPLv2.1", "FFmpeg-LGPL-2.1.txt"), (ffmpeg / "LICENSE.md", "FFmpeg.md"),
+                         (angle / "LICENSES.txt", "ANGLE.txt")):
+        if not source.is_file() or source.stat().st_size == 0:
+            raise RuntimeError(f"no license at {source}")
+        shutil.copyfile(source, folder / name)
+
+
+def info_plist(said: str, day: str) -> dict:
+    """What macOS reads in `Machopo.app`, of the machopo whose `--version`
+    said `said`."""
+    version = said.split()[1]
+    return {
+        "CFBundleDevelopmentRegion": "en",
+        "CFBundleDisplayName": "Machopo",
+        "CFBundleExecutable": "machopo",
+        "CFBundleIconFile": "machopo",
+        "CFBundleIdentifier": "org.machopo.machopo",
+        "CFBundleInfoDictionaryVersion": "6.0",
+        "CFBundleName": "Machopo",
+        "CFBundlePackageType": "APPL",
+        "CFBundleShortVersionString": version,
+        # Three numbers at most, each day's more than the last's.
+        "CFBundleVersion": day.replace("-", ".") or version,
+        "LSApplicationCategoryType": "public.app-category.web-browser",
+        "LSMinimumSystemVersion": "11.0",
+        "NSHighResolutionCapable": True,
+        "NSPrincipalClass": "NSApplication",
+        "NSSupportsAutomaticGraphicsSwitching": True,
+    }
+
+
+def run(command: list[str | Path]) -> None:
+    subprocess.run([str(part) for part in command], check=True)
+
+
+def pack_macos(stage: Path, archive: Path, built: Built, version: str, day: str) -> None:
+    app = stage / "Machopo.app" / "Contents"
+    (app / "MacOS").mkdir(parents=True)
+    (app / "Resources").mkdir()
+    shutil.copy(built.executable, app / "MacOS" / "machopo")
+    # Its debug info alone: a panic's backtrace names the functions still.
+    run(["strip", "-S", app / "MacOS" / "machopo"])
+    shutil.copyfile(RESOURCES / "icon" / "machopo.icns", app / "Resources" / "machopo.icns")
+    for name in ("licenses", "README.txt"):
+        shutil.move(stage / name, app / "Resources" / name)
+    (app / "Info.plist").write_bytes(plistlib.dumps(info_plist(version, day)))
+    # No one's signature, but one: Apple silicon runs nothing without.
+    run(["codesign", "--force", "--sign", "-", app.parent])
+    run(["codesign", "--verify", "--strict", "--verbose=2", app.parent])
+    os.symlink("/Applications", stage / "Applications")
+    shutil.copyfile(app / "Resources" / "README.txt", stage / "README.txt")
+    run(["hdiutil", "create", "-volname", "Machopo", "-srcfolder", stage, "-format", "UDZO", "-ov", archive])
+
+
+def check_runtime(executable: bytes) -> None:
+    """Whether what is packed with it is what it needs of Visual Studio's
+    libraries. The runners have all of them, so trying it there doesn't say."""
+    named = re.findall(rb"\b(?:vcruntime|msvcp|concrt|vccorlib|vcomp)\w*\.dll", executable, re.IGNORECASE)
+    needs = {name.decode().lower() for name in named}
+    if needs != set(WINDOWS_RUNTIME):
+        raise RuntimeError(f"machopo.exe needs {sorted(needs)}, and {WINDOWS_RUNTIME} are packed")
+
+
+def newest(found: list[Path]) -> Path:
+    """The folder of the newest C runtime, of the DLLs found in
+    `VC/Redist/MSVC/<version>/x64/Microsoft.VC<toolset>.CRT/`: a newer one
+    runs what was built for an older one, not the other way."""
+    def version(path: Path) -> list[int]:
+        return [int(part) for part in path.parents[2].name.split(".") if part.isdigit()]
+
+    if not found:
+        raise RuntimeError("Visual Studio has no C runtime to give out")
+    return max(found, key=version).parent
+
+
+def windows_runtime() -> Path:
+    """The folder Visual Studio has Microsoft's C runtime in, to give out."""
+    vswhere = Path(os.environ["ProgramFiles(x86)"]) / "Microsoft Visual Studio" / "Installer" / "vswhere.exe"
+    said = subprocess.run([str(vswhere), "-latest", "-products", "*", "-utf8", "-find",
+                           r"VC\Redist\MSVC\**\x64\Microsoft.VC*.CRT\vcruntime140_1.dll"],
+                          check=True, capture_output=True, encoding="utf-8").stdout
+    return newest([Path(line) for line in said.splitlines()])
+
+
+def windows_resources(executable: Path) -> set[int]:
+    """The types of resource (`RT_ICON` is 3) that Windows finds in it."""
+    import ctypes
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.LoadLibraryExW.restype = ctypes.c_void_p
+    module = kernel32.LoadLibraryExW(str(executable), None, 0x22)  # as an image of data
+    if not module:
+        raise ctypes.WinError(ctypes.get_last_error())
+    kernel32.FindResourceW.restype = ctypes.c_void_p
+    kernel32.FindResourceW.argtypes = [ctypes.c_void_p] * 3
+    found = {kind for kind in (3, 14, 24) if kernel32.FindResourceW(module, 1, kind)}
+    kernel32.FreeLibrary(ctypes.c_void_p(module))
+    return found
+
+
+def pack_windows(stage: Path, archive: Path, built: Built) -> None:
+    # Its debug info is in a file of its own already.
+    shutil.copy(built.executable, stage / "machopo.exe")
+    if windows_resources(stage / "machopo.exe") != {3, 14, 24}:
+        raise RuntimeError("machopo.exe is without its icon or its manifest")
+    check_runtime(built.executable.read_bytes())
+    runtime = windows_runtime()
+    for name in WINDOWS_RUNTIME:
+        shutil.copy(runtime / name, stage / name)
+    zip_folder(stage, archive)
+    # What names the functions in a crash's backtrace here.
+    symbols = built.executable.with_suffix(".pdb")
+    with zipfile.ZipFile(archive.with_name(f"{archive.stem}-symbols.zip"), "w", zipfile.ZIP_DEFLATED,
+                         compresslevel=9) as file:
+        file.write(symbols, "machopo.pdb")
+
+
+def zip_folder(stage: Path, archive: Path) -> None:
+    with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as file:
+        for path in sorted(stage.rglob("*")):
+            if path.is_file():
+                file.write(path, Path("machopo") / path.relative_to(stage))
+
+
+def pack_linux(stage: Path, archive: Path, built: Built) -> None:
+    shutil.copy(built.executable, stage / "machopo")
+    run(["strip", "--strip-debug", stage / "machopo"])
+    shutil.copyfile(RESOURCES / "linux" / "machopo.desktop", stage / "machopo.desktop")
+    for name in ("machopo.svg", "machopo.png"):
+        shutil.copyfile(RESOURCES / "icon" / name, stage / name)
+    tar_folder(stage, archive)
+
+
+def tar_folder(stage: Path, archive: Path) -> None:
+    def nobodys(entry: tarfile.TarInfo) -> tarfile.TarInfo:
+        """Not whoever packed it, whom nobody else's system knows; and the
+        executable runs, wherever it was packed."""
+        entry.uid = entry.gid = 0
+        entry.uname = entry.gname = "root"
+        entry.mode = 0o755 if entry.isdir() or entry.name == "machopo/machopo" else 0o644
+        return entry
+
+    with tarfile.open(archive, "w:gz", compresslevel=9) as file:
+        file.add(stage, "machopo", filter=nobodys)
+
+
+def unpack(archive: Path, folder: Path) -> Path:
+    """Unpacks a download as its people do; the machopo in it."""
+    if archive.suffix == ".zip":
+        with zipfile.ZipFile(archive) as file:
+            file.extractall(folder)
+        return folder / "machopo" / "machopo.exe"
+    if archive.name.endswith(".tar.gz"):
+        with tarfile.open(archive) as file:
+            file.extractall(folder, filter="data")
+        return folder / "machopo" / "machopo"
+    if archive.suffix == ".dmg":
+        disk = folder / "disk"
+        disk.mkdir()
+        run(["hdiutil", "attach", "-nobrowse", "-readonly", "-mountpoint", disk, archive])
+        try:
+            # Off the disk image, as into Applications: `ditto` keeps what
+            # the signature covers.
+            run(["ditto", disk / "Machopo.app", folder / "Machopo.app"])
+        finally:
+            run(["hdiutil", "detach", disk])
+        return folder / "Machopo.app" / "Contents" / "MacOS" / "machopo"
+    raise RuntimeError(f"{archive.name}: no download of machopo")
+
+
+def cmd_package(_: argparse.Namespace) -> int:
+    target = host()
+    if target not in ARCHIVES:
+        print(f"nothing is packed for {target}")
         return 2
+    day, commit = os.environ.get("MACHOPO_NIGHTLY", ""), os.environ.get("MACHOPO_COMMIT", "")
+    try:
+        built = build()
+        said = subprocess.run([str(built.executable), "--version"], check=True, capture_output=True, text=True).stdout
+        version = check_version(said, day, commit)
+        OUT.mkdir(parents=True, exist_ok=True)
+        archive = OUT / ARCHIVES[target]
+        archive.unlink(missing_ok=True)
+        with tempfile.TemporaryDirectory(dir=OUT) as folder:
+            stage = Path(folder) / "machopo"
+            stage.mkdir()
+            (stage / "README.txt").write_text(read_me(version, target), encoding="utf-8", newline="\n")
+            write_licenses(stage / "licenses", target, built)
+            if target.endswith("darwin"):
+                pack_macos(stage, archive, built, version, day)
+            elif target.endswith("msvc"):
+                pack_windows(stage, archive, built)
+            else:
+                pack_linux(stage, archive, built)
+    except (RuntimeError, ValueError, OSError, subprocess.CalledProcessError) as error:
+        print(f"FAILED: {error}")
+        return 1
+    print(version)
+    for path in sorted(OUT.glob("machopo-*")):
+        print(f"{path.relative_to(ROOT).as_posix()}: {path.stat().st_size:,} bytes")
+    return 0
+
+
+def cmd_smoke(args: argparse.Namespace) -> int:
+    file = args.file.resolve()
+    if not file.is_file():
+        print(f"no machopo at {file}")
+        return 2
+    if not file.name.endswith((".zip", ".tar.gz", ".dmg")):
+        return smoke_binary(file)
+    with tempfile.TemporaryDirectory(prefix="machopo-dist-", ignore_cleanup_errors=True) as folder:
+        return smoke_binary(unpack(file, Path(folder)))
+
+
+def smoke_binary(binary: Path) -> int:
     started = time.monotonic()
     with tempfile.TemporaryFile() as log:
         process, to_browser, from_browser = common.start_with_pipe(
@@ -192,8 +551,9 @@ def cmd_smoke(args: argparse.Namespace) -> int:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = parser.add_subparsers(dest="command", required=True)
+    sub.add_parser("package", help="builds and packs what this platform's people download").set_defaults(run=cmd_package)
     smoke_parser = sub.add_parser("smoke", help="whether a machopo runs: JS, a WebAssembly script, drawing")
-    smoke_parser.add_argument("binary", type=Path)
+    smoke_parser.add_argument("file", type=Path, help="a download, or a machopo")
     smoke_parser.set_defaults(run=cmd_smoke)
     args = parser.parse_args()
     return args.run(args)

@@ -45,6 +45,7 @@ pub mod theme;
 pub mod toolbar;
 pub mod trace;
 pub mod url_fixup;
+pub mod version_info;
 pub mod windowless;
 
 use std::sync::Mutex;

@@ -442,6 +442,21 @@ impl App {
         let mut attrs = Window::default_attributes()
             .with_title("machopo")
             .with_inner_size(LogicalSize::new(1024.0, 768.0));
+        // The executable's icon (`build.rs`), which Windows gives a window
+        // only if it asks: small in the title bar, large on the taskbar.
+        #[cfg(windows)]
+        {
+            use winit::platform::windows::{IconExtWindows as _, WindowAttributesExtWindows as _};
+            let icon = winit::window::Icon::from_resource(1, None).ok();
+            attrs = attrs.with_window_icon(icon.clone()).with_taskbar_icon(icon);
+        }
+        // What a Wayland desktop finds the window's icon by: the name of
+        // `resources/linux/machopo.desktop`.
+        #[cfg(target_os = "linux")]
+        {
+            use winit::platform::wayland::WindowAttributesExtWayland as _;
+            attrs = attrs.with_name("machopo", "machopo");
+        }
         // On Windows, Viz presents through a DirectComposition visual tree
         // (unless `WGPU_DX12_PRESENTATION_SYSTEM=hwnd` is set for capture
         // tools such as RenderDoc). Disabling the GDI redirection bitmap

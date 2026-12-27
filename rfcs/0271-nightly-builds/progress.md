@@ -9,8 +9,9 @@
 | 步驟 | 狀態 | 完成日期 |
 | --- | --- | --- |
 | 1a 試跑的工具：`scripts/dist.py smoke` | ✅ | 2026-12-26 |
-| 1b `nightly-release.yml`：三個平台編、試跑、量時間、記憶體和大小 | 🚧 寫好了，還沒有在 runner 上跑過 | |
-| 2 打包 | | |
+| 1b `nightly-release.yml`：三個平台編、試跑、量時間、記憶體和大小 | ✅ 接到 RFC 0273、0274 之後的 `main` 再跑過一次 | 2026-12-27 |
+| 2a `--version`、圖示、Windows 的 console（manifest） | ✅ | 2026-12-27 |
+| 2b 授權全文、`dist.py package`，試跑解開的下載檔 | 🚧 Windows 過了；macOS 和 Linux 的打包還沒有在 runner 上跑過 | |
 | 3 發佈和下載頁 | | |
 | 4 簽章 | | |
 
@@ -20,6 +21,10 @@
 | --- | --- |
 | 試跑抓得到：JS 或 WebAssembly 算錯、畫出來的不對（包括拍到當掉的頁面）、wasm 腳本沒有作用、renderer 當掉、GPU process 重開、`machopo` 自己結束 | `python3 scripts/dist_test.py`（`ci.yml` 也跑） |
 | 真的 `machopo` 過得了試跑 | `python3 scripts/dist.py smoke target/perf/machopo` |
+| 打包：少了授權、版本或 commit 不對、C runtime 沒有附齊就停；包起來的解得開；說放不了 VP9 或 Opus 的試跑不過 | `python3 scripts/dist_test.py` |
+| 執行檔裡的 crate 都有准許的授權和全文；存著的 V8 的授權是這一版的 | `python3 scripts/licenses_test.py` |
+| 存著的圖示就是 `icon.py` 畫的；執行檔裡有圖示和 manifest；`--version` | `python3 scripts/icon_test.py`、`cargo test -p shell --test it executable::` |
+| 下載檔解開來跑得起來 | `python3 scripts/dist.py package`，再 `python3 scripts/dist.py smoke target/dist/<檔名>` |
 
 ## 做過的檢查
 
@@ -30,4 +35,23 @@
 - **測試**：`dist_test.py` 12 個都過。
 - **真的執行檔**：本機當天編的 `perf` build 過，約 0.5 秒。`details.md` 的「hardened runtime」那四種簽章也拿來試：正常的兩種過；什麼都不給的說 `Target crashed`；只給 `allow-jit` 的說 `a renderer crashed (killed, 9)`，就是只看截圖時漏掉的那一種。
 - **mutation test**：`mutants-1.toml` 15 條，都抓到。其中兩條（不問有沒有當掉、等完才看）第一次是跑到時間上限才算抓到：測試給的等待時間是一小時。改成 3 秒，現在 4 秒就抓到。
-- **workflow**：YAML 和 shell 的語法、macOS 的步驟（除了編）在本機照跑過。Linux 和 Windows 的步驟沒有跑過。
+- **workflow**：YAML 和 shell 的語法、macOS 的步驟（除了編）先在本機照跑過。
+- **在 runner 上，2026-12-26**（`8d744243`，run 51944329839）：三個平台都編得過、試跑過。macOS 和 Windows 是第一次在 CI 上編 machopo。
+- **在 runner 上，2026-12-27**（`d55b693b`，run 52114717514，rebase 到有 ANGLE 和系統解碼器的 `main`）：三個平台都編得過、試跑過。macOS 排了兩次都沒有等到機器，GitHub 自己取消的，第三次才開始。量到的在 `details.md` 的「大小」和「runner」。
+- **rebase 時 git 沒有報、但會讓 workflow 失敗的兩處**：RFC 0273 和 0274 在共用的 `.github/actions/setup` 加了只有 Linux 才有的步驟（`/dev/udmabuf`），和 Ubuntu 22.04 沒有的套件（`libavcodec60`）。用讀的看到的，推之前就改了。
+- **試跑工具在 Windows 上**，2026-12-27：本機編的 release（`c7d65ad2`）過，`dist_test.py` 也過。
+
+### 第 2 段
+
+2026-12-27，Windows 11（26300）、RX 7900 XTX。
+
+- **測試**：`dist_test.py` 26 個、`licenses_test.py` 10 個、`icon_test.py` 7 個都過；`shell` 加了 `executable.rs` 的 2 個和 `version_info` 的 2 個。
+- **mutation test**：`mutants-2.toml`（腳本）29 條、`mutants-2-shell.toml`（Rust）7 條，都抓到。第一次漏了 3 條，都是 `icon.py` 寫檔案的地方：測試只看存著的圖檔，沒有看它現在會寫出什麼；改成兩邊都看。
+- **真的下載檔**：`dist.py package`（日期和 commit 用 `2026-12-27`、`d55b693b`）從頭編 12 分鐘，包起來 57.9 MB，另外的 `.pdb` 是 102.6 MB。`dist.py smoke` 跑解開的，過；拿別的 commit 問它，照該失敗的失敗。
+- **像使用者一樣打開**：解開後用 `ShellExecute` 開（和按兩下一樣），只多一個 machopo 的視窗，沒有 console；browser、GPU process、renderer 都在，視窗拿到了圖示，關掉之後沒有留下 process。
+- **寫的時候改掉的**：`ubuntu-22.04` 的 Python 是 3.10，沒有 `tomllib`，兩個腳本改成不用它。連結器（`rust-lld`）不支援 `/PDBSTRIPPED`，所以 Windows 的函式名字沒辦法用小的 `.pdb` 附在下載檔裡，整份另外留。
+- **`cargo test --workspace`**：10,706 個過、2 個失敗，都不是這份改的程式。這是 Windows 換成只有 VP9 和 Opus 的 FFmpeg（RFC 0274）之後第一次跑整套。
+  - `media` 的 `player_video::a_file_may_have_pictures_that_are_broken`，每次都失敗，還沒有修：畫面整個是壞的 H.264，Linux 的解碼器說出錯，Windows 的 Media Foundation 不出聲、也不給畫面，player 就說可以播。測試期待的是 Linux 的。寫在 `docs/limitations.md` 的「影音」。
+  - `shell` 的 `hot_paths::a_large_message_to_another_sites_frame`，100 次有 1 次，修好了：頁面的時間粗化到 100 µs，mark 可能記得比實際早約 0.2 ms，而它前面 0.04 到 0.38 ms 才剛收到一則訊息，偶爾被算進來。現在 mark 之前先安靜 5 ms，量到的距離都在 9.6 ms 以上。RFC 0273 那次修的是另一個原因。
+- **檢查**：`cargo clippy --workspace --all-targets`、`cargo fmt --check`、`sanity.py` 的八項都過。
+- **沒有試的**：macOS 和 Linux 的打包（等 runner）；沒有裝開發工具的 Windows；Linux 桌面上的圖示。
