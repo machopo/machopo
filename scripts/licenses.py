@@ -51,7 +51,7 @@ NOT_TAKEN = {("zstd-sys", "zstd/COPYING")}
 # those include.
 V8_PARTS = {
     "v8": ["LICENSE", "LICENSE.v8", "LICENSE.fdlibm", "LICENSE.strongtalk"]
-          + [f"third_party/{name}/LICENSE" for name in ("disarm", "fadec", "fp16", "inspector_protocol", "jsoncpp", "rapidhash-v8",
+          + [f"third_party/{name}/LICENSE" for name in ("disarm", "fadec", "fp16", "inspector_protocol", "rapidhash-v8",
                                                         "siphash", "utf8-decoder", "v8/builtins", "v8/codegen",
                                                         "valgrind", "vtune")],
     "third_party/abseil-cpp": ["LICENSE"],
