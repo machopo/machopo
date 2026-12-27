@@ -48,7 +48,7 @@ const MOST_UNFINISHED: usize = 2;
 const STUCK: Duration = Duration::from_secs(5);
 
 /// Why a decoder can't go on, or not even start, for the log. Its client then
-/// decodes by itself.
+/// goes on with another, if there is one.
 pub type CantDecode = Box<dyn std::error::Error + Send + Sync>;
 
 /// Why a decoder doesn't take a packet that another may: the pictures are of

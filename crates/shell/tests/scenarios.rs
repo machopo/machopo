@@ -107,6 +107,9 @@ fn main() -> ExitCode {
             // Only machopo's default falls back: the run didn't say.
             falls_back: std::env::var_os("MACHOPO_GPU_PROCESS").is_none(),
         }),
+        // As the window's are. A renderer that is a thread doesn't reach the GPU
+        // process by itself, so it may have no decoder for the pages' H.264.
+        renderer_process: Some(machopo()),
         ..Options::default()
     };
     let mut runs = Vec::new();
@@ -177,7 +180,7 @@ fn gpu_process() -> bool {
     }
 }
 
-/// machopo's executable, which a GPU process is started as.
+/// machopo's executable, which the GPU process and the renderers are started as.
 fn machopo() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_machopo"))
 }

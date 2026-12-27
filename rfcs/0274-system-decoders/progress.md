@@ -175,8 +175,12 @@
 | `cargo test --workspace` | 10,609 個通過；失敗的 21 個是測試自己的問題（下面），改好之後重跑那幾個 crate（`dom_api`、`dom_js`、`renderer`、`viz`、`browser`）都過 |
 | `cargo test -p media --test it player_waits`，同時 10 份、重複 5 次 | 都過 |
 | `python3 scripts/test.py wpt html/semantics/embedded-content/media-elements media-source` | 1,411 項都和預期一樣，其中 1 項標成偶爾失敗（下面） |
+| `python3 scripts/test.py wpt`，清單裡其他用到 MP4 的 13 個目錄 | 1,013 項，3 項和預期不同，都是和影片無關的 `css/css-overflow/text-overflow-012`、`020`、`022`：這份 RFC 之前的執行檔也一樣 |
 | `python3 scripts/test.py reftest video/v1-pictures` | 8 項都過 |
+| `python3 scripts/test.py scenarios` | 169 次都過。第一次有 5 次失敗（下面） |
+| `python3 scripts/test.py scenarios --window video media-source audio`（真的視窗） | 4 份都過 |
 | `python3 scripts/test.py players` | 21 個都過 |
+| 真的 `machopo` 播到一半時結束它的 GPU process，在 7 個不同的時刻 | 都接著播到完，畫面停 94 到 99 ms（系統用 CPU 解的；平常最長的間隔 37 ms） |
 | `ASAN_OPTIONS=symbolize=0 python3 scripts/test.py browser fuzz --minutes 1 --side-by-side` | 五個都沒有失敗，各跑 2 萬到 14 萬次 |
 | `cargo clippy --workspace --all-targets`、`cargo fmt --check`、`sanity.py` 的八項 | 都過 |
 
@@ -188,7 +192,7 @@
 | `shell` 的 `a_video_looks_the_same_whatever_decodes_it` | 過 |
 | `python3 scripts/test.py players --gpu-decode` | 21 個都過，影片都是顯示卡解的 |
 
-**mutation test**：62 條。第一次 11 條沒抓到，補了測試之後剩 1 條，是等價的。
+**mutation test**：65 條。第一次 11 條沒抓到，補了測試之後剩 1 條，是等價的。
 
 | 在哪裡 | 幾條 | 沒抓到的 |
 | --- | --- | --- |
@@ -196,9 +200,11 @@
 | `media`：player 等、換、放棄 | 14 | 2 條：自己解得了時還去試新的 process；等的時候一直重問（畫面都對，只是白用 CPU，改成數問了幾次） |
 | `renderer`：等通道、錯誤是哪一種、對 player 說什麼 | 14 | 6 條：剛要等時通道就來了；太大的訊息不是 process 沒了；先發生的那個原因才算；說給 player 的是哪一種；硬體的不說一定行；大小超過時不說行 |
 | 接線：新的通道接上、不會再有時叫醒；macOS 不用 FFmpeg 的 | 3 | 2 條叫醒的：換 GPU process 時，每部影片（不在頁面上的也是）都要重新送畫面，順便就再試了一次，從網頁看不出來。新的通道接上那一條改在 `gpu_to_renderer_fuzz.rs` 直接看，抓得到；不會再有那一條一定跟著同樣的事，是等價的（`docs/test-gaps.md`） |
+| `shell`：情境的 renderer 是不是照說的那樣啟動 | 3 | |
 
 **找到的問題**
 
+- **沒有視窗的情境播不了 H.264**（`video`、`video-controls`、`media-source`，1d commit 之後才跑到）：執行器的 renderer 是測試的 process 裡的 thread，GPU process 卻是分開的，machopo 自己不會有這種組合，那裡的 renderer 也拿不到 GPU process 的解碼器。改成 renderer 也是自己的 process，和視窗一樣；頁面和情境都沒有改。真的 `machopo` 沒有這個問題。
 - **剛死的 GPU process 會被當成好幾次**：renderer 的 IO thread 還沒聽說它沒了時，馬上再建一個解碼器，又送到同一條斷掉的通道，三次一下子就用完。現在送不出去的那條通道不再試，等下一條。是寫 `a_video_goes_on_with_the_next_gpu_process` 時想到的。
 - **裁切後不滿 16 的，系統不是不會解，是不會裁**：拿掉參數裡的裁切就好，原本打算寫成限制。
 - **一份檔案有好幾組參數時**，原本只要不一樣就說不行（之前後面有 FFmpeg）。現在照每張畫面指的那一組。
@@ -212,7 +218,8 @@
 **沒有試的**
 
 - Linux 和 Windows 上沒有編過；改到的 `media`、`renderer`、`viz` 三個平台都用。
-- GPU process 當掉後畫面停多久：沒有好好量。測試裡新的通道約 2 ms 就來，但是那裡的 GPU process 很小。
+- 用顯示卡解時，GPU process 當掉後畫面停多久。
+- 改過的情境執行器在 Linux 上（每天的 CI 在那裡跑情境）。
 - 真的有好幾組參數的影片檔：手邊沒有，用自己組的參數試的。
 
 **限制**：沒有 GPU process 就播不了、同時最多 64 部、參數寫壞的播不了，寫在 `docs/limitations.md`。

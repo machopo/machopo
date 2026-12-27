@@ -34,6 +34,9 @@ pub struct Options {
     pub num_image_decode_threads: Option<usize>,
     /// Each tab's renderer is a process of its own (`--process-per-tab`).
     pub process_per_tab: bool,
+    /// What such a process is started as: machopo's executable, for a browser in
+    /// another, as a test's, which can't be a renderer; `None`: this one.
+    pub renderer_executable: Option<std::path::PathBuf>,
     /// `RendererFlags::wait_for_all_pipeline_stages_before_draw`: wait for each
     /// started main frame to commit instead of answering Viz on the short
     /// commit deadline (for deterministic headless tests).
@@ -132,7 +135,11 @@ impl BrowserWindow {
         .map_err(|e| format!("start Viz: {e}"))?;
 
         let mut tabs = WindowTabs {
-            launcher: crate::renderer_launcher(options.process_per_tab, options.test_fonts),
+            launcher: crate::renderer_launcher(
+                options.process_per_tab,
+                options.renderer_executable,
+                options.test_fonts,
+            ),
             flags: RendererFlags {
                 test_fonts: options.test_fonts,
                 web_tests: false,
@@ -556,7 +563,7 @@ mod tests {
     fn window_tabs_tell_viz_of_their_frame_sinks() {
         let (viz, viz_rx) = crossbeam_channel::unbounded();
         let mut tabs = WindowTabs {
-            launcher: crate::renderer_launcher(false, true),
+            launcher: crate::renderer_launcher(false, None, true),
             flags: RendererFlags {
                 test_fonts: true,
                 web_tests: false,

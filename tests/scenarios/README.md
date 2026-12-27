@@ -28,8 +28,8 @@ and a GPU.
 - **The window**: a browser window without the platform's window
   (`shell::windowless`): the toolbar and the tab, Viz in a GPU process of
   its own (`machopo` started as one; with `test.py`'s `--in-process-gpu`,
-  threads of the test's process) sending `BeginFrame`s every 16.7 ms, the
-  compositor drawing without waiting
+  threads of the test's process) sending `BeginFrame`s every 16.7 ms, each
+  tab's renderer a process of its own too, the compositor drawing without waiting
   for the main thread, as in `machopo`'s window; drawn on the GPU (the CPU adapter
   without one, or with `MACHOPO_GPU_ADAPTER=cpu`) into a texture read back from,
   800×600 CSS px at 1x, test fonts only. Time is real: checks wait for what they expect,

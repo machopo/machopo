@@ -261,6 +261,7 @@ pub fn run(pipe: Pipe, options: Options) -> Result<(), String> {
             num_style_threads: options.num_style_threads,
             num_image_decode_threads: options.num_image_decode_threads,
             process_per_tab: options.process_per_tab,
+            renderer_executable: None,
             wait_for_all_pipeline_stages_before_draw: options
                 .wait_for_all_pipeline_stages_before_draw,
             // A web test's: no blinking, so each frame is the same.

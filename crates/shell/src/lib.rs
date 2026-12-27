@@ -295,11 +295,15 @@ pub fn renderer_main(_: RendererStart) -> u8 {
 }
 
 /// How the tabs' renderers are run: each in a process of its own when
-/// `process_per_tab` (this executable again, as a renderer:
+/// `process_per_tab` (`executable`, or else this one again, as a renderer:
 /// [`RENDERER_PROCESS_SWITCH`], and what it is to know before it enters
 /// its sandbox; on Windows, started in it), or as threads of this
 /// process. `test_fonts` as the renderers' flags have it.
-pub fn renderer_launcher(process_per_tab: bool, test_fonts: bool) -> browser::RendererLauncher {
+pub fn renderer_launcher(
+    process_per_tab: bool,
+    executable: Option<std::path::PathBuf>,
+    test_fonts: bool,
+) -> browser::RendererLauncher {
     if !process_per_tab {
         return browser::RendererLauncher::InProcess(SCRIPT_ENGINES);
     }
@@ -308,7 +312,9 @@ pub fn renderer_launcher(process_per_tab: bool, test_fonts: bool) -> browser::Re
             // The executable as it was started: one replaced on disk since is
             // another build, which may speak otherwise. A path that can't be
             // had starts nothing, and the tab says its renderer didn't start.
-            let executable = std::env::current_exe().unwrap_or_default();
+            let executable = executable
+                .clone()
+                .unwrap_or_else(|| std::env::current_exe().unwrap_or_default());
             let mut command = std::process::Command::new(executable);
             command.arg(RENDERER_PROCESS_SWITCH);
             renderer_sandbox::ChildSwitches::for_renderer(test_fonts).append_to(&mut command);
