@@ -137,8 +137,8 @@ ANGLE 的 repo 替每一版 Chromium 開一條 `chromium/<號碼>` 的分支（c
 - **不用在 CPU 上等**：1080p 故意畫得慢（約 8 ms），wgpu 送出讀取時 ANGLE 都還在畫（12 次都是），結果都對。
 - **每個 frame 的 CPU 時間**（1080p，300 個 frame 平均）：ANGLE 畫和給記號 0.02 ms，wgpu 匯入記號、等、送出 0.04 ms。
 - **不等也是對的**（12 次都對）：這張卡把兩邊的工作照順序排。所以「故意畫得慢」的測試在這張卡上抓不到忘了等，要用別的方法查。
-- **lavapipe**：ANGLE 自己不給它記號（`vk_renderer.cpp` 的 `!isLavapipe`），改成畫完在 CPU 上等，它唯一的一種排法是對的。別的驅動沒有這個記號時也走這條退路，所以 CI 測得到退路，測不到有記號的那條。它的 dmabuf 是用 `/dev/udmabuf` 做的，打不開時沒有 dmabuf 相關的擴充，圖就不能共用；CI 的 runner 平常沒有權限，要自己打開（`progress.md` 的 3e）。
-- 當時沒有試：在 GPU process 的 sandbox 裡（`progress.md` 的 3d 試過，可以）；macOS；Windows。
+- **lavapipe**：ANGLE 自己不給它記號（`vk_renderer.cpp` 的 `!isLavapipe`），改成畫完在 CPU 上等，它唯一的一種排法是對的。別的驅動沒有這個記號時也走這條退路，所以 CI 測得到退路，測不到有記號的那條。它的 dmabuf 是用 `/dev/udmabuf` 做的，打不開時沒有 dmabuf 相關的擴充，圖就不能共用；CI 的 runner 平常沒有權限，要自己打開（`progress.md` 的「找到的問題」）。
+- 做好之後，在 GPU process 的 sandbox 裡也對（`progress.md` 的「驗收」）；macOS 和 Windows 的在下面。
 
 **Viz 要等網頁的圖畫完嗎**（2026-12-27，這台，wgpu 30.0.1 和 ANGLE 在兩條 thread 上，1080p）：網頁一張接一張地畫很重的圖，最多兩張還沒畫完；Viz 每秒 60 次畫自己很小的一筆，量從送出到 GPU 做完（中位數）。每格 3 秒：
 
@@ -276,7 +276,7 @@ ANGLE 的 repo 替每一版 Chromium 開一條 `chromium/<號碼>` 的分支（c
 - **只有「打開」要在 sandbox 之前**：用 GPU process 真正的 policy（從 `gpu_sandbox.rs` 抄出來的）試過，進去之後 context、shader、dmabuf 的來回、sync_file 都對。
 - 和 Viz 的 device 同時開（兩條 thread）：兩個都好要 48 到 55 ms，一個接一個約 57 ms，省不了多少。
 - 比之前單獨量的（31 到 47 ms、約 14 MiB）記憶體少，因為驅動 Viz 已經載入過了。
-- **做好之後在 machopo 裡量**（`progress.md` 的 3e）：第一個畫面晚約 40 ms，GPU process 多 1 MiB。
+- **做好之後在 machopo 裡量**（`progress.md` 的「啟動的代價」）：第一個畫面晚約 40 ms，GPU process 多 1 MiB。
 - 24 條 thread 是第一次編 shader 時才有的。可以用 ANGLE 的 `postWorkerTask` 改成交給我們的 thread，但是 GPU process 裡沒有別的工作要用一群 thread，換了只是自己再養一群，所以留著 ANGLE 的。
 
 ### Windows 上由誰打開 device
@@ -329,7 +329,7 @@ GPU process 啟動時的 token 才載得了驅動，它一次只在一條 thread
 
 ## 實測
 
-2026-12-26，Framework 筆電（Radeon 890M，Mesa 的 RADV，Fedora 45）。用兩份 ANGLE 各跑一次，結果一樣：Steam 帶的（2.1.23105，`5d4df51d1d7d`），和自己編的（上面「試編 A」）；程式是 Python 呼叫 EGL、GL 和 GBM，沒有放進 repo，第 3 階段的測試會做同樣的事。
+2026-12-26，Framework 筆電（Radeon 890M，Mesa 的 RADV，Fedora 45）。用兩份 ANGLE 各跑一次，結果一樣：Steam 帶的（2.1.23105，`5d4df51d1d7d`），和自己編的（上面「試編 A」）；程式是 Python 呼叫 EGL、GL 和 GBM，沒有放進 repo；`viz` 的 `webgl` 測試現在做同樣的事。
 
 - **打得開**：Vulkan 後端、沒有視窗（surfaceless）、WebGL 模式的 ES 3 的 context。要的擴充都有：`EGL_EXT_image_dma_buf_import_modifiers`、`EGL_ANDROID_native_fence_sync`、`GL_ANGLE_webgl_compatibility`、`GL_ANGLE_robust_client_memory`。
 - **畫進 dmabuf，另一份驅動讀**：GBM 配一塊 256×128 的 RGBA，ANGLE 用 Vulkan 畫兩個顏色、給出一個 sync_file，Mesa 的 GL 等它、讀回來。驅動支援的 8 種排法（modifier，包括壓縮的）全部 32,768 個像素都對。讀的那一份是 Mesa 的 GL；Viz 的 wgpu 讀的結果在「畫好的圖怎麼給 Viz」。
