@@ -15,9 +15,11 @@ use protocol::gpu_channel::WebGlDrivers;
 use viz_platform::linux::{SharedTextures, VulkanDriver, vulkan_driver};
 #[cfg(target_os = "macos")]
 use viz_platform::macos::registry_id;
+#[cfg(windows)]
+use viz_platform::windows::open_d3d11_device;
 
 use crate::gpu_context::GpuContext;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 use crate::gpu_driver_bug_list::draws_webgl;
 use crate::gpu_watchdog::WatchedThread;
 use crate::wgpu_renderer::GpuSharedImages;
@@ -73,8 +75,8 @@ impl WebGl {
     /// Has ANGLE and its driver opened, if that is one of `drivers` and good enough, and
     /// waits till they are: called once, when Viz has its device and before the process
     /// enters its sandbox, which has the driver's files out of reach. There is no WebGL
-    /// if it can't be.
-    #[cfg(target_os = "linux")]
+    /// if it can't be. On Windows the calling thread is the one that may open the driver.
+    #[cfg(any(target_os = "linux", windows))]
     pub fn open(&self, drivers: WebGlDrivers) {
         let opening = self.start(drivers);
         let opened = opening.filter(|(_, is_open)| is_open.recv() == Ok(true));
@@ -105,7 +107,7 @@ impl WebGl {
             .is_some_and(|tasks| tasks.send(Box::new(task)).is_ok())
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     fn tasks(&self) -> Option<&SyncSender<Task>> {
         self.tasks.get()?.as_ref()
     }
@@ -126,8 +128,9 @@ impl WebGl {
         }
         let gpu = self.images.gpu().ok_or("there is no GPU".to_owned());
         let started = gpu.and_then(|gpu| {
+            let opening = Opening::begins(&self.says_it_opens);
             let gpu = gpu_for_angle(&gpu, drivers)?;
-            start(gpu, self.watched.clone(), Arc::clone(&self.says_it_opens))
+            start(gpu, self.watched.clone(), opening)
         });
         started.inspect_err(|why| there_is_none(why)).ok()
     }
@@ -135,6 +138,22 @@ impl WebGl {
 
 fn there_is_none(why: &str) {
     tracing::info!(why, "viz: there is no WebGL");
+}
+
+/// While it is there a driver may be being opened, which it says as it begins and ends.
+struct Opening(Arc<dyn Fn(bool) + Send + Sync>);
+
+impl Opening {
+    fn begins(says: &Arc<dyn Fn(bool) + Send + Sync>) -> Self {
+        says(true);
+        Self(Arc::clone(says))
+    }
+}
+
+impl Drop for Opening {
+    fn drop(&mut self) {
+        (self.0)(false);
+    }
 }
 
 /// Which GPU ANGLE is to draw WebGL on for Viz to sample it on `gpu`, if one of `drivers`
@@ -172,11 +191,24 @@ fn gpu_for_angle(gpu: &GpuContext, _: WebGlDrivers) -> Result<Gpu, String> {
     Ok(Gpu::RegistryId(id))
 }
 
+/// Which GPU ANGLE is to draw WebGL on for Viz to sample it on `gpu`, if its driver is good
+/// enough, or why none: by a device that is opened there for it, as only this thread may
+/// have to. All `drivers` may be WARP, where there is no GPU: that is Windows' own, and
+/// Chromium has it draw WebGL too.
+#[cfg(windows)]
+fn gpu_for_angle(gpu: &GpuContext, _: WebGlDrivers) -> Result<Gpu, String> {
+    let its = gpu.adapter.get_info();
+    if !draws_webgl(&its) {
+        return Err(format!("not by {}", its.name));
+    }
+    open_d3d11_device(&gpu.device).map(Gpu::Device)
+}
+
 /// Starts the thread, which has ANGLE opened on `gpu` first and tells whether it is.
 fn start(
     gpu: Gpu,
     watched: WatchedThread,
-    says_it_opens: Arc<dyn Fn(bool) + Send + Sync>,
+    opening: Opening,
 ) -> Result<(SyncSender<Task>, Receiver<bool>), String> {
     // The standard library's drops what is in it when nobody is left to do it.
     let (tasks, to_do) = sync_channel::<Task>(TASKS);
@@ -186,9 +218,8 @@ fn start(
         .stack_size(STACK_SIZE)
         .spawn(move || {
             let task = watched.task();
-            says_it_opens(true);
             let display = Display::open(gpu);
-            says_it_opens(false);
+            drop(opening);
             // There is room for it, also if nobody waits.
             tell.send(display.is_ok()).ok();
             match display {
@@ -372,6 +403,17 @@ mod tests {
         let id = registry_id(&gpu.device).unwrap();
         for drivers in [WebGlDrivers::Any, WebGlDrivers::Gpu] {
             assert_eq!(gpu_for_angle(&gpu, drivers), Ok(Gpu::RegistryId(id)));
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn angle_draws_by_a_device_that_is_open() {
+        let _gpu = drawing_tests::gpu();
+        let gpu = GpuContext::shared(None, &DeviceNeeds::default()).unwrap();
+        for drivers in [WebGlDrivers::Any, WebGlDrivers::Gpu] {
+            let taken = gpu_for_angle(&gpu, drivers);
+            assert!(matches!(taken, Ok(Gpu::Device(_))), "{taken:?}");
         }
     }
 

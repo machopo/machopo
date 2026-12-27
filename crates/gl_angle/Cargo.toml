@@ -22,5 +22,9 @@ objc2-metal.workspace = true
 # To look at what was drawn.
 objc2-metal = { workspace = true, features = ["MTLTypes"] }
 
+[target.'cfg(windows)'.dependencies]
+# The same of Direct3D 11's, and of its device, for ANGLE to draw on another's.
+windows.workspace = true
+
 [build-dependencies]
 prebuilt.workspace = true

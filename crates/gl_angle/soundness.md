@@ -7,7 +7,9 @@
 1. **用這個 crate 的 safe 程式，不管用什麼參數、什麼順序，都不會造成 undefined behavior**，只要 ANGLE 守住下面「相信 ANGLE 的」。
 2. **一個 context 的指令不會畫到、讀到另一個 context 的東西。** 這不是記憶體安全，但是每個 context 是一個網頁的，弄錯就是把一個網站的內容給另一個。
 
-一個例外：**`Dmabuf`（只有 Linux）說的版面要是真的**，也就是配那塊記憶體的驅動說的。GPU 照它說的位置畫，畫成大小不對的版面會寫到那塊記憶體外面，而壓縮過的版面需要多少記憶體，這一層算不出來。能查的都查（I7）；其餘靠呼叫者：版面只能從同一個 process 裡配記憶體的程式拿，不能從網頁或別的 process 來。macOS 沒有這個例外：`MTLTexture` 自己知道版面和大小，不用呼叫者說。
+一個例外：**`Dmabuf`（只有 Linux）說的版面要是真的**，也就是配那塊記憶體的驅動說的。GPU 照它說的位置畫，畫成大小不對的版面會寫到那塊記憶體外面，而壓縮過的版面需要多少記憶體，這一層算不出來。能查的都查（I7）；其餘靠呼叫者：版面只能從同一個 process 裡配記憶體的程式拿，不能從網頁或別的 process 來。macOS 和 Windows 沒有這個例外：`MTLTexture`、`ID3D11Texture2D` 自己知道版面和大小，不用呼叫者說。
+
+**Windows 上給 ANGLE 的 device（`Gpu::Device`），它的 immediate context 之後只有這個 crate 和 ANGLE 用**，而且那個 device 不是用 `D3D11_CREATE_DEVICE_SINGLETHREADED` 建的（wgpu 的 thread 會在上面建 texture）。immediate context 不能兩條 thread 同時用。這不是 safe 程式破得了的：`windows` 的 Direct3D 函式都是 `unsafe`，用它們的人要在自己的論證裡守這一條。
 
 ANGLE 和驅動自己的記憶體錯誤（編譯惡意的 shader 時越界）不在保證裡，也沒有辦法在這一層擋，靠 GPU process 的 sandbox 關住。
 
@@ -34,6 +36,9 @@ ANGLE 和驅動自己的記憶體錯誤（編譯惡意的 shader 時越界）不
 | A13 | `glClearTexImageEXT` 對 EGLImage 的 texture 當場就清，不等到有人畫它：接著的記號包括清空（只有 Linux） | `libANGLE/renderer/vulkan/TextureVk.cpp` 的 `updateMustBeFlushed`。`viz` 的測試 `a_new_picture_is_transparent_whatever_its_memory_had` |
 | A14 | `EGL_METAL_TEXTURE_ANGLE` 的 buffer 是一個 `MTLTexture` 的位址；`eglCreateImage` 查它是不是 ANGLE 的 `MTLDevice` 做的、是哪一種、格式認不認得，不對是錯誤，然後 retain 它。`glEGLImageTargetTexture2DOES` 之後 texture 自己留著（只有 macOS） | `libANGLE/renderer/metal/ImageMtl.mm` 的 `ValidateClientBuffer`、`TextureImageSiblingMtl::initImpl`，`mtl_resources.mm` 的 `Texture::MakeFromMetal`。測試 `what_is_drawn_to_anothers_texture_is_in_it` 先放掉它再畫 |
 | A15 | `EGL_SYNC_METAL_SHARED_EVENT_OBJECT_ANGLE` 給的 `MTLSharedEvent`，`eglCreateSync` 之中 retain；「做完時設它」記在當時的 command buffer 裡，`glFlush` 送出之後 sync 就可以毀掉（只有 macOS） | `libANGLE/renderer/metal/SyncMtl.mm` 的 `mSharedEvent`（`ObjCPtr`）、`queueEventSignal`。測試 `an_event_is_set_once_what_was_asked_for_is_done` |
+| A16 | `eglCreateDeviceANGLE` 拿到的 `ID3D11Device`，它先 `QueryInterface` 查過再拿一個自己的 reference。用這個 EGLDevice 開的 display 一直拿著它，所以這裡從不叫 `eglReleaseDeviceANGLE`；`eglQueryDeviceAttribEXT` 給的是那個 device 的位址，不加 reference（只有 Windows） | `libANGLE/renderer/d3d/d3d11/Device11.cpp` 的 `Device11::Device11`、`getAttribute`，`libANGLE/Display.cpp` 的 `Display::GetDisplayFromDevice`。測試 `angle_draws_by_the_device_that_it_is_given` |
+| A17 | `EGL_D3D11_TEXTURE_ANGLE` 的 buffer 是一個 D3D11 texture 的位址；`eglCreateImage` 查它是不是同一個 device 的、格式認不認得，不對是錯誤，然後拿一個 reference。`glEGLImageTargetTexture2DOES` 之後 texture 自己留著（只有 Windows） | `renderer/d3d/d3d11/Renderer11.cpp` 的 `getD3DTextureInfo`、`ExternalImageSiblingImpl11.cpp`。測試 `nothing_of_anothers_is_kept` |
+| A18 | D3D11 的後端一收到畫圖的指令就告訴 immediate context，不自己留著；`glFlush` 是它的 `Flush`。在它上面多做「清一張 texture」「設 fence」不改 ANGLE 以為設好的狀態（只有 Windows） | `renderer/d3d/d3d11/Context11.cpp` 的 `drawArrays`、`flush`，`StateManager11` 只記自己設的。測試 `a_fence_is_set_once_what_was_asked_for_is_done` |
 
 ## 我們守的
 
@@ -44,9 +49,10 @@ ANGLE 和驅動自己的記憶體錯誤（編譯惡意的 shader 時越界）不
 | I3 | display 一直是開著的 | 開了就不關：沒有 `eglTerminate`。所以 `Context` 裡的 display 一直有效 |
 | I4 | 收數字的函式沒有收位址 | `of_numbers!` 的參數都經過 `number`，只收 `u32`、`i32`、`f32` |
 | I5 | 說的長度不比 slice 長，也不是負的 | 從 `len()` 用 `try_from` 轉，放不下時變小（`i32::MAX`、0）。`glShaderSource` 的長度是負的時候會去找 NUL |
-| I6 | 每個 context 都照 WebGL 的規則、關掉程式自己的陣列、沒寫過的記憶體清成 0。`Dmabuf` 的記憶體 ANGLE 不會自己清，裡面可能是別人留下的，匯入時清（A13）。`MTLTexture` 的這裡不清：由配的人清（`viz_platform` 的 `SharedTextures::make`） | 只有 `Context::new` 建 context，屬性是固定的一份（`attributes`）；匯入 `Dmabuf` 只有 `create_texture_in` 一個地方，清完才把 texture 交出去 |
+| I6 | 每個 context 都照 WebGL 的規則、關掉程式自己的陣列、沒寫過的記憶體清成 0。`Dmabuf` 的記憶體 ANGLE 不會自己清，裡面可能是別人留下的，匯入時清（A13）；`ID3D11Texture2D` 也是，用 `ClearRenderTargetView`（A18）。`MTLTexture` 的這裡不清：由配的人清（`viz_platform` 的 `SharedTextures::make`） | 只有 `Context::new` 建 context，屬性是固定的一份（`attributes`）；匯入 `Dmabuf` 和 `ID3D11Texture2D` 各只有 `create_texture_in` 一個地方，清完才把 texture 交出去 |
 | I7 | `Dmabuf` 的像素那一塊每一列都在記憶體裡，其他塊的開頭也在；modifier 是 ANGLE 不會看成另一個的 | `Dmabuf::attributes` 先查，不對就不告訴 ANGLE |
 | I8 | 匯入的 `MTLTexture` 是 ANGLE 和 Metal 都能拿來畫、拿來取樣的：Metal 在 release 不檢查用法，用錯了結果沒有規定 | `metal.rs` 的 `is_a_picture`：2D、BGRA8 或 RGBA8、usage 有 `ShaderRead` 和 `RenderTarget`、一層、不是 `framebufferOnly`；不對就不告訴 ANGLE |
+| I9 | 匯入的 `ID3D11Texture2D` 是 ANGLE 那個 device 的、能畫能取樣的一張圖：ANGLE 的 D3D11 後端只查 device 和格式，其餘不對時要到畫了才由 Direct3D 說錯 | `d3d11.rs` 的 `create_texture_in` 比 device，`is_a_picture`：BGRA8 或 RGBA8、綁得成 render target 和 shader resource（這種的 usage 一定是 `D3D11_USAGE_DEFAULT`）、一層、一個取樣、不用 keyed mutex；不對就不告訴 ANGLE |
 
 ## 每一處 `unsafe`
 
@@ -60,6 +66,12 @@ ANGLE 和驅動自己的記憶體錯誤（編譯惡意的 shader 時越界）不
 | `metal.rs` | `create_texture_in` | I8，A14；texture 借到呼叫完，型別保證它是 `MTLTexture`；清單只有 `EGL_NONE` |
 | `metal.rs` | `flush_and_signal` | I2、I3，A15；event 借到呼叫完，型別保證它是 `MTLSharedEvent`；清單以 `EGL_NONE` 結尾，活到呼叫完；sync 是剛建的，送出之後才毀掉，之後不再用 |
 | `dmabuf.rs` | `flush_with_fence` | I2、I3；sync 是剛建的，用完就毀掉；給的 file descriptor 是新的，歸呼叫者 |
+| `display.rs` | `Display::initialized` | 給的 display 是 EGL 剛給的，null 的不往下用 |
+| `d3d11.rs` | `display_on` | A16；型別保證它是 `ID3D11Device`；null 的 EGLDevice 不往下用，清單只有 `EGL_NONE` |
+| `d3d11.rs` | `device` | I2、I3：display 是這條 thread 現在的；兩次各寫一個數字。讀出來的是 ANGLE 拿著的 device（A16），借來複製一個 reference；null 時是錯誤 |
+| `d3d11.rs` | `create_texture_in`、`is_a_picture` | I9，A17；`GetDevice`、`GetDesc` 只讀；texture 借到呼叫完，型別保證它是 `ID3D11Texture2D`；清單只有 `EGL_NONE` |
+| `d3d11.rs` | `clear` | 叫它的已經比過 device；view 是剛建的。immediate context 只有這條 thread 用（上面「要保證的」），A18 |
+| `d3d11.rs` | `signal` | 先比 fence 的 device，不同就不叫；immediate context 同上；它自己留著 fence 的 reference，到 GPU 用完 |
 | `error.rs` | `Error::last` | 不收東西，給一個數字 |
 | `context.rs` | `Context::new`、`make_current` | I3；清單以 `EGL_NONE` 結尾；null 的 context 不包成 `Context` |
 | `context.rs` | `drop` | I2：沒有 `Current` 借著它；放開之後才毀掉，之後不再用（A7） |
@@ -88,4 +100,4 @@ ANGLE 和驅動自己的記憶體錯誤（編譯惡意的 shader 時越界）不
 2. 跑 `cargo test -p gl_angle`，三個平台都要過。
 3. 新的 `unsafe` 或改了論證：更新這份的表。
 
-測試守不住、要人看的：A3（留著位址的話，要碰巧才看得到）；A10 在沒有的顯示卡上；A15 的 retain（呼叫者一直留著那個 event，少了看不出來）。
+測試守不住、要人看的：A3（留著位址的話，要碰巧才看得到）；A10 在沒有的顯示卡上；A15 的 retain（呼叫者一直留著那個 event，少了看不出來）；immediate context 同時被兩條 thread 用（要碰巧才看得到）。

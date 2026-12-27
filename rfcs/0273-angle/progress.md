@@ -16,7 +16,7 @@
 | 3d. Viz 不複製就畫，在 sandbox 裡 | ✅ | 2026-12-27 |
 | 3e. 啟動的代價，文件，整段的檢查 | ✅ | 2026-12-27 |
 | 4. macOS | ✅ | 2026-12-27 |
-| 5. Windows | | |
+| 5. Windows | ✅ | 2026-12-27 |
 
 ## 驗收
 
@@ -27,22 +27,18 @@
 | EGL、OpenGL ES 的函式以外，沒有一個名字沒加前綴 | 同一支腳本，有漏的就停 |
 | 從 release 下載、驗證、連結，在畫面外畫得出三角形 | `cargo test -p gl_angle`，不設 `MANGLE_DIR` |
 | 同時拿兩個 context、丟掉正在用的、拿到別的 thread：編譯不過 | `cargo test -p gl_angle` 的文件測試 |
-| ANGLE 畫的，Viz 不複製就顯示，每個像素都對（Linux 上每種排法，macOS） | `cargo test -p viz webgl`；CI 走的那條（Linux 的 lavapipe）加 `MACHOPO_GPU_ADAPTER=cpu` |
-| Viz 的 GPU 等 ANGLE 的記號；新的圖是透明的（macOS） | `cargo test -p viz_platform --lib shared_texture` |
+| ANGLE 畫的，Viz 不複製就顯示，每個像素都對（Linux 上每種排法，macOS，Windows） | `cargo test -p viz webgl`；CI 走的那條（Linux 的 lavapipe）加 `MACHOPO_GPU_ADAPTER=cpu`，Windows 上那是 WARP |
+| Viz 的 GPU 等 ANGLE 的記號（macOS、Windows）；新的圖是透明的（macOS；Windows 的在 `gl_angle`） | `cargo test -p viz_platform --lib shared_texture`、`cargo test -p gl_angle --test it d3d11` |
 | 在 GPU process 的 sandbox 裡建 context、編 shader、畫、顯示（Linux、macOS；macOS 上連打開 ANGLE 也在裡面） | `cargo test -p shell --test it webgl::` |
+| 同上，Windows：先開好 device，進 sandbox 之後才打開 ANGLE | `cargo test -p shell --test webgl_sandbox_windows`（顯示卡和 WARP 各一次） |
 | 打開驅動時當掉的，下一個 GPU process 不開；已經在跑、第一次用到才打開的也是 | `cargo test -p browser --lib gpu_host::` |
 | 每天的 CI 說得出 ANGLE 舊了 | `python3 scripts/ci_angle_test.py`；對真的伺服器跑 `python3 scripts/ci.py angle --check` |
 
 ## 之後的段落開始時要知道的
 
-第 5 段（在 Windows 上做）：
-
-- `viz` 只在 Linux 和 macOS 上依賴 `gl_angle`，`--webgl` 在 Windows 上什麼都不做。照平台分的：`webgl.rs` 裡的選哪張顯示卡（`gpu_for_angle`）、什麼時候打開（`open`、`tasks`），和 `webgl/pictures/` 底下一個平台一個檔案的記憶體和記號（`Maker`、`acquire`）；thread、排隊、圖的來回照用。
-- 打開驅動的 thread 要有 process 一開始的 token；現在只有 `CrGpuMain` 有，WebGL 的 thread 沒有。
-- **`gl_angle` 的測試有一個在 Windows 上失敗**（2026-12-27，Windows 11，RX 7900 XTX，另一個 session 跑的）：`refused::a_draw_beyond_the_buffers_end_sees_nothing_of_anothers`，畫完 `get_error` 是 1287（`GL_CONTEXT_LOST`），單獨重跑 3 次都一樣，其他 16 個都過，系統的事件記錄裡沒有顯示卡的錯誤。先查這個：讀過緩衝區的結尾會讓整個 context 壞掉的話，一個網頁就能讓別的網頁的 WebGL 跟著壞。
-
 第二份 RFC：
 
+- Windows 上，WebGL 預設打開之前，改成和解影片的共用 D3D11 的 device，用真的影片確認不會頓，並重量啟動的時間（決定第 16 條）。
 - GPU 重置之後 ANGLE 的 context 全部失效，`Display` 在 sandbox 裡又開不回來，所以要結束 GPU process、換一個新的（Chromium 也是）。
 - 圖是上下顛倒的，由畫它的 quad 翻過來（`details.md` 的「畫好的圖怎麼給 Viz」）。
 - `--webgl` 的預設改成 `gpu`；測 WebGL 的 thread 卡住時 watchdog 會發現。
@@ -169,3 +165,30 @@
 - **Linux 的程式在這台編不了**，只檢查了型別（把平台的條件對調，`viz_platform` 的 Linux 那一半用替身）。要在 Linux 或 CI 上跑過才算數。
 - **沒有試過**：Intel 的 Mac、有兩張顯示卡的、GPU 重置（`docs/test-gaps.md`）。
 - **整段的檢查**：`cargo test --workspace` 10,604 個過、0 個失敗、12 個平常不跑；`cargo clippy --workspace --all-targets -- -D warnings`、`cargo fmt --check`、`sanity.py` 的八項、`protocol_overview.py --check` 都過。新的測試重複跑沒有失敗：`viz` 的 `webgl` 和 `gl_angle` 的 `metal` 各 321 次，`viz_platform` 的 `shared_texture` 94 次。
+
+### 5（2026-12-27，Windows 11，RX 7900 XTX 和 WARP）
+
+- **做了什麼**：`viz_platform` 在 Viz 的顯示卡上開 D3D11 的 device，在上面配共用的圖和 fence，Viz 的 D3D12 打開它們、等 fence；`gl_angle` 用給它的 device 畫，匯入 `ID3D11Texture2D`、設 `ID3D11Fence`；`viz` 接起來，`CrGpuMain` 開 device、WebGL 的 thread 打開 ANGLE。
+- **ANGLE 畫、Viz 不複製就顯示**，每個像素都對，WebGL 1 和 2 都是，顯示卡和 WARP 都是；來回 12 次。
+- **在真的 sandbox 裡也對**（`shell` 的 `webgl_sandbox_windows`，GPU process 自己的 policy）：兩邊的 device 先開好，降權之後才編 shader、配圖、畫。自己一個執行檔，因為 token 要由 process 的第一條 thread 先交出去，libtest 的那一條做不到。Linux 和 macOS 的那個測試沒有改做法，畫圖的部分搬成共用的檔案。
+- **失敗的那個測試改好了**（`a_draw_beyond_the_buffers_end_sees_nothing_of_anothers`）：第一個頂點的位移超過 32 位元時，D3D11 的後端回報錯誤，ANGLE 故意讓那個 context 失效；別的 context 照樣能畫，建得了新的。測試改成 Windows 上准許這樣，並且最後看別的還畫得對。
+- **圖放掉之後，D3D11 要到下一次 `Flush` 才在背景還記憶體**：數 handle 的測試一開始每張多一個，查了不是漏掉的。平常 ANGLE 每張圖都 `Flush`。
+- **整套測試找到的錯**：圖在 Viz 還等著它時被丟掉，原本把 fence 永遠留著（queue 不保證會留）。fence 留著整個 D3D12 的 device，而壞掉的 device 有人拿著時 Windows 不給新的，所以沒有 sandbox 的 GPU process 在 device 壞掉之後，Viz 只剩 CPU 可以畫（在 sandbox 裡的是整個 process 換掉，不受影響）。`viz` 的 `a_driver_that_loses_the_device_is_given_nothing_more` 和 WebGL 的測試一起跑時 12 次失敗 5 次。改成等 queue 過了那個等待就放，25 次都過。
+- **弄壞程式**：53 個，第一輪抓到 40 個；fence 那一段改寫之後另外 5 個，都抓到。53 個裡，補了 3 個測試（沒有設 fence 時有沒有等、handle 有沒有關、device 的 feature level）之後多抓到 4 個；1 個是多餘的檢查，拿掉了（能畫的 texture 只有一種 usage）。其餘 8 個：
+  - 等價的 4 個：沒有檢查 ANGLE 給的 EGLDevice 是不是 null（下一步也是錯誤）；沒有先看能不能畫（清的時候就是錯誤）；別的 device 的 fence（Direct3D 自己拒絕）；共用的權限只要讀（D3D12 只拿來讀，照 Chromium 兩個都要）。
+  - 這台看不出來的 4 個，在 `docs/test-gaps.md`：給 fence 之後沒有 `Flush`；沒有先載入編譯器；清單上的顯示卡也開；「正在開」說得比開 device 晚。
+- **整套的檢查**：`cargo test --workspace` 跑了兩輪，各 10,599 個通過、5 個跳過、1 個失敗，兩個失敗的都找到原因、改好了：第一輪是上面的 fence；第二輪是 `shell` 的 `hot_paths::a_large_message_to_another_sites_frame`，和 WebGL 無關，是測試的競爭：電腦很忙時，頁面拖到第一次來回之後才送 iframe 的大小，Browser 在 mark 之後才處理，就多數了。把那個順序做出來，原本的寫法 4 次都失敗；mark 之前多來回一次（排在大小的後面），4 次都過。clippy、fmt 和 `sanity.py` 的八項都過。
+- **沒有跑的測試**：用顯示卡解影片、開它的解碼器的（`viz` 的 `by_the_gpu` 和 `decoders_are_made_at_once`，`shell` 的 `accelerated_video`）：這一段沒有動到解碼，在這台上要另外安排才跑。
+- **重複跑**：新的測試 `gl_angle` 30 次、`viz_platform` 8 次、`viz` 20 次、sandbox 裡的 10 次，都過。
+- **Linux 和 macOS**：動到的程式（`gl_angle`、`viz_platform`、`viz`，連同測試）檢查了型別，沒有在那兩個平台上跑。
+- **沒有試過**：別家的顯示卡、有兩張顯示卡的、GPU 重置。
+
+**啟動的代價**：release、headless、自己的 GPU process，從執行到截到第一個畫面；兩種輪流跑，各 15 次，寫中位數（最小到最大）。記憶體是 GPU process 的。
+
+| | 時間 | private bytes | working set |
+| --- | --- | --- | --- |
+| 預設（`--webgl=off`） | 219 ms（209 到 234） | 366 MiB | 206 MiB |
+| `--webgl=gpu` | 269 ms（253 到 302） | 397 MiB | 234 MiB |
+
+- **打開它**：第一個畫面晚約 50 ms，多約 31 MiB，幾乎都是 D3D11 的 device（`details.md` 的「Windows 上由誰打開 device」）。決定第 16 條改成共用之後，有硬體解碼的人就不用多付。
+- 沒有和這一段之前的版本比：`off` 時只多了執行檔裡的 ANGLE。

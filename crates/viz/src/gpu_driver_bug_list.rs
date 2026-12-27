@@ -107,6 +107,17 @@ pub fn draws_webgl(driver: &viz_platform::linux::VulkanDriver) -> bool {
     driver.version >= (1, 3) && driver.id != 0
 }
 
+/// Whether `gpu` is one that ANGLE draws WebGL well by, as far as is known. Of those that
+/// Chromium's lists have for Windows, the others have no driver that Viz could draw by
+/// either: they are older than Direct3D 12.
+#[cfg(windows)]
+pub fn draws_webgl(gpu: &wgpu::AdapterInfo) -> bool {
+    const VMWARE: u32 = 0x15ad;
+    const MATROX: u32 = 0x102b;
+    // Its `software_rendering_list.json`'s 68, and `gpu_driver_bug_list.json`'s 86.
+    !matches!(gpu.vendor, VMWARE | MATROX)
+}
+
 /// What the names of Mesa's VA-API drivers start with.
 const MESA: &str = "Mesa Gallium driver ";
 
@@ -158,6 +169,26 @@ mod tests {
         assert!(draws((1, 3), 3) && draws((1, 4), 3) && draws((2, 0), 3));
         assert!(!draws((1, 2), 3) && !draws((1, 1), 3) && !draws((0, 9), 3));
         assert!(!draws((1, 4), 0));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn webgl_is_drawn_but_by_vmwares_and_matroxs() {
+        for (vendor, draws) in [
+            (AMD, true),
+            (NVIDIA, true),
+            (INTEL, true),
+            // WARP.
+            (0x1414, true),
+            (0x15ad, false),
+            (0x102b, false),
+        ] {
+            assert_eq!(
+                draws_webgl(&gpu("", vendor, 0x8c, "")),
+                draws,
+                "{vendor:#x}"
+            );
+        }
     }
 
     #[test]

@@ -42,7 +42,7 @@ use serde::Serialize;
 use crate::gpu_watchdog::{GpuWatchdog, Watchdog, WatchedThread};
 use crate::thread::{FrameSinkManagerClient, VizThreadsWatched};
 use crate::video_decoders::{ClientVideoDecoders, PastRoom, PictureDecoderFactory, VideoDecoders};
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 use crate::webgl::WebGl;
 use crate::{GpuSharedImages, SoftwareVSyncSource, VSyncSource, VSyncTick, WgpuRenderer};
 
@@ -887,7 +887,7 @@ pub fn run_gpu_process(
         Watchdog::Off => WatchedThread::default(),
     };
     // It is here till the process ends, and ANGLE with it.
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     let (webgl, webgl_watched) = {
         let to_browser = link.clone();
         let webgl_watched = watched();
@@ -920,7 +920,7 @@ pub fn run_gpu_process(
             let threads = vec![
                 ("VizCompositorThread", watched.viz.clone()),
                 ("CrGpuMain", watched.gpu_main.clone()),
-                #[cfg(any(target_os = "linux", target_os = "macos"))]
+                #[cfg(any(target_os = "linux", target_os = "macos", windows))]
                 (crate::webgl::THREAD, webgl_watched),
             ];
             match GpuWatchdog::start(timeout, threads, move |thread| {
@@ -948,7 +948,7 @@ pub fn run_gpu_process(
             preferences,
         }) => {
             let video_decoders = all_video_decoders.filter(|_| preferences.decodes_videos);
-            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            #[cfg(any(target_os = "linux", target_os = "macos", windows))]
             let webgl = Arc::clone(&webgl);
             type Make = Box<dyn FnOnce() -> Result<WgpuRenderer, String> + Send>;
             let make_renderer = move |make: Make| {
@@ -957,7 +957,7 @@ pub fn run_gpu_process(
                 if let Some(video_decoders) = video_decoders {
                     video_decoders.open_driver();
                 }
-                #[cfg(any(target_os = "linux", target_os = "macos"))]
+                #[cfg(any(target_os = "linux", target_os = "macos", windows))]
                 webgl.open(preferences.webgl);
                 let made = MadeDevice {
                     no_gpu: renderer.found_no_gpu(),

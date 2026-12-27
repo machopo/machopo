@@ -3,6 +3,9 @@
 use std::ptr::null_mut;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+#[cfg(windows)]
+use windows::Win32::Graphics::Direct3D11::ID3D11Device;
+
 use crate::context::{Context, WebGl};
 use crate::current::Current;
 use crate::error::Error;
@@ -22,7 +25,7 @@ pub struct Display {
 }
 
 /// Which of the computer's GPUs ANGLE is to draw with.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Gpu {
     /// Whichever ANGLE picks.
     Any,
@@ -34,11 +37,16 @@ pub enum Gpu {
     /// then the one that whoever else has of it. Where there is none such, it is as `Any`.
     #[cfg(target_os = "macos")]
     RegistryId(u64),
+    /// The one that this device is on, and by it: with another opened device ANGLE needs
+    /// no file. From then on only ANGLE has the GPU do anything by its immediate context,
+    /// which is of one thread at a time.
+    #[cfg(windows)]
+    Device(ID3D11Device),
 }
 
 impl Display {
     /// Opens ANGLE and the driver, which reads files: before the sandbox is
-    /// entered, but on macOS.
+    /// entered, but on macOS, or with a device that is open.
     pub fn open(gpu: Gpu) -> Result<Self, Error> {
         if OPEN.swap(true, Ordering::Relaxed) {
             return Err(Error::AlreadyOpen);
@@ -51,6 +59,10 @@ impl Display {
     }
 
     fn open_once(gpu: Gpu) -> Result<Self, Error> {
+        #[cfg(windows)]
+        if let Gpu::Device(device) = &gpu {
+            return Self::initialized(crate::d3d11::display_on(device)?);
+        }
         let attributes = platform(&gpu);
         // SAFETY: the list ends with `EGL_NONE`, and ANGLE reads it only during
         // the call, as it does what the list has the address of, which is in `gpu`.
@@ -62,6 +74,11 @@ impl Display {
                 attributes.as_ptr(),
             )
         };
+        Self::initialized(display)
+    }
+
+    /// `display` is what EGL gave just now: one that isn't open yet, or null.
+    fn initialized(display: ffi::EGLDisplay) -> Result<Self, Error> {
         if display.is_null() {
             return Err(Error::last());
         }
@@ -141,7 +158,7 @@ fn platform(gpu: &Gpu) -> Vec<ffi::EGLAttrib> {
 }
 
 #[cfg(windows)]
-fn platform(Gpu::Any: &Gpu) -> [ffi::EGLAttrib; 3] {
+fn platform(_: &Gpu) -> [ffi::EGLAttrib; 3] {
     [
         ffi::EGL_PLATFORM_ANGLE_TYPE_ANGLE,
         ffi::EGL_PLATFORM_ANGLE_TYPE_D3D11_ANGLE,

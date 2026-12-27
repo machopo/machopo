@@ -15,7 +15,7 @@ pub enum Error {
     #[cfg(target_os = "linux")]
     Dmabuf,
     /// One that a picture isn't drawn to.
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", windows))]
     Texture,
     /// EGL's own number for what it is.
     Egl(ffi::EGLint),
@@ -49,7 +49,7 @@ impl fmt::Display for Error {
             Self::ContextLost => f.write_str("the GPU was reset"),
             #[cfg(target_os = "linux")]
             Self::Dmabuf => f.write_str("no picture is in memory that way"),
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", windows))]
             Self::Texture => f.write_str("no picture is drawn to such a texture"),
             Self::Egl(error) => write!(f, "EGL failed with {error:#x}"),
         }
