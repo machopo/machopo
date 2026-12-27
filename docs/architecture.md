@@ -340,7 +340,7 @@ canvas 的快照是沒有 mipmap 的雙線性，`<img>` 和背景有 mipmap；2D
 
 **`canPlayType()` 說播得了的，要真的有解碼器**：H.264 是 renderer 自己有，或有一個 GPU process 而且這個系統用它的軟體解碼器（macOS）；AAC 是 renderer 自己有。硬體解不解得了要試了才知道，所以不算在內。renderer 自己判斷，不問 GPU process：macOS 上它的答案永遠一樣（Chromium 的 H.264 也不問，HEVC 才問）。
 
-**H.264 和 AAC 用系統的**，因為有專利：自己帶解碼器的人要付授權費，系統的（或使用者自己裝的）由系統付過。machopo 的執行檔和它連結的 FFmpeg 裡沒有這兩種的解碼器，測試也不靠它們（`media_ffmpeg` 的 `it_has_no_decoder_of_h264_or_aac`）。Chromium 自己帶（Google 付），Firefox 和我們一樣，Linux 上也是找系統的 `libavcodec`（`FFmpegRuntimeLinker`）。Linux 的版本不固定，所以執行時才找，進 sandbox 之前載入（`media_ffmpeg` 的 `system`）。
+**H.264 和 AAC 用系統的**，因為有專利：發佈解碼器的人可能要付授權費，所以不自己帶，用系統的或使用者自己裝的。machopo 的執行檔和它連結的 FFmpeg 裡沒有這兩種的解碼器，測試也不靠它們（`media_ffmpeg` 的 `it_has_no_decoder_of_h264_or_aac`）。Chrome 自己帶，Firefox 和我們一樣，Linux 上也是找系統的 `libavcodec`（`FFmpegRuntimeLinker`）。Linux 的版本不固定，所以執行時才找，進 sandbox 之前載入（`media_ffmpeg` 的 `system`）。
 
 除了 AAC 和 H.264，解碼和拆檔案不用系統內建的（AVFoundation、Media Foundation、GStreamer），所以三個平台播得了的格式幾乎一樣（差在哪裡在 `docs/limitations.md` 的「影音」）。加格式、換解碼器、哪個平台接上硬體解碼時，這張表跟著改。為什麼選它們在上面的表；播不了哪些在 `docs/limitations.md` 的「影音」；哪種檔案由誰拆、由誰解的細節在 `crates/media/README.md` 的「拆和解怎麼運作」，各平台的聲音裝置要注意什麼在 `crates/audio/README.md` 的「裝置」。
 
