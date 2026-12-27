@@ -160,7 +160,7 @@
 - **在真的 sandbox 裡也對**（`shell` 的 `webgl_is_drawn_and_shown_in_the_sandbox`）：先進 sandbox，之後才開 Viz 的 device 和 ANGLE、編 shader、畫。
 - **Viz 真的有等**：記號由測試自己給，還沒給之前 Viz 的 queue 上什麼都做不完。記號一直不來時，5.0 秒後放行，之後的工作照樣做。
 - **打不開時**：排著隊的工作要丟掉。crossbeam 的 channel 在沒有人收之後照樣留著裡面的東西，網頁交來的就一直佔著記憶體，所以改用標準函式庫的（會丟掉）。
-- **一個測試原本靠 Linux 才會過**：`a_picture_that_the_gpu_is_to_read_yet_isnt_drawn_to` 看的是「Viz 送出的還沒做完」，在 Linux 上把圖還回去本身就要送一次，macOS 上不用。改成測試自己先送一次。
+- **一個測試原本靠 Linux 才會過**：`a_picture_that_the_gpu_is_to_read_yet_isnt_drawn_to` 看的是「Viz 送出的還沒做完」，在 Linux 上把圖還回去本身就要送一次，macOS 上不用。改成測試自己先送一次。**在 Linux 上這會卡住**（第 5 段時從 CI 發現的）：按住的 queue 只收得下一次，Mesa 讓第二次的 `vkQueueSubmit` 等前一次做完，而放開 queue 的就是在等的那條 thread。CI 上 `viz` 的 4 個測試（一個卡住，三個等它放開顯示卡的鎖）等到 2 小時的上限。改成 Linux 上不多送那一次，和第 3 段時一樣。
 - **弄壞程式**：47 個，抓到 46 個（第一輪漏了 7 個，補了 6 個的測試：忘了放掉的兩個、不用等時也等、沒有的 plane、一啟動就打開、還沒開好就說開好了）。漏的一個是 ANGLE 說收不下時沒有看：macOS 上要有第二張顯示卡才會發生，同一段程式在 Linux 的 `dmabuf` 測試裡測得到。
 - **Linux 的程式在這台編不了**，只檢查了型別（把平台的條件對調，`viz_platform` 的 Linux 那一半用替身）。要在 Linux 或 CI 上跑過才算數。
 - **沒有試過**：Intel 的 Mac、有兩張顯示卡的、GPU 重置（`docs/test-gaps.md`）。
