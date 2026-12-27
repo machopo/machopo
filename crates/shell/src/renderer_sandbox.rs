@@ -1128,6 +1128,19 @@ pub mod linux {
             .allow_when(libc::SYS_tgkill, &[Arg::int(0, Test::Equals(this))])
             .allow_when(libc::SYS_kill, &[Arg::int(0, Test::Equals(this))]);
 
+        // A thread's own nice value: V8's workers look at theirs as they
+        // start, and at that of the thread a task comes from, and set it
+        // back where it isn't the pool's.
+        for call in [libc::SYS_getpriority, libc::SYS_setpriority] {
+            policy.allow_when(
+                call,
+                &[
+                    Arg::int(0, Test::Equals(u64::from(libc::PRIO_PROCESS))),
+                    Arg::int(1, Test::Equals(0)),
+                ],
+            );
+        }
+
         // A thread's name (set, and read by the trace), a mapping's name,
         // the auxiliary vector, and no core dump of a crash that was asked
         // for.
@@ -1145,6 +1158,15 @@ pub mod linux {
                 Arg::int(0, Test::Equals(int(libc::PR_SET_DUMPABLE))),
                 Arg::long(1, Test::Equals(0)),
             ],
+        );
+
+        // Which bits of an address the processor ignores: V8 makes sure,
+        // as each isolate's pointer tables are made, that it ignores none
+        // of their tags.
+        #[cfg(target_arch = "x86_64")]
+        policy.allow_when(
+            libc::SYS_arch_prctl,
+            &[Arg::int(0, Test::Equals(int(ARCH_GET_UNTAG_MASK)))],
         );
 
         // Whether a descriptor is a terminal.
@@ -1247,6 +1269,11 @@ pub mod linux {
     /// glibc reads the auxiliary vector with it (Linux 6.4): newer than
     /// `libc`'s constants.
     const PR_GET_AUXV: libc::c_int = 0x4155_5856;
+
+    /// `arch_prctl`'s question which address bits are ignored (Linux 6.4,
+    /// `asm/prctl.h`): not among `libc`'s constants.
+    #[cfg(target_arch = "x86_64")]
+    const ARCH_GET_UNTAG_MASK: libc::c_int = 0x4001;
 
     /// `madvise`'s guard pages (Linux 6.13; glibc's thread stacks): newer
     /// than `libc`'s constants.

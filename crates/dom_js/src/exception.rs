@@ -114,7 +114,12 @@ pub(crate) fn quota_and_requested(
 pub(crate) fn make_template<'s>(
     scope: &mut v8::PinScope<'s, '_>,
 ) -> v8::Local<'s, v8::FunctionTemplate> {
+    // It writes only to the object it makes: V8 runs such a constructor also
+    // where no script may run, as in reading a structured clone's
+    // (`new_dom_exception`), and otherwise ends the process. Blink's
+    // `V8ObjectConstructor::NewInstance` says so of each of its own.
     let template = v8::FunctionTemplate::builder(construct)
+        .side_effect_type(v8::SideEffectType::HasNoSideEffect)
         .length(0)
         .build(scope);
     template.set_class_name(string(scope, "DOMException"));
@@ -213,7 +218,9 @@ pub(crate) fn make_quota_template<'s>(
 ) -> v8::Local<'s, v8::FunctionTemplate> {
     let parent = templates::template(scope, INTERFACES.len());
     let scope = scope.scope();
+    // As `DOMException`'s.
     let template = v8::FunctionTemplate::builder(construct_quota)
+        .side_effect_type(v8::SideEffectType::HasNoSideEffect)
         .length(0)
         .build(scope);
     template.set_class_name(string(scope, "QuotaExceededError"));

@@ -80,6 +80,20 @@ pub fn classify_view(scope: &v8::PinScope<'_, '_, ()>, view: &v8::ArrayBufferVie
     classify_array_buffer(buffer)
 }
 
+/// The bytes of a store that isn't shared, a resizable `ArrayBuffer`'s too,
+/// which `BackingStore`'s own `Deref` gives none of: script may shrink it, and
+/// V8 then takes the pages away.
+///
+/// # Safety
+///
+/// `store` isn't shared, and no script runs while the slice is borrowed: only
+/// script resizes a buffer, on the thread of the one isolate that has it.
+unsafe fn unshared_bytes(store: &v8::BackingStore) -> &[Cell<u8>] {
+    debug_assert!(!store.is_shared(), "a shared store is read atomically");
+    // SAFETY: no script runs, so nothing shrinks it, as the caller promises.
+    unsafe { store.as_slice_unchecked() }
+}
+
 /// Copies `len` bytes starting at `offset` from `store`.
 ///
 /// Returns `None` if `offset + len` overflows or exceeds `store.byte_length()`,
@@ -99,7 +113,10 @@ pub fn copy_backing_store_bytes(
         return Some(Vec::new());
     }
     if !store.is_shared() {
-        return Some(store.get(offset..end)?.iter().map(Cell::get).collect());
+        // SAFETY: as `unshared_bytes` asks: only bytes are read while the
+        // slice is borrowed.
+        let bytes = unsafe { unshared_bytes(store) };
+        return Some(bytes.get(offset..end)?.iter().map(Cell::get).collect());
     }
     let base = store.data()?.as_ptr().cast::<u8>();
     // SAFETY: `offset <= end <= byte_len`, so `base.add(offset)` lies within
@@ -137,7 +154,10 @@ pub fn write_backing_store_bytes(store: &v8::BackingStore, offset: usize, src: &
         return true;
     }
     if !store.is_shared() {
-        let Some(slice) = store.get(offset..end) else {
+        // SAFETY: as `unshared_bytes` asks: only bytes are written while the
+        // slice is borrowed.
+        let bytes = unsafe { unshared_bytes(store) };
+        let Some(slice) = bytes.get(offset..end) else {
             return false;
         };
         for (cell, &byte) in slice.iter().zip(src) {
