@@ -143,3 +143,10 @@
 - 執行檔去掉符號後大 4.0 MiB（166.0 到 170.1），壓縮後大 1.3 MiB（44.8 到 46.1，zstd -19）。
 
 **整段的檢查**：`cargo test --workspace` 10,627 個過、0 個失敗、14 個平常不跑；`cargo clippy --workspace --all-targets -- -D warnings`、`cargo fmt --check`、`sanity.py` 的八項、`protocol_overview.py --check` 都過；`ci.py angle --check` 沒有落後。3e 沒有改程式。
+
+**CI 上第一次跑**（2026-12-27，`d7fabd16`）：WebGL 的 11 個測試失敗，其他都過。之前只在這台上跑過 lavapipe，就寫了「CI 測得到」。
+
+- **原因**：lavapipe 要打得開 `/dev/udmabuf` 才有 dmabuf、modifier 和 sync_file 的擴充；它屬於 `kvm` 群組，登入桌面的使用者有權限，CI 的 runner 沒有。
+- **怎麼確認的**：把 Ubuntu 24.04 的 Mesa 25.2.8（CI 用的）和 26.04 的 26.2.4 抓到這台跑，打得開時 `viz`、`browser` 的 `gpu_process`、`shell` 的 `gpu_` 和 `webgl` 全過，打不開時失敗的和 CI 說的一樣。所以和 Mesa 的版本無關。
+- **修正**：CI 準備環境時打開它的權限（`.github/actions/setup`）。不改成打不開就跳過：CI 會永遠沒測到 WebGL，也沒有人知道。
+- **順便**：`gl_angle` 的測試在 ANGLE 的 thread 上失敗時，訊息算在開那條 thread 的測試名下，那一個過了就不印，CI 的 log 裡因此看不到原因。現在失敗的測試自己印出訊息和在哪一行。

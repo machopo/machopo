@@ -46,6 +46,12 @@ runs:
         fi
         sudo apt-get update -q
         sudo apt-get install -y -q --no-install-recommends "${packages[@]}"
+    # What lavapipe makes a dmabuf by: without it, it shares no image's memory with
+    # another driver, as WebGL's pictures are. It is the kvm group's alone, which the
+    # runner isn't in.
+    - if: inputs.gpu == 'true'
+      shell: bash
+      run: sudo chmod a+rw /dev/udmabuf
     # The toolchain rust-toolchain.toml pins, with its components.
     - shell: bash
       run: rustup toolchain install
