@@ -47,7 +47,7 @@ Notarization 要求 hardened runtime（Apple 的「Notarizing macOS software bef
 | `allow-jit` | 正常 | 當掉：同上 |
 | `allow-jit` 和 `allow-unsigned-executable-memory` | 正常 | 正常 |
 
-- wasmtime 沒有用 `MAP_JIT` 配置程式碼的記憶體：一般的 `mmap` 拿可讀寫的，寫完用 `mprotect` 改成可執行（50.0.1 的 `sys/unix/mmap.rs` 和 `code_memory.rs`）。第 4 段要選：給第二個 entitlement（簡單，但是整個執行檔都放寬，Browser 也是），或讓我們的 wasmtime 的 fork 用 `MAP_JIT`。
+- wasmtime 沒有用 `MAP_JIT` 配置程式碼的記憶體：一般的 `mmap` 拿可讀寫的，寫完用 `mprotect` 改成可執行（50.0.1 的 `sys/unix/mmap.rs` 和 `code_memory.rs`）。所以第二個 entitlement 也要給（已決定的事項第 12 條），除非讓我們的 wasmtime 的 fork 改用 `MAP_JIT`。
 - renderer 和 GPU process 是同一個執行檔再開一次，所以 entitlement 是共用的。Chromium 是分成好幾個 helper app，各給各的：renderer 和 GPU 的只有 `allow-jit`，主程式沒有這一類的（2026-12-28 看的 `chrome/app/*.plist`）。
 - 沒有簽章的下載檔原本沒有 hardened runtime，什麼都不擋；所以兩個都給也比原本的嚴。
 - **試跑時踩到的**：第一次的腳本對 wasm 腳本那一頁只看有沒有截到圖，四種都「成功」。看 log 才發現 renderer 被 signal 9 結束，截到的是「This page crashed」。

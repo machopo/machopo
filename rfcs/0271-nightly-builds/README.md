@@ -165,12 +165,9 @@ prepare ──┬─ build macOS ───┐
 9. **macOS 的下載檔用 Developer ID 簽章，再送 notarization**（2026-12-28），用個人的 Apple Developer Program 帳號，每年 99 美元。第一次打開只問一次要不要開，不用再到「系統設定」放行；每天的簽章是同一個身分，更新後 Keychain 應該不會再問密碼【推論，做好時要試】。不選維持 ad-hoc（Servo 的做法）：不用付錢、不用保管鑰匙，但是每個人第一次都要自己放行。代價是有了要保管的鑰匙（到這裡為止沒有）、開發者的本名會寫在簽章裡，還有每天多等 Apple 一次，它出問題的那天就沒有新版。
 10. **Windows 的等 macOS 做好再做，用 Certum 的開源憑證**（2026-12-28），雲端的那一種，一年 49 歐元。馬上有的好處是 Smart App Control 不會因為沒有簽章就擋下來；SmartScreen 的警告照樣會有，要等這個身分累積信譽。不選 Artifact Signing：個人只限美國和加拿大。不選 SignPath：每次發佈都要人核准，每天自動發的做不到。不選 Microsoft Store：規定瀏覽器要用 Chromium 或 Gecko 的引擎。SSL.com 的個人憑證留作備案：官方支援自動簽，但是一年約 430 美元。買之前要先問 Certum 准不准程式自動登入。比較在 `details.md` 的「Windows 的簽章」。
 11. **macOS 在另一台 CI 的 runner 上簽**（2026-12-28），用 Apple 自己的 `codesign` 和 `notarytool`。編 machopo 的那一台跑過幾百個依賴的 build script，有問題的那一個能留下程式等著偷鑰匙；而撤銷憑證會讓簽過的每一版都打不開。簽的那一台不編譯，刪掉鑰匙之後才試跑 machopo。不選編完接著簽：最簡單，只要一台，但是鑰匙碰得到別人的程式。不選在 Linux 上用 `rcodesign`：不用等第二台 macOS，但是多信任一個第三方工具，dmg 也要換做法。代價是每天要等到兩台 macOS 的 runner；第二台等不到時，「Re-run failed jobs」只重簽，不用重編。沒有簽成、或 Apple 沒有准的那天就沒有新版，和第 8 條一樣。
+12. **hardened runtime 的 entitlement 兩個都給**（2026-12-28）：`allow-jit`（V8）和 `allow-unsigned-executable-memory`（wasmtime）。不用改程式，在 runner 上試過；下載檔原本完全沒有 hardened runtime，所以比原本嚴。不選先改我們的 wasmtime 的 fork，讓它用 `MAP_JIT`、拿掉第二個：和 Chromium 的 renderer 一樣嚴，但是要多改 fork、只能在 Mac 上試，簽章會跟著晚。代價是整個執行檔都放寬，Browser 也是：有記憶體漏洞時，寫進一般記憶體的東西可以改成能執行的。
 
 ## 待決定
-
-第 4 段的 macOS：
-
-1. **給哪些 entitlement**：現在寫的是 `allow-jit` 和 `allow-unsigned-executable-memory` 都給（試過唯一能用的）；或讓我們的 wasmtime 的 fork 用 `MAP_JIT`，拿掉第二個（`details.md` 的「hardened runtime」）。
 
 第 4 段的 Windows：Certum 准不准程式自動登入（要由 machopo 的人去問），和用哪個工具簽。
 
@@ -178,6 +175,7 @@ prepare ──┬─ build macOS ───┐
 
 ## 之後的可能
 
+- 讓我們的 wasmtime 的 fork 用 `MAP_JIT` 配置程式碼的記憶體，拿掉 `allow-unsigned-executable-memory`（已決定的事項第 12 條）。
 - 啟動失敗時不是從終端機開的，就跳出訊息窗說原因；已經有一個開著時，照 Chrome（`ProcessSingleton`）交給它開新分頁。
 - 用 `actions/attest-build-provenance` 證明檔案是這個 repo 的 CI 編的。
 - machopo 自己檢查有沒有新版。
