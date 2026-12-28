@@ -14,6 +14,8 @@ mod extensions;
 mod feedback;
 #[cfg(test)]
 mod framebuffers;
+#[cfg(test)]
+mod local_storage;
 mod pictures;
 #[cfg(test)]
 mod textures;

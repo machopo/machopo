@@ -39,6 +39,11 @@ pub enum Command<'a> {
     /// Which of the colors are written: of what the canvas shows, not the alpha of one
     /// that has none.
     ColorMask([bool; 4]),
+    /// The same of the `index`th that a shader's colors go to, and of no other.
+    IndexedColorMask {
+        index: u32,
+        mask: [bool; 4],
+    },
     DrawArrays {
         mode: u32,
         first: i32,
@@ -386,6 +391,38 @@ pub enum Command<'a> {
         level: i32,
         layer: i32,
     },
+
+    // Pixel local storage (`WEBGL_shader_pixel_local_storage`): what the fragment shaders keep
+    // of each pixel from one draw to the next, in planes that the framebuffer has which is
+    // drawn to. That is one of the page's own.
+    BeginPixelLocalStorage {
+        /// What each plane begins with, from the first on: OpenGL's numbers, of 32 bits.
+        #[serde(borrow)]
+        loads: Data<'a>,
+    },
+    EndPixelLocalStorage {
+        /// The same of what becomes of each.
+        #[serde(borrow)]
+        stores: Data<'a>,
+    },
+    /// All of them are kept, if it began at all: much of what a page calls ends it, though
+    /// that be wrong.
+    EndPixelLocalStorageImplicit,
+    /// What a plane is filled with where it begins so.
+    PixelLocalClearValue {
+        plane: i32,
+        values: ClearValues,
+    },
+    PixelLocalStorageBarrier,
+    /// The plane is a level of a texture, and of its layers one.
+    PixelLocalTexture {
+        plane: i32,
+        texture: Option<TextureId>,
+        level: i32,
+        layer: i32,
+        usage: u32,
+    },
+
     /// `invalidateFramebuffer`, or `invalidateSubFramebuffer` of an area: its x and y, and how
     /// wide and high it is.
     InvalidateFramebuffer {
@@ -559,9 +596,23 @@ macro_rules! plain_webgl_functions {
             ActiveTexture = active_texture(unit: u32);
             BlendColor = blend_color(red: f32, green: f32, blue: f32, alpha: f32);
             BlendEquation = blend_equation(mode: u32);
+            BlendEquationIndexed = blend_equation_indexed(index: u32, mode: u32);
             BlendEquationSeparate = blend_equation_separate(rgb: u32, alpha: u32);
+            BlendEquationSeparateIndexed = blend_equation_separate_indexed(
+                index: u32,
+                rgb: u32,
+                alpha: u32
+            );
             BlendFunc = blend_func(source: u32, destination: u32);
+            BlendFuncIndexed = blend_func_indexed(index: u32, source: u32, destination: u32);
             BlendFuncSeparate = blend_func_separate(
+                source_rgb: u32,
+                destination_rgb: u32,
+                source_alpha: u32,
+                destination_alpha: u32
+            );
+            BlendFuncSeparateIndexed = blend_func_separate_indexed(
+                index: u32,
                 source_rgb: u32,
                 destination_rgb: u32,
                 source_alpha: u32,
@@ -584,8 +635,10 @@ macro_rules! plain_webgl_functions {
             DepthMask = depth_mask(is_written: bool);
             DepthRange = depth_range(near: f32, far: f32);
             Disable = disable(capability: u32);
+            DisableIndexed = disable_indexed(capability: u32, index: u32);
             DisableVertexAttribArray = disable_vertex_attrib_array(index: u32);
             Enable = enable(capability: u32);
+            EnableIndexed = enable_indexed(capability: u32, index: u32);
             EnableVertexAttribArray = enable_vertex_attrib_array(index: u32);
             EndTransformFeedback = end_transform_feedback();
             FrontFace = front_face(mode: u32);
@@ -596,6 +649,7 @@ macro_rules! plain_webgl_functions {
             PolygonMode = polygon_mode(face: u32, mode: u32);
             PolygonOffset = polygon_offset(factor: f32, units: f32);
             PolygonOffsetClamp = polygon_offset_clamp(factor: f32, units: f32, clamp: f32);
+            ProvokingVertex = provoking_vertex(mode: u32);
             RenderbufferStorage = renderbuffer_storage(
                 target: u32,
                 internal_format: u32,
@@ -844,6 +898,10 @@ mod tests {
                 height: i32::MAX,
             }),
             Command::ColorMask([true, false, false, true]),
+            Command::IndexedColorMask {
+                index: 7,
+                mask: [false, true, true, false],
+            },
             Command::Flush,
             Command::BindBuffer {
                 target: 0x8892,

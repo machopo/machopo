@@ -7,6 +7,7 @@ pub(crate) mod awaited;
 pub(crate) mod extension;
 pub(crate) mod feedback;
 pub(crate) mod framebuffer;
+pub(crate) mod local_storage;
 pub(crate) mod texture;
 pub(crate) mod webgl2;
 

@@ -1,7 +1,7 @@
 //! Uniforms that a program reads from buffers, a block of them from each (WebGL 2's): where
 //! each is in its block is told with the program's other numbers.
 
-use protocol::webgl::{Linked, Numbers, UniformBlock, UniformPlace};
+use protocol::webgl::{Extension, Linked, Numbers, UniformBlock, UniformPlace, WebGl2Limits};
 
 use crate::object::{Buffer, Program};
 use crate::parameter::Kind;
@@ -94,7 +94,24 @@ impl Context {
 
     /// `getIndexedParameter`, but for the buffer, which its page has.
     pub fn indexed_parameter(&mut self, name: u32, index: u32) -> Parameter {
+        let is_each = self.has_extension(Extension::OesDrawBuffersIndexed);
+        let mut kind = Kind::Number;
         let is_one = match name {
+            gl::BLEND_DST_ALPHA
+            | gl::BLEND_DST_RGB
+            | gl::BLEND_EQUATION_ALPHA
+            | gl::BLEND_EQUATION_RGB
+            | gl::BLEND_SRC_ALPHA
+            | gl::BLEND_SRC_RGB
+                if is_each =>
+            {
+                kind = Kind::Enum;
+                self.has_draw_buffer(index)
+            }
+            gl::COLOR_WRITEMASK if is_each => {
+                kind = Kind::Bools;
+                self.has_draw_buffer(index)
+            }
             gl::TRANSFORM_FEEDBACK_BUFFER_SIZE | gl::TRANSFORM_FEEDBACK_BUFFER_START => {
                 self.has_feedback_binding(index)
             }
@@ -107,7 +124,17 @@ impl Context {
         if !is_one {
             return Parameter::None;
         }
-        self.asked(Numbers::OfIndexed { name, index }, &Kind::Number)
+        self.asked(Numbers::OfIndexed { name, index }, &kind)
+    }
+
+    /// Whether a shader's colors can go to an `index`th, which is wrong if not.
+    fn has_draw_buffer(&mut self, index: u32) -> bool {
+        let count = |limits: &WebGl2Limits| u32::try_from(limits.max_draw_buffers).unwrap_or(0);
+        let is_one = index < self.limits_2.as_ref().map_or(0, count);
+        if !is_one {
+            self.fail(gl::INVALID_VALUE);
+        }
+        is_one
     }
 
     /// `getUniformIndices`: which of `program`'s uniforms each of `names` is, `INVALID_INDEX`

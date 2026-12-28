@@ -754,7 +754,7 @@ fn which_colors_are_read() {
 }
 
 /// The lower left pixel of the canvas, as a picture of it has that.
-fn canvas_pixel(display: &mut Display, context: &mut Context) -> [u8; 4] {
+pub(super) fn canvas_pixel(display: &mut Display, context: &mut Context) -> [u8; 4] {
     let which = PixelsOf {
         x: 0,
         y: 0,

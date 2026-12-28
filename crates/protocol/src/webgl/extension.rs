@@ -42,20 +42,28 @@ extensions! {
     AngleInstancedArrays = "ANGLE_instanced_arrays", in One;
     ExtBlendMinmax = "EXT_blend_minmax", in One;
     ExtClipControl = "EXT_clip_control", in One | Two;
+    ExtColorBufferFloat = "EXT_color_buffer_float", in Two;
     ExtColorBufferHalfFloat = "EXT_color_buffer_half_float", in One | Two;
+    ExtConservativeDepth = "EXT_conservative_depth", in Two;
     ExtDepthClamp = "EXT_depth_clamp", in One | Two;
     ExtFloatBlend = "EXT_float_blend", in One | Two;
     ExtFragDepth = "EXT_frag_depth", in One;
     ExtPolygonOffsetClamp = "EXT_polygon_offset_clamp", in One | Two;
+    ExtRenderSnorm = "EXT_render_snorm", in Two;
     ExtShaderTextureLod = "EXT_shader_texture_lod", in One;
     ExtTextureCompressionBptc = "EXT_texture_compression_bptc", in One | Two;
     ExtTextureCompressionRgtc = "EXT_texture_compression_rgtc", in One | Two;
     ExtTextureFilterAnisotropic = "EXT_texture_filter_anisotropic", in One | Two;
     ExtTextureMirrorClampToEdge = "EXT_texture_mirror_clamp_to_edge", in One | Two;
+    ExtTextureNorm16 = "EXT_texture_norm16", in Two;
     ExtSrgb = "EXT_sRGB", in One;
     KhrParallelShaderCompile = "KHR_parallel_shader_compile", in One | Two;
+    NvShaderNoperspectiveInterpolation = "NV_shader_noperspective_interpolation", in Two;
+    OesDrawBuffersIndexed = "OES_draw_buffers_indexed", in Two;
     OesElementIndexUint = "OES_element_index_uint", in One;
     OesFboRenderMipmap = "OES_fbo_render_mipmap", in One;
+    OesSampleVariables = "OES_sample_variables", in Two;
+    OesShaderMultisampleInterpolation = "OES_shader_multisample_interpolation", in Two;
     OesStandardDerivatives = "OES_standard_derivatives", in One;
     OesTextureFloat = "OES_texture_float", in One;
     OesTextureFloatLinear = "OES_texture_float_linear", in One | Two;
@@ -63,6 +71,7 @@ extensions! {
     OesTextureHalfFloatLinear = "OES_texture_half_float_linear", in One;
     OesVertexArrayObject = "OES_vertex_array_object", in One;
     WebglBlendFuncExtended = "WEBGL_blend_func_extended", in One | Two;
+    WebglClipCullDistance = "WEBGL_clip_cull_distance", in Two;
     WebglColorBufferFloat = "WEBGL_color_buffer_float", in One;
     WebglCompressedTextureAstc = "WEBGL_compressed_texture_astc", in One | Two;
     WebglCompressedTextureEtc = "WEBGL_compressed_texture_etc", in One | Two;
@@ -77,6 +86,10 @@ extensions! {
     WebglLoseContext = "WEBGL_lose_context", in One | Two;
     WebglMultiDraw = "WEBGL_multi_draw", in One | Two;
     WebglPolygonMode = "WEBGL_polygon_mode", in One | Two;
+    WebglProvokingVertex = "WEBGL_provoking_vertex", in Two;
+    WebglRenderSharedExponent = "WEBGL_render_shared_exponent", in Two;
+    WebglShaderPixelLocalStorage = "WEBGL_shader_pixel_local_storage", in Two;
+    WebglStencilTexturing = "WEBGL_stencil_texturing", in Two;
 }
 
 /// Some of the [`Extension`]s.
@@ -147,6 +160,7 @@ mod tests {
         let of = |extension: Extension| versions.map(|version| extension.is_of(version));
         assert_eq!(of(Extension::OesVertexArrayObject), [true, false]);
         assert_eq!(of(Extension::WebglMultiDraw), [true, true]);
+        assert_eq!(of(Extension::ExtTextureNorm16), [false, true]);
         assert!(Extension::ALL.iter().all(|one| of(*one) != [false; 2]));
     }
 }

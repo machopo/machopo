@@ -189,17 +189,33 @@ fn kind_of_2(name: u32) -> Option<Kind> {
 fn kind_by_extension(name: u32) -> Option<(Kind, Extension)> {
     Some(match name {
         gl::CLIP_DEPTH_MODE | gl::CLIP_ORIGIN => (Kind::Enum, Extension::ExtClipControl),
+        gl::CLIP_DISTANCE0..=gl::CLIP_DISTANCE7 => (Kind::Bool, Extension::WebglClipCullDistance),
         gl::DEPTH_CLAMP => (Kind::Bool, Extension::ExtDepthClamp),
         gl::DRAW_BUFFER0..=gl::DRAW_BUFFER15 => (Kind::Enum, Extension::WebglDrawBuffers),
+        gl::FRAGMENT_INTERPOLATION_OFFSET_BITS => {
+            (Kind::Number, Extension::OesShaderMultisampleInterpolation)
+        }
         gl::FRAGMENT_SHADER_DERIVATIVE_HINT => (Kind::Enum, Extension::OesStandardDerivatives),
+        gl::MAX_CLIP_DISTANCES
+        | gl::MAX_COMBINED_CLIP_AND_CULL_DISTANCES
+        | gl::MAX_CULL_DISTANCES => (Kind::Number, Extension::WebglClipCullDistance),
         gl::MAX_COLOR_ATTACHMENTS | gl::MAX_DRAW_BUFFERS => {
             (Kind::Number, Extension::WebglDrawBuffers)
         }
+        gl::MAX_COMBINED_DRAW_BUFFERS_AND_PIXEL_LOCAL_STORAGE_PLANES
+        | gl::MAX_PIXEL_LOCAL_STORAGE_PLANES
+        | gl::PIXEL_LOCAL_STORAGE_ACTIVE_PLANES => {
+            (Kind::Number, Extension::WebglShaderPixelLocalStorage)
+        }
         gl::MAX_DUAL_SOURCE_DRAW_BUFFERS => (Kind::Number, Extension::WebglBlendFuncExtended),
+        gl::MAX_FRAGMENT_INTERPOLATION_OFFSET | gl::MIN_FRAGMENT_INTERPOLATION_OFFSET => {
+            (Kind::Float, Extension::OesShaderMultisampleInterpolation)
+        }
         gl::MAX_TEXTURE_MAX_ANISOTROPY => (Kind::Float, Extension::ExtTextureFilterAnisotropic),
         gl::POLYGON_MODE => (Kind::Enum, Extension::WebglPolygonMode),
         gl::POLYGON_OFFSET_CLAMP => (Kind::Float, Extension::ExtPolygonOffsetClamp),
         gl::POLYGON_OFFSET_LINE => (Kind::Bool, Extension::WebglPolygonMode),
+        gl::PROVOKING_VERTEX => (Kind::Enum, Extension::WebglProvokingVertex),
         _ => return None,
     })
 }

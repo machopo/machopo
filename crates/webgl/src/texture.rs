@@ -5,7 +5,7 @@ use std::convert::Infallible;
 
 use protocol::webgl::{Data, Extension, Numbers, Part, PixelStoreParams, Texels, TextureId};
 
-use crate::formats::{ArrayKind, Formats, bytes_of_a_pixel, is_depth};
+use crate::formats::{ArrayKind, Formats, is_depth};
 use crate::object::Object;
 use crate::parameter::{Kind, offset_of};
 use crate::pixels::{Change, Layout, Piece, Rows, from_rgba, premultiply};
@@ -377,6 +377,11 @@ impl Context {
             {
                 Kind::Enum
             }
+            gl::DEPTH_STENCIL_TEXTURE_MODE => {
+                return self
+                    .needs(Extension::WebglStencilTexturing)
+                    .then_some(Kind::Enum);
+            }
             gl::TEXTURE_BASE_LEVEL | gl::TEXTURE_MAX_LEVEL if self.is_2() => Kind::Number,
             gl::TEXTURE_MAX_LOD | gl::TEXTURE_MIN_LOD if self.is_2() => Kind::Float,
             gl::TEXTURE_MAX_ANISOTROPY => {
@@ -726,7 +731,9 @@ impl Context {
         if !formats.is_format(format) || !formats.is_kind(kind) {
             return Err(gl::INVALID_ENUM);
         }
-        bytes_of_a_pixel(format, kind).ok_or(gl::INVALID_OPERATION)
+        formats
+            .bytes_of_a_pixel(format, kind)
+            .ok_or(gl::INVALID_OPERATION)
     }
 
     /// `copyTexImage2D`, of what is drawn from `x` and `y` on.
@@ -737,6 +744,7 @@ impl Context {
         [x, y]: [i32; 2],
         border: i32,
     ) {
+        self.end_local_storage();
         if !self.has_image(&place) {
             return;
         }
@@ -758,6 +766,7 @@ impl Context {
 
     /// `copyTexSubImage2D`, and `copyTexSubImage3D` to a layer: the same from `to` on.
     pub fn copy_tex_sub_image(&mut self, place: Place, to: [i32; 3], [x, y]: [i32; 2]) {
+        self.end_local_storage();
         if self.has_image(&place) {
             let [width, height, _] = place.size;
             self.run(&Command::CopyTexSubImage {

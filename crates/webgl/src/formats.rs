@@ -110,6 +110,9 @@ impl Formats {
     /// Which renderbuffers of `format` there are, if there are any.
     pub(crate) fn renderbuffer(self, format: u32) -> Option<Samples> {
         let by = |is_there: bool| is_there.then_some(Samples::Several);
+        let on = |extension| self.on.has(extension);
+        let is_half = on(Extension::ExtColorBufferHalfFloat);
+        let is_float = on(Extension::ExtColorBufferFloat);
         match format {
             gl::DEPTH_COMPONENT16 | gl::RGB565 | gl::RGB5_A1 | gl::RGBA4 | gl::STENCIL_INDEX8 => {
                 Some(Samples::Several)
@@ -125,15 +128,61 @@ impl Formats {
             | gl::RGB10_A2
             | gl::RGB8
             | gl::RGBA8 => by(self.is_2),
-            gl::SRGB8_ALPHA8 => by(self.is_2 || self.on.has(Extension::ExtSrgb)),
-            gl::RGBA16F => by(self.on.has(Extension::ExtColorBufferHalfFloat)),
-            gl::RGB16F => by(!self.is_2 && self.on.has(Extension::ExtColorBufferHalfFloat)),
-            gl::R16F | gl::RG16F => {
-                by(self.is_2 && self.on.has(Extension::ExtColorBufferHalfFloat))
+            gl::SRGB8_ALPHA8 => by(self.is_2 || on(Extension::ExtSrgb)),
+            gl::RGBA16F => by(is_half || is_float),
+            gl::RGB16F => by(!self.is_2 && is_half),
+            gl::R16F | gl::RG16F => by(self.is_2 && is_half || is_float),
+            gl::RGBA32F => by(on(Extension::WebglColorBufferFloat) || is_float),
+            gl::R11F_G11F_B10F | gl::R32F | gl::RG32F => by(is_float),
+            gl::RGB9_E5 => by(on(Extension::WebglRenderSharedExponent)),
+            gl::R16 | gl::RG16 | gl::RGBA16 => by(on(Extension::ExtTextureNorm16)),
+            gl::R8_SNORM | gl::RG8_SNORM | gl::RGBA8_SNORM => by(on(Extension::ExtRenderSnorm)),
+            gl::R16_SNORM | gl::RG16_SNORM | gl::RGBA16_SNORM => {
+                by(on(Extension::ExtRenderSnorm) && on(Extension::ExtTextureNorm16))
             }
-            gl::RGBA32F => by(self.on.has(Extension::WebglColorBufferFloat)),
             _ => (self.is_2 && is_whole(format)).then_some(Samples::One),
         }
+    }
+
+    /// How many bytes a pixel of `format` has whose parts are of `kind`: none if no pixel is so.
+    pub(crate) fn bytes_of_a_pixel(self, format: u32, kind: u32) -> Option<usize> {
+        let parts: usize = match format {
+            gl::ALPHA | gl::LUMINANCE | gl::RED | gl::RED_INTEGER => 1,
+            gl::LUMINANCE_ALPHA | gl::RG | gl::RG_INTEGER => 2,
+            gl::RGB | gl::RGB_INTEGER => 3,
+            gl::RGBA | gl::RGBA_INTEGER => 4,
+            _ => 0,
+        };
+        let is_whole = matches!(
+            format,
+            gl::RED_INTEGER | gl::RG_INTEGER | gl::RGB_INTEGER | gl::RGBA_INTEGER
+        );
+        let part = match (format, kind) {
+            (gl::SRGB, gl::UNSIGNED_BYTE) => return Some(3),
+            (gl::SRGB_ALPHA, gl::UNSIGNED_BYTE) => return Some(4),
+            // One number has all of a pixel.
+            (gl::RGB, gl::UNSIGNED_SHORT_5_6_5)
+            | (gl::RGBA, gl::UNSIGNED_SHORT_4_4_4_4 | gl::UNSIGNED_SHORT_5_5_5_1)
+            | (gl::DEPTH_COMPONENT, gl::UNSIGNED_SHORT) => return Some(2),
+            (gl::RGB, gl::UNSIGNED_INT_10F_11F_11F_REV | gl::UNSIGNED_INT_5_9_9_9_REV)
+            | (gl::RGBA | gl::RGBA_INTEGER, gl::UNSIGNED_INT_2_10_10_10_REV)
+            | (gl::DEPTH_COMPONENT, gl::FLOAT | gl::UNSIGNED_INT)
+            | (gl::DEPTH_STENCIL, gl::UNSIGNED_INT_24_8) => return Some(4),
+            (gl::DEPTH_STENCIL, gl::FLOAT_32_UNSIGNED_INT_24_8_REV) => return Some(8),
+            _ if parts == 0 => return None,
+            (_, gl::BYTE | gl::UNSIGNED_BYTE) => 1,
+            (_, gl::SHORT | gl::UNSIGNED_SHORT) if is_whole => 2,
+            (gl::RED | gl::RG | gl::RGB | gl::RGBA, gl::SHORT | gl::UNSIGNED_SHORT)
+                if self.on.has(Extension::ExtTextureNorm16) =>
+            {
+                2
+            }
+            (_, gl::INT | gl::UNSIGNED_INT) if is_whole => 4,
+            (_, gl::HALF_FLOAT | gl::HALF_FLOAT_OES) if !is_whole => 2,
+            (_, gl::FLOAT) if !is_whole => 4,
+            _ => return None,
+        };
+        Some(parts.saturating_mul(part))
     }
 }
 
@@ -182,42 +231,6 @@ fn is_plain(format: u32) -> bool {
 /// Whether `format` is of depths, or of depths and stencils, and not of colors.
 pub(crate) fn is_depth(format: u32) -> bool {
     matches!(format, gl::DEPTH_COMPONENT | gl::DEPTH_STENCIL)
-}
-
-/// How many bytes a pixel of `format` has whose parts are of `kind`: none if no pixel is so.
-pub(crate) fn bytes_of_a_pixel(format: u32, kind: u32) -> Option<usize> {
-    let parts: usize = match format {
-        gl::ALPHA | gl::LUMINANCE | gl::RED | gl::RED_INTEGER => 1,
-        gl::LUMINANCE_ALPHA | gl::RG | gl::RG_INTEGER => 2,
-        gl::RGB | gl::RGB_INTEGER => 3,
-        gl::RGBA | gl::RGBA_INTEGER => 4,
-        _ => 0,
-    };
-    let is_whole = matches!(
-        format,
-        gl::RED_INTEGER | gl::RG_INTEGER | gl::RGB_INTEGER | gl::RGBA_INTEGER
-    );
-    let part = match (format, kind) {
-        (gl::SRGB, gl::UNSIGNED_BYTE) => return Some(3),
-        (gl::SRGB_ALPHA, gl::UNSIGNED_BYTE) => return Some(4),
-        // One number has all of a pixel.
-        (gl::RGB, gl::UNSIGNED_SHORT_5_6_5)
-        | (gl::RGBA, gl::UNSIGNED_SHORT_4_4_4_4 | gl::UNSIGNED_SHORT_5_5_5_1)
-        | (gl::DEPTH_COMPONENT, gl::UNSIGNED_SHORT) => return Some(2),
-        (gl::RGB, gl::UNSIGNED_INT_10F_11F_11F_REV | gl::UNSIGNED_INT_5_9_9_9_REV)
-        | (gl::RGBA | gl::RGBA_INTEGER, gl::UNSIGNED_INT_2_10_10_10_REV)
-        | (gl::DEPTH_COMPONENT, gl::FLOAT | gl::UNSIGNED_INT)
-        | (gl::DEPTH_STENCIL, gl::UNSIGNED_INT_24_8) => return Some(4),
-        (gl::DEPTH_STENCIL, gl::FLOAT_32_UNSIGNED_INT_24_8_REV) => return Some(8),
-        _ if parts == 0 => return None,
-        (_, gl::BYTE | gl::UNSIGNED_BYTE) => 1,
-        (_, gl::SHORT | gl::UNSIGNED_SHORT) if is_whole => 2,
-        (_, gl::INT | gl::UNSIGNED_INT) if is_whole => 4,
-        (_, gl::HALF_FLOAT | gl::HALF_FLOAT_OES) if !is_whole => 2,
-        (_, gl::FLOAT) if !is_whole => 4,
-        _ => return None,
-    };
-    Some(parts.saturating_mul(part))
 }
 
 /// The arrays that a page has bytes in (`ArrayBufferView`).

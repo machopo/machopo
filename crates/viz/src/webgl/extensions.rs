@@ -29,23 +29,35 @@ fn names(extension: Extension, version: WebGlVersion) -> &'static [Name] {
         Extension::AngleInstancedArrays => &[On(c"GL_ANGLE_instanced_arrays")],
         Extension::ExtBlendMinmax => &[On(c"GL_EXT_blend_minmax")],
         Extension::ExtClipControl => &[On(c"GL_EXT_clip_control")],
+        Extension::ExtColorBufferFloat => &[On(c"GL_EXT_color_buffer_float")],
         Extension::ExtColorBufferHalfFloat => &[
             On(c"GL_EXT_color_buffer_half_float"),
             Needs(c"GL_OES_texture_half_float"),
         ],
+        Extension::ExtConservativeDepth => &[On(c"GL_EXT_conservative_depth")],
         Extension::ExtDepthClamp => &[On(c"GL_EXT_depth_clamp")],
         Extension::ExtFloatBlend => &[On(c"GL_EXT_float_blend")],
         Extension::ExtFragDepth => &[On(c"GL_EXT_frag_depth")],
         Extension::ExtPolygonOffsetClamp => &[On(c"GL_EXT_polygon_offset_clamp")],
+        Extension::ExtRenderSnorm => &[On(c"GL_EXT_render_snorm")],
         Extension::ExtShaderTextureLod => &[On(c"GL_EXT_shader_texture_lod")],
         Extension::ExtTextureCompressionBptc => &[On(c"GL_EXT_texture_compression_bptc")],
         Extension::ExtTextureCompressionRgtc => &[On(c"GL_EXT_texture_compression_rgtc")],
         Extension::ExtTextureFilterAnisotropic => &[On(c"GL_EXT_texture_filter_anisotropic")],
         Extension::ExtTextureMirrorClampToEdge => &[On(c"GL_EXT_texture_mirror_clamp_to_edge")],
+        Extension::ExtTextureNorm16 => &[On(c"GL_EXT_texture_norm16")],
         Extension::ExtSrgb => &[On(c"GL_EXT_sRGB")],
         Extension::KhrParallelShaderCompile => &[On(c"GL_KHR_parallel_shader_compile")],
+        Extension::NvShaderNoperspectiveInterpolation => {
+            &[On(c"GL_NV_shader_noperspective_interpolation")]
+        }
+        Extension::OesDrawBuffersIndexed => &[On(c"GL_OES_draw_buffers_indexed")],
         Extension::OesElementIndexUint => &[On(c"GL_OES_element_index_uint")],
         Extension::OesFboRenderMipmap => &[On(c"GL_OES_fbo_render_mipmap")],
+        Extension::OesSampleVariables => &[On(c"GL_OES_sample_variables")],
+        Extension::OesShaderMultisampleInterpolation => {
+            &[On(c"GL_OES_shader_multisample_interpolation")]
+        }
         Extension::OesStandardDerivatives => &[On(c"GL_OES_standard_derivatives")],
         Extension::OesTextureFloat => &[On(c"GL_OES_texture_float")],
         Extension::OesTextureFloatLinear => &[On(c"GL_OES_texture_float_linear")],
@@ -53,6 +65,7 @@ fn names(extension: Extension, version: WebGlVersion) -> &'static [Name] {
         Extension::OesTextureHalfFloatLinear => &[On(c"GL_OES_texture_half_float_linear")],
         Extension::OesVertexArrayObject => &[On(c"GL_OES_vertex_array_object")],
         Extension::WebglBlendFuncExtended => &[On(c"GL_EXT_blend_func_extended")],
+        Extension::WebglClipCullDistance => &[On(c"GL_ANGLE_clip_cull_distance")],
         Extension::WebglColorBufferFloat => &[
             On(c"GL_CHROMIUM_color_buffer_float_rgba"),
             Also(FLOAT_RGB),
@@ -84,10 +97,22 @@ fn names(extension: Extension, version: WebGlVersion) -> &'static [Name] {
             &[On(c"GL_ANGLE_multi_draw"), On(c"GL_ANGLE_instanced_arrays")]
         }
         Extension::WebglPolygonMode => &[On(c"GL_ANGLE_polygon_mode")],
+        Extension::WebglProvokingVertex => &[On(c"GL_ANGLE_provoking_vertex")],
+        Extension::WebglRenderSharedExponent => &[On(c"GL_QCOM_render_shared_exponent")],
+        Extension::WebglShaderPixelLocalStorage => &[
+            On(c"GL_ANGLE_shader_pixel_local_storage"),
+            Also(COHERENT_PLANES),
+            // ANGLE turns these on with it.
+            Also(c"GL_OES_draw_buffers_indexed"),
+            Also(c"GL_EXT_draw_buffers_indexed"),
+            Also(c"GL_EXT_shader_framebuffer_fetch_non_coherent"),
+        ],
+        Extension::WebglStencilTexturing => &[On(c"GL_ANGLE_stencil_texturing")],
     }
 }
 
 const ASTC_HDR: &CStr = c"GL_KHR_texture_compression_astc_hdr";
+const COHERENT_PLANES: &CStr = c"GL_ANGLE_shader_pixel_local_storage_coherent";
 const FLOAT_RGB: &CStr = c"GL_CHROMIUM_color_buffer_float_rgb";
 
 /// What a context has beyond WebGL, or could have.
@@ -96,6 +121,7 @@ pub(super) struct Extensions {
     /// Those that a page can turn on.
     pub(super) supported: Some,
     pub(super) has_astc_hdr: bool,
+    pub(super) has_coherent_planes: bool,
     /// ANGLE's that it turns on when it is asked to: of the others that is an error, also of
     /// some that are always on.
     requestable: String,
@@ -129,6 +155,7 @@ impl Extensions {
             version,
             supported: supported.collect(),
             has_astc_hdr: is_there(ASTC_HDR),
+            has_coherent_planes: is_there(COHERENT_PLANES),
             requestable,
             draws_on_floats: false,
         }
@@ -242,6 +269,19 @@ mod tests {
         assert_eq!(some("", astc), [Extension::WebglCompressedTextureAstc]);
         assert!(!of("", astc).has_astc_hdr);
         assert!(of(astc, "GL_KHR_texture_compression_astc_hdr").has_astc_hdr);
+
+        let of_2 = |names: &str| {
+            let names = [String::new(), names.to_owned()];
+            Extensions::of_names(names, WebGlVersion::Two).supported
+        };
+        assert!(of_2("GL_EXT_render_snorm").has(Extension::ExtRenderSnorm));
+        // Overlapping triangles may need a page's help to be drawn in order.
+        let planes = "GL_ANGLE_shader_pixel_local_storage";
+        assert!(of_2(planes).has(Extension::WebglShaderPixelLocalStorage));
+        assert!(!of("", planes).has_coherent_planes);
+        let coherent = "GL_ANGLE_shader_pixel_local_storage_coherent";
+        assert!(of(coherent, planes).has_coherent_planes);
+        assert!(!of_2("GL_EXT_texture_norm16").has(Extension::ExtRenderSnorm));
 
         // OpenGL ES 3 has the rest of what they need.
         let names = [String::new(), format!("{half} GL_ANGLE_multi_draw")];

@@ -25,7 +25,7 @@
 | 3b 緩衝區：新的綁定點、互相複製、讀回來，uniform block | 完成 | 2026-12-29 |
 | 3c 3D 和陣列的 texture、`texStorage`、sampler，從緩衝區上傳和讀到緩衝區；framebuffer 分成讀和畫的、`blitFramebuffer`、MSAA 的 renderbuffer | 完成 | 2026-12-29 |
 | 3d query、sync、transform feedback | 完成 | 2026-12-29 |
-| 3e WebGL 2 的擴充 | | |
+| 3e WebGL 2 的擴充 | 完成 | 2026-12-29 |
 | 3f 畫布和 texture 的 `display-p3` | | |
 | 3g Khronos 的 WebGL 2 測試，沒過的修好或說明 | | |
 | 3h fuzz、文件，整段的檢查 | | |
@@ -515,3 +515,21 @@
 **Khronos 的測試**：WebGL 1 一樣過 971 頁裡的 937 頁。WebGL 2 跑了 `conformance2` 的 `attribs`、`buffers`、`context`、`misc`、`programs`、`query`、`rendering`、`state`、`sync`、`transform_feedback`、`uniforms`、`vertex_arrays`，和 `deqp` 裡 transform feedback、sync、query、物件的生命、讀狀態的那幾個目錄：160 頁全過。
 
 **mutation test**：179 條（`webgl` 120、`dom`、`dom_api` 和 `dom_js` 33、`viz` 19、`gl_angle` 7），都在 overlay 裡跑，`viz` 和 `gl_angle` 的在 Radeon 和 lavapipe 上都跑。第一輪抓到 161 條。沒抓到的 18 條：16 條補了測試，抓到了（大多是一個迴圈裡一起測的幾件事要分開測，和停住時、綁著別的時沒有測），1 條是多餘的檢查，拿掉了，1 條測不出來（fence 要不要先把工作送出去，在 `docs/test-gaps.md`）。
+
+### 3e（2026-12-29，同一台）
+
+`gl_angle`、`protocol`、`webgl`、`dom`、`dom_api`、`renderer` 的全部測試，`viz`、`dom_js`、`browser`、`shell` 的 WebGL 的測試和 `dom_wasm` 的 `wit` 通過；`viz` 和 `gl_angle` 的也用 lavapipe 跑過。隨機指令（加了這一步的）顯示卡上 25,320 頁、lavapipe 上 26,460 頁，都過。clippy、`cargo fmt --check`、八個 `sanity.py`、`protocol_overview.py --check` 通過。
+
+**怎麼做的**：WebGL 2 多了 13 個擴充。
+
+- **大部分只是把 ANGLE 有的打開**：shader 的那幾個（`EXT_conservative_depth`、`NV_shader_noperspective_interpolation`、`OES_sample_variables`）沒有函式，也沒有要另外看的東西。
+- **每種格式要哪個擴充，和 WebGL 1 的寫在同一張表**（`webgl` 的 `formats.rs`）：`EXT_color_buffer_float`、`EXT_render_snorm`、`EXT_texture_norm16`、`WEBGL_render_shared_exponent` 讓哪些格式能當 renderbuffer、`copyTexImage2D` 能用哪些、`SHORT` 和 `UNSIGNED_SHORT` 的像素幾個 byte，都從那裡來。
+- **`OES_draw_buffers_indexed`**：每張畫到的圖有自己的混色和遮罩。canvas 清成透明、把 alpha 填回 1 時，之前直接改「全部」的遮罩再改回來，會把網頁給其他幾張的蓋掉，所以網頁打開這個擴充之後只改第一張的。
+- **`WEBGL_shader_pixel_local_storage`**：canvas 換一張圖、改大小、讀回來時會改綁著的 framebuffer，那會讓 pixel local storage 結束，所以前後先停住再接回去（決定 11）。網頁自己呼叫會結束它的函式時，ANGLE 只在呼叫是對的時候才結束，而 Khronos 的測試要錯的呼叫也結束，所以那 13 種呼叫先送一個「結束」。只在可能開始過之後才送，沒用它的網頁不會多送。
+- **每個 plane 的 texture 是網頁的物件，由 framebuffer 拿著**，網頁放掉了也還在。網頁問 plane 是哪個 texture 時再向 GPU process 確認一次，因為 ANGLE 可能沒有收下，或那個 texture 已經刪掉了。
+
+**和 Chrome 不一樣的**：打開擴充之後，`getInternalformatParameter` 也收 `RGB9_E5` 和有正負號的格式（`R8_SNORM` 這些），因為那時它們能當 renderbuffer；Blink 還是 `INVALID_ENUM`。
+
+**Khronos 的測試**：WebGL 1 一樣過 971 頁裡的 937 頁。WebGL 2 跑了 `conformance` 的 `extensions` 和 `conformance2` 裡除了 `canvas`、`glsl3`、`offscreencanvas`、`samplers`、`textures`、`wasm` 以外的：190 頁全過，包括 pixel local storage 的那一頁。
+
+**mutation test**：143 條，都在 overlay 裡跑，`viz` 和 `gl_angle` 的在 Radeon 和 lavapipe 上都跑。第一輪抓到 137 條。沒抓到的 6 條：4 條補了測試，抓到了（`colorMaskiOES` 的 alpha、一個擴充在 ANGLE 的名稱、把 canvas 的 alpha 填回 1 時只改第一張的遮罩、不該結束 pixel local storage 的呼叫）；2 條是多餘的檢查（context 不見時，之後的每一步本來就什麼都不做），拿掉了。

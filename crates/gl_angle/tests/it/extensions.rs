@@ -396,6 +396,200 @@ fn a_texture_of_blocks() {
     });
 }
 
+/// How colors are mixed, and which are written, of one that a shader's go to and of no other.
+#[test]
+fn each_that_colors_go_to_is_as_it_is_told() {
+    with_angle(|display| {
+        let extensions = ["GL_OES_draw_buffers_indexed"];
+        in_context(display, WebGl::Two, &extensions, |gl| {
+            let names = [
+                gl::GL_BLEND_EQUATION_RGB,
+                gl::GL_BLEND_EQUATION_ALPHA,
+                gl::GL_BLEND_SRC_RGB,
+                gl::GL_BLEND_DST_RGB,
+                gl::GL_BLEND_SRC_ALPHA,
+                gl::GL_BLEND_DST_ALPHA,
+            ];
+            let of = |gl: &mut Current<'_>, index| {
+                names.map(|name| {
+                    let mut set = [0];
+                    assert_eq!(gl.get_indexed_integers(name, index, &mut set), 1);
+                    set[0] as u32
+                })
+            };
+            // Adds, and what is there is no more.
+            let begin = [0x8006, 0x8006, 1, 0, 1, 0];
+            assert_eq!(of(gl, 1), begin);
+            // Less, and more.
+            gl.blend_equation_indexed(1, 0x8007);
+            gl.blend_func_indexed(1, 0x0302, 0x0303);
+            assert_eq!(of(gl, 1), [0x8007, 0x8007, 0x0302, 0x0303, 0x0302, 0x0303]);
+            gl.blend_equation_separate_indexed(1, 0x8008, 0x800B);
+            gl.blend_func_separate_indexed(1, 0x0300, 0x0301, 0x0304, 0x0305);
+            assert_eq!(of(gl, 1), [0x8008, 0x800B, 0x0300, 0x0301, 0x0304, 0x0305]);
+            assert_eq!(of(gl, 0), begin);
+
+            gl.color_mask_indexed(1, false, true, true, false);
+            let mask = |gl: &mut Current<'_>, index| {
+                let mut set = [7; 4];
+                let count = gl.get_indexed_integers(gl::GL_COLOR_WRITEMASK, index, &mut set);
+                assert_eq!(count, 4);
+                set
+            };
+            assert_eq!([mask(gl, 1), mask(gl, 0)], [[0, 1, 1, 0], [1; 4]]);
+            gl.color_mask_indexed(2, true, false, false, true);
+            assert_eq!(mask(gl, 2), [1, 0, 0, 1]);
+
+            // What a whole context is told is the first's.
+            gl.enable_indexed(gl::GL_BLEND, 1);
+            assert!(!gl.is_enabled(gl::GL_BLEND));
+            gl.enable_indexed(gl::GL_BLEND, 0);
+            assert!(gl.is_enabled(gl::GL_BLEND));
+            gl.disable_indexed(gl::GL_BLEND, 1);
+            assert!(gl.is_enabled(gl::GL_BLEND));
+            gl.disable_indexed(gl::GL_BLEND, 0);
+            assert!(!gl.is_enabled(gl::GL_BLEND));
+            assert_eq!(gl.get_error(), gl::GL_NO_ERROR);
+            gl.enable_indexed(gl::GL_BLEND, 1000);
+            assert_eq!(gl.get_error(), gl::GL_INVALID_VALUE);
+        });
+    });
+}
+
+/// Which corner has the color of all of a triangle.
+#[test]
+fn the_first_or_the_last_corner_says_what_is_flat() {
+    with_angle(|display| {
+        in_context(display, WebGl::Two, &["GL_ANGLE_provoking_vertex"], |gl| {
+            picture(gl, None);
+            let vertex = "#version 300 es\nflat out vec4 dye;
+                 void main() {
+                     vec2 at = vec2(gl_VertexID & 1, gl_VertexID >> 1) * 4.0 - 1.0;
+                     dye = gl_VertexID == 0 ? vec4(1, 0, 0, 1) : vec4(0, 0, 1, 1);
+                     gl_Position = vec4(at, 0, 1);
+                 }";
+            let fragment =
+                "#version 300 es\nprecision mediump float; flat in vec4 dye; out vec4 color;
+                 void main() { color = dye; }";
+            let program = program_of(gl, vertex, fragment);
+            gl.use_program(program);
+            let draw = |gl: &mut Current<'_>| {
+                gl.draw_arrays(gl::GL_TRIANGLES, 0, 3);
+                read(gl)[0]
+            };
+            assert_eq!(draw(gl), BLUE);
+            gl.provoking_vertex(gl::GL_FIRST_VERTEX_CONVENTION_ANGLE);
+            assert_eq!(draw(gl), RED);
+            let mut set = [0];
+            gl.get_integers(gl::GL_PROVOKING_VERTEX_ANGLE, &mut set);
+            assert_eq!(set[0] as u32, gl::GL_FIRST_VERTEX_CONVENTION_ANGLE);
+            assert_eq!(gl.get_error(), gl::GL_NO_ERROR);
+            gl.provoking_vertex(0);
+            assert_eq!(gl.get_error(), gl::GL_INVALID_ENUM);
+        });
+    });
+}
+
+/// What a shader keeps of a pixel is there for the next draw, and rests while another
+/// framebuffer is bound for a while.
+#[test]
+fn planes_keep_what_is_drawn_to_them() {
+    let extensions = ["GL_ANGLE_shader_pixel_local_storage"];
+    with_angle(move |display| {
+        in_context(display, WebGl::Two, &extensions, |gl| {
+            let [first, second] = [(); 2].map(|()| {
+                let texture = gl.create_texture();
+                gl.bind_texture(gl::GL_TEXTURE_2D, texture);
+                gl.tex_storage_2d(gl::GL_TEXTURE_2D, 1, gl::GL_RGBA8, SIDE, SIDE);
+                texture
+            });
+            let vertex = "#version 300 es
+                 void main() {
+                     vec2 at = vec2(gl_VertexID & 1, gl_VertexID >> 1) * 4.0 - 1.0;
+                     gl_Position = vec4(at, 0, 1);
+                 }";
+            let fragment = "#version 300 es
+                 #extension GL_ANGLE_shader_pixel_local_storage : require
+                 precision mediump float;
+                 layout(binding = 0, rgba8) uniform lowp pixelLocalANGLE sum;
+                 layout(binding = 1, rgba8, noncoherent) uniform lowp pixelLocalANGLE last;
+                 void main() {
+                     pixelLocalStoreANGLE(last, pixelLocalLoadANGLE(sum));
+                     pixelLocalStoreANGLE(sum, pixelLocalLoadANGLE(sum) + vec4(0.2, 0, 0, 0));
+                 }";
+            let program = program_of(gl, vertex, fragment);
+            gl.use_program(program);
+            gl.viewport(0, 0, SIDE, SIDE);
+            gl.disable(gl::GL_DITHER);
+            let target = gl::GL_FRAMEBUFFER;
+            let [planes, other] = [(); 2].map(|()| gl.create_framebuffer());
+            gl.bind_framebuffer(target, planes);
+            gl.framebuffer_texture_pixel_local_storage(0, first, 0, 0, 0);
+            gl.framebuffer_texture_pixel_local_storage(1, second, 0, 0, 1);
+            let of = |gl: &mut Current<'_>, plane, name| {
+                let mut set = [7; 4];
+                let count = gl.get_plane_integers(plane, name, &mut set);
+                set[..count].to_vec()
+            };
+            assert_eq!(of(gl, 0, gl::GL_PIXEL_LOCAL_USAGE_ANGLE), [0]);
+            assert_eq!(of(gl, 1, gl::GL_PIXEL_LOCAL_USAGE_ANGLE), [1]);
+            let its = of(gl, 1, gl::GL_PIXEL_LOCAL_TEXTURE_NAME_ANGLE);
+            assert_eq!(its, [second.cast_signed()]);
+
+            gl.framebuffer_pixel_local_clear_value_fv(0, &[0.0, 0.0, 0.0, 1.0]);
+            gl.framebuffer_pixel_local_clear_value_iv(0, &[1, -2, 3, -4]);
+            gl.framebuffer_pixel_local_clear_value_uiv(0, &[1, 2, 3, u32::MAX]);
+            let name = gl::GL_PIXEL_LOCAL_CLEAR_VALUE_INT_ANGLE;
+            assert_eq!(of(gl, 0, name), [1, -2, 3, -4]);
+            let mut unsigned = [7; 5];
+            let name = gl::GL_PIXEL_LOCAL_CLEAR_VALUE_UNSIGNED_INT_ANGLE;
+            assert_eq!(gl.get_plane_unsigned_integers(0, name, &mut unsigned), 4);
+            assert_eq!(unsigned, [1, 2, 3, u32::MAX, 7]);
+            let mut floats = [7.0; 5];
+            let name = gl::GL_PIXEL_LOCAL_CLEAR_VALUE_FLOAT_ANGLE;
+            assert_eq!(gl.get_plane_floats(0, name, &mut floats), 4);
+            assert_eq!(floats, [0.0, 0.0, 0.0, 1.0, 7.0]);
+
+            let active = |gl: &mut Current<'_>| {
+                let mut set = [7];
+                gl.get_integers(gl::GL_PIXEL_LOCAL_STORAGE_ACTIVE_PLANES_ANGLE, &mut set);
+                set[0]
+            };
+            let [zero, filled, loaded] = [
+                gl::GL_LOAD_OP_ZERO_ANGLE,
+                gl::GL_LOAD_OP_CLEAR_ANGLE,
+                gl::GL_LOAD_OP_LOAD_ANGLE,
+            ];
+            let stored = gl::GL_STORE_OP_STORE_ANGLE;
+            gl.begin_pixel_local_storage(&[filled, zero]);
+            assert_eq!(active(gl), 2);
+            gl.draw_arrays(gl::GL_TRIANGLES, 0, 3);
+            gl.pixel_local_storage_barrier();
+            gl.framebuffer_pixel_local_storage_interrupt();
+            gl.bind_framebuffer(target, other);
+            assert_eq!(active(gl), 0);
+            gl.bind_framebuffer(target, planes);
+            gl.framebuffer_pixel_local_storage_restore();
+            assert_eq!(active(gl), 2);
+            gl.draw_arrays(gl::GL_TRIANGLES, 0, 3);
+            gl.end_pixel_local_storage(&[stored, stored]);
+            assert_eq!(active(gl), 0);
+            gl.begin_pixel_local_storage(&[loaded]);
+            assert_eq!(active(gl), 1);
+            gl.end_pixel_local_storage_implicit();
+            assert_eq!(active(gl), 0);
+            assert_eq!(gl.get_error(), gl::GL_NO_ERROR);
+
+            gl.bind_framebuffer(target, other);
+            for (texture, wanted) in [(first, [102, 0, 0, 255]), (second, [51, 0, 0, 255])] {
+                let (at, flat) = (gl::GL_COLOR_ATTACHMENT0, gl::GL_TEXTURE_2D);
+                gl.framebuffer_texture_2d(target, at, flat, texture, 0);
+                assert!(read(gl).iter().all(|pixel| *pixel == wanted));
+            }
+        });
+    });
+}
+
 /// Of a texture, of a shader, and how what is drawn is clipped and filled.
 #[test]
 fn what_else_there_is() {

@@ -93,9 +93,9 @@ impl Context {
         if !self.may_use(&sampler.object, gl::INVALID_OPERATION) {
             return Parameter::None;
         }
-        // It has no levels itself.
+        // It has no levels itself, nor stencils.
         let name_of_both = match name {
-            gl::TEXTURE_BASE_LEVEL | gl::TEXTURE_MAX_LEVEL => 0,
+            gl::DEPTH_STENCIL_TEXTURE_MODE | gl::TEXTURE_BASE_LEVEL | gl::TEXTURE_MAX_LEVEL => 0,
             _ => name,
         };
         let Some(kind) = self.tex_parameter_kind(name_of_both) else {

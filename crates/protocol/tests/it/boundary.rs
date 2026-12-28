@@ -346,6 +346,7 @@ fn what_a_webgl_context_is_sent_and_says_round_trips() {
             ..WebGl2Limits::LEAST
         }),
         has_astc_hdr: true,
+        has_coherent_planes: true,
         is_antialiased: true,
     };
     let log = Log::new("ERROR: 0:1: 'x' : syntax error");

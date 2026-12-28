@@ -8499,6 +8499,7 @@ mod tests {
                 extensions: webgl::Extensions::NONE,
                 webgl_2: None,
                 has_astc_hdr: false,
+                has_coherent_planes: false,
                 is_antialiased: false,
             };
             let attributes = webgl::Attributes {

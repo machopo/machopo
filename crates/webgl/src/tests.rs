@@ -1,9 +1,11 @@
 mod awaited;
 mod buffer;
 mod extension;
+mod extension_2;
 mod feedback;
 mod framebuffer;
 mod framebuffer_2;
+mod local_storage;
 mod loss;
 mod program;
 mod texture;
@@ -350,20 +352,24 @@ fn created() -> Created {
             max_vertex_attribs: 16,
             ..Limits::LEAST
         },
-        extensions: Extension::ALL.iter().copied().collect(),
+        extensions: all_of(WebGlVersion::One).into_iter().collect(),
         webgl_2: None,
         has_astc_hdr: false,
+        has_coherent_planes: false,
         is_antialiased: false,
     }
 }
 
+/// Every extension that contexts of `version` can have.
+fn all_of(version: WebGlVersion) -> Vec<Extension> {
+    let all = Extension::ALL.iter().copied();
+    all.filter(|extension| extension.is_of(version)).collect()
+}
+
 /// The same of WebGL 2's.
 fn created_2() -> Created {
-    let extensions = Extension::ALL.iter().copied();
     Created {
-        extensions: extensions
-            .filter(|extension| extension.is_of(WebGlVersion::Two))
-            .collect(),
+        extensions: all_of(WebGlVersion::Two).into_iter().collect(),
         webgl_2: Some(WebGl2Limits {
             max_element_index: 1 << 32,
             max_texture_lod_bias: 15.5,

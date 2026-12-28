@@ -68,6 +68,25 @@ pub(crate) fn astc_profiles<'gc>(
     Ok(["ldr"].into_iter().chain(hdr).map(Into::into).collect())
 }
 
+// `OES_draw_buffers_indexed`, but for the functions that are numbers alone.
+
+/// `colorMaskiOES`.
+pub(crate) fn indexed_color_mask<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    this: This<'gc>,
+    index: u32,
+    red: bool,
+    green: bool,
+    blue: bool,
+    alpha: bool,
+) -> Result<(), ApiError> {
+    if let Some(this) = this.context(cx) {
+        let mask = [red, green, blue, alpha];
+        cx.with_webgl(this, |context| context.indexed_color_mask(index, mask));
+    }
+    Ok(())
+}
+
 // `ANGLE_instanced_arrays`, and WebGL 2.
 
 pub(crate) fn draw_arrays_instanced<'gc>(

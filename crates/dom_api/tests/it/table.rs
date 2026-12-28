@@ -259,20 +259,28 @@ fn interfaces_have_their_parents_and_kinds_parents_first() {
             "ANGLE_instanced_arrays",
             "EXT_blend_minmax",
             "EXT_clip_control",
+            "EXT_color_buffer_float",
             "EXT_color_buffer_half_float",
+            "EXT_conservative_depth",
             "EXT_depth_clamp",
             "EXT_float_blend",
             "EXT_frag_depth",
             "EXT_polygon_offset_clamp",
+            "EXT_render_snorm",
             "EXT_shader_texture_lod",
             "EXT_texture_compression_bptc",
             "EXT_texture_compression_rgtc",
             "EXT_texture_filter_anisotropic",
             "EXT_texture_mirror_clamp_to_edge",
+            "EXT_texture_norm16",
             "EXT_sRGB",
             "KHR_parallel_shader_compile",
+            "NV_shader_noperspective_interpolation",
+            "OES_draw_buffers_indexed",
             "OES_element_index_uint",
             "OES_fbo_render_mipmap",
+            "OES_sample_variables",
+            "OES_shader_multisample_interpolation",
             "OES_standard_derivatives",
             "OES_texture_float",
             "OES_texture_float_linear",
@@ -281,6 +289,7 @@ fn interfaces_have_their_parents_and_kinds_parents_first() {
             "OES_vertex_array_object",
             "WebGLVertexArrayObjectOES",
             "WEBGL_blend_func_extended",
+            "WEBGL_clip_cull_distance",
             "WEBGL_color_buffer_float",
             "WEBGL_compressed_texture_astc",
             "WEBGL_compressed_texture_etc",
@@ -295,6 +304,10 @@ fn interfaces_have_their_parents_and_kinds_parents_first() {
             "WEBGL_lose_context",
             "WEBGL_multi_draw",
             "WEBGL_polygon_mode",
+            "WEBGL_provoking_vertex",
+            "WEBGL_render_shared_exponent",
+            "WEBGL_shader_pixel_local_storage",
+            "WEBGL_stencil_texturing",
             "CanvasGradient",
             "SVGElement",
             "SVGAnimatedString",
@@ -526,20 +539,28 @@ fn interfaces_have_their_parents_and_kinds_parents_first() {
                 | "ANGLE_instanced_arrays"
                 | "EXT_blend_minmax"
                 | "EXT_clip_control"
+                | "EXT_color_buffer_float"
                 | "EXT_color_buffer_half_float"
+                | "EXT_conservative_depth"
                 | "EXT_depth_clamp"
                 | "EXT_float_blend"
                 | "EXT_frag_depth"
                 | "EXT_polygon_offset_clamp"
+                | "EXT_render_snorm"
                 | "EXT_shader_texture_lod"
                 | "EXT_texture_compression_bptc"
                 | "EXT_texture_compression_rgtc"
                 | "EXT_texture_filter_anisotropic"
                 | "EXT_texture_mirror_clamp_to_edge"
+                | "EXT_texture_norm16"
                 | "EXT_sRGB"
                 | "KHR_parallel_shader_compile"
+                | "NV_shader_noperspective_interpolation"
+                | "OES_draw_buffers_indexed"
                 | "OES_element_index_uint"
                 | "OES_fbo_render_mipmap"
+                | "OES_sample_variables"
+                | "OES_shader_multisample_interpolation"
                 | "OES_standard_derivatives"
                 | "OES_texture_float"
                 | "OES_texture_float_linear"
@@ -548,6 +569,7 @@ fn interfaces_have_their_parents_and_kinds_parents_first() {
                 | "OES_vertex_array_object"
                 | "WebGLVertexArrayObjectOES"
                 | "WEBGL_blend_func_extended"
+                | "WEBGL_clip_cull_distance"
                 | "WEBGL_color_buffer_float"
                 | "WEBGL_compressed_texture_astc"
                 | "WEBGL_compressed_texture_etc"
@@ -562,6 +584,10 @@ fn interfaces_have_their_parents_and_kinds_parents_first() {
                 | "WEBGL_lose_context"
                 | "WEBGL_multi_draw"
                 | "WEBGL_polygon_mode"
+                | "WEBGL_provoking_vertex"
+                | "WEBGL_render_shared_exponent"
+                | "WEBGL_shader_pixel_local_storage"
+                | "WEBGL_stencil_texturing"
                 | "CanvasGradient"
                 | "CanvasPattern"
                 | "SVGAnimatedString"
@@ -778,17 +804,21 @@ fn interfaces_are_exposed_in_their_globals() {
             "DedicatedWorkerGlobalScope",
             "EXT_blend_minmax",
             "EXT_clip_control",
+            "EXT_color_buffer_float",
             "EXT_color_buffer_half_float",
+            "EXT_conservative_depth",
             "EXT_depth_clamp",
             "EXT_float_blend",
             "EXT_frag_depth",
             "EXT_polygon_offset_clamp",
+            "EXT_render_snorm",
             "EXT_sRGB",
             "EXT_shader_texture_lod",
             "EXT_texture_compression_bptc",
             "EXT_texture_compression_rgtc",
             "EXT_texture_filter_anisotropic",
             "EXT_texture_mirror_clamp_to_edge",
+            "EXT_texture_norm16",
             "ErrorEvent",
             "Event",
             "EventSource",
@@ -815,11 +845,15 @@ fn interfaces_are_exposed_in_their_globals() {
             "MessageChannel",
             "MessageEvent",
             "MessagePort",
+            "NV_shader_noperspective_interpolation",
             "NavigatorUAData",
             "NetworkInformation",
             "Notification",
+            "OES_draw_buffers_indexed",
             "OES_element_index_uint",
             "OES_fbo_render_mipmap",
+            "OES_sample_variables",
+            "OES_shader_multisample_interpolation",
             "OES_standard_derivatives",
             "OES_texture_float",
             "OES_texture_float_linear",
@@ -856,6 +890,7 @@ fn interfaces_are_exposed_in_their_globals() {
             "URL",
             "URLSearchParams",
             "WEBGL_blend_func_extended",
+            "WEBGL_clip_cull_distance",
             "WEBGL_color_buffer_float",
             "WEBGL_compressed_texture_astc",
             "WEBGL_compressed_texture_etc",
@@ -870,6 +905,10 @@ fn interfaces_are_exposed_in_their_globals() {
             "WEBGL_lose_context",
             "WEBGL_multi_draw",
             "WEBGL_polygon_mode",
+            "WEBGL_provoking_vertex",
+            "WEBGL_render_shared_exponent",
+            "WEBGL_shader_pixel_local_storage",
+            "WEBGL_stencil_texturing",
             "WebGL2RenderingContext",
             "WebGLActiveInfo",
             "WebGLBuffer",

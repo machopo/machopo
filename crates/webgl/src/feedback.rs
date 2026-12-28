@@ -190,6 +190,7 @@ impl Context {
         program: Option<&Program>,
         buffers: &[Option<&Buffer>],
     ) {
+        self.end_local_storage();
         if !matches!(mode, gl::POINTS | gl::LINES | gl::TRIANGLES) {
             return self.fail(gl::INVALID_ENUM);
         }

@@ -7642,12 +7642,20 @@ crate::declare! {
 
     #[no_interface_object]
     #[exposed(Window, Worker)]
+    interface EXT_color_buffer_float [type = dom::WebGlExtension] {}
+
+    #[no_interface_object]
+    #[exposed(Window, Worker)]
     interface EXT_color_buffer_half_float [type = dom::WebGlExtension] {
         const RGBA16F_EXT: u32 = 0x881A;
         const RGB16F_EXT: u32 = 0x881B;
         const FRAMEBUFFER_ATTACHMENT_COMPONENT_TYPE_EXT: u32 = 0x8211;
         const UNSIGNED_NORMALIZED_EXT: u32 = 0x8C17;
     }
+
+    #[no_interface_object]
+    #[exposed(Window, Worker)]
+    interface EXT_conservative_depth [type = dom::WebGlExtension] {}
 
     #[no_interface_object]
     #[exposed(Window, Worker)]
@@ -7671,6 +7679,10 @@ crate::declare! {
         method polygonOffsetClampEXT(factor: UnrestrictedFloat, units: UnrestrictedFloat, clamp: UnrestrictedFloat) =
             webgl::polygon_offset_clamp;
     }
+
+    #[no_interface_object]
+    #[exposed(Window, Worker)]
+    interface EXT_render_snorm [type = dom::WebGlExtension] {}
 
     #[no_interface_object]
     #[exposed(Window, Worker)]
@@ -7709,6 +7721,19 @@ crate::declare! {
 
     #[no_interface_object]
     #[exposed(Window, Worker)]
+    interface EXT_texture_norm16 [type = dom::WebGlExtension] {
+        const R16_EXT: u32 = 0x822A;
+        const RG16_EXT: u32 = 0x822C;
+        const RGB16_EXT: u32 = 0x8054;
+        const RGBA16_EXT: u32 = 0x805B;
+        const R16_SNORM_EXT: u32 = 0x8F98;
+        const RG16_SNORM_EXT: u32 = 0x8F99;
+        const RGB16_SNORM_EXT: u32 = 0x8F9A;
+        const RGBA16_SNORM_EXT: u32 = 0x8F9B;
+    }
+
+    #[no_interface_object]
+    #[exposed(Window, Worker)]
     interface EXT_sRGB [type = dom::WebGlExtension] {
         const SRGB_EXT: u32 = 0x8C40;
         const SRGB_ALPHA_EXT: u32 = 0x8C42;
@@ -7724,11 +7749,42 @@ crate::declare! {
 
     #[no_interface_object]
     #[exposed(Window, Worker)]
+    interface NV_shader_noperspective_interpolation [type = dom::WebGlExtension] {}
+
+    #[no_interface_object]
+    #[exposed(Window, Worker)]
+    interface OES_draw_buffers_indexed [type = dom::WebGlExtension] {
+        method enableiOES(target: u32, index: u32) = webgl::enable_indexed;
+        method disableiOES(target: u32, index: u32) = webgl::disable_indexed;
+        method blendEquationiOES(buf: u32, mode: u32) = webgl::blend_equation_indexed;
+        method blendEquationSeparateiOES(buf: u32, modeRGB: u32, modeAlpha: u32) =
+            webgl::blend_equation_separate_indexed;
+        method blendFunciOES(buf: u32, src: u32, dst: u32) = webgl::blend_func_indexed;
+        method blendFuncSeparateiOES(buf: u32, srcRGB: u32, dstRGB: u32, srcAlpha: u32, dstAlpha: u32) =
+            webgl::blend_func_separate_indexed;
+        method colorMaskiOES(buf: u32, r: bool, g: bool, b: bool, a: bool) =
+            webgl::extension::indexed_color_mask;
+    }
+
+    #[no_interface_object]
+    #[exposed(Window, Worker)]
     interface OES_element_index_uint [type = dom::WebGlExtension] {}
 
     #[no_interface_object]
     #[exposed(Window, Worker)]
     interface OES_fbo_render_mipmap [type = dom::WebGlExtension] {}
+
+    #[no_interface_object]
+    #[exposed(Window, Worker)]
+    interface OES_sample_variables [type = dom::WebGlExtension] {}
+
+    #[no_interface_object]
+    #[exposed(Window, Worker)]
+    interface OES_shader_multisample_interpolation [type = dom::WebGlExtension] {
+        const MIN_FRAGMENT_INTERPOLATION_OFFSET_OES: u32 = 0x8E5B;
+        const MAX_FRAGMENT_INTERPOLATION_OFFSET_OES: u32 = 0x8E5C;
+        const FRAGMENT_INTERPOLATION_OFFSET_BITS_OES: u32 = 0x8E5D;
+    }
 
     #[no_interface_object]
     #[exposed(Window, Worker)]
@@ -7781,6 +7837,22 @@ crate::declare! {
         const ONE_MINUS_SRC1_COLOR_WEBGL: u32 = 0x88FA;
         const ONE_MINUS_SRC1_ALPHA_WEBGL: u32 = 0x88FB;
         const MAX_DUAL_SOURCE_DRAW_BUFFERS_WEBGL: u32 = 0x88FC;
+    }
+
+    #[no_interface_object]
+    #[exposed(Window, Worker)]
+    interface WEBGL_clip_cull_distance [type = dom::WebGlExtension] {
+        const MAX_CLIP_DISTANCES_WEBGL: u32 = 0x0D32;
+        const MAX_CULL_DISTANCES_WEBGL: u32 = 0x82F9;
+        const MAX_COMBINED_CLIP_AND_CULL_DISTANCES_WEBGL: u32 = 0x82FA;
+        const CLIP_DISTANCE0_WEBGL: u32 = 0x3000;
+        const CLIP_DISTANCE1_WEBGL: u32 = 0x3001;
+        const CLIP_DISTANCE2_WEBGL: u32 = 0x3002;
+        const CLIP_DISTANCE3_WEBGL: u32 = 0x3003;
+        const CLIP_DISTANCE4_WEBGL: u32 = 0x3004;
+        const CLIP_DISTANCE5_WEBGL: u32 = 0x3005;
+        const CLIP_DISTANCE6_WEBGL: u32 = 0x3006;
+        const CLIP_DISTANCE7_WEBGL: u32 = 0x3007;
     }
 
     #[no_interface_object]
@@ -7994,6 +8066,80 @@ crate::declare! {
         const FILL_WEBGL: u32 = 0x1B02;
 
         method polygonModeWEBGL(face: u32, mode: u32) = webgl::polygon_mode;
+    }
+
+    #[no_interface_object]
+    #[exposed(Window, Worker)]
+    interface WEBGL_provoking_vertex [type = dom::WebGlExtension] {
+        const FIRST_VERTEX_CONVENTION_WEBGL: u32 = 0x8E4D;
+        const LAST_VERTEX_CONVENTION_WEBGL: u32 = 0x8E4E;
+        const PROVOKING_VERTEX_WEBGL: u32 = 0x8E4F;
+
+        method provokingVertexWEBGL(provokeMode: u32) = webgl::provoking_vertex;
+    }
+
+    #[no_interface_object]
+    #[exposed(Window, Worker)]
+    interface WEBGL_render_shared_exponent [type = dom::WebGlExtension] {}
+
+    #[no_interface_object]
+    #[exposed(Window, Worker)]
+    interface WEBGL_shader_pixel_local_storage [type = dom::WebGlExtension] {
+        const MAX_PIXEL_LOCAL_STORAGE_PLANES_WEBGL: u32 = 0x96E0;
+        const MAX_COMBINED_DRAW_BUFFERS_AND_PIXEL_LOCAL_STORAGE_PLANES_WEBGL: u32 = 0x96E1;
+        const PIXEL_LOCAL_STORAGE_ACTIVE_PLANES_WEBGL: u32 = 0x96E2;
+        const LOAD_OP_ZERO_WEBGL: u32 = 0x96E3;
+        const LOAD_OP_CLEAR_WEBGL: u32 = 0x96E4;
+        const LOAD_OP_LOAD_WEBGL: u32 = 0x96E5;
+        const STORE_OP_STORE_WEBGL: u32 = 0x96E6;
+        const PIXEL_LOCAL_INTERNAL_FORMAT_WEBGL: u32 = 0x96E7;
+        const PIXEL_LOCAL_TEXTURE_NAME_WEBGL: u32 = 0x96E8;
+        const PIXEL_LOCAL_TEXTURE_LEVEL_WEBGL: u32 = 0x96E9;
+        const PIXEL_LOCAL_TEXTURE_LAYER_WEBGL: u32 = 0x96EA;
+        const PIXEL_LOCAL_USAGE_WEBGL: u32 = 0x96EB;
+        const PIXEL_LOCAL_CLEAR_VALUE_FLOAT_WEBGL: u32 = 0x96EC;
+        const PIXEL_LOCAL_CLEAR_VALUE_INT_WEBGL: u32 = 0x96ED;
+        const PIXEL_LOCAL_CLEAR_VALUE_UNSIGNED_INT_WEBGL: u32 = 0x96EE;
+        const PIXEL_LOCAL_USAGE_ALWAYS_NONCOHERENT_BIT_WEBGL: u32 = 0x1;
+
+        method isCoherent() -> bool = webgl::local_storage::is_coherent;
+        method framebufferTexturePixelLocalStorageWEBGL(
+            plane: i32,
+            texture: Option<WebGLTexture>,
+            level: i32,
+            layer: i32,
+            usage: u32,
+        ) = webgl::local_storage::set_plane_texture;
+        #[front]
+        method framebufferPixelLocalClearValuefvWEBGL(
+            plane: i32,
+            value: Float32ListPart,
+            srcOffset?: u32,
+        ) = webgl::local_storage::set_plane_clear_value_fv;
+        #[front]
+        method framebufferPixelLocalClearValueivWEBGL(
+            plane: i32,
+            value: Int32ListPart,
+            srcOffset?: u32,
+        ) = webgl::local_storage::set_plane_clear_value_iv;
+        #[front]
+        method framebufferPixelLocalClearValueuivWEBGL(
+            plane: i32,
+            value: Uint32ListPart,
+            srcOffset?: u32,
+        ) = webgl::local_storage::set_plane_clear_value_uiv;
+        method beginPixelLocalStorageWEBGL(loadops: Uint32List) = webgl::local_storage::begin;
+        method endPixelLocalStorageWEBGL(storeops: Uint32List) = webgl::local_storage::end;
+        method pixelLocalStorageBarrierWEBGL() = webgl::local_storage::barrier;
+        method getFramebufferPixelLocalStorageParameterWEBGL(plane: i32, pname: u32) -> WebGlParameter =
+            webgl::local_storage::plane_parameter;
+    }
+
+    #[no_interface_object]
+    #[exposed(Window, Worker)]
+    interface WEBGL_stencil_texturing [type = dom::WebGlExtension] {
+        const DEPTH_STENCIL_TEXTURE_MODE_WEBGL: u32 = 0x90EA;
+        const STENCIL_INDEX_WEBGL: u32 = 0x1901;
     }
 
     // `colorStop`'s offset a (finite) `double`.

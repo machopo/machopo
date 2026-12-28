@@ -27,6 +27,7 @@ mod feedback;
 mod formats;
 mod framebuffer;
 pub mod gl;
+mod local_storage;
 mod loss;
 pub mod object;
 mod parameter;
@@ -60,6 +61,8 @@ pub use crate::extension::List;
 use crate::feedback::Writing;
 pub use crate::formats::ArrayKind;
 pub use crate::framebuffer::{Area, Attached, ReadBack, values_to_clear};
+use crate::local_storage::LocalStorage;
+pub use crate::local_storage::PLANE_VALUES;
 pub use crate::loss::Loss;
 use crate::loss::Lost;
 use crate::object::LetGo;
@@ -193,6 +196,7 @@ pub struct Context {
     extensions: Has,
     /// How many colors a framebuffer can have, once a page asked for more than one.
     color_attachments: Option<u32>,
+    local_storage: LocalStorage,
 }
 
 impl Context {
@@ -210,6 +214,7 @@ impl Context {
             webgl_2,
             extensions,
             has_astc_hdr,
+            has_coherent_planes,
             is_antialiased,
         } = created;
         Self {
@@ -240,8 +245,10 @@ impl Context {
                 supported: extensions,
                 on: Extensions::NONE,
                 astc_hdr: has_astc_hdr,
+                coherent_planes: has_coherent_planes,
             },
             color_attachments: None,
+            local_storage: LocalStorage::default(),
         }
     }
 
@@ -349,6 +356,9 @@ impl Context {
 
     /// One of the functions that are numbers alone, of which the GPU process looks at most.
     pub fn plain(&mut self, mut plain: Plain) {
+        if matches!(plain, Plain::GenerateMipmap { .. }) {
+            self.end_local_storage();
+        }
         let is_right = match plain {
             Plain::Enable { capability } | Plain::Disable { capability } => {
                 self.has_capability(capability)
@@ -433,6 +443,7 @@ impl Context {
             | gl::SCISSOR_TEST
             | gl::STENCIL_TEST => true,
             gl::RASTERIZER_DISCARD if self.is_2() => true,
+            gl::CLIP_DISTANCE0..=gl::CLIP_DISTANCE7 => self.needs(Extension::WebglClipCullDistance),
             gl::DEPTH_CLAMP => self.needs(Extension::ExtDepthClamp),
             gl::POLYGON_OFFSET_LINE => self.needs(Extension::WebglPolygonMode),
             _ => {

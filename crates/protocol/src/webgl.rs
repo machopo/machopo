@@ -299,6 +299,9 @@ pub enum Numbers {
         attachment: u32,
         name: u32,
     },
+    /// `getFramebufferPixelLocalStorageParameterWEBGL`'s. A texture is the number that the
+    /// page's renderer has for it, or none if there is none.
+    OfPlane { plane: i32, name: u32 },
     /// `checkFramebufferStatus`'.
     StatusOfFramebuffer { target: u32 },
     /// `getInternalformatParameter`'s, of a renderbuffer.
@@ -389,6 +392,9 @@ pub struct Created {
     /// A texture of [`Extension::WebglCompressedTextureAstc`] may have more than 8 bits a
     /// color.
     pub has_astc_hdr: bool,
+    /// By [`Extension::WebglShaderPixelLocalStorage`], what overlaps in one draw is in order
+    /// without a barrier.
+    pub has_coherent_planes: bool,
     /// What it draws on has several samples a pixel, as it was asked for: not every GPU
     /// has them.
     pub is_antialiased: bool,

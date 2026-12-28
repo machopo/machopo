@@ -356,7 +356,7 @@ fn the_extensions_of_webgl_2() {
         "[gl.getExtension('OES_vertex_array_object'), gl.getExtension('ANGLE_instanced_arrays'),
           gl.getExtension('WEBGL_draw_buffers'), String(gl.getExtension('WEBGL_multi_draw')),
           gl.getSupportedExtensions().length].join()",
-        ",,,[object WEBGL_multi_draw],23",
+        ",,,[object WEBGL_multi_draw],36",
         &["EnableExtension(WebglMultiDraw)"],
     );
 }

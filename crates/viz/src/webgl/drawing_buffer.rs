@@ -33,8 +33,13 @@ pub(super) struct DrawingBuffer {
     /// A renderbuffer with the depths and the stencils, or the one of them that the page
     /// wants.
     depth_stencil: Option<u32>,
-    /// Which of the colors the page has written.
+    /// Which of the colors the page has written, of the first that a shader's go to: the
+    /// canvas has no others.
     color_mask: [bool; 4],
+    /// Each that a shader's colors go to has a mask of its own, and not all of them one.
+    has_masks: bool,
+    /// The page's framebuffer may have pixel local storage that began.
+    has_local_storage: bool,
     /// Whether a shader's color goes to the canvas at all, and whether there are any to read:
     /// where it is `GL_BACK` that the page has it draw to and read, and not `GL_NONE`.
     is_drawn: bool,
@@ -159,6 +164,8 @@ impl DrawingBuffer {
             samples,
             depth_stencil,
             color_mask: [true; 4],
+            has_masks: false,
+            has_local_storage: false,
             is_drawn: true,
             is_read: true,
         };
@@ -198,10 +205,34 @@ impl DrawingBuffer {
     /// The page's `framebuffer` is no more: where it was bound, the canvas is now, where
     /// OpenGL has what isn't there.
     pub(super) fn framebuffer_deleted(&mut self, gl: &mut Current<'_>, framebuffer: u32) {
-        self.draws_to.take_if(|bound| *bound == framebuffer);
-        self.reads_from.take_if(|bound| *bound == framebuffer);
-        self.bind_pages(gl);
-        self.mask_colors(gl);
+        let bound = [&mut self.draws_to, &mut self.reads_from];
+        let was_bound = bound.map(|bound| bound.take_if(|bound| *bound == framebuffer).is_some());
+        // Binding any ends the pixel local storage of the one that is drawn to.
+        if was_bound.contains(&true) {
+            self.bind_pages(gl);
+            self.mask_colors(gl);
+        }
+    }
+
+    /// The page may have pixel local storage from now on, by
+    /// `GL_ANGLE_shader_pixel_local_storage`.
+    pub(super) fn use_local_storage(&mut self) {
+        self.has_local_storage = true;
+    }
+
+    /// The page's pixel local storage, if it began, rests until [`resume`](Self::resume):
+    /// what is done to the canvas between, whose framebuffer is bound for that, would end it
+    /// (Blink's `ScopedPixelLocalStorageInterrupt`). The page's framebuffers are bound at both.
+    fn interrupt(&self, gl: &mut Current<'_>) {
+        if self.has_local_storage {
+            gl.framebuffer_pixel_local_storage_interrupt();
+        }
+    }
+
+    fn resume(&self, gl: &mut Current<'_>) {
+        if self.has_local_storage {
+            gl.framebuffer_pixel_local_storage_restore();
+        }
     }
 
     /// Whether what is bound to `target` is the canvas, and none of the page's own.
@@ -242,6 +273,7 @@ impl DrawingBuffer {
         gl: &mut Current<'_>,
         read: impl FnOnce(&mut Current<'_>) -> T,
     ) -> T {
+        self.interrupt(gl);
         let target = gl::GL_PIXEL_PACK_BUFFER;
         let buffer = match gl.webgl() {
             WebGl::One => 0,
@@ -262,6 +294,7 @@ impl DrawingBuffer {
         if buffer != 0 {
             gl.bind_buffer(target, buffer);
         }
+        self.resume(gl);
         result
     }
 
@@ -293,6 +326,7 @@ impl DrawingBuffer {
     /// The canvas is of `size` now, with nothing on it. The viewport stays as the page has
     /// it.
     pub(super) fn resize(&mut self, gl: &mut Current<'_>, size: Size) -> Result<(), Over> {
+        self.interrupt(gl);
         gl.bind_framebuffer(gl::GL_FRAMEBUFFER, self.framebuffer);
         self.size = self.limits.drawing_buffer(size);
         let next = self.pictures.next(gl, self.size).map_err(lost)?;
@@ -303,6 +337,7 @@ impl DrawingBuffer {
         self.draw_to_picture(gl)?;
         self.clear(gl);
         self.bind_pages(gl);
+        self.resume(gl);
         Ok(())
     }
 
@@ -310,6 +345,7 @@ impl DrawingBuffer {
     /// None if Viz has lost the device that it is on.
     pub(super) fn show(&mut self, gl: &mut Current<'_>) -> Result<Option<SharedImageHandle>, Over> {
         let next = self.pictures.next(gl, self.size).map_err(lost)?;
+        self.interrupt(gl);
         gl.bind_framebuffer(gl::GL_FRAMEBUFFER, self.framebuffer);
         if let Some(samples) = self.samples {
             self.resolve(gl, samples);
@@ -324,13 +360,39 @@ impl DrawingBuffer {
             self.clear(gl);
         }
         self.bind_pages(gl);
+        self.resume(gl);
         Ok(shown)
     }
 
     /// The page has `mask` of the colors written from now on.
     pub(super) fn set_color_mask(&mut self, gl: &mut Current<'_>, mask: [bool; 4]) {
+        if self.has_masks {
+            let [red, green, blue, alpha] = mask;
+            gl.color_mask(red, green, blue, alpha);
+        }
         self.color_mask = mask;
         self.mask_colors(gl);
+    }
+
+    /// The same of the `index`th alone that a shader's colors go to.
+    pub(super) fn set_indexed_color_mask(
+        &mut self,
+        gl: &mut Current<'_>,
+        index: u32,
+        mask: [bool; 4],
+    ) {
+        if index == 0 {
+            self.color_mask = mask;
+            self.mask_colors(gl);
+        } else {
+            let [red, green, blue, alpha] = mask;
+            gl.color_mask_indexed(index, red, green, blue, alpha);
+        }
+    }
+
+    /// The page may have a mask of each from now on, by `GL_OES_draw_buffers_indexed`.
+    pub(super) fn use_masks(&mut self) {
+        self.has_masks = true;
     }
 
     /// Which of what the page draws to has a shader's colors from now on. The canvas is one,
@@ -400,7 +462,7 @@ impl DrawingBuffer {
         // alpha. The scissors do of both.
         let is_discarded = gl.is_enabled(gl::GL_RASTERIZER_DISCARD);
         gl.disable(gl::GL_RASTERIZER_DISCARD);
-        gl.color_mask(false, false, false, true);
+        self.mask_first(gl, [false, false, false, true]);
         gl.clear_buffer_fv(gl::GL_COLOR, 0, &[0.0, 0.0, 0.0, 1.0]);
         turn(gl, gl::GL_RASTERIZER_DISCARD, is_discarded);
         self.mask_colors(gl);
@@ -589,7 +651,7 @@ impl DrawingBuffer {
             is_discarded: false,
         };
         nothing.set(gl);
-        gl.color_mask(true, true, true, true);
+        self.mask_first(gl, [true; 4]);
         if !self.is_drawn {
             gl.draw_buffers(&[of_canvas(true)]);
         }
@@ -605,7 +667,17 @@ impl DrawingBuffer {
         let [red, green, blue, alpha] = self.color_mask;
         // One of the page's own may have an alpha.
         let has_alpha = self.attributes.alpha || self.draws_to.is_some();
-        gl.color_mask(red, green, blue, alpha && has_alpha);
+        self.mask_first(gl, [red, green, blue, alpha && has_alpha]);
+    }
+
+    /// Has `mask` of the colors written of the first that a shader's go to. The page's masks
+    /// of the others stay, if it can have some.
+    fn mask_first(&self, gl: &mut Current<'_>, [red, green, blue, alpha]: [bool; 4]) {
+        if self.has_masks {
+            gl.color_mask_indexed(0, red, green, blue, alpha);
+        } else {
+            gl.color_mask(red, green, blue, alpha);
+        }
     }
 }
 
@@ -638,8 +710,8 @@ pub(super) mod tests {
     use gfx::Color;
     use gl_angle::Display;
     use protocol::webgl::{
-        Answer, BufferId, Command, Created, Data, Numbers, Plain, ProgramId, Question, ShaderId,
-        WebGlVersion, push,
+        Answer, BufferId, Command, Created, Data, Extension, FramebufferId, Numbers, PixelsOf,
+        Plain, ProgramId, Question, ShaderId, TextureId, WebGlVersion, push,
     };
 
     use super::super::context::Context;
@@ -726,6 +798,23 @@ pub(super) mod tests {
             });
             shown.collect()
         })
+    }
+
+    /// The first pixel of what is read.
+    pub(in crate::webgl) fn pixels(display: &mut Display, context: &mut Context) -> [u8; 4] {
+        let which = PixelsOf {
+            x: 0,
+            y: 0,
+            width: 1,
+            height: 1,
+            format: gl::GL_RGBA,
+            kind: gl::GL_UNSIGNED_BYTE,
+            bytes: 4,
+        };
+        match context.answer(display, Question::Pixels(which)) {
+            Ok(Answer::Pixels(pixels)) => pixels.bytes.to_vec().try_into().unwrap(),
+            other => panic!("{other:?}"),
+        }
     }
 
     /// The color that all of `image` has over `background`.
@@ -1156,6 +1245,155 @@ pub(super) mod tests {
                 assert_eq!(color(&mut viz, &image, Color::WHITE), nothing);
                 let alpha = integers(display, context, gl::GL_ALPHA_BITS);
                 assert_eq!(alpha, [if buffer.alpha { 8 } else { 0 }]);
+                assert_eq!(error(display, context), gl::GL_NO_ERROR);
+            }
+        });
+    }
+
+    /// By `GL_OES_draw_buffers_indexed`: the canvas has the first's, whichever framebuffer it
+    /// was set for, and the others' stay as they are.
+    #[test]
+    fn each_that_colors_go_to_has_a_mask_of_its_own() {
+        const FIRST: u32 = gl::GL_COLOR_ATTACHMENT0;
+        let _gpu = drawing_tests::gpu();
+        with_angle(|display| {
+            let mut viz = Viz::new();
+            for (alpha, antialias) in [(true, false), (false, false), (false, true)] {
+                let buffer = DrawingBufferAttributes {
+                    alpha,
+                    antialias,
+                    ..Default::default()
+                };
+                let version = WebGlVersion::Two;
+                let (mut context, created) = new(display, &viz.images, version, SIZE, buffer);
+                let context = &mut context;
+                let extension = Extension::OesDrawBuffersIndexed;
+                if !created.extensions.has(extension) {
+                    println!("not here");
+                    return;
+                }
+                let framebuffer = FramebufferId(4);
+                let bind = |framebuffer| Command::BindFramebuffer {
+                    target: gl::GL_FRAMEBUFFER,
+                    framebuffer,
+                };
+                let texture = |number: u32| {
+                    let texture = TextureId(number);
+                    [
+                        Command::CreateTexture { texture },
+                        Command::BindTexture {
+                            target: gl::GL_TEXTURE_2D,
+                            texture: Some(texture),
+                        },
+                        Command::Plain(Plain::TexStorage2D {
+                            target: gl::GL_TEXTURE_2D,
+                            levels: 1,
+                            internal_format: gl::GL_RGBA8,
+                            width: 2,
+                            height: 2,
+                        }),
+                        Command::FramebufferTexture2D {
+                            target: gl::GL_FRAMEBUFFER,
+                            attachment: FIRST + number,
+                            texture_target: gl::GL_TEXTURE_2D,
+                            texture: Some(texture),
+                            level: 0,
+                        },
+                    ]
+                };
+                let begin = [
+                    Command::EnableExtension(extension),
+                    Command::ColorMask([true, true, false, true]),
+                    Command::CreateFramebuffer { framebuffer },
+                    bind(Some(framebuffer)),
+                ];
+                run(display, context, &begin);
+                run(display, context, &texture(0));
+                run(display, context, &texture(1));
+                let of = |index: u32, mask| Command::IndexedColorMask { index, mask };
+                let masks = |display: &mut Display, context: &mut Context| {
+                    let name = gl::GL_COLOR_WRITEMASK;
+                    let all = integers(display, context, name);
+                    let each = [0, 1, 2].map(|index| {
+                        let which = Numbers::OfIndexed { name, index };
+                        match context.answer(display, Question::Integers(which)) {
+                            Ok(Answer::Integers(integers)) => integers.to_vec(),
+                            other => panic!("{other:?}"),
+                        }
+                    });
+                    assert_eq!(all, each[0]);
+                    each
+                };
+                let third = [1, 1, 0, 1];
+                assert_eq!(masks(display, context), [third; 3]);
+                let sets = [
+                    of(0, [true, false, false, false]),
+                    of(1, [false, true, false, true]),
+                ];
+                run(display, context, &sets);
+                let wanted = [[1, 0, 0, 0], [0, 1, 0, 1], third];
+                assert_eq!(masks(display, context), wanted);
+
+                // As they are written, and as they stay.
+                let to = [FIRST, FIRST + 1].map(u32::to_ne_bytes).concat();
+                let draw = [
+                    Command::DrawBuffers { buffers: Data(&to) },
+                    clear_color([1.0; 4]),
+                    CLEAR,
+                ];
+                run(display, context, &draw);
+                let pixel = |display: &mut Display, context: &mut Context, buffer| {
+                    run(display, context, &[Command::ReadBuffer { buffer }]);
+                    pixels(display, context)
+                };
+                assert_eq!(pixel(display, context, FIRST), [255, 0, 0, 0]);
+                assert_eq!(pixel(display, context, FIRST + 1), [0, 255, 0, 255]);
+
+                // The canvas has one that is 1 always, if a page wanted none.
+                run(display, context, &[bind(None), CLEAR]);
+                let its = if alpha { 0 } else { 255 };
+                assert_eq!(pixels(display, context), [255, 0, 0, its]);
+                run(display, context, &[of(0, [true, false, false, true])]);
+                run(display, context, &[clear_color([0.0; 4]), CLEAR]);
+                assert_eq!(pixels(display, context), [0, 0, 0, its]);
+                let wanted = [[1, 0, 0, 1], [0, 1, 0, 1], third];
+                for size in [SIZE, Size::new(9, 9)] {
+                    let shown = context.show(display).unwrap().unwrap();
+                    let seen = color(&mut viz, &shown, Color::WHITE);
+                    assert_eq!(seen, if alpha { [255; 4] } else { [0, 0, 0, 255] });
+                    run(display, context, &[resize(size)]);
+                    assert_eq!(masks(display, context), wanted, "{size:?}");
+                }
+                if !antialias {
+                    // What is copied has the alpha that the canvas has, and they stay too.
+                    let from_first = [
+                        Command::BindFramebuffer {
+                            target: gl::GL_READ_FRAMEBUFFER,
+                            framebuffer: Some(framebuffer),
+                        },
+                        Command::ReadBuffer { buffer: FIRST },
+                        Command::BlitFramebuffer {
+                            from: [0, 0, 2, 2],
+                            to: [0, 0, 2, 2],
+                            mask: gl::GL_COLOR_BUFFER_BIT,
+                            filter: gl::GL_NEAREST,
+                        },
+                        bind(None),
+                    ];
+                    run(display, context, &from_first);
+                    assert_eq!(pixels(display, context), [255, 0, 0, its]);
+                    assert_eq!(masks(display, context), wanted);
+                }
+                // All alike again.
+                run(
+                    display,
+                    context,
+                    &[Command::ColorMask([true, true, false, true])],
+                );
+                assert_eq!(masks(display, context), [third; 3]);
+                run(display, context, &[bind(Some(framebuffer)), CLEAR]);
+                assert_eq!(pixel(display, context, FIRST), [0; 4]);
+                assert_eq!(pixel(display, context, FIRST + 1), [0; 4]);
                 assert_eq!(error(display, context), gl::GL_NO_ERROR);
             }
         });

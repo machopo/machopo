@@ -94,7 +94,7 @@ impl de::Error for Nothing {
 
 /// What can be turned on and off, the scissors more often than the others, and one that a
 /// page isn't to have.
-const CAPABILITIES: [u32; 14] = [
+const CAPABILITIES: [u32; 15] = [
     gl::GL_SCISSOR_TEST,
     gl::GL_SCISSOR_TEST,
     0x0B44, // culls what faces away
@@ -108,6 +108,7 @@ const CAPABILITIES: [u32; 14] = [
     0x864F, // clamps the depths
     gl::GL_RASTERIZER_DISCARD,
     0x2A02, // offsets the depths of lines
+    0x3000, // cuts off at a distance
     0x92E0, // tells of errors as they are made: WebGL hasn't it
 ];
 
@@ -121,7 +122,7 @@ const HOW: [u32; 21] = [
 const CLIPPED: [u32; 7] = [0x8CA1, 0x8CA2, 0x935E, 0x935F, 0x0408, 0x1B01, 0x1B02];
 
 /// What there is to ask for, of whole numbers and of others, and some that there isn't.
-const NAMES: [u32; 23] = [
+const NAMES: [u32; 25] = [
     gl::GL_TRANSFORM_FEEDBACK_ACTIVE,
     gl::GL_TRANSFORM_FEEDBACK_PAUSED,
     0x0B21,
@@ -144,6 +145,8 @@ const NAMES: [u32; 23] = [
     0x85B5,
     0x8E1B,
     0x935C,
+    0x8E4F,
+    0x82FA,
     5,
 ];
 
@@ -206,8 +209,9 @@ const FORMATS: [u32; 13] = [
     0x8D99,
 ];
 
-/// `RGBA8`, `R8`, `RGBA32F`, `RGBA8UI`, `RGB9_E5` and `DEPTH24_STENCIL8`.
-const SIZED: [u32; 7] = [
+/// `RGBA8`, `R8`, `RGBA32F`, `RGBA8UI`, `RGB9_E5`, `DEPTH24_STENCIL8`, `RGBA16` and
+/// `RGBA8_SNORM`.
+const SIZED: [u32; 9] = [
     gl::GL_RGBA8,
     gl::GL_RGBA8,
     0x8229,
@@ -215,13 +219,16 @@ const SIZED: [u32; 7] = [
     0x8D7C,
     0x8C3D,
     0x88F0,
+    0x805B,
+    0x8F97,
 ];
 
 /// Of blocks, 8 and 16 bytes each.
 const BLOCKS: [u32; 6] = [0x83F0, 0x83F1, 0x83F3, 0x8C4C, 0x8DBB, 0x8E8C];
 
-/// What a pixel's colors are each, `5_6_5`, `4_4_4_4` and `5_5_5_1`, floats, and depths.
-const PIXELS: [u32; 11] = [
+/// What a pixel's colors are each, `5_6_5`, `4_4_4_4` and `5_5_5_1`, floats, depths, and with
+/// a sign.
+const PIXELS: [u32; 13] = [
     gl::GL_UNSIGNED_BYTE,
     gl::GL_UNSIGNED_BYTE,
     gl::GL_UNSIGNED_BYTE,
@@ -233,6 +240,8 @@ const PIXELS: [u32; 11] = [
     gl::GL_UNSIGNED_SHORT,
     0x1405,
     0x84FA,
+    0x1400,
+    0x1402,
 ];
 
 /// The color's, twice as often as the others.
@@ -254,8 +263,9 @@ const FRAMEBUFFERS: [u32; 5] = [
     5,
 ];
 
-/// What a renderbuffer is of: `RGBA4`, `RGB565`, `DEPTH_STENCIL` and `RGBA8UI` among them.
-const STORED: [u32; 9] = [
+/// What a renderbuffer is of: `RGBA4`, `RGB565`, `DEPTH_STENCIL`, `RGBA8UI`, `RGBA16`,
+/// `RGBA8_SNORM`, `RGB9_E5` and `R11F_G11F_B10F` among them.
+const STORED: [u32; 13] = [
     gl::GL_DEPTH_COMPONENT16,
     gl::GL_STENCIL_INDEX8,
     gl::GL_DEPTH24_STENCIL8,
@@ -265,22 +275,29 @@ const STORED: [u32; 9] = [
     0x8D62,
     0x84F9,
     0x8D7C,
+    0x805B,
+    0x8F97,
+    0x8C3D,
+    0x8C3A,
 ];
 
 /// How a texture is read: its names and what they may be.
-const HOW_READ: [u32; 9] = [
+const HOW_READ: [u32; 10] = [
     0x2800,
     0x2801,
     gl::GL_TEXTURE_WRAP_S,
     gl::GL_TEXTURE_WRAP_T,
     gl::GL_TEXTURE_MAX_ANISOTROPY_EXT,
-    // Across layers, from which level on, till which, and as compared.
+    // Across layers, from which level on, till which, as compared, and which of two.
     0x8072,
     0x813C,
     gl::GL_TEXTURE_MAX_LOD,
     0x884C,
+    0x90EA,
 ];
-const READ_SO: [i32; 8] = [0x2600, 0x2601, 0x2700, 0x2703, 0x2901, 0x812F, 1, 0x884E];
+const READ_SO: [i32; 9] = [
+    0x2600, 0x2601, 0x2700, 0x2703, 0x2901, 0x812F, 1, 0x884E, 0x1901,
+];
 
 const U32S: [u32; 30] = [
     gl::GL_ARRAY_BUFFER,
@@ -398,6 +415,29 @@ const DRAWN_TO: [&[u32]; 6] = [
     &[7; 40],
 ];
 
+/// What planes begin with, and what is kept of them: all or nothing.
+const LOADS: [&[u32]; 6] = [
+    &[gl::GL_LOAD_OP_LOAD_ANGLE],
+    &[gl::GL_LOAD_OP_ZERO_ANGLE],
+    &[gl::GL_LOAD_OP_CLEAR_ANGLE, gl::GL_LOAD_OP_LOAD_ANGLE],
+    &[
+        gl::GL_LOAD_OP_LOAD_ANGLE,
+        gl::GL_LOAD_OP_ZERO_ANGLE,
+        gl::GL_LOAD_OP_CLEAR_ANGLE,
+    ],
+    &[],
+    &[7; 40],
+];
+const STORES: [&[u32]; 5] = [
+    &[0x96E6],
+    &[0x1100],
+    &[0x96E6, 0x1100],
+    &[0x96E6; 3],
+    &[7; 40],
+];
+/// `PIXEL_LOCAL_TEXTURE_NAME`, the format, the usage and what a plane is filled with.
+const OF_PLANES: [u32; 7] = [0x96E8, 0x96E8, 0x96E7, 0x96EB, 0x96EC, 0x96EE, 5];
+
 /// What of a framebuffer, or of the canvas, needn't be kept.
 const NEEDED_NO_MORE: [&[u32]; 7] = [
     &[gl::GL_COLOR_ATTACHMENT0],
@@ -428,7 +468,13 @@ const DATA: [u8; 100] = {
 const VERTEX: &str = "attribute vec2 at; uniform mat2 turn; uniform vec2 by[2];
     void main() { gl_Position = vec4(at + turn * at + by[1], by[0].x, 1.0); }";
 
-const SOURCES: [&str; 17] = [
+/// It adds to a plane, and to a second if it is written so.
+const PLANES: &str = "#version 300 es
+    #extension GL_ANGLE_shader_pixel_local_storage : require
+    precision highp float; layout(binding = 0, rgba8) uniform lowp pixelLocalANGLE sum;
+    void main() { pixelLocalStoreANGLE(sum, pixelLocalLoadANGLE(sum) + vec4(0.2)); }";
+
+const SOURCES: [&str; 21] = [
     VERTEX,
     "attribute vec4 at, too; varying vec4 v; void main() { v = too; gl_Position = at; }",
     "precision mediump float; uniform vec4 dye; uniform ivec3 parts; uniform bool is;
@@ -445,6 +491,7 @@ const SOURCES: [&str; 17] = [
      layout(location = 0) in ivec4 at; in uvec4 too; uniform uvec2 by; uniform mat2x4 how;
      flat out uvec4 of;
      void main() { of = too + by.xyxy; gl_Position = vec4(at) + how[1] + float(gl_InstanceID); }",
+    PLANES,
     "#version 300 es
      precision highp float; flat in uvec4 of; uniform mat4x3 what;
      layout(location = 0) out vec4 c; layout(location = 1) out uvec4 dye;
@@ -463,6 +510,23 @@ const SOURCES: [&str; 17] = [
      void main() { gl_FragColor = dFdx(v) + fwidth(v); gl_FragDepthEXT = 0.5; }",
     "#extension GL_EXT_blend_func_extended : require
      void main() { gl_FragColor = vec4(1.0); gl_SecondaryFragColorEXT = vec4(0.5); }",
+    "#version 300 es
+     #extension GL_ANGLE_clip_cull_distance : require
+     #extension GL_NV_shader_noperspective_interpolation : enable
+     in vec4 at; noperspective out vec4 v; out highp float gl_ClipDistance[2];
+     void main() { gl_Position = v = at; gl_ClipDistance[0] = at.x; gl_ClipDistance[1] = 1.0; }",
+    "#version 300 es
+     #extension GL_NV_shader_noperspective_interpolation : enable
+     precision highp float; noperspective in vec4 v; out vec4 c; void main() { c = v; }",
+    "#version 300 es
+     #extension GL_OES_sample_variables : require
+     #extension GL_OES_shader_multisample_interpolation : require
+     #extension GL_EXT_conservative_depth : enable
+     precision highp float; sample in vec4 v; out vec4 c; layout(depth_any) out float gl_FragDepth;
+     void main() {
+         c = interpolateAtOffset(v, gl_SamplePosition) * float(gl_SampleID);
+         gl_SampleMask[0] = gl_SampleMaskIn[0]; gl_FragDepth = 0.5;
+     }",
     "void main() {",
     "#extension GL_EXT_nothing : require\n\u{1}\\",
     "",
@@ -583,6 +647,8 @@ impl AnyCommand<'_> {
                 gl::GL_TRANSFORM_FEEDBACK_BUFFER,
             ],
             (_, "target" | "read_target" | "write_target") if is_right => &BUFFERS,
+            // Whether it is without coherency.
+            ("PixelLocalTexture", "usage") if is_right => &[0, 0, 1],
             (_, "usage") if is_right => &[gl::GL_STATIC_DRAW],
             (
                 "DrawArrays"
@@ -594,6 +660,9 @@ impl AnyCommand<'_> {
                 "mode",
             ) if is_right => &[gl::GL_POINTS, gl::GL_TRIANGLES],
             ("ClipControl" | "PolygonMode", _) if is_right => &CLIPPED,
+            // `FIRST_VERTEX_CONVENTION` and the last.
+            ("ProvokingVertex", _) if is_right => &[0x8E4D, 0x8E4E],
+            ("DisableIndexed" | "EnableIndexed", "capability") if is_right => &[gl::GL_BLEND],
             (_, "divisor") if is_right => &[0, 0, 1, 2],
             ("Clear" | "BlitFramebuffer", "mask") if is_right => {
                 &[gl::GL_COLOR_BUFFER_BIT, gl::GL_COLOR_BUFFER_BIT | 0x500]
@@ -601,9 +670,13 @@ impl AnyCommand<'_> {
             (_, "capability") if is_right => &CAPABILITIES,
             (
                 "BlendEquation"
+                | "BlendEquationIndexed"
                 | "BlendEquationSeparate"
+                | "BlendEquationSeparateIndexed"
                 | "BlendFunc"
+                | "BlendFuncIndexed"
                 | "BlendFuncSeparate"
+                | "BlendFuncSeparateIndexed"
                 | "CullFace"
                 | "DepthFunc"
                 | "FrontFace"
@@ -613,7 +686,7 @@ impl AnyCommand<'_> {
                 | "StencilOp"
                 | "StencilOpSeparate",
                 field,
-            ) if is_right && field != "mask" => &HOW,
+            ) if is_right && !matches!(field, "index" | "mask") => &HOW,
             (_, "index" | "block" | "binding") if is_right => &[0, 1],
             _ => &U32S,
         };
@@ -640,7 +713,7 @@ impl AnyCommand<'_> {
             "from" | "to" | "area" if !self.random.one_in(12) => {
                 self.random.of(&[0, 0, 1, 4, 16, 32, 40, -3])
             }
-            "index" | "layer" if !self.random.one_in(12) => self.random.of(&[0, 0, 0, 1]),
+            "index" | "layer" | "plane" if !self.random.one_in(12) => self.random.of(&[0, 0, 0, 1]),
             "width" if self.command.contains("Tex") => {
                 self.random.of(&[0, 1, 2, 4, 4, 4, 32, 100, -1, i32::MAX])
             }
@@ -750,6 +823,14 @@ impl<'de> de::Deserializer<'de> for &mut AnyCommand<'_> {
                 let all: &[i32] = &DRAWS[self.random.below(DRAWS.len())];
                 let some = &all[..self.random.of(&[6, 6, 6, 4, 3, 2, 0])];
                 return visitor.visit_borrowed_bytes(bytemuck::cast_slice(some));
+            }
+            "loads" => {
+                let all = self.random.of(&LOADS);
+                return visitor.visit_borrowed_bytes(bytemuck::cast_slice(all));
+            }
+            "stores" => {
+                let all = self.random.of(&STORES);
+                return visitor.visit_borrowed_bytes(bytemuck::cast_slice(all));
             }
             "buffers" => {
                 let all = self.random.of(&DRAWN_TO);
@@ -1061,6 +1142,87 @@ impl Page {
             },
         ];
         let is_begun = !one.is_empty() && self.random.one_in(2);
+        // Or a page has just begun to draw to planes.
+        let has_planes = !one.is_empty() && !is_begun && self.random.one_in(2);
+        let (planes, plane, adds) = (FramebufferId(2), TextureId(2), ProgramId(2));
+        let [corners, adding] = [ShaderId(3), ShaderId(4)];
+        let shader_of_planes = |shader, kind, source| {
+            [
+                Command::CreateShader { shader, kind },
+                Command::ShaderSource { shader, source },
+                Command::CompileShader { shader },
+                Command::AttachShader {
+                    program: adds,
+                    shader,
+                },
+            ]
+        };
+        let on_planes = [
+            [
+                Command::EnableExtension(Extension::WebglShaderPixelLocalStorage),
+                Command::CreateProgram { program: adds },
+            ]
+            .as_slice(),
+            &shader_of_planes(
+                corners,
+                gl::GL_VERTEX_SHADER,
+                "#version 300 es\nin vec4 at; void main() { gl_Position = at; }",
+            ),
+            &shader_of_planes(adding, gl::GL_FRAGMENT_SHADER, PLANES),
+            &[
+                Command::LinkProgram { program: adds },
+                Command::UseProgram {
+                    program: Some(adds),
+                },
+                Command::CreateTexture { texture: plane },
+                Command::BindTexture {
+                    target: gl::GL_TEXTURE_2D,
+                    texture: Some(plane),
+                },
+                Command::Plain(Plain::TexStorage2D {
+                    target: gl::GL_TEXTURE_2D,
+                    levels: 1,
+                    internal_format: gl::GL_RGBA8,
+                    width: 8,
+                    height: 8,
+                }),
+                Command::CreateFramebuffer {
+                    framebuffer: planes,
+                },
+                Command::BindFramebuffer {
+                    target: gl::GL_FRAMEBUFFER,
+                    framebuffer: Some(planes),
+                },
+                Command::PixelLocalTexture {
+                    plane: 0,
+                    texture: Some(plane),
+                    level: 0,
+                    layer: 0,
+                    usage: 0,
+                },
+                Command::Plain(Plain::Disable {
+                    capability: gl::GL_DITHER,
+                }),
+                Command::BeginPixelLocalStorage {
+                    loads: Data(bytemuck::cast_slice(LOADS[1])),
+                },
+                TRIANGLE,
+            ],
+        ]
+        .concat();
+        if has_planes {
+            self.bound = [Some(planes); 2];
+            for (kind, more) in [
+                ("ProgramId", [2].as_slice()),
+                ("ShaderId", &[3, 4]),
+                ("TextureId", &[2]),
+                ("FramebufferId", &[2]),
+            ] {
+                let there = self.things.there.get_mut(kind).unwrap();
+                there.extend_from_slice(more);
+            }
+            self.things.made = 4;
+        }
         let commands = [
             [Command::CreateProgram { program }].as_slice(),
             &shader(vertex, gl::GL_VERTEX_SHADER, VERTEX),
@@ -1139,6 +1301,7 @@ impl Page {
                 },
             ],
             if is_begun { &begun } else { &[] },
+            if has_planes { &on_planes } else { &[] },
         ]
         .concat();
         for command in &commands {
@@ -1180,6 +1343,15 @@ impl Page {
                 | Command::FramebufferTexture2D { target, .. }
                 | Command::FramebufferTextureLayer { target, .. }
                     if self.bound[usize::from(target == gl::GL_READ_FRAMEBUFFER)].is_none() =>
+                {
+                    continue;
+                }
+                Command::BeginPixelLocalStorage { .. }
+                | Command::EndPixelLocalStorage { .. }
+                | Command::PixelLocalClearValue { .. }
+                | Command::PixelLocalStorageBarrier
+                | Command::PixelLocalTexture { .. }
+                    if self.bound[0].is_none() =>
                 {
                     continue;
                 }
@@ -1256,7 +1428,7 @@ impl Page {
         let programs = &self.things.there["ProgramId"];
         let samplers = &self.things.there["SamplerId"];
         let index = self.random.of(&[0, 0, 1, 15, 16, u32::MAX]);
-        match self.random.below(14) {
+        match self.random.below(15) {
             0 => Numbers::OfBuffer {
                 target: self.random.of(&BUFFERS),
                 name: self
@@ -1331,6 +1503,10 @@ impl Page {
             },
             8 => Numbers::StatusOfFramebuffer {
                 target: self.random.of(&FRAMEBUFFERS),
+            },
+            14 => Numbers::OfPlane {
+                plane: self.random.of(&[0, 0, 1, -1, i32::MAX]),
+                name: self.random.of(&OF_PLANES),
             },
             13 => Numbers::OfRenderbufferFormat {
                 format: self.random.of(&STORED),

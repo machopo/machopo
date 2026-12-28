@@ -51,7 +51,11 @@ fn image(width: i32, height: i32, format: u32, kind: u32) -> Image {
 }
 
 /// What the GPU process is told as a page asks for `name`, and whether it has that then.
-fn asked(context: &mut Context, gpu: &Fake, name: &str) -> (Option<Extension>, Vec<Extension>) {
+pub(super) fn asked(
+    context: &mut Context,
+    gpu: &Fake,
+    name: &str,
+) -> (Option<Extension>, Vec<Extension>) {
     let extension = context.enable_extension(name);
     context.send();
     let is_told =
@@ -145,7 +149,7 @@ fn some_bring_others() {
         assert_eq!(told, (Some(all[0]), all));
     }
     // And each of the rest only itself.
-    for extension in Extension::ALL.iter().copied() {
+    for extension in all_of(WebGlVersion::One) {
         let (mut context, gpu) = context();
         let (_, told) = asked(&mut context, &gpu, extension.name());
         assert_eq!(told[0], extension);
@@ -207,8 +211,8 @@ fn an_extensions_numbers_are_told_with_it() {
             Parameter::Text("Vendor".into()),
         ),
     ] {
-        let others = Extension::ALL.to_vec();
-        let others: Vec<_> = others.into_iter().filter(|one| *one != extension).collect();
+        let mut others = all_of(WebGlVersion::One);
+        others.retain(|one| *one != extension);
         let (mut context, gpu) = with(&others);
         gpu.process().integers = vec![3];
         gpu.process().floats = vec![1.5];
@@ -328,8 +332,8 @@ fn pixels_are_of_more_kinds() {
         (E::ExtSrgb, gl::SRGB, gl::UNSIGNED_BYTE, bytes, 3),
         (E::ExtSrgb, gl::SRGB_ALPHA, gl::UNSIGNED_BYTE, bytes, 4),
     ] {
-        let others = Extension::ALL.to_vec();
-        let others: Vec<_> = others.into_iter().filter(|one| *one != extension).collect();
+        let mut others = all_of(WebGlVersion::One);
+        others.retain(|one| *one != extension);
         let (mut context, gpu, _its) = with_texture(&others);
         let of = image(1, 1, format, kind);
         let [first, second] = uploaded(&mut context, &gpu, of, arrays[0], len);

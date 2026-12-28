@@ -14,11 +14,11 @@ use protocol::BoundedBigBuffer;
 use protocol::bounded::{BoundedString, BoundedVec, truncate_utf8_bytes};
 use protocol::webgl::{
     ActiveInfo, Answer, Awaited, BadCommand, Blocks, BufferId, BytesOf, ClearValues, Command,
-    Compiled, Created, DrawingBufferAttributes, FramebufferId, Limits, Linked, Log, MAX_NAME_BYTES,
-    MAX_NUMBERS, MAX_READ_BYTES, MAX_VARYINGS, Numbers, Part, PixelStoreParams, Pixels, PixelsOf,
-    Plain, ProgramId, QueryId, Question, ReadLimits, RenderbufferId, SamplerId, ShaderId, SyncId,
-    Texels, Text, TextOf, TextureId, TransformFeedbackId, UniformBlock, UniformKind, UniformPlace,
-    VertexArrayId, WebGl2Limits, WebGlVersion, commands,
+    Compiled, Created, DrawingBufferAttributes, Extension, FramebufferId, Limits, Linked, Log,
+    MAX_NAME_BYTES, MAX_NUMBERS, MAX_READ_BYTES, MAX_VARYINGS, Numbers, Part, PixelStoreParams,
+    Pixels, PixelsOf, Plain, ProgramId, QueryId, Question, ReadLimits, RenderbufferId, SamplerId,
+    ShaderId, SyncId, Texels, Text, TextOf, TextureId, TransformFeedbackId, UniformBlock,
+    UniformKind, UniformPlace, VertexArrayId, WebGl2Limits, WebGlVersion, commands,
 };
 
 use super::Pictures;
@@ -115,6 +115,7 @@ impl Context {
             webgl_2,
             extensions: extensions.supported,
             has_astc_hdr: extensions.has_astc_hdr,
+            has_coherent_planes: extensions.has_coherent_planes,
             is_antialiased: drawing_buffer.is_antialiased(),
         };
         let context = Self {
@@ -413,7 +414,18 @@ impl Made {
     ) -> Result<(), Over> {
         match command {
             Command::Plain(plain) => run_plain(gl, plain),
-            Command::EnableExtension(extension) => extensions.turn_on(gl, extension),
+            Command::EnableExtension(extension) => {
+                extensions.turn_on(gl, extension);
+                if extensions.supported.has(extension) {
+                    match extension {
+                        Extension::OesDrawBuffersIndexed => drawing_buffer.use_masks(),
+                        Extension::WebglShaderPixelLocalStorage => {
+                            drawing_buffer.use_local_storage();
+                        }
+                        _ => {}
+                    }
+                }
+            }
 
             Command::Clear { mask } => gl.clear(mask),
             Command::ClearBuffer {
@@ -426,6 +438,9 @@ impl Made {
                 ClearValues::Unsigned(values) => gl.clear_buffer_uiv(buffer, index, &values),
             },
             Command::ColorMask(mask) => drawing_buffer.set_color_mask(gl, mask),
+            Command::IndexedColorMask { index, mask } => {
+                drawing_buffer.set_indexed_color_mask(gl, index, mask);
+            }
             Command::DrawArrays { mode, first, count } => gl.draw_arrays(mode, first, count),
             Command::DrawArraysInstanced {
                 mode,
@@ -802,6 +817,48 @@ impl Made {
                 let texture = self.textures.name(texture)?;
                 gl.framebuffer_texture_layer(target, attachment, texture, level, layer);
             }
+            Command::BeginPixelLocalStorage { loads } => {
+                is_pages(drawing_buffer, gl::GL_DRAW_FRAMEBUFFER)?;
+                let mut numbers = Vec::new();
+                read_numbers(&mut numbers, &loads, u32::from_ne_bytes);
+                gl.begin_pixel_local_storage(&numbers);
+            }
+            Command::EndPixelLocalStorage { stores } => {
+                is_pages(drawing_buffer, gl::GL_DRAW_FRAMEBUFFER)?;
+                let mut numbers = Vec::new();
+                read_numbers(&mut numbers, &stores, u32::from_ne_bytes);
+                gl.end_pixel_local_storage(&numbers);
+            }
+            Command::EndPixelLocalStorageImplicit => gl.end_pixel_local_storage_implicit(),
+            Command::PixelLocalClearValue { plane, values } => {
+                is_pages(drawing_buffer, gl::GL_DRAW_FRAMEBUFFER)?;
+                match values {
+                    ClearValues::Floats(values) => {
+                        gl.framebuffer_pixel_local_clear_value_fv(plane, &values);
+                    }
+                    ClearValues::Integers(values) => {
+                        gl.framebuffer_pixel_local_clear_value_iv(plane, &values);
+                    }
+                    ClearValues::Unsigned(values) => {
+                        gl.framebuffer_pixel_local_clear_value_uiv(plane, &values);
+                    }
+                }
+            }
+            Command::PixelLocalStorageBarrier => {
+                is_pages(drawing_buffer, gl::GL_DRAW_FRAMEBUFFER)?;
+                gl.pixel_local_storage_barrier();
+            }
+            Command::PixelLocalTexture {
+                plane,
+                texture,
+                level,
+                layer,
+                usage,
+            } => {
+                is_pages(drawing_buffer, gl::GL_DRAW_FRAMEBUFFER)?;
+                let texture = self.textures.name_or_none(texture)?;
+                gl.framebuffer_texture_pixel_local_storage(plane, texture, level, layer, usage);
+            }
             Command::InvalidateFramebuffer {
                 target,
                 attachments,
@@ -1033,9 +1090,13 @@ impl Made {
         drawing_buffer: &DrawingBuffer,
         which: Numbers,
     ) -> Result<Vec<i32>, Over> {
-        if let Numbers::OfContext { name } = which
-            && let Some(integers) = drawing_buffer.integers(name)
-        {
+        let mask = gl::GL_COLOR_WRITEMASK;
+        let kept = match which {
+            Numbers::OfContext { name } => drawing_buffer.integers(name),
+            Numbers::OfIndexed { name, index: 0 } if name == mask => drawing_buffer.integers(mask),
+            _ => None,
+        };
+        if let Some(integers) = kept {
             return Ok(integers);
         }
         let mut integers = vec![0; MAX_NUMBERS];
@@ -1082,6 +1143,22 @@ impl Made {
                 attachment,
                 name,
             } => gl.get_framebuffer_attachment_integers(target, attachment, name, &mut integers),
+            Numbers::OfPlane {
+                plane,
+                name:
+                    name @ (gl::GL_PIXEL_LOCAL_TEXTURE_NAME_ANGLE
+                    | gl::GL_PIXEL_LOCAL_CLEAR_VALUE_UNSIGNED_INT_ANGLE),
+            } => {
+                let mut unsigned = [0; MAX_NUMBERS];
+                let count = gl.get_plane_unsigned_integers(plane, name, &mut unsigned);
+                let unsigned = unsigned.into_iter().take(count);
+                if name == gl::GL_PIXEL_LOCAL_TEXTURE_NAME_ANGLE {
+                    let ids = unsigned.filter_map(|name| self.textures.id(name));
+                    return Ok(ids.map(|TextureId(id)| id.cast_signed()).collect());
+                }
+                return Ok(unsigned.map(u32::cast_signed).collect());
+            }
+            Numbers::OfPlane { plane, name } => gl.get_plane_integers(plane, name, &mut integers),
             Numbers::StatusOfFramebuffer { target } => {
                 return Ok(vec![gl.check_framebuffer_status(target).cast_signed()]);
             }
@@ -1118,6 +1195,7 @@ impl Made {
                 gl.get_sampler_floats(self.samplers.name(sampler)?, name, &mut floats)
             }
             Numbers::OfTexture { target, name } => gl.get_tex_floats(target, name, &mut floats),
+            Numbers::OfPlane { plane, name } => gl.get_plane_floats(plane, name, &mut floats),
             // Those are whole.
             Numbers::OfIndexed { .. }
             | Numbers::OfUniformBlock { .. }
@@ -1309,6 +1387,12 @@ impl<Id: Copy + Eq + Hash> Names<Id> {
     /// OpenGL's 0 is none.
     fn name_or_none(&self, id: Option<Id>) -> Result<u32, Over> {
         id.map_or(Ok(0), |id| self.name(id))
+    }
+
+    /// What the renderer calls what ANGLE calls `name`. Only few are ever asked for.
+    fn id(&self, name: u32) -> Option<Id> {
+        let mut all = self.0.iter();
+        all.find_map(|(id, its)| (*its == name).then_some(*id))
     }
 
     fn remove(&mut self, id: Id) -> Result<u32, Over> {

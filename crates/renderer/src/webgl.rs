@@ -441,6 +441,7 @@ mod tests {
         extensions: webgl::Extensions::NONE,
         webgl_2: Some(WebGl2Limits::LEAST),
         has_astc_hdr: false,
+        has_coherent_planes: false,
         is_antialiased: true,
     };
 

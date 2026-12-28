@@ -11,10 +11,12 @@ use crate::{Answer, Command, Context, Parameter, gl};
 /// can have them (WebGL's specifications of each).
 fn implied_by(extension: Extension) -> &'static [Extension] {
     match extension {
+        Extension::ExtColorBufferFloat => &[Extension::ExtFloatBlend],
         Extension::OesTextureFloat => &[Extension::WebglColorBufferFloat, Extension::ExtFloatBlend],
         Extension::OesTextureHalfFloat => &[Extension::ExtColorBufferHalfFloat],
         Extension::WebglColorBufferFloat => &[Extension::ExtFloatBlend],
         Extension::WebglMultiDraw => &[Extension::AngleInstancedArrays],
+        Extension::WebglShaderPixelLocalStorage => &[Extension::OesDrawBuffersIndexed],
         _ => &[],
     }
 }
@@ -26,6 +28,7 @@ pub(crate) struct Has {
     /// What the page did.
     pub(crate) on: Extensions,
     pub(crate) astc_hdr: bool,
+    pub(crate) coherent_planes: bool,
 }
 
 /// An array of a page's that has a number of each of many draws, from the one at `start` on.
@@ -90,6 +93,11 @@ impl Context {
         self.text(TextOf::Shader(shader.id()))
     }
 
+    /// `colorMaskiOES`.
+    pub fn indexed_color_mask(&mut self, index: u32, mask: [bool; 4]) {
+        self.run(&Command::IndexedColorMask { index, mask });
+    }
+
     /// The functions that draw many at once: `count` of them, each with a number of its own
     /// of each of `lists`. Those are where it begins (its first vertex, or if there is a
     /// `kind` the offset of its indices, which are of that), how many vertices it has, and,
@@ -121,6 +129,7 @@ impl Context {
     /// `drawBuffers`, or the extension's `drawBuffersWEBGL`: which of them there may be at
     /// which place, the GPU process knows.
     pub fn draw_buffers(&mut self, buffers: &[u32]) {
+        self.end_local_storage();
         let is_one = |buffer: &u32| match &self.limits_2 {
             Some(limits) => {
                 matches!(*buffer, gl::NONE | gl::BACK) || is_color_attachment(limits, *buffer)

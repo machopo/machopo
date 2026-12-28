@@ -11,7 +11,7 @@ use protocol::webgl::{
     WebGl2Limits,
 };
 
-use crate::formats::{ArrayKind, Samples, bytes_of_a_pixel};
+use crate::formats::{ArrayKind, Samples};
 use crate::object::Object;
 use crate::parameter::Kind;
 use crate::pixels::Layout;
@@ -114,6 +114,7 @@ impl Context {
 
     /// `bindFramebuffer`. Whether `target` has `framebuffer` now, where none is the canvas.
     pub fn bind_framebuffer(&mut self, target: u32, framebuffer: Option<&Framebuffer>) -> bool {
+        self.end_local_storage();
         if let Some(framebuffer) = framebuffer
             && !self.may_use(&framebuffer.object, gl::INVALID_OPERATION)
         {
@@ -222,6 +223,7 @@ impl Context {
         renderbuffer_target: u32,
         renderbuffer: Option<&Renderbuffer>,
     ) -> bool {
+        self.end_local_storage();
         if let Some(renderbuffer) = renderbuffer
             && !self.may_use(&renderbuffer.object, gl::INVALID_OPERATION)
         {
@@ -253,6 +255,7 @@ impl Context {
         texture: Option<&Texture>,
         level: i32,
     ) -> bool {
+        self.end_local_storage();
         if let Some(texture) = texture
             && !self.may_use(texture.object(), gl::INVALID_OPERATION)
         {
@@ -304,6 +307,7 @@ impl Context {
         level: i32,
         layer: i32,
     ) -> bool {
+        self.end_local_storage();
         if let Some(texture) = texture
             && !self.may_use(texture.object(), gl::INVALID_OPERATION)
         {
@@ -525,6 +529,7 @@ impl Context {
         attachments: &[u32],
         area: Option<[i32; 4]>,
     ) {
+        self.end_local_storage();
         if self.is_framebuffer_target(target) {
             self.run(&Command::InvalidateFramebuffer {
                 target,
@@ -694,6 +699,7 @@ impl Context {
         area: Area,
         array: Option<(ArrayKind, Range<usize>)>,
     ) -> Vec<ReadBack> {
+        self.end_local_storage();
         let mut read = Vec::new();
         if self.is_lost() || !self.has_pixel_buffer(|bound| bound.pack, false) {
             return read;
@@ -759,6 +765,7 @@ impl Context {
 
     /// `readPixels` to the buffer that is bound for that, from `offset` on.
     pub fn read_pixels_to_buffer(&mut self, area: Area, offset: i64) {
+        self.end_local_storage();
         let Some(offset) = self.offset(offset) else {
             return;
         };
@@ -836,7 +843,8 @@ impl Context {
     ) -> Result<Reading, u32> {
         let (array, bytes) = array.ok_or(gl::INVALID_VALUE)?;
         self.may_read(&area)?;
-        let pixel = bytes_of_a_pixel(area.format, area.kind).filter(|_| array.holds(area.kind));
+        let pixel = self.formats().bytes_of_a_pixel(area.format, area.kind);
+        let pixel = pixel.filter(|_| array.holds(area.kind));
         let pixel = pixel.ok_or(gl::INVALID_OPERATION)?;
         let side = |side| usize::try_from(side).map_err(|_| gl::INVALID_VALUE);
         let (width, height) = (side(area.width)?, side(area.height)?);

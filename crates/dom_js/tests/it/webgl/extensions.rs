@@ -5,13 +5,18 @@ use std::time::{Duration, Instant};
 
 use dom_api::MemberKind;
 use dom_api::interfaces::INTERFACES;
-use protocol::webgl::Extension;
+use protocol::webgl::{Extension, WebGlVersion};
 
 use super::Page;
 
-/// A page whose `x` is the extension `name`.
+/// A page whose `x` is the extension `name`, of WebGL 2's context if only that has it.
 fn page(name: &str) -> Page {
-    let mut page = Page::with_context();
+    let extension = Extension::ALL.iter().find(|one| one.name() == name);
+    let mut page = if extension.unwrap().is_of(WebGlVersion::One) {
+        Page::with_context()
+    } else {
+        Page::with_context_2()
+    };
     page.eval(&format!("var x = gl.getExtension('{name}'); 0"));
     page
 }
@@ -55,45 +60,51 @@ fn an_extension_is_the_same_each_time() {
 /// Each has an interface of its own, which no page can name.
 #[test]
 fn each_extension_has_its_members() {
-    let mut page = Page::with_context();
-    page.eval(
-        "var tells = name => {
-             const x = gl.getExtension(name), of = Object.getPrototypeOf(x);
-             const members = Object.getOwnPropertyNames(of).filter(member => member != 'constructor');
-             return [String(x), Object.getOwnPropertyNames(x).length, name in globalThis,
-                 ...members.map(member => typeof x[member] == 'number' ? `${member} ${x[member]}` : member)
-             ].join();
-         }; 0",
-    );
-    let mut constants = 0;
-    let mut functions = 0;
-    for extension in Extension::ALL {
-        let name = extension.name();
-        let interface = INTERFACES.iter().find(|interface| interface.name == name);
-        let members = interface.unwrap().members;
-        for member in members {
-            match member.kind {
-                MemberKind::Constant(_) => constants += 1,
-                _ => functions += 1,
+    for (version, constants, functions) in
+        [(WebGlVersion::One, 134, 19), (WebGlVersion::Two, 129, 28)]
+    {
+        let mut page = match version {
+            WebGlVersion::One => Page::with_context(),
+            WebGlVersion::Two => Page::with_context_2(),
+        };
+        page.eval(
+            "var tells = name => {
+                 const x = gl.getExtension(name), of = Object.getPrototypeOf(x);
+                 const members = Object.getOwnPropertyNames(of).filter(member => member != 'constructor');
+                 return [String(x), Object.getOwnPropertyNames(x).length, name in globalThis,
+                     ...members.map(member => typeof x[member] == 'number' ? `${member} ${x[member]}` : member)
+                 ].join();
+             }; 0",
+        );
+        let mut counted = (0, 0);
+        for extension in Extension::ALL.iter().filter(|one| one.is_of(version)) {
+            let name = extension.name();
+            let interface = INTERFACES.iter().find(|interface| interface.name == name);
+            let members = interface.unwrap().members;
+            for member in members {
+                match member.kind {
+                    MemberKind::Constant(_) => counted.0 += 1,
+                    _ => counted.1 += 1,
+                }
+            }
+            let told = page.eval(&format!("tells('{name}')"));
+            let wanted = format!("[object {name}],0,false");
+            let its = told.strip_prefix(&wanted).expect(&told);
+            let its: Vec<&str> = its.split(',').skip(1).collect();
+            assert_eq!(its.len(), members.len(), "{told}");
+            for member in members {
+                let has = |told: &&str| told.split(' ').next() == Some(member.name);
+                assert!(its.iter().any(has), "{name} {}", member.name);
             }
         }
-        let told = page.eval(&format!("tells('{name}')"));
-        let wanted = format!("[object {name}],0,false");
-        let its = told.strip_prefix(&wanted).expect(&told);
-        let its: Vec<&str> = its.split(',').skip(1).collect();
-        assert_eq!(its.len(), members.len(), "{told}");
-        for member in members {
-            let has = |told: &&str| told.split(' ').next() == Some(member.name);
-            assert!(its.iter().any(has), "{name} {}", member.name);
-        }
+        assert_eq!(counted, (constants, functions), "{version:?}");
+        page.does(
+            "gl.getExtension('WEBGL_multi_draw').multiDrawArraysWEBGL
+                 .call(gl.getExtension('EXT_clip_control'), 1, [1], 0, [1], 0, 1)",
+            "!TypeError: Illegal invocation",
+            &[],
+        );
     }
-    assert_eq!((constants, functions), (134, 19));
-    page.does(
-        "gl.getExtension('WEBGL_multi_draw').multiDrawArraysWEBGL
-             .call(gl.getExtension('EXT_sRGB'), 1, [1], 0, [1], 0, 1)",
-        "!TypeError: Illegal invocation",
-        &[],
-    );
 }
 
 /// Each argument is what it is for.
@@ -149,6 +160,52 @@ fn what_the_calls_are() {
             "WEBGL_draw_buffers",
             "drawBuffersWEBGL(new Set([1]))",
             "DrawBuffers [1]",
+        ),
+        (
+            "WEBGL_provoking_vertex",
+            "provokingVertexWEBGL(x.FIRST_VERTEX_CONVENTION_WEBGL)",
+            "ProvokingVertex { mode: 36429 }",
+        ),
+        (
+            "OES_draw_buffers_indexed",
+            "enableiOES(gl.BLEND, 1)",
+            "EnableIndexed { capability: 3042, index: 1 }",
+        ),
+        (
+            "OES_draw_buffers_indexed",
+            "disableiOES(gl.BLEND, 1)",
+            "DisableIndexed { capability: 3042, index: 1 }",
+        ),
+        (
+            "OES_draw_buffers_indexed",
+            "blendEquationiOES(1, 2)",
+            "BlendEquationIndexed { index: 1, mode: 2 }",
+        ),
+        (
+            "OES_draw_buffers_indexed",
+            "blendEquationSeparateiOES(1, 2, 3)",
+            "BlendEquationSeparateIndexed { index: 1, rgb: 2, alpha: 3 }",
+        ),
+        (
+            "OES_draw_buffers_indexed",
+            "blendFunciOES(1, 2, 3)",
+            "BlendFuncIndexed { index: 1, source: 2, destination: 3 }",
+        ),
+        (
+            "OES_draw_buffers_indexed",
+            "blendFuncSeparateiOES(1, 2, 3, 4, 5)",
+            "BlendFuncSeparateIndexed { index: 1, source_rgb: 2, destination_rgb: 3, source_alpha: 4, destination_alpha: 5 }",
+        ),
+        (
+            "OES_draw_buffers_indexed",
+            "colorMaskiOES(1, true, false, 0, 'a')",
+            "IndexedColorMask { index: 1, mask: [true, false, false, true] }",
+        ),
+        // Which of them each is.
+        (
+            "OES_draw_buffers_indexed",
+            "colorMaskiOES(0, true, true, false, false)",
+            "IndexedColorMask { index: 0, mask: [true, true, false, false] }",
         ),
     ] {
         let mut page = page(name);

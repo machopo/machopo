@@ -116,6 +116,17 @@ macro_rules! clear_buffers {
     )*};
 }
 
+/// `GL_ANGLE_shader_pixel_local_storage`'s functions for what the `plane`th of the framebuffer
+/// that is drawn to is filled with, if it begins so.
+macro_rules! clear_planes {
+    ($($name:ident: $type:ty = $gl:ident;)*) => {$(
+        pub fn $name(&mut self, plane: i32, values: &[$type; 4]) {
+            // SAFETY: the context is current. ANGLE reads four numbers during the call.
+            unsafe { ffi::$gl(plane, values.as_ptr()) }
+        }
+    )*};
+}
+
 /// The functions that give uniforms their values, for the program that is drawn with: as
 /// many as `values` has, from the one of an array that `location` says.
 macro_rules! uniforms {
@@ -179,9 +190,15 @@ impl<'a> Current<'a> {
         bind_transform_feedback(target: u32, feedback: u32) = glBindTransformFeedback;
         blend_color(red: f32, green: f32, blue: f32, alpha: f32) = glBlendColor;
         blend_equation(mode: u32) = glBlendEquation;
+        /// `GL_OES_draw_buffers_indexed`'s, as all with this ending: what the one without it
+        /// says is so of the `index`th alone that a shader's colors go to.
+        blend_equation_indexed(index: u32, mode: u32) = glBlendEquationiOES;
         blend_equation_separate(rgb: u32, alpha: u32) = glBlendEquationSeparate;
+        blend_equation_separate_indexed(index: u32, rgb: u32, alpha: u32) = glBlendEquationSeparateiOES;
         blend_func(source: u32, destination: u32) = glBlendFunc;
+        blend_func_indexed(index: u32, source: u32, destination: u32) = glBlendFunciOES;
         blend_func_separate(source_rgb: u32, destination_rgb: u32, source_alpha: u32, destination_alpha: u32) = glBlendFuncSeparate;
+        blend_func_separate_indexed(index: u32, source_rgb: u32, destination_rgb: u32, source_alpha: u32, destination_alpha: u32) = glBlendFuncSeparateiOES;
         check_framebuffer_status(target: u32) -> u32 = glCheckFramebufferStatus;
         clear(mask: u32) = glClear;
         /// Fills the depths and the stencils of the framebuffer that is bound at once: `buffer`
@@ -194,6 +211,7 @@ impl<'a> Current<'a> {
         clip_control(origin: u32, depth: u32) = glClipControlEXT;
         /// Which of the colors are written where something is drawn or cleared.
         color_mask(red: bool, green: bool, blue: bool, alpha: bool) = glColorMask;
+        color_mask_indexed(index: u32, red: bool, green: bool, blue: bool, alpha: bool) = glColorMaskiOES;
         compile_shader(shader: u32) = glCompileShader;
         #[expect(clippy::too_many_arguments, reason = "OpenGL's own")]
         copy_tex_image_2d(target: u32, level: i32, internal_format: u32, x: i32, y: i32, width: i32, height: i32, border: i32) = glCopyTexImage2D;
@@ -215,20 +233,33 @@ impl<'a> Current<'a> {
         depth_range(near: f32, far: f32) = glDepthRangef;
         detach_shader(program: u32, shader: u32) = glDetachShader;
         disable(capability: u32) = glDisable;
+        disable_indexed(capability: u32, index: u32) = glDisableiOES;
         disable_vertex_attrib_array(index: u32) = glDisableVertexAttribArray;
         draw_arrays(mode: u32, first: i32, count: i32) = glDrawArrays;
         enable(capability: u32) = glEnable;
+        enable_indexed(capability: u32, index: u32) = glEnableiOES;
         enable_vertex_attrib_array(index: u32) = glEnableVertexAttribArray;
+        /// As [`end_pixel_local_storage`](Self::end_pixel_local_storage), if it began at all:
+        /// every plane is kept.
+        end_pixel_local_storage_implicit() = glEndPixelLocalStorageImplicitANGLE;
         end_query(target: u32) = glEndQuery;
         end_transform_feedback() = glEndTransformFeedback;
         /// Has the GPU do all that was asked for, and waits until it has.
         finish() = glFinish;
         /// Has the GPU begin with what was asked for.
         flush() = glFlush;
+        /// If the framebuffer that is drawn to has pixel local storage that began, it rests
+        /// until [`restore`](Self::framebuffer_pixel_local_storage_restore), with the same
+        /// framebuffer bound: whoever has to do with the context between isn't in its way.
+        framebuffer_pixel_local_storage_interrupt() = glFramebufferPixelLocalStorageInterruptANGLE;
+        framebuffer_pixel_local_storage_restore() = glFramebufferPixelLocalStorageRestoreANGLE;
         framebuffer_renderbuffer(target: u32, attachment: u32, renderbuffer_target: u32, renderbuffer: u32) = glFramebufferRenderbuffer;
         framebuffer_texture_2d(target: u32, attachment: u32, texture_target: u32, texture: u32, level: i32) = glFramebufferTexture2D;
         /// As `framebuffer_texture_2d`, one layer of a texture that has some.
         framebuffer_texture_layer(target: u32, attachment: u32, texture: u32, level: i32, layer: i32) = glFramebufferTextureLayer;
+        /// The `plane`th of the framebuffer that is drawn to is of `texture`, or nothing if
+        /// that is 0.
+        framebuffer_texture_pixel_local_storage(plane: i32, texture: u32, level: i32, layer: i32, usage: u32) = glFramebufferTexturePixelLocalStorageANGLE;
         front_face(mode: u32) = glFrontFace;
         generate_mipmap(target: u32) = glGenerateMipmap;
         /// One of the errors since the last time, or `GL_NO_ERROR`.
@@ -240,6 +271,8 @@ impl<'a> Current<'a> {
         line_width(width: f32) = glLineWidth;
         link_program(program: u32) = glLinkProgram;
         pause_transform_feedback() = glPauseTransformFeedback;
+        /// What is drawn after it has what was stored before it.
+        pixel_local_storage_barrier() = glPixelLocalStorageBarrierANGLE;
         /// How rows of pixels are where OpenGL ES reads and writes them.
         pixel_store_i(name: u32, value: i32) = glPixelStorei;
         /// `GL_ANGLE_polygon_mode`'s.
@@ -247,6 +280,9 @@ impl<'a> Current<'a> {
         polygon_offset(factor: f32, units: f32) = glPolygonOffset;
         /// `GL_EXT_polygon_offset_clamp`'s.
         polygon_offset_clamp(factor: f32, units: f32, clamp: f32) = glPolygonOffsetClampEXT;
+        /// `GL_ANGLE_provoking_vertex`': which of a triangle's vertices has what all of it is
+        /// told alike.
+        provoking_vertex(mode: u32) = glProvokingVertexANGLE;
         /// Which of the colors of the framebuffer that is read are read.
         read_buffer(buffer: u32) = glReadBuffer;
         renderbuffer_storage(target: u32, internal_format: u32, width: i32, height: i32) = glRenderbufferStorage;
@@ -302,6 +338,12 @@ impl<'a> Current<'a> {
         clear_buffer_fv: f32 = glClearBufferfv;
         clear_buffer_iv: i32 = glClearBufferiv;
         clear_buffer_uiv: u32 = glClearBufferuiv;
+    }
+
+    clear_planes! {
+        framebuffer_pixel_local_clear_value_fv: f32 = glFramebufferPixelLocalClearValuefvANGLE;
+        framebuffer_pixel_local_clear_value_iv: i32 = glFramebufferPixelLocalClearValueivANGLE;
+        framebuffer_pixel_local_clear_value_uiv: u32 = glFramebufferPixelLocalClearValueuivANGLE;
     }
 
     one_at_a_time! {
@@ -563,6 +605,22 @@ impl<'a> Current<'a> {
         // SAFETY: the context is current. ANGLE reads at most as many numbers as there are,
         // during the call.
         unsafe { set(count(buffers), buffers.as_ptr()) }
+    }
+
+    /// `GL_ANGLE_shader_pixel_local_storage`'s: from here on till
+    /// [`end_pixel_local_storage`](Self::end_pixel_local_storage), the fragment shaders load
+    /// and store what the framebuffer that is drawn to has in its planes, which begin as
+    /// `loads` says of each.
+    pub fn begin_pixel_local_storage(&mut self, loads: &[u32]) {
+        // SAFETY: the context is current. ANGLE reads at most as many numbers as there are,
+        // during the call.
+        unsafe { ffi::glBeginPixelLocalStorageANGLE(count(loads), loads.as_ptr()) }
+    }
+
+    /// `stores` says of each plane what becomes of it.
+    pub fn end_pixel_local_storage(&mut self, stores: &[u32]) {
+        // SAFETY: as in `begin_pixel_local_storage`.
+        unsafe { ffi::glEndPixelLocalStorageANGLE(count(stores), stores.as_ptr()) }
     }
 
     /// What the framebuffer that is bound to `target` has at `attachments` needn't be kept, as
@@ -902,6 +960,39 @@ impl<'a> Current<'a> {
             unsafe {
                 ffi::glGetTexLevelParameterivRobustANGLE(target, level, name, room, count, values);
             }
+        })
+    }
+
+    /// As [`get_integers`](Self::get_integers), those of the `plane`th of the framebuffer that
+    /// is drawn to ([`begin_pixel_local_storage`](Self::begin_pixel_local_storage)).
+    pub fn get_plane_integers(&mut self, plane: i32, name: u32, values: &mut [i32]) -> usize {
+        let get = ffi::glGetFramebufferPixelLocalStorageParameterivRobustANGLE;
+        written(values, |room, count, values| {
+            // SAFETY: as in `get_integers`.
+            unsafe { get(plane, name, room, count, values) }
+        })
+    }
+
+    /// As [`get_plane_integers`](Self::get_plane_integers), those without a sign.
+    pub fn get_plane_unsigned_integers(
+        &mut self,
+        plane: i32,
+        name: u32,
+        values: &mut [u32],
+    ) -> usize {
+        let get = ffi::glGetFramebufferPixelLocalStorageParameteruivRobustANGLE;
+        written(values, |room, count, values| {
+            // SAFETY: as in `get_integers`.
+            unsafe { get(plane, name, room, count, values) }
+        })
+    }
+
+    /// As [`get_plane_integers`](Self::get_plane_integers), those that aren't whole.
+    pub fn get_plane_floats(&mut self, plane: i32, name: u32, values: &mut [f32]) -> usize {
+        let get = ffi::glGetFramebufferPixelLocalStorageParameterfvRobustANGLE;
+        written(values, |room, count, values| {
+            // SAFETY: as in `get_integers`.
+            unsafe { get(plane, name, room, count, values) }
         })
     }
 

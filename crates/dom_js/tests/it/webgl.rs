@@ -8,6 +8,7 @@ mod buffers;
 mod extensions;
 mod feedback;
 mod framebuffers;
+mod local_storage;
 mod loss;
 mod programs;
 mod sources;
@@ -23,7 +24,7 @@ use canvas::bitmap::{
 };
 use dom_api::{ClassicScript, EngineSettings, ScriptEngine};
 use protocol::webgl::{
-    ActiveInfo, Awaited, Blocks, BytesOf, Extension, Log, MAX_BATCH_BYTES, Numbers, Pixels,
+    ActiveInfo, Awaited, Blocks, BytesOf, Data, Extension, Log, MAX_BATCH_BYTES, Numbers, Pixels,
     PixelsOf, Texels, Text, UniformBlock, UniformPlace, WebGlContextId, commands,
 };
 use protocol::{BoundedBigBuffer, BoundedString, BoundedVec};
@@ -54,6 +55,8 @@ struct Process {
     has_no_pixels: bool,
     /// What the GPU is done with, and what came of that.
     done: Vec<(Awaited, u32)>,
+    /// The number of the texture that any plane is of.
+    of_plane: Option<i32>,
 }
 
 /// Those of `which` of something drawn that is 3 pixels wide and 2 high: their bytes are 1,
@@ -69,6 +72,12 @@ fn pixels(which: PixelsOf) -> Pixels {
     }
 }
 
+/// The numbers that a command has as bytes.
+fn unsigned(Data(bytes): Data<'_>) -> Vec<u32> {
+    let numbers = bytes.as_chunks().0.iter();
+    numbers.map(|one| u32::from_ne_bytes(*one)).collect()
+}
+
 #[derive(Clone, Default)]
 struct Fake(Arc<Mutex<Process>>);
 
@@ -80,11 +89,9 @@ impl Gpu for Fake {
                 format!("BufferSubData {offset} {:?}", data.0)
             }
             Command::Plain(plain) => format!("{plain:?}"),
-            Command::DrawBuffers { buffers } => {
-                let buffers = buffers.as_chunks().0.iter();
-                let buffers: Vec<_> = buffers.map(|one| u32::from_ne_bytes(*one)).collect();
-                format!("DrawBuffers {buffers:?}")
-            }
+            Command::DrawBuffers { buffers } => format!("DrawBuffers {:?}", unsigned(buffers)),
+            Command::BeginPixelLocalStorage { loads } => format!("begins {:?}", unsigned(loads)),
+            Command::EndPixelLocalStorage { stores } => format!("ends {:?}", unsigned(stores)),
             Command::MultiDraw {
                 mode,
                 kind,
@@ -175,6 +182,16 @@ impl Gpu for Fake {
                     .told
                     .push(format!("where {program:?} has {:?}", name.as_str()));
                 Answer::Integers(BoundedVec::try_new(vec![2]).unwrap())
+            }
+            Question::Integers(Numbers::OfContext {
+                name: webgl::gl::MAX_PIXEL_LOCAL_STORAGE_PLANES,
+            }) => Answer::Integers(BoundedVec::try_new(vec![4]).unwrap()),
+            Question::Integers(Numbers::OfPlane {
+                name: webgl::gl::PIXEL_LOCAL_TEXTURE_NAME,
+                ..
+            }) => {
+                let its = process.of_plane.into_iter().collect();
+                Answer::Integers(BoundedVec::try_new(its).unwrap())
             }
             Question::Integers(_) => {
                 Answer::Integers(BoundedVec::try_new(vec![-1, 0, 5, 6]).unwrap())
@@ -345,6 +362,7 @@ impl dom_api::FrameLayout for Layout {
             extensions,
             webgl_2: (wanted.version == WebGlVersion::Two).then_some(WebGl2Limits::LEAST),
             has_astc_hdr: true,
+            has_coherent_planes: true,
             is_antialiased: wanted.buffer.antialias,
         };
         Ok((Box::new(gpu), created))

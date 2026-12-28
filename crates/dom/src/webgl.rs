@@ -96,7 +96,8 @@ pub struct WebGlTextureUnit {
 pub struct WebGlObject {
     kind: External<WebGlObjectKind>,
     /// A program's shaders, by their kinds, what a framebuffer has, by its attachment
-    /// points, and a transform feedback's buffers, by their numbers. None till one was there.
+    /// points, or, of pixel local storage, by the planes' numbers, which are none of those,
+    /// and a transform feedback's buffers, by their numbers. None till one was there.
     parts: Member<HeapVector<WebGlPart>>,
     /// A vertex array's.
     vertices: Member<WebGlVertices>,
