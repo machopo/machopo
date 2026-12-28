@@ -19,7 +19,7 @@
 | 2d 圖片、canvas、影片當 texture；`toDataURL`、`drawImage` 讀 WebGL 的 canvas | 完成 | 2026-12-28 |
 | 2e 擴充，壓縮的 texture | 完成 | 2026-12-28 |
 | 2f context 不見和回來的事件，`WEBGL_lose_context` | 完成 | 2026-12-28 |
-| 2g Khronos 的 WebGL 1 測試，沒過的修好或說明 | | |
+| 2g Khronos 的 WebGL 1 測試，沒過的修好或說明 | 完成 | 2026-12-28 |
 | 2h fuzz、文件，整段的檢查 | | |
 | 3 WebGL 2 和其餘的擴充 | | |
 | 4 `OffscreenCanvas` 和 worker | | |
@@ -44,7 +44,7 @@
 | texture 的像素照網頁的陣列怎麼排的到得了、讀得回來一樣，大的分幾次也是；畫到網頁自己的 framebuffer 時，canvas 照常顯示、換大小，兩邊互不影響；`alpha: false` 的 canvas 沒有 alpha 可以複製；讀到邊界外面的陣列不變 | `cargo test -p viz --lib webgl::textures`；`cargo test -p webgl`；`cargo test -p dom_js --test it webgl::textures`；`cargo test -p shell --test it webgl::a_page_reads` |
 | 網頁要了擴充才用得到它帶來的東西：函式、可以問的數字、texture 的格式、shader 的語法；這台沒有的不說有；畫很多次、一次畫好幾個、vertex array、畫到好幾張、壓縮的 texture 照規範 | `cargo test -p gl_angle --test it extensions::`；`cargo test -p viz --lib webgl::extensions`；`cargo test -p webgl`；`cargo test -p dom_js --test it webgl::extensions` |
 | context 不見時網頁聽得到，攔下來的話之後拿得到新的、自己畫回來：GPU process 換掉、Viz 換 device、同時畫的超過 16 個、網頁自己叫的；建不起來時當場聽到為什麼 | `cargo test -p webgl loss`；`cargo test -p dom_js --test it webgl::loss`；`cargo test -p renderer --lib webgl`；`cargo test -p viz --lib webgl::contexts`；`cargo test -p shell --test it webgl::a_page_draws_again` |
-| Khronos 的測試 | `python3 scripts/test.py webgl`；和 `scripts/webgl/expected.txt` 一樣（第 2 段做完時） |
+| Khronos 的測試 | `python3 scripts/test.py webgl`；和 `scripts/webgl/expected.txt` 一樣 |
 | 網頁照任何順序、用任何數字呼叫，它的 context 不會不見，旁邊那一頁的圖不變、也沒有錯誤 | `cargo test -p viz --lib webgl::any_commands`；`MACHOPO_TEST_SEED=<頁>` 跑別的 60 頁 |
 
 ## 做過的檢查
@@ -373,3 +373,7 @@
 | device 剛不見、還沒有新的時就先說一次 | 結果一樣：有新的時會再說 |
 | 一批指令太大時當作不見了 | 走不到：每個指令有大小的上限，一批到 64 KiB 就送 |
 | 不見時給的物件丟掉時記一個刪除的指令 | 結果一樣：它不屬於任何 context，沒有人送 |
+
+### 2g（2026-12-28，同一台）
+
+沒過的 35 頁照原因列進 `scripts/webgl/expected.txt`，原因和 2f 的表一樣，沒有還能在這一段修的。在 Radeon 上跑四次、lavapipe 上跑一次，每次都是同樣的 936 頁過，另外的 35 頁不過；Radeon 上一次約 65 秒，lavapipe 約 108 秒。`scripts/webgl/conformance_test.py` 通過。

@@ -866,3 +866,6 @@
 - `gl_angle` 的 `d3d11.rs` 裡先擋下的三種：ANGLE 給的 EGLDevice 是 null（下一步也是錯誤）、不能畫的 texture（清的時候也是錯誤）、別的 device 的 fence（Direct3D 自己拒絕）。先擋下，錯誤才說得出原因。
 - `viz_platform` 的 `windows/shared_texture.rs` 給共用的 texture 能寫的權限：只給能讀的也看不出，Direct3D 12 這邊只讀。照 Chromium 兩個都要。
 - `css` 的 `calc.rs` 的 `same_kind`、`parse_sum` 在角度或長度和百分比相加、但那個 property 不收時當場拒絕：不拒絕也看不出，整個函式讀完後照樣看結果的種類在不在 property 收的裡面。
+- `viz` 的 `wgpu_renderer.rs` 的 `set_gpu` 在有了新的 device 時才說（`on_new_device`，WebGL 的 context 全部不見）：舊的剛不見時也說一次看不出，有新的時會再說。只在有新的時說，網頁馬上再要一個 context 時才有地方放圖。
+- `webgl` 的 `lib.rs` 在一批指令放不進一則訊息時當作 context 不見了：走不到，每個指令有大小的上限，一批到 64 KiB 就送。留著是因為型別要求說清楚放不下時怎麼辦。
+- `webgl` 的 `object.rs` 的 `of_none` 說它已經沒了：說還在也看不出，丟掉時多記的那個刪除沒有人送。
