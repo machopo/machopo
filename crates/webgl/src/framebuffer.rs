@@ -3,9 +3,9 @@
 
 use std::cell::Cell;
 
+use protocol::BoundedBigBuffer;
 use protocol::webgl::{
-    Extension, FramebufferId, MAX_PIXEL_BYTES, Numbers, Pixels, PixelsOf, RenderbufferId,
-    WebGl2Limits,
+    Extension, FramebufferId, MAX_READ_BYTES, Numbers, PixelsOf, RenderbufferId, WebGl2Limits,
 };
 
 use crate::object::Object;
@@ -427,13 +427,9 @@ impl Context {
 
     /// `readPixels` to an array of the page's, of its kind and so many bytes: what goes
     /// where in it. Where nothing is drawn to, the array stays as it is.
-    pub fn read_pixels(
-        &mut self,
-        area: Area,
-        array: Option<(ArrayKind, usize)>,
-    ) -> Vec<ReadPixels> {
+    pub fn read_pixels(&mut self, area: Area, array: Option<(ArrayKind, usize)>) -> Vec<ReadBack> {
         let mut read = Vec::new();
-        if self.is_lost() {
+        if self.is_lost() || !self.has_no_pixel_buffer(|bound| bound.pack) {
             return read;
         }
         let Reading {
@@ -478,12 +474,13 @@ impl Context {
                 return read;
             }
             let count = usize::try_from(pixels.columns).unwrap_or(0);
-            read.push(ReadPixels {
+            read.push(ReadBack {
                 start: layout.start(above).saturating_add(before),
                 stride: layout.stride,
                 row,
                 len: pixel.saturating_mul(count),
-                pixels,
+                rows: usize::try_from(pixels.rows).unwrap_or(usize::MAX),
+                bytes: pixels.bytes,
             });
             if y >= end || !is_all {
                 return read;
@@ -495,13 +492,21 @@ impl Context {
     /// with nothing between them, the top one first. None if the context is lost, or there is
     /// no memory for them.
     pub fn read_canvas(&mut self) -> Option<Vec<u8>> {
-        let bound = self.framebuffer;
+        let (bound, buffer) = (self.framebuffer, self.pixel_buffers.pack);
+        let target = gl::PIXEL_PACK_BUFFER;
         if bound.is_some() {
             self.run(&Command::BindFramebuffer { framebuffer: None });
+        }
+        if buffer.is_some() {
+            let buffer = None;
+            self.run(&Command::BindBuffer { target, buffer });
         }
         let read = self.canvas_rows();
         if bound.is_some() {
             self.run(&Command::BindFramebuffer { framebuffer: bound });
+        }
+        if buffer.is_some() {
+            self.run(&Command::BindBuffer { target, buffer });
         }
         read
     }
@@ -514,9 +519,7 @@ impl Context {
         let row = usize::try_from(size.width).ok()?.checked_mul(4)?;
         let [width, height] = [size.width, size.height].map(|side| i32::try_from(side).ok());
         let (width, height) = (width?, height?);
-        let at_a_time = i32::try_from(MAX_PIXEL_BYTES.checked_div(row)?)
-            .ok()?
-            .max(1);
+        let at_a_time = i32::try_from(MAX_READ_BYTES.checked_div(row)?).ok()?.max(1);
         // OpenGL has the bottom one first.
         let mut to = bytes.chunks_exact_mut(row).rev();
         let mut y = 0;
@@ -574,7 +577,7 @@ impl Context {
         let (y, end) = clip(area.y, area.height);
         let columns = right.saturating_sub(x);
         let row = pixel.saturating_mul(size_of_side(columns));
-        let at_a_time = MAX_PIXEL_BYTES.checked_div(row).unwrap_or(1).max(1);
+        let at_a_time = MAX_READ_BYTES.checked_div(row).unwrap_or(1).max(1);
         Ok(Reading {
             layout,
             pixel,
@@ -588,23 +591,38 @@ impl Context {
     }
 }
 
-/// Rows of pixels that `readPixels` read, and where in the page's array they go.
+/// Rows of pixels that were read, or the one row that a buffer's bytes are, and where in the
+/// page's array they go.
 #[derive(Debug, PartialEq, Eq)]
-pub struct ReadPixels {
+pub struct ReadBack {
     /// Where the first goes, and how far on the next.
     start: usize,
     stride: usize,
-    /// How many bytes one has in `pixels`, and how many of them are read.
+    /// How many bytes one has in `bytes`, and how many of them were read.
     row: usize,
     len: usize,
-    pixels: Pixels,
+    /// How many of them were read.
+    rows: usize,
+    bytes: BoundedBigBuffer<MAX_READ_BYTES>,
 }
 
-impl ReadPixels {
+impl ReadBack {
+    /// All of `bytes`, which go to `start`.
+    pub(crate) fn at(start: usize, bytes: BoundedBigBuffer<MAX_READ_BYTES>) -> Self {
+        let len = bytes.len();
+        Self {
+            start,
+            stride: len,
+            row: len,
+            len,
+            rows: 1,
+            bytes,
+        }
+    }
+
     /// Each row's bytes, and where they go.
     pub fn rows(&self) -> impl Iterator<Item = (usize, &[u8])> {
-        let count = usize::try_from(self.pixels.rows).unwrap_or(usize::MAX);
-        let rows = self.pixels.bytes.chunks_exact(self.row.max(1)).take(count);
+        let rows = self.bytes.chunks_exact(self.row.max(1)).take(self.rows);
         let starts = (0..).map(|row| self.stride.saturating_mul(row).saturating_add(self.start));
         starts.zip(rows.map(|row| row.get(..self.len).unwrap_or(row)))
     }

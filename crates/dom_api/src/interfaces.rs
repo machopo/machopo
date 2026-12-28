@@ -70,25 +70,25 @@ use crate::typed::{
     PopStateEventObject, PopoverSourceObject, PositionCallback, PositionErrorCallback,
     PresentString, ProgressEventObject, Promise, PromiseEdge, PromiseOfAnimation, PromiseOfAny,
     PromiseOfFontFace, PromiseOfFontFaceSet, PromiseOfFontFaces, PromiseOfUndefined,
-    PromiseRejectionEventObject, QuadJson, RadioNodeListObject, RadioNodeListOrElement,
-    ReadIntoArray, ReaderError, ReaderResult, Records, RelatedTarget, RenderingContext,
-    ReportingObserverCallback, RequestInfo, ResizeObserverCallback, ResourceTimingObject, Rest,
-    RoundRectRadii, ScreenOrientationObject, SecurityPolicyViolationEventObject, Sequence,
-    Serialized, ShadowRootListArg, SharedWorkerObject, SharedWorkerOptionsArg,
-    ShowPopoverOptionsArg, SignalMember, SignalObject, Slottables, SourceBufferListObject,
-    SourceBufferObject, StaticRangeInitArg, StaticRangeListArg, StorageAreaObject,
-    StorageEventObject, StringOrNumber, StringPairs, StringSequence, Strings, SubmitEventObject,
-    SubmitterObject, TargetObject, TestReportBodyObject, TexImageSource, TextEventObject,
-    TextTrackListObject, TextTrackObject, TimelineArg, TimerHandler, ToggleEventObject,
-    TogglePopoverOptionsArg, ToggleSourceObject, TrackEventObject, TrackObject,
-    TransitionEventObject, U16Default302, UaBrands, UaDataValuesPromise, UaLowEntropyJson,
-    UiEventObject, Uint8ClampedArray, Uint32List, Uint32ListPart, UnrestrictedDouble,
-    UnrestrictedFloat, VideoFrameRequestCallback, ViewObject, VisualViewportObject,
-    WakeLockSentinelObject, WebGlBufferObject, WebGlContextEventObject, WebGlFramebufferObject,
-    WebGlParameter, WebGlProgramObject, WebGlRenderbufferObject, WebGlShaderObject,
-    WebGlTextureObject, WebGlVertexArrayObject, WebGlVertexArrayObjectOes, WebIdlFloat,
-    WebSocketObject, WebSocketProtocolsArg, WebSocketSendData, WhatToShow, WheelEventObject,
-    WindowProxy, WorkerObject, XhrEventTargetObject, XhrObject, XhrResponse, XhrUploadObject,
+    PromiseRejectionEventObject, QuadJson, RadioNodeListObject, RadioNodeListOrElement, ReadInto,
+    ReaderError, ReaderResult, Records, RelatedTarget, RenderingContext, ReportingObserverCallback,
+    RequestInfo, ResizeObserverCallback, ResourceTimingObject, Rest, RoundRectRadii,
+    ScreenOrientationObject, SecurityPolicyViolationEventObject, Sequence, Serialized,
+    ShadowRootListArg, SharedWorkerObject, SharedWorkerOptionsArg, ShowPopoverOptionsArg,
+    SignalMember, SignalObject, Slottables, SourceBufferListObject, SourceBufferObject,
+    StaticRangeInitArg, StaticRangeListArg, StorageAreaObject, StorageEventObject, StringOrNumber,
+    StringPairs, StringSequence, Strings, SubmitEventObject, SubmitterObject, TargetObject,
+    TestReportBodyObject, TexImageSource, TextEventObject, TextTrackListObject, TextTrackObject,
+    TimelineArg, TimerHandler, ToggleEventObject, TogglePopoverOptionsArg, ToggleSourceObject,
+    TrackEventObject, TrackObject, TransitionEventObject, U16Default302, UaBrands,
+    UaDataValuesPromise, UaLowEntropyJson, UiEventObject, Uint8ClampedArray, Uint32List,
+    Uint32ListPart, UnrestrictedDouble, UnrestrictedFloat, VideoFrameRequestCallback, ViewObject,
+    ViewPart, VisualViewportObject, WakeLockSentinelObject, WebGlBufferObject,
+    WebGlContextEventObject, WebGlFramebufferObject, WebGlParameter, WebGlProgramObject,
+    WebGlRenderbufferObject, WebGlShaderObject, WebGlTextureObject, WebGlVertexArrayObject,
+    WebGlVertexArrayObjectOes, WebIdlFloat, WebSocketObject, WebSocketProtocolsArg,
+    WebSocketSendData, WhatToShow, WheelEventObject, WindowProxy, WorkerObject,
+    XhrEventTargetObject, XhrObject, XhrResponse, XhrUploadObject,
 };
 use crate::window::NavigationUrl;
 use crate::{
@@ -6346,7 +6346,7 @@ crate::declare! {
             format: u32,
             r#type: u32,
             pixels: PixelDestination,
-        ) -> ReadIntoArray = webgl::read_pixels;
+        ) -> ReadInto<6> = webgl::read_pixels;
         method renderbufferStorage(target: u32, internalformat: u32, width: i32, height: i32) =
             webgl::renderbuffer_storage;
         method sampleCoverage(value: UnrestrictedFloat, invert: bool) = webgl::sample_coverage;
@@ -6783,6 +6783,71 @@ crate::declare! {
         const TIMEOUT_IGNORED: i32 = -1;
         const MAX_CLIENT_WAIT_TIMEOUT_WEBGL: u32 = 0x9247;
 
+        #[front]
+        method bufferData(
+            target: u32,
+            srcData: ViewPart,
+            usage: u32,
+            srcOffset: LongLong,
+            length?: u32,
+        ) = webgl::webgl2::buffer_data;
+        #[front]
+        method bufferSubData(
+            target: u32,
+            dstByteOffset: LongLong,
+            srcData: ViewPart,
+            srcOffset: LongLong,
+            length?: u32,
+        ) = webgl::webgl2::buffer_sub_data;
+        method copyBufferSubData(
+            readTarget: u32,
+            writeTarget: u32,
+            readOffset: LongLong,
+            writeOffset: LongLong,
+            size: LongLong,
+        ) = webgl::copy_buffer_sub_data;
+        #[front]
+        method getBufferSubData(
+            target: u32,
+            srcByteOffset: LongLong,
+            dstData: ViewPart,
+            dstOffset?: LongLong,
+            length?: u32,
+        ) -> ReadInto<2> = webgl::webgl2::get_buffer_sub_data;
+        method bindBufferBase(target: u32, index: u32, buffer: Option<WebGLBuffer>) =
+            webgl::webgl2::bind_buffer_base;
+        method bindBufferRange(
+            target: u32,
+            index: u32,
+            buffer: Option<WebGLBuffer>,
+            offset: LongLong,
+            size: LongLong,
+        ) = webgl::webgl2::bind_buffer_range;
+        method getIndexedParameter(target: u32, index: u32) -> WebGlParameter =
+            webgl::webgl2::get_indexed_parameter;
+        method getUniformIndices(program: WebGLProgram, uniformNames: StringSequence) -> Nullable<Doubles> =
+            webgl::webgl2::get_uniform_indices;
+        method getActiveUniforms(
+            program: WebGLProgram,
+            uniformIndices: Uint32List,
+            pname: u32,
+        ) -> WebGlParameter = webgl::webgl2::get_active_uniforms;
+        method getUniformBlockIndex(program: WebGLProgram, uniformBlockName: DomString) -> u32 =
+            webgl::webgl2::get_uniform_block_index;
+        method getActiveUniformBlockParameter(
+            program: WebGLProgram,
+            uniformBlockIndex: u32,
+            pname: u32,
+        ) -> WebGlParameter = webgl::webgl2::get_active_uniform_block_parameter;
+        method getActiveUniformBlockName(
+            program: WebGLProgram,
+            uniformBlockIndex: u32,
+        ) -> Option<DomString> = webgl::webgl2::get_active_uniform_block_name;
+        method uniformBlockBinding(
+            program: WebGLProgram,
+            uniformBlockIndex: u32,
+            uniformBlockBinding: u32,
+        ) = webgl::webgl2::uniform_block_binding;
         method getFragDataLocation(program: WebGLProgram, name: DomString) -> i32 =
             webgl::webgl2::get_frag_data_location;
         method uniform1ui(location: Option<WebGLUniformLocation>, x: u32) = webgl::uniform_1ui;

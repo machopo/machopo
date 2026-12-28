@@ -1,15 +1,18 @@
+mod buffer;
 mod extension;
 mod framebuffer;
 mod loss;
 mod program;
 mod texture;
+mod uniform_buffer;
 mod webgl2;
 
 use std::sync::{Mutex, MutexGuard};
 
 use protocol::BoundedVec;
 use protocol::webgl::{
-    ActiveInfo, BufferId, Log, Numbers, Pixels, PixelsOf, Text, WebGlContextId, commands,
+    ActiveInfo, BufferId, BytesOf, Log, MAX_DATA_BYTES, MAX_READ_BYTES, Numbers, Pixels, PixelsOf,
+    ProgramId, Text, UniformBlock, UniformPlace, WebGlContextId, commands,
 };
 
 use super::*;
@@ -27,6 +30,10 @@ struct Process {
     floats: Vec<f32>,
     /// What a program has: by its name, its type, how many of it there are, and where.
     uniforms: Vec<(&'static str, u32, i32, i32)>,
+    places: Vec<UniformPlace>,
+    blocks: Vec<UniformBlock>,
+    /// What is in the buffer that is read.
+    buffer: Vec<u8>,
     fails_to_compile: bool,
     /// Whether what it compiles and links is there yet.
     is_done: bool,
@@ -229,7 +236,17 @@ impl Gpu for Fake {
                     log: Log::default(),
                     attributes: BoundedVec::try_new(vec![attribute]).unwrap(),
                     uniforms: BoundedVec::try_new(uniforms).unwrap(),
+                    places: BoundedVec::try_new(process.places.clone()).unwrap(),
+                    blocks: BoundedVec::try_new(process.blocks.clone()).unwrap(),
                 })
+            }
+            Question::BufferBytes(BytesOf { offset, bytes, .. }) => {
+                let start = usize::try_from(offset).unwrap();
+                let bytes = start..start.saturating_add(bytes as usize);
+                let bytes = process.buffer.get(bytes);
+                Answer::BufferBytes(
+                    bytes.map(|bytes| BoundedBigBuffer::try_new(bytes.to_vec()).unwrap()),
+                )
             }
         })
     }

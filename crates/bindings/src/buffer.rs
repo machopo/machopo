@@ -15,6 +15,7 @@
 //!   `Ordering::Relaxed`.
 
 use std::cell::Cell;
+use std::ops::Range;
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicU8, Ordering};
 
@@ -228,6 +229,27 @@ pub fn with_view_bytes<R>(view: &v8::ArrayBufferView, f: impl FnOnce(&[u8]) -> R
     f(view.get_contents(&mut storage))
 }
 
+/// As [`with_view_bytes`], those of `view`'s bytes that are `range`, of a shared view no
+/// more than these being copied. None if there aren't as many.
+pub fn with_view_range<R>(
+    view: &v8::ArrayBufferView,
+    range: Range<usize>,
+    f: impl FnOnce(&[u8]) -> R,
+) -> Option<R> {
+    if view.has_buffer()
+        && let Some(store) = view.get_backing_store()
+        && store.is_shared()
+    {
+        if range.end > view.byte_length() {
+            return None;
+        }
+        let start = view.byte_offset().checked_add(range.start)?;
+        return copy_backing_store_bytes(&store, start, range.len()).map(|copied| f(&copied));
+    }
+    let mut storage = [0u8; v8::TYPED_ARRAY_MAX_SIZE_IN_HEAP];
+    view.get_contents(&mut storage).get(range).map(f)
+}
+
 /// A backing store of `bytes`' own copy. V8's sandbox holds every buffer's
 /// bytes, so nothing of ours can be handed over to be one: they are collected
 /// outside and copied once, as Blink's `fetch` and `XMLHttpRequest` do.
@@ -311,6 +333,34 @@ mod tests {
         let code = v8::String::new(scope, source).expect("script string");
         let script = v8::Script::compile(scope, code, None).expect("script compiles");
         script.run(scope).expect("test script succeeds")
+    }
+
+    #[test]
+    fn a_range_of_a_view_is_of_its_own_bytes() {
+        with_context(|scope| {
+            // On V8's heap, off it, a part of a buffer, and a part of a shared one.
+            for view in [
+                "new Uint8Array([10, 11, 12, 13])",
+                "new Uint8Array(new Uint8Array([10, 11, 12, 13]).buffer)",
+                "new Uint8Array([8, 9, 10, 11, 12, 13, 14]).subarray(2, 6)",
+                "(() => {
+                    const one = { initial: 1, maximum: 1, shared: true };
+                    const all = new Uint8Array(new WebAssembly.Memory(one).buffer);
+                    all.set([8, 9, 10, 11, 12, 13, 14]);
+                    return all.subarray(2, 6);
+                })()",
+            ] {
+                let value = eval(scope, view);
+                let value = v8::Local::<v8::ArrayBufferView>::try_from(value).unwrap();
+                let bytes = |range| with_view_range(&value, range, <[u8]>::to_vec);
+                assert_eq!(bytes(0..4), Some(vec![10, 11, 12, 13]), "{view}");
+                assert_eq!(bytes(1..3), Some(vec![11, 12]), "{view}");
+                assert_eq!(bytes(4..4), Some(vec![]), "{view}");
+                // The buffer has more, but the view hasn't.
+                assert_eq!(bytes(3..5), None, "{view}");
+                assert_eq!(bytes(5..5), None, "{view}");
+            }
+        });
     }
 
     #[test]

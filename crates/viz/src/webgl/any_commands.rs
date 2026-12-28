@@ -10,8 +10,9 @@ use gfx::Size;
 use gl_angle::{Display, gl};
 use protocol::bounded::BoundedString;
 use protocol::webgl::{
-    Answer, BufferId, Command, Data, DrawingBufferAttributes, Extension, FramebufferId, Numbers,
-    Part, PixelsOf, Plain, ProgramId, Question, ShaderId, TextOf, TextureId, WebGlVersion, push,
+    Answer, BufferId, BytesOf, Command, Data, DrawingBufferAttributes, Extension, FramebufferId,
+    Numbers, Part, PixelsOf, Plain, ProgramId, Question, ShaderId, TextOf, TextureId, WebGlVersion,
+    push,
 };
 use serde::de::value::U32Deserializer;
 use serde::de::{self, Deserialize, DeserializeSeed, IntoDeserializer, Visitor};
@@ -123,6 +124,22 @@ const CLIPPED: [u32; 7] = [0x8CA1, 0x8CA2, 0x935E, 0x935F, 0x0408, 0x1B01, 0x1B0
 const NAMES: [u32; 21] = [
     0x0B21, 0x0B45, 0x0B70, 0x0B73, 0x0B98, 0x0BA2, 0x0C10, 0x0C22, 0x0C23, 0x0D55, 0x80A9, 0x8CA6,
     0x84E8, 0x0B40, 0x8824, 0x8825, 0x84FF, 0x85B5, 0x8E1B, 0x935C, 5,
+];
+
+/// What a buffer is bound to: vertices and their indices more often, what WebGL 2 copies from
+/// and to, what it has pixels in, what it reads uniforms from, and what it writes vertices to.
+const BUFFERS: [u32; 11] = [
+    gl::GL_ARRAY_BUFFER,
+    gl::GL_ARRAY_BUFFER,
+    gl::GL_ARRAY_BUFFER,
+    gl::GL_ELEMENT_ARRAY_BUFFER,
+    gl::GL_ELEMENT_ARRAY_BUFFER,
+    gl::GL_COPY_READ_BUFFER,
+    gl::GL_COPY_WRITE_BUFFER,
+    gl::GL_PIXEL_PACK_BUFFER,
+    gl::GL_PIXEL_UNPACK_BUFFER,
+    gl::GL_UNIFORM_BUFFER,
+    0x8C8E,
 ];
 
 /// What a texture is bound to, and what of it an image is.
@@ -321,7 +338,7 @@ const DATA: [u8; 100] = {
 const VERTEX: &str = "attribute vec2 at; uniform mat2 turn; uniform vec2 by[2];
     void main() { gl_Position = vec4(at + turn * at + by[1], by[0].x, 1.0); }";
 
-const SOURCES: [&str; 16] = [
+const SOURCES: [&str; 17] = [
     VERTEX,
     "attribute vec4 at, too; varying vec4 v; void main() { v = too; gl_Position = at; }",
     "precision mediump float; uniform vec4 dye; uniform ivec3 parts; uniform bool is;
@@ -342,6 +359,10 @@ const SOURCES: [&str; 16] = [
      precision highp float; flat in uvec4 of; uniform mat4x3 what;
      layout(location = 0) out vec4 c; layout(location = 1) out uvec4 dye;
      void main() { c = vec4(what[3], 1); dye = of; }",
+    "#version 300 es
+     precision highp float; uniform Dye { vec4 dye; mat2 way; } all[2];
+     layout(std140) uniform More { float by[3]; }; uniform float alone; out vec4 c;
+     void main() { c = all[0].dye * by[2] + all[1].way[1].x + alone; }",
     "#extension GL_ANGLE_multi_draw : require
      attribute vec2 at; void main() { gl_Position = vec4(at, float(gl_DrawID), 1.0); }",
     "#extension GL_EXT_draw_buffers : require
@@ -424,11 +445,10 @@ impl AnyCommand<'_> {
                 gl::GL_UNSIGNED_SHORT,
                 gl::GL_UNSIGNED_BYTE,
             ],
-            (_, "target") if is_right => &[
-                gl::GL_ARRAY_BUFFER,
-                gl::GL_ARRAY_BUFFER,
-                gl::GL_ELEMENT_ARRAY_BUFFER,
-            ],
+            ("BindBufferBase" | "BindBufferRange", "target") if is_right => {
+                &[gl::GL_UNIFORM_BUFFER, gl::GL_UNIFORM_BUFFER, 0x8C8E]
+            }
+            (_, "target" | "read_target" | "write_target") if is_right => &BUFFERS,
             (_, "usage") if is_right => &[gl::GL_STATIC_DRAW],
             (
                 "DrawArrays"
@@ -460,7 +480,7 @@ impl AnyCommand<'_> {
                 | "StencilOpSeparate",
                 field,
             ) if is_right && field != "mask" => &HOW,
-            (_, "index") if is_right => &[0, 1],
+            (_, "index" | "block" | "binding") if is_right => &[0, 1],
             _ => &U32S,
         };
         self.number(all, |any| u32::try_from(any).unwrap())
@@ -502,7 +522,9 @@ impl AnyCommand<'_> {
 
     fn i64(&mut self) -> i64 {
         match self.field {
-            "offset" if !self.random.one_in(12) => self.random.of(&[0, 0, 4, 8]),
+            "offset" | "read_offset" | "write_offset" if !self.random.one_in(12) => {
+                self.random.of(&[0, 0, 4, 8])
+            }
             // No more than some memory, unless it is more than there is.
             _ => self.random.of(&I64S),
         }
@@ -917,7 +939,7 @@ impl Page {
     fn question(&mut self) -> Question {
         let shaders = &self.things.there["ShaderId"];
         let programs = &self.things.there["ProgramId"];
-        match self.random.below(9) {
+        match self.random.below(10) {
             0 if !shaders.is_empty() => Question::Compiled(ShaderId(self.random.of(shaders))),
             1 if !programs.is_empty() => Question::Linked(ProgramId(self.random.of(programs))),
             2 => Question::IsEnabled(self.random.of(&CAPABILITIES)),
@@ -949,6 +971,11 @@ impl Page {
                 let name = BoundedString::try_new(name.to_owned()).unwrap();
                 Question::FragDataLocation { program, name }
             }
+            8 => Question::BufferBytes(BytesOf {
+                target: self.random.of(&BUFFERS),
+                offset: self.random.of(&[0, 0, 4, 16, -1, i64::MAX]),
+                bytes: self.random.of(&[0, 1, 4, 12, 24, 100, 1 << 20]),
+            }),
             _ => Question::Error,
         }
     }
@@ -956,9 +983,9 @@ impl Page {
     fn numbers(&mut self) -> Numbers {
         let programs = &self.things.there["ProgramId"];
         let index = self.random.of(&[0, 0, 1, 15, 16, u32::MAX]);
-        match self.random.below(10) {
+        match self.random.below(12) {
             0 => Numbers::OfBuffer {
-                target: self.random.of(&U32S[..4]),
+                target: self.random.of(&BUFFERS),
                 name: self
                     .random
                     .of(&[gl::GL_BUFFER_SIZE, gl::GL_BUFFER_USAGE, 5]),
@@ -989,6 +1016,17 @@ impl Page {
                     Numbers::OfUnsignedUniform { program, location }
                 }
             }
+            10 => Numbers::OfIndexed {
+                name: self
+                    .random
+                    .of(&[gl::GL_UNIFORM_BUFFER_START, gl::GL_UNIFORM_BUFFER_SIZE, 5]),
+                index,
+            },
+            11 if !programs.is_empty() => Numbers::OfUniformBlock {
+                program: ProgramId(self.random.of(programs)),
+                block: index,
+                name: self.random.of(&[gl::GL_UNIFORM_BLOCK_BINDING, 5]),
+            },
             // The renderer lets the page have no others.
             4 => Numbers::OfPrecision {
                 shader: self

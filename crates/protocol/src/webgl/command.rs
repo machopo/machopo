@@ -95,6 +95,20 @@ pub enum Command<'a> {
         target: u32,
         buffer: Option<BufferId>,
     },
+    /// All of the buffer is the target's `index`th, and the target's as `BindBuffer` has it.
+    BindBufferBase {
+        target: u32,
+        index: u32,
+        buffer: Option<BufferId>,
+    },
+    /// As `BindBufferBase`, `size` bytes of it from `offset` on.
+    BindBufferRange {
+        target: u32,
+        index: u32,
+        buffer: Option<BufferId>,
+        offset: i64,
+        size: i64,
+    },
     /// Of `size` bytes, which are 0.
     BufferData {
         target: u32,
@@ -194,6 +208,13 @@ pub enum Command<'a> {
         /// Numbers of 32 bits each, as many as `kind` says for one value after another.
         #[serde(borrow)]
         values: Data<'a>,
+    },
+    /// The program's `block`th block of uniforms is what is bound to `GL_UNIFORM_BUFFER` as
+    /// its `binding`th.
+    UniformBlockBinding {
+        program: ProgramId,
+        block: u32,
+        binding: u32,
     },
     UseProgram {
         program: Option<ProgramId>,
@@ -395,6 +416,13 @@ macro_rules! plain_webgl_functions {
             ClearDepth = clear_depth(depth: f32);
             ClearStencil = clear_stencil(stencil: i32);
             ClipControl = clip_control(origin: u32, depth: u32);
+            CopyBufferSubData = copy_buffer_sub_data(
+                read_target: u32,
+                write_target: u32,
+                read_offset: i64,
+                write_offset: i64,
+                size: i64
+            );
             CullFace = cull_face(mode: u32);
             DepthFunc = depth_func(function: u32);
             DepthMask = depth_mask(is_written: bool);
@@ -636,6 +664,13 @@ mod tests {
             Command::BindBuffer {
                 target: 0x8892,
                 buffer: None,
+            },
+            Command::BindBufferRange {
+                target: 0x8A11,
+                index: 71,
+                buffer: Some(buffer),
+                offset: 1 << 40,
+                size: i64::MAX,
             },
             Command::BufferDataFrom {
                 target: 0x8892,

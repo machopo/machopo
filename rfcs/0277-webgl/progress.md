@@ -22,7 +22,7 @@
 | 2g Khronos 的 WebGL 1 測試，沒過的修好或說明 | 完成 | 2026-12-28 |
 | 2h fuzz、文件，整段的檢查 | 完成 | 2026-12-28 |
 | 3a `getContext("webgl2")`：和 WebGL 1 共用的成員，GLSL ES 3.00 的 shader、新的 uniform 和 attribute，一次畫很多個、vertex array、畫到好幾張 | 完成 | 2026-12-29 |
-| 3b 緩衝區：新的綁定點、互相複製、讀回來，uniform block | | |
+| 3b 緩衝區：新的綁定點、互相複製、讀回來，uniform block | 完成 | 2026-12-29 |
 | 3c 3D 和陣列的 texture、`texStorage`、sampler，從緩衝區上傳和讀到緩衝區；framebuffer 分成讀和畫的、`blitFramebuffer`、MSAA 的 renderbuffer | | |
 | 3d query、sync、transform feedback | | |
 | 3e WebGL 2 的擴充 | | |
@@ -427,3 +427,19 @@
 **找到的問題**：`viz` 的 WebGL 測試很多個 process 一起跑時偶爾整批失敗（120 次 3 次，1a 起就有）。是測試自己的：一個測試已經結束，它的 context 還有話要說，找不到人聽時整條共用的 `WebGL` thread 停掉，後面的測試都跟著失敗。改成沒人聽就算了，同樣的跑法 120 次都過。
 
 **mutation test**：87 條（`webgl` 35、`dom_api` 和 `dom_js` 18、`viz` 17、`gl_angle` 7、`dom_api_macros` 7、`protocol` 3），都在 overlay 裡跑，`viz` 和 `gl_angle` 的在 Radeon 和 lavapipe 上都跑。第一輪抓到 84 條，沒抓到的 3 條都補了測試，抓到了：不見的 context 的 `getFragDataLocation` 給 0；64 位元的上限沒有讀，用的是規範的最小值；WebGL 2 的 `EXT_color_buffer_half_float` 還要另一個擴充。
+
+### 3b（2026-12-29，同一台）
+
+`gl_angle`、`protocol`、`webgl`、`bindings`、`dom`、`dom_api`、`dom_js`、`renderer` 的全部測試，`viz`、`shell` 的 WebGL 的測試和 `dom_wasm` 的 `wit` 通過；`viz` 和 `gl_angle` 的也用 lavapipe 跑過。隨機指令（加了這一步的）顯示卡上 5,040 頁、lavapipe 上 4,560 頁，都過。clippy、`cargo fmt --check`、八個 `sanity.py`、`protocol_overview.py --check` 通過。
+
+**怎麼做的**：
+
+- **uniform 和 uniform block 的資料**在程式連結完時跟著其他的一起給，`getActiveUniforms`、`getActiveUniformBlockParameter` 這些不用再問。只有 `UNIFORM_BLOCK_BINDING` 要問，因為它不用重新連結就會變。
+- **`getBufferSubData`** 一塊最多 8 MiB，從最後一塊開始問：最後一塊在，前面的就都在，所以不會寫了一半才發現錯。
+- **緩衝區是放頂點編號的還是放別的**，網頁第一次綁它時決定，之後不能換（複製用的兩個綁定點除外）。renderer 自己擋，因為 renderer 記的綁定要和 ANGLE 的一樣。
+- **`bufferData` 這些的 `srcOffset`、`length` 只複製那一段**，和 3a 的 `uniform*v` 一樣；讀共用的記憶體（`SharedArrayBuffer`）時也只複製那一段，之前是整塊。
+- **綁著 `PIXEL_UNPACK_BUFFER` 時從陣列或圖片填 texture、綁著 `PIXEL_PACK_BUFFER` 時讀到陣列**都是 `INVALID_OPERATION`。從緩衝區填和讀到緩衝區在 3c。
+
+**Khronos 的測試**：WebGL 1 一樣過 971 頁裡的 937 頁。WebGL 2 第一次跑全部：2,865 頁過 1,133 頁。`conformance2/buffers`、`uniforms`、`state` 26 頁過 18 頁，沒過的 8 頁都用到後面的步驟才有的函式：transform feedback（3d）、從緩衝區填 texture、sampler、讀和畫的 framebuffer（3c）。整批用 debug 的 machopo 跑要 11 分鐘，因為 `conformance2/textures` 和 `deqp` 的 1,600 多頁大多叫了還沒有的函式。
+
+**mutation test**：138 條（`webgl` 76、`dom` 和 `dom_api` 和 `dom_js` 33、`viz` 17、`gl_angle` 9、`bindings` 3），都在 overlay 裡跑，`viz` 和 `gl_angle` 的在 Radeon 和 lavapipe 上都跑。第一輪有 10 條沒抓到：6 條補了測試，抓到了（壓縮的 texture 在綁著緩衝區時、刪掉的程式問不存在的項目、context 回來之後 uniform 的緩衝區要是空的、`getUniformIndices` 給的陣列可以改、共用的記憶體超出 view 的範圍）；另外 4 條是多餘的檢查，拿掉了。

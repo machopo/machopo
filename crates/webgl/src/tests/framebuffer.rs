@@ -308,15 +308,15 @@ fn a_renderbuffer_is_of_webgls_formats() {
 }
 
 /// An array of the page's with what is read written into it, over 0x77.
-fn array(read: &[ReadPixels], len: usize) -> Vec<u8> {
+pub(super) fn array(read: &[ReadBack], len: usize) -> Vec<u8> {
     let mut array = vec![0x77; len];
-    for (start, row) in read.iter().flat_map(ReadPixels::rows) {
+    for (start, row) in read.iter().flat_map(ReadBack::rows) {
         array[start..][..row.len()].copy_from_slice(row);
     }
     array
 }
 
-const fn area(x: i32, y: i32, width: i32, height: i32) -> Area {
+pub(super) const fn area(x: i32, y: i32, width: i32, height: i32) -> Area {
     Area {
         x,
         y,

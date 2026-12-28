@@ -3,6 +3,7 @@
 //! after the program is linked, as pages ask for each uniform.
 
 use std::cell::{Cell, RefCell};
+use std::ops::Range;
 
 use bytemuck::NoUninit;
 use protocol::BoundedString;
@@ -32,10 +33,11 @@ pub struct UniformLocation {
 }
 
 /// Which of an array's numbers a page means: those from `offset` on, so many of them, or
-/// all if `length` is 0. WebGL 1 has no other than all.
+/// all if `length` is 0. WebGL 1 has no other than all. An offset that is less than 0 is
+/// beyond each array, as the page gave it.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Slice {
-    pub offset: u32,
+    pub offset: u64,
     pub length: u32,
 }
 
@@ -54,10 +56,22 @@ impl Slice {
         };
         (!some.is_empty()).then_some(some)
     }
+
+    /// Which bytes those are of an array that has `len`, `element` each: also if there are
+    /// none. None if there aren't as many.
+    pub fn bytes(self, element: usize, len: usize) -> Option<Range<usize>> {
+        let of = |count: usize| count.checked_mul(element);
+        let start = of(usize::try_from(self.offset).ok()?)?;
+        let end = match self.length {
+            0 => len,
+            length => start.checked_add(of(usize::try_from(length).ok()?)?)?,
+        };
+        (start <= end && end <= len).then_some(start..end)
+    }
 }
 
 impl Program {
-    fn id(&self) -> ProgramId {
+    pub(crate) fn id(&self) -> ProgramId {
         ProgramId(self.object.number)
     }
 
@@ -187,8 +201,11 @@ impl Context {
                 let is_valid = self.linked(program, |linked| linked.is_valid);
                 is_valid.map_or(Parameter::None, Parameter::Bool)
             }
-            gl::ACTIVE_ATTRIBUTES => self.count(program, |linked| &linked.attributes),
-            gl::ACTIVE_UNIFORMS => self.count(program, |linked| &linked.uniforms),
+            gl::ACTIVE_ATTRIBUTES => self.count(program, |linked| linked.attributes.len()),
+            gl::ACTIVE_UNIFORMS => self.count(program, |linked| linked.uniforms.len()),
+            gl::ACTIVE_UNIFORM_BLOCKS if self.is_2() => {
+                self.count(program, |linked| linked.blocks.len())
+            }
             _ => {
                 self.fail(gl::INVALID_ENUM);
                 Parameter::None
@@ -196,8 +213,8 @@ impl Context {
         }
     }
 
-    fn count(&mut self, program: &Program, all: fn(&Linked) -> &[ActiveInfo]) -> Parameter {
-        let count = self.linked(program, |linked| all(linked).len());
+    fn count(&mut self, program: &Program, count: fn(&Linked) -> usize) -> Parameter {
+        let count = self.linked(program, count);
         let count = count.map(|count| i32::try_from(count).unwrap_or(i32::MAX));
         count.map_or(Parameter::None, Parameter::Number)
     }
@@ -227,7 +244,7 @@ impl Context {
     }
 
     /// Whether a shader may have something that is called `name`, which is wrong if not.
-    fn may_be_name(&mut self, name: &str) -> bool {
+    pub(crate) fn may_be_name(&mut self, name: &str) -> bool {
         let longest = match self.version {
             WebGlVersion::One => 256,
             WebGlVersion::Two => 1024,

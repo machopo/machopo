@@ -186,7 +186,7 @@ impl Context {
         border: i32,
         blocks: &[u8],
     ) {
-        if !self.has_image(target) {
+        if !self.may_fill(target) {
             return;
         }
         if let Some(blocks) = self.last_blocks(internal_format, [width, height], blocks) {
@@ -215,7 +215,7 @@ impl Context {
         format: u32,
         blocks: &[u8],
     ) {
-        if !self.has_image(target) {
+        if !self.may_fill(target) {
             return;
         }
         if let Some(blocks) = self.last_blocks(format, [width, height], blocks) {

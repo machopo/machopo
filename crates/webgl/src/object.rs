@@ -1,6 +1,5 @@
-//! What a page makes with its context (Blink's `WebGLObject`s): buffers and shaders are
-//! here, the others have modules of their own. Each is one of the GPU process', by a
-//! number.
+//! What a page makes with its context (Blink's `WebGLObject`s): shaders are here, the
+//! others have modules of their own. Each is one of the GPU process', by a number.
 //!
 //! The page may delete one, or let go of it, which a GC finds out. A shader or a program
 //! that is deleted is there as long as a program has it, or the context draws with it:
@@ -10,8 +9,9 @@ use std::cell::{Cell, RefCell};
 use std::iter::repeat_n;
 use std::sync::{Arc, Mutex, PoisonError};
 
-use protocol::webgl::{BufferId, Command, Compiled, ShaderId};
+use protocol::webgl::{Command, Compiled, ShaderId};
 
+pub use crate::buffer::Buffer;
 pub use crate::framebuffer::{Framebuffer, Renderbuffer};
 pub use crate::program::{Program, UniformLocation};
 pub use crate::texture::Texture;
@@ -102,6 +102,11 @@ impl Context {
         false
     }
 
+    /// Whether `object` is there for the page still, in this context.
+    pub(crate) fn has(&self, object: &Object) -> bool {
+        !self.is_lost() && self.owns(object) && !object.is_gone()
+    }
+
     /// Whether `object` is of this context, and not of another.
     pub fn owns(&self, object: &Object) -> bool {
         Arc::ptr_eq(&self.let_go, &object.let_go)
@@ -139,88 +144,6 @@ impl Context {
     pub(crate) fn release(&mut self, object: &Object) {
         object.held.set(object.held.get().saturating_sub(1));
         self.end(object);
-    }
-}
-
-/// A `WebGLBuffer`.
-pub struct Buffer {
-    object: Object,
-    /// The target that it was first bound to, which stays its own: what indices are read
-    /// from is checked, and may be written by nothing else.
-    target: Cell<Option<u32>>,
-}
-
-impl Buffer {
-    fn id(&self) -> BufferId {
-        BufferId(self.object.number)
-    }
-
-    pub fn is_deleted(&self) -> bool {
-        self.object.is_deleted()
-    }
-}
-
-impl Context {
-    /// `createBuffer`. There is one also of a context that is lost, as of the other kinds,
-    /// for a page that doesn't expect none: it can't be used, also once there is another.
-    pub fn create_buffer(&mut self) -> Buffer {
-        let delete = |number| Command::DeleteBuffer {
-            buffer: BufferId(number),
-        };
-        let buffer = Buffer {
-            object: Object::new(self, delete),
-            target: Cell::new(None),
-        };
-        self.run(&Command::CreateBuffer {
-            buffer: buffer.id(),
-        });
-        buffer
-    }
-
-    /// `deleteBuffer`. Whether it is deleted now, and wasn't: whoever had it bound has
-    /// it no more.
-    pub fn delete_buffer(&mut self, buffer: &Buffer) -> bool {
-        self.delete(&buffer.object)
-    }
-
-    /// `isBuffer`: it is none before it is bound for the first time.
-    pub fn is_buffer(&self, buffer: &Buffer) -> bool {
-        self.has(&buffer.object) && buffer.target.get().is_some()
-    }
-
-    pub(crate) fn has(&self, object: &Object) -> bool {
-        !self.is_lost() && self.owns(object) && !object.is_gone()
-    }
-
-    /// Whether a buffer can be bound to `target`, which is wrong if not: ANGLE has more.
-    pub(crate) fn may_be_target(&mut self, target: u32) -> bool {
-        let is_one = matches!(target, gl::ARRAY_BUFFER | gl::ELEMENT_ARRAY_BUFFER);
-        if !is_one {
-            self.fail(gl::INVALID_ENUM);
-        }
-        is_one
-    }
-
-    /// `bindBuffer`. Whether `target` has `buffer` now.
-    pub fn bind_buffer(&mut self, target: u32, buffer: Option<&Buffer>) -> bool {
-        if let Some(buffer) = buffer
-            && !self.may_use(&buffer.object, gl::INVALID_OPERATION)
-        {
-            return false;
-        }
-        if !self.may_be_target(target) {
-            return false;
-        }
-        if let Some(buffer) = buffer {
-            if buffer.target.get().is_some_and(|first| first != target) {
-                self.fail(gl::INVALID_OPERATION);
-                return false;
-            }
-            buffer.target.set(Some(target));
-        }
-        let buffer = buffer.map(Buffer::id);
-        self.run(&Command::BindBuffer { target, buffer });
-        !self.is_lost()
     }
 }
 

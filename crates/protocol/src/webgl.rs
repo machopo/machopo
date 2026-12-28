@@ -42,9 +42,9 @@ pub const MAX_DATA_BYTES: usize = 512 << 10;
 /// [`on_the_way`] counts: whoever has more waits.
 pub const MAX_BYTES_ON_THE_WAY: usize = 2 * MAX_BATCH_BYTES;
 
-/// The most bytes of pixels that a page is told at a time, which waits for as many: more are
-/// asked for in several.
-pub const MAX_PIXEL_BYTES: usize = 8 << 20;
+/// The most bytes of pixels or of a buffer that a page is told at a time, which waits for as
+/// many: more are asked for in several.
+pub const MAX_READ_BYTES: usize = 8 << 20;
 
 /// What a message with so many bytes of commands counts for, of what may be on the
 /// way: a little more than those, as an empty one isn't free.
@@ -69,6 +69,10 @@ const MAX_ATTRIBUTES: usize = 256;
 /// The most uniforms of a program that a page hears of: more than there are in any, with four
 /// numbers in each of the 4096 rows that ANGLE has at most for either shader.
 const MAX_UNIFORMS: usize = 32 << 10;
+
+/// The most blocks of uniforms of a program that a page hears of: ANGLE has at most 60 for
+/// both shaders.
+const MAX_UNIFORM_BLOCKS: usize = 64;
 
 /// The most of a text that a page hears that is neither a name nor what was said of its own
 /// source: a shader as the driver takes it is several times as long as that was.
@@ -205,6 +209,17 @@ pub enum Question {
         program: ProgramId,
         name: BoundedString<MAX_NAME_BYTES>,
     },
+    /// `getBufferSubData`: once the GPU has written them.
+    BufferBytes(BytesOf),
+}
+
+/// Which bytes a page asks for, of the buffer that is bound to `target`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, MaxWireLen)]
+pub struct BytesOf {
+    pub target: u32,
+    pub offset: i64,
+    /// How many: no more than [`MAX_READ_BYTES`].
+    pub bytes: u32,
 }
 
 /// What a page asks for that is a text.
@@ -228,7 +243,7 @@ pub struct PixelsOf {
     pub format: u32,
     pub kind: u32,
     /// How many bytes those are, one row after another with nothing between them: no more
-    /// than [`MAX_PIXEL_BYTES`].
+    /// than [`MAX_READ_BYTES`].
     pub bytes: u32,
 }
 
@@ -258,6 +273,14 @@ pub enum Numbers {
     OfAttachment { attachment: u32, name: u32 },
     /// `checkFramebufferStatus`'.
     StatusOfFramebuffer,
+    /// `getIndexedParameter`'s, of the `index`th of what the name says.
+    OfIndexed { name: u32, index: u32 },
+    /// `getActiveUniformBlockParameter`'s that change after the program is linked.
+    OfUniformBlock {
+        program: ProgramId,
+        block: u32,
+        name: u32,
+    },
 }
 
 /// The GPU process -> a renderer process
@@ -278,7 +301,7 @@ pub enum WebGlClientMsg {
     /// room is taken by what it is done with.
     Taken { bytes: u32 },
     /// To the one question that it was asked.
-    /// @boundary size=bounded(33MiB); reply=none; retain=none; auth=none
+    /// @boundary size=bounded(44MiB); reply=none; retain=none; auth=none
     Answer(Answer),
     /// It draws nothing any more, or there never was one: a GPU was reset, or
     /// what it was sent can't be. It says nothing more, and a question that it was
@@ -303,6 +326,9 @@ pub enum Answer {
     Linked(Linked),
     Pixels(Pixels),
     Text(Text),
+    /// As many as were asked for ([`BytesOf::bytes`]): none if the buffer hasn't all of
+    /// them, or there is no buffer.
+    BufferBytes(Option<BoundedBigBuffer<MAX_READ_BYTES>>),
 }
 
 /// The pixels that a page asked for.
@@ -313,7 +339,7 @@ pub struct Pixels {
     pub columns: u32,
     pub rows: u32,
     /// As many as were asked for ([`PixelsOf::bytes`]).
-    pub bytes: BoundedBigBuffer<MAX_PIXEL_BYTES>,
+    pub bytes: BoundedBigBuffer<MAX_READ_BYTES>,
 }
 
 /// The most numbers that there are of one name: a matrix's.
@@ -354,6 +380,38 @@ pub struct Linked {
     pub attributes: BoundedVec<ActiveInfo, MAX_ATTRIBUTES>,
     /// The same for all vertices, and there for both shaders.
     pub uniforms: BoundedVec<ActiveInfo, MAX_UNIFORMS>,
+    /// Where each of `uniforms` is in its block, if the context is one of WebGL 2's: else
+    /// there are none.
+    pub places: BoundedVec<UniformPlace, MAX_UNIFORMS>,
+    /// Uniforms that are read from buffers, neither in WebGL 1.
+    pub blocks: BoundedVec<UniformBlock, MAX_UNIFORM_BLOCKS>,
+}
+
+/// Where a uniform is in the buffer that its block is read from, in bytes. The numbers are -1
+/// if it is in no block.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, MaxWireLen)]
+pub struct UniformPlace {
+    /// Of an array of blocks, the first.
+    pub block: i32,
+    pub offset: i32,
+    /// From one of an array to the next: 0 if it is none.
+    pub array_stride: i32,
+    /// From a matrix' column to the next, or from its row: 0 if it is none.
+    pub matrix_stride: i32,
+    pub is_row_major: bool,
+}
+
+/// Uniforms that a program reads from a buffer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, MaxWireLen)]
+pub struct UniformBlock {
+    /// Each of an array is one, with its index at the end.
+    pub name: BoundedString<MAX_NAME_BYTES>,
+    /// How many bytes of the buffer it takes.
+    pub size: i32,
+    pub in_vertex_shader: bool,
+    pub in_fragment_shader: bool,
+    /// Which of [`Linked::uniforms`] it has.
+    pub uniforms: BoundedVec<u32, MAX_UNIFORMS>,
 }
 
 /// One of a program's attributes or uniforms (`WebGLActiveInfo`, and where it is).

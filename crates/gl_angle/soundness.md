@@ -39,6 +39,7 @@ ANGLE 和驅動自己的記憶體錯誤（編譯惡意的 shader 時越界）不
 | A16 | `eglCreateDeviceANGLE` 拿到的 `ID3D11Device`，它先 `QueryInterface` 查過再拿一個自己的 reference。用這個 EGLDevice 開的 display 一直拿著它，所以這裡從不叫 `eglReleaseDeviceANGLE`；`eglQueryDeviceAttribEXT` 給的是那個 device 的位址，不加 reference（只有 Windows） | `libANGLE/renderer/d3d/d3d11/Device11.cpp` 的 `Device11::Device11`、`getAttribute`，`libANGLE/Display.cpp` 的 `Display::GetDisplayFromDevice`。測試 `angle_draws_by_the_device_that_it_is_given` |
 | A17 | `EGL_D3D11_TEXTURE_ANGLE` 的 buffer 是一個 D3D11 texture 的位址；`eglCreateImage` 查它是不是同一個 device 的、格式認不認得，不對是錯誤，然後拿一個 reference。`glEGLImageTargetTexture2DOES` 之後 texture 自己留著（只有 Windows） | `renderer/d3d/d3d11/Renderer11.cpp` 的 `getD3DTextureInfo`、`ExternalImageSiblingImpl11.cpp`。測試 `nothing_of_anothers_is_kept` |
 | A18 | D3D11 的後端一收到畫圖的指令就告訴 immediate context，不自己留著；`glFlush` 是它的 `Flush`。在它上面多做「清一張 texture」「設 fence」不改 ANGLE 以為設好的狀態（只有 Windows） | `renderer/d3d/d3d11/Context11.cpp` 的 `drawArrays`、`flush`，`StateManager11` 只記自己設的。測試 `a_fence_is_set_once_what_was_asked_for_is_done` |
+| A19 | `glMapBufferRange` 只要讀（`GL_MAP_READ_BIT`）時，給的是 null（同時記一個錯誤），或 `length` 個位元組的開頭：範圍都在緩衝區裡，GPU 要寫的都寫完了，到 `glUnmapBuffer` 為止都在。`length` 是 0 時是錯誤 | `libANGLE/validationES.cpp` 的 `ValidateMapBufferRangeBase`、`libANGLE/Buffer.cpp` 的 `Buffer::mapRange`、`renderer/vulkan/BufferVk.cpp` 的 `mapRangeImpl` |
 
 ## 我們守的
 
@@ -47,7 +48,7 @@ ANGLE 和驅動自己的記憶體錯誤（編譯惡意的 shader 時越界）不
 | I1 | 函式庫和綁定是同一次編的 | 在同一個壓縮檔裡，SHA-256 相符才解開 |
 | I2 | 拿著 `Current` 的時候，它的 context 就是這條 thread 現在的 | 改「現在的」只有兩個地方：`Context::make_current` 只由 `Display::make_current` 叫，它借走 `&mut Display` 和 `&mut Context`，到 `Current` 放掉為止，所以同時只有一個；`Context::drop` 只在自己是現在的時候才放開，而有 `Current` 的 context 被借著，丟不掉。`Display` 一個 process 只有一個（`OPEN`），三個型別都不是 `Send`，所以都在同一條 thread 上 |
 | I3 | display 一直是開著的 | 開了就不關：沒有 `eglTerminate`。所以 `Context` 裡的 display 一直有效 |
-| I4 | 收數字的函式沒有收位址 | `of_numbers!` 的參數都經過 `Number::gl`，只有 `u32`、`i32`、`f32` 和 `bool` 有，`bool` 變成 0 或 1 |
+| I4 | 收數字的函式沒有收位址 | `of_numbers!` 的參數都經過 `Number::gl`，只有 `u32`、`i32`、`i64`、`f32` 和 `bool` 有，`bool` 變成 0 或 1 |
 | I5 | 說的長度不比 slice 長，也不是負的 | 從 `len()` 用 `try_from` 轉，放不下時變小（`i32::MAX`、0）。`glShaderSource` 的長度是負的時候會去找 NUL |
 | I6 | 每個 context 都照 WebGL 的規則、關掉程式自己的陣列、沒寫過的記憶體清成 0。`Dmabuf` 的記憶體 ANGLE 不會自己清，裡面可能是別人留下的，匯入時清（A13）；`ID3D11Texture2D` 也是，用 `ClearRenderTargetView`（A18）。`MTLTexture` 的這裡不清：由配的人清（`viz_platform` 的 `SharedTextures::make`） | 只有 `Context::new` 建 context，屬性是固定的一份（`attributes`）；匯入 `Dmabuf` 和 `ID3D11Texture2D` 各只有 `create_texture_in` 一個地方，清完才把 texture 交出去 |
 | I7 | `Dmabuf` 的像素那一塊每一列都在記憶體裡，其他塊的開頭也在；modifier 是 ANGLE 不會看成另一個的 | `Dmabuf::attributes` 先查，不對就不告訴 ANGLE |
@@ -81,13 +82,16 @@ ANGLE 和驅動自己的記憶體錯誤（編譯惡意的 shader 時越界）不
 | `current.rs` | `buffer_data`、`buffer_sub_data`、`shader_source`、`tex_image_2d`、`tex_sub_image_2d` | I2、I5，A2、A3；綁了緩衝區時照 A5，slice 的位址是距離，最多讀到緩衝區自己的內容。每列從哪裡開始（`pixel_store_i` 設的）算在 A2 比的大小裡 |
 | `current.rs` | `compressed_tex_image_2d`、`compressed_tex_sub_image_2d` | I2、I5，A3、A5；`imageSize` 要和格式、寬高算出來的一樣才讀（`libANGLE/validationES2.cpp` 的 `ValidateCompressedTexImage`、`ValidateCompressedTexSubImage`），而它不比 slice 長 |
 | `current.rs` | `buffer_data_of_zeros` | I2，A1；位址是 null，沒有東西要讀，緩衝區由 ANGLE 清成 0（I6） |
+| `current.rs` | `get_buffer_sub_data` | I2、I5，A19；讀的位址只在這個函式裡，複製完就 unmap，不給出去。中間沒有別的指令：`Current` 借著 context，別的 context 碰不到它的緩衝區（A9）。null 時不讀 |
 | `current.rs` | `get_active_attribs`、`get_active_uniforms`（`active`） | I2；名字最多寫 `longest` 個位元組，連同 NUL（`libANGLE/ProgramExecutable.cpp` 的 `CopyStringToBuffer`），緩衝區剛好那麼長，負的當成 0；另外兩個各寫一個數字。之後自己找 NUL，拿來問位置的就是那一段。叫的是兩個函式裡的哪一個由參數給，`active` 不公開，給它的只有這兩個 |
 | `current.rs` | `uniforms!`、`matrix_uniforms!` | I2、I5，A3：最多讀 `count` 個，一個有幾個數字由 slice 的型別說。program 沒有那麼多時 ANGLE 讀少一點；`location` 不對或型別不合是錯誤（A1） |
+| `current.rs` | `get_uniform_places` | I2、I5，A3；讀 `count` 個號碼，每個寫一個數字（`libANGLE/Context.cpp` 的 `Context::getActiveUniformsiv`），兩個 `Vec` 一樣長。沒有 `RobustANGLE` 版 |
+| `current.rs` | `get_uniform_blocks` | I2；名字最多寫 `longest` 個位元組，連同 NUL（`libANGLE/ProgramExecutable.cpp` 的 `GetInterfaceBlockName`），緩衝區剛好那麼長，之後自己找 NUL。其餘的數字經過 `get_uniform_block_integers` |
 | `current.rs` | `bind_attrib_location`、`get_frag_data_location` | I2，A3；名字以 NUL 結尾，自己裡面有 NUL 的不叫 |
 | `current.rs` | `draw_elements`、`draw_elements_instanced`、`draw_range_elements` | I2、I6，A4、A10；位址沒有 provenance，只是數字。`draw_range_elements` 的範圍是網頁說的，不可信：ANGLE 只比兩個數的大小（`libANGLE/validationES3.cpp` 的 `ValidateDrawRangeElements`），緩衝區裡實際的數字照 `draw_elements` 的做法擋 |
 | `current.rs` | `multi_draw_arrays`、`multi_draw_arrays_instanced`、`multi_draw_elements`、`multi_draw_elements_instanced` | I2、I6，A3、A4、A10；畫幾次是最短的那個清單的長度，每個清單 ANGLE 剛好讀那麼多個（`libANGLE/validationES2.cpp` 的 `ValidateMultiDrawArraysANGLE` 等四個，和 `libANGLE/Context.cpp` 的 `Context::multiDrawArrays` 等四個）。清單裡的位址同上一列 |
 | `current.rs` | `draw_buffers` | I2、I5，A3 |
-| `current.rs` | `get_integers`、`get_long_integers`、`get_floats`、`get_buffer_integers`、`get_vertex_attrib_integers`、`get_vertex_attrib_pure_integers`、`get_vertex_attrib_floats`、`get_uniform_integers`、`get_uniform_unsigned_integers`、`get_uniform_floats`、`get_tex_integers`、`get_tex_floats`、`get_tex_level_integers`、`get_renderbuffer_integers`、`get_framebuffer_attachment_integers`（`written`） | I2、I5，A2：放不下是錯誤。有多大是數字的個數，只有 `glGetUniform*vRobustANGLE` 要的是位元組（`validationES.cpp` 的 `ValidateSizedGetUniform`），所以乘 4。有幾個另外寫到一個自己的 `i32`，只拿來說寫了多少，不比 slice 長 |
+| `current.rs` | `get_integers`、`get_long_integers`、`get_floats`、`get_indexed_integers`、`get_uniform_block_integers`、`get_buffer_integers`、`get_vertex_attrib_integers`、`get_vertex_attrib_pure_integers`、`get_vertex_attrib_floats`、`get_uniform_integers`、`get_uniform_unsigned_integers`、`get_uniform_floats`、`get_tex_integers`、`get_tex_floats`、`get_tex_level_integers`、`get_renderbuffer_integers`、`get_framebuffer_attachment_integers`（`written`） | I2、I5，A2：放不下是錯誤。有多大是數字的個數，只有 `glGetUniform*vRobustANGLE` 要的是位元組（`validationES.cpp` 的 `ValidateSizedGetUniform`），所以乘 4。有幾個另外寫到一個自己的 `i32`，只拿來說寫了多少，不比 slice 長 |
 | `current.rs` | `get_vertex_attrib_offset` | I2，A2：說只放得下一個。寫回來的位址只當數字看（A4） |
 | `current.rs` | `get_shader_precision_format` | I2；最多寫兩個和一個數字，沒有 `RobustANGLE` 版，個數和參數無關（`libANGLE/Context.cpp` 的 `Context::getShaderPrecisionFormat`） |
 | `current.rs` | `read_pixels` | I2、I5，A2；綁了緩衝區時照 A5，不寫到 slice。讀到幾欄、幾列寫到自己的兩個 `i32`；framebuffer 外面的不寫，所以 slice 原本是什麼就是什麼 |
@@ -100,7 +104,7 @@ ANGLE 和驅動自己的記憶體錯誤（編譯惡意的 shader 時越界）不
 ## 加函式時
 
 1. **它收位址嗎？** 收的話：讀還是寫、最多幾個位元組、誰決定（A2 有沒有 `RobustANGLE` 版）、呼叫完還留不留著（A3）、綁了哪個緩衝區時變成距離（A5）。
-2. **它給位址嗎？**（`glMapBufferRange`、`glFenceSync`）不能直接給出去：什麼時候失效、給錯會怎樣，都要由型別守住。
+2. **它給位址嗎？**（`glMapBufferRange`、`glFenceSync`）不能直接給出去：在同一個函式裡用完（`get_buffer_sub_data`），或者什麼時候失效、給錯會怎樣，都由型別守住。
 3. **它寫幾個數字是參數決定的嗎？**（`glGet*v`）只用 `RobustANGLE` 版。
 4. 更新上面的表。
 

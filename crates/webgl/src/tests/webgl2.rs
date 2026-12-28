@@ -106,8 +106,32 @@ fn a_slice_is_of_those_from_its_offset_on() {
     assert_eq!(of(4, 0), None);
     assert_eq!(of(3, 2), None);
     assert_eq!(of(5, 0), None);
-    assert_eq!(of(u32::MAX, u32::MAX), None);
+    assert_eq!(of(u64::MAX, u32::MAX), None);
     assert_eq!(Slice::ALL.of::<u8>(&[]), None);
+}
+
+/// Of an array's bytes, of which none is right as well.
+#[test]
+fn a_slices_bytes_are_of_whole_elements() {
+    let of = |offset, length, element, len| Slice { offset, length }.bytes(element, len);
+    assert_eq!(of(0, 0, 4, 12), Some(0..12));
+    assert_eq!(of(1, 0, 4, 12), Some(4..12));
+    assert_eq!(of(1, 1, 4, 12), Some(4..8));
+    assert_eq!(of(2, 1, 4, 12), Some(8..12));
+    assert_eq!(of(3, 0, 4, 12), Some(12..12));
+    assert_eq!(of(0, 0, 1, 0), Some(0..0));
+    for (offset, length, element) in [
+        (4, 0, 4),
+        (3, 1, 4),
+        (2, 2, 4),
+        (0, 4, 4),
+        (13, 0, 1),
+        (u64::MAX, 0, 1),
+        (u64::MAX / 4 + 1, 1, 4),
+        (u64::MAX / 4, u32::MAX, 4),
+    ] {
+        assert_eq!(of(offset, length, element, 12), None, "{offset} {length}");
+    }
 }
 
 #[test]

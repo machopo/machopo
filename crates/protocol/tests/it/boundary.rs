@@ -42,10 +42,10 @@ use protocol::viz::{
 };
 use protocol::webdriver::WebDriverCommand;
 use protocol::webgl::{
-    ActiveInfo, Answer, Command, Compiled, Created, DrawingBufferAttributes, Extension, FromWebGl,
-    Limits, Linked, Log, MAX_BATCH_BYTES, Numbers, Pixels, PixelsOf, ProgramId, Question, ShaderId,
-    Text, TextOf, ToWebGl, WebGl2Limits, WebGlClientMsg, WebGlContextId, WebGlMsg, WebGlPictureId,
-    WebGlVersion, commands, push,
+    ActiveInfo, Answer, BytesOf, Command, Compiled, Created, DrawingBufferAttributes, Extension,
+    FromWebGl, Limits, Linked, Log, MAX_BATCH_BYTES, Numbers, Pixels, PixelsOf, ProgramId,
+    Question, ShaderId, Text, TextOf, ToWebGl, UniformBlock, UniformPlace, WebGl2Limits,
+    WebGlClientMsg, WebGlContextId, WebGlMsg, WebGlPictureId, WebGlVersion, commands, push,
 };
 use protocol::websocket::{WebSocketClientEvent, WebSocketHostRequest};
 use protocol::{
@@ -265,6 +265,20 @@ fn what_a_webgl_context_is_sent_and_says_round_trips() {
             name: 0x8CD0,
         })),
         WebGlMsg::Ask(Question::Integers(Numbers::StatusOfFramebuffer)),
+        WebGlMsg::Ask(Question::Integers(Numbers::OfIndexed {
+            name: 0x8A29,
+            index: 71,
+        })),
+        WebGlMsg::Ask(Question::Integers(Numbers::OfUniformBlock {
+            program: ProgramId(2),
+            block: 1,
+            name: 0x8A3F,
+        })),
+        WebGlMsg::Ask(Question::BufferBytes(BytesOf {
+            target: 0x8892,
+            offset: i64::MIN,
+            bytes: u32::MAX,
+        })),
         WebGlMsg::Ask(Question::Pixels(PixelsOf {
             x: i32::MIN,
             y: -1,
@@ -316,6 +330,20 @@ fn what_a_webgl_context_is_sent_and_says_round_trips() {
         is_antialiased: true,
     };
     let log = Log::new("ERROR: 0:1: 'x' : syntax error");
+    let place = UniformPlace {
+        block: 0,
+        offset: 16,
+        array_stride: 32,
+        matrix_stride: -1,
+        is_row_major: true,
+    };
+    let block = UniformBlock {
+        name: BoundedString::try_new("Lights[1]").unwrap(),
+        size: 64,
+        in_vertex_shader: false,
+        in_fragment_shader: true,
+        uniforms: BoundedVec::try_new(vec![0]).unwrap(),
+    };
     for msg in [
         WebGlClientMsg::Taken { bytes: 1 << 20 },
         WebGlClientMsg::Answer(Answer::Created(Box::new(created))),
@@ -337,7 +365,13 @@ fn what_a_webgl_context_is_sent_and_says_round_trips() {
             log,
             attributes: BoundedVec::try_new(vec![attribute]).unwrap(),
             uniforms: BoundedVec::try_new(vec![uniform]).unwrap(),
+            places: BoundedVec::try_new(vec![place]).unwrap(),
+            blocks: BoundedVec::try_new(vec![block]).unwrap(),
         })),
+        WebGlClientMsg::Answer(Answer::BufferBytes(None)),
+        WebGlClientMsg::Answer(Answer::BufferBytes(Some(
+            BoundedBigBuffer::try_new(vec![3, 2, 1]).unwrap(),
+        ))),
         WebGlClientMsg::Answer(Answer::Pixels(Pixels {
             columns: 1,
             rows: u32::MAX,

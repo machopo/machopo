@@ -2,7 +2,7 @@
 
 use std::ffi::{CStr, CString, c_char, c_void};
 use std::marker::PhantomData;
-use std::ptr::{null, null_mut, without_provenance};
+use std::ptr::{copy_nonoverlapping, null, null_mut, without_provenance};
 
 use crate::context::{Context, WebGl};
 use crate::display::Display;
@@ -41,7 +41,7 @@ macro_rules! numbers {
     )*};
 }
 
-numbers! { u32 i32 f32 }
+numbers! { u32 i32 i64 f32 }
 
 impl Number for bool {
     type Gl = ffi::GLboolean;
@@ -145,6 +145,11 @@ impl<'a> Current<'a> {
         active_texture(unit: u32) = glActiveTexture;
         attach_shader(program: u32, shader: u32) = glAttachShader;
         bind_buffer(target: u32, buffer: u32) = glBindBuffer;
+        /// All of the buffer is the one that is bound to `target` as its `index`, and the one
+        /// that is bound to it at all.
+        bind_buffer_base(target: u32, index: u32, buffer: u32) = glBindBufferBase;
+        /// As `bind_buffer_base`, `size` of its bytes from `offset` on.
+        bind_buffer_range(target: u32, index: u32, buffer: u32, offset: i64, size: i64) = glBindBufferRange;
         bind_framebuffer(target: u32, framebuffer: u32) = glBindFramebuffer;
         bind_renderbuffer(target: u32, renderbuffer: u32) = glBindRenderbuffer;
         bind_texture(target: u32, texture: u32) = glBindTexture;
@@ -167,6 +172,9 @@ impl<'a> Current<'a> {
         copy_tex_image_2d(target: u32, level: i32, internal_format: u32, x: i32, y: i32, width: i32, height: i32, border: i32) = glCopyTexImage2D;
         #[expect(clippy::too_many_arguments, reason = "OpenGL's own")]
         copy_tex_sub_image_2d(target: u32, level: i32, to_x: i32, to_y: i32, x: i32, y: i32, width: i32, height: i32) = glCopyTexSubImage2D;
+        /// Copies between the buffers that are bound to the two, or within the one that is
+        /// bound to both, if what is read isn't what is written.
+        copy_buffer_sub_data(read_target: u32, write_target: u32, read_offset: i64, write_offset: i64, size: i64) = glCopyBufferSubData;
         create_program() -> u32 = glCreateProgram;
         create_shader(kind: u32) -> u32 = glCreateShader;
         cull_face(mode: u32) = glCullFace;
@@ -215,6 +223,9 @@ impl<'a> Current<'a> {
         stencil_op_separate(face: u32, fail: u32, depth_fail: u32, depth_pass: u32) = glStencilOpSeparate;
         tex_parameter_f(target: u32, name: u32, value: f32) = glTexParameterf;
         tex_parameter_i(target: u32, name: u32, value: i32) = glTexParameteri;
+        /// The program reads its block `index` of uniforms from the buffer that is bound to
+        /// `GL_UNIFORM_BUFFER` as its `binding`.
+        uniform_block_binding(program: u32, index: u32, binding: u32) = glUniformBlockBinding;
         use_program(program: u32) = glUseProgram;
         validate_program(program: u32) = glValidateProgram;
         /// What a vertex shader reads as its input `index` while that isn't read from a
@@ -513,6 +524,29 @@ impl<'a> Current<'a> {
         unsafe { ffi::glBufferSubData(target, offset, size, data.as_ptr().cast()) }
     }
 
+    /// Copies the bytes of `target`'s buffer from `offset` on to `bytes`, once the GPU is
+    /// done with them. Whether it did: it is an error if they aren't all there, or `bytes` is
+    /// none.
+    pub fn get_buffer_sub_data(&mut self, target: u32, offset: i64, bytes: &mut [u8]) -> bool {
+        // A slice is never longer.
+        let size = ffi::GLsizeiptr::try_from(bytes.len()).unwrap_or(0);
+        // SAFETY: the context is current. ANGLE checks that the buffer has these bytes, and
+        // else gives no address.
+        let from = unsafe { ffi::glMapBufferRange(target, offset, size, ffi::GL_MAP_READ_BIT) };
+        if from.is_null() {
+            return false;
+        }
+        // SAFETY: ANGLE gave where the `size` bytes are, which are there till the buffer is
+        // unmapped, below. It waited till the GPU had written them, and only this thread has
+        // the GPU do anything with the buffer. `bytes` has room for as many, and is none of
+        // them.
+        unsafe { copy_nonoverlapping(from.cast(), bytes.as_mut_ptr(), bytes.len()) };
+        // Nothing was written that could be lost now.
+        // SAFETY: the context is current. All that is given is a number.
+        unsafe { ffi::glUnmapBuffer(target) };
+        true
+    }
+
     /// What the vertex shader of the program, which is linked, reads of each vertex: all of
     /// its `GL_ACTIVE_ATTRIBUTES`, and where they are.
     pub fn get_active_attribs(&mut self, program: u32) -> Vec<ActiveInfo> {
@@ -534,6 +568,78 @@ impl<'a> Current<'a> {
             // SAFETY: as in `get_active_attribs`.
             unsafe { ffi::glGetUniformLocation(program, name.as_ptr()) }
         })
+    }
+
+    /// Where each of the program's uniforms is, in the order of
+    /// [`get_active_uniforms`](Self::get_active_uniforms): OpenGL ES 3's.
+    pub fn get_uniform_places(&mut self, program: u32) -> Vec<UniformPlace> {
+        let count = self.get_program_parameter(program, ffi::GL_ACTIVE_UNIFORMS);
+        let all: Vec<u32> = (0..u32::try_from(count).unwrap_or(0)).collect();
+        let get = |name| {
+            let mut numbers = vec![0; all.len()];
+            let count = self::count(&all);
+            // SAFETY: the context is current. ANGLE reads `count` numbers of `all`, and writes
+            // one for each of them to `numbers`, which has room for as many.
+            unsafe {
+                let (all, numbers) = (all.as_ptr(), numbers.as_mut_ptr());
+                ffi::glGetActiveUniformsiv(program, count, all, name, numbers);
+            }
+            numbers
+        };
+        let blocks = get(ffi::GL_UNIFORM_BLOCK_INDEX);
+        let offsets = get(ffi::GL_UNIFORM_OFFSET);
+        let of_arrays = get(ffi::GL_UNIFORM_ARRAY_STRIDE);
+        let of_matrices = get(ffi::GL_UNIFORM_MATRIX_STRIDE);
+        let by_row = get(ffi::GL_UNIFORM_IS_ROW_MAJOR);
+        let numbers = blocks.into_iter().zip(offsets);
+        let strides = of_arrays.into_iter().zip(of_matrices);
+        let all = numbers.zip(strides).zip(by_row);
+        all.map(
+            |(((block, offset), (array_stride, matrix_stride)), by_row)| UniformPlace {
+                block,
+                offset,
+                array_stride,
+                matrix_stride,
+                is_row_major: by_row != 0,
+            },
+        )
+        .collect()
+    }
+
+    /// The program's blocks of uniforms: all of its `GL_ACTIVE_UNIFORM_BLOCKS`, once it is
+    /// linked. OpenGL ES 3's.
+    pub fn get_uniform_blocks(&mut self, program: u32) -> Vec<UniformBlock> {
+        let count = self.get_program_parameter(program, ffi::GL_ACTIVE_UNIFORM_BLOCKS);
+        let longest = ffi::GL_ACTIVE_UNIFORM_BLOCK_MAX_NAME_LENGTH;
+        let longest = self.get_program_parameter(program, longest);
+        let all = 0..u32::try_from(count).unwrap_or(0);
+        all.map(|block| {
+            let mut one = [0];
+            let mut number = |name| {
+                self.get_uniform_block_integers(program, block, name, &mut one);
+                one[0]
+            };
+            let size = number(ffi::GL_UNIFORM_BLOCK_DATA_SIZE);
+            let in_vertex_shader = number(ffi::GL_UNIFORM_BLOCK_REFERENCED_BY_VERTEX_SHADER);
+            let in_fragment_shader = number(ffi::GL_UNIFORM_BLOCK_REFERENCED_BY_FRAGMENT_SHADER);
+            let count = number(ffi::GL_UNIFORM_BLOCK_ACTIVE_UNIFORMS);
+            let mut uniforms = vec![0; usize::try_from(count).unwrap_or(0)];
+            let which = ffi::GL_UNIFORM_BLOCK_ACTIVE_UNIFORM_INDICES;
+            self.get_uniform_block_integers(program, block, which, &mut uniforms);
+            UniformBlock {
+                name: log(longest, |size, text| {
+                    // SAFETY: the context is current, and `text` has room for `size`.
+                    unsafe {
+                        ffi::glGetActiveUniformBlockName(program, block, size, null_mut(), text);
+                    }
+                }),
+                size,
+                in_vertex_shader: in_vertex_shader != 0,
+                in_fragment_shader: in_fragment_shader != 0,
+                uniforms: uniforms.into_iter().map(i32::cast_unsigned).collect(),
+            }
+        })
+        .collect()
     }
 
     /// Which of the colors that are drawn the output `name` of the program's fragment shader
@@ -610,6 +716,33 @@ impl<'a> Current<'a> {
         written(values, |room, count, values| {
             // SAFETY: as in `get_integers`.
             unsafe { ffi::glGetInteger64vRobustANGLE(name, room, count, values) }
+        })
+    }
+
+    /// As [`get_integers`](Self::get_integers), those of the `index`th of what `name` says.
+    pub fn get_indexed_integers(&mut self, name: u32, index: u32, values: &mut [i32]) -> usize {
+        written(values, |room, count, values| {
+            // SAFETY: as in `get_integers`.
+            unsafe { ffi::glGetIntegeri_vRobustANGLE(name, index, room, count, values) }
+        })
+    }
+
+    /// As [`get_integers`](Self::get_integers), those of the program's block `index` of
+    /// uniforms.
+    pub fn get_uniform_block_integers(
+        &mut self,
+        program: u32,
+        index: u32,
+        name: u32,
+        values: &mut [i32],
+    ) -> usize {
+        written(values, |room, count, values| {
+            // SAFETY: as in `get_integers`.
+            unsafe {
+                ffi::glGetActiveUniformBlockivRobustANGLE(
+                    program, index, name, room, count, values,
+                );
+            }
         })
     }
 
@@ -1143,6 +1276,32 @@ pub struct ActiveInfo {
     pub kind: u32,
     /// Less than 0 if it is one of OpenGL's own.
     pub location: i32,
+}
+
+/// Where a uniform is in the buffer that its block is read from, in bytes. All but
+/// `is_row_major` are -1 if it is in none.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UniformPlace {
+    pub block: i32,
+    pub offset: i32,
+    /// How far on the next of an array is: 0 if it is none.
+    pub array_stride: i32,
+    /// How far on a matrix' next column is, or its next row: 0 if it is none.
+    pub matrix_stride: i32,
+    pub is_row_major: bool,
+}
+
+/// Uniforms that a program reads from a buffer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UniformBlock {
+    /// With its index at the end if it is one of an array.
+    pub name: String,
+    /// How many bytes of the buffer it takes.
+    pub size: i32,
+    pub in_vertex_shader: bool,
+    pub in_fragment_shader: bool,
+    /// Which of the program's uniforms are in it: the same ones in each of an array.
+    pub uniforms: Vec<u32>,
 }
 
 /// Distances into a buffer, as OpenGL has them.

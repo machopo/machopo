@@ -12,6 +12,19 @@ pub const ARRAY_BUFFER: u32 = 0x8892;
 pub const ELEMENT_ARRAY_BUFFER: u32 = 0x8893;
 pub const ARRAY_BUFFER_BINDING: u32 = 0x8894;
 pub const ELEMENT_ARRAY_BUFFER_BINDING: u32 = 0x8895;
+/// The names of what is bound to these two, too.
+pub const COPY_READ_BUFFER: u32 = 0x8F36;
+pub const COPY_WRITE_BUFFER: u32 = 0x8F37;
+pub const PIXEL_PACK_BUFFER: u32 = 0x88EB;
+pub const PIXEL_PACK_BUFFER_BINDING: u32 = 0x88ED;
+pub const PIXEL_UNPACK_BUFFER: u32 = 0x88EC;
+pub const PIXEL_UNPACK_BUFFER_BINDING: u32 = 0x88EF;
+pub const TRANSFORM_FEEDBACK_BUFFER: u32 = 0x8C8E;
+pub const TRANSFORM_FEEDBACK_BUFFER_BINDING: u32 = 0x8C8F;
+pub const UNIFORM_BUFFER: u32 = 0x8A11;
+pub const UNIFORM_BUFFER_BINDING: u32 = 0x8A28;
+pub const UNIFORM_BUFFER_SIZE: u32 = 0x8A2A;
+pub const UNIFORM_BUFFER_START: u32 = 0x8A29;
 pub const CURRENT_PROGRAM: u32 = 0x8B8D;
 
 pub const FRAGMENT_SHADER: u32 = 0x8B30;
@@ -24,6 +37,23 @@ pub const ATTACHED_SHADERS: u32 = 0x8B85;
 pub const VALIDATE_STATUS: u32 = 0x8B83;
 pub const ACTIVE_ATTRIBUTES: u32 = 0x8B89;
 pub const ACTIVE_UNIFORMS: u32 = 0x8B86;
+pub const ACTIVE_UNIFORM_BLOCKS: u32 = 0x8A36;
+
+// What a page is told of uniforms, and of the blocks that some are in.
+pub const INVALID_INDEX: u32 = u32::MAX;
+pub const UNIFORM_ARRAY_STRIDE: u32 = 0x8A3C;
+pub const UNIFORM_BLOCK_ACTIVE_UNIFORMS: u32 = 0x8A42;
+pub const UNIFORM_BLOCK_ACTIVE_UNIFORM_INDICES: u32 = 0x8A43;
+pub const UNIFORM_BLOCK_BINDING: u32 = 0x8A3F;
+pub const UNIFORM_BLOCK_DATA_SIZE: u32 = 0x8A40;
+pub const UNIFORM_BLOCK_INDEX: u32 = 0x8A3A;
+pub const UNIFORM_BLOCK_REFERENCED_BY_FRAGMENT_SHADER: u32 = 0x8A46;
+pub const UNIFORM_BLOCK_REFERENCED_BY_VERTEX_SHADER: u32 = 0x8A44;
+pub const UNIFORM_IS_ROW_MAJOR: u32 = 0x8A3E;
+pub const UNIFORM_MATRIX_STRIDE: u32 = 0x8A3D;
+pub const UNIFORM_OFFSET: u32 = 0x8A3B;
+pub const UNIFORM_SIZE: u32 = 0x8A38;
+pub const UNIFORM_TYPE: u32 = 0x8A37;
 
 // The types of uniforms.
 pub const FLOAT: u32 = 0x1406;

@@ -167,6 +167,78 @@ fn a_page_draws_with_webgl_2() {
     assert!(browser.end().success());
 }
 
+/// Uniforms from a buffer that was copied from another, written as part of an array, and read
+/// back into one.
+#[test]
+fn a_page_draws_with_what_is_in_buffers() {
+    const DRAWS: &str = r#"
+        const canvas = Object.assign(document.createElement('canvas'), { width: 2, height: 1 });
+        const gl = canvas.getContext('webgl2');
+        const program = gl.createProgram();
+        for (const [kind, source] of [
+            [gl.VERTEX_SHADER, `#version 300 es
+                layout(std140) uniform Places { vec4 of[2]; };
+                flat out int which;
+                void main() {
+                    vec2 corner = vec2(gl_VertexID & 1, gl_VertexID >> 1);
+                    gl_Position = vec4(of[gl_InstanceID].xy + corner * vec2(1, 2), 0, 1);
+                    which = gl_InstanceID;
+                }`],
+            [gl.FRAGMENT_SHADER, `#version 300 es
+                precision mediump float;
+                layout(std140) uniform Dyes { vec4 dyes[2]; };
+                flat in int which;
+                out vec4 color;
+                void main() { color = dyes[which]; }`],
+        ]) {
+            const shader = gl.createShader(kind);
+            gl.shaderSource(shader, source);
+            gl.compileShader(shader);
+            gl.attachShader(program, shader);
+        }
+        gl.linkProgram(program);
+        gl.useProgram(program);
+        // A few bytes on some GPUs, and the places have 32.
+        const far = Math.max(gl.getParameter(gl.UNIFORM_BUFFER_OFFSET_ALIGNMENT), 32);
+        const memory = new Float32Array(far / 4 + 10);
+        memory.set([-1, -1, 0, 0, 0, -1, 0, 0], 2);
+        memory.set([1, 0, 0, 1, 0, 0, 1, 1], 2 + far / 4);
+        const [from, to] = [gl.createBuffer(), gl.createBuffer()];
+        gl.bindBuffer(gl.COPY_READ_BUFFER, from);
+        gl.bufferData(gl.COPY_READ_BUFFER, memory, gl.STATIC_DRAW, 2);
+        gl.bindBuffer(gl.UNIFORM_BUFFER, to);
+        gl.bufferData(gl.UNIFORM_BUFFER, far + 32, gl.STATIC_DRAW);
+        gl.copyBufferSubData(gl.COPY_READ_BUFFER, gl.UNIFORM_BUFFER, 0, 0, far + 32);
+        const [places, dyes] = ['Places', 'Dyes'].map(name => gl.getUniformBlockIndex(program, name));
+        gl.uniformBlockBinding(program, places, 3);
+        gl.uniformBlockBinding(program, dyes, 5);
+        gl.bindBufferBase(gl.UNIFORM_BUFFER, 3, to);
+        gl.bindBufferRange(gl.UNIFORM_BUFFER, 5, to, far, 32);
+        gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, 2);
+        const read = new Uint8Array(8);
+        gl.readPixels(0, 0, 2, 1, gl.RGBA, gl.UNSIGNED_BYTE, read);
+        const back = new Float32Array(6);
+        gl.getBufferSubData(gl.UNIFORM_BUFFER, far + 16, back, 1, 4);
+        const names = ['of', 'dyes[0]'];
+        const indices = gl.getUniformIndices(program, names);
+        return [gl.getProgramInfoLog(program), gl.getError(), [...read], [...back],
+                gl.getActiveUniforms(program, indices, gl.UNIFORM_ARRAY_STRIDE),
+                gl.getActiveUniforms(program, indices, gl.UNIFORM_BLOCK_INDEX).join() === [places, dyes].join(),
+                gl.getActiveUniformBlockParameter(program, places, gl.UNIFORM_BLOCK_DATA_SIZE),
+                gl.getIndexedParameter(gl.UNIFORM_BUFFER_START, 5) === far];
+    "#;
+    let server = server(&[("/", Route::ok("text/html", "<!DOCTYPE html>"))]);
+    let mut browser = Browser::start_with_args_and_env(&[GPU_PROCESS, "--webgl=any"], &[]);
+    let session = browser.attach();
+    browser.navigate(&session, &server.url("/"));
+    let said = script(&mut browser, &session, DRAWS, json!([])).unwrap();
+    let drawn = [[255, 0, 0, 255], [0, 0, 255, 255]].concat();
+    let back = json!([0, 0, 0, 1, 1, 0]);
+    let wanted = json!(["", 0, drawn, back, [16, 16], true, 32, true]);
+    assert_eq!(said, wanted);
+    assert!(browser.end().success());
+}
+
 /// A picture that takes several messages each way, upside down.
 #[test]
 fn a_page_reads_the_pixels_that_it_gave_a_texture() {

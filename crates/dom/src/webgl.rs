@@ -33,9 +33,17 @@ pub struct WebGlRenderingContext {
     has_drawn: Cell<bool>,
     // What is bound, by `WebGlBinding`.
     array_buffer: Member<WebGlObject>,
+    copy_read_buffer: Member<WebGlObject>,
+    copy_write_buffer: Member<WebGlObject>,
     framebuffer: Member<WebGlObject>,
+    pixel_pack_buffer: Member<WebGlObject>,
+    pixel_unpack_buffer: Member<WebGlObject>,
     program: Member<WebGlObject>,
     renderbuffer: Member<WebGlObject>,
+    transform_feedback_buffer: Member<WebGlObject>,
+    uniform_buffer: Member<WebGlObject>,
+    /// The buffers that uniforms are read from, each at its number.
+    uniform_buffers: Member<HeapVector<WebGlPart>>,
     /// The units with textures, by their numbers, till the last that had one.
     texture_units: Member<HeapVector<WebGlTextureUnit>>,
     /// None is `own_vertices`.
@@ -77,7 +85,7 @@ pub struct WebGlTextureUnit {
 pub struct WebGlObject {
     kind: External<WebGlObjectKind>,
     /// A program's shaders, by their kinds, and what a framebuffer has, by its attachment
-    /// points. None till there is one.
+    /// points. None till one was there.
     parts: Member<HeapVector<WebGlPart>>,
     /// A vertex array's.
     vertices: Member<WebGlVertices>,
@@ -147,12 +155,18 @@ pub struct WebGlShaderPrecisionFormat {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WebGlBinding {
     ArrayBuffer,
+    CopyReadBuffer,
+    CopyWriteBuffer,
     ElementArrayBuffer,
     /// None is the canvas.
     Framebuffer,
+    PixelPackBuffer,
+    PixelUnpackBuffer,
     /// What it draws with.
     Program,
     Renderbuffer,
+    TransformFeedbackBuffer,
+    UniformBuffer,
 }
 
 /// Which of a unit's textures.
@@ -187,9 +201,16 @@ impl<'gc> Cx<'_, 'gc> {
                 is_used: Cell::new(false),
                 has_drawn: Cell::new(false),
                 array_buffer: None,
+                copy_read_buffer: None,
+                copy_write_buffer: None,
                 framebuffer: None,
+                pixel_pack_buffer: None,
+                pixel_unpack_buffer: None,
                 program: None,
                 renderbuffer: None,
+                transform_feedback_buffer: None,
+                uniform_buffer: None,
+                uniform_buffers: Some(HeapVector::new(self.gc, 0)),
                 texture_units: Some(HeapVector::new(self.gc, 1)),
                 vertex_array: None,
                 vertices: Some(vertices),
@@ -221,16 +242,12 @@ impl<'gc> Cx<'_, 'gc> {
         });
         let vertices = self.create_webgl_vertices(count);
         let its = context.into_ref();
-        let bound = [
-            &its.array_buffer,
-            &its.framebuffer,
-            &its.program,
-            &its.renderbuffer,
-            &its.vertex_array,
-        ];
-        for bound in bound {
+        let others = [&its.framebuffer, &its.program, &its.renderbuffer];
+        let bound = webgl_buffers(context).into_iter().chain(others);
+        for bound in bound.chain([&its.vertex_array]) {
             bound.set(self.gc, None);
         }
+        self.webgl_uniform_buffers(context).clear(self.gc);
         its.vertices.set(self.gc, Some(vertices));
         its.own_vertices.set(self.gc, Some(vertices));
         self.webgl_texture_units(context).clear(self.gc);
@@ -530,13 +547,46 @@ impl<'gc> Cx<'_, 'gc> {
         let its = context.into_ref();
         match at {
             WebGlBinding::ArrayBuffer => &its.array_buffer,
+            WebGlBinding::CopyReadBuffer => &its.copy_read_buffer,
+            WebGlBinding::CopyWriteBuffer => &its.copy_write_buffer,
             WebGlBinding::ElementArrayBuffer => {
                 &self.webgl_vertices(context).into_ref().element_array_buffer
             }
             WebGlBinding::Framebuffer => &its.framebuffer,
+            WebGlBinding::PixelPackBuffer => &its.pixel_pack_buffer,
+            WebGlBinding::PixelUnpackBuffer => &its.pixel_unpack_buffer,
             WebGlBinding::Program => &its.program,
             WebGlBinding::Renderbuffer => &its.renderbuffer,
+            WebGlBinding::TransformFeedbackBuffer => &its.transform_feedback_buffer,
+            WebGlBinding::UniformBuffer => &its.uniform_buffer,
         }
+    }
+
+    /// The buffer that `context` reads the uniforms from that are bound as `index`.
+    pub fn webgl_uniform_buffer(
+        &self,
+        context: Gc<'gc, WebGlRenderingContext>,
+        index: u32,
+    ) -> Option<Gc<'gc, WebGlObject>> {
+        self.part_in(self.webgl_uniform_buffers(context), index)
+    }
+
+    /// `index` is one of those that `context` has: OpenGL's limit is what bounds it.
+    pub fn set_webgl_uniform_buffer(
+        &self,
+        context: Gc<'gc, WebGlRenderingContext>,
+        index: u32,
+        buffer: Option<Gc<'gc, WebGlObject>>,
+    ) {
+        self.set_part_in(self.webgl_uniform_buffers(context), index, buffer);
+    }
+
+    fn webgl_uniform_buffers(
+        &self,
+        context: Gc<'gc, WebGlRenderingContext>,
+    ) -> Gc<'gc, HeapVector<WebGlPart>> {
+        let buffers = context.uniform_buffers.get(self.gc);
+        buffers.expect("a context's uniform buffers")
     }
 
     /// The texture that the unit `unit` of `context` has.
@@ -644,7 +694,8 @@ impl<'gc> Cx<'_, 'gc> {
         };
         match self.webgl_object_kind(object) {
             WebGlObjectKind::Buffer(_) => {
-                unbind(&context.array_buffer);
+                webgl_buffers(context).into_iter().for_each(unbind);
+                self.remove_from(self.webgl_uniform_buffers(context), object);
                 unbind(&self.webgl_vertices(context).element_array_buffer);
                 let attributes = self.webgl_attributes(context);
                 for index in 0..attributes.len() {
@@ -686,9 +737,13 @@ impl<'gc> Cx<'_, 'gc> {
         object: Gc<'gc, WebGlObject>,
     ) {
         let framebuffer = context.framebuffer.get(self.gc);
-        let Some(parts) = framebuffer.and_then(|framebuffer| framebuffer.parts.get(self.gc)) else {
-            return;
-        };
+        if let Some(parts) = framebuffer.and_then(|framebuffer| framebuffer.parts.get(self.gc)) {
+            self.remove_from(parts, object);
+        }
+    }
+
+    /// None of `parts` is `object` any more.
+    fn remove_from(&self, parts: Gc<'gc, HeapVector<WebGlPart>>, object: Gc<'gc, WebGlObject>) {
         for index in (0..parts.len()).rev() {
             let part = parts.get(self.gc, index);
             let part = part.and_then(|part| part.object.get(self.gc));
@@ -712,8 +767,7 @@ impl<'gc> Cx<'_, 'gc> {
         object: Gc<'gc, WebGlObject>,
         at: u32,
     ) -> Option<Gc<'gc, WebGlObject>> {
-        let (parts, index) = self.webgl_part_index(object, at)?;
-        parts.get(self.gc, index)?.object.get(self.gc)
+        self.part_in(object.parts.get(self.gc)?, at)
     }
 
     /// `object` has `part` at `at`, and nothing else there.
@@ -723,34 +777,54 @@ impl<'gc> Cx<'_, 'gc> {
         at: u32,
         part: Option<Gc<'gc, WebGlObject>>,
     ) {
-        if let Some((parts, index)) = self.webgl_part_index(object, at) {
-            parts.remove(self.gc, index);
-        }
-        let Some(part) = part else {
-            return;
-        };
         let parts = object.parts.get(self.gc).unwrap_or_else(|| {
             // As many as a program has.
             let parts = HeapVector::new(self.gc, 2);
             object.parts.set(self.gc, Some(parts));
             parts
         });
-        let part = WebGlPartInit {
-            at,
-            object: Some(part),
-        };
-        parts.push(self.gc, self.gc.alloc_in(&sites::OTHER, part));
+        self.set_part_in(parts, at, part);
     }
 
-    /// Where the list of what `object` has has that at `at`.
-    fn webgl_part_index(
+    /// The object of `parts` that is at `at`.
+    fn part_in(
         &self,
-        object: Gc<'gc, WebGlObject>,
+        parts: Gc<'gc, HeapVector<WebGlPart>>,
         at: u32,
-    ) -> Option<(Gc<'gc, HeapVector<WebGlPart>>, usize)> {
-        let parts = object.parts.get(self.gc)?;
-        let is_there = |index: &usize| parts.get(self.gc, *index).is_some_and(|part| part.at == at);
-        Some((parts, (0..parts.len()).find(is_there)?))
+    ) -> Option<Gc<'gc, WebGlObject>> {
+        let (_, part) = self.find_part(parts, at)?;
+        part.object.get(self.gc)
+    }
+
+    /// `object` is what `parts` have at `at` from now on.
+    fn set_part_in(
+        &self,
+        parts: Gc<'gc, HeapVector<WebGlPart>>,
+        at: u32,
+        object: Option<Gc<'gc, WebGlObject>>,
+    ) {
+        match (self.find_part(parts, at), object) {
+            (Some((index, _)), None) => {
+                parts.remove(self.gc, index);
+            }
+            // Pages bind others there again and again.
+            (Some((_, part)), Some(_)) => part.object.set(self.gc, object),
+            (None, Some(_)) => {
+                let part = WebGlPartInit { at, object };
+                parts.push(self.gc, self.gc.alloc_in(&sites::OTHER, part));
+            }
+            (None, None) => {}
+        }
+    }
+
+    fn find_part(
+        &self,
+        parts: Gc<'gc, HeapVector<WebGlPart>>,
+        at: u32,
+    ) -> Option<(usize, Gc<'gc, WebGlPart>)> {
+        let mut all =
+            (0..parts.len()).filter_map(|index| Some((index, parts.get(self.gc, index)?)));
+        all.find(|(_, part)| part.at == at)
     }
 
     pub fn create_webgl_uniform_location(
@@ -849,6 +923,20 @@ impl<'gc> Cx<'_, 'gc> {
 /// How many attributes a vertex of `context`'s may have.
 fn attributes_of_each(context: &webgl::Context) -> usize {
     usize::try_from(context.limits().max_vertex_attribs).unwrap_or(0)
+}
+
+/// Where `context` has buffers bound, but for the one that its vertices have.
+fn webgl_buffers<'gc>(context: Gc<'gc, WebGlRenderingContext>) -> [&'gc Member<WebGlObject>; 7] {
+    let its = context.into_ref();
+    [
+        &its.array_buffer,
+        &its.copy_read_buffer,
+        &its.copy_write_buffer,
+        &its.pixel_pack_buffer,
+        &its.pixel_unpack_buffer,
+        &its.transform_feedback_buffer,
+        &its.uniform_buffer,
+    ]
 }
 
 fn webgl_unit_texture<'gc>(

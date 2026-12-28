@@ -1,10 +1,251 @@
 //! What `WebGL2RenderingContext` has and WebGL 1's hasn't. (Those that WebGL 1 has by an
 //! extension are in [`super::extension`].)
 
-use webgl::{Command, Plain, Slice, UniformKind, gl};
+use dom::WebGlBinding;
+use webgl::{Command, Plain, ReadBack, Slice, UniformKind, gl};
 
-use super::{ApiCx, ApiError, Context, Location, Object, draw, fail, program_of, set_uniform};
-use crate::typed::{NumberListTaken, NumberVec, OpFront};
+use super::{
+    ApiCx, ApiError, Context, Location, Object, buffer_binding, buffer_of, draw, fail,
+    object_or_null, program_of, set_uniform,
+};
+use crate::DomStr;
+use crate::typed::{NumberListTaken, NumberVec, OpFront, ViewTaken, WebGlParameterRet};
+
+// Buffers.
+
+/// Which elements of an array a page means that says from which one on, and how many. One
+/// before the first is as wrong as one beyond the last.
+fn slice(offset: i64, length: u32) -> Slice {
+    let offset = u64::try_from(offset).unwrap_or(u64::MAX);
+    Slice { offset, length }
+}
+
+/// `bufferData` of a part of an array.
+#[expect(clippy::too_many_arguments, reason = "WebGL's")]
+pub(crate) fn buffer_data<'gc, O: OpFront>(
+    op: &mut O,
+    cx: &ApiCx<'_, 'gc>,
+    this: Context<'gc>,
+    target: u32,
+    source: &ViewTaken<O::Any>,
+    usage: u32,
+    offset: i64,
+    length: u32,
+) -> Result<(), ApiError> {
+    let data = source.part(op, slice(offset, length));
+    cx.with_webgl(this, |context| match data {
+        Some(data) => context.buffer_data(target, &data, usage),
+        None => context.fail(gl::INVALID_VALUE),
+    });
+    Ok(())
+}
+
+/// `bufferSubData` of a part of an array.
+#[expect(clippy::too_many_arguments, reason = "WebGL's")]
+pub(crate) fn buffer_sub_data<'gc, O: OpFront>(
+    op: &mut O,
+    cx: &ApiCx<'_, 'gc>,
+    this: Context<'gc>,
+    target: u32,
+    to: i64,
+    source: &ViewTaken<O::Any>,
+    offset: i64,
+    length: u32,
+) -> Result<(), ApiError> {
+    let data = source.part(op, slice(offset, length));
+    cx.with_webgl(this, |context| match data {
+        Some(data) => context.buffer_sub_data(target, to, &data),
+        None => context.fail(gl::INVALID_VALUE),
+    });
+    Ok(())
+}
+
+/// `getBufferSubData`: what is in a buffer, into a part of an array.
+#[expect(clippy::too_many_arguments, reason = "WebGL's")]
+pub(crate) fn get_buffer_sub_data<'gc, O: OpFront>(
+    op: &mut O,
+    cx: &ApiCx<'_, 'gc>,
+    this: Context<'gc>,
+    target: u32,
+    from: i64,
+    destination: &ViewTaken<O::Any>,
+    offset: i64,
+    length: u32,
+) -> Result<Vec<ReadBack>, ApiError> {
+    let bound = buffer_binding(target).and_then(|at| cx.webgl_bound(this, at));
+    let buffer = bound.map(|bound| buffer_of(cx, bound));
+    let to = destination.bytes(op, slice(offset, length));
+    Ok(cx.with_webgl(this, |context| {
+        context.read_buffer(target, from, buffer, to)
+    }))
+}
+
+/// Where a context has the buffer that `getParameter` gives for `name`, which WebGL 1
+/// doesn't know.
+pub(crate) fn buffer_binding_called(name: u32) -> Option<WebGlBinding> {
+    Some(match name {
+        // What is bound to them is called as they are.
+        gl::COPY_READ_BUFFER => WebGlBinding::CopyReadBuffer,
+        gl::COPY_WRITE_BUFFER => WebGlBinding::CopyWriteBuffer,
+        gl::PIXEL_PACK_BUFFER_BINDING => WebGlBinding::PixelPackBuffer,
+        gl::PIXEL_UNPACK_BUFFER_BINDING => WebGlBinding::PixelUnpackBuffer,
+        gl::TRANSFORM_FEEDBACK_BUFFER_BINDING => WebGlBinding::TransformFeedbackBuffer,
+        gl::UNIFORM_BUFFER_BINDING => WebGlBinding::UniformBuffer,
+        _ => return None,
+    })
+}
+
+// Uniforms that are in buffers.
+
+/// `bindBufferBase`.
+pub(crate) fn bind_buffer_base<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    this: Context<'gc>,
+    target: u32,
+    index: u32,
+    object: Option<Object<'gc>>,
+) -> Result<(), ApiError> {
+    let buffer = object.map(|object| buffer_of(cx, object));
+    if cx.with_webgl(this, |context| {
+        context.bind_buffer_base(target, index, buffer)
+    }) {
+        set_uniform_buffer(cx, this, index, object);
+    }
+    Ok(())
+}
+
+/// `bindBufferRange`.
+pub(crate) fn bind_buffer_range<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    this: Context<'gc>,
+    target: u32,
+    index: u32,
+    object: Option<Object<'gc>>,
+    offset: i64,
+    size: i64,
+) -> Result<(), ApiError> {
+    let buffer = object.map(|object| buffer_of(cx, object));
+    if cx.with_webgl(this, |context| {
+        context.bind_buffer_range(target, index, buffer, offset, size)
+    }) {
+        set_uniform_buffer(cx, this, index, object);
+    }
+    Ok(())
+}
+
+/// `this` has `buffer` bound for uniforms as its `index`th, and as the one that `bindBuffer`
+/// binds.
+fn set_uniform_buffer<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    this: Context<'gc>,
+    index: u32,
+    buffer: Option<Object<'gc>>,
+) {
+    cx.set_webgl_uniform_buffer(this, index, buffer);
+    cx.set_webgl_bound(this, WebGlBinding::UniformBuffer, buffer);
+}
+
+/// `getIndexedParameter`.
+pub(crate) fn get_indexed_parameter<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    this: Context<'gc>,
+    name: u32,
+    index: u32,
+) -> Result<WebGlParameterRet<'gc>, ApiError> {
+    if name != gl::UNIFORM_BUFFER_BINDING {
+        let parameter = cx.with_webgl(this, |context| context.indexed_parameter(name, index));
+        return Ok(WebGlParameterRet::Value(parameter));
+    }
+    // Wrong if there isn't that one, which has none then.
+    cx.with_webgl(this, |context| context.has_uniform_binding(index));
+    Ok(object_or_null(
+        cx,
+        this,
+        cx.webgl_uniform_buffer(this, index),
+    ))
+}
+
+/// `getUniformIndices`.
+pub(crate) fn get_uniform_indices<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    this: Context<'gc>,
+    program: Object<'gc>,
+    names: &[String],
+) -> Result<Option<Vec<f64>>, ApiError> {
+    let program = program_of(cx, program);
+    let indices = cx.with_webgl(this, |context| context.uniform_indices(program, names));
+    Ok(indices.map(|indices| indices.into_iter().map(f64::from).collect()))
+}
+
+/// `getActiveUniforms`.
+pub(crate) fn get_active_uniforms<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    this: Context<'gc>,
+    program: Object<'gc>,
+    indices: NumberVec<u32>,
+    name: u32,
+) -> Result<WebGlParameterRet<'gc>, ApiError> {
+    let program = program_of(cx, program);
+    let parameter = cx.with_webgl(this, |context| {
+        context.active_uniforms(program, &indices, name)
+    });
+    Ok(WebGlParameterRet::Value(parameter))
+}
+
+/// `getUniformBlockIndex`.
+pub(crate) fn get_uniform_block_index<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    this: Context<'gc>,
+    program: Object<'gc>,
+    name: &str,
+) -> Result<u32, ApiError> {
+    let program = program_of(cx, program);
+    Ok(cx.with_webgl(this, |context| context.uniform_block_index(program, name)))
+}
+
+/// `getActiveUniformBlockParameter`.
+pub(crate) fn get_active_uniform_block_parameter<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    this: Context<'gc>,
+    program: Object<'gc>,
+    index: u32,
+    name: u32,
+) -> Result<WebGlParameterRet<'gc>, ApiError> {
+    let program = program_of(cx, program);
+    let parameter = cx.with_webgl(this, |context| {
+        context.uniform_block_parameter(program, index, name)
+    });
+    Ok(WebGlParameterRet::Value(parameter))
+}
+
+/// `getActiveUniformBlockName`.
+pub(crate) fn get_active_uniform_block_name<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    this: Context<'gc>,
+    program: Object<'gc>,
+    index: u32,
+) -> Result<Option<DomStr<'gc>>, ApiError> {
+    let program = program_of(cx, program);
+    let name = cx.with_webgl(this, |context| context.uniform_block_name(program, index));
+    Ok(name.map(DomStr::fresh))
+}
+
+/// `uniformBlockBinding`.
+pub(crate) fn uniform_block_binding<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    this: Context<'gc>,
+    program: Object<'gc>,
+    index: u32,
+    binding: u32,
+) -> Result<(), ApiError> {
+    let program = program_of(cx, program);
+    cx.with_webgl(this, |context| {
+        context.uniform_block_binding(program, index, binding);
+    });
+    Ok(())
+}
+
+// Shaders and what they read.
 
 /// `getFragDataLocation`.
 pub(crate) fn get_frag_data_location<'gc>(
@@ -29,7 +270,7 @@ macro_rules! uniform_lists {
             offset: u32,
             length: u32,
         ) -> Result<(), ApiError> {
-            let values = list.part(op, Slice { offset, length });
+            let values = list.part(op, slice(offset.into(), length));
             set_uniform(cx, this, location, UniformKind::$kind, false, &values);
             Ok(())
         }
@@ -64,7 +305,7 @@ macro_rules! matrix_lists {
             offset: u32,
             length: u32,
         ) -> Result<(), ApiError> {
-            let values = list.part(op, Slice { offset, length });
+            let values = list.part(op, slice(offset.into(), length));
             set_uniform(cx, this, location, UniformKind::$kind, is_transposed, &values);
             Ok(())
         }

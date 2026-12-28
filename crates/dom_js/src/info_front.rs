@@ -2407,11 +2407,11 @@ impl<'s, K: InfoKind<'s>> Front for InfoFront<'s, K> {
         self.with_scoped(|scoped| scoped.number_list_arg(index))
     }
 
-    fn pixel_array_arg(
+    fn view_arg(
         &mut self,
         index: usize,
-    ) -> Option<dom_api::typed::PixelArray<v8::Local<'s, v8::Value>>> {
-        self.with_scoped(|scoped| scoped.pixel_array_arg(index))
+    ) -> Option<dom_api::typed::ViewTaken<v8::Local<'s, v8::Value>>> {
+        self.with_scoped(|scoped| scoped.view_arg(index))
     }
 
     fn font_face_source_arg(
@@ -2525,8 +2525,8 @@ impl<'s, K: InfoKind<'s>> Front for InfoFront<'s, K> {
         self.with_scoped(|scoped| scoped.finish_form_data_values(values));
     }
 
-    fn finish_read_pixels(&mut self, pixels: Vec<dom_api::typed::ReadPixels>) {
-        self.with_scoped(|scoped| scoped.finish_read_pixels(pixels));
+    fn finish_read_back(&mut self, index: usize, read: Vec<dom_api::typed::ReadBack>) {
+        self.with_scoped(|scoped| scoped.finish_read_back(index, read));
     }
 
     fn finish_encode_into(&mut self, result: dom_api::typed::EncodeIntoResult) {
@@ -3178,6 +3178,19 @@ impl<'s, K: InfoKind<'s>> OpFront for InfoOp<'_, 's, K> {
         which: Slice,
     ) -> NumberVec<T> {
         front::copy_number_list(array, which)
+    }
+
+    fn copy_view_part(
+        &mut self,
+        view: v8::Local<'s, v8::Value>,
+        element: usize,
+        which: Slice,
+    ) -> Option<Vec<u8>> {
+        front::copy_view_part(view, element, which)
+    }
+
+    fn view_len(&mut self, view: v8::Local<'s, v8::Value>) -> usize {
+        front::view_len(view)
     }
 
     fn incumbent_context<'gc>(

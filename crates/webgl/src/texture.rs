@@ -228,6 +228,11 @@ impl Context {
         })
     }
 
+    /// As [`has_image`](Self::has_image), one that a page may fill from what it has itself.
+    pub(crate) fn may_fill(&mut self, target: u32) -> bool {
+        self.has_no_pixel_buffer(|bound| bound.unpack) && self.has_image(target)
+    }
+
     /// Whether `name` is of what `texParameteri` sets, which is wrong if not: ANGLE has more.
     pub(crate) fn is_tex_parameter(&mut self, name: u32) -> bool {
         match name {
@@ -319,7 +324,7 @@ impl Context {
         border: i32,
         pixels: Option<Array<'_>>,
     ) {
-        if !self.has_image(image.target) {
+        if !self.may_fill(image.target) {
             return;
         }
         if !self.is_internal_format(internal_format) {
@@ -352,7 +357,7 @@ impl Context {
         format: u32,
         kind: u32,
     ) -> Option<Unpack> {
-        if !self.has_image(target) {
+        if !self.may_fill(target) {
             return None;
         }
         if internal_format.is_some_and(|format| !self.is_internal_format(format)) {
@@ -453,7 +458,7 @@ impl Context {
 
     /// `texSubImage2D` of an array.
     pub fn tex_sub_image_2d(&mut self, image: Image, [x, y]: [i32; 2], pixels: Option<Array<'_>>) {
-        if !self.has_image(image.target) {
+        if !self.may_fill(image.target) {
             return;
         }
         let Some(pixel) = self.pixel_of(image.format, image.kind) else {

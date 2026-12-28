@@ -18,8 +18,7 @@ use webgl::gl;
 use webgl::object::{Buffer, Framebuffer, Program, Renderbuffer, Shader, Texture, VertexArray};
 use webgl::{
     ActiveInfo, Area, ArrayKind, Attributes, Command, Created, Extension, Gpu, Image, NoContext,
-    Parameter, Plain, PowerPreference, ReadPixels, Source, UniformKind, Unpack, Wanted,
-    WebGlVersion,
+    Parameter, Plain, PowerPreference, ReadBack, Source, UniformKind, Unpack, Wanted, WebGlVersion,
 };
 
 use self::extension::OfContext;
@@ -335,19 +334,24 @@ pub(crate) fn get_parameter<'gc>(
         gl::TEXTURE_BINDING_2D => bound_texture(cx, this, WebGlTextureTarget::Flat),
         gl::TEXTURE_BINDING_CUBE_MAP => bound_texture(cx, this, WebGlTextureTarget::Cube),
         gl::VERTEX_ARRAY_BINDING if has_vertex_arrays(cx, this) => cx.webgl_vertex_array(this),
-        _ => {
-            let parameter = cx.with_webgl(this, |context| context.parameter(name));
-            return Ok(WebGlParameterRet::Value(parameter));
-        }
+        _ => match webgl2::buffer_binding_called(name).filter(|_| is_2(cx, this)) {
+            Some(at) => cx.webgl_bound(this, at),
+            None => {
+                let parameter = cx.with_webgl(this, |context| context.parameter(name));
+                return Ok(WebGlParameterRet::Value(parameter));
+            }
+        },
     };
     Ok(object_or_null(cx, this, bound))
 }
 
+fn is_2<'gc>(cx: &ApiCx<'_, 'gc>, this: Context<'gc>) -> bool {
+    cx.with_webgl(this, |context| context.version() == WebGlVersion::Two)
+}
+
 fn has_vertex_arrays<'gc>(cx: &ApiCx<'_, 'gc>, this: Context<'gc>) -> bool {
     let by = Extension::OesVertexArrayObject;
-    cx.with_webgl(this, |context| {
-        context.version() == WebGlVersion::Two || context.has_extension(by)
-    })
+    is_2(cx, this) || cx.with_webgl(this, |context| context.has_extension(by))
 }
 
 /// That of the unit that is active.
@@ -499,14 +503,27 @@ pub(crate) fn bind_buffer<'gc>(
     object: Option<Object<'gc>>,
 ) -> Result<(), ApiError> {
     let buffer = object.map(|object| buffer_of(cx, object));
-    if cx.with_webgl(this, |context| context.bind_buffer(target, buffer)) {
-        let target = match target {
-            gl::ARRAY_BUFFER => WebGlBinding::ArrayBuffer,
-            _ => WebGlBinding::ElementArrayBuffer,
-        };
-        cx.set_webgl_bound(this, target, object);
+    if cx.with_webgl(this, |context| context.bind_buffer(target, buffer))
+        && let Some(at) = buffer_binding(target)
+    {
+        cx.set_webgl_bound(this, at, object);
     }
     Ok(())
+}
+
+/// Where a context has the buffer that is bound to `target`.
+fn buffer_binding(target: u32) -> Option<WebGlBinding> {
+    Some(match target {
+        gl::ARRAY_BUFFER => WebGlBinding::ArrayBuffer,
+        gl::COPY_READ_BUFFER => WebGlBinding::CopyReadBuffer,
+        gl::COPY_WRITE_BUFFER => WebGlBinding::CopyWriteBuffer,
+        gl::ELEMENT_ARRAY_BUFFER => WebGlBinding::ElementArrayBuffer,
+        gl::PIXEL_PACK_BUFFER => WebGlBinding::PixelPackBuffer,
+        gl::PIXEL_UNPACK_BUFFER => WebGlBinding::PixelUnpackBuffer,
+        gl::TRANSFORM_FEEDBACK_BUFFER => WebGlBinding::TransformFeedbackBuffer,
+        gl::UNIFORM_BUFFER => WebGlBinding::UniformBuffer,
+        _ => return None,
+    })
 }
 
 pub(crate) fn buffer_data<'gc>(
@@ -1784,7 +1801,7 @@ pub(crate) fn read_pixels<'gc>(
     format: u32,
     kind: u32,
     array: Option<(ArrayKind, usize)>,
-) -> Result<Vec<ReadPixels>, ApiError> {
+) -> Result<Vec<ReadBack>, ApiError> {
     let area = Area {
         x,
         y,

@@ -5,7 +5,7 @@ use gfx::{Color, Size};
 use gl_angle::{Display, gl};
 use protocol::BoundedBigBuffer;
 use protocol::webgl::{
-    Answer, Command, Data, DrawingBufferAttributes, FramebufferId, MAX_PIXEL_BYTES, Numbers, Part,
+    Answer, Command, Data, DrawingBufferAttributes, FramebufferId, MAX_READ_BYTES, Numbers, Part,
     Pixels, PixelsOf, Plain, Question, RenderbufferId, TextureId, WebGlVersion, push,
 };
 
@@ -553,14 +553,14 @@ fn what_is_outside_of_what_is_read() {
             assert_eq!(error(display, context), gl::GL_INVALID_OPERATION);
 
             // As much as there can be, and more.
-            let most = u32::try_from(MAX_PIXEL_BYTES).unwrap();
+            let most = u32::try_from(MAX_READ_BYTES).unwrap();
             which.bytes = most;
             let answer = context.answer(display, Question::Pixels(which));
             let Ok(Answer::Pixels(pixels)) = answer else {
                 panic!("{answer:?}")
             };
             assert_eq!([pixels.columns, pixels.rows], [2, 2]);
-            assert_eq!(pixels.bytes.len(), MAX_PIXEL_BYTES);
+            assert_eq!(pixels.bytes.len(), MAX_READ_BYTES);
             which.bytes = most + 1;
             let answer = context.answer(display, Question::Pixels(which));
             assert!(matches!(answer, Err(Over::Lost(_))), "{answer:?}");

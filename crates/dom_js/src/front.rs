@@ -932,10 +932,10 @@ impl<'a, 's, 'i, 'r, A: CallArgs<'s>> Scoped<'a, 's, 'i, 'r, A> {
         Some(NumberListTaken::Sequence(numbers))
     }
 
-    pub(crate) fn pixel_array_arg(
+    pub(crate) fn view_arg(
         &mut self,
         index: usize,
-    ) -> Option<dom_api::typed::PixelArray<v8::Local<'s, v8::Value>>> {
+    ) -> Option<dom_api::typed::ViewTaken<v8::Local<'s, v8::Value>>> {
         use dom_api::typed::ArrayKind;
 
         let array = arg(self.args, index);
@@ -961,10 +961,15 @@ impl<'a, 's, 'i, 'r, A: CallArgs<'s>> Scoped<'a, 's, 'i, 'r, A> {
         } else {
             ArrayKind::Other
         };
-        Some(dom_api::typed::PixelArray {
-            array,
+        let length = v8::Local::<v8::TypedArray>::try_from(array).map(|array| array.length());
+        let element = length
+            .ok()
+            .and_then(|len| view.byte_length().checked_div(len));
+        Some(dom_api::typed::ViewTaken {
+            view: array,
             kind,
-            byte_length: view.byte_length(),
+            // Of one that is empty no part is there, however large an element is.
+            element: element.unwrap_or(1),
         })
     }
 
@@ -2638,18 +2643,18 @@ impl<'a, 's, 'i, 'r, A: CallArgs<'s>> Scoped<'a, 's, 'i, 'r, A> {
         self.rv().set(object.into());
     }
 
-    pub(crate) fn finish_read_pixels(&mut self, pixels: Vec<dom_api::typed::ReadPixels>) {
-        if pixels.is_empty() {
+    pub(crate) fn finish_read_back(&mut self, index: usize, read: Vec<dom_api::typed::ReadBack>) {
+        if read.is_empty() {
             return;
         }
-        let array = arg(self.args, dom_api::typed::ReadIntoArray::ARRAY);
+        let array = arg(self.args, index);
         let view = v8::Local::<v8::ArrayBufferView>::try_from(array)
             .expect("a view, checked as it was taken");
         let Some(buffer) = view.buffer(self.scope.scope()) else {
             return;
         };
         let store = backing_store_of_view_buffer(buffer);
-        for (start, row) in pixels.iter().flat_map(|pixels| pixels.rows()) {
+        for (start, row) in read.iter().flat_map(|read| read.rows()) {
             let start = view.byte_offset().saturating_add(start);
             let is_there = bindings::write_backing_store_bytes(&store, start, row);
             debug_assert!(is_there, "a row beyond the array that there was room in");
@@ -5319,14 +5324,38 @@ pub(crate) fn copy_number_list<T: ListNumber>(
     let Ok(view) = v8::Local::<v8::ArrayBufferView>::try_from(array) else {
         return dom_api::typed::NumberVec::new();
     };
-    if view.byte_length() == 0 {
-        return dom_api::typed::NumberVec::new();
-    }
-    bindings::with_view_bytes(&view, |bytes| {
+    let numbers = with_view_part(view, size_of::<T>(), which, |bytes| {
         let (numbers, _) = bytes.as_chunks();
-        let numbers = which.of(numbers).unwrap_or_default();
         numbers.iter().copied().map(T::of_bytes).collect()
-    })
+    });
+    numbers.unwrap_or_default()
+}
+
+/// Those bytes of an array that `view_arg` took which are `which`, of elements that have
+/// `element` each: none if there aren't as many.
+pub(crate) fn copy_view_part(
+    view: v8::Local<'_, v8::Value>,
+    element: usize,
+    which: Slice,
+) -> Option<Vec<u8>> {
+    let view = v8::Local::<v8::ArrayBufferView>::try_from(view).ok()?;
+    with_view_part(view, element, which, <[u8]>::to_vec)
+}
+
+fn with_view_part<R>(
+    view: v8::Local<'_, v8::ArrayBufferView>,
+    element: usize,
+    which: Slice,
+    f: impl FnOnce(&[u8]) -> R,
+) -> Option<R> {
+    let range = which.bytes(element, view.byte_length())?;
+    bindings::with_view_range(&view, range, f)
+}
+
+/// How many bytes an array has that `view_arg` took.
+pub(crate) fn view_len(view: v8::Local<'_, v8::Value>) -> usize {
+    let view = v8::Local::<v8::ArrayBufferView>::try_from(view);
+    view.map_or(0, |view| view.byte_length())
 }
 
 /// Standalone WebIDL `BufferSource` (`AllowSharedBufferSource` when

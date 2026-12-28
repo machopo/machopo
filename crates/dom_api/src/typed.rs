@@ -21,6 +21,7 @@
 //! allocation) are out of its reach there.
 
 use std::marker::PhantomData;
+use std::ops::Range;
 
 use base::numerics::saturated_cast;
 use dom::{
@@ -38,7 +39,7 @@ use crate::exception::ApiError;
 /// One of `roundRect`'s radii as a front end reads it
 /// (`Front::round_rect_radii_arg`).
 pub use canvas::path::Radius;
-pub use webgl::{ArrayKind, ReadPixels, Slice};
+pub use webgl::{ArrayKind, ReadBack, Slice};
 
 /// What a front end's arguments are as its engine holds them, out of an
 /// operation and in one alike.
@@ -1111,12 +1112,12 @@ pub trait Front: DictFront {
         let _ = index;
         unreachable!("a front end binding a member taking a list of numbers reads it")
     }
-    /// Argument `index`, which is neither null nor undefined, as an `[AllowShared]
-    /// ArrayBufferView` that pixels are in, kept by the front end (WebGL's).
-    fn pixel_array_arg(&mut self, index: usize) -> Option<PixelArray<Self::Any>> {
+    /// Argument `index` as an `[AllowShared] ArrayBufferView`, validated without copying it
+    /// yet ([`OpFront::copy_view_part`] does).
+    fn view_arg(&mut self, index: usize) -> Option<ViewTaken<Self::Any>> {
         const { assert!(Self::STUBS, "a front end with no stubs reaches one") };
         let _ = index;
-        unreachable!("a front end binding a member taking an array of pixels reads it")
+        unreachable!("a front end binding a member taking an ArrayBufferView reads it")
     }
     /// Argument `index` as `(CSSOMString or BufferSource)` for `new FontFace`:
     /// buffer objects are validated as fixed, unshared `BufferSource` without
@@ -2016,12 +2017,12 @@ pub trait Front: DictFront {
         let _ = result;
         unreachable!("a front end binding `TextEncoder.encodeInto` writes its destination")
     }
-    /// Writes these into the array that [`pixel_array_arg`](Self::pixel_array_arg) took of
-    /// the argument [`ReadIntoArray::ARRAY`].
-    fn finish_read_pixels(&mut self, pixels: Vec<ReadPixels>) {
+    /// Writes these into the array that [`view_arg`](Self::view_arg) took of the argument
+    /// `index`.
+    fn finish_read_back(&mut self, index: usize, read: Vec<ReadBack>) {
         const { assert!(Self::STUBS, "a front end with no stubs reaches one") };
-        let _ = pixels;
-        unreachable!("a front end binding `WebGLRenderingContext.readPixels` writes its array")
+        let _ = (index, read);
+        unreachable!("a front end binding a member that fills an array writes it")
     }
     /// `payload` deserialized in the receiver's realm, its ports these
     /// objects (`structuredClone()`'s); a `DataCloneError` if it can't be.
@@ -2387,6 +2388,21 @@ pub trait OpFront: FrontTypes {
         const { assert!(Self::STUBS, "a front end with no stubs reaches one") };
         let _ = (array, which);
         unreachable!("a front end binding a member taking a list of numbers reads it")
+    }
+
+    /// The same of the bytes of a view that [`Front::view_arg`] took, whose elements have
+    /// `element` each. None if there aren't as many.
+    fn copy_view_part(&mut self, view: Self::Any, element: usize, which: Slice) -> Option<Vec<u8>> {
+        const { assert!(Self::STUBS, "a front end with no stubs reaches one") };
+        let _ = (view, element, which);
+        unreachable!("a front end binding a member taking an ArrayBufferView reads it")
+    }
+
+    /// How many bytes such a view has.
+    fn view_len(&mut self, view: Self::Any) -> usize {
+        const { assert!(Self::STUBS, "a front end with no stubs reaches one") };
+        let _ = view;
+        unreachable!("a front end binding a member taking an ArrayBufferView reads it")
     }
 
     /// `edge` (a new timer's) made to refer to the rest arguments `rest`
@@ -6824,6 +6840,7 @@ pub struct LongLong;
 
 impl ArgType for LongLong {
     const DESC: TypeDesc = TypeDesc::Double;
+    const UNDEFINED_IS_DEFAULT: bool = true;
     type Taken<T: FrontTypes> = i64;
     type Param<'a, 'gc, T: FrontTypes + 'a> = i64;
 
@@ -6909,12 +6926,49 @@ impl ArgType for BufferDataOrSize {
     }
 }
 
-/// An array that a page has pixels in, or wants them in, as the front end took it: its
-/// bytes are read once all arguments are converted.
-pub struct PixelArray<A> {
-    pub array: A,
+/// An `[AllowShared] ArrayBufferView` as the front end took it: its bytes are read, or
+/// others written into it, once all arguments are converted.
+pub struct ViewTaken<A> {
+    pub view: A,
     pub kind: ArrayKind,
-    pub byte_length: usize,
+    /// How many bytes each of its elements has: a `DataView`'s are bytes.
+    pub element: usize,
+}
+
+impl<A: Copy> ViewTaken<A> {
+    /// The bytes of the elements that `which` are. None if there aren't as many.
+    pub fn part<O: OpFront<Any = A>>(&self, op: &mut O, which: Slice) -> Option<Vec<u8>> {
+        op.copy_view_part(self.view, self.element, which)
+    }
+
+    /// Which of its bytes those are.
+    pub fn bytes<O: OpFront<Any = A>>(&self, op: &mut O, which: Slice) -> Option<Range<usize>> {
+        which.bytes(self.element, op.view_len(self.view))
+    }
+}
+
+/// An `[AllowShared] ArrayBufferView` of which a page means a part, which comes with the
+/// arguments after it (as [`NumberListPart`]).
+pub struct ViewPart;
+
+impl ArgType for ViewPart {
+    const DESC: TypeDesc = TypeDesc::Any;
+    const UNDEFINED_IS_DEFAULT: bool = false;
+    type Taken<T: FrontTypes> = ViewTaken<T::Any>;
+    type Param<'a, 'gc, T: FrontTypes + 'a> = &'a ViewTaken<T::Any>;
+
+    fn take<F: Front>(front: &mut F, index: usize) -> Option<ViewTaken<F::Any>> {
+        front.view_arg(index)
+    }
+
+    fn param<'a, 'gc, O: OpFront + 'a>(
+        _: &mut O,
+        _: &ApiCx<'_, 'gc>,
+        taken: &'a ViewTaken<O::Any>,
+        _: usize,
+    ) -> Result<&'a ViewTaken<O::Any>, ApiError> {
+        Ok(taken)
+    }
 }
 
 /// `[AllowShared] ArrayBufferView?` of pixels: the bytes that are in it.
@@ -6922,73 +6976,65 @@ pub struct PixelSource;
 
 impl ArgType for PixelSource {
     const DESC: TypeDesc = TypeDesc::Any;
-    type Taken<T: FrontTypes> = Option<PixelArray<T::Any>>;
+    type Taken<T: FrontTypes> = Option<ViewTaken<T::Any>>;
     type Param<'a, 'gc, T: FrontTypes + 'a> = Option<(ArrayKind, Vec<u8>)>;
 
-    fn take<F: Front>(front: &mut F, index: usize) -> Option<Option<PixelArray<F::Any>>> {
+    fn take<F: Front>(front: &mut F, index: usize) -> Option<Option<ViewTaken<F::Any>>> {
         if front.is_null_or_undefined(index) {
             return Some(None);
         }
-        front.pixel_array_arg(index).map(Some)
+        front.view_arg(index).map(Some)
     }
 
     fn param<'a, 'gc, O: OpFront + 'a>(
         op: &mut O,
         _: &ApiCx<'_, 'gc>,
-        taken: &'a Option<PixelArray<O::Any>>,
+        taken: &'a Option<ViewTaken<O::Any>>,
         _: usize,
     ) -> Result<Option<(ArrayKind, Vec<u8>)>, ApiError> {
-        let copy = |taken: &PixelArray<O::Any>| (taken.kind, op.copy_buffer_source(taken.array));
+        let copy = |taken: &ViewTaken<O::Any>| (taken.kind, op.copy_buffer_source(taken.view));
         Ok(taken.as_ref().map(copy))
     }
 }
 
-/// The same for pixels to be written into it ([`ReadIntoArray`]): how long it is.
+/// The same for pixels to be written into it ([`ReadInto`]): how long it is.
 pub struct PixelDestination;
 
 impl ArgType for PixelDestination {
     const DESC: TypeDesc = TypeDesc::Any;
-    type Taken<T: FrontTypes> = Option<PixelArray<T::Any>>;
+    type Taken<T: FrontTypes> = Option<ViewTaken<T::Any>>;
     type Param<'a, 'gc, T: FrontTypes + 'a> = Option<(ArrayKind, usize)>;
 
-    fn take<F: Front>(front: &mut F, index: usize) -> Option<Option<PixelArray<F::Any>>> {
+    fn take<F: Front>(front: &mut F, index: usize) -> Option<Option<ViewTaken<F::Any>>> {
         PixelSource::take(front, index)
     }
 
     fn param<'a, 'gc, O: OpFront + 'a>(
-        _: &mut O,
+        op: &mut O,
         _: &ApiCx<'_, 'gc>,
-        taken: &'a Option<PixelArray<O::Any>>,
+        taken: &'a Option<ViewTaken<O::Any>>,
         _: usize,
     ) -> Result<Option<(ArrayKind, usize)>, ApiError> {
-        Ok(taken.as_ref().map(|taken| (taken.kind, taken.byte_length)))
+        let taken = taken.as_ref();
+        Ok(taken.map(|taken| (taken.kind, op.view_len(taken.view))))
     }
 }
 
-/// `undefined`, once the pixels are in the array that the member got.
-pub struct ReadIntoArray;
+/// `undefined`, once what was read is in the array that is the member's argument `ARRAY`.
+pub struct ReadInto<const ARRAY: usize>;
 
-impl ReadIntoArray {
-    /// Which argument that is.
-    pub const ARRAY: usize = 6;
-}
-
-impl RetType for ReadIntoArray {
+impl<const ARRAY: usize> RetType for ReadInto<ARRAY> {
     const DESC: TypeDesc = TypeDesc::Any;
-    type Ret<'gc> = Vec<ReadPixels>;
+    type Ret<'gc> = Vec<ReadBack>;
     no_prepared!();
-    type Pending<F: FrontTypes> = Vec<ReadPixels>;
+    type Pending<F: FrontTypes> = Vec<ReadBack>;
 
-    fn give<'gc, O: OpFront>(
-        _: &mut O,
-        _: &ApiCx<'_, 'gc>,
-        pixels: Vec<ReadPixels>,
-    ) -> Vec<ReadPixels> {
-        pixels
+    fn give<'gc, O: OpFront>(_: &mut O, _: &ApiCx<'_, 'gc>, read: Vec<ReadBack>) -> Vec<ReadBack> {
+        read
     }
 
-    fn finish<F: Front>(front: &mut F, pixels: Vec<ReadPixels>) {
-        front.finish_read_pixels(pixels);
+    fn finish<F: Front>(front: &mut F, read: Vec<ReadBack>) {
+        front.finish_read_back(ARRAY, read);
     }
 }
 
@@ -9497,6 +9543,7 @@ pub enum PendingWebGlParameter<N, S, O> {
     Text(S),
     Object(O),
     Booleans(Vec<bool>),
+    List(Vec<f64>),
     Array(NewTypedArray),
 }
 
@@ -9537,6 +9584,10 @@ impl RetType for WebGlParameter {
             Parameter::Float(number) => op.ret_f64(number.into()).map(Pending::Number),
             Parameter::Text(text) => op.ret_fresh_string(text).map(Pending::Text),
             Parameter::Bools(all) => Some(Pending::Booleans(all)),
+            #[expect(clippy::cast_precision_loss, reason = "none has more than 32 bits")]
+            Parameter::List(all) => Some(Pending::List(
+                all.into_iter().map(|one| one as f64).collect(),
+            )),
             Parameter::Numbers(all) => Some(Pending::Array(NewTypedArray::Int32(all))),
             Parameter::Enums(all) => Some(Pending::Array(NewTypedArray::Uint32(all))),
             Parameter::Floats(all) => Some(Pending::Array(NewTypedArray::Float32(all))),
@@ -9550,6 +9601,7 @@ impl RetType for WebGlParameter {
             Some(PendingWebGlParameter::Text(text)) => front.finish_string(text),
             Some(PendingWebGlParameter::Object(object)) => front.finish_object(object),
             Some(PendingWebGlParameter::Booleans(all)) => front.finish_booleans(all),
+            Some(PendingWebGlParameter::List(all)) => front.finish_doubles(all),
             Some(PendingWebGlParameter::Array(array)) => front.finish_new_typed_array(array),
         }
     }

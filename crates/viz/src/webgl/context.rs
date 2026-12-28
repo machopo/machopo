@@ -10,12 +10,13 @@ use std::sync::Arc;
 use gfx::Size;
 use gl_angle::{Current, Display, gl};
 use protocol::BoundedBigBuffer;
-use protocol::bounded::{BoundedString, BoundedVec};
+use protocol::bounded::{BoundedString, BoundedVec, truncate_utf8_bytes};
 use protocol::webgl::{
-    ActiveInfo, Answer, BadCommand, BufferId, Command, Compiled, Created, DrawingBufferAttributes,
-    FramebufferId, Limits, Linked, Log, MAX_NUMBERS, MAX_PIXEL_BYTES, Numbers, Part, Pixels,
-    PixelsOf, Plain, ProgramId, Question, ReadLimits, RenderbufferId, ShaderId, Text, TextOf,
-    TextureId, UniformKind, VertexArrayId, WebGl2Limits, WebGlVersion, commands,
+    ActiveInfo, Answer, BadCommand, BufferId, BytesOf, Command, Compiled, Created,
+    DrawingBufferAttributes, FramebufferId, Limits, Linked, Log, MAX_NAME_BYTES, MAX_NUMBERS,
+    MAX_READ_BYTES, Numbers, Part, Pixels, PixelsOf, Plain, ProgramId, Question, ReadLimits,
+    RenderbufferId, ShaderId, Text, TextOf, TextureId, UniformBlock, UniformKind, UniformPlace,
+    VertexArrayId, WebGl2Limits, WebGlVersion, commands,
 };
 
 use super::Pictures;
@@ -205,8 +206,30 @@ impl Context {
                 let location = gl.get_frag_data_location(program, &name);
                 Answer::Integers(BoundedVec::try_new(vec![location]).map_err(lost)?)
             }
+            Question::BufferBytes(which) => Answer::BufferBytes(buffer_bytes(&mut gl, which)?),
         })
     }
+}
+
+/// How much room there is for `bytes`, if a page may be told as many at a time.
+fn room_for(bytes: u32) -> Result<Vec<u8>, Over> {
+    let room = usize::try_from(bytes).unwrap_or(usize::MAX);
+    if room > MAX_READ_BYTES {
+        return Err(lost("it wants too much at a time"));
+    }
+    Ok(vec![0; room])
+}
+
+/// All of `which`, waiting till the GPU has written them.
+fn buffer_bytes(
+    gl: &mut Current<'_>,
+    which: BytesOf,
+) -> Result<Option<BoundedBigBuffer<MAX_READ_BYTES>>, Over> {
+    let mut bytes = room_for(which.bytes)?;
+    if !gl.get_buffer_sub_data(which.target, which.offset, &mut bytes) {
+        return Ok(None);
+    }
+    BoundedBigBuffer::try_new(bytes).map(Some).map_err(lost)
 }
 
 /// Those of `which` that there are, waiting for all that is drawn.
@@ -215,11 +238,7 @@ fn pixels(
     drawing_buffer: &DrawingBuffer,
     which: PixelsOf,
 ) -> Result<Pixels, Over> {
-    let room = usize::try_from(which.bytes).unwrap_or(usize::MAX);
-    if room > MAX_PIXEL_BYTES {
-        return Err(lost("it wants too many pixels at a time"));
-    }
-    let mut bytes = vec![0; room];
+    let mut bytes = room_for(which.bytes)?;
     let PixelsOf {
         x,
         y,
@@ -280,27 +299,62 @@ fn linked(gl: &mut Current<'_>, program: u32) -> Linked {
     } else {
         Default::default()
     };
+    let (places, blocks) = if is_ok && gl.webgl() == gl_angle::WebGl::Two {
+        let places = gl.get_uniform_places(program).into_iter().map(place);
+        let blocks = gl.get_uniform_blocks(program).into_iter().map(block);
+        (as_many(places), as_many(blocks))
+    } else {
+        Default::default()
+    };
     Linked {
         is_ok,
         is_valid: gl.get_program_parameter(program, gl::GL_VALIDATE_STATUS) != 0,
         log: Log::new(&gl.get_program_info_log(program)),
         attributes,
         uniforms,
+        places,
+        blocks,
     }
 }
 
 /// As many of `all` as there is room for, which are all that there are.
+fn as_many<T, const MOST: usize>(all: impl Iterator<Item = T>) -> BoundedVec<T, MOST> {
+    BoundedVec::try_new(all.take(MOST).collect()).unwrap_or_default()
+}
+
 fn active<const MOST: usize>(all: Vec<gl_angle::ActiveInfo>) -> BoundedVec<ActiveInfo, MOST> {
-    let known = all.into_iter().filter_map(|info| {
-        Some(ActiveInfo {
-            // A longer one is in no shader that WebGL takes.
-            name: BoundedString::try_new(info.name).ok()?,
-            kind: info.kind,
-            size: info.size,
-            location: info.location,
-        })
-    });
-    BoundedVec::try_new(known.take(MOST).collect()).unwrap_or_default()
+    as_many(all.into_iter().map(|info| ActiveInfo {
+        name: name(&info.name),
+        kind: info.kind,
+        size: info.size,
+        location: info.location,
+    }))
+}
+
+/// `name`, or its beginning: a member's of a struct may be longer than any that WebGL takes,
+/// and others are known by how many come before them.
+fn name(name: &str) -> BoundedString<MAX_NAME_BYTES> {
+    BoundedString::try_new(truncate_utf8_bytes(name, MAX_NAME_BYTES)).unwrap_or_default()
+}
+
+fn place(place: gl_angle::UniformPlace) -> UniformPlace {
+    UniformPlace {
+        block: place.block,
+        offset: place.offset,
+        array_stride: place.array_stride,
+        matrix_stride: place.matrix_stride,
+        is_row_major: place.is_row_major,
+    }
+}
+
+fn block(block: gl_angle::UniformBlock) -> UniformBlock {
+    UniformBlock {
+        name: name(&block.name),
+        size: block.size,
+        in_vertex_shader: block.in_vertex_shader,
+        in_fragment_shader: block.in_fragment_shader,
+        uniforms: as_many(block.uniforms.into_iter()),
+    }
 }
 
 /// Has `into` be the numbers of 32 bits that `bytes` are.
@@ -372,6 +426,21 @@ impl Made {
             Command::BindBuffer { target, buffer } => {
                 gl.bind_buffer(target, self.buffers.name_or_none(buffer)?);
             }
+            Command::BindBufferBase {
+                target,
+                index,
+                buffer,
+            } => gl.bind_buffer_base(target, index, self.buffers.name_or_none(buffer)?),
+            Command::BindBufferRange {
+                target,
+                index,
+                buffer,
+                offset,
+                size,
+            } => {
+                let buffer = self.buffers.name_or_none(buffer)?;
+                gl.bind_buffer_range(target, index, buffer, offset, size);
+            }
             Command::BufferData {
                 target,
                 size,
@@ -438,6 +507,11 @@ impl Made {
                 gl.detach_shader(self.programs.name(program)?, self.shaders.name(shader)?);
             }
             Command::LinkProgram { program } => gl.link_program(self.programs.name(program)?),
+            Command::UniformBlockBinding {
+                program,
+                block,
+                binding,
+            } => gl.uniform_block_binding(self.programs.name(program)?, block, binding),
             Command::ShaderSource { shader, source } => {
                 gl.shader_source(self.shaders.name(shader)?, source);
             }
@@ -788,6 +862,17 @@ impl Made {
                 let status = gl.check_framebuffer_status(gl::GL_FRAMEBUFFER);
                 return Ok(vec![status.cast_signed()]);
             }
+            Numbers::OfIndexed { name, index } => {
+                gl.get_indexed_integers(name, index, &mut integers)
+            }
+            Numbers::OfUniformBlock {
+                program,
+                block,
+                name,
+            } => {
+                let program = self.programs.name(program)?;
+                gl.get_uniform_block_integers(program, block, name, &mut integers)
+            }
         };
         integers.truncate(count);
         Ok(integers)
@@ -805,7 +890,9 @@ impl Made {
             }
             Numbers::OfTexture { target, name } => gl.get_tex_floats(target, name, &mut floats),
             // Those are whole.
-            Numbers::OfBuffer { .. }
+            Numbers::OfIndexed { .. }
+            | Numbers::OfUniformBlock { .. }
+            | Numbers::OfBuffer { .. }
             | Numbers::OffsetOfAttribute { .. }
             | Numbers::OfUnsignedUniform { .. }
             | Numbers::OfPrecision { .. }
@@ -1247,6 +1334,23 @@ pub(super) mod tests {
                 // A shader's.
                 buffer: Some(BufferId(1)),
             },
+            Command::BindBufferBase {
+                target: gl::GL_UNIFORM_BUFFER,
+                index: 0,
+                buffer: Some(BufferId(2)),
+            },
+            Command::BindBufferRange {
+                target: gl::GL_UNIFORM_BUFFER,
+                index: 0,
+                buffer: Some(BufferId(2)),
+                offset: 0,
+                size: 4,
+            },
+            Command::UniformBlockBinding {
+                program: ProgramId(1),
+                block: 0,
+                binding: 0,
+            },
             Command::DeleteBuffer {
                 buffer: BufferId(2),
             },
@@ -1340,6 +1444,11 @@ pub(super) mod tests {
                 Question::Linked(ProgramId(1)),
                 Question::Integers(uniform),
                 Question::Floats(uniform),
+                Question::Integers(Numbers::OfUniformBlock {
+                    program: ProgramId(1),
+                    block: 0,
+                    name: gl::GL_UNIFORM_BLOCK_BINDING,
+                }),
             ] {
                 assert_eq!(context.answer(display, question).as_ref(), Err(&gone));
             }
@@ -1857,6 +1966,222 @@ pub(super) mod tests {
             assert_eq!(location(PROGRAM, "is_right"), of(-1));
             assert_eq!(location(ProgramId(1), "dye"), Err(no_such()));
         });
+    }
+
+    #[test]
+    fn a_buffers_bytes_are_copied_and_told() {
+        let _gpu = drawing_tests::gpu();
+        with_context(WebGlVersion::Two, |display, context, _| {
+            let (from, to) = (gl::GL_COPY_READ_BUFFER, gl::GL_COPY_WRITE_BUFFER);
+            let mut begin = Vec::new();
+            for (target, buffer, data) in [
+                (from, CORNERS, &[1, 2, 3, 4, 5]),
+                (to, BufferId(8), &[9; 5]),
+            ] {
+                begin.extend([
+                    Command::CreateBuffer { buffer },
+                    Command::BindBuffer {
+                        target,
+                        buffer: Some(buffer),
+                    },
+                    Command::BufferDataFrom {
+                        target,
+                        data: Data(data),
+                        usage: gl::GL_STATIC_DRAW,
+                    },
+                ]);
+            }
+            begin.push(Command::Plain(Plain::CopyBufferSubData {
+                read_target: from,
+                write_target: to,
+                read_offset: 1,
+                write_offset: 2,
+                size: 3,
+            }));
+            context.run(display, &batch(&begin)).unwrap();
+            let mut read = |target, offset, bytes| {
+                let which = BytesOf {
+                    target,
+                    offset,
+                    bytes,
+                };
+                let told = context.answer(display, Question::BufferBytes(which));
+                let error = context.answer(display, Question::Error);
+                let told = told.map(|answer| match answer {
+                    Answer::BufferBytes(bytes) => bytes.map(|bytes| bytes.to_vec()),
+                    other => panic!("{other:?}"),
+                });
+                (told, error)
+            };
+            let error = |error| Ok(Answer::Error(error));
+            for (offset, bytes) in [(0, vec![9, 9, 2, 3, 4]), (1, vec![9, 2])] {
+                let read = read(to, offset, bytes.len() as u32);
+                assert_eq!(read, (Ok(Some(bytes)), error(gl::GL_NO_ERROR)));
+            }
+            let beyond = error(gl::GL_INVALID_VALUE);
+            assert_eq!(read(to, 1, 5), (Ok(None), beyond));
+            let unbound = error(gl::GL_INVALID_OPERATION);
+            assert_eq!(read(gl::GL_ARRAY_BUFFER, 0, 1), (Ok(None), unbound));
+            let most = MAX_READ_BYTES as u32;
+            assert_eq!(read(to, 0, most).0, Ok(None));
+            for too_many in [most + 1, u32::MAX] {
+                let (told, _) = read(to, 0, too_many);
+                assert!(matches!(told, Err(Over::Lost(_))), "{told:?}");
+            }
+        });
+    }
+
+    /// The vertices with a matrix of one block's, the color of an array's second, each from a
+    /// part of the same buffer.
+    #[test]
+    fn a_program_of_webgl_2_reads_uniforms_from_buffers() {
+        let _gpu = drawing_tests::gpu();
+        with_context(WebGlVersion::Two, |display, context, limits| {
+            let long = "a".repeat(1000);
+            let vertex = format!(
+                "#version 300 es
+                struct Of {{ vec4 {long}; }};
+                layout(std140) uniform Turning {{ float by[2]; layout(row_major) mat4 turned; }};
+                uniform Of {long};
+                void main() {{
+                    vec2 at = vec2(gl_VertexID & 1, gl_VertexID >> 1) * 4.0 - 1.0;
+                    gl_Position = turned * vec4(at, 0, by[1]) + {long}.{long};
+                }}"
+            );
+            let fragment = "#version 300 es
+                precision mediump float;
+                layout(std140) uniform Dye { vec4 dye; } dyes[2];
+                out vec4 color;
+                void main() { color = dyes[0].dye + dyes[1].dye; }";
+            let linked = link(display, context, [&vertex, fragment], &[]);
+            let block = |name: &str| {
+                let mut blocks = linked.blocks.iter();
+                let index = blocks.position(|block| block.name.as_str() == name);
+                let index = index.unwrap_or_else(|| panic!("{:?}", linked.blocks));
+                (index, &linked.blocks[index])
+            };
+            let uniform = |name: &str| {
+                let mut uniforms = linked.uniforms.iter();
+                let index = uniforms.position(|uniform| uniform.name.as_str() == name);
+                index.unwrap_or_else(|| panic!("{:?}", linked.uniforms))
+            };
+            assert_eq!((linked.blocks.len(), linked.places.len()), (3, 4));
+            assert_eq!(linked.uniforms.len(), 4);
+            let (turning, its) = block("Turning");
+            assert_eq!((its.size, its.uniforms.len()), (96, 2));
+            assert!(its.in_vertex_shader && !its.in_fragment_shader);
+            let (dye, its) = block("Dye[0]");
+            assert_eq!(its.uniforms[..], [uniform("Dye.dye") as u32]);
+            assert!(!its.in_vertex_shader && its.in_fragment_shader);
+            let turned = UniformPlace {
+                block: turning as i32,
+                offset: 32,
+                array_stride: 0,
+                matrix_stride: 16,
+                is_row_major: true,
+            };
+            assert_eq!(linked.places[uniform("turned")], turned);
+            assert_eq!(linked.places[uniform("Dye.dye")].block, dye as i32);
+            // One whose name is too long is where it is, with as much of that as there may be.
+            let own = uniform(&format!("{long}.{long}")[..MAX_NAME_BYTES]);
+            assert_eq!(linked.places[own].block, -1);
+            assert!(linked.uniforms[own].location >= 0);
+
+            // Turned upside down; that is told as the shader has it, by rows.
+            let (mut numbers, part) = ([0f32; 192], 64);
+            numbers[4] = 1.0;
+            for (row, sign) in [1.0, -1.0, 1.0, 1.0].into_iter().enumerate() {
+                numbers[8 + row * 5] = sign;
+            }
+            numbers[part..part + 4].copy_from_slice(&[0.0, 0.0, 1.0, 0.0]);
+            numbers[2 * part..2 * part + 4].copy_from_slice(&[1.0, 0.0, 0.0, 1.0]);
+            let bytes = numbers.map(f32::to_ne_bytes);
+            let target = gl::GL_UNIFORM_BUFFER;
+            let (program, buffer) = (PROGRAM, Some(CORNERS));
+            let bind = |index, offset, size| Command::BindBufferRange {
+                target,
+                index,
+                buffer,
+                offset,
+                size,
+            };
+            let to = |name, binding| Command::UniformBlockBinding {
+                program,
+                block: block(name).0 as u32,
+                binding,
+            };
+            let draw = [
+                Command::Clear {
+                    mask: gl::GL_COLOR_BUFFER_BIT,
+                },
+                Command::DrawArrays {
+                    mode: gl::GL_TRIANGLES,
+                    first: 0,
+                    count: 3,
+                },
+            ];
+            let begin = [
+                Command::CreateBuffer { buffer: CORNERS },
+                Command::BindBuffer { target, buffer },
+                Command::BufferDataFrom {
+                    target,
+                    data: Data(bytes.as_flattened()),
+                    usage: gl::GL_STATIC_DRAW,
+                },
+                to("Dye[0]", 1),
+                to("Dye[1]", 2),
+                bind(0, 0, 256),
+                bind(1, 256, 16),
+                bind(2, 512, 16),
+            ];
+            context.run(display, &batch(&begin)).unwrap();
+            context.run(display, &batch(&draw)).unwrap();
+            let none = Ok(Answer::Error(gl::GL_NO_ERROR));
+            assert_eq!(context.answer(display, Question::Error), none);
+            let magenta = [255, 0, 255, 255];
+            let all = pixels(display, context);
+            assert!(all.iter().all(|pixel| *pixel == magenta), "{all:?}");
+            // Where each is bound is told, and changes without linking the program again.
+            let of_block = |name| Numbers::OfUniformBlock {
+                program,
+                block: block(name).0 as u32,
+                name: gl::GL_UNIFORM_BLOCK_BINDING,
+            };
+            assert_eq!(integers(display, context, of_block("Dye[1]")), [2]);
+            assert_eq!(integers(display, context, of_block("Turning")), [0]);
+            let mut of = |name, index| {
+                let which = Numbers::OfIndexed { name, index };
+                integers(display, context, which)
+            };
+            assert_eq!(of(gl::GL_UNIFORM_BUFFER_START, 2), [512]);
+            assert_eq!(of(gl::GL_UNIFORM_BUFFER_SIZE, 1), [16]);
+            // All of a buffer, from its beginning on: the second color is the first then.
+            let base = [
+                to("Dye[1]", 1),
+                Command::BindBufferBase {
+                    target,
+                    index: 0,
+                    buffer,
+                },
+            ];
+            context.run(display, &batch(&base)).unwrap();
+            context.run(display, &batch(&draw)).unwrap();
+            assert_eq!(pixels(display, context)[0], [0, 0, 255, 0]);
+            let whole = Numbers::OfIndexed {
+                name: gl::GL_UNIFORM_BUFFER_START,
+                index: 0,
+            };
+            assert_eq!(integers(display, context, whole), [0]);
+            assert!(limits.max_vertex_attribs > 0);
+        });
+        let blocks = with_context(WebGlVersion::One, |display, context, _| {
+            context.run(display, &program()).unwrap();
+            match context.answer(display, Question::Linked(PROGRAM)) {
+                Ok(Answer::Linked(linked)) => (linked.places.len(), linked.blocks.len()),
+                other => panic!("{other:?}"),
+            }
+        });
+        assert_eq!(blocks, (0, 0));
     }
 
     /// What one of WebGL 2's has at most besides is told of that alone.

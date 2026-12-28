@@ -24,6 +24,8 @@ pub enum Parameter {
     Text(Cow<'static, str>),
     /// `sequence<GLboolean>`.
     Bools(Vec<bool>),
+    /// A `sequence` of whole numbers, some of which may be less than 0.
+    List(Vec<i64>),
     /// An `Int32Array`.
     Numbers(Vec<i32>),
     /// A `Uint32Array`.
@@ -310,22 +312,6 @@ impl Context {
             _ => None,
         });
         numbers.unwrap_or_default()
-    }
-
-    /// `getBufferParameter`.
-    pub fn buffer_parameter(&mut self, target: u32, name: u32) -> Parameter {
-        if self.is_lost() || !self.may_be_target(target) {
-            return Parameter::None;
-        }
-        let kind = match name {
-            gl::BUFFER_SIZE => Kind::Number,
-            gl::BUFFER_USAGE => Kind::Enum,
-            _ => {
-                self.fail(gl::INVALID_ENUM);
-                return Parameter::None;
-            }
-        };
-        self.asked(Numbers::OfBuffer { target, name }, &kind)
     }
 
     /// Whether a vertex has an attribute `index`, which is wrong if not.

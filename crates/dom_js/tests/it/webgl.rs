@@ -3,6 +3,7 @@
 //! is bound is kept though a page let go of it. (`webgl`'s own tests have its errors and
 //! its batches; `shell`'s one that ANGLE draws with.)
 
+mod buffers;
 mod extensions;
 mod loss;
 mod programs;
@@ -18,8 +19,8 @@ use canvas::bitmap::{
 };
 use dom_api::{ClassicScript, EngineSettings, ScriptEngine};
 use protocol::webgl::{
-    ActiveInfo, Extension, Log, MAX_BATCH_BYTES, Numbers, Pixels, PixelsOf, Text, WebGlContextId,
-    commands,
+    ActiveInfo, BytesOf, Extension, Log, MAX_BATCH_BYTES, Numbers, Pixels, PixelsOf, Text,
+    UniformBlock, UniformPlace, WebGlContextId, commands,
 };
 use protocol::{BoundedBigBuffer, BoundedString, BoundedVec};
 use webgl::{
@@ -163,6 +164,15 @@ impl Gpu for Fake {
                 process.told.push(format!("{which:?}"));
                 Answer::Pixels(pixels(which))
             }
+            // A buffer of 16 bytes.
+            Question::BufferBytes(which) => {
+                process.told.push(format!("{which:?}"));
+                let BytesOf { offset, bytes, .. } = which;
+                let bytes = (offset + i64::from(bytes) <= 16).then(|| (1..=bytes as u8).collect());
+                Answer::BufferBytes(
+                    bytes.map(|bytes: Vec<u8>| BoundedBigBuffer::try_new(bytes).unwrap()),
+                )
+            }
             Question::IsCompiled(_) | Question::IsLinked(_) => Answer::IsDone(is_ok),
             Question::Text(of) => Answer::Text(Text::new(&format!("{of:?}"))),
             // `BLEND`.
@@ -185,12 +195,36 @@ impl Gpu for Fake {
                     active("picture", 0x8B5E, 1, 6),
                     active("how", 0x8B65, 1, 7),
                 ];
+                let own = UniformPlace {
+                    block: -1,
+                    offset: -1,
+                    array_stride: -1,
+                    matrix_stride: -1,
+                    is_row_major: false,
+                };
+                // As if it were in the block.
+                let its = UniformPlace {
+                    block: 0,
+                    offset: 16,
+                    array_stride: 0,
+                    matrix_stride: 8,
+                    is_row_major: true,
+                };
+                let block = UniformBlock {
+                    name: BoundedString::try_new("Turning").unwrap(),
+                    size: 80,
+                    in_vertex_shader: true,
+                    in_fragment_shader: false,
+                    uniforms: BoundedVec::try_new(vec![3]).unwrap(),
+                };
                 Answer::Linked(Linked {
                     is_ok,
                     is_valid: false,
                     log: Log::new("of a program"),
                     attributes: BoundedVec::try_new(vec![attribute]).unwrap(),
                     uniforms: BoundedVec::try_new(uniforms).unwrap(),
+                    places: BoundedVec::try_new(vec![own, own, own, its]).unwrap(),
+                    blocks: BoundedVec::try_new(vec![block]).unwrap(),
                 })
             }
         })

@@ -20,6 +20,7 @@
 )]
 
 mod blocks;
+mod buffer;
 mod extension;
 mod framebuffer;
 pub mod gl;
@@ -29,6 +30,7 @@ mod parameter;
 mod pixels;
 mod program;
 mod texture;
+mod uniform_buffer;
 mod vertex_array;
 
 use std::collections::BTreeMap;
@@ -42,11 +44,12 @@ pub use protocol::webgl::{
     ActiveInfo, Answer, Command, Compiled, Created, DrawingBufferAttributes, Extension, Extensions,
     Limits, Linked, Plain, Question, UniformKind, WebGl2Limits, WebGlPictureId, WebGlVersion,
 };
-use protocol::webgl::{Data, FramebufferId, MAX_BATCH_BYTES, MAX_DATA_BYTES, RenderbufferId, push};
+use protocol::webgl::{FramebufferId, MAX_BATCH_BYTES, RenderbufferId, push};
 
+use crate::buffer::PixelBuffers;
 use crate::extension::Has;
 pub use crate::extension::List;
-pub use crate::framebuffer::{Area, ReadPixels};
+pub use crate::framebuffer::{Area, ReadBack};
 pub use crate::loss::Loss;
 use crate::loss::Lost;
 use crate::object::LetGo;
@@ -170,6 +173,7 @@ pub struct Context {
     framebuffer: Option<FramebufferId>,
     renderbuffer: Option<RenderbufferId>,
     pixel_store: PixelStore,
+    pixel_buffers: PixelBuffers,
     /// Of the attributes that no buffer is read for, those that were set to whole numbers
     /// last, by whether these have a sign.
     whole_attributes: BTreeMap<u32, bool>,
@@ -214,6 +218,7 @@ impl Context {
             framebuffer: None,
             renderbuffer: None,
             pixel_store: PixelStore::default(),
+            pixel_buffers: PixelBuffers::default(),
             whole_attributes: BTreeMap::new(),
             extensions: Has {
                 supported: extensions,
@@ -433,49 +438,6 @@ impl Context {
             self.lose(loss);
         }
         result
-    }
-
-    /// `bufferData` from `data`, and `bufferSubData` of more than a batch holds.
-    pub fn buffer_data(&mut self, target: u32, data: &[u8], usage: u32) {
-        if data.len() <= MAX_DATA_BYTES {
-            let data = Data(data);
-            return self.run(&Command::BufferDataFrom {
-                target,
-                data,
-                usage,
-            });
-        }
-        let Ok(size) = i64::try_from(data.len()) else {
-            return self.fail(gl::INVALID_VALUE);
-        };
-        self.run(&Command::BufferData {
-            target,
-            size,
-            usage,
-        });
-        self.buffer_sub_data(target, 0, data);
-    }
-
-    /// `bufferSubData`. More than a batch holds goes in pieces (as Chromium's client
-    /// does): if there is no room for all of it, some may have been copied.
-    pub fn buffer_sub_data(&mut self, target: u32, offset: i64, data: &[u8]) {
-        // That there is nothing to copy may be wrong as well.
-        let pieces = data.chunks(MAX_DATA_BYTES);
-        let pieces = pieces.chain(data.is_empty().then_some(data));
-        let mut offset = Some(offset);
-        for piece in pieces {
-            let Some(at) = offset else {
-                return self.fail(gl::INVALID_VALUE);
-            };
-            self.run(&Command::BufferSubData {
-                target,
-                offset: at,
-                data: Data(piece),
-            });
-            offset = i64::try_from(piece.len())
-                .ok()
-                .and_then(|len| at.checked_add(len));
-        }
     }
 }
 
