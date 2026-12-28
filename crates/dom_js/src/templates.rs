@@ -748,13 +748,19 @@ impl TypedVisitor for Members<'_, '_, '_> {
     }
 }
 
-impl Members<'_, '_, '_> {
+impl<'s> Members<'_, 's, '_> {
     /// Whether `M` is one of the members wanted: this interface's (only
     /// its unforgeable ones for a descendant's objects) exposed in the
     /// isolate's kind of global.
     fn takes<M: TypedMember>(&self) -> bool {
-        let desc = &INTERFACES[M::INTERFACE].members[M::MEMBER];
-        M::INTERFACE == self.interface
+        self.takes_member(M::INTERFACE, M::MEMBER)
+    }
+
+    /// `takes`, compiled once: a constant table read in code compiled for
+    /// each member is copied to every codegen unit the members are in.
+    fn takes_member(&self, interface: usize, member: usize) -> bool {
+        let desc = &INTERFACES[interface].members[member];
+        interface == self.interface
             && (!self.only_unforgeable || (desc.unforgeable && !desc.secure_context))
             && self.kind.has(desc.exposed)
     }
@@ -765,6 +771,11 @@ impl Members<'_, '_, '_> {
     /// called in its receiver's realm, where a wrapper it makes is made),
     /// its receiver checked (as the typed path takes it to be) if
     /// `checked` and it has one.
+    ///
+    /// Compiled for each of the table's thousands of members, so it only
+    /// makes the function, of the one kind the member is known at compile
+    /// time to have (another kind's would compile the member's whole call
+    /// again); what doesn't need `M` is `place`'s.
     fn function<M: TypedMember, C: bindings::StateInfoMethod<State>>(&mut self, checked: bool) {
         // Overloaded forms are installed as one static dispatcher by `overload`.
         if const { dom_api::declare::is_overload(M::INTERFACE, M::MEMBER) } {
@@ -773,43 +784,29 @@ impl Members<'_, '_, '_> {
         if !self.takes::<M>() {
             return;
         }
-        let desc = &INTERFACES[M::INTERFACE].members[M::MEMBER];
-        let length = match M::KIND {
-            MemberKind::Setter => 1,
-            MemberKind::Method => desc.required(),
-            _ => 0,
-        };
-        // A static operation's `this` is anything (the interface object,
-        // mostly): no signature.
-        let signature = self.signature;
-        let member_signature = (!desc.is_static).then_some(signature);
-        let cached = (M::KIND == MemberKind::Getter)
-            .then(|| CachedAccessor::of(INTERFACES[M::INTERFACE].name, M::NAME))
-            .flatten();
-        // With a signature, its callback's info has the receiver V8
-        // checked against it.
-        let function = match (cached, member_signature) {
-            (Some(cached), Some(signature)) => {
-                let key = cached.key(self.scope);
-                bindings::state_cached_getter_template::<State, C>(self.scope, key, signature)
-            }
-            (Some(_), None) => unreachable!("a cached accessor is an instance's"),
-            (None, Some(signature)) => {
-                bindings::state_info_method_template::<State, C>(self.scope, signature, |builder| {
-                    member_builder(builder, None, length)
-                })
-            }
-            // A static operation's: its info has no receiver
+        let function = if const { INTERFACES[M::INTERFACE].members[M::MEMBER].is_static } {
+            // A static operation's `this` is anything (the interface
+            // object, mostly): no signature, and its info has no receiver
             // (`InfoStatic`). None is a cross-origin property.
-            (None, None) => bindings::state_info_function_template::<State, InfoStatic<M>>(
+            let length = function_length(M::INTERFACE, M::MEMBER);
+            bindings::state_info_function_template::<State, InfoStatic<M>>(self.scope, |builder| {
+                member_builder(builder, None, length)
+            })
+        } else if const { cached_accessor(M::INTERFACE, M::MEMBER).is_some() } {
+            // With a signature, its callback's info has the receiver V8
+            // checked against it (the next one's too).
+            let key = cached_accessor(M::INTERFACE, M::MEMBER)
+                .expect("a cached accessor, as just seen")
+                .key(self.scope);
+            bindings::state_cached_getter_template::<State, C>(self.scope, key, self.signature)
+        } else {
+            let length = function_length(M::INTERFACE, M::MEMBER);
+            bindings::state_info_method_template::<State, C>(
                 self.scope,
+                self.signature,
                 |builder| member_builder(builder, None, length),
-            ),
+            )
         };
-        if checked && !desc.is_static {
-            checks_receiver(function);
-        }
-        let function = maybe_rejecting(self.scope, function, desc.returns, length);
         // An `[IsHTMLDDA]` interface's `item` is its `legacycaller`:
         // calling an object calls it, `this` the object. Its interface
         // known at compile time: the handler made for that member alone.
@@ -822,6 +819,26 @@ impl Members<'_, '_, '_> {
                 self.instance,
             );
         }
+        self.place(M::MEMBER, function, checked);
+    }
+
+    /// Puts `function`, made for the interface's member at `index`, where
+    /// it goes, its receiver checked if `checked` and it has one. Compiled
+    /// once, for every member.
+    fn place(
+        &mut self,
+        index: usize,
+        function: v8::Local<'s, v8::FunctionTemplate>,
+        checked: bool,
+    ) {
+        let interface = self.interface;
+        let signature = self.signature;
+        let desc = &INTERFACES[interface].members[index];
+        if checked && !desc.is_static {
+            checks_receiver(function);
+        }
+        let length = function_length(interface, index);
+        let function = maybe_rejecting(self.scope, function, desc.returns, length);
         // An observable array attribute: its getter's typed path gives the
         // list, its `#[observable(..)]` methods change it, all anonymous;
         // its accessors are the array's (`observable_array`).
@@ -837,7 +854,7 @@ impl Members<'_, '_, '_> {
                 .observable
                 .iter_mut()
                 .find(|templates| {
-                    templates.interface == M::INTERFACE && templates.attribute == attribute
+                    templates.interface == interface && templates.attribute == attribute
                 })
                 .expect("an observable array's operations after its attribute");
             *(if set {
@@ -847,12 +864,12 @@ impl Members<'_, '_, '_> {
             }) = Some(global);
             return;
         }
-        if M::KIND == MemberKind::Getter
+        if desc.kind == MemberKind::Getter
             && let TypeDesc::ObservableArray(item) = desc.returns
         {
             let item = INTERFACES
                 .iter()
-                .position(|interface| interface.name == item)
+                .position(|other| other.name == item)
                 .expect("an interface of the table");
             let list = v8::Global::new(self.scope, function);
             let code = {
@@ -861,8 +878,8 @@ impl Members<'_, '_, '_> {
                 state
                     .observable
                     .push(crate::observable_array::ObservableTemplates {
-                        interface: M::INTERFACE,
-                        attribute: M::NAME,
+                        interface,
+                        attribute: desc.name,
                         item,
                         list,
                         set: None,
@@ -889,22 +906,22 @@ impl Members<'_, '_, '_> {
             checks_receiver(getter);
             checks_receiver(setter);
             self.getters
-                .push((M::MEMBER, M::NAME, getter, desc.unforgeable));
-            self.setters.push((M::NAME, setter));
+                .push((index, desc.name, getter, desc.unforgeable));
+            self.setters.push((desc.name, setter));
             return;
         }
-        match M::KIND {
+        match desc.kind {
             // A static attribute's (WebIDL's): an accessor of the interface
             // object, read-only.
             MemberKind::Getter if desc.is_static => {
-                name_accessor(self.scope, function, "get", M::NAME);
+                name_accessor(self.scope, function, "get", desc.name);
                 if desc.secure_context {
                     let global = v8::Global::new(self.scope, function);
                     self.secure
                         .static_members
-                        .push(SecureStatic::Getter(M::NAME, global));
+                        .push(SecureStatic::Getter(desc.name, global));
                 } else {
-                    let name = string(self.scope, M::NAME);
+                    let name = string(self.scope, desc.name);
                     self.template.set_accessor_property(
                         name.into(),
                         Some(function),
@@ -915,23 +932,23 @@ impl Members<'_, '_, '_> {
             }
             MemberKind::Getter => {
                 self.getters
-                    .push((M::MEMBER, M::NAME, function, desc.unforgeable));
+                    .push((index, desc.name, function, desc.unforgeable));
             }
-            MemberKind::Setter => self.setters.push((M::NAME, function)),
+            MemberKind::Setter => self.setters.push((desc.name, function)),
             MemberKind::Method => {
                 if desc.is_static {
                     if desc.secure_context {
                         let global = v8::Global::new(self.scope, function);
                         self.secure
                             .static_members
-                            .push(SecureStatic::Method(M::NAME, global));
+                            .push(SecureStatic::Method(desc.name, global));
                     } else {
-                        let name = string(self.scope, M::NAME);
+                        let name = string(self.scope, desc.name);
                         self.template.set(name.into(), function.into());
                     }
                 } else {
                     self.methods
-                        .push((M::MEMBER, M::NAME, function, desc.unforgeable));
+                        .push((index, desc.name, function, desc.unforgeable));
                 }
             }
             MemberKind::Constant(_)
@@ -943,6 +960,26 @@ impl Members<'_, '_, '_> {
                 )
             }
         }
+    }
+}
+
+/// The cached accessor that a member's function is, if it is one's getter.
+const fn cached_accessor(interface: usize, member: usize) -> Option<CachedAccessor> {
+    let desc = &INTERFACES[interface].members[member];
+    if matches!(desc.kind, MemberKind::Getter) {
+        CachedAccessor::of(INTERFACES[interface].name, desc.name)
+    } else {
+        None
+    }
+}
+
+/// A member's function's `length`.
+fn function_length(interface: usize, member: usize) -> usize {
+    let desc = &INTERFACES[interface].members[member];
+    match desc.kind {
+        MemberKind::Setter => 1,
+        MemberKind::Method => desc.required(),
+        _ => 0,
     }
 }
 

@@ -157,10 +157,11 @@ pub(crate) enum CachedAccessor {
 
 impl CachedAccessor {
     /// The cached accessor that the getter of `interface`'s `member` is.
-    pub(crate) fn of(interface: &str, member: &str) -> Option<Self> {
-        match (interface, member) {
-            ("Window", "window") => Some(Self::WindowProxy),
-            ("Window", "document") => Some(Self::WindowDocument),
+    pub(crate) const fn of(interface: &str, member: &str) -> Option<Self> {
+        // As bytes: a constant function can't compare strings.
+        match (interface.as_bytes(), member.as_bytes()) {
+            (b"Window", b"window") => Some(Self::WindowProxy),
+            (b"Window", b"document") => Some(Self::WindowDocument),
             _ => None,
         }
     }

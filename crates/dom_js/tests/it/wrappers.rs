@@ -62,15 +62,15 @@ fn a_node_has_one_wrapper() {
 
 /// Each member of the table, from JS: an attribute an accessor on the
 /// prototype (on a window itself for `Window`'s, WebIDL's `[Global]`; a
-/// setter only if it isn't read-only), a method a function of
-/// its required parameters' length (an overload's, the fewest of its
-/// forms') (a static one on the interface object; a namespace's on its
-/// object, which has no prototype), a constant on the interface object and
-/// the prototype, a constructor the interface object itself (its length
-/// its required parameters'); interface objects aren't the global's
-/// enumerable properties, their `prototype` is read-only, and those
-/// without a constructor throw on `new`. Of the interfaces a window's
-/// realm has.
+/// setter only if it isn't read-only; the getter's length 0, the setter's
+/// 1), a method a function of its required parameters' length (an
+/// overload's, the fewest of its forms') (a static one on the interface
+/// object; a namespace's on its object, which has no prototype), a constant
+/// on the interface object and the prototype, a constructor the interface
+/// object itself (its length its required parameters'); interface objects
+/// aren't the global's enumerable properties, their `prototype` is
+/// read-only, and those without a constructor throw on `new`. Of the
+/// interfaces a window's realm has.
 #[test]
 fn the_tables_members_are_webidl_shaped() {
     let mut env = Env::window("https://example.test/");
@@ -204,11 +204,14 @@ fn the_tables_members_are_webidl_shaped() {
             }
             let check = match member.kind {
                 MemberKind::Getter => format!(
-                    "typeof {property}.get === 'function' && typeof {property}.set === '{}' && {property}.enumerable",
+                    "typeof {property}.get === 'function' && {property}.get.length === 0 && \
+                     {} && {property}.enumerable",
                     if has_setter(member.name) {
-                        "function"
+                        format!(
+                            "typeof {property}.set === 'function' && {property}.set.length === 1"
+                        )
                     } else {
-                        "undefined"
+                        format!("{property}.set === undefined")
                     }
                 ),
                 MemberKind::Setter => continue,
