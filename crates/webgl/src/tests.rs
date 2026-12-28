@@ -1,5 +1,6 @@
 mod extension;
 mod framebuffer;
+mod loss;
 mod program;
 mod texture;
 
@@ -30,7 +31,7 @@ struct Process {
     is_done: bool,
     /// How large what is drawn to is, if its pixels can be read.
     drawn: Option<[i32; 2]>,
-    is_lost: bool,
+    loss: Option<Loss>,
 }
 
 /// Those that a command has as bytes.
@@ -192,13 +193,13 @@ impl Gpu for Fake {
     fn show(&self) -> Option<WebGlPictureId> {
         let mut process = self.process();
         process.asked.push("show".into());
-        (!process.is_lost).then_some(PICTURE)
+        process.loss.is_none().then_some(PICTURE)
     }
 
     fn ask(&self, question: Question) -> Option<Answer> {
         let mut process = self.process();
         process.asked.push(format!("{question:?}"));
-        if process.is_lost {
+        if process.loss.is_some() {
             return None;
         }
         let is_ok = !process.fails_to_compile;
@@ -232,8 +233,8 @@ impl Gpu for Fake {
         })
     }
 
-    fn is_lost(&self) -> bool {
-        self.process().is_lost
+    fn loss(&self) -> Option<Loss> {
+        self.process().loss
     }
 }
 
@@ -333,7 +334,7 @@ fn a_frame_shows_all_that_was_called_before() {
     assert_eq!(context.show(), Some(PICTURE));
     assert_eq!(gpu.told(), ["Flush"]);
     assert_eq!(gpu.process().asked, ["show"]);
-    gpu.process().is_lost = true;
+    gpu.process().loss = Some(Loss::Gpu);
     // It hears so as it asks, and doesn't ask again.
     for _ in 0..2 {
         assert_eq!(context.show(), None);
@@ -365,7 +366,7 @@ fn it_is_as_large_as_its_canvas() {
     let size = Size::new(0, 5000);
     let other = Context::new(near, WebGlVersion::Two, created(), ATTRIBUTES, size);
     assert_eq!(other.size(), Size::new(1, 2048));
-    gpu.process().is_lost = true;
+    gpu.process().loss = Some(Loss::Gpu);
     assert!(context.is_lost_now());
     assert_eq!(context.size(), Size::default());
 }
@@ -432,11 +433,11 @@ fn errors_are_of_both() {
 #[test]
 fn a_lost_context_does_nothing() {
     let (mut context, gpu) = context();
-    let buffer = context.create_buffer().unwrap();
+    let buffer = context.create_buffer();
     let shader = context.create_shader(gl::VERTEX_SHADER).unwrap();
-    let program = context.create_program().unwrap();
+    let program = context.create_program();
     context.fail(gl::INVALID_VALUE);
-    gpu.process().is_lost = true;
+    gpu.process().loss = Some(Loss::Gpu);
     assert!(!context.is_lost() && context.attributes() == Some(ATTRIBUTES));
     assert!(context.is_lost_now() && context.is_lost());
     assert_eq!(context.attributes(), None);
@@ -447,15 +448,21 @@ fn a_lost_context_does_nothing() {
     assert!(context.is_lost_now());
     assert_eq!(context.take_error(), gl::NO_ERROR);
 
-    assert!(context.create_buffer().is_none());
-    assert!(context.create_shader(gl::VERTEX_SHADER).is_none());
-    assert!(context.create_program().is_none());
-    assert!(!context.is_buffer(&buffer) && !context.is_shader(&shader));
-    assert!(!context.is_program(&program));
-    assert!(!context.bind_buffer(gl::ARRAY_BUFFER, Some(&buffer)));
+    // There are new ones of each, which are of no more use than the others.
+    let buffers = [buffer, context.create_buffer()];
+    let shaders = [shader, context.create_shader(gl::VERTEX_SHADER).unwrap()];
+    assert!(context.create_shader(1).is_none());
+    let programs = [program, context.create_program()];
+    for buffer in &buffers {
+        assert!(!context.bind_buffer(gl::ARRAY_BUFFER, Some(buffer)));
+        assert!(!context.is_buffer(buffer));
+        assert!(!context.delete_buffer(buffer) && !buffer.is_deleted());
+    }
+    assert!(!shaders.iter().any(|shader| context.is_shader(shader)));
+    assert!(!programs.iter().any(|program| context.is_program(program)));
+    let ([shader, ..], [program, _]) = (shaders, programs);
     assert!(!context.bind_buffer(gl::ARRAY_BUFFER, None));
     assert!(!context.use_program(None, None));
-    assert!(!context.delete_buffer(&buffer) && !buffer.is_deleted());
     assert_eq!(context.source_of_shader(&shader), None);
     assert_eq!(context.compiled(&shader, |_| ()), None);
     assert_eq!(context.linked(&program, |_| ()), None);
@@ -603,8 +610,8 @@ fn an_answer_to_something_else_is_the_contexts_end() {
         fn ask(&self, _: Question) -> Option<Answer> {
             Some(Answer::Created(created()))
         }
-        fn is_lost(&self) -> bool {
-            false
+        fn loss(&self) -> Option<Loss> {
+            None
         }
     }
     let ask: [fn(&mut Context); 7] = [
@@ -618,7 +625,7 @@ fn an_answer_to_something_else_is_the_contexts_end() {
             assert_eq!(context.compiled(&shader, |_| ()), None);
         },
         |context| {
-            let program = context.create_program().unwrap();
+            let program = context.create_program();
             assert_eq!(context.linked(&program, |_| ()), None);
         },
     ];
@@ -642,13 +649,13 @@ fn a_context_is_lost_as_it_is_asked_or_sent_something() {
     for (ask, has_more) in ask.into_iter().zip([false, false, false, true]) {
         let (mut context, gpu) = context();
         let shader = context.create_shader(gl::VERTEX_SHADER).unwrap();
-        let program = context.create_program().unwrap();
+        let program = context.create_program();
         context.send();
         gpu.told();
         if has_more {
             context.run(&Command::Flush);
         }
-        gpu.process().is_lost = true;
+        gpu.process().loss = Some(Loss::Gpu);
         ask(&mut context, &shader, &program);
         assert!(context.is_lost());
         assert!(gpu.told().is_empty());
@@ -658,7 +665,7 @@ fn a_context_is_lost_as_it_is_asked_or_sent_something() {
 #[test]
 fn a_buffer_is_there_till_it_is_deleted_or_let_go() {
     let (mut context, gpu) = context();
-    let [one, other] = [(); 2].map(|()| context.create_buffer().unwrap());
+    let [one, other] = [(); 2].map(|()| context.create_buffer());
     let created = |number| format!("CreateBuffer {{ buffer: BufferId({number}) }}");
     context.send();
     assert_eq!(gpu.told(), [created(1), created(2)]);
@@ -707,9 +714,9 @@ fn a_buffer_is_there_till_it_is_deleted_or_let_go() {
 #[test]
 fn an_object_is_of_one_context() {
     let ((mut context, gpu), (mut another, _)) = (context(), self::context());
-    let buffer = another.create_buffer().unwrap();
+    let buffer = another.create_buffer();
     let shader = another.create_shader(gl::VERTEX_SHADER).unwrap();
-    let program = another.create_program().unwrap();
+    let program = another.create_program();
     assert!(another.bind_buffer(gl::ARRAY_BUFFER, Some(&buffer)));
     let wrong: [&dyn Fn(&mut Context) -> bool; 9] = [
         &|context| context.bind_buffer(gl::ARRAY_BUFFER, Some(&buffer)),
@@ -800,7 +807,7 @@ fn a_shader_is_compiled_once_and_how_is_asked_once() {
 fn what_is_in_use_is_deleted_after() {
     let (mut context, gpu) = context();
     let shader = context.create_shader(gl::VERTEX_SHADER).unwrap();
-    let [one, other] = [(); 2].map(|()| context.create_program().unwrap());
+    let [one, other] = [(); 2].map(|()| context.create_program());
     context.attach_shader(&one, &shader);
     context.attach_shader(&other, &shader);
     context.link_program(&one);
@@ -845,7 +852,7 @@ fn what_is_in_use_is_deleted_after() {
 
     // One that isn't deleted stays when it is in use no more.
     let shader = context.create_shader(gl::VERTEX_SHADER).unwrap();
-    let program = context.create_program().unwrap();
+    let program = context.create_program();
     context.attach_shader(&program, &shader);
     let ended = gone(&mut context, &|context| {
         context.delete_program(&program);
@@ -859,7 +866,7 @@ fn what_is_in_use_is_deleted_after() {
 fn shaders_and_programs_tell_their_numbers() {
     let (mut context, gpu) = context();
     let shader = context.create_shader(gl::VERTEX_SHADER).unwrap();
-    let program = context.create_program().unwrap();
+    let program = context.create_program();
     context.attach_shader(&program, &shader);
     context.link_program(&program);
     assert!(context.use_program(Some(&program), None));

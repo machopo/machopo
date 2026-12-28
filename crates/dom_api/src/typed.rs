@@ -4556,6 +4556,15 @@ impl<'gc> Root<'gc> for Vec<&str> {
     }
 }
 
+/// An optional dictionary argument of a member that calls script, as one that isn't.
+impl<'gc, D: Dictionary + Clone> Root<'gc> for Option<&D> {
+    type Rooted = Option<D>;
+
+    fn root(self, _: &ApiCx<'_, 'gc>) -> Option<D> {
+        self.cloned()
+    }
+}
+
 /// A callback argument of a member that calls script: the front end keeps
 /// the callback for the call.
 impl<'gc, H> Root<'gc> for Callback<H> {
@@ -8240,6 +8249,29 @@ impl ObjectType for HashChangeEventObject {
     }
 }
 
+/// `WebGLContextEvent`'s objects: events with its data.
+pub struct WebGlContextEventObject;
+
+impl ObjectType for WebGlContextEventObject {
+    type Ref<'gc> = Gc<'gc, dom::Event>;
+
+    #[inline]
+    fn this<'gc, O: OpFront>(op: &mut O, cx: &ApiCx<'_, 'gc>, _: usize) -> Self::Ref<'gc> {
+        let event = op
+            .this_as::<dom::Event>(cx)
+            .expect("the front end's checks: `this` is an event");
+        debug_assert!(
+            cx.webgl_context_event_message(event).is_some(),
+            "the front end's checks: `this` is a WebGLContextEvent"
+        );
+        event
+    }
+
+    fn object<'gc>(event: Self::Ref<'gc>) -> ObjectRef<'gc> {
+        ObjectRef::Event(event)
+    }
+}
+
 /// `MessageEvent`'s objects: events with a message event's data.
 pub struct MessageEventObject;
 
@@ -9127,6 +9159,15 @@ impl RetType for Option<RenderingContext> {
                 None
             }
         }
+    }
+}
+
+/// What `getContext()` gives that may call script: a WebGL context.
+impl<'gc> Unroot<'gc, Option<RenderingContextRet<'gc>>>
+    for Option<Persistent<dom::WebGlRenderingContext>>
+{
+    fn unroot(self, cx: &ApiCx<'_, 'gc>) -> Option<RenderingContextRet<'gc>> {
+        self.map(|context| RenderingContextRet::WebGl(context.get(cx.gc)))
     }
 }
 
@@ -11793,6 +11834,8 @@ pub fn interface_of<'gc>(cx: &ApiCx<'_, 'gc>, object: ObjectRef<'gc>) -> usize {
                 const { crate::declare::interface_index("HashChangeEvent") }
             } else if cx.storage_event_data(event).is_some() {
                 const { crate::declare::interface_index("StorageEvent") }
+            } else if cx.webgl_context_event_message(event).is_some() {
+                const { crate::declare::interface_index("WebGLContextEvent") }
             } else if cx.security_policy_violation_event_data(event).is_some() {
                 const { crate::declare::interface_index("SecurityPolicyViolationEvent") }
             } else if let Some(data) = cx.animation_event_data(event) {

@@ -15,8 +15,9 @@ mod pictures;
 mod textures;
 
 use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 
 use base::SequenceNumber;
 use gl_angle::{Display, Gpu};
@@ -37,6 +38,7 @@ use crate::wgpu_renderer::GpuSharedImages;
 
 use context::Context;
 pub use contexts::ClientWebGl;
+use contexts::Sequence;
 pub use pictures::{Picture, Pictures};
 
 /// The thread's name.
@@ -57,6 +59,8 @@ type Task = Box<dyn FnOnce(&mut Display) + Send>;
 enum Turn {
     Context(contexts::Turn),
     Task(Task, Place),
+    /// All contexts there are by then are lost. It is said here that this is in line.
+    LoseAll(Arc<AtomicBool>),
 }
 
 /// The way to the thread.
@@ -64,6 +68,8 @@ enum Turn {
 struct Line {
     turns: SyncSender<Turn>,
     places: Arc<Mutex<Places>>,
+    /// Whether [`Turn::LoseAll`] is in line.
+    loses_all: Arc<AtomicBool>,
 }
 
 #[derive(Default)]
@@ -82,10 +88,23 @@ struct Place {
 impl Line {
     /// To the thread that takes the turns in what is returned.
     fn new() -> (Self, Receiver<Turn>) {
-        // The standard library's drops what is in it when nobody is left to do it.
-        let (turns, to_do) = sync_channel(PLACES);
-        let places = Arc::default();
-        (Self { turns, places }, to_do)
+        const ALL: usize = PLACES.saturating_add(1);
+        // The standard library's drops what is in it when nobody is left to do it. There is
+        // room for `Turn::LoseAll` when all places are taken.
+        let (turns, to_do) = sync_channel(ALL);
+        let line = Self {
+            turns,
+            places: Arc::default(),
+            loses_all: Arc::default(),
+        };
+        (line, to_do)
+    }
+
+    fn lose_all(&self) {
+        if !self.loses_all.swap(true, Ordering::AcqRel) {
+            // Not sent, there is no context left.
+            self.send(Turn::LoseAll(Arc::clone(&self.loses_all)));
+        }
     }
 
     /// None if all are taken.
@@ -122,8 +141,8 @@ fn lock(places: &Mutex<Places>) -> MutexGuard<'_, Places> {
 /// What only the thread touches.
 struct Angle {
     display: Display,
-    /// By the numbers of their places.
-    contexts: HashMap<u64, Context>,
+    /// By the numbers of their places, each with whose turns are its.
+    contexts: HashMap<u64, (Context, Weak<Sequence>)>,
 }
 
 /// WebGL in this process: nothing till it is [opened](Self::open), and only the thread
@@ -151,15 +170,32 @@ impl WebGl {
         watched: WatchedThread,
         says_it_opens: impl Fn(bool) + Send + Sync + 'static,
     ) -> Arc<Self> {
-        Arc::new(Self {
-            images,
+        let webgl = Arc::new(Self {
+            images: Arc::clone(&images),
             promised,
             says_it_opens: Arc::new(says_it_opens),
             watched,
             #[cfg(target_os = "macos")]
             drivers: OnceLock::new(),
             line: OnceLock::new(),
-        })
+        });
+        let near = Arc::downgrade(&webgl);
+        images.on_new_device(move || {
+            if let Some(webgl) = near.upgrade() {
+                webgl.lose_all();
+            }
+        });
+        webgl
+    }
+
+    /// Viz draws on another device than it did, and has none of the pictures any more: a
+    /// page that isn't told would never draw its again (Chromium's GPU process loses all
+    /// contexts with one, too).
+    fn lose_all(&self) {
+        // Not where that would open it.
+        if let Some(Some(line)) = self.line.get() {
+            line.lose_all();
+        }
     }
 
     /// Has ANGLE and its driver opened, if that is one of `drivers` and good enough, and
@@ -337,6 +373,16 @@ fn run(display: Display, to_do: &Receiver<Turn>, task: &crate::gpu_watchdog::Tas
             Turn::Context(turn) => turn.take(&mut angle).map(Turn::Context),
             Turn::Task(task, _place) => {
                 task(&mut angle.display);
+                None
+            }
+            Turn::LoseAll(is_in_line) => {
+                is_in_line.store(false, Ordering::Release);
+                for (context, sequence) in std::mem::take(&mut angle.contexts).into_values() {
+                    drop(context);
+                    if let Some(sequence) = sequence.upgrade() {
+                        sequence.lose();
+                    }
+                }
                 None
             }
         };

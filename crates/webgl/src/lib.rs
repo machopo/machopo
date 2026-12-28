@@ -23,6 +23,7 @@ mod blocks;
 mod extension;
 mod framebuffer;
 pub mod gl;
+mod loss;
 pub mod object;
 mod parameter;
 mod pixels;
@@ -45,6 +46,8 @@ use protocol::webgl::{Data, FramebufferId, MAX_BATCH_BYTES, MAX_DATA_BYTES, Rend
 use crate::extension::Has;
 pub use crate::extension::List;
 pub use crate::framebuffer::{Area, ReadPixels};
+pub use crate::loss::Loss;
+use crate::loss::Lost;
 use crate::object::LetGo;
 pub use crate::parameter::{Parameter, ShaderPrecision};
 pub use crate::pixels::ArrayKind;
@@ -65,7 +68,8 @@ pub trait Gpu: Send {
     fn show(&self) -> Option<WebGlPictureId>;
     /// What it answers, once all before is done.
     fn ask(&self, question: Question) -> Option<Answer>;
-    fn is_lost(&self) -> bool;
+    /// Why it is lost, once it is.
+    fn loss(&self) -> Option<Loss>;
 }
 
 /// What a page asked for as it got its context, as far as there is that
@@ -107,9 +111,41 @@ pub enum PowerPreference {
     HighPerformance,
 }
 
+/// What a page asks for that wants a context.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Wanted {
+    pub version: WebGlVersion,
+    /// Its canvas's.
+    pub size: Size,
+    pub buffer: DrawingBufferAttributes,
+    /// If there are too many, the one that wasn't used for longest is lost for it. Else
+    /// there can't be another, and whose it would be is told once there may be.
+    pub may_take_place: bool,
+}
+
+/// Why there can't be one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NoContext {
+    /// Nothing draws WebGL.
+    NoGpu,
+    /// This one wasn't made, though others may be.
+    Failed,
+}
+
+impl NoContext {
+    /// For the page's author (`webglcontextcreationerror`'s `statusMessage`).
+    pub fn message(self) -> &'static str {
+        match self {
+            Self::NoGpu => "WebGL is disabled, or there is no GPU that can draw it.",
+            Self::Failed => "Could not create a WebGL context.",
+        }
+    }
+}
+
 /// A page's context.
 pub struct Context {
-    gpu: Box<dyn Gpu>,
+    /// None once it is lost, till there is another.
+    gpu: Result<Box<dyn Gpu>, Lost>,
     version: WebGlVersion,
     limits: Limits,
     attributes: Attributes,
@@ -132,7 +168,6 @@ pub struct Context {
     extensions: Has,
     /// How many colors a framebuffer can have, once a page asked for more than one.
     color_attachments: Option<u32>,
-    is_lost: bool,
 }
 
 impl Context {
@@ -152,7 +187,7 @@ impl Context {
             is_antialiased,
         } = created;
         Self {
-            gpu,
+            gpu: Ok(gpu),
             version,
             limits,
             attributes: Attributes {
@@ -175,7 +210,6 @@ impl Context {
                 astc_hdr: has_astc_hdr,
             },
             color_attachments: None,
-            is_lost: false,
         }
     }
 
@@ -189,7 +223,7 @@ impl Context {
 
     /// How large what it draws on is, in pixels: nothing once it is lost.
     pub fn size(&self) -> Size {
-        if self.is_lost {
+        if self.is_lost() {
             Size::default()
         } else {
             self.size
@@ -210,32 +244,12 @@ impl Context {
 
     /// As it has them, not always as they were asked for. None once it is lost.
     pub fn attributes(&self) -> Option<Attributes> {
-        (!self.is_lost).then_some(self.attributes)
-    }
-
-    /// Whether it is known to be lost, which it is as soon as something is sent or asked.
-    pub fn is_lost(&self) -> bool {
-        self.is_lost
-    }
-
-    /// `isContextLost`: whether it is lost by now.
-    pub fn is_lost_now(&mut self) -> bool {
-        if self.gpu.is_lost() {
-            self.lose();
-        }
-        self.is_lost
-    }
-
-    fn lose(&mut self) {
-        if !std::mem::replace(&mut self.is_lost, true) {
-            // The page hears of it once.
-            self.errors = vec![gl::CONTEXT_LOST_WEBGL];
-        }
+        (!self.is_lost()).then_some(self.attributes)
     }
 
     /// The page called something wrongly, which the GPU process isn't told.
     pub fn fail(&mut self, error: u32) {
-        if !self.is_lost && !self.errors.contains(&error) {
+        if !self.is_lost() && !self.errors.contains(&error) {
             self.errors.push(error);
         }
     }
@@ -284,10 +298,10 @@ impl Context {
         if batch.is_empty() || self.is_lost_now() {
             return;
         }
-        match BoundedBigBuffer::try_new(batch) {
-            Ok(batch) => self.gpu.run(batch),
+        match (&self.gpu, BoundedBigBuffer::try_new(batch)) {
+            (Ok(gpu), Ok(batch)) => gpu.run(batch),
             // `push` lets no more in.
-            Err(_) => self.lose(),
+            _ => self.lose(Loss::Gpu),
         }
     }
 
@@ -367,12 +381,11 @@ impl Context {
     /// lost.
     fn wait<T>(&mut self, f: impl FnOnce(&dyn Gpu) -> Option<T>) -> Option<T> {
         self.send();
-        if self.is_lost {
-            return None;
-        }
-        let result = f(&*self.gpu);
+        let gpu = self.gpu.as_deref().ok()?;
+        let result = f(gpu);
         if result.is_none() {
-            self.lose();
+            let loss = gpu.loss().unwrap_or(Loss::Gpu);
+            self.lose(loss);
         }
         result
     }

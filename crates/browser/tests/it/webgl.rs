@@ -22,7 +22,7 @@ use protocol::webgl::{
 };
 use renderer::NewVizChannel;
 use renderer::video_decoder::GpuVideoDecoders;
-use renderer::webgl::{WebGlContext, WebGlContexts};
+use renderer::webgl::{Loss, News, NoContext, Wanted, WebGlContext, WebGlContexts};
 use viz::{GpuSharedImages, WebGl, WgpuRenderer};
 
 /// Longer than anything here takes on a machine as busy as it gets.
@@ -154,10 +154,21 @@ fn what_a_renderer_draws_the_gpu_process_does() {
     );
     webgl.open(WebGlDrivers::Any);
     let processes = Processes::new(webgl);
-    let drawn_on = DrawingBufferAttributes::default();
+    let wanted = |version| Wanted {
+        version,
+        size: SIZE,
+        buffer: DrawingBufferAttributes::default(),
+        may_take_place: true,
+    };
+    let (one, two) = (wanted(WebGlVersion::One), wanted(WebGlVersion::Two));
+    let (tell, told) = unbounded();
+    let news = |context: &'static str| -> News {
+        let tell = tell.clone();
+        Arc::new(move || tell.send(context).unwrap())
+    };
     // Whoever is first waits for the channel.
-    let contexts = processes.contexts.clone();
-    let first = std::thread::spawn(move || contexts.create(WebGlVersion::One, SIZE, drawn_on));
+    let (contexts, first_news) = (processes.contexts.clone(), news("first"));
+    let first = std::thread::spawn(move || contexts.create(one, first_news));
     processes.connect(true);
     let (context, created) = first
         .join()
@@ -165,10 +176,7 @@ fn what_a_renderer_draws_the_gpu_process_does() {
         .expect("there is a GPU, or a driver's CPU");
     assert!(created.limits.max_texture_size >= 2048, "{created:?}");
     assert!(created.is_antialiased);
-    let (other, _) = processes
-        .contexts
-        .create(WebGlVersion::Two, SIZE, drawn_on)
-        .unwrap();
+    let (other, _) = processes.contexts.create(two, news("other")).unwrap();
     assert_eq!([error(&context), error(&other)], [Some(0); 2]);
 
     // `GL_VERTEX_SHADER` and `GL_FRAGMENT_SHADER`.
@@ -218,15 +226,16 @@ fn what_a_renderer_draws_the_gpu_process_does() {
         run(&context, &[data]);
     }
     assert_eq!(error(&context), Some(0));
-    assert!(!context.is_lost());
+    assert_eq!(context.loss(), None);
 
     // The browser is told of what is no command, and here goes on with the process.
     context.run(BoundedBigBuffer::try_new(vec![0x7F]).unwrap());
     assert_eq!(error(&context), None);
-    assert!(context.is_lost() && !other.is_lost());
-    let told = processes.told_browser.recv_timeout(TIMEOUT);
+    assert_eq!((context.loss(), other.loss()), (Some(Loss::Gpu), None));
+    assert_eq!(told.recv_timeout(TIMEOUT), Ok("first"));
+    let browser_told = processes.told_browser.recv_timeout(TIMEOUT);
     let refused = VizHostMsg::BadMessage(PROCESS, FrameSinkBadMessage::WebGl);
-    assert_eq!(told.as_ref(), Ok(&refused));
+    assert_eq!(browser_told.as_ref(), Ok(&refused));
     // The other goes with the channel, which is over for what is no context's.
     let channel = processes.viz.open_channel().unwrap();
     let close = ToWebGl {
@@ -235,18 +244,17 @@ fn what_a_renderer_draws_the_gpu_process_does() {
     };
     processes.viz.send_webgl(channel, &close).unwrap();
     assert_eq!(error(&other), None);
-    assert!(other.is_lost());
-    let told = processes.told_browser.recv_timeout(TIMEOUT);
-    assert_eq!(told, Ok(refused));
-    let (version, size) = (WebGlVersion::One, SIZE);
-    assert!(processes.contexts.create(version, size, drawn_on).is_none());
+    assert_eq!(other.loss(), Some(Loss::Gpu));
+    assert_eq!(told.recv_timeout(TIMEOUT), Ok("other"));
+    let browser_told = processes.told_browser.recv_timeout(TIMEOUT);
+    assert_eq!(browser_told, Ok(refused));
+    let next = || processes.contexts.create(one, news("next"));
+    assert_eq!(next().err(), Some(NoContext::NoGpu));
     // There may be one by the next, if a driver is said to be there.
     processes.connect(false);
-    assert!(processes.contexts.create(version, size, drawn_on).is_none());
+    assert_eq!(next().err(), Some(NoContext::NoGpu));
     processes.connect(true);
-    let (next, _) = processes
-        .contexts
-        .create(WebGlVersion::One, SIZE, drawn_on)
-        .unwrap();
+    let (next, _) = next().unwrap();
     assert_eq!(error(&next), Some(0));
+    assert!(told.try_recv().is_err());
 }

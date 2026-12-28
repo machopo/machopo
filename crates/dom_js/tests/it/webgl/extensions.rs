@@ -26,7 +26,7 @@ fn an_extension_is_the_same_each_time() {
         "var all = gl.getSupportedExtensions();
          [all.length, all[0], all.includes('WEBGL_debug_shaders'), all.includes('EXT_sRGB'),
           gl.getSupportedExtensions() === all].join()",
-        "36,ANGLE_instanced_arrays,false,true,false",
+        "37,ANGLE_instanced_arrays,false,true,false",
         &[],
     );
     page.does(
@@ -87,7 +87,7 @@ fn each_extension_has_its_members() {
             assert!(its.iter().any(has), "{name} {}", member.name);
         }
     }
-    assert_eq!((constants, functions), (134, 17));
+    assert_eq!((constants, functions), (134, 19));
     page.does(
         "gl.getExtension('WEBGL_multi_draw').multiDrawArraysWEBGL
              .call(gl.getExtension('EXT_sRGB'), 1, [1], 0, [1], 0, 1)",
@@ -460,7 +460,7 @@ fn an_extension_of_a_lost_context_does_nothing() {
          vertices.bindVertexArrayOES(a);
          var s = gl.createShader(gl.VERTEX_SHADER); 0",
     );
-    page.gpu.0.lock().unwrap().is_lost = true;
+    page.gpu.0.lock().unwrap().loss = Some(webgl::Loss::Gpu);
     page.does("gl.isContextLost()", "true", &[]);
     page.does(
         "x.ANGLE_instanced_arrays.drawArraysInstancedANGLE(1, 2, 3, 4);
@@ -473,7 +473,7 @@ fn an_extension_of_a_lost_context_does_nothing() {
           x.WEBGL_debug_shaders.getTranslatedShaderSource(s),
           gl.getParameter(vertices.VERTEX_ARRAY_BINDING_OES), gl.getExtension('EXT_sRGB'),
           gl.getError(), gl.getError()].map(String).join()",
-        "null,false,null,null,null,37442,0",
+        "[object WebGLVertexArrayObjectOES],false,null,null,null,37442,0",
         &[],
     );
 }

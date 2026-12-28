@@ -6,55 +6,170 @@ pub(crate) mod extension;
 
 use canvas::bitmap::{ImageBitmapOptions, ImageBitmapSourceData, PremultiplyAlpha};
 use dom::{
-    NodeRef, WebGlActiveInfo, WebGlBinding, WebGlObject, WebGlObjectKind, WebGlRenderingContext,
-    WebGlShaderPrecisionFormat, WebGlTextureTarget, WebGlUniformLocation,
+    Event, EventFlags, NameId, NodeRef, NodeRoot, TargetRoot, WebGlActiveInfo, WebGlBinding,
+    WebGlObject, WebGlObjectKind, WebGlRenderingContext, WebGlShaderPrecisionFormat,
+    WebGlTextureTarget, WebGlUniformLocation,
 };
-use elise::Gc;
+use elise::{Gc, Persistent};
 use gfx::{AlphaType, Size};
 use webgl::gl;
 use webgl::object::{Buffer, Framebuffer, Program, Renderbuffer, Shader, Texture, VertexArray};
 use webgl::{
-    ActiveInfo, Area, ArrayKind, Attributes, Command, Extension, Image, Parameter, Plain,
-    PowerPreference, ReadPixels, Source, UniformKind, Unpack, WebGlVersion,
+    ActiveInfo, Area, ArrayKind, Attributes, Command, Created, Extension, Gpu, Image, NoContext,
+    Parameter, Plain, PowerPreference, ReadPixels, Source, UniformKind, Unpack, Wanted,
+    WebGlVersion,
 };
 
 use self::extension::OfContext;
-use crate::interfaces::{CanvasContextCreationAttributes, WebGLContextAttributes};
-use crate::typed::{
-    BufferDataSource, ImageBitmapSourceParam, NumberVec, OpFront, WebGlParameterRet,
+use crate::event_target::dispatch;
+use crate::interfaces::{
+    CanvasContextCreationAttributes, WebGLContextAttributes, WebGLContextEventInit,
 };
-use crate::{ApiCx, ApiError, DomException, DomStr, ExceptionName};
+use crate::typed::{
+    BufferDataSource, ImageBitmapSourceParam, NumberVec, OpFront, ScriptHost, WebGlParameterRet,
+};
+use crate::{ApiCx, ApiError, DomException, DomStr, ExceptionName, names};
 
 type Context<'gc> = Gc<'gc, WebGlRenderingContext>;
 type Object<'gc> = Gc<'gc, WebGlObject>;
 type Location<'gc> = Gc<'gc, WebGlUniformLocation>;
 
-/// `canvas`'s context, or a new one for `options`. None if there can't be one: there is
-/// no GPU process that draws WebGL, or it can't.
-pub(crate) fn context_of<'gc>(
-    cx: &ApiCx<'_, 'gc>,
-    canvas: NodeRef<'gc>,
+/// `getContext("webgl")` where `canvas` has no context yet: a new one for `options`. If there
+/// can't be one, the canvas hears why.
+pub(crate) fn create_context<H: ScriptHost>(
+    host: &mut H,
+    canvas: NodeRoot,
     options: Option<&CanvasContextCreationAttributes>,
-) -> Result<Option<Context<'gc>>, ApiError> {
+) -> Result<Option<Persistent<WebGlRenderingContext>>, ApiError> {
     let attributes = attributes(options.unwrap_or(&CanvasContextCreationAttributes::default()))?;
-    if let Some(context) = cx.webgl_context(canvas) {
-        return Ok(Some(context));
-    }
-    let (width, height) = cx.canvas_size(canvas);
-    let size = Size::new(width, height);
-    let version = WebGlVersion::One;
-    let buffer = attributes.drawing_buffer();
-    let document = cx.node_id(cx.document_of(canvas));
-    let gpu = cx.lend_frame_layout(Some(document), |layout| {
-        layout.create_webgl_context(version, size, buffer)
+    let created: Result<_, NoContext> = host.mutate(|cx| {
+        let canvas = canvas.get(cx.gc);
+        let wanted = Wanted {
+            version: WebGlVersion::One,
+            size: size_of(cx, canvas),
+            buffer: attributes.drawing_buffer(),
+            may_take_place: true,
+        };
+        let (gpu, created) = ask_for(cx, canvas, wanted)?;
+        let context = webgl::Context::new(gpu, wanted.version, created, attributes, wanted.size);
+        let context = cx.create_webgl_context(canvas, context);
+        Ok(Persistent::new(cx.gc, context))
     });
-    Ok(gpu.flatten().map(|(gpu, created)| {
-        let context = webgl::Context::new(gpu, version, created, attributes, size);
-        cx.create_webgl_context(canvas, context)
-    }))
+    Ok(match created {
+        Ok(context) => Some(context),
+        Err(why) => {
+            let event = names::event::WEBGLCONTEXTCREATIONERROR;
+            fire(host, canvas, event, why.message());
+            None
+        }
+    })
 }
 
-fn attributes(options: &CanvasContextCreationAttributes) -> Result<Attributes, ApiError> {
+fn size_of<'gc>(cx: &ApiCx<'_, 'gc>, canvas: NodeRef<'gc>) -> Size {
+    let (width, height) = cx.canvas_size(canvas);
+    Size::new(width, height)
+}
+
+fn ask_for<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    canvas: NodeRef<'gc>,
+    wanted: Wanted,
+) -> Result<(Box<dyn Gpu>, Created), NoContext> {
+    let document = cx.node_id(cx.document_of(canvas));
+    let canvas = cx.node_id(canvas);
+    let made = cx.lend_frame_layout(Some(document), |layout| {
+        layout.create_webgl_context(canvas, wanted)
+    });
+    made.unwrap_or(Err(NoContext::NoGpu))
+}
+
+/// The canvas hears that its context is lost, and has another later if script wants one,
+/// which it says by preventing the event's default.
+pub(crate) fn run_lost<H: ScriptHost>(host: &mut H, canvas: &NodeRoot) {
+    let is_wanted = !fire(host, canvas.clone(), names::event::WEBGLCONTEXTLOST, "");
+    host.mutate(|cx| {
+        if let Some(context) = cx.webgl_context(canvas.get(cx.gc)) {
+            let time = cx.with_webgl(context, |data| data.heard_of_loss(is_wanted));
+            cx.restore_webgl_after(context, time);
+        }
+    });
+}
+
+/// It is time to try to have another in place of the context of `canvas` that is lost.
+pub(crate) fn run_restore<H: ScriptHost>(host: &mut H, canvas: &NodeRoot) {
+    let is_there = host.mutate(|cx| {
+        let canvas = canvas.get(cx.gc);
+        let Some(context) = cx.webgl_context(canvas) else {
+            return false;
+        };
+        let size = size_of(cx, canvas);
+        let Some(wanted) = cx.with_webgl(context, |data| data.take_due(size)) else {
+            return false;
+        };
+        match ask_for(cx, canvas, wanted) {
+            Ok((gpu, created)) => {
+                cx.restore_webgl(context, gpu, created);
+                true
+            }
+            Err(_) => {
+                let time = cx.with_webgl(context, webgl::Context::cant_restore);
+                cx.restore_webgl_after(context, time);
+                false
+            }
+        }
+    });
+    if is_there {
+        fire(host, canvas.clone(), names::event::WEBGLCONTEXTRESTORED, "");
+    }
+}
+
+/// Fires `event` at `canvas`, a `WebGLContextEvent` that says `message`. Whether script
+/// didn't prevent its default.
+fn fire<H: ScriptHost>(host: &mut H, canvas: NodeRoot, event: NameId, message: &str) -> bool {
+    let event = host.mutate(|cx| {
+        let window = cx.window_of(cx.document_of(canvas.get(cx.gc)));
+        let flags = EventFlags {
+            cancelable: true,
+            trusted: true,
+            ..EventFlags::default()
+        };
+        let event = cx.create_event(event, flags, window.map(|window| cx.window_context(window)));
+        cx.set_webgl_context_event_data(event, message.into());
+        Persistent::new(cx.gc, event)
+    });
+    dispatch(host, &TargetRoot::Node(canvas), &event)
+}
+
+/// `new WebGLContextEvent(type, eventInit)`.
+pub(crate) fn construct_context_event<'gc, O: OpFront>(
+    op: &mut O,
+    cx: &ApiCx<'_, 'gc>,
+    event_type: &str,
+    init: &WebGLContextEventInit,
+) -> Result<Gc<'gc, Event>, ApiError> {
+    let flags = EventFlags {
+        bubbles: init.bubbles,
+        cancelable: init.cancelable,
+        composed: init.composed,
+        trusted: false,
+    };
+    let event = cx.create_event(names::intern(event_type), flags, op.current_context(cx));
+    cx.set_webgl_context_event_data(event, init.statusMessage.as_str().into());
+    Ok(event)
+}
+
+pub(crate) fn status_message<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    this: Gc<'gc, Event>,
+) -> Result<DomStr<'gc>, ApiError> {
+    let message = cx.webgl_context_event_message(this);
+    let message = message.expect("the front end's checks: a WebGLContextEvent");
+    Ok(DomStr::Owned(message.clone()))
+}
+
+pub(crate) fn attributes(
+    options: &CanvasContextCreationAttributes,
+) -> Result<Attributes, ApiError> {
     let power_preference = match options.powerPreference.as_str() {
         "default" => PowerPreference::Default,
         "low-power" => PowerPreference::LowPower,
@@ -272,8 +387,10 @@ macro_rules! plain_members {
             this: impl OfContext<'gc>,
             $($argument: $kind),*
         ) -> Result<(), ApiError> {
-            let plain = Plain::$name { $($argument),* };
-            cx.with_webgl(this.context(cx), |context| context.plain(plain));
+            if let Some(this) = this.context(cx) {
+                let plain = Plain::$name { $($argument),* };
+                cx.with_webgl(this, |context| context.plain(plain));
+            }
             Ok(())
         }
     )*};
@@ -341,9 +458,9 @@ pub(crate) fn draw_elements<'gc>(
 pub(crate) fn create_buffer<'gc>(
     cx: &ApiCx<'_, 'gc>,
     this: Context<'gc>,
-) -> Result<Option<Object<'gc>>, ApiError> {
+) -> Result<Object<'gc>, ApiError> {
     let buffer = cx.with_webgl(this, webgl::Context::create_buffer);
-    Ok(buffer.map(|buffer| cx.create_webgl_object(WebGlObjectKind::Buffer(buffer))))
+    Ok(cx.create_webgl_object(WebGlObjectKind::Buffer(buffer)))
 }
 
 pub(crate) fn delete_buffer<'gc>(
@@ -835,9 +952,9 @@ pub(crate) mod shader_precision {
 pub(crate) fn create_program<'gc>(
     cx: &ApiCx<'_, 'gc>,
     this: Context<'gc>,
-) -> Result<Option<Object<'gc>>, ApiError> {
+) -> Result<Object<'gc>, ApiError> {
     let program = cx.with_webgl(this, webgl::Context::create_program);
-    Ok(program.map(|program| cx.create_webgl_object(WebGlObjectKind::Program(program))))
+    Ok(cx.create_webgl_object(WebGlObjectKind::Program(program)))
 }
 
 pub(crate) fn delete_program<'gc>(
@@ -1056,9 +1173,9 @@ pub(crate) fn get_active_uniform<'gc>(
 pub(crate) fn create_texture<'gc>(
     cx: &ApiCx<'_, 'gc>,
     this: Context<'gc>,
-) -> Result<Option<Object<'gc>>, ApiError> {
+) -> Result<Object<'gc>, ApiError> {
     let texture = cx.with_webgl(this, webgl::Context::create_texture);
-    Ok(texture.map(|texture| cx.create_webgl_object(WebGlObjectKind::Texture(texture))))
+    Ok(cx.create_webgl_object(WebGlObjectKind::Texture(texture)))
 }
 
 pub(crate) fn delete_texture<'gc>(
@@ -1430,10 +1547,9 @@ pub(crate) fn copy_tex_sub_image_2d<'gc>(
 pub(crate) fn create_framebuffer<'gc>(
     cx: &ApiCx<'_, 'gc>,
     this: Context<'gc>,
-) -> Result<Option<Object<'gc>>, ApiError> {
+) -> Result<Object<'gc>, ApiError> {
     let framebuffer = cx.with_webgl(this, webgl::Context::create_framebuffer);
-    let kind = framebuffer.map(WebGlObjectKind::Framebuffer);
-    Ok(kind.map(|kind| cx.create_webgl_object(kind)))
+    Ok(cx.create_webgl_object(WebGlObjectKind::Framebuffer(framebuffer)))
 }
 
 pub(crate) fn delete_framebuffer<'gc>(
@@ -1563,10 +1679,9 @@ pub(crate) fn get_framebuffer_attachment_parameter<'gc>(
 pub(crate) fn create_renderbuffer<'gc>(
     cx: &ApiCx<'_, 'gc>,
     this: Context<'gc>,
-) -> Result<Option<Object<'gc>>, ApiError> {
+) -> Result<Object<'gc>, ApiError> {
     let renderbuffer = cx.with_webgl(this, webgl::Context::create_renderbuffer);
-    let kind = renderbuffer.map(WebGlObjectKind::Renderbuffer);
-    Ok(kind.map(|kind| cx.create_webgl_object(kind)))
+    Ok(cx.create_webgl_object(WebGlObjectKind::Renderbuffer(renderbuffer)))
 }
 
 pub(crate) fn delete_renderbuffer<'gc>(

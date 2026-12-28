@@ -12,7 +12,7 @@ const READ_FRAMEBUFFER: u32 = 0x8CA8;
 /// A context that draws to a framebuffer, of which the GPU process was told.
 fn bound() -> (Context, Fake, Framebuffer) {
     let (mut context, gpu) = context();
-    let framebuffer = context.create_framebuffer().unwrap();
+    let framebuffer = context.create_framebuffer();
     assert!(context.bind_framebuffer(TARGET, Some(&framebuffer)));
     context.send();
     gpu.told();
@@ -21,7 +21,7 @@ fn bound() -> (Context, Fake, Framebuffer) {
 
 /// One that was bound, and isn't.
 fn renderbuffer(context: &mut Context) -> Renderbuffer {
-    let renderbuffer = context.create_renderbuffer().unwrap();
+    let renderbuffer = context.create_renderbuffer();
     assert!(context.bind_renderbuffer(STORE, Some(&renderbuffer)));
     assert!(context.bind_renderbuffer(STORE, None));
     renderbuffer
@@ -30,7 +30,7 @@ fn renderbuffer(context: &mut Context) -> Renderbuffer {
 #[test]
 fn a_page_draws_to_its_canvas_or_to_what_it_bound() {
     let (mut context, gpu) = context();
-    let framebuffer = context.create_framebuffer().unwrap();
+    let framebuffer = context.create_framebuffer();
     assert!(!context.is_framebuffer(&framebuffer) && context.draws_on_canvas());
     for wrong in [READ_FRAMEBUFFER, STORE] {
         assert!(!context.bind_framebuffer(wrong, Some(&framebuffer)));
@@ -42,7 +42,7 @@ fn a_page_draws_to_its_canvas_or_to_what_it_bound() {
     assert!(context.bind_framebuffer(TARGET, None));
     assert!(context.draws_on_canvas());
     context.bind_framebuffer(TARGET, Some(&framebuffer));
-    let other = context.create_framebuffer().unwrap();
+    let other = context.create_framebuffer();
     assert!(context.delete_framebuffer(&other));
     assert!(!context.draws_on_canvas(), "the one that is bound stays");
     assert!(context.delete_framebuffer(&framebuffer) && framebuffer.is_deleted());
@@ -69,11 +69,8 @@ fn a_page_draws_to_its_canvas_or_to_what_it_bound() {
 fn a_framebuffer_has_textures_and_renderbuffers() {
     let (mut context, gpu, _its) = bound();
     let its = renderbuffer(&mut context);
-    let new = context.create_renderbuffer().unwrap();
-    let (flat, cube) = (
-        context.create_texture().unwrap(),
-        context.create_texture().unwrap(),
-    );
+    let new = context.create_renderbuffer();
+    let (flat, cube) = (context.create_texture(), context.create_texture());
     context.bind_texture(gl::TEXTURE_2D, Some(&flat));
     context.bind_texture(gl::TEXTURE_CUBE_MAP, Some(&cube));
     context.send();
@@ -213,7 +210,7 @@ fn whether_a_framebuffer_can_be_drawn_to_is_asked_for() {
     // The canvas always can.
     assert_eq!(context.framebuffer_status(TARGET), gl::FRAMEBUFFER_COMPLETE);
     assert_eq!(gpu.process().asked.len(), 1);
-    gpu.process().is_lost = true;
+    gpu.process().loss = Some(Loss::Gpu);
     context.is_lost_now();
     assert_eq!(
         context.framebuffer_status(TARGET),
@@ -224,7 +221,7 @@ fn whether_a_framebuffer_can_be_drawn_to_is_asked_for() {
 #[test]
 fn a_renderbuffer_is_of_webgls_formats() {
     let (mut context, gpu) = context();
-    let its = context.create_renderbuffer().unwrap();
+    let its = context.create_renderbuffer();
     assert!(!context.is_renderbuffer(&its));
     assert!(!context.bind_renderbuffer(TARGET, Some(&its)));
     assert_eq!(errors(&mut context), [gl::INVALID_ENUM]);
@@ -431,7 +428,7 @@ fn much_is_read_in_pieces() {
     assert_eq!(gpu.process().asked, [asked(0, 1024)]);
 
     // It is lost between two.
-    gpu.process().is_lost = true;
+    gpu.process().loss = Some(Loss::Gpu);
     assert!(context.read_pixels(area(0, 0, side, side), all).is_empty());
     assert!(context.is_lost());
     let asked = gpu.process().asked.len();
@@ -531,7 +528,7 @@ fn what_is_on_the_canvas_is_read() {
         assert_eq!(read[(row * 2048 + 5) * 4..][..4], wanted, "{y}");
     }
 
-    gpu.process().is_lost = true;
+    gpu.process().loss = Some(Loss::Gpu);
     assert_eq!(context.read_canvas(), None);
     assert!(context.is_lost());
     assert_eq!(context.read_canvas(), None);

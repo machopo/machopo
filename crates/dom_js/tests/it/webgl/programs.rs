@@ -230,7 +230,7 @@ fn a_location_is_of_one_program() {
             "{said}"
         );
     }
-    page.gpu.0.lock().unwrap().is_lost = true;
+    page.gpu.0.lock().unwrap().loss = Some(Loss::Gpu);
     page.does(
         "gl.isContextLost(); gl.getError();
          [at('turn'), gl.getUniform(p, here), gl.getActiveUniform(p, 0), gl.getActiveAttrib(p, 0),

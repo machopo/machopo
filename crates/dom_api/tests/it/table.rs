@@ -239,6 +239,7 @@ fn interfaces_have_their_parents_and_kinds_parents_first() {
             "ImageBitmap",
             "ImageBitmapRenderingContext",
             "WebGLRenderingContext",
+            "WebGLContextEvent",
             "WebGLObject",
             "WebGLBuffer",
             "WebGLFramebuffer",
@@ -285,6 +286,7 @@ fn interfaces_have_their_parents_and_kinds_parents_first() {
             "WEBGL_debug_shaders",
             "WEBGL_depth_texture",
             "WEBGL_draw_buffers",
+            "WEBGL_lose_context",
             "WEBGL_multi_draw",
             "WEBGL_polygon_mode",
             "CanvasGradient",
@@ -545,6 +547,7 @@ fn interfaces_have_their_parents_and_kinds_parents_first() {
                 | "WEBGL_debug_shaders"
                 | "WEBGL_depth_texture"
                 | "WEBGL_draw_buffers"
+                | "WEBGL_lose_context"
                 | "WEBGL_multi_draw"
                 | "WEBGL_polygon_mode"
                 | "CanvasGradient"
@@ -584,6 +587,7 @@ fn interfaces_have_their_parents_and_kinds_parents_first() {
                 | "Scheduling"
                 | "Storage"
                 | "StorageEvent"
+                | "WebGLContextEvent"
                 | "SecurityPolicyViolationEvent"
                 | "NetworkInformation"
                 | "Geolocation"
@@ -851,10 +855,12 @@ fn interfaces_are_exposed_in_their_globals() {
             "WEBGL_debug_shaders",
             "WEBGL_depth_texture",
             "WEBGL_draw_buffers",
+            "WEBGL_lose_context",
             "WEBGL_multi_draw",
             "WEBGL_polygon_mode",
             "WebGLActiveInfo",
             "WebGLBuffer",
+            "WebGLContextEvent",
             "WebGLFramebuffer",
             "WebGLObject",
             "WebGLProgram",

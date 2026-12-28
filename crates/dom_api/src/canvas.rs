@@ -25,10 +25,10 @@ use computed_style::ComputedColor;
 use dom::{
     BitmapRendererCanvas, CanvasContext2dRef, CanvasGradient, CanvasPattern,
     CanvasRenderingContext2d, CanvasStyleObject, EventTargetImpl, ExecutionContext, ImageBitmap,
-    ImageBitmapRenderingContext, ImageData, ImageForCanvas, NodeRef, OffscreenCanvasMode,
+    ImageBitmapRenderingContext, ImageData, ImageForCanvas, NodeRef, NodeRoot, OffscreenCanvasMode,
     OffscreenCanvasRenderingContext2d, Path2d, PlaceholderFrame, Window, WorkerGlobalScope, names,
 };
-use elise::Gc;
+use elise::{Gc, Persistent};
 use gfx::{AlphaType, Color, FillRule};
 
 use crate::typed::{
@@ -111,55 +111,69 @@ pub(crate) fn transfer_control_to_offscreen<'gc>(
 /// same id return the existing context and ignore options); `null` for any
 /// other id (WebGL 2, WebGPU). Throws `InvalidStateError` once control has been
 /// transferred to an `OffscreenCanvas`. Options are validated per `contextId`.
-pub(crate) fn get_context<'gc>(
+///
+/// None if there is to be a new WebGL context, which script may hear of ([`get_context`]).
+pub(crate) fn get_context_first<'gc>(
     cx: &ApiCx<'_, 'gc>,
     this: NodeRef<'gc>,
     context_id: &str,
     options: Option<&crate::interfaces::CanvasContextCreationAttributes>,
-) -> Result<Option<RenderingContextRet<'gc>>, ApiError> {
+) -> Result<Option<Option<RenderingContextRet<'gc>>>, ApiError> {
     if cx.is_canvas_placeholder(this) {
         return Err(invalid_state(
             "Cannot call getContext() on a canvas whose control has been transferred to offscreen.",
         ));
     }
-    match context_id {
+    let context = match context_id {
         "2d" => {
             if cx.canvas_bitmap_renderer(this).is_some() || cx.webgl_context(this).is_some() {
-                return Ok(None);
+                return Ok(Some(None));
             }
             let context_settings = match options {
                 Some(options) => settings(options, "HTMLCanvasElement")?,
                 None => CanvasSettings::default(),
             };
-            if let Some(context) = cx.canvas_context(this) {
-                return Ok(Some(RenderingContextRet::TwoD(context)));
-            }
-            Ok(Some(RenderingContextRet::TwoD(
-                cx.create_canvas_context(this, context_settings),
-            )))
+            let context = cx.canvas_context(this);
+            let context =
+                context.unwrap_or_else(|| cx.create_canvas_context(this, context_settings));
+            Some(RenderingContextRet::TwoD(context))
         }
         "bitmaprenderer" => {
             if cx.canvas_context(this).is_some() || cx.webgl_context(this).is_some() {
-                return Ok(None);
+                return Ok(Some(None));
             }
-            if let Some(context) = cx.canvas_bitmap_renderer(this) {
-                return Ok(Some(RenderingContextRet::BitmapRenderer(context)));
-            }
-            let alpha = options.is_none_or(|options| options.alpha);
-            Ok(Some(RenderingContextRet::BitmapRenderer(
-                cx.create_canvas_bitmap_renderer(this, alpha),
-            )))
+            let context = cx.canvas_bitmap_renderer(this).unwrap_or_else(|| {
+                let alpha = options.is_none_or(|options| options.alpha);
+                cx.create_canvas_bitmap_renderer(this, alpha)
+            });
+            Some(RenderingContextRet::BitmapRenderer(context))
         }
         // Pages still ask for it by the name that it had first.
         "webgl" | "experimental-webgl" => {
             if cx.canvas_context(this).is_some() || cx.canvas_bitmap_renderer(this).is_some() {
-                return Ok(None);
+                return Ok(Some(None));
             }
-            let context = crate::webgl::context_of(cx, this, options)?;
-            Ok(context.map(RenderingContextRet::WebGl))
+            if let Some(options) = options {
+                crate::webgl::attributes(options)?;
+            }
+            let Some(context) = cx.webgl_context(this) else {
+                return Ok(None);
+            };
+            Some(RenderingContextRet::WebGl(context))
         }
-        _ => Ok(None),
-    }
+        _ => None,
+    };
+    Ok(Some(context))
+}
+
+/// `getContext` with what [`get_context_first`] leaves.
+pub(crate) fn get_context<H: ScriptHost>(
+    host: &mut H,
+    this: NodeRoot,
+    _context_id: String,
+    options: Option<crate::interfaces::CanvasContextCreationAttributes>,
+) -> Result<Option<Persistent<dom::WebGlRenderingContext>>, ApiError> {
+    crate::webgl::create_context(host, this, options.as_ref())
 }
 
 /// The options as a context keeps them: `colorSpace` and `colorType` one

@@ -181,6 +181,7 @@ pub(crate) const SOURCE_BUFFER: u8 = 34;
 const TEXT_TRACK: u8 = 35;
 pub(crate) const RESOURCE_TIMING_BUFFER_FULL: u8 = 36;
 pub(crate) const NOTIFICATION_PERMISSION: u8 = 37;
+const WEBGL_LOST: u8 = 38;
 
 /// What an element task does (`Cx::take_element_task_numbered`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -197,6 +198,8 @@ pub enum ElementTaskKind {
     /// A media element's or a `<track>`'s, with the event of the type, if any, of the
     /// text track that is the task's target, if any (`Cx::take_text_track_task`).
     TextTrack(NameId),
+    /// A canvas hears that its WebGL context is lost.
+    WebGlLost,
     /// A canvas's `toBlob` callback called (`Cx::take_canvas_blob`), of the
     /// call the number names.
     CanvasBlob(u64),
@@ -346,6 +349,8 @@ pub enum NativeAction {
     /// second click came after one on it (`Cx::media_timer_due` too).
     MediaIdle,
     MediaClick,
+    /// A canvas whose WebGL context is lost may have another.
+    RestoreWebGl,
 }
 
 impl NativeAction {
@@ -360,6 +365,7 @@ impl NativeAction {
             Self::MediaTimeUpdate => 6,
             Self::MediaIdle => 7,
             Self::MediaClick => 8,
+            Self::RestoreWebGl => 9,
         }
     }
 
@@ -373,6 +379,7 @@ impl NativeAction {
             6 => Self::MediaTimeUpdate,
             7 => Self::MediaIdle,
             8 => Self::MediaClick,
+            9 => Self::RestoreWebGl,
             _ => Self::EventSourceReconnect,
         }
     }
@@ -700,6 +707,14 @@ impl<'gc> Cx<'_, 'gc> {
         };
         self.push_element_task(window, canvas, crate::names::event::LOAD, CANVAS_BLOB, id);
         true
+    }
+
+    /// `queue_element_task` of `canvas` hearing that its WebGL context is lost.
+    pub(crate) fn queue_webgl_lost_task(&self, canvas: NodeRef<'gc>) {
+        if let Some(window) = self.window_of(self.document_of(canvas)) {
+            let event = crate::names::event::WEBGLCONTEXTLOST;
+            self.push_element_task(window, canvas, event, WEBGL_LOST, 0);
+        }
     }
 
     /// `queue_element_task` of a script element's external script, its
@@ -1054,6 +1069,7 @@ impl<'gc> Cx<'_, 'gc> {
             SOURCE_BUFFER => ElementTaskKind::SourceBufferStep(data),
             TEXT_TRACK => ElementTaskKind::TextTrack(task.event_type.get()),
             CANVAS_BLOB => ElementTaskKind::CanvasBlob(data),
+            WEBGL_LOST => ElementTaskKind::WebGlLost,
             IMAGE_BITMAP => ElementTaskKind::ImageBitmap(data),
             SCRIPT => ElementTaskKind::Script,
             FILE_READ => ElementTaskKind::FileRead(

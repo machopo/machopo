@@ -155,11 +155,11 @@ fn what_is_bound_is_told() {
         "0",
         &[],
     );
-    page.gpu.0.lock().unwrap().is_lost = true;
+    page.gpu.0.lock().unwrap().loss = Some(webgl::Loss::Gpu);
     page.does(
         "gl.isContextLost(); [is('TEXTURE_BINDING_2D', null), gl.createTexture(),
           gl.createFramebuffer(), gl.createRenderbuffer(), gl.isTexture(u)].join()",
-        "true,,,,false",
+        "true,[object WebGLTexture],[object WebGLFramebuffer],[object WebGLRenderbuffer],false",
         &[],
     );
 }

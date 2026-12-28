@@ -96,7 +96,7 @@ impl Drop for ClientWebGl {
 }
 
 /// What one context is to do.
-struct Sequence {
+pub(super) struct Sequence {
     id: WebGlContextId,
     client: Arc<Client>,
     /// None if it can't be drawn: it is lost at once.
@@ -220,7 +220,7 @@ impl Sequence {
     }
 
     /// It does nothing any more, which its client hears: one that closed it doesn't mind.
-    fn lose(&self) {
+    pub(super) fn lose(&self) {
         let mut line = self.line();
         let given_up = std::mem::take(&mut line.waiting);
         line.is_over = true;
@@ -251,7 +251,12 @@ impl Sequence {
     }
 
     /// Does what is `to_do` with the context that is `angle`'s.
-    fn do_next(&self, angle: &mut Angle, place: &Place, to_do: ToDo) -> Result<(), Over> {
+    fn do_next(
+        self: &Arc<Self>,
+        angle: &mut Angle,
+        place: &Place,
+        to_do: ToDo,
+    ) -> Result<(), Over> {
         let Angle { display, contexts } = angle;
         let none = || Over::Lost("there is none".into());
         let ToDo(msg, promise) = to_do;
@@ -265,22 +270,22 @@ impl Sequence {
                 let (webgl, _) = self.webgl.as_ref().ok_or_else(none)?;
                 let images = Arc::clone(&webgl.images);
                 let (context, created) = Context::new(display, images, version, size, buffer)?;
-                contexts.insert(place.number, context);
+                contexts.insert(place.number, (context, Arc::downgrade(self)));
                 self.answers(Answer::Created(created));
             }
             WebGlMsg::Commands(batch) => {
-                let context = contexts.get_mut(&place.number).ok_or_else(none)?;
+                let (context, _) = contexts.get_mut(&place.number).ok_or_else(none)?;
                 context.run(display, &batch)?;
             }
             WebGlMsg::Show(_) => {
-                let context = contexts.get_mut(&place.number).ok_or_else(none)?;
+                let (context, _) = contexts.get_mut(&place.number).ok_or_else(none)?;
                 let image = context.show(display)?;
                 if let Some(promise) = promise {
                     promise.keep(image);
                 }
             }
             WebGlMsg::Ask(question) => {
-                let context = contexts.get_mut(&place.number).ok_or_else(none)?;
+                let (context, _) = contexts.get_mut(&place.number).ok_or_else(none)?;
                 self.answers(context.answer(display, question)?);
             }
             // Never in line.
@@ -349,6 +354,8 @@ impl Turn {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashSet;
+    use std::sync::atomic::Ordering;
     use std::time::Instant;
 
     use crossbeam_channel::{Receiver, Sender, bounded, unbounded};
@@ -360,7 +367,9 @@ mod tests {
     use super::super::tests::{TIMEOUT, webgl_for};
     use super::super::{Line as ToThread, PLACES, lock};
     use super::*;
+    use crate::display::DirectRenderer;
     use crate::promised_images::PromisedImageLease;
+    use crate::surface_aggregator::AggregatedFrame;
     use crate::wgpu_renderer::{GpuSharedImages, WgpuRenderer, drawing_tests};
 
     const ONE: WebGlContextId = WebGlContextId(1);
@@ -704,6 +713,98 @@ mod tests {
         process.send(ONE, WebGlMsg::Close).unwrap();
         process.create(ONE);
         assert!(process.refused.try_recv().is_err());
+    }
+
+    /// As Viz moves to another device, all contexts of all processes are lost, whatever they
+    /// are at: for a page to draw its pictures again, which went with the other.
+    #[test]
+    fn all_are_lost_with_vizs_device() {
+        let _alone = drawing_tests::gpu();
+        let images = GpuSharedImages::new();
+        let size = Size::new(4, 4);
+        let mut renderer = WgpuRenderer::offscreen(size, Arc::clone(&images)).unwrap();
+        let webgl = webgl_for(images);
+        let new = || Process::new(Some(Arc::clone(&webgl)));
+        let (mut process, mut another) = (new(), new());
+        process.create(ONE);
+        process.create(OTHER);
+        another.create(ONE);
+        let go_on = busy(&webgl);
+        // One before is drawn, and waits for its turn; one after isn't.
+        process.send(ONE, WebGlMsg::Show(1)).unwrap();
+        renderer.lose_context();
+        let frame = drawing_tests::frame(size, Default::default(), Vec::new());
+        let drawn = renderer.draw_frame_and_copy(&AggregatedFrame {
+            render_pass_list: frame.render_pass_list,
+            resources: HashMap::new(),
+            images: HashMap::new(),
+            videos: HashMap::new(),
+            background_color: gfx::Color::WHITE,
+            size_in_pixels: size,
+            embedded: HashSet::new(),
+        });
+        assert!(drawn.is_ok());
+        process.send(ONE, WebGlMsg::Show(2)).unwrap();
+        // It has nothing to do with one that is made later.
+        let new = WebGlContextId(3);
+        another.send(new, create()).unwrap();
+        drop(go_on);
+        let (bytes, first) = (u32::try_from(QUARTER).unwrap(), process.next());
+        assert_eq!(first, (ONE, WebGlClientMsg::Taken { bytes }));
+        let mut lost = [process.next(), process.next()];
+        lost.sort_by_key(|(context, _)| context.0);
+        assert_eq!(lost, [ONE, OTHER].map(|id| (id, WebGlClientMsg::Lost)));
+        assert_eq!(another.next(), (ONE, WebGlClientMsg::Lost));
+        let made = another.next();
+        assert!(matches!(
+            made,
+            (of, WebGlClientMsg::Answer(Answer::Created(_))) if of == new
+        ));
+        for number in [1, 2] {
+            let image = promised(&webgl, ONE, number);
+            assert!(image.is_settled());
+        }
+        // They are gone, and closed as ever.
+        for id in [ONE, OTHER] {
+            process.send(id, WebGlMsg::Show(3)).unwrap();
+            process.send(id, WebGlMsg::Close).unwrap();
+        }
+        another.send(ONE, WebGlMsg::Close).unwrap();
+        assert_eq!(Arc::strong_count(&webgl.images), 3);
+        another.send(new, WebGlMsg::Ask(Question::Error)).unwrap();
+        assert_eq!(another.next(), (new, error(gl::GL_NO_ERROR)));
+        // Till there is yet another device.
+        webgl.lose_all();
+        assert_eq!(another.next(), (new, WebGlClientMsg::Lost));
+        drop((process.contexts, another.contexts));
+        none_is_left(&webgl);
+        for said in [process.said, another.said] {
+            assert!(said.try_recv().is_err());
+        }
+    }
+
+    /// It has room in line when nobody else does, and is there once at a time.
+    #[test]
+    fn there_is_always_room_to_lose_all() {
+        let (line, to_do) = ToThread::new();
+        let fill = || {
+            for _ in 0..PLACES {
+                let task = super::super::Turn::Task(Box::new(|_| {}), line.place().unwrap());
+                assert!(line.send(task));
+            }
+        };
+        fill();
+        line.lose_all();
+        let mut in_line: Vec<_> = to_do.try_iter().collect();
+        assert_eq!(in_line.len(), PLACES + 1);
+        let Some(super::super::Turn::LoseAll(is_in_line)) = in_line.pop() else {
+            panic!("it is the last");
+        };
+        assert!(is_in_line.swap(false, Ordering::Relaxed));
+        drop(in_line);
+        line.lose_all();
+        line.lose_all();
+        fill();
     }
 
     /// Where there is no WebGL, no room for one more context, or nobody to draw it (any

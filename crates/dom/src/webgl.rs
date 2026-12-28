@@ -4,15 +4,16 @@
 //! of it, so the context keeps that.
 
 use std::cell::Cell;
+use std::time::Duration;
 
-use elise::{External, Gc, GcObject, HeapVector, JsEdge, Member, Persistent};
+use elise::{External, Gc, GcObject, HeapVector, JsEdge, LocalExternal, Member, Persistent};
 use gfx::Size;
 use webgl::object::{
     Buffer, Framebuffer, Program, Renderbuffer, Shader, Texture, UniformLocation, VertexArray,
 };
-use webgl::{ActiveInfo, Extension, ShaderPrecision, WebGlPictureId};
+use webgl::{ActiveInfo, Created, Extension, Gpu, Loss, ShaderPrecision, WebGlPictureId};
 
-use crate::{Cx, Node, NodeRef, sites};
+use crate::{Cx, DomString, Event, NativeAction, Node, NodeRef, sites};
 
 /// A `<canvas>`'s WebGL context (Blink's `WebGLRenderingContext`).
 #[derive(GcObject)]
@@ -103,7 +104,16 @@ pub enum WebGlObjectKind {
 pub struct WebGlExtension {
     context: Member<WebGlRenderingContext>,
     extension: External<Extension>,
+    /// The context was lost since: it does nothing, also once there is another.
+    is_lost: Cell<bool>,
     wrapper: JsEdge,
+}
+
+/// A `WebGLContextEvent`'s data.
+#[derive(GcObject)]
+pub struct WebGlContextEventData {
+    /// Why there is no context, for the page's author.
+    message: LocalExternal<DomString>,
 }
 
 /// Where a program has a uniform (Blink's `WebGLUniformLocation`): it keeps the program.
@@ -161,8 +171,7 @@ impl<'gc> Cx<'_, 'gc> {
         canvas: NodeRef<'gc>,
         context: webgl::Context,
     ) -> Gc<'gc, WebGlRenderingContext> {
-        let count = usize::try_from(context.limits().max_vertex_attribs).unwrap_or(0);
-        let vertices = self.create_webgl_vertices(count);
+        let vertices = self.create_webgl_vertices(attributes_of_each(&context));
         let context = self.gc.alloc_in(
             &sites::OTHER,
             WebGlRenderingContextInit {
@@ -190,6 +199,106 @@ impl<'gc> Cx<'_, 'gc> {
         context
     }
 
+    /// There is `gpu` for `context`, which was lost, made as `created` says: it is as new
+    /// from now on, though the page has the same.
+    pub fn restore_webgl(
+        &self,
+        context: Gc<'gc, WebGlRenderingContext>,
+        gpu: Box<dyn Gpu>,
+        created: Created,
+    ) {
+        let (width, height) = self.canvas_size(self.webgl_canvas(context));
+        let count = self.with_webgl(context, |data| {
+            data.restore(gpu, created, Size::new(width, height));
+            attributes_of_each(data)
+        });
+        let vertices = self.create_webgl_vertices(count);
+        let its = context.into_ref();
+        let bound = [
+            &its.array_buffer,
+            &its.framebuffer,
+            &its.program,
+            &its.renderbuffer,
+            &its.vertex_array,
+        ];
+        for bound in bound {
+            bound.set(self.gc, None);
+        }
+        its.vertices.set(self.gc, Some(vertices));
+        its.own_vertices.set(self.gc, Some(vertices));
+        self.webgl_texture_units(context).clear(self.gc);
+        self.lose_webgl_extensions(context);
+        self.webgl_drew(context);
+    }
+
+    /// The page has none of `context`'s extensions any more, but the one that lost it.
+    fn lose_webgl_extensions(&self, context: Gc<'gc, WebGlRenderingContext>) {
+        let its = self.webgl_extensions(context);
+        for index in (0..its.len()).rev() {
+            let one = its.get(self.gc, index);
+            let stays = |one| self.webgl_extension_kind(one) == Extension::WebglLoseContext;
+            if let Some(one) = one.filter(|one| !stays(*one)) {
+                one.is_lost.set(true);
+                its.remove(self.gc, index);
+            }
+        }
+    }
+
+    /// `context` was just found to be lost: its page is told in a task of its own, and shows
+    /// nothing of it any more.
+    fn webgl_lost(&self, context: Gc<'gc, WebGlRenderingContext>, loss: Loss) {
+        let canvas = self.webgl_canvas(context);
+        if loss == Loss::TooMany {
+            let document = self.node_id(self.document_of(canvas));
+            let text = "There are too many WebGL contexts: the one not used for longest is lost.";
+            self.warn_console(Some(document), text.to_owned());
+        }
+        self.queue_webgl_lost_task(canvas);
+        self.webgl_drew(context);
+    }
+
+    /// Whoever draws for the WebGL context of `canvas` has news of it: it may be lost, or
+    /// there may be room for another in its place.
+    pub fn webgl_news(&self, canvas: NodeRef<'gc>) {
+        if let Some(context) = self.webgl_context(canvas) {
+            let time = self.with_webgl(context, |data| {
+                data.is_lost_now();
+                data.has_room()
+            });
+            self.restore_webgl_after(context, time);
+        }
+    }
+
+    /// Another is tried in place of `context` after `time`, if there is one to wait
+    /// ([`NativeAction::RestoreWebGl`]).
+    pub fn restore_webgl_after(
+        &self,
+        context: Gc<'gc, WebGlRenderingContext>,
+        time: Option<Duration>,
+    ) {
+        if let Some(time) = time {
+            let time = time.as_secs_f64() * 1000.0;
+            let canvas = self.webgl_canvas(context);
+            self.add_native_timer(canvas, NativeAction::RestoreWebGl, 0, time, None);
+        }
+    }
+
+    /// `event` is a `WebGLContextEvent` that says `message`.
+    pub fn set_webgl_context_event_data(&self, event: Gc<'gc, Event>, message: DomString) {
+        let data = WebGlContextEventDataInit {
+            message: LocalExternal::new(message),
+        };
+        let data = self.gc.alloc_in(&sites::OTHER, data);
+        event.data.set(self.gc, Some(data.erase()));
+    }
+
+    /// What `event` says, if it is a `WebGLContextEvent`.
+    pub fn webgl_context_event_message(&self, event: Gc<'gc, Event>) -> Option<&'gc DomString> {
+        let data = event.data.get(self.gc)?;
+        let data = data.downcast::<WebGlContextEventData>()?;
+        Some(data.into_ref().message.get())
+    }
+
     /// The canvas of `context` may be of another size: with nothing on it, if it is.
     pub(crate) fn resize_webgl(&self, context: Gc<'gc, WebGlRenderingContext>) {
         let (width, height) = self.canvas_size(self.webgl_canvas(context));
@@ -206,14 +315,12 @@ impl<'gc> Cx<'_, 'gc> {
         }
     }
 
-    /// What the context of `canvas` drew since it was last shown, if it did, and its size,
-    /// for the page's frame to show.
-    pub fn show_webgl(&self, canvas: NodeRef<'gc>) -> Option<(WebGlPictureId, Size)> {
+    /// What the page's frame shows of the context of `canvas` from now on, if that is
+    /// something else than before: a picture and its size, or nothing once it is lost.
+    pub fn show_webgl(&self, canvas: NodeRef<'gc>) -> Option<Option<(WebGlPictureId, Size)>> {
         let context = self.webgl_context(canvas)?;
-        if !context.has_drawn.replace(false) {
-            return None;
-        }
-        self.with_webgl(context, |data| Some((data.show()?, data.size())))
+        let has_drawn = context.has_drawn.replace(false);
+        has_drawn.then(|| self.with_webgl(context, |data| Some((data.show()?, data.size()))))
     }
 
     pub fn webgl_canvas(&self, context: Gc<'gc, WebGlRenderingContext>) -> NodeRef<'gc> {
@@ -221,7 +328,8 @@ impl<'gc> Cx<'_, 'gc> {
     }
 
     /// `f` on `context`'s data (taken out and put back). What it has to send goes at the
-    /// end of the task ([`Cx::send_webgl_commands`]).
+    /// end of the task ([`Cx::send_webgl_commands`]). If it finds out that the context is
+    /// lost, the page will hear of it.
     ///
     /// # Panics
     ///
@@ -242,7 +350,11 @@ impl<'gc> Cx<'_, 'gc> {
         let cell = context.into_ref().context.get();
         let mut data = cell.take().expect("a context's data, not taken already");
         let result = f(&mut data);
+        let loss = data.take_loss();
         cell.set(Some(data));
+        if let Some(loss) = loss {
+            self.webgl_lost(context, loss);
+        }
         result
     }
 
@@ -267,10 +379,11 @@ impl<'gc> Cx<'_, 'gc> {
     /// A vertex array of `context`'s, which reads from no buffer yet.
     pub fn create_webgl_vertex_array(
         &self,
-        context: Gc<'gc, WebGlRenderingContext>,
+        context: Option<Gc<'gc, WebGlRenderingContext>>,
         array: VertexArray,
     ) -> Gc<'gc, WebGlObject> {
-        let vertices = self.create_webgl_vertices(self.webgl_attributes(context).len());
+        let count = context.map_or(0, |context| self.webgl_attributes(context).len());
+        let vertices = self.create_webgl_vertices(count);
         self.create_webgl_object_with(WebGlObjectKind::VertexArray(array), Some(vertices))
     }
 
@@ -312,14 +425,14 @@ impl<'gc> Cx<'_, 'gc> {
         context: Gc<'gc, WebGlRenderingContext>,
         extension: Extension,
     ) -> Gc<'gc, WebGlExtension> {
-        let its = context.extensions.get(self.gc);
-        let its = its.expect("a context's extensions");
+        let its = self.webgl_extensions(context);
         let of_each = (0..its.len()).filter_map(|index| its.get(self.gc, index));
         let mut one = of_each.filter(|one| self.webgl_extension_kind(*one) == extension);
         one.next().unwrap_or_else(|| {
             let one = WebGlExtensionInit {
                 context: Some(context),
                 extension: External::new(extension),
+                is_lost: Cell::new(false),
                 wrapper: (),
             };
             let one = self.gc.alloc_in(&sites::OTHER, one);
@@ -328,17 +441,25 @@ impl<'gc> Cx<'_, 'gc> {
         })
     }
 
+    fn webgl_extensions(
+        &self,
+        context: Gc<'gc, WebGlRenderingContext>,
+    ) -> Gc<'gc, HeapVector<WebGlExtension>> {
+        let its = context.extensions.get(self.gc);
+        its.expect("a context's extensions")
+    }
+
     pub fn webgl_extension_kind(&self, extension: Gc<'gc, WebGlExtension>) -> Extension {
         *extension.into_ref().extension.get()
     }
 
-    /// The context that a page has `extension` of.
+    /// The context that a page has `extension` of: none if that was lost since.
     pub fn webgl_extension_context(
         &self,
         extension: Gc<'gc, WebGlExtension>,
-    ) -> Gc<'gc, WebGlRenderingContext> {
+    ) -> Option<Gc<'gc, WebGlRenderingContext>> {
         let context = extension.context.get(self.gc);
-        context.expect("an extension's context")
+        context.filter(|_| !extension.is_lost.get())
     }
 
     pub fn webgl_object_kind(&self, object: Gc<'gc, WebGlObject>) -> &'gc WebGlObjectKind {
@@ -712,6 +833,11 @@ impl<'gc> Cx<'_, 'gc> {
     ) -> &'gc JsEdge {
         &extension.into_ref().wrapper
     }
+}
+
+/// How many attributes a vertex of `context`'s may have.
+fn attributes_of_each(context: &webgl::Context) -> usize {
+    usize::try_from(context.limits().max_vertex_attribs).unwrap_or(0)
 }
 
 fn webgl_unit_texture<'gc>(

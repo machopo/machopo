@@ -21,7 +21,7 @@ fn with(extensions: &[Extension]) -> (Context, Fake) {
 /// The same with a texture, which is bound.
 fn with_texture(extensions: &[Extension]) -> (Context, Fake, Texture) {
     let (mut context, gpu) = with(extensions);
-    let texture = context.create_texture().unwrap();
+    let texture = context.create_texture();
     assert!(context.bind_texture(FLAT, Some(&texture)));
     context.send();
     gpu.told();
@@ -31,9 +31,9 @@ fn with_texture(extensions: &[Extension]) -> (Context, Fake, Texture) {
 /// The same with a framebuffer and a renderbuffer.
 fn with_framebuffer(extensions: &[Extension]) -> (Context, Fake, Framebuffer) {
     let (mut context, gpu, _) = with_texture(extensions);
-    let framebuffer = context.create_framebuffer().unwrap();
+    let framebuffer = context.create_framebuffer();
     assert!(context.bind_framebuffer(TARGET, Some(&framebuffer)));
-    let renderbuffer = context.create_renderbuffer().unwrap();
+    let renderbuffer = context.create_renderbuffer();
     assert!(context.bind_renderbuffer(STORE, Some(&renderbuffer)));
     // It stays, as nothing here is let go.
     std::mem::forget(renderbuffer);
@@ -72,7 +72,7 @@ fn asked(context: &mut Context, gpu: &Fake, name: &str) -> (Option<Extension>, V
 fn a_page_has_an_extension_once_it_asks() {
     let (mut context, gpu) = context();
     let names: Vec<_> = context.supported_extensions().unwrap().collect();
-    assert_eq!(names.len(), 37);
+    assert_eq!(names.len(), 38);
     assert_eq!(names[0], "ANGLE_instanced_arrays");
     assert!(!context.has_extension(Extension::ExtSrgb));
     let its = (Some(Extension::ExtSrgb), vec![Extension::ExtSrgb]);
@@ -91,7 +91,7 @@ fn a_page_has_an_extension_once_it_asks() {
         assert_eq!(asked(&mut context, &gpu, other), (None, vec![]));
     }
     assert_eq!(errors(&mut context), NONE);
-    gpu.process().is_lost = true;
+    gpu.process().loss = Some(Loss::Gpu);
     context.is_lost_now();
     assert_eq!(context.enable_extension("EXT_sRGB"), None);
     assert!(context.supported_extensions().is_none());
@@ -879,7 +879,7 @@ fn too_many_draws_go_nowhere() {
 #[test]
 fn an_array_of_vertices_is_one_once_it_was_bound() {
     let (mut context, gpu) = with(&[Extension::OesVertexArrayObject]);
-    let array: VertexArray = context.create_vertex_array().unwrap();
+    let array: VertexArray = context.create_vertex_array();
     assert!(!context.is_vertex_array(&array));
     assert!(context.bind_vertex_array(Some(&array)) && context.is_vertex_array(&array));
     assert!(context.bind_vertex_array(None) && context.is_vertex_array(&array));
@@ -901,9 +901,13 @@ fn an_array_of_vertices_is_one_once_it_was_bound() {
         "DeleteVertexArray { array: VertexArrayId(2) }",
     ];
     assert_eq!(gpu.told(), told);
-    gpu.process().is_lost = true;
+    gpu.process().loss = Some(Loss::Gpu);
     context.is_lost_now();
-    assert!(context.create_vertex_array().is_none());
+    let array = context.create_vertex_array();
+    for array in [&array, &VertexArray::of_none()] {
+        assert!(!context.bind_vertex_array(Some(array)) && !context.is_vertex_array(array));
+        assert!(!context.delete_vertex_array(array));
+    }
     assert!(!context.bind_vertex_array(None));
 }
 
@@ -912,7 +916,7 @@ fn an_array_of_vertices_is_one_once_it_was_bound() {
 fn a_page_asks_whether_it_is_done() {
     let (mut context, gpu) = context();
     let shader = context.create_shader(gl::VERTEX_SHADER).unwrap();
-    let program = context.create_program().unwrap();
+    let program = context.create_program();
     let name = gl::COMPLETION_STATUS;
     let both = |context: &mut Context| {
         let of_shader = context.shader_parameter(&shader, name);
@@ -941,7 +945,7 @@ fn a_page_asks_whether_it_is_done() {
     context.link_program(&program);
     assert_eq!(both(&mut context), is(false));
     // One of a lost context is never there, and nobody is to wait for it.
-    gpu.process().is_lost = true;
+    gpu.process().loss = Some(Loss::Gpu);
     assert_eq!(both(&mut context), is(true));
     assert!(context.is_lost());
     assert_eq!(both(&mut context), is(true));
@@ -952,7 +956,7 @@ fn a_page_asks_whether_it_is_done() {
     // Nor if it never asked for the extension.
     let (mut context, gpu) = super::context();
     let shader = context.create_shader(gl::VERTEX_SHADER).unwrap();
-    gpu.process().is_lost = true;
+    gpu.process().loss = Some(Loss::Gpu);
     context.is_lost_now();
     let told = context.shader_parameter(&shader, name);
     assert_eq!(told, Parameter::Bool(true));
@@ -961,7 +965,7 @@ fn a_page_asks_whether_it_is_done() {
     let shader = context.create_shader(gl::VERTEX_SHADER).unwrap();
     context.delete_shader(&shader);
     assert_eq!(context.shader_parameter(&shader, name), Parameter::None);
-    let program = context.create_program().unwrap();
+    let program = context.create_program();
     context.delete_program(&program);
     let told = context.program_parameter(&program, name, 0);
     assert_eq!(told, Parameter::None);
@@ -978,7 +982,7 @@ fn a_shader_is_read_as_the_driver_has_it() {
     assert_eq!(context.translated_source(&shader).as_deref(), Some(""));
     assert_eq!(errors(&mut context), [gl::INVALID_VALUE]);
     let shader = context.create_shader(gl::VERTEX_SHADER).unwrap();
-    gpu.process().is_lost = true;
+    gpu.process().loss = Some(Loss::Gpu);
     for _ in 0..2 {
         assert_eq!(context.translated_source(&shader), None);
     }
@@ -1016,7 +1020,7 @@ fn a_framebuffer_has_other_levels_and_formats() {
     use Extension as E;
     let first = gl::COLOR_ATTACHMENT0;
     let (mut context, gpu, _its) = with_framebuffer(&[]);
-    let texture = context.create_texture().unwrap();
+    let texture = context.create_texture();
     context.bind_texture(FLAT, Some(&texture));
     let level = |context: &mut Context, level| {
         let is_one = context.framebuffer_texture_2d(TARGET, first, FLAT, Some(&texture), level);

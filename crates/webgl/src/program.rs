@@ -47,10 +47,7 @@ impl Program {
 
 impl Context {
     /// `createProgram`.
-    pub fn create_program(&mut self) -> Option<Program> {
-        if self.is_lost() {
-            return None;
-        }
+    pub fn create_program(&mut self) -> Program {
         let delete = |number| Command::DeleteProgram {
             program: ProgramId(number),
         };
@@ -62,7 +59,7 @@ impl Context {
         self.run(&Command::CreateProgram {
             program: program.id(),
         });
-        Some(program)
+        program
     }
 
     /// `deleteProgram`: the context goes on drawing with it, if it does.

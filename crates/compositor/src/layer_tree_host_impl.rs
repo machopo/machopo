@@ -8644,7 +8644,7 @@ mod tests {
         let layers = [crate::Layer::from(page.clone()), layer.into()];
         host.set_layers(layers, trees);
         if let Some(texture) = texture {
-            host.set_texture(id, texture);
+            host.set_texture(id, Some(texture));
         }
         host.set_viewport_rect_and_scale(Size::new(200, 200), 2.0, LocalSurfaceId::default());
         host.composite();
@@ -8793,15 +8793,25 @@ mod tests {
 
         let layer = texture_layer().id;
         assert!(!host.needs_commit());
-        host.set_texture(layer, &first);
-        host.set_texture(crate::LayerId(1), &second);
-        host.set_texture(crate::LayerId(99), &second);
+        host.set_texture(layer, Some(&first));
+        host.set_texture(crate::LayerId(1), Some(&second));
+        host.set_texture(crate::LayerId(99), Some(&second));
         assert!(!host.needs_commit());
-        host.set_texture(layer, &second);
+        host.set_texture(layer, Some(&second));
         assert!(host.needs_commit());
         host.composite();
         let (other, damage) = last(&second);
         assert_ne!(other, id);
+        assert_eq!(damage, RectF::new(20.0, 40.0, 120.0, 80.0));
+
+        // There may be nothing on it any more.
+        host.set_texture(layer, None);
+        assert!(host.needs_commit());
+        host.composite();
+        let frames = frames.lock().unwrap();
+        let frame = frames.last().unwrap();
+        assert!(textures_in(frame, &second.image).is_empty());
+        let damage = frame.root_pass().unwrap().damage_rect;
         assert_eq!(damage, RectF::new(20.0, 40.0, 120.0, 80.0));
     }
 

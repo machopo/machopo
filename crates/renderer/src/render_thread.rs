@@ -1092,7 +1092,9 @@ impl RenderThread {
             build_text_context(test_fonts, &main_fonts, &text_to_browser, &text_scheduler)
                 .expect("worker-only renderer attempted to initialize main-thread TextContext")
         });
-        let shared = Rc::new(shared.with_webgl(scheduler.webgl().cloned()));
+        let webgl = scheduler.webgl().cloned();
+        let shared = shared.with_webgl(webgl.map(|webgl| (webgl, scheduler.webgl_news())));
+        let shared = Rc::new(shared);
         tracing::info!(raster = raster::BACKEND, "renderer main thread up");
         #[expect(
             clippy::let_underscore_must_use,
@@ -2027,6 +2029,17 @@ impl RenderThread {
             MainThreadTask::PlaceholderFrames => {
                 if let Some(engine) = &mut self.engine {
                     let _ = engine.dom_mut().mutate(|cx| cx.apply_placeholder_frames());
+                }
+                true
+            }
+            MainThreadTask::WebGlNews { canvas } => {
+                if let Some(engine) = &mut self.engine {
+                    engine.dom_mut().mutate(|cx| {
+                        // It may be gone.
+                        if let Some(canvas) = cx.node_by_id(canvas) {
+                            cx.webgl_news(canvas);
+                        }
+                    });
                 }
                 true
             }

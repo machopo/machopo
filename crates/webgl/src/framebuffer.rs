@@ -59,10 +59,7 @@ pub struct Area {
 
 impl Context {
     /// `createFramebuffer`.
-    pub fn create_framebuffer(&mut self) -> Option<Framebuffer> {
-        if self.is_lost() {
-            return None;
-        }
+    pub fn create_framebuffer(&mut self) -> Framebuffer {
         let delete = |number| Command::DeleteFramebuffer {
             framebuffer: FramebufferId(number),
         };
@@ -73,7 +70,7 @@ impl Context {
         self.run(&Command::CreateFramebuffer {
             framebuffer: framebuffer.id(),
         });
-        Some(framebuffer)
+        framebuffer
     }
 
     /// `deleteFramebuffer`. Whether it is deleted now, and wasn't: if it was bound, the page
@@ -316,10 +313,7 @@ impl Context {
     }
 
     /// `createRenderbuffer`.
-    pub fn create_renderbuffer(&mut self) -> Option<Renderbuffer> {
-        if self.is_lost() {
-            return None;
-        }
+    pub fn create_renderbuffer(&mut self) -> Renderbuffer {
         let delete = |number| Command::DeleteRenderbuffer {
             renderbuffer: RenderbufferId(number),
         };
@@ -330,7 +324,7 @@ impl Context {
         self.run(&Command::CreateRenderbuffer {
             renderbuffer: renderbuffer.id(),
         });
-        Some(renderbuffer)
+        renderbuffer
     }
 
     /// `deleteRenderbuffer`. Whether it is deleted now, and wasn't: nothing that is bound has

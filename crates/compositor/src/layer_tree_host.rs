@@ -238,18 +238,18 @@ impl<P> LayerTreeHost<P> {
         self.set_needs_commit();
     }
 
-    /// What the texture layer `id` shows from now on, till the layers are set
-    /// again: they come without (`TextureLayer::SetTransferableResource`). A
-    /// change commits.
-    pub fn set_texture(&mut self, id: LayerId, texture: &Texture) {
+    /// What the texture layer `id` shows from now on, if anything, till the
+    /// layers are set again: they come without
+    /// (`TextureLayer::SetTransferableResource`). A change commits.
+    pub fn set_texture(&mut self, id: LayerId, texture: Option<&Texture>) {
         let mut textures = self.layers.iter_mut().filter_map(|layer| match layer {
             Layer::Texture(layer) => Some(layer),
             _ => None,
         });
         if let Some(layer) = textures.find(|layer| layer.id == id)
-            && layer.texture.as_ref() != Some(texture)
+            && layer.texture.as_ref() != texture
         {
-            layer.texture = Some(texture.clone());
+            layer.texture = texture.cloned();
             self.set_needs_commit();
         }
     }

@@ -43,7 +43,7 @@ use crate::compositing::{self, ShownVideo};
 use crate::scroll::{self, ScrollState};
 use crate::style_images::StyleImages;
 use crate::svg_image::SvgImage;
-use crate::webgl::WebGlContexts;
+use crate::webgl::{News, WebGlContexts};
 
 thread_local! {
     /// The renderer's next document id: each renderer's thread its own, so
@@ -3105,21 +3105,23 @@ impl FrameView {
     /// What the canvases that WebGL draws on show, each with its layer, once a frame's
     /// layers are made. One that drew since the last frame shows that from this one on,
     /// which waits for it in Viz's process; one with no layer, as it isn't shown, keeps
-    /// what it drew.
+    /// what it drew. There is nothing on one whose context is lost.
     pub(crate) fn show_webgl(
         &mut self,
         dom: &Dom,
         images: &Arc<SharedImages>,
-    ) -> impl Iterator<Item = (LayerId, &Texture)> {
+    ) -> impl Iterator<Item = (LayerId, Option<&Texture>)> {
         let compositor = &self.compositor;
         self.webgl.iter_mut().filter_map(|(&canvas, shown)| {
             let layer = compositor.foreign_layer(canvas)?;
             let drawn = dom.read(|cx| cx.show_webgl(cx.node_by_id(canvas)?));
-            if let Some((picture, size)) = drawn {
-                let image = images.create_webgl(picture);
-                *shown = Some(Texture { image, size });
+            if let Some(picture) = drawn {
+                *shown = picture.map(|(picture, size)| {
+                    let image = images.create_webgl(picture);
+                    Texture { image, size }
+                });
             }
-            Some((layer, shown.as_ref()?))
+            Some((layer, shown.as_ref()))
         })
     }
 
@@ -4409,12 +4411,16 @@ enum LazyText {
     Ready(Box<TextContext>),
 }
 
+/// Who is told that there is news of the WebGL context of a canvas.
+pub(crate) type NewsOf = Box<dyn Fn(NodeId) -> News>;
+
 pub(crate) struct ThreadShared {
     token: Cell<Option<LocalToken>>,
     text: Cell<Option<LazyText>>,
     svg_images: Cell<Option<SvgImages>>,
-    /// What its pages draw WebGL with, if there is a GPU process.
-    webgl: Option<WebGlContexts>,
+    /// What its pages draw WebGL with, if there is a GPU process, and who hears of the
+    /// context of a canvas.
+    webgl: Option<(WebGlContexts, NewsOf)>,
 }
 
 impl ThreadShared {
@@ -4440,7 +4446,7 @@ impl ThreadShared {
         }
     }
 
-    pub(crate) fn with_webgl(self, webgl: Option<WebGlContexts>) -> Self {
+    pub(crate) fn with_webgl(self, webgl: Option<(WebGlContexts, NewsOf)>) -> Self {
         Self { webgl, ..self }
     }
 
@@ -5491,13 +5497,13 @@ impl dom_api::FrameLayout for Frame {
 
     fn create_webgl_context(
         &mut self,
-        version: webgl::WebGlVersion,
-        size: gfx::Size,
-        buffer: webgl::DrawingBufferAttributes,
-    ) -> Option<(Box<dyn webgl::Gpu>, webgl::Created)> {
-        let contexts = self.shared.webgl.as_ref()?;
-        let (context, created) = contexts.create(version, size, buffer)?;
-        Some((Box::new(context), created))
+        canvas: NodeId,
+        wanted: webgl::Wanted,
+    ) -> Result<(Box<dyn webgl::Gpu>, webgl::Created), webgl::NoContext> {
+        let webgl = self.shared.webgl.as_ref();
+        let (contexts, news_of) = webgl.ok_or(webgl::NoContext::NoGpu)?;
+        let (context, created) = contexts.create(wanted, news_of(canvas))?;
+        Ok((Box::new(context), created))
     }
 
     fn client_rects(&self, node: NodeId) -> Vec<RectF> {
@@ -8438,26 +8444,30 @@ mod tests {
 
     /// A GPU process that draws nothing, and gives its pictures numbers.
     #[derive(Default)]
-    struct Pictures(base::AtomicSequenceNumber<u64>);
+    struct Pictures {
+        last: base::AtomicSequenceNumber<u64>,
+        is_lost: Arc<std::sync::atomic::AtomicBool>,
+    }
 
     impl webgl::Gpu for Pictures {
         fn run(&self, _: protocol::BoundedBigBuffer<{ protocol::webgl::MAX_BATCH_BYTES }>) {}
         fn show(&self) -> Option<webgl::WebGlPictureId> {
-            let number = self.0.get_next();
+            let number = self.last.get_next();
             let context = protocol::webgl::WebGlContextId(1);
             Some(webgl::WebGlPictureId { context, number })
         }
         fn ask(&self, _: webgl::Question) -> Option<webgl::Answer> {
             None
         }
-        fn is_lost(&self) -> bool {
-            false
+        fn loss(&self) -> Option<webgl::Loss> {
+            let is_lost = self.is_lost.load(std::sync::atomic::Ordering::Relaxed);
+            is_lost.then_some(webgl::Loss::Gpu)
         }
     }
 
     /// A canvas that WebGL draws on is a layer that shows what it drew: once there is
     /// another picture that is shown, and nothing is painted again. One that isn't seen
-    /// keeps what it drew.
+    /// keeps what it drew, and there is nothing on one whose context is lost.
     #[test]
     fn what_webgl_draws_on_a_canvas_is_a_layer_of_its_page() {
         let mut page = Page::new(
@@ -8474,6 +8484,8 @@ mod tests {
             });
             (images, sent)
         };
+        let gpu = Pictures::default();
+        let is_lost = Arc::clone(&gpu.is_lost);
         let canvas = page.dom.mutate(|cx| {
             let document = page.view.document.get(cx.gc);
             let canvas = cx.element_by_id(document, "c").unwrap();
@@ -8500,7 +8512,7 @@ mod tests {
                 desynchronized: false,
             };
             let context = webgl::Context::new(
-                Box::<Pictures>::default(),
+                Box::new(gpu),
                 webgl::WebGlVersion::One,
                 created,
                 attributes,
@@ -8521,7 +8533,7 @@ mod tests {
         let shows = |page: &mut Page| -> Vec<(LayerId, Texture)> {
             let shown = page.view.show_webgl(&page.dom, &images);
             shown
-                .map(|(layer, texture)| (layer, texture.clone()))
+                .filter_map(|(layer, texture)| Some((layer, texture?.clone())))
                 .collect()
         };
         assert!(layers_of(&page.update(SIZE, 1.0)).is_empty());
@@ -8567,6 +8579,13 @@ mod tests {
         let third = shows(&mut page);
         assert_ne!(third[0].1, second[0].1);
 
+        is_lost.store(true, std::sync::atomic::Ordering::Relaxed);
+        page.dom
+            .mutate(|cx| cx.webgl_news(cx.node_by_id(canvas).unwrap()));
+        for _ in 0..2 {
+            let shown: Vec<_> = page.view.show_webgl(&page.dom, &images).collect();
+            assert_eq!(shown, [(third[0].0, None)]);
+        }
         page.view.forget_canvases(|id| id == canvas);
         page.update(SIZE, 1.0);
         assert!(shows(&mut page).is_empty());

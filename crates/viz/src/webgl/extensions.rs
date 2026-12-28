@@ -65,8 +65,8 @@ fn names(extension: Extension) -> &'static [Name] {
             On(c"GL_ANGLE_texture_compression_dxt5"),
         ],
         Extension::WebglCompressedTextureS3tcSrgb => &[On(c"GL_EXT_texture_compression_s3tc_srgb")],
-        // Its texts are ones that every OpenGL has.
-        Extension::WebglDebugRendererInfo => &[],
+        // Its texts are ones that every OpenGL has, and losing a context is the renderer's.
+        Extension::WebglDebugRendererInfo | Extension::WebglLoseContext => &[],
         Extension::WebglDebugShaders => &[On(c"GL_ANGLE_translated_shader_source")],
         // The first is the second, but for reading them. ANGLE has all of them on in every
         // context, so whether a page may use them is its renderer's to say.
@@ -181,7 +181,7 @@ mod tests {
 
     /// Those that every GPU has that Chromium has WebGL on, so that no test here passes only
     /// because there is nothing to test.
-    const EVERYWHERE: [Extension; 12] = [
+    const EVERYWHERE: [Extension; 13] = [
         Extension::AngleInstancedArrays,
         Extension::ExtBlendMinmax,
         Extension::ExtTextureFilterAnisotropic,
@@ -193,6 +193,7 @@ mod tests {
         Extension::WebglDebugShaders,
         Extension::WebglDepthTexture,
         Extension::WebglDrawBuffers,
+        Extension::WebglLoseContext,
         Extension::WebglMultiDraw,
     ];
 
@@ -205,8 +206,12 @@ mod tests {
         };
         let some = |on, requestable| {
             let mut supported: Vec<_> = of(on, requestable).supported.iter().collect();
-            // It needs nothing.
-            supported.retain(|one| *one != Extension::WebglDebugRendererInfo);
+            // They need nothing.
+            let always = [
+                Extension::WebglDebugRendererInfo,
+                Extension::WebglLoseContext,
+            ];
+            supported.retain(|one| !always.contains(one));
             supported
         };
         assert_eq!(some("", ""), []);

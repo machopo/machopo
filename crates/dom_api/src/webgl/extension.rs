@@ -4,6 +4,7 @@
 
 use dom::WebGlExtension;
 use webgl::List;
+use webgl::object::VertexArray;
 
 use super::{
     ApiCx, ApiError, Command, Context, DomStr, Gc, Object, draw, draw_by, shader_of,
@@ -13,20 +14,21 @@ use crate::typed::NumberVec;
 
 type This<'gc> = Gc<'gc, WebGlExtension>;
 
-/// What has functions of a context: that itself, or an extension of it.
+/// What has functions of a context: that itself, or an extension of it, which has none once
+/// the context was lost and does nothing from then on.
 pub(crate) trait OfContext<'gc> {
-    fn context(self, cx: &ApiCx<'_, 'gc>) -> Context<'gc>;
+    fn context(self, cx: &ApiCx<'_, 'gc>) -> Option<Context<'gc>>;
 }
 
 impl<'gc> OfContext<'gc> for Context<'gc> {
     #[inline(always)]
-    fn context(self, _: &ApiCx<'_, 'gc>) -> Self {
-        self
+    fn context(self, _: &ApiCx<'_, 'gc>) -> Option<Self> {
+        Some(self)
     }
 }
 
 impl<'gc> OfContext<'gc> for This<'gc> {
-    fn context(self, cx: &ApiCx<'_, 'gc>) -> Context<'gc> {
+    fn context(self, cx: &ApiCx<'_, 'gc>) -> Option<Context<'gc>> {
         cx.webgl_extension_context(self)
     }
 }
@@ -104,7 +106,9 @@ pub(crate) fn astc_profiles<'gc>(
     cx: &ApiCx<'_, 'gc>,
     this: This<'gc>,
 ) -> Result<Vec<dom::DomString>, ApiError> {
-    let has_hdr = cx.with_webgl(this.context(cx), |context| context.has_astc_hdr());
+    let has_hdr = this
+        .context(cx)
+        .is_some_and(|this| cx.with_webgl(this, |context| context.has_astc_hdr()));
     let hdr = has_hdr.then_some("hdr");
     Ok(["ldr"].into_iter().chain(hdr).map(Into::into).collect())
 }
@@ -125,7 +129,9 @@ pub(crate) fn draw_arrays_instanced<'gc>(
         count,
         instances,
     };
-    draw(cx, this.context(cx), &command);
+    if let Some(this) = this.context(cx) {
+        draw(cx, this, &command);
+    }
     Ok(())
 }
 
@@ -138,8 +144,9 @@ pub(crate) fn draw_elements_instanced<'gc>(
     offset: i64,
     instances: i32,
 ) -> Result<(), ApiError> {
-    let this = this.context(cx);
-    if let Some(offset) = cx.with_webgl(this, |context| context.offset(offset)) {
+    if let Some(this) = this.context(cx)
+        && let Some(offset) = cx.with_webgl(this, |context| context.offset(offset))
+    {
         let command = Command::DrawElementsInstanced {
             mode,
             count,
@@ -167,9 +174,11 @@ macro_rules! multi_draws {
             count: i32,
         ) -> Result<(), ApiError> {
             let lists = [$(List { numbers: &$list, start: $start }),*];
-            draw_by(cx, this.context(cx), |context| {
-                context.multi_draw(mode, $kind, &lists, count);
-            });
+            if let Some(this) = this.context(cx) {
+                draw_by(cx, this, |context| {
+                    context.multi_draw(mode, $kind, &lists, count);
+                });
+            }
             Ok(())
         }
     )*};
@@ -201,7 +210,9 @@ pub(crate) fn draw_buffers<'gc>(
     this: This<'gc>,
     buffers: NumberVec<u32>,
 ) -> Result<(), ApiError> {
-    cx.with_webgl(this.context(cx), |context| context.draw_buffers(&buffers));
+    if let Some(this) = this.context(cx) {
+        cx.with_webgl(this, |context| context.draw_buffers(&buffers));
+    }
     Ok(())
 }
 
@@ -210,10 +221,13 @@ pub(crate) fn draw_buffers<'gc>(
 pub(crate) fn create_vertex_array<'gc>(
     cx: &ApiCx<'_, 'gc>,
     this: This<'gc>,
-) -> Result<Option<Object<'gc>>, ApiError> {
+) -> Result<Object<'gc>, ApiError> {
     let this = this.context(cx);
-    let array = cx.with_webgl(this, webgl::Context::create_vertex_array);
-    Ok(array.map(|array| cx.create_webgl_vertex_array(this, array)))
+    let array = match this {
+        Some(this) => cx.with_webgl(this, webgl::Context::create_vertex_array),
+        None => VertexArray::of_none(),
+    };
+    Ok(cx.create_webgl_vertex_array(this, array))
 }
 
 pub(crate) fn delete_vertex_array<'gc>(
@@ -221,8 +235,9 @@ pub(crate) fn delete_vertex_array<'gc>(
     this: This<'gc>,
     array: Option<Object<'gc>>,
 ) -> Result<(), ApiError> {
-    if let Some(object) = array {
-        let this = this.context(cx);
+    if let Some(object) = array
+        && let Some(this) = this.context(cx)
+    {
         let array = vertex_array_of(cx, object);
         if cx.with_webgl(this, |context| context.delete_vertex_array(array)) {
             cx.unbind_webgl_object(this, object);
@@ -236,9 +251,9 @@ pub(crate) fn is_vertex_array<'gc>(
     this: This<'gc>,
     array: Option<Object<'gc>>,
 ) -> Result<bool, ApiError> {
-    Ok(array.is_some_and(|array| {
+    Ok(array.zip(this.context(cx)).is_some_and(|(array, this)| {
         let array = vertex_array_of(cx, array);
-        cx.with_webgl(this.context(cx), |context| context.is_vertex_array(array))
+        cx.with_webgl(this, |context| context.is_vertex_array(array))
     }))
 }
 
@@ -247,9 +262,10 @@ pub(crate) fn bind_vertex_array<'gc>(
     this: This<'gc>,
     object: Option<Object<'gc>>,
 ) -> Result<(), ApiError> {
-    let this = this.context(cx);
     let array = object.map(|object| vertex_array_of(cx, object));
-    if cx.with_webgl(this, |context| context.bind_vertex_array(array)) {
+    if let Some(this) = this.context(cx)
+        && cx.with_webgl(this, |context| context.bind_vertex_array(array))
+    {
         cx.set_webgl_vertex_array(this, object);
     }
     Ok(())
@@ -263,8 +279,25 @@ pub(crate) fn translated_shader_source<'gc>(
     shader: Object<'gc>,
 ) -> Result<Option<DomStr<'gc>>, ApiError> {
     let shader = shader_of(cx, shader);
-    let source = cx.with_webgl(this.context(cx), |context| {
-        context.translated_source(shader)
-    });
+    let source = this
+        .context(cx)
+        .and_then(|this| cx.with_webgl(this, |context| context.translated_source(shader)));
     Ok(source.map(DomStr::fresh))
+}
+
+// `WEBGL_lose_context`, which a page has also once the context was lost.
+
+pub(crate) fn lose_context<'gc>(cx: &ApiCx<'_, 'gc>, this: This<'gc>) -> Result<(), ApiError> {
+    if let Some(this) = this.context(cx) {
+        cx.with_webgl(this, webgl::Context::lose_by_page);
+    }
+    Ok(())
+}
+
+pub(crate) fn restore_context<'gc>(cx: &ApiCx<'_, 'gc>, this: This<'gc>) -> Result<(), ApiError> {
+    if let Some(this) = this.context(cx) {
+        let time = cx.with_webgl(this, webgl::Context::want_back);
+        cx.restore_webgl_after(this, time);
+    }
+    Ok(())
 }

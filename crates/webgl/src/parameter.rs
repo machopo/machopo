@@ -178,7 +178,7 @@ fn text(name: u32) -> Option<&'static str> {
 impl Context {
     /// `getParameter`, but for the objects that are bound, which its page has.
     pub fn parameter(&mut self, name: u32) -> Parameter {
-        if self.is_lost {
+        if self.is_lost() {
             return Parameter::None;
         }
         if let Some(text) = text(name) {
@@ -257,7 +257,7 @@ impl Context {
 
     /// `getBufferParameter`.
     pub fn buffer_parameter(&mut self, target: u32, name: u32) -> Parameter {
-        if self.is_lost || !self.may_be_target(target) {
+        if self.is_lost() || !self.may_be_target(target) {
             return Parameter::None;
         }
         let kind = match name {
@@ -294,7 +294,7 @@ impl Context {
 
     /// `getVertexAttrib`, but for the buffer, which its page has.
     pub fn attribute_parameter(&mut self, index: u32, name: u32) -> Parameter {
-        if self.is_lost || !self.has_attribute(index) {
+        if self.is_lost() || !self.has_attribute(index) {
             return Parameter::None;
         }
         let is_there = name != gl::VERTEX_ATTRIB_ARRAY_DIVISOR
@@ -308,7 +308,7 @@ impl Context {
 
     /// `getVertexAttribOffset`: 0 if it is wrong to ask for it.
     pub fn attribute_offset(&mut self, index: u32, name: u32) -> i32 {
-        if self.is_lost {
+        if self.is_lost() {
             return 0;
         }
         let offset = self.integers(Numbers::OffsetOfAttribute { index, name });
@@ -319,7 +319,7 @@ impl Context {
     pub fn shader_precision(&mut self, shader: u32, precision: u32) -> Option<ShaderPrecision> {
         let is_one = matches!(shader, gl::VERTEX_SHADER | gl::FRAGMENT_SHADER)
             && matches!(precision, gl::LOW_FLOAT..=gl::HIGH_INT);
-        if self.is_lost || !is_one {
+        if self.is_lost() || !is_one {
             self.fail(gl::INVALID_ENUM);
             return None;
         }

@@ -18,7 +18,7 @@
 | 2c texture、framebuffer、renderbuffer，`readPixels` | 完成 | 2026-12-28 |
 | 2d 圖片、canvas、影片當 texture；`toDataURL`、`drawImage` 讀 WebGL 的 canvas | 完成 | 2026-12-28 |
 | 2e 擴充，壓縮的 texture | 完成 | 2026-12-28 |
-| 2f context 不見和回來的事件，`WEBGL_lose_context` | | |
+| 2f context 不見和回來的事件，`WEBGL_lose_context` | 完成 | 2026-12-28 |
 | 2g Khronos 的 WebGL 1 測試，沒過的修好或說明 | | |
 | 2h fuzz、文件，整段的檢查 | | |
 | 3 WebGL 2 和其餘的擴充 | | |
@@ -43,6 +43,7 @@
 | 混色、深度、stencil、裁切這些設定送得到、問得回來；`depth`、`stencil`、`antialias` 要了就有，沒要就沒有；網頁怎麼設定都不影響清空和交圖，交完圖設定照舊 | `cargo test -p viz --lib webgl::drawing_buffer`；`cargo test -p webgl`；`cargo test -p dom_js --test it webgl::` |
 | texture 的像素照網頁的陣列怎麼排的到得了、讀得回來一樣，大的分幾次也是；畫到網頁自己的 framebuffer 時，canvas 照常顯示、換大小，兩邊互不影響；`alpha: false` 的 canvas 沒有 alpha 可以複製；讀到邊界外面的陣列不變 | `cargo test -p viz --lib webgl::textures`；`cargo test -p webgl`；`cargo test -p dom_js --test it webgl::textures`；`cargo test -p shell --test it webgl::a_page_reads` |
 | 網頁要了擴充才用得到它帶來的東西：函式、可以問的數字、texture 的格式、shader 的語法；這台沒有的不說有；畫很多次、一次畫好幾個、vertex array、畫到好幾張、壓縮的 texture 照規範 | `cargo test -p gl_angle --test it extensions::`；`cargo test -p viz --lib webgl::extensions`；`cargo test -p webgl`；`cargo test -p dom_js --test it webgl::extensions` |
+| context 不見時網頁聽得到，攔下來的話之後拿得到新的、自己畫回來：GPU process 換掉、Viz 換 device、同時畫的超過 16 個、網頁自己叫的；建不起來時當場聽到為什麼 | `cargo test -p webgl loss`；`cargo test -p dom_js --test it webgl::loss`；`cargo test -p renderer --lib webgl`；`cargo test -p viz --lib webgl::contexts`；`cargo test -p shell --test it webgl::a_page_draws_again` |
 | Khronos 的測試 | `python3 scripts/test.py webgl`；和 `scripts/webgl/expected.txt` 一樣（第 2 段做完時） |
 | 網頁照任何順序、用任何數字呼叫，它的 context 不會不見，旁邊那一頁的圖不變、也沒有錯誤 | `cargo test -p viz --lib webgl::any_commands`；`MACHOPO_TEST_SEED=<頁>` 跑別的 60 頁 |
 
@@ -332,3 +333,43 @@
 | GPU process 說 shader、program 編好了沒有，說反了（2 條） | 這台和 lavapipe 都沒有那個擴充，測試在有的顯示卡上才跑：macOS、Windows |
 | 深度的 texture 一個像素幾個位元組、放在哪種陣列（2 條） | WebGL 1 的深度 texture 不收像素，一律是錯誤，看不出來；WebGL 2 收，第 3 段會測到 |
 | `SRGB_ALPHA` 的圖片多排一次；`Int32Array` 直接讀不逐一轉換；vertex array 沒刪成也解開（3 條） | 結果一樣：排的方式沒有變；兩種讀法的數字相同；沒刪成的本來就不會綁著 |
+
+### 2f（2026-12-28，同一台）
+
+`webgl`、`dom`、`dom_api`、`dom_js`、`compositor`、`renderer`、`protocol` 的全部測試，`dom_wasm` 的 `wit`，`viz`、`browser` 和 `shell` 的 WebGL 的測試通過；`viz` 的在 Radeon 和 lavapipe 上都跑過。WPT 的 canvas 目錄（`the-canvas-element`、`canvas-host`、`canvas-context`、`manual/imagebitmap`、`offscreen`）515 個測試沒有退步。clippy、`cargo fmt --check`、八個 `sanity.py`、`protocol_overview.py --check` 通過。
+
+**做的事照 Blink**（WebKit 的數量和做法也一樣；Firefox 也收掉最久沒用的，但上限大得多，見 `details.md` 的「數量的上限和壞的網站」）：
+
+- 一個 process 同時畫的最多 16 個，再建一個時最久沒用的不見，Console 有警告。之前是建到 32 個就建不起來。
+- 網頁在 `webglcontextlost` 裡攔下預設動作，才會再拿到 context：GPU 的問題每秒試一次；因為太多而不見的，別的放掉時試，不搶別人的；`WEBGL_lose_context` 弄掉的等網頁叫 `restoreContext`。
+- `getContext` 建不起來時，當場在 canvas 上送 `webglcontextcreationerror`，說是沒有 GPU 還是這一次沒建成。
+
+**和原本想的不同的地方**：
+
+- **context 不見時，`createBuffer` 這些還是給一個物件**，不是 `null`（之前寫成 `null`）：規範這樣說，沒有想到會不見的網頁才不會出錯。這種物件不能用。
+- **Viz 換 device 時，所有 context 一起不見**（1c 留下的）：Linux 和 Windows 上那時 GPU process 本來就換掉了，所以只有 macOS 和 `--in-process-gpu` 會走到。
+- **`getContext` 現在會跑網頁的 script**（送事件），所以分成兩步：先做不會跑 script 的，要建 WebGL 的才做第二步。
+
+**不做的**：`WebGLObject` 的 `label`。Khronos 的 IDL 有，但 Chromium、Firefox 和 WebKit 的程式裡都沒有。
+
+**找到的問題**：`dom_wasm` 的 `a_guest_gets_the_plain_members` 從 2b 起就會失敗，因為新的 interface 沒有加進它的清單；改了 `interfaces.rs` 時也要跑 `cargo test -p dom_wasm --test it wit`。
+
+**Khronos 的 WebGL 1 測試**：全部一起跑，971 頁過 936 頁，`conformance/context` 21 頁全過（lavapipe 也是），沒有因為 context 不夠而失敗的了。剩下的 35 頁：
+
+| 幾頁 | 原因 | 什麼時候 |
+| --- | --- | --- |
+| 22 | `OffscreenCanvas` 的 WebGL（21 頁；`textures/webgl_canvas` 的 8 頁也用到它）和 WebGL 2（`texture-srgb-upload`） | 第 3、4 段 |
+| 10 | 把 SVG 檔的 `<img>` 當 texture（2d 說過） | 不在這份 RFC |
+| 1 | `exif-orientation`（2d 說過） | 不在這份 RFC |
+| 2 | Chrome 在這台也不過（2e 說過） | 不用處理 |
+
+**macOS 和 Windows 上要看的**（和其他的一起，在 RFC 做完時）：`cargo test -p viz --lib webgl::contexts` 的 `all_are_lost_with_vizs_device`，macOS 上 Viz 換 device 真的會走到這裡。
+
+**mutation test**：117 條（`webgl` 41、`dom` 和 `dom_api` 43、`renderer` 23、`viz` 8、`compositor` 2；`renderer` 的 3 條在真的 machopo 裡看）。第一輪抓到 108 條，沒抓到的 9 條：
+
+| 沒抓到的 | 怎麼處理 |
+| --- | --- |
+| 已經不見、但還不知道時叫 `loseContext`；網頁自己弄掉的因為有空位就回來；「全部不見」在隊伍裡排兩次、只做得了一次；預設的 vertex array 沒有換新的；還沒關掉就說有空位（6 條） | 補了測試，抓到了 |
+| device 剛不見、還沒有新的時就先說一次 | 結果一樣：有新的時會再說 |
+| 一批指令太大時當作不見了 | 走不到：每個指令有大小的上限，一批到 64 KiB 就送 |
+| 不見時給的物件丟掉時記一個刪除的指令 | 結果一樣：它不屬於任何 context，沒有人送 |

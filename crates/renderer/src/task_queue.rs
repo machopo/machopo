@@ -30,6 +30,7 @@ use protocol::request::{ReplyWay, RequestFailure, RequestIds, RequestRoute};
 use protocol::{DedicatedWorkerToken, LocalFrameToken, SharedWorkerToken, WorkerToken};
 
 use crate::body_collector::{Answer, BodyCollector, LoadId};
+use crate::frame_view::NewsOf;
 use crate::relay_collector::RelayCollector;
 use crate::video_decoder::GpuVideoDecoders;
 use crate::webgl::WebGlContexts;
@@ -128,6 +129,9 @@ pub(crate) enum MainThreadTask {
     /// elements received a newer committed `OffscreenCanvas` frame
     /// (`Cx::apply_placeholder_frames`).
     PlaceholderFrames,
+    /// From the IO thread, or whoever draws WebGL: the context of `canvas` is lost, or there
+    /// may be room for one (`Cx::webgl_news`).
+    WebGlNews { canvas: dom::NodeId },
     /// The DOM's task numbered `number` (`dom::TaskWaker`): queued as the
     /// DOM numbered it, or as it came due (a timer's).
     DomTask { number: u64 },
@@ -629,6 +633,21 @@ impl MainThreadScheduler {
             if let Some(scheduler) = scheduler.upgrade() {
                 scheduler.post_best_effort(TaskQueue::Worker, MainThreadTask::PlaceholderFrames);
             }
+        })
+    }
+
+    /// What has the main thread hear that there is news of the WebGL context of a
+    /// `<canvas>`.
+    pub(crate) fn webgl_news(self: &Arc<Self>) -> NewsOf {
+        let scheduler = Arc::downgrade(self);
+        Box::new(move |canvas| {
+            let scheduler = scheduler.clone();
+            Arc::new(move || {
+                if let Some(scheduler) = scheduler.upgrade() {
+                    let task = MainThreadTask::WebGlNews { canvas };
+                    scheduler.post_best_effort(TaskQueue::Internal, task);
+                }
+            })
         })
     }
 
@@ -2532,6 +2551,7 @@ mod tests {
                 format!("frame lifecycle barrier {epoch}")
             }
             MainThreadTask::PlaceholderFrames => "placeholder frames".to_owned(),
+            MainThreadTask::WebGlNews { canvas } => format!("webgl news {canvas:?}"),
             MainThreadTask::DomTask { number } => format!("dom {number}"),
             MainThreadTask::Internal(task) => format!("internal {task:?}"),
             MainThreadTask::NavigationBody { navigation_id, .. } => {

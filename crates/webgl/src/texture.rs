@@ -131,10 +131,7 @@ pub type Array<'a> = (ArrayKind, &'a [u8]);
 
 impl Context {
     /// `createTexture`.
-    pub fn create_texture(&mut self) -> Option<Texture> {
-        if self.is_lost() {
-            return None;
-        }
+    pub fn create_texture(&mut self) -> Texture {
         let delete = |number| Command::DeleteTexture {
             texture: TextureId(number),
         };
@@ -145,7 +142,7 @@ impl Context {
         self.run(&Command::CreateTexture {
             texture: texture.id(),
         });
-        Some(texture)
+        texture
     }
 
     /// `deleteTexture`. Whether it is deleted now, and wasn't: no unit has it any more, and

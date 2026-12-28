@@ -56,6 +56,18 @@ impl Object {
         }
     }
 
+    /// One of no context, which was never there.
+    pub(crate) fn of_none(delete: fn(u32) -> Command<'static>) -> Self {
+        Self {
+            number: 0,
+            let_go: Arc::default(),
+            delete,
+            held: Cell::new(0),
+            is_deleted: Cell::new(false),
+            is_gone: Cell::new(true),
+        }
+    }
+
     pub fn is_deleted(&self) -> bool {
         self.is_deleted.get()
     }
@@ -149,11 +161,9 @@ impl Buffer {
 }
 
 impl Context {
-    /// `createBuffer`. None once the context is lost, as of the others.
-    pub fn create_buffer(&mut self) -> Option<Buffer> {
-        if self.is_lost() {
-            return None;
-        }
+    /// `createBuffer`. There is one also of a context that is lost, as of the other kinds,
+    /// for a page that doesn't expect none: it can't be used, also once there is another.
+    pub fn create_buffer(&mut self) -> Buffer {
         let delete = |number| Command::DeleteBuffer {
             buffer: BufferId(number),
         };
@@ -164,7 +174,7 @@ impl Context {
         self.run(&Command::CreateBuffer {
             buffer: buffer.id(),
         });
-        Some(buffer)
+        buffer
     }
 
     /// `deleteBuffer`. Whether it is deleted now, and wasn't: whoever had it bound has
@@ -243,9 +253,6 @@ impl Shader {
 impl Context {
     /// `createShader`.
     pub fn create_shader(&mut self, kind: u32) -> Option<Shader> {
-        if self.is_lost() {
-            return None;
-        }
         if !matches!(kind, gl::VERTEX_SHADER | gl::FRAGMENT_SHADER) {
             self.fail(gl::INVALID_ENUM);
             return None;

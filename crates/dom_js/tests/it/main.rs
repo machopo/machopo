@@ -207,6 +207,16 @@ impl TestEngine {
         ran
     }
 
+    /// `run_due_tasks`, as if it were `at`.
+    pub(crate) fn run_tasks_due_by(&mut self, at: std::time::Instant) -> bool {
+        use dom_api::ScriptEngine;
+        let mut ran = false;
+        for number in self.tokens.take_due_by(at) {
+            ran |= self.engine.run_dom_task(number);
+        }
+        ran
+    }
+
     /// `run_due_tasks`, again until none ran.
     pub(crate) fn run_all_due_tasks(&mut self) {
         while self.run_due_tasks() {}

@@ -21,7 +21,7 @@ const UNIFORMS: [(&str, u32, i32, i32); 9] = [
 fn linked() -> (Context, Fake, Program) {
     let (mut context, gpu) = context();
     gpu.process().uniforms = UNIFORMS.to_vec();
-    let program = context.create_program().unwrap();
+    let program = context.create_program();
     context.link_program(&program);
     context.send();
     gpu.told();
@@ -31,7 +31,7 @@ fn linked() -> (Context, Fake, Program) {
 #[test]
 fn a_program_draws_once_it_is_linked() {
     let (mut context, gpu) = context();
-    let program = context.create_program().unwrap();
+    let program = context.create_program();
     gpu.process().fails_to_compile = true;
     context.link_program(&program);
     assert!(!context.use_program(Some(&program), None));
@@ -51,7 +51,7 @@ fn a_program_draws_once_it_is_linked() {
 #[test]
 fn an_attribute_is_found_by_its_name() {
     let (mut context, gpu) = context();
-    let program = context.create_program().unwrap();
+    let program = context.create_program();
     context.link_program(&program);
     let mut at = |name: &str| {
         let at = context.attribute_location(&program, name);
@@ -164,7 +164,7 @@ fn a_uniform_is_found_by_its_name() {
 fn a_name_is_as_long_as_its_version_has_it() {
     let gpu = Box::new(Fake::default());
     let mut context = Context::new(gpu, WebGlVersion::Two, created(), ATTRIBUTES, CANVAS);
-    let program = context.create_program().unwrap();
+    let program = context.create_program();
     context.link_program(&program);
     for (len, wanted) in [(1024, vec![]), (1025, vec![gl::INVALID_VALUE])] {
         assert_eq!(context.attribute_location(&program, &"a".repeat(len)), -1);
@@ -206,7 +206,7 @@ fn a_uniform_is_set_where_it_was_as_its_program_was_linked() {
     assert_eq!(gpu.told(), [set(6, "Matrix3", MAX_DATA_BYTES / 576 * 576)]);
 
     // Linked again, it is another program's, as another program's is.
-    let other = context.create_program().unwrap();
+    let other = context.create_program();
     context.link_program(&other);
     let others = context.uniform_location(&other, "list").unwrap();
     let stale = |context: &mut Context, at: UniformLocation| {
@@ -251,14 +251,14 @@ fn a_uniforms_numbers_go_as_they_are() {
                 uniforms: BoundedVec::try_new(uniforms).unwrap(),
             }))
         }
-        fn is_lost(&self) -> bool {
-            false
+        fn loss(&self) -> Option<Loss> {
+            None
         }
     }
     let gpu = Arc::new(Bytes(Mutex::default()));
     let near = Box::new(Arc::clone(&gpu));
     let mut context = Context::new(near, WebGlVersion::One, created(), ATTRIBUTES, CANVAS);
-    let program = context.create_program().unwrap();
+    let program = context.create_program();
     context.link_program(&program);
     let at = context.uniform_location(&program, "a").unwrap();
     context.set_uniform(&program, at, UniformKind::Float2, false, &[0.5f32, -1.0]);
@@ -338,7 +338,7 @@ fn a_program_is_looked_at_again_after_it_was_validated() {
 fn a_shader_that_a_program_loses_goes_if_it_is_deleted() {
     let (mut context, gpu) = context();
     let shader = context.create_shader(gl::VERTEX_SHADER).unwrap();
-    let program = context.create_program().unwrap();
+    let program = context.create_program();
     context.attach_shader(&program, &shader);
     context.delete_shader(&shader);
     context.send();

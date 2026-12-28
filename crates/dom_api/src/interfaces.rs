@@ -83,11 +83,11 @@ use crate::typed::{
     TransitionEventObject, U16Default302, UaBrands, UaDataValuesPromise, UaLowEntropyJson,
     UiEventObject, Uint8ClampedArray, Uint32List, UnrestrictedDouble, UnrestrictedFloat,
     VideoFrameRequestCallback, ViewObject, VisualViewportObject, WakeLockSentinelObject,
-    WebGlBufferObject, WebGlFramebufferObject, WebGlParameter, WebGlProgramObject,
-    WebGlRenderbufferObject, WebGlShaderObject, WebGlTextureObject, WebGlVertexArrayObject,
-    WebIdlFloat, WebSocketObject, WebSocketProtocolsArg, WebSocketSendData, WhatToShow,
-    WheelEventObject, WindowProxy, WorkerObject, XhrEventTargetObject, XhrObject, XhrResponse,
-    XhrUploadObject,
+    WebGlBufferObject, WebGlContextEventObject, WebGlFramebufferObject, WebGlParameter,
+    WebGlProgramObject, WebGlRenderbufferObject, WebGlShaderObject, WebGlTextureObject,
+    WebGlVertexArrayObject, WebIdlFloat, WebSocketObject, WebSocketProtocolsArg, WebSocketSendData,
+    WhatToShow, WheelEventObject, WindowProxy, WorkerObject, XhrEventTargetObject, XhrObject,
+    XhrResponse, XhrUploadObject,
 };
 use crate::window::NavigationUrl;
 use crate::{
@@ -4491,6 +4491,8 @@ crate::declare! {
         attribute width: u32, get = canvas::canvas_width, set = canvas::set_canvas_width;
         #[ce_reactions]
         attribute height: u32, get = canvas::canvas_height, set = canvas::set_canvas_height;
+        #[calls_script]
+        #[first(canvas::get_context_first)]
         method getContext(
             contextId: DomString,
             options?: OffscreenContextOptions,
@@ -6250,12 +6252,12 @@ crate::declare! {
         ) = webgl::copy_tex_sub_image_2d;
         // Null once the context is lost, which their types in WebGL's specification
         // don't say.
-        method createBuffer() -> Option<WebGLBuffer> = webgl::create_buffer;
-        method createFramebuffer() -> Option<WebGLFramebuffer> = webgl::create_framebuffer;
-        method createProgram() -> Option<WebGLProgram> = webgl::create_program;
-        method createRenderbuffer() -> Option<WebGLRenderbuffer> = webgl::create_renderbuffer;
+        method createBuffer() -> WebGLBuffer = webgl::create_buffer;
+        method createFramebuffer() -> WebGLFramebuffer = webgl::create_framebuffer;
+        method createProgram() -> WebGLProgram = webgl::create_program;
+        method createRenderbuffer() -> WebGLRenderbuffer = webgl::create_renderbuffer;
         method createShader(r#type: u32) -> Option<WebGLShader> = webgl::create_shader;
-        method createTexture() -> Option<WebGLTexture> = webgl::create_texture;
+        method createTexture() -> WebGLTexture = webgl::create_texture;
         method cullFace(mode: u32) = webgl::cull_face;
         method deleteBuffer(buffer: Option<WebGLBuffer>) = webgl::delete_buffer;
         method deleteFramebuffer(framebuffer: Option<WebGLFramebuffer>) = webgl::delete_framebuffer;
@@ -6522,6 +6524,21 @@ crate::declare! {
         stencil: bool = false,
     }
 
+    #[exposed(Window, Worker)]
+    interface WebGLContextEvent : Event [type = WebGlContextEventObject] {
+        #[front]
+        constructor(r#type: DomString, eventInit?: WebGLContextEventInit) = webgl::construct_context_event;
+        attribute statusMessage: DomString, get = webgl::status_message;
+    }
+
+    #[expect(non_snake_case, reason = "WebIDL's member names")]
+    dictionary WebGLContextEventInit {
+        bubbles: bool = false,
+        cancelable: bool = false,
+        composed: bool = false,
+        statusMessage: String = String::new(),
+    }
+
     // What a WebGL context makes: an interface each, of the one type.
     #[exposed(Window, Worker)]
     interface WebGLObject [type = dom::WebGlObject] {}
@@ -6715,7 +6732,7 @@ crate::declare! {
         const VERTEX_ARRAY_BINDING_OES: u32 = 0x85B5;
 
         // Null once the context is lost, as of the context's own members.
-        method createVertexArrayOES() -> Option<WebGLVertexArrayObjectOES> = webgl::extension::create_vertex_array;
+        method createVertexArrayOES() -> WebGLVertexArrayObjectOES = webgl::extension::create_vertex_array;
         method deleteVertexArrayOES(arrayObject?: Option<WebGLVertexArrayObjectOES>) =
             webgl::extension::delete_vertex_array;
         method isVertexArrayOES(arrayObject?: Option<WebGLVertexArrayObjectOES>) -> bool =
@@ -6888,6 +6905,13 @@ crate::declare! {
         const MAX_DRAW_BUFFERS_WEBGL: u32 = 0x8824;
 
         method drawBuffersWEBGL(buffers: Uint32List) = webgl::extension::draw_buffers;
+    }
+
+    #[no_interface_object]
+    #[exposed(Window, Worker)]
+    interface WEBGL_lose_context [type = dom::WebGlExtension] {
+        method loseContext() = webgl::extension::lose_context;
+        method restoreContext() = webgl::extension::restore_context;
     }
 
     #[no_interface_object]

@@ -4,6 +4,7 @@
 //! its batches; `shell`'s one that ANGLE draws with.)
 
 mod extensions;
+mod loss;
 mod programs;
 mod sources;
 mod textures;
@@ -21,14 +22,16 @@ use protocol::webgl::{
 };
 use protocol::{BoundedBigBuffer, BoundedString, BoundedVec};
 use webgl::{
-    Answer, Command, Compiled, Created, DrawingBufferAttributes, Gpu, Limits, Linked, Question,
-    UniformKind, WebGlPictureId, WebGlVersion,
+    Answer, Command, Compiled, Created, DrawingBufferAttributes, Gpu, Limits, Linked, Loss,
+    NoContext, Question, UniformKind, Wanted, WebGlPictureId, WebGlVersion,
 };
 
 /// What the GPU process was told, and what it answers.
 #[derive(Default)]
 struct Process {
-    created: Vec<(WebGlVersion, gfx::Size, DrawingBufferAttributes)>,
+    created: Vec<Wanted>,
+    /// Why it makes none.
+    refuses: Option<NoContext>,
     /// How many pictures it was to show.
     shown: u64,
     told: Vec<String>,
@@ -38,7 +41,7 @@ struct Process {
     batches: usize,
     errors: Vec<u32>,
     fails_to_compile: bool,
-    is_lost: bool,
+    loss: Option<Loss>,
     /// What there is beyond WebGL that it can't turn on.
     without: Vec<Extension>,
     /// Whoever asks for pixels loses its context, and no other does.
@@ -119,7 +122,7 @@ impl Gpu for Fake {
         process.shown += 1;
         let number = process.shown;
         process.told.push(format!("picture {number}"));
-        (!process.is_lost).then_some(WebGlPictureId {
+        process.loss.is_none().then_some(WebGlPictureId {
             context: WebGlContextId(1),
             number,
         })
@@ -127,7 +130,7 @@ impl Gpu for Fake {
 
     fn ask(&self, question: Question) -> Option<Answer> {
         let mut process = self.0.lock().unwrap();
-        if process.is_lost {
+        if process.loss.is_some() {
             return None;
         }
         let is_ok = !process.fails_to_compile;
@@ -179,8 +182,8 @@ impl Gpu for Fake {
         })
     }
 
-    fn is_lost(&self) -> bool {
-        self.0.lock().unwrap().is_lost
+    fn loss(&self) -> Option<Loss> {
+        self.0.lock().unwrap().loss
     }
 }
 
@@ -227,13 +230,16 @@ impl dom_api::FrameLayout for Layout {
     }
     fn create_webgl_context(
         &mut self,
-        version: WebGlVersion,
-        size: gfx::Size,
-        buffer: DrawingBufferAttributes,
-    ) -> Option<(Box<dyn Gpu>, Created)> {
-        let gpu = self.gpu.clone()?;
+        _: dom::NodeId,
+        wanted: Wanted,
+    ) -> Result<(Box<dyn Gpu>, Created), NoContext> {
+        let gpu = self.gpu.clone().ok_or(NoContext::NoGpu)?;
         let mut process = gpu.0.lock().unwrap();
-        process.created.push((version, size, buffer));
+        process.created.push(wanted);
+        if let Some(why) = process.refuses {
+            return Err(why);
+        }
+        process.loss = None;
         let all = Extension::ALL.iter().copied();
         let extensions = all.filter(|one| !process.without.contains(one)).collect();
         drop(process);
@@ -248,9 +254,9 @@ impl dom_api::FrameLayout for Layout {
             limits,
             extensions,
             has_astc_hdr: true,
-            is_antialiased: buffer.antialias,
+            is_antialiased: wanted.buffer.antialias,
         };
-        Some((Box::new(gpu), created))
+        Ok((Box::new(gpu), created))
     }
     /// Tells what it is to be made of. It is as large as that, or 2 by 1 if a file says how
     /// large, and its bytes are 1, 2, 3 and so on, whatever is in it: but a file of nothing
@@ -303,11 +309,12 @@ impl dom_api::FrameLayout for Layout {
     }
 }
 
-/// A picture of a canvas: its number, width and height.
+/// A picture of a canvas: its number, width and height. None where there is nothing on it.
 type Shown = Option<(u64, u32, u32)>;
 
 struct Page {
     engine: crate::TestEngine,
+    document: dom::NodeId,
     gpu: Fake,
 }
 
@@ -325,7 +332,11 @@ impl Page {
             document: id,
             gpu: has_gpu.then(|| gpu.clone()),
         }));
-        let mut page = Self { engine, gpu };
+        let mut page = Self {
+            engine,
+            document: id,
+            gpu,
+        };
         page.eval("var canvas = () => document.createElement('canvas'); 0");
         page
     }
@@ -374,7 +385,7 @@ impl Page {
         self.told();
         let shown = self.engine.dom_mut().read(|cx| {
             let drawn = cx.take_canvas_draws().into_iter();
-            let shown = drawn.map(|canvas| cx.show_webgl(cx.node_by_id(canvas).unwrap()));
+            let shown = drawn.filter_map(|canvas| cx.show_webgl(cx.node_by_id(canvas).unwrap()));
             shown
                 .map(|shown| shown.map(|(picture, size)| (picture.number, size.width, size.height)))
                 .collect()
@@ -422,9 +433,11 @@ fn a_canvas_has_one_kind_of_context() {
         &[],
     );
     let created = std::mem::take(&mut page.gpu.0.lock().unwrap().created);
-    let one = |width, height| {
-        let size = gfx::Size::new(width, height);
-        (WebGlVersion::One, size, DrawingBufferAttributes::default())
+    let one = |width, height| Wanted {
+        version: WebGlVersion::One,
+        size: gfx::Size::new(width, height),
+        buffer: DrawingBufferAttributes::default(),
+        may_take_place: true,
     };
     assert_eq!(created, [one(300, 150), one(0, 7)]);
 }
@@ -472,7 +485,7 @@ fn a_contexts_attributes() {
             .contains("powerPreference,high-performance")
     );
     let created = std::mem::take(&mut page.gpu.0.lock().unwrap().created);
-    let buffers: Vec<_> = created.into_iter().map(|(_, _, buffer)| buffer).collect();
+    let buffers: Vec<_> = created.into_iter().map(|wanted| wanted.buffer).collect();
     let as_asked_for = DrawingBufferAttributes {
         alpha: false,
         depth: false,
@@ -718,7 +731,7 @@ fn what_get_parameter_returns() {
           gl.getParameter(gl.ELEMENT_ARRAY_BUFFER_BINDING) === indices,
           gl.getParameter(gl.CURRENT_PROGRAM) === program].join()";
     page.does(bound, "true,true,true", &[]);
-    page.gpu.0.lock().unwrap().is_lost = true;
+    page.gpu.0.lock().unwrap().loss = Some(Loss::Gpu);
     page.does(
         "gl.isContextLost(); [gl.ARRAY_BUFFER_BINDING, gl.CURRENT_PROGRAM, gl.VERSION, gl.VIEWPORT]
              .map(name => gl.getParameter(name)).join()",
@@ -758,7 +771,7 @@ fn a_frame_shows_what_was_drawn_since_the_last() {
         page.eval(source);
         assert_eq!(page.frame(), nothing, "{source}");
     }
-    page.gpu.0.lock().unwrap().is_lost = true;
+    page.gpu.0.lock().unwrap().loss = Some(Loss::Gpu);
     page.eval("gl.clear(1)");
     assert_eq!(page.frame(), (vec![None], vec![]));
 }
@@ -972,7 +985,7 @@ fn what_is_told_of_buffers_and_attributes() {
     ] {
         page.does(source, wanted, &[]);
     }
-    page.gpu.0.lock().unwrap().is_lost = true;
+    page.gpu.0.lock().unwrap().loss = Some(Loss::Gpu);
     page.does(
         "gl.isContextLost(); [of(2, 'BUFFER_BINDING'), of(2, 'TYPE'), of(3, 'NORMALIZED'),
           gl.getBufferParameter(gl.ARRAY_BUFFER, gl.BUFFER_SIZE), gl.getVertexAttribOffset(2, 1),
@@ -1178,18 +1191,21 @@ fn a_lost_context_answers_with_nothing() {
     );
     page.does(
         "[gl.isContextLost(), gl.getSupportedExtensions().length, gl.getExtension('none')].join()",
-        "false,37,",
+        "false,38,",
         &[],
     );
-    page.gpu.0.lock().unwrap().is_lost = true;
+    page.gpu.0.lock().unwrap().loss = Some(Loss::Gpu);
     page.does(
         "[gl.isContextLost(), gl.getContextAttributes(), gl.getSupportedExtensions(),
           gl.createBuffer(), gl.createProgram(), gl.createShader(gl.VERTEX_SHADER),
-          gl.getAttachedShaders(p), gl.getProgramInfoLog(p), gl.getProgramParameter(p, gl.LINK_STATUS),
+          gl.createFramebuffer(), gl.createRenderbuffer(), gl.createTexture(),
+          gl.createShader(1), gl.getAttachedShaders(p), gl.getProgramInfoLog(p), gl.getProgramParameter(p, gl.LINK_STATUS),
           gl.getShaderInfoLog(s), gl.getShaderParameter(s, gl.COMPILE_STATUS), gl.getShaderSource(s),
           gl.drawingBufferWidth, gl.drawingBufferHeight, gl.getAttribLocation(p, 'at'),
           gl.isBuffer(b), gl.getError(), gl.getError()].map(String).join()",
-        "true,null,null,null,null,null,null,null,null,null,null,null,0,0,-1,false,37442,0",
+        "true,null,null,[object WebGLBuffer],[object WebGLProgram],[object WebGLShader],\
+         [object WebGLFramebuffer],[object WebGLRenderbuffer],[object WebGLTexture],\
+         null,null,null,null,null,null,null,0,0,-1,false,37442,0",
         &[],
     );
     page.does("c.getContext('webgl') === gl", "true", &[]);

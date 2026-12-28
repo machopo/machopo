@@ -15,7 +15,7 @@
 //! do, what was on the old device isn't drawn.
 
 use std::collections::HashMap;
-use std::sync::{Arc, OnceLock, RwLock, Weak};
+use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 use std::time::Duration;
 
 use base::numerics::{f32_from_f64, saturated_cast};
@@ -974,7 +974,11 @@ pub struct GpuSharedImages {
     /// What decoders in this process left on it, for clients to make images
     /// of.
     pub(crate) decoded: DecodedPictures,
+    /// Hears that there is another device than before.
+    on_new_device: Mutex<Option<OnNewDevice>>,
 }
+
+type OnNewDevice = Box<dyn Fn() + Send + Sync>;
 
 impl GpuSharedImages {
     pub fn new() -> Arc<Self> {
@@ -986,7 +990,19 @@ impl GpuSharedImages {
         *self.gpu.write().unwrap_or_else(|e| e.into_inner()) = gpu;
         if is_lost {
             self.decoded.lose_device();
+        } else {
+            let hears = self.on_new_device.lock();
+            if let Some(hears) = &*hears.unwrap_or_else(|e| e.into_inner()) {
+                hears();
+            }
         }
+    }
+
+    /// `hears` of each device from now on, the first too: once whoever draws may put images
+    /// on it. In place of who did before.
+    pub(crate) fn on_new_device(&self, hears: impl Fn() + Send + Sync + 'static) {
+        let mut on_new_device = self.on_new_device.lock().unwrap_or_else(|e| e.into_inner());
+        *on_new_device = Some(Box::new(hears));
     }
 
     pub(crate) fn gpu(&self) -> Option<Arc<GpuContext>> {

@@ -215,7 +215,7 @@ fn nothing_of_another_origin_is_taken() {
     let source = "gl.bindTexture(gl.TEXTURE_2D, null); image(v)";
     assert!(page.eval(source).starts_with("!SecurityError"));
     // But a context that is lost looks at nothing.
-    page.gpu.0.lock().unwrap().is_lost = true;
+    page.gpu.0.lock().unwrap().loss = Some(webgl::Loss::Gpu);
     page.eval("gl.getError()");
     page.does("image(v)", "0", &[]);
 }
@@ -270,7 +270,7 @@ fn what_isnt_taken() {
         let value = page.eval(source);
         assert!(value.starts_with(said), "{source}: {value}");
     }
-    page.gpu.0.lock().unwrap().is_lost = true;
+    page.gpu.0.lock().unwrap().loss = Some(webgl::Loss::Gpu);
     page.eval("gl.getError()");
     page.does("image(d)", "0", &[]);
 }

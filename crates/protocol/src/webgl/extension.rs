@@ -65,6 +65,7 @@ extensions! {
     WebglDebugShaders = "WEBGL_debug_shaders";
     WebglDepthTexture = "WEBGL_depth_texture";
     WebglDrawBuffers = "WEBGL_draw_buffers";
+    WebglLoseContext = "WEBGL_lose_context";
     WebglMultiDraw = "WEBGL_multi_draw";
     WebglPolygonMode = "WEBGL_polygon_mode";
 }

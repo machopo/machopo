@@ -11,7 +11,7 @@ const RGBA: i32 = gl::RGBA as i32;
 /// A context with a texture bound to `TEXTURE_2D`, of which the GPU process was told.
 fn bound() -> (Context, Fake, Texture) {
     let (mut context, gpu) = context();
-    let texture = context.create_texture().unwrap();
+    let texture = context.create_texture();
     assert!(context.bind_texture(FLAT, Some(&texture)));
     context.send();
     gpu.told();
@@ -32,7 +32,7 @@ fn image(width: i32, height: i32, format: u32, kind: u32) -> Image {
 #[test]
 fn a_texture_is_of_the_target_that_it_was_bound_to_first() {
     let (mut context, gpu) = context();
-    let texture = context.create_texture().unwrap();
+    let texture = context.create_texture();
     assert!(!context.is_texture(&texture));
     assert!(!context.bind_texture(FACE, Some(&texture)));
     assert_eq!(errors(&mut context), [gl::INVALID_ENUM]);
@@ -86,7 +86,7 @@ fn what_is_changed_is_bound_in_the_active_unit() {
         Parameter::Enum(gl::TEXTURE0 + 7)
     );
     assert!(gpu.process().asked.is_empty());
-    let cube = context.create_texture().unwrap();
+    let cube = context.create_texture();
     context.bind_texture(CUBE, Some(&cube));
     context.bind_texture(FLAT, Some(&texture));
     context.plain(mipmap(CUBE));
@@ -652,7 +652,7 @@ fn an_image_is_taken_as_the_page_wants() {
         assert_eq!(told, [""; 0], "{width} {height} {len}");
         assert_eq!(errors(&mut context), [gl::INVALID_VALUE]);
     }
-    gpu.process().is_lost = true;
+    gpu.process().loss = Some(Loss::Gpu);
     assert!(context.is_lost_now());
     assert_eq!(takes(&mut context, None), None);
 }

@@ -108,7 +108,7 @@ renderer 只記它本來就得記的，其他的問 GPU process（WebKit 的做�
 ### context 會不見
 
 - **網頁要準備好它隨時會沒了**，這是規範的一部分：`webglcontextlost`、`webglcontextrestored`。GPU process 換掉、GPU 重置、開太多個，都走這條路。
-- **數量有上限**，超過時收掉最久沒用的。Chromium 和 WebKit 一個 renderer 16 個、worker 4 個。
+- **數量有上限**：一個 renderer 同時畫的 16 個，超過時收掉最久沒用的，Console 有警告（和 Chromium、WebKit 一樣；它們的 worker 是 4 個，第 4 段再加）。
 - **GPU 重置之後**，ANGLE 在 sandbox 裡開不了新的 device，所以那個 GPU process 結束、換一個新的（Chromium 也是）。
 - **一個網站一直弄壞它時，不再給它 WebGL**，而且不算進「GPU process 當掉太多次就退回 Browser 的 process」：不然一個壞的網頁就讓整個瀏覽器少一層保護。
 
@@ -222,7 +222,7 @@ renderer 只記它本來就得記的，其他的問 GPU process（WebKit 的做�
 各段開始前：
 
 - 第 3 段：WebGL 2 的擴充裡不做哪些；`drawingBufferColorSpace` 的 `display-p3` 和浮點數的畫布做不做。
-- 第 5 段：數量和記憶體的上限；一個網站弄壞幾次、多久之內就不給；Khronos 的測試要過到什麼程度才預設打開。
+- 第 5 段：記憶體的上限；一個網站弄壞幾次、多久之內就不給；Khronos 的測試要過到什麼程度才預設打開。
 
 ## 之後的可能
 

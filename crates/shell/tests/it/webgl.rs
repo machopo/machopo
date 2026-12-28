@@ -405,6 +405,62 @@ fn a_context_is_lost_with_its_gpu_process() {
     assert!(browser.end().success());
 }
 
+/// A page that says so has its context back once there can be one, and draws again: after
+/// the GPU process went, and after others took its place. It may make as many as it likes.
+#[test]
+fn a_page_draws_again_once_its_context_is_back() {
+    const LISTENS: &str = "
+        fill(begin(c));
+        window.log = [];
+        for (const what of ['lost', 'restored'])
+            c.addEventListener('webglcontext' + what, event => {
+                log.push(what);
+                event.preventDefault();
+                if (what == 'restored') fill(begin(c));
+            });";
+    let server = server(&[("/", Route::ok("text/html", CANVAS))]);
+    let mut browser = Browser::start_with_args_and_env(&[GPU_PROCESS, "--webgl=any"], &[]);
+    let session = browser.attach();
+    browser.navigate(&session, &server.url("/"));
+    let run = |browser: &mut Browser, body| script(browser, &session, body, json!([])).unwrap();
+    let point = [(50, 30)];
+    let start = Instant::now();
+    let log_is = |browser: &mut Browser, log: Value| {
+        while run(browser, "return log") != log {
+            assert!(start.elapsed() < LONG, "{log}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+    run(&mut browser, LISTENS);
+    assert_eq!(seen(&mut browser, &session, point), [GREEN]);
+    let crash = json!({ "url": "about:gpucrash" });
+    browser
+        .call(None, "Machopo.navigateFromAddressBar", crash)
+        .unwrap();
+    log_is(&mut browser, json!(["lost", "restored"]));
+    assert_eq!(seen(&mut browser, &session, point), [GREEN]);
+
+    let made = run(
+        &mut browser,
+        "window.others = Array.from({ length: 60 }, () => document.createElement('canvas'));
+         const all = others.map(canvas => canvas.getContext('webgl'));
+         return [all.every(gl => gl), all.filter(gl => !gl.isContextLost()).length]",
+    );
+    assert_eq!(made, json!([true, 16]));
+    log_is(&mut browser, json!(["lost", "restored", "lost"]));
+    assert_eq!(seen(&mut browser, &session, point), [BLUE]);
+    run(
+        &mut browser,
+        "others.at(-1).getContext('webgl').getExtension('WEBGL_lose_context').loseContext()",
+    );
+    log_is(
+        &mut browser,
+        json!(["lost", "restored", "lost", "restored"]),
+    );
+    assert_eq!(seen(&mut browser, &session, point), [GREEN]);
+    assert!(browser.end().success());
+}
+
 /// On Linux both drivers are open when the process enters its sandbox, on macOS none is.
 /// In there WebGL's compiles a shader, makes a context and is given memory of Viz's, and
 /// Viz draws what is in it. (On Windows a process's first thread has to begin it, which is

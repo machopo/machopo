@@ -22,23 +22,31 @@ impl VertexArray {
     pub fn is_deleted(&self) -> bool {
         self.object.is_deleted()
     }
+
+    /// One that can't be used: what an extension makes that a page has of a context that was
+    /// lost since.
+    pub fn of_none() -> Self {
+        Self {
+            object: Object::of_none(delete),
+            was_bound: Cell::new(false),
+        }
+    }
+}
+
+fn delete(number: u32) -> Command<'static> {
+    let array = VertexArrayId(number);
+    Command::DeleteVertexArray { array }
 }
 
 impl Context {
     /// `createVertexArrayOES`.
-    pub fn create_vertex_array(&mut self) -> Option<VertexArray> {
-        if self.is_lost() {
-            return None;
-        }
-        let delete = |number| Command::DeleteVertexArray {
-            array: VertexArrayId(number),
-        };
+    pub fn create_vertex_array(&mut self) -> VertexArray {
         let array = VertexArray {
             object: Object::new(self, delete),
             was_bound: Cell::new(false),
         };
         self.run(&Command::CreateVertexArray { array: array.id() });
-        Some(array)
+        array
     }
 
     /// `deleteVertexArrayOES`. Whether it is deleted now, and wasn't: if it was bound, the
