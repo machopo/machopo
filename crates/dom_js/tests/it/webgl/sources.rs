@@ -25,7 +25,8 @@ fn page() -> Page {
     page
 }
 
-const D: &str = "Pixels { size: (1, 2), premultiplied: false, origin_clean: true, .. }";
+const D: &str =
+    "Pixels { size: (1, 2), premultiplied: false, color_space: Srgb, origin_clean: true, .. }";
 
 fn whole(width: u32, height: u32) -> String {
     let bytes = width * height * 4;
@@ -61,6 +62,50 @@ fn a_texture_of_an_image() {
     assert_eq!(uploaded(&page), [bytes]);
 }
 
+/// What an image's colors stand for is what they are to stand for in a texture: of a file's,
+/// unless the page wants them as they are.
+#[test]
+fn an_images_colors_are_of_the_color_space_that_the_page_wants() {
+    let mut page = page();
+    page.eval("var img = new Image(); img.src = '/a.png'; 0");
+    image_fetched(&mut page, "https://example.test/a.png", vec![1], true);
+    add_video(&mut page, MediaReadyState::CurrentData, true);
+    page.eval(
+        "var off = new OffscreenCanvas(1, 2); off.getContext('2d').fillRect(0, 0, 1, 1);
+         var bitmap = off.transferToImageBitmap(); off.getContext('2d').fillRect(0, 0, 1, 1);
+         var vivid = new ImageData(1, 2, { colorSpace: 'display-p3' });
+         var drawn = canvas(); drawn.width = 3; drawn.height = 2;
+         var other = drawn.getContext('webgl'); other.drawingBufferColorSpace = 'display-p3'; 0",
+    );
+    let mut made = |source: &str| {
+        page.told();
+        assert_eq!(page.eval(&format!("image({source})")), "0", "{source}");
+        let told = page.told();
+        let mut made = told.iter().filter(|told| told.contains(" } as "));
+        let made = made.next().unwrap_or_else(|| panic!("{source}: {told:?}"));
+        let of = |space: &str| made.contains(&format!("color_space: {space},"));
+        (of("DisplayP3"), made.ends_with(" of DisplayP3"))
+    };
+    let all = ["img", "v", "d", "off", "bitmap", "vivid", "drawn"];
+    for source in all {
+        let is_vivid = ["vivid", "drawn"].contains(&source);
+        assert_eq!(made(source), (is_vivid, false), "{source}");
+    }
+    for (conversion, of_file) in [("BROWSER_DEFAULT_WEBGL", true), ("NONE", false)] {
+        let wants = format!(
+            "(gl.unpackColorSpace = 'display-p3',
+              gl.pixelStorei(gl.UNPACK_COLORSPACE_CONVERSION_WEBGL, gl.{conversion}), d)"
+        );
+        made(&wants);
+        for source in all {
+            let is_vivid = ["vivid", "drawn"].contains(&source);
+            let is_file = ["img", "v"].contains(&source);
+            let wanted = (is_vivid, !is_file || of_file);
+            assert_eq!(made(source), wanted, "{source} {conversion}");
+        }
+    }
+}
+
 /// An `ImageBitmap` was made as its page wants it already.
 #[test]
 fn a_texture_of_an_image_bitmap() {
@@ -69,8 +114,7 @@ fn a_texture_of_an_image_bitmap() {
         "var from = new OffscreenCanvas(1, 2); from.getContext('2d').fillRect(0, 0, 1, 1);
          var bitmap = from.transferToImageBitmap(); 0",
     );
-    let made =
-        "Pixels { size: (1, 2), premultiplied: true, origin_clean: true, .. } as Premultiply";
+    let made = "Pixels { size: (1, 2), premultiplied: true, color_space: Srgb, origin_clean: true, .. } as Premultiply";
     for is_so in [false, true] {
         page.eval(&format!(
             "gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, {is_so});
@@ -173,7 +217,7 @@ fn a_texture_of_a_video() {
             "gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, {is_so})"
         ));
         let made = format!(
-            "Pixels {{ size: (4, 4), premultiplied: {is_so}, origin_clean: true, .. }} as {alpha}"
+            "Pixels {{ size: (4, 4), premultiplied: {is_so}, color_space: Srgb, origin_clean: true, .. }} as {alpha}"
         );
         page.does("image(v)", "0", &[&made, &whole(4, 4)]);
     }
@@ -320,7 +364,7 @@ fn an_image_of_what_was_drawn() {
              drawn.getContext('webgl', {options}); 0"
         ));
         let made = format!(
-            "Pixels {{ size: (3, 2), premultiplied: {is_premultiplied}, origin_clean: true, .. }} as None"
+            "Pixels {{ size: (3, 2), premultiplied: {is_premultiplied}, color_space: Srgb, origin_clean: true, .. }} as None"
         );
         page.does("image(drawn)", "0", &[read, &made, &whole(3, 2)]);
         let file = format!("Png (3, 2) {alpha} {bytes:?}");
@@ -336,6 +380,22 @@ fn an_image_of_what_was_drawn() {
         "[object CanvasPattern]",
         &[read],
     );
+    // Whoever reads it has it as sRGB has it.
+    let half = [60, 100, 30, 128];
+    for (options, color, wanted) in [
+        ("{ alpha: false }", [200, 50, 20, 255], [218, 24, 0, 255]),
+        ("{ premultipliedAlpha: false }", half, [45, 101, 11, 128]),
+        ("{}", half, [45, 101, 2, 128]),
+    ] {
+        page.gpu.0.lock().unwrap().colors = Some(color);
+        page.eval(&format!(
+            "var vivid = canvas(); vivid.width = vivid.height = 1;
+             vivid.getContext('webgl', {options}).drawingBufferColorSpace = 'display-p3'; 0"
+        ));
+        let said = page.eval("atob(vivid.toDataURL().split(',')[1])");
+        assert!(said.ends_with(&format!(" {wanted:?}")), "{options}: {said}");
+    }
+    page.gpu.0.lock().unwrap().colors = None;
     // Nothing is of its size.
     page.does(
         "drawn.width = 0; image(drawn)",

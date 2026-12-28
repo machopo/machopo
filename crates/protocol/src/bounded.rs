@@ -232,6 +232,7 @@ impl_fixed_wire_len! {
     // Workspace external fixed-size types (verified against `ipc::codec::encode` in tests).
     gfx::Color => 4,
     gfx::PointF => 8,
+    gfx::PredefinedColorSpace => 1,
     gfx::Vector2dF => 8,
     gfx::Size => 10,
     gfx::SizeF => 8,

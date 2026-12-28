@@ -29,8 +29,13 @@ pub(crate) fn draws_and_shows(
         for red in [10, 20, 30] {
             let picture = pictures.next(&mut gl, SIZE).unwrap();
             draw(&mut gl, picture.texture(), SIZE, red);
-            show.send((red, pictures.show(&mut gl, picture).unwrap()))
-                .unwrap();
+            show.send((
+                red,
+                pictures
+                    .show(&mut gl, picture, gfx::PredefinedColorSpace::Srgb)
+                    .unwrap(),
+            ))
+            .unwrap();
         }
     }));
     let area = RectF::new(0.0, 0.0, SIZE.width as f32, SIZE.height as f32);

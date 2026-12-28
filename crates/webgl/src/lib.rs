@@ -42,7 +42,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use base::SequenceNumber;
-use gfx::Size;
+use gfx::{PredefinedColorSpace, Size};
 use protocol::BoundedBigBuffer;
 pub use protocol::plain_webgl_functions;
 pub use protocol::webgl::{
@@ -160,6 +160,13 @@ impl NoContext {
     }
 }
 
+/// What the page has said that colors stand for.
+#[derive(Debug, Clone, Copy, Default)]
+struct ColorSpaces {
+    drawing_buffer: PredefinedColorSpace,
+    unpack: PredefinedColorSpace,
+}
+
 /// A page's context.
 pub struct Context {
     /// None once it is lost, till there is another.
@@ -169,6 +176,7 @@ pub struct Context {
     /// Of WebGL 2's.
     limits_2: Option<WebGl2Limits>,
     attributes: Attributes,
+    color_spaces: ColorSpaces,
     /// Of what it draws on, in pixels.
     size: Size,
     /// What the page called since the last were sent.
@@ -226,6 +234,7 @@ impl Context {
                 antialias: is_antialiased,
                 ..attributes
             },
+            color_spaces: ColorSpaces::default(),
             size: limits.drawing_buffer(canvas),
             batch: Vec::new(),
             errors: Vec::new(),
@@ -272,6 +281,32 @@ impl Context {
         } else {
             self.size
         }
+    }
+
+    /// `drawingBufferColorSpace`: what the canvas's colors stand for. The page has it whether
+    /// or not the context is lost, as the next.
+    pub fn drawing_buffer_color_space(&self) -> PredefinedColorSpace {
+        self.color_spaces.drawing_buffer
+    }
+
+    /// They stand for those of `color_space` now. Whether they didn't: there is nothing on
+    /// the canvas then.
+    pub fn set_drawing_buffer_color_space(&mut self, color_space: PredefinedColorSpace) -> bool {
+        let its = &mut self.color_spaces.drawing_buffer;
+        let is_new = std::mem::replace(its, color_space) != color_space;
+        if is_new {
+            self.run(&Command::DrawingBufferColorSpace(color_space));
+        }
+        is_new
+    }
+
+    /// `unpackColorSpace`: what those of an image are to stand for in a texture.
+    pub fn unpack_color_space(&self) -> PredefinedColorSpace {
+        self.color_spaces.unpack
+    }
+
+    pub fn set_unpack_color_space(&mut self, color_space: PredefinedColorSpace) {
+        self.color_spaces.unpack = color_space;
     }
 
     /// Its canvas has the size `canvas` now. Whether it draws on something of another size

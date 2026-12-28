@@ -201,11 +201,8 @@ fn settings(
             "Failed to execute 'getContext' on '{interface}': The provided value '{value}' is not a valid enum value of type {name}."
         ))
     };
-    let color_space = match options.colorSpace.as_str() {
-        "srgb" => PredefinedColorSpace::Srgb,
-        "display-p3" => PredefinedColorSpace::DisplayP3,
-        other => return Err(invalid(other, "PredefinedColorSpace")),
-    };
+    let color_space = color_space_of(&options.colorSpace)
+        .ok_or_else(|| invalid(&options.colorSpace, "PredefinedColorSpace"))?;
     let color_type = match options.colorType.as_str() {
         "unorm8" => CanvasColorType::Unorm8,
         "float16" => CanvasColorType::Float16,
@@ -814,6 +811,7 @@ fn parse_image_bitmap_options(
         image_orientation,
         premultiply_alpha,
         color_space_conversion,
+        color_space: PredefinedColorSpace::Srgb,
         resize_width,
         resize_height,
         resize_quality,
@@ -849,6 +847,7 @@ pub(crate) fn snapshot_bitmap_source<'gc, O: OpFront>(
                         data,
                         size: (size.width, size.height),
                         premultiplied: true,
+                        color_space: PredefinedColorSpace::Srgb,
                         origin_clean,
                     },
                     Some(bytes) => ImageBitmapSourceData::Encoded {
@@ -872,6 +871,7 @@ pub(crate) fn snapshot_bitmap_source<'gc, O: OpFront>(
                 data: picture.image,
                 size: (picture.size.width, picture.size.height),
                 premultiplied: true,
+                color_space: PredefinedColorSpace::Srgb,
                 origin_clean: picture.origin_clean,
             })
         }
@@ -893,6 +893,7 @@ pub(crate) fn snapshot_bitmap_source<'gc, O: OpFront>(
                         data,
                         size: frame_size,
                         premultiplied: true,
+                        color_space: PredefinedColorSpace::Srgb,
                         origin_clean,
                     });
                 }
@@ -934,6 +935,7 @@ pub(crate) fn snapshot_bitmap_source<'gc, O: OpFront>(
                             data,
                             size,
                             premultiplied: true,
+                            color_space: PredefinedColorSpace::Srgb,
                             origin_clean,
                         },
                         None => ImageBitmapSourceData::Blank {
@@ -943,11 +945,12 @@ pub(crate) fn snapshot_bitmap_source<'gc, O: OpFront>(
                         },
                     })
                 }
-                None => Ok(match crate::webgl::canvas_image(cx, canvas) {
-                    Some((data, alpha)) => ImageBitmapSourceData::Pixels {
-                        data,
+                None => Ok(match crate::webgl::canvas_pixels(cx, canvas) {
+                    Some(canvas) => ImageBitmapSourceData::Pixels {
+                        data: gfx::ImageData::decoded(canvas.size, canvas.pixels),
                         size,
-                        premultiplied: alpha != AlphaType::Unpremultiplied,
+                        premultiplied: canvas.alpha != AlphaType::Unpremultiplied,
+                        color_space: canvas.color_space,
                         origin_clean: true,
                     },
                     None => ImageBitmapSourceData::Blank {
@@ -994,6 +997,7 @@ pub(crate) fn snapshot_bitmap_source<'gc, O: OpFront>(
                             data,
                             size,
                             premultiplied: true,
+                            color_space: PredefinedColorSpace::Srgb,
                             origin_clean,
                         },
                         None => ImageBitmapSourceData::Blank {
@@ -1015,6 +1019,7 @@ pub(crate) fn snapshot_bitmap_source<'gc, O: OpFront>(
                 data: data.image.clone(),
                 size: data.size,
                 premultiplied: data.premultiplied,
+                color_space: PredefinedColorSpace::Srgb,
                 origin_clean: data.origin_clean,
             })
             .ok_or_else(|| invalid_state("The input ImageBitmap has been detached.")),
@@ -1048,6 +1053,7 @@ pub(crate) fn snapshot_bitmap_source<'gc, O: OpFront>(
                 data: gfx::ImageData::decoded(gfx::Size::new(size.0, size.1), pixels),
                 size,
                 premultiplied: false,
+                color_space: cx.image_data_color_space(image_data),
                 origin_clean: true,
             })
         }
@@ -1064,6 +1070,7 @@ fn snapshot_bitmap_renderer<'gc>(
             data: bmp.image.clone(),
             size: bmp.size,
             premultiplied: bmp.premultiplied,
+            color_space: PredefinedColorSpace::Srgb,
             origin_clean: bmp.origin_clean,
         })
     {
@@ -3436,7 +3443,16 @@ pub(crate) fn set_transform_matrix<'gc>(
     Ok(())
 }
 
-fn color_space_name(space: PredefinedColorSpace) -> &'static str {
+/// The one of that `name`, if it is one of `PredefinedColorSpace`'s values.
+pub(crate) fn color_space_of(name: &str) -> Option<PredefinedColorSpace> {
+    match name {
+        "srgb" => Some(PredefinedColorSpace::Srgb),
+        "display-p3" => Some(PredefinedColorSpace::DisplayP3),
+        _ => None,
+    }
+}
+
+pub(crate) fn color_space_name(space: PredefinedColorSpace) -> &'static str {
     match space {
         PredefinedColorSpace::Srgb => "srgb",
         PredefinedColorSpace::DisplayP3 => "display-p3",
@@ -3470,14 +3486,14 @@ fn settings_color_space(
     settings: &crate::interfaces::ImageDataSettings,
     member: &str,
 ) -> Result<Option<PredefinedColorSpace>, ApiError> {
-    match settings.colorSpace.as_deref() {
-        None => Ok(None),
-        Some("srgb") => Ok(Some(PredefinedColorSpace::Srgb)),
-        Some("display-p3") => Ok(Some(PredefinedColorSpace::DisplayP3)),
-        Some(other) => Err(ApiError::type_error(format!(
-            "Failed to execute '{member}': Failed to read the 'colorSpace' property from 'ImageDataSettings': The provided value '{other}' is not a valid enum value of type PredefinedColorSpace."
-        ))),
-    }
+    let Some(name) = settings.colorSpace.as_deref() else {
+        return Ok(None);
+    };
+    color_space_of(name).map(Some).ok_or_else(|| {
+        ApiError::type_error(format!(
+            "Failed to execute '{member}': Failed to read the 'colorSpace' property from 'ImageDataSettings': The provided value '{name}' is not a valid enum value of type PredefinedColorSpace."
+        ))
+    })
 }
 
 fn index_size(message: impl Into<String>) -> ApiError {

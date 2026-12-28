@@ -23,6 +23,7 @@ use canvas::bitmap::{
     ImageBitmapData, ImageBitmapOptions, ImageBitmapSourceData, PremultiplyAlpha,
 };
 use dom_api::{ClassicScript, EngineSettings, ScriptEngine};
+use gfx::PredefinedColorSpace;
 use protocol::webgl::{
     ActiveInfo, Awaited, Blocks, BytesOf, Data, Extension, Log, MAX_BATCH_BYTES, Numbers, Pixels,
     PixelsOf, Texels, Text, UniformBlock, UniformPlace, WebGlContextId, commands,
@@ -53,6 +54,8 @@ struct Process {
     without: Vec<Extension>,
     /// Whoever asks for pixels loses its context, and no other does.
     has_no_pixels: bool,
+    /// What each pixel of a canvas is.
+    colors: Option<[u8; 4]>,
     /// What the GPU is done with, and what came of that.
     done: Vec<(Awaited, u32)>,
     /// The number of the texture that any plane is of.
@@ -204,7 +207,12 @@ impl Gpu for Fake {
             }
             Question::Pixels(which) | Question::CanvasPixels(which) => {
                 process.told.push(format!("{question:?}"));
-                Answer::Pixels(pixels(which))
+                let mut pixels = pixels(which);
+                if let Some(color) = process.colors {
+                    let bytes = color.repeat(pixels.bytes.len() / 4);
+                    pixels.bytes = BoundedBigBuffer::try_new(bytes).unwrap();
+                }
+                Answer::Pixels(pixels)
             }
             // A buffer of 16 bytes.
             Question::BufferBytes(which) => {
@@ -378,15 +386,20 @@ impl dom_api::FrameLayout for Layout {
         let alpha = options.premultiply_alpha;
         let others = ImageBitmapOptions {
             premultiply_alpha: alpha,
+            color_space: options.color_space,
             ..Default::default()
         };
         assert_eq!(options, others);
+        let of = match options.color_space {
+            PredefinedColorSpace::Srgb => "",
+            PredefinedColorSpace::DisplayP3 => " of DisplayP3",
+        };
         let gpu = self.gpu.as_ref()?;
         gpu.0
             .lock()
             .unwrap()
             .told
-            .push(format!("{source:?} as {alpha:?}"));
+            .push(format!("{source:?} as {alpha:?}{of}"));
         let size = match source {
             ImageBitmapSourceData::Encoded { bytes, .. } if (*bytes).as_ref().is_empty() => {
                 return None;
@@ -515,6 +528,51 @@ impl Page {
         self.told();
         assert_eq!(self.eval(source), value, "{source}");
         assert_eq!(self.told(), told, "{source}");
+    }
+}
+
+/// Each has one of its enumeration's values, and keeps it whatever else a page gives it.
+#[test]
+fn colors_are_of_a_color_space() {
+    for version in ["webgl", "webgl2"] {
+        let mut page = Page::new(true);
+        page.eval(&format!(
+            "var c = canvas(), gl = c.getContext('{version}');
+             var both = () => [gl.drawingBufferColorSpace, gl.unpackColorSpace].join(); 0"
+        ));
+        page.frame();
+        page.does("both()", "srgb,srgb", &[]);
+        page.does(
+            "gl.drawingBufferColorSpace = gl.unpackColorSpace = 'srgb'; both()",
+            "srgb,srgb",
+            &[],
+        );
+        assert!(page.frame().0.is_empty(), "nothing is another");
+        page.does(
+            "gl.unpackColorSpace = 'display-p3'; both()",
+            "srgb,display-p3",
+            &[],
+        );
+        assert!(page.frame().0.is_empty(), "nor is what is on the canvas");
+        page.does(
+            "gl.drawingBufferColorSpace = 'display-p3';
+             for (const what of ['', 'SRGB', 'rec2020', null, undefined])
+                 gl.drawingBufferColorSpace = gl.unpackColorSpace = what;
+             gl.getError(); both()",
+            "display-p3,display-p3",
+            &["DrawingBufferColorSpace(DisplayP3)"],
+        );
+        // There is nothing on it now, which is something else.
+        assert_eq!(page.frame().0.len(), 1);
+        // They stay so while the context is lost, and may be others.
+        page.gpu.0.lock().unwrap().loss = Some(Loss::Gpu);
+        page.eval("gl.getError()");
+        page.does("both()", "display-p3,display-p3", &[]);
+        page.does(
+            "gl.drawingBufferColorSpace = gl.unpackColorSpace = 'srgb'; both()",
+            "srgb,srgb",
+            &[],
+        );
     }
 }
 

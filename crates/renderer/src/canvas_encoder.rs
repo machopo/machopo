@@ -17,8 +17,10 @@ use canvas::bitmap::{
     ImageBitmapData, ImageBitmapOptions, ImageBitmapSourceData, ImageOrientation, ResizeQuality,
     convert_alpha_in_place, crop_and_convert, flip_y_in_place, target_resize_dimensions,
 };
+use canvas::color::convert_colors;
 use canvas::export::{ExportBitmap, ImageEncoding};
 use dom::{CanvasEncode, ImageBitmapJob};
+use gfx::PredefinedColorSpace;
 
 use crate::task_queue::MainThreadScheduler;
 use crate::worker_thread::{WorkerScheduler, WorkerTask, post_task};
@@ -209,6 +211,11 @@ pub(crate) fn build_image_bitmap(
 ) -> Option<ImageBitmapData> {
     let want_premultiplied = options.wants_premultiplied();
     let apply_exif = options.applies_exif_orientation();
+    let color_space = match &source {
+        ImageBitmapSourceData::Pixels { color_space, .. } => *color_space,
+        // What decodes a file makes it so.
+        _ => PredefinedColorSpace::Srgb,
+    };
 
     let (origin_clean, cur_size, mut pixels) = match source {
         ImageBitmapSourceData::Pixels {
@@ -216,6 +223,7 @@ pub(crate) fn build_image_bitmap(
             size,
             premultiplied,
             origin_clean,
+            ..
         } => {
             let shown = gfx::Size::new(size.0, size.1);
             let mut pixels = data.pixels()?;
@@ -234,6 +242,7 @@ pub(crate) fn build_image_bitmap(
                 && options.resize_height.is_none()
                 && options.image_orientation != ImageOrientation::FlipY
                 && premultiplied == want_premultiplied
+                && color_space == options.color_space
             {
                 if !canvas::is_valid_bitmap_size(size)
                     || pixels.len() != canvas::pixels::pixel_bytes(size.0, size.1)?
@@ -325,6 +334,8 @@ pub(crate) fn build_image_bitmap(
             want_premultiplied,
         )?;
     }
+    let to = options.color_space;
+    convert_colors(&mut pixels, want_premultiplied, color_space, to);
     if options.image_orientation == ImageOrientation::FlipY {
         flip_y_in_place(&mut pixels, dst_size);
     }
@@ -353,6 +364,7 @@ pub(crate) fn encode_bitmap(bitmap: &ExportBitmap, encoding: ImageEncoding) -> O
 
 #[cfg(test)]
 mod tests {
+    use canvas::bitmap::PremultiplyAlpha;
     use gfx::{ImageData, Size};
 
     use super::*;
@@ -374,6 +386,7 @@ mod tests {
             data: ImageData::generated(Size::new(2, 1), ImageData::next_id(), made),
             size,
             premultiplied: true,
+            color_space: PredefinedColorSpace::Srgb,
             origin_clean: true,
         };
         let image = build_image_bitmap(source, options).unwrap().image;
@@ -389,6 +402,51 @@ mod tests {
         assert_eq!(pixels, [0, 255]);
         assert_eq!(image.pixels().unwrap().len(), 8);
         assert_eq!(*two.0.lock().unwrap(), 1);
+    }
+
+    /// They stand for the colors that are asked for, whatever else is done to them.
+    #[test]
+    fn colors_are_of_the_color_space_that_is_asked_for() {
+        use PredefinedColorSpace::{DisplayP3, Srgb};
+        let red = |color_space| ImageBitmapSourceData::Pixels {
+            data: ImageData::decoded(Size::new(1, 1), vec![255, 0, 0, 255]),
+            size: (1, 1),
+            premultiplied: false,
+            color_space,
+            origin_clean: true,
+        };
+        let made = |source, color_space, premultiply_alpha| {
+            let options = ImageBitmapOptions {
+                color_space,
+                premultiply_alpha,
+                ..Default::default()
+            };
+            let image = build_image_bitmap(source, options).unwrap().image;
+            image.pixels().unwrap().into_owned()
+        };
+        for alpha in [PremultiplyAlpha::None, PremultiplyAlpha::Premultiply] {
+            assert_eq!(made(red(Srgb), DisplayP3, alpha), [234, 51, 35, 255]);
+            assert_eq!(made(red(DisplayP3), DisplayP3, alpha), [255, 0, 0, 255]);
+            assert_eq!(made(red(Srgb), Srgb, alpha), [255, 0, 0, 255]);
+        }
+        let green = ImageBitmapSourceData::Pixels {
+            data: ImageData::decoded(Size::new(1, 1), vec![204, 77, 51, 128]),
+            size: (1, 1),
+            premultiplied: false,
+            color_space: DisplayP3,
+            origin_clean: true,
+        };
+        let same = made(green, Srgb, PremultiplyAlpha::None);
+        assert_eq!(same, [221, 64, 37, 128]);
+        // A file's are of sRGB.
+        let bytes = raster::encode_png(&[255, 0, 0, 255], Size::new(1, 1), gfx::AlphaType::Opaque);
+        let file = ImageBitmapSourceData::Encoded {
+            bytes: Arc::new(bytes.unwrap()),
+            frame_index: 0,
+            origin_clean: true,
+        };
+        let of_file = made(file, DisplayP3, PremultiplyAlpha::None);
+        assert_eq!(of_file, [234, 51, 35, 255]);
     }
 
     /// Those of a video are as many as it is shown with before a part is taken of them.

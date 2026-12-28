@@ -1,6 +1,7 @@
 //! What a WebGL context is had do, and how that is written one after another
 //! (Chromium's `gles2_cmd_format`).
 
+use gfx::PredefinedColorSpace;
 use std::fmt;
 use std::iter::FusedIterator;
 use std::ops::Deref;
@@ -36,6 +37,8 @@ pub enum Command<'a> {
         index: i32,
         values: ClearValues,
     },
+    /// What the canvas's colors stand for from now on. There is nothing on it then.
+    DrawingBufferColorSpace(PredefinedColorSpace),
     /// Which of the colors are written: of what the canvas shows, not the alpha of one
     /// that has none.
     ColorMask([bool; 4]),

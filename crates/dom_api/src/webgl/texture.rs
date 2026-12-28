@@ -5,6 +5,7 @@ use std::ops::Range;
 
 use canvas::bitmap::{ImageBitmapOptions, ImageBitmapSourceData, PremultiplyAlpha};
 use dom::{WebGlObjectKind, WebGlUnitBinding};
+use gfx::PredefinedColorSpace;
 use webgl::{Array, ArrayKind, Blocks, By, Image, Pixels, Place, Slice, Source, Unpack, gl};
 
 use super::webgl2::slice;
@@ -395,6 +396,7 @@ fn fill_with<'gc, O: OpFront>(
             unpack = Unpack {
                 is_flipped: false,
                 is_premultiplied: *premultiplied,
+                ..unpack
             };
         } else if video.is_some() {
             // No picture has alpha: it is the same either way.
@@ -405,11 +407,21 @@ fn fill_with<'gc, O: OpFront>(
             }
         }
     }
+    let is_of_file = match source {
+        ImageBitmapSourceParam::Node(node) => video.is_some() || cx.is_img(node),
+        _ => false,
+    };
     let options = ImageBitmapOptions {
         premultiply_alpha: if unpack.is_premultiplied {
             PremultiplyAlpha::Premultiply
         } else {
             PremultiplyAlpha::None
+        },
+        color_space: if is_of_file && unpack.keeps_files_colors {
+            // As they are decoded.
+            PredefinedColorSpace::Srgb
+        } else {
+            unpack.color_space
         },
         ..Default::default()
     };

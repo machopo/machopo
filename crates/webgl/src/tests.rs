@@ -930,6 +930,34 @@ fn a_shader_is_compiled_once_and_how_is_asked_once() {
 
 /// Deleted, a shader is there while a program has it, and a program while the context
 /// draws with it.
+/// The GPU process is told of what the canvas's stand for, when that is another; what those
+/// of an image are to be, whoever makes it is.
+#[test]
+fn colors_are_of_a_color_space() {
+    use PredefinedColorSpace::{DisplayP3, Srgb};
+    let (mut context, gpu) = context();
+    let of_both = |context: &Context| {
+        (
+            context.drawing_buffer_color_space(),
+            context.unpack_color_space(),
+        )
+    };
+    assert_eq!(of_both(&context), (Srgb, Srgb));
+    assert!(!context.set_drawing_buffer_color_space(Srgb));
+    assert!(context.set_drawing_buffer_color_space(DisplayP3));
+    assert!(!context.set_drawing_buffer_color_space(DisplayP3));
+    assert_eq!(of_both(&context), (DisplayP3, Srgb));
+    assert!(context.set_drawing_buffer_color_space(Srgb));
+    context.set_unpack_color_space(DisplayP3);
+    assert_eq!(of_both(&context), (Srgb, DisplayP3));
+    context.send();
+    let told = [
+        "DrawingBufferColorSpace(DisplayP3)",
+        "DrawingBufferColorSpace(Srgb)",
+    ];
+    assert_eq!(gpu.told(), told);
+}
+
 #[test]
 fn what_is_in_use_is_deleted_after() {
     let (mut context, gpu) = context();

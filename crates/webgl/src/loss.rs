@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use gfx::Size;
 
-use crate::{Context, Created, Gpu, Wanted, gl};
+use crate::{ColorSpaces, Context, Created, Gpu, Wanted, gl};
 
 /// How long a page's context is lost at least that the GPU lost, and how long till that is
 /// tried again: a GPU that was reset may be again at once (Blink's
@@ -154,8 +154,15 @@ impl Context {
 
     /// It draws on a canvas of the size `canvas` again, by `gpu`, which was made as
     /// `created` says: as a new one does. What the page made before is of another context.
+    /// Its colors stand for what they did.
     pub fn restore(&mut self, gpu: Box<dyn Gpu>, created: Created, canvas: Size) {
+        let ColorSpaces {
+            drawing_buffer,
+            unpack,
+        } = self.color_spaces;
         *self = Self::new(gpu, self.version, created, self.attributes, canvas);
+        self.set_drawing_buffer_color_space(drawing_buffer);
+        self.set_unpack_color_space(unpack);
     }
 }
 

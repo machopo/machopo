@@ -153,8 +153,10 @@ fn one_that_is_back_is_as_new() {
     let buffer = context.create_buffer();
     context.enable_extension("EXT_sRGB");
     context.pixel_store(gl::UNPACK_ALIGNMENT, 1);
+    assert!(context.set_drawing_buffer_color_space(PredefinedColorSpace::DisplayP3));
     context.lose_by_page();
     let while_lost = context.create_buffer();
+    context.set_unpack_color_space(PredefinedColorSpace::DisplayP3);
     context.heard_of_loss(true);
     context.want_back();
     let size = take_due(&mut context).unwrap().size;
@@ -181,8 +183,14 @@ fn one_that_is_back_is_as_new() {
     let buffer = context.create_buffer();
     assert!(context.bind_buffer(gl::ARRAY_BUFFER, Some(&buffer)));
     context.send();
-    // Nothing of what was before is told it.
+    // Nothing of what was before is told it, but for what the canvas's colors are.
+    let of_both = [
+        context.drawing_buffer_color_space(),
+        context.unpack_color_space(),
+    ];
+    assert_eq!(of_both, [PredefinedColorSpace::DisplayP3; 2]);
     let told = [
+        "DrawingBufferColorSpace(DisplayP3)",
         "CreateBuffer { buffer: BufferId(1) }",
         "BindBuffer { target: 34962, buffer: Some(BufferId(1)) }",
     ];

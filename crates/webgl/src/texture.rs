@@ -3,6 +3,7 @@
 use std::cell::Cell;
 use std::convert::Infallible;
 
+use gfx::PredefinedColorSpace;
 use protocol::webgl::{Data, Extension, Numbers, Part, PixelStoreParams, Texels, TextureId};
 
 use crate::formats::{ArrayKind, Formats, is_depth};
@@ -236,6 +237,10 @@ pub struct Unpack {
     pub is_flipped: bool,
     /// Its colors are to be multiplied by its alpha, and else not to be.
     pub is_premultiplied: bool,
+    /// Its colors are to stand for those of this one.
+    pub color_space: PredefinedColorSpace,
+    /// But those of a file, which an image or a video is of, are to be as they are in it.
+    pub keeps_files_colors: bool,
 }
 
 impl Context {
@@ -608,6 +613,8 @@ impl Context {
         Some(Unpack {
             is_flipped: self.pixel_store.is_flipped,
             is_premultiplied: self.pixel_store.is_premultiplied,
+            color_space: self.color_spaces.unpack,
+            keeps_files_colors: self.pixel_store.colorspace_conversion == gl::NONE,
         })
     }
 

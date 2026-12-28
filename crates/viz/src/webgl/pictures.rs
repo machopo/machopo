@@ -15,7 +15,7 @@ mod platform;
 
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 
-use gfx::Size;
+use gfx::{PredefinedColorSpace, Size};
 use gl_angle::{Current, Display};
 use platform::{AcquiredTexture, Maker, SharedTexture, acquire};
 
@@ -134,12 +134,18 @@ impl Pictures {
         })
     }
 
-    /// `picture` for Viz to show, with all that `gl`, the context's, was asked to draw till
-    /// now: the GPU sees to it that it is drawn first. It is the context's to draw to again
+    /// `picture`, whose colors stand for those of `color_space`, for Viz to show, with all that
+    /// `gl`, the context's, was asked to draw till now: the GPU sees to it that it is drawn
+    /// first. It is the context's to draw to again
     /// once the image is let go and the GPU has read it for the last time.
     ///
     /// None if the device that it is on is gone.
-    pub fn show(&self, gl: &mut Current<'_>, picture: Picture) -> Option<SharedImageHandle> {
+    pub fn show(
+        &self,
+        gl: &mut Current<'_>,
+        picture: Picture,
+        color_space: PredefinedColorSpace,
+    ) -> Option<SharedImageHandle> {
         let gpu = self.images.gpu();
         let Some(gpu) = gpu.filter(|gpu| gpu.generation == picture.generation) else {
             gl.delete_texture(picture.texture);
@@ -151,6 +157,10 @@ impl Pictures {
             alpha_type: self.alpha_type,
             ..gpu.sampled(picture.size, acquired.texture().clone())
         });
+        let drawn_by = UploadedResource {
+            color_space,
+            ..drawn_by
+        };
         let shown = Shown {
             gpu: Arc::downgrade(&gpu),
             done: Arc::downgrade(&self.done),
@@ -430,7 +440,12 @@ pub(super) mod tests {
                 assert_eq!(picture.shared.memory().modifier, *modifier);
                 assert_eq!(picture.size(), SIZE);
                 draw(&mut gl, &picture, 7);
-                shown.push((*modifier, laid_out_so.show(&mut gl, picture).unwrap()));
+                shown.push((
+                    *modifier,
+                    laid_out_so
+                        .show(&mut gl, picture, PredefinedColorSpace::Srgb)
+                        .unwrap(),
+                ));
             }
             shown
         });
@@ -454,7 +469,9 @@ pub(super) mod tests {
                 let mut context = display.create_context(webgl).unwrap();
                 let mut gl = display.make_current(&mut context).unwrap();
                 let nothing = pictures.next(&mut gl, SIZE).unwrap();
-                let nothing = pictures.show(&mut gl, nothing).unwrap();
+                let nothing = pictures
+                    .show(&mut gl, nothing, PredefinedColorSpace::Srgb)
+                    .unwrap();
                 let picture = pictures.next(&mut gl, SIZE).unwrap();
                 assert_eq!(picture.size(), SIZE);
                 onto(&mut gl, picture.texture());
@@ -465,7 +482,13 @@ pub(super) mod tests {
                 let shared = acquired.release();
                 let waits = shared.to_signal().1 > value;
                 let picture = Picture { shared, ..picture };
-                (nothing, pictures.show(&mut gl, picture).unwrap(), waits)
+                (
+                    nothing,
+                    pictures
+                        .show(&mut gl, picture, PredefinedColorSpace::Srgb)
+                        .unwrap(),
+                    waits,
+                )
             });
             assert!(waits, "Viz was told of what is drawn");
             let seen = viz.pixels(&shown);
@@ -495,7 +518,12 @@ pub(super) mod tests {
                         textures.push(picture.texture());
                         draw(&mut gl, &picture, blue);
                         to_viz
-                            .send((blue, pictures.show(&mut gl, picture).unwrap()))
+                            .send((
+                                blue,
+                                pictures
+                                    .show(&mut gl, picture, PredefinedColorSpace::Srgb)
+                                    .unwrap(),
+                            ))
                             .unwrap();
                         go_on.recv().unwrap();
                     }
@@ -532,7 +560,9 @@ pub(super) mod tests {
             let mut gl = display.make_current(&mut context).unwrap();
             let picture = pictures.next(&mut gl, SIZE).unwrap();
             let texture = picture.texture();
-            let shown = pictures.show(&mut gl, picture).unwrap();
+            let shown = pictures
+                .show(&mut gl, picture, PredefinedColorSpace::Srgb)
+                .unwrap();
             let gpu = pictures.images.gpu().unwrap();
             gpu.finish();
             let held = HeldQueue::new(&gpu.queue).unwrap();
@@ -606,7 +636,11 @@ pub(super) mod tests {
                 gl.read_pixels(0, 0, 1, 1, rgba, byte, &mut pixel);
                 assert_eq!(pixel, [1, 2, 3, 255]);
                 [before, after]
-                    .map(|picture| pictures.show(&mut gl, picture).unwrap())
+                    .map(|picture| {
+                        pictures
+                            .show(&mut gl, picture, PredefinedColorSpace::Srgb)
+                            .unwrap()
+                    })
                     .into()
             });
             let seen = viz.pixels(&before);
@@ -681,7 +715,9 @@ pub(super) mod tests {
             let next = |gl: &mut Current<'_>, size| pictures.next(gl, size).unwrap();
             let first = next(&mut gl, SIZE);
             let texture = first.texture();
-            let shown = pictures.show(&mut gl, first).unwrap();
+            let shown = pictures
+                .show(&mut gl, first, PredefinedColorSpace::Srgb)
+                .unwrap();
             assert_eq!(kept(&pictures), 0, "it is shown");
             drop(shown);
             let lost = pictures.images.gpu().unwrap();
@@ -698,12 +734,18 @@ pub(super) mod tests {
             let [early, late, never] = [(); 3].map(|()| next(&mut gl, SIZE));
             let textures = [&early, &late, &never].map(Picture::texture);
             let [early, late] = [early, late].map(|picture| {
-                let shown = pictures.show(&mut gl, picture).unwrap();
+                let shown = pictures
+                    .show(&mut gl, picture, PredefinedColorSpace::Srgb)
+                    .unwrap();
                 viz.pixels(&shown);
                 shown
             });
             viz.lose_device(&early);
-            assert!(pictures.show(&mut gl, never).is_none());
+            assert!(
+                pictures
+                    .show(&mut gl, never, PredefinedColorSpace::Srgb)
+                    .is_none()
+            );
             // As one that someone still has the device of when it is let go, and one that
             // nobody has.
             drop(early);
@@ -722,7 +764,9 @@ pub(super) mod tests {
             }
             draw(&mut gl, &on_the_new, 5);
             // It is still shown when its context goes, and goes after.
-            let shown = pictures.show(&mut gl, on_the_new).unwrap();
+            let shown = pictures
+                .show(&mut gl, on_the_new, PredefinedColorSpace::Srgb)
+                .unwrap();
             drop((pictures, context));
             assert!(viz.pixels(&shown) == drawn(5));
         });

@@ -17,6 +17,7 @@
     )
 )]
 pub mod bitmap;
+pub mod color;
 pub mod context;
 pub mod export;
 pub mod image;
@@ -30,15 +31,8 @@ use compositor_paint::{BlendMode, FilterQuality, LineCap, LineJoin, PaintOp};
 use computed_style::{
     CanvasFont, ComputedColor, Direction, FontKerning, TextAlign, TextBaseline, TextRendering,
 };
+pub use gfx::PredefinedColorSpace;
 use gfx::{Affine, Path, Size};
-
-/// HTML's `PredefinedColorSpace`.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub enum PredefinedColorSpace {
-    #[default]
-    Srgb,
-    DisplayP3,
-}
 
 /// HTML's `CanvasColorType`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]

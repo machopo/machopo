@@ -6171,6 +6171,10 @@ crate::declare! {
         attribute canvas: HTMLCanvasElement, get = webgl::canvas;
         attribute drawingBufferWidth: i32, get = webgl::drawing_buffer_width;
         attribute drawingBufferHeight: i32, get = webgl::drawing_buffer_height;
+        attribute drawingBufferColorSpace: DomString,
+            get = webgl::drawing_buffer_color_space, set = webgl::set_drawing_buffer_color_space;
+        attribute unpackColorSpace: DomString,
+            get = webgl::unpack_color_space, set = webgl::set_unpack_color_space;
         method getContextAttributes() -> Nullable<WebGLContextAttributes> = webgl::get_context_attributes;
         method isContextLost() -> bool = webgl::is_context_lost;
         method getSupportedExtensions() -> Nullable<Strings> =

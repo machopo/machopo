@@ -437,6 +437,9 @@ impl Made {
                 ClearValues::Integers(values) => gl.clear_buffer_iv(buffer, index, &values),
                 ClearValues::Unsigned(values) => gl.clear_buffer_uiv(buffer, index, &values),
             },
+            Command::DrawingBufferColorSpace(color_space) => {
+                drawing_buffer.set_color_space(gl, color_space)?;
+            }
             Command::ColorMask(mask) => drawing_buffer.set_color_mask(gl, mask),
             Command::IndexedColorMask { index, mask } => {
                 drawing_buffer.set_indexed_color_mask(gl, index, mask);

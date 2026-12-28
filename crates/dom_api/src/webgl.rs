@@ -11,13 +11,14 @@ pub(crate) mod local_storage;
 pub(crate) mod texture;
 pub(crate) mod webgl2;
 
+use canvas::color::convert_colors;
 use dom::{
     Event, EventFlags, NameId, NodeRef, NodeRoot, TargetRoot, WebGlActiveInfo, WebGlBinding,
     WebGlObject, WebGlObjectKind, WebGlRenderingContext, WebGlShaderPrecisionFormat,
     WebGlUniformLocation, WebGlUnitBinding,
 };
 use elise::{Gc, Persistent};
-use gfx::{AlphaType, Size};
+use gfx::{AlphaType, PredefinedColorSpace, Size};
 use webgl::gl;
 use webgl::object::{
     Buffer, FenceSync, Framebuffer, Program, Query, Renderbuffer, Sampler, Shader, Texture,
@@ -29,6 +30,7 @@ use webgl::{
 };
 
 use self::extension::OfContext;
+use crate::canvas::{color_space_name, color_space_of};
 use crate::event_target::dispatch;
 use crate::interfaces::{
     CanvasContextCreationAttributes, WebGLContextAttributes, WebGLContextEventInit,
@@ -278,6 +280,50 @@ pub(crate) fn drawing_buffer_height<'gc>(
 ) -> Result<i32, ApiError> {
     let (_, height) = drawing_buffer(cx, this);
     Ok(height)
+}
+
+pub(crate) fn drawing_buffer_color_space<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    this: Context<'gc>,
+) -> Result<DomStr<'gc>, ApiError> {
+    let space = cx.with_webgl(this, |context| context.drawing_buffer_color_space());
+    Ok(DomStr::fresh(color_space_name(space)))
+}
+
+/// One of `PredefinedColorSpace`'s values, and anything else is ignored, as with the next.
+pub(crate) fn set_drawing_buffer_color_space<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    this: Context<'gc>,
+    value: &str,
+) -> Result<(), ApiError> {
+    let is_new = color_space_of(value).is_some_and(|space| {
+        cx.with_webgl(this, |context| {
+            context.set_drawing_buffer_color_space(space)
+        })
+    });
+    if is_new {
+        cx.webgl_drew(this);
+    }
+    Ok(())
+}
+
+pub(crate) fn unpack_color_space<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    this: Context<'gc>,
+) -> Result<DomStr<'gc>, ApiError> {
+    let space = cx.with_webgl(this, |context| context.unpack_color_space());
+    Ok(DomStr::fresh(color_space_name(space)))
+}
+
+pub(crate) fn set_unpack_color_space<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    this: Context<'gc>,
+    value: &str,
+) -> Result<(), ApiError> {
+    if let Some(space) = color_space_of(value) {
+        cx.with_webgl(this, |context| context.set_unpack_color_space(space));
+    }
+    Ok(())
 }
 
 fn drawing_buffer<'gc>(cx: &ApiCx<'_, 'gc>, this: Context<'gc>) -> (i32, i32) {
@@ -1242,13 +1288,38 @@ pub(crate) fn get_active_uniform<'gc>(
 
 // What is drawn to instead of the canvas, and reading what is drawn.
 
-/// What `canvas`'s WebGL context has on it, which the next frame would show, once the GPU
-/// process has drawn it (Blink's `WebGLRenderingContextBase::GetImage`), and what its alpha
-/// is. None if it has no such context, or nothing any more: it is lost.
+/// Of a canvas that WebGL draws: rows of RGBA, a byte each.
+pub(crate) struct CanvasPixels {
+    pub(crate) size: Size,
+    pub(crate) pixels: Vec<u8>,
+    pub(crate) alpha: AlphaType,
+    pub(crate) color_space: PredefinedColorSpace,
+}
+
+/// [`canvas_pixels`] as an image, whose colors are of sRGB, and what its alpha is.
 pub(crate) fn canvas_image<'gc>(
     cx: &ApiCx<'_, 'gc>,
     canvas: NodeRef<'gc>,
 ) -> Option<(gfx::ImageData, AlphaType)> {
+    let CanvasPixels {
+        size,
+        mut pixels,
+        alpha,
+        color_space,
+    } = canvas_pixels(cx, canvas)?;
+    let is_premultiplied = alpha == AlphaType::Premultiplied;
+    let to = PredefinedColorSpace::Srgb;
+    convert_colors(&mut pixels, is_premultiplied, color_space, to);
+    Some((gfx::ImageData::decoded(size, pixels), alpha))
+}
+
+/// What `canvas`'s WebGL context has on it, which the next frame would show, once the GPU
+/// process has drawn it (Blink's `WebGLRenderingContextBase::GetImage`). None if it has no
+/// such context, or nothing any more: it is lost.
+pub(crate) fn canvas_pixels<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    canvas: NodeRef<'gc>,
+) -> Option<CanvasPixels> {
     let context = cx.webgl_context(canvas)?;
     cx.with_webgl(context, |context| {
         let alpha = match context.attributes()? {
@@ -1259,8 +1330,11 @@ pub(crate) fn canvas_image<'gc>(
             } => AlphaType::Premultiplied,
             _ => AlphaType::Unpremultiplied,
         };
-        let size = context.size();
-        let pixels = context.read_canvas()?;
-        Some((gfx::ImageData::decoded(size, pixels), alpha))
+        Some(CanvasPixels {
+            size: context.size(),
+            pixels: context.read_canvas()?,
+            alpha,
+            color_space: context.drawing_buffer_color_space(),
+        })
     })
 }

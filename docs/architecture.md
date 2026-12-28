@@ -142,7 +142,7 @@ Renderer 可以是 Browser process 裡的 thread，也可以是自己的 process
 **WebGL 畫的圖不經過 renderer，頁面的 frame 等它**：
 
 - canvas 自己是一層（`compositor` 的 `TextureLayer`，cc 也叫這個名字；`paint` 的 `DisplayItemKind::WebGl`），不經過 raster。做 main frame 時，上次之後有畫的 canvas 送一則 `WebGlMsg::Show`，當場得到圖的號碼（`WebGlPictureId`），不等它畫完；compositor 用這個號碼向 Viz 要圖（`CreateWebGlImage`），之後和其他的 shared image 一樣。畫面上沒有的 canvas 不送，留到看得到的時候。
-- GPU process 裡，網頁畫在 `viz` 的 `DrawingBuffer` 的一張圖上。`Show` 時那張交給 Viz，網頁換一張新的：清成空的，`preserveDrawingBuffer` 時從上一張複製過來。圖是 OpenGL 的樣子，最下面一列在前面，顏色可能沒有乘上 alpha；Viz 畫 quad 時翻過來、乘上去，不多畫一次。`alpha: false` 的圖還是有 alpha，一直是 1，網頁寫不到（兩邊的 device 都收的格式沒有不帶 alpha 的）。網頁綁著自己的 framebuffer 時畫的不算在 canvas 上；交圖、換大小之後綁回網頁的那一個。一個像素有好幾個取樣的 canvas，網頁要讀它時先合成到那張圖上再讀。
+- GPU process 裡，網頁畫在 `viz` 的 `DrawingBuffer` 的一張圖上。`Show` 時那張交給 Viz，網頁換一張新的：清成空的，`preserveDrawingBuffer` 時從上一張複製過來。圖是 OpenGL 的樣子，最下面一列在前面，顏色可能沒有乘上 alpha；Viz 畫 quad 時翻過來、乘上去，不多畫一次。`alpha: false` 的圖還是有 alpha，一直是 1，網頁寫不到（兩邊的 device 都收的格式沒有不帶 alpha 的）。畫布的顏色是 `display-p3` 時（`drawingBufferColorSpace`），也是 Viz 畫 quad 時換算成 sRGB；讀回 renderer 的由 `canvas` 的 `color.rs` 換算。網頁綁著自己的 framebuffer 時畫的不算在 canvas 上；交圖、換大小之後綁回網頁的那一個。一個像素有好幾個取樣的 canvas，網頁要讀它時先合成到那張圖上再讀。
 - 圖還沒畫好，頁面的 frame 可能就到了。IO thread 收到 `Show` 時先答應一張（`PromisedImages`），所以 frame 到的時候一定找得到。用到還沒畫好的圖的 frame 在 `SurfaceManager` 裡是 `pending`，畫好了才換上，沒有時限；畫不出來了（context 不見了）也不再等，那裡是空的。只有那個網頁等：它在等的時候拿不到下一個 `BeginFrame`，別的網頁和瀏覽器的介面照常。（Chromium 是整個 display 等圖的 sync token，因為兩邊在同一條 thread 上輪流畫；Firefox 也是只有那個網頁的 transaction 等。）
 - 圖最後一個用完的地方可能在 `VizCompositorThread`，放掉它要叫驅動做事，所以交給 `CrGpuMain` 去放。
 

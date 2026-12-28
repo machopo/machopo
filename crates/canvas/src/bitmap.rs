@@ -4,7 +4,7 @@
 
 use std::sync::Arc;
 
-use gfx::Size;
+use gfx::{PredefinedColorSpace, Size};
 
 use crate::is_valid_bitmap_size;
 use crate::pixels::{pixel_bytes, premultiply, source_rect, unpremultiply, zeroed_pixels};
@@ -56,6 +56,9 @@ pub struct ImageBitmapOptions {
     pub image_orientation: ImageOrientation,
     pub premultiply_alpha: PremultiplyAlpha,
     pub color_space_conversion: ColorSpaceConversion,
+    /// What its colors are to stand for: of an `ImageBitmap`'s, always the same, which it is
+    /// shown and read by.
+    pub color_space: PredefinedColorSpace,
     /// Optional target width (guaranteed `!= Some(0)` once validated).
     pub resize_width: Option<u32>,
     /// Optional target height (guaranteed `!= Some(0)` once validated).
@@ -202,6 +205,8 @@ pub enum ImageBitmapSourceData {
         data: gfx::ImageData,
         size: (u32, u32),
         premultiplied: bool,
+        /// What its colors stand for: a file's and a blank canvas's are of sRGB.
+        color_space: PredefinedColorSpace,
         origin_clean: bool,
     },
     /// A valid-sized blank canvas whose pixels were not yet allocated.
@@ -237,12 +242,14 @@ impl std::fmt::Debug for ImageBitmapSourceData {
             Self::Pixels {
                 size,
                 premultiplied,
+                color_space,
                 origin_clean,
                 ..
             } => f
                 .debug_struct("Pixels")
                 .field("size", size)
                 .field("premultiplied", premultiplied)
+                .field("color_space", color_space)
                 .field("origin_clean", origin_clean)
                 .finish_non_exhaustive(),
             Self::Blank {

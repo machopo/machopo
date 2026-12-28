@@ -16,7 +16,7 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use gfx::Size;
+use gfx::{PredefinedColorSpace, Size};
 use protocol::SharedBuffer;
 use protocol::viz::{BlendMode, I420Layout, MAX_TEXTURE_SIZE, chroma_size};
 use viz_platform::DeviceNeeds;
@@ -875,6 +875,13 @@ impl GpuContext {
                     QuadShader::Unpremultiplied => {
                         (&self.shader, "fs_unpremultiplied", &self.pipeline_layout)
                     }
+                    QuadShader::DisplayP3(alpha_type) => {
+                        let entry_point = match alpha_type {
+                            AlphaType::Premultiplied => "fs_display_p3",
+                            AlphaType::Unpremultiplied => "fs_unpremultiplied_display_p3",
+                        };
+                        (&self.shader, entry_point, &self.pipeline_layout)
+                    }
                     QuadShader::Video(config) => {
                         let (module, layout) =
                             self.video_shader.get_or_init(|| self.make_video_shader());
@@ -1310,6 +1317,7 @@ fn resource(
         size,
         origin: SurfaceOrigin::TopLeft,
         alpha_type: AlphaType::Premultiplied,
+        color_space: PredefinedColorSpace::Srgb,
         bind_group: bind_group(device, layout, &view, nearest),
         linear_bind_group: Arc::default(),
         view,

@@ -26,7 +26,7 @@
 | 3c 3D 和陣列的 texture、`texStorage`、sampler，從緩衝區上傳和讀到緩衝區；framebuffer 分成讀和畫的、`blitFramebuffer`、MSAA 的 renderbuffer | 完成 | 2026-12-29 |
 | 3d query、sync、transform feedback | 完成 | 2026-12-29 |
 | 3e WebGL 2 的擴充 | 完成 | 2026-12-29 |
-| 3f 畫布和 texture 的 `display-p3` | | |
+| 3f 畫布和 texture 的 `display-p3` | 完成 | 2026-12-29 |
 | 3g Khronos 的 WebGL 2 測試，沒過的修好或說明 | | |
 | 3h fuzz、文件，整段的檢查 | | |
 | 4 `OffscreenCanvas` 和 worker | | |
@@ -394,7 +394,7 @@
 | 沒過的 | 原因 |
 | --- | --- |
 | 用 WebGL 2 的 3 個測試，和 `idlharness` 裡 WebGL 2 的部分 | 第 3 段 |
-| `idlharness`：`WebGLRenderingContext` 沒有 `drawingBufferColorSpace`、`unpackColorSpace`、`drawingBufferFormat`、`drawingBufferStorage` | 第 3 段開始前決定；Chrome 160 都有 |
+| `idlharness`：`WebGLRenderingContext` 沒有 `drawingBufferColorSpace`、`unpackColorSpace`、`drawingBufferFormat`、`drawingBufferStorage` | 前兩個 3f 做了，後兩個不做（決定 12）；Chrome 160 都有 |
 | `drawingBufferToneMapping` | Chromium 也關著（`WebGLToneMapping` 還是 `experimental`），不做 |
 | `label`；`idlharness` 說有兩個成員同名 | 2f 說過；後一個是測試自己的，每個瀏覽器都一樣 |
 
@@ -533,3 +533,21 @@
 **Khronos 的測試**：WebGL 1 一樣過 971 頁裡的 937 頁。WebGL 2 跑了 `conformance` 的 `extensions` 和 `conformance2` 裡除了 `canvas`、`glsl3`、`offscreencanvas`、`samplers`、`textures`、`wasm` 以外的：190 頁全過，包括 pixel local storage 的那一頁。
 
 **mutation test**：143 條，都在 overlay 裡跑，`viz` 和 `gl_angle` 的在 Radeon 和 lavapipe 上都跑。第一輪抓到 137 條。沒抓到的 6 條：4 條補了測試，抓到了（`colorMaskiOES` 的 alpha、一個擴充在 ANGLE 的名稱、把 canvas 的 alpha 填回 1 時只改第一張的遮罩、不該結束 pixel local storage 的呼叫）；2 條是多餘的檢查（context 不見時，之後的每一步本來就什麼都不做），拿掉了。
+
+### 3f（2026-12-29，同一台）
+
+`canvas`、`dom`、`dom_api`、`gl_angle`、`protocol`、`renderer`、`webgl` 的全部測試，`viz`、`dom_js`、`browser`、`shell` 的 WebGL 的測試和 `dom_wasm` 的 `wit` 通過；`viz` 和 `gl_angle` 的也用 lavapipe 跑過。隨機指令顯示卡和 lavapipe 上各 2,400 頁，都過。clippy、`cargo fmt --check`、八個 `sanity.py`、`protocol_overview.py --check` 通過。`createImageBitmap` 也改到了，所以跑了 WPT 的 `html/canvas/element` 的 `manual/imagebitmap`、`pixel-manipulation`、`drawing-images-to-the-canvas` 和 `html/canvas/offscreen/manual`：126 個，都和預期一樣。
+
+**怎麼做的**：網頁說畫布的顏色是 `display-p3` 時，它畫的數字不變，換算在別人要看的時候才做。
+
+- **顯示**：由 Viz 畫 quad 的 shader 換算（`fs_display_p3`、`fs_unpremultiplied_display_p3`），不多畫一次。`readPixels` 是網頁自己的數字，不換算。
+- **讀回來**（`toDataURL`、`toBlob`、畫到 2D 的 canvas）：GPU process 給原本的數字，renderer 換算（`canvas` 的 `color.rs`）。
+- **圖片變成 texture**：先知道來源是哪一種（`display-p3` 的 `ImageData` 和 WebGL 的 canvas、其他的都是 sRGB），和 `unpackColorSpace` 不一樣時換算。`UNPACK_COLORSPACE_CONVERSION_WEBGL` 是 `NONE` 時只有 `<img>` 和 `<video>` 不換算，和 Blink 一樣。
+- **改 `drawingBufferColorSpace` 會清掉畫布**：規範和 Blink 都是這樣。設成一樣的值什麼都不做。
+- **context 不見又回來時兩個屬性都留著**，不見時也能讀寫：它們是網頁那一側的物件記的。
+
+**量到的顏色**：`(204, 77, 51)` 的 `display-p3` 顯示成 `(221, 64, 37)`，和 Chrome 160 一樣。`canvas` 的換算和 `color()` 的換算（`computed_style`）比過 27,000 種顏色，兩個方向都比，最多差半級。
+
+**Khronos 的測試**：它的 texture 頁面會用 `unpackColorSpace` 的兩種值各跑一次（圖片、影片、canvas、`ImageData`、`ImageBitmap`）。WebGL 1 一樣過 971 頁裡的 937 頁。WebGL 2 的 `conformance` 的 `context`、`textures` 和 `conformance2` 的 `canvas`、`context`、`samplers`、`textures` 是 1,115 頁過 956 頁；沒過的 159 頁都不是顏色：SVG 的圖片、用 `OffscreenCanvas` 的 WebGL 當來源的、`exif-orientation`、`immutable-tex-render-feedback`、`tex-image-10bpc`，原因在 2g 和 3c 說過。
+
+**mutation test**：49 條，都在 overlay 裡跑，`viz` 的在 Radeon 和 lavapipe 上都跑。第一輪抓到 43 條。3 條補了測試（最暗的幾級顏色有沒有取最近的、半透明的畫布讀回來時換算前要不要先除以 alpha），抓到了。2 條沒抓到，結果是 shader 要改：顏色比 alpha 大時（網頁拿來做發光的效果，會加在底下的東西上），原本切到和 alpha 一樣大，光就沒了；現在留著，Skia 也是這樣。剩的 1 條是一樣的程式：alpha 是 0 時改除以多小的數，結果都一樣。

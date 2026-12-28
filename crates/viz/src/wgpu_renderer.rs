@@ -19,7 +19,7 @@ use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 use std::time::Duration;
 
 use base::numerics::{f32_from_f64, saturated_cast};
-use gfx::{PointF, RRectF, RectF, Size, Transform};
+use gfx::{PointF, PredefinedColorSpace, RRectF, RectF, Size, Transform};
 use protocol::viz::{
     BlendMode, ChildProcessId, CompositorRenderPass, CopyOutputResult, DecodedPictureId, DrawQuad,
     FilterOperation, GpuInfo, MAX_COPY_OUTPUT_BYTES, MAX_TEXTURE_SIZE, Material, RenderPassId,
@@ -127,6 +127,49 @@ fn fs_unpremultiplied(in: VsOut) -> @location(0) vec4<f32> {
     let coverage = quad_coverage(in.position.xy, in.clip, in.clip_rx, in.clip_ry, in.edges);
     let sampled = textureSample(quad_texture, quad_sampler, in.uv);
     return vec4<f32>(sampled.rgb * sampled.a, sampled.a) * in.color * coverage;
+}
+
+// A color of `display-p3`, as sRGB has it: a more vivid one has more than 1 of something, or
+// would have less than nothing.
+fn srgb_from_display_p3(color: vec3<f32>) -> vec3<f32> {
+    // Both have sRGB's curve.
+    let light = select(
+        pow((color + 0.055) / 1.055, vec3<f32>(2.4)),
+        color / 12.92,
+        color <= vec3<f32>(0.04045),
+    );
+    let of_srgb = max(
+        vec3<f32>(
+            dot(light, vec3<f32>(1.2249402, -0.22494018, 0.0)),
+            dot(light, vec3<f32>(-0.042056955, 1.0420569, 0.0)),
+            dot(light, vec3<f32>(-0.019637555, -0.07863605, 1.0982736)),
+        ),
+        vec3<f32>(0.0),
+    );
+    return select(
+        1.055 * pow(of_srgb, vec3<f32>(1.0 / 2.4)) - 0.055,
+        of_srgb * 12.92,
+        of_srgb <= vec3<f32>(0.0031308),
+    );
+}
+
+@fragment
+fn fs_display_p3(in: VsOut) -> @location(0) vec4<f32> {
+    let coverage = quad_coverage(in.position.xy, in.clip, in.clip_rx, in.clip_ry, in.edges);
+    let sampled = textureSample(quad_texture, quad_sampler, in.uv);
+    // A page may have more of a color than of its alpha, for it to be added to what is
+    // under it. It is here too, even where there is no alpha at all.
+    let alpha = max(sampled.a, 0.0001);
+    let color = srgb_from_display_p3(sampled.rgb / alpha) * alpha;
+    return vec4<f32>(color, sampled.a) * in.color * coverage;
+}
+
+@fragment
+fn fs_unpremultiplied_display_p3(in: VsOut) -> @location(0) vec4<f32> {
+    let coverage = quad_coverage(in.position.xy, in.clip, in.clip_rx, in.clip_ry, in.edges);
+    let sampled = textureSample(quad_texture, quad_sampler, in.uv);
+    let color = srgb_from_display_p3(sampled.rgb);
+    return vec4<f32>(color * sampled.a, sampled.a) * in.color * coverage;
 }
 "#;
 
@@ -815,7 +858,7 @@ pub(crate) enum SurfaceOrigin {
 
 /// Whether a picture's colors are multiplied by their alpha already (Skia's
 /// `SkAlphaType`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum AlphaType {
     Premultiplied,
     Unpremultiplied,
@@ -826,6 +869,7 @@ pub(crate) struct UploadedResource {
     pub(crate) size: Size,
     pub(crate) origin: SurfaceOrigin,
     pub(crate) alpha_type: AlphaType,
+    pub(crate) color_space: PredefinedColorSpace,
     /// Sampled at the nearest texel (a tile), or bilinearly (a canvas's
     /// layer, `nearest_neighbor: false`).
     pub(crate) bind_group: wgpu::BindGroup,
@@ -1113,7 +1157,7 @@ impl GpuSharedImages {
 enum Source {
     /// A 1x1 white texture: a solid color quad, its color the vertices'.
     White,
-    Resource(ResourceId, AlphaType),
+    Resource(ResourceId, AlphaType, PredefinedColorSpace),
     /// The texture a pass drawn before this one in the frame was drawn
     /// into.
     RenderPass(RenderPassId),
@@ -1130,6 +1174,8 @@ pub(crate) enum QuadShader {
     Color,
     /// [`SHADER`]: a texture's color, which isn't multiplied by its alpha.
     Unpremultiplied,
+    /// [`SHADER`]: a texture's color, which is of `display-p3`.
+    DisplayP3(AlphaType),
     /// `video::VIDEO_WGSL`: a video's planes, laid out so, made RGB.
     Video(PlaneConfig),
 }
@@ -1137,7 +1183,10 @@ pub(crate) enum QuadShader {
 impl Source {
     fn shader(self) -> QuadShader {
         match self {
-            Self::Resource(_, AlphaType::Unpremultiplied) => QuadShader::Unpremultiplied,
+            Self::Resource(_, alpha_type, PredefinedColorSpace::DisplayP3) => {
+                QuadShader::DisplayP3(alpha_type)
+            }
+            Self::Resource(_, AlphaType::Unpremultiplied, _) => QuadShader::Unpremultiplied,
             Self::White | Self::Resource(..) | Self::RenderPass(_) => QuadShader::Color,
             Self::Video(_, config) => QuadShader::Video(config),
         }
@@ -3035,7 +3084,7 @@ impl WgpuRenderer {
         let texture = match (override_texture, cmd.source) {
             (Some(texture), _) => Some(texture),
             (None, Source::White) => Some(&self.context.white),
-            (None, Source::Resource(id, _)) => self.resources.get(&id),
+            (None, Source::Resource(id, ..)) => self.resources.get(&id),
             (None, Source::RenderPass(id)) => self
                 .filtered
                 .get(&id)
@@ -3137,7 +3186,7 @@ impl WgpuRenderer {
                         SurfaceOrigin::BottomLeft => upside_down(tex_coord_rect, res.size),
                     };
                     (
-                        Source::Resource(resource_id, res.alpha_type),
+                        Source::Resource(resource_id, res.alpha_type, res.color_space),
                         texels,
                         res.size,
                         nearest_neighbor,

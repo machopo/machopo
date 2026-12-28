@@ -604,8 +604,24 @@ fn an_image_is_taken_as_the_page_wants() {
     let [as_it_is, both] = [false, true].map(|is| Unpack {
         is_flipped: is,
         is_premultiplied: is,
+        color_space: PredefinedColorSpace::Srgb,
+        keeps_files_colors: false,
     });
     assert_eq!(takes(&mut context, to_all(RGBA)), Some(as_it_is));
+    let its = [gl::NONE, gl::BROWSER_DEFAULT_WEBGL].map(|conversion| {
+        let color_space = PredefinedColorSpace::DisplayP3;
+        context.set_unpack_color_space(color_space);
+        context.pixel_store(gl::UNPACK_COLORSPACE_CONVERSION_WEBGL, conversion as i32);
+        let its = Unpack {
+            color_space,
+            keeps_files_colors: conversion == gl::NONE,
+            ..as_it_is
+        };
+        assert_eq!(takes(&mut context, to_all(RGBA)), Some(its));
+        context.set_unpack_color_space(PredefinedColorSpace::Srgb);
+        its
+    });
+    assert_ne!(its[0], its[1]);
     context.pixel_store(gl::UNPACK_FLIP_Y_WEBGL, 1);
     let flipped = Unpack {
         is_flipped: true,

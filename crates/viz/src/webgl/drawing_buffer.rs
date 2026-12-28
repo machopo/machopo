@@ -3,7 +3,7 @@
 
 use std::mem::replace;
 
-use gfx::Size;
+use gfx::{PredefinedColorSpace, Size};
 use gl_angle::{Current, WebGl, gl};
 use protocol::webgl::{DrawingBufferAttributes, Limits};
 
@@ -22,6 +22,8 @@ pub(super) struct DrawingBuffer {
     pictures: Pictures,
     /// Has the colors that are shown next.
     picture: Picture,
+    /// What those stand for.
+    color_space: PredefinedColorSpace,
     /// What the page draws to, unless it has bound one of its own.
     framebuffer: u32,
     /// The page's own that it draws to and that it reads, while one is bound for that.
@@ -158,6 +160,7 @@ impl DrawingBuffer {
             size,
             pictures,
             picture,
+            color_space: PredefinedColorSpace::default(),
             framebuffer,
             draws_to: None,
             reads_from: None,
@@ -341,6 +344,17 @@ impl DrawingBuffer {
         Ok(())
     }
 
+    /// The canvas's colors stand for those of `color_space` from now on, and there is nothing
+    /// on it, as after a [`resize`](Self::resize).
+    pub(super) fn set_color_space(
+        &mut self,
+        gl: &mut Current<'_>,
+        color_space: PredefinedColorSpace,
+    ) -> Result<(), Over> {
+        self.color_space = color_space;
+        self.resize(gl, self.size)
+    }
+
     /// What the page drew till now, for Viz to show, and it goes on with another picture.
     /// None if Viz has lost the device that it is on.
     pub(super) fn show(&mut self, gl: &mut Current<'_>) -> Result<Option<SharedImageHandle>, Over> {
@@ -354,7 +368,7 @@ impl DrawingBuffer {
             gl.copy_texture(self.picture.texture(), next.texture(), width, height);
         }
         let drawn = replace(&mut self.picture, next);
-        let shown = self.pictures.show(gl, drawn);
+        let shown = self.pictures.show(gl, drawn, self.color_space);
         self.draw_to_picture(gl)?;
         if !self.attributes.is_preserved {
             self.clear(gl);
@@ -882,6 +896,96 @@ pub(super) mod tests {
                 }
             }
         }
+    }
+
+    /// They are shown as the screen has them, which is of sRGB, and read as they are.
+    #[test]
+    fn a_canvass_colors_are_of_its_color_space() {
+        use PredefinedColorSpace::{DisplayP3, Srgb};
+        let _gpu = drawing_tests::gpu();
+        with_angle(|display| {
+            let mut viz = Viz::new();
+            let half = [204.0, 77.0, 51.0, 102.0].map(|byte: f32| byte / 255.0);
+            let [red, green, blue, alpha] = half;
+            for bits in 0..16 {
+                let buffer = DrawingBufferAttributes {
+                    alpha: bits & 1 != 0,
+                    premultiplied_alpha: bits & 2 != 0,
+                    antialias: bits & 4 != 0,
+                    is_preserved: bits & 8 != 0,
+                    ..Default::default()
+                };
+                let version = WebGlVersion::Two;
+                let (mut context, _) = new(display, &viz.images, version, SIZE, buffer);
+                let context = &mut context;
+                let is_multiplied = buffer.alpha && buffer.premultiplied_alpha;
+                let color = if is_multiplied {
+                    [red * alpha, green * alpha, blue * alpha, alpha]
+                } else {
+                    half
+                };
+                let drawn = [clear_color(color), CLEAR];
+                let mut shows = |display: &mut Display, context: &mut Context, blue| {
+                    let image = context.show(display).unwrap().unwrap();
+                    super::tests::color(&mut viz, &image, Color::rgb(0, 0, blue))
+                };
+                // Over black it is as much darker as it has less alpha.
+                let seen = |color: [u8; 3]| {
+                    let times = if buffer.alpha { alpha } else { 1.0 };
+                    let [red, green, blue] = color.map(|byte| (f32::from(byte) * times) as u8);
+                    [red, green, blue, 255]
+                };
+                let is = |is: [u8; 4], wanted: [u8; 4]| {
+                    let mut both = is.iter().zip(wanted);
+                    let is_near = both.all(|(is, wanted)| is.abs_diff(wanted) <= 2);
+                    assert!(is_near, "{buffer:?}: {is:?}, not {wanted:?}");
+                };
+                run(display, context, &drawn);
+                is(shows(display, context, 0), seen([204, 77, 51]));
+
+                // There is nothing on it once they are of another, nor what the page had.
+                run(display, context, &drawn);
+                run(
+                    display,
+                    context,
+                    &[Command::DrawingBufferColorSpace(DisplayP3)],
+                );
+                let nothing = pixels(display, context);
+                assert_eq!(nothing[..3], [0; 3], "{buffer:?}");
+                is(shows(display, context, 0), [0, 0, 0, 255]);
+
+                // Of each picture that it has since: some of them were shown before.
+                for _ in 0..4 {
+                    run(display, context, &drawn);
+                    let read = pixels(display, context);
+                    let wanted = color.map(|part| (part * 255.0) as u8);
+                    is(
+                        [read[0], read[1], read[2], 0],
+                        [wanted[0], wanted[1], wanted[2], 0],
+                    );
+                    is(shows(display, context, 0), seen([221, 64, 37]));
+                }
+                // What has more of a color than of its alpha is added to what is under it.
+                if is_multiplied {
+                    for (alpha, blue) in [(0.0, 200), (0.25, 150)] {
+                        let red = clear_color([0.5, 0.0, 0.0, alpha]);
+                        run(display, context, &[red, CLEAR]);
+                        is(shows(display, context, 200), [139, 0, blue, 255]);
+                    }
+                }
+                // A larger one is as well.
+                run(display, context, &[resize(Size::new(9, 9)), resize(SIZE)]);
+                run(display, context, &drawn);
+                is(shows(display, context, 0), seen([221, 64, 37]));
+
+                run(display, context, &[Command::DrawingBufferColorSpace(Srgb)]);
+                for _ in 0..4 {
+                    run(display, context, &drawn);
+                    is(shows(display, context, 0), seen([204, 77, 51]));
+                }
+                assert_eq!(error(display, context), gl::GL_NO_ERROR);
+            }
+        });
     }
 
     /// Of the pictures that it had, only the one that it draws on is in the context: a

@@ -1461,6 +1461,14 @@ pub struct ImageData {
     pub frame_index: u32,
 }
 
+/// What the numbers of a canvas's colors stand for (HTML's `PredefinedColorSpace`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum PredefinedColorSpace {
+    #[default]
+    Srgb,
+    DisplayP3,
+}
+
 /// What the alpha of RGBA pixels has done to their colors (Skia's `SkAlphaType`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AlphaType {
