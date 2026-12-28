@@ -147,8 +147,9 @@ fn timers_keep_their_callbacks_through_gcs() {
     env.minor_gc();
     env.minor_gc();
     env.full_gc();
-    let at = env.next_timer().unwrap() + 50.0;
-    assert_eq!(env.run_timers(Some(at)), 2);
+    // Later than the clock is by now, however long the GCs took: an interval that is
+    // due again by the clock runs again.
+    assert_eq!(env.run_timers(Some(1e6)), 2);
     assert_eq!(env.eval("log.join()"), "kept,i");
 }
 

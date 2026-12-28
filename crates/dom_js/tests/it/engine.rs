@@ -406,7 +406,9 @@ fn platform_tasks_through_the_engine_by_priority() {
             break;
         }
     }
-    assert_eq!(asked, [Low], "the scavenge ahead of need");
+    // One task or, as V8 collects the young generation some other ways, two.
+    assert!(!asked.is_empty(), "the scavenge ahead of need");
+    assert!(asked.iter().all(|&priority| priority == Low), "{asked:?}");
     assert!(!engine.run_platform_tasks(Normal));
     assert!(engine.run_platform_tasks(Low));
 

@@ -14,7 +14,7 @@ fn an_idle_period_runs_the_callbacks_requested_before_it() {
     let mut page = Page::new("https://example.test/");
     assert_eq!(
         page.eval(
-            "var log = []; var a = requestIdleCallback(d => log.push(['a', d instanceof IdleDeadline, d.didTimeout, d.timeRemaining() > 40, d.timeRemaining() <= 50].join())); \
+            "var log = []; var left; var a = requestIdleCallback(d => { left = d.timeRemaining(); log.push(['a', d instanceof IdleDeadline, d.didTimeout].join()); }); \
              var b = requestIdleCallback(() => log.push('b')); cancelIdleCallback(b); cancelIdleCallback(99); \
              requestIdleCallback(() => { log.push('c'); requestIdleCallback(() => log.push('e')); throw new Error('thrown'); }); \
              addEventListener('error', e => log.push(e.message)); \
@@ -32,11 +32,9 @@ fn an_idle_period_runs_the_callbacks_requested_before_it() {
     assert!(page.engine.has_runnable_idle_callback());
     let deadline = Instant::now() + Duration::from_millis(50);
     assert!(page.engine.run_idle_callback(deadline));
-    assert_eq!(
-        page.eval("log.join(' ')"),
-        "a,true,false,true,true",
-        "one at a time"
-    );
+    let least = left_till(deadline);
+    assert_eq!(page.eval("log.join(' ')"), "a,true,false", "one at a time");
+    assert_eq!(page.eval(&format!("left > {least} && left <= 50")), "true");
     assert!(page.engine.run_idle_callback(deadline));
     assert!(
         !page.engine.run_idle_callback(deadline),
@@ -44,7 +42,7 @@ fn an_idle_period_runs_the_callbacks_requested_before_it() {
     );
     assert_eq!(
         page.eval("log.join(' ')"),
-        "a,true,false,true,true c Uncaught Error: thrown"
+        "a,true,false c Uncaught Error: thrown"
     );
     assert!(page.engine.has_idle_callbacks());
     page.engine.start_idle_period();
@@ -61,23 +59,29 @@ fn an_idle_period_runs_the_callbacks_requested_before_it() {
     assert_eq!(page.eval("d.timeRemaining()"), "0");
 }
 
+/// What is left till `deadline`, in milliseconds, and one of the clock's steps
+/// (100 µs) less: a callback that ran before this was told more, however slow the
+/// machine is.
+fn left_till(deadline: Instant) -> f64 {
+    let left = deadline.saturating_duration_since(Instant::now());
+    left.as_secs_f64() * 1000.0 - 0.1
+}
+
 /// A deadline off the 100 µs grid (as the next frame's is, while frames
 /// are drawn): the time left on the grid, never past it (WPT's
-/// `deadline-max-rAF`: not 16.7 of 16.67). 50.067 ms ahead, not a
-/// frame's 16.67: the check of how much is left allows 10 ms between the
-/// deadline taken and the script reading it, which a loaded machine
-/// (the crate's tests on every core) took past 1.67 ms.
+/// `deadline-max-rAF`: not 16.7 of 16.67).
 #[test]
 fn the_time_remaining_is_never_past_the_deadline() {
     let mut page = Page::new("https://example.test/");
     page.eval("var r; requestIdleCallback(d => { r = d.timeRemaining(); }); 0");
     page.engine.start_idle_period();
-    assert!(
-        page.engine
-            .run_idle_callback(Instant::now() + Duration::from_micros(50_067))
-    );
+    let deadline = Instant::now() + Duration::from_micros(50_067);
+    assert!(page.engine.run_idle_callback(deadline));
+    let least = left_till(deadline);
     assert_eq!(
-        page.eval("[r <= 50.067, r > 40, Math.abs(r * 10 - Math.round(r * 10)) < 1e-9].join()"),
+        page.eval(&format!(
+            "[r <= 50.067, r > {least}, Math.abs(r * 10 - Math.round(r * 10)) < 1e-9].join()"
+        )),
         "true,true,true"
     );
 }
