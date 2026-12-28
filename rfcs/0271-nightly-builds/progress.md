@@ -17,8 +17,8 @@
 | 3c 建 `nightly-builds`，試著發佈一次，確認完刪掉 | ✅ | 2026-12-28 |
 | 3d 接回 `main` | ✅ | 2026-12-28 |
 | 3e 第一次真的發佈，下載頁上線，打開排程 | ✅ 排程還沒有自己跑過 | 2026-12-28 |
-| 4a macOS 的簽章和 notarization | 🚧 `dist.py sign` 寫好了，打包改成有 hardened runtime 的；2026-12-28 在另一台 runner 上真的簽過、公證過一次，沒有發佈。之後改成在編它的那一台簽，還沒有跑過 | |
-| 4b Windows 的簽章 | 4a 做好之後 | |
+| 4a macOS 的簽章和 notarization | ✅ 每天的排程也簽。更新後 Keychain 還問不問密碼還沒有試 | 2026-12-28 |
+| 4b Windows 的簽章 | 還沒開始，先問 Certum 准不准程式自動登入 | |
 
 ## 驗收
 
@@ -101,4 +101,6 @@
 - **兩種執行分開排**：只試的和要發佈的原本在同一個 concurrency group，手動試一次會取消正在編的那天的 Release；現在各排各的。
 - **第一次真的簽**（2026-12-28，`7d6611a2`，從 `nightly-builds` 手動開始，run 52222531544，不發佈）：排到機器之後一次就過。簽章加公證 58 秒，Gatekeeper 對 dmg 和裡面的 `.app` 都說 `Notarized Developer ID`，簽完的試跑也過。environment 的秘密傳得進被呼叫的 workflow，公開的 log 裡秘密都是 `***`，也沒有本名。簽好的檔案抓回來看：`.app` 和 dmg 都是 Developer ID Application（G2）簽的、有時間戳，dmg 上有 ticket，entitlement 就是那兩個。
 - **簽章的機器很難排**：同一次執行裡，簽章的 job 連續三次各等 15 分鐘沒有 macOS 的 runner，被取消，第四次馬上排到。GitHub 的說明是 arm64 的 macOS 機器不夠。同一天編譯的兩次都等了 5 分鐘排到。所以改成在編它的那一台簽（已決定的事項第 11 條）。
-- **沒有試的**：從瀏覽器下載之後第一次打開；更新後 Keychain 還問不問密碼；GPU 解碼和真的視窗在 hardened runtime 底下；簽好的真的發佈一次。
+- **第一個簽過的 Release**（2026-12-28，`321a2a2f`，從 `nightly-builds` 手動開始，run 52234905796）：在編它的那一台簽，第一次就過，從開始到發佈 46 分鐘。macOS 等了 10 分鐘排到機器、編了 33 分鐘、簽章加公證 62 秒，簽完的試跑也過。Windows 和 Linux 的 job 不在 `signing` 裡，照樣跑。從下載頁的連結抓回來對過：七個檔案和 `SHA256SUMS` 一致，`.app` 和 dmg 都是 Developer ID Application 簽的，dmg 上有 ticket；下載頁自己換成了這一版的日期、commit 和 SHA-256。
+- **在真的 Mac 上**（2026-12-28，人試的）：從下載頁用瀏覽器下載那一個 Release，拖進「應用程式」再打開，只問一次要不要開就開了，不用到「系統設定」放行。下載頁的 macOS 說明跟著改了，拿掉「Open Anyway」的兩步。
+- **沒有試的**：更新後 Keychain 還問不問密碼（要等下一個 Release）；GPU 解碼在 hardened runtime 底下。

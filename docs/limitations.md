@@ -17,7 +17,7 @@
 - **同一個 profile 同時只能開一個 machopo**：已經有一個開著時，再開的那個在終端機印出原因就結束，不像 Chrome 交給開著的那個開新分頁。從檔案總管、Finder 或桌面打開的看不到那一行，看起來什麼都沒發生；其他啟動失敗的原因也一樣，要從終端機跑才看得到。要同時開兩個，用 `--user-data-dir` 給其中一個別的資料夾。編給人下載的和自己編的用同一個 profile，也算在內。
 - Windows 11 24H2 之前，從檔案總管打開 machopo 時會多一個 console 視窗，關掉它 machopo 也跟著結束：讓它不出現的設定（執行檔的 manifest 的 `consoleAllocationPolicy`）舊的系統不認得。
 - 編給人下載的 machopo 不會自己更新，也不會說有新的版本：要到 https://machopo.org/download/ 再下載一次。
-- 編給人下載的 machopo 沒有開發者的簽章：macOS 上第一次打開要到「系統設定 → 隱私權與安全性」放行；Windows 的 SmartScreen 會警告，要選「仍要執行」；Windows 11 開著 Smart App Control（智慧型應用程式控制）時直接擋下來，不能只放行它一個。自己編的在 Smart App Control 底下也可能被擋。
+- 編給 Windows 上的人下載的 machopo 沒有開發者的簽章（macOS 的有，Apple 也公證過）：SmartScreen 會警告，要選「仍要執行」；Windows 11 開著 Smart App Control（智慧型應用程式控制）時直接擋下來，不能只放行它一個。自己編的在 Smart App Control 底下也可能被擋。
 - 編給人下載的 machopo 在 Windows 上，panic 的 backtrace 沒有函式的名字（在另外的 `.pdb` 裡）；檔案和行號照樣有。
 - `ipc` 在 Linux 上的共用記憶體要 Linux 5.1 以上才完整：「建的一端寫、對方只能讀」的 region 靠 `F_SEAL_FUTURE_WRITE`，更舊的 kernel 上建不出來（大的資料會留在訊息裡）。6.3 之前的 kernel 沒有 `MFD_NOEXEC_SEAL`，region 沒有封住「不能執行」。兩種舊的 kernel 上都沒有跑過（`docs/test-gaps.md`）。
 - workspace 不能把 `panic` 設成 `abort`：圖片的 decoder（`image` crate）自己說碰到惡意的檔案可能 panic，`raster` 用 `catch_unwind` 把 panic 當成解不開的圖片；改成 abort 的話，一張壞圖會讓整個 process 結束。`catch_unwind` 接不住無窮迴圈和 stack overflow。 raster 接住 playback 的 panic（「Paint 和 raster」）也靠 unwind。
