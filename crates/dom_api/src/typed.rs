@@ -12621,20 +12621,11 @@ impl ArgType for ImageBitmapSource {
     type Param<'a, 'gc, T: FrontTypes + 'a> = ImageBitmapSourceParam<'gc>;
 
     fn take<F: Front>(front: &mut F, index: usize) -> Option<ImageBitmapSourceTaken<F::Node>> {
-        if let Some(node) = front.object_if::<dom::Node>(index) {
-            return Some(ImageBitmapSourceTaken::Node(node));
-        }
-        if let Some(target) = front.object_if::<dom::EventTargetImpl>(index) {
-            return Some(ImageBitmapSourceTaken::EventTarget(target));
-        }
-        if let Some(bitmap) = front.object_if::<dom::ImageBitmap>(index) {
-            return Some(ImageBitmapSourceTaken::ImageBitmap(bitmap));
+        if let Some(source) = take_tex_image_source(front, index) {
+            return Some(source);
         }
         if let Some(blob) = front.object_if::<dom::Blob>(index) {
             return Some(ImageBitmapSourceTaken::Blob(blob));
-        }
-        if let Some(image_data) = front.object_if::<dom::ImageData>(index) {
-            return Some(ImageBitmapSourceTaken::ImageData(image_data));
         }
         front.throw(image_bitmap_source_error(index));
         None
@@ -12646,36 +12637,97 @@ impl ArgType for ImageBitmapSource {
         taken: &'a ImageBitmapSourceTaken<O::Node>,
         index: usize,
     ) -> Result<ImageBitmapSourceParam<'gc>, ApiError> {
-        match taken {
-            ImageBitmapSourceTaken::Node(node) => {
-                let node = op.node(cx, node);
-                if cx.is_img(node) || cx.is_video(node) || cx.is_canvas(node) {
-                    return Ok(ImageBitmapSourceParam::Node(node));
-                }
+        image_bitmap_source_param(op, cx, taken).ok_or_else(|| image_bitmap_source_error(index))
+    }
+}
+
+/// An [`ImageBitmapSource`] that no node or event target of another kind is.
+fn image_bitmap_source_param<'gc, O: OpFront>(
+    op: &mut O,
+    cx: &ApiCx<'_, 'gc>,
+    taken: &ImageBitmapSourceTaken<O::Node>,
+) -> Option<ImageBitmapSourceParam<'gc>> {
+    Some(match taken {
+        ImageBitmapSourceTaken::Node(node) => {
+            let node = op.node(cx, node);
+            if !cx.is_img(node) && !cx.is_video(node) && !cx.is_canvas(node) {
+                return None;
             }
-            ImageBitmapSourceTaken::EventTarget(target) => {
-                let target = op.object::<dom::EventTargetImpl>(cx, target);
-                if cx.is_offscreen_canvas(target) {
-                    return Ok(ImageBitmapSourceParam::Offscreen(target));
-                }
-            }
-            ImageBitmapSourceTaken::ImageBitmap(bitmap) => {
-                return Ok(ImageBitmapSourceParam::ImageBitmap(
-                    op.object::<dom::ImageBitmap>(cx, bitmap),
-                ));
-            }
-            ImageBitmapSourceTaken::Blob(blob) => {
-                return Ok(ImageBitmapSourceParam::Blob(
-                    op.object::<dom::Blob>(cx, blob),
-                ));
-            }
-            ImageBitmapSourceTaken::ImageData(image_data) => {
-                return Ok(ImageBitmapSourceParam::ImageData(
-                    op.object::<dom::ImageData>(cx, image_data),
-                ));
-            }
+            ImageBitmapSourceParam::Node(node)
         }
-        Err(image_bitmap_source_error(index))
+        ImageBitmapSourceTaken::EventTarget(target) => {
+            let target = op.object::<dom::EventTargetImpl>(cx, target);
+            if !cx.is_offscreen_canvas(target) {
+                return None;
+            }
+            ImageBitmapSourceParam::Offscreen(target)
+        }
+        ImageBitmapSourceTaken::ImageBitmap(bitmap) => {
+            ImageBitmapSourceParam::ImageBitmap(op.object::<dom::ImageBitmap>(cx, bitmap))
+        }
+        ImageBitmapSourceTaken::Blob(blob) => {
+            ImageBitmapSourceParam::Blob(op.object::<dom::Blob>(cx, blob))
+        }
+        ImageBitmapSourceTaken::ImageData(image_data) => {
+            ImageBitmapSourceParam::ImageData(op.object::<dom::ImageData>(cx, image_data))
+        }
+    })
+}
+
+/// WebGL's `TexImageSource`: an [`ImageBitmapSource`] that isn't a `Blob`.
+pub struct TexImageSource;
+
+fn take_tex_image_source<F: Front>(
+    front: &mut F,
+    index: usize,
+) -> Option<ImageBitmapSourceTaken<F::Node>> {
+    if let Some(node) = front.object_if::<dom::Node>(index) {
+        return Some(ImageBitmapSourceTaken::Node(node));
+    }
+    if let Some(target) = front.object_if::<dom::EventTargetImpl>(index) {
+        return Some(ImageBitmapSourceTaken::EventTarget(target));
+    }
+    if let Some(bitmap) = front.object_if::<dom::ImageBitmap>(index) {
+        return Some(ImageBitmapSourceTaken::ImageBitmap(bitmap));
+    }
+    let image_data = front.object_if::<dom::ImageData>(index)?;
+    Some(ImageBitmapSourceTaken::ImageData(image_data))
+}
+
+fn tex_image_source_error(index: usize) -> ApiError {
+    ApiError::type_error(format!(
+        "parameter {} is not of type '(ImageBitmap or ImageData or HTMLImageElement or HTMLCanvasElement or HTMLVideoElement or OffscreenCanvas)'.",
+        index.saturating_add(1)
+    ))
+}
+
+impl ArgType for TexImageSource {
+    const DESC: TypeDesc = TypeDesc::Union(&[
+        "ImageBitmap",
+        "ImageData",
+        "HTMLImageElement",
+        "HTMLCanvasElement",
+        "HTMLVideoElement",
+        "OffscreenCanvas",
+    ]);
+    type Taken<T: FrontTypes> = ImageBitmapSourceTaken<T::Node>;
+    type Param<'a, 'gc, T: FrontTypes + 'a> = ImageBitmapSourceParam<'gc>;
+
+    fn take<F: Front>(front: &mut F, index: usize) -> Option<ImageBitmapSourceTaken<F::Node>> {
+        let source = take_tex_image_source(front, index);
+        if source.is_none() {
+            front.throw(tex_image_source_error(index));
+        }
+        source
+    }
+
+    fn param<'a, 'gc, O: OpFront + 'a>(
+        op: &mut O,
+        cx: &ApiCx<'_, 'gc>,
+        taken: &'a ImageBitmapSourceTaken<O::Node>,
+        index: usize,
+    ) -> Result<ImageBitmapSourceParam<'gc>, ApiError> {
+        image_bitmap_source_param(op, cx, taken).ok_or_else(|| tex_image_source_error(index))
     }
 }
 

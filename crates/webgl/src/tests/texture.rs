@@ -502,3 +502,175 @@ fn a_large_image_goes_in_pieces() {
     ];
     assert_eq!(told, wanted);
 }
+
+/// What `context` sends for `source`, `of` being as large: by `texImage2D`, and by
+/// `texSubImage2D` at 3, 5.
+fn uploaded_source(
+    context: &mut Context,
+    gpu: &Fake,
+    of: Image,
+    pixels: &[u8],
+    is_flipped: bool,
+) -> Vec<String> {
+    let source = Source { pixels, is_flipped };
+    context.tex_image_2d_of(of, RGBA, source);
+    context.tex_sub_image_2d_of(of, [3, 5], source);
+    context.send();
+    gpu.told()
+}
+
+/// Pixels that a page has as an image are had as each format wants them.
+#[test]
+fn an_image_is_packed_as_its_format() {
+    let (mut context, gpu, _its) = bound();
+    let short = |packed: u16| packed.to_ne_bytes().to_vec();
+    let bytes = gl::UNSIGNED_BYTE;
+    // Two rows of one.
+    let pixels = [0x81, 0x92, 0xF3, 0xC4, 0x7F, 0x03, 0x08, 0x40];
+    for (format, kind, [first, second]) in [
+        (gl::ALPHA, bytes, [vec![0xC4], vec![0x40]]),
+        (gl::LUMINANCE, bytes, [vec![0x81], vec![0x7F]]),
+        (
+            gl::LUMINANCE_ALPHA,
+            bytes,
+            [vec![0x81, 0xC4], vec![0x7F, 0x40]],
+        ),
+        (
+            gl::RGB,
+            bytes,
+            [vec![0x81, 0x92, 0xF3], vec![0x7F, 0x03, 0x08]],
+        ),
+        (
+            gl::RGBA,
+            bytes,
+            [pixels[..4].to_vec(), pixels[4..].to_vec()],
+        ),
+        (
+            gl::RGB,
+            gl::UNSIGNED_SHORT_5_6_5,
+            [short(0x849E), short(0x7801)],
+        ),
+        (
+            gl::RGBA,
+            gl::UNSIGNED_SHORT_4_4_4_4,
+            [short(0x89FC), short(0x7004)],
+        ),
+        (
+            gl::RGBA,
+            gl::UNSIGNED_SHORT_5_5_5_1,
+            [short(0x84BD), short(0x7802)],
+        ),
+    ] {
+        let of = image(1, 2, format, kind);
+        for is_flipped in [false, true] {
+            let told = uploaded_source(&mut context, &gpu, of, &pixels, is_flipped);
+            let packed = if is_flipped {
+                [&second[..], &first].concat()
+            } else {
+                [&first[..], &second].concat()
+            };
+            let wanted = [
+                format!("TexImage2D All [1, 2] {packed:?}"),
+                format!("TexSubImage2D All [3, 5] [1, 2] {packed:?}"),
+            ];
+            assert_eq!(told, wanted, "{format:#x} {kind:#x} {is_flipped}");
+        }
+    }
+    assert_eq!(errors(&mut context), NONE);
+}
+
+/// `pixelStorei` says how it is to be made, and is asked before it is.
+#[test]
+fn an_image_is_taken_as_the_page_wants() {
+    let (mut context, gpu, _its) = bound();
+    let takes = |context: &mut Context, internal| {
+        context.takes_source(FLAT, internal, gl::RGBA, gl::UNSIGNED_BYTE)
+    };
+    let [as_it_is, both] = [false, true].map(|is| Unpack {
+        is_flipped: is,
+        is_premultiplied: is,
+    });
+    assert_eq!(takes(&mut context, Some(RGBA)), Some(as_it_is));
+    context.pixel_store(gl::UNPACK_FLIP_Y_WEBGL, 1);
+    let flipped = Unpack {
+        is_flipped: true,
+        ..as_it_is
+    };
+    assert_eq!(takes(&mut context, None), Some(flipped));
+    context.pixel_store(gl::UNPACK_PREMULTIPLY_ALPHA_WEBGL, 1);
+    assert_eq!(takes(&mut context, None), Some(both));
+    // Which is for who makes it: what it is by now is what is uploaded.
+    let of = image(1, 1, gl::RGBA, gl::UNSIGNED_BYTE);
+    let told = uploaded_source(&mut context, &gpu, of, &[200, 100, 50, 0], false);
+    assert_eq!(told[0], "TexImage2D All [1, 1] [200, 100, 50, 0]");
+    assert_eq!(errors(&mut context), NONE);
+
+    for (target, internal, format, kind, error) in [
+        (CUBE, None, gl::RGBA, gl::UNSIGNED_BYTE, gl::INVALID_ENUM),
+        (
+            FACE,
+            None,
+            gl::RGBA,
+            gl::UNSIGNED_BYTE,
+            gl::INVALID_OPERATION,
+        ),
+        (
+            FLAT,
+            Some(FLAT.cast_signed()),
+            gl::RGBA,
+            gl::UNSIGNED_BYTE,
+            gl::INVALID_VALUE,
+        ),
+        (FLAT, None, FLAT, gl::UNSIGNED_BYTE, gl::INVALID_ENUM),
+        (FLAT, None, gl::RGBA, gl::FLOAT, gl::INVALID_ENUM),
+        (
+            FLAT,
+            None,
+            gl::RGB,
+            gl::UNSIGNED_SHORT_4_4_4_4,
+            gl::INVALID_OPERATION,
+        ),
+    ] {
+        assert_eq!(context.takes_source(target, internal, format, kind), None);
+        assert_eq!(errors(&mut context), [error], "{target} {format} {kind}");
+    }
+    context.send();
+    gpu.told();
+    for at in [[-1, 0], [0, -1]] {
+        let pixels = &[0; 4];
+        let source = Source {
+            pixels,
+            is_flipped: false,
+        };
+        context.tex_sub_image_2d_of(of, at, source);
+        assert_eq!(errors(&mut context), [gl::INVALID_VALUE]);
+    }
+    // It isn't as large as it says, or there is nothing of it.
+    for (width, height, len) in [(1, 1, 3), (1, 1, 8), (0, 1, 0), (1, 0, 0), (-1, 1, 4)] {
+        let of = image(width, height, gl::RGBA, gl::UNSIGNED_BYTE);
+        let told = uploaded_source(&mut context, &gpu, of, &[0; 8][..len], false);
+        assert_eq!(told, [""; 0], "{width} {height} {len}");
+        assert_eq!(errors(&mut context), [gl::INVALID_VALUE]);
+    }
+    gpu.process().is_lost = true;
+    assert!(context.is_lost_now());
+    assert_eq!(takes(&mut context, None), None);
+}
+
+/// It goes in pieces as an array does, of as many of its own rows.
+#[test]
+fn a_large_source_goes_in_pieces() {
+    let (mut context, gpu, _its) = bound();
+    let pixels: Vec<u8> = (0..257_u32).flat_map(|row| [row as u8; 512 * 4]).collect();
+    let of = image(512, 257, gl::ALPHA, gl::UNSIGNED_BYTE);
+    let told = uploaded_source(&mut context, &gpu, of, &pixels, true);
+    let part = 512 * 256;
+    let wanted = [
+        "TexImage2D First [512, 257] None".to_owned(),
+        format!("TexSubImage2D Next [0, 0] [512, 256] {part} from 0 to 1"),
+        "TexSubImage2D Next [0, 256] [512, 1] 512 from 0 to 0".to_owned(),
+        format!("TexSubImage2D First [3, 6] [512, 256] {part} from 255 to 0"),
+        "TexSubImage2D Next [3, 5] [512, 1] 512 from 0 to 0".to_owned(),
+    ];
+    assert_eq!(told, wanted);
+}

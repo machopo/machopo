@@ -1461,6 +1461,17 @@ pub struct ImageData {
     pub frame_index: u32,
 }
 
+/// What the alpha of RGBA pixels has done to their colors (Skia's `SkAlphaType`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AlphaType {
+    /// There is none: each is 255.
+    Opaque,
+    /// They are multiplied by it.
+    Premultiplied,
+    /// They are as they are without it.
+    Unpremultiplied,
+}
+
 /// Where an image's file or pixels are.
 #[derive(Clone)]
 enum ImageSource {

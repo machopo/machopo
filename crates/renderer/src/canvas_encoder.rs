@@ -345,11 +345,9 @@ pub(crate) fn encode_bitmap(bitmap: &ExportBitmap, encoding: ImageEncoding) -> O
     let pixels = bitmap.pixels.as_bytes();
     let size = gfx::Size::new(bitmap.size.0, bitmap.size.1);
     match encoding {
-        ImageEncoding::Png => raster::encode_png(pixels, size, bitmap.opaque),
-        ImageEncoding::Jpeg { quality } => {
-            raster::encode_jpeg(pixels, size, bitmap.opaque, quality)
-        }
-        ImageEncoding::Webp => raster::encode_webp(pixels, size, bitmap.opaque),
+        ImageEncoding::Png => raster::encode_png(pixels, size, bitmap.alpha),
+        ImageEncoding::Jpeg { quality } => raster::encode_jpeg(pixels, size, bitmap.alpha, quality),
+        ImageEncoding::Webp => raster::encode_webp(pixels, size, bitmap.alpha),
     }
 }
 

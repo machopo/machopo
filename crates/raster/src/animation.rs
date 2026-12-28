@@ -1469,8 +1469,12 @@ pub(crate) mod tests {
     #[test]
     fn still_images_return_none_for_animation_info_and_nonzero_frames() {
         use crate::image_decode::tests::{AVIF, GIF, JPEG, PNG};
-        let webp =
-            crate::encode_webp(&[0, 128, 0, 255].repeat(4 * 2), Size::new(4, 2), true).unwrap();
+        let webp = crate::encode_webp(
+            &[0, 128, 0, 255].repeat(4 * 2),
+            Size::new(4, 2),
+            gfx::AlphaType::Opaque,
+        )
+        .unwrap();
         for (name, bytes) in [
             ("png", PNG),
             ("jpeg", JPEG),

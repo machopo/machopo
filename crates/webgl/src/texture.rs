@@ -6,7 +6,9 @@ use protocol::webgl::{Data, MAX_DATA_BYTES, Numbers, Part, TextureId};
 
 use crate::object::Object;
 use crate::parameter::Kind;
-use crate::pixels::{ArrayKind, Layout, Rows, bytes_of_a_pixel, is_format, is_kind, premultiply};
+use crate::pixels::{
+    ArrayKind, Change, Layout, Rows, bytes_of_a_pixel, from_rgba, is_format, is_kind, premultiply,
+};
 use crate::{Command, Context, Parameter, gl};
 
 /// A `WebGLTexture`.
@@ -103,6 +105,24 @@ pub struct Image {
     pub format: u32,
     /// How the parts of a pixel are: WebGL's `type`.
     pub kind: u32,
+}
+
+/// An image that a page gives a texture, rather than an array (`TexImageSource`).
+#[derive(Debug, Clone, Copy)]
+pub struct Source<'a> {
+    /// Of RGBA, a byte each, one after another with nothing between them: the top row is the
+    /// first. Their alpha is as [`Unpack`] says.
+    pub pixels: &'a [u8],
+    /// The texture's first row is the image's last.
+    pub is_flipped: bool,
+}
+
+/// How a page wants what it gives a texture to be taken (`pixelStorei`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Unpack {
+    pub is_flipped: bool,
+    /// Its colors are to be multiplied by its alpha, and else not to be.
+    pub is_premultiplied: bool,
 }
 
 /// An array of a page's: of which kind, and its bytes.
@@ -303,7 +323,7 @@ impl Context {
         if !is_format(internal_format.cast_unsigned()) {
             return self.fail(gl::INVALID_VALUE);
         }
-        let Some(pixel) = self.pixel_of(&image) else {
+        let Some(pixel) = self.pixel_of(image.format, image.kind) else {
             return;
         };
         let rows = match pixels {
@@ -313,6 +333,83 @@ impl Context {
                 Ok(rows) => rows,
             },
         };
+        self.send_image(&image, internal_format, border, rows.as_ref());
+    }
+
+    /// How to take an image that is to be a texture's `target` by `texImage2D`, of
+    /// `internal_format`, or by `texSubImage2D`. None if it can't be, which is an error, or
+    /// the context is lost.
+    pub fn takes_source(
+        &mut self,
+        target: u32,
+        internal_format: Option<i32>,
+        format: u32,
+        kind: u32,
+    ) -> Option<Unpack> {
+        if !self.has_image(target) {
+            return None;
+        }
+        let internal_format = internal_format.map(i32::cast_unsigned);
+        if internal_format.is_some_and(|format| !is_format(format)) {
+            self.fail(gl::INVALID_VALUE);
+            return None;
+        }
+        self.pixel_of(format, kind)?;
+        Some(Unpack {
+            is_flipped: self.pixel_store.is_flipped,
+            is_premultiplied: self.pixel_store.is_premultiplied,
+        })
+    }
+
+    /// `texImage2D` of an image, which may be one ([`takes_source`]).
+    ///
+    /// [`takes_source`]: Self::takes_source
+    pub fn tex_image_2d_of(&mut self, image: Image, internal_format: i32, source: Source<'_>) {
+        let rows = self.source_rows(&image, source);
+        if let Some(rows) = rows {
+            self.send_image(&image, internal_format, 0, Some(&rows));
+        }
+    }
+
+    /// `texSubImage2D` of an image, which may be one ([`takes_source`]).
+    ///
+    /// [`takes_source`]: Self::takes_source
+    pub fn tex_sub_image_2d_of(&mut self, image: Image, at: [i32; 2], source: Source<'_>) {
+        if at.iter().any(|at| *at < 0) {
+            return self.fail(gl::INVALID_VALUE);
+        }
+        if let Some(rows) = self.source_rows(&image, source) {
+            self.send_sub_image(&image, at, &rows);
+        }
+    }
+
+    /// The rows of `source`, which is as large as `image`: none if it isn't, which is an
+    /// error.
+    fn source_rows<'a>(&mut self, image: &Image, source: Source<'a>) -> Option<Rows<'a>> {
+        let [width, height] =
+            [image.width, image.height].map(|side| usize::try_from(side).unwrap_or(0));
+        let layout = Layout::new(4, width, height, 1);
+        let layout = layout.filter(|layout| layout.len > 0 && layout.len == source.pixels.len());
+        let Some(layout) = layout else {
+            self.fail(gl::INVALID_VALUE);
+            return None;
+        };
+        Some(Rows {
+            bytes: source.pixels,
+            layout,
+            is_flipped: source.is_flipped,
+            change: from_rgba(image.format, image.kind),
+        })
+    }
+
+    /// Has a texture be `image`, with the pixels `rows`: 0 if there are none.
+    fn send_image(
+        &mut self,
+        image: &Image,
+        internal_format: i32,
+        border: i32,
+        rows: Option<&Rows<'_>>,
+    ) {
         let Image {
             target,
             level,
@@ -320,7 +417,7 @@ impl Context {
             height,
             format,
             kind,
-        } = image;
+        } = *image;
         let command = |part, pixels| Command::TexImage2D {
             part,
             target,
@@ -343,7 +440,7 @@ impl Context {
         }
         // Room for it first, if there is any.
         self.run(&command(Part::First, None));
-        self.send_rows(&image, [0, 0], &rows, 0..rows.layout.height, Part::Next);
+        self.send_rows(image, [0, 0], rows, 0..rows.layout.height, Part::Next);
     }
 
     /// `texSubImage2D` of an array.
@@ -351,7 +448,7 @@ impl Context {
         if !self.has_image(image.target) {
             return;
         }
-        let Some(pixel) = self.pixel_of(&image) else {
+        let Some(pixel) = self.pixel_of(image.format, image.kind) else {
             return;
         };
         let Some(pixels) = pixels else {
@@ -367,14 +464,19 @@ impl Context {
             // Which may be wrong, and is nothing to be copied else.
             return self.run(&sub_image(&image, [x, y], image.height, Part::All, &[]));
         };
+        self.send_sub_image(&image, [x, y], &rows);
+    }
+
+    /// `rows` to where `image` is in the texture.
+    fn send_sub_image(&mut self, image: &Image, at: [i32; 2], rows: &Rows<'_>) {
         let height = rows.layout.height;
         if fits(&rows.layout) {
-            return self.send_rows(&image, [x, y], &rows, 0..height, Part::All);
+            return self.send_rows(image, at, rows, 0..height, Part::All);
         }
         // The last of it first: if there is room for that, there is for all of it.
         let last = height.saturating_sub(at_a_time(&rows.layout));
-        self.send_rows(&image, [x, y], &rows, last..height, Part::First);
-        self.send_rows(&image, [x, y], &rows, 0..last, Part::Next);
+        self.send_rows(image, at, rows, last..height, Part::First);
+        self.send_rows(image, at, rows, 0..last, Part::Next);
     }
 
     /// Those of `which` of `rows`, as many at a time as go in one command, to where `image`
@@ -401,11 +503,12 @@ impl Context {
         }
     }
 
-    /// How many bytes a pixel of `image` has, if a page may have such ones: else it is wrong.
-    fn pixel_of(&mut self, image: &Image) -> Option<usize> {
-        let error = if !is_format(image.format) || !is_kind(image.kind) {
+    /// How many bytes a pixel of `format` and `kind` has, if a page may have such ones: else
+    /// it is wrong.
+    fn pixel_of(&mut self, format: u32, kind: u32) -> Option<usize> {
+        let error = if !is_format(format) || !is_kind(kind) {
             gl::INVALID_ENUM
-        } else if let Some(bytes) = bytes_of_a_pixel(image.format, image.kind) {
+        } else if let Some(bytes) = bytes_of_a_pixel(format, kind) {
             return Some(bytes);
         } else {
             gl::INVALID_OPERATION
@@ -443,10 +546,11 @@ impl Context {
                 bytes: bytes.get(..layout.len)?,
                 layout,
                 is_flipped: store.is_flipped,
-                premultiply: store
-                    .is_premultiplied
-                    .then(|| premultiply(image.format, image.kind))
-                    .flatten(),
+                change: if store.is_premultiplied {
+                    premultiply(image.format, image.kind)
+                } else {
+                    Change::Nothing
+                },
             })
         });
         if rows.is_none() {

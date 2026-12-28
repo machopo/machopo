@@ -5481,6 +5481,14 @@ impl dom_api::FrameLayout for Frame {
         crate::canvas_encoder::encode_bitmap(bitmap, encoding)
     }
 
+    fn image_bitmap(
+        &mut self,
+        source: canvas::bitmap::ImageBitmapSourceData,
+        options: canvas::bitmap::ImageBitmapOptions,
+    ) -> Option<canvas::bitmap::ImageBitmapData> {
+        crate::canvas_encoder::build_image_bitmap(source, options)
+    }
+
     fn create_webgl_context(
         &mut self,
         version: webgl::WebGlVersion,

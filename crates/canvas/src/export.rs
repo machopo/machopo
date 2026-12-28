@@ -4,6 +4,7 @@
 //! are the renderer's (Blink's `ImageEncoder`).
 
 use base::numerics::clamp_floor;
+use gfx::AlphaType;
 
 use crate::CanvasData;
 
@@ -60,14 +61,14 @@ pub fn jpeg_quality(quality: Option<f64>) -> u8 {
 /// Blink's.
 pub const TAINTED_MESSAGE: &str = "Tainted canvases may not be exported.";
 
-/// A bitmap to encode: its pixels (RGBA8, premultiplied; for a bitmap
-/// another thread has, a snapshot it fills in later), its size, and
-/// whether it is opaque (a context without alpha).
+/// A bitmap to encode: its pixels (RGBA8; for a bitmap another thread has, a
+/// snapshot it fills in later), its size, and what their alpha is (opaque: a
+/// context without alpha).
 #[derive(Debug, Clone)]
 pub struct ExportBitmap {
     pub pixels: gfx::ImageData,
     pub size: (u32, u32),
-    pub opaque: bool,
+    pub alpha: AlphaType,
 }
 
 /// A canvas's bitmap as it is now, to encode (`size` valid, what was
@@ -81,7 +82,11 @@ pub fn export_bitmap(
     background: [u8; 4],
     size: (u32, u32),
 ) -> Option<ExportBitmap> {
-    let opaque = data.is_some() && background[3] == 255;
+    let alpha = if data.is_some() && background[3] == 255 {
+        AlphaType::Opaque
+    } else {
+        AlphaType::Premultiplied
+    };
     // `CanvasData::snapshot` gives another thread's bitmap's as it is.
     let pixels = match data.and_then(|data| data.snapshot(background)) {
         Some(pixels) => pixels,
@@ -90,7 +95,7 @@ pub fn export_bitmap(
     Some(ExportBitmap {
         pixels,
         size,
-        opaque,
+        alpha,
     })
 }
 
@@ -130,6 +135,6 @@ mod tests {
     fn a_canvas_with_no_context_is_transparent() {
         let bitmap = export_bitmap(None, [0, 0, 0, 255], (2, 1)).expect("pixels");
         assert_eq!(bitmap.pixels.as_bytes(), &[0; 8]);
-        assert!(!bitmap.opaque);
+        assert_eq!(bitmap.alpha, AlphaType::Premultiplied);
     }
 }

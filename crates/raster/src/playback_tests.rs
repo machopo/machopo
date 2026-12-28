@@ -436,8 +436,12 @@ fn draws_each_format() {
     let drawn = draw(ImageData::new(JPEG), rect, Size::new(40, 30));
     let [r, g, b, a] = drawn.pixel(20, 15);
     assert!(r <= 3 && (125..=131).contains(&g) && b <= 3 && a == 255);
-    let webp = crate::encode_webp(&[0, 128, 0, 255].repeat(40 * 30), Size::new(40, 30), true)
-        .expect("webp encodes");
+    let webp = crate::encode_webp(
+        &[0, 128, 0, 255].repeat(40 * 30),
+        Size::new(40, 30),
+        gfx::AlphaType::Opaque,
+    )
+    .expect("webp encodes");
     let drawn = draw(ImageData::new(webp), rect, Size::new(40, 30));
     assert_eq!(drawn.pixel(20, 15), [0, 128, 0, 255]);
     let drawn = draw(ImageData::new(AVIF), rect, Size::new(40, 30));
@@ -3689,7 +3693,8 @@ fn big_valid_png(w: u32, h: u32, r_base: u8, g_base: u8, b_base: u8) -> Vec<u8> 
             }
         }
     }
-    let png = crate::encode_png(&pixels, Size::new(w, h), true).expect("encode big png");
+    let png = crate::encode_png(&pixels, Size::new(w, h), gfx::AlphaType::Opaque)
+        .expect("encode big png");
     assert!(
         png.len() >= crate::ASYNC_DECODE_MIN_BYTES,
         "expected >= {} bytes, got {}",
@@ -3760,7 +3765,12 @@ fn collect_uncached_images_handles_transforms_tiled_records_and_dedup() {
     let img_c = ImageData::new(big_valid_png(64, 64, 0, 0, 255));
     let small_avif = ImageData::new(crate::animation::tests::ANIM_AVIF_RED_BLUE.to_vec());
     let tiny_png = ImageData::new(
-        crate::encode_png(&[255, 255, 0, 255].repeat(4), Size::new(2, 2), true).unwrap(),
+        crate::encode_png(
+            &[255, 255, 0, 255].repeat(4),
+            Size::new(2, 2),
+            gfx::AlphaType::Opaque,
+        )
+        .unwrap(),
     );
     assert!(tiny_png.as_bytes().len() < crate::ASYNC_DECODE_MIN_BYTES);
 
@@ -3893,7 +3903,12 @@ fn playback_skip_uncached_images_draws_non_image_ops_and_reports_skipped() {
     let cache = RasterCache::default();
     let big_red = ImageData::new(big_valid_png(64, 64, 255, 0, 0));
     let tiny_blue = ImageData::new(
-        crate::encode_png(&[0, 0, 255, 255].repeat(16), Size::new(4, 4), true).unwrap(),
+        crate::encode_png(
+            &[0, 0, 255, 255].repeat(16),
+            Size::new(4, 4),
+            gfx::AlphaType::Opaque,
+        )
+        .unwrap(),
     );
     assert!(tiny_blue.as_bytes().len() < crate::ASYNC_DECODE_MIN_BYTES);
 

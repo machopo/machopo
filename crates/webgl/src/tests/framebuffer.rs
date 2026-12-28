@@ -479,3 +479,60 @@ fn an_array_that_pixels_dont_go_into() {
     assert_eq!(read(short, Some((ArrayKind::Uint16, 2))), NONE);
     assert_eq!(read(wrong(gl::ALPHA, gl::UNSIGNED_BYTE), bytes(1)), NONE);
 }
+
+/// The canvas is read whatever the page draws to, the top row first.
+#[test]
+fn what_is_on_the_canvas_is_read() {
+    let (mut context, gpu, _its) = bound();
+    let bind = |id| format!("BindFramebuffer {{ framebuffer: {id} }}");
+    let size = [CANVAS.width, CANVAS.height].map(u32::cast_signed);
+    gpu.process().drawn = Some(size);
+    let read = context.read_canvas().unwrap();
+    assert_eq!(read.len(), 300 * 150 * 4);
+    for (at, [x, y]) in [
+        (0, [0, 149]),
+        (299, [299, 149]),
+        (300, [0, 148]),
+        (149 * 300, [0, 0]),
+    ] {
+        let wanted = [0, 1, 2, 3].map(|index| pixel(x, y, index));
+        assert_eq!(read[at * 4..][..4], wanted, "{x} {y}");
+    }
+    assert_eq!(gpu.process().asked.len(), 1);
+    context.send();
+    assert_eq!(gpu.told(), [bind("None"), bind("Some(FramebufferId(1))")]);
+    assert!(!context.draws_on_canvas());
+
+    // Bound already, it isn't bound again.
+    context.bind_framebuffer(TARGET, None);
+    context.send();
+    gpu.told();
+    assert_eq!(context.read_canvas(), Some(read));
+    context.send();
+    assert_eq!(gpu.told(), [""; 0]);
+
+    // More than what is read at a time.
+    context.resize(Size::new(2048, 1025));
+    gpu.process().drawn = Some([2048, 1025]);
+    gpu.process().asked.clear();
+    let read = context.read_canvas().unwrap();
+    let asked = gpu.process().asked.clone();
+    assert_eq!(asked.len(), 2);
+    assert!(
+        asked[0].contains("y: 0, width: 2048, height: 1024"),
+        "{asked:?}"
+    );
+    assert!(
+        asked[1].contains("y: 1024, width: 2048, height: 1,"),
+        "{asked:?}"
+    );
+    for (row, y) in [(0, 1024), (1, 1023), (1024, 0)] {
+        let wanted = [0, 1, 2, 3].map(|index| pixel(5, y, index));
+        assert_eq!(read[(row * 2048 + 5) * 4..][..4], wanted, "{y}");
+    }
+
+    gpu.process().is_lost = true;
+    assert_eq!(context.read_canvas(), None);
+    assert!(context.is_lost());
+    assert_eq!(context.read_canvas(), None);
+}

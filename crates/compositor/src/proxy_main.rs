@@ -2220,7 +2220,8 @@ mod tests {
                 s = s.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
                 pixels.extend_from_slice(&[(s >> 24) as u8, (s >> 16) as u8, (s >> 8) as u8, 255]);
             }
-            let encoded = raster::encode_png(&pixels, Size::new(64, 64), true).unwrap();
+            let encoded =
+                raster::encode_png(&pixels, Size::new(64, 64), gfx::AlphaType::Opaque).unwrap();
             gfx::ImageData::new(encoded)
         }
 

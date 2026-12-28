@@ -448,6 +448,58 @@ impl Context {
         }
     }
 
+    /// What the canvas has on it, which the next frame would show: rows of RGBA, a byte each,
+    /// with nothing between them, the top one first. None if the context is lost, or there is
+    /// no memory for them.
+    pub fn read_canvas(&mut self) -> Option<Vec<u8>> {
+        let bound = self.framebuffer;
+        if bound.is_some() {
+            self.run(&Command::BindFramebuffer { framebuffer: None });
+        }
+        let read = self.canvas_rows();
+        if bound.is_some() {
+            self.run(&Command::BindFramebuffer { framebuffer: bound });
+        }
+        read
+    }
+
+    fn canvas_rows(&mut self) -> Option<Vec<u8>> {
+        let size = self.size();
+        let mut bytes = Vec::new();
+        bytes.try_reserve_exact(size.checked_byte_size()?).ok()?;
+        bytes.resize(size.checked_byte_size()?, 0);
+        let row = usize::try_from(size.width).ok()?.checked_mul(4)?;
+        let [width, height] = [size.width, size.height].map(|side| i32::try_from(side).ok());
+        let (width, height) = (width?, height?);
+        let at_a_time = i32::try_from(MAX_PIXEL_BYTES.checked_div(row)?)
+            .ok()?
+            .max(1);
+        // OpenGL has the bottom one first.
+        let mut to = bytes.chunks_exact_mut(row).rev();
+        let mut y = 0;
+        while y < height {
+            let rows = height.saturating_sub(y).min(at_a_time);
+            let which = PixelsOf {
+                x: 0,
+                y,
+                width,
+                height: rows,
+                format: gl::RGBA,
+                kind: gl::UNSIGNED_BYTE,
+                bytes: u32::try_from(row.saturating_mul(size_of_side(rows))).ok()?,
+            };
+            let pixels = self.ask(Question::Pixels(which), |answer| match answer {
+                Answer::Pixels(pixels) => Some(pixels),
+                _ => None,
+            })?;
+            for (from, to) in pixels.bytes.chunks_exact(row).zip(to.by_ref()) {
+                to.copy_from_slice(from);
+            }
+            y = y.saturating_add(rows);
+        }
+        Some(bytes)
+    }
+
     /// How `area` is read into `array`, or which error it is.
     fn reading(&self, area: Area, array: Option<(ArrayKind, usize)>) -> Result<Reading, u32> {
         let (array, len) = array.ok_or(gl::INVALID_VALUE)?;

@@ -2,22 +2,25 @@
 //! `dom`'s context and the `webgl` crate's data. What a member draws goes to the GPU
 //! process at the end of the task; what it asks is waited for, if it isn't known here.
 
+use canvas::bitmap::{ImageBitmapOptions, ImageBitmapSourceData, PremultiplyAlpha};
 use dom::{
     NodeRef, WebGlActiveInfo, WebGlBinding, WebGlObject, WebGlObjectKind, WebGlRenderingContext,
     WebGlShaderPrecisionFormat, WebGlTextureTarget, WebGlUniformLocation,
 };
 use elise::Gc;
-use gfx::Size;
+use gfx::{AlphaType, Size};
 use webgl::gl;
 use webgl::object::{Buffer, Framebuffer, Program, Renderbuffer, Shader, Texture};
 use webgl::{
     ActiveInfo, Area, ArrayKind, Attributes, Command, Image, Parameter, Plain, PowerPreference,
-    ReadPixels, UniformKind, WebGlVersion,
+    ReadPixels, Source, UniformKind, Unpack, WebGlVersion,
 };
 
 use crate::interfaces::{CanvasContextCreationAttributes, WebGLContextAttributes};
-use crate::typed::{BufferDataSource, NumberVec, WebGlParameterRet};
-use crate::{ApiCx, ApiError, DomStr};
+use crate::typed::{
+    BufferDataSource, ImageBitmapSourceParam, NumberVec, OpFront, WebGlParameterRet,
+};
+use crate::{ApiCx, ApiError, DomException, DomStr, ExceptionName};
 
 type Context<'gc> = Gc<'gc, WebGlRenderingContext>;
 type Object<'gc> = Gc<'gc, WebGlObject>;
@@ -1169,6 +1172,208 @@ pub(crate) fn tex_sub_image_2d<'gc>(
         context.tex_sub_image_2d(image, [x, y], pixels)
     });
     Ok(())
+}
+
+#[expect(clippy::too_many_arguments, reason = "WebGL's")]
+pub(crate) fn tex_image_2d_of<'gc, O: OpFront>(
+    op: &mut O,
+    cx: &ApiCx<'_, 'gc>,
+    this: Context<'gc>,
+    target: u32,
+    level: i32,
+    internal_format: i32,
+    format: u32,
+    kind: u32,
+    source: ImageBitmapSourceParam<'gc>,
+) -> Result<(), ApiError> {
+    let image = Image {
+        target,
+        level,
+        width: 0,
+        height: 0,
+        format,
+        kind,
+    };
+    let internal = Some(internal_format);
+    with_source(
+        op,
+        cx,
+        this,
+        image,
+        internal,
+        source,
+        |context, image, source| {
+            context.tex_image_2d_of(image, internal_format, source);
+        },
+    )
+}
+
+#[expect(clippy::too_many_arguments, reason = "WebGL's")]
+pub(crate) fn tex_sub_image_2d_of<'gc, O: OpFront>(
+    op: &mut O,
+    cx: &ApiCx<'_, 'gc>,
+    this: Context<'gc>,
+    target: u32,
+    level: i32,
+    x: i32,
+    y: i32,
+    format: u32,
+    kind: u32,
+    source: ImageBitmapSourceParam<'gc>,
+) -> Result<(), ApiError> {
+    let image = Image {
+        target,
+        level,
+        width: 0,
+        height: 0,
+        format,
+        kind,
+    };
+    with_source(
+        op,
+        cx,
+        this,
+        image,
+        None,
+        source,
+        |context, image, source| {
+            context.tex_sub_image_2d_of(image, [x, y], source);
+        },
+    )
+}
+
+/// `f` with `source` as a texture is to have it, and `image` of its size: unless there is
+/// something wrong, or nothing in it yet.
+fn with_source<'gc, O: OpFront>(
+    op: &mut O,
+    cx: &ApiCx<'_, 'gc>,
+    this: Context<'gc>,
+    image: Image,
+    internal_format: Option<i32>,
+    source: ImageBitmapSourceParam<'gc>,
+    f: impl FnOnce(&mut webgl::Context, Image, Source<'_>),
+) -> Result<(), ApiError> {
+    if cx.with_webgl(this, |context| context.is_lost()) {
+        return Ok(());
+    }
+    let video = match source {
+        ImageBitmapSourceParam::Node(node) if cx.is_video(node) => Some(cx.video_size(node)),
+        _ => None,
+    };
+    let mut data = match crate::canvas::snapshot_bitmap_source(op, cx, source) {
+        Ok(data) => data,
+        Err(_) => {
+            // A video that has no picture yet leaves the texture as it is, in Blink.
+            if video.flatten().is_none_or(|size| size.is_empty()) {
+                fail(cx, this, gl::INVALID_VALUE);
+            }
+            return Ok(());
+        }
+    };
+    if !data.origin_clean() {
+        let message = match source {
+            ImageBitmapSourceParam::ImageBitmap(_) => {
+                "The ImageBitmap contains cross-origin data, and may not be loaded."
+            }
+            _ if video.is_some() => {
+                "The video element contains cross-origin data, and may not be loaded."
+            }
+            ImageBitmapSourceParam::Node(node) if cx.is_img(node) => {
+                "The image element contains cross-origin data, and may not be loaded."
+            }
+            _ => "Tainted canvases may not be loaded.",
+        };
+        return Err(ApiError::Dom(DomException {
+            name: ExceptionName::Security,
+            message: message.into(),
+        }));
+    }
+    let Image {
+        target,
+        format,
+        kind,
+        ..
+    } = image;
+    let unpack = cx.with_webgl(this, |context| {
+        context.takes_source(target, internal_format, format, kind)
+    });
+    let Some(mut unpack) = unpack else {
+        return Ok(());
+    };
+    // Taking its pixels is when that may be found out.
+    if let ImageBitmapSourceParam::Node(node) = source
+        && let Some(other) = cx.webgl_context(node)
+        && cx.with_webgl(other, |context| context.is_lost())
+    {
+        fail(cx, this, gl::INVALID_OPERATION);
+        return Ok(());
+    }
+    if let ImageBitmapSourceData::Pixels { premultiplied, .. } = &mut data {
+        if let ImageBitmapSourceParam::ImageBitmap(_) = source {
+            // It is as its page had it made.
+            unpack = Unpack {
+                is_flipped: false,
+                is_premultiplied: *premultiplied,
+            };
+        } else if video.is_some() {
+            // No picture has alpha: it is the same either way.
+            *premultiplied = unpack.is_premultiplied;
+        }
+    }
+    let options = ImageBitmapOptions {
+        premultiply_alpha: if unpack.is_premultiplied {
+            PremultiplyAlpha::Premultiply
+        } else {
+            PremultiplyAlpha::None
+        },
+        ..Default::default()
+    };
+    let document = cx.node_id(cx.document_of(cx.webgl_canvas(this)));
+    let bitmap = cx.lend_frame_layout(Some(document), |layout| layout.image_bitmap(data, options));
+    let bitmap = bitmap.flatten();
+    let pixels = bitmap.as_ref().and_then(|bitmap| {
+        let (width, height) = bitmap.size;
+        let side = |side| i32::try_from(side).ok();
+        Some((side(width)?, side(height)?, bitmap.image.pixels()?))
+    });
+    let Some((width, height, pixels)) = pixels else {
+        fail(cx, this, gl::INVALID_VALUE);
+        return Ok(());
+    };
+    let image = Image {
+        width,
+        height,
+        ..image
+    };
+    let source = Source {
+        pixels: &pixels,
+        is_flipped: unpack.is_flipped,
+    };
+    cx.with_webgl(this, |context| f(context, image, source));
+    Ok(())
+}
+
+/// What `canvas`'s WebGL context has on it, which the next frame would show, once the GPU
+/// process has drawn it (Blink's `WebGLRenderingContextBase::GetImage`), and what its alpha
+/// is. None if it has no such context, or nothing any more: it is lost.
+pub(crate) fn canvas_image<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    canvas: NodeRef<'gc>,
+) -> Option<(gfx::ImageData, AlphaType)> {
+    let context = cx.webgl_context(canvas)?;
+    cx.with_webgl(context, |context| {
+        let alpha = match context.attributes()? {
+            Attributes { alpha: false, .. } => AlphaType::Opaque,
+            Attributes {
+                premultiplied_alpha: true,
+                ..
+            } => AlphaType::Premultiplied,
+            _ => AlphaType::Unpremultiplied,
+        };
+        let size = context.size();
+        let pixels = context.read_canvas()?;
+        Some((gfx::ImageData::decoded(size, pixels), alpha))
+    })
 }
 
 #[expect(clippy::too_many_arguments, reason = "WebGL's")]

@@ -43,7 +43,7 @@ pub use crate::framebuffer::{Area, ReadPixels};
 use crate::object::LetGo;
 pub use crate::parameter::{Parameter, ShaderPrecision};
 pub use crate::pixels::ArrayKind;
-pub use crate::texture::{Array, Image};
+pub use crate::texture::{Array, Image, Source, Unpack};
 use crate::texture::{PixelStore, Units};
 
 /// So many bytes of commands go at once, though the page goes on drawing: the GPU process

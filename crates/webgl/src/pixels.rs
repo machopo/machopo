@@ -105,8 +105,18 @@ pub(crate) struct Rows<'a> {
     pub(crate) layout: Layout,
     /// The page has the last row first.
     pub(crate) is_flipped: bool,
-    /// What multiplies pixels by their alpha, if that is wanted.
-    pub(crate) premultiply: Option<fn(&mut [u8])>,
+    pub(crate) change: Change,
+}
+
+/// What becomes of pixels before a texture has them.
+#[derive(Clone, Copy)]
+pub(crate) enum Change {
+    Nothing,
+    /// They are multiplied by their alpha.
+    Premultiply(fn(&mut [u8])),
+    /// They are of four bytes, and appended as the texture's format has them, which is no
+    /// longer.
+    Pack(fn(&[u8], &mut Vec<u8>)),
 }
 
 impl Rows<'_> {
@@ -120,7 +130,7 @@ impl Rows<'_> {
             ..
         } = self.layout;
         let is_one_run = stride == row || which.len() <= 1;
-        if is_one_run && !self.is_flipped && self.premultiply.is_none() {
+        if is_one_run && !self.is_flipped && matches!(self.change, Change::Nothing) {
             let start = self.layout.start(which.start);
             let len = row.saturating_mul(which.len());
             return self.of(start, len);
@@ -132,9 +142,13 @@ impl Rows<'_> {
             } else {
                 index
             };
-            scratch.extend_from_slice(self.of(self.layout.start(index), row));
+            let row = self.of(self.layout.start(index), row);
+            match self.change {
+                Change::Pack(pack) => pack(row, scratch),
+                Change::Nothing | Change::Premultiply(_) => scratch.extend_from_slice(row),
+            }
         }
-        if let Some(premultiply) = self.premultiply {
+        if let Change::Premultiply(premultiply) = self.change {
             premultiply(scratch);
         }
         scratch
@@ -146,9 +160,56 @@ impl Rows<'_> {
     }
 }
 
+/// How pixels of four bytes, RGBA, are had as `format` and `kind`, as a page may have them:
+/// gray is their red, and each part has its first bits (Blink's and Firefox').
+pub(crate) fn from_rgba(format: u32, kind: u32) -> Change {
+    Change::Pack(match (format, kind) {
+        (gl::ALPHA, _) => |from, to| pack(from, to, |[.., alpha]| [alpha]),
+        (gl::LUMINANCE, _) => |from, to| pack(from, to, |[red, ..]| [red]),
+        (gl::LUMINANCE_ALPHA, _) => |from, to| pack(from, to, |[red, .., alpha]| [red, alpha]),
+        (gl::RGB, gl::UNSIGNED_BYTE) => {
+            |from, to| pack(from, to, |[red, green, blue, _]| [red, green, blue])
+        }
+        (gl::RGB, _) => |from, to| {
+            pack(from, to, |[red, green, blue, _]| {
+                (first(red, 5) << 11 | first(green, 6) << 5 | first(blue, 5)).to_ne_bytes()
+            });
+        },
+        (_, gl::UNSIGNED_SHORT_4_4_4_4) => |from, to| {
+            pack(from, to, |pixel| {
+                let [red, green, blue, alpha] = pixel.map(|part| first(part, 4));
+                (red << 12 | green << 8 | blue << 4 | alpha).to_ne_bytes()
+            });
+        },
+        (_, gl::UNSIGNED_SHORT_5_5_5_1) => |from, to| {
+            pack(from, to, |[red, green, blue, alpha]| {
+                let [red, green, blue] = [red, green, blue].map(|part| first(part, 5));
+                (red << 11 | green << 6 | blue << 1 | first(alpha, 1)).to_ne_bytes()
+            });
+        },
+        _ => return Change::Nothing,
+    })
+}
+
+/// The first `bits` of `byte`.
+fn first(byte: u8, bits: u32) -> u16 {
+    u16::from(byte) >> 8_u32.saturating_sub(bits)
+}
+
+/// Appends each of the pixels that `from` are to `to`, as `of` has it.
+fn pack<const N: usize>(from: &[u8], to: &mut Vec<u8>, of: impl Fn([u8; 4]) -> [u8; N]) {
+    let pixels = from.as_chunks().0;
+    let start = to.len();
+    to.resize(start.saturating_add(pixels.len().saturating_mul(N)), 0);
+    let packed = to.get_mut(start..).unwrap_or_default();
+    for (to, from) in packed.as_chunks_mut().0.iter_mut().zip(pixels) {
+        *to = of(*from);
+    }
+}
+
 /// What multiplies pixels by their alpha, if they have both.
-pub(crate) fn premultiply(format: u32, kind: u32) -> Option<fn(&mut [u8])> {
-    Some(match (format, kind) {
+pub(crate) fn premultiply(format: u32, kind: u32) -> Change {
+    Change::Premultiply(match (format, kind) {
         (gl::RGBA, gl::UNSIGNED_BYTE) => bytes_by_alpha::<4>,
         (gl::LUMINANCE_ALPHA, gl::UNSIGNED_BYTE) => bytes_by_alpha::<2>,
         (gl::RGBA, gl::UNSIGNED_SHORT_4_4_4_4) => |pixels| {
@@ -162,7 +223,7 @@ pub(crate) fn premultiply(format: u32, kind: u32) -> Option<fn(&mut [u8])> {
         (gl::RGBA, gl::UNSIGNED_SHORT_5_5_5_1) => |pixels| {
             shorts(pixels, |pixel| if pixel & 1 == 0 { 0 } else { pixel });
         },
-        _ => return None,
+        _ => return Change::Nothing,
     })
 }
 

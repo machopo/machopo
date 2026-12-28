@@ -447,7 +447,13 @@ impl dom_api::FrameLayout for Drawing {
         assert!(bitmap.pixels.wait_ready(), "pixels of the main thread's");
         let (width, height) = bitmap.size;
         let len = bitmap.pixels.as_bytes().len();
-        Some(format!("{encoding:?} {width}x{height} {} {len}", bitmap.opaque).into_bytes())
+        Some(
+            format!(
+                "{encoding:?} {width}x{height} {} {len}",
+                bitmap.alpha == gfx::AlphaType::Opaque
+            )
+            .into_bytes(),
+        )
     }
     fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
         self
@@ -1312,7 +1318,9 @@ fn canvas_encodes(page: &mut Page) -> Vec<(u64, Option<Bitmap>, canvas::export::
         .map(|encode| {
             (
                 encode.id,
-                encode.bitmap.map(|bitmap| (bitmap.size, bitmap.opaque)),
+                encode
+                    .bitmap
+                    .map(|bitmap| (bitmap.size, bitmap.alpha == gfx::AlphaType::Opaque)),
                 encode.encoding,
             )
         })

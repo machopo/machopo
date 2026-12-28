@@ -890,6 +890,18 @@ pub trait FrameLayout: Any {
         None
     }
 
+    /// `source` as `options` want it, made at once: `createImageBitmap`'s, which has it made
+    /// by another thread. None if there is no image in it, and by default: a host that
+    /// decodes none.
+    fn image_bitmap(
+        &mut self,
+        source: canvas::bitmap::ImageBitmapSourceData,
+        options: canvas::bitmap::ImageBitmapOptions,
+    ) -> Option<canvas::bitmap::ImageBitmapData> {
+        let _ = (source, options);
+        None
+    }
+
     /// A WebGL context of `version` for a canvas of `size` pixels, which it draws on as
     /// `buffer` says, and what doesn't change of it, once it is there (Blink's
     /// `Platform::CreateWebGLGraphicsContextProvider`).

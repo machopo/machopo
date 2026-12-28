@@ -1,19 +1,19 @@
 //! A bitmap's pixels as an image file: a canvas's `toDataURL` and
 //! `toBlob` (Blink's `ImageEncoder`, with its encoders and settings).
 
-use gfx::Size;
+use gfx::{AlphaType, Size};
 
 use crate::image_decode::mul_div_255;
 
-/// `pixels` (RGBA8, premultiplied, rows tightly packed, `size`; `opaque`
-/// if every alpha is 255) as a PNG, as Blink encodes one: Skia's Rust PNG
-/// encoder (the `png` crate) at its low compression level, deflate level
-/// 1 and the Up filter (`SkPngRustEncoder::CompressionLevel::kLow`), the
-/// pixels not premultiplied, without alpha when opaque. `None` if the
-/// size is empty or the pixels don't fit it.
-pub fn encode_png(pixels: &[u8], size: Size, opaque: bool) -> Option<Vec<u8>> {
-    let rgba = unpremultiplied(pixels, size, opaque)?;
-    let (color, data) = if opaque {
+/// `pixels` (RGBA8, as `alpha` says, rows tightly packed, `size`) as a
+/// PNG, as Blink encodes one: Skia's Rust PNG encoder (the `png` crate) at
+/// its low compression level, deflate level 1 and the Up filter
+/// (`SkPngRustEncoder::CompressionLevel::kLow`), the pixels not
+/// premultiplied, without alpha when opaque. `None` if the size is empty
+/// or the pixels don't fit it.
+pub fn encode_png(pixels: &[u8], size: Size, alpha: AlphaType) -> Option<Vec<u8>> {
+    let rgba = unpremultiplied(pixels, size, alpha)?;
+    let (color, data) = if alpha == AlphaType::Opaque {
         let rgb: Vec<u8> = rgba
             .as_chunks::<4>()
             .0
@@ -44,10 +44,10 @@ pub fn encode_png(pixels: &[u8], size: Size, opaque: bool) -> Option<Vec<u8>> {
 /// quantization tables libjpeg's, scaled by the quality as it scales
 /// them. `None` if the size is empty or past JPEG's (65,500 a side, as
 /// libjpeg), or the pixels don't fit it.
-pub fn encode_jpeg(pixels: &[u8], size: Size, opaque: bool, quality: u8) -> Option<Vec<u8>> {
+pub fn encode_jpeg(pixels: &[u8], size: Size, alpha: AlphaType, quality: u8) -> Option<Vec<u8>> {
     /// libjpeg's `JPEG_MAX_DIMENSION`.
     const MAX_SIDE: u16 = 65_500;
-    let rgba = unpremultiplied(pixels, size, opaque)?;
+    let rgba = unpremultiplied(pixels, size, alpha)?;
     let width = u16::try_from(size.width).ok().filter(|&w| w <= MAX_SIDE)?;
     let height = u16::try_from(size.height).ok().filter(|&h| h <= MAX_SIDE)?;
     // On black, a color is itself times its alpha: premultiplied again,
@@ -57,7 +57,7 @@ pub fn encode_jpeg(pixels: &[u8], size: Size, opaque: bool, quality: u8) -> Opti
         .0
         .iter()
         .flat_map(|&[r, g, b, a]| {
-            if opaque {
+            if alpha == AlphaType::Opaque {
                 [r, g, b]
             } else {
                 [mul_div_255(r, a), mul_div_255(g, a), mul_div_255(b, a)]
@@ -81,14 +81,14 @@ pub fn encode_jpeg(pixels: &[u8], size: Size, opaque: bool, quality: u8) -> Opti
 /// premultiplied, without alpha when opaque. `None` if the size is empty,
 /// past WebP's 14-bit side limit (16,383, matching libwebp's
 /// `WEBP_MAX_DIMENSION`), or the pixels don't fit it.
-pub fn encode_webp(pixels: &[u8], size: Size, opaque: bool) -> Option<Vec<u8>> {
+pub fn encode_webp(pixels: &[u8], size: Size, alpha: AlphaType) -> Option<Vec<u8>> {
     /// libwebp's `WEBP_MAX_DIMENSION` (14-bit width/height limit).
     const MAX_SIDE: u32 = 16_383;
     if size.width > MAX_SIDE || size.height > MAX_SIDE {
         return None;
     }
-    let rgba = unpremultiplied(pixels, size, opaque)?;
-    let (color, data) = if opaque {
+    let rgba = unpremultiplied(pixels, size, alpha)?;
+    let (color, data) = if alpha == AlphaType::Opaque {
         let rgb: Vec<u8> = rgba
             .as_chunks::<4>()
             .0
@@ -111,14 +111,14 @@ pub fn encode_webp(pixels: &[u8], size: Size, opaque: bool) -> Option<Vec<u8>> {
 /// `f32`, the way Skia's pipeline does it (the byte as a fraction of 255,
 /// times the reciprocal of the alpha's, back to a byte, a half going to
 /// the even one), so that the bytes are the ones Skia gives; transparent
-/// pixels' colors are 0. `opaque` pixels are as they are. `None` if the
-/// size is empty or the pixels don't fit it.
-fn unpremultiplied(pixels: &[u8], size: Size, opaque: bool) -> Option<Vec<u8>> {
+/// pixels' colors are 0. Others than premultiplied ones are as they are.
+/// `None` if the size is empty or the pixels don't fit it.
+fn unpremultiplied(pixels: &[u8], size: Size, alpha: AlphaType) -> Option<Vec<u8>> {
     if size.is_empty() || Some(pixels.len()) != size.checked_byte_size() {
         return None;
     }
     let mut out = pixels.to_vec();
-    if opaque {
+    if alpha != AlphaType::Premultiplied {
         return Some(out);
     }
     for pixel in out.as_chunks_mut::<4>().0 {
@@ -163,11 +163,16 @@ mod tests {
     /// The pixels not premultiplied, with alpha; without when opaque.
     #[test]
     fn a_png_is_the_pixels_not_premultiplied() {
-        let png = encode_png(&pixels(), Size::new(2, 1), false).unwrap();
+        let png = encode_png(&pixels(), Size::new(2, 1), AlphaType::Premultiplied).unwrap();
         let (info, out) = decoded(&png);
         assert_eq!(info.color_type, png::ColorType::Rgba);
         assert_eq!(out, [255, 0, 0, 255, 0, 0, 255, 128]);
-        let opaque = encode_png(&[1, 2, 3, 255, 4, 5, 6, 255], Size::new(2, 1), true).unwrap();
+        let opaque = encode_png(
+            &[1, 2, 3, 255, 4, 5, 6, 255],
+            Size::new(2, 1),
+            AlphaType::Opaque,
+        )
+        .unwrap();
         let (info, out) = decoded(&opaque);
         assert_eq!(info.color_type, png::ColorType::Rgb);
         assert_eq!(out, [1, 2, 3, 4, 5, 6]);
@@ -182,12 +187,36 @@ mod tests {
         let size = Size::new(4, 1);
         let pixels = [1, 5, 3, 6, 10, 2, 12, 12, 200, 7, 0, 100, 9, 9, 9, 0];
         assert_eq!(
-            unpremultiplied(&pixels, size, false).unwrap(),
+            unpremultiplied(&pixels, size, AlphaType::Premultiplied).unwrap(),
             [
                 42, 212, 128, 6, 212, 42, 255, 12, 255, 18, 0, 100, 0, 0, 0, 0
             ]
         );
-        assert_eq!(unpremultiplied(&pixels, size, true).unwrap(), pixels);
+        assert_eq!(
+            unpremultiplied(&pixels, size, AlphaType::Opaque).unwrap(),
+            pixels
+        );
+    }
+
+    /// As a WebGL canvas has them if its page says so: every color as it is, whatever its
+    /// alpha. A JPEG is on black all the same.
+    #[test]
+    fn pixels_that_arent_premultiplied_are_as_they_are() {
+        let (size, alpha) = (Size::new(2, 1), AlphaType::Unpremultiplied);
+        let pixels = [200, 100, 50, 0, 200, 100, 51, 128];
+        assert_eq!(unpremultiplied(&pixels, size, alpha).unwrap(), pixels);
+        let (info, out) = decoded(&encode_png(&pixels, size, alpha).unwrap());
+        assert_eq!(
+            (info.color_type, &out[..]),
+            (png::ColorType::Rgba, &pixels[..])
+        );
+        let webp = encode_webp(&pixels[4..], Size::new(1, 1), alpha).unwrap();
+        let (_, out) = crate::image_decode::decode_rgba8(&webp, true).unwrap();
+        assert_eq!(out, pixels[4..]);
+        let blue: Vec<u8> = [0, 0, 255, 128].repeat(16 * 16);
+        let jpeg = encode_jpeg(&blue, Size::new(16, 16), alpha, 100).unwrap();
+        let [r, g, b, _] = jpeg_pixel(&jpeg, 8, 8);
+        assert!(r < 4 && g < 4 && b.abs_diff(128) < 4, "{r} {g} {b}");
     }
 
     const HASH_PREMUL: u64 = 0xcf8c_04a6_36d9_e851;
@@ -210,8 +239,8 @@ mod tests {
             })
         };
         let size = Size::new(256, 256);
-        let hashes =
-            [false, true].map(|opaque| hash(&unpremultiplied(&pixels, size, opaque).unwrap()));
+        let hashes = [AlphaType::Premultiplied, AlphaType::Opaque]
+            .map(|alpha| hash(&unpremultiplied(&pixels, size, alpha).unwrap()));
         assert_eq!(hashes, [HASH_PREMUL, HASH_OPAQUE], "{hashes:x?}");
     }
 
@@ -220,7 +249,7 @@ mod tests {
     /// filtered Up (its first byte 2).
     #[test]
     fn a_png_has_blinks_settings() {
-        let png = encode_png(&[7; 4 * 4 * 3], Size::new(4, 3), false).unwrap();
+        let png = encode_png(&[7; 4 * 4 * 3], Size::new(4, 3), AlphaType::Premultiplied).unwrap();
         let idat = png.windows(4).position(|w| w == b"IDAT").unwrap() + 4;
         let length = u32::from_be_bytes(png[idat - 8..idat - 4].try_into().unwrap()) as usize;
         let zlib = &png[idat..idat + length];
@@ -252,7 +281,7 @@ mod tests {
     #[test]
     fn a_jpeg_is_blended_on_black() {
         let blue: Vec<u8> = [0, 0, 128, 128].repeat(16 * 16);
-        let jpeg = encode_jpeg(&blue, Size::new(16, 16), false, 100).unwrap();
+        let jpeg = encode_jpeg(&blue, Size::new(16, 16), AlphaType::Premultiplied, 100).unwrap();
         assert_eq!(&jpeg[..2], [0xff, 0xd8]);
         let [r, g, b, a] = jpeg_pixel(&jpeg, 8, 8);
         assert!(
@@ -269,9 +298,9 @@ mod tests {
             .flat_map(|i| [(i % 32 * 8) as u8, (i / 32 * 8) as u8, 128, 255])
             .collect();
         let size = Size::new(32, 32);
-        let low = encode_jpeg(&gradient, size, true, 10).unwrap();
-        let high = encode_jpeg(&gradient, size, true, 92).unwrap();
-        let best = encode_jpeg(&gradient, size, true, 100).unwrap();
+        let low = encode_jpeg(&gradient, size, AlphaType::Opaque, 10).unwrap();
+        let high = encode_jpeg(&gradient, size, AlphaType::Opaque, 92).unwrap();
+        let best = encode_jpeg(&gradient, size, AlphaType::Opaque, 100).unwrap();
         assert!(low.len() < high.len() && high.len() < best.len());
         assert_eq!(luma_sampling(&high), 0x22);
         assert_eq!(luma_sampling(&best), 0x11);
@@ -284,7 +313,7 @@ mod tests {
     fn a_jpegs_tables_are_libjpegs() {
         let gray = [128u8, 128, 128, 255].repeat(8 * 8);
         let table = |quality| {
-            let jpeg = encode_jpeg(&gray, Size::new(8, 8), true, quality).unwrap();
+            let jpeg = encode_jpeg(&gray, Size::new(8, 8), AlphaType::Opaque, quality).unwrap();
             let dqt = jpeg.windows(2).position(|w| w == [0xff, 0xdb]).unwrap();
             // Marker, length (2), precision and id, then the table.
             jpeg[dqt + 5..dqt + 9].to_vec()
@@ -295,14 +324,19 @@ mod tests {
 
     #[test]
     fn a_webp_roundtrips_unpremultiplied_alpha_and_opaque() {
-        let webp = encode_webp(&pixels(), Size::new(2, 1), false).unwrap();
+        let webp = encode_webp(&pixels(), Size::new(2, 1), AlphaType::Premultiplied).unwrap();
         assert_eq!(&webp[..4], b"RIFF");
         assert_eq!(&webp[8..12], b"WEBP");
         let (size, raw) = crate::image_decode::decode_rgba8(&webp, true).unwrap();
         assert_eq!(size, Size::new(2, 1));
         assert_eq!(raw, [255, 0, 0, 255, 0, 0, 255, 128]);
 
-        let opaque = encode_webp(&[1, 2, 3, 255, 4, 5, 6, 255], Size::new(2, 1), true).unwrap();
+        let opaque = encode_webp(
+            &[1, 2, 3, 255, 4, 5, 6, 255],
+            Size::new(2, 1),
+            AlphaType::Opaque,
+        )
+        .unwrap();
         assert_eq!(&opaque[..4], b"RIFF");
         assert_eq!(&opaque[8..12], b"WEBP");
         let (size, raw) = crate::image_decode::decode_rgba8(&opaque, true).unwrap();
@@ -312,16 +346,46 @@ mod tests {
 
     #[test]
     fn nothing_for_no_pixels() {
-        assert!(encode_png(&[], Size::new(0, 1), false).is_none());
-        assert!(encode_png(&[0; 4], Size::new(2, 1), false).is_none());
-        assert!(encode_jpeg(&[], Size::new(1, 0), false, 92).is_none());
+        assert!(encode_png(&[], Size::new(0, 1), AlphaType::Premultiplied).is_none());
+        assert!(encode_png(&[0; 4], Size::new(2, 1), AlphaType::Premultiplied).is_none());
+        assert!(encode_jpeg(&[], Size::new(1, 0), AlphaType::Premultiplied, 92).is_none());
         // Past what a JPEG's side may be.
-        assert!(encode_jpeg(&vec![0; 65_501 * 4], Size::new(65_501, 1), true, 92).is_none());
-        assert!(encode_jpeg(&vec![0; 65_500 * 4], Size::new(65_500, 1), true, 92).is_some());
-        assert!(encode_webp(&[], Size::new(0, 1), false).is_none());
-        assert!(encode_webp(&[0; 4], Size::new(2, 1), false).is_none());
+        assert!(
+            encode_jpeg(
+                &vec![0; 65_501 * 4],
+                Size::new(65_501, 1),
+                AlphaType::Opaque,
+                92
+            )
+            .is_none()
+        );
+        assert!(
+            encode_jpeg(
+                &vec![0; 65_500 * 4],
+                Size::new(65_500, 1),
+                AlphaType::Opaque,
+                92
+            )
+            .is_some()
+        );
+        assert!(encode_webp(&[], Size::new(0, 1), AlphaType::Premultiplied).is_none());
+        assert!(encode_webp(&[0; 4], Size::new(2, 1), AlphaType::Premultiplied).is_none());
         // Past WebP's 14-bit side limit (`WEBP_MAX_DIMENSION = 16_383`).
-        assert!(encode_webp(&vec![0; 16_384 * 4], Size::new(16_384, 1), true).is_none());
-        assert!(encode_webp(&vec![0; 16_383 * 4], Size::new(16_383, 1), true).is_some());
+        assert!(
+            encode_webp(
+                &vec![0; 16_384 * 4],
+                Size::new(16_384, 1),
+                AlphaType::Opaque
+            )
+            .is_none()
+        );
+        assert!(
+            encode_webp(
+                &vec![0; 16_383 * 4],
+                Size::new(16_383, 1),
+                AlphaType::Opaque
+            )
+            .is_some()
+        );
     }
 }

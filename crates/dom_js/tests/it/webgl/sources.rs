@@ -1,0 +1,329 @@
+//! Images, canvases, videos and `ImageData` as textures, and what others read of a canvas
+//! that WebGL draws on.
+
+use dom::{MediaPlayerEvent, MediaReadyState};
+use dom_api::ScriptEngine;
+
+use super::Page;
+
+/// A page whose `gl` has a texture bound. `image(source)` and `part(source)` are the two
+/// calls that take one, and give the error; `d` is an `ImageData` of 1 by 2.
+fn page() -> Page {
+    let mut page = Page::with_context();
+    page.eval(
+        "gl.bindTexture(gl.TEXTURE_2D, gl.createTexture());
+         var image = source => {
+             gl.texImage2D(gl.TEXTURE_2D, 1, gl.RGB, gl.RGBA, gl.UNSIGNED_BYTE, source);
+             return gl.getError();
+         };
+         var part = source => {
+             gl.texSubImage2D(gl.TEXTURE_2D, 1, 2, 3, gl.RGBA, gl.UNSIGNED_BYTE, source);
+             return gl.getError();
+         };
+         var d = new ImageData(1, 2); 0",
+    );
+    page
+}
+
+const D: &str = "Pixels { size: (1, 2), premultiplied: false, origin_clean: true, .. }";
+
+fn whole(width: u32, height: u32) -> String {
+    let bytes = width * height * 4;
+    format!(
+        "TexImage2D {{ part: All, target: 3553, level: 1, internal_format: 6407, \
+         width: {width}, height: {height}, border: 0, format: 6408, kind: 5121, \
+         pixels: Some(Data({bytes} bytes)) }}"
+    )
+}
+
+/// It is as large as its source.
+#[test]
+fn a_texture_of_an_image() {
+    let mut page = page();
+    let part = "TexSubImage2D { part: All, target: 3553, level: 1, x: 2, y: 3, width: 1, \
+                height: 2, format: 6408, kind: 5121, pixels: Data(8 bytes) }";
+    let made = format!("{D} as None");
+    page.does("image(d)", "0", &[&made, &whole(1, 2)]);
+    page.does("part(d)", "0", &[&made, part]);
+    let uploaded = |page: &Page| std::mem::take(&mut page.gpu.0.lock().unwrap().uploaded);
+    let bytes: Vec<u8> = (1..=8).collect();
+    assert_eq!(uploaded(&page), [&bytes[..], &bytes]);
+
+    // Each way that a page may want it is one by itself.
+    page.eval("gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, true)");
+    page.does("image(d)", "0", &[&made, &whole(1, 2)]);
+    assert_eq!(uploaded(&page), [[5, 6, 7, 8, 1, 2, 3, 4]]);
+    page.eval(
+        "gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
+         gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, true)",
+    );
+    let made = format!("{D} as Premultiply");
+    page.does("image(d)", "0", &[&made, &whole(1, 2)]);
+    assert_eq!(uploaded(&page), [bytes]);
+}
+
+/// An `ImageBitmap` was made as its page wants it already.
+#[test]
+fn a_texture_of_an_image_bitmap() {
+    let mut page = page();
+    page.eval(
+        "var from = new OffscreenCanvas(1, 2); from.getContext('2d').fillRect(0, 0, 1, 1);
+         var bitmap = from.transferToImageBitmap(); 0",
+    );
+    let made =
+        "Pixels { size: (1, 2), premultiplied: true, origin_clean: true, .. } as Premultiply";
+    for is_so in [false, true] {
+        page.eval(&format!(
+            "gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, {is_so});
+             gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, {is_so})"
+        ));
+        page.does("image(bitmap)", "0", &[made, &whole(1, 2)]);
+        let uploaded = std::mem::take(&mut page.gpu.0.lock().unwrap().uploaded);
+        assert_eq!(uploaded, [[1, 2, 3, 4, 5, 6, 7, 8]]);
+    }
+    page.does("bitmap.close(); image(bitmap)", "1281", &[]);
+}
+
+#[test]
+fn a_texture_of_a_canvas() {
+    let mut page = page();
+    let blank = |width, height| {
+        format!(
+            "Blank {{ size: ({width}, {height}), background: [0, 0, 0, 0], origin_clean: true }} as None"
+        )
+    };
+    page.does(
+        "var from = canvas(); from.width = 3; from.height = 1; image(from)",
+        "0",
+        &[&blank(3, 1), &whole(3, 1)],
+    );
+    page.does(
+        "image(new OffscreenCanvas(2, 1))",
+        "0",
+        &[&blank(2, 1), &whole(2, 1)],
+    );
+    page.does("from.width = 0; image(from)", "1281", &[]);
+    page.does("image(new OffscreenCanvas(0, 1))", "1281", &[]);
+}
+
+/// Gives what the page waits for as `url` a file, of an image of 6 by 4.
+fn image_fetched(page: &mut Page, url: &str, file: Vec<u8>, origin_clean: bool) {
+    let image = dom::Image::Raster(gfx::ImageData::new(file), gfx::Size::new(6, 4));
+    page.engine
+        .dom_mut()
+        .mutate(|cx| cx.image_fetched(url, Some(image), origin_clean));
+}
+
+/// Its file is decoded as the texture is to have it.
+#[test]
+fn a_texture_of_an_image_element() {
+    let mut page = page();
+    page.eval("var img = new Image(); img.src = '/a.png'; 0");
+    page.does("image(img)", "1281", &[]);
+    image_fetched(&mut page, "https://example.test/a.png", vec![1], true);
+    let made = "Encoded { frame_index: 0, origin_clean: true, .. } as";
+    page.does("image(img)", "0", &[&format!("{made} None"), &whole(2, 1)]);
+    page.eval("gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, true)");
+    let made = format!("{made} Premultiply");
+    page.does("image(img)", "0", &[&made, &whole(2, 1)]);
+    page.eval("img.src = '/b.png'; 0");
+    image_fetched(&mut page, "https://example.test/b.png", Vec::new(), true);
+    page.does("image(img)", "1281", &[&made]);
+}
+
+/// Gives `page` a `v`, a `<video>` of 8 by 4, which has a picture of 4 by 4 pixels, and is
+/// told of no more than `ready` of its file.
+fn add_video(page: &mut Page, ready: MediaReadyState, origin_clean: bool) {
+    let size = gfx::Size::new(8, 4);
+    let sink = crate::media_elements::Sink::default();
+    *sink.1.borrow_mut() = Some(dom::VideoPicture {
+        image: gfx::ImageData::decoded(gfx::Size::new(4, 4), vec![255; 64]),
+        size,
+        origin_clean,
+        number: 1,
+        time: 0.0,
+        seen_from: None,
+        decoding: std::time::Duration::ZERO,
+    });
+    page.engine.set_load_sink(Box::new(sink.clone()));
+    page.eval("var v = document.createElement('video'); v.src = 'a.mp4'; 0");
+    let load = sink.0.borrow().last().expect("a load").0.clone();
+    page.engine.dom_mut().mutate(|cx| {
+        let element = cx.node_by_id(load.element).expect("the element");
+        for event in [
+            MediaPlayerEvent::Metadata {
+                duration: 4.0,
+                video: Some(size),
+                has_sound: false,
+            },
+            MediaPlayerEvent::Ready(ready),
+        ] {
+            cx.media_player_event(element, load.player, &event);
+        }
+    });
+}
+
+/// None of its colors has to be changed for its alpha, as it has none.
+#[test]
+fn a_texture_of_a_video() {
+    let mut page = page();
+    add_video(&mut page, MediaReadyState::CurrentData, true);
+    for (is_so, alpha) in [(false, "None"), (true, "Premultiply")] {
+        page.eval(&format!(
+            "gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, {is_so})"
+        ));
+        let made = format!(
+            "Pixels {{ size: (8, 4), premultiplied: {is_so}, origin_clean: true, .. }} as {alpha}"
+        );
+        page.does("image(v)", "0", &[&made, &whole(8, 4)]);
+    }
+    // It will have one: that isn't an error, and the texture stays as it is.
+    let mut page = self::page();
+    add_video(&mut page, MediaReadyState::Metadata, true);
+    page.does("image(v)", "0", &[]);
+}
+
+/// A page could read what it isn't to see out of a texture.
+#[test]
+fn nothing_of_another_origin_is_taken() {
+    let mut page = page();
+    page.eval("var img = new Image(); img.src = 'https://other.test/a.png'; 0");
+    image_fetched(&mut page, "https://other.test/a.png", vec![1], false);
+    add_video(&mut page, MediaReadyState::CurrentData, false);
+    page.eval(
+        "var tainted = canvas(); tainted.getContext('2d').drawImage(v, 0, 0);
+         var off = new OffscreenCanvas(2, 2); off.getContext('2d').drawImage(v, 0, 0);
+         var bitmap = off.transferToImageBitmap(); off.getContext('2d').drawImage(v, 0, 0); 0",
+    );
+    let video = "The video element contains cross-origin data, and may not be loaded.";
+    let element = "The image element contains cross-origin data, and may not be loaded.";
+    let made = "The ImageBitmap contains cross-origin data, and may not be loaded.";
+    let canvas = "Tainted canvases may not be loaded.";
+    for (source, said) in [
+        ("v", video),
+        ("img", element),
+        ("bitmap", made),
+        ("tainted", canvas),
+        ("off", canvas),
+    ] {
+        let error = format!("!SecurityError: {said}");
+        for call in ["image", "part"] {
+            page.does(&format!("{call}({source})"), &error, &[]);
+        }
+    }
+    // Even if the call is wrong otherwise.
+    let source = "gl.bindTexture(gl.TEXTURE_2D, null); image(v)";
+    assert!(page.eval(source).starts_with("!SecurityError"));
+    // But a context that is lost looks at nothing.
+    page.gpu.0.lock().unwrap().is_lost = true;
+    page.eval("gl.getError()");
+    page.does("image(v)", "0", &[]);
+}
+
+/// Of what has no image, or what the texture can't be of.
+#[test]
+fn what_isnt_taken() {
+    let mut page = page();
+    page.does("image(document.createElement('img'))", "1281", &[]);
+    page.does("part(document.createElement('video'))", "1281", &[]);
+    page.does(
+        "gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.FLOAT, d); gl.getError()",
+        "1280",
+        &[],
+    );
+    // Only the other target has a texture.
+    page.does(
+        "gl.texImage2D(gl.TEXTURE_CUBE_MAP_POSITIVE_X, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, d);
+         gl.getError()",
+        "1282",
+        &[],
+    );
+    page.does(
+        "gl.bindTexture(gl.TEXTURE_2D, null); part(d)",
+        "1282",
+        &["BindTexture { target: 3553, texture: None }"],
+    );
+    for (source, said) in [
+        ("image(null)", "!TypeError"),
+        ("image({})", "!TypeError"),
+        ("image(new Uint8Array(4))", "!TypeError"),
+        ("image(new Blob([]))", "!TypeError"),
+        ("image(document.createElement('div'))", "!TypeError"),
+        ("part(null)", "!TypeError"),
+        (
+            "gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE)",
+            "!TypeError",
+        ),
+        (
+            "gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE)",
+            "!TypeError",
+        ),
+        (
+            "gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, gl.RGBA, gl.UNSIGNED_BYTE)",
+            "!TypeError",
+        ),
+        (
+            "gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE)",
+            "!TypeError",
+        ),
+    ] {
+        let value = page.eval(source);
+        assert!(value.starts_with(said), "{source}: {value}");
+    }
+    page.gpu.0.lock().unwrap().is_lost = true;
+    page.eval("gl.getError()");
+    page.does("image(d)", "0", &[]);
+}
+
+/// The canvas is read as it was made to be, by whoever wants an image of it.
+#[test]
+fn an_image_of_what_was_drawn() {
+    let mut page = page();
+    let read = "PixelsOf { x: 0, y: 0, width: 3, height: 2, format: 6408, kind: 5121, bytes: 24 }";
+    // The top row first.
+    let bytes: Vec<u8> = (13..=24).chain(1..=12).collect();
+    for (options, is_premultiplied, alpha) in [
+        ("{}", true, "Premultiplied"),
+        ("{ alpha: false }", true, "Opaque"),
+        (
+            "{ alpha: false, premultipliedAlpha: false }",
+            true,
+            "Opaque",
+        ),
+        ("{ premultipliedAlpha: false }", false, "Unpremultiplied"),
+    ] {
+        page.eval(&format!(
+            "var drawn = canvas(); drawn.width = 3; drawn.height = 2;
+             drawn.getContext('webgl', {options}); 0"
+        ));
+        let made = format!(
+            "Pixels {{ size: (3, 2), premultiplied: {is_premultiplied}, origin_clean: true, .. }} as None"
+        );
+        page.does("image(drawn)", "0", &[read, &made, &whole(3, 2)]);
+        let file = format!("Png (3, 2) {alpha} {bytes:?}");
+        page.does("atob(drawn.toDataURL().split(',')[1])", &file, &[read]);
+    }
+    page.does(
+        "canvas().getContext('2d').drawImage(drawn, 0, 0)",
+        "undefined",
+        &[read],
+    );
+    page.does(
+        "String(canvas().getContext('2d').createPattern(drawn, 'repeat'))",
+        "[object CanvasPattern]",
+        &[read],
+    );
+    // Nothing is of its size.
+    page.does(
+        "drawn.width = 0; image(drawn)",
+        "1281",
+        &["Resize { width: 1, height: 2 }"],
+    );
+
+    // Its context is lost, and not the one whose texture it was to be: that is wrong there.
+    page.gpu.0.lock().unwrap().has_no_pixels = true;
+    page.eval("var gone = canvas(); gone.getContext('webgl')");
+    page.does("image(gone)", "1282", &[]);
+    page.does("part(gone)", "1282", &[]);
+    page.does("gl.isContextLost()", "false", &[]);
+}

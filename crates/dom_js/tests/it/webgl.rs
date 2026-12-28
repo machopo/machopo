@@ -4,11 +4,15 @@
 //! its batches; `shell`'s one that ANGLE draws with.)
 
 mod programs;
+mod sources;
 mod textures;
 
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
+use canvas::bitmap::{
+    ImageBitmapData, ImageBitmapOptions, ImageBitmapSourceData, PremultiplyAlpha,
+};
 use dom_api::{ClassicScript, EngineSettings, ScriptEngine};
 use protocol::webgl::{
     ActiveInfo, Log, MAX_BATCH_BYTES, Numbers, Pixels, PixelsOf, WebGlContextId, commands,
@@ -26,11 +30,15 @@ struct Process {
     /// How many pictures it was to show.
     shown: u64,
     told: Vec<String>,
+    /// The pixels of what went into textures.
+    uploaded: Vec<Vec<u8>>,
     /// How many batches that came in.
     batches: usize,
     errors: Vec<u32>,
     fails_to_compile: bool,
     is_lost: bool,
+    /// Whoever asks for pixels loses its context, and no other does.
+    has_no_pixels: bool,
 }
 
 /// Those of `which` of something drawn that is 3 pixels wide and 2 high: their bytes are 1,
@@ -74,8 +82,14 @@ impl Gpu for Fake {
             }
             command => format!("{command:?}"),
         });
+        let uploaded = commands(&batch).filter_map(|command| match command.unwrap() {
+            Command::TexImage2D { pixels, .. } => pixels.map(|pixels| pixels.0.to_vec()),
+            Command::TexSubImage2D { pixels, .. } => Some(pixels.0.to_vec()),
+            _ => None,
+        });
         let mut process = self.0.lock().unwrap();
         process.told.extend(of_batch);
+        process.uploaded.extend(uploaded);
         process.batches += 1;
     }
 
@@ -107,6 +121,7 @@ impl Gpu for Fake {
             Question::Floats(_) => {
                 Answer::Floats(BoundedVec::try_new(vec![0.5, 0.0, 1.0, 0.25]).unwrap())
             }
+            Question::Pixels(_) if process.has_no_pixels => return None,
             Question::Pixels(which) => {
                 process.told.push(format!("{which:?}"));
                 Answer::Pixels(pixels(which))
@@ -207,6 +222,52 @@ impl dom_api::FrameLayout for Layout {
             is_antialiased: buffer.antialias,
         };
         Some((Box::new(gpu), created))
+    }
+    /// Tells what it is to be made of. It is as large as that, or 2 by 1 if a file says how
+    /// large, and its bytes are 1, 2, 3 and so on, whatever is in it: but a file of nothing
+    /// has no image.
+    fn image_bitmap(
+        &mut self,
+        source: ImageBitmapSourceData,
+        options: ImageBitmapOptions,
+    ) -> Option<ImageBitmapData> {
+        let alpha = options.premultiply_alpha;
+        let others = ImageBitmapOptions {
+            premultiply_alpha: alpha,
+            ..Default::default()
+        };
+        assert_eq!(options, others);
+        let gpu = self.gpu.as_ref()?;
+        gpu.0
+            .lock()
+            .unwrap()
+            .told
+            .push(format!("{source:?} as {alpha:?}"));
+        let size = match source {
+            ImageBitmapSourceData::Encoded { bytes, .. } if (*bytes).as_ref().is_empty() => {
+                return None;
+            }
+            ImageBitmapSourceData::Encoded { .. } => (2, 1),
+            ImageBitmapSourceData::Pixels { size, .. }
+            | ImageBitmapSourceData::Blank { size, .. } => size,
+        };
+        let bytes = (0..size.0 * size.1 * 4).map(|at| (at + 1) as u8).collect();
+        let pixels = gfx::ImageData::decoded(gfx::Size::new(size.0, size.1), bytes);
+        let is_premultiplied = alpha != PremultiplyAlpha::None;
+        Some(ImageBitmapData::new(size, pixels, is_premultiplied, true))
+    }
+    /// A file that says what it was made of.
+    fn encode_image(
+        &mut self,
+        bitmap: &canvas::export::ExportBitmap,
+        encoding: canvas::export::ImageEncoding,
+    ) -> Option<Vec<u8>> {
+        let bytes = bitmap.pixels.pixels()?;
+        let said = format!(
+            "{encoding:?} {:?} {:?} {bytes:?}",
+            bitmap.size, bitmap.alpha
+        );
+        Some(said.into_bytes())
     }
     fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
         self

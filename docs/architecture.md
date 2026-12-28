@@ -130,6 +130,7 @@ Renderer 可以是 Browser process 裡的 thread，也可以是自己的 process
 
 - 網頁的 context 在 `webgl` 這個 crate（`webgl::Context`，Blink 的 `WebGLRenderingContextBase`）：網頁呼叫的先排成一批，一批夠大、要問問題、一個 task 或一個 frame 結束時送出去（`Cx::send_webgl_commands`）。它只檢查 ANGLE 不可能知道的：物件是誰的、刪掉了沒有、綁在哪裡；其他的參數由 ANGLE 檢查。program 有哪些 attribute 和 uniform、各在哪裡，連結之後第一次用到時一次問齊（Chromium 的 `ProgramInfoManager`），之後 `getUniformLocation`、`getActiveUniform` 這些都不用再等。`getError` 先給自己記的錯，再去問。綁著的物件由 `dom` 的 `WebGlRenderingContext` 拿著，網頁放掉了也還在；GC 收走的，下一批帶著刪掉它的指令。
 - 像素（`texImage2D`、`texSubImage2D`、`readPixels`）在路上時一列接一列，中間沒有空隙：網頁的陣列裡每列怎麼排、要不要上下翻過來、乘上 alpha（`pixelStorei`）都在 `webgl` 這個 crate 裡做，GPU process 不知道。大的圖照列切成幾個指令（`Part`），第一個不對時後面的都不做，所以網頁看到的還是一次。`readPixels` 一次最多要 8 MiB，更大的分幾次問；答案直接寫進網頁的陣列，中間不多存一份。
+- 圖片、canvas、影片、`ImageData` 當 texture 時，先照 `createImageBitmap` 的做法當場變成 RGBA（`FrameLayout::image_bitmap`：解碼、alpha 要不要乘上），`webgl` 這個 crate 只再翻過來、排成 texture 的格式，之後和陣列一樣。反過來，`toDataURL`、`drawImage`、`createImageBitmap` 要 WebGL 的 canvas 時從 GPU process 讀回來（`webgl::Context::read_canvas`）。
 - 送出去的這一段是 `renderer` 的 `webgl`（實作 `webgl::Gpu`；`WebGlContexts` 每個 process 一個，`WebGlContext` 給畫的那條 thread）：一批指令送了就走，問問題（建 context、`getError`、shader 編得怎樣）才等。GPU process 沒了、context 不見了，等的和之後問的都沒有答案，不會卡住。
 - 指令寫成 postcard 的位元組（`protocol::webgl::push`、`commands`），物件的號碼由 renderer 給。GPU process 要做到那一批時才解開，直接從收到的位元組讀，不另外存。
 - GPU process 那一側是 `viz` 的 `webgl/contexts.rs`（`ClientWebGl` 在 IO thread 上收，從不等）和 `webgl/context.rs`（在 `WebGL` thread 上做）。每個 context 自己排，輪到時做一則再到隊伍的最後，所以一個網頁送很多時別的網頁不用等它全部做完。

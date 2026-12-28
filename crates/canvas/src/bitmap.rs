@@ -212,6 +212,16 @@ pub enum ImageBitmapSourceData {
     },
 }
 
+impl ImageBitmapSourceData {
+    pub fn origin_clean(&self) -> bool {
+        match self {
+            Self::Encoded { origin_clean, .. }
+            | Self::Pixels { origin_clean, .. }
+            | Self::Blank { origin_clean, .. } => *origin_clean,
+        }
+    }
+}
+
 impl std::fmt::Debug for ImageBitmapSourceData {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {

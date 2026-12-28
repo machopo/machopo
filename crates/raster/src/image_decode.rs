@@ -634,8 +634,12 @@ pub(crate) mod tests {
         let truncated_webp = b"RIFF\x1a\0\0\0WEBPVP8 \x0e\0\0\0";
         assert_eq!(image_size(truncated_webp), None);
         assert!(decode(truncated_webp).is_none());
-        let webp =
-            crate::encode_webp(&[0, 128, 0, 255].repeat(40 * 30), Size::new(40, 30), true).unwrap();
+        let webp = crate::encode_webp(
+            &[0, 128, 0, 255].repeat(40 * 30),
+            Size::new(40, 30),
+            gfx::AlphaType::Opaque,
+        )
+        .unwrap();
         for (name, bytes) in [
             ("png", PNG),
             ("jpeg", JPEG),
@@ -877,8 +881,12 @@ pub(crate) mod tests {
         // Lossless VP8L with premultiplied alpha round-trip: `encode_webp`
         // expects premultiplied RGBA8, unpremultiplies on encode, and `decode`
         // premultiplies back.
-        let vp8l =
-            crate::encode_webp(&[128, 50, 0, 128, 0, 128, 0, 255], Size::new(2, 1), false).unwrap();
+        let vp8l = crate::encode_webp(
+            &[128, 50, 0, 128, 0, 128, 0, 255],
+            Size::new(2, 1),
+            gfx::AlphaType::Premultiplied,
+        )
+        .unwrap();
         assert_eq!(image_size(&vp8l), Some(Size::new(2, 1)));
         let decoded = decode(&vp8l).unwrap();
         assert_eq!(decoded.size, Size::new(2, 1));

@@ -16,7 +16,7 @@
 | 2a 畫圖的設定（混色、深度、stencil、裁切……），畫布的深度、stencil 和 MSAA，`getParameter`；Khronos 測試的跑法 | 完成 | 2026-12-28 |
 | 2b shader 的 uniform 和 attribute，`drawElements` | 完成 | 2026-12-28 |
 | 2c texture、framebuffer、renderbuffer，`readPixels` | 完成 | 2026-12-28 |
-| 2d 圖片、canvas、影片當 texture；`toDataURL`、`drawImage` 讀 WebGL 的 canvas | | |
+| 2d 圖片、canvas、影片當 texture；`toDataURL`、`drawImage` 讀 WebGL 的 canvas | 完成 | 2026-12-28 |
 | 2e 擴充 | | |
 | 2f context 不見和回來的事件 | | |
 | 2g Khronos 的 WebGL 1 測試，沒過的修好或說明 | | |
@@ -241,3 +241,55 @@
 | 刪掉的 cube texture 還綁著 | 補了測試，抓到了 |
 | GPU process 收到要讀超過 8 MiB 的，過了 8 MiB 還收 | 結果一樣：答案本身裝不下，那個 context 一樣沒了。這一道檢查是不先要那麼多記憶體 |
 | `copy_tex_sub_image_2d` 的參數對調 | 改到的只是名字，順序沒變；順序錯的由 `viz` 的測試抓到 |
+
+### 2d（2026-12-28，同一台）
+
+`webgl`、`gfx`、`canvas`、`raster`、`compositor`、`dom_api`、`dom_js`、`renderer` 的全部測試，`shell` 的 WebGL 的測試通過。clippy、`cargo fmt --check`、八個 `sanity.py`、`protocol_overview.py --check` 通過。WPT 的 `html/canvas/element/manual`、`html/canvas/element/video`、`html/canvas/element/drawing-images-to-the-canvas`、`html/canvas/element/fill-and-stroke-styles`、`html/canvas/offscreen/manual`、`html/semantics/embedded-content/the-canvas-element` 共 385 個測試都和預期一樣。
+
+**和原本想的不同的地方**：
+
+- **沒有新的 IPC 訊息**：圖片、canvas、影片、`ImageData`、`ImageBitmap` 用 `createImageBitmap` 已經有的那一套拿像素（解碼、alpha 要不要乘上），只是當場做好、不交給別的 thread；`webgl` 這個 crate 再上下翻、排成 texture 的格式，之後和陣列走同一條路。
+- **`ImageBitmap` 不看 `pixelStorei` 的上下翻和乘上 alpha**：它做的時候網頁已經說過要怎樣了（規範）。影片沒有 alpha，乘不乘都一樣，所以不換算。
+- **影片還沒有第一張圖時什麼都不做，也不是錯**，連大小都還不知道時才是 `INVALID_VALUE`（Blink 這樣）。
+- **`premultipliedAlpha: false` 的 canvas 匯出時顏色照原樣**：編 PNG、JPEG、WebP 的函式原本只分「不透明」和「乘過 alpha」，多了第三種（`gfx::AlphaType`）。先乘再除會差 1。
+- **讀 WebGL 的 canvas 時不管網頁綁著哪個 framebuffer**：先綁回 canvas、讀完再綁回去。
+- **把 context 已經不見的 WebGL canvas 當 texture 是 `INVALID_OPERATION`**（Blink 這樣），不是給一張透明的。
+
+**Khronos 的 WebGL 1 測試**：過 971 頁裡的 913 頁（2c 是 799 頁）。最後又跑了一次是 885 頁：多出來的都是拿不到 context，那 37 頁單獨跑全過，每次是哪些頁看排在誰後面。第一次沒過的 58 頁：
+
+| 幾頁 | 原因 | 什麼時候 |
+| --- | --- | --- |
+| 23 | 一個 process 的 context 到 32 個就建不起來，Chrome 是讓最舊的不見。11 頁單獨跑就過，是前面的頁留下的還沒收走；`textures/webgl_canvas` 的 8 頁自己一頁就建超過 32 個；4 頁測的就是建很多個和 context 不見 | 2f |
+| 9 | 壓縮的 texture，和 `context/methods` 要的 `compressedTexImage2D` | 2e |
+| 10 | 把 SVG 檔的 `<img>` 當 texture：`drawImage` 也還不畫 SVG 檔（`docs/limitations.md`） | 不在這份 RFC |
+| 1 | `textures/misc/exif-orientation`：513 項裡 80 項，都是 `createImageBitmap` 的 `imageOrientation: "none"`。這裡照 WPT 的 `createImageBitmap-exif-orientation_none.html`，不看 EXIF 的方向；Chrome 160、Firefox、WebKit 現在都把 `"none"` 當成 `"from-image"`，規範目前沒有 `"none"`（說之後會加回來，意思不同） | 規範把 `"none"` 加回來時再看 |
+| 14 | `OffscreenCanvas`（13 頁）和 WebGL 2（`texture-srgb-upload`） | 第 3、4 段 |
+| 1 | `shader-with-double-underscore`，Chrome 也不過 | 不用處理 |
+
+**一張圖當 texture 要多久**（release 版，Radeon 890M，1080p，毫秒；第一個數字是 `texImage2D` 本身，網頁的 script 等著；第二個是到 GPU 做完、讀得回來為止）：
+
+| 來源 | machopo | Chrome 160 |
+| --- | --- | --- |
+| 陣列 | 1.2／1.8 | 0.4／1.3 |
+| `ImageData` | 1.1／1.6 | 2.6／4.0 |
+| `ImageBitmap` | 0.7／1.2 | 2.2／3.4 |
+| PNG 的 `<img>`（每次都重新解碼） | 11.6／12.6 | 15.5／17.4 |
+| JPEG 的 `<img>` | 4.3／5.4 | 8.3／9.7 |
+| 2D 的 canvas（剛畫過） | 4.2／5.2 | 0.1／1.0 |
+| WebGL 的 canvas | 5.7／6.7 | 0.0／0.5 |
+| 影片，顯示卡解碼 | 9.5／10.6 | 0.1／2.1 |
+| 影片，CPU 解碼 | 6.3／7.8 | 0.1／2.3 |
+| 4K 的影片，顯示卡解碼 | 22.3／24.9 | 0.1／4.1 |
+| 4K 的影片，CPU 解碼 | 18.0／20.7 | 0.1／4.0 |
+
+像素本來就在 CPU 上的比 Chrome 快；本來在 GPU 上的（影片、canvas）Chrome 直接在 GPU 上複製，我們要拿回來再送過去。
+
+**留到後面的**：影片在 GPU 上直接變成 texture 要不要做（量到的數字在上面）；壓縮的 texture、浮點的 texture 收圖片（2e）。
+
+**mutation test**：50 條（`webgl` 26、`dom_js` 21、`raster` 3）。第一輪沒抓到的 3 條，補了測試，都抓到了：
+
+| 沒抓到的 | 補的測試 |
+| --- | --- |
+| context 不見了還去看來源（後面本來就會再看一次） | 不見之後給跨來源的影片：不該丟 `SecurityError` |
+| 綁著的是另一種 texture 也收 | 只綁了 `TEXTURE_2D`，給 cube 的一面 |
+| `drawImage` 把 WebGL 的 canvas 的寬高對調 | 在真的 machopo 裡畫一個 3×1 的 |

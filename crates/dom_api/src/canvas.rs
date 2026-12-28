@@ -29,7 +29,7 @@ use dom::{
     OffscreenCanvasRenderingContext2d, Path2d, PlaceholderFrame, Window, WorkerGlobalScope, names,
 };
 use elise::Gc;
-use gfx::{Color, FillRule};
+use gfx::{AlphaType, Color, FillRule};
 
 use crate::typed::{
     Callback, CanvasImageSourceParam, CanvasStyleParam, CanvasStyleRet, ImageBitmapSourceParam,
@@ -224,7 +224,7 @@ fn bitmap_to_export<'gc>(
             return Ok(Some(ExportBitmap {
                 pixels,
                 size: frame_size,
-                opaque,
+                alpha: alpha_type(opaque),
             }));
         }
         if !canvas::is_valid_bitmap_size(size) {
@@ -256,8 +256,24 @@ fn bitmap_to_export<'gc>(
                 export::export_bitmap(Some(data), background, size)
             })
         }
-        None => export::export_bitmap(None, [0; 4], size),
+        None => match crate::webgl::canvas_image(cx, canvas) {
+            Some((pixels, alpha)) => Some(ExportBitmap {
+                size: placeholder_frame_size(&pixels, size),
+                pixels,
+                alpha,
+            }),
+            None => export::export_bitmap(None, [0; 4], size),
+        },
     })
+}
+
+/// What the alpha of a 2D canvas's pixels is.
+fn alpha_type(opaque: bool) -> AlphaType {
+    if opaque {
+        AlphaType::Opaque
+    } else {
+        AlphaType::Premultiplied
+    }
 }
 
 fn bitmap_renderer_export<'gc>(
@@ -275,7 +291,7 @@ fn bitmap_renderer_export<'gc>(
         Ok(bmp.premultiplied_for_draw().map(|pixels| ExportBitmap {
             pixels,
             size: bmp.size,
-            opaque: false,
+            alpha: AlphaType::Premultiplied,
         }))
     }) {
         return result;
@@ -292,7 +308,7 @@ fn bitmap_renderer_export<'gc>(
                 bytes,
             ),
             size: fallback_size,
-            opaque: !alpha,
+            alpha: alpha_type(!alpha),
         }),
     )
 }
@@ -776,7 +792,9 @@ fn parse_image_bitmap_options(
     })
 }
 
-fn snapshot_bitmap_source<'gc, O: OpFront>(
+/// `source`'s pixels, or what they are made of, as they are now: an `InvalidStateError` if it
+/// has none.
+pub(crate) fn snapshot_bitmap_source<'gc, O: OpFront>(
     op: &mut O,
     cx: &ApiCx<'_, 'gc>,
     source: ImageBitmapSourceParam<'gc>,
@@ -897,10 +915,18 @@ fn snapshot_bitmap_source<'gc, O: OpFront>(
                         },
                     })
                 }
-                None => Ok(ImageBitmapSourceData::Blank {
-                    size,
-                    background: [0; 4],
-                    origin_clean: true,
+                None => Ok(match crate::webgl::canvas_image(cx, canvas) {
+                    Some((data, alpha)) => ImageBitmapSourceData::Pixels {
+                        data,
+                        size,
+                        premultiplied: alpha != AlphaType::Unpremultiplied,
+                        origin_clean: true,
+                    },
+                    None => ImageBitmapSourceData::Blank {
+                        size,
+                        background: [0; 4],
+                        origin_clean: true,
+                    },
                 }),
             }
         }
@@ -3161,8 +3187,25 @@ fn source_image<'gc>(
                 image::canvas_source(Some(data), background, size)
             })
         }
-        None => image::canvas_source(None, [0; 4], size),
+        None => match crate::webgl::canvas_image(cx, source) {
+            Some((image, alpha)) => webgl_source(image, alpha, size),
+            None => image::canvas_source(None, [0; 4], size),
+        },
     }))
+}
+
+/// What a WebGL context has on its canvas of `size`.
+fn webgl_source(image: gfx::ImageData, alpha: AlphaType, size: (u32, u32)) -> SourceImage {
+    let own = image.decoded.unwrap_or_default();
+    let is_premultiplied = alpha != AlphaType::Unpremultiplied;
+    let mut bitmap = ImageBitmapData::new((own.width, own.height), image, is_premultiplied, true);
+    let (width, height) = (f64::from(size.0), f64::from(size.1));
+    SourceImage {
+        data: bitmap.premultiplied_for_draw(),
+        size: (width, height),
+        density: (f64::from(own.width) / width, f64::from(own.height) / height),
+        origin_clean: true,
+    }
 }
 
 /// `drawImage` (`canvas::image::draw_image_op`): nothing for a number that

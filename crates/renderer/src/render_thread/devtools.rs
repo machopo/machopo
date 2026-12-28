@@ -1554,7 +1554,7 @@ mod tests {
             let bitmap = ExportBitmap {
                 size: (1, 1),
                 pixels: gfx::ImageData::decoded(gfx::Size::new(1, 1), vec![255, 0, 0, 255]),
-                opaque: true,
+                alpha: gfx::AlphaType::Opaque,
             };
             let _ = cx.request_offscreen_canvas_blob(ctx, Some(bitmap), ImageEncoding::Png);
             let _ = cx.request_image_bitmap(

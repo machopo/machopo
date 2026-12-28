@@ -76,9 +76,9 @@ use crate::typed::{
     SharedWorkerObject, SharedWorkerOptionsArg, ShowPopoverOptionsArg, SignalMember, SignalObject,
     Slottables, SourceBufferListObject, SourceBufferObject, StaticRangeInitArg, StaticRangeListArg,
     StorageAreaObject, StorageEventObject, StringOrNumber, StringPairs, StringSequence, Strings,
-    SubmitEventObject, SubmitterObject, TargetObject, TestReportBodyObject, TextEventObject,
-    TextTrackListObject, TextTrackObject, TimelineArg, TimerHandler, ToggleEventObject,
-    TogglePopoverOptionsArg, ToggleSourceObject, TrackEventObject, TrackObject,
+    SubmitEventObject, SubmitterObject, TargetObject, TestReportBodyObject, TexImageSource,
+    TextEventObject, TextTrackListObject, TextTrackObject, TimelineArg, TimerHandler,
+    ToggleEventObject, TogglePopoverOptionsArg, ToggleSourceObject, TrackEventObject, TrackObject,
     TransitionEventObject, U16Default302, UaBrands, UaDataValuesPromise, UaLowEntropyJson,
     UiEventObject, Uint8ClampedArray, UnrestrictedDouble, UnrestrictedFloat,
     VideoFrameRequestCallback, ViewObject, VisualViewportObject, WakeLockSentinelObject,
@@ -6348,6 +6348,15 @@ crate::declare! {
             r#type: u32,
             pixels: PixelSource,
         ) = webgl::tex_image_2d;
+        #[front]
+        method texImage2D(
+            target: u32,
+            level: i32,
+            internalformat: i32,
+            format: u32,
+            r#type: u32,
+            source: TexImageSource,
+        ) = webgl::tex_image_2d_of;
         method texParameterf(target: u32, pname: u32, param: UnrestrictedFloat) = webgl::tex_parameter_f;
         method texParameteri(target: u32, pname: u32, param: i32) = webgl::tex_parameter_i;
         method texSubImage2D(
@@ -6361,6 +6370,16 @@ crate::declare! {
             r#type: u32,
             pixels: PixelSource,
         ) = webgl::tex_sub_image_2d;
+        #[front]
+        method texSubImage2D(
+            target: u32,
+            level: i32,
+            xoffset: i32,
+            yoffset: i32,
+            format: u32,
+            r#type: u32,
+            source: TexImageSource,
+        ) = webgl::tex_sub_image_2d_of;
         method uniform1f(
             location: Option<WebGLUniformLocation>,
             x: UnrestrictedFloat,

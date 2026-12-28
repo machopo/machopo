@@ -133,6 +133,81 @@ fn a_page_reads_the_pixels_that_it_gave_a_texture() {
     assert!(browser.end().success());
 }
 
+/// Pixels go from a canvas into a texture, from there onto another canvas, and from that into
+/// a third, a file and a texture again: the right way up, and as they were.
+#[test]
+fn an_image_goes_through_webgl() {
+    const GOES: &str = r#"return (async () => {
+        const canvas = (width, height) =>
+            Object.assign(document.createElement('canvas'), { width, height });
+        const data = new ImageData(2, 2);
+        data.data.set([255, 0, 0, 255, 0, 255, 0, 128, 0, 0, 255, 255, 9, 8, 7, 0]);
+        const from = canvas(2, 2);
+        from.getContext('2d').putImageData(data, 0, 0);
+        const drawn = canvas(2, 2), gl = drawn.getContext('webgl');
+        const flat = gl.TEXTURE_2D, pixels = [gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE];
+        const read = () => gl.readPixels(0, 0, 2, 2, gl.RGBA, gl.UNSIGNED_BYTE, bytes);
+        const bytes = new Uint8Array(16), said = [];
+        const attach = texture => {
+            gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, flat, texture, 0);
+        };
+        gl.bindTexture(flat, gl.createTexture());
+        gl.bindFramebuffer(gl.FRAMEBUFFER, gl.createFramebuffer());
+        gl.texImage2D(flat, 0, ...pixels, from);
+        attach(gl.getParameter(gl.TEXTURE_BINDING_2D));
+        read();
+        said.push([...bytes]);
+        gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, true);
+        gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, true);
+        gl.texImage2D(flat, 0, ...pixels, from);
+        read();
+        said.push([...bytes]);
+
+        gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+        gl.enable(gl.SCISSOR_TEST);
+        for (const [x, y, ...color] of [[0, 1, 1, 0, 0, 1], [0, 0, 0, 0, 1, 1]]) {
+            gl.scissor(x, y, 1, 1);
+            gl.clearColor(...color);
+            gl.clear(gl.COLOR_BUFFER_BIT);
+        }
+        const to = canvas(2, 2).getContext('2d');
+        to.drawImage(drawn, 0, 0);
+        said.push([...to.getImageData(0, 0, 2, 2).data]);
+        gl.texImage2D(flat, 0, ...pixels, drawn);
+        gl.bindFramebuffer(gl.FRAMEBUFFER, gl.createFramebuffer());
+        attach(gl.getParameter(gl.TEXTURE_BINDING_2D));
+        read();
+        said.push([...bytes], gl.getError());
+        const image = new Image();
+        image.src = drawn.toDataURL();
+        await image.decode();
+        to.clearRect(0, 0, 2, 2);
+        to.drawImage(image, 0, 0);
+        said.push([...to.getImageData(0, 0, 2, 2).data]);
+        // As large as its canvas is, wherever it is drawn.
+        const wide = canvas(3, 1).getContext('webgl');
+        wide.clearColor(0, 0, 1, 1);
+        wide.clear(wide.COLOR_BUFFER_BIT);
+        to.clearRect(0, 0, 2, 2);
+        to.drawImage(wide.canvas, 0, 0);
+        said.push([...to.getImageData(0, 0, 2, 2).data]);
+        return said;
+    })()"#;
+    let server = server(&[("/", Route::ok("text/html", "<!DOCTYPE html>"))]);
+    let mut browser = Browser::start_with_args_and_env(&[GPU_PROCESS, "--webgl=any"], &[]);
+    let session = browser.attach();
+    browser.navigate(&session, &server.url("/"));
+    let said = script(&mut browser, &session, GOES, json!([])).unwrap();
+    let (red, green, blue, none) = ([255, 0, 0, 255], [0, 255, 0, 128], [0, 0, 255, 255], [0; 4]);
+    let given = [red, green, blue, none].concat();
+    let turned = [blue, none, red, [0, 128, 0, 128]].concat();
+    let drawn = [red, none, blue, none].concat();
+    let again = [blue, none, red, none].concat();
+    let wide = [blue, blue, none, none].concat();
+    assert_eq!(said, json!([given, turned, drawn, again, 0, drawn, wide]));
+    assert!(browser.end().success());
+}
+
 /// The color at each of `points` of what the tab shows, as its next frame has it.
 fn seen<const N: usize>(
     browser: &mut Browser,
