@@ -1,0 +1,213 @@
+# RFC 0277：網頁上的 WebGL 1 和 2
+
+- 開始日期：2026-12-28
+- 狀態：👍 已接受：2026-12-28
+- 細節：`details.md`
+
+## 摘要
+
+讓網頁用得到 WebGL：`canvas.getContext('webgl')` 和 `'webgl2'` 給出真的 context，網頁叫的 OpenGL 指令從 renderer 送到 GPU process，由 ANGLE 畫，畫好的圖不複製就由 Viz 合成。這是 WebGL 的第二份 RFC，底層（ANGLE、怎麼畫、怎麼把圖給 Viz）在 [RFC 0273](../0273-angle/README.md) 做完了。做完之後預設打開。
+
+## 動機
+
+現況（2026-12-28，`main` 的 `e04c3b82`）：`getContext('webgl')` 和 `'webgl2'` 回 `null`，地圖、3D 的網頁、遊戲都不能用。GPU process 裡已經畫得出來，但只有測試用得到，`--webgl` 預設是 `off`。
+
+Chrome 的統計（chromestatus，2026-12-26，頁面瀏覽的百分比）：
+
+| | % |
+| --- | --- |
+| `<canvas>` 建了 WebGL 1 的 context | 34.0 |
+| `<canvas>` 建了 WebGL 2 的 context | 6.8 |
+| 讀顯示卡的型號（`WEBGL_debug_renderer_info`） | 35.0 |
+| `OffscreenCanvas` 建了 WebGL 1、2 的 context | 3.6、2.9 |
+
+讀型號的比建 WebGL 1 的還多，所以大部分頁面應該只是在認裝置，不是要畫東西【推論】。真的要畫的，現在的函式庫多半要 WebGL 2：量過的七個頁面裡有六個（three.js 的三個、水族箱、Babylon.js、deck.gl），只有 MapLibre 的那一頁是 WebGL 1（`details.md` 的「真的網頁叫多少次」）。
+
+目標：
+
+1. 地圖（MapLibre）、three.js、Babylon.js、deck.gl 這些函式庫的網頁畫得對，操作起來順。
+2. 對得上規範：Khronos 的 WebGL 測試在 WebGL 1 和 2 都跑，沒過的每一項說得出原因。
+3. 網頁不能靠 WebGL 讀到別的網頁或別的程式的東西，也不能弄壞瀏覽器：指令是不可信的輸入，畫太久或弄壞 GPU 的只影響它自己。
+4. 沒有用 WebGL 的網頁不多付：啟動時間、記憶體都量過。
+
+要解決的 `docs/limitations.md` 裡的限制：「WebGL 只有底層……網頁上還沒有」那一條和它的 Windows 那兩點、`<canvas>` 和 `OffscreenCanvas` 兩條裡的 WebGL 部分；`docs/test-gaps.md` 裡 `WebGL` 的 thread 卡住時 watchdog 會不會發現的那一列。
+
+**不在範圍內**：
+
+- WebGPU、WebXR。
+- 用 GPU 畫 2D 的 canvas 和網頁內容。
+- 給 WebAssembly 的 component（`dom_wasm`）用；一般的 wasm 經過 JS 照樣能用。
+- Viz 退回 Browser 的 process 時的 WebGL：那裡沒有 sandbox，`getContext` 回 `null`。
+- V8 的 Fast API calls（JS 直接呼叫原生函式的捷徑）：2D 的 canvas 上量過、不做（[RFC 0061](../0061-bindings-performance/README.md) 第 2 條）。WebGL 的函式大多只收數字，比較合用，見「之後的可能」。
+
+## 設計概要
+
+網頁照平常的寫法就能用：
+
+```js
+const gl = canvas.getContext('webgl2');
+gl.clearColor(1, 0, 0, 1);
+gl.clear(gl.COLOR_BUFFER_BIT); // 只是記下來，馬上回來
+gl.getError();                 // 要問 GPU process，等它回答
+```
+
+一個 frame 的路：
+
+```text
+renderer                                  GPU process
+main thread                               WebGL 的 thread           Viz
+  gl.xxx() 記進一批      ──一批指令──▶    ANGLE 照順序畫
+  frame 結束：「這張好了，第 N 張」 ──▶   畫完，第 N 張給 Viz ────▶  有第 N 張了
+  頁面的 frame：「這裡放第 N 張」 ─────────────────────────────────▶ 兩邊都到了才顯示
+```
+
+- **指令是單向的**：網頁一直叫，不等 GPU process。量過的頁面畫起來之後，一個 frame 叫 12 到 4,441 次，幾乎沒有一次要等答案。
+- **WebGL 的 `<canvas>` 自己一層**，和影片一樣；2D 的照舊畫進頁面的 layer。
+- **DOM 和 canvas 同一個 frame 換**：地圖拖動時，上面的標籤不會和地圖錯開。
+
+## 詳細設計
+
+### 指令怎麼過去
+
+renderer 把指令排成一批，用現有的直接通道當一則訊息送過去（Firefox 的做法，「已決定的事項」第 2 條）。
+
+- **一張表說有哪些指令**，放在 `protocol`：名字、參數的型別。兩邊都從它來，多一個函式就多一行。
+- **寫成位元組用現有的格式**（postcard）。在這台上試過：寫一個指令約 11 ns、讀約 7 ns，像水族箱那麼多的一個 frame（約 4,000 個、54 KB）兩邊合計約 0.07 ms（`details.md` 的「寫成位元組要多久」）。
+- **什麼時候送**：一批滿了、要問問題之前、frame 結束、用到它的 task 結束。
+- **大的資料**（texture、頂點）一樣在批裡；到 64 KiB 時走共用記憶體，通道本來就會。給 ANGLE 之前先複製到 GPU process 自己的記憶體：共用記憶體的內容 renderer 隨時改得了，檢查完才改就繞過檢查了。
+- **不會無限堆積**：在路上的位元組有上限，超過時 renderer 等。
+
+### 誰記得什麼
+
+renderer 只記它本來就得記的，其他的問 GPU process（WebKit 的做法，「已決定的事項」第 3 條）。
+
+- **物件的號碼由 renderer 給**：`createTexture()` 不用等。GPU process 收到沒有的、重複的號碼時，那個 context 作廢。
+- **綁著哪個物件由 renderer 記**：`getParameter(gl.CURRENT_PROGRAM)` 要還同一個 JS 物件，GPU process 不知道 JS 的物件。
+- **上限和支援的擴充在建 context 時一次給齊**，之後不變。
+- **shader 的程式連結好之後，所有的 uniform 和 attribute 一次給齊**：deck.gl 載入時問了 5,834 次 `getActiveUniform` 和 3,087 次 `getUniformLocation`，一次一次問要來回快九千次。
+- **其他的問**：`getError`、少用的 `getParameter`、`readPixels`、編 shader 的錯誤訊息。問的時候先把前面的指令送出去，main thread 等答案；GPU process 不在了就當成 context 沒了，不會卡住。
+- **參數對不對由 ANGLE 檢查**，它有 WebGL 模式；renderer 只檢查 ANGLE 看不到的（別的 context 的物件、JS 的陣列長度、還沒載入好或別的網站的圖片）。所以錯誤兩邊都有，`getError` 先給 renderer 自己的，沒有才問。
+
+### 畫好的圖和頁面的 frame 對齊
+
+指令是 GPU process 的另一條 thread 在畫，頁面的 frame 到 Viz 時，那張圖可能還沒畫好。
+
+只有那一頁的 frame 等，視窗的其他部分照常更新（Firefox 的做法，「已決定的事項」第 4 條）。
+
+- Viz 已經有「frame 先放著，等別的東西到了才顯示」的機制（跨網站的 iframe 用的），多一種要等的東西：第 N 張圖。
+- **等的是指令都交給驅動了，不是 GPU 畫完**：後面那一段由「畫好了」的記號接手（RFC 0273 第 9、14、17 條），不佔 CPU。
+- **一頁等著的時候，Viz 不叫它畫下一個**。不這樣的話，新的 frame 一直換掉等著的那一個，每次都差一點，就永遠不顯示。網頁也因此自動慢到 GPU process 跟得上的速度。
+- 等太久（shader 編了好幾秒）時的上限在第 1 段定。
+
+### canvas 的那一層
+
+- `compositor` 多一種 layer，說哪個 canvas、第幾張；Viz 畫的時候把圖上下翻過來（OpenGL 的第 0 列在下面）。
+- `alpha`、`premultipliedAlpha`、`antialias`（MSAA，交出去之前合成一張）、`preserveDrawingBuffer`（留著原本的、交一份複本）都照規範。
+- 要像素的地方（`toDataURL`、`toBlob`、`drawImage`、`createImageBitmap`、列印）從 GPU process 讀回來。
+
+### context 會不見
+
+- **網頁要準備好它隨時會沒了**，這是規範的一部分：`webglcontextlost`、`webglcontextrestored`。GPU process 換掉、GPU 重置、開太多個，都走這條路。
+- **數量有上限**，超過時收掉最久沒用的。Chromium 和 WebKit 一個 renderer 16 個、worker 4 個。
+- **GPU 重置之後**，ANGLE 在 sandbox 裡開不了新的 device，所以那個 GPU process 結束、換一個新的（Chromium 也是）。
+- **一個網站一直弄壞它時，不再給它 WebGL**，而且不算進「GPU process 當掉太多次就退回 Browser 的 process」：不然一個壞的網頁就讓整個瀏覽器少一層保護。
+
+### 程式放在哪裡
+
+| 哪裡 | 做什麼 |
+| --- | --- |
+| `protocol` | 指令的表、問題和答案、每一種的上限 |
+| 新的 crate `webgl`（renderer 這一側，純 safe Rust，不碰 DOM） | context 記得的事、renderer 該做的檢查、排成一批；和 `canvas` 之於 2D 一樣 |
+| `dom_api`、`dom_js` | JS 的介面：約 230 個函式、560 個常數 |
+| `renderer`、`compositor` | 送出去、等答案、那一層、什麼時候交一張 |
+| `viz` | 收指令、檢查、叫 `gl_angle`；圖到了沒有 |
+| `gl_angle` | 其餘的 OpenGL 函式（現在約 45 個） |
+| `browser`、`shell` | 哪個網站不給、GPU process 換掉、`--webgl` 的預設 |
+
+### 安全
+
+- **指令是攻擊者能寫的**：號碼、大小、長度、順序都可能是假的。數字由 ANGLE 檢查；收記憶體的函式，長度由 `gl_angle` 從 slice 來。解出來的不對是壞訊息，那個 renderer 結束。
+- **context 之間隔開**：一個 context 的號碼在別的沒有意義（RFC 0273 有測試）。沒畫過的記憶體是 0。
+- **別的網站的圖片**照規範不能當 texture，沒有 CORS 就丟例外：不然用 shader 的時間猜得出內容。
+- **ANGLE 或驅動自己有洞時**靠 GPU process 的 sandbox，每個月跟 ANGLE 的修正。
+
+### 測試
+
+- **Khronos 的 WebGL 測試**（約 3,000 頁，21 MB）：主要的驗收。不放進 repo 也不上 CI，照 `test.py players` 的做法，固定一個 commit、下載時驗證雜湊、在本機跑，預期不過的列成一份清單。
+- **WPT 的 `webgl/`**（19 個檔案）：介面的形狀、`texImage2D` 的來源。
+- **reftest 和情境**：DOM 和 canvas 同一個 frame 換、GPU process 換掉之後畫得回來、好幾頁同時用、背景的分頁。CI 上用 lavapipe。
+- **fuzz**：讓收指令的那一端吃任意的位元組。
+- **mutation test**：每一段照慣例。
+- **watchdog**：網頁編一個很久的 shader，GPU process 被換掉。
+
+### 分階段
+
+每一段開始前只決定那一段的事。
+
+1. **一條路打通**：指令的表、一批一批送、問問題、canvas 自己一層、和頁面的 frame 對齊；`clear`、一個三角形、`getError`。要用 `--webgl=gpu` 才有。
+2. **WebGL 1**：其餘的函式、圖片和影片當 texture、讀回像素、最常用的擴充。
+3. **WebGL 2** 和其餘的擴充。
+4. **`OffscreenCanvas` 和 worker**。
+5. **打開**：context 不見和回來、數量和記憶體的上限、不給壞的網站、Windows 上和解影片的共用 device（RFC 0273 第 16 條）、三個平台的測試和啟動的代價；預設改成打開。
+
+## 缺點
+
+- **網頁碰得到驅動了**。這是瀏覽器裡最常被攻擊的地方之一；我們靠 ANGLE 的檢查、GPU process 的 sandbox 和每月的更新，三家也是。
+- **函式很多**，大多是機械式的，但每一個都要對得上規範。
+- **一批滿了或 frame 結束才送**，GPU process 比 WebKit 那種兩邊一直看著同一個位置的晚一點開始畫。
+- **問問題時 main thread 停下來**：規範的介面就是同步的，三家也是。常問的一次給齊，量過的頁面畫起來之後幾乎不問。
+- **GPU process 多一份工作和記憶體**：一個 canvas 至少兩張圖，有 MSAA 的更多。
+
+## 理由和其他做法
+
+- **不做會怎樣**：地圖和 3D 的網頁一直不能用；認裝置的那些頁面也會把我們當成很舊的或假的瀏覽器【推論】。
+- **指令直接在 renderer 裡畫**：不用送，但 renderer 的 sandbox 要對驅動打開，等於沒有。三家現在都不這樣做。
+- **改用 wgpu 做一套 WebGL**：RFC 0273 的「為什麼是 ANGLE」比較過。
+- 指令怎麼送、誰記得什麼、畫面怎麼對齊，各種做法的比較在 `details.md`。
+
+## 先例
+
+三家都把指令送到 GPU process，canvas 自己一層。Chromium 和 WebKit 用 ANGLE 的 WebGL 模式檢查參數；Firefox 自己檢查，ANGLE 只當驅動和翻譯 shader。不同的地方：
+
+| | Chromium | Firefox | WebKit |
+| --- | --- | --- | --- |
+| 指令怎麼送 | 1 MiB 的環狀緩衝區，用訊息說寫到哪 | 排成一批，一則訊息 | 2 MiB 的環狀緩衝區，位置也共用 |
+| 誰記得狀態 | 兩邊各一份 | 大部分在網頁這一側 | 大部分用問的 |
+| 圖還沒畫好時 | 整個視窗的這個 frame 等 | 那一頁的 frame 等 | 網頁的 main thread 等 |
+
+## 已決定的事項
+
+從 RFC 0273 帶過來的：WebGL 分成兩份，WebGL 1 和 2 都在這一份（第 2 條）；WebGL 在 GPU process 裡自己一條 thread，所有網頁共用（第 13 條）；Windows 上預設打開之前要先和解影片的共用 device（第 16 條）。
+
+2026-12-28 確認：
+
+1. **WebGL 1、2 和 worker 都在這一份，照「分階段」的五段做**，每段做完可以先 merge；前四段要加 `--webgl=gpu` 才有，第 5 段才預設打開。不選這一份只做 WebGL 1、2 另開一份：量過的七個頁面有六個要 WebGL 2，而參數大多由 ANGLE 檢查，WebGL 2 主要是多約 90 個函式，分開省不到什麼。不選不做 worker 和少用的擴充：約 3% 的頁面瀏覽在 `OffscreenCanvas` 上建 WebGL，預設打開之後還要回頭補。
+2. **指令一批一則訊息**，走解影片已經在用的直接通道。水族箱那麼多的一個 frame，寫加讀約 0.07 ms，哪一種送法都要付。
+   - 不選把管道開到直接通道上（共用的環狀緩衝區，用訊息說寫到哪；Chromium 的做法）：一樣是一批一則訊息，開始畫的時間相同，估計一個 frame 只省約 5 µs；64 KiB 以上的內容現在就會走共用記憶體。卻要放寬 `ipc` 對互不信任的兩端的規則，檢查、模型和 fuzz 都要加。
+   - 不選兩邊一起看位置的環狀緩衝區（WebKit）：能早點開始畫，但是全新的協定，三個平台都要 `unsafe`。批做小一點能拿回大部分。
+   - 不選一個指令一則訊息：一個 frame 會有幾千次系統呼叫。
+   - 之後量到不夠快時，換掉的只有送的那一層，指令的表和格式照用。
+3. **renderer 只記必要的，其他的問 GPU process**：綁著的物件、上限和擴充（建 context 時一次拿齊）、每個程式的 uniform 和 attribute（連結好時一次拿齊）。量過的七個頁面畫起來之後 10 秒內沒有一次要等；載入時最多的 deck.gl 剩約 250 次，估計合計幾 ms，第 1 段實際量。
+   - 不選 renderer 幾乎全部都記（Firefox）：每個函式都要跟著更新、還要自己檢查參數，同一件事和 ANGLE 各算一次，可能對不上。
+   - 不選兩邊各記一份（Chromium）：程式最多，好處和上一個一樣。
+   - 之後發現哪個設定常被問，單獨加記那一個。
+4. **圖還沒畫好時，只有那一頁的 frame 等**，接在 Viz 現有的「等別的 surface 到了才顯示」上；等的時候不叫那一頁畫下一個，免得新的一直換掉等著的那一個。DOM 和 canvas 因此一定同一個 frame 換。
+   - 不選整個視窗等（Chromium）：網頁畫得慢時，分頁列和網址列也跟著慢。
+   - 不選網頁的 main thread 等（WebKit）：每個 frame 都可能擋住 script。
+   - 不選都不等、先用上一張（影片的做法）：地圖和上面用 DOM 做的標記會差一個 frame。
+
+## 待決定
+
+各段開始前：
+
+- 第 1 段：等太久時怎麼辦、一批多大、在路上的上限。
+- 第 2 段：`UNMASKED_RENDERER` 說實話還是說個大概（三家都不一樣，見 `details.md` 的「顯示卡的型號」）；先做哪些擴充。
+- 第 3 段：不做哪些擴充；`drawingBufferColorSpace` 的 `display-p3` 和浮點數的畫布做不做。
+- 第 5 段：數量和記憶體的上限；一個網站弄壞幾次、多久之內就不給；Khronos 的測試要過到什麼程度才預設打開。
+
+## 之後的可能
+
+- WebGPU：自己一層的 canvas、圖和頁面對齊、context 不見的處理都用得到。
+- 用 GPU 畫 2D 的 canvas：它的圖可以直接當 WebGL 的 texture，不用讀回來再送。
+- Fast API calls：預設打開之後，真的網頁上量到呼叫的成本看得出來時再試。
+- 影片的畫面在 GPU 上直接變成 texture，不經過 renderer（Chromium 的做法）。

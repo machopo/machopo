@@ -1,0 +1,138 @@
+# RFC 0277 的細節
+
+這份是 `README.md` 的補充，結論和決定以那邊為準。2026-12-28 查的原始碼都是當天的主線：Chromium、Firefox、WebKit。標【推論】的是從讀到的東西推出來的，標【照記憶】的沒有查。
+
+## 真的網頁叫多少次
+
+2026-12-28，headless 的 Chrome 160，這台筆電（Ryzen AI 9 HX 370，Radeon 890M）。把 context 的每個函式包一層數次數，載入完再數約 10 秒。「一個 frame」只算有畫東西的。
+
+| 頁面 | context | 一個 frame 幾次（中位數／p95） | 一個 frame 多少資料 | 載入時的資料 |
+| --- | --- | --- | --- | --- |
+| Babylon.js 的 playground | WebGL 2 | 12／12 | 不到 1 KB | 0.2 MB |
+| three.js 的 shadowmap | WebGL 2 | 131／151 | 3 KB | 5.6 MB |
+| MapLibre 的示範地圖 | WebGL 1 | 271／445 | 17 KB | 25.7 MB |
+| three.js 的 keyframes | WebGL 2 | 488／511 | 12 KB | 24.8 MB |
+| deck.gl 的首頁 | WebGL 2，三個 | 555／555 | 38 KB | 48.2 MB |
+| three.js 的 sprites | WebGL 2 | 1,273／1,346 | 29 KB | 31.3 MB |
+| WebGL 水族箱（500 條魚） | WebGL 2 | 4,441／4,481 | 33 KB | 28.3 MB |
+
+- **畫起來之後幾乎不問問題**：10 秒裡只有量測自己問的一次 `getParameter`，和 deck.gl 的 `isContextLost`（renderer 自己答得出來）。
+- **載入時問很多**，大多是「這個程式有哪些 uniform」：deck.gl 有 5,834 次 `getActiveUniform`、3,087 次 `getUniformLocation`；three.js 的 keyframes 各 333 次。
+- 沒量到的：PixiJS 的 bunnymark（網址換了，沒有建 context）、Google 地圖（headless 裡停在前面，只叫了 49 次）。
+- 大的遊戲（Unity、Unreal 匯出的）沒有量，一個 frame 可能更多【推論】。
+
+## 指令怎麼送
+
+| | A. 一批一則訊息 | B1. 環狀緩衝區，用訊息說寫到哪 | B2. 環狀緩衝區，位置也在共用記憶體裡 | C. 一個指令一則訊息 |
+| --- | --- | --- | --- | --- |
+| 怎麼做 | renderer 把指令排成一段位元組，滿了或 frame 結束時送出去 | 內容寫進共用記憶體，每一批送一則很小的訊息說寫了多少 | 兩邊看同一個位置，一直寫、一直讀；對方睡著時才叫醒 | 每次呼叫都是一則 |
+| GPU process 什麼時候開始畫 | 第一批到的時候 | 同 A | 幾乎馬上 | 馬上 |
+| 比 A 省 | | 內容不過 socket：54 KB 約幾 µs | 同左，再加上大部分的訊息 | 不省，每個指令多一次系統呼叫 |
+| 我們有的 | 解影片的走這條路；64 KiB 以上的內容自動走共用記憶體 | `ipc` 的管道就是這種，但只在 Browser 和它的 child 之間 | 沒有：`ipc` 的共用記憶體裡沒有兩邊一起看的位置 | 有 |
+| 要新做什麼 | 通道上多一種目的地 | 讓直接通道開得了管道：現在不准，兩端互不信任的檢查、模型、fuzz 都要加 | 新的協定：對方隨時改得了的位置、怎麼睡和叫醒，三個平台的 `unsafe` 和模型 | 沒有 |
+| 不會無限堆積 | 在路上的位元組有上限，要自己數 | 管道本來就會 | 緩衝區滿了就等 | 通道的佇列 |
+| 誰這樣做 | Firefox | Chromium | WebKit | 沒有 |
+
+- **Chromium**：每個 context 一塊 1 MiB 的 command buffer，大的資料走另一塊 64 KiB 到 16 MiB 的 transfer buffer。每 100 個指令看一次時間，過了 500 µs、或用掉 1/16（GPU process 閒著時）或 1/2 時通知對方（`cmd_buffer_helper.cc`）；通知是一則訊息，帶著寫到哪裡（`CommandBufferProxyImpl::Flush` 的 `put_offset`，`gpu_channel.mojom` 的 `FlushDeferredRequests`）。它是 2009 年起的設計，2D 的 canvas、網頁內容的 raster 都走同一套【照記憶】。
+- **WebKit**：2 MiB 的環狀緩衝區（`StreamClientConnection`），兩邊的位置是共用記憶體開頭的兩個 atomic（`StreamConnectionBuffer.h`）；訊息由 `RemoteGraphicsContextGL.messages.in` 產生，標 `StreamBatched` 的攢到 100 個才叫醒對方。
+- **Firefox**：排進一塊 100 KB 的共用記憶體（`webgl.out-of-process.shmem-size`），滿了、frame 結束、要問問題之前用一則 `DispatchCommands` 送出去；送了 20 次沒有回音就 ping，70 次時同步等一次，免得堆太多（`WebGLChild.cpp`）。
+
+**我們的管道**（`ipc` 的 `data_pipe`、`core::pipe`）是 B1：body 從 Browser 到 renderer 走它，每寫一段送一則 `PipeData` 說寫了多少，讀的一端讀了一半再說讀到哪。直接通道（renderer 到 GPU process）上只有整塊借出去、讀完還回來的共用記憶體，核心的訊息只准 `Released`，不開管道。
+
+B1 和 A 都是一批一則訊息，所以開始畫的時間一樣，差的只有內容怎麼過去。不用共用記憶體時，這台上 64 KiB 的來回比 64 B 的多約 11 µs（RFC 0147 的 Linux 的表），單程約 5 µs；水族箱的一個 frame 就是差這麼多。
+
+### 寫成位元組要多久
+
+同一天、同一台、綁在一顆核心上，獨立的小程式（release build，postcard 1.1.3）。約 4,000 個指令，種類的比例照水族箱的一個 frame：
+
+| | 每個指令 | 一個 frame |
+| --- | --- | --- |
+| postcard 寫 | 10.9 ns | 44 µs |
+| postcard 讀 | 7.1 ns | 29 µs |
+| 複製一次（54 KB） | | 0.8 µs |
+| 固定長度的格式寫（Chromium 那種，每個欄位 4 bytes；89 KB） | 4.0 ns | 16 µs |
+
+60 Hz 的一個 frame 是 16.7 ms，所以水族箱這麼多的指令，寫加讀佔 0.4%。固定長度的格式省得到的約 0.03 到 0.05 ms，不值得為它另外寫一套格式和它的檢查。
+
+沒有量的：JS 呼叫到我們的函式要多久、ANGLE 執行一個指令要多久。後面那個通常比這裡的都大【推論】。
+
+## 誰記得狀態
+
+| | A. renderer 記全部 | B. 只記必要的 | C. 兩邊都記 |
+| --- | --- | --- | --- |
+| `getParameter` | 馬上回答 | 綁著的物件和上限馬上回答，其他的問 | 馬上回答 |
+| 畫起來之後會不會停 | 不會 | 量過的頁面不會 | 不會 |
+| 要寫多少 | 每個狀態都要跟著每個指令改，還要自己檢查參數（不然記的會錯） | 最少 | 最多 |
+| 會不會和 ANGLE 對不上 | 會：同一件事兩個地方算 | 幾乎沒有重複的事 | 會 |
+| 誰這樣做 | Firefox | WebKit | Chromium（Blink 一份、command buffer 的 client 一份，GPU process 那一側還有） |
+
+- **一定要記的**：綁著的物件（要還同一個 JS 物件）、JS 物件和號碼的對照、上限和擴充、程式連結的結果、`pixelStorei` 裡 WebGL 自己加的那幾個（`UNPACK_FLIP_Y_WEBGL` 這類，圖片在 renderer 轉）。
+- **連結的結果一次給齊**是 Firefox 的做法（`GetLinkResult`，所有 `getActive*`、`get*Location` 都從它答）；Chromium 是 `ProgramInfoManager`，第一次問的時候整份拿回來；WebKit 的 program 物件上記著 `activeUniforms`。
+- **`getError`** 三家都要問 GPU process；renderer 自己發現的錯誤，Firefox 先給自己的，Chromium 先問再給自己的。
+- **編 shader 不等**：`compileShader`、`linkProgram` 只是送出去，問結果時才等。`KHR_parallel_shader_compile` 讓網頁先問「好了沒」，那個答案不能擋住。
+- 載入時會停幾次：每個程式連結之後問一次，加上零星的 `getParameter`。deck.gl 有 103 次 `getProgramParameter`、152 次 `getParameter`；每一次來回估計十幾到幾十 µs（通道的一次來回在 M4 上量過 5.8 µs，RFC 0147；這台和 WebGL 的 thread 的還沒量），合計幾 ms【推論】。
+
+## 圖和頁面的 frame 對齊
+
+頁面的 frame 說「這裡放第 N 張」，到 Viz 時第 N 張可能還在畫。
+
+| | A. 那一頁的 frame 等 | B. 整個視窗等 | C. 網頁的 main thread 等 | D. 不等 |
+| --- | --- | --- | --- | --- |
+| DOM 和 canvas 同一個 frame 換 | 是 | 是 | 是 | 不是，canvas 慢一步 |
+| WebGL 畫得慢時，瀏覽器的 UI | 照常 | 跟著慢 | 照常 | 照常 |
+| WebGL 畫得慢時，那一頁 | 整頁慢，捲動也是 | 同左 | script 停著；捲動照常，canvas 停在上一張 | 只有 canvas 慢 |
+| 要新做什麼 | Viz 的 frame 多一種要等的東西；等的時候不叫它畫下一個 | WebGL 的 thread 和 Viz 之間的等待，和它的時限 | frame 結束時多問一次 | 最少（影片就是這樣） |
+| 誰這樣做 | Firefox | Chromium | WebKit | 沒有 |
+
+- **Firefox**：頁面的 transaction 排在還沒好的圖後面，圖好了才送給 WebRender（`WebRenderAPI::HandleWrTransactionEvents` 的 `AsyncWait`）；只有網頁內容的這樣，瀏覽器 UI 的那個 root 不會（`WebRenderBridgeParent.cpp`）。要馬上畫的時候才停下來等，一張最多 1 秒（`RemoteTextureMap::WaitRemoteTextureReady`）。
+- **Chromium**：Viz 畫視窗的工作帶著每張圖的 sync token（`skia_output_surface_impl.cc` 的 `resource_sync_tokens_`），GPU 的排程器等它們都到了才跑那件工作。它的 WebGL 和 Viz 在同一條 thread 上輪流跑，所以本來就會互相等。
+- **WebKit**：`PrepareForDisplay` 是同步的訊息，附一個 GPU 畫完的記號；網頁等到指令都處理完。
+- **D 的樣子**：地圖拖動時，用 DOM 做的標記和地圖差一個 frame，看得到在滑。
+
+A 的兩個地方要小心：
+
+1. **新的換掉舊的**：我們的 Viz 裡，一頁等著的 frame 只留最新的一個。WebGL 一直慢一點點的時候，等第 N 張的還沒顯示就被等第 N+1 張的換掉，永遠沒有一個顯示得了。所以等的時候不送 `BeginFrame`，那一頁就不會交新的來。
+2. **等太久**：第一次畫會編 shader，這台上故意寫重的要 9 秒（RFC 0273）。到時限要放棄等、先用上一張，還是一直等，第 1 段決定。iframe 的那種等有時限（幾個 frame）。
+
+## 數量的上限和壞的網站
+
+| | Chromium | Firefox | WebKit |
+| --- | --- | --- | --- |
+| 同時幾個 context | 一個 process 16 個（Android 8 個），worker 4 個（`webgraphicscontext3d_provider_impl.cc`） | 全部 1,000 個，一個網站 300 個 | 一個 process 16 個，worker 4 個（`WebGLRenderingContextBase.cpp`） |
+| 超過時 | 收掉最久沒用的，Console 有警告 | 同左【照記憶】 | 收掉最久沒用的 |
+| 弄壞 GPU 之後 | 2 分鐘內同一個網站兩次以上就不給；2 分鐘內共三波以上，所有網站都不給（`gpu_data_manager_impl_private.cc`） | 沒查 | 沒查 |
+
+- `webglcontextlost` 有 `preventDefault()` 的才會還給它；Chromium 每 1 秒試一次。
+- 現在 GPU process 當掉三次（5 分鐘原諒一次），Viz 就退回 Browser 的 process。WebGL 弄壞的不該算在裡面，不然網頁可以故意讓它發生。
+
+## 顯示卡的型號
+
+`WEBGL_debug_renderer_info` 的 `UNMASKED_RENDERER_WEBGL`，35% 的頁面瀏覽會讀。
+
+| | 說什麼 |
+| --- | --- |
+| Chromium | 照實說（`GL_RENDERER` 的字串） |
+| Firefox | 換成差不多的一類，加上「, or similar」；要求抵抗指紋時一律是「Mozilla」（`SanitizeRenderer.cpp`） |
+| WebKit | 一律「Apple GPU」 |
+
+說得越細，越容易認出是同一個人；完全不說，有些網頁會以為沒有顯示卡，改用低畫質或擋下來【推論】。第 2 段決定。
+
+## 函式和擴充
+
+- Chromium 的 IDL 裡，WebGL 1 約 141 個函式、296 個常數，WebGL 2 另外約 88 個和 263 個。`gl_angle` 現在約有 45 個 OpenGL 函式。
+- Chromium 登記的擴充：WebGL 1 有 39 個，WebGL 2 有 40 個左右（含兩個草案）。大多只是打開 ANGLE 的一個開關、多幾個常數。自己有函式的約 15 個：`ANGLE_instanced_arrays`、`OES_vertex_array_object`、`WEBGL_draw_buffers`、`WEBGL_multi_draw`、`WEBGL_lose_context`、`WEBGL_debug_shaders`、`OES_draw_buffers_indexed`、`EXT_disjoint_timer_query` 等。
+
+## Khronos 的 WebGL 測試
+
+- 2026-12-23 的 commit `2b9666b`：`sdk/tests` 有 5,224 個檔案、約 21 MB，其中 3,069 頁 HTML（`conformance` 964、`conformance2` 1,186、`deqp` 885）。
+- 自己有一頁跑全部的（`webgl-conformance-tests.html`，網址可以選版本、包含和跳過哪些）；Chromium 是自己的腳本一頁一頁開，預期不過的列成清單。
+- 我們也一頁一頁開：一頁弄壞 GPU process 時不影響別的，`scripts/bench/common.py` 已經會開頁面和執行 JS。
+
+## 參考資料
+
+- 規範：https://registry.khronos.org/webgl/specs/latest/1.0/ 、https://registry.khronos.org/webgl/specs/latest/2.0/
+- Khronos 的測試：https://github.com/KhronosGroup/WebGL
+- Chromium：`third_party/blink/renderer/modules/webgl/`、`third_party/blink/renderer/platform/graphics/gpu/drawing_buffer.cc`、`gpu/command_buffer/client/`、`content/renderer/webgraphicscontext3d_provider_impl.cc`、`content/browser/gpu/gpu_data_manager_impl_private.cc`
+- Firefox：`dom/canvas/ClientWebGLContext.cpp`、`dom/canvas/WebGLChild.cpp`、`gfx/layers/RemoteTextureMap.cpp`、`gfx/webrender_bindings/WebRenderAPI.cpp`
+- WebKit：`Source/WebKit/GPUProcess/graphics/RemoteGraphicsContextGL.messages.in`、`Source/WebCore/html/canvas/WebGLRenderingContextBase.cpp`
+- 使用率：https://chromestatus.com/metrics/feature/popularity
