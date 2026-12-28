@@ -20,7 +20,8 @@
 //! from whatever thread its player has them on, and Viz is told which of
 //! them the video shows and when ([`crate::VideoStream`]): no frame of the
 //! compositor's names them. One its decoder has put on the GPU already goes
-//! by its name there, with no pixels ([`SharedImages::create_decoded`]).
+//! by its name there, with no pixels ([`SharedImages::create_decoded`]), and
+//! so does what WebGL draws ([`SharedImages::create_webgl`]).
 
 use std::any::Any;
 use std::collections::HashMap;
@@ -34,6 +35,7 @@ use protocol::viz::{
     CompositorFrameSinkMsg, DecodedPictureId, I420Layout, MAX_VIDEO_IMAGE_BYTES, Mailbox, NoRegion,
     SharedImageFormat, VIDEO_IMAGES_PER_PROCESS, VIDEO_MEMORY_PER_PROCESS, YuvColorSpace,
 };
+use protocol::webgl::WebGlPictureId;
 use protocol::{RegionBuffer, SharedBufferWriter};
 
 use crate::video_stream::Videos;
@@ -292,6 +294,15 @@ impl SharedImages {
         Ok(self.made(mailbox, Some(charge), Some(Box::new(held))))
     }
 
+    /// An image of `picture`, which a WebGL context of this process draws in Viz's: it
+    /// was asked to show it before, and may be yet to have drawn it. A frame that draws
+    /// the image is shown once it has.
+    pub fn create_webgl(self: &Arc<Self>, picture: WebGlPictureId) -> ClientSharedImage {
+        let mailbox = Mailbox(self.mailboxes.get_next());
+        self.send(CompositorFrameSinkMsg::CreateWebGlImage { mailbox, picture });
+        self.made(mailbox, None, None)
+    }
+
     fn create_in(
         self: &Arc<Self>,
         size: Size,
@@ -489,6 +500,19 @@ impl ClientSharedImage {
     /// Whether `images` made it.
     pub(crate) fn is_of(&self, images: &Arc<SharedImages>) -> bool {
         Arc::ptr_eq(&self.0.images, images)
+    }
+}
+
+/// Whether they are one image.
+impl PartialEq for ClientSharedImage {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl std::fmt::Debug for ClientSharedImage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "ClientSharedImage({:?})", self.mailbox())
     }
 }
 
@@ -858,6 +882,35 @@ mod tests {
         ));
         assert_eq!(used(), (27, 1));
         assert_eq!(images.buffers_made(), 1, "the other's");
+    }
+
+    /// Viz is told once of what WebGL draws, and once that nothing shows it any more.
+    #[test]
+    fn a_picture_of_webgls_has_no_pixels_here() {
+        let (images, sent) = images();
+        let picture = WebGlPictureId {
+            context: protocol::webgl::WebGlContextId(3),
+            number: 9,
+        };
+        let image = images.create_webgl(picture);
+        let of = image.mailbox();
+        let other = images.create_webgl(picture);
+        assert_ne!(other.mailbox(), of);
+        assert!(image == image.clone() && image != other);
+        let mut told = std::mem::take(&mut *sent.lock().unwrap());
+        assert_eq!(told.len(), 2);
+        assert!(matches!(
+            told.remove(0),
+            CompositorFrameSinkMsg::CreateWebGlImage { mailbox, picture: its }
+                if mailbox == of && its == picture
+        ));
+        drop(image.clone());
+        assert!(sent.lock().unwrap().is_empty());
+        drop(image);
+        assert!(matches!(
+            sent.lock().unwrap()[..],
+            [CompositorFrameSinkMsg::DestroySharedImage { mailbox }] if mailbox == of
+        ));
     }
 
     /// The process's videos' pictures take so much of the GPU's memory,

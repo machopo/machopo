@@ -42,6 +42,11 @@ pub enum Command<'a> {
         width: i32,
         height: i32,
     },
+    /// The canvas is of another size, in pixels, with nothing on it: none of OpenGL's.
+    Resize {
+        width: u32,
+        height: u32,
+    },
 
     // Buffers, and how a vertex shader reads them.
     BindBuffer {

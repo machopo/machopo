@@ -12,8 +12,8 @@ use std::sync::Arc;
 use compositor::{
     ClipNode, ClipNodeId, EffectNode, EffectNodeId, ElementId, Layer, LayerId, LayerProperties,
     PictureLayer, PropertyTrees, RenderSurfaceReason, ScrollNode, ScrollNodeId, ScrollTreeNode,
-    StickyPositionConstraint, StickyRegions, SurfaceLayer, TransformNode, TransformNodeId,
-    VideoLayer,
+    StickyPositionConstraint, StickyRegions, SurfaceLayer, TextureLayer, TransformNode,
+    TransformNodeId, VideoLayer,
 };
 use compositor_paint::{DisplayItemList, PaintOp};
 use gfx::{Color, SizeF};
@@ -141,8 +141,8 @@ pub(crate) struct PaintArtifactCompositor {
     layers: HashMap<LayerKey, KeptLayer>,
     /// The keys of the layers in `layers` by their places.
     places: HashMap<LayerPlace, LayerKey>,
-    /// The remote frames and videos that are layers, by their elements: each
-    /// keeps its layer's id while it is one.
+    /// The remote frames, the videos and WebGL's canvases that are layers, by
+    /// their elements: each keeps its layer's id while it is one.
     foreign: HashMap<gfx::NodeId, LayerId>,
     /// The mask layers of the path clips the compositor draws, by clip:
     /// each keeps its id, and its display list, while its paths and bounds
@@ -261,6 +261,13 @@ impl PaintArtifactCompositor {
                                 properties,
                             })
                         }
+                        // It is given its picture apart from this.
+                        paint::ForeignContent::WebGl => Layer::Texture(TextureLayer {
+                            id,
+                            bounds: bounds.size(),
+                            texture: None,
+                            properties,
+                        }),
                     };
                     self.foreign.insert(element, id);
                     return Some(made);
@@ -408,9 +415,9 @@ impl PaintArtifactCompositor {
         })
     }
 
-    /// The surface layer the remote `<iframe>` `element` is, if the last
-    /// update made it one.
-    pub(crate) fn remote_frame_layer(&self, element: gfx::NodeId) -> Option<LayerId> {
+    /// The layer that `element` is, a remote `<iframe>`, a video or a canvas of
+    /// WebGL's, if the last update made it one.
+    pub(crate) fn foreign_layer(&self, element: gfx::NodeId) -> Option<LayerId> {
         self.foreign.get(&element).copied()
     }
 }
@@ -1599,7 +1606,7 @@ mod tests {
             .expect("remote iframe surface layer");
         assert_eq!(surface.surface_range.end, surface_id);
         assert_eq!(surface.bounds, SizeF::new(120.0, 80.0));
-        assert_eq!(compositor.remote_frame_layer(iframe), Some(surface.id));
+        assert_eq!(compositor.foreign_layer(iframe), Some(surface.id));
 
         // Stable `LayerId` across a second update; main frame (`is_main_frame =
         // true`) has an opaque white root layer.

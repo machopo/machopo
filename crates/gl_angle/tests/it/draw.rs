@@ -126,6 +126,51 @@ fn a_texture_holds_the_pixels_it_was_given() {
     });
 }
 
+/// What is masked stays as it was, whether it is drawn or cleared.
+#[test]
+fn only_the_colors_that_are_asked_for_are_written() {
+    with_angle(|display| {
+        let mut context = display.create_context(WebGl::One).unwrap();
+        let mut gl = display.make_current(&mut context).unwrap();
+        for bits in 0..16u32 {
+            picture(&mut gl, Some(&[7; BYTES]));
+            let mask = [1, 2, 4, 8].map(|bit| bits & bit != 0);
+            gl.color_mask(mask);
+            gl.clear_color(1.0, 1.0, 1.0, 1.0);
+            gl.clear(gl::GL_COLOR_BUFFER_BIT);
+            let wanted = mask.map(|is_written| if is_written { 255 } else { 7 });
+            assert!(read(&mut gl).iter().all(|pixel| *pixel == wanted));
+        }
+    });
+}
+
+/// What the page has bound, and how it has things drawn, has no part in it.
+#[test]
+fn a_texture_is_copied_to_another() {
+    with_angle(|display| {
+        for webgl in [WebGl::One, WebGl::Two] {
+            let mut context = display.create_context(webgl).unwrap();
+            let mut gl = display.make_current(&mut context).unwrap();
+            let pixels: Vec<u8> = (0..BYTES).map(|at| (at * 7 % 251) as u8).collect();
+            let from = picture(&mut gl, Some(&pixels));
+            let to = picture(&mut gl, None);
+            let bound = gl.create_texture();
+            gl.bind_texture(gl::GL_TEXTURE_2D, bound);
+            gl.color_mask([false; 4]);
+            gl.viewport(0, 0, 1, 1);
+            gl.copy_texture(from, to, SIDE, SIDE);
+            assert_eq!(read(&mut gl).as_flattened(), pixels, "{webgl:?}");
+            // One that isn't there, and more than there is.
+            for (from, width) in [(from + 1000, SIDE), (from, SIDE + 1), (from, -1)] {
+                gl.copy_texture(from, to, width, SIDE);
+                assert_eq!(gl.get_error(), gl::GL_INVALID_VALUE, "{webgl:?}");
+            }
+            gl.copy_texture(from, from, SIDE, SIDE);
+            assert_eq!(gl.get_error(), gl::GL_INVALID_OPERATION, "{webgl:?}");
+        }
+    });
+}
+
 /// Not what was in that memory before, which may be another page's.
 #[test]
 fn memory_that_nothing_was_drawn_to_is_zeros() {

@@ -19,14 +19,16 @@
 //! their iframes' content boxes and painted with it.
 
 use std::cell::{Cell, RefCell};
+use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
+
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use compositor::{
-    CompositorScrollDelta, DocumentId, ElementId, Layer, ScrollKey, ScrollNode,
-    SmoothScrollCommand, SmoothScrollOp, SmoothScrollTarget,
+    CompositorScrollDelta, DocumentId, ElementId, Layer, LayerId, ScrollKey, ScrollNode,
+    SharedImages, SmoothScrollCommand, SmoothScrollOp, SmoothScrollTarget, Texture,
 };
 use computed_style::ImageUrl;
 use dom::{Cx, Dom, LocalToken, NodeId, NodeRef, NodeRoot};
@@ -175,6 +177,9 @@ pub(crate) struct FrameView {
     remote_frames: HashMap<NodeId, RemoteFramePaintState>,
     /// What shows each `<video>`'s pictures ([`Self::sync_videos`]).
     videos: HashMap<NodeId, ShownVideo>,
+    /// The canvases in the frame tree that WebGL draws on, and what each shows, once it
+    /// has been shown.
+    webgl: HashMap<NodeId, Option<Texture>>,
     /// Latest attached remote frames supplied by the engine via
     /// [`Self::sync_remote_frames`], preserved for `PrePaint -> Paint`
     /// parent-side `LocalSurfaceId` allocation.
@@ -433,6 +438,7 @@ struct FrameImages<'a> {
     canvases: &'a HashMap<NodeId, gfx::ImageData>,
     remote_frames: &'a HashMap<NodeId, RemoteFramePaintState>,
     videos: &'a HashMap<NodeId, ShownVideo>,
+    webgl: &'a HashMap<NodeId, Option<Texture>>,
     /// Each frame's selected text, the tree's.
     selected: Vec<&'a HashMap<NodeId, paint::TextSelection>>,
     composition: Option<(NodeId, paint::CompositionUnderline)>,
@@ -475,6 +481,10 @@ impl paint::PaintImages for FrameImages<'_> {
             RemoteFramePaintState::Live(None) => None,
             RemoteFramePaintState::Crashed => Some(paint::RemoteFramePaint::Crashed),
         }
+    }
+
+    fn webgl(&self, element: NodeId) -> bool {
+        self.webgl.contains_key(&element)
     }
 
     fn video(&self, element: NodeId) -> bool {
@@ -561,6 +571,7 @@ impl FrameView {
             is_main_frame: true,
             remote_frames: HashMap::new(),
             videos: HashMap::new(),
+            webgl: HashMap::new(),
             remote_attachments: Vec::new(),
             remote_visual_sync: HashMap::new(),
             last_sent_child_visuals: HashMap::new(),
@@ -748,7 +759,7 @@ impl FrameView {
                 (
                     Some(RemoteFramePaintState::Live(Some(_))),
                     RemoteFramePaintState::Live(Some(_)),
-                ) if !self.paint_dirty && self.compositor.remote_frame_layer(owner).is_some() => {
+                ) if !self.paint_dirty && self.compositor.foreign_layer(owner).is_some() => {
                     if !self.remote_surfaces_updated.contains(&owner) {
                         self.remote_surfaces_updated.push(owner);
                     }
@@ -860,11 +871,7 @@ impl FrameView {
                 if self.remote_frames.get(&attachment.owner).copied() != Some(new_state) {
                     self.remote_frames.insert(attachment.owner, new_state);
                     if !self.paint_dirty {
-                        if self
-                            .compositor
-                            .remote_frame_layer(attachment.owner)
-                            .is_some()
-                        {
+                        if self.compositor.foreign_layer(attachment.owner).is_some() {
                             if !self.remote_surfaces_updated.contains(&attachment.owner) {
                                 self.remote_surfaces_updated.push(attachment.owner);
                             }
@@ -2960,6 +2967,7 @@ impl FrameView {
             canvases: &self.canvases,
             remote_frames: &self.remote_frames,
             videos: &self.videos,
+            webgl: &self.webgl,
             selected: selection_tables(&self.selected, &self.children),
             composition: self.composition.clone(),
             caret: self.caret.filter(|_| self.caret_shown),
@@ -3082,6 +3090,37 @@ impl FrameView {
     /// The snapshots of the canvases that are gone, let go of.
     pub(crate) fn forget_canvases(&mut self, gone: impl Fn(NodeId) -> bool) {
         self.canvases.retain(|&canvas, _| !gone(canvas));
+        self.webgl.retain(|&canvas, _| !gone(canvas));
+    }
+
+    /// WebGL draws on `canvas`: there is a layer for what it does, from the next paint on.
+    fn add_webgl_canvas(&mut self, canvas: NodeId) {
+        if let Entry::Vacant(new) = self.webgl.entry(canvas) {
+            new.insert(None);
+            self.paint_controller.invalidate([canvas]);
+            self.paint_dirty = true;
+        }
+    }
+
+    /// What the canvases that WebGL draws on show, each with its layer, once a frame's
+    /// layers are made. One that drew since the last frame shows that from this one on,
+    /// which waits for it in Viz's process; one with no layer, as it isn't shown, keeps
+    /// what it drew.
+    pub(crate) fn show_webgl(
+        &mut self,
+        dom: &Dom,
+        images: &Arc<SharedImages>,
+    ) -> impl Iterator<Item = (LayerId, &Texture)> {
+        let compositor = &self.compositor;
+        self.webgl.iter_mut().filter_map(|(&canvas, shown)| {
+            let layer = compositor.foreign_layer(canvas)?;
+            let drawn = dom.read(|cx| cx.show_webgl(cx.node_by_id(canvas)?));
+            if let Some((picture, size)) = drawn {
+                let image = images.create_webgl(picture);
+                *shown = Some(Texture { image, size });
+            }
+            Some((layer, shown.as_ref()?))
+        })
     }
 
     /// Finds again what is drawn as selected, active IME composition underline,
@@ -4588,6 +4627,10 @@ impl Frame {
             }
             let mut kept = Vec::new();
             let mut drawn = Vec::new();
+            let is_webgl = |canvas| {
+                let canvas = cx.node_by_id(canvas);
+                canvas.is_some_and(|canvas| cx.webgl_context(canvas).is_some())
+            };
             for canvas in draws {
                 // In a document of the frame tree: the top-level view,
                 // which paints them all, keeps its snapshot.
@@ -4598,13 +4641,15 @@ impl Frame {
                             .view_of(cx.node_id(cx.document_of(node)))
                             .is_some()
                 });
-                if shown {
+                if !shown {
+                    kept.push(canvas);
+                } else if is_webgl(canvas) {
+                    self.view.add_webgl_canvas(canvas);
+                } else {
                     drawn.push((
                         canvas,
                         self.flush_canvas(cx, canvas, canvas::CanvasFlush::Read, &mut items),
                     ));
-                } else {
-                    kept.push(canvas);
                 }
             }
             cx.keep_canvas_draws(kept);
@@ -5439,10 +5484,11 @@ impl dom_api::FrameLayout for Frame {
     fn create_webgl_context(
         &mut self,
         version: webgl::WebGlVersion,
-        (width, height): (u32, u32),
+        size: gfx::Size,
+        buffer: webgl::DrawingBufferAttributes,
     ) -> Option<(Box<dyn webgl::Gpu>, webgl::Limits)> {
         let contexts = self.shared.webgl.as_ref()?;
-        let (context, limits) = contexts.create(version, gfx::Size::new(width, height))?;
+        let (context, limits) = contexts.create(version, size, buffer)?;
         Some((Box::new(context), limits))
     }
 
@@ -6396,7 +6442,7 @@ fn swap_remote_surfaces(
             let RemoteFramePaintState::Live(Some(state)) = remote_frames.get(&owner)? else {
                 return None;
             };
-            Some((compositor.remote_frame_layer(owner)?, *state))
+            Some((compositor.foreign_layer(owner)?, *state))
         })
         .collect();
     if surfaces.is_empty() {
@@ -6414,7 +6460,7 @@ fn swap_remote_surfaces(
                 }),
                 None => layer.clone(),
             },
-            Layer::Picture(_) | Layer::Video(_) => layer.clone(),
+            Layer::Picture(_) | Layer::Video(_) | Layer::Texture(_) => layer.clone(),
         })
         .collect();
     *output = Some(Arc::new(PaintOutput {
@@ -8380,6 +8426,150 @@ mod tests {
         let last = page.update(SIZE, 1.0);
         assert!(videos_of(&last).is_empty());
         assert_eq!(last.layers.len(), first.layers.len());
+    }
+
+    /// A GPU process that draws nothing, and gives its pictures numbers.
+    #[derive(Default)]
+    struct Pictures(base::AtomicSequenceNumber<u64>);
+
+    impl webgl::Gpu for Pictures {
+        fn run(&self, _: protocol::BoundedBigBuffer<{ protocol::webgl::MAX_BATCH_BYTES }>) {}
+        fn show(&self) -> Option<webgl::WebGlPictureId> {
+            let number = self.0.get_next();
+            let context = protocol::webgl::WebGlContextId(1);
+            Some(webgl::WebGlPictureId { context, number })
+        }
+        fn error(&self) -> Option<u32> {
+            None
+        }
+        fn compiled(&self, _: protocol::webgl::ShaderId) -> Option<webgl::Compiled> {
+            None
+        }
+        fn linked(&self, _: protocol::webgl::ProgramId) -> Option<webgl::Linked> {
+            None
+        }
+        fn is_lost(&self) -> bool {
+            false
+        }
+    }
+
+    /// A canvas that WebGL draws on is a layer that shows what it drew: once there is
+    /// another picture that is shown, and nothing is painted again. One that isn't seen
+    /// keeps what it drew.
+    #[test]
+    fn what_webgl_draws_on_a_canvas_is_a_layer_of_its_page() {
+        let mut page = Page::new(
+            "<style>body { margin: 0 } canvas { display: block }</style><p>Before</p>\
+             <canvas id=c width=20 height=10 style='width: 120px; height: 80px'></canvas>\
+             <p>After</p>",
+        );
+        let (images, sent) = {
+            let sent = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let said = sent.clone();
+            let images = SharedImages::new(move |msg| {
+                said.lock().unwrap().push(msg);
+                Ok(())
+            });
+            (images, sent)
+        };
+        let canvas = page.dom.mutate(|cx| {
+            let document = page.view.document.get(cx.gc);
+            let canvas = cx.element_by_id(document, "c").unwrap();
+            let limits = webgl::Limits {
+                max_texture_size: 2048,
+                max_viewport_dims: [2048; 2],
+                max_vertex_attribs: 16,
+            };
+            let attributes = webgl::Attributes {
+                alpha: true,
+                depth: false,
+                stencil: false,
+                antialias: false,
+                premultiplied_alpha: true,
+                preserve_drawing_buffer: false,
+                power_preference: webgl::PowerPreference::Default,
+                fail_if_major_performance_caveat: false,
+                desynchronized: false,
+            };
+            let context = webgl::Context::new(
+                Box::<Pictures>::default(),
+                webgl::WebGlVersion::One,
+                limits,
+                attributes,
+                gfx::Size::new(20, 10),
+            );
+            cx.create_webgl_context(canvas, context);
+            cx.node_id(canvas)
+        });
+        let layers_of = |output: &PaintOutput| -> Vec<(LayerId, SizeF)> {
+            let layers = output.layers.iter();
+            layers
+                .filter_map(|layer| match layer {
+                    Layer::Texture(layer) => Some((layer.id, layer.bounds)),
+                    _ => None,
+                })
+                .collect()
+        };
+        let shows = |page: &mut Page| -> Vec<(LayerId, Texture)> {
+            let shown = page.view.show_webgl(&page.dom, &images);
+            shown
+                .map(|(layer, texture)| (layer, texture.clone()))
+                .collect()
+        };
+        assert!(layers_of(&page.update(SIZE, 1.0)).is_empty());
+        assert!(shows(&mut page).is_empty());
+        page.view.add_webgl_canvas(canvas);
+        assert!(page.view.paint_dirty);
+        let painted = page.update(SIZE, 1.0);
+        let [(layer, bounds)] = layers_of(&painted)[..] else {
+            panic!("one canvas");
+        };
+        assert_eq!(bounds, SizeF::new(120.0, 80.0));
+        let first = shows(&mut page);
+        assert!(matches!(&first[..], [(its, texture)]
+            if *its == layer && texture.size == gfx::Size::new(20, 10)));
+        assert_eq!(shows(&mut page), first, "it drew nothing since");
+
+        let draw = |page: &mut Page| {
+            page.dom.read(|cx| {
+                let context = cx.webgl_context(cx.node_by_id(canvas).unwrap()).unwrap();
+                cx.webgl_drew(context);
+            });
+        };
+        draw(&mut page);
+        page.view.add_webgl_canvas(canvas);
+        assert!(!page.view.paint_dirty);
+        assert!(Arc::ptr_eq(&page.update(SIZE, 1.0), &painted));
+        let second = shows(&mut page);
+        assert_eq!(second[0].0, layer);
+        assert_ne!(second[0].1, first[0].1);
+
+        // Not seen, it has no layer.
+        let set_style = |page: &mut Page, style: &str| {
+            page.dom.mutate(|cx| {
+                cx.set_attribute(cx.node_by_id(canvas).unwrap(), "style", style);
+            });
+        };
+        draw(&mut page);
+        set_style(&mut page, "display: none");
+        assert!(layers_of(&page.update(SIZE, 1.0)).is_empty());
+        assert!(shows(&mut page).is_empty());
+        set_style(&mut page, "");
+        page.update(SIZE, 1.0);
+        let third = shows(&mut page);
+        assert_ne!(third[0].1, second[0].1);
+
+        page.view.forget_canvases(|id| id == canvas);
+        page.update(SIZE, 1.0);
+        assert!(shows(&mut page).is_empty());
+        drop((first, second, third));
+        let sent = sent.lock().unwrap();
+        let count = |is: fn(&protocol::viz::CompositorFrameSinkMsg) -> bool| {
+            sent.iter().filter(|msg| is(msg)).count()
+        };
+        use protocol::viz::CompositorFrameSinkMsg::{CreateWebGlImage, DestroySharedImage};
+        assert_eq!(count(|msg| matches!(msg, CreateWebGlImage { .. })), 3);
+        assert_eq!(count(|msg| matches!(msg, DestroySharedImage { .. })), 3);
     }
 
     /// The id of the element `id` names in `document`, then its

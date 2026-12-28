@@ -49,8 +49,8 @@ pub fn with_angle(test: impl FnOnce(&mut Display) + Send + 'static) {
 pub const SIDE: i32 = 32;
 pub const BYTES: usize = (SIDE * SIDE * 4) as usize;
 
-/// A picture of `SIDE` by `SIDE`, bound, for what is drawn from here on.
-pub fn picture(gl: &mut Current<'_>, pixels: Option<&[u8]>) {
+/// A picture of `SIDE` by `SIDE`, bound, for what is drawn from here on: its texture.
+pub fn picture(gl: &mut Current<'_>, pixels: Option<&[u8]>) -> u32 {
     let texture = gl.create_texture();
     gl.bind_texture(gl::GL_TEXTURE_2D, texture);
     gl.tex_image_2d(
@@ -78,6 +78,7 @@ pub fn picture(gl: &mut Current<'_>, pixels: Option<&[u8]>) {
         gl::GL_FRAMEBUFFER_COMPLETE
     );
     gl.viewport(0, 0, SIDE, SIDE);
+    texture
 }
 
 /// What was drawn to it.

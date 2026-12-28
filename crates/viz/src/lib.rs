@@ -65,6 +65,7 @@ pub mod hit_test;
 #[cfg(windows)]
 mod media_foundation_video_decoder;
 mod picture_reader;
+mod promised_images;
 mod rounded_corner;
 mod sink_auth;
 pub mod surface_aggregator;
@@ -99,6 +100,7 @@ pub use gpu_watchdog::{
     Watchdog, WatchedThread,
 };
 pub use hit_test::{HitTestAggregator, HitTestQuery, HitTestTarget};
+pub use promised_images::PromisedImages;
 pub use sink_auth::{Checked, SinkGrants};
 pub use surface_aggregator::{
     ActivatedSurface, AggregatedFrame, MAX_ACTIVE_SURFACES_PER_SINK, OwnedAggregatedFrame, Surface,

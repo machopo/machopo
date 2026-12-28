@@ -5,7 +5,10 @@ use gfx::{Color, PointF, RectF, Size};
 use protocol::viz::LocalSurfaceId;
 
 use crate::layer_tree_host_impl::CommitState;
-use crate::{Layer, PictureLayer, PropertyTrees, ScrollNode, ScrollOffsets, SmoothScrollCommand};
+use crate::{
+    Layer, LayerId, PictureLayer, PropertyTrees, ScrollNode, ScrollOffsets, SmoothScrollCommand,
+    Texture,
+};
 
 /// Default `BeginImplFrame` commit deadline when
 /// `wait_for_all_pipeline_stages_before_draw` is `false` (cc's `Scheduler`
@@ -233,6 +236,22 @@ impl<P> LayerTreeHost<P> {
         self.layers = layers.into_iter().map(Into::into).collect();
         self.property_trees = property_trees;
         self.set_needs_commit();
+    }
+
+    /// What the texture layer `id` shows from now on, till the layers are set
+    /// again: they come without (`TextureLayer::SetTransferableResource`). A
+    /// change commits.
+    pub fn set_texture(&mut self, id: LayerId, texture: &Texture) {
+        let mut textures = self.layers.iter_mut().filter_map(|layer| match layer {
+            Layer::Texture(layer) => Some(layer),
+            _ => None,
+        });
+        if let Some(layer) = textures.find(|layer| layer.id == id)
+            && layer.texture.as_ref() != Some(texture)
+        {
+            layer.texture = Some(texture.clone());
+            self.set_needs_commit();
+        }
     }
 
     /// The scroll containers' offsets, CSS px. A change commits: the impl

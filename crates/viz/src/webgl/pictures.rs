@@ -21,11 +21,15 @@ use platform::{AcquiredTexture, Maker, SharedTexture, acquire};
 
 use crate::display::SharedImageHandle;
 use crate::gpu_context::GpuContext;
-use crate::wgpu_renderer::{GpuSharedImages, UploadedResource, shared_image_of_another};
+use crate::wgpu_renderer::{
+    AlphaType, GpuSharedImages, SurfaceOrigin, UploadedResource, shared_image_of_another,
+};
 
 /// One context's: it draws to one while Viz shows another.
 pub struct Pictures {
     images: Arc<GpuSharedImages>,
+    /// Whether what is drawn to them is multiplied by its alpha.
+    alpha_type: AlphaType,
     maker: Maker,
     done: Arc<DoneWith>,
 }
@@ -61,8 +65,7 @@ pub struct Picture {
 }
 
 impl Picture {
-    /// What it is in the context: a texture, its lowest row the first in memory, which is
-    /// the uppermost to Viz.
+    /// What it is in the context: a texture.
     pub fn texture(&self) -> u32 {
         self.texture
     }
@@ -74,9 +77,16 @@ impl Picture {
 
 impl Pictures {
     /// None yet, for a context of `display`'s, to be shown by the Viz that `images` are of.
-    pub fn new(display: &Display, images: Arc<GpuSharedImages>) -> Self {
+    /// `is_premultiplied` says whether what is drawn to them is multiplied by its alpha.
+    pub fn new(display: &Display, images: Arc<GpuSharedImages>, is_premultiplied: bool) -> Self {
+        let alpha_type = if is_premultiplied {
+            AlphaType::Premultiplied
+        } else {
+            AlphaType::Unpremultiplied
+        };
         Self {
             images,
+            alpha_type,
             maker: Maker::new(display),
             done: Arc::default(),
         }
@@ -129,9 +139,11 @@ impl Pictures {
             return None;
         };
         let acquired = acquire(gl, picture.shared);
-        let drawn_by = picture
-            .drawn_by
-            .unwrap_or_else(|| gpu.sampled(picture.size, acquired.texture().clone()));
+        let drawn_by = picture.drawn_by.unwrap_or_else(|| UploadedResource {
+            origin: SurfaceOrigin::BottomLeft,
+            alpha_type: self.alpha_type,
+            ..gpu.sampled(picture.size, acquired.texture().clone())
+        });
         let shown = Shown {
             gpu: Arc::downgrade(&gpu),
             done: Arc::downgrade(&self.done),
@@ -200,7 +212,7 @@ impl Drop for GivenBack {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use std::collections::{HashMap, HashSet};
     use std::time::{Duration, Instant};
 
@@ -226,18 +238,18 @@ mod tests {
     use crate::surface_aggregator::AggregatedFrame;
     use crate::wgpu_renderer::{WgpuRenderer, drawing_tests};
 
-    const SIZE: Size = Size::new(61, 37);
+    pub(crate) const SIZE: Size = Size::new(61, 37);
 
     /// Viz, with an output of `SIZE`, whose pixels are what an image is.
-    struct Viz {
-        images: Arc<GpuSharedImages>,
+    pub(crate) struct Viz {
+        pub(crate) images: Arc<GpuSharedImages>,
         renderer: WgpuRenderer,
         /// How many images it drew.
         drawn: u64,
     }
 
     impl Viz {
-        fn new() -> Self {
+        pub(crate) fn new() -> Self {
             let images = GpuSharedImages::new();
             let renderer = WgpuRenderer::offscreen(SIZE, Arc::clone(&images)).unwrap();
             Self {
@@ -248,7 +260,11 @@ mod tests {
         }
 
         /// The pixels of `image`, the uppermost row first, over `background`.
-        fn pixels_over(&mut self, image: &SharedImageHandle, background: Color) -> Vec<[u8; 4]> {
+        pub(crate) fn pixels_over(
+            &mut self,
+            image: &SharedImageHandle,
+            background: Color,
+        ) -> Vec<[u8; 4]> {
             // It knows an image by this.
             self.drawn += 1;
             let id = ResourceId(self.drawn);
@@ -282,15 +298,22 @@ mod tests {
             pixels.as_chunks::<4>().0.to_vec()
         }
 
+        /// It moves to a new one as it is to draw `image`.
+        pub(crate) fn lose_device(&mut self, image: &SharedImageHandle) {
+            self.renderer.lose_context();
+            self.pixels(image);
+        }
+
         fn pixels(&mut self, image: &SharedImageHandle) -> Vec<[u8; 4]> {
             self.pixels_over(image, Color::WHITE)
         }
     }
 
-    /// What [`draw`] draws with `blue`, each pixel another color, as Viz has them.
+    /// What [`draw`] draws with `blue`, each pixel another color, as Viz has them: the
+    /// uppermost row first, which is OpenGL's last.
     fn drawn(blue: u8) -> Vec<[u8; 4]> {
         let row = |y| (0..SIZE.width).map(move |x| [x as u8 * 4, y as u8 * 6, blue, 255]);
-        (0..SIZE.height).flat_map(row).collect()
+        (0..SIZE.height).rev().flat_map(row).collect()
     }
 
     /// Draws all of `picture`.
@@ -379,7 +402,7 @@ mod tests {
         let mut viz = Viz::new();
         let images = Arc::clone(&viz.images);
         let shown = with_angle(move |display| {
-            let all = Pictures::new(display, images);
+            let all = Pictures::new(display, images, true);
             assert!(!all.maker.modifiers.is_empty());
             let mut context = display.create_context(WebGl::Two).unwrap();
             let mut gl = display.make_current(&mut context).unwrap();
@@ -387,6 +410,7 @@ mod tests {
             for modifier in &all.maker.modifiers {
                 let laid_out_so = Pictures {
                     images: Arc::clone(&all.images),
+                    alpha_type: all.alpha_type,
                     maker: Maker {
                         modifiers: vec![*modifier],
                     },
@@ -419,7 +443,7 @@ mod tests {
         for webgl in [WebGl::One, WebGl::Two] {
             let images = Arc::clone(&viz.images);
             let (nothing, shown, waits) = with_angle(move |display| {
-                let pictures = Pictures::new(display, images);
+                let pictures = Pictures::new(display, images, true);
                 let mut context = display.create_context(webgl).unwrap();
                 let mut gl = display.make_current(&mut context).unwrap();
                 let nothing = pictures.next(&mut gl, SIZE).unwrap();
@@ -455,7 +479,7 @@ mod tests {
         std::thread::scope(move |scope| {
             let webgl = scope.spawn(move || {
                 with_angle(move |display| {
-                    let pictures = Pictures::new(display, images);
+                    let pictures = Pictures::new(display, images, true);
                     let mut context = display.create_context(WebGl::Two).unwrap();
                     let mut gl = display.make_current(&mut context).unwrap();
                     let mut textures = Vec::new();
@@ -496,7 +520,7 @@ mod tests {
         let viz = Viz::new();
         let images = Arc::clone(&viz.images);
         with_angle(move |display| {
-            let pictures = Pictures::new(display, images);
+            let pictures = Pictures::new(display, images, true);
             let mut context = display.create_context(WebGl::Two).unwrap();
             let mut gl = display.make_current(&mut context).unwrap();
             let picture = pictures.next(&mut gl, SIZE).unwrap();
@@ -550,7 +574,7 @@ mod tests {
         for webgl in [WebGl::One, WebGl::Two] {
             let images = Arc::clone(&viz.images);
             let (before, after) = with_angle(move |display| {
-                let pictures = Pictures::new(display, images);
+                let pictures = Pictures::new(display, images, true);
                 let mut context = display.create_context(webgl).unwrap();
                 let mut gl = display.make_current(&mut context).unwrap();
                 let [before, mut after] = [7u8, 9].map(|blue| {
@@ -595,7 +619,7 @@ mod tests {
         let images = Arc::clone(&viz.images);
         let kept = |pictures: &Pictures| pictures.done.lock().pictures.len();
         with_angle(move |display| {
-            let pictures = Pictures::new(display, images);
+            let pictures = Pictures::new(display, images, true);
             let mut context = display.create_context(WebGl::Two).unwrap();
             let mut gl = display.make_current(&mut context).unwrap();
             let next = |gl: &mut Current<'_>, size| pictures.next(gl, size).unwrap();
@@ -622,9 +646,7 @@ mod tests {
                 viz.pixels(&shown);
                 shown
             });
-            viz.renderer.lose_context();
-            // It moves to a new one.
-            viz.pixels(&early);
+            viz.lose_device(&early);
             assert!(pictures.show(&mut gl, never).is_none());
             // As one that someone still has the device of when it is let go, and one that
             // nobody has.

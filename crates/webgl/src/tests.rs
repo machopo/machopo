@@ -1,6 +1,6 @@
 use std::sync::{Mutex, MutexGuard};
 
-use protocol::webgl::{Attribute, BufferId, Log, commands};
+use protocol::webgl::{Attribute, BufferId, Log, WebGlContextId, commands};
 
 use super::*;
 use crate::object::{Buffer, Program, Shader};
@@ -43,6 +43,12 @@ impl Gpu for Fake {
         self.process().told.push(of_batch);
     }
 
+    fn show(&self) -> Option<WebGlPictureId> {
+        let mut process = self.process();
+        process.asked.push("show".into());
+        (!process.is_lost).then_some(PICTURE)
+    }
+
     fn error(&self) -> Option<u32> {
         let mut process = self.process();
         process.asked.push("error".into());
@@ -80,6 +86,11 @@ impl Gpu for Fake {
     }
 }
 
+const PICTURE: WebGlPictureId = WebGlPictureId {
+    context: WebGlContextId(1),
+    number: 9,
+};
+
 const LIMITS: Limits = Limits {
     max_texture_size: 2048,
     max_viewport_dims: [2048; 2],
@@ -98,10 +109,12 @@ const ATTRIBUTES: Attributes = Attributes {
     desynchronized: false,
 };
 
+const CANVAS: Size = Size::new(300, 150);
+
 fn context() -> (Context, Fake) {
     let gpu = Fake::default();
     let near = Box::new(gpu.clone());
-    let context = Context::new(near, WebGlVersion::One, LIMITS, ATTRIBUTES);
+    let context = Context::new(near, WebGlVersion::One, LIMITS, ATTRIBUTES, CANVAS);
     (context, gpu)
 }
 
@@ -141,6 +154,50 @@ fn commands_go_many_at_a_time_and_before_a_question() {
     assert_eq!(told.len(), SEND_AT);
     context.send();
     assert_eq!(gpu.told().len(), 1);
+}
+
+#[test]
+fn a_frame_shows_all_that_was_called_before() {
+    let (mut context, gpu) = context();
+    context.run(&Command::Flush);
+    assert_eq!(context.show(), Some(PICTURE));
+    assert_eq!(gpu.told(), ["Flush"]);
+    assert_eq!(gpu.process().asked, ["show"]);
+    gpu.process().is_lost = true;
+    // It hears so as it asks, and doesn't ask again.
+    for _ in 0..2 {
+        assert_eq!(context.show(), None);
+        assert!(context.is_lost());
+        assert_eq!(gpu.process().asked, ["show"; 2]);
+    }
+}
+
+/// What it draws on is as large as its canvas, where there is that.
+#[test]
+fn it_is_as_large_as_its_canvas() {
+    let (mut context, gpu) = context();
+    assert_eq!(context.size(), CANVAS);
+    let resized = |context: &mut Context, width, height| {
+        let is_new = context.resize(Size::new(width, height));
+        context.send();
+        (is_new, gpu.told(), context.size())
+    };
+    let is_now = |width, height| {
+        let told = format!("Resize {{ width: {width}, height: {height} }}");
+        (true, vec![told], Size::new(width, height))
+    };
+    assert_eq!(resized(&mut context, 300, 151), is_now(300, 151));
+    assert_eq!(resized(&mut context, 0, 151), is_now(1, 151));
+    let same = (false, vec![], Size::new(1, 151));
+    assert_eq!(resized(&mut context, 1, 151), same);
+    assert_eq!(resized(&mut context, 5000, 7), is_now(2048, 7));
+    let near = Box::new(gpu.clone());
+    let size = Size::new(0, 5000);
+    let other = Context::new(near, WebGlVersion::Two, LIMITS, ATTRIBUTES, size);
+    assert_eq!(other.size(), Size::new(1, 2048));
+    gpu.process().is_lost = true;
+    assert!(context.is_lost_now());
+    assert_eq!(context.size(), Size::default());
 }
 
 #[test]

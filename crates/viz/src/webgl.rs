@@ -6,6 +6,7 @@
 
 mod context;
 mod contexts;
+mod drawing_buffer;
 mod pictures;
 
 use std::collections::{HashMap, VecDeque};
@@ -26,6 +27,7 @@ use crate::gpu_context::GpuContext;
 #[cfg(any(target_os = "linux", windows))]
 use crate::gpu_driver_bug_list::draws_webgl;
 use crate::gpu_watchdog::WatchedThread;
+use crate::promised_images::PromisedImages;
 use crate::wgpu_renderer::GpuSharedImages;
 
 use context::Context;
@@ -123,6 +125,7 @@ struct Angle {
 /// touches ANGLE.
 pub struct WebGl {
     images: Arc<GpuSharedImages>,
+    promised: Arc<PromisedImages>,
     says_it_opens: Arc<dyn Fn(bool) + Send + Sync>,
     watched: WatchedThread,
     /// What may draw it, to be opened when there is something to draw.
@@ -133,17 +136,19 @@ pub struct WebGl {
 }
 
 impl WebGl {
-    /// To be drawn on the GPU that `images` are on, by a thread that is in and out of its
-    /// tasks as `watched` says. `says_it_opens` is told before the driver is opened, and
+    /// To be drawn on the GPU that `images` are on, for the Viz that has what is
+    /// `promised`, by a thread that is in and out of its tasks as `watched` says. `says_it_opens` is told before the driver is opened, and
     /// again once it is: whoever hears of the process that it has gone then knows what it
     /// was doing.
     pub fn new(
         images: Arc<GpuSharedImages>,
+        promised: Arc<PromisedImages>,
         watched: WatchedThread,
         says_it_opens: impl Fn(bool) + Send + Sync + 'static,
     ) -> Arc<Self> {
         Arc::new(Self {
             images,
+            promised,
             says_it_opens: Arc::new(says_it_opens),
             watched,
             #[cfg(target_os = "macos")]
@@ -359,11 +364,11 @@ pub(crate) mod tests {
             let images = GpuSharedImages::new();
             let size = gfx::Size::new(1, 1);
             let _renderer = WgpuRenderer::offscreen(size, Arc::clone(&images)).unwrap();
-            let webgl = WebGl::new(images, WatchedThread::default(), |_| {});
+            let webgl = WebGl::new(images, Arc::default(), WatchedThread::default(), |_| {});
             webgl.open(WebGlDrivers::Any);
             webgl.line().unwrap().clone()
         });
-        let webgl = WebGl::new(images, WatchedThread::default(), |_| {});
+        let webgl = WebGl::new(images, Arc::default(), WatchedThread::default(), |_| {});
         #[cfg(target_os = "macos")]
         webgl.drivers.set(WebGlDrivers::Any).unwrap();
         assert!(webgl.line.set(Some(line.clone())).is_ok());
@@ -404,11 +409,16 @@ pub(crate) mod tests {
         let watched = WatchedThread::watched();
         let new = || {
             let say = say.clone();
-            WebGl::new(Arc::clone(&images), watched.clone(), move |opens| {
-                // That is an error once it is open.
-                let is_open = !opens && Display::open(Gpu::Any).is_err();
-                say.send((opens, is_open)).unwrap();
-            })
+            WebGl::new(
+                Arc::clone(&images),
+                Arc::default(),
+                watched.clone(),
+                move |opens| {
+                    // That is an error once it is open.
+                    let is_open = !opens && Display::open(Gpu::Any).is_err();
+                    say.send((opens, is_open)).unwrap();
+                },
+            )
         };
         let opened = [(true, false), (false, true)];
         // Viz has no device yet.

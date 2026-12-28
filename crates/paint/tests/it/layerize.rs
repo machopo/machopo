@@ -2695,19 +2695,26 @@ fn preserve_3d_layerizes_distinct_planes_merges_coplanar_and_flattens_nested_3d(
     );
 }
 
-/// Those that would have something that shows their pictures, if they were videos.
+/// Those that would have something that shows their pictures, if they were videos, and that
+/// WebGL would draw on, if they were canvases.
 struct Shown(Vec<gfx::NodeId>);
 
 impl paint::PaintImages for Shown {
     fn video(&self, element: gfx::NodeId) -> bool {
         self.0.contains(&element)
     }
+
+    fn webgl(&self, element: gfx::NodeId) -> bool {
+        self.0.contains(&element)
+    }
 }
 
-/// `html` painted with the videos that have an `id` shown by something.
+/// `html` painted with the videos that have an `id` shown by something, and WebGL drawing
+/// on the canvases that have.
 fn paint_video(html: &str) -> Painted {
-    let html =
-        format!("<style>html, body {{ margin: 0 }} video {{ display: block }}</style>{html}");
+    let html = format!(
+        "<style>html, body {{ margin: 0 }} video, canvas {{ display: block }}</style>{html}"
+    );
     let (view, ids) = page::lay_out(&html, VIEWPORT);
     let pre = paint::pre_paint(&view, &Default::default(), 1.0);
     let images = Shown(ids.values().copied().collect());
@@ -2752,6 +2759,29 @@ fn a_video_is_a_layer_of_its_own() {
     let items = &p.artifact.items[chunk.items.clone()];
     assert_eq!(items.len(), 1);
     assert_eq!(items[0].kind, paint::DisplayItemKind::Video);
+}
+
+/// A canvas that WebGL draws on is one, too; another is painted with what is around it.
+#[test]
+fn a_canvas_of_webgls_is_a_layer_of_its_own() {
+    let p = paint_video(
+        "<p>Before</p><canvas id=c width=20 height=10
+           style='width: 80px; height: 60px; border: 2px solid; background: red'></canvas>
+         <p>After</p><canvas width=20 height=10></canvas><video></video>
+         <canvas id=hidden style='visibility: hidden'></canvas>",
+    );
+    let layers = layers_of(&p);
+    let [before, canvas, after] = &layers[..] else {
+        panic!("{layers:?}");
+    };
+    assert!(before.foreign.is_none() && after.foreign.is_none());
+    let foreign = canvas.foreign.expect("the canvas'");
+    assert_eq!(foreign.element, p.ids["c"]);
+    assert_eq!(foreign.content, paint::ForeignContent::WebGl);
+    assert_eq!((canvas.bounds.width, canvas.bounds.height), (80.0, 60.0));
+    let chunk = &p.artifact.chunks[canvas.chunks.start];
+    let items = &p.artifact.items[chunk.items.clone()];
+    assert!(matches!(items, [item] if item.kind == paint::DisplayItemKind::WebGl));
 }
 
 /// Nothing is left out for one that isn't seen.

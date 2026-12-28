@@ -24,7 +24,9 @@ use viz_platform::DeviceNeeds;
 use crate::display::{PixelBytes, Pixels};
 use crate::picture_reader::PlanePipelines;
 use crate::video::{UploadedVideo, VIDEO_WGSL};
-use crate::wgpu_renderer::{QUAD_WGSL, QuadShader, SHADER, UploadedResource, Vertex};
+use crate::wgpu_renderer::{
+    AlphaType, QUAD_WGSL, QuadShader, SHADER, SurfaceOrigin, UploadedResource, Vertex,
+};
 
 /// The environment variable that picks the adapter: `cpu` for the CPU
 /// one; unset, empty or `gpu` for a GPU when there is one.
@@ -870,6 +872,9 @@ impl GpuContext {
             .or_insert_with(|| {
                 let (fragment, entry_point, layout) = match shader {
                     QuadShader::Color => (&self.shader, "fs_main", &self.pipeline_layout),
+                    QuadShader::Unpremultiplied => {
+                        (&self.shader, "fs_unpremultiplied", &self.pipeline_layout)
+                    }
                     QuadShader::Video(config) => {
                         let (module, layout) =
                             self.video_shader.get_or_init(|| self.make_video_shader());
@@ -1303,6 +1308,8 @@ fn resource(
     let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
     UploadedResource {
         size,
+        origin: SurfaceOrigin::TopLeft,
+        alpha_type: AlphaType::Premultiplied,
         bind_group: bind_group(device, layout, &view, nearest),
         linear_bind_group: Arc::default(),
         view,

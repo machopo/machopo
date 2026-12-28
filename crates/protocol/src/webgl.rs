@@ -13,6 +13,7 @@
 
 mod command;
 
+use base::numerics::saturated_cast;
 use gfx::Size;
 use serde::{Deserialize, Serialize};
 
@@ -20,6 +21,7 @@ pub use command::{BadCommand, BufferId, Command, Commands, Data, NoRoom, Program
 pub use command::{commands, push};
 
 use crate::bounded::truncate_utf8_bytes;
+use crate::viz::MAX_TEXTURE_SIZE;
 use crate::{BoundedBigBuffer, BoundedString, BoundedVec, MaxWireLen};
 
 /// The most bytes of commands in one message: no more than half of
@@ -41,6 +43,10 @@ pub const fn on_the_way(batch: usize) -> usize {
     batch.saturating_add(64)
 }
 
+/// What a picture counts for on the way: no page is more than some pictures ahead of the
+/// GPU process, however little it takes to say what is in them.
+pub const SHOWN_ON_THE_WAY: usize = MAX_BYTES_ON_THE_WAY / 4;
+
 /// The most contexts that a renderer process has at a time.
 pub const MAX_CONTEXTS: usize = 32;
 
@@ -61,11 +67,44 @@ const MAX_NAME_BYTES: usize = 1024;
 )]
 pub struct WebGlContextId(pub u64);
 
+/// What one of a renderer process's contexts drew till a moment, for the page to show
+/// ([`WebGlMsg::Show`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, MaxWireLen)]
+pub struct WebGlPictureId {
+    pub context: WebGlContextId,
+    /// The context's own, never the same number for two.
+    pub number: u64,
+}
+
 /// What a page asked `getContext` for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, MaxWireLen)]
 pub enum WebGlVersion {
     One,
     Two,
+}
+
+/// What a context draws on while the page has bound no framebuffer of its own, as the page
+/// asked for it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, MaxWireLen)]
+pub struct DrawingBufferAttributes {
+    /// Else what is under the canvas never shows through.
+    pub alpha: bool,
+    /// Whether the page draws colors that are multiplied by their alpha already.
+    pub premultiplied_alpha: bool,
+    /// Whether what was shown is there still to be drawn over. Else each picture begins
+    /// with nothing.
+    pub is_preserved: bool,
+}
+
+/// Those of a page that says nothing of them.
+impl Default for DrawingBufferAttributes {
+    fn default() -> Self {
+        Self {
+            alpha: true,
+            premultiplied_alpha: true,
+            is_preserved: false,
+        }
+    }
 }
 
 /// A renderer process -> the GPU process
@@ -86,13 +125,24 @@ pub enum WebGlMsg {
     /// There is one from now on, that draws on a canvas of `size`, in pixels. It is
     /// asked for its [limits](Answer::Created); if there can't be one, it is lost.
     /// @boundary size=fixed; reply=WebGlClientMsg::Answer; retain=webgl-context; auth=none
-    Create { version: WebGlVersion, size: Size },
+    Create {
+        version: WebGlVersion,
+        size: Size,
+        buffer: DrawingBufferAttributes,
+    },
     /// [Commands], one after another. No more of them than there is room for
     /// ([`MAX_BYTES_ON_THE_WAY`]).
     ///
     /// [Commands]: Command
     /// @boundary size=bounded(8MiB); reply=WebGlClientMsg::Taken; retain=webgl-context; auth=none
     Commands(BoundedBigBuffer<MAX_BATCH_BYTES>),
+    /// What it drew till now is its picture of this number, which the renderer makes a
+    /// shared image of
+    /// ([`CreateWebGlImage`](crate::viz::CompositorFrameSinkMsg::CreateWebGlImage)). It
+    /// goes on with another. As much is on the way with it as
+    /// [`SHOWN_ON_THE_WAY`] says.
+    /// @boundary size=fixed; reply=WebGlClientMsg::Taken; retain=webgl-context; auth=none
+    Show(u64),
     /// It is told once all before it is done. Nothing else is asked till it was.
     /// @boundary size=fixed; reply=WebGlClientMsg::Answer; retain=none; auth=none
     Ask(Question),
@@ -149,6 +199,10 @@ pub enum Answer {
     Linked(Linked),
 }
 
+/// The most pixels that a context draws on: about as many as an 8K monitor has. One that is
+/// high or wide may have as many.
+const MAX_DRAWING_BUFFER_AREA: f64 = 5760.0 * 5760.0;
+
 /// What there is to know of a context that never changes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, MaxWireLen)]
 pub struct Limits {
@@ -157,6 +211,26 @@ pub struct Limits {
     pub max_viewport_dims: [i32; 2],
     /// How many attributes of its vertices a shader may read.
     pub max_vertex_attribs: i32,
+}
+
+impl Limits {
+    /// How large what it draws on is for a canvas of `canvas`, in pixels: as large, where
+    /// that can be, and else smaller, as Chromium has it
+    /// (`WebGLRenderingContextBase::Reshape`). Both ends go by it.
+    pub fn drawing_buffer(&self, canvas: Size) -> Size {
+        let [max_width, max_height] = self.max_viewport_dims.map(|max| {
+            let max = u32::try_from(max.min(self.max_texture_size)).unwrap_or(0);
+            max.clamp(1, MAX_TEXTURE_SIZE)
+        });
+        let width = canvas.width.clamp(1, max_width);
+        let height = canvas.height.clamp(1, max_height);
+        let too_large = f64::from(width) * f64::from(height) / MAX_DRAWING_BUFFER_AREA;
+        if too_large <= 1.0 {
+            return Size::new(width, height);
+        }
+        let less = |side: u32| saturated_cast::<u32, f64>(f64::from(side) / too_large.sqrt());
+        Size::new(less(width).max(1), less(height).max(1))
+    }
 }
 
 /// How compiling a shader went.
@@ -212,6 +286,38 @@ mod tests {
         let most = MAX_BYTES_ON_THE_WAY / on_the_way(0);
         assert!((1..=1 << 20).contains(&most), "{most}");
         assert!(on_the_way(MAX_BATCH_BYTES) < MAX_BYTES_ON_THE_WAY);
+    }
+
+    /// As large as the canvas, but never nothing, longer than there can be, nor so large
+    /// that a few take all of the GPU's memory: then its sides keep their proportion.
+    #[test]
+    fn what_a_canvas_is_drawn_on_has_a_size_that_there_can_be() {
+        let limits = |max_texture_size, max_viewport_dims| Limits {
+            max_texture_size,
+            max_viewport_dims,
+            max_vertex_attribs: 16,
+        };
+        let of = |limits: Limits, width, height| {
+            let Size { width, height } = limits.drawing_buffer(Size::new(width, height));
+            (width, height)
+        };
+        let most = MAX_TEXTURE_SIZE;
+        let max = i32::try_from(most).unwrap();
+        let usual = limits(max, [max; 2]);
+        for size in [(300, 150), (1, 1), (7680, 4320), (5760, 5760), (most, 2000)] {
+            assert_eq!(of(usual, size.0, size.1), size);
+        }
+        assert_eq!(of(usual, 0, 0), (1, 1));
+        assert_eq!(of(usual, most + 1, 1), (most, 1));
+        assert_eq!(of(usual, 1, u32::MAX), (1, most));
+        assert_eq!(of(usual, 8192, 8192), (5760, 5760));
+        // First as wide as there can be, then smaller either way.
+        assert_eq!((most, of(usual, 11520, 5760)), (8192, (6869, 4829)));
+        // What the driver has less of counts.
+        assert_eq!(of(limits(2048, [4096; 2]), 5000, 5000), (2048, 2048));
+        assert_eq!(of(limits(4096, [1000, 500]), 5000, 5000), (1000, 500));
+        assert_eq!(of(limits(i32::MAX, [i32::MAX; 2]), u32::MAX, 1), (most, 1));
+        assert_eq!(of(limits(-1, [0, 5]), 9, 9), (1, 1));
     }
 
     #[test]

@@ -4,6 +4,7 @@
 
 use dom::{NodeRef, WebGlBufferTarget, WebGlObject, WebGlObjectKind, WebGlRenderingContext};
 use elise::Gc;
+use gfx::Size;
 use webgl::gl;
 use webgl::object::{Buffer, Program, Shader};
 use webgl::{Attributes, Command, Parameter, PowerPreference, WebGlVersion};
@@ -26,17 +27,17 @@ pub(crate) fn context_of<'gc>(
     if let Some(context) = cx.webgl_context(canvas) {
         return Ok(Some(context));
     }
-    // It draws on a pixel at least.
     let (width, height) = cx.canvas_size(canvas);
-    let size = (width.max(1), height.max(1));
+    let size = Size::new(width, height);
     let version = WebGlVersion::One;
+    let buffer = attributes.drawing_buffer();
     let document = cx.node_id(cx.document_of(canvas));
     let gpu = cx.lend_frame_layout(Some(document), |layout| {
-        layout.create_webgl_context(version, size)
+        layout.create_webgl_context(version, size, buffer)
     });
     Ok(gpu.flatten().map(|(gpu, limits)| {
-        let context = webgl::Context::new(gpu, version, limits, attributes);
-        cx.create_webgl_context(canvas, context, size)
+        let context = webgl::Context::new(gpu, version, limits, attributes, size);
+        cx.create_webgl_context(canvas, context)
     }))
 }
 
@@ -94,6 +95,12 @@ fn run<'gc>(cx: &ApiCx<'_, 'gc>, this: Context<'gc>, command: &Command<'_>) {
     cx.with_webgl(this, |context| context.run(command));
 }
 
+/// As [`run`], a command that may draw on the canvas: the page's next frame shows it.
+fn draw<'gc>(cx: &ApiCx<'_, 'gc>, this: Context<'gc>, command: &Command<'_>) {
+    run(cx, this, command);
+    cx.webgl_drew(this);
+}
+
 fn fail<'gc>(cx: &ApiCx<'_, 'gc>, this: Context<'gc>, error: u32) {
     cx.with_webgl(this, |context| context.fail(error));
 }
@@ -125,11 +132,8 @@ pub(crate) fn drawing_buffer_height<'gc>(
 }
 
 fn drawing_buffer<'gc>(cx: &ApiCx<'_, 'gc>, this: Context<'gc>) -> (i32, i32) {
-    if cx.with_webgl(this, |context| context.is_lost()) {
-        return (0, 0);
-    }
     let side = |side| i32::try_from(side).unwrap_or(i32::MAX);
-    let (width, height) = cx.webgl_size(this);
+    let Size { width, height } = cx.with_webgl(this, |context| context.size());
     (side(width), side(height))
 }
 
@@ -199,7 +203,7 @@ pub(crate) fn clear<'gc>(
     this: Context<'gc>,
     mask: u32,
 ) -> Result<(), ApiError> {
-    run(cx, this, &Command::Clear { mask });
+    draw(cx, this, &Command::Clear { mask });
     Ok(())
 }
 
@@ -228,7 +232,7 @@ pub(crate) fn draw_arrays<'gc>(
     first: i32,
     count: i32,
 ) -> Result<(), ApiError> {
-    run(cx, this, &Command::DrawArrays { mode, first, count });
+    draw(cx, this, &Command::DrawArrays { mode, first, count });
     Ok(())
 }
 

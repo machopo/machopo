@@ -8,16 +8,16 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 
-use base::SequenceNumber;
+use base::{AtomicSequenceNumber, SequenceNumber};
 use gfx::Size;
 use ipc::endpoint::Platform;
 use protocol::BoundedBigBuffer;
 use protocol::control_channel::SendError;
 use protocol::frame_sink_channel::VizChannel;
 use protocol::webgl::{
-    Answer, Compiled, FromWebGl, Limits, Linked, MAX_BATCH_BYTES, MAX_BYTES_ON_THE_WAY,
-    MAX_CONTEXTS, ProgramId, Question, ShaderId, ToWebGl, WebGlClientMsg, WebGlContextId, WebGlMsg,
-    WebGlVersion, on_the_way,
+    Answer, Compiled, DrawingBufferAttributes, FromWebGl, Limits, Linked, MAX_BATCH_BYTES,
+    MAX_BYTES_ON_THE_WAY, MAX_CONTEXTS, ProgramId, Question, SHOWN_ON_THE_WAY, ShaderId, ToWebGl,
+    WebGlClientMsg, WebGlContextId, WebGlMsg, WebGlPictureId, WebGlVersion, on_the_way,
 };
 
 /// The way to the contexts: a renderer process's to Viz ([`VizChannel`]), or a test's.
@@ -69,10 +69,19 @@ impl WebGlContexts {
 
     /// One for a canvas of `size`, in pixels, and what its page is to know of it: once it
     /// is there. None if there can't be one. Not on the IO thread, which hears of it.
-    pub fn create(&self, version: WebGlVersion, size: Size) -> Option<(WebGlContext, Limits)> {
+    pub fn create(
+        &self,
+        version: WebGlVersion,
+        size: Size,
+        buffer: DrawingBufferAttributes,
+    ) -> Option<(WebGlContext, Limits)> {
         let Self(all) = self;
         let context = all.add(all.channel.wait_for_webgl()?)?;
-        let create = WebGlMsg::Create { version, size };
+        let create = WebGlMsg::Create {
+            version,
+            size,
+            buffer,
+        };
         let limits = context.ask(create, |answer| match answer {
             Answer::Created(limits) => Some(limits),
             _ => None,
@@ -128,6 +137,7 @@ impl InProcess {
         Some(WebGlContext {
             all: Arc::clone(self),
             context,
+            shown: AtomicSequenceNumber::default(),
         })
     }
 }
@@ -195,6 +205,8 @@ impl Context {
 pub struct WebGlContext {
     all: Arc<InProcess>,
     context: Arc<Context>,
+    /// Its pictures' numbers.
+    shown: AtomicSequenceNumber<u64>,
 }
 
 impl WebGlContext {
@@ -206,15 +218,35 @@ impl WebGlContext {
     /// Has it do what `batch` says ([`protocol::webgl::push`] writes it), after what it
     /// was sent before. If too much is on the way, this waits till there is room.
     pub fn run(&self, batch: BoundedBigBuffer<MAX_BATCH_BYTES>) {
-        let bytes = on_the_way(batch.len());
+        if self.waits_for_room(on_the_way(batch.len())) {
+            self.tell(WebGlMsg::Commands(batch));
+        }
+    }
+
+    /// Has it give what it drew till now to Viz, to be shown by the number that this gives:
+    /// it isn't waited for, but the pictures before it may be, if they are too many. None if
+    /// the context is lost.
+    pub fn show(&self) -> Option<WebGlPictureId> {
+        if !self.waits_for_room(SHOWN_ON_THE_WAY) {
+            return None;
+        }
+        let number = self.shown.get_next();
+        self.tell(WebGlMsg::Show(number));
+        Some(WebGlPictureId {
+            context: self.context.id,
+            number,
+        })
+    }
+
+    /// Waits till `bytes` more may be on the way, and counts them. Not if it is lost.
+    fn waits_for_room(&self, bytes: usize) -> bool {
         let has_no_room =
             |state: &State| state.on_the_way.saturating_add(bytes) > MAX_BYTES_ON_THE_WAY;
         let Some(mut state) = self.context.wait(has_no_room) else {
-            return;
+            return false;
         };
         state.on_the_way = state.on_the_way.saturating_add(bytes);
-        drop(state);
-        self.tell(WebGlMsg::Commands(batch));
+        true
     }
 
     /// One of OpenGL's errors since it was asked last, or `GL_NO_ERROR`. As for all that
@@ -278,6 +310,10 @@ impl webgl::Gpu for WebGlContext {
         Self::run(self, batch);
     }
 
+    fn show(&self) -> Option<WebGlPictureId> {
+        Self::show(self)
+    }
+
     fn error(&self) -> Option<u32> {
         Self::error(self)
     }
@@ -313,6 +349,11 @@ mod tests {
     use super::*;
 
     /// Longer than anything here takes on a machine as busy as it gets.
+    const BUFFER: DrawingBufferAttributes = DrawingBufferAttributes {
+        alpha: false,
+        premultiplied_alpha: true,
+        is_preserved: true,
+    };
     const TIMEOUT: Duration = Duration::from_secs(30);
 
     const SIZE: Size = Size::new(4, 3);
@@ -390,14 +431,15 @@ mod tests {
         }
 
         fn create(&self) -> WebGlContext {
-            let create = || self.contexts.create(WebGlVersion::Two, SIZE);
+            let create = || self.contexts.create(WebGlVersion::Two, SIZE, BUFFER);
             let made = self.answering(create, |asked| {
                 let version = WebGlVersion::Two;
                 assert_eq!(
                     asked.msg,
                     WebGlMsg::Create {
                         version,
-                        size: SIZE
+                        size: SIZE,
+                        buffer: BUFFER,
                     }
                 );
                 self.answers(asked.context, Answer::Created(LIMITS));
@@ -511,6 +553,46 @@ mod tests {
         assert_eq!(gpu.next().msg, WebGlMsg::Close);
     }
 
+    /// Each picture has a number of its own, and is on the way till it is drawn: a page that
+    /// draws faster than that waits.
+    #[test]
+    fn pictures_are_shown_as_they_are_asked_for() {
+        let gpu = Gpu::new();
+        let context = gpu.create();
+        let id = context.context.id;
+        let shown = |number| {
+            let picture = WebGlPictureId {
+                context: id,
+                number,
+            };
+            Some(picture)
+        };
+        let next = || match gpu.next().msg {
+            WebGlMsg::Show(number) => number,
+            msg => panic!("{msg:?}"),
+        };
+        let numbers: Vec<_> = (0..4).map(|_| (context.show().unwrap(), next())).collect();
+        for (at, (picture, sent)) in numbers.iter().enumerate() {
+            assert_eq!(Some(*picture), shown(*sent));
+            assert!(numbers[..at].iter().all(|(other, _)| other != picture));
+        }
+        std::thread::scope(|scope| {
+            let shows = scope.spawn(|| context.show());
+            let none = gpu.sent.recv_timeout(Duration::from_millis(20));
+            assert!(none.is_err() && !shows.is_finished());
+            let bytes = u32::try_from(SHOWN_ON_THE_WAY).unwrap();
+            gpu.says(id, WebGlClientMsg::Taken { bytes });
+            let number = next();
+            assert_eq!(shows.join().unwrap(), shown(number));
+            // Nor does it wait any more once it is lost.
+            let shows = scope.spawn(|| context.show());
+            gpu.says(id, WebGlClientMsg::Lost);
+            assert_eq!(shows.join().unwrap(), None);
+        });
+        assert_eq!(context.show(), None);
+        assert!(gpu.sent.try_recv().is_err());
+    }
+
     #[test]
     fn contexts_go_with_their_gpu_process() {
         let gpu = Gpu::new();
@@ -536,7 +618,11 @@ mod tests {
         gpu.says(context.context.id, WebGlClientMsg::Lost);
         assert!(!context.is_lost());
         *gpu.channel.lock().unwrap() = None;
-        assert!(gpu.contexts.create(WebGlVersion::One, SIZE).is_none());
+        assert!(
+            gpu.contexts
+                .create(WebGlVersion::One, SIZE, BUFFER)
+                .is_none()
+        );
         assert!(gpu.sent.try_recv().is_err());
     }
 
@@ -546,12 +632,20 @@ mod tests {
     fn there_are_so_many_at_a_time() {
         let gpu = Gpu::new();
         let mut contexts: Vec<_> = (0..MAX_CONTEXTS).map(|_| gpu.create()).collect();
-        assert!(gpu.contexts.create(WebGlVersion::One, SIZE).is_none());
+        assert!(
+            gpu.contexts
+                .create(WebGlVersion::One, SIZE, BUFFER)
+                .is_none()
+        );
         assert!(gpu.sent.try_recv().is_err(), "it isn't even asked for");
         contexts.pop();
         assert_eq!(gpu.next().msg, WebGlMsg::Close);
         let made = gpu.answering(
-            || gpu.contexts.create(WebGlVersion::One, SIZE).is_some(),
+            || {
+                gpu.contexts
+                    .create(WebGlVersion::One, SIZE, BUFFER)
+                    .is_some()
+            },
             |asked| gpu.says(asked.context, WebGlClientMsg::Lost),
         );
         assert!(!made);

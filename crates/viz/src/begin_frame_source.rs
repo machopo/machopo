@@ -22,6 +22,17 @@ struct Client {
     /// It got one and hasn't answered yet (with a frame or
     /// `DidNotProduceFrame`): it gets no other until it does.
     pending: Option<Pending>,
+    /// Its last frame waits for what it draws to be drawn
+    /// ([`BeginFrameSource::set_awaiting_images`]): it gets no `BeginFrame` till
+    /// that is shown, as the frame it would make takes the place of that one, and
+    /// waits in its turn.
+    awaits_images: bool,
+}
+
+impl Client {
+    fn wants_begin_frame(&self) -> bool {
+        self.needs && self.pending.is_none() && !self.awaits_images
+    }
 }
 
 /// A `BeginFrame` a client hasn't answered.
@@ -58,8 +69,17 @@ impl BeginFrameSource {
                 send,
                 needs: false,
                 pending: None,
+                awaits_images: false,
             },
         );
+    }
+
+    /// Which clients' frames wait for images that are yet to be drawn, as `awaits`
+    /// says.
+    pub(crate) fn set_awaiting_images(&mut self, awaits: impl Fn(FrameSinkId) -> bool) {
+        for (&sink, client) in &mut self.clients {
+            client.awaits_images = awaits(sink);
+        }
     }
 
     /// `sink` has gone: it gets no more `BeginFrame`s, and an answer it
@@ -82,6 +102,7 @@ impl BeginFrameSource {
             }
             CompositorFrameSinkMsg::CreateSharedImage { .. }
             | CompositorFrameSinkMsg::CreateDecodedImage { .. }
+            | CompositorFrameSinkMsg::CreateWebGlImage { .. }
             | CompositorFrameSinkMsg::DestroySharedImage { .. }
             | CompositorFrameSinkMsg::SetVideoFrames { .. }
             | CompositorFrameSinkMsg::RemoveVideo { .. } => {}
@@ -90,9 +111,7 @@ impl BeginFrameSource {
 
     /// Whether some client wants a `BeginFrame` and has answered the last.
     pub fn wants_begin_frame(&self) -> bool {
-        self.clients
-            .values()
-            .any(|c| c.needs && c.pending.is_none())
+        self.clients.values().any(Client::wants_begin_frame)
     }
 
     /// Whether any client currently has `SetNeedsBeginFrame(true)`, even if it
@@ -109,12 +128,14 @@ impl BeginFrameSource {
     }
 
     /// Whether a client is still working on the last `BeginFrame` sent, not
-    /// one before it: one that is behind by more isn't waited for.
+    /// one before it: one that is behind by more isn't waited for. Or what a
+    /// client's frame shows is still being drawn.
     pub(crate) fn is_last_pending(&self) -> bool {
         self.clients.values().any(|c| {
-            c.pending.is_some_and(|pending| {
-                pending.sequence.checked_add(1) == Some(self.sequence.peek())
-            })
+            c.awaits_images
+                || c.pending.is_some_and(|pending| {
+                    pending.sequence.checked_add(1) == Some(self.sequence.peek())
+                })
         })
     }
 
@@ -172,7 +193,7 @@ impl BeginFrameSource {
         for client in self
             .clients
             .values_mut()
-            .filter(|c| c.needs && c.pending.is_none())
+            .filter(|client| client.wants_begin_frame())
         {
             (client.send)(args);
             client.pending = Some(Pending {
@@ -234,6 +255,30 @@ mod tests {
         // Another sink's messages change nothing.
         source.did_receive(sink(2), &CompositorFrameSinkMsg::SetNeedsBeginFrame(true));
         assert!(!source.wants_begin_frame());
+    }
+
+    /// One whose frame waits for what it draws gets no other till that is drawn, though it
+    /// answered, and is waited for as one that didn't.
+    #[test]
+    fn a_client_whose_frame_waits_for_images_gets_no_begin_frame() {
+        let (tx, rx) = unbounded();
+        let mut source = BeginFrameSource::new();
+        for id in [1, 2] {
+            let tx = tx.clone();
+            source.add_client(sink(id), Box::new(move |_| tx.send(id).unwrap()));
+            source.did_receive(sink(id), &CompositorFrameSinkMsg::SetNeedsBeginFrame(true));
+        }
+        source.set_awaiting_images(|of| of == sink(1));
+        assert!(source.wants_begin_frame() && source.is_last_pending());
+        assert_eq!(source.issue(0.0), 1);
+        source.did_receive(sink(2), &CompositorFrameSinkMsg::DidNotProduceFrame);
+        assert!(source.is_last_pending());
+        source.did_receive(sink(2), &CompositorFrameSinkMsg::SetNeedsBeginFrame(false));
+        assert!(!source.wants_begin_frame());
+        source.set_awaiting_images(|_| false);
+        assert!(source.wants_begin_frame() && !source.is_last_pending());
+        assert_eq!(source.issue(16.0), 1);
+        assert_eq!(rx.try_iter().collect::<Vec<_>>(), [2, 1]);
     }
 
     #[test]

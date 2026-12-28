@@ -1501,6 +1501,8 @@ impl<'gc> Cx<'_, 'gc> {
         } else if let Some(renderer) = self.canvas_bitmap_renderer(canvas) {
             renderer.into_ref().bitmap.set(None);
             self.record_canvas_draw(canvas);
+        } else if let Some(context) = self.webgl_context(canvas) {
+            self.resize_webgl(context);
         }
         self.set_needs_reattach(canvas);
     }

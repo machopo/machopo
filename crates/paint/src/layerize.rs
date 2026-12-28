@@ -112,6 +112,8 @@ pub enum ForeignContent {
     },
     /// A video's pictures: a `VideoLayer`.
     Video,
+    /// What WebGL draws on a canvas: a `TextureLayer`.
+    WebGl,
 }
 
 /// Whether content under `transform` can be a layer of its own: its space
@@ -166,6 +168,7 @@ fn foreign_layer(
     let content = match item.kind {
         DisplayItemKind::RemoteFrame { hittable } => ForeignContent::RemoteFrame { hittable },
         DisplayItemKind::Video => ForeignContent::Video,
+        DisplayItemKind::WebGl => ForeignContent::WebGl,
         _ => return None,
     };
     can_be_layer(trees, state.transform).then_some(ForeignLayer {

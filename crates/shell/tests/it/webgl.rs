@@ -11,7 +11,7 @@ use net::test_server::Route;
 use protocol::gpu_channel::WebGlDrivers;
 use serde_json::{Value, json};
 
-use crate::automation_pipe::{Browser, GPU_PROCESS, gpu_pid, script, server};
+use crate::automation_pipe::{Browser, GPU_PROCESS, gpu_pid, pixel, png, script, server};
 #[cfg(not(windows))]
 use crate::webgl_drawing::{SIZE, draws_and_shows};
 
@@ -103,17 +103,170 @@ fn a_page_draws_with_webgl() {
     }
 }
 
+/// The color at each of `points` of what the tab shows, as its next frame has it.
+fn seen<const N: usize>(
+    browser: &mut Browser,
+    session: &str,
+    points: [(u32, u32); N],
+) -> [[u8; 3]; N] {
+    let shot = browser.call(Some(session), "Page.captureScreenshot", json!({}));
+    let ((width, _), pixels) = png(shot.unwrap()["data"].as_str().unwrap());
+    points.map(|(x, y)| pixel(&pixels, width, x, y))
+}
+
+const RED: [u8; 3] = [255, 0, 0];
+const GREEN: [u8; 3] = [0, 255, 0];
+const BLUE: [u8; 3] = [0, 0, 255];
+
+/// A canvas of 50 by 30 that is shown as twice that, on blue. `fill` fills what a context's
+/// viewport has with a color, and takes its time.
+const CANVAS: &str = r#"<!DOCTYPE html>
+    <style>
+        html, body { margin: 0; background: rgb(0, 0, 255) }
+        canvas { display: block; width: 100px; height: 60px }
+    </style>
+    <canvas id=c width=50 height=30></canvas>
+    <script>
+        const begin = (canvas, options) => {
+            const gl = canvas.getContext('webgl', options);
+            if (!gl) return null;
+            const program = gl.createProgram();
+            for (const [kind, source] of [
+                [gl.VERTEX_SHADER, 'attribute vec2 at; void main() { gl_Position = vec4(at, 0, 1); }'],
+                [gl.FRAGMENT_SHADER, `precision highp float;
+                    void main() {
+                        float x = gl_FragCoord.x;
+                        for (int i = 0; i < 2000; i++) x = fract(sin(x) * 43758.5);
+                        gl_FragColor = vec4(0, x < 2.0 ? 1 : 0, 0, 1);
+                    }`],
+            ]) {
+                const shader = gl.createShader(kind);
+                gl.shaderSource(shader, source);
+                gl.compileShader(shader);
+                gl.attachShader(program, shader);
+            }
+            gl.linkProgram(program);
+            gl.useProgram(program);
+            gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer());
+            gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 3, -1, -1, 3]), gl.STATIC_DRAW);
+            gl.enableVertexAttribArray(0);
+            gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
+            return gl;
+        };
+        const fill = gl => gl.drawArrays(gl.TRIANGLES, 0, 3);
+    </script>"#;
+
+/// What WebGL draws is where its canvas is, the right way up, over what is behind it, and
+/// stays there till the page draws again.
+#[test]
+fn what_webgl_draws_is_on_the_page() {
+    let server = server(&[("/", Route::ok("text/html", CANVAS))]);
+    let mut browser = Browser::start_with_args_and_env(&[GPU_PROCESS, "--webgl=any"], &[]);
+    let session = browser.attach();
+    browser.navigate(&session, &server.url("/"));
+    let mut does = |source: &str, points: [((u32, u32), [u8; 3]); 4]| {
+        script(&mut browser, &session, source, json!([])).unwrap();
+        for frame in 0..2 {
+            let seen = seen(&mut browser, &session, points.map(|(at, _)| at));
+            assert_eq!(seen, points.map(|(_, color)| color), "{frame}: {source}");
+        }
+    };
+    let [upper, lower, last, beside] = [(5, 27), (5, 33), (97, 57), (105, 5)];
+    // Its lower half, as far as OpenGL has it.
+    does(
+        "window.gl = begin(c); gl.clearColor(1, 0, 0, 1); gl.clear(gl.COLOR_BUFFER_BIT);
+         gl.viewport(0, 0, 50, 15); fill(gl)",
+        [(upper, RED), (lower, GREEN), (last, GREEN), (beside, BLUE)],
+    );
+    // The rest is of what was there before.
+    does(
+        "fill(gl)",
+        [(upper, BLUE), (lower, GREEN), (last, GREEN), (beside, BLUE)],
+    );
+    // What is painted again meanwhile has nothing to do with it.
+    does(
+        "document.body.append('text')",
+        [(upper, BLUE), (lower, GREEN), (last, GREEN), (beside, BLUE)],
+    );
+    does(
+        "c.width = 25",
+        [(upper, BLUE), (lower, BLUE), (last, BLUE), (beside, BLUE)],
+    );
+    // One that isn't there yet is shown as it was drawn once it is.
+    does(
+        "window.other = document.createElement('canvas');
+         window.gl = begin(other, { preserveDrawingBuffer: true, alpha: false });
+         gl.viewport(0, 0, 300, 75); fill(gl)",
+        [(upper, BLUE), (lower, BLUE), (last, BLUE), (beside, BLUE)],
+    );
+    let black = [0; 3];
+    does(
+        "c.replaceWith(other)",
+        [
+            (upper, black),
+            (lower, GREEN),
+            (last, GREEN),
+            (beside, BLUE),
+        ],
+    );
+    does(
+        "gl.viewport(0, 75, 150, 75); fill(gl)",
+        [
+            (upper, GREEN),
+            (lower, GREEN),
+            (last, GREEN),
+            (beside, BLUE),
+        ],
+    );
+    assert!(browser.end().success());
+}
+
+/// What a page draws and what else it changes in one task are on the screen together: its
+/// frame waits for what is drawn, however long that takes.
+#[test]
+fn a_page_changes_with_what_it_draws() {
+    const RUNS: &str = "
+        c.width = c.height = 600;
+        window.gl = begin(c);
+        window.frames = 0;
+        const next = () => {
+            const red = frames++ % 200;
+            document.body.style.background = document.documentElement.style.background =
+                `rgb(${red}, 0, 0)`;
+            fill(gl);
+            gl.clearColor(red / 255, 0, 0, 1);
+            gl.clear(gl.COLOR_BUFFER_BIT);
+            requestAnimationFrame(next);
+        };
+        next()";
+    let server = server(&[("/", Route::ok("text/html", CANVAS))]);
+    let mut browser = Browser::start_with_args_and_env(&[GPU_PROCESS, "--webgl=any"], &[]);
+    let session = browser.attach();
+    browser.navigate(&session, &server.url("/"));
+    script(&mut browser, &session, RUNS, json!([])).unwrap();
+    let mut colors = std::collections::HashSet::new();
+    for _ in 0..30 {
+        let [canvas, body] = seen(&mut browser, &session, [(50, 30), (150, 100)]);
+        assert_eq!(canvas, body);
+        colors.insert(body);
+    }
+    assert!(colors.len() > 1, "it goes on");
+    assert!(browser.end().success());
+}
+
 /// A context goes with the GPU process that had it, and a page may have another in the
-/// next one.
+/// next one. The page is drawn all the while.
 #[test]
 fn a_context_is_lost_with_its_gpu_process() {
-    let server = server(&[("/", Route::ok("text/html", "<!DOCTYPE html>"))]);
+    let server = server(&[("/", Route::ok("text/html", CANVAS))]);
     let mut browser = Browser::start_with_args_and_env(&[GPU_PROCESS, "--webgl=any"], &[]);
     let session = browser.attach();
     browser.navigate(&session, &server.url("/"));
     let run = |browser: &mut Browser, body| script(browser, &session, body, json!([])).unwrap();
     let make = "window.gl = document.createElement('canvas').getContext('webgl');
                 return gl && [gl.isContextLost(), gl.getError()]";
+    run(&mut browser, "fill(begin(c))");
+    assert_eq!(seen(&mut browser, &session, [(50, 30)]), [GREEN]);
     assert_eq!(run(&mut browser, make), json!([false, 0]));
     let before = gpu_pid(&mut browser);
     let crash = json!({ "url": "about:gpucrash" });
@@ -136,6 +289,14 @@ fn a_context_is_lost_with_its_gpu_process() {
     while run(&mut browser, make) != json!([false, 0]) {
         wait("there is no other");
     }
+    // The canvas of the one that is lost shows nothing; another in its place does.
+    let point = [(50, 30)];
+    assert_eq!(seen(&mut browser, &session, point), [BLUE]);
+    run(
+        &mut browser,
+        "c.replaceWith(window.other = document.createElement('canvas')); fill(begin(other))",
+    );
+    assert_eq!(seen(&mut browser, &session, point), [GREEN]);
     assert!(browser.end().success());
 }
 
@@ -164,7 +325,12 @@ fn webgl_is_drawn_and_shown_in_the_sandbox() {
     ));
     let images = viz::GpuSharedImages::new();
     let mut renderer = viz::WgpuRenderer::offscreen(SIZE, Arc::clone(&images)).unwrap();
-    let webgl = viz::WebGl::new(Arc::clone(&images), viz::WatchedThread::default(), |_| {});
+    let webgl = viz::WebGl::new(
+        Arc::clone(&images),
+        Arc::default(),
+        viz::WatchedThread::default(),
+        |_| {},
+    );
     webgl.open(WebGlDrivers::Any);
     #[cfg(target_os = "linux")]
     shell::gpu_sandbox::linux::enter_or_end();

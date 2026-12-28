@@ -890,15 +890,17 @@ pub trait FrameLayout: Any {
         None
     }
 
-    /// A WebGL context of `version` that draws on `size` pixels, and what doesn't change
-    /// of it, once it is there (Blink's `Platform::CreateWebGLGraphicsContextProvider`).
+    /// A WebGL context of `version` for a canvas of `size` pixels, which it draws on as
+    /// `buffer` says, and what doesn't change of it, once it is there (Blink's
+    /// `Platform::CreateWebGLGraphicsContextProvider`).
     /// None if there can't be one, and by default: a host with no GPU.
     fn create_webgl_context(
         &mut self,
         version: webgl::WebGlVersion,
-        size: (u32, u32),
+        size: gfx::Size,
+        buffer: webgl::DrawingBufferAttributes,
     ) -> Option<(Box<dyn webgl::Gpu>, webgl::Limits)> {
-        let _ = (version, size);
+        let _ = (version, size, buffer);
         None
     }
 

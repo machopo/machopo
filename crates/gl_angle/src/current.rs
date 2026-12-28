@@ -108,6 +108,25 @@ impl<'a> Current<'a> {
         create_texture = glGenTextures, delete_texture = glDeleteTextures;
     }
 
+    /// Which of red, green, blue and alpha are written where something is drawn or cleared.
+    pub fn color_mask(&mut self, [red, green, blue, alpha]: [bool; 4]) {
+        // SAFETY: the context is current. All that is given is numbers.
+        unsafe { ffi::glColorMask(red.into(), green.into(), blue.into(), alpha.into()) }
+    }
+
+    /// Copies all of `from`, a texture of `width` by `height`, over `to`, another that is
+    /// as large. Nothing else of the context's has a part in it, nor is changed
+    /// (`GL_CHROMIUM_copy_texture`, which ANGLE has in each context).
+    pub fn copy_texture(&mut self, from: u32, to: u32, width: i32, height: i32) {
+        let (target, as_it_is) = (ffi::GL_TEXTURE_2D, 0);
+        // SAFETY: the context is current. All that is given is numbers, which ANGLE checks.
+        unsafe {
+            ffi::glCopySubTextureCHROMIUM(
+                from, 0, target, to, 0, 0, 0, 0, 0, width, height, as_it_is, as_it_is, as_it_is,
+            );
+        }
+    }
+
     /// Makes `target`'s buffer as long as `data`, and copies it there.
     pub fn buffer_data(&mut self, target: u32, data: &[u8], usage: u32) {
         // A slice is never longer.

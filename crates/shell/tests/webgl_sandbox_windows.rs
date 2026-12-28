@@ -84,7 +84,12 @@ mod windows {
             assert!(std::fs::File::open(&library).is_ok(), "it is inside");
             let images = viz::GpuSharedImages::new();
             let mut renderer = viz::WgpuRenderer::offscreen(SIZE, Arc::clone(&images)).unwrap();
-            let webgl = viz::WebGl::new(Arc::clone(&images), viz::WatchedThread::default(), |_| {});
+            let webgl = viz::WebGl::new(
+                Arc::clone(&images),
+                Arc::default(),
+                viz::WatchedThread::default(),
+                |_| {},
+            );
             webgl.open(WebGlDrivers::Any);
             once_made(&viz::MadeDevice { no_gpu: false }).unwrap();
             assert!(std::fs::File::open(&library).is_err(), "it is outside");

@@ -192,6 +192,9 @@ pub enum DisplayItemKind {
     /// Where a video's pictures are, in a chunk of its own (Blink's foreign layer
     /// of a `VideoPainter`): what shows them isn't painted.
     Video,
+    /// Where the pictures are that WebGL draws on a canvas, in a chunk of its own
+    /// (Blink's foreign layer of a composited canvas): they aren't painted.
+    WebGl,
     /// A crashed out-of-process `<iframe>`'s placeholder painted by the parent
     /// (`ChildFrameCompositingHelper::ChildFrameGone`).
     SadFrame,
@@ -2562,10 +2565,16 @@ impl Painter<'_> {
         #[cfg(debug_assertions)]
         self.ink_check.check(self.pre, state, &item);
         let index = self.artifact.items.len();
-        let alone = matches!(
-            item.kind,
-            DisplayItemKind::Canvas | DisplayItemKind::RemoteFrame { .. } | DisplayItemKind::Video
-        );
+        let is_alone = |kind| {
+            matches!(
+                kind,
+                DisplayItemKind::Canvas
+                    | DisplayItemKind::RemoteFrame { .. }
+                    | DisplayItemKind::Video
+                    | DisplayItemKind::WebGl
+            )
+        };
+        let alone = is_alone(item.kind);
         if !self.artifact.has_images && compositor_paint::op_has_image(&item.op) {
             self.artifact.has_images = true;
         }
@@ -2579,14 +2588,9 @@ impl Painter<'_> {
             Some(chunk)
                 if chunk.state == state
                     && !alone
-                    && items[chunk.items.clone()].last().is_some_and(|last| {
-                        !matches!(
-                            last.kind,
-                            DisplayItemKind::Canvas
-                                | DisplayItemKind::RemoteFrame { .. }
-                                | DisplayItemKind::Video
-                        )
-                    }) =>
+                    && items[chunk.items.clone()]
+                        .last()
+                        .is_some_and(|last| !is_alone(last.kind)) =>
             {
                 chunk.items.end = end
             }
@@ -3639,19 +3643,26 @@ impl Painter<'_> {
                 properties.contents,
             );
         }
-        // The place of a video's pictures, which the compositor shows there
-        // (Blink's `VideoPainter`).
-        if fragment.video
-            && visible
-            && let Some(node) = fragment.node.filter(|&node| self.images.video(node))
-        {
+        // The place of a video's pictures, or of WebGL's, which the compositor
+        // shows there (Blink's `VideoPainter`, and `HTMLCanvasPainter` of a
+        // composited canvas).
+        let foreign = fragment.node.filter(|_| visible).and_then(|node| {
+            if fragment.video && self.images.video(node) {
+                Some((node, DisplayItemKind::Video))
+            } else if fragment.canvas && self.images.webgl(node) {
+                Some((node, DisplayItemKind::WebGl))
+            } else {
+                None
+            }
+        });
+        if let Some((node, kind)) = foreign {
             let snapped = snap(object, self.pre.device_scale_factor);
             if !snapped.is_empty() {
                 self.push(
                     properties.contents,
                     Drawing {
                         client: Some(node),
-                        kind: DisplayItemKind::Video,
+                        kind,
                         visual_rect: snapped,
                         op: PaintOp::DrawRect {
                             rect: snapped,

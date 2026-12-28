@@ -121,6 +121,13 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     }
     return sampled * in.color * coverage;
 }
+
+@fragment
+fn fs_unpremultiplied(in: VsOut) -> @location(0) vec4<f32> {
+    let coverage = quad_coverage(in.position.xy, in.clip, in.clip_rx, in.clip_ry, in.edges);
+    let sampled = textureSample(quad_texture, quad_sampler, in.uv);
+    return vec4<f32>(sampled.rgb * sampled.a, sampled.a) * in.color * coverage;
+}
 "#;
 
 #[repr(C)]
@@ -769,10 +776,22 @@ fn corners(
     ])
 }
 
+/// `texels`, of a picture of `size` as it is to be seen, where its lowest row is the first
+/// one: from below, upwards.
+fn upside_down(texels: RectF, size: Size) -> RectF {
+    let RectF {
+        x,
+        y,
+        width,
+        height,
+    } = texels;
+    RectF::new(x, size.height as f32 - y, width, -height)
+}
+
 /// Whether sampling bilinearly would draw `rect` as nearest does: it is
 /// only moved, to whole pixels, from whole texels of `tex_coord_rect` of
-/// its size (Skia's `FilterAndMipmapHaveNoEffect`, which makes such a
-/// draw nearest whatever was asked).
+/// its size, upside down or not (Skia's `FilterAndMipmapHaveNoEffect`,
+/// which makes such a draw nearest whatever was asked).
 fn filter_has_no_effect(rect: RectF, tex_coord_rect: RectF, transform: &Transform) -> bool {
     let Some(offset) = transform.as_translation() else {
         return false;
@@ -783,12 +802,30 @@ fn filter_has_no_effect(rect: RectF, tex_coord_rect: RectF, transform: &Transfor
         && whole(tex_coord_rect.x)
         && whole(tex_coord_rect.y)
         && rect.width == tex_coord_rect.width
-        && rect.height == tex_coord_rect.height
+        && rect.height == tex_coord_rect.height.abs()
+}
+
+/// Which of its rows a picture's memory has first (Chromium's `GrSurfaceOrigin`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SurfaceOrigin {
+    TopLeft,
+    /// The lowest, as OpenGL has it.
+    BottomLeft,
+}
+
+/// Whether a picture's colors are multiplied by their alpha already (Skia's
+/// `SkAlphaType`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AlphaType {
+    Premultiplied,
+    Unpremultiplied,
 }
 
 #[derive(Clone)]
 pub(crate) struct UploadedResource {
     pub(crate) size: Size,
+    pub(crate) origin: SurfaceOrigin,
+    pub(crate) alpha_type: AlphaType,
     /// Sampled at the nearest texel (a tile), or bilinearly (a canvas's
     /// layer, `nearest_neighbor: false`).
     pub(crate) bind_group: wgpu::BindGroup,
@@ -1060,7 +1097,7 @@ impl GpuSharedImages {
 enum Source {
     /// A 1x1 white texture: a solid color quad, its color the vertices'.
     White,
-    Resource(ResourceId),
+    Resource(ResourceId, AlphaType),
     /// The texture a pass drawn before this one in the frame was drawn
     /// into.
     RenderPass(RenderPassId),
@@ -1075,6 +1112,8 @@ enum Source {
 pub(crate) enum QuadShader {
     /// [`SHADER`]: a texture's color, or a solid one.
     Color,
+    /// [`SHADER`]: a texture's color, which isn't multiplied by its alpha.
+    Unpremultiplied,
     /// `video::VIDEO_WGSL`: a video's planes, laid out so, made RGB.
     Video(PlaneConfig),
 }
@@ -1082,7 +1121,8 @@ pub(crate) enum QuadShader {
 impl Source {
     fn shader(self) -> QuadShader {
         match self {
-            Self::White | Self::Resource(_) | Self::RenderPass(_) => QuadShader::Color,
+            Self::Resource(_, AlphaType::Unpremultiplied) => QuadShader::Unpremultiplied,
+            Self::White | Self::Resource(..) | Self::RenderPass(_) => QuadShader::Color,
             Self::Video(_, config) => QuadShader::Video(config),
         }
     }
@@ -2979,7 +3019,7 @@ impl WgpuRenderer {
         let texture = match (override_texture, cmd.source) {
             (Some(texture), _) => Some(texture),
             (None, Source::White) => Some(&self.context.white),
-            (None, Source::Resource(id)) => self.resources.get(&id),
+            (None, Source::Resource(id, _)) => self.resources.get(&id),
             (None, Source::RenderPass(id)) => self
                 .filtered
                 .get(&id)
@@ -3076,9 +3116,13 @@ impl WgpuRenderer {
                     nearest_neighbor,
                 } => {
                     let res = self.resources.get(&resource_id)?;
+                    let texels = match res.origin {
+                        SurfaceOrigin::TopLeft => tex_coord_rect,
+                        SurfaceOrigin::BottomLeft => upside_down(tex_coord_rect, res.size),
+                    };
                     (
-                        Source::Resource(resource_id),
-                        tex_coord_rect,
+                        Source::Resource(resource_id, res.alpha_type),
+                        texels,
                         res.size,
                         nearest_neighbor,
                         [sqs.opacity; 4],
@@ -3507,6 +3551,24 @@ mod tests {
                 .all(|(a, e)| (a - e).abs() < 1e-4),
             "{actual:?} is not {expected:?}"
         );
+    }
+
+    /// A picture whose lowest row is first is drawn from there up, as sharp as any that is
+    /// neither scaled nor turned.
+    #[test]
+    fn a_picture_that_is_upside_down_is_drawn_from_its_end() {
+        let size = Size::new(4, 10);
+        let whole = upside_down(RectF::new(0.0, 0.0, 4.0, 10.0), size);
+        assert_eq!(whole, RectF::new(0.0, 10.0, 4.0, -10.0));
+        let part = upside_down(RectF::new(1.0, 2.0, 3.0, 5.0), size);
+        assert_eq!(part, RectF::new(1.0, 8.0, 3.0, -5.0));
+        let moved = Transform::translate(3.0, 4.0);
+        let has_no_effect = |width, height| {
+            let rect = RectF::new(0.0, 0.0, width, height);
+            filter_has_no_effect(rect, part, &moved)
+        };
+        assert!(has_no_effect(3.0, 5.0));
+        assert!(!has_no_effect(3.0, 6.0) && !has_no_effect(4.0, 5.0));
     }
 
     /// A quad moved to whole pixels is drawn as it is, its layer's

@@ -1416,6 +1416,20 @@ pub enum CompositorFrameSinkMsg {
         picture: DecodedPictureId,
         color_space: YuvColorSpace,
     },
+    /// A picture that a WebGL context of the client process's draws, as the shared image
+    /// `mailbox`: the process has asked the context to show it before
+    /// ([`WebGlMsg::Show`](crate::webgl::WebGlMsg::Show)). It may be yet to be drawn: a
+    /// frame that draws the image is shown once it is, however long that takes, and the
+    /// client gets no `BeginFrame` till then. (Chromium's context makes its shared images
+    /// itself, and a frame's resource says by a sync token when it is drawn.)
+    ///
+    /// Its first image is a picture's only one. Of one that isn't there (its context may
+    /// have gone with another GPU process) none is made, which isn't a bad message.
+    /// @boundary size=fixed; retain=viz-surface; auth=sink-grants
+    CreateWebGlImage {
+        mailbox: Mailbox,
+        picture: crate::webgl::WebGlPictureId,
+    },
     /// The client is done with the shared image `mailbox`
     /// (`DestroySharedImage`). Viz lets its texture go once no frame it
     /// holds draws it. A stream that shows it shows nothing from then on,
@@ -1494,6 +1508,7 @@ impl CompositorFrameSinkMsg {
             | Self::DidNotProduceFrame
             // Which pictures there are, Viz knows.
             | Self::CreateDecodedImage { .. }
+            | Self::CreateWebGlImage { .. }
             | Self::DestroySharedImage { .. }
             // Whose images they are, and how many streams there are, Viz
             // knows.

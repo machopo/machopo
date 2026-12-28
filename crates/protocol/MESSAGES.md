@@ -11,13 +11,13 @@
 | `RendererMsg` | Browser -> Renderer | 92 | 60 | 20 |
 | `CompositorMsg` | Browser/Viz -> Compositor | 5 | 2 | 1 |
 | `RendererHostMsg` | Renderer -> Browser | 105 | 71 | 18 |
-| `CompositorFrameSinkMsg` | Compositor -> Viz | 8 | 4 | 0 |
+| `CompositorFrameSinkMsg` | Compositor -> Viz | 9 | 5 | 0 |
 | `VizHostMsg` | Viz -> Browser | 11 | 4 | 0 |
 | `ToGpu` | Browser -> GPU process | 8 | 2 | 0 |
 | `FromBrowser` | Browser -> Renderer (Viz's way) | 3 | 1 | 0 |
 | `VideoDecoderMsg` | Renderer -> GPU process (video) | 7 | 3 | 0 |
 | `VideoDecoderClientMsg` | GPU process -> Renderer (video) | 4 | 0 | 0 |
-| `WebGlMsg` | Renderer -> GPU process (WebGL) | 4 | 3 | 0 |
+| `WebGlMsg` | Renderer -> GPU process (WebGL) | 5 | 4 | 0 |
 | `WebGlClientMsg` | GPU process -> Renderer (WebGL) | 3 | 1 | 0 |
 | `IdbHostRequest` | Renderer -> Browser (IndexedDB) | 11 | 8 | 0 |
 | `IdbClientEvent` | Browser -> Renderer (IndexedDB) | 12 | 11 | 0 |
@@ -265,6 +265,7 @@
 | `DidNotProduceFrame` | `fixed` | — | — | — |
 | `CreateSharedImage` | `region(16MiB)` | — | viz-surface | sink-grants |
 | `CreateDecodedImage` | `fixed` | — | viz-surface | sink-grants |
+| `CreateWebGlImage` | `fixed` | — | viz-surface | sink-grants |
 | `DestroySharedImage` | `fixed` | — | — | — |
 | `SetVideoFrames` | `bounded(1KiB)` | — | viz-surface | sink-grants |
 | `RemoveVideo` | `fixed` | — | — | — |
@@ -345,6 +346,7 @@
 | --- | --- | --- | --- | --- |
 | `Create` | `fixed` | WebGlClientMsg::Answer | webgl-context | none |
 | `Commands` | `bounded(8MiB)` | WebGlClientMsg::Taken | webgl-context | none |
+| `Show` | `fixed` | WebGlClientMsg::Taken | webgl-context | none |
 | `Ask` | `fixed` | WebGlClientMsg::Answer | none | none |
 | `Close` | `fixed` | — | — | — |
 

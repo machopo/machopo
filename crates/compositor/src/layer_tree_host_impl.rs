@@ -11,8 +11,8 @@ use protocol::viz::{
     BlendMode, CompositorFrame, CompositorFrameMetadata, CompositorRenderPass, DrawQuad,
     FilterOperation, HitTestFlags, HitTestRegion, HitTestRegionList, LocalSurfaceId,
     MAX_ACTIVATION_DEADLINE_IN_FRAMES, MAX_ACTIVATION_DEPENDENCIES, MAX_HIT_TEST_REGIONS,
-    MAX_VIDEO_STREAMS, Material, RenderPassId, ResourceFormat, ResourceId, SharedQuadState,
-    SurfaceId, TransferableResource, VideoStreamId,
+    MAX_VIDEO_STREAMS, Material, RenderPassId, ResourceFormat, ResourceId, SharedImage,
+    SharedQuadState, SurfaceId, TransferableResource, VideoStreamId,
 };
 use raster::PlaybackParams;
 
@@ -32,7 +32,8 @@ use crate::synced_scroll_offset::SyncedScrollOffset;
 use crate::{
     ClipNodeId, EffectNode, EffectNodeId, ElementId, Layer, LayerProperties, LayerTreeFrameSink,
     LayerTreeSettings, PictureLayer, PropertyTrees, RenderSurfaceReason, ScrollNode, ScrollNodeId,
-    ScrollOffsets, ScrollTreeNode, SurfaceLayer, SwapPromise, TransformNodeId, VideoLayer,
+    ScrollOffsets, ScrollTreeNode, SurfaceLayer, SwapPromise, Texture, TextureLayer,
+    TransformNodeId, VideoLayer,
 };
 
 /// Outcome of [`LayerTreeHostImpl::scroll_from`] or smooth scroll: whether any
@@ -533,7 +534,15 @@ impl PictureLayerImpl {
 enum LayerImpl {
     Picture(PictureLayerImpl),
     Surface(SurfaceLayer),
+    Texture(TextureLayerImpl),
     Video(VideoLayer),
+}
+
+/// `cc::TextureLayerImpl`.
+struct TextureLayerImpl {
+    layer: TextureLayer,
+    /// What the frames name the layer's image by, if it has one.
+    resource: Option<TransferableResource>,
 }
 
 impl LayerImpl {
@@ -541,6 +550,7 @@ impl LayerImpl {
         match self {
             Self::Picture(layer) => layer.layer.id,
             Self::Surface(layer) => layer.id,
+            Self::Texture(layer) => layer.layer.id,
             Self::Video(layer) => layer.id,
         }
     }
@@ -549,6 +559,7 @@ impl LayerImpl {
         match self {
             Self::Picture(layer) => layer.layer.bounds,
             Self::Surface(layer) => layer.bounds,
+            Self::Texture(layer) => layer.layer.bounds,
             Self::Video(layer) => layer.bounds,
         }
     }
@@ -557,16 +568,17 @@ impl LayerImpl {
         match self {
             Self::Picture(layer) => layer.layer.properties,
             Self::Surface(layer) => layer.properties,
+            Self::Texture(layer) => layer.layer.properties,
             Self::Video(layer) => layer.properties,
         }
     }
 
     /// Its content's physical pixels per CSS px along each axis: its
-    /// tiles', or a surface's or a video's, at the device's.
+    /// tiles', or a surface's, a texture's or a video's, at the device's.
     fn contents_scale(&self, device_scale_factor: f32) -> Vector2dF {
         match self {
             Self::Picture(layer) => layer.tiling.contents_scale,
-            Self::Surface(_) | Self::Video(_) => {
+            Self::Surface(_) | Self::Texture(_) | Self::Video(_) => {
                 Vector2dF::new(device_scale_factor, device_scale_factor)
             }
         }
@@ -875,6 +887,23 @@ impl LayerTreeHostImpl {
                         LayerImpl::Picture(PictureLayerImpl { layer, tiling })
                     }
                     Layer::Surface(layer) => LayerImpl::Surface(layer),
+                    Layer::Texture(layer) => {
+                        let last = match last {
+                            Some(LayerImpl::Texture(last)) => last
+                                .resource
+                                .clone()
+                                .filter(|_| last.layer.texture == layer.texture),
+                            _ => None,
+                        };
+                        let resource = |texture: &Texture| TransferableResource {
+                            id: ResourceId(self.resource_ids.get_next()),
+                            size: texture.size,
+                            format: ResourceFormat::Rgba8Premul,
+                            shared_image: SharedImage::from_mailbox(texture.image.mailbox()),
+                        };
+                        let resource = last.or_else(|| layer.texture.as_ref().map(resource));
+                        LayerImpl::Texture(TextureLayerImpl { layer, resource })
+                    }
                     Layer::Video(layer) => LayerImpl::Video(layer),
                 }
             })
@@ -1043,6 +1072,13 @@ impl LayerTreeHostImpl {
                     }
                     &all
                 }
+                // Another picture.
+                (LayerImpl::Texture(was), LayerImpl::Texture(is)) => {
+                    if was.layer == is.layer {
+                        continue;
+                    }
+                    &all
+                }
                 // Another video, or its picture elsewhere in it.
                 (LayerImpl::Video(was), LayerImpl::Video(is)) => {
                     if was == is {
@@ -1127,7 +1163,8 @@ impl LayerTreeHostImpl {
     /// tiles' shared images were on was lost. Every tile with a resource is
     /// rastered again at the next `prepare_tiles`, the ones of one color
     /// (no resource) stay, and all of the next frame is damaged. The
-    /// videos' players make their pictures again.
+    /// videos' players make their pictures again. A texture layer's Viz
+    /// draws no more: it shows nothing till it is given another.
     pub(crate) fn did_lose_layer_tree_frame_sink(&mut self) {
         self.release_tile_resources();
         self.settings.shared_images.videos_lost_context();
@@ -1149,7 +1186,7 @@ impl LayerTreeHostImpl {
                                 && !matches!(tile.draw_info, Some(TileDrawInfo::Resource(..)))
                         });
                     }
-                    LayerImpl::Surface(_) | LayerImpl::Video(_) => {}
+                    LayerImpl::Surface(_) | LayerImpl::Texture(_) | LayerImpl::Video(_) => {}
                 }
             }
         }
@@ -1251,7 +1288,7 @@ impl LayerTreeHostImpl {
                 .iter()
                 .filter_map(|layer| match layer {
                     LayerImpl::Picture(layer) => Some(layer),
-                    LayerImpl::Surface(_) | LayerImpl::Video(_) => None,
+                    LayerImpl::Surface(_) | LayerImpl::Texture(_) | LayerImpl::Video(_) => None,
                 })
                 .flat_map(|layer| layer.tiling.tiles.values())
                 .filter(|t| t.draw_info.is_some())
@@ -1266,7 +1303,7 @@ impl LayerTreeHostImpl {
         layers
             .filter_map(|layer| match layer {
                 LayerImpl::Picture(layer) => Some(layer.tiling.tiles.values()),
-                LayerImpl::Surface(_) | LayerImpl::Video(_) => None,
+                LayerImpl::Surface(_) | LayerImpl::Texture(_) | LayerImpl::Video(_) => None,
             })
             .flatten()
             .filter_map(|tile| match &tile.draw_info {
@@ -1285,7 +1322,7 @@ impl LayerTreeHostImpl {
                 .iter()
                 .filter_map(|layer| match layer {
                     LayerImpl::Picture(layer) => Some(layer),
-                    LayerImpl::Surface(_) | LayerImpl::Video(_) => None,
+                    LayerImpl::Surface(_) | LayerImpl::Texture(_) | LayerImpl::Video(_) => None,
                 })
                 .flat_map(|layer| layer.tiling.tiles.values())
                 .filter(|t| t.incomplete_images)
@@ -3049,7 +3086,7 @@ impl LayerTreeHostImpl {
         for (index, (layer, interest)) in tree.layers.iter_mut().zip(interests).enumerate() {
             let layer = match layer {
                 LayerImpl::Picture(layer) => layer,
-                LayerImpl::Surface(_) | LayerImpl::Video(_) => continue,
+                LayerImpl::Surface(_) | LayerImpl::Texture(_) | LayerImpl::Video(_) => continue,
             };
             // Always retain already-rastered tiles across the full interest
             // rect so a visible-only pass (e.g. during window shrink) does not
@@ -3414,7 +3451,7 @@ impl LayerTreeHostImpl {
                     id,
                     size,
                     format: ResourceFormat::Rgba8Premul,
-                    shared_image: protocol::viz::SharedImage::from_mailbox(image.mailbox()),
+                    shared_image: SharedImage::from_mailbox(image.mailbox()),
                 },
                 image,
             ));
@@ -5147,6 +5184,32 @@ impl Drawing<'_> {
                 });
                 return Some((map_rect(&to_target, rect), clip_rect));
             }
+            // `TextureLayerImpl::AppendQuads`: one quad, of the part of the
+            // picture that is in the layer's clips.
+            LayerImpl::Texture(layer) => {
+                let resource = layer.resource.as_ref()?;
+                let bounds = scale_rect(RectF::from_size(layer.layer.bounds), contents_scale);
+                let rect = cut_to(bounds);
+                if rect.intersect(&visible).is_empty() {
+                    return None;
+                }
+                let texels = Vector2dF::new(
+                    resource.size.width as f32 / bounds.width,
+                    resource.size.height as f32 / bounds.height,
+                );
+                resources.push(resource.clone());
+                out.states.push(state(bounds));
+                quads.push(DrawQuad {
+                    rect,
+                    shared_quad_state: index,
+                    material: Material::Texture {
+                        resource_id: resource.id,
+                        tex_coord_rect: scale_rect(rect, texels),
+                        nearest_neighbor: false,
+                    },
+                });
+                return Some((map_rect(&to_target, rect), clip_rect));
+            }
             // `VideoLayerImpl::AppendQuads`: one quad, of the part of the
             // picture that is in the layer's clips. It is in the picture's own
             // space, which is turned into the layer's.
@@ -6858,7 +6921,7 @@ mod tests {
                         .values()
                         .filter(|t| t.draw_info.is_none())
                         .count(),
-                    LayerImpl::Surface(_) | LayerImpl::Video(_) => 0,
+                    LayerImpl::Surface(_) | LayerImpl::Texture(_) | LayerImpl::Video(_) => 0,
                 })
                 .sum::<usize>();
             assert_eq!(tiles, 0, "every tile has what it is drawn with");
@@ -8542,6 +8605,204 @@ mod tests {
         let mut other = video_layer(5);
         other.id = video_layer(4).id;
         assert_eq!(damage(vec![other]), there);
+    }
+
+    /// A texture layer over the page, as [`video_layer`].
+    fn texture_layer() -> crate::TextureLayer {
+        let crate::VideoLayer {
+            id,
+            bounds,
+            properties,
+            ..
+        } = video_layer(4);
+        crate::TextureLayer {
+            id,
+            bounds,
+            texture: None,
+            properties,
+        }
+    }
+
+    /// A picture of 30 by 80 that WebGL draws.
+    fn webgl_picture(images: &Arc<crate::SharedImages>, number: u64) -> crate::Texture {
+        let context = protocol::webgl::WebGlContextId(3);
+        crate::Texture {
+            image: images.create_webgl(protocol::webgl::WebGlPictureId { context, number }),
+            size: Size::new(30, 80),
+        }
+    }
+
+    /// Draws `layer` over `page`, at a scale of 2, with `texture` in it.
+    fn draw_with_texture(
+        host: &mut LayerTreeHost<SingleThreadProxy>,
+        page: &PictureLayer,
+        layer: crate::TextureLayer,
+        texture: Option<&crate::Texture>,
+        trees: PropertyTrees,
+    ) {
+        let id = layer.id;
+        let layers = [crate::Layer::from(page.clone()), layer.into()];
+        host.set_layers(layers, trees);
+        if let Some(texture) = texture {
+            host.set_texture(id, texture);
+        }
+        host.set_viewport_rect_and_scale(Size::new(200, 200), 2.0, LocalSurfaceId::default());
+        host.composite();
+    }
+
+    /// `frame`'s quads of `image`, its resource in the frame, where each is drawn, and
+    /// what part of the picture is there, in its pixels.
+    fn textures_in(
+        frame: &CompositorFrame,
+        image: &crate::ClientSharedImage,
+    ) -> Vec<(protocol::viz::TransferableResource, RectF, RectF)> {
+        let pass = frame.root_pass().unwrap();
+        let mut resources = frame.resource_list.iter();
+        let is_its = |resource: &&protocol::viz::TransferableResource| {
+            resource.shared_image == protocol::viz::SharedImage::from_mailbox(image.mailbox())
+        };
+        let Some(resource) = resources.find(is_its) else {
+            return Vec::new();
+        };
+        pass.quad_list
+            .iter()
+            .filter_map(|quad| match quad.material {
+                Material::Texture {
+                    resource_id,
+                    tex_coord_rect,
+                    ..
+                } if resource_id == resource.id => {
+                    Some((resource.clone(), drawn_at(pass, quad), tex_coord_rect))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// A texture layer is one quad over what is under it, which all of its picture fills,
+    /// whatever its size. Without one it is nothing.
+    #[test]
+    fn a_texture_layer_is_one_quad_that_its_picture_fills() {
+        let page = page_of_dots();
+        let images = LayerTreeSettings::default().shared_images;
+        let picture = webgl_picture(&images, 1);
+        let (mut shown, frames) = host_with(images.clone());
+        draw_with_texture(
+            &mut shown,
+            &page,
+            texture_layer(),
+            Some(&picture),
+            Default::default(),
+        );
+        let frames = frames.lock().unwrap();
+        let [(resource, at, part)] = &textures_in(&frames[0], &picture.image)[..] else {
+            panic!("{:?}", frames[0]);
+        };
+        assert_eq!(resource.size, picture.size);
+        assert_eq!(*at, RectF::new(20.0, 40.0, 120.0, 80.0));
+        assert_eq!(*part, RectF::new(0.0, 0.0, 30.0, 80.0));
+        let quads = &frames[0].root_pass().unwrap().quad_list;
+        let first = &quads[0].material;
+        assert!(
+            matches!(first, Material::Texture { resource_id, .. } if *resource_id == resource.id)
+        );
+        assert!(quads.len() > 1, "over the page's");
+
+        let mut flat = texture_layer();
+        flat.bounds.width = 0.0;
+        let mut below = texture_layer();
+        below.properties.origin.y = 100.0;
+        for (layer, has_picture) in [(flat, true), (below, true), (texture_layer(), false)] {
+            let what = format!("{layer:?}");
+            let (mut host, frames) = host_with(images.clone());
+            let texture = has_picture.then_some(&picture);
+            draw_with_texture(&mut host, &page, layer, texture, Default::default());
+            let frames = frames.lock().unwrap();
+            assert!(textures_in(&frames[0], &picture.image).is_empty(), "{what}");
+            assert!(!frames[0].root_pass().unwrap().quad_list.is_empty());
+        }
+    }
+
+    /// Where a clip keeps the layer's axes but not the screen's.
+    #[test]
+    fn a_texture_layer_cut_by_a_clip_in_its_space_shows_that_part() {
+        let page = page_of_dots();
+        let mut trees = PropertyTrees::default();
+        trees.transform.push(TransformNode {
+            parent: Some(TransformNodeId(0)),
+            matrix: gfx::Transform::rotate(30.0),
+            ..Default::default()
+        });
+        trees.clip.push(ClipNode {
+            parent: Some(ClipNodeId(0)),
+            transform: TransformNodeId(1),
+            rect: Some(RectF::new(25.0, 20.0, 30.0, 10.0)),
+            radii: Default::default(),
+            paths: None,
+        });
+        let mut layer = texture_layer();
+        layer.properties.transform = TransformNodeId(1);
+        layer.properties.clip = ClipNodeId(1);
+        let images = LayerTreeSettings::default().shared_images;
+        let picture = webgl_picture(&images, 1);
+        let (mut host, frames) = host_with(images);
+        draw_with_texture(&mut host, &page, layer, Some(&picture), trees);
+        let frames = frames.lock().unwrap();
+        let [(_, _, part)] = &textures_in(&frames[0], &picture.image)[..] else {
+            panic!("{:?}", frames[0]);
+        };
+        // A quarter to three of its width, and the first of its height.
+        assert_eq!(*part, RectF::new(7.5, 0.0, 15.0, 20.0));
+    }
+
+    /// Another picture is damage where the layer is, though nothing else of it changed; the
+    /// same is none, and no commit, and frames go on naming it as they did.
+    #[test]
+    fn a_texture_layers_other_picture_is_damage_where_it_is() {
+        let page = page_of_dots();
+        let images = LayerTreeSettings::default().shared_images;
+        let (mut host, frames) = host_with(images.clone());
+        let [first, second] = [1, 2].map(|number| webgl_picture(&images, number));
+        let last = |picture: &crate::Texture| {
+            let frames = frames.lock().unwrap();
+            let frame = frames.last().unwrap();
+            let [(resource, ..)] = &textures_in(frame, &picture.image)[..] else {
+                panic!("{frame:?}");
+            };
+            (resource.id, frame.root_pass().unwrap().damage_rect)
+        };
+        draw_with_texture(
+            &mut host,
+            &page,
+            texture_layer(),
+            Some(&first),
+            Default::default(),
+        );
+        let (id, _) = last(&first);
+        // The layers are made again, as something else was painted.
+        draw_with_texture(
+            &mut host,
+            &page,
+            texture_layer(),
+            Some(&first),
+            Default::default(),
+        );
+        let (same, damage) = last(&first);
+        assert_eq!(same, id);
+        assert!(damage.is_empty());
+
+        let layer = texture_layer().id;
+        assert!(!host.needs_commit());
+        host.set_texture(layer, &first);
+        host.set_texture(crate::LayerId(1), &second);
+        host.set_texture(crate::LayerId(99), &second);
+        assert!(!host.needs_commit());
+        host.set_texture(layer, &second);
+        assert!(host.needs_commit());
+        host.composite();
+        let (other, damage) = last(&second);
+        assert_ne!(other, id);
+        assert_eq!(damage, RectF::new(20.0, 40.0, 120.0, 80.0));
     }
 
     /// A video's player hears when the page has it on the screen, and when

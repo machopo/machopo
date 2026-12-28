@@ -23,7 +23,7 @@ pub(crate) fn draws_and_shows(
 ) {
     let (show, shown) = mpsc::channel();
     assert!(webgl.post(move |display| {
-        let pictures = viz::WebGlPictures::new(display, images);
+        let pictures = viz::WebGlPictures::new(display, images, true);
         let mut context = display.create_context(gl_angle::WebGl::Two).unwrap();
         let mut gl = display.make_current(&mut context).unwrap();
         for red in [10, 20, 30] {
@@ -75,7 +75,8 @@ pub(crate) fn draws_and_shows(
         let pixels = copy.map_err(|_| "no copy").unwrap().pixels;
         let pixels = pixels.as_chunks::<4>().0;
         let row = |y| (0..SIZE.width).map(move |x| [red, x as u8, y as u8, 255]);
-        let all: Vec<_> = (0..SIZE.height).flat_map(row).collect();
+        // OpenGL's first is the lowest.
+        let all: Vec<_> = (0..SIZE.height).rev().flat_map(row).collect();
         assert!(pixels == all, "{:?}", &pixels[..2]);
     }
     assert_eq!(drawn, 3);

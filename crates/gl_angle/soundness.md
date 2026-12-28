@@ -76,6 +76,7 @@ ANGLE 和驅動自己的記憶體錯誤（編譯惡意的 shader 時越界）不
 | `context.rs` | `Context::new`、`make_current` | I3；清單以 `EGL_NONE` 結尾；null 的 context 不包成 `Context` |
 | `context.rs` | `drop` | I2：沒有 `Current` 借著它；放開之後才毀掉，之後不再用（A7） |
 | `current.rs` | `of_numbers!` | I2、I4，A1 |
+| `current.rs` | `color_mask`、`copy_texture` | I2，A1；全部是數字。`glCopySubTextureCHROMIUM` 每種後端都有，不用打開，所以函式不是 null |
 | `current.rs` | `one_at_a_time!` | I2；數目是 1，讀寫的是自己的一個 `u32` |
 | `current.rs` | `buffer_data`、`buffer_sub_data`、`shader_source`、`tex_image_2d` | I2、I5，A2、A3；綁了緩衝區時照 A5，slice 的位址是距離，最多讀到緩衝區自己的內容 |
 | `current.rs` | `buffer_data_of_zeros` | I2，A1；位址是 null，沒有東西要讀，緩衝區由 ANGLE 清成 0（I6） |

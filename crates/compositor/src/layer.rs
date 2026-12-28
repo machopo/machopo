@@ -3,10 +3,10 @@ use std::sync::Arc;
 use base::AtomicSequenceNumber;
 use compositor_paint::DisplayItemList;
 
-use gfx::{Color, PointF, RectF, SizeF, VideoRotation};
+use gfx::{Color, PointF, RectF, Size, SizeF, VideoRotation};
 use protocol::viz::{SurfaceRange, VideoStreamId};
 
-use crate::{ClipNodeId, EffectNodeId, TransformNodeId};
+use crate::{ClientSharedImage, ClipNodeId, EffectNodeId, TransformNodeId};
 
 /// `cc::Layer` id.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -53,6 +53,7 @@ pub struct PictureLayer {
 pub enum Layer {
     Picture(PictureLayer),
     Surface(SurfaceLayer),
+    Texture(TextureLayer),
     Video(VideoLayer),
 }
 
@@ -61,6 +62,7 @@ impl Layer {
         match self {
             Self::Picture(layer) => layer.id,
             Self::Surface(layer) => layer.id,
+            Self::Texture(layer) => layer.id,
             Self::Video(layer) => layer.id,
         }
     }
@@ -69,6 +71,7 @@ impl Layer {
         match self {
             Self::Picture(layer) => layer.bounds,
             Self::Surface(layer) => layer.bounds,
+            Self::Texture(layer) => layer.bounds,
             Self::Video(layer) => layer.bounds,
         }
     }
@@ -77,6 +80,7 @@ impl Layer {
         match self {
             Self::Picture(layer) => layer.properties,
             Self::Surface(layer) => layer.properties,
+            Self::Texture(layer) => layer.properties,
             Self::Video(layer) => layer.properties,
         }
     }
@@ -85,7 +89,7 @@ impl Layer {
     pub fn as_picture(&self) -> Option<&PictureLayer> {
         match self {
             Self::Picture(layer) => Some(layer),
-            Self::Surface(_) | Self::Video(_) => None,
+            Self::Surface(_) | Self::Texture(_) | Self::Video(_) => None,
         }
     }
 }
@@ -99,6 +103,12 @@ impl From<PictureLayer> for Layer {
 impl From<SurfaceLayer> for Layer {
     fn from(layer: SurfaceLayer) -> Self {
         Self::Surface(layer)
+    }
+}
+
+impl From<TextureLayer> for Layer {
+    fn from(layer: TextureLayer) -> Self {
+        Self::Texture(layer)
     }
 }
 
@@ -159,6 +169,28 @@ pub struct SurfaceLayer {
     /// an exact hit test (rounded / `clip-path` / non-axis-aligned clip, or a
     /// hittable overlay painted after the surface).
     pub hit_test_ask: bool,
+}
+
+/// A picture that another than the compositor draws (cc's `TextureLayer`): a
+/// canvas' that WebGL draws on. Nothing is drawn while it has none.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TextureLayer {
+    pub id: LayerId,
+    /// Layer size in CSS px, which its picture fills, whatever its size.
+    pub bounds: SizeF,
+    /// What it shows, which is given it apart from the rest
+    /// ([`LayerTreeHost::set_texture`](crate::LayerTreeHost::set_texture)): there is
+    /// another without anything painted.
+    pub texture: Option<Texture>,
+    /// Where the layer is: its nodes in the host's property trees.
+    pub properties: LayerProperties,
+}
+
+/// What a [`TextureLayer`] shows: the image goes with the last that has it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Texture {
+    pub image: ClientSharedImage,
+    pub size: Size,
 }
 
 /// A video's place on the page (cc's `VideoLayer`, before Chromium's videos

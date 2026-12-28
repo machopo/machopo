@@ -16,5 +16,6 @@ workspace = true
 
 [dependencies]
 base.workspace = true
+gfx.workspace = true
 # The commands and what is answered, which the GPU process has too.
 protocol.workspace = true

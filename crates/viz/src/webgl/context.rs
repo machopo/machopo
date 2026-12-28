@@ -10,13 +10,14 @@ use std::sync::Arc;
 use gfx::Size;
 use gl_angle::{Current, Display, gl};
 use protocol::bounded::{BoundedString, BoundedVec};
-use protocol::viz::MAX_TEXTURE_SIZE;
 use protocol::webgl::{
-    Answer, Attribute, BadCommand, BufferId, Command, Compiled, Limits, Linked, Log, ProgramId,
-    Question, ShaderId, WebGlVersion, commands,
+    Answer, Attribute, BadCommand, BufferId, Command, Compiled, DrawingBufferAttributes, Limits,
+    Linked, Log, ProgramId, Question, ShaderId, WebGlVersion, commands,
 };
 
-use super::{Picture, Pictures};
+use super::Pictures;
+use super::drawing_buffer::DrawingBuffer;
+use crate::display::SharedImageHandle;
 use crate::wgpu_renderer::GpuSharedImages;
 
 /// Why a context can't go on, or not even start.
@@ -28,16 +29,14 @@ pub(super) enum Over {
     Lost(String),
 }
 
-fn lost(why: impl ToString) -> Over {
+pub(super) fn lost(why: impl ToString) -> Over {
     Over::Lost(why.to_string())
 }
 
 pub(super) struct Context {
     context: gl_angle::Context,
     made: Made,
-    /// What the page draws to when it binds no framebuffer of its own.
-    _drawing: Picture,
-    _pictures: Pictures,
+    drawing_buffer: DrawingBuffer,
 }
 
 /// What the context made for the page, by the renderer's numbers.
@@ -56,20 +55,17 @@ impl Context {
         images: Arc<GpuSharedImages>,
         version: WebGlVersion,
         size: Size,
+        buffer: DrawingBufferAttributes,
     ) -> Result<(Self, Limits), Over> {
-        if size.width.max(size.height) > MAX_TEXTURE_SIZE {
-            return Err(lost(format!("no canvas is of {size:?}")));
-        }
         let version = match version {
             WebGlVersion::One => gl_angle::WebGl::One,
             WebGlVersion::Two => gl_angle::WebGl::Two,
         };
         let mut context = display.create_context(version).map_err(lost)?;
-        let pictures = Pictures::new(display, images);
+        let pictures = Pictures::new(display, images, buffer.premultiplied_alpha);
         let mut gl = display.make_current(&mut context).map_err(lost)?;
-        let picture = pictures.next(&mut gl, size).map_err(lost)?;
-        draw_to(&mut gl, &picture)?;
         let limits = limits(&mut gl);
+        let drawing_buffer = DrawingBuffer::new(&mut gl, pictures, buffer, limits, size)?;
         // What went wrong till here isn't the page's to hear.
         match gl.get_error() {
             gl::GL_NO_ERROR => {}
@@ -78,8 +74,7 @@ impl Context {
         let context = Self {
             context,
             made: Made::default(),
-            _drawing: picture,
-            _pictures: pictures,
+            drawing_buffer,
         };
         Ok((context, limits))
     }
@@ -89,13 +84,23 @@ impl Context {
         let mut gl = display.make_current(&mut self.context).map_err(lost)?;
         for command in commands(batch) {
             let command = command.map_err(|BadCommand| Over::Refused)?;
-            self.made.run(&mut gl, command)?;
+            self.made.run(&mut gl, &mut self.drawing_buffer, command)?;
         }
         // An error is the page's to ask for; this is ANGLE's word that it can't go on.
         match gl.get_graphics_reset_status() {
             gl::GL_NO_ERROR => Ok(()),
             reset => Err(lost(format!("the GPU was reset: {reset:#x}"))),
         }
+    }
+
+    /// What the page drew till now, for Viz to show: none if Viz has lost what it was
+    /// drawn on.
+    pub(super) fn show(
+        &mut self,
+        display: &mut Display,
+    ) -> Result<Option<SharedImageHandle>, Over> {
+        let mut gl = display.make_current(&mut self.context).map_err(lost)?;
+        self.drawing_buffer.show(&mut gl)
     }
 
     pub(super) fn answer(
@@ -118,28 +123,6 @@ impl Context {
             }
         })
     }
-}
-
-/// Has a context that is new draw to `picture`: all of it, as OpenGL begins with what a
-/// context is made with.
-fn draw_to(gl: &mut Current<'_>, picture: &Picture) -> Result<(), Over> {
-    let framebuffer = gl.create_framebuffer();
-    gl.bind_framebuffer(gl::GL_FRAMEBUFFER, framebuffer);
-    gl.framebuffer_texture_2d(
-        gl::GL_FRAMEBUFFER,
-        gl::GL_COLOR_ATTACHMENT0,
-        gl::GL_TEXTURE_2D,
-        picture.texture(),
-        0,
-    );
-    let status = gl.check_framebuffer_status(gl::GL_FRAMEBUFFER);
-    if status != gl::GL_FRAMEBUFFER_COMPLETE {
-        return Err(lost(format!("nothing can be drawn: {status:#x}")));
-    }
-    let Size { width, height } = picture.size();
-    let side = |side| i32::try_from(side).unwrap_or(i32::MAX);
-    gl.viewport(0, 0, side(width), side(height));
-    Ok(())
 }
 
 fn limits(gl: &mut Current<'_>) -> Limits {
@@ -191,7 +174,12 @@ fn linked(gl: &mut Current<'_>, program: u32) -> Linked {
 }
 
 impl Made {
-    fn run(&mut self, gl: &mut Current<'_>, command: Command<'_>) -> Result<(), Over> {
+    fn run(
+        &mut self,
+        gl: &mut Current<'_>,
+        drawing_buffer: &mut DrawingBuffer,
+        command: Command<'_>,
+    ) -> Result<(), Over> {
         match command {
             Command::Clear { mask } => gl.clear(mask),
             Command::ClearColor {
@@ -199,7 +187,7 @@ impl Made {
                 green,
                 blue,
                 alpha,
-            } => gl.clear_color(red, green, blue, alpha),
+            } => drawing_buffer.set_clear_color(gl, [red, green, blue, alpha]),
             Command::DrawArrays { mode, first, count } => gl.draw_arrays(mode, first, count),
             Command::Flush => gl.flush(),
             Command::Viewport {
@@ -208,6 +196,9 @@ impl Made {
                 width,
                 height,
             } => gl.viewport(x, y, width, height),
+            Command::Resize { width, height } => {
+                drawing_buffer.resize(gl, Size::new(width, height))?;
+            }
 
             Command::BindBuffer { target, buffer } => {
                 gl.bind_buffer(target, self.buffers.name_or_none(buffer)?);
@@ -341,7 +332,8 @@ mod tests {
         let images = GpuSharedImages::new();
         let _renderer = WgpuRenderer::offscreen(SIZE, Arc::clone(&images)).unwrap();
         with_angle(move |display| {
-            let made = Context::new(display, images, version, SIZE);
+            let buffer = DrawingBufferAttributes::default();
+            let made = Context::new(display, images, version, SIZE, buffer);
             let (mut context, limits) = made.map_err(|over| format!("{over:?}")).unwrap();
             task(display, &mut context, limits)
         })
@@ -692,29 +684,12 @@ mod tests {
     }
 
     #[test]
-    fn a_canvas_that_there_cant_be() {
+    fn there_is_none_without_a_device_of_vizs() {
         let _gpu = drawing_tests::gpu();
-        let images = GpuSharedImages::new();
-        let _renderer = WgpuRenderer::offscreen(SIZE, Arc::clone(&images)).unwrap();
-        let too_long = MAX_TEXTURE_SIZE + 1;
-        for (size, is_one) in [
-            (Size::new(1, 1), true),
-            (Size::new(MAX_TEXTURE_SIZE, 1), true),
-            (Size::new(0, 1), false),
-            (Size::new(1, 0), false),
-            (Size::new(too_long, 1), false),
-            (Size::new(1, too_long), false),
-        ] {
-            let images = Arc::clone(&images);
-            let made = with_angle(move |display| {
-                Context::new(display, images, WebGlVersion::One, size).is_ok()
-            });
-            assert_eq!(made, is_one, "{size:?}");
-        }
-        // Viz has no device.
         let made = with_angle(|display| {
-            Context::new(display, GpuSharedImages::new(), WebGlVersion::One, SIZE).is_ok()
+            let (images, buffer) = (GpuSharedImages::new(), DrawingBufferAttributes::default());
+            Context::new(display, images, WebGlVersion::One, SIZE, buffer).map(|_| ())
         });
-        assert!(!made);
+        assert!(matches!(made, Err(Over::Lost(_))), "{made:?}");
     }
 }

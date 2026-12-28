@@ -25,8 +25,11 @@ pub mod object;
 use std::sync::Arc;
 
 use base::SequenceNumber;
+use gfx::Size;
 use protocol::BoundedBigBuffer;
-pub use protocol::webgl::{Command, Compiled, Limits, Linked, WebGlVersion};
+pub use protocol::webgl::{
+    Command, Compiled, DrawingBufferAttributes, Limits, Linked, WebGlPictureId, WebGlVersion,
+};
 use protocol::webgl::{Data, MAX_BATCH_BYTES, MAX_DATA_BYTES, ProgramId, ShaderId, push};
 
 use crate::object::LetGo;
@@ -40,6 +43,9 @@ const SEND_AT: usize = 64 << 10;
 pub trait Gpu: Send {
     /// Does commands, one after another, once those before are done.
     fn run(&self, batch: BoundedBigBuffer<MAX_BATCH_BYTES>);
+    /// What it drew till now, for the page to show: it is drawn some time later. The
+    /// context goes on with another picture.
+    fn show(&self) -> Option<WebGlPictureId>;
     /// One of the errors since it was asked last, or `GL_NO_ERROR`.
     fn error(&self) -> Option<u32>;
     fn compiled(&self, shader: ShaderId) -> Option<Compiled>;
@@ -61,6 +67,17 @@ pub struct Attributes {
     pub power_preference: PowerPreference,
     pub fail_if_major_performance_caveat: bool,
     pub desynchronized: bool,
+}
+
+impl Attributes {
+    /// What the GPU process is to know of them.
+    pub fn drawing_buffer(&self) -> DrawingBufferAttributes {
+        DrawingBufferAttributes {
+            alpha: self.alpha,
+            premultiplied_alpha: self.premultiplied_alpha,
+            is_preserved: self.preserve_drawing_buffer,
+        }
+    }
 }
 
 /// `WebGLPowerPreference`.
@@ -90,6 +107,8 @@ pub struct Context {
     version: WebGlVersion,
     limits: Limits,
     attributes: Attributes,
+    /// Of what it draws on, in pixels.
+    size: Size,
     /// What the page called since the last were sent.
     batch: Vec<u8>,
     /// Its errors that the GPU process doesn't know of, each once, in the order they came.
@@ -101,17 +120,20 @@ pub struct Context {
 }
 
 impl Context {
+    /// That of a canvas of the size `canvas`.
     pub fn new(
         gpu: Box<dyn Gpu>,
         version: WebGlVersion,
         limits: Limits,
         attributes: Attributes,
+        canvas: Size,
     ) -> Self {
         Self {
             gpu,
             version,
             limits,
             attributes,
+            size: limits.drawing_buffer(canvas),
             batch: Vec::new(),
             errors: Vec::new(),
             numbers: SequenceNumber::starting_at(1),
@@ -126,6 +148,27 @@ impl Context {
 
     pub fn limits(&self) -> Limits {
         self.limits
+    }
+
+    /// How large what it draws on is, in pixels: nothing once it is lost.
+    pub fn size(&self) -> Size {
+        if self.is_lost {
+            Size::default()
+        } else {
+            self.size
+        }
+    }
+
+    /// Its canvas has the size `canvas` now. Whether it draws on something of another size
+    /// for that, with nothing on it yet.
+    pub fn resize(&mut self, canvas: Size) -> bool {
+        let size = self.limits.drawing_buffer(canvas);
+        let is_new = std::mem::replace(&mut self.size, size) != size;
+        if is_new {
+            let Size { width, height } = size;
+            self.run(&Command::Resize { width, height });
+        }
+        is_new
     }
 
     /// None once it is lost.
@@ -208,8 +251,13 @@ impl Context {
         }
     }
 
-    /// What is only known in the GPU process, once it has done all before. None if the
-    /// context is lost.
+    /// What was drawn till now, for a frame of the page's to show: the frame waits for it,
+    /// and nobody else. None if the context is lost.
+    pub fn show(&mut self) -> Option<WebGlPictureId> {
+        self.ask(|gpu| gpu.show())
+    }
+
+    /// What `question` finds out, once all before is sent. None if the context is lost.
     fn ask<T>(&mut self, question: impl FnOnce(&dyn Gpu) -> Option<T>) -> Option<T> {
         self.send();
         if self.is_lost {

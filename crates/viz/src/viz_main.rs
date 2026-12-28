@@ -42,6 +42,7 @@ use protocol::webgl::ToWebGl;
 use serde::Serialize;
 
 use crate::gpu_watchdog::{GpuWatchdog, Watchdog, WatchedThread};
+use crate::promised_images::PromisedImages;
 use crate::thread::{FrameSinkManagerClient, VizThreadsWatched};
 use crate::video_decoders::{
     AllVideoDecoders, ClientVideoDecoders, PastRoom, PictureDecoderFactories,
@@ -921,19 +922,27 @@ pub fn run_gpu_process(
         Watchdog::On { .. } => WatchedThread::watched(),
         Watchdog::Off => WatchedThread::default(),
     };
+    // What WebGL draws for Viz's thread.
+    let promised = Arc::<PromisedImages>::default();
     // It is here till the process ends, and ANGLE with it.
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     let (webgl, webgl_watched) = {
         let to_browser = link.clone();
         let webgl_watched = watched();
-        let webgl = WebGl::new(Arc::clone(&images), webgl_watched.clone(), move |opens| {
+        let says_it_opens = move |opens| {
             send_on(
                 &to_browser,
                 to_browser::HOST,
                 &VizHostMsg::OpensWebGl(opens),
                 "whether WebGL's driver is being opened after the channel",
             );
-        });
+        };
+        let webgl = WebGl::new(
+            Arc::clone(&images),
+            Arc::clone(&promised),
+            webgl_watched.clone(),
+            says_it_opens,
+        );
         (webgl, webgl_watched)
     };
     let renderer_channels = serve_gpu_channel(
@@ -1050,6 +1059,7 @@ pub fn run_gpu_process(
                     host,
                     vsync,
                     watched,
+                    promised,
                     move || make_renderer(Box::new(move || WgpuRenderer::offscreen(size, images))),
                 ),
                 GpuOutput::Window {
@@ -1109,6 +1119,7 @@ pub fn run_gpu_process(
                         host,
                         vsync,
                         watched,
+                        promised,
                         move || make_renderer(Box::new(move || window_renderer(window))),
                     )
                 }
@@ -1845,9 +1856,13 @@ mod tests {
                 .send(frame_sink_channel::to_gpu::WEBGL, &msg)
                 .unwrap();
         };
-        let version = WebGlVersion::One;
+        let create_msg = || WebGlMsg::Create {
+            version: WebGlVersion::One,
+            size,
+            buffer: Default::default(),
+        };
         let create = |renderer: &Link<Local>, heard: &Receiver<Heard>| {
-            send(renderer, WebGlMsg::Create { version, size });
+            send(renderer, create_msg());
             let Heard::WebGl(FromWebGl { context, msg }) = next(heard) else {
                 panic!("the context says that it is there")
             };
@@ -1878,7 +1893,7 @@ mod tests {
         // Two of one number.
         let (renderer, heard) = gpu.renderer(PROCESS, true, None);
         create(&renderer, &heard);
-        send(&renderer, WebGlMsg::Create { version, size });
+        send(&renderer, create_msg());
         channel_gone();
         assert_eq!(next(&gpu.heard), Heard::Host(refused.clone()));
         none_is_left();

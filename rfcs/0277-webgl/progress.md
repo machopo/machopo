@@ -10,7 +10,7 @@
 | --- | --- | --- |
 | 1a 指令的表和格式，過直接通道到 WebGL 的 thread，問問題和回答 | 完成 | 2026-12-28 |
 | 1b `webgl` 這個 crate 和 JS 的介面：`getContext`、`clear`、shader、緩衝區、一個三角形、`getError` | 完成 | 2026-12-28 |
-| 1c canvas 自己一層，圖在 Viz 裡上下翻過來，頁面的 frame 等它 | | |
+| 1c canvas 自己一層，圖在 Viz 裡上下翻過來，頁面的 frame 等它 | 完成 | 2026-12-28 |
 | 1d 量：一批多大、在路上的上限、問一次要多久；照數字決定 | | |
 | 1e 情境、fuzz、文件，整段的檢查 | | |
 | 2 WebGL 1 | | |
@@ -28,6 +28,9 @@
 | 在路上的有上限，renderer 滿了就等，GPU process 收到超過的是壞訊息 | 同上；`cargo test -p renderer --lib webgl::` |
 | 網頁呼叫的變成對的指令；參數照 WebIDL 轉換；別種的物件是 `TypeError`；綁著的物件 GC 收不走，放掉的會刪掉 | `cargo test -p dom_js --test it webgl::`；`cargo test -p webgl` |
 | 真的 machopo 裡，網頁編 shader、連結、畫三角形，錯誤聽得到；沒有打開時 `getContext` 是 `null`；GPU process 換掉時舊的 context 不見了，之後拿得到新的 | `cargo test -p shell --test it webgl::a_` |
+| 畫的圖在頁面上：不上下顛倒、位置和大小對、`alpha` 和 `premultipliedAlpha` 對、`preserveDrawingBuffer` 留得住、換大小；和 DOM 的改變在同一個 frame；GPU process 換掉之後那裡是空的 | `cargo test -p shell --test it webgl::`；`cargo test -p viz --lib webgl`；`cargo test -p browser --test it webgl::` |
+| 圖還沒畫好時，那個網頁的 frame 等，不叫它畫下一個；別的網頁和瀏覽器的介面照常；畫不出來了就不等 | `cargo test -p viz --lib a_page_waits_for_what_webgl_draws_and_no_other_does`，和 `surface_aggregator`、`begin_frame_source`、`promised_images` 的測試 |
+| canvas 是自己一層，只有畫過才變，看不到時不送 | `cargo test -p compositor`；`cargo test -p paint --test it layerize::`；`cargo test -p renderer --lib webgl` |
 | 指令寫成位元組再讀回來一樣；不是指令的位元組之後都不讀 | `cargo test -p protocol webgl` |
 
 ## 做過的檢查
@@ -63,7 +66,7 @@
 
 | 什麼 | 什麼時候 |
 | --- | --- |
-| 畫的圖顯示出來；一個 task、一個 frame 結束時真的有送出去，由看畫面的測試守住（拿掉它，現在的測試因為會問 `getError` 而看不出來）；canvas 換大小 | 1c |
+| 畫的圖顯示出來；canvas 換大小 | 1c |
 | `bufferData` 的資料先從 JS 複製出來、再複製進那一批，多一次 | 1d 量了再說 |
 | `antialias`、`depth`、`stencil`；太大的 canvas 畫小一點；`webglcontextlost`、`webglcontextcreationerror`；`WebGLObject` 的 `label` | 第 2 段 |
 | WebGL 1 和 2 共用的成員寫一次就好（介面表的 mixin）：現在只有一個 interface 用 | 第 3 段 |
@@ -75,3 +78,39 @@
 | context 不見了還記指令；已經沒了的物件再說一次沒了 | 多的檢查，拿掉 |
 | 一批放不下時前面的先送；太長的 shader；問了才知道不見了；沒刪掉的物件沒人用時留著；同一個 program 刪兩次時 shader 只放一次；`flush()` 當場送 | 補了測試，都抓到了 |
 | context 不見時不丟掉還沒送的那一批；一個 task 裡同一個 context 記兩次 | 等價：只差記憶體，送的時候一樣沒有東西 |
+
+### 1c（2026-12-28，同一台）
+
+`protocol`、`gl_angle`、`viz_platform`、`viz`、`compositor`、`webgl`、`dom_js`、`paint`、`renderer` 的測試，`browser` 的單元測試和 `webgl::` 的整合測試，`shell` 的全部測試（整合測試 1,190 個）通過；WebGL 的也用 lavapipe 跑過。WPT 的五個 canvas 目錄 429 項沒有退步。clippy、`cargo fmt --check`、八個 `sanity.py`、`protocol_overview.py --check` 通過。真視窗的情境留到這一段做完時。
+
+**和原本想的不同的地方**：
+
+- **圖的號碼由 renderer 給，`Show` 是一則普通的訊息**，不用等回答：GPU process 的 IO thread 收到時就答應有這張圖，所以頁面的 frame 到 Viz 時一定找得到它（`docs/architecture.md`）。
+- **翻過來和乘上 alpha 都在 Viz 畫 quad 時做**，不多畫一次。
+- **畫面上看不到的 canvas 不交圖**，留到看得到的時候；它一直畫時還沒有變慢（第 5 段）。
+- **`alpha: false` 的圖還是帶 alpha**，一直是 1，網頁寫不到：沒有一種不帶 alpha 的格式是兩邊的 device 在三個平台上都收的。
+- **太大的 canvas 畫小一點**，和 Blink 同樣的算法，提前從第 2 段做了。
+
+**找到的問題**：
+
+- **在 lavapipe 上（CI 用的），GPU process 約每 6 次當掉一次。** 原因在 Mesa：它畫的時候一次讀寫 4 列，但用 modifier 建的圖，它說要的記憶體只到最後一列，高度不是 4 的倍數時就寫到外面。Mesa 26.3.2 和現在的 `main` 都是這樣（`lp_texture.c` 的 `llvmpipe_resource_from_handle`）。我們配記憶體時對這個驅動多留 3 列，視窗的 buffer 也是；單元測試看記憶體夠不夠大，沒有多留時失敗。修好後同一個測試重複 96 次都過。真的顯示卡不受影響。沒有向上游回報。
+
+**留到後面的**：
+
+| 什麼 | 什麼時候 |
+| --- | --- |
+| Viz 的 device 不見時，context 也要馬上不見（Chromium 是這樣）：現在不再畫的 canvas 一直是空的 | 第 2 段，和 `webglcontextlost` 一起 |
+| `drawImage`、`toDataURL` 這些讀 WebGL 的 canvas | 第 2 段，和 `readPixels` 一起 |
+| 清空新的一張圖時，要不受網頁的 `colorMask`、`scissor`、綁著的 framebuffer、`RASTERIZER_DISCARD` 影響；網頁的 `colorMask` 和 `alpha: false` 的要合起來 | 加這些函式的時候（第 2、3 段） |
+| 看不到的 canvas 一直畫時要變慢 | 第 5 段 |
+| canvas 搬到另一個分頁的文件時，再畫一次才看得到（2D 的 canvas 也是） | 不排 |
+
+**mutation test**：106 條，一次編進去，執行時用環境變數選，跑完約 85 秒。第一輪抓到 98 條，其他的：
+
+| 沒抓到的 | 怎麼處理 |
+| --- | --- |
+| 等著的 frame 超過上限時；frame 裡沒有東西要畫；context 拿著已經交出去的最後一張 | 補了測試，都抓到了 |
+| 換成同一張圖也算有改變 | 是這一條寫錯了，改對後抓到 |
+| 只等圖的 frame 沒有時限 | 同一件事擋了兩次，多的拿掉 |
+| task 結束、frame 結束時不送指令 | 畫面一樣，只差早一點開始做；記在 `docs/test-gaps.md` |
+| 每次畫都記一次 | 等價，記在 `docs/test-gaps.md` |

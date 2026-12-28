@@ -783,7 +783,9 @@ fn drive_with_partition(
             Ok(Event::Viz(VizMsg::FrameSink(
                 _,
                 CompositorFrameSinkMsg::SetNeedsBeginFrame(_)
-                | CompositorFrameSinkMsg::DidNotProduceFrame,
+                | CompositorFrameSinkMsg::DidNotProduceFrame
+                // There is no GPU process here, so no picture of WebGL's.
+                | CompositorFrameSinkMsg::CreateWebGlImage { .. },
             ))) => {}
             Ok(Event::Viz(VizMsg::FrameSink(
                 sink,

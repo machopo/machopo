@@ -7,14 +7,20 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use dom_api::{ClassicScript, EngineSettings, ScriptEngine};
-use protocol::webgl::{Attribute, Log, MAX_BATCH_BYTES, ProgramId, ShaderId, commands};
+use protocol::webgl::{
+    Attribute, Log, MAX_BATCH_BYTES, ProgramId, ShaderId, WebGlContextId, commands,
+};
 use protocol::{BoundedBigBuffer, BoundedString, BoundedVec};
-use webgl::{Command, Compiled, Gpu, Limits, Linked, WebGlVersion};
+use webgl::{
+    Command, Compiled, DrawingBufferAttributes, Gpu, Limits, Linked, WebGlPictureId, WebGlVersion,
+};
 
 /// What the GPU process was told, and what it answers.
 #[derive(Default)]
 struct Process {
-    created: Vec<(WebGlVersion, (u32, u32))>,
+    created: Vec<(WebGlVersion, gfx::Size, DrawingBufferAttributes)>,
+    /// How many pictures it was to show.
+    shown: u64,
     told: Vec<String>,
     /// How many batches that came in.
     batches: usize,
@@ -38,6 +44,17 @@ impl Gpu for Fake {
         let mut process = self.0.lock().unwrap();
         process.told.extend(of_batch);
         process.batches += 1;
+    }
+
+    fn show(&self) -> Option<WebGlPictureId> {
+        let mut process = self.0.lock().unwrap();
+        process.shown += 1;
+        let number = process.shown;
+        process.told.push(format!("picture {number}"));
+        (!process.is_lost).then_some(WebGlPictureId {
+            context: WebGlContextId(1),
+            number,
+        })
     }
 
     fn error(&self) -> Option<u32> {
@@ -117,10 +134,11 @@ impl dom_api::FrameLayout for Layout {
     fn create_webgl_context(
         &mut self,
         version: WebGlVersion,
-        size: (u32, u32),
+        size: gfx::Size,
+        buffer: DrawingBufferAttributes,
     ) -> Option<(Box<dyn Gpu>, Limits)> {
         let gpu = self.gpu.clone()?;
-        gpu.0.lock().unwrap().created.push((version, size));
+        gpu.0.lock().unwrap().created.push((version, size, buffer));
         let limits = Limits {
             max_texture_size: 2048,
             max_viewport_dims: [2048; 2],
@@ -235,8 +253,11 @@ fn a_canvas_has_one_kind_of_context() {
         &[],
     );
     let created = std::mem::take(&mut page.gpu.0.lock().unwrap().created);
-    let one = WebGlVersion::One;
-    assert_eq!(created, [(one, (300, 150)), (one, (1, 7))]);
+    let one = |width, height| {
+        let size = gfx::Size::new(width, height);
+        (WebGlVersion::One, size, DrawingBufferAttributes::default())
+    };
+    assert_eq!(created, [one(300, 150), one(0, 7)]);
 }
 
 /// A canvas is as it was then: it may have another kind of context.
@@ -280,6 +301,15 @@ fn a_contexts_attributes() {
         attributes(&mut page, "{ powerPreference: 'high-performance' }")
             .contains("powerPreference,high-performance")
     );
+    let created = std::mem::take(&mut page.gpu.0.lock().unwrap().created);
+    let buffers: Vec<_> = created.into_iter().map(|(_, _, buffer)| buffer).collect();
+    let as_asked_for = DrawingBufferAttributes {
+        alpha: false,
+        premultiplied_alpha: false,
+        is_preserved: true,
+    };
+    assert_eq!(buffers[1], as_asked_for);
+    assert_eq!(buffers[2], DrawingBufferAttributes::default());
     page.does(
         "canvas().getContext('webgl', { powerPreference: 'none' })",
         "!TypeError: Failed to execute 'getContext' on 'HTMLCanvasElement': The provided value 'none' is not a valid enum value of type WebGLPowerPreference.",
@@ -364,6 +394,84 @@ fn what_is_drawn() {
         "gl.clear(3); [gl.getError(), gl.getError()].join()",
         "1282,0",
         &["Clear { mask: 3 }"],
+    );
+}
+
+/// A canvas asks for a frame as something is drawn on it, and that shows it: once.
+#[test]
+fn a_frame_shows_what_was_drawn_since_the_last() {
+    let mut page = Page::with_context();
+    // The pictures that a frame shows, each with its size, and what it has the GPU
+    // process do.
+    let frame = |page: &mut Page| {
+        page.told();
+        let shown: Vec<_> = page.engine.dom_mut().read(|cx| {
+            let drawn = cx.take_canvas_draws().into_iter();
+            let shown = drawn.map(|canvas| cx.show_webgl(cx.node_by_id(canvas).unwrap()));
+            shown
+                .map(|shown| shown.map(|(picture, size)| (picture.number, size.width, size.height)))
+                .collect()
+        });
+        (shown, page.told())
+    };
+    let nothing = (vec![], vec![]);
+    // It is there with nothing on it.
+    let first = (vec![Some((1, 300, 150))], vec!["picture 1".to_owned()]);
+    assert_eq!(frame(&mut page), first);
+    assert_eq!(frame(&mut page), nothing);
+    for source in [
+        "gl.clear(1)",
+        "gl.drawArrays(gl.TRIANGLES, 0, 3)",
+        "gl.clear(1); gl.clear(2); gl.drawArrays(gl.TRIANGLES, 0, 3)",
+        "c.height = 151",
+    ] {
+        let version = |page: &mut Page| page.engine.dom_mut().read(|cx| cx.canvas_draws_version());
+        let before = version(&mut page);
+        page.eval(source);
+        assert_ne!(version(&mut page), before, "{source}");
+        let (shown, _) = frame(&mut page);
+        assert!(matches!(shown[..], [Some(_)]), "{source}: {shown:?}");
+        assert_eq!(frame(&mut page), nothing, "{source}");
+    }
+    for source in [
+        "gl.clearColor(1, 1, 1, 1); gl.viewport(0, 0, 1, 1); gl.createBuffer(); gl.flush()",
+        "c.height = 151",
+    ] {
+        page.eval(source);
+        assert_eq!(frame(&mut page), nothing, "{source}");
+    }
+    page.gpu.0.lock().unwrap().is_lost = true;
+    page.eval("gl.clear(1)");
+    assert_eq!(frame(&mut page), (vec![None], vec![]));
+}
+
+/// With nothing on it, and what the page draws goes to it before and after.
+#[test]
+fn a_canvas_of_another_size() {
+    let mut page = Page::with_context();
+    let size = "[gl.drawingBufferWidth, gl.drawingBufferHeight].join()";
+    page.does(
+        &format!("gl.clear(1); c.width = 7; gl.clear(2); {size}"),
+        "7,150",
+        &[
+            "Clear { mask: 1 }",
+            "Resize { width: 7, height: 150 }",
+            "Clear { mask: 2 }",
+        ],
+    );
+    page.does(&format!("c.width = 7; {size}"), "7,150", &[]);
+    page.does(
+        &format!("c.setAttribute('height', 0); {size}"),
+        "7,1",
+        &["Resize { width: 7, height: 1 }"],
+    );
+    page.does(
+        &format!("c.removeAttribute('height'); c.width = 1e6; {size}"),
+        "2048,150",
+        &[
+            "Resize { width: 7, height: 150 }",
+            "Resize { width: 2048, height: 150 }",
+        ],
     );
 }
 

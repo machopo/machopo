@@ -42,9 +42,9 @@ use protocol::viz::{
 };
 use protocol::webdriver::WebDriverCommand;
 use protocol::webgl::{
-    Answer, Attribute, Command, Compiled, FromWebGl, Limits, Linked, Log, MAX_BATCH_BYTES,
-    ProgramId, Question, ShaderId, ToWebGl, WebGlClientMsg, WebGlContextId, WebGlMsg, WebGlVersion,
-    commands, push,
+    Answer, Attribute, Command, Compiled, DrawingBufferAttributes, FromWebGl, Limits, Linked, Log,
+    MAX_BATCH_BYTES, ProgramId, Question, ShaderId, ToWebGl, WebGlClientMsg, WebGlContextId,
+    WebGlMsg, WebGlPictureId, WebGlVersion, commands, push,
 };
 use protocol::websocket::{WebSocketClientEvent, WebSocketHostRequest};
 use protocol::{
@@ -222,11 +222,16 @@ fn what_a_webgl_context_is_sent_and_says_round_trips() {
     push(&mut batch, &cleared).unwrap();
     let batch = BoundedBigBuffer::try_new(batch).unwrap();
     let size = gfx::Size::new(300, 150);
-    let create = |version| WebGlMsg::Create { version, size };
+    let create = |version| WebGlMsg::Create {
+        version,
+        size,
+        buffer: DrawingBufferAttributes::default(),
+    };
     for msg in [
         create(WebGlVersion::One),
         create(WebGlVersion::Two),
         WebGlMsg::Commands(batch),
+        WebGlMsg::Show(9),
         WebGlMsg::Ask(Question::Error),
         WebGlMsg::Ask(Question::Compiled(ShaderId(1))),
         WebGlMsg::Ask(Question::Linked(ProgramId(2))),
@@ -624,6 +629,19 @@ fn what_the_browser_tells_a_gpu_process_is_its_message() {
                     color_space: YuvColorSpace {
                         matrix: YuvMatrix::Bt709,
                         range: YuvRange::Limited,
+                    },
+                },
+            ),
+            "FrameSink",
+        ),
+        (
+            VizMsg::FrameSink(
+                sink,
+                CompositorFrameSinkMsg::CreateWebGlImage {
+                    mailbox: Mailbox(11),
+                    picture: WebGlPictureId {
+                        context: WebGlContextId(12),
+                        number: 13,
                     },
                 },
             ),

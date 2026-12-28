@@ -13,6 +13,7 @@ use protocol::viz::{
     ShownVideoFrame, VideoFrame, VideoFramesShown, VideoStreamId, VizHostMsg, YuvColorSpace,
     is_shared_image,
 };
+use protocol::webgl::WebGlPictureId;
 use protocol::{BoundedVec, SharedBuffer};
 use viz_platform::DEFAULT_VSYNC_INTERVAL;
 
@@ -84,6 +85,7 @@ impl TellClient {
 pub type HitTestObserver = Arc<dyn Fn(Arc<[AggregatedHitTestRegion]>) + Send + Sync>;
 
 use crate::hit_test::HitTestAggregator;
+use crate::promised_images::{LetGo, PromisedImageLease, PromisedImages};
 use crate::surface_aggregator::{
     ActivatedSurface, AggregatedFrame, OwnedAggregatedFrame, SurfaceAggregator, SurfaceManager,
 };
@@ -649,6 +651,46 @@ impl DisplayCore {
                 Err(NotMade::NoMemory(process))
             }
         }
+    }
+
+    /// The client's `CreateWebGlImage`: `picture`, which its process was `promised`,
+    /// drawn or not yet, to be let go of by `let_go`. Its memory is its context's, as a
+    /// decoder's picture's is the decoder's.
+    pub(crate) fn create_webgl_image(
+        &mut self,
+        sink: FrameSinkId,
+        mailbox: Mailbox,
+        picture: WebGlPictureId,
+        promised: &PromisedImages,
+        let_go: &LetGo,
+    ) -> TellClient {
+        // Whether it may have one or not, nobody asks for this picture again.
+        let process = self.frame_sinks.get(&sink);
+        let image = process.and_then(|&process| promised.take(process, picture));
+        let lease = image.map(|image| PromisedImageLease::new(image, Arc::clone(let_go)));
+        let charge = match self.room_for(sink, mailbox, 0, false) {
+            Ok(charge) => charge,
+            Err(not_made) => return self.refuse(not_made),
+        };
+        match lease {
+            Some(lease) => self.insert_shared_image(sink, mailbox, Arc::new(lease), charge),
+            None => tracing::debug!(?sink, ?picture, "viz: no such picture of WebGL's"),
+        }
+        TellClient::Nothing
+    }
+
+    /// Some of the images that were promised are drawn, or never will be.
+    pub(crate) fn images_settled(&mut self) -> Vec<VizHostMsg> {
+        let activated = self.surfaces.images_settled();
+        if self.should_redraw_for(&activated) {
+            self.needs_draw = true;
+        }
+        self.told(activated)
+    }
+
+    /// Whether `sink`'s newest frame waits for an image that is yet to be drawn.
+    pub(crate) fn awaits_images(&self, sink: FrameSinkId) -> bool {
+        self.surfaces.awaits_images(sink)
     }
 
     /// What the client is told of an image not made for it: once a
@@ -2400,6 +2442,91 @@ mod tests {
         display.destroy_shared_image(TAB, Mailbox(4));
         make_picture(&mut display, TAB, 5);
         has(&display, (2, 1), &[4]);
+    }
+
+    /// What WebGL draws is an image like any other, of no bytes, which are its context's.
+    /// None is made for a sink that Viz doesn't know, of a number that the client has an
+    /// image of, past how many its process may have, or of what the process wasn't promised:
+    /// only the last but one is more than a client may do. It is asked for once.
+    #[test]
+    fn a_picture_of_webgls_is_an_image_of_no_bytes() {
+        use protocol::webgl::WebGlContextId;
+        let (ours, theirs) = (ChildProcessId(1), ChildProcessId(2));
+        let mut core = DisplayCore::new(ROOT);
+        core.add_frame_sink(ROOT, ChildProcessId::BROWSER);
+        core.add_frame_sink(TAB, ours);
+        core.set_shared_image_limits(SharedImageLimits {
+            bytes_per_client: 0,
+            video_bytes_per_client: 0,
+            images_per_client: 2,
+            bytes: 0,
+        });
+        let promised = PromisedImages::default();
+        let picture = |number| WebGlPictureId {
+            context: WebGlContextId(1),
+            number,
+        };
+        let let_go: LetGo = Arc::new(drop);
+        let mut make = |sink, mailbox, number| {
+            core.create_webgl_image(sink, Mailbox(mailbox), picture(number), &promised, &let_go);
+            let told = core.create_webgl_image(
+                sink,
+                Mailbox(mailbox),
+                picture(number),
+                &promised,
+                &let_go,
+            );
+            (told, core.shared_image_count(TAB))
+        };
+        let nothing = TellClient::Nothing;
+        let _kept: Vec<_> = (1..=4)
+            .map(|number| promised.promise(ours, picture(number)).unwrap())
+            .collect();
+        let _theirs = promised.promise(theirs, picture(5)).unwrap();
+        assert_eq!(make(OTHER, 1, 1), (nothing, 0));
+        assert_eq!(make(TAB, 1, 1), (nothing, 1));
+        assert!(promised.take(ours, picture(1)).is_none());
+        assert_eq!(make(TAB, 1, 2), (nothing, 1), "a number it has an image of");
+        assert!(promised.take(ours, picture(2)).is_none());
+        assert_eq!(make(TAB, 2, 5), (nothing, 1), "another process's");
+        assert_eq!(make(TAB, 2, 9), (nothing, 1), "nobody's");
+        assert_eq!(make(TAB, 2, 3), (nothing, 2));
+        let told = core.create_webgl_image(TAB, Mailbox(3), picture(4), &promised, &let_go);
+        assert_eq!(told, TellClient::BadMessage(ours));
+        assert_eq!(core.shared_image_count(TAB), 2);
+        assert!(promised.take(ours, picture(4)).is_none());
+    }
+
+    /// A frame that waited for what WebGL draws is drawn once that is there, though nothing
+    /// else changed.
+    #[test]
+    fn a_frame_that_waited_for_an_image_is_drawn() {
+        use protocol::viz::{ResourceFormat, ResourceId, SharedImage, TransferableResource};
+        let mut core = DisplayCore::new(ROOT);
+        core.add_frame_sink(ROOT, ChildProcessId::BROWSER);
+        let promised = PromisedImages::default();
+        let picture = WebGlPictureId {
+            context: protocol::webgl::WebGlContextId(1),
+            number: 1,
+        };
+        let promise = promised.promise(ChildProcessId::BROWSER, picture).unwrap();
+        let let_go: LetGo = Arc::new(drop);
+        core.create_webgl_image(ROOT, Mailbox(1), picture, &promised, &let_go);
+        let mut frame = frame(Color::WHITE);
+        frame.resource_list.push(TransferableResource {
+            id: ResourceId(1),
+            size: Size::new(2, 1),
+            format: ResourceFormat::Rgba8Premul,
+            shared_image: SharedImage::from_mailbox(Mailbox(1)),
+        });
+        let told = core.submit_compositor_frame(ROOT, LocalSurfaceId::default(), frame);
+        assert!(told.is_empty() && core.awaits_images(ROOT));
+        core.needs_draw = false;
+        assert!(core.images_settled().is_empty() && !core.needs_draw());
+        promise.keep(None);
+        let told = core.images_settled();
+        assert!(told.contains(&VizHostMsg::FirstSurfaceActivation(ROOT)));
+        assert!(core.needs_draw());
     }
 
     /// `image` of a video's, to show from now on.

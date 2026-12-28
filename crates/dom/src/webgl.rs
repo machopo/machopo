@@ -6,6 +6,8 @@
 use std::cell::Cell;
 
 use elise::{External, Gc, GcObject, HeapVector, JsEdge, Member, Persistent};
+use gfx::Size;
+use webgl::WebGlPictureId;
 use webgl::object::{Buffer, Program, Shader};
 
 use crate::{Cx, Node, NodeRef, sites};
@@ -15,13 +17,12 @@ use crate::{Cx, Node, NodeRef, sites};
 pub struct WebGlRenderingContext {
     /// Its canvas element (`canvas`), which keeps it.
     canvas: Member<Node>,
-    /// What it draws on, in pixels.
-    width: u32,
-    height: u32,
     /// Taken and put back (a move, no borrow).
     context: External<Cell<Option<Box<webgl::Context>>>>,
     /// It has called something in this task, which is sent at its end.
     is_used: Cell<bool>,
+    /// It has drawn since it was last shown.
+    has_drawn: Cell<bool>,
     /// What `bindBuffer` bound to `ARRAY_BUFFER`, and to `ELEMENT_ARRAY_BUFFER`.
     array_buffer: Member<WebGlObject>,
     element_array_buffer: Member<WebGlObject>,
@@ -70,12 +71,11 @@ impl<'gc> Cx<'_, 'gc> {
             .get(self.gc)
     }
 
-    /// `canvas`, which has no context, has one from now on, that draws on `size` pixels.
+    /// `canvas`, which has no context, has one from now on.
     pub fn create_webgl_context(
         &self,
         canvas: NodeRef<'gc>,
         context: webgl::Context,
-        (width, height): (u32, u32),
     ) -> Gc<'gc, WebGlRenderingContext> {
         let count = usize::try_from(context.limits().max_vertex_attribs).unwrap_or(0);
         let attributes = HeapVector::new(self.gc, count);
@@ -87,10 +87,9 @@ impl<'gc> Cx<'_, 'gc> {
             &sites::OTHER,
             WebGlRenderingContextInit {
                 canvas: Some(canvas),
-                width,
-                height,
                 context: External::new(Cell::new(Some(Box::new(context)))),
                 is_used: Cell::new(false),
+                has_drawn: Cell::new(false),
                 array_buffer: None,
                 element_array_buffer: None,
                 program: None,
@@ -101,17 +100,39 @@ impl<'gc> Cx<'_, 'gc> {
         self.element_data(canvas)
             .webgl_context
             .set(self.gc, Some(context));
+        // What it draws on shows with nothing on it, too: without alpha it is black.
+        self.webgl_drew(context);
         context
+    }
+
+    /// The canvas of `context` may be of another size: with nothing on it, if it is.
+    pub(crate) fn resize_webgl(&self, context: Gc<'gc, WebGlRenderingContext>) {
+        let (width, height) = self.canvas_size(self.webgl_canvas(context));
+        if self.with_webgl(context, |data| data.resize(Size::new(width, height))) {
+            self.webgl_drew(context);
+        }
+    }
+
+    /// `context` has something to show that it hadn't: the next frame does, if its canvas
+    /// is in it.
+    pub fn webgl_drew(&self, context: Gc<'gc, WebGlRenderingContext>) {
+        if !context.has_drawn.replace(true) {
+            self.record_canvas_draw(self.webgl_canvas(context));
+        }
+    }
+
+    /// What the context of `canvas` drew since it was last shown, if it did, and its size,
+    /// for the page's frame to show.
+    pub fn show_webgl(&self, canvas: NodeRef<'gc>) -> Option<(WebGlPictureId, Size)> {
+        let context = self.webgl_context(canvas)?;
+        if !context.has_drawn.replace(false) {
+            return None;
+        }
+        self.with_webgl(context, |data| Some((data.show()?, data.size())))
     }
 
     pub fn webgl_canvas(&self, context: Gc<'gc, WebGlRenderingContext>) -> NodeRef<'gc> {
         context.canvas.get(self.gc).expect("a context's canvas")
-    }
-
-    /// The size of what `context` draws on, in pixels.
-    pub fn webgl_size(&self, context: Gc<'gc, WebGlRenderingContext>) -> (u32, u32) {
-        let context = context.into_ref();
-        (context.width, context.height)
     }
 
     /// `f` on `context`'s data (taken out and put back). What it has to send goes at the

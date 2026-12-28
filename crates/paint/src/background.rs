@@ -152,6 +152,12 @@ pub trait PaintImages {
         None
     }
 
+    /// Whether the canvas `element` has pictures that WebGL draws.
+    fn webgl(&self, element: gfx::NodeId) -> bool {
+        let _ = element;
+        false
+    }
+
     /// Whether the video `element` has something that shows its pictures.
     fn video(&self, element: gfx::NodeId) -> bool {
         let _ = element;

@@ -17,8 +17,8 @@ use protocol::frame_sink_channel::{self, VizChannel};
 use protocol::gpu_channel::{self, RendererChannel, WebGlDrivers, to_browser, to_gpu};
 use protocol::viz::{ChildProcessId, FrameSinkBadMessage, VizHostMsg};
 use protocol::webgl::{
-    BufferId, Command, Data, MAX_BYTES_ON_THE_WAY, MAX_DATA_BYTES, ProgramId, ShaderId, ToWebGl,
-    WebGlContextId, WebGlMsg, WebGlVersion, push,
+    BufferId, Command, Data, DrawingBufferAttributes, MAX_BYTES_ON_THE_WAY, MAX_DATA_BYTES,
+    ProgramId, ShaderId, ToWebGl, WebGlContextId, WebGlMsg, WebGlVersion, push,
 };
 use renderer::NewVizChannel;
 use renderer::video_decoder::GpuVideoDecoders;
@@ -138,19 +138,28 @@ fn run(context: &WebGlContext, commands: &[Command<'_>]) {
 fn what_a_renderer_draws_the_gpu_process_does() {
     let images = GpuSharedImages::new();
     let _renderer = WgpuRenderer::offscreen(SIZE, Arc::clone(&images)).unwrap();
-    let webgl = WebGl::new(images, viz::WatchedThread::default(), |_| {});
+    let webgl = WebGl::new(
+        images,
+        Arc::default(),
+        viz::WatchedThread::default(),
+        |_| {},
+    );
     webgl.open(WebGlDrivers::Any);
     let processes = Processes::new(webgl);
+    let drawn_on = DrawingBufferAttributes::default();
     // Whoever is first waits for the channel.
     let contexts = processes.contexts.clone();
-    let first = std::thread::spawn(move || contexts.create(WebGlVersion::One, SIZE));
+    let first = std::thread::spawn(move || contexts.create(WebGlVersion::One, SIZE, drawn_on));
     processes.connect(true);
     let (context, limits) = first
         .join()
         .unwrap()
         .expect("there is a GPU, or a driver's CPU");
     assert!(limits.max_texture_size >= 2048, "{limits:?}");
-    let (other, _) = processes.contexts.create(WebGlVersion::Two, SIZE).unwrap();
+    let (other, _) = processes
+        .contexts
+        .create(WebGlVersion::Two, SIZE, drawn_on)
+        .unwrap();
     assert_eq!([context.error(), other.error()], [Some(0); 2]);
 
     // `GL_VERTEX_SHADER` and `GL_FRAGMENT_SHADER`.
@@ -216,11 +225,14 @@ fn what_a_renderer_draws_the_gpu_process_does() {
     let told = processes.told_browser.recv_timeout(TIMEOUT);
     assert_eq!(told, Ok(refused));
     let (version, size) = (WebGlVersion::One, SIZE);
-    assert!(processes.contexts.create(version, size).is_none());
+    assert!(processes.contexts.create(version, size, drawn_on).is_none());
     // There may be one by the next, if a driver is said to be there.
     processes.connect(false);
-    assert!(processes.contexts.create(version, size).is_none());
+    assert!(processes.contexts.create(version, size, drawn_on).is_none());
     processes.connect(true);
-    let (next, _) = processes.contexts.create(WebGlVersion::One, SIZE).unwrap();
+    let (next, _) = processes
+        .contexts
+        .create(WebGlVersion::One, SIZE, drawn_on)
+        .unwrap();
     assert_eq!(next.error(), Some(0));
 }

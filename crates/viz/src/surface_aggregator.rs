@@ -24,6 +24,7 @@ use protocol::viz::{
 };
 
 use crate::display::SharedImageHandle;
+use crate::promised_images::PromisedImageLease;
 use crate::video_streams::VideoStreams;
 
 /// Maximum number of activated `LocalSurfaceId` versions kept per
@@ -70,19 +71,37 @@ impl Surface {
             local_surface_id: self.local_surface_id,
         }
     }
+
+    /// Whether some image that the frame draws is yet to be drawn itself.
+    fn awaits_images(&self) -> bool {
+        let promised = |image: &SharedImageHandle| {
+            let image = image.downcast_ref::<PromisedImageLease>();
+            image.is_some_and(|image| !image.is_settled())
+        };
+        self.images.values().any(promised)
+    }
 }
 
+/// A frame that waits: for other clients' surfaces, some frames long at most, and for the
+/// images it draws that are yet to be drawn, however long that takes.
 struct PendingSurface {
     surface: Surface,
     dependencies: Vec<SurfaceId>,
+    /// How many frames it waits for those longer.
     remaining_frames: u32,
+}
+
+impl PendingSurface {
+    fn is_ready(&self) -> bool {
+        self.dependencies.is_empty() && !self.surface.awaits_images()
+    }
 }
 
 #[derive(Default)]
 struct SinkSurfaces {
     /// Activated surfaces for the current [`EmbedToken`], oldest to newest.
     active: VecDeque<Surface>,
-    /// At most one frame waiting on `activation_dependencies`.
+    /// At most one frame that waits: the newest.
     pending: Option<PendingSurface>,
     /// Child `LocalSurfaceId`s whose activation deadline already expired on
     /// this embedder sink under its current `EmbedToken`. Subsequent frames
@@ -148,59 +167,67 @@ impl SurfaceManager {
                     .map(|entry| &entry.expired_dependencies)
             })
             .flatten();
-        let unsatisfied: Vec<SurfaceId> = if deadline == 0 {
-            Vec::new()
-        } else {
-            frame
-                .metadata
-                .activation_dependencies
-                .iter()
-                .copied()
-                .filter(|dep| {
-                    dep.frame_sink_id != sink
-                        && self.allows_embed(sink, dep.frame_sink_id)
-                        && !self.is_dependency_satisfied(*dep)
-                        && !expired_deps
-                            .and_then(|deps| deps.get(&dep.frame_sink_id))
-                            .is_some_and(|expired| {
-                                expired.is_same_or_newer_than(&dep.local_surface_id)
-                            })
-                })
-                .collect()
-        };
-        let surface = Surface {
-            local_surface_id,
-            frame,
-            images,
-        };
-        if unsatisfied.is_empty() {
-            if let Some(entry) = self.surfaces.get_mut(&sink) {
-                entry.pending = None;
-            }
-            return self.activate_queue(vec![(sink, surface)]);
-        }
+        let mut dependencies: Vec<SurfaceId> = frame
+            .metadata
+            .activation_dependencies
+            .iter()
+            .copied()
+            .filter(|dep| {
+                dep.frame_sink_id != sink
+                    && self.allows_embed(sink, dep.frame_sink_id)
+                    && !self.is_dependency_satisfied(*dep)
+                    && !expired_deps
+                        .and_then(|deps| deps.get(&dep.frame_sink_id))
+                        .is_some_and(|expired| expired.is_same_or_newer_than(&dep.local_surface_id))
+            })
+            .collect();
         let entry = self.surfaces.entry(sink).or_default();
-        let remaining_frames = match &entry.pending {
+        let remaining_frames = match entry.pending.take() {
             // Inherit remaining deadline within the same EmbedToken so
             // continuous drag resizes cannot starve activation indefinitely
-            // (Chromium's `DeadlinePolicy::UseExistingDeadline`).
+            // (Chromium's `DeadlinePolicy::UseExistingDeadline`). One that waits for
+            // images alone has none.
             Some(old)
-                if old.surface.local_surface_id.embed_token == local_surface_id.embed_token =>
+                if old.surface.local_surface_id.embed_token == local_surface_id.embed_token
+                    && !old.dependencies.is_empty() =>
             {
                 old.remaining_frames.min(deadline)
             }
             _ => deadline,
         };
         if remaining_frames == 0 {
-            entry.pending = None;
-            return self.activate_queue(vec![(sink, surface)]);
+            dependencies.clear();
         }
-        entry.pending = Some(PendingSurface {
-            surface,
-            dependencies: unsatisfied,
+        let pending = PendingSurface {
+            surface: Surface {
+                local_surface_id,
+                frame,
+                images,
+            },
+            dependencies,
             remaining_frames,
-        });
+        };
+        if pending.is_ready() {
+            return self.activate_queue(vec![(sink, pending.surface)]);
+        }
+        entry.pending = Some(pending);
         Vec::new()
+    }
+
+    /// Some of the images that frames wait for are drawn, or never will be: the frames
+    /// that wait for nothing else are active.
+    pub(crate) fn images_settled(&mut self) -> Vec<ActivatedSurface> {
+        let ready = |entry: &mut SinkSurfaces| entry.pending.take_if(|pending| pending.is_ready());
+        let surfaces = self.surfaces.iter_mut();
+        let ready = surfaces.filter_map(|(&sink, entry)| Some((sink, ready(entry)?.surface)));
+        let ready = ready.collect();
+        self.activate_queue(ready)
+    }
+
+    /// Whether `sink`'s newest frame waits for an image that is yet to be drawn.
+    pub(crate) fn awaits_images(&self, sink: FrameSinkId) -> bool {
+        let pending = self.surfaces.get(&sink).and_then(|s| s.pending.as_ref());
+        pending.is_some_and(|pending| pending.surface.awaits_images())
     }
 
     /// Whether `dep` is already satisfied by an active surface on
@@ -277,7 +304,7 @@ impl SurfaceManager {
                     }
                     true
                 });
-                if pending.dependencies.is_empty() {
+                if pending.is_ready() {
                     unblocked.push(other_sink);
                 }
             }
@@ -292,8 +319,9 @@ impl SurfaceManager {
         activated
     }
 
-    /// Advances activation deadlines by one `BeginFrame` tick and forces
-    /// activation for any pending surfaces whose deadline reaches zero.
+    /// Advances activation deadlines by one `BeginFrame` tick: a pending surface
+    /// whose deadline reaches zero waits for no other surface any more, and is
+    /// activated unless it waits for images too.
     pub fn tick_deadlines(&mut self) -> Vec<ActivatedSurface> {
         let mut expired = Vec::new();
         for (&sink, entry) in &mut self.surfaces {
@@ -308,9 +336,9 @@ impl SurfaceManager {
         let mut to_activate = Vec::with_capacity(expired.len());
         for sink in expired {
             if let Some(entry) = self.surfaces.get_mut(&sink)
-                && let Some(pending) = entry.pending.take()
+                && let Some(pending) = &mut entry.pending
             {
-                for dep in &pending.dependencies {
+                for dep in std::mem::take(&mut pending.dependencies) {
                     entry
                         .expired_dependencies
                         .entry(dep.frame_sink_id)
@@ -323,7 +351,9 @@ impl SurfaceManager {
                         })
                         .or_insert(dep.local_surface_id);
                 }
-                to_activate.push((sink, pending.surface));
+                if let Some(pending) = entry.pending.take_if(|pending| pending.is_ready()) {
+                    to_activate.push((sink, pending.surface));
+                }
             }
         }
         if to_activate.is_empty() {
@@ -333,9 +363,14 @@ impl SurfaceManager {
         }
     }
 
-    /// Whether any sink currently has a pending frame awaiting activation.
+    /// Whether any sink has a pending frame that waits for another's surface, and so
+    /// for its deadline to pass: not one that waits for images alone.
     pub fn has_pending_surfaces(&self) -> bool {
-        self.surfaces.values().any(|entry| entry.pending.is_some())
+        let pending = |entry: &SinkSurfaces| {
+            let pending = entry.pending.as_ref();
+            pending.is_some_and(|pending| !pending.dependencies.is_empty())
+        };
+        self.surfaces.values().any(pending)
     }
 
     /// The pixel size of `sink`'s pending frame, if one is awaiting activation.
@@ -376,9 +411,7 @@ impl SurfaceManager {
                 pending
                     .dependencies
                     .retain(|dep| dep.frame_sink_id != child);
-                if pending.dependencies.is_empty()
-                    && let Some(pending) = entry.pending.take()
-                {
+                if let Some(pending) = entry.pending.take_if(|pending| pending.is_ready()) {
                     self.activate_queue(vec![(parent, pending.surface)])
                 } else {
                     Vec::new()
@@ -498,7 +531,7 @@ impl SurfaceManager {
                 continue;
             };
             pending.dependencies.retain(|dep| dep.frame_sink_id != sink);
-            if pending.dependencies.is_empty() {
+            if pending.is_ready() {
                 unblocked.push(other_sink);
             }
         }
@@ -1402,9 +1435,12 @@ fn intersect(a: Option<RectF>, b: Option<RectF>) -> Option<RectF> {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use protocol::viz::{CompositorFrameMetadata, ResourceFormat, SurfaceId};
 
     use super::*;
+    use crate::promised_images::{Promise, PromisedImages};
     use crate::video_streams::Picture;
 
     const BROWSER: FrameSinkId = FrameSinkId {
@@ -2977,6 +3013,165 @@ mod tests {
             )
             .unwrap();
         assert_eq!(sink_hit, OLD);
+    }
+
+    /// A picture of WebGL's that `TAB` was promised, and its image as the frames have it.
+    fn promised(images: &PromisedImages, number: u64) -> (Promise, SharedImageHandle) {
+        let process = protocol::viz::ChildProcessId(1);
+        let picture = protocol::webgl::WebGlPictureId {
+            context: protocol::webgl::WebGlContextId(1),
+            number,
+        };
+        let promise = images.promise(process, picture).unwrap();
+        let image = images.take(process, picture).unwrap();
+        let lease = PromisedImageLease::new(image, Arc::new(drop));
+        (promise, Arc::new(lease))
+    }
+
+    /// `TAB`'s frame `token`, which draws `image`, if given, and waits `deadline` frames for
+    /// `BROWSER`'s surfaces `deps`.
+    fn submit_drawing(
+        manager: &mut SurfaceManager,
+        token: u64,
+        image: Option<&SharedImageHandle>,
+        deps: Vec<SurfaceId>,
+        deadline: u32,
+    ) -> Vec<u64> {
+        let mut frame = frame(vec![], vec![resource(1)], Color::WHITE);
+        frame.metadata.frame_token = token;
+        frame.metadata.activation_dependencies = deps;
+        frame.metadata.deadline_in_frames = deadline;
+        let images = image.map(|image| (ResourceId(1), Arc::clone(image)));
+        let activated = manager.submit(TAB, lsid(1, 0x11), frame, images.into_iter().collect());
+        tokens(&activated)
+    }
+
+    fn tokens(activated: &[ActivatedSurface]) -> Vec<u64> {
+        activated
+            .iter()
+            .map(|surface| surface.frame_token)
+            .collect()
+    }
+
+    /// However long that takes, and till then the one before is what is shown.
+    #[test]
+    fn a_frame_waits_for_the_images_it_draws() {
+        let mut manager = manager_with_tab();
+        let images = PromisedImages::default();
+        let (promise, image) = promised(&images, 1);
+        assert_eq!(submit_drawing(&mut manager, 1, None, vec![], 0), [1]);
+        assert!(submit_drawing(&mut manager, 2, Some(&image), vec![], 0).is_empty());
+        assert!(manager.awaits_images(TAB) && !manager.awaits_images(BROWSER));
+        assert!(!manager.has_pending_surfaces(), "no deadline is to pass");
+        for _ in 0..100 {
+            assert!(manager.tick_deadlines().is_empty());
+        }
+        assert!(manager.images_settled().is_empty(), "another's was");
+        assert_eq!(manager.latest(TAB).unwrap().metadata.frame_token, 1);
+        promise.keep(Some(Arc::new(())));
+        assert!(!manager.awaits_images(TAB));
+        assert_eq!(tokens(&manager.images_settled()), [2]);
+        assert_eq!(manager.latest(TAB).unwrap().metadata.frame_token, 2);
+        assert!(manager.images_settled().is_empty(), "once");
+        // Once it is there, no frame waits for it.
+        assert_eq!(
+            submit_drawing(&mut manager, 3, Some(&image), vec![], 0),
+            [3]
+        );
+
+        // Nor for one that won't be.
+        let (promise, image) = promised(&images, 2);
+        assert!(submit_drawing(&mut manager, 4, Some(&image), vec![], 0).is_empty());
+        drop(promise);
+        assert_eq!(tokens(&manager.images_settled()), [4]);
+
+        // A newer takes its place, and waits or doesn't as it is itself.
+        let (_first, image) = promised(&images, 3);
+        let (second, other) = promised(&images, 4);
+        assert!(submit_drawing(&mut manager, 5, Some(&image), vec![], 0).is_empty());
+        assert!(submit_drawing(&mut manager, 6, Some(&other), vec![], 0).is_empty());
+        second.keep(None);
+        assert_eq!(tokens(&manager.images_settled()), [6]);
+        assert!(submit_drawing(&mut manager, 7, Some(&image), vec![], 0).is_empty());
+        assert_eq!(submit_drawing(&mut manager, 8, None, vec![], 0), [8]);
+        assert!(!manager.awaits_images(TAB));
+    }
+
+    /// One that waits for both is there once it has both, whichever comes first, or once it
+    /// waits no longer for the other surface.
+    #[test]
+    fn a_frame_waits_for_images_and_surfaces() {
+        const CHILD: FrameSinkId = FrameSinkId {
+            client_id: 3,
+            sink_id: 1,
+        };
+        let mut manager = manager_with_tab();
+        manager.register_hierarchy(TAB, CHILD);
+        let images = PromisedImages::default();
+        let mut numbers = 0..;
+        let mut next = || {
+            let number = numbers.next().unwrap();
+            let (promise, image) = promised(&images, number);
+            let dep = sid(CHILD, u32::try_from(number).unwrap() + 1, 0x22);
+            (promise, image, dep)
+        };
+        let child = |manager: &mut SurfaceManager, dep: SurfaceId| {
+            let frame = frame(vec![], vec![], Color::WHITE);
+            let surface = dep.local_surface_id;
+            let activated = manager.submit(CHILD, surface, frame, HashMap::new());
+            activated
+                .iter()
+                .map(|surface| surface.sink)
+                .collect::<Vec<_>>()
+        };
+        let (promise, image, dep) = next();
+        assert!(submit_drawing(&mut manager, 1, Some(&image), vec![dep], 4).is_empty());
+        assert!(manager.awaits_images(TAB) && manager.has_pending_surfaces());
+        assert_eq!(child(&mut manager, dep), [CHILD]);
+        assert!(manager.awaits_images(TAB) && !manager.has_pending_surfaces());
+        promise.keep(None);
+        assert_eq!(tokens(&manager.images_settled()), [1]);
+
+        let (promise, image, dep) = next();
+        assert!(submit_drawing(&mut manager, 2, Some(&image), vec![dep], 4).is_empty());
+        promise.keep(None);
+        assert!(manager.images_settled().is_empty());
+        assert!(!manager.awaits_images(TAB) && manager.has_pending_surfaces());
+        assert_eq!(child(&mut manager, dep), [CHILD, TAB]);
+
+        // The surface comes too late.
+        let (promise, image, dep) = next();
+        assert!(submit_drawing(&mut manager, 3, Some(&image), vec![dep], 2).is_empty());
+        assert!(manager.tick_deadlines().is_empty());
+        assert!(manager.has_pending_surfaces());
+        assert!(manager.tick_deadlines().is_empty());
+        assert!(!manager.has_pending_surfaces());
+        // The next doesn't begin to wait for it again.
+        assert_eq!(submit_drawing(&mut manager, 4, None, vec![dep], 2), [4]);
+        drop(promise);
+
+        // One that waited for an image alone had no deadline, which the next would keep to.
+        let (_promise, image, dep) = next();
+        assert!(submit_drawing(&mut manager, 5, Some(&image), vec![], 0).is_empty());
+        assert!(submit_drawing(&mut manager, 6, None, vec![dep], 2).is_empty());
+        assert!(manager.tick_deadlines().is_empty());
+        assert_eq!(tokens(&manager.tick_deadlines()), [6]);
+
+        // Whoever was to have the surface goes.
+        type Goes = fn(&mut SurfaceManager);
+        let goes: [Goes; 2] = [
+            |manager| drop(manager.unregister_hierarchy(TAB, CHILD)),
+            |manager| drop(manager.remove(CHILD)),
+        ];
+        for goes in goes {
+            manager.register_hierarchy(TAB, CHILD);
+            let (promise, image, dep) = next();
+            assert!(submit_drawing(&mut manager, 7, Some(&image), vec![dep], 4).is_empty());
+            goes(&mut manager);
+            assert!(manager.awaits_images(TAB) && !manager.has_pending_surfaces());
+            promise.keep(None);
+            assert_eq!(tokens(&manager.images_settled()), [7]);
+        }
     }
 
     #[test]
