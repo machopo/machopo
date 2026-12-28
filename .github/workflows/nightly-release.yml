@@ -42,7 +42,9 @@ permissions:
   contents: read
 
 concurrency:
-  group: nightly-release-${{ github.ref }}
+  # Those that publish apart from those that only try: a new one of these
+  # would else end the day's release that is being built.
+  group: nightly-release-${{ github.ref }}-${{ inputs.publish && 'publish' || 'try' }}
   # One that publishes is let finish: cut short, it leaves half a release.
   cancel-in-progress: ${{ !inputs.publish }}
 

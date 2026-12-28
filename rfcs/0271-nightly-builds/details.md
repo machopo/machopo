@@ -89,7 +89,7 @@ Notarization 要求 hardened runtime（Apple 的「Notarizing macOS software bef
 - **要多久**：Apple 說大部分 5 分鐘內，98% 在 15 分鐘內，偶爾更久；一天不要超過 75 次。
 - **CI 要拿到的東西**：憑證和它的私鑰（`.p12`）、那份檔案的密碼，和送 notarization 用的 App Store Connect API key。
 - **ticket 釘在哪裡**：只釘在 dmg 上，送一次。`.app` 裡沒有，拖出來之後第一次打開時 Gatekeeper 上網問【推論】；沒有網路又第一次打開的瀏覽器很少。Chromium 送兩次，`.app` 和 dmg 都釘。
-- **不續約時**：已經簽過的照樣能下載、安裝、執行；憑證過期之後不能再簽新的。
+- **不續約時**：已經簽過的照樣能下載、安裝、執行；憑證過期之後不能再簽新的。現在這張（G2 Sub-CA、RSA 2048）2028-01-27 到期，只有 13 個月，不是好幾年，所以要記得換；怎麼換在 `docs/testing.md` 的「CI」。
 - **憑證被撤銷時，用它簽過的全部都打不開**，裝好的也是。所以鑰匙外洩時，撤銷它也會讓之前的每一版 nightly 失效。
 
 在哪裡簽：

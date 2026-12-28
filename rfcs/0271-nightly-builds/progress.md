@@ -17,7 +17,7 @@
 | 3c 建 `nightly-builds`，試著發佈一次，確認完刪掉 | ✅ | 2026-12-28 |
 | 3d 接回 `main` | ✅ | 2026-12-28 |
 | 3e 第一次真的發佈，下載頁上線，打開排程 | ✅ 排程還沒有自己跑過 | 2026-12-28 |
-| 4a macOS 的簽章和 notarization | 🚧 `dist.py sign` 和 workflow 的 `sign` 寫好了，打包改成有 hardened runtime 的，在 runner 上試跑過；真的簽要等 Apple 的帳號 | |
+| 4a macOS 的簽章和 notarization | 🚧 `dist.py sign` 和 workflow 的 `sign` 寫好了，打包改成有 hardened runtime 的，在 runner 上試跑過；憑證和鑰匙在 2026-12-28 準備好了，還沒有真的簽過 | |
 | 4b Windows 的簽章 | 4a 做好之後 | |
 
 ## 驗收
@@ -96,4 +96,7 @@
 - **mutation test**：`mutants-4.toml` 22 條，都抓到。第一次漏了一條：簽章時沒有把原本的 keychain 也留在清單裡，假的 `codesign` 沒有看清單；補上了。
 - **workflow**：YAML 和 shell 的語法看過。
 - **在 runner 上**（`bc024297`，run 52210351739，不簽也不發佈）：三個平台都打包、試跑過，`sign` 和 `publish` 照該跳過的跳過。macOS 的那一份抓回來讀它的簽章：有 hardened runtime，給的 entitlement 就是那兩個；JS、WebAssembly、wasm 腳本、GPU process 都正常。
+- **鑰匙**（2026-12-28）：`nightly-builds` 的 environment `signing` 只准 `main` 用，五個秘密都在裡面。API key 用 `notarytool history` 試過，Apple 接受。
+- **打開的順序**：這個 branch 先 merge 進 `main`（簽章預設是關的），`nightly-builds` 的 `nightly.yml` 才能傳 `sign` 和秘密，因為它呼叫的是 `main` 上的 workflow，那裡沒有的 input 會讓整個 workflow 開始不了。先只有手動開始的簽，而且預設不發佈；過了一次，才讓每天的也簽。
+- **兩種執行分開排**：只試的和要發佈的原本在同一個 concurrency group，手動試一次會取消正在編的那天的 Release；現在各排各的。
 - **沒有試的**：`sign` 的每一步在 macOS 上跑；真的憑證和公證；`environment` 的秘密從另一個 repo 傳過來；更新後 Keychain 還問不問密碼；GPU 解碼和真的視窗在 hardened runtime 底下。
