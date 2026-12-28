@@ -148,7 +148,7 @@ renderer 只記它本來就得記的，其他的問 GPU process（WebKit 的做�
 2. **WebGL 1**：其餘的函式、圖片和影片當 texture、讀回像素、擴充（只有量 GPU 時間的不做，「已決定的事項」第 9 條）。
 3. **WebGL 2** 和它的擴充。
 4. **`OffscreenCanvas` 和 worker**。
-5. **打開**：context 不見和回來、數量和記憶體的上限、不給壞的網站、Windows 上和解影片的共用 device（RFC 0273 第 16 條）、三個平台的測試和啟動的代價；預設改成打開。
+5. **打開**：影片在 GPU 上直接變成 texture（「已決定的事項」第 10 條）、context 不見和回來、數量和記憶體的上限、不給壞的網站、Windows 上和解影片的共用 device（RFC 0273 第 16 條）、三個平台的測試和啟動的代價；預設改成打開。
 
 ## 缺點
 
@@ -211,6 +211,11 @@ renderer 只記它本來就得記的，其他的問 GPU process（WebKit 的做�
    - 全部：Chromium 登記 39 個，WebKit 的清單幾乎一樣，Firefox 少幾個。量過的 4 個用 WebGL 1 的頁面合起來問了 28 個（`details.md` 的「函式和擴充」），剩下的 11 個大多只是打開 ANGLE 的一個開關，其中一大半 WebGL 2 也要。原本寫的是只做最常用的，分兩次做沒有省到什麼。
    - 不給的那一個讓網頁很準地量 GPU 畫了多久，可以拿來從時間差推別人的資料。Firefox 和 WebKit 預設不給；Chromium 在有 site isolation 的平台上給，精度沒有看到調低。量過的頁面會問有沒有它，但沒有一頁真的拿它量時間。之後要給時只是多一個擴充，不影響別的；WebGL 2 的 `EXT_disjoint_timer_query_webgl2` 一樣。
    - 不選給但把時間取粗（像 `performance.now()` 的 0.1 ms）：要做的和照實給一樣多，沒查到誰這樣做，現在也沒有網頁需要。
+10. **影片在 GPU 上直接變成 texture，不經過 renderer，第 5 段、預設打開之前做**。顯示卡解碼的直接用 Viz 那邊的圖；CPU 解碼的把解出來的 YUV 送過去，由 GPU 換成 RGB。現在是在 renderer 裡用 CPU 換好再送（`progress.md` 的 2d）：1080p 一張要網頁等 6–10 ms，4K 要 18–22 ms，每秒 60 張的影片跟不上；Chrome 160 是 0.1 ms。
+   - 誰這樣做：Chromium（`PaintCanvasVideoRenderer`）、Firefox（`SurfaceDescriptorGPUVideo`，CPU 解的走共用記憶體）、WebKit 在 Cocoa 上（`copyTextureFromVideoFrame`）。三家都留著經過 CPU 的路，走不了 GPU 時才用；我們的也留著。
+   - 放在第 5 段：它只影響速度，先做的話第 3、4 段加上 WebGL 2 和 worker 時還要再改一次。
+   - 不選維持現在：360 度影片、影片貼圖、視訊會議的背景模糊會卡。
+   - 不選只把 CPU 解碼的改成送 YUV：省約 3 ms，但顯示卡解碼的還是要先搬回來。
 
 ## 待決定
 
@@ -224,4 +229,3 @@ renderer 只記它本來就得記的，其他的問 GPU process（WebKit 的做�
 - WebGPU：自己一層的 canvas、圖和頁面對齊、context 不見的處理都用得到。
 - 用 GPU 畫 2D 的 canvas：它的圖可以直接當 WebGL 的 texture，不用讀回來再送。
 - Fast API calls：預設打開之後，真的網頁上量到呼叫的成本看得出來時再試。
-- 影片的畫面在 GPU 上直接變成 texture，不經過 renderer（Chromium 的做法）。

@@ -284,7 +284,7 @@
 
 像素本來就在 CPU 上的比 Chrome 快；本來在 GPU 上的（影片、canvas）Chrome 直接在 GPU 上複製，我們要拿回來再送過去。
 
-**留到後面的**：影片在 GPU 上直接變成 texture 要不要做（量到的數字在上面）；壓縮的 texture、浮點的 texture 收圖片（2e）。
+**留到後面的**：影片在 GPU 上直接變成 texture（第 5 段，「已決定的事項」第 10 條）；壓縮的 texture、浮點的 texture 收圖片（2e）。
 
 **mutation test**：50 條（`webgl` 26、`dom_js` 21、`raster` 3）。第一輪沒抓到的 3 條，補了測試，都抓到了：
 
