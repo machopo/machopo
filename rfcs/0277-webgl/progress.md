@@ -11,7 +11,7 @@
 | 1a 指令的表和格式，過直接通道到 WebGL 的 thread，問問題和回答 | 完成 | 2026-12-28 |
 | 1b `webgl` 這個 crate 和 JS 的介面：`getContext`、`clear`、shader、緩衝區、一個三角形、`getError` | 完成 | 2026-12-28 |
 | 1c canvas 自己一層，圖在 Viz 裡上下翻過來，頁面的 frame 等它 | 完成 | 2026-12-28 |
-| 1d 量：一批多大、在路上的上限、問一次要多久；照數字決定 | | |
+| 1d 量：一批多大、在路上的上限、問一次要多久；照數字決定 | 完成 | 2026-12-28 |
 | 1e 情境、fuzz、文件，整段的檢查 | | |
 | 2 WebGL 1 | | |
 | 3 WebGL 2 和其餘的擴充 | | |
@@ -67,7 +67,6 @@
 | 什麼 | 什麼時候 |
 | --- | --- |
 | 畫的圖顯示出來；canvas 換大小 | 1c |
-| `bufferData` 的資料先從 JS 複製出來、再複製進那一批，多一次 | 1d 量了再說 |
 | `antialias`、`depth`、`stencil`；太大的 canvas 畫小一點；`webglcontextlost`、`webglcontextcreationerror`；`WebGLObject` 的 `label` | 第 2 段 |
 | WebGL 1 和 2 共用的成員寫一次就好（介面表的 mixin）：現在只有一個 interface 用 | 第 3 段 |
 
@@ -114,3 +113,9 @@
 | 只等圖的 frame 沒有時限 | 同一件事擋了兩次，多的拿掉 |
 | task 結束、frame 結束時不送指令 | 畫面一樣，只差早一點開始做；記在 `docs/test-gaps.md` |
 | 每次畫都記一次 | 等價，記在 `docs/test-gaps.md` |
+
+### 1d（2026-12-28，同一台）
+
+量到的數字在 `details.md` 的「一批多大、在路上放多少」，照它決定了第 6、7 條：批次大小和上限都維持先前暫定的。改了一處：大的資料一塊從 8 MiB 改成 512 KiB，上傳快到兩到三倍。`bufferData` 從 JS 多複製的那一次留著：切小之後和 Chrome 差不多。
+
+`webgl`、`protocol` 的測試和 `browser`、`shell`、`viz`、`renderer` 的 WebGL 的測試通過。mutation test 5 條（切不切、切在哪、放不下時先送前面的、到了大小就送），全部抓到；一則多大本身沒有測試守著，記在 `docs/test-gaps.md`。

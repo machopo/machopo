@@ -29,9 +29,11 @@ use crate::{BoundedBigBuffer, BoundedString, BoundedVec, MaxWireLen};
 /// process is done with all that it has.
 pub const MAX_BATCH_BYTES: usize = 8 << 20;
 
-/// The most bytes that a command brings along, with room for what it says
-/// besides, in a message of its own. What is longer is several.
-pub const MAX_DATA_BYTES: usize = MAX_BATCH_BYTES - 64;
+/// The most bytes of a buffer's or a picture's that a command brings along: what is longer
+/// is several. In pieces of 8 MiB, a lot of data took more than twice as long as in ones of
+/// half a MiB, which stay in the CPU's cache on the way; in smaller ones it took longer
+/// again.
+pub const MAX_DATA_BYTES: usize = 512 << 10;
 
 /// The most that a context is sent which the GPU process hasn't said it took, as
 /// [`on_the_way`] counts: whoever has more waits.

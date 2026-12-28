@@ -239,15 +239,6 @@ fn a_lot_of_data_goes_in_pieces() {
         told(&|context| context.buffer_sub_data(target, 9, &[])),
         ["BufferSubData 9 0"]
     );
-    // What was called before it goes first, if there is no room for both.
-    let both = told(&|context| {
-        for _ in 0..64 {
-            context.run(&Command::Flush);
-        }
-        context.buffer_data(target, as_much, 7);
-    });
-    assert_eq!(both.len(), 65);
-    assert_eq!(both.last(), Some(&format!("BufferDataFrom {max}")));
     let past = told(&|context| context.buffer_sub_data(target, i64::MAX, &data));
     assert_eq!(past, [format!("BufferSubData {} {max}", i64::MAX)]);
     assert_eq!(errors(&mut context), [gl::INVALID_VALUE]);
@@ -437,6 +428,17 @@ fn a_shader_is_compiled_once_and_how_is_asked_once() {
         "ShaderSource { shader: ShaderId(1), source: \"// ???\" }"
     );
     assert_eq!(told[2..], ["CompileShader { shader: ShaderId(1) }"]);
+    // What was called before it goes first, if one message doesn't hold both.
+    for _ in 0..64 {
+        context.run(&Command::Flush);
+    }
+    context.shader_source(&shader, &" ".repeat(MAX_BATCH_BYTES - 64));
+    context.send();
+    let told = gpu.told();
+    assert_eq!(told.len(), 65);
+    assert!(told[..64].iter().all(|command| command == "Flush"));
+    assert!(told[64].starts_with("ShaderSource"));
+    assert!(errors(&mut context).is_empty());
     // One that no message holds.
     gpu.told();
     context.shader_source(&shader, &" ".repeat(MAX_BATCH_BYTES));

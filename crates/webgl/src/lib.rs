@@ -35,7 +35,7 @@ use protocol::webgl::{Data, MAX_BATCH_BYTES, MAX_DATA_BYTES, ProgramId, ShaderId
 use crate::object::LetGo;
 
 /// So many bytes of commands go at once, though the page goes on drawing: the GPU process
-/// draws those meanwhile.
+/// draws those meanwhile. What most pages draw in a frame is less, and goes in one message.
 const SEND_AT: usize = 64 << 10;
 
 /// The context in the GPU process that a page's is the near end of. It may be lost at any

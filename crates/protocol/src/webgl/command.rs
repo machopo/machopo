@@ -334,6 +334,9 @@ mod tests {
 
     #[test]
     fn a_message_holds_so_much_and_no_more() {
+        // With room for what the command says besides.
+        const NEARLY_ALL: usize = MAX_BATCH_BYTES - 64;
+        const { assert!(MAX_DATA_BYTES <= NEARLY_ALL) };
         let data = vec![7; MAX_BATCH_BYTES];
         let with = |len| Command::BufferSubData {
             target: u32::MAX,
@@ -343,7 +346,7 @@ mod tests {
         let mut batch = Vec::new();
         assert_eq!(push(&mut batch, &with(MAX_BATCH_BYTES)), Err(NoRoom));
         assert!(batch.is_empty());
-        push(&mut batch, &with(MAX_DATA_BYTES)).unwrap();
+        push(&mut batch, &with(NEARLY_ALL)).unwrap();
         let first = batch.clone();
         let mut flushes = 0;
         while push(&mut batch, &Command::Flush).is_ok() {
