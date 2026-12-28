@@ -42,6 +42,9 @@ pub(super) struct VulkanDevice {
     instance: ash::Instance,
     physical: vk::PhysicalDevice,
     queue_family: u32,
+    /// The driver is Mesa's on the CPU, which draws past an image's last row
+    /// ([`room_for`]).
+    is_mesas_on_the_cpu: bool,
     semaphore_fd: ash::khr::external_semaphore_fd::Device,
     memory_fd: ash::khr::external_memory_fd::Device,
     modifier_properties: ash::ext::image_drm_format_modifier::Device,
@@ -139,7 +142,12 @@ pub(super) fn vulkan_device(device: &wgpu::Device) -> Result<VulkanDevice, Strin
     if !properties.external_semaphore_features.contains(both) {
         return Err("the GPU's semaphores don't go to and from sync_files".to_owned());
     }
+    let mut driver = vk::PhysicalDeviceDriverProperties::default();
+    let mut properties = vk::PhysicalDeviceProperties2::default().push_next(&mut driver);
+    // SAFETY: as above. A driver leaves alone what it doesn't know of the list.
+    unsafe { instance.get_physical_device_properties2(physical, &mut properties) };
     Ok(VulkanDevice {
+        is_mesas_on_the_cpu: driver.driver_id == vk::DriverId::MESA_LLVMPIPE,
         device: device.clone(),
         semaphore_fd: ash::khr::external_semaphore_fd::Device::new(&instance, &raw),
         memory_fd: ash::khr::external_memory_fd::Device::new(&instance, &raw),
@@ -460,6 +468,19 @@ fn linear_pitch(width: u32) -> u64 {
         .next_multiple_of(LINEAR_PITCH_ALIGNMENT)
 }
 
+/// The bytes of memory for an image as wide as `width`, which its driver says takes
+/// `needed`, if they are to be more than that.
+///
+/// Mesa's driver on the CPU draws 4 rows at a time, whether the image has them or not. It
+/// has room for them in its other images, but not in those laid out in a modifier's way:
+/// it writes past the memory of one whose height isn't a multiple of 4
+/// (`llvmpipe_resource_from_handle` doesn't align the height of an image that it has no
+/// memory for yet).
+fn room_for(needed: u64, width: u32, is_mesas_on_the_cpu: bool) -> Option<u64> {
+    // Its rows are no further apart than `linear_pitch`, asked for or not.
+    is_mesas_on_the_cpu.then(|| needed.saturating_add(linear_pitch(width).saturating_mul(3)))
+}
+
 /// Gives `image` memory of its own, exports it, and hands both to wgpu.
 unsafe fn bind_and_export(
     vulkan: &VulkanDevice,
@@ -503,11 +524,16 @@ unsafe fn bind_and_export(
         let mut dedicated = vk::MemoryDedicatedAllocateInfo::default().image(image);
         let mut export = vk::ExportMemoryAllocateInfo::default()
             .handle_types(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT);
-        let alloc = vk::MemoryAllocateInfo::default()
+        let mut alloc = vk::MemoryAllocateInfo::default()
             .allocation_size(requirements.size)
             .memory_type_index(type_index)
-            .push_next(&mut dedicated)
             .push_next(&mut export);
+        // An image's dedicated memory is just as large as the image
+        // (VUID-VkMemoryDedicatedAllocateInfo-image-02964).
+        alloc = match room_for(requirements.size, size.width, vulkan.is_mesas_on_the_cpu) {
+            Some(room) => alloc.allocation_size(room),
+            None => alloc.push_next(&mut dedicated),
+        };
         let memory = match raw.allocate_memory(&alloc, None) {
             Ok(memory) => memory,
             Err(e) => {

@@ -244,6 +244,7 @@ mod tests {
     use super::*;
 
     const LINEAR: u64 = 0;
+    const MESAS_ON_THE_CPU: i32 = vk::DriverId::MESA_LLVMPIPE.as_raw();
 
     fn instance() -> wgpu::Instance {
         let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
@@ -271,7 +272,15 @@ mod tests {
     fn a_texture_is_where_the_driver_says() {
         for (adapter, textures) in on_each(&instance()) {
             let name = adapter.get_info().name;
-            for size in [Size::new(1, 1), Size::new(65, 3), Size::new(1920, 1080)] {
+            // Mesa's driver on the CPU draws 4 rows at a time, past the last: there is
+            // room for them, which 320 by 150 has only if it is made.
+            let on_the_cpu = vulkan_driver(&adapter).unwrap().id == MESAS_ON_THE_CPU;
+            for size in [
+                Size::new(1, 1),
+                Size::new(65, 3),
+                Size::new(320, 150),
+                Size::new(1920, 1080),
+            ] {
                 let texture = textures.make(size, &[LINEAR]).unwrap();
                 let memory = texture.memory();
                 assert_eq!((memory.size, memory.modifier), (size, LINEAR));
@@ -281,7 +290,12 @@ mod tests {
                 assert!(plane.stride >= size.width * 4, "{name}: {memory:?}");
                 assert_eq!(plane.stride % 256, 0, "{name}: {memory:?}");
                 let there = rustix::fs::seek(memory.dmabuf, rustix::fs::SeekFrom::End(0)).unwrap();
-                let end = u64::from(plane.offset) + u64::from(plane.stride * size.height);
+                let rows = if on_the_cpu {
+                    size.height.next_multiple_of(4)
+                } else {
+                    size.height
+                };
+                let end = u64::from(plane.offset) + u64::from(plane.stride * rows);
                 assert!(there >= end, "{name}: {there} bytes for {memory:?}");
                 let acquired = texture.acquire(None);
                 let texture = acquired.texture();
@@ -521,11 +535,10 @@ mod tests {
         }
         // As any other in the process has it.
         assert_eq!(drivers(&super::tests::instance()), all);
-        let mesas_on_the_cpu = vk::DriverId::MESA_LLVMPIPE.as_raw();
         for adapter in pollster::block_on(instance.enumerate_adapters(wgpu::Backends::VULKAN)) {
             let is_on_the_cpu = adapter.get_info().driver == "llvmpipe";
             let driver = vulkan_driver(&adapter).unwrap();
-            assert_eq!(driver.id == mesas_on_the_cpu, is_on_the_cpu);
+            assert_eq!(driver.id == MESAS_ON_THE_CPU, is_on_the_cpu);
         }
     }
 }
