@@ -92,7 +92,22 @@ B1 和 A 都是一批一則訊息，所以開始畫的時間一樣，差的只�
 A 的兩個地方要小心：
 
 1. **新的換掉舊的**：我們的 Viz 裡，一頁等著的 frame 只留最新的一個。WebGL 一直慢一點點的時候，等第 N 張的還沒顯示就被等第 N+1 張的換掉，永遠沒有一個顯示得了。所以等的時候不送 `BeginFrame`，那一頁就不會交新的來。
-2. **等太久**：第一次畫會編 shader，這台上故意寫重的要 9 秒（RFC 0273）。到時限要放棄等、先用上一張，還是一直等，第 1 段決定。iframe 的那種等有時限（幾個 frame）。
+2. **等太久**：第一次畫會編 shader，這台上故意寫重的要 9 秒（RFC 0273）。下一節。
+
+### 等太久時
+
+| | A. 一直等 | B. 等一段時間，先用上一張 |
+| --- | --- | --- |
+| 編 shader 的那幾秒，那一頁 | 停在上一個畫面，不能捲動；視窗的其他部分照常 | 過了時限之後捲動和 DOM 照常，canvas 停在上一張（第一次畫時是空的） |
+| DOM 和 canvas 同一個 frame 換 | 一定 | 過了時限的那些 frame 不是，直到 canvas 趕上 |
+| 真的卡死時 | watchdog 換掉 GPU process，context 不見，不再等 | 同左 |
+| 要新做什麼 | 沒有 | 記得哪個 canvas 遲到了，趕上之前不再等它（iframe 的等已經有類似的） |
+| 誰這樣做 | 三家 | 沒有（我們的 iframe 這樣，幾個 frame） |
+
+- **Chromium**：GPU 的排程器裡沒有時限；卡住的由 GPU 的 watchdog 結束，Linux 上 15 秒、Windows 上 30 秒、macOS 上 25 秒起（我們的 watchdog 照它）。
+- **Firefox**：等超過 10 秒只記一筆錯誤，照樣等（`WebRenderAPI::CheckIsRemoteTextureReady`）。
+- **WebKit**：main thread 等同步訊息的回答，15 秒沒有回答就當 GPU process 沒反應（`WebProcess::gpuProcessTimeoutDuration`）。
+- 不想停住的網頁有辦法：用 `KHR_parallel_shader_compile` 問「編好了沒」，好了才畫。
 
 ## 數量的上限和壞的網站
 
