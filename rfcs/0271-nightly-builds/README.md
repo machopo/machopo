@@ -50,14 +50,13 @@ https://github.com/machopo/nightly-builds/releases/latest/download/machopo-aarch
 
 ```
 prepare ──┬─ build macOS ───┐
-          ├─ build Windows ─┼─ sign（macOS）── publish
+          ├─ build Windows ─┼─ publish
           └─ build Linux ───┘
 ```
 
 - **prepare**：定下日期（UTC）和 commit，傳給後面每一個 job。commit 是這份 workflow 自己的（`job.workflow_sha`），所以 workflow、打包的腳本和 machopo 一定是同一份。`main` 和上一個 Release 是同一個 commit 時，到這裡就結束；是別的 commit、但是那一天已經有 Release 時失敗。要附的原始碼也在這裡打包。日期只在這裡定一次：GitHub 的排程會晚好幾個小時才開始（`details.md` 的「現況」），各 job 自己看時間的話可能跨過午夜。
-- **build**：每個平台編、打包、試跑，結果留成那次執行的 artifact。
-- **sign**：macOS 的下載檔換成我們的簽章、送 Apple 公證、再試跑一次。在另一台什麼都沒編過的 runner 上，只有它拿得到簽章的鑰匙（已決定的事項第 11 條）。呼叫的那一方給 `sign: true` 才跑，所以 Apple 的帳號辦好之前，每天的照舊發佈沒有簽的。
-- **publish**：三個平台都成功（要簽的話也簽好了）才跑。它只下載 artifact 再建 Release，不 checkout 也不執行 machopo 的程式，因為只有它拿得到寫 `nightly-builds` 的權限。
+- **build**：每個平台編、打包、試跑，結果留成那次執行的 artifact。macOS 的打包完先換成我們的簽章、送 Apple 公證，再試跑簽好的（已決定的事項第 11 條）；呼叫的那一方給 `sign: true` 才簽，在主 repo 手動跑的不簽。
+- **publish**：三個平台都成功才跑。它只下載 artifact 再建 Release，不 checkout 也不執行 machopo 的程式，因為只有它拿得到寫 `nightly-builds` 的權限。
 
 先建 draft、傳完全部的檔案才發佈，所以 `latest` 是整份一次換過去，看不到傳到一半的；傳到一半失敗留下的 draft，再跑一次時刪掉重來。傳完之後先在 `nightly-builds` 的 `latest.txt` commit 這一版的日期和 machopo 的 commit，再發佈，tag 指到那個 commit：公開的 repo 60 天沒有活動，GitHub 會停掉它的排程。發佈時還是明確指定它是 latest。那個日期的 Release 已經有了就失敗，不覆蓋。
 
@@ -164,7 +163,7 @@ prepare ──┬─ build macOS ───┐
 8. **macOS 等不到 runner 的那天就沒有新版**（2026-12-28），一天只排一次，和 Servo 一樣；下載頁停在前一個好的版本。要補的話，在 `nightly-builds` 的那次執行按「Re-run failed jobs」：只重編失敗的平台，成功就接著發佈（試過，`progress.md` 的「第 3 段」）。不選一天排三次、發過了就結束（建議的）：真的編不過的那天會失敗三次。不選另外一個 workflow 只重跑 macOS：要多給它重跑的權限，也最難測。代價是缺版的日子比較多（`details.md` 的「runner」）。
 9. **macOS 的下載檔用 Developer ID 簽章，再送 notarization**（2026-12-28），用個人的 Apple Developer Program 帳號，每年 99 美元。第一次打開只問一次要不要開，不用再到「系統設定」放行；每天的簽章是同一個身分，更新後 Keychain 應該不會再問密碼【推論，做好時要試】。不選維持 ad-hoc（Servo 的做法）：不用付錢、不用保管鑰匙，但是每個人第一次都要自己放行。代價是有了要保管的鑰匙（到這裡為止沒有）、開發者的本名會寫在簽章裡，還有每天多等 Apple 一次，它出問題的那天就沒有新版。
 10. **Windows 的等 macOS 做好再做，用 Certum 的開源憑證**（2026-12-28），雲端的那一種，一年 49 歐元。馬上有的好處是 Smart App Control 不會因為沒有簽章就擋下來；SmartScreen 的警告照樣會有，要等這個身分累積信譽。不選 Artifact Signing：個人只限美國和加拿大。不選 SignPath：每次發佈都要人核准，每天自動發的做不到。不選 Microsoft Store：規定瀏覽器要用 Chromium 或 Gecko 的引擎。SSL.com 的個人憑證留作備案：官方支援自動簽，但是一年約 430 美元。買之前要先問 Certum 准不准程式自動登入。比較在 `details.md` 的「Windows 的簽章」。
-11. **macOS 在另一台 CI 的 runner 上簽**（2026-12-28），用 Apple 自己的 `codesign` 和 `notarytool`。編 machopo 的那一台跑過幾百個依賴的 build script，有問題的那一個能留下程式等著偷鑰匙；而撤銷憑證會讓簽過的每一版都打不開。簽的那一台不編譯，刪掉鑰匙之後才試跑 machopo。不選編完接著簽：最簡單，只要一台，但是鑰匙碰得到別人的程式。不選在 Linux 上用 `rcodesign`：不用等第二台 macOS，但是多信任一個第三方工具，dmg 也要換做法。代價是每天要等到兩台 macOS 的 runner；第二台等不到時，「Re-run failed jobs」只重簽，不用重編。沒有簽成、或 Apple 沒有准的那天就沒有新版，和第 8 條一樣。
+11. **macOS 在編它的那一台 runner 上簽**（2026-12-28），打包完接著做，用 Apple 自己的 `codesign` 和 `notarytool`。先選的是另一台只負責簽的 macOS 的 runner，同一天真的簽過一次就改了：那一台連續三次各等 15 分鐘都沒有機器，第四次才有，每天要等兩台的話，很多天不會有新版。代價是鑰匙和別人的程式在同一台：編 machopo 會跑幾百個依賴的 build script，有問題的那一個能留下程式，等簽章時偷走鑰匙，放在最後幾步也擋不住；被偷的話，別人能用我們的身分簽東西，而撤銷憑證會讓簽過的每一版都打不開。只有簽章那一步拿得到鑰匙，Windows 和 Linux 的 job 都不在那個 environment 裡。不選 Intel 的 macOS 的 runner 只負責簽（建議的）：鑰匙碰不到別人的程式，但是還是要等兩台，簽完也不能試跑。不選在 Linux 上用 `rcodesign`：要多信任一個第三方工具，dmg 也要換做法。沒有簽成、或 Apple 沒有准的那天就沒有新版，和第 8 條一樣。比較在 `details.md` 的「macOS 的簽章和 notarization」。
 12. **hardened runtime 的 entitlement 兩個都給**（2026-12-28）：`allow-jit`（V8）和 `allow-unsigned-executable-memory`（wasmtime）。不用改程式，在 runner 上試過；下載檔原本完全沒有 hardened runtime，所以比原本嚴。不選先改我們的 wasmtime 的 fork，讓它用 `MAP_JIT`、拿掉第二個：和 Chromium 的 renderer 一樣嚴，但是要多改 fork、只能在 Mac 上試，簽章會跟著晚。代價是整個執行檔都放寬，Browser 也是：有記憶體漏洞時，寫進一般記憶體的東西可以改成能執行的。
 
 ## 待決定

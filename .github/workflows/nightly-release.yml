@@ -131,6 +131,8 @@ jobs:
             file: machopo-x86_64-unknown-linux-gnu.tar.gz
     runs-on: ${{ matrix.os }}
     timeout-minutes: 350
+    # Only macOS's has the keys to read: the others are in no environment.
+    environment: ${{ matrix.os == 'macos-15' && inputs.sign && 'signing' || '' }}
     env:
       MACHOPO_NIGHTLY: ${{ needs.prepare.outputs.day }}
       MACHOPO_COMMIT: ${{ needs.prepare.outputs.commit }}
@@ -192,6 +194,20 @@ jobs:
           $dumpbin = & $vswhere -latest -products * -find 'VC\Tools\MSVC\**\bin\Hostx64\x64\dumpbin.exe' | Select-Object -Last 1
           & $dumpbin /nologo /dependents target\perf\machopo.exe
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      # Where it was built, though the build scripts of hundreds of crates ran
+      # here, and one of them could have stayed to take the key: whoever has it
+      # signs as us, and to revoke it stops every machopo it has signed from
+      # opening. A machine that only signs is safer, but is one more to wait
+      # for, and most days GitHub had none for it. No other step has the keys.
+      - name: Sign it, and have Apple notarize it (macOS)
+        if: inputs.sign && runner.os == 'macOS'
+        env:
+          MACHOPO_SIGNING_CERTIFICATE: ${{ secrets.MACOS_CERTIFICATE }}
+          MACHOPO_SIGNING_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
+          MACHOPO_NOTARY_KEY: ${{ secrets.NOTARY_KEY }}
+          MACHOPO_NOTARY_KEY_ID: ${{ secrets.NOTARY_KEY_ID }}
+          MACHOPO_NOTARY_ISSUER: ${{ secrets.NOTARY_ISSUER }}
+        run: '"$PYTHON" scripts/dist.py sign "target/dist/${{ matrix.file }}"'
       - name: Try it
         run: '"$PYTHON" scripts/dist.py smoke "target/dist/${{ matrix.file }}"'
       - if: ${{ !cancelled() }}
@@ -203,70 +219,13 @@ jobs:
           retention-days: 7
           overwrite: true
 
-  # On a machine of its own: the one that built it ran the build scripts of
-  # hundreds of crates, and any of them could have stayed to take the key.
-  # Whoever has that signs as us, and to revoke it stops every machopo it has
-  # signed from opening.
-  sign:
-    name: Sign for macOS
-    needs: [prepare, build]
-    if: inputs.sign
-    runs-on: macos-15
-    timeout-minutes: 100
-    environment: signing
-    outputs:
-      sha256: ${{ steps.signed.outputs.sha256 }}
-    defaults:
-      run:
-        shell: bash
-    env:
-      MACHOPO_COMMIT: ${{ needs.prepare.outputs.commit }}
-      FILE: target/dist/machopo-aarch64-apple-darwin.dmg
-    steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
-        with:
-          repository: ${{ job.workflow_repository }}
-          ref: ${{ needs.prepare.outputs.sha }}
-          persist-credentials: false
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
-        with:
-          name: machopo-aarch64-apple-darwin
-          path: target/dist
-      - name: Sign it, and have Apple notarize it
-        env:
-          MACHOPO_SIGNING_CERTIFICATE: ${{ secrets.MACOS_CERTIFICATE }}
-          MACHOPO_SIGNING_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
-          MACHOPO_NOTARY_KEY: ${{ secrets.NOTARY_KEY }}
-          MACHOPO_NOTARY_KEY_ID: ${{ secrets.NOTARY_KEY_ID }}
-          MACHOPO_NOTARY_ISSUER: ${{ secrets.NOTARY_ISSUER }}
-        run: python3 scripts/dist.py sign "$FILE"
-      # Only now does anything that was built run here: the keys are gone.
-      - name: Try it
-        run: python3 scripts/dist.py smoke "$FILE"
-      - name: Which file it is
-        id: signed
-        run: echo "sha256=$(shasum -a 256 "$FILE" | cut -d ' ' -f 1)" | tee -a "$GITHUB_OUTPUT"
-      # Beside the one it was made from, which this job starts from again when
-      # it is run again.
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        with:
-          name: signed-aarch64-apple-darwin
-          path: ${{ env.FILE }}
-          if-no-files-found: error
-          retention-days: 7
-          overwrite: true
-
   # Only when every platform's is there, and as one: a release that is seen
   # has all of its files. This job alone may write to the repository, so it
   # runs nothing of machopo's.
   publish:
     name: Publish
-    needs: [prepare, build, sign]
-    # `sign` is skipped where nothing is signed, and a job that needs one that
-    # was skipped is too, unless it says itself what it needs.
-    if: >-
-      ${{ !cancelled() && inputs.publish && needs.build.result == 'success'
-      && needs.sign.result == (inputs.sign && 'success' || 'skipped') }}
+    needs: [prepare, build]
+    if: inputs.publish
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     permissions:
@@ -283,20 +242,8 @@ jobs:
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
-          pattern: "{sources,machopo-*}"
           path: files
           merge-multiple: true
-      - if: inputs.sign
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
-        with:
-          name: signed-aarch64-apple-darwin
-          path: files
-      - name: Whether macOS's is the signed one
-        if: inputs.sign
-        working-directory: files
-        env:
-          SIGNED: ${{ needs.sign.outputs.sha256 }}
-        run: echo "$SIGNED  machopo-aarch64-apple-darwin.dmg" | sha256sum --check --strict
       - name: Whether every file is there
         working-directory: files
         run: |

@@ -96,8 +96,9 @@ Notarization 要求 hardened runtime（Apple 的「Notarizing macOS software bef
 
 | | 鑰匙碰得到什麼 | macOS 的 runner | 工具 |
 | --- | --- | --- | --- |
-| 編它的 job 的最後幾步 | 同一台機器剛跑過幾百個依賴的 build script，其中一個有問題就能留下程式等著偷 | 一台 | Apple 的 `codesign`、`notarytool` |
-| 另一台 macOS 的 runner | 只有我們的簽章腳本，不編譯、不執行別人的程式 | 兩台，等不到的機會變多；重跑時只重簽，不用重編 | 同上 |
+| 編它的 job 的最後幾步（選的） | 同一台機器剛跑過幾百個依賴的 build script，其中一個有問題就能留下程式等著偷 | 一台 | Apple 的 `codesign`、`notarytool` |
+| 另一台 macOS 的 runner | 只有我們的簽章腳本，不編譯、不執行別人的程式 | 兩台，等不到的機會變多（2026-12-28 試的那次，四次有三次等不到）；重跑時只重簽，不用重編 | 同上 |
+| Intel 的 macOS 的 runner（`macos-15-intel`） | 同上 | 一台 arm64 的、一台 Intel 的；沒有在我們的 repo 試過好不好等。支援到 2027 年 8 月，之後有 `macos-26-intel` | 同上；簽完不能試跑，machopo 是 arm64 的 |
 | Linux 的 runner | 同上 | 一台 | `rcodesign`（第三方；Mozilla 的簽章服務用它送 notarization）。Linux 上沒有 `hdiutil`：dmg 要用另外的工具做，或改成 zip，網址和下載頁跟著改 |
 
 ## Windows 的簽章

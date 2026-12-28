@@ -22,9 +22,9 @@ renderer crashed is a fine screenshot, of "This page crashed".
 
 `sign` puts our signature (a Developer ID) in place of no one's on the
 `Machopo.app` in a `.dmg`, has Apple notarize it, and only then writes it
-over the one it was given. It builds and runs nothing, and what it needs is
-in the environment (`SIGNING` below), so that it can be done on a machine
-that no one else's code has run on.
+over the one it was given. What it needs is in the environment (`SIGNING`
+below), for this command alone: nothing that builds or tries machopo is to be
+given it.
 
 `sources` packs machopo's and our FFmpeg's, which the LGPL has us give out in
 the place the downloads are given out in.
