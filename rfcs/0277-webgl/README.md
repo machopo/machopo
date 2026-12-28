@@ -221,7 +221,7 @@ renderer 只記它本來就得記的，其他的問 GPU process（WebKit 的做�
 
 各段開始前：
 
-- 第 3 段：WebGL 2 的擴充裡不做哪些；`drawingBufferColorSpace`、`unpackColorSpace` 的 `display-p3` 和浮點數的畫布做不做。
+- 第 3 段：WebGL 2 的擴充裡不做哪些；`drawingBufferColorSpace`、`unpackColorSpace` 的 `display-p3` 和浮點數的畫布（`drawingBufferStorage()`）做不做。
 - 第 5 段：記憶體的上限；一個網站弄壞幾次、多久之內就不給；Khronos 的測試要過到什麼程度才預設打開。
 
 ## 之後的可能

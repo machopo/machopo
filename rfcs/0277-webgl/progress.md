@@ -387,8 +387,8 @@
 | 沒過的 | 原因 |
 | --- | --- |
 | 用 WebGL 2 的 3 個測試，和 `idlharness` 裡 WebGL 2 的部分 | 第 3 段 |
-| `idlharness`：`WebGLRenderingContext` 沒有 `drawingBufferColorSpace`、`unpackColorSpace` | 第 3 段開始前決定 |
-| `drawingBufferToneMapping`、`drawingBufferFormat`、`drawingBufferStorage` | Chromium 也關著（`RuntimeEnabled`），不做 |
+| `idlharness`：`WebGLRenderingContext` 沒有 `drawingBufferColorSpace`、`unpackColorSpace`、`drawingBufferFormat`、`drawingBufferStorage` | 第 3 段開始前決定；Chrome 160 都有 |
+| `drawingBufferToneMapping` | Chromium 也關著（`WebGLToneMapping` 還是 `experimental`），不做 |
 | `label`；`idlharness` 說有兩個成員同名 | 2f 說過；後一個是測試自己的，每個瀏覽器都一樣 |
 
 第 5 段預設打開時加進 `tests/wpt/include.txt`。

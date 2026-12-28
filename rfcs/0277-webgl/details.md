@@ -192,6 +192,26 @@ A 的兩個地方要小心：
 
 - **量 GPU 時間的那一個誰給**：Chromium 給（`gpu_driver_bug_list.json` 的 256，「有 site isolation 的平台」）；Firefox 要 `webgl.enable-privileged-extensions`；WebKit 的 `WebGLTimerQueriesEnabled` 預設是關的。MapLibre、Babylon.js、deck.gl 都拿了它，20 秒裡沒有開始過一次量測。
 
+- **WebGL 2 的 40 個**（2026-12-29 照原始碼數的）：和 WebGL 1 共用 23 個，只有 WebGL 2 有的 17 個。
+
+| 只有 WebGL 2 有的 | Chromium | Firefox | WebKit |
+| --- | --- | --- | --- |
+| `EXT_color_buffer_float`、`EXT_texture_norm16`、`OES_draw_buffers_indexed`、`WEBGL_provoking_vertex` | 有 | 有 | 有 |
+| `EXT_conservative_depth`、`EXT_render_snorm`、`NV_shader_noperspective_interpolation`、`OES_sample_variables`、`OES_shader_multisample_interpolation`、`WEBGL_clip_cull_distance`、`WEBGL_render_shared_exponent`、`WEBGL_stencil_texturing` | 有 | 沒有 | 有 |
+| `OVR_multiview2` | 有 | 有 | 沒有 |
+| `WEBGL_shader_pixel_local_storage` | 有 | 沒有 | 沒有 |
+| `EXT_disjoint_timer_query_webgl2` | 有 | 預設關 | 預設關 |
+| `WEBGL_draw_instanced_base_vertex_base_instance`、`WEBGL_multi_draw_instanced_base_vertex_base_instance`（草案） | 預設關 | 沒有 | 預設關 |
+
+- **`OVR_multiview2`** 一次畫兩隻眼睛的畫面，three.js 只在 WebXR 時用。
+- **`WEBGL_shader_pixel_local_storage`** 讓 shader 讀寫自己那一點之前畫的東西，不用先存成 texture。Khronos 2026-08-20 才通過，之前是草案。Rive（向量動畫的函式庫）2.61.0 會用，但只在顯示卡的名稱開頭是 `ANGLE (Apple,`、而且它是 coherent 時才問，沒有時改用 MSAA。
+- Rive 用它快多少（2026-12-29，這台的 Radeon，Chrome 160，1920 × 1080，不等螢幕更新，各量兩次；顯示卡的名稱換成 Apple 的，Rive 才會用）：
+
+| 動畫 | 有 | 沒有 |
+| --- | --- | --- |
+| `vehicles.riv` | 每秒 1,120–1,135 張 | 412–414 張 |
+| `marty.riv` | 606–615 張 | 140–143 張 |
+
 ## Khronos 的 WebGL 測試
 
 - 2026-12-23 的 commit `2b9666b`：`sdk/tests` 有 5,224 個檔案、約 21 MB，其中 3,069 頁 HTML（`conformance` 964、`conformance2` 1,186、`deqp` 885）。
