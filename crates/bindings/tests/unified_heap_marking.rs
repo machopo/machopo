@@ -78,6 +78,13 @@ fn v8_marks_incrementally() -> bool {
     })
 }
 
+/// Ends the marking V8 may have started as it made the isolate, before the
+/// heap was registered: the heap is no part of it, and it takes a debug V8
+/// some 220 rounds of garbage to end it, before one of the heap can start.
+fn finish_marking_without_the_heap(isolate: &mut v8::Isolate) {
+    isolate.request_garbage_collection_for_testing(v8::GarbageCollectionType::Full);
+}
+
 fn setup() -> Env {
     bindings::initialize_with_flags(FLAGS);
     let mut data = V8PerIsolateData::new();
@@ -311,6 +318,7 @@ fn dropping_the_registration_finishes_the_marking_that_runs() {
     }
     let mut env = setup();
     let node = env.push(1, None);
+    finish_marking_without_the_heap(env.data.isolate());
     for _ in 0..200 {
         if env.heap.borrow().is_marking() {
             break;
@@ -409,6 +417,7 @@ fn dropping_the_state_finishes_the_marking_that_runs() {
         bindings::isolate_state_mut::<StateHeap>(data.isolate())
             .is_some_and(|state| state.heap.is_marking())
     };
+    finish_marking_without_the_heap(data.isolate());
     for _ in 0..200 {
         if marking(&mut data) {
             break;

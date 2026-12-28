@@ -72,6 +72,10 @@
 - **macOS 要另外連結兩樣東西**，不然 `bindings` 和 `dom_js` 的測試編不出來（`details.md` 的「macOS 上的連結」）。用到其中一樣的 `toHex` 在有 SME2 的 M4 上試過：`perf` 的 `machopo` 的 renderer 裡，19 種長度（0 到 1,000,003）、3 種起點，結果都對，`fromHex` 轉得回來。
 - **Windows 上找到一個 RFC 0274 留下的問題**，和 V8 無關：畫面全部是壞的 H.264，Linux 的解碼器說出錯，Media Foundation 什麼都不說，網頁於是以為播得了。改成送完了、一張都沒有解出來過，就是檔案壞了；中間壞幾包照舊跳過去。
 - **`unified_heap_marking` 的 `a_chain_of_wrappers_through_incremental_markings`** 在 debug 的 V8 上失敗過，都是測試自己的假設：3,000 個節點不一定夠長到標記中途還在加，改成一直加到標記結束；等第二次標記只等 200 輪，在 M4 上中位數就要 193 輪（111 次有 3 次不夠），改成 2,000 輪，之後 99 次都過。
+- **merge 之後的 GC 測試**（CI，2026-12-28，`507389a4`）：`matrix` 五組設定都過，包括前一天 15.2 在 `main` 上當掉的那組（`cppheap-pointer-table-inl.h` 的 `DCHECK`）。`fuzz` 兩份都停在沒有設定的那一次，還沒開始 fuzz：`dropping_the_state_finishes_the_marking_that_runs` 等不到標記開始。
+  - **原因是測試的假設**：16.0 在 `--stress-incremental-marking` 底下，isolate 一建好就可能開始第一次標記，比登記 DOM 的 heap 早。那次標記不含這個 heap，debug 的 V8 要約 223 輪的垃圾才結束，測試只等 200 輪。這台的 debug V8 上，機器忙時 100 次有 54 次失敗。`dropping_the_registration_finishes_the_marking_that_runs` 也一樣。
+  - **改法**：登記之後先做一次完整的 GC，結束那次標記。之後 1,932 次（debug 932、release 1,000）都過；`bindings` 和 `dom_js` 在 4 個 CPU 上同時跑五份，各 1,252 項都過。
+  - **平常的執行不受影響**：登記的時候 heap 是空的；標記中建立的參照，V8 當場就標成活的（`TracedHandles::Create` 的 `needs_black_allocation`），那次標記不會收掉。
 - **平常的網站**：`perf` 的 `machopo` 開真的視窗，用腳本操作、看截圖，沒有人用手逛過。兩台都沒有當掉、沒有停住的，和 `main` 做一樣的操作，畫面一樣。
   - Windows：維基百科（中、英）、Hacker News、GitHub、rust-lang.org、doc.rust-lang.org、MDN、BBC News、DuckDuckGo、OpenStreetMap、three.js、React、Excalidraw、python.org，載入之後捲動；DuckDuckGo 打字搜尋、上一頁，OpenStreetMap 拖曳和縮放，sql.js（WebAssembly）跑查詢；把 200 個 1 MB 的 buffer 交給 `structuredClone`，壓縮再解開，內容都對。
   - macOS：維基百科、Hacker News、GitHub、MDN、BBC、Rust 的文件、Apple、YouTube，載入、捲動、點一個連結。
