@@ -547,39 +547,44 @@ mod tests {
     fn a_new_picture_is_transparent_whatever_its_memory_had() {
         let _gpu = drawing_tests::gpu();
         let mut viz = Viz::new();
-        let images = Arc::clone(&viz.images);
-        let (before, after) = with_angle(move |display| {
-            let pictures = Pictures::new(display, images);
-            let mut context = display.create_context(WebGl::Two).unwrap();
-            let mut gl = display.make_current(&mut context).unwrap();
-            let [before, mut after] = [7, 9].map(|blue| {
-                let picture = pictures.next(&mut gl, SIZE).unwrap();
-                draw(&mut gl, &picture, blue);
-                picture
+        for webgl in [WebGl::One, WebGl::Two] {
+            let images = Arc::clone(&viz.images);
+            let (before, after) = with_angle(move |display| {
+                let pictures = Pictures::new(display, images);
+                let mut context = display.create_context(webgl).unwrap();
+                let mut gl = display.make_current(&mut context).unwrap();
+                let [before, mut after] = [7u8, 9].map(|blue| {
+                    let picture = pictures.next(&mut gl, SIZE).unwrap();
+                    onto(&mut gl, picture.texture());
+                    gl.clear_color(1.0, 0.0, f32::from(blue) / 255.0, 1.0);
+                    gl.clear(gl::GL_COLOR_BUFFER_BIT);
+                    picture
+                });
+                gl.finish();
+                let bound = gl.create_texture();
+                gl.bind_texture(gl::GL_TEXTURE_2D, bound);
+                after.texture = as_new(&mut gl, &after.shared);
+                assert_eq!(gl.get_error(), gl::GL_NO_ERROR);
+                // The page's own texture is the one that it still has.
+                let (rgba, byte) = (gl::GL_RGBA, gl::GL_UNSIGNED_BYTE);
+                let own = Some(&[1, 2, 3, 255][..]);
+                gl.tex_image_2d(gl::GL_TEXTURE_2D, 0, rgba as i32, 1, 1, 0, rgba, byte, own);
+                assert_eq!(gl.get_error(), gl::GL_NO_ERROR);
+                onto(&mut gl, bound);
+                let mut pixel = [0; 4];
+                gl.read_pixels(0, 0, 1, 1, rgba, byte, &mut pixel);
+                assert_eq!(pixel, [1, 2, 3, 255]);
+                [before, after]
+                    .map(|picture| pictures.show(&mut gl, picture).unwrap())
+                    .into()
             });
-            gl.finish();
-            let bound = gl.create_texture();
-            gl.bind_texture(gl::GL_TEXTURE_2D, bound);
-            after.texture = as_new(&mut gl, &after.shared);
-            assert_eq!(gl.get_error(), gl::GL_NO_ERROR);
-            // The page's own texture is the one that it still has.
-            let (rgba, byte) = (gl::GL_RGBA, gl::GL_UNSIGNED_BYTE);
-            let own = Some(&[1, 2, 3, 255][..]);
-            gl.tex_image_2d(gl::GL_TEXTURE_2D, 0, rgba as i32, 1, 1, 0, rgba, byte, own);
-            assert_eq!(gl.get_error(), gl::GL_NO_ERROR);
-            onto(&mut gl, bound);
-            let mut pixel = [0; 4];
-            gl.read_pixels(0, 0, 1, 1, rgba, byte, &mut pixel);
-            assert_eq!(pixel, [1, 2, 3, 255]);
-            [before, after]
-                .map(|picture| pictures.show(&mut gl, picture).unwrap())
-                .into()
-        });
-        assert!(viz.pixels(&before) == drawn(7));
-        let nothing = [50, 100, 200, 255];
-        let [red, green, blue, _] = nothing;
-        let seen = viz.pixels_over(&after, Color::rgb(red, green, blue));
-        assert!(seen.iter().all(|pixel| *pixel == nothing), "{:?}", seen[0]);
+            let seen = viz.pixels(&before);
+            assert!(seen.iter().all(|pixel| *pixel == [255, 0, 7, 255]));
+            let nothing = [50, 100, 200, 255];
+            let [red, green, blue, _] = nothing;
+            let seen = viz.pixels_over(&after, Color::rgb(red, green, blue));
+            assert!(seen.iter().all(|pixel| *pixel == nothing), "{:?}", seen[0]);
+        }
     }
 
     /// Of a size that isn't drawn any more, or of a device that is gone, none is kept.

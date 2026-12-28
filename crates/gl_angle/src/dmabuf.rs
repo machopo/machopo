@@ -209,6 +209,9 @@ impl Current<'_> {
     pub fn create_texture_in(&mut self, dmabuf: &Dmabuf<'_>) -> Result<u32, Error> {
         let attributes = dmabuf.attributes()?;
         self.request_extension(c"GL_EXT_clear_texture");
+        // Without it WebGL 1 has no format of so many bits, and what is of one can't be
+        // cleared. A page's own textures are still of none.
+        self.request_extension(c"GL_EXT_texture_storage");
         // SAFETY: a dmabuf has no buffer, and all of it is in the list, which ends with
         // `EGL_NONE`. The file is open that long, and ANGLE has one of its own from then
         // on.
