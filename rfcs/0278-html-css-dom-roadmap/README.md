@@ -43,6 +43,7 @@ WPT 的全量量測（2026-12-27）是 38,106／69,208 個檔（55.1%），`css/
   - `background-clip` 沒有 `text`、沒有 `conic-gradient()`：C1；`grid` shorthand、`safe`／`unsafe`、`env()`：C2；subgrid：B10。
   - `overflow-clip-margin`：C4。沒有 `@import`：C8。沒有 `@starting-style`、`animation-composition`、`interpolate-size`：C7。沒有 scroll-driven animation：B8。
   - pseudo-element 只有那幾個：`::file-selector-button` 是 H2，其他的是 R1。CSS Typed OM：R3。
+  - 「白名單裡沒有、別條也沒有寫到的」：多欄和分段是 B3、B4，`writing-mode` 和 `text-orientation` 是 B1，anchor positioning 是 B7，scroll snap 是 C5，`overscroll-behavior` 是 C4，`background-blend-mode` 是 C3，`shape-outside` 和 motion path 是 R2，`initial-letter` 是 R4，`text-box` 不在這份裡，其他的是 C2。
 - 「Layout」：
   - 「Inline 元素不會變成 stacking context」和相關的幾條（containing block、`z-index`）：C6。
   - `content` 沒有 quote、`url()`、替代文字，`list-style-image` 只收 `none`：C1、C2。
@@ -51,10 +52,10 @@ WPT 的全量量測（2026-12-27）是 38,106／69,208 個檔（55.1%），`css/
 - 「圖片」：破圖的圖示和 `alt`：H1；image map：R6。
 - 「Paint 和 raster」：`text-decoration-skip-ink`、`-webkit-text-stroke`：C1；`text-emphasis`：R4。
 - 「Parser 和載入」：沒有 Trusted Types：D5；沒有 preload scanner：D3。
-- 「Bindings 和 DOM API」：沒有 Resource Timing：D1；`<details>`、`<object>`、`<embed>`、`<marquee>` 是 `HTMLElement`：H1、R6；`<input>` 的檔案、日期、顏色：H2、H3；`relList` 只認得兩種：D3；沒有 `ElementInternals`：R8；`::part()`：R1；`execCommand`、`designMode`：R9。
+- 「Bindings 和 DOM API」：「沒有的 API」那一條裡，`Notification`、`checkVisibility()`、`caretPositionFromPoint()`、ARIA 的 reflection 是 D2，Web Locks 和 `scheduler` 是 D6，`startViewTransition()` 是 B5，XPath 是 R10，其他的不在這份裡；沒有 Resource Timing：D1；`<details>`、`<object>`、`<embed>`、`<marquee>` 是 `HTMLElement`：H1、R6；`<input>` 的檔案、日期、顏色：H2、H3；`relList` 只認得兩種：D3；沒有 `ElementInternals`：R8；`::part()`：R1；`execCommand`、`designMode`：R9。
 - 「事件」：`beforeunload` 從來不分派：H4；沒有拖放：R7。「捲動」的文字編輯那一條：沒有非同步的 `navigator.clipboard` 是 D2。「網路」的 cookie 那一條：沒有通用的 `navigator.permissions` 是 D2。
 
-盤點時另外找到限制文件漏寫和過期的幾處，列在 `details.md` 的「限制文件要改的」，這份沒有改它們。
+盤點時找到限制文件漏寫和過期的幾處，已經改了（`details.md` 的「限制文件改了什麼」）。
 
 ## 設計概要
 

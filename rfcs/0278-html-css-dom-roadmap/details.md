@@ -182,16 +182,12 @@ machopo 收的 property，和使用率到某個門檻的比：
 - **subgrid**：taffy 0.14 不支援（RFC 0003 記的），現在的 fork 沒有重查。
 - **declarative shadow DOM**：parser 已經會做，不在這份的清單裡。
 
-## 限制文件要改的
+## 限制文件改了什麼
 
-盤點時找到 `docs/limitations.md` 和實際不同的地方。這份沒有改它們：
+盤點時找到 `docs/limitations.md` 和實際不同的地方，2026-12-28 都改了：
 
-過期的：
-
-- **declarative shadow DOM**：「Parser 和載入」兩處、「Bindings 和 DOM API」兩處說沒有；實測 `<template shadowrootmode=open>` 會掛上 shadow root，`HTMLTemplateElement` 也有 `shadowRootMode`。
-- **`pagehide`、`unload`**：「事件」的 event handler 那一條說從來不分派；「Bindings 和 DOM API」的那一條說離開文件時會發，程式碼也是（`crates/dom_api/src/lifecycle.rs`）。
-
-漏寫的：沒有 `Notification`、Web Locks、`scheduler`、URLPattern、`checkVisibility()`、`caretPositionFromPoint()` 和 `caretRangeFromPoint()`、ARIA 屬性的 reflection（`element.ariaLabel`）。
+- **拿掉過期的**：declarative shadow DOM 的四處（parser、`setHTMLUnsafe()`、`getHTML()` 和 `shadowRootMode` 這些屬性都有，`dom_js` 和 `html` 有測試）；「從來不分派」的事件裡的 `pagehide`、`unload`（實測離開頁面時會發；`pageshow` 真的不發，留著）。
+- **補上漏寫的**：「Style」一條，列白名單裡沒有、別條也沒有寫到的 property；「Bindings 和 DOM API」一條，列不存在的 API。
 
 ## 和 2026-12-28 口頭估的差別
 
