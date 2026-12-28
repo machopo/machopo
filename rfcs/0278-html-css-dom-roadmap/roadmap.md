@@ -14,7 +14,7 @@
 
 | 代號 | RFC | 範圍 | 規模 | 依賴 | 主要動到 |
 | --- | --- | --- | --- | --- | --- |
-| D1 | Resource Timing | 子資源的 `PerformanceResourceTiming`（window 和 worker）、`clearResourceTimings()`、`setResourceTimingBufferSize()` 和 buffer 滿的事件、`Timing-Allow-Origin`、`Server-Timing`、`PerformanceObserver` 的 `resource` | M | — | `net`、`protocol`、`renderer`、`dom_api` |
+| D1：[RFC 0279](../0279-resource-timing/README.md) | Resource Timing | 子資源的 `PerformanceResourceTiming`（window 和 worker）、`clearResourceTimings()`、`setResourceTimingBufferSize()` 和 buffer 滿的事件、`Timing-Allow-Origin`、`Server-Timing`、`PerformanceObserver` 的 `resource` | M | — | `net`、`protocol`、`renderer`、`dom_api` |
 | D2 | 權限、剪貼簿和常被直接呼叫的小 API | `navigator.permissions.query()`、`Notification.permission`（一律拒絕，不顯示通知）、`navigator.clipboard` 的文字、`navigator.storage.estimate()`、`checkVisibility()`、`caretPositionFromPoint()`、ARIA 屬性的 reflection | S–M | — | `dom_api`、`browser`、`protocol` |
 | C1 | 繪圖的小件 | `background-clip: text` 和它的 `-webkit-` 別名、`conic-gradient()`、`border-image` 畫出來、`list-style-image`、`content: url()` 和替代文字、`image-rendering`、`text-decoration-skip-ink`、`-webkit-text-stroke`、`background-attachment: fixed` | M | — | `css`、`computed_style`、`paint`、`raster` |
 | C2 | 值和文字的小件 | `env()`、`zoom`、`will-change`（containing block、stacking context 和 `@supports`）、`quotes` 和 `open-quote`、`text-wrap-style`、`text-align-last`、`line-break`、`grid` shorthand、`safe`／`unsafe`、`float: inline-start`、`field-sizing`、`accent-color`、字型的 `size-adjust` 和度量的 override、只要收下的（`touch-action`、`print-color-adjust`） | M | — | `css`、`computed_style`、`style_resolver`、`layout`、`text` |
@@ -76,11 +76,7 @@
 
 ### 每一份開始時要定的（先記下來）
 
-- **D1**：
-  - 時間在哪裡量：`net` 量連線的時間，renderer 只知道自己開始和收完。導覽的已經有一條路，子資源的要不要用同一個型別。
-  - 跨源、沒有 `Timing-Allow-Origin` 的在哪一側把時間清成 0：放 Browser 的話，renderer 根本拿不到（照「只給該看的」的規則）。
-  - 從快取和 `data:`、`blob:` 來的算不算 entry；CSS 的子資源、iframe 各算誰的。
-  - 每個子資源多一則訊息或多幾個欄位：開始時量頁面載入多花多少。
+- **D1**：定好了，在 [RFC 0279](../0279-resource-timing/README.md) 的「已決定的事項」。
 - **D2**：每個 API 各回答什麼：`permissions.query()` 對 machopo 沒有的功能回 `denied` 還是 `prompt`；讀剪貼簿要不要問使用者；`storage.estimate()` 照規範會洩漏大小，加多少雜訊。
 - **C1**：`background-clip: text` 走「把字當遮罩」還是「用漸層直接填字」（前者和 C3 共用，後者快但只蓋得到簡單的情形）；`skip-ink` 的斷開在 layout 還是 paint 算。
 - **C2**：`zoom` 影響每一個長度，在 computed style 套還是 layout 套；`env()` 的值固定是 0 和它的 fallback（桌面沒有 safe area），還是留給之後的平台。
