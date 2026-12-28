@@ -1909,6 +1909,19 @@ pub trait Front: DictFront {
             "a front end binding `DOMMatrixReadOnly.toFloat64Array` returns a Float64Array"
         )
     }
+    /// A new plain object of `members`, those that are objects as their
+    /// wrappers (`toJSON()` of `Performance` and its entries).
+    fn finish_json_object(&mut self, members: Vec<(&'static str, PendingJson)>) {
+        const { assert!(Self::STUBS, "a front end with no stubs reaches one") };
+        let _ = members;
+        unreachable!("a front end binding a `toJSON()` of objects makes its object")
+    }
+    /// As `finish_frozen_objects`, a new array each time.
+    fn finish_new_frozen_objects(&mut self, objects: Vec<(ObjectRoot, usize)>) {
+        const { assert!(Self::STUBS, "a front end with no stubs reaches one") };
+        let _ = objects;
+        unreachable!("a front end binding a member giving a frozen array makes it")
+    }
     /// A plain `{ p1, p2, p3, p4 }` object whose values are the `[SameObject]`
     /// `DOMPoint` wrappers (`DOMQuad.toJSON`).
     fn finish_quad_json(&mut self, points: [ObjectRoot; 4]) {
@@ -10765,6 +10778,30 @@ impl<I: Interface> RetType for FrozenArray<I> {
     }
 }
 
+/// As `FrozenArray<I>`, a new array each time, as Blink makes one of a
+/// `HeapVector` (`serverTiming`): its objects are the same.
+pub struct NewFrozenArray<I>(PhantomData<I>);
+
+impl<I: Interface> RetType for NewFrozenArray<I> {
+    const DESC: TypeDesc = TypeDesc::FrozenArray(I::DESC.name);
+    type Ret<'gc> = Vec<<I::Object as ObjectType>::Ref<'gc>>;
+    no_prepared!();
+    type Pending<F: FrontTypes> = Vec<(ObjectRoot, usize)>;
+
+    fn give<'gc, O: OpFront>(
+        _: &mut O,
+        cx: &ApiCx<'_, 'gc>,
+        value: Self::Ret<'gc>,
+    ) -> Vec<(ObjectRoot, usize)> {
+        rooted_objects::<I>(cx, value)
+    }
+
+    #[inline(always)]
+    fn finish<F: Front>(front: &mut F, objects: Vec<(ObjectRoot, usize)>) {
+        front.finish_new_frozen_objects(objects);
+    }
+}
+
 /// The document whose realm a new wrapper of `object` is made in (HTML's
 /// relevant realm; Blink makes a wrapper in its holder's creation
 /// context): a node's, and that of the node a collection, a node's
@@ -10794,6 +10831,7 @@ pub fn realm_document<'gc>(cx: &dom::Cx<'_, 'gc>, object: ObjectRef<'gc>) -> Opt
         ObjectRef::Geolocation(geolocation) => Some(cx.geolocation_window(geolocation)),
         ObjectRef::WakeLock(wake_lock) => Some(cx.wake_lock_window(wake_lock)),
         ObjectRef::PerformanceTiming(timing) => Some(cx.performance_timing_window(timing)),
+        ObjectRef::PerformanceServerTiming(timing) => cx.server_timing_window(timing),
         ObjectRef::PerformanceEntry(entry) => cx.performance_entry_window(entry),
         ObjectRef::EventTarget(target) if cx.is_performance(target) => {
             cx.performance_window(target)
@@ -11102,6 +11140,9 @@ pub fn interface_of<'gc>(cx: &ApiCx<'_, 'gc>, object: ObjectRef<'gc>) -> usize {
                 const { crate::declare::interface_index("PerformanceTimingConfidence") }
             }
         },
+        ObjectRef::PerformanceServerTiming(_) => {
+            const { crate::declare::interface_index("PerformanceServerTiming") }
+        }
         ObjectRef::PerformanceObserver(_) => {
             const { crate::declare::interface_index("PerformanceObserver") }
         }
@@ -11325,6 +11366,16 @@ impl DomStr<'_> {
     /// allocated).
     pub fn fresh(text: impl Into<std::borrow::Cow<'static, str>>) -> Self {
         Self::Fresh(text.into())
+    }
+
+    /// Its text, for a result that has it inside another value.
+    fn into_string(self) -> String {
+        match self {
+            Self::Owned(string) => string.to_str().into_owned(),
+            Self::InPlace(string) => string.borrow().to_str().into_owned(),
+            Self::Name(id) => names::string(id).to_str().into_owned(),
+            Self::Fresh(text) => text.into_owned(),
+        }
     }
 
     /// Always inlined: one call a string getter, into the front end's own
@@ -12666,6 +12717,97 @@ impl RetType for QuadJson {
     }
 }
 
+/// A member of what `toJSON()` gives (`JsonObject`).
+pub enum JsonMember<'gc> {
+    Value(DictValue),
+    /// One that stays what it is: its own `toJSON()` is `JSON.stringify()`'s
+    /// to call.
+    Object(ObjectRef<'gc>),
+    /// A `FrozenArray` of such.
+    Objects(Vec<ObjectRef<'gc>>),
+}
+
+impl From<f64> for JsonMember<'_> {
+    fn from(value: f64) -> Self {
+        Self::Value(DictValue::Number(value))
+    }
+}
+
+impl From<u32> for JsonMember<'_> {
+    fn from(value: u32) -> Self {
+        f64::from(value).into()
+    }
+}
+
+impl From<DomStr<'_>> for JsonMember<'_> {
+    fn from(value: DomStr<'_>) -> Self {
+        Self::Value(DictValue::String(value.into_string()))
+    }
+}
+
+/// An attribute that is always `null`.
+impl From<()> for JsonMember<'_> {
+    fn from((): ()) -> Self {
+        Self::Value(DictValue::Null)
+    }
+}
+
+impl<'gc> From<Gc<'gc, dom::PerformanceTiming>> for JsonMember<'gc> {
+    fn from(object: Gc<'gc, dom::PerformanceTiming>) -> Self {
+        Self::Object(object.into())
+    }
+}
+
+impl<'gc> From<Vec<Gc<'gc, dom::PerformanceServerTiming>>> for JsonMember<'gc> {
+    fn from(objects: Vec<Gc<'gc, dom::PerformanceServerTiming>>) -> Self {
+        Self::Objects(objects.into_iter().map(ObjectRef::from).collect())
+    }
+}
+
+/// A `JsonMember` once the operation is over (each object with its
+/// interface).
+pub enum PendingJson {
+    Value(DictValue),
+    Object(ObjectRoot, usize),
+    Objects(Vec<(ObjectRoot, usize)>),
+}
+
+/// WebIDL's default `toJSON()`'s object, in the order its members are given.
+pub struct JsonObject;
+
+impl RetType for JsonObject {
+    const DESC: TypeDesc = TypeDesc::Any;
+    type Ret<'gc> = Vec<(&'static str, JsonMember<'gc>)>;
+    no_prepared!();
+    type Pending<F: FrontTypes> = Vec<(&'static str, PendingJson)>;
+
+    fn give<'gc, O: OpFront>(
+        _: &mut O,
+        cx: &ApiCx<'_, 'gc>,
+        members: Self::Ret<'gc>,
+    ) -> Vec<(&'static str, PendingJson)> {
+        let root = |object| (cx.root_object(object), interface_of(cx, object));
+        let pending = |member| match member {
+            JsonMember::Value(value) => PendingJson::Value(value),
+            JsonMember::Object(object) => {
+                let (root, interface) = root(object);
+                PendingJson::Object(root, interface)
+            }
+            JsonMember::Objects(objects) => {
+                PendingJson::Objects(objects.into_iter().map(root).collect())
+            }
+        };
+        members
+            .into_iter()
+            .map(|(name, member)| (name, pending(member)))
+            .collect()
+    }
+
+    fn finish<F: Front>(front: &mut F, members: Vec<(&'static str, PendingJson)>) {
+        front.finish_json_object(members);
+    }
+}
+
 /// Result payload of `TextEncoder.encodeInto`: bytes to write into arg 1 plus
 /// `{ read, written }` counts.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -13248,9 +13390,9 @@ marked_objects! {
     /// `GeolocationPosition`'s and `GeolocationCoordinates`': none is made
     /// (machopo has no position), so the front end's check stops every call.
     NoPositionObject: dom::GeolocationPositionError, no_position, "a geolocation position", GeolocationPositionError;
-    /// An interface none of whose objects is made (`PerformanceServerTiming`,
-    /// `NotRestoredReasons`: machopo has no server timing or back-forward
-    /// cache): the front end's check stops every call.
+    /// An interface none of whose objects is made (`NotRestoredReasons`:
+    /// machopo has no back-forward cache): the front end's check stops every
+    /// call.
     NoObject: dom::GeolocationPositionError, no_position, "an object", GeolocationPositionError;
 }
 
@@ -13724,6 +13866,20 @@ impl ObjectType for dom::PerformanceObserverEntryList {
 
     fn object<'gc>(object: Self::Ref<'gc>) -> ObjectRef<'gc> {
         ObjectRef::PerformanceObserverEntryList(object)
+    }
+}
+
+impl ObjectType for dom::PerformanceServerTiming {
+    type Ref<'gc> = Gc<'gc, dom::PerformanceServerTiming>;
+
+    #[inline]
+    fn this<'gc, O: OpFront>(op: &mut O, cx: &ApiCx<'_, 'gc>, _: usize) -> Self::Ref<'gc> {
+        op.this_as::<dom::PerformanceServerTiming>(cx)
+            .expect("the front end's checks: `this` is a server timing")
+    }
+
+    fn object<'gc>(object: Self::Ref<'gc>) -> ObjectRef<'gc> {
+        ObjectRef::PerformanceServerTiming(object)
     }
 }
 

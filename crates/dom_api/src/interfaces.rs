@@ -41,13 +41,13 @@ use crate::typed::{
     IdbRequestObject, IdbRequestResult, IdbRequestSource, IdbStoreNames, IdbTransactionObject,
     IdbUtf16, IdbVersionChangeEventObject, IdleRequestCallback, ImageBitmapSource,
     InputEventObject, IntersectionObserverCallback, IntersectionObserverEntryInitArg,
-    IntersectionObserverInitArg, IsNull, JsonData, KeyboardEventObject, Keyframes,
+    IntersectionObserverInitArg, IsNull, JsonData, JsonObject, KeyboardEventObject, Keyframes,
     LegacyNullToEmptyString, LongDefaultMinusOne, LongDefaultOne, MeasureStart,
     MediaQueryListEventObject, MediaQueryListObject, MediaSourceObject, MessageEventObject,
     MessageEventSource, MessagePortObject, MessagePorts, MouseEventObject, MutationCallback, Names,
     NamespaceObject, NavigationTimingObject, NetworkInformationObject, NewElement, NewFloat32Array,
-    NewFloat64Array, NewHtmlElement, NewImageData, NewNodeLikeThis, NewObject, NewUint8Array,
-    NoObject, NoPositionObject, NodesOrStrings, NullableBody, NullableElementOrLong,
+    NewFloat64Array, NewFrozenArray, NewHtmlElement, NewImageData, NewNodeLikeThis, NewObject,
+    NewUint8Array, NoObject, NoPositionObject, NodesOrStrings, NullableBody, NullableElementOrLong,
     NullableImageBitmap, NullableNumber, NullableU32, NullableXhrBody, NumberIfNumber, Numbers,
     ObservableArray, OffscreenCanvasObject, OffscreenContextOptions, OffscreenRenderingContext,
     OffscreenRenderingContextId, OptionOrOptGroup, OptionalClampedI64, OptionalClampedU16,
@@ -2043,6 +2043,7 @@ crate::declare! {
         attribute timing: PerformanceTiming, get = performance::timing;
         #[exposed(Window)]
         attribute navigation: PerformanceNavigation, get = performance::navigation;
+        method toJSON() -> JsonObject = performance::to_json;
     }
 
     // One `dom` type for every kind, as `Event` is.
@@ -2052,6 +2053,9 @@ crate::declare! {
         attribute entryType: DomString, get = performance::entry_type;
         attribute startTime: f64, get = performance::start_time;
         attribute duration: f64, get = performance::duration;
+        attribute navigationId: u32, get = performance::navigation_id;
+        // Of every kind of entry: each has the members of its own.
+        method toJSON() -> JsonObject = performance::entry_to_json;
     }
 
     #[exposed(Window, Worker)]
@@ -2131,8 +2135,7 @@ crate::declare! {
         attribute transferSize: f64, get = performance::transfer_size;
         attribute encodedBodySize: f64, get = performance::encoded_body_size;
         attribute decodedBodySize: f64, get = performance::decoded_body_size;
-        // `FrozenArray<PerformanceServerTiming>`: always empty.
-        attribute serverTiming: Numbers, get = performance::server_timing;
+        attribute serverTiming: NewFrozenArray<PerformanceServerTiming>, get = performance::server_timing;
         attribute renderBlockingStatus: DomString, get = performance::render_blocking_status;
         attribute responseStatus: u32, get = performance::response_status;
         attribute contentType: DomString, get = performance::content_type;
@@ -2143,6 +2146,9 @@ crate::declare! {
         attribute workerCacheLookupStart: f64, get = performance::zero;
         attribute workerMatchedSourceType: DomString, get = performance::empty;
         attribute workerFinalSourceType: DomString, get = performance::empty;
+        attribute workerMatchedRouterSource: DomString, get = performance::empty;
+        attribute workerFinalRouterSource: DomString, get = performance::empty;
+        method toJSON() -> JsonObject = performance::entry_to_json;
     }
 
     // A document's navigation entry, its times filled in as they happen.
@@ -2162,20 +2168,27 @@ crate::declare! {
         attribute activationStart: f64, get = performance::zero;
         // `NotRestoredReasons?`: machopo has no back-forward cache.
         attribute notRestoredReasons: AlwaysNull, get = performance::not_restored_reasons;
+        method toJSON() -> JsonObject = performance::entry_to_json;
     }
 
-    // None is ever made: machopo has no server timing (`serverTiming` is
-    // empty) and no back-forward cache (`notRestoredReasons` is null). The
-    // interfaces are there, as Chrome's.
+    // One of a response's `Server-Timing`.
     #[exposed(Window, Worker)]
-    interface PerformanceServerTiming [type = NoObject] {}
+    interface PerformanceServerTiming [type = dom::PerformanceServerTiming] {
+        attribute name: DomString, get = performance::metric_name;
+        attribute duration: f64, get = performance::metric_duration;
+        attribute description: DomString, get = performance::metric_description;
+        method toJSON() -> JsonObject = performance::metric_to_json;
+    }
 
+    // None is ever made: machopo has no back-forward cache
+    // (`notRestoredReasons` is null). The interface is there, as Chrome's.
     interface NotRestoredReasons [type = NoObject] {}
 
     // Chromium's randomized response.
     interface PerformanceTimingConfidence [type = ConfidenceObject] {
         attribute randomizedTriggerRate: f64, get = performance::randomized_trigger_rate;
         attribute value: DomString, get = performance::confidence_value;
+        method toJSON() -> JsonObject = performance::confidence_to_json;
     }
 
     // `performance.timing`: whole milliseconds since the Unix epoch.
@@ -2201,6 +2214,7 @@ crate::declare! {
         attribute domComplete: f64, get = performance::legacy::<18>;
         attribute loadEventStart: f64, get = performance::legacy::<19>;
         attribute loadEventEnd: f64, get = performance::legacy::<20>;
+        method toJSON() -> JsonObject = performance::timing_to_json;
     }
 
     // `performance.navigation`; the constants after the attributes, as
@@ -2212,6 +2226,7 @@ crate::declare! {
         const TYPE_RELOAD: u32 = 1;
         const TYPE_BACK_FORWARD: u32 = 2;
         const TYPE_RESERVED: u32 = 255;
+        method toJSON() -> JsonObject = performance::navigation_to_json;
     }
 
     // URL Standard's API. `toString()` is the stringifier.

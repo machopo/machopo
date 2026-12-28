@@ -299,8 +299,8 @@ pub use page::Page;
 pub use performance::{
     EndedLoad, NavigationMilestone, NavigationTiming, NavigationType, PerformanceData,
     PerformanceEntry, PerformanceEntryType, PerformanceObserver, PerformanceObserverEntryList,
-    PerformanceObserverMode, PerformanceTiming, PerformanceTimingKind, ResourceDelivery,
-    ResourceInitiator, ResourceTiming,
+    PerformanceObserverMode, PerformanceServerTiming, PerformanceTiming, PerformanceTimingKind,
+    ResourceDelivery, ResourceInitiator, ResourceTiming,
 };
 pub use permissions_policy::PermissionsPolicy;
 pub use range::{BoundaryPoint, Range};

@@ -25,6 +25,7 @@ pub mod permissions_policy;
 mod referrer_policy;
 pub mod reporting;
 pub mod sandbox;
+pub mod server_timing;
 pub mod sri;
 pub mod structured_headers;
 pub mod timing_allow_origin;

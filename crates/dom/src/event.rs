@@ -374,6 +374,7 @@ pub enum ObjectRef<'gc> {
     Storage(Gc<'gc, crate::Storage>),
     IdleDeadline(Gc<'gc, crate::IdleDeadline>),
     PerformanceTiming(Gc<'gc, crate::PerformanceTiming>),
+    PerformanceServerTiming(Gc<'gc, crate::PerformanceServerTiming>),
     PerformanceObserverEntryList(Gc<'gc, crate::PerformanceObserverEntryList>),
     PerformanceObserver(Gc<'gc, crate::PerformanceObserver>),
     PerformanceEntry(Gc<'gc, crate::PerformanceEntry>),
@@ -484,6 +485,7 @@ impl<'gc> ObjectRef<'gc> {
             Self::Storage(object) => object.erase(),
             Self::IdleDeadline(object) => object.erase(),
             Self::PerformanceTiming(object) => object.erase(),
+            Self::PerformanceServerTiming(object) => object.erase(),
             Self::PerformanceObserverEntryList(object) => object.erase(),
             Self::PerformanceObserver(object) => object.erase(),
             Self::PerformanceEntry(object) => object.erase(),
@@ -703,6 +705,12 @@ impl<'gc> From<Gc<'gc, crate::ReportBody>> for ObjectRef<'gc> {
 impl<'gc> From<Gc<'gc, crate::PerformanceTiming>> for ObjectRef<'gc> {
     fn from(object: Gc<'gc, crate::PerformanceTiming>) -> Self {
         Self::PerformanceTiming(object)
+    }
+}
+
+impl<'gc> From<Gc<'gc, crate::PerformanceServerTiming>> for ObjectRef<'gc> {
+    fn from(object: Gc<'gc, crate::PerformanceServerTiming>) -> Self {
+        Self::PerformanceServerTiming(object)
     }
 }
 
@@ -1221,6 +1229,7 @@ pub enum ObjectRoot {
     Storage(Persistent<crate::Storage>),
     IdleDeadline(Persistent<crate::IdleDeadline>),
     PerformanceTiming(Persistent<crate::PerformanceTiming>),
+    PerformanceServerTiming(Persistent<crate::PerformanceServerTiming>),
     PerformanceObserverEntryList(Persistent<crate::PerformanceObserverEntryList>),
     PerformanceObserver(Persistent<crate::PerformanceObserver>),
     PerformanceEntry(Persistent<crate::PerformanceEntry>),
@@ -1332,6 +1341,7 @@ impl ObjectRoot {
             Self::Storage(root) => ObjectRef::Storage(root.get(cx)),
             Self::IdleDeadline(root) => ObjectRef::IdleDeadline(root.get(cx)),
             Self::PerformanceTiming(root) => ObjectRef::PerformanceTiming(root.get(cx)),
+            Self::PerformanceServerTiming(root) => ObjectRef::PerformanceServerTiming(root.get(cx)),
             Self::PerformanceObserverEntryList(root) => {
                 ObjectRef::PerformanceObserverEntryList(root.get(cx))
             }
@@ -2790,6 +2800,7 @@ impl<'gc> Cx<'_, 'gc> {
             ObjectRef::Storage(storage) => self.storage_wrapper_edge(storage),
             ObjectRef::IdleDeadline(deadline) => self.idle_deadline_wrapper_edge(deadline),
             ObjectRef::PerformanceTiming(object) => self.performance_timing_wrapper_edge(object),
+            ObjectRef::PerformanceServerTiming(object) => self.server_timing_wrapper_edge(object),
             ObjectRef::PerformanceObserverEntryList(object) => self.entry_list_wrapper_edge(object),
             ObjectRef::PerformanceObserver(object) => {
                 self.performance_observer_wrapper_edge(object)
@@ -2957,6 +2968,9 @@ impl<'gc> Cx<'_, 'gc> {
             }
             ObjectRef::PerformanceTiming(object) => {
                 ObjectRoot::PerformanceTiming(Persistent::new(self.gc, object))
+            }
+            ObjectRef::PerformanceServerTiming(object) => {
+                ObjectRoot::PerformanceServerTiming(Persistent::new(self.gc, object))
             }
             ObjectRef::PerformanceObserverEntryList(object) => {
                 ObjectRoot::PerformanceObserverEntryList(Persistent::new(self.gc, object))

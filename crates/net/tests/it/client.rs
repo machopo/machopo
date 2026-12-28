@@ -11,7 +11,8 @@ use ipc::data_pipe::{Consumer, Read};
 use net::test_server::{Route, TestServer, refused_port};
 use net::{AtRedirects, LoadHandle, NetworkContext, NetworkContextParams, UrlLoaderClient};
 use protocol::network::{
-    CompletionStatus, NetErrorCode, RedirectInfo, RequestDestination, ResourceRequest, ResponseHead,
+    CompletionStatus, NetErrorCode, RedirectInfo, RequestDestination, RequestMode, ResourceRequest,
+    ResponseHead, ResponseTainting,
 };
 
 /// How long to watch for something that mustn't happen.
@@ -383,6 +384,33 @@ fn a_compressed_body_comes_decoded_as_it_arrives() {
     assert!(decoded.len() < text.len(), "all of it before the pause");
     decoded.extend(read_all(&mut body));
     assert_eq!(decoded, text);
+    let status = complete(&events);
+    assert_eq!(status.error, None);
+    assert_eq!(status.encoded_body_length, gzipped.len() as u64);
+    assert_eq!(status.decoded_body_length, text.len() as u64);
+}
+
+/// An opaque `fetch()`'s body is read to its end and given to nobody: its end
+/// tells how long it was all the same.
+#[test]
+fn a_body_that_is_given_to_nobody_says_how_long_it_was() {
+    let text = "hello ".repeat(1000);
+    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    encoder.write_all(text.as_bytes()).unwrap();
+    let gzipped = encoder.finish().unwrap();
+    let server = server(&[(
+        "/text",
+        Route::ok("text/plain", gzipped.clone()).with_header("Content-Encoding", "gzip"),
+    )]);
+    let network = network();
+    let mut request = get(&server.url("/text"));
+    request.destination = RequestDestination::Empty;
+    request.initiator = Some("https://a.test".to_owned());
+    request.mode = RequestMode::NoCors;
+    let (_handle, events) = start(&network, request, AtRedirects::Follow, false);
+    let (head, mut body) = response(&events);
+    assert_eq!(head.tainting, ResponseTainting::Opaque);
+    assert_eq!(read_all(&mut body), b"");
     let status = complete(&events);
     assert_eq!(status.error, None);
     assert_eq!(status.encoded_body_length, gzipped.len() as u64);

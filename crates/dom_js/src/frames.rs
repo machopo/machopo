@@ -474,7 +474,9 @@ pub(crate) fn fetch_xhr_sync(
     send_fetches(scope);
     let (state, _) = scope.state_mut();
     if let Some(host) = state.caches.hosts.worker_global_host.as_deref() {
-        return host.fetch_xhr_sync(request, timeout);
+        let answer = host.fetch_xhr_sync(request, timeout);
+        add_ended_loads(state);
+        return answer;
     }
     let Some((frame, local_root, origin)) = resolve_fetch_target(state, request) else {
         return dom_api::SyncXhrOutcome::NetworkError.into();
@@ -491,8 +493,8 @@ pub(crate) fn fetch_xhr_sync(
 }
 
 /// The loads that ended in the host's calls just made, told to their
-/// documents' `performance` before script goes on: what script does next
-/// may look for them.
+/// documents' or the worker's `performance` before script goes on: what
+/// script does next may look for them.
 pub(crate) fn add_ended_loads(state: &mut crate::state::State) {
     let ended = state
         .caches
@@ -502,6 +504,10 @@ pub(crate) fn add_ended_loads(state: &mut crate::state::State) {
         .map(dom_api::StreamSink::take_ended_loads)
         .unwrap_or_default();
     if ended.is_empty() {
+        return;
+    }
+    if state.worker_realm.is_some() {
+        crate::worker::add_ended_loads(state, ended);
         return;
     }
     state.dom.mutate(|cx| {
@@ -526,6 +532,7 @@ pub(crate) fn send_fetches(scope: &mut Scope<'_, '_, '_>) {
                 }
             }
         }
+        add_ended_loads(state);
         return;
     }
     let fetches = state.dom.mutate(|cx| cx.take_fetch_requests());

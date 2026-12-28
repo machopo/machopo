@@ -2176,9 +2176,12 @@ performance-timeline/
 # and `performance.navigation`.
 navigation-timing/
 
-# Resource Timing: an entry for each of a document's subresources, and the
-# buffer they are kept in.
+# Resource Timing: an entry for each of a document's or a worker's
+# subresources, and the buffer they are kept in.
 resource-timing/
+
+# Server Timing: what a server says it measured, on those entries.
+server-timing/
 
 # User Timing. The files of `user-timing/` that run over HTTP, in a window
 # or a dedicated worker.

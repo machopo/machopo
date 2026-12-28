@@ -2457,6 +2457,14 @@ impl<'s, K: InfoKind<'s>> Front for InfoFront<'s, K> {
         self.with_scoped(|scoped| scoped.finish_new_float64_array(values));
     }
 
+    fn finish_json_object(&mut self, members: Vec<(&'static str, dom_api::typed::PendingJson)>) {
+        self.with_scoped(|scoped| scoped.finish_json_object(members));
+    }
+
+    fn finish_new_frozen_objects(&mut self, objects: Vec<(ObjectRoot, usize)>) {
+        self.with_scoped(|scoped| scoped.finish_new_frozen_objects(objects));
+    }
+
     fn finish_quad_json(&mut self, points: [dom::ObjectRoot; 4]) {
         self.with_scoped(|scoped| scoped.finish_quad_json(points));
     }

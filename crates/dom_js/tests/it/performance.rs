@@ -209,6 +209,7 @@ fn the_navigation_entry_and_the_legacy_timing() {
                 decoded_body_size: 20,
                 response_status: 200,
                 content_type: "text/html".into(),
+                server_timing: site::server_timing::parse("render;dur=3"),
                 ..dom::ResourceTiming::default()
             },
             dom_loading: Some(4.5),
@@ -228,9 +229,9 @@ fn the_navigation_entry_and_the_legacy_timing() {
             "var n = performance.getEntriesByType('navigation')[0]; [n instanceof PerformanceNavigationTiming, n instanceof PerformanceResourceTiming, \
              n.name, n.entryType, n.startTime, n.type, Math.round(n.fetchStart), Math.round(n.requestStart), Math.round(n.responseStart), Math.round(n.responseEnd), n.nextHopProtocol, n.transferSize, \
              n.encodedBodySize, n.decodedBodySize, n.responseStatus, n.contentType, n.initiatorType, n.domInteractive > 0, n.domContentLoadedEventEnd >= n.domContentLoadedEventStart, \
-             n.loadEventEnd, n.duration, n.confidence.value, n.confidence !== n.confidence, String(n.notRestoredReasons), JSON.stringify(n.serverTiming), n.redirectCount].join(' ')"
+             n.loadEventEnd, n.duration, n.confidence.value, n.confidence !== n.confidence, String(n.notRestoredReasons), n.serverTiming.map(t => t.name + t.duration), n.redirectCount].join(' ')"
         ),
-        "true true https://example.test/doc navigation 0 reload 1 2 3 4 h2 310 10 20 200 text/html navigation true true 0 0 high true null [] 0"
+        "true true https://example.test/doc navigation 0 reload 1 2 3 4 h2 310 10 20 200 text/html navigation true true 0 0 high true null render3 0"
     );
     page.eval("var inLoad; addEventListener('load', () => { inLoad = performance.now(); }); 0");
     page.engine.document_ready(top, DocumentReadiness::Loaded);
@@ -303,6 +304,11 @@ fn event_time_stamp_is_monotonic_with_performance_now() {
 /// A load of `name` that `page`'s document asked for at `start` and that is
 /// over 5 ms later, told of as the host does.
 fn load_ends(page: &mut Page, name: &str, start: f64) {
+    load_ends_with(page, name, start, "");
+}
+
+/// The same, whose server measured what `server_timing` has.
+fn load_ends_with(page: &mut Page, name: &str, start: f64, server_timing: &str) {
     let top = page.engine.top_frame();
     let document = page.engine.local_root_document(top).expect("a document");
     page.engine.dom_mut().mutate(|cx| {
@@ -312,6 +318,7 @@ fn load_ends(page: &mut Page, name: &str, start: f64) {
             initiator: dom::ResourceInitiator::Img,
             fetch_start: Some(start),
             response_end: Some(start + 5.0),
+            server_timing: site::server_timing::parse(server_timing),
             ..dom::ResourceTiming::default()
         };
         dom_api::add_resource_timing(cx, context, name, start, timing);
@@ -417,4 +424,150 @@ fn a_full_resource_buffer() {
     );
     run(&mut page);
     assert_eq!(page.eval("seen"), "resource8 mark0 ");
+}
+
+/// `serverTiming`: a new array each time, of the same objects, on a `resource`
+/// entry (a navigation entry's is with its other members, above), and not the
+/// document's of one whose server said nothing.
+#[test]
+fn what_a_server_measured() {
+    let mut page = Page::new("https://example.test/");
+    let top = page.engine.top_frame();
+    let navigation = NavigationTiming {
+        resource: dom::ResourceTiming {
+            server_timing: site::server_timing::parse("render;dur=3"),
+            ..dom::ResourceTiming::default()
+        },
+        ..NavigationTiming::default()
+    };
+    page.engine.set_navigation_timing(top, navigation);
+    let timing = r#"db;dur=2.5;desc="the query", App"#;
+    load_ends_with(&mut page, "https://example.test/a", 1.0, timing);
+    load_ends(&mut page, "https://example.test/b", 2.0);
+    assert_eq!(
+        page.eval(
+            "var [a, b] = performance.getEntriesByType('resource'); var t = a.serverTiming; \
+             [t.map(m => [m.name, m.duration, m.description].join('/')).join(), t[0] instanceof PerformanceServerTiming, \
+              a.serverTiming !== t && a.serverTiming[1] === t[1] && t[0] !== t[1], Object.isFrozen(t), JSON.stringify(t), \
+              b.serverTiming.length].join(' ')"
+        ),
+        r#"db/2.5/the query,App/0/ true true true [{"name":"db","duration":2.5,"description":"the query"},{"name":"App","duration":0,"description":""}] 0"#
+    );
+    assert_eq!(
+        page.eval("try { new PerformanceServerTiming() } catch (e) { e.name }"),
+        "TypeError"
+    );
+}
+
+/// Every entry of a document has its number, which another document's differ
+/// from; a constructed one has its realm's. A worker's is 0.
+#[test]
+fn the_navigation_an_entry_is_of() {
+    let mut page = Page::new("https://example.test/");
+    load_ends(&mut page, "https://example.test/a", 1.0);
+    assert_eq!(
+        page.eval(
+            "performance.mark('m'); performance.measure('n'); \
+             var ids = new Set([...performance.getEntries(), new PerformanceMark('o')].map(e => e.navigationId)); \
+             var [id] = ids; [ids.size, id >= 100 && id <= 10000, performance.getEntries().length].join()"
+        ),
+        "1,true,3"
+    );
+    // Any two may be the same by chance, not four.
+    let others: std::collections::HashSet<_> = (0..4)
+        .map(|_| Page::new("https://example.test/").eval("performance.mark('m').navigationId"))
+        .collect();
+    assert!(others.len() > 1, "{others:?}");
+}
+
+/// `toJSON()`: each has its members in Chrome 159's order, of an entry all of
+/// its own type's whichever interface's it is called as, though the page has
+/// put others in front of its getters; what is an object stays that.
+#[test]
+fn as_json() {
+    let mut page = Page::new("https://example.test/");
+    let top = page.engine.top_frame();
+    let timing = NavigationTiming {
+        resource: dom::ResourceTiming {
+            initiator: dom::ResourceInitiator::Navigation,
+            fetch_start: Some(1.0),
+            server_timing: site::server_timing::parse("render;dur=3"),
+            ..dom::ResourceTiming::default()
+        },
+        confidence_high: true,
+        ..NavigationTiming::default()
+    };
+    page.engine.set_navigation_timing(top, timing);
+    load_ends_with(&mut page, "https://example.test/a", 1.0, "db");
+    page.eval(
+        "var mark = performance.mark('m', { detail: 1 }), measure = performance.measure('n'), \
+             [navigation] = performance.getEntriesByType('navigation'), [resource] = performance.getEntriesByType('resource'); \
+         var keys = o => Object.keys(o).join(); \
+         var same = o => Object.entries(o.toJSON()).every(([k, v]) => v === o[k] || k === 'serverTiming' || k === 'confidence'); 0",
+    );
+    let entry = "name,entryType,startTime,duration,navigationId";
+    let network = "initiatorType,deliveryType,nextHopProtocol,renderBlockingStatus,contentType,\
+         contentEncoding,workerStart,workerRouterEvaluationStart,workerCacheLookupStart,\
+         workerMatchedRouterSource,workerFinalRouterSource,workerMatchedSourceType,\
+         workerFinalSourceType,redirectStart,redirectEnd,fetchStart,domainLookupStart,\
+         domainLookupEnd,connectStart,secureConnectionStart,connectEnd,requestStart,responseStart,\
+         firstInterimResponseStart,finalResponseHeadersStart,responseEnd,transferSize,\
+         encodedBodySize,decodedBodySize,responseStatus,serverTiming";
+    let document = "unloadEventStart,unloadEventEnd,domInteractive,domContentLoadedEventStart,\
+         domContentLoadedEventEnd,domComplete,loadEventStart,loadEventEnd,type,redirectCount,\
+         activationStart,criticalCHRestart,notRestoredReasons,confidence";
+    let legacy = "connectStart,secureConnectionStart,unloadEventEnd,domainLookupStart,\
+         domainLookupEnd,responseStart,connectEnd,responseEnd,requestStart,domLoading,\
+         redirectStart,loadEventEnd,domComplete,navigationStart,loadEventStart,\
+         domContentLoadedEventEnd,unloadEventStart,redirectEnd,domInteractive,fetchStart,\
+         domContentLoadedEventStart";
+    for (object, members) in [
+        ("mark", entry.to_owned()),
+        ("measure", entry.to_owned()),
+        ("resource", [entry, network].join(",")),
+        ("navigation", [entry, network, document].join(",")),
+        ("performance", "timeOrigin,timing,navigation".to_owned()),
+        ("performance.timing", legacy.to_owned()),
+        ("performance.navigation", "type,redirectCount".to_owned()),
+        (
+            "navigation.confidence",
+            "randomizedTriggerRate,value".to_owned(),
+        ),
+        (
+            "resource.serverTiming[0]",
+            "name,duration,description".to_owned(),
+        ),
+    ] {
+        assert_eq!(
+            page.eval(&format!("keys({object}.toJSON())")),
+            members,
+            "{object}"
+        );
+        assert_eq!(page.eval(&format!("same({object})")), "true", "{object}");
+        assert_eq!(
+            page.eval(&format!(
+                "{object}.toJSON() !== {object}.toJSON() && {object}.toJSON().constructor === Object"
+            )),
+            "true",
+            "{object}"
+        );
+    }
+    assert_eq!(
+        page.eval(
+            "var j = resource.toJSON(), n = navigation.toJSON(); \
+             [j.serverTiming[0] === resource.serverTiming[0], Object.isFrozen(j.serverTiming), \
+              n.confidence instanceof PerformanceTimingConfidence, n.serverTiming[0].name, n.confidence.value, \
+              keys(PerformanceEntry.prototype.toJSON.call(navigation)) === keys(n)].join()"
+        ),
+        "true,true,true,render,high,true"
+    );
+    assert_eq!(
+        page.eval(
+            "Object.defineProperty(mark, 'name', { value: 'x' }); \
+             var wrong = f => { try { f(); } catch (e) { return e.name; } }; \
+             [mark.name, mark.toJSON().name, JSON.parse(JSON.stringify(performance)).navigation.type, \
+              wrong(() => performance.toJSON.call(mark)), wrong(() => PerformanceMark.prototype.toJSON.call({}))].join()"
+        ),
+        "x,m,0,TypeError,TypeError"
+    );
 }

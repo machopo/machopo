@@ -175,6 +175,30 @@ machopo 跨網站的 iframe 在別的 process，所以照 WebKit 的話，廣告
 
 第一次連一個 HTTP/2 的主機時，後面的請求會改走別的請求開好的連線（`Connecting::on_connection`）。它輪到的時刻比那條連線開好的早，等連線的時間還是會算成在等伺服器【推論】；要的話，用連線的本機位址記住每條連線什麼時候開好。
 
+第 2 段的，2026-12-29 問的，同一個 Chrome：
+
+| 情況 | Chrome 159 |
+| --- | --- |
+| worker 裡的 `fetch()`、XHR（同步的也是）、`import()` | 和 window 的一樣，算 worker 自己的，`fetch`、`xmlhttprequest`、`script` |
+| `importScripts()` | `other`，返回時就查得到；404、連線斷掉的也有 |
+| worker 裡取消的、XHR 逾時的 | 有，但當下還查不到，要到之後的 task；同步 XHR 逾時的返回時就有 |
+| 跨源 `no-cors` 的 `fetch()` | 有，過了 TAO 的有大小，解開壓縮之後的也有（window 的也是） |
+| dedicated worker 的主腳本 | 算開它的那一方的，`other`；第一個 `message` 之後查得到。`duration` 是負的（Chrome 的錯，machopo 照實際的時間）。轉址過的 `redirectStart` 也是 0 |
+| 主腳本 404、連線斷掉、轉址到跨源，或載入中 `terminate()` | 沒有 |
+| module worker 靜態 `import` 的 module 和 JSON | 算開它的那一方的，`script`；404 的也有 |
+| 巢狀的 worker | 主腳本算外層 worker 的 |
+| SharedWorker 的主腳本和靜態 `import` 的 | 沒有，兩邊都沒有 |
+| worker 的 buffer | 自己的上限和 `resourcetimingbufferfull` |
+| `EventSource` | `other`；每次連線結束時一筆，伺服器關掉的在 `error` 的 listener 裡查得到。開著的沒有，`close()` 之後一筆取消的 |
+| `EventSource` 被 CSP 擋下 | 有，開始和結束是同一刻，`error` 的 listener 裡查得到；和 XHR 一樣，`fetch()` 則沒有 |
+| `EventSource` 的 404、204、型別不對 | 有，和收到 header 之後取消的一樣（`responseStatus` 是 0）；`error` 的 listener 裡還查不到 |
+| `serverTiming` | 每次讀都是新的陣列，裡面的物件一樣；不是 secure context 也有。沒過 TAO 的是空的，過了的 `no-cors` 也有；轉址的只看最後一個回應；從快取來的、收到 header 之後取消的、`navigation` 的也有 |
+| `Server-Timing` 的 `dur` | 寫成引號裡的、`1e2`、`-1`、`+3`、`.5` 都算，`1e999` 是無限大；`1x`、`0x10`、`Infinity`、空的是 0；引號裡數字前面可以有空白，後面不行；重複的看第一個，參數的名稱不分大小寫 |
+| `Server-Timing` 的格式 | 名稱和參數的值後面多出來的字跳過（`a b;dur=1` 是 `a`、1；`desc=b c` 是 `b`）；碰到沒有名稱的就停在那裡（`a,,b` 只有 `a`）；連續兩個 `;` 之後的參數不算 |
+| `toJSON()` 的成員 | `Performance`：`timeOrigin`、`timing`、`navigation`，worker 只有 `timeOrigin`。entry：`name`、`entryType`、`startTime`、`duration`、`navigationId`，`mark` 和 `measure` 沒有 `detail`；`resource`、`navigation` 的接著列自己的，順序和 interface 的不同。拿 `PerformanceEntry.prototype.toJSON` 對 `resource` 的呼叫，也是全部的成員 |
+| `toJSON()` 裡的物件 | `serverTiming` 是新的陣列，裡面是同樣的 `PerformanceServerTiming`；`confidence` 是 `PerformanceTimingConfidence` |
+| `navigationId` | 同一份文件的每筆都一樣，是一個隨機的整數；iframe 有自己的，重新載入後換一個；worker 的是 0。`new PerformanceMark()` 的也是它那個 realm 的 |
+
 ## WPT
 
 2026-12-27 的全量量測（machopo `c8058b4b`，WPT `0f195499`）：`resource-timing/` 7／169，`server-timing/` 2／10（同一個檔在 window 和 worker 各算一次，所以比檔案數多）。

@@ -1179,6 +1179,7 @@ impl RenderThread {
                     scheduler.post_event_source_local_events();
                 }
             }),
+            request_urls.timings.clone(),
         );
         let fetch_stream_agents = documents::FetchStreamAgents::default();
         let inline_fetch_heads = documents::InlineFetchHeads::default();
@@ -1804,6 +1805,7 @@ impl RenderThread {
             WorkerEvent::CspViolations(violations) => {
                 engine.worker_csp_violations(id, violations);
             }
+            WorkerEvent::LoadsEnded(loads) => engine.worker_loads_ended(id, loads),
         }
     }
 
@@ -3376,7 +3378,7 @@ impl RenderThread {
                 result,
             } => {
                 let end = LoadEnd::of_result(&result);
-                self.thread.request_urls.ended(request_id, &end);
+                self.thread.request_urls.timings.ended(request_id, &end);
                 documents::add_ended_loads(&self.thread, &mut self.engine);
                 if let Some((owner, asked)) = self.thread.request_urls.answered(request_id)
                     && let Some(mut active) = self.active_root(owner)
@@ -3403,8 +3405,8 @@ impl RenderThread {
                 let es_conn = self
                     .thread
                     .event_sources
-                    .borrow()
-                    .connection_for_request(request_id);
+                    .borrow_mut()
+                    .respond(request_id, &head);
                 if let Some(connection_id) = es_conn {
                     if let Some(engine) = self.engine.as_mut() {
                         let accepted = engine.dom_mut().mutate(|cx| {
@@ -4149,6 +4151,7 @@ impl ActiveRoot<'_> {
             status: loaded.status,
             mime_type,
             content_encoding: loaded.content_encoding.as_deref(),
+            server_timing: loaded.server_timing.as_deref(),
             cache_state: loaded.cache_state,
         });
         let navigation_type = match navigation_type {
@@ -4803,6 +4806,7 @@ impl ActiveRoot<'_> {
         self.root.network_agent.did_redirect(request_id, redirect);
         self.thread
             .request_urls
+            .timings
             .redirected(request_id, &redirect.response);
         #[expect(
             clippy::let_underscore_must_use,
@@ -6189,7 +6193,7 @@ mod tests {
         let sink = crate::blob::RendererStreamSink::boxed(
             &thread.thread.blob_readers,
             &thread.thread.fetch_streams,
-            None,
+            &thread.thread.request_urls.timings,
         );
         sink.start_blob_read(1, handle.clone(), 0, 5, true);
         let read = from_renderer

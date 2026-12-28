@@ -3,6 +3,9 @@
 //! `PerformanceResourceTiming`'s getters): a subresource's, and, of its
 //! document's navigation timing, the network's part.
 
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::rc::Rc;
 use std::time::Instant;
 
 use dom::EndedLoad;
@@ -12,11 +15,92 @@ use protocol::network::{
     ResponseTainting,
 };
 
-/// A load a document asked for, as its `performance` will tell of it (what
-/// Blink's `ResourceFetcher` keeps in `resource_timing_info_map_`).
+/// The loads that a thread's documents or its worker asked for, by request,
+/// till they end, and those that are over, till their `performance` is told of
+/// them ([`Self::take_ended`]).
+///
+/// Shared (`Rc<RefCell<...>>`) on its one thread by all that ends a load: what
+/// takes the browser's answers, and what script calls (an abort, a body let go
+/// of), where nobody but the engine has the DOM. No borrow outlives one
+/// operation.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct LoadTimings(Rc<RefCell<TimingTable>>);
+
+#[derive(Debug, Default)]
+struct TimingTable {
+    asked: HashMap<u64, AskedResource>,
+    ended: Vec<EndedLoad>,
+}
+
+impl LoadTimings {
+    /// Request `request_id` is being sent for `asked`; nothing if the page
+    /// isn't told of it.
+    pub(crate) fn sent(&self, request_id: u64, asked: Option<AskedResource>) {
+        if let Some(asked) = asked {
+            self.0.borrow_mut().asked.insert(request_id, asked);
+        }
+    }
+
+    /// Request `request_id` was redirected by `response`, and goes on.
+    pub(crate) fn redirected(&self, request_id: u64, response: &ResponseHead) {
+        if let Some(asked) = self.0.borrow_mut().asked.get_mut(&request_id) {
+            asked.redirected(response);
+        }
+    }
+
+    /// The browser followed the redirects of request `request_id` itself, if
+    /// it was redirected, and `response` came.
+    pub(crate) fn responded(&self, request_id: u64, response: &ResponseHead) {
+        if let Some(asked) = self.0.borrow_mut().asked.get_mut(&request_id)
+            && response.redirected
+        {
+            // The last had come when what it led to was asked for.
+            asked.redirect_end = response.timing.map(|timing| timing.request_start);
+        }
+    }
+
+    /// Request `request_id` ended as `end` says: the first of several times
+    /// counts, by whoever knows most of how it did.
+    pub(crate) fn ended(&self, request_id: u64, end: &LoadEnd<'_>) {
+        let mut table = self.0.borrow_mut();
+        if let Some(asked) = table.asked.remove(&request_id) {
+            table.ended.push(asked.ended(end));
+        }
+    }
+
+    /// The load of `asked`, which was never in the table, ended as `end` says.
+    pub(crate) fn ended_unsent(&self, asked: Option<AskedResource>, end: &LoadEnd<'_>) {
+        if let Some(asked) = asked {
+            self.0.borrow_mut().ended.push(asked.ended(end));
+        }
+    }
+
+    /// `asked` was refused by a policy, and never sent.
+    pub(crate) fn refused(&self, asked: Option<AskedResource>) {
+        if let Some(asked) = asked {
+            self.0.borrow_mut().ended.push(asked.refused());
+        }
+    }
+
+    /// Nobody is told of request `request_id` any more, if it hasn't ended.
+    pub(crate) fn forget(&self, request_id: u64) {
+        self.0.borrow_mut().asked.remove(&request_id);
+    }
+
+    /// The loads that ended since the last time, taken: for whoever has the
+    /// DOM to add to their `performance` (`dom_api::add_ended_load`) before
+    /// script hears that they did.
+    pub(crate) fn take_ended(&self) -> Vec<EndedLoad> {
+        std::mem::take(&mut self.0.borrow_mut().ended)
+    }
+}
+
+/// A load a document or a worker asked for, as its `performance` will tell of
+/// it (what Blink's `ResourceFetcher` keeps in `resource_timing_info_map_`).
 #[derive(Debug, Clone)]
 pub(crate) struct AskedResource {
-    document: dom::NodeId,
+    /// None for a worker's (`EndedLoad::document`).
+    document: Option<dom::NodeId>,
     /// What was asked for, before any redirect, its `#fragment` too.
     name: String,
     start: TimeTicks,
@@ -36,13 +120,25 @@ impl AskedResource {
         url: &str,
         origin: &dom_api::FetchOrigin,
     ) -> Option<Self> {
-        let initiator = origin.resource_initiator?;
+        let mut asked = Self::of(Some(document), url, origin.resource_initiator?)?;
+        asked.render_blocking = origin.render_blocking;
+        Some(asked)
+    }
+
+    /// The load of `url` that `initiator` asks for now, `document`'s, or, none,
+    /// a worker's or its creator's for it; none if `performance` doesn't tell
+    /// of it.
+    pub(crate) fn of(
+        document: Option<dom::NodeId>,
+        url: &str,
+        initiator: dom::ResourceInitiator,
+    ) -> Option<Self> {
         EndedLoad::tells_of(url).then(|| Self {
             document,
             name: url.to_owned(),
             start: TimeTicks::now(),
             initiator,
-            render_blocking: origin.render_blocking,
+            render_blocking: false,
             manual_redirect: false,
             redirect_end: None,
         })
@@ -54,7 +150,7 @@ impl AskedResource {
         self
     }
 
-    /// Its document's policy refused it: it was over as it began.
+    /// Its document's or worker's policy refused it: it was over as it began.
     pub(crate) fn refused(self) -> EndedLoad {
         let end = LoadEnd {
             at: self.start,
@@ -125,6 +221,13 @@ impl AskedResource {
         load.timing = timing;
         load
     }
+}
+
+/// Whether `performance` tells of `request`, which a policy refused for
+/// `reason`. Chrome asks the Content Security Policy of a `fetch()` or a beacon
+/// before it starts a load, which isn't told of then (`FetchManager`).
+pub(crate) fn tells_of_refused(request: &dom::FetchRequest, reason: dom::RefusalReason) -> bool {
+    request.is_xhr || reason != dom::RefusalReason::Csp
 }
 
 /// How a load ended.
@@ -199,12 +302,15 @@ pub(crate) fn response_of(result: &LoadResult) -> Option<Box<dom::ResourceTiming
 
 /// What a page may know of a response with `head`, its times aside: how long
 /// its `body` was and what was in it, unless it was cancelled (Chrome tells
-/// neither then, but both of one whose connection broke). Its server says who may know how it
-/// came and how long it was; what it is, whether who asked may read it.
+/// neither then, but both of one whose connection broke). Its server says who
+/// may know how it came and how long it was; what it is, whether who asked may
+/// read it.
 fn response_part(head: &ResponseHead, body: Option<BodyLength>) -> dom::ResourceTiming {
     let mut timing = dom::ResourceTiming::default();
     if head.timing_allow_passed {
         timing.next_hop_protocol = next_hop_protocol(&head.protocol, head.cache_state);
+        timing.server_timing = protocol::header_list::get(&head.headers, "server-timing")
+            .map_or_else(Vec::new, |value| site::server_timing::parse(&value));
         timing.encoded_body_size = body.map_or(0, |body| body.encoded);
         set_delivery(&mut timing, head.cache_state);
         match body {
@@ -633,6 +739,19 @@ mod tests {
         }
         head.mime_type = "text/ecmascript".to_owned();
         assert_eq!(parts(&head, None).5, "text/javascript");
+        // What its server measured is told as its times are, of one nobody
+        // wanted any more too.
+        for value in ["db;dur=2", "app"] {
+            let value = value.to_owned();
+            head.headers.push(("server-timing".to_owned(), value));
+        }
+        for allowed in [true, false] {
+            head.timing_allow_passed = allowed;
+            let load = asked(base).ended(&LoadEnd::stopped(Some(&head)));
+            let names: Vec<_> = load.timing.server_timing.iter().map(|m| &*m.name).collect();
+            assert_eq!(names, if allowed { &["db", "app"][..] } else { &[] });
+        }
+        head.timing_allow_passed = true;
         // A whole response is over when it says.
         let result: LoadResult = Ok(ResourceResponse {
             head: head.clone(),

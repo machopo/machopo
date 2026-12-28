@@ -1843,6 +1843,7 @@ pub fn erase(object: ObjectRef<'_>) -> elise::Gc<'_, elise::Erased> {
         ObjectRef::Report(report) => report.erase(),
         ObjectRef::ReportBody(body) => body.erase(),
         ObjectRef::PerformanceTiming(timing) => timing.erase(),
+        ObjectRef::PerformanceServerTiming(timing) => timing.erase(),
         ObjectRef::HtmlCollection(collection) => collection.erase(),
         ObjectRef::NodeList(list) => list.erase(),
         ObjectRef::DomTokenList(list) => list.erase(),

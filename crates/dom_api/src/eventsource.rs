@@ -107,6 +107,8 @@ fn build_connect_command<'gc>(
         ) {
             return EventSourceCommand::Refused {
                 connection_id,
+                document,
+                url,
                 reason: dom::RefusalReason::Csp,
             };
         }
@@ -117,6 +119,8 @@ fn build_connect_command<'gc>(
         ) {
             return EventSourceCommand::Refused {
                 connection_id,
+                document,
+                url,
                 reason: dom::RefusalReason::MixedContent,
             };
         }

@@ -1103,9 +1103,9 @@ pub struct CompletionStatus {
     /// undone (`encoded_body_length`); 0 when it didn't come over the
     /// network.
     pub encoded_body_length: u64,
-    /// The bytes that went into the body's pipe, `Content-Encoding` undone
-    /// (`decoded_body_length`): how long the body is, once it is whole, for
-    /// whoever hasn't read it.
+    /// The bytes the body was, `Content-Encoding` undone
+    /// (`decoded_body_length`): for whoever hasn't read it, or isn't given it
+    /// (an opaque `fetch()`'s).
     pub decoded_body_length: u64,
     /// When the load ended (`completion_time`): the whole body had come,
     /// or it failed.

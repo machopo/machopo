@@ -20,9 +20,11 @@ use protocol::WorkerToken;
 use protocol::control_channel::BrowserSender;
 use protocol::network::{
     CompletionStatus, CredentialsMode, EventSourceRequest, LoadFlags, NetError, NetErrorCode,
-    RedirectMode, RequestDestination, RequestMode, ResourceRequest,
+    RedirectMode, RequestDestination, RequestMode, ResourceRequest, ResponseHead,
 };
 use protocol::renderer::RendererHostMsg;
+
+use crate::resource_timing::{AskedResource, LoadEnd, LoadTimings};
 
 /// Maximum bytes drained per `EventSourceReadable` turn so a high-throughput
 /// stream yields between chunks instead of starving timers and UI tasks.
@@ -44,6 +46,9 @@ pub(crate) enum EventSourceDrainEvent {
 
 struct ActiveEventSource {
     request_id: u64,
+    /// Its response's, if that came: what `performance` tells of it as it
+    /// ends.
+    head: Option<Box<ResponseHead>>,
     body_pipe: Option<Consumer>,
     completion: Option<CompletionStatus>,
 }
@@ -63,6 +68,8 @@ pub(crate) struct EventSourceManager {
     by_request: HashMap<u64, u64>,
     local_completions: Vec<(u64, CompletionStatus)>,
     local_wake_pending: bool,
+    /// The thread's, which each connection is one of.
+    loads: LoadTimings,
 }
 
 impl EventSourceManager {
@@ -72,6 +79,7 @@ impl EventSourceManager {
         next_request_id: Box<dyn Fn() -> u64>,
         wake_readable: Arc<dyn Fn(u64) + Send + Sync>,
         wake_local: Box<dyn Fn()>,
+        loads: LoadTimings,
     ) -> Rc<RefCell<Self>> {
         Rc::new(RefCell::new(Self {
             to_browser,
@@ -83,6 +91,7 @@ impl EventSourceManager {
             by_request: HashMap::new(),
             local_completions: Vec::new(),
             local_wake_pending: false,
+            loads,
         }))
     }
 
@@ -93,7 +102,7 @@ impl EventSourceManager {
         match command {
             EventSourceCommand::Connect {
                 connection_id,
-                document: _,
+                document,
                 loader,
                 url,
                 with_credentials,
@@ -156,12 +165,15 @@ impl EventSourceManager {
                     connection_id,
                     ActiveEventSource {
                         request_id,
+                        head: None,
                         body_pipe: None,
                         completion: None,
                     },
                 );
                 let earlier = self.by_request.insert(request_id, connection_id);
                 debug_assert!(earlier.is_none(), "request {request_id} sent twice");
+                let asked = AskedResource::of(document, &url, dom::ResourceInitiator::Other);
+                self.loads.sent(request_id, asked);
                 let sent = self.to_browser.send(RendererHostMsg::FetchResource {
                     request_id,
                     worker,
@@ -173,6 +185,7 @@ impl EventSourceManager {
                 if sent.is_err() {
                     self.by_connection.remove(&connection_id);
                     self.by_request.remove(&request_id);
+                    self.loads.ended(request_id, &LoadEnd::stopped(None));
                     self.push_local_failure(
                         connection_id,
                         NetError::new(NetErrorCode::Failed, url),
@@ -183,8 +196,13 @@ impl EventSourceManager {
             // to the console then): it fails, and isn't tried again.
             EventSourceCommand::Refused {
                 connection_id,
+                document,
+                url,
                 reason,
             } => {
+                let initiator = dom::ResourceInitiator::Other;
+                self.loads
+                    .refused(AskedResource::of(document, &url, initiator));
                 self.push_local_failure(
                     connection_id,
                     NetError::new(crate::loader::refusal_code(reason), ""),
@@ -193,6 +211,8 @@ impl EventSourceManager {
             EventSourceCommand::Cancel { connection_id } => {
                 if let Some(entry) = self.by_connection.remove(&connection_id) {
                     self.by_request.remove(&entry.request_id);
+                    let end = LoadEnd::stopped(entry.head.as_deref());
+                    self.loads.ended(entry.request_id, &end);
                     if entry.completion.is_none() {
                         #[expect(
                             clippy::let_underscore_must_use,
@@ -237,8 +257,18 @@ impl EventSourceManager {
         self.by_request.contains_key(&request_id)
     }
 
-    /// Looks up the `connection_id` associated with `request_id` for delivering
-    /// `ResourceResponseHead` outside any `RefCell` borrow.
+    /// The response of request `request_id` came, with `head`: the connection
+    /// it is for, if it is one's, to deliver it to outside any `RefCell`
+    /// borrow.
+    pub(crate) fn respond(&mut self, request_id: u64, head: &ResponseHead) -> Option<u64> {
+        let connection_id = self.connection_for_request(request_id)?;
+        let entry = self.by_connection.get_mut(&connection_id)?;
+        entry.head = Some(Box::new(head.clone()));
+        self.loads.responded(request_id, head);
+        Some(connection_id)
+    }
+
+    /// The connection that request `request_id` is for, if it is one's.
     pub(crate) fn connection_for_request(&self, request_id: u64) -> Option<u64> {
         self.by_request.get(&request_id).copied()
     }
@@ -337,6 +367,13 @@ impl EventSourceManager {
     ) -> Option<(u64, CompletionStatus)> {
         let connection_id = *self.by_request.get(&request_id)?;
         let entry = self.by_connection.get_mut(&connection_id)?;
+        let end = entry
+            .head
+            .as_deref()
+            .map_or(LoadEnd::stopped(None), |head| {
+                LoadEnd::of_stream(head, &status)
+            });
+        self.loads.ended(request_id, &end);
         if status.error.is_some() {
             entry.body_pipe = None;
         }
@@ -386,13 +423,14 @@ mod tests {
     };
     use protocol::renderer::RendererHostMsg;
 
-    use super::{BYTES_PER_TASK, EventSourceDrainEvent, EventSourceManager};
+    use super::{BYTES_PER_TASK, EventSourceDrainEvent, EventSourceManager, LoadTimings};
 
     struct Harness {
         mgr: Rc<RefCell<EventSourceManager>>,
         rx: crossbeam_channel::Receiver<protocol::renderer::Routed<RendererHostMsg>>,
         readable_wakes: Arc<Mutex<Vec<u64>>>,
         local_wakes: Rc<Cell<usize>>,
+        loads: LoadTimings,
     }
 
     impl Harness {
@@ -403,6 +441,7 @@ mod tests {
             let local_wakes = Rc::new(Cell::new(0usize));
             let local_bg = Rc::clone(&local_wakes);
             let seq = Cell::new(100u64);
+            let loads = LoadTimings::default();
             let mgr = EventSourceManager::new(
                 tx.into(),
                 worker,
@@ -413,12 +452,14 @@ mod tests {
                 }),
                 Arc::new(move |id| wakes_bg.lock().unwrap().push(id)),
                 Box::new(move || local_bg.set(local_bg.get().saturating_add(1))),
+                loads.clone(),
             );
             Self {
                 mgr,
                 rx,
                 readable_wakes,
                 local_wakes,
+                loads,
             }
         }
     }
@@ -633,5 +674,116 @@ mod tests {
             completed[0].1.error.as_ref().map(|e| e.code),
             Some(NetErrorCode::InvalidUrl)
         );
+    }
+
+    /// Each connection is told of once, as it ends: with what came of it if the
+    /// browser ended it, with its response alone if script closed it, with
+    /// nothing if none had come; one refused, or not sent, too. None is while it
+    /// is open.
+    #[test]
+    fn each_connection_is_told_of_as_it_ends() {
+        let h = Harness::new(None);
+        let command = |command| h.mgr.borrow_mut().handle_command(command);
+        let told = || {
+            let ended = h.loads.take_ended().into_iter();
+            ended
+                .map(|load| {
+                    assert_eq!(load.name, "https://example.test/events");
+                    assert_eq!(load.timing.initiator, dom::ResourceInitiator::Other);
+                    let timing = &load.timing;
+                    (timing.response_status, timing.encoded_body_size)
+                })
+                .collect::<Vec<_>>()
+        };
+        let mut head = *crate::body_collector::tests::head(&[]);
+        head.timing_allow_passed = true;
+        let status = |error: Option<NetErrorCode>| CompletionStatus {
+            error: error.map(|code| NetError::new(code, "")),
+            encoded_body_length: 9,
+            ..ok_status()
+        };
+
+        // It ended whole, with its pipe unread; and with an error.
+        for (connection, error) in [(1, None), (2, Some(NetErrorCode::ConnectionReset))] {
+            command(connect_cmd(connection, Some(7), ""));
+            let request = h.mgr.borrow().by_connection[&connection].request_id;
+            let responded = h.mgr.borrow_mut().respond(request, &head);
+            assert_eq!(responded, Some(connection));
+            let (_producer, consumer) = ipc::data_pipe::create(64);
+            h.mgr.borrow_mut().attach_pipe(connection, consumer);
+            assert_eq!(told(), []);
+            h.mgr.borrow_mut().on_complete(request, status(error));
+            assert_eq!(told(), [(200, 9)]);
+            command(EventSourceCommand::Cancel {
+                connection_id: connection,
+            });
+            assert_eq!(told(), [], "once");
+        }
+        // It ended before its response, and was closed before and after.
+        command(connect_cmd(3, Some(7), ""));
+        let request = h.mgr.borrow().by_connection[&3].request_id;
+        let failed = status(Some(NetErrorCode::Failed));
+        h.mgr.borrow_mut().on_complete(request, failed);
+        assert_eq!(told(), [(0, 0)]);
+        for responds in [false, true] {
+            command(connect_cmd(4, Some(7), ""));
+            let request = h.mgr.borrow().by_connection[&4].request_id;
+            if responds {
+                h.mgr.borrow_mut().respond(request, &head);
+            }
+            command(EventSourceCommand::Cancel { connection_id: 4 });
+            assert_eq!(told(), [(0, 0)]);
+        }
+        command(EventSourceCommand::Refused {
+            connection_id: 5,
+            document: None,
+            url: "https://example.test/events".to_owned(),
+            reason: dom::RefusalReason::Csp,
+        });
+        assert_eq!(told(), [(0, 0)]);
+        // Another's response isn't its.
+        assert_eq!(h.mgr.borrow_mut().respond(9, &head), None);
+
+        let Harness { mgr, rx, loads, .. } = h;
+        drop(rx);
+        mgr.borrow_mut().handle_command(connect_cmd(6, Some(7), ""));
+        assert_eq!(loads.take_ended().len(), 1, "not sent");
+    }
+
+    /// The browser follows a connection's redirects: when it did is known from
+    /// its response, which was asked for as they were over.
+    #[test]
+    fn a_connections_redirects_are_told_of() {
+        let h = Harness::new(None);
+        let start = ipc::TimeTicks::now();
+        h.mgr
+            .borrow_mut()
+            .handle_command(connect_cmd(1, Some(7), ""));
+        let at = |ms| {
+            start
+                .checked_add(std::time::Duration::from_millis(ms))
+                .unwrap()
+        };
+        let mut head = *crate::body_collector::tests::head(&[]);
+        head.timing_allow_passed = true;
+        head.redirected = true;
+        head.timing = Some(protocol::network::LoadTiming {
+            request_start: at(100),
+            dns: None,
+            connect: None,
+            ssl_start: None,
+            send_start: at(110),
+            receive_headers_end: at(120),
+            response_end: at(130),
+        });
+        h.mgr.borrow_mut().respond(100, &head);
+        h.mgr.borrow_mut().on_complete(100, ok_status());
+        let [load] = h.loads.take_ended().try_into().unwrap();
+        let timing = load.timing;
+        assert_eq!(timing.redirect_start, Some(0.0));
+        // Asked for a moment after `start`.
+        let redirect_end = timing.redirect_end.unwrap();
+        assert!((50.0..=100.0).contains(&redirect_end), "{redirect_end}");
+        assert_eq!(timing.fetch_start, Some(redirect_end));
     }
 }

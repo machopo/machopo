@@ -25,7 +25,7 @@
 2. buffer 的行為照規範：預設 250 筆，滿了發 `resourcetimingbufferfull`，`clearResourceTimings()`、`setResourceTimingBufferSize()`，`PerformanceObserver` 的 `resource` 和 `buffered`。
 3. 跨源的資源沒有用 `Timing-Allow-Origin` 同意時，網頁只看得到開始和結束。
 4. `Server-Timing` 解析成 `serverTiming`，`navigation` 的 entry 也有。
-5. entry 有 `toJSON()`，`Performance` 也有。
+5. entry 有 `toJSON()`，`Performance` 也有；entry 有 `navigationId`。
 6. `requestStart` 和 `secureConnectionStart` 是真的時刻，`navigation` 的 entry 和 DevTools 的 Network 面板也是。
 
 **不在範圍內**：
@@ -78,6 +78,11 @@ performance.onresourcetimingbufferfull = () => performance.clearResourceTimings(
 | `data:`、`blob:` | 沒有 |
 | 跨源、沒有 CORS 的樣式表裡抓的字型和圖片 | 沒有 |
 | iframe 的文件 | 有，算父文件的 |
+| worker 裡的載入 | 有，算 worker 自己的 |
+| dedicated worker 的主腳本 | 有，算開它的那一方的；載入失敗的沒有 |
+| module worker 靜態 `import` 的 | 有，算開它的那一方的；`import()` 的算 worker 自己的 |
+| SharedWorker 的主腳本和靜態 `import` 的 | 沒有 |
+| `EventSource` | 每一次連線一筆，連線結束時才有 |
 
 ## 詳細設計
 
@@ -94,13 +99,13 @@ performance.onresourcetimingbufferfull = () => performance.clearResourceTimings(
 
 ### 2. renderer：把一個請求的開始和結束湊成一筆
 
-主執行緒的請求送出時都記在 `RequestUrls`（`crates/renderer/src/loader.rs`），多記四樣：送出的時刻（`startTime`，Chrome 也是 renderer 開始抓的時刻，不是 `net` 的）、`initiatorType`、哪一份文件、是不是擋住畫面。轉址時（`did_receive_redirect`）再記下最後一次轉址結束的時刻。
+主執行緒和每個 worker 各有一份 `LoadTimings`（`crates/renderer/src/resource_timing.rs`），照請求的編號記著還沒結束的載入，每筆四樣：送出的時刻（`startTime`，Chrome 也是 renderer 開始抓的時刻，不是 `net` 的）、`initiatorType`、哪一份文件、是不是擋住畫面。轉址時（`did_receive_redirect`）再記下最後一次轉址結束的時刻。
 
-`fetch()` 的結束是 body 從網路收完的那一刻，不管 script 讀了沒有，照規範，Firefox 和 WebKit 也是。那時 renderer 還沒拿到整個 body，不知道解開壓縮之後有多長，所以由 `net` 數，放進 `CompletionStatus` 的 `decoded_body_length`（Chromium 的 `URLLoaderCompletionStatus` 也有這個欄位）。跨源的 `no-cors` 的 `fetch()`，body 本來就不出 `net`：不取消，讓它載完，entry 才有真的結束時刻，HTTP 快取也才存得到。
+`fetch()` 的結束是 body 從網路收完的那一刻，不管 script 讀了沒有，照規範，Firefox 和 WebKit 也是。那時 renderer 還沒拿到整個 body，不知道解開壓縮之後有多長，所以由 `net` 數，放進 `CompletionStatus` 的 `decoded_body_length`（Chromium 的 `URLLoaderCompletionStatus` 也有這個欄位）。跨源的 `no-cors` 的 `fetch()`，body 本來就不出 `net`：不取消，讓它載完，兩個大小由 `net` 數，entry 才有真的結束時刻，HTTP 快取也才存得到。
 
-請求結束的那幾條路（整份收完的、XHR 和 `fetch()` 串流的、媒體的、同步 XHR 的、失敗的、取消的）和告訴 DevTools 的 `NetworkAgent::did_finish`、`did_cancel` 是同樣那幾個地方，在那裡湊成一筆 `EndedLoad`（文件、網址、`ResourceTiming`）。同一個請求可能經過不只一條，第一個算數，所以由知道最多的那一條先說。window 的同步 XHR 不經過 `RequestUrls`，自己記開始的時刻；`EventSource` 也不經過，放到第 2 段。
+請求結束的那幾條路（整份收完的、XHR 和 `fetch()` 串流的、媒體的、同步 XHR 的、失敗的、取消的）和告訴 DevTools 的 `NetworkAgent::did_finish`、`did_cancel` 是同樣那幾個地方，在那裡湊成一筆 `EndedLoad`（文件、網址、`ResourceTiming`）。同一個請求可能經過不只一條，第一個算數，所以由知道最多的那一條先說。同步 XHR 在同一個呼叫裡開始和結束，不進表，自己帶著開始的時刻。
 
-順序照 Blink：先加 entry，再讓元素拿到結果。所以 `load` 和 `error` 的 listener 裡已經查得到那一筆。有些請求是在 script 的呼叫裡結束的（`fetch()` 的 body 讀完、`abort()`、同步 XHR），那時只有 engine 碰得到 DOM，所以結束的先留在 `RequestUrls`，由有 DOM 的那一方拿去加：renderer 在通知 engine 之前，`dom_js` 在呼叫 host 回來之後。XHR 的 `abort()` 和逾時照 Blink 先取消再發事件，`ScriptHost::send_fetches` 讓排著的取消在發事件之前就送出去。
+順序照 Blink：先加 entry，再讓元素拿到結果。所以 `load` 和 `error` 的 listener 裡已經查得到那一筆。有些請求是在 script 的呼叫裡結束的（`fetch()` 的 body 讀完、`abort()`、同步 XHR），那時只有 engine 碰得到 DOM，所以結束的先留在 `LoadTimings`，由有 DOM 的那一方拿去加：renderer 在通知 engine 之前，`dom_js` 在呼叫 host 回來之後。XHR 的 `abort()` 和逾時照 Blink 先取消再發事件，`ScriptHost::send_fetches` 讓排著的取消在發事件之前就送出去。
 
 `initiatorType` 只有開口要的那一端知道（同樣是圖片，可能是 `img`、`input`、`css` 或 SVG 的 `image`），所以由 DOM 送請求時帶著，不從 `RequestDestination` 猜。對照表在 `details.md`。
 
@@ -117,7 +122,11 @@ performance.onresourcetimingbufferfull = () => performance.clearResourceTimings(
 
 ### 4. worker
 
-worker 的請求走自己的表（`worker_thread.rs` 的 `fetches`），欄位和湊的方法一樣，entry 進 worker 自己的 `performance`。同步的 XHR 和 `importScripts()` 也算。worker 的主腳本算在開它的那一方。
+worker 的請求記在它自己的 `LoadTimings`，湊的方法和順序都和主執行緒一樣，entry 進 worker 自己的 `performance`。同步的 XHR 和 `importScripts()` 也算，返回時就查得到。跨源 `no-cors` 的 `fetch()` 和 window 的一樣載完，不在收到 header 時取消。
+
+dedicated worker 的主腳本和它靜態 `import` 的 module 是用開它的那一方的設定抓的，entry 也算那一方的（Chromium 的 `WorkerResourceTimingNotifier`；巢狀的 worker 算外層 worker 的）。它們在 worker 的 thread 上收完，記在另一份 `LoadTimings`，一結束就由 worker 送回去（`WorkerEvent::LoadsEnded`），排在 worker 之後送的訊息前面，所以收到第一個 `message` 時已經查得到。SharedWorker 的不算任何人的。
+
+`EventSource` 的請求由 `EventSourceManager` 送，記在它那個 thread 的 `LoadTimings`，每次連線各一筆。它的轉址由 Browser 自己跟，renderer 收不到每一跳，所以轉址結束的時刻用最後那個請求開始的時刻。
 
 ### 5. iframe
 
@@ -125,9 +134,9 @@ worker 的請求走自己的表（`worker_thread.rs` 的 `fetches`），欄位�
 
 ### 6. `Server-Timing` 和 `toJSON()`
 
-`Server-Timing` 的解析（名稱、`dur`、`desc`，含引號的字串）放在 `site`，renderer 做 entry 時才解析，沒過 TAO 的不解析。`PerformanceServerTiming` 從現在的空殼變成有 `name`、`duration`、`description` 的物件。
+`Server-Timing` 的解析（名稱、`dur`、`desc`，含引號的字串）放在 `site`，renderer 做 entry 時才解析，沒過 TAO 的不解析。`PerformanceServerTiming` 從現在的空殼變成有 `name`、`duration`、`description` 的物件。`serverTiming` 照 Chrome，每次讀都是新的陣列，裡面是同樣的物件；script 第一次讀才建。
 
-`toJSON()` 給 `Performance`、`PerformanceEntry` 和它的子類別、`PerformanceServerTiming`、舊的 `PerformanceTiming` 和 `PerformanceNavigation`，成員的順序照 Chrome。
+`toJSON()` 給 `Performance`、`PerformanceEntry` 和它的子類別、`PerformanceServerTiming`、`PerformanceTimingConfidence`、舊的 `PerformanceTiming` 和 `PerformanceNavigation`，成員和順序照 Chrome（`details.md`）。`PerformanceMark` 和 `PerformanceMeasure` 用 `PerformanceEntry` 的，所以沒有 `detail`。
 
 ### 測試
 
@@ -182,6 +191,10 @@ Firefox 和 WebKit 的 `main`（同一天讀的）藏跨源時間的地方和 Ch
 2. **iframe 的 entry 放在第 3 段，由 Browser 送完整的**：Browser 照父文件的 origin 過濾好再送，多一則訊息；沒有同意的和載入失敗的由父文件自己補開始和結束。理由：回應、轉址和結束的時刻 Browser 都有，不必相信子 frame 的 renderer；過濾只有一個地方，也有 `RedirectChain` 的前例。不選「只給開始和結束」：同源的 iframe 少了連線的時間和大小。不選「這份不做」：要另開一份，而監測效能的 script 和 WPT 都會看它。代價是多一則 Browser 到 renderer 的訊息，照只給該看的規則要有雙網站的測試。
 3. **`requestStart` 和 TLS 開始都量真的**：現在兩個都是代替的，`requestStart` 是連線結束（重用連線時是 `fetchStart`），`secureConnectionStart` 是連線開始；Chromium、Firefox、WebKit 都量真正的。`requestStart` 改成重用連線時是輪到它的那一刻：`net` 對同一個主機的 HTTP/1.1 請求一次最多 6 個，其他的排隊（`RequestGroups`），而 `request_start` 在排隊之前就取了，所以現在排隊會被算成在等伺服器。不選「只補排隊」、「都不補」：TLS 的時間還是代替的。
 4. **TLS 開始掛在 rustls 的 session 儲存上量**：rustls 每次開始握手都先向 `ClientSessionStore` 要上次的 session，TCP 一連上就要。`net` 自己做 `ClientConfig`，把預設的儲存包一層，被問到時記下時刻，再照樣轉給裡面的；用 `tls_backend_preconfigured` 交給 reqwest。TLS 的設定（憑證驗證、ALPN）和 WebSocket 的 `build_websocket_tls_config` 共用一份。理由：不改任何第三方的程式，小程式也量過（`details.md` 的「量 TLS 開始」）。不選「換掉 reqwest」（直接用 hyper-util 和自己的 connector）：還量得到請求真正拿到連線的那一刻，但 reqwest 現在替 `net` 做的事都要自己接。不選「fork reqwest」：多一個要跟著上游更新的 fork。代價是「一開始握手就會問」是 rustls 現在的寫法，不是它保證的，所以要有測試守著，沒記到時退回連線開始。
+
+2026-12-29，使用者決定。
+
+5. **`navigationId` 在第 2 段一起做**：每份文件一個隨機的數字，它的每筆 entry 都是這個，worker 的是 0。理由：規範有寫，Chrome 159 的每一筆都有，`toJSON()` 也列出來；machopo 沒有 bfcache，文件活著就不會變，所以只要 window 上的一個數字和一個 getter。不選「不做」（Firefox 和 WebKit 都沒有做）：`toJSON()` 會比 Chrome 少一個成員，以後做 bfcache 或 D4 時還是要加。
 
 ## 待決定
 

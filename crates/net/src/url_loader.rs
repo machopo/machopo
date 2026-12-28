@@ -56,6 +56,8 @@ pub(crate) struct Body {
     /// Read to its end, but none of it given (a `HEAD`'s, an opaque
     /// `fetch()`'s).
     discarded: bool,
+    /// How much of it was read, given or not.
+    decoded_length: u64,
 }
 
 enum Source {
@@ -70,6 +72,7 @@ enum Source {
 impl Body {
     pub(crate) fn whole(bytes: Bytes) -> Self {
         Self {
+            decoded_length: u64::try_from(bytes.len()).unwrap_or(u64::MAX),
             ahead: (!bytes.is_empty()).then_some(bytes),
             source: Source::Over,
             discarded: false,
@@ -81,6 +84,7 @@ impl Body {
             ahead: None,
             source: Source::File(file),
             discarded: false,
+            decoded_length: 0,
         }
     }
 
@@ -92,6 +96,7 @@ impl Body {
                 ahead: None,
                 source: Source::Blob(BlobSourceBody::new(consumer, len), url.to_owned()),
                 discarded: false,
+                decoded_length: 0,
             },
         }
     }
@@ -101,6 +106,7 @@ impl Body {
             ahead: None,
             source: Source::Http(Box::new(body)),
             discarded: false,
+            decoded_length: 0,
         }
     }
 
@@ -146,6 +152,12 @@ impl Body {
         }
     }
 
+    /// The bytes it was so far, `Content-Encoding` undone, one that is given to
+    /// nobody too.
+    pub(crate) fn decoded_length(&self) -> u64 {
+        self.decoded_length
+    }
+
     /// Its first `length` bytes, or all of it if it is shorter, read ahead:
     /// they still come from [`next`](Self::next).
     pub(crate) async fn read_ahead(&mut self, length: usize) -> Result<Bytes, NetError> {
@@ -164,15 +176,20 @@ impl Body {
     }
 
     async fn read(&mut self) -> Result<Option<Bytes>, NetError> {
-        match &mut self.source {
-            Source::Over => Ok(None),
-            Source::Http(body) => body.next().await,
-            Source::File(body) => body.next().await,
+        let piece = match &mut self.source {
+            Source::Over => None,
+            Source::Http(body) => body.next().await?,
+            Source::File(body) => body.next().await?,
             Source::Blob(body, url) => body
                 .next()
                 .await
-                .map_err(|err| NetError::new(NetErrorCode::Failed, format!("{url}: {err}"))),
-        }
+                .map_err(|err| NetError::new(NetErrorCode::Failed, format!("{url}: {err}")))?,
+        };
+        let length = piece.as_ref().map_or(0, Bytes::len);
+        self.decoded_length = self
+            .decoded_length
+            .saturating_add(u64::try_from(length).unwrap_or(u64::MAX));
+        Ok(piece)
     }
 }
 
@@ -1647,6 +1664,7 @@ mod tests {
     fn a_bodys_length_is_known_ahead_unless_it_is_read_from_a_file() {
         let whole = Body::whole(Bytes::from_static(b"abcde"));
         assert_eq!(whole.expected_len(), Some(5));
+        assert_eq!(whole.decoded_length(), 5);
         assert_eq!(Body::whole(Bytes::new()).expected_len(), Some(0));
         // A blob streamed from the browser's storage: its length, before
         // any of it arrived.

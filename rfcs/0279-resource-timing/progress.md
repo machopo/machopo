@@ -13,7 +13,7 @@
 | 1c `net` 的兩個時刻：輪到請求、TLS 開始 | ✅ | 2026-12-28 |
 | 1d `net` 判斷 TAO，快取分三種 | ✅ | 2026-12-28 |
 | 1e window 的子資源有 `resource` 的 entry | ✅ | 2026-12-28 |
-| 2 worker、`Server-Timing`、`toJSON()`、`EventSource` | | |
+| 2 worker、`Server-Timing`、`toJSON()`、`navigationId`、`EventSource` | ✅ | 2026-12-29 |
 | 3 iframe | | |
 
 ## 驗收
@@ -31,11 +31,18 @@
 | | 從 HTTP 快取來的；別的文件載入過或正在載入的圖片和字型 | 同上 |
 | | 讀不到的樣式表要的圖片和字型沒有 entry；`renderBlockingStatus` | 同上 |
 | | 型別照 MIME Sniffing 縮寫、`contentEncoding`、時間的補法 | `cargo test -p renderer --lib resource_timing` |
-| WPT | `resource-timing/`、`navigation-timing/`、`performance-timeline/`、`preload/modulepreload.html` | `python scripts/test.py wpt <目錄>` |
+| worker | worker 裡的每一種載入，每一條結束的路；`importScripts()` 和同步 XHR 返回時就查得到 | `cargo test -p shell --test it resource_timing::a_worker` |
+| | 主腳本和靜態 `import` 的算開它的那一方的，巢狀的算外層 worker 的；載入失敗的主腳本、SharedWorker 的沒有 | 同上，`cargo test -p renderer --lib worker_thread` |
+| `EventSource` | 每一次連線一筆，每一條結束的路；轉址；被 CSP 擋下的 | `cargo test -p shell --test it resource_timing::each_connection`，`cargo test -p renderer --lib eventsource` |
+| `Server-Timing` | 解析的每一種寫法；子資源和文件的；沒過 TAO 的是空的 | `cargo test -p site server_timing`，`cargo test -p shell --test it resource_timing::a_server_says` |
+| `toJSON()`、`navigationId` | 每一種 entry 的成員和順序；同一份文件的都一樣，worker 的是 0 | `cargo test -p dom_js --test it performance::` |
+| WPT | `resource-timing/`、`server-timing/`、`navigation-timing/`、`performance-timeline/`、`user-timing/`、`hr-time/`、`preload/modulepreload.html` | `python scripts/test.py wpt <目錄>` |
 
 ## 做過的檢查
 
-第 1 段，2026-12-28 到 12-29，Windows 11。
+### 第 1 段
+
+2026-12-28 到 12-29，Windows 11。
 
 **測試**
 
@@ -86,4 +93,49 @@ renderer 的記憶體在載入幾千個之後多 3 到 13 MiB（那個頁面跑�
 - body 收到一半斷掉或解不開的：status 和收到的大小照給。
 - parser 已經過了 `<head>` 時，`<head>` 裡的樣式表也是 `blocking`。
 
-**留給第 2 段的**：worker 裡跨源 `no-cors` 的 `fetch()` 還是收到 header 就取消（`worker_thread.rs`）。
+### 第 2 段
+
+2026-12-29，Windows 11。
+
+**測試**
+
+| 跑了什麼 | 結果 |
+| --- | --- |
+| `cargo test --workspace` | 10,771 條過，12 條略過，4 條沒過，都看時間（`browser` 的 `viz_in_a_gpu_process_draws_a_clients_frames`，`shell` 的 `the_profiler_samples_the_pages_script`、`the_device_pixel_content_box`、`a_session_with_a_hung_page_ends_in_time`），當時同一台機器還在編譯；機器空出來後各跑 5 次都過。之後 mutation test 讓幾個測試多查了幾樣，改到的測試重跑都過 |
+| clippy、`cargo fmt --check`、`sanity.py` 的八項、`protocol_overview.py --check` | 全過 |
+| `test.py boundary`，再加 `--explore 20` | 84 個情境和 20 個新的 seed，都和預期一樣 |
+| `test.py players` | 21 項全過 |
+
+**WPT**
+
+| 目錄 | 結果 |
+| --- | --- |
+| `resource-timing/`，169 份 | 71 份全過（第 1 段 56 份），1,179 項過了 707 項（第 1 段 647 項）；剩下的多半是 iframe 和還沒有的元素 |
+| `server-timing/`（這一段加進清單），10 份 | 9 份全過，539 項都過；另一份要 service worker |
+| `performance-timeline/`、`navigation-timing/`、`user-timing/`、`hr-time/`、`preload/modulepreload.html`，208 份 | 174 份全過，1,733 項過了 1,700 項；`abort-block-bfcache.window.html` 照樣逾時（見第 1 段） |
+| `eventsource/`、`xhr/`、`workers/worker-performance.worker.js` | 都和預期一樣 |
+| `workers/`、`fetch/api/`、`content-security-policy/` | 沒有變差的 |
+
+`resource-timing/` 整個目錄最後跑了兩輪，都有 1 份和預期不同。第二輪的是 `buffer-full-eventually.html`：那個 machopo 的 GPU process 在測試開始前就沒了，machopo 跟著結束。第一輪的沒有留下是哪一份。它單獨跑兩次都過，表裡算它過。GPU process 為什麼沒了還不知道：它沒有留下訊息，Windows 也沒有 crash 的紀錄；這一段沒有動到 `viz`，同一天稍早的三輪都沒有發生過，中間隔著下面說的驅動程式逾時。再發生時要查。
+
+**mutation test**（第 1 段的四份改過的地方跟著改，加上 `mutants-server-timing.toml`、`mutants-json.toml`、`mutants-worker.toml`）：跑了 227 條，225 條抓到，1 條讓測試停不下來（第 1 段的那一條），1 條沒有測試抓得到（也是第 1 段的，在 `docs/test-gaps.md`）。`mutants-net.toml` 只跑 body 長度的 3 條，其他 27 條弄壞的程式和守它們的測試沒有動
+
+- 第一輪沒抓到、補了測試的 4 條：伺服器沒說 `Server-Timing` 的子資源拿到文件的、`dur` 後面沒有分隔就接著讀下一個、主腳本的 entry 比 worker 的第一則訊息晚、沒轉址的 `EventSource` 也有 `redirectEnd`。
+- 第一輪有 7 條超過 600 秒的時限，不算抓到，重跑都抓到了。那時 8 份複本同時跑，這台機器的 AMD 驅動程式逾時了 8 次（Windows 的 `LiveKernelEvent` 141，04:23 到 05:05），7 條裡 6 條跑的時候碰上其中一次，另一條那時同時在編譯別的；4 份以下時沒有發生過。之後同時跑會畫圖的測試不要超過 4 份。
+- 1 條弄壞的是多餘的程式，拿掉了：worker 讀到 `fetch()` 的 body 結尾時再找一次結束的載入（只有替 DevTools 記錄時才會等到那時，worker 不記錄）。
+
+**效能**：release，`main` 和這一段輪流各跑 30 次，worker 從本機的伺服器載入很多個很小的檔案，中位數（分三輪，列的是三輪的範圍）：
+
+| 種類 | `main`，每個載入（ms） | 這一段（ms） |
+| --- | --- | --- |
+| `fetch()` | 0.107 | 0.106 到 0.109 |
+| XHR | 0.099 到 0.101 | 0.095 到 0.100 |
+| 同步 XHR | 0.193 到 0.200 | 0.195 到 0.201 |
+| `importScripts()` | 0.204 到 0.208 | 0.198 到 0.207 |
+
+三輪的差別有正有負，看不出變慢。renderer 的記憶體在載入 3,800 個之後多 4 到 5 MiB，和第 1 段一樣是還沒回收的 entry：XHR 和同步 XHR 各載入 120,000 個，兩邊都一路長到 V8 回收，再回到 75 到 90 MiB。
+
+**做的時候才發現的**
+
+- 跨源 `no-cors` 的 `fetch()`，伺服器給了 `Timing-Allow-Origin` 時，Chrome 的 `decodedBodySize` 是真的大小，machopo 是 0：body 沒有交給任何人，沒有人數過。改成 `net` 讀的時候就數。
+- `xhr/send-redirect.htm` 整個目錄一起跑時偶爾有 1 項失敗，和這一段無關：測試的伺服器對 304 也送了 body，留在連線裡的 byte 被下一個請求讀到。`.ini` 標成偶爾失敗，寫了原因。

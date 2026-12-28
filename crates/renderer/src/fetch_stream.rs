@@ -19,6 +19,8 @@ use dom_api::{StreamPullResult, StreamReadEvent};
 use ipc::data_pipe::{Consumer, Read};
 use protocol::network::{CompletionStatus, ResponseHead};
 
+use crate::resource_timing::LoadEnd;
+
 /// Terminal record emitted at most once per registered stream so callers (such
 /// as the main thread's DevTools `NetworkAgent`) can finalize timing and
 /// captured body bytes outside any `RefCell` borrow.
@@ -30,6 +32,17 @@ pub(crate) struct FetchStreamFinished {
     pub(crate) status: Option<CompletionStatus>,
     /// Populated solely when `record_for_devtools` was `true` at registration.
     pub(crate) devtools_bytes: Vec<Bytes>,
+}
+
+impl FetchStreamFinished {
+    /// How its load ended, for `performance`: one that script let go of before
+    /// its end ends as it does.
+    pub(crate) fn end(&self) -> LoadEnd<'_> {
+        match &self.status {
+            Some(status) => LoadEnd::of_stream(&self.head, status),
+            None => LoadEnd::stopped(Some(&self.head)),
+        }
+    }
 }
 
 /// Outcome of delivering `RendererMsg::ResourceComplete` to
@@ -527,7 +540,11 @@ mod tests {
                 Arc::new(|_| {}),
                 Box::new(|_, _| {}),
             );
-            let sink = crate::blob::RendererStreamSink::boxed(&blob_readers, &mgr, None);
+            let sink = crate::blob::RendererStreamSink::boxed(
+                &blob_readers,
+                &mgr,
+                &crate::resource_timing::LoadTimings::default(),
+            );
             Self {
                 mgr,
                 sink,

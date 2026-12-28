@@ -698,7 +698,7 @@ impl FilePlayer {
         if self.request.request_urls.owner(id).is_some() {
             let head = self.take_head();
             let end = LoadEnd::stopped(head.as_deref());
-            self.request.request_urls.ended(id, &end);
+            self.request.request_urls.timings.ended(id, &end);
             super::documents::cancel_request(
                 &self.request.to_browser,
                 &self.request.network_agent,

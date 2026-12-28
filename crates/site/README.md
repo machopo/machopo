@@ -140,6 +140,10 @@ W3C Reporting API v1 `Reporting-Endpoints` 標頭解析與報告 URL 去敏（�
 - `push_json_string`：純 safe、無 panic 的 RFC 8259 JSON 字串跳脫寫入器，供 `site::csp`、`site::reporting` 與 `net::reporting` 共用。
 - 上限常數（`MAX_REPORTING_ENDPOINTS`、`MAX_ENDPOINT_NAME_BYTES`、`MAX_ENDPOINT_URL_BYTES`、`MAX_REPORT_TYPE_BYTES`、`MAX_REPORT_URL_BYTES`、`MAX_REPORT_BODY_JSON_BYTES`）供 `protocol::reporting` 的 wire bound 共用單一來源。
 
+## `server_timing`
+
+`Server-Timing` 標頭的解析（對應 Chromium 的 `ParseServerTimingHeader`），由 `renderer` 在做 `performance` 的 entry 時用：`parse` 給每個 `Metric`（名稱、`dur`、`desc`）。照 Chrome 比標頭的文法寬：值後面多出來的字跳過，碰到沒有名稱的就停在那裡，前面的留著。
+
 ## 測試
 
 `cargo test -p site`：registrable domain（萬用字元和例外、punycode、private 的後綴、不認得的頂層網域、不是名稱的），網站（同一個 registrable domain 的 host、scheme、port、沒有 registrable domain 的 host、opaque 的 origin），storage key（最上層的、同一個網站的、別的網站的、中間隔著別的網站的、opaque 的），`sandbox` 的旗標解析、15 個 token、無效 token 錯誤與聯集，RFC 8941 Structured Headers 解析，Permissions Policy 標頭／`allow` 屬性解析、wildcard 邊界、§7 繼承矩陣與 `ch-ua*`／`ch-ua-high-entropy-values` 預設 allowlist，`user_agent` 的 V8 里程碑一致、GREASE 品牌表、11 個 Client Hints 序列化、`Accept-CH` 解析與 `Accept-Language` 格式化，`image_mime` 的 MIME 比對與副檔名查表，`hsts` 的 RFC 6797 標頭解析（大小寫、引號跳脫、分號、未知指令、重複／非法指令拒絕、僅取首個標頭、飽和溢位）、主機正規化（拒絕 IP 與空 label）與祖先網域迭代，`mime` 的 `is_nosniff`、`is_json_mime_type`、`is_xml_mime_type`、`parse_mime_type` 與 `extract_mime_type` 邊界案例，`reporting` 的 `Reporting-Endpoints` 解析、重複覆寫、trustworthy 檢查、URL 去敏（含 COEP `blockedURL` 本地 scheme 保留）、COEP／COOP 報告 JSON 序列化與上限測試，`sri` 的演算法解析、base64url／省略 padding、`?options`、`1 mod 4` 保留、最強演算法選取、opaque 阻擋與 console 錯誤訊息測試，`mixed_content` 的 `InsecureRequestPolicy`、`UpgradeInsecureNavigationHost` 正規化與上限、僅加密 scheme 限制、`ResourceKind`（含 `ImageSet`）、URL 升級與降級還原、`should_upgrade_*`／`should_autoupgrade_mixed_content`／`is_blocked_mixed_content` 與 console 訊息，以及 `csp` 的解析（policy、directive、來源、nonce、hash、關鍵字和每一條訊息）、fallback 的鏈和 URL 的比對（Chromium 的 `csp_source_unittest.cc` 的 scheme、host、port、path、轉址的案例），每種請求、導覽與 `block-all-mixed-content` 的違規（被擋的 URL、console 的字、報告的 URL，含 `script-src-elem` 外部 script SRI hash 放行與轉址保留及 `Report-Only` 升級前 URL），inline 的內容和字串編譯成的 script、WebAssembly 的違規（管它的清單、console 的字、`sample`）。

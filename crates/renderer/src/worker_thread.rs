@@ -66,6 +66,7 @@ pub type WorkerEngineMake = fn(EngineSettings, dom::WorkerKind) -> Box<dyn Worke
 use crate::canvas_encoder::CanvasEncoder;
 use crate::crypto_worker::CryptoWorker;
 use crate::render_thread::SystemFontSource;
+use crate::resource_timing::{AskedResource, LoadEnd, LoadTimings};
 use crate::task_queue::MainThreadScheduler;
 
 /// Font source configuration shared cheaply across worker threads in a
@@ -225,6 +226,10 @@ pub(crate) enum WorkerEvent {
     /// the browser, which follows them), before it ran or failed: told as
     /// of its `Worker`'s realm.
     CspViolations(Vec<site::csp::Violation>),
+    /// Loads of its script, or of its graph's static imports, that ended:
+    /// for the `performance` of its `Worker`'s realm, before what its script
+    /// sends.
+    LoadsEnded(Vec<dom::EndedLoad>),
 }
 
 /// A task of a worker's thread.
@@ -728,6 +733,8 @@ impl Workers {
         });
         // Its time origin (Blink's `WorkerThread` takes it as it is made).
         let time_origin = std::time::Instant::now();
+        let script_asked =
+            AskedResource::of(None, start.url.as_str(), dom::ResourceInitiator::Other);
         let thread = std::thread::Builder::new()
             .name("DedicatedWorker thread".into())
             .spawn({
@@ -747,6 +754,7 @@ impl Workers {
                         id,
                         token,
                         script_load,
+                        script_asked,
                         start,
                         time_origin,
                         agent,
@@ -1172,6 +1180,10 @@ struct GlobalHost {
     /// Its creator's, which its module worker's static imports are asked
     /// of; shared with its loop, which asks them of their redirects.
     outside_csp: Rc<OutsideCsp>,
+    /// What its `performance` tells of the loads it asks for, and its
+    /// creator's of its graph's static imports; shared with its loop.
+    loads: LoadTimings,
+    outside_loads: OutsideLoads,
     /// The blob URLs it registered and hasn't revoked.
     blob_urls: RefCell<HashSet<String>>,
     /// Set by `close()`: its loop ends after the task that closed it.
@@ -1324,6 +1336,59 @@ impl OutsideCsp {
     }
 }
 
+/// What a worker's creator's `performance` tells of (HTML's outside
+/// settings'): the loads of its main script and of its graph's static imports,
+/// each sent as it ends, before what the worker's script does next. Nobody
+/// is told of a shared worker's.
+#[derive(Clone)]
+struct OutsideLoads {
+    timings: LoadTimings,
+    creator: Option<(Owner, Arc<MainThreadScheduler>, u64)>,
+}
+
+impl OutsideLoads {
+    /// Those of worker `id` of `owner`'s.
+    fn of(owner: Owner, scheduler: &Arc<MainThreadScheduler>, id: u64) -> Self {
+        Self {
+            timings: LoadTimings::default(),
+            creator: Some((owner, Arc::clone(scheduler), id)),
+        }
+    }
+
+    /// Those of a worker that tells nobody.
+    fn of_nobody() -> Self {
+        Self {
+            timings: LoadTimings::default(),
+            creator: None,
+        }
+    }
+
+    /// Tells the creator of the loads that ended since the last time.
+    fn tell(&self) {
+        let ended = self.timings.take_ended();
+        if let Some((owner, scheduler, id)) = &self.creator
+            && !ended.is_empty()
+        {
+            owner.post(scheduler, *id, WorkerEvent::LoadsEnded(ended));
+        }
+    }
+}
+
+/// Tells the worker's `performance` of the loads that are over since the last
+/// time, `loads`: before script hears that they are, as on the main thread
+/// (`documents::add_ended_loads`).
+fn add_ended_loads(engine: &mut dyn WorkerEngine, loads: &LoadTimings) {
+    let ended = loads.take_ended();
+    if !ended.is_empty() {
+        engine.loads_ended(ended);
+    }
+}
+
+/// A module of a worker's at `url`, being asked for.
+fn asked_module(url: &url::Url) -> Option<AskedResource> {
+    AskedResource::of(None, url.as_str(), dom::ResourceInitiator::Script)
+}
+
 /// What a worker's subresource fetch it blocked on gave
 /// (`GlobalHost::load_with_timeout`): how it ended, and what its policies
 /// found at the redirects it followed, for its global to be told of.
@@ -1348,10 +1413,13 @@ impl GlobalHost {
     /// tasks (including streaming `WorkerTask::XhrBody` notifications).
     /// Each redirect is asked of its policies as a `destination`'s, as its
     /// DOM asked the request: one they refuse ends it as the browser
-    /// refusing it would (Blink's `ResourceLoader::WillFollowRedirect`).
+    /// refusing it would (Blink's `ResourceLoader::WillFollowRedirect`). What
+    /// its `performance` tells of it, `asked`, waits for its engine's call to
+    /// return.
     fn load_with_timeout(
         &self,
         request: ResourceRequest,
+        mut asked: Option<AskedResource>,
         destination: site::csp::RequestDestination,
         timeout: Option<std::time::Duration>,
     ) -> SyncLoaded {
@@ -1372,6 +1440,7 @@ impl GlobalHost {
         // Refused at a redirect here: the browser's load is still going.
         let mut refused = false;
         if sent.is_err() {
+            self.loads.ended_unsent(asked, &LoadEnd::stopped(None));
             return SyncLoaded {
                 load: SyncLoad::NotSent,
                 csp_violations,
@@ -1409,6 +1478,9 @@ impl GlobalHost {
                         redirect,
                         ..
                     } if redirected == request_id => {
+                        if let Some(asked) = &mut asked {
+                            asked.redirected(&redirect.response);
+                        }
                         let pre_upgrade = redirect
                             .insecure_scheme_was_upgraded
                             .then(|| {
@@ -1464,6 +1536,11 @@ impl GlobalHost {
             }
         };
         self.tasks.put_back(WorkerQueue::Browser, others);
+        let end = match &outcome {
+            SyncLoad::Done(result) => LoadEnd::of_result(result),
+            SyncLoad::NotSent | SyncLoad::TimedOut | SyncLoad::Stopped => LoadEnd::stopped(None),
+        };
+        self.loads.ended_unsent(asked, &end);
         // Not answered, or refused at a redirect: its load stopped.
         if refused || !matches!(outcome, SyncLoad::Done(_)) {
             #[expect(
@@ -1511,6 +1588,16 @@ impl GlobalHost {
         self.scheduler.next_request_id()
     }
 
+    /// Whose `performance` tells of a module's load: its creator's of its
+    /// graph's static imports (`outside`), its own of an `import()`'s.
+    fn loads_of(&self, outside: bool) -> &LoadTimings {
+        if outside {
+            &self.outside_loads.timings
+        } else {
+            &self.loads
+        }
+    }
+
     /// Module request `request_id` for `url`, which a policy refused
     /// before it was sent: after the tasks posted before, it fails as the
     /// browser refusing it would have answered (`ERR_BLOCKED_BY_CSP`).
@@ -1529,6 +1616,7 @@ impl GlobalHost {
         };
         let earlier = self.module_fetches.borrow_mut().insert(request_id, fetch);
         debug_assert!(earlier.is_none(), "request {request_id} sent twice");
+        self.loads_of(outside).refused(asked_module(url));
         let error = NetError::new(code, url.as_str());
         post_task(
             &self.tasks,
@@ -1592,7 +1680,9 @@ impl dom_api::WorkerGlobalHost for GlobalHost {
             request.initiator.as_deref(),
         );
         request.upgrade_if_insecure = self.insecure_requests_policy.upgrades_insecure_requests();
-        let loaded = self.load_with_timeout(request, site::csp::RequestDestination::Script, None);
+        let asked = AskedResource::of(None, url.as_str(), dom::ResourceInitiator::Other);
+        let loaded =
+            self.load_with_timeout(request, asked, site::csp::RequestDestination::Script, None);
         let script = match loaded.load {
             SyncLoad::Done(result) => imported_worker_script(&result),
             SyncLoad::NotSent | SyncLoad::TimedOut | SyncLoad::Stopped => None,
@@ -1631,6 +1721,9 @@ impl dom_api::WorkerGlobalHost for GlobalHost {
             );
             return;
         };
+        let asked = AskedResource::of(None, &request.url, request.resource_initiator())
+            .map(|asked| asked.with_redirect(resource.redirect));
+        self.loads.sent(request_id, asked);
         let sent = self.to_browser.send(RendererHostMsg::FetchResource {
             request_id,
             worker: Some(self.token),
@@ -1661,6 +1754,11 @@ impl dom_api::WorkerGlobalHost for GlobalHost {
             },
         );
         debug_assert!(earlier.is_none(), "request {request_id} sent twice");
+        if crate::resource_timing::tells_of_refused(request, reason) {
+            let initiator = request.resource_initiator();
+            self.loads
+                .refused(AskedResource::of(None, &request.url, initiator));
+        }
         let error = NetError::new(crate::loader::refusal_code(reason), request.url.clone());
         post_task(
             &self.tasks,
@@ -1686,9 +1784,14 @@ impl dom_api::WorkerGlobalHost for GlobalHost {
         };
         // Synchronous worker loads wait for a single whole-body `ResourceResponse`.
         resource.stream_response = false;
+        let asked = AskedResource::of(None, &request.url, request.resource_initiator());
         // Script's connection, as its DOM asked it.
-        let loaded =
-            self.load_with_timeout(resource, site::csp::RequestDestination::Empty, timeout);
+        let loaded = self.load_with_timeout(
+            resource,
+            asked,
+            site::csp::RequestDestination::Empty,
+            timeout,
+        );
         dom_api::SyncXhrAnswer {
             outcome: match loaded.load {
                 SyncLoad::Done(result) => crate::loader::sync_xhr_outcome(*result),
@@ -1820,6 +1923,8 @@ impl dom_api::WorkerGlobalHost for GlobalHost {
         };
         let earlier = self.module_fetches.borrow_mut().insert(request_id, fetch);
         debug_assert!(earlier.is_none(), "request {request_id} sent twice");
+        self.loads_of(outside)
+            .sent(request_id, asked_module(&effective_url));
         let sent = self.to_browser.send(RendererHostMsg::FetchResource {
             request_id,
             worker: Some(self.token),
@@ -1858,7 +1963,9 @@ impl dom_api::WorkerGlobalHost for GlobalHost {
             fetches.remove(&request_id);
             request_id
         };
-        self.xhr_streams.borrow_mut().remove(&request_id);
+        let stream = self.xhr_streams.borrow_mut().remove(&request_id);
+        let end = LoadEnd::stopped(stream.as_ref().map(|stream| &*stream.head));
+        self.loads.ended(request_id, &end);
         #[expect(
             clippy::let_underscore_must_use,
             reason = "legacy unhandled send result"
@@ -1935,8 +2042,10 @@ pub(crate) struct Agent {
 struct WorkerThread {
     id: u64,
     token: DedicatedWorkerToken,
-    /// The number of the load of its script, which it waits for first.
+    /// The number of the load of its script, which it waits for first, and
+    /// what its creator's `performance` will tell of it.
     script_load: u64,
+    script_asked: Option<AskedResource>,
     start: WorkerStart,
     time_origin: std::time::Instant,
     agent: Agent,
@@ -1994,6 +2103,7 @@ fn run(thread: WorkerThread) {
         id,
         token,
         script_load,
+        script_asked,
         start,
         time_origin,
         agent,
@@ -2075,10 +2185,16 @@ fn run(thread: WorkerThread) {
         Some(credentials) => crate::loader::module_loaded(&result, dom::ModuleType::JavaScript)
             .map(|root| MainScript::Module(root, credentials)),
     };
+    // Its creator isn't told of one that failed, as in Chrome.
     let Some(main) = main else {
         owner.post(&scheduler, id, WorkerEvent::ScriptFailed);
         return;
     };
+    let outside_loads = OutsideLoads::of(owner, &scheduler, id);
+    outside_loads
+        .timings
+        .ended_unsent(script_asked, &LoadEnd::of_result(&result));
+    outside_loads.tell();
     let url = match &main {
         MainScript::Classic(script) => script.url.clone(),
         MainScript::Module(root, _) => root.url.clone(),
@@ -2143,6 +2259,7 @@ fn run(thread: WorkerThread) {
             worker_token,
             loader,
             begin_frame,
+            outside_loads,
         },
     );
     let host = GlobalHost {
@@ -2167,6 +2284,8 @@ fn run(thread: WorkerThread) {
         prohibits_mixed_security_contexts: worker_prohibits_mixed,
         insecure_requests_policy: worker_insecure_requests_policy,
         outside_csp: Rc::clone(&outside_csp),
+        loads: runtime.loads.clone(),
+        outside_loads: runtime.outside_loads.clone(),
         blob_urls: RefCell::new(HashSet::new()),
         closing: Rc::clone(&runtime.closing),
         shared: shared.clone(),
@@ -2384,6 +2503,7 @@ fn run_shared(thread: SharedWorkerThread) {
             worker_token,
             loader: 0,
             begin_frame: None,
+            outside_loads: OutsideLoads::of_nobody(),
         },
     );
     let host = GlobalHost {
@@ -2405,6 +2525,8 @@ fn run_shared(thread: SharedWorkerThread) {
         prohibits_mixed_security_contexts: init.prohibits_mixed_security_contexts,
         insecure_requests_policy: init.insecure_requests_policy,
         outside_csp: Rc::clone(&outside_csp),
+        loads: runtime.loads.clone(),
+        outside_loads: runtime.outside_loads.clone(),
         blob_urls: RefCell::new(HashSet::new()),
         closing: Rc::clone(&runtime.closing),
         shared: shared.clone(),
@@ -2534,6 +2656,10 @@ struct WorkerRuntime {
     event_sources: Rc<RefCell<crate::eventsource::EventSourceManager>>,
     fetch_streams: Rc<RefCell<crate::fetch_stream::FetchStreamManager>>,
     workers: Rc<Workers>,
+    /// What its `performance` tells of its loads, and its creator's of those
+    /// of its script.
+    loads: LoadTimings,
+    outside_loads: OutsideLoads,
     begin_frame_sub: Option<compositor::BeginFrameSubscription>,
 }
 
@@ -2551,6 +2677,7 @@ struct WorkerRuntimeInit {
     worker_token: WorkerToken,
     loader: u64,
     begin_frame: Option<(LocalFrameToken, compositor::BeginFrameRegistrar)>,
+    outside_loads: OutsideLoads,
 }
 
 impl WorkerRuntime {
@@ -2573,7 +2700,9 @@ impl WorkerRuntime {
             worker_token,
             loader,
             begin_frame,
+            outside_loads,
         } = init;
+        let loads = LoadTimings::default();
         let closing = Rc::new(Cell::new(false));
         let fetches = Rc::new(RefCell::new(HashMap::new()));
         let xhr_streams = Rc::new(RefCell::new(HashMap::new()));
@@ -2623,12 +2752,14 @@ impl WorkerRuntime {
                     post_task(&tasks, WorkerTask::EventSourceLocalEvents);
                 }
             }),
+            loads.clone(),
         );
         let fetch_streams = new_worker_fetch_streams(
             &tasks,
             to_browser.clone(),
             worker_token,
             Rc::clone(&keepalive_fetches),
+            loads.clone(),
         );
         let workers = Rc::new(Workers::new(
             Some(make),
@@ -2681,7 +2812,7 @@ impl WorkerRuntime {
                 stream_sink: Some(crate::blob::RendererStreamSink::boxed(
                     &blob_readers,
                     &fetch_streams,
-                    None,
+                    &loads,
                 )),
                 ..Default::default()
             },
@@ -2702,6 +2833,8 @@ impl WorkerRuntime {
             event_sources,
             fetch_streams,
             workers,
+            loads,
+            outside_loads,
             begin_frame_sub,
         }
     }
@@ -2839,6 +2972,7 @@ fn setup_worker_engine(
 
 struct WorkerXhrStream {
     fetch_id: u64,
+    head: Box<protocol::network::ResponseHead>,
     body_pipe: Option<ipc::data_pipe::Consumer>,
     completion: Option<protocol::network::CompletionStatus>,
 }
@@ -2899,6 +3033,7 @@ fn new_worker_fetch_streams(
     to_browser: BrowserSender,
     worker_token: WorkerToken,
     keepalive_fetches: Rc<RefCell<HashMap<u64, u64>>>,
+    loads: LoadTimings,
 ) -> Rc<RefCell<crate::fetch_stream::FetchStreamManager>> {
     let wake_tasks = Arc::downgrade(tasks);
     let cancel_tasks = Arc::downgrade(tasks);
@@ -2924,12 +3059,13 @@ fn new_worker_fetch_streams(
                 client_gone: false,
             });
         },
-        |_| {},
+        move |record| loads.ended(record.request_id, &record.end()),
     )
 }
 
 fn read_worker_xhr_stream(
     engine: &mut dyn WorkerEngine,
+    loads: &LoadTimings,
     tasks: &Arc<WorkerScheduler>,
     fetches: &RefCell<HashMap<u64, WorkerFetch>>,
     xhr_streams: &RefCell<HashMap<u64, WorkerXhrStream>>,
@@ -2970,11 +3106,12 @@ fn read_worker_xhr_stream(
         read = read.saturating_add(bytes.len());
         engine.xhr_response_chunk(fetch_id, &bytes);
     }
-    maybe_finish_worker_xhr_stream(engine, fetches, xhr_streams, request_id);
+    maybe_finish_worker_xhr_stream(engine, loads, fetches, xhr_streams, request_id);
 }
 
 fn maybe_finish_worker_xhr_stream(
     engine: &mut dyn WorkerEngine,
+    loads: &LoadTimings,
     fetches: &RefCell<HashMap<u64, WorkerFetch>>,
     xhr_streams: &RefCell<HashMap<u64, WorkerXhrStream>>,
     request_id: u64,
@@ -2994,9 +3131,11 @@ fn maybe_finish_worker_xhr_stream(
         return;
     };
     fetches.borrow_mut().remove(&request_id);
-    let ok = stream
-        .completion
-        .is_some_and(|status| status.error.is_none());
+    let ok = stream.completion.is_some_and(|status| {
+        loads.ended(request_id, &LoadEnd::of_stream(&stream.head, &status));
+        status.error.is_none()
+    });
+    add_ended_loads(engine, loads);
     engine.xhr_response_complete(stream.fetch_id, ok);
 }
 
@@ -3085,11 +3224,16 @@ impl WorkerRuntime {
             event_sources,
             fetch_streams,
             workers,
+            loads,
+            outside_loads,
             begin_frame_sub: begin_frame,
         } = self;
         let engine: &mut dyn WorkerEngine = &mut **engine;
         let worker_token = *worker_token;
         let mut failed = false;
+        // The heads of the `fetch()`es whose body script doesn't get, till
+        // their loads end (the main thread's `InlineFetchHeads`).
+        let mut inline_heads = HashMap::new();
         loop {
             // What its DOM has for its console (a Content Security Policy's
             // violations), since the task before: printed, as its script's
@@ -3102,6 +3246,9 @@ impl WorkerRuntime {
             if shared.stopping() {
                 break;
             }
+            // Those that nobody hears of: cancelled or refused.
+            add_ended_loads(engine, loads);
+            outside_loads.tell();
             // Closed by its script or the task before (Blink's `WorkerThread::
             // DidProcessTask`): flush pending placeholder-linked `OffscreenCanvas`
             // objects first so a final draw followed immediately by `self.close()`
@@ -3187,6 +3334,7 @@ impl WorkerRuntime {
                     WorkerEvent::CspViolations(violations) => {
                         engine.worker_csp_violations(child, violations);
                     }
+                    WorkerEvent::LoadsEnded(loads) => engine.worker_loads_ended(child, loads),
                     WorkerEvent::Closed => {
                         engine.worker_closed(child);
                         workers.forget(child);
@@ -3197,7 +3345,7 @@ impl WorkerRuntime {
                     }
                 },
                 WorkerTask::XhrBody { request_id } => {
-                    read_worker_xhr_stream(engine, tasks, fetches, xhr_streams, request_id);
+                    read_worker_xhr_stream(engine, loads, tasks, fetches, xhr_streams, request_id);
                 }
                 WorkerTask::BlobPipeReadable { read_id } => {
                     if let Some(event) =
@@ -3254,6 +3402,8 @@ impl WorkerRuntime {
                     if let Some(event) =
                         crate::fetch_stream::FetchStreamManager::drain(fetch_streams, stream_id)
                     {
+                        // Its load was told of as it was over, before this
+                        // (only a record for DevTools waits for the body).
                         engine.fetch_stream_event(stream_id, event);
                     }
                 }
@@ -3267,7 +3417,7 @@ impl WorkerRuntime {
                         body_pipe,
                         ..
                     } => {
-                        let es_conn = event_sources.borrow().connection_for_request(request_id);
+                        let es_conn = event_sources.borrow_mut().respond(request_id, &head);
                         if let Some(connection_id) = es_conn {
                             if engine.event_source_response_head(connection_id, *head) {
                                 event_sources
@@ -3282,14 +3432,20 @@ impl WorkerRuntime {
                         };
                         if !entry.is_xhr {
                             fetches.borrow_mut().remove(&request_id);
-                            let is_null_body = matches!(head.status, 101 | 103 | 204 | 205 | 304);
-                            let fetched = if is_null_body {
-                                crate::loader::fetched_response_from_head(
+                            // An opaque one's never comes: its load goes on to
+                            // its end, as on the main thread
+                            // (`did_receive_resource_head`).
+                            let has_no_body = matches!(head.status, 101 | 103 | 204 | 205 | 304)
+                                || head.tainting == ResponseTainting::Opaque;
+                            let fetched = if has_no_body {
+                                let fetched = crate::loader::fetched_response_from_head(
                                     &head,
                                     dom_api::FetchedResponseBody::Inline(std::sync::Arc::from(
                                         &[][..],
                                     )),
-                                )
+                                );
+                                inline_heads.insert(request_id, head);
+                                fetched
                             } else {
                                 if entry.keepalive {
                                     keepalive_fetches.borrow_mut().insert(request_id, entry.id);
@@ -3316,12 +3472,20 @@ impl WorkerRuntime {
                             request_id,
                             WorkerXhrStream {
                                 fetch_id,
+                                head,
                                 body_pipe: Some(body_pipe),
                                 completion: None,
                             },
                         );
                         engine.xhr_response_head(fetch_id, xhr_head);
-                        read_worker_xhr_stream(engine, tasks, fetches, xhr_streams, request_id);
+                        read_worker_xhr_stream(
+                            engine,
+                            loads,
+                            tasks,
+                            fetches,
+                            xhr_streams,
+                            request_id,
+                        );
                     }
                     RendererMsg::ResourceComplete {
                         request_id, status, ..
@@ -3349,6 +3513,7 @@ impl WorkerRuntime {
                         let Some(status) = unmatched else {
                             maybe_finish_worker_xhr_stream(
                                 engine,
+                                loads,
                                 fetches,
                                 xhr_streams,
                                 request_id,
@@ -3358,16 +3523,27 @@ impl WorkerRuntime {
                         if let Some(fetch_id) = keepalive_fetches.borrow_mut().remove(&request_id) {
                             engine.fetch_keepalive_finished(fetch_id);
                         }
+                        // Its end, if it wasn't a stream's, is told of by what it
+                        // had: a head, or nothing.
+                        if !fetch_streams.borrow().contains(request_id) {
+                            let head: Option<Box<_>> = inline_heads.remove(&request_id);
+                            let end = head.as_deref().map_or(LoadEnd::stopped(None), |head| {
+                                LoadEnd::of_stream(head, &status)
+                            });
+                            loads.ended(request_id, &end);
+                        }
                         match crate::fetch_stream::FetchStreamManager::on_complete(
                             fetch_streams,
                             request_id,
                             status,
                         ) {
                             crate::fetch_stream::FetchCompleteOutcome::Ready(event) => {
+                                add_ended_loads(engine, loads);
                                 engine.fetch_stream_event(request_id, event);
                             }
                             crate::fetch_stream::FetchCompleteOutcome::Deferred => {}
                             crate::fetch_stream::FetchCompleteOutcome::Unknown => {
+                                add_ended_loads(engine, loads);
                                 // Drop `fetches` borrow before running script (`onerror`
                                 // may synchronously call `xhr.send()`).
                                 let entry = fetches.borrow_mut().remove(&request_id);
@@ -3385,6 +3561,12 @@ impl WorkerRuntime {
                     RendererMsg::ResourceResponse {
                         request_id, result, ..
                     } => {
+                        // Its own or, a static import's, its creator's.
+                        let end = LoadEnd::of_result(&result);
+                        loads.ended(request_id, &end);
+                        add_ended_loads(engine, loads);
+                        outside_loads.timings.ended(request_id, &end);
+                        outside_loads.tell();
                         let fetch = fetches.borrow_mut().remove(&request_id);
                         if let Some(fetch) = fetch {
                             engine
@@ -3428,18 +3610,24 @@ impl WorkerRuntime {
                         request_id,
                         redirect,
                         ..
-                    } => worker_redirect_received(
-                        engine,
-                        tasks,
-                        fetches,
-                        module_fetches,
-                        outside_csp,
-                        to_browser,
-                        worker_token,
-                        request_id,
-                        &redirect.new_url,
-                        redirect.insecure_scheme_was_upgraded,
-                    ),
+                    } => {
+                        loads.redirected(request_id, &redirect.response);
+                        outside_loads
+                            .timings
+                            .redirected(request_id, &redirect.response);
+                        worker_redirect_received(
+                            engine,
+                            tasks,
+                            fetches,
+                            module_fetches,
+                            outside_csp,
+                            to_browser,
+                            worker_token,
+                            request_id,
+                            &redirect.new_url,
+                            redirect.insecure_scheme_was_upgraded,
+                        );
+                    }
                     // What its policies found at a redirect the browser followed
                     // of an `EventSource`'s connection.
                     RendererMsg::ContentSecurityPolicyViolations {
@@ -4285,6 +4473,8 @@ mod tests {
                     id: 1,
                 },
             }),
+            loads: LoadTimings::default(),
+            outside_loads: OutsideLoads::of_nobody(),
             blob_urls: RefCell::default(),
             closing: Rc::default(),
             shared: Arc::default(),
@@ -4331,6 +4521,54 @@ mod tests {
             host.fetch_xhr_sync(&fetch_request(true), None).outcome,
             dom_api::SyncXhrOutcome::NetworkError
         ));
+        assert_eq!(told(&host.loads), ["https://a.example/ XmlHttpRequest"]);
+    }
+
+    /// What `loads` tells of since the last time: each load's name and who
+    /// asked for it.
+    fn told(loads: &LoadTimings) -> Vec<String> {
+        let ended = loads.take_ended().into_iter();
+        ended
+            .map(|load| format!("{} {:?}", load.name, load.timing.initiator))
+            .collect()
+    }
+
+    /// A worker's creator is told of the loads of its script as they end, once
+    /// each, in a task of its own; nobody is of a shared worker's.
+    #[test]
+    fn a_workers_scripts_loads_go_to_its_creator() {
+        let (_to_renderer, _compositor, renderer) = crate::task_queue::channel();
+        let sent = || {
+            renderer
+                .scheduler
+                .try_next(crate::task_queue::TaskQueues::ALL)
+        };
+        let url = url::Url::parse("https://a.example/m.js").unwrap();
+        for (outside, is_told) in [
+            (OutsideLoads::of(Owner::Main, &renderer.scheduler, 9), true),
+            (OutsideLoads::of_nobody(), false),
+        ] {
+            outside.tell();
+            assert!(sent().is_none(), "nothing ended");
+            outside.timings.sent(1, asked_module(&url));
+            outside.tell();
+            assert!(sent().is_none(), "nor has this one");
+            outside.timings.ended(1, &LoadEnd::stopped(None));
+            outside.tell();
+            match sent() {
+                Some(crate::task_queue::MainThreadTask::Worker {
+                    id: 9,
+                    event: WorkerEvent::LoadsEnded(loads),
+                }) => {
+                    assert!(is_told);
+                    let names: Vec<_> = loads.iter().map(|load| load.name.as_str()).collect();
+                    assert_eq!(names, [url.as_str()]);
+                }
+                other => assert!(other.is_none() && !is_told),
+            }
+            outside.tell();
+            assert!(sent().is_none(), "once");
+        }
     }
 
     /// A worker's `fetch()` whose request isn't sent fails as one the
@@ -4384,10 +4622,14 @@ mod tests {
         // doesn't take it.
         let bound = Some(std::time::Duration::from_secs(5));
         let destination = site::csp::RequestDestination::Script;
-        let SyncLoad::Done(result) = host.load_with_timeout(request, destination, bound).load
+        let asked = AskedResource::of(None, &request.url, dom::ResourceInitiator::Other);
+        let SyncLoad::Done(result) = host
+            .load_with_timeout(request, asked, destination, bound)
+            .load
         else {
             panic!("the load waited on");
         };
+        assert_eq!(told(&host.loads), ["https://a.example/s.js Other"]);
         assert!(matches!(*result, Err(error) if error.code == NetErrorCode::Failed));
         assert!(matches!(
             host.tasks.try_next(|_| true),
@@ -4464,7 +4706,7 @@ mod tests {
                 ResourceRequest::try_new("https://a.example/a", RequestDestination::Empty).unwrap();
             let bound = Some(std::time::Duration::from_secs(5));
             let loaded =
-                host.load_with_timeout(request, site::csp::RequestDestination::Empty, bound);
+                host.load_with_timeout(request, None, site::csp::RequestDestination::Empty, bound);
             let SyncLoad::Done(result) = loaded.load else {
                 panic!("the load waited on");
             };
@@ -4618,8 +4860,23 @@ mod tests {
             )
         ));
         assert!(host.module_fetches.borrow()[&refused].outside);
+        // Whose `performance` tells of each: its creator's of the graph's.
+        assert_eq!(
+            told(&host.outside_loads.timings),
+            ["https://other.example/m.js Script"]
+        );
+        for id in [dynamic, sent] {
+            for loads in [&host.outside_loads.timings, &host.loads] {
+                loads.ended(id, &LoadEnd::stopped(None));
+            }
+        }
+        assert_eq!(
+            told(&host.outside_loads.timings),
+            ["https://a.example/m.js Script"]
+        );
+        assert_eq!(told(&host.loads), ["https://other.example/m.js Script"]);
         // Told its creator: a task of the main thread's for its `Worker`.
-        let told = || {
+        let tasks = || {
             std::iter::from_fn(|| {
                 renderer
                     .scheduler
@@ -4627,7 +4884,7 @@ mod tests {
             })
             .collect::<Vec<_>>()
         };
-        let reports = told();
+        let reports = tasks();
         let [
             crate::task_queue::MainThreadTask::Worker {
                 id: 9,
@@ -4648,7 +4905,7 @@ mod tests {
         // A redirect of one sent is asked the same.
         assert!(!host.outside_csp.allows(own.as_str(), other.as_str(), true));
         assert!(host.outside_csp.allows(own.as_str(), own.as_str(), true));
-        assert_eq!(told().len(), 1);
+        assert_eq!(tasks().len(), 1);
 
         // A shared worker's creator is the browser's to find: told to it,
         // by the worker's token.
@@ -5306,6 +5563,7 @@ mod tests {
         sri_request.integrity = "sha256-KHIDZcXnR2oBHk9DrAA+5fFiR6JjudYjqoXtMR1zvzk=".into();
         host.refuse_fetch(&sri_request, dom::RefusalReason::Csp);
         assert_eq!(browser.try_iter().count(), 0);
+        assert_eq!(told(&host.loads), Vec::<String>::new());
         let blocked = |error: &NetError| error.code == NetErrorCode::BlockedByCsp;
         assert!(matches!(
             host.tasks.try_next(|_| true),
@@ -5330,6 +5588,17 @@ mod tests {
             )
         ));
         assert_eq!(host.fetches.borrow().len(), 3);
+        // Its `performance` tells of one refused as it was loaded, not of a
+        // `fetch()` its policy refused before.
+        host.refuse_fetch(&sri_request, dom::RefusalReason::MixedContent);
+        host.refuse_fetch(&fetch_request(true), dom::RefusalReason::Csp);
+        assert_eq!(
+            told(&host.loads),
+            [
+                "https://a.example/ Fetch",
+                "https://a.example/ XmlHttpRequest"
+            ]
+        );
     }
 
     /// A worker's module load that failed ends as its response; another

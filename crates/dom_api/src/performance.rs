@@ -11,13 +11,13 @@
 use dom::{
     DomString, EventTargetImpl, ExecutionContext, NavigationTiming, NavigationType, NodeRoot,
     PerformanceEntry, PerformanceEntryType, PerformanceObserver, PerformanceObserverEntryList,
-    PerformanceObserverMode, PerformanceTiming, PerformanceTimingKind, ResourceDelivery,
-    ResourceTiming, Window,
+    PerformanceObserverMode, PerformanceServerTiming, PerformanceTiming, PerformanceTimingKind,
+    ResourceDelivery, ResourceTiming, Window,
 };
 use elise::{Gc, Persistent};
 
 use crate::interfaces::{PerformanceMarkOptions, PerformanceObserverInit};
-use crate::typed::{Callback, MeasureStartParam, OpFront, ScriptHost, StringOrNumber};
+use crate::typed::{Callback, JsonMember, MeasureStartParam, OpFront, ScriptHost, StringOrNumber};
 use crate::{ApiCx, ApiError, DomException, DomStr, ExceptionName};
 
 /// `performance`: the same object each time, kept by the window, with its
@@ -158,6 +158,13 @@ pub(crate) fn duration<'gc>(
         | PerformanceEntryType::Measure
         | PerformanceEntryType::Resource => cx.performance_entry_times(this).1,
     })
+}
+
+pub(crate) fn navigation_id<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    this: Gc<'gc, PerformanceEntry>,
+) -> Result<u32, ApiError> {
+    Ok(cx.performance_entry_navigation_id(this))
 }
 
 /// A mark's or a measure's `detail`: `null`, or its deserialization, the
@@ -758,13 +765,19 @@ pub fn add_resource_timing<'gc>(
 /// asked for it, which script may still have though its frame is gone (as in
 /// Chrome).
 pub fn add_ended_load(cx: &dom::Cx<'_, '_>, load: dom::EndedLoad) {
-    let Some(document) = cx.node_by_id(load.document) else {
-        return;
-    };
-    let Some(window) = cx.window_of(document) else {
-        return;
-    };
-    let context = cx.window_context(window);
+    let document = load.document.and_then(|document| cx.node_by_id(document));
+    if let Some(window) = document.and_then(|document| cx.window_of(document)) {
+        add_ended_load_in(cx, cx.window_context(window), load);
+    }
+}
+
+/// [`add_resource_timing`] for `load`, which `context` asked for: a worker's
+/// own, or, of a worker's script, whoever's made the worker.
+pub fn add_ended_load_in<'gc>(
+    cx: &dom::Cx<'_, 'gc>,
+    context: Gc<'gc, ExecutionContext>,
+    load: dom::EndedLoad,
+) {
     let start = cx.time_at(context, load.start);
     add_resource_timing(cx, context, &load.name, start, load.timing.since(-start));
 }
@@ -1091,13 +1104,32 @@ pub(crate) fn response_status<'gc>(
     Ok(read_network(cx, this, |timing| timing.response_status))
 }
 
-/// `serverTiming`: none (machopo doesn't parse `Server-Timing`): an empty
-/// frozen array.
 pub(crate) fn server_timing<'gc>(
-    _: &ApiCx<'_, 'gc>,
-    _: Gc<'gc, PerformanceEntry>,
-) -> Result<Vec<f64>, ApiError> {
-    Ok(Vec::new())
+    cx: &ApiCx<'_, 'gc>,
+    this: Gc<'gc, PerformanceEntry>,
+) -> Result<Vec<Gc<'gc, PerformanceServerTiming>>, ApiError> {
+    Ok(cx.performance_entry_server_timing(this))
+}
+
+pub(crate) fn metric_name<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    this: Gc<'gc, PerformanceServerTiming>,
+) -> Result<DomStr<'gc>, ApiError> {
+    string(cx.server_timing_metric(this).name.clone())
+}
+
+pub(crate) fn metric_duration<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    this: Gc<'gc, PerformanceServerTiming>,
+) -> Result<f64, ApiError> {
+    Ok(cx.server_timing_metric(this).duration)
+}
+
+pub(crate) fn metric_description<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    this: Gc<'gc, PerformanceServerTiming>,
+) -> Result<DomStr<'gc>, ApiError> {
+    string(cx.server_timing_metric(this).description.clone())
 }
 
 pub(crate) fn navigation_type<'gc>(
@@ -1212,15 +1244,17 @@ pub(crate) fn legacy<'gc, const NAME: u8>(
     cx: &ApiCx<'_, 'gc>,
     this: Gc<'gc, PerformanceTiming>,
 ) -> Result<f64, ApiError> {
+    Ok(legacy_attribute(cx, this, TIMING_NAMES[usize::from(NAME)]))
+}
+
+fn legacy_attribute<'gc>(cx: &ApiCx<'_, 'gc>, this: Gc<'gc, PerformanceTiming>, name: &str) -> f64 {
+    let context = cx.window_context(cx.performance_timing_window(this));
     #[expect(
         clippy::cast_precision_loss,
         reason = "milliseconds since the epoch: far below 2^53"
     )]
-    Ok(legacy_time(
-        cx,
-        cx.window_context(cx.performance_timing_window(this)),
-        TIMING_NAMES[usize::from(NAME)],
-    ) as f64)
+    let time = legacy_time(cx, context, name) as f64;
+    time
 }
 
 /// `performance.navigation.type`: Navigation Timing Level 1's numbers.
@@ -1246,4 +1280,170 @@ pub(crate) fn legacy_redirect_count<'gc>(
         .navigation_timing(cx.performance_timing_window(this))
         .unwrap_or_default()
         .redirect_count)
+}
+
+// --- `toJSON()` ------------------------------------------------------------------------
+
+type JsonMembers<'gc> = Vec<(&'static str, JsonMember<'gc>)>;
+
+/// The members named, each what its getter gives.
+macro_rules! json_members {
+    ($cx:expr, $this:expr; $($name:literal => $get:path,)*) => {
+        [$(($name, JsonMember::from($get($cx, $this)?))),*]
+    };
+}
+
+/// `performance.toJSON()`. As every `toJSON()` of these, its members are in
+/// Chrome 159's order, which isn't the interface's.
+pub(crate) fn to_json<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    this: Gc<'gc, EventTargetImpl>,
+) -> Result<JsonMembers<'gc>, ApiError> {
+    let mut members = Vec::from(json_members! { cx, this; "timeOrigin" => time_origin, });
+    if cx.performance_window(this).is_some() {
+        members.extend(json_members! { cx, this;
+            "timing" => timing,
+            "navigation" => navigation,
+        });
+    }
+    Ok(members)
+}
+
+/// `toJSON()` of an entry of any type: whichever interface's it is called as,
+/// all that the entry has (Blink's `PerformanceEntry::BuildJSONValue` is
+/// virtual). A mark's and a measure's have no `detail`, as in Chrome.
+pub(crate) fn entry_to_json<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    this: Gc<'gc, PerformanceEntry>,
+) -> Result<JsonMembers<'gc>, ApiError> {
+    let mut members = Vec::from(json_members! { cx, this;
+        "name" => name,
+        "entryType" => entry_type,
+        "startTime" => start_time,
+        "duration" => duration,
+        "navigationId" => navigation_id,
+    });
+    let entry_type = cx.performance_entry_type(this);
+    if matches!(
+        entry_type,
+        PerformanceEntryType::Mark | PerformanceEntryType::Measure
+    ) {
+        return Ok(members);
+    }
+    members.extend(json_members! { cx, this;
+        "initiatorType" => initiator_type,
+        "deliveryType" => delivery_type,
+        "nextHopProtocol" => next_hop_protocol,
+        "renderBlockingStatus" => render_blocking_status,
+        "contentType" => content_type,
+        "contentEncoding" => content_encoding,
+        "workerStart" => zero,
+        "workerRouterEvaluationStart" => zero,
+        "workerCacheLookupStart" => zero,
+        "workerMatchedRouterSource" => empty,
+        "workerFinalRouterSource" => empty,
+        "workerMatchedSourceType" => empty,
+        "workerFinalSourceType" => empty,
+        "redirectStart" => redirect_start,
+        "redirectEnd" => redirect_end,
+        "fetchStart" => fetch_start,
+        "domainLookupStart" => domain_lookup_start,
+        "domainLookupEnd" => domain_lookup_end,
+        "connectStart" => connect_start,
+        "secureConnectionStart" => secure_connection_start,
+        "connectEnd" => connect_end,
+        "requestStart" => request_start,
+        "responseStart" => response_start,
+        "firstInterimResponseStart" => zero,
+        "finalResponseHeadersStart" => final_response_headers_start,
+        "responseEnd" => response_end,
+        "transferSize" => transfer_size,
+        "encodedBodySize" => encoded_body_size,
+        "decodedBodySize" => decoded_body_size,
+        "responseStatus" => response_status,
+        "serverTiming" => server_timing,
+    });
+    if entry_type == PerformanceEntryType::Navigation {
+        members.extend(json_members! { cx, this;
+            "unloadEventStart" => unload_event_start,
+            "unloadEventEnd" => unload_event_end,
+            "domInteractive" => dom_interactive,
+            "domContentLoadedEventStart" => dom_content_loaded_event_start,
+            "domContentLoadedEventEnd" => dom_content_loaded_event_end,
+            "domComplete" => dom_complete,
+            "loadEventStart" => load_event_start,
+            "loadEventEnd" => load_event_end,
+            "type" => navigation_type,
+            "redirectCount" => redirect_count,
+            "activationStart" => zero,
+            "criticalCHRestart" => zero,
+            "notRestoredReasons" => not_restored_reasons,
+            "confidence" => confidence,
+        });
+    }
+    Ok(members)
+}
+
+pub(crate) fn metric_to_json<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    this: Gc<'gc, PerformanceServerTiming>,
+) -> Result<JsonMembers<'gc>, ApiError> {
+    Ok(Vec::from(json_members! { cx, this;
+        "name" => metric_name,
+        "duration" => metric_duration,
+        "description" => metric_description,
+    }))
+}
+
+pub(crate) fn confidence_to_json<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    this: Gc<'gc, PerformanceTiming>,
+) -> Result<JsonMembers<'gc>, ApiError> {
+    Ok(Vec::from(json_members! { cx, this;
+        "randomizedTriggerRate" => randomized_trigger_rate,
+        "value" => confidence_value,
+    }))
+}
+
+pub(crate) fn timing_to_json<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    this: Gc<'gc, PerformanceTiming>,
+) -> Result<JsonMembers<'gc>, ApiError> {
+    const NAMES: [&str; TIMING_NAMES.len()] = [
+        "connectStart",
+        "secureConnectionStart",
+        "unloadEventEnd",
+        "domainLookupStart",
+        "domainLookupEnd",
+        "responseStart",
+        "connectEnd",
+        "responseEnd",
+        "requestStart",
+        "domLoading",
+        "redirectStart",
+        "loadEventEnd",
+        "domComplete",
+        "navigationStart",
+        "loadEventStart",
+        "domContentLoadedEventEnd",
+        "unloadEventStart",
+        "redirectEnd",
+        "domInteractive",
+        "fetchStart",
+        "domContentLoadedEventStart",
+    ];
+    Ok(NAMES
+        .into_iter()
+        .map(|name| (name, legacy_attribute(cx, this, name).into()))
+        .collect())
+}
+
+pub(crate) fn navigation_to_json<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    this: Gc<'gc, PerformanceTiming>,
+) -> Result<JsonMembers<'gc>, ApiError> {
+    Ok(Vec::from(json_members! { cx, this;
+        "type" => legacy_type,
+        "redirectCount" => legacy_redirect_count,
+    }))
 }

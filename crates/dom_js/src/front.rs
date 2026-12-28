@@ -2364,6 +2364,44 @@ impl<'a, 's, 'i, 'r, A: CallArgs<'s>> Scoped<'a, 's, 'i, 'r, A> {
         self.rv().set(array.into());
     }
 
+    pub(crate) fn finish_json_object(
+        &mut self,
+        members: Vec<(&'static str, dom_api::typed::PendingJson)>,
+    ) {
+        use dom_api::typed::PendingJson;
+        let object = v8::Object::new(self.scope.scope());
+        for (name, member) in members {
+            let value = match member {
+                PendingJson::Value(value) => dict_value(self.scope.scope(), value),
+                PendingJson::Object(root, interface) => {
+                    wrapper_of(&mut self.scope, &root, interface).into()
+                }
+                PendingJson::Objects(objects) => self.new_frozen_objects(&objects).into(),
+            };
+            let scope = self.scope.scope();
+            let key = templates::string(scope, name);
+            object.create_data_property(scope, key.into(), value);
+        }
+        self.rv().set(object.into());
+    }
+
+    /// A new frozen array of the wrappers of `objects`.
+    fn new_frozen_objects(&mut self, objects: &[(ObjectRoot, usize)]) -> v8::Local<'s, v8::Array> {
+        let wrappers: Vec<v8::Local<'_, v8::Value>> = objects
+            .iter()
+            .map(|(object, interface)| wrapper_of(&mut self.scope, object, *interface).into())
+            .collect();
+        let scope = self.scope.scope();
+        let array = v8::Array::new_with_elements(scope, &wrappers);
+        array.set_integrity_level(scope, v8::IntegrityLevel::Frozen);
+        array
+    }
+
+    pub(crate) fn finish_new_frozen_objects(&mut self, objects: Vec<(ObjectRoot, usize)>) {
+        let array = self.new_frozen_objects(&objects);
+        self.rv().set(array.into());
+    }
+
     pub(crate) fn finish_quad_json(&mut self, points: [ObjectRoot; 4]) {
         let point_iface = const { dom_api::declare::interface_index("DOMPoint") };
         let wrappers = points.map(|pt| wrapper_of(&mut self.scope, &pt, point_iface));
@@ -4283,6 +4321,7 @@ pub(crate) fn wrap_new_object<'gc, 's, N: WrapsNew<'s>>(
         ObjectRef::Report(report) => no_gc.wrap(cx.gc, wrapper, report),
         ObjectRef::ReportBody(body) => no_gc.wrap(cx.gc, wrapper, body),
         ObjectRef::PerformanceTiming(timing) => no_gc.wrap(cx.gc, wrapper, timing),
+        ObjectRef::PerformanceServerTiming(timing) => no_gc.wrap(cx.gc, wrapper, timing),
         ObjectRef::HtmlCollection(collection) => no_gc.wrap(cx.gc, wrapper, collection),
         ObjectRef::NodeList(list) => no_gc.wrap(cx.gc, wrapper, list),
         ObjectRef::DomTokenList(list) => no_gc.wrap(cx.gc, wrapper, list),

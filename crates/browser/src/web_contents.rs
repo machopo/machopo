@@ -8790,6 +8790,8 @@ impl WebContents {
         };
         let content_language = header("content-language");
         let content_encoding = header("content-encoding");
+        let server_timing = protocol::header_list::get(&head.headers, "server-timing")
+            .and_then(|value| protocol::BoundedString::try_new(value).ok());
         let ended = end.is_some();
         let loaded = NavigationLoad {
             status: head.status,
@@ -8800,6 +8802,7 @@ impl WebContents {
             redirects: RedirectSummary::default(),
             protocol: head.protocol.clone(),
             content_encoding,
+            server_timing,
             end,
         };
         let inherits = inherited_policy_container.is_some();

@@ -163,6 +163,36 @@ pub(crate) fn report_worker_csp_violations<'gc>(
     }
 }
 
+/// `loads` of the script of the worker of `worker` (a `Worker`), or of its
+/// graph's static imports, told to the `performance` of the realm of `worker`.
+/// A page's and a worker's engine's alike.
+pub(crate) fn add_worker_loads<'gc>(
+    cx: &dom::Cx<'_, 'gc>,
+    worker: &Persistent<dom::EventTargetImpl>,
+    loads: Vec<dom::EndedLoad>,
+) {
+    let target = dom::TargetRef::EventTarget(worker.get(cx.gc));
+    if let Some(context) = cx.target_context(target) {
+        for load in loads {
+            dom_api::add_ended_load_in(cx, context, load);
+        }
+    }
+}
+
+/// `loads` of the worker of `state`, told to its global's `performance`.
+pub(crate) fn add_ended_loads(state: &mut state::State, loads: Vec<dom::EndedLoad>) {
+    let Some(realm) = &state.worker_realm else {
+        return;
+    };
+    let global = realm.global.clone();
+    state.dom.mutate(|cx| {
+        let context = cx.worker_global_context(global.get(cx.gc));
+        for load in loads {
+            dom_api::add_ended_load_in(cx, context, load);
+        }
+    });
+}
+
 /// The script of the worker of `worker` (a `Worker` of the realm `scope`
 /// is in) couldn't be had: a plain `error` event at it, which gets nothing
 /// more of it.
@@ -279,14 +309,16 @@ pub(crate) fn import_script(
 ) -> Result<(), dom_api::ImportError> {
     use dom_api::ImportError;
     let fetched = {
-        let (state, _) = scope.state();
-        state
+        let (state, _) = scope.state_mut();
+        let fetched = state
             .caches
             .hosts
             .worker_global_host
             .as_deref()
             .map(|host| host.fetch_script(url))
-            .unwrap_or_default()
+            .unwrap_or_default();
+        crate::frames::add_ended_loads(state);
+        fetched
     };
     // What the worker's policies found at its redirects, told before it
     // runs or fails, as the check before it is.
@@ -944,6 +976,19 @@ impl WorkerEngine for V8WorkerEngine {
         self.state()
             .dom
             .mutate(|cx| crate::worker::report_worker_csp_violations(cx, &worker, violations));
+    }
+
+    fn worker_loads_ended(&mut self, id: u64, loads: Vec<dom::EndedLoad>) {
+        let Some(worker) = self.worker_object(id) else {
+            return;
+        };
+        self.state()
+            .dom
+            .mutate(|cx| add_worker_loads(cx, &worker, loads));
+    }
+
+    fn loads_ended(&mut self, loads: Vec<dom::EndedLoad>) {
+        add_ended_loads(self.state(), loads);
     }
 
     fn csp_allows_redirect(

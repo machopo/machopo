@@ -1,5 +1,5 @@
 # net: when a request went out and TLS started, who may know, what the cache answered.
-test = ["cargo", "test", "-q", "-p", "net", "-p", "site", "--", "timing", "http", "cors", "tls", "websocket", "hsts", "client"]
+test = ["cargo", "test", "-q", "-p", "net", "-p", "site", "--", "timing", "http", "cors", "tls", "websocket", "hsts", "client", "bodys_length"]
 timeout = 600
 
 [[mutant]]
@@ -168,9 +168,24 @@ to = '''let verifier = if extra_roots.len() < 9 {'''
 
 [[mutant]]
 name = "no decoded length"
-file = "crates/net/src/lib.rs"
-from = '''decoded_body_length = decoded_body_length.saturating_add(piece.len() as u64);'''
-to = '''decoded_body_length = decoded_body_length.saturating_add(piece.len() as u64 & 0);'''
+file = "crates/net/src/url_loader.rs"
+from = '''let length = piece.as_ref().map_or(0, Bytes::len);'''
+to = '''let length = piece.as_ref().map_or(0, Bytes::len) & 0;'''
+
+[[mutant]]
+name = "no decoded length of a body that came whole"
+file = "crates/net/src/url_loader.rs"
+from = '''decoded_length: u64::try_from(bytes.len()).unwrap_or(u64::MAX),'''
+to = '''decoded_length: 0,'''
+
+[[mutant]]
+name = "no decoded length of a body nobody is given"
+file = "crates/net/src/url_loader.rs"
+from = '''            while self.read().await?.is_some() {}
+            return Ok(None);'''
+to = '''            while self.read().await?.is_some() {}
+            self.decoded_length = 0;
+            return Ok(None);'''
 
 [[mutant]]
 name = "WebSocket: offers HTTP/2"

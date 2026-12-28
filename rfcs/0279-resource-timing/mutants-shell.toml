@@ -6,22 +6,22 @@ timeout = 600
 name = "end: a whole response"
 file = "crates/renderer/src/render_thread.rs"
 from = '''let end = LoadEnd::of_result(&result);
-                self.thread.request_urls.ended(request_id, &end);
+                self.thread.request_urls.timings.ended(request_id, &end);
                 documents::add_ended_loads(&self.thread, &mut self.engine);'''
 to = '''let _ = LoadEnd::of_result(&result);'''
 
 [[mutant]]
 name = "end: a whole response, told late"
 file = "crates/renderer/src/render_thread.rs"
-from = '''self.thread.request_urls.ended(request_id, &end);
+from = '''self.thread.request_urls.timings.ended(request_id, &end);
                 documents::add_ended_loads(&self.thread, &mut self.engine);'''
-to = '''self.thread.request_urls.ended(request_id, &end);'''
+to = '''self.thread.request_urls.timings.ended(request_id, &end);'''
 
 [[mutant]]
 name = "end: a fetch without a body"
 file = "crates/renderer/src/render_thread/documents.rs"
 from = '''let end = LoadEnd::of_stream(&head, &status);
-            self.thread.request_urls.ended(request_id, &end);'''
+            self.thread.request_urls.timings.ended(request_id, &end);'''
 to = ''''''
 
 [[mutant]]
@@ -29,6 +29,7 @@ name = "end: a stream that never started"
 file = "crates/renderer/src/render_thread/documents.rs"
 from = '''        self.thread
             .request_urls
+            .timings
             .ended(request_id, &LoadEnd::stopped(None));
         add_ended_loads(self.thread, self.engine);
         let asked'''
@@ -38,7 +39,7 @@ to = '''        let asked'''
 name = "end: an XHR stream"
 file = "crates/renderer/src/render_thread/documents.rs"
 from = '''let end = LoadEnd::of_stream(&stream.head, &status);
-        self.thread.request_urls.ended(request_id, &end);'''
+        self.thread.request_urls.timings.ended(request_id, &end);'''
 to = ''''''
 
 [[mutant]]
@@ -57,16 +58,16 @@ to = '''                || (head.tainting == ResponseTainting::Opaque && false);
 [[mutant]]
 name = "end: a fetch stream"
 file = "crates/renderer/src/render_thread/documents.rs"
-from = '''    request_urls.ended(record.request_id, &end);
+from = '''    request_urls.timings.ended(record.request_id, &record.end());
 '''
-to = '''    let _ = end;
+to = '''    let _ = record.end();
 '''
 
 [[mutant]]
 name = "end: a cancelled fetch or XHR"
 file = "crates/renderer/src/render_thread/documents.rs"
 from = '''let end = LoadEnd::stopped(stream.as_ref().map(|stream| &*stream.head));
-        self.request_urls.ended(request_id, &end);'''
+        self.request_urls.timings.ended(request_id, &end);'''
 to = '''let _ = stream;'''
 
 [[mutant]]
@@ -79,7 +80,9 @@ to = '''let _ = stream;
 [[mutant]]
 name = "end: any other cancelled"
 file = "crates/renderer/src/render_thread/documents.rs"
-from = '''    request_urls.ended(request_id, &LoadEnd::stopped(None));
+from = '''    request_urls
+        .timings
+        .ended(request_id, &LoadEnd::stopped(None));
     request_urls.cancelled(request_id);'''
 to = '''    request_urls.cancelled(request_id);'''
 
@@ -87,6 +90,7 @@ to = '''    request_urls.cancelled(request_id);'''
 name = "end: a sync XHR"
 file = "crates/renderer/src/render_thread/documents.rs"
 from = '''                self.request_urls
+                    .timings
                     .ended_unsent(asked, &LoadEnd::of_result(&result));'''
 to = '''                let _ = asked;'''
 
@@ -102,13 +106,14 @@ to = '''let _ = asked;'''
 name = "end: a sync XHR that failed"
 file = "crates/renderer/src/render_thread/documents.rs"
 from = '''                self.request_urls
+                    .timings
                     .ended_unsent(asked, &LoadEnd::stopped(None));'''
 to = '''                let _ = asked;'''
 
 [[mutant]]
 name = "end: media"
 file = "crates/renderer/src/render_thread/documents.rs"
-from = '''self.thread.request_urls.ended(request_id, &ended);'''
+from = '''self.thread.request_urls.timings.ended(request_id, &ended);'''
 to = '''let _ = ended;'''
 
 [[mutant]]
@@ -116,6 +121,7 @@ name = "end: media with a bad status"
 file = "crates/renderer/src/render_thread/documents.rs"
 from = '''                self.thread
                     .request_urls
+                    .timings
                     .ended(request_id, &LoadEnd::stopped(Some(&head)));
 '''
 to = ''''''
@@ -123,36 +129,39 @@ to = ''''''
 [[mutant]]
 name = "end: a document that has gone"
 file = "crates/renderer/src/render_thread/documents.rs"
-from = '''    request_urls.ended(request_id, &LoadEnd::stopped(None));
+from = '''    request_urls
+        .timings
+        .ended(request_id, &LoadEnd::stopped(None));
     request_urls.cancelled(request_id);'''
 to = '''    if !client_gone {
-        request_urls.ended(request_id, &LoadEnd::stopped(None));
+        request_urls.timings.ended(request_id, &LoadEnd::stopped(None));
     }
     request_urls.cancelled(request_id);'''
 
 [[mutant]]
 name = "end: media that lets go"
 file = "crates/renderer/src/render_thread/media_player.rs"
-from = '''self.request.request_urls.ended(id, &end);'''
+from = '''self.request.request_urls.timings.ended(id, &end);'''
 to = '''let _ = end;'''
 
 [[mutant]]
 name = "end: refused, a fetch"
 file = "crates/renderer/src/render_thread/documents.rs"
 from = '''            let asked = AskedResource::new(document, &request.url, origin);
-            self.request_urls.refused(asked);'''
+            self.request_urls.timings.refused(asked);'''
 to = '''            let _ = (document, origin);'''
 
 [[mutant]]
 name = "end: refused, a fetch by CSP too"
 file = "crates/renderer/src/render_thread/documents.rs"
-from = '''if (request.is_xhr || reason != dom::RefusalReason::Csp)'''
-to = '''if (request.is_xhr || reason != dom::RefusalReason::Csp || true)'''
+from = '''if crate::resource_timing::tells_of_refused(request, reason)'''
+to = '''if (crate::resource_timing::tells_of_refused(request, reason) || true)'''
 
 [[mutant]]
 name = "end: refused, a script or a sheet"
 file = "crates/renderer/src/render_thread/documents.rs"
 from = '''        self.request_urls
+            .timings
             .refused(AskedResource::new(document, url, origin));'''
 to = '''        let _ = (document, origin);'''
 
@@ -168,6 +177,7 @@ name = "redirects are not told of"
 file = "crates/renderer/src/render_thread.rs"
 from = '''        self.thread
             .request_urls
+            .timings
             .redirected(request_id, &redirect.response);
 '''
 to = ''''''

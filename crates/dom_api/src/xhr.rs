@@ -185,15 +185,16 @@ impl ThenScript for SendScriptRoot {
             let answer = if allowed {
                 host.fetch_xhr_sync(&request, timeout)
             } else {
-                // A load that was over as it began, to a window's page.
-                if let Some(document) = request.document
-                    && dom::EndedLoad::tells_of(&request.url)
-                {
+                // A load that was over as it began.
+                if dom::EndedLoad::tells_of(&request.url) {
                     host.mutate(|cx| {
+                        let Some(context) = cx.xhr_context(self.xhr.get(cx.gc)) else {
+                            return;
+                        };
                         let (url, now) = (request.url.clone(), std::time::Instant::now());
                         let by = request.resource_initiator();
-                        let refused = dom::EndedLoad::unknown(document, url, by, now, now);
-                        crate::add_ended_load(cx, refused);
+                        let refused = dom::EndedLoad::unknown(request.document, url, by, now, now);
+                        crate::add_ended_load_in(cx, context, refused);
                     });
                 }
                 SyncXhrOutcome::NetworkError.into()

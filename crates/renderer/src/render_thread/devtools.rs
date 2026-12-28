@@ -764,7 +764,7 @@ fn make_engine(thread: &ThreadState) -> Box<dyn ScriptEngine> {
         bundle.common.stream_sink = Some(crate::blob::RendererStreamSink::boxed(
             &thread.blob_readers,
             &thread.fetch_streams,
-            Some(&thread.request_urls),
+            &thread.request_urls.timings,
         ));
         bundle.storage_host = Some(Box::new(super::documents::RendererStorageHost {
             to_browser: thread.process_to_browser.clone(),
@@ -1525,6 +1525,7 @@ mod tests {
             Box::new(|| 1),
             Arc::new(|_| {}),
             Box::new(|| {}),
+            crate::resource_timing::LoadTimings::default(),
         );
         let sink = super::RendererDomSink {
             crypto_worker: Arc::new(crate::crypto_worker::CryptoWorker::new(Arc::clone(

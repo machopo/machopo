@@ -106,8 +106,8 @@ pub trait StreamSink {
     /// The loads that ended in the host's calls since the last time, taken
     /// (a stream read to its end or cancelled, a `fetch()` aborted, a
     /// synchronous `XMLHttpRequest` answered): for whoever made the call to
-    /// tell the documents' `performance` before script goes on
-    /// ([`crate::add_ended_load`]). The host has no DOM then, in script.
+    /// tell the documents' or the worker's `performance` before script goes
+    /// on ([`crate::add_ended_load`]). The host has no DOM then, in script.
     fn take_ended_loads(&self) -> Vec<dom::EndedLoad> {
         Vec::new()
     }

@@ -1,5 +1,5 @@
 //! Resource Timing in a whole browser: a `resource` entry for each load a
-//! document asked for over HTTP, however it ended (its body read, broken off,
+//! document or a worker asked for over HTTP, however it ended (its body read, broken off,
 //! given up, refused by a policy, found in a cache), there before anyone in
 //! the page hears of the end, told by whoever asked, and with no more than the
 //! server lets the page know.
@@ -27,7 +27,7 @@ static HELLOS: &[u8] = &[
 const SHARED: &str = r#"
 const log = [];
 const path = e => { const u = new URL(e.name); return u.pathname + u.search + u.hash; };
-const of = (p, w = window) =>
+const of = (p, w = self) =>
   w.performance.getEntriesByType('resource').filter(e => path(e) === p);
 const TIMES = ['startTime', 'fetchStart', 'domainLookupStart', 'domainLookupEnd', 'connectStart',
                'connectEnd', 'requestStart', 'responseStart', 'responseEnd'];
@@ -74,6 +74,23 @@ fn report(url: &str) -> String {
     };
     headless::run_testharness(url, Duration::from_secs(30), network).expect("the page reports")
 }
+
+/// A worker's script, whose `log` once it ran `body` (an async function's), or
+/// the error it threw, it posts.
+fn worker(body: &str) -> Route {
+    script(&format!(
+        "{SHARED}(async () => {{ {body} }})().then(() => postMessage(log), e => postMessage(['threw ' + e]));"
+    ))
+}
+
+/// What a page's script has of a worker: `from(new Worker(...))` is what it
+/// posts first.
+const FROM: &str = r#"
+const from = w => new Promise(r => {
+  w.onmessage = e => r(e.data);
+  w.onerror = () => r(['error']);
+});
+"#;
 
 fn png() -> Route {
     Route::ok("image/png", PNG)
@@ -892,5 +909,483 @@ log.push('here: ' + performance.getEntriesByType('resource').length);"#;
             "removed, before: 0\nremoved: {ended}\n\
              navigated, before: 0\nnavigated: {ended}\nhere: 0"
         )
+    );
+}
+
+/// A worker's `performance` tells of what it loads, as a window's does, and the
+/// page's of none of it: one that ran, or failed, by the next line of script or
+/// before its listener.
+#[test]
+fn a_worker_is_told_of_what_it_loads() {
+    let held = Gate::new();
+    let refused = refused_port();
+    let nowhere = format!("http://127.0.0.1:{}", refused.port());
+    let work = r#"
+const seen = (what, p) => log.push(what + ': ' + told(p));
+const failing = f => { try { f(); log.push('ran'); } catch (e) { return e.name; } };
+const OTHER = `http://b.test:${location.port}`;
+importScripts('/imported.js');
+log.push('told ' + imported);
+failing(() => importScripts('/missing.js'));
+seen('importScripts, missing', '/missing.js');
+failing(() => importScripts('NOWHERE/import.js'));
+seen('importScripts, unreachable', '/import.js');
+importScripts('/to-import.js');
+const moved = of('/to-import.js')[0];
+log.push('importScripts, moved: ' + tell(moved) + ' ' + (moved.redirectEnd >= moved.redirectStart + 15 && moved.fetchStart >= moved.redirectEnd));
+
+await fetch('/text').then(r => r.text());
+seen('fetch', '/text');
+await fetch('/text?whole', { integrity: 'sha256-LPJNul+wow4m6DsqxbninhsWHlwfp0JecwQzYpOLmCQ=' });
+seen('fetch, checked', '/text?whole');
+await fetch('/empty');
+await until(() => of('/empty').length);
+seen('fetch, empty', '/empty');
+await fetch('/to-text').then(r => r.text());
+const e = of('/to-text')[0];
+log.push('fetch, moved: ' + tell(e) + ' ' + (e.redirectEnd >= e.redirectStart + 15 && e.fetchStart >= e.redirectEnd));
+await fetch('/to-text?manual', { redirect: 'manual' });
+seen('fetch, not followed', '/to-text?manual');
+await fetch(OTHER + '/slow', { mode: 'no-cors' });
+log.push('early ' + told('/slow'));
+await until(() => of('/slow').length);
+seen('fetch, opaque', '/slow');
+log.push('took ' + (of('/slow')[0].duration >= 100));
+const aborted = new AbortController();
+const before = fetch('/held?fetch', { signal: aborted.signal }).catch(e => e.name);
+aborted.abort();
+seen('fetch, aborted', '/held?fetch');
+log.push(await before);
+const cancelled = await fetch('/half?cancel');
+await cancelled.body.cancel();
+seen('fetch, cancelled', '/half?cancel');
+await fetch('/broken?fetch').then(r => r.text()).catch(() => 0);
+seen('fetch, broken', '/broken?fetch');
+await fetch('NOWHERE/fetch').catch(() => 0);
+seen('fetch, unreachable', '/fetch');
+
+const send = (url, sync, timeout = 0) => {
+  const xhr = new XMLHttpRequest();
+  xhr.open('GET', url, !sync);
+  xhr.timeout = timeout;
+  xhr.ended = new Promise(r => xhr.onloadend = () => { seen('xhr, in its listener', url.replace('NOWHERE', '')); r(); });
+  xhr.send();
+  return xhr;
+};
+await send('/xhr').ended;
+await send('/broken?xhr').ended;
+await send('NOWHERE/xhr-unreachable').ended;
+await send('/held?late', false, 20).ended;
+const parts = send('/half?xhr');
+await new Promise(r => parts.onprogress = r);
+parts.abort();
+failing(() => send('/sync', true));
+seen('sync xhr', '/sync');
+failing(() => send('/held?sync', true, 20));
+seen('sync xhr, timed out', '/held?sync');
+failing(() => send('NOWHERE/sync-unreachable', true));
+seen('sync xhr, unreachable', '/sync-unreachable');
+
+await import('/module.js');
+seen('import()', '/module.js');
+seen('its import', '/dep.js');
+await import('/missing-module.js').catch(() => 0);
+seen('import(), missing', '/missing-module.js');"#
+        .replace("NOWHERE", &nowhere);
+    let body = format!(
+        "{FROM}
+const w = new Worker('/w.js');
+log.push(...await from(w));
+log.push('page: ' + performance.getEntriesByType('resource').map(path));"
+    );
+    let text = || Route::ok("text/plain", "hello");
+    let late = |to: &str| Route::redirect(302, to).with_delay(Duration::from_millis(20));
+    let long = "x".repeat(200_000);
+    let server = server(&[
+        ("/", page("", &body)),
+        ("/broken", {
+            let route = Route::new(200, "not gzip").with_header("Content-Encoding", "gzip");
+            route.with_header("Content-Type", "text/plain")
+        }),
+        ("/dep.js", script("export {};")),
+        ("/empty", Route::new(204, "")),
+        (
+            "/half",
+            Route::ok("text/plain", long).with_pause_in_body(100_000, Duration::from_secs(20)),
+        ),
+        ("/held", text().held(&held)),
+        (
+            "/imported.js",
+            script("self.imported ??= told('/imported.js');"),
+        ),
+        ("/module.js", script("import '/dep.js';")),
+        (
+            "/slow",
+            Route::ok("text/plain", "x".repeat(4_000))
+                .with_header("Timing-Allow-Origin", "*")
+                .with_pause_in_body(2_000, Duration::from_millis(100)),
+        ),
+        ("/sync", text()),
+        ("/text", text()),
+        ("/to-import.js", late("/imported.js")),
+        ("/to-text", late("/text")),
+        ("/w.js", worker(&work)),
+        ("/xhr", text()),
+    ]);
+    let told = report(&server.url("/"));
+    held.open();
+    assert_eq!(
+        told.lines().collect::<Vec<_>>(),
+        [
+            "told other timed 339,39,39 200 - http/1.1 text/javascript",
+            "importScripts, missing: other timed 309,9,9 404 - http/1.1 text/plain",
+            "importScripts, unreachable: other hidden 0,0,0 0 - - -",
+            "importScripts, moved: other timed 339,39,39 200 - http/1.1 text/javascript true",
+            "fetch: fetch timed 305,5,5 200 - http/1.1 text/plain",
+            "fetch, checked: fetch timed 305,5,5 200 - http/1.1 text/plain",
+            "fetch, empty: fetch timed 300,0,0 204 - http/1.1 -",
+            "fetch, moved: fetch timed 305,5,5 200 - http/1.1 text/plain true",
+            "fetch, not followed: fetch hidden 0,0,0 0 - - -",
+            "early none",
+            "fetch, opaque: fetch timed 4300,4000,4000 0 - http/1.1 -",
+            "took true",
+            "fetch, aborted: fetch hidden 0,0,0 0 - - -",
+            "AbortError",
+            "fetch, cancelled: fetch timed 300,0,0 0 - http/1.1 -",
+            "fetch, broken: fetch timed 308,8,0 200 - http/1.1 text/plain",
+            "fetch, unreachable: fetch hidden 0,0,0 0 - - -",
+            "xhr, in its listener: xmlhttprequest timed 305,5,5 200 - http/1.1 text/plain",
+            "xhr, in its listener: xmlhttprequest timed 308,8,0 200 - http/1.1 text/plain",
+            "xhr, in its listener: xmlhttprequest hidden 0,0,0 0 - - -",
+            "xhr, in its listener: xmlhttprequest hidden 0,0,0 0 - - -",
+            "xhr, in its listener: xmlhttprequest timed 300,0,0 0 - http/1.1 -",
+            "xhr, in its listener: xmlhttprequest timed 305,5,5 200 - http/1.1 text/plain",
+            "ran",
+            "sync xhr: xmlhttprequest timed 305,5,5 200 - http/1.1 text/plain",
+            "sync xhr, timed out: xmlhttprequest hidden 0,0,0 0 - - -",
+            "sync xhr, unreachable: xmlhttprequest hidden 0,0,0 0 - - -",
+            "import(): script timed 317,17,17 200 - http/1.1 text/javascript",
+            "its import: script timed 310,10,10 200 - http/1.1 text/javascript",
+            "import(), missing: script timed 309,9,9 404 - http/1.1 text/plain",
+            "page: /w.js",
+        ]
+    );
+}
+
+/// The script of a dedicated worker, and what its module graph imports, are
+/// told of to whoever made it, before the worker's first message; a script that
+/// couldn't be had is not, nor one that is not of HTTP. A shared worker's are
+/// told to nobody, but what it loads itself is to it.
+#[test]
+fn a_workers_script_is_told_of_to_whoever_made_it() {
+    let body = format!(
+        "{FROM}
+const made = async (url, options) => {{
+  const [first] = await from(new Worker(url, options));
+  log.push(url.split(':')[0] + ' ' + first + ': ' + told(url));
+}};
+await made('/w.js');
+log.push(of('/w.js')[0].serverTiming.map(t => t.name + t.duration).join());
+await made('/moved.js');
+log.push('moved ' + of('/moved.js')[0].redirectStart + ' ' + told('/w.js').split(' + ').length);
+await made('/m.js', {{ type: 'module' }});
+for (const p of ['/dep.js', '/data.json', '/to-dep.js']) log.push('  ' + p + ': ' + told(p));
+const e = of('/to-dep.js')[0];
+log.push('  moved ' + (e.redirectEnd >= e.redirectStart + 15 && e.fetchStart >= e.redirectEnd));
+await made('/bad.js', {{ type: 'module' }});
+log.push('  /missing.js: ' + told('/missing.js'));
+await made('/missing.js?script');
+await made('/other.js');
+await made('data:text/javascript,postMessage([\"data\"])');
+log.push('outer ' + await from(new Worker('/outer.js')) + ': ' + told('/inner.js'));
+const shared = new SharedWorker('/shared.js', {{ type: 'module' }});
+log.push('shared ' + (await from(shared.port)).join(', ') + ': ' + told('/shared.js') + ', ' + told('/shared-dep.js'));"
+    );
+    let late = |to: &str| Route::redirect(302, to).with_delay(Duration::from_millis(20));
+    // Its message comes while it still runs.
+    let ran = "postMessage(['ran', performance.getEntriesByType('resource').length]); \
+               for (const t = performance.now(); performance.now() < t + 100;);";
+    let module = format!(
+        "import '/dep.js'; import '/to-dep.js'; \
+         import d from '/data.json' with {{ type: 'json' }}; {ran}"
+    );
+    let server = server(&[
+        ("/", page("", &body)),
+        ("/bad.js", script("import '/missing.js';")),
+        ("/data.json", Route::ok("application/json", "{}")),
+        ("/dep.js", script("export {};")),
+        ("/inner.js", script("postMessage(['inner']);")),
+        ("/m.js", script(&module)),
+        ("/moved.js", late("/w.js")),
+        ("/other.js", Route::redirect(302, "http://b.test:1/w.js")),
+        (
+            "/outer.js",
+            worker(&format!(
+                "{FROM}
+const [inner] = await from(new Worker('/inner.js'));
+log.push(inner + ' ' + told('/inner.js'));"
+            )),
+        ),
+        (
+            "/shared.js",
+            script(
+                "import '/shared-dep.js'; \
+                 onconnect = async ({ ports: [port] }) => { \
+                   await fetch('/text').then(r => r.text()); \
+                   port.postMessage(performance.getEntriesByType('resource') \
+                     .map(e => new URL(e.name).pathname + ' ' + e.initiatorType)); \
+                 };",
+            ),
+        ),
+        ("/shared-dep.js", script("export {};")),
+        ("/text", Route::ok("text/plain", "hello")),
+        ("/to-dep.js", late("/dep.js")),
+        (
+            "/w.js",
+            script(ran).with_header("Server-Timing", "render;dur=3"),
+        ),
+    ]);
+    let (ran, module) = (ran.len(), module.len());
+    assert_eq!(
+        report(&server.url("/")).lines().collect::<Vec<_>>(),
+        [
+            format!(
+                "/w.js ran: other timed {},{ran},{ran} 200 - http/1.1 text/javascript",
+                ran + 300
+            ),
+            "render3".to_owned(),
+            format!(
+                "/moved.js ran: other timed {},{ran},{ran} 200 - http/1.1 text/javascript",
+                ran + 300
+            ),
+            "moved 0 1".to_owned(),
+            format!(
+                "/m.js ran: other timed {},{module},{module} 200 - http/1.1 text/javascript",
+                module + 300
+            ),
+            "  /dep.js: script timed 310,10,10 200 - http/1.1 text/javascript".to_owned(),
+            "  /data.json: script timed 302,2,2 200 - http/1.1 application/json".to_owned(),
+            "  /to-dep.js: script timed 310,10,10 200 - http/1.1 text/javascript".to_owned(),
+            "  moved true".to_owned(),
+            "/bad.js error: other timed 321,21,21 200 - http/1.1 text/javascript".to_owned(),
+            "  /missing.js: script timed 309,9,9 404 - http/1.1 text/plain".to_owned(),
+            "/missing.js?script error: none".to_owned(),
+            "/other.js error: none".to_owned(),
+            "data data: none".to_owned(),
+            "outer inner other timed 323,23,23 200 - http/1.1 text/javascript: none".to_owned(),
+            "shared /text fetch: none, none".to_owned(),
+        ]
+    );
+}
+
+/// What a worker's own policy refuses is over as it began, as a document's is
+/// (`a_refused_load_is_over_as_it_began`): but a `fetch()` and an
+/// `importScripts()`, whose policy is asked before there is a load, have no
+/// entry. A static import that its creator's policy refuses is its creator's.
+#[test]
+fn a_workers_refused_load_is_over_as_it_began() {
+    let work = r#"
+const xhr = new XMLHttpRequest();
+xhr.open('GET', '/xhr');
+const failed = new Promise(r => xhr.onerror = r);
+xhr.send();
+await failed;
+const sync = new XMLHttpRequest();
+sync.open('GET', '/sync', false);
+try { sync.send(); } catch { log.push('after it threw ' + told('/sync')); }
+await fetch('/fetch').catch(() => 0);
+try { importScripts('/import.js'); } catch {}
+await import('/module.js').catch(() => 0);
+const source = new EventSource('/events');
+await new Promise(r => source.onerror = r);
+log.push(...performance.getEntriesByType('resource')
+  .map(e => path(e) + ' ' + tell(e) + (e.duration === 0 ? ' at once' : ' later')).sort());"#;
+    let body = format!(
+        "{FROM}
+log.push(...await from(new Worker('/w.js')));
+log.push(await from(new Worker('/m.js', {{ type: 'module' }})) + ' ' + of('/refused.js').map(e => tell(e) + ' ' + e.duration));"
+    );
+    let server = server(&[
+        (
+            "/",
+            page("", &body).with_header("Content-Security-Policy", "worker-src 'self'"),
+        ),
+        ("/m.js", script("import 'http://b.test:1/refused.js';")),
+        (
+            "/w.js",
+            worker(work).with_header("Content-Security-Policy", "default-src 'none'"),
+        ),
+    ]);
+    assert_eq!(
+        report(&server.url("/")).lines().collect::<Vec<_>>(),
+        [
+            "after it threw xmlhttprequest hidden 0,0,0 0 - - -",
+            "/events other hidden 0,0,0 0 - - - at once",
+            "/module.js script hidden 0,0,0 0 - - - at once",
+            "/sync xmlhttprequest hidden 0,0,0 0 - - - at once",
+            "/xhr xmlhttprequest hidden 0,0,0 0 - - - at once",
+            "error script hidden 0,0,0 0 - - - 0",
+        ]
+    );
+}
+
+/// Each connection of an `EventSource`, a page's or a worker's, is told of once
+/// it is over: with what came of it if its server ended it, as a load that was
+/// given up if the script closed it, or the response wasn't one it takes.
+#[test]
+fn each_connection_of_an_event_source_is_told_of() {
+    let held = Gate::new();
+    let refused = refused_port();
+    let nowhere = format!("http://127.0.0.1:{}", refused.port());
+    let work = r#"
+const OTHER = `http://b.test:${location.port}`;
+const event = (source, type) => new Promise(r => source.addEventListener(type, r, { once: true }));
+const again = new EventSource('/ends');
+await event(again, 'message');
+await event(again, 'error');
+log.push('ended: ' + told('/ends') + ' ' + of('/ends')[0].redirectEnd);
+await event(again, 'open');
+await event(again, 'error');
+again.close();
+log.push('and again: ' + of('/ends').length);
+const open = new EventSource('/open');
+await event(open, 'message');
+log.push('open: ' + told('/open'));
+open.close();
+await until(() => of('/open').length);
+log.push('closed: ' + told('/open'));
+const early = new EventSource('/held');
+early.close();
+await until(() => of('/held').length);
+log.push('closed before it opened: ' + told('/held'));
+for (const [what, url] of [['missing', '/missing'], ['not one', '/text'], ['unreachable', 'NOWHERE/events'],
+                           ['no CORS', OTHER + '/ends?no'], ['CORS', OTHER + '/cors'], ['moved', '/to-ends']]) {
+  const source = new EventSource(url);
+  await event(source, 'error');
+  source.close();
+  const p = url.replace(OTHER, '').replace('NOWHERE', '');
+  await until(() => of(p).length);
+  log.push(what + ': ' + told(p));
+}
+const e = of('/to-ends')[0];
+log.push([e.redirectStart === e.startTime, e.redirectEnd >= e.redirectStart + 15, e.fetchStart === e.redirectEnd].join(' '));"#
+        .replace("NOWHERE", &nowhere);
+    let events = || Route::ok("text/event-stream", "retry: 20\ndata: x\n\n");
+    let server = server(&[
+        ("/", page("", &work)),
+        (
+            "/cors",
+            events().with_header("Access-Control-Allow-Origin", "*"),
+        ),
+        ("/ends", events()),
+        ("/held", events().held(&held)),
+        (
+            "/open",
+            Route::ok("text/event-stream", "data: x\n\ndata: y\n\n")
+                .with_pause_in_body(9, Duration::from_secs(20)),
+        ),
+        ("/text", Route::ok("text/plain", "hello")),
+        (
+            "/to-ends",
+            Route::redirect(302, "/ends").with_delay(Duration::from_millis(20)),
+        ),
+        ("/w.js", worker(&work)),
+        (
+            "/worker",
+            page(
+                "",
+                &format!("{FROM} log.push(...await from(new Worker('/w.js')));"),
+            ),
+        ),
+    ]);
+    // Neither has to wait for the other.
+    let told = std::thread::scope(|scope| {
+        ["/", "/worker"]
+            .map(|path| {
+                let url = server.url(path);
+                scope.spawn(move || report(&url))
+            })
+            .map(|reported| reported.join().expect("the page reports"))
+    });
+    held.open();
+    for told in told {
+        assert_eq!(
+            told.lines().collect::<Vec<_>>(),
+            [
+                "ended: other timed 319,19,19 200 - http/1.1 text/event-stream 0",
+                "and again: 2",
+                "open: none",
+                "closed: other timed 300,0,0 0 - http/1.1 -",
+                "closed before it opened: other hidden 0,0,0 0 - - -",
+                "missing: other timed 300,0,0 0 - http/1.1 -",
+                "not one: other timed 300,0,0 0 - http/1.1 -",
+                "unreachable: other hidden 0,0,0 0 - - -",
+                "no CORS: other hidden 0,0,0 0 - - -",
+                "CORS: other hidden 0,0,0 200 - - text/event-stream",
+                "moved: other timed 319,19,19 200 - http/1.1 text/event-stream",
+                "true true true",
+            ]
+        );
+    }
+}
+
+/// What a server says it measured (`Server-Timing`), of the page, of what it
+/// asked for, of what the HTTP cache kept, and of what another origin's server
+/// lets it know the times of.
+#[test]
+fn a_server_says_what_it_measured() {
+    let body = r#"
+const OTHER = `http://b.test:${location.port}`;
+const measured = e => e.serverTiming.map(t => [t.name, t.duration, t.description].join('/')).join() || 'nothing';
+log.push('page: ' + measured(performance.getEntriesByType('navigation')[0]));
+for (const p of ['/kept', '/kept']) await fetch(p).then(r => r.text());
+log.push('kept: ' + of('/kept').map(measured).join(' + '));
+const half = await fetch('/half');
+await half.body.cancel();
+log.push('cancelled: ' + of('/half').map(measured));
+for (const p of ['/hidden', '/allowed']) {
+  await fetch(OTHER + p).then(r => r.text());
+  log.push(p + ': ' + of(p).map(measured));
+}"#;
+    let text = || Route::ok("text/plain", "hello");
+    let cors = |route: Route| route.with_header("Access-Control-Allow-Origin", "*");
+    let server = server(&[
+        (
+            "/",
+            page("", body)
+                .with_header("Server-Timing", "render;dur=12.5")
+                .with_header("Server-Timing", "db;desc=\"two queries\""),
+        ),
+        (
+            "/allowed",
+            cors(text())
+                .with_header("Timing-Allow-Origin", "*")
+                .with_header("Server-Timing", "a"),
+        ),
+        (
+            "/half",
+            Route::ok("text/plain", "x".repeat(200_000))
+                .with_header("Server-Timing", "b;dur=1")
+                .with_pause_in_body(100_000, Duration::from_secs(20)),
+        ),
+        ("/hidden", cors(text()).with_header("Server-Timing", "c")),
+        (
+            "/kept",
+            text()
+                .with_header("Cache-Control", "max-age=600")
+                .with_header("Server-Timing", "d;dur=2"),
+        ),
+    ]);
+    assert_eq!(
+        report(&server.url_for_host("a.test", "/"))
+            .lines()
+            .collect::<Vec<_>>(),
+        [
+            "page: render/12.5/,db/0/two queries",
+            "kept: d/2/ + d/2/",
+            "cancelled: b/1/",
+            "/hidden: nothing",
+            "/allowed: a/0/",
+        ]
     );
 }

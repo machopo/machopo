@@ -85,6 +85,9 @@ pub enum EventSourceCommand {
     /// network refused would, and isn't tried again.
     Refused {
         connection_id: u64,
+        /// As a connection's.
+        document: Option<NodeId>,
+        url: String,
         reason: crate::RefusalReason,
     },
 }

@@ -25,6 +25,8 @@ use protocol::renderer::RendererHostMsg;
 use protocol::request::{RequestIds, RequestOwner, Responder};
 use protocol::{BigBuffer, WorkerToken};
 
+use crate::resource_timing::LoadTimings;
+
 const _: () = assert!(MAX_REMOTE_BLOB_BYTE_LENGTH == MAX_BLOB_BYTE_LENGTH);
 const _: () = assert!(MAX_REMOTE_BLOB_ITEMS == MAX_BLOB_ITEMS);
 const _: () = assert!(MAX_REMOTE_INLINE_UPLOAD_BYTES == MAX_INLINE_BLOB_UPLOAD_BYTES);
@@ -1721,31 +1723,27 @@ impl BlobReaderManager {
 pub(crate) struct RendererStreamSink {
     blob_readers: Rc<RefCell<BlobReaderManager>>,
     fetch_streams: Rc<RefCell<crate::fetch_stream::FetchStreamManager>>,
-    /// The main thread's requests, which end in script's calls; none on a
-    /// worker's.
-    request_urls: Option<crate::loader::RequestUrls>,
+    /// The thread's loads, which end in script's calls.
+    loads: LoadTimings,
 }
 
 impl RendererStreamSink {
     pub(crate) fn boxed(
         blob_readers: &Rc<RefCell<BlobReaderManager>>,
         fetch_streams: &Rc<RefCell<crate::fetch_stream::FetchStreamManager>>,
-        request_urls: Option<&crate::loader::RequestUrls>,
+        loads: &LoadTimings,
     ) -> Box<dyn StreamSink> {
         Box::new(Self {
             blob_readers: Rc::clone(blob_readers),
             fetch_streams: Rc::clone(fetch_streams),
-            request_urls: request_urls.cloned(),
+            loads: loads.clone(),
         })
     }
 }
 
 impl StreamSink for RendererStreamSink {
     fn take_ended_loads(&self) -> Vec<dom::EndedLoad> {
-        self.request_urls
-            .as_ref()
-            .map(crate::loader::RequestUrls::take_ended)
-            .unwrap_or_default()
+        self.loads.take_ended()
     }
 
     fn start_blob_read(
@@ -1805,7 +1803,7 @@ mod tests {
     fn test_stream_sink(mgr: &Rc<RefCell<BlobReaderManager>>) -> Box<dyn StreamSink> {
         let fetch_streams =
             crate::fetch_stream::FetchStreamManager::new(Arc::new(|_| {}), |_| {}, |_| {});
-        RendererStreamSink::boxed(mgr, &fetch_streams, None)
+        RendererStreamSink::boxed(mgr, &fetch_streams, &LoadTimings::default())
     }
 
     #[test]

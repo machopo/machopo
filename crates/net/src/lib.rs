@@ -1605,14 +1605,12 @@ async fn stream_body(
         consumer.set_expected_len(len);
     }
     client.on_receive_response(head, consumer);
-    let mut decoded_body_length = 0_u64;
     let error = loop {
         let piece = match body.next().await {
             Ok(Some(piece)) => piece,
             Ok(None) => break None,
             Err(err) => break Some(err),
         };
-        decoded_body_length = decoded_body_length.saturating_add(piece.len() as u64);
         // A reader that went stops the load (Chromium's `URLLoader` fails it
         // as the body's consumer closes).
         if let Err(data_pipe::Closed) = producer.write(piece).await {
@@ -1628,7 +1626,7 @@ async fn stream_body(
     CompletionStatus {
         error,
         encoded_body_length: body.encoded_length(),
-        decoded_body_length,
+        decoded_body_length: body.decoded_length(),
         completion_time: TimeTicks::now(),
     }
 }

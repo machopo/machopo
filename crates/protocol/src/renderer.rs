@@ -113,6 +113,9 @@ impl ClipboardPayload {
     }
 }
 
+/// The longest `Server-Timing` a document's renderer is given.
+pub const MAX_SERVER_TIMING_BYTES: usize = 64 * 1024;
+
 /// What a navigation's load took, as far as its head (Chromium's
 /// `URLResponseHead`, the part DevTools' `Network.responseReceived` tells):
 /// the bytes its head took on the wire, and its status, which the page's
@@ -138,6 +141,8 @@ pub struct NavigationLoad {
     /// The response's `Content-Encoding`, as sent, if any.
     #[wire_len(legacy_unbounded)]
     pub content_encoding: Option<String>,
+    /// The response's `Server-Timing`, as sent, if any that long.
+    pub server_timing: Option<crate::BoundedString<MAX_SERVER_TIMING_BYTES>>,
     /// How it ended, if it had by the time it committed; else
     /// [`RendererMsg::NavigationLoadCompleted`] tells later.
     #[wire_len(legacy_unbounded)]

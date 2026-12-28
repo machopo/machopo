@@ -1,0 +1,338 @@
+# The loads of workers and of `EventSource`s: what ends each, and who is told.
+test = ["cargo", "test", "-q", "-p", "shell", "--test", "it", "--", "resource_timing::a_worker", "resource_timing::each_connection"]
+timeout = 600
+
+# --- a worker's own
+
+[[mutant]]
+name = "importScripts isn't told of"
+file = "crates/renderer/src/worker_thread.rs"
+from = '''let asked = AskedResource::of(None, url.as_str(), dom::ResourceInitiator::Other);
+        let loaded ='''
+to = '''let asked = None;
+        let loaded ='''
+
+[[mutant]]
+name = "importScripts is told of a turn later"
+file = "crates/dom_js/src/worker.rs"
+from = '''        crate::frames::add_ended_loads(state);
+        fetched'''
+to = '''        fetched'''
+
+[[mutant]]
+name = "a worker's sync XHR is told of a turn later"
+file = "crates/dom_js/src/frames.rs"
+from = '''        let answer = host.fetch_xhr_sync(request, timeout);
+        add_ended_loads(state);
+        return answer;'''
+to = '''        return host.fetch_xhr_sync(request, timeout);'''
+
+[[mutant]]
+name = "a worker's aborted fetch is told of a turn later"
+file = "crates/dom_js/src/frames.rs"
+from = '''        add_ended_loads(state);
+        return;
+    }
+    let fetches'''
+to = '''        return;
+    }
+    let fetches'''
+
+[[mutant]]
+name = "a worker's loads go to its documents"
+file = "crates/dom_js/src/frames.rs"
+from = '''    if state.worker_realm.is_some() {
+        crate::worker::add_ended_loads(state, ended);
+        return;
+    }'''
+to = ''''''
+
+[[mutant]]
+name = "a worker's refused sync XHR isn't told of"
+file = "crates/dom_api/src/xhr.rs"
+from = '''                if dom::EndedLoad::tells_of(&request.url) {'''
+to = '''                if request.document.is_some() && dom::EndedLoad::tells_of(&request.url) {'''
+
+[[mutant]]
+name = "a sync load's redirect isn't told of"
+file = "crates/renderer/src/worker_thread.rs"
+from = '''                            asked.redirected(&redirect.response);'''
+to = '''                            let _ = &asked;'''
+
+[[mutant]]
+name = "a sync load ends with nothing"
+file = "crates/renderer/src/worker_thread.rs"
+from = '''            SyncLoad::Done(result) => LoadEnd::of_result(result),
+            SyncLoad::NotSent'''
+to = '''            SyncLoad::Done(_) => LoadEnd::stopped(None),
+            SyncLoad::NotSent'''
+
+[[mutant]]
+name = "a sync load not sent isn't told of"
+file = "crates/renderer/src/worker_thread.rs"
+from = '''            self.loads.ended_unsent(asked, &LoadEnd::stopped(None));'''
+to = ''''''
+test = ["cargo", "test", "-q", "-p", "renderer", "--lib", "--", "worker_thread", "eventsource"]
+
+[[mutant]]
+name = "a manual redirect of a worker's is told of"
+file = "crates/renderer/src/worker_thread.rs"
+from = '''            .map(|asked| asked.with_redirect(resource.redirect));
+        self.loads.sent'''
+to = '''            .map(|asked| asked.with_redirect(protocol::network::RedirectMode::Follow));
+        self.loads.sent'''
+
+[[mutant]]
+name = "a worker's fetch isn't told of"
+file = "crates/renderer/src/worker_thread.rs"
+from = '''        self.loads.sent(request_id, asked);
+        let sent = self.to_browser'''
+to = '''        self.loads.sent(request_id, asked.filter(|_| false));
+        let sent = self.to_browser'''
+
+[[mutant]]
+name = "a worker's refused fetch is told of"
+file = "crates/renderer/src/worker_thread.rs"
+from = '''        if crate::resource_timing::tells_of_refused(request, reason) {'''
+to = '''        if crate::resource_timing::tells_of_refused(request, reason) || true {'''
+
+[[mutant]]
+name = "a worker's refused XHR isn't told of"
+file = "crates/renderer/src/worker_thread.rs"
+from = '''        if crate::resource_timing::tells_of_refused(request, reason) {'''
+to = '''        if crate::resource_timing::tells_of_refused(request, reason) && false {'''
+
+[[mutant]]
+name = "a worker's cancelled load isn't told of"
+file = "crates/renderer/src/worker_thread.rs"
+from = '''        self.loads.ended(request_id, &end);
+        #[expect('''
+to = '''        #[expect('''
+
+[[mutant]]
+name = "a worker's cancelled XHR has no head"
+file = "crates/renderer/src/worker_thread.rs"
+from = '''LoadEnd::stopped(stream.as_ref().map(|stream| &*stream.head));'''
+to = '''LoadEnd::stopped(stream.as_ref().map(|stream| &*stream.head).filter(|_| false));'''
+
+[[mutant]]
+name = "a worker's fetch stream isn't told of"
+file = "crates/renderer/src/worker_thread.rs"
+from = '''        move |record| loads.ended(record.request_id, &record.end()),'''
+to = '''        move |record| drop((loads.clone(), record)),'''
+
+[[mutant]]
+name = "a worker's whole fetch stream is told of a turn later"
+file = "crates/renderer/src/worker_thread.rs"
+from = '''                                add_ended_loads(engine, loads);
+                                engine.fetch_stream_event(request_id, event);'''
+to = '''                                engine.fetch_stream_event(request_id, event);'''
+
+[[mutant]]
+name = "a worker's XHR isn't told of"
+file = "crates/renderer/src/worker_thread.rs"
+from = '''        loads.ended(request_id, &LoadEnd::of_stream(&stream.head, &status));'''
+to = ''''''
+
+[[mutant]]
+name = "a worker's XHR is told of a turn later"
+file = "crates/renderer/src/worker_thread.rs"
+from = '''    add_ended_loads(engine, loads);
+    engine.xhr_response_complete(stream.fetch_id, ok);'''
+to = '''    engine.xhr_response_complete(stream.fetch_id, ok);'''
+
+[[mutant]]
+name = "a worker's failed load is told of a turn later"
+file = "crates/renderer/src/worker_thread.rs"
+from = '''                                add_ended_loads(engine, loads);
+                                // Drop `fetches` borrow'''
+to = '''                                // Drop `fetches` borrow'''
+
+[[mutant]]
+name = "a load nobody hears of isn't told of"
+file = "crates/renderer/src/worker_thread.rs"
+from = '''            // Those that nobody hears of: cancelled or refused.
+            add_ended_loads(engine, loads);'''
+to = ''''''
+
+[[mutant]]
+name = "a worker's opaque response is cancelled"
+file = "crates/renderer/src/worker_thread.rs"
+from = '''                                || head.tainting == ResponseTainting::Opaque;'''
+to = ''';'''
+
+[[mutant]]
+name = "a worker's load without a body has no head"
+file = "crates/renderer/src/worker_thread.rs"
+from = '''                                inline_heads.insert(request_id, head);'''
+to = '''                                let _: &mut HashMap<u64, Box<protocol::network::ResponseHead>> = &mut inline_heads;'''
+
+[[mutant]]
+name = "a load without a stream isn't told of"
+file = "crates/renderer/src/worker_thread.rs"
+from = '''                        if !fetch_streams.borrow().contains(request_id) {'''
+to = '''                        if !fetch_streams.borrow().contains(request_id) && false {'''
+
+[[mutant]]
+name = "a stream's load ends by its message"
+file = "crates/renderer/src/worker_thread.rs"
+from = '''                        if !fetch_streams.borrow().contains(request_id) {'''
+to = '''                        if !fetch_streams.borrow().contains(request_id) || true {'''
+
+[[mutant]]
+name = "a worker's whole response isn't told of"
+file = "crates/renderer/src/worker_thread.rs"
+from = '''                        loads.ended(request_id, &end);
+                        add_ended_loads(engine, loads);
+                        outside_loads'''
+to = '''                        add_ended_loads(engine, loads);
+                        outside_loads'''
+
+[[mutant]]
+name = "a worker's whole response is told of a turn later"
+file = "crates/renderer/src/worker_thread.rs"
+from = '''                        loads.ended(request_id, &end);
+                        add_ended_loads(engine, loads);
+                        outside_loads'''
+to = '''                        loads.ended(request_id, &end);
+                        outside_loads'''
+
+[[mutant]]
+name = "a worker's redirect isn't told of"
+file = "crates/renderer/src/worker_thread.rs"
+from = '''                        loads.redirected(request_id, &redirect.response);'''
+to = ''''''
+
+# --- its script's, its creator's
+
+[[mutant]]
+name = "a worker's script isn't told of"
+file = "crates/renderer/src/worker_thread.rs"
+from = '''        .ended_unsent(script_asked, &LoadEnd::of_result(&result));'''
+to = '''        .ended_unsent(script_asked.filter(|_| false), &LoadEnd::of_result(&result));'''
+
+[[mutant]]
+name = "a worker's script is told of late"
+file = "crates/renderer/src/worker_thread.rs"
+from = '''        .ended_unsent(script_asked, &LoadEnd::of_result(&result));
+    outside_loads.tell();'''
+to = '''        .ended_unsent(script_asked, &LoadEnd::of_result(&result));'''
+
+[[mutant]]
+name = "a failed worker's script is told of"
+file = "crates/renderer/src/worker_thread.rs"
+from = '''    let Some(main) = main else {
+        owner.post(&scheduler, id, WorkerEvent::ScriptFailed);'''
+to = '''    let Some(main) = main else {
+        let outside_loads = OutsideLoads::of(owner, &scheduler, id);
+        outside_loads.timings.ended_unsent(script_asked, &LoadEnd::of_result(&result));
+        outside_loads.tell();
+        owner.post(&scheduler, id, WorkerEvent::ScriptFailed);'''
+
+[[mutant]]
+name = "a static import is its worker's"
+file = "crates/renderer/src/worker_thread.rs"
+from = '''        if outside {
+            &self.outside_loads.timings'''
+to = '''        if outside && false {
+            &self.outside_loads.timings'''
+
+[[mutant]]
+name = "an import() is its creator's"
+file = "crates/renderer/src/worker_thread.rs"
+from = '''        if outside {
+            &self.outside_loads.timings'''
+to = '''        if outside || true {
+            &self.outside_loads.timings'''
+
+[[mutant]]
+name = "a static import isn't told of"
+file = "crates/renderer/src/worker_thread.rs"
+from = '''                        outside_loads.timings.ended(request_id, &end);'''
+to = ''''''
+
+[[mutant]]
+name = "a static import's redirect isn't told of"
+file = "crates/renderer/src/worker_thread.rs"
+from = '''                        outside_loads
+                            .timings
+                            .redirected(request_id, &redirect.response);'''
+to = ''''''
+
+[[mutant]]
+name = "a refused static import isn't told of"
+file = "crates/renderer/src/worker_thread.rs"
+from = '''        self.loads_of(outside).refused(asked_module(url));'''
+to = ''''''
+
+[[mutant]]
+name = "a page isn't told of a worker's script"
+file = "crates/renderer/src/render_thread.rs"
+from = '''WorkerEvent::LoadsEnded(loads) => engine.worker_loads_ended(id, loads),'''
+to = '''WorkerEvent::LoadsEnded(loads) => drop(loads),'''
+
+[[mutant]]
+name = "a worker isn't told of its worker's script"
+file = "crates/renderer/src/worker_thread.rs"
+from = '''WorkerEvent::LoadsEnded(loads) => engine.worker_loads_ended(child, loads),'''
+to = '''WorkerEvent::LoadsEnded(loads) => drop(loads),'''
+
+# --- an `EventSource`'s
+
+[[mutant]]
+name = "a connection isn't told of"
+file = "crates/renderer/src/eventsource.rs"
+from = '''                self.loads.sent(request_id, asked);'''
+to = '''                self.loads.sent(request_id, asked.filter(|_| false));'''
+
+[[mutant]]
+name = "a connection has no head"
+file = "crates/renderer/src/eventsource.rs"
+from = '''        entry.head = Some(Box::new(head.clone()));'''
+to = ''''''
+
+[[mutant]]
+name = "a connection's redirects aren't told of"
+file = "crates/renderer/src/eventsource.rs"
+from = '''        self.loads.responded(request_id, head);'''
+to = ''''''
+
+[[mutant]]
+name = "every response was redirected"
+file = "crates/renderer/src/resource_timing.rs"
+from = '''            && response.redirected
+        {'''
+to = '''        {'''
+
+[[mutant]]
+name = "a closed connection isn't told of"
+file = "crates/renderer/src/eventsource.rs"
+from = '''                    self.loads.ended(entry.request_id, &end);'''
+to = '''                    let _ = end;'''
+
+[[mutant]]
+name = "a closed connection has no head"
+file = "crates/renderer/src/eventsource.rs"
+from = '''LoadEnd::stopped(entry.head.as_deref());'''
+to = '''LoadEnd::stopped(entry.head.as_deref().filter(|_| false));'''
+
+[[mutant]]
+name = "an ended connection isn't told of"
+file = "crates/renderer/src/eventsource.rs"
+from = '''        self.loads.ended(request_id, &end);
+        if status.error.is_some() {'''
+to = '''        drop(end);
+        if status.error.is_some() {'''
+
+[[mutant]]
+name = "a connection not sent isn't told of"
+file = "crates/renderer/src/eventsource.rs"
+from = '''                    self.loads.ended(request_id, &LoadEnd::stopped(None));'''
+to = ''''''
+test = ["cargo", "test", "-q", "-p", "renderer", "--lib", "--", "worker_thread", "eventsource"]
+
+[[mutant]]
+name = "a refused connection isn't told of"
+file = "crates/renderer/src/eventsource.rs"
+from = '''                    .refused(AskedResource::of(document, &url, initiator));'''
+to = '''                    .refused(AskedResource::of(document, &url, initiator).filter(|_| false));'''

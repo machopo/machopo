@@ -1072,6 +1072,7 @@ mod tests {
             redirects: protocol::renderer::RedirectSummary::default(),
             protocol: "http/1.1".into(),
             content_encoding: None,
+            server_timing: None,
             end: Some(protocol::network::CompletionStatus {
                 error: error.map(|code| NetError::new(code, "")),
                 encoded_body_length: 4,

@@ -82,6 +82,7 @@ pub(crate) struct DocumentLoad<'a> {
     pub(crate) status: u16,
     pub(crate) mime_type: &'a str,
     pub(crate) content_encoding: Option<&'a str>,
+    pub(crate) server_timing: Option<&'a str>,
     pub(crate) cache_state: CacheState,
 }
 
@@ -153,6 +154,9 @@ pub(crate) fn network_timing(
     resource.response_status = u32::from(load.status);
     resource.content_type = minimized_mime_type(load.mime_type).to_owned();
     resource.content_encoding = content_encoding(load.content_encoding);
+    resource.server_timing = load
+        .server_timing
+        .map_or_else(Vec::new, site::server_timing::parse);
     timing.resource = resource;
     timing
 }
@@ -260,6 +264,7 @@ mod tests {
                 status: 200,
                 mime_type: "text/html",
                 content_encoding: None,
+                server_timing: None,
                 cache_state: CacheState::NotCached,
             };
             let timing = network_timing(Some(load), NavigationType::Navigate, 0.0, |_| 1.0, true);
@@ -328,6 +333,7 @@ mod tests {
             status: 200,
             mime_type: "application/xhtml+xml",
             content_encoding: Some("gzip"),
+            server_timing: Some("db;dur=2, app"),
             cache_state: CacheState::NotCached,
         };
         let timing = network_timing(Some(load(redirects)), NavigationType::Reload, 5.0, at, true);
@@ -359,6 +365,14 @@ mod tests {
         assert_eq!(timing.resource.delivery, dom::ResourceDelivery::Network);
         assert_eq!(timing.resource.content_encoding, "gzip");
         assert_eq!(timing.resource.content_type, "application/xml");
+        let measured = |timing: &NavigationTiming| -> Vec<_> {
+            let metrics = timing.resource.server_timing.iter();
+            metrics.map(|m| (m.name.clone(), m.duration)).collect()
+        };
+        assert_eq!(
+            measured(&timing),
+            [("db".to_owned(), 2.0), ("app".to_owned(), 0.0)]
+        );
         // While its body comes: when it ends isn't known, all else is.
         let coming = DocumentLoad {
             response_end: None,

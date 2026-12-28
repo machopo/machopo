@@ -609,9 +609,9 @@ fn accessors_are_named() {
 }
 
 /// Members and interfaces as Chrome has them: the legacy
-/// `WebKitMutationObserver`, interfaces of which no object is made (machopo has
-/// no server timing or back-forward cache), a document's own event handlers
-/// and an SVG element's `autofocus`.
+/// `WebKitMutationObserver`, an interface of which no object is made (machopo
+/// has no back-forward cache), a document's own event handlers and an SVG
+/// element's `autofocus`.
 #[test]
 fn legacy_and_objectless_members() {
     let mut env = Env::window("https://example.test/");
@@ -622,9 +622,8 @@ fn legacy_and_objectless_members() {
         ),
         (
             "var error = f => { try { f(); return 'none'; } catch (e) { return e.name; } }; \
-             [typeof PerformanceServerTiming, typeof NotRestoredReasons, \
-              error(() => new PerformanceServerTiming()), error(() => new NotRestoredReasons())].join()",
-            "function,function,TypeError,TypeError",
+             [typeof NotRestoredReasons, error(() => new NotRestoredReasons())].join()",
+            "function,TypeError",
         ),
         (
             "var got = []; \

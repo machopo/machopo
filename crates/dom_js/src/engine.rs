@@ -2548,6 +2548,15 @@ impl ScriptEngine for V8Engine {
             .mutate(|cx| crate::worker::report_worker_csp_violations(cx, &worker, violations));
     }
 
+    fn worker_loads_ended(&mut self, id: u64, loads: Vec<dom::EndedLoad>) {
+        let Some((_, worker)) = self.worker_object(id) else {
+            return;
+        };
+        self.state()
+            .dom
+            .mutate(|cx| crate::worker::add_worker_loads(cx, &worker, loads));
+    }
+
     fn shared_worker_csp_violations(&mut self, id: u64, violations: Vec<site::csp::Violation>) {
         let Some((_, worker)) = self.shared_worker_object(id) else {
             return;

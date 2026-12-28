@@ -2608,6 +2608,14 @@ pub trait ScriptEngine: ParserHost {
         let _ = (id, violations);
     }
 
+    /// Loads of the script of the worker numbered `id`, or of its graph's
+    /// static imports, ended: for the `performance` of its `Worker`'s realm,
+    /// before what the worker does after them is heard of. Nothing if the
+    /// `Worker` is gone.
+    fn worker_loads_ended(&mut self, id: u64, loads: Vec<dom::EndedLoad>) {
+        let _ = (id, loads);
+    }
+
     /// A `SharedWorker` connection numbered `id` failed (fetch, MIME, COEP,
     /// options mismatch, or top-level script parse error): dispatches a plain
     /// trusted `error` `Event` at the `SharedWorker` client object.
@@ -2935,6 +2943,18 @@ pub trait WorkerEngine {
     /// made numbered `id` (`ScriptEngine::worker_csp_violations`'s).
     fn worker_csp_violations(&mut self, id: u64, violations: Vec<site::csp::Violation>) {
         let _ = (id, violations);
+    }
+
+    /// What loads of the worker it made numbered `id` ended
+    /// (`ScriptEngine::worker_loads_ended`'s).
+    fn worker_loads_ended(&mut self, id: u64, loads: Vec<dom::EndedLoad>) {
+        let _ = (id, loads);
+    }
+
+    /// Loads of its global's ended: for its `performance`, before script hears
+    /// that they did.
+    fn loads_ended(&mut self, loads: Vec<dom::EndedLoad>) {
+        let _ = loads;
     }
 
     /// Whether the policies of its global let its request for `asked`, a

@@ -157,6 +157,7 @@ fn a_guest_gets_the_plain_members() {
             "PerformanceObserverEntryList",
             "PerformanceResourceTiming",
             "PerformanceNavigationTiming",
+            "PerformanceServerTiming",
             "PerformanceTimingConfidence",
             "PerformanceTiming",
             "PerformanceNavigation",

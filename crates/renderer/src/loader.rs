@@ -13,12 +13,12 @@ use dom_api::FrameId;
 use protocol::control_channel::BrowserSender;
 use protocol::network::{
     CredentialsMode, LoadFlags, LoadResult, NetError, NetErrorCode, RedirectMode,
-    RequestDestination, RequestMode, ResourceRequest, ResponseHead,
+    RequestDestination, RequestMode, ResourceRequest,
 };
 use protocol::renderer::{RendererHostMsg, RendererMsg};
 use protocol::{BoundedUrl, LocalFrameToken};
 
-use crate::resource_timing::{AskedResource, LoadEnd};
+use crate::resource_timing::{AskedResource, LoadTimings};
 
 /// What DevTools calls `document`'s loader (`loaderId`): the navigation
 /// that brought it; for one none brought (a child frame's first
@@ -68,20 +68,16 @@ pub(crate) fn load_failure(
 /// `ReceivedRedirect` and `ResourceResponse` messages route back to the right
 /// local root) and, for requests started by the render thread, the URL asked
 /// for (which the page's log names a failed load by; a `fetch()`'s URL is in
-/// `Dom::sent_fetch`). And the loads that are over, till their documents'
-/// `performance` is told of them ([`Self::take_ended`]).
+/// `Dom::sent_fetch`).
 ///
 /// Shared (`Rc<RefCell<...>>`) on the single main thread between `ThreadState`
-/// and each local root's `RendererLoadSink`, and with the engine's stream sink:
-/// loads end in calls script makes (an abort, a body let go of), where
-/// nobody but the engine has the DOM. No borrow outlives one operation.
+/// and each local root's `RendererLoadSink`. No borrow outlives one operation.
 #[derive(Debug, Clone, Default)]
-pub(crate) struct RequestUrls(Rc<RefCell<RequestTable>>);
-
-#[derive(Debug, Default)]
-struct RequestTable {
-    requests: HashMap<u64, RequestRecord>,
-    ended: Vec<dom::EndedLoad>,
+pub(crate) struct RequestUrls {
+    requests: Rc<RefCell<HashMap<u64, RequestRecord>>>,
+    /// What the documents' `performance` tells of the requests, and of the
+    /// loads that never were one.
+    pub(crate) timings: LoadTimings,
 }
 
 #[derive(Debug)]
@@ -92,9 +88,6 @@ struct RequestRecord {
     /// (`ResourceResponseHead`, `ResourceComplete`): a `fetch()`'s, an
     /// XHR's.
     streaming: bool,
-    /// What its document's `performance` will tell of it; none if it tells
-    /// nothing, or has been told.
-    asked: Option<AskedResource>,
 }
 
 impl RequestUrls {
@@ -112,7 +105,6 @@ impl RequestUrls {
                 local_root,
                 url: Some(request.url.as_str().to_owned()),
                 streaming: request.stream_response,
-                asked: None,
             },
         );
     }
@@ -133,13 +125,13 @@ impl RequestUrls {
                 local_root,
                 url: None,
                 streaming,
-                asked,
             },
         );
+        self.timings.sent(request_id, asked);
     }
 
     fn record(&self, request_id: u64, record: RequestRecord) {
-        let earlier = self.0.borrow_mut().requests.insert(request_id, record);
+        let earlier = self.requests.borrow_mut().insert(request_id, record);
         // Numbers come from the renderer's one count, never twice: an
         // earlier record is a bug that would end the wrong request.
         debug_assert!(earlier.is_none(), "request {request_id} sent twice");
@@ -150,8 +142,8 @@ impl RequestUrls {
     /// end with the error (after its head, its body's), another's response
     /// the error. None for one not in flight.
     pub(crate) fn failure(&self, request_id: u64) -> Option<RendererMsg> {
-        let table = self.0.borrow();
-        let record = table.requests.get(&request_id)?;
+        let requests = self.requests.borrow();
+        let record = requests.get(&request_id)?;
         let error = NetError::new(NetErrorCode::Failed, record.url.clone().unwrap_or_default());
         Some(load_failure(request_id, None, record.streaming, error))
     }
@@ -162,8 +154,8 @@ impl RequestUrls {
     /// the renderer checks where a redirect leads itself. None for one not in
     /// flight.
     pub(crate) fn refusal(&self, request_id: u64, code: NetErrorCode) -> Option<RendererMsg> {
-        let table = self.0.borrow();
-        let record = table.requests.get(&request_id)?;
+        let requests = self.requests.borrow();
+        let record = requests.get(&request_id)?;
         let error = NetError::new(code, record.url.clone().unwrap_or_default());
         Some(load_failure(request_id, None, record.streaming, error))
     }
@@ -180,75 +172,35 @@ pub(crate) fn refusal_code(reason: dom::RefusalReason) -> NetErrorCode {
 impl RequestUrls {
     /// Which local root sent `request_id`, while it is still in flight.
     pub(crate) fn owner(&self, request_id: u64) -> Option<LocalFrameToken> {
-        self.0
+        self.requests
             .borrow()
-            .requests
             .get(&request_id)
             .map(|record| record.local_root)
-    }
-
-    /// Request `request_id` was redirected by `response`, and goes on.
-    pub(crate) fn redirected(&self, request_id: u64, response: &ResponseHead) {
-        let mut table = self.0.borrow_mut();
-        let record = table.requests.get_mut(&request_id);
-        if let Some(asked) = record.and_then(|record| record.asked.as_mut()) {
-            asked.redirected(response);
-        }
-    }
-
-    /// Request `request_id`, in flight, ended as `end` says, for its
-    /// document's `performance`: the first of several times counts, by whoever
-    /// knows most of how it did.
-    pub(crate) fn ended(&self, request_id: u64, end: &LoadEnd<'_>) {
-        let mut table = self.0.borrow_mut();
-        let record = table.requests.get_mut(&request_id);
-        if let Some(asked) = record.and_then(|record| record.asked.take()) {
-            table.ended.push(asked.ended(end));
-        }
-    }
-
-    /// The load of `asked`, which was never in the table, ended as `end` says.
-    pub(crate) fn ended_unsent(&self, asked: Option<AskedResource>, end: &LoadEnd<'_>) {
-        if let Some(asked) = asked {
-            self.0.borrow_mut().ended.push(asked.ended(end));
-        }
-    }
-
-    /// `asked` was refused by its document's policy, and never sent.
-    pub(crate) fn refused(&self, asked: Option<AskedResource>) {
-        if let Some(asked) = asked {
-            self.0.borrow_mut().ended.push(asked.refused());
-        }
-    }
-
-    /// The loads that ended since the last time, taken: for whoever has the
-    /// DOM to add to their documents' `performance`
-    /// (`dom_api::add_ended_load`) before script hears that they did.
-    pub(crate) fn take_ended(&self) -> Vec<dom::EndedLoad> {
-        std::mem::take(&mut self.0.borrow_mut().ended)
     }
 
     /// Request `request_id` was answered: its owning local root and its URL
     /// (if recorded by [`Self::sent`]).
     pub(crate) fn answered(&self, request_id: u64) -> Option<(LocalFrameToken, Option<String>)> {
-        self.0
+        self.timings.forget(request_id);
+        self.requests
             .borrow_mut()
-            .requests
             .remove(&request_id)
             .map(|record| (record.local_root, record.url))
     }
 
     /// Request `request_id` was cancelled before answering.
     pub(crate) fn cancelled(&self, request_id: u64) {
-        self.0.borrow_mut().requests.remove(&request_id);
+        self.requests.borrow_mut().remove(&request_id);
+        self.timings.forget(request_id);
     }
 
     /// Removes and returns all remaining in-flight request ids belonging to
     /// `local_root` (sorted for deterministic cancellation order).
     pub(crate) fn take_root(&self, local_root: LocalFrameToken) -> Vec<u64> {
         let mut ids = Vec::new();
-        self.0.borrow_mut().requests.retain(|&id, record| {
+        self.requests.borrow_mut().retain(|&id, record| {
             if record.local_root == local_root {
+                self.timings.forget(id);
                 ids.push(id);
                 false
             } else {
@@ -719,6 +671,7 @@ pub(crate) fn script_cors(mode: CredentialsMode) -> dom::ScriptCors {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::resource_timing::LoadEnd;
 
     /// A load in flight that failed ends as the browser would end it with
     /// a network error: a streaming one's with its end, another's with its
@@ -767,6 +720,7 @@ mod tests {
     #[test]
     fn a_load_is_told_of_once() {
         let urls = RequestUrls::default();
+        let timings = &urls.timings;
         let root = LocalFrameToken([1; 16]);
         let document = {
             let mut dom = dom::Dom::new();
@@ -780,7 +734,7 @@ mod tests {
             AskedResource::new(document, url, &origin)
         };
         let told = || {
-            let ended = urls.take_ended().into_iter();
+            let ended = timings.take_ended().into_iter();
             ended.map(|load| load.name).collect::<Vec<_>>()
         };
         let stopped = LoadEnd::stopped(None);
@@ -789,19 +743,25 @@ mod tests {
         urls.sent_by_sink(3, root, true, asked("https://a.test/3"));
         assert_eq!(told(), Vec::<String>::new());
         for id in [2, 1, 1, 9] {
-            urls.ended(id, &stopped);
+            timings.ended(id, &stopped);
         }
         assert_eq!(told(), ["https://a.test/1"]);
         assert_eq!(told(), Vec::<String>::new());
         assert_eq!(urls.owner(1), Some(root), "in flight till it is answered");
+        urls.sent_by_sink(4, root, true, asked("https://a.test/4"));
+        urls.sent_by_sink(5, root, true, asked("https://a.test/5"));
         urls.cancelled(3);
-        urls.ended(3, &stopped);
-        urls.ended_unsent(None, &stopped);
-        urls.refused(None);
+        urls.answered(4);
+        assert_eq!(urls.take_root(root), [1, 2, 5]);
+        for id in [3, 4, 5] {
+            timings.ended(id, &stopped);
+        }
+        timings.ended_unsent(None, &stopped);
+        timings.refused(None);
         assert_eq!(told(), Vec::<String>::new());
-        urls.ended_unsent(asked("https://a.test/4"), &stopped);
-        urls.refused(asked("https://a.test/5"));
-        assert_eq!(told(), ["https://a.test/4", "https://a.test/5"]);
+        timings.ended_unsent(asked("https://a.test/6"), &stopped);
+        timings.refused(asked("https://a.test/7"));
+        assert_eq!(told(), ["https://a.test/6", "https://a.test/7"]);
     }
 
     #[test]

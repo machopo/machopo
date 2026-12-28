@@ -18,6 +18,7 @@ use std::cell::Cell;
 use std::time::Instant;
 
 use elise::{Gc, GcObject, HeapVector, JsEdge, LocalExternal, Member};
+use site::server_timing::Metric;
 
 use crate::{Cx, DomString, EventTargetImpl, ExecutionContext, NodeId, Window, sites};
 
@@ -167,6 +168,8 @@ pub struct ResourceTiming {
     pub response_status: u32,
     pub content_type: String,
     pub content_encoding: String,
+    /// What its server said of where it spent its time (`Server-Timing`).
+    pub server_timing: Vec<Metric>,
 }
 
 impl ResourceTiming {
@@ -191,11 +194,13 @@ impl ResourceTiming {
     }
 }
 
-/// A load a document asked for that is over, for the document's
+/// A load a document or a worker asked for that is over, for its
 /// `performance` to tell of (`dom_api::add_ended_load`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct EndedLoad {
-    pub document: NodeId,
+    /// Who asked; none for a load whose global whoever tells of it knows
+    /// (`dom_api::add_ended_load_in`): a worker's own, or its creator's.
+    pub document: Option<NodeId>,
     /// The URL it asked for, before any redirect.
     pub name: String,
     /// When it asked.
@@ -219,7 +224,7 @@ impl EndedLoad {
     /// `start`, and that ended at `end` with nothing the page may know of
     /// it.
     pub fn unknown(
-        document: NodeId,
+        document: impl Into<Option<NodeId>>,
         name: String,
         initiator: ResourceInitiator,
         start: Instant,
@@ -227,7 +232,7 @@ impl EndedLoad {
     ) -> Self {
         let took = end.saturating_duration_since(start);
         Self {
-            document,
+            document: document.into(),
             name,
             start,
             timing: ResourceTiming {
@@ -345,6 +350,8 @@ pub struct PerformanceData {
     resource_limit: Cell<usize>,
     /// Whether the task telling the page they are full is queued, or runs.
     buffer_full_pending: Cell<bool>,
+    /// Its entries' `navigationId`.
+    navigation_id: Cell<u32>,
     /// How many entries came with it full, kept in the end or not (Blink's
     /// `dropped_entries_count_map_`).
     dropped_resources: Cell<u32>,
@@ -379,8 +386,19 @@ pub struct PerformanceEntry {
     detail: LocalExternal<Option<crate::StoredSerializedValue>>,
     /// A `resource` entry's times and sizes.
     resource: LocalExternal<Option<Box<ResourceTiming>>>,
+    /// Its `serverTiming`, once script has read it.
+    server_timing: Member<HeapVector<PerformanceServerTiming>>,
     detail_value: JsEdge,
     fresh: Cell<bool>,
+    wrapper: JsEdge,
+}
+
+/// One of an entry's `serverTiming`, the same object each time.
+#[derive(GcObject)]
+pub struct PerformanceServerTiming {
+    /// The entry's.
+    context: Member<ExecutionContext>,
+    metric: LocalExternal<Metric>,
     wrapper: JsEdge,
 }
 
@@ -478,6 +496,10 @@ impl<'gc> Cx<'_, 'gc> {
                 excess_resources: None,
                 resource_limit: Cell::new(RESOURCE_BUFFER_SIZE),
                 buffer_full_pending: Cell::new(false),
+                navigation_id: Cell::new(match self.context_window(context) {
+                    Some(_) => random_navigation_id(),
+                    None => 0,
+                }),
                 dropped_resources: Cell::new(0),
                 observers: None,
                 active: None,
@@ -578,6 +600,7 @@ impl<'gc> Cx<'_, 'gc> {
                 duration: Cell::new(duration),
                 detail: LocalExternal::new(detail),
                 resource: LocalExternal::new(resource),
+                server_timing: None,
                 detail_value: (),
                 fresh: Cell::new(false),
                 wrapper: (),
@@ -629,6 +652,62 @@ impl<'gc> Cx<'_, 'gc> {
         entry: Gc<'gc, PerformanceEntry>,
     ) -> Option<&'gc ResourceTiming> {
         entry.into_ref().resource.get().as_deref()
+    }
+
+    /// `entry`'s `navigationId`: that of its document, which is never put
+    /// aside and shown again; 0 for a worker's.
+    pub fn performance_entry_navigation_id(&self, entry: Gc<'gc, PerformanceEntry>) -> u32 {
+        let performance = self.context_performance(self.performance_entry_context(entry));
+        self.performance_data(performance).navigation_id.get()
+    }
+
+    /// What the server of `entry`'s response measured, a `resource` entry's or
+    /// a navigation entry's.
+    pub fn performance_entry_server_timing(
+        &self,
+        entry: Gc<'gc, PerformanceEntry>,
+    ) -> Vec<Gc<'gc, PerformanceServerTiming>> {
+        let list = entry.server_timing.get(self.gc).unwrap_or_else(|| {
+            let context = self.performance_entry_context(entry);
+            let metrics = match self.performance_entry_resource(entry) {
+                Some(resource) => resource.server_timing.clone(),
+                None => self
+                    .context_navigation_timing(context)
+                    .map(|timing| timing.resource.server_timing)
+                    .unwrap_or_default(),
+            };
+            let list = HeapVector::new(self.gc, metrics.len().max(1));
+            for metric in metrics {
+                list.push(
+                    self.gc,
+                    self.gc.alloc_in(
+                        &sites::OTHER,
+                        PerformanceServerTimingInit {
+                            context: Some(context),
+                            metric: LocalExternal::new(metric),
+                            wrapper: (),
+                        },
+                    ),
+                );
+            }
+            entry.server_timing.set(self.gc, Some(list));
+            list
+        });
+        (0..list.len())
+            .filter_map(|at| list.get(self.gc, at))
+            .collect()
+    }
+
+    pub fn server_timing_metric(&self, timing: Gc<'gc, PerformanceServerTiming>) -> &'gc Metric {
+        timing.into_ref().metric.get()
+    }
+
+    /// The window whose entry's `timing` is, if it is a window's.
+    pub fn server_timing_window(
+        &self,
+        timing: Gc<'gc, PerformanceServerTiming>,
+    ) -> Option<Gc<'gc, Window>> {
+        self.context_window(timing.context.get(self.gc)?)
     }
 
     /// The deserialized `detail`'s edge, and whether the engine made it.
@@ -1219,12 +1298,34 @@ impl<'gc> Cx<'_, 'gc> {
         &list.into_ref().wrapper
     }
 
+    pub(crate) fn server_timing_wrapper_edge(
+        &self,
+        timing: Gc<'gc, PerformanceServerTiming>,
+    ) -> &'gc JsEdge {
+        &timing.into_ref().wrapper
+    }
+
     pub(crate) fn performance_timing_wrapper_edge(
         &self,
         timing: Gc<'gc, PerformanceTiming>,
     ) -> &'gc JsEdge {
         &timing.into_ref().wrapper
     }
+}
+
+/// A document's first `navigationId`: from 100 to 10,000 (Performance
+/// Timeline's; Blink's `GenerateNavigationId`), so that a page doesn't take it
+/// for how many there have been.
+fn random_navigation_id() -> u32 {
+    let mut bytes = [0; 4];
+    getrandom::fill(&mut bytes).expect("the operating system gives random numbers");
+    navigation_id(u32::from_le_bytes(bytes))
+}
+
+fn navigation_id(random: u32) -> u32 {
+    const LEAST: u32 = 100;
+    const VALUES: u32 = 9_901;
+    LEAST.saturating_add(random % VALUES)
 }
 
 fn contains<'gc>(
@@ -1236,4 +1337,14 @@ fn contains<'gc>(
         list.get(cx.gc, at)
             .is_some_and(|other| Gc::ptr_eq(other, observer))
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::navigation_id;
+
+    #[test]
+    fn a_navigations_first_id() {
+        assert_eq!([0, 9_900, 9_901].map(navigation_id), [100, 10_000, 100]);
+    }
 }

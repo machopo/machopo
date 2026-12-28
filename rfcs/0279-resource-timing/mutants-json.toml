@@ -1,0 +1,146 @@
+# `serverTiming`, `navigationId` and `toJSON()`, by script, and what an engine does with a worker's loads.
+test = ["cargo", "test", "-q", "-p", "dom_js", "--test", "it", "performance::"]
+timeout = 600
+
+[[mutant]]
+name = "a server timing is a new object each time"
+file = "crates/dom/src/performance.rs"
+from = '''            entry.server_timing.set(self.gc, Some(list));'''
+to = ''''''
+
+[[mutant]]
+name = "a navigation has no server timing"
+file = "crates/dom/src/performance.rs"
+from = '''                    .map(|timing| timing.resource.server_timing)
+                    .unwrap_or_default(),'''
+to = '''                    .map(|_| Vec::new())
+                    .unwrap_or_default(),'''
+
+[[mutant]]
+name = "a resource has the navigation's"
+file = "crates/dom/src/performance.rs"
+from = '''Some(resource) => resource.server_timing.clone(),'''
+to = '''Some(resource) if resource.server_timing.is_empty() => self.context_navigation_timing(context).map(|timing| timing.resource.server_timing).unwrap_or_default(),
+                Some(resource) => resource.server_timing.clone(),'''
+
+[[mutant]]
+name = "a worker has a navigationId"
+file = "crates/dom/src/performance.rs"
+from = '''                    None => 0,
+                }),
+                dropped_resources'''
+to = '''                    None => random_navigation_id(),
+                }),
+                dropped_resources'''
+test = ["cargo", "test", "-q", "-p", "dom_js", "--test", "it", "worker::a_worker_s_entries"]
+
+[[mutant]]
+name = "a window has no navigationId"
+file = "crates/dom/src/performance.rs"
+from = '''Some(_) => random_navigation_id(),'''
+to = '''Some(_) => 0,'''
+
+[[mutant]]
+name = "each navigationId is the same"
+file = "crates/dom/src/performance.rs"
+from = '''    navigation_id(u32::from_le_bytes(bytes))'''
+to = '''    navigation_id(u32::from_le_bytes(bytes) * 0)'''
+
+[[mutant]]
+name = "a new array isn't frozen"
+file = "crates/dom_js/src/front.rs"
+from = '''        let array = v8::Array::new_with_elements(scope, &wrappers);
+        array.set_integrity_level(scope, v8::IntegrityLevel::Frozen);
+        array'''
+to = '''        v8::Array::new_with_elements(scope, &wrappers)'''
+
+[[mutant]]
+name = "json: a worker's performance has a window's members"
+file = "crates/dom_api/src/performance.rs"
+from = '''    if cx.performance_window(this).is_some() {
+        members.extend(json_members! { cx, this;
+            "timing" => timing,'''
+to = '''    if true {
+        members.extend(json_members! { cx, this;
+            "timing" => timing,'''
+test = ["cargo", "test", "-q", "-p", "dom_js", "--test", "it", "worker::a_worker_s_entries"]
+
+[[mutant]]
+name = "json: a window's performance has a worker's members"
+file = "crates/dom_api/src/performance.rs"
+from = '''    if cx.performance_window(this).is_some() {
+        members.extend(json_members! { cx, this;
+            "timing" => timing,'''
+to = '''    if false {
+        members.extend(json_members! { cx, this;
+            "timing" => timing,'''
+
+[[mutant]]
+name = "json: a mark is a resource"
+file = "crates/dom_api/src/performance.rs"
+from = '''        PerformanceEntryType::Mark | PerformanceEntryType::Measure
+    ) {
+        return Ok(members);
+    }
+    members.extend(json_members! { cx, this;
+        "initiatorType" => initiator_type,'''
+to = '''        PerformanceEntryType::Measure
+    ) {
+        return Ok(members);
+    }
+    members.extend(json_members! { cx, this;
+        "initiatorType" => initiator_type,'''
+
+[[mutant]]
+name = "json: a resource is a navigation"
+file = "crates/dom_api/src/performance.rs"
+from = '''    if entry_type == PerformanceEntryType::Navigation {
+        members.extend('''
+to = '''    if entry_type != PerformanceEntryType::Mark {
+        members.extend('''
+
+[[mutant]]
+name = "json: a navigation is a resource"
+file = "crates/dom_api/src/performance.rs"
+from = '''    if entry_type == PerformanceEntryType::Navigation {
+        members.extend('''
+to = '''    if entry_type == PerformanceEntryType::Mark {
+        members.extend('''
+
+[[mutant]]
+name = "json: the members of the old timing in its interface's order"
+file = "crates/dom_api/src/performance.rs"
+from = '''    Ok(NAMES
+        .into_iter()'''
+to = '''    let _ = NAMES;
+    Ok(TIMING_NAMES
+        .iter().copied()'''
+
+[[mutant]]
+name = "json: a new object for a member's"
+file = "crates/dom_js/src/front.rs"
+from = '''                PendingJson::Object(root, interface) => {
+                    wrapper_of(&mut self.scope, &root, interface).into()
+                }'''
+to = '''                PendingJson::Object(..) => v8::Object::new(self.scope.scope()).into(),'''
+
+[[mutant]]
+name = "worker: its script's loads aren't told to a page"
+file = "crates/dom_js/src/engine.rs"
+from = '''            .mutate(|cx| crate::worker::add_worker_loads(cx, &worker, loads));'''
+to = '''            .mutate(|_| drop((worker, loads)));'''
+test = ["cargo", "test", "-q", "-p", "dom_js", "--test", "it", "worker::loads_are_told"]
+
+[[mutant]]
+name = "worker: its script's loads aren't told to a worker"
+file = "crates/dom_js/src/worker.rs"
+from = '''            .mutate(|cx| add_worker_loads(cx, &worker, loads));'''
+to = '''            .mutate(|_| drop((worker, loads)));'''
+test = ["cargo", "test", "-q", "-p", "dom_js", "--test", "it", "worker::loads_are_told"]
+
+[[mutant]]
+name = "worker: its loads aren't told"
+file = "crates/dom_js/src/worker.rs"
+from = '''        add_ended_loads(self.state(), loads);'''
+to = '''        drop(loads);'''
+test = ["cargo", "test", "-q", "-p", "dom_js", "--test", "it", "worker::loads_are_told"]

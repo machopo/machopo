@@ -469,6 +469,21 @@ fn a_worker_s_realm_has_only_the_members_exposed_there() {
     );
 }
 
+/// A worker's entries are of no navigation, and its `performance` has no more
+/// than its time origin as JSON.
+#[test]
+fn a_worker_s_entries_as_json() {
+    let (mut engine, _) = worker();
+    assert_eq!(
+        result(
+            &mut engine,
+            "[performance.mark('m').navigationId, performance.getEntries()[0].toJSON().navigationId, \
+              Object.keys(performance.toJSON())].join()"
+        ),
+        "0,0,timeOrigin"
+    );
+}
+
 /// A microtask its script queued runs as the script ends (HTML's "clean
 /// up after running script"), before its next.
 #[test]
@@ -1959,6 +1974,56 @@ fn a_workers_scripts_violations_are_told_at_its_creator() {
     assert_eq!(
         page_result(&mut engine, "got.join('|')"),
         "true worker-src https://example.test/w.js|true worker-src https://example.test/w.js"
+    );
+}
+
+/// What its host says of the loads that ended is for the worker's own
+/// `performance`, on its clock, and what it says of a worker's script's for that
+/// of whoever has its `Worker`, a page or a worker; nothing for a worker that
+/// isn't theirs.
+#[test]
+fn loads_are_told_of_to_whom_they_are_for() {
+    let ended = |name: &str| {
+        let start = Instant::now();
+        let end = start + std::time::Duration::from_millis(5);
+        let by = dom::ResourceInitiator::Other;
+        vec![dom::EndedLoad::unknown(
+            None,
+            name.to_owned(),
+            by,
+            start,
+            end,
+        )]
+    };
+    let told = "performance.getEntriesByType('resource').map(e => \
+         [e.name, e.initiatorType, Math.round(e.duration), e.startTime >= 0 && e.startTime <= performance.now()].join(' ')).join('|')";
+    let make = "(() => { globalThis.child = new Worker('w.js'); })()";
+
+    let (mut engine, _) = page();
+    page_result(&mut engine, make);
+    engine.worker_loads_ended(2, ended("https://example.test/other.js"));
+    engine.worker_loads_ended(1, ended("https://example.test/w.js"));
+    assert_eq!(
+        page_result(&mut engine, told),
+        "https://example.test/w.js other 5 true"
+    );
+
+    let (mut engine, _) = worker();
+    let workers = Rc::new(Workers::default());
+    engine.bind_hosts(dom_api::WorkerHostBundle {
+        common: dom_api::CommonThreadHosts {
+            worker_host: Some(Box::new(OwnerHost(workers))),
+            ..Default::default()
+        },
+        ..Default::default()
+    });
+    result(&mut engine, make);
+    engine.worker_loads_ended(2, ended("https://example.test/other.js"));
+    engine.worker_loads_ended(1, ended("https://example.test/w.js"));
+    engine.loads_ended(ended("https://example.test/a"));
+    assert_eq!(
+        result(&mut engine, told),
+        "https://example.test/w.js other 5 true|https://example.test/a other 5 true"
     );
 }
 

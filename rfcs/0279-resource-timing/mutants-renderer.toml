@@ -264,13 +264,13 @@ to = '''if cache_state.is_cached() && false {'''
 
 [[mutant]]
 name = "table: told twice"
-file = "crates/renderer/src/loader.rs"
-from = '''record.and_then(|record| record.asked.take())'''
-to = '''record.and_then(|record| record.asked.clone())'''
+file = "crates/renderer/src/resource_timing.rs"
+from = '''if let Some(asked) = table.asked.remove(&request_id) {'''
+to = '''if let Some(asked) = table.asked.get(&request_id).cloned() {'''
 
 [[mutant]]
 name = "table: kept once taken"
-file = "crates/renderer/src/loader.rs"
+file = "crates/renderer/src/resource_timing.rs"
 from = '''std::mem::take(&mut self.0.borrow_mut().ended)'''
 to = '''self.0.borrow().ended.clone()'''
 

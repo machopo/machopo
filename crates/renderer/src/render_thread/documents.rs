@@ -5350,6 +5350,7 @@ impl ActiveRoot<'_> {
             if let Err(head) = player.respond(head, body_pipe, self.shared_images()) {
                 self.thread
                     .request_urls
+                    .timings
                     .ended(request_id, &LoadEnd::stopped(Some(&head)));
                 let result = Ok(super::media_player::without_body(head, 0));
                 self.log_load(request_id, None, &result);
@@ -5567,7 +5568,7 @@ impl ActiveRoot<'_> {
             let ended = head.as_deref().map_or(LoadEnd::stopped(None), |head| {
                 LoadEnd::of_stream(head, &status)
             });
-            self.thread.request_urls.ended(request_id, &ended);
+            self.thread.request_urls.timings.ended(request_id, &ended);
             let end = match status.error {
                 Some(error) => Err(error),
                 None => Ok(status.encoded_body_length),
@@ -5626,7 +5627,7 @@ impl ActiveRoot<'_> {
             .remove(&request_id)
         {
             let end = LoadEnd::of_stream(&head, &status);
-            self.thread.request_urls.ended(request_id, &end);
+            self.thread.request_urls.timings.ended(request_id, &end);
             self.thread.request_urls.answered(request_id);
             let devtools_result: protocol::network::LoadResult = match status.error {
                 Some(error) => Err(error),
@@ -5642,6 +5643,7 @@ impl ActiveRoot<'_> {
         }
         self.thread
             .request_urls
+            .timings
             .ended(request_id, &LoadEnd::stopped(None));
         add_ended_loads(self.thread, self.engine);
         let asked = self
@@ -5693,7 +5695,7 @@ impl ActiveRoot<'_> {
         };
         let status = stream.completion.expect("checked above");
         let end = LoadEnd::of_stream(&stream.head, &status);
-        self.thread.request_urls.ended(request_id, &end);
+        self.thread.request_urls.timings.ended(request_id, &end);
         self.thread.request_urls.answered(request_id);
         add_ended_loads(self.thread, self.engine);
         if let Some(engine) = self.engine.as_mut() {
@@ -7506,12 +7508,7 @@ pub(super) fn finish_fetch_stream(
     agents: &FetchStreamAgents,
     record: crate::fetch_stream::FetchStreamFinished,
 ) {
-    // One that script let go of before its end ends as it does.
-    let end = match &record.status {
-        Some(status) => LoadEnd::of_stream(&record.head, status),
-        None => LoadEnd::stopped(Some(&record.head)),
-    };
-    request_urls.ended(record.request_id, &end);
+    request_urls.timings.ended(record.request_id, &record.end());
     request_urls.answered(record.request_id);
     let Some(agent) = agents.borrow_mut().remove(&record.request_id) else {
         return;
@@ -7544,7 +7541,7 @@ pub(super) fn add_ended_loads(
         return;
     };
     let dom = engine.dom_mut();
-    let mut ended = thread.request_urls.take_ended();
+    let mut ended = thread.request_urls.timings.take_ended();
     ended.extend(dom.read(|cx| cx.take_ended_image_loads()));
     let fonts = thread.web_fonts.borrow_mut().take_ended_fonts();
     ended.extend(fonts.into_iter().map(|font| font.ended()));
@@ -7678,7 +7675,9 @@ impl dom_api::LoadSink for RendererLoadSink {
             // fail: a beacon has no fetch of the page's for that to fail,
             // and only a fetch that went nowhere gives back its keepalive
             // quota.
-            self.request_urls.ended(request_id, &LoadEnd::stopped(None));
+            self.request_urls
+                .timings
+                .ended(request_id, &LoadEnd::stopped(None));
             self.request_urls.cancelled(request_id);
             self.network_agent.did_cancel(request_id);
             self.scheduler
@@ -7695,13 +7694,11 @@ impl dom_api::LoadSink for RendererLoadSink {
         reason: dom::RefusalReason,
         origin: &dom_api::FetchOrigin,
     ) {
-        // Chrome asks a document's policy of a `fetch()` or a beacon before it
-        // starts a load, which a page isn't told of then (`FetchManager`).
-        if (request.is_xhr || reason != dom::RefusalReason::Csp)
+        if crate::resource_timing::tells_of_refused(request, reason)
             && let Some(document) = request.document
         {
             let asked = AskedResource::new(document, &request.url, origin);
-            self.request_urls.refused(asked);
+            self.request_urls.timings.refused(asked);
         }
         self.scheduler
             .post_fetch_failed(self.local_root, request.id);
@@ -7716,6 +7713,7 @@ impl dom_api::LoadSink for RendererLoadSink {
         origin: &dom_api::FetchOrigin,
     ) -> Option<u64> {
         self.request_urls
+            .timings
             .refused(AskedResource::new(document, url, origin));
         let request_id = self.scheduler.next_request_id();
         self.refuse(request_id, url, crate::loader::refusal_code(reason));
@@ -7725,7 +7723,7 @@ impl dom_api::LoadSink for RendererLoadSink {
     fn cancel_fetch(&mut self, request_id: u64) {
         let stream = self.xhr_streams.borrow_mut().remove(&request_id);
         let end = LoadEnd::stopped(stream.as_ref().map(|stream| &*stream.head));
-        self.request_urls.ended(request_id, &end);
+        self.request_urls.timings.ended(request_id, &end);
         cancel_request(
             &self.to_browser,
             &self.network_agent,
@@ -7813,6 +7811,7 @@ impl dom_api::LoadSink for RendererLoadSink {
                     }
                 }
                 self.request_urls
+                    .timings
                     .ended_unsent(asked, &LoadEnd::of_result(&result));
                 if devtools_reported {
                     for hop in &redirects {
@@ -7832,6 +7831,7 @@ impl dom_api::LoadSink for RendererLoadSink {
             // `NetworkError`. A load the browser may still have goes.
             failed => {
                 self.request_urls
+                    .timings
                     .ended_unsent(asked, &LoadEnd::stopped(None));
                 if !matches!(failed, Err(RequestFailure::NotSent)) {
                     #[expect(
@@ -8057,7 +8057,9 @@ pub(super) fn cancel_request(
     request_id: u64,
     client_gone: bool,
 ) {
-    request_urls.ended(request_id, &LoadEnd::stopped(None));
+    request_urls
+        .timings
+        .ended(request_id, &LoadEnd::stopped(None));
     request_urls.cancelled(request_id);
     network_agent.did_cancel(request_id);
     #[expect(
