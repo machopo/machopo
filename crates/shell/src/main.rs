@@ -157,9 +157,10 @@ Options:
                       The GPU process opens the driver that WebGL is drawn
                       by, on Linux and Windows as it starts and on macOS
                       once a page draws: not at all, which is the default
-                      as pages have no WebGL yet; a GPU's (or Windows' own
-                      that draws on the CPU, where there is no GPU); or
-                      also one that draws on the CPU, for tests.
+                      as pages' WebGL isn't finished yet; a GPU's (or
+                      Windows' own that draws on the CPU, where there is
+                      no GPU); or also one that draws on the CPU, for
+                      tests.
   --no-sandbox        A renderer process isn't put in the operating
                       system's sandbox, nor the GPU process, as
                       Chromium's switch: a page that takes over its

@@ -461,7 +461,7 @@
 - WebGL 預設關著（`--webgl gpu` 打開），還沒有做完：
   - 網頁有 WebGL 1 的 context（`webgl`、`experimental-webgl`），緩衝區、shader 和 program、texture、framebuffer、renderbuffer、`readPixels`，設定怎麼畫的（混色、深度、stencil、裁切這些），和 WebGL 1 的擴充都有；有哪些擴充看顯示卡和驅動。`EXT_disjoint_timer_query` 不給網頁（讓網頁很準地量 GPU 畫了多久，可以推出別的網頁在做什麼；Firefox 和 WebKit 也不給，Chrome 給）。沒有 `webgl2`，`OffscreenCanvas` 和 worker 也沒有。
   - 圖片、canvas、影片當 texture 時，像素在 renderer 裡用 CPU 準備好再送給 GPU process：1080p 的影片每張約 10 ms，4K 約 22 ms，網頁的 script 等著（Chrome 在 GPU 上直接複製，不到 1 ms）；反過來 `drawImage`、`toDataURL` 這些讀 WebGL 的 canvas 時也要等 GPU 畫完、讀回來。`<img>` 顯示的是 SVG 檔時不收，是 `INVALID_VALUE`（和 `drawImage` 一樣當成沒有圖）。
-  - `WebGLObject` 沒有 `label`：Khronos 的 IDL 有，Chrome、Firefox 和 WebKit 都還沒有。
+  - 沒有 `drawingBufferColorSpace` 和 `unpackColorSpace`：畫布和 texture 的顏色一律當成 sRGB。`WebGLObject` 沒有 `label`：Khronos 的 IDL 有，Chrome、Firefox 和 WebKit 都還沒有。
   - Linux 上只在 AMD 的 Mesa 和 lavapipe 上跑過。驅動要 Vulkan 1.3 以上、說得出自己是誰（`driverId`），和 Chromium 用 ANGLE 的 Vulkan 後端時一樣；沒有顯示卡的電腦沒有 WebGL。
   - macOS 上只在 M4 上跑過。Intel 的 Mac、有兩張顯示卡的沒有試過。
   - Windows 上只在 RX 7900 XTX 和 WARP 上跑過。沒有顯示卡的電腦用 WARP 畫，在 CPU 上，很慢（Chromium 也這樣）。VMware 和 Matrox 的顯示卡沒有 WebGL（照 Chromium 的清單）。

@@ -145,10 +145,10 @@ renderer 只記它本來就得記的，其他的問 GPU process（WebKit 的做�
 每一段開始前只決定那一段的事。
 
 1. **一條路打通**：指令的表、一批一批送、問問題、canvas 自己一層、和頁面的 frame 對齊；`clear`、一個三角形、`getError`。要用 `--webgl=gpu` 才有。
-2. **WebGL 1**：其餘的函式、圖片和影片當 texture、讀回像素、擴充（只有量 GPU 時間的不做，「已決定的事項」第 9 條）。
+2. **WebGL 1**：其餘的函式、圖片和影片當 texture、讀回像素、擴充（只有量 GPU 時間的不做，「已決定的事項」第 9 條）、context 不見和回來、數量的上限。
 3. **WebGL 2** 和它的擴充。
 4. **`OffscreenCanvas` 和 worker**。
-5. **打開**：影片在 GPU 上直接變成 texture（「已決定的事項」第 10 條）、context 不見和回來、數量和記憶體的上限、不給壞的網站、Windows 上和解影片的共用 device（RFC 0273 第 16 條）、三個平台的測試和啟動的代價；預設改成打開。
+5. **打開**：影片在 GPU 上直接變成 texture（「已決定的事項」第 10 條）、記憶體的上限、不給壞的網站、Windows 上和解影片的共用 device（RFC 0273 第 16 條）、三個平台的測試和啟動的代價；預設改成打開。
 
 ## 缺點
 
@@ -221,7 +221,7 @@ renderer 只記它本來就得記的，其他的問 GPU process（WebKit 的做�
 
 各段開始前：
 
-- 第 3 段：WebGL 2 的擴充裡不做哪些；`drawingBufferColorSpace` 的 `display-p3` 和浮點數的畫布做不做。
+- 第 3 段：WebGL 2 的擴充裡不做哪些；`drawingBufferColorSpace`、`unpackColorSpace` 的 `display-p3` 和浮點數的畫布做不做。
 - 第 5 段：記憶體的上限；一個網站弄壞幾次、多久之內就不給；Khronos 的測試要過到什麼程度才預設打開。
 
 ## 之後的可能

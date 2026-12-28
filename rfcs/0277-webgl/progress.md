@@ -20,7 +20,7 @@
 | 2e 擴充，壓縮的 texture | 完成 | 2026-12-28 |
 | 2f context 不見和回來的事件，`WEBGL_lose_context` | 完成 | 2026-12-28 |
 | 2g Khronos 的 WebGL 1 測試，沒過的修好或說明 | 完成 | 2026-12-28 |
-| 2h fuzz、文件，整段的檢查 | | |
+| 2h fuzz、文件，整段的檢查 | 完成 | 2026-12-28 |
 | 3 WebGL 2 和其餘的擴充 | | |
 | 4 `OffscreenCanvas` 和 worker | | |
 | 5 預設打開 | | |
@@ -377,3 +377,26 @@
 ### 2g（2026-12-28，同一台）
 
 沒過的 35 頁照原因列進 `scripts/webgl/expected.txt`，原因和 2f 的表一樣，沒有還能在這一段修的。在 Radeon 上跑四次、lavapipe 上跑一次，每次都是同樣的 936 頁過，另外的 35 頁不過；Radeon 上一次約 65 秒，lavapipe 約 108 秒。`scripts/webgl/conformance_test.py` 通過。
+
+### 2h（2026-12-28，同一台）
+
+**fuzz**：五個 fuzzer 各跑 5 分鐘、2 個 process（`renderer_to_gpu` 22 萬次，`gpu_to_renderer` 14 萬次），沒有找到問題。隨機的 WebGL 指令在顯示卡上跑 6,000 頁、lavapipe 上 3,600 頁，都過。
+
+**WPT 的 `webgl/`**：WebGL 預設關著，所以不在清單裡；這次在 machopo 前面加上 `--webgl=any` 試跑一次。17 個測試裡，用 WebGL 1 的 `texImage2D`、`texSubImage2D`、`bufferSubData`、壓縮的 texture、stencil、`uniformMatrix` 和 framebuffer 這些都過。沒過的：
+
+| 沒過的 | 原因 |
+| --- | --- |
+| 用 WebGL 2 的 3 個測試，和 `idlharness` 裡 WebGL 2 的部分 | 第 3 段 |
+| `idlharness`：`WebGLRenderingContext` 沒有 `drawingBufferColorSpace`、`unpackColorSpace` | 第 3 段開始前決定 |
+| `drawingBufferToneMapping`、`drawingBufferFormat`、`drawingBufferStorage` | Chromium 也關著（`RuntimeEnabled`），不做 |
+| `label`；`idlharness` 說有兩個成員同名 | 2f 說過；後一個是測試自己的，每個瀏覽器都一樣 |
+
+第 5 段預設打開時加進 `tests/wpt/include.txt`。
+
+**整段的檢查**（整個第 2 段）：
+
+- 整個 workspace 的測試 10,989 個全部通過。
+- 整個 workspace 的 clippy、`cargo fmt --check`、八個 `sanity.py`、`protocol_overview.py --check` 通過。
+- process 邊界：84 個情境和 20 個新的隨機種子都和預期一樣。
+- 真視窗的情境（Wayland）：127 份都過；驅動視窗的 pipe 測試和 Wayland 的平台測試也過。
+- 沒有在 macOS 和 Windows 上跑過，留到整份 RFC 做完時一起。

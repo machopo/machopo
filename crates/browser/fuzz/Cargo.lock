@@ -1100,6 +1100,7 @@ dependencies = [
  "animation",
  "base",
  "base64 0.22.1",
+ "bytemuck",
  "canvas",
  "compositor_paint",
  "computed_style",
@@ -1118,6 +1119,7 @@ dependencies = [
  "serde",
  "serde_json",
  "site",
+ "smallvec",
  "style",
  "style_resolver",
  "trace_event",
@@ -5563,7 +5565,9 @@ name = "webgl"
 version = "0.0.1"
 dependencies = [
  "base",
+ "bytemuck",
  "gfx",
+ "half",
  "protocol",
 ]
 
