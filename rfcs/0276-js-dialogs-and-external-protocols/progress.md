@@ -17,6 +17,17 @@
 | 3c. 開新視窗和轉址 | ✅ | 2026-12-28 |
 | 4. 外部網址的 Windows 和 Linux | | |
 
+## 第 4 階段怎麼接手（Linux 和 Windows 的實機）
+
+第 1 到 3 階段在 macOS 上做完了。這兩個平台現在當成沒有程式認得，只寫 console。
+
+- **要寫的只有一處**：`crates/shell/src/external_protocols.rs` 的 `SystemApplications`，不是 macOS 的那一份（`application_name` 查名稱，`open` 開程式）。兩個都在自己的 thread 上呼叫，可以等別的程式。檢查、卡片、記住和收回、新分頁、轉址都和平台無關。
+- **開程式的方法已經決定**（決定 7）：Linux 跑 `xdg-open`，Windows 用 `opener`。
+- **先做決定 8，再寫程式**：在實機上試怎麼查程式的名稱，列出選項和建議，確認之後記進 `README.md`。Chromium 的做法在 `details.md` 的「交給系統的比較」。
+- **Windows 另外要確認** `opener` 和 Chromium 的三個不同有沒有影響，也列在那裡。
+- **測試不會真的開程式**，所以最後要手動試，步驟照「做過的檢查」最後一節的表。`about:demo` 的 `facetime:` 在這兩個平台沒有程式，要用那台機器上有的 scheme。
+- **做完要跟著改的**：`docs/limitations.md` 說只有 macOS 會開程式的那一條、`docs/test-gaps.md` 裡 `SystemApplications::open` 那一列、`about:demo` 說 Windows 和 Linux 還不找程式的那一句。
+
 ## 驗收
 
 | 項目 | 怎麼驗證 |
@@ -52,7 +63,7 @@
 | 開新視窗：不開分頁的每一種、CSP 和 sandbox、被封鎖的彈出視窗、什麼時候算空的 | `cargo test -p browser --test it external_protocols`；`cargo test -p shell --test it browser_view::a_` |
 | 轉址：只有導覽能轉過去、`net` 不會連過去、發起的網站、頁面留在原地、CDP 看到的 | `cargo test -p net --test it redirect`；`cargo test -p browser --test it external_protocols`；`cargo test -p shell --test it -- a_request_sent_on a_navigation_with_no_document` |
 | 使用者看到的整條路：不開分頁的、開了又關的、寫過東西的留著、轉址、新分頁裡的轉址、被封鎖的 | `python3 scripts/test.py scenarios external-protocol-tabs`；加 `--window` 是真的視窗 |
-| 真的開程式（macOS） | 手動，還沒做：`cargo run`，在 `about:demo` 點「A mailto: link」和「a facetime: one」 |
+| 真的開程式（macOS） | 手動，2026-12-28 做過（「做過的檢查」最後一節有步驟） |
 | sandbox 沒有 `allow-modals` 的 iframe 不開對話框 | `python3 scripts/test.py wpt html/semantics/embedded-content/the-iframe-element/iframe_sandbox_block_modals-1.html`（`-2`、`-3` 一樣；`-4` 測的是 `print()`，還沒有） |
 
 ## 做過的檢查
@@ -181,7 +192,7 @@
 - **WPT**：`navigating-across-documents/` 和 `iframe_sandbox_block_modals-1`，394 項沒有非預期的結果。
 - **測試數字**：`shell` 1,383 個過；`browser` 959 個過；`protocol`、`ui`、`driver` 都過；五個 crate 的 clippy、`cargo fmt --check`、`sanity.py` 的八項、`protocol_overview.py --check` 過，`browser` 的 fuzz 目標編得過。
   - `browser` 的整合測試第一次有 4 個失敗，都是啟動 GPU process 的（影片解碼、換一個 GPU process）。原因和第 2 階段整段的一樣，`target/debug/deps` 現在有 76 萬個檔案；同一個執行檔放到空的目錄跑，567 個都過，27 秒。
-- **還沒有人試過**：在 macOS 上真的把程式開起來。
+- **真的把程式開起來**：測試不能做，第 3 階段做完之後手動試過（最後一節）。
 
 ### 3b（2026-12-28，macOS，Apple M4）
 
@@ -195,7 +206,7 @@
 - **情境**：新的 `external-protocol-permissions`；加上 `external-protocols`、`javascript-dialogs`、`popup-blocker`、`storage-access`、`demo-` 開頭的，共 18 輪都過；前五份加 `--window` 也過。截圖看過橫式和側邊欄（淺色）。
 - **WPT**：`navigating-across-documents/` 和 `iframe_sandbox_block_modals-1`，394 項沒有非預期的結果。
 - **測試數字**：`shell` 1,395 個過；`browser` 967 個過；`protocol` 164 個、`ui` 114 個都過；四個 crate 的 clippy、`cargo fmt --check`、`sanity.py` 的八項、`protocol_overview.py --check` 過，`browser` 的 fuzz 目標編得過。
-- **還沒有人試過**：在 macOS 上勾了一律允許之後真的不問就開程式。`about:demo` 沒有勾選框（它沒有網站），要用 `localhost` 或 `https:` 的頁面。
+- **勾了一律允許之後真的不問就開程式**：也是手動試過（最後一節）。`about:demo` 沒有勾選框（它沒有網站），要用 `localhost` 或 `https:` 的頁面。
 
 ### 3c（2026-12-28，macOS，Apple M4）
 
@@ -206,7 +217,7 @@
 - **情境**：新的 `external-protocol-tabs`。`navigate-site` 的伺服器多認得一種檔案，`*.redirect` 的內容是要轉去的網址。
 - **`about:demo`** 多一個「in a new tab」，在新分頁上問；`demo-script` 的按鈕清單跟著改。
 - **修了一個不穩定的測試**：`site_per_process::oopif_input_fast_path_click_…_multi_process` 失敗一次。它等點擊送出的 `fetch`，但瀏覽器在點擊處理完就收掉，請求可能還沒送出去。把 `fetch` 延後 50 ms 就一定失敗，證實是這個原因。改成同步的請求。
-- **還沒有人試過**：在 macOS 上真的從新分頁和轉址把程式開起來。
+- **從新分頁和轉址真的把程式開起來**：也是手動試過（最後一節）。
 
 ### 第 3 階段整段（2026-12-28，macOS，Apple M4）
 
@@ -217,3 +228,17 @@
 - WPT（`navigating-across-documents/`、`the-window-object/`、`unsafe-hashes/`、`form-action/`、`fetch/api/redirect/`、`iframe_sandbox_block_modals-1`）：1,514 項，2 項和預期不同，都不是這一階段造成的，沒有改：
   - `redirect-keepalive.https.any.html` 的「[iframe][load] mixed content redirect」預期寫失敗，現在每次都過：預期是 2026-12-11 寫的，混合內容的檢查是 12-20 做的。
   - `javascript-url-global-scope.html` 出錯一次，另外跑四次都過。wptrunner 列出視窗之後、關掉它之前，那個視窗自己關了。machopodriver 這時回 `unknown error`，規範是 `no such window`（wptrunner 會略過後者）：`driver` 的 `close_window` 沒有像 `switch_to_window` 那樣把找不到的分頁換成它。那次的 log 裡，在這之前沒有任何外部網址的請求，所以不是這一階段關掉的。
+
+### 手動試：macOS 上真的把程式開起來（2026-12-28，Apple M4）
+
+使用者在真的視窗裡試，五步都和預期一樣，沒有改程式。用的是另外一份 profile（`--user-data-dir`）。前三步在 `about:demo#ask-alert`；後兩步要有網站，用本機一個小 server 的頁面（`http://localhost:8276/`）。
+
+| 做什麼 | 結果 |
+| --- | --- |
+| 點「A mailto: link」 | 不問，「郵件」直接打開 |
+| 點「a facetime: one」 | 先問，卡片沒有勾選框；按「Cancel」不開，按「Open FaceTime」才開 |
+| 按「in a new tab」 | 在新分頁上問；按「Cancel」或「Open FaceTime」之後，新分頁都關掉 |
+| `localhost` 的 `facetime:` 連結，勾「Always allow」 | 第一次問，第二次不問就開；從網址列的氣泡收回之後又會問 |
+| 連結到 `http://127.0.0.1:8276/sign-in`，它 302 到 `facetime:` | 頁面留在 `localhost`，卡片寫的是 `127.0.0.1`；按「Open FaceTime」就開。在新分頁裡的一樣，按「Cancel」之後分頁關掉 |
+
+machopo 的紀錄也對得上：`facetime:` 一共交給系統 5 次，按「Cancel」的都沒有。
