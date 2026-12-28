@@ -18,6 +18,8 @@ protocol_macros.workspace = true
 crossbeam-channel.workspace = true
 data-url.workspace = true
 gfx.workspace = true
+# WebGL's commands are written one after another in what a message holds.
+postcard.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 site.workspace = true

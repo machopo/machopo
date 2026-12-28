@@ -4601,6 +4601,7 @@ dependencies = [
  "data-url",
  "gfx",
  "ipc",
+ "postcard",
  "protocol_macros",
  "serde",
  "serde_json",

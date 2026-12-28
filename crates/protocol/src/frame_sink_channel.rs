@@ -4,7 +4,8 @@
 //! processes): its local roots' messages to their sinks go straight to the
 //! GPU process, and what Viz tells their clients comes back the same way.
 //! What the renderer has the GPU process decode goes by it too, and what the
-//! decoders there say ([`crate::video_decoder`]).
+//! decoders there say ([`crate::video_decoder`]); and so do its pages' WebGL,
+//! and what is said of that ([`crate::webgl`]).
 //! The browser makes it (`Link::direct_channel`) as the renderer starts,
 //! and the regions the renderer draws its tiles into: the renderer has each
 //! to write, and the GPU process only to read. Neither of the two sends the
@@ -58,6 +59,7 @@ use crate::video_decoder::{FromVideoDecoder, PictureSamples, ToVideoDecoder};
 use crate::viz::{
     BeginFrameArgs, FrameSinkId, MAX_SHARED_IMAGE_BYTES, MAX_VIDEO_IMAGE_BYTES, ToSink,
 };
+use crate::webgl::{FromWebGl, MAX_CONTEXTS, ToWebGl};
 
 /// The destinations at the GPU process's end: what a renderer's messages
 /// are for.
@@ -71,8 +73,11 @@ pub mod to_gpu {
     /// [`crate::video_decoder::ToVideoDecoder`]: what the renderer has one of
     /// its decoders there do.
     pub const VIDEO_DECODER: u32 = 2;
+    /// [`crate::webgl::ToWebGl`]: what the renderer has one of its WebGL
+    /// contexts there do.
+    pub const WEBGL: u32 = 3;
     /// How many there are.
-    pub const COUNT: u32 = 3;
+    pub const COUNT: u32 = 4;
 }
 
 /// The destinations at a renderer's end: what the GPU process's messages
@@ -89,8 +94,10 @@ pub mod to_renderer {
     /// [`crate::video_decoder::PictureSamples`]: a picture of a decoder's there, which
     /// the renderer asked for.
     pub const PICTURE_SAMPLES: u32 = 3;
+    /// [`crate::webgl::FromWebGl`]: what a WebGL context there says.
+    pub const WEBGL: u32 = 4;
     /// How many there are.
-    pub const COUNT: u32 = 4;
+    pub const COUNT: u32 = 5;
 }
 
 /// The most bytes of shared memory a renderer's tiles are drawn into for
@@ -138,7 +145,8 @@ const _: () = assert!(
 const MAX_WAITING_FOR_RENDERER: usize = 1 << 16;
 
 /// As long as the GPU process's messages to a renderer are, but those that
-/// name its videos: a `BeginFrame`, or that there is a decoded picture.
+/// name its videos, and what it asked for: a `BeginFrame`, or that there is a
+/// decoded picture. What a WebGL context says unasked is shorter.
 const TO_RENDERER_LEN: usize = const_max(
     FrameSinkId::MAX_WIRE_LEN + u32::MAX_WIRE_LEN + BeginFrameArgs::MAX_WIRE_LEN,
     FromVideoDecoder::MAX_WIRE_LEN,
@@ -151,12 +159,14 @@ const MAX_VIDEOS_WAITING_FOR_RENDERER: usize = 600;
 
 /// The most bytes that wait at the GPU process's end for a renderer: its
 /// messages are small, but for a picture's samples, which a renderer has one of on
-/// the way; and a renderer that doesn't read them isn't the GPU process's to keep
-/// them for, as a channel's ends do by default ([`MAX_QUEUED_BYTES`]).
+/// the way, and what a WebGL context answers, one for each at most; and a renderer
+/// that doesn't read them isn't the GPU process's to keep them for, as a channel's
+/// ends do by default ([`MAX_QUEUED_BYTES`]).
 pub const TO_RENDERER_QUEUE_LIMIT: usize = MAX_WAITING_FOR_RENDERER
     * (HEADER_LEN + TO_RENDERER_LEN)
     + MAX_VIDEOS_WAITING_FOR_RENDERER * (HEADER_LEN + ToClient::MAX_WIRE_LEN)
-    + (HEADER_LEN + PictureSamples::MAX_WIRE_LEN);
+    + (HEADER_LEN + PictureSamples::MAX_WIRE_LEN)
+    + MAX_CONTEXTS * (HEADER_LEN + FromWebGl::MAX_WIRE_LEN);
 
 /// How the GPU process's end of a renderer's channel is made (`gpu`), and
 /// the renderer's, which writes the regions; what the GPU process sends a
@@ -365,6 +375,14 @@ impl<P: Platform> VizChannel<P> {
         matches!(state.way, Way::Open(_)).then_some(state.channel)
     }
 
+    /// The number of the channel, once it is open: waits for it while the browser
+    /// hasn't said yet whether there is a GPU process, and not for another in place of
+    /// one that is over. Not on the IO thread, as [`Self::wait_region`].
+    pub fn wait_for_channel(&self) -> Option<u64> {
+        let state = self.come();
+        matches!(state.way, Way::Open(_)).then_some(state.channel)
+    }
+
     /// Whether there is a GPU process for this one, though its channel may be
     /// still to come, or its next: not once what is sent goes by the browser.
     pub fn is_to_gpu_process(&self) -> bool {
@@ -376,6 +394,20 @@ impl<P: Platform> VizChannel<P> {
     /// waits here has to come before it. Fails once that channel is over: its
     /// decoders went with it.
     pub fn send_video_decoder(&self, channel: u64, msg: &ToVideoDecoder) -> Result<(), SendError> {
+        self.send_at_once(channel, to_gpu::VIDEO_DECODER, msg)
+    }
+
+    /// As [`Self::send_video_decoder`], to a WebGL context of this process's.
+    pub fn send_webgl(&self, channel: u64, msg: &ToWebGl) -> Result<(), SendError> {
+        self.send_at_once(channel, to_gpu::WEBGL, msg)
+    }
+
+    fn send_at_once<T: Serialize>(
+        &self,
+        channel: u64,
+        destination: u32,
+        msg: &T,
+    ) -> Result<(), SendError> {
         let link = {
             let state = self.state();
             match &state.way {
@@ -383,8 +415,8 @@ impl<P: Platform> VizChannel<P> {
                 _ => return Err(SendError::Gone),
             }
         };
-        // Not while the lock is held: a packet may be megabytes to copy.
-        told::<ToVideoDecoder>(link.send(to_gpu::VIDEO_DECODER, msg), to_gpu::VIDEO_DECODER)
+        // Not while the lock is held: it may be megabytes to copy.
+        told::<T>(link.send(destination, msg), destination)
     }
 
     /// A region of the channel's to draw `len` bytes of pixels in, for a
@@ -393,27 +425,28 @@ impl<P: Platform> VizChannel<P> {
     /// it. `None` once it is over. Not on the IO thread, which brings the
     /// channel and frees the regions.
     pub fn wait_region(&self, len: usize) -> Option<ipc::shared_buffer::Writer> {
-        let link = {
-            let mut state = self.state();
-            loop {
-                match &state.way {
-                    Way::Open(link) | Way::Browser(link) => break link.clone(),
-                    Way::Gone => return None,
-                    Way::Coming => {
-                        #[cfg(test)]
-                        {
-                            state.waited_for_channel = state.waited_for_channel.saturating_add(1);
-                        }
-                        state = self
-                            .0
-                            .connected
-                            .wait(state)
-                            .unwrap_or_else(PoisonError::into_inner);
-                    }
-                }
-            }
+        let link = match &self.come().way {
+            Way::Open(link) | Way::Browser(link) => link.clone(),
+            Way::Gone | Way::Coming => return None,
         };
         link.wait_region(len)
+    }
+
+    /// Once it is known by which way what is sent goes.
+    fn come(&self) -> MutexGuard<'_, State<P>> {
+        let mut state = self.state();
+        while matches!(state.way, Way::Coming) {
+            #[cfg(test)]
+            {
+                state.waited_for_channel = state.waited_for_channel.saturating_add(1);
+            }
+            state = self
+                .0
+                .connected
+                .wait(state)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+        state
     }
 
     /// A channel came (on the IO thread), the browser having told the GPU
@@ -618,6 +651,7 @@ mod tests {
     use super::*;
     use crate::video_decoder::VideoDecoderMsg;
     use crate::viz::{CompositorFrameSinkMsg, FrameSinkId, VideoDecoderId};
+    use crate::webgl::{WebGlContextId, WebGlMsg};
 
     /// Longer than anything here takes on a machine as busy as it gets.
     pub(super) const TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
@@ -633,6 +667,7 @@ mod tests {
         Sink(bool),
         AckRetired(u64),
         VideoDecoder(VideoDecoderId),
+        WebGl(WebGlContextId),
     }
 
     struct GpuEnd(mpsc::Sender<Read>);
@@ -648,6 +683,7 @@ mod tests {
                 to_gpu::VIDEO_DECODER => {
                     Read::VideoDecoder(message.decode::<ToVideoDecoder>()?.decoder)
                 }
+                to_gpu::WEBGL => Read::WebGl(message.decode::<ToWebGl>()?.context),
                 _ => return Err(BadMessage::Rejected),
             };
             drop(self.0.send(read));
@@ -803,7 +839,7 @@ mod tests {
     }
 
     #[test]
-    fn a_decoder_belongs_to_the_channel_that_it_was_made_by() {
+    fn decoders_and_webgl_belong_to_the_channel_that_they_were_made_by() {
         let (viz, link, read, _browser) = channel();
         let to = |channel, decoder| {
             let msg = ToVideoDecoder {
@@ -812,18 +848,28 @@ mod tests {
             };
             viz.send_video_decoder(channel, &msg)
         };
+        let to_webgl = |channel, context| {
+            let msg = ToWebGl {
+                context: WebGlContextId(context),
+                msg: WebGlMsg::Close,
+            };
+            viz.send_webgl(channel, &msg)
+        };
         assert_eq!(viz.open_channel(), None);
         assert!(viz.is_to_gpu_process(), "one is coming");
         assert_eq!(to(0, 1), Err(SendError::Gone), "none has come");
+        assert_eq!(to_webgl(0, 1), Err(SendError::Gone));
         let first = viz.connect(link, 0);
         assert_eq!(viz.open_channel(), Some(first));
         // Grants are the sinks' to wait for.
         viz.grants_up_to(1);
         viz.send_sink(sink(true)).unwrap();
         to(first, 2).unwrap();
+        to_webgl(first, 2).unwrap();
         assert_eq!(viz.waiting(), 1);
         viz.granted(first, 1);
         assert_eq!(next(&read), Read::VideoDecoder(VideoDecoderId(2)));
+        assert_eq!(next(&read), Read::WebGl(WebGlContextId(2)));
         assert_eq!(next(&read), Read::Sink(true));
         // The decoders went with the GPU process.
         viz.gone(first);
@@ -834,6 +880,7 @@ mod tests {
         let second = viz.connect(link, 0);
         assert_eq!(viz.open_channel(), Some(second));
         assert_eq!(to(first, 4), Err(SendError::Gone));
+        assert_eq!(to_webgl(first, 4), Err(SendError::Gone));
         to(second, 5).unwrap();
         assert_eq!(next(&read_again), Read::VideoDecoder(VideoDecoderId(5)));
         // The browser's process decodes nothing by a driver.
@@ -960,6 +1007,37 @@ mod tests {
         viz.gone(0);
         viz.send_sink(sink(true)).unwrap();
         assert_eq!(next(&read), Read::Sink(true));
+    }
+
+    /// Whoever asks for the number of the channel is told that of the first that comes, or
+    /// that none does: it doesn't wait for the next.
+    #[test]
+    fn the_first_channel_is_waited_for() {
+        for comes in ["a channel", "none", "the browser's"] {
+            let (viz, link, _read, _browser) = channel();
+            let (answer, answered) = mpsc::channel();
+            let waiting = viz.clone();
+            std::thread::spawn(move || answer.send(waiting.wait_for_channel()));
+            viz.until_one_waits_for_the_channel();
+            assert!(answered.try_recv().is_err());
+            let number = match comes {
+                "a channel" => Some(viz.connect(link, 0)),
+                "none" => {
+                    viz.gone(0);
+                    None
+                }
+                _ => {
+                    viz.via_browser(link);
+                    None
+                }
+            };
+            assert_eq!(answered.recv_timeout(TIMEOUT), Ok(number), "{comes}");
+            assert_eq!(
+                viz.wait_for_channel(),
+                number,
+                "{comes}: it is known by now"
+            );
+        }
     }
 
     #[test]

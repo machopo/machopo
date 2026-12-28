@@ -82,6 +82,7 @@ pub mod unverified;
 pub mod video_decoder;
 pub mod viz;
 pub mod webdriver;
+pub mod webgl;
 pub mod websocket;
 
 pub use big_buffer::BigBuffer;

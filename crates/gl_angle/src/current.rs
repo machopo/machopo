@@ -84,6 +84,7 @@ impl<'a> Current<'a> {
         create_shader(kind: u32) -> u32 = glCreateShader;
         delete_program(program: u32) = glDeleteProgram;
         delete_shader(shader: u32) = glDeleteShader;
+        disable_vertex_attrib_array(index: u32) = glDisableVertexAttribArray;
         draw_arrays(mode: u32, first: i32, count: i32) = glDrawArrays;
         enable_vertex_attrib_array(index: u32) = glEnableVertexAttribArray;
         /// Has the GPU do all that was asked for, and waits until it has.
@@ -114,6 +115,67 @@ impl<'a> Current<'a> {
         // SAFETY: the context is current. ANGLE copies the `size` bytes of `data`
         // during the call.
         unsafe { ffi::glBufferData(target, size, data.as_ptr().cast(), usage) }
+    }
+
+    /// Makes `target`'s buffer `size` bytes long, all of them 0.
+    pub fn buffer_data_of_zeros(&mut self, target: u32, size: i64, usage: u32) {
+        // SAFETY: the context is current. ANGLE checks the size, and has nothing to
+        // read: it fills the buffer with zeros itself, as every context asks for.
+        unsafe { ffi::glBufferData(target, size, null(), usage) }
+    }
+
+    /// Copies `data` to `target`'s buffer, from its byte `offset` on.
+    pub fn buffer_sub_data(&mut self, target: u32, offset: i64, data: &[u8]) {
+        // A slice is never longer.
+        let size = ffi::GLsizeiptr::try_from(data.len()).unwrap_or(0);
+        // SAFETY: the context is current. ANGLE copies the `size` bytes of `data`
+        // during the call, if there is room for them behind `offset`: else it is an
+        // error.
+        unsafe { ffi::glBufferSubData(target, offset, size, data.as_ptr().cast()) }
+    }
+
+    /// The program's attribute `index`, of its `GL_ACTIVE_ATTRIBUTES`, and where that is.
+    /// None if there aren't so many.
+    pub fn get_active_attrib(&mut self, program: u32, index: u32) -> Option<ActiveInfo> {
+        let longest = self.get_program_parameter(program, ffi::GL_ACTIVE_ATTRIBUTE_MAX_LENGTH);
+        let mut name = vec![0u8; usize::try_from(longest).unwrap_or(0)];
+        let (mut size, mut kind) = (0, 0);
+        // SAFETY: the context is current. ANGLE writes one number to each of the two,
+        // and at most `longest` bytes to `name`, a NUL included.
+        unsafe {
+            ffi::glGetActiveAttrib(
+                program,
+                index,
+                longest.max(0),
+                null_mut(),
+                &raw mut size,
+                &raw mut kind,
+                name.as_mut_ptr().cast(),
+            );
+        }
+        let name = CStr::from_bytes_until_nul(&name).ok()?;
+        if name.is_empty() {
+            return None;
+        }
+        // SAFETY: the context is current. ANGLE looks up the name, which ends with a
+        // NUL, during the call.
+        let location = unsafe { ffi::glGetAttribLocation(program, name.as_ptr()) };
+        Some(ActiveInfo {
+            name: name.to_string_lossy().into_owned(),
+            size,
+            kind,
+            location,
+        })
+    }
+
+    /// Writes the context's numbers that `name` says to `values`, which is an error if
+    /// there are more of them.
+    pub fn get_integers(&mut self, name: u32, values: &mut [i32]) {
+        // More room than that is no use to it.
+        let room = i32::try_from(values.len()).unwrap_or(i32::MAX);
+        // SAFETY: the context is current. ANGLE writes at most `room` numbers, to
+        // `values`.
+        unsafe { ffi::glGetIntegervRobustANGLE(name, room, null_mut(), values.as_mut_ptr()) }
     }
 
     /// The program's number that `name` says, or 0.
@@ -281,6 +343,17 @@ impl<'a> Current<'a> {
             );
         }
     }
+}
+
+/// One of what a program's shaders read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActiveInfo {
+    pub name: String,
+    /// How many of it there are, if it is an array.
+    pub size: i32,
+    pub kind: u32,
+    /// Less than 0 if it is one of OpenGL's own.
+    pub location: i32,
 }
 
 /// The text of `length` bytes, its NUL included, that `get` writes to where

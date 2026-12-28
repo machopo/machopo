@@ -37,6 +37,8 @@ use protocol::viz::{
     ChildProcessId, DisplayMsg, FrameSinkBadMessage, FrameSinkClient, FrameSinkId, SinkGrant,
     ToSink, VizHostMsg, VizMsg,
 };
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+use protocol::webgl::ToWebGl;
 use serde::Serialize;
 
 use crate::gpu_watchdog::{GpuWatchdog, Watchdog, WatchedThread};
@@ -45,7 +47,7 @@ use crate::video_decoders::{
     AllVideoDecoders, ClientVideoDecoders, PastRoom, PictureDecoderFactories,
 };
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-use crate::webgl::WebGl;
+use crate::webgl::{ClientWebGl, WebGl};
 use crate::{GpuSharedImages, SoftwareVSyncSource, VSyncSource, VSyncTick, WgpuRenderer};
 
 /// How many of the browser's display's ticks wait for Viz: as many as the
@@ -111,6 +113,9 @@ struct GpuChannel<P: Platform> {
     /// What decodes the renderers' videos: not by the hardware once the browser
     /// says that nothing is to be.
     video_decoders: AllVideoDecoders,
+    /// What draws the renderers' WebGL.
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    webgl: Option<Arc<WebGl>>,
     /// Where the first message goes, kept after it came: let go of as the
     /// channel is over, it tells whoever waits there that the browser has
     /// gone.
@@ -301,6 +306,23 @@ impl<P: Platform> GpuChannel<P> {
                 );
             },
         );
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+        let webgl = {
+            let (to_contexts_client, to_browser) = (link.clone(), self.link.clone());
+            ClientWebGl::new(
+                process,
+                self.webgl.clone(),
+                move |msg| {
+                    send_on(
+                        &to_contexts_client,
+                        frame_sink_channel::to_renderer::WEBGL,
+                        &msg,
+                        "what a renderer's WebGL says after its channel",
+                    );
+                },
+                move || tell_bad(&to_browser, process, FrameSinkBadMessage::WebGl),
+            )
+        };
         self.renderer_channels.serve(
             endpoint,
             FromRenderer {
@@ -308,6 +330,8 @@ impl<P: Platform> GpuChannel<P> {
                 viz,
                 browser: self.link.clone(),
                 video_decoders,
+                #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+                webgl,
                 refused: None,
             },
         );
@@ -358,6 +382,17 @@ fn send_on<P: Platform, T: Serialize + ?Sized>(
     }
 }
 
+/// Tells the browser, by the channel to it, what `process` got wrong: it ends it.
+fn tell_bad<P: Platform>(browser: &Link<P>, process: ChildProcessId, bad: FrameSinkBadMessage) {
+    tracing::warn!(?process, ?bad, "a renderer's channel to Viz refused");
+    send_on(
+        browser,
+        to_browser::HOST,
+        &VizHostMsg::BadMessage(process, bad),
+        "a renderer's bad message after the channel to the browser",
+    );
+}
+
 /// A sink's client as the GPU process has it, when the browser keeps its
 /// end: what Viz tells it goes to the browser, with the sink's number.
 fn client_over<P: Platform>(link: Link<P>, frame_sink_id: FrameSinkId) -> FrameSinkClient {
@@ -403,6 +438,9 @@ struct FromRenderer<P: Platform> {
     browser: Link<P>,
     /// Those that the process has here, which go with the channel.
     video_decoders: ClientVideoDecoders,
+    /// As those.
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    webgl: ClientWebGl,
     /// What the message the channel was ended for got wrong, if it was
     /// read.
     refused: Option<FrameSinkBadMessage>,
@@ -434,6 +472,15 @@ impl<P: Platform> Handler<P> for FromRenderer<P> {
                     BadMessage::Rejected
                 });
             }
+            // Nor in this.
+            #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+            frame_sink_channel::to_gpu::WEBGL => {
+                let msg = message.decode::<ToWebGl>()?;
+                return self.webgl.received(msg).map_err(|PastRoom| {
+                    self.refused = Some(FrameSinkBadMessage::WebGl);
+                    BadMessage::Rejected
+                });
+            }
             _ => return Err(BadMessage::Rejected),
         };
         if self.viz.send(msg).is_err() {
@@ -461,13 +508,7 @@ impl<P: Platform> Handler<P> for FromRenderer<P> {
             Gone::PeerClosed | Gone::Closed => None,
         };
         if let Some(bad) = bad {
-            tracing::warn!(process = ?self.process, ?bad, "a renderer's channel to Viz refused");
-            send_on(
-                &self.browser,
-                to_browser::HOST,
-                &VizHostMsg::BadMessage(self.process, bad),
-                "a renderer's bad message after the channel to the browser",
-            );
+            tell_bad(&self.browser, self.process, bad);
         }
     }
 }
@@ -486,6 +527,9 @@ pub struct BesideViz {
     /// What decodes the renderers' videos here: not by the hardware if the first
     /// message says that nothing is to be.
     pub video_decoders: AllVideoDecoders,
+    /// What draws the renderers' WebGL here.
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    pub webgl: Option<Arc<WebGl>>,
 }
 
 /// Serves the GPU process's end of its channel to the browser (`link`'s,
@@ -508,6 +552,8 @@ pub fn serve_gpu_channel<P: Platform>(
         vsync,
         released,
         video_decoders,
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+        webgl,
     } = beside;
     let held = Arc::new(HeldChannels {
         io: io.clone(),
@@ -525,6 +571,8 @@ pub fn serve_gpu_channel<P: Platform>(
             vsync,
             released,
             video_decoders,
+            #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+            webgl,
         },
     );
     RendererChannels(held)
@@ -869,19 +917,6 @@ pub fn run_gpu_process(
             "whether videos are decoded after the channel",
         );
     });
-    let renderer_channels = serve_gpu_channel(
-        &io_handle,
-        endpoint,
-        link.clone(),
-        to_viz,
-        BesideViz {
-            init: Some(init),
-            vsync: Some(ticks),
-            released,
-            video_decoders: all_video_decoders.clone(),
-        },
-    );
-    let before_device = around_device(sandbox, renderer_channels);
     let watched = || match watchdog {
         Watchdog::On { .. } => WatchedThread::watched(),
         Watchdog::Off => WatchedThread::default(),
@@ -901,6 +936,21 @@ pub fn run_gpu_process(
         });
         (webgl, webgl_watched)
     };
+    let renderer_channels = serve_gpu_channel(
+        &io_handle,
+        endpoint,
+        link.clone(),
+        to_viz,
+        BesideViz {
+            init: Some(init),
+            vsync: Some(ticks),
+            released,
+            video_decoders: all_video_decoders.clone(),
+            #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+            webgl: Some(Arc::clone(&webgl)),
+        },
+    );
+    let before_device = around_device(sandbox, renderer_channels);
     // Chromium's `Chrome_ChildIOThread`.
     let Ok(io_thread) = std::thread::Builder::new()
         .name("Chrome_ChildIOThread".into())
@@ -1103,6 +1153,11 @@ mod tests {
         InvalidFrameSinkMsg, LocalSurfaceId, VideoDecoderId,
     };
 
+    use protocol::BoundedBigBuffer;
+    use protocol::webgl::{
+        Answer, FromWebGl, ToWebGl, WebGlClientMsg, WebGlContextId, WebGlMsg, WebGlVersion,
+    };
+
     use super::*;
     use crate::video_decoders::tests::NoDriver;
     use crate::wgpu_renderer::drawing_tests;
@@ -1125,6 +1180,7 @@ mod tests {
         Client(ToClient),
         Granted(u64),
         VideoDecoder(FromVideoDecoder),
+        WebGl(FromWebGl),
     }
 
     struct Hears {
@@ -1145,6 +1201,7 @@ mod tests {
                 (true, frame_sink_channel::to_renderer::VIDEO_DECODER) => {
                     Heard::VideoDecoder(message.decode()?)
                 }
+                (true, frame_sink_channel::to_renderer::WEBGL) => Heard::WebGl(message.decode()?),
                 _ => return Err(BadMessage::Rejected),
             };
             drop(self.told.send(heard));
@@ -1621,7 +1678,7 @@ mod tests {
             },
         };
         type Send = fn(&Link<Local>, &ToSink);
-        let cases: [(Send, FrameSinkBadMessage); 4] = [
+        let cases: [(Send, FrameSinkBadMessage); 5] = [
             (
                 |link, _| {
                     link.send(frame_sink_channel::to_gpu::FRAME_SINK, "no sink's message")
@@ -1639,6 +1696,13 @@ mod tests {
             (
                 |link, _| {
                     link.send(frame_sink_channel::to_gpu::VIDEO_DECODER, "no decoder's")
+                        .unwrap();
+                },
+                FrameSinkBadMessage::Channel,
+            ),
+            (
+                |link, _| {
+                    link.send(frame_sink_channel::to_gpu::WEBGL, "no context's")
                         .unwrap();
                 },
                 FrameSinkBadMessage::Channel,
@@ -1756,6 +1820,80 @@ mod tests {
                 FrameSinkBadMessage::VideoDecoder
             ))
         );
+        none_is_left();
+    }
+
+    /// So are its WebGL contexts, of which some show only as they are drawn with that what
+    /// they were sent is wrong.
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    #[test]
+    fn a_renderers_webgl_contexts_are_its_channels() {
+        let _alone = drawing_tests::gpu();
+        let images = GpuSharedImages::new();
+        let size = gfx::Size::new(4, 4);
+        let _renderer = WgpuRenderer::offscreen(size, Arc::clone(&images)).unwrap();
+        let webgl = crate::webgl::tests::webgl_for(Arc::clone(&images));
+        let without = Arc::strong_count(&images);
+        let gpu = Gpu::serving(BesideViz {
+            webgl: Some(webgl),
+            ..BesideViz::default()
+        });
+        let send = |renderer: &Link<Local>, msg| {
+            let context = WebGlContextId(1);
+            let msg = ToWebGl { context, msg };
+            renderer
+                .send(frame_sink_channel::to_gpu::WEBGL, &msg)
+                .unwrap();
+        };
+        let version = WebGlVersion::One;
+        let create = |renderer: &Link<Local>, heard: &Receiver<Heard>| {
+            send(renderer, WebGlMsg::Create { version, size });
+            let Heard::WebGl(FromWebGl { context, msg }) = next(heard) else {
+                panic!("the context says that it is there")
+            };
+            assert_eq!(context, WebGlContextId(1));
+            assert!(matches!(msg, WebGlClientMsg::Answer(Answer::Created(_))));
+        };
+        let none_is_left = || {
+            let deadline = Instant::now() + TIMEOUT;
+            while Arc::strong_count(&images) > without {
+                assert!(Instant::now() < deadline, "a context is left");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        };
+        let channel_gone = || {
+            assert!(matches!(
+                gpu.next_for_viz(),
+                VizMsg::Grant(PROCESS, SinkGrant::ChannelGone)
+            ));
+        };
+        let refused = VizHostMsg::BadMessage(PROCESS, FrameSinkBadMessage::WebGl);
+        let (renderer, heard) = gpu.renderer(PROCESS, true, None);
+        create(&renderer, &heard);
+        renderer.close();
+        channel_gone();
+        none_is_left();
+        assert!(gpu.heard.try_recv().is_err(), "it did nothing wrong");
+
+        // Two of one number.
+        let (renderer, heard) = gpu.renderer(PROCESS, true, None);
+        create(&renderer, &heard);
+        send(&renderer, WebGlMsg::Create { version, size });
+        channel_gone();
+        assert_eq!(next(&gpu.heard), Heard::Host(refused.clone()));
+        none_is_left();
+
+        // No command, which the browser hears of by whoever finds it.
+        let (renderer, heard) = gpu.renderer(PROCESS, true, None);
+        create(&renderer, &heard);
+        let no_command = BoundedBigBuffer::try_new(vec![0x7F]).unwrap();
+        send(&renderer, WebGlMsg::Commands(no_command));
+        assert_eq!(next(&gpu.heard), Heard::Host(refused));
+        let lost = FromWebGl {
+            context: WebGlContextId(1),
+            msg: WebGlClientMsg::Lost,
+        };
+        assert_eq!(next(&heard), Heard::WebGl(lost));
         none_is_left();
     }
 

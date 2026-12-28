@@ -50,4 +50,5 @@ mod storage_access;
 mod video_decoder;
 mod video_element;
 mod visible_url;
+mod webgl;
 mod window_open;

@@ -22,9 +22,11 @@ use protocol::message_name::Named;
 use protocol::renderer::{CompositorMsg, RendererMsg, Routed};
 use protocol::video_decoder::{FromVideoDecoder, PictureSamples};
 use protocol::viz::CompositorFrameSinkSender;
+use protocol::webgl::FromWebGl;
 use serde::{Deserialize, Serialize};
 
 use crate::video_decoder::GpuVideoDecoders;
+use crate::webgl::WebGlContexts;
 use crate::{
     RendererEndpoints, RendererFlags, RendererSender, ScriptEngineFactory, SystemFontSource,
     spawn_renderer_main_thread,
@@ -86,6 +88,7 @@ struct ChildHandler {
     /// what the browser says it lets the renderer do.
     viz: VizChannel<Channel>,
     video_decoders: GpuVideoDecoders,
+    webgl: WebGlContexts,
     /// The channel to the browser, which the way to Viz takes once no GPU
     /// process runs.
     link: control_channel::ChannelLink,
@@ -135,6 +138,7 @@ impl Handler<Channel> for ChildHandler {
                         grants,
                         &self.viz,
                         &self.video_decoders,
+                        &self.webgl,
                         self.to_compositor.clone(),
                     )
                     .ok_or(BadMessage::Rejected)?;
@@ -194,8 +198,8 @@ impl Handler<Channel> for ChildHandler {
 /// Serves the renderer's end of its channel to the GPU process, `end`, on
 /// `io`, its IO thread, from now on: `viz` sends by it, the browser having
 /// told the GPU process `grants` of the process's, what Viz tells the
-/// renderer's sinks goes to `to_compositor`, and what its decoders there say to
-/// `video_decoders`. The channel's number ([`VizChannel::connect`]). `None` when
+/// renderer's sinks goes to `to_compositor`, and what its decoders and its WebGL
+/// contexts there say to `video_decoders` and `webgl`. The channel's number ([`VizChannel::connect`]). `None` when
 /// `end` isn't one this process was given. On a platform of their own, a test or
 /// a fuzzer is the browser, the GPU process and the compositor thread around it.
 pub fn serve_viz_channel<P: Platform>(
@@ -204,6 +208,7 @@ pub fn serve_viz_channel<P: Platform>(
     grants: u64,
     viz: &VizChannel<P>,
     video_decoders: &GpuVideoDecoders,
+    webgl: &WebGlContexts,
     to_compositor: CompositorSender,
 ) -> Option<u64> {
     let (link, endpoint) = end.into_endpoint(frame_sink_channel::config(false))?;
@@ -213,6 +218,7 @@ pub fn serve_viz_channel<P: Platform>(
         FromGpu {
             viz: viz.clone(),
             video_decoders: video_decoders.clone(),
+            webgl: webgl.clone(),
             channel,
             to_compositor,
         },
@@ -224,11 +230,12 @@ pub fn serve_viz_channel<P: Platform>(
 /// The IO thread's side of the channel to the GPU process: what Viz tells
 /// a sink's client goes to the compositor thread, which finds the local
 /// root whose sink it is, and the GPU process saying how many of the
-/// browser's grants Viz has lets what waits for them go. What a decoder says
-/// is noted, for whoever plays its video.
+/// browser's grants Viz has lets what waits for them go. What a decoder or a
+/// WebGL context says is noted, for whoever plays its video or draws with it.
 struct FromGpu<P: Platform> {
     viz: VizChannel<P>,
     video_decoders: GpuVideoDecoders,
+    webgl: WebGlContexts,
     /// Which of the process's channels to Viz it is.
     channel: u64,
     to_compositor: CompositorSender,
@@ -256,6 +263,10 @@ impl<P: Platform> Handler<P> for FromGpu<P> {
                 self.video_decoders
                     .has_read(self.channel, message.decode::<PictureSamples>()?);
             }
+            frame_sink_channel::to_renderer::WEBGL => {
+                self.webgl
+                    .received(self.channel, message.decode::<FromWebGl>()?);
+            }
             _ => return Err(BadMessage::Rejected),
         }
         Ok(())
@@ -272,6 +283,7 @@ impl<P: Platform> Handler<P> for FromGpu<P> {
         self.viz.gone(self.channel);
         // Now that no other is made there.
         self.video_decoders.gone(self.channel);
+        self.webgl.gone(self.channel);
     }
 }
 
@@ -344,6 +356,7 @@ pub fn run_child_process(channel: Channel, script_engine: ScriptEngineFactory) -
     let viz = VizChannel::new();
     let video_decoders = GpuVideoDecoders::new(viz.clone());
     scheduler.set_video_decoders(video_decoders.clone());
+    let webgl = WebGlContexts::new(viz.clone());
     io_handle.serve(
         endpoint,
         ChildHandler {
@@ -353,6 +366,7 @@ pub fn run_child_process(channel: Channel, script_engine: ScriptEngineFactory) -
             io: io_handle.clone(),
             viz: viz.clone(),
             video_decoders,
+            webgl,
             link: link.clone(),
         },
     );

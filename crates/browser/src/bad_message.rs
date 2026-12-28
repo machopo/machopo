@@ -174,6 +174,11 @@ pub enum BadMessageReason {
     /// asked for a picture's samples before it had those of the last: the GPU
     /// process, which has them, tells.
     VideoDecoder,
+    /// It sent one of its WebGL contexts in the GPU process more than there is room
+    /// for, or what is no command, or it asked two things at once; or it made more
+    /// contexts than it may have, or two of one number, or named one that there never
+    /// was: the GPU process, which has them, tells.
+    WebGl,
     /// The channel for its sound asked for twice.
     SecondAudioChannel,
     /// What it asked of its sound makes no sense, or it sent sound that it
@@ -284,6 +289,7 @@ impl BadMessageReason {
             FrameSinkBadMessage::Channel => Self::FrameSinkChannel,
             FrameSinkBadMessage::NotReading => Self::NotReadingViz,
             FrameSinkBadMessage::VideoDecoder => Self::VideoDecoder,
+            FrameSinkBadMessage::WebGl => Self::WebGl,
         }
     }
 
@@ -469,6 +475,10 @@ impl BadMessageReason {
                 check: "renderer::video_decoder makes each decoder under a number of its own, counts the packets on their way to it, and their bytes, till it is told that they are taken, takes none from the player after the last till a reset, and reads no picture while the GPU process has yet to answer for another",
                 test: "crates/renderer/src/video_decoder/tests.rs; crates/viz/src/video_decoders/tests.rs",
             },
+            Self::WebGl => BadMessageGuard::SenderChecked {
+                check: "renderer::webgl makes each context under a number of its own, no more than MAX_CONTEXTS, and closes each once; it counts what is on the way to it till it is told that it is taken, waits for each answer, and sends only commands that protocol::webgl::push wrote",
+                test: "crates/renderer/src/webgl.rs; crates/viz/src/webgl/contexts.rs",
+            },
             Self::SecondAudioChannel => BadMessageGuard::SenderChecked {
                 check: "renderer::audio_output::AudioOutput has the way to ask by only until it asked",
                 test: "crates/renderer/src/audio_output.rs; crates/browser/tests/it/audio_output.rs",
@@ -598,6 +608,7 @@ impl BadMessageReason {
             Self::FrameSinkChannel => "FrameSinkChannel",
             Self::NotReadingViz => "NotReadingViz",
             Self::VideoDecoder => "VideoDecoder",
+            Self::WebGl => "WebGl",
             Self::SecondAudioChannel => "SecondAudioChannel",
             Self::AudioRequest(_) => "AudioRequest",
             Self::NotReadingAudio => "NotReadingAudio",
@@ -675,6 +686,7 @@ mod tests {
         BadMessageReason::FrameSinkChannel,
         BadMessageReason::NotReadingViz,
         BadMessageReason::VideoDecoder,
+        BadMessageReason::WebGl,
         BadMessageReason::SecondAudioChannel,
         BadMessageReason::AudioRequest(audio::BadAudioRequest::NoStream),
         BadMessageReason::NotReadingAudio,

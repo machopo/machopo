@@ -1,0 +1,353 @@
+//! What a WebGL context is had do, and how that is written one after another
+//! (Chromium's `gles2_cmd_format`).
+
+use std::fmt;
+use std::iter::FusedIterator;
+use std::ops::Deref;
+
+use postcard::ser_flavors::Flavor;
+use serde::de::Visitor;
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+use super::MAX_BATCH_BYTES;
+use crate::MaxWireLen;
+
+/// What a function of `WebGLRenderingContext` has done that gives nothing back: named
+/// as OpenGL ES' is, with what it takes. Its numbers are as the page gave them, but what
+/// the page has as an object is by the number that the renderer gave it.
+///
+/// A new one goes to the end of its part, and both ends have it: the renderer and the
+/// GPU process are always of one build.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub enum Command<'a> {
+    // What is drawn, and where.
+    Clear {
+        mask: u32,
+    },
+    ClearColor {
+        red: f32,
+        green: f32,
+        blue: f32,
+        alpha: f32,
+    },
+    DrawArrays {
+        mode: u32,
+        first: i32,
+        count: i32,
+    },
+    Flush,
+    Viewport {
+        x: i32,
+        y: i32,
+        width: i32,
+        height: i32,
+    },
+
+    // Buffers, and how a vertex shader reads them.
+    BindBuffer {
+        target: u32,
+        buffer: Option<BufferId>,
+    },
+    /// Of `size` bytes, which are 0.
+    BufferData {
+        target: u32,
+        size: i64,
+        usage: u32,
+    },
+    /// As long as `data`, which it holds.
+    BufferDataFrom {
+        target: u32,
+        #[serde(borrow)]
+        data: Data<'a>,
+        usage: u32,
+    },
+    BufferSubData {
+        target: u32,
+        offset: i64,
+        #[serde(borrow)]
+        data: Data<'a>,
+    },
+    CreateBuffer {
+        buffer: BufferId,
+    },
+    DeleteBuffer {
+        buffer: BufferId,
+    },
+    DisableVertexAttribArray {
+        index: u32,
+    },
+    EnableVertexAttribArray {
+        index: u32,
+    },
+    VertexAttribPointer {
+        index: u32,
+        size: i32,
+        kind: u32,
+        normalized: bool,
+        stride: i32,
+        offset: i64,
+    },
+
+    // Shaders and programs.
+    AttachShader {
+        program: ProgramId,
+        shader: ShaderId,
+    },
+    CompileShader {
+        shader: ShaderId,
+    },
+    CreateProgram {
+        program: ProgramId,
+    },
+    CreateShader {
+        shader: ShaderId,
+        kind: u32,
+    },
+    DeleteProgram {
+        program: ProgramId,
+    },
+    DeleteShader {
+        shader: ShaderId,
+    },
+    LinkProgram {
+        program: ProgramId,
+    },
+    ShaderSource {
+        shader: ShaderId,
+        source: &'a str,
+    },
+    UseProgram {
+        program: Option<ProgramId>,
+    },
+}
+
+/// The kinds of things that a context makes, each by the numbers that the renderer
+/// gives them: never the same number for two of a kind.
+macro_rules! numbers {
+    ($($(#[$doc:meta])* $name:ident;)*) => {$(
+        $(#[$doc])*
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, MaxWireLen)]
+        pub struct $name(pub u32);
+    )*};
+}
+
+numbers! {
+    /// A `WebGLBuffer`.
+    BufferId;
+    /// A `WebGLProgram`.
+    ProgramId;
+    /// A `WebGLShader`.
+    ShaderId;
+}
+
+/// What a page has in an array, which a command brings along.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Data<'a>(pub &'a [u8]);
+
+impl Deref for Data<'_> {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        self.0
+    }
+}
+
+/// How many there are, and no more.
+impl fmt::Debug for Data<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Data({} bytes)", self.0.len())
+    }
+}
+
+/// As one run, not one by one as a slice is.
+impl Serialize for Data<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_bytes(self.0)
+    }
+}
+
+impl<'de: 'a, 'a> Deserialize<'de> for Data<'a> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Borrowed;
+
+        impl<'de> Visitor<'de> for Borrowed {
+            type Value = Data<'de>;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("bytes")
+            }
+
+            fn visit_borrowed_bytes<E>(self, bytes: &'de [u8]) -> Result<Self::Value, E> {
+                Ok(Data(bytes))
+            }
+        }
+
+        deserializer.deserialize_bytes(Borrowed)
+    }
+}
+
+/// The command isn't written: with it there would be more than one message holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NoRoom;
+
+/// Writes `command` after the ones that `batch` has, if there is room in a message
+/// for it too: `batch` is as it was if there isn't. There is in an empty one, if the
+/// command brings along no more than [`MAX_DATA_BYTES`](super::MAX_DATA_BYTES).
+pub fn push(batch: &mut Vec<u8>, command: &Command<'_>) -> Result<(), NoRoom> {
+    let before = batch.len();
+    let written = postcard::serialize_with_flavor(command, Tail(batch));
+    if written.is_err() || batch.len() > MAX_BATCH_BYTES {
+        batch.truncate(before);
+        return Err(NoRoom);
+    }
+    Ok(())
+}
+
+/// The end of a vector, as what postcard writes to.
+struct Tail<'a>(&'a mut Vec<u8>);
+
+impl Flavor for Tail<'_> {
+    type Output = ();
+
+    fn try_push(&mut self, byte: u8) -> postcard::Result<()> {
+        self.0.push(byte);
+        Ok(())
+    }
+
+    fn try_extend(&mut self, bytes: &[u8]) -> postcard::Result<()> {
+        self.0.extend_from_slice(bytes);
+        Ok(())
+    }
+
+    fn finalize(self) -> postcard::Result<()> {
+        Ok(())
+    }
+}
+
+/// What isn't a command stands where one is to be.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BadCommand;
+
+/// The commands that `batch` holds, in order. After the first bad one there are none.
+pub fn commands(batch: &[u8]) -> Commands<'_> {
+    Commands(batch)
+}
+
+/// See [`commands`].
+#[derive(Debug, Clone)]
+pub struct Commands<'a>(&'a [u8]);
+
+impl<'a> Iterator for Commands<'a> {
+    type Item = Result<Command<'a>, BadCommand>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let rest = std::mem::take(&mut self.0);
+        if rest.is_empty() {
+            return None;
+        }
+        let read = postcard::take_from_bytes(rest).map(|(command, rest)| {
+            self.0 = rest;
+            command
+        });
+        Some(read.map_err(|_| BadCommand))
+    }
+}
+
+impl FusedIterator for Commands<'_> {}
+
+#[cfg(test)]
+mod tests {
+    use super::super::MAX_DATA_BYTES;
+    use super::*;
+
+    #[test]
+    fn commands_come_as_they_were_written() {
+        let (buffer, program, shader) = (BufferId(1), ProgramId(u32::MAX), ShaderId(300));
+        let all = [
+            Command::ClearColor {
+                red: 0.5,
+                green: f32::MAX,
+                blue: -0.0,
+                alpha: f32::INFINITY,
+            },
+            Command::Viewport {
+                x: i32::MIN,
+                y: -1,
+                width: 640,
+                height: i32::MAX,
+            },
+            Command::Flush,
+            Command::BindBuffer {
+                target: 0x8892,
+                buffer: Some(buffer),
+            },
+            Command::BindBuffer {
+                target: 0x8892,
+                buffer: None,
+            },
+            Command::BufferDataFrom {
+                target: 0x8892,
+                data: Data(&[1, 2, 3]),
+                usage: 0x88E4,
+            },
+            Command::BufferSubData {
+                target: 0x8892,
+                offset: i64::MIN,
+                data: Data(&[]),
+            },
+            Command::ShaderSource {
+                shader,
+                source: "// é",
+            },
+            Command::AttachShader { program, shader },
+        ];
+        let mut batch = Vec::new();
+        for command in &all {
+            push(&mut batch, command).unwrap();
+        }
+        let read: Result<Vec<_>, _> = commands(&batch).collect();
+        assert_eq!(read.unwrap(), all);
+        assert_eq!(commands(&[]).next(), None);
+    }
+
+    #[test]
+    fn nothing_is_read_after_what_is_no_command() {
+        let mut batch = Vec::new();
+        push(&mut batch, &Command::Flush).unwrap();
+        push(&mut batch, &Command::Clear { mask: 1 << 14 }).unwrap();
+        let flushed = Some(Ok(Command::Flush));
+        // One that ends too early, and a number that no command has.
+        let cut = &batch[..batch.len() - 1];
+        let unknown = [&batch[..1], &[0x7F], &batch[..1]].concat();
+        for bad in [cut, &unknown] {
+            let mut read = commands(bad);
+            assert_eq!(read.next(), flushed);
+            assert_eq!(read.next(), Some(Err(BadCommand)));
+            assert_eq!(read.next(), None);
+        }
+    }
+
+    #[test]
+    fn a_message_holds_so_much_and_no_more() {
+        let data = vec![7; MAX_BATCH_BYTES];
+        let with = |len| Command::BufferSubData {
+            target: u32::MAX,
+            offset: i64::MAX,
+            data: Data(&data[..len]),
+        };
+        let mut batch = Vec::new();
+        assert_eq!(push(&mut batch, &with(MAX_BATCH_BYTES)), Err(NoRoom));
+        assert!(batch.is_empty());
+        push(&mut batch, &with(MAX_DATA_BYTES)).unwrap();
+        let first = batch.clone();
+        let mut flushes = 0;
+        while push(&mut batch, &Command::Flush).is_ok() {
+            flushes += 1;
+        }
+        assert_eq!(batch.len(), MAX_BATCH_BYTES);
+        assert_eq!(first.len() + flushes, MAX_BATCH_BYTES);
+        assert_eq!(push(&mut batch, &with(1)), Err(NoRoom));
+        assert_eq!(batch.len(), MAX_BATCH_BYTES, "it is as it was");
+        assert_eq!(commands(&batch).filter(Result::is_ok).count(), 1 + flushes);
+    }
+}

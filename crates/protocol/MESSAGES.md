@@ -17,6 +17,8 @@
 | `FromBrowser` | Browser -> Renderer (Viz's way) | 3 | 1 | 0 |
 | `VideoDecoderMsg` | Renderer -> GPU process (video) | 7 | 3 | 0 |
 | `VideoDecoderClientMsg` | GPU process -> Renderer (video) | 4 | 0 | 0 |
+| `WebGlMsg` | Renderer -> GPU process (WebGL) | 4 | 3 | 0 |
+| `WebGlClientMsg` | GPU process -> Renderer (WebGL) | 3 | 1 | 0 |
 | `IdbHostRequest` | Renderer -> Browser (IndexedDB) | 11 | 8 | 0 |
 | `IdbClientEvent` | Browser -> Renderer (IndexedDB) | 12 | 11 | 0 |
 | `AudioHostRequest` | Renderer -> Browser (audio) | 7 | 3 | 0 |
@@ -333,6 +335,27 @@
 | `Taken` | `fixed` | — | — | — |
 | `Picture` | `fixed` | — | — | — |
 | `Finished` | `fixed` | — | — | — |
+| `Lost` | `fixed` | — | — | — |
+
+## `WebGlMsg`（Renderer -> GPU process (WebGL)）
+
+定義於 `crates/protocol/src/webgl.rs`。
+
+| 訊息 | 大小 | 回答配對 | 留存狀態 | 授權來源 |
+| --- | --- | --- | --- | --- |
+| `Create` | `fixed` | WebGlClientMsg::Answer | webgl-context | none |
+| `Commands` | `bounded(8MiB)` | WebGlClientMsg::Taken | webgl-context | none |
+| `Ask` | `fixed` | WebGlClientMsg::Answer | none | none |
+| `Close` | `fixed` | — | — | — |
+
+## `WebGlClientMsg`（GPU process -> Renderer (WebGL)）
+
+定義於 `crates/protocol/src/webgl.rs`。
+
+| 訊息 | 大小 | 回答配對 | 留存狀態 | 授權來源 |
+| --- | --- | --- | --- | --- |
+| `Taken` | `fixed` | — | — | — |
+| `Answer` | `bounded(512KiB)` | none | none | none |
 | `Lost` | `fixed` | — | — | — |
 
 ## `IdbHostRequest`（Renderer -> Browser (IndexedDB)）

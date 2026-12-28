@@ -4,11 +4,15 @@
 //! page's shaders in the call that first draws by them, which may take it seconds: the
 //! window goes on meanwhile.
 
+mod context;
+mod contexts;
 mod pictures;
 
+use std::collections::{HashMap, VecDeque};
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
+use base::SequenceNumber;
 use gl_angle::{Display, Gpu};
 use protocol::gpu_channel::WebGlDrivers;
 #[cfg(target_os = "linux")]
@@ -24,6 +28,8 @@ use crate::gpu_driver_bug_list::draws_webgl;
 use crate::gpu_watchdog::WatchedThread;
 use crate::wgpu_renderer::GpuSharedImages;
 
+use context::Context;
+pub use contexts::ClientWebGl;
 pub use pictures::{Picture, Pictures};
 
 /// The thread's name.
@@ -33,11 +39,85 @@ pub(crate) const THREAD: &str = "WebGL";
 /// as a page may nest one, and Firefox found a thread's usual 2 MiB too little for it.
 const STACK_SIZE: usize = 4 * 1024 * 1024;
 
-/// How many tasks may wait for the thread before who has another waits, too.
-const TASKS: usize = 64;
+/// How many contexts there may be in the process, and tasks that wait: Firefox has 1,000 in
+/// all. There is room in line for each, so that whoever lines up never waits.
+const PLACES: usize = 1024;
 
 /// Something to be done with ANGLE, on its thread.
 type Task = Box<dyn FnOnce(&mut Display) + Send>;
+
+/// Who is in line for the thread.
+enum Turn {
+    Context(contexts::Turn),
+    Task(Task, Place),
+}
+
+/// The way to the thread.
+#[derive(Clone)]
+struct Line {
+    turns: SyncSender<Turn>,
+    places: Arc<Mutex<Places>>,
+}
+
+#[derive(Default)]
+struct Places {
+    numbers: SequenceNumber<u64>,
+    taken: usize,
+}
+
+/// One that is taken till this is dropped: whoever lines up has one.
+struct Place {
+    /// No other's in the process, ever.
+    number: u64,
+    places: Arc<Mutex<Places>>,
+}
+
+impl Line {
+    /// To the thread that takes the turns in what is returned.
+    fn new() -> (Self, Receiver<Turn>) {
+        // The standard library's drops what is in it when nobody is left to do it.
+        let (turns, to_do) = sync_channel(PLACES);
+        let places = Arc::default();
+        (Self { turns, places }, to_do)
+    }
+
+    /// None if all are taken.
+    fn place(&self) -> Option<Place> {
+        let mut places = lock(&self.places);
+        if places.taken >= PLACES {
+            return None;
+        }
+        places.taken = places.taken.saturating_add(1);
+        Some(Place {
+            number: places.numbers.get_next(),
+            places: Arc::clone(&self.places),
+        })
+    }
+
+    /// Whoever's `turn` it is has a place, and is in line only once. The turn is dropped
+    /// if the thread is gone.
+    fn send(&self, turn: Turn) -> bool {
+        self.turns.try_send(turn).is_ok()
+    }
+}
+
+impl Drop for Place {
+    fn drop(&mut self) {
+        let mut places = lock(&self.places);
+        places.taken = places.taken.saturating_sub(1);
+    }
+}
+
+fn lock(places: &Mutex<Places>) -> MutexGuard<'_, Places> {
+    places.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// What only the thread touches.
+struct Angle {
+    display: Display,
+    /// By the numbers of their places.
+    contexts: HashMap<u64, Context>,
+}
 
 /// WebGL in this process: nothing till it is [opened](Self::open), and only the thread
 /// touches ANGLE.
@@ -49,7 +129,7 @@ pub struct WebGl {
     #[cfg(target_os = "macos")]
     drivers: OnceLock<WebGlDrivers>,
     /// Once it is open, or being opened; none if it can't be.
-    tasks: OnceLock<Option<SyncSender<Task>>>,
+    line: OnceLock<Option<Line>>,
 }
 
 impl WebGl {
@@ -68,7 +148,7 @@ impl WebGl {
             watched,
             #[cfg(target_os = "macos")]
             drivers: OnceLock::new(),
-            tasks: OnceLock::new(),
+            line: OnceLock::new(),
         })
     }
 
@@ -80,8 +160,8 @@ impl WebGl {
     pub fn open(&self, drivers: WebGlDrivers) {
         let opening = self.start(drivers);
         let opened = opening.filter(|(_, is_open)| is_open.recv() == Ok(true));
-        if let Some((tasks, _)) = opened
-            && self.tasks.set(Some(tasks)).is_err()
+        if let Some((line, _)) = opened
+            && self.line.set(Some(line)).is_err()
         {
             tracing::error!("viz: WebGL was open already");
         }
@@ -99,30 +179,32 @@ impl WebGl {
         }
     }
 
-    /// Has `task` done with ANGLE after those before it, and doesn't wait for it, but for
-    /// room if there are many. Whether it will be, as far as is known by now: not where
-    /// there is no WebGL. If that turns out only as ANGLE is opened for it, it is dropped.
+    /// Has `task` done with ANGLE after those before it, and doesn't wait for it. Whether
+    /// it will be, as far as is known by now: not where there is no WebGL, or if too many
+    /// wait. If there turns out to be none only as ANGLE is opened for it, it is dropped.
     pub fn post(&self, task: impl FnOnce(&mut Display) + Send + 'static) -> bool {
-        self.tasks()
-            .is_some_and(|tasks| tasks.send(Box::new(task)).is_ok())
+        self.line().is_some_and(|line| {
+            let place = line.place();
+            place.is_some_and(|place| line.send(Turn::Task(Box::new(task), place)))
+        })
     }
 
     #[cfg(any(target_os = "linux", windows))]
-    fn tasks(&self) -> Option<&SyncSender<Task>> {
-        self.tasks.get()?.as_ref()
+    fn line(&self) -> Option<&Line> {
+        self.line.get()?.as_ref()
     }
 
     #[cfg(target_os = "macos")]
-    fn tasks(&self) -> Option<&SyncSender<Task>> {
+    fn line(&self) -> Option<&Line> {
         let drivers = *self.drivers.get()?;
         let start = || Some(self.start(drivers)?.0);
-        self.tasks.get_or_init(start).as_ref()
+        self.line.get_or_init(start).as_ref()
     }
 
     /// Starts the thread, which opens ANGLE if one of `drivers` can draw WebGL for Viz to
-    /// show, and then does its tasks. It tells once whether it is open. None if it isn't
-    /// even tried.
-    fn start(&self, drivers: WebGlDrivers) -> Option<(SyncSender<Task>, Receiver<bool>)> {
+    /// show, and then does what there is to do. It tells once whether it is open. None if
+    /// it isn't even tried.
+    fn start(&self, drivers: WebGlDrivers) -> Option<(Line, Receiver<bool>)> {
         if drivers == WebGlDrivers::Off {
             return None;
         }
@@ -209,9 +291,8 @@ fn start(
     gpu: Gpu,
     watched: WatchedThread,
     opening: Opening,
-) -> Result<(SyncSender<Task>, Receiver<bool>), String> {
-    // The standard library's drops what is in it when nobody is left to do it.
-    let (tasks, to_do) = sync_channel::<Task>(TASKS);
+) -> Result<(Line, Receiver<bool>), String> {
+    let (line, to_do) = Line::new();
     let (tell, is_open) = sync_channel(1);
     std::thread::Builder::new()
         .name(THREAD.into())
@@ -231,18 +312,31 @@ fn start(
             }
         })
         .map_err(|err| format!("its thread didn't start: {err}"))?;
-    Ok((tasks, is_open))
+    Ok((line, is_open))
 }
 
 /// Does what there is to do, till whoever has it done is gone.
-fn run(mut display: Display, to_do: &Receiver<Task>, task: &crate::gpu_watchdog::Task<'_>) {
-    while let Ok(next) = task.idle(|| to_do.recv()) {
-        next(&mut display);
+fn run(display: Display, to_do: &Receiver<Turn>, task: &crate::gpu_watchdog::Task<'_>) {
+    let mut angle = Angle {
+        display,
+        contexts: HashMap::new(),
+    };
+    let mut in_line = VecDeque::new();
+    while let Some(next) = task.idle(|| in_line.pop_front().or_else(|| to_do.recv().ok())) {
+        let again = match next {
+            Turn::Context(turn) => turn.take(&mut angle).map(Turn::Context),
+            Turn::Task(task, _place) => {
+                task(&mut angle.display);
+                None
+            }
+        };
+        // Who has more to do goes behind those that came meanwhile.
+        in_line.extend(to_do.try_iter().chain(again));
     }
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
     use std::process::Command;
     use std::time::{Duration, Instant};
@@ -256,28 +350,37 @@ mod tests {
     /// Longer than anything here takes on a machine as busy as it gets.
     pub(super) const TIMEOUT: Duration = Duration::from_secs(30);
 
-    /// What `task` gives, done on the thread that has ANGLE: these tests' one, as a
-    /// process has one. For who holds `drawing_tests::gpu`.
-    pub(super) fn with_angle<R: Send + 'static>(
-        task: impl FnOnce(&mut Display) -> R + Send + 'static,
-    ) -> R {
+    /// WebGL for the Viz that `images` are of, by the thread that has ANGLE: these tests'
+    /// one, as a process has one. For who holds `drawing_tests::gpu`.
+    pub(crate) fn webgl_for(images: Arc<GpuSharedImages>) -> Arc<WebGl> {
         // Not all of `WebGl`, which would hold on to Viz's device.
-        static ANGLE: OnceLock<SyncSender<Task>> = OnceLock::new();
-        let angle = ANGLE.get_or_init(|| {
+        static ANGLE: OnceLock<Line> = OnceLock::new();
+        let line = ANGLE.get_or_init(|| {
             let images = GpuSharedImages::new();
             let size = gfx::Size::new(1, 1);
             let _renderer = WgpuRenderer::offscreen(size, Arc::clone(&images)).unwrap();
             let webgl = WebGl::new(images, WatchedThread::default(), |_| {});
             webgl.open(WebGlDrivers::Any);
-            webgl.tasks().unwrap().clone()
+            webgl.line().unwrap().clone()
         });
+        let webgl = WebGl::new(images, WatchedThread::default(), |_| {});
+        #[cfg(target_os = "macos")]
+        webgl.drivers.set(WebGlDrivers::Any).unwrap();
+        assert!(webgl.line.set(Some(line.clone())).is_ok());
+        webgl
+    }
+
+    /// What `task` gives, done on the thread that has ANGLE, as [`webgl_for`] says.
+    pub(super) fn with_angle<R: Send + 'static>(
+        task: impl FnOnce(&mut Display) -> R + Send + 'static,
+    ) -> R {
+        let webgl = webgl_for(GpuSharedImages::new());
         let (done, was_done) = bounded(1);
         // The thread goes on for the other tests, whatever this one finds.
-        let task: Task = Box::new(move |display| {
+        assert!(webgl.post(move |display| {
             let given = catch_unwind(AssertUnwindSafe(|| task(display)));
             done.send(given).unwrap();
-        });
-        assert!(angle.send(task).is_ok());
+        }));
         let given = was_done.recv().unwrap();
         given.unwrap_or_else(|panic| resume_unwind(panic))
     }
@@ -324,7 +427,7 @@ mod tests {
         let webgl = new();
         webgl.open(WebGlDrivers::Any);
         if cfg!(target_os = "macos") {
-            assert!(webgl.tasks.get().is_none(), "there is nothing to draw yet");
+            assert!(webgl.line.get().is_none(), "there is nothing to draw yet");
             assert!(webgl.post(|_| {}));
             let wait = || said.recv_timeout(TIMEOUT).unwrap();
             assert_eq!([wait(), wait()], opened);
@@ -332,7 +435,7 @@ mod tests {
             assert_eq!(said.try_iter().collect::<Vec<_>>(), opened);
         }
         let (done, was_done) = crossbeam_channel::unbounded();
-        for n in 0..2 * TASKS {
+        for n in 0..100 {
             let done = done.clone();
             assert!(webgl.post(move |display| {
                 let mut context = display.create_context(gl_angle::WebGl::One).unwrap();
@@ -341,7 +444,7 @@ mod tests {
                 done.send((n, thread)).unwrap();
             }));
         }
-        for n in 0..2 * TASKS {
+        for n in 0..100 {
             let next = was_done.recv_timeout(TIMEOUT).unwrap();
             assert_eq!(next, (n, Some(THREAD.to_owned())));
         }

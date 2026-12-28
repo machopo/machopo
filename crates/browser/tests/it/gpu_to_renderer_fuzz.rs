@@ -52,9 +52,11 @@ use protocol::viz::{
     CompositorFrameSinkMsg, DecodedPictureId, FrameSinkId, Mailbox, SharedImageFormat, ToSink,
     VideoDecoderId,
 };
+use protocol::webgl::FromWebGl;
 use renderer::video_decoder::{
     GpuVideoDecoder, GpuVideoDecoders, HeldPicture, Received as Answer, Sent,
 };
+use renderer::webgl::WebGlContexts;
 use serde::Serialize;
 use serde::ser::SerializeTuple;
 
@@ -337,6 +339,7 @@ struct Renderer {
     to_compositor: CompositorSender,
     compositor: CompositorHandle,
     video_decoders: GpuVideoDecoders,
+    webgl: WebGlContexts,
     videos: Vec<Video>,
     /// Pictures that its videos show.
     shown: Vec<HeldPicture>,
@@ -385,6 +388,7 @@ impl Renderer {
             io,
             others,
             video_decoders: GpuVideoDecoders::new(viz.clone()),
+            webgl: WebGlContexts::new(viz.clone()),
             viz,
             to_compositor,
             compositor,
@@ -443,6 +447,7 @@ impl Renderer {
             grants,
             &self.viz,
             &self.video_decoders,
+            &self.webgl,
             self.to_compositor.clone(),
         )
         .expect("an end it was given");
@@ -501,6 +506,7 @@ impl Renderer {
             to_renderer::PICTURE_SAMPLES => {
                 codec::decode::<PictureSamples>(&payload, &mut NoRegions).is_ok()
             }
+            to_renderer::WEBGL => codec::decode::<FromWebGl>(&payload, &mut NoRegions).is_ok(),
             _ => false,
         };
         // Its own end refuses one too long.

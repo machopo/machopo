@@ -8,7 +8,7 @@
 
 | 步驟 | 狀態 | 完成日期 |
 | --- | --- | --- |
-| 1a 指令的表和格式，過直接通道到 WebGL 的 thread，問問題和回答 | | |
+| 1a 指令的表和格式，過直接通道到 WebGL 的 thread，問問題和回答 | 完成 | 2026-12-28 |
 | 1b `webgl` 這個 crate 和 JS 的介面：`getContext`、`clear`、shader、緩衝區、一個三角形、`getError` | | |
 | 1c canvas 自己一層，圖在 Viz 裡上下翻過來，頁面的 frame 等它 | | |
 | 1d 量：一批多大、在路上的上限、問一次要多久；照數字決定 | | |
@@ -22,5 +22,27 @@
 
 | 項目 | 怎麼驗證 |
 | --- | --- |
+| renderer 送的指令在 GPU process 由 ANGLE 照順序做：編 shader、連結、出錯，問了有回答 | `cargo test -p browser --test it webgl::`：兩側都是真的程式，中間是真的通道 |
+| 一個 context 的錯只有它聽得到；送來不是指令的東西，那個 context 沒了，Browser 聽到壞訊息，別的 context 照樣畫 | 同上；`cargo test -p viz --lib webgl` |
+| 輪流：一個 context 送很多時，別的不用等它全部做完 | `cargo test -p viz --lib webgl` |
+| 在路上的有上限，renderer 滿了就等，GPU process 收到超過的是壞訊息 | 同上；`cargo test -p renderer --lib webgl::` |
+| 指令寫成位元組再讀回來一樣；不是指令的位元組之後都不讀 | `cargo test -p protocol webgl` |
 
 ## 做過的檢查
+
+### 1a（2026-12-28，Linux 這台筆電：Radeon 890M）
+
+`protocol`、`gl_angle`、`viz`、`renderer`、`browser` 的測試全部通過；`viz` 的 WebGL 和兩側連起來的那個也用 lavapipe（`MACHOPO_GPU_ADAPTER=cpu`）跑過。clippy、`cargo fmt --check`、八個 `sanity.py`、`protocol_overview.py --check` 通過。
+
+**找到的問題**：WebGL 1 的 context 一建好就帶著一個錯誤，新的圖也沒有清成透明（Linux）。WebGL 1 時 ANGLE 要打開 `GL_EXT_texture_storage` 才肯清 `RGBA8` 的共用圖。改成建圖時一起打開；Chromium 對每個 WebGL context 都開。之前的測試只用 WebGL 2 建圖，現在兩種都試。
+
+**mutation test**：93 條。第一輪 83 條抓到 73 條，沒抓到的 10 條：
+
+| 沒抓到的 | 怎麼處理 |
+| --- | --- |
+| 同一件事擋了兩、三次：關掉或不見了的 context 不再做事、不再說話；沒有人問時來的回答；大小是 0 的 canvas（配圖那一層本來就不收） | 多的檢查拿掉，只留一個；留下的這次都抓到了 |
+| 還有事要做的 context 排在新來的前面還是後面 | 兩種都公平，差一則訊息；合成一行 |
+| 沒有指令的一批不算大小 | 補了測試 |
+| 建 context 時 ANGLE 已經有錯，照樣給網頁用 | 只有 ANGLE 或驅動出錯時才會發生，故意造成不了；上面的問題就是它抓到的。記在 `docs/test-gaps.md` |
+
+改完之後對改過的地方再跑 10 條，全部抓到。

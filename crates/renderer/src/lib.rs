@@ -72,6 +72,7 @@ mod testing;
 pub mod video_decoder;
 mod video_output;
 mod web_fonts;
+pub mod webgl;
 mod websocket;
 mod worker_thread;
 

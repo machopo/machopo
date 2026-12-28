@@ -27,6 +27,7 @@ use protocol::viz::{
 use renderer::video_decoder::{
     GpuPicture, GpuVideoDecoder, GpuVideoDecoders, HeldPicture, Over, Received as Answer, Sent,
 };
+use renderer::webgl::WebGlContexts;
 use viz::test_decoder::{Track, grays, nth_gray};
 
 use crate::gpu_process::{ROOT, copy_hearing, frame, launched, next};
@@ -60,8 +61,17 @@ impl Handler<Channel> for FromTest {
             FromBrowser::Channel { end, grants } => {
                 let to_compositor = self.to_compositor.clone();
                 let (viz, decoders) = (&self.viz, &self.video_decoders);
-                renderer::serve_viz_channel(&self.io, end, grants, viz, decoders, to_compositor)
-                    .ok_or(BadMessage::Rejected)?;
+                let webgl = WebGlContexts::new(viz.clone());
+                renderer::serve_viz_channel(
+                    &self.io,
+                    end,
+                    grants,
+                    viz,
+                    decoders,
+                    &webgl,
+                    to_compositor,
+                )
+                .ok_or(BadMessage::Rejected)?;
             }
             FromBrowser::GrantsUpTo(grants) => self.viz.grants_up_to(grants),
             FromBrowser::ViaBrowser => panic!("there is no Viz in the test"),

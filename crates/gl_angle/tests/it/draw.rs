@@ -1,8 +1,8 @@
 //! What is drawn is what was asked for.
 
-use gl_angle::{WebGl, gl};
+use gl_angle::{ActiveInfo, Current, WebGl, gl};
 
-use crate::angle::{BYTES, SIDE, picture, program, read, triangle, with_angle};
+use crate::angle::{BYTES, SIDE, picture, program, program_of, read, triangle, with_angle};
 
 const RED: [u8; 4] = [255, 0, 0, 255];
 const BLUE: [u8; 4] = [0, 0, 255, 255];
@@ -30,6 +30,88 @@ fn a_triangle() {
                 }
             }
         }
+    });
+}
+
+/// The corners of `triangle`, written in parts to a buffer that was only made as long.
+#[test]
+fn a_buffer_that_is_filled_later() {
+    with_angle(|display| {
+        let mut context = display.create_context(WebGl::Two).unwrap();
+        let mut gl = display.make_current(&mut context).unwrap();
+        picture(&mut gl, None);
+        let blue = program(&mut gl, "vec4(0.0, 0.0, 1.0, 1.0)");
+        gl.use_program(blue);
+        triangle(&mut gl);
+        let mut is_blue = |change: &mut dyn FnMut(&mut Current<'_>)| {
+            change(&mut gl);
+            gl.clear(gl::GL_COLOR_BUFFER_BIT);
+            gl.draw_arrays(gl::GL_TRIANGLES, 0, 3);
+            let pixels = read(&mut gl);
+            [pixels[0], pixels[pixels.len() - 1]].map(|pixel| pixel == BLUE)
+        };
+        assert_eq!(is_blue(&mut |_| {}), [true, false]);
+        // All three in the middle: there is nothing in between.
+        let zeros = &mut |gl: &mut Current<'_>| {
+            gl.buffer_data_of_zeros(gl::GL_ARRAY_BUFFER, 24, gl::GL_STATIC_DRAW);
+        };
+        assert_eq!(is_blue(zeros), [false, false]);
+        // The upper right half this time.
+        let corners = [1f32, 1., -1., 1., 1., -1.].map(f32::to_ne_bytes);
+        let (first, rest) = corners.as_flattened().split_at(8);
+        let filled = &mut |gl: &mut Current<'_>| {
+            gl.buffer_sub_data(gl::GL_ARRAY_BUFFER, 8, rest);
+            gl.buffer_sub_data(gl::GL_ARRAY_BUFFER, 0, first);
+        };
+        assert_eq!(is_blue(filled), [false, true]);
+        // And not if it isn't read.
+        let off = &mut |gl: &mut Current<'_>| gl.disable_vertex_attrib_array(0);
+        assert_eq!(is_blue(off), [false, false]);
+        assert_eq!(gl.get_error(), gl::GL_NO_ERROR);
+    });
+}
+
+#[test]
+fn a_programs_attributes_and_the_contexts_limits() {
+    with_angle(|display| {
+        let mut context = display.create_context(WebGl::Two).unwrap();
+        let mut gl = display.make_current(&mut context).unwrap();
+        let program = program_of(
+            &mut gl,
+            "attribute vec2 at; attribute mat3 turned; attribute float unused;
+            void main() { gl_Position = vec4(turned * vec3(at, 1.0), 1.0); }",
+            "void main() {}",
+        );
+        let count = gl.get_program_parameter(program, gl::GL_ACTIVE_ATTRIBUTES);
+        let mut found: Vec<_> = (0..count as u32)
+            .map(|index| gl.get_active_attrib(program, index).unwrap())
+            .collect();
+        found.sort_by(|one, other| one.name.cmp(&other.name));
+        let [at, turned] = &found[..] else {
+            panic!("{found:?}")
+        };
+        // By OpenGL's numbers: `GL_FLOAT_VEC2`, `GL_FLOAT_MAT3`.
+        let known = |info: &ActiveInfo| (info.name.clone(), info.kind, info.size);
+        assert_eq!(known(at), ("at".into(), 0x8B50, 1));
+        assert_eq!(known(turned), ("turned".into(), 0x8B5B, 1));
+        assert!(at.location >= 0 && turned.location >= 0);
+        assert_ne!(at.location, turned.location);
+        assert_eq!(gl.get_error(), gl::GL_NO_ERROR);
+        assert_eq!(gl.get_active_attrib(program, 2), None);
+        assert_eq!(gl.get_error(), gl::GL_INVALID_VALUE);
+        assert_eq!(gl.get_active_attrib(77, 0), None);
+        while gl.get_error() != gl::GL_NO_ERROR {}
+
+        let (mut side, mut dims) = ([0], [0; 2]);
+        gl.get_integers(gl::GL_MAX_TEXTURE_SIZE, &mut side);
+        gl.get_integers(gl::GL_MAX_VIEWPORT_DIMS, &mut dims);
+        assert!(side[0] >= 2048 && dims.iter().all(|dim| *dim >= 2048));
+        assert_eq!(gl.get_error(), gl::GL_NO_ERROR);
+        // Two numbers, where there is room for one.
+        let mut one = [77; 2];
+        gl.get_integers(gl::GL_MAX_VIEWPORT_DIMS, &mut one[..1]);
+        assert_eq!(gl.get_error(), gl::GL_INVALID_OPERATION);
+        assert_eq!(one, [77; 2]);
     });
 }
 

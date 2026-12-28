@@ -120,7 +120,7 @@ pub use viz_main::{
     run_gpu_process, serve_gpu_channel,
 };
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-pub use webgl::{Picture as WebGlPicture, Pictures as WebGlPictures, WebGl};
+pub use webgl::{ClientWebGl, Picture as WebGlPicture, Pictures as WebGlPictures, WebGl};
 pub use wgpu_renderer::{GpuSharedImages, MakeSurface, WgpuRenderer};
 // What drives `VizCompositorThread`'s `BeginFrame`s, for whoever starts it.
 pub use viz_platform::{ForwardTicks, SoftwareVSyncSource, VSyncSource, VSyncTick};

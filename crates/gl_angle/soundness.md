@@ -62,7 +62,7 @@ ANGLE 和驅動自己的記憶體錯誤（編譯惡意的 shader 時越界）不
 | `dmabuf.rs` | `query_modifiers` | I3；陣列有 `room` 個的空間，ANGLE 最多寫那麼多 |
 | `image.rs` | `create_texture_of_image` | 自己是 `unsafe fn`：清單以 `EGL_NONE` 結尾、裡面的和 buffer 是那個 target 收的、都活到呼叫完，由叫它的兩個地方說。其餘是 I2、I3；image 是剛建的，用完就毀掉（A11、A14） |
 | `image.rs` | `bound_texture` | I2，A2：說只放得下一個 |
-| `dmabuf.rs` | `create_texture_in` | I2、I7，A13；file descriptor 被 `Dmabuf` 借著；清的時候給的位址是 null，沒有東西要讀 |
+| `dmabuf.rs` | `create_texture_in` | I2、I7，A13；WebGL 1 的 context 沒有 `GL_EXT_texture_storage` 時清不了，所以先打開；file descriptor 被 `Dmabuf` 借著；清的時候給的位址是 null，沒有東西要讀 |
 | `metal.rs` | `create_texture_in` | I8，A14；texture 借到呼叫完，型別保證它是 `MTLTexture`；清單只有 `EGL_NONE` |
 | `metal.rs` | `flush_and_signal` | I2、I3，A15；event 借到呼叫完，型別保證它是 `MTLSharedEvent`；清單以 `EGL_NONE` 結尾，活到呼叫完；sync 是剛建的，送出之後才毀掉，之後不再用 |
 | `dmabuf.rs` | `flush_with_fence` | I2、I3；sync 是剛建的，用完就毀掉；給的 file descriptor 是新的，歸呼叫者 |
@@ -77,7 +77,10 @@ ANGLE 和驅動自己的記憶體錯誤（編譯惡意的 shader 時越界）不
 | `context.rs` | `drop` | I2：沒有 `Current` 借著它；放開之後才毀掉，之後不再用（A7） |
 | `current.rs` | `of_numbers!` | I2、I4，A1 |
 | `current.rs` | `one_at_a_time!` | I2；數目是 1，讀寫的是自己的一個 `u32` |
-| `current.rs` | `buffer_data`、`shader_source`、`tex_image_2d` | I2、I5，A2、A3；綁了緩衝區時照 A5，slice 的位址是距離，最多讀到緩衝區自己的內容 |
+| `current.rs` | `buffer_data`、`buffer_sub_data`、`shader_source`、`tex_image_2d` | I2、I5，A2、A3；綁了緩衝區時照 A5，slice 的位址是距離，最多讀到緩衝區自己的內容 |
+| `current.rs` | `buffer_data_of_zeros` | I2，A1；位址是 null，沒有東西要讀，緩衝區由 ANGLE 清成 0（I6） |
+| `current.rs` | `get_active_attrib` | I2；名字最多寫 `longest` 個位元組，連同 NUL（`libANGLE/ProgramExecutable.cpp` 的 `CopyStringToBuffer`），緩衝區剛好那麼長，負的當成 0；另外兩個各寫一個數字。之後自己找 NUL，拿來問位置的就是那一段 |
+| `current.rs` | `get_integers` | I2、I5，A2：放不下是錯誤 |
 | `current.rs` | `read_pixels` | I2、I5，A2；綁了緩衝區時照 A5，不寫到 slice |
 | `current.rs` | `get_program_parameter`、`get_shader_parameter` | I2，A2：說只放得下一個 |
 | `current.rs` | `get_program_info_log`、`get_shader_info_log` | I2；ANGLE 最多寫 `size` 個位元組，連同 NUL（`libANGLE/Program.cpp` 的 `InfoLog::getLog`），緩衝區剛好那麼長；之後自己找 NUL，不看它說寫了多少 |

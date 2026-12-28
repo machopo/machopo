@@ -41,10 +41,15 @@ use protocol::viz::{
     VizMsg, YuvColorSpace, YuvMatrix, YuvRange, gpu_text,
 };
 use protocol::webdriver::WebDriverCommand;
+use protocol::webgl::{
+    Answer, Attribute, Command, Compiled, FromWebGl, Limits, Linked, Log, MAX_BATCH_BYTES,
+    ProgramId, Question, ShaderId, ToWebGl, WebGlClientMsg, WebGlContextId, WebGlMsg, WebGlVersion,
+    commands, push,
+};
 use protocol::websocket::{WebSocketClientEvent, WebSocketHostRequest};
 use protocol::{
-    BigBuffer, BoundedBigBuffer, BoundedVec, DevToolsFrameToken, FrameToken, LocalFrameToken,
-    MaxWireLen, PageToken, RemoteFrameToken,
+    BigBuffer, BoundedBigBuffer, BoundedString, BoundedVec, DevToolsFrameToken, FrameToken,
+    LocalFrameToken, MaxWireLen, PageToken, RemoteFrameToken,
 };
 
 /// A message that may go to another process.
@@ -87,6 +92,9 @@ fn the_messages_across_the_boundary_can_be_serialized() {
     crosses_wire::<ToVideoDecoder>();
     crosses_wire::<FromVideoDecoder>();
     crosses_wire::<PictureSamples>();
+    // Renderer <-> its WebGL contexts in the GPU process.
+    crosses_wire::<ToWebGl>();
+    crosses_wire::<FromWebGl>();
     // Viz -> browser.
     crosses_wire::<VizHostMsg>();
     crosses_wire::<CopyOutputRequestId>();
@@ -204,6 +212,78 @@ fn what_a_videos_decoder_is_sent_and_says_round_trips() {
     }
 }
 
+/// What a renderer sends a WebGL context of its in the GPU process, and what that says,
+/// come as they were sent; more commands than one message may have don't.
+#[test]
+fn what_a_webgl_context_is_sent_and_says_round_trips() {
+    let context = WebGlContextId(5);
+    let mut batch = Vec::new();
+    let cleared = Command::Clear { mask: 1 << 14 };
+    push(&mut batch, &cleared).unwrap();
+    let batch = BoundedBigBuffer::try_new(batch).unwrap();
+    let size = gfx::Size::new(300, 150);
+    let create = |version| WebGlMsg::Create { version, size };
+    for msg in [
+        create(WebGlVersion::One),
+        create(WebGlVersion::Two),
+        WebGlMsg::Commands(batch),
+        WebGlMsg::Ask(Question::Error),
+        WebGlMsg::Ask(Question::Compiled(ShaderId(1))),
+        WebGlMsg::Ask(Question::Linked(ProgramId(2))),
+        WebGlMsg::Close,
+    ] {
+        let sent = ToWebGl { context, msg };
+        let came = round_trip(&sent);
+        assert_eq!(came, sent);
+        if let WebGlMsg::Commands(batch) = came.msg {
+            let read: Vec<_> = commands(&batch).collect();
+            assert_eq!(read, [Ok(cleared)]);
+        }
+    }
+    let attribute = Attribute {
+        name: BoundedString::try_new("position").unwrap(),
+        kind: 0x8B50,
+        size: 1,
+        location: 0,
+    };
+    let limits = Limits {
+        max_texture_size: 16384,
+        max_viewport_dims: [32768, 16384],
+    };
+    let log = Log::new("ERROR: 0:1: 'x' : syntax error");
+    for msg in [
+        WebGlClientMsg::Taken { bytes: 1 << 20 },
+        WebGlClientMsg::Answer(Answer::Created(limits)),
+        WebGlClientMsg::Answer(Answer::Error(0x0502)),
+        WebGlClientMsg::Answer(Answer::Compiled(Compiled {
+            is_ok: false,
+            log: log.clone(),
+        })),
+        WebGlClientMsg::Answer(Answer::Linked(Linked {
+            is_ok: true,
+            log,
+            attributes: BoundedVec::try_new(vec![attribute]).unwrap(),
+        })),
+        WebGlClientMsg::Lost,
+    ] {
+        let said = FromWebGl { context, msg };
+        assert_eq!(round_trip(&said), said);
+    }
+
+    /// `WebGlMsg` as it is on the wire, without its limit.
+    #[derive(Serialize)]
+    enum Unchecked {
+        #[expect(dead_code, reason = "so that the next has its number")]
+        Create,
+        Commands(BigBuffer),
+    }
+    for (extra, is_taken) in [(0, true), (1, false)] {
+        let batch = vec![0; MAX_BATCH_BYTES + extra].into();
+        let wire = encode(&(context, Unchecked::Commands(batch)));
+        assert_eq!(decode::<ToWebGl>(&wire).is_ok(), is_taken);
+    }
+}
+
 /// `value`, encoded as a message is and decoded again.
 fn round_trip<T: Serialize + DeserializeOwned>(value: &T) -> T {
     let mut wire = Vec::new();
@@ -269,6 +349,10 @@ fn what_viz_tells_the_client_and_the_browser_round_trips() {
         VizHostMsg::BadMessage(
             protocol::viz::ChildProcessId(4),
             protocol::viz::FrameSinkBadMessage::VideoDecoder,
+        ),
+        VizHostMsg::BadMessage(
+            protocol::viz::ChildProcessId(4),
+            protocol::viz::FrameSinkBadMessage::WebGl,
         ),
         VizHostMsg::DecodesVideos(true),
         VizHostMsg::OpensWebGl(true),

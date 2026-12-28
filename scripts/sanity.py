@@ -370,6 +370,12 @@ PROTOCOL_BIG_BUFFER = (
     "crates/protocol/src/relay_buffer.rs",
 )
 PROTOCOL_BYTES_ALLOWED = {
+    "crates/protocol/src/webgl/command.rs": {
+        "pub fn push(batch: &mut Vec<u8>, command: &Command<'_>) -> Result<(), NoRoom> {":
+            "a batch as it is written, which goes in a message as a `BoundedBigBuffer`",
+        "struct Tail<'a>(&'a mut Vec<u8>);":
+            "what `push` writes at the end of",
+    },
     "crates/protocol/src/prescan.rs": {
         "mut found: impl FnMut(&[(Vec<u8>, Vec<u8>)]) -> Option<T>,":
             "a `<meta>`'s attributes as the prescan reads them: a function's, not a message's",
@@ -550,6 +556,10 @@ PROTOCOL_BOUNDED_WIRE_INNER_TYPES = {
     "crates/protocol/src/renderer.rs": {
         "DevToolsSessionStatePayload": "carried inside DevToolsSessionState (BoundedWire)",
     },
+    "crates/protocol/src/webgl/command.rs": {
+        "Command": "many carried inside WebGlMsg::Commands (BoundedBigBuffer)",
+        "Data": "carried inside Command",
+    },
 }
 
 # Root cross-process message enums that must carry `#[wire_len(check_message_limit)]`
@@ -564,6 +574,7 @@ PROTOCOL_ROOT_MESSAGE_LIMIT = {
     "crates/protocol/src/gpu_channel.rs": ("ToGpu", "ToClient"),
     "crates/protocol/src/viz.rs": ("CompositorFrameSinkMsg", "VizHostMsg"),
     "crates/protocol/src/webdriver.rs": ("WebDriverCommand",),
+    "crates/protocol/src/webgl.rs": ("WebGlMsg", "WebGlClientMsg"),
     "crates/protocol/src/websocket.rs": ("WebSocketHostRequest", "WebSocketClientEvent"),
 }
 
@@ -844,11 +855,9 @@ def protocol_wire_len_problems(
             code = line.split("//", 1)[0]
             if m := MANUAL_SERIALIZE.search(code):
                 name = m.group(1)
-                if (
-                    (rel, name) not in manual_impls
-                    and name not in allowed_types
-                    and name not in inner_types
-                ):
+                if name in inner_types:
+                    seen_bounded_inner.add((rel, name))
+                elif (rel, name) not in manual_impls and name not in allowed_types:
                     problems.append(
                         f"{rel}:{number}: manual `impl Serialize for {name}` without audited `MaxWireLen` entry"
                     )
@@ -1190,6 +1199,8 @@ PROTOCOL_ROOT_MESSAGE_ENUMS = (
     ("crates/protocol/src/frame_sink_channel.rs", "FromBrowser", "Browser -> Renderer (Viz's way)"),
     ("crates/protocol/src/video_decoder.rs", "VideoDecoderMsg", "Renderer -> GPU process (video)"),
     ("crates/protocol/src/video_decoder.rs", "VideoDecoderClientMsg", "GPU process -> Renderer (video)"),
+    ("crates/protocol/src/webgl.rs", "WebGlMsg", "Renderer -> GPU process (WebGL)"),
+    ("crates/protocol/src/webgl.rs", "WebGlClientMsg", "GPU process -> Renderer (WebGL)"),
     ("crates/protocol/src/indexed_db.rs", "IdbHostRequest", "Renderer -> Browser (IndexedDB)"),
     ("crates/protocol/src/indexed_db.rs", "IdbClientEvent", "Browser -> Renderer (IndexedDB)"),
     ("crates/protocol/src/audio.rs", "AudioHostRequest", "Renderer -> Browser (audio)"),

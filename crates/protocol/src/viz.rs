@@ -1804,6 +1804,11 @@ pub enum FrameSinkBadMessage {
     /// picture's samples before it had those of the last
     /// ([`crate::video_decoder::VideoDecoderMsg`]).
     VideoDecoder,
+    /// It sent one of its WebGL contexts more than there is room for, or what is
+    /// no command, or it asked two things at once; or it made more contexts than
+    /// it may have, or two of one number, or named one that there never was
+    /// ([`crate::webgl::WebGlMsg`]).
+    WebGl,
 }
 
 /// `viz::CopyOutputResult`: the output as drawn, in physical pixels.
