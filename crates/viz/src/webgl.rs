@@ -11,6 +11,8 @@ mod contexts;
 mod drawing_buffer;
 mod extensions;
 #[cfg(test)]
+mod feedback;
+#[cfg(test)]
 mod framebuffers;
 mod pictures;
 #[cfg(test)]

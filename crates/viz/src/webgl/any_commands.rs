@@ -8,11 +8,11 @@ use std::sync::Arc;
 
 use gfx::Size;
 use gl_angle::{Display, gl};
-use protocol::bounded::BoundedString;
+use protocol::bounded::{BoundedString, BoundedVec};
 use protocol::webgl::{
-    Answer, BufferId, BytesOf, Command, Data, DrawingBufferAttributes, Extension, FramebufferId,
-    Numbers, Part, PixelsOf, Plain, ProgramId, Question, SamplerId, ShaderId, Texels, TextOf,
-    TextureId, WebGlVersion, push,
+    Answer, Awaited, BufferId, BytesOf, Command, Data, DrawingBufferAttributes, Extension,
+    FramebufferId, Numbers, Part, PixelsOf, Plain, ProgramId, QueryId, Question, SamplerId,
+    ShaderId, SyncId, Texels, TextOf, TextureId, TransformFeedbackId, WebGlVersion, push,
 };
 use serde::de::value::U32Deserializer;
 use serde::de::{self, Deserialize, DeserializeSeed, IntoDeserializer, Visitor};
@@ -121,9 +121,30 @@ const HOW: [u32; 21] = [
 const CLIPPED: [u32; 7] = [0x8CA1, 0x8CA2, 0x935E, 0x935F, 0x0408, 0x1B01, 0x1B02];
 
 /// What there is to ask for, of whole numbers and of others, and some that there isn't.
-const NAMES: [u32; 21] = [
-    0x0B21, 0x0B45, 0x0B70, 0x0B73, 0x0B98, 0x0BA2, 0x0C10, 0x0C22, 0x0C23, 0x0D55, 0x80A9, 0x8CA6,
-    0x84E8, 0x0B40, 0x8824, 0x8825, 0x84FF, 0x85B5, 0x8E1B, 0x935C, 5,
+const NAMES: [u32; 23] = [
+    gl::GL_TRANSFORM_FEEDBACK_ACTIVE,
+    gl::GL_TRANSFORM_FEEDBACK_PAUSED,
+    0x0B21,
+    0x0B45,
+    0x0B70,
+    0x0B73,
+    0x0B98,
+    0x0BA2,
+    0x0C10,
+    0x0C22,
+    0x0C23,
+    0x0D55,
+    0x80A9,
+    0x8CA6,
+    0x84E8,
+    0x0B40,
+    0x8824,
+    0x8825,
+    0x84FF,
+    0x85B5,
+    0x8E1B,
+    0x935C,
+    5,
 ];
 
 /// What a buffer is bound to: vertices and their indices more often, what WebGL 2 copies from
@@ -139,7 +160,15 @@ const BUFFERS: [u32; 11] = [
     gl::GL_PIXEL_PACK_BUFFER,
     gl::GL_PIXEL_UNPACK_BUFFER,
     gl::GL_UNIFORM_BUFFER,
-    0x8C8E,
+    gl::GL_TRANSFORM_FEEDBACK_BUFFER,
+];
+
+/// What a query counts.
+const COUNTED: [u32; 4] = [
+    gl::GL_ANY_SAMPLES_PASSED,
+    gl::GL_ANY_SAMPLES_PASSED,
+    gl::GL_ANY_SAMPLES_PASSED_CONSERVATIVE,
+    gl::GL_TRANSFORM_FEEDBACK_PRIMITIVES_WRITTEN,
 ];
 
 /// What a texture is bound to, and what of it an image is.
@@ -442,6 +471,17 @@ const SOURCES: [&str; 17] = [
 /// What a page may call an attribute.
 const ATTRIBUTES: [&str; 5] = ["at", "too", "v", "", "a\0t"];
 
+/// Which of its outputs a page has written to buffers: the last has no end.
+const WRITTEN: [&[u8]; 7] = [
+    b"gl_Position\0",
+    b"gl_Position\0",
+    b"gl_Position\0of\0",
+    b"v\0",
+    b"\0\0",
+    b"",
+    b"v",
+];
+
 impl AnyCommand<'_> {
     /// Of `all`, and now and then what no bits rule out.
     fn number<T: Copy>(&mut self, all: &[T], any: impl Fn(u64) -> T) -> T {
@@ -476,6 +516,11 @@ impl AnyCommand<'_> {
                 &[gl::GL_COLOR, gl::GL_COLOR, gl::GL_DEPTH, gl::GL_STENCIL]
             }
             ("ClearBufferfi", _) if is_right => &[gl::GL_DEPTH_STENCIL],
+            ("BeginQuery" | "EndQuery", _) if is_right => &COUNTED,
+            ("BeginTransformFeedback", _) if is_right => &[gl::GL_TRIANGLES, gl::GL_POINTS],
+            ("TransformFeedbackVaryings", _) if is_right => {
+                &[gl::GL_INTERLEAVED_ATTRIBS, gl::GL_SEPARATE_ATTRIBS]
+            }
             ("BlitFramebuffer", "filter") if is_right => &[gl::GL_NEAREST, gl::GL_LINEAR],
             ("ReadPixelsToBuffer", "kind") if is_right => &PIXELS,
             ("BindTexture" | "GenerateMipmap" | "TexParameterf" | "TexParameteri", "target") => {
@@ -532,9 +577,11 @@ impl AnyCommand<'_> {
                 gl::GL_UNSIGNED_SHORT,
                 gl::GL_UNSIGNED_BYTE,
             ],
-            ("BindBufferBase" | "BindBufferRange", "target") if is_right => {
-                &[gl::GL_UNIFORM_BUFFER, gl::GL_UNIFORM_BUFFER, 0x8C8E]
-            }
+            ("BindBufferBase" | "BindBufferRange", "target") if is_right => &[
+                gl::GL_UNIFORM_BUFFER,
+                gl::GL_UNIFORM_BUFFER,
+                gl::GL_TRANSFORM_FEEDBACK_BUFFER,
+            ],
             (_, "target" | "read_target" | "write_target") if is_right => &BUFFERS,
             (_, "usage") if is_right => &[gl::GL_STATIC_DRAW],
             (
@@ -640,7 +687,7 @@ impl AnyCommand<'_> {
     /// after this.
     fn id(&mut self, kind: &'static str) -> Result<u32, Nothing> {
         let there = self.things.there.entry(kind).or_default();
-        if self.command.starts_with("Create") {
+        if self.command.starts_with("Create") || self.command == "FenceSync" {
             self.things.made += 1;
             there.push(self.things.made);
             return Ok(self.things.made);
@@ -712,6 +759,7 @@ impl<'de> de::Deserializer<'de> for &mut AnyCommand<'_> {
                 let all = self.random.of(&NEEDED_NO_MORE);
                 return visitor.visit_borrowed_bytes(bytemuck::cast_slice(all));
             }
+            "names" => return visitor.visit_borrowed_bytes(self.random.of(&WRITTEN)),
             "blocks" => self.random.of(&[0, 8, 8, 16, 16, 32, 100]),
             // Of uniforms: what each kind has for one, and more.
             "values" => self.random.of(&[0, 1, 4, 8, 12, 16, 32, 36, 48, 64, 100]),
@@ -933,11 +981,20 @@ struct Page {
 impl Page {
     /// A program that draws, and what it reads: first of all, as few that are made at
     /// random draw.
-    fn begin(&mut self) -> Vec<u8> {
-        self.things.made = 2;
+    fn begin(&mut self, version: WebGlVersion) -> Vec<u8> {
+        self.things.made = 3;
+        // What only WebGL 2's have.
+        let one = if version == WebGlVersion::Two {
+            [1].as_slice()
+        } else {
+            &[]
+        };
         for (kind, there) in [
             ("BufferId", [1, 2].as_slice()),
             ("ProgramId", &[1]),
+            ("QueryId", one),
+            ("SyncId", one),
+            ("TransformFeedbackId", one),
             ("ShaderId", &[1, 2]),
             ("TextureId", &[1]),
             ("FramebufferId", &[1]),
@@ -969,10 +1026,46 @@ impl Page {
                 }
             }
         }
+        // The triangles may be written to a buffer, too, for a while.
+        let (written, target_of_written) = (BufferId(3), gl::GL_TRANSFORM_FEEDBACK_BUFFER);
+        let feedback = [
+            Command::TransformFeedbackVaryings {
+                program,
+                names: Data(WRITTEN[0]),
+                mode: gl::GL_INTERLEAVED_ATTRIBS,
+            },
+            Command::CreateBuffer { buffer: written },
+            Command::BindBufferBase {
+                target: target_of_written,
+                index: 0,
+                buffer: Some(written),
+            },
+            Command::BufferData {
+                target: target_of_written,
+                size: 1 << 14,
+                usage: gl::GL_STATIC_DRAW,
+            },
+            Command::CreateTransformFeedback {
+                feedback: TransformFeedbackId(1),
+            },
+            Command::FenceSync { fence: SyncId(1) },
+            Command::CreateQuery { query: QueryId(1) },
+        ];
+        let begun = [
+            Command::BeginQuery {
+                target: self.random.of(&COUNTED),
+                query: QueryId(1),
+            },
+            Command::BeginTransformFeedback {
+                mode: gl::GL_TRIANGLES,
+            },
+        ];
+        let is_begun = !one.is_empty() && self.random.one_in(2);
         let commands = [
             [Command::CreateProgram { program }].as_slice(),
             &shader(vertex, gl::GL_VERTEX_SHADER, VERTEX),
             &shader(fragment, gl::GL_FRAGMENT_SHADER, SOURCES[2]),
+            if one.is_empty() { &[] } else { &feedback },
             &[
                 Command::LinkProgram { program },
                 Command::UseProgram {
@@ -1045,6 +1138,7 @@ impl Page {
                     framebuffer: None,
                 },
             ],
+            if is_begun { &begun } else { &[] },
         ]
         .concat();
         for command in &commands {
@@ -1101,7 +1195,9 @@ impl Page {
     fn question(&mut self) -> Question {
         let shaders = &self.things.there["ShaderId"];
         let programs = &self.things.there["ProgramId"];
-        match self.random.below(10) {
+        let queries = &self.things.there["QueryId"];
+        let fences = &self.things.there["SyncId"];
+        match self.random.below(11) {
             0 if !shaders.is_empty() => Question::Compiled(ShaderId(self.random.of(shaders))),
             1 if !programs.is_empty() => Question::Linked(ProgramId(self.random.of(programs))),
             2 => Question::IsEnabled(self.random.of(&CAPABILITIES)),
@@ -1145,6 +1241,13 @@ impl Page {
                 offset: self.random.of(&[0, 0, 4, 16, -1, i64::MAX]),
                 bytes: self.random.of(&[0, 1, 4, 12, 24, 100, 1 << 20]),
             }),
+            // The renderer asks of those alone that are ended.
+            9 => {
+                let queries = queries.iter().map(|query| Awaited::Query(QueryId(*query)));
+                let fences = fences.iter().map(|fence| Awaited::Fence(SyncId(*fence)));
+                let all: Vec<_> = queries.chain(fences).collect();
+                Question::Done(BoundedVec::try_new(all).unwrap())
+            }
             _ => Question::Error,
         }
     }
@@ -1187,9 +1290,14 @@ impl Page {
                 }
             }
             10 => Numbers::OfIndexed {
-                name: self
-                    .random
-                    .of(&[gl::GL_UNIFORM_BUFFER_START, gl::GL_UNIFORM_BUFFER_SIZE, 5]),
+                name: self.random.of(&[
+                    gl::GL_UNIFORM_BUFFER_START,
+                    gl::GL_UNIFORM_BUFFER_SIZE,
+                    // Where what a vertex shader writes begins, and how much that may be.
+                    0x8C84,
+                    0x8C85,
+                    5,
+                ]),
                 index,
             },
             11 if !programs.is_empty() => Numbers::OfUniformBlock {
@@ -1237,8 +1345,8 @@ impl Page {
     }
 
     /// Bytes that are commands no more, most of them.
-    fn broken(&mut self) -> Vec<u8> {
-        let mut batch = [self.begin(), self.batch()].concat();
+    fn broken(&mut self, version: WebGlVersion) -> Vec<u8> {
+        let mut batch = [self.begin(version), self.batch()].concat();
         for _ in 0..=self.random.below(3) {
             let at = self.random.below(batch.len());
             batch[at] = u8::try_from(self.random.below(256)).unwrap();
@@ -1273,12 +1381,15 @@ fn drawn_again(display: &mut Display, context: &mut Context) -> Vec<[u8; 4]> {
     after(&TRIANGLE)
 }
 
-fn new_context(display: &mut Display, images: &Arc<GpuSharedImages>, page: u64) -> Context {
-    let version = if page.is_multiple_of(2) {
+fn version_of(page: u64) -> WebGlVersion {
+    if page.is_multiple_of(2) {
         WebGlVersion::One
     } else {
         WebGlVersion::Two
-    };
+    }
+}
+
+fn new_context(display: &mut Display, images: &Arc<GpuSharedImages>, page: u64) -> Context {
     let buffer = DrawingBufferAttributes {
         alpha: !page.is_multiple_of(3),
         depth: page.is_multiple_of(4),
@@ -1288,7 +1399,7 @@ fn new_context(display: &mut Display, images: &Arc<GpuSharedImages>, page: u64) 
         premultiplied_alpha: !page.is_multiple_of(5),
         is_preserved: page.is_multiple_of(7),
     };
-    let made = Context::new(display, Arc::clone(images), version, SIZE, buffer);
+    let made = Context::new(display, Arc::clone(images), version_of(page), SIZE, buffer);
     made.map_err(|over| format!("{over:?}")).unwrap().0
 }
 
@@ -1313,7 +1424,9 @@ fn a_page_calls_anything_and_only_it_hears_of_it() {
             bound: [None; 2],
             called: Vec::new(),
         };
-        assert_eq!(other.run(display, &others.begin()), Ok(()));
+        // As one of WebGL 1's: none is written to a buffer.
+        let begin = others.begin(WebGlVersion::One);
+        assert_eq!(other.run(display, &begin), Ok(()));
         let triangle = drawn_again(display, &mut other);
         assert!(triangle.contains(&[0, 0, 255, 255]) && triangle.contains(&[0; 4]));
         for page in first..first + PAGES {
@@ -1324,7 +1437,7 @@ fn a_page_calls_anything_and_only_it_hears_of_it() {
                 bound: [None; 2],
                 called: Vec::new(),
             };
-            let begin = calls.begin();
+            let begin = calls.begin(version_of(page));
             assert_eq!(context.run(display, &begin), Ok(()));
             // So that there is something for the others to be about.
             let error = context.answer(display, Question::Error);
@@ -1349,7 +1462,7 @@ fn a_page_calls_anything_and_only_it_hears_of_it() {
                 }
             }
             // What is no command may end it, and nothing else.
-            let _ = context.run(display, &calls.broken());
+            let _ = context.run(display, &calls.broken(version_of(page)));
             assert!(drawn_again(display, &mut other) == triangle, "page {page}");
         }
     });

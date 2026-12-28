@@ -24,7 +24,7 @@
 | 3a `getContext("webgl2")`：和 WebGL 1 共用的成員，GLSL ES 3.00 的 shader、新的 uniform 和 attribute，一次畫很多個、vertex array、畫到好幾張 | 完成 | 2026-12-29 |
 | 3b 緩衝區：新的綁定點、互相複製、讀回來，uniform block | 完成 | 2026-12-29 |
 | 3c 3D 和陣列的 texture、`texStorage`、sampler，從緩衝區上傳和讀到緩衝區；framebuffer 分成讀和畫的、`blitFramebuffer`、MSAA 的 renderbuffer | 完成 | 2026-12-29 |
-| 3d query、sync、transform feedback | | |
+| 3d query、sync、transform feedback | 完成 | 2026-12-29 |
 | 3e WebGL 2 的擴充 | | |
 | 3f 畫布和 texture 的 `display-p3` | | |
 | 3g Khronos 的 WebGL 2 測試，沒過的修好或說明 | | |
@@ -498,3 +498,20 @@
 另外 2 頁：`immutable-tex-render-feedback` Chrome 160 也沒過（ANGLE 對不能用的 mipmap 範圍說法不同）；`tex-image-10bpc` 要 16 位元的 PNG，我們的圖片一律先解成 8 位元（寫在 `docs/limitations.md`）。
 
 **mutation test**：192 條（`webgl` 94、`viz` 64、`dom`、`dom_api` 和 `dom_js` 28、`gl_angle` 6），都在 overlay 裡跑，`viz` 和 `gl_angle` 的在 Radeon 和 lavapipe 上都跑。第一輪抓到 178 條。沒抓到的 14 條：11 條補了測試，抓到了（大多是「讀的和畫的不是同一個 framebuffer」時沒有分開測），2 條是等價的（在 `docs/test-gaps.md`），1 條是多餘的檢查，拿掉了。
+
+### 3d（2026-12-29，同一台）
+
+`gl_angle`、`protocol`、`webgl`、`dom`、`dom_api`、`renderer` 的全部測試，`viz`、`dom_js`、`browser`、`shell` 的 WebGL 的測試和 `dom_wasm` 的 `wit` 通過；`viz` 和 `gl_angle` 的也用 lavapipe 跑過。隨機指令（加了這一步的）顯示卡和 lavapipe 上各 9,600 頁，都過。clippy、`cargo fmt --check`、八個 `sanity.py`、`protocol_overview.py --check` 通過。
+
+**怎麼做的**：
+
+- **query 和 fence 做完了沒有，一個 task 裡最多問 GPU process 一次**，一次把還在等的全部問齊。規範說結果在同一個 task 裡不會變，網頁也常常每個 frame 把好幾個都看一遍，一個一個問就要等好幾次。
+- **`clientWaitSync` 不等**：能給的時間上限（`MAX_CLIENT_WAIT_TIMEOUT_WEBGL`）是 0，和 Chrome 一樣，main thread 不會停在那裡。
+- **transform feedback 有沒有在寫由 renderer 自己記**，和 Blink 一樣：寫的時候不能換 program、不能重新連結、不能換緩衝區，這些都不用問。少了哪個緩衝區、同一個綁了兩次，也在 renderer 擋。
+- **正在寫的 transform feedback 不能刪**。網頁不要了、GC 收走時也是，等它寫完才刪。
+
+**找到的問題**：ANGLE 在沒有 program 時接著寫（`glResumeTransformFeedback`）一個停住的 transform feedback 會當掉（讀了空的指標）。Blink 在 renderer 就擋下，所以 Chrome 碰不到；我們的 renderer 也擋，`gl_angle` 另外再看一次，因為壞掉的 renderer 可以直接送這個指令。還沒有回報給 ANGLE。
+
+**Khronos 的測試**：WebGL 1 一樣過 971 頁裡的 937 頁。WebGL 2 跑了 `conformance2` 的 `attribs`、`buffers`、`context`、`misc`、`programs`、`query`、`rendering`、`state`、`sync`、`transform_feedback`、`uniforms`、`vertex_arrays`，和 `deqp` 裡 transform feedback、sync、query、物件的生命、讀狀態的那幾個目錄：160 頁全過。
+
+**mutation test**：179 條（`webgl` 120、`dom`、`dom_api` 和 `dom_js` 33、`viz` 19、`gl_angle` 7），都在 overlay 裡跑，`viz` 和 `gl_angle` 的在 Radeon 和 lavapipe 上都跑。第一輪抓到 161 條。沒抓到的 18 條：16 條補了測試，抓到了（大多是一個迴圈裡一起測的幾件事要分開測，和停住時、綁著別的時沒有測），1 條是多餘的檢查，拿掉了，1 條測不出來（fence 要不要先把工作送出去，在 `docs/test-gaps.md`）。

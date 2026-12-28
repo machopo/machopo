@@ -344,13 +344,26 @@ fn a_context_that_is_back_has_nothing_bound() {
          var targets = ['COPY_READ', 'COPY_WRITE', 'PIXEL_PACK', 'PIXEL_UNPACK', 'TRANSFORM_FEEDBACK', 'UNIFORM'];
          var bound = () => targets.map(target => gl.getParameter(gl[target + '_BUFFER_BINDING']))
              .concat(gl.getIndexedParameter(gl.UNIFORM_BUFFER_BINDING, 3), gl.getParameter(gl.SAMPLER_BINDING),
-                 gl.getParameter(gl.TEXTURE_BINDING_3D)).filter(bound => bound).length;
+                 gl.getParameter(gl.TEXTURE_BINDING_3D), gl.getParameter(gl.TRANSFORM_FEEDBACK_BINDING),
+                 gl.getParameter(gl.VERTEX_ARRAY_BINDING), gl.getIndexedParameter(gl.TRANSFORM_FEEDBACK_BUFFER_BINDING, 2),
+                 gl.getQuery(gl.ANY_SAMPLES_PASSED, gl.CURRENT_QUERY),
+                 gl.getQuery(gl.TRANSFORM_FEEDBACK_PRIMITIVES_WRITTEN, gl.CURRENT_QUERY))
+             .filter(bound => bound).length;
          var b = gl.createBuffer(), x = gl.getExtension('WEBGL_lose_context');
          for (const target of targets) gl.bindBuffer(gl[target + '_BUFFER'], b);
          gl.bindBufferBase(gl.UNIFORM_BUFFER, 3, b); gl.bindSampler(0, gl.createSampler());
-         gl.bindTexture(gl.TEXTURE_3D, gl.createTexture()); 0",
+         gl.bindTexture(gl.TEXTURE_3D, gl.createTexture());
+         gl.bindBufferBase(gl.TRANSFORM_FEEDBACK_BUFFER, 2, b); gl.bindVertexArray(gl.createVertexArray());
+         for (const target of [gl.ANY_SAMPLES_PASSED, gl.TRANSFORM_FEEDBACK_PRIMITIVES_WRITTEN])
+             gl.beginQuery(target, gl.createQuery()); 0",
     );
-    page.does("bound()", "9", &[]);
+    page.does("bound()", "13", &[]);
+    // It has a transform feedback besides its own, with a buffer there as well.
+    page.eval(
+        "gl.bindTransformFeedback(gl.TRANSFORM_FEEDBACK, gl.createTransformFeedback());
+         gl.bindBufferBase(gl.TRANSFORM_FEEDBACK_BUFFER, 2, b); 0",
+    );
+    page.does("bound()", "14", &[]);
     page.eval("x.loseContext()");
     let run = |page: &mut Page| {
         let at = Instant::now() + LATER;

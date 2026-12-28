@@ -9,8 +9,8 @@ use std::time::Duration;
 use elise::{External, Gc, GcObject, HeapVector, JsEdge, LocalExternal, Member, Persistent};
 use gfx::Size;
 use webgl::object::{
-    Buffer, Framebuffer, Program, Renderbuffer, Sampler, Shader, Texture, UniformLocation,
-    VertexArray,
+    Buffer, FenceSync, Framebuffer, Program, Query, Renderbuffer, Sampler, Shader, Texture,
+    TransformFeedback, UniformLocation, VertexArray,
 };
 use webgl::{
     ActiveInfo, Created, Extension, Gpu, Loss, ShaderPrecision, WebGlPictureId, WebGlVersion,
@@ -39,11 +39,17 @@ pub struct WebGlRenderingContext {
     draw_framebuffer: Member<WebGlObject>,
     pixel_pack_buffer: Member<WebGlObject>,
     pixel_unpack_buffer: Member<WebGlObject>,
+    primitives_query: Member<WebGlObject>,
     program: Member<WebGlObject>,
     read_framebuffer: Member<WebGlObject>,
     renderbuffer: Member<WebGlObject>,
+    samples_query: Member<WebGlObject>,
+    /// None is the context's own.
+    transform_feedback: Member<WebGlObject>,
     transform_feedback_buffer: Member<WebGlObject>,
     uniform_buffer: Member<WebGlObject>,
+    /// The buffers that the context's own transform feedback writes to, each at its number.
+    feedback_buffers: Member<HeapVector<WebGlPart>>,
     /// The buffers that uniforms are read from, each at its number.
     uniform_buffers: Member<HeapVector<WebGlPart>>,
     /// The units with something bound in them, by their numbers, till the last that had.
@@ -89,8 +95,8 @@ pub struct WebGlTextureUnit {
 #[derive(GcObject)]
 pub struct WebGlObject {
     kind: External<WebGlObjectKind>,
-    /// A program's shaders, by their kinds, and what a framebuffer has, by its attachment
-    /// points. None till one was there.
+    /// A program's shaders, by their kinds, what a framebuffer has, by its attachment
+    /// points, and a transform feedback's buffers, by their numbers. None till one was there.
     parts: Member<HeapVector<WebGlPart>>,
     /// A vertex array's.
     vertices: Member<WebGlVertices>,
@@ -110,10 +116,13 @@ pub enum WebGlObjectKind {
     Buffer(Buffer),
     Framebuffer(Framebuffer),
     Program(Program),
+    Query(Query),
     Renderbuffer(Renderbuffer),
     Sampler(Sampler),
     Shader(Shader),
+    Sync(FenceSync),
     Texture(Texture),
+    TransformFeedback(TransformFeedback),
     VertexArray(VertexArray),
 }
 
@@ -168,11 +177,17 @@ pub enum WebGlBinding {
     DrawFramebuffer,
     PixelPackBuffer,
     PixelUnpackBuffer,
+    /// What counts the primitives that are written.
+    PrimitivesQuery,
     /// What it draws with.
     Program,
     /// The same as what it draws to, but for WebGL 2.
     ReadFramebuffer,
     Renderbuffer,
+    /// What tells whether something is seen of what is drawn.
+    SamplesQuery,
+    /// None is its own.
+    TransformFeedback,
     TransformFeedbackBuffer,
     UniformBuffer,
 }
@@ -219,11 +234,15 @@ impl<'gc> Cx<'_, 'gc> {
                 draw_framebuffer: None,
                 pixel_pack_buffer: None,
                 pixel_unpack_buffer: None,
+                primitives_query: None,
                 program: None,
                 read_framebuffer: None,
                 renderbuffer: None,
+                samples_query: None,
+                transform_feedback: None,
                 transform_feedback_buffer: None,
                 uniform_buffer: None,
+                feedback_buffers: Some(HeapVector::new(self.gc, 0)),
                 uniform_buffers: Some(HeapVector::new(self.gc, 0)),
                 texture_units: Some(HeapVector::new(self.gc, 1)),
                 vertex_array: None,
@@ -256,14 +275,21 @@ impl<'gc> Cx<'_, 'gc> {
         });
         let vertices = self.create_webgl_vertices(count);
         let its = context.into_ref();
-        let others = [&its.draw_framebuffer, &its.program];
-        let others = others
-            .into_iter()
-            .chain([&its.read_framebuffer, &its.renderbuffer]);
-        let bound = webgl_buffers(context).into_iter().chain(others);
-        for bound in bound.chain([&its.vertex_array]) {
+        let others = [
+            &its.draw_framebuffer,
+            &its.primitives_query,
+            &its.program,
+            &its.read_framebuffer,
+            &its.renderbuffer,
+            &its.samples_query,
+            &its.transform_feedback,
+            &its.vertex_array,
+        ];
+        for bound in webgl_buffers(context).into_iter().chain(others) {
             bound.set(self.gc, None);
         }
+        // None of the others is bound any more.
+        self.webgl_feedback_buffers(context).clear(self.gc);
         self.webgl_uniform_buffers(context).clear(self.gc);
         its.vertices.set(self.gc, Some(vertices));
         its.own_vertices.set(self.gc, Some(vertices));
@@ -403,7 +429,8 @@ impl<'gc> Cx<'_, 'gc> {
         result
     }
 
-    /// At the end of a task: what it had WebGL contexts do goes to the GPU process.
+    /// At the end of a task: what it had WebGL contexts do goes to the GPU process, and the
+    /// next may hear of what that did.
     pub fn send_webgl_commands(&self) {
         let Some(used) = self.changes.used_webgl.take() else {
             return;
@@ -411,7 +438,7 @@ impl<'gc> Cx<'_, 'gc> {
         let used = used.get(self.gc);
         for index in 0..used.len() {
             if let Some(context) = used.get(self.gc, index) {
-                self.with_webgl(context, webgl::Context::send);
+                self.with_webgl(context, webgl::Context::end_task);
                 context.is_used.set(false);
             }
         }
@@ -572,9 +599,12 @@ impl<'gc> Cx<'_, 'gc> {
             WebGlBinding::DrawFramebuffer => &its.draw_framebuffer,
             WebGlBinding::PixelPackBuffer => &its.pixel_pack_buffer,
             WebGlBinding::PixelUnpackBuffer => &its.pixel_unpack_buffer,
+            WebGlBinding::PrimitivesQuery => &its.primitives_query,
             WebGlBinding::Program => &its.program,
             WebGlBinding::ReadFramebuffer => &its.read_framebuffer,
             WebGlBinding::Renderbuffer => &its.renderbuffer,
+            WebGlBinding::SamplesQuery => &its.samples_query,
+            WebGlBinding::TransformFeedback => &its.transform_feedback,
             WebGlBinding::TransformFeedbackBuffer => &its.transform_feedback_buffer,
             WebGlBinding::UniformBuffer => &its.uniform_buffer,
         }
@@ -597,6 +627,42 @@ impl<'gc> Cx<'_, 'gc> {
         buffer: Option<Gc<'gc, WebGlObject>>,
     ) {
         self.set_part_in(self.webgl_uniform_buffers(context), index, buffer);
+    }
+
+    /// The buffer that what is drawn is written to as `index`, by the transform feedback that
+    /// `context` has bound.
+    pub fn webgl_feedback_buffer(
+        &self,
+        context: Gc<'gc, WebGlRenderingContext>,
+        index: u32,
+    ) -> Option<Gc<'gc, WebGlObject>> {
+        match context.transform_feedback.get(self.gc) {
+            Some(feedback) => self.webgl_part(feedback, index),
+            None => self.part_in(self.webgl_feedback_buffers(context), index),
+        }
+    }
+
+    /// `index` is one of those that a transform feedback has: OpenGL's limit is what bounds
+    /// it.
+    pub fn set_webgl_feedback_buffer(
+        &self,
+        context: Gc<'gc, WebGlRenderingContext>,
+        index: u32,
+        buffer: Option<Gc<'gc, WebGlObject>>,
+    ) {
+        match context.transform_feedback.get(self.gc) {
+            Some(feedback) => self.set_webgl_part(feedback, index, buffer),
+            None => self.set_part_in(self.webgl_feedback_buffers(context), index, buffer),
+        }
+    }
+
+    /// Those of the context's own transform feedback.
+    fn webgl_feedback_buffers(
+        &self,
+        context: Gc<'gc, WebGlRenderingContext>,
+    ) -> Gc<'gc, HeapVector<WebGlPart>> {
+        let buffers = context.feedback_buffers.get(self.gc);
+        buffers.expect("a context's feedback buffers")
     }
 
     fn webgl_uniform_buffers(
@@ -698,8 +764,8 @@ impl<'gc> Cx<'_, 'gc> {
     }
 
     /// `object` is deleted: `context` has it bound nowhere any more, and nor do the
-    /// framebuffers have it that are bound, or the vertex array. Those that aren't keep it, as
-    /// in OpenGL.
+    /// framebuffers have it that are bound, the vertex array or the transform feedback. Those
+    /// that aren't keep it, as in OpenGL.
     pub fn unbind_webgl_object(
         &self,
         context: Gc<'gc, WebGlRenderingContext>,
@@ -717,6 +783,13 @@ impl<'gc> Cx<'_, 'gc> {
             WebGlObjectKind::Buffer(_) => {
                 webgl_buffers(context).into_iter().for_each(unbind);
                 self.remove_from(self.webgl_uniform_buffers(context), object);
+                let written = match context.transform_feedback.get(self.gc) {
+                    Some(feedback) => feedback.parts.get(self.gc),
+                    None => Some(self.webgl_feedback_buffers(context)),
+                };
+                if let Some(written) = written {
+                    self.remove_from(written, object);
+                }
                 unbind(&self.webgl_vertices(context).element_array_buffer);
                 let attributes = self.webgl_attributes(context);
                 for index in 0..attributes.len() {
@@ -728,6 +801,10 @@ impl<'gc> Cx<'_, 'gc> {
             WebGlObjectKind::Framebuffer(_) => {
                 unbind(&context.draw_framebuffer);
                 unbind(&context.read_framebuffer);
+            }
+            WebGlObjectKind::Query(_) => {
+                unbind(&context.primitives_query);
+                unbind(&context.samples_query);
             }
             WebGlObjectKind::Renderbuffer(_) => {
                 unbind(&context.renderbuffer);
@@ -745,14 +822,16 @@ impl<'gc> Cx<'_, 'gc> {
                 }
                 self.detach_webgl_object(context, object);
             }
+            WebGlObjectKind::TransformFeedback(_) => unbind(&context.transform_feedback),
             WebGlObjectKind::VertexArray(_) => {
                 let bound = self.webgl_vertex_array(context);
                 if bound.is_some_and(|bound| Gc::ptr_eq(bound, object)) {
                     self.set_webgl_vertex_array(context, None);
                 }
             }
-            // A deleted one stays where it is.
-            WebGlObjectKind::Program(_) | WebGlObjectKind::Shader(_) => {}
+            // A deleted one stays where it is, and a fence is nowhere.
+            WebGlObjectKind::Program(_) | WebGlObjectKind::Shader(_) | WebGlObjectKind::Sync(_) => {
+            }
         }
     }
 

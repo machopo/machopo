@@ -158,6 +158,12 @@ impl<'a> Current<'a> {
     of_numbers! {
         active_texture(unit: u32) = glActiveTexture;
         attach_shader(program: u32, shader: u32) = glAttachShader;
+        /// The query counts from here on till [`end_query`](Self::end_query), as `target` says.
+        begin_query(target: u32, query: u32) = glBeginQuery;
+        /// What the vertex shader writes goes to the buffers that are bound to
+        /// `GL_TRANSFORM_FEEDBACK_BUFFER`, too, from here on till
+        /// [`end_transform_feedback`](Self::end_transform_feedback).
+        begin_transform_feedback(mode: u32) = glBeginTransformFeedback;
         bind_buffer(target: u32, buffer: u32) = glBindBuffer;
         /// All of the buffer is the one that is bound to `target` as its `index`, and the one
         /// that is bound to it at all.
@@ -169,6 +175,8 @@ impl<'a> Current<'a> {
         /// The texture unit `unit` is read as `sampler` says, not as its textures do: 0 is none.
         bind_sampler(unit: u32, sampler: u32) = glBindSampler;
         bind_texture(target: u32, texture: u32) = glBindTexture;
+        /// 0 is one as well.
+        bind_transform_feedback(target: u32, feedback: u32) = glBindTransformFeedback;
         blend_color(red: f32, green: f32, blue: f32, alpha: f32) = glBlendColor;
         blend_equation(mode: u32) = glBlendEquation;
         blend_equation_separate(rgb: u32, alpha: u32) = glBlendEquationSeparate;
@@ -211,6 +219,8 @@ impl<'a> Current<'a> {
         draw_arrays(mode: u32, first: i32, count: i32) = glDrawArrays;
         enable(capability: u32) = glEnable;
         enable_vertex_attrib_array(index: u32) = glEnableVertexAttribArray;
+        end_query(target: u32) = glEndQuery;
+        end_transform_feedback() = glEndTransformFeedback;
         /// Has the GPU do all that was asked for, and waits until it has.
         finish() = glFinish;
         /// Has the GPU begin with what was asked for.
@@ -229,6 +239,7 @@ impl<'a> Current<'a> {
         hint(target: u32, mode: u32) = glHint;
         line_width(width: f32) = glLineWidth;
         link_program(program: u32) = glLinkProgram;
+        pause_transform_feedback() = glPauseTransformFeedback;
         /// How rows of pixels are where OpenGL ES reads and writes them.
         pixel_store_i(name: u32, value: i32) = glPixelStorei;
         /// `GL_ANGLE_polygon_mode`'s.
@@ -296,9 +307,11 @@ impl<'a> Current<'a> {
     one_at_a_time! {
         create_buffer = glGenBuffers, delete_buffer = glDeleteBuffers;
         create_framebuffer = glGenFramebuffers, delete_framebuffer = glDeleteFramebuffers;
+        create_query = glGenQueries, delete_query = glDeleteQueries;
         create_renderbuffer = glGenRenderbuffers, delete_renderbuffer = glDeleteRenderbuffers;
         create_sampler = glGenSamplers, delete_sampler = glDeleteSamplers;
         create_texture = glGenTextures, delete_texture = glDeleteTextures;
+        create_transform_feedback = glGenTransformFeedbacks, delete_transform_feedback = glDeleteTransformFeedbacks;
     }
 
     /// Its number, never 0 unless the context is lost. In OpenGL ES 2, an extension's.
@@ -387,6 +400,55 @@ impl<'a> Current<'a> {
         // SAFETY: the context is current. ANGLE copies the name, which ends with a NUL,
         // during the call.
         unsafe { ffi::glBindAttribLocation(program, index, name.as_ptr()) }
+    }
+
+    /// The program is to have these of its vertex shader's outputs written to buffers, once it
+    /// is linked again: one after another in one buffer, or each in one of its own, as `mode`
+    /// says.
+    pub fn transform_feedback_varyings(&mut self, program: u32, names: &[&CStr], mode: u32) {
+        let names: Vec<*const c_char> = names.iter().map(|name| name.as_ptr()).collect();
+        // SAFETY: the context is current. ANGLE copies as many names as there are, each of
+        // which ends with a NUL, during the call.
+        unsafe {
+            ffi::glTransformFeedbackVaryings(program, count(&names), names.as_ptr(), mode);
+        }
+    }
+
+    /// What the vertex shader writes goes on where it was paused, if the program is in use that
+    /// it began with.
+    pub fn resume_transform_feedback(&mut self) {
+        let mut program = [0];
+        self.get_integers(ffi::GL_CURRENT_PROGRAM, &mut program);
+        if program == [0] {
+            // ANGLE looks at what the program has written before it finds that there is none,
+            // and nothing is there to look at. This is as wrong, and does nothing: without a
+            // program all that began is paused.
+            return self.pause_transform_feedback();
+        }
+        // SAFETY: the context is current, and it has a program for ANGLE to look at.
+        unsafe { ffi::glResumeTransformFeedback() }
+    }
+
+    /// The number of a new fence, which the GPU gets to once it did all that was asked for
+    /// till here: 0 if there is none. `condition` is `GL_SYNC_GPU_COMMANDS_COMPLETE`, and
+    /// `flags` 0.
+    pub fn fence_sync(&mut self, condition: u32, flags: u32) -> u32 {
+        // SAFETY: the context is current, and what is given is numbers.
+        let fence = unsafe { ffi::glFenceSync(condition, flags) };
+        // It is a number and no address, of 32 bits as the others.
+        u32::try_from(fence.addr()).unwrap_or(0)
+    }
+
+    pub fn delete_sync(&mut self, fence: u32) {
+        // SAFETY: the context is current. ANGLE looks the number up, and reads nothing there.
+        unsafe { ffi::glDeleteSync(fence_of(fence)) }
+    }
+
+    /// Whether the GPU got to `fence`: it waits for that as long as `timeout` says, in
+    /// nanoseconds. One of OpenGL's four answers.
+    pub fn client_wait_sync(&mut self, fence: u32, flags: u32, timeout: u64) -> u32 {
+        // SAFETY: as in `delete_sync`.
+        unsafe { ffi::glClientWaitSync(fence_of(fence), flags, timeout) }
     }
 
     /// Draws `count` vertices, whose numbers are in the buffer bound to
@@ -597,6 +659,17 @@ impl<'a> Current<'a> {
         })
     }
 
+    /// What the program, which is linked, writes to buffers
+    /// ([`transform_feedback_varyings`](Self::transform_feedback_varyings)): all of its
+    /// `GL_TRANSFORM_FEEDBACK_VARYINGS`. They have no location.
+    pub fn get_transform_feedback_varyings(&mut self, program: u32) -> Vec<ActiveInfo> {
+        let count = self.get_program_parameter(program, ffi::GL_TRANSFORM_FEEDBACK_VARYINGS);
+        let longest = ffi::GL_TRANSFORM_FEEDBACK_VARYING_MAX_LENGTH;
+        let longest = self.get_program_parameter(program, longest);
+        let get = ffi::glGetTransformFeedbackVarying;
+        self.active(program, count, longest, get, |_| -1)
+    }
+
     /// Where each of the program's uniforms is, in the order of
     /// [`get_active_uniforms`](Self::get_active_uniforms): OpenGL ES 3's.
     pub fn get_uniform_places(&mut self, program: u32) -> Vec<UniformPlace> {
@@ -693,7 +766,7 @@ impl<'a> Current<'a> {
         let mut all = Vec::new();
         for index in 0..u32::try_from(count).unwrap_or(0) {
             let (mut size, mut kind) = (0, 0);
-            // SAFETY: the context is current. `get` is one of the two that `GetActive` says.
+            // SAFETY: the context is current. `get` is one of the three that `GetActive` says.
             // ANGLE writes one number to each of the two, and at most `longest` bytes to
             // `text`, a NUL included.
             unsafe {
@@ -1007,6 +1080,17 @@ impl<'a> Current<'a> {
         // `value`: with room for fewer than `name` has, it is an error.
         unsafe {
             ffi::glGetProgramivRobustANGLE(program, name, 1, null_mut(), &raw mut value);
+        }
+        value
+    }
+
+    /// The query's number that `name` says, or 0: whether its result is there, or what it is,
+    /// which is waited for.
+    pub fn get_query_parameter(&mut self, query: u32, name: u32) -> u32 {
+        let mut value = 0;
+        // SAFETY: as in `get_program_parameter`.
+        unsafe {
+            ffi::glGetQueryObjectuivRobustANGLE(query, name, 1, null_mut(), &raw mut value);
         }
         value
     }
@@ -1509,7 +1593,7 @@ fn made_by(make: Make) -> u32 {
 /// `glGenBuffers`, and the like.
 type Make = unsafe extern "C" fn(ffi::GLsizei, *mut ffi::GLuint);
 
-/// `glGetActiveAttrib` or `glGetActiveUniform`.
+/// `glGetActiveAttrib`, `glGetActiveUniform` or `glGetTransformFeedbackVarying`.
 type GetActive = unsafe extern "C" fn(
     ffi::GLuint,
     ffi::GLuint,
@@ -1520,14 +1604,14 @@ type GetActive = unsafe extern "C" fn(
     *mut ffi::GLchar,
 );
 
-/// One of what a program's shaders read.
+/// One of what a program's shaders read, or write to a buffer.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ActiveInfo {
     pub name: String,
     /// How many of it there are, if it is an array.
     pub size: i32,
     pub kind: u32,
-    /// Less than 0 if it is one of OpenGL's own.
+    /// Less than 0 if it is one of OpenGL's own, or none that has one.
     pub location: i32,
 }
 
@@ -1555,6 +1639,12 @@ pub struct UniformBlock {
     pub in_fragment_shader: bool,
     /// Which of the program's uniforms are in it: the same ones in each of an array.
     pub uniforms: Vec<u32>,
+}
+
+/// The fence of the number `fence`, as OpenGL has it.
+fn fence_of(fence: u32) -> ffi::GLsync {
+    // No machine that ANGLE is for has shorter ones.
+    without_provenance_mut(usize::try_from(fence).unwrap_or(0))
 }
 
 /// Distances into a buffer, as OpenGL has them.

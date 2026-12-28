@@ -96,6 +96,7 @@ pub(crate) fn binding_called(name: u32) -> Option<Binding> {
         gl::COPY_WRITE_BUFFER => WebGlBinding::CopyWriteBuffer,
         gl::PIXEL_PACK_BUFFER_BINDING => WebGlBinding::PixelPackBuffer,
         gl::PIXEL_UNPACK_BUFFER_BINDING => WebGlBinding::PixelUnpackBuffer,
+        gl::TRANSFORM_FEEDBACK_BINDING => WebGlBinding::TransformFeedback,
         gl::TRANSFORM_FEEDBACK_BUFFER_BINDING => WebGlBinding::TransformFeedbackBuffer,
         gl::UNIFORM_BUFFER_BINDING => WebGlBinding::UniformBuffer,
         gl::READ_FRAMEBUFFER_BINDING => WebGlBinding::ReadFramebuffer,
@@ -106,7 +107,7 @@ pub(crate) fn binding_called(name: u32) -> Option<Binding> {
     }))
 }
 
-// Uniforms that are in buffers.
+// Uniforms that are in buffers, and the buffers that what is drawn is written to.
 
 /// `bindBufferBase`.
 pub(crate) fn bind_buffer_base<'gc>(
@@ -120,7 +121,7 @@ pub(crate) fn bind_buffer_base<'gc>(
     if cx.with_webgl(this, |context| {
         context.bind_buffer_base(target, index, buffer)
     }) {
-        set_uniform_buffer(cx, this, index, object);
+        set_indexed_buffer(cx, this, target, index, object);
     }
     Ok(())
 }
@@ -139,21 +140,27 @@ pub(crate) fn bind_buffer_range<'gc>(
     if cx.with_webgl(this, |context| {
         context.bind_buffer_range(target, index, buffer, offset, size)
     }) {
-        set_uniform_buffer(cx, this, index, object);
+        set_indexed_buffer(cx, this, target, index, object);
     }
     Ok(())
 }
 
-/// `this` has `buffer` bound for uniforms as its `index`th, and as the one that `bindBuffer`
+/// `this` has `buffer` bound to `target` as its `index`th, and as the one that `bindBuffer`
 /// binds.
-fn set_uniform_buffer<'gc>(
+fn set_indexed_buffer<'gc>(
     cx: &ApiCx<'_, 'gc>,
     this: Context<'gc>,
+    target: u32,
     index: u32,
     buffer: Option<Object<'gc>>,
 ) {
-    cx.set_webgl_uniform_buffer(this, index, buffer);
-    cx.set_webgl_bound(this, WebGlBinding::UniformBuffer, buffer);
+    if target == gl::UNIFORM_BUFFER {
+        cx.set_webgl_uniform_buffer(this, index, buffer);
+        cx.set_webgl_bound(this, WebGlBinding::UniformBuffer, buffer);
+    } else {
+        cx.set_webgl_feedback_buffer(this, index, buffer);
+        cx.set_webgl_bound(this, WebGlBinding::TransformFeedbackBuffer, buffer);
+    }
 }
 
 /// `getIndexedParameter`.
@@ -163,17 +170,22 @@ pub(crate) fn get_indexed_parameter<'gc>(
     name: u32,
     index: u32,
 ) -> Result<WebGlParameterRet<'gc>, ApiError> {
-    if name != gl::UNIFORM_BUFFER_BINDING {
-        let parameter = cx.with_webgl(this, |context| context.indexed_parameter(name, index));
-        return Ok(WebGlParameterRet::Value(parameter));
-    }
     // Wrong if there isn't that one, which has none then.
-    cx.with_webgl(this, |context| context.has_uniform_binding(index));
-    Ok(object_or_null(
-        cx,
-        this,
-        cx.webgl_uniform_buffer(this, index),
-    ))
+    let bound = match name {
+        gl::UNIFORM_BUFFER_BINDING => {
+            cx.with_webgl(this, |context| context.has_uniform_binding(index));
+            cx.webgl_uniform_buffer(this, index)
+        }
+        gl::TRANSFORM_FEEDBACK_BUFFER_BINDING => {
+            cx.with_webgl(this, |context| context.has_feedback_binding(index));
+            cx.webgl_feedback_buffer(this, index)
+        }
+        _ => {
+            let parameter = cx.with_webgl(this, |context| context.indexed_parameter(name, index));
+            return Ok(WebGlParameterRet::Value(parameter));
+        }
+    };
+    Ok(object_or_null(cx, this, bound))
 }
 
 /// `getUniformIndices`.

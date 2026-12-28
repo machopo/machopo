@@ -245,10 +245,13 @@ fn interfaces_have_their_parents_and_kinds_parents_first() {
             "WebGLBuffer",
             "WebGLFramebuffer",
             "WebGLProgram",
+            "WebGLQuery",
             "WebGLRenderbuffer",
             "WebGLSampler",
             "WebGLShader",
+            "WebGLSync",
             "WebGLTexture",
+            "WebGLTransformFeedback",
             "WebGLVertexArrayObject",
             "WebGLActiveInfo",
             "WebGLShaderPrecisionFormat",
@@ -509,10 +512,13 @@ fn interfaces_have_their_parents_and_kinds_parents_first() {
                 | "WebGLBuffer"
                 | "WebGLFramebuffer"
                 | "WebGLProgram"
+                | "WebGLQuery"
                 | "WebGLRenderbuffer"
                 | "WebGLSampler"
                 | "WebGLShader"
+                | "WebGLSync"
                 | "WebGLTexture"
+                | "WebGLTransformFeedback"
                 | "WebGLVertexArrayObject"
                 | "WebGLActiveInfo"
                 | "WebGLShaderPrecisionFormat"
@@ -871,12 +877,15 @@ fn interfaces_are_exposed_in_their_globals() {
             "WebGLFramebuffer",
             "WebGLObject",
             "WebGLProgram",
+            "WebGLQuery",
             "WebGLRenderbuffer",
             "WebGLRenderingContext",
             "WebGLSampler",
             "WebGLShader",
             "WebGLShaderPrecisionFormat",
+            "WebGLSync",
             "WebGLTexture",
+            "WebGLTransformFeedback",
             "WebGLUniformLocation",
             "WebGLVertexArrayObject",
             "WebGLVertexArrayObjectOES",

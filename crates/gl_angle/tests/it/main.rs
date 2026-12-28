@@ -24,12 +24,14 @@ mod d3d11;
 mod dmabuf;
 mod draw;
 mod extensions;
+mod feedback;
 mod framebuffers;
 #[cfg(target_os = "macos")]
 mod metal;
 mod open;
 mod pixels;
 mod programs;
+mod queries;
 mod refused;
 mod volumes;
 mod webgl2;

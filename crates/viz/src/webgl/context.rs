@@ -4,6 +4,7 @@
 
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
+use std::ffi::CStr;
 use std::hash::Hash;
 use std::sync::Arc;
 
@@ -12,12 +13,12 @@ use gl_angle::{Current, Display, gl};
 use protocol::BoundedBigBuffer;
 use protocol::bounded::{BoundedString, BoundedVec, truncate_utf8_bytes};
 use protocol::webgl::{
-    ActiveInfo, Answer, BadCommand, Blocks, BufferId, BytesOf, ClearValues, Command, Compiled,
-    Created, DrawingBufferAttributes, FramebufferId, Limits, Linked, Log, MAX_NAME_BYTES,
-    MAX_NUMBERS, MAX_READ_BYTES, Numbers, Part, PixelStoreParams, Pixels, PixelsOf, Plain,
-    ProgramId, Question, ReadLimits, RenderbufferId, SamplerId, ShaderId, Texels, Text, TextOf,
-    TextureId, UniformBlock, UniformKind, UniformPlace, VertexArrayId, WebGl2Limits, WebGlVersion,
-    commands,
+    ActiveInfo, Answer, Awaited, BadCommand, Blocks, BufferId, BytesOf, ClearValues, Command,
+    Compiled, Created, DrawingBufferAttributes, FramebufferId, Limits, Linked, Log, MAX_NAME_BYTES,
+    MAX_NUMBERS, MAX_READ_BYTES, MAX_VARYINGS, Numbers, Part, PixelStoreParams, Pixels, PixelsOf,
+    Plain, ProgramId, QueryId, Question, ReadLimits, RenderbufferId, SamplerId, ShaderId, SyncId,
+    Texels, Text, TextOf, TextureId, TransformFeedbackId, UniformBlock, UniformKind, UniformPlace,
+    VertexArrayId, WebGl2Limits, WebGlVersion, commands,
 };
 
 use super::Pictures;
@@ -50,12 +51,16 @@ pub(super) struct Context {
 #[derive(Default)]
 struct Made {
     buffers: Names<BufferId>,
+    /// ANGLE has numbers for them as well, none of which is an address.
+    fences: Names<SyncId>,
     framebuffers: Names<FramebufferId>,
     programs: Names<ProgramId>,
+    queries: Names<QueryId>,
     renderbuffers: Names<RenderbufferId>,
     samplers: Names<SamplerId>,
     shaders: Names<ShaderId>,
     textures: Names<TextureId>,
+    transform_feedbacks: Names<TransformFeedbackId>,
     vertex_arrays: Names<VertexArrayId>,
     /// Errors that aren't OpenGL's to tell any more, or never were: each once, in the order
     /// they came.
@@ -216,6 +221,11 @@ impl Context {
                 Answer::Integers(BoundedVec::try_new(vec![location]).map_err(lost)?)
             }
             Question::BufferBytes(which) => Answer::BufferBytes(buffer_bytes(&mut gl, which)?),
+            Question::Done(all) => {
+                let is_done = |awaited: &Awaited| self.made.is_done(&mut gl, *awaited);
+                let all: Result<Vec<_>, Over> = all.iter().map(is_done).collect();
+                Answer::Done(BoundedVec::try_new(all?).map_err(lost)?)
+            }
         })
     }
 }
@@ -297,6 +307,19 @@ macro_rules! run_plain {
 
 protocol::plain_webgl_functions!(run_plain);
 
+/// Something if a fence is done, of which OpenGL says `waited`.
+pub(super) fn came_of_waiting(waited: u32) -> Option<u32> {
+    matches!(waited, gl::GL_ALREADY_SIGNALED | gl::GL_CONDITION_SATISFIED).then_some(1)
+}
+
+/// The names that `names` has, each of which ends with a NUL. No more than one of them more
+/// than a program can have: with that it is as wrong as with all.
+pub(super) fn varyings(names: &[u8]) -> Vec<&CStr> {
+    let names = names.split_inclusive(|byte| *byte == 0);
+    let names = names.map_while(|name| CStr::from_bytes_with_nul(name).ok());
+    names.take(MAX_VARYINGS.saturating_add(1)).collect()
+}
+
 /// How linking went, waiting for it.
 fn linked(gl: &mut Current<'_>, program: u32) -> Linked {
     let is_ok = gl.get_program_parameter(program, gl::GL_LINK_STATUS) != 0;
@@ -306,12 +329,20 @@ fn linked(gl: &mut Current<'_>, program: u32) -> Linked {
     } else {
         Default::default()
     };
-    let (places, blocks) = if is_ok && gl.webgl() == gl_angle::WebGl::Two {
+    let (places, blocks, varyings) = if is_ok && gl.webgl() == gl_angle::WebGl::Two {
         let places = gl.get_uniform_places(program).into_iter().map(place);
         let blocks = gl.get_uniform_blocks(program).into_iter().map(block);
-        (as_many(places), as_many(blocks))
+        let varyings = active(gl.get_transform_feedback_varyings(program));
+        (as_many(places), as_many(blocks), varyings)
     } else {
         Default::default()
+    };
+    let varyings_mode = match gl.webgl() {
+        gl_angle::WebGl::One => 0,
+        gl_angle::WebGl::Two => {
+            let mode = gl.get_program_parameter(program, gl::GL_TRANSFORM_FEEDBACK_BUFFER_MODE);
+            mode.cast_unsigned()
+        }
     };
     Linked {
         is_ok,
@@ -321,6 +352,8 @@ fn linked(gl: &mut Current<'_>, program: u32) -> Linked {
         uniforms,
         places,
         blocks,
+        varyings,
+        varyings_mode,
     }
 }
 
@@ -536,12 +569,45 @@ impl Made {
                 is_transposed,
                 values,
             } => self.set_uniform(gl, location, kind, is_transposed, &values),
+            Command::TransformFeedbackVaryings {
+                program,
+                names,
+                mode,
+            } => {
+                let program = self.programs.name(program)?;
+                gl.transform_feedback_varyings(program, &varyings(&names), mode);
+            }
             Command::UseProgram { program } => {
                 gl.use_program(self.programs.name_or_none(program)?);
             }
             Command::ValidateProgram { program } => {
                 gl.validate_program(self.programs.name(program)?);
             }
+
+            Command::BeginQuery { target, query } => {
+                gl.begin_query(target, self.queries.name(query)?);
+            }
+            Command::BeginTransformFeedback { mode } => gl.begin_transform_feedback(mode),
+            Command::BindTransformFeedback { feedback } => {
+                let feedback = self.transform_feedbacks.name_or_none(feedback)?;
+                gl.bind_transform_feedback(gl::GL_TRANSFORM_FEEDBACK, feedback);
+            }
+            Command::CreateQuery { query } => self.queries.add(query, gl.create_query())?,
+            Command::CreateTransformFeedback { feedback } => {
+                let name = gl.create_transform_feedback();
+                self.transform_feedbacks.add(feedback, name)?;
+            }
+            Command::DeleteQuery { query } => gl.delete_query(self.queries.remove(query)?),
+            Command::DeleteSync { fence } => gl.delete_sync(self.fences.remove(fence)?),
+            Command::DeleteTransformFeedback { feedback } => {
+                gl.delete_transform_feedback(self.transform_feedbacks.remove(feedback)?);
+            }
+            Command::EndQuery { target } => gl.end_query(target),
+            Command::FenceSync { fence } => {
+                let name = gl.fence_sync(gl::GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+                self.fences.add(fence, name)?;
+            }
+            Command::ResumeTransformFeedback => gl.resume_transform_feedback(),
 
             Command::BindFramebuffer {
                 target,
@@ -943,6 +1009,22 @@ impl Made {
         } else {
             self.errors.remove(0)
         }
+    }
+
+    /// What came of `awaited`, if the GPU is done with it. That is begun with, if it wasn't:
+    /// else it would never be.
+    fn is_done(&self, gl: &mut Current<'_>, awaited: Awaited) -> Result<Option<u32>, Over> {
+        Ok(match awaited {
+            Awaited::Query(query) => {
+                let query = self.queries.name(query)?;
+                let is_done = gl.get_query_parameter(query, gl::GL_QUERY_RESULT_AVAILABLE) != 0;
+                is_done.then(|| gl.get_query_parameter(query, gl::GL_QUERY_RESULT))
+            }
+            Awaited::Fence(fence) => {
+                let fence = self.fences.name(fence)?;
+                came_of_waiting(gl.client_wait_sync(fence, gl::GL_SYNC_FLUSH_COMMANDS_BIT, 0))
+            }
+        })
     }
 
     fn integers(

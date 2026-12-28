@@ -3,7 +3,9 @@
 //! member draws goes to the GPU process at the end of the task; what it asks is waited for, if
 //! it isn't known here.
 
+pub(crate) mod awaited;
 pub(crate) mod extension;
+pub(crate) mod feedback;
 pub(crate) mod framebuffer;
 pub(crate) mod texture;
 pub(crate) mod webgl2;
@@ -17,7 +19,8 @@ use elise::{Gc, Persistent};
 use gfx::{AlphaType, Size};
 use webgl::gl;
 use webgl::object::{
-    Buffer, Framebuffer, Program, Renderbuffer, Sampler, Shader, Texture, VertexArray,
+    Buffer, FenceSync, Framebuffer, Program, Query, Renderbuffer, Sampler, Shader, Texture,
+    TransformFeedback, VertexArray,
 };
 use webgl::{
     ActiveInfo, Attributes, Command, Created, Extension, Gpu, NoContext, Parameter, Plain,
@@ -202,8 +205,8 @@ pub(crate) fn attributes(
 const CHECKED: &str = "an argument's interface was checked";
 
 macro_rules! checked {
-    ($($name:ident is $kind:ident;)*) => {$(
-        fn $name<'gc>(cx: &ApiCx<'_, 'gc>, object: Object<'gc>) -> &'gc $kind {
+    ($($name:ident is $kind:ident($of:ident);)*) => {$(
+        fn $name<'gc>(cx: &ApiCx<'_, 'gc>, object: Object<'gc>) -> &'gc $of {
             match cx.webgl_object_kind(object) {
                 WebGlObjectKind::$kind(object) => object,
                 _ => unreachable!("{CHECKED}"),
@@ -213,14 +216,17 @@ macro_rules! checked {
 }
 
 checked! {
-    buffer_of is Buffer;
-    framebuffer_of is Framebuffer;
-    program_of is Program;
-    renderbuffer_of is Renderbuffer;
-    sampler_of is Sampler;
-    shader_of is Shader;
-    texture_of is Texture;
-    vertex_array_of is VertexArray;
+    buffer_of is Buffer(Buffer);
+    framebuffer_of is Framebuffer(Framebuffer);
+    program_of is Program(Program);
+    query_of is Query(Query);
+    renderbuffer_of is Renderbuffer(Renderbuffer);
+    sampler_of is Sampler(Sampler);
+    shader_of is Shader(Shader);
+    sync_of is Sync(FenceSync);
+    texture_of is Texture(Texture);
+    transform_feedback_of is TransformFeedback(TransformFeedback);
+    vertex_array_of is VertexArray(VertexArray);
 }
 
 fn run<'gc>(cx: &ApiCx<'_, 'gc>, this: Context<'gc>, command: &Command<'_>) {

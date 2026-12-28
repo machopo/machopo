@@ -3,8 +3,10 @@
 //! is bound is kept though a page let go of it. (`webgl`'s own tests have its errors and
 //! its batches; `shell`'s one that ANGLE draws with.)
 
+mod awaited;
 mod buffers;
 mod extensions;
+mod feedback;
 mod framebuffers;
 mod loss;
 mod programs;
@@ -21,8 +23,8 @@ use canvas::bitmap::{
 };
 use dom_api::{ClassicScript, EngineSettings, ScriptEngine};
 use protocol::webgl::{
-    ActiveInfo, Blocks, BytesOf, Extension, Log, MAX_BATCH_BYTES, Numbers, Pixels, PixelsOf,
-    Texels, Text, UniformBlock, UniformPlace, WebGlContextId, commands,
+    ActiveInfo, Awaited, Blocks, BytesOf, Extension, Log, MAX_BATCH_BYTES, Numbers, Pixels,
+    PixelsOf, Texels, Text, UniformBlock, UniformPlace, WebGlContextId, commands,
 };
 use protocol::{BoundedBigBuffer, BoundedString, BoundedVec};
 use webgl::{
@@ -50,6 +52,8 @@ struct Process {
     without: Vec<Extension>,
     /// Whoever asks for pixels loses its context, and no other does.
     has_no_pixels: bool,
+    /// What the GPU is done with, and what came of that.
+    done: Vec<(Awaited, u32)>,
 }
 
 /// Those of `which` of something drawn that is 3 pixels wide and 2 high: their bytes are 1,
@@ -113,6 +117,14 @@ impl Gpu for Fake {
                 let numbers: Vec<_> = values.as_chunks().0.iter().map(number).collect();
                 let by_row = if is_transposed { " by row" } else { "" };
                 format!("{kind:?} at {location}{by_row}: {}", numbers.join(" "))
+            }
+            Command::TransformFeedbackVaryings {
+                program,
+                names,
+                mode,
+            } => {
+                let names = str::from_utf8(&names).unwrap();
+                format!("{program:?} writes {names:?} {mode}")
             }
             command => format!("{command:?}"),
         });
@@ -186,6 +198,15 @@ impl Gpu for Fake {
                     bytes.map(|bytes: Vec<u8>| BoundedBigBuffer::try_new(bytes).unwrap()),
                 )
             }
+            Question::Done(all) => {
+                process.told.push(format!("done {:?}", &all[..]));
+                let done = all.iter().map(|which| {
+                    let mut done = process.done.iter();
+                    done.find(|(one, _)| one == which).map(|(_, came)| *came)
+                });
+                let done = done.collect();
+                Answer::Done(BoundedVec::try_new(done).unwrap())
+            }
             Question::IsCompiled(_) | Question::IsLinked(_) => Answer::IsDone(is_ok),
             Question::Text(of) => Answer::Text(Text::new(&format!("{of:?}"))),
             // `BLEND`.
@@ -207,6 +228,11 @@ impl Gpu for Fake {
                     active("turn", 0x8B5C, 1, 5),
                     active("picture", 0x8B5E, 1, 6),
                     active("how", 0x8B65, 1, 7),
+                ];
+                // To a buffer each.
+                let varyings = vec![
+                    active("moved", 0x8B50, 1, -1),
+                    active("whole", 0x1404, 1, -1),
                 ];
                 let own = UniformPlace {
                     block: -1,
@@ -238,6 +264,8 @@ impl Gpu for Fake {
                     uniforms: BoundedVec::try_new(uniforms).unwrap(),
                     places: BoundedVec::try_new(vec![own, own, own, its]).unwrap(),
                     blocks: BoundedVec::try_new(vec![block]).unwrap(),
+                    varyings: BoundedVec::try_new(varyings).unwrap(),
+                    varyings_mode: 0x8C8D,
                 })
             }
         })

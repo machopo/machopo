@@ -277,6 +277,41 @@ pub const UNSIGNED_SHORT: u32 = 0x1403;
 pub const VERTEX_ARRAY_BINDING: u32 = 0x85B5;
 pub const VERTEX_ATTRIB_ARRAY_DIVISOR: u32 = 0x88FE;
 
+// What WebGL 2 has besides, of what the GPU tells once it is done, and of transform feedback.
+pub const ALREADY_SIGNALED: u32 = 0x911A;
+pub const ANY_SAMPLES_PASSED: u32 = 0x8C2F;
+pub const ANY_SAMPLES_PASSED_CONSERVATIVE: u32 = 0x8D6A;
+pub const CONDITION_SATISFIED: u32 = 0x911C;
+pub const CURRENT_QUERY: u32 = 0x8865;
+pub const INTERLEAVED_ATTRIBS: u32 = 0x8C8C;
+pub const LINES: u32 = 0x0001;
+pub const MAX_CLIENT_WAIT_TIMEOUT_WEBGL: u32 = 0x9247;
+pub const OBJECT_TYPE: u32 = 0x9112;
+pub const POINTS: u32 = 0x0000;
+pub const QUERY_RESULT: u32 = 0x8866;
+pub const QUERY_RESULT_AVAILABLE: u32 = 0x8867;
+pub const SEPARATE_ATTRIBS: u32 = 0x8C8D;
+pub const SIGNALED: u32 = 0x9119;
+pub const SYNC_CONDITION: u32 = 0x9113;
+pub const SYNC_FENCE: u32 = 0x9116;
+pub const SYNC_FLAGS: u32 = 0x9115;
+pub const SYNC_FLUSH_COMMANDS_BIT: u32 = 0x0000_0001;
+pub const SYNC_GPU_COMMANDS_COMPLETE: u32 = 0x9117;
+pub const SYNC_STATUS: u32 = 0x9114;
+pub const TIMEOUT_EXPIRED: u32 = 0x911B;
+pub const TRANSFORM_FEEDBACK: u32 = 0x8E22;
+pub const TRANSFORM_FEEDBACK_ACTIVE: u32 = 0x8E24;
+pub const TRANSFORM_FEEDBACK_BINDING: u32 = 0x8E25;
+pub const TRANSFORM_FEEDBACK_BUFFER_MODE: u32 = 0x8C7F;
+pub const TRANSFORM_FEEDBACK_BUFFER_SIZE: u32 = 0x8C85;
+pub const TRANSFORM_FEEDBACK_BUFFER_START: u32 = 0x8C84;
+pub const TRANSFORM_FEEDBACK_PAUSED: u32 = 0x8E23;
+pub const TRANSFORM_FEEDBACK_PRIMITIVES_WRITTEN: u32 = 0x8C88;
+pub const TRANSFORM_FEEDBACK_VARYINGS: u32 = 0x8C83;
+pub const TRIANGLES: u32 = 0x0004;
+pub const UNSIGNALED: u32 = 0x9118;
+pub const WAIT_FAILED: u32 = 0x911D;
+
 // What WebGL 2 has besides, of textures, framebuffers and renderbuffers, and of pixels.
 pub const BYTE: u32 = 0x1400;
 pub const COLOR: u32 = 0x1800;

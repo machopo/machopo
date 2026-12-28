@@ -255,8 +255,12 @@ impl Context {
                 Limit::Floats(floats) => Parameter::Floats(floats.to_vec()),
             };
         }
-        if let Some(kept) = self.kept_parameter(name) {
+        let of_writing = self.writing.parameter(name).filter(|_| self.is_2());
+        if let Some(kept) = of_writing.or_else(|| self.kept_parameter(name)) {
             return kept;
+        }
+        if name == gl::MAX_CLIENT_WAIT_TIMEOUT_WEBGL && self.is_2() {
+            return Parameter::Long(0);
         }
         if name == gl::COMPRESSED_TEXTURE_FORMATS {
             return Parameter::Enums(self.compressed_formats());

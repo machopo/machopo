@@ -54,6 +54,8 @@ gl.clear(gl::GL_COLOR_BUFFER_BIT);
 | `extensions.rs` | 打開之前叫不動，打開之後照做：畫很多次、一次畫好幾個（清單不一樣長時照最短的）、vertex array、一次畫到好幾張、一塊一塊壓縮的 texture |
 | `webgl2.rs` | 只有 WebGL 2 有的：整數的輸入和輸出、不是正方形的矩陣、照範圍畫、緩衝區互相複製和讀回來、從緩衝區讀的 uniform、64 位元的數字 |
 | `framebuffers.rs` | 只有 WebGL 2 有的：讀一個、畫另一個，兩個之間複製，好幾個取樣的 renderbuffer，texture 的一層，每一張各自填滿，讀到緩衝區裡，說哪些不用留著 |
+| `queries.rs` | 只有 WebGL 2 有的：有沒有畫到東西，GPU 做到哪裡了（fence），沒有的編號是錯誤 |
+| `feedback.rs` | 只有 WebGL 2 有的：vertex shader 寫到緩衝區裡的數字（transform feedback），暫停時不寫，寫不下是錯誤 |
 | `volumes.rs` | 有好幾層的 texture，像素在陣列裡和在緩衝區裡（一塊一塊壓縮的也是），一次要好每一級的大小，sampler |
 | `contexts.rs` | 交錯著畫、一個關掉、拿別人的編號：都不影響別的 context |
 | `refused.rs` | 太短的 slice、程式自己的位址、沒有的編號、讀過緩衝區的結尾、WebGL 沒有的 |

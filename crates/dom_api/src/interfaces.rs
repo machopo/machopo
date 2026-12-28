@@ -84,10 +84,11 @@ use crate::typed::{
     Uint32ListPart, UnrestrictedDouble, UnrestrictedFloat, VideoFrameRequestCallback, ViewObject,
     ViewPart, VisualViewportObject, WakeLockSentinelObject, WebGlBufferObject,
     WebGlContextEventObject, WebGlFramebufferObject, WebGlParameter, WebGlProgramObject,
-    WebGlRenderbufferObject, WebGlSamplerObject, WebGlShaderObject, WebGlTextureObject,
-    WebGlVertexArrayObject, WebGlVertexArrayObjectOes, WebIdlFloat, WebSocketObject,
-    WebSocketProtocolsArg, WebSocketSendData, WhatToShow, WheelEventObject, WindowProxy,
-    WorkerObject, XhrEventTargetObject, XhrObject, XhrResponse, XhrUploadObject,
+    WebGlQueryObject, WebGlRenderbufferObject, WebGlSamplerObject, WebGlShaderObject,
+    WebGlSyncObject, WebGlTextureObject, WebGlTransformFeedbackObject, WebGlVertexArrayObject,
+    WebGlVertexArrayObjectOes, WebIdlFloat, WebSocketObject, WebSocketProtocolsArg,
+    WebSocketSendData, WhatToShow, WheelEventObject, WindowProxy, WorkerObject,
+    XhrEventTargetObject, XhrObject, XhrResponse, XhrUploadObject,
 };
 use crate::window::NavigationUrl;
 use crate::{
@@ -7207,6 +7208,14 @@ crate::declare! {
             height: i32,
             depth: i32,
         ) = webgl::tex_storage_3d;
+        method createQuery() -> WebGLQuery = webgl::awaited::create_query;
+        method deleteQuery(query: Option<WebGLQuery>) = webgl::awaited::delete_query;
+        method isQuery(query: Option<WebGLQuery>) -> bool = webgl::awaited::is_query;
+        method beginQuery(target: u32, query: WebGLQuery) = webgl::awaited::begin_query;
+        method endQuery(target: u32) = webgl::awaited::end_query;
+        method getQuery(target: u32, pname: u32) -> WebGlParameter = webgl::awaited::get_query;
+        method getQueryParameter(query: WebGLQuery, pname: u32) -> WebGlParameter =
+            webgl::awaited::get_query_parameter;
         method createSampler() -> WebGLSampler = webgl::texture::create_sampler;
         method deleteSampler(sampler: Option<WebGLSampler>) = webgl::texture::delete_sampler;
         method isSampler(sampler: Option<WebGLSampler>) -> bool = webgl::texture::is_sampler;
@@ -7217,6 +7226,38 @@ crate::declare! {
             webgl::texture::sampler_parameter_f;
         method getSamplerParameter(sampler: WebGLSampler, pname: u32) -> WebGlParameter =
             webgl::texture::get_sampler_parameter;
+        method fenceSync(condition: u32, flags: u32) -> Option<WebGLSync> =
+            webgl::awaited::fence_sync;
+        method isSync(sync: Option<WebGLSync>) -> bool = webgl::awaited::is_sync;
+        method deleteSync(sync: Option<WebGLSync>) = webgl::awaited::delete_sync;
+        method clientWaitSync(sync: WebGLSync, flags: u32, timeout: LongLong) -> u32 =
+            webgl::awaited::client_wait_sync;
+        method waitSync(sync: WebGLSync, flags: u32, timeout: LongLong) =
+            webgl::awaited::wait_sync;
+        method getSyncParameter(sync: WebGLSync, pname: u32) -> WebGlParameter =
+            webgl::awaited::get_sync_parameter;
+        method createTransformFeedback() -> WebGLTransformFeedback =
+            webgl::feedback::create_transform_feedback;
+        method deleteTransformFeedback(feedback: Option<WebGLTransformFeedback>) =
+            webgl::feedback::delete_transform_feedback;
+        method isTransformFeedback(feedback: Option<WebGLTransformFeedback>) -> bool =
+            webgl::feedback::is_transform_feedback;
+        method bindTransformFeedback(target: u32, feedback: Option<WebGLTransformFeedback>) =
+            webgl::feedback::bind_transform_feedback;
+        method beginTransformFeedback(primitiveMode: u32) =
+            webgl::feedback::begin_transform_feedback;
+        method endTransformFeedback() = webgl::end_transform_feedback;
+        method transformFeedbackVaryings(
+            program: WebGLProgram,
+            varyings: StringSequence,
+            bufferMode: u32,
+        ) = webgl::feedback::transform_feedback_varyings;
+        method getTransformFeedbackVarying(
+            program: WebGLProgram,
+            index: u32,
+        ) -> Option<WebGLActiveInfo> = webgl::feedback::get_transform_feedback_varying;
+        method pauseTransformFeedback() = webgl::pause_transform_feedback;
+        method resumeTransformFeedback() = webgl::feedback::resume_transform_feedback;
         method bindBufferBase(target: u32, index: u32, buffer: Option<WebGLBuffer>) =
             webgl::webgl2::bind_buffer_base;
         method bindBufferRange(
@@ -7525,6 +7566,9 @@ crate::declare! {
     interface WebGLProgram : WebGLObject [type = WebGlProgramObject] {}
 
     #[exposed(Window, Worker)]
+    interface WebGLQuery : WebGLObject [type = WebGlQueryObject] {}
+
+    #[exposed(Window, Worker)]
     interface WebGLRenderbuffer : WebGLObject [type = WebGlRenderbufferObject] {}
 
     #[exposed(Window, Worker)]
@@ -7534,7 +7578,13 @@ crate::declare! {
     interface WebGLShader : WebGLObject [type = WebGlShaderObject] {}
 
     #[exposed(Window, Worker)]
+    interface WebGLSync : WebGLObject [type = WebGlSyncObject] {}
+
+    #[exposed(Window, Worker)]
     interface WebGLTexture : WebGLObject [type = WebGlTextureObject] {}
+
+    #[exposed(Window, Worker)]
+    interface WebGLTransformFeedback : WebGLObject [type = WebGlTransformFeedbackObject] {}
 
     #[exposed(Window, Worker)]
     interface WebGLVertexArrayObject : WebGLObject [type = WebGlVertexArrayObject] {}

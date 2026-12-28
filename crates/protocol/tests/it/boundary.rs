@@ -42,10 +42,11 @@ use protocol::viz::{
 };
 use protocol::webdriver::WebDriverCommand;
 use protocol::webgl::{
-    ActiveInfo, Answer, BytesOf, Command, Compiled, Created, DrawingBufferAttributes, Extension,
-    FromWebGl, Limits, Linked, Log, MAX_BATCH_BYTES, Numbers, Pixels, PixelsOf, ProgramId,
-    Question, ShaderId, Text, TextOf, ToWebGl, UniformBlock, UniformPlace, WebGl2Limits,
-    WebGlClientMsg, WebGlContextId, WebGlMsg, WebGlPictureId, WebGlVersion, commands, push,
+    ActiveInfo, Answer, Awaited, BytesOf, Command, Compiled, Created, DrawingBufferAttributes,
+    Extension, FromWebGl, Limits, Linked, Log, MAX_BATCH_BYTES, Numbers, Pixels, PixelsOf,
+    ProgramId, QueryId, Question, ShaderId, SyncId, Text, TextOf, ToWebGl, UniformBlock,
+    UniformPlace, WebGl2Limits, WebGlClientMsg, WebGlContextId, WebGlMsg, WebGlPictureId,
+    WebGlVersion, commands, push,
 };
 use protocol::websocket::{WebSocketClientEvent, WebSocketHostRequest};
 use protocol::{
@@ -286,6 +287,13 @@ fn what_a_webgl_context_is_sent_and_says_round_trips() {
             offset: i64::MIN,
             bytes: u32::MAX,
         })),
+        WebGlMsg::Ask(Question::Done(
+            BoundedVec::try_new(vec![
+                Awaited::Query(QueryId(u32::MAX)),
+                Awaited::Fence(SyncId(4)),
+            ])
+            .unwrap(),
+        )),
         WebGlMsg::Ask(Question::Pixels(PixelsOf {
             x: i32::MIN,
             y: -1,
@@ -312,13 +320,17 @@ fn what_a_webgl_context_is_sent_and_says_round_trips() {
             assert_eq!(read, [Ok(cleared)]);
         }
     }
-    let [attribute, uniform] =
-        [("position", 1, 0), ("lights[0].at", 4, -1)].map(|(name, size, location)| ActiveInfo {
-            name: BoundedString::try_new(name).unwrap(),
-            kind: 0x8B50,
-            size,
-            location,
-        });
+    let [attribute, uniform, varying] = [
+        ("position", 1, 0),
+        ("lights[0].at", 4, -1),
+        ("moved", 1, -1),
+    ]
+    .map(|(name, size, location)| ActiveInfo {
+        name: BoundedString::try_new(name).unwrap(),
+        kind: 0x8B50,
+        size,
+        location,
+    });
     let created = Created {
         limits: Limits {
             max_viewport_dims: [32768, 16384],
@@ -374,8 +386,13 @@ fn what_a_webgl_context_is_sent_and_says_round_trips() {
             uniforms: BoundedVec::try_new(vec![uniform]).unwrap(),
             places: BoundedVec::try_new(vec![place]).unwrap(),
             blocks: BoundedVec::try_new(vec![block]).unwrap(),
+            varyings: BoundedVec::try_new(vec![varying]).unwrap(),
+            varyings_mode: 0x8C8D,
         })),
         WebGlClientMsg::Answer(Answer::BufferBytes(None)),
+        WebGlClientMsg::Answer(Answer::Done(
+            BoundedVec::try_new(vec![None, Some(u32::MAX)]).unwrap(),
+        )),
         WebGlClientMsg::Answer(Answer::BufferBytes(Some(
             BoundedBigBuffer::try_new(vec![3, 2, 1]).unwrap(),
         ))),

@@ -253,6 +253,8 @@ fn a_uniforms_numbers_go_as_they_are() {
                 uniforms: BoundedVec::try_new(uniforms).unwrap(),
                 places: BoundedVec::new(),
                 blocks: BoundedVec::new(),
+                varyings: BoundedVec::new(),
+                varyings_mode: 0,
             }))
         }
         fn loss(&self) -> Option<Loss> {

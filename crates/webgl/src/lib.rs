@@ -19,9 +19,11 @@
     )
 )]
 
+mod awaited;
 mod blocks;
 mod buffer;
 mod extension;
+mod feedback;
 mod formats;
 mod framebuffer;
 pub mod gl;
@@ -49,10 +51,13 @@ pub use protocol::webgl::{
 };
 use protocol::webgl::{FramebufferId, MAX_BATCH_BYTES, RenderbufferId, push};
 
+pub use crate::awaited::Counted;
+use crate::awaited::Waiting;
 pub use crate::blocks::Blocks;
 use crate::buffer::PixelBuffers;
 use crate::extension::Has;
 pub use crate::extension::List;
+use crate::feedback::Writing;
 pub use crate::formats::ArrayKind;
 pub use crate::framebuffer::{Area, Attached, ReadBack, values_to_clear};
 pub use crate::loss::Loss;
@@ -180,6 +185,8 @@ pub struct Context {
     renderbuffer: Option<RenderbufferId>,
     pixel_store: PixelStore,
     pixel_buffers: PixelBuffers,
+    awaited: Waiting,
+    writing: Writing,
     /// Of the attributes that no buffer is read for, those that were set to whole numbers
     /// last, by whether these have a sign.
     whole_attributes: BTreeMap<u32, bool>,
@@ -226,6 +233,8 @@ impl Context {
             renderbuffer: None,
             pixel_store: PixelStore::default(),
             pixel_buffers: PixelBuffers::default(),
+            awaited: Waiting::default(),
+            writing: Writing::default(),
             whole_attributes: BTreeMap::new(),
             extensions: Has {
                 supported: extensions,
@@ -315,12 +324,17 @@ impl Context {
         }
     }
 
-    /// Sends what it has: before the page waits for something, and at the end of a task
-    /// that called it.
+    /// A task is over that called it: what it had to do is sent.
+    pub fn end_task(&mut self) {
+        self.send();
+        self.awaited.end_task();
+    }
+
+    /// Sends what it has: before the page waits for something, too.
     pub fn send(&mut self) {
         // What the page can't reach any more can't be used after this.
-        for command in self.let_go.take() {
-            self.run(&command);
+        for (number, delete) in self.let_go.take() {
+            self.forget(number, delete);
         }
         let batch = std::mem::take(&mut self.batch);
         if batch.is_empty() || self.is_lost_now() {
@@ -340,7 +354,9 @@ impl Context {
                 self.has_capability(capability)
             }
             Plain::ActiveTexture { unit } => self.set_active_unit(unit),
+            Plain::EndTransformFeedback {} => self.end_transform_feedback(),
             Plain::GenerateMipmap { target } => self.has_texture(target),
+            Plain::PauseTransformFeedback {} => self.pause_transform_feedback(),
             Plain::RenderbufferStorage {
                 target,
                 ref mut internal_format,
@@ -446,6 +462,11 @@ impl Context {
     /// lost.
     fn wait<T>(&mut self, f: impl FnOnce(&dyn Gpu) -> Option<T>) -> Option<T> {
         self.send();
+        self.wait_for(f)
+    }
+
+    /// As [`wait`](Self::wait), of whoever has sent all before.
+    fn wait_for<T>(&mut self, f: impl FnOnce(&dyn Gpu) -> Option<T>) -> Option<T> {
         let gpu = self.gpu.as_deref().ok()?;
         let result = f(gpu);
         if result.is_none() {

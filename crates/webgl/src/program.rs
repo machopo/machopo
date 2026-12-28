@@ -143,7 +143,7 @@ impl Context {
 
     /// `linkProgram`: the page goes on meanwhile.
     pub fn link_program(&mut self, program: &Program) {
-        if self.may_use_program(program) {
+        if self.may_use_program(program) && self.may_link(program.id()) {
             program.linked.take();
             program.link.set(self.links.get_next());
             self.run(&Command::LinkProgram {
@@ -206,6 +206,13 @@ impl Context {
             gl::ACTIVE_UNIFORM_BLOCKS if self.is_2() => {
                 self.count(program, |linked| linked.blocks.len())
             }
+            gl::TRANSFORM_FEEDBACK_VARYINGS if self.is_2() => {
+                self.count(program, |linked| linked.varyings.len())
+            }
+            gl::TRANSFORM_FEEDBACK_BUFFER_MODE if self.is_2() => {
+                let mode = self.linked(program, |linked| linked.varyings_mode);
+                mode.map_or(Parameter::None, Parameter::Enum)
+            }
             _ => {
                 self.fail(gl::INVALID_ENUM);
                 Parameter::None
@@ -229,7 +236,7 @@ impl Context {
         self.active(program, index, |linked| &linked.uniforms)
     }
 
-    fn active(
+    pub(crate) fn active(
         &mut self,
         program: &Program,
         index: u32,
@@ -409,6 +416,9 @@ impl Context {
                 self.fail(gl::INVALID_OPERATION);
                 return false;
             }
+        }
+        if !self.may_change_program() {
+            return false;
         }
         // Pages say so again and again.
         if program.map(Program::id) == before.map(Program::id) {

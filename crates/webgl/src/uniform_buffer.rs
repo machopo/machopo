@@ -36,9 +36,13 @@ impl Context {
         if !self.may_bind(buffer) || self.offset(offset).is_none() || self.offset(size).is_none() {
             return false;
         }
-        let limits = self.limits_2.as_ref();
-        let alignment = limits.map_or(1, |limits| limits.uniform_buffer_offset_alignment);
-        let is_aligned = offset.checked_rem(alignment.into()) == Some(0);
+        let is_aligned = if target == gl::TRANSFORM_FEEDBACK_BUFFER {
+            offset % 4 == 0 && size % 4 == 0
+        } else {
+            let limits = self.limits_2.as_ref();
+            let alignment = limits.map_or(1, |limits| limits.uniform_buffer_offset_alignment);
+            offset.checked_rem(alignment.into()) == Some(0)
+        };
         if buffer.is_some() && (!is_aligned || size == 0) {
             self.fail(gl::INVALID_VALUE);
             return false;
@@ -58,17 +62,29 @@ impl Context {
     }
 
     fn may_bind_indexed(&mut self, target: u32, index: u32, buffer: Option<&Buffer>) -> bool {
-        if target != gl::UNIFORM_BUFFER {
-            self.fail(gl::INVALID_ENUM);
-            return false;
-        }
-        self.has_uniform_binding(index) && self.may_have(target, buffer)
+        let is_right = match target {
+            gl::TRANSFORM_FEEDBACK_BUFFER => self.may_bind_for_feedback(index),
+            gl::UNIFORM_BUFFER => self.has_uniform_binding(index),
+            _ => {
+                self.fail(gl::INVALID_ENUM);
+                false
+            }
+        };
+        is_right && self.may_have(target, buffer)
     }
 
     /// Whether a buffer can be bound for uniforms as the `index`th, which is wrong if not.
     pub fn has_uniform_binding(&mut self, index: u32) -> bool {
         let limits = self.limits_2.as_ref();
-        let count = limits.map_or(0, |limits| limits.max_uniform_buffer_bindings);
+        self.is_below(
+            index,
+            limits.map(|limits| limits.max_uniform_buffer_bindings),
+        )
+    }
+
+    /// Whether `index` is one of so many, which is wrong if not. WebGL 1 has none.
+    pub(crate) fn is_below(&mut self, index: u32, count: Option<i32>) -> bool {
+        let count = count.unwrap_or(0);
         let is_one = i32::try_from(index).is_ok_and(|index| index < count);
         if !is_one {
             self.fail(gl::INVALID_VALUE);
@@ -78,11 +94,17 @@ impl Context {
 
     /// `getIndexedParameter`, but for the buffer, which its page has.
     pub fn indexed_parameter(&mut self, name: u32, index: u32) -> Parameter {
-        if !matches!(name, gl::UNIFORM_BUFFER_START | gl::UNIFORM_BUFFER_SIZE) {
-            self.fail(gl::INVALID_ENUM);
-            return Parameter::None;
-        }
-        if !self.has_uniform_binding(index) {
+        let is_one = match name {
+            gl::TRANSFORM_FEEDBACK_BUFFER_SIZE | gl::TRANSFORM_FEEDBACK_BUFFER_START => {
+                self.has_feedback_binding(index)
+            }
+            gl::UNIFORM_BUFFER_SIZE | gl::UNIFORM_BUFFER_START => self.has_uniform_binding(index),
+            _ => {
+                self.fail(gl::INVALID_ENUM);
+                false
+            }
+        };
+        if !is_one {
             return Parameter::None;
         }
         self.asked(Numbers::OfIndexed { name, index }, &Kind::Number)

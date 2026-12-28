@@ -9394,14 +9394,20 @@ webgl_objects! {
     WebGlFramebufferObject is Framebuffer(_);
     /// `WebGLProgram`'s.
     WebGlProgramObject is Program(_);
+    /// `WebGLQuery`'s.
+    WebGlQueryObject is Query(_);
     /// `WebGLRenderbuffer`'s.
     WebGlRenderbufferObject is Renderbuffer(_);
     /// `WebGLSampler`'s.
     WebGlSamplerObject is Sampler(_);
     /// `WebGLShader`'s.
     WebGlShaderObject is Shader(_);
+    /// `WebGLSync`'s.
+    WebGlSyncObject is Sync(_);
     /// `WebGLTexture`'s.
     WebGlTextureObject is Texture(_);
+    /// `WebGLTransformFeedback`'s.
+    WebGlTransformFeedbackObject is TransformFeedback(_);
     /// `WebGLVertexArrayObject`'s.
     WebGlVertexArrayObject is VertexArray(array) if array.version() == WebGlVersion::Two;
     /// `WebGLVertexArrayObjectOES`'s.
@@ -12260,6 +12266,9 @@ pub fn interface_of<'gc>(cx: &ApiCx<'_, 'gc>, object: ObjectRef<'gc>) -> usize {
             dom::WebGlObjectKind::Program(_) => {
                 const { crate::declare::interface_index("WebGLProgram") }
             }
+            dom::WebGlObjectKind::Query(_) => {
+                const { crate::declare::interface_index("WebGLQuery") }
+            }
             dom::WebGlObjectKind::Renderbuffer(_) => {
                 const { crate::declare::interface_index("WebGLRenderbuffer") }
             }
@@ -12269,8 +12278,12 @@ pub fn interface_of<'gc>(cx: &ApiCx<'_, 'gc>, object: ObjectRef<'gc>) -> usize {
             dom::WebGlObjectKind::Shader(_) => {
                 const { crate::declare::interface_index("WebGLShader") }
             }
+            dom::WebGlObjectKind::Sync(_) => const { crate::declare::interface_index("WebGLSync") },
             dom::WebGlObjectKind::Texture(_) => {
                 const { crate::declare::interface_index("WebGLTexture") }
+            }
+            dom::WebGlObjectKind::TransformFeedback(_) => {
+                const { crate::declare::interface_index("WebGLTransformFeedback") }
             }
             dom::WebGlObjectKind::VertexArray(array) => match array.version() {
                 WebGlVersion::One => {

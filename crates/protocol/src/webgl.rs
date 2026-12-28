@@ -19,8 +19,9 @@ use gfx::Size;
 use serde::{Deserialize, Serialize};
 
 pub use command::{BadCommand, Blocks, ClearValues, Command, Commands, Data, NoRoom, Part};
-pub use command::{BufferId, FramebufferId, ProgramId, RenderbufferId, SamplerId, ShaderId};
+pub use command::{BufferId, FramebufferId, ProgramId, QueryId, RenderbufferId, SamplerId};
 pub use command::{PixelStoreParams, Plain, Texels, TextureId, UniformKind, VertexArrayId};
+pub use command::{ShaderId, SyncId, TransformFeedbackId};
 pub use command::{commands, push};
 pub use extension::{Extension, Extensions};
 pub use limits::{Limit, Limits, ReadLimits, WebGl2Limits};
@@ -74,6 +75,14 @@ const MAX_UNIFORMS: usize = 32 << 10;
 /// The most blocks of uniforms of a program that a page hears of: ANGLE has at most 60 for
 /// both shaders.
 const MAX_UNIFORM_BLOCKS: usize = 64;
+
+/// The most outputs that a program's vertex shader writes to buffers: as many numbers as
+/// ANGLE has go to one, and to several fewer.
+pub const MAX_VARYINGS: usize = 128;
+
+/// How many queries and fences are asked for at a time: if a page awaits more, another
+/// question is.
+pub const MAX_AWAITED: usize = 1024;
 
 /// The most of a text that a page hears that is neither a name nor what was said of its own
 /// source: a shader as the driver takes it is several times as long as that was.
@@ -214,6 +223,16 @@ pub enum Question {
     },
     /// `getBufferSubData`: once the GPU has written them.
     BufferBytes(BytesOf),
+    /// Which of them the GPU is done with, which isn't waited for.
+    Done(BoundedVec<Awaited, MAX_AWAITED>),
+}
+
+/// What the GPU is done with at a time that nobody can say before.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, MaxWireLen)]
+pub enum Awaited {
+    /// One that was ended: what it counted.
+    Query(QueryId),
+    Fence(SyncId),
 }
 
 /// Which bytes a page asks for, of the buffer that is bound to `target`.
@@ -340,6 +359,9 @@ pub enum Answer {
     /// As many as were asked for ([`BytesOf::bytes`]): none if the buffer hasn't all of
     /// them, or there is no buffer.
     BufferBytes(Option<BoundedBigBuffer<MAX_READ_BYTES>>),
+    /// Of each that was asked for, in their order, what a query counted, and of a fence any
+    /// number: none if the GPU isn't done with it.
+    Done(BoundedVec<Option<u32>, MAX_AWAITED>),
 }
 
 /// The pixels that a page asked for.
@@ -396,6 +418,11 @@ pub struct Linked {
     pub places: BoundedVec<UniformPlace, MAX_UNIFORMS>,
     /// Uniforms that are read from buffers, neither in WebGL 1.
     pub blocks: BoundedVec<UniformBlock, MAX_UNIFORM_BLOCKS>,
+    /// What its vertex shader writes to buffers, nor these
+    /// ([`Command::TransformFeedbackVaryings`]). They have no location.
+    pub varyings: BoundedVec<ActiveInfo, MAX_VARYINGS>,
+    /// Whether that goes to one, or each to its own.
+    pub varyings_mode: u32,
 }
 
 /// Where a uniform is in the buffer that its block is read from, in bytes. The numbers are -1
@@ -425,7 +452,7 @@ pub struct UniformBlock {
     pub uniforms: BoundedVec<u32, MAX_UNIFORMS>,
 }
 
-/// One of a program's attributes or uniforms (`WebGLActiveInfo`, and where it is).
+/// One of a program's attributes, uniforms or varyings (`WebGLActiveInfo`, and where it is).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, MaxWireLen)]
 pub struct ActiveInfo {
     /// With `[0]` at its end if it is an array.
@@ -434,7 +461,8 @@ pub struct ActiveInfo {
     pub kind: u32,
     /// How many of it there are, if it is an array.
     pub size: i32,
-    /// Less than 0 if it is one of OpenGL's own. The others of an array are behind it.
+    /// Less than 0 if it is one of OpenGL's own, or none that has one. The others of an array
+    /// are behind it.
     pub location: i32,
 }
 

@@ -1,5 +1,7 @@
+mod awaited;
 mod buffer;
 mod extension;
+mod feedback;
 mod framebuffer;
 mod framebuffer_2;
 mod loss;
@@ -13,7 +15,7 @@ use std::sync::{Mutex, MutexGuard};
 
 use protocol::BoundedVec;
 use protocol::webgl::{
-    ActiveInfo, BufferId, BytesOf, Log, MAX_DATA_BYTES, MAX_READ_BYTES, Numbers, PixelsOf,
+    ActiveInfo, Awaited, BufferId, BytesOf, Log, MAX_DATA_BYTES, MAX_READ_BYTES, Numbers, PixelsOf,
     ProgramId, Texels, Text, UniformBlock, UniformPlace, WebGlContextId, commands,
 };
 
@@ -34,6 +36,11 @@ struct Process {
     uniforms: Vec<(&'static str, u32, i32, i32)>,
     places: Vec<UniformPlace>,
     blocks: Vec<UniformBlock>,
+    /// What its vertex shader writes to buffers, by the name and the type, and how.
+    varyings: Vec<(&'static str, u32)>,
+    varyings_mode: u32,
+    /// What the GPU is done with, and what came of that.
+    done: Vec<(Awaited, u32)>,
     /// What is in the buffer that is read.
     buffer: Vec<u8>,
     fails_to_compile: bool,
@@ -213,6 +220,14 @@ impl Gpu for Fake {
                 let blocks = seen_blocks(blocks);
                 format!("CompressedTexSubImage {level} {at:?} {size:?} {format:#x} {blocks}")
             }
+            Command::TransformFeedbackVaryings {
+                program,
+                names,
+                mode,
+            } => {
+                let names = str::from_utf8(&names).unwrap();
+                format!("TransformFeedbackVaryings {program:?} {names:?} {mode:#x}")
+            }
             Command::MultiDraw {
                 mode,
                 kind,
@@ -282,6 +297,8 @@ impl Gpu for Fake {
             Question::Linked(_) => {
                 let attribute = active(("at", gl::FLOAT_VEC2, 1, 3));
                 let uniforms = process.uniforms.iter().copied().map(active).collect();
+                let varyings = process.varyings.iter();
+                let varyings = varyings.map(|(name, kind)| active((name, *kind, 1, -1)));
                 Answer::Linked(Linked {
                     is_ok,
                     is_valid: is_ok,
@@ -290,7 +307,16 @@ impl Gpu for Fake {
                     uniforms: BoundedVec::try_new(uniforms).unwrap(),
                     places: BoundedVec::try_new(process.places.clone()).unwrap(),
                     blocks: BoundedVec::try_new(process.blocks.clone()).unwrap(),
+                    varyings: BoundedVec::try_new(varyings.collect()).unwrap(),
+                    varyings_mode: process.varyings_mode,
                 })
+            }
+            Question::Done(all) => {
+                let done = all.iter().map(|which| {
+                    let mut done = process.done.iter();
+                    done.find(|(one, _)| one == which).map(|(_, came)| *came)
+                });
+                Answer::Done(BoundedVec::try_new(done.collect()).unwrap())
             }
             Question::BufferBytes(BytesOf { offset, bytes, .. }) => {
                 let start = usize::try_from(offset).unwrap();

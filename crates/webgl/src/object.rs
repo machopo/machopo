@@ -11,7 +11,9 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use protocol::webgl::{Command, Compiled, ShaderId};
 
+pub use crate::awaited::{FenceSync, Query};
 pub use crate::buffer::Buffer;
+pub use crate::feedback::TransformFeedback;
 pub use crate::framebuffer::{Framebuffer, Renderbuffer};
 pub use crate::program::{Program, UniformLocation};
 pub use crate::sampler::Sampler;
@@ -19,24 +21,26 @@ pub use crate::texture::Texture;
 pub use crate::vertex_array::VertexArray;
 use crate::{Answer, Context, Parameter, Question, gl};
 
+/// How the GPU process is told that an object is no more, by its number.
+pub(crate) type Delete = fn(u32) -> Command<'static>;
+
 /// Those that a page let go of without deleting them, for the context to delete.
 // Shared by a context and its objects: a GC frees those on a thread of its own.
 #[derive(Default)]
-pub(crate) struct LetGo(Mutex<Vec<Command<'static>>>);
+pub(crate) struct LetGo(Mutex<Vec<(u32, Delete)>>);
 
 impl LetGo {
-    pub(crate) fn take(&self) -> Vec<Command<'static>> {
+    pub(crate) fn take(&self) -> Vec<(u32, Delete)> {
         std::mem::take(&mut *self.0.lock().unwrap_or_else(PoisonError::into_inner))
     }
 }
 
 /// What the kinds have in common.
 pub struct Object {
-    /// The number of its kind that it has in the GPU process.
+    /// Which it is in the GPU process: no other of its context's has that number.
     pub(crate) number: u32,
     let_go: Arc<LetGo>,
-    /// How the GPU process is told that it is no more.
-    delete: fn(u32) -> Command<'static>,
+    delete: Delete,
     /// How many have it that keep it though it is deleted.
     held: Cell<u32>,
     /// The page deleted it.
@@ -46,7 +50,7 @@ pub struct Object {
 }
 
 impl Object {
-    pub(crate) fn new(context: &mut Context, delete: fn(u32) -> Command<'static>) -> Self {
+    pub(crate) fn new(context: &mut Context, delete: Delete) -> Self {
         Self {
             number: context.numbers.get_next(),
             let_go: Arc::clone(&context.let_go),
@@ -58,7 +62,7 @@ impl Object {
     }
 
     /// One of no context, which was never there.
-    pub(crate) fn of_none(delete: fn(u32) -> Command<'static>) -> Self {
+    pub(crate) fn of_none(delete: Delete) -> Self {
         Self {
             number: 0,
             let_go: Arc::default(),
@@ -82,9 +86,8 @@ impl Object {
 impl Drop for Object {
     fn drop(&mut self) {
         if !self.is_gone.get() {
-            let command = (self.delete)(self.number);
             let mut let_go = self.let_go.0.lock().unwrap_or_else(PoisonError::into_inner);
-            let_go.push(command);
+            let_go.push((self.number, self.delete));
         }
     }
 }
@@ -133,7 +136,15 @@ impl Context {
     fn end(&mut self, object: &Object) {
         if object.is_deleted.get() && object.held.get() == 0 {
             object.is_gone.set(true);
-            self.run(&(object.delete)(object.number));
+            self.forget(object.number, object.delete);
+        }
+    }
+
+    /// The page has the object `number` no more, nor has anyone else.
+    pub(crate) fn forget(&mut self, number: u32, delete: Delete) {
+        self.awaited.forget(number);
+        if !self.is_writing(number) {
+            self.run(&delete(number));
         }
     }
 

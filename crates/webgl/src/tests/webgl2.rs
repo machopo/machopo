@@ -26,6 +26,7 @@ fn a_context_tells_the_numbers_of_its_version() {
         (gl::MAX_DRAW_BUFFERS, Parameter::Number(4)),
         (MAX_ELEMENT_INDEX, Parameter::Long(1 << 32)),
         (MAX_TEXTURE_LOD_BIAS, Parameter::Float(15.5)),
+        (gl::MAX_CLIENT_WAIT_TIMEOUT_WEBGL, Parameter::Long(0)),
         (gl::RASTERIZER_DISCARD, Parameter::Bool(true)),
         (gl::DRAW_BUFFER0, Parameter::Enum(u32::MAX)),
         (gl::DRAW_BUFFER15, Parameter::Enum(u32::MAX)),

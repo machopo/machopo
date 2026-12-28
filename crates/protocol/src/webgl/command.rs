@@ -222,12 +222,59 @@ pub enum Command<'a> {
         block: u32,
         binding: u32,
     },
+    /// What the program's vertex shader writes to buffers, from when it is linked next.
+    TransformFeedbackVaryings {
+        program: ProgramId,
+        /// The names of its outputs, each with a NUL at its end.
+        #[serde(borrow)]
+        names: Data<'a>,
+        /// Whether they go to one buffer, or each to its own.
+        mode: u32,
+    },
     UseProgram {
         program: Option<ProgramId>,
     },
     ValidateProgram {
         program: ProgramId,
     },
+
+    // What the GPU tells once it is done (`Question::Done`), and what vertex shaders write
+    // to buffers.
+    BeginQuery {
+        target: u32,
+        query: QueryId,
+    },
+    /// What vertex shaders give is written, too, from here on.
+    BeginTransformFeedback {
+        mode: u32,
+    },
+    /// None is the context's own.
+    BindTransformFeedback {
+        feedback: Option<TransformFeedbackId>,
+    },
+    CreateQuery {
+        query: QueryId,
+    },
+    CreateTransformFeedback {
+        feedback: TransformFeedbackId,
+    },
+    DeleteQuery {
+        query: QueryId,
+    },
+    DeleteSync {
+        fence: SyncId,
+    },
+    DeleteTransformFeedback {
+        feedback: TransformFeedbackId,
+    },
+    EndQuery {
+        target: u32,
+    },
+    /// There is a fence behind all that came before.
+    FenceSync {
+        fence: SyncId,
+    },
+    ResumeTransformFeedback,
 
     // Textures, and what else is drawn to than the canvas. A place in one and a size are
     // across, down and in layers: of what has none that are 0 and 1, and the function that
@@ -540,10 +587,12 @@ macro_rules! plain_webgl_functions {
             DisableVertexAttribArray = disable_vertex_attrib_array(index: u32);
             Enable = enable(capability: u32);
             EnableVertexAttribArray = enable_vertex_attrib_array(index: u32);
+            EndTransformFeedback = end_transform_feedback();
             FrontFace = front_face(mode: u32);
             GenerateMipmap = generate_mipmap(target: u32);
             Hint = hint(target: u32, mode: u32);
             LineWidth = line_width(width: f32);
+            PauseTransformFeedback = pause_transform_feedback();
             PolygonMode = polygon_mode(face: u32, mode: u32);
             PolygonOffset = polygon_offset(factor: f32, units: f32);
             PolygonOffsetClamp = polygon_offset_clamp(factor: f32, units: f32, clamp: f32);
@@ -640,14 +689,20 @@ numbers! {
     FramebufferId;
     /// A `WebGLProgram`.
     ProgramId;
+    /// A `WebGLQuery`.
+    QueryId;
     /// A `WebGLRenderbuffer`.
     RenderbufferId;
     /// A `WebGLSampler`.
     SamplerId;
     /// A `WebGLShader`.
     ShaderId;
+    /// A `WebGLSync`.
+    SyncId;
     /// A `WebGLTexture`.
     TextureId;
+    /// A `WebGLTransformFeedback`.
+    TransformFeedbackId;
     /// A `WebGLVertexArrayObject`, or the extension's.
     VertexArrayId;
 }
@@ -832,6 +887,13 @@ mod tests {
                 index: 7,
                 name: "at",
             },
+            Command::TransformFeedbackVaryings {
+                program,
+                names: Data(b"at\0color\0"),
+                mode: 0x8C8C,
+            },
+            Command::Plain(Plain::EndTransformFeedback {}),
+            Command::FenceSync { fence: SyncId(12) },
             Command::Uniform {
                 location: -1,
                 kind: UniformKind::Matrix2,
