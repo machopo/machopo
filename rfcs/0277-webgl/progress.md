@@ -21,7 +21,14 @@
 | 2f context 不見和回來的事件，`WEBGL_lose_context` | 完成 | 2026-12-28 |
 | 2g Khronos 的 WebGL 1 測試，沒過的修好或說明 | 完成 | 2026-12-28 |
 | 2h fuzz、文件，整段的檢查 | 完成 | 2026-12-28 |
-| 3 WebGL 2 和其餘的擴充 | | |
+| 3a `getContext("webgl2")`：和 WebGL 1 共用的成員，GLSL ES 3.00 的 shader、新的 uniform 和 attribute，一次畫很多個、vertex array、畫到好幾張 | | |
+| 3b 緩衝區：新的綁定點、互相複製、讀回來，uniform block | | |
+| 3c 3D 和陣列的 texture、`texStorage`、sampler，從緩衝區上傳和讀到緩衝區；framebuffer 分成讀和畫的、`blitFramebuffer`、MSAA 的 renderbuffer | | |
+| 3d query、sync、transform feedback | | |
+| 3e WebGL 2 的擴充 | | |
+| 3f 畫布和 texture 的 `display-p3` | | |
+| 3g Khronos 的 WebGL 2 測試，沒過的修好或說明 | | |
+| 3h fuzz、文件，整段的檢查 | | |
 | 4 `OffscreenCanvas` 和 worker | | |
 | 5 預設打開 | | |
 

@@ -219,12 +219,14 @@ renderer 只記它本來就得記的，其他的問 GPU process（WebKit 的做�
 11. **WebGL 2 的 40 個擴充，第 3 段做 36 個，包括 `WEBGL_shader_pixel_local_storage`**（2026-12-29；哪家有哪些見 `details.md` 的「函式和擴充」）。
    - `WEBGL_shader_pixel_local_storage` 只有 Chromium 有，但 Rive 已經在 Mac 上用它，這台上量到畫的張數是沒有它時的 2.7–4.3 倍。主要的工作 ANGLE 做好了；我們要在清畫布和交出畫面時先暫停它（`glFramebufferPixelLocalStorageInterruptANGLE`）。不選先不做（Firefox、WebKit）：之後要再回來補一次。代價是網頁碰得到的 ANGLE 程式變多，而且比較新。
    - 不做的 4 個：兩個 `…base_vertex_base_instance` 還是草案，三家都沒有預設打開；`EXT_disjoint_timer_query_webgl2` 照決定 9；`OVR_multiview2` 只有 VR 用得到，等有 WebXR 時再做。
+12. **畫布的顏色做 `display-p3`，浮點數的畫布先不做**（2026-12-29；三家的做法見 `details.md` 的「畫布的顏色」）。`drawingBufferColorSpace` 和 `unpackColorSpace` 都做：顯示、讀回來和圖片變成 texture 時換算成對的顏色，視窗是 sRGB，更鮮豔的顏色會被切掉。
+   - 不選只有 sRGB：三家都有 `display-p3`，用它的網頁在我們這裡顏色會偏淡。之後整個瀏覽器支援廣色域時，這段換算還用得到。
+   - 不選連 `drawingBufferStorage()` 一起做（Chromium）：它主要給 HDR 用，我們的視窗每個顏色是 8 位元，做了看不出差別；查過的 7 個函式庫都沒有用到。等視窗支援廣色域或 HDR 時一起做。
 
 ## 待決定
 
 各段開始前：
 
-- 第 3 段：`drawingBufferColorSpace`、`unpackColorSpace` 的 `display-p3` 和浮點數的畫布（`drawingBufferStorage()`）做不做。
 - 第 5 段：記憶體的上限；一個網站弄壞幾次、多久之內就不給；Khronos 的測試要過到什麼程度才預設打開。
 
 ## 之後的可能
