@@ -14,7 +14,7 @@
 | 2b. WebDriver 的四個指令，情境的指令 | ✅ | 2026-12-27 |
 | 3a. 外部網址的檢查、詢問的卡片、macOS 開程式 | ✅ | 2026-12-27 |
 | 3b. 記住和收回 | ✅ | 2026-12-28 |
-| 3c. 開新視窗和轉址 | | |
+| 3c. 開新視窗和轉址 | ✅ | 2026-12-28 |
 | 4. 外部網址的 Windows 和 Linux | | |
 
 ## 驗收
@@ -49,6 +49,9 @@
 | 三個氣泡共用的外框、位置、圖示按鈕；外部程式的圖示和氣泡 | `cargo test -p shell --lib bubble`；`cargo test -p shell --test it browser_view::` |
 | 勾選框的文字換行 | `cargo test -p ui controls::` |
 | 使用者看到的整條路：勾選、取消、不再問、iframe 的網站、收回、側邊欄、`http` 的網站沒有勾選框 | `python3 scripts/test.py scenarios external-protocol-permissions`；加 `--window` 是真的視窗 |
+| 開新視窗：不開分頁的每一種、CSP 和 sandbox、被封鎖的彈出視窗、什麼時候算空的 | `cargo test -p browser --test it external_protocols`；`cargo test -p shell --test it browser_view::a_` |
+| 轉址：只有導覽能轉過去、`net` 不會連過去、發起的網站、頁面留在原地、CDP 看到的 | `cargo test -p net --test it redirect`；`cargo test -p browser --test it external_protocols`；`cargo test -p shell --test it -- a_request_sent_on a_navigation_with_no_document` |
+| 使用者看到的整條路：不開分頁的、開了又關的、寫過東西的留著、轉址、新分頁裡的轉址、被封鎖的 | `python3 scripts/test.py scenarios external-protocol-tabs`；加 `--window` 是真的視窗 |
 | 真的開程式（macOS） | 手動，還沒做：`cargo run`，在 `about:demo` 點「A mailto: link」和「a facetime: one」 |
 | sandbox 沒有 `allow-modals` 的 iframe 不開對話框 | `python3 scripts/test.py wpt html/semantics/embedded-content/the-iframe-element/iframe_sandbox_block_modals-1.html`（`-2`、`-3` 一樣；`-4` 測的是 `print()`，還沒有） |
 
@@ -193,3 +196,24 @@
 - **WPT**：`navigating-across-documents/` 和 `iframe_sandbox_block_modals-1`，394 項沒有非預期的結果。
 - **測試數字**：`shell` 1,395 個過；`browser` 967 個過；`protocol` 164 個、`ui` 114 個都過；四個 crate 的 clippy、`cargo fmt --check`、`sanity.py` 的八項、`protocol_overview.py --check` 過，`browser` 的 fuzz 目標編得過。
 - **還沒有人試過**：在 macOS 上勾了一律允許之後真的不問就開程式。`about:demo` 沒有勾選框（它沒有網站），要用 `localhost` 或 `https:` 的頁面。
+
+### 3c（2026-12-28，macOS，Apple M4）
+
+- **接上了**：`target=_blank`、`noopener` 的連結和視窗不開分頁，在原頁上問；拿得到的 `window.open` 在新分頁上問，處理完就關掉；被封鎖的彈出視窗按了才問；導覽被轉址到外部網址時停下來問。做的時候定的細節在 `details.md` 的「開新視窗」和「轉址」。
+- **弄壞程式**（`mutants-3c.toml`）：50 條都抓到（`net`、`browser`、`shell`，五個測試指令）。第一輪 49 條漏了 2 條，都是測試沒寫好：一條只數查了幾次、沒看是哪個網址，一條在事件處理完之前就檢查分頁還在不在。舊的 `mutants-3a.toml`、`3b` 有 17 條跟著改，重跑都抓到；`3a` 有一條說的是舊的行為（不為外部網址開分頁），拿掉了。
+- **舊的測試找到的問題**：`popup_blocker` 的測試發現 `javascript:` 被當成外部網址。那樣 `window.open('javascript:…')` 開的分頁會被關掉，被封鎖時氣泡會列出一個沒有人能開的項目。改成算瀏覽器自己的 scheme。
+- **順手對齊的**：DevTools 的 `Network.loadingFailed` 在 `net::ERR_ABORTED` 時帶 `canceled: true`，和 Chrome 一樣，以前一律是 `false`。
+- **情境**：新的 `external-protocol-tabs`。`navigate-site` 的伺服器多認得一種檔案，`*.redirect` 的內容是要轉去的網址。
+- **`about:demo`** 多一個「in a new tab」，在新分頁上問；`demo-script` 的按鈕清單跟著改。
+- **修了一個不穩定的測試**：`site_per_process::oopif_input_fast_path_click_…_multi_process` 失敗一次。它等點擊送出的 `fetch`，但瀏覽器在點擊處理完就收掉，請求可能還沒送出去。把 `fetch` 延後 50 ms 就一定失敗，證實是這個原因。改成同步的請求。
+- **還沒有人試過**：在 macOS 上真的從新分頁和轉址把程式開起來。
+
+### 第 3 階段整段（2026-12-28，macOS，Apple M4）
+
+- `cargo test --workspace`：10,791 個過，1 個失敗，就是上面 `popup_blocker` 找到的問題。改好之後重跑動到的三個 crate：`net` 641 個、`browser` 977 個、`shell` 1,400 個都過。
+- clippy（整個 workspace）、`cargo fmt --check`、`sanity.py` 的八項、`protocol_overview.py --check` 過，`browser` 的 fuzz 目標編得過。
+- `test.py boundary`：84 個都和預期一樣；`--explore 20` 的 20 個新 seed 都過。
+- 情境：名稱有 `external-protocol` 的三份、`javascript-dialogs`、`popup-blocker`、`storage-access`、`link-tabs`、`demo-` 開頭的，共 22 輪都過（`demo-script` 改了清單之後）；前七份加 `--window` 也過。截圖看過（淺色、橫式）。
+- WPT（`navigating-across-documents/`、`the-window-object/`、`unsafe-hashes/`、`form-action/`、`fetch/api/redirect/`、`iframe_sandbox_block_modals-1`）：1,514 項，2 項和預期不同，都不是這一階段造成的，沒有改：
+  - `redirect-keepalive.https.any.html` 的「[iframe][load] mixed content redirect」預期寫失敗，現在每次都過：預期是 2026-12-11 寫的，混合內容的檢查是 12-20 做的。
+  - `javascript-url-global-scope.html` 出錯一次，另外跑四次都過。wptrunner 列出視窗之後、關掉它之前，那個視窗自己關了。machopodriver 這時回 `unknown error`，規範是 `no such window`（wptrunner 會略過後者）：`driver` 的 `close_window` 沒有像 `switch_to_window` 那樣把找不到的分頁換成它。那次的 log 裡，在這之前沒有任何外部網址的請求，所以不是這一階段關掉的。

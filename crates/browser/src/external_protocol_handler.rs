@@ -166,12 +166,26 @@ pub(crate) fn block_state(scheme: &str) -> BlockState {
 /// a renderer sends may read as another scheme until its tabs, line ends and
 /// leading spaces are out of it.
 pub(crate) fn external_url(url: &str) -> Option<url::Url> {
-    url::Url::parse(url).ok().filter(|url| {
-        !matches!(
-            url.scheme(),
-            "about" | "blob" | "data" | "file" | "http" | "https" | "ws" | "wss"
-        )
-    })
+    url::Url::parse(url).ok().filter(is_external)
+}
+
+/// Whether `url` isn't one of the browser's own schemes: those it loads,
+/// those it leaves alone, and `javascript:`, which a document runs. A server
+/// may redirect a navigation to it then, too (`IsSafeRedirectTarget`).
+pub(crate) fn is_external(url: &url::Url) -> bool {
+    !matches!(
+        url.scheme(),
+        "about"
+            | "blob"
+            | "data"
+            | "file"
+            | "filesystem"
+            | "http"
+            | "https"
+            | "javascript"
+            | "ws"
+            | "wss"
+    )
 }
 
 /// `url` with everything escaped that could be more than a URL to a program
@@ -222,6 +236,51 @@ pub enum ExternalProtocolReply {
     Cancel,
 }
 
+/// Who asks for another program to open a URL.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ExternalProtocolInitiator {
+    /// The site to name to the user.
+    pub(crate) origin: Option<url::Origin>,
+    /// The site that what the user says is remembered of, if it can be: the
+    /// document's own origin. That isn't always the one to name: a sandboxed
+    /// frame is named for the site it was loaded from, whose permissions it
+    /// hasn't got.
+    pub(crate) remembered_of: Option<url::Origin>,
+    /// The document whose console hears what comes of it.
+    pub(crate) reporter: Option<CspReporter>,
+}
+
+impl ExternalProtocolInitiator {
+    /// A document of `origin`, at `url`. An opaque origin (of a sandboxed
+    /// frame) says nothing to the user, the site it was loaded from does
+    /// (Chromium's precursor origin).
+    pub(crate) fn document(
+        origin: Option<&url::Origin>,
+        url: Option<&str>,
+        reporter: Option<CspReporter>,
+    ) -> Self {
+        Self {
+            origin: origin
+                .filter(|origin| origin.is_tuple())
+                .cloned()
+                .or_else(|| Some(url::Url::parse(url?).ok()?.origin()))
+                .filter(url::Origin::is_tuple),
+            remembered_of: origin
+                .filter(|origin| site::is_potentially_trustworthy_origin(origin))
+                .cloned(),
+            reporter,
+        }
+    }
+
+    /// The server that redirected a navigation from `url`, whoever asked for
+    /// it (`NavigationURLLoaderImpl::MaybeStartLoader`, by the last but one of
+    /// the URLs it went through): only what that server sends is up to it.
+    pub(crate) fn redirect(url: &str, reporter: Option<CspReporter>) -> Self {
+        let origin = url::Url::parse(url).ok().map(|url| url.origin());
+        Self::document(origin.as_ref(), None, reporter)
+    }
+}
+
 /// A page's request that another program open a URL.
 pub(crate) struct ExternalProtocolRequest {
     /// Escaped.
@@ -232,15 +291,7 @@ pub(crate) struct ExternalProtocolRequest {
     pub(crate) scheme: String,
     /// The user is asked first.
     pub(crate) asks: bool,
-    /// The site to name to the user.
-    pub(crate) origin: Option<url::Origin>,
-    /// The site that what the user says is remembered of, if it can be: the
-    /// document's own origin. That isn't always the one to name: a sandboxed
-    /// frame is named for the site it was loaded from, whose permissions it
-    /// hasn't got.
-    pub(crate) remembered_of: Option<url::Origin>,
-    /// The document that asked: its console hears what comes of it.
-    pub(crate) reporter: Option<CspReporter>,
+    pub(crate) initiator: ExternalProtocolInitiator,
     /// The main frame's as it asked.
     pub(crate) main_frame_origin: Option<url::Origin>,
 }
@@ -249,18 +300,14 @@ impl ExternalProtocolRequest {
     pub(crate) fn new(
         url: &url::Url,
         asks: bool,
-        origin: Option<url::Origin>,
-        remembered_of: Option<url::Origin>,
-        reporter: Option<CspReporter>,
+        initiator: ExternalProtocolInitiator,
         main_frame_origin: Option<url::Origin>,
     ) -> Self {
         Self {
             url: escape_external_handler_value(url.as_str()),
             scheme: url.scheme().to_owned(),
             asks,
-            origin,
-            remembered_of,
-            reporter,
+            initiator,
             main_frame_origin,
         }
     }
@@ -321,10 +368,16 @@ impl ExternalProtocolRequests {
         let dialog = ExternalProtocolDialog {
             id,
             application,
-            origin: request.origin.clone(),
-            can_be_remembered: request.remembered_of.is_some(),
+            origin: request.initiator.origin.clone(),
+            can_be_remembered: request.initiator.remembered_of.is_some(),
         };
         self.asking = Some((dialog, request));
+    }
+
+    /// Whether there is none: neither is a program being looked up, nor the
+    /// user asked.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.looking_up.is_none() && self.asking.is_none()
     }
 
     pub(crate) fn dialog(&self) -> Option<&ExternalProtocolDialog> {
@@ -372,8 +425,10 @@ mod tests {
             "blob:https://a.example/1",
             "data:,a",
             "file:///a",
+            "filesystem:https://a.example/temporary/b",
             "http://a.example/",
             "https://a.example/",
+            "java\nscript:1",
             "ws://a.example/",
             "wss://a.example/",
             // As a renderer taken over might write them.
@@ -388,7 +443,7 @@ mod tests {
         assert_eq!(scheme("slack://a").as_deref(), Some("slack"));
         assert_eq!(scheme("MailTo:a@b.example").as_deref(), Some("mailto"));
         // Denied as what it is.
-        assert_eq!(scheme("java\nscript:1").as_deref(), Some("javascript"));
+        assert_eq!(scheme("vb\nscript:1").as_deref(), Some("vbscript"));
     }
 
     #[test]

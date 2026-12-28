@@ -88,32 +88,34 @@ test = ["cargo", "test", "-q", "-p", "browser", "--lib", "--", "external_protoco
 [[mutant]]
 name = "any site named can be remembered"
 file = "crates/browser/src/external_protocol_handler.rs"
-from = '''can_be_remembered: request.remembered_of.is_some(),'''
-to = '''can_be_remembered: request.origin.is_some(),'''
+from = '''can_be_remembered: request.initiator.remembered_of.is_some(),'''
+to = '''can_be_remembered: request.initiator.origin.is_some(),'''
 
 [[mutant]]
 name = "none can be"
 file = "crates/browser/src/external_protocol_handler.rs"
-from = '''can_be_remembered: request.remembered_of.is_some(),'''
+from = '''can_be_remembered: request.initiator.remembered_of.is_some(),'''
 to = '''can_be_remembered: false,'''
 
 [[mutant]]
 name = "an http site has the checkbox"
-file = "crates/browser/src/web_contents.rs"
+file = "crates/browser/src/external_protocol_handler.rs"
 from = '''.filter(|origin| site::is_potentially_trustworthy_origin(origin))
-            .cloned();'''
+                .cloned(),'''
 to = '''.filter(|origin| origin.is_tuple())
-            .cloned();'''
+                .cloned(),'''
 
 [[mutant]]
 name = "a sandboxed frame is its site"
-file = "crates/browser/src/web_contents.rs"
-from = '''            origin,
-            remembered_of,
-            reporter,'''
-to = '''            origin.clone(),
-            origin,
-            reporter,'''
+file = "crates/browser/src/external_protocol_handler.rs"
+from = '''            remembered_of: origin
+                .filter(|origin| site::is_potentially_trustworthy_origin(origin))
+                .cloned(),'''
+to = '''            remembered_of: origin
+                .cloned()
+                .filter(url::Origin::is_tuple)
+                .or_else(|| Some(url::Url::parse(url?).ok()?.origin()))
+                .filter(site::is_potentially_trustworthy_origin),'''
 
 [[mutant]]
 name = "what is allowed is asked about"
@@ -136,14 +138,14 @@ to = '''false,'''
 [[mutant]]
 name = "opened once, always opened"
 file = "crates/browser/src/web_contents.rs"
-from = '''if always && let Some(origin) = request.remembered_of.clone() {'''
-to = '''if let Some(origin) = request.remembered_of.clone() {'''
+from = '''if always && let Some(origin) = request.initiator.remembered_of.clone() {'''
+to = '''if let Some(origin) = request.initiator.remembered_of.clone() {'''
 
 [[mutant]]
 name = "always is once"
 file = "crates/browser/src/web_contents.rs"
-from = '''if always && let Some(origin) = request.remembered_of.clone() {'''
-to = '''if !always && let Some(origin) = request.remembered_of.clone() {'''
+from = '''if always && let Some(origin) = request.initiator.remembered_of.clone() {'''
+to = '''if !always && let Some(origin) = request.initiator.remembered_of.clone() {'''
 
 [[mutant]]
 name = "Cancel is remembered"
@@ -186,20 +188,19 @@ to = '''            ExternalProtocolReply::Cancel => {
 [[mutant]]
 name = "nobody hears that one was opened"
 file = "crates/browser/src/web_contents.rs"
-from = '''            .extend(request.remembered_of);
+from = '''        self.external_protocols.launched_for.extend(remembered_of);
         self.post(ContentsEvent::ExternalProtocolStateChanged);
 '''
-to = '''            .extend(request.remembered_of);
+to = '''        self.external_protocols.launched_for.extend(remembered_of);
 '''
 
 [[mutant]]
 name = "a site not in the page is not listed"
 file = "crates/browser/src/web_contents.rs"
-from = '''        self.external_protocols
-            .launched_for
-            .extend(request.remembered_of);
+from = '''        self.external_protocols.launched_for.extend(remembered_of);
 '''
-to = ''''''
+to = '''        let _ = remembered_of;
+'''
 
 [[mutant]]
 name = "the next page lists it too"

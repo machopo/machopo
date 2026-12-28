@@ -65,15 +65,17 @@ test = ["cargo", "test", "-q", "-p", "browser", "--lib", "--", "external_protoco
 [[mutant]]
 name = "http: is another program's"
 file = "crates/browser/src/external_protocol_handler.rs"
-from = '''"file" | "http" | "https"'''
-to = '''"file" | "https"'''
+from = '''            | "http"
+'''
+to = ''''''
 test = ["cargo", "test", "-q", "-p", "browser", "--lib", "--", "external_protocol"]
 
 [[mutant]]
 name = "ws: is another program's"
 file = "crates/browser/src/external_protocol_handler.rs"
-from = ''' | "ws" | "wss"'''
-to = ''' | "wss"'''
+from = '''            | "ws"
+'''
+to = ''''''
 test = ["cargo", "test", "-q", "-p", "browser", "--lib", "--", "external_protocol"]
 
 [[mutant]]
@@ -181,47 +183,36 @@ from = '''                return external_protocol_handler::external_url(url)
 to = '''                return Ok(PageNavigation::Loads);'''
 
 [[mutant]]
-name = "a tab opens for another program"
-file = "crates/browser/src/web_contents.rs"
-from = '''PageNavigation::HandsOver(_) => Err("no tab opens for another program's URL"),'''
-to = '''PageNavigation::HandsOver(_) => Ok(()),'''
-test = ["cargo", "test", "-q", "-p", "browser", "--test", "it", "--", "external_protocols", "window_open", "navigation::"]
-
-[[mutant]]
 name = "policies are not asked"
 file = "crates/browser/src/web_contents.rs"
 from = '''            != NavigationCspOutcome::Allowed
         {
-            return;
-        }
-        let scheme = url.scheme();'''
+            return self.external_protocol_request_over();
+        }'''
 to = '''            != NavigationCspOutcome::Allowed
         {
-        }
-        let scheme = url.scheme();'''
+        }'''
 
 [[mutant]]
 name = "an opaque origin is named"
-file = "crates/browser/src/web_contents.rs"
-from = '''            .filter(|origin| origin.is_tuple())
-            .cloned()
-            .or_else(|| Some(url::Url::parse(document_url?)'''
-to = '''            .cloned()
-            .or_else(|| Some(url::Url::parse(document_url?)'''
+file = "crates/browser/src/external_protocol_handler.rs"
+from = '''                .filter(|origin| origin.is_tuple())
+                .cloned()'''
+to = '''                .cloned()'''
 
 [[mutant]]
 name = "an opaque origin has no site"
-file = "crates/browser/src/web_contents.rs"
-from = '''.or_else(|| Some(url::Url::parse(document_url?).ok()?.origin()))
-            .filter(url::Origin::is_tuple);'''
-to = '''.filter(|_| document_url.is_some());'''
+file = "crates/browser/src/external_protocol_handler.rs"
+from = '''.or_else(|| Some(url::Url::parse(url?).ok()?.origin()))
+                .filter(url::Origin::is_tuple),'''
+to = '''.filter(|_| url.is_some()),'''
 
 [[mutant]]
 name = "about:blank is a site"
-file = "crates/browser/src/web_contents.rs"
+file = "crates/browser/src/external_protocol_handler.rs"
 from = '''.ok()?.origin()))
-            .filter(url::Origin::is_tuple);'''
-to = '''.ok()?.origin()));'''
+                .filter(url::Origin::is_tuple),'''
+to = '''.ok()?.origin())),'''
 
 [[mutant]]
 name = "denied ones go on"
@@ -251,13 +242,13 @@ to = '''if true'''
 name = "a gesture is enough for any"
 file = "crates/browser/src/web_contents.rs"
 from = '''(sandbox.contains(SandboxFlags::TOP_NAVIGATION_BY_USER_ACTIVATION)
-                || !asked.has_user_activation)'''
-to = '''(!asked.has_user_activation)'''
+                || !has_user_activation)'''
+to = '''(!has_user_activation)'''
 
 [[mutant]]
 name = "a gesture is never enough"
 file = "crates/browser/src/web_contents.rs"
-from = '''                || !asked.has_user_activation)
+from = '''                || !has_user_activation)
         {
             tracing::warn!(scheme, "a sandboxed'''
 to = '''                || true)
@@ -328,9 +319,9 @@ to = '''        self.page_covered();'''
 [[mutant]]
 name = "the console does not hear of it"
 file = "crates/browser/src/web_contents.rs"
-from = '''        self.tell_of_external_protocol(hosts, request.reporter, ConsoleMessageLevel::Info, text);
+from = '''        self.tell_of_external_protocol(hosts, reporter, ConsoleMessageLevel::Info, text);
 '''
-to = '''        let _ = (hosts, text);
+to = '''        let _ = (hosts, text, reporter);
 '''
 
 [[mutant]]

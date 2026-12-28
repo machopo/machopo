@@ -268,7 +268,7 @@ fn gives_input(command: &Command) -> bool {
 }
 
 /// The routes of `navigate-site`'s server: each file in `dir`, at `/` and
-/// its name.
+/// its name. A `.redirect` file is where its URL redirects to.
 fn site_routes(dir: &std::path::Path) -> Result<HashMap<String, net::test_server::Route>, String> {
     let entries = std::fs::read_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     let mut routes = HashMap::new();
@@ -282,7 +282,12 @@ fn site_routes(dir: &std::path::Path) -> Result<HashMap<String, net::test_server
         }
         let body =
             std::fs::read(&path).map_err(|e| format!("can't read {}: {e}", path.display()))?;
-        let route = net::test_server::Route::ok(mime_type(&path), body);
+        let route = if path.extension().is_some_and(|e| e == "redirect") {
+            let to = String::from_utf8_lossy(&body);
+            net::test_server::Route::redirect(302, to.trim())
+        } else {
+            net::test_server::Route::ok(mime_type(&path), body)
+        };
         routes.insert(format!("/{name}"), route);
     }
     Ok(routes)

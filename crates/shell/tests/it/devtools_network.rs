@@ -267,6 +267,24 @@ fn a_sound_files_request_is_told() {
     );
 }
 
+/// A document's request that is redirected to a URL that another program
+/// opens ends canceled, as Chrome's does.
+#[test]
+fn a_request_sent_on_to_another_program_is_canceled() {
+    let server = server(&[("/signed-in", Route::redirect(302, "slack:in"))]);
+    let machopo = Machopo::start();
+    let (mut page, _) = page(&machopo);
+    page.call(None, "Network.enable", json!({}));
+    let url = server.url("/signed-in");
+    let navigated = page.call(None, "Page.navigate", json!({ "url": url }));
+    let events = network_events(&mut page, 1);
+    let id = id_of(&events, "/signed-in");
+    assert_eq!(navigated["result"]["loaderId"], id, "{navigated}");
+    let failed = of(&events, "Network.loadingFailed", &id);
+    assert_eq!(failed["errorText"], "net::ERR_ABORTED");
+    assert_eq!(failed["canceled"], true);
+}
+
 /// A document whose body stops short after its head ends in one
 /// `loadingFailed`, the renderer's (its document committed), after what
 /// came of its body.

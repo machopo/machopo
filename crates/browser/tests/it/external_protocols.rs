@@ -10,13 +10,14 @@ use std::sync::{Arc, Condvar, Mutex};
 
 use browser::{
     ExternalProtocolDelegate, ExternalProtocolDialog, ExternalProtocolHandler,
-    ExternalProtocolPermission, ExternalProtocolReply, HostMappingRules, NetworkContextParams,
-    Profile, StoragePartition,
+    ExternalProtocolPermission, ExternalProtocolReply, HostMappingRules, InitiatorState,
+    NetworkContextParams, Profile, StoragePartition,
 };
-use net::test_server::{Route, TestServer};
+use net::test_server::{Gate, Route, TestServer};
 use protocol::input::{InputEvent, KeyboardEvent, MouseButton};
 use protocol::renderer::{
-    BeginNavigationKind, ConsoleMessageLevel, PopupMenuResult, RendererHostMsg, RendererMsg,
+    BeginNavigationKind, ConsoleMessageLevel, CreateNewWindowReply, PopupMenuResult,
+    RendererHostMsg, RendererMsg, WindowOpenDisposition,
 };
 use protocol::sandbox::SandboxFlags;
 use protocol::{BoundedUrl, FrameToken, LocalFrameToken};
@@ -58,6 +59,12 @@ impl System {
             "{:?}",
             console(r)
         );
+        self.wait_till_started(count)
+    }
+
+    /// [`Self::wait_till_opened`], once the tab has done its part, for what
+    /// no console hears of.
+    fn wait_till_started(&self, count: usize) -> Vec<String> {
         let (calls, changed) = &*self.0;
         let calls = calls.lock().unwrap();
         let (calls, _) = changed
@@ -112,6 +119,10 @@ fn pages() -> TestServer {
         ("/two", Route::ok("text/html", "<p>two</p>")),
         ("/no-frames", csp("frame-src 'self'")),
         ("/no-forms", csp("form-action 'self'")),
+        ("/signed-in", Route::redirect(302, "slack:in?code=1")),
+        ("/nobodys", Route::redirect(302, "nobodys:in")),
+        ("/script", Route::redirect(302, "vbscript:1")),
+        ("/file", Route::redirect(302, "file:///etc/passwd")),
     ])
 }
 
@@ -196,11 +207,22 @@ fn begin(
 /// A page of another tab navigates `page` to `url`: one of the same site, as
 /// is all the browser is told of it here.
 fn go_from_elsewhere(r: &mut FakeRenderer, page: &Committed, url: &str) {
-    let elsewhere = LocalFrameToken([0xAB; 16]);
-    r.send(begin(elsewhere, page.frame, url, How::default()));
-    let [parked] = <[_; 1]>::try_from(r.web_contents.take_initiated_elsewhere()).expect("parked");
     let state = r.web_contents.initiator_state(page.frame);
+    navigate_from_elsewhere(r, state, page.frame, url, How::default());
+}
+
+/// A page of another tab, which the browser has `state` of, navigates `frame`
+/// to `url`.
+fn navigate_from_elsewhere(
+    r: &mut FakeRenderer,
+    state: Option<InitiatorState>,
+    frame: LocalFrameToken,
+    url: &str,
+    how: How,
+) {
     assert!(state.is_some());
+    r.send(begin(LocalFrameToken([0xAB; 16]), frame, url, how));
+    let [parked] = <[_; 1]>::try_from(r.web_contents.take_initiated_elsewhere()).expect("parked");
     r.web_contents
         .begin_initiated_elsewhere(&mut r.hosts, parked, state);
     r.settle();
@@ -449,7 +471,7 @@ fn some_schemes_dont_even_reach_the_system() {
         ("view-source:https://a.example/", "view-source"),
         ("c:/windows/notepad.exe", "c"),
         ("local+app:a", "local+app"),
-        ("java\nscript:1", "javascript"),
+        ("vb\nscript:1", "vbscript"),
     ] {
         let before = console(&r).len();
         go(&mut r, &page, url);
@@ -463,6 +485,7 @@ fn some_schemes_dont_even_reach_the_system() {
     // The browser's own, however they are written.
     let before = console(&r).len();
     go(&mut r, &page, "\u{1}https://a.example/");
+    go(&mut r, &page, "java\nscript:1");
     assert_eq!(console(&r).len(), before);
     assert_eq!(system.looked_up(), [""; 0]);
     // None of them counts as one launched.
@@ -957,5 +980,513 @@ fn the_page_is_covered_by_the_question() {
             result: PopupMenuResult::Canceled { by_press: false }
         }
     )));
+    r.shutdown();
+}
+
+/// How a page asks for a new tab or window for `url`, which it won't have.
+#[derive(Debug, Clone, Copy)]
+enum NewWindow {
+    /// A link the user follows with a key held down.
+    ByKeys,
+    /// A link or a script that says `noopener`, or `noreferrer`.
+    Noopener,
+    Noreferrer,
+    /// A form that says so.
+    Form,
+}
+
+fn open_window(
+    r: &mut FakeRenderer,
+    opener: LocalFrameToken,
+    url: &str,
+    how: NewWindow,
+    gesture: bool,
+) {
+    let url = BoundedUrl::try_new(url).unwrap();
+    r.send(match how {
+        NewWindow::ByKeys => RendererHostMsg::OpenUrl {
+            initiator: opener,
+            url,
+            disposition: WindowOpenDisposition::NewBackgroundTab,
+            new_window: false,
+            has_user_activation: gesture,
+            referrer_policy: Default::default(),
+            noreferrer: false,
+        },
+        _ => create_window(opener, url, how, gesture),
+    });
+}
+
+/// Script of `opener` opens a window for `url`, which it won't have but for
+/// `how` telling.
+fn create_window(
+    opener: LocalFrameToken,
+    url: BoundedUrl,
+    how: impl Into<Option<NewWindow>>,
+    user_gesture: bool,
+) -> RendererHostMsg {
+    let how = how.into();
+    RendererHostMsg::CreateNewWindow {
+        request_id: 5,
+        opener,
+        url,
+        name: protocol::BoundedFrameName::new(),
+        user_gesture,
+        noopener: matches!(how, Some(NewWindow::Noopener | NewWindow::Form)),
+        noreferrer: matches!(how, Some(NewWindow::Noreferrer)),
+        referrer_policy: Default::default(),
+        post_data: None,
+        form_submission: matches!(how, Some(NewWindow::Form)),
+    }
+}
+
+/// What the renderer heard of the windows its script asked for.
+fn window_replies(r: &FakeRenderer) -> Vec<&CreateNewWindowReply> {
+    let reply = |msg| match msg {
+        &RendererMsg::NewWindowCreated {
+            request_id: 5,
+            ref reply,
+        } => Some(reply),
+        _ => None,
+    };
+    r.heard.iter().filter_map(reply).collect()
+}
+
+const WAYS: [NewWindow; 4] = [
+    NewWindow::ByKeys,
+    NewWindow::Noopener,
+    NewWindow::Noreferrer,
+    NewWindow::Form,
+];
+
+#[test]
+fn a_window_the_page_wont_have_isnt_opened_for_a_program() {
+    let srv = pages();
+    for how in WAYS {
+        let (mut r, page, system) = tab_at(&srv.url("/"));
+        r.web_contents.set_opens_windows(true);
+        open_window(&mut r, page.frame, "slack:a", how, true);
+        assert_eq!(r.web_contents.take_opened(), [], "{how:?}");
+        assert_eq!(r.web_contents.take_new_windows(), [], "{how:?}");
+        // As one that did open: `window.open()` gives `null` either way.
+        match how {
+            NewWindow::ByKeys => assert!(window_replies(&r).is_empty()),
+            _ => assert!(
+                matches!(window_replies(&r)[..], [CreateNewWindowReply::Ignored]),
+                "{how:?}"
+            ),
+        }
+        let dialog = wait_till_asked(&mut r);
+        assert_eq!(dialog.origin, Some(origin(&srv.url("/"))));
+        answer(&mut r, dialog.id, OPEN);
+        assert_eq!(system.wait_till_opened(&mut r, 1), ["slack:a"]);
+        assert_eq!(console(&r), [(page.frame, Info, LAUNCHED)]);
+        // One launched by any other way, that is.
+        open_window(&mut r, page.frame, "slack:b", how, true);
+        assert_eq!(console(&r).last().unwrap().2, NEEDS_GESTURE, "{how:?}");
+        assert_eq!(r.left_empty, 0, "the page is still there");
+        r.shutdown();
+    }
+
+    // One it has goes there itself; so does any for what is no program's.
+    let (mut r, page, system) = tab_at(&srv.url("/"));
+    r.web_contents.set_opens_windows(true);
+    open_window(
+        &mut r,
+        page.frame,
+        "javascript:1",
+        NewWindow::Noopener,
+        true,
+    );
+    let [window] = <[_; 1]>::try_from(r.web_contents.take_new_windows()).expect("opens");
+    assert_eq!(window.url, "", "it stays empty, as nothing runs there");
+    let url = BoundedUrl::try_new("slack:a").unwrap();
+    r.send(create_window(page.frame, url, None, true));
+    let [window] = <[_; 1]>::try_from(r.web_contents.take_new_windows()).expect("opens");
+    assert_eq!(window.url, "slack:a");
+    assert_eq!(system.looked_up(), [""; 0]);
+    r.shutdown();
+}
+
+#[test]
+fn a_window_not_opened_is_asked_of_what_one_would_be() {
+    const CUSTOM: SandboxFlags = SandboxFlags::TOP_NAVIGATION_TO_CUSTOM_PROTOCOLS;
+    let srv = pages();
+    for how in WAYS {
+        // `form-action` is of forms alone, whatever tab they are sent to.
+        let (mut r, page, system) = tab_at(&srv.url("/no-forms"));
+        r.web_contents.set_opens_windows(true);
+        open_window(&mut r, page.frame, "slack:a", how, true);
+        let asks = match how {
+            NewWindow::Form => {
+                open_window(&mut r, page.frame, "slack:b", NewWindow::Noopener, true);
+                "slack:b"
+            }
+            _ => "slack:a",
+        };
+        wait_till_asked(&mut r);
+        assert_eq!(system.looked_up(), [asks], "{how:?}");
+        r.shutdown();
+
+        // A new tab isn't the page's frame, whose `frame-src` is of no
+        // concern to it. The sandbox is the frame's that asks: a script has
+        // its window, or the browser would have refused it.
+        for sandbox in [SandboxFlags::NONE, CUSTOM] {
+            let (mut r, page, system) = tab_at(&srv.url("/no-frames"));
+            r.web_contents.set_opens_windows(true);
+            r.web_contents.set_block_popups_override(Some(false));
+            let frame = iframe(&mut r, &page, sandbox, None);
+            open_window(&mut r, frame, "slack:a", how, false);
+            if sandbox == CUSTOM {
+                assert_eq!(system.looked_up(), [""; 0], "{how:?}");
+                assert!(
+                    console(&r)[0].2.contains("blocked by sandbox"),
+                    "{:?}",
+                    console(&r)
+                );
+                // The user's doing it is leave enough for some.
+                open_window(&mut r, frame, "slack:a", how, true);
+            }
+            wait_till_asked(&mut r);
+            r.shutdown();
+        }
+    }
+}
+
+/// `page`'s script opens a window for `url` with nobody doing anything: the
+/// blocker lists it.
+fn blocked_popup(r: &mut FakeRenderer, opener: LocalFrameToken, url: &str) {
+    r.web_contents.set_opens_windows(true);
+    let before = r.web_contents.blocked_popups().len();
+    let url = BoundedUrl::try_new(url).unwrap();
+    r.send(create_window(opener, url, None, false));
+    assert_eq!(r.web_contents.blocked_popups().len(), before + 1);
+}
+
+/// The user opens the first popup the blocker lists: whether a tab is to be.
+fn open_blocked(r: &mut FakeRenderer) -> bool {
+    let params = r.web_contents.take_blocked_popup(&r.hosts, 0);
+    r.settle();
+    params.is_some()
+}
+
+#[test]
+fn a_blocked_popup_asks_once_the_user_opens_it() {
+    let srv = pages();
+    let (mut r, page, system) = tab_at(&srv.url("/"));
+    // The page has used up what the user did in it.
+    go(&mut r, &page, "slack:a");
+    let dialog = wait_till_asked(&mut r);
+    answer(&mut r, dialog.id, CANCEL);
+
+    blocked_popup(&mut r, page.frame, "slack:b c");
+    blocked_popup(&mut r, page.frame, &srv.url("/two"));
+    blocked_popup(&mut r, page.frame, "data:,a");
+    let listed = |r: &FakeRenderer| -> Vec<String> {
+        let popups = r.web_contents.blocked_popups().iter();
+        popups.map(|popup| popup.display_url.clone()).collect()
+    };
+    assert_eq!(listed(&r), ["slack:b c", &srv.url("/two"), "about:blank"]);
+    assert_eq!(system.looked_up(), ["slack:a"]);
+
+    assert!(!open_blocked(&mut r));
+    assert_eq!(listed(&r).len(), 2);
+    assert_eq!(r.web_contents.blocked_popup_total(), 2);
+    let dialog = wait_till_asked(&mut r);
+    assert_eq!(dialog.origin, Some(origin(&srv.url("/"))));
+    assert!(dialog.can_be_remembered);
+    answer(&mut r, dialog.id, OPEN);
+    assert_eq!(system.wait_till_opened(&mut r, 1), ["slack:b%20c"]);
+    assert_eq!(console(&r), [(page.frame, Info, LAUNCHED)]);
+    // The page itself has nothing of it.
+    go(&mut r, &page, "slack:d");
+    assert_eq!(console(&r).last().unwrap().2, NEEDS_GESTURE);
+    assert!(open_blocked(&mut r) && open_blocked(&mut r));
+    r.shutdown();
+}
+
+#[test]
+fn a_blocked_popup_asks_for_a_frame_that_has_gone_too() {
+    let srv = pages();
+    let (mut r, page, system) = tab_at(&srv.url("/"));
+    let frame = iframe(&mut r, &page, SandboxFlags::ORIGIN, Some(&srv.url("/two")));
+    blocked_popup(&mut r, frame, "slack:a");
+    r.send(RendererHostMsg::DidDetachFrame {
+        frame: frame.into(),
+    });
+    assert!(!open_blocked(&mut r));
+    let dialog = wait_till_asked(&mut r);
+    // Of no origin of its own, by where it was.
+    assert_eq!(dialog.origin, Some(origin(&srv.url("/"))));
+    assert!(!dialog.can_be_remembered);
+    answer(&mut r, dialog.id, OPEN);
+    assert_eq!(system.wait_till_started(1), ["slack:a"]);
+    assert_eq!(console(&r), [], "it has no console any more");
+    r.shutdown();
+}
+
+/// Waits till the navigations that stopped are `count`, none of which has
+/// had a document.
+fn wait_till_aborted(r: &mut FakeRenderer, count: usize) {
+    let stopped = r.wait_for(TIMEOUT, |r| r.aborted.len() >= count);
+    assert!(stopped, "{:?}", r.heard);
+}
+
+/// A navigation to `path` of `host`'s that `page`'s script asks for.
+fn go_through(r: &mut FakeRenderer, page: &Committed, url: &str, how: How) {
+    r.send(begin(page.frame, page.frame, url, how));
+    r.send(RendererHostMsg::NavigationCancellationWindowEnded { ids: vec![1] });
+}
+
+#[test]
+fn a_redirect_asks_as_the_server_that_sent_it() {
+    let srv = pages();
+    let (mut r, page, system) = tab_at_host(&srv, "app.localhost", "/");
+    let sign_in = at_host(&srv, "login.localhost", "/signed-in");
+    let heard = r.heard.len();
+    go_through(&mut r, &page, &sign_in, How::default());
+    let dialog = wait_till_asked(&mut r);
+    assert_eq!(dialog.application, "Slack");
+    assert_eq!(dialog.origin, Some(origin(&sign_in)));
+    assert!(dialog.can_be_remembered);
+    // The page stays, and has heard that nothing comes of it.
+    assert_eq!(r.aborted.len(), 1);
+    assert_eq!(r.web_contents.last_committed_url(), Some(page.url.as_str()));
+    let commits = |msg: &RendererMsg| matches!(msg, RendererMsg::CommitNavigation { .. });
+    assert!(!r.heard[heard..].iter().any(commits));
+    let is_dropped = |msg: &RendererMsg| matches!(msg, RendererMsg::NavigationDropped { .. });
+    assert_eq!(
+        r.heard[heard..]
+            .iter()
+            .filter(|msg| is_dropped(msg))
+            .count(),
+        1
+    );
+
+    // What is remembered is the server's, and the page's console hears of it.
+    answer(&mut r, dialog.id, ALWAYS);
+    assert_eq!(system.wait_till_opened(&mut r, 1), ["slack:in?code=1"]);
+    assert_eq!(console(&r), [(page.frame, Info, LAUNCHED)]);
+    assert_eq!(
+        r.external_protocol_permissions,
+        [permission(&sign_in, "slack")]
+    );
+    // One after another takes the user's doing something, as any does.
+    go_through(&mut r, &page, &sign_in, How::default());
+    wait_till_aborted(&mut r, 2);
+    assert_eq!(console(&r).last().unwrap().2, NEEDS_GESTURE);
+    press(&mut r);
+    go_through(&mut r, &page, &sign_in, How::default());
+    assert_eq!(system.wait_till_opened(&mut r, 2).len(), 2);
+    assert_eq!(asked(&r), None);
+    r.shutdown();
+}
+
+#[test]
+fn a_redirect_of_the_users_own_navigation_asks_too() {
+    let srv = pages();
+    let (mut r, page, system) = tab_at(&srv.url("/"));
+    r.navigate(srv.url("/signed-in"));
+    let dialog = wait_till_asked(&mut r);
+    assert_eq!(dialog.origin, Some(origin(&srv.url("/"))));
+    answer(&mut r, dialog.id, OPEN);
+    assert_eq!(system.wait_till_started(1), ["slack:in?code=1"]);
+    assert_eq!(console(&r), [], "no page asked for it");
+    assert_eq!(r.web_contents.last_committed_url(), Some(page.url.as_str()));
+    r.shutdown();
+}
+
+/// It is on the tab that is redirected that the user is asked.
+#[test]
+fn a_page_that_has_another_tab_redirected_hears_of_it() {
+    let srv = pages();
+    let from_elsewhere = |r: &mut FakeRenderer, page: &Committed, url: &str| {
+        go_from_elsewhere(r, page, url);
+        r.send(RendererHostMsg::NavigationCancellationWindowEnded { ids: vec![1] });
+    };
+    // A link's, which the browser navigates: in the same tab here, for the
+    // page to be heard.
+    let opened = |r: &mut FakeRenderer, page: &Committed, url: &str| {
+        open_window(r, page.frame, url, NewWindow::ByKeys, true);
+        let [params] = <[_; 1]>::try_from(r.web_contents.take_opened()).expect("a tab");
+        r.web_contents.navigate_opened(&mut r.hosts, &params);
+        r.settle();
+    };
+    type Goes = fn(&mut FakeRenderer, &Committed, &str);
+    for goes in [from_elsewhere as Goes, opened] {
+        let (mut r, page, system) = tab_at(&srv.url("/"));
+        goes(&mut r, &page, &srv.url("/signed-in"));
+        let dialog = wait_till_asked(&mut r);
+        answer(&mut r, dialog.id, OPEN);
+        assert_eq!(system.wait_till_opened(&mut r, 1), ["slack:in?code=1"]);
+        assert_eq!(console(&r), [(page.frame, Info, LAUNCHED)]);
+        r.shutdown();
+    }
+}
+
+#[test]
+fn a_redirect_goes_through_the_same_checks() {
+    const CUSTOM: SandboxFlags = SandboxFlags::TOP_NAVIGATION_TO_CUSTOM_PROTOCOLS;
+    let srv = pages();
+    // A scheme no page may launch, and one that no program opens.
+    for (path, says) in [
+        ("/script", "Not allowed to launch 'vbscript:'."),
+        ("/nobodys", "Failed to launch 'nobodys:' because"),
+    ] {
+        let (mut r, page, _system) = tab_at(&srv.url("/"));
+        go_through(&mut r, &page, &srv.url(path), How::default());
+        wait_till_aborted(&mut r, 1);
+        wait_for_console(&mut r, 1);
+        assert!(console(&r)[0].2.starts_with(says), "{:?}", console(&r));
+        assert_eq!(r.web_contents.last_committed_url(), Some(page.url.as_str()));
+        r.shutdown();
+    }
+    // The frame's sandbox, but for what the user did.
+    for gesture in [false, true] {
+        let (mut r, page, _system) = tab_at(&srv.url("/"));
+        let frame = iframe(&mut r, &page, CUSTOM, None);
+        let how = How {
+            gesture,
+            form: false,
+        };
+        r.send(begin(page.frame, frame, &srv.url("/signed-in"), how));
+        wait_till_aborted(&mut r, 1);
+        if gesture {
+            wait_till_asked(&mut r);
+        } else {
+            assert!(console(&r)[0].2.contains("blocked by sandbox"));
+        }
+        r.shutdown();
+    }
+    // The policies of the page a form is of.
+    let (mut r, page, system) = tab_at(&srv.url("/no-forms"));
+    let form = How {
+        gesture: true,
+        form: true,
+    };
+    go_through(&mut r, &page, &srv.url("/signed-in"), form);
+    wait_till_aborted(&mut r, 1);
+    assert_eq!(system.looked_up(), [""; 0]);
+    // What the browser loads itself, but not for a server's saying so, is an
+    // error's page as ever.
+    r.navigate(srv.url("/file"));
+    let is_error = |msg: &RendererMsg| match msg {
+        RendererMsg::CommitNavigation { error_page, .. } => *error_page,
+        _ => false,
+    };
+    assert!(r.wait_for(TIMEOUT, |r| r.heard.iter().any(is_error)));
+    assert_eq!(r.aborted.len(), 1);
+    r.shutdown();
+}
+
+/// A tab that a page of `srv` opened with a link to `path`, before anything
+/// has come of it.
+fn tab_opened_for(srv: &TestServer, path: &str) -> (FakeRenderer, System) {
+    let (mut opener, page, _system) = tab_at(&srv.url("/"));
+    open_window(
+        &mut opener,
+        page.frame,
+        &srv.url(path),
+        NewWindow::ByKeys,
+        true,
+    );
+    let [params] = <[_; 1]>::try_from(opener.web_contents.take_opened()).expect("a tab");
+    opener.shutdown();
+    let mut r = FakeRenderer::new(in_memory());
+    let system = System::default();
+    r.web_contents
+        .set_external_protocol_handler(ExternalProtocolHandler::new(Box::new(system.clone())));
+    r.web_contents.navigate_opened(&mut r.hosts, &params);
+    r.settle();
+    (r, system)
+}
+
+#[test]
+fn a_tab_of_no_more_use_is_left_empty() {
+    let srv = pages();
+    // Whatever comes of it: a program opens it, the user says no, no program
+    // does, and no page may have one do so.
+    for reply in [OPEN, CANCEL] {
+        let (mut r, system) = tab_opened_for(&srv, "/signed-in");
+        let dialog = wait_till_asked(&mut r);
+        assert_eq!(r.aborted.len(), 1);
+        assert_eq!(r.left_empty, 0, "the user is still asked");
+        assert!(!r.web_contents.is_left_empty());
+        answer(&mut r, dialog.id, reply);
+        assert_eq!(r.left_empty, 1);
+        assert!(r.web_contents.is_left_empty());
+        if reply == OPEN {
+            assert_eq!(system.wait_till_started(1), ["slack:in?code=1"]);
+        }
+        r.shutdown();
+    }
+    for path in ["/nobodys", "/script"] {
+        let (mut r, _system) = tab_opened_for(&srv, path);
+        assert!(r.wait_for(TIMEOUT, |r| r.left_empty == 1), "{path}");
+        assert!(r.web_contents.is_left_empty());
+        r.shutdown();
+    }
+
+    // The policies of the page whose form is sent to it don't let it either.
+    let (opener, page, _system) = tab_at(&srv.url("/no-forms"));
+    let state = opener.web_contents.initiator_state(page.frame);
+    opener.shutdown();
+    let (mut r, system) = tab_opened_for(&srv, "/nobodys");
+    assert!(r.wait_for(TIMEOUT, |r| r.left_empty == 1));
+    let frame = r.web_contents.frame_tree().root_local_token();
+    let form = How {
+        gesture: true,
+        form: true,
+    };
+    navigate_from_elsewhere(&mut r, state, frame, "slack:a", form);
+    assert_eq!(system.looked_up(), ["nobodys:in"]);
+    assert_eq!(r.left_empty, 2);
+    r.shutdown();
+}
+
+#[test]
+fn a_tab_with_something_in_it_isnt_left_empty() {
+    let srv = pages();
+    let gate = Gate::new();
+    srv.serve("/slow", Route::ok("text/html", "").held(&gate));
+    type Has = fn(&mut FakeRenderer, &TestServer);
+    // A document, one on its way, one its renderer hasn't said it has yet,
+    // and what a script wrote.
+    let a_page: Has = |r, srv| {
+        r.commit(&srv.url("/two"), TIMEOUT).expect("commits");
+    };
+    let a_page_to_come: Has = |r, srv| r.navigate(srv.url("/slow"));
+    let a_page_sent: Has = |r, srv| {
+        r.navigate(srv.url("/two"));
+        let commits = |msg: &RendererMsg| matches!(msg, RendererMsg::CommitNavigation { .. });
+        assert!(r.wait_for(TIMEOUT, |r| r.heard.iter().any(commits)));
+    };
+    let a_script_wrote: Has = |r, _| {
+        let frame = r.web_contents.frame_tree().root_local_token();
+        r.send(RendererHostMsg::DidOpenDocumentInputStream { frame, url: None });
+    };
+    for (has, is_asked) in [
+        // Which is another site's than the one it was asked on.
+        (a_page, false),
+        (a_page_to_come, true),
+        (a_page_sent, true),
+        (a_script_wrote, true),
+    ] {
+        let (mut r, _system) = tab_opened_for(&srv, "/signed-in");
+        let dialog = wait_till_asked(&mut r);
+        has(&mut r, &srv);
+        assert_eq!(asked(&r).is_some(), is_asked);
+        answer(&mut r, dialog.id, CANCEL);
+        assert_eq!(r.left_empty, 0);
+        assert!(!r.web_contents.is_left_empty());
+        r.shutdown();
+    }
+    gate.open();
+    // Nor one that no page opened.
+    let mut r = FakeRenderer::new(in_memory());
+    r.navigate(srv.url("/nobodys"));
+    wait_till_aborted(&mut r, 1);
+    wait_till_looked_up(&mut r, 1);
+    assert_eq!(r.left_empty, 0);
     r.shutdown();
 }

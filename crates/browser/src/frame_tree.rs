@@ -2112,6 +2112,13 @@ impl FrameTree {
         self.node(frame)?.navigation.as_ref()
     }
 
+    /// Whether another document is to come in `frame`: a navigation of it is
+    /// on its way, or was sent to commit.
+    pub(crate) fn is_navigating(&self, frame: FrameTreeNodeId) -> bool {
+        self.node(frame)
+            .is_some_and(|node| node.navigation.is_some() || !node.committing.is_empty())
+    }
+
     /// The URL of `frame`'s navigation `navigation_id` while it is on its
     /// way, or sent to commit and not yet reported committed: none once it
     /// has committed, or stopped, or another took its place, or the frame
@@ -4131,6 +4138,7 @@ mod tests {
             user_gesture: false,
             initiator_renderer: None,
             parent_asked: false,
+            reporter: None,
             load: crate::navigation_request::Loading::default(),
             response: None,
             end: None,
@@ -4685,6 +4693,7 @@ mod tests {
                 user_gesture: false,
                 initiator_renderer: Some(RendererId(renderer)),
                 parent_asked: false,
+                reporter: None,
                 load: crate::navigation_request::Loading::default(),
                 response: None,
                 end: None,
@@ -5355,6 +5364,7 @@ mod tests {
             user_gesture: false,
             initiator_renderer: None,
             parent_asked: false,
+            reporter: None,
             load: crate::navigation_request::Loading::default(),
             response: None,
             end: None,

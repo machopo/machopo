@@ -2680,7 +2680,11 @@ impl BrowserView {
                 UiMessage::OpenBlockedPopup(index) => {
                     self.close_bubble();
                     let opener = self.tabs.active().tab();
-                    if let Some(params) = self.tabs.active_mut().take_blocked_popup(index) {
+                    let popup = self
+                        .tabs
+                        .active_mut()
+                        .take_blocked_popup(&self.hosts, index);
+                    if let Some(params) = popup {
                         self.open_from(opener, params);
                     }
                 }
@@ -3343,6 +3347,17 @@ impl BrowserView {
             ContentsEvent::StorageAccessPromptDismissed => {
                 if tab == Some(self.tabs.active().tab()) {
                     self.close_storage_access_bubble();
+                }
+                Vec::new()
+            }
+            ContentsEvent::LeftEmpty => {
+                // The last tab stays, as closing it closes the window. A page
+                // may have gone somewhere in the tab since.
+                if let Some(tab) = tab
+                    && self.tabs.count() > 1
+                    && self.contents(tab).is_some_and(WebContents::is_left_empty)
+                {
+                    self.close(tab);
                 }
                 Vec::new()
             }

@@ -5636,11 +5636,12 @@ navigator.permissions.query({ name: 'storage-access' }).then(status => {
     assert!(browser.end().success());
 }
 
-/// `Page.navigate` to an HTTP `204` or `205` response returns
+/// `Page.navigate` to an HTTP `204` or `205` response, or one redirected to
+/// a URL that another program opens, returns
 /// `errorText: "net::ERR_ABORTED"`, leaves the current document intact, and
 /// lets `Machopo.waitForLoad` finish promptly without hanging.
 #[test]
-fn http_204_and_205_navigate_returns_aborted_and_does_not_hang_wait_for_load() {
+fn a_navigation_with_no_document_returns_aborted_and_does_not_hang_wait_for_load() {
     let server = server(&[
         (
             "/start",
@@ -5651,13 +5652,14 @@ fn http_204_and_205_navigate_returns_aborted_and_does_not_hang_wait_for_load() {
         ),
         ("/204", Route::new(204, b"")),
         ("/205", Route::new(205, b"")),
+        ("/program", Route::redirect(302, "slack:in")),
     ]);
     let mut browser = Browser::start();
     let session = browser.attach();
     browser.navigate(&session, &server.url("/start"));
     assert_eq!(browser.query("#out")["element"]["text"], "stay");
 
-    for path in ["/204", "/205"] {
+    for path in ["/204", "/205", "/program"] {
         let nav = browser
             .call(
                 Some(&session),

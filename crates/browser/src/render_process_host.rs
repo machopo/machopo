@@ -5106,6 +5106,7 @@ impl IoThreadHost {
                                 client_hints: created.client_hints,
                                 top_frame: Some(created.owner_params.top_frame),
                                 redirect_check: None,
+                                external_redirects: None,
                                 coep_reporting: None,
                                 prohibits_mixed_security_contexts: created
                                     .owner_params
@@ -5793,6 +5794,7 @@ impl IoThreadHost {
                 client_hints: checked.client_hints,
                 top_frame: Some(checked.top_frame),
                 redirect_check: None,
+                external_redirects: None,
                 coep_reporting,
                 prohibits_mixed_security_contexts: checked.prohibits_mixed_security_contexts,
                 insecure_requests_policy: checked.insecure_requests_policy,

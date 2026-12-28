@@ -133,6 +133,9 @@ pub(crate) struct NavigationRequest {
     /// tab), used to keep inline `data:` / opaque `blob:` navigations in their
     /// initiator's process.
     pub(crate) initiator_renderer: Option<RendererId>,
+    /// The document that asked for it, which is told what comes of another
+    /// program's URL it is redirected to: none for the browser's own.
+    pub(crate) reporter: Option<CspReporter>,
     pub(crate) load: Loading,
     /// The document its frame's `<iframe>` is in asked for it (`src`
     /// changed, or its script set the frame's `location`), which is told how

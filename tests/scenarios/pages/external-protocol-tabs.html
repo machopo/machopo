@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Tabs</title>
+<style>
+  /* What is clicked is under where the question shows. */
+  body { margin: 0; padding: 300px 20px 20px; font: 16px/1.5 sans-serif; background: #d8dcec; }
+  button { font: inherit; padding: 4px 12px; }
+</style>
+<p><a id="blank" target="_blank" href="slack://blank">A new tab the page can't have</a>,
+<a id="opener" target="_blank" rel="opener" href="slack://opener">one it can</a>
+<p><button id="open">a script's</button>
+<button id="write">one it writes to</button>
+<p><a id="sign-in" href="external-protocol-signed-in.redirect">Sign in</a>,
+<a id="sign-in-tab" target="_blank" href="external-protocol-signed-in.redirect">in a new tab</a>
+<p id="result">nothing yet</p>
+<script>
+  const on = (id, run) => document.querySelector(id).addEventListener('click', run);
+  on('#open', () => window.open('slack://script'));
+  on('#write', () => {
+    window.open('slack://written').document.write('<title>Written</title><p id=text>by the page');
+  });
+  // Another site's, which is who asks.
+  for (const link of document.querySelectorAll('[href$=redirect]')) {
+    link.href = `http://b.localhost:${location.port}/${link.getAttribute('href')}`;
+  }
+  document.addEventListener('keydown', event => {
+    document.querySelector('#result').textContent = `heard ${event.key}`;
+  });
+  // Nobody asked for this one.
+  window.open('slack://blocked');
+</script>
+</html>

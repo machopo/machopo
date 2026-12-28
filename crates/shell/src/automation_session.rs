@@ -665,7 +665,7 @@ fn loading_failed(navigation_id: u64, error: &protocol::network::NetError) -> Va
         "timestamp": TimeTicks::now().as_secs_f64(),
         "type": "Document",
         "errorText": error.error_text(),
-        "canceled": false,
+        "canceled": error.code == protocol::network::NetErrorCode::Aborted,
     });
     if let Some(reason) = error.devtools_blocked_reason()
         && let Some(map) = params.as_object_mut()
@@ -2225,7 +2225,8 @@ impl AutomationSession {
             | ContentsEvent::StorageAccessPromptDismissed
             | ContentsEvent::JavaScriptDialogChanged
             | ContentsEvent::ExternalProtocolLookedUp { .. }
-            | ContentsEvent::ExternalProtocolStateChanged => {}
+            | ContentsEvent::ExternalProtocolStateChanged
+            | ContentsEvent::LeftEmpty => {}
             // Nothing says what the page shows: what waited for it fails,
             // as one whose renderer went.
             ContentsEvent::VisualStateFailed { request_id } => {

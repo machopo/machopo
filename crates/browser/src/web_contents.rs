@@ -52,8 +52,8 @@ use crate::content_settings::{
 use crate::cross_origin_opener_policy::{self, CrossOriginOpenerPolicyStatus};
 use crate::debug_urls::{DebugUrl, debug_url};
 use crate::external_protocol_handler::{
-    self, BlockState, ExternalProtocolDialog, ExternalProtocolHandler, ExternalProtocolReply,
-    ExternalProtocolRequest, ExternalProtocolRequests,
+    self, BlockState, ExternalProtocolDialog, ExternalProtocolHandler, ExternalProtocolInitiator,
+    ExternalProtocolReply, ExternalProtocolRequest, ExternalProtocolRequests,
 };
 use crate::frame_tree::{
     ChildReportedGeometry, CommittedOrigin, FrameHost, FrameTree, FrameTreeNodeId, LocalLookup,
@@ -201,7 +201,8 @@ pub enum ContentsEvent {
     /// its frame keeping its document (Chromium's `net::ERR_ABORTED`): its
     /// response was HTTP `204 No Content` or `205 Reset Content` (HTML
     /// §7.4.2.2, `NavigationRequest::OnResponseStarted`), or it was a
-    /// form's its document's `form-action` refused.
+    /// form's its document's `form-action` refused, or it was redirected to
+    /// a URL that another program opens.
     NavigationAborted {
         frame: FrameTreeNodeId,
         devtools_frame: DevToolsFrameToken,
@@ -334,6 +335,10 @@ pub enum ContentsEvent {
     /// [`external_protocol_permissions`](WebContents::external_protocol_permissions)
     /// what isn't asked.
     ExternalProtocolStateChanged,
+    /// A page opened the tab for no more than a URL that another program
+    /// opens, or doesn't: that is over, and the tab was left empty. The
+    /// embedder closes it, if it still is ([`WebContents::is_left_empty`]).
+    LeftEmpty,
 }
 
 /// What a permission changed for ([`WebContents::permission_changed`]).
@@ -724,6 +729,9 @@ pub struct WebContents {
     /// script may close it whatever its session history's length, in
     /// whichever renderer its documents are, opener or none.
     opened_by_script: bool,
+    /// A page opened the tab, by script or a link, and no script has written
+    /// to a document in it since ([`Self::is_left_empty`]).
+    is_as_a_page_opened_it: bool,
     /// Outgoing COOP reporting identity (`(stripped_url, reporting_source)`)
     /// inherited from a same-origin opener's top-level document for this
     /// popup's initial `about:blank` navigation (ignored once a real load
@@ -1804,6 +1812,9 @@ pub struct BlockedPopup {
     /// Pre-validated parameters ready for
     /// [`WebContents::navigate_opened`] when the user chooses to open it.
     pub open_params: OpenUrlParams,
+    /// It was for another program's URL, which opens in no tab: that URL, and
+    /// who asked.
+    handed_over: Option<(url::Url, ExternalProtocolInitiator)>,
 }
 
 /// The longest title a tab takes, in UTF-16 code units (Chromium's
@@ -1953,6 +1964,7 @@ impl WebContents {
             opener: None,
             permitted_sandboxed_navigator: None,
             opened_by_script: false,
+            is_as_a_page_opened_it: false,
             initial_coop_reporter: None,
             focus_requested: false,
             popup_root: None,
@@ -2181,6 +2193,7 @@ impl WebContents {
             opener: Some(opened_by),
             permitted_sandboxed_navigator: params.opener_sandboxed_navigation.then_some(opened_by),
             opened_by_script: true,
+            is_as_a_page_opened_it: true,
             initial_coop_reporter: params
                 .initial_coop_url
                 .clone()
@@ -2525,6 +2538,7 @@ impl WebContents {
     /// asked for nothing: it goes on if that one goes.
     pub fn navigate_opened(&mut self, hosts: &mut RenderProcessHosts, params: &OpenUrlParams) {
         let peers = &mut Peers::none();
+        self.is_as_a_page_opened_it = true;
         self.frame_tree.set_main_frame_sandbox(params.sandbox);
         self.begin_navigation(
             hosts,
@@ -3490,9 +3504,21 @@ impl WebContents {
                 BadMessageReason::NewTabOfSandboxedFrame,
             );
         }
-        if let Err(why) = self.page_may_load(url, true, origin.local) {
-            tracing::warn!(%url, why, "a page's new tab goes nowhere");
-            return;
+        match self.page_may_navigate_to(url, true, origin.local) {
+            Ok(PageNavigation::Loads) => {}
+            Ok(PageNavigation::HandsOver(external)) => {
+                return self.hand_over_for_no_window(
+                    hosts,
+                    initiator,
+                    &external,
+                    has_user_activation,
+                    false,
+                );
+            }
+            Err(why) => {
+                tracing::warn!(%url, why, "a page's new tab goes nowhere");
+                return;
+            }
         }
         let sandbox = if sandbox.contains(SandboxFlags::PROPAGATES_TO_AUXILIARY_BROWSING_CONTEXTS) {
             sandbox
@@ -3516,7 +3542,7 @@ impl WebContents {
             referrer_policy,
             post_data: None,
             form_submission: false,
-            reporter: None,
+            reporter: self.csp_reporter_elsewhere(initiator),
         });
     }
 
@@ -3655,9 +3681,13 @@ impl WebContents {
                     request_id: asked.request_id,
                     reply: CreateNewWindowReply::Blocked,
                 });
+                let reporter = self.csp_reporter(opener_node);
+                let initiator_url = self.frame_tree.url(opener_node).map(str::to_owned);
                 self.record_blocked_popup(
                     asked.url,
                     origin,
+                    initiator_url.as_deref(),
+                    reporter,
                     propagated_sandbox,
                     policy_container,
                     if asked.noreferrer {
@@ -3685,16 +3715,32 @@ impl WebContents {
         let noopener = asked.noopener || asked.noreferrer || !lock_allows || suppressed;
         // A noopener window's navigation is the browser's: one a page may
         // not make goes nowhere, the window staying at its `about:blank`.
-        // The others' are their renderer's, checked as they come.
-        let (url, post_data) = if noopener
-            && !asked.url.is_empty()
-            && let Err(why) = self.page_may_load(asked.url, true, origin.local)
-        {
-            tracing::warn!(url = asked.url, why, "a page's new window goes nowhere");
-            (String::new(), None)
-        } else {
-            (asked.url.to_owned(), asked.post_data.cloned())
-        };
+        // For another program's URL there is no window at all: the page can't
+        // tell, and the user is asked where they are. The others' are their
+        // renderer's, checked as they come.
+        let (mut url, mut post_data) = (asked.url.to_owned(), asked.post_data.cloned());
+        if noopener && !url.is_empty() {
+            match self.page_may_navigate_to(&url, true, origin.local) {
+                Ok(PageNavigation::Loads) => {}
+                Ok(PageNavigation::HandsOver(external)) => {
+                    opener_handle.send(RendererMsg::NewWindowCreated {
+                        request_id: asked.request_id,
+                        reply: CreateNewWindowReply::Ignored,
+                    });
+                    return self.hand_over_for_no_window(
+                        hosts,
+                        opener_node,
+                        &external,
+                        asked.user_gesture,
+                        asked.form_submission,
+                    );
+                }
+                Err(why) => {
+                    tracing::warn!(url, why, "a page's new window goes nowhere");
+                    (url, post_data) = (String::new(), None);
+                }
+            }
+        }
         let (referrer, referrer_policy) = if asked.noreferrer {
             (None, protocol::network::ReferrerPolicy::NoReferrer)
         } else {
@@ -3739,10 +3785,16 @@ impl WebContents {
         });
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "what a window opens with, of the document that asked for it"
+    )]
     fn record_blocked_popup(
         &mut self,
         asked_url: &str,
         initiator: CommittedOrigin,
+        initiator_url: Option<&str>,
+        reporter: Option<CspReporter>,
         sandbox: protocol::sandbox::SandboxFlags,
         policy_container: net::policy_container::PolicyContainer,
         referrer: Option<String>,
@@ -3756,14 +3808,23 @@ impl WebContents {
         // later opens a URL a page may not navigate to (matching `noopener`).
         // Blocked popups never retain POST bodies (which can be up to 64 MiB
         // and hold blob leases): if the user later opens one, it opens as GET.
-        let url = if asked_url.is_empty() {
-            "about:blank".to_owned()
-        } else if let Err(why) = self.page_may_load(asked_url, true, initiator.local) {
-            tracing::warn!(url = asked_url, why, "a page's blocked popup goes nowhere");
-            "about:blank".to_owned()
-        } else {
-            asked_url.to_owned()
-        };
+        let mut url = "about:blank".to_owned();
+        let mut handed_over = None;
+        if !asked_url.is_empty() {
+            match self.page_may_navigate_to(asked_url, true, initiator.local) {
+                Ok(PageNavigation::Loads) => url = asked_url.to_owned(),
+                Ok(PageNavigation::HandsOver(external)) => {
+                    let origin = Some(&initiator.origin);
+                    let initiator =
+                        ExternalProtocolInitiator::document(origin, initiator_url, reporter);
+                    url = external.to_string();
+                    handed_over = Some((external, initiator));
+                }
+                Err(why) => {
+                    tracing::warn!(url = asked_url, why, "a page's blocked popup goes nowhere");
+                }
+            }
+        }
         // Cap `display_url` at 4,096 UTF-16 code units so the popup blocker
         // bubble never shapes multi-megabyte URLs while keeping the full
         // bounded URL on `open_params` if the user chooses to open it.
@@ -3784,6 +3845,7 @@ impl WebContents {
                 form_submission: false,
                 reporter: None,
             },
+            handed_over,
         });
     }
 
@@ -3885,15 +3947,37 @@ impl WebContents {
         true
     }
 
-    /// Removes and returns the blocked popup at `index` so the embedder can
-    /// open it via [`navigate_opened`](Self::navigate_opened). Returns `None`
-    /// if `index` is out of bounds.
-    pub fn take_blocked_popup(&mut self, index: usize) -> Option<OpenUrlParams> {
+    /// Removes and returns the blocked popup at `index`, which the user
+    /// opens, so the embedder can open it via
+    /// [`navigate_opened`](Self::navigate_opened). Returns `None` if `index`
+    /// is out of bounds, and for another program's URL, which is handed over
+    /// here, as no page can have a window of it.
+    pub fn take_blocked_popup(
+        &mut self,
+        hosts: &RenderProcessHosts,
+        index: usize,
+    ) -> Option<OpenUrlParams> {
         if index >= self.blocked_popups.len() {
             return None;
         }
         self.blocked_popup_total = self.blocked_popup_total.saturating_sub(1);
-        Some(self.blocked_popups.remove(index).open_params)
+        let BlockedPopup {
+            open_params,
+            handed_over,
+            ..
+        } = self.blocked_popups.remove(index);
+        let Some((url, mut initiator)) = handed_over else {
+            return Some(open_params);
+        };
+        // The user asked for it themself, whatever has become of its frame.
+        initiator.reporter = initiator
+            .reporter
+            .filter(|reporter| self.is_shown(reporter));
+        self.external_protocols.handler.permit_launch();
+        // Its frame may open windows, which none may that has no leave for
+        // this (`SandboxFlags::TOP_NAVIGATION_TO_CUSTOM_PROTOCOLS`).
+        self.launch_url(hosts, &url, initiator, SandboxFlags::NONE, true);
+        None
     }
 
     /// The new windows script asked for since last asked, in order, for
@@ -3993,22 +4077,10 @@ impl WebContents {
         Ok(PageNavigation::Loads)
     }
 
-    /// [`Self::page_may_navigate_to`], for a tab of its own, which isn't
-    /// opened for another program's URL.
-    fn page_may_load(&self, url: &str, main_frame: bool, local: bool) -> Result<(), &'static str> {
-        match self.page_may_navigate_to(url, main_frame, local)? {
-            PageNavigation::Loads => Ok(()),
-            PageNavigation::HandsOver(_) => Err("no tab opens for another program's URL"),
-        }
-    }
-
     /// `asked`, `frame` was to navigate to `url`, which another program opens,
-    /// if a page may have it do so (Chromium's `LaunchURL`, then
-    /// `ExternalProtocolHandler::LaunchUrl`): once the system has said which
-    /// one does (`on_external_protocol_looked_up`), and the user said yes.
-    /// The policies any navigation is asked of come first; one they refuse
-    /// leaves its frame as it is, too (Chromium's shows an error page where
-    /// `frame-src` refused).
+    /// if a page may have it do so ([`Self::launch_url`]). The policies any
+    /// navigation is asked of come first; one they refuse leaves its frame as
+    /// it is, too (Chromium's shows an error page where `frame-src` refused).
     fn hand_over(
         &mut self,
         hosts: &RenderProcessHosts,
@@ -4016,37 +4088,87 @@ impl WebContents {
         url: &url::Url,
         asked: &Asked,
     ) {
+        let sandbox = self.frame_tree.pending_sandbox(frame);
+        self.hand_over_as(hosts, frame, sandbox, url, asked);
+    }
+
+    /// [`Self::hand_over`], for a new tab that a link or script of `opener`
+    /// was to open for `url`: none does, as the page can't have it. As if the
+    /// tab's page were to go there, but that it is up to `opener`'s sandbox.
+    fn hand_over_for_no_window(
+        &mut self,
+        hosts: &RenderProcessHosts,
+        opener: FrameTreeNodeId,
+        url: &url::Url,
+        has_user_activation: bool,
+        form_submission: bool,
+    ) {
+        let asked = Asked {
+            initiator: Some(opener),
+            has_user_activation,
+            form_submission,
+            ..Asked::default()
+        };
+        let sandbox = self.frame_tree.pending_sandbox(opener);
+        self.hand_over_as(hosts, self.frame_tree.root(), sandbox, url, &asked);
+    }
+
+    fn hand_over_as(
+        &mut self,
+        hosts: &RenderProcessHosts,
+        frame: FrameTreeNodeId,
+        sandbox: SandboxFlags,
+        url: &url::Url,
+        asked: &Asked,
+    ) {
         let csp = self.navigation_csp(frame, asked);
         if self.check_navigation_csp(hosts, &csp, url.as_str(), url.as_str(), None, false)
             != NavigationCspOutcome::Allowed
         {
-            return;
+            return self.external_protocol_request_over();
         }
-        let scheme = url.scheme();
-        // As `page_may_navigate_to` tells a site: an opaque origin (of a
-        // sandboxed frame) says nothing to the user, the site it was loaded
-        // from does (Chromium's precursor origin).
-        let (origin, document_url, reporter) = match (asked.initiator, &asked.elsewhere) {
-            (Some(initiator), _) => (
+        let initiator = match (asked.initiator, &asked.elsewhere) {
+            (Some(initiator), _) => ExternalProtocolInitiator::document(
                 self.frame_tree.origin(initiator),
                 self.frame_tree.url(initiator),
                 self.csp_reporter(initiator),
             ),
-            (None, Some(elsewhere)) => (
+            (None, Some(elsewhere)) => ExternalProtocolInitiator::document(
                 Some(&elsewhere.origin.origin),
                 elsewhere.url.as_deref(),
                 elsewhere.reporter,
             ),
-            (None, None) => (None, None, None),
+            (None, None) => ExternalProtocolInitiator::document(None, None, None),
         };
-        let remembered_of = origin
-            .filter(|origin| site::is_potentially_trustworthy_origin(origin))
-            .cloned();
-        let origin = origin
-            .filter(|origin| origin.is_tuple())
-            .cloned()
-            .or_else(|| Some(url::Url::parse(document_url?).ok()?.origin()))
-            .filter(url::Origin::is_tuple);
+        self.launch_url(hosts, url, initiator, sandbox, asked.has_user_activation);
+    }
+
+    /// Has another program open `url` for `initiator`, in a frame sandboxed by
+    /// `sandbox`, if it may (Chromium's `LaunchURL`, then
+    /// `ExternalProtocolHandler::LaunchUrl`): once the system has said which
+    /// one does (`on_external_protocol_looked_up`), and the user said yes.
+    fn launch_url(
+        &mut self,
+        hosts: &RenderProcessHosts,
+        url: &url::Url,
+        initiator: ExternalProtocolInitiator,
+        sandbox: SandboxFlags,
+        has_user_activation: bool,
+    ) {
+        self.look_up_program(hosts, url, initiator, sandbox, has_user_activation);
+        self.external_protocol_request_over();
+    }
+
+    fn look_up_program(
+        &mut self,
+        hosts: &RenderProcessHosts,
+        url: &url::Url,
+        initiator: ExternalProtocolInitiator,
+        sandbox: SandboxFlags,
+        has_user_activation: bool,
+    ) {
+        let scheme = url.scheme();
+        let reporter = initiator.reporter;
         let refused = |contents: &Self, why: &str| {
             tracing::warn!(scheme, why, "a page may not launch another program");
             let text = format!("Not allowed to launch '{scheme}:'{why}");
@@ -4063,10 +4185,9 @@ impl WebContents {
         // page navigating. The sandbox is the frame's, not what the document
         // that asked was given besides. A main frame has leave: it is only
         // sandboxed as the popup of a frame with `allow-popups`, which is it.
-        let sandbox = self.frame_tree.pending_sandbox(frame);
         if sandbox.contains(SandboxFlags::TOP_NAVIGATION_TO_CUSTOM_PROTOCOLS)
             && (sandbox.contains(SandboxFlags::TOP_NAVIGATION_BY_USER_ACTIVATION)
-                || !asked.has_user_activation)
+                || !has_user_activation)
         {
             tracing::warn!(scheme, "a sandboxed frame may not launch another program");
             return self.tell_of_external_protocol(
@@ -4080,15 +4201,14 @@ impl WebContents {
             return refused(self, " because a user gesture is required.");
         }
         let settings = self.partition.content_settings();
-        let is_allowed = remembered_of
+        let is_allowed = initiator
+            .remembered_of
             .as_ref()
             .is_some_and(|origin| settings.is_external_protocol_allowed(origin, scheme));
         let request = ExternalProtocolRequest::new(
             url,
             block_state == BlockState::Ask && !is_allowed,
-            origin,
-            remembered_of,
-            reporter,
+            initiator,
             self.frame_tree.origin(self.frame_tree.root()).cloned(),
         );
         let post = self.poster();
@@ -4106,9 +4226,19 @@ impl WebContents {
         id: u64,
         application: Option<String>,
     ) {
-        let Some(request) = self.external_protocols.looked_up(id) else {
-            return;
-        };
+        if let Some(request) = self.external_protocols.looked_up(id) {
+            self.on_program_known(hosts, id, request, application);
+            self.external_protocol_request_over();
+        }
+    }
+
+    fn on_program_known(
+        &mut self,
+        hosts: &RenderProcessHosts,
+        id: u64,
+        request: ExternalProtocolRequest,
+        application: Option<String>,
+    ) {
         let Some(application) = application else {
             let text = format!(
                 "Failed to launch '{}:' because the scheme does not have a registered handler.",
@@ -4116,7 +4246,7 @@ impl WebContents {
             );
             return self.tell_of_external_protocol(
                 hosts,
-                request.reporter,
+                request.initiator.reporter,
                 ConsoleMessageLevel::Error,
                 text,
             );
@@ -4125,10 +4255,8 @@ impl WebContents {
             return self.launch(hosts, request);
         }
         // The user would be asked for a page they no longer see.
-        let document = request.reporter.and_then(|reporter| reporter.document);
-        let has_gone = document.is_some_and(|(frame, document)| {
-            self.frame_tree.document_sequence(frame) != Some(document)
-        });
+        let reporter = request.initiator.reporter;
+        let has_gone = reporter.is_some_and(|reporter| !self.is_shown(&reporter));
         let root = self.frame_tree.root();
         if has_gone || self.frame_tree.origin(root) != request.main_frame_origin.as_ref() {
             return;
@@ -4144,12 +4272,45 @@ impl WebContents {
     /// (`LaunchUrlWithoutSecurityCheck`).
     fn launch(&mut self, hosts: &RenderProcessHosts, request: ExternalProtocolRequest) {
         let text = format!("Launched external handler for '{}:'.", request.scheme);
-        self.tell_of_external_protocol(hosts, request.reporter, ConsoleMessageLevel::Info, text);
+        let ExternalProtocolInitiator {
+            remembered_of,
+            reporter,
+            ..
+        } = request.initiator;
+        self.tell_of_external_protocol(hosts, reporter, ConsoleMessageLevel::Info, text);
         self.external_protocols.handler.open(request.url);
-        self.external_protocols
-            .launched_for
-            .extend(request.remembered_of);
+        self.external_protocols.launched_for.extend(remembered_of);
         self.post(ContentsEvent::ExternalProtocolStateChanged);
+    }
+
+    /// Something came of a page's request that another program open a URL,
+    /// whatever it is: a tab opened for no more than that has had its use
+    /// (`ExternalProtocolHandler::LaunchUrlWithoutSecurityCheck` closes one
+    /// too, but leaves the user with it where no program opened the URL).
+    fn external_protocol_request_over(&self) {
+        if self.is_left_empty() {
+            self.post(ContentsEvent::LeftEmpty);
+        }
+    }
+
+    /// Whether a page opened the tab and there is nothing in it, nor to come:
+    /// only the `about:blank` it started with, which no script wrote to.
+    /// What script did to that document without `document.open()` the browser
+    /// isn't told.
+    pub fn is_left_empty(&self) -> bool {
+        let root = self.frame_tree.root();
+        self.is_as_a_page_opened_it
+            && !self.frame_tree.has_committed_real_load(root)
+            && !self.frame_tree.is_navigating(root)
+            && self.external_protocols.is_empty()
+    }
+
+    /// Whether `reporter`'s document is still the one its frame shows: one of
+    /// another tab's is, for all that this one knows.
+    fn is_shown(&self, reporter: &CspReporter) -> bool {
+        reporter.document.is_none_or(|(frame, document)| {
+            self.frame_tree.document_sequence(frame) == Some(document)
+        })
     }
 
     /// `reporter`'s document's console says what came of a URL that another
@@ -4210,7 +4371,7 @@ impl WebContents {
         };
         match reply {
             ExternalProtocolReply::Open { always } => {
-                if always && let Some(origin) = request.remembered_of.clone() {
+                if always && let Some(origin) = request.initiator.remembered_of.clone() {
                     let scheme = request.scheme.clone();
                     self.partition
                         .content_settings()
@@ -4225,6 +4386,7 @@ impl WebContents {
                 self.post(ContentsEvent::ExternalProtocolStateChanged);
             }
         }
+        self.external_protocol_request_over();
     }
 
     /// The user isn't asked about another program any more.
@@ -5150,6 +5312,7 @@ impl WebContents {
                     user_gesture,
                     initiator_renderer,
                     parent_asked: false,
+                    reporter: None,
                     load: Loading::default(),
                     response: None,
                     end: None,
@@ -5336,6 +5499,10 @@ impl WebContents {
         let has_begin = asked.begin.is_some();
         let parent_asked =
             asked.initiator.is_some() && asked.initiator == self.frame_tree.parent(frame);
+        let reporter = match asked.initiator {
+            Some(initiator) => self.csp_reporter(initiator),
+            None => asked.elsewhere.and_then(|elsewhere| elsewhere.reporter),
+        };
         let navigation = NavigationRequest {
             id: navigation_id,
             begin: asked.begin,
@@ -5347,6 +5514,7 @@ impl WebContents {
             user_gesture,
             initiator_renderer,
             parent_asked,
+            reporter,
             load: Loading::default(),
             response: None,
             end: None,
@@ -5444,6 +5612,7 @@ impl WebContents {
                     client_hints,
                     top_frame: None,
                     redirect_check: None,
+                    external_redirects: Some(external_protocol_handler::is_external),
                     coep_reporting: None,
                     prohibits_mixed_security_contexts: parent_prohibits_mixed,
                     insecure_requests_policy: parent_insecure_policy,
@@ -7861,6 +8030,7 @@ impl WebContents {
             | ContentsEvent::StorageAccessPromptDismissed
             | ContentsEvent::JavaScriptDialogChanged
             | ContentsEvent::ExternalProtocolStateChanged
+            | ContentsEvent::LeftEmpty
             | ContentsEvent::Renderer { .. }
             | ContentsEvent::BadMessage { .. }
             | ContentsEvent::NavigationStarted(_)
@@ -8009,6 +8179,17 @@ impl WebContents {
                 navigation.csp = checks;
                 match outcome {
                     NavigationCspOutcome::Allowed => {
+                        if let Some(external) =
+                            external_protocol_handler::external_url(&redirect.new_url)
+                        {
+                            return self.hand_over_redirect(
+                                hosts,
+                                frame,
+                                navigation_id,
+                                redirect,
+                                &external,
+                            );
+                        }
                         let mixed_form = navigation.mixed_form.clone();
                         if self.check_subframe_mixed_content(
                             hosts,
@@ -8078,6 +8259,36 @@ impl WebContents {
             error: error.clone(),
         });
         self.fail_at_redirect(frame, navigation_id, redirect, error);
+    }
+
+    /// Navigation `navigation_id` of `frame` stops at `redirect`, to `url`,
+    /// which another program opens, if the server that sent it may have it do
+    /// so ([`Self::launch_url`]): how a sign-in in the browser goes back to
+    /// the program that started it. The frame keeps the document it has.
+    fn hand_over_redirect(
+        &mut self,
+        hosts: &RenderProcessHosts,
+        frame: FrameTreeNodeId,
+        navigation_id: u64,
+        redirect: &RedirectInfo,
+        url: &url::Url,
+    ) {
+        let Some(navigation) = self.frame_tree.navigation(frame) else {
+            return;
+        };
+        let has_user_activation = navigation.user_gesture;
+        let initiator =
+            ExternalProtocolInitiator::redirect(&redirect.response.url, navigation.reporter);
+        if let Some(devtools_frame) = self.frame_tree.devtools_token(frame) {
+            self.post(ContentsEvent::NavigationRefused {
+                frame: devtools_frame,
+                navigation_id,
+                error: NetError::new(NetErrorCode::Aborted, url.scheme()),
+            });
+        }
+        self.abort_navigation(frame, navigation_id);
+        let sandbox = self.frame_tree.pending_sandbox(frame);
+        self.launch_url(hosts, url, initiator, sandbox, has_user_activation);
     }
 
     /// Navigation `navigation_id` of `frame` stops at `redirect` and fails
@@ -8717,9 +8928,7 @@ impl WebContents {
         reporter: CspReporter,
         violations: Vec<WireCspViolation>,
     ) {
-        if let Some((frame, document)) = reporter.document
-            && self.frame_tree.document_sequence(frame) != Some(document)
-        {
+        if !self.is_shown(&reporter) {
             return;
         }
         let Some(host) = hosts.host_by_id(reporter.renderer) else {
@@ -13461,6 +13670,7 @@ impl WebContents {
                         );
                     }
                 };
+                self.is_as_a_page_opened_it = false;
                 if let Some(url) = url {
                     if let Err(reason) =
                         self.frame_tree

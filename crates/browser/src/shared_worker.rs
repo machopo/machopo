@@ -423,6 +423,7 @@ impl SharedWorkerService {
                     client_hints,
                     top_frame: None,
                     redirect_check,
+                    external_redirects: None,
                     coep_reporting: None,
                     prohibits_mixed_security_contexts: owner_params
                         .policy_container

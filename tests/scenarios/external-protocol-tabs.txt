@@ -1,0 +1,78 @@
+# URLs that other programs open, in new tabs and as a server redirects to
+# one: a tab with nothing else in it is gone once the question is answered.
+# The programs only pretend to be there: nothing is started.
+window size=800x600 block-popups=on
+register-application slack "Slack"
+navigate-site a.localhost pages/external-protocol-tabs.html
+wait-loaded
+wait-title "Tabs"
+
+# The page can't have the tab: none opens, and the page asks where it is.
+capture page
+click #blank
+expect-differs page
+screenshot no-tab now
+click-dialog ok
+wait-launched "slack://blank"
+wait-dialog none
+key ctrl+Tab
+type "a"
+wait-text #result "heard a"
+
+# It can: the new tab, which has no title of its own, asks, and is gone
+# whatever the answer.
+click #opener
+wait-title "machopo"
+click-dialog cancel
+wait-title "Tabs"
+type "b"
+wait-text #result "heard b"
+click #opener
+wait-title "machopo"
+click-dialog ok
+wait-launched "slack://opener"
+wait-title "Tabs"
+click #open
+wait-title "machopo"
+screenshot new-tab now
+click-dialog ok
+wait-launched "slack://script"
+wait-title "Tabs"
+
+# One the page wrote to stays.
+click #write
+wait-title "Written"
+click-dialog ok
+wait-launched "slack://written"
+wait-dialog none
+wait-text #text "by the page"
+key primary+w
+wait-title "Tabs"
+
+# A sign-in that goes back to its program: the page stays where it is, and
+# the server that sent it there is who asks.
+capture page
+click #sign-in
+expect-differs page
+screenshot redirect now
+click-dialog ok
+wait-launched "slack://signed-in?code=1"
+wait-dialog none
+type "c"
+wait-text #result "heard c"
+# In a new tab, that is gone.
+click #sign-in-tab
+click-dialog cancel
+wait-dialog none
+wait-title "Tabs"
+
+# A popup that was blocked is listed by its URL, and the user has it opened
+# from where the page is. Its icon is at (778, 54), its row at (550, 199).
+click-at 778 54
+screenshot blocked now
+click-at 550 199
+click-dialog ok
+wait-launched "slack://blocked"
+wait-dialog none
+type "d"
+wait-text #result "heard d"

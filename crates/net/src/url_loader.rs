@@ -924,7 +924,7 @@ pub(crate) async fn load(
                 }
             }
         }
-        match redirect_target(&url, &raw)? {
+        match redirect_target(&url, &raw, |next| redirects.may_leave_for(next))? {
             Some(mut next) => {
                 // Followed, so its body isn't read: the cache keeps it as it
                 // is (`DoneReading`).
@@ -1010,6 +1010,10 @@ pub(crate) async fn load(
                             pre_upgrade_next.as_ref(),
                         )
                         .await?;
+                }
+                // Its client was to end it there.
+                if !is_http(&next) {
+                    return Err(unsafe_redirect(&url, &next));
                 }
                 url_chain.push(url);
                 url = next;
@@ -1389,9 +1393,22 @@ fn is_request_body_header_name(name: &str) -> bool {
     .any(|body_header| name.eq_ignore_ascii_case(body_header))
 }
 
+fn is_http(url: &Url) -> bool {
+    matches!(url.scheme(), "http" | "https")
+}
+
+fn unsafe_redirect(url: &Url, next: &Url) -> NetError {
+    NetError::new(NetErrorCode::UnsafeRedirect, format!("{url} -> {next}"))
+}
+
 /// Where a redirect response points, if it is one. A 3xx without a usable
 /// `Location` is an ordinary response and shown as is, as in Chromium.
-fn redirect_target(url: &Url, raw: &RawResponse) -> Result<Option<Url>, NetError> {
+/// `may_leave_for`: whether it may be a URL that nothing here loads.
+fn redirect_target(
+    url: &Url,
+    raw: &RawResponse,
+    may_leave_for: impl Fn(&Url) -> bool,
+) -> Result<Option<Url>, NetError> {
     if !is_redirect_status(raw.status) {
         return Ok(None);
     }
@@ -1416,12 +1433,10 @@ fn redirect_target(url: &Url, raw: &RawResponse) -> Result<Option<Url>, NetError
         )
     })?;
     // Web pages may not redirect to local files, or anything else that
-    // isn't HTTP (`URLRequestHttpJob::IsSafeRedirect`).
-    if !matches!(next.scheme(), "http" | "https") {
-        return Err(NetError::new(
-            NetErrorCode::UnsafeRedirect,
-            format!("{url} -> {next}"),
-        ));
+    // isn't HTTP (`URLRequestHttpJob::IsSafeRedirect`), unless who loads it
+    // has something else open that.
+    if !is_http(&next) && !may_leave_for(&next) {
+        return Err(unsafe_redirect(url, &next));
     }
     // A redirect without a fragment keeps the original one (Fetch, step
     // "HTTP-redirect fetch").
@@ -1657,7 +1672,7 @@ mod tests {
         let base = Url::parse("https://example.test/start").unwrap();
         let prefix = "https://example.test/";
         let exact_path = format!("/{}", "a".repeat(protocol::MAX_URL_BYTES - prefix.len()));
-        let exact = redirect_target(&base, &redirect_response(&base, exact_path))
+        let exact = redirect_target(&base, &redirect_response(&base, exact_path), |_| false)
             .unwrap()
             .expect("redirect at exact MAX_URL_BYTES succeeds");
         assert_eq!(exact.as_str().len(), protocol::MAX_URL_BYTES);
@@ -1666,7 +1681,7 @@ mod tests {
             "/{}",
             "a".repeat(protocol::MAX_URL_BYTES - prefix.len() + 1)
         );
-        let err = redirect_target(&base, &redirect_response(&base, too_long_path))
+        let err = redirect_target(&base, &redirect_response(&base, too_long_path), |_| false)
             .expect_err("redirect exceeding MAX_URL_BYTES must fail");
         assert_eq!(err.code, NetErrorCode::InvalidUrl);
     }

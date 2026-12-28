@@ -193,6 +193,8 @@ Renderer 可以是 Browser process 裡的 thread，也可以是自己的 process
 - **系統在介面後面**（`ExternalProtocolDelegate`）：查程式的名稱、叫它開，各在一條短的 thread 上，因為都可能等。`shell` 有兩種：真的（`SystemApplications`，現在只有 macOS，經過 `NSWorkspace`）和只記下網址的（`PretendApplications`）。`BrowserWindow` 只把真的那一種給使用者自己開的視窗，自動化的和其他 embedder 的分頁預設是「沒有程式認得」，所以測試開不了真的程式。
 - **使用者有沒有按過東西**只看 Browser 自己轉給網頁的滑鼠和鍵盤，不看 renderer 說的，整個視窗的分頁共用一次：一個分頁用掉了，另一個也要等。
 - **問的卡片**和網頁的對話框是同一種（`shell` 的 `dialog`），一個分頁一次一張，兩種都有時先顯示網頁的。它的預設按鈕是 Cancel，剛出現時按了不算（`InputEventActivationProtector`）：網頁可以叫使用者連按兩下，在中間叫出它。最上層換到別的網站、renderer 不在了就收掉，同一個網站的下一頁留著。
+- **開新視窗**：網頁拿不到新視窗的（`target=_blank` 的連結、`noopener`、Cmd 或 Ctrl 加點擊）不開分頁，在發起的那一頁檢查和詢問；`window.open` 照樣回 `null`，網頁分不出來。拿得到的照常開分頁，由它自己導覽時檢查。處理完，不管結果是什麼，`WebContents` 發現分頁還是空的就說 `ContentsEvent::LeftEmpty`，`BrowserView` 關掉它，最後一個分頁留著。「空的」是網頁開的、沒有載入過或正要載入別的東西、沒有 script 對裡面的文件呼叫過 `document.open()`。被封鎖的彈出視窗記著它的網址和發起的文件，使用者在氣泡裡按了才檢查，也不開分頁。
+- **轉址**：只有導覽的載入可以轉到這種網址（`net::LoadOptions::external_redirects`，Chromium 的 `IsSafeRedirectTarget`），子資源照舊是 `ERR_UNSAFE_REDIRECT`。`net` 只在轉址停下來告訴 Browser，自己不會連過去；Browser 結束那個載入，頁面留在原地，再走一樣的檢查。發起的網站是轉址的那一個，「一律允許」也記在它上面，console 則寫在要求導覽的文件上。
 - **一律允許**：卡片上勾了、按下開啟，就把 (origin, scheme) 記進 profile 的 `ContentSettings`，之後只省掉問的那一步。只有 potentially trustworthy 的 origin 有勾選框（Chromium 的 `MayRememberAllowDecisionsForThisOrigin`）；被 sandbox 的文件沒有自己的 origin，也沒有。
 - **收回**：`WebContents::external_protocol_permissions` 說這一頁有哪些：頁面裡每個 frame 的 origin，加上這一頁載入之後開過程式的（別的分頁可以替它導覽，那個網站不一定在頁面裡）。有的話網址列出現圖示，按了開氣泡，每一項都收得回。
 

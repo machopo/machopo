@@ -215,6 +215,12 @@ pub struct LoadOptions {
     pub top_frame: Option<TopFrameId>,
     /// Asked of each of its redirects.
     pub redirect_check: Option<RedirectCheck>,
+    /// Which URLs that nothing here loads it may be redirected to, as a
+    /// navigation may to another program's (`slack:`; Chromium's
+    /// `IsSafeRedirectTarget`): a client that waits at redirects is told of
+    /// one as of any, and is to end the load there, which fails if it goes
+    /// on. None: a redirect to anything but HTTP is an error.
+    pub external_redirects: Option<fn(&url::Url) -> bool>,
     /// Browser-internal COEP CORP reporting metadata for subresource loads
     /// initiated by a document or worker with enforced or report-only COEP.
     pub coep_reporting: Option<Box<CoepReportingContext>>,
@@ -239,6 +245,7 @@ struct Load {
     client_hints: ClientHintContext,
     top_frame: Option<TopFrameId>,
     redirect_check: Option<RedirectCheck>,
+    external_redirects: Option<fn(&url::Url) -> bool>,
     coep_reporting: Option<Box<CoepReportingContext>>,
     prohibits_mixed_security_contexts: bool,
     insecure_requests_policy: site::mixed_content::InsecureRequestPolicy,
@@ -269,6 +276,8 @@ struct Redirects<'a> {
     /// None: it follows them itself.
     tell: Option<&'a mut (dyn FnMut(RedirectInfo) + Send)>,
     check: Option<RedirectCheck>,
+    /// [`LoadOptions::external_redirects`].
+    external: Option<fn(&url::Url) -> bool>,
     state: Arc<Mutex<LoadState>>,
 }
 
@@ -279,6 +288,7 @@ impl Redirects<'static> {
         Self {
             tell: None,
             check: None,
+            external: None,
             state: Arc::new(Mutex::new(LoadState::default())),
         }
     }
@@ -288,6 +298,11 @@ impl Redirects<'_> {
     /// Whether it tells of a redirect and waits.
     fn waits(&self) -> bool {
         self.tell.is_some()
+    }
+
+    /// Whether a redirect may lead to `next`, which nothing here loads.
+    fn may_leave_for(&self, next: &url::Url) -> bool {
+        self.external.is_some_and(|is_external| is_external(next))
     }
 
     /// Its check's answer for a redirect to `next` (with `pre_upgrade` set
@@ -817,6 +832,7 @@ impl NetworkContext {
                             job.upload_body,
                             job.client_hints,
                             job.redirect_check,
+                            job.external_redirects,
                             job.coep_reporting,
                             job.prohibits_mixed_security_contexts,
                             job.insecure_requests_policy,
@@ -997,6 +1013,7 @@ impl NetworkContext {
             client_hints: options.client_hints,
             top_frame: options.top_frame,
             redirect_check: options.redirect_check,
+            external_redirects: options.external_redirects,
             coep_reporting: options.coep_reporting,
             prohibits_mixed_security_contexts: options.prohibits_mixed_security_contexts,
             insecure_requests_policy: options.insecure_requests_policy,
@@ -1536,6 +1553,7 @@ async fn run(
     upload_body: Option<UploadBody>,
     client_hints: ClientHintContext,
     redirect_check: Option<RedirectCheck>,
+    external_redirects: Option<fn(&url::Url) -> bool>,
     coep_reporting: Option<Box<reporting::CoepReportingContext>>,
     prohibits_mixed_security_contexts: bool,
     insecure_requests_policy: site::mixed_content::InsecureRequestPolicy,
@@ -1554,6 +1572,7 @@ async fn run(
             tell: (at_redirects == AtRedirects::Wait)
                 .then_some(&mut tell as &mut (dyn FnMut(RedirectInfo) + Send)),
             check: redirect_check,
+            external: external_redirects,
             state,
         };
         url_loader::load(

@@ -176,6 +176,17 @@ Chromium 的勾選框原本不分網站，77 拿掉，之後改成照網站記�
 - machopo 在開分頁之前就檢查 `noopener` 的網址（`create_new_window`、`open_url`），拿得到視窗的由新視窗自己導覽時才檢查，剛好是同一條界線。
 - 空白的分頁被網頁寫過東西（`document.write`）時，Browser 會收到 `DidOpenDocumentInputStream`，就不算空白。
 
+做 3c 時定的細節：
+
+- **CSP 和 sandbox 照開得出分頁時算**：新分頁不是頁面裡的 frame，所以不查 `frame-src`，表單的 `form-action` 照查；sandbox 看發起的那個 frame 的，和它自己導覽過去一樣。
+- **Cmd 或 Ctrl 加點擊**當成一般的點擊，不開分頁：網頁拿不到那個分頁。
+- **`javascript:` 不算外部網址**，雖然它在 Chromium 的擋單裡：它是文件自己執行的。算進去的話，`window.open('javascript:…')` 開的分頁會被關掉，被封鎖時氣泡會列出一個沒有人能開的項目。
+- **`window.open` 加上 `noopener`** 的回答和開了分頁時一樣（`null`），所以網頁不會當成被封鎖。
+- **被封鎖的彈出視窗**在氣泡裡列出外部網址本身，以前寫的是 `about:blank`。使用者按了算一次手勢；發起的 frame 不在了照樣問，只是沒有 console 可寫。
+- **什麼時候關**：取消、沒有程式、被擋下也關（決定 5），Chromium 只在開了程式時關。分頁裡還有導覽在走時不關。
+- **關掉的代價**：有的網頁開了程式的網址之後等一下，再把同一個視窗帶到下載頁。沒有程式或按了取消時，Chromium 的分頁還在，下載頁出得來；machopo 的已經關了，出不來。網頁在關掉之前就換網址的不受影響。
+- **看不到的**：網頁不經過 `document.open()`、直接改空白分頁的 DOM，Browser 不知道，會照樣關掉。Chromium 也不看這個。
+
 ### 轉址
 
 2026-12-27 看的原始碼：
@@ -184,6 +195,15 @@ Chromium 的勾選框原本不分網站，77 拿掉，之後改成照網站記�
 - **Firefox**：也支援，詢問時算是最後一個轉址的網站（`nsExternalProtocolHandler.cpp` 的 `redirectPrincipal`）。
 - **machopo**：導覽的載入已經會在每次轉址停下來，等 Browser 回答（`AtRedirects::Wait`、`WebContents::on_navigation_redirected`）。要改的是 `net` 的 `redirect_target` 對導覽放行不認得的 scheme，Browser 收到時不叫它繼續，交給 `ExternalProtocolHandler`，再用現有的 `abort_navigation` 讓頁面留在原地。
 - 轉址的回應帶的 cookie 照樣存，`form-action` 等 CSP 的檢查也照樣先做：兩者都在這之前。
+
+做 3c 時定的細節：
+
+- **`net` 不會連過去**：它只在轉址停下來告訴 Browser。Browser 沒有結束載入、或叫它繼續，都是 `ERR_UNSAFE_REDIRECT`。
+- **DevTools 看到的**：那個請求以 `Network.loadingFailed` 的 `net::ERR_ABORTED`、`canceled` 結束，`Page.navigate` 回 `net::ERR_ABORTED`，和 Chrome 一樣。
+- **轉到擋單裡的 scheme**（`vbscript:`、`view-source:`…）：頁面留在原地、console 說不准，以前是錯誤頁。`file:`、`data:`、`javascript:` 這些照舊是錯誤頁。
+- **不查混合內容**：和直接導覽到外部網址一樣，沒有東西會載進頁面。
+- **`frame-src` 不准的轉址**照舊是錯誤頁：導覽已經開始了，不像直接導覽時沒有導覽可以失敗。
+- **在網址列輸入的網址被轉址**也走一樣的檢查，沒有文件發起，所以 console 沒有訊息。
 
 ## 交給系統的比較
 

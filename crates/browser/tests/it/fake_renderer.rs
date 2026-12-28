@@ -57,6 +57,12 @@ pub struct FakeRenderer {
     /// How many times it heard which program opens a URL
     /// (`ContentsEvent::ExternalProtocolLookedUp`).
     pub external_protocols_looked_up: usize,
+    /// The navigations that stopped with no document of theirs
+    /// (`ContentsEvent::NavigationAborted`).
+    pub aborted: Vec<u64>,
+    /// How many times it heard that the tab was left empty
+    /// (`ContentsEvent::LeftEmpty`).
+    pub left_empty: usize,
 }
 
 /// A document the browser had the renderer commit, and the renderer did.
@@ -124,6 +130,8 @@ impl FakeRenderer {
             external_protocol_dialog: None,
             external_protocol_permissions: Vec::new(),
             external_protocols_looked_up: 0,
+            aborted: Vec::new(),
+            left_empty: 0,
         };
         renderer.settle();
         renderer
@@ -251,6 +259,8 @@ impl FakeRenderer {
             external_protocol_dialog,
             external_protocol_permissions,
             external_protocols_looked_up,
+            aborted,
+            left_empty,
             ..
         } = self;
         match event {
@@ -292,9 +302,12 @@ impl FakeRenderer {
             event @ (ContentsEvent::WriteClipboardText { .. }
             | ContentsEvent::ReadClipboardText(_)
             | ContentsEvent::ClipboardReadDismissed) => clipboard_events.push(event),
+            ContentsEvent::NavigationAborted { navigation_id, .. } => {
+                aborted.push(navigation_id);
+            }
+            ContentsEvent::LeftEmpty => *left_empty += 1,
             ContentsEvent::NavigationStarted(_)
             | ContentsEvent::NavigationRefused { .. }
-            | ContentsEvent::NavigationAborted { .. }
             | ContentsEvent::CspViolation { .. }
             | ContentsEvent::StorageAccessPrompt { .. }
             | ContentsEvent::StorageAccessPromptDismissed => {}

@@ -257,12 +257,19 @@ fn blocked_popups_record_cap_and_reopen_with_user_activation() {
     );
 
     // Out-of-bounds index is a no-op.
-    assert!(tab.take_blocked_popup(MAX_BLOCKED_POPUPS).is_none());
+    assert!(
+        tab.contents
+            .take_blocked_popup(&tab.hosts, MAX_BLOCKED_POPUPS)
+            .is_none()
+    );
     assert_eq!(tab.blocked_popups().len(), MAX_BLOCKED_POPUPS);
     assert_eq!(tab.blocked_popup_total(), 30);
 
     // Taking index 0 removes it, decrements total, and yields foreground params.
-    let params = tab.take_blocked_popup(0).expect("first blocked popup");
+    let params = tab
+        .contents
+        .take_blocked_popup(&tab.hosts, 0)
+        .expect("first blocked popup");
     assert_eq!(params.url, srv.url("/from-open"));
     assert_eq!(params.disposition, WindowOpenDisposition::NewForegroundTab);
     assert_eq!(tab.blocked_popups().len(), MAX_BLOCKED_POPUPS - 1);
@@ -899,7 +906,10 @@ fn sandboxed_blocked_popup_preserves_sandbox_flags_on_reopen() {
         form_submission: false,
     });
     assert!(tab.take_new_windows().is_empty());
-    let params = tab.take_blocked_popup(0).expect("sandboxed popup recorded");
+    let params = tab
+        .contents
+        .take_blocked_popup(&tab.hosts, 0)
+        .expect("sandboxed popup recorded");
 
     let (mut reopened, pop_rx) = tab_launched(
         RendererLauncher::InProcess(SCRIPT_ENGINES),
@@ -1008,7 +1018,10 @@ fn blocked_popup_strips_post_data_and_reopens_as_get() {
         "valid PostData must not trigger bad message"
     );
     assert!(tab.take_new_windows().is_empty());
-    let params = tab.take_blocked_popup(0).expect("blocked popup recorded");
+    let params = tab
+        .contents
+        .take_blocked_popup(&tab.hosts, 0)
+        .expect("blocked popup recorded");
 
     let (mut popped, pop_rx) = tab_launched(
         RendererLauncher::InProcess(SCRIPT_ENGINES),

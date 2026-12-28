@@ -381,3 +381,72 @@ fn server_of_two() -> TestServer {
         ("/b", Route::ok("text/plain", "b")),
     ])
 }
+
+/// A load that may leave for another program's URL is told of a redirect to
+/// one as of any other, and never goes there: it waits for its client to end
+/// it, and fails if it is let go on. What isn't such a URL is an error as
+/// ever, and so is every one for a load that may not leave.
+#[test]
+fn a_redirect_to_a_url_nothing_here_loads_is_told_of_only_where_the_load_may_leave() {
+    let network = network();
+    let server = server(&[
+        ("/a", Route::redirect(302, "/b")),
+        (
+            "/b",
+            Route::redirect(302, "app:done?code=1").with_header("X-Hop", "b"),
+        ),
+        ("/file", Route::redirect(302, "file:///etc/passwd")),
+    ]);
+    let load = |path: &str, at, leaves: bool| {
+        let (told_tx, told) = unbounded();
+        let (done_tx, done) = unbounded();
+        let options = LoadOptions {
+            external_redirects: leaves.then_some(|url| url.scheme() == "app"),
+            ..LoadOptions::default()
+        };
+        let handle = crate::whole::fetch_with_options_at(
+            &network,
+            get(&server.url(path)),
+            options,
+            at,
+            move |redirect| {
+                let _ = told_tx.send(redirect);
+            },
+            move |result| {
+                let _ = done_tx.send(result);
+            },
+        );
+        Load {
+            handle,
+            redirects: told,
+            done,
+        }
+    };
+    let is_unsafe = |load: &Load| {
+        let error = load.result().unwrap_err();
+        assert_eq!(error.code, NetErrorCode::UnsafeRedirect, "{error:?}");
+        assert!(load.redirects.try_recv().is_err(), "not told of");
+    };
+
+    let leaving = load("/a#top", AtRedirects::Wait, true);
+    assert_eq!(leaving.next_redirect().new_url, server.url("/b#top"));
+    leaving.handle.follow_redirect();
+    let out = leaving.next_redirect();
+    // With the fragment, as any redirect without one (Fetch).
+    assert_eq!(out.new_url, "app:done?code=1#top");
+    assert_eq!(out.response.url, server.url("/b#top"));
+    assert!(out.response.headers.contains(&("x-hop".into(), "b".into())));
+    assert!(leaving.done.recv_timeout(QUIET).is_err(), "it waits");
+    leaving.handle.follow_redirect();
+    is_unsafe(&leaving);
+
+    is_unsafe(&load("/file", AtRedirects::Wait, true));
+    is_unsafe(&load("/b", AtRedirects::Wait, false));
+    // One that tells of no redirect has no one to end it there.
+    is_unsafe(&load("/b", AtRedirects::Follow, true));
+    // Cancelled there, it is over, and says no more.
+    let cancelled = load("/b", AtRedirects::Wait, true);
+    cancelled.next_redirect();
+    cancelled.handle.cancel();
+    assert!(cancelled.done.recv_timeout(QUIET).is_err());
+}

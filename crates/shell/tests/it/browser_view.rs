@@ -4686,6 +4686,136 @@ fn a_bubble_takes_the_place_of_another() {
     window.close();
 }
 
+/// Two buttons that open a window for a program's URL, the second writing to
+/// it, and a link for one that the page can't have.
+const OPENS_EXTERNAL: &str = "<!DOCTYPE html>
+     <style>html, body { margin: 0; background: green; height: 100% }
+       a { position: fixed; top: 420px; width: 100px; height: 40px }</style>
+     <a style='left: 20px' onclick=\"window.open('slack:one')\"></a>
+     <a style='left: 140px' onclick=\"window.open('slack:two').document.write('<title>Written</title>')\"></a>
+     <a href='slack:three' target=_blank style='left: 260px'></a>
+     <div id=out>ready</div>
+     <script>addEventListener('keydown', event => {
+       document.getElementById('out').textContent = event.key;
+     })</script>";
+const NO_WINDOW: f32 = 310.0;
+
+impl Window {
+    /// [`Self::with_slack`], with `OPENS_EXTERNAL` in its tab.
+    fn that_opens_external() -> (Self, PretendApplications, TestServer) {
+        let (mut window, applications, _server) = Window::with_slack(Duration::ZERO);
+        let server = server(&[("/", OPENS_EXTERNAL)]);
+        window.load(&server.url("/"));
+        window.until_pixel(700, 500, GREEN);
+        (window, applications, server)
+    }
+
+    /// Until it has `count` tabs.
+    fn until_tabs(&mut self, count: usize) {
+        self.until_view(&format!("{count} tabs"), |view| view.tab_count() == count);
+    }
+}
+
+#[test]
+fn a_tab_opened_for_another_program_closes_once_that_is_over() {
+    let (mut window, applications, _server) = Window::that_opens_external();
+    let page = window.view.web_contents().tab();
+    for answer in [shell::dialog::CANCEL, shell::dialog::OK] {
+        window.open_dialog(ONE);
+        assert_eq!(window.view.tab_count(), 2);
+        assert_ne!(window.view.web_contents().tab(), page, "on the new tab");
+        window.click_dialog(answer);
+        window.until_tabs(1);
+        assert_eq!(window.view.web_contents().tab(), page);
+        assert!(window.view.dialog().is_none());
+    }
+    window.until_opened(&applications, "slack:one");
+    window.type_text("b");
+    window.until_out(page, "b");
+
+    // The page can't have this one: it asks where it is.
+    window.open_dialog(NO_WINDOW);
+    assert_eq!(window.view.tab_count(), 1);
+    window.click_dialog(shell::dialog::OK);
+    window.until_opened(&applications, "slack:three");
+    window.type_text("c");
+    window.until_out(page, "c");
+    assert_eq!(window.view.tab_count(), 1);
+    window.close();
+}
+
+#[test]
+fn a_tab_with_something_in_it_or_the_last_stays() {
+    let (mut window, applications, _server) = Window::that_opens_external();
+    let page = window.view.web_contents().tab();
+    window.open_dialog(TWO);
+    window.until_view("the page wrote to it", |view| {
+        view.web_contents().title() == "Written"
+    });
+    window.click_dialog(shell::dialog::OK);
+    window.until_opened(&applications, "slack:two");
+    assert_eq!(window.view.tab_count(), 2);
+    let written = window.view.web_contents().tab();
+    assert_ne!(written, page);
+    window.view.close(written);
+
+    window.open_dialog(ONE);
+    let opened = window.view.web_contents().tab();
+    window.view.close(page);
+    window.click_dialog(shell::dialog::OK);
+    loop {
+        let (tab, event) = window.host.recv_timeout(TIMEOUT).expect("it is empty");
+        let is_left_empty = matches!(event, ContentsEvent::LeftEmpty);
+        window.view.on_contents_event(tab, event);
+        if is_left_empty {
+            break;
+        }
+    }
+    window.until_opened(&applications, "slack:one");
+    assert!(window.view.web_contents().is_left_empty());
+    assert_eq!(window.view.web_contents().tab(), opened);
+    assert!(!window.view.close_requested());
+    window.close();
+}
+
+/// By the time the window hears that a tab was left empty, something may
+/// have come to be in it.
+#[test]
+fn a_tab_gone_somewhere_since_stays() {
+    let (mut window, _applications, server) = Window::that_opens_external();
+    window.open_dialog(ONE);
+    let opened = window.view.web_contents().tab();
+    window.view.navigate(&server.url("/"));
+    window
+        .view
+        .on_contents_event(Some(opened), ContentsEvent::LeftEmpty);
+    assert_eq!(window.view.tab_count(), 2);
+    window.close();
+}
+
+#[test]
+fn a_blocked_popup_of_another_program_opens_no_tab() {
+    let page = "<!DOCTYPE html><script>open('slack:one')</script>";
+    let (mut window, applications, _server) = Window::with_slack(Duration::ZERO);
+    let server = server(&[("/", page)]);
+    let tab = window.view.web_contents().tab();
+    window
+        .view
+        .update_contents(tab, |c, _| c.set_block_popups_override(Some(true)));
+    window.load(&server.url("/"));
+    let icon = window.view.popup_indicator_rect().expect("an icon");
+    window.click(icon.x + 12.0, icon.y + 12.0);
+    let card = window.view.popup_bubble_rect().expect("a card");
+    // Its only row, under the two choices.
+    window.click(card.x + 80.0, card.y + 129.0);
+    window.until_dialog(true);
+    assert_eq!(window.view.tab_count(), 1);
+    window.click_dialog(shell::dialog::OK);
+    window.until_opened(&applications, "slack:one");
+    assert_eq!(window.view.tab_count(), 1);
+    window.close();
+}
+
 /// Nothing else may come that has the window look at its tab again.
 #[test]
 fn the_question_shows_as_the_browser_says_there_is_one() {

@@ -1751,12 +1751,18 @@ fn oopif_input_fast_path_click_border_padding_transform_opacity_zero_and_pointer
                  });</script>",
             ),
         ),
+        // Synchronous: the browser goes once the click is handled, and a
+        // `fetch()` may not have been sent by then.
         (
             "/op0",
             Route::ok(
                 "text/html",
                 "<!doctype html><style>html, body { margin: 0; width: 100%; height: 100%; background: rgb(0, 0, 255); }</style>\
-                 <script>document.addEventListener('click', () => { fetch('/hit-op0'); });</script>",
+                 <script>document.addEventListener('click', () => {\
+                   const hit = new XMLHttpRequest();\
+                   hit.open('GET', '/hit-op0', false);\
+                   hit.send();\
+                 });</script>",
             ),
         ),
         ("/hit-op0", Route::ok("text/plain", "ok")),
