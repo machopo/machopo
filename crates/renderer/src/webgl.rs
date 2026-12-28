@@ -331,6 +331,8 @@ mod tests {
             max_texture_size: 5,
             ..Limits::LEAST
         },
+        extensions: webgl::Extensions::NONE,
+        has_astc_hdr: false,
         is_antialiased: true,
     };
 

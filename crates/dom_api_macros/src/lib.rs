@@ -1250,8 +1250,14 @@ fn expand(table: &Table) -> syn::Result<Tokens> {
         };
         let descs = entries.iter().map(|entry| &entry.desc);
         let exposed = exposed_desc(&interface.exposed);
+        // WebGL's extensions have such names.
+        let expect_name = name_str
+            .value()
+            .contains('_')
+            .then(|| quote!(#[expect(non_camel_case_types, reason = "the interface's own name")]));
         items.extend(quote! {
             #(#attrs)*
+            #expect_name
             pub struct #name;
 
             impl #api::declare::Interface for #name {

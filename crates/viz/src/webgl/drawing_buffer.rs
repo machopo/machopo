@@ -34,6 +34,9 @@ pub(super) struct DrawingBuffer {
     depth_stencil: Option<u32>,
     /// Which of the colors the page has written.
     color_mask: [bool; 4],
+    /// Whether a shader's color goes to the canvas at all: else it is as if none of them were
+    /// written.
+    has_color: bool,
 }
 
 /// Several of each pixel, in a renderbuffer. The picture gets their mean once it is to be
@@ -147,6 +150,7 @@ impl DrawingBuffer {
             samples,
             depth_stencil,
             color_mask: [true; 4],
+            has_color: true,
         };
         this.make_room(gl);
         this.draw_to_picture(gl)?;
@@ -249,11 +253,39 @@ impl DrawingBuffer {
         self.mask_colors(gl);
     }
 
+    /// Which of what the page draws to has a shader's colors from now on. The canvas is one,
+    /// `GL_BACK`, and it is an error to say anything else but that or nothing then.
+    pub(super) fn set_draw_buffers(
+        &mut self,
+        gl: &mut Current<'_>,
+        buffers: &[u32],
+    ) -> Result<(), u32> {
+        if !self.is_bound() {
+            gl.draw_buffers(buffers);
+            return Ok(());
+        }
+        self.has_color = match buffers {
+            [gl::GL_BACK] => true,
+            [gl::GL_NONE] => false,
+            _ => return Err(gl::GL_INVALID_OPERATION),
+        };
+        self.mask_colors(gl);
+        Ok(())
+    }
+
     /// What the page is told `name` is, where what it is here is none of its doing.
     pub(super) fn integers(&self, name: u32) -> Option<Vec<i32>> {
         match name {
             gl::GL_ALPHA_BITS if self.is_read_without_alpha() => Some(vec![0]),
             gl::GL_COLOR_WRITEMASK => Some(self.color_mask.map(i32::from).to_vec()),
+            gl::GL_DRAW_BUFFER0 if self.is_bound() => {
+                let buffer = if self.has_color {
+                    gl::GL_BACK
+                } else {
+                    gl::GL_NONE
+                };
+                Some(vec![buffer.cast_signed()])
+            }
             _ => None,
         }
     }
@@ -342,7 +374,9 @@ impl DrawingBuffer {
     }
 
     fn mask_colors(&self, gl: &mut Current<'_>) {
-        let [red, green, blue, alpha] = self.color_mask;
+        let [red, green, blue, alpha] = self
+            .color_mask
+            .map(|is_written| is_written && (self.has_color || !self.is_bound()));
         // One of the page's own may have an alpha.
         let has_alpha = self.attributes.alpha || !self.is_bound();
         gl.color_mask(red, green, blue, alpha && has_alpha);

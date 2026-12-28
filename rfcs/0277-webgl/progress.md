@@ -17,8 +17,8 @@
 | 2b shader 的 uniform 和 attribute，`drawElements` | 完成 | 2026-12-28 |
 | 2c texture、framebuffer、renderbuffer，`readPixels` | 完成 | 2026-12-28 |
 | 2d 圖片、canvas、影片當 texture；`toDataURL`、`drawImage` 讀 WebGL 的 canvas | 完成 | 2026-12-28 |
-| 2e 擴充 | | |
-| 2f context 不見和回來的事件 | | |
+| 2e 擴充，壓縮的 texture | 完成 | 2026-12-28 |
+| 2f context 不見和回來的事件，`WEBGL_lose_context` | | |
 | 2g Khronos 的 WebGL 1 測試，沒過的修好或說明 | | |
 | 2h fuzz、文件，整段的檢查 | | |
 | 3 WebGL 2 和其餘的擴充 | | |
@@ -42,6 +42,7 @@
 | 被接管的 renderer 送的 WebGL 訊息不會讓 GPU process panic；不該有的是壞訊息，建得起來的聽得到結果 | `cargo test -p browser --test it renderer_to_gpu_fuzz::`；`python3 scripts/test.py browser fuzz`（每天的 CI 也跑） |
 | 混色、深度、stencil、裁切這些設定送得到、問得回來；`depth`、`stencil`、`antialias` 要了就有，沒要就沒有；網頁怎麼設定都不影響清空和交圖，交完圖設定照舊 | `cargo test -p viz --lib webgl::drawing_buffer`；`cargo test -p webgl`；`cargo test -p dom_js --test it webgl::` |
 | texture 的像素照網頁的陣列怎麼排的到得了、讀得回來一樣，大的分幾次也是；畫到網頁自己的 framebuffer 時，canvas 照常顯示、換大小，兩邊互不影響；`alpha: false` 的 canvas 沒有 alpha 可以複製；讀到邊界外面的陣列不變 | `cargo test -p viz --lib webgl::textures`；`cargo test -p webgl`；`cargo test -p dom_js --test it webgl::textures`；`cargo test -p shell --test it webgl::a_page_reads` |
+| 網頁要了擴充才用得到它帶來的東西：函式、可以問的數字、texture 的格式、shader 的語法；這台沒有的不說有；畫很多次、一次畫好幾個、vertex array、畫到好幾張、壓縮的 texture 照規範 | `cargo test -p gl_angle --test it extensions::`；`cargo test -p viz --lib webgl::extensions`；`cargo test -p webgl`；`cargo test -p dom_js --test it webgl::extensions` |
 | Khronos 的測試 | `python3 scripts/test.py webgl`；和 `scripts/webgl/expected.txt` 一樣（第 2 段做完時） |
 | 網頁照任何順序、用任何數字呼叫，它的 context 不會不見，旁邊那一頁的圖不變、也沒有錯誤 | `cargo test -p viz --lib webgl::any_commands`；`MACHOPO_TEST_SEED=<頁>` 跑別的 60 頁 |
 
@@ -293,3 +294,41 @@
 | context 不見了還去看來源（後面本來就會再看一次） | 不見之後給跨來源的影片：不該丟 `SecurityError` |
 | 綁著的是另一種 texture 也收 | 只綁了 `TEXTURE_2D`，給 cube 的一面 |
 | `drawImage` 把 WebGL 的 canvas 的寬高對調 | 在真的 machopo 裡畫一個 3×1 的 |
+
+### 2e（2026-12-28，同一台）
+
+`gl_angle`、`protocol`、`webgl`、`dom`、`dom_api`、`dom_js`、`renderer` 的全部測試，`viz` 和 `shell` 的 WebGL 的測試通過；`gl_angle` 和 `viz` 的在 Radeon 和 lavapipe 上都跑過。隨機的指令多跑了約 18,000 頁（兩種驅動），沒有不該有的。clippy、`cargo fmt --check`、八個 `sanity.py`、`protocol_overview.py --check` 通過。
+
+**做了 37 個擴充**：第 9 條的 38 個裡，`WEBGL_lose_context` 和 context 不見的事件一起做（2f）。這台顯示卡有其中 32 個，沒有的 5 個（`KHR_parallel_shader_compile`、`WEBGL_compressed_texture_astc`、`_etc`、`_etc1`、`_pvrtc`）Chrome 160 在這台也沒有。
+
+**和原本想的不同的地方**：
+
+- **能有哪些擴充，GPU process 建 context 時說一次；網頁有沒有要過，由 renderer 記著並檢查**。原本以為 ANGLE 都會檢查，但有的它一開始就開著（深度的 texture），有的 machopo 建畫布時自己就要開，網頁沒要也會動。
+- **打開一個擴充不等回答**：能不能開已經知道了。
+- **壓縮的 texture 一次要給 ANGLE 全部**，不能像一般的照列切：大的先分塊送過去，GPU process 湊齊了才叫 ANGLE。長度不對時只送一個位元組，讓 ANGLE 照它自己的順序決定是哪一種錯誤。
+- **浮點的 texture 要能畫上去，得用另一個名字建**（`RGBA32F`）：網頁打開 `WEBGL_color_buffer_float` 之後由 GPU process 換掉（Chromium 也這樣）。
+- **vertex array 綁著哪些緩衝區記在 DOM 的物件裡**，和 context 自己的那一份是同一種東西，換綁時整份換掉。
+
+**找到的問題**：`getVertexAttrib` 問 `VERTEX_ATTRIB_ARRAY_NORMALIZED` 時，浮點數的 attribute 一律是 `false`，網頁給的是 `true`：ANGLE 只替整數記這件事，因為對浮點數沒有差別。改成 renderer 自己記（Blink 也自己記）。Khronos 的 `oes-vertex-array-object` 抓到的，2b 的測試只有假的 GPU process，看不出來。
+
+**Khronos 的 WebGL 1 測試**：`conformance/extensions` 52 頁過 51 頁，Radeon 和 lavapipe 一樣；沒過的 `angle-instanced-arrays-out-of-bounds` Chrome 160 在這台也不過，沒過的 14 項相同。全部 971 頁一起跑時過 853 頁，比 2d 少，因為擴充的頁面現在真的在測、建的 context 更多，更快就到 32 個；拿不到 context 的 91 頁分成六批再跑，過了 80 頁。扣掉這個原因是 933 頁，剩下的 38 頁：
+
+| 幾頁 | 原因 | 什麼時候 |
+| --- | --- | --- |
+| 11 | 自己一頁就建超過 32 個 context，或測的就是這件事 | 2f |
+| 14 | `OffscreenCanvas`（13 頁）和 WebGL 2（`texture-srgb-upload`） | 第 3、4 段 |
+| 10 | 把 SVG 檔的 `<img>` 當 texture（2d 說過） | 不在這份 RFC |
+| 1 | `exif-orientation`（2d 說過） | 不在這份 RFC |
+| 2 | `shader-with-double-underscore`、`angle-instanced-arrays-out-of-bounds`，Chrome 在這台也不過 | 不用處理 |
+
+**macOS 和 Windows 上要看的**（和其他的一起，在 RFC 做完時）：這台沒有的 5 個擴充，和能畫到沒有 alpha 的浮點數 texture（`RGB32F`），那裡才第一次真的跑到。
+
+**mutation test**：174 條（`webgl` 104、`dom_js` 30、`viz` 29、`gl_angle` 9、`protocol` 2）。第一輪抓到 158 條，沒抓到的 16 條：
+
+| 沒抓到的 | 怎麼處理 |
+| --- | --- |
+| 擴充少了它要的另一半還說有；ASTC 的 HDR 說反；能畫到 `RGB32F` 的顯示卡沒換名字、不能的換了（4 條） | 這台的顯示卡看不出來：改成從一串名字算出來，用編出來的名單測，抓到了 |
+| `texture` 剛好是最大的邊長；ASTC 的 6×5 和 5×6 對調；context 不見了、沒要過擴充時問 `COMPLETION_STATUS_KHR`；刪掉沒綁著的 vertex array；`drawBuffersWEBGL` 收到負數（5 條） | 補了測試，抓到了 |
+| GPU process 說 shader、program 編好了沒有，說反了（2 條） | 這台和 lavapipe 都沒有那個擴充，測試在有的顯示卡上才跑：macOS、Windows |
+| 深度的 texture 一個像素幾個位元組、放在哪種陣列（2 條） | WebGL 1 的深度 texture 不收像素，一律是錯誤，看不出來；WebGL 2 收，第 3 段會測到 |
+| `SRGB_ALPHA` 的圖片多排一次；`Int32Array` 直接讀不逐一轉換；vertex array 沒刪成也解開（3 條） | 結果一樣：排的方式沒有變；兩種讀法的數字相同；沒刪成的本來就不會綁著 |

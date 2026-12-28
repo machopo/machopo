@@ -426,6 +426,7 @@ pub enum ObjectRef<'gc> {
     ImageBitmapRenderingContext(Gc<'gc, crate::ImageBitmapRenderingContext>),
     WebGlRenderingContext(Gc<'gc, crate::WebGlRenderingContext>),
     WebGlObject(Gc<'gc, crate::WebGlObject>),
+    WebGlExtension(Gc<'gc, crate::WebGlExtension>),
     WebGlUniformLocation(Gc<'gc, crate::WebGlUniformLocation>),
     WebGlActiveInfo(Gc<'gc, crate::WebGlActiveInfo>),
     WebGlShaderPrecisionFormat(Gc<'gc, crate::WebGlShaderPrecisionFormat>),
@@ -545,6 +546,7 @@ impl<'gc> ObjectRef<'gc> {
             Self::ImageBitmapRenderingContext(object) => object.erase(),
             Self::WebGlRenderingContext(object) => object.erase(),
             Self::WebGlObject(object) => object.erase(),
+            Self::WebGlExtension(object) => object.erase(),
             Self::WebGlUniformLocation(object) => object.erase(),
             Self::WebGlActiveInfo(object) => object.erase(),
             Self::WebGlShaderPrecisionFormat(object) => object.erase(),
@@ -1067,6 +1069,12 @@ impl<'gc> From<Gc<'gc, crate::WebGlObject>> for ObjectRef<'gc> {
     }
 }
 
+impl<'gc> From<Gc<'gc, crate::WebGlExtension>> for ObjectRef<'gc> {
+    fn from(extension: Gc<'gc, crate::WebGlExtension>) -> Self {
+        Self::WebGlExtension(extension)
+    }
+}
+
 impl<'gc> From<Gc<'gc, crate::WebGlUniformLocation>> for ObjectRef<'gc> {
     fn from(location: Gc<'gc, crate::WebGlUniformLocation>) -> Self {
         Self::WebGlUniformLocation(location)
@@ -1345,6 +1353,7 @@ pub enum ObjectRoot {
     ImageBitmapRenderingContext(Persistent<crate::ImageBitmapRenderingContext>),
     WebGlRenderingContext(Persistent<crate::WebGlRenderingContext>),
     WebGlObject(Persistent<crate::WebGlObject>),
+    WebGlExtension(Persistent<crate::WebGlExtension>),
     WebGlUniformLocation(Persistent<crate::WebGlUniformLocation>),
     WebGlActiveInfo(Persistent<crate::WebGlActiveInfo>),
     WebGlShaderPrecisionFormat(Persistent<crate::WebGlShaderPrecisionFormat>),
@@ -1475,6 +1484,7 @@ impl ObjectRoot {
             }
             Self::WebGlRenderingContext(root) => ObjectRef::WebGlRenderingContext(root.get(cx)),
             Self::WebGlObject(root) => ObjectRef::WebGlObject(root.get(cx)),
+            Self::WebGlExtension(root) => ObjectRef::WebGlExtension(root.get(cx)),
             Self::WebGlUniformLocation(root) => ObjectRef::WebGlUniformLocation(root.get(cx)),
             Self::WebGlActiveInfo(root) => ObjectRef::WebGlActiveInfo(root.get(cx)),
             Self::WebGlShaderPrecisionFormat(root) => {
@@ -2953,6 +2963,7 @@ impl<'gc> Cx<'_, 'gc> {
             }
             ObjectRef::WebGlRenderingContext(context) => self.webgl_context_wrapper_edge(context),
             ObjectRef::WebGlObject(object) => self.webgl_object_wrapper_edge(object),
+            ObjectRef::WebGlExtension(object) => self.webgl_extension_wrapper_edge(object),
             ObjectRef::WebGlUniformLocation(location) => {
                 self.webgl_uniform_location_wrapper_edge(location)
             }
@@ -3195,6 +3206,9 @@ impl<'gc> Cx<'_, 'gc> {
             }
             ObjectRef::WebGlObject(object) => {
                 ObjectRoot::WebGlObject(Persistent::new(self.gc, object))
+            }
+            ObjectRef::WebGlExtension(extension) => {
+                ObjectRoot::WebGlExtension(Persistent::new(self.gc, extension))
             }
             ObjectRef::WebGlUniformLocation(location) => {
                 ObjectRoot::WebGlUniformLocation(Persistent::new(self.gc, location))

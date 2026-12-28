@@ -79,18 +79,21 @@ ANGLE 和驅動自己的記憶體錯誤（編譯惡意的 shader 時越界）不
 | `current.rs` | `is_enabled`、`copy_texture`、`resolve_framebuffer`、`renderbuffer_storage_multisample` | I2，A1；全部是數字。`glCopySubTextureCHROMIUM` 每種後端都有，不用打開；後兩個的擴充沒打開時是錯誤 |
 | `current.rs` | `one_at_a_time!` | I2；數目是 1，讀寫的是自己的一個 `u32` |
 | `current.rs` | `buffer_data`、`buffer_sub_data`、`shader_source`、`tex_image_2d`、`tex_sub_image_2d` | I2、I5，A2、A3；綁了緩衝區時照 A5，slice 的位址是距離，最多讀到緩衝區自己的內容。每列從哪裡開始（`pixel_store_i` 設的）算在 A2 比的大小裡 |
+| `current.rs` | `compressed_tex_image_2d`、`compressed_tex_sub_image_2d` | I2、I5，A3、A5；`imageSize` 要和格式、寬高算出來的一樣才讀（`libANGLE/validationES2.cpp` 的 `ValidateCompressedTexImage`、`ValidateCompressedTexSubImage`），而它不比 slice 長 |
 | `current.rs` | `buffer_data_of_zeros` | I2，A1；位址是 null，沒有東西要讀，緩衝區由 ANGLE 清成 0（I6） |
 | `current.rs` | `get_active_attribs`、`get_active_uniforms`（`active`） | I2；名字最多寫 `longest` 個位元組，連同 NUL（`libANGLE/ProgramExecutable.cpp` 的 `CopyStringToBuffer`），緩衝區剛好那麼長，負的當成 0；另外兩個各寫一個數字。之後自己找 NUL，拿來問位置的就是那一段。叫的是兩個函式裡的哪一個由參數給，`active` 不公開，給它的只有這兩個 |
 | `current.rs` | `uniforms!`、`matrix_uniforms!` | I2、I5，A3：最多讀 `count` 個，一個有幾個數字由 slice 的型別說。program 沒有那麼多時 ANGLE 讀少一點；`location` 不對或型別不合是錯誤（A1） |
 | `current.rs` | `bind_attrib_location` | I2，A3；名字以 NUL 結尾，自己裡面有 NUL 的不叫 |
-| `current.rs` | `draw_elements` | I2、I6，A4、A10；位址沒有 provenance，只是數字 |
-| `current.rs` | `get_integers`、`get_floats`、`get_buffer_integers`、`get_vertex_attrib_integers`、`get_vertex_attrib_floats`、`get_uniform_integers`、`get_uniform_floats`、`get_tex_integers`、`get_tex_level_integers`、`get_renderbuffer_integers`、`get_framebuffer_attachment_integers`（`written`） | I2、I5，A2：放不下是錯誤。有多大是數字的個數，只有 `glGetUniform*vRobustANGLE` 要的是位元組（`validationES.cpp` 的 `ValidateSizedGetUniform`），所以乘 4。有幾個另外寫到一個自己的 `i32`，只拿來說寫了多少，不比 slice 長 |
+| `current.rs` | `draw_elements`、`draw_elements_instanced` | I2、I6，A4、A10；位址沒有 provenance，只是數字 |
+| `current.rs` | `multi_draw_arrays`、`multi_draw_arrays_instanced`、`multi_draw_elements`、`multi_draw_elements_instanced` | I2、I6，A3、A4、A10；畫幾次是最短的那個清單的長度，每個清單 ANGLE 剛好讀那麼多個（`libANGLE/validationES2.cpp` 的 `ValidateMultiDrawArraysANGLE` 等四個，和 `libANGLE/Context.cpp` 的 `Context::multiDrawArrays` 等四個）。清單裡的位址同上一列 |
+| `current.rs` | `draw_buffers` | I2、I5，A3 |
+| `current.rs` | `get_integers`、`get_floats`、`get_buffer_integers`、`get_vertex_attrib_integers`、`get_vertex_attrib_floats`、`get_uniform_integers`、`get_uniform_floats`、`get_tex_integers`、`get_tex_floats`、`get_tex_level_integers`、`get_renderbuffer_integers`、`get_framebuffer_attachment_integers`（`written`） | I2、I5，A2：放不下是錯誤。有多大是數字的個數，只有 `glGetUniform*vRobustANGLE` 要的是位元組（`validationES.cpp` 的 `ValidateSizedGetUniform`），所以乘 4。有幾個另外寫到一個自己的 `i32`，只拿來說寫了多少，不比 slice 長 |
 | `current.rs` | `get_vertex_attrib_offset` | I2，A2：說只放得下一個。寫回來的位址只當數字看（A4） |
 | `current.rs` | `get_shader_precision_format` | I2；最多寫兩個和一個數字，沒有 `RobustANGLE` 版，個數和參數無關（`libANGLE/Context.cpp` 的 `Context::getShaderPrecisionFormat`） |
 | `current.rs` | `read_pixels` | I2、I5，A2；綁了緩衝區時照 A5，不寫到 slice。讀到幾欄、幾列寫到自己的兩個 `i32`；framebuffer 外面的不寫，所以 slice 原本是什麼就是什麼 |
 | `current.rs` | `get_program_parameter`、`get_shader_parameter` | I2，A2：說只放得下一個 |
-| `current.rs` | `get_program_info_log`、`get_shader_info_log` | I2；ANGLE 最多寫 `size` 個位元組，連同 NUL（`libANGLE/Program.cpp` 的 `InfoLog::getLog`），緩衝區剛好那麼長；之後自己找 NUL，不看它說寫了多少 |
-| `current.rs` | `renderer` | I2，A8；在 context 還借著時複製出來 |
+| `current.rs` | `get_program_info_log`、`get_shader_info_log`、`get_translated_shader_source` | I2；ANGLE 最多寫 `size` 個位元組，連同 NUL（`libANGLE/Program.cpp` 的 `InfoLog::getLog`、`libANGLE/Shader.cpp` 的 `GetSourceImpl`），緩衝區剛好那麼長；之後自己找 NUL，不看它說寫了多少 |
+| `current.rs` | `renderer`、`vendor`、`extensions`（`string`） | I2，A8；在 context 還借著時複製出來 |
 | `current.rs` | `request_extension` | I2，A3；名字以 NUL 結尾 |
 | `current.rs` | `vertex_attrib_pointer` | I2、I6，A4；位址沒有 provenance，只是數字 |
 

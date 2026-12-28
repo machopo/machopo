@@ -917,6 +917,7 @@ impl<'a, 's, 'i, 'r, A: CallArgs<'s>> Scoped<'a, 's, 'i, 'r, A> {
         let (is_array, name) = match T::ARRAY {
             ListArray::Float32 => (value.is_float32_array(), "Float32Array"),
             ListArray::Int32 => (value.is_int32_array(), "Int32Array"),
+            ListArray::Uint32 => (value.is_uint32_array(), "Uint32Array"),
         };
         if is_array && let Ok(view) = v8::Local::<v8::ArrayBufferView>::try_from(value) {
             let flags = dom_api::typed::BufferFlags::new(true, false);
@@ -953,6 +954,10 @@ impl<'a, 's, 'i, 'r, A: CallArgs<'s>> Scoped<'a, 's, 'i, 'r, A> {
             ArrayKind::Uint8Clamped
         } else if array.is_uint16_array() {
             ArrayKind::Uint16
+        } else if array.is_uint32_array() {
+            ArrayKind::Uint32
+        } else if array.is_float32_array() {
+            ArrayKind::Float32
         } else {
             ArrayKind::Other
         };
@@ -4592,6 +4597,7 @@ pub(crate) fn wrap_new_object<'gc, 's, N: WrapsNew<'s>>(
         ObjectRef::ImageBitmapRenderingContext(context) => no_gc.wrap(cx.gc, wrapper, context),
         ObjectRef::WebGlRenderingContext(context) => no_gc.wrap(cx.gc, wrapper, context),
         ObjectRef::WebGlObject(object) => no_gc.wrap(cx.gc, wrapper, object),
+        ObjectRef::WebGlExtension(object) => no_gc.wrap(cx.gc, wrapper, object),
         ObjectRef::WebGlUniformLocation(object) => no_gc.wrap(cx.gc, wrapper, object),
         ObjectRef::WebGlActiveInfo(object) => no_gc.wrap(cx.gc, wrapper, object),
         ObjectRef::WebGlShaderPrecisionFormat(object) => no_gc.wrap(cx.gc, wrapper, object),

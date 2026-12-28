@@ -12,6 +12,7 @@
 //! and one that does is ended.
 
 mod command;
+mod extension;
 mod limits;
 
 use gfx::Size;
@@ -19,7 +20,8 @@ use serde::{Deserialize, Serialize};
 
 pub use command::{BadCommand, Command, Commands, Data, NoRoom, Part, Plain, UniformKind};
 pub use command::{BufferId, FramebufferId, ProgramId, RenderbufferId, ShaderId, TextureId};
-pub use command::{commands, push};
+pub use command::{VertexArrayId, commands, push};
+pub use extension::{Extension, Extensions};
 pub use limits::{Limit, Limits, ReadLimits};
 
 use crate::bounded::truncate_utf8_bytes;
@@ -67,6 +69,10 @@ const MAX_ATTRIBUTES: usize = 256;
 /// The most uniforms of a program that a page hears of: more than there are in any, with four
 /// numbers in each of the 4096 rows that ANGLE has at most for either shader.
 const MAX_UNIFORMS: usize = 32 << 10;
+
+/// The most of a text that a page hears that is neither a name nor what was said of its own
+/// source: a shader as the driver takes it is several times as long as that was.
+const MAX_TEXT_BYTES: usize = 1 << 20;
 
 /// As long as a name is in a shader: WebGL 2's limit, and WebGL 1's is 256.
 const MAX_NAME_BYTES: usize = 1024;
@@ -188,6 +194,22 @@ pub enum Question {
     Linked(ProgramId),
     /// `readPixels`: what is drawn to has them, which may be the canvas.
     Pixels(PixelsOf),
+    /// Whether the shader is compiled by now, which isn't waited for.
+    IsCompiled(ShaderId),
+    /// Whether the program is linked by now, neither.
+    IsLinked(ProgramId),
+    Text(TextOf),
+}
+
+/// What a page asks for that is a text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, MaxWireLen)]
+pub enum TextOf {
+    /// Who made the GPU.
+    Vendor,
+    /// The GPU, and its driver.
+    Renderer,
+    /// What the shader was made to, for the driver.
+    Shader(ShaderId),
 }
 
 /// Which pixels a page asks for, and what each is to be as.
@@ -267,9 +289,12 @@ pub enum Answer {
     Integers(BoundedVec<i32, MAX_NUMBERS>),
     Floats(BoundedVec<f32, MAX_NUMBERS>),
     IsEnabled(bool),
+    /// To both, whether it is compiled and whether it is linked.
+    IsDone(bool),
     Compiled(Compiled),
     Linked(Linked),
     Pixels(Pixels),
+    Text(Text),
 }
 
 /// The pixels that a page asked for.
@@ -290,6 +315,11 @@ pub const MAX_NUMBERS: usize = 16;
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, MaxWireLen)]
 pub struct Created {
     pub limits: Limits,
+    /// What a page can have turned on ([`Command::EnableExtension`]).
+    pub extensions: Extensions,
+    /// A texture of [`Extension::WebglCompressedTextureAstc`] may have more than 8 bits a
+    /// color.
+    pub has_astc_hdr: bool,
     /// What it draws on has several samples a pixel, as it was asked for: not every GPU
     /// has them.
     pub is_antialiased: bool,
@@ -329,13 +359,19 @@ pub struct ActiveInfo {
     pub location: i32,
 }
 
-/// What a compiler said, as much of it as there is room for.
+/// The beginning of a text, as much of it as there is room for.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, MaxWireLen)]
-pub struct Log(BoundedString<MAX_LOG_BYTES>);
+pub struct Beginning<const MOST: usize>(BoundedString<MOST>);
 
-impl Log {
+/// What a compiler said.
+pub type Log = Beginning<MAX_LOG_BYTES>;
+
+/// What a page asked for ([`TextOf`]).
+pub type Text = Beginning<MAX_TEXT_BYTES>;
+
+impl<const MOST: usize> Beginning<MOST> {
     pub fn new(said: &str) -> Self {
-        let beginning = truncate_utf8_bytes(said, MAX_LOG_BYTES);
+        let beginning = truncate_utf8_bytes(said, MOST);
         Self(BoundedString::try_new(beginning).unwrap_or_default())
     }
 

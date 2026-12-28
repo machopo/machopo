@@ -144,10 +144,16 @@ impl Context {
 
     /// `getProgramParameter` of `program`, which has so many shaders.
     pub fn program_parameter(&mut self, program: &Program, name: u32, shaders: i32) -> Parameter {
-        if !self.may_use_program(program) {
+        // That one is told of a context that is lost, too.
+        let is_right = self.may_use_program(program);
+        if !is_right && (!self.is_lost() || name != gl::COMPLETION_STATUS) {
             return Parameter::None;
         }
         match name {
+            gl::COMPLETION_STATUS => {
+                let is_known = program.linked.borrow().is_some();
+                self.completion(is_known, Question::IsLinked(program.id()))
+            }
             gl::DELETE_STATUS => Parameter::Bool(program.is_deleted()),
             gl::ATTACHED_SHADERS => Parameter::Number(shaders),
             gl::LINK_STATUS => {

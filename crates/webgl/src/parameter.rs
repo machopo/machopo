@@ -3,7 +3,7 @@
 
 use std::borrow::Cow;
 
-use protocol::webgl::{Limit, Numbers};
+use protocol::webgl::{Extension, Limit, Numbers, TextOf};
 
 use crate::{Answer, Context, Question, gl};
 
@@ -69,13 +69,15 @@ impl Kind {
         })
     }
 
-    /// Of what a page is told of a vertex' attribute.
+    /// Of what a page is told of a vertex' attribute (whether it is normalized, the DOM
+    /// knows).
     fn of_attribute(name: u32) -> Option<Self> {
         Some(match name {
             gl::CURRENT_VERTEX_ATTRIB => Self::Floats,
-            gl::VERTEX_ATTRIB_ARRAY_ENABLED | gl::VERTEX_ATTRIB_ARRAY_NORMALIZED => Self::Bool,
+            gl::VERTEX_ATTRIB_ARRAY_ENABLED => Self::Bool,
             gl::VERTEX_ATTRIB_ARRAY_SIZE | gl::VERTEX_ATTRIB_ARRAY_STRIDE => Self::Number,
             gl::VERTEX_ATTRIB_ARRAY_TYPE => Self::Enum,
+            gl::VERTEX_ATTRIB_ARRAY_DIVISOR => Self::Number,
             _ => return None,
         })
     }
@@ -142,6 +144,25 @@ fn kind(name: u32) -> Option<Kind> {
     })
 }
 
+/// The one of what OpenGL calls `name`, and the extension that WebGL has it by.
+fn kind_by_extension(name: u32) -> Option<(Kind, Extension)> {
+    Some(match name {
+        gl::CLIP_DEPTH_MODE | gl::CLIP_ORIGIN => (Kind::Enum, Extension::ExtClipControl),
+        gl::DEPTH_CLAMP => (Kind::Bool, Extension::ExtDepthClamp),
+        gl::DRAW_BUFFER0..=gl::DRAW_BUFFER15 => (Kind::Enum, Extension::WebglDrawBuffers),
+        gl::FRAGMENT_SHADER_DERIVATIVE_HINT => (Kind::Enum, Extension::OesStandardDerivatives),
+        gl::MAX_COLOR_ATTACHMENTS | gl::MAX_DRAW_BUFFERS => {
+            (Kind::Number, Extension::WebglDrawBuffers)
+        }
+        gl::MAX_DUAL_SOURCE_DRAW_BUFFERS => (Kind::Number, Extension::WebglBlendFuncExtended),
+        gl::MAX_TEXTURE_MAX_ANISOTROPY => (Kind::Float, Extension::ExtTextureFilterAnisotropic),
+        gl::POLYGON_MODE => (Kind::Enum, Extension::WebglPolygonMode),
+        gl::POLYGON_OFFSET_CLAMP => (Kind::Float, Extension::ExtPolygonOffsetClamp),
+        gl::POLYGON_OFFSET_LINE => (Kind::Bool, Extension::WebglPolygonMode),
+        _ => return None,
+    })
+}
+
 /// What a page is told of who draws, as Chromium tells it: pages look for these. Which GPU
 /// it is, an extension says.
 fn text(name: u32) -> Option<&'static str> {
@@ -174,10 +195,22 @@ impl Context {
             return kept;
         }
         if name == gl::COMPRESSED_TEXTURE_FORMATS {
-            // Those of extensions.
-            return Parameter::Enums(Vec::new());
+            return Parameter::Enums(self.compressed_formats());
         }
-        let Some(kind) = kind(name) else {
+        let own = match name {
+            gl::UNMASKED_VENDOR => Some(TextOf::Vendor),
+            gl::UNMASKED_RENDERER => Some(TextOf::Renderer),
+            _ => None,
+        };
+        if let Some(own) = own {
+            if !self.needs(Extension::WebglDebugRendererInfo) {
+                return Parameter::None;
+            }
+            let text = self.text(own);
+            return text.map_or(Parameter::None, |text| Parameter::Text(text.into()));
+        }
+        let by_extension = kind_by_extension(name).filter(|(_, by)| self.has_extension(*by));
+        let Some(kind) = by_extension.map(|(kind, _)| kind).or_else(|| kind(name)) else {
             self.fail(gl::INVALID_ENUM);
             return Parameter::None;
         };
@@ -264,7 +297,9 @@ impl Context {
         if self.is_lost || !self.has_attribute(index) {
             return Parameter::None;
         }
-        let Some(kind) = Kind::of_attribute(name) else {
+        let is_there = name != gl::VERTEX_ATTRIB_ARRAY_DIVISOR
+            || self.has_extension(Extension::AngleInstancedArrays);
+        let Some(kind) = Kind::of_attribute(name).filter(|_| is_there) else {
             self.fail(gl::INVALID_ENUM);
             return Parameter::None;
         };

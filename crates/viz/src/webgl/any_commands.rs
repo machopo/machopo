@@ -9,8 +9,8 @@ use std::sync::Arc;
 use gfx::Size;
 use gl_angle::{Display, gl};
 use protocol::webgl::{
-    Answer, BufferId, Command, Data, DrawingBufferAttributes, FramebufferId, Numbers, Part,
-    PixelsOf, Plain, ProgramId, Question, ShaderId, TextureId, WebGlVersion, push,
+    Answer, BufferId, Command, Data, DrawingBufferAttributes, Extension, FramebufferId, Numbers,
+    Part, PixelsOf, Plain, ProgramId, Question, ShaderId, TextOf, TextureId, WebGlVersion, push,
 };
 use serde::de::value::U32Deserializer;
 use serde::de::{self, Deserialize, DeserializeSeed, IntoDeserializer, Visitor};
@@ -92,7 +92,7 @@ impl de::Error for Nothing {
 
 /// What can be turned on and off, the scissors more often than the others, and one that a
 /// page isn't to have.
-const CAPABILITIES: [u32; 11] = [
+const CAPABILITIES: [u32; 13] = [
     gl::GL_SCISSOR_TEST,
     gl::GL_SCISSOR_TEST,
     0x0B44, // culls what faces away
@@ -103,19 +103,24 @@ const CAPABILITIES: [u32; 11] = [
     0x8037, // offsets the depths
     0x809E, // samples by alpha
     0x80A0, // samples covered
+    0x864F, // clamps the depths
+    0x2A02, // offsets the depths of lines
     0x92E0, // tells of errors as they are made: WebGL hasn't it
 ];
 
 /// Functions, operations and ways to blend.
-const HOW: [u32; 18] = [
+const HOW: [u32; 21] = [
     0, 1, 0x0200, 0x0201, 0x0203, 0x0207, 0x0300, 0x0302, 0x0303, 0x0306, 0x0308, 0x0404, 0x0405,
-    0x1E00, 0x1E01, 0x8003, 0x8006, 0x800B,
+    0x1E00, 0x1E01, 0x8003, 0x8006, 0x8007, 0x8008, 0x800B, 0x88F9,
 ];
 
+/// Which way up, how deep, which side of what is drawn, and as lines or filled.
+const CLIPPED: [u32; 7] = [0x8CA1, 0x8CA2, 0x935E, 0x935F, 0x0408, 0x1B01, 0x1B02];
+
 /// What there is to ask for, of whole numbers and of others, and some that there isn't.
-const NAMES: [u32; 14] = [
+const NAMES: [u32; 21] = [
     0x0B21, 0x0B45, 0x0B70, 0x0B73, 0x0B98, 0x0BA2, 0x0C10, 0x0C22, 0x0C23, 0x0D55, 0x80A9, 0x8CA6,
-    0x84E8, 5,
+    0x84E8, 0x0B40, 0x8824, 0x8825, 0x84FF, 0x85B5, 0x8E1B, 0x935C, 5,
 ];
 
 /// What a texture is bound to, and what of it an image is.
@@ -128,8 +133,9 @@ const IMAGES: [u32; 5] = [
     0x851A,
 ];
 
-/// `ALPHA` to `LUMINANCE_ALPHA`, those with most colors more often, and a depth.
-const FORMATS: [u32; 9] = [
+/// `ALPHA` to `LUMINANCE_ALPHA`, those with most colors more often, a depth, one with a
+/// stencil, and `SRGB_ALPHA`.
+const FORMATS: [u32; 11] = [
     gl::GL_ALPHA,
     gl::GL_RGB,
     gl::GL_RGBA,
@@ -139,29 +145,46 @@ const FORMATS: [u32; 9] = [
     0x1909,
     gl::GL_LUMINANCE_ALPHA,
     0x1902,
+    0x84F9,
+    0x8C42,
 ];
 
-/// What a pixel's colors are each, and `5_6_5`, `4_4_4_4` and `5_5_5_1`.
-const PIXELS: [u32; 6] = [
+/// Of blocks, 8 and 16 bytes each.
+const BLOCKS: [u32; 6] = [0x83F0, 0x83F1, 0x83F3, 0x8C4C, 0x8DBB, 0x8E8C];
+
+/// What a pixel's colors are each, `5_6_5`, `4_4_4_4` and `5_5_5_1`, floats, and depths.
+const PIXELS: [u32; 11] = [
     gl::GL_UNSIGNED_BYTE,
     gl::GL_UNSIGNED_BYTE,
     gl::GL_UNSIGNED_BYTE,
     0x8363,
     0x8033,
     0x8034,
+    gl::GL_FLOAT,
+    0x8D61,
+    gl::GL_UNSIGNED_SHORT,
+    0x1405,
+    0x84FA,
 ];
 
 /// The color's, twice as often as the others.
-const ATTACHMENTS: [u32; 5] = [
+const ATTACHMENTS: [u32; 6] = [
     gl::GL_COLOR_ATTACHMENT0,
     gl::GL_COLOR_ATTACHMENT0,
+    gl::GL_COLOR_ATTACHMENT0 + 1,
     gl::GL_DEPTH_ATTACHMENT,
     gl::GL_STENCIL_ATTACHMENT,
     gl::GL_DEPTH_STENCIL_ATTACHMENT,
 ];
 
 /// How a texture is read: its names and what they may be.
-const HOW_READ: [u32; 4] = [0x2800, 0x2801, gl::GL_TEXTURE_WRAP_S, gl::GL_TEXTURE_WRAP_T];
+const HOW_READ: [u32; 5] = [
+    0x2800,
+    0x2801,
+    gl::GL_TEXTURE_WRAP_S,
+    gl::GL_TEXTURE_WRAP_T,
+    gl::GL_TEXTURE_MAX_ANISOTROPY_EXT,
+];
 const READ_SO: [i32; 6] = [0x2600, 0x2601, 0x2700, 0x2703, 0x2901, 0x812F];
 
 const U32S: [u32; 30] = [
@@ -261,6 +284,25 @@ const INDICES: [u8; 12] = {
     indices
 };
 
+/// Lists of what many draw at once: where each begins, how many corners each has, and how
+/// many times over. None has so many that there is no end to it, whichever way they are cut.
+const DRAWS: [[i32; 6]; 4] = [
+    [0, 0, 3, 3, 1, 2],
+    [2, 0, 1, 3, 3, 3],
+    [0, 3, 3, 0, 1, 1],
+    [0, 1, 3, -1, 2, 1],
+];
+
+/// Where a shader's colors go: `COLOR_ATTACHMENT0` and the next, `BACK` and nothing.
+const DRAWN_TO: [&[u32]; 6] = [
+    &[gl::GL_COLOR_ATTACHMENT0, gl::GL_COLOR_ATTACHMENT0 + 1],
+    &[gl::GL_COLOR_ATTACHMENT0],
+    &[gl::GL_BACK],
+    &[gl::GL_NONE],
+    &[],
+    &[7; 40],
+];
+
 /// The corners of a triangle and more, as bytes.
 const DATA: [u8; 100] = {
     let corners = [-1f32, -1., 1., -1., -1., 1.];
@@ -277,7 +319,7 @@ const DATA: [u8; 100] = {
 const VERTEX: &str = "attribute vec2 at; uniform mat2 turn; uniform vec2 by[2];
     void main() { gl_Position = vec4(at + turn * at + by[1], by[0].x, 1.0); }";
 
-const SOURCES: [&str; 10] = [
+const SOURCES: [&str; 14] = [
     VERTEX,
     "attribute vec4 at, too; varying vec4 v; void main() { v = too; gl_Position = at; }",
     "precision mediump float; uniform vec4 dye; uniform ivec3 parts; uniform bool is;
@@ -290,6 +332,16 @@ const SOURCES: [&str; 10] = [
     "precision mediump float; varying vec4 v; void main() { gl_FragColor = v; }",
     "#version 300 es\nin vec4 at; void main() { gl_Position = at; gl_PointSize = 9.0; }",
     "#version 300 es\nprecision highp float; out vec4 c; void main() { c = vec4(1); }",
+    "#extension GL_ANGLE_multi_draw : require
+     attribute vec2 at; void main() { gl_Position = vec4(at, float(gl_DrawID), 1.0); }",
+    "#extension GL_EXT_draw_buffers : require
+     void main() { gl_FragData[0] = vec4(1.0); gl_FragData[1] = vec4(0.5); }",
+    "#extension GL_EXT_frag_depth : enable
+     #extension GL_OES_standard_derivatives : enable
+     precision mediump float; varying vec4 v;
+     void main() { gl_FragColor = dFdx(v) + fwidth(v); gl_FragDepthEXT = 0.5; }",
+    "#extension GL_EXT_blend_func_extended : require
+     void main() { gl_FragColor = vec4(1.0); gl_SecondaryFragColorEXT = vec4(0.5); }",
     "void main() {",
     "#extension GL_EXT_nothing : require\n\u{1}\\",
     "",
@@ -330,6 +382,14 @@ impl AnyCommand<'_> {
                 0x8D62,
                 0x84F9,
             ],
+            ("CompressedTexImage2D" | "CompressedTexSubImage2D", "target") => {
+                return self.random.of(&IMAGES);
+            }
+            ("CompressedTexImage2D" | "CompressedTexSubImage2D", "format" | "internal_format")
+                if is_right =>
+            {
+                &BLOCKS
+            }
             (_, "format" | "internal_format") if is_right => &FORMATS,
             ("TexImage2D" | "TexSubImage2D", "kind") if is_right => &PIXELS,
             ("ActiveTexture", "unit") if is_right => &[gl::GL_TEXTURE0, gl::GL_TEXTURE0 + 1],
@@ -344,7 +404,7 @@ impl AnyCommand<'_> {
             // The renderer lets it have 31 bits.
             (_, "offset") if is_right => &[0, 0, 0, 2, 4, 8],
             (_, "offset") => return self.random.of(&[1, 3, 1000, 1 << 20, 0x7FFF_FFFF]),
-            ("DrawElements", "kind") if is_right => &[
+            ("DrawElements" | "DrawElementsInstanced" | "MultiDraw", "kind") if is_right => &[
                 gl::GL_UNSIGNED_SHORT,
                 gl::GL_UNSIGNED_SHORT,
                 gl::GL_UNSIGNED_BYTE,
@@ -355,9 +415,16 @@ impl AnyCommand<'_> {
                 gl::GL_ELEMENT_ARRAY_BUFFER,
             ],
             (_, "usage") if is_right => &[gl::GL_STATIC_DRAW],
-            ("DrawArrays" | "DrawElements", "mode") if is_right => {
-                &[gl::GL_POINTS, gl::GL_TRIANGLES]
-            }
+            (
+                "DrawArrays"
+                | "DrawArraysInstanced"
+                | "DrawElements"
+                | "DrawElementsInstanced"
+                | "MultiDraw",
+                "mode",
+            ) if is_right => &[gl::GL_POINTS, gl::GL_TRIANGLES],
+            ("ClipControl" | "PolygonMode", _) if is_right => &CLIPPED,
+            (_, "divisor") if is_right => &[0, 0, 1, 2],
             ("Clear", "mask") if is_right => {
                 &[gl::GL_COLOR_BUFFER_BIT, gl::GL_COLOR_BUFFER_BIT | 0x500]
             }
@@ -389,6 +456,7 @@ impl AnyCommand<'_> {
             "count" => self
                 .random
                 .of(&[0, 1, 2, 3, 3, 3, 4, 64, 300, -1, i32::MIN]),
+            "instances" => self.random.of(&[0, 1, 1, 2, 5, -1, i32::MIN]),
             "size" if !self.random.one_in(12) => self.random.of(&[1, 2, 3, 4]),
             "location" if !self.random.one_in(12) => self.random.of(&LOCATIONS),
             // No side is so long that all of them take long to clear.
@@ -487,6 +555,16 @@ impl<'de> de::Deserializer<'de> for &mut AnyCommand<'_> {
 
     fn deserialize_bytes<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Nothing> {
         let len = match self.field {
+            "draws" => {
+                let all: &[i32] = &DRAWS[self.random.below(DRAWS.len())];
+                let some = &all[..self.random.of(&[6, 6, 6, 4, 3, 2, 0])];
+                return visitor.visit_borrowed_bytes(bytemuck::cast_slice(some));
+            }
+            "buffers" => {
+                let all = self.random.of(&DRAWN_TO);
+                return visitor.visit_borrowed_bytes(bytemuck::cast_slice(all));
+            }
+            "blocks" => self.random.of(&[0, 8, 8, 16, 16, 32, 100]),
             // Of uniforms: what each kind has for one, and more.
             "values" => self.random.of(&[0, 1, 4, 8, 12, 16, 32, 36, 48, 64, 100]),
             "pixels" => self.random.of(&[0, 8, 16, 32, 100, 100, 100]),
@@ -521,7 +599,7 @@ impl<'de> de::Deserializer<'de> for &mut AnyCommand<'_> {
         visitor: V,
     ) -> Result<V::Value, Nothing> {
         let one = self.random.of(commands);
-        if let "Part" | "UniformKind" = kind {
+        if let "Part" | "UniformKind" | "Extension" = kind {
             // What a field is: the command is what it was.
             return visitor.visit_enum(Field(one));
         }
@@ -678,6 +756,7 @@ impl Page {
             ("ShaderId", &[1, 2]),
             ("TextureId", &[1]),
             ("FramebufferId", &[1]),
+            ("VertexArrayId", &[]),
         ] {
             self.things.there.insert(kind, there.to_vec());
         }
@@ -695,6 +774,15 @@ impl Page {
             ]
         };
         let mut batch = Vec::new();
+        // Half of the pages have most of what there is to have.
+        if self.random.one_in(2) {
+            for extension in Extension::ALL.iter().copied() {
+                if !self.random.one_in(4) {
+                    push(&mut batch, &Command::EnableExtension(extension)).unwrap();
+                    self.called.push(format!("{extension:?}"));
+                }
+            }
+        }
         let commands = [
             [Command::CreateProgram { program }].as_slice(),
             &shader(vertex, gl::GL_VERTEX_SHADER, VERTEX),
@@ -813,7 +901,7 @@ impl Page {
     fn question(&mut self) -> Question {
         let shaders = &self.things.there["ShaderId"];
         let programs = &self.things.there["ProgramId"];
-        match self.random.below(7) {
+        match self.random.below(9) {
             0 if !shaders.is_empty() => Question::Compiled(ShaderId(self.random.of(shaders))),
             1 if !programs.is_empty() => Question::Linked(ProgramId(self.random.of(programs))),
             2 => Question::IsEnabled(self.random.of(&CAPABILITIES)),
@@ -828,6 +916,16 @@ impl Page {
                 kind: self.random.of(&PIXELS),
                 bytes: self.random.of(&[0, 3, 64, 2048, 3200]),
             }),
+            6 if !shaders.is_empty() => {
+                let shader = ShaderId(self.random.of(shaders));
+                let of_shader = Question::Text(TextOf::Shader(shader));
+                self.random.of(&[
+                    of_shader,
+                    Question::IsCompiled(shader),
+                    Question::Text(TextOf::Renderer),
+                ])
+            }
+            7 if !programs.is_empty() => Question::IsLinked(ProgramId(self.random.of(programs))),
             _ => Question::Error,
         }
     }
@@ -957,7 +1055,7 @@ fn a_page_calls_anything_and_only_it_hears_of_it() {
     let _gpu = drawing_tests::gpu();
     let images = GpuSharedImages::new();
     let _renderer = WgpuRenderer::offscreen(SIZE, Arc::clone(&images)).unwrap();
-    let fine = with_angle(move |display| {
+    with_angle(move |display| {
         // With another page beside them all.
         let mut other = new_context(display, &images, 1);
         let mut others = Page {
@@ -969,7 +1067,6 @@ fn a_page_calls_anything_and_only_it_hears_of_it() {
         assert_eq!(other.run(display, &others.begin()), Ok(()));
         let triangle = drawn_again(display, &mut other);
         assert!(triangle.contains(&[0, 0, 255, 255]) && triangle.contains(&[0; 4]));
-        let mut fine = 0;
         for page in first..first + PAGES {
             let mut context = new_context(display, &images, page);
             let mut calls = Page {
@@ -980,6 +1077,9 @@ fn a_page_calls_anything_and_only_it_hears_of_it() {
             };
             let begin = calls.begin();
             assert_eq!(context.run(display, &begin), Ok(()));
+            // So that there is something for the others to be about.
+            let error = context.answer(display, Question::Error);
+            assert_eq!(error, Ok(Answer::Error(0)), "{:?}", calls.called);
             for _ in 0..24 {
                 let batch = calls.batch();
                 let ran = context.run(display, &batch);
@@ -991,7 +1091,6 @@ fn a_page_calls_anything_and_only_it_hears_of_it() {
                 if let Answer::Error(error) = answer {
                     // `GL_INVALID_ENUM` to `GL_INVALID_FRAMEBUFFER_OPERATION`.
                     assert!(matches!(error, 0 | 0x500..=0x506), "{error:#x}");
-                    fine += usize::from(error == 0);
                 }
                 if calls.random.one_in(3) {
                     let shown = context.show(display);
@@ -1004,7 +1103,5 @@ fn a_page_calls_anything_and_only_it_hears_of_it() {
             let _ = context.run(display, &calls.broken());
             assert!(drawn_again(display, &mut other) == triangle, "page {page}");
         }
-        fine
     });
-    assert!(fine > 0, "none went without an error");
 }

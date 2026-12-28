@@ -3,11 +3,13 @@
 
 use std::cell::Cell;
 
-use protocol::webgl::{FramebufferId, MAX_PIXEL_BYTES, Numbers, Pixels, PixelsOf, RenderbufferId};
+use protocol::webgl::{
+    Extension, FramebufferId, MAX_PIXEL_BYTES, Numbers, Pixels, PixelsOf, RenderbufferId,
+};
 
 use crate::object::Object;
 use crate::parameter::Kind;
-use crate::pixels::{ArrayKind, Layout, bytes_of_a_pixel, is_kind};
+use crate::pixels::{ArrayKind, Layout, bytes_of_a_pixel, is_kind_to_read};
 use crate::texture::Texture;
 use crate::{Answer, Command, Context, Parameter, Question, gl};
 
@@ -129,14 +131,17 @@ impl Context {
     /// Whether the page may change the framebuffer bound to `target`, or be told of it, at
     /// `attachment`: else it is wrong. Its canvas isn't one.
     fn has_attachment(&mut self, target: u32, attachment: u32) -> bool {
-        let is_one = matches!(
-            attachment,
+        if !self.is_framebuffer_target(target) {
+            return false;
+        }
+        let is_one = match attachment {
             gl::COLOR_ATTACHMENT0
-                | gl::DEPTH_ATTACHMENT
-                | gl::STENCIL_ATTACHMENT
-                | gl::DEPTH_STENCIL_ATTACHMENT
-        );
-        if !self.is_framebuffer_target(target) || !self.is_right(is_one) {
+            | gl::DEPTH_ATTACHMENT
+            | gl::STENCIL_ATTACHMENT
+            | gl::DEPTH_STENCIL_ATTACHMENT => true,
+            _ => self.has_color_attachment(attachment),
+        };
+        if !self.is_right(is_one) {
             return false;
         }
         if self.framebuffer.is_none() {
@@ -144,6 +149,23 @@ impl Context {
             return false;
         }
         !self.is_lost()
+    }
+
+    /// Whether a framebuffer can have a color at `attachment` besides the first.
+    fn has_color_attachment(&mut self, attachment: u32) -> bool {
+        let Some(index) = attachment.checked_sub(gl::COLOR_ATTACHMENT0) else {
+            return false;
+        };
+        if !self.has_extension(Extension::WebglDrawBuffers) {
+            return false;
+        }
+        let count = self.color_attachments.unwrap_or_else(|| {
+            let name = gl::MAX_COLOR_ATTACHMENTS;
+            let count = self.integers(Numbers::OfContext { name });
+            let count = count.first().and_then(|count| u32::try_from(*count).ok());
+            *self.color_attachments.insert(count.unwrap_or(1))
+        });
+        index < count
     }
 
     /// `framebufferRenderbuffer`. Whether the framebuffer has `renderbuffer` at `attachment`
@@ -213,7 +235,8 @@ impl Context {
                     self.fail(gl::INVALID_OPERATION);
                     return false;
                 }
-                if level != 0 {
+                // Of the others, ANGLE knows which there are.
+                if level != 0 && !self.has_extension(Extension::OesFboRenderMipmap) {
                     self.fail(gl::INVALID_VALUE);
                     return false;
                 }
@@ -267,6 +290,17 @@ impl Context {
                 | gl::FRAMEBUFFER_ATTACHMENT_TEXTURE_CUBE_MAP_FACE,
                 Some(true),
             ) => Kind::Number,
+            (gl::FRAMEBUFFER_ATTACHMENT_COLOR_ENCODING, Some(_))
+                if self.has_extension(Extension::ExtSrgb) =>
+            {
+                Kind::Enum
+            }
+            (gl::FRAMEBUFFER_ATTACHMENT_COMPONENT_TYPE, Some(_))
+                if self.has_extension(Extension::ExtColorBufferHalfFloat)
+                    || self.has_extension(Extension::WebglColorBufferFloat) =>
+            {
+                Kind::Enum
+            }
             _ => {
                 self.fail(gl::INVALID_ENUM);
                 return Parameter::None;
@@ -347,15 +381,18 @@ impl Context {
     /// Whether the renderbuffer bound to `target` can be of `format`, which is wrong if not:
     /// ANGLE has more.
     pub(crate) fn may_store(&mut self, target: u32, format: u32) -> bool {
-        let is_one = matches!(
-            format,
+        let is_one = match format {
             gl::DEPTH_COMPONENT16
-                | gl::DEPTH_STENCIL
-                | gl::RGB565
-                | gl::RGB5_A1
-                | gl::RGBA4
-                | gl::STENCIL_INDEX8
-        );
+            | gl::DEPTH_STENCIL
+            | gl::RGB565
+            | gl::RGB5_A1
+            | gl::RGBA4
+            | gl::STENCIL_INDEX8 => true,
+            gl::SRGB8_ALPHA8 => self.has_extension(Extension::ExtSrgb),
+            gl::RGB16F | gl::RGBA16F => self.has_extension(Extension::ExtColorBufferHalfFloat),
+            gl::RGBA32F => self.has_extension(Extension::WebglColorBufferFloat),
+            _ => false,
+        };
         self.has_renderbuffer(target) && self.is_right(is_one)
     }
 
@@ -504,7 +541,7 @@ impl Context {
     fn reading(&self, area: Area, array: Option<(ArrayKind, usize)>) -> Result<Reading, u32> {
         let (array, len) = array.ok_or(gl::INVALID_VALUE)?;
         let is_format = matches!(area.format, gl::ALPHA | gl::RGB | gl::RGBA);
-        if !is_format || !is_kind(area.kind) {
+        if !is_format || !is_kind_to_read(area.kind, self.extensions.on) {
             return Err(gl::INVALID_ENUM);
         }
         let pixel = bytes_of_a_pixel(area.format, area.kind).filter(|_| array.holds(area.kind));

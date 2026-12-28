@@ -15,6 +15,7 @@ use protocol::webgl::{BufferId, Command, Compiled, ShaderId};
 pub use crate::framebuffer::{Framebuffer, Renderbuffer};
 pub use crate::program::{Program, UniformLocation};
 pub use crate::texture::Texture;
+pub use crate::vertex_array::VertexArray;
 use crate::{Answer, Context, Parameter, Question, gl};
 
 /// Those that a page let go of without deleting them, for the context to delete.
@@ -337,10 +338,16 @@ impl Context {
 impl Context {
     /// `getShaderParameter`.
     pub fn shader_parameter(&mut self, shader: &Shader, name: u32) -> Parameter {
-        if !self.may_use_shader(shader) {
+        // That one is told of a context that is lost, too.
+        let is_right = self.may_use_shader(shader);
+        if !is_right && (!self.is_lost() || name != gl::COMPLETION_STATUS) {
             return Parameter::None;
         }
         match name {
+            gl::COMPLETION_STATUS => {
+                let is_known = shader.compiled.borrow().is_some();
+                self.completion(is_known, Question::IsCompiled(shader.id()))
+            }
             gl::DELETE_STATUS => Parameter::Bool(shader.is_deleted()),
             gl::SHADER_TYPE => Parameter::Enum(shader.kind),
             gl::COMPILE_STATUS => {

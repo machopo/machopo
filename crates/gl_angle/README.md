@@ -19,6 +19,7 @@ gl.clear(gl::GL_COLOR_BUFFER_BIT);
 - **換 context 很貴**（一次抵得上幾十次小的繪圖）：同一個的指令一次做完再換。
 - **函式和 OpenGL ES 一對一**，名字、數字都照它的（`gl` 裡是常數），物件是整數。沒有道理的參數不做事，由 `get_error` 說，不會 panic。編號只在自己的 context 裡有用。
 - **讀過緩衝區的結尾**：讀到的是 0 或同一個緩衝區裡別的數字，不會是別人的，或者整個不畫、說錯（看驅動，WebGL 兩種都准）。
+- **OpenGL ES 以外的要先打開**：`extensions` 說已經有哪些、可以要哪些，`request_extension` 打開一個。沒打開的函式什麼都不做，是錯誤。
 - **沒畫過的記憶體是 0**，不是別的網頁留下的。
 - **指定顯示卡**：給要共用記憶體的另一邊的，Linux 上是 `Gpu::Uuid`（`deviceUUID`），macOS 上是 `Gpu::RegistryId`（`MTLDevice.registryID`）。這兩種找不到時 ANGLE 自己挑，不是錯誤。Windows 上是 `Gpu::Device`：一個開好的 `ID3D11Device`，ANGLE 就用它畫。給了之後，**它的 immediate context 只有 ANGLE 用**（`soundness.md`），在上面建 texture、fence 可以在任何 thread。
 - **畫進別人配的記憶體，Linux**：`Current::create_texture_in` 收一個 `Dmabuf`，給一個 texture，版面要是配它的驅動說的（`soundness.md`），modifier 是 `Display::dmabuf_modifiers` 裡的。**匯入時就清成透明**，裡面原本有什麼（可能是別的程式的畫面）看不到。OpenGL 的第 0 列在下面，它在記憶體裡是第一列。畫完叫 `flush_with_fence`：給一個 sync_file，別的驅動等它；`None` 是已經在 CPU 上等完了（lavapipe 沒有）。
@@ -50,6 +51,7 @@ gl.clear(gl::GL_COLOR_BUFFER_BIT);
 | `draw.rs` | 三角形的每個像素、texture 的內容、沒畫過的是 0、shader 寫錯時說得出來、設定問得回來、一個像素好幾個取樣的變成一個 |
 | `programs.rs` | 有哪些 uniform、在哪裡，設了問得回來，照編號畫 |
 | `pixels.rs` | texture 寫一部分、從畫的複製、縮小的那幾張，讀到 framebuffer 外面，每列從哪裡開始；綁著的 texture、renderbuffer、framebuffer 的設定問得回來 |
+| `extensions.rs` | 打開之前叫不動，打開之後照做：畫很多次、一次畫好幾個（清單不一樣長時照最短的）、vertex array、一次畫到好幾張、一塊一塊壓縮的 texture |
 | `contexts.rs` | 交錯著畫、一個關掉、拿別人的編號：都不影響別的 context |
 | `refused.rs` | 太短的 slice、程式自己的位址、沒有的編號、讀過緩衝區的結尾、WebGL 沒有的 |
 | `dmabuf.rs` | 不是 dmabuf 的檔案、太小的、不認得的版面都是錯誤；畫完的記號（只有 Linux）。真的畫進去的、匯入時清掉的、指定顯示卡的在 `viz` 的測試：配記憶體的和知道 UUID 的在那裡 |

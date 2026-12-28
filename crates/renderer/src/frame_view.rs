@@ -8484,6 +8484,8 @@ mod tests {
                     max_viewport_dims: [2048; 2],
                     ..webgl::Limits::LEAST
                 },
+                extensions: webgl::Extensions::NONE,
+                has_astc_hdr: false,
                 is_antialiased: false,
             };
             let attributes = webgl::Attributes {

@@ -3,6 +3,7 @@
 //! is bound is kept though a page let go of it. (`webgl`'s own tests have its errors and
 //! its batches; `shell`'s one that ANGLE draws with.)
 
+mod extensions;
 mod programs;
 mod sources;
 mod textures;
@@ -15,7 +16,8 @@ use canvas::bitmap::{
 };
 use dom_api::{ClassicScript, EngineSettings, ScriptEngine};
 use protocol::webgl::{
-    ActiveInfo, Log, MAX_BATCH_BYTES, Numbers, Pixels, PixelsOf, WebGlContextId, commands,
+    ActiveInfo, Extension, Log, MAX_BATCH_BYTES, Numbers, Pixels, PixelsOf, Text, WebGlContextId,
+    commands,
 };
 use protocol::{BoundedBigBuffer, BoundedString, BoundedVec};
 use webgl::{
@@ -37,6 +39,8 @@ struct Process {
     errors: Vec<u32>,
     fails_to_compile: bool,
     is_lost: bool,
+    /// What there is beyond WebGL that it can't turn on.
+    without: Vec<Extension>,
     /// Whoever asks for pixels loses its context, and no other does.
     has_no_pixels: bool,
 }
@@ -65,6 +69,23 @@ impl Gpu for Fake {
                 format!("BufferSubData {offset} {:?}", data.0)
             }
             Command::Plain(plain) => format!("{plain:?}"),
+            Command::DrawBuffers { buffers } => {
+                let buffers = buffers.as_chunks().0.iter();
+                let buffers: Vec<_> = buffers.map(|one| u32::from_ne_bytes(*one)).collect();
+                format!("DrawBuffers {buffers:?}")
+            }
+            Command::MultiDraw {
+                mode,
+                kind,
+                is_instanced,
+                draws,
+            } => {
+                let draws = draws.as_chunks().0.iter();
+                let draws: Vec<_> = draws.map(|one| i32::from_ne_bytes(*one)).collect();
+                format!(
+                    "MultiDraw {{ mode: {mode}, kind: {kind:?}, is_instanced: {is_instanced}, draws: {draws:?} }}"
+                )
+            }
             Command::Uniform {
                 location,
                 kind,
@@ -126,6 +147,8 @@ impl Gpu for Fake {
                 process.told.push(format!("{which:?}"));
                 Answer::Pixels(pixels(which))
             }
+            Question::IsCompiled(_) | Question::IsLinked(_) => Answer::IsDone(is_ok),
+            Question::Text(of) => Answer::Text(Text::new(&format!("{of:?}"))),
             // `BLEND`.
             Question::IsEnabled(capability) => Answer::IsEnabled(capability == 3042),
             Question::Compiled(_) => Answer::Compiled(Compiled {
@@ -209,7 +232,11 @@ impl dom_api::FrameLayout for Layout {
         buffer: DrawingBufferAttributes,
     ) -> Option<(Box<dyn Gpu>, Created)> {
         let gpu = self.gpu.clone()?;
-        gpu.0.lock().unwrap().created.push((version, size, buffer));
+        let mut process = gpu.0.lock().unwrap();
+        process.created.push((version, size, buffer));
+        let all = Extension::ALL.iter().copied();
+        let extensions = all.filter(|one| !process.without.contains(one)).collect();
+        drop(process);
         let limits = Limits {
             max_texture_size: 2048,
             max_renderbuffer_size: 2048,
@@ -219,6 +246,8 @@ impl dom_api::FrameLayout for Layout {
         };
         let created = Created {
             limits,
+            extensions,
+            has_astc_hdr: true,
             is_antialiased: buffer.antialias,
         };
         Some((Box::new(gpu), created))
@@ -901,6 +930,7 @@ fn what_is_told_of_buffers_and_attributes() {
     page.eval(
         "var b = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, b);
          gl.vertexAttribPointer(2, 1, gl.FLOAT, false, 0, 0);
+         gl.vertexAttribPointer(3, 1, gl.FLOAT, true, 0, 0);
          gl.bindBuffer(gl.ARRAY_BUFFER, null);
          var of = (index, name) => gl.getVertexAttrib(index, gl['VERTEX_ATTRIB_ARRAY_' + name]);
          var told = v => `${v?.constructor.name} ${v}`; 0",
@@ -909,6 +939,7 @@ fn what_is_told_of_buffers_and_attributes() {
         ("of(2, 'BUFFER_BINDING') === b", "true"),
         ("of(1, 'BUFFER_BINDING')", "null"),
         ("told(of(2, 'ENABLED'))", "Boolean true"),
+        ("[0, 2, 3].map(index => of(index, 'NORMALIZED')).join()", "false,false,true"),
         ("told(of(2, 'TYPE'))", "Number 4294967295"),
         ("told(of(2, 'STRIDE'))", "Number -1"),
         (
@@ -923,6 +954,7 @@ fn what_is_told_of_buffers_and_attributes() {
         ("gl.getError()", "0"),
         ("of(4, 'BUFFER_BINDING') + ',' + gl.getError()", "null,1281"),
         ("of(4, 'SIZE') + ',' + gl.getError()", "null,1281"),
+        ("of(4, 'NORMALIZED') + ',' + gl.getError()", "null,1281"),
         ("gl.getVertexAttrib(0, 1) + ',' + gl.getError()", "null,1280"),
         (
             "gl.getBufferParameter(gl.ARRAY_BUFFER, 1) + ',' + gl.getError()",
@@ -942,10 +974,10 @@ fn what_is_told_of_buffers_and_attributes() {
     }
     page.gpu.0.lock().unwrap().is_lost = true;
     page.does(
-        "gl.isContextLost(); [of(2, 'BUFFER_BINDING'), of(2, 'TYPE'),
+        "gl.isContextLost(); [of(2, 'BUFFER_BINDING'), of(2, 'TYPE'), of(3, 'NORMALIZED'),
           gl.getBufferParameter(gl.ARRAY_BUFFER, gl.BUFFER_SIZE), gl.getVertexAttribOffset(2, 1),
           gl.getShaderPrecisionFormat(gl.VERTEX_SHADER, gl.HIGH_FLOAT)].map(String).join()",
-        "null,null,null,0,null",
+        "null,null,null,null,0,null",
         &[],
     );
 }
@@ -1146,7 +1178,7 @@ fn a_lost_context_answers_with_nothing() {
     );
     page.does(
         "[gl.isContextLost(), gl.getSupportedExtensions().length, gl.getExtension('none')].join()",
-        "false,0,",
+        "false,37,",
         &[],
     );
     page.gpu.0.lock().unwrap().is_lost = true;

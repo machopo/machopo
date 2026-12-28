@@ -1881,6 +1881,7 @@ pub fn erase(object: ObjectRef<'_>) -> elise::Gc<'_, elise::Erased> {
         ObjectRef::ImageBitmapRenderingContext(context) => context.erase(),
         ObjectRef::WebGlRenderingContext(context) => context.erase(),
         ObjectRef::WebGlObject(object) => object.erase(),
+        ObjectRef::WebGlExtension(object) => object.erase(),
         ObjectRef::WebGlUniformLocation(object) => object.erase(),
         ObjectRef::WebGlActiveInfo(object) => object.erase(),
         ObjectRef::WebGlShaderPrecisionFormat(object) => object.erase(),

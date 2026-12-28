@@ -362,8 +362,8 @@ pub use user_action::{
 pub use validity::{CompiledPattern, PatternOutcome, PendingPattern, ValidityFlags, ValidityState};
 pub use wake_lock::{WakeLock, WakeLockSentinelData};
 pub use webgl::{
-    WebGlActiveInfo, WebGlBinding, WebGlObject, WebGlObjectKind, WebGlRenderingContext,
-    WebGlShaderPrecisionFormat, WebGlTextureTarget, WebGlUniformLocation,
+    WebGlActiveInfo, WebGlBinding, WebGlExtension, WebGlObject, WebGlObjectKind,
+    WebGlRenderingContext, WebGlShaderPrecisionFormat, WebGlTextureTarget, WebGlUniformLocation,
 };
 pub use websocket::{
     CloseEventData, CloseEventFields, WebSocketBinaryType, WebSocketCommand, WebSocketData,

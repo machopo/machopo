@@ -18,16 +18,17 @@ use crate::notification::{
 use crate::permissions::{PromiseOfPermissionStatus, QueriedPermission};
 use crate::storage_manager::PromiseOfStorageEstimate;
 use crate::typed::{
-    AbortReason, AbortSignalObject, AbortSignals, AllCollectionObject, AllowSharedBufferSource,
-    AllowSharedUint8Array, AlwaysNull, AnimationEventObject, AnimationObject, AnimationOptions,
-    AnimationPlaybackEventObject, Any, AnyArg, AnyOrNull, AnyOrUndefined, ArrayView,
-    AttributeQualifiedName, BitmapRendererOwner, BlobCallback, BlobOrMediaSource, BlobParts,
-    BodyMember, BodyPromiseArrayBuffer, BodyPromiseBlob, BodyPromiseFormData, BodyPromiseJson,
-    BodyPromiseString, BodyPromiseUint8Array, BroadcastChannelObject, BroadcastMessage,
-    BufferDataOrSize, BufferSource, ByteString, CanvasImageSource, CanvasStyleValue,
-    ClipboardEventObject, ClipboardObject, CloneValue, Cloned, CloseEventObject,
-    CoepReportBodyObject, CompositionEventObject, ConfidenceObject, ContainerConditions,
-    CryptoAlgorithmName, CryptoCipherAlgorithm, CryptoDeriveAlgorithm, CryptoDerivedKeyAlgorithm,
+    AbortReason, AbortSignalObject, AbortSignals, AllCollectionObject, AllowSharedArrayBufferView,
+    AllowSharedBufferSource, AllowSharedUint8Array, AlwaysNull, AnimationEventObject,
+    AnimationObject, AnimationOptions, AnimationPlaybackEventObject, Any, AnyArg, AnyOrNull,
+    AnyOrUndefined, AnyWebGlExtension, ArrayView, AttributeQualifiedName, BitmapRendererOwner,
+    BlobCallback, BlobOrMediaSource, BlobParts, BodyMember, BodyPromiseArrayBuffer,
+    BodyPromiseBlob, BodyPromiseFormData, BodyPromiseJson, BodyPromiseString,
+    BodyPromiseUint8Array, BroadcastChannelObject, BroadcastMessage, BufferDataOrSize,
+    BufferSource, ByteString, CanvasImageSource, CanvasStyleValue, ClipboardEventObject,
+    ClipboardObject, CloneValue, Cloned, CloseEventObject, CoepReportBodyObject,
+    CompositionEventObject, ConfidenceObject, ContainerConditions, CryptoAlgorithmName,
+    CryptoCipherAlgorithm, CryptoDeriveAlgorithm, CryptoDerivedKeyAlgorithm,
     CryptoGenerateAlgorithm, CryptoImportAlgorithm, CryptoKeyAlgorithm, CryptoKeyDataArg,
     CryptoKeyUsages, CryptoKeyUsagesArg, CryptoSignAlgorithm, CryptoWrapAlgorithm,
     CspViolationReportBodyObject, CustomElementConstructor, CustomEventObject, DataTransferObject,
@@ -80,12 +81,13 @@ use crate::typed::{
     TextEventObject, TextTrackListObject, TextTrackObject, TimelineArg, TimerHandler,
     ToggleEventObject, TogglePopoverOptionsArg, ToggleSourceObject, TrackEventObject, TrackObject,
     TransitionEventObject, U16Default302, UaBrands, UaDataValuesPromise, UaLowEntropyJson,
-    UiEventObject, Uint8ClampedArray, UnrestrictedDouble, UnrestrictedFloat,
+    UiEventObject, Uint8ClampedArray, Uint32List, UnrestrictedDouble, UnrestrictedFloat,
     VideoFrameRequestCallback, ViewObject, VisualViewportObject, WakeLockSentinelObject,
     WebGlBufferObject, WebGlFramebufferObject, WebGlParameter, WebGlProgramObject,
-    WebGlRenderbufferObject, WebGlShaderObject, WebGlTextureObject, WebIdlFloat, WebSocketObject,
-    WebSocketProtocolsArg, WebSocketSendData, WhatToShow, WheelEventObject, WindowProxy,
-    WorkerObject, XhrEventTargetObject, XhrObject, XhrResponse, XhrUploadObject,
+    WebGlRenderbufferObject, WebGlShaderObject, WebGlTextureObject, WebGlVertexArrayObject,
+    WebIdlFloat, WebSocketObject, WebSocketProtocolsArg, WebSocketSendData, WhatToShow,
+    WheelEventObject, WindowProxy, WorkerObject, XhrEventTargetObject, XhrObject, XhrResponse,
+    XhrUploadObject,
 };
 use crate::window::NavigationUrl;
 use crate::{
@@ -6170,8 +6172,9 @@ crate::declare! {
         attribute drawingBufferHeight: i32, get = webgl::drawing_buffer_height;
         method getContextAttributes() -> Nullable<WebGLContextAttributes> = webgl::get_context_attributes;
         method isContextLost() -> bool = webgl::is_context_lost;
-        method getSupportedExtensions() -> Nullable<Strings> = webgl::get_supported_extensions;
-        method getExtension(name: DomString) -> AlwaysNull = webgl::get_extension;
+        method getSupportedExtensions() -> Nullable<Strings> =
+            webgl::extension::supported;
+        method getExtension(name: DomString) -> Option<AnyWebGlExtension> = webgl::extension::get;
         method activeTexture(texture: u32) = webgl::active_texture;
         method attachShader(program: WebGLProgram, shader: WebGLShader) = webgl::attach_shader;
         method bindAttribLocation(program: WebGLProgram, index: u32, name: DomString) =
@@ -6206,6 +6209,25 @@ crate::declare! {
         method clearStencil(s: i32) = webgl::clear_stencil;
         method colorMask(red: bool, green: bool, blue: bool, alpha: bool) = webgl::color_mask;
         method compileShader(shader: WebGLShader) = webgl::compile_shader;
+        method compressedTexImage2D(
+            target: u32,
+            level: i32,
+            internalformat: u32,
+            width: i32,
+            height: i32,
+            border: i32,
+            data: AllowSharedArrayBufferView,
+        ) = webgl::extension::compressed_tex_image_2d;
+        method compressedTexSubImage2D(
+            target: u32,
+            level: i32,
+            xoffset: i32,
+            yoffset: i32,
+            width: i32,
+            height: i32,
+            format: u32,
+            data: AllowSharedArrayBufferView,
+        ) = webgl::extension::compressed_tex_sub_image_2d;
         method copyTexImage2D(
             target: u32,
             level: i32,
@@ -6538,6 +6560,389 @@ crate::declare! {
 
     #[exposed(Window, Worker)]
     interface WebGLUniformLocation [type = dom::WebGlUniformLocation] {}
+
+    // What a page has by `getExtension`: an interface each, with the name of the extension,
+    // of the one type.
+    #[no_interface_object]
+    #[exposed(Window, Worker)]
+    interface ANGLE_instanced_arrays [type = dom::WebGlExtension] {
+        const VERTEX_ATTRIB_ARRAY_DIVISOR_ANGLE: u32 = 0x88FE;
+
+        method drawArraysInstancedANGLE(mode: u32, first: i32, count: i32, primcount: i32) =
+            webgl::extension::draw_arrays_instanced;
+        method drawElementsInstancedANGLE(mode: u32, count: i32, r#type: u32, offset: LongLong, primcount: i32) =
+            webgl::extension::draw_elements_instanced;
+        method vertexAttribDivisorANGLE(index: u32, divisor: u32) = webgl::vertex_attrib_divisor;
+    }
+
+    #[no_interface_object]
+    #[exposed(Window, Worker)]
+    interface EXT_blend_minmax [type = dom::WebGlExtension] {
+        const MIN_EXT: u32 = 0x8007;
+        const MAX_EXT: u32 = 0x8008;
+    }
+
+    #[no_interface_object]
+    #[exposed(Window, Worker)]
+    interface EXT_clip_control [type = dom::WebGlExtension] {
+        const LOWER_LEFT_EXT: u32 = 0x8CA1;
+        const UPPER_LEFT_EXT: u32 = 0x8CA2;
+        const NEGATIVE_ONE_TO_ONE_EXT: u32 = 0x935E;
+        const ZERO_TO_ONE_EXT: u32 = 0x935F;
+        const CLIP_ORIGIN_EXT: u32 = 0x935C;
+        const CLIP_DEPTH_MODE_EXT: u32 = 0x935D;
+
+        method clipControlEXT(origin: u32, depth: u32) = webgl::clip_control;
+    }
+
+    #[no_interface_object]
+    #[exposed(Window, Worker)]
+    interface EXT_color_buffer_half_float [type = dom::WebGlExtension] {
+        const RGBA16F_EXT: u32 = 0x881A;
+        const RGB16F_EXT: u32 = 0x881B;
+        const FRAMEBUFFER_ATTACHMENT_COMPONENT_TYPE_EXT: u32 = 0x8211;
+        const UNSIGNED_NORMALIZED_EXT: u32 = 0x8C17;
+    }
+
+    #[no_interface_object]
+    #[exposed(Window, Worker)]
+    interface EXT_depth_clamp [type = dom::WebGlExtension] {
+        const DEPTH_CLAMP_EXT: u32 = 0x864F;
+    }
+
+    #[no_interface_object]
+    #[exposed(Window, Worker)]
+    interface EXT_float_blend [type = dom::WebGlExtension] {}
+
+    #[no_interface_object]
+    #[exposed(Window, Worker)]
+    interface EXT_frag_depth [type = dom::WebGlExtension] {}
+
+    #[no_interface_object]
+    #[exposed(Window, Worker)]
+    interface EXT_polygon_offset_clamp [type = dom::WebGlExtension] {
+        const POLYGON_OFFSET_CLAMP_EXT: u32 = 0x8E1B;
+
+        method polygonOffsetClampEXT(factor: UnrestrictedFloat, units: UnrestrictedFloat, clamp: UnrestrictedFloat) =
+            webgl::polygon_offset_clamp;
+    }
+
+    #[no_interface_object]
+    #[exposed(Window, Worker)]
+    interface EXT_shader_texture_lod [type = dom::WebGlExtension] {}
+
+    #[no_interface_object]
+    #[exposed(Window, Worker)]
+    interface EXT_texture_compression_bptc [type = dom::WebGlExtension] {
+        const COMPRESSED_RGBA_BPTC_UNORM_EXT: u32 = 0x8E8C;
+        const COMPRESSED_SRGB_ALPHA_BPTC_UNORM_EXT: u32 = 0x8E8D;
+        const COMPRESSED_RGB_BPTC_SIGNED_FLOAT_EXT: u32 = 0x8E8E;
+        const COMPRESSED_RGB_BPTC_UNSIGNED_FLOAT_EXT: u32 = 0x8E8F;
+    }
+
+    #[no_interface_object]
+    #[exposed(Window, Worker)]
+    interface EXT_texture_compression_rgtc [type = dom::WebGlExtension] {
+        const COMPRESSED_RED_RGTC1_EXT: u32 = 0x8DBB;
+        const COMPRESSED_SIGNED_RED_RGTC1_EXT: u32 = 0x8DBC;
+        const COMPRESSED_RED_GREEN_RGTC2_EXT: u32 = 0x8DBD;
+        const COMPRESSED_SIGNED_RED_GREEN_RGTC2_EXT: u32 = 0x8DBE;
+    }
+
+    #[no_interface_object]
+    #[exposed(Window, Worker)]
+    interface EXT_texture_filter_anisotropic [type = dom::WebGlExtension] {
+        const TEXTURE_MAX_ANISOTROPY_EXT: u32 = 0x84FE;
+        const MAX_TEXTURE_MAX_ANISOTROPY_EXT: u32 = 0x84FF;
+    }
+
+    #[no_interface_object]
+    #[exposed(Window, Worker)]
+    interface EXT_texture_mirror_clamp_to_edge [type = dom::WebGlExtension] {
+        const MIRROR_CLAMP_TO_EDGE_EXT: u32 = 0x8743;
+    }
+
+    #[no_interface_object]
+    #[exposed(Window, Worker)]
+    interface EXT_sRGB [type = dom::WebGlExtension] {
+        const SRGB_EXT: u32 = 0x8C40;
+        const SRGB_ALPHA_EXT: u32 = 0x8C42;
+        const SRGB8_ALPHA8_EXT: u32 = 0x8C43;
+        const FRAMEBUFFER_ATTACHMENT_COLOR_ENCODING_EXT: u32 = 0x8210;
+    }
+
+    #[no_interface_object]
+    #[exposed(Window, Worker)]
+    interface KHR_parallel_shader_compile [type = dom::WebGlExtension] {
+        const COMPLETION_STATUS_KHR: u32 = 0x91B1;
+    }
+
+    #[no_interface_object]
+    #[exposed(Window, Worker)]
+    interface OES_element_index_uint [type = dom::WebGlExtension] {}
+
+    #[no_interface_object]
+    #[exposed(Window, Worker)]
+    interface OES_fbo_render_mipmap [type = dom::WebGlExtension] {}
+
+    #[no_interface_object]
+    #[exposed(Window, Worker)]
+    interface OES_standard_derivatives [type = dom::WebGlExtension] {
+        const FRAGMENT_SHADER_DERIVATIVE_HINT_OES: u32 = 0x8B8B;
+    }
+
+    #[no_interface_object]
+    #[exposed(Window, Worker)]
+    interface OES_texture_float [type = dom::WebGlExtension] {}
+
+    #[no_interface_object]
+    #[exposed(Window, Worker)]
+    interface OES_texture_float_linear [type = dom::WebGlExtension] {}
+
+    #[no_interface_object]
+    #[exposed(Window, Worker)]
+    interface OES_texture_half_float [type = dom::WebGlExtension] {
+        const HALF_FLOAT_OES: u32 = 0x8D61;
+    }
+
+    #[no_interface_object]
+    #[exposed(Window, Worker)]
+    interface OES_texture_half_float_linear [type = dom::WebGlExtension] {}
+
+    #[no_interface_object]
+    #[exposed(Window, Worker)]
+    interface OES_vertex_array_object [type = dom::WebGlExtension] {
+        const VERTEX_ARRAY_BINDING_OES: u32 = 0x85B5;
+
+        // Null once the context is lost, as of the context's own members.
+        method createVertexArrayOES() -> Option<WebGLVertexArrayObjectOES> = webgl::extension::create_vertex_array;
+        method deleteVertexArrayOES(arrayObject?: Option<WebGLVertexArrayObjectOES>) =
+            webgl::extension::delete_vertex_array;
+        method isVertexArrayOES(arrayObject?: Option<WebGLVertexArrayObjectOES>) -> bool =
+            webgl::extension::is_vertex_array;
+        method bindVertexArrayOES(arrayObject?: Option<WebGLVertexArrayObjectOES>) =
+            webgl::extension::bind_vertex_array;
+    }
+
+    #[no_interface_object]
+    #[exposed(Window, Worker)]
+    interface WebGLVertexArrayObjectOES : WebGLObject [type = WebGlVertexArrayObject] {}
+
+    #[no_interface_object]
+    #[exposed(Window, Worker)]
+    interface WEBGL_blend_func_extended [type = dom::WebGlExtension] {
+        const SRC1_COLOR_WEBGL: u32 = 0x88F9;
+        const SRC1_ALPHA_WEBGL: u32 = 0x8589;
+        const ONE_MINUS_SRC1_COLOR_WEBGL: u32 = 0x88FA;
+        const ONE_MINUS_SRC1_ALPHA_WEBGL: u32 = 0x88FB;
+        const MAX_DUAL_SOURCE_DRAW_BUFFERS_WEBGL: u32 = 0x88FC;
+    }
+
+    #[no_interface_object]
+    #[exposed(Window, Worker)]
+    interface WEBGL_color_buffer_float [type = dom::WebGlExtension] {
+        const RGBA32F_EXT: u32 = 0x8814;
+        const FRAMEBUFFER_ATTACHMENT_COMPONENT_TYPE_EXT: u32 = 0x8211;
+        const UNSIGNED_NORMALIZED_EXT: u32 = 0x8C17;
+    }
+
+    #[no_interface_object]
+    #[exposed(Window, Worker)]
+    interface WEBGL_compressed_texture_astc [type = dom::WebGlExtension] {
+        const COMPRESSED_RGBA_ASTC_4x4_KHR: u32 = 0x93B0;
+        const COMPRESSED_RGBA_ASTC_5x4_KHR: u32 = 0x93B1;
+        const COMPRESSED_RGBA_ASTC_5x5_KHR: u32 = 0x93B2;
+        const COMPRESSED_RGBA_ASTC_6x5_KHR: u32 = 0x93B3;
+        const COMPRESSED_RGBA_ASTC_6x6_KHR: u32 = 0x93B4;
+        const COMPRESSED_RGBA_ASTC_8x5_KHR: u32 = 0x93B5;
+        const COMPRESSED_RGBA_ASTC_8x6_KHR: u32 = 0x93B6;
+        const COMPRESSED_RGBA_ASTC_8x8_KHR: u32 = 0x93B7;
+        const COMPRESSED_RGBA_ASTC_10x5_KHR: u32 = 0x93B8;
+        const COMPRESSED_RGBA_ASTC_10x6_KHR: u32 = 0x93B9;
+        const COMPRESSED_RGBA_ASTC_10x8_KHR: u32 = 0x93BA;
+        const COMPRESSED_RGBA_ASTC_10x10_KHR: u32 = 0x93BB;
+        const COMPRESSED_RGBA_ASTC_12x10_KHR: u32 = 0x93BC;
+        const COMPRESSED_RGBA_ASTC_12x12_KHR: u32 = 0x93BD;
+        const COMPRESSED_SRGB8_ALPHA8_ASTC_4x4_KHR: u32 = 0x93D0;
+        const COMPRESSED_SRGB8_ALPHA8_ASTC_5x4_KHR: u32 = 0x93D1;
+        const COMPRESSED_SRGB8_ALPHA8_ASTC_5x5_KHR: u32 = 0x93D2;
+        const COMPRESSED_SRGB8_ALPHA8_ASTC_6x5_KHR: u32 = 0x93D3;
+        const COMPRESSED_SRGB8_ALPHA8_ASTC_6x6_KHR: u32 = 0x93D4;
+        const COMPRESSED_SRGB8_ALPHA8_ASTC_8x5_KHR: u32 = 0x93D5;
+        const COMPRESSED_SRGB8_ALPHA8_ASTC_8x6_KHR: u32 = 0x93D6;
+        const COMPRESSED_SRGB8_ALPHA8_ASTC_8x8_KHR: u32 = 0x93D7;
+        const COMPRESSED_SRGB8_ALPHA8_ASTC_10x5_KHR: u32 = 0x93D8;
+        const COMPRESSED_SRGB8_ALPHA8_ASTC_10x6_KHR: u32 = 0x93D9;
+        const COMPRESSED_SRGB8_ALPHA8_ASTC_10x8_KHR: u32 = 0x93DA;
+        const COMPRESSED_SRGB8_ALPHA8_ASTC_10x10_KHR: u32 = 0x93DB;
+        const COMPRESSED_SRGB8_ALPHA8_ASTC_12x10_KHR: u32 = 0x93DC;
+        const COMPRESSED_SRGB8_ALPHA8_ASTC_12x12_KHR: u32 = 0x93DD;
+
+        method getSupportedProfiles() -> Strings = webgl::extension::astc_profiles;
+    }
+
+    #[no_interface_object]
+    #[exposed(Window, Worker)]
+    interface WEBGL_compressed_texture_etc [type = dom::WebGlExtension] {
+        const COMPRESSED_R11_EAC: u32 = 0x9270;
+        const COMPRESSED_SIGNED_R11_EAC: u32 = 0x9271;
+        const COMPRESSED_RG11_EAC: u32 = 0x9272;
+        const COMPRESSED_SIGNED_RG11_EAC: u32 = 0x9273;
+        const COMPRESSED_RGB8_ETC2: u32 = 0x9274;
+        const COMPRESSED_SRGB8_ETC2: u32 = 0x9275;
+        const COMPRESSED_RGB8_PUNCHTHROUGH_ALPHA1_ETC2: u32 = 0x9276;
+        const COMPRESSED_SRGB8_PUNCHTHROUGH_ALPHA1_ETC2: u32 = 0x9277;
+        const COMPRESSED_RGBA8_ETC2_EAC: u32 = 0x9278;
+        const COMPRESSED_SRGB8_ALPHA8_ETC2_EAC: u32 = 0x9279;
+    }
+
+    #[no_interface_object]
+    #[exposed(Window, Worker)]
+    interface WEBGL_compressed_texture_etc1 [type = dom::WebGlExtension] {
+        const COMPRESSED_RGB_ETC1_WEBGL: u32 = 0x8D64;
+    }
+
+    #[no_interface_object]
+    #[exposed(Window, Worker)]
+    interface WEBGL_compressed_texture_pvrtc [type = dom::WebGlExtension] {
+        const COMPRESSED_RGB_PVRTC_4BPPV1_IMG: u32 = 0x8C00;
+        const COMPRESSED_RGB_PVRTC_2BPPV1_IMG: u32 = 0x8C01;
+        const COMPRESSED_RGBA_PVRTC_4BPPV1_IMG: u32 = 0x8C02;
+        const COMPRESSED_RGBA_PVRTC_2BPPV1_IMG: u32 = 0x8C03;
+    }
+
+    #[no_interface_object]
+    #[exposed(Window, Worker)]
+    interface WEBGL_compressed_texture_s3tc [type = dom::WebGlExtension] {
+        const COMPRESSED_RGB_S3TC_DXT1_EXT: u32 = 0x83F0;
+        const COMPRESSED_RGBA_S3TC_DXT1_EXT: u32 = 0x83F1;
+        const COMPRESSED_RGBA_S3TC_DXT3_EXT: u32 = 0x83F2;
+        const COMPRESSED_RGBA_S3TC_DXT5_EXT: u32 = 0x83F3;
+    }
+
+    #[no_interface_object]
+    #[exposed(Window, Worker)]
+    interface WEBGL_compressed_texture_s3tc_srgb [type = dom::WebGlExtension] {
+        const COMPRESSED_SRGB_S3TC_DXT1_EXT: u32 = 0x8C4C;
+        const COMPRESSED_SRGB_ALPHA_S3TC_DXT1_EXT: u32 = 0x8C4D;
+        const COMPRESSED_SRGB_ALPHA_S3TC_DXT3_EXT: u32 = 0x8C4E;
+        const COMPRESSED_SRGB_ALPHA_S3TC_DXT5_EXT: u32 = 0x8C4F;
+    }
+
+    #[no_interface_object]
+    #[exposed(Window, Worker)]
+    interface WEBGL_debug_renderer_info [type = dom::WebGlExtension] {
+        const UNMASKED_VENDOR_WEBGL: u32 = 0x9245;
+        const UNMASKED_RENDERER_WEBGL: u32 = 0x9246;
+    }
+
+    #[no_interface_object]
+    #[exposed(Window, Worker)]
+    interface WEBGL_debug_shaders [type = dom::WebGlExtension] {
+        method getTranslatedShaderSource(shader: WebGLShader) -> Option<DomString> =
+            webgl::extension::translated_shader_source;
+    }
+
+    #[no_interface_object]
+    #[exposed(Window, Worker)]
+    interface WEBGL_depth_texture [type = dom::WebGlExtension] {
+        const UNSIGNED_INT_24_8_WEBGL: u32 = 0x84FA;
+    }
+
+    #[no_interface_object]
+    #[exposed(Window, Worker)]
+    interface WEBGL_draw_buffers [type = dom::WebGlExtension] {
+        const COLOR_ATTACHMENT0_WEBGL: u32 = 0x8CE0;
+        const COLOR_ATTACHMENT1_WEBGL: u32 = 0x8CE1;
+        const COLOR_ATTACHMENT2_WEBGL: u32 = 0x8CE2;
+        const COLOR_ATTACHMENT3_WEBGL: u32 = 0x8CE3;
+        const COLOR_ATTACHMENT4_WEBGL: u32 = 0x8CE4;
+        const COLOR_ATTACHMENT5_WEBGL: u32 = 0x8CE5;
+        const COLOR_ATTACHMENT6_WEBGL: u32 = 0x8CE6;
+        const COLOR_ATTACHMENT7_WEBGL: u32 = 0x8CE7;
+        const COLOR_ATTACHMENT8_WEBGL: u32 = 0x8CE8;
+        const COLOR_ATTACHMENT9_WEBGL: u32 = 0x8CE9;
+        const COLOR_ATTACHMENT10_WEBGL: u32 = 0x8CEA;
+        const COLOR_ATTACHMENT11_WEBGL: u32 = 0x8CEB;
+        const COLOR_ATTACHMENT12_WEBGL: u32 = 0x8CEC;
+        const COLOR_ATTACHMENT13_WEBGL: u32 = 0x8CED;
+        const COLOR_ATTACHMENT14_WEBGL: u32 = 0x8CEE;
+        const COLOR_ATTACHMENT15_WEBGL: u32 = 0x8CEF;
+        const DRAW_BUFFER0_WEBGL: u32 = 0x8825;
+        const DRAW_BUFFER1_WEBGL: u32 = 0x8826;
+        const DRAW_BUFFER2_WEBGL: u32 = 0x8827;
+        const DRAW_BUFFER3_WEBGL: u32 = 0x8828;
+        const DRAW_BUFFER4_WEBGL: u32 = 0x8829;
+        const DRAW_BUFFER5_WEBGL: u32 = 0x882A;
+        const DRAW_BUFFER6_WEBGL: u32 = 0x882B;
+        const DRAW_BUFFER7_WEBGL: u32 = 0x882C;
+        const DRAW_BUFFER8_WEBGL: u32 = 0x882D;
+        const DRAW_BUFFER9_WEBGL: u32 = 0x882E;
+        const DRAW_BUFFER10_WEBGL: u32 = 0x882F;
+        const DRAW_BUFFER11_WEBGL: u32 = 0x8830;
+        const DRAW_BUFFER12_WEBGL: u32 = 0x8831;
+        const DRAW_BUFFER13_WEBGL: u32 = 0x8832;
+        const DRAW_BUFFER14_WEBGL: u32 = 0x8833;
+        const DRAW_BUFFER15_WEBGL: u32 = 0x8834;
+        const MAX_COLOR_ATTACHMENTS_WEBGL: u32 = 0x8CDF;
+        const MAX_DRAW_BUFFERS_WEBGL: u32 = 0x8824;
+
+        method drawBuffersWEBGL(buffers: Uint32List) = webgl::extension::draw_buffers;
+    }
+
+    #[no_interface_object]
+    #[exposed(Window, Worker)]
+    interface WEBGL_multi_draw [type = dom::WebGlExtension] {
+        method multiDrawArraysWEBGL(
+            mode: u32,
+            firstsList: Int32List,
+            firstsOffset: u32,
+            countsList: Int32List,
+            countsOffset: u32,
+            drawcount: i32,
+        ) = webgl::extension::multi_draw_arrays;
+        method multiDrawElementsWEBGL(
+            mode: u32,
+            countsList: Int32List,
+            countsOffset: u32,
+            r#type: u32,
+            offsetsList: Int32List,
+            offsetsOffset: u32,
+            drawcount: i32,
+        ) = webgl::extension::multi_draw_elements;
+        method multiDrawArraysInstancedWEBGL(
+            mode: u32,
+            firstsList: Int32List,
+            firstsOffset: u32,
+            countsList: Int32List,
+            countsOffset: u32,
+            instanceCountsList: Int32List,
+            instanceCountsOffset: u32,
+            drawcount: i32,
+        ) = webgl::extension::multi_draw_arrays_instanced;
+        method multiDrawElementsInstancedWEBGL(
+            mode: u32,
+            countsList: Int32List,
+            countsOffset: u32,
+            r#type: u32,
+            offsetsList: Int32List,
+            offsetsOffset: u32,
+            instanceCountsList: Int32List,
+            instanceCountsOffset: u32,
+            drawcount: i32,
+        ) = webgl::extension::multi_draw_elements_instanced;
+    }
+
+    #[no_interface_object]
+    #[exposed(Window, Worker)]
+    interface WEBGL_polygon_mode [type = dom::WebGlExtension] {
+        const POLYGON_MODE_WEBGL: u32 = 0x0B40;
+        const POLYGON_OFFSET_LINE_WEBGL: u32 = 0x2A02;
+        const LINE_WEBGL: u32 = 0x1B01;
+        const FILL_WEBGL: u32 = 0x1B02;
+
+        method polygonModeWEBGL(face: u32, mode: u32) = webgl::polygon_mode;
+    }
 
     // `colorStop`'s offset a (finite) `double`.
     #[exposed(Window, Worker)]

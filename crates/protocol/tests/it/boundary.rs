@@ -42,10 +42,10 @@ use protocol::viz::{
 };
 use protocol::webdriver::WebDriverCommand;
 use protocol::webgl::{
-    ActiveInfo, Answer, Command, Compiled, Created, DrawingBufferAttributes, FromWebGl, Limits,
-    Linked, Log, MAX_BATCH_BYTES, Numbers, Pixels, PixelsOf, ProgramId, Question, ShaderId,
-    ToWebGl, WebGlClientMsg, WebGlContextId, WebGlMsg, WebGlPictureId, WebGlVersion, commands,
-    push,
+    ActiveInfo, Answer, Command, Compiled, Created, DrawingBufferAttributes, Extension, FromWebGl,
+    Limits, Linked, Log, MAX_BATCH_BYTES, Numbers, Pixels, PixelsOf, ProgramId, Question, ShaderId,
+    Text, TextOf, ToWebGl, WebGlClientMsg, WebGlContextId, WebGlMsg, WebGlPictureId, WebGlVersion,
+    commands, push,
 };
 use protocol::websocket::{WebSocketClientEvent, WebSocketHostRequest};
 use protocol::{
@@ -277,6 +277,10 @@ fn what_a_webgl_context_is_sent_and_says_round_trips() {
         WebGlMsg::Ask(Question::IsEnabled(0x0C11)),
         WebGlMsg::Ask(Question::Compiled(ShaderId(1))),
         WebGlMsg::Ask(Question::Linked(ProgramId(2))),
+        WebGlMsg::Ask(Question::IsCompiled(ShaderId(1))),
+        WebGlMsg::Ask(Question::IsLinked(ProgramId(2))),
+        WebGlMsg::Ask(Question::Text(TextOf::Renderer)),
+        WebGlMsg::Ask(Question::Text(TextOf::Shader(ShaderId(1)))),
         WebGlMsg::Close,
     ] {
         let sent = ToWebGl { context, msg };
@@ -300,6 +304,10 @@ fn what_a_webgl_context_is_sent_and_says_round_trips() {
             aliased_point_size_range: [0.125, 8191.875],
             ..Limits::LEAST
         },
+        extensions: [Extension::ALL[0], Extension::WebglPolygonMode]
+            .into_iter()
+            .collect(),
+        has_astc_hdr: true,
         is_antialiased: true,
     };
     let log = Log::new("ERROR: 0:1: 'x' : syntax error");
@@ -312,6 +320,8 @@ fn what_a_webgl_context_is_sent_and_says_round_trips() {
         )),
         WebGlClientMsg::Answer(Answer::Floats(BoundedVec::try_new(vec![0.5]).unwrap())),
         WebGlClientMsg::Answer(Answer::IsEnabled(true)),
+        WebGlClientMsg::Answer(Answer::IsDone(true)),
+        WebGlClientMsg::Answer(Answer::Text(Text::new("SPIR-V"))),
         WebGlClientMsg::Answer(Answer::Compiled(Compiled {
             is_ok: false,
             log: log.clone(),

@@ -121,6 +121,8 @@ impl<'a> Current<'a> {
         bind_framebuffer(target: u32, framebuffer: u32) = glBindFramebuffer;
         bind_renderbuffer(target: u32, renderbuffer: u32) = glBindRenderbuffer;
         bind_texture(target: u32, texture: u32) = glBindTexture;
+        /// `GL_OES_vertex_array_object`'s.
+        bind_vertex_array(array: u32) = glBindVertexArrayOES;
         blend_color(red: f32, green: f32, blue: f32, alpha: f32) = glBlendColor;
         blend_equation(mode: u32) = glBlendEquation;
         blend_equation_separate(rgb: u32, alpha: u32) = glBlendEquationSeparate;
@@ -131,6 +133,8 @@ impl<'a> Current<'a> {
         clear_color(red: f32, green: f32, blue: f32, alpha: f32) = glClearColor;
         clear_depth(depth: f32) = glClearDepthf;
         clear_stencil(stencil: i32) = glClearStencil;
+        /// `GL_EXT_clip_control`'s.
+        clip_control(origin: u32, depth: u32) = glClipControlEXT;
         /// Which of the colors are written where something is drawn or cleared.
         color_mask(red: bool, green: bool, blue: bool, alpha: bool) = glColorMask;
         compile_shader(shader: u32) = glCompileShader;
@@ -150,6 +154,8 @@ impl<'a> Current<'a> {
         disable(capability: u32) = glDisable;
         disable_vertex_attrib_array(index: u32) = glDisableVertexAttribArray;
         draw_arrays(mode: u32, first: i32, count: i32) = glDrawArrays;
+        /// `GL_ANGLE_instanced_arrays`'.
+        draw_arrays_instanced(mode: u32, first: i32, count: i32, instances: i32) = glDrawArraysInstancedANGLE;
         enable(capability: u32) = glEnable;
         enable_vertex_attrib_array(index: u32) = glEnableVertexAttribArray;
         /// Has the GPU do all that was asked for, and waits until it has.
@@ -170,7 +176,11 @@ impl<'a> Current<'a> {
         link_program(program: u32) = glLinkProgram;
         /// How rows of pixels are where OpenGL ES reads and writes them.
         pixel_store_i(name: u32, value: i32) = glPixelStorei;
+        /// `GL_ANGLE_polygon_mode`'s.
+        polygon_mode(face: u32, mode: u32) = glPolygonModeANGLE;
         polygon_offset(factor: f32, units: f32) = glPolygonOffset;
+        /// `GL_EXT_polygon_offset_clamp`'s.
+        polygon_offset_clamp(factor: f32, units: f32, clamp: f32) = glPolygonOffsetClampEXT;
         renderbuffer_storage(target: u32, internal_format: u32, width: i32, height: i32) = glRenderbufferStorage;
         sample_coverage(value: f32, inverts: bool) = glSampleCoverage;
         scissor(x: i32, y: i32, width: i32, height: i32) = glScissor;
@@ -187,6 +197,8 @@ impl<'a> Current<'a> {
         /// What a vertex shader reads as its input `index` while that isn't read from a
         /// buffer.
         vertex_attrib_4f(index: u32, x: f32, y: f32, z: f32, w: f32) = glVertexAttrib4f;
+        /// `GL_ANGLE_instanced_arrays`'.
+        vertex_attrib_divisor(index: u32, divisor: u32) = glVertexAttribDivisorANGLE;
         viewport(x: i32, y: i32, width: i32, height: i32) = glViewport;
     }
 
@@ -195,6 +207,7 @@ impl<'a> Current<'a> {
         create_framebuffer = glGenFramebuffers, delete_framebuffer = glDeleteFramebuffers;
         create_renderbuffer = glGenRenderbuffers, delete_renderbuffer = glDeleteRenderbuffers;
         create_texture = glGenTextures, delete_texture = glDeleteTextures;
+        create_vertex_array = glGenVertexArraysOES, delete_vertex_array = glDeleteVertexArraysOES;
     }
 
     uniforms! {
@@ -312,6 +325,89 @@ impl<'a> Current<'a> {
         // without one it is an error, in every context. So is a draw that would read
         // beyond the buffer's end.
         unsafe { ffi::glDrawElements(mode, count, kind, without_provenance(offset)) }
+    }
+
+    /// As [`draw_elements`](Self::draw_elements), so many times over
+    /// (`GL_ANGLE_instanced_arrays`).
+    pub fn draw_elements_instanced(
+        &mut self,
+        mode: u32,
+        count: i32,
+        kind: u32,
+        offset: usize,
+        instances: i32,
+    ) {
+        let offset = without_provenance(offset);
+        // SAFETY: as in `draw_elements`.
+        unsafe { ffi::glDrawElementsInstancedANGLE(mode, count, kind, offset, instances) }
+    }
+
+    /// As many times [`draw_arrays`](Self::draw_arrays) as there are both a first and a
+    /// count, or none if one of them is wrong (`GL_ANGLE_multi_draw`).
+    pub fn multi_draw_arrays(&mut self, mode: u32, firsts: &[i32], counts: &[i32]) {
+        let draws = count(firsts).min(count(counts));
+        // SAFETY: the context is current. ANGLE reads `draws` numbers of each, during the
+        // call: none has fewer.
+        unsafe { ffi::glMultiDrawArraysANGLE(mode, firsts.as_ptr(), counts.as_ptr(), draws) }
+    }
+
+    /// As [`multi_draw_arrays`](Self::multi_draw_arrays), each so many times over.
+    pub fn multi_draw_arrays_instanced(
+        &mut self,
+        mode: u32,
+        firsts: &[i32],
+        counts: &[i32],
+        instances: &[i32],
+    ) {
+        let draws = count(firsts).min(count(counts)).min(count(instances));
+        let (firsts, counts, instances) = (firsts.as_ptr(), counts.as_ptr(), instances.as_ptr());
+        // SAFETY: as in `multi_draw_arrays`.
+        unsafe {
+            ffi::glMultiDrawArraysInstancedANGLE(mode, firsts, counts, instances, draws);
+        }
+    }
+
+    /// As many times [`draw_elements`](Self::draw_elements) as there are both a count and an
+    /// offset, or none if one of them is wrong (`GL_ANGLE_multi_draw`).
+    pub fn multi_draw_elements(&mut self, mode: u32, counts: &[i32], kind: u32, offsets: &[usize]) {
+        let offsets = addresses(offsets);
+        let draws = count(counts).min(count(&offsets));
+        // SAFETY: as in `multi_draw_arrays`, and each address is as in `draw_elements`.
+        unsafe {
+            ffi::glMultiDrawElementsANGLE(mode, counts.as_ptr(), kind, offsets.as_ptr(), draws);
+        }
+    }
+
+    /// As [`multi_draw_elements`](Self::multi_draw_elements), each so many times over.
+    pub fn multi_draw_elements_instanced(
+        &mut self,
+        mode: u32,
+        counts: &[i32],
+        kind: u32,
+        offsets: &[usize],
+        instances: &[i32],
+    ) {
+        let offsets = addresses(offsets);
+        let draws = count(counts).min(count(&offsets)).min(count(instances));
+        // SAFETY: as in `multi_draw_elements`.
+        unsafe {
+            ffi::glMultiDrawElementsInstancedANGLE(
+                mode,
+                counts.as_ptr(),
+                kind,
+                offsets.as_ptr(),
+                instances.as_ptr(),
+                draws,
+            );
+        }
+    }
+
+    /// Which of what the framebuffer that is bound has the colors go to, one for each that a
+    /// shader gives (`GL_EXT_draw_buffers`).
+    pub fn draw_buffers(&mut self, buffers: &[u32]) {
+        // SAFETY: the context is current. ANGLE reads at most as many numbers as there are,
+        // during the call.
+        unsafe { ffi::glDrawBuffersEXT(count(buffers), buffers.as_ptr()) }
     }
 
     /// Makes `target`'s buffer as long as `data`, and copies it there.
@@ -437,6 +533,14 @@ impl<'a> Current<'a> {
         written(values, |room, count, values| {
             // SAFETY: as in `get_integers`.
             unsafe { ffi::glGetTexParameterivRobustANGLE(target, name, room, count, values) }
+        })
+    }
+
+    /// As [`get_tex_integers`](Self::get_tex_integers), those that aren't whole.
+    pub fn get_tex_floats(&mut self, target: u32, name: u32, values: &mut [f32]) -> usize {
+        written(values, |room, count, values| {
+            // SAFETY: as in `get_integers`.
+            unsafe { ffi::glGetTexParameterfvRobustANGLE(target, name, room, count, values) }
         })
     }
 
@@ -611,6 +715,18 @@ impl<'a> Current<'a> {
         })
     }
 
+    /// What the shader was made to, once it is compiled, in the language that the driver
+    /// takes: as numbers in text if that has none of its own
+    /// (`GL_ANGLE_translated_shader_source`).
+    pub fn get_translated_shader_source(&mut self, shader: u32) -> String {
+        let name = ffi::GL_TRANSLATED_SHADER_SOURCE_LENGTH_ANGLE;
+        let length = self.get_shader_parameter(shader, name);
+        log(length, |size, text| {
+            // SAFETY: the context is current, and `text` has room for `size`.
+            unsafe { ffi::glGetTranslatedShaderSourceANGLE(shader, size, null_mut(), text) }
+        })
+    }
+
     /// Copies what was drawn to `pixels`, the lowest row first, and gives how many columns
     /// and rows of it there were: what is outside the framebuffer isn't written. It is an
     /// error if they don't fit, and then there are none. No buffer is to be bound to
@@ -652,17 +768,34 @@ impl<'a> Current<'a> {
 
     /// The GPU and its driver, as ANGLE calls them.
     pub fn renderer(&mut self) -> String {
+        self.string(ffi::GL_RENDERER)
+    }
+
+    /// Who made the GPU, as ANGLE has it.
+    pub fn vendor(&mut self) -> String {
+        self.string(ffi::GL_VENDOR)
+    }
+
+    /// The names of what the context has beyond OpenGL ES, and of what it would have if it
+    /// were asked for ([`request_extension`](Self::request_extension)): with a space after
+    /// each.
+    pub fn extensions(&mut self) -> [String; 2] {
+        [ffi::GL_EXTENSIONS, ffi::GL_REQUESTABLE_EXTENSIONS_ANGLE].map(|name| self.string(name))
+    }
+
+    fn string(&mut self, name: u32) -> String {
         // SAFETY: the context is current. It gives null, or a string that ends
         // with a NUL and stays as long as the context.
         let text = unsafe {
-            let text = ffi::glGetString(ffi::GL_RENDERER).cast::<c_char>();
+            let text = ffi::glGetString(name).cast::<c_char>();
             (!text.is_null()).then(|| CStr::from_ptr(text))
         };
         text.unwrap_or_default().to_string_lossy().into_owned()
     }
 
-    /// Turns on what only those who use this crate need of OpenGL ES, and no web page.
-    pub(crate) fn request_extension(&mut self, name: &CStr) {
+    /// Has the context have what is called `name` from now on, which is an error if it can't
+    /// ([`extensions`](Self::extensions)).
+    pub fn request_extension(&mut self, name: &CStr) {
         // SAFETY: the context is current. ANGLE looks up the name, which ends with a
         // NUL, during the call.
         unsafe { ffi::glRequestExtensionANGLE(name.as_ptr()) }
@@ -748,6 +881,68 @@ impl<'a> Current<'a> {
         }
     }
 
+    /// Makes the texture's `level` what `data` is, in a format that has blocks of pixels. It
+    /// is an error if that is of another length than so many pixels have.
+    #[expect(clippy::too_many_arguments, reason = "OpenGL's own")]
+    pub fn compressed_tex_image_2d(
+        &mut self,
+        target: u32,
+        level: i32,
+        internal_format: u32,
+        width: i32,
+        height: i32,
+        border: i32,
+        data: &[u8],
+    ) {
+        let size = i32::try_from(data.len()).unwrap_or(i32::MAX);
+        // SAFETY: the context is current. ANGLE reads the `size` bytes of `data` during the
+        // call, unless so many are wrong. With a buffer bound to `GL_PIXEL_UNPACK_BUFFER` it
+        // takes the address for a distance into it, and reads there what is before its end.
+        unsafe {
+            ffi::glCompressedTexImage2D(
+                target,
+                level,
+                internal_format,
+                width,
+                height,
+                border,
+                size,
+                data.as_ptr().cast(),
+            );
+        }
+    }
+
+    /// Copies `data` over so many pixels of the texture's `level`, from `x` and `y` on
+    /// ([`compressed_tex_image_2d`](Self::compressed_tex_image_2d)).
+    #[expect(clippy::too_many_arguments, reason = "OpenGL's own")]
+    pub fn compressed_tex_sub_image_2d(
+        &mut self,
+        target: u32,
+        level: i32,
+        x: i32,
+        y: i32,
+        width: i32,
+        height: i32,
+        format: u32,
+        data: &[u8],
+    ) {
+        let size = i32::try_from(data.len()).unwrap_or(i32::MAX);
+        // SAFETY: as in `compressed_tex_image_2d`.
+        unsafe {
+            ffi::glCompressedTexSubImage2D(
+                target,
+                level,
+                x,
+                y,
+                width,
+                height,
+                format,
+                size,
+                data.as_ptr().cast(),
+            );
+        }
+    }
+
     /// Has the vertex shader's input `index` read from the buffer bound to
     /// `GL_ARRAY_BUFFER`, from `offset` on.
     pub fn vertex_attrib_pointer(
@@ -796,6 +991,11 @@ pub struct ActiveInfo {
     pub kind: u32,
     /// Less than 0 if it is one of OpenGL's own.
     pub location: i32,
+}
+
+/// Distances into a buffer, as OpenGL has them.
+fn addresses(offsets: &[usize]) -> Vec<*const c_void> {
+    offsets.iter().copied().map(without_provenance).collect()
 }
 
 /// How many `values` there are, as OpenGL has it. No use has more than that.

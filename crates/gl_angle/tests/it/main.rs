@@ -23,6 +23,7 @@ mod d3d11;
 #[cfg(target_os = "linux")]
 mod dmabuf;
 mod draw;
+mod extensions;
 #[cfg(target_os = "macos")]
 mod metal;
 mod open;

@@ -7570,6 +7570,7 @@ dependencies = [
  "base",
  "bytemuck",
  "gfx",
+ "half",
  "protocol",
 ]
 

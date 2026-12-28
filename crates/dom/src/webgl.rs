@@ -7,8 +7,10 @@ use std::cell::Cell;
 
 use elise::{External, Gc, GcObject, HeapVector, JsEdge, Member, Persistent};
 use gfx::Size;
-use webgl::object::{Buffer, Framebuffer, Program, Renderbuffer, Shader, Texture, UniformLocation};
-use webgl::{ActiveInfo, ShaderPrecision, WebGlPictureId};
+use webgl::object::{
+    Buffer, Framebuffer, Program, Renderbuffer, Shader, Texture, UniformLocation, VertexArray,
+};
+use webgl::{ActiveInfo, Extension, ShaderPrecision, WebGlPictureId};
 
 use crate::{Cx, Node, NodeRef, sites};
 
@@ -25,21 +27,36 @@ pub struct WebGlRenderingContext {
     has_drawn: Cell<bool>,
     // What is bound, by `WebGlBinding`.
     array_buffer: Member<WebGlObject>,
-    element_array_buffer: Member<WebGlObject>,
     framebuffer: Member<WebGlObject>,
     program: Member<WebGlObject>,
     renderbuffer: Member<WebGlObject>,
     /// The units with textures, by their numbers, till the last that had one.
     texture_units: Member<HeapVector<WebGlTextureUnit>>,
+    /// None is `own_vertices`.
+    vertex_array: Member<WebGlObject>,
+    /// Those of `vertex_array`.
+    vertices: Member<WebGlVertices>,
+    own_vertices: Member<WebGlVertices>,
+    /// What the page asked for by `getExtension`, one of each.
+    extensions: Member<HeapVector<WebGlExtension>>,
+    wrapper: JsEdge,
+}
+
+/// Which buffers vertices are read from: a context has them, and each vertex array.
+#[derive(GcObject)]
+pub struct WebGlVertices {
+    element_array_buffer: Member<WebGlObject>,
     /// Each of a vertex' attributes, by its number.
     attributes: Member<HeapVector<WebGlVertexAttribute>>,
-    wrapper: JsEdge,
 }
 
 /// Where one of a vertex' attributes is read from.
 #[derive(GcObject)]
 pub struct WebGlVertexAttribute {
     buffer: Member<WebGlObject>,
+    /// Whether what is there is to be read as parts of 1. ANGLE tells that only of whole
+    /// numbers, for which alone it makes a difference.
+    is_normalized: Cell<bool>,
 }
 
 /// The textures that a unit has.
@@ -56,6 +73,8 @@ pub struct WebGlObject {
     /// A program's shaders, by their kinds, and what a framebuffer has, by its attachment
     /// points. None till there is one.
     parts: Member<HeapVector<WebGlPart>>,
+    /// A vertex array's.
+    vertices: Member<WebGlVertices>,
     wrapper: JsEdge,
 }
 
@@ -75,6 +94,16 @@ pub enum WebGlObjectKind {
     Renderbuffer(Renderbuffer),
     Shader(Shader),
     Texture(Texture),
+    VertexArray(VertexArray),
+}
+
+/// What a page has beyond WebGL (Blink's `WebGLExtension`): its functions are of the context
+/// that the page has it of.
+#[derive(GcObject)]
+pub struct WebGlExtension {
+    context: Member<WebGlRenderingContext>,
+    extension: External<Extension>,
+    wrapper: JsEdge,
 }
 
 /// Where a program has a uniform (Blink's `WebGLUniformLocation`): it keeps the program.
@@ -133,11 +162,7 @@ impl<'gc> Cx<'_, 'gc> {
         context: webgl::Context,
     ) -> Gc<'gc, WebGlRenderingContext> {
         let count = usize::try_from(context.limits().max_vertex_attribs).unwrap_or(0);
-        let attributes = HeapVector::new(self.gc, count);
-        for _ in 0..count {
-            let attribute = WebGlVertexAttributeInit { buffer: None };
-            attributes.push(self.gc, self.gc.alloc_in(&sites::OTHER, attribute));
-        }
+        let vertices = self.create_webgl_vertices(count);
         let context = self.gc.alloc_in(
             &sites::OTHER,
             WebGlRenderingContextInit {
@@ -146,12 +171,14 @@ impl<'gc> Cx<'_, 'gc> {
                 is_used: Cell::new(false),
                 has_drawn: Cell::new(false),
                 array_buffer: None,
-                element_array_buffer: None,
                 framebuffer: None,
                 program: None,
                 renderbuffer: None,
                 texture_units: Some(HeapVector::new(self.gc, 1)),
-                attributes: Some(attributes),
+                vertex_array: None,
+                vertices: Some(vertices),
+                own_vertices: Some(vertices),
+                extensions: Some(HeapVector::new(self.gc, 1)),
                 wrapper: (),
             },
         );
@@ -234,14 +261,84 @@ impl<'gc> Cx<'_, 'gc> {
     }
 
     pub fn create_webgl_object(&self, kind: WebGlObjectKind) -> Gc<'gc, WebGlObject> {
+        self.create_webgl_object_with(kind, None)
+    }
+
+    /// A vertex array of `context`'s, which reads from no buffer yet.
+    pub fn create_webgl_vertex_array(
+        &self,
+        context: Gc<'gc, WebGlRenderingContext>,
+        array: VertexArray,
+    ) -> Gc<'gc, WebGlObject> {
+        let vertices = self.create_webgl_vertices(self.webgl_attributes(context).len());
+        self.create_webgl_object_with(WebGlObjectKind::VertexArray(array), Some(vertices))
+    }
+
+    fn create_webgl_object_with(
+        &self,
+        kind: WebGlObjectKind,
+        vertices: Option<Gc<'gc, WebGlVertices>>,
+    ) -> Gc<'gc, WebGlObject> {
         self.gc.alloc_in(
             &sites::OTHER,
             WebGlObjectInit {
                 kind: External::new(kind),
                 parts: None,
+                vertices,
                 wrapper: (),
             },
         )
+    }
+
+    fn create_webgl_vertices(&self, attributes_of_each: usize) -> Gc<'gc, WebGlVertices> {
+        let attributes = HeapVector::new(self.gc, attributes_of_each);
+        for _ in 0..attributes_of_each {
+            let attribute = WebGlVertexAttributeInit {
+                buffer: None,
+                is_normalized: Cell::new(false),
+            };
+            attributes.push(self.gc, self.gc.alloc_in(&sites::OTHER, attribute));
+        }
+        let vertices = WebGlVerticesInit {
+            element_array_buffer: None,
+            attributes: Some(attributes),
+        };
+        self.gc.alloc_in(&sites::OTHER, vertices)
+    }
+
+    /// What `context` has for a page that turned `extension` on: the same each time.
+    pub fn webgl_extension(
+        &self,
+        context: Gc<'gc, WebGlRenderingContext>,
+        extension: Extension,
+    ) -> Gc<'gc, WebGlExtension> {
+        let its = context.extensions.get(self.gc);
+        let its = its.expect("a context's extensions");
+        let of_each = (0..its.len()).filter_map(|index| its.get(self.gc, index));
+        let mut one = of_each.filter(|one| self.webgl_extension_kind(*one) == extension);
+        one.next().unwrap_or_else(|| {
+            let one = WebGlExtensionInit {
+                context: Some(context),
+                extension: External::new(extension),
+                wrapper: (),
+            };
+            let one = self.gc.alloc_in(&sites::OTHER, one);
+            its.push(self.gc, one);
+            one
+        })
+    }
+
+    pub fn webgl_extension_kind(&self, extension: Gc<'gc, WebGlExtension>) -> Extension {
+        *extension.into_ref().extension.get()
+    }
+
+    /// The context that a page has `extension` of.
+    pub fn webgl_extension_context(
+        &self,
+        extension: Gc<'gc, WebGlExtension>,
+    ) -> Gc<'gc, WebGlRenderingContext> {
+        let context = extension.context.get(self.gc);
+        context.expect("an extension's context")
     }
 
     pub fn webgl_object_kind(&self, object: Gc<'gc, WebGlObject>) -> &'gc WebGlObjectKind {
@@ -254,7 +351,7 @@ impl<'gc> Cx<'_, 'gc> {
         context: Gc<'gc, WebGlRenderingContext>,
         at: WebGlBinding,
     ) -> Option<Gc<'gc, WebGlObject>> {
-        webgl_binding(context, at).get(self.gc)
+        self.webgl_binding(context, at).get(self.gc)
     }
 
     pub fn set_webgl_bound(
@@ -263,7 +360,51 @@ impl<'gc> Cx<'_, 'gc> {
         at: WebGlBinding,
         object: Option<Gc<'gc, WebGlObject>>,
     ) {
-        webgl_binding(context, at).set(self.gc, object);
+        self.webgl_binding(context, at).set(self.gc, object);
+    }
+
+    /// The vertex array that `context` has bound: none if its own.
+    pub fn webgl_vertex_array(
+        &self,
+        context: Gc<'gc, WebGlRenderingContext>,
+    ) -> Option<Gc<'gc, WebGlObject>> {
+        context.vertex_array.get(self.gc)
+    }
+
+    /// `context` reads vertices as `array` has them from now on, or as its own, if none.
+    pub fn set_webgl_vertex_array(
+        &self,
+        context: Gc<'gc, WebGlRenderingContext>,
+        array: Option<Gc<'gc, WebGlObject>>,
+    ) {
+        let vertices = match array {
+            Some(array) => array.vertices.get(self.gc),
+            None => context.own_vertices.get(self.gc),
+        };
+        context.vertex_array.set(self.gc, array);
+        context.vertices.set(self.gc, vertices);
+    }
+
+    fn webgl_vertices(&self, context: Gc<'gc, WebGlRenderingContext>) -> Gc<'gc, WebGlVertices> {
+        let vertices = context.vertices.get(self.gc);
+        vertices.expect("a context's vertices")
+    }
+
+    fn webgl_binding(
+        &self,
+        context: Gc<'gc, WebGlRenderingContext>,
+        at: WebGlBinding,
+    ) -> &'gc Member<WebGlObject> {
+        let its = context.into_ref();
+        match at {
+            WebGlBinding::ArrayBuffer => &its.array_buffer,
+            WebGlBinding::ElementArrayBuffer => {
+                &self.webgl_vertices(context).into_ref().element_array_buffer
+            }
+            WebGlBinding::Framebuffer => &its.framebuffer,
+            WebGlBinding::Program => &its.program,
+            WebGlBinding::Renderbuffer => &its.renderbuffer,
+        }
     }
 
     /// The texture that the unit `unit` of `context` has.
@@ -307,17 +448,19 @@ impl<'gc> Cx<'_, 'gc> {
         units.expect("a context's texture units")
     }
 
-    /// `context` reads a vertex' attribute `index` from `buffer`. Whether there is that
-    /// attribute.
+    /// `context` reads a vertex' attribute `index` from `buffer`, as parts of 1 if
+    /// `is_normalized`. Whether there is that attribute.
     pub fn set_webgl_attribute(
         &self,
         context: Gc<'gc, WebGlRenderingContext>,
         index: u32,
         buffer: Option<Gc<'gc, WebGlObject>>,
+        is_normalized: bool,
     ) -> bool {
         let attribute = self.webgl_attribute(context, index);
         if let Some(attribute) = attribute {
             attribute.buffer.set(self.gc, buffer);
+            attribute.is_normalized.set(is_normalized);
         }
         attribute.is_some()
     }
@@ -331,6 +474,16 @@ impl<'gc> Cx<'_, 'gc> {
         self.webgl_attribute(context, index)?.buffer.get(self.gc)
     }
 
+    /// Whether `context` reads a vertex' attribute `index` as parts of 1.
+    pub fn is_webgl_attribute_normalized(
+        &self,
+        context: Gc<'gc, WebGlRenderingContext>,
+        index: u32,
+    ) -> bool {
+        let attribute = self.webgl_attribute(context, index);
+        attribute.is_some_and(|attribute| attribute.is_normalized.get())
+    }
+
     fn webgl_attribute(
         &self,
         context: Gc<'gc, WebGlRenderingContext>,
@@ -342,7 +495,8 @@ impl<'gc> Cx<'_, 'gc> {
     }
 
     /// `object` is deleted: `context` has it bound nowhere any more, and nor does the
-    /// framebuffer have it that is bound. Those that aren't keep it, as in OpenGL.
+    /// framebuffer have it that is bound, or the vertex array. Those that aren't keep it, as
+    /// in OpenGL.
     pub fn unbind_webgl_object(
         &self,
         context: Gc<'gc, WebGlRenderingContext>,
@@ -359,7 +513,7 @@ impl<'gc> Cx<'_, 'gc> {
         match self.webgl_object_kind(object) {
             WebGlObjectKind::Buffer(_) => {
                 unbind(&context.array_buffer);
-                unbind(&context.element_array_buffer);
+                unbind(&self.webgl_vertices(context).element_array_buffer);
                 let attributes = self.webgl_attributes(context);
                 for index in 0..attributes.len() {
                     if let Some(attribute) = attributes.get(self.gc, index) {
@@ -381,6 +535,12 @@ impl<'gc> Cx<'_, 'gc> {
                     }
                 }
                 self.detach_webgl_object(context, object);
+            }
+            WebGlObjectKind::VertexArray(_) => {
+                let bound = self.webgl_vertex_array(context);
+                if bound.is_some_and(|bound| Gc::ptr_eq(bound, object)) {
+                    self.set_webgl_vertex_array(context, None);
+                }
             }
             // A deleted one stays where it is.
             WebGlObjectKind::Program(_) | WebGlObjectKind::Shader(_) => {}
@@ -410,8 +570,8 @@ impl<'gc> Cx<'_, 'gc> {
         &self,
         context: Gc<'gc, WebGlRenderingContext>,
     ) -> Gc<'gc, HeapVector<WebGlVertexAttribute>> {
-        let attributes = context.attributes.get(self.gc);
-        attributes.expect("a context's attributes")
+        let attributes = self.webgl_vertices(context).attributes.get(self.gc);
+        attributes.expect("a vertex' attributes")
     }
 
     /// What `object` has at `at`.
@@ -545,19 +705,12 @@ impl<'gc> Cx<'_, 'gc> {
     pub(crate) fn webgl_object_wrapper_edge(&self, object: Gc<'gc, WebGlObject>) -> &'gc JsEdge {
         &object.into_ref().wrapper
     }
-}
 
-fn webgl_binding<'gc>(
-    context: Gc<'gc, WebGlRenderingContext>,
-    at: WebGlBinding,
-) -> &'gc Member<WebGlObject> {
-    let context = context.into_ref();
-    match at {
-        WebGlBinding::ArrayBuffer => &context.array_buffer,
-        WebGlBinding::ElementArrayBuffer => &context.element_array_buffer,
-        WebGlBinding::Framebuffer => &context.framebuffer,
-        WebGlBinding::Program => &context.program,
-        WebGlBinding::Renderbuffer => &context.renderbuffer,
+    pub(crate) fn webgl_extension_wrapper_edge(
+        &self,
+        extension: Gc<'gc, WebGlExtension>,
+    ) -> &'gc JsEdge {
+        &extension.into_ref().wrapper
     }
 }
 

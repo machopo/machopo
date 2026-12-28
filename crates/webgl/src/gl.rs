@@ -185,3 +185,39 @@ pub const UNSIGNED_BYTE: u32 = 0x1401;
 pub const UNSIGNED_SHORT_4_4_4_4: u32 = 0x8033;
 pub const UNSIGNED_SHORT_5_5_5_1: u32 = 0x8034;
 pub const UNSIGNED_SHORT_5_6_5: u32 = 0x8363;
+
+// What a page has by an extension, whose letters at the end are left out but where the name
+// is another's without them.
+pub const CLIP_DEPTH_MODE: u32 = 0x935D;
+pub const CLIP_ORIGIN: u32 = 0x935C;
+pub const COMPLETION_STATUS: u32 = 0x91B1;
+pub const DEPTH_CLAMP: u32 = 0x864F;
+pub const DEPTH_COMPONENT: u32 = 0x1902;
+pub const DRAW_BUFFER0: u32 = 0x8825;
+pub const DRAW_BUFFER15: u32 = 0x8834;
+pub const FRAGMENT_SHADER_DERIVATIVE_HINT: u32 = 0x8B8B;
+pub const FRAMEBUFFER_ATTACHMENT_COLOR_ENCODING: u32 = 0x8210;
+pub const FRAMEBUFFER_ATTACHMENT_COMPONENT_TYPE: u32 = 0x8211;
+/// OpenGL ES 3 has another number for it.
+pub const HALF_FLOAT_OES: u32 = 0x8D61;
+pub const MAX_COLOR_ATTACHMENTS: u32 = 0x8CDF;
+pub const MAX_DRAW_BUFFERS: u32 = 0x8824;
+pub const MAX_DUAL_SOURCE_DRAW_BUFFERS: u32 = 0x88FC;
+pub const MAX_TEXTURE_MAX_ANISOTROPY: u32 = 0x84FF;
+pub const POLYGON_MODE: u32 = 0x0B40;
+pub const POLYGON_OFFSET_CLAMP: u32 = 0x8E1B;
+pub const POLYGON_OFFSET_LINE: u32 = 0x2A02;
+pub const RGB16F: u32 = 0x881B;
+pub const RGBA16F: u32 = 0x881A;
+pub const RGBA32F: u32 = 0x8814;
+pub const SRGB: u32 = 0x8C40;
+pub const SRGB8_ALPHA8: u32 = 0x8C43;
+pub const SRGB_ALPHA: u32 = 0x8C42;
+pub const TEXTURE_MAX_ANISOTROPY: u32 = 0x84FE;
+pub const UNMASKED_RENDERER: u32 = 0x9246;
+pub const UNMASKED_VENDOR: u32 = 0x9245;
+pub const UNSIGNED_INT: u32 = 0x1405;
+pub const UNSIGNED_INT_24_8: u32 = 0x84FA;
+pub const UNSIGNED_SHORT: u32 = 0x1403;
+pub const VERTEX_ARRAY_BINDING: u32 = 0x85B5;
+pub const VERTEX_ATTRIB_ARRAY_DIVISOR: u32 = 0x88FE;

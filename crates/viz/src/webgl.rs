@@ -9,6 +9,7 @@ mod any_commands;
 mod context;
 mod contexts;
 mod drawing_buffer;
+mod extensions;
 mod pictures;
 #[cfg(test)]
 mod textures;

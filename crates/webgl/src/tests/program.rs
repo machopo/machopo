@@ -163,7 +163,7 @@ fn a_uniform_is_found_by_its_name() {
 #[test]
 fn a_name_is_as_long_as_its_version_has_it() {
     let gpu = Box::new(Fake::default());
-    let mut context = Context::new(gpu, WebGlVersion::Two, CREATED, ATTRIBUTES, CANVAS);
+    let mut context = Context::new(gpu, WebGlVersion::Two, created(), ATTRIBUTES, CANVAS);
     let program = context.create_program().unwrap();
     context.link_program(&program);
     for (len, wanted) in [(1024, vec![]), (1025, vec![gl::INVALID_VALUE])] {
@@ -257,7 +257,7 @@ fn a_uniforms_numbers_go_as_they_are() {
     }
     let gpu = Arc::new(Bytes(Mutex::default()));
     let near = Box::new(Arc::clone(&gpu));
-    let mut context = Context::new(near, WebGlVersion::One, CREATED, ATTRIBUTES, CANVAS);
+    let mut context = Context::new(near, WebGlVersion::One, created(), ATTRIBUTES, CANVAS);
     let program = context.create_program().unwrap();
     context.link_program(&program);
     let at = context.uniform_location(&program, "a").unwrap();
@@ -395,10 +395,6 @@ fn what_buffers_attributes_and_shaders_tell() {
         ),
         (
             of(&mut context, gl::VERTEX_ATTRIB_ARRAY_ENABLED),
-            Parameter::Bool(true),
-        ),
-        (
-            of(&mut context, gl::VERTEX_ATTRIB_ARRAY_NORMALIZED),
             Parameter::Bool(true),
         ),
         (

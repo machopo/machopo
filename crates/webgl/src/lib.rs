@@ -19,6 +19,8 @@
     )
 )]
 
+mod blocks;
+mod extension;
 mod framebuffer;
 pub mod gl;
 pub mod object;
@@ -26,6 +28,7 @@ mod parameter;
 mod pixels;
 mod program;
 mod texture;
+mod vertex_array;
 
 use std::sync::Arc;
 
@@ -34,11 +37,13 @@ use gfx::Size;
 use protocol::BoundedBigBuffer;
 pub use protocol::plain_webgl_functions;
 pub use protocol::webgl::{
-    ActiveInfo, Answer, Command, Compiled, Created, DrawingBufferAttributes, Limits, Linked, Plain,
-    Question, UniformKind, WebGlPictureId, WebGlVersion,
+    ActiveInfo, Answer, Command, Compiled, Created, DrawingBufferAttributes, Extension, Extensions,
+    Limits, Linked, Plain, Question, UniformKind, WebGlPictureId, WebGlVersion,
 };
 use protocol::webgl::{Data, FramebufferId, MAX_BATCH_BYTES, MAX_DATA_BYTES, RenderbufferId, push};
 
+use crate::extension::Has;
+pub use crate::extension::List;
 pub use crate::framebuffer::{Area, ReadPixels};
 use crate::object::LetGo;
 pub use crate::parameter::{Parameter, ShaderPrecision};
@@ -124,6 +129,9 @@ pub struct Context {
     framebuffer: Option<FramebufferId>,
     renderbuffer: Option<RenderbufferId>,
     pixel_store: PixelStore,
+    extensions: Has,
+    /// How many colors a framebuffer can have, once a page asked for more than one.
+    color_attachments: Option<u32>,
     is_lost: bool,
 }
 
@@ -139,6 +147,8 @@ impl Context {
     ) -> Self {
         let Created {
             limits,
+            extensions,
+            has_astc_hdr,
             is_antialiased,
         } = created;
         Self {
@@ -159,6 +169,12 @@ impl Context {
             framebuffer: None,
             renderbuffer: None,
             pixel_store: PixelStore::default(),
+            extensions: Has {
+                supported: extensions,
+                on: Extensions::NONE,
+                astc_hdr: has_astc_hdr,
+            },
+            color_attachments: None,
             is_lost: false,
         }
     }
@@ -312,22 +328,23 @@ impl Context {
 
     /// Whether WebGL has `capability`, which is wrong if not: ANGLE has more.
     fn has_capability(&mut self, capability: u32) -> bool {
-        let is_one = matches!(
-            capability,
+        match capability {
             gl::BLEND
-                | gl::CULL_FACE
-                | gl::DEPTH_TEST
-                | gl::DITHER
-                | gl::POLYGON_OFFSET_FILL
-                | gl::SAMPLE_ALPHA_TO_COVERAGE
-                | gl::SAMPLE_COVERAGE
-                | gl::SCISSOR_TEST
-                | gl::STENCIL_TEST
-        );
-        if !is_one {
-            self.fail(gl::INVALID_ENUM);
+            | gl::CULL_FACE
+            | gl::DEPTH_TEST
+            | gl::DITHER
+            | gl::POLYGON_OFFSET_FILL
+            | gl::SAMPLE_ALPHA_TO_COVERAGE
+            | gl::SAMPLE_COVERAGE
+            | gl::SCISSOR_TEST
+            | gl::STENCIL_TEST => true,
+            gl::DEPTH_CLAMP => self.needs(Extension::ExtDepthClamp),
+            gl::POLYGON_OFFSET_LINE => self.needs(Extension::WebglPolygonMode),
+            _ => {
+                self.fail(gl::INVALID_ENUM);
+                false
+            }
         }
-        is_one
     }
 
     /// What was drawn till now, for a frame of the page's to show: the frame waits for it,

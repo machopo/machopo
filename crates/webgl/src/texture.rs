@@ -2,12 +2,13 @@
 
 use std::cell::Cell;
 
-use protocol::webgl::{Data, MAX_DATA_BYTES, Numbers, Part, TextureId};
+use protocol::webgl::{Data, Extension, MAX_DATA_BYTES, Numbers, Part, TextureId};
 
 use crate::object::Object;
 use crate::parameter::Kind;
 use crate::pixels::{
-    ArrayKind, Change, Layout, Rows, bytes_of_a_pixel, from_rgba, is_format, is_kind, premultiply,
+    ArrayKind, Change, Layout, Rows, bytes_of_a_pixel, from_rgba, is_depth, is_format, is_kind,
+    is_plain_format, premultiply,
 };
 use crate::{Command, Context, Parameter, gl};
 
@@ -220,7 +221,7 @@ impl Context {
 
     /// As [`has_texture`](Self::has_texture), one with an image that `target` names: a cube
     /// has six.
-    fn has_image(&mut self, target: u32) -> bool {
+    pub(crate) fn has_image(&mut self, target: u32) -> bool {
         self.has_texture(match target {
             gl::TEXTURE_CUBE_MAP_POSITIVE_X..=gl::TEXTURE_CUBE_MAP_NEGATIVE_Z => {
                 gl::TEXTURE_CUBE_MAP
@@ -232,17 +233,17 @@ impl Context {
 
     /// Whether `name` is of what `texParameteri` sets, which is wrong if not: ANGLE has more.
     pub(crate) fn is_tex_parameter(&mut self, name: u32) -> bool {
-        let is_one = matches!(
-            name,
+        match name {
             gl::TEXTURE_MAG_FILTER
-                | gl::TEXTURE_MIN_FILTER
-                | gl::TEXTURE_WRAP_S
-                | gl::TEXTURE_WRAP_T
-        );
-        if !is_one {
-            self.fail(gl::INVALID_ENUM);
+            | gl::TEXTURE_MIN_FILTER
+            | gl::TEXTURE_WRAP_S
+            | gl::TEXTURE_WRAP_T => true,
+            gl::TEXTURE_MAX_ANISOTROPY => self.needs(Extension::ExtTextureFilterAnisotropic),
+            _ => {
+                self.fail(gl::INVALID_ENUM);
+                false
+            }
         }
-        is_one
     }
 
     /// `getTexParameter`.
@@ -250,7 +251,11 @@ impl Context {
         if !self.has_texture(target) || !self.is_tex_parameter(name) {
             return Parameter::None;
         }
-        self.asked(Numbers::OfTexture { target, name }, &Kind::Enum)
+        let kind = match name {
+            gl::TEXTURE_MAX_ANISOTROPY => Kind::Float,
+            _ => Kind::Enum,
+        };
+        self.asked(Numbers::OfTexture { target, name }, &kind)
     }
 
     /// `pixelStorei`: how the page has its pixels from now on, which the GPU process needn't
@@ -320,12 +325,16 @@ impl Context {
         if !self.has_image(image.target) {
             return;
         }
-        if !is_format(internal_format.cast_unsigned()) {
-            return self.fail(gl::INVALID_VALUE);
+        if !self.is_internal_format(internal_format) {
+            return;
         }
         let Some(pixel) = self.pixel_of(image.format, image.kind) else {
             return;
         };
+        // Those are only drawn to, and only the first level of one is there for that.
+        if is_depth(image.format) && (image.level > 0 || pixels.is_some()) {
+            return self.fail(gl::INVALID_OPERATION);
+        }
         let rows = match pixels {
             None => None,
             Some(pixels) => match self.rows(&image, pixel, pixels) {
@@ -349,12 +358,14 @@ impl Context {
         if !self.has_image(target) {
             return None;
         }
-        let internal_format = internal_format.map(i32::cast_unsigned);
-        if internal_format.is_some_and(|format| !is_format(format)) {
-            self.fail(gl::INVALID_VALUE);
+        if internal_format.is_some_and(|format| !self.is_internal_format(format)) {
             return None;
         }
         self.pixel_of(format, kind)?;
+        if is_depth(format) {
+            self.fail(gl::INVALID_OPERATION);
+            return None;
+        }
         Some(Unpack {
             is_flipped: self.pixel_store.is_flipped,
             is_premultiplied: self.pixel_store.is_premultiplied,
@@ -451,6 +462,9 @@ impl Context {
         let Some(pixel) = self.pixel_of(image.format, image.kind) else {
             return;
         };
+        if is_depth(image.format) {
+            return self.fail(gl::INVALID_OPERATION);
+        }
         let Some(pixels) = pixels else {
             return self.fail(gl::INVALID_VALUE);
         };
@@ -503,10 +517,26 @@ impl Context {
         }
     }
 
+    /// Whether a page can have a texture be of `format` by `texImage2D`, which is wrong if
+    /// not.
+    fn is_internal_format(&mut self, format: i32) -> bool {
+        let format = format.cast_unsigned();
+        let error = if is_format(format, self.extensions.on) {
+            return true;
+        } else if self.is_compressed(format) {
+            gl::INVALID_OPERATION
+        } else {
+            gl::INVALID_VALUE
+        };
+        self.fail(error);
+        false
+    }
+
     /// How many bytes a pixel of `format` and `kind` has, if a page may have such ones: else
     /// it is wrong.
     fn pixel_of(&mut self, format: u32, kind: u32) -> Option<usize> {
-        let error = if !is_format(format) || !is_kind(kind) {
+        let on = self.extensions.on;
+        let error = if !is_format(format, on) || !is_kind(kind, on) {
             gl::INVALID_ENUM
         } else if let Some(bytes) = bytes_of_a_pixel(format, kind) {
             return Some(bytes);
@@ -576,7 +606,7 @@ impl Context {
         if !self.has_image(target) {
             return;
         }
-        if !is_format(internal_format) {
+        if !is_plain_format(internal_format) {
             return self.fail(gl::INVALID_ENUM);
         }
         self.run(&Command::CopyTexImage2D {

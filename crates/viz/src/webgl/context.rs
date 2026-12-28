@@ -14,12 +14,13 @@ use protocol::bounded::{BoundedString, BoundedVec};
 use protocol::webgl::{
     ActiveInfo, Answer, BadCommand, BufferId, Command, Compiled, Created, DrawingBufferAttributes,
     FramebufferId, Limits, Linked, Log, MAX_NUMBERS, MAX_PIXEL_BYTES, Numbers, Part, Pixels,
-    PixelsOf, Plain, ProgramId, Question, ReadLimits, RenderbufferId, ShaderId, TextureId,
-    UniformKind, WebGlVersion, commands,
+    PixelsOf, Plain, ProgramId, Question, ReadLimits, RenderbufferId, ShaderId, Text, TextOf,
+    TextureId, UniformKind, VertexArrayId, WebGlVersion, commands,
 };
 
 use super::Pictures;
 use super::drawing_buffer::DrawingBuffer;
+use super::extensions::Extensions;
 use crate::display::SharedImageHandle;
 use crate::wgpu_renderer::GpuSharedImages;
 
@@ -40,6 +41,7 @@ pub(super) struct Context {
     context: gl_angle::Context,
     made: Made,
     drawing_buffer: DrawingBuffer,
+    extensions: Extensions,
 }
 
 /// What the context made for the page, by the renderer's numbers.
@@ -51,12 +53,17 @@ struct Made {
     renderbuffers: Names<RenderbufferId>,
     shaders: Names<ShaderId>,
     textures: Names<TextureId>,
+    vertex_arrays: Names<VertexArrayId>,
     /// Errors that aren't OpenGL's to tell any more, or never were: each once, in the order
     /// they came.
     errors: Vec<u32>,
     /// Nothing was wrong with the first part of what goes in several
     /// ([`Part`]).
     goes_on: bool,
+    /// What came of a texture's blocks before the last of them.
+    blocks: Vec<u8>,
+    /// As many bytes of them as a texture can have, in the format that has the most.
+    most_blocks: usize,
     /// Where the numbers of a command are while they are looked at as such.
     floats: Vec<f32>,
     integers: Vec<i32>,
@@ -80,6 +87,7 @@ impl Context {
         let pictures = Pictures::new(display, images, buffer.premultiplied_alpha);
         let mut gl = display.make_current(&mut context).map_err(lost)?;
         let limits = Limits::read(&mut OfContext(&mut gl));
+        let extensions = Extensions::of(&mut gl);
         let drawing_buffer = DrawingBuffer::new(&mut gl, pictures, buffer, limits, size)?;
         // How a page has its rows of pixels is its renderer's to know.
         gl.pixel_store_i(gl::GL_PACK_ALIGNMENT, 1);
@@ -91,12 +99,21 @@ impl Context {
         }
         let created = Created {
             limits,
+            extensions: extensions.supported,
+            has_astc_hdr: extensions.has_astc_hdr,
             is_antialiased: drawing_buffer.is_antialiased(),
         };
         let context = Self {
             context,
-            made: Made::default(),
+            made: Made {
+                // A byte a pixel.
+                most_blocks: usize::try_from(limits.max_texture_size)
+                    .unwrap_or(0)
+                    .saturating_pow(2),
+                ..Made::default()
+            },
             drawing_buffer,
+            extensions,
         };
         Ok((context, created))
     }
@@ -106,7 +123,12 @@ impl Context {
         let mut gl = display.make_current(&mut self.context).map_err(lost)?;
         for command in commands(batch) {
             let command = command.map_err(|BadCommand| Over::Refused)?;
-            self.made.run(&mut gl, &mut self.drawing_buffer, command)?;
+            self.made.run(
+                &mut gl,
+                &mut self.drawing_buffer,
+                &mut self.extensions,
+                command,
+            )?;
         }
         // An error is the page's to ask for; this is ANGLE's word that it can't go on.
         match gl.get_graphics_reset_status() {
@@ -155,6 +177,23 @@ impl Context {
             Question::Pixels(which) => {
                 Answer::Pixels(pixels(&mut gl, &self.drawing_buffer, which)?)
             }
+            Question::IsCompiled(shader) => {
+                let shader = self.made.shaders.name(shader)?;
+                let is_done = gl.get_shader_parameter(shader, gl::GL_COMPLETION_STATUS_KHR);
+                Answer::IsDone(is_done != 0)
+            }
+            Question::IsLinked(program) => {
+                let program = self.made.programs.name(program)?;
+                let is_done = gl.get_program_parameter(program, gl::GL_COMPLETION_STATUS_KHR);
+                Answer::IsDone(is_done != 0)
+            }
+            Question::Text(which) => Answer::Text(Text::new(&match which {
+                TextOf::Vendor => gl.vendor(),
+                TextOf::Renderer => gl.renderer(),
+                TextOf::Shader(shader) => {
+                    gl.get_translated_shader_source(self.made.shaders.name(shader)?)
+                }
+            })),
         })
     }
 }
@@ -260,21 +299,49 @@ impl Made {
         &mut self,
         gl: &mut Current<'_>,
         drawing_buffer: &mut DrawingBuffer,
+        extensions: &mut Extensions,
         command: Command<'_>,
     ) -> Result<(), Over> {
         match command {
             Command::Plain(plain) => run_plain(gl, plain),
+            Command::EnableExtension(extension) => extensions.turn_on(gl, extension),
 
             Command::Clear { mask } => gl.clear(mask),
             Command::ColorMask(mask) => drawing_buffer.set_color_mask(gl, mask),
             Command::DrawArrays { mode, first, count } => gl.draw_arrays(mode, first, count),
+            Command::DrawArraysInstanced {
+                mode,
+                first,
+                count,
+                instances,
+            } => gl.draw_arrays_instanced(mode, first, count, instances),
+            Command::DrawBuffers { buffers } => {
+                let mut numbers = Vec::new();
+                read_numbers(&mut numbers, &buffers, u32::from_ne_bytes);
+                if let Err(error) = drawing_buffer.set_draw_buffers(gl, &numbers) {
+                    self.fail(error);
+                }
+            }
             Command::DrawElements {
                 mode,
                 count,
                 kind,
                 offset,
             } => gl.draw_elements(mode, count, kind, offset_of(offset)),
+            Command::DrawElementsInstanced {
+                mode,
+                count,
+                kind,
+                offset,
+                instances,
+            } => gl.draw_elements_instanced(mode, count, kind, offset_of(offset), instances),
             Command::Flush => gl.flush(),
+            Command::MultiDraw {
+                mode,
+                kind,
+                is_instanced,
+                draws,
+            } => self.draw_many(gl, mode, kind, is_instanced, &draws),
             Command::Resize { width, height } => {
                 drawing_buffer.resize(gl, Size::new(width, height))?;
             }
@@ -299,6 +366,15 @@ impl Made {
             } => gl.buffer_sub_data(target, offset, &data),
             Command::CreateBuffer { buffer } => self.buffers.add(buffer, gl.create_buffer())?,
             Command::DeleteBuffer { buffer } => gl.delete_buffer(self.buffers.remove(buffer)?),
+            Command::BindVertexArray { array } => {
+                gl.bind_vertex_array(self.vertex_arrays.name_or_none(array)?);
+            }
+            Command::CreateVertexArray { array } => {
+                self.vertex_arrays.add(array, gl.create_vertex_array())?;
+            }
+            Command::DeleteVertexArray { array } => {
+                gl.delete_vertex_array(self.vertex_arrays.remove(array)?);
+            }
             Command::VertexAttribPointer {
                 index,
                 size,
@@ -359,6 +435,43 @@ impl Made {
             Command::BindTexture { target, texture } => {
                 gl.bind_texture(target, self.textures.name_or_none(texture)?);
             }
+            Command::BlocksBefore(blocks) => {
+                if self.blocks.len().saturating_add(blocks.len()) > self.most_blocks {
+                    return Err(lost("it has more for a texture than there is in any"));
+                }
+                self.blocks.extend_from_slice(&blocks);
+            }
+            Command::CompressedTexImage2D {
+                target,
+                level,
+                internal_format,
+                width,
+                height,
+                border,
+                blocks,
+            } => self.with_blocks(&blocks, |blocks| {
+                gl.compressed_tex_image_2d(
+                    target,
+                    level,
+                    internal_format,
+                    width,
+                    height,
+                    border,
+                    blocks,
+                );
+            }),
+            Command::CompressedTexSubImage2D {
+                target,
+                level,
+                x,
+                y,
+                width,
+                height,
+                format,
+                blocks,
+            } => self.with_blocks(&blocks, |blocks| {
+                gl.compressed_tex_sub_image_2d(target, level, x, y, width, height, format, blocks);
+            }),
             Command::CopyTexImage2D {
                 target,
                 level,
@@ -469,7 +582,7 @@ impl Made {
                 gl.tex_image_2d(
                     target,
                     level,
-                    internal_format,
+                    extensions.internal_format(internal_format, kind),
                     width,
                     height,
                     border,
@@ -494,6 +607,53 @@ impl Made {
             }),
         }
         Ok(())
+    }
+
+    /// Has `run` have the blocks that came before, too, which are done with then.
+    fn with_blocks(&mut self, last: &[u8], run: impl FnOnce(&[u8])) {
+        if self.blocks.is_empty() {
+            return run(last);
+        }
+        let mut all = std::mem::take(&mut self.blocks);
+        all.extend_from_slice(last);
+        run(&all);
+    }
+
+    /// Draws as many as there are numbers for in each of the lists of `draws`, one after
+    /// another.
+    fn draw_many(
+        &mut self,
+        gl: &mut Current<'_>,
+        mode: u32,
+        kind: Option<u32>,
+        is_instanced: bool,
+        draws: &[u8],
+    ) {
+        read_numbers(&mut self.integers, draws, i32::from_ne_bytes);
+        let all = &self.integers;
+        let many = if is_instanced {
+            all.len() / 3
+        } else {
+            all.len() / 2
+        };
+        let (starts, rest) = all.split_at_checked(many).unwrap_or_default();
+        let (counts, instances) = rest.split_at_checked(many).unwrap_or_default();
+        let Some(kind) = kind else {
+            return if is_instanced {
+                gl.multi_draw_arrays_instanced(mode, starts, counts, instances);
+            } else {
+                gl.multi_draw_arrays(mode, starts, counts);
+            };
+        };
+        let offsets = starts
+            .iter()
+            .map(|offset| offset_of(offset.cast_unsigned()));
+        let offsets: Vec<usize> = offsets.collect();
+        if is_instanced {
+            gl.multi_draw_elements_instanced(mode, counts, kind, &offsets, instances);
+        } else {
+            gl.multi_draw_elements(mode, counts, kind, &offsets);
+        }
     }
 
     /// Does `run`, which is `part` of what the page called.
@@ -601,11 +761,11 @@ impl Made {
             Numbers::OfUniform { program, location } => {
                 gl.get_uniform_floats(self.programs.name(program)?, location, &mut floats)
             }
+            Numbers::OfTexture { target, name } => gl.get_tex_floats(target, name, &mut floats),
             // Those are whole.
             Numbers::OfBuffer { .. }
             | Numbers::OffsetOfAttribute { .. }
             | Numbers::OfPrecision { .. }
-            | Numbers::OfTexture { .. }
             | Numbers::OfRenderbuffer { .. }
             | Numbers::OfAttachment { .. }
             | Numbers::StatusOfFramebuffer => 0,

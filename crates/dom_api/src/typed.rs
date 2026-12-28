@@ -6982,12 +6982,15 @@ impl RetType for ReadIntoArray {
     }
 }
 
-/// WebGL's `Float32List` and `Int32List`: `([AllowShared] Float32Array or
-/// sequence<GLfloat>)`, and the same of `Int32Array` and `GLint`.
+/// WebGL's `Float32List`, `Int32List` and `Uint32List`: `([AllowShared] Float32Array or
+/// sequence<GLfloat>)`, and the same of `Int32Array` and `GLint`, and of `Uint32Array` and
+/// `GLuint`. (The last is had where only a `sequence<GLenum>` is asked for, too: such an
+/// array is one, if a slower one.)
 pub struct NumberList<T>(PhantomData<T>);
 
 pub type Float32List = NumberList<f32>;
 pub type Int32List = NumberList<i32>;
+pub type Uint32List = NumberList<u32>;
 
 /// As many as a 4 by 4 matrix has, which a page draws each of its things with, need no
 /// allocation.
@@ -6999,7 +7002,7 @@ pub enum NumberListTaken<A, T> {
     Sequence(NumberVec<T>),
 }
 
-/// What a [`NumberList`] is one of: `f32` or `i32`.
+/// What a [`NumberList`] is one of: `f32`, `i32` or `u32`.
 pub trait ListNumber: Copy + 'static {
     /// The typed array of them.
     const ARRAY: ListArray;
@@ -7013,6 +7016,7 @@ pub trait ListNumber: Copy + 'static {
 pub enum ListArray {
     Float32,
     Int32,
+    Uint32,
 }
 
 impl ListNumber for f32 {
@@ -7037,6 +7041,18 @@ impl ListNumber for i32 {
         )]
         let number = to_int64(number) as Self;
         number
+    }
+
+    fn of_bytes(bytes: [u8; 4]) -> Self {
+        Self::from_ne_bytes(bytes)
+    }
+}
+
+impl ListNumber for u32 {
+    const ARRAY: ListArray = ListArray::Uint32;
+
+    fn of_number(number: f64) -> Self {
+        i32::of_number(number).cast_unsigned()
     }
 
     fn of_bytes(bytes: [u8; 4]) -> Self {
@@ -9256,6 +9272,63 @@ webgl_objects! {
     WebGlShaderObject is Shader;
     /// `WebGLTexture`'s.
     WebGlTextureObject is Texture;
+    /// `WebGLVertexArrayObjectOES`'s.
+    WebGlVertexArrayObject is VertexArray;
+}
+
+impl ObjectType for dom::WebGlExtension {
+    type Ref<'gc> = Gc<'gc, dom::WebGlExtension>;
+
+    #[inline]
+    fn this<'gc, O: OpFront>(op: &mut O, cx: &ApiCx<'_, 'gc>, interface: usize) -> Self::Ref<'gc> {
+        let extension = op
+            .this_as::<dom::WebGlExtension>(cx)
+            .expect("the front end's checks: `this` is an extension");
+        debug_assert!(webgl_extension_interface(cx.webgl_extension_kind(extension)) == interface);
+        extension
+    }
+
+    fn object<'gc>(object: Self::Ref<'gc>) -> ObjectRef<'gc> {
+        ObjectRef::WebGlExtension(object)
+    }
+}
+
+/// Which interface has what a page gets as `extension`: it has the same name.
+fn webgl_extension_interface(extension: webgl::Extension) -> usize {
+    const ALL: &[webgl::Extension] = webgl::Extension::ALL;
+    static OF_EACH: [usize; ALL.len()] = {
+        let mut of_each = [0; ALL.len()];
+        let mut index = 0;
+        while index < ALL.len() {
+            of_each[ALL[index] as usize] = crate::declare::interface_index(ALL[index].name());
+            index += 1;
+        }
+        of_each
+    };
+    OF_EACH[extension as usize]
+}
+
+/// `getExtension`'s `object?`: of the interface that the extension has.
+pub struct AnyWebGlExtension;
+
+impl RetType for Option<AnyWebGlExtension> {
+    const DESC: TypeDesc = TypeDesc::Any;
+    type Ret<'gc> = Option<Gc<'gc, dom::WebGlExtension>>;
+    pending!(PendingObject, finish_object);
+
+    fn give<'gc, O: OpFront>(
+        op: &mut O,
+        cx: &ApiCx<'_, 'gc>,
+        extension: Self::Ret<'gc>,
+    ) -> Self::Pending<O> {
+        match extension {
+            Some(extension) => op.ret_object(cx, ObjectRef::WebGlExtension(extension)),
+            None => {
+                op.ret_null();
+                None
+            }
+        }
+    }
 }
 
 impl ObjectType for dom::WebGlUniformLocation {
@@ -12051,7 +12124,13 @@ pub fn interface_of<'gc>(cx: &ApiCx<'_, 'gc>, object: ObjectRef<'gc>) -> usize {
             dom::WebGlObjectKind::Texture(_) => {
                 const { crate::declare::interface_index("WebGLTexture") }
             }
+            dom::WebGlObjectKind::VertexArray(_) => {
+                const { crate::declare::interface_index("WebGLVertexArrayObjectOES") }
+            }
         },
+        ObjectRef::WebGlExtension(extension) => {
+            webgl_extension_interface(cx.webgl_extension_kind(extension))
+        }
         ObjectRef::WebGlUniformLocation(_) => {
             const { crate::declare::interface_index("WebGLUniformLocation") }
         }

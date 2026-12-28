@@ -9,7 +9,7 @@ use postcard::ser_flavors::Flavor;
 use serde::de::Visitor;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-use super::MAX_BATCH_BYTES;
+use super::{Extension, MAX_BATCH_BYTES};
 use crate::MaxWireLen;
 
 /// What a function of `WebGLRenderingContext` has done that gives nothing back: named
@@ -23,6 +23,9 @@ pub enum Command<'a> {
     /// How things are drawn, for the most part.
     Plain(Plain),
 
+    /// The page has this from now on, too.
+    EnableExtension(Extension),
+
     // What is drawn, and where.
     Clear {
         mask: u32,
@@ -35,13 +38,43 @@ pub enum Command<'a> {
         first: i32,
         count: i32,
     },
+    DrawArraysInstanced {
+        mode: u32,
+        first: i32,
+        count: i32,
+        instances: i32,
+    },
+    /// Which of what the framebuffer that is bound has a shader's colors go to: numbers of 32
+    /// bits, one for each color.
+    DrawBuffers {
+        #[serde(borrow)]
+        buffers: Data<'a>,
+    },
     DrawElements {
         mode: u32,
         count: i32,
         kind: u32,
         offset: u32,
     },
+    DrawElementsInstanced {
+        mode: u32,
+        count: i32,
+        kind: u32,
+        offset: u32,
+        instances: i32,
+    },
     Flush,
+    /// Many of the others that draw at once.
+    MultiDraw {
+        mode: u32,
+        /// Of the indices, if there are some.
+        kind: Option<u32>,
+        is_instanced: bool,
+        /// Numbers of 32 bits: the first or the offset of each, then the count of each, and
+        /// then how many instances of each, if they are.
+        #[serde(borrow)]
+        draws: Data<'a>,
+    },
     /// The canvas is of another size, in pixels, with nothing on it: none of OpenGL's.
     Resize {
         width: u32,
@@ -77,6 +110,16 @@ pub enum Command<'a> {
     },
     DeleteBuffer {
         buffer: BufferId,
+    },
+    /// None is the context's own.
+    BindVertexArray {
+        array: Option<VertexArrayId>,
+    },
+    CreateVertexArray {
+        array: VertexArrayId,
+    },
+    DeleteVertexArray {
+        array: VertexArrayId,
     },
     VertexAttribPointer {
         index: u32,
@@ -151,6 +194,31 @@ pub enum Command<'a> {
     BindTexture {
         target: u32,
         texture: Option<TextureId>,
+    },
+    /// The next part of what the command after it makes a texture of, which can't be sent in
+    /// parts itself: a format of blocks is taken all at once.
+    BlocksBefore(#[serde(borrow)] Data<'a>),
+    CompressedTexImage2D {
+        target: u32,
+        level: i32,
+        internal_format: u32,
+        width: i32,
+        height: i32,
+        border: i32,
+        /// The last of it.
+        #[serde(borrow)]
+        blocks: Data<'a>,
+    },
+    CompressedTexSubImage2D {
+        target: u32,
+        level: i32,
+        x: i32,
+        y: i32,
+        width: i32,
+        height: i32,
+        format: u32,
+        #[serde(borrow)]
+        blocks: Data<'a>,
     },
     CopyTexImage2D {
         target: u32,
@@ -293,6 +361,7 @@ macro_rules! plain_webgl_functions {
             ClearColor = clear_color(red: f32, green: f32, blue: f32, alpha: f32);
             ClearDepth = clear_depth(depth: f32);
             ClearStencil = clear_stencil(stencil: i32);
+            ClipControl = clip_control(origin: u32, depth: u32);
             CullFace = cull_face(mode: u32);
             DepthFunc = depth_func(function: u32);
             DepthMask = depth_mask(is_written: bool);
@@ -305,7 +374,9 @@ macro_rules! plain_webgl_functions {
             GenerateMipmap = generate_mipmap(target: u32);
             Hint = hint(target: u32, mode: u32);
             LineWidth = line_width(width: f32);
+            PolygonMode = polygon_mode(face: u32, mode: u32);
             PolygonOffset = polygon_offset(factor: f32, units: f32);
+            PolygonOffsetClamp = polygon_offset_clamp(factor: f32, units: f32, clamp: f32);
             RenderbufferStorage = renderbuffer_storage(
                 target: u32,
                 internal_format: u32,
@@ -333,6 +404,7 @@ macro_rules! plain_webgl_functions {
             TexParameterf = tex_parameter_f(target: u32, name: u32, value: f32);
             TexParameteri = tex_parameter_i(target: u32, name: u32, value: i32);
             VertexAttrib4f = vertex_attrib_4f(index: u32, x: f32, y: f32, z: f32, w: f32);
+            VertexAttribDivisor = vertex_attrib_divisor(index: u32, divisor: u32);
             Viewport = viewport(x: i32, y: i32, width: i32, height: i32);
         }
     };
@@ -380,6 +452,8 @@ numbers! {
     ShaderId;
     /// A `WebGLTexture`.
     TextureId;
+    /// A `WebGLVertexArrayObjectOES`.
+    VertexArrayId;
 }
 
 /// What a page has in an array, which a command brings along.
@@ -541,6 +615,13 @@ mod tests {
             Command::ShaderSource {
                 shader,
                 source: "// é",
+            },
+            Command::EnableExtension(Extension::WebglMultiDraw),
+            Command::MultiDraw {
+                mode: 0,
+                kind: Some(0x1403),
+                is_instanced: false,
+                draws: Data(&[1; 24]),
             },
             Command::AttachShader { program, shader },
             Command::BindAttribLocation {

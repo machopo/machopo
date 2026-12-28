@@ -19,5 +19,7 @@ base.workspace = true
 # A page's numbers, as the bytes that go to the GPU process.
 bytemuck.workspace = true
 gfx.workspace = true
+# An image's pixels as floats of 16 bits.
+half.workspace = true
 # The commands and what is answered, which the GPU process has too.
 protocol.workspace = true

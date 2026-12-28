@@ -2,6 +2,8 @@
 //! `dom`'s context and the `webgl` crate's data. What a member draws goes to the GPU
 //! process at the end of the task; what it asks is waited for, if it isn't known here.
 
+pub(crate) mod extension;
+
 use canvas::bitmap::{ImageBitmapOptions, ImageBitmapSourceData, PremultiplyAlpha};
 use dom::{
     NodeRef, WebGlActiveInfo, WebGlBinding, WebGlObject, WebGlObjectKind, WebGlRenderingContext,
@@ -10,12 +12,13 @@ use dom::{
 use elise::Gc;
 use gfx::{AlphaType, Size};
 use webgl::gl;
-use webgl::object::{Buffer, Framebuffer, Program, Renderbuffer, Shader, Texture};
+use webgl::object::{Buffer, Framebuffer, Program, Renderbuffer, Shader, Texture, VertexArray};
 use webgl::{
-    ActiveInfo, Area, ArrayKind, Attributes, Command, Image, Parameter, Plain, PowerPreference,
-    ReadPixels, Source, UniformKind, Unpack, WebGlVersion,
+    ActiveInfo, Area, ArrayKind, Attributes, Command, Extension, Image, Parameter, Plain,
+    PowerPreference, ReadPixels, Source, UniformKind, Unpack, WebGlVersion,
 };
 
+use self::extension::OfContext;
 use crate::interfaces::{CanvasContextCreationAttributes, WebGLContextAttributes};
 use crate::typed::{
     BufferDataSource, ImageBitmapSourceParam, NumberVec, OpFront, WebGlParameterRet,
@@ -98,6 +101,7 @@ checked! {
     renderbuffer_of is Renderbuffer;
     shader_of is Shader;
     texture_of is Texture;
+    vertex_array_of is VertexArray;
 }
 
 fn run<'gc>(cx: &ApiCx<'_, 'gc>, this: Context<'gc>, command: &Command<'_>) {
@@ -106,8 +110,13 @@ fn run<'gc>(cx: &ApiCx<'_, 'gc>, this: Context<'gc>, command: &Command<'_>) {
 
 /// As [`run`], a command that draws: if on the canvas, the page's next frame shows it.
 fn draw<'gc>(cx: &ApiCx<'_, 'gc>, this: Context<'gc>, command: &Command<'_>) {
+    draw_by(cx, this, |context| context.run(command));
+}
+
+/// The same of `f`.
+fn draw_by<'gc>(cx: &ApiCx<'_, 'gc>, this: Context<'gc>, f: impl FnOnce(&mut webgl::Context)) {
     let is_on_canvas = cx.with_webgl(this, |context| {
-        context.run(command);
+        f(context);
         context.draws_on_canvas()
     });
     if is_on_canvas {
@@ -181,23 +190,6 @@ pub(crate) fn is_context_lost<'gc>(
     Ok(cx.with_webgl(this, webgl::Context::is_lost_now))
 }
 
-/// There are none yet.
-pub(crate) fn get_supported_extensions<'gc>(
-    cx: &ApiCx<'_, 'gc>,
-    this: Context<'gc>,
-) -> Result<Option<Vec<dom::DomString>>, ApiError> {
-    let is_lost = cx.with_webgl(this, |context| context.is_lost());
-    Ok((!is_lost).then(Vec::new))
-}
-
-pub(crate) fn get_extension<'gc>(
-    _: &ApiCx<'_, 'gc>,
-    _: Context<'gc>,
-    _name: &str,
-) -> Result<(), ApiError> {
-    Ok(())
-}
-
 pub(crate) fn get_error<'gc>(cx: &ApiCx<'_, 'gc>, this: Context<'gc>) -> Result<u32, ApiError> {
     Ok(cx.with_webgl(this, webgl::Context::take_error))
 }
@@ -224,12 +216,19 @@ pub(crate) fn get_parameter<'gc>(
         gl::RENDERBUFFER_BINDING => cx.webgl_bound(this, WebGlBinding::Renderbuffer),
         gl::TEXTURE_BINDING_2D => bound_texture(cx, this, WebGlTextureTarget::Flat),
         gl::TEXTURE_BINDING_CUBE_MAP => bound_texture(cx, this, WebGlTextureTarget::Cube),
+        gl::VERTEX_ARRAY_BINDING if has_extension(cx, this, Extension::OesVertexArrayObject) => {
+            cx.webgl_vertex_array(this)
+        }
         _ => {
             let parameter = cx.with_webgl(this, |context| context.parameter(name));
             return Ok(WebGlParameterRet::Value(parameter));
         }
     };
     Ok(object_or_null(cx, this, bound))
+}
+
+fn has_extension<'gc>(cx: &ApiCx<'_, 'gc>, this: Context<'gc>, extension: Extension) -> bool {
+    cx.with_webgl(this, |context| context.has_extension(extension))
 }
 
 /// That of the unit that is active.
@@ -264,16 +263,17 @@ pub(crate) fn is_enabled<'gc>(
     Ok(cx.with_webgl(this, |context| context.is_enabled(capability)))
 }
 
-/// The members that take numbers and have OpenGL ES' function called with them.
+/// The members that take numbers and have OpenGL ES' function called with them: a context's,
+/// and some of extensions.
 macro_rules! plain_members {
     ($($name:ident = $function:ident($($argument:ident: $kind:ty),*);)*) => {$(
         pub(crate) fn $function<'gc>(
             cx: &ApiCx<'_, 'gc>,
-            this: Context<'gc>,
+            this: impl OfContext<'gc>,
             $($argument: $kind),*
         ) -> Result<(), ApiError> {
             let plain = Plain::$name { $($argument),* };
-            cx.with_webgl(this, |context| context.plain(plain));
+            cx.with_webgl(this.context(cx), |context| context.plain(plain));
             Ok(())
         }
     )*};
@@ -444,7 +444,7 @@ pub(crate) fn vertex_attrib_pointer<'gc>(
         fail(cx, this, gl::INVALID_OPERATION);
         return Ok(());
     }
-    cx.set_webgl_attribute(this, index, buffer);
+    cx.set_webgl_attribute(this, index, buffer, normalized);
     let command = Command::VertexAttribPointer {
         index,
         size,
@@ -477,6 +477,17 @@ pub(crate) fn get_vertex_attrib<'gc>(
         let is_one = cx.with_webgl(this, |context| context.has_attribute(index));
         let buffer = is_one.then(|| cx.webgl_attribute_buffer(this, index));
         return Ok(object_or_null(cx, this, buffer.flatten()));
+    }
+    if name == gl::VERTEX_ATTRIB_ARRAY_NORMALIZED {
+        let is_one = cx.with_webgl(this, |context| {
+            context.has_attribute(index) && !context.is_lost()
+        });
+        let parameter = if is_one {
+            Parameter::Bool(cx.is_webgl_attribute_normalized(this, index))
+        } else {
+            Parameter::None
+        };
+        return Ok(WebGlParameterRet::Value(parameter));
     }
     let parameter = cx.with_webgl(this, |context| context.attribute_parameter(index, name));
     Ok(WebGlParameterRet::Value(parameter))

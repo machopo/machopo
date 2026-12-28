@@ -1,3 +1,4 @@
+mod extension;
 mod framebuffer;
 mod program;
 mod texture;
@@ -6,7 +7,7 @@ use std::sync::{Mutex, MutexGuard};
 
 use protocol::BoundedVec;
 use protocol::webgl::{
-    ActiveInfo, BufferId, Log, Numbers, Pixels, PixelsOf, WebGlContextId, commands,
+    ActiveInfo, BufferId, Log, Numbers, Pixels, PixelsOf, Text, WebGlContextId, commands,
 };
 
 use super::*;
@@ -25,9 +26,17 @@ struct Process {
     /// What a program has: by its name, its type, how many of it there are, and where.
     uniforms: Vec<(&'static str, u32, i32, i32)>,
     fails_to_compile: bool,
+    /// Whether what it compiles and links is there yet.
+    is_done: bool,
     /// How large what is drawn to is, if its pixels can be read.
     drawn: Option<[i32; 2]>,
     is_lost: bool,
+}
+
+/// Those that a command has as bytes.
+fn numbers(bytes: &[u8]) -> impl Iterator<Item = u32> {
+    let of_each = bytes.as_chunks().0.iter();
+    of_each.map(|number| u32::from_ne_bytes(*number))
 }
 
 /// A page's pixels as text: how many bytes, and the first and the last, if they are many.
@@ -109,6 +118,49 @@ impl Gpu for Fake {
             Command::BufferSubData { offset, data, .. } => {
                 format!("BufferSubData {offset} {}", data.len())
             }
+            Command::BlocksBefore(blocks) => format!("BlocksBefore {}", seen(&blocks)),
+            Command::CompressedTexImage2D {
+                level,
+                internal_format,
+                width,
+                height,
+                border,
+                blocks,
+                ..
+            } => {
+                let blocks = seen(&blocks);
+                format!(
+                    "CompressedTexImage2D {level} {internal_format:#x} [{width}, {height}] {border} {blocks}"
+                )
+            }
+            Command::CompressedTexSubImage2D {
+                level,
+                x,
+                y,
+                width,
+                height,
+                format,
+                blocks,
+                ..
+            } => {
+                let blocks = seen(&blocks);
+                format!(
+                    "CompressedTexSubImage2D {level} [{x}, {y}] [{width}, {height}] {format:#x} {blocks}"
+                )
+            }
+            Command::MultiDraw {
+                mode,
+                kind,
+                is_instanced,
+                draws,
+            } => {
+                let draws: Vec<i32> = numbers(&draws).map(u32::cast_signed).collect();
+                format!("MultiDraw {mode} {kind:?} {is_instanced} {draws:?}")
+            }
+            Command::DrawBuffers { buffers } => {
+                let buffers: Vec<u32> = numbers(&buffers).collect();
+                format!("DrawBuffers {buffers:x?}")
+            }
             Command::TexImage2D {
                 part,
                 width,
@@ -160,6 +212,8 @@ impl Gpu for Fake {
             }
             Question::Pixels(which) => Answer::Pixels(pixels(which, process.drawn)),
             Question::IsEnabled(capability) => Answer::IsEnabled(capability == gl::BLEND),
+            Question::IsCompiled(_) | Question::IsLinked(_) => Answer::IsDone(process.is_done),
+            Question::Text(which) => Answer::Text(Text::new(&format!("{which:?}"))),
             Question::Compiled(_) => Answer::Compiled(Compiled {
                 is_ok,
                 log: Log::new("said"),
@@ -188,17 +242,22 @@ const PICTURE: WebGlPictureId = WebGlPictureId {
     number: 9,
 };
 
-const CREATED: Created = Created {
-    limits: Limits {
-        aliased_point_size_range: [1.0, 100.5],
-        max_texture_size: 2048,
-        max_renderbuffer_size: 2048,
-        max_viewport_dims: [2048; 2],
-        max_vertex_attribs: 16,
-        ..Limits::LEAST
-    },
-    is_antialiased: false,
-};
+/// It can have all that there is beyond WebGL, and has nothing of that.
+fn created() -> Created {
+    Created {
+        limits: Limits {
+            aliased_point_size_range: [1.0, 100.5],
+            max_texture_size: 2048,
+            max_renderbuffer_size: 2048,
+            max_viewport_dims: [2048; 2],
+            max_vertex_attribs: 16,
+            ..Limits::LEAST
+        },
+        extensions: Extension::ALL.iter().copied().collect(),
+        has_astc_hdr: false,
+        is_antialiased: false,
+    }
+}
 
 const ATTRIBUTES: Attributes = Attributes {
     alpha: true,
@@ -222,7 +281,7 @@ const MAX_VIEWPORT_DIMS: u32 = 0x0D3A;
 fn context() -> (Context, Fake) {
     let gpu = Fake::default();
     let near = Box::new(gpu.clone());
-    let context = Context::new(near, WebGlVersion::One, CREATED, ATTRIBUTES, CANVAS);
+    let context = Context::new(near, WebGlVersion::One, created(), ATTRIBUTES, CANVAS);
     (context, gpu)
 }
 
@@ -304,7 +363,7 @@ fn it_is_as_large_as_its_canvas() {
     assert_eq!(resized(&mut context, 5000, 7), is_now(2048, 7));
     let near = Box::new(gpu.clone());
     let size = Size::new(0, 5000);
-    let other = Context::new(near, WebGlVersion::Two, CREATED, ATTRIBUTES, size);
+    let other = Context::new(near, WebGlVersion::Two, created(), ATTRIBUTES, size);
     assert_eq!(other.size(), Size::new(1, 2048));
     gpu.process().is_lost = true;
     assert!(context.is_lost_now());
@@ -439,7 +498,7 @@ fn it_has_smooth_edges_if_they_were_asked_for_and_there_are_any() {
     for is_antialiased in [false, true] {
         let created = Created {
             is_antialiased,
-            ..CREATED
+            ..created()
         };
         let gpu = Box::new(Fake::default());
         let context = Context::new(gpu, WebGlVersion::One, created, asked, CANVAS);
@@ -542,7 +601,7 @@ fn an_answer_to_something_else_is_the_contexts_end() {
             None
         }
         fn ask(&self, _: Question) -> Option<Answer> {
-            Some(Answer::Created(CREATED))
+            Some(Answer::Created(created()))
         }
         fn is_lost(&self) -> bool {
             false
@@ -565,7 +624,7 @@ fn an_answer_to_something_else_is_the_contexts_end() {
     ];
     for ask in ask {
         let gpu = Box::new(Confused);
-        let mut context = Context::new(gpu, WebGlVersion::One, CREATED, ATTRIBUTES, CANVAS);
+        let mut context = Context::new(gpu, WebGlVersion::One, created(), ATTRIBUTES, CANVAS);
         ask(&mut context);
         assert!(context.is_lost());
     }
