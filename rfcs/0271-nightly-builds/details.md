@@ -2,7 +2,7 @@
 
 這份是 `README.md` 的補充，放支撐它的細節。`README.md` 裡的結論和決定以那邊為準，這裡不重複。沒有讀到直接證據、也沒有試過的標【推論】。網頁上的資料都是 2026-12-26 讀的。
 
-## 現況
+## 開始時的情況
 
 2026-12-26，`946beb0c`：
 
@@ -51,7 +51,7 @@ Notarization 要求 hardened runtime（Apple 的「Notarizing macOS software bef
 - renderer 和 GPU process 是同一個執行檔再開一次，所以 entitlement 是共用的。Chromium 是分成好幾個 helper app，各給各的：renderer 和 GPU 的只有 `allow-jit`，主程式沒有這一類的（2026-12-28 看的 `chrome/app/*.plist`）。
 - 沒有簽章的下載檔原本沒有 hardened runtime，什麼都不擋；所以兩個都給也比原本的嚴。
 - **試跑時踩到的**：第一次的腳本對 wasm 腳本那一頁只看有沒有截到圖，四種都「成功」。看 log 才發現 renderer 被 signal 9 結束，截到的是「This page crashed」。
-- 沒有試：真的 Developer ID、notarization、硬體解碼、`.app` 裡面。
+- 之後用真的 Developer ID 簽、公證過，在 `.app` 裡面跑也一樣（`progress.md`）。沒有試的只剩用顯示卡解影片。
 
 ## Windows 的 console
 
@@ -59,7 +59,7 @@ Notarization 要求 hardened runtime（Apple 的「Notarizing macOS software bef
 
 | | 檔案總管 | PowerShell |
 | --- | --- | --- |
-| console 程式（現在） | 有 console | 都印得出來，等它結束 |
+| console 程式（原本） | 有 console | 都印得出來，等它結束 |
 | 視窗程式 | 沒有 | 什麼都沒有，不等它結束 |
 | 視窗程式，啟動時 `AttachConsole` | 沒有 | 自己印的有，子 process 的沒有；不等它結束，之後印的接在提示字元後面 |
 | console 程式，啟動時 `FreeConsole` 再 `AttachConsole`（Servo） | 先有再關掉；子 process 開不起來 | 都印得出來，等它結束 |
@@ -75,10 +75,10 @@ Notarization 要求 hardened runtime（Apple 的「Notarizing macOS software bef
 ## 沒有簽章時會怎樣
 
 - **macOS**：Apple Silicon 的執行檔一定要有簽章，連結器會自動加 ad-hoc 的。macOS 15 起，按住 Control 點「打開」不能再略過 Gatekeeper，要到「系統設定 → 隱私權與安全性」放行。`.app` 整包也要重新 ad-hoc 簽過，不然可能說「已損毀」、連放行的按鈕都沒有【推論】。
-- **Keychain**：`os_crypt` 的主金鑰在 Keychain 裡，系統照程式的簽章決定誰能讀。ad-hoc 的沒有開發者的身分，只認得那一個檔案，所以每次更新後多半會再問一次【推論】。第 2 段用兩個不同的 build、自己的 `--user-data-dir` 和另外的登入帳號確認，不要用平常的 profile。
+- **Keychain**：`os_crypt` 的主金鑰在 Keychain 裡，系統照程式的簽章決定誰能讀。ad-hoc 的沒有開發者的身分，只認得那一個檔案，所以每次更新後多半會再問一次【推論】。簽了之後每天都是同一個身分，應該不會【推論】。
 - **Windows**：SmartScreen 會警告沒有簽章的程式，要選「其他資訊」再選「仍要執行」。沒有簽章時信譽跟著每一個檔案算，每天的新檔案都從零開始。
 - **Windows 的 Smart App Control**（Windows 11，開著的時候）：微軟的服務不認得、又沒有簽章的程式直接擋下來，不能只放行一個，只能把整個功能關掉。它看每一個執行檔，不只是下載回來的。簽章有效就准它跑。
-- **renderer 的 sandbox**：renderer 只載入 Microsoft 簽章的 DLL（`docs/limitations.md`），一起附的 C runtime 是 Microsoft 簽的，應該沒事【推論】，第 2 段要試。
+- **renderer 的 sandbox**：renderer 只載入 Microsoft 簽章的 DLL（`docs/limitations.md`），一起附的 C runtime 是 Microsoft 簽的，試過沒事。
 
 ## macOS 的簽章和 notarization
 
@@ -103,7 +103,7 @@ Notarization 要求 hardened runtime（Apple 的「Notarizing macOS software bef
 
 ## Windows 的簽章
 
-2026-12-28 查的。個人、每天自動簽一個檔案（`machopo.exe`；C runtime 是 Microsoft 簽的）：
+沒有做，列為之後的可能（已決定的事項第 10 條）。2026-12-28 查的。個人、每天自動簽一個檔案（`machopo.exe`；C runtime 是 Microsoft 簽的）：
 
 | | 每天自動簽 | 一年 | 結論 |
 | --- | --- | --- | --- |
