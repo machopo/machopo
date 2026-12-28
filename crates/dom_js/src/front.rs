@@ -2388,6 +2388,45 @@ impl<'a, 's, 'i, 'r, A: CallArgs<'s>> Scoped<'a, 's, 'i, 'r, A> {
         self.rv().set(array.into());
     }
 
+    pub(crate) fn finish_new_typed_array(&mut self, array: dom_api::typed::NewTypedArray) {
+        use dom_api::typed::NewTypedArray;
+        let (bytes, len): (Vec<u8>, _) = match &array {
+            NewTypedArray::Float32(all) => (
+                all.iter().flat_map(|n| n.to_ne_bytes()).collect(),
+                all.len(),
+            ),
+            NewTypedArray::Int32(all) => (
+                all.iter().flat_map(|n| n.to_ne_bytes()).collect(),
+                all.len(),
+            ),
+            NewTypedArray::Uint32(all) => (
+                all.iter().flat_map(|n| n.to_ne_bytes()).collect(),
+                all.len(),
+            ),
+        };
+        let scope = self.scope.scope();
+        let buffer = bindings::new_array_buffer(scope, &bytes);
+        let array: Option<v8::Local<'_, v8::Value>> = match array {
+            NewTypedArray::Float32(_) => {
+                v8::Float32Array::new(scope, buffer, 0, len).map(Into::into)
+            }
+            NewTypedArray::Int32(_) => v8::Int32Array::new(scope, buffer, 0, len).map(Into::into),
+            NewTypedArray::Uint32(_) => v8::Uint32Array::new(scope, buffer, 0, len).map(Into::into),
+        };
+        self.rv()
+            .set(array.expect("an array of its backing buffer's length"));
+    }
+
+    pub(crate) fn finish_booleans(&mut self, booleans: Vec<bool>) {
+        let scope = self.scope.scope();
+        let values: Vec<v8::Local<'_, v8::Value>> = booleans
+            .iter()
+            .map(|&is| v8::Boolean::new(scope, is).into())
+            .collect();
+        let array = v8::Array::new_with_elements(scope, &values);
+        self.rv().set(array.into());
+    }
+
     pub(crate) fn finish_new_float32_array(&mut self, values: [f32; 16]) {
         let mut bytes = Vec::with_capacity(64);
         for v in values {

@@ -2474,6 +2474,14 @@ impl<'s, K: InfoKind<'s>> Front for InfoFront<'s, K> {
         self.with_scoped(|scoped| scoped.finish_new_uint8_array(bytes));
     }
 
+    fn finish_new_typed_array(&mut self, array: dom_api::typed::NewTypedArray) {
+        self.with_scoped(|scoped| scoped.finish_new_typed_array(array));
+    }
+
+    fn finish_booleans(&mut self, booleans: Vec<bool>) {
+        self.with_scoped(|scoped| scoped.finish_booleans(booleans));
+    }
+
     fn finish_new_float32_array(&mut self, values: [f32; 16]) {
         self.with_scoped(|scoped| scoped.finish_new_float32_array(values));
     }

@@ -11,14 +11,98 @@ use super::context::{Over, lost};
 use super::{Picture, Pictures};
 use crate::display::SharedImageHandle;
 
+/// How many samples a pixel has where the page wants smooth edges: as many as with the
+/// other engines, or as many as there can be.
+const SAMPLES: i32 = 4;
+
 pub(super) struct DrawingBuffer {
     attributes: DrawingBufferAttributes,
     limits: Limits,
-    /// Attached to a framebuffer of its own, which is always the one that is bound.
-    picture: Picture,
+    size: Size,
     pictures: Pictures,
-    /// What the page clears with.
-    clear_color: [f32; 4],
+    /// Has the colors that are shown next.
+    picture: Picture,
+    /// What the page draws to: always the one that is bound.
+    framebuffer: u32,
+    /// The colors are drawn to these, if the page has several samples a pixel, and else to
+    /// the picture.
+    samples: Option<Samples>,
+    /// A renderbuffer with the depths and the stencils, or the one of them that the page
+    /// wants.
+    depth_stencil: Option<u32>,
+    /// Which of the colors the page has written.
+    color_mask: [bool; 4],
+}
+
+/// Several of each pixel, in a renderbuffer. The picture gets their mean once it is to be
+/// shown, by a framebuffer of its own.
+#[derive(Clone, Copy)]
+struct Samples {
+    count: i32,
+    renderbuffer: u32,
+    resolved: u32,
+}
+
+/// What decides how OpenGL clears, but for which colors are written.
+#[derive(Clone, Copy)]
+struct Clearing {
+    color: [f32; 4],
+    depth: f32,
+    stencil: i32,
+    is_depth_written: bool,
+    stencil_mask: u32,
+    has_scissors: bool,
+}
+
+impl Clearing {
+    /// As the page has it.
+    fn of(gl: &mut Current<'_>) -> Self {
+        let mut color = [0.0; 4];
+        let mut depth = [0.0];
+        gl.get_floats(gl::GL_COLOR_CLEAR_VALUE, &mut color);
+        gl.get_floats(gl::GL_DEPTH_CLEAR_VALUE, &mut depth);
+        let [depth] = depth;
+        let [stencil, is_depth_written, stencil_mask] = [
+            gl::GL_STENCIL_CLEAR_VALUE,
+            gl::GL_DEPTH_WRITEMASK,
+            gl::GL_STENCIL_WRITEMASK,
+        ]
+        .map(|name| integer(gl, name));
+        Self {
+            color,
+            depth,
+            stencil,
+            is_depth_written: is_depth_written != 0,
+            stencil_mask: stencil_mask.cast_unsigned(),
+            has_scissors: gl.is_enabled(gl::GL_SCISSOR_TEST),
+        }
+    }
+
+    fn set(self, gl: &mut Current<'_>) {
+        let [red, green, blue, alpha] = self.color;
+        gl.clear_color(red, green, blue, alpha);
+        gl.clear_depth(self.depth);
+        gl.clear_stencil(self.stencil);
+        gl.depth_mask(self.is_depth_written);
+        // What is cleared goes by this one, whichever way things face.
+        gl.stencil_mask_separate(gl::GL_FRONT, self.stencil_mask);
+        set_scissors(gl, self.has_scissors);
+    }
+}
+
+fn set_scissors(gl: &mut Current<'_>, are_on: bool) {
+    if are_on {
+        gl.enable(gl::GL_SCISSOR_TEST);
+    } else {
+        gl.disable(gl::GL_SCISSOR_TEST);
+    }
+}
+
+fn integer(gl: &mut Current<'_>, name: u32) -> i32 {
+    let mut integer = [0];
+    gl.get_integers(name, &mut integer);
+    let [integer] = integer;
+    integer
 }
 
 impl DrawingBuffer {
@@ -31,31 +115,56 @@ impl DrawingBuffer {
         size: Size,
     ) -> Result<Self, Over> {
         let size = limits.drawing_buffer(size);
+        gl.enable_drawing_buffers();
         let picture = pictures.next(gl, size).map_err(lost)?;
+        let count = if attributes.antialias {
+            integer(gl, gl::GL_MAX_SAMPLES).min(SAMPLES)
+        } else {
+            0
+        };
+        let samples = (count > 1).then(|| Samples {
+            count,
+            renderbuffer: gl.create_renderbuffer(),
+            resolved: gl.create_framebuffer(),
+        });
+        let has_more = attributes.depth || attributes.stencil;
+        let depth_stencil = has_more.then(|| gl.create_renderbuffer());
         let framebuffer = gl.create_framebuffer();
         gl.bind_framebuffer(gl::GL_FRAMEBUFFER, framebuffer);
         // All of it, as OpenGL begins with what a context is made with.
         gl.viewport(0, 0, side(size.width), side(size.height));
+        gl.scissor(0, 0, side(size.width), side(size.height));
         let this = Self {
             attributes,
             limits,
-            picture,
+            size,
             pictures,
-            clear_color: [0.0; 4],
+            picture,
+            framebuffer,
+            samples,
+            depth_stencil,
+            color_mask: [true; 4],
         };
+        this.make_room(gl);
         this.draw_to_picture(gl)?;
         this.clear(gl);
         Ok(this)
     }
 
+    /// Whether a pixel has several samples.
+    pub(super) fn is_antialiased(&self) -> bool {
+        self.samples.is_some()
+    }
+
     /// The canvas is of `size` now, with nothing on it. The viewport stays as the page has
     /// it.
     pub(super) fn resize(&mut self, gl: &mut Current<'_>, size: Size) -> Result<(), Over> {
-        let size = self.limits.drawing_buffer(size);
-        let next = self.pictures.next(gl, size).map_err(lost)?;
+        self.size = self.limits.drawing_buffer(size);
+        let next = self.pictures.next(gl, self.size).map_err(lost)?;
         // Nobody has seen it.
         let last = replace(&mut self.picture, next);
         gl.delete_texture(last.texture());
+        self.make_room(gl);
         self.draw_to_picture(gl)?;
         self.clear(gl);
         Ok(())
@@ -64,10 +173,11 @@ impl DrawingBuffer {
     /// What the page drew till now, for Viz to show, and it goes on with another picture.
     /// None if Viz has lost the device that it is on.
     pub(super) fn show(&mut self, gl: &mut Current<'_>) -> Result<Option<SharedImageHandle>, Over> {
-        let size = self.picture.size();
-        let next = self.pictures.next(gl, size).map_err(lost)?;
-        if self.attributes.is_preserved {
-            let (width, height) = (side(size.width), side(size.height));
+        let next = self.pictures.next(gl, self.size).map_err(lost)?;
+        if let Some(samples) = self.samples {
+            self.resolve(gl, samples);
+        } else if self.attributes.is_preserved {
+            let (width, height) = (side(self.size.width), side(self.size.height));
             gl.copy_texture(self.picture.texture(), next.texture(), width, height);
         }
         let drawn = replace(&mut self.picture, next);
@@ -79,14 +189,57 @@ impl DrawingBuffer {
         Ok(shown)
     }
 
-    /// The page clears with `color` from now on.
-    pub(super) fn set_clear_color(&mut self, gl: &mut Current<'_>, color: [f32; 4]) {
-        self.clear_color = color;
-        let [red, green, blue, alpha] = color;
-        gl.clear_color(red, green, blue, alpha);
+    /// The page has `mask` of the colors written from now on.
+    pub(super) fn set_color_mask(&mut self, gl: &mut Current<'_>, mask: [bool; 4]) {
+        self.color_mask = mask;
+        self.mask_colors(gl);
     }
 
+    /// What the page is told `name` is, where what it is here is none of its doing.
+    pub(super) fn integers(&self, name: u32) -> Option<Vec<i32>> {
+        match name {
+            gl::GL_ALPHA_BITS if !self.attributes.alpha => Some(vec![0]),
+            gl::GL_COLOR_WRITEMASK => Some(self.color_mask.map(i32::from).to_vec()),
+            _ => None,
+        }
+    }
+
+    /// Gives the renderbuffers room for as many pixels as there are.
+    fn make_room(&self, gl: &mut Current<'_>) {
+        let bound = integer(gl, gl::GL_RENDERBUFFER_BINDING).cast_unsigned();
+        if let Some(Samples { renderbuffer, .. }) = self.samples {
+            self.attach(gl, gl::GL_COLOR_ATTACHMENT0, gl::GL_RGBA8, renderbuffer);
+        }
+        if let Some(renderbuffer) = self.depth_stencil {
+            let (attachment, format) = match self.attributes {
+                DrawingBufferAttributes { depth: false, .. } => {
+                    (gl::GL_STENCIL_ATTACHMENT, gl::GL_STENCIL_INDEX8)
+                }
+                DrawingBufferAttributes { stencil: false, .. } => {
+                    (gl::GL_DEPTH_ATTACHMENT, gl::GL_DEPTH_COMPONENT24)
+                }
+                _ => (gl::GL_DEPTH_STENCIL_ATTACHMENT, gl::GL_DEPTH24_STENCIL8),
+            };
+            self.attach(gl, attachment, format, renderbuffer);
+        }
+        gl.bind_renderbuffer(gl::GL_RENDERBUFFER, bound);
+    }
+
+    fn attach(&self, gl: &mut Current<'_>, attachment: u32, format: u32, renderbuffer: u32) {
+        let target = gl::GL_RENDERBUFFER;
+        let (width, height) = (side(self.size.width), side(self.size.height));
+        let samples = self.samples.map_or(0, |samples| samples.count);
+        gl.bind_renderbuffer(target, renderbuffer);
+        gl.renderbuffer_storage_multisample(target, samples, format, width, height);
+        gl.framebuffer_renderbuffer(gl::GL_FRAMEBUFFER, attachment, target, renderbuffer);
+    }
+
+    /// Has what the page draws from now on go to the picture, sooner or later. An error if
+    /// it can't draw at all.
     fn draw_to_picture(&self, gl: &mut Current<'_>) -> Result<(), Over> {
+        if let Some(Samples { resolved, .. }) = self.samples {
+            gl.bind_framebuffer(gl::GL_FRAMEBUFFER, resolved);
+        }
         gl.framebuffer_texture_2d(
             gl::GL_FRAMEBUFFER,
             gl::GL_COLOR_ATTACHMENT0,
@@ -94,25 +247,57 @@ impl DrawingBuffer {
             self.picture.texture(),
             0,
         );
-        match gl.check_framebuffer_status(gl::GL_FRAMEBUFFER) {
-            gl::GL_FRAMEBUFFER_COMPLETE => Ok(()),
-            status => Err(lost(format!("nothing can be drawn: {status:#x}"))),
+        is_complete(gl)?;
+        if self.samples.is_some() {
+            gl.bind_framebuffer(gl::GL_FRAMEBUFFER, self.framebuffer);
+            is_complete(gl)?;
         }
+        Ok(())
     }
 
-    /// Has nothing on the picture, whatever the page clears with. All that it can change
-    /// of how OpenGL clears is to be set here, and to be as it was afterwards.
+    /// Gives the picture the pixels of what the page drew. The page's framebuffer isn't the
+    /// one that is bound any more ([`Self::draw_to_picture`]).
+    fn resolve(&self, gl: &mut Current<'_>, Samples { resolved, .. }: Samples) {
+        let has_scissors = gl.is_enabled(gl::GL_SCISSOR_TEST);
+        gl.disable(gl::GL_SCISSOR_TEST);
+        gl.bind_framebuffer(gl::GL_DRAW_FRAMEBUFFER, resolved);
+        gl.resolve_framebuffer(side(self.size.width), side(self.size.height));
+        set_scissors(gl, has_scissors);
+    }
+
+    /// Has nothing on the canvas, whatever the page has set for how it draws and clears,
+    /// which is as it was afterwards.
     ///
     /// A canvas without alpha has one that is always 1, and that nothing writes: there is
     /// no format without that both devices can have.
     fn clear(&self, gl: &mut Current<'_>) {
-        let has_alpha = self.attributes.alpha;
-        gl.color_mask([true; 4]);
-        gl.clear_color(0.0, 0.0, 0.0, if has_alpha { 0.0 } else { 1.0 });
-        gl.clear(gl::GL_COLOR_BUFFER_BIT);
-        gl.color_mask([true, true, true, has_alpha]);
-        let [red, green, blue, alpha] = self.clear_color;
-        gl.clear_color(red, green, blue, alpha);
+        let pages = Clearing::of(gl);
+        let nothing = Clearing {
+            color: [0.0, 0.0, 0.0, if self.attributes.alpha { 0.0 } else { 1.0 }],
+            depth: 1.0,
+            stencil: 0,
+            is_depth_written: true,
+            stencil_mask: u32::MAX,
+            has_scissors: false,
+        };
+        nothing.set(gl);
+        gl.color_mask(true, true, true, true);
+        gl.clear(gl::GL_COLOR_BUFFER_BIT | gl::GL_DEPTH_BUFFER_BIT | gl::GL_STENCIL_BUFFER_BIT);
+        pages.set(gl);
+        self.mask_colors(gl);
+    }
+
+    fn mask_colors(&self, gl: &mut Current<'_>) {
+        let [red, green, blue, alpha] = self.color_mask;
+        gl.color_mask(red, green, blue, alpha && self.attributes.alpha);
+    }
+}
+
+/// An error if nothing can be drawn to the framebuffer that is bound.
+fn is_complete(gl: &mut Current<'_>) -> Result<(), Over> {
+    match gl.check_framebuffer_status(gl::GL_FRAMEBUFFER) {
+        gl::GL_FRAMEBUFFER_COMPLETE => Ok(()),
+        status => Err(lost(format!("nothing can be drawn: {status:#x}"))),
     }
 }
 
@@ -125,30 +310,66 @@ mod tests {
     use std::sync::Arc;
 
     use gfx::Color;
-    use protocol::webgl::{Answer, Data};
-    use protocol::webgl::{BufferId, Command, ProgramId, Question, ShaderId, WebGlVersion, push};
+    use gl_angle::Display;
+    use protocol::webgl::{
+        Answer, BufferId, Command, Created, Data, Plain, ProgramId, Question, ShaderId,
+        WebGlVersion, push,
+    };
 
     use super::super::context::Context;
     use super::super::pictures::tests::{SIZE, Viz};
     use super::super::tests::with_angle;
     use super::*;
-    use crate::wgpu_renderer::drawing_tests;
+    use crate::wgpu_renderer::{GpuSharedImages, drawing_tests};
 
     const CLEAR: Command<'_> = Command::Clear {
         mask: gl::GL_COLOR_BUFFER_BIT,
     };
 
     fn clear_color([red, green, blue, alpha]: [f32; 4]) -> Command<'static> {
-        Command::ClearColor {
+        Command::Plain(Plain::ClearColor {
             red,
             green,
             blue,
             alpha,
-        }
+        })
     }
 
     fn resize(Size { width, height }: Size) -> Command<'static> {
         Command::Resize { width, height }
+    }
+
+    fn new(
+        display: &mut Display,
+        images: &Arc<GpuSharedImages>,
+        version: WebGlVersion,
+        size: Size,
+        buffer: DrawingBufferAttributes,
+    ) -> (Context, Created) {
+        let made = Context::new(display, Arc::clone(images), version, size, buffer);
+        made.map_err(|over| format!("{over:?}")).unwrap()
+    }
+
+    fn run(display: &mut Display, context: &mut Context, commands: &[Command<'_>]) {
+        let mut batch = Vec::new();
+        for command in commands {
+            push(&mut batch, command).unwrap();
+        }
+        context.run(display, &batch).unwrap();
+    }
+
+    fn error(display: &mut Display, context: &mut Context) -> u32 {
+        match context.answer(display, Question::Error) {
+            Ok(Answer::Error(error)) => error,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    fn integers(display: &mut Display, context: &mut Context, name: u32) -> Vec<i32> {
+        match context.answer(display, Question::Integers(name)) {
+            Ok(Answer::Integers(integers)) => integers.to_vec(),
+            other => panic!("{other:?}"),
+        }
     }
 
     /// What a canvas of `size` shows whose context does each of `frames`.
@@ -161,18 +382,12 @@ mod tests {
     ) -> Vec<SharedImageHandle> {
         let images = Arc::clone(&viz.images);
         with_angle(move |display| {
-            let made = Context::new(display, images, version, size, buffer);
-            let (mut context, _) = made.map_err(|over| format!("{over:?}")).unwrap();
+            let (mut context, _) = new(display, &images, version, size, buffer);
             let shown = frames.into_iter().enumerate().map(|(frame, commands)| {
-                let mut batch = Vec::new();
-                for command in &commands {
-                    push(&mut batch, command).unwrap();
-                }
-                context.run(display, &batch).unwrap();
+                run(display, &mut context, &commands);
                 let shown = context.show(display).unwrap().unwrap();
-                let error = context.answer(display, Question::Error);
-                let none = Ok(Answer::Error(gl::GL_NO_ERROR));
-                assert_eq!(error, none, "{version:?} {buffer:?} {frame}");
+                let error = error(display, &mut context);
+                assert_eq!(error, gl::GL_NO_ERROR, "{version:?} {buffer:?} {frame}");
                 shown
             });
             shown.collect()
@@ -199,9 +414,12 @@ mod tests {
         let mut viz = Viz::new();
         let background = Color::rgb(0, 0, 200);
         let red = [0.5, 0.0, 0.0, 0.5];
-        for bits in 0..8 {
+        for bits in 0..16 {
             let buffer = DrawingBufferAttributes {
                 alpha: bits & 1 != 0,
+                depth: false,
+                stencil: false,
+                antialias: bits & 8 != 0,
                 premultiplied_alpha: bits & 2 != 0,
                 is_preserved: bits & 4 != 0,
             };
@@ -254,8 +472,9 @@ mod tests {
             let mut gl = display.make_current(&mut context).unwrap();
             let limits = Limits {
                 max_texture_size: 2048,
+                max_renderbuffer_size: 2048,
                 max_viewport_dims: [2048; 2],
-                max_vertex_attribs: 16,
+                ..Limits::LEAST
             };
             let attributes = DrawingBufferAttributes::default();
             let made = DrawingBuffer::new(&mut gl, pictures, attributes, limits, SIZE);
@@ -279,13 +498,46 @@ mod tests {
     fn what_is_drawn_lands_where_the_page_has_it() {
         let _gpu = drawing_tests::gpu();
         let mut viz = Viz::new();
+        let mut begin = triangles(&[[-1., -1., 0., 0.], [3., -1., 0., 0.], [-1., 3., 0., 0.]]);
+        let draw = triangle(0);
+        begin.push(draw);
+        // It begins with all of the canvas that it was made with.
+        let small = Size::new(20, 10);
+        for antialias in [false, true] {
+            let buffer = DrawingBufferAttributes {
+                antialias,
+                ..Default::default()
+            };
+            let frames = vec![begin.clone(), vec![resize(SIZE), draw], vec![draw]];
+            let shown = shown(&viz, WebGlVersion::One, buffer, small, frames);
+            assert_eq!(color(&mut viz, &shown[0], Color::WHITE), BLUE);
+            for image in &shown[1..] {
+                for (index, pixel) in viz.pixels_over(image, Color::WHITE).iter().enumerate() {
+                    let index = u32::try_from(index).unwrap();
+                    let (x, y) = (index % SIZE.width, index / SIZE.width);
+                    let is_drawn = x < small.width && y >= SIZE.height - small.height;
+                    let wanted = if is_drawn { BLUE } else { [255; 4] };
+                    assert_eq!(*pixel, wanted, "{x}, {y}");
+                }
+            }
+        }
+    }
+
+    const RED: [u8; 4] = [255, 0, 0, 255];
+    const BLUE: [u8; 4] = [0, 0, 255, 255];
+
+    /// Has triangles with these corners, each with its x, y, z and how red it is rather than
+    /// blue.
+    fn triangles(corners: &[[f32; 4]]) -> Vec<Command<'static>> {
         let (program, vertex, fragment) = (ProgramId(1), ShaderId(1), ShaderId(2));
-        let at = "attribute vec2 at; void main() { gl_Position = vec4(at, 0.0, 1.0); }";
-        let blue = "void main() { gl_FragColor = vec4(0.0, 0.0, 1.0, 1.0); }";
+        let at = "attribute vec4 at; varying lowp float red;
+            void main() { gl_Position = vec4(at.xyz, 1.0); red = at.w; }";
+        let color = "varying lowp float red;
+            void main() { gl_FragColor = vec4(red, 0.0, 1.0 - red, 1.0); }";
         let mut begin = vec![Command::CreateProgram { program }];
         for (shader, kind, source) in [
             (vertex, gl::GL_VERTEX_SHADER, at),
-            (fragment, gl::GL_FRAGMENT_SHADER, blue),
+            (fragment, gl::GL_FRAGMENT_SHADER, color),
         ] {
             begin.extend([
                 Command::CreateShader { shader, kind },
@@ -294,9 +546,11 @@ mod tests {
                 Command::AttachShader { program, shader },
             ]);
         }
-        // More than all of what the viewport has.
-        let corners = [-1f32, -1., 3., -1., -1., 3.].map(f32::to_ne_bytes);
-        let corners = Data(corners.as_flattened().to_vec().leak());
+        let corners: Vec<u8> = corners
+            .as_flattened()
+            .iter()
+            .flat_map(|number| number.to_ne_bytes())
+            .collect();
         let (target, buffer) = (gl::GL_ARRAY_BUFFER, BufferId(1));
         begin.extend([
             Command::LinkProgram { program },
@@ -310,41 +564,245 @@ mod tests {
             },
             Command::BufferDataFrom {
                 target,
-                data: corners,
+                data: Data(corners.leak()),
                 usage: gl::GL_STATIC_DRAW,
             },
             Command::VertexAttribPointer {
                 index: 0,
-                size: 2,
+                size: 4,
                 kind: gl::GL_FLOAT,
                 normalized: false,
                 stride: 0,
                 offset: 0,
             },
-            Command::EnableVertexAttribArray { index: 0 },
+            Command::Plain(Plain::EnableVertexAttribArray { index: 0 }),
         ]);
-        let draw = Command::DrawArrays {
+        begin
+    }
+
+    /// Draws the one with this number.
+    fn triangle(number: i32) -> Command<'static> {
+        Command::DrawArrays {
             mode: gl::GL_TRIANGLES,
-            first: 0,
+            first: 3 * number,
             count: 3,
-        };
-        begin.push(draw);
-        // It begins with all of the canvas that it was made with.
-        let small = Size::new(20, 10);
-        let buffer = DrawingBufferAttributes::default();
-        let frames = vec![begin, vec![resize(SIZE), draw], vec![draw]];
-        let shown = shown(&viz, WebGlVersion::One, buffer, small, frames);
-        let blue = [0, 0, 255, 255];
-        assert_eq!(color(&mut viz, &shown[0], Color::WHITE), blue);
-        for image in &shown[1..] {
-            for (index, pixel) in viz.pixels_over(image, Color::WHITE).iter().enumerate() {
-                let index = u32::try_from(index).unwrap();
-                let (x, y) = (index % SIZE.width, index / SIZE.width);
-                let is_drawn = x < small.width && y >= SIZE.height - small.height;
-                let wanted = if is_drawn { blue } else { [255; 4] };
-                assert_eq!(*pixel, wanted, "{x}, {y}");
-            }
         }
+    }
+
+    const SAMPLES: u32 = 0x80A9;
+
+    /// A slanting edge has pixels that are partly covered: of a color between, where they
+    /// have several samples.
+    #[test]
+    fn edges_are_smooth_where_the_page_wants_them() {
+        let _gpu = drawing_tests::gpu();
+        with_angle(|display| {
+            let mut viz = Viz::new();
+            for (antialias, preserve) in [(false, false), (true, false), (true, true)] {
+                let buffer = DrawingBufferAttributes {
+                    antialias,
+                    is_preserved: preserve,
+                    ..Default::default()
+                };
+                for version in [WebGlVersion::One, WebGlVersion::Two] {
+                    let (mut context, created) = new(display, &viz.images, version, SIZE, buffer);
+                    assert_eq!(created.is_antialiased, antialias);
+                    let samples = integers(display, &mut context, SAMPLES);
+                    assert_eq!(samples, [if antialias { 4 } else { 0 }]);
+                    let half = [[-1., -1., 0., 0.], [1., -1., 0., 0.], [-1., 1., 0., 0.]];
+                    let mut begin = triangles(&half);
+                    begin.push(triangle(0));
+                    run(display, &mut context, &begin);
+                    let image = context.show(display).unwrap().unwrap();
+                    let pixels = viz.pixels_over(&image, Color::WHITE);
+                    let edge = |pixel: &&[u8; 4]| ![BLUE, [255; 4]].contains(*pixel);
+                    let edges = pixels.iter().filter(edge).count();
+                    assert_eq!(edges >= 37, antialias, "{edges}");
+                    assert!(pixels[36 * 61] == BLUE && pixels[60] == [255; 4]);
+                    // A frame that nothing is drawn in has the same or nothing.
+                    let image = context.show(display).unwrap().unwrap();
+                    let next = viz.pixels_over(&image, Color::WHITE);
+                    let nothing = vec![[255; 4]; pixels.len()];
+                    assert!(next == if preserve { pixels } else { nothing });
+                    assert_eq!(error(display, &mut context), gl::GL_NO_ERROR);
+                }
+            }
+        });
+    }
+
+    const DEPTH_TEST: u32 = 0x0B71;
+    const STENCIL_TEST: u32 = 0x0B90;
+
+    /// A canvas has a depth and a stencil where the page wants them, and what is in them
+    /// goes with the picture, or stays with it.
+    #[test]
+    fn a_canvas_has_the_depth_and_the_stencil_that_were_asked_for() {
+        let _gpu = drawing_tests::gpu();
+        with_angle(|display| {
+            let mut viz = Viz::new();
+            // All of the canvas in red, and in blue behind it.
+            let all = |z, red| [[-1., -1., z, red], [3., -1., z, red], [-1., 3., z, red]];
+            let mut begin = triangles(&[all(-0.5, 1.), all(0.5, 0.)].concat());
+            let on = |capability| Command::Plain(Plain::Enable { capability });
+            let off = |capability| Command::Plain(Plain::Disable { capability });
+            // What the page has written of them has no part in it.
+            let written = |is_written| {
+                let mask = if is_written { u32::MAX } else { 0 };
+                [
+                    Command::Plain(Plain::DepthMask { is_written }),
+                    Command::Plain(Plain::StencilMask { mask }),
+                ]
+            };
+            begin.extend([
+                // Where nothing is drawn yet, by the stencil.
+                Command::Plain(Plain::StencilFunc {
+                    function: 0x0202,
+                    reference: 0,
+                    mask: u32::MAX,
+                }),
+                Command::Plain(Plain::StencilOp {
+                    fail: 0x1E00,
+                    depth_fail: 0x1E00,
+                    depth_pass: 0x1E02,
+                }),
+            ]);
+            for bits in 0..32 {
+                let buffer = DrawingBufferAttributes {
+                    depth: bits & 1 != 0,
+                    stencil: bits & 2 != 0,
+                    antialias: bits & 4 != 0,
+                    is_preserved: bits & 8 != 0,
+                    ..Default::default()
+                };
+                let version = if bits & 16 != 0 {
+                    WebGlVersion::Two
+                } else {
+                    WebGlVersion::One
+                };
+                let (mut context, _) = new(display, &viz.images, version, SIZE, buffer);
+                let context = &mut context;
+                let mut has = |name| integers(display, context, name);
+                // `DEPTH_BITS` and `STENCIL_BITS`.
+                assert_eq!(has(0x0D56), [if buffer.depth { 24 } else { 0 }]);
+                assert_eq!(has(0x0D57), [if buffer.stencil { 8 } else { 0 }]);
+                run(display, context, &begin);
+                for (test, is_there) in [(DEPTH_TEST, buffer.depth), (STENCIL_TEST, buffer.stencil)]
+                {
+                    // Each begins with nothing drawn.
+                    run(
+                        display,
+                        context,
+                        &[resize(Size::new(9, 9)), resize(SIZE), on(test)],
+                    );
+                    run(display, context, &[triangle(0), triangle(1)]);
+                    run(display, context, &written(false));
+                    let image = context.show(display).unwrap().unwrap();
+                    run(display, context, &written(true));
+                    let wanted = if is_there { RED } else { BLUE };
+                    let seen = color(&mut viz, &image, Color::WHITE);
+                    assert_eq!(seen, wanted, "{version:?} {buffer:?} {test:#x}");
+                    run(display, context, &[triangle(1), off(test)]);
+                    let image = context.show(display).unwrap().unwrap();
+                    let is_behind = is_there && buffer.is_preserved;
+                    let wanted = if is_behind { RED } else { BLUE };
+                    let seen = color(&mut viz, &image, Color::WHITE);
+                    assert_eq!(seen, wanted, "{version:?} {buffer:?} {test:#x}, then");
+                }
+                assert_eq!(error(display, context), gl::GL_NO_ERROR);
+            }
+        });
+    }
+
+    /// Nor has what is done for the canvas any part in how the page draws after it.
+    #[test]
+    fn how_a_page_draws_has_no_part_in_what_is_done_for_its_canvas() {
+        let _gpu = drawing_tests::gpu();
+        with_angle(|display| {
+            let mut viz = Viz::new();
+            let sets = [
+                clear_color([1.0, 0.0, 0.0, 0.0]),
+                Command::Plain(Plain::ClearDepth { depth: 0.25 }),
+                Command::Plain(Plain::ClearStencil { stencil: 3 }),
+                CLEAR,
+                Command::ColorMask([false, true, false, true]),
+                Command::Plain(Plain::DepthMask { is_written: false }),
+                // `FRONT` and `BACK`.
+                Command::Plain(Plain::StencilMaskSeparate {
+                    face: 0x0404,
+                    mask: 0x8000_0001,
+                }),
+                Command::Plain(Plain::StencilMaskSeparate {
+                    face: 0x0405,
+                    mask: 2,
+                }),
+                Command::Plain(Plain::Scissor {
+                    x: 1,
+                    y: 2,
+                    width: 3,
+                    height: 4,
+                }),
+                Command::Plain(Plain::Enable {
+                    capability: gl::GL_SCISSOR_TEST,
+                }),
+            ];
+            let kept: [(u32, &[i32]); 8] = [
+                (gl::GL_COLOR_WRITEMASK, &[0, 1, 0, 1]),
+                (gl::GL_DEPTH_WRITEMASK, &[0]),
+                (gl::GL_STENCIL_CLEAR_VALUE, &[3]),
+                (gl::GL_STENCIL_WRITEMASK, &[0x8000_0001_u32.cast_signed()]),
+                // `STENCIL_BACK_WRITEMASK`, `SCISSOR_BOX` and `VIEWPORT`.
+                (0x8CA5, &[2]),
+                (0x0C10, &[1, 2, 3, 4]),
+                (0x0BA2, &[0, 0, 61, 37]),
+                (gl::GL_RENDERBUFFER_BINDING, &[0]),
+            ];
+            for bits in 0..8 {
+                let buffer = DrawingBufferAttributes {
+                    alpha: bits & 1 != 0,
+                    stencil: true,
+                    antialias: bits & 2 != 0,
+                    is_preserved: bits & 4 != 0,
+                    ..Default::default()
+                };
+                let version = WebGlVersion::One;
+                let (mut context, _) = new(display, &viz.images, version, SIZE, buffer);
+                let context = &mut context;
+                assert_eq!(integers(display, context, 0x0C10), [0, 0, 61, 37]);
+                run(display, context, &sets);
+                let nothing = if buffer.alpha {
+                    [255; 4]
+                } else {
+                    [0, 0, 0, 255]
+                };
+                // What it cleared with has no alpha, nor has the canvas, or what is over
+                // white is.
+                let red = if buffer.alpha { [255; 4] } else { RED };
+                let after = if buffer.is_preserved { red } else { nothing };
+                for (frame, wanted) in [red, after, after].into_iter().enumerate() {
+                    let image = context.show(display).unwrap().unwrap();
+                    let seen = color(&mut viz, &image, Color::WHITE);
+                    assert_eq!(seen, wanted, "{buffer:?} {frame}");
+                    for (name, wanted) in kept {
+                        assert_eq!(integers(display, context, name), wanted, "{name:#x}");
+                    }
+                    let is_on = Question::IsEnabled(gl::GL_SCISSOR_TEST);
+                    assert_eq!(context.answer(display, is_on), Ok(Answer::IsEnabled(true)));
+                    let mut floats = |name| match context.answer(display, Question::Floats(name)) {
+                        Ok(Answer::Floats(floats)) => floats.to_vec(),
+                        other => panic!("{other:?}"),
+                    };
+                    assert_eq!(floats(gl::GL_COLOR_CLEAR_VALUE), [1.0, 0.0, 0.0, 0.0]);
+                    assert_eq!(floats(gl::GL_DEPTH_CLEAR_VALUE), [0.25]);
+                }
+                // All of another size is clear as well.
+                run(display, context, &[resize(Size::new(9, 9)), resize(SIZE)]);
+                let image = context.show(display).unwrap().unwrap();
+                assert_eq!(color(&mut viz, &image, Color::WHITE), nothing);
+                let alpha = integers(display, context, gl::GL_ALPHA_BITS);
+                assert_eq!(alpha, [if buffer.alpha { 8 } else { 0 }]);
+                assert_eq!(error(display, context), gl::GL_NO_ERROR);
+            }
+        });
     }
 
     /// A canvas may be of any size: it has a picture of one that there can be.
@@ -376,13 +834,9 @@ mod tests {
                 is_preserved: true,
                 ..Default::default()
             };
-            let made = Context::new(display, images, WebGlVersion::One, SIZE, buffer);
-            let (mut context, _) = made.map_err(|over| format!("{over:?}")).unwrap();
-            let mut batch = Vec::new();
-            for command in [clear_color([1.0, 0.0, 0.0, 1.0]), CLEAR] {
-                push(&mut batch, &command).unwrap();
-            }
-            context.run(display, &batch).unwrap();
+            let (mut context, _) = new(display, &images, WebGlVersion::One, SIZE, buffer);
+            let red = clear_color([1.0, 0.0, 0.0, 1.0]);
+            run(display, &mut context, &[red, CLEAR]);
             let before = context.show(display).unwrap().unwrap();
             viz.lose_device(&before);
             assert!(context.show(display).unwrap().is_none());

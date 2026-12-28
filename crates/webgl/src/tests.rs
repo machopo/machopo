@@ -1,5 +1,6 @@
 use std::sync::{Mutex, MutexGuard};
 
+use protocol::BoundedVec;
 use protocol::webgl::{Attribute, BufferId, Log, WebGlContextId, commands};
 
 use super::*;
@@ -12,6 +13,9 @@ struct Process {
     told: Vec<Vec<String>>,
     asked: Vec<String>,
     errors: Vec<u32>,
+    /// What there is of each name that is asked for.
+    integers: Vec<i32>,
+    floats: Vec<f32>,
     fails_to_compile: bool,
     is_lost: bool,
 }
@@ -49,35 +53,39 @@ impl Gpu for Fake {
         (!process.is_lost).then_some(PICTURE)
     }
 
-    fn error(&self) -> Option<u32> {
+    fn ask(&self, question: Question) -> Option<Answer> {
         let mut process = self.process();
-        process.asked.push("error".into());
-        (!process.is_lost).then(|| process.errors.pop().unwrap_or(gl::NO_ERROR))
-    }
-
-    fn compiled(&self, shader: ShaderId) -> Option<Compiled> {
-        let mut process = self.process();
-        process.asked.push(format!("{shader:?}"));
-        (!process.is_lost).then(|| Compiled {
-            is_ok: !process.fails_to_compile,
-            log: Log::new("said"),
-        })
-    }
-
-    fn linked(&self, program: ProgramId) -> Option<Linked> {
-        let mut process = self.process();
-        process.asked.push(format!("{program:?}"));
-        let attribute = Attribute {
-            name: protocol::BoundedString::try_new("at").unwrap(),
-            kind: 0x8B50,
-            size: 1,
-            location: 3,
-        };
+        process.asked.push(format!("{question:?}"));
+        if process.is_lost {
+            return None;
+        }
         let is_ok = !process.fails_to_compile;
-        (!process.is_lost).then(|| Linked {
-            is_ok,
-            log: Log::default(),
-            attributes: protocol::BoundedVec::try_new(vec![attribute]).unwrap(),
+        Some(match question {
+            Question::Error => Answer::Error(process.errors.pop().unwrap_or(gl::NO_ERROR)),
+            Question::Integers(_) => {
+                Answer::Integers(BoundedVec::try_new(process.integers.clone()).unwrap())
+            }
+            Question::Floats(_) => {
+                Answer::Floats(BoundedVec::try_new(process.floats.clone()).unwrap())
+            }
+            Question::IsEnabled(capability) => Answer::IsEnabled(capability == gl::BLEND),
+            Question::Compiled(_) => Answer::Compiled(Compiled {
+                is_ok,
+                log: Log::new("said"),
+            }),
+            Question::Linked(_) => {
+                let attribute = Attribute {
+                    name: protocol::BoundedString::try_new("at").unwrap(),
+                    kind: 0x8B50,
+                    size: 1,
+                    location: 3,
+                };
+                Answer::Linked(Linked {
+                    is_ok,
+                    log: Log::default(),
+                    attributes: BoundedVec::try_new(vec![attribute]).unwrap(),
+                })
+            }
         })
     }
 
@@ -91,10 +99,16 @@ const PICTURE: WebGlPictureId = WebGlPictureId {
     number: 9,
 };
 
-const LIMITS: Limits = Limits {
-    max_texture_size: 2048,
-    max_viewport_dims: [2048; 2],
-    max_vertex_attribs: 16,
+const CREATED: Created = Created {
+    limits: Limits {
+        aliased_point_size_range: [1.0, 100.5],
+        max_texture_size: 2048,
+        max_renderbuffer_size: 2048,
+        max_viewport_dims: [2048; 2],
+        max_vertex_attribs: 16,
+        ..Limits::LEAST
+    },
+    is_antialiased: false,
 };
 
 const ATTRIBUTES: Attributes = Attributes {
@@ -111,10 +125,15 @@ const ATTRIBUTES: Attributes = Attributes {
 
 const CANVAS: Size = Size::new(300, 150);
 
+// Of its limits.
+const ALIASED_POINT_SIZE_RANGE: u32 = 0x846D;
+const MAX_TEXTURE_SIZE: u32 = 0x0D33;
+const MAX_VIEWPORT_DIMS: u32 = 0x0D3A;
+
 fn context() -> (Context, Fake) {
     let gpu = Fake::default();
     let near = Box::new(gpu.clone());
-    let context = Context::new(near, WebGlVersion::One, LIMITS, ATTRIBUTES, CANVAS);
+    let context = Context::new(near, WebGlVersion::One, CREATED, ATTRIBUTES, CANVAS);
     (context, gpu)
 }
 
@@ -193,7 +212,7 @@ fn it_is_as_large_as_its_canvas() {
     assert_eq!(resized(&mut context, 5000, 7), is_now(2048, 7));
     let near = Box::new(gpu.clone());
     let size = Size::new(0, 5000);
-    let other = Context::new(near, WebGlVersion::Two, LIMITS, ATTRIBUTES, size);
+    let other = Context::new(near, WebGlVersion::Two, CREATED, ATTRIBUTES, size);
     assert_eq!(other.size(), Size::new(1, 2048));
     gpu.process().is_lost = true;
     assert!(context.is_lost_now());
@@ -289,10 +308,159 @@ fn a_lost_context_does_nothing() {
     assert_eq!(context.source_of_shader(&shader), None);
     assert_eq!(context.compiled(&shader, |_| ()), None);
     assert_eq!(context.linked(&program, |_| ()), None);
+    for name in [gl::VERSION, MAX_TEXTURE_SIZE, gl::BLEND, 1] {
+        assert_eq!(context.parameter(name), Parameter::None);
+    }
+    assert!(!context.is_enabled(gl::BLEND) && !context.is_enabled(1));
+    assert_eq!(context.take_error(), gl::NO_ERROR);
     context.run(&Command::Flush);
     context.send();
     let process = gpu.process();
     assert!(process.told.is_empty() && process.asked.is_empty());
+}
+
+/// What a page asked for, it has where the GPU has it.
+#[test]
+fn it_has_smooth_edges_if_they_were_asked_for_and_there_are_any() {
+    let asked = Attributes {
+        antialias: true,
+        depth: true,
+        ..ATTRIBUTES
+    };
+    let buffer = asked.drawing_buffer();
+    assert!(buffer.antialias && buffer.depth && buffer.alpha);
+    assert!(!buffer.stencil && !buffer.is_preserved);
+    for is_antialiased in [false, true] {
+        let created = Created {
+            is_antialiased,
+            ..CREATED
+        };
+        let gpu = Box::new(Fake::default());
+        let context = Context::new(gpu, WebGlVersion::One, created, asked, CANVAS);
+        let has = Attributes {
+            antialias: is_antialiased,
+            ..asked
+        };
+        assert_eq!(context.attributes(), Some(has));
+    }
+}
+
+/// Each by the type that WebGL has for it; those that never change without asking.
+#[test]
+fn a_context_tells_its_numbers() {
+    let (mut context, gpu) = context();
+    let text = |text: &'static str| Parameter::Text(text.into());
+    for (name, wanted) in [
+        (gl::VERSION, text("WebGL 1.0 (OpenGL ES 2.0 Chromium)")),
+        (gl::VENDOR, text("WebKit")),
+        (MAX_TEXTURE_SIZE, Parameter::Number(2048)),
+        (MAX_VIEWPORT_DIMS, Parameter::Numbers(vec![2048; 2])),
+        (
+            ALIASED_POINT_SIZE_RANGE,
+            Parameter::Floats(vec![1.0, 100.5]),
+        ),
+        (gl::COMPRESSED_TEXTURE_FORMATS, Parameter::Enums(vec![])),
+    ] {
+        assert_eq!(context.parameter(name), wanted, "{name:#x}");
+    }
+    assert!(gpu.process().asked.is_empty());
+
+    context.run(&Command::Flush);
+    gpu.process().integers = vec![-1, 0, 3, 4];
+    gpu.process().floats = vec![0.5, 1.0];
+    for (name, wanted) in [
+        (gl::VIEWPORT, Parameter::Numbers(vec![-1, 0, 3, 4])),
+        (
+            gl::COLOR_WRITEMASK,
+            Parameter::Bools(vec![true, false, true, true]),
+        ),
+        (gl::DEPTH_WRITEMASK, Parameter::Bool(true)),
+        (gl::STENCIL_REF, Parameter::Number(-1)),
+        (gl::STENCIL_WRITEMASK, Parameter::Enum(u32::MAX)),
+        (gl::DEPTH_RANGE, Parameter::Floats(vec![0.5, 1.0])),
+        (gl::LINE_WIDTH, Parameter::Float(0.5)),
+    ] {
+        gpu.process().asked.clear();
+        assert_eq!(context.parameter(name), wanted, "{name:#x}");
+        let of = if matches!(name, gl::DEPTH_RANGE | gl::LINE_WIDTH) {
+            "Floats"
+        } else {
+            "Integers"
+        };
+        assert_eq!(gpu.process().asked, [format!("{of}({name})")]);
+    }
+    assert_eq!(gpu.told(), ["Flush"], "it goes before what is asked");
+    // ANGLE has more than WebGL.
+    gpu.process().asked.clear();
+    for name in [0x8D57, 0x92E0, 0] {
+        assert_eq!(context.parameter(name), Parameter::None);
+        assert_eq!(errors(&mut context), [gl::INVALID_ENUM]);
+    }
+    assert!(gpu.process().asked.is_empty());
+    // The GPU process hasn't one that it should.
+    gpu.process().integers.clear();
+    assert_eq!(context.parameter(gl::STENCIL_REF), Parameter::None);
+    assert!(!context.is_lost());
+}
+
+#[test]
+fn only_what_webgl_can_do_is_turned_on() {
+    let (mut context, gpu) = context();
+    assert!(context.is_enabled(gl::BLEND) && !context.is_enabled(gl::DITHER));
+    for capability in [gl::BLEND, gl::STENCIL_TEST, 0x92E0] {
+        context.plain(Plain::Enable { capability });
+        context.plain(Plain::Disable { capability });
+    }
+    assert!(!context.is_enabled(0x92E0));
+    assert_eq!(errors(&mut context), [gl::INVALID_ENUM]);
+    context.plain(Plain::CullFace { mode: 0x92E0 });
+    context.send();
+    let told = [
+        "Plain(Enable { capability: 3042 })",
+        "Plain(Disable { capability: 3042 })",
+        "Plain(Enable { capability: 2960 })",
+        "Plain(Disable { capability: 2960 })",
+        "Plain(CullFace { mode: 37600 })",
+    ];
+    assert_eq!(gpu.told(), told);
+}
+
+/// An answer to another question is of no more use than none.
+#[test]
+fn an_answer_to_something_else_is_the_contexts_end() {
+    struct Confused;
+    impl Gpu for Confused {
+        fn run(&self, _: BoundedBigBuffer<MAX_BATCH_BYTES>) {}
+        fn show(&self) -> Option<WebGlPictureId> {
+            None
+        }
+        fn ask(&self, _: Question) -> Option<Answer> {
+            Some(Answer::Created(CREATED))
+        }
+        fn is_lost(&self) -> bool {
+            false
+        }
+    }
+    let ask: [fn(&mut Context); 6] = [
+        |context| assert_eq!(context.take_error(), gl::CONTEXT_LOST_WEBGL),
+        |context| assert_eq!(context.parameter(gl::VIEWPORT), Parameter::None),
+        |context| assert_eq!(context.parameter(gl::LINE_WIDTH), Parameter::None),
+        |context| assert!(!context.is_enabled(gl::BLEND)),
+        |context| {
+            let shader = context.create_shader(gl::VERTEX_SHADER).unwrap();
+            assert_eq!(context.compiled(&shader, |_| ()), None);
+        },
+        |context| {
+            let program = context.create_program().unwrap();
+            assert_eq!(context.linked(&program, |_| ()), None);
+        },
+    ];
+    for ask in ask {
+        let gpu = Box::new(Confused);
+        let mut context = Context::new(gpu, WebGlVersion::One, CREATED, ATTRIBUTES, CANVAS);
+        ask(&mut context);
+        assert!(context.is_lost());
+    }
 }
 
 /// It is found out by whatever is asked, or sent.
@@ -421,7 +589,7 @@ fn a_shader_is_compiled_once_and_how_is_asked_once() {
     assert!(gpu.process().asked.is_empty());
     let is_ok = |context: &mut Context| context.compiled(&shader, |compiled| compiled.is_ok);
     assert_eq!([(); 2].map(|()| is_ok(&mut context)), [Some(true); 2]);
-    assert_eq!(gpu.process().asked, ["ShaderId(1)"]);
+    assert_eq!(gpu.process().asked, ["Compiled(ShaderId(1))"]);
     let told = gpu.told();
     assert_eq!(
         told[1],

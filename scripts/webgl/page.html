@@ -1,0 +1,28 @@
+<!DOCTYPE html>
+<meta charset="utf-8">
+<title>A page of Khronos' WebGL tests</title>
+<style>
+  html, body, iframe { margin: 0; border: 0; width: 100%; height: 100%; }
+  body { overflow: hidden; }
+</style>
+<body>
+<script>
+  // What the test in the frame says goes to its parent's `webglTestHarness`.
+  // Of what passed only the number is kept: a page says so up to 100,000 times.
+  const said = { passed: 0, skipped: 0, failed: 0, messages: [], finished: false };
+  window.webglTestHarness = {
+    reportResults(url, success, message, skipped) {
+      if (skipped) said.skipped++;
+      else if (success) said.passed++;
+      else {
+        said.failed++;
+        if (said.messages.length < 100) said.messages.push(String(message).slice(0, 1000));
+      }
+    },
+    notifyFinished() { said.finished = true; },
+  };
+  const frame = document.createElement('iframe');
+  // A script of the page that throws may end it without a word.
+  frame.src = 'tests/' + location.search.slice(1);
+  document.body.append(frame);
+</script>

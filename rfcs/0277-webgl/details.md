@@ -197,6 +197,7 @@ A 的兩個地方要小心：
 - 2026-12-23 的 commit `2b9666b`：`sdk/tests` 有 5,224 個檔案、約 21 MB，其中 3,069 頁 HTML（`conformance` 964、`conformance2` 1,186、`deqp` 885）。
 - 自己有一頁跑全部的（`webgl-conformance-tests.html`，網址可以選版本、包含和跳過哪些）；Chromium 是自己的腳本一頁一頁開，預期不過的列成清單。
 - 我們也一頁一頁開：一頁弄壞 GPU process 時不影響別的，`scripts/bench/common.py` 已經會開頁面和執行 JS。
+- 照它自己的清單，WebGL 1（測試的 1.0.4 版）是 940 頁。Chrome 160 在這台筆電上過 936 頁，76 秒（6 個同時）。沒過的四頁：`extensions/angle-instanced-arrays-out-of-bounds`（少一個錯誤）、`glsl/misc/shader-with-double-underscore`（比測試嚴格）、`offscreencanvas/methods` 和 `methods-worker`（worker 裡少了函式）。測試比 Chrome 160 的分支新，所以我們也不必每頁都過。
 
 ## 參考資料
 

@@ -7,12 +7,11 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use dom_api::{ClassicScript, EngineSettings, ScriptEngine};
-use protocol::webgl::{
-    Attribute, Log, MAX_BATCH_BYTES, ProgramId, ShaderId, WebGlContextId, commands,
-};
+use protocol::webgl::{Attribute, Log, MAX_BATCH_BYTES, WebGlContextId, commands};
 use protocol::{BoundedBigBuffer, BoundedString, BoundedVec};
 use webgl::{
-    Command, Compiled, DrawingBufferAttributes, Gpu, Limits, Linked, WebGlPictureId, WebGlVersion,
+    Answer, Command, Compiled, Created, DrawingBufferAttributes, Gpu, Limits, Linked, Question,
+    WebGlPictureId, WebGlVersion,
 };
 
 /// What the GPU process was told, and what it answers.
@@ -39,6 +38,7 @@ impl Gpu for Fake {
             Command::BufferSubData { offset, data, .. } => {
                 format!("BufferSubData {offset} {:?}", data.0)
             }
+            Command::Plain(plain) => format!("{plain:?}"),
             command => format!("{command:?}"),
         });
         let mut process = self.0.lock().unwrap();
@@ -57,31 +57,39 @@ impl Gpu for Fake {
         })
     }
 
-    fn error(&self) -> Option<u32> {
+    fn ask(&self, question: Question) -> Option<Answer> {
         let mut process = self.0.lock().unwrap();
-        (!process.is_lost).then(|| process.errors.pop().unwrap_or(0))
-    }
-
-    fn compiled(&self, _: ShaderId) -> Option<Compiled> {
-        let process = self.0.lock().unwrap();
-        (!process.is_lost).then(|| Compiled {
-            is_ok: !process.fails_to_compile,
-            log: Log::new("of a shader"),
-        })
-    }
-
-    fn linked(&self, _: ProgramId) -> Option<Linked> {
-        let process = self.0.lock().unwrap();
-        let attribute = Attribute {
-            name: BoundedString::try_new("at").unwrap(),
-            kind: 0x8B50,
-            size: 1,
-            location: 3,
-        };
-        (!process.is_lost).then(|| Linked {
-            is_ok: !process.fails_to_compile,
-            log: Log::new("of a program"),
-            attributes: BoundedVec::try_new(vec![attribute]).unwrap(),
+        if process.is_lost {
+            return None;
+        }
+        let is_ok = !process.fails_to_compile;
+        Some(match question {
+            Question::Error => Answer::Error(process.errors.pop().unwrap_or(0)),
+            Question::Integers(_) => {
+                Answer::Integers(BoundedVec::try_new(vec![-1, 0, 5, 6]).unwrap())
+            }
+            Question::Floats(_) => {
+                Answer::Floats(BoundedVec::try_new(vec![0.5, 0.0, 1.0, 0.25]).unwrap())
+            }
+            // `BLEND`.
+            Question::IsEnabled(capability) => Answer::IsEnabled(capability == 3042),
+            Question::Compiled(_) => Answer::Compiled(Compiled {
+                is_ok,
+                log: Log::new("of a shader"),
+            }),
+            Question::Linked(_) => {
+                let attribute = Attribute {
+                    name: BoundedString::try_new("at").unwrap(),
+                    kind: 0x8B50,
+                    size: 1,
+                    location: 3,
+                };
+                Answer::Linked(Linked {
+                    is_ok,
+                    log: Log::new("of a program"),
+                    attributes: BoundedVec::try_new(vec![attribute]).unwrap(),
+                })
+            }
         })
     }
 
@@ -136,15 +144,21 @@ impl dom_api::FrameLayout for Layout {
         version: WebGlVersion,
         size: gfx::Size,
         buffer: DrawingBufferAttributes,
-    ) -> Option<(Box<dyn Gpu>, Limits)> {
+    ) -> Option<(Box<dyn Gpu>, Created)> {
         let gpu = self.gpu.clone()?;
         gpu.0.lock().unwrap().created.push((version, size, buffer));
         let limits = Limits {
             max_texture_size: 2048,
-            max_viewport_dims: [2048; 2],
+            max_renderbuffer_size: 2048,
+            max_viewport_dims: [2048, 1024],
             max_vertex_attribs: 4,
+            ..Limits::LEAST
         };
-        Some((Box::new(gpu), limits))
+        let created = Created {
+            limits,
+            is_antialiased: buffer.antialias,
+        };
+        Some((Box::new(gpu), created))
     }
     fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
         self
@@ -283,7 +297,7 @@ fn a_contexts_attributes() {
     };
     assert_eq!(
         attributes(&mut page, "undefined"),
-        "alpha,true antialias,false depth,false desynchronized,false \
+        "alpha,true antialias,true depth,true desynchronized,false \
          failIfMajorPerformanceCaveat,false powerPreference,default premultipliedAlpha,true \
          preserveDrawingBuffer,false stencil,false"
     );
@@ -291,11 +305,12 @@ fn a_contexts_attributes() {
         attributes(
             &mut page,
             "{ alpha: false, failIfMajorPerformanceCaveat: true, premultipliedAlpha: 0,
+               antialias: false, depth: 0, desynchronized: true, stencil: true,
                powerPreference: 'low-power', preserveDrawingBuffer: 1, colorSpace: 'none' }"
         ),
         "alpha,false antialias,false depth,false desynchronized,false \
          failIfMajorPerformanceCaveat,true powerPreference,low-power premultipliedAlpha,false \
-         preserveDrawingBuffer,true stencil,false"
+         preserveDrawingBuffer,true stencil,true"
     );
     assert!(
         attributes(&mut page, "{ powerPreference: 'high-performance' }")
@@ -305,6 +320,9 @@ fn a_contexts_attributes() {
     let buffers: Vec<_> = created.into_iter().map(|(_, _, buffer)| buffer).collect();
     let as_asked_for = DrawingBufferAttributes {
         alpha: false,
+        depth: false,
+        stencil: true,
+        antialias: false,
         premultiplied_alpha: false,
         is_preserved: true,
     };
@@ -394,6 +412,142 @@ fn what_is_drawn() {
         "gl.clear(3); [gl.getError(), gl.getError()].join()",
         "1282,0",
         &["Clear { mask: 3 }"],
+    );
+}
+
+/// Those of OpenGL ES that take numbers alone.
+#[test]
+fn how_things_are_drawn() {
+    let mut page = Page::with_context();
+    for (call, told) in [
+        (
+            "blendColor(1, 2, 3, -NaN)",
+            "BlendColor { red: 1.0, green: 2.0, blue: 3.0, alpha: NaN }",
+        ),
+        (
+            "blendEquation(gl.FUNC_SUBTRACT)",
+            "BlendEquation { mode: 32778 }",
+        ),
+        (
+            "blendEquationSeparate(1, 2)",
+            "BlendEquationSeparate { rgb: 1, alpha: 2 }",
+        ),
+        (
+            "blendFunc(gl.ONE, 2)",
+            "BlendFunc { source: 1, destination: 2 }",
+        ),
+        (
+            "blendFuncSeparate(1, 2, 3, 4)",
+            "BlendFuncSeparate { source_rgb: 1, destination_rgb: 2, source_alpha: 3, destination_alpha: 4 }",
+        ),
+        ("clearDepth(0.5)", "ClearDepth { depth: 0.5 }"),
+        ("clearStencil(-1)", "ClearStencil { stencil: -1 }"),
+        (
+            "colorMask(1, '', {}, 0)",
+            "ColorMask([true, false, true, false])",
+        ),
+        ("cullFace(gl.BACK)", "CullFace { mode: 1029 }"),
+        ("depthFunc(gl.LEQUAL)", "DepthFunc { function: 515 }"),
+        ("depthMask(0)", "DepthMask { is_written: false }"),
+        ("depthRange(0, 0.5)", "DepthRange { near: 0.0, far: 0.5 }"),
+        ("disable(gl.DITHER)", "Disable { capability: 3024 }"),
+        ("enable(gl.DEPTH_TEST)", "Enable { capability: 2929 }"),
+        ("frontFace(gl.CW)", "FrontFace { mode: 2304 }"),
+        (
+            "hint(gl.GENERATE_MIPMAP_HINT, gl.NICEST)",
+            "Hint { target: 33170, mode: 4354 }",
+        ),
+        ("lineWidth(2)", "LineWidth { width: 2.0 }"),
+        (
+            "polygonOffset(1, -2)",
+            "PolygonOffset { factor: 1.0, units: -2.0 }",
+        ),
+        (
+            "sampleCoverage(0.5, true)",
+            "SampleCoverage { value: 0.5, inverts: true }",
+        ),
+        (
+            "scissor(-1, 2, 3, 4)",
+            "Scissor { x: -1, y: 2, width: 3, height: 4 }",
+        ),
+        (
+            "stencilFunc(gl.ALWAYS, -1, -1)",
+            "StencilFunc { function: 519, reference: -1, mask: 4294967295 }",
+        ),
+        (
+            "stencilFuncSeparate(1, 2, 3, 4)",
+            "StencilFuncSeparate { face: 1, function: 2, reference: 3, mask: 4 }",
+        ),
+        ("stencilMask(255)", "StencilMask { mask: 255 }"),
+        (
+            "stencilMaskSeparate(gl.FRONT, 1)",
+            "StencilMaskSeparate { face: 1028, mask: 1 }",
+        ),
+        (
+            "stencilOp(1, 2, 3)",
+            "StencilOp { fail: 1, depth_fail: 2, depth_pass: 3 }",
+        ),
+        (
+            "stencilOpSeparate(1, 2, 3, 4)",
+            "StencilOpSeparate { face: 1, fail: 2, depth_fail: 3, depth_pass: 4 }",
+        ),
+    ] {
+        page.does(&format!("gl.{call}"), "undefined", &[told]);
+    }
+    page.does(
+        "[gl.isEnabled(gl.BLEND), gl.isEnabled(gl.DITHER), gl.isEnabled(1), gl.getError()].join()",
+        "true,false,false,1280",
+        &[],
+    );
+}
+
+#[test]
+fn what_get_parameter_returns() {
+    let mut page = Page::with_context();
+    let tells = "var tells = name => {
+             const v = gl.getParameter(gl[name]);
+             return `${v?.constructor.name} ${v}`;
+         }; 0";
+    page.eval(tells);
+    for (name, told) in [
+        ("VERSION", "String WebGL 1.0 (OpenGL ES 2.0 Chromium)"),
+        ("MAX_VERTEX_ATTRIBS", "Number 4"),
+        ("MAX_VIEWPORT_DIMS", "Int32Array 2048,1024"),
+        ("ALIASED_LINE_WIDTH_RANGE", "Float32Array 1,1"),
+        ("COMPRESSED_TEXTURE_FORMATS", "Uint32Array "),
+        ("STENCIL_REF", "Number -1"),
+        ("STENCIL_VALUE_MASK", "Number 4294967295"),
+        ("DEPTH_CLEAR_VALUE", "Number 0.5"),
+        ("DEPTH_TEST", "Boolean true"),
+        ("COLOR_WRITEMASK", "Array true,false,true,true"),
+        ("SCISSOR_BOX", "Int32Array -1,0,5,6"),
+        ("COLOR_CLEAR_VALUE", "Float32Array 0.5,0,1,0.25"),
+        ("ARRAY_BUFFER_BINDING", "undefined null"),
+        ("ELEMENT_ARRAY_BUFFER_BINDING", "undefined null"),
+        ("CURRENT_PROGRAM", "undefined null"),
+    ] {
+        assert_eq!(page.eval(&format!("tells('{name}')")), told, "{name}");
+    }
+    page.does(
+        "[gl.getError(), gl.getParameter(gl.TRIANGLES), gl.getError()].join()",
+        "0,,1280",
+        &[],
+    );
+    page.eval(
+        "var [vertices, indices, program] = [gl.createBuffer(), gl.createBuffer(), gl.createProgram()];
+         gl.bindBuffer(gl.ARRAY_BUFFER, vertices); gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, indices);
+         gl.linkProgram(program); gl.useProgram(program); 0",
+    );
+    let bound = "[gl.getParameter(gl.ARRAY_BUFFER_BINDING) === vertices,
+          gl.getParameter(gl.ELEMENT_ARRAY_BUFFER_BINDING) === indices,
+          gl.getParameter(gl.CURRENT_PROGRAM) === program].join()";
+    page.does(bound, "true,true,true", &[]);
+    page.gpu.0.lock().unwrap().is_lost = true;
+    page.does(
+        "gl.isContextLost(); [gl.ARRAY_BUFFER_BINDING, gl.CURRENT_PROGRAM, gl.VERSION, gl.VIEWPORT]
+             .map(name => gl.getParameter(name)).join()",
+        ",,,",
+        &[],
     );
 }
 

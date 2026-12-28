@@ -899,7 +899,7 @@ pub trait FrameLayout: Any {
         version: webgl::WebGlVersion,
         size: gfx::Size,
         buffer: webgl::DrawingBufferAttributes,
-    ) -> Option<(Box<dyn webgl::Gpu>, webgl::Limits)> {
+    ) -> Option<(Box<dyn webgl::Gpu>, webgl::Created)> {
         let _ = (version, size, buffer);
         None
     }

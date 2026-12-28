@@ -1928,6 +1928,18 @@ pub trait Front: DictFront {
         let _ = bytes;
         unreachable!("a front end binding `TextEncoder.encode` returns a Uint8Array")
     }
+    /// A brand-new typed array of these numbers (`WebGLRenderingContext.getParameter`).
+    fn finish_new_typed_array(&mut self, array: NewTypedArray) {
+        const { assert!(Self::STUBS, "a front end with no stubs reaches one") };
+        let _ = array;
+        unreachable!("a front end binding `WebGLRenderingContext.getParameter` returns arrays")
+    }
+    /// A new array of these (`WebGLRenderingContext.getParameter`).
+    fn finish_booleans(&mut self, booleans: Vec<bool>) {
+        const { assert!(Self::STUBS, "a front end with no stubs reaches one") };
+        let _ = booleans;
+        unreachable!("a front end binding `WebGLRenderingContext.getParameter` returns arrays")
+    }
     /// A brand-new 16-element `Float32Array` (`DOMMatrixReadOnly.toFloat32Array`).
     fn finish_new_float32_array(&mut self, values: [f32; 16]) {
         const { assert!(Self::STUBS, "a front end with no stubs reaches one") };
@@ -9041,24 +9053,80 @@ webgl_objects! {
 /// its own.
 pub struct WebGlParameter;
 
+/// What `getParameter` and those like it return.
+pub enum WebGlParameterRet<'gc> {
+    Value(webgl::Parameter),
+    Object(Gc<'gc, dom::WebGlObject>),
+}
+
+/// The same out of the DOM's operation, by what the front end has pending of each.
+pub enum PendingWebGlParameter<N, S, O> {
+    Number(N),
+    Text(S),
+    Object(O),
+    Booleans(Vec<bool>),
+    Array(NewTypedArray),
+}
+
 impl RetType for WebGlParameter {
     const DESC: TypeDesc = TypeDesc::Any;
-    type Ret<'gc> = webgl::Parameter;
-    pending!(PendingNumber, finish_number);
+    type Ret<'gc> = WebGlParameterRet<'gc>;
+    no_prepared!();
+    type Pending<F: FrontTypes> =
+        Option<PendingWebGlParameter<F::PendingNumber, F::PendingString, F::PendingObject>>;
 
     fn give<'gc, O: OpFront>(
         op: &mut O,
-        _: &ApiCx<'_, 'gc>,
-        value: webgl::Parameter,
+        cx: &ApiCx<'_, 'gc>,
+        value: WebGlParameterRet<'gc>,
     ) -> Self::Pending<O> {
+        use PendingWebGlParameter as Pending;
+        use webgl::Parameter;
+        let value = match value {
+            WebGlParameterRet::Value(value) => value,
+            WebGlParameterRet::Object(object) => {
+                let object = op.ret_object(cx, ObjectRef::WebGlObject(object));
+                return object.map(Pending::Object);
+            }
+        };
         match value {
-            webgl::Parameter::None => op.ret_null(),
-            webgl::Parameter::Bool(is) => op.ret_bool(is),
-            webgl::Parameter::Number(number) => return op.ret_i32(number),
-            webgl::Parameter::Enum(number) => return op.ret_u32(number),
+            Parameter::None => {
+                op.ret_null();
+                None
+            }
+            Parameter::Bool(is) => {
+                op.ret_bool(is);
+                None
+            }
+            Parameter::Number(number) => op.ret_i32(number).map(Pending::Number),
+            Parameter::Enum(number) => op.ret_u32(number).map(Pending::Number),
+            Parameter::Float(number) => op.ret_f64(number.into()).map(Pending::Number),
+            Parameter::Text(text) => op.ret_fresh_string(text).map(Pending::Text),
+            Parameter::Bools(all) => Some(Pending::Booleans(all)),
+            Parameter::Numbers(all) => Some(Pending::Array(NewTypedArray::Int32(all))),
+            Parameter::Enums(all) => Some(Pending::Array(NewTypedArray::Uint32(all))),
+            Parameter::Floats(all) => Some(Pending::Array(NewTypedArray::Float32(all))),
         }
-        None
     }
+
+    fn finish<F: Front>(front: &mut F, pending: Self::Pending<F>) {
+        match pending {
+            None => {}
+            Some(PendingWebGlParameter::Number(number)) => front.finish_number(number),
+            Some(PendingWebGlParameter::Text(text)) => front.finish_string(text),
+            Some(PendingWebGlParameter::Object(object)) => front.finish_object(object),
+            Some(PendingWebGlParameter::Booleans(all)) => front.finish_booleans(all),
+            Some(PendingWebGlParameter::Array(array)) => front.finish_new_typed_array(array),
+        }
+    }
+}
+
+/// The numbers of a new typed array, by the array's type.
+#[derive(Debug, Clone, PartialEq)]
+pub enum NewTypedArray {
+    Float32(Vec<f32>),
+    Int32(Vec<i32>),
+    Uint32(Vec<u32>),
 }
 
 /// Required nullable `ImageBitmap?` (`transferFromImageBitmap(bitmap)`).

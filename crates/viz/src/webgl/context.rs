@@ -11,8 +11,9 @@ use gfx::Size;
 use gl_angle::{Current, Display, gl};
 use protocol::bounded::{BoundedString, BoundedVec};
 use protocol::webgl::{
-    Answer, Attribute, BadCommand, BufferId, Command, Compiled, DrawingBufferAttributes, Limits,
-    Linked, Log, ProgramId, Question, ShaderId, WebGlVersion, commands,
+    Answer, Attribute, BadCommand, BufferId, Command, Compiled, Created, DrawingBufferAttributes,
+    Limits, Linked, Log, MAX_NUMBERS, Plain, ProgramId, Question, ReadLimits, ShaderId,
+    WebGlVersion, commands,
 };
 
 use super::Pictures;
@@ -56,7 +57,7 @@ impl Context {
         version: WebGlVersion,
         size: Size,
         buffer: DrawingBufferAttributes,
-    ) -> Result<(Self, Limits), Over> {
+    ) -> Result<(Self, Created), Over> {
         let version = match version {
             WebGlVersion::One => gl_angle::WebGl::One,
             WebGlVersion::Two => gl_angle::WebGl::Two,
@@ -64,19 +65,23 @@ impl Context {
         let mut context = display.create_context(version).map_err(lost)?;
         let pictures = Pictures::new(display, images, buffer.premultiplied_alpha);
         let mut gl = display.make_current(&mut context).map_err(lost)?;
-        let limits = limits(&mut gl);
+        let limits = Limits::read(&mut Numbers(&mut gl));
         let drawing_buffer = DrawingBuffer::new(&mut gl, pictures, buffer, limits, size)?;
         // What went wrong till here isn't the page's to hear.
         match gl.get_error() {
             gl::GL_NO_ERROR => {}
             error => return Err(lost(format!("it begins with error {error:#x}"))),
         }
+        let created = Created {
+            limits,
+            is_antialiased: drawing_buffer.is_antialiased(),
+        };
         let context = Self {
             context,
             made: Made::default(),
             drawing_buffer,
         };
-        Ok((context, limits))
+        Ok((context, created))
     }
 
     /// Does what the commands of `batch` say, in order.
@@ -111,6 +116,22 @@ impl Context {
         let mut gl = display.make_current(&mut self.context).map_err(lost)?;
         Ok(match question {
             Question::Error => Answer::Error(gl.get_error()),
+            Question::Integers(name) => {
+                let integers = self.drawing_buffer.integers(name).unwrap_or_else(|| {
+                    let mut integers = vec![0; MAX_NUMBERS];
+                    let count = gl.get_integers(name, &mut integers);
+                    integers.truncate(count);
+                    integers
+                });
+                Answer::Integers(BoundedVec::try_new(integers).map_err(lost)?)
+            }
+            Question::Floats(name) => {
+                let mut floats = vec![0.0; MAX_NUMBERS];
+                let count = gl.get_floats(name, &mut floats);
+                floats.truncate(count);
+                Answer::Floats(BoundedVec::try_new(floats).map_err(lost)?)
+            }
+            Question::IsEnabled(capability) => Answer::IsEnabled(gl.is_enabled(capability)),
             Question::Compiled(shader) => {
                 let shader = self.made.shaders.name(shader)?;
                 Answer::Compiled(Compiled {
@@ -125,21 +146,29 @@ impl Context {
     }
 }
 
-fn limits(gl: &mut Current<'_>) -> Limits {
-    let mut side = [0];
-    gl.get_integers(gl::GL_MAX_TEXTURE_SIZE, &mut side);
-    let mut max_viewport_dims = [0; 2];
-    gl.get_integers(gl::GL_MAX_VIEWPORT_DIMS, &mut max_viewport_dims);
-    let mut attribs = [0];
-    gl.get_integers(gl::GL_MAX_VERTEX_ATTRIBS, &mut attribs);
-    let [max_texture_size] = side;
-    let [max_vertex_attribs] = attribs;
-    Limits {
-        max_texture_size,
-        max_viewport_dims,
-        max_vertex_attribs,
+struct Numbers<'a, 'b>(&'a mut Current<'b>);
+
+impl ReadLimits for Numbers<'_, '_> {
+    fn integers(&mut self, name: u32, values: &mut [i32]) {
+        self.0.get_integers(name, values);
+    }
+
+    fn floats(&mut self, name: u32, values: &mut [f32]) {
+        self.0.get_floats(name, values);
     }
 }
+
+macro_rules! run_plain {
+    ($($name:ident = $function:ident($($argument:ident: $kind:ty),*);)*) => {
+        fn run_plain(gl: &mut Current<'_>, plain: Plain) {
+            match plain {
+                $(Plain::$name { $($argument),* } => gl.$function($($argument),*),)*
+            }
+        }
+    };
+}
+
+protocol::plain_webgl_functions!(run_plain);
 
 /// How linking went, waiting for it.
 fn linked(gl: &mut Current<'_>, program: u32) -> Linked {
@@ -181,21 +210,12 @@ impl Made {
         command: Command<'_>,
     ) -> Result<(), Over> {
         match command {
+            Command::Plain(plain) => run_plain(gl, plain),
+
             Command::Clear { mask } => gl.clear(mask),
-            Command::ClearColor {
-                red,
-                green,
-                blue,
-                alpha,
-            } => drawing_buffer.set_clear_color(gl, [red, green, blue, alpha]),
+            Command::ColorMask(mask) => drawing_buffer.set_color_mask(gl, mask),
             Command::DrawArrays { mode, first, count } => gl.draw_arrays(mode, first, count),
             Command::Flush => gl.flush(),
-            Command::Viewport {
-                x,
-                y,
-                width,
-                height,
-            } => gl.viewport(x, y, width, height),
             Command::Resize { width, height } => {
                 drawing_buffer.resize(gl, Size::new(width, height))?;
             }
@@ -220,8 +240,6 @@ impl Made {
             } => gl.buffer_sub_data(target, offset, &data),
             Command::CreateBuffer { buffer } => self.buffers.add(buffer, gl.create_buffer())?,
             Command::DeleteBuffer { buffer } => gl.delete_buffer(self.buffers.remove(buffer)?),
-            Command::DisableVertexAttribArray { index } => gl.disable_vertex_attrib_array(index),
-            Command::EnableVertexAttribArray { index } => gl.enable_vertex_attrib_array(index),
             Command::VertexAttribPointer {
                 index,
                 size,
@@ -332,10 +350,15 @@ pub(super) mod tests {
         let images = GpuSharedImages::new();
         let _renderer = WgpuRenderer::offscreen(SIZE, Arc::clone(&images)).unwrap();
         with_angle(move |display| {
-            let buffer = DrawingBufferAttributes::default();
+            // So that its pixels can be read before they are shown.
+            let buffer = DrawingBufferAttributes {
+                antialias: false,
+                ..Default::default()
+            };
             let made = Context::new(display, images, version, SIZE, buffer);
-            let (mut context, limits) = made.map_err(|over| format!("{over:?}")).unwrap();
-            task(display, &mut context, limits)
+            let (mut context, created) = made.map_err(|over| format!("{over:?}")).unwrap();
+            assert!(!created.is_antialiased);
+            task(display, &mut context, created.limits)
         })
     }
 
@@ -438,13 +461,13 @@ pub(super) mod tests {
                     stride: 8,
                     offset: 8,
                 },
-                Command::EnableVertexAttribArray { index },
-                Command::ClearColor {
+                Command::Plain(Plain::EnableVertexAttribArray { index }),
+                Command::Plain(Plain::ClearColor {
                     red: 1.,
                     green: 0.,
                     blue: 0.,
                     alpha: 1.,
-                },
+                }),
                 Command::Clear {
                     mask: gl::GL_COLOR_BUFFER_BIT,
                 },
@@ -470,12 +493,12 @@ pub(super) mod tests {
                 Command::Clear {
                     mask: gl::GL_COLOR_BUFFER_BIT,
                 },
-                Command::Viewport {
+                Command::Plain(Plain::Viewport {
                     x: 16,
                     y: 8,
                     width: 16,
                     height: 8,
-                },
+                }),
                 Command::BufferDataFrom {
                     target: array,
                     data: Data([[0; 8].as_slice(), corners.as_flattened()].concat().leak()),
@@ -493,7 +516,10 @@ pub(super) mod tests {
             assert_eq!(drawn[16 * 32 - 1], RED);
             // Neither with all corners in one place, nor with no program, which is wrong.
             for (off, wrong) in [
-                (Command::DisableVertexAttribArray { index }, gl::GL_NO_ERROR),
+                (
+                    Command::Plain(Plain::DisableVertexAttribArray { index }),
+                    gl::GL_NO_ERROR,
+                ),
                 (
                     Command::UseProgram { program: None },
                     gl::GL_INVALID_OPERATION,

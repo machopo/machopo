@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use protocol::webgl::{Attribute, BufferId, Command, Compiled, Linked, ProgramId, ShaderId};
 
-use crate::{Context, Parameter, gl};
+use crate::{Answer, Context, Parameter, Question, gl};
 
 /// Those that a page let go of without deleting them, for the context to delete.
 // Shared by a context and its objects: a GC frees those on a thread of its own.
@@ -312,7 +312,10 @@ impl Context {
             return None;
         }
         if shader.compiled.borrow().is_none() {
-            let compiled = self.ask(|gpu| gpu.compiled(shader.id()))?;
+            let compiled = self.ask(Question::Compiled(shader.id()), |answer| match answer {
+                Answer::Compiled(compiled) => Some(compiled),
+                _ => None,
+            })?;
             shader.compiled.replace(Some(compiled));
         }
         shader.compiled.borrow().as_ref().map(of)
@@ -428,7 +431,10 @@ impl Context {
             return None;
         }
         if program.linked.borrow().is_none() {
-            let linked = self.ask(|gpu| gpu.linked(program.id()))?;
+            let linked = self.ask(Question::Linked(program.id()), |answer| match answer {
+                Answer::Linked(linked) => Some(linked),
+                _ => None,
+            })?;
             program.linked.replace(Some(linked));
         }
         program.linked.borrow().as_ref().map(of)

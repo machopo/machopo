@@ -42,9 +42,9 @@ use protocol::viz::{
 };
 use protocol::webdriver::WebDriverCommand;
 use protocol::webgl::{
-    Answer, Attribute, Command, Compiled, DrawingBufferAttributes, FromWebGl, Limits, Linked, Log,
-    MAX_BATCH_BYTES, ProgramId, Question, ShaderId, ToWebGl, WebGlClientMsg, WebGlContextId,
-    WebGlMsg, WebGlPictureId, WebGlVersion, commands, push,
+    Answer, Attribute, Command, Compiled, Created, DrawingBufferAttributes, FromWebGl, Limits,
+    Linked, Log, MAX_BATCH_BYTES, ProgramId, Question, ShaderId, ToWebGl, WebGlClientMsg,
+    WebGlContextId, WebGlMsg, WebGlPictureId, WebGlVersion, commands, push,
 };
 use protocol::websocket::{WebSocketClientEvent, WebSocketHostRequest};
 use protocol::{
@@ -233,6 +233,9 @@ fn what_a_webgl_context_is_sent_and_says_round_trips() {
         WebGlMsg::Commands(batch),
         WebGlMsg::Show(9),
         WebGlMsg::Ask(Question::Error),
+        WebGlMsg::Ask(Question::Integers(0x0C10)),
+        WebGlMsg::Ask(Question::Floats(0x0C22)),
+        WebGlMsg::Ask(Question::IsEnabled(0x0C11)),
         WebGlMsg::Ask(Question::Compiled(ShaderId(1))),
         WebGlMsg::Ask(Question::Linked(ProgramId(2))),
         WebGlMsg::Close,
@@ -251,16 +254,24 @@ fn what_a_webgl_context_is_sent_and_says_round_trips() {
         size: 1,
         location: 0,
     };
-    let limits = Limits {
-        max_texture_size: 16384,
-        max_viewport_dims: [32768, 16384],
-        max_vertex_attribs: 16,
+    let created = Created {
+        limits: Limits {
+            max_viewport_dims: [32768, 16384],
+            aliased_point_size_range: [0.125, 8191.875],
+            ..Limits::LEAST
+        },
+        is_antialiased: true,
     };
     let log = Log::new("ERROR: 0:1: 'x' : syntax error");
     for msg in [
         WebGlClientMsg::Taken { bytes: 1 << 20 },
-        WebGlClientMsg::Answer(Answer::Created(limits)),
+        WebGlClientMsg::Answer(Answer::Created(created)),
         WebGlClientMsg::Answer(Answer::Error(0x0502)),
+        WebGlClientMsg::Answer(Answer::Integers(
+            BoundedVec::try_new(vec![-1, 0, 300, 150]).unwrap(),
+        )),
+        WebGlClientMsg::Answer(Answer::Floats(BoundedVec::try_new(vec![0.5]).unwrap())),
+        WebGlClientMsg::Answer(Answer::IsEnabled(true)),
         WebGlClientMsg::Answer(Answer::Compiled(Compiled {
             is_ok: false,
             log: log.clone(),

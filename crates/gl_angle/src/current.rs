@@ -21,14 +21,33 @@ pub struct Current<'a> {
     _context: PhantomData<&'a mut Context>,
 }
 
-/// What OpenGL takes as it is: no address is among them.
-trait Number {}
-impl Number for u32 {}
-impl Number for i32 {}
-impl Number for f32 {}
+/// What OpenGL takes as a number, in its own type: no address is among them.
+trait Number {
+    type Gl;
 
-fn number<T: Number>(number: T) -> T {
-    number
+    fn gl(self) -> Self::Gl;
+}
+
+macro_rules! numbers {
+    ($($type:ty)*) => {$(
+        impl Number for $type {
+            type Gl = $type;
+
+            fn gl(self) -> $type {
+                self
+            }
+        }
+    )*};
+}
+
+numbers! { u32 i32 f32 }
+
+impl Number for bool {
+    type Gl = ffi::GLboolean;
+
+    fn gl(self) -> ffi::GLboolean {
+        self.into()
+    }
 }
 
 /// The functions that take numbers, and give one or nothing.
@@ -38,7 +57,7 @@ macro_rules! of_numbers {
         pub fn $name(&mut self, $($argument: $type),*) $(-> $given)? {
             // SAFETY: the context is current. All that is given is numbers, which
             // ANGLE checks.
-            unsafe { ffi::$gl($(number($argument)),*) }
+            unsafe { ffi::$gl($($argument.gl()),*) }
         }
     )*};
 }
@@ -75,29 +94,58 @@ impl<'a> Current<'a> {
         attach_shader(program: u32, shader: u32) = glAttachShader;
         bind_buffer(target: u32, buffer: u32) = glBindBuffer;
         bind_framebuffer(target: u32, framebuffer: u32) = glBindFramebuffer;
+        bind_renderbuffer(target: u32, renderbuffer: u32) = glBindRenderbuffer;
         bind_texture(target: u32, texture: u32) = glBindTexture;
+        blend_color(red: f32, green: f32, blue: f32, alpha: f32) = glBlendColor;
+        blend_equation(mode: u32) = glBlendEquation;
+        blend_equation_separate(rgb: u32, alpha: u32) = glBlendEquationSeparate;
+        blend_func(source: u32, destination: u32) = glBlendFunc;
+        blend_func_separate(source_rgb: u32, destination_rgb: u32, source_alpha: u32, destination_alpha: u32) = glBlendFuncSeparate;
         check_framebuffer_status(target: u32) -> u32 = glCheckFramebufferStatus;
         clear(mask: u32) = glClear;
         clear_color(red: f32, green: f32, blue: f32, alpha: f32) = glClearColor;
+        clear_depth(depth: f32) = glClearDepthf;
+        clear_stencil(stencil: i32) = glClearStencil;
+        /// Which of the colors are written where something is drawn or cleared.
+        color_mask(red: bool, green: bool, blue: bool, alpha: bool) = glColorMask;
         compile_shader(shader: u32) = glCompileShader;
         create_program() -> u32 = glCreateProgram;
         create_shader(kind: u32) -> u32 = glCreateShader;
+        cull_face(mode: u32) = glCullFace;
         delete_program(program: u32) = glDeleteProgram;
         delete_shader(shader: u32) = glDeleteShader;
+        depth_func(function: u32) = glDepthFunc;
+        depth_mask(is_written: bool) = glDepthMask;
+        depth_range(near: f32, far: f32) = glDepthRangef;
+        disable(capability: u32) = glDisable;
         disable_vertex_attrib_array(index: u32) = glDisableVertexAttribArray;
         draw_arrays(mode: u32, first: i32, count: i32) = glDrawArrays;
+        enable(capability: u32) = glEnable;
         enable_vertex_attrib_array(index: u32) = glEnableVertexAttribArray;
         /// Has the GPU do all that was asked for, and waits until it has.
         finish() = glFinish;
         /// Has the GPU begin with what was asked for.
         flush() = glFlush;
+        framebuffer_renderbuffer(target: u32, attachment: u32, renderbuffer_target: u32, renderbuffer: u32) = glFramebufferRenderbuffer;
         framebuffer_texture_2d(target: u32, attachment: u32, texture_target: u32, texture: u32, level: i32) = glFramebufferTexture2D;
+        front_face(mode: u32) = glFrontFace;
         /// One of the errors since the last time, or `GL_NO_ERROR`.
         get_error() -> u32 = glGetError;
         /// Whether the GPU was reset, and by whom: then the context is lost, and
         /// this isn't `GL_NO_ERROR`.
         get_graphics_reset_status() -> u32 = glGetGraphicsResetStatusEXT;
+        hint(target: u32, mode: u32) = glHint;
+        line_width(width: f32) = glLineWidth;
         link_program(program: u32) = glLinkProgram;
+        polygon_offset(factor: f32, units: f32) = glPolygonOffset;
+        sample_coverage(value: f32, inverts: bool) = glSampleCoverage;
+        scissor(x: i32, y: i32, width: i32, height: i32) = glScissor;
+        stencil_func(function: u32, reference: i32, mask: u32) = glStencilFunc;
+        stencil_func_separate(face: u32, function: u32, reference: i32, mask: u32) = glStencilFuncSeparate;
+        stencil_mask(mask: u32) = glStencilMask;
+        stencil_mask_separate(face: u32, mask: u32) = glStencilMaskSeparate;
+        stencil_op(fail: u32, depth_fail: u32, depth_pass: u32) = glStencilOp;
+        stencil_op_separate(face: u32, fail: u32, depth_fail: u32, depth_pass: u32) = glStencilOpSeparate;
         use_program(program: u32) = glUseProgram;
         viewport(x: i32, y: i32, width: i32, height: i32) = glViewport;
     }
@@ -105,13 +153,74 @@ impl<'a> Current<'a> {
     one_at_a_time! {
         create_buffer = glGenBuffers, delete_buffer = glDeleteBuffers;
         create_framebuffer = glGenFramebuffers, delete_framebuffer = glDeleteFramebuffers;
+        create_renderbuffer = glGenRenderbuffers, delete_renderbuffer = glDeleteRenderbuffers;
         create_texture = glGenTextures, delete_texture = glDeleteTextures;
     }
 
-    /// Which of red, green, blue and alpha are written where something is drawn or cleared.
-    pub fn color_mask(&mut self, [red, green, blue, alpha]: [bool; 4]) {
-        // SAFETY: the context is current. All that is given is numbers.
-        unsafe { ffi::glColorMask(red.into(), green.into(), blue.into(), alpha.into()) }
+    /// Whether `capability` is on ([`enable`](Self::enable)).
+    pub fn is_enabled(&mut self, capability: u32) -> bool {
+        // SAFETY: the context is current. All that is given is a number.
+        unsafe { ffi::glIsEnabled(capability) != 0 }
+    }
+
+    /// Turns on what a canvas is drawn on takes and WebGL 1 hasn't: one framebuffer to be
+    /// read and another to be drawn to (`GL_READ_FRAMEBUFFER`, `GL_DRAW_FRAMEBUFFER`), and
+    /// renderbuffers of `GL_RGBA8` and of more than one sample a pixel. The page isn't to
+    /// have them; nor `GL_DEPTH_COMPONENT24` and `GL_DEPTH24_STENCIL8`, which are there
+    /// unasked.
+    pub fn enable_drawing_buffers(&mut self) {
+        for name in [
+            c"GL_ANGLE_framebuffer_blit",
+            c"GL_ANGLE_framebuffer_multisample",
+            c"GL_OES_rgb8_rgba8",
+        ] {
+            self.request_extension(name);
+        }
+    }
+
+    /// Copies the colors of `width` by `height` pixels from the framebuffer that is read
+    /// to the one that is drawn to, each of its samples' mean, where the scissors let it
+    /// ([`enable_drawing_buffers`](Self::enable_drawing_buffers)).
+    pub fn resolve_framebuffer(&mut self, width: i32, height: i32) {
+        // SAFETY: the context is current. All that is given is numbers, which ANGLE checks,
+        // also whether it has the function.
+        unsafe {
+            ffi::glBlitFramebufferANGLE(
+                0,
+                0,
+                width,
+                height,
+                0,
+                0,
+                width,
+                height,
+                ffi::GL_COLOR_BUFFER_BIT,
+                ffi::GL_NEAREST,
+            );
+        }
+    }
+
+    /// Gives the renderbuffer that is bound room for so many pixels, with one sample each
+    /// if `samples` is 0, and else as many or more
+    /// ([`enable_drawing_buffers`](Self::enable_drawing_buffers)).
+    pub fn renderbuffer_storage_multisample(
+        &mut self,
+        target: u32,
+        samples: i32,
+        internal_format: u32,
+        width: i32,
+        height: i32,
+    ) {
+        // SAFETY: as in `resolve_framebuffer`.
+        unsafe {
+            ffi::glRenderbufferStorageMultisampleANGLE(
+                target,
+                samples,
+                internal_format,
+                width,
+                height,
+            );
+        }
     }
 
     /// Copies all of `from`, a texture of `width` by `height`, over `to`, another that is
@@ -188,13 +297,21 @@ impl<'a> Current<'a> {
     }
 
     /// Writes the context's numbers that `name` says to `values`, which is an error if
-    /// there are more of them.
-    pub fn get_integers(&mut self, name: u32, values: &mut [i32]) {
-        // More room than that is no use to it.
-        let room = i32::try_from(values.len()).unwrap_or(i32::MAX);
-        // SAFETY: the context is current. ANGLE writes at most `room` numbers, to
-        // `values`.
-        unsafe { ffi::glGetIntegervRobustANGLE(name, room, null_mut(), values.as_mut_ptr()) }
+    /// there are more of them. How many there are.
+    pub fn get_integers(&mut self, name: u32, values: &mut [i32]) -> usize {
+        written(values, |room, count, values| {
+            // SAFETY: the context is current. ANGLE writes how many there are to `count`,
+            // and at most `room`, for which there is room in `values`.
+            unsafe { ffi::glGetIntegervRobustANGLE(name, room, count, values) }
+        })
+    }
+
+    /// As [`get_integers`](Self::get_integers), those that aren't whole.
+    pub fn get_floats(&mut self, name: u32, values: &mut [f32]) -> usize {
+        written(values, |room, count, values| {
+            // SAFETY: as in `get_integers`.
+            unsafe { ffi::glGetFloatvRobustANGLE(name, room, count, values) }
+        })
     }
 
     /// The program's number that `name` says, or 0.
@@ -373,6 +490,16 @@ pub struct ActiveInfo {
     pub kind: u32,
     /// Less than 0 if it is one of OpenGL's own.
     pub location: i32,
+}
+
+/// How many of `values` that `get` writes, which it tells where its second argument says:
+/// it has room for as many as the first.
+fn written<T>(values: &mut [T], get: impl FnOnce(i32, *mut i32, *mut T)) -> usize {
+    let mut count = 0;
+    // More room than that is no use to it.
+    let room = i32::try_from(values.len()).unwrap_or(i32::MAX);
+    get(room, &raw mut count, values.as_mut_ptr());
+    usize::try_from(count).unwrap_or(0).min(values.len())
 }
 
 /// The text of `length` bytes, its NUL included, that `get` writes to where

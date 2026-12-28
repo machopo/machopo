@@ -264,9 +264,9 @@ impl Sequence {
             } => {
                 let (webgl, _) = self.webgl.as_ref().ok_or_else(none)?;
                 let images = Arc::clone(&webgl.images);
-                let (context, limits) = Context::new(display, images, version, size, buffer)?;
+                let (context, created) = Context::new(display, images, version, size, buffer)?;
                 contexts.insert(place.number, context);
-                self.answers(Answer::Created(limits));
+                self.answers(Answer::Created(created));
             }
             WebGlMsg::Commands(batch) => {
                 let context = contexts.get_mut(&place.number).ok_or_else(none)?;

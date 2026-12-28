@@ -15,9 +15,9 @@ use protocol::BoundedBigBuffer;
 use protocol::control_channel::SendError;
 use protocol::frame_sink_channel::VizChannel;
 use protocol::webgl::{
-    Answer, Compiled, DrawingBufferAttributes, FromWebGl, Limits, Linked, MAX_BATCH_BYTES,
-    MAX_BYTES_ON_THE_WAY, MAX_CONTEXTS, ProgramId, Question, SHOWN_ON_THE_WAY, ShaderId, ToWebGl,
-    WebGlClientMsg, WebGlContextId, WebGlMsg, WebGlPictureId, WebGlVersion, on_the_way,
+    Answer, Created, DrawingBufferAttributes, FromWebGl, MAX_BATCH_BYTES, MAX_BYTES_ON_THE_WAY,
+    MAX_CONTEXTS, Question, SHOWN_ON_THE_WAY, ToWebGl, WebGlClientMsg, WebGlContextId, WebGlMsg,
+    WebGlPictureId, WebGlVersion, on_the_way,
 };
 
 /// The way to the contexts: a renderer process's to Viz ([`VizChannel`]), or a test's.
@@ -74,7 +74,7 @@ impl WebGlContexts {
         version: WebGlVersion,
         size: Size,
         buffer: DrawingBufferAttributes,
-    ) -> Option<(WebGlContext, Limits)> {
+    ) -> Option<(WebGlContext, Created)> {
         let Self(all) = self;
         let context = all.add(all.channel.wait_for_webgl()?)?;
         let create = WebGlMsg::Create {
@@ -82,11 +82,13 @@ impl WebGlContexts {
             size,
             buffer,
         };
-        let limits = context.ask(create, |answer| match answer {
-            Answer::Created(limits) => Some(limits),
-            _ => None,
-        })?;
-        Some((context, limits))
+        match context.wait_for_answer(create)? {
+            Answer::Created(created) => Some((context, created)),
+            other => {
+                tracing::warn!(context = ?context.context.id, ?other, "it wasn't made");
+                None
+            }
+        }
     }
 
     /// What the GPU process at the other end of channel `channel` says of a context.
@@ -249,49 +251,21 @@ impl WebGlContext {
         true
     }
 
-    /// One of OpenGL's errors since it was asked last, or `GL_NO_ERROR`. As for all that
-    /// is asked: what it was sent before is done first, and there is none if it is lost.
-    pub fn error(&self) -> Option<u32> {
-        self.ask(WebGlMsg::Ask(Question::Error), |answer| match answer {
-            Answer::Error(error) => Some(error),
-            _ => None,
-        })
+    /// What it answers, once what it was sent before is done. None if it is lost.
+    pub fn ask(&self, question: Question) -> Option<Answer> {
+        self.wait_for_answer(WebGlMsg::Ask(question))
     }
 
-    /// How compiling `shader` went.
-    pub fn compiled(&self, shader: ShaderId) -> Option<Compiled> {
-        let question = Question::Compiled(shader);
-        self.ask(WebGlMsg::Ask(question), |answer| match answer {
-            Answer::Compiled(compiled) => Some(compiled),
-            _ => None,
-        })
-    }
-
-    /// How linking `program` went.
-    pub fn linked(&self, program: ProgramId) -> Option<Linked> {
-        let question = Question::Linked(program);
-        self.ask(WebGlMsg::Ask(question), |answer| match answer {
-            Answer::Linked(linked) => Some(linked),
-            _ => None,
-        })
-    }
-
-    /// Asks `question` and waits for the answer, of which `wanted` takes what it is. One
-    /// that answers something else is of no more use than one that is lost.
-    fn ask<T>(&self, question: WebGlMsg, wanted: impl FnOnce(Answer) -> Option<T>) -> Option<T> {
+    fn wait_for_answer(&self, question: WebGlMsg) -> Option<Answer> {
         self.context.state().asked = Asked::Waits;
         self.tell(question);
         let waits = |state: &State| matches!(state.asked, Asked::Waits);
         let mut state = self.context.wait(waits)?;
-        let Asked::Answered(answer) = std::mem::take(&mut state.asked) else {
-            return None;
-        };
-        let answer = wanted(answer);
-        if answer.is_none() {
-            tracing::warn!(context = ?self.context.id, "the answer to another question");
-            state.is_lost = true;
+        match std::mem::take(&mut state.asked) {
+            Asked::Answered(answer) => Some(answer),
+            // It was waited for.
+            Asked::Nothing | Asked::Waits => None,
         }
-        answer
     }
 
     fn tell(&self, msg: WebGlMsg) {
@@ -314,16 +288,8 @@ impl webgl::Gpu for WebGlContext {
         Self::show(self)
     }
 
-    fn error(&self) -> Option<u32> {
-        Self::error(self)
-    }
-
-    fn compiled(&self, shader: ShaderId) -> Option<Compiled> {
-        Self::compiled(self, shader)
-    }
-
-    fn linked(&self, program: ProgramId) -> Option<Linked> {
-        Self::linked(self, program)
+    fn ask(&self, question: Question) -> Option<Answer> {
+        Self::ask(self, question)
     }
 
     fn is_lost(&self) -> bool {
@@ -344,23 +310,28 @@ mod tests {
     use std::time::Duration;
 
     use crossbeam_channel::{Receiver, Sender, unbounded};
-    use protocol::webgl::Log;
+    use protocol::webgl::{Compiled, Limits, Log, ShaderId};
 
     use super::*;
 
     /// Longer than anything here takes on a machine as busy as it gets.
     const BUFFER: DrawingBufferAttributes = DrawingBufferAttributes {
         alpha: false,
+        depth: true,
+        stencil: true,
+        antialias: false,
         premultiplied_alpha: true,
         is_preserved: true,
     };
     const TIMEOUT: Duration = Duration::from_secs(30);
 
     const SIZE: Size = Size::new(4, 3);
-    const LIMITS: Limits = Limits {
-        max_texture_size: 5,
-        max_viewport_dims: [6, 7],
-        max_vertex_attribs: 8,
+    const CREATED: Created = Created {
+        limits: Limits {
+            max_texture_size: 5,
+            ..Limits::LEAST
+        },
+        is_antialiased: true,
     };
 
     /// To a GPU process that is the test, by one channel at a time.
@@ -442,10 +413,10 @@ mod tests {
                         buffer: BUFFER,
                     }
                 );
-                self.answers(asked.context, Answer::Created(LIMITS));
+                self.answers(asked.context, Answer::Created(CREATED));
             });
-            let (context, limits) = made.unwrap();
-            assert_eq!(limits, LIMITS);
+            let (context, created) = made.unwrap();
+            assert_eq!(created, CREATED);
             assert!(!context.is_lost());
             context
         }
@@ -465,7 +436,7 @@ mod tests {
         // What wasn't asked for is no answer to what is asked next.
         gpu.answers(id, Answer::Error(1));
         let error = gpu.answering(
-            || one.error(),
+            || one.ask(Question::Error),
             |asked| {
                 assert_eq!(
                     (asked.context, asked.msg),
@@ -475,47 +446,32 @@ mod tests {
                 gpu.answers(id, Answer::Error(3));
             },
         );
-        assert_eq!(error, Some(3));
-        let compiled = Compiled {
-            is_ok: false,
-            log: Log::new("no"),
-        };
-        let shader = ShaderId(8);
+        assert_eq!(error, Some(Answer::Error(3)));
+        let (compiled, is_ok) = (ShaderId(8), true);
         let answer = gpu.answering(
-            || one.compiled(shader),
+            || one.ask(Question::Compiled(compiled)),
             |asked| {
-                assert_eq!(asked.msg, WebGlMsg::Ask(Question::Compiled(shader)));
-                gpu.answers(id, Answer::Compiled(compiled.clone()));
+                assert_eq!(asked.msg, WebGlMsg::Ask(Question::Compiled(compiled)));
+                let log = Log::new("yes");
+                gpu.answers(id, Answer::Compiled(Compiled { is_ok, log }));
             },
         );
-        assert_eq!(answer, Some(compiled));
-        let linked = Linked {
-            is_ok: true,
-            log: Log::default(),
-            attributes: Default::default(),
-        };
-        let program = ProgramId(8);
-        let answer = gpu.answering(
-            || one.linked(program),
-            |asked| {
-                assert_eq!(asked.msg, WebGlMsg::Ask(Question::Linked(program)));
-                gpu.answers(id, Answer::Linked(linked.clone()));
-            },
+        assert!(
+            matches!(answer, Some(Answer::Compiled(compiled)) if compiled.log.as_str() == "yes")
         );
-        assert_eq!(answer, Some(linked));
         // It is closed once.
         drop(one);
         let closed = gpu.next();
         assert_eq!((closed.context, closed.msg), (id, WebGlMsg::Close));
         gpu.says(id, WebGlClientMsg::Lost);
         assert!(!other.is_lost());
-        // One that answers what wasn't asked is of no use.
-        let answer = gpu.answering(
-            || other.error(),
-            |asked| gpu.answers(asked.context, Answer::Created(LIMITS)),
+        // One that says something else than that it was made is of no use.
+        let made = gpu.answering(
+            || gpu.contexts.create(WebGlVersion::One, SIZE, BUFFER),
+            |asked| gpu.answers(asked.context, Answer::Error(0)),
         );
-        assert_eq!(answer, None);
-        assert!(other.is_lost());
+        assert!(made.is_none());
+        assert_eq!(gpu.next().msg, WebGlMsg::Close);
         assert!(gpu.sent.try_recv().is_err());
     }
 
@@ -598,7 +554,7 @@ mod tests {
         let gpu = Gpu::new();
         let context = gpu.create();
         let error = gpu.answering(
-            || context.error(),
+            || context.ask(Question::Error),
             |_| {
                 gpu.contexts.gone(2);
                 assert!(!context.is_lost(), "another's is over");
@@ -611,7 +567,7 @@ mod tests {
         *gpu.channel.lock().unwrap() = Some(1);
         let context = gpu.create();
         *gpu.channel.lock().unwrap() = Some(2);
-        assert_eq!(context.error(), None);
+        assert_eq!(context.ask(Question::Error), None);
         assert!(context.is_lost());
         // Of the next one's, it is none.
         let context = gpu.contexts.0.add(2).unwrap();

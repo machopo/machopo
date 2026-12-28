@@ -1,6 +1,6 @@
 # gl_angle
 
-ANGLE 的 OpenGL ES，照 WebGL 的規則，包成 safe 的 API（Chromium 的 `//ui/gl` 給 `GLES2DecoderPassthroughImpl` 用的那一層）。它只在記憶體裡的圖上畫，不認得網頁、process 和螢幕，不依賴 machopo 別的 crate，外面的只有 macOS 上的 `objc2`、`objc2-metal` 和 Windows 上的 `windows`（`sanity.py deps` 檢查）。用它的是 `viz` 的 `WebGl`，GPU process 裡自己一條 thread；網頁上還沒有 WebGL。
+ANGLE 的 OpenGL ES，照 WebGL 的規則，包成 safe 的 API（Chromium 的 `//ui/gl` 給 `GLES2DecoderPassthroughImpl` 用的那一層）。它只在記憶體裡的圖上畫，不認得網頁、process 和螢幕，不依賴 machopo 別的 crate，外面的只有 macOS 上的 `objc2`、`objc2-metal` 和 Windows 上的 `windows`（`sanity.py deps` 檢查）。用它的是 `viz` 的 `WebGl`，GPU process 裡自己一條 thread。
 
 ANGLE 是 C++，所以這個 crate 可以寫 `unsafe`，論證在 `soundness.md`。
 
@@ -30,7 +30,7 @@ gl.clear(gl::GL_COLOR_BUFFER_BIT);
 
 在 `src/current.rs`：
 
-- **只收數字的**加進 `of_numbers!`，一行。位址過不了編譯（`Number` 只有 `u32`、`i32`、`f32`）。
+- **只收數字的**加進 `of_numbers!`，一行。位址過不了編譯（`Number` 只有 `u32`、`i32`、`f32` 和 `bool`）。
 - **一次一個的 `glGen*`、`glDelete*`** 加進 `one_at_a_time!`。
 - **收記憶體的**自己寫：長度從 slice 來、放不下時往小的轉，有 `RobustANGLE` 版的用那一版，它連同大小檢查。寫之前看 `soundness.md` 的「加函式時」。
 - 用到的常數加進 `src/gl.rs`。
@@ -47,7 +47,7 @@ gl.clear(gl::GL_COLOR_BUFFER_BIT);
 
 | 檔案 | 測什麼 |
 | --- | --- |
-| `draw.rs` | 三角形的每個像素、texture 的內容、沒畫過的是 0、shader 寫錯時說得出來 |
+| `draw.rs` | 三角形的每個像素、texture 的內容、沒畫過的是 0、shader 寫錯時說得出來、設定問得回來、一個像素好幾個取樣的變成一個 |
 | `contexts.rs` | 交錯著畫、一個關掉、拿別人的編號：都不影響別的 context |
 | `refused.rs` | 太短的 slice、程式自己的位址、沒有的編號、讀過緩衝區的結尾、WebGL 沒有的 |
 | `dmabuf.rs` | 不是 dmabuf 的檔案、太小的、不認得的版面都是錯誤；畫完的記號（只有 Linux）。真的畫進去的、匯入時清掉的、指定顯示卡的在 `viz` 的測試：配記憶體的和知道 UUID 的在那裡 |

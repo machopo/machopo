@@ -1,0 +1,4 @@
+# The pages of Khronos' WebGL tests that machopo doesn't pass, each under why.
+# `python3 scripts/test.py webgl` fails if another page does, and says which of
+# these pass. A line is a page's path, and the versions of WebGL it is for if it
+# isn't both: `conformance/a/b.html 1`.

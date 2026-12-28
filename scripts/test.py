@@ -35,6 +35,8 @@
                                        # tests/boundary/'s scenarios against what each is expected to end with
     python scripts/test.py players [CASE ...] [--browser chrome]
                                        # hls.js, dash.js, Shaka Player and video.js over HLS and DASH
+    python scripts/test.py webgl [PAGE ...] [--webgl 1|2] [--browser chrome]
+                                       # Khronos' tests of WebGL against machopo
 
 `matrix` and `fuzz` link the debug V8 (V8's `DCHECK`s), in a target directory
 of their own; `scenarios --window` needs a display and a GPU. `scenarios` is a
@@ -2131,6 +2133,28 @@ def cmd_players(args: argparse.Namespace) -> int:
     return players.main(args.cases, args.browser, args.profile, not args.no_build, args.jobs, args.gpu_decode)
 
 
+def cmd_webgl(args: argparse.Namespace) -> int:
+    """Khronos' tests of WebGL, the ones each browser is held to: about 900
+    pages for WebGL 1 and 2,000 for WebGL 2, each of which says of what it
+    draws and asks whether it is as the specification has it. Prints the pages
+    that fail and aren't in `scripts/webgl/expected.txt`, or are and pass, and
+    how many of each folder's pass.
+
+    git fetches the tests the first time, of a fixed commit
+    (`scripts/webgl/conformance.py`), into target/webgl/, where what each page
+    said is too.
+
+    Not in CI: run the folders it touches after a change to WebGL. Any driver
+    is taken, also one that draws on the CPU. With `--browser chrome`, Chrome
+    for Testing (the version `bench.py` pins) runs them as a reference.
+
+    Non-zero if a page isn't as expected."""
+    sys.path.insert(0, str(ROOT / "scripts" / "webgl"))
+    import conformance
+
+    return conformance.main(args.pages, args.webgl, args.browser, args.profile, not args.no_build, args.jobs)
+
+
 def cmd_cdp(args: argparse.Namespace) -> int:
     """Sends the same DevTools commands to machopo and to Chrome for Testing
     (the version `bench.py` pins, downloaded the first time), on the same
@@ -2488,6 +2512,19 @@ def main() -> int:
                          help="cases at a time (default: one for every two CPUs, and one with --gpu-decode)")
     players.add_argument("--gpu-decode", action="store_true",
                          help="let the GPU decode, and say of each case whether machopo's did")
+
+    webgl = command("webgl", cmd_webgl, "Khronos' tests of WebGL")
+    webgl.add_argument("pages", nargs="*", metavar="PAGE",
+                       help="run only the pages whose paths contain one of these (default: all)")
+    webgl.add_argument("--webgl", type=int, choices=[1, 2], default=1, help="the version of WebGL (default: 1)")
+    webgl.add_argument("--browser", choices=["machopo", "chrome"], default="machopo",
+                       help="the browser to run them in (default: machopo; chrome is a reference)")
+    webgl.add_argument("--profile", default="dev", metavar="NAME",
+                       help="the cargo profile to build machopo with (default: dev)")
+    webgl.add_argument("--no-build", action="store_true",
+                       help="run the machopo already in the profile's target directory, without cargo")
+    webgl.add_argument("--jobs", type=int, metavar="N",
+                       help="browsers at a time (default: one for every three CPUs)")
 
     cdp = command("cdp", cmd_cdp, "machopo's answers to DevTools' domains against Chrome's")
     cdp.add_argument("cases", nargs="*", metavar="CASE", help="run only these cases (default: all)")

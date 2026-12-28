@@ -13,7 +13,14 @@
 | 1c canvas 自己一層，圖在 Viz 裡上下翻過來，頁面的 frame 等它 | 完成 | 2026-12-28 |
 | 1d 量：一批多大、在路上的上限、問一次要多久；照數字決定 | 完成 | 2026-12-28 |
 | 1e fuzz、文件，整段的檢查 | 完成 | 2026-12-28 |
-| 2 WebGL 1 | | |
+| 2a 畫圖的設定（混色、深度、stencil、裁切……），畫布的深度、stencil 和 MSAA，`getParameter`；Khronos 測試的跑法 | 完成 | 2026-12-28 |
+| 2b shader 的 uniform 和 attribute，`drawElements` | | |
+| 2c texture、framebuffer、renderbuffer，`readPixels` | | |
+| 2d 圖片、canvas、影片當 texture；`toDataURL`、`drawImage` 讀 WebGL 的 canvas | | |
+| 2e 擴充 | | |
+| 2f context 不見和回來的事件 | | |
+| 2g Khronos 的 WebGL 1 測試，沒過的修好或說明 | | |
+| 2h fuzz、文件，整段的檢查 | | |
 | 3 WebGL 2 和其餘的擴充 | | |
 | 4 `OffscreenCanvas` 和 worker | | |
 | 5 預設打開 | | |
@@ -33,6 +40,8 @@
 | canvas 是自己一層，只有畫過才變，看不到時不送 | `cargo test -p compositor`；`cargo test -p paint --test it layerize::`；`cargo test -p renderer --lib webgl` |
 | 指令寫成位元組再讀回來一樣；不是指令的位元組之後都不讀 | `cargo test -p protocol webgl` |
 | 被接管的 renderer 送的 WebGL 訊息不會讓 GPU process panic；不該有的是壞訊息，建得起來的聽得到結果 | `cargo test -p browser --test it renderer_to_gpu_fuzz::`；`python3 scripts/test.py browser fuzz`（每天的 CI 也跑） |
+| 混色、深度、stencil、裁切這些設定送得到、問得回來；`depth`、`stencil`、`antialias` 要了就有，沒要就沒有；網頁怎麼設定都不影響清空和交圖，交完圖設定照舊 | `cargo test -p viz --lib webgl::drawing_buffer`；`cargo test -p webgl`；`cargo test -p dom_js --test it webgl::` |
+| Khronos 的測試 | `python3 scripts/test.py webgl`；和 `scripts/webgl/expected.txt` 一樣（第 2 段做完時） |
 | 網頁照任何順序、用任何數字呼叫，它的 context 不會不見，旁邊那一頁的圖不變、也沒有錯誤 | `cargo test -p viz --lib webgl::any_commands`；`MACHOPO_TEST_SEED=<頁>` 跑別的 60 頁 |
 
 ## 做過的檢查
@@ -145,3 +154,32 @@
 - process 邊界：84 個情境和 20 個新的隨機種子都和預期一樣。
 - 真視窗的情境（Wayland）：127 份都過，另外一份照設計跳過；驅動視窗的 pipe 測試和 Wayland 的平台測試也過。
 - 沒有在 macOS 和 Windows 上跑過，留到整份 RFC 做完時一起。`shell` 的 `webgl_sandbox_windows.rs` 改過，還沒有編過。
+
+### 2a（2026-12-28，同一台）
+
+`gl_angle`、`protocol`、`webgl`、`dom`、`dom_api`、`renderer` 的全部測試，`viz`、`dom_js`、`browser`、`shell` 的 WebGL 的測試通過；`viz` 和 `gl_angle` 的也用 lavapipe 跑過。隨機指令顯示卡上 3,000 頁、lavapipe 上 1,800 頁，都過。clippy、`cargo fmt --check`、八個 `sanity.py`、`protocol_overview.py --check` 通過。
+
+**和原本想的不同的地方**：
+
+- **只收數字的函式寫成一張表**（`protocol::plain_webgl_functions!`）：指令、GPU process 做它的那一行、JS 的函式都從這一張表來，加一個函式只加一行。
+- **有 `antialias` 時，網頁畫在每個像素 4 個取樣的 renderbuffer 上**，交圖時才合成一張（和 Chrome、Firefox 一樣是 4 個）。沒有時直接畫在圖上。
+- **`alpha: false` 的 canvas，網頁問 `COLOR_WRITEMASK` 時得到自己設的**，不是真的那一份（alpha 一直不寫）。
+- **`getParameter` 的上限在建 context 時一次給，其餘的去問 GPU process**（第 3 條決定）；`VENDOR`、`RENDERER`、`VERSION` 是固定的字串，和 Chrome 一樣。
+
+**Khronos 的 WebGL 1 測試**：`python3 scripts/test.py webgl`。現在過 940 頁裡的 267 頁，沒有一頁讓 machopo 當掉。沒過的多半是用到還沒有的函式（`bindAttribLocation`、`readPixels`、`createTexture` 這些），`expected.txt` 等 2g 才列。
+
+**留到後面的**：
+
+| 什麼 | 什麼時候 |
+| --- | --- |
+| `FRAMEBUFFER_BINDING`、`RENDERBUFFER_BINDING`、`TEXTURE_BINDING_*`、`UNPACK_*_WEBGL` 的 `getParameter` | 2c |
+| 綁著網頁自己的 framebuffer 時，清空、交圖之後要綁回去，`colorMask` 不加上 `alpha: false` 的 | 2c |
+| 一個 process 的 context 到 32 個就建不起來：Chrome 是讓最舊的不見。Khronos 的 `context-creation`、`context-eviction-with-garbage-collection` 因此不過 | 2f，和 context 不見的事件一起 |
+
+**mutation test**：41 條（`viz` 22、`webgl` 和 `protocol` 9、`dom_api` 6、`gl_angle` 4）。第一輪沒抓到的 4 條：
+
+| 沒抓到的 | 怎麼處理 |
+| --- | --- |
+| 網頁關掉深度或 stencil 的寫入時，新的一張沒有清掉它們（兩條） | 補了測試，都抓到了 |
+| `colorMask` 的紅和 alpha 對調 | 測試用的數字剛好對稱，換了一組，抓到了 |
+| 合成一張之後不綁回網頁的 framebuffer | 後面那一步本來就會綁，多的拿掉 |

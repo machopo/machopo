@@ -20,28 +20,22 @@ use crate::MaxWireLen;
 /// GPU process are always of one build.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub enum Command<'a> {
+    /// How things are drawn, for the most part.
+    Plain(Plain),
+
     // What is drawn, and where.
     Clear {
         mask: u32,
     },
-    ClearColor {
-        red: f32,
-        green: f32,
-        blue: f32,
-        alpha: f32,
-    },
+    /// Which of the colors are written: of what the canvas shows, not the alpha of one
+    /// that has none.
+    ColorMask([bool; 4]),
     DrawArrays {
         mode: u32,
         first: i32,
         count: i32,
     },
     Flush,
-    Viewport {
-        x: i32,
-        y: i32,
-        width: i32,
-        height: i32,
-    },
     /// The canvas is of another size, in pixels, with nothing on it: none of OpenGL's.
     Resize {
         width: u32,
@@ -77,12 +71,6 @@ pub enum Command<'a> {
     },
     DeleteBuffer {
         buffer: BufferId,
-    },
-    DisableVertexAttribArray {
-        index: u32,
-    },
-    EnableVertexAttribArray {
-        index: u32,
     },
     VertexAttribPointer {
         index: u32,
@@ -124,6 +112,81 @@ pub enum Command<'a> {
     UseProgram {
         program: Option<ProgramId>,
     },
+}
+
+/// Has `$with` made of the functions that a page calls and OpenGL ES has just so: numbers
+/// alone go in, which ANGLE checks, and nothing comes out. Whoever has to do with all of
+/// them makes what it needs of each: `Plain` here, the renderer what a page calls, and the
+/// GPU process what is called for it.
+#[macro_export]
+macro_rules! plain_webgl_functions {
+    ($with:ident) => {
+        $with! {
+            BlendColor = blend_color(red: f32, green: f32, blue: f32, alpha: f32);
+            BlendEquation = blend_equation(mode: u32);
+            BlendEquationSeparate = blend_equation_separate(rgb: u32, alpha: u32);
+            BlendFunc = blend_func(source: u32, destination: u32);
+            BlendFuncSeparate = blend_func_separate(
+                source_rgb: u32,
+                destination_rgb: u32,
+                source_alpha: u32,
+                destination_alpha: u32
+            );
+            ClearColor = clear_color(red: f32, green: f32, blue: f32, alpha: f32);
+            ClearDepth = clear_depth(depth: f32);
+            ClearStencil = clear_stencil(stencil: i32);
+            CullFace = cull_face(mode: u32);
+            DepthFunc = depth_func(function: u32);
+            DepthMask = depth_mask(is_written: bool);
+            DepthRange = depth_range(near: f32, far: f32);
+            Disable = disable(capability: u32);
+            DisableVertexAttribArray = disable_vertex_attrib_array(index: u32);
+            Enable = enable(capability: u32);
+            EnableVertexAttribArray = enable_vertex_attrib_array(index: u32);
+            FrontFace = front_face(mode: u32);
+            Hint = hint(target: u32, mode: u32);
+            LineWidth = line_width(width: f32);
+            PolygonOffset = polygon_offset(factor: f32, units: f32);
+            SampleCoverage = sample_coverage(value: f32, inverts: bool);
+            Scissor = scissor(x: i32, y: i32, width: i32, height: i32);
+            StencilFunc = stencil_func(function: u32, reference: i32, mask: u32);
+            StencilFuncSeparate = stencil_func_separate(
+                face: u32,
+                function: u32,
+                reference: i32,
+                mask: u32
+            );
+            StencilMask = stencil_mask(mask: u32);
+            StencilMaskSeparate = stencil_mask_separate(face: u32, mask: u32);
+            StencilOp = stencil_op(fail: u32, depth_fail: u32, depth_pass: u32);
+            StencilOpSeparate = stencil_op_separate(
+                face: u32,
+                fail: u32,
+                depth_fail: u32,
+                depth_pass: u32
+            );
+            Viewport = viewport(x: i32, y: i32, width: i32, height: i32);
+        }
+    };
+}
+
+macro_rules! plain_commands {
+    ($($name:ident = $function:ident($($argument:ident: $kind:ty),*);)*) => {
+        /// The functions of which OpenGL ES has one just so
+        /// ([`plain_webgl_functions`]).
+        #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+        pub enum Plain {
+            $($name { $($argument: $kind),* },)*
+        }
+    };
+}
+
+plain_webgl_functions!(plain_commands);
+
+impl From<Plain> for Command<'_> {
+    fn from(plain: Plain) -> Self {
+        Self::Plain(plain)
+    }
 }
 
 /// The kinds of things that a context makes, each by the numbers that the renderer
@@ -269,18 +332,19 @@ mod tests {
     fn commands_come_as_they_were_written() {
         let (buffer, program, shader) = (BufferId(1), ProgramId(u32::MAX), ShaderId(300));
         let all = [
-            Command::ClearColor {
+            Command::Plain(Plain::ClearColor {
                 red: 0.5,
                 green: f32::MAX,
                 blue: -0.0,
                 alpha: f32::INFINITY,
-            },
-            Command::Viewport {
+            }),
+            Command::Plain(Plain::Viewport {
                 x: i32::MIN,
                 y: -1,
                 width: 640,
                 height: i32::MAX,
-            },
+            }),
+            Command::ColorMask([true, false, false, true]),
             Command::Flush,
             Command::BindBuffer {
                 target: 0x8892,

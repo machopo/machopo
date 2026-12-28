@@ -17,8 +17,8 @@ use protocol::frame_sink_channel::{self, VizChannel};
 use protocol::gpu_channel::{self, RendererChannel, WebGlDrivers, to_browser, to_gpu};
 use protocol::viz::{ChildProcessId, FrameSinkBadMessage, VizHostMsg};
 use protocol::webgl::{
-    BufferId, Command, Data, DrawingBufferAttributes, MAX_BYTES_ON_THE_WAY, MAX_DATA_BYTES,
-    ProgramId, ShaderId, ToWebGl, WebGlContextId, WebGlMsg, WebGlVersion, push,
+    Answer, BufferId, Command, Data, DrawingBufferAttributes, MAX_BYTES_ON_THE_WAY, MAX_DATA_BYTES,
+    ProgramId, Question, ShaderId, ToWebGl, WebGlContextId, WebGlMsg, WebGlVersion, push,
 };
 use renderer::NewVizChannel;
 use renderer::video_decoder::GpuVideoDecoders;
@@ -133,6 +133,14 @@ fn run(context: &WebGlContext, commands: &[Command<'_>]) {
     context.run(BoundedBigBuffer::try_new(batch).unwrap());
 }
 
+/// What the context says went wrong, if it isn't lost.
+fn error(context: &WebGlContext) -> Option<u32> {
+    match context.ask(Question::Error)? {
+        Answer::Error(error) => Some(error),
+        other => panic!("{other:?}"),
+    }
+}
+
 /// One test, as a process opens ANGLE once.
 #[test]
 fn what_a_renderer_draws_the_gpu_process_does() {
@@ -151,16 +159,17 @@ fn what_a_renderer_draws_the_gpu_process_does() {
     let contexts = processes.contexts.clone();
     let first = std::thread::spawn(move || contexts.create(WebGlVersion::One, SIZE, drawn_on));
     processes.connect(true);
-    let (context, limits) = first
+    let (context, created) = first
         .join()
         .unwrap()
         .expect("there is a GPU, or a driver's CPU");
-    assert!(limits.max_texture_size >= 2048, "{limits:?}");
+    assert!(created.limits.max_texture_size >= 2048, "{created:?}");
+    assert!(created.is_antialiased);
     let (other, _) = processes
         .contexts
         .create(WebGlVersion::Two, SIZE, drawn_on)
         .unwrap();
-    assert_eq!([context.error(), other.error()], [Some(0); 2]);
+    assert_eq!([error(&context), error(&other)], [Some(0); 2]);
 
     // `GL_VERTEX_SHADER` and `GL_FRAGMENT_SHADER`.
     let (program, vertex, fragment) = (ProgramId(1), ShaderId(1), ShaderId(2));
@@ -176,17 +185,22 @@ fn what_a_renderer_draws_the_gpu_process_does() {
                 Command::AttachShader { program, shader },
             ],
         );
-        let compiled = context.compiled(shader).unwrap();
-        assert!(compiled.is_ok, "{compiled:?}");
+        let compiled = context.ask(Question::Compiled(shader));
+        assert!(
+            matches!(&compiled, Some(Answer::Compiled(it)) if it.is_ok),
+            "{compiled:?}"
+        );
     }
     run(&context, &[Command::LinkProgram { program }]);
-    let linked = context.linked(program).unwrap();
-    assert!(linked.is_ok, "{linked:?}");
+    let linked = match context.ask(Question::Linked(program)) {
+        Some(Answer::Linked(linked)) if linked.is_ok => linked,
+        other => panic!("{other:?}"),
+    };
     assert_eq!(linked.attributes[0].name.as_str(), "at");
     // `GL_INVALID_VALUE`, which is this context's alone.
     run(&context, &[Command::Clear { mask: 1 }]);
-    assert_eq!(other.error(), Some(0));
-    assert_eq!(context.error(), Some(0x0501));
+    assert_eq!(error(&other), Some(0));
+    assert_eq!(error(&context), Some(0x0501));
     // More than there is room for at once.
     let (buffer, target) = (BufferId(1), 0x8892);
     let bound = Command::BindBuffer {
@@ -203,12 +217,12 @@ fn what_a_renderer_draws_the_gpu_process_does() {
         };
         run(&context, &[data]);
     }
-    assert_eq!(context.error(), Some(0));
+    assert_eq!(error(&context), Some(0));
     assert!(!context.is_lost());
 
     // The browser is told of what is no command, and here goes on with the process.
     context.run(BoundedBigBuffer::try_new(vec![0x7F]).unwrap());
-    assert_eq!(context.error(), None);
+    assert_eq!(error(&context), None);
     assert!(context.is_lost() && !other.is_lost());
     let told = processes.told_browser.recv_timeout(TIMEOUT);
     let refused = VizHostMsg::BadMessage(PROCESS, FrameSinkBadMessage::WebGl);
@@ -220,7 +234,7 @@ fn what_a_renderer_draws_the_gpu_process_does() {
         msg: WebGlMsg::Close,
     };
     processes.viz.send_webgl(channel, &close).unwrap();
-    assert_eq!(other.error(), None);
+    assert_eq!(error(&other), None);
     assert!(other.is_lost());
     let told = processes.told_browser.recv_timeout(TIMEOUT);
     assert_eq!(told, Ok(refused));
@@ -234,5 +248,5 @@ fn what_a_renderer_draws_the_gpu_process_does() {
         .contexts
         .create(WebGlVersion::One, SIZE, drawn_on)
         .unwrap();
-    assert_eq!(next.error(), Some(0));
+    assert_eq!(error(&next), Some(0));
 }

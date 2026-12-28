@@ -47,7 +47,7 @@ ANGLE 和驅動自己的記憶體錯誤（編譯惡意的 shader 時越界）不
 | I1 | 函式庫和綁定是同一次編的 | 在同一個壓縮檔裡，SHA-256 相符才解開 |
 | I2 | 拿著 `Current` 的時候，它的 context 就是這條 thread 現在的 | 改「現在的」只有兩個地方：`Context::make_current` 只由 `Display::make_current` 叫，它借走 `&mut Display` 和 `&mut Context`，到 `Current` 放掉為止，所以同時只有一個；`Context::drop` 只在自己是現在的時候才放開，而有 `Current` 的 context 被借著，丟不掉。`Display` 一個 process 只有一個（`OPEN`），三個型別都不是 `Send`，所以都在同一條 thread 上 |
 | I3 | display 一直是開著的 | 開了就不關：沒有 `eglTerminate`。所以 `Context` 裡的 display 一直有效 |
-| I4 | 收數字的函式沒有收位址 | `of_numbers!` 的參數都經過 `number`，只收 `u32`、`i32`、`f32` |
+| I4 | 收數字的函式沒有收位址 | `of_numbers!` 的參數都經過 `Number::gl`，只有 `u32`、`i32`、`f32` 和 `bool` 有，`bool` 變成 0 或 1 |
 | I5 | 說的長度不比 slice 長，也不是負的 | 從 `len()` 用 `try_from` 轉，放不下時變小（`i32::MAX`、0）。`glShaderSource` 的長度是負的時候會去找 NUL |
 | I6 | 每個 context 都照 WebGL 的規則、關掉程式自己的陣列、沒寫過的記憶體清成 0。`Dmabuf` 的記憶體 ANGLE 不會自己清，裡面可能是別人留下的，匯入時清（A13）；`ID3D11Texture2D` 也是，用 `ClearRenderTargetView`（A18）。`MTLTexture` 的這裡不清：由配的人清（`viz_platform` 的 `SharedTextures::make`） | 只有 `Context::new` 建 context，屬性是固定的一份（`attributes`）；匯入 `Dmabuf` 和 `ID3D11Texture2D` 各只有 `create_texture_in` 一個地方，清完才把 texture 交出去 |
 | I7 | `Dmabuf` 的像素那一塊每一列都在記憶體裡，其他塊的開頭也在；modifier 是 ANGLE 不會看成另一個的 | `Dmabuf::attributes` 先查，不對就不告訴 ANGLE |
@@ -76,12 +76,12 @@ ANGLE 和驅動自己的記憶體錯誤（編譯惡意的 shader 時越界）不
 | `context.rs` | `Context::new`、`make_current` | I3；清單以 `EGL_NONE` 結尾；null 的 context 不包成 `Context` |
 | `context.rs` | `drop` | I2：沒有 `Current` 借著它；放開之後才毀掉，之後不再用（A7） |
 | `current.rs` | `of_numbers!` | I2、I4，A1 |
-| `current.rs` | `color_mask`、`copy_texture` | I2，A1；全部是數字。`glCopySubTextureCHROMIUM` 每種後端都有，不用打開，所以函式不是 null |
+| `current.rs` | `is_enabled`、`copy_texture`、`resolve_framebuffer`、`renderbuffer_storage_multisample` | I2，A1；全部是數字。`glCopySubTextureCHROMIUM` 每種後端都有，不用打開；後兩個的擴充沒打開時是錯誤 |
 | `current.rs` | `one_at_a_time!` | I2；數目是 1，讀寫的是自己的一個 `u32` |
 | `current.rs` | `buffer_data`、`buffer_sub_data`、`shader_source`、`tex_image_2d` | I2、I5，A2、A3；綁了緩衝區時照 A5，slice 的位址是距離，最多讀到緩衝區自己的內容 |
 | `current.rs` | `buffer_data_of_zeros` | I2，A1；位址是 null，沒有東西要讀，緩衝區由 ANGLE 清成 0（I6） |
 | `current.rs` | `get_active_attrib` | I2；名字最多寫 `longest` 個位元組，連同 NUL（`libANGLE/ProgramExecutable.cpp` 的 `CopyStringToBuffer`），緩衝區剛好那麼長，負的當成 0；另外兩個各寫一個數字。之後自己找 NUL，拿來問位置的就是那一段 |
-| `current.rs` | `get_integers` | I2、I5，A2：放不下是錯誤 |
+| `current.rs` | `get_integers`、`get_floats`（`written`） | I2、I5，A2：放不下是錯誤。有幾個另外寫到一個自己的 `i32`，只拿來說寫了多少，不比 slice 長 |
 | `current.rs` | `read_pixels` | I2、I5，A2；綁了緩衝區時照 A5，不寫到 slice |
 | `current.rs` | `get_program_parameter`、`get_shader_parameter` | I2，A2：說只放得下一個 |
 | `current.rs` | `get_program_info_log`、`get_shader_info_log` | I2；ANGLE 最多寫 `size` 個位元組，連同 NUL（`libANGLE/Program.cpp` 的 `InfoLog::getLog`），緩衝區剛好那麼長；之後自己找 NUL，不看它說寫了多少 |

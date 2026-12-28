@@ -6172,6 +6172,17 @@ crate::declare! {
         method getExtension(name: DomString) -> AlwaysNull = webgl::get_extension;
         method attachShader(program: WebGLProgram, shader: WebGLShader) = webgl::attach_shader;
         method bindBuffer(target: u32, buffer: Option<WebGLBuffer>) = webgl::bind_buffer;
+        method blendColor(
+            red: UnrestrictedFloat,
+            green: UnrestrictedFloat,
+            blue: UnrestrictedFloat,
+            alpha: UnrestrictedFloat,
+        ) = webgl::blend_color;
+        method blendEquation(mode: u32) = webgl::blend_equation;
+        method blendEquationSeparate(modeRGB: u32, modeAlpha: u32) = webgl::blend_equation_separate;
+        method blendFunc(sfactor: u32, dfactor: u32) = webgl::blend_func;
+        method blendFuncSeparate(srcRGB: u32, dstRGB: u32, srcAlpha: u32, dstAlpha: u32) =
+            webgl::blend_func_separate;
         method bufferData(target: u32, data: BufferDataOrSize, usage: u32) = webgl::buffer_data;
         method bufferSubData(target: u32, offset: LongLong, data: AllowSharedBufferSource) = webgl::buffer_sub_data;
         method clear(mask: u32) = webgl::clear;
@@ -6181,36 +6192,61 @@ crate::declare! {
             blue: UnrestrictedFloat,
             alpha: UnrestrictedFloat,
         ) = webgl::clear_color;
+        method clearDepth(depth: UnrestrictedFloat) = webgl::clear_depth;
+        method clearStencil(s: i32) = webgl::clear_stencil;
+        method colorMask(red: bool, green: bool, blue: bool, alpha: bool) = webgl::color_mask;
         method compileShader(shader: WebGLShader) = webgl::compile_shader;
         // Null once the context is lost, which their types in WebGL's specification
         // don't say.
         method createBuffer() -> Option<WebGLBuffer> = webgl::create_buffer;
         method createProgram() -> Option<WebGLProgram> = webgl::create_program;
         method createShader(r#type: u32) -> Option<WebGLShader> = webgl::create_shader;
+        method cullFace(mode: u32) = webgl::cull_face;
         method deleteBuffer(buffer: Option<WebGLBuffer>) = webgl::delete_buffer;
         method deleteProgram(program: Option<WebGLProgram>) = webgl::delete_program;
         method deleteShader(shader: Option<WebGLShader>) = webgl::delete_shader;
+        method depthFunc(func: u32) = webgl::depth_func;
+        method depthMask(flag: bool) = webgl::depth_mask;
+        method depthRange(zNear: UnrestrictedFloat, zFar: UnrestrictedFloat) = webgl::depth_range;
+        method disable(cap: u32) = webgl::disable;
         method disableVertexAttribArray(index: u32) = webgl::disable_vertex_attrib_array;
         method drawArrays(mode: u32, first: i32, count: i32) = webgl::draw_arrays;
+        method enable(cap: u32) = webgl::enable;
         method enableVertexAttribArray(index: u32) = webgl::enable_vertex_attrib_array;
         // Nobody waits for the GPU: what the page would see of it, it waits for by asking.
         method finish() = webgl::flush;
         method flush() = webgl::flush;
+        method frontFace(mode: u32) = webgl::front_face;
         method getAttachedShaders(program: WebGLProgram) -> Nullable<Sequence<WebGLShader>> =
             webgl::get_attached_shaders;
         method getAttribLocation(program: WebGLProgram, name: DomString) -> i32 = webgl::get_attrib_location;
         method getError() -> u32 = webgl::get_error;
+        method getParameter(pname: u32) -> WebGlParameter = webgl::get_parameter;
         method getProgramInfoLog(program: WebGLProgram) -> Option<DomString> = webgl::get_program_info_log;
         method getProgramParameter(program: WebGLProgram, pname: u32) -> WebGlParameter =
             webgl::get_program_parameter;
         method getShaderInfoLog(shader: WebGLShader) -> Option<DomString> = webgl::get_shader_info_log;
         method getShaderParameter(shader: WebGLShader, pname: u32) -> WebGlParameter = webgl::get_shader_parameter;
         method getShaderSource(shader: WebGLShader) -> Option<DomString> = webgl::get_shader_source;
+        method hint(target: u32, mode: u32) = webgl::hint;
         method isBuffer(buffer: Option<WebGLBuffer>) -> bool = webgl::is_buffer;
+        method isEnabled(cap: u32) -> bool = webgl::is_enabled;
         method isProgram(program: Option<WebGLProgram>) -> bool = webgl::is_program;
         method isShader(shader: Option<WebGLShader>) -> bool = webgl::is_shader;
+        method lineWidth(width: UnrestrictedFloat) = webgl::line_width;
         method linkProgram(program: WebGLProgram) = webgl::link_program;
+        method polygonOffset(factor: UnrestrictedFloat, units: UnrestrictedFloat) = webgl::polygon_offset;
+        method sampleCoverage(value: UnrestrictedFloat, invert: bool) = webgl::sample_coverage;
+        method scissor(x: i32, y: i32, width: i32, height: i32) = webgl::scissor;
         method shaderSource(shader: WebGLShader, source: DomString) = webgl::shader_source;
+        method stencilFunc(func: u32, r#ref: i32, mask: u32) = webgl::stencil_func;
+        method stencilFuncSeparate(face: u32, func: u32, r#ref: i32, mask: u32) =
+            webgl::stencil_func_separate;
+        method stencilMask(mask: u32) = webgl::stencil_mask;
+        method stencilMaskSeparate(face: u32, mask: u32) = webgl::stencil_mask_separate;
+        method stencilOp(fail: u32, zfail: u32, zpass: u32) = webgl::stencil_op;
+        method stencilOpSeparate(face: u32, fail: u32, zfail: u32, zpass: u32) =
+            webgl::stencil_op_separate;
         method useProgram(program: Option<WebGLProgram>) = webgl::use_program;
         method vertexAttribPointer(
             index: u32,

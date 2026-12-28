@@ -7,10 +7,10 @@ use elise::Gc;
 use gfx::Size;
 use webgl::gl;
 use webgl::object::{Buffer, Program, Shader};
-use webgl::{Attributes, Command, Parameter, PowerPreference, WebGlVersion};
+use webgl::{Attributes, Command, Parameter, Plain, PowerPreference, WebGlVersion};
 
 use crate::interfaces::{CanvasContextCreationAttributes, WebGLContextAttributes};
-use crate::typed::BufferDataSource;
+use crate::typed::{BufferDataSource, WebGlParameterRet};
 use crate::{ApiCx, ApiError, DomStr};
 
 type Context<'gc> = Gc<'gc, WebGlRenderingContext>;
@@ -35,8 +35,8 @@ pub(crate) fn context_of<'gc>(
     let gpu = cx.lend_frame_layout(Some(document), |layout| {
         layout.create_webgl_context(version, size, buffer)
     });
-    Ok(gpu.flatten().map(|(gpu, limits)| {
-        let context = webgl::Context::new(gpu, version, limits, attributes, size);
+    Ok(gpu.flatten().map(|(gpu, created)| {
+        let context = webgl::Context::new(gpu, version, created, attributes, size);
         cx.create_webgl_context(canvas, context)
     }))
 }
@@ -54,10 +54,10 @@ fn attributes(options: &CanvasContextCreationAttributes) -> Result<Attributes, A
     };
     Ok(Attributes {
         alpha: options.alpha,
-        // What it draws on has none of them, and it goes with the page.
-        depth: false,
-        stencil: false,
-        antialias: false,
+        depth: options.depth,
+        stencil: options.stencil,
+        antialias: options.antialias,
+        // It goes with the page.
         desynchronized: false,
         premultiplied_alpha: options.premultipliedAlpha,
         preserve_drawing_buffer: options.preserveDrawingBuffer,
@@ -196,6 +196,54 @@ pub(crate) fn flush<'gc>(cx: &ApiCx<'_, 'gc>, this: Context<'gc>) -> Result<(), 
     Ok(())
 }
 
+/// `getParameter`.
+pub(crate) fn get_parameter<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    this: Context<'gc>,
+    name: u32,
+) -> Result<WebGlParameterRet<'gc>, ApiError> {
+    let bound = match name {
+        gl::ARRAY_BUFFER_BINDING => cx.webgl_buffer(this, WebGlBufferTarget::Array),
+        gl::ELEMENT_ARRAY_BUFFER_BINDING => cx.webgl_buffer(this, WebGlBufferTarget::ElementArray),
+        gl::CURRENT_PROGRAM => cx.webgl_program(this),
+        _ => {
+            let parameter = cx.with_webgl(this, |context| context.parameter(name));
+            return Ok(WebGlParameterRet::Value(parameter));
+        }
+    };
+    let is_lost = cx.with_webgl(this, |context| context.is_lost());
+    let bound = bound.filter(|_| !is_lost);
+    Ok(bound.map_or(
+        WebGlParameterRet::Value(Parameter::None),
+        WebGlParameterRet::Object,
+    ))
+}
+
+pub(crate) fn is_enabled<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    this: Context<'gc>,
+    capability: u32,
+) -> Result<bool, ApiError> {
+    Ok(cx.with_webgl(this, |context| context.is_enabled(capability)))
+}
+
+/// The members that take numbers and have OpenGL ES' function called with them.
+macro_rules! plain_members {
+    ($($name:ident = $function:ident($($argument:ident: $kind:ty),*);)*) => {$(
+        pub(crate) fn $function<'gc>(
+            cx: &ApiCx<'_, 'gc>,
+            this: Context<'gc>,
+            $($argument: $kind),*
+        ) -> Result<(), ApiError> {
+            let plain = Plain::$name { $($argument),* };
+            cx.with_webgl(this, |context| context.plain(plain));
+            Ok(())
+        }
+    )*};
+}
+
+webgl::plain_webgl_functions!(plain_members);
+
 // What is drawn, and where.
 
 pub(crate) fn clear<'gc>(
@@ -207,21 +255,15 @@ pub(crate) fn clear<'gc>(
     Ok(())
 }
 
-pub(crate) fn clear_color<'gc>(
+pub(crate) fn color_mask<'gc>(
     cx: &ApiCx<'_, 'gc>,
     this: Context<'gc>,
-    red: f32,
-    green: f32,
-    blue: f32,
-    alpha: f32,
+    red: bool,
+    green: bool,
+    blue: bool,
+    alpha: bool,
 ) -> Result<(), ApiError> {
-    let command = Command::ClearColor {
-        red,
-        green,
-        blue,
-        alpha,
-    };
-    run(cx, this, &command);
+    run(cx, this, &Command::ColorMask([red, green, blue, alpha]));
     Ok(())
 }
 
@@ -233,24 +275,6 @@ pub(crate) fn draw_arrays<'gc>(
     count: i32,
 ) -> Result<(), ApiError> {
     draw(cx, this, &Command::DrawArrays { mode, first, count });
-    Ok(())
-}
-
-pub(crate) fn viewport<'gc>(
-    cx: &ApiCx<'_, 'gc>,
-    this: Context<'gc>,
-    x: i32,
-    y: i32,
-    width: i32,
-    height: i32,
-) -> Result<(), ApiError> {
-    let command = Command::Viewport {
-        x,
-        y,
-        width,
-        height,
-    };
-    run(cx, this, &command);
     Ok(())
 }
 
@@ -335,24 +359,6 @@ pub(crate) fn buffer_sub_data<'gc>(
     cx.with_webgl(this, |context| {
         context.buffer_sub_data(target, offset, &data)
     });
-    Ok(())
-}
-
-pub(crate) fn disable_vertex_attrib_array<'gc>(
-    cx: &ApiCx<'_, 'gc>,
-    this: Context<'gc>,
-    index: u32,
-) -> Result<(), ApiError> {
-    run(cx, this, &Command::DisableVertexAttribArray { index });
-    Ok(())
-}
-
-pub(crate) fn enable_vertex_attrib_array<'gc>(
-    cx: &ApiCx<'_, 'gc>,
-    this: Context<'gc>,
-    index: u32,
-) -> Result<(), ApiError> {
-    run(cx, this, &Command::EnableVertexAttribArray { index });
     Ok(())
 }
 
@@ -459,9 +465,10 @@ pub(crate) fn get_shader_parameter<'gc>(
     this: Context<'gc>,
     shader: Object<'gc>,
     name: u32,
-) -> Result<Parameter, ApiError> {
+) -> Result<WebGlParameterRet<'gc>, ApiError> {
     let shader = shader_of(cx, shader);
-    Ok(cx.with_webgl(this, |context| context.shader_parameter(shader, name)))
+    let parameter = cx.with_webgl(this, |context| context.shader_parameter(shader, name));
+    Ok(WebGlParameterRet::Value(parameter))
 }
 
 pub(crate) fn get_shader_info_log<'gc>(
@@ -583,12 +590,13 @@ pub(crate) fn get_program_parameter<'gc>(
     this: Context<'gc>,
     object: Object<'gc>,
     name: u32,
-) -> Result<Parameter, ApiError> {
+) -> Result<WebGlParameterRet<'gc>, ApiError> {
     let program = program_of(cx, object);
     let shaders = i32::try_from(cx.webgl_shaders(object).count()).unwrap_or(i32::MAX);
-    Ok(cx.with_webgl(this, |context| {
+    let parameter = cx.with_webgl(this, |context| {
         context.program_parameter(program, name, shaders)
-    }))
+    });
+    Ok(WebGlParameterRet::Value(parameter))
 }
 
 pub(crate) fn get_program_info_log<'gc>(

@@ -5486,10 +5486,10 @@ impl dom_api::FrameLayout for Frame {
         version: webgl::WebGlVersion,
         size: gfx::Size,
         buffer: webgl::DrawingBufferAttributes,
-    ) -> Option<(Box<dyn webgl::Gpu>, webgl::Limits)> {
+    ) -> Option<(Box<dyn webgl::Gpu>, webgl::Created)> {
         let contexts = self.shared.webgl.as_ref()?;
-        let (context, limits) = contexts.create(version, size, buffer)?;
-        Some((Box::new(context), limits))
+        let (context, created) = contexts.create(version, size, buffer)?;
+        Some((Box::new(context), created))
     }
 
     fn client_rects(&self, node: NodeId) -> Vec<RectF> {
@@ -8439,13 +8439,7 @@ mod tests {
             let context = protocol::webgl::WebGlContextId(1);
             Some(webgl::WebGlPictureId { context, number })
         }
-        fn error(&self) -> Option<u32> {
-            None
-        }
-        fn compiled(&self, _: protocol::webgl::ShaderId) -> Option<webgl::Compiled> {
-            None
-        }
-        fn linked(&self, _: protocol::webgl::ProgramId) -> Option<webgl::Linked> {
+        fn ask(&self, _: webgl::Question) -> Option<webgl::Answer> {
             None
         }
         fn is_lost(&self) -> bool {
@@ -8475,10 +8469,14 @@ mod tests {
         let canvas = page.dom.mutate(|cx| {
             let document = page.view.document.get(cx.gc);
             let canvas = cx.element_by_id(document, "c").unwrap();
-            let limits = webgl::Limits {
-                max_texture_size: 2048,
-                max_viewport_dims: [2048; 2],
-                max_vertex_attribs: 16,
+            let created = webgl::Created {
+                limits: webgl::Limits {
+                    max_texture_size: 2048,
+                    max_renderbuffer_size: 2048,
+                    max_viewport_dims: [2048; 2],
+                    ..webgl::Limits::LEAST
+                },
+                is_antialiased: false,
             };
             let attributes = webgl::Attributes {
                 alpha: true,
@@ -8494,7 +8492,7 @@ mod tests {
             let context = webgl::Context::new(
                 Box::<Pictures>::default(),
                 webgl::WebGlVersion::One,
-                limits,
+                created,
                 attributes,
                 gfx::Size::new(20, 10),
             );

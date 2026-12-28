@@ -21,18 +21,22 @@
 
 pub mod gl;
 pub mod object;
+mod parameter;
 
 use std::sync::Arc;
 
 use base::SequenceNumber;
 use gfx::Size;
 use protocol::BoundedBigBuffer;
+pub use protocol::plain_webgl_functions;
 pub use protocol::webgl::{
-    Command, Compiled, DrawingBufferAttributes, Limits, Linked, WebGlPictureId, WebGlVersion,
+    Answer, Command, Compiled, Created, DrawingBufferAttributes, Limits, Linked, Plain, Question,
+    WebGlPictureId, WebGlVersion,
 };
-use protocol::webgl::{Data, MAX_BATCH_BYTES, MAX_DATA_BYTES, ProgramId, ShaderId, push};
+use protocol::webgl::{Data, MAX_BATCH_BYTES, MAX_DATA_BYTES, push};
 
 use crate::object::LetGo;
+pub use crate::parameter::Parameter;
 
 /// So many bytes of commands go at once, though the page goes on drawing: the GPU process
 /// draws those meanwhile. What most pages draw in a frame is less, and goes in one message.
@@ -46,10 +50,8 @@ pub trait Gpu: Send {
     /// What it drew till now, for the page to show: it is drawn some time later. The
     /// context goes on with another picture.
     fn show(&self) -> Option<WebGlPictureId>;
-    /// One of the errors since it was asked last, or `GL_NO_ERROR`.
-    fn error(&self) -> Option<u32>;
-    fn compiled(&self, shader: ShaderId) -> Option<Compiled>;
-    fn linked(&self, program: ProgramId) -> Option<Linked>;
+    /// What it answers, once all before is done.
+    fn ask(&self, question: Question) -> Option<Answer>;
     fn is_lost(&self) -> bool;
 }
 
@@ -74,6 +76,9 @@ impl Attributes {
     pub fn drawing_buffer(&self) -> DrawingBufferAttributes {
         DrawingBufferAttributes {
             alpha: self.alpha,
+            depth: self.depth,
+            stencil: self.stencil,
+            antialias: self.antialias,
             premultiplied_alpha: self.premultiplied_alpha,
             is_preserved: self.preserve_drawing_buffer,
         }
@@ -87,18 +92,6 @@ pub enum PowerPreference {
     Default,
     LowPower,
     HighPerformance,
-}
-
-/// What a page is told that has asked for one of the numbers of something, whose types
-/// differ (WebIDL's `any`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Parameter {
-    /// It isn't told: that is `null`.
-    None,
-    Bool(bool),
-    Number(i32),
-    /// One of OpenGL's own.
-    Enum(u32),
 }
 
 /// A page's context.
@@ -120,19 +113,27 @@ pub struct Context {
 }
 
 impl Context {
-    /// That of a canvas of the size `canvas`.
+    /// That of a canvas of the size `canvas`, which was made as `created` says for a page
+    /// that asked for `attributes`.
     pub fn new(
         gpu: Box<dyn Gpu>,
         version: WebGlVersion,
-        limits: Limits,
+        created: Created,
         attributes: Attributes,
         canvas: Size,
     ) -> Self {
+        let Created {
+            limits,
+            is_antialiased,
+        } = created;
         Self {
             gpu,
             version,
             limits,
-            attributes,
+            attributes: Attributes {
+                antialias: is_antialiased,
+                ..attributes
+            },
             size: limits.drawing_buffer(canvas),
             batch: Vec::new(),
             errors: Vec::new(),
@@ -146,8 +147,8 @@ impl Context {
         self.version
     }
 
-    pub fn limits(&self) -> Limits {
-        self.limits
+    pub fn limits(&self) -> &Limits {
+        &self.limits
     }
 
     /// How large what it draws on is, in pixels: nothing once it is lost.
@@ -171,7 +172,7 @@ impl Context {
         is_new
     }
 
-    /// None once it is lost.
+    /// As it has them, not always as they were asked for. None once it is lost.
     pub fn attributes(&self) -> Option<Attributes> {
         (!self.is_lost).then_some(self.attributes)
     }
@@ -206,7 +207,10 @@ impl Context {
     /// `getError`.
     pub fn take_error(&mut self) -> u32 {
         if self.errors.is_empty()
-            && let Some(error) = self.ask(|gpu| gpu.error())
+            && let Some(error) = self.ask(Question::Error, |answer| match answer {
+                Answer::Error(error) => Some(error),
+                _ => None,
+            })
         {
             return error;
         }
@@ -251,23 +255,75 @@ impl Context {
         }
     }
 
+    /// One of the functions that are numbers alone, of which the GPU process looks at most.
+    pub fn plain(&mut self, plain: Plain) {
+        if let Plain::Enable { capability } | Plain::Disable { capability } = plain
+            && !self.has_capability(capability)
+        {
+            return;
+        }
+        self.run(&plain.into());
+    }
+
+    /// `isEnabled`.
+    pub fn is_enabled(&mut self, capability: u32) -> bool {
+        self.has_capability(capability)
+            && self
+                .ask(Question::IsEnabled(capability), |answer| match answer {
+                    Answer::IsEnabled(is) => Some(is),
+                    _ => None,
+                })
+                .unwrap_or(false)
+    }
+
+    /// Whether WebGL has `capability`, which is wrong if not: ANGLE has more.
+    fn has_capability(&mut self, capability: u32) -> bool {
+        let is_one = matches!(
+            capability,
+            gl::BLEND
+                | gl::CULL_FACE
+                | gl::DEPTH_TEST
+                | gl::DITHER
+                | gl::POLYGON_OFFSET_FILL
+                | gl::SAMPLE_ALPHA_TO_COVERAGE
+                | gl::SAMPLE_COVERAGE
+                | gl::SCISSOR_TEST
+                | gl::STENCIL_TEST
+        );
+        if !is_one {
+            self.fail(gl::INVALID_ENUM);
+        }
+        is_one
+    }
+
     /// What was drawn till now, for a frame of the page's to show: the frame waits for it,
     /// and nobody else. None if the context is lost.
     pub fn show(&mut self) -> Option<WebGlPictureId> {
-        self.ask(|gpu| gpu.show())
+        self.wait(|gpu| gpu.show())
     }
 
-    /// What `question` finds out, once all before is sent. None if the context is lost.
-    fn ask<T>(&mut self, question: impl FnOnce(&dyn Gpu) -> Option<T>) -> Option<T> {
+    /// The answer to `question`, of which `wanted` takes what it is. None if the context is
+    /// lost: one that answers something else is of no more use.
+    fn ask<T>(
+        &mut self,
+        question: Question,
+        wanted: impl FnOnce(Answer) -> Option<T>,
+    ) -> Option<T> {
+        self.wait(|gpu| gpu.ask(question).and_then(wanted))
+    }
+
+    /// What `f` gets of the GPU process, once all before is sent. None if the context is
+    /// lost.
+    fn wait<T>(&mut self, f: impl FnOnce(&dyn Gpu) -> Option<T>) -> Option<T> {
         self.send();
         if self.is_lost {
             return None;
         }
-        let answer = question(&*self.gpu);
-        if answer.is_none() {
+        let result = f(&*self.gpu);
+        if result.is_none() {
             self.lose();
         }
-        answer
+        result
     }
 
     /// `bufferData` from `data`, and `bufferSubData` of more than a batch holds.

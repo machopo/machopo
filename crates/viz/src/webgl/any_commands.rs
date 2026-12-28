@@ -9,7 +9,7 @@ use std::sync::Arc;
 use gfx::Size;
 use gl_angle::{Display, gl};
 use protocol::webgl::{
-    Answer, BufferId, Command, Data, DrawingBufferAttributes, ProgramId, Question, ShaderId,
+    Answer, BufferId, Command, Data, DrawingBufferAttributes, Plain, ProgramId, Question, ShaderId,
     WebGlVersion, push,
 };
 use serde::de::value::U32Deserializer;
@@ -89,6 +89,34 @@ impl de::Error for Nothing {
         panic!("a command of what isn't made here: {why}")
     }
 }
+
+/// What can be turned on and off, the scissors more often than the others, and one that a
+/// page isn't to have.
+const CAPABILITIES: [u32; 11] = [
+    gl::GL_SCISSOR_TEST,
+    gl::GL_SCISSOR_TEST,
+    0x0B44, // culls what faces away
+    0x0B71, // the depths
+    0x0B90, // the stencils
+    0x0BD0, // dithers
+    0x0BE2, // blends
+    0x8037, // offsets the depths
+    0x809E, // samples by alpha
+    0x80A0, // samples covered
+    0x92E0, // tells of errors as they are made: WebGL hasn't it
+];
+
+/// Functions, operations and ways to blend.
+const HOW: [u32; 18] = [
+    0, 1, 0x0200, 0x0201, 0x0203, 0x0207, 0x0300, 0x0302, 0x0303, 0x0306, 0x0308, 0x0404, 0x0405,
+    0x1E00, 0x1E01, 0x8003, 0x8006, 0x800B,
+];
+
+/// What there is to ask for, of whole numbers and of others, and some that there isn't.
+const NAMES: [u32; 14] = [
+    0x0B21, 0x0B45, 0x0B70, 0x0B73, 0x0B98, 0x0BA2, 0x0C10, 0x0C22, 0x0C23, 0x0D55, 0x80A9, 0x8CA6,
+    0x84E8, 5,
+];
 
 const U32S: [u32; 30] = [
     gl::GL_ARRAY_BUFFER,
@@ -223,8 +251,26 @@ impl AnyCommand<'_> {
             ("VertexAttribPointer", "kind") if is_right => &[gl::GL_FLOAT],
             (_, "target") if is_right => &[gl::GL_ARRAY_BUFFER],
             (_, "usage") if is_right => &[gl::GL_STATIC_DRAW],
-            (_, "mode") if is_right => &[gl::GL_POINTS, gl::GL_TRIANGLES],
-            (_, "mask") if is_right => &[gl::GL_COLOR_BUFFER_BIT],
+            ("DrawArrays", "mode") if is_right => &[gl::GL_POINTS, gl::GL_TRIANGLES],
+            ("Clear", "mask") if is_right => {
+                &[gl::GL_COLOR_BUFFER_BIT, gl::GL_COLOR_BUFFER_BIT | 0x500]
+            }
+            (_, "capability") if is_right => &CAPABILITIES,
+            (
+                "BlendEquation"
+                | "BlendEquationSeparate"
+                | "BlendFunc"
+                | "BlendFuncSeparate"
+                | "CullFace"
+                | "DepthFunc"
+                | "FrontFace"
+                | "StencilFunc"
+                | "StencilFuncSeparate"
+                | "StencilMaskSeparate"
+                | "StencilOp"
+                | "StencilOpSeparate",
+                field,
+            ) if is_right && field != "mask" => &HOW,
             (_, "index") if is_right => &[0, 1],
             _ => &U32S,
         };
@@ -342,13 +388,43 @@ impl<'de> de::Deserializer<'de> for &mut AnyCommand<'_> {
         commands: &'static [&'static str],
         visitor: V,
     ) -> Result<V::Value, Nothing> {
+        // One of a kind of them, once `Command` said which kind.
         self.command = self.random.of(commands);
         visitor.visit_enum(self)
     }
 
     no_command_has! {
-        i8 i16 i128 u8 u16 u64 u128 f64 char string byte_buf unit unit_struct seq tuple
+        i8 i16 i128 u8 u16 u64 u128 f64 char string byte_buf unit unit_struct seq
         tuple_struct map struct identifier ignored_any
+    }
+
+    /// An array.
+    fn deserialize_tuple<V: Visitor<'de>>(
+        self,
+        len: usize,
+        visitor: V,
+    ) -> Result<V::Value, Nothing> {
+        visitor.visit_seq(Items { command: self, len })
+    }
+}
+
+struct Items<'a, 'b> {
+    command: &'a mut AnyCommand<'b>,
+    len: usize,
+}
+
+impl<'de> de::SeqAccess<'de> for Items<'_, '_> {
+    type Error = Nothing;
+
+    fn next_element_seed<T: DeserializeSeed<'de>>(
+        &mut self,
+        seed: T,
+    ) -> Result<Option<T::Value>, Nothing> {
+        if self.len == 0 {
+            return Ok(None);
+        }
+        self.len -= 1;
+        seed.deserialize(&mut *self.command).map(Some)
     }
 }
 
@@ -466,7 +542,7 @@ impl Page {
                     stride: 0,
                     offset: 0,
                 },
-                Command::EnableVertexAttribArray { index: 0 },
+                Command::Plain(Plain::EnableVertexAttribArray { index: 0 }),
                 TRIANGLE,
             ],
         ]
@@ -499,9 +575,12 @@ impl Page {
     fn question(&mut self) -> Question {
         let shaders = &self.things.there["ShaderId"];
         let programs = &self.things.there["ProgramId"];
-        match self.random.below(3) {
+        match self.random.below(6) {
             0 if !shaders.is_empty() => Question::Compiled(ShaderId(self.random.of(shaders))),
             1 if !programs.is_empty() => Question::Linked(ProgramId(self.random.of(programs))),
+            2 => Question::IsEnabled(self.random.of(&CAPABILITIES)),
+            3 => Question::Integers(self.random.of(&NAMES)),
+            4 => Question::Floats(self.random.of(&NAMES)),
             _ => Question::Error,
         }
     }
@@ -551,6 +630,10 @@ fn new_context(display: &mut Display, images: &Arc<GpuSharedImages>, page: u64) 
     };
     let buffer = DrawingBufferAttributes {
         alpha: !page.is_multiple_of(3),
+        depth: page.is_multiple_of(4),
+        stencil: page % 8 > 5,
+        // The page beside the others is the first, whose pixels are read.
+        antialias: page.is_multiple_of(2),
         premultiplied_alpha: !page.is_multiple_of(5),
         is_preserved: page.is_multiple_of(7),
     };

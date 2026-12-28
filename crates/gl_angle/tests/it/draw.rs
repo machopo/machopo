@@ -103,13 +103,14 @@ fn a_programs_attributes_and_the_contexts_limits() {
         while gl.get_error() != gl::GL_NO_ERROR {}
 
         let (mut side, mut dims) = ([0], [0; 2]);
-        gl.get_integers(gl::GL_MAX_TEXTURE_SIZE, &mut side);
-        gl.get_integers(gl::GL_MAX_VIEWPORT_DIMS, &mut dims);
+        assert_eq!(gl.get_integers(gl::GL_MAX_TEXTURE_SIZE, &mut side), 1);
+        assert_eq!(gl.get_integers(gl::GL_MAX_VIEWPORT_DIMS, &mut dims), 2);
         assert!(side[0] >= 2048 && dims.iter().all(|dim| *dim >= 2048));
         assert_eq!(gl.get_error(), gl::GL_NO_ERROR);
         // Two numbers, where there is room for one.
         let mut one = [77; 2];
-        gl.get_integers(gl::GL_MAX_VIEWPORT_DIMS, &mut one[..1]);
+        let written = gl.get_integers(gl::GL_MAX_VIEWPORT_DIMS, &mut one[..1]);
+        assert_eq!(written, 0);
         assert_eq!(gl.get_error(), gl::GL_INVALID_OPERATION);
         assert_eq!(one, [77; 2]);
     });
@@ -135,11 +136,92 @@ fn only_the_colors_that_are_asked_for_are_written() {
         for bits in 0..16u32 {
             picture(&mut gl, Some(&[7; BYTES]));
             let mask = [1, 2, 4, 8].map(|bit| bits & bit != 0);
-            gl.color_mask(mask);
+            let [red, green, blue, alpha] = mask;
+            gl.color_mask(red, green, blue, alpha);
             gl.clear_color(1.0, 1.0, 1.0, 1.0);
             gl.clear(gl::GL_COLOR_BUFFER_BIT);
             let wanted = mask.map(|is_written| if is_written { 255 } else { 7 });
             assert!(read(&mut gl).iter().all(|pixel| *pixel == wanted));
+        }
+    });
+}
+
+/// What is set is told again, in as many numbers as there are, whole or not.
+#[test]
+fn a_context_tells_what_it_was_told() {
+    with_angle(|display| {
+        let mut context = display.create_context(WebGl::One).unwrap();
+        let mut gl = display.make_current(&mut context).unwrap();
+        gl.clear_color(0.5, -2.0, 0.25, 1.0);
+        gl.clear_depth(0.75);
+        let mut floats = [7.0; 6];
+        let color = gl.get_floats(gl::GL_COLOR_CLEAR_VALUE, &mut floats);
+        assert_eq!((color, floats), (4, [0.5, -2.0, 0.25, 1.0, 7.0, 7.0]));
+        assert_eq!(gl.get_floats(gl::GL_DEPTH_CLEAR_VALUE, &mut floats), 1);
+        assert_eq!(floats[..2], [0.75, -2.0]);
+        assert_eq!(gl.get_floats(gl::GL_COLOR_CLEAR_VALUE, &mut floats[..3]), 0);
+        assert_eq!(gl.get_error(), gl::GL_INVALID_OPERATION);
+        gl.stencil_mask_separate(gl::GL_FRONT, 0x8000_0001);
+        let mut mask = [0; 4];
+        assert_eq!(gl.get_integers(gl::GL_STENCIL_WRITEMASK, &mut mask), 1);
+        assert_eq!(mask, [0x8000_0001_u32.cast_signed(), 0, 0, 0]);
+        for is_on in [true, false] {
+            if is_on {
+                gl.enable(gl::GL_SCISSOR_TEST);
+            } else {
+                gl.disable(gl::GL_SCISSOR_TEST);
+            }
+            assert_eq!(gl.is_enabled(gl::GL_SCISSOR_TEST), is_on);
+            gl.depth_mask(is_on);
+            gl.get_integers(gl::GL_DEPTH_WRITEMASK, &mut mask);
+            assert_eq!(mask[0], i32::from(is_on));
+        }
+        assert_eq!(gl.get_error(), gl::GL_NO_ERROR);
+        // Nothing is of that name.
+        assert_eq!(gl.get_integers(5, &mut mask), 0);
+        assert!(!gl.is_enabled(5));
+        assert_eq!(gl.get_error(), gl::GL_INVALID_ENUM);
+    });
+}
+
+/// By a renderbuffer with several samples a pixel, in either version.
+#[test]
+fn samples_are_resolved() {
+    with_angle(|display| {
+        for webgl in [WebGl::One, WebGl::Two] {
+            let mut context = display.create_context(webgl).unwrap();
+            let mut gl = display.make_current(&mut context).unwrap();
+            gl.enable_drawing_buffers();
+            let texture = picture(&mut gl, Some(&[7; BYTES]));
+            let [drawn, resolved] = [(); 2].map(|()| gl.create_framebuffer());
+            let (target, color) = (gl::GL_RENDERBUFFER, gl::GL_COLOR_ATTACHMENT0);
+            for (at, format) in [
+                (color, gl::GL_RGBA8),
+                (gl::GL_DEPTH_STENCIL_ATTACHMENT, gl::GL_DEPTH24_STENCIL8),
+            ] {
+                let samples = gl.create_renderbuffer();
+                gl.bind_framebuffer(gl::GL_FRAMEBUFFER, drawn);
+                gl.bind_renderbuffer(target, samples);
+                gl.renderbuffer_storage_multisample(target, 4, format, SIDE, SIDE);
+                gl.framebuffer_renderbuffer(gl::GL_FRAMEBUFFER, at, target, samples);
+            }
+            let status = gl.check_framebuffer_status(gl::GL_FRAMEBUFFER);
+            assert_eq!(status, gl::GL_FRAMEBUFFER_COMPLETE, "{webgl:?}");
+            let mut samples = [0];
+            gl.get_integers(gl::GL_SAMPLES, &mut samples);
+            assert_eq!(samples, [4]);
+            gl.clear_color(1.0, 0.0, 1.0, 0.0);
+            gl.clear(gl::GL_COLOR_BUFFER_BIT);
+            gl.bind_framebuffer(gl::GL_DRAW_FRAMEBUFFER, resolved);
+            let texture_2d = gl::GL_TEXTURE_2D;
+            gl.framebuffer_texture_2d(gl::GL_DRAW_FRAMEBUFFER, color, texture_2d, texture, 0);
+            gl.resolve_framebuffer(SIDE, SIDE);
+            gl.bind_framebuffer(gl::GL_FRAMEBUFFER, resolved);
+            let pixels = read(&mut gl);
+            assert!(pixels.iter().all(|pixel| *pixel == [255, 0, 255, 0]));
+            // To itself.
+            gl.resolve_framebuffer(SIDE, SIDE);
+            assert_eq!(gl.get_error(), gl::GL_INVALID_OPERATION, "{webgl:?}");
         }
     });
 }
@@ -156,7 +238,7 @@ fn a_texture_is_copied_to_another() {
             let to = picture(&mut gl, None);
             let bound = gl.create_texture();
             gl.bind_texture(gl::GL_TEXTURE_2D, bound);
-            gl.color_mask([false; 4]);
+            gl.color_mask(false, false, false, false);
             gl.viewport(0, 0, 1, 1);
             gl.copy_texture(from, to, SIDE, SIDE);
             assert_eq!(read(&mut gl).as_flattened(), pixels, "{webgl:?}");
