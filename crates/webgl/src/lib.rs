@@ -22,6 +22,7 @@
 mod blocks;
 mod buffer;
 mod extension;
+mod formats;
 mod framebuffer;
 pub mod gl;
 mod loss;
@@ -29,6 +30,7 @@ pub mod object;
 mod parameter;
 mod pixels;
 mod program;
+mod sampler;
 mod texture;
 mod uniform_buffer;
 mod vertex_array;
@@ -46,18 +48,19 @@ pub use protocol::webgl::{
 };
 use protocol::webgl::{FramebufferId, MAX_BATCH_BYTES, RenderbufferId, push};
 
+pub use crate::blocks::Blocks;
 use crate::buffer::PixelBuffers;
 use crate::extension::Has;
 pub use crate::extension::List;
+pub use crate::formats::ArrayKind;
 pub use crate::framebuffer::{Area, ReadBack};
 pub use crate::loss::Loss;
 use crate::loss::Lost;
 use crate::object::LetGo;
 use crate::parameter::Kind;
 pub use crate::parameter::{Parameter, ShaderPrecision};
-pub use crate::pixels::ArrayKind;
 pub use crate::program::Slice;
-pub use crate::texture::{Array, Image, Source, Unpack};
+pub use crate::texture::{Array, By, Image, Pixels, Place, Source, Unpack};
 use crate::texture::{PixelStore, Units};
 
 /// So many bytes of commands go at once, though the page goes on drawing: the GPU process
@@ -341,8 +344,10 @@ impl Context {
             } => self.may_store(target, internal_format),
             Plain::TexParameterf { target, name, .. }
             | Plain::TexParameteri { target, name, .. } => {
-                self.has_texture(target) && self.is_tex_parameter(name)
+                self.has_texture(target) && self.tex_parameter_kind(name).is_some()
             }
+            Plain::TexStorage2D { target, .. } => self.may_have_storage(target, false),
+            Plain::TexStorage3D { target, .. } => self.may_have_storage(target, true),
             _ => true,
         };
         if is_right {

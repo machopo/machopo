@@ -8,9 +8,10 @@ use protocol::webgl::{
     Extension, FramebufferId, MAX_READ_BYTES, Numbers, PixelsOf, RenderbufferId, WebGl2Limits,
 };
 
+use crate::formats::{ArrayKind, bytes_of_a_pixel};
 use crate::object::Object;
 use crate::parameter::Kind;
-use crate::pixels::{ArrayKind, Layout, bytes_of_a_pixel, is_kind_to_read};
+use crate::pixels::Layout;
 use crate::texture::Texture;
 use crate::{Answer, Command, Context, Parameter, Question, gl};
 
@@ -429,7 +430,7 @@ impl Context {
     /// where in it. Where nothing is drawn to, the array stays as it is.
     pub fn read_pixels(&mut self, area: Area, array: Option<(ArrayKind, usize)>) -> Vec<ReadBack> {
         let mut read = Vec::new();
-        if self.is_lost() || !self.has_no_pixel_buffer(|bound| bound.pack) {
+        if self.is_lost() || !self.has_pixel_buffer(|bound| bound.pack, false) {
             return read;
         }
         let Reading {
@@ -475,7 +476,7 @@ impl Context {
             }
             let count = usize::try_from(pixels.columns).unwrap_or(0);
             read.push(ReadBack {
-                start: layout.start(above).saturating_add(before),
+                start: layout.start(0, above).saturating_add(before),
                 stride: layout.stride,
                 row,
                 len: pixel.saturating_mul(count),
@@ -550,14 +551,14 @@ impl Context {
     fn reading(&self, area: Area, array: Option<(ArrayKind, usize)>) -> Result<Reading, u32> {
         let (array, len) = array.ok_or(gl::INVALID_VALUE)?;
         let is_format = matches!(area.format, gl::ALPHA | gl::RGB | gl::RGBA);
-        if !is_format || !is_kind_to_read(area.kind, self.extensions.on) {
+        if !is_format || !self.formats().is_kind_to_read(area.kind) {
             return Err(gl::INVALID_ENUM);
         }
         let pixel = bytes_of_a_pixel(area.format, area.kind).filter(|_| array.holds(area.kind));
         let pixel = pixel.ok_or(gl::INVALID_OPERATION)?;
         let side = |side| usize::try_from(side).map_err(|_| gl::INVALID_VALUE);
         let (width, height) = (side(area.width)?, side(area.height)?);
-        let layout = Layout::new(pixel, width, height, self.pixel_store.pack_alignment);
+        let layout = Layout::new(pixel, [width, height, 1], &self.pixel_store.pack);
         let layout = layout.ok_or(gl::INVALID_VALUE)?;
         if layout.len > len {
             return Err(gl::INVALID_OPERATION);

@@ -20,10 +20,7 @@ fn bound() -> (Context, Fake, Texture) {
 
 fn image(width: i32, height: i32, format: u32, kind: u32) -> Image {
     Image {
-        target: FLAT,
-        level: 0,
-        width,
-        height,
+        place: flat(FLAT, 0, width, height),
         format,
         kind,
     }
@@ -226,9 +223,13 @@ fn pixels_are_of_the_format_that_they_say() {
     let bytes = [0; 64];
     let mut upload = |internal, format, kind, array, len| {
         let pixels = Some((array, &bytes[..len]));
-        context.tex_image_2d(image(1, 1, format, kind), internal as i32, 0, pixels);
+        context.tex_image(
+            image(1, 1, format, kind),
+            to_all(internal as i32),
+            in_array(pixels),
+        );
         let of_all = errors(&mut context);
-        context.tex_sub_image_2d(image(1, 1, format, kind), [0, 0], pixels);
+        context.tex_image(image(1, 1, format, kind), from(0, 0), in_array(pixels));
         context.send();
         (of_all, errors(&mut context), gpu.told().len())
     };
@@ -291,32 +292,32 @@ fn an_image_is_of_a_texture_that_there_is() {
         (FACE + 6, gl::INVALID_ENUM),
     ] {
         let of = Image {
-            target,
+            place: flat(target, 0, 1, 1),
             ..image(1, 1, gl::RGBA, gl::UNSIGNED_BYTE)
         };
-        context.tex_image_2d(of, RGBA, 0, pixels);
+        context.tex_image(of, to_all(RGBA), in_array(pixels));
         assert_eq!(errors(&mut context), [error], "{target:#x}");
-        context.tex_sub_image_2d(of, [0, 0], pixels);
+        context.tex_image(of, from(0, 0), in_array(pixels));
         assert_eq!(errors(&mut context), [error], "{target:#x}");
-        context.copy_tex_image_2d(target, 0, gl::RGBA, 0, 0, 1, 1, 0);
+        context.copy_tex_image(flat(target, 0, 1, 1), gl::RGBA, [0, 0], 0);
         assert_eq!(errors(&mut context), [error], "{target:#x}");
-        context.copy_tex_sub_image_2d(target, 0, 0, 0, 0, 0, 1, 1);
+        context.copy_tex_sub_image(flat(target, 0, 1, 1), [0, 0, 0], [0, 0]);
         assert_eq!(errors(&mut context), [error], "{target:#x}");
     }
     let of = image(1, 1, gl::RGBA, gl::UNSIGNED_BYTE);
-    context.tex_sub_image_2d(of, [0, 0], None);
+    context.tex_image(of, from(0, 0), in_array(None));
     assert_eq!(errors(&mut context), [gl::INVALID_VALUE]);
-    for at in [[-1, 0], [0, -1]] {
-        context.tex_sub_image_2d(of, at, pixels);
+    for (x, y) in [(-1, 0), (0, -1)] {
+        context.tex_image(of, from(x, y), in_array(pixels));
         assert_eq!(errors(&mut context), [gl::INVALID_VALUE]);
     }
-    context.copy_tex_image_2d(FLAT, 0, 0x8058, 0, 0, 1, 1, 0);
+    context.copy_tex_image(flat(FLAT, 0, 1, 1), 0x8058, [0, 0], 0);
     assert_eq!(errors(&mut context), [gl::INVALID_ENUM]);
     context.send();
     assert!(gpu.told().is_empty());
 
-    context.copy_tex_image_2d(FLAT, 1, gl::RGB, 2, 3, 4, 5, 6);
-    context.copy_tex_sub_image_2d(FLAT, 1, 2, 3, 4, 5, 6, 7);
+    context.copy_tex_image(flat(FLAT, 1, 4, 5), gl::RGB, [2, 3], 6);
+    context.copy_tex_sub_image(flat(FLAT, 1, 6, 7), [2, 3, 0], [4, 5]);
     context.send();
     let told = [
         format!(
@@ -324,7 +325,7 @@ fn an_image_is_of_a_texture_that_there_is() {
             gl::RGB
         ),
         format!(
-            "CopyTexSubImage2D {{ target: {FLAT}, level: 1, to_x: 2, to_y: 3, x: 4, y: 5, width: 6, height: 7 }}"
+            "CopyTexSubImage {{ target: {FLAT}, level: 1, to: [2, 3, 0], x: 4, y: 5, width: 6, height: 7 }}"
         ),
     ];
     assert_eq!(gpu.told(), told);
@@ -338,8 +339,8 @@ fn uploaded(context: &mut Context, gpu: &Fake, of: Image, bytes: &[u8]) -> Vec<S
     } else {
         ArrayKind::Uint16
     };
-    context.tex_image_2d(of, of.format as i32, 0, Some((array, bytes)));
-    context.tex_sub_image_2d(of, [3, 5], Some((array, bytes)));
+    context.tex_image(of, to_all(of.format as i32), in_array(Some((array, bytes))));
+    context.tex_image(of, from(3, 5), in_array(Some((array, bytes))));
     context.send();
     assert_eq!(errors(context), NONE);
     gpu.told()
@@ -358,8 +359,8 @@ fn rows_go_with_nothing_between_them() {
     };
     let wanted = |bytes: [u8; 9]| {
         [
-            format!("TexImage2D All [1, 3] {bytes:?}"),
-            format!("TexSubImage2D All [3, 5] [1, 3] {bytes:?}"),
+            format!("TexImage All [1, 3, 1] {bytes:?}"),
+            format!("TexSubImage All [3, 5, 0] [1, 3, 1] {bytes:?}"),
         ]
     };
     // The last row ends where its last pixel does.
@@ -424,9 +425,12 @@ fn colors_are_multiplied_by_their_alpha() {
         ),
     ] {
         let told = uploaded(&mut context, &gpu, image(3, 1, format, kind), &from);
-        let wanted = format!("TexImage2D All [3, 1] {to:?}");
+        let wanted = format!("TexImage All [3, 1, 1] {to:?}");
         assert_eq!(told[0], wanted, "{format:#x} {kind:#x}");
-        assert_eq!(told[1], format!("TexSubImage2D All [3, 5] [3, 1] {to:?}"));
+        assert_eq!(
+            told[1],
+            format!("TexSubImage All [3, 5, 0] [3, 1, 1] {to:?}")
+        );
     }
 }
 
@@ -444,20 +448,28 @@ fn an_image_of_no_size_or_beyond_any_goes_without_pixels() {
     ] {
         let of = image(width, height, gl::RGBA, gl::UNSIGNED_BYTE);
         let told = uploaded(&mut context, &gpu, of, &[0; 4]);
-        let size = format!("[{width}, {height}]");
+        let size = format!("[{width}, {height}, 1]");
         let wanted = [
-            format!("TexImage2D All {size} None"),
-            format!("TexSubImage2D All [3, 5] {size} []"),
+            format!("TexImage All {size} Zeros"),
+            format!("TexSubImage All [3, 5, 0] {size} []"),
         ];
         assert_eq!(told, wanted);
     }
     // There is room for the largest, but not in this array.
     let of = image(2048, 2048, gl::RGBA, gl::UNSIGNED_BYTE);
-    context.tex_image_2d(of, RGBA, 0, Some((ArrayKind::Uint8, &[0; 4])));
+    context.tex_image(
+        of,
+        to_all(RGBA),
+        in_array(Some((ArrayKind::Uint8, &[0; 4]))),
+    );
     assert_eq!(errors(&mut context), [gl::INVALID_OPERATION]);
-    context.tex_image_2d(of, RGBA, 3, None);
+    let by = By::TexImage {
+        internal_format: RGBA,
+        border: 3,
+    };
+    context.tex_image(of, by, in_array(None));
     context.send();
-    assert_eq!(gpu.told(), ["TexImage2D All [2048, 2048] None"]);
+    assert_eq!(gpu.told(), ["TexImage All [2048, 2048, 1] Zeros"]);
 }
 
 /// Room for all of it is made, or found, before any goes.
@@ -472,39 +484,37 @@ fn a_large_image_goes_in_pieces() {
     let part = 512 * 256 * 4;
     let told = uploaded(&mut context, &gpu, of(256), &bytes[..part]);
     let wanted = [
-        format!("TexImage2D All [512, 256] {part} from 0 to 255"),
-        format!("TexSubImage2D All [3, 5] [512, 256] {part} from 0 to 255"),
+        format!("TexImage All [512, 256, 1] {part} from 0 to 255"),
+        format!("TexSubImage All [3, 5, 0] [512, 256, 1] {part} from 0 to 255"),
     ];
     assert_eq!(told, wanted);
     let told = uploaded(&mut context, &gpu, of(514), &bytes);
     let last = 2 * 512 * 4;
     let wanted = [
-        "TexImage2D First [512, 514] None".to_owned(),
-        format!("TexSubImage2D Next [0, 0] [512, 256] {part} from 0 to 255"),
-        format!("TexSubImage2D Next [0, 256] [512, 256] {part} from 0 to 255"),
-        format!("TexSubImage2D Next [0, 512] [512, 2] {last} from 0 to 1"),
-        format!("TexSubImage2D First [3, 263] [512, 256] {part} from 2 to 1"),
-        format!("TexSubImage2D Next [3, 5] [512, 256] {part} from 0 to 255"),
-        format!("TexSubImage2D Next [3, 261] [512, 2] {last} from 0 to 1"),
+        "TexImage First [512, 514, 1] Zeros".to_owned(),
+        format!("TexSubImage Next [0, 0, 0] [512, 256, 1] {part} from 0 to 255"),
+        format!("TexSubImage Next [0, 256, 0] [512, 256, 1] {part} from 0 to 255"),
+        format!("TexSubImage Next [0, 512, 0] [512, 2, 1] {last} from 0 to 1"),
+        format!("TexSubImage First [3, 517, 0] [512, 2, 1] {last} from 0 to 1"),
+        format!("TexSubImage Next [3, 5, 0] [512, 256, 1] {part} from 0 to 255"),
+        format!("TexSubImage Next [3, 261, 0] [512, 256, 1] {part} from 0 to 255"),
     ];
     assert_eq!(told, wanted);
     context.pixel_store(gl::UNPACK_FLIP_Y_WEBGL, 1);
-    let told = uploaded(&mut context, &gpu, of(257), &bytes[..part + 512 * 4]);
+    let row = 512 * 4;
+    let told = uploaded(&mut context, &gpu, of(257), &bytes[..part + row]);
     let wanted = [
-        "TexImage2D First [512, 257] None".to_owned(),
-        format!("TexSubImage2D Next [0, 0] [512, 256] {part} from 0 to 1"),
-        format!(
-            "TexSubImage2D Next [0, 256] [512, 1] {} from 0 to 0",
-            512 * 4
-        ),
-        format!("TexSubImage2D First [3, 6] [512, 256] {part} from 255 to 0"),
-        format!("TexSubImage2D Next [3, 5] [512, 1] {} from 0 to 0", 512 * 4),
+        "TexImage First [512, 257, 1] Zeros".to_owned(),
+        format!("TexSubImage Next [0, 0, 0] [512, 256, 1] {part} from 0 to 1"),
+        format!("TexSubImage Next [0, 256, 0] [512, 1, 1] {row} from 0 to 0"),
+        format!("TexSubImage First [3, 261, 0] [512, 1, 1] {row} from 0 to 0"),
+        format!("TexSubImage Next [3, 5, 0] [512, 256, 1] {part} from 0 to 1"),
     ];
     assert_eq!(told, wanted);
 }
 
-/// What `context` sends for `source`, `of` being as large: by `texImage2D`, and by
-/// `texSubImage2D` at 3, 5.
+/// What `context` sends for a source of `pixels`, `of` being as large: by `texImage2D`, and
+/// by `texSubImage2D` at 3, 5.
 fn uploaded_source(
     context: &mut Context,
     gpu: &Fake,
@@ -512,9 +522,15 @@ fn uploaded_source(
     pixels: &[u8],
     is_flipped: bool,
 ) -> Vec<String> {
-    let source = Source { pixels, is_flipped };
-    context.tex_image_2d_of(of, RGBA, source);
-    context.tex_sub_image_2d_of(of, [3, 5], source);
+    let [width, height, _] = of.place.size;
+    let source = Source {
+        width,
+        height,
+        pixels,
+        is_flipped,
+    };
+    context.tex_image_of(of, to_all(RGBA), source);
+    context.tex_image_of(of, from(3, 5), source);
     context.send();
     gpu.told()
 }
@@ -570,8 +586,8 @@ fn an_image_is_packed_as_its_format() {
                 [&first[..], &second].concat()
             };
             let wanted = [
-                format!("TexImage2D All [1, 2] {packed:?}"),
-                format!("TexSubImage2D All [3, 5] [1, 2] {packed:?}"),
+                format!("TexImage All [1, 2, 1] {packed:?}"),
+                format!("TexSubImage All [3, 5, 0] [1, 2, 1] {packed:?}"),
             ];
             assert_eq!(told, wanted, "{format:#x} {kind:#x} {is_flipped}");
         }
@@ -583,66 +599,55 @@ fn an_image_is_packed_as_its_format() {
 #[test]
 fn an_image_is_taken_as_the_page_wants() {
     let (mut context, gpu, _its) = bound();
-    let takes = |context: &mut Context, internal| {
-        context.takes_source(FLAT, internal, gl::RGBA, gl::UNSIGNED_BYTE)
-    };
+    let of = image(1, 1, gl::RGBA, gl::UNSIGNED_BYTE);
+    let takes = |context: &mut Context, by| context.takes_source(&of, by);
     let [as_it_is, both] = [false, true].map(|is| Unpack {
         is_flipped: is,
         is_premultiplied: is,
     });
-    assert_eq!(takes(&mut context, Some(RGBA)), Some(as_it_is));
+    assert_eq!(takes(&mut context, to_all(RGBA)), Some(as_it_is));
     context.pixel_store(gl::UNPACK_FLIP_Y_WEBGL, 1);
     let flipped = Unpack {
         is_flipped: true,
         ..as_it_is
     };
-    assert_eq!(takes(&mut context, None), Some(flipped));
+    assert_eq!(takes(&mut context, from(0, 0)), Some(flipped));
     context.pixel_store(gl::UNPACK_PREMULTIPLY_ALPHA_WEBGL, 1);
-    assert_eq!(takes(&mut context, None), Some(both));
+    assert_eq!(takes(&mut context, from(0, 0)), Some(both));
     // Which is for who makes it: what it is by now is what is uploaded.
-    let of = image(1, 1, gl::RGBA, gl::UNSIGNED_BYTE);
     let told = uploaded_source(&mut context, &gpu, of, &[200, 100, 50, 0], false);
-    assert_eq!(told[0], "TexImage2D All [1, 1] [200, 100, 50, 0]");
+    assert_eq!(told[0], "TexImage All [1, 1, 1] [200, 100, 50, 0]");
     assert_eq!(errors(&mut context), NONE);
 
-    for (target, internal, format, kind, error) in [
-        (CUBE, None, gl::RGBA, gl::UNSIGNED_BYTE, gl::INVALID_ENUM),
-        (
-            FACE,
-            None,
-            gl::RGBA,
-            gl::UNSIGNED_BYTE,
-            gl::INVALID_OPERATION,
-        ),
-        (
-            FLAT,
-            Some(FLAT.cast_signed()),
-            gl::RGBA,
-            gl::UNSIGNED_BYTE,
-            gl::INVALID_VALUE,
-        ),
-        (FLAT, None, FLAT, gl::UNSIGNED_BYTE, gl::INVALID_ENUM),
-        (FLAT, None, gl::RGBA, gl::FLOAT, gl::INVALID_ENUM),
-        (
-            FLAT,
-            None,
-            gl::RGB,
-            gl::UNSIGNED_SHORT_4_4_4_4,
-            gl::INVALID_OPERATION,
-        ),
+    let (byte, short) = (gl::UNSIGNED_BYTE, gl::UNSIGNED_SHORT_4_4_4_4);
+    let sub = from(0, 0);
+    for (target, by, format, kind, error) in [
+        (CUBE, sub, gl::RGBA, byte, gl::INVALID_ENUM),
+        (FACE, sub, gl::RGBA, byte, gl::INVALID_OPERATION),
+        (FLAT, to_all(FLAT as i32), gl::RGBA, byte, gl::INVALID_VALUE),
+        (FLAT, sub, FLAT, byte, gl::INVALID_ENUM),
+        (FLAT, sub, gl::RGBA, gl::FLOAT, gl::INVALID_ENUM),
+        (FLAT, sub, gl::RGB, short, gl::INVALID_OPERATION),
     ] {
-        assert_eq!(context.takes_source(target, internal, format, kind), None);
+        let place = flat(target, 0, 1, 1);
+        let of = Image {
+            place,
+            format,
+            kind,
+        };
+        assert_eq!(context.takes_source(&of, by), None);
         assert_eq!(errors(&mut context), [error], "{target} {format} {kind}");
     }
     context.send();
     gpu.told();
-    for at in [[-1, 0], [0, -1]] {
-        let pixels = &[0; 4];
+    for (x, y) in [(-1, 0), (0, -1)] {
         let source = Source {
-            pixels,
+            width: 1,
+            height: 1,
+            pixels: &[0; 4],
             is_flipped: false,
         };
-        context.tex_sub_image_2d_of(of, at, source);
+        context.tex_image_of(of, from(x, y), source);
         assert_eq!(errors(&mut context), [gl::INVALID_VALUE]);
     }
     // It isn't as large as it says, or there is nothing of it.
@@ -654,7 +659,7 @@ fn an_image_is_taken_as_the_page_wants() {
     }
     gpu.process().loss = Some(Loss::Gpu);
     assert!(context.is_lost_now());
-    assert_eq!(takes(&mut context, None), None);
+    assert_eq!(takes(&mut context, from(0, 0)), None);
 }
 
 /// It goes in pieces as an array does, of as many of its own rows.
@@ -666,11 +671,11 @@ fn a_large_source_goes_in_pieces() {
     let told = uploaded_source(&mut context, &gpu, of, &pixels, true);
     let part = 512 * 256;
     let wanted = [
-        "TexImage2D First [512, 257] None".to_owned(),
-        format!("TexSubImage2D Next [0, 0] [512, 256] {part} from 0 to 1"),
-        "TexSubImage2D Next [0, 256] [512, 1] 512 from 0 to 0".to_owned(),
-        format!("TexSubImage2D First [3, 6] [512, 256] {part} from 255 to 0"),
-        "TexSubImage2D Next [3, 5] [512, 1] 512 from 0 to 0".to_owned(),
+        "TexImage First [512, 257, 1] Zeros".to_owned(),
+        format!("TexSubImage Next [0, 0, 0] [512, 256, 1] {part} from 0 to 1"),
+        "TexSubImage Next [0, 256, 0] [512, 1, 1] 512 from 0 to 0".to_owned(),
+        "TexSubImage First [3, 261, 0] [512, 1, 1] 512 from 0 to 0".to_owned(),
+        format!("TexSubImage Next [3, 5, 0] [512, 256, 1] {part} from 0 to 1"),
     ];
     assert_eq!(told, wanted);
 }

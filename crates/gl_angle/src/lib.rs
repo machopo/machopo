@@ -86,7 +86,7 @@ mod image;
 mod metal;
 
 pub use context::{Context, WebGl};
-pub use current::{ActiveInfo, Current, UniformBlock, UniformPlace};
+pub use current::{ActiveInfo, Blocks, Current, Texels, UniformBlock, UniformPlace};
 pub use display::{Display, Gpu};
 #[cfg(target_os = "linux")]
 pub use dmabuf::{Dmabuf, DmabufPlane};

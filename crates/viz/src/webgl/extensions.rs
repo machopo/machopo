@@ -168,9 +168,9 @@ mod tests {
     use gfx::{Color, Size};
     use gl_angle::{Display, WebGl};
     use protocol::webgl::{
-        Answer, BufferId, Command, Data, DrawingBufferAttributes, FramebufferId, Numbers, Part,
-        PixelsOf, Plain, ProgramId, Question, ShaderId, TextOf, TextureId, VertexArrayId,
-        WebGlVersion, push,
+        Answer, Blocks, BufferId, Command, Data, DrawingBufferAttributes, FramebufferId, Numbers,
+        Part, PixelsOf, Plain, ProgramId, Question, ShaderId, Texels, TextOf, TextureId,
+        VertexArrayId, WebGlVersion, push,
     };
 
     use super::super::context::{Context, Over};
@@ -618,17 +618,16 @@ mod tests {
                             target: FLAT,
                             texture: Some(texture),
                         },
-                        Command::TexImage2D {
+                        Command::TexImage {
                             part: Part::All,
                             target: FLAT,
                             level: 0,
+                            size: [2, 2, 1],
                             internal_format: gl::GL_RGBA.cast_signed(),
-                            width: 2,
-                            height: 2,
                             border: 0,
                             format: gl::GL_RGBA,
                             kind: gl::GL_UNSIGNED_BYTE,
-                            pixels: None,
+                            pixels: Texels::Zeros,
                         },
                         Command::CreateFramebuffer { framebuffer },
                         Command::BindFramebuffer {
@@ -776,24 +775,21 @@ mod tests {
                 ]
                 .concat();
                 run(display, context, &begin);
-                let image = |blocks| Command::CompressedTexImage2D {
+                let image = |blocks| Command::CompressedTexImage {
                     target: FLAT,
                     level: 0,
+                    size: [8, 4, 1],
                     internal_format: FORMAT,
-                    width: 8,
-                    height: 4,
                     border: 0,
-                    blocks: Data(blocks),
+                    blocks: Blocks::Here(Data(blocks)),
                 };
-                let part = |x, blocks| Command::CompressedTexSubImage2D {
+                let part = |x, blocks| Command::CompressedTexSubImage {
                     target: FLAT,
                     level: 0,
-                    x,
-                    y: 0,
-                    width: 4,
-                    height: 4,
+                    at: [x, 0, 0],
+                    size: [4, 4, 1],
                     format: FORMAT,
-                    blocks: Data(blocks),
+                    blocks: Blocks::Here(Data(blocks)),
                 };
                 let before = |blocks| Command::BlocksBefore(Data(blocks));
                 let draws = |display: &mut Display, context: &mut Context, all: &[_]| {
@@ -849,13 +845,12 @@ mod tests {
             DrawingBufferAttributes::default(),
             |display, context, _| {
                 let (framebuffer, texture) = (FramebufferId(4), TextureId(3));
-                let image = |format: u32, pixels| Command::TexImage2D {
+                let image = |format: u32, pixels| Command::TexImage {
                     part: Part::All,
                     target: FLAT,
                     level: 0,
+                    size: [1, 1, 1],
                     internal_format: format.cast_signed(),
-                    width: 1,
-                    height: 1,
                     border: 0,
                     format,
                     kind: gl::GL_FLOAT,
@@ -867,7 +862,7 @@ mod tests {
                         target: FLAT,
                         texture: Some(texture),
                     },
-                    image(gl::GL_RGBA, None),
+                    image(gl::GL_RGBA, Texels::Zeros),
                     Command::CreateFramebuffer { framebuffer },
                     Command::BindFramebuffer {
                         framebuffer: Some(framebuffer),
@@ -891,7 +886,7 @@ mod tests {
                 };
                 assert!(!is_complete(display, context));
                 let on = Command::EnableExtension(Extension::WebglColorBufferFloat);
-                run(display, context, &[on, image(gl::GL_RGBA, None)]);
+                run(display, context, &[on, image(gl::GL_RGBA, Texels::Zeros)]);
                 assert!(is_complete(display, context));
                 let bright = clear_color([2.5, -1.0, 0.0, 1.0]);
                 run(display, context, &[bright, CLEAR]);
@@ -912,19 +907,17 @@ mod tests {
                 let floats: Vec<f32> = floats.iter().copied().map(f32::from_ne_bytes).collect();
                 assert_eq!(floats, [2.5, -1.0, 0.0, 1.0]);
                 // Whatever else is changed of one goes by the page's name for it.
-                let part = Command::TexSubImage2D {
+                let part = Command::TexSubImage {
                     part: Part::All,
                     target: FLAT,
                     level: 0,
-                    x: 0,
-                    y: 0,
-                    width: 1,
-                    height: 1,
+                    at: [0, 0, 0],
+                    size: [1, 1, 1],
                     format: gl::GL_RGBA,
                     kind: gl::GL_FLOAT,
-                    pixels: Data(&[0; 16]),
+                    pixels: Texels::Here(Data(&[0; 16])),
                 };
-                run(display, context, &[part, image(gl::GL_RGB, None)]);
+                run(display, context, &[part, image(gl::GL_RGB, Texels::Zeros)]);
                 assert_eq!(error(display, context), gl::GL_NO_ERROR);
             },
         );

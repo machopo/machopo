@@ -9,7 +9,8 @@ use std::time::Duration;
 use elise::{External, Gc, GcObject, HeapVector, JsEdge, LocalExternal, Member, Persistent};
 use gfx::Size;
 use webgl::object::{
-    Buffer, Framebuffer, Program, Renderbuffer, Shader, Texture, UniformLocation, VertexArray,
+    Buffer, Framebuffer, Program, Renderbuffer, Sampler, Shader, Texture, UniformLocation,
+    VertexArray,
 };
 use webgl::{
     ActiveInfo, Created, Extension, Gpu, Loss, ShaderPrecision, WebGlPictureId, WebGlVersion,
@@ -44,7 +45,7 @@ pub struct WebGlRenderingContext {
     uniform_buffer: Member<WebGlObject>,
     /// The buffers that uniforms are read from, each at its number.
     uniform_buffers: Member<HeapVector<WebGlPart>>,
-    /// The units with textures, by their numbers, till the last that had one.
+    /// The units with something bound in them, by their numbers, till the last that had.
     texture_units: Member<HeapVector<WebGlTextureUnit>>,
     /// None is `own_vertices`.
     vertex_array: Member<WebGlObject>,
@@ -73,11 +74,14 @@ pub struct WebGlVertexAttribute {
     is_normalized: Cell<bool>,
 }
 
-/// The textures that a unit has.
+/// What a unit for textures has, by [`WebGlUnitBinding`].
 #[derive(GcObject)]
 pub struct WebGlTextureUnit {
     flat: Member<WebGlObject>,
     cube: Member<WebGlObject>,
+    volume: Member<WebGlObject>,
+    layers: Member<WebGlObject>,
+    sampler: Member<WebGlObject>,
 }
 
 /// What a page made with a context (Blink's `WebGLObject`).
@@ -106,6 +110,7 @@ pub enum WebGlObjectKind {
     Framebuffer(Framebuffer),
     Program(Program),
     Renderbuffer(Renderbuffer),
+    Sampler(Sampler),
     Shader(Shader),
     Texture(Texture),
     VertexArray(VertexArray),
@@ -169,11 +174,16 @@ pub enum WebGlBinding {
     UniformBuffer,
 }
 
-/// Which of a unit's textures.
+/// Where a unit for textures has one object bound.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum WebGlTextureTarget {
+pub enum WebGlUnitBinding {
+    /// A texture of a target each.
     Flat,
     Cube,
+    Volume,
+    Layers,
+    /// What says how they are read, if they don't themselves.
+    Sampler,
 }
 
 impl<'gc> Cx<'_, 'gc> {
@@ -589,36 +599,39 @@ impl<'gc> Cx<'_, 'gc> {
         buffers.expect("a context's uniform buffers")
     }
 
-    /// The texture that the unit `unit` of `context` has.
-    pub fn webgl_texture(
+    /// What the unit `unit` of `context` has bound there.
+    pub fn webgl_bound_in(
         &self,
         context: Gc<'gc, WebGlRenderingContext>,
         unit: usize,
-        target: WebGlTextureTarget,
+        at: WebGlUnitBinding,
     ) -> Option<Gc<'gc, WebGlObject>> {
         let units = self.webgl_texture_units(context);
         let unit = (unit < units.len()).then(|| units.get(self.gc, unit))??;
-        webgl_unit_texture(unit, target).get(self.gc)
+        webgl_unit_binding(unit, at).get(self.gc)
     }
 
     /// `unit` is one of those that `context` has: OpenGL's limit is what bounds it.
-    pub fn set_webgl_texture(
+    pub fn set_webgl_bound_in(
         &self,
         context: Gc<'gc, WebGlRenderingContext>,
         unit: usize,
-        target: WebGlTextureTarget,
-        texture: Option<Gc<'gc, WebGlObject>>,
+        at: WebGlUnitBinding,
+        object: Option<Gc<'gc, WebGlObject>>,
     ) {
         let units = self.webgl_texture_units(context);
         while units.len() <= unit {
             let empty = WebGlTextureUnitInit {
                 flat: None,
                 cube: None,
+                volume: None,
+                layers: None,
+                sampler: None,
             };
             units.push(self.gc, self.gc.alloc_in(&sites::OTHER, empty));
         }
         if let Some(unit) = units.get(self.gc, unit) {
-            webgl_unit_texture(unit, target).set(self.gc, texture);
+            webgl_unit_binding(unit, at).set(self.gc, object);
         }
     }
 
@@ -709,12 +722,14 @@ impl<'gc> Cx<'_, 'gc> {
                 unbind(&context.renderbuffer);
                 self.detach_webgl_object(context, object);
             }
-            WebGlObjectKind::Texture(_) => {
+            WebGlObjectKind::Sampler(_) | WebGlObjectKind::Texture(_) => {
                 let units = self.webgl_texture_units(context);
                 for index in 0..units.len() {
                     if let Some(unit) = units.get(self.gc, index) {
-                        unbind(&unit.flat);
-                        unbind(&unit.cube);
+                        let unit = unit.into_ref();
+                        let textures = [&unit.flat, &unit.cube, &unit.volume, &unit.layers];
+                        textures.into_iter().for_each(unbind);
+                        unbind(&unit.sampler);
                     }
                 }
                 self.detach_webgl_object(context, object);
@@ -939,13 +954,16 @@ fn webgl_buffers<'gc>(context: Gc<'gc, WebGlRenderingContext>) -> [&'gc Member<W
     ]
 }
 
-fn webgl_unit_texture<'gc>(
+fn webgl_unit_binding<'gc>(
     unit: Gc<'gc, WebGlTextureUnit>,
-    target: WebGlTextureTarget,
+    at: WebGlUnitBinding,
 ) -> &'gc Member<WebGlObject> {
     let unit = unit.into_ref();
-    match target {
-        WebGlTextureTarget::Flat => &unit.flat,
-        WebGlTextureTarget::Cube => &unit.cube,
+    match at {
+        WebGlUnitBinding::Flat => &unit.flat,
+        WebGlUnitBinding::Cube => &unit.cube,
+        WebGlUnitBinding::Volume => &unit.volume,
+        WebGlUnitBinding::Layers => &unit.layers,
+        WebGlUnitBinding::Sampler => &unit.sampler,
     }
 }

@@ -557,9 +557,12 @@ PROTOCOL_BOUNDED_WIRE_INNER_TYPES = {
         "DevToolsSessionStatePayload": "carried inside DevToolsSessionState (BoundedWire)",
     },
     "crates/protocol/src/webgl/command.rs": {
+        "Blocks": "carried inside Command",
         "Command": "many carried inside WebGlMsg::Commands (BoundedBigBuffer)",
         "Data": "carried inside Command",
         "Part": "carried inside Command",
+        "PixelStoreParams": "carried inside Command",
+        "Texels": "carried inside Command",
         "UniformKind": "carried inside Command",
     },
 }

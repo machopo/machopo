@@ -5,14 +5,15 @@ mod loss;
 mod program;
 mod texture;
 mod uniform_buffer;
+mod volume;
 mod webgl2;
 
 use std::sync::{Mutex, MutexGuard};
 
 use protocol::BoundedVec;
 use protocol::webgl::{
-    ActiveInfo, BufferId, BytesOf, Log, MAX_DATA_BYTES, MAX_READ_BYTES, Numbers, Pixels, PixelsOf,
-    ProgramId, Text, UniformBlock, UniformPlace, WebGlContextId, commands,
+    ActiveInfo, BufferId, BytesOf, Log, MAX_DATA_BYTES, MAX_READ_BYTES, Numbers, PixelsOf,
+    ProgramId, Texels, Text, UniformBlock, UniformPlace, WebGlContextId, commands,
 };
 
 use super::*;
@@ -58,6 +59,65 @@ fn seen(data: &[u8]) -> String {
     }
 }
 
+fn seen_texels(texels: Texels<'_>) -> String {
+    match texels {
+        Texels::Here(data) => seen(&data),
+        other => format!("{other:?}"),
+    }
+}
+
+fn seen_blocks(blocks: protocol::webgl::Blocks<'_>) -> String {
+    match blocks {
+        protocol::webgl::Blocks::Here(data) => seen(&data),
+        other => format!("{other:?}"),
+    }
+}
+
+/// A page's array of a kind, from where it means on.
+impl Array for (ArrayKind, &[u8]) {
+    fn kind(&self) -> ArrayKind {
+        self.0
+    }
+
+    fn size(&self) -> Option<usize> {
+        Some(self.1.len())
+    }
+
+    fn lend<T>(self, len: usize, f: impl FnOnce(&[u8]) -> T) -> Option<T> {
+        self.1.get(..len).map(f)
+    }
+}
+
+/// `pixels` in such an array, or none.
+fn in_array(pixels: Option<(ArrayKind, &[u8])>) -> Pixels<(ArrayKind, &[u8])> {
+    pixels.map_or(Pixels::None, Pixels::In)
+}
+
+fn in_blocks(blocks: &[u8]) -> Blocks<(ArrayKind, &[u8])> {
+    Blocks::In((ArrayKind::Other, blocks))
+}
+
+/// Pixels of a texture without layers.
+const fn flat(target: u32, level: i32, width: i32, height: i32) -> Place {
+    Place {
+        target,
+        level,
+        size: [width, height, 1],
+        is_deep: false,
+    }
+}
+
+const fn to_all(internal_format: i32) -> By {
+    By::TexImage {
+        internal_format,
+        border: 0,
+    }
+}
+
+const fn from(x: i32, y: i32) -> By {
+    By::TexSubImage { at: [x, y, 0] }
+}
+
 /// The byte that a pixel has as its `index`th.
 fn pixel(x: i32, y: i32, index: i32) -> u8 {
     (x * 100 + y * 10 + index) as u8
@@ -65,9 +125,9 @@ fn pixel(x: i32, y: i32, index: i32) -> u8 {
 
 /// Those of `which` that are within `size`, as ANGLE has them: it leaves the others as they
 /// are.
-fn pixels(which: PixelsOf, size: Option<[i32; 2]>) -> Pixels {
+fn pixels(which: PixelsOf, size: Option<[i32; 2]>) -> protocol::webgl::Pixels {
     let bytes = usize::try_from(which.bytes).unwrap();
-    let mut read = Pixels {
+    let mut read = protocol::webgl::Pixels {
         columns: 0,
         rows: 0,
         bytes: BoundedBigBuffer::try_new(vec![0xEE; bytes]).unwrap(),
@@ -90,7 +150,7 @@ fn pixels(which: PixelsOf, size: Option<[i32; 2]>) -> Pixels {
         }
         read.bytes = BoundedBigBuffer::try_new(all).unwrap();
     }
-    Pixels {
+    protocol::webgl::Pixels {
         columns: columns as u32,
         rows: rows as u32,
         ..read
@@ -128,34 +188,29 @@ impl Gpu for Fake {
                 format!("BufferSubData {offset} {}", data.len())
             }
             Command::BlocksBefore(blocks) => format!("BlocksBefore {}", seen(&blocks)),
-            Command::CompressedTexImage2D {
+            Command::CompressedTexImage {
                 level,
                 internal_format,
-                width,
-                height,
+                size,
                 border,
                 blocks,
                 ..
             } => {
-                let blocks = seen(&blocks);
+                let blocks = seen_blocks(blocks);
                 format!(
-                    "CompressedTexImage2D {level} {internal_format:#x} [{width}, {height}] {border} {blocks}"
+                    "CompressedTexImage {level} {internal_format:#x} {size:?} {border} {blocks}"
                 )
             }
-            Command::CompressedTexSubImage2D {
+            Command::CompressedTexSubImage {
                 level,
-                x,
-                y,
-                width,
-                height,
+                at,
+                size,
                 format,
                 blocks,
                 ..
             } => {
-                let blocks = seen(&blocks);
-                format!(
-                    "CompressedTexSubImage2D {level} [{x}, {y}] [{width}, {height}] {format:#x} {blocks}"
-                )
+                let blocks = seen_blocks(blocks);
+                format!("CompressedTexSubImage {level} {at:?} {size:?} {format:#x} {blocks}")
             }
             Command::MultiDraw {
                 mode,
@@ -170,27 +225,21 @@ impl Gpu for Fake {
                 let buffers: Vec<u32> = numbers(&buffers).collect();
                 format!("DrawBuffers {buffers:x?}")
             }
-            Command::TexImage2D {
-                part,
-                width,
-                height,
-                pixels,
-                ..
+            Command::TexImage {
+                part, size, pixels, ..
             } => {
-                let pixels = pixels.map_or("None".into(), |pixels| seen(&pixels));
-                format!("TexImage2D {part:?} [{width}, {height}] {pixels}")
+                let pixels = seen_texels(pixels);
+                format!("TexImage {part:?} {size:?} {pixels}")
             }
-            Command::TexSubImage2D {
+            Command::TexSubImage {
                 part,
-                x,
-                y,
-                width,
-                height,
+                at,
+                size,
                 pixels,
                 ..
             } => {
-                let pixels = seen(&pixels);
-                format!("TexSubImage2D {part:?} [{x}, {y}] [{width}, {height}] {pixels}")
+                let pixels = seen_texels(pixels);
+                format!("TexSubImage {part:?} {at:?} {size:?} {pixels}")
             }
             command => format!("{command:?}"),
         });

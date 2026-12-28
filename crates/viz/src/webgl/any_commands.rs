@@ -11,8 +11,8 @@ use gl_angle::{Display, gl};
 use protocol::bounded::BoundedString;
 use protocol::webgl::{
     Answer, BufferId, BytesOf, Command, Data, DrawingBufferAttributes, Extension, FramebufferId,
-    Numbers, Part, PixelsOf, Plain, ProgramId, Question, ShaderId, TextOf, TextureId, WebGlVersion,
-    push,
+    Numbers, Part, PixelsOf, Plain, ProgramId, Question, SamplerId, ShaderId, Texels, TextOf,
+    TextureId, WebGlVersion, push,
 };
 use serde::de::value::U32Deserializer;
 use serde::de::{self, Deserialize, DeserializeSeed, IntoDeserializer, Visitor};
@@ -143,7 +143,14 @@ const BUFFERS: [u32; 11] = [
 ];
 
 /// What a texture is bound to, and what of it an image is.
-const TEXTURES: [u32; 2] = [gl::GL_TEXTURE_2D, 0x8513];
+const TEXTURES: [u32; 5] = [
+    gl::GL_TEXTURE_2D,
+    gl::GL_TEXTURE_2D,
+    0x8513,
+    gl::GL_TEXTURE_3D,
+    gl::GL_TEXTURE_2D_ARRAY,
+];
+const DEEP: [u32; 2] = [gl::GL_TEXTURE_3D, gl::GL_TEXTURE_2D_ARRAY];
 const IMAGES: [u32; 5] = [
     gl::GL_TEXTURE_2D,
     gl::GL_TEXTURE_2D,
@@ -153,8 +160,8 @@ const IMAGES: [u32; 5] = [
 ];
 
 /// `ALPHA` to `LUMINANCE_ALPHA`, those with most colors more often, a depth, one with a
-/// stencil, and `SRGB_ALPHA`.
-const FORMATS: [u32; 11] = [
+/// stencil, `SRGB_ALPHA`, `RED` and `RGBA_INTEGER`.
+const FORMATS: [u32; 13] = [
     gl::GL_ALPHA,
     gl::GL_RGB,
     gl::GL_RGBA,
@@ -166,6 +173,19 @@ const FORMATS: [u32; 11] = [
     0x1902,
     0x84F9,
     0x8C42,
+    0x1903,
+    0x8D99,
+];
+
+/// `RGBA8`, `R8`, `RGBA32F`, `RGBA8UI`, `RGB9_E5` and `DEPTH24_STENCIL8`.
+const SIZED: [u32; 7] = [
+    gl::GL_RGBA8,
+    gl::GL_RGBA8,
+    0x8229,
+    0x8814,
+    0x8D7C,
+    0x8C3D,
+    0x88F0,
 ];
 
 /// Of blocks, 8 and 16 bytes each.
@@ -197,14 +217,19 @@ const ATTACHMENTS: [u32; 6] = [
 ];
 
 /// How a texture is read: its names and what they may be.
-const HOW_READ: [u32; 5] = [
+const HOW_READ: [u32; 9] = [
     0x2800,
     0x2801,
     gl::GL_TEXTURE_WRAP_S,
     gl::GL_TEXTURE_WRAP_T,
     gl::GL_TEXTURE_MAX_ANISOTROPY_EXT,
+    // Across layers, from which level on, till which, and as compared.
+    0x8072,
+    0x813C,
+    gl::GL_TEXTURE_MAX_LOD,
+    0x884C,
 ];
-const READ_SO: [i32; 6] = [0x2600, 0x2601, 0x2700, 0x2703, 0x2901, 0x812F];
+const READ_SO: [i32; 8] = [0x2600, 0x2601, 0x2700, 0x2703, 0x2901, 0x812F, 1, 0x884E];
 
 const U32S: [u32; 30] = [
     gl::GL_ARRAY_BUFFER,
@@ -403,8 +428,18 @@ impl AnyCommand<'_> {
             ("BindTexture" | "GenerateMipmap" | "TexParameterf" | "TexParameteri", "target") => {
                 return self.random.of(&TEXTURES);
             }
-            ("CopyTexImage2D" | "CopyTexSubImage2D" | "TexImage2D" | "TexSubImage2D", "target")
-            | (_, "texture_target") => return self.random.of(&IMAGES),
+            ("CopyTexImage2D", "target") | (_, "texture_target") => {
+                return self.random.of(&IMAGES);
+            }
+            ("TexStorage2D", "target") => return self.random.of(&[gl::GL_TEXTURE_2D, 0x8513]),
+            ("TexStorage3D", "target") => return self.random.of(&DEEP),
+            (command, "target") if command.contains("Tex") => {
+                return if self.random.one_in(3) {
+                    self.random.of(&DEEP)
+                } else {
+                    self.random.of(&IMAGES)
+                };
+            }
             ("RenderbufferStorage", "internal_format") if is_right => &[
                 gl::GL_DEPTH_COMPONENT16,
                 gl::GL_STENCIL_INDEX8,
@@ -413,18 +448,20 @@ impl AnyCommand<'_> {
                 0x8D62,
                 0x84F9,
             ],
-            ("CompressedTexImage2D" | "CompressedTexSubImage2D", "target") => {
-                return self.random.of(&IMAGES);
-            }
-            ("CompressedTexImage2D" | "CompressedTexSubImage2D", "format" | "internal_format")
+            ("CompressedTexImage" | "CompressedTexSubImage", "format" | "internal_format")
                 if is_right =>
             {
                 &BLOCKS
             }
             (_, "format" | "internal_format") if is_right => &FORMATS,
-            ("TexImage2D" | "TexSubImage2D", "kind") if is_right => &PIXELS,
+            ("TexStorage2D" | "TexStorage3D", "internal_format") if is_right => &SIZED,
+            ("TexImage" | "TexSubImage", "kind") if is_right => &PIXELS,
+            (_, "unit") if is_right => &[0, 0, 1],
             ("ActiveTexture", "unit") if is_right => &[gl::GL_TEXTURE0, gl::GL_TEXTURE0 + 1],
-            ("TexParameterf" | "TexParameteri", "name") if is_right => &HOW_READ,
+            (
+                "SamplerParameterf" | "SamplerParameteri" | "TexParameterf" | "TexParameteri",
+                "name",
+            ) if is_right => &HOW_READ,
             // The renderer lets the page have no other.
             ("CreateShader", "kind") => {
                 return self
@@ -502,13 +539,24 @@ impl AnyCommand<'_> {
             "width" if self.command.contains("Tex") => {
                 self.random.of(&[0, 1, 2, 4, 4, 4, 32, 100, -1, i32::MAX])
             }
+            // One of a texture's three.
+            "side" => self
+                .random
+                .of(&[0, 1, 1, 1, 2, 2, 4, 4, 4, 16, 40, -1, i32::MAX]),
+            "depth" => self.random.of(&[0, 1, 2, 4, 40, -1, i32::MAX]),
+            "levels" => self.random.of(&[0, 1, 1, 1, 2, 3, 40, -1]),
+            "alignment" => self.random.of(&[1, 1, 2, 4, 8, 3]),
+            "row_length" | "image_height" => self.random.of(&[0, 0, 0, 1, 4, 5, -1, i32::MAX]),
+            "skip_pixels" | "skip_rows" | "skip_images" => {
+                self.random.of(&[0, 0, 0, 0, 1, 2, -1, i32::MAX])
+            }
+            // How many bytes of blocks a buffer has.
+            "size" if self.command.contains("Tex") => self.random.of(&[0, 8, 8, 16, 32, -1]),
             "height" if self.command.contains("Tex") => {
                 self.random.of(&[0, 1, 1, 2, 2, 16, 100, -1, i32::MAX])
             }
             "level" | "border" if !self.random.one_in(12) => self.random.of(&[0, 0, 0, 0, 1]),
-            "to_x" | "to_y" | "x" | "y"
-                if self.command.contains("Tex") && !self.random.one_in(12) =>
-            {
+            "at" | "to" | "x" | "y" if self.command.contains("Tex") && !self.random.one_in(12) => {
                 self.random.of(&[0, 0, 0, 1, 2])
             }
             // A texture's format, once it is made.
@@ -637,9 +685,13 @@ impl<'de> de::Deserializer<'de> for &mut AnyCommand<'_> {
         visitor: V,
     ) -> Result<V::Value, Nothing> {
         let one = self.random.of(commands);
-        if let "Part" | "UniformKind" | "Extension" = kind {
+        match kind {
             // What a field is: the command is what it was.
-            return visitor.visit_enum(Field(one));
+            "Part" | "UniformKind" | "Extension" => return visitor.visit_enum(Field(one)),
+            "Blocks" | "Texels" => {
+                return visitor.visit_enum(Within { command: self, one });
+            }
+            _ => {}
         }
         // One of a kind of them, once `Command` said which kind.
         self.command = one;
@@ -648,7 +700,18 @@ impl<'de> de::Deserializer<'de> for &mut AnyCommand<'_> {
 
     no_command_has! {
         i8 i16 i128 u8 u16 u64 u128 f64 char string byte_buf unit unit_struct seq
-        tuple_struct map struct identifier ignored_any
+        tuple_struct map identifier ignored_any
+    }
+
+    /// What a field has of its own.
+    fn deserialize_struct<V: Visitor<'de>>(
+        self,
+        _: &'static str,
+        fields: &'static [&'static str],
+        visitor: V,
+    ) -> Result<V::Value, Nothing> {
+        let command = self;
+        visitor.visit_seq(Fields { command, fields })
     }
 
     /// An array.
@@ -657,6 +720,9 @@ impl<'de> de::Deserializer<'de> for &mut AnyCommand<'_> {
         len: usize,
         visitor: V,
     ) -> Result<V::Value, Nothing> {
+        if self.field == "size" {
+            self.field = "side";
+        }
         visitor.visit_seq(Items { command: self, len })
     }
 }
@@ -688,6 +754,25 @@ impl<'de> de::EnumAccess<'de> for &mut AnyCommand<'_> {
     fn variant_seed<V: DeserializeSeed<'de>>(self, seed: V) -> Result<(V::Value, Self), Nothing> {
         let command: de::value::StrDeserializer<'_, Nothing> = self.command.into_deserializer();
         Ok((seed.deserialize(command)?, self))
+    }
+}
+
+/// One of the few that a field may be, which has something in it.
+struct Within<'a, 'b> {
+    command: &'a mut AnyCommand<'b>,
+    one: &'static str,
+}
+
+impl<'de, 'a, 'b> de::EnumAccess<'de> for Within<'a, 'b> {
+    type Error = Nothing;
+    type Variant = &'a mut AnyCommand<'b>;
+
+    fn variant_seed<V: DeserializeSeed<'de>>(
+        self,
+        seed: V,
+    ) -> Result<(V::Value, Self::Variant), Nothing> {
+        let one: de::value::StrDeserializer<'_, Nothing> = self.one.into_deserializer();
+        Ok((seed.deserialize(one)?, self.command))
     }
 }
 
@@ -794,6 +879,7 @@ impl Page {
             ("ShaderId", &[1, 2]),
             ("TextureId", &[1]),
             ("FramebufferId", &[1]),
+            ("SamplerId", &[]),
             ("VertexArrayId", &[]),
         ] {
             self.things.there.insert(kind, there.to_vec());
@@ -868,17 +954,16 @@ impl Page {
                     target: gl::GL_TEXTURE_2D,
                     texture: Some(texture),
                 },
-                Command::TexImage2D {
+                Command::TexImage {
                     part: Part::All,
                     target: gl::GL_TEXTURE_2D,
                     level: 0,
                     internal_format: gl::GL_RGBA.cast_signed(),
-                    width: 4,
-                    height: 4,
+                    size: [4, 4, 1],
                     border: 0,
                     format: gl::GL_RGBA,
                     kind: gl::GL_UNSIGNED_BYTE,
-                    pixels: Some(Data(&DATA[..64])),
+                    pixels: Texels::Here(Data(&DATA[..64])),
                 },
                 Command::CreateFramebuffer { framebuffer },
                 Command::BindFramebuffer {
@@ -982,8 +1067,9 @@ impl Page {
 
     fn numbers(&mut self) -> Numbers {
         let programs = &self.things.there["ProgramId"];
+        let samplers = &self.things.there["SamplerId"];
         let index = self.random.of(&[0, 0, 1, 15, 16, u32::MAX]);
-        match self.random.below(12) {
+        match self.random.below(13) {
             0 => Numbers::OfBuffer {
                 target: self.random.of(&BUFFERS),
                 name: self
@@ -1026,6 +1112,10 @@ impl Page {
                 program: ProgramId(self.random.of(programs)),
                 block: index,
                 name: self.random.of(&[gl::GL_UNIFORM_BLOCK_BINDING, 5]),
+            },
+            12 if !samplers.is_empty() => Numbers::OfSampler {
+                sampler: SamplerId(self.random.of(samplers)),
+                name: self.random.of(&HOW_READ),
             },
             // The renderer lets the page have no others.
             4 => Numbers::OfPrecision {

@@ -152,6 +152,8 @@ impl<'a> Current<'a> {
         bind_buffer_range(target: u32, index: u32, buffer: u32, offset: i64, size: i64) = glBindBufferRange;
         bind_framebuffer(target: u32, framebuffer: u32) = glBindFramebuffer;
         bind_renderbuffer(target: u32, renderbuffer: u32) = glBindRenderbuffer;
+        /// The texture unit `unit` is read as `sampler` says, not as its textures do: 0 is none.
+        bind_sampler(unit: u32, sampler: u32) = glBindSampler;
         bind_texture(target: u32, texture: u32) = glBindTexture;
         blend_color(red: f32, green: f32, blue: f32, alpha: f32) = glBlendColor;
         blend_equation(mode: u32) = glBlendEquation;
@@ -172,6 +174,9 @@ impl<'a> Current<'a> {
         copy_tex_image_2d(target: u32, level: i32, internal_format: u32, x: i32, y: i32, width: i32, height: i32, border: i32) = glCopyTexImage2D;
         #[expect(clippy::too_many_arguments, reason = "OpenGL's own")]
         copy_tex_sub_image_2d(target: u32, level: i32, to_x: i32, to_y: i32, x: i32, y: i32, width: i32, height: i32) = glCopyTexSubImage2D;
+        /// As `copy_tex_sub_image_2d`, to the texture's layer `to_z`.
+        #[expect(clippy::too_many_arguments, reason = "OpenGL's own")]
+        copy_tex_sub_image_3d(target: u32, level: i32, to_x: i32, to_y: i32, to_z: i32, x: i32, y: i32, width: i32, height: i32) = glCopyTexSubImage3D;
         /// Copies between the buffers that are bound to the two, or within the one that is
         /// bound to both, if what is read isn't what is written.
         copy_buffer_sub_data(read_target: u32, write_target: u32, read_offset: i64, write_offset: i64, size: i64) = glCopyBufferSubData;
@@ -214,6 +219,8 @@ impl<'a> Current<'a> {
         polygon_offset_clamp(factor: f32, units: f32, clamp: f32) = glPolygonOffsetClampEXT;
         renderbuffer_storage(target: u32, internal_format: u32, width: i32, height: i32) = glRenderbufferStorage;
         sample_coverage(value: f32, inverts: bool) = glSampleCoverage;
+        sampler_parameter_f(sampler: u32, name: u32, value: f32) = glSamplerParameterf;
+        sampler_parameter_i(sampler: u32, name: u32, value: i32) = glSamplerParameteri;
         scissor(x: i32, y: i32, width: i32, height: i32) = glScissor;
         stencil_func(function: u32, reference: i32, mask: u32) = glStencilFunc;
         stencil_func_separate(face: u32, function: u32, reference: i32, mask: u32) = glStencilFuncSeparate;
@@ -223,6 +230,11 @@ impl<'a> Current<'a> {
         stencil_op_separate(face: u32, fail: u32, depth_fail: u32, depth_pass: u32) = glStencilOpSeparate;
         tex_parameter_f(target: u32, name: u32, value: f32) = glTexParameterf;
         tex_parameter_i(target: u32, name: u32, value: i32) = glTexParameteri;
+        /// Gives the texture all of its levels, from the first on, each half as large as the
+        /// one before: they stay so. Their pixels are 0.
+        tex_storage_2d(target: u32, levels: i32, internal_format: u32, width: i32, height: i32) = glTexStorage2D;
+        /// As `tex_storage_2d`, in space or in layers.
+        tex_storage_3d(target: u32, levels: i32, internal_format: u32, width: i32, height: i32, depth: i32) = glTexStorage3D;
         /// The program reads its block `index` of uniforms from the buffer that is bound to
         /// `GL_UNIFORM_BUFFER` as its `binding`.
         uniform_block_binding(program: u32, index: u32, binding: u32) = glUniformBlockBinding;
@@ -248,6 +260,7 @@ impl<'a> Current<'a> {
         create_buffer = glGenBuffers, delete_buffer = glDeleteBuffers;
         create_framebuffer = glGenFramebuffers, delete_framebuffer = glDeleteFramebuffers;
         create_renderbuffer = glGenRenderbuffers, delete_renderbuffer = glDeleteRenderbuffers;
+        create_sampler = glGenSamplers, delete_sampler = glDeleteSamplers;
         create_texture = glGenTextures, delete_texture = glDeleteTextures;
     }
 
@@ -772,6 +785,22 @@ impl<'a> Current<'a> {
         })
     }
 
+    /// As [`get_integers`](Self::get_integers), those of `sampler`.
+    pub fn get_sampler_integers(&mut self, sampler: u32, name: u32, values: &mut [i32]) -> usize {
+        written(values, |room, count, values| {
+            // SAFETY: as in `get_integers`.
+            unsafe { ffi::glGetSamplerParameterivRobustANGLE(sampler, name, room, count, values) }
+        })
+    }
+
+    /// As [`get_sampler_integers`](Self::get_sampler_integers), those that aren't whole.
+    pub fn get_sampler_floats(&mut self, sampler: u32, name: u32, values: &mut [f32]) -> usize {
+        written(values, |room, count, values| {
+            // SAFETY: as in `get_integers`.
+            unsafe { ffi::glGetSamplerParameterfvRobustANGLE(sampler, name, room, count, values) }
+        })
+    }
+
     /// As [`get_integers`](Self::get_integers), those of a level of the texture that is bound
     /// to `target` ([`enable_drawing_buffers`](Self::enable_drawing_buffers)).
     pub fn get_tex_level_integers(
@@ -1068,10 +1097,10 @@ impl<'a> Current<'a> {
         unsafe { ffi::glShaderSource(shader, 1, &raw const text, &raw const length) }
     }
 
-    /// Makes the texture's `level` that large. With `pixels` it is filled from
-    /// them, which is an error if they are too few; without, with zeros.
+    /// Makes the texture's `level` that large, and fills it with `pixels`, which is an error if
+    /// they are too few.
     #[expect(clippy::too_many_arguments, reason = "OpenGL's own")]
-    pub fn tex_image_2d(
+    pub fn tex_image_2d<'b>(
         &mut self,
         target: u32,
         level: i32,
@@ -1081,14 +1110,13 @@ impl<'a> Current<'a> {
         border: i32,
         format: u32,
         kind: u32,
-        pixels: Option<&[u8]>,
+        pixels: impl Into<Texels<'b>>,
     ) {
-        let size = pixels.map_or(0, |pixels| i32::try_from(pixels.len()).unwrap_or(i32::MAX));
-        let from: *const c_void = pixels.map_or(null(), |pixels| pixels.as_ptr().cast());
-        // SAFETY: the context is current. ANGLE reads at most `size` bytes of
-        // `pixels`, during the call. With a buffer bound to
-        // `GL_PIXEL_UNPACK_BUFFER` it takes the address for a distance into it,
-        // and reads there what is before its end.
+        let (size, from) = pixels.into().at();
+        // SAFETY: the context is current. ANGLE reads at most `size` bytes from there, during
+        // the call. With a buffer bound to `GL_PIXEL_UNPACK_BUFFER` it takes the address for a
+        // distance into it, and reads there what is before its end; without one, nothing is
+        // read where the size is 0.
         unsafe {
             ffi::glTexImage2DRobustANGLE(
                 target,
@@ -1105,10 +1133,42 @@ impl<'a> Current<'a> {
         }
     }
 
+    /// As [`tex_image_2d`](Self::tex_image_2d), a texture in space or in layers.
+    #[expect(clippy::too_many_arguments, reason = "OpenGL's own")]
+    pub fn tex_image_3d<'b>(
+        &mut self,
+        target: u32,
+        level: i32,
+        internal_format: i32,
+        [width, height, depth]: [i32; 3],
+        border: i32,
+        format: u32,
+        kind: u32,
+        pixels: impl Into<Texels<'b>>,
+    ) {
+        let (size, from) = pixels.into().at();
+        // SAFETY: as in `tex_image_2d`.
+        unsafe {
+            ffi::glTexImage3DRobustANGLE(
+                target,
+                level,
+                internal_format,
+                width,
+                height,
+                depth,
+                border,
+                format,
+                kind,
+                size,
+                from,
+            );
+        }
+    }
+
     /// Copies `pixels` over so many of the texture's `level`, from `x` and `y` on. It is an
     /// error if they are too few, or there aren't so many.
     #[expect(clippy::too_many_arguments, reason = "OpenGL's own")]
-    pub fn tex_sub_image_2d(
+    pub fn tex_sub_image_2d<'b>(
         &mut self,
         target: u32,
         level: i32,
@@ -1118,27 +1178,39 @@ impl<'a> Current<'a> {
         height: i32,
         format: u32,
         kind: u32,
-        pixels: &[u8],
+        pixels: impl Into<Texels<'b>>,
     ) {
-        let size = i32::try_from(pixels.len()).unwrap_or(i32::MAX);
+        let (size, from) = pixels.into().at();
         // SAFETY: as in `tex_image_2d`.
         unsafe {
             ffi::glTexSubImage2DRobustANGLE(
-                target,
-                level,
-                x,
-                y,
-                width,
-                height,
-                format,
-                kind,
-                size,
-                pixels.as_ptr().cast(),
+                target, level, x, y, width, height, format, kind, size, from,
             );
         }
     }
 
-    /// Makes the texture's `level` what `data` is, in a format that has blocks of pixels. It
+    /// As [`tex_sub_image_2d`](Self::tex_sub_image_2d), of a texture in space or in layers.
+    #[expect(clippy::too_many_arguments, reason = "OpenGL's own")]
+    pub fn tex_sub_image_3d<'b>(
+        &mut self,
+        target: u32,
+        level: i32,
+        [x, y, z]: [i32; 3],
+        [width, height, depth]: [i32; 3],
+        format: u32,
+        kind: u32,
+        pixels: impl Into<Texels<'b>>,
+    ) {
+        let (size, from) = pixels.into().at();
+        // SAFETY: as in `tex_image_2d`.
+        unsafe {
+            ffi::glTexSubImage3DRobustANGLE(
+                target, level, x, y, z, width, height, depth, format, kind, size, from,
+            );
+        }
+    }
+
+    /// Makes the texture's `level` what `blocks` is, in a format that has blocks of pixels. It
     /// is an error if that is of another length than so many pixels have.
     #[expect(clippy::too_many_arguments, reason = "OpenGL's own")]
     pub fn compressed_tex_image_2d(
@@ -1149,12 +1221,15 @@ impl<'a> Current<'a> {
         width: i32,
         height: i32,
         border: i32,
-        data: &[u8],
+        blocks: Blocks<'_>,
     ) {
-        let size = i32::try_from(data.len()).unwrap_or(i32::MAX);
-        // SAFETY: the context is current. ANGLE reads the `size` bytes of `data` during the
+        let Some((size, from)) = self.blocks_at(blocks) else {
+            return;
+        };
+        // SAFETY: the context is current. ANGLE reads the `size` bytes from there during the
         // call, unless so many are wrong. With a buffer bound to `GL_PIXEL_UNPACK_BUFFER` it
-        // takes the address for a distance into it, and reads there what is before its end.
+        // takes the address for a distance into it, and reads there what is before its end:
+        // `blocks_at` gives one only if there is such a buffer.
         unsafe {
             ffi::glCompressedTexImage2D(
                 target,
@@ -1164,12 +1239,42 @@ impl<'a> Current<'a> {
                 height,
                 border,
                 size,
-                data.as_ptr().cast(),
+                from,
             );
         }
     }
 
-    /// Copies `data` over so many pixels of the texture's `level`, from `x` and `y` on
+    /// As [`compressed_tex_image_2d`](Self::compressed_tex_image_2d), a texture in space or in
+    /// layers.
+    pub fn compressed_tex_image_3d(
+        &mut self,
+        target: u32,
+        level: i32,
+        internal_format: u32,
+        [width, height, depth]: [i32; 3],
+        border: i32,
+        blocks: Blocks<'_>,
+    ) {
+        let Some((size, from)) = self.blocks_at(blocks) else {
+            return;
+        };
+        // SAFETY: as in `compressed_tex_image_2d`.
+        unsafe {
+            ffi::glCompressedTexImage3D(
+                target,
+                level,
+                internal_format,
+                width,
+                height,
+                depth,
+                border,
+                size,
+                from,
+            );
+        }
+    }
+
+    /// Copies `blocks` over so many pixels of the texture's `level`, from `x` and `y` on
     /// ([`compressed_tex_image_2d`](Self::compressed_tex_image_2d)).
     #[expect(clippy::too_many_arguments, reason = "OpenGL's own")]
     pub fn compressed_tex_sub_image_2d(
@@ -1181,22 +1286,50 @@ impl<'a> Current<'a> {
         width: i32,
         height: i32,
         format: u32,
-        data: &[u8],
+        blocks: Blocks<'_>,
     ) {
-        let size = i32::try_from(data.len()).unwrap_or(i32::MAX);
+        let Some((size, from)) = self.blocks_at(blocks) else {
+            return;
+        };
         // SAFETY: as in `compressed_tex_image_2d`.
         unsafe {
-            ffi::glCompressedTexSubImage2D(
-                target,
-                level,
-                x,
-                y,
-                width,
-                height,
-                format,
-                size,
-                data.as_ptr().cast(),
+            ffi::glCompressedTexSubImage2D(target, level, x, y, width, height, format, size, from);
+        }
+    }
+
+    /// As [`compressed_tex_sub_image_2d`](Self::compressed_tex_sub_image_2d), of a texture in
+    /// space or in layers.
+    pub fn compressed_tex_sub_image_3d(
+        &mut self,
+        target: u32,
+        level: i32,
+        [x, y, z]: [i32; 3],
+        [width, height, depth]: [i32; 3],
+        format: u32,
+        blocks: Blocks<'_>,
+    ) {
+        let Some((size, from)) = self.blocks_at(blocks) else {
+            return;
+        };
+        // SAFETY: as in `compressed_tex_image_2d`.
+        unsafe {
+            ffi::glCompressedTexSubImage3D(
+                target, level, x, y, z, width, height, depth, format, size, from,
             );
+        }
+    }
+
+    /// How many bytes of `blocks` there are, and from where on. None if they are to be in the
+    /// buffer that is bound and there is none: ANGLE would take the distance for an address,
+    /// which these functions have no other to tell the size for.
+    fn blocks_at(&mut self, blocks: Blocks<'_>) -> Option<(i32, *const c_void)> {
+        match blocks {
+            Blocks::Memory(blocks) => Some(Texels::Memory(blocks).at()),
+            Blocks::Buffer { offset, size } => {
+                let mut bound = [0];
+                self.get_integers(ffi::GL_PIXEL_UNPACK_BUFFER_BINDING, &mut bound);
+                (bound != [0]).then(|| (size, without_provenance(offset)))
+            }
         }
     }
 
@@ -1241,6 +1374,60 @@ impl<'a> Current<'a> {
         // SAFETY: as in `vertex_attrib_pointer`.
         unsafe { ffi::glVertexAttribIPointer(index, size, kind, stride, offset) }
     }
+}
+
+/// Where the pixels are that a texture is to have.
+#[derive(Debug, Clone, Copy)]
+pub enum Texels<'a> {
+    /// Nowhere: they are 0. Only a whole level can be made so.
+    Zeros,
+    /// It is an error to have them there while a buffer is bound to `GL_PIXEL_UNPACK_BUFFER`.
+    Memory(&'a [u8]),
+    /// In that buffer, from this byte on, which is an error if none is bound.
+    Buffer(usize),
+}
+
+impl Texels<'_> {
+    /// How many bytes ANGLE may read at which address: none are where that isn't one.
+    fn at(self) -> (i32, *const c_void) {
+        match self {
+            Self::Zeros => (0, null()),
+            // More than that are no use to it.
+            Self::Memory(pixels) => (
+                i32::try_from(pixels.len()).unwrap_or(i32::MAX),
+                pixels.as_ptr().cast(),
+            ),
+            Self::Buffer(offset) => (0, without_provenance(offset)),
+        }
+    }
+}
+
+impl<'a> From<&'a [u8]> for Texels<'a> {
+    fn from(pixels: &'a [u8]) -> Self {
+        Self::Memory(pixels)
+    }
+}
+
+impl<'a, const N: usize> From<&'a [u8; N]> for Texels<'a> {
+    fn from(pixels: &'a [u8; N]) -> Self {
+        Self::Memory(pixels)
+    }
+}
+
+impl<'a> From<Option<&'a [u8]>> for Texels<'a> {
+    fn from(pixels: Option<&'a [u8]>) -> Self {
+        pixels.map_or(Self::Zeros, Self::Memory)
+    }
+}
+
+/// Where the blocks of pixels are that a texture is to have.
+#[derive(Debug, Clone, Copy)]
+pub enum Blocks<'a> {
+    /// As [`Texels::Memory`].
+    Memory(&'a [u8]),
+    /// So many bytes of the buffer that is bound to `GL_PIXEL_UNPACK_BUFFER`: nothing is done
+    /// if none is.
+    Buffer { offset: usize, size: i32 },
 }
 
 /// The number of what `make` makes, which is one of the functions that write as many as they

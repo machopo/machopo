@@ -56,30 +56,26 @@ fn an_array_is_no_place_for_pixels_while_a_buffer_is_bound() {
     assert!(context.bind_texture(gl::TEXTURE_2D, Some(&texture)));
     let (mut fill, mut read) = (vec![], vec![]);
     let image = Image {
-        target: gl::TEXTURE_2D,
-        level: 0,
-        width: 1,
-        height: 1,
+        place: flat(gl::TEXTURE_2D, 0, 1, 1),
         format: gl::RGBA,
         kind: gl::UNSIGNED_BYTE,
     };
     let rgba = gl::RGBA.cast_signed();
-    let s3tc = 0x83F0;
+    let (s3tc, block) = (0x83F0, flat(gl::TEXTURE_2D, 0, 4, 4));
     context.enable_extension("WEBGL_compressed_texture_s3tc");
     let mut all = |context: &mut Context| {
         let pixels = Some((ArrayKind::Uint8, &[1, 2, 3, 4][..]));
         fill.clear();
-        context.tex_image_2d(image, rgba, 0, pixels);
+        context.tex_image(image, to_all(rgba), in_array(pixels));
         fill.push(errors(context));
-        context.tex_sub_image_2d(image, [0, 0], pixels);
+        context.tex_image(image, from(0, 0), in_array(pixels));
         fill.push(errors(context));
-        let (format, kind) = (image.format, image.kind);
-        let taken = context.takes_source(image.target, Some(rgba), format, kind);
+        let taken = context.takes_source(&image, to_all(rgba));
         assert_eq!(taken.is_none(), fill[0] != NONE);
         fill.push(errors(context));
-        context.compressed_tex_image_2d(image.target, 0, s3tc, 4, 4, 0, &[0; 8]);
+        context.compressed_tex_image(block, s3tc, 0, in_blocks(&[0; 8]));
         fill.push(errors(context));
-        context.compressed_tex_sub_image_2d(image.target, 0, 0, 0, 4, 4, s3tc, &[0; 8]);
+        context.compressed_tex_sub_image(block, [0; 3], s3tc, in_blocks(&[0; 8]));
         fill.push(errors(context));
         read.clear();
         read = context.read_pixels(area(0, 0, 1, 1), Some((ArrayKind::Uint8, 4)));

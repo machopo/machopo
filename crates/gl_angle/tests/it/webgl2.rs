@@ -1,20 +1,11 @@
 //! What only OpenGL ES 3 has, and so WebGL 2.
 
-use gl_angle::{Current, UniformBlock, UniformPlace, WebGl, gl};
+use gl_angle::{Current, Texels, UniformBlock, UniformPlace, WebGl, gl};
 
-use crate::angle::{SIDE, picture, program_of, read, triangle, with_angle};
+use crate::angle::{SIDE, picture, program_of, read, triangle, with_angle, with_two as in_two};
 
 const RED: [u8; 4] = [255, 0, 0, 255];
 const BLUE: [u8; 4] = [0, 0, 255, 255];
-
-fn in_two(test: fn(&mut Current<'_>)) {
-    with_angle(move |display| {
-        let mut context = display.create_context(WebGl::Two).unwrap();
-        let mut gl = display.make_current(&mut context).unwrap();
-        test(&mut gl);
-        assert_eq!(gl.get_error(), gl::GL_NO_ERROR);
-    });
-}
 
 /// Draws all of the picture.
 const VERTICES: &str = "#version 300 es
@@ -479,7 +470,7 @@ fn webgl_1_has_none_of_them() {
     with_angle(|display| {
         let mut context = display.create_context(WebGl::One).unwrap();
         let mut gl = display.make_current(&mut context).unwrap();
-        let refused: [fn(&mut Current<'_>); 13] = [
+        let refused: [fn(&mut Current<'_>); 24] = [
             |gl| gl.vertex_attrib_i4i(0, 1, 2, 3, 4),
             |gl| gl.vertex_attrib_i4ui(0, 1, 2, 3, 4),
             |gl| gl.vertex_attrib_i_pointer(0, 1, 0x1404, 0, 0),
@@ -498,6 +489,28 @@ fn webgl_1_has_none_of_them() {
             |gl| {
                 let name = gl::GL_UNIFORM_BUFFER_START;
                 assert_eq!(gl.get_indexed_integers(name, 0, &mut [0]), 0);
+            },
+            |gl| gl.tex_storage_2d(gl::GL_TEXTURE_2D, 1, gl::GL_RGBA8, 1, 1),
+            |gl| gl.tex_storage_3d(gl::GL_TEXTURE_3D, 1, gl::GL_RGBA8, 1, 1, 1),
+            |gl| {
+                let (rgba, byte) = (gl::GL_RGBA, gl::GL_UNSIGNED_BYTE);
+                let one = [1; 3];
+                let zeros = Texels::Zeros;
+                gl.tex_image_3d(gl::GL_TEXTURE_3D, 0, rgba as i32, one, 0, rgba, byte, zeros);
+            },
+            |gl| {
+                let (rgba, byte) = (gl::GL_RGBA, gl::GL_UNSIGNED_BYTE);
+                gl.tex_sub_image_3d(gl::GL_TEXTURE_3D, 0, [0; 3], [1; 3], rgba, byte, &[0; 4]);
+            },
+            |gl| gl.copy_tex_sub_image_3d(gl::GL_TEXTURE_3D, 0, 0, 0, 0, 0, 0, 1, 1),
+            |gl| assert_eq!(gl.create_sampler(), 0),
+            |gl| gl.delete_sampler(1),
+            |gl| gl.bind_sampler(0, 0),
+            |gl| gl.sampler_parameter_i(1, gl::GL_TEXTURE_MIN_FILTER, 0),
+            |gl| gl.sampler_parameter_f(1, gl::GL_TEXTURE_MAX_LOD, 0.0),
+            |gl| {
+                let name = gl::GL_TEXTURE_MIN_FILTER;
+                assert_eq!(gl.get_sampler_integers(1, name, &mut [0]), 0);
             },
         ];
         for call in refused {

@@ -443,3 +443,19 @@
 **Khronos 的測試**：WebGL 1 一樣過 971 頁裡的 937 頁。WebGL 2 第一次跑全部：2,865 頁過 1,133 頁。`conformance2/buffers`、`uniforms`、`state` 26 頁過 18 頁，沒過的 8 頁都用到後面的步驟才有的函式：transform feedback（3d）、從緩衝區填 texture、sampler、讀和畫的 framebuffer（3c）。整批用 debug 的 machopo 跑要 11 分鐘，因為 `conformance2/textures` 和 `deqp` 的 1,600 多頁大多叫了還沒有的函式。
 
 **mutation test**：138 條（`webgl` 76、`dom` 和 `dom_api` 和 `dom_js` 33、`viz` 17、`gl_angle` 9、`bindings` 3），都在 overlay 裡跑，`viz` 和 `gl_angle` 的在 Radeon 和 lavapipe 上都跑。第一輪有 10 條沒抓到：6 條補了測試，抓到了（壓縮的 texture 在綁著緩衝區時、刪掉的程式問不存在的項目、context 回來之後 uniform 的緩衝區要是空的、`getUniformIndices` 給的陣列可以改、共用的記憶體超出 view 的範圍）；另外 4 條是多餘的檢查，拿掉了。
+
+### 3c 前半：texture 和 sampler（2026-12-29，同一台）
+
+`gl_angle`、`protocol`、`webgl`、`dom`、`dom_api`、`dom_api_macros`、`renderer` 的全部測試，`viz`、`dom_js`、`browser`、`shell` 的 WebGL 的測試和 `dom_wasm` 的 `wit` 通過；`viz` 和 `gl_angle` 的也用 lavapipe 跑過。隨機指令（加了這一步的）顯示卡上 1,440 頁、lavapipe 上 960 頁，都過。clippy、`cargo fmt --check`、八個 `sanity.py`、`protocol_overview.py --check` 通過。Khronos 的測試等後半做完一起跑。
+
+**怎麼做的**：
+
+- **2D 的和有很多層的走同一條路**：大小一律是寬、高、層數，2D 的是一層。陣列、圖片、壓縮的資料都是，WebGL 1 的也是，所以大的一樣分成 512 KiB 一塊送。
+- **網頁的陣列是借來讀的，不先整個複製**：之前 `texImage2D` 先把陣列整個複製一份再排，現在直接從網頁的記憶體排進指令裡，只讀用得到的那些 byte。網頁在讀的中間不會跑，所以借著是安全的。
+- **`texImage2D` 最後一個參數可以是陣列、圖片，或在緩衝區裡的位置**：介面表照 WebIDL 的規則看它是什麼來挑函式，不是在函式裡自己猜。
+- **圖片可以變成 WebGL 2 的格式**（`RGB10_A2`、`RGBA16F`、`RGBA8UI` 這些）：在 renderer 裡從 RGBA 換算，結果和 Blink 的 `WebGLImageConversion` 一樣。
+- **每種格式能配哪些型別、哪種陣列**由 renderer 看（要先知道一個像素幾個 byte 才能排）；大小、格式和 texture 合不合由 ANGLE 看。
+
+**和 Chrome 不一樣的**：`texImage2D(…, div)` 這樣最後給一個不是圖片的元素時，這裡是 `TypeError`；照 WebIDL 的字面，它會被當成數字 0（緩衝區裡的位置），變成 `INVALID_OPERATION`。
+
+**mutation test**：191 條（`webgl` 134、`dom`、`dom_api` 和 `dom_js` 32、`viz` 20、`gl_angle` 5），都在 overlay 裡跑，`viz` 和 `gl_angle` 的在 Radeon 和 lavapipe 上都跑。第一輪沒抓到的 11 條：6 條補了測試，抓到了（層和層之間有空隙時不能整塊複製、大得算不出來的 3D 的大小、陣列太短、大小算不出來、綁不成的 sampler、`ImageBitmap` 當來源），4 條是等價的（在 `docs/test-gaps.md`），1 條改了等於沒改。

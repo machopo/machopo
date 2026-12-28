@@ -54,52 +54,7 @@ pub(crate) fn get<'gc>(
     Ok(extension.map(|extension| cx.webgl_extension(this, extension)))
 }
 
-// `WEBGL_compressed_texture_…`.
-
-#[expect(clippy::too_many_arguments, reason = "WebGL's")]
-pub(crate) fn compressed_tex_image_2d<'gc>(
-    cx: &ApiCx<'_, 'gc>,
-    this: Context<'gc>,
-    target: u32,
-    level: i32,
-    internal_format: u32,
-    width: i32,
-    height: i32,
-    border: i32,
-    blocks: &[u8],
-) -> Result<(), ApiError> {
-    cx.with_webgl(this, |context| {
-        context.compressed_tex_image_2d(
-            target,
-            level,
-            internal_format,
-            width,
-            height,
-            border,
-            blocks,
-        );
-    });
-    Ok(())
-}
-
-#[expect(clippy::too_many_arguments, reason = "WebGL's")]
-pub(crate) fn compressed_tex_sub_image_2d<'gc>(
-    cx: &ApiCx<'_, 'gc>,
-    this: Context<'gc>,
-    target: u32,
-    level: i32,
-    x: i32,
-    y: i32,
-    width: i32,
-    height: i32,
-    format: u32,
-    blocks: &[u8],
-) -> Result<(), ApiError> {
-    cx.with_webgl(this, |context| {
-        context.compressed_tex_sub_image_2d(target, level, x, y, width, height, format, blocks);
-    });
-    Ok(())
-}
+// `WEBGL_compressed_texture_astc`.
 
 /// `getSupportedProfiles`.
 pub(crate) fn astc_profiles<'gc>(

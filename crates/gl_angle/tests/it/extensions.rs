@@ -2,7 +2,7 @@
 
 use std::ffi::CString;
 
-use gl_angle::{Current, Display, WebGl, gl};
+use gl_angle::{Blocks, Current, Display, WebGl, gl};
 
 use crate::angle::{SIDE, picture, program, program_of, read, with_angle};
 
@@ -362,7 +362,7 @@ fn a_texture_of_blocks() {
         }
         let (red, blue) = (block([31, 0, 0]), block([0, 0, 31]));
         let both = [red, blue].concat();
-        gl.compressed_tex_image_2d(target, 0, format, 8, 4, 0, &both);
+        gl.compressed_tex_image_2d(target, 0, format, 8, 4, 0, Blocks::Memory(&both));
         assert_eq!(gl.get_error(), gl::GL_NO_ERROR);
         let ends = |gl: &mut Current<'_>| {
             gl.draw_arrays(STRIP, 0, 4);
@@ -370,18 +370,27 @@ fn a_texture_of_blocks() {
             [pixels[0], pixels[pixels.len() - 1]]
         };
         assert_eq!(ends(gl), [RED, BLUE]);
-        gl.compressed_tex_sub_image_2d(target, 0, 4, 0, 4, 4, format, &red);
-        gl.compressed_tex_sub_image_2d(target, 0, 0, 0, 4, 4, format, &blue);
+        gl.compressed_tex_sub_image_2d(target, 0, 4, 0, 4, 4, format, Blocks::Memory(&red));
+        gl.compressed_tex_sub_image_2d(target, 0, 0, 0, 4, 4, format, Blocks::Memory(&blue));
         assert_eq!(gl.get_error(), gl::GL_NO_ERROR);
         assert_eq!(ends(gl), [BLUE, RED]);
         // As long as so many blocks are, neither shorter nor longer, and whole ones.
         for (width, bytes) in [(8, &both[..15]), (8, &both[..0]), (4, &both[..])] {
-            gl.compressed_tex_image_2d(target, 0, format, width, 4, 0, bytes);
+            gl.compressed_tex_image_2d(target, 0, format, width, 4, 0, Blocks::Memory(bytes));
             assert_eq!(gl.get_error(), gl::GL_INVALID_VALUE);
-            gl.compressed_tex_sub_image_2d(target, 0, 0, 0, width, 4, format, bytes);
+            gl.compressed_tex_sub_image_2d(
+                target,
+                0,
+                0,
+                0,
+                width,
+                4,
+                format,
+                Blocks::Memory(bytes),
+            );
             assert_eq!(gl.get_error(), gl::GL_INVALID_VALUE);
         }
-        gl.compressed_tex_sub_image_2d(target, 0, 1, 0, 4, 4, format, &red);
+        gl.compressed_tex_sub_image_2d(target, 0, 1, 0, 4, 4, format, Blocks::Memory(&red));
         assert_eq!(gl.get_error(), gl::GL_INVALID_OPERATION);
         assert_eq!(ends(gl), [BLUE, RED]);
     });

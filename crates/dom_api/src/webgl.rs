@@ -4,21 +4,23 @@
 //! it isn't known here.
 
 pub(crate) mod extension;
+pub(crate) mod texture;
 pub(crate) mod webgl2;
 
-use canvas::bitmap::{ImageBitmapOptions, ImageBitmapSourceData, PremultiplyAlpha};
 use dom::{
     Event, EventFlags, NameId, NodeRef, NodeRoot, TargetRoot, WebGlActiveInfo, WebGlBinding,
     WebGlObject, WebGlObjectKind, WebGlRenderingContext, WebGlShaderPrecisionFormat,
-    WebGlTextureTarget, WebGlUniformLocation,
+    WebGlUniformLocation, WebGlUnitBinding,
 };
 use elise::{Gc, Persistent};
 use gfx::{AlphaType, Size};
 use webgl::gl;
-use webgl::object::{Buffer, Framebuffer, Program, Renderbuffer, Shader, Texture, VertexArray};
+use webgl::object::{
+    Buffer, Framebuffer, Program, Renderbuffer, Sampler, Shader, Texture, VertexArray,
+};
 use webgl::{
-    ActiveInfo, Area, ArrayKind, Attributes, Command, Created, Extension, Gpu, Image, NoContext,
-    Parameter, Plain, PowerPreference, ReadBack, Source, UniformKind, Unpack, Wanted, WebGlVersion,
+    ActiveInfo, Area, ArrayKind, Attributes, Command, Created, Extension, Gpu, NoContext,
+    Parameter, Plain, PowerPreference, ReadBack, UniformKind, Wanted, WebGlVersion,
 };
 
 use self::extension::OfContext;
@@ -26,10 +28,8 @@ use crate::event_target::dispatch;
 use crate::interfaces::{
     CanvasContextCreationAttributes, WebGLContextAttributes, WebGLContextEventInit,
 };
-use crate::typed::{
-    BufferDataSource, ImageBitmapSourceParam, NumberVec, OpFront, ScriptHost, WebGlParameterRet,
-};
-use crate::{ApiCx, ApiError, DomException, DomStr, ExceptionName, names};
+use crate::typed::{BufferDataSource, NumberVec, OpFront, ScriptHost, WebGlParameterRet};
+use crate::{ApiCx, ApiError, DomStr, names};
 
 type Context<'gc> = Gc<'gc, WebGlRenderingContext>;
 type Object<'gc> = Gc<'gc, WebGlObject>;
@@ -216,6 +216,7 @@ checked! {
     framebuffer_of is Framebuffer;
     program_of is Program;
     renderbuffer_of is Renderbuffer;
+    sampler_of is Sampler;
     shader_of is Shader;
     texture_of is Texture;
     vertex_array_of is VertexArray;
@@ -331,11 +332,12 @@ pub(crate) fn get_parameter<'gc>(
         gl::CURRENT_PROGRAM => cx.webgl_bound(this, WebGlBinding::Program),
         gl::FRAMEBUFFER_BINDING => cx.webgl_bound(this, WebGlBinding::Framebuffer),
         gl::RENDERBUFFER_BINDING => cx.webgl_bound(this, WebGlBinding::Renderbuffer),
-        gl::TEXTURE_BINDING_2D => bound_texture(cx, this, WebGlTextureTarget::Flat),
-        gl::TEXTURE_BINDING_CUBE_MAP => bound_texture(cx, this, WebGlTextureTarget::Cube),
+        gl::TEXTURE_BINDING_2D => bound_in_unit(cx, this, WebGlUnitBinding::Flat),
+        gl::TEXTURE_BINDING_CUBE_MAP => bound_in_unit(cx, this, WebGlUnitBinding::Cube),
         gl::VERTEX_ARRAY_BINDING if has_vertex_arrays(cx, this) => cx.webgl_vertex_array(this),
-        _ => match webgl2::buffer_binding_called(name).filter(|_| is_2(cx, this)) {
-            Some(at) => cx.webgl_bound(this, at),
+        _ => match webgl2::binding_called(name).filter(|_| is_2(cx, this)) {
+            Some(webgl2::Binding::OfContext(at)) => cx.webgl_bound(this, at),
+            Some(webgl2::Binding::OfUnit(at)) => bound_in_unit(cx, this, at),
             None => {
                 let parameter = cx.with_webgl(this, |context| context.parameter(name));
                 return Ok(WebGlParameterRet::Value(parameter));
@@ -354,14 +356,14 @@ fn has_vertex_arrays<'gc>(cx: &ApiCx<'_, 'gc>, this: Context<'gc>) -> bool {
     is_2(cx, this) || cx.with_webgl(this, |context| context.has_extension(by))
 }
 
-/// That of the unit that is active.
-fn bound_texture<'gc>(
+/// What the unit that is active has there.
+fn bound_in_unit<'gc>(
     cx: &ApiCx<'_, 'gc>,
     this: Context<'gc>,
-    target: WebGlTextureTarget,
+    at: WebGlUnitBinding,
 ) -> Option<Object<'gc>> {
     let unit = cx.with_webgl(this, |context| context.active_unit());
-    cx.webgl_texture(this, unit, target)
+    cx.webgl_bound_in(this, unit, at)
 }
 
 /// `object`, which `this` uses, for a page that asks what that is.
@@ -404,7 +406,13 @@ macro_rules! plain_members {
     )*};
 }
 
-webgl::plain_webgl_functions!(plain_members);
+#[expect(clippy::too_many_arguments, reason = "WebGL's")]
+mod plain {
+    use super::{ApiCx, ApiError, OfContext, Plain};
+
+    webgl::plain_webgl_functions!(plain_members);
+}
+pub(crate) use plain::*;
 
 // What is drawn, and where.
 
@@ -1224,318 +1232,7 @@ pub(crate) fn get_active_uniform<'gc>(
     Ok(info.map(|info| cx.create_webgl_active_info(info)))
 }
 
-// Textures.
-
-pub(crate) fn create_texture<'gc>(
-    cx: &ApiCx<'_, 'gc>,
-    this: Context<'gc>,
-) -> Result<Object<'gc>, ApiError> {
-    let texture = cx.with_webgl(this, webgl::Context::create_texture);
-    Ok(cx.create_webgl_object(WebGlObjectKind::Texture(texture)))
-}
-
-pub(crate) fn delete_texture<'gc>(
-    cx: &ApiCx<'_, 'gc>,
-    this: Context<'gc>,
-    texture: Option<Object<'gc>>,
-) -> Result<(), ApiError> {
-    if let Some(object) = texture {
-        let texture = texture_of(cx, object);
-        if cx.with_webgl(this, |context| context.delete_texture(texture)) {
-            cx.unbind_webgl_object(this, object);
-        }
-    }
-    Ok(())
-}
-
-pub(crate) fn is_texture<'gc>(
-    cx: &ApiCx<'_, 'gc>,
-    this: Context<'gc>,
-    texture: Option<Object<'gc>>,
-) -> Result<bool, ApiError> {
-    Ok(texture.is_some_and(|texture| {
-        let texture = texture_of(cx, texture);
-        cx.with_webgl(this, |context| context.is_texture(texture))
-    }))
-}
-
-pub(crate) fn bind_texture<'gc>(
-    cx: &ApiCx<'_, 'gc>,
-    this: Context<'gc>,
-    target: u32,
-    object: Option<Object<'gc>>,
-) -> Result<(), ApiError> {
-    let texture = object.map(|object| texture_of(cx, object));
-    let unit = cx.with_webgl(this, |context| {
-        let is_bound = context.bind_texture(target, texture);
-        is_bound.then(|| context.active_unit())
-    });
-    if let Some(unit) = unit {
-        let target = match target {
-            gl::TEXTURE_2D => WebGlTextureTarget::Flat,
-            _ => WebGlTextureTarget::Cube,
-        };
-        cx.set_webgl_texture(this, unit, target, object);
-    }
-    Ok(())
-}
-
-pub(crate) fn pixel_store_i<'gc>(
-    cx: &ApiCx<'_, 'gc>,
-    this: Context<'gc>,
-    name: u32,
-    value: i32,
-) -> Result<(), ApiError> {
-    cx.with_webgl(this, |context| context.pixel_store(name, value));
-    Ok(())
-}
-
-pub(crate) fn get_tex_parameter<'gc>(
-    cx: &ApiCx<'_, 'gc>,
-    this: Context<'gc>,
-    target: u32,
-    name: u32,
-) -> Result<WebGlParameterRet<'gc>, ApiError> {
-    let parameter = cx.with_webgl(this, |context| context.tex_parameter(target, name));
-    Ok(WebGlParameterRet::Value(parameter))
-}
-
-#[expect(clippy::too_many_arguments, reason = "WebGL's")]
-pub(crate) fn tex_image_2d<'gc>(
-    cx: &ApiCx<'_, 'gc>,
-    this: Context<'gc>,
-    target: u32,
-    level: i32,
-    internal_format: i32,
-    width: i32,
-    height: i32,
-    border: i32,
-    format: u32,
-    kind: u32,
-    pixels: Option<(ArrayKind, Vec<u8>)>,
-) -> Result<(), ApiError> {
-    let image = Image {
-        target,
-        level,
-        width,
-        height,
-        format,
-        kind,
-    };
-    let pixels = pixels.as_ref().map(|(kind, bytes)| (*kind, &bytes[..]));
-    cx.with_webgl(this, |context| {
-        context.tex_image_2d(image, internal_format, border, pixels);
-    });
-    Ok(())
-}
-
-#[expect(clippy::too_many_arguments, reason = "WebGL's")]
-pub(crate) fn tex_sub_image_2d<'gc>(
-    cx: &ApiCx<'_, 'gc>,
-    this: Context<'gc>,
-    target: u32,
-    level: i32,
-    x: i32,
-    y: i32,
-    width: i32,
-    height: i32,
-    format: u32,
-    kind: u32,
-    pixels: Option<(ArrayKind, Vec<u8>)>,
-) -> Result<(), ApiError> {
-    let image = Image {
-        target,
-        level,
-        width,
-        height,
-        format,
-        kind,
-    };
-    let pixels = pixels.as_ref().map(|(kind, bytes)| (*kind, &bytes[..]));
-    cx.with_webgl(this, |context| {
-        context.tex_sub_image_2d(image, [x, y], pixels)
-    });
-    Ok(())
-}
-
-#[expect(clippy::too_many_arguments, reason = "WebGL's")]
-pub(crate) fn tex_image_2d_of<'gc, O: OpFront>(
-    op: &mut O,
-    cx: &ApiCx<'_, 'gc>,
-    this: Context<'gc>,
-    target: u32,
-    level: i32,
-    internal_format: i32,
-    format: u32,
-    kind: u32,
-    source: ImageBitmapSourceParam<'gc>,
-) -> Result<(), ApiError> {
-    let image = Image {
-        target,
-        level,
-        width: 0,
-        height: 0,
-        format,
-        kind,
-    };
-    let internal = Some(internal_format);
-    with_source(
-        op,
-        cx,
-        this,
-        image,
-        internal,
-        source,
-        |context, image, source| {
-            context.tex_image_2d_of(image, internal_format, source);
-        },
-    )
-}
-
-#[expect(clippy::too_many_arguments, reason = "WebGL's")]
-pub(crate) fn tex_sub_image_2d_of<'gc, O: OpFront>(
-    op: &mut O,
-    cx: &ApiCx<'_, 'gc>,
-    this: Context<'gc>,
-    target: u32,
-    level: i32,
-    x: i32,
-    y: i32,
-    format: u32,
-    kind: u32,
-    source: ImageBitmapSourceParam<'gc>,
-) -> Result<(), ApiError> {
-    let image = Image {
-        target,
-        level,
-        width: 0,
-        height: 0,
-        format,
-        kind,
-    };
-    with_source(
-        op,
-        cx,
-        this,
-        image,
-        None,
-        source,
-        |context, image, source| {
-            context.tex_sub_image_2d_of(image, [x, y], source);
-        },
-    )
-}
-
-/// `f` with `source` as a texture is to have it, and `image` of its size: unless there is
-/// something wrong, or nothing in it yet.
-fn with_source<'gc, O: OpFront>(
-    op: &mut O,
-    cx: &ApiCx<'_, 'gc>,
-    this: Context<'gc>,
-    image: Image,
-    internal_format: Option<i32>,
-    source: ImageBitmapSourceParam<'gc>,
-    f: impl FnOnce(&mut webgl::Context, Image, Source<'_>),
-) -> Result<(), ApiError> {
-    if cx.with_webgl(this, |context| context.is_lost()) {
-        return Ok(());
-    }
-    let video = match source {
-        ImageBitmapSourceParam::Node(node) if cx.is_video(node) => Some(cx.video_size(node)),
-        _ => None,
-    };
-    let mut data = match crate::canvas::snapshot_bitmap_source(op, cx, source) {
-        Ok(data) => data,
-        Err(_) => {
-            // A video that has no picture yet leaves the texture as it is, in Blink.
-            if video.flatten().is_none_or(|size| size.is_empty()) {
-                fail(cx, this, gl::INVALID_VALUE);
-            }
-            return Ok(());
-        }
-    };
-    if !data.origin_clean() {
-        let message = match source {
-            ImageBitmapSourceParam::ImageBitmap(_) => {
-                "The ImageBitmap contains cross-origin data, and may not be loaded."
-            }
-            _ if video.is_some() => {
-                "The video element contains cross-origin data, and may not be loaded."
-            }
-            ImageBitmapSourceParam::Node(node) if cx.is_img(node) => {
-                "The image element contains cross-origin data, and may not be loaded."
-            }
-            _ => "Tainted canvases may not be loaded.",
-        };
-        return Err(ApiError::Dom(DomException {
-            name: ExceptionName::Security,
-            message: message.into(),
-        }));
-    }
-    let Image {
-        target,
-        format,
-        kind,
-        ..
-    } = image;
-    let unpack = cx.with_webgl(this, |context| {
-        context.takes_source(target, internal_format, format, kind)
-    });
-    let Some(mut unpack) = unpack else {
-        return Ok(());
-    };
-    // Taking its pixels is when that may be found out.
-    if let ImageBitmapSourceParam::Node(node) = source
-        && let Some(other) = cx.webgl_context(node)
-        && cx.with_webgl(other, |context| context.is_lost())
-    {
-        fail(cx, this, gl::INVALID_OPERATION);
-        return Ok(());
-    }
-    if let ImageBitmapSourceData::Pixels { premultiplied, .. } = &mut data {
-        if let ImageBitmapSourceParam::ImageBitmap(_) = source {
-            // It is as its page had it made.
-            unpack = Unpack {
-                is_flipped: false,
-                is_premultiplied: *premultiplied,
-            };
-        } else if video.is_some() {
-            // No picture has alpha: it is the same either way.
-            *premultiplied = unpack.is_premultiplied;
-        }
-    }
-    let options = ImageBitmapOptions {
-        premultiply_alpha: if unpack.is_premultiplied {
-            PremultiplyAlpha::Premultiply
-        } else {
-            PremultiplyAlpha::None
-        },
-        ..Default::default()
-    };
-    let document = cx.node_id(cx.document_of(cx.webgl_canvas(this)));
-    let bitmap = cx.lend_frame_layout(Some(document), |layout| layout.image_bitmap(data, options));
-    let bitmap = bitmap.flatten();
-    let pixels = bitmap.as_ref().and_then(|bitmap| {
-        let (width, height) = bitmap.size;
-        let side = |side| i32::try_from(side).ok();
-        Some((side(width)?, side(height)?, bitmap.image.pixels()?))
-    });
-    let Some((width, height, pixels)) = pixels else {
-        fail(cx, this, gl::INVALID_VALUE);
-        return Ok(());
-    };
-    let image = Image {
-        width,
-        height,
-        ..image
-    };
-    let source = Source {
-        pixels: &pixels,
-        is_flipped: unpack.is_flipped,
-    };
-    cx.with_webgl(this, |context| f(context, image, source));
-    Ok(())
-}
+// What is drawn to instead of the canvas, and reading what is drawn.
 
 /// What `canvas`'s WebGL context has on it, which the next frame would show, once the GPU
 /// process has drawn it (Blink's `WebGLRenderingContextBase::GetImage`), and what its alpha
@@ -1559,46 +1256,6 @@ pub(crate) fn canvas_image<'gc>(
         Some((gfx::ImageData::decoded(size, pixels), alpha))
     })
 }
-
-#[expect(clippy::too_many_arguments, reason = "WebGL's")]
-pub(crate) fn copy_tex_image_2d<'gc>(
-    cx: &ApiCx<'_, 'gc>,
-    this: Context<'gc>,
-    target: u32,
-    level: i32,
-    internal_format: u32,
-    x: i32,
-    y: i32,
-    width: i32,
-    height: i32,
-    border: i32,
-) -> Result<(), ApiError> {
-    cx.with_webgl(this, |context| {
-        context.copy_tex_image_2d(target, level, internal_format, x, y, width, height, border);
-    });
-    Ok(())
-}
-
-#[expect(clippy::too_many_arguments, reason = "WebGL's")]
-pub(crate) fn copy_tex_sub_image_2d<'gc>(
-    cx: &ApiCx<'_, 'gc>,
-    this: Context<'gc>,
-    target: u32,
-    level: i32,
-    to_x: i32,
-    to_y: i32,
-    x: i32,
-    y: i32,
-    width: i32,
-    height: i32,
-) -> Result<(), ApiError> {
-    cx.with_webgl(this, |context| {
-        context.copy_tex_sub_image_2d(target, level, to_x, to_y, x, y, width, height);
-    });
-    Ok(())
-}
-
-// What is drawn to instead of the canvas, and reading what is drawn.
 
 pub(crate) fn create_framebuffer<'gc>(
     cx: &ApiCx<'_, 'gc>,

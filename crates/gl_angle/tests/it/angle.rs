@@ -61,6 +61,16 @@ pub fn in_each(test: fn(&mut Current<'_>)) {
     });
 }
 
+/// Has `test` done in a context of WebGL 2.
+pub fn with_two(test: impl FnOnce(&mut Current<'_>) + Send + 'static) {
+    with_angle(move |display| {
+        let mut context = display.create_context(WebGl::Two).unwrap();
+        let mut gl = display.make_current(&mut context).unwrap();
+        test(&mut gl);
+        assert_eq!(gl.get_error(), gl::GL_NO_ERROR);
+    });
+}
+
 /// A picture of `SIDE` by `SIDE`, bound, for what is drawn from here on: its texture.
 pub fn picture(gl: &mut Current<'_>, pixels: Option<&[u8]>) -> u32 {
     let texture = gl.create_texture();

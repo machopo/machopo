@@ -223,13 +223,19 @@ pub enum Command<'a> {
         program: ProgramId,
     },
 
-    // Textures, and what else is drawn to than the canvas.
+    // Textures, and what else is drawn to than the canvas. A place in one and a size are
+    // across, down and in layers: of what has none that are 0 and 1, and the function that
+    // is called is the one of its target.
     /// None is the canvas, which no framebuffer's function has changed.
     BindFramebuffer {
         framebuffer: Option<FramebufferId>,
     },
     BindRenderbuffer {
         renderbuffer: Option<RenderbufferId>,
+    },
+    BindSampler {
+        unit: u32,
+        sampler: Option<SamplerId>,
     },
     BindTexture {
         target: u32,
@@ -238,27 +244,23 @@ pub enum Command<'a> {
     /// The next part of what the command after it makes a texture of, which can't be sent in
     /// parts itself: a format of blocks is taken all at once.
     BlocksBefore(#[serde(borrow)] Data<'a>),
-    CompressedTexImage2D {
+    CompressedTexImage {
         target: u32,
         level: i32,
         internal_format: u32,
-        width: i32,
-        height: i32,
+        size: [i32; 3],
         border: i32,
-        /// The last of it.
         #[serde(borrow)]
-        blocks: Data<'a>,
+        blocks: Blocks<'a>,
     },
-    CompressedTexSubImage2D {
+    CompressedTexSubImage {
         target: u32,
         level: i32,
-        x: i32,
-        y: i32,
-        width: i32,
-        height: i32,
+        at: [i32; 3],
+        size: [i32; 3],
         format: u32,
         #[serde(borrow)]
-        blocks: Data<'a>,
+        blocks: Blocks<'a>,
     },
     CopyTexImage2D {
         target: u32,
@@ -270,11 +272,10 @@ pub enum Command<'a> {
         height: i32,
         border: i32,
     },
-    CopyTexSubImage2D {
+    CopyTexSubImage {
         target: u32,
         level: i32,
-        to_x: i32,
-        to_y: i32,
+        to: [i32; 3],
         x: i32,
         y: i32,
         width: i32,
@@ -286,6 +287,9 @@ pub enum Command<'a> {
     CreateRenderbuffer {
         renderbuffer: RenderbufferId,
     },
+    CreateSampler {
+        sampler: SamplerId,
+    },
     CreateTexture {
         texture: TextureId,
     },
@@ -294,6 +298,9 @@ pub enum Command<'a> {
     },
     DeleteRenderbuffer {
         renderbuffer: RenderbufferId,
+    },
+    DeleteSampler {
+        sampler: SamplerId,
     },
     DeleteTexture {
         texture: TextureId,
@@ -308,33 +315,38 @@ pub enum Command<'a> {
         texture: Option<TextureId>,
         level: i32,
     },
-    TexImage2D {
+    SamplerParameterf {
+        sampler: SamplerId,
+        name: u32,
+        value: f32,
+    },
+    SamplerParameteri {
+        sampler: SamplerId,
+        name: u32,
+        value: i32,
+    },
+    TexImage {
         part: Part,
         target: u32,
         level: i32,
         internal_format: i32,
-        width: i32,
-        height: i32,
+        size: [i32; 3],
         border: i32,
         format: u32,
         kind: u32,
-        /// As [`TexSubImage2D`](Self::TexSubImage2D)'s, or none: then all of them are 0.
         #[serde(borrow)]
-        pixels: Option<Data<'a>>,
+        pixels: Texels<'a>,
     },
-    TexSubImage2D {
+    TexSubImage {
         part: Part,
         target: u32,
         level: i32,
-        x: i32,
-        y: i32,
-        width: i32,
-        height: i32,
+        at: [i32; 3],
+        size: [i32; 3],
         format: u32,
         kind: u32,
-        /// One row after another, with nothing between them, however the page has them.
         #[serde(borrow)]
-        pixels: Data<'a>,
+        pixels: Texels<'a>,
     },
 }
 
@@ -346,6 +358,45 @@ pub enum Part {
     /// It is wrong if all of it is, and then none of the others is done.
     First,
     Next,
+}
+
+/// Where the pixels are that a texture is to have.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Texels<'a> {
+    /// Nowhere: they are 0.
+    Zeros,
+    /// One row after another, with nothing between them, however the page has them.
+    Here(#[serde(borrow)] Data<'a>),
+    /// In the buffer that is bound to `GL_PIXEL_UNPACK_BUFFER`, from `offset` on.
+    InBuffer {
+        offset: u32,
+        params: PixelStoreParams,
+    },
+}
+
+/// How rows of pixels are where a page has them: OpenGL's numbers for that, none of which is
+/// less than 0 (Chromium's `PixelStoreParams`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PixelStoreParams {
+    /// Each begins at a multiple of so many bytes: 1, 2, 4 or 8.
+    pub alignment: i32,
+    /// How many pixels are from one's beginning to the next one's, and how many rows from one
+    /// layer's to the next one's: 0 for as many as the texture is to have.
+    pub row_length: i32,
+    pub image_height: i32,
+    /// What comes before the first pixel that is meant.
+    pub skip_pixels: i32,
+    pub skip_rows: i32,
+    pub skip_images: i32,
+}
+
+/// Where the blocks of pixels are that a texture is to have.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Blocks<'a> {
+    /// These are the last of them ([`Command::BlocksBefore`]).
+    Here(#[serde(borrow)] Data<'a>),
+    /// So many bytes of the buffer that is bound to `GL_PIXEL_UNPACK_BUFFER`.
+    InBuffer { offset: u32, size: i32 },
 }
 
 /// What one value is that a function gives a uniform.
@@ -464,6 +515,21 @@ macro_rules! plain_webgl_functions {
             );
             TexParameterf = tex_parameter_f(target: u32, name: u32, value: f32);
             TexParameteri = tex_parameter_i(target: u32, name: u32, value: i32);
+            TexStorage2D = tex_storage_2d(
+                target: u32,
+                levels: i32,
+                internal_format: u32,
+                width: i32,
+                height: i32
+            );
+            TexStorage3D = tex_storage_3d(
+                target: u32,
+                levels: i32,
+                internal_format: u32,
+                width: i32,
+                height: i32,
+                depth: i32
+            );
             VertexAttrib4f = vertex_attrib_4f(index: u32, x: f32, y: f32, z: f32, w: f32);
             VertexAttribDivisor = vertex_attrib_divisor(index: u32, divisor: u32);
             VertexAttribI4i = vertex_attrib_i4i(index: u32, x: i32, y: i32, z: i32, w: i32);
@@ -511,6 +577,8 @@ numbers! {
     ProgramId;
     /// A `WebGLRenderbuffer`.
     RenderbufferId;
+    /// A `WebGLSampler`.
+    SamplerId;
     /// A `WebGLShader`.
     ShaderId;
     /// A `WebGLTexture`.
@@ -705,29 +773,70 @@ mod tests {
                 is_transposed: true,
                 values: Data(&[7; 16]),
             },
-            Command::TexImage2D {
+            Command::TexImage {
                 part: Part::First,
                 target: 0x0DE1,
                 level: 0,
                 internal_format: -1,
-                width: 1 << 14,
-                height: 1 << 14,
+                size: [1 << 14, 1 << 14, 1],
                 border: 0,
                 format: 0x1908,
                 kind: 0x1401,
-                pixels: None,
+                pixels: Texels::Zeros,
             },
-            Command::TexSubImage2D {
+            Command::TexSubImage {
                 part: Part::Next,
-                target: 0x0DE1,
+                target: 0x806F,
                 level: 0,
-                x: 0,
-                y: -1,
-                width: 1,
-                height: 1,
+                at: [0, -1, 7],
+                size: [1, 1, 1],
                 format: 0x1908,
                 kind: 0x1401,
-                pixels: Data(&[1, 2, 3, 4]),
+                pixels: Texels::Here(Data(&[1, 2, 3, 4])),
+            },
+            Command::TexSubImage {
+                part: Part::All,
+                target: 0x0DE1,
+                level: 0,
+                at: [0; 3],
+                size: [i32::MAX; 3],
+                format: 0x1908,
+                kind: 0x1401,
+                pixels: Texels::InBuffer {
+                    offset: u32::MAX,
+                    params: PixelStoreParams {
+                        alignment: 8,
+                        row_length: 2,
+                        image_height: 3,
+                        skip_pixels: 4,
+                        skip_rows: 5,
+                        skip_images: i32::MAX,
+                    },
+                },
+            },
+            Command::CompressedTexImage {
+                target: 0x8C1A,
+                level: 1,
+                internal_format: 0x83F1,
+                size: [4, 4, 2],
+                border: 0,
+                blocks: Blocks::Here(Data(&[9; 16])),
+            },
+            Command::CompressedTexSubImage {
+                target: 0x8C1A,
+                level: 1,
+                at: [0, 4, 1],
+                size: [4, 4, 1],
+                format: 0x83F1,
+                blocks: Blocks::InBuffer {
+                    offset: 5,
+                    size: -8,
+                },
+            },
+            Command::SamplerParameterf {
+                sampler: SamplerId(9),
+                name: 0x813A,
+                value: 0.5,
             },
         ];
         let mut batch = Vec::new();

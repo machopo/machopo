@@ -16,6 +16,8 @@
 //! a member that runs script makes one for each call into script
 //! (`ScriptFront`).
 
+use std::ops::Range;
+
 use bindings::InfoState;
 use dom::{
     DomString, EventTargetImpl, NameId, Node, NodeRef, NodeRoot, ObjectRef, ObjectRoot, TargetRef,
@@ -3180,13 +3182,13 @@ impl<'s, K: InfoKind<'s>> OpFront for InfoOp<'_, 's, K> {
         front::copy_number_list(array, which)
     }
 
-    fn copy_view_part(
+    fn with_view_range<R>(
         &mut self,
         view: v8::Local<'s, v8::Value>,
-        element: usize,
-        which: Slice,
-    ) -> Option<Vec<u8>> {
-        front::copy_view_part(view, element, which)
+        range: Range<usize>,
+        f: impl FnOnce(&[u8]) -> R,
+    ) -> Option<R> {
+        front::with_view_range(view, range, f)
     }
 
     fn view_len(&mut self, view: v8::Local<'s, v8::Value>) -> usize {

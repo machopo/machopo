@@ -18,9 +18,9 @@ mod limits;
 use gfx::Size;
 use serde::{Deserialize, Serialize};
 
-pub use command::{BadCommand, Command, Commands, Data, NoRoom, Part, Plain, UniformKind};
-pub use command::{BufferId, FramebufferId, ProgramId, RenderbufferId, ShaderId, TextureId};
-pub use command::{VertexArrayId, commands, push};
+pub use command::{BadCommand, Blocks, Command, Commands, Data, NoRoom, Part, PixelStoreParams};
+pub use command::{BufferId, FramebufferId, ProgramId, RenderbufferId, SamplerId, ShaderId};
+pub use command::{Plain, Texels, TextureId, UniformKind, VertexArrayId, commands, push};
 pub use extension::{Extension, Extensions};
 pub use limits::{Limit, Limits, ReadLimits, WebGl2Limits};
 
@@ -265,6 +265,8 @@ pub enum Numbers {
     /// `getShaderPrecisionFormat`'s: the logarithms of the least and of the greatest that
     /// there are, and how many bits those between have.
     OfPrecision { shader: u32, precision: u32 },
+    /// `getSamplerParameter`'s.
+    OfSampler { sampler: SamplerId, name: u32 },
     /// `getTexParameter`'s.
     OfTexture { target: u32, name: u32 },
     /// `getRenderbufferParameter`'s.

@@ -301,6 +301,8 @@ pub fn can_hold(_: &InterfaceDesc, member: &Member) -> bool {
                 | TypeDesc::NodesOrStrings
                 | TypeDesc::StringPairs
                 | TypeDesc::Uint8ClampedArray
+                | TypeDesc::ArrayBufferView
+                | TypeDesc::NullableArrayBufferView
                 | TypeDesc::StringOr(_)
         )
     };
@@ -359,6 +361,8 @@ pub fn is_plain(interface: &InterfaceDesc, member: &Member) -> bool {
         | TypeDesc::NodesOrStrings
         | TypeDesc::StringPairs
         | TypeDesc::Uint8ClampedArray
+        | TypeDesc::ArrayBufferView
+        | TypeDesc::NullableArrayBufferView
         | TypeDesc::StringOr(_) => false,
         _ => true,
     };
@@ -436,7 +440,11 @@ fn wit_type(ty: TypeDesc) -> String {
         TypeDesc::NullableUnion(_) | TypeDesc::Union(_) | TypeDesc::StringOr(_) => {
             unreachable!("no plain member takes or gives a union")
         }
-        TypeDesc::Uint8ClampedArray => unreachable!("no plain member takes or gives a typed array"),
+        TypeDesc::Uint8ClampedArray
+        | TypeDesc::ArrayBufferView
+        | TypeDesc::NullableArrayBufferView => {
+            unreachable!("no plain member takes or gives a typed array")
+        }
         TypeDesc::Strings => "list<string>".to_owned(),
         TypeDesc::Any
         | TypeDesc::Rest

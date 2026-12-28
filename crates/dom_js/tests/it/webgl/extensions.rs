@@ -236,8 +236,8 @@ fn compressed_textures() {
              new Float32Array(4)); gl.getError()",
         "0",
         &[
-            "CompressedTexImage2D { target: 3553, level: 1, internal_format: 33779, width: 4, height: 8, border: 2, blocks: Data(32 bytes) }",
-            "CompressedTexSubImage2D { target: 3553, level: 1, x: 2, y: 3, width: 4, height: 8, format: 33776, blocks: Data(16 bytes) }",
+            "CompressedTexImage { target: 3553, level: 1, internal_format: 33779, size: [4, 8, 1], border: 2, blocks: Here(Data(32 bytes)) }",
+            "CompressedTexSubImage { target: 3553, level: 1, at: [2, 3, 0], size: [4, 8, 1], format: 33776, blocks: Here(Data(16 bytes)) }",
         ],
     );
     let said = page.eval("gl.compressedTexImage2D(gl.TEXTURE_2D, 0, 33776, 4, 4, 0, null)");
@@ -269,8 +269,8 @@ fn pixels_of_floats_and_depths() {
         "[image(gl.FLOAT, new Float32Array(1)), image(0x8D61, new Uint16Array(1))].join()",
         "0,0",
         &[
-            "TexImage2D { part: All, target: 3553, level: 0, internal_format: 6406, width: 1, height: 1, border: 0, format: 6406, kind: 5126, pixels: Some(Data(4 bytes)) }",
-            "TexImage2D { part: All, target: 3553, level: 0, internal_format: 6406, width: 1, height: 1, border: 0, format: 6406, kind: 36193, pixels: Some(Data(2 bytes)) }",
+            "TexImage { part: All, target: 3553, level: 0, internal_format: 6406, size: [1, 1, 1], border: 0, format: 6406, kind: 5126, pixels: Here(Data(4 bytes)) }",
+            "TexImage { part: All, target: 3553, level: 0, internal_format: 6406, size: [1, 1, 1], border: 0, format: 6406, kind: 36193, pixels: Here(Data(2 bytes)) }",
         ],
     );
     page.does(

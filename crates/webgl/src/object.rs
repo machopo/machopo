@@ -14,6 +14,7 @@ use protocol::webgl::{Command, Compiled, ShaderId};
 pub use crate::buffer::Buffer;
 pub use crate::framebuffer::{Framebuffer, Renderbuffer};
 pub use crate::program::{Program, UniformLocation};
+pub use crate::sampler::Sampler;
 pub use crate::texture::Texture;
 pub use crate::vertex_array::VertexArray;
 use crate::{Answer, Context, Parameter, Question, gl};

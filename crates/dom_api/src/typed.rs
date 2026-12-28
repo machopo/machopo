@@ -1113,7 +1113,7 @@ pub trait Front: DictFront {
         unreachable!("a front end binding a member taking a list of numbers reads it")
     }
     /// Argument `index` as an `[AllowShared] ArrayBufferView`, validated without copying it
-    /// yet ([`OpFront::copy_view_part`] does).
+    /// yet ([`OpFront::with_view_range`] lends it).
     fn view_arg(&mut self, index: usize) -> Option<ViewTaken<Self::Any>> {
         const { assert!(Self::STUBS, "a front end with no stubs reaches one") };
         let _ = index;
@@ -2390,11 +2390,17 @@ pub trait OpFront: FrontTypes {
         unreachable!("a front end binding a member taking a list of numbers reads it")
     }
 
-    /// The same of the bytes of a view that [`Front::view_arg`] took, whose elements have
-    /// `element` each. None if there aren't as many.
-    fn copy_view_part(&mut self, view: Self::Any, element: usize, which: Slice) -> Option<Vec<u8>> {
+    /// `f` of those bytes of a view that [`Front::view_arg`] took which are `range`, where
+    /// they are: `f` calls nothing of the engine's, and reads each of them once. None if
+    /// there aren't as many.
+    fn with_view_range<R>(
+        &mut self,
+        view: Self::Any,
+        range: Range<usize>,
+        f: impl FnOnce(&[u8]) -> R,
+    ) -> Option<R> {
         const { assert!(Self::STUBS, "a front end with no stubs reaches one") };
-        let _ = (view, element, which);
+        let _ = (view, range, f);
         unreachable!("a front end binding a member taking an ArrayBufferView reads it")
     }
 
@@ -6936,12 +6942,7 @@ pub struct ViewTaken<A> {
 }
 
 impl<A: Copy> ViewTaken<A> {
-    /// The bytes of the elements that `which` are. None if there aren't as many.
-    pub fn part<O: OpFront<Any = A>>(&self, op: &mut O, which: Slice) -> Option<Vec<u8>> {
-        op.copy_view_part(self.view, self.element, which)
-    }
-
-    /// Which of its bytes those are.
+    /// Which of its bytes the elements are that `which` are. None if there aren't as many.
     pub fn bytes<O: OpFront<Any = A>>(&self, op: &mut O, which: Slice) -> Option<Range<usize>> {
         which.bytes(self.element, op.view_len(self.view))
     }
@@ -6952,7 +6953,7 @@ impl<A: Copy> ViewTaken<A> {
 pub struct ViewPart;
 
 impl ArgType for ViewPart {
-    const DESC: TypeDesc = TypeDesc::Any;
+    const DESC: TypeDesc = TypeDesc::ArrayBufferView;
     const UNDEFINED_IS_DEFAULT: bool = false;
     type Taken<T: FrontTypes> = ViewTaken<T::Any>;
     type Param<'a, 'gc, T: FrontTypes + 'a> = &'a ViewTaken<T::Any>;
@@ -6971,13 +6972,13 @@ impl ArgType for ViewPart {
     }
 }
 
-/// `[AllowShared] ArrayBufferView?` of pixels: the bytes that are in it.
+/// `[AllowShared] ArrayBufferView?` of pixels: a [`ViewPart`], or null.
 pub struct PixelSource;
 
 impl ArgType for PixelSource {
-    const DESC: TypeDesc = TypeDesc::Any;
+    const DESC: TypeDesc = TypeDesc::NullableArrayBufferView;
     type Taken<T: FrontTypes> = Option<ViewTaken<T::Any>>;
-    type Param<'a, 'gc, T: FrontTypes + 'a> = Option<(ArrayKind, Vec<u8>)>;
+    type Param<'a, 'gc, T: FrontTypes + 'a> = Option<&'a ViewTaken<T::Any>>;
 
     fn take<F: Front>(front: &mut F, index: usize) -> Option<Option<ViewTaken<F::Any>>> {
         if front.is_null_or_undefined(index) {
@@ -6987,13 +6988,12 @@ impl ArgType for PixelSource {
     }
 
     fn param<'a, 'gc, O: OpFront + 'a>(
-        op: &mut O,
+        _: &mut O,
         _: &ApiCx<'_, 'gc>,
         taken: &'a Option<ViewTaken<O::Any>>,
         _: usize,
-    ) -> Result<Option<(ArrayKind, Vec<u8>)>, ApiError> {
-        let copy = |taken: &ViewTaken<O::Any>| (taken.kind, op.copy_buffer_source(taken.view));
-        Ok(taken.as_ref().map(copy))
+    ) -> Result<Option<&'a ViewTaken<O::Any>>, ApiError> {
+        Ok(taken.as_ref())
     }
 }
 
@@ -7001,7 +7001,7 @@ impl ArgType for PixelSource {
 pub struct PixelDestination;
 
 impl ArgType for PixelDestination {
-    const DESC: TypeDesc = TypeDesc::Any;
+    const DESC: TypeDesc = TypeDesc::NullableArrayBufferView;
     type Taken<T: FrontTypes> = Option<ViewTaken<T::Any>>;
     type Param<'a, 'gc, T: FrontTypes + 'a> = Option<(ArrayKind, usize)>;
 
@@ -9396,6 +9396,8 @@ webgl_objects! {
     WebGlProgramObject is Program(_);
     /// `WebGLRenderbuffer`'s.
     WebGlRenderbufferObject is Renderbuffer(_);
+    /// `WebGLSampler`'s.
+    WebGlSamplerObject is Sampler(_);
     /// `WebGLShader`'s.
     WebGlShaderObject is Shader(_);
     /// `WebGLTexture`'s.
@@ -12260,6 +12262,9 @@ pub fn interface_of<'gc>(cx: &ApiCx<'_, 'gc>, object: ObjectRef<'gc>) -> usize {
             }
             dom::WebGlObjectKind::Renderbuffer(_) => {
                 const { crate::declare::interface_index("WebGLRenderbuffer") }
+            }
+            dom::WebGlObjectKind::Sampler(_) => {
+                const { crate::declare::interface_index("WebGLSampler") }
             }
             dom::WebGlObjectKind::Shader(_) => {
                 const { crate::declare::interface_index("WebGLShader") }
@@ -16493,6 +16498,12 @@ pub enum OverloadInterface {
     Uint8ClampedArray,
     Path2d,
     Blob,
+    /// Any view, or a `DataView`.
+    ArrayBufferView,
+    /// The same, null or `undefined`.
+    NullableArrayBufferView,
+    /// An object that may be one: a node, of whatever kind.
+    TexImageSource,
 }
 
 /// Engine-provided hooks for compile-time static WebIDL overload dispatch

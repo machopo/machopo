@@ -18,17 +18,16 @@ use crate::notification::{
 use crate::permissions::{PromiseOfPermissionStatus, QueriedPermission};
 use crate::storage_manager::PromiseOfStorageEstimate;
 use crate::typed::{
-    AbortReason, AbortSignalObject, AbortSignals, AllCollectionObject, AllowSharedArrayBufferView,
-    AllowSharedBufferSource, AllowSharedUint8Array, AlwaysNull, AnimationEventObject,
-    AnimationObject, AnimationOptions, AnimationPlaybackEventObject, Any, AnyArg, AnyOrNull,
-    AnyOrUndefined, AnyWebGlExtension, ArrayView, AttributeQualifiedName, BitmapRendererOwner,
-    BlobCallback, BlobOrMediaSource, BlobParts, BodyMember, BodyPromiseArrayBuffer,
-    BodyPromiseBlob, BodyPromiseFormData, BodyPromiseJson, BodyPromiseString,
-    BodyPromiseUint8Array, BroadcastChannelObject, BroadcastMessage, BufferDataOrSize,
-    BufferSource, ByteString, CanvasImageSource, CanvasStyleValue, ClipboardEventObject,
-    ClipboardObject, CloneValue, Cloned, CloseEventObject, CoepReportBodyObject,
-    CompositionEventObject, ConfidenceObject, ContainerConditions, CryptoAlgorithmName,
-    CryptoCipherAlgorithm, CryptoDeriveAlgorithm, CryptoDerivedKeyAlgorithm,
+    AbortReason, AbortSignalObject, AbortSignals, AllCollectionObject, AllowSharedBufferSource,
+    AllowSharedUint8Array, AlwaysNull, AnimationEventObject, AnimationObject, AnimationOptions,
+    AnimationPlaybackEventObject, Any, AnyArg, AnyOrNull, AnyOrUndefined, AnyWebGlExtension,
+    ArrayView, AttributeQualifiedName, BitmapRendererOwner, BlobCallback, BlobOrMediaSource,
+    BlobParts, BodyMember, BodyPromiseArrayBuffer, BodyPromiseBlob, BodyPromiseFormData,
+    BodyPromiseJson, BodyPromiseString, BodyPromiseUint8Array, BroadcastChannelObject,
+    BroadcastMessage, BufferDataOrSize, BufferSource, ByteString, CanvasImageSource,
+    CanvasStyleValue, ClipboardEventObject, ClipboardObject, CloneValue, Cloned, CloseEventObject,
+    CoepReportBodyObject, CompositionEventObject, ConfidenceObject, ContainerConditions,
+    CryptoAlgorithmName, CryptoCipherAlgorithm, CryptoDeriveAlgorithm, CryptoDerivedKeyAlgorithm,
     CryptoGenerateAlgorithm, CryptoImportAlgorithm, CryptoKeyAlgorithm, CryptoKeyDataArg,
     CryptoKeyUsages, CryptoKeyUsagesArg, CryptoSignAlgorithm, CryptoWrapAlgorithm,
     CspViolationReportBodyObject, CustomElementConstructor, CustomEventObject, DataTransferObject,
@@ -85,10 +84,10 @@ use crate::typed::{
     Uint32ListPart, UnrestrictedDouble, UnrestrictedFloat, VideoFrameRequestCallback, ViewObject,
     ViewPart, VisualViewportObject, WakeLockSentinelObject, WebGlBufferObject,
     WebGlContextEventObject, WebGlFramebufferObject, WebGlParameter, WebGlProgramObject,
-    WebGlRenderbufferObject, WebGlShaderObject, WebGlTextureObject, WebGlVertexArrayObject,
-    WebGlVertexArrayObjectOes, WebIdlFloat, WebSocketObject, WebSocketProtocolsArg,
-    WebSocketSendData, WhatToShow, WheelEventObject, WindowProxy, WorkerObject,
-    XhrEventTargetObject, XhrObject, XhrResponse, XhrUploadObject,
+    WebGlRenderbufferObject, WebGlSamplerObject, WebGlShaderObject, WebGlTextureObject,
+    WebGlVertexArrayObject, WebGlVertexArrayObjectOes, WebIdlFloat, WebSocketObject,
+    WebSocketProtocolsArg, WebSocketSendData, WhatToShow, WheelEventObject, WindowProxy,
+    WorkerObject, XhrEventTargetObject, XhrObject, XhrResponse, XhrUploadObject,
 };
 use crate::window::NavigationUrl;
 use crate::{
@@ -6184,7 +6183,7 @@ crate::declare! {
         method bindFramebuffer(target: u32, framebuffer: Option<WebGLFramebuffer>) = webgl::bind_framebuffer;
         method bindRenderbuffer(target: u32, renderbuffer: Option<WebGLRenderbuffer>) =
             webgl::bind_renderbuffer;
-        method bindTexture(target: u32, texture: Option<WebGLTexture>) = webgl::bind_texture;
+        method bindTexture(target: u32, texture: Option<WebGLTexture>) = webgl::texture::bind_texture;
         method blendColor(
             red: UnrestrictedFloat,
             green: UnrestrictedFloat,
@@ -6210,6 +6209,7 @@ crate::declare! {
         method clearStencil(s: i32) = webgl::clear_stencil;
         method colorMask(red: bool, green: bool, blue: bool, alpha: bool) = webgl::color_mask;
         method compileShader(shader: WebGLShader) = webgl::compile_shader;
+        #[front]
         method compressedTexImage2D(
             target: u32,
             level: i32,
@@ -6217,8 +6217,9 @@ crate::declare! {
             width: i32,
             height: i32,
             border: i32,
-            data: AllowSharedArrayBufferView,
-        ) = webgl::extension::compressed_tex_image_2d;
+            data: ViewPart,
+        ) = webgl::texture::compressed_tex_image_2d::in_array;
+        #[front]
         method compressedTexSubImage2D(
             target: u32,
             level: i32,
@@ -6227,8 +6228,8 @@ crate::declare! {
             width: i32,
             height: i32,
             format: u32,
-            data: AllowSharedArrayBufferView,
-        ) = webgl::extension::compressed_tex_sub_image_2d;
+            data: ViewPart,
+        ) = webgl::texture::compressed_tex_sub_image_2d::in_array;
         method copyTexImage2D(
             target: u32,
             level: i32,
@@ -6238,7 +6239,7 @@ crate::declare! {
             width: i32,
             height: i32,
             border: i32,
-        ) = webgl::copy_tex_image_2d;
+        ) = webgl::texture::copy_tex_image_2d;
         method copyTexSubImage2D(
             target: u32,
             level: i32,
@@ -6248,7 +6249,7 @@ crate::declare! {
             y: i32,
             width: i32,
             height: i32,
-        ) = webgl::copy_tex_sub_image_2d;
+        ) = webgl::texture::copy_tex_sub_image_2d;
         // Null once the context is lost, which their types in WebGL's specification
         // don't say.
         method createBuffer() -> WebGLBuffer = webgl::create_buffer;
@@ -6256,14 +6257,14 @@ crate::declare! {
         method createProgram() -> WebGLProgram = webgl::create_program;
         method createRenderbuffer() -> WebGLRenderbuffer = webgl::create_renderbuffer;
         method createShader(r#type: u32) -> Option<WebGLShader> = webgl::create_shader;
-        method createTexture() -> WebGLTexture = webgl::create_texture;
+        method createTexture() -> WebGLTexture = webgl::texture::create_texture;
         method cullFace(mode: u32) = webgl::cull_face;
         method deleteBuffer(buffer: Option<WebGLBuffer>) = webgl::delete_buffer;
         method deleteFramebuffer(framebuffer: Option<WebGLFramebuffer>) = webgl::delete_framebuffer;
         method deleteProgram(program: Option<WebGLProgram>) = webgl::delete_program;
         method deleteRenderbuffer(renderbuffer: Option<WebGLRenderbuffer>) = webgl::delete_renderbuffer;
         method deleteShader(shader: Option<WebGLShader>) = webgl::delete_shader;
-        method deleteTexture(texture: Option<WebGLTexture>) = webgl::delete_texture;
+        method deleteTexture(texture: Option<WebGLTexture>) = webgl::texture::delete_texture;
         method depthFunc(func: u32) = webgl::depth_func;
         method depthMask(flag: bool) = webgl::depth_mask;
         method depthRange(zNear: UnrestrictedFloat, zFar: UnrestrictedFloat) = webgl::depth_range;
@@ -6319,7 +6320,7 @@ crate::declare! {
             precisiontype: u32,
         ) -> Option<WebGLShaderPrecisionFormat> = webgl::get_shader_precision_format;
         method getShaderSource(shader: WebGLShader) -> Option<DomString> = webgl::get_shader_source;
-        method getTexParameter(target: u32, pname: u32) -> WebGlParameter = webgl::get_tex_parameter;
+        method getTexParameter(target: u32, pname: u32) -> WebGlParameter = webgl::texture::get_tex_parameter;
         method getUniform(program: WebGLProgram, location: WebGLUniformLocation) -> WebGlParameter =
             webgl::get_uniform;
         method getUniformLocation(program: WebGLProgram, name: DomString) -> Option<WebGLUniformLocation> =
@@ -6333,10 +6334,10 @@ crate::declare! {
         method isProgram(program: Option<WebGLProgram>) -> bool = webgl::is_program;
         method isRenderbuffer(renderbuffer: Option<WebGLRenderbuffer>) -> bool = webgl::is_renderbuffer;
         method isShader(shader: Option<WebGLShader>) -> bool = webgl::is_shader;
-        method isTexture(texture: Option<WebGLTexture>) -> bool = webgl::is_texture;
+        method isTexture(texture: Option<WebGLTexture>) -> bool = webgl::texture::is_texture;
         method lineWidth(width: UnrestrictedFloat) = webgl::line_width;
         method linkProgram(program: WebGLProgram) = webgl::link_program;
-        method pixelStorei(pname: u32, param: i32) = webgl::pixel_store_i;
+        method pixelStorei(pname: u32, param: i32) = webgl::texture::pixel_store_i;
         method polygonOffset(factor: UnrestrictedFloat, units: UnrestrictedFloat) = webgl::polygon_offset;
         method readPixels(
             x: i32,
@@ -6360,6 +6361,7 @@ crate::declare! {
         method stencilOp(fail: u32, zfail: u32, zpass: u32) = webgl::stencil_op;
         method stencilOpSeparate(face: u32, fail: u32, zfail: u32, zpass: u32) =
             webgl::stencil_op_separate;
+        #[front]
         method texImage2D(
             target: u32,
             level: i32,
@@ -6370,7 +6372,7 @@ crate::declare! {
             format: u32,
             r#type: u32,
             pixels: PixelSource,
-        ) = webgl::tex_image_2d;
+        ) = webgl::texture::tex_image_2d::in_array;
         #[front]
         method texImage2D(
             target: u32,
@@ -6379,9 +6381,10 @@ crate::declare! {
             format: u32,
             r#type: u32,
             source: TexImageSource,
-        ) = webgl::tex_image_2d_of;
+        ) = webgl::texture::tex_image_2d_of;
         method texParameterf(target: u32, pname: u32, param: UnrestrictedFloat) = webgl::tex_parameter_f;
         method texParameteri(target: u32, pname: u32, param: i32) = webgl::tex_parameter_i;
+        #[front]
         method texSubImage2D(
             target: u32,
             level: i32,
@@ -6392,7 +6395,7 @@ crate::declare! {
             format: u32,
             r#type: u32,
             pixels: PixelSource,
-        ) = webgl::tex_sub_image_2d;
+        ) = webgl::texture::tex_sub_image_2d::in_array;
         #[front]
         method texSubImage2D(
             target: u32,
@@ -6402,7 +6405,7 @@ crate::declare! {
             format: u32,
             r#type: u32,
             source: TexImageSource,
-        ) = webgl::tex_sub_image_2d_of;
+        ) = webgl::texture::tex_sub_image_2d_of;
         method uniform1f(
             location: Option<WebGLUniformLocation>,
             x: UnrestrictedFloat,
@@ -6814,6 +6817,344 @@ crate::declare! {
             dstOffset?: LongLong,
             length?: u32,
         ) -> ReadInto<2> = webgl::webgl2::get_buffer_sub_data;
+        method texImage2D(
+            target: u32,
+            level: i32,
+            internalformat: i32,
+            width: i32,
+            height: i32,
+            border: i32,
+            format: u32,
+            r#type: u32,
+            pboOffset: LongLong,
+        ) = webgl::texture::tex_image_2d::in_buffer;
+        #[front]
+        method texImage2D(
+            target: u32,
+            level: i32,
+            internalformat: i32,
+            width: i32,
+            height: i32,
+            border: i32,
+            format: u32,
+            r#type: u32,
+            source: TexImageSource,
+        ) = webgl::texture::tex_image_2d::of_source;
+        #[front]
+        method texImage2D(
+            target: u32,
+            level: i32,
+            internalformat: i32,
+            width: i32,
+            height: i32,
+            border: i32,
+            format: u32,
+            r#type: u32,
+            srcData: ViewPart,
+            srcOffset: LongLong,
+        ) = webgl::texture::tex_image_2d::in_array_from;
+        method texSubImage2D(
+            target: u32,
+            level: i32,
+            xoffset: i32,
+            yoffset: i32,
+            width: i32,
+            height: i32,
+            format: u32,
+            r#type: u32,
+            pboOffset: LongLong,
+        ) = webgl::texture::tex_sub_image_2d::in_buffer;
+        #[front]
+        method texSubImage2D(
+            target: u32,
+            level: i32,
+            xoffset: i32,
+            yoffset: i32,
+            width: i32,
+            height: i32,
+            format: u32,
+            r#type: u32,
+            source: TexImageSource,
+        ) = webgl::texture::tex_sub_image_2d::of_source;
+        #[front]
+        method texSubImage2D(
+            target: u32,
+            level: i32,
+            xoffset: i32,
+            yoffset: i32,
+            width: i32,
+            height: i32,
+            format: u32,
+            r#type: u32,
+            srcData: ViewPart,
+            srcOffset: LongLong,
+        ) = webgl::texture::tex_sub_image_2d::in_array_from;
+        method texImage3D(
+            target: u32,
+            level: i32,
+            internalformat: i32,
+            width: i32,
+            height: i32,
+            depth: i32,
+            border: i32,
+            format: u32,
+            r#type: u32,
+            pboOffset: LongLong,
+        ) = webgl::texture::tex_image_3d::in_buffer;
+        #[front]
+        method texImage3D(
+            target: u32,
+            level: i32,
+            internalformat: i32,
+            width: i32,
+            height: i32,
+            depth: i32,
+            border: i32,
+            format: u32,
+            r#type: u32,
+            source: TexImageSource,
+        ) = webgl::texture::tex_image_3d::of_source;
+        #[front]
+        method texImage3D(
+            target: u32,
+            level: i32,
+            internalformat: i32,
+            width: i32,
+            height: i32,
+            depth: i32,
+            border: i32,
+            format: u32,
+            r#type: u32,
+            srcData: PixelSource,
+        ) = webgl::texture::tex_image_3d::in_array;
+        #[front]
+        method texImage3D(
+            target: u32,
+            level: i32,
+            internalformat: i32,
+            width: i32,
+            height: i32,
+            depth: i32,
+            border: i32,
+            format: u32,
+            r#type: u32,
+            srcData: ViewPart,
+            srcOffset: LongLong,
+        ) = webgl::texture::tex_image_3d::in_array_from;
+        method texSubImage3D(
+            target: u32,
+            level: i32,
+            xoffset: i32,
+            yoffset: i32,
+            zoffset: i32,
+            width: i32,
+            height: i32,
+            depth: i32,
+            format: u32,
+            r#type: u32,
+            pboOffset: LongLong,
+        ) = webgl::texture::tex_sub_image_3d::in_buffer;
+        #[front]
+        method texSubImage3D(
+            target: u32,
+            level: i32,
+            xoffset: i32,
+            yoffset: i32,
+            zoffset: i32,
+            width: i32,
+            height: i32,
+            depth: i32,
+            format: u32,
+            r#type: u32,
+            source: TexImageSource,
+        ) = webgl::texture::tex_sub_image_3d::of_source;
+        #[front]
+        method texSubImage3D(
+            target: u32,
+            level: i32,
+            xoffset: i32,
+            yoffset: i32,
+            zoffset: i32,
+            width: i32,
+            height: i32,
+            depth: i32,
+            format: u32,
+            r#type: u32,
+            srcData: PixelSource,
+        ) = webgl::texture::tex_sub_image_3d::in_array;
+        #[front]
+        method texSubImage3D(
+            target: u32,
+            level: i32,
+            xoffset: i32,
+            yoffset: i32,
+            zoffset: i32,
+            width: i32,
+            height: i32,
+            depth: i32,
+            format: u32,
+            r#type: u32,
+            srcData: ViewPart,
+            srcOffset: LongLong,
+        ) = webgl::texture::tex_sub_image_3d::in_array_from;
+        method copyTexSubImage3D(
+            target: u32,
+            level: i32,
+            xoffset: i32,
+            yoffset: i32,
+            zoffset: i32,
+            x: i32,
+            y: i32,
+            width: i32,
+            height: i32,
+        ) = webgl::texture::copy_tex_sub_image_3d;
+        method compressedTexImage2D(
+            target: u32,
+            level: i32,
+            internalformat: u32,
+            width: i32,
+            height: i32,
+            border: i32,
+            imageSize: i32,
+            offset: LongLong,
+        ) = webgl::texture::compressed_tex_image_2d::in_buffer;
+        #[front]
+        method compressedTexImage2D(
+            target: u32,
+            level: i32,
+            internalformat: u32,
+            width: i32,
+            height: i32,
+            border: i32,
+            srcData: ViewPart,
+            srcOffset: u32,
+            srcLengthOverride?: u32,
+        ) = webgl::texture::compressed_tex_image_2d::in_array_from;
+        method compressedTexSubImage2D(
+            target: u32,
+            level: i32,
+            xoffset: i32,
+            yoffset: i32,
+            width: i32,
+            height: i32,
+            format: u32,
+            imageSize: i32,
+            offset: LongLong,
+        ) = webgl::texture::compressed_tex_sub_image_2d::in_buffer;
+        #[front]
+        method compressedTexSubImage2D(
+            target: u32,
+            level: i32,
+            xoffset: i32,
+            yoffset: i32,
+            width: i32,
+            height: i32,
+            format: u32,
+            srcData: ViewPart,
+            srcOffset: u32,
+            srcLengthOverride?: u32,
+        ) = webgl::texture::compressed_tex_sub_image_2d::in_array_from;
+        method compressedTexImage3D(
+            target: u32,
+            level: i32,
+            internalformat: u32,
+            width: i32,
+            height: i32,
+            depth: i32,
+            border: i32,
+            imageSize: i32,
+            offset: LongLong,
+        ) = webgl::texture::compressed_tex_image_3d::in_buffer;
+        #[front]
+        method compressedTexImage3D(
+            target: u32,
+            level: i32,
+            internalformat: u32,
+            width: i32,
+            height: i32,
+            depth: i32,
+            border: i32,
+            srcData: ViewPart,
+        ) = webgl::texture::compressed_tex_image_3d::in_array;
+        #[front]
+        method compressedTexImage3D(
+            target: u32,
+            level: i32,
+            internalformat: u32,
+            width: i32,
+            height: i32,
+            depth: i32,
+            border: i32,
+            srcData: ViewPart,
+            srcOffset: u32,
+            srcLengthOverride?: u32,
+        ) = webgl::texture::compressed_tex_image_3d::in_array_from;
+        method compressedTexSubImage3D(
+            target: u32,
+            level: i32,
+            xoffset: i32,
+            yoffset: i32,
+            zoffset: i32,
+            width: i32,
+            height: i32,
+            depth: i32,
+            format: u32,
+            imageSize: i32,
+            offset: LongLong,
+        ) = webgl::texture::compressed_tex_sub_image_3d::in_buffer;
+        #[front]
+        method compressedTexSubImage3D(
+            target: u32,
+            level: i32,
+            xoffset: i32,
+            yoffset: i32,
+            zoffset: i32,
+            width: i32,
+            height: i32,
+            depth: i32,
+            format: u32,
+            srcData: ViewPart,
+        ) = webgl::texture::compressed_tex_sub_image_3d::in_array;
+        #[front]
+        method compressedTexSubImage3D(
+            target: u32,
+            level: i32,
+            xoffset: i32,
+            yoffset: i32,
+            zoffset: i32,
+            width: i32,
+            height: i32,
+            depth: i32,
+            format: u32,
+            srcData: ViewPart,
+            srcOffset: u32,
+            srcLengthOverride?: u32,
+        ) = webgl::texture::compressed_tex_sub_image_3d::in_array_from;
+        method texStorage2D(
+            target: u32,
+            levels: i32,
+            internalformat: u32,
+            width: i32,
+            height: i32,
+        ) = webgl::tex_storage_2d;
+        method texStorage3D(
+            target: u32,
+            levels: i32,
+            internalformat: u32,
+            width: i32,
+            height: i32,
+            depth: i32,
+        ) = webgl::tex_storage_3d;
+        method createSampler() -> WebGLSampler = webgl::texture::create_sampler;
+        method deleteSampler(sampler: Option<WebGLSampler>) = webgl::texture::delete_sampler;
+        method isSampler(sampler: Option<WebGLSampler>) -> bool = webgl::texture::is_sampler;
+        method bindSampler(unit: u32, sampler: Option<WebGLSampler>) = webgl::texture::bind_sampler;
+        method samplerParameteri(sampler: WebGLSampler, pname: u32, param: i32) =
+            webgl::texture::sampler_parameter_i;
+        method samplerParameterf(sampler: WebGLSampler, pname: u32, param: UnrestrictedFloat) =
+            webgl::texture::sampler_parameter_f;
+        method getSamplerParameter(sampler: WebGLSampler, pname: u32) -> WebGlParameter =
+            webgl::texture::get_sampler_parameter;
         method bindBufferBase(target: u32, index: u32, buffer: Option<WebGLBuffer>) =
             webgl::webgl2::bind_buffer_base;
         method bindBufferRange(
@@ -7100,6 +7441,9 @@ crate::declare! {
 
     #[exposed(Window, Worker)]
     interface WebGLRenderbuffer : WebGLObject [type = WebGlRenderbufferObject] {}
+
+    #[exposed(Window, Worker)]
+    interface WebGLSampler : WebGLObject [type = WebGlSamplerObject] {}
 
     #[exposed(Window, Worker)]
     interface WebGLShader : WebGLObject [type = WebGlShaderObject] {}

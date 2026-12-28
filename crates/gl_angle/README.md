@@ -52,6 +52,8 @@ gl.clear(gl::GL_COLOR_BUFFER_BIT);
 | `programs.rs` | 有哪些 uniform、在哪裡，設了問得回來，照編號畫 |
 | `pixels.rs` | texture 寫一部分、從畫的複製、縮小的那幾張，讀到 framebuffer 外面，每列從哪裡開始；綁著的 texture、renderbuffer、framebuffer 的設定問得回來 |
 | `extensions.rs` | 打開之前叫不動，打開之後照做：畫很多次、一次畫好幾個（清單不一樣長時照最短的）、vertex array、一次畫到好幾張、一塊一塊壓縮的 texture |
+| `webgl2.rs` | 只有 WebGL 2 有的：整數的輸入和輸出、不是正方形的矩陣、照範圍畫、緩衝區互相複製和讀回來、從緩衝區讀的 uniform、64 位元的數字 |
+| `volumes.rs` | 有好幾層的 texture，像素在陣列裡和在緩衝區裡（一塊一塊壓縮的也是），一次要好每一級的大小，sampler |
 | `contexts.rs` | 交錯著畫、一個關掉、拿別人的編號：都不影響別的 context |
 | `refused.rs` | 太短的 slice、程式自己的位址、沒有的編號、讀過緩衝區的結尾、WebGL 沒有的 |
 | `dmabuf.rs` | 不是 dmabuf 的檔案、太小的、不認得的版面都是錯誤；畫完的記號（只有 Linux）。真的畫進去的、匯入時清掉的、指定顯示卡的在 `viz` 的測試：配記憶體的和知道 UUID 的在那裡 |

@@ -9,6 +9,7 @@ mod loss;
 mod programs;
 mod sources;
 mod textures;
+mod volumes;
 mod webgl2;
 
 use std::sync::{Arc, Mutex};
@@ -19,8 +20,8 @@ use canvas::bitmap::{
 };
 use dom_api::{ClassicScript, EngineSettings, ScriptEngine};
 use protocol::webgl::{
-    ActiveInfo, BytesOf, Extension, Log, MAX_BATCH_BYTES, Numbers, Pixels, PixelsOf, Text,
-    UniformBlock, UniformPlace, WebGlContextId, commands,
+    ActiveInfo, Blocks, BytesOf, Extension, Log, MAX_BATCH_BYTES, Numbers, Pixels, PixelsOf,
+    Texels, Text, UniformBlock, UniformPlace, WebGlContextId, commands,
 };
 use protocol::{BoundedBigBuffer, BoundedString, BoundedVec};
 use webgl::{
@@ -37,7 +38,7 @@ struct Process {
     /// How many pictures it was to show.
     shown: u64,
     told: Vec<String>,
-    /// The pixels of what went into textures.
+    /// The pixels of what went into textures, and the blocks.
     uploaded: Vec<Vec<u8>>,
     /// How many batches that came in.
     batches: usize,
@@ -115,8 +116,17 @@ impl Gpu for Fake {
             command => format!("{command:?}"),
         });
         let uploaded = commands(&batch).filter_map(|command| match command.unwrap() {
-            Command::TexImage2D { pixels, .. } => pixels.map(|pixels| pixels.0.to_vec()),
-            Command::TexSubImage2D { pixels, .. } => Some(pixels.0.to_vec()),
+            Command::TexImage { pixels, .. } | Command::TexSubImage { pixels, .. } => {
+                match pixels {
+                    Texels::Here(pixels) => Some(pixels.0.to_vec()),
+                    Texels::InBuffer { .. } | Texels::Zeros => None,
+                }
+            }
+            Command::CompressedTexImage { blocks, .. }
+            | Command::CompressedTexSubImage { blocks, .. } => match blocks {
+                Blocks::Here(blocks) => Some(blocks.0.to_vec()),
+                Blocks::InBuffer { .. } => None,
+            },
             _ => None,
         });
         let mut process = self.0.lock().unwrap();

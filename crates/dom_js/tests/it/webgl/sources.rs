@@ -30,9 +30,9 @@ const D: &str = "Pixels { size: (1, 2), premultiplied: false, origin_clean: true
 fn whole(width: u32, height: u32) -> String {
     let bytes = width * height * 4;
     format!(
-        "TexImage2D {{ part: All, target: 3553, level: 1, internal_format: 6407, \
-         width: {width}, height: {height}, border: 0, format: 6408, kind: 5121, \
-         pixels: Some(Data({bytes} bytes)) }}"
+        "TexImage {{ part: All, target: 3553, level: 1, internal_format: 6407, \
+         size: [{width}, {height}, 1], border: 0, format: 6408, kind: 5121, \
+         pixels: Here(Data({bytes} bytes)) }}"
     )
 }
 
@@ -40,8 +40,7 @@ fn whole(width: u32, height: u32) -> String {
 #[test]
 fn a_texture_of_an_image() {
     let mut page = page();
-    let part = "TexSubImage2D { part: All, target: 3553, level: 1, x: 2, y: 3, width: 1, \
-                height: 2, format: 6408, kind: 5121, pixels: Data(8 bytes) }";
+    let part = "TexSubImage { part: All, target: 3553, level: 1, at: [2, 3, 0], size: [1, 2, 1], format: 6408, kind: 5121, pixels: Here(Data(8 bytes)) }";
     let made = format!("{D} as None");
     page.does("image(d)", "0", &[&made, &whole(1, 2)]);
     page.does("part(d)", "0", &[&made, part]);

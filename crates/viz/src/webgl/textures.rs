@@ -6,7 +6,7 @@ use gl_angle::{Display, gl};
 use protocol::BoundedBigBuffer;
 use protocol::webgl::{
     Answer, Command, Data, DrawingBufferAttributes, FramebufferId, MAX_READ_BYTES, Numbers, Part,
-    Pixels, PixelsOf, Plain, Question, RenderbufferId, TextureId, WebGlVersion, push,
+    Pixels, PixelsOf, Plain, Question, RenderbufferId, Texels, TextureId, WebGlVersion, push,
 };
 
 use super::context::{Context, Over};
@@ -45,17 +45,16 @@ fn tex_image(
     [width, height]: [i32; 2],
     pixels: Option<&'static [u8]>,
 ) -> Command<'static> {
-    Command::TexImage2D {
+    Command::TexImage {
         part,
         target: FLAT,
         level: 0,
+        size: [width, height, 1],
         internal_format: format.cast_signed(),
-        width,
-        height,
         border: 0,
         format,
         kind: gl::GL_UNSIGNED_BYTE,
-        pixels: pixels.map(Data),
+        pixels: pixels.map_or(Texels::Zeros, |pixels| Texels::Here(Data(pixels))),
     }
 }
 
@@ -65,17 +64,15 @@ fn tex_sub_image(
     [width, height]: [i32; 2],
     pixels: &'static [u8],
 ) -> Command<'static> {
-    Command::TexSubImage2D {
+    Command::TexSubImage {
         part,
         target: FLAT,
         level: 0,
-        x,
-        y,
-        width,
-        height,
+        at: [x, y, 0],
+        size: [width, height, 1],
         format: gl::GL_RGBA,
         kind: gl::GL_UNSIGNED_BYTE,
-        pixels: Data(pixels),
+        pixels: Texels::Here(Data(pixels)),
     }
 }
 
@@ -285,11 +282,10 @@ fn a_canvas_without_alpha() {
                 height: 3,
                 border: 0,
             };
-            let copy_part = Command::CopyTexSubImage2D {
+            let copy_part = Command::CopyTexSubImage {
                 target: FLAT,
                 level: 0,
-                to_x: 1,
-                to_y: 1,
+                to: [1, 1, 0],
                 x: 0,
                 y: 0,
                 width: 2,
@@ -448,7 +444,7 @@ fn a_row_begins_where_the_one_before_ends() {
             let pixels = &[1, 2, 3, 4];
             let kind = 0x8363; // `UNSIGNED_SHORT_5_6_5`
             let mut image = tex_image(Part::All, gl::GL_RGB, size, Some(pixels));
-            if let Command::TexImage2D { kind: of, .. } = &mut image {
+            if let Command::TexImage { kind: of, .. } = &mut image {
                 *of = kind;
             }
             run(display, context, &[image]);

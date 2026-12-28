@@ -1,9 +1,10 @@
 //! What `WebGL2RenderingContext` has and WebGL 1's hasn't. (Those that WebGL 1 has by an
 //! extension are in [`super::extension`].)
 
-use dom::WebGlBinding;
+use dom::{WebGlBinding, WebGlUnitBinding};
 use webgl::{Command, Plain, ReadBack, Slice, UniformKind, gl};
 
+use super::texture::Lent;
 use super::{
     ApiCx, ApiError, Context, Location, Object, buffer_binding, buffer_of, draw, fail,
     object_or_null, program_of, set_uniform,
@@ -15,7 +16,7 @@ use crate::typed::{NumberListTaken, NumberVec, OpFront, ViewTaken, WebGlParamete
 
 /// Which elements of an array a page means that says from which one on, and how many. One
 /// before the first is as wrong as one beyond the last.
-fn slice(offset: i64, length: u32) -> Slice {
+pub(super) fn slice(offset: i64, length: u32) -> Slice {
     let offset = u64::try_from(offset).unwrap_or(u64::MAX);
     Slice { offset, length }
 }
@@ -32,10 +33,10 @@ pub(crate) fn buffer_data<'gc, O: OpFront>(
     offset: i64,
     length: u32,
 ) -> Result<(), ApiError> {
-    let data = source.part(op, slice(offset, length));
-    cx.with_webgl(this, |context| match data {
-        Some(data) => context.buffer_data(target, &data, usage),
-        None => context.fail(gl::INVALID_VALUE),
+    let data = Lent::new(op, source, slice(offset, length));
+    cx.with_webgl(this, |context| {
+        let done = data.all(|data| context.buffer_data(target, data, usage));
+        done.unwrap_or_else(|| context.fail(gl::INVALID_VALUE));
     });
     Ok(())
 }
@@ -52,10 +53,10 @@ pub(crate) fn buffer_sub_data<'gc, O: OpFront>(
     offset: i64,
     length: u32,
 ) -> Result<(), ApiError> {
-    let data = source.part(op, slice(offset, length));
-    cx.with_webgl(this, |context| match data {
-        Some(data) => context.buffer_sub_data(target, to, &data),
-        None => context.fail(gl::INVALID_VALUE),
+    let data = Lent::new(op, source, slice(offset, length));
+    cx.with_webgl(this, |context| {
+        let done = data.all(|data| context.buffer_sub_data(target, to, data));
+        done.unwrap_or_else(|| context.fail(gl::INVALID_VALUE));
     });
     Ok(())
 }
@@ -80,10 +81,16 @@ pub(crate) fn get_buffer_sub_data<'gc, O: OpFront>(
     }))
 }
 
-/// Where a context has the buffer that `getParameter` gives for `name`, which WebGL 1
-/// doesn't know.
-pub(crate) fn buffer_binding_called(name: u32) -> Option<WebGlBinding> {
-    Some(match name {
+/// Where there is something bound that `getParameter` gives.
+pub(crate) enum Binding {
+    OfContext(WebGlBinding),
+    /// Of the unit that is active.
+    OfUnit(WebGlUnitBinding),
+}
+
+/// Which has the one that `getParameter` gives for `name`, which WebGL 1 doesn't know.
+pub(crate) fn binding_called(name: u32) -> Option<Binding> {
+    Some(Binding::OfContext(match name {
         // What is bound to them is called as they are.
         gl::COPY_READ_BUFFER => WebGlBinding::CopyReadBuffer,
         gl::COPY_WRITE_BUFFER => WebGlBinding::CopyWriteBuffer,
@@ -91,8 +98,11 @@ pub(crate) fn buffer_binding_called(name: u32) -> Option<WebGlBinding> {
         gl::PIXEL_UNPACK_BUFFER_BINDING => WebGlBinding::PixelUnpackBuffer,
         gl::TRANSFORM_FEEDBACK_BUFFER_BINDING => WebGlBinding::TransformFeedbackBuffer,
         gl::UNIFORM_BUFFER_BINDING => WebGlBinding::UniformBuffer,
+        gl::SAMPLER_BINDING => return Some(Binding::OfUnit(WebGlUnitBinding::Sampler)),
+        gl::TEXTURE_BINDING_2D_ARRAY => return Some(Binding::OfUnit(WebGlUnitBinding::Layers)),
+        gl::TEXTURE_BINDING_3D => return Some(Binding::OfUnit(WebGlUnitBinding::Volume)),
         _ => return None,
-    })
+    }))
 }
 
 // Uniforms that are in buffers.

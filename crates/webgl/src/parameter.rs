@@ -224,6 +224,15 @@ fn text(name: u32, version: WebGlVersion) -> Option<&'static str> {
     })
 }
 
+/// What [`Context::offset`] says, or which error it is.
+pub(crate) fn offset_of(offset: i64) -> Result<u32, u32> {
+    match u32::try_from(offset) {
+        Err(_) if offset < 0 => Err(gl::INVALID_VALUE),
+        Ok(offset) if offset <= i32::MAX.cast_unsigned() => Ok(offset),
+        _ => Err(gl::INVALID_OPERATION),
+    }
+}
+
 impl Context {
     /// `getParameter`, but for the objects that are bound, which its page has.
     pub fn parameter(&mut self, name: u32) -> Parameter {
@@ -330,13 +339,7 @@ impl Context {
     /// A page's offset into a buffer as OpenGL has it, which one below 0 or beyond 31 bits
     /// is wrong for.
     pub fn offset(&mut self, offset: i64) -> Option<u32> {
-        let error = match u32::try_from(offset) {
-            Err(_) if offset < 0 => gl::INVALID_VALUE,
-            Ok(offset) if offset <= i32::MAX.cast_unsigned() => return Some(offset),
-            _ => gl::INVALID_OPERATION,
-        };
-        self.fail(error);
-        None
+        offset_of(offset).map_err(|error| self.fail(error)).ok()
     }
 
     /// `getVertexAttrib`, but for the buffer, which its page has.

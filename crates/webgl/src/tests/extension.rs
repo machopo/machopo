@@ -44,10 +44,7 @@ fn with_framebuffer(extensions: &[Extension]) -> (Context, Fake, Framebuffer) {
 
 fn image(width: i32, height: i32, format: u32, kind: u32) -> Image {
     Image {
-        target: FLAT,
-        level: 0,
-        width,
-        height,
+        place: flat(FLAT, 0, width, height),
         format,
         kind,
     }
@@ -284,9 +281,9 @@ fn uploaded(
         context.send();
         (errors(context), gpu.told().len())
     };
-    context.tex_image_2d(of, of.format as i32, 0, pixels);
+    context.tex_image(of, to_all(of.format as i32), in_array(pixels));
     let first = result(context);
-    context.tex_sub_image_2d(of, [0, 0], pixels);
+    context.tex_image(of, from(0, 0), in_array(pixels));
     [first, result(context)]
 }
 
@@ -371,7 +368,7 @@ fn pixels_are_of_more_kinds() {
         let its = uploaded(&mut context, &gpu, of, ArrayKind::Float32, 64);
         assert_eq!(its, wrong(gl::INVALID_OPERATION));
         // Nor is it copied to from what is drawn.
-        context.copy_tex_image_2d(FLAT, 0, format, 0, 0, 1, 1, 0);
+        context.copy_tex_image(flat(FLAT, 0, 1, 1), format, [0, 0], 0);
         assert_eq!(errors(&mut context), [gl::INVALID_ENUM]);
     }
 }
@@ -386,7 +383,7 @@ fn a_texture_of_depths_comes_without_pixels() {
         (errors(context), gpu.told())
     };
     let empty = |context: &mut Context, of: Image| {
-        context.tex_image_2d(of, of.format as i32, 0, None);
+        context.tex_image(of, to_all(of.format as i32), in_array(None));
     };
     empty(&mut context, depth);
     assert_eq!(told(&mut context), (vec![gl::INVALID_VALUE], vec![]));
@@ -395,7 +392,7 @@ fn a_texture_of_depths_comes_without_pixels() {
     assert_eq!(told(&mut context), (vec![gl::INVALID_ENUM], vec![]));
     context.enable_extension("WEBGL_depth_texture");
     told(&mut context);
-    let is_made = (vec![], vec!["TexImage2D All [4, 4] None".to_owned()]);
+    let is_made = (vec![], vec!["TexImage All [4, 4, 1] Zeros".to_owned()]);
     let operation = (vec![gl::INVALID_OPERATION], vec![]);
     for (format, kind, array) in [
         (gl::DEPTH_COMPONENT, gl::UNSIGNED_SHORT, ArrayKind::Uint16),
@@ -407,15 +404,16 @@ fn a_texture_of_depths_comes_without_pixels() {
         assert_eq!(told(&mut context), is_made);
         let bytes = [0; 64];
         let pixels = Some((array, &bytes[..]));
-        context.tex_image_2d(of, format as i32, 0, pixels);
+        context.tex_image(of, to_all(format as i32), in_array(pixels));
         assert_eq!(told(&mut context), operation);
-        context.tex_sub_image_2d(of, [0, 0], pixels);
+        context.tex_image(of, from(0, 0), in_array(pixels));
         assert_eq!(told(&mut context), operation);
-        assert_eq!(context.takes_source(FLAT, None, format, kind), None);
+        assert_eq!(context.takes_source(&of, from(0, 0)), None);
         assert_eq!(told(&mut context), operation);
-        empty(&mut context, Image { level: 1, ..of });
+        let place = flat(FLAT, 1, 4, 4);
+        empty(&mut context, Image { place, ..of });
         assert_eq!(told(&mut context), operation);
-        context.copy_tex_image_2d(FLAT, 0, format, 0, 0, 1, 1, 0);
+        context.copy_tex_image(flat(FLAT, 0, 1, 1), format, [0, 0], 0);
         assert_eq!(told(&mut context), (vec![gl::INVALID_ENUM], vec![]));
     }
     for (format, kind) in [
@@ -470,24 +468,28 @@ fn an_image_is_packed_as_floats() {
             (gl::HALF_FLOAT_OES, halves(&parts)),
         ] {
             let source = Source {
+                width: 1,
+                height: 1,
                 pixels: &pixel,
                 is_flipped: false,
             };
-            context.tex_image_2d_of(image(1, 1, format, kind), format as i32, source);
+            context.tex_image_of(image(1, 1, format, kind), to_all(format as i32), source);
             context.send();
-            let wanted = format!("TexImage2D All [1, 1] {wanted:?}");
+            let wanted = format!("TexImage All [1, 1, 1] {wanted:?}");
             assert_eq!(gpu.told(), [wanted], "{format:#x} {kind:#x}");
         }
     }
     for (format, wanted) in [(gl::SRGB, &pixel[..3]), (gl::SRGB_ALPHA, &pixel[..])] {
         let source = Source {
+            width: 1,
+            height: 1,
             pixels: &pixel,
             is_flipped: false,
         };
         let of = image(1, 1, format, gl::UNSIGNED_BYTE);
-        context.tex_image_2d_of(of, format as i32, source);
+        context.tex_image_of(of, to_all(format as i32), source);
         context.send();
-        let wanted = format!("TexImage2D All [1, 1] {wanted:?}");
+        let wanted = format!("TexImage All [1, 1, 1] {wanted:?}");
         assert_eq!(gpu.told(), [wanted], "{format:#x}");
     }
     assert_eq!(errors(&mut context), NONE);
@@ -537,9 +539,9 @@ fn floats_are_multiplied_by_their_alpha() {
         ),
     ] {
         let of = image(1, 1, format, kind);
-        context.tex_image_2d(of, format as i32, 0, Some((array, &from)));
+        context.tex_image(of, to_all(format as i32), in_array(Some((array, &from))));
         context.send();
-        let wanted = format!("TexImage2D All [1, 1] {to:?}");
+        let wanted = format!("TexImage All [1, 1, 1] {to:?}");
         assert_eq!(gpu.told(), [wanted], "{format:#x} {kind:#x}");
     }
 }
@@ -662,16 +664,17 @@ fn a_texture_has_as_many_blocks_as_its_size_needs() {
         // One extension has two rows of them here.
         let is_new = !context.has_extension(extension);
         for format in formats.iter().copied().filter(|_| is_new) {
-            context.compressed_tex_image_2d(FLAT, 0, format, 4, 4, 0, &[0; 16]);
+            context.compressed_tex_image(flat(FLAT, 0, 4, 4), format, 0, in_blocks(&[0; 16]));
             assert_eq!(errors(&mut context), [gl::INVALID_ENUM]);
-            context.compressed_tex_sub_image_2d(FLAT, 0, 0, 0, 4, 4, format, &[0; 16]);
-            assert_eq!(errors(&mut context), [gl::INVALID_ENUM]);
-            context.tex_image_2d(
-                image(1, 1, gl::RGBA, gl::UNSIGNED_BYTE),
-                format as i32,
-                0,
-                None,
+            context.compressed_tex_sub_image(
+                flat(FLAT, 0, 4, 4),
+                [0, 0, 0],
+                format,
+                in_blocks(&[0; 16]),
             );
+            assert_eq!(errors(&mut context), [gl::INVALID_ENUM]);
+            let of = image(1, 1, gl::RGBA, gl::UNSIGNED_BYTE);
+            context.tex_image(of, to_all(format as i32), in_array(None));
             assert_eq!(errors(&mut context), [gl::INVALID_VALUE]);
         }
         context.enable_extension(extension.name());
@@ -680,27 +683,33 @@ fn a_texture_has_as_many_blocks_as_its_size_needs() {
         for (format, size) in formats.iter().copied().zip(sizes) {
             let blocks = vec![7; size + 1];
             let seen = |blocks: &[u8]| super::seen(blocks);
-            context.compressed_tex_image_2d(FLAT, 1, format, 36, 55, 2, &blocks[..size]);
-            context.compressed_tex_sub_image_2d(FLAT, 1, 4, 8, 36, 55, format, &blocks[..size]);
+            context.compressed_tex_image(
+                flat(FLAT, 1, 36, 55),
+                format,
+                2,
+                in_blocks(&blocks[..size]),
+            );
+            context.compressed_tex_sub_image(
+                flat(FLAT, 1, 36, 55),
+                [4, 8, 0],
+                format,
+                in_blocks(&blocks[..size]),
+            );
             for wrong in [size - 1, size + 1] {
                 let blocks = &blocks[..wrong];
-                context.compressed_tex_image_2d(FLAT, 1, format, 36, 55, 2, blocks);
+                context.compressed_tex_image(flat(FLAT, 1, 36, 55), format, 2, in_blocks(blocks));
             }
             context.send();
             let its = seen(&blocks[..size]);
             let told = [
-                format!("CompressedTexImage2D 1 {format:#x} [36, 55] 2 {its}"),
-                format!("CompressedTexSubImage2D 1 [4, 8] [36, 55] {format:#x} {its}"),
-                format!("CompressedTexImage2D 1 {format:#x} [36, 55] 2 [0]"),
-                format!("CompressedTexImage2D 1 {format:#x} [36, 55] 2 [0]"),
+                format!("CompressedTexImage 1 {format:#x} [36, 55, 1] 2 {its}"),
+                format!("CompressedTexSubImage 1 [4, 8, 0] [36, 55, 1] {format:#x} {its}"),
+                format!("CompressedTexImage 1 {format:#x} [36, 55, 1] 2 [0]"),
+                format!("CompressedTexImage 1 {format:#x} [36, 55, 1] 2 [0]"),
             ];
             assert_eq!(gpu.told(), told);
-            context.tex_image_2d(
-                image(1, 1, gl::RGBA, gl::UNSIGNED_BYTE),
-                format as i32,
-                0,
-                None,
-            );
+            let of = image(1, 1, gl::RGBA, gl::UNSIGNED_BYTE);
+            context.tex_image(of, to_all(format as i32), in_array(None));
             assert_eq!(errors(&mut context), [gl::INVALID_OPERATION]);
         }
         all.extend(&formats);
@@ -717,7 +726,7 @@ fn a_texture_has_as_many_blocks_as_its_size_needs() {
         let end = first + u32::try_from(formats.len()).unwrap();
         for beyond in [first - 1, end] {
             if !all.contains(&beyond) {
-                context.compressed_tex_image_2d(FLAT, 0, beyond, 4, 4, 0, &[0; 16]);
+                context.compressed_tex_image(flat(FLAT, 0, 4, 4), beyond, 0, in_blocks(&[0; 16]));
                 assert_eq!(errors(&mut context), [gl::INVALID_ENUM]);
             }
         }
@@ -734,7 +743,12 @@ fn blocks_that_no_texture_has_go_without() {
     ]);
     let blocks = [1; 64];
     let mut told = |format, [width, height]: [i32; 2], len: usize| {
-        context.compressed_tex_image_2d(FLAT, 0, format, width, height, 0, &blocks[..len]);
+        context.compressed_tex_image(
+            flat(FLAT, 0, width, height),
+            format,
+            0,
+            in_blocks(&blocks[..len]),
+        );
         context.send();
         assert_eq!(errors(&mut context), NONE);
         let told = gpu.told().pop().unwrap();
@@ -761,21 +775,31 @@ fn blocks_that_no_texture_has_go_without() {
     assert_eq!(told(pvrtc, [1, 1], 8), none);
     assert_eq!(told(pvrtc, [0, 0], 0), "[]");
     let large = vec![1; 2052 / 4 * 8];
-    context.compressed_tex_image_2d(FLAT, 0, s3tc, 4, 2048, 0, &large[8..]);
-    context.compressed_tex_image_2d(FLAT, 0, s3tc, 2048, 4, 0, &large[8..]);
+    context.compressed_tex_image(flat(FLAT, 0, 4, 2048), s3tc, 0, in_blocks(&large[8..]));
+    context.compressed_tex_image(flat(FLAT, 0, 2048, 4), s3tc, 0, in_blocks(&large[8..]));
     context.send();
     assert!(
         gpu.told()
             .iter()
             .all(|told| told.ends_with("4096 from 1 to 1"))
     );
-    context.compressed_tex_image_2d(FLAT, 0, s3tc, 2052, 4, 0, &large);
-    context.compressed_tex_image_2d(gl::TEXTURE_CUBE_MAP, 0, s3tc, 4, 4, 0, &blocks[..8]);
+    context.compressed_tex_image(flat(FLAT, 0, 2052, 4), s3tc, 0, in_blocks(&large));
+    context.compressed_tex_image(
+        flat(gl::TEXTURE_CUBE_MAP, 0, 4, 4),
+        s3tc,
+        0,
+        in_blocks(&blocks[..8]),
+    );
     context.send();
-    let told = "CompressedTexImage2D 0 0x83f0 [2052, 4] 0 [0]";
+    let told = "CompressedTexImage 0 0x83f0 [2052, 4, 1] 0 [0]";
     assert_eq!(gpu.told(), [told]);
     assert_eq!(errors(&mut context), [gl::INVALID_ENUM]);
-    context.compressed_tex_sub_image_2d(FLAT + 1, 0, 0, 0, 4, 4, s3tc, &blocks[..8]);
+    context.compressed_tex_sub_image(
+        flat(FLAT + 1, 0, 4, 4),
+        [0, 0, 0],
+        s3tc,
+        in_blocks(&blocks[..8]),
+    );
     assert_eq!(errors(&mut context), [gl::INVALID_ENUM]);
 }
 
@@ -788,22 +812,32 @@ fn many_blocks_go_in_pieces() {
     let mut blocks = vec![1; 1024 * 1028];
     blocks[MOST] = 2;
     blocks[2 * MOST] = 3;
-    context.compressed_tex_image_2d(FLAT, 0, format, 1024, 1028, 0, &blocks);
-    context.compressed_tex_sub_image_2d(FLAT, 0, 0, 0, 1024, 512, format, &blocks[..MOST]);
-    context.compressed_tex_sub_image_2d(FLAT, 0, 0, 0, 1024, 1024, format, &blocks[..2 * MOST]);
+    context.compressed_tex_image(flat(FLAT, 0, 1024, 1028), format, 0, in_blocks(&blocks));
+    context.compressed_tex_sub_image(
+        flat(FLAT, 0, 1024, 512),
+        [0, 0, 0],
+        format,
+        in_blocks(&blocks[..MOST]),
+    );
+    context.compressed_tex_sub_image(
+        flat(FLAT, 0, 1024, 1024),
+        [0, 0, 0],
+        format,
+        in_blocks(&blocks[..2 * MOST]),
+    );
     context.send();
     let whole = |from| format!("{MOST} from {from} to 1");
     let told = [
         format!("BlocksBefore {}", whole(1)),
         format!("BlocksBefore {}", whole(2)),
-        "CompressedTexImage2D 0 0x8e8c [1024, 1028] 0 4096 from 3 to 1".to_owned(),
+        "CompressedTexImage 0 0x8e8c [1024, 1028, 1] 0 4096 from 3 to 1".to_owned(),
         format!(
-            "CompressedTexSubImage2D 0 [0, 0] [1024, 512] 0x8e8c {}",
+            "CompressedTexSubImage 0 [0, 0, 0] [1024, 512, 1] 0x8e8c {}",
             whole(1)
         ),
         format!("BlocksBefore {}", whole(1)),
         format!(
-            "CompressedTexSubImage2D 0 [0, 0] [1024, 1024] 0x8e8c {}",
+            "CompressedTexSubImage 0 [0, 0, 0] [1024, 1024, 1] 0x8e8c {}",
             whole(2)
         ),
     ];

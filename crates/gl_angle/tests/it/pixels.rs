@@ -122,7 +122,7 @@ fn rows_begin_where_the_alignment_says() {
         assert_eq!(upload(&[1; 7]), gl::GL_NO_ERROR);
         gl.pixel_store_i(gl::GL_UNPACK_ALIGNMENT, 1);
         let rgb = gl::GL_RGB;
-        gl.tex_image_2d(FLAT, 0, rgb as i32, 1, 2, 0, rgb, BYTE, Some(&[1; 6]));
+        gl.tex_image_2d(FLAT, 0, rgb as i32, 1, 2, 0, rgb, BYTE, &[1; 6]);
     });
 }
 

@@ -73,7 +73,7 @@ fn a_slice_while_a_buffer_is_bound_for_pixels() {
             0,
             gl::GL_RGBA,
             gl::GL_UNSIGNED_BYTE,
-            Some(&pixels),
+            &pixels[..],
         );
         assert_eq!(gl.get_error(), gl::GL_INVALID_OPERATION);
     });

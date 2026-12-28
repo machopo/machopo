@@ -1305,6 +1305,16 @@ fn arg_implements<K>(
         OverloadInterface::Uint8ClampedArray => value.is_uint8_clamped_array(),
         OverloadInterface::Path2d => bindings::is_wrapper::<dom::Path2d>(isolate, value),
         OverloadInterface::Blob => bindings::is_wrapper::<dom::Blob>(isolate, value),
+        OverloadInterface::ArrayBufferView => value.is_array_buffer_view(),
+        OverloadInterface::NullableArrayBufferView => {
+            value.is_null_or_undefined() || value.is_array_buffer_view()
+        }
+        OverloadInterface::TexImageSource => {
+            bindings::is_wrapper::<dom::Node>(isolate, value)
+                || bindings::is_wrapper::<dom::EventTargetImpl>(isolate, value)
+                || bindings::is_wrapper::<dom::ImageBitmap>(isolate, value)
+                || bindings::is_wrapper::<dom::ImageData>(isolate, value)
+        }
     }
 }
 

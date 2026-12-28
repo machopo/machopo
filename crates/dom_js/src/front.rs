@@ -14,6 +14,7 @@
 //! wrapper) is made here after it.
 
 use std::cell::Cell;
+use std::ops::Range;
 
 use dom::{
     DomString, EventTargetImpl, NameId, Node, NodeRef, NodeRoot, ObjectRef, ObjectRoot, Window,
@@ -948,12 +949,18 @@ impl<'a, 's, 'i, 'r, A: CallArgs<'s>> Scoped<'a, 's, 'i, 'r, A> {
         };
         let flags = dom_api::typed::BufferFlags::new(true, false);
         check_view(self.scope.scope(), &view, flags, "ArrayBufferView")?;
-        let kind = if array.is_uint8_array() {
+        let kind = if array.is_int8_array() {
+            ArrayKind::Int8
+        } else if array.is_uint8_array() {
             ArrayKind::Uint8
         } else if array.is_uint8_clamped_array() {
             ArrayKind::Uint8Clamped
+        } else if array.is_int16_array() {
+            ArrayKind::Int16
         } else if array.is_uint16_array() {
             ArrayKind::Uint16
+        } else if array.is_int32_array() {
+            ArrayKind::Int32
         } else if array.is_uint32_array() {
             ArrayKind::Uint32
         } else if array.is_float32_array() {
@@ -5321,34 +5328,24 @@ pub(crate) fn copy_number_list<T: ListNumber>(
     array: v8::Local<'_, v8::Value>,
     which: Slice,
 ) -> dom_api::typed::NumberVec<T> {
-    let Ok(view) = v8::Local::<v8::ArrayBufferView>::try_from(array) else {
-        return dom_api::typed::NumberVec::new();
-    };
-    let numbers = with_view_part(view, size_of::<T>(), which, |bytes| {
-        let (numbers, _) = bytes.as_chunks();
-        numbers.iter().copied().map(T::of_bytes).collect()
+    let range = which.bytes(size_of::<T>(), view_len(array));
+    let numbers = range.and_then(|range| {
+        with_view_range(array, range, |bytes| {
+            let (numbers, _) = bytes.as_chunks();
+            numbers.iter().copied().map(T::of_bytes).collect()
+        })
     });
     numbers.unwrap_or_default()
 }
 
-/// Those bytes of an array that `view_arg` took which are `which`, of elements that have
-/// `element` each: none if there aren't as many.
-pub(crate) fn copy_view_part(
+/// `f` of those bytes of an array that `view_arg` took which are `range`: none if there
+/// aren't as many.
+pub(crate) fn with_view_range<R>(
     view: v8::Local<'_, v8::Value>,
-    element: usize,
-    which: Slice,
-) -> Option<Vec<u8>> {
-    let view = v8::Local::<v8::ArrayBufferView>::try_from(view).ok()?;
-    with_view_part(view, element, which, <[u8]>::to_vec)
-}
-
-fn with_view_part<R>(
-    view: v8::Local<'_, v8::ArrayBufferView>,
-    element: usize,
-    which: Slice,
+    range: Range<usize>,
     f: impl FnOnce(&[u8]) -> R,
 ) -> Option<R> {
-    let range = which.bytes(element, view.byte_length())?;
+    let view = v8::Local::<v8::ArrayBufferView>::try_from(view).ok()?;
     bindings::with_view_range(&view, range, f)
 }
 

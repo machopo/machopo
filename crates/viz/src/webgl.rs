@@ -13,6 +13,8 @@ mod extensions;
 mod pictures;
 #[cfg(test)]
 mod textures;
+#[cfg(test)]
+mod volumes;
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};

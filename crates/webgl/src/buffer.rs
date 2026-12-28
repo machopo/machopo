@@ -140,17 +140,18 @@ impl Context {
         !self.is_lost()
     }
 
-    /// Whether a page's array may be read or written as pixels, where a buffer isn't: else
-    /// that is wrong.
-    pub(crate) fn has_no_pixel_buffer(
+    /// Whether a page may call what has pixels in a buffer, if it `is` one of these, or else
+    /// in an array: that is wrong if none is bound for them, or one is.
+    pub(crate) fn has_pixel_buffer(
         &mut self,
         of: fn(&PixelBuffers) -> Option<BufferId>,
+        is: bool,
     ) -> bool {
-        let is_none = of(&self.pixel_buffers).is_none();
-        if !is_none {
+        let is_right = of(&self.pixel_buffers).is_some() == is;
+        if !is_right {
             self.fail(gl::INVALID_OPERATION);
         }
-        is_none
+        is_right
     }
 
     /// `bufferData` from `data`, and `bufferSubData` of more than a batch holds.

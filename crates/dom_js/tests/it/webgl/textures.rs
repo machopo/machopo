@@ -46,11 +46,11 @@ fn what_the_calls_are() {
         ),
         (
             "texImage2D(gl.TEXTURE_2D, 1, gl.RGB, 2, 3, 4, gl.RGBA, gl.UNSIGNED_BYTE, null)",
-            "TexImage2D { part: All, target: 3553, level: 1, internal_format: 6407, width: 2, height: 3, border: 4, format: 6408, kind: 5121, pixels: None }",
+            "TexImage { part: All, target: 3553, level: 1, internal_format: 6407, size: [2, 3, 1], border: 4, format: 6408, kind: 5121, pixels: Zeros }",
         ),
         (
             "texSubImage2D(gl.TEXTURE_2D, 1, 2, 3, 1, 2, gl.ALPHA, gl.UNSIGNED_BYTE, new Uint8Array(5))",
-            "TexSubImage2D { part: All, target: 3553, level: 1, x: 2, y: 3, width: 1, height: 2, format: 6406, kind: 5121, pixels: Data(2 bytes) }",
+            "TexSubImage { part: All, target: 3553, level: 1, at: [2, 3, 0], size: [1, 2, 1], format: 6406, kind: 5121, pixels: Here(Data(2 bytes)) }",
         ),
         (
             "copyTexImage2D(gl.TEXTURE_2D, 1, gl.RGB, 2, 3, 4, 5, 6)",
@@ -58,7 +58,7 @@ fn what_the_calls_are() {
         ),
         (
             "copyTexSubImage2D(gl.TEXTURE_2D, 1, 2, 3, 4, 5, 6, 7)",
-            "CopyTexSubImage2D { target: 3553, level: 1, to_x: 2, to_y: 3, x: 4, y: 5, width: 6, height: 7 }",
+            "CopyTexSubImage { target: 3553, level: 1, to: [2, 3, 0], x: 4, y: 5, width: 6, height: 7 }",
         ),
         (
             "framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, t, 0)",
@@ -342,7 +342,7 @@ fn an_arrays_own_part_is_uploaded() {
              all.subarray(3)); gl.getError()",
         "0",
         &[
-            "TexImage2D { part: All, target: 3553, level: 0, internal_format: 6406, width: 4, height: 1, border: 0, format: 6406, kind: 5121, pixels: Some(Data(4 bytes)) }",
+            "TexImage { part: All, target: 3553, level: 0, internal_format: 6406, size: [4, 1, 1], border: 0, format: 6406, kind: 5121, pixels: Here(Data(4 bytes)) }",
         ],
     );
 }

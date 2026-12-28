@@ -196,8 +196,7 @@ pub use computed_style::{computed_style_for_devtools, computed_values_for_devtoo
 pub use cookie::{CookieCall, CookieHost, CookieReply};
 pub use css_style_sheet::create_css_module_sheet;
 pub use declare::{
-    Interface, InterfaceDesc, Member, MemberKind, Named, Param, TypeDesc, overload_interfaces,
-    resolve_overload,
+    Interface, InterfaceDesc, Member, MemberKind, Named, Param, TypeDesc, resolve_overload,
 };
 pub use document::{document_title, page_visibility_changed};
 pub use document_loader::DocumentLoader;

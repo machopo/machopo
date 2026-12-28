@@ -2293,16 +2293,17 @@ fn entries(interface: &InterfaceDef) -> Vec<Entry<'_>> {
     entries
 }
 
-/// Whether `ty` is an interface or `Uint8ClampedArray` that WebIDL overload
-/// resolution distinguishes from non-interface types (`TypeDesc::Node`,
-/// `TypeDesc::NullableNode`, `TypeDesc::Uint8ClampedArray`).
+/// Whether `ty` is an interface, or an array or a union of interfaces
+/// ([`OVERLOAD_OBJECTS`]), that WebIDL overload resolution distinguishes from
+/// other types (`TypeDesc::Node`, `TypeDesc::NullableNode` and those of the arrays
+/// and the unions).
 fn overload_interface_name(ty: &Type, interface_names: &[String]) -> Option<String> {
     let Type::Path(path) = ty else {
         return None;
     };
     let last = path.path.segments.last()?;
     let ident = last.ident.to_string();
-    if ident == "Uint8ClampedArray" || interface_names.iter().any(|name| name == &ident) {
+    if OVERLOAD_OBJECTS.contains(&&*ident) || interface_names.contains(&ident) {
         return Some(ident);
     }
     if ident == "Option"
@@ -2314,6 +2315,15 @@ fn overload_interface_name(ty: &Type, interface_names: &[String]) -> Option<Stri
     None
 }
 
+/// The `dom_api::typed` arguments that are objects without being an interface's.
+const OVERLOAD_OBJECTS: &[&str] = &[
+    "Uint8ClampedArray",
+    "ViewPart",
+    "PixelSource",
+    "PixelDestination",
+    "TexImageSource",
+];
+
 /// Maps a distinguishing overload interface name to its `OverloadInterface`
 /// enum variant, failing compilation if an interface is added to an overload
 /// without engine support.
@@ -2322,6 +2332,9 @@ fn overload_interface_variant(name: &str, span: Span) -> syn::Result<Ident> {
         "Uint8ClampedArray" => "Uint8ClampedArray",
         "Path2D" => "Path2d",
         "Blob" => "Blob",
+        "ViewPart" => "ArrayBufferView",
+        "PixelSource" | "PixelDestination" => "NullableArrayBufferView",
+        "TexImageSource" => "TexImageSource",
         _ => {
             return Err(syn::Error::new(
                 span,

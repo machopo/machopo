@@ -310,20 +310,22 @@ fn a_page_makes_events_of_its_own() {
     );
 }
 
-/// Nor does one of WebGL 2's have the buffers that were bound.
+/// Nor does one of WebGL 2's have what was bound.
 #[test]
-fn a_context_that_is_back_has_no_buffers() {
+fn a_context_that_is_back_has_nothing_bound() {
     let mut page = Page::with_context_2();
     page.eval(
         "c.addEventListener('webglcontextlost', event => event.preventDefault());
          var targets = ['COPY_READ', 'COPY_WRITE', 'PIXEL_PACK', 'PIXEL_UNPACK', 'TRANSFORM_FEEDBACK', 'UNIFORM'];
          var bound = () => targets.map(target => gl.getParameter(gl[target + '_BUFFER_BINDING']))
-             .concat(gl.getIndexedParameter(gl.UNIFORM_BUFFER_BINDING, 3)).filter(bound => bound).length;
+             .concat(gl.getIndexedParameter(gl.UNIFORM_BUFFER_BINDING, 3), gl.getParameter(gl.SAMPLER_BINDING),
+                 gl.getParameter(gl.TEXTURE_BINDING_3D)).filter(bound => bound).length;
          var b = gl.createBuffer(), x = gl.getExtension('WEBGL_lose_context');
          for (const target of targets) gl.bindBuffer(gl[target + '_BUFFER'], b);
-         gl.bindBufferBase(gl.UNIFORM_BUFFER, 3, b); 0",
+         gl.bindBufferBase(gl.UNIFORM_BUFFER, 3, b); gl.bindSampler(0, gl.createSampler());
+         gl.bindTexture(gl.TEXTURE_3D, gl.createTexture()); 0",
     );
-    page.does("bound()", "7", &[]);
+    page.does("bound()", "9", &[]);
     page.eval("x.loseContext()");
     let run = |page: &mut Page| {
         let at = Instant::now() + LATER;

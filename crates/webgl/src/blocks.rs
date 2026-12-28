@@ -1,9 +1,22 @@
 //! Textures whose pixels are in blocks of some bytes each (`compressedTexImage2D`): the GPU
 //! reads them as they are, and a page has them so. Each format is an extension's.
 
-use protocol::webgl::{Data, Extension, MAX_DATA_BYTES};
+use protocol::webgl::{self, Data, Extension, MAX_DATA_BYTES};
 
+use crate::parameter::offset_of;
+use crate::texture::{Array, Place};
 use crate::{Command, Context, gl};
+
+/// Where a page has blocks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Blocks<A> {
+    In(A),
+    /// So many bytes of the buffer that is bound for that, from `offset` on.
+    InBuffer {
+        size: i32,
+        offset: i64,
+    },
+}
 
 /// How a format has its pixels.
 #[derive(Clone, Copy)]
@@ -143,92 +156,116 @@ impl Context {
         self.block_of(format).is_some()
     }
 
-    /// What of `blocks`, which a page has for `width` by `height` pixels of `format`, goes in
-    /// the command that has them: all before that is sent. None if the format is wrong.
-    fn last_blocks<'a>(
+    /// Has a texture have `blocks` of `format` at `place`, by the command that `of` makes of
+    /// the last of them: all before is sent by itself. Else which error it is.
+    fn send_blocks<A: Array>(
         &mut self,
+        place: &Place,
         format: u32,
-        [width, height]: [i32; 2],
-        blocks: &'a [u8],
-    ) -> Option<&'a [u8]> {
-        let Some(block) = self.block_of(format) else {
-            self.fail(gl::INVALID_ENUM);
-            return None;
+        blocks: Blocks<A>,
+        of: impl FnOnce(webgl::Blocks<'_>) -> Command<'_>,
+    ) -> Result<(), u32> {
+        let block = self.block_of(format).ok_or(gl::INVALID_ENUM)?;
+        let array = match blocks {
+            Blocks::InBuffer { size, offset } => {
+                let offset = offset_of(offset)?;
+                self.run(&of(webgl::Blocks::InBuffer { offset, size }));
+                return Ok(());
+            }
+            Blocks::In(array) => array,
         };
-        let most = usize::try_from(self.limits().max_texture_size).unwrap_or(0);
-        let side = |side| usize::try_from(side).ok().filter(|side| *side <= most);
-        let bytes = side(width).zip(side(height));
-        let bytes = bytes.and_then(|(width, height)| block.bytes_of(width, height));
-        if bytes != Some(blocks.len()) {
+        let len = array.size().ok_or(gl::INVALID_VALUE)?;
+        let size = self.size_of(place);
+        let bytes = size
+            .and_then(|[width, height, depth]| block.bytes_of(width, height)?.checked_mul(depth));
+        if bytes != Some(len) {
             // ANGLE has other errors that come before that one. A single byte is wrong for
             // each format.
-            return Some(&[0]);
+            self.run(&of(webgl::Blocks::Here(Data(&[0]))));
+            return Ok(());
         }
-        let mut rest = blocks;
-        while let Some((piece, after)) = rest.split_at_checked(MAX_DATA_BYTES)
-            && !after.is_empty()
-        {
-            self.run(&Command::BlocksBefore(Data(piece)));
-            rest = after;
+        let most = usize::try_from(self.limits.max_texture_size).unwrap_or(0);
+        if len > most.saturating_pow(2) {
+            // There are layers of that size, but no more of it is kept for one command.
+            return Err(gl::OUT_OF_MEMORY);
         }
-        Some(rest)
+        let sent = array.lend(len, |blocks| {
+            let mut rest = blocks;
+            while let Some((piece, after)) = rest.split_at_checked(MAX_DATA_BYTES)
+                && !after.is_empty()
+            {
+                self.run(&Command::BlocksBefore(Data(piece)));
+                rest = after;
+            }
+            self.run(&of(webgl::Blocks::Here(Data(rest))));
+        });
+        sent.ok_or(gl::INVALID_VALUE)
     }
 
-    /// `compressedTexImage2D`.
-    #[expect(clippy::too_many_arguments, reason = "WebGL's")]
-    pub fn compressed_tex_image_2d(
+    /// `compressedTexImage2D`, and `compressedTexImage3D`.
+    pub fn compressed_tex_image<A: Array>(
         &mut self,
-        target: u32,
-        level: i32,
+        place: Place,
         internal_format: u32,
-        width: i32,
-        height: i32,
         border: i32,
-        blocks: &[u8],
+        blocks: Blocks<A>,
     ) {
-        if !self.may_fill(target) {
-            return;
-        }
-        if let Some(blocks) = self.last_blocks(internal_format, [width, height], blocks) {
-            self.run(&Command::CompressedTexImage2D {
+        let Place {
+            target,
+            level,
+            size,
+            ..
+        } = place;
+        self.compressed(&place, internal_format, blocks, |blocks| {
+            Command::CompressedTexImage {
                 target,
                 level,
                 internal_format,
-                width,
-                height,
+                size,
                 border,
-                blocks: Data(blocks),
-            });
-        }
+                blocks,
+            }
+        });
     }
 
-    /// `compressedTexSubImage2D`.
-    #[expect(clippy::too_many_arguments, reason = "WebGL's")]
-    pub fn compressed_tex_sub_image_2d(
+    /// `compressedTexSubImage2D`, and `compressedTexSubImage3D`.
+    pub fn compressed_tex_sub_image<A: Array>(
         &mut self,
-        target: u32,
-        level: i32,
-        x: i32,
-        y: i32,
-        width: i32,
-        height: i32,
+        place: Place,
+        at: [i32; 3],
         format: u32,
-        blocks: &[u8],
+        blocks: Blocks<A>,
     ) {
-        if !self.may_fill(target) {
-            return;
-        }
-        if let Some(blocks) = self.last_blocks(format, [width, height], blocks) {
-            self.run(&Command::CompressedTexSubImage2D {
+        let Place {
+            target,
+            level,
+            size,
+            ..
+        } = place;
+        self.compressed(&place, format, blocks, |blocks| {
+            Command::CompressedTexSubImage {
                 target,
                 level,
-                x,
-                y,
-                width,
-                height,
+                at,
+                size,
                 format,
-                blocks: Data(blocks),
-            });
+                blocks,
+            }
+        });
+    }
+
+    fn compressed<A: Array>(
+        &mut self,
+        place: &Place,
+        format: u32,
+        blocks: Blocks<A>,
+        of: impl FnOnce(webgl::Blocks<'_>) -> Command<'_>,
+    ) {
+        if !self.may_fill(place, matches!(blocks, Blocks::InBuffer { .. })) {
+            return;
+        }
+        if let Err(error) = self.send_blocks(place, format, blocks, of) {
+            self.fail(error);
         }
     }
 }

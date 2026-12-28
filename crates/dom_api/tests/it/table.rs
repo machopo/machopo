@@ -246,6 +246,7 @@ fn interfaces_have_their_parents_and_kinds_parents_first() {
             "WebGLFramebuffer",
             "WebGLProgram",
             "WebGLRenderbuffer",
+            "WebGLSampler",
             "WebGLShader",
             "WebGLTexture",
             "WebGLVertexArrayObject",
@@ -509,6 +510,7 @@ fn interfaces_have_their_parents_and_kinds_parents_first() {
                 | "WebGLFramebuffer"
                 | "WebGLProgram"
                 | "WebGLRenderbuffer"
+                | "WebGLSampler"
                 | "WebGLShader"
                 | "WebGLTexture"
                 | "WebGLVertexArrayObject"
@@ -871,6 +873,7 @@ fn interfaces_are_exposed_in_their_globals() {
             "WebGLProgram",
             "WebGLRenderbuffer",
             "WebGLRenderingContext",
+            "WebGLSampler",
             "WebGLShader",
             "WebGLShaderPrecisionFormat",
             "WebGLTexture",
@@ -1705,13 +1708,13 @@ fn compile_time_typed_overloads_match_resolve_overload() {
     }
 
     struct ProbeHost {
-        matched: Option<OverloadInterface>,
+        matched: &'static [OverloadInterface],
         outcome: Option<Outcome>,
     }
 
     impl OverloadHost for &mut ProbeHost {
         fn is_interface(&mut self, _index: usize, interface: OverloadInterface) -> bool {
-            self.matched == Some(interface)
+            self.matched.contains(&interface)
         }
         fn call<M: TypedMember>(self) {
             assert!(self.outcome.is_none());
@@ -1763,19 +1766,26 @@ fn compile_time_typed_overloads_match_resolve_overload() {
             assert_eq!(O::LENGTH, expected_len, "{}.{}", desc.name, O::NAME);
             assert_eq!(O::MAX_ARITY, expected_max, "{}.{}", desc.name, O::NAME);
 
-            let candidates = [
-                None,
-                Some((OverloadInterface::Uint8ClampedArray, "Uint8ClampedArray")),
-                Some((OverloadInterface::Path2d, "Path2D")),
-                Some((OverloadInterface::Blob, "Blob")),
+            use OverloadInterface as Is;
+            // What an argument is, and what it is taken for.
+            let candidates: [(&[Is], &str); 7] = [
+                (&[], "a number"),
+                (&[Is::Uint8ClampedArray], "Uint8ClampedArray"),
+                (&[Is::Path2d], "Path2D"),
+                (&[Is::Blob], "Blob"),
+                (&[Is::NullableArrayBufferView], "null"),
+                (
+                    &[Is::ArrayBufferView, Is::NullableArrayBufferView],
+                    "ArrayBufferView",
+                ),
+                (&[Is::TexImageSource], "HTMLVideoElement"),
             ];
             for given in 0..=O::MAX_ARITY + 2 {
-                for probe in candidates {
-                    let expected = dom_api::resolve_overload(&forms, given, |_idx, name| {
-                        probe.is_some_and(|(_, pname)| pname == name)
-                    });
+                for (matched, probe) in candidates {
+                    let implements = |_, name: &str| name == probe;
+                    let expected = dom_api::resolve_overload(&forms, given, implements);
                     let mut host = ProbeHost {
-                        matched: probe.map(|(tag, _)| tag),
+                        matched,
                         outcome: None,
                     };
                     O::dispatch(&mut host, given);

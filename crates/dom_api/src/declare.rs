@@ -342,6 +342,10 @@ pub enum TypeDesc {
     /// A `Uint8ClampedArray`: an argument, the script's own, its bytes
     /// read in place; a result, the one an `ImageData` holds.
     Uint8ClampedArray,
+    /// WebIDL's `[AllowShared] ArrayBufferView` (an argument).
+    ArrayBufferView,
+    /// The same, or null.
+    NullableArrayBufferView,
     /// A union of a `DOMString` and interfaces' objects (an argument or a
     /// result), by their names: WebIDL's `(DOMString or CanvasGradient or
     /// CanvasPattern)`.
@@ -369,7 +373,7 @@ pub enum TypeDesc {
 /// the longest takes, if more); where several do, the one whose argument at
 /// the first position where one takes an interface (or a typed array) and
 /// another doesn't fits: `implements(index, name)` says whether the
-/// argument there is an object of that interface, and a form that takes
+/// argument there is an object of that interface (or `null`), and a form that takes
 /// something else there is the one for any other value. The index of the
 /// form; the `TypeError`'s message when none takes that many
 /// (`putImageData(data, 1, 2, 3)`), as Chrome words it.
@@ -414,11 +418,8 @@ pub fn resolve_overload(
         }
         [only] => Ok(*only),
         several => {
-            let interface = |form: usize, index: usize| match forms[form].params[index].ty {
-                TypeDesc::Node(name) | TypeDesc::NullableNode(name) => Some(name),
-                TypeDesc::Uint8ClampedArray => Some("Uint8ClampedArray"),
-                _ => None,
-            };
+            let interface =
+                |form: usize, index: usize| interfaces_of(&forms[form].params[index].ty);
             let index = (0..count)
                 .find(|&index| {
                     let first = interface(several[0], index).is_some();
@@ -430,7 +431,10 @@ pub fn resolve_overload(
             Ok(several
                 .iter()
                 .copied()
-                .find(|&form| interface(form, index).is_some_and(|name| implements(index, name)))
+                .find(|&form| {
+                    let mut names = interface(form, index).into_iter().flatten();
+                    names.any(|name| implements(index, name))
+                })
                 .or_else(|| {
                     several
                         .iter()
@@ -442,43 +446,17 @@ pub fn resolve_overload(
     }
 }
 
-/// The interfaces `resolve_overload` asks `implements` about for `forms`:
-/// at each number of arguments where several forms take that many, the
-/// interfaces their arguments are at the position it tells them apart by.
-pub fn overload_interfaces(forms: &[&Member]) -> Vec<&'static str> {
-    let most = forms
-        .iter()
-        .map(|form| form.params.len())
-        .max()
-        .unwrap_or(0);
-    let mut names = Vec::new();
-    for count in 0..=most {
-        let several: Vec<&Member> = forms
-            .iter()
-            .copied()
-            .filter(|form| form.required() <= count && count <= form.params.len())
-            .collect();
-        if several.len() < 2 {
-            continue;
-        }
-        let interface = |form: &Member, index: usize| match form.params[index].ty {
-            TypeDesc::Node(name) | TypeDesc::NullableNode(name) => Some(name),
-            TypeDesc::Uint8ClampedArray => Some("Uint8ClampedArray"),
-            _ => None,
-        };
-        let index = (0..count)
-            .find(|&index| {
-                let first = interface(several[0], index).is_some();
-                several
-                    .iter()
-                    .any(|form| interface(form, index).is_some() != first)
-            })
-            .unwrap_or(0);
-        names.extend(several.iter().filter_map(|form| interface(form, index)));
-    }
-    names.sort_unstable();
-    names.dedup();
-    names
+/// What overloads are told apart by where one of them takes `ty`: the interfaces whose
+/// objects it is (with typed arrays, and `null`). None if it is something else.
+fn interfaces_of(ty: &TypeDesc) -> Option<Vec<&'static str>> {
+    Some(match *ty {
+        TypeDesc::Node(name) | TypeDesc::NullableNode(name) => vec![name],
+        TypeDesc::Uint8ClampedArray => vec!["Uint8ClampedArray"],
+        TypeDesc::ArrayBufferView => vec!["ArrayBufferView"],
+        TypeDesc::NullableArrayBufferView => vec!["null", "ArrayBufferView"],
+        TypeDesc::Union(names) => names.to_vec(),
+        _ => return None,
+    })
 }
 
 /// Whether `INTERFACES[interface].members[member]` is one of an overload's

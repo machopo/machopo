@@ -12,11 +12,11 @@ use gl_angle::{Current, Display, gl};
 use protocol::BoundedBigBuffer;
 use protocol::bounded::{BoundedString, BoundedVec, truncate_utf8_bytes};
 use protocol::webgl::{
-    ActiveInfo, Answer, BadCommand, BufferId, BytesOf, Command, Compiled, Created,
+    ActiveInfo, Answer, BadCommand, Blocks, BufferId, BytesOf, Command, Compiled, Created,
     DrawingBufferAttributes, FramebufferId, Limits, Linked, Log, MAX_NAME_BYTES, MAX_NUMBERS,
-    MAX_READ_BYTES, Numbers, Part, Pixels, PixelsOf, Plain, ProgramId, Question, ReadLimits,
-    RenderbufferId, ShaderId, Text, TextOf, TextureId, UniformBlock, UniformKind, UniformPlace,
-    VertexArrayId, WebGl2Limits, WebGlVersion, commands,
+    MAX_READ_BYTES, Numbers, Part, PixelStoreParams, Pixels, PixelsOf, Plain, ProgramId, Question,
+    ReadLimits, RenderbufferId, SamplerId, ShaderId, Texels, Text, TextOf, TextureId, UniformBlock,
+    UniformKind, UniformPlace, VertexArrayId, WebGl2Limits, WebGlVersion, commands,
 };
 
 use super::Pictures;
@@ -52,6 +52,7 @@ struct Made {
     framebuffers: Names<FramebufferId>,
     programs: Names<ProgramId>,
     renderbuffers: Names<RenderbufferId>,
+    samplers: Names<SamplerId>,
     shaders: Names<ShaderId>,
     textures: Names<TextureId>,
     vertex_arrays: Names<VertexArrayId>,
@@ -537,6 +538,9 @@ impl Made {
                 let renderbuffer = self.renderbuffers.name_or_none(renderbuffer)?;
                 gl.bind_renderbuffer(gl::GL_RENDERBUFFER, renderbuffer);
             }
+            Command::BindSampler { unit, sampler } => {
+                gl.bind_sampler(unit, self.samplers.name_or_none(sampler)?);
+            }
             Command::BindTexture { target, texture } => {
                 gl.bind_texture(target, self.textures.name_or_none(texture)?);
             }
@@ -546,36 +550,52 @@ impl Made {
                 }
                 self.blocks.extend_from_slice(&blocks);
             }
-            Command::CompressedTexImage2D {
+            Command::CompressedTexImage {
                 target,
                 level,
                 internal_format,
-                width,
-                height,
+                size,
                 border,
                 blocks,
-            } => self.with_blocks(&blocks, |blocks| {
-                gl.compressed_tex_image_2d(
-                    target,
-                    level,
-                    internal_format,
-                    width,
-                    height,
-                    border,
-                    blocks,
-                );
+            } => self.with_blocks(blocks, |blocks| {
+                if is_deep(target) {
+                    gl.compressed_tex_image_3d(
+                        target,
+                        level,
+                        internal_format,
+                        size,
+                        border,
+                        blocks,
+                    );
+                } else {
+                    let [width, height, _] = size;
+                    gl.compressed_tex_image_2d(
+                        target,
+                        level,
+                        internal_format,
+                        width,
+                        height,
+                        border,
+                        blocks,
+                    );
+                }
             }),
-            Command::CompressedTexSubImage2D {
+            Command::CompressedTexSubImage {
                 target,
                 level,
-                x,
-                y,
-                width,
-                height,
+                at,
+                size,
                 format,
                 blocks,
-            } => self.with_blocks(&blocks, |blocks| {
-                gl.compressed_tex_sub_image_2d(target, level, x, y, width, height, format, blocks);
+            } => self.with_blocks(blocks, |blocks| {
+                if is_deep(target) {
+                    gl.compressed_tex_sub_image_3d(target, level, at, size, format, blocks);
+                } else {
+                    let ([x, y, _], [width, height, _]) = (at, size);
+                    gl.compressed_tex_sub_image_2d(
+                        target, level, x, y, width, height, format, blocks,
+                    );
+                }
             }),
             Command::CopyTexImage2D {
                 target,
@@ -604,11 +624,10 @@ impl Made {
                     );
                 });
             }
-            Command::CopyTexSubImage2D {
+            Command::CopyTexSubImage {
                 target,
                 level,
-                to_x,
-                to_y,
+                to,
                 x,
                 y,
                 width,
@@ -622,8 +641,15 @@ impl Made {
                         return Ok(());
                     }
                 }
+                let [to_x, to_y, to_z] = to;
                 drawing_buffer.read(gl, |gl| {
-                    gl.copy_tex_sub_image_2d(target, level, to_x, to_y, x, y, width, height);
+                    if is_deep(target) {
+                        gl.copy_tex_sub_image_3d(
+                            target, level, to_x, to_y, to_z, x, y, width, height,
+                        );
+                    } else {
+                        gl.copy_tex_sub_image_2d(target, level, to_x, to_y, x, y, width, height);
+                    }
                 });
             }
             Command::CreateFramebuffer { framebuffer } => {
@@ -633,6 +659,9 @@ impl Made {
             Command::CreateRenderbuffer { renderbuffer } => {
                 self.renderbuffers
                     .add(renderbuffer, gl.create_renderbuffer())?;
+            }
+            Command::CreateSampler { sampler } => {
+                self.samplers.add(sampler, gl.create_sampler())?;
             }
             Command::CreateTexture { texture } => {
                 self.textures.add(texture, gl.create_texture())?;
@@ -644,6 +673,9 @@ impl Made {
             }
             Command::DeleteRenderbuffer { renderbuffer } => {
                 gl.delete_renderbuffer(self.renderbuffers.remove(renderbuffer)?);
+            }
+            Command::DeleteSampler { sampler } => {
+                gl.delete_sampler(self.samplers.remove(sampler)?);
             }
             Command::DeleteTexture { texture } => {
                 gl.delete_texture(self.textures.remove(texture)?);
@@ -672,56 +704,96 @@ impl Made {
                 let target = gl::GL_FRAMEBUFFER;
                 gl.framebuffer_texture_2d(target, attachment, texture_target, texture, level);
             }
-            Command::TexImage2D {
+            Command::SamplerParameterf {
+                sampler,
+                name,
+                value,
+            } => gl.sampler_parameter_f(self.samplers.name(sampler)?, name, value),
+            Command::SamplerParameteri {
+                sampler,
+                name,
+                value,
+            } => gl.sampler_parameter_i(self.samplers.name(sampler)?, name, value),
+            Command::TexImage {
                 part,
                 target,
                 level,
                 internal_format,
-                width,
-                height,
+                size,
                 border,
                 format,
                 kind,
                 pixels,
             } => self.run_part(gl, part, |gl| {
-                gl.tex_image_2d(
-                    target,
-                    level,
-                    extensions.internal_format(internal_format, kind),
-                    width,
-                    height,
-                    border,
-                    format,
-                    kind,
-                    pixels.as_deref(),
-                );
+                let internal_format = extensions.internal_format(internal_format, kind);
+                with_texels(gl, pixels, |gl, pixels| {
+                    if is_deep(target) {
+                        gl.tex_image_3d(
+                            target,
+                            level,
+                            internal_format,
+                            size,
+                            border,
+                            format,
+                            kind,
+                            pixels,
+                        );
+                    } else {
+                        let [width, height, _] = size;
+                        gl.tex_image_2d(
+                            target,
+                            level,
+                            internal_format,
+                            width,
+                            height,
+                            border,
+                            format,
+                            kind,
+                            pixels,
+                        );
+                    }
+                });
             }),
-            Command::TexSubImage2D {
+            Command::TexSubImage {
                 part,
                 target,
                 level,
-                x,
-                y,
-                width,
-                height,
+                at,
+                size,
                 format,
                 kind,
                 pixels,
             } => self.run_part(gl, part, |gl| {
-                gl.tex_sub_image_2d(target, level, x, y, width, height, format, kind, &pixels);
+                with_texels(gl, pixels, |gl, pixels| {
+                    if is_deep(target) {
+                        gl.tex_sub_image_3d(target, level, at, size, format, kind, pixels);
+                    } else {
+                        let ([x, y, _], [width, height, _]) = (at, size);
+                        gl.tex_sub_image_2d(
+                            target, level, x, y, width, height, format, kind, pixels,
+                        );
+                    }
+                });
             }),
         }
         Ok(())
     }
 
     /// Has `run` have the blocks that came before, too, which are done with then.
-    fn with_blocks(&mut self, last: &[u8], run: impl FnOnce(&[u8])) {
-        if self.blocks.is_empty() {
-            return run(last);
+    fn with_blocks(&mut self, blocks: Blocks<'_>, run: impl FnOnce(gl_angle::Blocks<'_>)) {
+        let before = std::mem::take(&mut self.blocks);
+        match blocks {
+            Blocks::InBuffer { offset, size } => run(gl_angle::Blocks::Buffer {
+                offset: offset_of(offset),
+                size,
+            }),
+            Blocks::Here(last) if before.is_empty() => run(gl_angle::Blocks::Memory(&last)),
+            Blocks::Here(last) => {
+                let mut all = before;
+                all.extend_from_slice(&last);
+                run(gl_angle::Blocks::Memory(&all));
+            }
         }
-        let mut all = std::mem::take(&mut self.blocks);
-        all.extend_from_slice(last);
-        run(&all);
     }
 
     /// Draws as many as there are numbers for in each of the lists of `draws`, one after
@@ -848,6 +920,9 @@ impl Made {
             Numbers::OfPrecision { shader, precision } => {
                 return Ok(gl.get_shader_precision_format(shader, precision).into());
             }
+            Numbers::OfSampler { sampler, name } => {
+                gl.get_sampler_integers(self.samplers.name(sampler)?, name, &mut integers)
+            }
             Numbers::OfTexture { target, name } => gl.get_tex_integers(target, name, &mut integers),
             Numbers::OfRenderbuffer { name } => {
                 gl.get_renderbuffer_integers(gl::GL_RENDERBUFFER, name, &mut integers)
@@ -887,6 +962,9 @@ impl Made {
             }
             Numbers::OfUniform { program, location } => {
                 gl.get_uniform_floats(self.programs.name(program)?, location, &mut floats)
+            }
+            Numbers::OfSampler { sampler, name } => {
+                gl.get_sampler_floats(self.samplers.name(sampler)?, name, &mut floats)
             }
             Numbers::OfTexture { target, name } => gl.get_tex_floats(target, name, &mut floats),
             // Those are whole.
@@ -953,12 +1031,63 @@ impl Made {
     }
 }
 
-/// Whether a texture of the format has an alpha, of those that `copyTexImage2D` takes.
+/// Whether a texture of the format has an alpha, of those that `copyTexImage2D` takes: ANGLE
+/// has no other that has one be a copy of what a canvas is drawn on.
 fn has_alpha(internal_format: u32) -> bool {
     matches!(
         internal_format,
-        gl::GL_ALPHA | gl::GL_LUMINANCE_ALPHA | gl::GL_RGBA
+        gl::GL_ALPHA | gl::GL_LUMINANCE_ALPHA | gl::GL_RGBA | gl::GL_RGBA8
     )
+}
+
+/// Whether what is bound to `target` has layers: OpenGL's functions of those are others.
+fn is_deep(target: u32) -> bool {
+    matches!(target, gl::GL_TEXTURE_3D | gl::GL_TEXTURE_2D_ARRAY)
+}
+
+/// Has `run` have `pixels`. Those of a buffer are where their own command says, and else
+/// they have nothing between them.
+fn with_texels(
+    gl: &mut Current<'_>,
+    pixels: Texels<'_>,
+    run: impl FnOnce(&mut Current<'_>, gl_angle::Texels<'_>),
+) {
+    let (offset, params) = match pixels {
+        Texels::Zeros => return run(gl, gl_angle::Texels::Zeros),
+        Texels::Here(pixels) => return run(gl, gl_angle::Texels::Memory(&pixels)),
+        Texels::InBuffer { offset, params } => (offset, params),
+    };
+    let PixelStoreParams {
+        alignment,
+        row_length,
+        image_height,
+        skip_pixels,
+        skip_rows,
+        skip_images,
+    } = params;
+    let set = |gl: &mut Current<'_>, alignment, others: [i32; 5]| {
+        gl.pixel_store_i(gl::GL_UNPACK_ALIGNMENT, alignment);
+        let names = [
+            gl::GL_UNPACK_ROW_LENGTH,
+            gl::GL_UNPACK_IMAGE_HEIGHT,
+            gl::GL_UNPACK_SKIP_PIXELS,
+            gl::GL_UNPACK_SKIP_ROWS,
+            gl::GL_UNPACK_SKIP_IMAGES,
+        ];
+        for (name, value) in names.into_iter().zip(others) {
+            gl.pixel_store_i(name, value);
+        }
+    };
+    let others = [
+        row_length,
+        image_height,
+        skip_pixels,
+        skip_rows,
+        skip_images,
+    ];
+    set(gl, alignment, others);
+    run(gl, gl_angle::Texels::Buffer(offset_of(offset)));
+    set(gl, 1, [0; 5]);
 }
 
 /// An error if the page has no framebuffer of its own bound: a renderer has none change what

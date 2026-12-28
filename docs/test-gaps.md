@@ -869,3 +869,7 @@
 - `viz` 的 `wgpu_renderer.rs` 的 `set_gpu` 在有了新的 device 時才說（`on_new_device`，WebGL 的 context 全部不見）：舊的剛不見時也說一次看不出，有新的時會再說。只在有新的時說，網頁馬上再要一個 context 時才有地方放圖。
 - `webgl` 的 `lib.rs` 在一批指令放不進一則訊息時當作 context 不見了：走不到，每個指令有大小的上限，一批到 64 KiB 就送。留著是因為型別要求說清楚放不下時怎麼辦。
 - `webgl` 的 `object.rs` 的 `of_none` 說它已經沒了：說還在也看不出，丟掉時多記的那個刪除沒有人送。
+- `webgl` 的 `pixels.rs` 把大的圖分塊時，一塊剛好裝得下一層：照層分還是照那一層的列分，分出來都是同一塊。
+- `webgl` 的 `pixels.rs` 在網頁的列之間沒有空隙、也不用改像素時直接用網頁的那一段：先複製一份也看不出，只是慢。
+- `webgl` 的 `pixels.rs` 把 `RGBA_INTEGER` 的圖片當成和 `RGBA` 一樣（不用重新排像素）：拿掉也看不出，一個一個排出來的 byte 一樣，只是慢。
+- `webgl` 的 `formats.rs` 說 `FLOAT_32_UNSIGNED_INT_24_8_REV` 一個像素幾個 byte：沒有人用到，沒有哪種陣列裝得下它，先是 `INVALID_OPERATION`。留著是因為那張表列的是全部的型別。
