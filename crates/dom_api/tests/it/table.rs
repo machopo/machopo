@@ -238,6 +238,11 @@ fn interfaces_have_their_parents_and_kinds_parents_first() {
             "OffscreenCanvasRenderingContext2D",
             "ImageBitmap",
             "ImageBitmapRenderingContext",
+            "WebGLRenderingContext",
+            "WebGLObject",
+            "WebGLBuffer",
+            "WebGLProgram",
+            "WebGLShader",
             "CanvasGradient",
             "SVGElement",
             "SVGAnimatedString",
@@ -449,6 +454,11 @@ fn interfaces_have_their_parents_and_kinds_parents_first() {
                 | "OffscreenCanvasRenderingContext2D"
                 | "ImageBitmap"
                 | "ImageBitmapRenderingContext"
+                | "WebGLRenderingContext"
+                | "WebGLObject"
+                | "WebGLBuffer"
+                | "WebGLProgram"
+                | "WebGLShader"
                 | "CanvasGradient"
                 | "CanvasPattern"
                 | "SVGAnimatedString"
@@ -718,6 +728,11 @@ fn interfaces_are_exposed_in_their_globals() {
             "TextMetrics",
             "URL",
             "URLSearchParams",
+            "WebGLBuffer",
+            "WebGLObject",
+            "WebGLProgram",
+            "WebGLRenderingContext",
+            "WebGLShader",
             "WebSocket",
             "Worker",
             "WorkerGlobalScope",

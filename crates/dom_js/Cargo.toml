@@ -60,3 +60,5 @@ css.workspace = true
 gfx.workspace = true
 # Markup parsed into a window's document: its event handlers' lines.
 html.workspace = true
+# What stands for the GPU process in the tests of WebGL.
+webgl.workspace = true

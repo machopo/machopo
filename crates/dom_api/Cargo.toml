@@ -53,3 +53,5 @@ serde_json.workspace = true
 style_resolver.workspace = true
 url.workspace = true
 webcrypto.workspace = true
+# WebGL's data and steps, apart from the DOM.
+webgl.workspace = true

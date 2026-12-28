@@ -424,6 +424,8 @@ pub enum ObjectRef<'gc> {
     OffscreenCanvasRenderingContext2d(Gc<'gc, crate::OffscreenCanvasRenderingContext2d>),
     ImageBitmap(Gc<'gc, crate::ImageBitmap>),
     ImageBitmapRenderingContext(Gc<'gc, crate::ImageBitmapRenderingContext>),
+    WebGlRenderingContext(Gc<'gc, crate::WebGlRenderingContext>),
+    WebGlObject(Gc<'gc, crate::WebGlObject>),
     CanvasGradient(Gc<'gc, crate::CanvasGradient>),
     CanvasPattern(Gc<'gc, crate::CanvasPattern>),
     ImageData(Gc<'gc, crate::ImageData>),
@@ -538,6 +540,8 @@ impl<'gc> ObjectRef<'gc> {
             Self::OffscreenCanvasRenderingContext2d(object) => object.erase(),
             Self::ImageBitmap(object) => object.erase(),
             Self::ImageBitmapRenderingContext(object) => object.erase(),
+            Self::WebGlRenderingContext(object) => object.erase(),
+            Self::WebGlObject(object) => object.erase(),
             Self::CanvasGradient(object) => object.erase(),
             Self::CanvasPattern(object) => object.erase(),
             Self::ImageData(object) => object.erase(),
@@ -1045,6 +1049,18 @@ impl<'gc> From<Gc<'gc, crate::ImageBitmapRenderingContext>> for ObjectRef<'gc> {
     }
 }
 
+impl<'gc> From<Gc<'gc, crate::WebGlRenderingContext>> for ObjectRef<'gc> {
+    fn from(context: Gc<'gc, crate::WebGlRenderingContext>) -> Self {
+        Self::WebGlRenderingContext(context)
+    }
+}
+
+impl<'gc> From<Gc<'gc, crate::WebGlObject>> for ObjectRef<'gc> {
+    fn from(object: Gc<'gc, crate::WebGlObject>) -> Self {
+        Self::WebGlObject(object)
+    }
+}
+
 impl<'gc> From<Gc<'gc, crate::CanvasGradient>> for ObjectRef<'gc> {
     fn from(gradient: Gc<'gc, crate::CanvasGradient>) -> Self {
         Self::CanvasGradient(gradient)
@@ -1303,6 +1319,8 @@ pub enum ObjectRoot {
     OffscreenCanvasRenderingContext2d(Persistent<crate::OffscreenCanvasRenderingContext2d>),
     ImageBitmap(Persistent<crate::ImageBitmap>),
     ImageBitmapRenderingContext(Persistent<crate::ImageBitmapRenderingContext>),
+    WebGlRenderingContext(Persistent<crate::WebGlRenderingContext>),
+    WebGlObject(Persistent<crate::WebGlObject>),
     CanvasGradient(Persistent<crate::CanvasGradient>),
     CanvasPattern(Persistent<crate::CanvasPattern>),
     ImageData(Persistent<crate::ImageData>),
@@ -1428,6 +1446,8 @@ impl ObjectRoot {
             Self::ImageBitmapRenderingContext(root) => {
                 ObjectRef::ImageBitmapRenderingContext(root.get(cx))
             }
+            Self::WebGlRenderingContext(root) => ObjectRef::WebGlRenderingContext(root.get(cx)),
+            Self::WebGlObject(root) => ObjectRef::WebGlObject(root.get(cx)),
             Self::CanvasGradient(root) => ObjectRef::CanvasGradient(root.get(cx)),
             Self::CanvasPattern(root) => ObjectRef::CanvasPattern(root.get(cx)),
             Self::ImageData(root) => ObjectRef::ImageData(root.get(cx)),
@@ -2899,6 +2919,8 @@ impl<'gc> Cx<'_, 'gc> {
             ObjectRef::ImageBitmapRenderingContext(context) => {
                 self.bitmap_renderer_wrapper_edge(context)
             }
+            ObjectRef::WebGlRenderingContext(context) => self.webgl_context_wrapper_edge(context),
+            ObjectRef::WebGlObject(object) => self.webgl_object_wrapper_edge(object),
             ObjectRef::CanvasGradient(gradient) => self.canvas_gradient_wrapper_edge(gradient),
             ObjectRef::CanvasPattern(pattern) => self.canvas_pattern_wrapper_edge(pattern),
             ObjectRef::ImageData(image_data) => self.image_data_wrapper_edge(image_data),
@@ -3128,6 +3150,12 @@ impl<'gc> Cx<'_, 'gc> {
             }
             ObjectRef::ImageBitmapRenderingContext(context) => {
                 ObjectRoot::ImageBitmapRenderingContext(Persistent::new(self.gc, context))
+            }
+            ObjectRef::WebGlRenderingContext(context) => {
+                ObjectRoot::WebGlRenderingContext(Persistent::new(self.gc, context))
+            }
+            ObjectRef::WebGlObject(object) => {
+                ObjectRoot::WebGlObject(Persistent::new(self.gc, object))
             }
             ObjectRef::CanvasGradient(gradient) => {
                 ObjectRoot::CanvasGradient(Persistent::new(self.gc, gradient))

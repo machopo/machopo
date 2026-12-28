@@ -10,6 +10,7 @@ alpha
 altKey
 altitudeAngle
 animationName
+antialias
 attributeFilter
 attributeOldValue
 attributes
@@ -62,6 +63,7 @@ deltaMode
 deltaX
 deltaY
 deltaZ
+depth
 desynchronized
 detail
 dir
@@ -82,6 +84,7 @@ entryTypes
 error
 extends
 f
+failIfMajorPerformanceCaveat
 fatal
 filename
 flatten
@@ -177,8 +180,11 @@ passive
 persistentDeviceId
 pointerId
 pointerType
+powerPreference
 predictedEvents
+premultipliedAlpha
 premultiplyAlpha
+preserveDrawingBuffer
 pressure
 preventScroll
 priority
@@ -213,6 +219,7 @@ state
 status
 statusCode
 statusText
+stencil
 storageArea
 stream
 stretch

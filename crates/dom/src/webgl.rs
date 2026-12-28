@@ -1,0 +1,320 @@
+//! A `<canvas>`'s WebGL context and what a page makes with it (Blink's
+//! `WebGLRenderingContextBase` and `WebGLObject`s), over the `webgl` crate's data:
+//! here is what they keep alive. OpenGL goes on using what is bound though a page let go
+//! of it, so the context keeps that.
+
+use std::cell::Cell;
+
+use elise::{External, Gc, GcObject, HeapVector, JsEdge, Member, Persistent};
+use webgl::object::{Buffer, Program, Shader};
+
+use crate::{Cx, Node, NodeRef, sites};
+
+/// A `<canvas>`'s WebGL context (Blink's `WebGLRenderingContext`).
+#[derive(GcObject)]
+pub struct WebGlRenderingContext {
+    /// Its canvas element (`canvas`), which keeps it.
+    canvas: Member<Node>,
+    /// What it draws on, in pixels.
+    width: u32,
+    height: u32,
+    /// Taken and put back (a move, no borrow).
+    context: External<Cell<Option<Box<webgl::Context>>>>,
+    /// It has called something in this task, which is sent at its end.
+    is_used: Cell<bool>,
+    /// What `bindBuffer` bound to `ARRAY_BUFFER`, and to `ELEMENT_ARRAY_BUFFER`.
+    array_buffer: Member<WebGlObject>,
+    element_array_buffer: Member<WebGlObject>,
+    /// What `useProgram` took.
+    program: Member<WebGlObject>,
+    /// Each of a vertex' attributes, by its number.
+    attributes: Member<HeapVector<WebGlVertexAttribute>>,
+    wrapper: JsEdge,
+}
+
+/// Where one of a vertex' attributes is read from.
+#[derive(GcObject)]
+pub struct WebGlVertexAttribute {
+    buffer: Member<WebGlObject>,
+}
+
+/// What a page made with a context (Blink's `WebGLObject`).
+#[derive(GcObject)]
+pub struct WebGlObject {
+    kind: External<WebGlObjectKind>,
+    /// A program's shaders, by their kinds.
+    vertex_shader: Member<WebGlObject>,
+    fragment_shader: Member<WebGlObject>,
+    wrapper: JsEdge,
+}
+
+/// Which of the interfaces' it is, with what that has.
+pub enum WebGlObjectKind {
+    Buffer(Buffer),
+    Shader(Shader),
+    Program(Program),
+}
+
+/// Where a context has a buffer bound.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WebGlBufferTarget {
+    Array,
+    ElementArray,
+}
+
+impl<'gc> Cx<'_, 'gc> {
+    /// `canvas`'s WebGL context, if it has one.
+    pub fn webgl_context(&self, canvas: NodeRef<'gc>) -> Option<Gc<'gc, WebGlRenderingContext>> {
+        self.existing_element_data(canvas)?
+            .webgl_context
+            .get(self.gc)
+    }
+
+    /// `canvas`, which has no context, has one from now on, that draws on `size` pixels.
+    pub fn create_webgl_context(
+        &self,
+        canvas: NodeRef<'gc>,
+        context: webgl::Context,
+        (width, height): (u32, u32),
+    ) -> Gc<'gc, WebGlRenderingContext> {
+        let count = usize::try_from(context.limits().max_vertex_attribs).unwrap_or(0);
+        let attributes = HeapVector::new(self.gc, count);
+        for _ in 0..count {
+            let attribute = WebGlVertexAttributeInit { buffer: None };
+            attributes.push(self.gc, self.gc.alloc_in(&sites::OTHER, attribute));
+        }
+        let context = self.gc.alloc_in(
+            &sites::OTHER,
+            WebGlRenderingContextInit {
+                canvas: Some(canvas),
+                width,
+                height,
+                context: External::new(Cell::new(Some(Box::new(context)))),
+                is_used: Cell::new(false),
+                array_buffer: None,
+                element_array_buffer: None,
+                program: None,
+                attributes: Some(attributes),
+                wrapper: (),
+            },
+        );
+        self.element_data(canvas)
+            .webgl_context
+            .set(self.gc, Some(context));
+        context
+    }
+
+    pub fn webgl_canvas(&self, context: Gc<'gc, WebGlRenderingContext>) -> NodeRef<'gc> {
+        context.canvas.get(self.gc).expect("a context's canvas")
+    }
+
+    /// The size of what `context` draws on, in pixels.
+    pub fn webgl_size(&self, context: Gc<'gc, WebGlRenderingContext>) -> (u32, u32) {
+        let context = context.into_ref();
+        (context.width, context.height)
+    }
+
+    /// `f` on `context`'s data (taken out and put back). What it has to send goes at the
+    /// end of the task ([`Cx::send_webgl_commands`]).
+    ///
+    /// # Panics
+    ///
+    /// If `f` asks for the same context's data.
+    pub fn with_webgl<R>(
+        &self,
+        context: Gc<'gc, WebGlRenderingContext>,
+        f: impl FnOnce(&mut webgl::Context) -> R,
+    ) -> R {
+        if !context.is_used.replace(true) {
+            let slot = &self.changes.used_webgl;
+            let used = slot
+                .take()
+                .unwrap_or_else(|| Persistent::new(self.gc, HeapVector::new(self.gc, 1)));
+            used.get(self.gc).push(self.gc, context);
+            slot.set(Some(used));
+        }
+        let cell = context.into_ref().context.get();
+        let mut data = cell.take().expect("a context's data, not taken already");
+        let result = f(&mut data);
+        cell.set(Some(data));
+        result
+    }
+
+    /// At the end of a task: what it had WebGL contexts do goes to the GPU process.
+    pub fn send_webgl_commands(&self) {
+        let Some(used) = self.changes.used_webgl.take() else {
+            return;
+        };
+        let used = used.get(self.gc);
+        for index in 0..used.len() {
+            if let Some(context) = used.get(self.gc, index) {
+                self.with_webgl(context, webgl::Context::send);
+                context.is_used.set(false);
+            }
+        }
+    }
+
+    pub fn create_webgl_object(&self, kind: WebGlObjectKind) -> Gc<'gc, WebGlObject> {
+        self.gc.alloc_in(
+            &sites::OTHER,
+            WebGlObjectInit {
+                kind: External::new(kind),
+                vertex_shader: None,
+                fragment_shader: None,
+                wrapper: (),
+            },
+        )
+    }
+
+    pub fn webgl_object_kind(&self, object: Gc<'gc, WebGlObject>) -> &'gc WebGlObjectKind {
+        object.into_ref().kind.get()
+    }
+
+    /// The buffer that `context` has bound to `target`.
+    pub fn webgl_buffer(
+        &self,
+        context: Gc<'gc, WebGlRenderingContext>,
+        target: WebGlBufferTarget,
+    ) -> Option<Gc<'gc, WebGlObject>> {
+        webgl_buffer(context, target).get(self.gc)
+    }
+
+    pub fn set_webgl_buffer(
+        &self,
+        context: Gc<'gc, WebGlRenderingContext>,
+        target: WebGlBufferTarget,
+        buffer: Option<Gc<'gc, WebGlObject>>,
+    ) {
+        webgl_buffer(context, target).set(self.gc, buffer);
+    }
+
+    /// `context` reads a vertex' attribute `index` from `buffer`. Whether there is that
+    /// attribute.
+    pub fn set_webgl_attribute(
+        &self,
+        context: Gc<'gc, WebGlRenderingContext>,
+        index: u32,
+        buffer: Option<Gc<'gc, WebGlObject>>,
+    ) -> bool {
+        let attributes = self.webgl_attributes(context);
+        let index = usize::try_from(index).unwrap_or(usize::MAX);
+        let attribute = (index < attributes.len()).then(|| attributes.get(self.gc, index));
+        let Some(attribute) = attribute.flatten() else {
+            return false;
+        };
+        attribute.buffer.set(self.gc, buffer);
+        true
+    }
+
+    /// `buffer` is deleted: `context` has it bound to nothing any more.
+    pub fn unbind_webgl_buffer(
+        &self,
+        context: Gc<'gc, WebGlRenderingContext>,
+        buffer: Gc<'gc, WebGlObject>,
+    ) {
+        let unbind = |from: &Member<WebGlObject>| {
+            if from
+                .get(self.gc)
+                .is_some_and(|bound| Gc::ptr_eq(bound, buffer))
+            {
+                from.set(self.gc, None);
+            }
+        };
+        unbind(&context.array_buffer);
+        unbind(&context.element_array_buffer);
+        let attributes = self.webgl_attributes(context);
+        for index in 0..attributes.len() {
+            if let Some(attribute) = attributes.get(self.gc, index) {
+                unbind(&attribute.buffer);
+            }
+        }
+    }
+
+    fn webgl_attributes(
+        &self,
+        context: Gc<'gc, WebGlRenderingContext>,
+    ) -> Gc<'gc, HeapVector<WebGlVertexAttribute>> {
+        let attributes = context.attributes.get(self.gc);
+        attributes.expect("a context's attributes")
+    }
+
+    /// The program that `context` draws with.
+    pub fn webgl_program(
+        &self,
+        context: Gc<'gc, WebGlRenderingContext>,
+    ) -> Option<Gc<'gc, WebGlObject>> {
+        context.program.get(self.gc)
+    }
+
+    pub fn set_webgl_program(
+        &self,
+        context: Gc<'gc, WebGlRenderingContext>,
+        program: Option<Gc<'gc, WebGlObject>>,
+    ) {
+        context.program.set(self.gc, program);
+    }
+
+    /// The shaders of `program`, that of its vertices first.
+    pub fn webgl_shaders(
+        &self,
+        program: Gc<'gc, WebGlObject>,
+    ) -> impl Iterator<Item = Gc<'gc, WebGlObject>> + use<'gc> {
+        let shaders = [&program.vertex_shader, &program.fragment_shader];
+        shaders
+            .map(|shader| shader.get(self.gc))
+            .into_iter()
+            .flatten()
+    }
+
+    /// `program` has `shader`, which is one. Whether it had none of its kind before.
+    pub fn add_webgl_shader(
+        &self,
+        program: Gc<'gc, WebGlObject>,
+        shader: Gc<'gc, WebGlObject>,
+    ) -> bool {
+        let of_its_kind = match self.webgl_object_kind(shader) {
+            WebGlObjectKind::Shader(shader) if shader.kind() == webgl::gl::VERTEX_SHADER => {
+                &program.vertex_shader
+            }
+            _ => &program.fragment_shader,
+        };
+        let has_none = of_its_kind.get(self.gc).is_none();
+        if has_none {
+            of_its_kind.set(self.gc, Some(shader));
+        }
+        has_none
+    }
+
+    /// `program`, which is gone, has no shaders any more: those it had.
+    pub fn take_webgl_shaders(
+        &self,
+        program: Gc<'gc, WebGlObject>,
+    ) -> impl Iterator<Item = Gc<'gc, WebGlObject>> + use<'gc> {
+        let shaders = self.webgl_shaders(program);
+        program.vertex_shader.set(self.gc, None);
+        program.fragment_shader.set(self.gc, None);
+        shaders
+    }
+
+    pub(crate) fn webgl_context_wrapper_edge(
+        &self,
+        context: Gc<'gc, WebGlRenderingContext>,
+    ) -> &'gc JsEdge {
+        &context.into_ref().wrapper
+    }
+
+    pub(crate) fn webgl_object_wrapper_edge(&self, object: Gc<'gc, WebGlObject>) -> &'gc JsEdge {
+        &object.into_ref().wrapper
+    }
+}
+
+fn webgl_buffer<'gc>(
+    context: Gc<'gc, WebGlRenderingContext>,
+    target: WebGlBufferTarget,
+) -> &'gc Member<WebGlObject> {
+    let context = context.into_ref();
+    match target {
+        WebGlBufferTarget::Array => &context.array_buffer,
+        WebGlBufferTarget::ElementArray => &context.element_array_buffer,
+    }
+}

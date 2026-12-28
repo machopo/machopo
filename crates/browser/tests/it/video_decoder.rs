@@ -58,17 +58,17 @@ impl Handler<Channel> for FromTest {
             return Ok(());
         }
         match message.decode::<FromBrowser>()? {
-            FromBrowser::Channel { end, grants } => {
+            FromBrowser::Channel { end, grants, webgl } => {
+                assert!(!webgl, "nobody said that a driver draws it");
                 let to_compositor = self.to_compositor.clone();
                 let (viz, decoders) = (&self.viz, &self.video_decoders);
-                let webgl = WebGlContexts::new(viz.clone());
+                let contexts = WebGlContexts::new(viz.clone());
                 renderer::serve_viz_channel(
                     &self.io,
-                    end,
-                    grants,
+                    renderer::NewVizChannel { end, grants, webgl },
                     viz,
                     decoders,
-                    &webgl,
+                    &contexts,
                     to_compositor,
                 )
                 .ok_or(BadMessage::Rejected)?;

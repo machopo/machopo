@@ -1090,6 +1090,13 @@ pub trait Front: DictFront {
         let _ = (index, flags);
         unreachable!("a front end binding a member taking a BufferSource validates it")
     }
+    /// Whether argument `index` is an `ArrayBuffer`, a `SharedArrayBuffer` or a view of
+    /// one: what WebIDL tells an overload with a `BufferSource` by.
+    fn is_buffer_source(&mut self, index: usize) -> bool {
+        const { assert!(Self::STUBS, "a front end with no stubs reaches one") };
+        let _ = index;
+        unreachable!("a front end binding a member with a union reads it")
+    }
     /// Argument `index` as `(CSSOMString or BufferSource)` for `new FontFace`:
     /// buffer objects are validated as fixed, unshared `BufferSource` without
     /// copying bytes yet; all other values convert via WebIDL `ToString`.
@@ -5749,8 +5756,8 @@ impl ArgType for OffscreenRenderingContextId {
     }
 }
 
-/// `OffscreenCanvas.getContext`'s `optional any options = null`: converts to
-/// `CanvasRenderingContext2DSettings` when an object/null/undefined is given,
+/// `getContext`'s `optional any options = null`: converts to
+/// `CanvasContextCreationAttributes` when an object/null/undefined is given,
 /// and ignores primitives (`false`, numbers, strings, symbols) without
 /// throwing (HTML's 2D offscreen context creation steps).
 pub struct OffscreenContextOptions;
@@ -5758,16 +5765,16 @@ pub struct OffscreenContextOptions;
 impl ArgType for OffscreenContextOptions {
     const DESC: TypeDesc = TypeDesc::Any;
     const UNDEFINED_IS_DEFAULT: bool = true;
-    type Taken<T: FrontTypes> = Option<crate::interfaces::CanvasRenderingContext2DSettings>;
+    type Taken<T: FrontTypes> = Option<crate::interfaces::CanvasContextCreationAttributes>;
     type Param<'a, 'gc, T: FrontTypes + 'a> =
-        Option<&'a crate::interfaces::CanvasRenderingContext2DSettings>;
+        Option<&'a crate::interfaces::CanvasContextCreationAttributes>;
 
     fn take<F: Front>(
         front: &mut F,
         index: usize,
-    ) -> Option<Option<crate::interfaces::CanvasRenderingContext2DSettings>> {
+    ) -> Option<Option<crate::interfaces::CanvasContextCreationAttributes>> {
         if front.is_dictionary_like(index) {
-            crate::interfaces::CanvasRenderingContext2DSettings::read(front, index).map(Some)
+            crate::interfaces::CanvasContextCreationAttributes::read(front, index).map(Some)
         } else {
             Some(None)
         }
@@ -5776,9 +5783,9 @@ impl ArgType for OffscreenContextOptions {
     fn param<'a, 'gc, O: OpFront + 'a>(
         _: &mut O,
         _: &ApiCx<'_, 'gc>,
-        taken: &'a Option<crate::interfaces::CanvasRenderingContext2DSettings>,
+        taken: &'a Option<crate::interfaces::CanvasContextCreationAttributes>,
         _: usize,
-    ) -> Result<Option<&'a crate::interfaces::CanvasRenderingContext2DSettings>, ApiError> {
+    ) -> Result<Option<&'a crate::interfaces::CanvasContextCreationAttributes>, ApiError> {
         Ok(taken.as_ref())
     }
 }
@@ -6731,6 +6738,153 @@ impl RetType for UnrestrictedDouble {
     }
 }
 
+/// WebIDL's `unrestricted float`: any number, rounded to the nearest.
+pub struct UnrestrictedFloat;
+
+impl ArgType for UnrestrictedFloat {
+    const DESC: TypeDesc = TypeDesc::Double;
+    type Taken<T: FrontTypes> = f32;
+    type Param<'a, 'gc, T: FrontTypes + 'a> = f32;
+
+    fn take<F: Front>(front: &mut F, index: usize) -> Option<f32> {
+        front
+            .f64_arg(index, false)
+            .map(base::numerics::f32_from_f64)
+    }
+
+    fn param<'a, 'gc, O: OpFront + 'a>(
+        _: &mut O,
+        _: &ApiCx<'_, 'gc>,
+        taken: &'a f32,
+        _: usize,
+    ) -> Result<f32, ApiError> {
+        Ok(*taken)
+    }
+}
+
+/// WebIDL's `long long`: one that is too large goes round, and what is no number is 0.
+pub struct LongLong;
+
+impl ArgType for LongLong {
+    const DESC: TypeDesc = TypeDesc::Double;
+    type Taken<T: FrontTypes> = i64;
+    type Param<'a, 'gc, T: FrontTypes + 'a> = i64;
+
+    fn take<F: Front>(front: &mut F, index: usize) -> Option<i64> {
+        front.f64_arg(index, false).map(to_int64)
+    }
+
+    fn param<'a, 'gc, O: OpFront + 'a>(
+        _: &mut O,
+        _: &ApiCx<'_, 'gc>,
+        taken: &'a i64,
+        _: usize,
+    ) -> Result<i64, ApiError> {
+        Ok(*taken)
+    }
+}
+
+/// WebIDL's ConvertToInt to 64 bits with a sign.
+fn to_int64(value: f64) -> i64 {
+    const ROUND: f64 = 18_446_744_073_709_551_616.0;
+    const HALF: f64 = ROUND / 2.0;
+    if !value.is_finite() {
+        return 0;
+    }
+    let value = value.trunc() % ROUND;
+    let value = if value >= HALF {
+        value - ROUND
+    } else if value < -HALF {
+        value + ROUND
+    } else {
+        value
+    };
+    base::numerics::saturated_cast(value)
+}
+
+/// `bufferData`'s second argument, by which its overloads differ: `long long` or
+/// `AllowSharedBufferSource?`.
+pub struct BufferDataOrSize;
+
+/// It as the front end took it: the bytes are read once all arguments are converted.
+pub enum BufferDataTaken<A> {
+    Size(i64),
+    Null,
+    Source(A),
+}
+
+/// It as the member's function gets it.
+pub enum BufferDataSource {
+    Size(i64),
+    Null,
+    Bytes(Vec<u8>),
+}
+
+impl ArgType for BufferDataOrSize {
+    const DESC: TypeDesc = TypeDesc::Any;
+    type Taken<T: FrontTypes> = BufferDataTaken<T::Any>;
+    type Param<'a, 'gc, T: FrontTypes + 'a> = BufferDataSource;
+
+    fn take<F: Front>(front: &mut F, index: usize) -> Option<BufferDataTaken<F::Any>> {
+        if front.is_null_or_undefined(index) {
+            Some(BufferDataTaken::Null)
+        } else if front.is_buffer_source(index) {
+            let source = AllowSharedBufferSource::take(front, index);
+            source.map(BufferDataTaken::Source)
+        } else {
+            LongLong::take(front, index).map(BufferDataTaken::Size)
+        }
+    }
+
+    fn param<'a, 'gc, O: OpFront + 'a>(
+        op: &mut O,
+        cx: &ApiCx<'_, 'gc>,
+        taken: &'a BufferDataTaken<O::Any>,
+        index: usize,
+    ) -> Result<BufferDataSource, ApiError> {
+        Ok(match taken {
+            BufferDataTaken::Size(size) => BufferDataSource::Size(*size),
+            BufferDataTaken::Null => BufferDataSource::Null,
+            BufferDataTaken::Source(source) => {
+                BufferDataSource::Bytes(AllowSharedBufferSource::param(op, cx, source, index)?)
+            }
+        })
+    }
+}
+
+/// A result that may be null, of a type whose own never is (WebIDL's nullable dictionary
+/// or sequence).
+pub struct Nullable<R>(PhantomData<R>);
+
+impl<R: RetType> RetType for Nullable<R> {
+    const DESC: TypeDesc = R::DESC;
+    type Ret<'gc> = Option<R::Ret<'gc>>;
+    type Prepared<F: FrontTypes> = R::Prepared<F>;
+    type Pending<F: FrontTypes> = Option<R::Pending<F>>;
+
+    #[inline(always)]
+    fn prepare<F: Front>(front: &mut F, this: Option<usize>) -> R::Prepared<F> {
+        R::prepare(front, this)
+    }
+
+    fn give<'gc, O: OpFront>(
+        op: &mut O,
+        cx: &ApiCx<'_, 'gc>,
+        value: Option<R::Ret<'gc>>,
+    ) -> Option<R::Pending<O>> {
+        if value.is_none() {
+            op.ret_null();
+        }
+        value.map(|value| R::give(op, cx, value))
+    }
+
+    fn finish<F: Front>(front: &mut F, pending: Option<R::Pending<F>>) {
+        if let Some(pending) = pending {
+            R::finish(front, pending);
+        }
+    }
+}
+
 /// A dictionary member's type: read from the dictionary before the
 /// operation (WebIDL's conversion of the member's value).
 pub trait DictMember: Sized {
@@ -7011,6 +7165,14 @@ pub trait ObjectType {
     fn arg<'gc, O: OpFront>(op: &mut O, cx: &ApiCx<'_, 'gc>, taken: &O::Node) -> Self::Ref<'gc> {
         let _ = (op, cx, taken);
         unreachable!("no argument is of this interface")
+    }
+
+    /// Whether an argument's `object` is one of the interface's, where its type is that of
+    /// several interfaces.
+    #[inline(always)]
+    fn is_one<'gc>(cx: &ApiCx<'_, 'gc>, object: Self::Ref<'gc>) -> bool {
+        let _ = (cx, object);
+        true
     }
 }
 
@@ -8702,11 +8864,15 @@ pub struct RenderingContext;
 pub enum RenderingContextRet<'gc> {
     TwoD(Gc<'gc, dom::CanvasRenderingContext2d>),
     BitmapRenderer(Gc<'gc, dom::ImageBitmapRenderingContext>),
+    WebGl(Gc<'gc, dom::WebGlRenderingContext>),
 }
 
 impl RetType for Option<RenderingContext> {
-    const DESC: TypeDesc =
-        TypeDesc::NullableUnion(&["CanvasRenderingContext2D", "ImageBitmapRenderingContext"]);
+    const DESC: TypeDesc = TypeDesc::NullableUnion(&[
+        "CanvasRenderingContext2D",
+        "ImageBitmapRenderingContext",
+        "WebGLRenderingContext",
+    ]);
     type Ret<'gc> = Option<RenderingContextRet<'gc>>;
     pending!(PendingObject, finish_object);
 
@@ -8721,6 +8887,9 @@ impl RetType for Option<RenderingContext> {
             }
             Some(RenderingContextRet::BitmapRenderer(ctx)) => {
                 op.ret_object(cx, ObjectRef::ImageBitmapRenderingContext(ctx))
+            }
+            Some(RenderingContextRet::WebGl(ctx)) => {
+                op.ret_object(cx, ObjectRef::WebGlRenderingContext(ctx))
             }
             None => {
                 op.ret_null();
@@ -8786,6 +8955,109 @@ impl RetType for BitmapRendererOwner {
                 op.ret_object(cx, ObjectRef::EventTarget(target))
             }
         }
+    }
+}
+
+impl ObjectType for dom::WebGlRenderingContext {
+    type Ref<'gc> = Gc<'gc, dom::WebGlRenderingContext>;
+
+    #[inline]
+    fn this<'gc, O: OpFront>(op: &mut O, cx: &ApiCx<'_, 'gc>, _: usize) -> Self::Ref<'gc> {
+        op.this_as::<dom::WebGlRenderingContext>(cx)
+            .expect("the front end's checks: `this` is a WebGLRenderingContext")
+    }
+
+    fn object<'gc>(object: Self::Ref<'gc>) -> ObjectRef<'gc> {
+        ObjectRef::WebGlRenderingContext(object)
+    }
+}
+
+impl ObjectType for dom::WebGlObject {
+    type Ref<'gc> = Gc<'gc, dom::WebGlObject>;
+
+    #[inline]
+    fn this<'gc, O: OpFront>(op: &mut O, cx: &ApiCx<'_, 'gc>, _: usize) -> Self::Ref<'gc> {
+        op.this_as::<dom::WebGlObject>(cx)
+            .expect("the front end's checks: `this` is a WebGLObject")
+    }
+
+    fn object<'gc>(object: Self::Ref<'gc>) -> ObjectRef<'gc> {
+        ObjectRef::WebGlObject(object)
+    }
+}
+
+/// The objects of each interface that has [`dom::WebGlObject`] for its type: those of
+/// one kind.
+macro_rules! webgl_objects {
+    ($($(#[$doc:meta])* $name:ident is $kind:ident;)*) => {$(
+        $(#[$doc])*
+        pub struct $name;
+
+        impl ObjectType for $name {
+            type Ref<'gc> = Gc<'gc, dom::WebGlObject>;
+
+            #[inline]
+            fn this<'gc, O: OpFront>(op: &mut O, cx: &ApiCx<'_, 'gc>, of: usize) -> Self::Ref<'gc> {
+                <dom::WebGlObject as ObjectType>::this(op, cx, of)
+            }
+
+            fn object<'gc>(object: Self::Ref<'gc>) -> ObjectRef<'gc> {
+                ObjectRef::WebGlObject(object)
+            }
+
+            fn take_arg<F: Front>(
+                front: &mut F,
+                index: usize,
+                interface: &str,
+            ) -> Option<Option<F::Node>> {
+                front.object_arg::<dom::WebGlObject>(index, interface)
+            }
+
+            fn arg<'gc, O: OpFront>(
+                op: &mut O,
+                cx: &ApiCx<'_, 'gc>,
+                taken: &O::Node,
+            ) -> Self::Ref<'gc> {
+                op.object::<dom::WebGlObject>(cx, taken)
+            }
+
+            fn is_one<'gc>(cx: &ApiCx<'_, 'gc>, object: Self::Ref<'gc>) -> bool {
+                matches!(cx.webgl_object_kind(object), dom::WebGlObjectKind::$kind(_))
+            }
+        }
+    )*};
+}
+
+webgl_objects! {
+    /// `WebGLBuffer`'s.
+    WebGlBufferObject is Buffer;
+    /// `WebGLProgram`'s.
+    WebGlProgramObject is Program;
+    /// `WebGLShader`'s.
+    WebGlShaderObject is Shader;
+}
+
+/// What a WebGL context tells of one of its numbers (WebIDL's `any`): each has a type of
+/// its own.
+pub struct WebGlParameter;
+
+impl RetType for WebGlParameter {
+    const DESC: TypeDesc = TypeDesc::Any;
+    type Ret<'gc> = webgl::Parameter;
+    pending!(PendingNumber, finish_number);
+
+    fn give<'gc, O: OpFront>(
+        op: &mut O,
+        _: &ApiCx<'_, 'gc>,
+        value: webgl::Parameter,
+    ) -> Self::Pending<O> {
+        match value {
+            webgl::Parameter::None => op.ret_null(),
+            webgl::Parameter::Bool(is) => op.ret_bool(is),
+            webgl::Parameter::Number(number) => return op.ret_i32(number),
+            webgl::Parameter::Enum(number) => return op.ret_u32(number),
+        }
+        None
     }
 }
 
@@ -10017,6 +10289,26 @@ pub fn take_object<I: Interface, F: Front>(front: &mut F, index: usize) -> Optio
             None
         }
     }
+}
+
+/// An object argument of interface `I`, in the operation: a `TypeError` if it is one of
+/// another interface's of the same type.
+#[inline(always)]
+pub fn object_param<'gc, I: Interface, O: OpFront>(
+    op: &mut O,
+    cx: &ApiCx<'_, 'gc>,
+    taken: &O::Node,
+    index: usize,
+) -> Result<<I::Object as ObjectType>::Ref<'gc>, ApiError> {
+    let object = <I::Object as ObjectType>::arg(op, cx, taken);
+    if <I::Object as ObjectType>::is_one(cx, object) {
+        return Ok(object);
+    }
+    Err(ApiError::type_error(format!(
+        "parameter {} is not of type '{}'.",
+        index.saturating_add(1),
+        I::DESC.name
+    )))
 }
 
 /// `createElement`'s local name: a string, and the wrapper of the element's
@@ -11394,6 +11686,20 @@ pub fn interface_of<'gc>(cx: &ApiCx<'_, 'gc>, object: ObjectRef<'gc>) -> usize {
         ObjectRef::ImageBitmapRenderingContext(_) => {
             const { crate::declare::interface_index("ImageBitmapRenderingContext") }
         }
+        ObjectRef::WebGlRenderingContext(_) => {
+            const { crate::declare::interface_index("WebGLRenderingContext") }
+        }
+        ObjectRef::WebGlObject(object) => match cx.webgl_object_kind(object) {
+            dom::WebGlObjectKind::Buffer(_) => {
+                const { crate::declare::interface_index("WebGLBuffer") }
+            }
+            dom::WebGlObjectKind::Program(_) => {
+                const { crate::declare::interface_index("WebGLProgram") }
+            }
+            dom::WebGlObjectKind::Shader(_) => {
+                const { crate::declare::interface_index("WebGLShader") }
+            }
+        },
         ObjectRef::CanvasGradient(_) => const { crate::declare::interface_index("CanvasGradient") },
         ObjectRef::CanvasPattern(_) => const { crate::declare::interface_index("CanvasPattern") },
         ObjectRef::ImageData(_) => const { crate::declare::interface_index("ImageData") },

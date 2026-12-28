@@ -23,16 +23,16 @@ use protocol::webgl::{
 /// The way to the contexts: a renderer process's to Viz ([`VizChannel`]), or a test's.
 pub trait WebGlChannel: Send + Sync {
     /// The number of the channel, which is waited for if the first is yet to come. None
-    /// if there is no GPU process.
-    fn wait_for_channel(&self) -> Option<u64>;
+    /// if there is no GPU process, or no driver draws WebGL there.
+    fn wait_for_webgl(&self) -> Option<u64>;
     /// Sends `msg` by channel `channel`: fails once that is over, though another may have
     /// come.
     fn send(&self, channel: u64, msg: &ToWebGl) -> Result<(), SendError>;
 }
 
 impl<P: Platform> WebGlChannel for VizChannel<P> {
-    fn wait_for_channel(&self) -> Option<u64> {
-        VizChannel::wait_for_channel(self)
+    fn wait_for_webgl(&self) -> Option<u64> {
+        VizChannel::wait_for_webgl(self)
     }
 
     fn send(&self, channel: u64, msg: &ToWebGl) -> Result<(), SendError> {
@@ -71,7 +71,7 @@ impl WebGlContexts {
     /// is there. None if there can't be one. Not on the IO thread, which hears of it.
     pub fn create(&self, version: WebGlVersion, size: Size) -> Option<(WebGlContext, Limits)> {
         let Self(all) = self;
-        let context = all.add(all.channel.wait_for_channel()?)?;
+        let context = all.add(all.channel.wait_for_webgl()?)?;
         let create = WebGlMsg::Create { version, size };
         let limits = context.ask(create, |answer| match answer {
             Answer::Created(limits) => Some(limits),
@@ -273,6 +273,28 @@ impl WebGlContext {
     }
 }
 
+impl webgl::Gpu for WebGlContext {
+    fn run(&self, batch: BoundedBigBuffer<MAX_BATCH_BYTES>) {
+        Self::run(self, batch);
+    }
+
+    fn error(&self) -> Option<u32> {
+        Self::error(self)
+    }
+
+    fn compiled(&self, shader: ShaderId) -> Option<Compiled> {
+        Self::compiled(self, shader)
+    }
+
+    fn linked(&self, program: ProgramId) -> Option<Linked> {
+        Self::linked(self, program)
+    }
+
+    fn is_lost(&self) -> bool {
+        Self::is_lost(self)
+    }
+}
+
 impl Drop for WebGlContext {
     fn drop(&mut self) {
         // Before there may be another in its place.
@@ -297,6 +319,7 @@ mod tests {
     const LIMITS: Limits = Limits {
         max_texture_size: 5,
         max_viewport_dims: [6, 7],
+        max_vertex_attribs: 8,
     };
 
     /// To a GPU process that is the test, by one channel at a time.
@@ -306,7 +329,7 @@ mod tests {
     }
 
     impl WebGlChannel for ToTest {
-        fn wait_for_channel(&self) -> Option<u64> {
+        fn wait_for_webgl(&self) -> Option<u64> {
             *self.channel.lock().unwrap()
         }
 

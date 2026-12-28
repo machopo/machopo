@@ -1,0 +1,270 @@
+//! A WebGL context as its page has it, apart from any DOM (Blink's
+//! `WebGLRenderingContextBase`; the DOM's GC objects keep it, as they keep a `canvas`
+//! crate's 2D context's data): what is drawn is drawn in the GPU process, by commands
+//! that are gathered here and go there many at a time.
+//!
+//! ANGLE checks most of what a page calls, in the GPU process. What is checked here is
+//! what it can't know: whose object an argument is, and whether the page deleted it; and
+//! what decides which objects are bound, as those are kept here ([`object`]). So there
+//! are errors of both, and `getError` gives those of here first.
+
+#![cfg_attr(
+    test,
+    allow(
+        clippy::arithmetic_side_effects,
+        clippy::cast_possible_truncation,
+        clippy::cast_possible_wrap,
+        clippy::cast_sign_loss,
+        reason = "tests"
+    )
+)]
+
+pub mod gl;
+pub mod object;
+
+use std::sync::Arc;
+
+use base::SequenceNumber;
+use protocol::BoundedBigBuffer;
+pub use protocol::webgl::{Command, Compiled, Limits, Linked, WebGlVersion};
+use protocol::webgl::{Data, MAX_BATCH_BYTES, MAX_DATA_BYTES, ProgramId, ShaderId, push};
+
+use crate::object::LetGo;
+
+/// So many bytes of commands go at once, though the page goes on drawing: the GPU process
+/// draws those meanwhile.
+const SEND_AT: usize = 64 << 10;
+
+/// The context in the GPU process that a page's is the near end of. It may be lost at any
+/// time: what it is told goes nowhere then, and what it is asked has no answer.
+pub trait Gpu: Send {
+    /// Does commands, one after another, once those before are done.
+    fn run(&self, batch: BoundedBigBuffer<MAX_BATCH_BYTES>);
+    /// One of the errors since it was asked last, or `GL_NO_ERROR`.
+    fn error(&self) -> Option<u32>;
+    fn compiled(&self, shader: ShaderId) -> Option<Compiled>;
+    fn linked(&self, program: ProgramId) -> Option<Linked>;
+    fn is_lost(&self) -> bool;
+}
+
+/// What a page asked for as it got its context, as far as there is that
+/// (`WebGLContextAttributes`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[expect(clippy::struct_excessive_bools, reason = "WebGL's dictionary")]
+pub struct Attributes {
+    pub alpha: bool,
+    pub depth: bool,
+    pub stencil: bool,
+    pub antialias: bool,
+    pub premultiplied_alpha: bool,
+    pub preserve_drawing_buffer: bool,
+    pub power_preference: PowerPreference,
+    pub fail_if_major_performance_caveat: bool,
+    pub desynchronized: bool,
+}
+
+/// `WebGLPowerPreference`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum PowerPreference {
+    #[default]
+    Default,
+    LowPower,
+    HighPerformance,
+}
+
+/// What a page is told that has asked for one of the numbers of something, whose types
+/// differ (WebIDL's `any`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Parameter {
+    /// It isn't told: that is `null`.
+    None,
+    Bool(bool),
+    Number(i32),
+    /// One of OpenGL's own.
+    Enum(u32),
+}
+
+/// A page's context.
+pub struct Context {
+    gpu: Box<dyn Gpu>,
+    version: WebGlVersion,
+    limits: Limits,
+    attributes: Attributes,
+    /// What the page called since the last were sent.
+    batch: Vec<u8>,
+    /// Its errors that the GPU process doesn't know of, each once, in the order they came.
+    errors: Vec<u32>,
+    /// Its objects are numbered here, so that a page needn't wait for a new one.
+    numbers: SequenceNumber<u32>,
+    let_go: Arc<LetGo>,
+    is_lost: bool,
+}
+
+impl Context {
+    pub fn new(
+        gpu: Box<dyn Gpu>,
+        version: WebGlVersion,
+        limits: Limits,
+        attributes: Attributes,
+    ) -> Self {
+        Self {
+            gpu,
+            version,
+            limits,
+            attributes,
+            batch: Vec::new(),
+            errors: Vec::new(),
+            numbers: SequenceNumber::starting_at(1),
+            let_go: Arc::default(),
+            is_lost: false,
+        }
+    }
+
+    pub fn version(&self) -> WebGlVersion {
+        self.version
+    }
+
+    pub fn limits(&self) -> Limits {
+        self.limits
+    }
+
+    /// None once it is lost.
+    pub fn attributes(&self) -> Option<Attributes> {
+        (!self.is_lost).then_some(self.attributes)
+    }
+
+    /// Whether it is known to be lost, which it is as soon as something is sent or asked.
+    pub fn is_lost(&self) -> bool {
+        self.is_lost
+    }
+
+    /// `isContextLost`: whether it is lost by now.
+    pub fn is_lost_now(&mut self) -> bool {
+        if self.gpu.is_lost() {
+            self.lose();
+        }
+        self.is_lost
+    }
+
+    fn lose(&mut self) {
+        if !std::mem::replace(&mut self.is_lost, true) {
+            // The page hears of it once.
+            self.errors = vec![gl::CONTEXT_LOST_WEBGL];
+        }
+    }
+
+    /// The page called something wrongly, which the GPU process isn't told.
+    pub fn fail(&mut self, error: u32) {
+        if !self.is_lost && !self.errors.contains(&error) {
+            self.errors.push(error);
+        }
+    }
+
+    /// `getError`.
+    pub fn take_error(&mut self) -> u32 {
+        if self.errors.is_empty()
+            && let Some(error) = self.ask(|gpu| gpu.error())
+        {
+            return error;
+        }
+        // Asking may have found out that it is lost.
+        if self.errors.is_empty() {
+            gl::NO_ERROR
+        } else {
+            self.errors.remove(0)
+        }
+    }
+
+    /// The GPU process does `command` after those before it, unless the context is lost by
+    /// the time that they are sent.
+    pub fn run(&mut self, command: &Command<'_>) {
+        if push(&mut self.batch, command).is_err() {
+            self.send();
+            // None is longer than a batch on its own, but for a source of a shader.
+            if push(&mut self.batch, command).is_err() {
+                self.fail(gl::OUT_OF_MEMORY);
+            }
+        }
+        if self.batch.len() >= SEND_AT {
+            self.send();
+        }
+    }
+
+    /// Sends what it has: before the page waits for something, and at the end of a task
+    /// that called it.
+    pub fn send(&mut self) {
+        // What the page can't reach any more can't be used after this.
+        for command in self.let_go.take() {
+            self.run(&command);
+        }
+        let batch = std::mem::take(&mut self.batch);
+        if batch.is_empty() || self.is_lost_now() {
+            return;
+        }
+        match BoundedBigBuffer::try_new(batch) {
+            Ok(batch) => self.gpu.run(batch),
+            // `push` lets no more in.
+            Err(_) => self.lose(),
+        }
+    }
+
+    /// What is only known in the GPU process, once it has done all before. None if the
+    /// context is lost.
+    fn ask<T>(&mut self, question: impl FnOnce(&dyn Gpu) -> Option<T>) -> Option<T> {
+        self.send();
+        if self.is_lost {
+            return None;
+        }
+        let answer = question(&*self.gpu);
+        if answer.is_none() {
+            self.lose();
+        }
+        answer
+    }
+
+    /// `bufferData` from `data`, and `bufferSubData` of more than a batch holds.
+    pub fn buffer_data(&mut self, target: u32, data: &[u8], usage: u32) {
+        if data.len() <= MAX_DATA_BYTES {
+            let data = Data(data);
+            return self.run(&Command::BufferDataFrom {
+                target,
+                data,
+                usage,
+            });
+        }
+        let Ok(size) = i64::try_from(data.len()) else {
+            return self.fail(gl::INVALID_VALUE);
+        };
+        self.run(&Command::BufferData {
+            target,
+            size,
+            usage,
+        });
+        self.buffer_sub_data(target, 0, data);
+    }
+
+    /// `bufferSubData`. More than a batch holds goes in pieces (as Chromium's client
+    /// does): if there is no room for all of it, some may have been copied.
+    pub fn buffer_sub_data(&mut self, target: u32, offset: i64, data: &[u8]) {
+        // That there is nothing to copy may be wrong as well.
+        let pieces = data.chunks(MAX_DATA_BYTES);
+        let pieces = pieces.chain(data.is_empty().then_some(data));
+        let mut offset = Some(offset);
+        for piece in pieces {
+            let Some(at) = offset else {
+                return self.fail(gl::INVALID_VALUE);
+            };
+            self.run(&Command::BufferSubData {
+                target,
+                offset: at,
+                data: Data(piece),
+            });
+            offset = i64::try_from(piece.len())
+                .ok()
+                .and_then(|len| at.checked_add(len));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;

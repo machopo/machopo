@@ -2461,6 +2461,10 @@ pub trait ScriptEngine: ParserHost {
     /// `begin_main_frame`).
     fn flush_dirty_placeholders(&mut self) {}
 
+    /// What script had its WebGL contexts do since they were sent something goes to the
+    /// GPU process: at the end of a task (Blink's `DidProcessTask`), and of a frame.
+    fn send_webgl_commands(&mut self) {}
+
     /// Evaluates queued connected `<input pattern>` elements whose document
     /// stylesheets may observe `:valid` / `:invalid` (called before rendering
     /// and after tasks so parser-inserted inputs are up to date).

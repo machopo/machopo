@@ -443,8 +443,11 @@ impl Renderer {
             .expect("the renderer is given its end");
         let channel = renderer::serve_viz_channel(
             &self.io.handle,
-            end,
-            grants,
+            renderer::NewVizChannel {
+                end,
+                grants,
+                webgl: true,
+            },
             &self.viz,
             &self.video_decoders,
             &self.webgl,

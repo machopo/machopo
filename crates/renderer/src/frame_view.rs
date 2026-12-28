@@ -41,6 +41,7 @@ use crate::compositing::{self, ShownVideo};
 use crate::scroll::{self, ScrollState};
 use crate::style_images::StyleImages;
 use crate::svg_image::SvgImage;
+use crate::webgl::WebGlContexts;
 
 thread_local! {
     /// The renderer's next document id: each renderer's thread its own, so
@@ -4373,6 +4374,8 @@ pub(crate) struct ThreadShared {
     token: Cell<Option<LocalToken>>,
     text: Cell<Option<LazyText>>,
     svg_images: Cell<Option<SvgImages>>,
+    /// What its pages draw WebGL with, if there is a GPU process.
+    webgl: Option<WebGlContexts>,
 }
 
 impl ThreadShared {
@@ -4382,6 +4385,7 @@ impl ThreadShared {
             token: Cell::new(Some(token)),
             text: Cell::new(Some(LazyText::Ready(Box::new(text)))),
             svg_images: Cell::new(Some(SvgImages::default())),
+            webgl: None,
         }
     }
 
@@ -4393,7 +4397,12 @@ impl ThreadShared {
             token: Cell::new(Some(token)),
             text: Cell::new(Some(LazyText::Uninit(Box::new(init)))),
             svg_images: Cell::new(Some(SvgImages::default())),
+            webgl: None,
         }
+    }
+
+    pub(crate) fn with_webgl(self, webgl: Option<WebGlContexts>) -> Self {
+        Self { webgl, ..self }
     }
 
     pub(crate) fn with_token<R>(&self, f: impl FnOnce(&mut LocalToken) -> R) -> R {
@@ -5425,6 +5434,16 @@ impl dom_api::FrameLayout for Frame {
         encoding: canvas::export::ImageEncoding,
     ) -> Option<Vec<u8>> {
         crate::canvas_encoder::encode_bitmap(bitmap, encoding)
+    }
+
+    fn create_webgl_context(
+        &mut self,
+        version: webgl::WebGlVersion,
+        (width, height): (u32, u32),
+    ) -> Option<(Box<dyn webgl::Gpu>, webgl::Limits)> {
+        let contexts = self.shared.webgl.as_ref()?;
+        let (context, limits) = contexts.create(version, gfx::Size::new(width, height))?;
+        Some((Box::new(context), limits))
     }
 
     fn client_rects(&self, node: NodeId) -> Vec<RectF> {

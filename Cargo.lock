@@ -1572,6 +1572,7 @@ dependencies = [
  "tracing",
  "url",
  "webcrypto",
+ "webgl",
 ]
 
 [[package]]
@@ -1605,6 +1606,7 @@ dependencies = [
  "tracing",
  "url",
  "webcrypto",
+ "webgl",
 ]
 
 [[package]]
@@ -1645,6 +1647,7 @@ dependencies = [
  "url",
  "v8",
  "webcrypto",
+ "webgl",
 ]
 
 [[package]]
@@ -5071,6 +5074,7 @@ dependencies = [
  "tracing",
  "url",
  "webcrypto",
+ "webgl",
 ]
 
 [[package]]
@@ -7555,6 +7559,14 @@ dependencies = [
  "thiserror 1.0.69",
  "time",
  "url",
+]
+
+[[package]]
+name = "webgl"
+version = "0.0.1"
+dependencies = [
+ "base",
+ "protocol",
 ]
 
 [[package]]

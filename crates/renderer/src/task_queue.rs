@@ -32,6 +32,7 @@ use protocol::{DedicatedWorkerToken, LocalFrameToken, SharedWorkerToken, WorkerT
 use crate::body_collector::{Answer, BodyCollector, LoadId};
 use crate::relay_collector::RelayCollector;
 use crate::video_decoder::GpuVideoDecoders;
+use crate::webgl::WebGlContexts;
 
 /// One task for the renderer main thread.
 pub(crate) enum MainThreadTask {
@@ -395,6 +396,8 @@ pub struct MainThreadScheduler {
     /// What decodes its videos in the GPU process: set once, as it starts. What
     /// they say goes to them from the IO thread.
     video_decoders: OnceLock<GpuVideoDecoders>,
+    /// What draws its pages' WebGL there: set as `video_decoders`.
+    webgl: OnceLock<WebGlContexts>,
     /// The workers' threads, by token, while they run: what the browser
     /// answers one (its script, its loads) goes there, not through the main
     /// thread (Chromium gives each worker its own pipes to the browser, bound
@@ -1237,6 +1240,18 @@ impl MainThreadScheduler {
     /// own process's to reach.
     pub(crate) fn video_decoders(&self) -> Option<&GpuVideoDecoders> {
         self.video_decoders.get()
+    }
+
+    pub(crate) fn set_webgl(&self, webgl: WebGlContexts) {
+        if self.webgl.set(webgl).is_err() {
+            tracing::warn!("the scheduler has the WebGL contexts already");
+        }
+    }
+
+    /// Those that the renderer has in the GPU process: none where `video_decoders` has
+    /// none.
+    pub(crate) fn webgl(&self) -> Option<&WebGlContexts> {
+        self.webgl.get()
     }
 
     /// The renderer ends: nothing that is the scheduler's keeps the way to

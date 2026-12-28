@@ -890,6 +890,18 @@ pub trait FrameLayout: Any {
         None
     }
 
+    /// A WebGL context of `version` that draws on `size` pixels, and what doesn't change
+    /// of it, once it is there (Blink's `Platform::CreateWebGLGraphicsContextProvider`).
+    /// None if there can't be one, and by default: a host with no GPU.
+    fn create_webgl_context(
+        &mut self,
+        version: webgl::WebGlVersion,
+        size: (u32, u32),
+    ) -> Option<(Box<dyn webgl::Gpu>, webgl::Limits)> {
+        let _ = (version, size);
+        None
+    }
+
     /// The host's own type, for the host (`ScriptEngine::layout`).
     fn as_any_mut(&mut self) -> &mut dyn Any;
 }

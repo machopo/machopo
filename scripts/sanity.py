@@ -299,7 +299,7 @@ RENDERER_SIDE = {
     "gfx", "text", "renderer", "compositor", "compositor_paint", "raster", "paint", "layout", "style_resolver", "style", "css",
     "html", "computed_style", "bindings",
     "dom", "dom_api", "dom_api_macros", "dom_js", "media", "media_ffmpeg", "media_platform",
-    "webcrypto",
+    "webcrypto", "webgl",
     "dom_wasm",
 }
 # What they must not depend on: the browser's side.

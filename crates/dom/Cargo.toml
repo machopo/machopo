@@ -45,6 +45,8 @@ site.workspace = true
 url.workspace = true
 # Immutable `CryptoKey` backing data and normalized `SubtleCrypto` jobs (`crypto.rs`).
 webcrypto.workspace = true
+# A WebGL context's data, apart from the DOM (`webgl.rs`).
+webgl.workspace = true
 
 [build-dependencies]
 # Precomputes `css::selector::name_hash` (`LOWER_HASHES`) for every fixed name

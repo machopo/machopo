@@ -147,10 +147,14 @@ fn limits(gl: &mut Current<'_>) -> Limits {
     gl.get_integers(gl::GL_MAX_TEXTURE_SIZE, &mut side);
     let mut max_viewport_dims = [0; 2];
     gl.get_integers(gl::GL_MAX_VIEWPORT_DIMS, &mut max_viewport_dims);
+    let mut attribs = [0];
+    gl.get_integers(gl::GL_MAX_VERTEX_ATTRIBS, &mut attribs);
     let [max_texture_size] = side;
+    let [max_vertex_attribs] = attribs;
     Limits {
         max_texture_size,
         max_viewport_dims,
+        max_vertex_attribs,
     }
 }
 
@@ -391,6 +395,7 @@ mod tests {
         with_context(WebGlVersion::One, |display, context, limits| {
             assert!(limits.max_texture_size >= 2048, "{limits:?}");
             assert!(limits.max_viewport_dims.iter().all(|dim| *dim >= 2048));
+            assert!(limits.max_vertex_attribs >= 8, "as many as OpenGL ES has");
             let transparent = vec![[0; 4]; 32 * 16];
             assert_eq!(pixels(display, context), transparent);
             context.run(display, &program()).unwrap();

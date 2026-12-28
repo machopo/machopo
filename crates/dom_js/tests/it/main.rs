@@ -121,6 +121,7 @@ mod validity;
 mod web_animations;
 mod web_crypto;
 mod webdriver;
+mod webgl;
 mod websocket;
 mod window;
 mod window_named;

@@ -1879,6 +1879,8 @@ pub fn erase(object: ObjectRef<'_>) -> elise::Gc<'_, elise::Erased> {
         ObjectRef::OffscreenCanvasRenderingContext2d(context) => context.erase(),
         ObjectRef::ImageBitmap(bitmap) => bitmap.erase(),
         ObjectRef::ImageBitmapRenderingContext(context) => context.erase(),
+        ObjectRef::WebGlRenderingContext(context) => context.erase(),
+        ObjectRef::WebGlObject(object) => object.erase(),
         ObjectRef::CanvasGradient(gradient) => gradient.erase(),
         ObjectRef::CanvasPattern(pattern) => pattern.erase(),
         ObjectRef::ImageData(image_data) => image_data.erase(),

@@ -3371,9 +3371,9 @@ fn object_types(name: &Ident) -> Tokens {
                 #front: &mut O,
                 #cx: &#api::ApiCx<'_, 'gc>,
                 #taken: &'a O::Node,
-                _: usize,
+                #index: usize,
             ) -> ::std::result::Result<#object::Ref<'gc>, #api::ApiError> {
-                ::std::result::Result::Ok(#object::arg(#front, #cx, #taken))
+                #api::typed::object_param::<#name, O>(#front, #cx, #taken, #index)
             }
         }
 
@@ -3395,9 +3395,12 @@ fn object_types(name: &Ident) -> Tokens {
                 #front: &mut O,
                 #cx: &#api::ApiCx<'_, 'gc>,
                 #taken: &'a ::std::option::Option<O::Node>,
-                _: usize,
+                #index: usize,
             ) -> ::std::result::Result<::std::option::Option<#object::Ref<'gc>>, #api::ApiError> {
-                ::std::result::Result::Ok(#taken.as_ref().map(|#taken| #object::arg(#front, #cx, #taken)))
+                #taken
+                    .as_ref()
+                    .map(|#taken| #api::typed::object_param::<#name, O>(#front, #cx, #taken, #index))
+                    .transpose()
             }
         }
 

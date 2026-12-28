@@ -1,0 +1,20 @@
+[package]
+name = "webgl"
+description = "A WebGL context as its page has it, apart from any DOM: what a renderer process must remember of it, the checks that only it can make, and the commands that it has yet to send, blink/renderer/modules/webgl's."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+# No doc examples: skip rustdoc's pass in `cargo test`.
+[lib]
+doctest = false
+
+[lints]
+workspace = true
+
+[dependencies]
+base.workspace = true
+# The commands and what is answered, which the GPU process has too.
+protocol.workspace = true

@@ -53,6 +53,8 @@ url.workspace = true
 # A frame's registrable domain, for DevTools (`page_agent`).
 site.workspace = true
 webcrypto.workspace = true
+# What a page's WebGL context has the GPU process do (`webgl.rs`).
+webgl.workspace = true
 # A renderer process told to crash leaves no core dump (`child_process`).
 [target.'cfg(target_os = "linux")'.dependencies]
 rustix = { workspace = true, features = ["process"] }

@@ -155,6 +155,8 @@ pub struct Limits {
     pub max_texture_size: i32,
     /// How wide what it draws on is at most, and how high.
     pub max_viewport_dims: [i32; 2],
+    /// How many attributes of its vertices a shader may read.
+    pub max_vertex_attribs: i32,
 }
 
 /// How compiling a shader went.

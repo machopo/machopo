@@ -20,6 +20,7 @@ use protocol::webgl::{
     BufferId, Command, Data, MAX_BYTES_ON_THE_WAY, MAX_DATA_BYTES, ProgramId, ShaderId, ToWebGl,
     WebGlContextId, WebGlMsg, WebGlVersion, push,
 };
+use renderer::NewVizChannel;
 use renderer::video_decoder::GpuVideoDecoders;
 use renderer::webgl::{WebGlContext, WebGlContexts};
 use viz::{GpuSharedImages, WebGl, WgpuRenderer};
@@ -88,8 +89,9 @@ impl Processes {
         }
     }
 
-    /// Gives each its end of a channel.
-    fn connect(&self) {
+    /// Gives each its end of a channel, and tells the renderer whether a driver draws
+    /// WebGL there.
+    fn connect(&self, webgl: bool) {
         let renderer = local::Child::new(&self.renderer_io, None);
         let ends = renderer
             .host()
@@ -102,8 +104,11 @@ impl Processes {
         self.browser.send(to_gpu::RENDERER, &end).unwrap();
         renderer::serve_viz_channel(
             &self.renderer_io,
-            renderer.given(ends.writer).unwrap(),
-            0,
+            NewVizChannel {
+                end: renderer.given(ends.writer).unwrap(),
+                grants: 0,
+                webgl,
+            },
             &self.viz,
             &GpuVideoDecoders::new(self.viz.clone()),
             &self.contexts,
@@ -139,7 +144,7 @@ fn what_a_renderer_draws_the_gpu_process_does() {
     // Whoever is first waits for the channel.
     let contexts = processes.contexts.clone();
     let first = std::thread::spawn(move || contexts.create(WebGlVersion::One, SIZE));
-    processes.connect();
+    processes.connect(true);
     let (context, limits) = first
         .join()
         .unwrap()
@@ -212,8 +217,10 @@ fn what_a_renderer_draws_the_gpu_process_does() {
     assert_eq!(told, Ok(refused));
     let (version, size) = (WebGlVersion::One, SIZE);
     assert!(processes.contexts.create(version, size).is_none());
-    // There may be one by the next.
-    processes.connect();
+    // There may be one by the next, if a driver is said to be there.
+    processes.connect(false);
+    assert!(processes.contexts.create(version, size).is_none());
+    processes.connect(true);
     let (next, _) = processes.contexts.create(WebGlVersion::One, SIZE).unwrap();
     assert_eq!(next.error(), Some(0));
 }

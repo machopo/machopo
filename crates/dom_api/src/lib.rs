@@ -174,6 +174,7 @@ mod url;
 mod validity;
 mod wake_lock;
 mod webdriver;
+mod webgl;
 mod websocket;
 mod window;
 mod window_or_worker_global_scope;

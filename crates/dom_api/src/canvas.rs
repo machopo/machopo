@@ -92,6 +92,7 @@ pub(crate) fn transfer_control_to_offscreen<'gc>(
     if cx.is_canvas_placeholder(this)
         || cx.canvas_context(this).is_some()
         || cx.canvas_bitmap_renderer(this).is_some()
+        || cx.webgl_context(this).is_some()
     {
         return Err(invalid_state(
             "Cannot transfer control from a canvas for more than one time or after a rendering context has been created.",
@@ -105,16 +106,16 @@ pub(crate) fn transfer_control_to_offscreen<'gc>(
     Ok(cx.transfer_control_to_offscreen(this, exec_context))
 }
 
-/// HTML's `getContext(contextId, options)`: supports `"2d"` and
-/// `"bitmaprenderer"` (mutually exclusive on a canvas; later calls with the
+/// HTML's `getContext(contextId, options)`: supports `"2d"`, `"bitmaprenderer"` and
+/// `"webgl"` (mutually exclusive on a canvas; later calls with the
 /// same id return the existing context and ignore options); `null` for any
-/// other id (WebGL, WebGPU). Throws `InvalidStateError` once control has been
+/// other id (WebGL 2, WebGPU). Throws `InvalidStateError` once control has been
 /// transferred to an `OffscreenCanvas`. Options are validated per `contextId`.
 pub(crate) fn get_context<'gc>(
     cx: &ApiCx<'_, 'gc>,
     this: NodeRef<'gc>,
     context_id: &str,
-    options: Option<&crate::interfaces::CanvasRenderingContext2DSettings>,
+    options: Option<&crate::interfaces::CanvasContextCreationAttributes>,
 ) -> Result<Option<RenderingContextRet<'gc>>, ApiError> {
     if cx.is_canvas_placeholder(this) {
         return Err(invalid_state(
@@ -123,7 +124,7 @@ pub(crate) fn get_context<'gc>(
     }
     match context_id {
         "2d" => {
-            if cx.canvas_bitmap_renderer(this).is_some() {
+            if cx.canvas_bitmap_renderer(this).is_some() || cx.webgl_context(this).is_some() {
                 return Ok(None);
             }
             let context_settings = match options {
@@ -138,7 +139,7 @@ pub(crate) fn get_context<'gc>(
             )))
         }
         "bitmaprenderer" => {
-            if cx.canvas_context(this).is_some() {
+            if cx.canvas_context(this).is_some() || cx.webgl_context(this).is_some() {
                 return Ok(None);
             }
             if let Some(context) = cx.canvas_bitmap_renderer(this) {
@@ -149,6 +150,14 @@ pub(crate) fn get_context<'gc>(
                 cx.create_canvas_bitmap_renderer(this, alpha),
             )))
         }
+        // Pages still ask for it by the name that it had first.
+        "webgl" | "experimental-webgl" => {
+            if cx.canvas_context(this).is_some() || cx.canvas_bitmap_renderer(this).is_some() {
+                return Ok(None);
+            }
+            let context = crate::webgl::context_of(cx, this, options)?;
+            Ok(context.map(RenderingContextRet::WebGl))
+        }
         _ => Ok(None),
     }
 }
@@ -156,7 +165,7 @@ pub(crate) fn get_context<'gc>(
 /// The options as a context keeps them: `colorSpace` and `colorType` one
 /// of their enumerations' values (WebIDL: another is a `TypeError`).
 fn settings(
-    options: &crate::interfaces::CanvasRenderingContext2DSettings,
+    options: &crate::interfaces::CanvasContextCreationAttributes,
     interface: &str,
 ) -> Result<CanvasSettings, ApiError> {
     let invalid = |value: &str, name: &str| {
@@ -474,7 +483,7 @@ pub(crate) fn offscreen_get_context<'gc>(
     cx: &ApiCx<'_, 'gc>,
     this: Gc<'gc, EventTargetImpl>,
     context_id: OffscreenContextId,
-    options: Option<&crate::interfaces::CanvasRenderingContext2DSettings>,
+    options: Option<&crate::interfaces::CanvasContextCreationAttributes>,
 ) -> Result<Option<OffscreenRenderingContextRet<'gc>>, ApiError> {
     let mode = cx.offscreen_canvas_mode(this);
     if mode == OffscreenCanvasMode::Detached {

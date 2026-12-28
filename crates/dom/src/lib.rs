@@ -148,6 +148,7 @@ mod url;
 mod user_action;
 mod validity;
 mod wake_lock;
+mod webgl;
 mod websocket;
 mod window;
 mod worker;
@@ -360,6 +361,7 @@ pub use user_action::{
 };
 pub use validity::{CompiledPattern, PatternOutcome, PendingPattern, ValidityFlags, ValidityState};
 pub use wake_lock::{WakeLock, WakeLockSentinelData};
+pub use webgl::{WebGlBufferTarget, WebGlObject, WebGlObjectKind, WebGlRenderingContext};
 pub use websocket::{
     CloseEventData, CloseEventFields, WebSocketBinaryType, WebSocketCommand, WebSocketData,
     WebSocketEvent, WebSocketIds, WebSocketReadyState, WebSocketSendPayload, WebSocketState,
@@ -1462,6 +1464,8 @@ struct Changes {
     /// Placeholder-linked `OffscreenCanvas` objects modified during the current
     /// task that need to commit their latest frame to their `<canvas>`.
     dirty_placeholders: Cell<Option<Persistent<HeapVector<EventTargetImpl>>>>,
+    /// The WebGL contexts that the current task has called.
+    used_webgl: Cell<Option<Persistent<HeapVector<WebGlRenderingContext>>>>,
     /// Cross-thread inbox of `<canvas>` placeholder node ids whose linked
     /// `OffscreenCanvas` committed a newer frame (`Arc` shared with each
     /// placeholder's [`PlaceholderSink`], which may move to a dedicated worker).

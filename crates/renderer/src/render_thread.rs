@@ -1088,13 +1088,11 @@ impl RenderThread {
         let main_fonts = shared_fonts.clone();
         let text_to_browser = to_browser.clone();
         let text_scheduler = scheduler.clone();
-        let shared = Rc::new(crate::frame_view::ThreadShared::lazy(
-            dom::LocalToken::new(),
-            move || {
-                build_text_context(test_fonts, &main_fonts, &text_to_browser, &text_scheduler)
-                    .expect("worker-only renderer attempted to initialize main-thread TextContext")
-            },
-        ));
+        let shared = crate::frame_view::ThreadShared::lazy(dom::LocalToken::new(), move || {
+            build_text_context(test_fonts, &main_fonts, &text_to_browser, &text_scheduler)
+                .expect("worker-only renderer attempted to initialize main-thread TextContext")
+        });
+        let shared = Rc::new(shared.with_webgl(scheduler.webgl().cloned()));
         tracing::info!(raster = raster::BACKEND, "renderer main thread up");
         #[expect(
             clippy::let_underscore_must_use,
@@ -1592,6 +1590,7 @@ impl RenderThread {
         if let Some(engine) = &mut self.engine {
             engine.flush_pending_validity_patterns();
             engine.flush_dirty_placeholders();
+            engine.send_webgl_commands();
             let _ = engine.dom_mut().mutate(|cx| cx.apply_placeholder_frames());
         }
         self.send_all_webdriver_results();
@@ -5036,6 +5035,8 @@ impl ActiveRoot<'_> {
             if let Some(engine) = self.engine.as_mut() {
                 engine.flush_pending_validity_patterns();
                 engine.flush_dirty_placeholders();
+                // The GPU draws it while the page is laid out.
+                engine.send_webgl_commands();
                 placeholder_updated |= engine.dom_mut().mutate(|cx| cx.apply_placeholder_frames());
             }
             if placeholder_updated {

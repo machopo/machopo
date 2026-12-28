@@ -296,6 +296,7 @@ fn a_guest_gets_the_plain_members() {
             "OffscreenCanvasRenderingContext2D",
             "ImageBitmap",
             "ImageBitmapRenderingContext",
+            "WebGLRenderingContext",
             "CanvasGradient",
             "SVGElement",
             "SVGAnimatedString",

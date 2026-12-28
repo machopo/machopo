@@ -78,7 +78,7 @@ mod worker_thread;
 
 pub use audio_output::{AudioOutput, AudioStream};
 pub use child_process::{
-    ChildExit, ChildInit, QUEUE_FULL_EXIT, run_child_process, serve_viz_channel,
+    ChildExit, ChildInit, NewVizChannel, QUEUE_FULL_EXIT, run_child_process, serve_viz_channel,
 };
 pub use compositor::CompositorSender;
 pub use dom_api::DevToolsQueued;

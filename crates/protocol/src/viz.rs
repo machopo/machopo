@@ -1994,6 +1994,8 @@ enum VizWay {
     Channel {
         link: ChannelLink,
         clients: FrameSinkClients,
+        /// Whether the GPU process has a driver opened that draws WebGL.
+        webgl: bool,
     },
     /// Viz has gone for good: a GPU process (`process`), or threads of
     /// the browser's.
@@ -2004,9 +2006,13 @@ enum VizWay {
 
 impl VizSender {
     /// Over the channel to a GPU process whose end `link` is; the clients'
-    /// ends it is sent go to `clients`.
-    pub fn over(link: ChannelLink, clients: FrameSinkClients) -> Self {
-        Self::by(VizWay::Channel { link, clients })
+    /// ends it is sent go to `clients`. `webgl` is whether a driver draws WebGL there.
+    pub fn over(link: ChannelLink, clients: FrameSinkClients, webgl: bool) -> Self {
+        Self::by(VizWay::Channel {
+            link,
+            clients,
+            webgl,
+        })
     }
 
     fn by(way: VizWay) -> Self {
@@ -2022,15 +2028,19 @@ impl VizSender {
     }
 
     /// Viz is in another GPU process from now on, whose channel's end
-    /// `link` is, the clients' ends it is sent going to `clients`: every
-    /// copy sends there. What was sent the one before that hadn't got
-    /// there is lost with it.
-    pub fn bind_over(&self, link: ChannelLink, clients: FrameSinkClients) {
+    /// `link` is, the clients' ends it is sent going to `clients`, and
+    /// where a driver draws WebGL if `webgl`: every copy sends there. What
+    /// was sent the one before that hadn't got there is lost with it.
+    pub fn bind_over(&self, link: ChannelLink, clients: FrameSinkClients, webgl: bool) {
         let mut way = self
             .0
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        *way = VizWay::Channel { link, clients };
+        *way = VizWay::Channel {
+            link,
+            clients,
+            webgl,
+        };
     }
 
     /// Viz is threads of the browser's from now on, whose queue `queue`
@@ -2088,7 +2098,7 @@ impl VizSender {
         renderer: &ChannelLink,
     ) -> Option<crate::frame_sink_channel::RendererEnd> {
         let way = self.way();
-        let VizWay::Channel { link, .. } = &*way else {
+        let VizWay::Channel { link, webgl, .. } = &*way else {
             return None;
         };
         let ends = renderer.direct_channel(link, crate::frame_sink_channel::REGIONS)?;
@@ -2107,6 +2117,7 @@ impl VizSender {
             renderer: renderer.clone(),
             end: ends.writer,
             channel: ends.channel,
+            webgl: *webgl,
         })
     }
 
@@ -2151,7 +2162,7 @@ impl VizSender {
         match &*self.way() {
             VizWay::Gone { .. } => Err(SendError::Gone),
             VizWay::Queue(viz) => viz.send(msg).map_err(|_| SendError::Gone),
-            VizWay::Channel { link, clients } => {
+            VizWay::Channel { link, clients, .. } => {
                 let invalidated = match &msg {
                     VizMsg::InvalidateFrameSinkId(sink) => Some(*sink),
                     _ => None,

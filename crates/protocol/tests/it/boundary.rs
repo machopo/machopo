@@ -249,6 +249,7 @@ fn what_a_webgl_context_is_sent_and_says_round_trips() {
     let limits = Limits {
         max_texture_size: 16384,
         max_viewport_dims: [32768, 16384],
+        max_vertex_attribs: 16,
     };
     let log = Log::new("ERROR: 0:1: 'x' : syntax error");
     for msg in [

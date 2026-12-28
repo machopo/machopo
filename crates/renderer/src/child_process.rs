@@ -131,11 +131,10 @@ impl Handler<Channel> for ChildHandler {
                 let _ = self.to_compositor.deliver(routed.local_root, routed.msg);
             }
             to_renderer::VIZ => match message.decode::<FromBrowser>()? {
-                FromBrowser::Channel { end, grants } => {
+                FromBrowser::Channel { end, grants, webgl } => {
                     let number = serve_viz_channel(
                         &self.io,
-                        end,
-                        grants,
+                        NewVizChannel { end, grants, webgl },
                         &self.viz,
                         &self.video_decoders,
                         &self.webgl,
@@ -195,24 +194,37 @@ impl Handler<Channel> for ChildHandler {
     }
 }
 
-/// Serves the renderer's end of its channel to the GPU process, `end`, on
-/// `io`, its IO thread, from now on: `viz` sends by it, the browser having
-/// told the GPU process `grants` of the process's, what Viz tells the
-/// renderer's sinks goes to `to_compositor`, and what its decoders and its WebGL
-/// contexts there say to `video_decoders` and `webgl`. The channel's number ([`VizChannel::connect`]). `None` when
-/// `end` isn't one this process was given. On a platform of their own, a test or
-/// a fuzzer is the browser, the GPU process and the compositor thread around it.
+/// What the browser gives a renderer process with its channel to the GPU process
+/// ([`FromBrowser::Channel`]).
+pub struct NewVizChannel<P: Platform> {
+    pub end: DirectEnd<P>,
+    /// How many of the process's grants it has told the GPU process.
+    pub grants: u64,
+    /// Whether a driver draws WebGL there.
+    pub webgl: bool,
+}
+
+/// Serves the renderer's end of its channel to the GPU process, that of `new`, on
+/// `io`, its IO thread, from now on: `viz` sends by it, what Viz tells the renderer's
+/// sinks goes to `to_compositor`, and what its decoders and its WebGL contexts there
+/// say to `video_decoders` and `webgl`. The channel's number ([`VizChannel::connect`]).
+/// `None` when the end isn't one this process was given. On a platform of their own, a
+/// test or a fuzzer is the browser, the GPU process and the compositor thread around it.
 pub fn serve_viz_channel<P: Platform>(
     io: &LoopHandle<P>,
-    end: DirectEnd<P>,
-    grants: u64,
+    new: NewVizChannel<P>,
     viz: &VizChannel<P>,
     video_decoders: &GpuVideoDecoders,
     webgl: &WebGlContexts,
     to_compositor: CompositorSender,
 ) -> Option<u64> {
+    let NewVizChannel {
+        end,
+        grants,
+        webgl: draws,
+    } = new;
     let (link, endpoint) = end.into_endpoint(frame_sink_channel::config(false))?;
-    let channel = viz.connect(link, grants);
+    let channel = viz.connect(link, grants, draws);
     io.serve(
         endpoint,
         FromGpu {
@@ -357,6 +369,7 @@ pub fn run_child_process(channel: Channel, script_engine: ScriptEngineFactory) -
     let video_decoders = GpuVideoDecoders::new(viz.clone());
     scheduler.set_video_decoders(video_decoders.clone());
     let webgl = WebGlContexts::new(viz.clone());
+    scheduler.set_webgl(webgl.clone());
     io_handle.serve(
         endpoint,
         ChildHandler {

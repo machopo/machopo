@@ -4476,6 +4476,8 @@ pub(crate) fn wrap_new_object<'gc, 's, N: WrapsNew<'s>>(
         }
         ObjectRef::ImageBitmap(bitmap) => no_gc.wrap(cx.gc, wrapper, bitmap),
         ObjectRef::ImageBitmapRenderingContext(context) => no_gc.wrap(cx.gc, wrapper, context),
+        ObjectRef::WebGlRenderingContext(context) => no_gc.wrap(cx.gc, wrapper, context),
+        ObjectRef::WebGlObject(object) => no_gc.wrap(cx.gc, wrapper, object),
         ObjectRef::CanvasGradient(gradient) => no_gc.wrap(cx.gc, wrapper, gradient),
         ObjectRef::CanvasPattern(pattern) => no_gc.wrap(cx.gc, wrapper, pattern),
         ObjectRef::ImageData(image_data) => no_gc.wrap(cx.gc, wrapper, image_data),

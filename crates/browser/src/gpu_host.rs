@@ -724,7 +724,8 @@ impl GpuHost {
             io,
             GpuChannelHost::new(again.client.clone(), clients.clone(), presentation),
         )?;
-        self.viz.bind_over(link.clone(), clients);
+        let webgl = again.preferences.webgl != WebGlDrivers::Off;
+        self.viz.bind_over(link.clone(), clients, webgl);
         self.running = Some(Running::Process { child, link });
         Ok(())
     }
@@ -861,7 +862,8 @@ fn start_gpu_process(
     let (started, presentation, surfaces) =
         StartedGpuProcess::start(start())?.connect(presentation)?;
     let clients = FrameSinkClients::default();
-    let viz = VizSender::over(started.link.clone(), clients.clone());
+    let webgl = preferences.webgl != WebGlDrivers::Off;
+    let viz = VizSender::over(started.link.clone(), clients.clone(), webgl);
     // Paused till Viz asks for its ticks, which it can't before it has
     // heard they come.
     let vsync = vsync.and_then(|mut vsync| {

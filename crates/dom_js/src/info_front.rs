@@ -1749,6 +1749,11 @@ impl<'s, K: InfoKind<'s>> Front for InfoFront<'s, K> {
         Some(Callback(string.into()))
     }
 
+    fn is_buffer_source(&mut self, index: usize) -> bool {
+        let value = K::arg(&self.info, index);
+        value.is_array_buffer_view() || value.is_array_buffer() || value.is_shared_array_buffer()
+    }
+
     #[inline(always)]
     fn is_dictionary_like(&mut self, index: usize) -> bool {
         let value = K::arg(&self.info, index);

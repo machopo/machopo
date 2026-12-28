@@ -201,6 +201,8 @@ pub enum FromBrowser {
     Channel {
         end: DirectEnd<Channel>,
         grants: u64,
+        /// Whether a driver draws WebGL there: else no context is asked for.
+        webgl: bool,
     },
     /// The browser has told Viz this many of what it lets the process do
     /// (the numbered `SinkGrant`s): what it tells the renderer next may
@@ -222,6 +224,7 @@ pub struct RendererEnd {
     pub(crate) renderer: ChannelLink,
     pub(crate) end: DirectEnd<Channel>,
     pub(crate) channel: DirectChannel,
+    pub(crate) webgl: bool,
 }
 
 impl RendererEnd {
@@ -234,11 +237,12 @@ impl RendererEnd {
             renderer,
             end,
             channel,
+            webgl,
         } = self;
         send_over(
             &renderer,
             crate::control_channel::to_renderer::VIZ,
-            &FromBrowser::Channel { end, grants },
+            &FromBrowser::Channel { end, grants, webgl },
         )?;
         for _ in 0..TILE_REGIONS {
             renderer.grant_direct(channel, TILE_REGION_LEN);
@@ -284,6 +288,8 @@ struct State<P: Platform> {
     way: Way<P>,
     /// The number of the channel that came last: 0 before any.
     channel: u64,
+    /// Whether a driver draws WebGL at the other end of that.
+    webgl: bool,
     /// How many grants the browser told the renderer it told Viz.
     known: u64,
     /// How many the GPU process told the renderer it gave Viz.
@@ -332,6 +338,7 @@ impl<P: Platform> VizChannel<P> {
                 channel: 0,
                 known: 0,
                 acked: 0,
+                webgl: false,
                 granted: 0,
                 waiting: VecDeque::new(),
                 #[cfg(test)]
@@ -375,12 +382,13 @@ impl<P: Platform> VizChannel<P> {
         matches!(state.way, Way::Open(_)).then_some(state.channel)
     }
 
-    /// The number of the channel, once it is open: waits for it while the browser
-    /// hasn't said yet whether there is a GPU process, and not for another in place of
-    /// one that is over. Not on the IO thread, as [`Self::wait_region`].
-    pub fn wait_for_channel(&self) -> Option<u64> {
+    /// The number of the channel, once it is open, if a driver draws WebGL at its other
+    /// end: waits for it while the browser hasn't said yet whether there is a GPU process,
+    /// and not for another in place of one that is over. Not on the IO thread, as
+    /// [`Self::wait_region`].
+    pub fn wait_for_webgl(&self) -> Option<u64> {
         let state = self.come();
-        matches!(state.way, Way::Open(_)).then_some(state.channel)
+        (state.webgl && matches!(state.way, Way::Open(_))).then_some(state.channel)
     }
 
     /// Whether there is a GPU process for this one, though its channel may be
@@ -459,7 +467,7 @@ impl<P: Platform> VizChannel<P> {
     /// its process has gone. Once what is sent goes by the browser, no
     /// GPU process is started again, and the browser gives none: one that
     /// comes anyway is closed, and changes nothing.
-    pub fn connect(&self, link: Link<P>, grants: u64) -> u64 {
+    pub fn connect(&self, link: Link<P>, grants: u64, webgl: bool) -> u64 {
         let mut state = self.state();
         if matches!(state.way, Way::Browser(_)) {
             link.close();
@@ -467,6 +475,7 @@ impl<P: Platform> VizChannel<P> {
         }
         // One a GPU process started: never near the end of a `u64`.
         state.channel = state.channel.saturating_add(1);
+        state.webgl = webgl;
         if let Way::Open(before) = std::mem::replace(&mut state.way, Way::Open(link)) {
             before.close();
         }
@@ -799,7 +808,7 @@ mod tests {
         viz.send_sink(sink(true)).unwrap();
         viz.ack_retired(3).unwrap();
         assert_eq!(viz.waiting(), 2);
-        assert_eq!(viz.connect(link, 0), 1);
+        assert_eq!(viz.connect(link, 0, true), 1);
         assert_eq!(viz.waiting(), 0);
         viz.send_sink(sink(false)).unwrap();
         assert_eq!(viz.waiting(), 0, "nothing waits: it goes");
@@ -811,7 +820,7 @@ mod tests {
     #[test]
     fn what_is_sent_waits_till_the_gpu_process_has_the_grants_the_renderer_knows_of() {
         let (viz, link, read, _browser) = channel();
-        let channel = viz.connect(link, 0);
+        let channel = viz.connect(link, 0, true);
         viz.grants_up_to(2);
         viz.send_sink(sink(true)).unwrap();
         viz.granted(channel, 1);
@@ -859,7 +868,7 @@ mod tests {
         assert!(viz.is_to_gpu_process(), "one is coming");
         assert_eq!(to(0, 1), Err(SendError::Gone), "none has come");
         assert_eq!(to_webgl(0, 1), Err(SendError::Gone));
-        let first = viz.connect(link, 0);
+        let first = viz.connect(link, 0, true);
         assert_eq!(viz.open_channel(), Some(first));
         // Grants are the sinks' to wait for.
         viz.grants_up_to(1);
@@ -877,7 +886,7 @@ mod tests {
         assert!(viz.is_to_gpu_process(), "another is coming");
         assert_eq!(to(first, 3), Err(SendError::Gone));
         let (link, read_again, _browser_again) = ends();
-        let second = viz.connect(link, 0);
+        let second = viz.connect(link, 0, true);
         assert_eq!(viz.open_channel(), Some(second));
         assert_eq!(to(first, 4), Err(SendError::Gone));
         assert_eq!(to_webgl(first, 4), Err(SendError::Gone));
@@ -962,7 +971,7 @@ mod tests {
     fn once_no_gpu_process_runs_what_is_sent_goes_by_the_browser_at_once() {
         let viz = VizChannel::<Local>::new();
         let (link, closed) = ends_noting_their_end();
-        let channel = viz.connect(link, 0);
+        let channel = viz.connect(link, 0, true);
         viz.grants_up_to(1);
         viz.send_sink(sink(true)).unwrap();
         viz.ack_retired(2).unwrap();
@@ -1000,7 +1009,7 @@ mod tests {
         browser.grant_to_peer(TILE_REGION_LEN);
         assert!(answer(&answered), "a region of the channel to the browser");
         let (link, closed) = ends_noting_their_end();
-        assert_eq!(viz.connect(link, 0), 0);
+        assert_eq!(viz.connect(link, 0, true), 0);
         closed
             .recv_timeout(TIMEOUT)
             .expect("the channel that came is closed");
@@ -1009,19 +1018,23 @@ mod tests {
         assert_eq!(next(&read), Read::Sink(true));
     }
 
-    /// Whoever asks for the number of the channel is told that of the first that comes, or
-    /// that none does: it doesn't wait for the next.
+    /// Whoever draws WebGL is told the number of the first channel that comes, or that none
+    /// does, or that no driver draws it there: it doesn't wait for the next.
     #[test]
     fn the_first_channel_is_waited_for() {
-        for comes in ["a channel", "none", "the browser's"] {
+        for comes in ["a channel", "one without", "none", "the browser's"] {
             let (viz, link, _read, _browser) = channel();
             let (answer, answered) = mpsc::channel();
             let waiting = viz.clone();
-            std::thread::spawn(move || answer.send(waiting.wait_for_channel()));
+            std::thread::spawn(move || answer.send(waiting.wait_for_webgl()));
             viz.until_one_waits_for_the_channel();
             assert!(answered.try_recv().is_err());
             let number = match comes {
-                "a channel" => Some(viz.connect(link, 0)),
+                "a channel" => Some(viz.connect(link, 0, true)),
+                "one without" => {
+                    viz.connect(link, 0, false);
+                    None
+                }
                 "none" => {
                     viz.gone(0);
                     None
@@ -1032,11 +1045,7 @@ mod tests {
                 }
             };
             assert_eq!(answered.recv_timeout(TIMEOUT), Ok(number), "{comes}");
-            assert_eq!(
-                viz.wait_for_channel(),
-                number,
-                "{comes}: it is known by now"
-            );
+            assert_eq!(viz.wait_for_webgl(), number, "{comes}: it is known by now");
         }
     }
 
@@ -1045,7 +1054,7 @@ mod tests {
         let (viz, link, _read, browser) = channel();
         browser.grant(TILE_REGION_LEN);
         let answered = asked_for_a_region(&viz);
-        viz.connect(link, 0);
+        viz.connect(link, 0, true);
         assert!(answer(&answered), "a region of the channel that came");
     }
 
@@ -1108,7 +1117,7 @@ mod tests {
         assert_eq!(viz.ack_retired(1), Err(SendError::Gone));
         // One comes after all: what is sent goes, as the GPU process has
         // the grants.
-        let channel = viz.connect(link, 0);
+        let channel = viz.connect(link, 0, true);
         viz.granted(channel, 1);
         viz.ack_retired(2).unwrap();
         viz.gone(channel);
@@ -1124,7 +1133,7 @@ mod tests {
     #[test]
     fn a_channel_in_place_of_another_counts_its_grants_again() {
         let (viz, first, read_first, _browser_first) = channel();
-        let before = viz.connect(first, 0);
+        let before = viz.connect(first, 0, true);
         viz.grants_up_to(5);
         viz.granted(before, 5);
         viz.ack_retired(1).unwrap();
@@ -1138,7 +1147,7 @@ mod tests {
         // The GPU process started again has three of the process's grants:
         // what is sent waits for all three, by the new channel's count,
         // after the latest ack, which the grants may retire sinks as of.
-        let again = viz.connect(second, 3);
+        let again = viz.connect(second, 3, true);
         assert_eq!((before, again, viz.channel()), (1, 2, 2));
         assert_eq!(
             viz.waiting(),

@@ -520,6 +520,8 @@ pub struct ElementData {
     pub(crate) canvas_context: Member<crate::CanvasRenderingContext2d>,
     /// A `<canvas>`'s bitmaprenderer context, from `getContext("bitmaprenderer")` (`canvas`).
     pub(crate) bitmap_renderer: Member<crate::ImageBitmapRenderingContext>,
+    /// A `<canvas>`'s WebGL context, from `getContext("webgl")` (`webgl`).
+    pub(crate) webgl_context: Member<crate::WebGlRenderingContext>,
     /// A `<canvas>`'s placeholder receiver, from `transferControlToOffscreen()` (`canvas`).
     pub(crate) canvas_placeholder: Member<crate::CanvasPlaceholder>,
     /// Its listeners and observers', made at the first.
@@ -613,6 +615,7 @@ impl<'gc> Cx<'_, 'gc> {
                 resize_observations: None,
                 canvas_context: None,
                 bitmap_renderer: None,
+                webgl_context: None,
                 canvas_placeholder: None,
                 script: None,
                 sheet: None,
