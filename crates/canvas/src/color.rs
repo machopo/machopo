@@ -109,7 +109,7 @@ mod tests {
     use super::*;
 
     const SRGB: PredefinedColorSpace = PredefinedColorSpace::Srgb;
-    const P3: PredefinedColorSpace = PredefinedColorSpace::DisplayP3;
+    const VIVID: PredefinedColorSpace = PredefinedColorSpace::DisplayP3;
 
     fn converted(
         pixel: [u8; 4],
@@ -135,7 +135,7 @@ mod tests {
         };
         // Of the darkest a step is the most of a byte.
         let all: Vec<u8> = (0..24).chain([40, 77, 128, 200, 254, 255]).collect();
-        for (from, to) in [(SRGB, P3), (P3, SRGB)] {
+        for (from, to) in [(SRGB, VIVID), (VIVID, SRGB)] {
             for &red in &all {
                 for &green in &all {
                     for &blue in &all {
@@ -164,19 +164,19 @@ mod tests {
     fn a_color_that_there_is_not_is_the_nearest() {
         // What Chrome shows of it on a screen of sRGB.
         assert_eq!(
-            converted([204, 77, 51, 255], false, P3, SRGB),
+            converted([204, 77, 51, 255], false, VIVID, SRGB),
             [221, 64, 37, 255]
         );
         assert_eq!(
-            converted([255, 0, 0, 255], false, P3, SRGB),
+            converted([255, 0, 0, 255], false, VIVID, SRGB),
             [255, 0, 0, 255]
         );
         assert_eq!(
-            converted([0, 255, 0, 255], false, P3, SRGB),
+            converted([0, 255, 0, 255], false, VIVID, SRGB),
             [0, 255, 0, 255]
         );
         assert_eq!(
-            converted([255, 0, 0, 255], false, SRGB, P3),
+            converted([255, 0, 0, 255], false, SRGB, VIVID),
             [234, 51, 35, 255]
         );
     }
@@ -185,7 +185,7 @@ mod tests {
     fn a_gray_is_the_same_in_both() {
         for gray in 0..=255 {
             let pixel = [gray, gray, gray, 255];
-            for (from, to) in [(SRGB, P3), (P3, SRGB), (SRGB, SRGB), (P3, P3)] {
+            for (from, to) in [(SRGB, VIVID), (VIVID, SRGB), (SRGB, SRGB), (VIVID, VIVID)] {
                 assert_eq!(converted(pixel, false, from, to), pixel);
             }
         }
@@ -194,16 +194,19 @@ mod tests {
     #[test]
     fn what_is_multiplied_by_its_alpha_is_so_after() {
         assert_eq!(
-            converted([255, 0, 0, 128], false, SRGB, P3),
+            converted([255, 0, 0, 128], false, SRGB, VIVID),
             [234, 51, 35, 128]
         );
         // Half of each.
         assert_eq!(
-            converted([128, 0, 0, 128], true, SRGB, P3),
+            converted([128, 0, 0, 128], true, SRGB, VIVID),
             [117, 26, 18, 128]
         );
-        assert_eq!(converted([9, 9, 9, 0], true, SRGB, P3), [0; 4]);
+        assert_eq!(converted([9, 9, 9, 0], true, SRGB, VIVID), [0; 4]);
         // They stay as they are, though no color is so much of its alpha.
-        assert_eq!(converted([200, 0, 0, 100], true, P3, P3), [200, 0, 0, 100]);
+        assert_eq!(
+            converted([200, 0, 0, 100], true, VIVID, VIVID),
+            [200, 0, 0, 100]
+        );
     }
 }

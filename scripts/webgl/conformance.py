@@ -125,14 +125,25 @@ def pages(tests: Path, version: int) -> list[str]:
     return found
 
 
-def expected_failures(text: str, version: int) -> set[str]:
-    """The pages in `expected.txt`'s `text` that are for this version."""
-    failures = set()
-    for line in text.splitlines():
-        page, *versions = line.split("#", 1)[0].split() or [""]
-        if page and (not versions or str(version) in versions):
-            failures.add(page)
-    return failures
+class Expected:
+    """What `text`, `expected.txt`'s, has of this version's pages."""
+
+    def __init__(self, text: str, version: int) -> None:
+        # Pages, and folders with all that is in them.
+        self.fail: set[str] = set()
+        # Those that some GPUs' drivers do right.
+        self.may_pass: set[str] = set()
+        for line in text.splitlines():
+            path, *more = line.split("#", 1)[0].split() or [""]
+            versions = [word for word in more if word != "?"]
+            if path and (not versions or str(version) in versions):
+                (self.may_pass if "?" in more else self.fail).add(path)
+
+    def is_as_expected(self, page: str, is_ok: bool) -> bool:
+        of = {page} | {page[:at + 1] for at, letter in enumerate(page) if letter == "/"}
+        if of & self.may_pass:
+            return True
+        return is_ok != bool(of & self.fail)
 
 
 # --- what is served -----------------------------------------------------------
@@ -346,7 +357,7 @@ def run_pages(asked: list[str], results: Path, browsers: list[Browser]) -> list[
     return [done[page] for page in asked]
 
 
-def report(said: list[Said], expected: set[str]) -> tuple[list[str], bool]:
+def report(said: list[Said], expected: Expected) -> tuple[list[str], bool]:
     """What there is to say of them, and whether all is as `expected`."""
     lines, folders = [], {}
     is_expected = True
@@ -354,7 +365,7 @@ def report(said: list[Said], expected: set[str]) -> tuple[list[str], bool]:
         folder = "/".join(one.page.split("/")[:2])
         passed, all_of_it = folders.get(folder, (0, 0))
         folders[folder] = (passed + one.is_ok(), all_of_it + 1)
-        if one.is_ok() == (one.page in expected):
+        if not expected.is_as_expected(one.page, one.is_ok()):
             is_expected = False
             why = "passes, and is in expected.txt" if one.is_ok() else one.cut_short or one.messages[0].split("\n")[0]
             lines.append(f"{one.page}: {why[:200]}")
@@ -388,7 +399,7 @@ def main(asked: list[str], version: int, browser: str, profile: str, build: bool
     except Problem as problem:
         print(problem)
         return 2
-    expected = expected_failures(EXPECTED.read_text(encoding="utf-8"), version) if binary else set()
+    expected = Expected(EXPECTED.read_text(encoding="utf-8") if binary else "", version)
     lines, is_expected = report(said, expected)
     print("\n".join(lines))
     passed = sum(one.is_ok() for one in said)

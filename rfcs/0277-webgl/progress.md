@@ -27,7 +27,7 @@
 | 3d query、sync、transform feedback | 完成 | 2026-12-29 |
 | 3e WebGL 2 的擴充 | 完成 | 2026-12-29 |
 | 3f 畫布和 texture 的 `display-p3` | 完成 | 2026-12-29 |
-| 3g Khronos 的 WebGL 2 測試，沒過的修好或說明 | | |
+| 3g Khronos 的 WebGL 2 測試，沒過的修好或說明 | 完成 | 2026-12-29 |
 | 3h fuzz、文件，整段的檢查 | | |
 | 4 `OffscreenCanvas` 和 worker | | |
 | 5 預設打開 | | |
@@ -551,3 +551,20 @@
 **Khronos 的測試**：它的 texture 頁面會用 `unpackColorSpace` 的兩種值各跑一次（圖片、影片、canvas、`ImageData`、`ImageBitmap`）。WebGL 1 一樣過 971 頁裡的 937 頁。WebGL 2 的 `conformance` 的 `context`、`textures` 和 `conformance2` 的 `canvas`、`context`、`samplers`、`textures` 是 1,115 頁過 956 頁；沒過的 159 頁都不是顏色：SVG 的圖片、用 `OffscreenCanvas` 的 WebGL 當來源的、`exif-orientation`、`immutable-tex-render-feedback`、`tex-image-10bpc`，原因在 2g 和 3c 說過。
 
 **mutation test**：49 條，都在 overlay 裡跑，`viz` 的在 Radeon 和 lavapipe 上都跑。第一輪抓到 43 條。3 條補了測試（最暗的幾級顏色有沒有取最近的、半透明的畫布讀回來時換算前要不要先除以 alpha），抓到了。2 條沒抓到，結果是 shader 要改：顏色比 alpha 大時（網頁拿來做發光的效果，會加在底下的東西上），原本切到和 alpha 一樣大，光就沒了；現在留著，Skia 也是這樣。剩的 1 條是一樣的程式：alpha 是 0 時改除以多小的數，結果都一樣。
+
+### 3g：Khronos 的 WebGL 2 測試（2026-12-29，同一台）
+
+整套在兩個驅動上各跑一次，都是 debug 的 machopo：Radeon 上 2,865 頁過 2,684 頁（8 分鐘，8 個 machopo），lavapipe 上過 2,682 頁（14 分鐘，7 個）。修好下面的錯之後，lavapipe 上重跑兩個版本的 `extensions` 和 `textures/misc`，差的那一頁過了；Radeon 上重跑 WebGL 1 整套（971 頁過 937 頁，和之前一樣）和 WebGL 2 有關的 1,371 頁，沒過的都在清單裡。`conformance2` 的 `glsl3`（60 頁）、`wasm`（19 頁）和 `deqp` 的八百多頁是第一次跑全部。
+
+| 沒過的 | 頁數 | 原因 |
+| --- | --- | --- |
+| `OffscreenCanvas` 的 WebGL | 98 | 第 4 段：兩個 `offscreencanvas` 的目錄 20 頁、兩個 `webgl_canvas` 的目錄 76 頁、另外 2 頁 |
+| SVG 檔的 `<img>` 當 texture | 78 | 原本就沒有（2d 說過） |
+| `exif-orientation`、`shader-with-double-underscore` | 2 | 2g 說過 |
+| `immutable-tex-render-feedback`、`tex-image-10bpc` | 2 | 3c 說過 |
+| `deqp` 的 `unary_operator_00` | 1 | `mediump uint` 的 `-x`：測試要的是 32 位元的數字，Mesa 給的不一樣，應該是用 16 位元算【推論】。Chrome 160 在這台上是同樣的 16 項沒過，Chromium 的清單也列著幾張 AMD 的顯示卡 |
+| `webgl-stencil-texturing`（只有 lavapipe） | 1 | lavapipe 讀不完整的 texture 的 stencil 時給 1，要 0。Chrome 160 用 lavapipe 時一樣沒過 |
+
+**找到的問題**（lavapipe 上才看得到，它的 cube map 可以比 2D 的 texture 大）：壓縮的 texture 太大時，`webgl` 拿兩種上限裡大的那個比，沒看出太大，後面才因為資料太多說 `OUT_OF_MEMORY`；要的是 `INVALID_VALUE`。改成照種類看它自己的上限，弄壞它的 5 種改法都有測試抓到。
+
+**工具**：`expected.txt` 的一行可以是整個目錄（結尾是 `/`），也可以是只有某些驅動不過的頁面（`?`）。

@@ -459,8 +459,9 @@
   - frame 畫完放不上 dmabuf 時（ioctl 失敗），之後每個 frame 都在 GPU process 的 `CrGpuMain` 等 GPU 畫完才交給 Browser（記一行 error）。
   - buffer 的 modifier 只照 compositor 預設的清單挑，不照每個 surface 的 dmabuf feedback 換：挑到螢幕硬體讀不了的那種時，全螢幕的內容 compositor 每個 frame 還要再合成一次，不能直接送上螢幕（畫面是對的，多用一點 GPU）。在 AMD 的內顯（Radeon 890M）、GNOME 上量到的。
 - WebGL 預設關著（`--webgl gpu` 打開），還沒有做完：
-  - 網頁有 WebGL 1 的 context（`webgl`、`experimental-webgl`），緩衝區、shader 和 program、texture、framebuffer、renderbuffer、`readPixels`，設定怎麼畫的（混色、深度、stencil、裁切這些），和 WebGL 1 的擴充都有；有哪些擴充看顯示卡和驅動。`EXT_disjoint_timer_query` 不給網頁（讓網頁很準地量 GPU 畫了多久，可以推出別的網頁在做什麼；Firefox 和 WebKit 也不給，Chrome 給）。
-  - WebGL 2（`webgl2`）只做了一部分：有和 WebGL 1 一樣的那些、GLSL ES 3.00 的 shader、整數和不是正方形的矩陣、一次畫很多個、vertex array、畫到好幾張、緩衝區互相複製和讀回來、uniform block、3D 和陣列的 texture、WebGL 2 的 texture 格式、從緩衝區填 texture、sampler、分成讀和畫的 framebuffer、`blitFramebuffer`、一個像素取樣好幾次的 renderbuffer、讀到緩衝區裡、query、sync、transform feedback，和 WebGL 2 的擴充。`EXT_disjoint_timer_query_webgl2` 不給（和 WebGL 1 的一樣）；`OVR_multiview2` 只有 VR 用得到，和兩個還是草案的（`WEBGL_draw_instanced_base_vertex_base_instance`、`WEBGL_multi_draw_instanced_base_vertex_base_instance`）都沒有做。圖片一律先解成每個顏色 8 位元，當 `RGB10_A2`、`RGBA16F` 的 texture 時也是：10 或 16 位元的 PNG 少掉多的那些（Chrome 留著）。
+  - 頁面的 `<canvas>` 有 WebGL 1 和 2 的 context（`webgl`、`experimental-webgl`、`webgl2`），規範裡的函式和核准的擴充都有，少了的列在下面；有哪些擴充看顯示卡和驅動。
+  - 沒有的擴充：`EXT_disjoint_timer_query`、`EXT_disjoint_timer_query_webgl2` 不給網頁（讓網頁很準地量 GPU 畫了多久，可以推出別的網頁在做什麼；Firefox 和 WebKit 也不給，Chrome 給）。`OVR_multiview2` 只有 VR 用得到，和兩個還是草案的（`WEBGL_draw_instanced_base_vertex_base_instance`、`WEBGL_multi_draw_instanced_base_vertex_base_instance`）都沒有做。
+  - 圖片一律先解成每個顏色 8 位元，當 `RGB10_A2`、`RGBA16F` 的 texture 時也是：10 或 16 位元的 PNG 少掉多的那些（Chrome 留著）。
   - `OffscreenCanvas` 和 worker 裡沒有 WebGL。
   - 圖片、canvas、影片當 texture 時，像素在 renderer 裡用 CPU 準備好再送給 GPU process：1080p 的影片每張約 10 ms，4K 約 22 ms，網頁的 script 等著（Chrome 在 GPU 上直接複製，不到 1 ms）；反過來 `drawImage`、`toDataURL` 這些讀 WebGL 的 canvas 時也要等 GPU 畫完、讀回來。`<img>` 顯示的是 SVG 檔時不收，是 `INVALID_VALUE`（和 `drawImage` 一樣當成沒有圖）。
   - `display-p3` 的畫布（`drawingBufferColorSpace`）顯示和讀回來時換算成 sRGB，比 sRGB 鮮豔的顏色變成最接近的，因為視窗是 sRGB。`ImageBitmap` 裡面一律是 sRGB，所以 `display-p3` 的畫布或 `ImageData` 先變成 `ImageBitmap`、再變成 `display-p3` 的 texture 時，鮮豔的顏色也沒了（直接變成 texture 的不會）。沒有 `drawingBufferFormat` 和 `drawingBufferStorage()`：畫布一律是每個顏色 8 位元。`WebGLObject` 沒有 `label`：Khronos 的 IDL 有，Chrome、Firefox 和 WebKit 都還沒有。

@@ -573,17 +573,29 @@ impl Context {
         sent.ok_or(gl::INVALID_OPERATION)
     }
 
+    /// How wide and high a texture of `target` can be, or the one that `target` is a side of.
+    pub(crate) fn largest_side(&self, target: u32) -> i32 {
+        match target {
+            gl::TEXTURE_CUBE_MAP
+            | gl::TEXTURE_CUBE_MAP_POSITIVE_X..=gl::TEXTURE_CUBE_MAP_NEGATIVE_Z => {
+                self.limits.max_cube_map_texture_size
+            }
+            gl::TEXTURE_3D => {
+                let limits = self.limits_2.as_ref();
+                limits.map_or(0, |limits| limits.max_3d_texture_size)
+            }
+            _ => self.limits.max_texture_size,
+        }
+    }
+
     /// How large `place` is. None if no texture is so large, or a side of it is less than 0,
     /// which ANGLE finds: there are no pixels to look for then.
     pub(crate) fn size_of(&self, place: &Place) -> Option<[usize; 3]> {
-        let limits = &self.limits;
-        let flat = limits
-            .max_texture_size
-            .max(limits.max_cube_map_texture_size);
-        let [side, layers] = match (&self.limits_2, place.target) {
-            (Some(limits), gl::TEXTURE_3D) => [limits.max_3d_texture_size; 2],
-            (Some(limits), gl::TEXTURE_2D_ARRAY) => [flat, limits.max_array_texture_layers],
-            _ => [flat, 1],
+        let side = self.largest_side(place.target);
+        let layers = match (&self.limits_2, place.target) {
+            (_, gl::TEXTURE_3D) => side,
+            (Some(limits), gl::TEXTURE_2D_ARRAY) => limits.max_array_texture_layers,
+            _ => 1,
         };
         let of = |size: i32, most| {
             let size = Some(size).filter(|size| *size <= most)?;

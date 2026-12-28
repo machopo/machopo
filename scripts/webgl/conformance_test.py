@@ -75,9 +75,19 @@ class Lists(unittest.TestCase):
             conformance.pages(tests, 1)
 
     def test_what_is_expected_to_fail(self) -> None:
-        text = "# Why.\na.html\nb.html 1\n\nc.html 2 # and why\nd.html 1 2\n"
-        self.assertEqual(conformance.expected_failures(text, 1), {"a.html", "b.html", "d.html"})
-        self.assertEqual(conformance.expected_failures(text, 2), {"a.html", "c.html", "d.html"})
+        text = "# Why.\na.html\nb.html 1\n\nc.html 2 # and why\nd.html 1 2\ne/f/ 2\ng.html ?\nh/ 1 ?\n"
+        pages = ["a.html", "b.html", "c.html", "d.html", "e/f/i.html", "e/f/g/i.html", "e/fi.html", "e/a.html",
+                 "i/e/f/i.html"]
+        for version, fail in [(1, ["a.html", "b.html", "d.html"]),
+                              (2, ["a.html", "c.html", "d.html", "e/f/i.html", "e/f/g/i.html"])]:
+            expected = conformance.Expected(text, version)
+            for page in pages:
+                self.assertEqual(expected.is_as_expected(page, False), page in fail, page)
+                self.assertEqual(expected.is_as_expected(page, True), page not in fail, page)
+            for is_ok in [False, True]:
+                self.assertTrue(expected.is_as_expected("g.html", is_ok))
+            self.assertTrue(expected.is_as_expected("h/a.html", True))
+            self.assertEqual(expected.is_as_expected("h/a.html", False), version == 1)
 
 
 class Serving(unittest.TestCase):
@@ -198,9 +208,9 @@ class Pages(unittest.TestCase):
     def test_what_isnt_as_expected_is_said(self) -> None:
         ok = conformance.Said("a/b/ok.html", passed=1)
         wrong = conformance.Said("a/b/wrong.html", failed=1, messages=["why\nand more"])
-        lines, is_expected = conformance.report([ok, wrong], {"a/b/wrong.html"})
+        lines, is_expected = conformance.report([ok, wrong], conformance.Expected("a/b/wrong.html", 1))
         self.assertEqual((lines, is_expected), ([f"{'a/b':36} 1 of 2"], True))
-        lines, is_expected = conformance.report([ok, wrong], {"a/b/ok.html"})
+        lines, is_expected = conformance.report([ok, wrong], conformance.Expected("a/b/ok.html", 1))
         self.assertFalse(is_expected)
         self.assertEqual(lines[:2], ["a/b/ok.html: passes, and is in expected.txt", "a/b/wrong.html: why"])
 

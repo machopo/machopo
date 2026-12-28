@@ -377,6 +377,7 @@ fn no_pixels_are_looked_for_of_what_is_too_large() {
         (SPACE, [256, 1, 1], false),
         (SPACE, [257, 1, 1], true),
         (SPACE, [1, 257, 1], true),
+        (SPACE, [1, 1, 256], false),
         (SPACE, [1, 1, 257], true),
         (LAYERS, [2048, 1, 1], false),
         (LAYERS, [2049, 1, 1], true),

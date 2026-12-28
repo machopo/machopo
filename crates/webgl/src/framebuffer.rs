@@ -349,15 +349,7 @@ impl Context {
     /// Whether a texture of `target` can have a `level`: each is half as large as the one
     /// before, and the last a pixel.
     fn is_level(&self, target: u32, level: i32) -> bool {
-        let largest = match target {
-            gl::TEXTURE_CUBE_MAP => self.limits.max_cube_map_texture_size,
-            gl::TEXTURE_3D => {
-                let limits = self.limits_2.as_ref();
-                limits.map_or(0, |limits| limits.max_3d_texture_size)
-            }
-            _ => self.limits.max_texture_size,
-        };
-        let last = largest.checked_ilog2().unwrap_or(0);
+        let last = self.largest_side(target).checked_ilog2().unwrap_or(0);
         u32::try_from(level).is_ok_and(|level| level <= last)
     }
 

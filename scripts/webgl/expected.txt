@@ -1,48 +1,41 @@
 # The pages of Khronos' WebGL tests that machopo doesn't pass, each under why.
 # `python3 scripts/test.py webgl` fails if another page does, and says which of
-# these pass. A line is a page's path, and the versions of WebGL it is for if it
-# isn't both: `conformance/a/b.html 1`.
+# these pass. A line is a page's path, or that of a folder, all of whose pages
+# it is for, with a `/` at its end. After it are the versions of WebGL it is for
+# if it isn't both, and `?` if some GPUs' drivers do pass it:
+# `conformance/a/b.html 1 ?`.
 
 # An `OffscreenCanvas` has no WebGL yet.
-conformance/offscreencanvas/context-attribute-preserve-drawing-buffer.html
-conformance/offscreencanvas/context-creation-worker.html
-conformance/offscreencanvas/context-creation.html
-conformance/offscreencanvas/context-lost-restored-worker.html
-conformance/offscreencanvas/context-lost-restored.html
-conformance/offscreencanvas/context-lost-worker.html
-conformance/offscreencanvas/context-lost.html
-conformance/offscreencanvas/methods-worker.html
-conformance/offscreencanvas/methods.html
-conformance/offscreencanvas/offscreencanvas-resize.html
-conformance/offscreencanvas/offscreencanvas-timer-query.html
-conformance/offscreencanvas/offscreencanvas-transfer-image-bitmap.html
+conformance/offscreencanvas/
 conformance/textures/misc/origin-clean-conformance-offscreencanvas.html
-conformance/textures/webgl_canvas/tex-2d-alpha-alpha-unsigned_byte.html
-conformance/textures/webgl_canvas/tex-2d-luminance-luminance-unsigned_byte.html
-conformance/textures/webgl_canvas/tex-2d-luminance_alpha-luminance_alpha-unsigned_byte.html
-conformance/textures/webgl_canvas/tex-2d-rgb-rgb-unsigned_byte.html
-conformance/textures/webgl_canvas/tex-2d-rgb-rgb-unsigned_short_5_6_5.html
-conformance/textures/webgl_canvas/tex-2d-rgba-rgba-unsigned_byte.html
-conformance/textures/webgl_canvas/tex-2d-rgba-rgba-unsigned_short_4_4_4_4.html
-conformance/textures/webgl_canvas/tex-2d-rgba-rgba-unsigned_short_5_5_5_1.html
+conformance/textures/webgl_canvas/
+conformance2/offscreencanvas/
+conformance2/textures/misc/origin-clean-conformance-offscreencanvas.html
+conformance2/textures/webgl_canvas/
 
 # An `<img>` of an SVG file has no pixels to give: a canvas doesn't draw it
 # either.
 conformance/textures/misc/tex-image-svg-image-no-natural-width-and-height.html
 conformance/textures/misc/texture-upload-size.html
-conformance/textures/svg_image/tex-2d-alpha-alpha-unsigned_byte.html
-conformance/textures/svg_image/tex-2d-luminance-luminance-unsigned_byte.html
-conformance/textures/svg_image/tex-2d-luminance_alpha-luminance_alpha-unsigned_byte.html
-conformance/textures/svg_image/tex-2d-rgb-rgb-unsigned_byte.html
-conformance/textures/svg_image/tex-2d-rgb-rgb-unsigned_short_5_6_5.html
-conformance/textures/svg_image/tex-2d-rgba-rgba-unsigned_byte.html
-conformance/textures/svg_image/tex-2d-rgba-rgba-unsigned_short_4_4_4_4.html
-conformance/textures/svg_image/tex-2d-rgba-rgba-unsigned_short_5_5_5_1.html
+conformance/textures/svg_image/
+conformance2/textures/svg_image/
 
 # `createImageBitmap`'s `imageOrientation: "none"` gives the pixels as the file
 # has them, as WPT has it; browsers take it as `"from-image"`.
 conformance/textures/misc/exif-orientation.html
 
+# A picture is decoded to 8 bits a color, whatever its file has.
+conformance2/textures/misc/tex-image-10bpc.html
+
 # ANGLE and the driver answer otherwise than the page expects, in Chrome too.
 conformance/extensions/angle-instanced-arrays-out-of-bounds.html
 conformance/glsl/misc/shader-with-double-underscore.html
+conformance2/textures/misc/immutable-tex-render-feedback.html
+
+# Mesa's drivers have another number for `-x` of a `mediump uint` than the page
+# has, which means one of 32 bits. In Chrome too.
+deqp/functional/gles3/shaderoperator/unary_operator_00.html ?
+
+# lavapipe, Mesa's driver that draws with the CPU, has ones for the stencil of a
+# texture that isn't complete. In Chrome too.
+conformance2/extensions/webgl-stencil-texturing.html ?

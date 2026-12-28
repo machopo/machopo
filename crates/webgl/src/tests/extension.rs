@@ -807,6 +807,39 @@ fn blocks_that_no_texture_has_go_without() {
     assert_eq!(errors(&mut context), [gl::INVALID_ENUM]);
 }
 
+/// Those of a cube may be larger than others, or smaller. ANGLE finds what is wrong with the
+/// size, which comes before that there is too much of it.
+#[test]
+fn a_side_is_as_large_as_there_can_be_of_its_kind() {
+    const SIDE: u32 = gl::TEXTURE_CUBE_MAP_NEGATIVE_Z;
+    let blocks = vec![1; 4096 / 4 * 8];
+    for (of_cubes, wanted) in [(4096, ["[0]", "8192 from 1 to 1"]), (1024, ["[0]", "[0]"])] {
+        let mut created = created();
+        created.limits.max_cube_map_texture_size = of_cubes;
+        let gpu = Fake::default();
+        let near = Box::new(gpu.clone());
+        let mut context = Context::new(near, WebGlVersion::One, created, ATTRIBUTES, CANVAS);
+        let s3tc = Extension::WebglCompressedTextureS3tc;
+        assert_eq!(context.enable_extension(s3tc.name()), Some(s3tc));
+        let its = [FLAT, gl::TEXTURE_CUBE_MAP].map(|target| {
+            let texture = context.create_texture();
+            assert!(context.bind_texture(target, Some(&texture)));
+            texture
+        });
+        context.send();
+        gpu.told();
+        for target in [FLAT, SIDE] {
+            let place = flat(target, 0, 4096, 4);
+            context.compressed_tex_image(place, 0x83F0, 0, in_blocks(&blocks));
+        }
+        context.send();
+        let wanted =
+            wanted.map(|blocks| format!("CompressedTexImage 0 0x83f0 [4096, 4, 1] 0 {blocks}"));
+        assert_eq!(gpu.told(), wanted);
+        drop(its);
+    }
+}
+
 #[test]
 fn many_blocks_go_in_pieces() {
     let (mut context, gpu, _its) = with_texture(&[Extension::ExtTextureCompressionBptc]);
