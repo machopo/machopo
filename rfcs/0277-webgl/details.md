@@ -182,6 +182,15 @@ A 的兩個地方要小心：
 
 - Chromium 的 IDL 裡，WebGL 1 約 141 個函式、296 個常數，WebGL 2 另外約 88 個和 263 個。`gl_angle` 現在約有 45 個 OpenGL 函式。
 - Chromium 登記的擴充：WebGL 1 有 39 個，WebGL 2 有 40 個左右（含兩個草案）。大多只是打開 ANGLE 的一個開關、多幾個常數。自己有函式的約 15 個：`ANGLE_instanced_arrays`、`OES_vertex_array_object`、`WEBGL_draw_buffers`、`WEBGL_multi_draw`、`WEBGL_lose_context`、`WEBGL_debug_shaders`、`OES_draw_buffers_indexed`、`EXT_disjoint_timer_query` 等。
+- **網頁問哪些**（2026-12-28，headless 的 Chrome 160，載入後 20 秒）：四個用 WebGL 1 的頁面，MapLibre 的示範地圖和 Google 地圖本來就是，Babylon.js 的 playground 和水族箱是不給 WebGL 2 時的樣子。
+
+| | WebGL 1 的 39 個裡 |
+| --- | --- |
+| 問了，也拿到 | `ANGLE_instanced_arrays`、`EXT_blend_minmax`、`EXT_color_buffer_half_float`、`EXT_disjoint_timer_query`、`EXT_float_blend`、`EXT_frag_depth`、`EXT_sRGB`、`EXT_shader_texture_lod`、`EXT_texture_compression_bptc`、`EXT_texture_filter_anisotropic`、`OES_element_index_uint`、`OES_standard_derivatives`、`OES_texture_float`、`OES_texture_float_linear`、`OES_texture_half_float`、`OES_texture_half_float_linear`、`OES_vertex_array_object`、`WEBGL_blend_func_extended`、`WEBGL_compressed_texture_s3tc`、`WEBGL_compressed_texture_s3tc_srgb`、`WEBGL_debug_renderer_info`、`WEBGL_depth_texture`、`WEBGL_draw_buffers` |
+| 問了，這台上沒有 | `KHR_parallel_shader_compile`、`WEBGL_compressed_texture_astc`、`_etc`、`_etc1`、`_pvrtc` |
+| 沒有問 | `EXT_clip_control`、`EXT_depth_clamp`、`EXT_polygon_offset_clamp`、`EXT_texture_compression_rgtc`、`EXT_texture_mirror_clamp_to_edge`、`OES_fbo_render_mipmap`、`WEBGL_color_buffer_float`、`WEBGL_debug_shaders`、`WEBGL_lose_context`、`WEBGL_multi_draw`、`WEBGL_polygon_mode` |
+
+- **量 GPU 時間的那一個誰給**：Chromium 給（`gpu_driver_bug_list.json` 的 256，「有 site isolation 的平台」）；Firefox 要 `webgl.enable-privileged-extensions`；WebKit 的 `WebGLTimerQueriesEnabled` 預設是關的。MapLibre、Babylon.js、deck.gl 都拿了它，20 秒裡沒有開始過一次量測。
 
 ## Khronos 的 WebGL 測試
 
