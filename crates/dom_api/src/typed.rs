@@ -28,6 +28,7 @@ use dom::{
     StrRef, TargetRef, TargetRoot, TraversalRoot, names,
 };
 use elise::{Gc, HeapType, JsEdge, Persistent};
+use smallvec::SmallVec;
 
 use crate::ApiCx;
 
@@ -1096,6 +1097,17 @@ pub trait Front: DictFront {
         const { assert!(Self::STUBS, "a front end with no stubs reaches one") };
         let _ = index;
         unreachable!("a front end binding a member with a union reads it")
+    }
+    /// Argument `index` as a [`NumberList`]: an array of its own type, validated as
+    /// `[AllowShared]` without copying it yet ([`OpFront::copy_number_list`] does), or what
+    /// any other object is as a sequence.
+    fn number_list_arg<T: ListNumber>(
+        &mut self,
+        index: usize,
+    ) -> Option<NumberListTaken<Self::Any, T>> {
+        const { assert!(Self::STUBS, "a front end with no stubs reaches one") };
+        let _ = index;
+        unreachable!("a front end binding a member taking a list of numbers reads it")
     }
     /// Argument `index` as `(CSSOMString or BufferSource)` for `new FontFace`:
     /// buffer objects are validated as fixed, unshared `BufferSource` without
@@ -2351,6 +2363,14 @@ pub trait OpFront: FrontTypes {
         const { assert!(Self::STUBS, "a front end with no stubs reaches one") };
         let _ = value;
         unreachable!("a front end binding a member taking a BufferSource reads it")
+    }
+
+    /// As [`OpFront::copy_buffer_source`], the numbers of an array that
+    /// [`Front::number_list_arg`] took.
+    fn copy_number_list<T: ListNumber>(&mut self, array: Self::Any) -> NumberVec<T> {
+        const { assert!(Self::STUBS, "a front end with no stubs reaches one") };
+        let _ = array;
+        unreachable!("a front end binding a member taking a list of numbers reads it")
     }
 
     /// `edge` (a new timer's) made to refer to the rest arguments `rest`
@@ -6864,6 +6884,91 @@ impl ArgType for BufferDataOrSize {
     }
 }
 
+/// WebGL's `Float32List` and `Int32List`: `([AllowShared] Float32Array or
+/// sequence<GLfloat>)`, and the same of `Int32Array` and `GLint`.
+pub struct NumberList<T>(PhantomData<T>);
+
+pub type Float32List = NumberList<f32>;
+pub type Int32List = NumberList<i32>;
+
+/// As many as a 4 by 4 matrix has, which a page draws each of its things with, need no
+/// allocation.
+pub type NumberVec<T> = SmallVec<[T; 16]>;
+
+/// It as the front end took it: an array is read once all arguments are converted.
+pub enum NumberListTaken<A, T> {
+    Array(A),
+    Sequence(NumberVec<T>),
+}
+
+/// What a [`NumberList`] is one of: `f32` or `i32`.
+pub trait ListNumber: Copy + 'static {
+    /// The typed array of them.
+    const ARRAY: ListArray;
+    /// What JavaScript's `number` is as one.
+    fn of_number(number: f64) -> Self;
+    fn of_bytes(bytes: [u8; 4]) -> Self;
+}
+
+/// The typed arrays that may be a [`NumberList`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ListArray {
+    Float32,
+    Int32,
+}
+
+impl ListNumber for f32 {
+    const ARRAY: ListArray = ListArray::Float32;
+
+    fn of_number(number: f64) -> Self {
+        base::numerics::f32_from_f64(number)
+    }
+
+    fn of_bytes(bytes: [u8; 4]) -> Self {
+        Self::from_ne_bytes(bytes)
+    }
+}
+
+impl ListNumber for i32 {
+    const ARRAY: ListArray = ListArray::Int32;
+
+    fn of_number(number: f64) -> Self {
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "WebIDL's `long`: what is too large goes round"
+        )]
+        let number = to_int64(number) as Self;
+        number
+    }
+
+    fn of_bytes(bytes: [u8; 4]) -> Self {
+        Self::from_ne_bytes(bytes)
+    }
+}
+
+impl<N: ListNumber> ArgType for NumberList<N> {
+    const DESC: TypeDesc = TypeDesc::Any;
+    const UNDEFINED_IS_DEFAULT: bool = false;
+    type Taken<T: FrontTypes> = NumberListTaken<T::Any, N>;
+    type Param<'a, 'gc, T: FrontTypes + 'a> = NumberVec<N>;
+
+    fn take<F: Front>(front: &mut F, index: usize) -> Option<NumberListTaken<F::Any, N>> {
+        front.number_list_arg(index)
+    }
+
+    fn param<'a, 'gc, O: OpFront + 'a>(
+        op: &mut O,
+        _: &ApiCx<'_, 'gc>,
+        taken: &'a NumberListTaken<O::Any, N>,
+        _: usize,
+    ) -> Result<NumberVec<N>, ApiError> {
+        Ok(match taken {
+            NumberListTaken::Array(array) => op.copy_number_list(*array),
+            NumberListTaken::Sequence(numbers) => numbers.clone(),
+        })
+    }
+}
+
 /// A result that may be null, of a type whose own never is (WebIDL's nullable dictionary
 /// or sequence).
 pub struct Nullable<R>(PhantomData<R>);
@@ -9047,6 +9152,72 @@ webgl_objects! {
     WebGlProgramObject is Program;
     /// `WebGLShader`'s.
     WebGlShaderObject is Shader;
+}
+
+impl ObjectType for dom::WebGlUniformLocation {
+    type Ref<'gc> = Gc<'gc, dom::WebGlUniformLocation>;
+
+    #[inline]
+    fn this<'gc, O: OpFront>(op: &mut O, cx: &ApiCx<'_, 'gc>, _: usize) -> Self::Ref<'gc> {
+        op.this_as::<dom::WebGlUniformLocation>(cx)
+            .expect("the front end's checks: `this` is a `WebGLUniformLocation`")
+    }
+
+    fn object<'gc>(object: Self::Ref<'gc>) -> ObjectRef<'gc> {
+        ObjectRef::WebGlUniformLocation(object)
+    }
+
+    fn take_arg<F: Front>(front: &mut F, index: usize, interface: &str) -> Option<Option<F::Node>> {
+        front.object_arg::<dom::WebGlUniformLocation>(index, interface)
+    }
+
+    fn arg<'gc, O: OpFront>(op: &mut O, cx: &ApiCx<'_, 'gc>, taken: &O::Node) -> Self::Ref<'gc> {
+        op.object::<dom::WebGlUniformLocation>(cx, taken)
+    }
+}
+
+impl ObjectType for dom::WebGlActiveInfo {
+    type Ref<'gc> = Gc<'gc, dom::WebGlActiveInfo>;
+
+    #[inline]
+    fn this<'gc, O: OpFront>(op: &mut O, cx: &ApiCx<'_, 'gc>, _: usize) -> Self::Ref<'gc> {
+        op.this_as::<dom::WebGlActiveInfo>(cx)
+            .expect("the front end's checks: `this` is a `WebGLActiveInfo`")
+    }
+
+    fn object<'gc>(object: Self::Ref<'gc>) -> ObjectRef<'gc> {
+        ObjectRef::WebGlActiveInfo(object)
+    }
+
+    fn take_arg<F: Front>(front: &mut F, index: usize, interface: &str) -> Option<Option<F::Node>> {
+        front.object_arg::<dom::WebGlActiveInfo>(index, interface)
+    }
+
+    fn arg<'gc, O: OpFront>(op: &mut O, cx: &ApiCx<'_, 'gc>, taken: &O::Node) -> Self::Ref<'gc> {
+        op.object::<dom::WebGlActiveInfo>(cx, taken)
+    }
+}
+
+impl ObjectType for dom::WebGlShaderPrecisionFormat {
+    type Ref<'gc> = Gc<'gc, dom::WebGlShaderPrecisionFormat>;
+
+    #[inline]
+    fn this<'gc, O: OpFront>(op: &mut O, cx: &ApiCx<'_, 'gc>, _: usize) -> Self::Ref<'gc> {
+        op.this_as::<dom::WebGlShaderPrecisionFormat>(cx)
+            .expect("the front end's checks: `this` is a `WebGLShaderPrecisionFormat`")
+    }
+
+    fn object<'gc>(object: Self::Ref<'gc>) -> ObjectRef<'gc> {
+        ObjectRef::WebGlShaderPrecisionFormat(object)
+    }
+
+    fn take_arg<F: Front>(front: &mut F, index: usize, interface: &str) -> Option<Option<F::Node>> {
+        front.object_arg::<dom::WebGlShaderPrecisionFormat>(index, interface)
+    }
+
+    fn arg<'gc, O: OpFront>(op: &mut O, cx: &ApiCx<'_, 'gc>, taken: &O::Node) -> Self::Ref<'gc> {
+        op.object::<dom::WebGlShaderPrecisionFormat>(cx, taken)
+    }
 }
 
 /// What a WebGL context tells of one of its numbers (WebIDL's `any`): each has a type of
@@ -11768,6 +11939,15 @@ pub fn interface_of<'gc>(cx: &ApiCx<'_, 'gc>, object: ObjectRef<'gc>) -> usize {
                 const { crate::declare::interface_index("WebGLShader") }
             }
         },
+        ObjectRef::WebGlUniformLocation(_) => {
+            const { crate::declare::interface_index("WebGLUniformLocation") }
+        }
+        ObjectRef::WebGlActiveInfo(_) => {
+            const { crate::declare::interface_index("WebGLActiveInfo") }
+        }
+        ObjectRef::WebGlShaderPrecisionFormat(_) => {
+            const { crate::declare::interface_index("WebGLShaderPrecisionFormat") }
+        }
         ObjectRef::CanvasGradient(_) => const { crate::declare::interface_index("CanvasGradient") },
         ObjectRef::CanvasPattern(_) => const { crate::declare::interface_index("CanvasPattern") },
         ObjectRef::ImageData(_) => const { crate::declare::interface_index("ImageData") },

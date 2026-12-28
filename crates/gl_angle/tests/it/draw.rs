@@ -82,10 +82,7 @@ fn a_programs_attributes_and_the_contexts_limits() {
             void main() { gl_Position = vec4(turned * vec3(at, 1.0), 1.0); }",
             "void main() {}",
         );
-        let count = gl.get_program_parameter(program, gl::GL_ACTIVE_ATTRIBUTES);
-        let mut found: Vec<_> = (0..count as u32)
-            .map(|index| gl.get_active_attrib(program, index).unwrap())
-            .collect();
+        let mut found = gl.get_active_attribs(program);
         found.sort_by(|one, other| one.name.cmp(&other.name));
         let [at, turned] = &found[..] else {
             panic!("{found:?}")
@@ -97,10 +94,8 @@ fn a_programs_attributes_and_the_contexts_limits() {
         assert!(at.location >= 0 && turned.location >= 0);
         assert_ne!(at.location, turned.location);
         assert_eq!(gl.get_error(), gl::GL_NO_ERROR);
-        assert_eq!(gl.get_active_attrib(program, 2), None);
+        assert_eq!(gl.get_active_attribs(77), []);
         assert_eq!(gl.get_error(), gl::GL_INVALID_VALUE);
-        assert_eq!(gl.get_active_attrib(77, 0), None);
-        while gl.get_error() != gl::GL_NO_ERROR {}
 
         let (mut side, mut dims) = ([0], [0; 2]);
         assert_eq!(gl.get_integers(gl::GL_MAX_TEXTURE_SIZE, &mut side), 1);

@@ -18,7 +18,7 @@ use gfx::Size;
 use serde::{Deserialize, Serialize};
 
 pub use command::{BadCommand, BufferId, Command, Commands, Data, NoRoom, Plain, ProgramId};
-pub use command::{ShaderId, commands, push};
+pub use command::{ShaderId, UniformKind, commands, push};
 pub use limits::{Limit, Limits, ReadLimits};
 
 use crate::bounded::truncate_utf8_bytes;
@@ -58,6 +58,10 @@ const MAX_LOG_BYTES: usize = 64 << 10;
 /// The most attributes of a program that a page hears of: OpenGL has a driver's
 /// limit on them, which is 16 or 32.
 const MAX_ATTRIBUTES: usize = 256;
+
+/// The most uniforms of a program that a page hears of: more than there are in any, with four
+/// numbers in each of the 4096 rows that ANGLE has at most for either shader.
+const MAX_UNIFORMS: usize = 32 << 10;
 
 /// As long as a name is in a shader: WebGL 2's limit, and WebGL 1's is 256.
 const MAX_NAME_BYTES: usize = 1024;
@@ -166,17 +170,35 @@ pub enum WebGlMsg {
 pub enum Question {
     /// `getError`: one of the errors since it was asked last.
     Error,
-    /// `getParameter` of what this names, one or several whole numbers: a truth is 0 or 1,
-    /// and what is less than 0 may be a larger one without a sign.
-    Integers(u32),
-    /// The same of what has numbers that aren't whole.
-    Floats(u32),
+    /// Whole numbers: a truth is 0 or 1, and what is less than 0 may be a larger one without
+    /// a sign.
+    Integers(Numbers),
+    /// Those that may not be whole.
+    Floats(Numbers),
     /// `isEnabled`.
     IsEnabled(u32),
     /// How compiling the shader went: that is waited for.
     Compiled(ShaderId),
     /// How linking the program went, and all that a page may ask of it then.
     Linked(ProgramId),
+}
+
+/// The one or several numbers that a page asks for, most by OpenGL's name for them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, MaxWireLen)]
+pub enum Numbers {
+    /// `getParameter`'s.
+    OfContext { name: u32 },
+    /// `getBufferParameter`'s.
+    OfBuffer { target: u32, name: u32 },
+    /// `getVertexAttrib`'s.
+    OfAttribute { index: u32, name: u32 },
+    /// `getVertexAttribOffset`'s.
+    OffsetOfAttribute { index: u32, name: u32 },
+    /// `getUniform`'s.
+    OfUniform { program: ProgramId, location: i32 },
+    /// `getShaderPrecisionFormat`'s: the logarithms of the least and of the greatest that
+    /// there are, and how many bits those between have.
+    OfPrecision { shader: u32, precision: u32 },
 }
 
 /// The GPU process -> a renderer process
@@ -197,7 +219,7 @@ pub enum WebGlClientMsg {
     /// room is taken by what it is done with.
     Taken { bytes: u32 },
     /// To the one question that it was asked.
-    /// @boundary size=bounded(512KiB); reply=none; retain=none; auth=none
+    /// @boundary size=bounded(33MiB); reply=none; retain=none; auth=none
     Answer(Answer),
     /// It draws nothing any more, or there never was one: a GPU was reset, or
     /// what it was sent can't be. It says nothing more, and a question that it was
@@ -212,7 +234,7 @@ pub enum Answer {
     Created(Created),
     /// One of OpenGL's errors, or `GL_NO_ERROR`.
     Error(u32),
-    /// None if there are none of that name.
+    /// None if there are none of that name, or it is wrong to ask for them.
     Integers(BoundedVec<i32, MAX_NUMBERS>),
     Floats(BoundedVec<f32, MAX_NUMBERS>),
     IsEnabled(bool),
@@ -220,8 +242,8 @@ pub enum Answer {
     Linked(Linked),
 }
 
-/// The most numbers that there are of one name: a color's, or a rectangle's.
-pub const MAX_NUMBERS: usize = 4;
+/// The most numbers that there are of one name: a matrix's.
+pub const MAX_NUMBERS: usize = 16;
 
 /// What there is to know of a context that never changes, once it is made.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, MaxWireLen)]
@@ -243,20 +265,26 @@ pub struct Compiled {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, MaxWireLen)]
 pub struct Linked {
     pub is_ok: bool,
+    /// How looking whether it can be drawn with went, if that was asked for
+    /// ([`Command::ValidateProgram`]): `log` is of that then.
+    pub is_valid: bool,
     pub log: Log,
-    /// What its vertex shader reads, in OpenGL's order.
-    pub attributes: BoundedVec<Attribute, MAX_ATTRIBUTES>,
+    /// What its vertex shader reads of each vertex, in OpenGL's order.
+    pub attributes: BoundedVec<ActiveInfo, MAX_ATTRIBUTES>,
+    /// The same for all vertices, and there for both shaders.
+    pub uniforms: BoundedVec<ActiveInfo, MAX_UNIFORMS>,
 }
 
-/// One of a program's attributes (`WebGLActiveInfo`, and where it is).
+/// One of a program's attributes or uniforms (`WebGLActiveInfo`, and where it is).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, MaxWireLen)]
-pub struct Attribute {
+pub struct ActiveInfo {
+    /// With `[0]` at its end if it is an array.
     pub name: BoundedString<MAX_NAME_BYTES>,
     /// Its type, by OpenGL's number.
     pub kind: u32,
     /// How many of it there are, if it is an array.
     pub size: i32,
-    /// Less than 0 if it is one of OpenGL's own.
+    /// Less than 0 if it is one of OpenGL's own. The others of an array are behind it.
     pub location: i32,
 }
 

@@ -21,7 +21,46 @@ pub const DELETE_STATUS: u32 = 0x8B80;
 pub const COMPILE_STATUS: u32 = 0x8B81;
 pub const LINK_STATUS: u32 = 0x8B82;
 pub const ATTACHED_SHADERS: u32 = 0x8B85;
+pub const VALIDATE_STATUS: u32 = 0x8B83;
 pub const ACTIVE_ATTRIBUTES: u32 = 0x8B89;
+pub const ACTIVE_UNIFORMS: u32 = 0x8B86;
+
+// The types of uniforms.
+pub const FLOAT: u32 = 0x1406;
+pub const FLOAT_VEC2: u32 = 0x8B50;
+pub const FLOAT_VEC3: u32 = 0x8B51;
+pub const FLOAT_VEC4: u32 = 0x8B52;
+pub const FLOAT_MAT2: u32 = 0x8B5A;
+pub const FLOAT_MAT3: u32 = 0x8B5B;
+pub const FLOAT_MAT4: u32 = 0x8B5C;
+pub const INT: u32 = 0x1404;
+pub const INT_VEC2: u32 = 0x8B53;
+pub const INT_VEC3: u32 = 0x8B54;
+pub const INT_VEC4: u32 = 0x8B55;
+pub const BOOL: u32 = 0x8B56;
+pub const BOOL_VEC2: u32 = 0x8B57;
+pub const BOOL_VEC3: u32 = 0x8B58;
+pub const BOOL_VEC4: u32 = 0x8B59;
+pub const SAMPLER_2D: u32 = 0x8B5E;
+pub const SAMPLER_CUBE: u32 = 0x8B60;
+
+// What a page is told of its buffers, of a vertex' attributes and of its shaders' numbers.
+pub const BUFFER_SIZE: u32 = 0x8764;
+pub const BUFFER_USAGE: u32 = 0x8765;
+pub const CURRENT_VERTEX_ATTRIB: u32 = 0x8626;
+pub const VERTEX_ATTRIB_ARRAY_BUFFER_BINDING: u32 = 0x889F;
+pub const VERTEX_ATTRIB_ARRAY_ENABLED: u32 = 0x8622;
+pub const VERTEX_ATTRIB_ARRAY_NORMALIZED: u32 = 0x886A;
+pub const VERTEX_ATTRIB_ARRAY_POINTER: u32 = 0x8645;
+pub const VERTEX_ATTRIB_ARRAY_SIZE: u32 = 0x8623;
+pub const VERTEX_ATTRIB_ARRAY_STRIDE: u32 = 0x8624;
+pub const VERTEX_ATTRIB_ARRAY_TYPE: u32 = 0x8625;
+pub const LOW_FLOAT: u32 = 0x8DF0;
+pub const MEDIUM_FLOAT: u32 = 0x8DF1;
+pub const HIGH_FLOAT: u32 = 0x8DF2;
+pub const LOW_INT: u32 = 0x8DF3;
+pub const MEDIUM_INT: u32 = 0x8DF4;
+pub const HIGH_INT: u32 = 0x8DF5;
 
 // What a page is told of its context.
 pub const ACTIVE_TEXTURE: u32 = 0x84E0;

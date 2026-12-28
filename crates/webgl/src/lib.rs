@@ -22,6 +22,7 @@
 pub mod gl;
 pub mod object;
 mod parameter;
+mod program;
 
 use std::sync::Arc;
 
@@ -30,13 +31,13 @@ use gfx::Size;
 use protocol::BoundedBigBuffer;
 pub use protocol::plain_webgl_functions;
 pub use protocol::webgl::{
-    Answer, Command, Compiled, Created, DrawingBufferAttributes, Limits, Linked, Plain, Question,
-    WebGlPictureId, WebGlVersion,
+    ActiveInfo, Answer, Command, Compiled, Created, DrawingBufferAttributes, Limits, Linked, Plain,
+    Question, UniformKind, WebGlPictureId, WebGlVersion,
 };
 use protocol::webgl::{Data, MAX_BATCH_BYTES, MAX_DATA_BYTES, push};
 
 use crate::object::LetGo;
-pub use crate::parameter::Parameter;
+pub use crate::parameter::{Parameter, ShaderPrecision};
 
 /// So many bytes of commands go at once, though the page goes on drawing: the GPU process
 /// draws those meanwhile. What most pages draw in a frame is less, and goes in one message.
@@ -108,6 +109,8 @@ pub struct Context {
     errors: Vec<u32>,
     /// Its objects are numbered here, so that a page needn't wait for a new one.
     numbers: SequenceNumber<u32>,
+    /// Of the times that programs were linked.
+    links: SequenceNumber<u32>,
     let_go: Arc<LetGo>,
     is_lost: bool,
 }
@@ -138,6 +141,7 @@ impl Context {
             batch: Vec::new(),
             errors: Vec::new(),
             numbers: SequenceNumber::starting_at(1),
+            links: SequenceNumber::starting_at(1),
             let_go: Arc::default(),
             is_lost: false,
         }

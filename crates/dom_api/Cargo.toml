@@ -16,6 +16,9 @@ workspace = true
 
 [dependencies]
 base.workspace = true
+# A page's numbers for WebGL, as bytes, and in place while they are few.
+bytemuck.workspace = true
+smallvec.workspace = true
 # `toDataURL`'s URL, `btoa`.
 base64.workspace = true
 # `atob`'s forgiving-base64 decode (Infra's, as `net` decodes `data:` URLs).

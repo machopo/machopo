@@ -312,7 +312,7 @@ mod tests {
     use gfx::Color;
     use gl_angle::Display;
     use protocol::webgl::{
-        Answer, BufferId, Command, Created, Data, Plain, ProgramId, Question, ShaderId,
+        Answer, BufferId, Command, Created, Data, Numbers, Plain, ProgramId, Question, ShaderId,
         WebGlVersion, push,
     };
 
@@ -366,7 +366,7 @@ mod tests {
     }
 
     fn integers(display: &mut Display, context: &mut Context, name: u32) -> Vec<i32> {
-        match context.answer(display, Question::Integers(name)) {
+        match context.answer(display, Question::Integers(Numbers::OfContext { name })) {
             Ok(Answer::Integers(integers)) => integers.to_vec(),
             other => panic!("{other:?}"),
         }
@@ -787,7 +787,9 @@ mod tests {
                     }
                     let is_on = Question::IsEnabled(gl::GL_SCISSOR_TEST);
                     assert_eq!(context.answer(display, is_on), Ok(Answer::IsEnabled(true)));
-                    let mut floats = |name| match context.answer(display, Question::Floats(name)) {
+                    let mut floats = |name| match context
+                        .answer(display, Question::Floats(Numbers::OfContext { name }))
+                    {
                         Ok(Answer::Floats(floats)) => floats.to_vec(),
                         other => panic!("{other:?}"),
                     };

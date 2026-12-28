@@ -357,7 +357,7 @@
 | 訊息 | 大小 | 回答配對 | 留存狀態 | 授權來源 |
 | --- | --- | --- | --- | --- |
 | `Taken` | `fixed` | — | — | — |
-| `Answer` | `bounded(512KiB)` | none | none | none |
+| `Answer` | `bounded(33MiB)` | none | none | none |
 | `Lost` | `fixed` | — | — | — |
 
 ## `IdbHostRequest`（Renderer -> Browser (IndexedDB)）

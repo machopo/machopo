@@ -3,15 +3,17 @@
 //! is bound is kept though a page let go of it. (`webgl`'s own tests have its errors and
 //! its batches; `shell`'s one that ANGLE draws with.)
 
+mod programs;
+
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use dom_api::{ClassicScript, EngineSettings, ScriptEngine};
-use protocol::webgl::{Attribute, Log, MAX_BATCH_BYTES, WebGlContextId, commands};
+use protocol::webgl::{ActiveInfo, Log, MAX_BATCH_BYTES, Numbers, WebGlContextId, commands};
 use protocol::{BoundedBigBuffer, BoundedString, BoundedVec};
 use webgl::{
     Answer, Command, Compiled, Created, DrawingBufferAttributes, Gpu, Limits, Linked, Question,
-    WebGlPictureId, WebGlVersion,
+    UniformKind, WebGlPictureId, WebGlVersion,
 };
 
 /// What the GPU process was told, and what it answers.
@@ -39,6 +41,21 @@ impl Gpu for Fake {
                 format!("BufferSubData {offset} {:?}", data.0)
             }
             Command::Plain(plain) => format!("{plain:?}"),
+            Command::Uniform {
+                location,
+                kind,
+                values,
+            } => {
+                let number = |bytes: &[u8; 4]| match kind {
+                    UniformKind::Int1
+                    | UniformKind::Int2
+                    | UniformKind::Int3
+                    | UniformKind::Int4 => i32::from_ne_bytes(*bytes).to_string(),
+                    _ => f32::from_ne_bytes(*bytes).to_string(),
+                };
+                let numbers: Vec<_> = values.as_chunks().0.iter().map(number).collect();
+                format!("{kind:?} at {location}: {}", numbers.join(" "))
+            }
             command => format!("{command:?}"),
         });
         let mut process = self.0.lock().unwrap();
@@ -65,6 +82,9 @@ impl Gpu for Fake {
         let is_ok = !process.fails_to_compile;
         Some(match question {
             Question::Error => Answer::Error(process.errors.pop().unwrap_or(0)),
+            Question::Integers(Numbers::OfPrecision { .. }) => {
+                Answer::Integers(BoundedVec::try_new(vec![127, 126, 23]).unwrap())
+            }
             Question::Integers(_) => {
                 Answer::Integers(BoundedVec::try_new(vec![-1, 0, 5, 6]).unwrap())
             }
@@ -78,16 +98,24 @@ impl Gpu for Fake {
                 log: Log::new("of a shader"),
             }),
             Question::Linked(_) => {
-                let attribute = Attribute {
-                    name: BoundedString::try_new("at").unwrap(),
-                    kind: 0x8B50,
-                    size: 1,
-                    location: 3,
+                let active = |name, kind, size, location| ActiveInfo {
+                    name: BoundedString::try_new(name).unwrap(),
+                    kind,
+                    size,
+                    location,
                 };
+                let attribute = active("at", 0x8B50, 1, 3);
+                let uniforms = vec![
+                    active("lights[0]", 0x8B52, 3, 0),
+                    active("turn", 0x8B5C, 1, 5),
+                    active("picture", 0x8B5E, 1, 6),
+                ];
                 Answer::Linked(Linked {
                     is_ok,
+                    is_valid: false,
                     log: Log::new("of a program"),
                     attributes: BoundedVec::try_new(vec![attribute]).unwrap(),
+                    uniforms: BoundedVec::try_new(uniforms).unwrap(),
                 })
             }
         })
@@ -576,6 +604,7 @@ fn a_frame_shows_what_was_drawn_since_the_last() {
     for source in [
         "gl.clear(1)",
         "gl.drawArrays(gl.TRIANGLES, 0, 3)",
+        "gl.drawElements(gl.TRIANGLES, 3, gl.UNSIGNED_BYTE, 0)",
         "gl.clear(1); gl.clear(2); gl.drawArrays(gl.TRIANGLES, 0, 3)",
         "c.height = 151",
     ] {
@@ -695,6 +724,13 @@ fn how_a_vertex_shader_reads_buffers() {
     page.does(&pointer(3, "8"), "0", &[&sent(3, 8)]);
     page.does(&pointer(4, "8"), "1281", &[]);
     page.does(&pointer(0, "-1"), "1281", &[]);
+    page.does(&pointer(0, "2 ** 31"), "1282", &[]);
+    page.does(&pointer(0, "2 ** 31 - 1"), "0", &[&sent(0, 0x7FFF_FFFF)]);
+    // What is wrong with it is told in this order, whatever is bound.
+    page.eval("gl.bindBuffer(gl.ARRAY_BUFFER, null); 0");
+    page.does(&pointer(4, "-1"), "1281", &[]);
+    page.does(&pointer(0, "-1"), "1281", &[]);
+    page.eval("gl.bindBuffer(gl.ARRAY_BUFFER, b); 0");
     page.does(
         "gl.enableVertexAttribArray(3); gl.disableVertexAttribArray(1)",
         "undefined",
@@ -702,6 +738,109 @@ fn how_a_vertex_shader_reads_buffers() {
             "EnableVertexAttribArray { index: 3 }",
             "DisableVertexAttribArray { index: 1 }",
         ],
+    );
+    // Those that no buffer is read for: what a page leaves out is 0, the last 1.
+    let sent = |[x, y, z, w]: [f32; 4]| {
+        format!("VertexAttrib4f {{ index: 2, x: {x:?}, y: {y:?}, z: {z:?}, w: {w:?} }}")
+    };
+    for (count, wanted) in [
+        (1, [0.5, 0.0, 0.0, 1.0]),
+        (2, [0.5, 2.0, 0.0, 1.0]),
+        (3, [0.5, 2.0, 3.0, 1.0]),
+        (4, [0.5, 2.0, 3.0, 4.0]),
+    ] {
+        let numbers = &"0.5, 2, 3, 4"[..[3, 6, 9, 12][count - 1]];
+        page.does(
+            &format!("gl.vertexAttrib{count}f(2, {numbers})"),
+            "undefined",
+            &[&sent(wanted)],
+        );
+        page.does(
+            &format!(
+                "gl.vertexAttrib{count}fv(2, [{numbers}, 9]);
+                 gl.vertexAttrib{count}fv(2, new Float32Array([{numbers}]))"
+            ),
+            "undefined",
+            &[&sent(wanted), &sent(wanted)],
+        );
+        page.does(
+            &format!("gl.vertexAttrib{count}fv(2, [{numbers}].slice(1)); gl.getError()"),
+            "1281",
+            &[],
+        );
+    }
+}
+
+#[test]
+fn what_is_drawn_by_indices() {
+    let mut page = Page::with_context();
+    let sent =
+        |offset: u32| format!("DrawElements {{ mode: 4, count: 6, kind: 5123, offset: {offset} }}");
+    for (offset, error, told) in [
+        ("12", "0", vec![sent(12)]),
+        ("2 ** 31 - 1", "0", vec![sent(0x7FFF_FFFF)]),
+        ("-1", "1281", vec![]),
+        ("2 ** 31", "1282", vec![]),
+    ] {
+        let source =
+            format!("gl.drawElements(gl.TRIANGLES, 6, gl.UNSIGNED_SHORT, {offset}); gl.getError()");
+        let told: Vec<_> = told.iter().map(String::as_str).collect();
+        page.does(&source, error, &told);
+    }
+}
+
+#[test]
+fn what_is_told_of_buffers_and_attributes() {
+    let mut page = Page::with_context();
+    page.eval(
+        "var b = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, b);
+         gl.vertexAttribPointer(2, 1, gl.FLOAT, false, 0, 0);
+         gl.bindBuffer(gl.ARRAY_BUFFER, null);
+         var of = (index, name) => gl.getVertexAttrib(index, gl['VERTEX_ATTRIB_ARRAY_' + name]);
+         var told = v => `${v?.constructor.name} ${v}`; 0",
+    );
+    for (source, wanted) in [
+        ("of(2, 'BUFFER_BINDING') === b", "true"),
+        ("of(1, 'BUFFER_BINDING')", "null"),
+        ("told(of(2, 'ENABLED'))", "Boolean true"),
+        ("told(of(2, 'TYPE'))", "Number 4294967295"),
+        ("told(of(2, 'STRIDE'))", "Number -1"),
+        (
+            "told(gl.getVertexAttrib(2, gl.CURRENT_VERTEX_ATTRIB))",
+            "Float32Array 0.5,0,1,0.25",
+        ),
+        (
+            "told(gl.getBufferParameter(gl.ARRAY_BUFFER, gl.BUFFER_SIZE))",
+            "Number -1",
+        ),
+        ("gl.getVertexAttribOffset(2, gl.VERTEX_ATTRIB_ARRAY_POINTER)", "-1"),
+        ("gl.getError()", "0"),
+        ("of(4, 'BUFFER_BINDING') + ',' + gl.getError()", "null,1281"),
+        ("of(4, 'SIZE') + ',' + gl.getError()", "null,1281"),
+        ("gl.getVertexAttrib(0, 1) + ',' + gl.getError()", "null,1280"),
+        (
+            "gl.getBufferParameter(gl.ARRAY_BUFFER, 1) + ',' + gl.getError()",
+            "null,1280",
+        ),
+        (
+            "var p = gl.getShaderPrecisionFormat(gl.VERTEX_SHADER, gl.HIGH_FLOAT);
+             [p instanceof WebGLShaderPrecisionFormat, p, p.rangeMin, p.rangeMax, p.precision].join()",
+            "true,[object WebGLShaderPrecisionFormat],127,126,23",
+        ),
+        (
+            "gl.getShaderPrecisionFormat(1, gl.HIGH_FLOAT) + ',' + gl.getError()",
+            "null,1280",
+        ),
+    ] {
+        page.does(source, wanted, &[]);
+    }
+    page.gpu.0.lock().unwrap().is_lost = true;
+    page.does(
+        "gl.isContextLost(); [of(2, 'BUFFER_BINDING'), of(2, 'TYPE'),
+          gl.getBufferParameter(gl.ARRAY_BUFFER, gl.BUFFER_SIZE), gl.getVertexAttribOffset(2, 1),
+          gl.getShaderPrecisionFormat(gl.VERTEX_SHADER, gl.HIGH_FLOAT)].map(String).join()",
+        "null,null,null,0,null",
+        &[],
     );
 }
 

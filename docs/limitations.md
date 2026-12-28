@@ -459,7 +459,7 @@
   - frame 畫完放不上 dmabuf 時（ioctl 失敗），之後每個 frame 都在 GPU process 的 `CrGpuMain` 等 GPU 畫完才交給 Browser（記一行 error）。
   - buffer 的 modifier 只照 compositor 預設的清單挑，不照每個 surface 的 dmabuf feedback 換：挑到螢幕硬體讀不了的那種時，全螢幕的內容 compositor 每個 frame 還要再合成一次，不能直接送上螢幕（畫面是對的，多用一點 GPU）。在 AMD 的內顯（Radeon 890M）、GNOME 上量到的。
 - WebGL 預設關著（`--webgl gpu` 打開），還沒有做完：
-  - 網頁有 WebGL 1 的 context（`webgl`、`experimental-webgl`），畫得出三角形。函式只有清除、緩衝區、shader 和 program、`drawArrays`、`getError`、`getParameter`，和設定怎麼畫的（混色、深度、stencil、裁切這些）；沒有 uniform、texture、framebuffer 和擴充，沒有 `webgl2`，`OffscreenCanvas` 和 worker 也沒有。畫的圖只在畫面上，script 讀不回來：沒有 `readPixels`，`drawImage`、`toDataURL` 這些把這種 canvas 當成空的。
+  - 網頁有 WebGL 1 的 context（`webgl`、`experimental-webgl`），畫得出不用 texture 的東西：緩衝區、shader 和 program（連同 uniform 和 attribute）、`drawArrays`、`drawElements`，和設定怎麼畫的（混色、深度、stencil、裁切這些）都有；還沒有 texture、framebuffer、renderbuffer 和擴充，沒有 `webgl2`，`OffscreenCanvas` 和 worker 也沒有。畫的圖只在畫面上，script 讀不回來：沒有 `readPixels`，`drawImage`、`toDataURL` 這些把這種 canvas 當成空的。
   - context 不見了時沒有 `webglcontextlost`，建不起來時沒有 `webglcontextcreationerror`。Viz 的 GPU device 不見時，context 還在，但已經畫好的圖沒了：不再畫的 canvas 一直是空的（Chrome 是 context 也不見了，網頁聽得到，重畫一次）。`WebGLObject` 沒有 `label`。
   - Linux 上只在 AMD 的 Mesa 和 lavapipe 上跑過。驅動要 Vulkan 1.3 以上、說得出自己是誰（`driverId`），和 Chromium 用 ANGLE 的 Vulkan 後端時一樣；沒有顯示卡的電腦沒有 WebGL。
   - macOS 上只在 M4 上跑過。Intel 的 Mac、有兩張顯示卡的沒有試過。

@@ -42,8 +42,8 @@ use protocol::viz::{
 };
 use protocol::webdriver::WebDriverCommand;
 use protocol::webgl::{
-    Answer, Attribute, Command, Compiled, Created, DrawingBufferAttributes, FromWebGl, Limits,
-    Linked, Log, MAX_BATCH_BYTES, ProgramId, Question, ShaderId, ToWebGl, WebGlClientMsg,
+    ActiveInfo, Answer, Command, Compiled, Created, DrawingBufferAttributes, FromWebGl, Limits,
+    Linked, Log, MAX_BATCH_BYTES, Numbers, ProgramId, Question, ShaderId, ToWebGl, WebGlClientMsg,
     WebGlContextId, WebGlMsg, WebGlPictureId, WebGlVersion, commands, push,
 };
 use protocol::websocket::{WebSocketClientEvent, WebSocketHostRequest};
@@ -233,8 +233,27 @@ fn what_a_webgl_context_is_sent_and_says_round_trips() {
         WebGlMsg::Commands(batch),
         WebGlMsg::Show(9),
         WebGlMsg::Ask(Question::Error),
-        WebGlMsg::Ask(Question::Integers(0x0C10)),
-        WebGlMsg::Ask(Question::Floats(0x0C22)),
+        WebGlMsg::Ask(Question::Integers(Numbers::OfContext { name: 0x0C10 })),
+        WebGlMsg::Ask(Question::Integers(Numbers::OfBuffer {
+            target: 0x8892,
+            name: 0x8764,
+        })),
+        WebGlMsg::Ask(Question::Integers(Numbers::OffsetOfAttribute {
+            index: 3,
+            name: 0x8645,
+        })),
+        WebGlMsg::Ask(Question::Integers(Numbers::OfPrecision {
+            shader: 0x8B31,
+            precision: 0x8DF2,
+        })),
+        WebGlMsg::Ask(Question::Floats(Numbers::OfAttribute {
+            index: 3,
+            name: 0x8626,
+        })),
+        WebGlMsg::Ask(Question::Floats(Numbers::OfUniform {
+            program: ProgramId(2),
+            location: 7,
+        })),
         WebGlMsg::Ask(Question::IsEnabled(0x0C11)),
         WebGlMsg::Ask(Question::Compiled(ShaderId(1))),
         WebGlMsg::Ask(Question::Linked(ProgramId(2))),
@@ -248,12 +267,13 @@ fn what_a_webgl_context_is_sent_and_says_round_trips() {
             assert_eq!(read, [Ok(cleared)]);
         }
     }
-    let attribute = Attribute {
-        name: BoundedString::try_new("position").unwrap(),
-        kind: 0x8B50,
-        size: 1,
-        location: 0,
-    };
+    let [attribute, uniform] =
+        [("position", 1, 0), ("lights[0].at", 4, -1)].map(|(name, size, location)| ActiveInfo {
+            name: BoundedString::try_new(name).unwrap(),
+            kind: 0x8B50,
+            size,
+            location,
+        });
     let created = Created {
         limits: Limits {
             max_viewport_dims: [32768, 16384],
@@ -278,8 +298,10 @@ fn what_a_webgl_context_is_sent_and_says_round_trips() {
         })),
         WebGlClientMsg::Answer(Answer::Linked(Linked {
             is_ok: true,
+            is_valid: false,
             log,
             attributes: BoundedVec::try_new(vec![attribute]).unwrap(),
+            uniforms: BoundedVec::try_new(vec![uniform]).unwrap(),
         })),
         WebGlClientMsg::Lost,
     ] {

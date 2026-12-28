@@ -21,6 +21,7 @@ use dom::{
     DomString, EventTargetImpl, NameId, Node, NodeRef, NodeRoot, ObjectRef, ObjectRoot, TargetRef,
     Window, names,
 };
+use dom_api::typed::{ListNumber, NumberListTaken, NumberVec};
 use dom_api::{AnyArg, ApiCx, ApiError, Callback, DictFront, Front, FrontTypes, OpFront};
 use elise::JsEdge;
 use elise::Persistent;
@@ -2399,6 +2400,13 @@ impl<'s, K: InfoKind<'s>> Front for InfoFront<'s, K> {
         self.with_scoped(|scoped| scoped.buffer_source_arg(index, flags))
     }
 
+    fn number_list_arg<T: ListNumber>(
+        &mut self,
+        index: usize,
+    ) -> Option<NumberListTaken<v8::Local<'s, v8::Value>, T>> {
+        self.with_scoped(|scoped| scoped.number_list_arg(index))
+    }
+
     fn font_face_source_arg(
         &mut self,
         index: usize,
@@ -3151,6 +3159,10 @@ impl<'s, K: InfoKind<'s>> OpFront for InfoOp<'_, 's, K> {
 
     fn copy_buffer_source(&mut self, value: v8::Local<'s, v8::Value>) -> Vec<u8> {
         front::copy_validated_buffer_source(value)
+    }
+
+    fn copy_number_list<T: ListNumber>(&mut self, array: v8::Local<'s, v8::Value>) -> NumberVec<T> {
+        front::copy_number_list(array)
     }
 
     fn incumbent_context<'gc>(

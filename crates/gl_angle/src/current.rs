@@ -1,6 +1,6 @@
 //! OpenGL ES' functions, for the context that is the thread's.
 
-use std::ffi::{CStr, c_char, c_void};
+use std::ffi::{CStr, CString, c_char, c_void};
 use std::marker::PhantomData;
 use std::ptr::{null, null_mut, without_provenance};
 
@@ -81,6 +81,30 @@ macro_rules! one_at_a_time {
     )*};
 }
 
+/// The functions that give uniforms their values, for the program that is drawn with: as
+/// many as `values` has, from the one of an array that `location` says.
+macro_rules! uniforms {
+    ($($name:ident: $type:ty = $gl:ident;)*) => {$(
+        pub fn $name(&mut self, location: i32, values: &[$type]) {
+            // SAFETY: the context is current. ANGLE reads at most `count` of `values`, during
+            // the call.
+            unsafe { ffi::$gl(location, count(values), values.as_ptr().cast()) }
+        }
+    )*};
+}
+
+/// Those of matrices ([`uniforms`]).
+macro_rules! matrix_uniforms {
+    ($($name:ident: $type:ty = $gl:ident;)*) => {$(
+        /// Column by column, or row by row if it is `transposed`.
+        pub fn $name(&mut self, location: i32, transposed: bool, values: &[$type]) {
+            let (count, values) = (count(values), values.as_ptr().cast());
+            // SAFETY: as in `uniforms`.
+            unsafe { ffi::$gl(location, count, transposed.into(), values) }
+        }
+    )*};
+}
+
 impl<'a> Current<'a> {
     /// `context` is the thread's current one.
     pub(crate) fn new(_display: &'a mut Display, _context: &'a mut Context) -> Self {
@@ -117,6 +141,7 @@ impl<'a> Current<'a> {
         depth_func(function: u32) = glDepthFunc;
         depth_mask(is_written: bool) = glDepthMask;
         depth_range(near: f32, far: f32) = glDepthRangef;
+        detach_shader(program: u32, shader: u32) = glDetachShader;
         disable(capability: u32) = glDisable;
         disable_vertex_attrib_array(index: u32) = glDisableVertexAttribArray;
         draw_arrays(mode: u32, first: i32, count: i32) = glDrawArrays;
@@ -147,6 +172,10 @@ impl<'a> Current<'a> {
         stencil_op(fail: u32, depth_fail: u32, depth_pass: u32) = glStencilOp;
         stencil_op_separate(face: u32, fail: u32, depth_fail: u32, depth_pass: u32) = glStencilOpSeparate;
         use_program(program: u32) = glUseProgram;
+        validate_program(program: u32) = glValidateProgram;
+        /// What a vertex shader reads as its input `index` while that isn't read from a
+        /// buffer.
+        vertex_attrib_4f(index: u32, x: f32, y: f32, z: f32, w: f32) = glVertexAttrib4f;
         viewport(x: i32, y: i32, width: i32, height: i32) = glViewport;
     }
 
@@ -155,6 +184,23 @@ impl<'a> Current<'a> {
         create_framebuffer = glGenFramebuffers, delete_framebuffer = glDeleteFramebuffers;
         create_renderbuffer = glGenRenderbuffers, delete_renderbuffer = glDeleteRenderbuffers;
         create_texture = glGenTextures, delete_texture = glDeleteTextures;
+    }
+
+    uniforms! {
+        uniform_1fv: [f32; 1] = glUniform1fv;
+        uniform_2fv: [f32; 2] = glUniform2fv;
+        uniform_3fv: [f32; 3] = glUniform3fv;
+        uniform_4fv: [f32; 4] = glUniform4fv;
+        uniform_1iv: [i32; 1] = glUniform1iv;
+        uniform_2iv: [i32; 2] = glUniform2iv;
+        uniform_3iv: [i32; 3] = glUniform3iv;
+        uniform_4iv: [i32; 4] = glUniform4iv;
+    }
+
+    matrix_uniforms! {
+        uniform_matrix_2fv: [f32; 4] = glUniformMatrix2fv;
+        uniform_matrix_3fv: [f32; 9] = glUniformMatrix3fv;
+        uniform_matrix_4fv: [f32; 16] = glUniformMatrix4fv;
     }
 
     /// Whether `capability` is on ([`enable`](Self::enable)).
@@ -236,6 +282,26 @@ impl<'a> Current<'a> {
         }
     }
 
+    /// The program is to have its vertex shader's input `name` at `index`, once it is linked
+    /// again. No input has a NUL in its name.
+    pub fn bind_attrib_location(&mut self, program: u32, index: u32, name: &str) {
+        let Ok(name) = CString::new(name) else {
+            return;
+        };
+        // SAFETY: the context is current. ANGLE copies the name, which ends with a NUL,
+        // during the call.
+        unsafe { ffi::glBindAttribLocation(program, index, name.as_ptr()) }
+    }
+
+    /// Draws `count` vertices, whose numbers are in the buffer bound to
+    /// `GL_ELEMENT_ARRAY_BUFFER`, from its byte `offset` on.
+    pub fn draw_elements(&mut self, mode: u32, count: i32, kind: u32, offset: usize) {
+        // SAFETY: the context is current. The address is only a distance into the buffer:
+        // without one it is an error, in every context. So is a draw that would read
+        // beyond the buffer's end.
+        unsafe { ffi::glDrawElements(mode, count, kind, without_provenance(offset)) }
+    }
+
     /// Makes `target`'s buffer as long as `data`, and copies it there.
     pub fn buffer_data(&mut self, target: u32, data: &[u8], usage: u32) {
         // A slice is never longer.
@@ -262,38 +328,68 @@ impl<'a> Current<'a> {
         unsafe { ffi::glBufferSubData(target, offset, size, data.as_ptr().cast()) }
     }
 
-    /// The program's attribute `index`, of its `GL_ACTIVE_ATTRIBUTES`, and where that is.
-    /// None if there aren't so many.
-    pub fn get_active_attrib(&mut self, program: u32, index: u32) -> Option<ActiveInfo> {
+    /// What the vertex shader of the program, which is linked, reads of each vertex: all of
+    /// its `GL_ACTIVE_ATTRIBUTES`, and where they are.
+    pub fn get_active_attribs(&mut self, program: u32) -> Vec<ActiveInfo> {
+        let count = self.get_program_parameter(program, ffi::GL_ACTIVE_ATTRIBUTES);
         let longest = self.get_program_parameter(program, ffi::GL_ACTIVE_ATTRIBUTE_MAX_LENGTH);
-        let mut name = vec![0u8; usize::try_from(longest).unwrap_or(0)];
-        let (mut size, mut kind) = (0, 0);
-        // SAFETY: the context is current. ANGLE writes one number to each of the two,
-        // and at most `longest` bytes to `name`, a NUL included.
-        unsafe {
-            ffi::glGetActiveAttrib(
-                program,
-                index,
-                longest.max(0),
-                null_mut(),
-                &raw mut size,
-                &raw mut kind,
-                name.as_mut_ptr().cast(),
-            );
-        }
-        let name = CStr::from_bytes_until_nul(&name).ok()?;
-        if name.is_empty() {
-            return None;
-        }
-        // SAFETY: the context is current. ANGLE looks up the name, which ends with a
-        // NUL, during the call.
-        let location = unsafe { ffi::glGetAttribLocation(program, name.as_ptr()) };
-        Some(ActiveInfo {
-            name: name.to_string_lossy().into_owned(),
-            size,
-            kind,
-            location,
+        self.active(program, count, longest, ffi::glGetActiveAttrib, |name| {
+            // SAFETY: the context is current. ANGLE looks up the name, which ends with a
+            // NUL, during the call.
+            unsafe { ffi::glGetAttribLocation(program, name.as_ptr()) }
         })
+    }
+
+    /// The uniforms of the program, which is linked: all of its `GL_ACTIVE_UNIFORMS`, and
+    /// where they are. The others of an array are at the locations after its first's.
+    pub fn get_active_uniforms(&mut self, program: u32) -> Vec<ActiveInfo> {
+        let count = self.get_program_parameter(program, ffi::GL_ACTIVE_UNIFORMS);
+        let longest = self.get_program_parameter(program, ffi::GL_ACTIVE_UNIFORM_MAX_LENGTH);
+        self.active(program, count, longest, ffi::glGetActiveUniform, |name| {
+            // SAFETY: as in `get_active_attribs`.
+            unsafe { ffi::glGetUniformLocation(program, name.as_ptr()) }
+        })
+    }
+
+    /// The first `count` that `get` has of the program, no name of which is longer than
+    /// `longest`, its NUL included.
+    fn active(
+        &mut self,
+        program: u32,
+        count: i32,
+        longest: i32,
+        get: GetActive,
+        location: impl Fn(&CStr) -> i32,
+    ) -> Vec<ActiveInfo> {
+        let mut text = vec![0u8; usize::try_from(longest).unwrap_or(0)];
+        let mut all = Vec::new();
+        for index in 0..u32::try_from(count).unwrap_or(0) {
+            let (mut size, mut kind) = (0, 0);
+            // SAFETY: the context is current. `get` is one of the two that `GetActive` says.
+            // ANGLE writes one number to each of the two, and at most `longest` bytes to
+            // `text`, a NUL included.
+            unsafe {
+                get(
+                    program,
+                    index,
+                    longest.max(0),
+                    null_mut(),
+                    &raw mut size,
+                    &raw mut kind,
+                    text.as_mut_ptr().cast(),
+                );
+            }
+            let Ok(name) = CStr::from_bytes_until_nul(&text) else {
+                break;
+            };
+            all.push(ActiveInfo {
+                name: name.to_string_lossy().into_owned(),
+                size,
+                kind,
+                location: location(name),
+            });
+        }
+        all
     }
 
     /// Writes the context's numbers that `name` says to `values`, which is an error if
@@ -312,6 +408,96 @@ impl<'a> Current<'a> {
             // SAFETY: as in `get_integers`.
             unsafe { ffi::glGetFloatvRobustANGLE(name, room, count, values) }
         })
+    }
+
+    /// As [`get_integers`](Self::get_integers), those of the buffer that is bound to
+    /// `target`.
+    pub fn get_buffer_integers(&mut self, target: u32, name: u32, values: &mut [i32]) -> usize {
+        written(values, |room, count, values| {
+            // SAFETY: as in `get_integers`.
+            unsafe { ffi::glGetBufferParameterivRobustANGLE(target, name, room, count, values) }
+        })
+    }
+
+    /// As [`get_integers`](Self::get_integers), those of a vertex shader's input `index`.
+    pub fn get_vertex_attrib_integers(
+        &mut self,
+        index: u32,
+        name: u32,
+        values: &mut [i32],
+    ) -> usize {
+        written(values, |room, count, values| {
+            // SAFETY: as in `get_integers`.
+            unsafe { ffi::glGetVertexAttribivRobustANGLE(index, name, room, count, values) }
+        })
+    }
+
+    /// As [`get_vertex_attrib_integers`](Self::get_vertex_attrib_integers), those that
+    /// aren't whole.
+    pub fn get_vertex_attrib_floats(&mut self, index: u32, name: u32, values: &mut [f32]) -> usize {
+        written(values, |room, count, values| {
+            // SAFETY: as in `get_integers`.
+            unsafe { ffi::glGetVertexAttribfvRobustANGLE(index, name, room, count, values) }
+        })
+    }
+
+    /// Where in its buffer the vertex shader's input `index` is read from, which `name` is
+    /// to say (`GL_VERTEX_ATTRIB_ARRAY_POINTER`): see
+    /// [`vertex_attrib_pointer`](Self::vertex_attrib_pointer). None if that is wrong.
+    pub fn get_vertex_attrib_offset(&mut self, index: u32, name: u32) -> Option<usize> {
+        let (mut count, mut pointer) = (0, null_mut());
+        // SAFETY: the context is current. ANGLE writes how many there are to `count`, and
+        // one address at most, to `pointer`, which is only looked at as a number.
+        unsafe {
+            ffi::glGetVertexAttribPointervRobustANGLE(
+                index,
+                name,
+                1,
+                &raw mut count,
+                &raw mut pointer,
+            );
+        }
+        (count == 1).then(|| pointer.addr())
+    }
+
+    /// The value of the program's uniform at `location`, written to `values`, which is an
+    /// error if there is no room for it. How many numbers it has.
+    pub fn get_uniform_integers(
+        &mut self,
+        program: u32,
+        location: i32,
+        values: &mut [i32],
+    ) -> usize {
+        written(values, |room, count, values| {
+            // SAFETY: as in `get_integers`, but that it wants the room in bytes.
+            unsafe {
+                ffi::glGetUniformivRobustANGLE(program, location, bytes(room), count, values);
+            }
+        })
+    }
+
+    /// As [`get_uniform_integers`](Self::get_uniform_integers), what isn't whole.
+    pub fn get_uniform_floats(&mut self, program: u32, location: i32, values: &mut [f32]) -> usize {
+        written(values, |room, count, values| {
+            // SAFETY: as in `get_uniform_integers`.
+            unsafe {
+                ffi::glGetUniformfvRobustANGLE(program, location, bytes(room), count, values);
+            }
+        })
+    }
+
+    /// What numbers of `precision` there are in a shader of `kind`: the logarithms of the
+    /// least and of the greatest, and how many bits those between have. All 0 if there are
+    /// none.
+    pub fn get_shader_precision_format(&mut self, kind: u32, precision: u32) -> [i32; 3] {
+        let (mut range, mut bits) = ([0; 2], 0);
+        // SAFETY: the context is current. ANGLE writes two numbers to `range` and one to
+        // `bits`.
+        unsafe {
+            ffi::glGetShaderPrecisionFormat(kind, precision, range.as_mut_ptr(), &raw mut bits);
+        }
+        let [least, greatest] = range;
+        [least, greatest, bits]
     }
 
     /// The program's number that `name` says, or 0.
@@ -481,6 +667,17 @@ impl<'a> Current<'a> {
     }
 }
 
+/// `glGetActiveAttrib` or `glGetActiveUniform`.
+type GetActive = unsafe extern "C" fn(
+    ffi::GLuint,
+    ffi::GLuint,
+    ffi::GLsizei,
+    *mut ffi::GLsizei,
+    *mut ffi::GLint,
+    *mut ffi::GLenum,
+    *mut ffi::GLchar,
+);
+
 /// One of what a program's shaders read.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ActiveInfo {
@@ -490,6 +687,16 @@ pub struct ActiveInfo {
     pub kind: u32,
     /// Less than 0 if it is one of OpenGL's own.
     pub location: i32,
+}
+
+/// How many `values` there are, as OpenGL has it. No use has more than that.
+fn count<T>(values: &[T]) -> i32 {
+    i32::try_from(values.len()).unwrap_or(i32::MAX)
+}
+
+/// How many bytes there are where there is room for so many of OpenGL's numbers, or fewer.
+fn bytes(room: i32) -> i32 {
+    room.saturating_mul(4)
 }
 
 /// How many of `values` that `get` writes, which it tells where its second argument says:

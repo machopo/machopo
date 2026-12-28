@@ -1,7 +1,9 @@
+mod program;
+
 use std::sync::{Mutex, MutexGuard};
 
 use protocol::BoundedVec;
-use protocol::webgl::{Attribute, BufferId, Log, WebGlContextId, commands};
+use protocol::webgl::{ActiveInfo, BufferId, Log, Numbers, WebGlContextId, commands};
 
 use super::*;
 use crate::object::{Buffer, Program, Shader};
@@ -16,8 +18,19 @@ struct Process {
     /// What there is of each name that is asked for.
     integers: Vec<i32>,
     floats: Vec<f32>,
+    /// What a program has: by its name, its type, how many of it there are, and where.
+    uniforms: Vec<(&'static str, u32, i32, i32)>,
     fails_to_compile: bool,
     is_lost: bool,
+}
+
+fn active((name, kind, size, location): (&str, u32, i32, i32)) -> ActiveInfo {
+    ActiveInfo {
+        name: protocol::BoundedString::try_new(name).unwrap(),
+        kind,
+        size,
+        location,
+    }
 }
 
 #[derive(Clone, Default)]
@@ -74,16 +87,14 @@ impl Gpu for Fake {
                 log: Log::new("said"),
             }),
             Question::Linked(_) => {
-                let attribute = Attribute {
-                    name: protocol::BoundedString::try_new("at").unwrap(),
-                    kind: 0x8B50,
-                    size: 1,
-                    location: 3,
-                };
+                let attribute = active(("at", gl::FLOAT_VEC2, 1, 3));
+                let uniforms = process.uniforms.iter().copied().map(active).collect();
                 Answer::Linked(Linked {
                     is_ok,
+                    is_valid: is_ok,
                     log: Log::default(),
                     attributes: BoundedVec::try_new(vec![attribute]).unwrap(),
+                    uniforms: BoundedVec::try_new(uniforms).unwrap(),
                 })
             }
         })
@@ -308,6 +319,20 @@ fn a_lost_context_does_nothing() {
     assert_eq!(context.source_of_shader(&shader), None);
     assert_eq!(context.compiled(&shader, |_| ()), None);
     assert_eq!(context.linked(&program, |_| ()), None);
+    assert_eq!(context.active_uniform(&program, 0), None);
+    assert_eq!(context.uniform_location(&program, "a"), None);
+    assert_eq!(context.attribute_location(&program, "at"), -1);
+    assert_eq!(context.attribute_offset(0, 1), 0);
+    let precision = context.shader_precision(gl::VERTEX_SHADER, gl::LOW_INT);
+    assert_eq!(precision, None);
+    for parameter in [
+        context.buffer_parameter(gl::ARRAY_BUFFER, gl::BUFFER_SIZE),
+        context.attribute_parameter(0, gl::VERTEX_ATTRIB_ARRAY_SIZE),
+    ] {
+        assert_eq!(parameter, Parameter::None);
+    }
+    context.bind_attribute_location(&program, 0, "a");
+    context.validate_program(&program);
     for name in [gl::VERSION, MAX_TEXTURE_SIZE, gl::BLEND, 1] {
         assert_eq!(context.parameter(name), Parameter::None);
     }
@@ -387,7 +412,8 @@ fn a_context_tells_its_numbers() {
         } else {
             "Integers"
         };
-        assert_eq!(gpu.process().asked, [format!("{of}({name})")]);
+        let asked = format!("{of}({:?})", Numbers::OfContext { name });
+        assert_eq!(gpu.process().asked, [asked]);
     }
     assert_eq!(gpu.told(), ["Flush"], "it goes before what is asked");
     // ANGLE has more than WebGL.
@@ -441,7 +467,8 @@ fn an_answer_to_something_else_is_the_contexts_end() {
             false
         }
     }
-    let ask: [fn(&mut Context); 6] = [
+    let ask: [fn(&mut Context); 7] = [
+        |context| assert_eq!(context.attribute_offset(0, 1), 0),
         |context| assert_eq!(context.take_error(), gl::CONTEXT_LOST_WEBGL),
         |context| assert_eq!(context.parameter(gl::VIEWPORT), Parameter::None),
         |context| assert_eq!(context.parameter(gl::LINE_WIDTH), Parameter::None),
@@ -544,13 +571,19 @@ fn an_object_is_of_one_context() {
     let shader = another.create_shader(gl::VERTEX_SHADER).unwrap();
     let program = another.create_program().unwrap();
     assert!(another.bind_buffer(gl::ARRAY_BUFFER, Some(&buffer)));
-    let wrong: [&dyn Fn(&mut Context) -> bool; 8] = [
+    let wrong: [&dyn Fn(&mut Context) -> bool; 9] = [
         &|context| context.bind_buffer(gl::ARRAY_BUFFER, Some(&buffer)),
         &|context| context.delete_buffer(&buffer),
         &|context| context.may_use_shader(&shader),
         &|context| context.may_use_program(&program),
         &|context| context.use_program(Some(&program), None),
         &|context| context.compiled(&shader, |_| ()).is_some(),
+        &|context| {
+            context.bind_attribute_location(&program, 0, "at");
+            context.validate_program(&program);
+            context.uniform_location(&program, "a").is_some()
+                || context.active_attribute(&program, 0).is_some()
+        },
         &|context| {
             context.delete_program(&program);
             context.delete_shader(&shader);
@@ -683,49 +716,6 @@ fn what_is_in_use_is_deleted_after() {
 }
 
 #[test]
-fn a_program_draws_once_it_is_linked() {
-    let (mut context, gpu) = context();
-    let program = context.create_program().unwrap();
-    gpu.process().fails_to_compile = true;
-    context.link_program(&program);
-    assert!(!context.use_program(Some(&program), None));
-    assert_eq!(errors(&mut context), [gl::INVALID_OPERATION]);
-    gpu.process().fails_to_compile = false;
-    context.link_program(&program);
-    assert_eq!(context.attribute_location(&program, "at"), 3);
-    gpu.told();
-    let (told, is_used) = told(&mut context, &gpu, |context| {
-        context.use_program(Some(&program), None)
-    });
-    assert!(is_used);
-    assert_eq!(told, ["UseProgram { program: Some(ProgramId(1)) }"]);
-    assert_eq!(gpu.process().asked.len(), 2);
-}
-
-#[test]
-fn an_attribute_is_found_by_its_name() {
-    let (mut context, gpu) = context();
-    let program = context.create_program().unwrap();
-    context.link_program(&program);
-    let mut at = |name: &str| {
-        let at = context.attribute_location(&program, name);
-        (at, errors(&mut context))
-    };
-    assert_eq!(at("at"), (3, vec![]));
-    assert_eq!(at("a t\t"), (-1, vec![]));
-    let invalid = (-1, vec![gl::INVALID_VALUE]);
-    for name in ["\u{e9}", "a$", "'", "\"", "\\", "`", "@", "\0", "\u{7f}"] {
-        assert_eq!(at(name), invalid, "{name}");
-    }
-    assert_eq!(at(&"a".repeat(256)), (-1, vec![]));
-    assert_eq!(at(&"a".repeat(257)), invalid);
-    gpu.process().fails_to_compile = true;
-    context.link_program(&program);
-    assert_eq!(context.attribute_location(&program, "at"), -1);
-    assert_eq!(errors(&mut context), [gl::INVALID_OPERATION]);
-}
-
-#[test]
 fn shaders_and_programs_tell_their_numbers() {
     let (mut context, gpu) = context();
     let shader = context.create_shader(gl::VERTEX_SHADER).unwrap();
@@ -756,6 +746,8 @@ fn shaders_and_programs_tell_their_numbers() {
     let one = Parameter::Number(1);
     assert_eq!(of_program(&mut context, gl::ATTACHED_SHADERS), one);
     assert_eq!(of_program(&mut context, gl::ACTIVE_ATTRIBUTES), one);
+    let none = Parameter::Number(0);
+    assert_eq!(of_program(&mut context, gl::ACTIVE_UNIFORMS), none);
     assert!(errors(&mut context).is_empty());
     assert_eq!(of_shader(&mut context, gl::LINK_STATUS), Parameter::None);
     assert_eq!(errors(&mut context), [gl::INVALID_ENUM]);

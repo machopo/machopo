@@ -31,7 +31,7 @@ gl.clear(gl::GL_COLOR_BUFFER_BIT);
 在 `src/current.rs`：
 
 - **只收數字的**加進 `of_numbers!`，一行。位址過不了編譯（`Number` 只有 `u32`、`i32`、`f32` 和 `bool`）。
-- **一次一個的 `glGen*`、`glDelete*`** 加進 `one_at_a_time!`。
+- **一次一個的 `glGen*`、`glDelete*`** 加進 `one_at_a_time!`；**設 uniform 的**加進 `uniforms!` 或 `matrix_uniforms!`，一個有幾個數字寫在型別裡（`[f32; 3]`）。
 - **收記憶體的**自己寫：長度從 slice 來、放不下時往小的轉，有 `RobustANGLE` 版的用那一版，它連同大小檢查。寫之前看 `soundness.md` 的「加函式時」。
 - 用到的常數加進 `src/gl.rs`。
 

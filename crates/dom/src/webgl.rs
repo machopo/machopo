@@ -7,8 +7,8 @@ use std::cell::Cell;
 
 use elise::{External, Gc, GcObject, HeapVector, JsEdge, Member, Persistent};
 use gfx::Size;
-use webgl::WebGlPictureId;
-use webgl::object::{Buffer, Program, Shader};
+use webgl::object::{Buffer, Program, Shader, UniformLocation};
+use webgl::{ActiveInfo, ShaderPrecision, WebGlPictureId};
 
 use crate::{Cx, Node, NodeRef, sites};
 
@@ -54,6 +54,28 @@ pub enum WebGlObjectKind {
     Buffer(Buffer),
     Shader(Shader),
     Program(Program),
+}
+
+/// Where a program has a uniform (Blink's `WebGLUniformLocation`): it keeps the program.
+#[derive(GcObject)]
+pub struct WebGlUniformLocation {
+    program: Member<WebGlObject>,
+    location: External<UniformLocation>,
+    wrapper: JsEdge,
+}
+
+/// What an attribute or a uniform of a program is (Blink's `WebGLActiveInfo`).
+#[derive(GcObject)]
+pub struct WebGlActiveInfo {
+    info: External<ActiveInfo>,
+    wrapper: JsEdge,
+}
+
+/// Blink's `WebGLShaderPrecisionFormat`.
+#[derive(GcObject)]
+pub struct WebGlShaderPrecisionFormat {
+    precision: External<ShaderPrecision>,
+    wrapper: JsEdge,
 }
 
 /// Where a context has a buffer bound.
@@ -217,14 +239,30 @@ impl<'gc> Cx<'_, 'gc> {
         index: u32,
         buffer: Option<Gc<'gc, WebGlObject>>,
     ) -> bool {
+        let attribute = self.webgl_attribute(context, index);
+        if let Some(attribute) = attribute {
+            attribute.buffer.set(self.gc, buffer);
+        }
+        attribute.is_some()
+    }
+
+    /// The buffer that `context` reads a vertex' attribute `index` from.
+    pub fn webgl_attribute_buffer(
+        &self,
+        context: Gc<'gc, WebGlRenderingContext>,
+        index: u32,
+    ) -> Option<Gc<'gc, WebGlObject>> {
+        self.webgl_attribute(context, index)?.buffer.get(self.gc)
+    }
+
+    fn webgl_attribute(
+        &self,
+        context: Gc<'gc, WebGlRenderingContext>,
+        index: u32,
+    ) -> Option<Gc<'gc, WebGlVertexAttribute>> {
         let attributes = self.webgl_attributes(context);
         let index = usize::try_from(index).unwrap_or(usize::MAX);
-        let attribute = (index < attributes.len()).then(|| attributes.get(self.gc, index));
-        let Some(attribute) = attribute.flatten() else {
-            return false;
-        };
-        attribute.buffer.set(self.gc, buffer);
-        true
+        (index < attributes.len()).then(|| attributes.get(self.gc, index))?
     }
 
     /// `buffer` is deleted: `context` has it bound to nothing any more.
@@ -293,17 +331,43 @@ impl<'gc> Cx<'_, 'gc> {
         program: Gc<'gc, WebGlObject>,
         shader: Gc<'gc, WebGlObject>,
     ) -> bool {
-        let of_its_kind = match self.webgl_object_kind(shader) {
-            WebGlObjectKind::Shader(shader) if shader.kind() == webgl::gl::VERTEX_SHADER => {
-                &program.vertex_shader
-            }
-            _ => &program.fragment_shader,
-        };
+        let of_its_kind = self.webgl_shader_of_kind(program, shader);
         let has_none = of_its_kind.get(self.gc).is_none();
         if has_none {
             of_its_kind.set(self.gc, Some(shader));
         }
         has_none
+    }
+
+    /// `program` doesn't have `shader` any more. Whether it had it.
+    pub fn remove_webgl_shader(
+        &self,
+        program: Gc<'gc, WebGlObject>,
+        shader: Gc<'gc, WebGlObject>,
+    ) -> bool {
+        let of_its_kind = self.webgl_shader_of_kind(program, shader);
+        let has_it = of_its_kind
+            .get(self.gc)
+            .is_some_and(|its| Gc::ptr_eq(its, shader));
+        if has_it {
+            of_its_kind.set(self.gc, None);
+        }
+        has_it
+    }
+
+    /// Where `program` has a shader of the kind that `shader` is.
+    fn webgl_shader_of_kind(
+        &self,
+        program: Gc<'gc, WebGlObject>,
+        shader: Gc<'gc, WebGlObject>,
+    ) -> &'gc Member<WebGlObject> {
+        let program = program.into_ref();
+        match self.webgl_object_kind(shader) {
+            WebGlObjectKind::Shader(shader) if shader.kind() == webgl::gl::VERTEX_SHADER => {
+                &program.vertex_shader
+            }
+            _ => &program.fragment_shader,
+        }
     }
 
     /// `program`, which is gone, has no shaders any more: those it had.
@@ -315,6 +379,80 @@ impl<'gc> Cx<'_, 'gc> {
         program.vertex_shader.set(self.gc, None);
         program.fragment_shader.set(self.gc, None);
         shaders
+    }
+
+    pub fn create_webgl_uniform_location(
+        &self,
+        program: Gc<'gc, WebGlObject>,
+        location: UniformLocation,
+    ) -> Gc<'gc, WebGlUniformLocation> {
+        let location = WebGlUniformLocationInit {
+            program: Some(program),
+            location: External::new(location),
+            wrapper: (),
+        };
+        self.gc.alloc_in(&sites::OTHER, location)
+    }
+
+    /// Where `location` is, if that is of `program`.
+    pub fn webgl_uniform_location(
+        &self,
+        location: Gc<'gc, WebGlUniformLocation>,
+        program: Gc<'gc, WebGlObject>,
+    ) -> Option<UniformLocation> {
+        let its = location.program.get(self.gc)?;
+        Gc::ptr_eq(its, program).then(|| *location.location.get())
+    }
+
+    pub fn create_webgl_active_info(&self, info: ActiveInfo) -> Gc<'gc, WebGlActiveInfo> {
+        let info = WebGlActiveInfoInit {
+            info: External::new(info),
+            wrapper: (),
+        };
+        self.gc.alloc_in(&sites::OTHER, info)
+    }
+
+    pub fn webgl_active_info(&self, info: Gc<'gc, WebGlActiveInfo>) -> &'gc ActiveInfo {
+        info.into_ref().info.get()
+    }
+
+    pub fn create_webgl_shader_precision(
+        &self,
+        precision: ShaderPrecision,
+    ) -> Gc<'gc, WebGlShaderPrecisionFormat> {
+        let precision = WebGlShaderPrecisionFormatInit {
+            precision: External::new(precision),
+            wrapper: (),
+        };
+        self.gc.alloc_in(&sites::OTHER, precision)
+    }
+
+    pub fn webgl_shader_precision(
+        &self,
+        precision: Gc<'gc, WebGlShaderPrecisionFormat>,
+    ) -> ShaderPrecision {
+        *precision.into_ref().precision.get()
+    }
+
+    pub(crate) fn webgl_uniform_location_wrapper_edge(
+        &self,
+        location: Gc<'gc, WebGlUniformLocation>,
+    ) -> &'gc JsEdge {
+        &location.into_ref().wrapper
+    }
+
+    pub(crate) fn webgl_active_info_wrapper_edge(
+        &self,
+        info: Gc<'gc, WebGlActiveInfo>,
+    ) -> &'gc JsEdge {
+        &info.into_ref().wrapper
+    }
+
+    pub(crate) fn webgl_shader_precision_wrapper_edge(
+        &self,
+        precision: Gc<'gc, WebGlShaderPrecisionFormat>,
+    ) -> &'gc JsEdge {
+        &precision.into_ref().wrapper
     }
 
     pub(crate) fn webgl_context_wrapper_edge(

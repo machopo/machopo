@@ -426,6 +426,9 @@ pub enum ObjectRef<'gc> {
     ImageBitmapRenderingContext(Gc<'gc, crate::ImageBitmapRenderingContext>),
     WebGlRenderingContext(Gc<'gc, crate::WebGlRenderingContext>),
     WebGlObject(Gc<'gc, crate::WebGlObject>),
+    WebGlUniformLocation(Gc<'gc, crate::WebGlUniformLocation>),
+    WebGlActiveInfo(Gc<'gc, crate::WebGlActiveInfo>),
+    WebGlShaderPrecisionFormat(Gc<'gc, crate::WebGlShaderPrecisionFormat>),
     CanvasGradient(Gc<'gc, crate::CanvasGradient>),
     CanvasPattern(Gc<'gc, crate::CanvasPattern>),
     ImageData(Gc<'gc, crate::ImageData>),
@@ -542,6 +545,9 @@ impl<'gc> ObjectRef<'gc> {
             Self::ImageBitmapRenderingContext(object) => object.erase(),
             Self::WebGlRenderingContext(object) => object.erase(),
             Self::WebGlObject(object) => object.erase(),
+            Self::WebGlUniformLocation(object) => object.erase(),
+            Self::WebGlActiveInfo(object) => object.erase(),
+            Self::WebGlShaderPrecisionFormat(object) => object.erase(),
             Self::CanvasGradient(object) => object.erase(),
             Self::CanvasPattern(object) => object.erase(),
             Self::ImageData(object) => object.erase(),
@@ -1061,6 +1067,24 @@ impl<'gc> From<Gc<'gc, crate::WebGlObject>> for ObjectRef<'gc> {
     }
 }
 
+impl<'gc> From<Gc<'gc, crate::WebGlUniformLocation>> for ObjectRef<'gc> {
+    fn from(location: Gc<'gc, crate::WebGlUniformLocation>) -> Self {
+        Self::WebGlUniformLocation(location)
+    }
+}
+
+impl<'gc> From<Gc<'gc, crate::WebGlActiveInfo>> for ObjectRef<'gc> {
+    fn from(info: Gc<'gc, crate::WebGlActiveInfo>) -> Self {
+        Self::WebGlActiveInfo(info)
+    }
+}
+
+impl<'gc> From<Gc<'gc, crate::WebGlShaderPrecisionFormat>> for ObjectRef<'gc> {
+    fn from(precision: Gc<'gc, crate::WebGlShaderPrecisionFormat>) -> Self {
+        Self::WebGlShaderPrecisionFormat(precision)
+    }
+}
+
 impl<'gc> From<Gc<'gc, crate::CanvasGradient>> for ObjectRef<'gc> {
     fn from(gradient: Gc<'gc, crate::CanvasGradient>) -> Self {
         Self::CanvasGradient(gradient)
@@ -1321,6 +1345,9 @@ pub enum ObjectRoot {
     ImageBitmapRenderingContext(Persistent<crate::ImageBitmapRenderingContext>),
     WebGlRenderingContext(Persistent<crate::WebGlRenderingContext>),
     WebGlObject(Persistent<crate::WebGlObject>),
+    WebGlUniformLocation(Persistent<crate::WebGlUniformLocation>),
+    WebGlActiveInfo(Persistent<crate::WebGlActiveInfo>),
+    WebGlShaderPrecisionFormat(Persistent<crate::WebGlShaderPrecisionFormat>),
     CanvasGradient(Persistent<crate::CanvasGradient>),
     CanvasPattern(Persistent<crate::CanvasPattern>),
     ImageData(Persistent<crate::ImageData>),
@@ -1448,6 +1475,11 @@ impl ObjectRoot {
             }
             Self::WebGlRenderingContext(root) => ObjectRef::WebGlRenderingContext(root.get(cx)),
             Self::WebGlObject(root) => ObjectRef::WebGlObject(root.get(cx)),
+            Self::WebGlUniformLocation(root) => ObjectRef::WebGlUniformLocation(root.get(cx)),
+            Self::WebGlActiveInfo(root) => ObjectRef::WebGlActiveInfo(root.get(cx)),
+            Self::WebGlShaderPrecisionFormat(root) => {
+                ObjectRef::WebGlShaderPrecisionFormat(root.get(cx))
+            }
             Self::CanvasGradient(root) => ObjectRef::CanvasGradient(root.get(cx)),
             Self::CanvasPattern(root) => ObjectRef::CanvasPattern(root.get(cx)),
             Self::ImageData(root) => ObjectRef::ImageData(root.get(cx)),
@@ -2921,6 +2953,13 @@ impl<'gc> Cx<'_, 'gc> {
             }
             ObjectRef::WebGlRenderingContext(context) => self.webgl_context_wrapper_edge(context),
             ObjectRef::WebGlObject(object) => self.webgl_object_wrapper_edge(object),
+            ObjectRef::WebGlUniformLocation(location) => {
+                self.webgl_uniform_location_wrapper_edge(location)
+            }
+            ObjectRef::WebGlActiveInfo(info) => self.webgl_active_info_wrapper_edge(info),
+            ObjectRef::WebGlShaderPrecisionFormat(precision) => {
+                self.webgl_shader_precision_wrapper_edge(precision)
+            }
             ObjectRef::CanvasGradient(gradient) => self.canvas_gradient_wrapper_edge(gradient),
             ObjectRef::CanvasPattern(pattern) => self.canvas_pattern_wrapper_edge(pattern),
             ObjectRef::ImageData(image_data) => self.image_data_wrapper_edge(image_data),
@@ -3156,6 +3195,15 @@ impl<'gc> Cx<'_, 'gc> {
             }
             ObjectRef::WebGlObject(object) => {
                 ObjectRoot::WebGlObject(Persistent::new(self.gc, object))
+            }
+            ObjectRef::WebGlUniformLocation(location) => {
+                ObjectRoot::WebGlUniformLocation(Persistent::new(self.gc, location))
+            }
+            ObjectRef::WebGlActiveInfo(info) => {
+                ObjectRoot::WebGlActiveInfo(Persistent::new(self.gc, info))
+            }
+            ObjectRef::WebGlShaderPrecisionFormat(precision) => {
+                ObjectRoot::WebGlShaderPrecisionFormat(Persistent::new(self.gc, precision))
             }
             ObjectRef::CanvasGradient(gradient) => {
                 ObjectRoot::CanvasGradient(Persistent::new(self.gc, gradient))

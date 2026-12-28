@@ -9,8 +9,8 @@ use std::sync::Arc;
 use gfx::Size;
 use gl_angle::{Display, gl};
 use protocol::webgl::{
-    Answer, BufferId, Command, Data, DrawingBufferAttributes, Plain, ProgramId, Question, ShaderId,
-    WebGlVersion, push,
+    Answer, BufferId, Command, Data, DrawingBufferAttributes, Numbers, Plain, ProgramId, Question,
+    ShaderId, WebGlVersion, push,
 };
 use serde::de::value::U32Deserializer;
 use serde::de::{self, Deserialize, DeserializeSeed, IntoDeserializer, Visitor};
@@ -200,6 +200,21 @@ const F32S: [f32; 8] = [
     f32::INFINITY,
 ];
 
+/// Of uniforms: those that there may be, and next to them.
+const LOCATIONS: [i32; 9] = [0, 1, 2, 3, 4, 5, 6, 9, -1];
+
+/// Those of the triangle's corners, 16 bits each, as bytes.
+const INDICES: [u8; 12] = {
+    let mut indices = [0; 12];
+    let mut at = 0;
+    while at < 6 {
+        let index = (at as u16 % 3).to_ne_bytes();
+        [indices[at * 2], indices[at * 2 + 1]] = index;
+        at += 1;
+    }
+    indices
+};
+
 /// The corners of a triangle and more, as bytes.
 const DATA: [u8; 100] = {
     let corners = [-1f32, -1., 1., -1., -1., 1.];
@@ -212,12 +227,20 @@ const DATA: [u8; 100] = {
     data
 };
 
-const VERTEX: &str = "attribute vec2 at; void main() { gl_Position = vec4(at, 0.0, 1.0); }";
+/// With no uniform set it is the triangle as it is.
+const VERTEX: &str = "attribute vec2 at; uniform mat2 turn; uniform vec2 by[2];
+    void main() { gl_Position = vec4(at + turn * at + by[1], by[0].x, 1.0); }";
 
-const SOURCES: [&str; 9] = [
+const SOURCES: [&str; 10] = [
     VERTEX,
     "attribute vec4 at, too; varying vec4 v; void main() { v = too; gl_Position = at; }",
-    "void main() { gl_FragColor = vec4(0.0, 0.0, 1.0, 1.0); }",
+    "precision mediump float; uniform vec4 dye; uniform ivec3 parts; uniform bool is;
+     void main() {
+         gl_FragColor = vec4(0.0, 0.0, 1.0, 1.0) + dye;
+         if (is) gl_FragColor.rgb = vec3(parts);
+     }",
+    "precision mediump float; uniform struct { sampler2D from; mat3 how; float by[4]; } it;
+     void main() { gl_FragColor = texture2D(it.from, it.how[1].xy) * it.by[2]; }",
     "precision mediump float; varying vec4 v; void main() { gl_FragColor = v; }",
     "#version 300 es\nin vec4 at; void main() { gl_Position = at; gl_PointSize = 9.0; }",
     "#version 300 es\nprecision highp float; out vec4 c; void main() { c = vec4(1); }",
@@ -225,6 +248,9 @@ const SOURCES: [&str; 9] = [
     "#extension GL_EXT_nothing : require\n\u{1}\\",
     "",
 ];
+
+/// What a page may call an attribute.
+const ATTRIBUTES: [&str; 5] = ["at", "too", "v", "", "a\0t"];
 
 impl AnyCommand<'_> {
     /// Of `all`, and now and then what no bits rule out.
@@ -249,9 +275,23 @@ impl AnyCommand<'_> {
                     .of(&[gl::GL_VERTEX_SHADER, gl::GL_FRAGMENT_SHADER]);
             }
             ("VertexAttribPointer", "kind") if is_right => &[gl::GL_FLOAT],
-            (_, "target") if is_right => &[gl::GL_ARRAY_BUFFER],
+            // The renderer lets it have 31 bits.
+            (_, "offset") if is_right => &[0, 0, 0, 2, 4, 8],
+            (_, "offset") => return self.random.of(&[1, 3, 1000, 1 << 20, 0x7FFF_FFFF]),
+            ("DrawElements", "kind") if is_right => &[
+                gl::GL_UNSIGNED_SHORT,
+                gl::GL_UNSIGNED_SHORT,
+                gl::GL_UNSIGNED_BYTE,
+            ],
+            (_, "target") if is_right => &[
+                gl::GL_ARRAY_BUFFER,
+                gl::GL_ARRAY_BUFFER,
+                gl::GL_ELEMENT_ARRAY_BUFFER,
+            ],
             (_, "usage") if is_right => &[gl::GL_STATIC_DRAW],
-            ("DrawArrays", "mode") if is_right => &[gl::GL_POINTS, gl::GL_TRIANGLES],
+            ("DrawArrays" | "DrawElements", "mode") if is_right => {
+                &[gl::GL_POINTS, gl::GL_TRIANGLES]
+            }
             ("Clear", "mask") if is_right => {
                 &[gl::GL_COLOR_BUFFER_BIT, gl::GL_COLOR_BUFFER_BIT | 0x500]
             }
@@ -284,6 +324,7 @@ impl AnyCommand<'_> {
                 .random
                 .of(&[0, 1, 2, 3, 3, 3, 4, 64, 300, -1, i32::MIN]),
             "size" if !self.random.one_in(12) => self.random.of(&[1, 2, 3, 4]),
+            "location" if !self.random.one_in(12) => self.random.of(&LOCATIONS),
             _ => self.number(&I32S, |any| {
                 i32::from_ne_bytes(u32::try_from(any).unwrap().to_ne_bytes())
             }),
@@ -291,16 +332,11 @@ impl AnyCommand<'_> {
     }
 
     fn i64(&mut self) -> i64 {
-        let number = match self.field {
+        match self.field {
             "offset" if !self.random.one_in(12) => self.random.of(&[0, 0, 4, 8]),
             // No more than some memory, unless it is more than there is.
             _ => self.random.of(&I64S),
-        };
-        // The renderer lets the page have none less than 0 here.
-        if self.command == "VertexAttribPointer" {
-            return number.max(0);
         }
-        number
     }
 
     /// A new number of `kind`, one of a thing that is there, or one that is there no more
@@ -358,11 +394,19 @@ impl<'de> de::Deserializer<'de> for &mut AnyCommand<'_> {
     }
 
     fn deserialize_str<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Nothing> {
-        visitor.visit_borrowed_str(self.random.of(&SOURCES))
+        visitor.visit_borrowed_str(match self.field {
+            "name" => self.random.of(&ATTRIBUTES),
+            _ => self.random.of(&SOURCES),
+        })
     }
 
     fn deserialize_bytes<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Nothing> {
-        visitor.visit_borrowed_bytes(&DATA[..self.random.of(&[0, 1, 12, 24, 24, 100])])
+        let len = match self.field {
+            // Of uniforms: what each kind has for one, and more.
+            "values" => self.random.of(&[0, 1, 4, 8, 12, 16, 32, 36, 48, 64, 100]),
+            _ => self.random.of(&[0, 1, 12, 24, 24, 100]),
+        };
+        visitor.visit_borrowed_bytes(&DATA[..len])
     }
 
     fn deserialize_option<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Nothing> {
@@ -388,7 +432,7 @@ impl<'de> de::Deserializer<'de> for &mut AnyCommand<'_> {
         commands: &'static [&'static str],
         visitor: V,
     ) -> Result<V::Value, Nothing> {
-        // One of a kind of them, once `Command` said which kind.
+        // One of a kind of them, once `Command` said which kind, or what a field is.
         self.command = self.random.of(commands);
         visitor.visit_enum(self)
     }
@@ -497,7 +541,7 @@ impl Page {
     fn begin(&mut self) -> Vec<u8> {
         self.things.made = 2;
         for (kind, there) in [
-            ("BufferId", [1].as_slice()),
+            ("BufferId", [1, 2].as_slice()),
             ("ProgramId", &[1]),
             ("ShaderId", &[1, 2]),
         ] {
@@ -506,6 +550,7 @@ impl Page {
         let (buffer, program) = (BufferId(1), ProgramId(1));
         let [vertex, fragment] = [ShaderId(1), ShaderId(2)];
         let target = gl::GL_ARRAY_BUFFER;
+        let (indices, elements) = (BufferId(2), gl::GL_ELEMENT_ARRAY_BUFFER);
         let shader = |shader, kind, source| {
             [
                 Command::CreateShader { shader, kind },
@@ -532,6 +577,16 @@ impl Page {
                 Command::BufferDataFrom {
                     target,
                     data: Data(&DATA[..24]),
+                    usage: gl::GL_STATIC_DRAW,
+                },
+                Command::CreateBuffer { buffer: indices },
+                Command::BindBuffer {
+                    target: elements,
+                    buffer: Some(indices),
+                },
+                Command::BufferDataFrom {
+                    target: elements,
+                    data: Data(&INDICES),
                     usage: gl::GL_STATIC_DRAW,
                 },
                 Command::VertexAttribPointer {
@@ -579,9 +634,53 @@ impl Page {
             0 if !shaders.is_empty() => Question::Compiled(ShaderId(self.random.of(shaders))),
             1 if !programs.is_empty() => Question::Linked(ProgramId(self.random.of(programs))),
             2 => Question::IsEnabled(self.random.of(&CAPABILITIES)),
-            3 => Question::Integers(self.random.of(&NAMES)),
-            4 => Question::Floats(self.random.of(&NAMES)),
+            3 => Question::Integers(self.numbers()),
+            4 => Question::Floats(self.numbers()),
             _ => Question::Error,
+        }
+    }
+
+    fn numbers(&mut self) -> Numbers {
+        let programs = &self.things.there["ProgramId"];
+        let index = self.random.of(&[0, 0, 1, 15, 16, u32::MAX]);
+        match self.random.below(6) {
+            0 => Numbers::OfBuffer {
+                target: self.random.of(&U32S[..4]),
+                name: self
+                    .random
+                    .of(&[gl::GL_BUFFER_SIZE, gl::GL_BUFFER_USAGE, 5]),
+            },
+            1 => Numbers::OfAttribute {
+                index,
+                name: self.random.of(&[
+                    gl::GL_CURRENT_VERTEX_ATTRIB,
+                    gl::GL_VERTEX_ATTRIB_ARRAY_ENABLED,
+                    gl::GL_VERTEX_ATTRIB_ARRAY_STRIDE,
+                    gl::GL_VERTEX_ATTRIB_ARRAY_POINTER,
+                    5,
+                ]),
+            },
+            2 => Numbers::OffsetOfAttribute {
+                index,
+                name: self.random.of(&[
+                    gl::GL_VERTEX_ATTRIB_ARRAY_POINTER,
+                    gl::GL_VERTEX_ATTRIB_ARRAY_STRIDE,
+                ]),
+            },
+            3 if !programs.is_empty() => Numbers::OfUniform {
+                program: ProgramId(self.random.of(programs)),
+                location: self.random.of(&LOCATIONS),
+            },
+            // The renderer lets the page have no others.
+            4 => Numbers::OfPrecision {
+                shader: self
+                    .random
+                    .of(&[gl::GL_VERTEX_SHADER, gl::GL_FRAGMENT_SHADER]),
+                precision: self.random.of(&[gl::GL_HIGH_FLOAT, gl::GL_LOW_INT]),
+            },
+            _ => Numbers::OfContext {
+                name: self.random.of(&NAMES),
+            },
         }
     }
 

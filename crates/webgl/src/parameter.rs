@@ -3,7 +3,7 @@
 
 use std::borrow::Cow;
 
-use protocol::webgl::Limit;
+use protocol::webgl::{Limit, Numbers};
 
 use crate::{Answer, Context, Question, gl};
 
@@ -29,8 +29,18 @@ pub enum Parameter {
     Floats(Vec<f32>),
 }
 
+/// What a shader's numbers of a precision are like (`WebGLShaderPrecisionFormat`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ShaderPrecision {
+    /// The logarithms of the least and of the greatest.
+    pub range_min: i32,
+    pub range_max: i32,
+    /// How many bits those between have.
+    pub precision: i32,
+}
+
 /// The types of those that the GPU process is asked for.
-enum Kind {
+pub(crate) enum Kind {
     Bool,
     Bools,
     Number,
@@ -38,6 +48,37 @@ enum Kind {
     Enum,
     Float,
     Floats,
+}
+
+impl Kind {
+    /// Of what a uniform's value is told as, whose type is `kind`.
+    pub(crate) fn of_uniform(kind: u32) -> Option<Self> {
+        Some(match kind {
+            gl::FLOAT => Self::Float,
+            gl::FLOAT_VEC2
+            | gl::FLOAT_VEC3
+            | gl::FLOAT_VEC4
+            | gl::FLOAT_MAT2
+            | gl::FLOAT_MAT3
+            | gl::FLOAT_MAT4 => Self::Floats,
+            gl::INT | gl::SAMPLER_2D | gl::SAMPLER_CUBE => Self::Number,
+            gl::INT_VEC2 | gl::INT_VEC3 | gl::INT_VEC4 => Self::Numbers,
+            gl::BOOL => Self::Bool,
+            gl::BOOL_VEC2 | gl::BOOL_VEC3 | gl::BOOL_VEC4 => Self::Bools,
+            _ => return None,
+        })
+    }
+
+    /// Of what a page is told of a vertex' attribute.
+    fn of_attribute(name: u32) -> Option<Self> {
+        Some(match name {
+            gl::CURRENT_VERTEX_ATTRIB => Self::Floats,
+            gl::VERTEX_ATTRIB_ARRAY_ENABLED | gl::VERTEX_ATTRIB_ARRAY_NORMALIZED => Self::Bool,
+            gl::VERTEX_ATTRIB_ARRAY_SIZE | gl::VERTEX_ATTRIB_ARRAY_STRIDE => Self::Number,
+            gl::VERTEX_ATTRIB_ARRAY_TYPE => Self::Enum,
+            _ => return None,
+        })
+    }
 }
 
 /// The one of what OpenGL calls `name`, if WebGL has it.
@@ -140,30 +181,121 @@ impl Context {
             self.fail(gl::INVALID_ENUM);
             return Parameter::None;
         };
-        self.asked(name, &kind).unwrap_or(Parameter::None)
+        self.asked(Numbers::OfContext { name }, &kind)
     }
 
-    fn asked(&mut self, name: u32, kind: &Kind) -> Option<Parameter> {
+    /// What the GPU process says that `which` are, as a page is told what is of `kind`.
+    /// None if it says that there are none.
+    pub(crate) fn asked(&mut self, which: Numbers, kind: &Kind) -> Parameter {
         if matches!(kind, Kind::Float | Kind::Floats) {
-            let floats = self.ask(Question::Floats(name), |answer| match answer {
+            let floats = self.ask(Question::Floats(which), |answer| match answer {
                 Answer::Floats(floats) => Some(floats),
                 _ => None,
-            })?;
-            return Some(match kind {
-                Kind::Float => Parameter::Float(*floats.first()?),
-                _ => Parameter::Floats(floats.to_vec()),
             });
+            let floats = floats.unwrap_or_default();
+            return match (kind, floats.first()) {
+                (_, None) => Parameter::None,
+                (Kind::Float, Some(float)) => Parameter::Float(*float),
+                _ => Parameter::Floats(floats.to_vec()),
+            };
         }
-        let numbers = self.ask(Question::Integers(name), |answer| match answer {
-            Answer::Integers(numbers) => Some(numbers),
-            _ => None,
-        })?;
-        Some(match kind {
+        let numbers = self.integers(which);
+        let Some(first) = numbers.first() else {
+            return Parameter::None;
+        };
+        match kind {
             Kind::Bools => Parameter::Bools(numbers.iter().map(|number| *number != 0).collect()),
-            Kind::Numbers => Parameter::Numbers(numbers.to_vec()),
-            Kind::Bool => Parameter::Bool(*numbers.first()? != 0),
-            Kind::Enum => Parameter::Enum(numbers.first()?.cast_unsigned()),
-            _ => Parameter::Number(*numbers.first()?),
+            Kind::Numbers => Parameter::Numbers(numbers),
+            Kind::Bool => Parameter::Bool(*first != 0),
+            Kind::Enum => Parameter::Enum(first.cast_unsigned()),
+            _ => Parameter::Number(*first),
+        }
+    }
+
+    /// The whole numbers that `which` are: none if it is wrong to ask for them, or the
+    /// context is lost.
+    fn integers(&mut self, which: Numbers) -> Vec<i32> {
+        let numbers = self.ask(Question::Integers(which), |answer| match answer {
+            Answer::Integers(numbers) => Some(numbers.to_vec()),
+            _ => None,
+        });
+        numbers.unwrap_or_default()
+    }
+
+    /// `getBufferParameter`.
+    pub fn buffer_parameter(&mut self, target: u32, name: u32) -> Parameter {
+        if self.is_lost || !self.may_be_target(target) {
+            return Parameter::None;
+        }
+        let kind = match name {
+            gl::BUFFER_SIZE => Kind::Number,
+            gl::BUFFER_USAGE => Kind::Enum,
+            _ => {
+                self.fail(gl::INVALID_ENUM);
+                return Parameter::None;
+            }
+        };
+        self.asked(Numbers::OfBuffer { target, name }, &kind)
+    }
+
+    /// Whether a vertex has an attribute `index`, which is wrong if not.
+    pub fn has_attribute(&mut self, index: u32) -> bool {
+        let count = u32::try_from(self.limits.max_vertex_attribs).unwrap_or(0);
+        if index >= count {
+            self.fail(gl::INVALID_VALUE);
+        }
+        index < count
+    }
+
+    /// A page's offset into a buffer as OpenGL has it, which one below 0 or beyond 31 bits
+    /// is wrong for.
+    pub fn offset(&mut self, offset: i64) -> Option<u32> {
+        let error = match u32::try_from(offset) {
+            Err(_) if offset < 0 => gl::INVALID_VALUE,
+            Ok(offset) if offset <= i32::MAX.cast_unsigned() => return Some(offset),
+            _ => gl::INVALID_OPERATION,
+        };
+        self.fail(error);
+        None
+    }
+
+    /// `getVertexAttrib`, but for the buffer, which its page has.
+    pub fn attribute_parameter(&mut self, index: u32, name: u32) -> Parameter {
+        if self.is_lost || !self.has_attribute(index) {
+            return Parameter::None;
+        }
+        let Some(kind) = Kind::of_attribute(name) else {
+            self.fail(gl::INVALID_ENUM);
+            return Parameter::None;
+        };
+        self.asked(Numbers::OfAttribute { index, name }, &kind)
+    }
+
+    /// `getVertexAttribOffset`: 0 if it is wrong to ask for it.
+    pub fn attribute_offset(&mut self, index: u32, name: u32) -> i32 {
+        if self.is_lost {
+            return 0;
+        }
+        let offset = self.integers(Numbers::OffsetOfAttribute { index, name });
+        offset.first().copied().unwrap_or(0)
+    }
+
+    /// `getShaderPrecisionFormat`.
+    pub fn shader_precision(&mut self, shader: u32, precision: u32) -> Option<ShaderPrecision> {
+        let is_one = matches!(shader, gl::VERTEX_SHADER | gl::FRAGMENT_SHADER)
+            && matches!(precision, gl::LOW_FLOAT..=gl::HIGH_INT);
+        if self.is_lost || !is_one {
+            self.fail(gl::INVALID_ENUM);
+            return None;
+        }
+        let numbers = self.integers(Numbers::OfPrecision { shader, precision });
+        let &[range_min, range_max, precision] = &numbers[..] else {
+            return None;
+        };
+        Some(ShaderPrecision {
+            range_min,
+            range_max,
+            precision,
         })
     }
 }

@@ -35,7 +35,7 @@ use crate::typed::{
     EmptyStringDefault, EncodeIntoWritten, EnforcedI32, EnforcedU32, EnforcedU64, EntryDetail,
     ErrorEventObject, EventHandler, EventOrUndefined, EventSourceObject, FetchPromise,
     FetchRequestInit, FetchResponseInit, FileObject, FileReaderObject, FilledView, FiniteDouble,
-    Float32ArrayArg, Float64ArrayArg, FocusEventObject, FontFaceListArg,
+    Float32ArrayArg, Float32List, Float64ArrayArg, FocusEventObject, FontFaceListArg,
     FontFaceSetLoadEventObject, FontFaceSetObject, FontFaceSourceArg, FormControlsCollectionObject,
     FormDataEntryValue, FormDataEntryValues, FormDataEventObject, FormDataObject,
     FrameRequestCallback, FrozenArray, FrozenStrings, GetHtmlOptionsArg, HTMLCollectionOrElement,
@@ -46,7 +46,7 @@ use crate::typed::{
     IdbOptKeyArg, IdbOptQueryArg, IdbOptUtf16, IdbPutInput, IdbQueryArg, IdbReqEnforceRangeU32,
     IdbReqKeyPathArg, IdbRequestObject, IdbRequestResult, IdbRequestSource, IdbStoreNames,
     IdbTransactionObject, IdbUtf16, IdbVersionChangeEventObject, IdleRequestCallback,
-    ImageBitmapSource, InputEventObject, IntersectionObserverCallback,
+    ImageBitmapSource, InputEventObject, Int32List, IntersectionObserverCallback,
     IntersectionObserverEntryInitArg, IntersectionObserverInitArg, IsNull, JsonData, JsonObject,
     KeyboardEventObject, Keyframes, LegacyNullToEmptyString, LongDefaultMinusOne, LongDefaultOne,
     LongLong, MeasureStart, MediaQueryListEventObject, MediaQueryListObject, MediaSourceObject,
@@ -6171,6 +6171,8 @@ crate::declare! {
         method getSupportedExtensions() -> Nullable<Strings> = webgl::get_supported_extensions;
         method getExtension(name: DomString) -> AlwaysNull = webgl::get_extension;
         method attachShader(program: WebGLProgram, shader: WebGLShader) = webgl::attach_shader;
+        method bindAttribLocation(program: WebGLProgram, index: u32, name: DomString) =
+            webgl::bind_attrib_location;
         method bindBuffer(target: u32, buffer: Option<WebGLBuffer>) = webgl::bind_buffer;
         method blendColor(
             red: UnrestrictedFloat,
@@ -6208,18 +6210,25 @@ crate::declare! {
         method depthFunc(func: u32) = webgl::depth_func;
         method depthMask(flag: bool) = webgl::depth_mask;
         method depthRange(zNear: UnrestrictedFloat, zFar: UnrestrictedFloat) = webgl::depth_range;
+        method detachShader(program: WebGLProgram, shader: WebGLShader) = webgl::detach_shader;
         method disable(cap: u32) = webgl::disable;
         method disableVertexAttribArray(index: u32) = webgl::disable_vertex_attrib_array;
         method drawArrays(mode: u32, first: i32, count: i32) = webgl::draw_arrays;
+        method drawElements(mode: u32, count: i32, r#type: u32, offset: LongLong) = webgl::draw_elements;
         method enable(cap: u32) = webgl::enable;
         method enableVertexAttribArray(index: u32) = webgl::enable_vertex_attrib_array;
         // Nobody waits for the GPU: what the page would see of it, it waits for by asking.
         method finish() = webgl::flush;
         method flush() = webgl::flush;
         method frontFace(mode: u32) = webgl::front_face;
+        method getActiveAttrib(program: WebGLProgram, index: u32) -> Option<WebGLActiveInfo> =
+            webgl::get_active_attrib;
+        method getActiveUniform(program: WebGLProgram, index: u32) -> Option<WebGLActiveInfo> =
+            webgl::get_active_uniform;
         method getAttachedShaders(program: WebGLProgram) -> Nullable<Sequence<WebGLShader>> =
             webgl::get_attached_shaders;
         method getAttribLocation(program: WebGLProgram, name: DomString) -> i32 = webgl::get_attrib_location;
+        method getBufferParameter(target: u32, pname: u32) -> WebGlParameter = webgl::get_buffer_parameter;
         method getError() -> u32 = webgl::get_error;
         method getParameter(pname: u32) -> WebGlParameter = webgl::get_parameter;
         method getProgramInfoLog(program: WebGLProgram) -> Option<DomString> = webgl::get_program_info_log;
@@ -6227,7 +6236,17 @@ crate::declare! {
             webgl::get_program_parameter;
         method getShaderInfoLog(shader: WebGLShader) -> Option<DomString> = webgl::get_shader_info_log;
         method getShaderParameter(shader: WebGLShader, pname: u32) -> WebGlParameter = webgl::get_shader_parameter;
+        method getShaderPrecisionFormat(
+            shadertype: u32,
+            precisiontype: u32,
+        ) -> Option<WebGLShaderPrecisionFormat> = webgl::get_shader_precision_format;
         method getShaderSource(shader: WebGLShader) -> Option<DomString> = webgl::get_shader_source;
+        method getUniform(program: WebGLProgram, location: WebGLUniformLocation) -> WebGlParameter =
+            webgl::get_uniform;
+        method getUniformLocation(program: WebGLProgram, name: DomString) -> Option<WebGLUniformLocation> =
+            webgl::get_uniform_location;
+        method getVertexAttrib(index: u32, pname: u32) -> WebGlParameter = webgl::get_vertex_attrib;
+        method getVertexAttribOffset(index: u32, pname: u32) -> i32 = webgl::get_vertex_attrib_offset;
         method hint(target: u32, mode: u32) = webgl::hint;
         method isBuffer(buffer: Option<WebGLBuffer>) -> bool = webgl::is_buffer;
         method isEnabled(cap: u32) -> bool = webgl::is_enabled;
@@ -6247,7 +6266,101 @@ crate::declare! {
         method stencilOp(fail: u32, zfail: u32, zpass: u32) = webgl::stencil_op;
         method stencilOpSeparate(face: u32, fail: u32, zfail: u32, zpass: u32) =
             webgl::stencil_op_separate;
+        method uniform1f(
+            location: Option<WebGLUniformLocation>,
+            x: UnrestrictedFloat,
+        ) = webgl::uniform_1f;
+        method uniform1fv(location: Option<WebGLUniformLocation>, v: Float32List) = webgl::uniform_1fv;
+        method uniform1i(
+            location: Option<WebGLUniformLocation>,
+            x: i32,
+        ) = webgl::uniform_1i;
+        method uniform1iv(location: Option<WebGLUniformLocation>, v: Int32List) = webgl::uniform_1iv;
+        method uniform2f(
+            location: Option<WebGLUniformLocation>,
+            x: UnrestrictedFloat,
+            y: UnrestrictedFloat,
+        ) = webgl::uniform_2f;
+        method uniform2fv(location: Option<WebGLUniformLocation>, v: Float32List) = webgl::uniform_2fv;
+        method uniform2i(
+            location: Option<WebGLUniformLocation>,
+            x: i32,
+            y: i32,
+        ) = webgl::uniform_2i;
+        method uniform2iv(location: Option<WebGLUniformLocation>, v: Int32List) = webgl::uniform_2iv;
+        method uniform3f(
+            location: Option<WebGLUniformLocation>,
+            x: UnrestrictedFloat,
+            y: UnrestrictedFloat,
+            z: UnrestrictedFloat,
+        ) = webgl::uniform_3f;
+        method uniform3fv(location: Option<WebGLUniformLocation>, v: Float32List) = webgl::uniform_3fv;
+        method uniform3i(
+            location: Option<WebGLUniformLocation>,
+            x: i32,
+            y: i32,
+            z: i32,
+        ) = webgl::uniform_3i;
+        method uniform3iv(location: Option<WebGLUniformLocation>, v: Int32List) = webgl::uniform_3iv;
+        method uniform4f(
+            location: Option<WebGLUniformLocation>,
+            x: UnrestrictedFloat,
+            y: UnrestrictedFloat,
+            z: UnrestrictedFloat,
+            w: UnrestrictedFloat,
+        ) = webgl::uniform_4f;
+        method uniform4fv(location: Option<WebGLUniformLocation>, v: Float32List) = webgl::uniform_4fv;
+        method uniform4i(
+            location: Option<WebGLUniformLocation>,
+            x: i32,
+            y: i32,
+            z: i32,
+            w: i32,
+        ) = webgl::uniform_4i;
+        method uniform4iv(location: Option<WebGLUniformLocation>, v: Int32List) = webgl::uniform_4iv;
+        method uniformMatrix2fv(
+            location: Option<WebGLUniformLocation>,
+            transpose: bool,
+            value: Float32List,
+        ) = webgl::uniform_matrix_2fv;
+        method uniformMatrix3fv(
+            location: Option<WebGLUniformLocation>,
+            transpose: bool,
+            value: Float32List,
+        ) = webgl::uniform_matrix_3fv;
+        method uniformMatrix4fv(
+            location: Option<WebGLUniformLocation>,
+            transpose: bool,
+            value: Float32List,
+        ) = webgl::uniform_matrix_4fv;
         method useProgram(program: Option<WebGLProgram>) = webgl::use_program;
+        method validateProgram(program: WebGLProgram) = webgl::validate_program;
+        method vertexAttrib1f(
+            index: u32,
+            x: UnrestrictedFloat,
+        ) = webgl::vertex_attrib_1f;
+        method vertexAttrib1fv(index: u32, values: Float32List) = webgl::vertex_attrib_1fv;
+        method vertexAttrib2f(
+            index: u32,
+            x: UnrestrictedFloat,
+            y: UnrestrictedFloat,
+        ) = webgl::vertex_attrib_2f;
+        method vertexAttrib2fv(index: u32, values: Float32List) = webgl::vertex_attrib_2fv;
+        method vertexAttrib3f(
+            index: u32,
+            x: UnrestrictedFloat,
+            y: UnrestrictedFloat,
+            z: UnrestrictedFloat,
+        ) = webgl::vertex_attrib_3f;
+        method vertexAttrib3fv(index: u32, values: Float32List) = webgl::vertex_attrib_3fv;
+        method vertexAttrib4f(
+            index: u32,
+            x: UnrestrictedFloat,
+            y: UnrestrictedFloat,
+            z: UnrestrictedFloat,
+            w: UnrestrictedFloat,
+        ) = webgl::vertex_attrib_4f;
+        method vertexAttrib4fv(index: u32, values: Float32List) = webgl::vertex_attrib_4fv;
         method vertexAttribPointer(
             index: u32,
             size: i32,
@@ -6285,6 +6398,23 @@ crate::declare! {
 
     #[exposed(Window, Worker)]
     interface WebGLShader : WebGLObject [type = WebGlShaderObject] {}
+
+    #[exposed(Window, Worker)]
+    interface WebGLActiveInfo [type = dom::WebGlActiveInfo] {
+        attribute size: i32, get = webgl::active_info::size;
+        attribute r#type: u32, get = webgl::active_info::kind;
+        attribute name: DomString, get = webgl::active_info::name;
+    }
+
+    #[exposed(Window, Worker)]
+    interface WebGLShaderPrecisionFormat [type = dom::WebGlShaderPrecisionFormat] {
+        attribute rangeMin: i32, get = webgl::shader_precision::range_min;
+        attribute rangeMax: i32, get = webgl::shader_precision::range_max;
+        attribute precision: i32, get = webgl::shader_precision::precision;
+    }
+
+    #[exposed(Window, Worker)]
+    interface WebGLUniformLocation [type = dom::WebGlUniformLocation] {}
 
     // `colorStop`'s offset a (finite) `double`.
     #[exposed(Window, Worker)]

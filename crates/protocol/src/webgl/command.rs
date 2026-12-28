@@ -35,6 +35,12 @@ pub enum Command<'a> {
         first: i32,
         count: i32,
     },
+    DrawElements {
+        mode: u32,
+        count: i32,
+        kind: u32,
+        offset: u32,
+    },
     Flush,
     /// The canvas is of another size, in pixels, with nothing on it: none of OpenGL's.
     Resize {
@@ -78,13 +84,18 @@ pub enum Command<'a> {
         kind: u32,
         normalized: bool,
         stride: i32,
-        offset: i64,
+        offset: u32,
     },
 
     // Shaders and programs.
     AttachShader {
         program: ProgramId,
         shader: ShaderId,
+    },
+    BindAttribLocation {
+        program: ProgramId,
+        index: u32,
+        name: &'a str,
     },
     CompileShader {
         shader: ShaderId,
@@ -102,6 +113,10 @@ pub enum Command<'a> {
     DeleteShader {
         shader: ShaderId,
     },
+    DetachShader {
+        program: ProgramId,
+        shader: ShaderId,
+    },
     LinkProgram {
         program: ProgramId,
     },
@@ -109,9 +124,52 @@ pub enum Command<'a> {
         shader: ShaderId,
         source: &'a str,
     },
+    /// One of the functions that give a uniform its value, or an array of them theirs: of
+    /// the program that is drawn with.
+    Uniform {
+        location: i32,
+        kind: UniformKind,
+        /// Numbers of 32 bits each, as many as `kind` says for one value after another.
+        #[serde(borrow)]
+        values: Data<'a>,
+    },
     UseProgram {
         program: Option<ProgramId>,
     },
+    ValidateProgram {
+        program: ProgramId,
+    },
+}
+
+/// What one value is that a function gives a uniform.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum UniformKind {
+    Float1,
+    Float2,
+    Float3,
+    Float4,
+    Int1,
+    Int2,
+    Int3,
+    Int4,
+    /// Two columns of two floats each, and so on.
+    Matrix2,
+    Matrix3,
+    Matrix4,
+}
+
+impl UniformKind {
+    /// How many numbers one value has.
+    pub const fn numbers(self) -> usize {
+        match self {
+            Self::Float1 | Self::Int1 => 1,
+            Self::Float2 | Self::Int2 => 2,
+            Self::Float3 | Self::Int3 => 3,
+            Self::Float4 | Self::Int4 | Self::Matrix2 => 4,
+            Self::Matrix3 => 9,
+            Self::Matrix4 => 16,
+        }
+    }
 }
 
 /// Has `$with` made of the functions that a page calls and OpenGL ES has just so: numbers
@@ -165,6 +223,7 @@ macro_rules! plain_webgl_functions {
                 depth_fail: u32,
                 depth_pass: u32
             );
+            VertexAttrib4f = vertex_attrib_4f(index: u32, x: f32, y: f32, z: f32, w: f32);
             Viewport = viewport(x: i32, y: i32, width: i32, height: i32);
         }
     };
@@ -369,6 +428,16 @@ mod tests {
                 source: "// é",
             },
             Command::AttachShader { program, shader },
+            Command::BindAttribLocation {
+                program,
+                index: 7,
+                name: "at",
+            },
+            Command::Uniform {
+                location: -1,
+                kind: UniformKind::Matrix2,
+                values: Data(&[7; 16]),
+            },
         ];
         let mut batch = Vec::new();
         for command in &all {

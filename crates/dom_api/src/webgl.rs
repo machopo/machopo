@@ -2,19 +2,25 @@
 //! `dom`'s context and the `webgl` crate's data. What a member draws goes to the GPU
 //! process at the end of the task; what it asks is waited for, if it isn't known here.
 
-use dom::{NodeRef, WebGlBufferTarget, WebGlObject, WebGlObjectKind, WebGlRenderingContext};
+use dom::{
+    NodeRef, WebGlActiveInfo, WebGlBufferTarget, WebGlObject, WebGlObjectKind,
+    WebGlRenderingContext, WebGlShaderPrecisionFormat, WebGlUniformLocation,
+};
 use elise::Gc;
 use gfx::Size;
 use webgl::gl;
 use webgl::object::{Buffer, Program, Shader};
-use webgl::{Attributes, Command, Parameter, Plain, PowerPreference, WebGlVersion};
+use webgl::{
+    ActiveInfo, Attributes, Command, Parameter, Plain, PowerPreference, UniformKind, WebGlVersion,
+};
 
 use crate::interfaces::{CanvasContextCreationAttributes, WebGLContextAttributes};
-use crate::typed::{BufferDataSource, WebGlParameterRet};
+use crate::typed::{BufferDataSource, NumberVec, WebGlParameterRet};
 use crate::{ApiCx, ApiError, DomStr};
 
 type Context<'gc> = Gc<'gc, WebGlRenderingContext>;
 type Object<'gc> = Gc<'gc, WebGlObject>;
+type Location<'gc> = Gc<'gc, WebGlUniformLocation>;
 
 /// `canvas`'s context, or a new one for `options`. None if there can't be one: there is
 /// no GPU process that draws WebGL, or it can't.
@@ -211,12 +217,21 @@ pub(crate) fn get_parameter<'gc>(
             return Ok(WebGlParameterRet::Value(parameter));
         }
     };
+    Ok(object_or_null(cx, this, bound))
+}
+
+/// `object`, which `this` uses, for a page that asks what that is.
+fn object_or_null<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    this: Context<'gc>,
+    object: Option<Object<'gc>>,
+) -> WebGlParameterRet<'gc> {
     let is_lost = cx.with_webgl(this, |context| context.is_lost());
-    let bound = bound.filter(|_| !is_lost);
-    Ok(bound.map_or(
+    let object = object.filter(|_| !is_lost);
+    object.map_or(
         WebGlParameterRet::Value(Parameter::None),
         WebGlParameterRet::Object,
-    ))
+    )
 }
 
 pub(crate) fn is_enabled<'gc>(
@@ -275,6 +290,27 @@ pub(crate) fn draw_arrays<'gc>(
     count: i32,
 ) -> Result<(), ApiError> {
     draw(cx, this, &Command::DrawArrays { mode, first, count });
+    Ok(())
+}
+
+/// The indices are in the buffer that is bound to `ELEMENT_ARRAY_BUFFER`.
+pub(crate) fn draw_elements<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    this: Context<'gc>,
+    mode: u32,
+    count: i32,
+    kind: u32,
+    offset: i64,
+) -> Result<(), ApiError> {
+    if let Some(offset) = cx.with_webgl(this, |context| context.offset(offset)) {
+        let command = Command::DrawElements {
+            mode,
+            count,
+            kind,
+            offset,
+        };
+        draw(cx, this, &command);
+    }
     Ok(())
 }
 
@@ -373,16 +409,20 @@ pub(crate) fn vertex_attrib_pointer<'gc>(
     stride: i32,
     offset: i64,
 ) -> Result<(), ApiError> {
+    let offset = cx.with_webgl(this, |context| {
+        let is_one = context.has_attribute(index);
+        is_one.then(|| context.offset(offset)).flatten()
+    });
+    let Some(offset) = offset else {
+        return Ok(());
+    };
     let buffer = cx.webgl_buffer(this, WebGlBufferTarget::Array);
     // OpenGL would take it for an address.
     if buffer.is_none() && offset != 0 {
         fail(cx, this, gl::INVALID_OPERATION);
         return Ok(());
     }
-    if offset < 0 || !cx.set_webgl_attribute(this, index, buffer) {
-        fail(cx, this, gl::INVALID_VALUE);
-        return Ok(());
-    }
+    cx.set_webgl_attribute(this, index, buffer);
     let command = Command::VertexAttribPointer {
         index,
         size,
@@ -393,6 +433,250 @@ pub(crate) fn vertex_attrib_pointer<'gc>(
     };
     run(cx, this, &command);
     Ok(())
+}
+
+pub(crate) fn get_buffer_parameter<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    this: Context<'gc>,
+    target: u32,
+    name: u32,
+) -> Result<WebGlParameterRet<'gc>, ApiError> {
+    let parameter = cx.with_webgl(this, |context| context.buffer_parameter(target, name));
+    Ok(WebGlParameterRet::Value(parameter))
+}
+
+pub(crate) fn get_vertex_attrib<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    this: Context<'gc>,
+    index: u32,
+    name: u32,
+) -> Result<WebGlParameterRet<'gc>, ApiError> {
+    if name == gl::VERTEX_ATTRIB_ARRAY_BUFFER_BINDING {
+        let is_one = cx.with_webgl(this, |context| context.has_attribute(index));
+        let buffer = is_one.then(|| cx.webgl_attribute_buffer(this, index));
+        return Ok(object_or_null(cx, this, buffer.flatten()));
+    }
+    let parameter = cx.with_webgl(this, |context| context.attribute_parameter(index, name));
+    Ok(WebGlParameterRet::Value(parameter))
+}
+
+pub(crate) fn get_vertex_attrib_offset<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    this: Context<'gc>,
+    index: u32,
+    name: u32,
+) -> Result<i32, ApiError> {
+    Ok(cx.with_webgl(this, |context| context.attribute_offset(index, name)))
+}
+
+/// What an attribute is that no buffer is read for. Those that a page doesn't tell are 0,
+/// the last 1.
+fn set_attribute<'gc, const N: usize>(
+    cx: &ApiCx<'_, 'gc>,
+    this: Context<'gc>,
+    index: u32,
+    values: [f32; N],
+) {
+    let mut all = [0.0, 0.0, 0.0, 1.0];
+    for (all, value) in all.iter_mut().zip(values) {
+        *all = value;
+    }
+    let [x, y, z, w] = all;
+    let plain = Plain::VertexAttrib4f { index, x, y, z, w };
+    cx.with_webgl(this, |context| context.plain(plain));
+}
+
+/// `vertexAttrib`'s members but [`vertex_attrib_4f`], which OpenGL has as it is.
+macro_rules! attribute_members {
+    ([$($name:ident($($each:ident),*);)*] [$($list:ident[$count:literal];)*]) => {
+        $(
+            pub(crate) fn $name<'gc>(
+                cx: &ApiCx<'_, 'gc>,
+                this: Context<'gc>,
+                index: u32,
+                $($each: f32),*
+            ) -> Result<(), ApiError> {
+                set_attribute(cx, this, index, [$($each),*]);
+                Ok(())
+            }
+        )*
+        $(
+            pub(crate) fn $list<'gc>(
+                cx: &ApiCx<'_, 'gc>,
+                this: Context<'gc>,
+                index: u32,
+                values: NumberVec<f32>,
+            ) -> Result<(), ApiError> {
+                match values.first_chunk::<$count>() {
+                    Some(values) => set_attribute(cx, this, index, *values),
+                    None => fail(cx, this, gl::INVALID_VALUE),
+                }
+                Ok(())
+            }
+        )*
+    };
+}
+
+attribute_members! {
+    [
+        vertex_attrib_1f(x);
+        vertex_attrib_2f(x, y);
+        vertex_attrib_3f(x, y, z);
+    ]
+    [
+        vertex_attrib_1fv[1];
+        vertex_attrib_2fv[2];
+        vertex_attrib_3fv[3];
+        vertex_attrib_4fv[4];
+    ]
+}
+
+// Uniforms.
+
+/// `uniform`'s members, but for the matrices.
+macro_rules! uniform_members {
+    ($($name:ident($($each:ident),*), $list:ident: $kind:ident of $number:ty;)*) => {$(
+        pub(crate) fn $name<'gc>(
+            cx: &ApiCx<'_, 'gc>,
+            this: Context<'gc>,
+            location: Option<Location<'gc>>,
+            $($each: $number),*
+        ) -> Result<(), ApiError> {
+            set_uniform(cx, this, location, UniformKind::$kind, false, &[$($each),*]);
+            Ok(())
+        }
+
+        pub(crate) fn $list<'gc>(
+            cx: &ApiCx<'_, 'gc>,
+            this: Context<'gc>,
+            location: Option<Location<'gc>>,
+            values: NumberVec<$number>,
+        ) -> Result<(), ApiError> {
+            set_uniform(cx, this, location, UniformKind::$kind, false, &values);
+            Ok(())
+        }
+    )*};
+}
+
+uniform_members! {
+    uniform_1f(x), uniform_1fv: Float1 of f32;
+    uniform_2f(x, y), uniform_2fv: Float2 of f32;
+    uniform_3f(x, y, z), uniform_3fv: Float3 of f32;
+    uniform_4f(x, y, z, w), uniform_4fv: Float4 of f32;
+    uniform_1i(x), uniform_1iv: Int1 of i32;
+    uniform_2i(x, y), uniform_2iv: Int2 of i32;
+    uniform_3i(x, y, z), uniform_3iv: Int3 of i32;
+    uniform_4i(x, y, z, w), uniform_4iv: Int4 of i32;
+}
+
+/// The program that is drawn with has `values` at `location`, which a page may have none
+/// of: a shader that doesn't use a uniform hasn't got it.
+fn set_uniform<'gc, T: bytemuck::NoUninit>(
+    cx: &ApiCx<'_, 'gc>,
+    this: Context<'gc>,
+    location: Option<Location<'gc>>,
+    kind: UniformKind,
+    is_transposed: bool,
+    values: &[T],
+) {
+    if values.is_empty() {
+        return fail(cx, this, gl::INVALID_VALUE);
+    }
+    let Some(location) = location else {
+        return;
+    };
+    let at = cx.webgl_program(this).and_then(|program| {
+        let location = cx.webgl_uniform_location(location, program)?;
+        Some((program_of(cx, program), location))
+    });
+    let Some((program, location)) = at else {
+        return fail(cx, this, gl::INVALID_OPERATION);
+    };
+    cx.with_webgl(this, |context| {
+        context.set_uniform(program, location, kind, is_transposed, values);
+    });
+}
+
+macro_rules! matrix_members {
+    ($($name:ident $kind:ident;)*) => {$(
+        pub(crate) fn $name<'gc>(
+            cx: &ApiCx<'_, 'gc>,
+            this: Context<'gc>,
+            location: Option<Location<'gc>>,
+            is_transposed: bool,
+            values: NumberVec<f32>,
+        ) -> Result<(), ApiError> {
+            set_uniform(cx, this, location, UniformKind::$kind, is_transposed, &values);
+            Ok(())
+        }
+    )*};
+}
+
+matrix_members! {
+    uniform_matrix_2fv Matrix2;
+    uniform_matrix_3fv Matrix3;
+    uniform_matrix_4fv Matrix4;
+}
+
+pub(crate) fn get_uniform_location<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    this: Context<'gc>,
+    object: Object<'gc>,
+    name: &str,
+) -> Result<Option<Location<'gc>>, ApiError> {
+    let program = program_of(cx, object);
+    let location = cx.with_webgl(this, |context| context.uniform_location(program, name));
+    Ok(location.map(|location| cx.create_webgl_uniform_location(object, location)))
+}
+
+pub(crate) fn get_uniform<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    this: Context<'gc>,
+    object: Object<'gc>,
+    location: Location<'gc>,
+) -> Result<WebGlParameterRet<'gc>, ApiError> {
+    let program = program_of(cx, object);
+    let its = cx.webgl_uniform_location(location, object);
+    let parameter = cx.with_webgl(this, |context| {
+        if !context.may_use_program(program) {
+            return Parameter::None;
+        }
+        let Some(location) = its else {
+            context.fail(gl::INVALID_OPERATION);
+            return Parameter::None;
+        };
+        context.uniform(program, location)
+    });
+    Ok(WebGlParameterRet::Value(parameter))
+}
+
+pub(crate) mod active_info {
+    use super::{ActiveInfo, ApiCx, ApiError, DomStr, Gc, WebGlActiveInfo};
+
+    fn info<'gc>(cx: &ApiCx<'_, 'gc>, this: Gc<'gc, WebGlActiveInfo>) -> &'gc ActiveInfo {
+        cx.webgl_active_info(this)
+    }
+
+    pub(crate) fn size<'gc>(
+        cx: &ApiCx<'_, 'gc>,
+        this: Gc<'gc, WebGlActiveInfo>,
+    ) -> Result<i32, ApiError> {
+        Ok(info(cx, this).size)
+    }
+
+    pub(crate) fn kind<'gc>(
+        cx: &ApiCx<'_, 'gc>,
+        this: Gc<'gc, WebGlActiveInfo>,
+    ) -> Result<u32, ApiError> {
+        Ok(info(cx, this).kind)
+    }
+
+    pub(crate) fn name<'gc>(
+        cx: &ApiCx<'_, 'gc>,
+        this: Gc<'gc, WebGlActiveInfo>,
+    ) -> Result<DomStr<'gc>, ApiError> {
+        Ok(DomStr::fresh(info(cx, this).name.as_str().to_owned()))
+    }
 }
 
 // Shaders.
@@ -483,6 +767,34 @@ pub(crate) fn get_shader_info_log<'gc>(
     Ok(log.map(DomStr::fresh))
 }
 
+pub(crate) fn get_shader_precision_format<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    this: Context<'gc>,
+    shader: u32,
+    precision: u32,
+) -> Result<Option<Gc<'gc, WebGlShaderPrecisionFormat>>, ApiError> {
+    let precision = cx.with_webgl(this, |context| context.shader_precision(shader, precision));
+    Ok(precision.map(|precision| cx.create_webgl_shader_precision(precision)))
+}
+
+pub(crate) mod shader_precision {
+    use super::{ApiCx, ApiError, Gc, WebGlShaderPrecisionFormat};
+
+    type This<'gc> = Gc<'gc, WebGlShaderPrecisionFormat>;
+
+    pub(crate) fn range_min<'gc>(cx: &ApiCx<'_, 'gc>, this: This<'gc>) -> Result<i32, ApiError> {
+        Ok(cx.webgl_shader_precision(this).range_min)
+    }
+
+    pub(crate) fn range_max<'gc>(cx: &ApiCx<'_, 'gc>, this: This<'gc>) -> Result<i32, ApiError> {
+        Ok(cx.webgl_shader_precision(this).range_max)
+    }
+
+    pub(crate) fn precision<'gc>(cx: &ApiCx<'_, 'gc>, this: This<'gc>) -> Result<i32, ApiError> {
+        Ok(cx.webgl_shader_precision(this).precision)
+    }
+}
+
 // Programs.
 
 pub(crate) fn create_program<'gc>(
@@ -549,6 +861,28 @@ pub(crate) fn attach_shader<'gc>(
     Ok(())
 }
 
+pub(crate) fn detach_shader<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    this: Context<'gc>,
+    program_object: Object<'gc>,
+    shader_object: Object<'gc>,
+) -> Result<(), ApiError> {
+    let program = program_of(cx, program_object);
+    let shader = shader_of(cx, shader_object);
+    let may_use = cx.with_webgl(this, |context| {
+        context.may_use_program(program) && context.may_use_shader(shader)
+    });
+    if !may_use {
+        return Ok(());
+    }
+    if cx.remove_webgl_shader(program_object, shader_object) {
+        cx.with_webgl(this, |context| context.detach_shader(program, shader));
+    } else {
+        fail(cx, this, gl::INVALID_OPERATION);
+    }
+    Ok(())
+}
+
 pub(crate) fn get_attached_shaders<'gc>(
     cx: &ApiCx<'_, 'gc>,
     this: Context<'gc>,
@@ -566,6 +900,16 @@ pub(crate) fn link_program<'gc>(
 ) -> Result<(), ApiError> {
     let program = program_of(cx, program);
     cx.with_webgl(this, |context| context.link_program(program));
+    Ok(())
+}
+
+pub(crate) fn validate_program<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    this: Context<'gc>,
+    program: Object<'gc>,
+) -> Result<(), ApiError> {
+    let program = program_of(cx, program);
+    cx.with_webgl(this, |context| context.validate_program(program));
     Ok(())
 }
 
@@ -619,4 +963,40 @@ pub(crate) fn get_attrib_location<'gc>(
 ) -> Result<i32, ApiError> {
     let program = program_of(cx, program);
     Ok(cx.with_webgl(this, |context| context.attribute_location(program, name)))
+}
+
+pub(crate) fn bind_attrib_location<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    this: Context<'gc>,
+    program: Object<'gc>,
+    index: u32,
+    name: &str,
+) -> Result<(), ApiError> {
+    let program = program_of(cx, program);
+    cx.with_webgl(this, |context| {
+        context.bind_attribute_location(program, index, name);
+    });
+    Ok(())
+}
+
+pub(crate) fn get_active_attrib<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    this: Context<'gc>,
+    program: Object<'gc>,
+    index: u32,
+) -> Result<Option<Gc<'gc, WebGlActiveInfo>>, ApiError> {
+    let program = program_of(cx, program);
+    let info = cx.with_webgl(this, |context| context.active_attribute(program, index));
+    Ok(info.map(|info| cx.create_webgl_active_info(info)))
+}
+
+pub(crate) fn get_active_uniform<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    this: Context<'gc>,
+    program: Object<'gc>,
+    index: u32,
+) -> Result<Option<Gc<'gc, WebGlActiveInfo>>, ApiError> {
+    let program = program_of(cx, program);
+    let info = cx.with_webgl(this, |context| context.active_uniform(program, index));
+    Ok(info.map(|info| cx.create_webgl_active_info(info)))
 }

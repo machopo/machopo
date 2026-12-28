@@ -14,7 +14,7 @@
 | 1d 量：一批多大、在路上的上限、問一次要多久；照數字決定 | 完成 | 2026-12-28 |
 | 1e fuzz、文件，整段的檢查 | 完成 | 2026-12-28 |
 | 2a 畫圖的設定（混色、深度、stencil、裁切……），畫布的深度、stencil 和 MSAA，`getParameter`；Khronos 測試的跑法 | 完成 | 2026-12-28 |
-| 2b shader 的 uniform 和 attribute，`drawElements` | | |
+| 2b shader 的 uniform 和 attribute，`drawElements` | 完成 | 2026-12-28 |
 | 2c texture、framebuffer、renderbuffer，`readPixels` | | |
 | 2d 圖片、canvas、影片當 texture；`toDataURL`、`drawImage` 讀 WebGL 的 canvas | | |
 | 2e 擴充 | | |
@@ -183,3 +183,26 @@
 | 網頁關掉深度或 stencil 的寫入時，新的一張沒有清掉它們（兩條） | 補了測試，都抓到了 |
 | `colorMask` 的紅和 alpha 對調 | 測試用的數字剛好對稱，換了一組，抓到了 |
 | 合成一張之後不綁回網頁的 framebuffer | 後面那一步本來就會綁，多的拿掉 |
+
+### 2b（2026-12-28，同一台）
+
+`gl_angle`、`protocol`、`webgl`、`dom`、`dom_api`、`renderer` 的全部測試，`viz`、`dom_js`、`browser`、`shell` 的 WebGL 的測試通過；`viz` 和 `gl_angle` 的也用 lavapipe 跑過。隨機指令顯示卡上和 lavapipe 上各 2,400 頁，都過。clippy、`cargo fmt --check`、八個 `sanity.py`、`protocol_overview.py --check` 通過。
+
+**和原本想的不同的地方**：
+
+- **program 有哪些 attribute 和 uniform、各在哪裡，連結之後第一次用到時一次問齊**，不是一個名字問一次。陣列第二個之後的位置就是下一個號碼（ANGLE 照這樣給），所以 `lights[2]` 不用再問。
+- **其他要問的數字用同一種問題**（`protocol::webgl::Numbers`）：buffer 的、attribute 的、uniform 的值、精確度，差別只在問的是什麼。
+- **uniform 的位置記著是第幾次連結的**：重新連結之後舊的就不算數，不用找出網頁手上有哪些。
+- **`uniform3fv` 這些收的數字 16 個以內不配置記憶體**：一個 4×4 的矩陣剛好放得下，每畫一個東西都會設一次。
+
+**Khronos 的 WebGL 1 測試**：過 971 頁裡的 381 頁（2a 寫的 940 頁沒有算 `deqp/data` 的 31 頁，那 31 頁現在都過）。沒過的逐頁看過原因：幾乎都要 `readPixels`、texture 或 framebuffer；`shader-with-double-underscore` Chrome 也不過（ANGLE 不讓名字裡有兩個連著的底線）；`context-hidden-alpha` 整套跑時拿不到 context，是前面的頁留下的 32 個還沒被 GC 收走，單獨跑拿得到。
+
+**留到後面的**：不是方陣的矩陣、沒有正負號的 uniform、一次設一部分的 `srcOffset`、`srcLength`，和 `vertexAttribI*` 是 WebGL 2 的（第 3 段）；`VERTEX_ATTRIB_ARRAY_DIVISOR` 和擴充一起（2e）。
+
+**mutation test**：53 條（`webgl` 和 `protocol` 21、`dom_api` 和 `dom` 16、`viz` 9、`gl_angle` 7）。第一輪沒抓到的 3 條，補了測試，都抓到了：
+
+| 沒抓到的 | 補的測試 |
+| --- | --- |
+| 沒有驗證過的 program，說它驗證過了 | 連結好、還沒驗證時看一次 |
+| shader 的數字範圍，最小的和最大的對調 | 整數的下限比上限多一位，兩個不一樣 |
+| 別的 program 的 uniform 位置也收 | 拿另一個 context 的來用：兩邊都是第一次連結，號碼一樣 |

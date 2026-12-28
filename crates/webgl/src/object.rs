@@ -1,5 +1,5 @@
-//! What a page makes with its context: buffers, shaders, programs (Blink's
-//! `WebGLObject`s). Each is one of the GPU process', by a number.
+//! What a page makes with its context: buffers, shaders, and programs, which have a module
+//! of their own (Blink's `WebGLObject`s). Each is one of the GPU process', by a number.
 //!
 //! The page may delete one, or let go of it, which a GC finds out. A shader or a program
 //! that is deleted is there as long as a program has it, or the context draws with it:
@@ -9,8 +9,9 @@ use std::cell::{Cell, RefCell};
 use std::iter::repeat_n;
 use std::sync::{Arc, Mutex, PoisonError};
 
-use protocol::webgl::{Attribute, BufferId, Command, Compiled, Linked, ProgramId, ShaderId};
+use protocol::webgl::{BufferId, Command, Compiled, ShaderId};
 
+pub use crate::program::{Program, UniformLocation};
 use crate::{Answer, Context, Parameter, Question, gl};
 
 /// Those that a page let go of without deleting them, for the context to delete.
@@ -27,7 +28,7 @@ impl LetGo {
 /// What the kinds have in common.
 pub struct Object {
     /// The number of its kind that it has in the GPU process.
-    number: u32,
+    pub(crate) number: u32,
     let_go: Arc<LetGo>,
     /// How the GPU process is told that it is no more.
     delete: fn(u32) -> Command<'static>,
@@ -40,7 +41,7 @@ pub struct Object {
 }
 
 impl Object {
-    fn new(context: &mut Context, delete: fn(u32) -> Command<'static>) -> Self {
+    pub(crate) fn new(context: &mut Context, delete: fn(u32) -> Command<'static>) -> Self {
         Self {
             number: context.numbers.get_next(),
             let_go: Arc::clone(&context.let_go),
@@ -74,7 +75,7 @@ impl Drop for Object {
 impl Context {
     /// Whether the page may use `object`, which has to be this context's: else it is
     /// wrong. Nothing may be used once the context is lost.
-    fn may_use(&mut self, object: &Object, if_gone: u32) -> bool {
+    pub(crate) fn may_use(&mut self, object: &Object, if_gone: u32) -> bool {
         if object.is_gone() {
             self.fail(if_gone);
         } else if !self.owns(object) {
@@ -91,7 +92,7 @@ impl Context {
     }
 
     /// The page deletes `object`. Whether it did, and hadn't before.
-    fn delete(&mut self, object: &Object) -> bool {
+    pub(crate) fn delete(&mut self, object: &Object) -> bool {
         if self.is_lost() {
             return false;
         }
@@ -114,12 +115,12 @@ impl Context {
         }
     }
 
-    fn hold(object: &Object) {
+    pub(crate) fn hold(object: &Object) {
         // By each program, and by the context.
         object.held.set(object.held.get().saturating_add(1));
     }
 
-    fn release(&mut self, object: &Object) {
+    pub(crate) fn release(&mut self, object: &Object) {
         object.held.set(object.held.get().saturating_sub(1));
         self.end(object);
     }
@@ -173,8 +174,17 @@ impl Context {
         self.has(&buffer.object) && buffer.target.get().is_some()
     }
 
-    fn has(&self, object: &Object) -> bool {
+    pub(crate) fn has(&self, object: &Object) -> bool {
         !self.is_lost() && self.owns(object) && !object.is_gone()
+    }
+
+    /// Whether a buffer can be bound to `target`, which is wrong if not: ANGLE has more.
+    pub(crate) fn may_be_target(&mut self, target: u32) -> bool {
+        let is_one = matches!(target, gl::ARRAY_BUFFER | gl::ELEMENT_ARRAY_BUFFER);
+        if !is_one {
+            self.fail(gl::INVALID_ENUM);
+        }
+        is_one
     }
 
     /// `bindBuffer`. Whether `target` has `buffer` now.
@@ -184,8 +194,7 @@ impl Context {
         {
             return false;
         }
-        if !matches!(target, gl::ARRAY_BUFFER | gl::ELEMENT_ARRAY_BUFFER) {
-            self.fail(gl::INVALID_ENUM);
+        if !self.may_be_target(target) {
             return false;
         }
         if let Some(buffer) = buffer {
@@ -203,7 +212,7 @@ impl Context {
 
 /// A `WebGLShader`.
 pub struct Shader {
-    object: Object,
+    pub(crate) object: Object,
     kind: u32,
     /// As the page gave it.
     // Lent to nobody: set and copied by the calls here.
@@ -213,7 +222,7 @@ pub struct Shader {
 }
 
 impl Shader {
-    fn id(&self) -> ShaderId {
+    pub(crate) fn id(&self) -> ShaderId {
         ShaderId(self.object.number)
     }
 
@@ -340,193 +349,5 @@ impl Context {
                 Parameter::None
             }
         }
-    }
-}
-
-/// A `WebGLProgram`, but for its shaders, which are its owner's to keep.
-pub struct Program {
-    object: Object,
-    /// How linking it went, once that was asked for.
-    linked: RefCell<Option<Linked>>,
-}
-
-impl Program {
-    fn id(&self) -> ProgramId {
-        ProgramId(self.object.number)
-    }
-
-    pub fn is_deleted(&self) -> bool {
-        self.object.is_deleted()
-    }
-
-    /// Whether there is none any more: it has no shaders then.
-    pub fn is_gone(&self) -> bool {
-        self.object.is_gone()
-    }
-}
-
-impl Context {
-    /// `createProgram`.
-    pub fn create_program(&mut self) -> Option<Program> {
-        if self.is_lost() {
-            return None;
-        }
-        let delete = |number| Command::DeleteProgram {
-            program: ProgramId(number),
-        };
-        let program = Program {
-            object: Object::new(self, delete),
-            linked: RefCell::default(),
-        };
-        self.run(&Command::CreateProgram {
-            program: program.id(),
-        });
-        Some(program)
-    }
-
-    /// `deleteProgram`: the context goes on drawing with it, if it does.
-    pub fn delete_program(&mut self, program: &Program) {
-        self.delete(&program.object);
-    }
-
-    /// `isProgram`.
-    pub fn is_program(&self, program: &Program) -> bool {
-        self.has(&program.object)
-    }
-
-    /// Whether the page may use `program`: also one that it deleted, while the context
-    /// draws with it.
-    pub fn may_use_program(&mut self, program: &Program) -> bool {
-        self.may_use(&program.object, gl::INVALID_VALUE)
-    }
-
-    /// `program` has `shader`, which both may be used. It has none of its kind.
-    pub fn attach_shader(&mut self, program: &Program, shader: &Shader) {
-        Self::hold(&shader.object);
-        self.run(&Command::AttachShader {
-            program: program.id(),
-            shader: shader.id(),
-        });
-    }
-
-    /// `program`, which is gone, has `shader` no more.
-    pub fn release_shader(&mut self, shader: &Shader) {
-        self.release(&shader.object);
-    }
-
-    /// `linkProgram`: the page goes on meanwhile.
-    pub fn link_program(&mut self, program: &Program) {
-        if self.may_use_program(program) {
-            program.linked.take();
-            self.run(&Command::LinkProgram {
-                program: program.id(),
-            });
-        }
-    }
-
-    /// What `of` it is wanted of how linking `program` went last, which is waited for the
-    /// first time.
-    pub fn linked<T>(&mut self, program: &Program, of: impl FnOnce(&Linked) -> T) -> Option<T> {
-        if !self.may_use_program(program) {
-            return None;
-        }
-        if program.linked.borrow().is_none() {
-            let linked = self.ask(Question::Linked(program.id()), |answer| match answer {
-                Answer::Linked(linked) => Some(linked),
-                _ => None,
-            })?;
-            program.linked.replace(Some(linked));
-        }
-        program.linked.borrow().as_ref().map(of)
-    }
-
-    /// `getProgramParameter` of `program`, which has so many shaders.
-    pub fn program_parameter(&mut self, program: &Program, name: u32, shaders: i32) -> Parameter {
-        if !self.may_use_program(program) {
-            return Parameter::None;
-        }
-        match name {
-            gl::DELETE_STATUS => Parameter::Bool(program.is_deleted()),
-            gl::ATTACHED_SHADERS => Parameter::Number(shaders),
-            gl::LINK_STATUS => {
-                let is_ok = self.linked(program, |linked| linked.is_ok);
-                is_ok.map_or(Parameter::None, Parameter::Bool)
-            }
-            gl::ACTIVE_ATTRIBUTES => {
-                let count = self.linked(program, |linked| linked.attributes.len());
-                let count = count.map(|count| i32::try_from(count).unwrap_or(i32::MAX));
-                count.map_or(Parameter::None, Parameter::Number)
-            }
-            _ => {
-                self.fail(gl::INVALID_ENUM);
-                Parameter::None
-            }
-        }
-    }
-
-    /// `getAttribLocation`: -1 if `program` has none that is called `name`.
-    pub fn attribute_location(&mut self, program: &Program, name: &str) -> i32 {
-        const NONE: i32 = -1;
-        if !self.may_use_program(program) {
-            return NONE;
-        }
-        // WebGL 1's.
-        const LONGEST: usize = 256;
-        if name.len() > LONGEST || !name.bytes().all(is_of_a_shader) {
-            self.fail(gl::INVALID_VALUE);
-            return NONE;
-        }
-        let location = self.linked(program, |linked| {
-            let is_it = |of: &&Attribute| of.name.as_str() == name;
-            let of_it = || linked.attributes.iter().find(is_it);
-            linked
-                .is_ok
-                .then(|| of_it().map_or(NONE, |attribute| attribute.location))
-        });
-        let Some(location) = location else {
-            return NONE;
-        };
-        location.unwrap_or_else(|| {
-            self.fail(gl::INVALID_OPERATION);
-            NONE
-        })
-    }
-
-    /// `useProgram`, in place of `before`. Whether it draws with `program` now.
-    pub fn use_program(&mut self, program: Option<&Program>, before: Option<&Program>) -> bool {
-        if self.is_lost() {
-            return false;
-        }
-        if let Some(program) = program {
-            let Some(is_ok) = self.linked(program, |linked| linked.is_ok) else {
-                return false;
-            };
-            if !is_ok {
-                self.fail(gl::INVALID_OPERATION);
-                return false;
-            }
-        }
-        // Pages say so again and again.
-        if program.map(Program::id) == before.map(Program::id) {
-            return true;
-        }
-        if let Some(program) = program {
-            Self::hold(&program.object);
-        }
-        let id = program.map(Program::id);
-        self.run(&Command::UseProgram { program: id });
-        if let Some(before) = before {
-            self.release(&before.object);
-        }
-        true
-    }
-}
-
-/// Whether OpenGL ES has `letter` in a shader.
-fn is_of_a_shader(letter: u8) -> bool {
-    match letter {
-        b'"' | b'$' | b'`' | b'@' | b'\\' | b'\'' => false,
-        b' '..=b'~' | b'\t'..=b'\r' => true,
-        _ => false,
     }
 }

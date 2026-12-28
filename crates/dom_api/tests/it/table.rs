@@ -243,6 +243,9 @@ fn interfaces_have_their_parents_and_kinds_parents_first() {
             "WebGLBuffer",
             "WebGLProgram",
             "WebGLShader",
+            "WebGLActiveInfo",
+            "WebGLShaderPrecisionFormat",
+            "WebGLUniformLocation",
             "CanvasGradient",
             "SVGElement",
             "SVGAnimatedString",
@@ -459,6 +462,9 @@ fn interfaces_have_their_parents_and_kinds_parents_first() {
                 | "WebGLBuffer"
                 | "WebGLProgram"
                 | "WebGLShader"
+                | "WebGLActiveInfo"
+                | "WebGLShaderPrecisionFormat"
+                | "WebGLUniformLocation"
                 | "CanvasGradient"
                 | "CanvasPattern"
                 | "SVGAnimatedString"
@@ -728,11 +734,14 @@ fn interfaces_are_exposed_in_their_globals() {
             "TextMetrics",
             "URL",
             "URLSearchParams",
+            "WebGLActiveInfo",
             "WebGLBuffer",
             "WebGLObject",
             "WebGLProgram",
             "WebGLRenderingContext",
             "WebGLShader",
+            "WebGLShaderPrecisionFormat",
+            "WebGLUniformLocation",
             "WebSocket",
             "Worker",
             "WorkerGlobalScope",

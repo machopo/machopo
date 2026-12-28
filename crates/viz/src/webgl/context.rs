@@ -11,9 +11,9 @@ use gfx::Size;
 use gl_angle::{Current, Display, gl};
 use protocol::bounded::{BoundedString, BoundedVec};
 use protocol::webgl::{
-    Answer, Attribute, BadCommand, BufferId, Command, Compiled, Created, DrawingBufferAttributes,
-    Limits, Linked, Log, MAX_NUMBERS, Plain, ProgramId, Question, ReadLimits, ShaderId,
-    WebGlVersion, commands,
+    ActiveInfo, Answer, BadCommand, BufferId, Command, Compiled, Created, DrawingBufferAttributes,
+    Limits, Linked, Log, MAX_NUMBERS, Numbers, Plain, ProgramId, Question, ReadLimits, ShaderId,
+    UniformKind, WebGlVersion, commands,
 };
 
 use super::Pictures;
@@ -46,6 +46,9 @@ struct Made {
     buffers: Names<BufferId>,
     programs: Names<ProgramId>,
     shaders: Names<ShaderId>,
+    /// Where the numbers of a command are while they are looked at as such.
+    floats: Vec<f32>,
+    integers: Vec<i32>,
 }
 
 impl Context {
@@ -65,7 +68,7 @@ impl Context {
         let mut context = display.create_context(version).map_err(lost)?;
         let pictures = Pictures::new(display, images, buffer.premultiplied_alpha);
         let mut gl = display.make_current(&mut context).map_err(lost)?;
-        let limits = Limits::read(&mut Numbers(&mut gl));
+        let limits = Limits::read(&mut OfContext(&mut gl));
         let drawing_buffer = DrawingBuffer::new(&mut gl, pictures, buffer, limits, size)?;
         // What went wrong till here isn't the page's to hear.
         match gl.get_error() {
@@ -116,19 +119,12 @@ impl Context {
         let mut gl = display.make_current(&mut self.context).map_err(lost)?;
         Ok(match question {
             Question::Error => Answer::Error(gl.get_error()),
-            Question::Integers(name) => {
-                let integers = self.drawing_buffer.integers(name).unwrap_or_else(|| {
-                    let mut integers = vec![0; MAX_NUMBERS];
-                    let count = gl.get_integers(name, &mut integers);
-                    integers.truncate(count);
-                    integers
-                });
+            Question::Integers(which) => {
+                let integers = self.made.integers(&mut gl, &self.drawing_buffer, which)?;
                 Answer::Integers(BoundedVec::try_new(integers).map_err(lost)?)
             }
-            Question::Floats(name) => {
-                let mut floats = vec![0.0; MAX_NUMBERS];
-                let count = gl.get_floats(name, &mut floats);
-                floats.truncate(count);
+            Question::Floats(which) => {
+                let floats = self.made.floats(&mut gl, which)?;
                 Answer::Floats(BoundedVec::try_new(floats).map_err(lost)?)
             }
             Question::IsEnabled(capability) => Answer::IsEnabled(gl.is_enabled(capability)),
@@ -146,9 +142,9 @@ impl Context {
     }
 }
 
-struct Numbers<'a, 'b>(&'a mut Current<'b>);
+struct OfContext<'a, 'b>(&'a mut Current<'b>);
 
-impl ReadLimits for Numbers<'_, '_> {
+impl ReadLimits for OfContext<'_, '_> {
     fn integers(&mut self, name: u32, values: &mut [i32]) {
         self.0.get_integers(name, values);
     }
@@ -173,33 +169,39 @@ protocol::plain_webgl_functions!(run_plain);
 /// How linking went, waiting for it.
 fn linked(gl: &mut Current<'_>, program: u32) -> Linked {
     let is_ok = gl.get_program_parameter(program, gl::GL_LINK_STATUS) != 0;
-    let mut attributes = BoundedVec::new();
-    if is_ok {
-        let count = gl.get_program_parameter(program, gl::GL_ACTIVE_ATTRIBUTES);
-        for index in 0..u32::try_from(count).unwrap_or(0) {
-            let Some(info) = gl.get_active_attrib(program, index) else {
-                break;
-            };
-            // A longer one is in no shader that WebGL takes.
-            let Ok(name) = BoundedString::try_new(info.name) else {
-                continue;
-            };
-            let attribute = Attribute {
-                name,
-                kind: info.kind,
-                size: info.size,
-                location: info.location,
-            };
-            if attributes.try_push(attribute).is_err() {
-                break;
-            }
-        }
-    }
+    let (attributes, uniforms) = if is_ok {
+        let attributes = active(gl.get_active_attribs(program));
+        (attributes, active(gl.get_active_uniforms(program)))
+    } else {
+        Default::default()
+    };
     Linked {
         is_ok,
+        is_valid: gl.get_program_parameter(program, gl::GL_VALIDATE_STATUS) != 0,
         log: Log::new(&gl.get_program_info_log(program)),
         attributes,
+        uniforms,
     }
+}
+
+/// As many of `all` as there is room for, which are all that there are.
+fn active<const MOST: usize>(all: Vec<gl_angle::ActiveInfo>) -> BoundedVec<ActiveInfo, MOST> {
+    let known = all.into_iter().filter_map(|info| {
+        Some(ActiveInfo {
+            // A longer one is in no shader that WebGL takes.
+            name: BoundedString::try_new(info.name).ok()?,
+            kind: info.kind,
+            size: info.size,
+            location: info.location,
+        })
+    });
+    BoundedVec::try_new(known.take(MOST).collect()).unwrap_or_default()
+}
+
+/// Has `into` be the numbers of 32 bits that `bytes` are.
+fn read_numbers<T>(into: &mut Vec<T>, bytes: &[u8], number: fn([u8; 4]) -> T) {
+    into.clear();
+    into.extend(bytes.as_chunks().0.iter().copied().map(number));
 }
 
 impl Made {
@@ -215,6 +217,12 @@ impl Made {
             Command::Clear { mask } => gl.clear(mask),
             Command::ColorMask(mask) => drawing_buffer.set_color_mask(gl, mask),
             Command::DrawArrays { mode, first, count } => gl.draw_arrays(mode, first, count),
+            Command::DrawElements {
+                mode,
+                count,
+                kind,
+                offset,
+            } => gl.draw_elements(mode, count, kind, offset_of(offset)),
             Command::Flush => gl.flush(),
             Command::Resize { width, height } => {
                 drawing_buffer.resize(gl, Size::new(width, height))?;
@@ -248,14 +256,18 @@ impl Made {
                 stride,
                 offset,
             } => {
-                // The page's isn't negative, which its renderer sees to.
-                let offset = usize::try_from(offset).map_err(lost)?;
+                let offset = offset_of(offset);
                 gl.vertex_attrib_pointer(index, size, kind, normalized, stride, offset);
             }
 
             Command::AttachShader { program, shader } => {
                 gl.attach_shader(self.programs.name(program)?, self.shaders.name(shader)?);
             }
+            Command::BindAttribLocation {
+                program,
+                index,
+                name,
+            } => gl.bind_attrib_location(self.programs.name(program)?, index, name),
             Command::CompileShader { shader } => gl.compile_shader(self.shaders.name(shader)?),
             Command::CreateProgram { program } => {
                 self.programs.add(program, gl.create_program())?
@@ -265,16 +277,114 @@ impl Made {
             }
             Command::DeleteProgram { program } => gl.delete_program(self.programs.remove(program)?),
             Command::DeleteShader { shader } => gl.delete_shader(self.shaders.remove(shader)?),
+            Command::DetachShader { program, shader } => {
+                gl.detach_shader(self.programs.name(program)?, self.shaders.name(shader)?);
+            }
             Command::LinkProgram { program } => gl.link_program(self.programs.name(program)?),
             Command::ShaderSource { shader, source } => {
                 gl.shader_source(self.shaders.name(shader)?, source);
             }
+            Command::Uniform {
+                location,
+                kind,
+                values,
+            } => self.set_uniform(gl, location, kind, &values),
             Command::UseProgram { program } => {
                 gl.use_program(self.programs.name_or_none(program)?);
+            }
+            Command::ValidateProgram { program } => {
+                gl.validate_program(self.programs.name(program)?);
             }
         }
         Ok(())
     }
+
+    fn integers(
+        &self,
+        gl: &mut Current<'_>,
+        drawing_buffer: &DrawingBuffer,
+        which: Numbers,
+    ) -> Result<Vec<i32>, Over> {
+        if let Numbers::OfContext { name } = which
+            && let Some(integers) = drawing_buffer.integers(name)
+        {
+            return Ok(integers);
+        }
+        let mut integers = vec![0; MAX_NUMBERS];
+        let count = match which {
+            Numbers::OfContext { name } => gl.get_integers(name, &mut integers),
+            Numbers::OfBuffer { target, name } => {
+                gl.get_buffer_integers(target, name, &mut integers)
+            }
+            Numbers::OfAttribute { index, name } => {
+                gl.get_vertex_attrib_integers(index, name, &mut integers)
+            }
+            Numbers::OffsetOfAttribute { index, name } => {
+                let offset = gl.get_vertex_attrib_offset(index, name);
+                // The page's renderer lets it be no more than that.
+                let offset = offset.map(|offset| i32::try_from(offset).unwrap_or(i32::MAX));
+                return Ok(offset.into_iter().collect());
+            }
+            Numbers::OfUniform { program, location } => {
+                gl.get_uniform_integers(self.programs.name(program)?, location, &mut integers)
+            }
+            Numbers::OfPrecision { shader, precision } => {
+                return Ok(gl.get_shader_precision_format(shader, precision).into());
+            }
+        };
+        integers.truncate(count);
+        Ok(integers)
+    }
+
+    fn floats(&self, gl: &mut Current<'_>, which: Numbers) -> Result<Vec<f32>, Over> {
+        let mut floats = vec![0.0; MAX_NUMBERS];
+        let count = match which {
+            Numbers::OfContext { name } => gl.get_floats(name, &mut floats),
+            Numbers::OfAttribute { index, name } => {
+                gl.get_vertex_attrib_floats(index, name, &mut floats)
+            }
+            Numbers::OfUniform { program, location } => {
+                gl.get_uniform_floats(self.programs.name(program)?, location, &mut floats)
+            }
+            // Those are whole.
+            Numbers::OfBuffer { .. }
+            | Numbers::OffsetOfAttribute { .. }
+            | Numbers::OfPrecision { .. } => 0,
+        };
+        floats.truncate(count);
+        Ok(floats)
+    }
+
+    fn set_uniform(&mut self, gl: &mut Current<'_>, at: i32, kind: UniformKind, values: &[u8]) {
+        let Self {
+            floats, integers, ..
+        } = self;
+        match kind {
+            UniformKind::Int1 | UniformKind::Int2 | UniformKind::Int3 | UniformKind::Int4 => {
+                read_numbers(integers, values, i32::from_ne_bytes);
+            }
+            _ => read_numbers(floats, values, f32::from_ne_bytes),
+        }
+        match kind {
+            UniformKind::Float1 => gl.uniform_1fv(at, floats.as_chunks().0),
+            UniformKind::Float2 => gl.uniform_2fv(at, floats.as_chunks().0),
+            UniformKind::Float3 => gl.uniform_3fv(at, floats.as_chunks().0),
+            UniformKind::Float4 => gl.uniform_4fv(at, floats.as_chunks().0),
+            UniformKind::Int1 => gl.uniform_1iv(at, integers.as_chunks().0),
+            UniformKind::Int2 => gl.uniform_2iv(at, integers.as_chunks().0),
+            UniformKind::Int3 => gl.uniform_3iv(at, integers.as_chunks().0),
+            UniformKind::Int4 => gl.uniform_4iv(at, integers.as_chunks().0),
+            UniformKind::Matrix2 => gl.uniform_matrix_2fv(at, false, floats.as_chunks().0),
+            UniformKind::Matrix3 => gl.uniform_matrix_3fv(at, false, floats.as_chunks().0),
+            UniformKind::Matrix4 => gl.uniform_matrix_4fv(at, false, floats.as_chunks().0),
+        }
+    }
+}
+
+/// Bytes into a buffer.
+fn offset_of(offset: u32) -> usize {
+    // Nothing is behind the end of the memory that there can be.
+    usize::try_from(offset).unwrap_or(usize::MAX)
 }
 
 /// What ANGLE calls the things of one kind that the renderer has numbers for
@@ -659,6 +769,22 @@ pub(super) mod tests {
             },
             of_two(ProgramId(1), VERTEX),
             of_two(PROGRAM, ShaderId(2)),
+            Command::DetachShader {
+                program: ProgramId(1),
+                shader: VERTEX,
+            },
+            Command::DetachShader {
+                program: PROGRAM,
+                shader: ShaderId(2),
+            },
+            Command::BindAttribLocation {
+                program: ProgramId(1),
+                index: 0,
+                name: "at",
+            },
+            Command::ValidateProgram {
+                program: ProgramId(1),
+            },
         ] {
             assert_eq!(of(command).as_ref(), Err(&gone), "{command:?}");
         }
@@ -684,28 +810,332 @@ pub(super) mod tests {
         assert_eq!([of(delete_program), of(delete_shader)], [Ok(()), Ok(())]);
 
         with_context(WebGlVersion::One, move |display, context, _| {
+            let uniform = Numbers::OfUniform {
+                program: ProgramId(1),
+                location: 0,
+            };
             for question in [
                 Question::Compiled(ShaderId(1)),
                 Question::Linked(ProgramId(1)),
+                Question::Integers(uniform),
+                Question::Floats(uniform),
             ] {
                 assert_eq!(context.answer(display, question).as_ref(), Err(&gone));
             }
-            let before = Command::VertexAttribPointer {
-                index: 0,
-                size: 1,
-                kind: gl::GL_FLOAT,
-                normalized: false,
-                stride: 0,
-                offset: -1,
-            };
-            let over = context.run(display, &batch(&[before]));
-            assert!(matches!(over, Err(Over::Lost(_))), "{over:?}");
             // All before what is no command is done.
             let mut bad = batch(&[Command::Clear { mask: 1 }]);
             bad.push(0x7F);
             assert_eq!(context.run(display, &bad), Err(Over::Refused));
             let error = context.answer(display, Question::Error);
             assert_eq!(error, Ok(Answer::Error(gl::GL_INVALID_VALUE)));
+        });
+    }
+
+    fn integers(display: &mut Display, context: &mut Context, which: Numbers) -> Vec<i32> {
+        match context.answer(display, Question::Integers(which)) {
+            Ok(Answer::Integers(integers)) => integers.to_vec(),
+            other => panic!("{which:?}: {other:?}"),
+        }
+    }
+
+    fn floats(display: &mut Display, context: &mut Context, which: Numbers) -> Vec<f32> {
+        match context.answer(display, Question::Floats(which)) {
+            Ok(Answer::Floats(floats)) => floats.to_vec(),
+            other => panic!("{which:?}: {other:?}"),
+        }
+    }
+
+    /// [`PROGRAM`] of two shaders, with `before` it is linked, and what is told of it.
+    fn link(
+        display: &mut Display,
+        context: &mut Context,
+        [vertex, fragment]: [&str; 2],
+        before: &[Command<'_>],
+    ) -> Linked {
+        let program = PROGRAM;
+        let made = [
+            shader(VERTEX, gl::GL_VERTEX_SHADER, vertex),
+            shader(FRAGMENT, gl::GL_FRAGMENT_SHADER, fragment),
+            batch(&[
+                Command::CreateProgram { program },
+                Command::AttachShader {
+                    program,
+                    shader: VERTEX,
+                },
+                Command::AttachShader {
+                    program,
+                    shader: FRAGMENT,
+                },
+            ]),
+            batch(before),
+            batch(&[
+                Command::LinkProgram { program },
+                Command::UseProgram {
+                    program: Some(program),
+                },
+            ]),
+        ];
+        context.run(display, &made.concat()).unwrap();
+        match context.answer(display, Question::Linked(program)) {
+            Ok(Answer::Linked(linked)) if linked.is_ok => linked,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    fn at(all: &[ActiveInfo], name: &str) -> i32 {
+        let is_it = |info: &&ActiveInfo| info.name.as_str() == name;
+        all.iter().find(is_it).unwrap().location
+    }
+
+    /// By indices, turned and dyed by uniforms and by an attribute that no buffer has.
+    #[test]
+    fn what_a_program_reads_is_told_and_set() {
+        let _gpu = drawing_tests::gpu();
+        with_context(WebGlVersion::One, |display, context, _| {
+            let vertex = "attribute vec2 at; attribute vec4 dye; uniform mat2 turn;
+                varying vec4 v;
+                void main() { v = dye; gl_Position = vec4(turn * at, 0.0, 1.0); }";
+            let fragment = "precision mediump float; varying vec4 v; uniform vec4 part[2];
+                uniform int which;
+                void main() { gl_FragColor = v * (which == 1 ? part[1] : part[0]); }";
+            let bind = |index, name| Command::BindAttribLocation {
+                program: PROGRAM,
+                index,
+                name,
+            };
+            let before = [bind(3, "at"), bind(1, "dye")];
+            let linked = link(display, context, [vertex, fragment], &before);
+            assert_eq!(linked.attributes.len(), 2);
+            let attributes = ["at", "dye"].map(|name| at(&linked.attributes, name));
+            assert_eq!(attributes, [3, 1]);
+            let mut uniforms: Vec<_> = linked
+                .uniforms
+                .iter()
+                .map(|info| (info.name.as_str(), info.kind, info.size))
+                .collect();
+            uniforms.sort_unstable();
+            let wanted = [
+                ("part[0]", 0x8B52, 2),
+                ("turn", 0x8B5A, 1),
+                ("which", 0x1404, 1),
+            ];
+            assert_eq!(uniforms, wanted);
+            let [part, turn, which] =
+                ["part[0]", "turn", "which"].map(|name| at(&linked.uniforms, name));
+
+            let of_floats = |all: &[f32]| -> Vec<u8> {
+                all.iter().flat_map(|number| number.to_ne_bytes()).collect()
+            };
+            let corners = of_floats(&[-1., -1., 1., -1., -1., 1.]);
+            let indices: Vec<u8> = [9u16, 0, 1, 2].map(u16::to_ne_bytes).concat();
+            // A quarter turn to the left.
+            let turned = of_floats(&[0., 1., -1., 0.]);
+            let parts = of_floats(&[1., 1., 1., 1., 0., 1., 1., 1.]);
+            let (array, elements) = (gl::GL_ARRAY_BUFFER, gl::GL_ELEMENT_ARRAY_BUFFER);
+            let buffer = |target, buffer, data| {
+                [
+                    Command::CreateBuffer { buffer },
+                    Command::BindBuffer {
+                        target,
+                        buffer: Some(buffer),
+                    },
+                    Command::BufferDataFrom {
+                        target,
+                        data: Data(data),
+                        usage: gl::GL_STATIC_DRAW,
+                    },
+                ]
+            };
+            let uniform = |location, kind, values| Command::Uniform {
+                location,
+                kind,
+                values: Data(values),
+            };
+            let one = 1i32.to_ne_bytes();
+            let draw = Command::DrawElements {
+                mode: gl::GL_TRIANGLES,
+                count: 3,
+                kind: gl::GL_UNSIGNED_SHORT,
+                offset: 2,
+            };
+            let drawn = [
+                batch(&buffer(array, CORNERS, &corners)),
+                batch(&buffer(elements, BufferId(8), &indices)),
+                batch(&[
+                    Command::VertexAttribPointer {
+                        index: 3,
+                        size: 2,
+                        kind: gl::GL_FLOAT,
+                        normalized: false,
+                        stride: 0,
+                        offset: 0,
+                    },
+                    Command::Plain(Plain::EnableVertexAttribArray { index: 3 }),
+                    Command::Plain(Plain::VertexAttrib4f {
+                        index: 1,
+                        x: 1.,
+                        y: 1.,
+                        z: 0.,
+                        w: 1.,
+                    }),
+                    uniform(turn, UniformKind::Matrix2, &turned),
+                    uniform(part, UniformKind::Float4, &parts),
+                    uniform(which, UniformKind::Int1, &one),
+                    draw,
+                    Command::ValidateProgram { program: PROGRAM },
+                ]),
+            ];
+            context.run(display, &drawn.concat()).unwrap();
+            // Its right angle is at the lower right, and it is green.
+            for (at, pixel) in pixels(display, context).into_iter().enumerate() {
+                let (x, y) = (31 - at % 32, at / 32);
+                let is_in = 2 * x + 1 + 2 * (2 * y + 1) < 64;
+                let wanted = if is_in { [0, 255, 0, 255] } else { [0; 4] };
+                assert_eq!(pixel, wanted, "{x}, {y}");
+            }
+
+            let of = |location| Numbers::OfUniform {
+                program: PROGRAM,
+                location,
+            };
+            assert_eq!(integers(display, context, of(which)), [1]);
+            assert_eq!(floats(display, context, of(part)), [1., 1., 1., 1.]);
+            assert_eq!(floats(display, context, of(part + 1)), [0., 1., 1., 1.]);
+            assert_eq!(floats(display, context, of(turn)), [0., 1., -1., 0.]);
+            let size = |target| Numbers::OfBuffer {
+                target,
+                name: gl::GL_BUFFER_SIZE,
+            };
+            assert_eq!(integers(display, context, size(array)), [24]);
+            assert_eq!(integers(display, context, size(elements)), [8]);
+            let dye = Numbers::OfAttribute {
+                index: 1,
+                name: gl::GL_CURRENT_VERTEX_ATTRIB,
+            };
+            assert_eq!(floats(display, context, dye), [1., 1., 0., 1.]);
+            let is_on = |index| Numbers::OfAttribute {
+                index,
+                name: gl::GL_VERTEX_ATTRIB_ARRAY_ENABLED,
+            };
+            assert_eq!(integers(display, context, is_on(3)), [1]);
+            assert_eq!(integers(display, context, is_on(1)), [0]);
+            let precision = Numbers::OfPrecision {
+                shader: gl::GL_VERTEX_SHADER,
+                precision: gl::GL_HIGH_FLOAT,
+            };
+            assert_eq!(integers(display, context, precision), [127, 127, 23]);
+            assert_eq!(floats(display, context, precision), [0.; 0], "it is whole");
+            let Ok(Answer::Linked(valid)) = context.answer(display, Question::Linked(PROGRAM))
+            else {
+                panic!("it is linked")
+            };
+            assert!(valid.is_valid && valid.uniforms == linked.uniforms);
+            assert!(!linked.is_valid, "it wasn't validated yet");
+            let error = context.answer(display, Question::Error);
+            assert_eq!(error, Ok(Answer::Error(gl::GL_NO_ERROR)));
+
+            // Where it reads them from, and one that isn't.
+            let moved = batch(&[Command::VertexAttribPointer {
+                index: 3,
+                size: 1,
+                kind: gl::GL_FLOAT,
+                normalized: false,
+                stride: 0,
+                offset: 4,
+            }]);
+            context.run(display, &moved).unwrap();
+            let offset = |name| Numbers::OffsetOfAttribute { index: 3, name };
+            let pointer = offset(gl::GL_VERTEX_ATTRIB_ARRAY_POINTER);
+            assert_eq!(integers(display, context, pointer), [4]);
+            assert_eq!(integers(display, context, offset(1)), [0; 0]);
+            let error = context.answer(display, Question::Error);
+            assert_eq!(error, Ok(Answer::Error(gl::GL_INVALID_ENUM)));
+
+            // Without one of its shaders it can't be linked again.
+            let detached = batch(&[
+                Command::DetachShader {
+                    program: PROGRAM,
+                    shader: FRAGMENT,
+                },
+                Command::LinkProgram { program: PROGRAM },
+            ]);
+            context.run(display, &detached).unwrap();
+            let Ok(Answer::Linked(half)) = context.answer(display, Question::Linked(PROGRAM))
+            else {
+                panic!("it is asked")
+            };
+            assert!(!half.is_ok && half.uniforms.is_empty());
+        });
+    }
+
+    #[test]
+    fn a_uniform_of_each_kind() {
+        let _gpu = drawing_tests::gpu();
+        with_context(WebGlVersion::One, |display, context, _| {
+            let types = [
+                "float", "vec2", "vec3", "vec4", "int", "ivec2", "ivec3", "ivec4", "mat2", "mat3",
+                "mat4",
+            ];
+            let kinds = [
+                UniformKind::Float1,
+                UniformKind::Float2,
+                UniformKind::Float3,
+                UniformKind::Float4,
+                UniformKind::Int1,
+                UniformKind::Int2,
+                UniformKind::Int3,
+                UniformKind::Int4,
+                UniformKind::Matrix2,
+                UniformKind::Matrix3,
+                UniformKind::Matrix4,
+            ];
+            let mut source = String::new();
+            for (at, kind) in types.iter().enumerate() {
+                source.push_str(&format!("uniform {kind} u{at};\n"));
+            }
+            source.push_str(
+                "void main() {
+                    gl_Position = vec4(u0) + u1.xyxy + u2.xyzz + u3
+                        + vec4(u4) + vec4(u5.xyxy) + vec4(u6.xyzz) + vec4(u7)
+                        + u8[0].xyxy + u8[1].xyxy + u9[0].xyzz + u9[1].xyzz + u9[2].xyzz
+                        + u10[0] + u10[1] + u10[2] + u10[3];
+                }",
+            );
+            let linked = link(display, context, [&source, "void main() {}"], &[]);
+            for (index, kind) in kinds.into_iter().enumerate() {
+                let location = at(&linked.uniforms, &format!("u{index}"));
+                let count = u8::try_from(kind.numbers()).unwrap();
+                let which = Numbers::OfUniform {
+                    program: PROGRAM,
+                    location,
+                };
+                let ints: Vec<i32> = (1..=count).map(|number| -i32::from(number)).collect();
+                let halves: Vec<f32> = (1..=count).map(|number| f32::from(number) / 2.).collect();
+                let is_whole = (4..8).contains(&index);
+                let values: Vec<u8> = if is_whole {
+                    ints.iter()
+                        .flat_map(|number| number.to_ne_bytes())
+                        .collect()
+                } else {
+                    halves
+                        .iter()
+                        .flat_map(|number| number.to_ne_bytes())
+                        .collect()
+                };
+                let set = batch(&[Command::Uniform {
+                    location,
+                    kind,
+                    values: Data(&values),
+                }]);
+                context.run(display, &set).unwrap();
+                if is_whole {
+                    assert_eq!(integers(display, context, which), ints, "{kind:?}");
+                } else {
+                    assert_eq!(floats(display, context, which), halves, "{kind:?}");
+                }
+            }
+            let error = context.answer(display, Question::Error);
+            assert_eq!(error, Ok(Answer::Error(gl::GL_NO_ERROR)));
         });
     }
 

@@ -24,7 +24,7 @@ ANGLE 和驅動自己的記憶體錯誤（編譯惡意的 shader 時越界）不
 | A1 | 每個函式先檢查所有的數字和編號，不對就記一個錯誤、不做事；這條 thread 沒有能用的 context 時（還沒有、已經 lost）也不做事 | `libGLESv2/entry_points_gles_*_autogen.cpp` 的 `isCallValid`、`global_state.h` 的 `GetValidGlobalContext`。Chromium 也是這樣用它：網頁的參數原樣交給 ANGLE |
 | A2 | `*RobustANGLE` 的函式讀寫呼叫者的記憶體時不超過 `bufSize`（或 `paramCount`），放不下就是錯誤 | `libANGLE/validationES.cpp` 的 `ValidateReadPixelsBase`、`ValidImageDataSize` |
 | A3 | 給它的記憶體只在呼叫之中讀或寫，不留著位址 | `Buffer::bufferData`、`Shader::setSource` 都複製；留著位址的只有頂點陣列（A4） |
-| A4 | `EGL_CONTEXT_CLIENT_ARRAYS_ENABLED_ANGLE` 關掉的 context，`glVertexAttribPointer` 的位址永遠是緩衝區裡的距離：沒有綁緩衝區時，不是 0 的是錯誤；沒有緩衝區的陣列打開了，畫圖是錯誤 | `validationES2.h` 的 `ValidateVertexAttribPointer`、`validationES.cpp` 的 `kVertexArrayNoBuffer` |
+| A4 | `EGL_CONTEXT_CLIENT_ARRAYS_ENABLED_ANGLE` 關掉的 context，`glVertexAttribPointer` 的位址永遠是緩衝區裡的距離：沒有綁緩衝區時，不是 0 的是錯誤；沒有緩衝區的陣列打開了，畫圖是錯誤。`glDrawElements` 的位址也一樣：`GL_ELEMENT_ARRAY_BUFFER` 沒有綁緩衝區時一律是錯誤，是 0 也算 | `validationES2.h` 的 `ValidateVertexAttribPointer`、`validationES.cpp` 的 `kVertexArrayNoBuffer`、`ValidateDrawElementsStates` |
 | A5 | 綁了 `GL_PIXEL_PACK_BUFFER`、`GL_PIXEL_UNPACK_BUFFER` 時，像素的位址是緩衝區裡的距離，超過結尾是錯誤 | `ValidImageDataSize`、`ValidateReadPixelsBase` |
 | A6 | 「現在的 context」是每條 thread 各自的，只有 `eglMakeCurrent` 會改 | `libGLESv2/global_state.h`、`libANGLE/Context.cpp` 的 `gCurrentValidContext` |
 | A7 | 毀掉不是現在的 context，不影響現在的那個；毀掉現在的只做記號，等它不是任何 thread 現在的時候才真的毀掉 | `libANGLE/Display.cpp` 的 `Display::destroyContext` |
@@ -80,8 +80,13 @@ ANGLE 和驅動自己的記憶體錯誤（編譯惡意的 shader 時越界）不
 | `current.rs` | `one_at_a_time!` | I2；數目是 1，讀寫的是自己的一個 `u32` |
 | `current.rs` | `buffer_data`、`buffer_sub_data`、`shader_source`、`tex_image_2d` | I2、I5，A2、A3；綁了緩衝區時照 A5，slice 的位址是距離，最多讀到緩衝區自己的內容 |
 | `current.rs` | `buffer_data_of_zeros` | I2，A1；位址是 null，沒有東西要讀，緩衝區由 ANGLE 清成 0（I6） |
-| `current.rs` | `get_active_attrib` | I2；名字最多寫 `longest` 個位元組，連同 NUL（`libANGLE/ProgramExecutable.cpp` 的 `CopyStringToBuffer`），緩衝區剛好那麼長，負的當成 0；另外兩個各寫一個數字。之後自己找 NUL，拿來問位置的就是那一段 |
-| `current.rs` | `get_integers`、`get_floats`（`written`） | I2、I5，A2：放不下是錯誤。有幾個另外寫到一個自己的 `i32`，只拿來說寫了多少，不比 slice 長 |
+| `current.rs` | `get_active_attribs`、`get_active_uniforms`（`active`） | I2；名字最多寫 `longest` 個位元組，連同 NUL（`libANGLE/ProgramExecutable.cpp` 的 `CopyStringToBuffer`），緩衝區剛好那麼長，負的當成 0；另外兩個各寫一個數字。之後自己找 NUL，拿來問位置的就是那一段。叫的是兩個函式裡的哪一個由參數給，`active` 不公開，給它的只有這兩個 |
+| `current.rs` | `uniforms!`、`matrix_uniforms!` | I2、I5，A3：最多讀 `count` 個，一個有幾個數字由 slice 的型別說。program 沒有那麼多時 ANGLE 讀少一點；`location` 不對或型別不合是錯誤（A1） |
+| `current.rs` | `bind_attrib_location` | I2，A3；名字以 NUL 結尾，自己裡面有 NUL 的不叫 |
+| `current.rs` | `draw_elements` | I2、I6，A4、A10；位址沒有 provenance，只是數字 |
+| `current.rs` | `get_integers`、`get_floats`、`get_buffer_integers`、`get_vertex_attrib_integers`、`get_vertex_attrib_floats`、`get_uniform_integers`、`get_uniform_floats`（`written`） | I2、I5，A2：放不下是錯誤。有多大是數字的個數，只有 `glGetUniform*vRobustANGLE` 要的是位元組（`validationES.cpp` 的 `ValidateSizedGetUniform`），所以乘 4。有幾個另外寫到一個自己的 `i32`，只拿來說寫了多少，不比 slice 長 |
+| `current.rs` | `get_vertex_attrib_offset` | I2，A2：說只放得下一個。寫回來的位址只當數字看（A4） |
+| `current.rs` | `get_shader_precision_format` | I2；最多寫兩個和一個數字，沒有 `RobustANGLE` 版，個數和參數無關（`libANGLE/Context.cpp` 的 `Context::getShaderPrecisionFormat`） |
 | `current.rs` | `read_pixels` | I2、I5，A2；綁了緩衝區時照 A5，不寫到 slice |
 | `current.rs` | `get_program_parameter`、`get_shader_parameter` | I2，A2：說只放得下一個 |
 | `current.rs` | `get_program_info_log`、`get_shader_info_log` | I2；ANGLE 最多寫 `size` 個位元組，連同 NUL（`libANGLE/Program.cpp` 的 `InfoLog::getLog`），緩衝區剛好那麼長；之後自己找 NUL，不看它說寫了多少 |

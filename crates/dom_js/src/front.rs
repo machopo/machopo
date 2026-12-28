@@ -19,7 +19,9 @@ use dom::{
     DomString, EventTargetImpl, NameId, Node, NodeRef, NodeRoot, ObjectRef, ObjectRoot, Window,
     names,
 };
-use dom_api::typed::{BlobPartArg, Radius, Uint8ClampedArg};
+use dom_api::typed::{
+    BlobPartArg, ListArray, ListNumber, NumberListTaken, Radius, Uint8ClampedArg,
+};
 use dom_api::{AnyArg, ApiCx, ApiError, DictFront, FrontTypes};
 use elise::{JsEdge, Persistent};
 
@@ -904,6 +906,29 @@ impl<'a, 's, 'i, 'r, A: CallArgs<'s>> Scoped<'a, 's, 'i, 'r, A> {
     ) -> Option<v8::Local<'s, v8::Value>> {
         let value = arg(self.args, index);
         validate_buffer_source_arg(self.scope.scope(), value, flags, index)
+    }
+
+    pub(crate) fn number_list_arg<T: ListNumber>(
+        &mut self,
+        index: usize,
+    ) -> Option<NumberListTaken<v8::Local<'s, v8::Value>, T>> {
+        let scope = self.scope.scope();
+        let value = arg(self.args, index);
+        let (is_array, name) = match T::ARRAY {
+            ListArray::Float32 => (value.is_float32_array(), "Float32Array"),
+            ListArray::Int32 => (value.is_int32_array(), "Int32Array"),
+        };
+        if is_array && let Ok(view) = v8::Local::<v8::ArrayBufferView>::try_from(value) {
+            let flags = dom_api::typed::BufferFlags::new(true, false);
+            check_view(scope, &view, flags, name)?;
+            return Some(NumberListTaken::Array(value));
+        }
+        let mut numbers = dom_api::typed::NumberVec::new();
+        crate::observable_array::for_each_item(scope, value, |scope, item| {
+            numbers.push(T::of_number(item.number_value(scope)?));
+            Some(())
+        })?;
+        Some(NumberListTaken::Sequence(numbers))
     }
 
     pub(crate) fn font_face_source_arg(
@@ -4517,6 +4542,9 @@ pub(crate) fn wrap_new_object<'gc, 's, N: WrapsNew<'s>>(
         ObjectRef::ImageBitmapRenderingContext(context) => no_gc.wrap(cx.gc, wrapper, context),
         ObjectRef::WebGlRenderingContext(context) => no_gc.wrap(cx.gc, wrapper, context),
         ObjectRef::WebGlObject(object) => no_gc.wrap(cx.gc, wrapper, object),
+        ObjectRef::WebGlUniformLocation(object) => no_gc.wrap(cx.gc, wrapper, object),
+        ObjectRef::WebGlActiveInfo(object) => no_gc.wrap(cx.gc, wrapper, object),
+        ObjectRef::WebGlShaderPrecisionFormat(object) => no_gc.wrap(cx.gc, wrapper, object),
         ObjectRef::CanvasGradient(gradient) => no_gc.wrap(cx.gc, wrapper, gradient),
         ObjectRef::CanvasPattern(pattern) => no_gc.wrap(cx.gc, wrapper, pattern),
         ObjectRef::ImageData(image_data) => no_gc.wrap(cx.gc, wrapper, image_data),
@@ -5224,6 +5252,22 @@ pub(crate) fn copy_validated_buffer_source(value: v8::Local<'_, v8::Value>) -> V
         return bindings::with_view_bytes(&view, <[u8]>::to_vec);
     }
     Vec::new()
+}
+
+/// The numbers of an array that `number_list_arg` took: none if it is detached.
+pub(crate) fn copy_number_list<T: ListNumber>(
+    array: v8::Local<'_, v8::Value>,
+) -> dom_api::typed::NumberVec<T> {
+    let Ok(view) = v8::Local::<v8::ArrayBufferView>::try_from(array) else {
+        return dom_api::typed::NumberVec::new();
+    };
+    if view.byte_length() == 0 {
+        return dom_api::typed::NumberVec::new();
+    }
+    bindings::with_view_bytes(&view, |bytes| {
+        let (numbers, _) = bytes.as_chunks();
+        numbers.iter().copied().map(T::of_bytes).collect()
+    })
 }
 
 /// Standalone WebIDL `BufferSource` (`AllowSharedBufferSource` when
