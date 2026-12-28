@@ -1,53 +1,25 @@
 //! Popup blocker omnibox indicator and floating permission/reopen bubble
 //! (Chromium's `ContentSettingImageView` and `ContentSettingBubbleContents`).
 //!
-//! Both the trailing `24x24` omnibox button and the floating bubble live in
-//! `Chrome`'s `ViewTree`: the button is a trailing flex child of [`Omnibox`],
-//! and the bubble is an out-of-flow (`Position::Absolute`) root-level subtree
-//! with `paints_to_layer() == true` that `BrowserView` lifts above the web
-//! view surface and floating sidebar.
+//! Their button and frame are the other bubbles' too ([`crate::bubble`]).
 
 use compositor_paint::{DisplayItemList, PaintFlags, PaintOp};
 use gfx::{Color, PointF, RRectF, RectF, SizeF};
 use ui::taffy::prelude::{auto, length};
-use ui::taffy::{
-    AlignItems, AvailableSpace, FlexDirection, JustifyContent, Overflow, Point, Position, Rect,
-    Size, Style,
-};
+use ui::taffy::{FlexDirection, Overflow, Point, Size, Style};
 use ui::{
-    CloseButton, CloseButtonProps, Component, CreateCtx, Cursor, Element, EventCtx, Handled,
-    MeasureCtx, PaintCtx, PointerButton, PointerEvent, ScrollView, Separator, TextContexts, Title,
-    TitleProps, View,
+    Component, CreateCtx, Element, EventCtx, Handled, PaintCtx, PointerButton, PointerEvent,
+    ScrollView, Separator, TextContexts, View,
 };
 
-use crate::card::{SHADOW_MARGIN, card_rect, paint_card};
+use crate::bubble::{self, CardPlace, Indicator, fixed_row_style};
 use crate::chrome::{BrowserUi, UiMessage};
-use crate::theme::{ColorToken, SizeToken};
+use crate::theme::{BrowserTheme, ColorToken};
 
-/// Visible card width, CSS px.
-pub const CARD_WIDTH: f32 = 320.0;
-
-/// Maximum visible card height, CSS px; overflowing blocked URLs scroll inside
-/// the bubble's [`ScrollView`].
-pub const CARD_MAX_HEIGHT: f32 = 320.0;
-
-/// Outer bubble layer width (`CARD_WIDTH + 2 * SHADOW_MARGIN`).
-pub const OUTER_WIDTH: f32 = CARD_WIDTH + 2.0 * SHADOW_MARGIN;
-
-/// Maximum outer bubble layer height (`CARD_MAX_HEIGHT + 2 * SHADOW_MARGIN`).
-pub const OUTER_MAX_HEIGHT: f32 = CARD_MAX_HEIGHT + 2.0 * SHADOW_MARGIN;
-
-const CARD_PADDING: f32 = 12.0;
-const HEADER_HEIGHT: f32 = 24.0;
-const CLOSE_SIZE: f32 = 20.0;
 const RADIO_HEIGHT: f32 = 26.0;
 const ITEM_HEIGHT: f32 = 28.0;
 const NOTE_HEIGHT: f32 = 20.0;
-const SECTION_GAP: f32 = 8.0;
 const ROW_RADIUS: f32 = 4.0;
-const ANCHOR_GAP: f32 = 4.0;
-const WINDOW_MARGIN: f32 = 8.0;
-const MIN_CARD_HEIGHT: f32 = 80.0;
 const FADE_WIDTH: f32 = 20.0;
 const FADE_STEPS: u8 = 8;
 
@@ -75,80 +47,14 @@ pub struct PopupBubbleState {
     pub urls: Vec<String>,
     /// Count of blocked popups dropped past the per-page retention cap.
     pub extra_blocked: u32,
-    /// Top-left corner of the visible card in window CSS px.
-    pub card_origin: PointF,
-    /// Maximum visible card height clamped to the remaining window height.
-    pub card_max_height: f32,
+    /// Where its card is.
+    pub place: CardPlace,
 }
 
-/// Places the visible card below `anchor` (the omnibox indicator button),
-/// right-aligned when space allows and clamped inside `window` so narrow
-/// sidebars let the card extend cleanly across the web view.
-pub fn anchor_card_origin(anchor: RectF, window: SizeF) -> (PointF, f32) {
-    let max_x = (window.width - WINDOW_MARGIN - CARD_WIDTH).max(WINDOW_MARGIN);
-    let x = (anchor.right() - CARD_WIDTH).clamp(WINDOW_MARGIN, max_x);
-    let max_y = (window.height - WINDOW_MARGIN - MIN_CARD_HEIGHT).max(WINDOW_MARGIN);
-    let y = (anchor.bottom() + ANCHOR_GAP).clamp(WINDOW_MARGIN, max_y);
-    let max_height = CARD_MAX_HEIGHT.min((window.height - y - WINDOW_MARGIN).max(MIN_CARD_HEIGHT));
-    (PointF::new(x, y), max_height)
-}
+impl Indicator for PopupIndicator {
+    const ON_PRESS: UiMessage = UiMessage::OpenPopupBubble;
 
-/// Props for [`PopupBlockedButton`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct PopupBlockedButtonProps {
-    pub indicator: PopupIndicator,
-    pub active: bool,
-}
-
-/// Trailing `24x24` omnibox button showing popup-blocked or popup-allowed
-/// status (`ContentSettingImageView`).
-pub struct PopupBlockedButton {
-    props: PopupBlockedButtonProps,
-    hovered: bool,
-}
-
-impl Component<BrowserUi> for PopupBlockedButton {
-    type Props = PopupBlockedButtonProps;
-
-    fn create(props: &PopupBlockedButtonProps, _: &mut CreateCtx<'_, BrowserUi>) -> Self {
-        Self {
-            props: *props,
-            hovered: false,
-        }
-    }
-
-    fn set_props(&mut self, props: &PopupBlockedButtonProps, ctx: &mut EventCtx<'_, BrowserUi>) {
-        if self.props != *props {
-            self.props = *props;
-            ctx.request_paint();
-        }
-    }
-}
-
-impl View<BrowserUi> for PopupBlockedButton {
-    fn measure(
-        &mut self,
-        ctx: &mut MeasureCtx<'_, BrowserUi>,
-        _: Size<Option<f32>>,
-        _: Size<AvailableSpace>,
-    ) -> SizeF {
-        let size = ctx.theme().size(SizeToken::OmniboxActionButton);
-        SizeF::new(size, size)
-    }
-
-    fn paint(&mut self, ctx: &mut PaintCtx<'_, BrowserUi>, list: &mut DisplayItemList) {
-        let size = ctx.size();
-        let rect = RectF::from_size(size);
-        let theme = ctx.theme();
-        if self.hovered || self.props.active {
-            list.push(
-                PaintOp::DrawRRect {
-                    rrect: RRectF::uniform(rect, rect.width / 2.0),
-                    flags: PaintFlags::fill(theme.color(ColorToken::ButtonHover)),
-                },
-                Some(rect),
-            );
-        }
+    fn paint(self, size: SizeF, theme: &BrowserTheme, list: &mut DisplayItemList) {
         // Stylized browser window (`14x11` centered in `24x24`) with a title
         // bar divider line.
         let win = RectF::new(
@@ -171,7 +77,7 @@ impl View<BrowserUi> for PopupBlockedButton {
             p1: PointF::new(win.right() - 0.75, bar_y),
             flags: PaintFlags::stroke(icon_color, 1.25),
         });
-        if self.props.indicator == PopupIndicator::Blocked {
+        if self == PopupIndicator::Blocked {
             // Red circular badge at the bottom-right corner with a crisp `×`.
             let r = 4.5;
             let cx = win.right() - 1.5;
@@ -195,34 +101,6 @@ impl View<BrowserUi> for PopupBlockedButton {
             }
         }
     }
-
-    fn on_pointer(&mut self, ctx: &mut EventCtx<'_, BrowserUi>, event: &PointerEvent) -> Handled {
-        match *event {
-            PointerEvent::Down {
-                button: PointerButton::Primary,
-                ..
-            } => {
-                ctx.submit(UiMessage::TogglePopupBubble);
-                Handled::Yes
-            }
-            PointerEvent::Up {
-                button: PointerButton::Primary,
-                ..
-            } => Handled::Yes,
-            _ => Handled::No,
-        }
-    }
-
-    fn on_hover(&mut self, ctx: &mut EventCtx<'_, BrowserUi>, hovered: bool) {
-        if self.hovered != hovered {
-            self.hovered = hovered;
-            ctx.request_paint();
-        }
-    }
-
-    fn cursor(&self, _: PointF) -> Cursor {
-        Cursor::Default
-    }
 }
 
 /// Builds the floating `Position::Absolute` popup blocker bubble element to
@@ -233,69 +111,11 @@ pub fn describe_bubble(state: &PopupBubbleState) -> Element<BrowserUi> {
     } else {
         "Pop-ups blocked"
     };
-    let header = Element::container()
-        .style(Style {
-            flex_direction: FlexDirection::Row,
-            flex_shrink: 0.0,
-            align_items: AlignItems::CENTER,
-            justify_content: JustifyContent::SPACE_BETWEEN,
-            size: Size {
-                width: auto(),
-                height: length(HEADER_HEIGHT),
-            },
-            ..Style::default()
-        })
-        .child(
-            Element::new::<Title>(TitleProps {
-                text: title_text.to_owned(),
-            })
-            .style(Style {
-                flex_grow: 1.0,
-                flex_shrink: 1.0,
-                min_size: Size {
-                    width: length(0.0),
-                    height: length(HEADER_HEIGHT),
-                },
-                ..Style::default()
-            }),
-        )
-        .child(
-            Element::new::<CloseButton<UiMessage>>(CloseButtonProps {
-                on_press: UiMessage::ClosePopupBubble,
-            })
-            .name("popup-bubble-close")
-            .style(Style {
-                flex_shrink: 0.0,
-                size: Size {
-                    width: length(CLOSE_SIZE),
-                    height: length(CLOSE_SIZE),
-                },
-                ..Style::default()
-            }),
-        );
-
-    let mut content = Element::container()
-        .style(Style {
-            flex_direction: FlexDirection::Column,
-            flex_grow: 1.0,
-            flex_shrink: 1.0,
-            min_size: Size {
-                width: length(0.0),
-                height: length(0.0),
-            },
-            padding: Rect {
-                left: length(CARD_PADDING),
-                right: length(CARD_PADDING),
-                top: length(CARD_PADDING),
-                bottom: length(CARD_PADDING),
-            },
-            gap: Size {
-                width: length(0.0),
-                height: length(SECTION_GAP),
-            },
-            ..Style::default()
-        })
-        .child(header);
+    let mut content = bubble::content(
+        title_text,
+        "popup-bubble-close",
+        UiMessage::ClosePopupBubble,
+    );
 
     if let Some(origin) = &state.origin {
         let radios = Element::container()
@@ -387,93 +207,7 @@ pub fn describe_bubble(state: &PopupBubbleState) -> Element<BrowserUi> {
         );
     }
 
-    let outer_max_height = state.card_max_height + 2.0 * SHADOW_MARGIN;
-    Element::new::<PopupBubble>(())
-        .name("popup-bubble")
-        .style(Style {
-            position: Position::Absolute,
-            flex_direction: FlexDirection::Column,
-            inset: Rect {
-                left: length(state.card_origin.x - SHADOW_MARGIN),
-                top: length(state.card_origin.y - SHADOW_MARGIN),
-                right: auto(),
-                bottom: auto(),
-            },
-            padding: Rect {
-                left: length(SHADOW_MARGIN),
-                right: length(SHADOW_MARGIN),
-                top: length(SHADOW_MARGIN),
-                bottom: length(SHADOW_MARGIN),
-            },
-            size: Size {
-                width: length(OUTER_WIDTH),
-                height: auto(),
-            },
-            max_size: Size {
-                width: auto(),
-                height: length(outer_max_height),
-            },
-            ..Style::default()
-        })
-        .child(content)
-}
-
-fn fixed_row_style(height: f32) -> Style {
-    Style {
-        flex_shrink: 0.0,
-        size: Size {
-            width: auto(),
-            height: length(height),
-        },
-        ..Style::default()
-    }
-}
-
-/// Root container of the floating popup blocker bubble: paints the outer drop
-/// shadow, rounded card surface, and border in its own layer
-/// (`paints_to_layer() == true`).
-pub struct PopupBubble {
-    size: SizeF,
-}
-
-impl Component<BrowserUi> for PopupBubble {
-    type Props = ();
-
-    fn create(_: &(), _: &mut CreateCtx<'_, BrowserUi>) -> Self {
-        Self {
-            size: SizeF::default(),
-        }
-    }
-
-    fn set_props(&mut self, _: &(), _: &mut EventCtx<'_, BrowserUi>) {}
-}
-
-impl View<BrowserUi> for PopupBubble {
-    fn on_layout(&mut self, ctx: &mut EventCtx<'_, BrowserUi>) {
-        self.size = ctx.size();
-    }
-
-    fn paints_to_layer(&self) -> bool {
-        true
-    }
-
-    fn hit_test(&self, point: PointF) -> bool {
-        card_rect(self.size).contains(point)
-    }
-
-    fn paint(&mut self, ctx: &mut PaintCtx<'_, BrowserUi>, list: &mut DisplayItemList) {
-        paint_card(ctx, list);
-    }
-
-    fn on_pointer(&mut self, _: &mut EventCtx<'_, BrowserUi>, event: &PointerEvent) -> Handled {
-        match event {
-            PointerEvent::Down {
-                button: PointerButton::Primary,
-                ..
-            } => Handled::Yes,
-            _ => Handled::No,
-        }
-    }
+    bubble::describe("popup-bubble", state.place, content)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -791,9 +525,10 @@ fn paint_faded_label(
 
 #[cfg(test)]
 mod tests {
-    use ui::{Clipboard, Modifiers, ViewTree};
+    use ui::{Clipboard, CloseButton, Cursor, Modifiers, ViewTree};
 
     use super::*;
+    use crate::bubble::CARD_WIDTH;
     use crate::chrome::{Chrome, UiLayout, UiState};
     use crate::theme::{BrowserTheme, ColorMode};
 
@@ -827,32 +562,6 @@ mod tests {
     }
 
     #[test]
-    fn anchor_card_origin_right_aligns_in_wide_window_and_clamps_in_narrow_sidebar() {
-        // Horizontal omnibox right edge near 790 in an 800x600 window.
-        let (origin, max_h) = anchor_card_origin(
-            RectF::new(766.0, 42.0, 24.0, 24.0),
-            SizeF::new(800.0, 600.0),
-        );
-        assert_eq!(origin, PointF::new(790.0 - CARD_WIDTH, 70.0));
-        assert_eq!(max_h, CARD_MAX_HEIGHT);
-
-        // Narrow 260px sidebar: right-aligning would go negative, so clamp to left margin.
-        let (origin, max_h) = anchor_card_origin(
-            RectF::new(224.0, 50.0, 24.0, 24.0),
-            SizeF::new(800.0, 600.0),
-        );
-        assert_eq!(origin, PointF::new(WINDOW_MARGIN, 78.0));
-        assert_eq!(max_h, CARD_MAX_HEIGHT);
-
-        // Short window clamps max card height to available space.
-        let (_, short_h) = anchor_card_origin(
-            RectF::new(400.0, 42.0, 24.0, 24.0),
-            SizeF::new(800.0, 200.0),
-        );
-        assert_eq!(short_h, 200.0 - 70.0 - WINDOW_MARGIN);
-    }
-
-    #[test]
     fn omnibox_trailing_indicator_works_in_both_layouts_and_does_not_focus_omnibox() {
         for layout in [UiLayout::Horizontal, UiLayout::Sidebar] {
             let mut chrome = Chrome::new(true, Box::new(NoClipboard));
@@ -880,10 +589,10 @@ mod tests {
                 Cursor::Text
             );
 
-            // Clicking the indicator emits TogglePopupBubble without focusing omnibox.
+            // Clicking the indicator emits OpenPopupBubble without focusing omnibox.
             click(&mut chrome.tree, center(btn));
             assert!(!chrome.omnibox_focused());
-            assert_eq!(chrome.tree.take_messages(), [UiMessage::TogglePopupBubble]);
+            assert_eq!(chrome.tree.take_messages(), [UiMessage::OpenPopupBubble]);
 
             // Blocked state paints the red badge; Allowed state omits it.
             let frame_blocked = chrome.tree.paint().unwrap();
@@ -920,8 +629,10 @@ mod tests {
                 .map(|i| format!("https://pop.example/item-{i}"))
                 .collect(),
             extra_blocked: 3,
-            card_origin: PointF::new(470.0, 70.0),
-            card_max_height: 220.0,
+            place: CardPlace {
+                origin: PointF::new(470.0, 70.0),
+                max_height: 220.0,
+            },
         };
         chrome.update(UiState {
             width: 800.0,
@@ -1043,8 +754,10 @@ mod tests {
                     allowed: false,
                     urls: vec!["https://pop.example/".into()],
                     extra_blocked: 0,
-                    card_origin: PointF::new(470.0, 70.0),
-                    card_max_height: 220.0,
+                    place: CardPlace {
+                        origin: PointF::new(470.0, 70.0),
+                        max_height: 220.0,
+                    },
                 }),
                 ..UiState::default()
             });

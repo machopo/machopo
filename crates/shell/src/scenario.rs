@@ -140,7 +140,7 @@ pub enum Command {
     WaitDialog(Option<String>),
     /// The primary button down and up on a button of the tab's dialog, once
     /// it shows.
-    ClickDialog(DialogButton),
+    ClickDialog(DialogPart),
     /// From now on there is a program called `name` that opens the URLs of
     /// `scheme`; it only says which it was to open.
     RegisterApplication { scheme: String, name: String },
@@ -182,11 +182,12 @@ pub enum Command {
     Frame(Option<String>),
 }
 
-/// A button of the tab's dialog.
+/// What of the tab's dialog is clicked.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum DialogButton {
+pub enum DialogPart {
     Ok,
     Cancel,
+    Checkbox,
 }
 
 /// What is wrong with a scenario's text.
@@ -422,9 +423,14 @@ fn parse_command(name: &str, rest: &str) -> Result<Vec<Command>, String> {
         "wait-dialog" if rest == "none" => Command::WaitDialog(None),
         "wait-dialog" => Command::WaitDialog(Some(quoted(rest)?)),
         "click-dialog" => Command::ClickDialog(match rest {
-            "ok" => DialogButton::Ok,
-            "cancel" => DialogButton::Cancel,
-            _ => return Err(format!("`click-dialog` is `ok` or `cancel`, not {rest:?}")),
+            "ok" => DialogPart::Ok,
+            "cancel" => DialogPart::Cancel,
+            "checkbox" => DialogPart::Checkbox,
+            _ => {
+                return Err(format!(
+                    "`click-dialog` is `ok`, `cancel` or `checkbox`, not {rest:?}"
+                ));
+            }
         }),
         "register-application" => {
             let (scheme, name) = trailing_quoted(rest)?;
@@ -961,6 +967,7 @@ mod tests {
                 "wait-dialog none\n",
                 "click-dialog ok\n",
                 "click-dialog cancel\n",
+                "click-dialog checkbox\n",
                 "register-application slack \"Slack \\\"4\\\"\"\n",
                 "wait-launched \"slack://open\"\n",
                 "wait-change #clock\n",
@@ -989,8 +996,9 @@ mod tests {
                 Command::WaitDialog(Some("Two\nlines".into())),
                 Command::WaitDialog(Some("none".into())),
                 Command::WaitDialog(None),
-                Command::ClickDialog(DialogButton::Ok),
-                Command::ClickDialog(DialogButton::Cancel),
+                Command::ClickDialog(DialogPart::Ok),
+                Command::ClickDialog(DialogPart::Cancel),
+                Command::ClickDialog(DialogPart::Checkbox),
                 Command::RegisterApplication {
                     scheme: "slack".into(),
                     name: "Slack \"4\"".into()

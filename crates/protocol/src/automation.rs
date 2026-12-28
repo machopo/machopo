@@ -976,9 +976,11 @@ pub struct DialogResult {
 pub struct ShownDialog {
     pub title: String,
     pub message: String,
-    /// Its buttons, in the window's CSS px; an `alert()` has no `cancel`.
+    /// What is in it to be clicked, in the window's CSS px: its buttons, an
+    /// `alert()` having no `cancel`, and its checkbox, if it has one.
     pub ok: Rect,
     pub cancel: Option<Rect>,
+    pub checkbox: Option<Rect>,
 }
 
 /// `Machopo.captureWindow`'s result: the frame's size in physical px and its

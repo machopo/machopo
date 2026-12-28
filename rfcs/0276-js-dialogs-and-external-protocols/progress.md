@@ -13,7 +13,7 @@
 | 2a. CDP 的事件和命令，machopodriver 的 `unhandledPromptBehavior` | ✅ | 2026-12-27 |
 | 2b. WebDriver 的四個指令，情境的指令 | ✅ | 2026-12-27 |
 | 3a. 外部網址的檢查、詢問的卡片、macOS 開程式 | ✅ | 2026-12-27 |
-| 3b. 記住和收回 | | |
+| 3b. 記住和收回 | ✅ | 2026-12-28 |
 | 3c. 開新視窗和轉址 | | |
 | 4. 外部網址的 Windows 和 Linux | | |
 
@@ -40,11 +40,15 @@
 | CDP 的對話框和 Chrome 一樣 | `python3 scripts/test.py cdp dialogs` |
 | machopodriver 的 `unhandledPromptBehavior`、指令進行中出現的對話框、四個對話框指令 | `cargo test -p shell --test it webdriver::a_`；`cargo test -p driver` |
 | 四個對話框指令和 `unhandledPromptBehavior` 照規範 | `python3 scripts/test.py wdspec webdriver/tests/classic/accept_alert`（`dismiss_alert`、`get_alert_text`、`send_alert_text`，和每個目錄的 `user_prompts.py`） |
-| 情境的 `wait-dialog`、`click-dialog` | `cargo test -p shell --lib -- automation:: scenario::`；`cargo test -p shell --test it javascript_dialogs::the_dialog_shown` |
+| 情境的 `wait-dialog`、`click-dialog`（按鈕和勾選框） | `cargo test -p shell --lib -- automation:: scenario::`；`cargo test -p shell --test it javascript_dialogs::the_dialog_shown` |
 | 外部網址的檢查：擋單、CSP、sandbox、防洪、有沒有程式、一次一張卡片，和 console 的文字 | `cargo test -p browser --lib external_protocol`；`cargo test -p browser --test it external_protocols` |
 | 詢問的卡片：寫什麼、預設是 Cancel、剛出現時不收點擊、和網頁自己的對話框誰在上面、每個分頁各自的 | `cargo test -p shell --lib -- dialog input_event`；`cargo test -p shell --test it browser_view::` |
 | macOS 查得到程式的名稱；自動化的分頁不會碰到系統 | `cargo test -p shell --lib -- external_protocols browser_window` |
 | 使用者看到的整條路：連結、`mailto:`、連續好幾個、別的網站的 iframe、切分頁、換頁、側邊欄、本機的檔案 | `python3 scripts/test.py scenarios external-protocols`；加 `--window` 是真的視窗 |
+| 記住和收回：誰能記、只有按了開啟才記、寫進磁碟再讀回來、這一頁列出哪些 | `cargo test -p browser --lib external_protocol`；`cargo test -p browser --test it external_protocols` |
+| 三個氣泡共用的外框、位置、圖示按鈕；外部程式的圖示和氣泡 | `cargo test -p shell --lib bubble`；`cargo test -p shell --test it browser_view::` |
+| 勾選框的文字換行 | `cargo test -p ui controls::` |
+| 使用者看到的整條路：勾選、取消、不再問、iframe 的網站、收回、側邊欄、`http` 的網站沒有勾選框 | `python3 scripts/test.py scenarios external-protocol-permissions`；加 `--window` 是真的視窗 |
 | 真的開程式（macOS） | 手動，還沒做：`cargo run`，在 `about:demo` 點「A mailto: link」和「a facetime: one」 |
 | sandbox 沒有 `allow-modals` 的 iframe 不開對話框 | `python3 scripts/test.py wpt html/semantics/embedded-content/the-iframe-element/iframe_sandbox_block_modals-1.html`（`-2`、`-3` 一樣；`-4` 測的是 `print()`，還沒有） |
 
@@ -175,3 +179,17 @@
 - **測試數字**：`shell` 1,383 個過；`browser` 959 個過；`protocol`、`ui`、`driver` 都過；五個 crate 的 clippy、`cargo fmt --check`、`sanity.py` 的八項、`protocol_overview.py --check` 過，`browser` 的 fuzz 目標編得過。
   - `browser` 的整合測試第一次有 4 個失敗，都是啟動 GPU process 的（影片解碼、換一個 GPU process）。原因和第 2 階段整段的一樣，`target/debug/deps` 現在有 76 萬個檔案；同一個執行檔放到空的目錄跑，567 個都過，27 秒。
 - **還沒有人試過**：在 macOS 上真的把程式開起來。
+
+### 3b（2026-12-28，macOS，Apple M4）
+
+- **接上了**：卡片有「Always allow …」的勾選框，記在 profile；網址列的圖示和氣泡可以一項一項收回。`target=_blank`、`window.open` 和轉址照舊（3c）。
+- **三個氣泡的外框、位置和圖示按鈕併成一份**（`shell` 的 `bubble.rs`），原本兩個氣泡各寫了一份，再加一個會有第三份。`BrowserView` 改成只記「哪一個開著」，原本是每個氣泡各記一份、要關時逐個關。現有兩個氣泡的情境不改就過。
+- **弄壞程式**（`mutants-3b.toml`）：86 條都抓到。第一輪 87 條漏了 7 條：
+  - 六條補了測試：開過程式之後才當掉的頁面、勾選框換了文字、短的文字旁邊按了不算、氣泡的空白處不會按到底下的東西、清單太長時捲得到最後、氣泡對齊它的圖示。
+  - 一條弄壞的是多餘的程式：按圖示關掉氣泡在滑鼠的處理裡就做完了，圖示的訊息只需要打開。拿掉了，訊息改名成 `Open…Bubble`。
+  - 舊的 `mutants-1a.toml`、`1b`、`1d`、`2b`、`3a` 有 14 條跟著改，重跑都抓到；`1d`、`3a` 另外有 9 條這次的已經有，從舊的拿掉。
+- **修了一個不穩定的測試**：`browser_view::a_prompts_field_takes_what_is_typed_and_composed`（1d 的）在整套一起跑時失敗一次。它點了網頁的欄位之後等頁面寫 `ready`，但那是載入時就有的字，什麼都沒等到。改成等輸入法的位置出現。
+- **情境**：新的 `external-protocol-permissions`；加上 `external-protocols`、`javascript-dialogs`、`popup-blocker`、`storage-access`、`demo-` 開頭的，共 18 輪都過；前五份加 `--window` 也過。截圖看過橫式和側邊欄（淺色）。
+- **WPT**：`navigating-across-documents/` 和 `iframe_sandbox_block_modals-1`，394 項沒有非預期的結果。
+- **測試數字**：`shell` 1,395 個過；`browser` 967 個過；`protocol` 164 個、`ui` 114 個都過；四個 crate 的 clippy、`cargo fmt --check`、`sanity.py` 的八項、`protocol_overview.py --check` 過，`browser` 的 fuzz 目標編得過。
+- **還沒有人試過**：在 macOS 上勾了一律允許之後真的不問就開程式。`about:demo` 沒有勾選框（它沒有網站），要用 `localhost` 或 `https:` 的頁面。

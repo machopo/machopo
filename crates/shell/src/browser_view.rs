@@ -20,8 +20,9 @@ use std::time::{Duration, Instant};
 use base::SequenceNumber;
 use browser::{
     BadMessageReason, ClipboardReadAnswer, ContentsEvent, ExternalProtocolHandler,
-    InitiatedElsewhere, NewWindowParams, OpenUrlParams, Peers, PermissionChange,
-    RenderProcessHosts, RendererId, Route, StorageAccessDecision, WebContents,
+    ExternalProtocolPermission, ExternalProtocolReply, InitiatedElsewhere, NewWindowParams,
+    OpenUrlParams, Peers, PermissionChange, RenderProcessHosts, RendererId, Route,
+    StorageAccessDecision, WebContents,
 };
 use compositor::mojo_embedder::ChannelLayerTreeFrameSink;
 use compositor::{
@@ -44,8 +45,10 @@ use protocol::{LocalFrameToken, TabId};
 use winit::keyboard::{Key, ModifiersState, NamedKey, PhysicalKey};
 
 use crate::browser_view_layout::tab_strip_height;
+use crate::bubble::CardPlace;
 use crate::chrome::{Chrome, CustomLayout, UiLayout, UiMessage, UiState};
 use crate::dialog::{DialogId, DialogState};
+use crate::external_protocol_bubble::ExternalProtocolBubbleState;
 use crate::external_protocol_dialog;
 use crate::fullscreen_bubble;
 use crate::input_event_activation_protector::InputEventActivationProtector;
@@ -55,7 +58,7 @@ use crate::mouse::double_click_interval;
 use crate::omnibox::Clipboard;
 use crate::omnibox::Omnibox;
 use crate::paste_menu::{PasteMenu, PasteMenuKey};
-use crate::popup_bubble::{PopupBubbleState, PopupIndicator, anchor_card_origin};
+use crate::popup_bubble::{PopupBubbleState, PopupIndicator};
 use crate::popup_menu::{KeyOutcome, PopupMenu};
 use crate::sad_tab::{self, SadTab};
 use crate::storage_access_bubble::{
@@ -280,6 +283,17 @@ pub enum UiFrameSinkEvent {
     ContextLost,
 }
 
+/// A bubble under its icon in the address field.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Bubble {
+    /// The popup blocker's.
+    Popup,
+    /// Storage Access: its prompt, or what was decided.
+    StorageAccess,
+    /// What opens in other programs without asking.
+    ExternalProtocol,
+}
+
 pub struct BrowserView {
     tabs: TabStripModel<WebContents>,
     /// What the web views after the first show (as Chromium's docked
@@ -403,15 +417,12 @@ pub struct BrowserView {
     paste_menu: Option<PasteMenu>,
     /// How long it is grey as it comes up.
     paste_menu_interval: Duration,
-    /// Open popup blocker bubble's anchored card top-left and clamped max
-    /// height (window CSS px), or `None` when closed.
-    popup_bubble: Option<(PointF, f32)>,
+    /// Which of the address field's bubbles is open, one at a time, and where
+    /// it is.
+    bubble: Option<(Bubble, CardPlace)>,
     /// Window-wide popup blocker override set by automation
     /// (`Machopo.setBlockPopups`), applied to existing and newly opened tabs.
     block_popups_override: Option<bool>,
-    /// Open Storage Access permission/management bubble's anchored card top-left
-    /// and clamped max height (window CSS px), or `None` when closed.
-    storage_access_bubble: Option<(PointF, f32)>,
     /// Window-wide Storage Access prompt override set by automation
     /// (`Machopo.setStorageAccessPrompts`), applied to existing and newly opened tabs.
     storage_access_prompts_override: Option<bool>,
@@ -571,9 +582,8 @@ impl BrowserView {
             pressed_in_popup: false,
             paste_menu: None,
             paste_menu_interval: crate::mouse::double_click_interval(),
-            popup_bubble: None,
+            bubble: None,
             block_popups_override: None,
-            storage_access_bubble: None,
             storage_access_prompts_override: None,
             javascript_dialogs_override: None,
             external_protocol_handler_override: None,
@@ -694,8 +704,7 @@ impl BrowserView {
 
     fn enter_tab_fullscreen(&mut self, tab: TabId, now: Instant) {
         self.close_popup(PopupMenuResult::Canceled { by_press: false });
-        self.close_popup_bubble();
-        self.dismiss_storage_access_bubble();
+        self.dismiss_bubble();
         self.chrome.blur_omnibox();
         self.sidebar_floating = false;
         if self.captured == Some(Target::Chrome) {
@@ -754,7 +763,7 @@ impl BrowserView {
 
     /// Whether the popup blocker bubble is currently open.
     pub fn is_popup_bubble_open(&self) -> bool {
-        self.popup_bubble.is_some()
+        self.bubble_place(Bubble::Popup).is_some()
     }
 
     /// The trailing popup blocker button's rect in window CSS px, while shown.
@@ -764,45 +773,83 @@ impl BrowserView {
 
     /// The open popup blocker bubble's visible card rect in window CSS px.
     pub fn popup_bubble_rect(&self) -> Option<RectF> {
-        self.popup_bubble
+        self.bubble_place(Bubble::Popup)
             .and_then(|_| self.chrome.popup_bubble_card_rect())
     }
 
-    fn point_in_popup_bubble(&self, point: PointF) -> bool {
-        self.popup_bubble_rect()
-            .is_some_and(|rect| rect.contains(point))
+    /// Where `bubble`'s card is placed, while it is the one open.
+    fn bubble_place(&self, bubble: Bubble) -> Option<CardPlace> {
+        let (open, place) = self.bubble?;
+        (open == bubble).then_some(place)
     }
 
-    fn point_in_popup_indicator(&self, point: PointF) -> bool {
-        self.popup_indicator_rect()
-            .is_some_and(|rect| rect.contains(point))
-    }
-
-    fn close_popup_bubble(&mut self) {
-        self.popup_bubble = None;
-    }
-
-    fn toggle_popup_bubble(&mut self) {
-        if self.popup_bubble.is_some() {
-            self.close_popup_bubble();
-            return;
+    /// The card of the bubble that is open, in window CSS px.
+    fn bubble_rect(&self) -> Option<RectF> {
+        match self.bubble?.0 {
+            Bubble::Popup => self.popup_bubble_rect(),
+            Bubble::StorageAccess => self.storage_access_bubble_rect(),
+            Bubble::ExternalProtocol => self.external_protocol_bubble_rect(),
         }
-        if self.popup_indicator() == PopupIndicator::Hidden {
+    }
+
+    /// `bubble`'s icon in the address field, while it shows, in window CSS px.
+    fn indicator_rect(&self, bubble: Bubble) -> Option<RectF> {
+        match bubble {
+            Bubble::Popup => self.popup_indicator_rect(),
+            Bubble::StorageAccess => self.storage_access_indicator_rect(),
+            Bubble::ExternalProtocol => self.external_protocol_indicator_rect(),
+        }
+    }
+
+    /// Closes the bubble that is open, without dismissing a pending Storage
+    /// Access prompt (used on layout toggle or resize so the user can still
+    /// answer).
+    fn close_bubble(&mut self) {
+        self.bubble = None;
+    }
+
+    /// Closes the bubble that is open, and rejects any unanswered Storage
+    /// Access prompt on the active tab once without persisting `Deny`.
+    fn dismiss_bubble(&mut self) {
+        self.close_bubble();
+        if self.tabs.active().pending_storage_access_prompt().is_some() {
+            self.tabs
+                .active_mut()
+                .dismiss_storage_access_prompt(&self.hosts);
+        }
+    }
+
+    /// Opens `bubble` under its icon, if that shows, without stealing web
+    /// focus. A press on the icon of the one that is open closes it before
+    /// the icon hears of it (`mouse_input_with_count`).
+    fn open_bubble(&mut self, bubble: Bubble) {
+        let has_icon = match bubble {
+            Bubble::Popup => self.popup_indicator() != PopupIndicator::Hidden,
+            Bubble::StorageAccess => {
+                self.storage_access_indicator() != StorageAccessIndicator::Hidden
+            }
+            Bubble::ExternalProtocol => !self.external_protocol_permissions().is_empty(),
+        };
+        if !has_icon {
             return;
         }
         self.close_popup(PopupMenuResult::Canceled { by_press: false });
-        self.dismiss_storage_access_bubble();
+        // A pending prompt is what its own bubble opens for.
+        if bubble != Bubble::StorageAccess {
+            self.dismiss_bubble();
+        }
         self.chrome.blur_omnibox();
+        // Sync UI and lay out before reading the indicator rect so a newly
+        // appeared prompt icon is mounted and positioned first.
+        self.sync_ui();
         self.chrome.tree.layout();
-        let anchor = self
-            .chrome
-            .popup_indicator_rect()
-            .unwrap_or_else(|| self.omnibox_rect());
+        let icon = self.indicator_rect(bubble);
         let window = SizeF::new(
             self.size.width as f32 / self.scale,
             self.size.height as f32 / self.scale,
         );
-        self.popup_bubble = Some(anchor_card_origin(anchor, window));
+        let place = CardPlace::below(icon.unwrap_or_else(|| self.omnibox_rect()), window);
+        self.bubble = Some((bubble, place));
     }
 
     /// State of the trailing Storage Access icon in the address field.
@@ -822,7 +869,7 @@ impl BrowserView {
 
     /// Whether the Storage Access permission/management bubble is currently open.
     pub fn is_storage_access_bubble_open(&self) -> bool {
-        self.storage_access_bubble.is_some()
+        self.bubble_place(Bubble::StorageAccess).is_some()
     }
 
     /// The trailing Storage Access button's rect in window CSS px, while shown.
@@ -832,67 +879,38 @@ impl BrowserView {
 
     /// The open Storage Access bubble's visible card rect in window CSS px.
     pub fn storage_access_bubble_rect(&self) -> Option<RectF> {
-        self.storage_access_bubble
+        self.bubble_place(Bubble::StorageAccess)
             .and_then(|_| self.chrome.storage_access_bubble_card_rect())
     }
 
-    fn point_in_storage_access_bubble(&self, point: PointF) -> bool {
-        self.storage_access_bubble_rect()
-            .is_some_and(|rect| rect.contains(point))
-    }
-
-    fn point_in_storage_access_indicator(&self, point: PointF) -> bool {
-        self.storage_access_indicator_rect()
-            .is_some_and(|rect| rect.contains(point))
-    }
-
-    /// Closes the Storage Access bubble UI without dismissing any pending
-    /// prompt (used on layout toggle or resize so the user can still answer).
-    fn close_storage_access_bubble_only(&mut self) {
-        self.storage_access_bubble = None;
-    }
-
-    /// Closes the Storage Access bubble UI and rejects any unanswered prompt
-    /// on the active tab once without persisting `Deny`.
-    fn dismiss_storage_access_bubble(&mut self) {
-        self.storage_access_bubble = None;
-        if self.tabs.active().pending_storage_access_prompt().is_some() {
-            self.tabs
-                .active_mut()
-                .dismiss_storage_access_prompt(&self.hosts);
+    /// What its bubble was about has gone.
+    fn close_storage_access_bubble(&mut self) {
+        if self.is_storage_access_bubble_open() {
+            self.close_bubble();
         }
     }
 
-    /// Opens the Storage Access bubble anchored below the omnibox indicator
-    /// without stealing web focus.
-    fn open_storage_access_bubble(&mut self) {
-        if self.storage_access_indicator() == StorageAccessIndicator::Hidden {
-            return;
-        }
-        self.close_popup(PopupMenuResult::Canceled { by_press: false });
-        self.close_popup_bubble();
-        self.chrome.blur_omnibox();
-        // Sync UI and lay out before reading the indicator rect so a newly
-        // appeared prompt icon is mounted and positioned first.
-        self.sync_ui();
-        self.chrome.tree.layout();
-        let anchor = self
-            .chrome
-            .storage_access_indicator_rect()
-            .unwrap_or_else(|| self.omnibox_rect());
-        let window = SizeF::new(
-            self.size.width as f32 / self.scale,
-            self.size.height as f32 / self.scale,
-        );
-        self.storage_access_bubble = Some(anchor_card_origin(anchor, window));
+    /// What the bubble of the active tab lists: a tab that crashed has no
+    /// site to say it of.
+    fn external_protocol_permissions(&self) -> Vec<ExternalProtocolPermission> {
+        self.tabs.active().external_protocol_permissions()
     }
 
-    fn toggle_storage_access_bubble(&mut self) {
-        if self.storage_access_bubble.is_some() {
-            self.dismiss_storage_access_bubble();
-            return;
-        }
-        self.open_storage_access_bubble();
+    /// Whether the bubble is open of what opens in other programs without
+    /// asking.
+    pub fn is_external_protocol_bubble_open(&self) -> bool {
+        self.bubble_place(Bubble::ExternalProtocol).is_some()
+    }
+
+    /// Its icon in the address field, while it shows, in window CSS px.
+    pub fn external_protocol_indicator_rect(&self) -> Option<RectF> {
+        self.chrome.external_protocol_indicator_rect()
+    }
+
+    /// Its card, while it is open, in window CSS px.
+    pub fn external_protocol_bubble_rect(&self) -> Option<RectF> {
+        self.bubble_place(Bubble::ExternalProtocol)
+            .and_then(|_| self.chrome.external_protocol_bubble_card_rect())
     }
 
     /// Overrides whether interactive Storage Access prompts are enabled across
@@ -951,6 +969,12 @@ impl BrowserView {
         self.chrome.tree.absolute_bounds(button)
     }
 
+    /// Its checkbox, if it has one, CSS px of the window.
+    pub fn dialog_checkbox_rect(&self) -> Option<RectF> {
+        let checkbox = self.chrome.dialog_checkbox()?;
+        self.chrome.tree.absolute_bounds(checkbox)
+    }
+
     /// Revokes active Storage Access across every tab in this window matching
     /// `(embedded_site, top_level_site)`.
     pub fn revoke_storage_access_for_site(
@@ -994,7 +1018,7 @@ impl BrowserView {
         for contents in self.tabs.iter_mut().chain(&mut self.others) {
             contents.clear_all_storage_access_in_tab(hosts);
         }
-        self.storage_access_bubble = None;
+        self.close_storage_access_bubble();
     }
 
     /// Tells every tab in this window of `change` to a permission.
@@ -1045,8 +1069,7 @@ impl BrowserView {
         match (answer, anchor, self.web_view_bounds(tab)) {
             (None, Some(anchor), Some(web_view)) => {
                 self.close_popup(PopupMenuResult::Canceled { by_press: false });
-                self.close_popup_bubble();
-                self.dismiss_storage_access_bubble();
+                self.dismiss_bubble();
                 self.paste_menu = Some(PasteMenu::new(
                     tab,
                     read.id,
@@ -1286,8 +1309,7 @@ impl BrowserView {
         let (contents, hosts) = self.contents_and_hosts_mut(tab)?;
         let result = act(contents, hosts);
         if tab == self.tabs.active().tab() && self.crashed(tab) {
-            self.close_popup_bubble();
-            self.close_storage_access_bubble_only();
+            self.close_bubble();
         }
         self.sync_ui();
         // A debug URL may have changed what the tab shows (`about:crash`).
@@ -1382,8 +1404,7 @@ impl BrowserView {
     /// active tab, which has the keys; the address field follows it.
     fn show_active_tab(&mut self) {
         self.close_popup(PopupMenuResult::Canceled { by_press: false });
-        self.close_popup_bubble();
-        self.close_storage_access_bubble_only();
+        self.close_bubble();
         let tab = self.tabs.active().tab();
         self.tabs.active_mut().was_shown();
         self.focused = tab;
@@ -1686,8 +1707,7 @@ impl BrowserView {
     /// `TabStripModel::CloseWebContentsAt`: the last tab closes the window
     /// instead.
     fn close_tab(&mut self, index: usize) {
-        self.close_popup_bubble();
-        self.dismiss_storage_access_bubble();
+        self.dismiss_bubble();
         if self.tabs.count() == 1 {
             self.close_requested = true;
             return;
@@ -1803,8 +1823,7 @@ impl BrowserView {
 
     /// Lays the UI out `layout` from now on.
     pub fn set_ui_layout(&mut self, layout: UiLayout) {
-        self.close_popup_bubble();
-        self.close_storage_access_bubble_only();
+        self.close_bubble();
         self.ui_layout = layout;
         self.relayout();
         self.update();
@@ -1869,8 +1888,7 @@ impl BrowserView {
     /// In the active tab, as if typed in the address field: the field
     /// lets go of the keys and shows where the tab goes.
     pub fn navigate(&mut self, url: &str) {
-        self.close_popup_bubble();
-        self.dismiss_storage_access_bubble();
+        self.dismiss_bubble();
         self.tabs.active_mut().navigate(&mut self.hosts, url);
         self.chrome.blur_omnibox();
         self.sync_ui();
@@ -1895,8 +1913,7 @@ impl BrowserView {
         });
         if (size, scale) == (self.size, self.scale) {
             if sidebar_changed {
-                self.close_popup_bubble();
-                self.close_storage_access_bubble_only();
+                self.close_bubble();
                 self.relayout();
                 self.update();
             } else if !self.size.is_empty() {
@@ -1909,8 +1926,7 @@ impl BrowserView {
         self.size = size;
         self.scale = scale;
         self.close_popup(PopupMenuResult::Canceled { by_press: false });
-        self.close_popup_bubble();
-        self.close_storage_access_bubble_only();
+        self.close_bubble();
         self.relayout();
         let local_surface_id = self.local_surface_id_allocator.generate_id();
         self.compositor
@@ -1977,8 +1993,7 @@ impl BrowserView {
             self.size = size;
             self.scale = scale;
             self.close_popup(PopupMenuResult::Canceled { by_press: false });
-            self.close_popup_bubble();
-            self.close_storage_access_bubble_only();
+            self.close_bubble();
             if let Some(width) = pending_sidebar {
                 self.sidebar_width = self.sidebar_width_in_window(width);
             }
@@ -1990,8 +2005,7 @@ impl BrowserView {
         } else if let Some(width) = pending_sidebar {
             let width = self.sidebar_width_in_window(width);
             if width != self.sidebar_width {
-                self.close_popup_bubble();
-                self.close_storage_access_bubble_only();
+                self.close_bubble();
                 self.sidebar_width = width;
                 self.relayout_interactive();
                 needs_update = true;
@@ -2166,7 +2180,10 @@ impl BrowserView {
     /// `WindowTargeter`).
     fn hit_test(&self, point: PointF) -> Option<(Target, PointF)> {
         // Open chrome bubbles sit above both web views and the floating sidebar.
-        if self.point_in_popup_bubble(point) || self.point_in_storage_access_bubble(point) {
+        if self
+            .bubble_rect()
+            .is_some_and(|bubble| bubble.contains(point))
+        {
             return Some((Target::Chrome, self.in_target(Target::Chrome, point)?));
         }
         // The sidebar floated over the page is over it.
@@ -2263,7 +2280,10 @@ impl BrowserView {
         self.window_focused = focused;
         if !focused {
             self.close_popup(PopupMenuResult::Canceled { by_press: false });
-            self.close_popup_bubble();
+            // The user may look something up before they answer a prompt.
+            if !self.is_storage_access_bubble_open() {
+                self.close_bubble();
+            }
         } else {
             self.dialog_protector.window_activated(Instant::now());
         }
@@ -2424,21 +2444,13 @@ impl BrowserView {
                 return;
             }
         }
-        if pressed && self.popup_bubble.is_some() && !self.point_in_popup_bubble(self.pointer) {
-            let on_indicator = self.point_in_popup_indicator(self.pointer);
-            self.close_popup_bubble();
-            self.sync_ui();
-            if on_indicator {
-                self.update();
-                return;
-            }
-        }
+        let is_on = |rect: Option<RectF>| rect.is_some_and(|rect| rect.contains(self.pointer));
         if pressed
-            && self.storage_access_bubble.is_some()
-            && !self.point_in_storage_access_bubble(self.pointer)
+            && let Some((bubble, _)) = self.bubble
+            && !is_on(self.bubble_rect())
         {
-            let on_indicator = self.point_in_storage_access_indicator(self.pointer);
-            self.dismiss_storage_access_bubble();
+            let on_indicator = is_on(self.indicator_rect(bubble));
+            self.dismiss_bubble();
             self.sync_ui();
             if on_indicator {
                 self.update();
@@ -2536,8 +2548,7 @@ impl BrowserView {
         {
             let width = self.sidebar_width_in_window(width);
             if width != self.sidebar_width {
-                self.close_popup_bubble();
-                self.close_storage_access_bubble_only();
+                self.close_bubble();
                 self.sidebar_width = width;
                 self.relayout();
             }
@@ -2602,8 +2613,15 @@ impl BrowserView {
                 contents.respond_javascript_dialog(id, reply);
             }
             DialogId::ExternalProtocol(id) => {
+                let reply = if accepts {
+                    ExternalProtocolReply::Open {
+                        always: self.chrome.dialog_checked(),
+                    }
+                } else {
+                    ExternalProtocolReply::Cancel
+                };
                 if !self.dialog_protector.is_possibly_unintended(Instant::now()) {
-                    contents.respond_external_protocol_dialog(&self.hosts, id, accepts);
+                    contents.respond_external_protocol_dialog(&self.hosts, id, reply);
                 }
             }
         }
@@ -2652,24 +2670,24 @@ impl BrowserView {
                 }
                 UiMessage::AcceptDialog(id) => self.answer_dialog(id, true),
                 UiMessage::CancelDialog(id) => self.answer_dialog(id, false),
-                UiMessage::TogglePopupBubble => self.toggle_popup_bubble(),
-                UiMessage::ClosePopupBubble => self.close_popup_bubble(),
+                UiMessage::OpenPopupBubble => self.open_bubble(Bubble::Popup),
+                UiMessage::ClosePopupBubble => self.close_bubble(),
                 UiMessage::SetPopupAllowed(allow) => {
                     self.tabs
                         .active_mut()
                         .set_popup_allowed_for_top_origin(allow);
                 }
                 UiMessage::OpenBlockedPopup(index) => {
-                    self.close_popup_bubble();
+                    self.close_bubble();
                     let opener = self.tabs.active().tab();
                     if let Some(params) = self.tabs.active_mut().take_blocked_popup(index) {
                         self.open_from(opener, params);
                     }
                 }
-                UiMessage::ToggleStorageAccessBubble => self.toggle_storage_access_bubble(),
-                UiMessage::CloseStorageAccessBubble => self.dismiss_storage_access_bubble(),
+                UiMessage::OpenStorageAccessBubble => self.open_bubble(Bubble::StorageAccess),
+                UiMessage::CloseStorageAccessBubble => self.dismiss_bubble(),
                 UiMessage::RespondStorageAccess(response) => {
-                    self.storage_access_bubble = None;
+                    self.close_bubble();
                     if let Some(change) = self
                         .tabs
                         .active_mut()
@@ -2689,10 +2707,18 @@ impl BrowserView {
                     };
                     self.decide_storage_access(&embedded_site, decision);
                 }
+                UiMessage::OpenExternalProtocolBubble => {
+                    self.open_bubble(Bubble::ExternalProtocol);
+                }
+                UiMessage::CloseExternalProtocolBubble => self.close_bubble(),
+                UiMessage::DisallowExternalProtocol(permission) => {
+                    let settings = self.tabs.active().content_settings();
+                    settings.set_external_protocol_allowed(&permission, false);
+                }
                 UiMessage::ClearStorageAccessEntry(embedded_site) => {
                     self.decide_storage_access(&embedded_site, StorageAccessDecision::Prompt);
                     if self.storage_access_indicator() == StorageAccessIndicator::Hidden {
-                        self.storage_access_bubble = None;
+                        self.close_bubble();
                     }
                 }
             }
@@ -2803,19 +2829,8 @@ impl BrowserView {
             self.update();
             return;
         }
-        if input.pressed
-            && self.popup_bubble.is_some()
-            && input.logical == Key::Named(NamedKey::Escape)
-        {
-            self.close_popup_bubble();
-            self.update();
-            return;
-        }
-        if input.pressed
-            && self.storage_access_bubble.is_some()
-            && input.logical == Key::Named(NamedKey::Escape)
-        {
-            self.dismiss_storage_access_bubble();
+        if input.pressed && self.bubble.is_some() && input.logical == Key::Named(NamedKey::Escape) {
+            self.dismiss_bubble();
             self.sync_ui();
             self.update();
             return;
@@ -2979,8 +2994,7 @@ impl BrowserView {
             Command::SelectTab(index) => self.activate_tab(index),
             Command::SelectLastTab => self.activate_tab(self.tabs.last_index()),
             Command::ToggleSidebar => {
-                self.close_popup_bubble();
-                self.close_storage_access_bubble_only();
+                self.close_bubble();
                 self.ui_layout = match self.ui_layout {
                     UiLayout::Horizontal => UiLayout::Sidebar,
                     UiLayout::Sidebar => UiLayout::Horizontal,
@@ -2989,8 +3003,7 @@ impl BrowserView {
             }
             // Nothing to collapse across the top.
             Command::ToggleSidebarCollapsed if self.ui_layout == UiLayout::Sidebar => {
-                self.close_popup_bubble();
-                self.close_storage_access_bubble_only();
+                self.close_bubble();
                 self.sidebar_collapsed = !self.sidebar_collapsed;
                 self.relayout();
             }
@@ -3323,27 +3336,27 @@ impl BrowserView {
             }
             ContentsEvent::StorageAccessPrompt { .. } => {
                 if tab == Some(self.tabs.active().tab()) {
-                    self.open_storage_access_bubble();
+                    self.open_bubble(Bubble::StorageAccess);
                 }
                 Vec::new()
             }
             ContentsEvent::StorageAccessPromptDismissed => {
                 if tab == Some(self.tabs.active().tab()) {
-                    self.storage_access_bubble = None;
+                    self.close_storage_access_bubble();
                 }
                 Vec::new()
             }
             // A navigation's (or FirstFrame / FrameTokenChanged): its commit
             // may be in another renderer. A dialog's, which may let one go
-            // on.
+            // on. That another program opened a URL.
             event => {
                 let Some(tab) = tab else {
                     return Vec::new();
                 };
-                let is_dialog_changed = matches!(
+                let is_shown_changed = matches!(
                     event,
                     ContentsEvent::JavaScriptDialogChanged
-                        | ContentsEvent::ExternalProtocolDialogChanged
+                        | ContentsEvent::ExternalProtocolStateChanged
                 );
                 let is_frame_token_changed = matches!(event, ContentsEvent::FrameTokenChanged(..));
                 let was_resize_pending = self
@@ -3357,7 +3370,7 @@ impl BrowserView {
                     && self
                         .contents(tab)
                         .is_some_and(|c| !c.is_resize_ack_pending());
-                if is_dialog_changed {
+                if is_shown_changed {
                     self.update();
                 }
                 if cleared_resize_ack
@@ -3399,8 +3412,7 @@ impl BrowserView {
                         self.hovered_web_view = None;
                     }
                     if tab == self.tabs.active().tab() {
-                        self.close_popup_bubble();
-                        self.close_storage_access_bubble_only();
+                        self.close_bubble();
                     }
                     if self.tab_fullscreen == Some(tab) {
                         self.tab_fullscreen = None;
@@ -3547,8 +3559,7 @@ impl BrowserView {
                 (web_view, anchor.filter(|_| tab == self.tabs.active().tab()))
             {
                 self.close_paste_menu(false);
-                self.close_popup_bubble();
-                self.dismiss_storage_access_bubble();
+                self.dismiss_bubble();
                 self.popup = Some(PopupMenu::new(
                     tab,
                     menu,
@@ -3569,8 +3580,7 @@ impl BrowserView {
                         .contents(tab)
                         .is_some_and(|c| c.frame_tree().root_local_token() == *frame) =>
             {
-                self.close_popup_bubble();
-                self.close_storage_access_bubble_only();
+                self.close_bubble();
             }
             // The tab stays, with its sad tab (only if its main renderer went),
             // until a navigation launches another renderer.
@@ -3582,8 +3592,7 @@ impl BrowserView {
                     self.hovered_web_view = None;
                 }
                 if tab == self.tabs.active().tab() {
-                    self.close_popup_bubble();
-                    self.close_storage_access_bubble_only();
+                    self.close_bubble();
                 }
                 if self.tab_fullscreen == Some(tab) {
                     self.tab_fullscreen = None;
@@ -3613,7 +3622,7 @@ impl BrowserView {
         let active = self.tabs.active();
         let controller = active.controller();
         let popup_indicator = self.popup_indicator();
-        let popup_bubble = self.popup_bubble.map(|(card_origin, card_max_height)| {
+        let popup_bubble = self.bubble_place(Bubble::Popup).map(|place| {
             let blocked = active.blocked_popups();
             let shown_count = u32::try_from(blocked.len()).unwrap_or(u32::MAX);
             PopupBubbleState {
@@ -3621,40 +3630,41 @@ impl BrowserView {
                 allowed: active.is_popup_allowed_for_top_origin(),
                 urls: blocked.iter().map(|p| p.display_url.clone()).collect(),
                 extra_blocked: active.blocked_popup_total().saturating_sub(shown_count),
-                card_origin,
-                card_max_height,
+                place,
             }
         });
         let storage_access_indicator = self.storage_access_indicator();
-        let storage_access_bubble =
-            self.storage_access_bubble
-                .and_then(|(card_origin, card_max_height)| {
-                    let pending = active
-                        .pending_storage_access_prompt()
-                        .map(|(embedded, _)| embedded);
-                    let top_level_site = active
-                        .pending_storage_access_prompt()
-                        .map(|(_, top)| top)
-                        .or_else(|| active.top_level_site().map(|s| s.serialize()))?;
-                    let entries: Vec<StorageAccessGrantEntry> = active
-                        .storage_access_entries_for_top_site()
-                        .into_iter()
-                        .map(|entry| StorageAccessGrantEntry {
-                            embedded_site: entry.embedded_site,
-                            allowed: entry.decision == StorageAccessDecision::Allow,
-                        })
-                        .collect();
-                    if pending.is_none() && entries.is_empty() {
-                        return None;
-                    }
-                    Some(StorageAccessBubbleState {
-                        top_level_site,
-                        pending,
-                        entries,
-                        card_origin,
-                        card_max_height,
-                    })
-                });
+        let storage_access_bubble = self.bubble_place(Bubble::StorageAccess).and_then(|place| {
+            let pending = active
+                .pending_storage_access_prompt()
+                .map(|(embedded, _)| embedded);
+            let top_level_site = active
+                .pending_storage_access_prompt()
+                .map(|(_, top)| top)
+                .or_else(|| active.top_level_site().map(|s| s.serialize()))?;
+            let entries: Vec<StorageAccessGrantEntry> = active
+                .storage_access_entries_for_top_site()
+                .into_iter()
+                .map(|entry| StorageAccessGrantEntry {
+                    embedded_site: entry.embedded_site,
+                    allowed: entry.decision == StorageAccessDecision::Allow,
+                })
+                .collect();
+            if pending.is_none() && entries.is_empty() {
+                return None;
+            }
+            Some(StorageAccessBubbleState {
+                top_level_site,
+                pending,
+                entries,
+                place,
+            })
+        });
+        let permissions = self.external_protocol_permissions();
+        let external_protocol_indicator = !permissions.is_empty();
+        let external_protocol_bubble = self.bubble_place(Bubble::ExternalProtocol);
+        let external_protocol_bubble = external_protocol_bubble
+            .map(|place| ExternalProtocolBubbleState { permissions, place });
         // The page's own first: its script waits in it.
         let of_page = active
             .javascript_dialog()
@@ -3683,6 +3693,8 @@ impl BrowserView {
             popup_bubble,
             storage_access_indicator,
             storage_access_bubble,
+            external_protocol_indicator,
+            external_protocol_bubble,
             dialog,
             fullscreen: self.tab_fullscreen.is_some(),
             fullscreen_bubble: self.is_fullscreen_bubble_visible(),
@@ -3697,6 +3709,12 @@ impl BrowserView {
     /// The UI follows the browser: described again if what it shows
     /// changed.
     fn sync_ui(&mut self) {
+        if self.is_external_protocol_bubble_open()
+            && self.external_protocol_permissions().is_empty()
+        {
+            // The last of them was taken back.
+            self.close_bubble();
+        }
         let state = self.ui_state();
         self.sidebar_floating = state.sidebar_floating;
         let dialog = self.chrome.open_dialog();
@@ -3723,8 +3741,7 @@ impl BrowserView {
         let over = self.sidebar_floating && p.x < self.sidebar_width_in_window(self.sidebar_width);
         (in_window && (p.x < edge || over))
             || self.chrome.omnibox_focused()
-            || self.popup_bubble.is_some()
-            || self.storage_access_bubble.is_some()
+            || self.bubble.is_some()
             || (self.sidebar_floating && self.chrome.tree.captured().is_some())
     }
 
@@ -3994,6 +4011,7 @@ impl BrowserView {
             let floating = self.chrome.floating_panel();
             let bubble = self.chrome.popup_bubble_view();
             let sa_bubble = self.chrome.storage_access_bubble_view();
+            let ep_bubble = self.chrome.external_protocol_bubble_view();
             let fullscreen_bubble = self.chrome.fullscreen_bubble_view();
             for layer in &self.chrome_layers {
                 // Each list is read again only when it is a new one: the
@@ -4033,6 +4051,7 @@ impl BrowserView {
                         let is_bubble = bubble
                             .is_some_and(|b| self.chrome.tree.is_within(owner, b))
                             || sa_bubble.is_some_and(|b| self.chrome.tree.is_within(owner, b))
+                            || ep_bubble.is_some_and(|b| self.chrome.tree.is_within(owner, b))
                             || fullscreen_bubble
                                 .is_some_and(|b| self.chrome.tree.is_within(owner, b));
                         let is_floating =

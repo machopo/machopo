@@ -334,8 +334,8 @@ to = '''        let _ = props;'''
 [[mutant]]
 name = "a checkbox as wide as its box"
 file = "crates/ui/src/controls/checkbox.rs"
-from = '''SizeF::new(TEXT_LEFT + text.ceil(), HEIGHT)'''
-to = '''SizeF::new(TEXT_LEFT + text.min(0.0), HEIGHT)'''
+from = '''SizeF::new(TEXT_LEFT + widest.ceil(), height + 2.0 * PADDING)'''
+to = '''SizeF::new(TEXT_LEFT + widest.min(0.0), height + 2.0 * PADDING)'''
 
 [[mutant]]
 name = "a checked box has its edge's color"
@@ -372,8 +372,8 @@ to = '''            rect: area.inset(-99.0),
 [[mutant]]
 name = "a checkbox's text has the box's color"
 file = "crates/ui/src/controls/checkbox.rs"
-from = '''theme.control_color(ControlColor::Text),'''
-to = '''theme.control_color(ControlColor::Accent),'''
+from = '''let color = theme.control_color(ControlColor::Text);'''
+to = '''let color = theme.control_color(ControlColor::Accent);'''
 
 [[mutant]]
 name = "the ring is around the text too"

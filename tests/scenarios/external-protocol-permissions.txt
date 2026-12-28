@@ -1,0 +1,104 @@
+# What the user says once: a site may have a program open its URLs without
+# their being asked. The address field shows it with an icon, whose bubble
+# takes it back. The programs only pretend to be there: nothing is started.
+window size=800x600
+register-application slack "Slack"
+navigate-site a.localhost pages/external-protocols.html
+wait-loaded
+wait-text #result "nothing yet"
+
+# Checked, and then not opened: it is asked again, and isn't checked.
+capture page
+click #slack
+expect-differs page
+capture asks now
+click-dialog checkbox
+expect-differs asks
+screenshot checked now
+click-dialog cancel
+wait-dialog none
+click #slack
+screenshot asks-again now
+click-dialog checkbox
+click-dialog ok
+wait-launched "slack://open?team=a%20b"
+wait-dialog none
+
+# Not asked any more; the first of many alone is opened, as before.
+click #many
+wait-text #result "asked for five"
+wait-launched "slack://many/1"
+wait-dialog none
+screenshot not-asked
+
+# Another site's frame asks as itself, and has its own.
+click #embed
+wait-text #result "embedded"
+frame iframe
+click #slack
+frame top
+click-dialog checkbox
+click-dialog ok
+wait-launched "slack://embedded"
+wait-dialog none
+capture closed
+click-at 778 54
+expect-differs closed
+screenshot two-sites
+
+# The first is this page's: taken back, it is asked about, and the frame's
+# site still isn't.
+capture two
+click-at 740 132
+expect-differs two
+screenshot one-site
+key Escape
+click #slack
+click-dialog ok
+wait-launched "slack://open?team=a%20b"
+wait-dialog none
+frame iframe
+click #slack
+frame top
+wait-launched "slack://embedded"
+wait-dialog none
+
+# It is the site's, wherever it is; and beside a sidebar the bubble is over
+# the page.
+navigate-site b.localhost pages/external-protocols.html
+wait-title "Other programs"
+wait-text #result "nothing yet"
+click #slack
+wait-launched "slack://open?team=a%20b"
+wait-dialog none
+key primary+shift+,
+capture sidebar
+click-at 236 59
+expect-differs sidebar
+screenshot sidebar
+key Escape
+key primary+shift+,
+
+# The last of them taken back, the bubble and its icon go.
+capture page
+click-at 778 54
+expect-differs page
+click-at 740 132
+screenshot none
+capture page
+click #slack
+expect-differs page
+click-dialog cancel
+wait-dialog none
+
+# Not of a site that anybody on the way may speak for.
+navigate-site a.test pages/external-protocols.html
+wait-title "Other programs"
+wait-text #result "nothing yet"
+capture page
+click #many
+expect-differs page
+screenshot not-trustworthy now
+click-dialog ok
+wait-launched "slack://many/1"
+wait-dialog none

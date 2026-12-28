@@ -14,27 +14,25 @@ use ui::taffy::{
     AlignItems, Display, FlexDirection, JustifyContent, Overflow, Point, Position, Size, Style,
 };
 use ui::{
-    AnyViewId, Clipboard, Component, CreateCtx, Element, EventCtx, ScrollView, TextContexts,
-    TextField, View, ViewId, ViewTree,
+    AnyViewId, Checkbox, Clipboard, Component, CreateCtx, Element, EventCtx, ScrollView,
+    TextContexts, TextField, View, ViewId, ViewTree,
 };
 
 use crate::browser_view::Command;
+use crate::bubble::{BubbleView, Indicator, IndicatorButton, IndicatorButtonProps};
 use crate::card::SHADOW_MARGIN;
 use crate::dialog::{self, DialogId, DialogState, DialogView, describe_dialog};
+use crate::external_protocol_bubble::{
+    self, ExternalProtocolBubbleState, ExternalProtocolIndicator,
+};
 use crate::fullscreen_bubble::{self, FullscreenBubble};
 use crate::omnibox::{Omnibox, OmniboxProps};
-use crate::popup_bubble::{
-    PopupBlockedButton, PopupBlockedButtonProps, PopupBubble, PopupBubbleState, PopupIndicator,
-    describe_bubble,
-};
+use crate::popup_bubble::{self, PopupBubbleState, PopupIndicator};
 use crate::sidebar::{
     NewTabRow, SidebarBackdrop, SidebarEdge, SidebarEdgeProps, SidebarPanel, SidebarPanelProps,
     SidebarTab, SidebarTabProps,
 };
-use crate::storage_access_bubble::{
-    self, StorageAccessBubble, StorageAccessBubbleState, StorageAccessButton,
-    StorageAccessButtonProps, StorageAccessIndicator,
-};
+use crate::storage_access_bubble::{self, StorageAccessBubbleState, StorageAccessIndicator};
 use crate::tab_strip::{TabStrip, TabStripProps};
 use crate::theme::{BrowserTheme, ColorMode, SizeToken};
 use crate::toolbar::{self, Button, NavButton, NavButtonProps, ToolbarRow};
@@ -65,7 +63,7 @@ pub enum UiMessage {
     /// The sidebar's edge dragged: the width it would be, CSS px.
     ResizeSidebar(f32),
     /// The address field's popup blocker icon was clicked.
-    TogglePopupBubble,
+    OpenPopupBubble,
     /// The popup blocker bubble's close button was clicked.
     ClosePopupBubble,
     /// A radio option inside the popup blocker bubble changed site permission.
@@ -73,7 +71,7 @@ pub enum UiMessage {
     /// A blocked popup row inside the bubble was clicked to reopen it.
     OpenBlockedPopup(usize),
     /// The address field's Storage Access icon was clicked.
-    ToggleStorageAccessBubble,
+    OpenStorageAccessBubble,
     /// The Storage Access bubble's close button was clicked.
     CloseStorageAccessBubble,
     /// The user clicked Allow or Block on a pending Storage Access prompt.
@@ -85,6 +83,12 @@ pub enum UiMessage {
     },
     /// The user removed an existing site's Storage Access decision (back to Prompt).
     ClearStorageAccessEntry(String),
+    /// The address field's icon of what opens in other programs was clicked.
+    OpenExternalProtocolBubble,
+    /// Its bubble's close button was clicked.
+    CloseExternalProtocolBubble,
+    /// The user is to be asked again before what this allows.
+    DisallowExternalProtocol(browser::ExternalProtocolPermission),
     /// OK on this dialog of the active tab's, with what is in its field.
     AcceptDialog(DialogId),
     /// Cancel on it.
@@ -141,6 +145,10 @@ pub struct UiState {
     pub storage_access_indicator: StorageAccessIndicator,
     /// Open Storage Access permission/management bubble snapshot, or `None` when closed.
     pub storage_access_bubble: Option<StorageAccessBubbleState>,
+    /// Whether the icon shows of what opens in other programs without asking.
+    pub external_protocol_indicator: bool,
+    /// Its bubble, while open.
+    pub external_protocol_bubble: Option<ExternalProtocolBubbleState>,
     /// The dialog the active tab shows.
     pub dialog: Option<DialogState>,
     /// Tab fullscreen active: hides browser chrome and expands the web view
@@ -173,6 +181,8 @@ impl Default for UiState {
             popup_bubble: None,
             storage_access_indicator: StorageAccessIndicator::Hidden,
             storage_access_bubble: None,
+            external_protocol_indicator: false,
+            external_protocol_bubble: None,
             dialog: None,
             fullscreen: false,
             fullscreen_bubble: false,
@@ -238,13 +248,7 @@ pub fn horizontal(state: &UiState, theme: &BrowserTheme) -> Element<BrowserUi> {
                 .child(omnibox_element(state, theme, field_style(theme))),
         )
         .children(first_web_view(state, None))
-        .children(state.popup_bubble.as_ref().map(describe_bubble))
-        .children(
-            state
-                .storage_access_bubble
-                .as_ref()
-                .map(storage_access_bubble::describe_bubble),
-        )
+        .children(bubble(state))
         .children(
             state
                 .fullscreen_bubble
@@ -412,13 +416,7 @@ pub fn sidebar(state: &UiState, theme: &BrowserTheme) -> Element<BrowserUi> {
         })
         .child(page)
         .child(panel)
-        .children(state.popup_bubble.as_ref().map(describe_bubble))
-        .children(
-            state
-                .storage_access_bubble
-                .as_ref()
-                .map(storage_access_bubble::describe_bubble),
-        )
+        .children(bubble(state))
         .children(
             state
                 .fullscreen_bubble
@@ -426,26 +424,78 @@ pub fn sidebar(state: &UiState, theme: &BrowserTheme) -> Element<BrowserUi> {
         )
 }
 
-/// The address field element shared by horizontal and sidebar layouts, with
-/// its trailing page-action buttons (Storage Access and popup blocker) mounted
-/// inside the pill when active.
+/// The bubble open under the address field, if one is.
+fn bubble(state: &UiState) -> Option<Element<BrowserUi>> {
+    let popup = state.popup_bubble.as_ref();
+    let storage_access = state.storage_access_bubble.as_ref();
+    let external_protocol = state.external_protocol_bubble.as_ref();
+    popup
+        .map(popup_bubble::describe_bubble)
+        .or_else(|| storage_access.map(storage_access_bubble::describe_bubble))
+        .or_else(|| {
+            let bubble = external_protocol?;
+            Some(external_protocol_bubble::describe_bubble(bubble, state.mac))
+        })
+}
+
+/// The address field, in both layouts: the URL pill, with
+/// its trailing page-action buttons (other programs, Storage Access and popup
+/// blocker) mounted as in-flow flex children when shown.
 fn omnibox_element(state: &UiState, theme: &BrowserTheme, mut style: Style) -> Element<BrowserUi> {
-    let show_storage_access = state.storage_access_indicator != StorageAccessIndicator::Hidden;
-    let show_popup = state.popup_indicator != PopupIndicator::Hidden;
-    let button_count: u8 = match (show_storage_access, show_popup) {
-        (false, false) => 0,
-        (true, false) | (false, true) => 1,
-        (true, true) => 2,
-    };
     let button_size = theme.size(SizeToken::OmniboxActionButton);
     let action_inset = theme.size(SizeToken::OmniboxActionInset);
     const ICON_GAP: f32 = 2.0;
-    let trailing_inset = match button_count {
-        0 => 0.0,
-        1 => button_size + action_inset + 4.0,
-        _ => 2.0 * button_size + ICON_GAP + action_inset + 4.0,
-    };
-    if button_count > 0 {
+    fn button<I: Indicator>(
+        name: &'static str,
+        size: f32,
+        indicator: I,
+        active: bool,
+    ) -> Element<BrowserUi> {
+        Element::new::<IndicatorButton<I>>(IndicatorButtonProps { indicator, active })
+            .name(name)
+            .style(Style {
+                flex_shrink: 0.0,
+                size: Size {
+                    width: length(size),
+                    height: length(size),
+                },
+                ..Style::default()
+            })
+    }
+    let external_protocol = state.external_protocol_indicator.then(|| {
+        button(
+            "external-protocol-indicator",
+            button_size,
+            ExternalProtocolIndicator,
+            state.external_protocol_bubble.is_some(),
+        )
+    });
+    let shows_storage_access = state.storage_access_indicator != StorageAccessIndicator::Hidden;
+    let storage_access = shows_storage_access.then(|| {
+        button(
+            "storage-access-indicator",
+            button_size,
+            state.storage_access_indicator,
+            state.storage_access_bubble.is_some(),
+        )
+    });
+    let shows_popup = state.popup_indicator != PopupIndicator::Hidden;
+    let popup = shows_popup.then(|| {
+        button(
+            "popup-indicator",
+            button_size,
+            state.popup_indicator,
+            state.popup_bubble.is_some(),
+        )
+    });
+    let buttons: Vec<_> = [external_protocol, storage_access, popup]
+        .into_iter()
+        .flatten()
+        .collect();
+    let mut trailing_inset = 0.0;
+    if !buttons.is_empty() {
+        let widths = buttons.iter().map(|_| button_size + ICON_GAP).sum::<f32>();
+        trailing_inset = widths - ICON_GAP + action_inset + 4.0;
         style.flex_direction = FlexDirection::Row;
         style.justify_content = JustifyContent::FLEX_END;
         style.align_items = AlignItems::CENTER;
@@ -455,30 +505,6 @@ fn omnibox_element(state: &UiState, theme: &BrowserTheme, mut style: Style) -> E
         };
         style.padding.right = length(action_inset);
     }
-    let button_style = Style {
-        flex_shrink: 0.0,
-        size: Size {
-            width: length(button_size),
-            height: length(button_size),
-        },
-        ..Style::default()
-    };
-    let storage_access_indicator = show_storage_access.then(|| {
-        Element::new::<StorageAccessButton>(StorageAccessButtonProps {
-            indicator: state.storage_access_indicator,
-            active: state.storage_access_bubble.is_some(),
-        })
-        .name("storage-access-indicator")
-        .style(button_style.clone())
-    });
-    let popup_indicator = show_popup.then(|| {
-        Element::new::<PopupBlockedButton>(PopupBlockedButtonProps {
-            indicator: state.popup_indicator,
-            active: state.popup_bubble.is_some(),
-        })
-        .name("popup-indicator")
-        .style(button_style)
-    });
     Element::new::<Omnibox>(OmniboxProps {
         url: state.url.clone(),
         mac: state.mac,
@@ -486,8 +512,7 @@ fn omnibox_element(state: &UiState, theme: &BrowserTheme, mut style: Style) -> E
     })
     .name("omnibox")
     .style(style)
-    .children(storage_access_indicator)
-    .children(popup_indicator)
+    .children(buttons)
 }
 
 /// The UI as `state` says it is laid out.
@@ -796,22 +821,24 @@ impl Chrome {
     }
 
     /// The trailing popup blocker icon inside the address field, while shown.
-    pub fn popup_indicator_view(&self) -> Option<ViewId<PopupBlockedButton>> {
+    pub fn popup_indicator_view(&self) -> Option<ViewId<IndicatorButton<PopupIndicator>>> {
         self.tree.find("popup-indicator")
     }
 
     /// The floating popup blocker bubble root, while open.
-    pub fn popup_bubble_view(&self) -> Option<ViewId<PopupBubble>> {
+    pub fn popup_bubble_view(&self) -> Option<ViewId<BubbleView>> {
         self.tree.find("popup-bubble")
     }
 
     /// The trailing Storage Access icon inside the address field, while shown.
-    pub fn storage_access_indicator_view(&self) -> Option<ViewId<StorageAccessButton>> {
+    pub fn storage_access_indicator_view(
+        &self,
+    ) -> Option<ViewId<IndicatorButton<StorageAccessIndicator>>> {
         self.tree.find("storage-access-indicator")
     }
 
     /// The floating Storage Access bubble root, while open.
-    pub fn storage_access_bubble_view(&self) -> Option<ViewId<StorageAccessBubble>> {
+    pub fn storage_access_bubble_view(&self) -> Option<ViewId<BubbleView>> {
         self.tree.find("storage-access-bubble")
     }
 
@@ -830,27 +857,46 @@ impl Chrome {
 
     /// The trailing popup blocker icon's rect in window CSS px, while shown.
     pub fn popup_indicator_rect(&self) -> Option<RectF> {
-        if self.state.fullscreen
-            || (self.state.layout == UiLayout::Sidebar
-                && self.state.sidebar_collapsed
-                && !self.state.sidebar_floating)
-        {
-            return None;
-        }
-        let id = self.popup_indicator_view()?;
-        self.tree.absolute_bounds(id)
+        self.indicator_rect(self.popup_indicator_view()?)
     }
 
     /// The open popup blocker bubble's visible card rect (excluding transparent
     /// outer shadow padding) in window CSS px.
     pub fn popup_bubble_card_rect(&self) -> Option<RectF> {
-        let id = self.popup_bubble_view()?;
-        let bounds = self.tree.absolute_bounds(id)?;
-        Some(bounds.inset(SHADOW_MARGIN))
+        self.bubble_card_rect(self.popup_bubble_view()?)
     }
 
     /// The trailing Storage Access icon's rect in window CSS px, while shown.
     pub fn storage_access_indicator_rect(&self) -> Option<RectF> {
+        self.indicator_rect(self.storage_access_indicator_view()?)
+    }
+
+    /// The open Storage Access bubble's visible card rect (excluding transparent
+    /// outer shadow padding) in window CSS px.
+    pub fn storage_access_bubble_card_rect(&self) -> Option<RectF> {
+        self.bubble_card_rect(self.storage_access_bubble_view()?)
+    }
+
+    /// The bubble of what opens in other programs without asking, while open.
+    pub fn external_protocol_bubble_view(&self) -> Option<ViewId<BubbleView>> {
+        self.tree.find("external-protocol-bubble")
+    }
+
+    /// Its icon in the address field, while it shows, in window CSS px.
+    pub fn external_protocol_indicator_rect(&self) -> Option<RectF> {
+        type Icon = IndicatorButton<ExternalProtocolIndicator>;
+        let icon = self.tree.find::<Icon>("external-protocol-indicator")?;
+        self.indicator_rect(icon)
+    }
+
+    /// Its card, as [`Self::popup_bubble_card_rect`].
+    pub fn external_protocol_bubble_card_rect(&self) -> Option<RectF> {
+        self.bubble_card_rect(self.external_protocol_bubble_view()?)
+    }
+
+    /// Where an icon in the address field shows: nowhere while the field
+    /// doesn't.
+    fn indicator_rect<I: Indicator>(&self, icon: ViewId<IndicatorButton<I>>) -> Option<RectF> {
         if self.state.fullscreen
             || (self.state.layout == UiLayout::Sidebar
                 && self.state.sidebar_collapsed
@@ -858,15 +904,11 @@ impl Chrome {
         {
             return None;
         }
-        let id = self.storage_access_indicator_view()?;
-        self.tree.absolute_bounds(id)
+        self.tree.absolute_bounds(icon)
     }
 
-    /// The open Storage Access bubble's visible card rect (excluding transparent
-    /// outer shadow padding) in window CSS px.
-    pub fn storage_access_bubble_card_rect(&self) -> Option<RectF> {
-        let id = self.storage_access_bubble_view()?;
-        let bounds = self.tree.absolute_bounds(id)?;
+    fn bubble_card_rect(&self, bubble: ViewId<BubbleView>) -> Option<RectF> {
+        let bounds = self.tree.absolute_bounds(bubble)?;
         Some(bounds.inset(SHADOW_MARGIN))
     }
 
@@ -968,6 +1010,17 @@ impl Chrome {
     /// What is typed in its field, if it has one.
     pub fn dialog_text(&self) -> Option<&str> {
         Some(self.tree.get(self.dialog_field()?)?.text())
+    }
+
+    /// The dialog's checkbox, if it has one.
+    pub fn dialog_checkbox(&self) -> Option<ViewId<Checkbox>> {
+        self.tree.find(dialog::CHECKBOX)
+    }
+
+    /// Whether it is checked: not, where there is none.
+    pub fn dialog_checked(&self) -> bool {
+        let checkbox = self.dialog_checkbox().and_then(|id| self.tree.get(id));
+        checkbox.is_some_and(Checkbox::is_checked)
     }
 
     /// While its field has the keys, where the input method's window should

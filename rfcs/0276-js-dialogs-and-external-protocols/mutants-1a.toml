@@ -127,15 +127,19 @@ to = '''control_color(ControlColor::Icon)'''
 [[mutant]]
 name = "the popup bubble's close button closes the other bubble"
 file = "crates/shell/src/popup_bubble.rs"
-from = '''on_press: UiMessage::ClosePopupBubble,'''
-to = '''on_press: UiMessage::CloseStorageAccessBubble,'''
+from = '''        "popup-bubble-close",
+        UiMessage::ClosePopupBubble,'''
+to = '''        "popup-bubble-close",
+        UiMessage::CloseStorageAccessBubble,'''
 test = ["cargo", "test", "-q", "-p", "shell", "--lib", "--", "bubble", "theme", "omnibox"]
 
 [[mutant]]
 name = "the other bubble's close button closes the popup bubble"
 file = "crates/shell/src/storage_access_bubble.rs"
-from = '''on_press: UiMessage::CloseStorageAccessBubble,'''
-to = '''on_press: UiMessage::ClosePopupBubble,'''
+from = '''        "storage-access-bubble-close",
+        UiMessage::CloseStorageAccessBubble,'''
+to = '''        "storage-access-bubble-close",
+        UiMessage::ClosePopupBubble,'''
 test = ["cargo", "test", "-q", "-p", "shell", "--lib", "--", "bubble", "theme", "omnibox"]
 
 [[mutant]]

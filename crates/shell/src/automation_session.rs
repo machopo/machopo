@@ -890,6 +890,7 @@ fn shown_dialog(view: &BrowserView) -> Option<ShownDialog> {
         // Not laid out yet: it doesn't show yet.
         ok: button(dialog::OK)?,
         cancel: button(dialog::CANCEL),
+        checkbox: view.dialog_checkbox_rect().map(rect),
     })
 }
 
@@ -2224,7 +2225,7 @@ impl AutomationSession {
             | ContentsEvent::StorageAccessPromptDismissed
             | ContentsEvent::JavaScriptDialogChanged
             | ContentsEvent::ExternalProtocolLookedUp { .. }
-            | ContentsEvent::ExternalProtocolDialogChanged => {}
+            | ContentsEvent::ExternalProtocolStateChanged => {}
             // Nothing says what the page shows: what waited for it fails,
             // as one whose renderer went.
             ContentsEvent::VisualStateFailed { request_id } => {

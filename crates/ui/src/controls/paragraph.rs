@@ -13,6 +13,40 @@ use crate::view::{App, CreateCtx, EventCtx, MeasureCtx, PaintCtx, View};
 /// follow one another want more room than a label by itself.
 const LINE_HEIGHT: f32 = 1.4;
 
+/// The lines of a text, and the width they are broken for: kept from
+/// measuring, for painting.
+#[derive(Debug, Default)]
+pub(super) struct BrokenLines(Option<(f32, Vec<TextLine>)>);
+
+impl BrokenLines {
+    /// The text is another, or in another style.
+    pub(super) fn clear(&mut self) {
+        self.0 = None;
+    }
+
+    /// `content` in lines `width` wide, broken if it isn't.
+    pub(super) fn of(
+        &mut self,
+        text: &mut TextContexts,
+        content: &str,
+        style: LabelStyle,
+        width: f32,
+    ) -> &[TextLine] {
+        let kept = self.0.take().filter(|(kept, _)| *kept == width);
+        let lines = kept.unwrap_or_else(|| (width, text.lines(content, style, width)));
+        &self.0.insert(lines).1
+    }
+}
+
+/// How wide a view may be whose text breaks where there is no more room: as
+/// wide as its text where nothing says how wide that is.
+pub(super) fn room_for_lines(known: Size<Option<f32>>, available: Size<AvailableSpace>) -> f32 {
+    known.width.unwrap_or(match available.width {
+        AvailableSpace::Definite(width) => width,
+        AvailableSpace::MinContent | AvailableSpace::MaxContent => f32::INFINITY,
+    })
+}
+
 /// Text broken into lines as wide as it is (Views' `Label` with
 /// `SetMultiLine` and `SetAllowCharacterBreak`), and as tall as they are:
 /// where a line may break, and within a word too long for one. A `\n` ends
@@ -21,9 +55,7 @@ const LINE_HEIGHT: f32 = 1.4;
 #[derive(Debug)]
 pub struct Paragraph {
     props: ParagraphProps,
-    /// The lines, and the width they are broken for: kept from measuring,
-    /// for painting.
-    lines: Option<(f32, Vec<TextLine>)>,
+    lines: BrokenLines,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -35,23 +67,20 @@ pub struct ParagraphProps {
 }
 
 impl Paragraph {
-    /// Breaks the text into lines `width` wide, if it isn't.
-    fn break_lines(&mut self, text: &mut TextContexts, width: f32) {
-        if self.lines.as_ref().is_none_or(|(kept, _)| *kept != width) {
-            let style = LabelStyle::new(self.props.font_size).bold(self.props.bold);
-            self.lines = Some((width, text.lines(&self.props.text, style, width)));
-        }
+    pub fn text(&self) -> &str {
+        &self.props.text
     }
 
-    fn lines(&self) -> &[TextLine] {
-        self.lines.as_ref().map_or(&[], |(_, lines)| lines)
+    /// The text in lines `width` wide.
+    fn lines(&mut self, text: &mut TextContexts, width: f32) -> &[TextLine] {
+        let style = LabelStyle::new(self.props.font_size).bold(self.props.bold);
+        self.lines.of(text, &self.props.text, style, width)
     }
+}
 
-    /// How high `line` is, with the room around it.
-    fn line_height(&self, line: &TextLine) -> f32 {
-        line.height()
-            .max((self.props.font_size * LINE_HEIGHT).round())
-    }
+/// How high `line` is, of text `font_size` big, with the room around it.
+fn line_height(line: &TextLine, font_size: f32) -> f32 {
+    line.height().max((font_size * LINE_HEIGHT).round())
 }
 
 impl<A: App<Theme: ControlTheme>> Component<A> for Paragraph {
@@ -60,13 +89,13 @@ impl<A: App<Theme: ControlTheme>> Component<A> for Paragraph {
     fn create(props: &ParagraphProps, _: &mut CreateCtx<'_, A>) -> Self {
         Self {
             props: props.clone(),
-            lines: None,
+            lines: BrokenLines::default(),
         }
     }
 
     fn set_props(&mut self, props: &ParagraphProps, ctx: &mut EventCtx<'_, A>) {
         self.props = props.clone();
-        self.lines = None;
+        self.lines.clear();
         ctx.request_layout();
     }
 }
@@ -84,25 +113,21 @@ impl<A: App<Theme: ControlTheme>> View<A> for Paragraph {
         known: Size<Option<f32>>,
         available: Size<AvailableSpace>,
     ) -> SizeF {
-        let width = known.width.unwrap_or(match available.width {
-            AvailableSpace::Definite(width) => width,
-            AvailableSpace::MinContent | AvailableSpace::MaxContent => f32::INFINITY,
-        });
-        self.break_lines(ctx.text(), width);
-        let lines = self.lines();
+        let font_size = self.props.font_size;
+        let lines = self.lines(ctx.text(), room_for_lines(known, available));
         let widest = lines.iter().map(TextLine::width).fold(0.0, f32::max);
-        let height = lines.iter().map(|line| self.line_height(line)).sum();
+        let height = lines.iter().map(|line| line_height(line, font_size)).sum();
         SizeF::new(widest.ceil(), height)
     }
 
     fn paint(&mut self, ctx: &mut PaintCtx<'_, A>, list: &mut DisplayItemList) {
         let width = ctx.size().width;
         let (text, theme) = ctx.text_and_theme();
-        self.break_lines(text, width);
         let color = theme.control_color(ControlColor::Text);
+        let font_size = self.props.font_size;
         let mut top = 0.0;
-        for line in self.lines() {
-            let height = self.line_height(line);
+        for line in self.lines(text, width) {
+            let height = line_height(line, font_size);
             let left = if line.is_rtl() {
                 (width - line.width()).round()
             } else {

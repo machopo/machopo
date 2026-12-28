@@ -17,6 +17,10 @@ pub fn dialog_state(tab: TabId, dialog: &ExternalProtocolDialog) -> DialogState 
     // With its scheme, as the site may be one that anybody can write to on
     // the way (`http:`).
     let site = dialog.origin.as_ref().map(url::Origin::ascii_serialization);
+    let checkbox = site.as_ref().filter(|_| dialog.can_be_remembered);
+    let checkbox = checkbox.map(|site| {
+        format!("Always allow {site} to open links of this type in the associated app")
+    });
     let site = site.as_deref().unwrap_or("A website");
     DialogState {
         tab,
@@ -24,6 +28,7 @@ pub fn dialog_state(tab: TabId, dialog: &ExternalProtocolDialog) -> DialogState 
         title: format!("Open {application}?"),
         message: format!("{site} wants to open this application."),
         field: None,
+        checkbox,
         ok: format!("Open {application}"),
         cancel: Some("Cancel".to_owned()),
         default_button: DialogButton::Cancel,
@@ -50,7 +55,7 @@ mod tests {
 
     #[test]
     fn the_card_names_the_program_and_the_site() {
-        let state = |url: Option<&str>| {
+        let state = |url: Option<&str>, can_be_remembered| {
             let origin = url.map(|url| url::Url::parse(url).unwrap().origin());
             dialog_state(
                 TabId(3),
@@ -58,18 +63,22 @@ mod tests {
                     id: 9,
                     application: "Slack".to_owned(),
                     origin,
+                    can_be_remembered,
                 },
             )
         };
-        let message = |url| state(url).message;
+        let message = |url| state(url, false).message;
+        let always = "Always allow https://a.example to open links of this type in the \
+                      associated app";
         assert_eq!(
-            state(Some("https://a.example/b")),
+            state(Some("https://a.example/b"), true),
             DialogState {
                 tab: TabId(3),
                 id: DialogId::ExternalProtocol(9),
                 title: "Open Slack?".to_owned(),
                 message: "https://a.example wants to open this application.".to_owned(),
                 field: None,
+                checkbox: Some(always.to_owned()),
                 ok: "Open Slack".to_owned(),
                 cancel: Some("Cancel".to_owned()),
                 default_button: DialogButton::Cancel,
@@ -80,6 +89,7 @@ mod tests {
             "http://xn--80a.example:81 wants to open this application."
         );
         assert_eq!(message(None), "A website wants to open this application.");
+        assert_eq!(state(Some("http://a.example/b"), false).checkbox, None);
     }
 
     #[test]

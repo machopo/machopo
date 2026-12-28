@@ -8,7 +8,11 @@
 use std::collections::HashSet;
 use std::sync::{Arc, Condvar, Mutex};
 
-use browser::{ExternalProtocolDelegate, ExternalProtocolDialog, ExternalProtocolHandler};
+use browser::{
+    ExternalProtocolDelegate, ExternalProtocolDialog, ExternalProtocolHandler,
+    ExternalProtocolPermission, ExternalProtocolReply, HostMappingRules, NetworkContextParams,
+    Profile, StoragePartition,
+};
 use net::test_server::{Route, TestServer};
 use protocol::input::{InputEvent, KeyboardEvent, MouseButton};
 use protocol::renderer::{
@@ -74,7 +78,7 @@ impl System {
     }
 }
 
-/// Slack and Mail are there; no other program is.
+/// Slack, Mail and Zoom are there; no other program is.
 impl ExternalProtocolDelegate for System {
     fn application_name(&self, url: &str) -> Option<String> {
         let (calls, changed) = &*self.0;
@@ -88,6 +92,7 @@ impl ExternalProtocolDelegate for System {
         match url.split_once(':')?.0 {
             "slack" => Some("Slack".to_owned()),
             "mailto" => Some("Mail".to_owned()),
+            "zoom" => Some("Zoom".to_owned()),
             _ => None,
         }
     }
@@ -112,7 +117,25 @@ fn pages() -> TestServer {
 
 /// A tab with `url` committed, on a machine with [`System`]'s programs.
 fn tab_at(url: &str) -> (FakeRenderer, Committed, System) {
-    let mut r = FakeRenderer::new(in_memory());
+    tab_of(in_memory(), url)
+}
+
+/// [`tab_at`], for `srv`'s page at `path` as `host`'s, whatever that is.
+fn tab_at_host(srv: &TestServer, host: &str, path: &str) -> (FakeRenderer, Committed, System) {
+    let params = NetworkContextParams {
+        host_resolver_rules: HostMappingRules::parse("MAP * 127.0.0.1").unwrap(),
+        ..Default::default()
+    };
+    let partition = StoragePartition::new(&Profile::in_memory(), params).unwrap();
+    tab_of(partition, &at_host(srv, host, path))
+}
+
+fn at_host(srv: &TestServer, host: &str, path: &str) -> String {
+    srv.url(path).replacen("127.0.0.1", host, 1)
+}
+
+fn tab_of(partition: StoragePartition, url: &str) -> (FakeRenderer, Committed, System) {
+    let mut r = FakeRenderer::new(partition);
     let system = System::default();
     r.web_contents
         .set_external_protocol_handler(ExternalProtocolHandler::new(Box::new(system.clone())));
@@ -290,11 +313,15 @@ fn wait_for_console(r: &mut FakeRenderer, count: usize) {
     assert!(has, "{:?}", console(r));
 }
 
-fn answer(r: &mut FakeRenderer, id: u64, open: bool) {
+fn answer(r: &mut FakeRenderer, id: u64, reply: ExternalProtocolReply) {
     r.web_contents
-        .respond_external_protocol_dialog(&r.hosts, id, open);
+        .respond_external_protocol_dialog(&r.hosts, id, reply);
     r.settle();
 }
+
+const OPEN: ExternalProtocolReply = ExternalProtocolReply::Open { always: false };
+const ALWAYS: ExternalProtocolReply = ExternalProtocolReply::Open { always: true };
+const CANCEL: ExternalProtocolReply = ExternalProtocolReply::Cancel;
 
 /// The user presses a button of the mouse in the page.
 fn press(r: &mut FakeRenderer) {
@@ -337,9 +364,9 @@ fn a_program_opens_a_url_once_the_user_says_so() {
     assert_eq!(console(&r), []);
 
     // An answer to another question is none to this one.
-    answer(&mut r, dialog.id + 1, true);
+    answer(&mut r, dialog.id + 1, OPEN);
     assert_eq!(asked(&r), Some(&dialog));
-    answer(&mut r, dialog.id, true);
+    answer(&mut r, dialog.id, OPEN);
     assert_eq!(asked(&r), None);
     assert_eq!(
         system.wait_till_opened(&mut r, 1),
@@ -347,7 +374,7 @@ fn a_program_opens_a_url_once_the_user_says_so() {
     );
     assert_eq!(console(&r), [(page.frame, Info, LAUNCHED)]);
     // Nor is one that comes twice.
-    answer(&mut r, dialog.id, true);
+    answer(&mut r, dialog.id, OPEN);
     assert_eq!(console(&r).len(), 1);
 
     // The page stays, and nothing was loaded.
@@ -365,7 +392,7 @@ fn no_program_opens_what_the_user_says_no_to() {
     let (mut r, page, system) = tab_at(&srv.url("/"));
     go(&mut r, &page, "slack:a");
     let dialog = wait_till_asked(&mut r);
-    answer(&mut r, dialog.id, false);
+    answer(&mut r, dialog.id, CANCEL);
     assert_eq!(asked(&r), None);
     assert_eq!(console(&r), []);
     // Asked again, once the user goes on in the page.
@@ -373,7 +400,7 @@ fn no_program_opens_what_the_user_says_no_to() {
     go(&mut r, &page, "slack:b");
     let another = wait_till_asked(&mut r);
     assert_ne!(another.id, dialog.id);
-    answer(&mut r, another.id, true);
+    answer(&mut r, another.id, OPEN);
     assert_eq!(system.wait_till_opened(&mut r, 1), ["slack:b"]);
     r.shutdown();
 }
@@ -538,13 +565,177 @@ fn one_question_at_a_time() {
     assert_eq!(asked(&r), Some(&dialog));
     assert_eq!(system.looked_up(), ["slack:a"]);
     // What it was refused for is no permit used.
-    answer(&mut r, dialog.id, false);
+    answer(&mut r, dialog.id, CANCEL);
     go(&mut r, &page, "slack:c");
     assert_eq!(console(&r).last().unwrap().2, NEEDS_GESTURE);
     press(&mut r);
     assert_eq!(r.web_contents.input_in_flight(), left + 1);
     go(&mut r, &page, "slack:c");
     wait_till_asked(&mut r);
+    r.shutdown();
+}
+
+fn permission(url: &str, scheme: &str) -> ExternalProtocolPermission {
+    ExternalProtocolPermission {
+        origin: origin(url),
+        scheme: scheme.to_owned(),
+    }
+}
+
+/// `page`'s script has Slack open `url`, which nobody is asked about, once
+/// the user did something. `count`: the URLs opened by then.
+fn go_unasked(r: &mut FakeRenderer, page: &Committed, system: &System, url: &str, count: usize) {
+    press(r);
+    go(r, page, url);
+    let opened = system.wait_till_opened(r, count);
+    assert_eq!(opened.last().map(String::as_str), Some(url));
+    assert_eq!(asked(r), None);
+}
+
+#[test]
+fn a_site_that_always_may_isnt_asked_about() {
+    let srv = pages();
+    let (mut r, page, system) = tab_at(&srv.url("/"));
+    assert_eq!(r.web_contents.external_protocol_permissions(), []);
+    go(&mut r, &page, "slack:a");
+    let dialog = wait_till_asked(&mut r);
+    assert!(dialog.can_be_remembered);
+    answer(&mut r, dialog.id, ALWAYS);
+    let slack = permission(&srv.url("/"), "slack");
+    assert_eq!(
+        r.external_protocol_permissions,
+        std::slice::from_ref(&slack)
+    );
+    go_unasked(&mut r, &page, &system, "slack:b", 2);
+    assert_eq!(console(&r), [(page.frame, Info, LAUNCHED); 2]);
+    // It still takes the user's doing something.
+    go(&mut r, &page, "slack:c");
+    assert_eq!(console(&r).last().unwrap().2, NEEDS_GESTURE);
+
+    // Another program is another question.
+    press(&mut r);
+    go(&mut r, &page, "zoom:a");
+    let dialog = wait_till_asked(&mut r);
+    assert_eq!(dialog.application, "Zoom");
+    answer(&mut r, dialog.id, CANCEL);
+    // Of another page of the site, it isn't.
+    let page = r.commit(&srv.url("/two"), TIMEOUT).expect("commits");
+    go_unasked(&mut r, &page, &system, "slack:d", 3);
+
+    // Taken back, it is asked again.
+    assert!(
+        r.web_contents
+            .content_settings()
+            .set_external_protocol_allowed(&slack, false)
+    );
+    assert_eq!(r.web_contents.external_protocol_permissions(), []);
+    press(&mut r);
+    go(&mut r, &page, "slack:e");
+    wait_till_asked(&mut r);
+    r.shutdown();
+}
+
+#[test]
+fn only_an_always_is_remembered() {
+    let srv = pages();
+    let (mut r, page, _system) = tab_at(&srv.url("/"));
+    for reply in [OPEN, CANCEL] {
+        press(&mut r);
+        go(&mut r, &page, "slack:a");
+        let dialog = wait_till_asked(&mut r);
+        answer(&mut r, dialog.id, reply);
+        assert_eq!(r.web_contents.external_protocol_permissions(), []);
+    }
+    press(&mut r);
+    go(&mut r, &page, "slack:a");
+    wait_till_asked(&mut r);
+    r.shutdown();
+}
+
+/// Not of a site that anybody on the way may speak for; nor of a sandboxed
+/// frame, which is asked about even where its site isn't.
+#[test]
+fn some_pages_are_asked_about_each_time() {
+    let srv = pages();
+    let (mut r, page, _system) = tab_at_host(&srv, "team.example", "/");
+    go(&mut r, &page, "slack:a");
+    let dialog = wait_till_asked(&mut r);
+    assert_eq!(
+        dialog.origin,
+        Some(origin(&at_host(&srv, "team.example", "/")))
+    );
+    assert!(!dialog.can_be_remembered);
+    // An embedder that says so all the same.
+    answer(&mut r, dialog.id, ALWAYS);
+    press(&mut r);
+    go(&mut r, &page, "slack:b");
+    wait_till_asked(&mut r);
+    r.shutdown();
+
+    let (mut r, page, _system) = tab_at(&srv.url("/"));
+    go(&mut r, &page, "slack:a");
+    let dialog = wait_till_asked(&mut r);
+    answer(&mut r, dialog.id, ALWAYS);
+    let two = srv.url("/two");
+    let frame = iframe(&mut r, &page, SandboxFlags::ORIGIN, Some(&two));
+    press(&mut r);
+    navigate(&mut r, frame, frame, "slack:b", How::default());
+    let dialog = wait_till_asked(&mut r);
+    assert_eq!(dialog.origin, Some(origin(&two)));
+    assert!(!dialog.can_be_remembered);
+    r.shutdown();
+}
+
+/// The sites whose permissions a page has to do with: its frames', and one
+/// that isn't in it but had a program open a URL on it.
+#[test]
+fn a_page_has_the_permissions_of_the_sites_in_it() {
+    let srv = pages();
+    let [top, framed, elsewhere, nowhere] = ["top", "framed", "elsewhere", "nowhere"].map(|name| {
+        let host = format!("{name}.site.localhost");
+        at_host(&srv, &host, "/")
+    });
+    let (mut r, page, system) = tab_at_host(&srv, "elsewhere.site.localhost", "/");
+    let settings = r.web_contents.content_settings().clone();
+    for url in [&top, &framed, &elsewhere, &nowhere] {
+        assert!(settings.set_external_protocol_allowed(&permission(url, "slack"), true));
+    }
+    let from_elsewhere = r.web_contents.initiator_state(page.frame);
+    let page = r.commit(&top, TIMEOUT).expect("commits");
+    let of =
+        |urls: &[&String]| -> Vec<_> { urls.iter().map(|url| permission(url, "slack")).collect() };
+    assert_eq!(r.web_contents.external_protocol_permissions(), of(&[&top]));
+    let frame = iframe(&mut r, &page, SandboxFlags::NONE, Some(&framed));
+    let in_page = of(&[&framed, &top]);
+    assert_eq!(r.web_contents.external_protocol_permissions(), in_page);
+
+    // The embedder hears of it, though nobody is asked.
+    let asks = begin(
+        LocalFrameToken([0xAB; 16]),
+        page.frame,
+        "slack:a",
+        How::default(),
+    );
+    r.send(asks);
+    let [parked] = <[_; 1]>::try_from(r.web_contents.take_initiated_elsewhere()).expect("parked");
+    r.web_contents
+        .begin_initiated_elsewhere(&mut r.hosts, parked, from_elsewhere);
+    assert_eq!(system.wait_till_opened(&mut r, 1), ["slack:a"]);
+    let with_elsewhere = of(&[&elsewhere, &framed, &top]);
+    assert!(r.wait_for(TIMEOUT, |r| r.external_protocol_permissions
+        == with_elsewhere));
+
+    // Another page has nothing to do with either.
+    r.send(RendererHostMsg::DidDetachFrame {
+        frame: FrameToken::Local(frame),
+    });
+    let page = r.commit(&top, TIMEOUT).expect("commits");
+    assert_eq!(r.web_contents.external_protocol_permissions(), of(&[&top]));
+    // Nor has a page that has gone, though it had a program open one.
+    go_unasked(&mut r, &page, &system, "slack:b", 2);
+    assert_eq!(r.web_contents.external_protocol_permissions(), of(&[&top]));
+    r.gone();
+    assert_eq!(r.web_contents.external_protocol_permissions(), []);
     r.shutdown();
 }
 
@@ -564,7 +755,7 @@ fn a_later_request_takes_the_place_of_one_looked_up() {
     assert_eq!(console(&r), []);
     system.release("slack:b");
     let dialog = wait_till_asked(&mut r);
-    answer(&mut r, dialog.id, true);
+    answer(&mut r, dialog.id, OPEN);
     assert_eq!(asked(&r), None);
     assert_eq!(system.wait_till_opened(&mut r, 1), ["slack:b"]);
     r.shutdown();
@@ -704,7 +895,7 @@ fn a_page_of_another_tab_asks_on_the_one_it_navigates() {
     go_from_elsewhere(&mut r, &page, "slack:a");
     let dialog = wait_till_asked(&mut r);
     assert_eq!(dialog.origin, Some(origin(&srv.url("/"))));
-    answer(&mut r, dialog.id, true);
+    answer(&mut r, dialog.id, OPEN);
     assert_eq!(system.wait_till_opened(&mut r, 1), ["slack:a"]);
     assert_eq!(console(&r), [(page.frame, Info, LAUNCHED)]);
     r.shutdown();
@@ -720,7 +911,7 @@ fn a_question_stays_while_the_page_is_of_its_site() {
     assert_eq!(asked(&r), Some(&dialog));
     r.commit("about:blank", TIMEOUT).expect("commits");
     assert_eq!(asked(&r), None);
-    answer(&mut r, dialog.id, true);
+    answer(&mut r, dialog.id, OPEN);
 
     let page = r.commit(&srv.url("/"), TIMEOUT).expect("commits");
     press(&mut r);
@@ -728,7 +919,7 @@ fn a_question_stays_while_the_page_is_of_its_site() {
     let dialog = wait_till_asked(&mut r);
     r.gone();
     assert_eq!(asked(&r), None);
-    answer(&mut r, dialog.id, true);
+    answer(&mut r, dialog.id, OPEN);
     assert_eq!(system.opened(), [""; 0]);
     r.shutdown();
 }

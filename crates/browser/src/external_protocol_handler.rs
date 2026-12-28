@@ -9,10 +9,14 @@
 //!    page can't flood them;
 //! 4. a program that opens the URL, which the [`ExternalProtocolDelegate`]
 //!    looks up;
-//! 5. the user saying so, except for `mailto:`.
+//! 5. the user saying so, except for `mailto:`, and unless they said once that
+//!    the site always may ([`ExternalProtocolPermission`]).
 //!
 //! The navigation goes nowhere, whatever becomes of it: the page stays.
+//!
+//! [`ExternalProtocolPermission`]: crate::ExternalProtocolPermission
 
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -203,6 +207,19 @@ pub struct ExternalProtocolDialog {
     pub application: String,
     /// The site that asks; none if there is no telling.
     pub origin: Option<url::Origin>,
+    /// Whether the user may have it asked no more
+    /// ([`ExternalProtocolReply::Open::always`]).
+    pub can_be_remembered: bool,
+}
+
+/// The user's answer to an [`ExternalProtocolDialog`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExternalProtocolReply {
+    /// The program is to open the URL; `always`, too, whenever the site has
+    /// another of its scheme.
+    Open { always: bool },
+    /// It isn't. That is never remembered.
+    Cancel,
 }
 
 /// A page's request that another program open a URL.
@@ -217,6 +234,11 @@ pub(crate) struct ExternalProtocolRequest {
     pub(crate) asks: bool,
     /// The site to name to the user.
     pub(crate) origin: Option<url::Origin>,
+    /// The site that what the user says is remembered of, if it can be: the
+    /// document's own origin. That isn't always the one to name: a sandboxed
+    /// frame is named for the site it was loaded from, whose permissions it
+    /// hasn't got.
+    pub(crate) remembered_of: Option<url::Origin>,
     /// The document that asked: its console hears what comes of it.
     pub(crate) reporter: Option<CspReporter>,
     /// The main frame's as it asked.
@@ -228,6 +250,7 @@ impl ExternalProtocolRequest {
         url: &url::Url,
         asks: bool,
         origin: Option<url::Origin>,
+        remembered_of: Option<url::Origin>,
         reporter: Option<CspReporter>,
         main_frame_origin: Option<url::Origin>,
     ) -> Self {
@@ -236,6 +259,7 @@ impl ExternalProtocolRequest {
             scheme: url.scheme().to_owned(),
             asks,
             origin,
+            remembered_of,
             reporter,
             main_frame_origin,
         }
@@ -251,6 +275,10 @@ pub(crate) struct ExternalProtocolRequests {
     looking_up: Option<(u64, ExternalProtocolRequest)>,
     /// The one the user is asked about.
     asking: Option<(ExternalProtocolDialog, ExternalProtocolRequest)>,
+    /// The sites that had a program open a URL since the page was loaded, of
+    /// those that can be remembered: no frame of it need be theirs, as a
+    /// page of another tab may have navigated this one.
+    pub(crate) launched_for: HashSet<url::Origin>,
 }
 
 impl ExternalProtocolRequests {
@@ -260,6 +288,7 @@ impl ExternalProtocolRequests {
             ids: SequenceNumber::starting_at(1),
             looking_up: None,
             asking: None,
+            launched_for: HashSet::new(),
         }
     }
 
@@ -293,6 +322,7 @@ impl ExternalProtocolRequests {
             id,
             application,
             origin: request.origin.clone(),
+            can_be_remembered: request.remembered_of.is_some(),
         };
         self.asking = Some((dialog, request));
     }

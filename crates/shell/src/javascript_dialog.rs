@@ -26,6 +26,7 @@ pub fn dialog_state(tab: TabId, dialog: &JavaScriptDialog) -> DialogState {
             }
             JavaScriptDialogType::Alert | JavaScriptDialogType::Confirm => None,
         },
+        checkbox: None,
         ok: "OK".to_owned(),
         cancel: (dialog.kind != JavaScriptDialogType::Alert).then(|| "Cancel".to_owned()),
         default_button: DialogButton::Ok,
@@ -133,6 +134,7 @@ mod tests {
             title: "An embedded page at a.example says".to_owned(),
             message: format!("{}a…", "a\n".repeat(23)),
             field: None,
+            checkbox: None,
             ok: "OK".to_owned(),
             cancel: Some("Cancel".to_owned()),
             default_button: DialogButton::Ok,

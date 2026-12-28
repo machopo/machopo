@@ -287,18 +287,6 @@ from = '''" because a user gesture is required."'''
 to = '''"."'''
 
 [[mutant]]
-name = "all are asked about"
-file = "crates/browser/src/web_contents.rs"
-from = '''block_state == BlockState::Ask,'''
-to = '''true,'''
-
-[[mutant]]
-name = "none are asked about"
-file = "crates/browser/src/web_contents.rs"
-from = '''block_state == BlockState::Ask,'''
-to = '''false,'''
-
-[[mutant]]
 name = "no program is some"
 file = "crates/browser/src/web_contents.rs"
 from = '''let Some(application) = application else {'''
@@ -334,7 +322,7 @@ to = '''        self.post(ContentsEvent::External'''
 name = "nobody hears that it is asked"
 file = "crates/browser/src/web_contents.rs"
 from = '''        self.page_covered();
-        self.post(ContentsEvent::ExternalProtocolDialogChanged);'''
+        self.post(ContentsEvent::ExternalProtocolStateChanged);'''
 to = '''        self.page_covered();'''
 
 [[mutant]]
@@ -346,35 +334,10 @@ to = '''        let _ = (hosts, text);
 '''
 
 [[mutant]]
-name = "Cancel opens it"
-file = "crates/browser/src/web_contents.rs"
-from = '''        if open {
-            self.launch(hosts, request);'''
-to = '''        if open || true {
-            self.launch(hosts, request);'''
-
-[[mutant]]
-name = "OK does not"
-file = "crates/browser/src/web_contents.rs"
-from = '''        if open {
-            self.launch(hosts, request);'''
-to = '''        if open && false {
-            self.launch(hosts, request);'''
-
-[[mutant]]
-name = "nobody hears that it is answered"
-file = "crates/browser/src/web_contents.rs"
-from = '''            self.launch(hosts, request);
-        }
-        self.post(ContentsEvent::ExternalProtocolDialogChanged);'''
-to = '''            self.launch(hosts, request);
-        }'''
-
-[[mutant]]
 name = "nobody hears that it goes"
 file = "crates/browser/src/web_contents.rs"
 from = '''        if self.external_protocols.close() {
-            self.post(ContentsEvent::ExternalProtocolDialogChanged);
+            self.post(ContentsEvent::ExternalProtocolStateChanged);
         }'''
 to = '''        self.external_protocols.close();'''
 
@@ -570,28 +533,6 @@ test = ["cargo", "test", "-q", "-p", "shell", "--test", "it", "--", "program", "
 name = "the window in front is not told"
 file = "crates/shell/src/browser_view.rs"
 from = '''            self.dialog_protector.window_activated(Instant::now());
-'''
-to = ''''''
-test = ["cargo", "test", "-q", "-p", "shell", "--test", "it", "--", "program", "right_after_the_question", "question_about", "asks_for_itself", "as_the_browser_says"]
-
-[[mutant]]
-name = "OK says no"
-file = "crates/shell/src/browser_view.rs"
-from = '''respond_external_protocol_dialog(&self.hosts, id, accepts)'''
-to = '''respond_external_protocol_dialog(&self.hosts, id, false)'''
-test = ["cargo", "test", "-q", "-p", "shell", "--test", "it", "--", "program", "right_after_the_question", "question_about", "asks_for_itself", "as_the_browser_says"]
-
-[[mutant]]
-name = "Cancel says yes"
-file = "crates/shell/src/browser_view.rs"
-from = '''respond_external_protocol_dialog(&self.hosts, id, accepts)'''
-to = '''respond_external_protocol_dialog(&self.hosts, id, true)'''
-test = ["cargo", "test", "-q", "-p", "shell", "--test", "it", "--", "program", "right_after_the_question", "question_about", "asks_for_itself", "as_the_browser_says"]
-
-[[mutant]]
-name = "the card is not drawn"
-file = "crates/shell/src/browser_view.rs"
-from = '''                        | ContentsEvent::ExternalProtocolDialogChanged
 '''
 to = ''''''
 test = ["cargo", "test", "-q", "-p", "shell", "--test", "it", "--", "program", "right_after_the_question", "question_about", "asks_for_itself", "as_the_browser_says"]

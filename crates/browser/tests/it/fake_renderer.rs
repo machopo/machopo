@@ -18,8 +18,8 @@ use std::time::{Duration, Instant};
 
 use base::AtomicSequenceNumber;
 use browser::{
-    BadMessageReason, ContentsEvent, ExternalProtocolDialog, JavaScriptDialog, RenderProcessHosts,
-    RendererLauncher, Route, StoragePartition, WebContents,
+    BadMessageReason, ContentsEvent, ExternalProtocolDialog, ExternalProtocolPermission,
+    JavaScriptDialog, RenderProcessHosts, RendererLauncher, Route, StoragePartition, WebContents,
 };
 use crossbeam_channel::{Receiver, unbounded};
 use protocol::renderer::{RendererHostMsg, RendererMsg};
@@ -49,9 +49,11 @@ pub struct FakeRenderer {
     /// The dialog an embedder has on the tab: the tab's as of the last
     /// `ContentsEvent::JavaScriptDialogChanged`.
     pub dialog: Option<JavaScriptDialog>,
-    /// What it asks the user of another program: the tab's as of the last
-    /// `ContentsEvent::ExternalProtocolDialogChanged`.
+    /// What it asks the user of another program, and what it says the user
+    /// isn't asked: the tab's as of the last
+    /// `ContentsEvent::ExternalProtocolStateChanged`.
     pub external_protocol_dialog: Option<ExternalProtocolDialog>,
+    pub external_protocol_permissions: Vec<ExternalProtocolPermission>,
     /// How many times it heard which program opens a URL
     /// (`ContentsEvent::ExternalProtocolLookedUp`).
     pub external_protocols_looked_up: usize,
@@ -120,6 +122,7 @@ impl FakeRenderer {
             clipboard_events: Vec::new(),
             dialog: None,
             external_protocol_dialog: None,
+            external_protocol_permissions: Vec::new(),
             external_protocols_looked_up: 0,
         };
         renderer.settle();
@@ -246,6 +249,7 @@ impl FakeRenderer {
             clipboard_events,
             dialog,
             external_protocol_dialog,
+            external_protocol_permissions,
             external_protocols_looked_up,
             ..
         } = self;
@@ -298,8 +302,9 @@ impl FakeRenderer {
                 if matches!(event, ContentsEvent::JavaScriptDialogChanged) {
                     *dialog = web_contents.javascript_dialog().cloned();
                 }
-                if matches!(event, ContentsEvent::ExternalProtocolDialogChanged) {
+                if matches!(event, ContentsEvent::ExternalProtocolStateChanged) {
                     *external_protocol_dialog = web_contents.external_protocol_dialog().cloned();
+                    *external_protocol_permissions = web_contents.external_protocol_permissions();
                 }
                 if matches!(event, ContentsEvent::ExternalProtocolLookedUp { .. }) {
                     *external_protocols_looked_up += 1;

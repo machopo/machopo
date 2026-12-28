@@ -4148,9 +4148,9 @@ impl Window {
     }
 
     /// Until `done`, which is of `what` the browser knows by itself.
-    fn until_view(&mut self, what: &str, done: impl Fn(&BrowserView) -> bool) {
+    fn until_view(&mut self, what: &str, mut done: impl FnMut(&mut BrowserView) -> bool) {
         let start = Instant::now();
-        while !done(&self.view) {
+        while !done(&mut self.view) {
             assert!(start.elapsed() < TIMEOUT, "{what}");
             while let Ok(msg) = self.viz.try_recv() {
                 self.viz_message(msg);
@@ -4297,8 +4297,9 @@ fn a_prompts_field_takes_what_is_typed_and_composed() {
     // Nor is there on a confirm's buttons, over a page's text field.
     window.load(&server.url("/"));
     window.click(FIELD, TOP + 435.0);
-    window.until_out(TabId(0), "ready");
-    assert!(window.view.ime_area().is_some(), "in the page's field");
+    window.until_view("the page's field has the focus", |view| {
+        view.ime_area().is_some()
+    });
     window.key(NamedKey::Enter);
     window.until_dialog(true);
     assert_eq!(window.view.ime_area(), None);
@@ -4459,12 +4460,9 @@ impl Window {
 
     /// Until `applications` had to open `url` last.
     fn until_opened(&mut self, applications: &PretendApplications, url: &str) {
-        let start = Instant::now();
-        while applications.last_opened().as_deref() != Some(url) {
-            let last = applications.last_opened();
-            assert!(start.elapsed() < TIMEOUT, "{url:?} is opened, not {last:?}");
-            std::thread::sleep(Duration::from_millis(1));
-        }
+        self.until_view(&format!("{url:?} is opened"), |_| {
+            applications.last_opened().as_deref() == Some(url)
+        });
     }
 }
 
@@ -4499,6 +4497,195 @@ fn another_program_starts_once_the_user_says_so() {
     window.close();
 }
 
+impl Window {
+    /// Checks the dialog's checkbox, or no longer.
+    fn click_checkbox(&mut self) {
+        let checkbox = self.view.dialog_checkbox_rect().expect("a checkbox");
+        self.click(checkbox.x + 8.0, checkbox.y + 12.0);
+    }
+
+    /// Opens the bubble under the address field's icon.
+    fn open_permissions(&mut self) -> RectF {
+        let icon = self.view.external_protocol_indicator_rect().expect("icon");
+        self.click(icon.x + 12.0, icon.y + 12.0);
+        assert!(self.view.is_external_protocol_bubble_open());
+        self.view.external_protocol_bubble_rect().expect("a card")
+    }
+
+    /// Has the page's first link open in Slack without asking from now on.
+    fn always_open_in_slack(&mut self, applications: &PretendApplications) {
+        self.open_dialog(ONE);
+        self.click_checkbox();
+        self.click_dialog(shell::dialog::OK);
+        self.until_opened(applications, "slack:one");
+        self.until_view("the icon shows", |view| {
+            view.external_protocol_indicator_rect().is_some()
+        });
+        assert!(self.view.dialog().is_none());
+    }
+}
+
+/// Only once the user says so for good: checked and not opened, or opened and
+/// not checked, it is asked again.
+#[test]
+fn a_site_asked_about_no_more_is_so_till_the_user_takes_it_back() {
+    let (mut window, applications, _server) = Window::with_slack(Duration::ZERO);
+    window.open_dialog(ONE);
+    window.click_checkbox();
+    window.click_dialog(shell::dialog::CANCEL);
+    window.until_dialog(false);
+    window.open_dialog(ONE);
+    window.click_checkbox();
+    window.click_checkbox();
+    window.click_dialog(shell::dialog::OK);
+    window.until_opened(&applications, "slack:one");
+    window.until_dialog(false);
+    assert_eq!(window.view.external_protocol_indicator_rect(), None);
+
+    window.always_open_in_slack(&applications);
+    window.click(TWO, TOP + 440.0);
+    window.until_opened(&applications, "slack:two");
+    assert!(window.view.dialog().is_none());
+
+    let card = window.open_permissions();
+    // Over the page.
+    let (x, y) = (card.x + 40.0, card.bottom() - 6.0);
+    assert!(y > TOP, "{card:?}");
+    window.until_pixel(x as u32, y as u32, [255, 255, 255, 255]);
+    // Its only button, at the right end of its only row; the page under it
+    // hears nothing of the click.
+    window.click(card.right() - 50.0, card.bottom() - 12.0 - 18.0);
+    assert!(!window.view.is_external_protocol_bubble_open());
+    assert_eq!(window.view.external_protocol_bubble_rect(), None);
+    assert_eq!(window.view.external_protocol_indicator_rect(), None);
+    window.open_dialog(ONE);
+    window.close();
+}
+
+#[test]
+fn the_bubble_of_what_isnt_asked_closes_as_the_others_do() {
+    let (mut window, applications, server) = Window::with_slack(Duration::ZERO);
+    window.always_open_in_slack(&applications);
+    let tab = window.view.web_contents().tab();
+    let is_closed = |window: &Window| !window.view.is_external_protocol_bubble_open();
+
+    // Its icon, its button, a key the page doesn't get, and a press on the
+    // page, which it does.
+    let icon = window.view.external_protocol_indicator_rect().unwrap();
+    window.open_permissions();
+    window.click(icon.x + 12.0, icon.y + 12.0);
+    assert!(is_closed(&window));
+    let card = window.open_permissions();
+    window.click(card.right() - 22.0, card.y + 24.0);
+    assert!(is_closed(&window));
+    window.open_permissions();
+    window.key(NamedKey::Escape);
+    assert!(is_closed(&window));
+    window.until_out(tab, "ready");
+    window.open_permissions();
+    window.click(TWO, TOP + 440.0);
+    assert!(is_closed(&window));
+    window.until_opened(&applications, "slack:two");
+
+    window.open_permissions();
+    window.view.set_window_focused(false);
+    assert!(is_closed(&window));
+    window.view.set_window_focused(true);
+    window.open_permissions();
+    window.view.resize(Size::new(820, 600), 1.0);
+    assert!(is_closed(&window));
+    window.view.resize(Size::new(800, 600), 1.0);
+
+    // Beside a sidebar over the page, which stays while it is open.
+    window.toggle_sidebar();
+    toggle_collapsed(&mut window);
+    window.view.pointer_moved(PointF::new(1.0, 60.0));
+    let card = window.open_permissions();
+    window
+        .view
+        .pointer_moved(PointF::new(card.right() - 4.0, card.y + 4.0));
+    assert!(window.view.external_protocol_indicator_rect().is_some());
+    window.key(NamedKey::Escape);
+    window.view.pointer_moved(PointF::new(500.0, 500.0));
+    assert_eq!(window.view.external_protocol_indicator_rect(), None);
+    toggle_collapsed(&mut window);
+    window.toggle_sidebar();
+
+    // Another tab has its own; so has another page.
+    window.open_permissions();
+    window.shortcut("t");
+    assert!(is_closed(&window));
+    assert_eq!(window.view.external_protocol_indicator_rect(), None);
+    window.view.activate(tab);
+    window.open_permissions();
+    window
+        .view
+        .update_contents(tab, |c, hosts| c.navigate(hosts, server.url("/blue")));
+    window.until_loaded();
+    assert!(is_closed(&window));
+    assert!(window.view.external_protocol_indicator_rect().is_some());
+    window.load("about:blank");
+    assert_eq!(window.view.external_protocol_indicator_rect(), None);
+    window.close();
+}
+
+/// One of the address field's bubbles at a time.
+#[test]
+fn a_bubble_takes_the_place_of_another() {
+    let page = "<!DOCTYPE html><style>html, body { margin: 0; height: 100% }
+          a { position: fixed; top: 420px; left: 20px; width: 100px; height: 40px }</style>
+        <a href='slack:one'></a><script>window.open('/blocked')</script>";
+    let (mut window, applications, _server) = Window::with_slack(Duration::ZERO);
+    let server = server(&[("/", page)]);
+    let tab = window.view.web_contents().tab();
+    window
+        .view
+        .update_contents(tab, |c, _| c.set_block_popups_override(Some(true)));
+    window.load(&server.url("/"));
+    window.always_open_in_slack(&applications);
+    let site = |url| browser::Site::of_url(&url::Url::parse(url).unwrap());
+    let here = window.view.web_contents().top_level_site().unwrap();
+    let settings = window.view.web_contents().content_settings().clone();
+    let allow = browser::StorageAccessDecision::Allow;
+    assert!(settings.set_storage_access(&site("https://idp.example"), &here, allow));
+    window.view.set_window_focused(true);
+
+    type Rect = fn(&BrowserView) -> Option<RectF>;
+    let icons: [Rect; 3] = [
+        BrowserView::popup_indicator_rect,
+        BrowserView::storage_access_indicator_rect,
+        BrowserView::external_protocol_indicator_rect,
+    ];
+    let cards: [Rect; 3] = [
+        BrowserView::popup_bubble_rect,
+        BrowserView::storage_access_bubble_rect,
+        BrowserView::external_protocol_bubble_rect,
+    ];
+    let open = |window: &Window| cards.map(|card| card(&window.view).is_some());
+    for (from, to) in [(0, 1), (1, 2), (2, 0), (0, 2), (2, 1), (1, 0)] {
+        for which in [from, to] {
+            let icon = icons[which](&window.view).expect("an icon");
+            window.click(icon.x + 12.0, icon.y + 12.0);
+            let card = cards[which](&window.view).expect("a card");
+            assert_eq!((card.right(), card.y), (icon.right(), icon.bottom() + 4.0));
+            assert_eq!(open(&window), [0, 1, 2].map(|one| one == which));
+        }
+        window.key(NamedKey::Escape);
+        assert_eq!(open(&window), [false; 3]);
+    }
+    // Storage Access's alone, which may ask something, waits for the user to
+    // come back.
+    for (which, icon) in icons.into_iter().enumerate() {
+        let icon = icon(&window.view).unwrap();
+        window.click(icon.x + 12.0, icon.y + 12.0);
+        window.view.set_window_focused(false);
+        assert_eq!(open(&window)[which], which == 1);
+        window.view.set_window_focused(true);
+        window.key(NamedKey::Escape);
+    }
+    window.close();
+}
+
 /// Nothing else may come that has the window look at its tab again.
 #[test]
 fn the_question_shows_as_the_browser_says_there_is_one() {
@@ -4506,7 +4693,7 @@ fn the_question_shows_as_the_browser_says_there_is_one() {
     window.click(ONE, TOP + 440.0);
     loop {
         let (tab, event) = window.host.recv_timeout(TIMEOUT).expect("it is asked");
-        let is_asked = matches!(event, ContentsEvent::ExternalProtocolDialogChanged);
+        let is_asked = matches!(event, ContentsEvent::ExternalProtocolStateChanged);
         window.view.on_contents_event(tab, event);
         if is_asked {
             break;

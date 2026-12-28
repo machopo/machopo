@@ -142,6 +142,13 @@ console 的三句：`Launched external handler for 'x:'.`、`Failed to launch 'x
 
 不放進現有的 (origin, setting) 表、把 setting 寫成 `external-protocol:slack`：不用 migration，但網頁給的字串變成設定名稱的一部分，氣泡列出清單時要拆字串。
 
+做 3b 時定的細節：
+
+- **誰能記**：文件自己的 origin，而且可信（Chromium 的 `MayRememberAllowDecisionsForThisOrigin`）。被 sandbox 的 iframe 沒有自己的 origin，卡片寫的是它的網址的網站，但不能記：沙盒裡的內容不該拿到那個網站的允許。
+- **圖示什麼時候出現**：目前這一頁每個 frame 的 origin，加上這一頁載入之後開過程式的網站，其中有記過的就出現。後者包含按卡片開的，不只「沒問就開」的：剛勾了一律允許，就看得到在哪裡收回。
+- **勾選框不受「剛出現時不收點擊」管**：只有按鈕受管，和 Chromium 一樣。勾了還要再按開啟才有作用。
+- **氣泡的文字**：Chromium 沒有對應的畫面，文字是自己寫的。標題「Opened in other apps without asking」，每一項「<origin> can open <scheme>: links」和「Remove」。
+
 ### 其他瀏覽器怎麼記
 
 2026-12-27 看的，Chromium 和 Firefox 是 `main` 的原始碼：
@@ -216,7 +223,7 @@ Chromium 看兩件事：最上層的 target 有沒有開了 `Page` 的連線（`
 - **輸入**：瀏覽器不顯示時，沒有東西蓋著網頁，輸入照樣交給它，script 繼續之後才收到。瀏覽器會顯示時照舊擋下。
 - **`unhandledPromptBehavior`**：收到下一個指令時對話框還開著，就照設定關掉它，需要通知的回 `unexpected alert open`。預設值現在就是規格的 `dismiss and notify`。
 - **WebDriver 的四個指令**：打進 `prompt` 的字由 machopodriver 記著，接受時經過 `Page.handleJavaScriptDialog` 的 `promptText` 一次給（chromedriver 一樣）。
-- **情境**：`wait-dialog "<文字>"`、`wait-dialog none`、`click-dialog ok`、`click-dialog cancel`。
+- **情境**：`wait-dialog "<文字>"`、`wait-dialog none`、`click-dialog ok`、`click-dialog cancel`、`click-dialog checkbox`。
   - 問的是使用者在視窗上看到的那一個（`Machopo.getDialog`），不是 CDP 的事件：情境要測的是卡片。外部網址的卡片也是同一個指令。只問 DevTools、沒有畫出來的不算。
   - 點的是按鈕的位置，和使用者一樣經過視窗。打字用原有的 `type`，因為文字框一出現就有焦點。
   - 對話框開著時網頁回答不了，所以 `click-dialog` 之後不能接 `wait-change`（它要先問點之前的樣子）。

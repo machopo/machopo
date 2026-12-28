@@ -95,7 +95,7 @@ test = ["cargo", "test", "-q", "-p", "ui", "--lib"]
 name = "other text is broken as the text before"
 file = "crates/ui/src/controls/paragraph.rs"
 from = '''        self.props = props.clone();
-        self.lines = None;'''
+        self.lines.clear();'''
 to = '''        self.props = props.clone();'''
 test = ["cargo", "test", "-q", "-p", "ui", "--lib"]
 
@@ -113,13 +113,6 @@ from = '''    fn hit_test(&self, _: PointF) -> bool {
         false'''
 to = '''    fn hit_test(&self, _: PointF) -> bool {
         true'''
-test = ["cargo", "test", "-q", "-p", "ui", "--lib"]
-
-[[mutant]]
-name = "lines broken for one width are kept for another"
-file = "crates/ui/src/controls/paragraph.rs"
-from = '''.is_none_or(|(kept, _)| *kept != width)'''
-to = '''.is_none()'''
 test = ["cargo", "test", "-q", "-p", "ui", "--lib"]
 
 [[mutant]]
@@ -603,9 +596,10 @@ test = ["cargo", "test", "-q", "-p", "shell", "--test", "it", "--", "browser_vie
 [[mutant]]
 name = "a dialog isn't drawn when it opens"
 file = "crates/shell/src/browser_view.rs"
-from = '''                if is_dialog_changed {
+from = '''                if is_shown_changed {
                     self.update();
-                }'''
+                }
+'''
 to = ''''''
 test = ["cargo", "test", "-q", "-p", "shell", "--test", "it", "--", "browser_view::a_dialog", "browser_view::a_prompts", "browser_view::the_address_field_gives", "browser_view::bubbles", "browser_view::every_tab", "browser_view::no_tab", "browser_view::a_page_beside"]
 

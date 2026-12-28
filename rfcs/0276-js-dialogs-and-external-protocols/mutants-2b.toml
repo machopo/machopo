@@ -164,15 +164,15 @@ test = ["cargo", "test", "-q", "-p", "shell", "--lib", "--", "automation::", "sc
 [[mutant]]
 name = "Cancel is OK"
 file = "crates/shell/src/scenario.rs"
-from = '''"cancel" => DialogButton::Cancel'''
-to = '''"cancel" => DialogButton::Ok'''
+from = '''"cancel" => DialogPart::Cancel'''
+to = '''"cancel" => DialogPart::Ok'''
 test = ["cargo", "test", "-q", "-p", "shell", "--lib", "--", "automation::", "scenario::"]
 
 [[mutant]]
 name = "OK is Cancel"
 file = "crates/shell/src/scenario.rs"
-from = '''"ok" => DialogButton::Ok'''
-to = '''"ok" => DialogButton::Cancel'''
+from = '''"ok" => DialogPart::Ok'''
+to = '''"ok" => DialogPart::Cancel'''
 test = ["cargo", "test", "-q", "-p", "shell", "--lib", "--", "automation::", "scenario::"]
 
 [[mutant]]
@@ -208,29 +208,29 @@ test = ["cargo", "test", "-q", "-p", "shell", "--lib", "--", "automation::", "sc
 [[mutant]]
 name = "OK's click is Cancel's"
 file = "crates/shell/src/automation.rs"
-from = '''DialogButton::Ok => Some(dialog.ok)'''
-to = '''DialogButton::Ok => dialog.cancel'''
+from = '''DialogPart::Ok => Some(dialog.ok)'''
+to = '''DialogPart::Ok => dialog.cancel'''
 test = ["cargo", "test", "-q", "-p", "shell", "--lib", "--", "automation::", "scenario::"]
 
 [[mutant]]
 name = "Cancel's click is OK's"
 file = "crates/shell/src/automation.rs"
-from = '''DialogButton::Cancel => dialog.cancel'''
-to = '''DialogButton::Cancel => Some(dialog.ok)'''
+from = '''DialogPart::Cancel => dialog.cancel'''
+to = '''DialogPart::Cancel => Some(dialog.ok)'''
 test = ["cargo", "test", "-q", "-p", "shell", "--lib", "--", "automation::", "scenario::"]
 
 [[mutant]]
 name = "the click is at the button's left"
 file = "crates/shell/src/automation.rs"
-from = '''button.x + button.width / 2.0'''
-to = '''button.x'''
+from = '''part.x + part.width / 2.0'''
+to = '''part.x'''
 test = ["cargo", "test", "-q", "-p", "shell", "--lib", "--", "automation::", "scenario::"]
 
 [[mutant]]
 name = "the click is at the button's top"
 file = "crates/shell/src/automation.rs"
-from = '''button.y + button.height / 2.0'''
-to = '''button.y'''
+from = '''part.y + part.height / 2.0'''
+to = '''part.y'''
 test = ["cargo", "test", "-q", "-p", "shell", "--lib", "--", "automation::", "scenario::"]
 
 [[mutant]]

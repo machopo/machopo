@@ -2,34 +2,22 @@
 //! bubble (Chromium's `StorageAccessIconView` and
 //! `StorageAccessBubbleContents`).
 //!
-//! Both the trailing `24x24` omnibox button and the floating bubble live in
-//! `Chrome`'s `ViewTree`, sharing geometry and theme tokens with
-//! [`crate::popup_bubble`]: the button sits beside the popup indicator inside
-//! [`crate::omnibox::Omnibox`], and the bubble is an out-of-flow
-//! (`Position::Absolute`) root-level subtree with `paints_to_layer() == true`
-//! lifted above the web view surface and floating sidebar.
+//! Their button and frame are the other bubbles' too ([`crate::bubble`]).
 
 use browser::StorageAccessPromptResponse;
 use compositor_paint::{DisplayItemList, PaintFlags, PaintOp};
 use gfx::{Color, PointF, RRectF, RectF, SizeF};
 use ui::taffy::prelude::{auto, length};
-use ui::taffy::{
-    AlignItems, AvailableSpace, FlexDirection, JustifyContent, Overflow, Point, Position, Rect,
-    Size, Style,
-};
+use ui::taffy::{AlignItems, FlexDirection, JustifyContent, Overflow, Point, Size, Style};
 use ui::{
-    CloseButton, CloseButtonProps, Component, CreateCtx, Cursor, Element, EventCtx, Handled,
-    LabelStyle, MeasureCtx, PaintCtx, PointerButton, PointerEvent, ScrollView, Separator,
-    TextContexts, TextLine, Title, TitleProps, View,
+    Component, CreateCtx, Cursor, Element, EventCtx, Handled, LabelStyle, PaintCtx, PointerButton,
+    PointerEvent, ScrollView, Separator, TextContexts, TextLine, View,
 };
 
-use crate::card::{SHADOW_MARGIN, card_rect, paint_card};
+use crate::bubble::{self, CardPlace, Indicator, fixed_row_style};
 use crate::chrome::{BrowserUi, UiMessage};
-use crate::popup_bubble::OUTER_WIDTH;
-use crate::theme::{ColorToken, SizeToken};
+use crate::theme::{BrowserTheme, ColorToken};
 
-const CARD_PADDING: f32 = 12.0;
-const HEADER_HEIGHT: f32 = 24.0;
 const CLOSE_SIZE: f32 = 20.0;
 const SITE_LINE_HEIGHT: f32 = 20.0;
 const NOTE_HEIGHT: f32 = 18.0;
@@ -38,7 +26,6 @@ const ACTION_BTN_WIDTH: f32 = 76.0;
 const ENTRY_ROW_HEIGHT: f32 = 28.0;
 const TOGGLE_PILL_WIDTH: f32 = 72.0;
 const TOGGLE_PILL_HEIGHT: f32 = 22.0;
-const SECTION_GAP: f32 = 8.0;
 const ROW_RADIUS: f32 = 6.0;
 const FADE_WIDTH: f32 = 20.0;
 const FADE_STEPS: u8 = 8;
@@ -56,7 +43,7 @@ pub enum StorageAccessIndicator {
 }
 
 /// One persisted Allow/Deny entry shown in the manage list of
-/// [`StorageAccessBubble`].
+/// [`StorageAccessBubbleState`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StorageAccessGrantEntry {
     /// Serialized schemeful embedded site (e.g. `"https://idp.example"`).
@@ -74,68 +61,14 @@ pub struct StorageAccessBubbleState {
     pub pending: Option<String>,
     /// Stored Allow/Deny entries under `top_level_site` for management/revocation.
     pub entries: Vec<StorageAccessGrantEntry>,
-    /// Top-left corner of the visible card in window CSS px.
-    pub card_origin: PointF,
-    /// Maximum visible card height clamped to the remaining window height.
-    pub card_max_height: f32,
+    /// Where its card is.
+    pub place: CardPlace,
 }
 
-/// Props for [`StorageAccessButton`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct StorageAccessButtonProps {
-    pub indicator: StorageAccessIndicator,
-    pub active: bool,
-}
+impl Indicator for StorageAccessIndicator {
+    const ON_PRESS: UiMessage = UiMessage::OpenStorageAccessBubble;
 
-/// Trailing `24x24` omnibox button showing Storage Access prompt or active
-/// grant management status.
-pub struct StorageAccessButton {
-    props: StorageAccessButtonProps,
-    hovered: bool,
-}
-
-impl Component<BrowserUi> for StorageAccessButton {
-    type Props = StorageAccessButtonProps;
-
-    fn create(props: &StorageAccessButtonProps, _: &mut CreateCtx<'_, BrowserUi>) -> Self {
-        Self {
-            props: *props,
-            hovered: false,
-        }
-    }
-
-    fn set_props(&mut self, props: &StorageAccessButtonProps, ctx: &mut EventCtx<'_, BrowserUi>) {
-        if self.props != *props {
-            self.props = *props;
-            ctx.request_paint();
-        }
-    }
-}
-
-impl View<BrowserUi> for StorageAccessButton {
-    fn measure(
-        &mut self,
-        ctx: &mut MeasureCtx<'_, BrowserUi>,
-        _: Size<Option<f32>>,
-        _: Size<AvailableSpace>,
-    ) -> SizeF {
-        let size = ctx.theme().size(SizeToken::OmniboxActionButton);
-        SizeF::new(size, size)
-    }
-
-    fn paint(&mut self, ctx: &mut PaintCtx<'_, BrowserUi>, list: &mut DisplayItemList) {
-        let size = ctx.size();
-        let rect = RectF::from_size(size);
-        let theme = ctx.theme();
-        if self.hovered || self.props.active {
-            list.push(
-                PaintOp::DrawRRect {
-                    rrect: RRectF::uniform(rect, rect.width / 2.0),
-                    flags: PaintFlags::fill(theme.color(ColorToken::ButtonHover)),
-                },
-                Some(rect),
-            );
-        }
+    fn paint(self, size: SizeF, theme: &BrowserTheme, list: &mut DisplayItemList) {
         // Stylized horizontal key (`14x8` centered in `24x24`): circular bow on
         // the left, shaft extending right, and two teeth pointing down.
         let icon_color = theme.color(ColorToken::Icon);
@@ -163,7 +96,7 @@ impl View<BrowserUi> for StorageAccessButton {
                 flags: PaintFlags::stroke(icon_color, 1.5),
             });
         }
-        if self.props.indicator == StorageAccessIndicator::Prompting {
+        if self == StorageAccessIndicator::Prompting {
             // Accent notification dot at the bottom-right corner while a prompt
             // awaits user response.
             let r = 3.5;
@@ -179,34 +112,6 @@ impl View<BrowserUi> for StorageAccessButton {
             );
         }
     }
-
-    fn on_pointer(&mut self, ctx: &mut EventCtx<'_, BrowserUi>, event: &PointerEvent) -> Handled {
-        match *event {
-            PointerEvent::Down {
-                button: PointerButton::Primary,
-                ..
-            } => {
-                ctx.submit(UiMessage::ToggleStorageAccessBubble);
-                Handled::Yes
-            }
-            PointerEvent::Up {
-                button: PointerButton::Primary,
-                ..
-            } => Handled::Yes,
-            _ => Handled::No,
-        }
-    }
-
-    fn on_hover(&mut self, ctx: &mut EventCtx<'_, BrowserUi>, hovered: bool) {
-        if self.hovered != hovered {
-            self.hovered = hovered;
-            ctx.request_paint();
-        }
-    }
-
-    fn cursor(&self, _: PointF) -> Cursor {
-        Cursor::Default
-    }
 }
 
 /// Builds the floating `Position::Absolute` Storage Access bubble element to
@@ -217,69 +122,11 @@ pub fn describe_bubble(state: &StorageAccessBubbleState) -> Element<BrowserUi> {
     } else {
         "Third-party cookies"
     };
-    let header = Element::container()
-        .style(Style {
-            flex_direction: FlexDirection::Row,
-            flex_shrink: 0.0,
-            align_items: AlignItems::CENTER,
-            justify_content: JustifyContent::SPACE_BETWEEN,
-            size: Size {
-                width: auto(),
-                height: length(HEADER_HEIGHT),
-            },
-            ..Style::default()
-        })
-        .child(
-            Element::new::<Title>(TitleProps {
-                text: title_text.to_owned(),
-            })
-            .style(Style {
-                flex_grow: 1.0,
-                flex_shrink: 1.0,
-                min_size: Size {
-                    width: length(0.0),
-                    height: length(HEADER_HEIGHT),
-                },
-                ..Style::default()
-            }),
-        )
-        .child(
-            Element::new::<CloseButton<UiMessage>>(CloseButtonProps {
-                on_press: UiMessage::CloseStorageAccessBubble,
-            })
-            .name("storage-access-bubble-close")
-            .style(Style {
-                flex_shrink: 0.0,
-                size: Size {
-                    width: length(CLOSE_SIZE),
-                    height: length(CLOSE_SIZE),
-                },
-                ..Style::default()
-            }),
-        );
-
-    let mut content = Element::container()
-        .style(Style {
-            flex_direction: FlexDirection::Column,
-            flex_grow: 1.0,
-            flex_shrink: 1.0,
-            min_size: Size {
-                width: length(0.0),
-                height: length(0.0),
-            },
-            padding: Rect {
-                left: length(CARD_PADDING),
-                right: length(CARD_PADDING),
-                top: length(CARD_PADDING),
-                bottom: length(CARD_PADDING),
-            },
-            gap: Size {
-                width: length(0.0),
-                height: length(SECTION_GAP),
-            },
-            ..Style::default()
-        })
-        .child(header);
+    let mut content = bubble::content(
+        title_text,
+        "storage-access-bubble-close",
+        UiMessage::CloseStorageAccessBubble,
+    );
 
     if let Some(embedded_site) = &state.pending {
         let prompt_body = Element::container()
@@ -473,93 +320,7 @@ pub fn describe_bubble(state: &StorageAccessBubbleState) -> Element<BrowserUi> {
         content = content.child(list);
     }
 
-    let outer_max_height = state.card_max_height + 2.0 * SHADOW_MARGIN;
-    Element::new::<StorageAccessBubble>(())
-        .name("storage-access-bubble")
-        .style(Style {
-            position: Position::Absolute,
-            flex_direction: FlexDirection::Column,
-            inset: Rect {
-                left: length(state.card_origin.x - SHADOW_MARGIN),
-                top: length(state.card_origin.y - SHADOW_MARGIN),
-                right: auto(),
-                bottom: auto(),
-            },
-            padding: Rect {
-                left: length(SHADOW_MARGIN),
-                right: length(SHADOW_MARGIN),
-                top: length(SHADOW_MARGIN),
-                bottom: length(SHADOW_MARGIN),
-            },
-            size: Size {
-                width: length(OUTER_WIDTH),
-                height: auto(),
-            },
-            max_size: Size {
-                width: auto(),
-                height: length(outer_max_height),
-            },
-            ..Style::default()
-        })
-        .child(content)
-}
-
-fn fixed_row_style(height: f32) -> Style {
-    Style {
-        flex_shrink: 0.0,
-        size: Size {
-            width: auto(),
-            height: length(height),
-        },
-        ..Style::default()
-    }
-}
-
-/// Root container of the floating Storage Access bubble: paints outer drop
-/// shadow, rounded card surface, and border in its own layer
-/// (`paints_to_layer() == true`).
-pub struct StorageAccessBubble {
-    size: SizeF,
-}
-
-impl Component<BrowserUi> for StorageAccessBubble {
-    type Props = ();
-
-    fn create(_: &(), _: &mut CreateCtx<'_, BrowserUi>) -> Self {
-        Self {
-            size: SizeF::default(),
-        }
-    }
-
-    fn set_props(&mut self, _: &(), _: &mut EventCtx<'_, BrowserUi>) {}
-}
-
-impl View<BrowserUi> for StorageAccessBubble {
-    fn on_layout(&mut self, ctx: &mut EventCtx<'_, BrowserUi>) {
-        self.size = ctx.size();
-    }
-
-    fn paints_to_layer(&self) -> bool {
-        true
-    }
-
-    fn hit_test(&self, point: PointF) -> bool {
-        card_rect(self.size).contains(point)
-    }
-
-    fn paint(&mut self, ctx: &mut PaintCtx<'_, BrowserUi>, list: &mut DisplayItemList) {
-        paint_card(ctx, list);
-    }
-
-    fn on_pointer(&mut self, _: &mut EventCtx<'_, BrowserUi>, event: &PointerEvent) -> Handled {
-        match event {
-            PointerEvent::Down {
-                button: PointerButton::Primary,
-                ..
-            } => Handled::Yes,
-            _ => Handled::No,
-        }
-    }
+    bubble::describe("storage-access-bubble", state.place, content)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1007,11 +768,12 @@ fn paint_faded_label(
 
 #[cfg(test)]
 mod tests {
-    use ui::{Clipboard, Modifiers, ViewTree};
+    use ui::{Clipboard, CloseButton, Modifiers, ViewTree};
 
     use super::*;
+    use crate::bubble::CARD_WIDTH;
     use crate::chrome::{Chrome, UiLayout, UiState};
-    use crate::popup_bubble::{CARD_WIDTH, PopupIndicator};
+    use crate::popup_bubble::PopupIndicator;
     use crate::theme::{BrowserTheme, ColorMode};
 
     struct NoClipboard;
@@ -1071,12 +833,12 @@ mod tests {
             );
             assert_eq!(chrome.tree.cursor(center(sa_btn)), Cursor::Default);
 
-            // Clicking emits ToggleStorageAccessBubble without focusing omnibox.
+            // Clicking emits OpenStorageAccessBubble without focusing omnibox.
             click(&mut chrome.tree, center(sa_btn));
             assert!(!chrome.omnibox_focused());
             assert_eq!(
                 chrome.tree.take_messages(),
-                [UiMessage::ToggleStorageAccessBubble]
+                [UiMessage::OpenStorageAccessBubble]
             );
 
             // Prompting state paints accent notification dot; Active state omits it.
@@ -1125,8 +887,10 @@ mod tests {
                     allowed: false,
                 },
             ],
-            card_origin: PointF::new(470.0, 70.0),
-            card_max_height: 300.0,
+            place: CardPlace {
+                origin: PointF::new(470.0, 70.0),
+                max_height: 300.0,
+            },
         };
         chrome.update(UiState {
             width: 800.0,

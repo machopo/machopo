@@ -1,0 +1,672 @@
+# What the user says once, for good: a site may have another program open its
+# URLs; the checkbox on the card, and the address field's icon and bubble
+# that take it back (step 3b).
+test = ["cargo", "test", "-q", "-p", "browser", "--test", "it", "--", "external_protocols"]
+timeout = 300
+
+[[mutant]]
+name = "allowed one program, allowed all"
+file = "crates/browser/src/content_settings.rs"
+from = '''.is_some_and(|schemes| schemes.contains(scheme))'''
+to = '''.is_some()'''
+test = ["cargo", "test", "-q", "-p", "browser", "--lib", "--", "external_protocol"]
+
+[[mutant]]
+name = "a site anybody can speak for is remembered"
+file = "crates/browser/src/content_settings.rs"
+from = '''        if !site::is_potentially_trustworthy_origin(origin) {
+            return false;
+        }'''
+to = ''''''
+test = ["cargo", "test", "-q", "-p", "browser", "--lib", "--", "external_protocol"]
+
+[[mutant]]
+name = "all of a site is taken back at once"
+file = "crates/browser/src/content_settings.rs"
+from = '''let removed = schemes.remove(scheme);'''
+to = '''let removed = schemes.remove(scheme);
+            schemes.clear();'''
+test = ["cargo", "test", "-q", "-p", "browser", "--lib", "--", "external_protocol"]
+
+[[mutant]]
+name = "nothing is taken back"
+file = "crates/browser/src/content_settings.rs"
+from = '''let removed = schemes.remove(scheme);'''
+to = '''let removed = schemes.contains(scheme);'''
+test = ["cargo", "test", "-q", "-p", "browser", "--lib", "--", "external_protocol"]
+
+[[mutant]]
+name = "the listed are sorted backwards"
+file = "crates/browser/src/content_settings.rs"
+from = '''found.sort_by(|(a, ..), (b, ..)| a.cmp(b));'''
+to = '''found.sort_by(|(a, ..), (b, ..)| b.cmp(a));'''
+test = ["cargo", "test", "-q", "-p", "browser", "--lib", "--", "external_protocol"]
+
+[[mutant]]
+name = "a site is listed for each of its frames"
+file = "crates/browser/src/content_settings.rs"
+from = '''let origins: HashSet<&url::Origin> = origins.into_iter().collect();'''
+to = '''let origins: Vec<&url::Origin> = origins.into_iter().collect();'''
+test = ["cargo", "test", "-q", "-p", "browser", "--lib", "--", "external_protocol"]
+
+[[mutant]]
+name = "nothing is read back"
+file = "crates/browser/src/content_settings.rs"
+from = '''allowed.entry(url.origin()).or_default().insert(scheme);'''
+to = '''allowed.entry(url::Origin::new_opaque()).or_default().insert(scheme);'''
+test = ["cargo", "test", "-q", "-p", "browser", "--lib", "--", "external_protocol"]
+
+[[mutant]]
+name = "what is allowed is deleted from the disk"
+file = "crates/browser/src/content_settings.rs"
+from = '''            } => {
+                let statement = if allow {'''
+to = '''            } => {
+                let statement = if !allow {'''
+test = ["cargo", "test", "-q", "-p", "browser", "--lib", "--", "external_protocol"]
+
+[[mutant]]
+name = "taking one back takes all from the disk"
+file = "crates/browser/src/content_settings.rs"
+from = '''"DELETE FROM external_protocols WHERE origin = ?1 AND scheme = ?2"'''
+to = '''"DELETE FROM external_protocols WHERE origin = ?1 OR scheme = ?2"'''
+test = ["cargo", "test", "-q", "-p", "browser", "--lib", "--", "external_protocol"]
+
+[[mutant]]
+name = "the disk hears of nothing"
+file = "crates/browser/src/content_settings.rs"
+from = '''        if changed
+            && let Some(writer) = &self.shared.writer
+            && let Some(to_thread) = &writer.to_thread
+            && let Err(error) = to_thread.send(WriteTask::SetExternalProtocol {'''
+to = '''        if false && changed
+            && let Some(writer) = &self.shared.writer
+            && let Some(to_thread) = &writer.to_thread
+            && let Err(error) = to_thread.send(WriteTask::SetExternalProtocol {'''
+test = ["cargo", "test", "-q", "-p", "browser", "--lib", "--", "external_protocol"]
+
+[[mutant]]
+name = "any site named can be remembered"
+file = "crates/browser/src/external_protocol_handler.rs"
+from = '''can_be_remembered: request.remembered_of.is_some(),'''
+to = '''can_be_remembered: request.origin.is_some(),'''
+
+[[mutant]]
+name = "none can be"
+file = "crates/browser/src/external_protocol_handler.rs"
+from = '''can_be_remembered: request.remembered_of.is_some(),'''
+to = '''can_be_remembered: false,'''
+
+[[mutant]]
+name = "an http site has the checkbox"
+file = "crates/browser/src/web_contents.rs"
+from = '''.filter(|origin| site::is_potentially_trustworthy_origin(origin))
+            .cloned();'''
+to = '''.filter(|origin| origin.is_tuple())
+            .cloned();'''
+
+[[mutant]]
+name = "a sandboxed frame is its site"
+file = "crates/browser/src/web_contents.rs"
+from = '''            origin,
+            remembered_of,
+            reporter,'''
+to = '''            origin.clone(),
+            origin,
+            reporter,'''
+
+[[mutant]]
+name = "what is allowed is asked about"
+file = "crates/browser/src/web_contents.rs"
+from = '''block_state == BlockState::Ask && !is_allowed,'''
+to = '''block_state == BlockState::Ask,'''
+
+[[mutant]]
+name = "all are asked about but what is allowed"
+file = "crates/browser/src/web_contents.rs"
+from = '''block_state == BlockState::Ask && !is_allowed,'''
+to = '''!is_allowed,'''
+
+[[mutant]]
+name = "nobody is asked"
+file = "crates/browser/src/web_contents.rs"
+from = '''block_state == BlockState::Ask && !is_allowed,'''
+to = '''false,'''
+
+[[mutant]]
+name = "opened once, always opened"
+file = "crates/browser/src/web_contents.rs"
+from = '''if always && let Some(origin) = request.remembered_of.clone() {'''
+to = '''if let Some(origin) = request.remembered_of.clone() {'''
+
+[[mutant]]
+name = "always is once"
+file = "crates/browser/src/web_contents.rs"
+from = '''if always && let Some(origin) = request.remembered_of.clone() {'''
+to = '''if !always && let Some(origin) = request.remembered_of.clone() {'''
+
+[[mutant]]
+name = "Cancel is remembered"
+file = "crates/browser/src/web_contents.rs"
+from = '''            ExternalProtocolReply::Cancel => {
+'''
+to = '''            ExternalProtocolReply::Cancel => {
+                if let Some(origin) = request.remembered_of { let scheme = request.scheme; self.partition.content_settings().set_external_protocol_allowed(&ExternalProtocolPermission { origin, scheme }, true); }
+'''
+
+[[mutant]]
+name = "Cancel opens it"
+file = "crates/browser/src/web_contents.rs"
+from = '''            ExternalProtocolReply::Cancel => {
+'''
+to = '''            ExternalProtocolReply::Cancel => {
+                self.launch(hosts, request);
+'''
+
+[[mutant]]
+name = "Open does not"
+file = "crates/browser/src/web_contents.rs"
+from = '''                }
+                self.launch(hosts, request);
+            }
+            ExternalProtocolReply::Cancel'''
+to = '''                }
+            }
+            ExternalProtocolReply::Cancel'''
+
+[[mutant]]
+name = "nobody hears that it is canceled"
+file = "crates/browser/src/web_contents.rs"
+from = '''            ExternalProtocolReply::Cancel => {
+                self.post(ContentsEvent::ExternalProtocolStateChanged);
+'''
+to = '''            ExternalProtocolReply::Cancel => {
+'''
+
+[[mutant]]
+name = "nobody hears that one was opened"
+file = "crates/browser/src/web_contents.rs"
+from = '''            .extend(request.remembered_of);
+        self.post(ContentsEvent::ExternalProtocolStateChanged);
+'''
+to = '''            .extend(request.remembered_of);
+'''
+
+[[mutant]]
+name = "a site not in the page is not listed"
+file = "crates/browser/src/web_contents.rs"
+from = '''        self.external_protocols
+            .launched_for
+            .extend(request.remembered_of);
+'''
+to = ''''''
+
+[[mutant]]
+name = "the next page lists it too"
+file = "crates/browser/src/web_contents.rs"
+from = '''                    self.external_protocols.launched_for.clear();
+'''
+to = ''''''
+
+[[mutant]]
+name = "a crashed page has permissions"
+file = "crates/browser/src/web_contents.rs"
+from = '''    pub fn external_protocol_permissions(&self) -> Vec<ExternalProtocolPermission> {
+        if self.is_crashed() {'''
+to = '''    pub fn external_protocol_permissions(&self) -> Vec<ExternalProtocolPermission> {
+        if false {'''
+
+[[mutant]]
+name = "the sites in the page are not listed"
+file = "crates/browser/src/web_contents.rs"
+from = '''.external_protocols_allowed_to(self.frame_tree.origins().chain(launched_for))'''
+to = '''.external_protocols_allowed_to(launched_for)'''
+
+[[mutant]]
+name = "the frames are not"
+file = "crates/browser/src/web_contents.rs"
+from = '''.external_protocols_allowed_to(self.frame_tree.origins().chain(launched_for))'''
+to = '''.external_protocols_allowed_to(self.frame_tree.origins().take(1).chain(launched_for))'''
+
+[[mutant]]
+name = "lines broken for one width are kept for another"
+file = "crates/ui/src/controls/paragraph.rs"
+from = '''self.0.take().filter(|(kept, _)| *kept == width)'''
+to = '''self.0.take()'''
+test = ["cargo", "test", "-q", "-p", "ui", "--lib", "--", "controls"]
+
+[[mutant]]
+name = "a checkbox keeps the lines of the text before"
+file = "crates/ui/src/controls/checkbox.rs"
+from = '''            self.lines.clear();
+'''
+to = ''''''
+test = ["cargo", "test", "-q", "-p", "ui", "--lib", "--", "controls"]
+
+[[mutant]]
+name = "a checkbox is as wide as its text without the box"
+file = "crates/ui/src/controls/checkbox.rs"
+from = '''let width = room_for_lines(known, available) - TEXT_LEFT;'''
+to = '''let width = room_for_lines(known, available);'''
+test = ["cargo", "test", "-q", "-p", "ui", "--lib", "--", "controls"]
+
+[[mutant]]
+name = "a checkbox is one line high"
+file = "crates/ui/src/controls/checkbox.rs"
+from = '''SizeF::new(TEXT_LEFT + widest.ceil(), height + 2.0 * PADDING)'''
+to = '''SizeF::new(TEXT_LEFT + widest.ceil(), height.min(LINE_HEIGHT) + 2.0 * PADDING)'''
+test = ["cargo", "test", "-q", "-p", "ui", "--lib", "--", "controls"]
+
+[[mutant]]
+name = "its lines are one over the other"
+file = "crates/ui/src/controls/checkbox.rs"
+from = '''            top += LINE_HEIGHT;
+'''
+to = ''''''
+test = ["cargo", "test", "-q", "-p", "ui", "--lib", "--", "controls"]
+
+[[mutant]]
+name = "its text is drawn as wide as all of it"
+file = "crates/ui/src/controls/checkbox.rs"
+from = '''let width = area.width - TEXT_LEFT;'''
+to = '''let width = area.width + TEXT_LEFT;'''
+test = ["cargo", "test", "-q", "-p", "ui", "--lib", "--", "controls"]
+
+[[mutant]]
+name = "the box is in the middle of all lines"
+file = "crates/ui/src/controls/checkbox.rs"
+from = '''let top = PADDING + ((LINE_HEIGHT - BOX_SIZE) / 2.0).round();'''
+to = '''let top = ((area.height - BOX_SIZE) / 2.0).round();'''
+test = ["cargo", "test", "-q", "-p", "ui", "--lib", "--", "controls"]
+
+[[mutant]]
+name = "the checkbox is checked at first"
+file = "crates/shell/src/dialog.rs"
+from = '''            checked: false,
+'''
+to = '''            checked: true,
+'''
+test = ["cargo", "test", "-q", "-p", "shell", "--lib", "--", "bubble", "dialog", "automation::", "scenario::"]
+
+[[mutant]]
+name = "all of the row is the checkbox"
+file = "crates/shell/src/dialog.rs"
+from = '''            align_self: Some(AlignItems::START),
+'''
+to = ''''''
+test = ["cargo", "test", "-q", "-p", "shell", "--lib", "--", "bubble", "dialog", "automation::", "scenario::"]
+
+[[mutant]]
+name = "the checkbox is under the buttons"
+file = "crates/shell/src/dialog.rs"
+from = '''        .children(checkbox)
+        .child(buttons)'''
+to = '''        .child(buttons)
+        .children(checkbox)'''
+test = ["cargo", "test", "-q", "-p", "shell", "--lib", "--", "bubble", "dialog", "automation::", "scenario::"]
+
+[[mutant]]
+name = "the checkbox for all"
+file = "crates/shell/src/external_protocol_dialog.rs"
+from = '''site.as_ref().filter(|_| dialog.can_be_remembered)'''
+to = '''site.as_ref()'''
+test = ["cargo", "test", "-q", "-p", "shell", "--lib", "--", "bubble", "dialog", "automation::", "scenario::"]
+
+[[mutant]]
+name = "the checkbox for none"
+file = "crates/shell/src/external_protocol_dialog.rs"
+from = '''site.as_ref().filter(|_| dialog.can_be_remembered)'''
+to = '''site.as_ref().filter(|_| false)'''
+test = ["cargo", "test", "-q", "-p", "shell", "--lib", "--", "bubble", "dialog", "automation::", "scenario::"]
+
+[[mutant]]
+name = "it is always checked"
+file = "crates/shell/src/chrome.rs"
+from = '''checkbox.is_some_and(Checkbox::is_checked)'''
+to = '''checkbox.is_some()'''
+test = ["cargo", "test", "-q", "-p", "shell", "--lib", "--", "bubble", "dialog", "automation::", "scenario::"]
+
+[[mutant]]
+name = "another bubble has the views of the one before"
+file = "crates/shell/src/bubble.rs"
+from = '''        .key(name)
+'''
+to = ''''''
+test = ["cargo", "test", "-q", "-p", "shell", "--lib", "--", "bubble", "dialog", "automation::", "scenario::"]
+
+[[mutant]]
+name = "the card is on the left"
+file = "crates/shell/src/bubble.rs"
+from = '''let x = (anchor.right() - CARD_WIDTH).clamp(WINDOW_MARGIN, max_x);'''
+to = '''let x = WINDOW_MARGIN.min(max_x);'''
+test = ["cargo", "test", "-q", "-p", "shell", "--lib", "--", "bubble", "dialog", "automation::", "scenario::"]
+
+[[mutant]]
+name = "the card is as high as it may be in any window"
+file = "crates/shell/src/bubble.rs"
+from = '''max_height: CARD_MAX_HEIGHT.min(room),'''
+to = '''max_height: CARD_MAX_HEIGHT.max(room),'''
+test = ["cargo", "test", "-q", "-p", "shell", "--lib", "--", "bubble", "dialog", "automation::", "scenario::"]
+
+[[mutant]]
+name = "an icon looks the same with its bubble open"
+file = "crates/shell/src/bubble.rs"
+from = '''if self.hovered || self.props.active {'''
+to = '''if self.hovered {'''
+test = ["cargo", "test", "-q", "-p", "shell", "--lib", "--", "bubble", "dialog", "automation::", "scenario::"]
+
+[[mutant]]
+name = "an icon asks for nothing"
+file = "crates/shell/src/bubble.rs"
+from = '''                ctx.submit(I::ON_PRESS);
+'''
+to = ''''''
+test = ["cargo", "test", "-q", "-p", "shell", "--lib", "--", "bubble", "dialog", "automation::", "scenario::"]
+
+[[mutant]]
+name = "what is under the card is pressed"
+file = "crates/shell/src/bubble.rs"
+from = '''card_rect(self.size).contains(point)'''
+to = '''card_rect(self.size).contains(point) && false'''
+test = ["cargo", "test", "-q", "-p", "shell", "--lib", "--", "bubble", "dialog", "automation::", "scenario::"]
+
+[[mutant]]
+name = "the card is not drawn"
+file = "crates/shell/src/bubble.rs"
+from = '''        paint_card(ctx, list);
+'''
+to = ''''''
+test = ["cargo", "test", "-q", "-p", "shell", "--test", "it", "--", "a_site_asked_about", "the_bubble_of", "a_bubble_takes", "popup_blocker", "the_question_shows", "another_program", "a_press_right_after"]
+
+[[mutant]]
+name = "a row says no site"
+file = "crates/shell/src/external_protocol_bubble.rs"
+from = '''format!("{origin} can open {scheme}: links")'''
+to = '''format!("{scheme}: links")'''
+test = ["cargo", "test", "-q", "-p", "shell", "--lib", "--", "bubble", "dialog", "automation::", "scenario::"]
+
+[[mutant]]
+name = "a row says no scheme"
+file = "crates/shell/src/external_protocol_bubble.rs"
+from = '''format!("{origin} can open {scheme}: links")'''
+to = '''format!("{origin} can open links")'''
+test = ["cargo", "test", "-q", "-p", "shell", "--lib", "--", "bubble", "dialog", "automation::", "scenario::"]
+
+[[mutant]]
+name = "each button takes the first back"
+file = "crates/shell/src/external_protocol_bubble.rs"
+from = '''UiMessage::DisallowExternalProtocol(permission.clone())'''
+to = '''UiMessage::DisallowExternalProtocol(state.permissions[0].clone())'''
+test = ["cargo", "test", "-q", "-p", "shell", "--lib", "--", "bubble", "dialog", "automation::", "scenario::"]
+
+[[mutant]]
+name = "keys are macOS's everywhere"
+file = "crates/shell/src/external_protocol_bubble.rs"
+from = '''            mac,
+            on_press'''
+to = '''            mac: true,
+            on_press'''
+test = ["cargo", "test", "-q", "-p", "shell", "--lib", "--", "bubble", "dialog", "automation::", "scenario::"]
+
+[[mutant]]
+name = "keys are the others' on macOS"
+file = "crates/shell/src/external_protocol_bubble.rs"
+from = '''            mac,
+            on_press'''
+to = '''            mac: false,
+            on_press'''
+test = ["cargo", "test", "-q", "-p", "shell", "--lib", "--", "bubble", "dialog", "automation::", "scenario::"]
+
+[[mutant]]
+name = "the list is as high as it is"
+file = "crates/shell/src/external_protocol_bubble.rs"
+from = '''        .style(Style {
+            flex_direction: FlexDirection::Column,
+            flex_shrink: 1.0,'''
+to = '''        .style(Style {
+            flex_direction: FlexDirection::Column,
+            flex_shrink: 0.0,'''
+test = ["cargo", "test", "-q", "-p", "shell", "--lib", "--", "bubble", "dialog", "automation::", "scenario::"]
+
+[[mutant]]
+name = "its close button closes nothing"
+file = "crates/shell/src/external_protocol_bubble.rs"
+from = '''UiMessage::CloseExternalProtocolBubble,
+    )'''
+to = '''UiMessage::OpenExternalProtocolBubble,
+    )'''
+test = ["cargo", "test", "-q", "-p", "shell", "--lib", "--", "bubble", "dialog", "automation::", "scenario::"]
+
+[[mutant]]
+name = "its icon is the popup blocker's"
+file = "crates/shell/src/external_protocol_bubble.rs"
+from = '''const ON_PRESS: UiMessage = UiMessage::OpenExternalProtocolBubble;'''
+to = '''const ON_PRESS: UiMessage = UiMessage::OpenPopupBubble;'''
+test = ["cargo", "test", "-q", "-p", "shell", "--lib", "--", "bubble", "dialog", "automation::", "scenario::"]
+
+[[mutant]]
+name = "its icon has no arrow"
+file = "crates/shell/src/external_protocol_bubble.rs"
+from = '''for line in [&edge[..], &shaft, &head] {'''
+to = '''for line in [&edge[..]] {'''
+test = ["cargo", "test", "-q", "-p", "shell", "--lib", "--", "bubble", "dialog", "automation::", "scenario::"]
+
+[[mutant]]
+name = "its icon is always there"
+file = "crates/shell/src/chrome.rs"
+from = '''state.external_protocol_indicator.then(|| {'''
+to = '''true.then(|| {'''
+test = ["cargo", "test", "-q", "-p", "shell", "--lib", "--", "bubble", "dialog", "automation::", "scenario::"]
+
+[[mutant]]
+name = "its icon is the last"
+file = "crates/shell/src/chrome.rs"
+from = '''[external_protocol, storage_access, popup]'''
+to = '''[storage_access, popup, external_protocol]'''
+test = ["cargo", "test", "-q", "-p", "shell", "--lib", "--", "bubble", "dialog", "automation::", "scenario::"]
+
+[[mutant]]
+name = "the address is under the icons"
+file = "crates/shell/src/chrome.rs"
+from = '''trailing_inset = widths - ICON_GAP + action_inset + 4.0;'''
+to = '''trailing_inset = button_size + action_inset + 4.0;'''
+test = ["cargo", "test", "-q", "-p", "shell", "--lib", "--", "bubble", "dialog", "automation::", "scenario::"]
+
+[[mutant]]
+name = "the gap after the last icon counts"
+file = "crates/shell/src/chrome.rs"
+from = '''trailing_inset = widths - ICON_GAP + action_inset + 4.0;'''
+to = '''trailing_inset = widths + action_inset + 4.0;'''
+test = ["cargo", "test", "-q", "-p", "shell", "--lib", "--", "bubble", "dialog", "automation::", "scenario::"]
+
+[[mutant]]
+name = "its icon does not show that it is open"
+file = "crates/shell/src/chrome.rs"
+from = '''state.external_protocol_bubble.is_some(),'''
+to = '''false,'''
+test = ["cargo", "test", "-q", "-p", "shell", "--lib", "--", "bubble", "dialog", "automation::", "scenario::"]
+
+[[mutant]]
+name = "its bubble is not described"
+file = "crates/shell/src/chrome.rs"
+from = '''Some(external_protocol_bubble::describe_bubble(bubble, state.mac))'''
+to = '''{ let _ = external_protocol_bubble::describe_bubble(bubble, state.mac); None }'''
+test = ["cargo", "test", "-q", "-p", "shell", "--lib", "--", "bubble", "dialog", "automation::", "scenario::"]
+
+[[mutant]]
+name = "its icon is somewhere while the sidebar is away"
+file = "crates/shell/src/chrome.rs"
+from = '''                && self.state.sidebar_collapsed
+                && !self.state.sidebar_floating)
+        {
+            return None;'''
+to = '''                && self.state.sidebar_collapsed
+                && !self.state.sidebar_floating && false)
+        {
+            return None;'''
+test = ["cargo", "test", "-q", "-p", "shell", "--test", "it", "--", "a_site_asked_about", "the_bubble_of", "a_bubble_takes", "popup_blocker", "the_question_shows", "another_program", "a_press_right_after"]
+
+[[mutant]]
+name = "nothing is ever always"
+file = "crates/shell/src/browser_view.rs"
+from = '''always: self.chrome.dialog_checked(),'''
+to = '''always: false,'''
+test = ["cargo", "test", "-q", "-p", "shell", "--test", "it", "--", "a_site_asked_about", "the_bubble_of", "a_bubble_takes", "popup_blocker", "the_question_shows", "another_program", "a_press_right_after"]
+
+[[mutant]]
+name = "all is always"
+file = "crates/shell/src/browser_view.rs"
+from = '''always: self.chrome.dialog_checked(),'''
+to = '''always: true,'''
+test = ["cargo", "test", "-q", "-p", "shell", "--test", "it", "--", "a_site_asked_about", "the_bubble_of", "a_bubble_takes", "popup_blocker", "the_question_shows", "another_program", "a_press_right_after"]
+
+[[mutant]]
+name = "OK says no"
+file = "crates/shell/src/browser_view.rs"
+from = '''let reply = if accepts {
+                    ExternalProtocolReply::Open {'''
+to = '''let reply = if false {
+                    ExternalProtocolReply::Open {'''
+test = ["cargo", "test", "-q", "-p", "shell", "--test", "it", "--", "a_site_asked_about", "the_bubble_of", "a_bubble_takes", "popup_blocker", "the_question_shows", "another_program", "a_press_right_after"]
+
+[[mutant]]
+name = "Cancel says yes"
+file = "crates/shell/src/browser_view.rs"
+from = '''let reply = if accepts {
+                    ExternalProtocolReply::Open {'''
+to = '''let reply = if true {
+                    ExternalProtocolReply::Open {'''
+test = ["cargo", "test", "-q", "-p", "shell", "--test", "it", "--", "a_site_asked_about", "the_bubble_of", "a_bubble_takes", "popup_blocker", "the_question_shows", "another_program", "a_press_right_after"]
+
+[[mutant]]
+name = "what is taken back stays"
+file = "crates/shell/src/browser_view.rs"
+from = '''settings.set_external_protocol_allowed(&permission, false);'''
+to = '''settings.set_external_protocol_allowed(&permission, true);'''
+test = ["cargo", "test", "-q", "-p", "shell", "--test", "it", "--", "a_site_asked_about", "the_bubble_of", "a_bubble_takes", "popup_blocker", "the_question_shows", "another_program", "a_press_right_after"]
+
+[[mutant]]
+name = "its bubble stays with nothing in it"
+file = "crates/shell/src/browser_view.rs"
+from = '''            // The last of them was taken back.
+            self.close_bubble();
+'''
+to = ''''''
+test = ["cargo", "test", "-q", "-p", "shell", "--test", "it", "--", "a_site_asked_about", "the_bubble_of", "a_bubble_takes", "popup_blocker", "the_question_shows", "another_program", "a_press_right_after"]
+
+[[mutant]]
+name = "its bubble opens with nothing in it"
+file = "crates/shell/src/browser_view.rs"
+from = '''Bubble::ExternalProtocol => !self.external_protocol_permissions().is_empty(),'''
+to = '''Bubble::ExternalProtocol => false,'''
+test = ["cargo", "test", "-q", "-p", "shell", "--test", "it", "--", "a_site_asked_about", "the_bubble_of", "a_bubble_takes", "popup_blocker", "the_question_shows", "another_program", "a_press_right_after"]
+
+[[mutant]]
+name = "its icon closes and opens it at once"
+file = "crates/shell/src/browser_view.rs"
+from = '''let on_indicator = is_on(self.indicator_rect(bubble));'''
+to = '''let on_indicator = false;'''
+test = ["cargo", "test", "-q", "-p", "shell", "--test", "it", "--", "a_site_asked_about", "the_bubble_of", "a_bubble_takes", "popup_blocker", "the_question_shows", "another_program", "a_press_right_after"]
+
+[[mutant]]
+name = "a press on the page leaves the bubble"
+file = "crates/shell/src/browser_view.rs"
+from = '''            let on_indicator = is_on(self.indicator_rect(bubble));
+            self.dismiss_bubble();
+'''
+to = '''            let on_indicator = is_on(self.indicator_rect(bubble));
+'''
+test = ["cargo", "test", "-q", "-p", "shell", "--test", "it", "--", "a_site_asked_about", "the_bubble_of", "a_bubble_takes", "popup_blocker", "the_question_shows", "another_program", "a_press_right_after"]
+
+[[mutant]]
+name = "a press anywhere closes the bubble"
+file = "crates/shell/src/browser_view.rs"
+from = '''            && let Some((bubble, _)) = self.bubble
+            && !is_on(self.bubble_rect())'''
+to = '''            && let Some((bubble, _)) = self.bubble'''
+test = ["cargo", "test", "-q", "-p", "shell", "--test", "it", "--", "a_site_asked_about", "the_bubble_of", "a_bubble_takes", "popup_blocker", "the_question_shows", "another_program", "a_press_right_after"]
+
+[[mutant]]
+name = "Escape is the page's with a bubble open"
+file = "crates/shell/src/browser_view.rs"
+from = '''if input.pressed && self.bubble.is_some() && input.logical == Key::Named(NamedKey::Escape) {'''
+to = '''if false {'''
+test = ["cargo", "test", "-q", "-p", "shell", "--test", "it", "--", "a_site_asked_about", "the_bubble_of", "a_bubble_takes", "popup_blocker", "the_question_shows", "another_program", "a_press_right_after"]
+
+[[mutant]]
+name = "the bubble stays with the window behind"
+file = "crates/shell/src/browser_view.rs"
+from = '''if !self.is_storage_access_bubble_open() {'''
+to = '''if false {'''
+test = ["cargo", "test", "-q", "-p", "shell", "--test", "it", "--", "a_site_asked_about", "the_bubble_of", "a_bubble_takes", "popup_blocker", "the_question_shows", "another_program", "a_press_right_after"]
+
+[[mutant]]
+name = "a prompt goes with the window behind"
+file = "crates/shell/src/browser_view.rs"
+from = '''if !self.is_storage_access_bubble_open() {'''
+to = '''if true {'''
+test = ["cargo", "test", "-q", "-p", "shell", "--test", "it", "--", "a_site_asked_about", "the_bubble_of", "a_bubble_takes", "popup_blocker", "the_question_shows", "another_program", "a_press_right_after"]
+
+[[mutant]]
+name = "the sidebar goes from under its bubble"
+file = "crates/shell/src/browser_view.rs"
+from = '''            || self.bubble.is_some()
+'''
+to = ''''''
+test = ["cargo", "test", "-q", "-p", "shell", "--test", "it", "--", "a_site_asked_about", "the_bubble_of", "a_bubble_takes", "popup_blocker", "the_question_shows", "another_program", "a_press_right_after"]
+
+[[mutant]]
+name = "clicks on the bubble are the page's"
+file = "crates/shell/src/browser_view.rs"
+from = '''        if self
+            .bubble_rect()
+            .is_some_and(|bubble| bubble.contains(point))
+        {'''
+to = '''        if self
+            .bubble_rect()
+            .is_some_and(|bubble| bubble.contains(point) && false)
+        {'''
+test = ["cargo", "test", "-q", "-p", "shell", "--test", "it", "--", "a_site_asked_about", "the_bubble_of", "a_bubble_takes", "popup_blocker", "the_question_shows", "another_program", "a_press_right_after"]
+
+[[mutant]]
+name = "its layers are under the page"
+file = "crates/shell/src/browser_view.rs"
+from = '''|| ep_bubble.is_some_and(|b| self.chrome.tree.is_within(owner, b))'''
+to = '''|| ep_bubble.is_some_and(|b| self.chrome.tree.is_within(owner, b) && false)'''
+test = ["cargo", "test", "-q", "-p", "shell", "--test", "it", "--", "a_site_asked_about", "the_bubble_of", "a_bubble_takes", "popup_blocker", "the_question_shows", "another_program", "a_press_right_after"]
+
+[[mutant]]
+name = "the window does not hear of what opened"
+file = "crates/shell/src/browser_view.rs"
+from = '''                    ContentsEvent::JavaScriptDialogChanged
+                        | ContentsEvent::ExternalProtocolStateChanged'''
+to = '''                    ContentsEvent::JavaScriptDialogChanged'''
+test = ["cargo", "test", "-q", "-p", "shell", "--test", "it", "--", "a_site_asked_about", "the_bubble_of", "a_bubble_takes", "popup_blocker", "the_question_shows", "another_program", "a_press_right_after"]
+
+[[mutant]]
+name = "the bubble is not where its icon is"
+file = "crates/shell/src/browser_view.rs"
+from = '''CardPlace::below(icon.unwrap_or_else(|| self.omnibox_rect()), window)'''
+to = '''CardPlace::below(self.omnibox_rect(), window)'''
+test = ["cargo", "test", "-q", "-p", "shell", "--test", "it", "--", "a_site_asked_about", "the_bubble_of", "a_bubble_takes", "popup_blocker", "the_question_shows", "another_program", "a_press_right_after"]
+
+[[mutant]]
+name = "a dialog has no checkbox to a program"
+file = "crates/shell/src/automation_session.rs"
+from = '''checkbox: view.dialog_checkbox_rect().map(rect),'''
+to = '''checkbox: None,'''
+test = ["python3", "scripts/test.py", "scenarios", "external-protocol-permissions"]
+
+[[mutant]]
+name = "the checkbox's click is Cancel's"
+file = "crates/shell/src/automation.rs"
+from = '''DialogPart::Checkbox => dialog.checkbox,'''
+to = '''DialogPart::Checkbox => dialog.cancel,'''
+test = ["cargo", "test", "-q", "-p", "shell", "--lib", "--", "bubble", "dialog", "automation::", "scenario::"]
+
+[[mutant]]
+name = "the checkbox is Cancel"
+file = "crates/shell/src/scenario.rs"
+from = '''"checkbox" => DialogPart::Checkbox,'''
+to = '''"checkbox" => DialogPart::Cancel,'''
+test = ["cargo", "test", "-q", "-p", "shell", "--lib", "--", "bubble", "dialog", "automation::", "scenario::"]

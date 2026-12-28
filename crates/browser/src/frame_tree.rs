@@ -1708,6 +1708,11 @@ impl FrameTree {
         self.all_nodes().map(|(_, node)| node.unique_name.as_str())
     }
 
+    /// The origin of every frame's document.
+    pub(crate) fn origins(&self) -> impl Iterator<Item = &url::Origin> {
+        self.all_nodes().map(|(_, node)| &node.origin)
+    }
+
     /// `frame`'s document's origin, as the browser knows it.
     pub fn origin(&self, frame: FrameTreeNodeId) -> Option<&url::Origin> {
         self.node(frame).map(|node| &node.origin)

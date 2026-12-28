@@ -12,11 +12,13 @@ use compositor_paint::DisplayItemList;
 use gfx::{PointF, SizeF};
 use protocol::TabId;
 use ui::taffy::prelude::{auto, length, percent};
-use ui::taffy::{FlexDirection, JustifyContent, Overflow, Point, Position, Rect, Size, Style};
+use ui::taffy::{
+    AlignItems, FlexDirection, JustifyContent, Overflow, Point, Position, Rect, Size, Style,
+};
 use ui::{
-    Button, ButtonProps, Component, CreateCtx, Element, EventCtx, Handled, Key, KeyEvent,
-    Modifiers, NamedKey, PaintCtx, Paragraph, ParagraphProps, PointerButton, PointerEvent,
-    ScrollView, TextField, TextFieldProps, View,
+    Button, ButtonProps, Checkbox, CheckboxProps, Component, CreateCtx, Element, EventCtx, Handled,
+    Key, KeyEvent, Modifiers, NamedKey, PaintCtx, Paragraph, ParagraphProps, PointerButton,
+    PointerEvent, ScrollView, TextField, TextFieldProps, View,
 };
 
 use crate::card::{SHADOW_MARGIN, card_rect, paint_card};
@@ -37,6 +39,7 @@ const MESSAGE_FONT_SIZE: f32 = 13.0;
 /// The names of the views the browser looks for.
 pub const DIALOG: &str = "dialog";
 pub const FIELD: &str = "dialog-field";
+pub const CHECKBOX: &str = "dialog-checkbox";
 pub const OK: &str = "dialog-ok";
 pub const CANCEL: &str = "dialog-cancel";
 pub const MESSAGE: &str = "dialog-message";
@@ -86,6 +89,8 @@ pub struct DialogState {
     pub message: String,
     /// What its text field has in it at first, if it has one.
     pub field: Option<String>,
+    /// The text of its checkbox, if it has one: not checked at first.
+    pub checkbox: Option<String>,
     /// Its buttons' text.
     pub ok: String,
     pub cancel: Option<String>,
@@ -140,6 +145,18 @@ pub fn describe_dialog(dialog: &DialogState, mac: bool) -> Element<BrowserUi> {
         })
         .name(FIELD)
         .style(fixed())
+    });
+    let checkbox = dialog.checkbox.as_ref().map(|text| {
+        Element::new::<Checkbox>(CheckboxProps {
+            text: text.clone(),
+            checked: false,
+        })
+        .name(CHECKBOX)
+        .style(Style {
+            // Right of its text isn't on it.
+            align_self: Some(AlignItems::START),
+            ..fixed()
+        })
     });
     let cancel = dialog.cancel.as_ref();
     let cancel = cancel.map(|text| button(text, DialogButton::Cancel));
@@ -202,6 +219,7 @@ pub fn describe_dialog(dialog: &DialogState, mac: bool) -> Element<BrowserUi> {
         .child(text(&dialog.title, TITLE_FONT_SIZE, true))
         .children(message)
         .children(field)
+        .children(checkbox)
         .child(buttons)
 }
 
@@ -320,6 +338,7 @@ mod tests {
             title: "example.com says".to_owned(),
             message: message.to_owned(),
             field: None,
+            checkbox: None,
             ok: "OK".to_owned(),
             cancel: Some("Cancel".to_owned()),
             default_button: DialogButton::Ok,
@@ -543,6 +562,80 @@ mod tests {
         chrome.update(state(Some(prompt("a", "Name?"))));
         assert!(chrome.dialog_field_focused());
         assert!(prominent(&chrome, OK) && !prominent(&chrome, CANCEL));
+    }
+
+    /// Between what the card says and its buttons, not checked at first; a
+    /// checkbox checked in one dialog isn't in the next.
+    #[test]
+    fn a_dialog_may_have_a_checkbox() {
+        const TEXT: &str = "Always allow https://a.example to open links of this type in the \
+                            associated app";
+        let asks = |id| DialogState {
+            id: DialogId::ExternalProtocol(id),
+            checkbox: Some(TEXT.to_owned()),
+            default_button: DialogButton::Cancel,
+            ..confirm("Sure?")
+        };
+        let mut chrome = chrome(state(None));
+        chrome.update(state(Some(asks(7))));
+        chrome.tree.layout();
+        let checkbox = chrome.dialog_checkbox().unwrap();
+        let bounds = chrome.tree.absolute_bounds(checkbox).unwrap();
+        let card = chrome.dialog_card_rect().unwrap();
+        let message = chrome.tree.find::<ScrollView>(MESSAGE).unwrap();
+        let message = chrome.tree.absolute_bounds(message).unwrap();
+        let cancel = button(&chrome, CANCEL).unwrap();
+        assert_eq!(bounds.x, message.x);
+        assert_eq!(bounds.y, message.bottom() + 12.0);
+        assert_eq!(cancel.y, bounds.bottom() + 12.0);
+        assert!(bounds.right() <= card.right() - 16.0, "{bounds:?}");
+        // A text of two lines.
+        assert_eq!(bounds.height, 42.0);
+
+        assert!(!chrome.dialog_checked());
+        assert_eq!(chrome.tree.focused(), chrome.dialog_button(CANCEL));
+        let click = |chrome: &mut Chrome, position| {
+            let (button, click_count) = (PointerButton::Primary, 1);
+            let modifiers = Modifiers::NONE;
+            chrome.tree.pointer(PointerEvent::Down {
+                position,
+                button,
+                click_count,
+                modifiers,
+            });
+            chrome.tree.pointer(PointerEvent::Up {
+                position,
+                button,
+                click_count,
+                modifiers,
+            });
+        };
+        let beside = PointF::new(bounds.right() + 2.0, bounds.y + 12.0);
+        click(&mut chrome, beside);
+        assert!(!chrome.dialog_checked());
+        click(&mut chrome, center(bounds));
+        assert!(chrome.dialog_checked());
+        assert_eq!(chrome.tree.take_messages(), [], "it answers nothing");
+        assert_eq!(chrome.tree.focused(), chrome.dialog_button(CANCEL));
+        // What else changes in the window leaves it.
+        let mut loading = state(Some(asks(7)));
+        loading.url = "https://b.example/".to_owned();
+        chrome.update(loading);
+        assert!(chrome.dialog_checked());
+        chrome.update(state(Some(asks(8))));
+        assert!(!chrome.dialog_checked());
+        // Beside a short text is nothing.
+        chrome.update(state(Some(DialogState {
+            checkbox: Some("Always".to_owned()),
+            ..asks(9)
+        })));
+        chrome.tree.layout();
+        let checkbox = chrome.dialog_checkbox().unwrap();
+        let bounds = chrome.tree.absolute_bounds(checkbox).unwrap();
+        assert!(bounds.width < 100.0, "{bounds:?}");
+        chrome.update(state(Some(confirm("Sure?"))));
+        assert!(chrome.dialog_checkbox().is_none());
+        assert!(!chrome.dialog_checked());
     }
 
     #[test]

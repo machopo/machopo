@@ -46,12 +46,14 @@ use crate::clipboard::{
     ClipboardRead, ClipboardReadAnswer, ClipboardReadId, ClipboardSource, ClipboardWriteRequest,
     MAX_WAITING_CLIPBOARD_READS, PendingClipboardRead,
 };
-use crate::content_settings::{ContentSettings, StorageAccessDecision, StorageAccessEntry};
+use crate::content_settings::{
+    ContentSettings, ExternalProtocolPermission, StorageAccessDecision, StorageAccessEntry,
+};
 use crate::cross_origin_opener_policy::{self, CrossOriginOpenerPolicyStatus};
 use crate::debug_urls::{DebugUrl, debug_url};
 use crate::external_protocol_handler::{
-    self, BlockState, ExternalProtocolDialog, ExternalProtocolHandler, ExternalProtocolRequest,
-    ExternalProtocolRequests,
+    self, BlockState, ExternalProtocolDialog, ExternalProtocolHandler, ExternalProtocolReply,
+    ExternalProtocolRequest, ExternalProtocolRequests,
 };
 use crate::frame_tree::{
     ChildReportedGeometry, CommittedOrigin, FrameHost, FrameTree, FrameTreeNodeId, LocalLookup,
@@ -326,10 +328,12 @@ pub enum ContentsEvent {
         application: Option<String>,
     },
     /// The user is to be asked before another program opens a page's URL, or
-    /// isn't any more:
+    /// isn't any more, or a program did open one:
     /// [`external_protocol_dialog`](WebContents::external_protocol_dialog) is
-    /// what to ask.
-    ExternalProtocolDialogChanged,
+    /// what to ask, and
+    /// [`external_protocol_permissions`](WebContents::external_protocol_permissions)
+    /// what isn't asked.
+    ExternalProtocolStateChanged,
 }
 
 /// What a permission changed for ([`WebContents::permission_changed`]).
@@ -4035,6 +4039,9 @@ impl WebContents {
             ),
             (None, None) => (None, None, None),
         };
+        let remembered_of = origin
+            .filter(|origin| site::is_potentially_trustworthy_origin(origin))
+            .cloned();
         let origin = origin
             .filter(|origin| origin.is_tuple())
             .cloned()
@@ -4072,10 +4079,15 @@ impl WebContents {
         if !self.external_protocols.handler.take_permit() {
             return refused(self, " because a user gesture is required.");
         }
+        let settings = self.partition.content_settings();
+        let is_allowed = remembered_of
+            .as_ref()
+            .is_some_and(|origin| settings.is_external_protocol_allowed(origin, scheme));
         let request = ExternalProtocolRequest::new(
             url,
-            block_state == BlockState::Ask,
+            block_state == BlockState::Ask && !is_allowed,
             origin,
+            remembered_of,
             reporter,
             self.frame_tree.origin(self.frame_tree.root()).cloned(),
         );
@@ -4125,15 +4137,19 @@ impl WebContents {
         self.exit_fullscreen();
         self.external_protocols.ask(id, application, request);
         self.page_covered();
-        self.post(ContentsEvent::ExternalProtocolDialogChanged);
+        self.post(ContentsEvent::ExternalProtocolStateChanged);
     }
 
     /// Has another program open `request`'s URL, all being well with it
     /// (`LaunchUrlWithoutSecurityCheck`).
-    fn launch(&self, hosts: &RenderProcessHosts, request: ExternalProtocolRequest) {
+    fn launch(&mut self, hosts: &RenderProcessHosts, request: ExternalProtocolRequest) {
         let text = format!("Launched external handler for '{}:'.", request.scheme);
         self.tell_of_external_protocol(hosts, request.reporter, ConsoleMessageLevel::Info, text);
         self.external_protocols.handler.open(request.url);
+        self.external_protocols
+            .launched_for
+            .extend(request.remembered_of);
+        self.post(ContentsEvent::ExternalProtocolStateChanged);
     }
 
     /// `reporter`'s document's console says what came of a URL that another
@@ -4162,33 +4178,59 @@ impl WebContents {
     }
 
     /// What to ask the user on the tab, if a page asked for another program
-    /// to open a URL ([`ContentsEvent::ExternalProtocolDialogChanged`] as
+    /// to open a URL ([`ContentsEvent::ExternalProtocolStateChanged`] as
     /// that changes).
     pub fn external_protocol_dialog(&self) -> Option<&ExternalProtocolDialog> {
         self.external_protocols.dialog()
     }
 
-    /// The user answered dialog `id`: another program is to open the URL
-    /// (`open`), or not. Nothing, if the dialog has gone.
+    /// What the user is no longer asked about that has to do with the page:
+    /// what they allowed the sites that are in it, and those that had a
+    /// program open a URL on it. Any of them can be taken back
+    /// ([`ContentSettings::set_external_protocol_allowed`]).
+    pub fn external_protocol_permissions(&self) -> Vec<ExternalProtocolPermission> {
+        if self.is_crashed() {
+            return Vec::new();
+        }
+        let launched_for = &self.external_protocols.launched_for;
+        self.partition
+            .content_settings()
+            .external_protocols_allowed_to(self.frame_tree.origins().chain(launched_for))
+    }
+
+    /// The user answered dialog `id`. Nothing, if the dialog has gone.
     pub fn respond_external_protocol_dialog(
         &mut self,
         hosts: &RenderProcessHosts,
         id: u64,
-        open: bool,
+        reply: ExternalProtocolReply,
     ) {
         let Some(request) = self.external_protocols.answered(id) else {
             return;
         };
-        if open {
-            self.launch(hosts, request);
+        match reply {
+            ExternalProtocolReply::Open { always } => {
+                if always && let Some(origin) = request.remembered_of.clone() {
+                    let scheme = request.scheme.clone();
+                    self.partition
+                        .content_settings()
+                        .set_external_protocol_allowed(
+                            &ExternalProtocolPermission { origin, scheme },
+                            true,
+                        );
+                }
+                self.launch(hosts, request);
+            }
+            ExternalProtocolReply::Cancel => {
+                self.post(ContentsEvent::ExternalProtocolStateChanged);
+            }
         }
-        self.post(ContentsEvent::ExternalProtocolDialogChanged);
     }
 
     /// The user isn't asked about another program any more.
     fn close_external_protocol_dialog(&mut self) {
         if self.external_protocols.close() {
-            self.post(ContentsEvent::ExternalProtocolDialogChanged);
+            self.post(ContentsEvent::ExternalProtocolStateChanged);
         }
     }
 
@@ -7818,7 +7860,7 @@ impl WebContents {
             | ContentsEvent::StorageAccessPrompt { .. }
             | ContentsEvent::StorageAccessPromptDismissed
             | ContentsEvent::JavaScriptDialogChanged
-            | ContentsEvent::ExternalProtocolDialogChanged
+            | ContentsEvent::ExternalProtocolStateChanged
             | ContentsEvent::Renderer { .. }
             | ContentsEvent::BadMessage { .. }
             | ContentsEvent::NavigationStarted(_)
@@ -13284,6 +13326,7 @@ impl WebContents {
                     }
                     self.committed_url = Some(url.as_str().to_owned());
                     self.clear_blocked_popups();
+                    self.external_protocols.launched_for.clear();
                 }
                 self.broadcast_replication_state(hosts, node);
                 self.controller.did_commit(

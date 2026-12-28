@@ -1,17 +1,21 @@
-//! A box that is checked or not, with a line of text ([`Checkbox`]).
+//! A box that is checked or not, with text beside it ([`Checkbox`]).
 
 use compositor_paint::{DisplayItemList, PaintFlags, PaintOp};
 use gfx::{PointF, RRectF, RectF, SizeF};
 use taffy::{AvailableSpace, Size};
 
+use super::paragraph::{BrokenLines, room_for_lines};
 use super::{ControlColor, ControlTheme, FOCUS_RING_WIDTH, Press, paint_focus_ring};
 use crate::element::Component;
 use crate::event::{Handled, Key, KeyEvent, Modifiers, NamedKey, PointerEvent};
+use crate::text::{LabelStyle, TextLine};
 use crate::view::{App, CreateCtx, EventCtx, MeasureCtx, PaintCtx, View};
 
 /// CSS px.
 const FONT_SIZE: f32 = 12.5;
-const HEIGHT: f32 = 24.0;
+/// Each line of the text, and what is over the first and under the last.
+const LINE_HEIGHT: f32 = 18.0;
+const PADDING: f32 = 3.0;
 const BOX_SIZE: f32 = 14.0;
 const BOX_RADIUS: f32 = 3.0;
 const BOX_BORDER: f32 = 1.5;
@@ -22,8 +26,8 @@ const TEXT_LEFT: f32 = 25.0;
 /// The mark, from the box's top left: down to its lowest point, then up.
 const MARK: [(f32, f32); 3] = [(3.0, 7.5), (6.0, 10.5), (11.0, 4.0)];
 
-/// A box that is checked or not, with a line of text beside it (Views'
-/// `Checkbox`): a click on either, or Space while it has the focus, checks
+/// A box that is checked or not, with text beside it (Views' `Checkbox`), over
+/// as many lines as it takes, the box beside the first: a click on either, or Space while it has the focus, checks
 /// it or no longer. Whether it is checked is its own state, which whoever
 /// needs it asks for ([`Checkbox::is_checked`]); as with a [`super::Button`]
 /// a click doesn't give it the focus, and Enter is the dialog's.
@@ -32,6 +36,7 @@ pub struct Checkbox {
     props: CheckboxProps,
     checked: bool,
     press: Press,
+    lines: BrokenLines,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -61,11 +66,13 @@ impl<A: App<Theme: ControlTheme>> Component<A> for Checkbox {
             props: props.clone(),
             checked: props.checked,
             press: Press::default(),
+            lines: BrokenLines::default(),
         }
     }
 
     fn set_props(&mut self, props: &CheckboxProps, ctx: &mut EventCtx<'_, A>) {
         if self.props.text != props.text {
+            self.lines.clear();
             ctx.request_layout();
         }
         if self.props.checked != props.checked {
@@ -80,18 +87,22 @@ impl<A: App<Theme: ControlTheme>> View<A> for Checkbox {
     fn measure(
         &mut self,
         ctx: &mut MeasureCtx<'_, A>,
-        _: Size<Option<f32>>,
-        _: Size<AvailableSpace>,
+        known: Size<Option<f32>>,
+        available: Size<AvailableSpace>,
     ) -> SizeF {
-        let text = ctx.text().label(&self.props.text, FONT_SIZE).width();
-        SizeF::new(TEXT_LEFT + text.ceil(), HEIGHT)
+        let width = room_for_lines(known, available) - TEXT_LEFT;
+        let style = LabelStyle::new(FONT_SIZE);
+        let lines = self.lines.of(ctx.text(), &self.props.text, style, width);
+        let widest = lines.iter().map(TextLine::width).fold(0.0, f32::max);
+        let height = lines.iter().map(|_| LINE_HEIGHT).sum::<f32>();
+        SizeF::new(TEXT_LEFT + widest.ceil(), height + 2.0 * PADDING)
     }
 
     fn paint(&mut self, ctx: &mut PaintCtx<'_, A>, list: &mut DisplayItemList) {
         let area = RectF::from_size(ctx.size());
         let focused = ctx.is_focused();
         let (text, theme) = ctx.text_and_theme();
-        let top = ((area.height - BOX_SIZE) / 2.0).round();
+        let top = PADDING + ((LINE_HEIGHT - BOX_SIZE) / 2.0).round();
         let square = RectF::new(BOX_LEFT, top, BOX_SIZE, BOX_SIZE);
         if self.checked {
             list.push(
@@ -124,19 +135,21 @@ impl<A: App<Theme: ControlTheme>> View<A> for Checkbox {
                 Some(square),
             );
         }
-        let line = text.label(&self.props.text, FONT_SIZE);
-        let top = ((area.height - line.height()) / 2.0).round();
+        let color = theme.control_color(ControlColor::Text);
+        let style = LabelStyle::new(FONT_SIZE);
+        let width = area.width - TEXT_LEFT;
+        let mut top = PADDING;
         list.push_op(PaintOp::Save);
         list.push_op(PaintOp::ClipRect {
             rect: area,
             anti_alias: false,
         });
-        crate::text::paint_glyphs(
-            list,
-            &line,
-            PointF::new(TEXT_LEFT, top),
-            theme.control_color(ControlColor::Text),
-        );
+        for line in self.lines.of(text, &self.props.text, style, width) {
+            let middle = ((LINE_HEIGHT - line.height()) / 2.0).round();
+            let origin = PointF::new(TEXT_LEFT, top + middle);
+            crate::text::paint_glyphs(list, line, origin, color);
+            top += LINE_HEIGHT;
+        }
         list.push_op(PaintOp::Restore);
         if focused {
             let ring = theme.control_color(ControlColor::FocusRing);
@@ -184,6 +197,9 @@ mod tests {
     use super::*;
     use crate::event::PointerButton;
     use crate::{Element, ViewId, ViewTree};
+
+    /// Of one with a line of text.
+    const HEIGHT: f32 = 24.0;
 
     fn described(text: &str, checked: bool) -> Element<TestApp> {
         let checkbox = Element::new::<Checkbox>(CheckboxProps {
@@ -319,6 +335,19 @@ mod tests {
     }
 
     #[test]
+    fn another_text_is_drawn_in_the_same_room() {
+        let (mut tree, _) = checkbox(false);
+        ops(&mut tree);
+        tree.describe(described("Never", false));
+        let line = tree.text().label("Never", FONT_SIZE);
+        let origin = PointF::new(TEXT_LEFT, 3.0 + ((18.0 - line.height()) / 2.0).round());
+        let mut wanted = DisplayItemList::default();
+        crate::text::paint_glyphs(&mut wanted, &line, origin, shade(ControlColor::Text));
+        let drawn = ops(&mut tree);
+        assert!(drawn.contains(&wanted.ops()[0]), "{drawn:?}");
+    }
+
+    #[test]
     fn it_is_as_wide_as_its_text() {
         let own_size = taffy::Style {
             align_self: Some(taffy::AlignItems::START),
@@ -339,6 +368,66 @@ mod tests {
             let id = tree.find::<Checkbox>("checkbox").unwrap();
             let width = TEXT_LEFT + tree.text().label(text, FONT_SIZE).width().ceil();
             assert_eq!(tree.bounds(id), Some(RectF::new(0.0, 0.0, width, HEIGHT)));
+        }
+    }
+
+    #[test]
+    fn a_text_too_long_for_a_line_goes_on_under_it() {
+        let text = "Always allow this site to";
+        let of = |text: &str, width: f32| {
+            let checkbox = Element::new::<Checkbox>(CheckboxProps {
+                text: text.to_owned(),
+                checked: false,
+            });
+            let style = taffy::Style {
+                flex_shrink: 0.0,
+                align_self: Some(taffy::AlignItems::START),
+                max_size: Size {
+                    width: taffy::prelude::length(width),
+                    height: taffy::prelude::auto(),
+                },
+                ..taffy::Style::default()
+            };
+            column(vec![checkbox.name("checkbox").style(style)])
+        };
+        let mut tree = tree_of(of("Always", 100.0));
+        let one_line = ops(&mut tree);
+        let glyphs = |ops: &[PaintOp]| -> Vec<PaintOp> {
+            let is_glyphs = |op: &&PaintOp| matches!(op, PaintOp::DrawGlyphs { .. });
+            ops.iter().filter(is_glyphs).cloned().collect()
+        };
+        for (width, lines) in [
+            (100.0, &["Always allow", "this site to"][..]),
+            (80.0, &["Always", "allow this", "site to"]),
+        ] {
+            tree.describe(of(text, width));
+            tree.layout();
+            let id = tree.find::<Checkbox>("checkbox").unwrap();
+            let bounds = tree.bounds(id).unwrap();
+            let height = 18.0 * lines.len() as f32 + 6.0;
+            assert_eq!(bounds.height, height, "{width} wide");
+            assert!(bounds.width <= width, "{bounds:?} in {width}");
+            let drawn = ops(&mut tree);
+            assert_eq!(strokes(&drawn), strokes(&one_line), "the box stays");
+            let mut wanted = DisplayItemList::default();
+            let mut top = 3.0;
+            for line in lines {
+                let line = tree.text().label(line, FONT_SIZE);
+                let middle = ((18.0 - line.height()) / 2.0).round();
+                let origin = PointF::new(TEXT_LEFT, top + middle);
+                let color = shade(ControlColor::Text);
+                crate::text::paint_glyphs(&mut wanted, &line, origin, color);
+                top += 18.0;
+            }
+            assert_eq!(glyphs(&drawn), glyphs(wanted.ops()), "{width} wide");
+            // A click on any of its lines is one on it.
+            let y = bounds.height - 6.0;
+            tree.pointer(down(40.0, y, PointerButton::Primary));
+            tree.pointer(up(40.0, y, PointerButton::Primary));
+            assert!(is_checked(&tree, id));
+            tree.pointer(down(40.0, y, PointerButton::Primary));
+            tree.pointer(up(40.0, y, PointerButton::Primary));
+            assert_eq!(tree.stale_views(), []);
         }
     }
 }

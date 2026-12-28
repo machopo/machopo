@@ -38,7 +38,7 @@ use protocol::webdriver::ELEMENT_KEY;
 use serde_json::Value;
 use winit::keyboard::ModifiersState;
 
-use crate::scenario::{Command, DialogButton, Platform, Step, Target};
+use crate::scenario::{Command, DialogPart, Platform, Step, Target};
 
 /// The host mapping (`--host-resolver-rules`) a scenario's browser has:
 /// every name under `.test` and `.localhost` is this machine, where
@@ -517,22 +517,23 @@ impl Runner<'_> {
                     })
                 })
             }
-            Command::ClickDialog(button) => {
+            Command::ClickDialog(part) => {
                 let mut shown = None;
                 self.poll(|runner| {
                     shown = runner.dialog()?;
                     Ok(shown.is_some())
                 })
                 .map_err(|e| e.or("no dialog showed".into()))?;
-                let rect = shown.and_then(|dialog| match button {
-                    DialogButton::Ok => Some(dialog.ok),
-                    DialogButton::Cancel => dialog.cancel,
+                let rect = shown.and_then(|dialog| match part {
+                    DialogPart::Ok => Some(dialog.ok),
+                    DialogPart::Cancel => dialog.cancel,
+                    DialogPart::Checkbox => dialog.checkbox,
                 });
-                let button = rect.ok_or("the dialog has no such button")?;
+                let part = rect.ok_or("the dialog has no such button or checkbox")?;
                 self.give(WindowInput {
                     kind: "click".into(),
-                    x: button.x + button.width / 2.0,
-                    y: button.y + button.height / 2.0,
+                    x: part.x + part.width / 2.0,
+                    y: part.y + part.height / 2.0,
                     ..Default::default()
                 })
             }
@@ -1267,7 +1268,7 @@ mod tests {
     }
 
     /// `wait-dialog` waits for a dialog with its message, or for none, and
-    /// `click-dialog` for any, to press its button in the middle; each
+    /// `click-dialog` for any, to press a part of it in the middle; each
     /// fails telling what showed.
     #[test]
     fn a_dialog_is_waited_for_and_clicked() {
@@ -1292,11 +1293,12 @@ mod tests {
                         width: 40.0,
                         height: 10.0,
                     };
-                    dialog.map(|(message, cancels)| ShownDialog {
+                    dialog.map(|(message, has_more)| ShownDialog {
                         title: "a.test says".into(),
                         message: message.into(),
                         ok: rect(100.0),
-                        cancel: cancels.then(|| rect(50.0)),
+                        cancel: has_more.then(|| rect(50.0)),
+                        checkbox: has_more.then(|| rect(0.0)),
                     })
                 })
                 .collect();
@@ -1368,15 +1370,19 @@ mod tests {
             run_with(none(), &[one]),
             failed("the dialog \"one\" stayed")
         );
-        let ok = || Command::ClickDialog(DialogButton::Ok);
-        let cancel = || Command::ClickDialog(DialogButton::Cancel);
+        let ok = || Command::ClickDialog(DialogPart::Ok);
+        let cancel = || Command::ClickDialog(DialogPart::Cancel);
+        let checkbox = || Command::ClickDialog(DialogPart::Checkbox);
         assert_eq!(run_with(ok(), &[None, one]), click(120.0));
         assert_eq!(run_with(cancel(), &[None, one]), click(70.0));
+        assert_eq!(run_with(checkbox(), &[None, one]), click(20.0));
         assert_eq!(run_with(ok(), &[None]), failed("no dialog showed"));
-        assert_eq!(
-            run_with(cancel(), &[two]),
-            failed("the dialog has no such button")
-        );
+        for none_such in [cancel(), checkbox()] {
+            assert_eq!(
+                run_with(none_such, &[two]),
+                failed("the dialog has no such button or checkbox")
+            );
+        }
         // The page isn't asked before: it answers nothing while it asks.
         assert_eq!(
             run_all(&[ok(), Command::WaitChange("#a".into())], &[one]),

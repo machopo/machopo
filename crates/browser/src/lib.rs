@@ -87,7 +87,8 @@ pub use clipboard::{
     ClipboardRead, ClipboardReadAnswer, ClipboardReadId, ClipboardSource, ClipboardWriteRequest,
 };
 pub use content_settings::{
-    ContentSettings, STORAGE_ACCESS_EXPLICIT_LIFETIME, StorageAccessDecision, StorageAccessEntry,
+    ContentSettings, ExternalProtocolPermission, STORAGE_ACCESS_EXPLICIT_LIFETIME,
+    StorageAccessDecision, StorageAccessEntry,
 };
 pub use cookie_crypto::{
     failing_cookie_crypto, mock_cookie_crypto, mock_cookie_crypto_with_key, system_cookie_crypto,
@@ -95,6 +96,7 @@ pub use cookie_crypto::{
 pub use dom_storage::{CommitOptions, DomStorageContext, DomStorageLimits, OpenAnswer, ToRenderer};
 pub use external_protocol_handler::{
     ExternalProtocolDelegate, ExternalProtocolDialog, ExternalProtocolHandler,
+    ExternalProtocolReply,
 };
 pub use frame_tree::{FrameTree, FrameTreeNodeId, MAX_TAB_SRCDOC_BYTES};
 pub use gpu_host::{

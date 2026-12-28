@@ -3,7 +3,7 @@
 //! and persisted to the profile's `ContentSettings` SQLite database on a
 //! dedicated writer thread when the profile is on disk.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock, Weak};
 use std::thread::JoinHandle;
@@ -47,6 +47,11 @@ const MIGRATIONS: &[&str] = &[
         expires_at_secs INTEGER,
         PRIMARY KEY (embedded_site, top_level_site)
     ) WITHOUT ROWID;",
+    "CREATE TABLE external_protocols (
+        origin TEXT NOT NULL,
+        scheme TEXT NOT NULL,
+        PRIMARY KEY (origin, scheme)
+    ) WITHOUT ROWID;",
 ];
 
 /// Persisted Storage Access decision for an `(embedded_site, top_level_site)`
@@ -69,6 +74,16 @@ pub struct StorageAccessEntry {
     pub embedded_site: String,
     /// Current non-prompt decision (`Allow` or `Deny`).
     pub decision: StorageAccessDecision,
+}
+
+/// That `origin` may have other programs open the URLs of `scheme` without
+/// the user being asked, as they said once (an entry of Chromium's
+/// `prefs::kProtocolHandlerPerOriginAllowedProtocols`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExternalProtocolPermission {
+    pub origin: url::Origin,
+    /// In lower case.
+    pub scheme: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -123,6 +138,8 @@ struct Shared {
     /// whatever it is of itself: in memory alone, as it is a session's
     /// (Chromium's `PermissionControllerImpl`'s overrides).
     overrides: RwLock<HashMap<(PermissionName, String), PermissionState>>,
+    /// The schemes of [`ExternalProtocolPermission`]s, by their origin.
+    external_protocols: RwLock<HashMap<url::Origin, BTreeSet<String>>>,
     /// Disk writer thread, present only for disk-backed profiles whose database
     /// opened successfully.
     writer: Option<Writer>,
@@ -172,6 +189,11 @@ enum WriteTask {
         grant: Option<StoredGrant>,
     },
     ClearStorageAccess,
+    SetExternalProtocol {
+        origin: String,
+        scheme: String,
+        allow: bool,
+    },
     /// Shutdown signal: finish queued writes, close the database, and exit.
     Close,
 }
@@ -192,6 +214,7 @@ impl ContentSettings {
                     allowed_popups: RwLock::new(HashSet::new()),
                     storage_access: RwLock::new(HashMap::new()),
                     overrides: RwLock::new(HashMap::new()),
+                    external_protocols: RwLock::new(HashMap::new()),
                     writer: None,
                 }),
             });
@@ -210,6 +233,7 @@ impl ContentSettings {
                         allowed_popups: RwLock::new(HashSet::new()),
                         storage_access: RwLock::new(HashMap::new()),
                         overrides: RwLock::new(HashMap::new()),
+                        external_protocols: RwLock::new(HashMap::new()),
                         writer: None,
                     }),
                 });
@@ -218,6 +242,7 @@ impl ContentSettings {
 
         let allowed_popups = load_allowed_popups(&mut database);
         let storage_access = load_storage_access_grants(&mut database, unix_secs(now));
+        let external_protocols = load_external_protocols(&mut database);
         let (to_thread, tasks) = crossbeam_channel::unbounded();
         let (end, ended) = crossbeam_channel::bounded(0);
         let thread = std::thread::Builder::new()
@@ -232,6 +257,7 @@ impl ContentSettings {
                 allowed_popups: RwLock::new(allowed_popups),
                 storage_access: RwLock::new(storage_access),
                 overrides: RwLock::new(HashMap::new()),
+                external_protocols: RwLock::new(external_protocols),
                 writer: Some(Writer {
                     to_thread: Some(to_thread),
                     thread: Some(thread),
@@ -520,6 +546,100 @@ impl ContentSettings {
         entries
     }
 
+    /// Whether `origin` may have another program open the URLs of `scheme`,
+    /// in lower case, without the user being asked.
+    pub fn is_external_protocol_allowed(&self, origin: &url::Origin, scheme: &str) -> bool {
+        let allowed = self
+            .shared
+            .external_protocols
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        allowed
+            .get(origin)
+            .is_some_and(|schemes| schemes.contains(scheme))
+    }
+
+    /// The user is asked no more (`allow`), or again, before another program
+    /// opens the URLs of `permission`'s scheme for its origin.
+    ///
+    /// Returns `false` without mutating state if that can't be remembered of
+    /// the origin: only of a potentially trustworthy one can it be, as
+    /// anybody on the way could speak for another (Chromium's
+    /// `MayRememberAllowDecisionsForThisOrigin`).
+    pub fn set_external_protocol_allowed(
+        &self,
+        permission: &ExternalProtocolPermission,
+        allow: bool,
+    ) -> bool {
+        let ExternalProtocolPermission { origin, scheme } = permission;
+        if !site::is_potentially_trustworthy_origin(origin) {
+            return false;
+        }
+        // The write lock is held as the writer thread is told, so that it
+        // hears of what changed in the order it did.
+        let mut allowed = self
+            .shared
+            .external_protocols
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        let changed = if allow {
+            let schemes = allowed.entry(origin.clone()).or_default();
+            schemes.insert(scheme.clone())
+        } else if let Some(schemes) = allowed.get_mut(origin) {
+            let removed = schemes.remove(scheme);
+            if schemes.is_empty() {
+                allowed.remove(origin);
+            }
+            removed
+        } else {
+            false
+        };
+        if changed
+            && let Some(writer) = &self.shared.writer
+            && let Some(to_thread) = &writer.to_thread
+            && let Err(error) = to_thread.send(WriteTask::SetExternalProtocol {
+                origin: origin.ascii_serialization(),
+                scheme: scheme.clone(),
+                allow,
+            })
+        {
+            tracing::warn!(%error, "couldn't enqueue external protocol setting update");
+        }
+        true
+    }
+
+    /// What is allowed to any of `origins`, sorted by origin, then scheme.
+    pub fn external_protocols_allowed_to<'a>(
+        &self,
+        origins: impl IntoIterator<Item = &'a url::Origin>,
+    ) -> Vec<ExternalProtocolPermission> {
+        let allowed = self
+            .shared
+            .external_protocols
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        // Asked for as often as the browser's UI is brought up to date, and
+        // seldom is there any.
+        if allowed.is_empty() {
+            return Vec::new();
+        }
+        let origins: HashSet<&url::Origin> = origins.into_iter().collect();
+        let mut found: Vec<(String, &url::Origin, &BTreeSet<String>)> = origins
+            .into_iter()
+            .filter_map(|origin| Some((origin.ascii_serialization(), origin, allowed.get(origin)?)))
+            .collect();
+        found.sort_by(|(a, ..), (b, ..)| a.cmp(b));
+        found
+            .into_iter()
+            .flat_map(|(_, origin, schemes)| {
+                schemes.iter().map(|scheme| ExternalProtocolPermission {
+                    origin: origin.clone(),
+                    scheme: scheme.clone(),
+                })
+            })
+            .collect()
+    }
+
     /// Signals the writer thread to finish queued writes and close its
     /// database without waiting; [`closed_by`](Self::closed_by) waits.
     pub fn close(&self) {
@@ -641,6 +761,30 @@ fn load_storage_access_grants(
     })
 }
 
+fn load_external_protocols(database: &mut Database) -> HashMap<url::Origin, BTreeSet<String>> {
+    let loaded = database
+        .connection()
+        .prepare("SELECT origin, scheme FROM external_protocols")
+        .and_then(|mut statement| {
+            statement
+                .query_map([], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                })?
+                .collect::<Result<Vec<_>, _>>()
+        })
+        .unwrap_or_else(|error| {
+            tracing::warn!(%error, "couldn't read external protocol settings");
+            Vec::new()
+        });
+    let mut allowed: HashMap<url::Origin, BTreeSet<String>> = HashMap::new();
+    for (origin, scheme) in loaded {
+        if let Ok(url) = url::Url::parse(&origin) {
+            allowed.entry(url.origin()).or_default().insert(scheme);
+        }
+    }
+    allowed
+}
+
 fn run_writer(mut database: Database, tasks: &Receiver<WriteTask>) {
     while let Ok(task) = tasks.recv() {
         match task {
@@ -705,6 +849,23 @@ fn run_writer(mut database: Database, tasks: &Receiver<WriteTask>) {
                     .execute("DELETE FROM storage_access_grants", [])
                 {
                     tracing::warn!(%error, "couldn't clear storage access grants");
+                }
+            }
+            WriteTask::SetExternalProtocol {
+                origin,
+                scheme,
+                allow,
+            } => {
+                let statement = if allow {
+                    "INSERT OR IGNORE INTO external_protocols (origin, scheme) VALUES (?1, ?2)"
+                } else {
+                    "DELETE FROM external_protocols WHERE origin = ?1 AND scheme = ?2"
+                };
+                if let Err(error) = database
+                    .connection()
+                    .execute(statement, params![origin, scheme])
+                {
+                    tracing::warn!(%error, "couldn't write external protocol setting");
                 }
             }
             WriteTask::Close => return,
@@ -868,6 +1029,7 @@ mod tests {
                 allowed_popups: RwLock::new(HashSet::new()),
                 storage_access: RwLock::new(HashMap::new()),
                 overrides: RwLock::new(HashMap::new()),
+                external_protocols: RwLock::new(HashMap::new()),
                 writer: Some(Writer {
                     to_thread: Some(to_thread),
                     thread: Some(thread),
@@ -1092,6 +1254,116 @@ mod tests {
             settings.close();
             assert!(settings.closed_by(Instant::now() + Duration::from_secs(5)));
         }
+    }
+
+    fn permission(url: &str, scheme: &str) -> ExternalProtocolPermission {
+        ExternalProtocolPermission {
+            origin: origin(url),
+            scheme: scheme.to_owned(),
+        }
+    }
+
+    #[test]
+    fn external_protocols_are_allowed_to_an_origin_by_scheme() {
+        let settings = ContentSettings::new(&Profile::in_memory()).unwrap();
+        let slack = permission("https://team.example/a", "slack");
+        let is_allowed =
+            |url: &str, scheme: &str| settings.is_external_protocol_allowed(&origin(url), scheme);
+        assert!(!is_allowed("https://team.example", "slack"));
+        assert!(settings.set_external_protocol_allowed(&slack, true));
+        assert!(is_allowed("https://team.example/b", "slack"));
+        assert!(!is_allowed("https://team.example", "zoom"));
+        for other in [
+            "http://team.example",
+            "https://team.example:8443",
+            "https://www.team.example",
+        ] {
+            assert!(!is_allowed(other, "slack"), "{other}");
+        }
+        // One of two taken back leaves the other.
+        let zoom = permission("https://team.example", "zoom");
+        assert!(settings.set_external_protocol_allowed(&zoom, true));
+        assert!(settings.set_external_protocol_allowed(&slack, false));
+        assert!(!is_allowed("https://team.example", "slack"));
+        assert!(is_allowed("https://team.example", "zoom"));
+    }
+
+    /// Of a site that anybody on the way may speak for, or that is none.
+    #[test]
+    fn external_protocols_are_remembered_only_of_a_trustworthy_origin() {
+        let settings = ContentSettings::new(&Profile::in_memory()).unwrap();
+        let local = permission("http://a.localhost:8080", "slack");
+        assert!(settings.set_external_protocol_allowed(&local, true));
+        for url in ["http://team.example", "file:///a.html", "data:,a"] {
+            let permission = permission(url, "slack");
+            assert!(!settings.set_external_protocol_allowed(&permission, true));
+            assert!(!settings.is_external_protocol_allowed(&permission.origin, "slack"));
+        }
+    }
+
+    #[test]
+    fn external_protocols_are_listed_for_the_origins_asked_about() {
+        let settings = ContentSettings::new(&Profile::in_memory()).unwrap();
+        let (a, b, c) = (
+            origin("https://a.example"),
+            origin("https://b.example"),
+            origin("https://c.example"),
+        );
+        assert_eq!(settings.external_protocols_allowed_to([&a]), []);
+        let allowed = [
+            permission("https://a.example", "slack"),
+            permission("https://a.example", "zoom"),
+            permission("https://b.example", "msteams"),
+            permission("https://c.example", "slack"),
+        ];
+        for permission in allowed.iter().rev() {
+            assert!(settings.set_external_protocol_allowed(permission, true));
+        }
+        let none = url::Origin::new_opaque();
+        // Each once, however many frames are its.
+        let listed = settings.external_protocols_allowed_to([&b, &none, &a, &b, &a]);
+        assert_eq!(listed, allowed[..3]);
+        assert_eq!(settings.external_protocols_allowed_to([&c]), allowed[3..]);
+        assert_eq!(settings.external_protocols_allowed_to([&none]), []);
+    }
+
+    #[test]
+    fn external_protocols_are_kept_on_disk_beside_what_a_v2_database_has() {
+        let temp = scratch("external-protocols");
+        let dir = temp.path();
+        let popup_origin = origin("https://pop.example/");
+        {
+            let mut db = Database::open(Some(dir), DATABASE).unwrap();
+            db.migrate(&MIGRATIONS[..2]).unwrap();
+            db.connection()
+                .execute(
+                    "INSERT INTO content_settings (origin, setting, value) VALUES (?1, ?2, ?3)",
+                    params![
+                        popup_origin.ascii_serialization(),
+                        SETTING_POPUPS,
+                        VALUE_ALLOW
+                    ],
+                )
+                .unwrap();
+        }
+        let slack = permission("https://team.example:8443", "slack");
+        let zoom = permission("https://team.example:8443", "zoom");
+        // Opens it, sees what it has, and changes it.
+        let visit = |has: &[&ExternalProtocolPermission],
+                     changes: &[(&ExternalProtocolPermission, bool)]| {
+            let settings = ContentSettings::new(&Profile::open(dir).unwrap()).unwrap();
+            assert!(settings.is_popup_allowed(&popup_origin));
+            let kept = settings.external_protocols_allowed_to([&slack.origin]);
+            assert_eq!(kept.iter().collect::<Vec<_>>(), has);
+            for (permission, allow) in changes {
+                assert!(settings.set_external_protocol_allowed(permission, *allow));
+            }
+            settings.close();
+            assert!(settings.closed_by(Instant::now() + Duration::from_secs(5)));
+        };
+        visit(&[], &[(&slack, true), (&zoom, true)]);
+        visit(&[&slack, &zoom], &[(&slack, false)]);
+        visit(&[&zoom], &[]);
     }
 
     #[test]

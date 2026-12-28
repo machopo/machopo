@@ -80,6 +80,11 @@ impl Omnibox {
         self.focused
     }
 
+    /// How much of its end the icons in it take.
+    pub fn trailing_inset(&self) -> f32 {
+        self.trailing_inset
+    }
+
     pub fn selected_text(&self) -> Option<&str> {
         self.input.editor.selected_text()
     }
