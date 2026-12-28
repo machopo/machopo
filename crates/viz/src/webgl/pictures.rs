@@ -99,14 +99,21 @@ impl Pictures {
         let gpu = self.images.gpu().ok_or("there is no GPU")?;
         // Nothing may have been submitted since the GPU was done with one.
         gpu.still_reads();
-        let mut done = self.done.lock();
-        let mut gone = std::mem::take(&mut done.textures);
-        let others = done
-            .pictures
-            .extract_if(.., |picture| !picture.is_of(size, &gpu));
-        gone.extend(others.map(|picture| picture.texture));
-        let next = done.pictures.pop();
-        drop(done);
+        let (next, others, mut gone) = {
+            let mut done = self.done.lock();
+            let others = done
+                .pictures
+                .extract_if(.., |picture| !picture.is_of(size, &gpu));
+            let others: Vec<_> = others.collect();
+            (
+                done.pictures.pop(),
+                others,
+                std::mem::take(&mut done.textures),
+            )
+        };
+        // Not while `done` is locked: as one goes, this thread may find that the GPU is done
+        // with another, and put it there.
+        gone.extend(others.into_iter().map(|picture| picture.texture));
         for texture in gone {
             gl.delete_texture(texture);
         }
@@ -609,6 +616,55 @@ pub(super) mod tests {
             let seen = viz.pixels_over(&after, Color::rgb(red, green, blue));
             assert!(seen.iter().all(|pixel| *pixel == nothing), "{:?}", seen[0]);
         }
+    }
+
+    /// As one goes, its thread waits for the GPU, and is told there that the GPU is done
+    /// with another. On Windows it may be told as well, but by no wait that this could hold.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_picture_is_given_back_while_another_goes() {
+        let _gpu = drawing_tests::gpu();
+        let viz = Viz::new();
+        let images = Arc::clone(&viz.images);
+        with_angle(move |display| {
+            let pictures = Pictures::new(display, images, true);
+            let mut context = display.create_context(WebGl::Two).unwrap();
+            let mut gl = display.make_current(&mut context).unwrap();
+            let gpu = pictures.images.gpu().unwrap();
+            let [goes, given_back] = [(); 2].map(|()| {
+                let picture = pictures.next(&mut gl, SIZE).unwrap();
+                (picture.texture(), acquire(&mut gl, picture.shared))
+            });
+            let released = |(texture, acquired): (u32, AcquiredTexture)| Picture {
+                shared: acquired.release(),
+                texture,
+                size: SIZE,
+                generation: gpu.generation,
+                drawn_by: None,
+            };
+            let given_back = released(given_back);
+            let texture = given_back.texture();
+            gpu.finish();
+            let held = HeldQueue::new(&gpu.queue).unwrap();
+            let goes = released(goes);
+            gpu.drop_once_read(GivenBack {
+                picture: Some(given_back),
+                done: Arc::downgrade(&pictures.done),
+            });
+            pictures.done.lock().pictures.push(goes);
+            // The GPU goes on once this waits for it. Too early, and nothing is seen here.
+            let goes_on = std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(100));
+                drop(held);
+            });
+            pictures
+                .next(&mut gl, Size::new(SIZE.width * 2, SIZE.height))
+                .unwrap();
+            goes_on.join().unwrap();
+            gpu.finish();
+            let again = pictures.next(&mut gl, SIZE).unwrap();
+            assert_eq!(again.texture(), texture);
+        });
     }
 
     /// Of a size that isn't drawn any more, or of a device that is gone, none is kept.

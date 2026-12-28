@@ -240,13 +240,15 @@ mod tests {
     }
 
     /// Of the pictures that it had, only the one that it draws on is in the context: a
-    /// texture's number is given again once it is deleted.
+    /// texture's number is given again once it is deleted. One that the GPU is to read yet
+    /// is there too, so each time it is waited for.
     #[test]
     fn a_context_keeps_no_picture_that_it_drew() {
         let _gpu = drawing_tests::gpu();
         let viz = Viz::new();
         let images = Arc::clone(&viz.images);
         let most = with_angle(move |display| {
+            let gpu = images.gpu().unwrap();
             let pictures = Pictures::new(display, images, true);
             let mut context = display.create_context(gl_angle::WebGl::Two).unwrap();
             let mut gl = display.make_current(&mut context).unwrap();
@@ -263,6 +265,7 @@ mod tests {
                 buffer.resize(&mut gl, size).unwrap();
                 let resized = buffer.picture.texture();
                 buffer.show(&mut gl).unwrap().unwrap();
+                gpu.finish();
                 resized.max(buffer.picture.texture())
             });
             numbers.max().unwrap()
