@@ -28,7 +28,7 @@
 | 3e WebGL 2 的擴充 | 完成 | 2026-12-29 |
 | 3f 畫布和 texture 的 `display-p3` | 完成 | 2026-12-29 |
 | 3g Khronos 的 WebGL 2 測試，沒過的修好或說明 | 完成 | 2026-12-29 |
-| 3h fuzz、文件，整段的檢查 | | |
+| 3h fuzz、文件，整段的檢查 | 完成 | 2026-12-29 |
 | 4 `OffscreenCanvas` 和 worker | | |
 | 5 預設打開 | | |
 
@@ -568,3 +568,17 @@
 **找到的問題**（lavapipe 上才看得到，它的 cube map 可以比 2D 的 texture 大）：壓縮的 texture 太大時，`webgl` 拿兩種上限裡大的那個比，沒看出太大，後面才因為資料太多說 `OUT_OF_MEMORY`；要的是 `INVALID_VALUE`。改成照種類看它自己的上限，弄壞它的 5 種改法都有測試抓到。
 
 **工具**：`expected.txt` 的一行可以是整個目錄（結尾是 `/`），也可以是只有某些驅動不過的頁面（`?`）。
+
+### 3h（2026-12-29，同一台）
+
+**fuzz**：五個 fuzzer 各跑 5 分鐘、2 個 process（`renderer_to_gpu` 19 萬次，`gpu_to_renderer` 12 萬次），沒有找到問題。隨機的 WebGL 指令（兩個版本都有）在顯示卡上跑 36,000 頁、lavapipe 上 27,600 頁，都過。
+
+**WPT 的 `webgl/`**：和 2h 一樣，在 machopo 前面加上 `--webgl=any` 試跑一次。用 WebGL 2 的測試都過了。17 個測試裡 15 個全過，`idlharness` 2,099 項過 2,091 項；沒過的都是 2h 的表裡說過的：`drawingBufferFormat`、`drawingBufferStorage`、`drawingBufferToneMapping`、`label` 和測試自己的「成員同名」。
+
+**整段的檢查**（整個第 3 段）：
+
+- 整個 workspace 的測試 11,205 個全部通過。
+- 整個 workspace 的 clippy、`cargo fmt --check`、八個 `sanity.py`、`protocol_overview.py --check` 通過。
+- process 邊界：84 個情境和 20 個新的隨機種子都和預期一樣。
+- 真視窗的情境（Wayland）：127 份都過；驅動視窗的 pipe 測試和 Wayland 的平台測試也過。
+- 沒有在 macOS 和 Windows 上跑過，留到整份 RFC 做完時一起。
