@@ -386,11 +386,17 @@ mod tests {
     impl Process {
         fn new(webgl: Option<Arc<WebGl>>) -> Self {
             let ((tell, said), (refuse, refused)) = (unbounded(), unbounded());
+            // A test may be over before the thread, which is the others' as well, is done
+            // with all that it was sent.
             let contexts = ClientWebGl::new(
                 ChildProcessId(7),
                 webgl,
-                move |msg| tell.send(msg).unwrap(),
-                move || refuse.send(()).unwrap(),
+                move |msg| {
+                    tell.send(msg).ok();
+                },
+                move || {
+                    refuse.send(()).ok();
+                },
             );
             Self {
                 contexts,
