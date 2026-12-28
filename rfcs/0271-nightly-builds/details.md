@@ -38,7 +38,7 @@ GitHub 的限制是每個檔案 2 GiB、每個 Release 1000 個檔案，總大�
 
 ## hardened runtime
 
-Notarization 要求 hardened runtime【推論：Apple 的文件頁沒有讀到內容】，它預設不准產生可執行的記憶體，V8 和 wasmtime 都要。2026-12-26 在 macOS 26.7.3、M4 上，把同一個 `perf` build 用 ad-hoc 簽章（`codesign -s - -o runtime`）配不同的 entitlement，headless、預設的 sandbox，各開一頁 JS 和一頁 wasm 腳本（`tests/scenarios/pages/wasm-hello.html`）：
+Notarization 要求 hardened runtime（Apple 的「Notarizing macOS software before distribution」），它預設不准產生可執行的記憶體，V8 和 wasmtime 都要。2026-12-26 在 macOS 26.7.3、M4 上，把同一個 `perf` build 用 ad-hoc 簽章（`codesign -s - -o runtime`）配不同的 entitlement，headless、預設的 sandbox，各開一頁 JS 和一頁 wasm 腳本（`tests/scenarios/pages/wasm-hello.html`）：
 
 | entitlement | JS（V8） | wasm 腳本（wasmtime） |
 | --- | --- | --- |
@@ -47,8 +47,9 @@ Notarization 要求 hardened runtime【推論：Apple 的文件頁沒有讀到�
 | `allow-jit` | 正常 | 當掉：同上 |
 | `allow-jit` 和 `allow-unsigned-executable-memory` | 正常 | 正常 |
 
-- wasmtime 沒有用 `MAP_JIT` 配置程式碼的記憶體【推論，從只給 `allow-jit` 不夠來看】。第 4 段要選：給第二個 entitlement（簡單，但是整個執行檔都放寬，Browser 也是），或讓我們的 wasmtime 的 fork 用 `MAP_JIT`。
-- renderer 和 GPU process 是同一個執行檔再開一次，所以 entitlement 是共用的。Chromium 是分成好幾個 helper app，各給各的。
+- wasmtime 沒有用 `MAP_JIT` 配置程式碼的記憶體：一般的 `mmap` 拿可讀寫的，寫完用 `mprotect` 改成可執行（50.0.1 的 `sys/unix/mmap.rs` 和 `code_memory.rs`）。第 4 段要選：給第二個 entitlement（簡單，但是整個執行檔都放寬，Browser 也是），或讓我們的 wasmtime 的 fork 用 `MAP_JIT`。
+- renderer 和 GPU process 是同一個執行檔再開一次，所以 entitlement 是共用的。Chromium 是分成好幾個 helper app，各給各的：renderer 和 GPU 的只有 `allow-jit`，主程式沒有這一類的（2026-12-28 看的 `chrome/app/*.plist`）。
+- 沒有簽章的下載檔原本沒有 hardened runtime，什麼都不擋；所以兩個都給也比原本的嚴。
 - **試跑時踩到的**：第一次的腳本對 wasm 腳本那一頁只看有沒有截到圖，四種都「成功」。看 log 才發現 renderer 被 signal 9 結束，截到的是「This page crashed」。
 - 沒有試：真的 Developer ID、notarization、硬體解碼、`.app` 裡面。
 
@@ -75,7 +76,47 @@ Notarization 要求 hardened runtime【推論：Apple 的文件頁沒有讀到�
 
 - **macOS**：Apple Silicon 的執行檔一定要有簽章，連結器會自動加 ad-hoc 的。macOS 15 起，按住 Control 點「打開」不能再略過 Gatekeeper，要到「系統設定 → 隱私權與安全性」放行。`.app` 整包也要重新 ad-hoc 簽過，不然可能說「已損毀」、連放行的按鈕都沒有【推論】。
 - **Keychain**：`os_crypt` 的主金鑰在 Keychain 裡，系統照程式的簽章決定誰能讀。ad-hoc 的沒有開發者的身分，只認得那一個檔案，所以每次更新後多半會再問一次【推論】。第 2 段用兩個不同的 build、自己的 `--user-data-dir` 和另外的登入帳號確認，不要用平常的 profile。
-- **Windows**：SmartScreen 會警告沒有簽章、下載的人又不多的程式【推論】。renderer 只載入 Microsoft 簽章的 DLL（`docs/limitations.md`），一起附的 C runtime 是 Microsoft 簽的，應該沒事【推論】，第 2 段要試。
+- **Windows**：SmartScreen 會警告沒有簽章的程式，要選「其他資訊」再選「仍要執行」。沒有簽章時信譽跟著每一個檔案算，每天的新檔案都從零開始。
+- **Windows 的 Smart App Control**（Windows 11，開著的時候）：微軟的服務不認得、又沒有簽章的程式直接擋下來，不能只放行一個，只能把整個功能關掉。它看每一個執行檔，不只是下載回來的。簽章有效就准它跑。
+- **renderer 的 sandbox**：renderer 只載入 Microsoft 簽章的 DLL（`docs/limitations.md`），一起附的 C runtime 是 Microsoft 簽的，應該沒事【推論】，第 2 段要試。
+
+## macOS 的簽章和 notarization
+
+2026-12-28 查的，都是 Apple 的文件：
+
+- **誰能辦**：個人用本名註冊，每年 99 美元；減免只給非營利組織、學校和政府機關。`Developer ID Application` 的憑證只有帳號的主人（Account Holder）能建，最多五張。
+- **順序**：用 Developer ID 簽 `.app`，要有 hardened runtime 和安全的時間戳，不能有 `get-task-allow`；包成 dmg；整個 dmg 送給 notary service，它也會看裡面的 `.app`；過了之後把 ticket 釘上去（`stapler`），沒有網路時 Gatekeeper 也看得到。ticket 可以釘在 `.app` 或 dmg 上，不能釘在 zip 上。
+- **要多久**：Apple 說大部分 5 分鐘內，98% 在 15 分鐘內，偶爾更久；一天不要超過 75 次。
+- **CI 要拿到的東西**：憑證和它的私鑰（`.p12`）、那份檔案的密碼，和送 notarization 用的 App Store Connect API key。
+- **ticket 釘在哪裡**：只釘在 dmg 上，送一次。`.app` 裡沒有，拖出來之後第一次打開時 Gatekeeper 上網問【推論】；沒有網路又第一次打開的瀏覽器很少。Chromium 送兩次，`.app` 和 dmg 都釘。
+- **不續約時**：已經簽過的照樣能下載、安裝、執行；憑證過期之後不能再簽新的。
+- **憑證被撤銷時，用它簽過的全部都打不開**，裝好的也是。所以鑰匙外洩時，撤銷它也會讓之前的每一版 nightly 失效。
+
+在哪裡簽：
+
+| | 鑰匙碰得到什麼 | macOS 的 runner | 工具 |
+| --- | --- | --- | --- |
+| 編它的 job 的最後幾步 | 同一台機器剛跑過幾百個依賴的 build script，其中一個有問題就能留下程式等著偷 | 一台 | Apple 的 `codesign`、`notarytool` |
+| 另一台 macOS 的 runner | 只有我們的簽章腳本，不編譯、不執行別人的程式 | 兩台，等不到的機會變多；重跑時只重簽，不用重編 | 同上 |
+| Linux 的 runner | 同上 | 一台 | `rcodesign`（第三方；Mozilla 的簽章服務用它送 notarization）。Linux 上沒有 `hdiutil`：dmg 要用另外的工具做，或改成 zip，網址和下載頁跟著改 |
+
+## Windows 的簽章
+
+2026-12-28 查的。個人、每天自動簽一個檔案（`machopo.exe`；C runtime 是 Microsoft 簽的）：
+
+| | 每天自動簽 | 一年 | 結論 |
+| --- | --- | --- | --- |
+| **Certum 的開源憑證，雲端**（選的） | 可以：登入要 TOTP，程式算得出來；每月 5000 次 | 49 歐元 | 只發給個人，名字是「Open Source Developer」加本名；要驗證身分，專案的公開資料要看得出申請人和它的關係 |
+| SSL.com 的個人憑證和 eSigner | 可以，官方的工具支援 | 約 430 美元：憑證 129、eSigner 180（240 次），超過的每次 1 | 備案 |
+| Artifact Signing（微軟，以前叫 Trusted Signing） | 可以，官方的 action | 約 120 美元 | 個人只限美國和加拿大；公司的多幾個地區，微軟的兩頁文件寫的不一樣 |
+| SignPath Foundation | 不行：每次發佈都要人核准 | 免費 | 憑證是基金會的名字；也要專案有一定的名氣 |
+| Microsoft Store | 沒有查 | 沒有查 | Store 的規定：瀏覽器要用 Chromium 或 Gecko 的引擎 |
+
+- **EV 憑證沒有用**：微軟說 2024 年起它不再讓 SmartScreen 直接放行，和一般的一樣要累積。
+- **簽了之後**：信譽跟著簽章的身分走，不用每天從零開始；要多少下載量，微軟沒有說，只說可能要幾個星期、幾百次安裝。
+- **Certum 沒有查到的**：它的條款准不准程式自動登入。自動的工具都不是官方的：`SimplySignDesktop.exe /autologin` 沒有寫在文件裡；[`ssign`](https://github.com/Le-Syl21/ssign) 是 2026-07 才有的 Rust 程式，在 Linux 上直接對 Certum 的服務簽，主要是一個人在維護。
+- **TOTP 的種子等於私鑰**：拿到它和帳號的電子郵件，就能一直用這個名字簽東西，到重發為止。和 macOS 的一樣，要放在編譯碰不到的 job。
+- **憑證最長 459 天**（2026-02-27 起，所有發行者都一樣），每年要換一次。
 
 ## 檔案放哪裡
 
@@ -209,6 +250,7 @@ nightly 和自己編的 machopo 用同一個 profile 的資料夾。新的版本
 - [Console Allocation Policy](https://learn.microsoft.com/en-us/windows/console/console-allocation-policy)、[Application manifests](https://learn.microsoft.com/en-us/windows/win32/sbscs/application-manifests)
 - Servo：https://servo.org/download/ 、https://github.com/servo/servo/blob/main/.github/workflows/release-github.yml 、https://github.com/servo/servo/blob/main/etc/ci/upload_nightly.py 、https://github.com/servo/servo-nightly-builds
 - GitHub：[Release 的限制](https://docs.github.com/en/repositories/releasing-projects-on-github/about-releases)、[latest 的連結](https://docs.github.com/en/repositories/releasing-projects-on-github/linking-to-releases)、[Releases 的 API](https://docs.github.com/en/rest/releases/releases)、[runner](https://docs.github.com/en/actions/reference/runners/github-hosted-runners)、[token 的種類](https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/managing-your-personal-access-tokens)
-- Apple：[macOS 15 的 Gatekeeper](https://developer.apple.com/news/?id=saqachfa)、[Developer Program](https://developer.apple.com/programs/)
+- Apple：[macOS 15 的 Gatekeeper](https://developer.apple.com/news/?id=saqachfa)、[Developer Program](https://developer.apple.com/programs/)、[Notarizing macOS software before distribution](https://developer.apple.com/documentation/security/notarizing-macos-software-before-distribution)、[Customizing the notarization workflow](https://developer.apple.com/documentation/security/customizing-the-notarization-workflow)、[Developer ID](https://developer.apple.com/support/developer-id/)
+- Windows 的簽章：[SmartScreen 的信譽](https://learn.microsoft.com/en-us/windows/apps/package-and-deploy/smartscreen-reputation)、[Smart App Control](https://support.microsoft.com/en-us/windows/smart-app-control-frequently-asked-questions-285ea03d-fa88-4d56-882e-6698afdb7003)、[微軟的比較](https://learn.microsoft.com/en-us/windows/apps/package-and-deploy/code-signing-options)、[Artifact Signing](https://learn.microsoft.com/en-us/azure/artifact-signing/quickstart)、[Store 的規定](https://learn.microsoft.com/en-us/windows/apps/publish/store-policies)、[SignPath 的條件](https://signpath.org/terms)、[Certum 的開源憑證](https://shop.certum.eu/open-source-code-signing-on-simplysign.html)和[要的文件](https://support.certum.eu/en/code-signing-required-documents/)、[eSigner 的價錢](https://www.ssl.com/guide/esigner-pricing-for-code-signing/)
 - 授權：LGPL 2.1 的全文在 `grempreg` 的 release 裡（`COPYING.LGPLv2.1`）、[FFmpeg 的說明](https://ffmpeg.org/legal.html)、[AVC](https://www.via-la.com/licensing-2/avc-h-264/)、[AAC](https://www.via-la.com/licensing-2/aac/)、[Chromium 的影音格式](https://www.chromium.org/audio-video/)、[OpenH264](https://www.openh264.org/)、[Firefox 的影音格式](https://support.mozilla.org/en-US/kb/audio-and-video-firefox)、[fdk-aac-free](https://packages.fedoraproject.org/pkgs/fdk-aac-free/fdk-aac-free/)、[Fraunhofer FDK AAC](https://en.wikipedia.org/wiki/Fraunhofer_FDK_AAC)、[FFmpeg 的質疑](https://ffmpeg.org/pipermail/ffmpeg-devel/2020-February/257322.html)
 - [Chromium 的 snapshot](https://www.chromium.org/getting-involved/download-chromium/)

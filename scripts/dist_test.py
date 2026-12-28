@@ -3,13 +3,16 @@ WebAssembly or its GPU process, draws something else, or crashes, and passes
 on one that does: the machopo is a stand-in that answers as told. `package`
 stops at a license that isn't there or a machopo of another version, and what
 it packs is what `smoke` unpacks; `sources` stops at another commit and at a
-source with something missing. Nothing is built or downloaded here.
+source with something missing. `sign` leaves a download alone until Apple has
+accepted it, and leaves no key behind, whatever fails: macOS's tools are
+stand-ins, too. Nothing is built or downloaded here.
 
     python3 scripts/dist_test.py [-k NAME]
 """
 
 from __future__ import annotations
 
+import argparse
 import base64
 import contextlib
 import importlib.util
@@ -379,6 +382,33 @@ class Package(unittest.TestCase):
         self.assertEqual((code, ran), (1, []))
         self.assertIn("FAILED: the source here is of", said)
 
+    def test_a_mac_app_is_packed_as_it_will_be_signed(self):
+        """As no one, but with the runtime that ours has: what is tried after
+        a build would else run where what people get doesn't."""
+        ran = []
+
+        def runs(command: list) -> None:
+            ran.append([str(part) for part in command])
+
+        with mock.patch.object(dist, "run", runs), mock.patch.object(dist.os, "symlink") as symlink:
+            dist.pack_macos(self.stage, self.folder / "machopo.dmg", dist.Built(self.stage / "machopo", {}),
+                            "machopo 0.0.1", "")
+        signs = next(command for command in ran if command[:2] == ["codesign", "--force"])
+        self.assertEqual(signs[signs.index("--options") + 1], "runtime")
+        self.assertEqual(signs[signs.index("--entitlements") + 1], str(dist.ENTITLEMENTS))
+        self.assertEqual(signs[signs.index("--sign") + 1], "-")
+        self.assertEqual(signs[-1], str(self.stage / "Machopo.app"))
+        # Signed once all is in it, and packed after.
+        self.assertEqual([command[0] for command in ran], ["strip", "codesign", "codesign", "hdiutil"])
+        symlink.assert_called_once_with("/Applications", self.stage / "Applications")
+        self.assertEqual((self.stage / "README.txt").read_text(encoding="utf-8"), "README.txt")
+
+    def test_what_a_mac_app_may_do(self):
+        """Each of them takes some protection away from all of machopo."""
+        self.assertEqual(plistlib.loads(dist.ENTITLEMENTS.read_bytes()),
+                         {"com.apple.security.cs.allow-jit": True,
+                          "com.apple.security.cs.allow-unsigned-executable-memory": True})
+
     def test_what_macos_reads(self):
         said = "machopo 0.0.1 (nightly 2026-12-27, d55b693b)"
         plist = plistlib.loads(plistlib.dumps(dist.info_plist(said, "2026-12-27")))
@@ -407,6 +437,191 @@ class Package(unittest.TestCase):
         desktop = (dist.RESOURCES / "linux" / "machopo.desktop").read_text(encoding="utf-8")
         self.assertIn("\nExec=machopo %u\n", desktop)
         self.assertIn("\nIcon=machopo\n", desktop)
+
+
+IDENTITY = "0123456789ABCDEF0123456789ABCDEF01234567"
+FOUND = f'''  1) {IDENTITY} "Developer ID Application: Someone (TEAM123456)"
+     1 valid identities found
+'''
+
+
+class Mac:
+    """macOS's own tools, as `sign` calls them: each does what is right, but
+    for what a test changes."""
+
+    def __init__(self) -> None:
+        self.ran: list[list[str]] = []
+        self.env: list[dict] = []
+        self.listed = ["/Users/someone/login.keychain-db"]
+        self.keychains: set[str] = set()
+        self.found = FOUND
+        self.answer = json.dumps({"id": "a-submission", "status": "Accepted", "message": "Processing complete"})
+        # The command that fails: what it starts with.
+        self.fails: list[str] | None = None
+
+    def call(self, command: list, **options) -> subprocess.CompletedProcess:
+        command = [str(part) for part in command]
+        self.ran.append(command)
+        self.env.append(dict(os.environ))
+        if self.fails and command[:len(self.fails)] == self.fails:
+            if options.get("check"):
+                raise subprocess.CalledProcessError(1, command)
+            return subprocess.CompletedProcess(command, 1, "", "it broke")
+        said = self.does(command)
+        return subprocess.CompletedProcess(command, 0, said or "", "")
+
+    def does(self, command: list[str]) -> str | None:
+        if command[0] == "codesign" and IDENTITY in command:
+            # It finds a key in the keychains that are listed, of which the
+            # login one has what else someone's machine signs with meanwhile.
+            assert set(self.listed) == self.keychains | {"/Users/someone/login.keychain-db"}
+        if command[:2] == ["hdiutil", "attach"]:
+            binary = Path(command[command.index("-mountpoint") + 1]) / "Machopo.app/Contents/MacOS/machopo"
+            binary.parent.mkdir(parents=True)
+            binary.write_text("no one's", encoding="utf-8")
+            (binary.parents[1] / "Resources").mkdir()
+            (binary.parents[1] / "Resources" / "README.txt").write_text("words", encoding="utf-8")
+        elif command[0] == "ditto":
+            shutil.copytree(command[1], command[2])
+        elif command[:2] == ["codesign", "--force"]:
+            (Path(command[-1]) / "Contents/MacOS/machopo").write_text("ours", encoding="utf-8")
+        elif command[:2] == ["hdiutil", "create"]:
+            stage = Path(command[command.index("-srcfolder") + 1])
+            shutil.copy(stage / "Machopo.app/Contents/MacOS/machopo", command[-1])
+        elif command[:2] == ["security", "list-keychains"]:
+            if "-s" in command:
+                self.listed = command[command.index("-s") + 1:]
+            return "".join(f'    "{keychain}"\n' for keychain in self.listed)
+        elif command[:2] == ["security", "create-keychain"]:
+            self.keychains.add(command[-1])
+        elif command[:2] == ["security", "delete-keychain"]:
+            self.keychains.remove(command[-1])
+        elif command[:2] == ["security", "import"]:
+            assert Path(command[2]).read_bytes() == b"a certificate"
+        elif command[:2] == ["security", "find-identity"]:
+            return self.found
+        elif command[:3] == ["xcrun", "notarytool", "submit"]:
+            assert Path(command[command.index("--key") + 1]).read_text(encoding="utf-8") == "the\nkey\n"
+            # By now the key that signs is gone.
+            assert not self.keychains
+            return self.answer
+        elif command[:3] == ["xcrun", "notarytool", "log"]:
+            return "why Apple says no"
+        return None
+
+    def named(self, *start: str) -> list[list[str]]:
+        return [command for command in self.ran if command[:len(start)] == list(start)]
+
+
+class Sign(unittest.TestCase):
+    GIVEN = {"MACHOPO_SIGNING_CERTIFICATE": base64.b64encode(b"a certificate").decode() + "\n",
+             "MACHOPO_SIGNING_PASSWORD": "a password", "MACHOPO_NOTARY_KEY": "the\nkey\n",
+             "MACHOPO_NOTARY_KEY_ID": "KEY1234567", "MACHOPO_NOTARY_ISSUER": "an-issuer"}
+
+    def setUp(self) -> None:
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.folder = Path(folder.name).resolve()
+        self.dmg = self.folder / "machopo.dmg"
+        self.dmg.write_text("no one's", encoding="utf-8")
+
+    def sign(self, mac: Mac, given: dict | None = None) -> tuple[int, str]:
+        said = io.StringIO()
+        with (mock.patch.object(dist.subprocess, "run", mac.call), mock.patch.object(dist.os, "symlink"),
+              mock.patch.dict(os.environ, self.GIVEN if given is None else given), contextlib.redirect_stdout(said)):
+            code = dist.cmd_sign(argparse.Namespace(file=self.dmg))
+        # Whatever came of it, no key is left, nor a file one was in, and
+        # whoever ran it has their keychains as they were.
+        self.assertEqual(mac.keychains, set())
+        self.assertEqual(mac.listed, ["/Users/someone/login.keychain-db"])
+        self.assertEqual(list(self.folder.iterdir()), [self.dmg])
+        for secret in ("a password", "the\nkey", self.GIVEN["MACHOPO_SIGNING_CERTIFICATE"].strip(), "Someone"):
+            self.assertNotIn(secret, said.getvalue())
+        self.assertEqual(self.dmg.read_text(encoding="utf-8"), "no one's" if code else "ours")
+        return code, said.getvalue()
+
+    def test_signed_and_notarized(self):
+        mac = Mac()
+        code, said = self.sign(mac)
+        self.assertEqual(code, 0, said)
+        app, dmg = (command for command in mac.named("codesign") if "--sign" in command)
+        for command in (app, dmg):
+            self.assertEqual(command[command.index("--sign") + 1], IDENTITY)
+            self.assertIn("--timestamp", command)
+        self.assertEqual(app[app.index("--options") + 1], "runtime")
+        self.assertEqual(app[app.index("--entitlements") + 1], str(dist.ENTITLEMENTS))
+        # The file that Apple has seen is the one that is stapled, and the one
+        # that is asked about before it replaces the other.
+        submit, = mac.named("xcrun", "notarytool", "submit")
+        self.assertIn("--wait", submit)
+        self.assertEqual({submit[submit.index("--key-id") + 1], submit[submit.index("--issuer") + 1]},
+                         {"KEY1234567", "an-issuer"})
+        self.assertEqual(mac.named("xcrun", "stapler", "staple"), [["xcrun", "stapler", "staple", submit[3]]])
+        self.assertEqual(dmg[-1], submit[3])
+        asked = mac.named("spctl")
+        self.assertEqual([command[-1] for command in asked], [submit[3], app[-1]])
+        self.assertLess(mac.ran.index(mac.named("xcrun", "stapler")[0]), mac.ran.index(asked[0]))
+
+    def test_no_program_is_given_the_secrets(self):
+        mac = Mac()
+        self.sign(mac)
+        for command, env in zip(mac.ran, mac.env):
+            self.assertFalse(set(self.GIVEN) & set(env), command)
+
+    def test_a_secret_that_isnt_there(self):
+        for name in self.GIVEN:
+            with self.subTest(name):
+                mac = Mac()
+                code, said = self.sign(mac, {**self.GIVEN, name: ""})
+                self.assertEqual((code, mac.ran), (1, []))
+                self.assertIn(name, said)
+
+    def test_whatever_fails(self):
+        for fails in (["hdiutil", "attach"], ["security", "create-keychain"], ["security", "import"],
+                      ["security", "set-key-partition-list"], ["codesign", "--force"], ["codesign", "--verify"],
+                      ["hdiutil", "create"], ["codesign", "--timestamp"], ["xcrun", "stapler"], ["spctl"]):
+            with self.subTest(fails):
+                mac = Mac()
+                mac.fails = fails
+                code, said = self.sign(mac)
+                self.assertEqual(code, 1)
+                self.assertIn("FAILED: ", said)
+
+    def test_a_certificate_that_isnt_one_of_ours(self):
+        for found in ("     0 valid identities found\n",
+                      FOUND.replace("Developer ID Application", "Apple Development"),
+                      FOUND + FOUND.replace("0123", "4567")):
+            with self.subTest(found):
+                mac = Mac()
+                mac.found = found
+                code, said = self.sign(mac)
+                self.assertEqual((code, mac.named("codesign")), (1, []))
+                self.assertIn("valid Developer ID Application identities, not one", said)
+
+    def test_apple_says_no(self):
+        for status, reasons in (("Invalid", True), ("Rejected", True), ("In Progress", False), (None, False)):
+            with self.subTest(status):
+                mac = Mac()
+                mac.answer = json.dumps({"id": "a-submission", "status": status, "message": "a message"})
+                code, said = self.sign(mac)
+                self.assertEqual(code, 1)
+                self.assertIn(f"Apple hasn't accepted it: {status} (a message)", said)
+                self.assertEqual("why Apple says no" in said, reasons)
+                self.assertEqual(mac.named("xcrun", "stapler"), [])
+
+    def test_apple_says_nothing(self):
+        mac = Mac()
+        mac.fails = ["xcrun", "notarytool", "submit"]
+        code, said = self.sign(mac)
+        self.assertEqual(code, 1)
+        self.assertIn("no answer of Apple's: it broke", said)
+
+    def test_what_is_no_dmg(self):
+        said = io.StringIO()
+        with mock.patch.object(dist.subprocess, "run") as run, contextlib.redirect_stdout(said):
+            for file in (self.folder / "another.dmg", Path(__file__)):
+                self.assertEqual(dist.cmd_sign(argparse.Namespace(file=file)), 2)
+        run.assert_not_called()
 
 
 if __name__ == "__main__":

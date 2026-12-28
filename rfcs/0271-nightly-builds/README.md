@@ -50,13 +50,14 @@ https://github.com/machopo/nightly-builds/releases/latest/download/machopo-aarch
 
 ```
 prepare ──┬─ build macOS ───┐
-          ├─ build Windows ─┼─ publish
+          ├─ build Windows ─┼─ sign（macOS）── publish
           └─ build Linux ───┘
 ```
 
 - **prepare**：定下日期（UTC）和 commit，傳給後面每一個 job。commit 是這份 workflow 自己的（`job.workflow_sha`），所以 workflow、打包的腳本和 machopo 一定是同一份。`main` 和上一個 Release 是同一個 commit 時，到這裡就結束；是別的 commit、但是那一天已經有 Release 時失敗。要附的原始碼也在這裡打包。日期只在這裡定一次：GitHub 的排程會晚好幾個小時才開始（`details.md` 的「現況」），各 job 自己看時間的話可能跨過午夜。
 - **build**：每個平台編、打包、試跑，結果留成那次執行的 artifact。
-- **publish**：三個平台都成功才跑。它只下載 artifact 再建 Release，不 checkout 也不執行 machopo 的程式，因為只有它拿得到寫 `nightly-builds` 的權限。
+- **sign**：macOS 的下載檔換成我們的簽章、送 Apple 公證、再試跑一次。在另一台什麼都沒編過的 runner 上，只有它拿得到簽章的鑰匙（已決定的事項第 11 條）。呼叫的那一方給 `sign: true` 才跑，所以 Apple 的帳號辦好之前，每天的照舊發佈沒有簽的。
+- **publish**：三個平台都成功（要簽的話也簽好了）才跑。它只下載 artifact 再建 Release，不 checkout 也不執行 machopo 的程式，因為只有它拿得到寫 `nightly-builds` 的權限。
 
 先建 draft、傳完全部的檔案才發佈，所以 `latest` 是整份一次換過去，看不到傳到一半的；傳到一半失敗留下的 draft，再跑一次時刪掉重來。傳完之後先在 `nightly-builds` 的 `latest.txt` commit 這一版的日期和 machopo 的 commit，再發佈，tag 指到那個 commit：公開的 repo 60 天沒有活動，GitHub 會停掉它的排程。發佈時還是明確指定它是 latest。那個日期的 Release 已經有了就失敗，不覆蓋。
 
@@ -128,7 +129,7 @@ prepare ──┬─ build macOS ───┐
 1. **三個平台編得出來**：workflow 只編和試跑，不打包、不發佈；用現有的 `perf`；量時間、記憶體和大小。macOS 和 Windows 從來沒有在 CI 上編過 machopo，macOS 的 runner 只有 7 GB 記憶體，ThinLTO 可能不夠。這一段的結果可能改變後面的設計。
 2. **打包**：`--version`、圖示、`.app`、Windows 的 console、`licenses/`、`dist.py package`；workflow 改成打包、試跑解開的。
 3. **發佈和下載頁**：`nightly-builds`、寫入的權限、第一個 Release、machopo.org 的頁面、打開排程。
-4. **簽章**：macOS 的 Developer ID 和 notarization；Windows 的看那時的情況。
+4. **簽章**：先做 macOS 的 Developer ID 和 notarization，做好再做 Windows 的（已決定的事項第 9、10 條）。
 
 ## 缺點
 
@@ -161,12 +162,17 @@ prepare ──┬─ build macOS ───┐
 6. **圖示是橘底白色的 M**（2026-12-27），照網站上現在的那個，用幾何圖形畫，不用字型。在 16 像素也看得清楚，之後隨時能換。不選分頁列裡的 M（小尺寸要另外畫）和深色底、折起來的 M（網站要跟著換）。
 7. **由 `nightly-builds` 每天呼叫主 repo 的 workflow，不用鑰匙**（2026-12-28）。被呼叫的 workflow 用呼叫那一方的權限，只有 publish 那個 job 拿得到寫入的；沒有東西可以外洩，也沒有要換的。不選 GitHub App（2026-12-26 的看法）：要保管一把不會過期的私鑰。不選 PAT（Servo）：綁在一個人的帳號上，組織預設最長 366 天，忘了換就停。原本不選「workflow 放在 `nightly-builds`」，是因為打包的改動和程式不在同一個 commit；只把排程放過去就沒有這個問題。代價是執行紀錄在另一個 repo，還有它的排程會因為 60 天沒有活動被停掉，所以每次發佈都 commit 一行。比較在 `details.md` 的「怎麼寫另一個 repo」。
 8. **macOS 等不到 runner 的那天就沒有新版**（2026-12-28），一天只排一次，和 Servo 一樣；下載頁停在前一個好的版本。要補的話，在 `nightly-builds` 的那次執行按「Re-run failed jobs」：只重編失敗的平台，成功就接著發佈（試過，`progress.md` 的「第 3 段」）。不選一天排三次、發過了就結束（建議的）：真的編不過的那天會失敗三次。不選另外一個 workflow 只重跑 macOS：要多給它重跑的權限，也最難測。代價是缺版的日子比較多（`details.md` 的「runner」）。
+9. **macOS 的下載檔用 Developer ID 簽章，再送 notarization**（2026-12-28），用個人的 Apple Developer Program 帳號，每年 99 美元。第一次打開只問一次要不要開，不用再到「系統設定」放行；每天的簽章是同一個身分，更新後 Keychain 應該不會再問密碼【推論，做好時要試】。不選維持 ad-hoc（Servo 的做法）：不用付錢、不用保管鑰匙，但是每個人第一次都要自己放行。代價是有了要保管的鑰匙（到這裡為止沒有）、開發者的本名會寫在簽章裡，還有每天多等 Apple 一次，它出問題的那天就沒有新版。
+10. **Windows 的等 macOS 做好再做，用 Certum 的開源憑證**（2026-12-28），雲端的那一種，一年 49 歐元。馬上有的好處是 Smart App Control 不會因為沒有簽章就擋下來；SmartScreen 的警告照樣會有，要等這個身分累積信譽。不選 Artifact Signing：個人只限美國和加拿大。不選 SignPath：每次發佈都要人核准，每天自動發的做不到。不選 Microsoft Store：規定瀏覽器要用 Chromium 或 Gecko 的引擎。SSL.com 的個人憑證留作備案：官方支援自動簽，但是一年約 430 美元。買之前要先問 Certum 准不准程式自動登入。比較在 `details.md` 的「Windows 的簽章」。
+11. **macOS 在另一台 CI 的 runner 上簽**（2026-12-28），用 Apple 自己的 `codesign` 和 `notarytool`。編 machopo 的那一台跑過幾百個依賴的 build script，有問題的那一個能留下程式等著偷鑰匙；而撤銷憑證會讓簽過的每一版都打不開。簽的那一台不編譯，刪掉鑰匙之後才試跑 machopo。不選編完接著簽：最簡單，只要一台，但是鑰匙碰得到別人的程式。不選在 Linux 上用 `rcodesign`：不用等第二台 macOS，但是多信任一個第三方工具，dmg 也要換做法。代價是每天要等到兩台 macOS 的 runner；第二台等不到時，「Re-run failed jobs」只重簽，不用重編。沒有簽成、或 Apple 沒有准的那天就沒有新版，和第 8 條一樣。
 
 ## 待決定
 
-第 4 段之前：
+第 4 段的 macOS：
 
-1. **要不要付 Apple 每年 99 美元**。沒有 Developer ID 時，macOS 15 以後使用者要到「系統設定」放行；每天的簽章都不同，Keychain 多半每次更新後都會再問一次密碼。
+1. **給哪些 entitlement**：現在寫的是 `allow-jit` 和 `allow-unsigned-executable-memory` 都給（試過唯一能用的）；或讓我們的 wasmtime 的 fork 用 `MAP_JIT`，拿掉第二個（`details.md` 的「hardened runtime」）。
+
+第 4 段的 Windows：Certum 准不准程式自動登入（要由 machopo 的人去問），和用哪個工具簽。
 
 用實測回答的（第 1 段，結果在 `details.md` 的「大小」和「runner」）：三個平台各要多久、macOS 的 7 GB 夠不夠、Windows 的執行檔要帶哪些 DLL、`ubuntu-22.04` 上編不編得過。
 

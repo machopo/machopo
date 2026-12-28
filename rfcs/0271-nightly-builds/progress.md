@@ -17,7 +17,8 @@
 | 3c 建 `nightly-builds`，試著發佈一次，確認完刪掉 | ✅ | 2026-12-28 |
 | 3d 接回 `main` | ✅ | 2026-12-28 |
 | 3e 第一次真的發佈，下載頁上線，打開排程 | ✅ 排程還沒有自己跑過 | 2026-12-28 |
-| 4 簽章 | | |
+| 4a macOS 的簽章和 notarization | 🚧 `dist.py sign` 和 workflow 的 `sign` 寫好了，還沒有在 macOS 上跑過；真的簽要等 Apple 的帳號 | |
+| 4b Windows 的簽章 | 4a 做好之後 | |
 
 ## 驗收
 
@@ -29,6 +30,7 @@
 | 執行檔裡的 crate 都有准許的授權和全文；存著的 V8 的授權是這一版的 | `python3 scripts/licenses_test.py` |
 | 存著的圖示就是 `icon.py` 畫的；執行檔裡有圖示和 manifest；`--version` | `python3 scripts/icon_test.py`、`cargo test -p shell --test it executable::` |
 | 附的原始碼：別的 commit、少了檔案就停 | `python3 scripts/dist_test.py`；真的：`python3 scripts/dist.py sources` |
+| 簽章：Apple 沒有准就不換掉原來的檔案；鑰匙簽完就刪，哪一步失敗都不留下，log 裡沒有秘密 | `python3 scripts/dist_test.py`；真的：`nightly-builds` 的 workflow |
 | 下載檔解開來跑得起來 | `python3 scripts/dist.py package`，再 `python3 scripts/dist.py smoke target/dist/<檔名>` |
 
 ## 做過的檢查
@@ -85,3 +87,12 @@
 - **上線前更新 rustls**，2026-12-28：0.23.45 有 4 個公開的安全問題，會跟著下載檔出去，換成 0.23.47。沒有換到最新的：0.23.48 起改了交握預設的金鑰，和 Chrome 不一樣，也比較慢，要換得先決定送哪幾種。
 - **下載頁上線**，2026-12-28：在 https://machopo.org/download/ 看過，寬的和 375 的都對，日期、commit、大小、SHA-256 都讀得到，每個連結都通。上線前補了一句：拿舊版來試時要另外給一個資料夾。
 - **沒有試的**：排程（2026-12-28 打開，還沒有自己跑過）；`github-actions[bot]` 的 commit 算不算 60 天的活動（文件沒有說）；從瀏覽器下載之後 Gatekeeper 和 SmartScreen 的樣子（頁面照文件寫的）。
+
+### 第 4 段
+
+2026-12-28，在 Windows 11 上寫的，macOS 的工具都是假的。
+
+- **測試**：`dist_test.py` 38 個都過。
+- **mutation test**：`mutants-4.toml` 22 條，都抓到。第一次漏了一條：簽章時沒有把原本的 keychain 也留在清單裡，假的 `codesign` 沒有看清單；補上了。
+- **workflow**：YAML 和 shell 的語法看過。
+- **沒有試的**：在 macOS 上跑（打包改成有 hardened runtime 的，還有 `sign` 的每一步）；真的憑證和公證；`environment` 的秘密從另一個 repo 傳過來；更新後 Keychain 還問不問密碼；GPU 解碼和真的視窗在 hardened runtime 底下。

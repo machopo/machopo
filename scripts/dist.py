@@ -4,6 +4,7 @@ builds it every day):
 
     python3 scripts/dist.py package         # what this platform's people download, into target/dist/
     python3 scripts/dist.py smoke FILE      # whether that, or an executable, runs at all
+    python3 scripts/dist.py sign FILE.dmg   # signs macOS's as ours, and has Apple check it
     python3 scripts/dist.py sources         # the source it was built from, into target/dist/
 
 `package` builds machopo as it is measured (the `perf` profile), without its
@@ -19,6 +20,12 @@ of JS and one whose script is WebAssembly. It says what the pages hold and
 what was drawn, rather than that there was a screenshot: one of a page whose
 renderer crashed is a fine screenshot, of "This page crashed".
 
+`sign` puts our signature (a Developer ID) in place of no one's on the
+`Machopo.app` in a `.dmg`, has Apple notarize it, and only then writes it
+over the one it was given. It builds and runs nothing, and what it needs is
+in the environment (`SIGNING` below), so that it can be done on a machine
+that no one else's code has run on.
+
 `sources` packs machopo's and our FFmpeg's, which the LGPL has us give out in
 the place the downloads are given out in.
 
@@ -30,11 +37,13 @@ from __future__ import annotations
 
 import argparse
 import base64
+import contextlib
 import json
 import os
 import plistlib
 import queue
 import re
+import secrets
 import shutil
 import struct
 import subprocess
@@ -97,6 +106,14 @@ RESOURCES = ROOT / "resources"
 ARCHIVES = {"aarch64-apple-darwin": "machopo-aarch64-apple-darwin.dmg",
             "x86_64-pc-windows-msvc": "machopo-x86_64-pc-windows-msvc.zip",
             "x86_64-unknown-linux-gnu": "machopo-x86_64-unknown-linux-gnu.tar.gz"}
+# What macOS lets `Machopo.app` do that its hardened runtime doesn't.
+ENTITLEMENTS = RESOURCES / "macos" / "machopo.entitlements"
+# What `sign` reads in the environment: the certificate with its key (a
+# `.p12`, in Base64) and that file's password; and a key of App Store
+# Connect's API (the text of its `.p8`), its ID and its issuer's, which is who
+# asks Apple to notarize.
+SIGNING = ["MACHOPO_SIGNING_CERTIFICATE", "MACHOPO_SIGNING_PASSWORD",
+           "MACHOPO_NOTARY_KEY", "MACHOPO_NOTARY_KEY_ID", "MACHOPO_NOTARY_ISSUER"]
 # What the Windows executable needs that Windows doesn't have: Microsoft's C
 # runtime, which it lets anyone give out with their program.
 WINDOWS_RUNTIME = ["vcruntime140.dll", "vcruntime140_1.dll"]
@@ -358,6 +375,87 @@ def run(command: list[str | Path]) -> None:
     subprocess.run([str(part) for part in command], check=True)
 
 
+def quietly(command: list[str | Path]) -> str:
+    """What a command says, where a secret is part of it: when it fails, it is
+    named, but not written out as `run`'s is."""
+    result = subprocess.run([str(part) for part in command], capture_output=True, encoding="utf-8", errors="replace")
+    if result.returncode:
+        raise RuntimeError(f"`{command[0]} {command[1]}` failed: {result.stderr.strip()}")
+    return result.stdout
+
+
+def sign_app(app: Path, identity: str = "-") -> None:
+    """Signs `Machopo.app` as who `identity` is, or as no one: Apple silicon
+    runs nothing without a signature."""
+    # The hardened runtime is what Apple asks of what it notarizes. No one's
+    # has it too, so that what is tried after a build is held to the same.
+    run(["codesign", "--force", "--options", "runtime", "--entitlements", ENTITLEMENTS,
+         "--timestamp=none" if identity == "-" else "--timestamp", "--sign", identity, app])
+    run(["codesign", "--verify", "--strict", "--verbose=2", app])
+
+
+def pack_dmg(stage: Path, archive: Path) -> None:
+    """Packs the `Machopo.app` in `stage`, with what is seen beside it."""
+    os.symlink("/Applications", stage / "Applications")
+    shutil.copyfile(stage / "Machopo.app" / "Contents" / "Resources" / "README.txt", stage / "README.txt")
+    run(["hdiutil", "create", "-volname", "Machopo", "-srcfolder", stage, "-format", "UDZO", "-ov", archive])
+
+
+@contextlib.contextmanager
+def signing_keychain(folder: Path, certificate: bytes, password: str) -> typing.Iterator[str]:
+    """The identity `codesign` knows `certificate` by, for as long as it is in
+    a keychain: one of its own in `folder`, deleted at the end with the key."""
+    keychain, file, unlocks = folder / "signing.keychain-db", folder / "certificate.p12", secrets.token_hex(16)
+    listed = re.findall(r'"(.+)"', quietly(["security", "list-keychains", "-d", "user"]))
+    quietly(["security", "create-keychain", "-p", unlocks, keychain])
+    try:
+        # `codesign` finds a key only in the keychains that are listed.
+        quietly(["security", "list-keychains", "-d", "user", "-s", keychain, *listed])
+        # With no options: it doesn't lock itself after a while.
+        quietly(["security", "set-keychain-settings", keychain])
+        quietly(["security", "unlock-keychain", "-p", unlocks, keychain])
+        file.write_bytes(certificate)
+        quietly(["security", "import", file, "-f", "pkcs12", "-k", keychain, "-P", password,
+                 "-T", "/usr/bin/codesign"])
+        # Else macOS asks, in a window, whether `codesign` may use the key.
+        quietly(["security", "set-key-partition-list", "-S", "apple-tool:,apple:", "-s", "-k", unlocks, keychain])
+        # `-v`: those that are valid today.
+        said = quietly(["security", "find-identity", "-v", "-p", "codesigning", keychain])
+        found = re.findall(r'\b([0-9A-F]{40}) "Developer ID Application: ', said)
+        if len(found) != 1:
+            raise RuntimeError(f"the certificate has {len(found)} valid Developer ID Application identities, not one")
+        yield found[0]
+    finally:
+        file.unlink(missing_ok=True)
+        quietly(["security", "delete-keychain", keychain])
+        quietly(["security", "list-keychains", "-d", "user", "-s", *listed])
+
+
+def notarize(dmg: Path, folder: Path, key: str, key_id: str, issuer: str) -> None:
+    """Has Apple check `dmg` and what is in it, and puts its answer in the
+    file, where Gatekeeper finds it without a network."""
+    file = folder / "notary.p8"
+    who = ["--key", file, "--key-id", key_id, "--issuer", issuer]
+    try:
+        file.write_text(key, encoding="utf-8", newline="\n")
+        # Most take minutes. Its answer is read, whatever it exits with.
+        command = ["xcrun", "notarytool", "submit", dmg, *who, "--wait", "--timeout", "1h", "--output-format", "json"]
+        result = subprocess.run([str(part) for part in command], capture_output=True, encoding="utf-8",
+                                errors="replace")
+        try:
+            answer = json.loads(result.stdout)
+        except ValueError:
+            raise RuntimeError(f"no answer of Apple's: {result.stderr.strip()}") from None
+        status = answer.get("status")
+        if status in ("Invalid", "Rejected"):
+            print(quietly(["xcrun", "notarytool", "log", answer["id"], *who]))
+        if status != "Accepted":
+            raise RuntimeError(f"Apple hasn't accepted it: {status} ({answer.get('message')})")
+    finally:
+        file.unlink(missing_ok=True)
+    run(["xcrun", "stapler", "staple", dmg])
+
+
 def pack_macos(stage: Path, archive: Path, built: Built, version: str, day: str) -> None:
     app = stage / "Machopo.app" / "Contents"
     (app / "MacOS").mkdir(parents=True)
@@ -369,12 +467,8 @@ def pack_macos(stage: Path, archive: Path, built: Built, version: str, day: str)
     for name in ("licenses", "README.txt"):
         shutil.move(stage / name, app / "Resources" / name)
     (app / "Info.plist").write_bytes(plistlib.dumps(info_plist(version, day)))
-    # No one's signature, but one: Apple silicon runs nothing without.
-    run(["codesign", "--force", "--sign", "-", app.parent])
-    run(["codesign", "--verify", "--strict", "--verbose=2", app.parent])
-    os.symlink("/Applications", stage / "Applications")
-    shutil.copyfile(app / "Resources" / "README.txt", stage / "README.txt")
-    run(["hdiutil", "create", "-volname", "Machopo", "-srcfolder", stage, "-format", "UDZO", "-ov", archive])
+    sign_app(app.parent)
+    pack_dmg(stage, archive)
 
 
 def check_runtime(executable: bytes) -> None:
@@ -557,6 +651,43 @@ def cmd_sources(_: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_sign(args: argparse.Namespace) -> int:
+    file = args.file.resolve()
+    if file.suffix != ".dmg" or not file.is_file():
+        print(f"no .dmg at {file}")
+        return 2
+    # Taken out of the environment: none of the programs below is given them.
+    given = {name: os.environ.pop(name, "") for name in SIGNING}
+    missing = [name for name in SIGNING if not given[name]]
+    if missing:
+        print(f"FAILED: not in the environment: {', '.join(missing)}")
+        return 1
+    certificate, password, *notary = given.values()
+    try:
+        with tempfile.TemporaryDirectory(dir=file.parent) as name:
+            folder = Path(name)
+            stage, signed = folder / "machopo", folder / file.name
+            stage.mkdir()
+            unpacked = unpack(file, folder).parents[2]
+            app = unpacked.rename(stage / unpacked.name)
+            with signing_keychain(folder, base64.b64decode(certificate), password) as identity:
+                sign_app(app, identity)
+                pack_dmg(stage, signed)
+                run(["codesign", "--timestamp", "--sign", identity, signed])
+            notarize(signed, folder, *notary)
+            # What Gatekeeper says of each when someone opens it. More verbose,
+            # it would write who signed it into a log that anyone can read.
+            run(["spctl", "--assess", "--type", "open", "--context", "context:primary-signature", "--verbose=1",
+                 signed])
+            run(["spctl", "--assess", "--type", "execute", "--verbose=1", app])
+            signed.replace(file)
+    except (RuntimeError, ValueError, OSError, subprocess.CalledProcessError) as error:
+        print(f"FAILED: {error}")
+        return 1
+    print(f"{file.name}: signed and notarized, {file.stat().st_size:,} bytes")
+    return 0
+
+
 def cmd_smoke(args: argparse.Namespace) -> int:
     file = args.file.resolve()
     if not file.is_file():
@@ -601,6 +732,9 @@ def main() -> int:
     smoke_parser = sub.add_parser("smoke", help="whether a machopo runs: JS, a WebAssembly script, drawing")
     smoke_parser.add_argument("file", type=Path, help="a download, or a machopo")
     smoke_parser.set_defaults(run=cmd_smoke)
+    sign_parser = sub.add_parser("sign", help="signs a .dmg as ours and has Apple notarize it (macOS)")
+    sign_parser.add_argument("file", type=Path, help="the .dmg, which is replaced")
+    sign_parser.set_defaults(run=cmd_sign)
     sub.add_parser("sources", help="packs the source of machopo and its FFmpeg").set_defaults(run=cmd_sources)
     args = parser.parse_args()
     return args.run(args)
