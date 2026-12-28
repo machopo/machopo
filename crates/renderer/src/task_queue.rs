@@ -2148,6 +2148,7 @@ mod tests {
                 status: protocol::network::CompletionStatus {
                     error: None,
                     encoded_body_length: 4,
+                    decoded_body_length: 4,
                     completion_time: ipc::TimeTicks::now(),
                 },
             };
@@ -2223,6 +2224,7 @@ mod tests {
                     status: protocol::network::CompletionStatus {
                         error: None,
                         encoded_body_length: 2,
+                        decoded_body_length: 2,
                         completion_time: ipc::TimeTicks::now(),
                     },
                 },
@@ -2285,6 +2287,7 @@ mod tests {
                     status: protocol::network::CompletionStatus {
                         error: None,
                         encoded_body_length: 2,
+                        decoded_body_length: 2,
                         completion_time: ipc::TimeTicks::now(),
                     },
                 },
@@ -2321,6 +2324,7 @@ mod tests {
             status: protocol::network::CompletionStatus {
                 error: None,
                 encoded_body_length: 2,
+                decoded_body_length: 2,
                 completion_time: ipc::TimeTicks::now(),
             },
         };

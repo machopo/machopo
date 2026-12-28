@@ -185,6 +185,17 @@ impl ThenScript for SendScriptRoot {
             let answer = if allowed {
                 host.fetch_xhr_sync(&request, timeout)
             } else {
+                // A load that was over as it began, to a window's page.
+                if let Some(document) = request.document
+                    && dom::EndedLoad::tells_of(&request.url)
+                {
+                    host.mutate(|cx| {
+                        let (url, now) = (request.url.clone(), std::time::Instant::now());
+                        let by = request.resource_initiator();
+                        let refused = dom::EndedLoad::unknown(document, url, by, now, now);
+                        crate::add_ended_load(cx, refused);
+                    });
+                }
                 SyncXhrOutcome::NetworkError.into()
             };
             // What was found at its redirects (by the browser, which
@@ -1018,6 +1029,7 @@ pub(crate) fn abort<H: ScriptHost>(
     });
 
     if let Some(generation) = fire_info {
+        host.send_fetches();
         // WHATWG XHR §4.5.8 step 4: dispatch `readystatechange`, then
         // re-check `upload_complete` / `upload_listener` live (an `open()`
         // inside `readystatechange` resets them), then unconditionally fire
@@ -1865,6 +1877,9 @@ fn fail_active_request<H: ScriptHost>(
     let Some((generation, fire_upload)) = info else {
         return;
     };
+    if is_timeout {
+        host.send_fetches();
+    }
 
     fire_simple_event(host, xhr, names::event::READYSTATECHANGE);
     if !generation_matches(host, xhr, generation) {

@@ -132,6 +132,14 @@ pub fn send_sheet_fetches(
         origin.referrer =
             dom.read(|cx| crate::fetch::document_referrer_url(cx, document.get(cx.gc)));
         origin.referrer_policy = link.referrer_policy;
+        // One in the body holds up only what comes after it. That there is a
+        // body says nothing: the parser may be well into it before a sheet of
+        // the `<head>` is asked for.
+        origin.render_blocking = blocks_scripts
+            && dom.read(|cx| {
+                let body = cx.body(document.get(cx.gc));
+                !body.is_some_and(|body| cx.is_inclusive_ancestor(body, link.link.get(cx.gc)))
+            });
         // Its document's Content Security Policy (`style-src-elem`), its
         // nonce the `<link>`'s: one refused is never sent and fails as one
         // the browser refused would, its `error` fired.
@@ -173,7 +181,9 @@ pub fn send_sheet_fetches(
                 request_origin.as_deref(),
                 &origin,
             ),
-            Some(reason) => sink.refuse_subresource(frame, document_id, &effective_url, reason),
+            Some(reason) => {
+                sink.refuse_subresource(frame, document_id, &effective_url, reason, &origin)
+            }
         };
         let Some(request_id) = sent else {
             dom.mutate(|cx| cx.note_load_failed(document.get(cx.gc), effective_url));

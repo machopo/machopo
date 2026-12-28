@@ -329,6 +329,11 @@ pub(crate) fn run_element_task<H: ScriptHost>(
                     crate::performance::notify(host, performance);
                 }
             }
+            (ElementTaskKind::ResourceTimingBufferFull, _) => {
+                if let Some(performance) = &target {
+                    crate::performance::fire_buffer_full(host, performance);
+                }
+            }
             (ElementTaskKind::ReportingObserver, _) => {
                 crate::reporting::notify(host, global);
             }

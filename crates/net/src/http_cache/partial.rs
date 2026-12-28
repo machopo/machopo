@@ -337,7 +337,7 @@ mod tests {
             remote_address: None,
             protocol: "h2",
             encoded_headers_length: 0,
-            from_cache: false,
+            cache_state: protocol::network::CacheState::NotCached,
         }
     }
 

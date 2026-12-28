@@ -1,0 +1,179 @@
+# net: when a request went out and TLS started, who may know, what the cache answered.
+test = ["cargo", "test", "-q", "-p", "net", "-p", "site", "--", "timing", "http", "cors", "tls", "websocket", "hsts", "client"]
+timeout = 600
+
+[[mutant]]
+name = "TAO: the same origin has to allow it too"
+file = "crates/net/src/cors.rs"
+from = '''let allowed = self.tainting == ResponseTainting::Basic
+            || site'''
+to = '''let allowed = site'''
+
+[[mutant]]
+name = "TAO: the last response decides"
+file = "crates/net/src/cors.rs"
+from = '''self.timing_allow_passed &= allowed;'''
+to = '''self.timing_allow_passed = allowed;'''
+
+[[mutant]]
+name = "TAO: starts failed"
+file = "crates/net/src/cors.rs"
+from = '''timing_allow_passed: true,'''
+to = '''timing_allow_passed: false,'''
+
+[[mutant]]
+name = "TAO: no origin to name"
+file = "crates/net/src/cors.rs"
+from = '''allows(&raw.headers, Some(self.request_origin()))'''
+to = '''allows(&raw.headers, None)'''
+
+[[mutant]]
+name = "TAO: not in the head"
+file = "crates/net/src/cors.rs"
+from = '''response.head.timing_allow_passed = self.timing_allow_passed;'''
+to = ''''''
+
+[[mutant]]
+name = "TAO: never checked"
+file = "crates/net/src/url_loader.rs"
+from = '''cors.check_timing_allow(&raw);'''
+to = ''''''
+
+[[mutant]]
+name = "TAO: no initiator passes"
+file = "crates/net/src/url_loader.rs"
+from = '''timing_allow_passed: false,'''
+to = '''timing_allow_passed: true,'''
+
+[[mutant]]
+name = "TAO header: no star"
+file = "crates/site/src/timing_allow_origin.rs"
+from = '''value == "*" || '''
+to = ''''''
+
+[[mutant]]
+name = "TAO header: only stars"
+file = "crates/site/src/timing_allow_origin.rs"
+from = '''.any(|value| value == "*" || Some(value.as_str()) == origin)'''
+to = '''.any(|value| value == "*" && origin.is_some() | true)'''
+
+[[mutant]]
+name = "TAO header: any case"
+file = "crates/site/src/timing_allow_origin.rs"
+from = '''Some(value.as_str()) == origin'''
+to = '''origin.is_some_and(|origin| origin.eq_ignore_ascii_case(value))'''
+
+[[mutant]]
+name = "304: the stored times"
+file = "crates/net/src/http_cache/transaction.rs"
+from = '''            timing,
+            cache_state: CacheState::Validated {'''
+to = '''            timing: answer.timing,
+            cache_state: CacheState::Validated {'''
+
+[[mutant]]
+name = "304: as if not asked"
+file = "crates/net/src/http_cache/transaction.rs"
+from = '''cache_state: CacheState::Validated {
+                body_length: answer.body.wire_length().unwrap_or(0),
+            },'''
+to = '''cache_state: CacheState::Local {
+                body_length: answer.body.wire_length().unwrap_or(0),
+            },'''
+
+[[mutant]]
+name = "304: no length"
+file = "crates/net/src/http_cache/transaction.rs"
+from = '''body_length: answer.body.wire_length().unwrap_or(0),'''
+to = '''body_length: 0,'''
+
+[[mutant]]
+name = "304 of a part: as if not asked"
+file = "crates/net/src/http_cache/transaction.rs"
+from = '''return Ok(validated(self.answer_partly(slot, stored, None)));'''
+to = '''let _ = validated;
+            return Ok(self.answer_partly(slot, stored, None));'''
+
+[[mutant]]
+name = "cached: as if of the network"
+file = "crates/net/src/http_cache/transaction.rs"
+from = '''cache_state: CacheState::Local { body_length },'''
+to = '''cache_state: { let _ = body_length; CacheState::NotCached },'''
+
+[[mutant]]
+name = "cached: no length"
+file = "crates/net/src/http_cache/transaction.rs"
+from = '''let body_length = body.wire_length().unwrap_or(0);'''
+to = '''let body_length = 0;'''
+
+[[mutant]]
+name = "the turn is when it was asked for"
+file = "crates/net/src/http.rs"
+from = '''let turn = TimeTicks::now();'''
+to = '''let turn = request_start;'''
+
+[[mutant]]
+name = "sent at its turn, not when connected"
+file = "crates/net/src/http.rs"
+from = '''send_start: connect.map_or(turn, |connect| connect.end),'''
+to = '''send_start: turn,'''
+
+[[mutant]]
+name = "sent as the connection starts"
+file = "crates/net/src/http.rs"
+from = '''send_start: connect.map_or(turn, |connect| connect.end),'''
+to = '''send_start: connect.map_or(turn, |connect| connect.start),'''
+
+[[mutant]]
+name = "TLS start: not recorded"
+file = "crates/net/src/http.rs"
+from = '''record(|connecting| connecting.ssl_start = Some(TimeTicks::now()));'''
+to = '''record(|connecting| connecting.ssl_start = None);'''
+
+[[mutant]]
+name = "TLS start: nobody is told"
+file = "crates/net/src/tls.rs"
+from = '''(self.on_handshake)();'''
+to = ''''''
+
+[[mutant]]
+name = "TLS: no session kept"
+file = "crates/net/src/tls.rs"
+from = '''self.sessions.insert_tls13_ticket(server_name, value);'''
+to = '''let _ = (server_name, value);'''
+
+[[mutant]]
+name = "TLS 1.2: no session kept"
+file = "crates/net/src/tls.rs"
+from = '''self.sessions.set_tls12_session(server_name, value);'''
+to = '''let _ = (server_name, value);'''
+
+[[mutant]]
+name = "TLS: no group kept"
+file = "crates/net/src/tls.rs"
+from = '''self.sessions.set_kx_hint(server_name, group);'''
+to = '''let _ = (server_name, group);'''
+
+[[mutant]]
+name = "TLS: no protocol offered"
+file = "crates/net/src/tls.rs"
+from = '''config.alpn_protocols = protocols.iter().map(|name| name.to_vec()).collect();'''
+to = '''let _ = protocols;'''
+
+[[mutant]]
+name = "TLS: extra roots left out"
+file = "crates/net/src/tls.rs"
+from = '''let verifier = if extra_roots.is_empty() {'''
+to = '''let verifier = if extra_roots.len() < 9 {'''
+
+[[mutant]]
+name = "no decoded length"
+file = "crates/net/src/lib.rs"
+from = '''decoded_body_length = decoded_body_length.saturating_add(piece.len() as u64);'''
+to = '''decoded_body_length = decoded_body_length.saturating_add(piece.len() as u64 & 0);'''
+
+[[mutant]]
+name = "WebSocket: offers HTTP/2"
+file = "crates/net/src/websocket.rs"
+from = '''let protocols: &[&[u8]] = &[b"http/1.1"];'''
+to = '''let protocols: &[&[u8]] = &[b"h2", b"http/1.1"];'''

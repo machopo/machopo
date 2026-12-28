@@ -1721,21 +1721,33 @@ impl BlobReaderManager {
 pub(crate) struct RendererStreamSink {
     blob_readers: Rc<RefCell<BlobReaderManager>>,
     fetch_streams: Rc<RefCell<crate::fetch_stream::FetchStreamManager>>,
+    /// The main thread's requests, which end in script's calls; none on a
+    /// worker's.
+    request_urls: Option<crate::loader::RequestUrls>,
 }
 
 impl RendererStreamSink {
     pub(crate) fn boxed(
         blob_readers: &Rc<RefCell<BlobReaderManager>>,
         fetch_streams: &Rc<RefCell<crate::fetch_stream::FetchStreamManager>>,
+        request_urls: Option<&crate::loader::RequestUrls>,
     ) -> Box<dyn StreamSink> {
         Box::new(Self {
             blob_readers: Rc::clone(blob_readers),
             fetch_streams: Rc::clone(fetch_streams),
+            request_urls: request_urls.cloned(),
         })
     }
 }
 
 impl StreamSink for RendererStreamSink {
+    fn take_ended_loads(&self) -> Vec<dom::EndedLoad> {
+        self.request_urls
+            .as_ref()
+            .map(crate::loader::RequestUrls::take_ended)
+            .unwrap_or_default()
+    }
+
     fn start_blob_read(
         &self,
         read_id: u64,
@@ -1793,7 +1805,7 @@ mod tests {
     fn test_stream_sink(mgr: &Rc<RefCell<BlobReaderManager>>) -> Box<dyn StreamSink> {
         let fetch_streams =
             crate::fetch_stream::FetchStreamManager::new(Arc::new(|_| {}), |_| {}, |_| {});
-        RendererStreamSink::boxed(mgr, &fetch_streams)
+        RendererStreamSink::boxed(mgr, &fetch_streams, None)
     }
 
     #[test]

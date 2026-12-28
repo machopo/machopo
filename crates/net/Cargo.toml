@@ -37,12 +37,12 @@ data-url.workspace = true
 percent-encoding.workspace = true
 protocol.workspace = true
 reqwest.workspace = true
-# To recognise certificate errors in reqwest's error chain, to read PEM
-# certificates, and for the test server's HTTPS; the client's TLS backend
-# itself comes with reqwest. aws-lc-rs is the provider reqwest uses too.
 # `Cross-Origin-Opener-Policy`, a structured field.
 sfv.workspace = true
-rustls = { version = "0.23", default-features = false, features = ["std", "aws_lc_rs"] }
+# The TLS settings of HTTP's connections and the `WebSocket`s' (TLS 1.2 and
+# 1.3, by aws-lc-rs, as reqwest's own would be), to recognise certificate
+# errors in reqwest's error chain, and for the test server's HTTPS.
+rustls = { version = "0.23", default-features = false, features = ["std", "aws_lc_rs", "tls12"] }
 rustls-platform-verifier.workspace = true
 # The HTTP cache's `Vary` on disk: a SHA-256 of the values.
 sha2.workspace = true

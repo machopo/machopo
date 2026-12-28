@@ -845,6 +845,9 @@ pub fn send_script_fetches_for(
             }),
         };
         origin.referrer_policy = fetch.request.referrer_policy;
+        // Whoever asked (a `<link rel=modulepreload>` too), it is a script.
+        origin.resource_initiator = Some(dom::ResourceInitiator::Script);
+        origin.render_blocking = fetch.render_blocking;
         let (csp_destination, resource_kind) = match fetch.module {
             Some(dom::ModuleType::Json) => (
                 site::csp::RequestDestination::Empty,
@@ -889,7 +892,7 @@ pub fn send_script_fetches_for(
                 &origin,
             ),
             Some(reason) => {
-                sink.refuse_subresource(frame, fetch.document, &fetch_request.url, reason)
+                sink.refuse_subresource(frame, fetch.document, &fetch_request.url, reason, &origin)
             }
         };
         if let Some(request_id) = sent {

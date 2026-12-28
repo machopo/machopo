@@ -2761,12 +2761,17 @@ impl FrameView {
                 elements.insert(element);
                 continue;
             }
-            match cx.background_image_with_policy(
-                &url,
-                document_id,
-                image.referrer.as_ref(),
-                image.referrer_policy,
-            ) {
+            let asker = dom::BackgroundAsker {
+                initiator: if cx.is_body_background(element, &url) {
+                    dom::LoadInitiator::Element(element)
+                } else {
+                    let sheet = image.referrer.clone();
+                    sheet.map_or(dom::LoadInitiator::Other, dom::LoadInitiator::Stylesheet)
+                },
+                referrer_policy: image.referrer_policy,
+                told: image.origin_clean,
+            };
+            match cx.background_image_for(&url, document_id, asker) {
                 Ok(Some(image)) => {
                     self.background_images.insert(url, image);
                 }

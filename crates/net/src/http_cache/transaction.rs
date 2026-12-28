@@ -56,7 +56,7 @@
 use std::ops::Range;
 use std::time::Duration;
 
-use protocol::network::{LoadFlags, NetError, NetErrorCode, ResourceRequest};
+use protocol::network::{CacheState, LoadFlags, NetError, NetErrorCode, ResourceRequest};
 use url::Url;
 
 use super::body::StoredBody;
@@ -287,11 +287,21 @@ impl Transaction<'_> {
             return Ok(self.keep(slot, received, Some(&stored), validators.is_some()));
         }
         let goes_on = self.update(&mut stored, &received);
+        // Asked of the server, whichever answers: its answer's times are the
+        // load's.
+        let timing = received.response.timing;
+        let validated = |answer: RawResponse| RawResponse {
+            timing,
+            cache_state: CacheState::Validated {
+                body_length: answer.body.wire_length().unwrap_or(0),
+            },
+            ..answer
+        };
         if has_all {
-            return Ok(self.answer(stored));
+            return Ok(validated(self.answer(stored)));
         }
         if goes_on {
-            return Ok(self.answer_partly(slot, stored, None));
+            return Ok(validated(self.answer_partly(slot, stored, None)));
         }
         // It hasn't changed, but the rest of it can no longer be had.
         drop((stored, received));
@@ -629,7 +639,7 @@ impl Transaction<'_> {
             timing: response.timing,
             remote_address: response.remote_address,
             encoded_headers_length: response.encoded_headers_length,
-            from_cache: false,
+            cache_state: CacheState::NotCached,
             ..from_cache(
                 head,
                 HttpBody::stored(url.clone(), StoredBody::from([]), None),
@@ -814,8 +824,9 @@ fn answer_head(entry: &Entry) -> StoredResponse {
     head
 }
 
-/// The response with `head` and `body`, from the cache.
+/// The response with `head` and `body`, from the cache, no server asked.
 fn from_cache(head: StoredResponse, body: HttpBody) -> RawResponse {
+    let body_length = body.wire_length().unwrap_or(0);
     RawResponse {
         status: head.status,
         status_text: head.status_text,
@@ -825,7 +836,7 @@ fn from_cache(head: StoredResponse, body: HttpBody) -> RawResponse {
         remote_address: None,
         protocol: head.protocol,
         encoded_headers_length: 0,
-        from_cache: true,
+        cache_state: CacheState::Local { body_length },
     }
 }
 
@@ -851,7 +862,7 @@ mod tests {
             remote_address: None,
             protocol: "http/1.1",
             encoded_headers_length: 0,
-            from_cache: false,
+            cache_state: CacheState::NotCached,
         };
         Received {
             response,

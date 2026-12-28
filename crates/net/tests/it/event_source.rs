@@ -76,7 +76,7 @@ fn cross_origin_last_event_id_skips_preflight_sends_utf8_and_bypasses_cache() {
         );
         let res = fetch_sync(&network, req).expect("EventSource load succeeds");
         assert_eq!(res.head.status, 200);
-        assert!(!res.head.was_fetched_via_cache);
+        assert!(!res.head.cache_state.is_cached());
     }
 
     let seen = srv.requests();

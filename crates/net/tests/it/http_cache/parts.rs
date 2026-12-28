@@ -155,6 +155,11 @@ fn a_file_played_halfway_goes_on_where_it_stopped() {
         assert_eq!(asked(&server, &mut seen), [""]);
         let mut reading = Reading::start(network, image(&url));
         assert_eq!(reading.pipe.expected_len(), Some(5 * MIB as u64));
+        let body_length = 5 * MIB as u64;
+        assert_eq!(
+            reading.head.cache_state,
+            CacheState::Validated { body_length }
+        );
         let (status, body) = reading.finish();
         assert!(status.error.is_none() && body == file);
         // Asked first whether it is still that; then for the rest alone.
@@ -316,12 +321,12 @@ fn a_whole_answer_that_starts_with_the_missing_part_says_so() {
     assert_eq!(response.head.status, 200);
     assert_eq!(response.head.status_text, "OK");
     // It came over the network, some of it.
-    assert!(!response.head.was_fetched_via_cache);
+    assert!(!response.head.cache_state.is_cached());
     assert_eq!(response.encoded_body_length, MIB as u64);
     let again = load(&network, own(image(&url)));
     assert_eq!(response_header(&again, "x-served"), Some("again"));
     let again = again.unwrap();
-    assert!(again.head.was_fetched_via_cache);
+    assert!(again.head.cache_state.is_cached());
     assert_eq!(again.encoded_body_length, 0);
     let last = server.requests().pop().unwrap();
     assert_eq!(last.header("cookie"), Some("played=1"));

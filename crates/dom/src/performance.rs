@@ -4,7 +4,9 @@
 //! whose timeline it is. It keeps its performance entry buffer (the marks,
 //! the measures and the document's navigation entry, in the order they
 //! came; one GC type for every kind, as Blink's `PerformanceEntry` is a
-//! base class), the observers registered with it and those with entries to
+//! base class), its buffer of `resource` entries, which has a limit
+//! (Resource Timing's, with the secondary buffer that has what comes while
+//! it is full), the observers registered with it and those with entries to
 //! deliver (Performance Timeline's), and its `timing` and `navigation`.
 //! The window keeps its document's navigation timing (Navigation
 //! Timing's, Blink's `DocumentLoadTiming`): the network's half its host
@@ -13,10 +15,11 @@
 //! `dom_api`'s.
 
 use std::cell::Cell;
+use std::time::Instant;
 
 use elise::{Gc, GcObject, HeapVector, JsEdge, LocalExternal, Member};
 
-use crate::{Cx, DomString, EventTargetImpl, ExecutionContext, Window, sites};
+use crate::{Cx, DomString, EventTargetImpl, ExecutionContext, NodeId, Window, sites};
 
 /// An entry's `entryType`, which its interface goes by.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -28,6 +31,9 @@ pub enum PerformanceEntryType {
     /// `PerformanceNavigationTiming`: a document's own, one in its
     /// window's buffer, whose times are its window's navigation timing's.
     Navigation,
+    /// `PerformanceResourceTiming`: a subresource's load, whose times are its
+    /// own (`Cx::performance_entry_resource`).
+    Resource,
 }
 
 impl PerformanceEntryType {
@@ -37,6 +43,7 @@ impl PerformanceEntryType {
             Self::Mark => "mark",
             Self::Measure => "measure",
             Self::Navigation => "navigation",
+            Self::Resource => "resource",
         }
     }
 
@@ -45,6 +52,7 @@ impl PerformanceEntryType {
             Self::Mark => 1,
             Self::Measure => 2,
             Self::Navigation => 4,
+            Self::Resource => 8,
         }
     }
 
@@ -52,6 +60,7 @@ impl PerformanceEntryType {
         match bits {
             1 => Self::Mark,
             2 => Self::Measure,
+            8 => Self::Resource,
             _ => Self::Navigation,
         }
     }
@@ -67,25 +76,79 @@ pub enum NavigationType {
     BackForward,
 }
 
-/// A document's navigation timing (Blink's `DocumentLoadTiming` and the
-/// response's): times in milliseconds since its window's time origin,
-/// none until they happen (or for what didn't: no redirect, no connection
-/// opened). The host gives what came before the document (the network's
-/// times, the response's sizes and kind); the document's own are marked
-/// as they happen.
+/// What asked for a resource, as `PerformanceResourceTiming.initiatorType`
+/// says it (Fetch's "initiator type", Blink's `FetchInitiatorTypeNames`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ResourceInitiator {
+    Audio,
+    Beacon,
+    Body,
+    Css,
+    Fetch,
+    /// SVG's `<image>`.
+    Image,
+    Img,
+    Input,
+    Link,
+    /// The document itself: a navigation entry's.
+    Navigation,
+    /// What has no name of its own (an `EventSource`, SVG's `<use>`).
+    #[default]
+    Other,
+    Script,
+    Track,
+    Video,
+    XmlHttpRequest,
+}
+
+impl ResourceInitiator {
+    /// Its `initiatorType`.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Audio => "audio",
+            Self::Beacon => "beacon",
+            Self::Body => "body",
+            Self::Css => "css",
+            Self::Fetch => "fetch",
+            Self::Image => "image",
+            Self::Img => "img",
+            Self::Input => "input",
+            Self::Link => "link",
+            Self::Navigation => "navigation",
+            Self::Other => "other",
+            Self::Script => "script",
+            Self::Track => "track",
+            Self::Video => "video",
+            Self::XmlHttpRequest => "xmlhttprequest",
+        }
+    }
+}
+
+/// How a response came, which its `transferSize` and `deliveryType` say.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ResourceDelivery {
+    /// Not over the network (a file's), or not told: it is another origin's
+    /// that didn't allow it, or the load failed.
+    #[default]
+    Unknown,
+    Network,
+    /// From the HTTP cache, no server asked.
+    Cache,
+    /// From the HTTP cache, once its server said it still holds.
+    ValidatedCache,
+}
+
+/// What the network did to load a resource, or a document (Blink's
+/// `mojom::ResourceTimingInfo`): times in milliseconds since its window's
+/// time origin, none for what didn't happen (no redirect, no connection
+/// opened) or isn't told (another origin's that didn't allow it).
 #[derive(Debug, Clone, Default, PartialEq)]
-pub struct NavigationTiming {
-    pub navigation_type: NavigationType,
-    /// The redirects followed, when every one was of the document's
-    /// origin (0 otherwise, as their times are none).
-    pub redirect_count: u32,
+pub struct ResourceTiming {
+    pub initiator: ResourceInitiator,
+    /// Whether nothing was rendered until it came.
+    pub render_blocking: bool,
     pub redirect_start: Option<f64>,
     pub redirect_end: Option<f64>,
-    /// The `unload` of the document before it in its frame, if it was of
-    /// its origin and no redirect of another came between (HTML's "unload
-    /// timing info").
-    pub unload_event_start: Option<f64>,
-    pub unload_event_end: Option<f64>,
     pub fetch_start: Option<f64>,
     pub domain_lookup_start: Option<f64>,
     pub domain_lookup_end: Option<f64>,
@@ -97,15 +160,136 @@ pub struct NavigationTiming {
     pub response_end: Option<f64>,
     /// `http/1.1`, `h2`...; empty for none.
     pub next_hop_protocol: String,
-    /// Over the network: the body's bytes, before and after
-    /// `Content-Encoding` was undone.
+    pub delivery: ResourceDelivery,
+    /// The body's bytes, before and after `Content-Encoding` was undone.
     pub encoded_body_size: u64,
     pub decoded_body_size: u64,
-    /// Whether it came over the network (its `transferSize` counts).
-    pub transferred: bool,
     pub response_status: u32,
     pub content_type: String,
     pub content_encoding: String,
+}
+
+impl ResourceTiming {
+    /// It with its times since `origin`, which they are on the clock of.
+    pub fn since(mut self, origin: f64) -> Self {
+        for time in [
+            &mut self.redirect_start,
+            &mut self.redirect_end,
+            &mut self.fetch_start,
+            &mut self.domain_lookup_start,
+            &mut self.domain_lookup_end,
+            &mut self.connect_start,
+            &mut self.connect_end,
+            &mut self.secure_connection_start,
+            &mut self.request_start,
+            &mut self.response_start,
+            &mut self.response_end,
+        ] {
+            *time = time.map(|time| time - origin);
+        }
+        self
+    }
+}
+
+/// A load a document asked for that is over, for the document's
+/// `performance` to tell of (`dom_api::add_ended_load`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct EndedLoad {
+    pub document: NodeId,
+    /// The URL it asked for, before any redirect.
+    pub name: String,
+    /// When it asked.
+    pub start: Instant,
+    /// Its times in milliseconds since `start`: whoever ends a load has a
+    /// clock of its own, and the document's time origin is on another.
+    pub timing: ResourceTiming,
+}
+
+impl EndedLoad {
+    /// Whether `performance` tells of loads of `url` (Fetch's "finalize and
+    /// report timing": those of an HTTP(S) scheme).
+    pub fn tells_of(url: &str) -> bool {
+        ["http:", "https:"].iter().any(|scheme| {
+            url.get(..scheme.len())
+                .is_some_and(|start| start.eq_ignore_ascii_case(scheme))
+        })
+    }
+
+    /// The load of `name` for `document`, that `initiator` asked for at
+    /// `start`, and that ended at `end` with nothing the page may know of
+    /// it.
+    pub fn unknown(
+        document: NodeId,
+        name: String,
+        initiator: ResourceInitiator,
+        start: Instant,
+        end: Instant,
+    ) -> Self {
+        let took = end.saturating_duration_since(start);
+        Self {
+            document,
+            name,
+            start,
+            timing: ResourceTiming {
+                initiator,
+                fetch_start: Some(0.0),
+                response_end: Some(took.as_secs_f64() * 1000.0),
+                ..ResourceTiming::default()
+            },
+        }
+    }
+
+    /// It, if what the document asked for was found in a cache of the
+    /// renderer's, which another document's load had put or was putting
+    /// there: with `response`, what a page may know of that load's (none if
+    /// it failed). It is told of as one of the HTTP cache's, which Chrome's
+    /// documents do get it from.
+    #[must_use]
+    pub fn found_as(mut self, response: Option<&ResourceTiming>) -> Self {
+        let Some(response) = response else {
+            return self;
+        };
+        let (start, end) = (self.timing.fetch_start, self.timing.response_end);
+        let mut timing = ResourceTiming {
+            initiator: self.timing.initiator,
+            render_blocking: self.timing.render_blocking,
+            fetch_start: start,
+            response_end: end,
+            next_hop_protocol: String::new(),
+            ..response.clone()
+        };
+        if response.delivery != ResourceDelivery::Unknown {
+            timing.delivery = ResourceDelivery::Cache;
+            timing.domain_lookup_start = start;
+            timing.domain_lookup_end = start;
+            timing.connect_start = start;
+            timing.connect_end = start;
+            timing.secure_connection_start = start.filter(|_| self.name.starts_with("https:"));
+            timing.request_start = start;
+            timing.response_start = end;
+        }
+        self.timing = timing;
+        self
+    }
+}
+
+/// A document's navigation timing (Blink's `DocumentLoadTiming` and the
+/// response's): times in milliseconds since its window's time origin,
+/// none until they happen. The host gives what came before the document
+/// (`resource`, the network's times and the response's sizes and kind); the
+/// document's own are marked as they happen.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct NavigationTiming {
+    pub navigation_type: NavigationType,
+    /// The redirects followed, when every one was of the document's
+    /// origin (0 otherwise, as their times are none).
+    pub redirect_count: u32,
+    pub resource: ResourceTiming,
+    /// The `unload` of the document before it in its frame, if it was of
+    /// its origin and no redirect of another came between (HTML's "unload
+    /// timing info").
+    pub unload_event_start: Option<f64>,
+    pub unload_event_end: Option<f64>,
     pub dom_loading: Option<f64>,
     pub dom_interactive: Option<f64>,
     pub dom_content_loaded_event_start: Option<f64>,
@@ -142,12 +326,28 @@ impl NavigationMilestone {
     }
 }
 
+/// How many `resource` entries a `performance` keeps unless the page asks
+/// otherwise (Resource Timing's; Blink's `kDefaultResourceTimingBufferSize`).
+const RESOURCE_BUFFER_SIZE: usize = 250;
+
 #[derive(GcObject)]
 pub struct PerformanceData {
     /// The execution context whose `performance` it is.
     context: Member<ExecutionContext>,
     /// Its buffer, the oldest first.
     entries: Member<HeapVector<PerformanceEntry>>,
+    /// Its `resource` entries, the first loaded first, which the marks and
+    /// measures take no room of; and those that came with it full, until
+    /// the page has been told (Resource Timing's secondary buffer).
+    resources: Member<HeapVector<PerformanceEntry>>,
+    excess_resources: Member<HeapVector<PerformanceEntry>>,
+    /// How many `resources` has room for.
+    resource_limit: Cell<usize>,
+    /// Whether the task telling the page they are full is queued, or runs.
+    buffer_full_pending: Cell<bool>,
+    /// How many entries came with it full, kept in the end or not (Blink's
+    /// `dropped_entries_count_map_`).
+    dropped_resources: Cell<u32>,
     /// The observers registered with it, in the order they first observed;
     /// those with entries to deliver, in the order each got its first
     /// since the last delivery (Blink's `active_observers_`).
@@ -177,6 +377,8 @@ pub struct PerformanceEntry {
     /// deserialization, the engine's (the same object each time, made at
     /// the first read: `fresh`).
     detail: LocalExternal<Option<crate::StoredSerializedValue>>,
+    /// A `resource` entry's times and sizes.
+    resource: LocalExternal<Option<Box<ResourceTiming>>>,
     detail_value: JsEdge,
     fresh: Cell<bool>,
     wrapper: JsEdge,
@@ -272,6 +474,11 @@ impl<'gc> Cx<'_, 'gc> {
             PerformanceDataInit {
                 context: Some(context),
                 entries: None,
+                resources: None,
+                excess_resources: None,
+                resource_limit: Cell::new(RESOURCE_BUFFER_SIZE),
+                buffer_full_pending: Cell::new(false),
+                dropped_resources: Cell::new(0),
                 observers: None,
                 active: None,
                 task_queued: Cell::new(false),
@@ -323,6 +530,44 @@ impl<'gc> Cx<'_, 'gc> {
         duration: f64,
         detail: Option<crate::StoredSerializedValue>,
     ) -> Gc<'gc, PerformanceEntry> {
+        self.new_performance_entry(
+            context,
+            entry_type,
+            name,
+            (start_time, duration),
+            detail,
+            None,
+        )
+    }
+
+    /// A new `resource` entry of `context`'s, in no buffer: of `name` (the
+    /// URL asked for), `times` its start and its duration.
+    pub fn create_resource_entry(
+        &self,
+        context: Gc<'gc, ExecutionContext>,
+        name: &str,
+        times: (f64, f64),
+        timing: ResourceTiming,
+    ) -> Gc<'gc, PerformanceEntry> {
+        self.new_performance_entry(
+            context,
+            PerformanceEntryType::Resource,
+            name,
+            times,
+            None,
+            Some(Box::new(timing)),
+        )
+    }
+
+    fn new_performance_entry(
+        &self,
+        context: Gc<'gc, ExecutionContext>,
+        entry_type: PerformanceEntryType,
+        name: &str,
+        (start_time, duration): (f64, f64),
+        detail: Option<crate::StoredSerializedValue>,
+        resource: Option<Box<ResourceTiming>>,
+    ) -> Gc<'gc, PerformanceEntry> {
         self.gc.alloc_in(
             &sites::OTHER,
             PerformanceEntryInit {
@@ -332,6 +577,7 @@ impl<'gc> Cx<'_, 'gc> {
                 start_time: Cell::new(start_time),
                 duration: Cell::new(duration),
                 detail: LocalExternal::new(detail),
+                resource: LocalExternal::new(resource),
                 detail_value: (),
                 fresh: Cell::new(false),
                 wrapper: (),
@@ -377,6 +623,14 @@ impl<'gc> Cx<'_, 'gc> {
         entry.into_ref().detail.get().as_ref()
     }
 
+    /// A `resource` entry's times and sizes; none for the others.
+    pub fn performance_entry_resource(
+        &self,
+        entry: Gc<'gc, PerformanceEntry>,
+    ) -> Option<&'gc ResourceTiming> {
+        entry.into_ref().resource.get().as_deref()
+    }
+
     /// The deserialized `detail`'s edge, and whether the engine made it.
     pub fn performance_entry_detail_edge(
         &self,
@@ -389,16 +643,16 @@ impl<'gc> Cx<'_, 'gc> {
         entry.fresh.set(true);
     }
 
-    /// `performance`'s buffer, the oldest first.
+    /// `performance`'s buffer, the oldest first; then its `resource` one.
     pub fn performance_entries(
         &self,
         performance: Gc<'gc, EventTargetImpl>,
     ) -> Vec<Gc<'gc, PerformanceEntry>> {
-        let Some(entries) = self.performance_data(performance).entries.get(self.gc) else {
-            return Vec::new();
-        };
-        (0..entries.len())
-            .filter_map(|at| entries.get(self.gc, at))
+        let data = self.performance_data(performance);
+        [&data.entries, &data.resources]
+            .into_iter()
+            .filter_map(|list| list.get(self.gc))
+            .flat_map(|list| (0..list.len()).filter_map(move |at| list.get(self.gc, at)))
             .collect()
     }
 
@@ -409,15 +663,123 @@ impl<'gc> Cx<'_, 'gc> {
         entry: Gc<'gc, PerformanceEntry>,
     ) {
         let data = self.performance_data(performance);
-        let entries = match data.entries.get(self.gc) {
-            Some(entries) => entries,
-            None => {
-                let entries = HeapVector::new(self.gc, 4);
-                data.entries.set(self.gc, Some(entries));
-                entries
+        self.push_entry(&data.into_ref().entries, entry);
+    }
+
+    /// `entry`, a `resource` one, in `performance`'s buffer of them (Resource
+    /// Timing's "add a `PerformanceResourceTiming` entry"). With no room, or
+    /// the page not told yet that there was none, it waits in the secondary
+    /// buffer, and the task telling the page is queued if it isn't.
+    pub fn add_resource_entry(
+        &self,
+        performance: Gc<'gc, EventTargetImpl>,
+        entry: Gc<'gc, PerformanceEntry>,
+    ) {
+        let data = self.performance_data(performance);
+        let pending = data.buffer_full_pending.get();
+        if !pending && self.resource_buffer_room(data) > 0 {
+            self.push_entry(&data.into_ref().resources, entry);
+            return;
+        }
+        self.push_entry(&data.into_ref().excess_resources, entry);
+        data.dropped_resources
+            .set(data.dropped_resources.get().saturating_add(1));
+        if !pending {
+            data.buffer_full_pending.set(true);
+            if let Some(context) = data.context.get(self.gc) {
+                let action = crate::window::RESOURCE_TIMING_BUFFER_FULL;
+                self.push_target_task(context, performance, action, 0);
             }
-        };
+        }
+    }
+
+    fn push_entry(
+        &self,
+        list: &Member<HeapVector<PerformanceEntry>>,
+        entry: Gc<'gc, PerformanceEntry>,
+    ) {
+        let entries = list.get(self.gc).unwrap_or_else(|| {
+            let entries = HeapVector::new(self.gc, 4);
+            list.set(self.gc, Some(entries));
+            entries
+        });
         entries.push(self.gc, entry);
+    }
+
+    /// How many `resource` entries more `data`'s buffer has room for: none
+    /// if the page made its limit less than it has.
+    fn resource_buffer_room(&self, data: Gc<'gc, PerformanceData>) -> usize {
+        let len = data.resources.get(self.gc).map_or(0, |list| list.len());
+        data.resource_limit.get().saturating_sub(len)
+    }
+
+    /// `setResourceTimingBufferSize()`: what is over it stays.
+    pub fn set_resource_buffer_size(&self, performance: Gc<'gc, EventTargetImpl>, size: usize) {
+        self.performance_data(performance).resource_limit.set(size);
+    }
+
+    /// Whether `performance`'s `resource` buffer has no room.
+    pub fn is_resource_buffer_full(&self, performance: Gc<'gc, EventTargetImpl>) -> bool {
+        self.resource_buffer_room(self.performance_data(performance)) == 0
+    }
+
+    /// How many `resource` entries wait for room in `performance`'s buffer.
+    pub fn excess_resource_entries(&self, performance: Gc<'gc, EventTargetImpl>) -> usize {
+        let data = self.performance_data(performance);
+        data.excess_resources
+            .get(self.gc)
+            .map_or(0, |list| list.len())
+    }
+
+    /// The `resource` entries that wait, the oldest first, in the buffer as
+    /// far as there is room (Resource Timing's "copy secondary buffer").
+    pub fn copy_excess_resource_entries(&self, performance: Gc<'gc, EventTargetImpl>) {
+        let data = self.performance_data(performance);
+        let Some(excess) = data.excess_resources.get(self.gc) else {
+            return;
+        };
+        let moved = self.resource_buffer_room(data).min(excess.len());
+        let rest = HeapVector::new(self.gc, excess.len().saturating_sub(moved).max(1));
+        for at in 0..excess.len() {
+            let Some(entry) = excess.get(self.gc, at) else {
+                continue;
+            };
+            if at < moved {
+                self.push_entry(&data.into_ref().resources, entry);
+            } else {
+                rest.push(self.gc, entry);
+            }
+        }
+        data.excess_resources.set(self.gc, Some(rest));
+    }
+
+    /// The page has been told that its `resource` buffer was full: what
+    /// still waits is dropped, and what comes goes in the buffer again.
+    pub fn end_resource_buffer_full(&self, performance: Gc<'gc, EventTargetImpl>) {
+        let data = self.performance_data(performance);
+        data.excess_resources.set(self.gc, None);
+        data.buffer_full_pending.set(false);
+    }
+
+    /// How many entries `observer` may have missed in `performance`'s
+    /// buffers (`droppedEntriesCount`): only the `resource` one has a limit.
+    pub fn dropped_performance_entries(
+        &self,
+        performance: Gc<'gc, EventTargetImpl>,
+        observer: Gc<'gc, PerformanceObserver>,
+    ) -> u32 {
+        if self.performance_observer_observes(observer, PerformanceEntryType::Resource) {
+            self.performance_data(performance).dropped_resources.get()
+        } else {
+            0
+        }
+    }
+
+    /// `clearResourceTimings()`: what waits for room stays.
+    pub fn clear_resource_entries(&self, performance: Gc<'gc, EventTargetImpl>) {
+        self.performance_data(performance)
+            .resources
+            .set(self.gc, None);
     }
 
     /// The buffer's entries of `entry_type` (named `name`, if given) gone.
@@ -509,8 +871,9 @@ impl<'gc> Cx<'_, 'gc> {
     /// `response_end` (since its time origin), `encoded_body_size` bytes
     /// over the network that were `decoded_body_size` once their
     /// `Content-Encoding` was undone (Blink's `DocumentLoader::
-    /// BodyLoadingFinished`). Nothing if its host gave it no navigation
-    /// timing.
+    /// BodyLoadingFinished`). Of a cached one's nothing came over the
+    /// network, and its host gave its size with its timing. Nothing if its
+    /// host gave it no navigation timing.
     pub fn navigation_body_ended(
         &self,
         window: Gc<'gc, Window>,
@@ -522,9 +885,14 @@ impl<'gc> Cx<'_, 'gc> {
         let Some(mut timing) = cell.take() else {
             return;
         };
-        timing.response_end = Some(response_end);
-        timing.encoded_body_size = encoded_body_size;
-        timing.decoded_body_size = decoded_body_size;
+        timing.resource.response_end = Some(response_end);
+        if !matches!(
+            timing.resource.delivery,
+            ResourceDelivery::Cache | ResourceDelivery::ValidatedCache
+        ) {
+            timing.resource.encoded_body_size = encoded_body_size;
+        }
+        timing.resource.decoded_body_size = decoded_body_size;
         cell.set(Some(timing));
     }
 

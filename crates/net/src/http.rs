@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use ipc::TimeTicks;
-use protocol::network::{LoadTiming, NetError, NetErrorCode, TimeSpan};
+use protocol::network::{CacheState, LoadTiming, NetError, NetErrorCode, TimeSpan};
 use url::Url;
 
 use crate::NetworkContextParams;
@@ -50,9 +50,9 @@ pub(crate) struct RawResponse {
     pub(crate) protocol: &'static str,
     /// The bytes the head took on the wire.
     pub(crate) encoded_headers_length: u64,
-    /// The HTTP cache answered it from a stored response
-    /// (`HttpResponseInfo::was_cached`), not the network.
-    pub(crate) from_cache: bool,
+    /// Whether the HTTP cache answered it from a stored response, not the
+    /// network, and how (`HttpResponseInfo::was_cached`).
+    pub(crate) cache_state: CacheState,
 }
 
 impl RawResponse {
@@ -110,11 +110,11 @@ impl HttpTransport {
         if !params.user_agent.is_empty() {
             builder = builder.user_agent(params.user_agent.as_str());
         }
-        // machopo's own resolver and a layer around reqwest's connector, both
-        // to time what opening a connection takes; the resolver also maps
-        // hosts by the rules, if there are any. Another layer tells the
-        // request's group whether its server speaks HTTP/2. Without extra
-        // roots, reqwest's own verifier, untouched.
+        // machopo's own resolver, a layer around reqwest's connector, and TLS
+        // settings that say when TLS starts, all to time what opening a
+        // connection takes; the resolver also maps hosts by the rules, if
+        // there are any. Another layer tells the request's group whether its
+        // server speaks HTTP/2.
         builder = builder
             .dns_resolver(Arc::new(MappedHostResolver {
                 rules: params.host_resolver_rules.clone(),
@@ -122,20 +122,21 @@ impl HttpTransport {
             }))
             .connector_layer(ConnectTiming)
             .connector_layer(LearnHttp2);
-        if !params.additional_trust_anchors.is_empty() {
-            builder = builder.tls_certs_merge(
-                params
-                    .additional_trust_anchors
-                    .iter()
-                    // Can't fail with rustls: a certificate that doesn't
-                    // parse fails `build` instead.
-                    .filter_map(|der| reqwest::Certificate::from_der(der).ok()),
-            );
-        }
-        let client = builder.build().map_err(|e| {
-            tracing::error!(error = %e, "can't set up the HTTP client");
-            e.to_string()
-        });
+        let tls = crate::tls::client_config(
+            &params.additional_trust_anchors,
+            &[b"h2".as_slice(), b"http/1.1"],
+        );
+        let client = tls
+            .and_then(|mut tls| {
+                tls.resumption = crate::tls::resumption_telling_of_handshakes(|| {
+                    record(|connecting| connecting.ssl_start = Some(TimeTicks::now()));
+                });
+                builder
+                    .tls_backend_preconfigured(tls)
+                    .build()
+                    .map_err(|e| e.to_string())
+            })
+            .inspect_err(|error| tracing::error!(%error, "can't set up the HTTP client"));
         Self {
             client,
             rules: params.host_resolver_rules.clone(),
@@ -262,6 +263,7 @@ impl HttpTransport {
             Some(key) => Some(self.groups.acquire(key.clone()).await),
             None => None,
         };
+        let turn = TimeTicks::now();
         let group = key.clone().map(|key| (self.groups.clone(), key));
         let initial_connecting = Connecting {
             target_port: url.port_or_known_default(),
@@ -394,11 +396,13 @@ impl HttpTransport {
             recorder: None,
         };
         let encoded_headers_length = head_length(&status_text, &headers);
-        let (dns, connect) = connection_timing(connecting);
+        let (dns, connect, ssl_start) = connection_timing(connecting);
         let timing = LoadTiming {
             request_start,
             dns,
             connect,
+            ssl_start,
+            send_start: connect.map_or(turn, |connect| connect.end),
             receive_headers_end,
             response_end: receive_headers_end,
         };
@@ -411,7 +415,7 @@ impl HttpTransport {
             remote_address,
             protocol,
             encoded_headers_length,
-            from_cache: false,
+            cache_state: CacheState::NotCached,
         })
     }
 }
@@ -644,6 +648,8 @@ fn head_length(status_text: &str, headers: &[(String, String)]) -> u64 {
 struct Connecting {
     dns: Option<TimeSpan>,
     connect: Option<TimeSpan>,
+    /// When its TLS handshake started, if it has one.
+    ssl_start: Option<TimeTicks>,
     target_port: Option<u16>,
     /// The local address of the connection opened: which one it is.
     opened: Option<SocketAddr>,
@@ -720,9 +726,11 @@ fn record(f: impl FnOnce(&mut Connecting)) {
 /// connection it didn't use (one finished in the background), so it isn't
 /// the request's either. The connection is timed from where resolving
 /// ended: the connector resolves before it connects.
-fn connection_timing(connecting: Connecting) -> (Option<TimeSpan>, Option<TimeSpan>) {
+fn connection_timing(
+    connecting: Connecting,
+) -> (Option<TimeSpan>, Option<TimeSpan>, Option<TimeTicks>) {
     let Some(connect) = connecting.connect else {
-        return (None, None);
+        return (None, None, None);
     };
     let start = connecting.dns.map_or(connect.start, |dns| dns.end);
     (
@@ -731,6 +739,7 @@ fn connection_timing(connecting: Connecting) -> (Option<TimeSpan>, Option<TimeSp
             start,
             end: connect.end,
         }),
+        connecting.ssl_start,
     )
 }
 
@@ -1101,6 +1110,7 @@ mod tests {
         let connecting = Connecting {
             dns: Some(span(origin, 0, 1)),
             connect: Some(span(origin, 1, 2)),
+            ssl_start: Some(origin),
             target_port: Some(8000),
             opened: Some(opened),
         };
@@ -1229,12 +1239,17 @@ mod tests {
         let connecting = Connecting {
             dns: Some(span(o, 2, 5)),
             connect: Some(span(o, 1, 9)),
+            ssl_start: Some(span(o, 7, 9).start),
             target_port: None,
             opened: None,
         };
         assert_eq!(
             connection_timing(connecting),
-            (Some(span(o, 2, 5)), Some(span(o, 5, 9)))
+            (
+                Some(span(o, 2, 5)),
+                Some(span(o, 5, 9)),
+                Some(span(o, 7, 9).start)
+            )
         );
     }
 
@@ -1244,24 +1259,30 @@ mod tests {
         let connecting = Connecting {
             dns: None,
             connect: Some(span(o, 1, 9)),
+            ssl_start: None,
             target_port: None,
             opened: None,
         };
-        assert_eq!(connection_timing(connecting), (None, Some(span(o, 1, 9))));
+        assert_eq!(
+            connection_timing(connecting),
+            (None, Some(span(o, 1, 9)), None)
+        );
     }
 
     /// The request went out on a connection that came back idle while
-    /// its own was being opened: that lookup was for the other one.
+    /// its own was being opened: that lookup was for the other one, and so
+    /// was the TLS handshake.
     #[test]
     fn a_lookup_without_a_connection_is_not_the_requests() {
         let o = TimeTicks::now();
         let connecting = Connecting {
             dns: Some(span(o, 2, 5)),
             connect: None,
+            ssl_start: Some(o),
             target_port: None,
             opened: None,
         };
-        assert_eq!(connection_timing(connecting), (None, None));
+        assert_eq!(connection_timing(connecting), (None, None, None));
     }
 
     #[test]

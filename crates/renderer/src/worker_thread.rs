@@ -2681,6 +2681,7 @@ impl WorkerRuntime {
                 stream_sink: Some(crate::blob::RendererStreamSink::boxed(
                     &blob_readers,
                     &fetch_streams,
+                    None,
                 )),
                 ..Default::default()
             },

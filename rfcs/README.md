@@ -355,4 +355,4 @@ rfcs/
 | 0276 | [`alert`、`confirm`、`prompt` 和交給系統開的網址](0276-js-dialogs-and-external-protocols/README.md) | 📝 草稿：2026-12-27（三個對話框畫在分頁上、頁面停下來等；`mailto:`、`slack:` 這類網址問過使用者才交給系統，含登入用的轉址；規則照 Chromium，分四段；確認決定第 1、2 條） |
 | 0277 | [網頁上的 WebGL 1 和 2](0277-webgl/README.md) | 👍 已接受：2026-12-28（WebGL 的第二份：`getContext('webgl')` 和 `'webgl2'` 給出真的 context，指令一批一批送到 GPU process 由 ANGLE 畫，canvas 自己一層、和頁面的 frame 對齊；分五段，最後預設打開） |
 | 0278 | [HTML、CSS 和 DOM 還缺的功能的路線圖](0278-html-css-dom-roadmap/README.md) | 👍 已接受：2026-12-28（路線圖，不含實作：盤點還缺的功能，切成 42 份 RFC、四個里程碑：常見的網站不會壞 → 表單、捲動、SVG 和載入 → 直排、多欄、View Transitions 這些大的 → 少見的，碰到才做；第一份是 Resource Timing；和 WebGL（RFC 0277）同時做） |
-| 0279 | [Resource Timing](0279-resource-timing/README.md) | 👍 已接受：2026-12-28（RFC 0278 的 D1：子資源的 `resource` entry、buffer 和滿的事件、`Timing-Allow-Origin`、`Server-Timing`、`toJSON()`，window 和 worker 都有；時間 `net` 大多已經量了，補量送出請求和 TLS 開始；分三段：window → worker → iframe） |
+| 0279 | [Resource Timing](0279-resource-timing/README.md) | 🚧 已排程：2026-12-28（RFC 0278 的 D1：子資源的 `resource` entry、buffer 和滿的事件、`Timing-Allow-Origin`、`Server-Timing`、`toJSON()`，window 和 worker 都有；時間 `net` 大多已經量了，補量送出請求和 TLS 開始；分三段：window → worker → iframe） |

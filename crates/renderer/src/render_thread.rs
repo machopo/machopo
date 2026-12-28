@@ -35,6 +35,7 @@ use crate::frame_widget::FrameWidget;
 use crate::loader::BlobUrls;
 use crate::navigation_timing::NavigationTiming;
 use crate::pending_user_input::{Pending, PendingUserInput};
+use crate::resource_timing::LoadEnd;
 use crate::task_queue::{
     InternalTask, MainThreadScheduler, MainThreadTask, RendererReceiver, TaskQueues,
 };
@@ -1113,6 +1114,7 @@ impl RenderThread {
                 .num_style_threads
                 .unwrap_or_else(style::StylePool::default_num_threads),
         ));
+        let clock = Clock::new();
         let request_urls = crate::loader::RequestUrls::default();
         let worker_settings = dom_api::EngineSettings {
             web_tests: flags.web_tests,
@@ -1303,7 +1305,7 @@ impl RenderThread {
                 autoplay_without_gesture: flags.autoplay_without_gesture,
                 user_agent: Rc::from(flags.user_agent.as_str()),
                 system_colors: flags.system_colors,
-                clock: Clock::new(),
+                clock,
                 script_engine,
                 terminator,
                 scheduler,
@@ -1580,6 +1582,8 @@ impl RenderThread {
             active.start_font_fetches();
             active.start_script_fetches();
         });
+        // Those that nobody hears of: cancelled, refused, or found in a cache.
+        documents::add_ended_loads(&self.thread, &mut self.engine);
         // Commit dirty main-thread placeholder `OffscreenCanvas` objects and
         // apply any frames pushed from dedicated workers before
         // `request_next_frame_if_dom_changed()` runs (Blink's
@@ -1976,9 +1980,11 @@ impl RenderThread {
                 if let Some(event) = crate::fetch_stream::FetchStreamManager::drain(
                     &self.thread.fetch_streams,
                     stream_id,
-                ) && let Some(engine) = self.engine.as_mut()
-                {
-                    engine.fetch_stream_event(stream_id, event);
+                ) {
+                    documents::add_ended_loads(&self.thread, &mut self.engine);
+                    if let Some(engine) = self.engine.as_mut() {
+                        engine.fetch_stream_event(stream_id, event);
+                    }
                     self.send_harness_results();
                 }
                 true
@@ -3369,6 +3375,9 @@ impl RenderThread {
                 worker: None,
                 result,
             } => {
+                let end = LoadEnd::of_result(&result);
+                self.thread.request_urls.ended(request_id, &end);
+                documents::add_ended_loads(&self.thread, &mut self.engine);
                 if let Some((owner, asked)) = self.thread.request_urls.answered(request_id)
                     && let Some(mut active) = self.active_root(owner)
                 {
@@ -3376,7 +3385,7 @@ impl RenderThread {
                     // a head and a body.
                     if let Some(player) = active.thread.media_players.of(request_id) {
                         let end = result.map(|response| response.encoded_body_length);
-                        active.did_receive_media_end(&player, request_id, end);
+                        active.did_receive_media_end(&player, request_id, None, end);
                     } else {
                         active.did_receive_resource(request_id, asked, result);
                     }
@@ -4140,8 +4149,7 @@ impl ActiveRoot<'_> {
             status: loaded.status,
             mime_type,
             content_encoding: loaded.content_encoding.as_deref(),
-            encoded_body_size: 0,
-            decoded_body_size: 0,
+            cache_state: loaded.cache_state,
         });
         let navigation_type = match navigation_type {
             FrameLoadType::Standard => NavigationType::Navigate,
@@ -4161,8 +4169,8 @@ impl ActiveRoot<'_> {
         let now = clock.now();
         for (name, time) in [
             ("navigationStart", Some(time_origin)),
-            ("fetchStart", timing.fetch_start),
-            ("responseEnd", timing.response_end),
+            ("fetchStart", timing.resource.fetch_start),
+            ("responseEnd", timing.resource.response_end),
             ("commitNavigationEnd", Some(now)),
         ] {
             if let Some(time) = time {
@@ -4793,6 +4801,9 @@ impl ActiveRoot<'_> {
             return Some(code);
         }
         self.root.network_agent.did_redirect(request_id, redirect);
+        self.thread
+            .request_urls
+            .redirected(request_id, &redirect.response);
         #[expect(
             clippy::let_underscore_must_use,
             reason = "legacy unhandled send result"
@@ -6178,6 +6189,7 @@ mod tests {
         let sink = crate::blob::RendererStreamSink::boxed(
             &thread.thread.blob_readers,
             &thread.thread.fetch_streams,
+            None,
         );
         sink.start_blob_read(1, handle.clone(), 0, 5, true);
         let read = from_renderer
@@ -7613,7 +7625,7 @@ mod tests {
             network_agent: active.root.network_agent.clone(),
             request_urls: active.thread.request_urls.clone(),
         };
-        active.thread.request_urls.sent_by_sink(7, root, true);
+        active.thread.request_urls.sent_by_sink(7, root, true, None);
         let player =
             active
                 .thread
@@ -7762,6 +7774,7 @@ mod tests {
                         status: protocol::network::CompletionStatus {
                             error: None,
                             encoded_body_length: 0,
+                            decoded_body_length: 0,
                             completion_time: ipc::TimeTicks::now(),
                         },
                     },
@@ -7803,6 +7816,7 @@ mod tests {
                         "",
                     )),
                     encoded_body_length: 9,
+                    decoded_body_length: 9,
                     completion_time: ipc::TimeTicks::now(),
                 },
             };
@@ -7852,13 +7866,9 @@ mod tests {
             .clone();
         active.engine.as_mut().unwrap().dom_mut().mutate(|cx| {
             let document = document.get(cx.gc);
+            let asker = dom::BackgroundAsker::of_sheet(None);
             let image = cx
-                .background_image_with_policy(
-                    SVG_URL,
-                    cx.node_id(document),
-                    None,
-                    dom::ReferrerPolicy::Default,
-                )
+                .background_image_for(SVG_URL, cx.node_id(document), asker)
                 .unwrap();
             (
                 image,

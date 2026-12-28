@@ -60,6 +60,7 @@ impl LoadSink for Sink {
         _: NodeId,
         url: &str,
         _: dom::RefusalReason,
+        _: &dom_api::FetchOrigin,
     ) -> Option<u64> {
         self.refused_by_policy.push(url.to_owned());
         self.next += 1;

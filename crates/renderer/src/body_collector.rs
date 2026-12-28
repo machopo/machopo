@@ -446,13 +446,16 @@ pub(crate) mod tests {
                 request_start: at,
                 dns: None,
                 connect: None,
+                ssl_start: None,
+                send_start: at,
                 receive_headers_end: at,
                 response_end: at,
             }),
             remote_address: None,
             protocol: "http/1.1".to_owned(),
             encoded_headers_length: 0,
-            was_fetched_via_cache: false,
+            cache_state: protocol::network::CacheState::NotCached,
+            timing_allow_passed: false,
             effective_referrer: None,
             permanent_redirect_url: None,
             activate_storage_access_load: false,
@@ -521,6 +524,7 @@ pub(crate) mod tests {
             status: CompletionStatus {
                 error,
                 encoded_body_length: 42,
+                decoded_body_length: 42,
                 completion_time: TimeTicks::now()
                     .checked_add(Duration::from_secs(1))
                     .unwrap(),

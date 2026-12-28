@@ -1,10 +1,10 @@
 # RFC 0279 的細節：Resource Timing
 
-這份是 `README.md` 的補充：現況、每個成員從哪裡來、`initiatorType` 的對照、和 Chrome 不同的地方。結論和決定以 `README.md` 為準。Chromium 的部分是 2026-12-28 讀 `main` 的原始碼，標【照記憶】的沒有讀到。
+這份是 `README.md` 的補充：現況、每個成員從哪裡來、`initiatorType` 的對照、問 Chrome 的結果。結論和決定以 `README.md` 為準。Chromium 的部分是 2026-12-28 讀 `main` 的原始碼，標【照記憶】的沒有讀到。
 
 ## 現在的時間從哪裡來、到哪裡去
 
-| 地方 | 現在有什麼 |
+| 地方 | 做這份之前有什麼 |
 | --- | --- |
 | `net`（`crates/net/src/http.rs`、`url_loader.rs`） | 每個請求的 `LoadTiming`：開始（在排隊等連線之前取的）、DNS、連線（含 TLS）、收到 header、結束。沒有送出請求的時刻，也分不出 TLS（要補，`README.md` 的「已決定的事項」第 3 條） |
 | `ResponseHead`（`crates/protocol/src/network.rs`） | 帶著 `timing`、`protocol`、`encoded_headers_length`、`was_fetched_via_cache`、所有的 header，原樣送到 renderer。過濾在 renderer 做，讓 DevTools 看得到原本的回應（`Cors::apply_tainting` 的註解） |
@@ -15,7 +15,7 @@
 
 所以這份要多量的只有那兩個時刻，要多送的訊息只有 iframe 的。
 
-`was_fetched_via_cache` 現在在驗證過（304）之後也是 `true`：`http_cache/transaction.rs` 的 `answer` 兩種情況都走 `from_cache`。
+`was_fetched_via_cache` 在驗證過（304）之後也是 `true`：`http_cache/transaction.rs` 的 `answer` 兩種情況都走 `from_cache`。所以換成三種的 `CacheState`。
 
 ## 每個成員從哪裡來
 
@@ -35,35 +35,35 @@
 | `requestStart` | 連線結束；重用的是輪到它的那一刻 | 0 |
 | `responseStart`、`finalResponseHeadersStart` | 收到 header 的時刻 | 0 |
 | `firstInterimResponseStart` | 0（沒有量 103） | 0 |
-| `nextHopProtocol` | `ResponseHead::protocol` | 空字串 |
+| `nextHopProtocol` | `ResponseHead::protocol`；用了快取的是空字串 | 空字串 |
 | `transferSize` | 沒用快取：壓縮的大小加 300；直接用快取：0；驗證過：300 | 0 |
-| `encodedBodySize`、`decodedBodySize` | `encoded_body_length`、收到的長度 | 0 |
+| `encodedBodySize`、`decodedBodySize` | `encoded_body_length`；整份交來的看它的長度，分段的是 `decoded_body_length` | 0 |
 | `deliveryType` | 用了快取（含驗證過的）是 `cache`，否則空字串 | 空字串 |
 | `serverTiming` | 解析 `Server-Timing` | 空的 |
 | `responseStatus`、`contentType`、`contentEncoding` | 回應的 | 看的是 tainting，不是 TAO：`Opaque` 的是 0 或空字串 |
 
 Chromium 有一個讓大小也看 tainting 的改動（`ResourceTimingUseCORSForBodySizes`），還是 `test`，沒有打開；這裡照打開之前的，看 TAO。三家在這一點不一樣：Firefox 的 `encodedBodySize`、`decodedBodySize` 已經看 tainting，WebKit 更嚴，跨源的一律是 0。
 
-從快取來的，`encodedBodySize` 要是存著的那份的大小：`ResourceResponse::encoded_body_length` 在沒有經過網路時是 0，要另外拿得到存的長度。
+從快取來的，`encodedBodySize` 要是存著的那份的大小：`ResourceResponse::encoded_body_length` 在沒有經過網路時是 0，所以 `CacheState` 帶著存的長度。
 
 ## `initiatorType`
 
-照 WPT 的 `resource-timing/initiator-type/` 和 Blink 的清單；清單外的一律是 `other`。
+照 WPT 的 `resource-timing/initiator-type/` 和 Blink 的清單，並且問過 Chrome；清單外的一律是 `other`。machopo 還不會載入的（SVG 的 `<image>`、`<input type=image>`、`<track>`、背景以外的 `url()`、`@import`、manifest；`<a ping>` 不送請求）名稱先留著，會載入時就對。
 
 | 誰要的 | 值 |
 | --- | --- |
 | `<img>`、`srcset`、`<picture>` | `img` |
 | SVG 的 `<image>` | `image` |
 | `<input type=image>` | `input` |
-| `<body background>` | `body` |
+| `<body background>` | `body`（`<table>`、`<tr>`、`<td>` 的 `background` 是 `css`） |
 | CSS 的 `url()`：背景、游標、`list-style-image`、`@font-face` | `css` |
-| `<script>`、它 `import` 的 module、module worker | `script` |
+| `<script>`、它 `import` 的 module | `script` |
 | `<link rel=stylesheet>`、manifest | `link` |
-| `modulepreload` | `other`（WPT 這樣寫） |
+| `modulepreload` | `script` |
 | `fetch()`、XHR、`sendBeacon()` | `fetch`、`xmlhttprequest`、`beacon` |
 | `<a ping>` | `ping` |
 | `<video>`（含 `poster`）、`<audio>`、`<track>` | `video`、`audio`、`track` |
-| `EventSource`、classic worker、SVG 的 `<use>` | `other` |
+| `EventSource`、worker 的主腳本（classic 和 module 都是）、SVG 的 `<use>` | `other` |
 | `<iframe>` | `iframe` |
 
 ## buffer 的步驟
@@ -77,9 +77,9 @@ Chromium 有一個讓大小也看 tainting 的改動（`ResourceTimingUseCORSFor
 
 `clearResourceTimings()` 只清主要的；`setResourceTimingBufferSize()` 只改上限，已經超過的不丟。
 
-## 圖片快取
+## 圖片和字型的快取
 
-renderer 只有圖片有自己的快取（`crates/dom/src/image.rs` 的 `ImageCache`），script 和樣式表每次都經過 Browser，所以一定有 entry。圖片快取已經記著每一張圖有哪些文件在用（`users`）：文件第一次用到、而且不是它自己載入的那一刻，加一筆時間都是現在、`transferSize` 是 0、`deliveryType` 是 `cache` 的。WPT 的 `cached-image-gets-single-entry.html` 查同一份文件第二次用不會多一筆。
+renderer 的圖片和字型有自己的快取（`crates/dom/src/image.rs` 的 `ImageCache`、`crates/renderer/src/web_fonts.rs` 的 `WebFontStore`），script 和樣式表每次都經過 Browser，所以一定有 entry。圖片快取已經記著每一張圖有哪些文件在用（`users`）：文件第一次用到、而且不是它自己載入的那一刻，加一筆時間都是現在、`transferSize` 是 0、`deliveryType` 是 `cache` 的；還在載入的等它結束再加，開始是這份文件要的時刻。字型一樣，`initiatorType` 是 `css`。要做到這件事，快取記著回應裡網頁可以知道的部分（`response_of`）。WPT 的 `cached-image-gets-single-entry.html` 查同一份文件第二次用不會多一筆。
 
 ## 藏時間的三個做法
 
@@ -139,15 +139,41 @@ machopo 跨網站的 iframe 在別的 process，所以照 WebKit 的話，廣告
 - reqwest 把 `Request` 的 extensions 丟掉，所以 hyper-util 的 `capture_connection`（請求拿到連線時通知）用不了；`requestStart` 只能是算出來的。
 - `tls_backend_preconfigured` 不保證 semver：rustls 的版本和 reqwest 的對不上時，client 建不起來，每個請求都會失敗，升級時馬上看得到。
 
-## 開始時要先探測的
+## 問 Chrome 的結果
 
-用 Chrome for Testing 問，照結果做（最後一條看 `net` 自己）：
+2026-12-28 在 Windows 上用 Chrome 159.0.8154.113（headless）問的，兩個 origin 各一個本機的伺服器。
 
-- 中途取消的（`AbortController`、換掉 `src`、文件離開）有沒有 entry。
-- 媒體分好幾次要（`Range`）的檔案有幾筆。
-- 跨源、沒有 CORS 的樣式表裡的字型和圖片：WPT 說沒有，Blink 的 `IsFromOriginDirtyStyleSheet` 也這樣做；要確認 constructable 和 `<style>` 的。
-- 沒過 TAO 的失敗請求，`fetchStart` 是不是等於 `startTime`。
-- 第一次連一個 HTTP/2 的主機時，後面的請求會改走別的請求開好的連線（`Connecting::on_connection`）。它輪到的時刻比那條連線開好的早，等連線的時間還是會算成在等伺服器【推論】；要的話，用連線的本機位址記住每條連線什麼時候開好。
+| 情況 | Chrome 159 |
+| --- | --- |
+| 中途取消，還沒收到 header（`AbortController`、XHR 的 `abort()` 和逾時、換掉或拿掉 `src`、`window.stop()`） | 有 entry，只有開始和結束，結束是取消的時刻 |
+| 中途取消，已經收到 header（`fetch()` 的 body、媒體的 404） | 有 entry，時間和協定照給，`transferSize` 是 300，body 的大小、`responseStatus`、`contentType` 是 0 或空字串 |
+| body 收到一半斷掉、比 `Content-Length` 短、解不開壓縮（`fetch()`、XHR、`<img>`、`<script>`） | 和成功的一樣，`responseStatus`、`contentType`、`contentEncoding` 都給；大小是收到的，解不開的 `decodedBodySize` 是 0 |
+| iframe 移掉或換頁時還在路上的 | 在它原來的 `performance`（script 還拿著時）有 entry，只有開始和結束；移掉的當下就有，換頁的稍後 |
+| signal 本來就 abort 了的 `fetch()` | 沒有 |
+| `redirect: "manual"` 碰到轉址 | 有 entry，只有開始和結束 |
+| 跨源的 `no-cors` 的 `fetch()` | 和下一列「一直不讀 body」的一樣：有，但 `no-store` 的沒有（script 永遠讀不到它的 body） |
+| CSP 擋下的 `<img>`、`<script>`、module、樣式表、XHR、字型、背景圖 | 有 entry，開始和結束是同一刻 |
+| CSP 擋下的 `fetch()`、`sendBeacon()`、`<video>` | 沒有 |
+| 轉址之後才被 CSP 擋下的 | 有 entry，只有開始和結束，`fetch()` 也有 |
+| `<script>`、`<link>` 載入中從文件拿掉 | 載入照樣完成，有完整的 entry |
+| `fetch()` 收到 header 但一直不讀 body | 有：header 到了約 50 ms 後 Chrome 自己開始收，收完就有，大小（100 B 到 30 MB）、分段、跨源、404 都一樣；沒有 body 的馬上有。`Cache-Control: no-store` 的（和帶 `integrity` 的）不自己收，讀完或取消才有 |
+| 媒體 | 一個請求一筆；3 MB 的 WAV 一次收完，之後 seek 不多要，所以只有一筆，`responseStatus` 是 206 |
+| 沒過 TAO、CORS 失敗、連不上、找不到主機、不准連的 port、ORB 擋下的 | `fetchStart` 等於 `startTime`，其他時間都是 0 |
+| 404、500（`fetch()`、`<img>`）、SRI 不合的 script | 和成功的一樣，`responseStatus` 照給 |
+| 跨源、沒有 CORS 的樣式表裡的圖片和字型 | 沒有；樣式表自己過了 TAO 也一樣 |
+| 有 CORS 的跨源樣式表、`<style>`、constructable、`style` 屬性裡的 | 有，`css` |
+| 從 HTTP 快取來的（直接用、驗證過） | `nextHopProtocol` 是空字串，`transferSize` 是 0、300 |
+| 別的文件已經載入過的圖片 | 開始和結束同一刻，`transferSize` 是 0，`encodedBodySize`、`responseStatus` 照給 |
+| 同一份文件再用同一張圖 | 沒有第二筆，`clearResourceTimings()` 之後也沒有 |
+| `modulepreload` | `script`（WPT 的清單也收） |
+| SharedWorker 的主腳本 | 沒有 |
+| `name` | 留著 `#fragment` |
+| `droppedEntriesCount` | 照觀察的種類算：只觀察 `mark` 的是 0 |
+| `load` 的 listener、XHR 的 `readyState` 4、`text()` 之後 | 都已經查得到 |
+
+第一次問「不讀 body」時伺服器對每個回應都送 `no-store`，得到的是「讀完或取消才有」，照著做的第一版被 WPT 的 `resource-timing/` 抓出來（同一天）；伺服器改成不送之後重問，才是上面這樣。Chromium 的原因在 `BufferingBytesConsumer`：`no-store` 的 body 不多留一份。
+
+第一次連一個 HTTP/2 的主機時，後面的請求會改走別的請求開好的連線（`Connecting::on_connection`）。它輪到的時刻比那條連線開好的早，等連線的時間還是會算成在等伺服器【推論】；要的話，用連線的本機位址記住每條連線什麼時候開好。
 
 ## WPT
 

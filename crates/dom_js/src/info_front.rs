@@ -2928,6 +2928,11 @@ impl<'s, K: InfoKind<'s>> dom_api::typed::ScriptFront for InfoFront<'s, K> {
             .with_scope(|mut scope, _| crate::frames::fetch_xhr_sync(&mut scope, request, timeout))
     }
 
+    fn send_fetches(&mut self) {
+        self.info
+            .with_scope(|mut scope, _| crate::frames::send_fetches(&mut scope));
+    }
+
     fn call_node_filter(
         &mut self,
         traversal: &dom::TraversalRoot,

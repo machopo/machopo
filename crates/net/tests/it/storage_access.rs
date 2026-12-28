@@ -760,7 +760,7 @@ fn http_cache_vary_sec_fetch_storage_access_separates_inactive_and_active() {
     )
     .unwrap();
     assert_eq!(r1.body.as_ref(), b"from-inactive");
-    assert!(!r1.head.was_fetched_via_cache);
+    assert!(!r1.head.cache_state.is_cached());
 
     // Second Inactive request hits cache.
     let r2 = load(
@@ -774,7 +774,7 @@ fn http_cache_vary_sec_fetch_storage_access_separates_inactive_and_active() {
     )
     .unwrap();
     assert_eq!(r2.body.as_ref(), b"from-inactive");
-    assert!(r2.head.was_fetched_via_cache);
+    assert!(r2.head.cache_state.is_cached());
 
     // Active request mismatches `Vary: Sec-Fetch-Storage-Access` and hits network.
     let r3 = load(
@@ -788,7 +788,7 @@ fn http_cache_vary_sec_fetch_storage_access_separates_inactive_and_active() {
     )
     .unwrap();
     assert_eq!(r3.body.as_ref(), b"from-active");
-    assert!(!r3.head.was_fetched_via_cache);
+    assert!(!r3.head.cache_state.is_cached());
 }
 
 #[test]

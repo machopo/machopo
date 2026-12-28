@@ -128,6 +128,9 @@ pub struct ScriptFetch {
     /// `import()`), stored separately from `initiator` so DevTools can retain
     /// a `LoadInitiator::Script(stack)` for dynamic `import()`.
     pub importer: Option<String>,
+    /// Whether nothing of the document is rendered until it has run: the
+    /// parser waits for it and hasn't made the body.
+    pub render_blocking: bool,
 }
 
 /// A fetched classic script: its source, decoded; the URL the response
@@ -347,6 +350,7 @@ impl<'gc> Cx<'_, 'gc> {
             wasm: false,
             initiator: crate::LoadInitiator::Element(id),
             importer: None,
+            render_blocking: false,
         });
         self.changes
             .microtasks
@@ -355,14 +359,15 @@ impl<'gc> Cx<'_, 'gc> {
 
     /// The parser's external script `element` queued (`request`), a wasm
     /// component if `wasm`: fetched by the host and handed back as any
-    /// other, but run by the parser, once fetched (one it waits for, or
-    /// after parsing: `pending_script_fetched`, `take_ready_script`). Its
-    /// number.
+    /// other, but run by the parser, once fetched (one it waits for, if
+    /// `blocks_parser`, or after parsing: `pending_script_fetched`,
+    /// `take_ready_script`). Its number.
     pub fn queue_parser_script(
         &self,
         element: NodeRef<'gc>,
         request: ScriptRequest,
         wasm: bool,
+        blocks_parser: bool,
     ) -> u64 {
         let key = self.pend_script(element, false, true, true);
         let document = self.document_of(element);
@@ -377,6 +382,7 @@ impl<'gc> Cx<'_, 'gc> {
             wasm,
             initiator: crate::LoadInitiator::Element(id),
             importer: None,
+            render_blocking: blocks_parser && self.body(document).is_none(),
         });
         self.changes
             .microtasks
@@ -428,6 +434,7 @@ impl<'gc> Cx<'_, 'gc> {
             wasm: false,
             initiator,
             importer,
+            render_blocking: false,
         });
         self.changes
             .microtasks

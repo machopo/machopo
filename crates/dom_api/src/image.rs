@@ -99,6 +99,9 @@ pub fn send_image_fetches_for(
             _ => {}
         }
         origin.upgrade_if_insecure = fetch.upgrade_if_insecure;
+        if !fetch.told {
+            origin.resource_initiator = None;
+        }
         match sink.start_image_fetch(
             frame,
             fetch.document,

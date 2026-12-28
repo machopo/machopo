@@ -43,6 +43,7 @@ use super::{ActiveRoot, RenderThread, ShownPopup, SwapPromise};
 use crate::document;
 use crate::frame_view::{Frame, FrameView};
 use crate::initiator::Initiator;
+use crate::resource_timing::{AskedResource, LoadEnd, response_of};
 use crate::svg_image::SvgImage;
 use crate::task_queue::{InternalTask, TaskQueues};
 
@@ -5207,6 +5208,8 @@ impl ActiveRoot<'_> {
                     referrer: referrer.map(protocol::BoundedString::into_inner),
                     referrer_policy,
                     upgrade_if_insecure: item.upgrade_if_insecure,
+                    resource_initiator: item.origin_clean.then_some(dom::ResourceInitiator::Css),
+                    render_blocking: false,
                 };
                 sink.send(request_id, item.document, request, &origin);
             }
@@ -5284,7 +5287,7 @@ impl ActiveRoot<'_> {
         let decoded = image.is_some();
         engine
             .dom_mut()
-            .mutate(|cx| cx.image_fetched_for(key, image, origin_clean));
+            .mutate(|cx| cx.image_fetched_as(key, image, origin_clean, response_of(result)));
         if let Some((_, frame)) = engine_frame(self.engine, self.root.root_frame) {
             frame.view.images_changed();
         }
@@ -5345,6 +5348,9 @@ impl ActiveRoot<'_> {
     ) {
         if let Some(player) = self.thread.media_players.of(request_id) {
             if let Err(head) = player.respond(head, body_pipe, self.shared_images()) {
+                self.thread
+                    .request_urls
+                    .ended(request_id, &LoadEnd::stopped(Some(&head)));
                 let result = Ok(super::media_player::without_body(head, 0));
                 self.log_load(request_id, None, &result);
                 self.root.network_agent.did_finish(request_id, &result);
@@ -5371,16 +5377,21 @@ impl ActiveRoot<'_> {
                 ));
             }
             let record_for_devtools = self.root.network_agent.enabled();
-            let is_null_body = matches!(head.status, 101 | 103 | 204 | 205 | 304);
-            let fetched = if is_null_body {
+            // An opaque response's body never leaves the network service. Script
+            // has nothing to read or let go of, so its load isn't stopped but
+            // goes on to its end: the HTTP cache keeps the response, and
+            // `performance` tells when it was all there.
+            let has_no_body = matches!(head.status, 101 | 103 | 204 | 205 | 304)
+                || head.tainting == ResponseTainting::Opaque;
+            let fetched = if has_no_body {
                 let fetched = crate::loader::fetched_response_from_head(
                     &head,
                     dom_api::FetchedResponseBody::Inline(std::sync::Arc::from(&[][..])),
                 );
-                self.thread.inline_fetch_heads.borrow_mut().insert(
-                    request_id,
-                    record_for_devtools.then_some((head, protocol::BigBuffer::default())),
-                );
+                self.thread
+                    .inline_fetch_heads
+                    .borrow_mut()
+                    .insert(request_id, head);
                 fetched
             } else {
                 if sent.keepalive {
@@ -5517,20 +5528,22 @@ impl ActiveRoot<'_> {
         }
     }
 
-    /// The response of `player`'s request `request_id` is over: how many bytes
-    /// its body took on the wire, or why it failed.
+    /// The response of `player`'s request `request_id`, with `head` if that
+    /// came, is over: how many bytes its body took on the wire, or why it
+    /// failed.
     pub(super) fn did_receive_media_end(
         &mut self,
         player: &super::media_player::FilePlayer,
         request_id: u64,
+        head: Option<Box<protocol::network::ResponseHead>>,
         end: Result<u64, protocol::network::NetError>,
     ) {
         self.thread.request_urls.answered(request_id);
         let complete = end.is_ok();
         let result = match end {
-            Ok(encoded_body_length) => player
-                .take_head()
-                .map(|head| Ok(super::media_player::without_body(head, encoded_body_length))),
+            Ok(encoded_body_length) => {
+                head.map(|head| Ok(super::media_player::without_body(head, encoded_body_length)))
+            }
             Err(error) => Some(Err(error)),
         };
         if let Some(result) = result {
@@ -5550,11 +5563,16 @@ impl ActiveRoot<'_> {
         status: protocol::network::CompletionStatus,
     ) {
         if let Some(player) = self.thread.media_players.of(request_id) {
+            let head = player.take_head();
+            let ended = head.as_deref().map_or(LoadEnd::stopped(None), |head| {
+                LoadEnd::of_stream(head, &status)
+            });
+            self.thread.request_urls.ended(request_id, &ended);
             let end = match status.error {
                 Some(error) => Err(error),
                 None => Ok(status.encoded_body_length),
             };
-            self.did_receive_media_end(&player, request_id, end);
+            self.did_receive_media_end(&player, request_id, head, end);
             return;
         }
         let unmatched = {
@@ -5592,35 +5610,40 @@ impl ActiveRoot<'_> {
                     request_id,
                     status,
                 )
-                && let Some(engine) = self.engine.as_mut()
             {
-                engine.fetch_stream_event(request_id, event);
+                add_ended_loads(self.thread, self.engine);
+                if let Some(engine) = self.engine.as_mut() {
+                    engine.fetch_stream_event(request_id, event);
+                }
                 self.send_harness_results();
             }
             return;
         }
-        if let Some(devtools_entry) = self
+        if let Some(head) = self
             .thread
             .inline_fetch_heads
             .borrow_mut()
             .remove(&request_id)
         {
+            let end = LoadEnd::of_stream(&head, &status);
+            self.thread.request_urls.ended(request_id, &end);
             self.thread.request_urls.answered(request_id);
-            if let Some((head, body)) = devtools_entry {
-                let devtools_result: protocol::network::LoadResult = match status.error {
-                    Some(error) => Err(error),
-                    None => Ok(protocol::network::ResourceResponse {
-                        head: *head,
-                        body,
-                        encoded_body_length: status.encoded_body_length,
-                    }),
-                };
-                self.root
-                    .network_agent
-                    .did_finish(request_id, &devtools_result);
-            }
+            let devtools_result: protocol::network::LoadResult = match status.error {
+                Some(error) => Err(error),
+                None => Ok(super::media_player::without_body(
+                    head,
+                    status.encoded_body_length,
+                )),
+            };
+            self.root
+                .network_agent
+                .did_finish(request_id, &devtools_result);
             return;
         }
+        self.thread
+            .request_urls
+            .ended(request_id, &LoadEnd::stopped(None));
+        add_ended_loads(self.thread, self.engine);
         let asked = self
             .thread
             .request_urls
@@ -5669,7 +5692,10 @@ impl ActiveRoot<'_> {
             return;
         };
         let status = stream.completion.expect("checked above");
+        let end = LoadEnd::of_stream(&stream.head, &status);
+        self.thread.request_urls.ended(request_id, &end);
         self.thread.request_urls.answered(request_id);
+        add_ended_loads(self.thread, self.engine);
         if let Some(engine) = self.engine.as_mut() {
             engine.dom_mut().take_sent_fetch(request_id);
         }
@@ -5834,6 +5860,11 @@ impl ActiveRoot<'_> {
             return true;
         }
         if self.thread.web_fonts.borrow().owns_request(request_id) {
+            self.thread.web_fonts.borrow_mut().response_came(
+                request_id,
+                response_of(result),
+                std::time::Instant::now(),
+            );
             let valid_bytes = result.as_ref().ok().and_then(|response| {
                 if (200..300).contains(&response.head.status)
                     && response.head.tainting != ResponseTainting::Opaque
@@ -7361,6 +7392,7 @@ impl RendererLoadSink {
         origin: &dom_api::FetchOrigin,
     ) {
         let streaming = request.stream_response;
+        let asked = AskedResource::new(document, request.url.as_str(), origin);
         request.load_flags = crate::loader::subresource_load_flags(&request, origin.cache_mode);
         if self.network_agent.cache_disabled() {
             request.load_flags = crate::loader::cache_disabled_load_flags(request.load_flags);
@@ -7403,7 +7435,7 @@ impl RendererLoadSink {
             );
         }
         self.request_urls
-            .sent_by_sink(request_id, self.local_root, streaming);
+            .sent_by_sink(request_id, self.local_root, streaming, asked);
         let Some(loader) = origin
             .loader
             .map(|loader| loader.loader)
@@ -7460,13 +7492,10 @@ pub(super) type FetchStreamAgents =
     Rc<std::cell::RefCell<std::collections::HashMap<u64, Rc<super::network_agent::NetworkAgent>>>>;
 
 /// Inline streaming-protocol `fetch()` heads awaiting their trailing
-/// `ResourceComplete` message so DevTools receives accurate encoded byte counts.
-pub(super) type InlineFetchHeads = std::cell::RefCell<
-    std::collections::HashMap<
-        u64,
-        Option<(Box<protocol::network::ResponseHead>, protocol::BigBuffer)>,
-    >,
->;
+/// `ResourceComplete` message so DevTools and the page's `performance` receive
+/// accurate encoded byte counts.
+pub(super) type InlineFetchHeads =
+    std::cell::RefCell<std::collections::HashMap<u64, Box<protocol::network::ResponseHead>>>;
 
 /// Active streaming `keepalive` `fetch()` loads awaiting `ResourceComplete` or
 /// stream cancellation (`request_id -> fetch_id`).
@@ -7477,6 +7506,12 @@ pub(super) fn finish_fetch_stream(
     agents: &FetchStreamAgents,
     record: crate::fetch_stream::FetchStreamFinished,
 ) {
+    // One that script let go of before its end ends as it does.
+    let end = match &record.status {
+        Some(status) => LoadEnd::of_stream(&record.head, status),
+        None => LoadEnd::stopped(Some(&record.head)),
+    };
+    request_urls.ended(record.request_id, &end);
     request_urls.answered(record.request_id);
     let Some(agent) = agents.borrow_mut().remove(&record.request_id) else {
         return;
@@ -7496,6 +7531,31 @@ pub(super) fn finish_fetch_stream(
         )),
     };
     agent.did_finish(record.request_id, &devtools_result);
+}
+
+/// Tells the documents' `performance` of the loads that are over since the last
+/// time: before script hears that they are, for its listeners may look for them
+/// (as Blink's `ResourceFetcher::HandleLoaderFinish` does first).
+pub(super) fn add_ended_loads(
+    thread: &super::ThreadState,
+    engine: &mut Option<Box<dyn ScriptEngine>>,
+) {
+    let Some(engine) = engine.as_mut() else {
+        return;
+    };
+    let dom = engine.dom_mut();
+    let mut ended = thread.request_urls.take_ended();
+    ended.extend(dom.read(|cx| cx.take_ended_image_loads()));
+    let fonts = thread.web_fonts.borrow_mut().take_ended_fonts();
+    ended.extend(fonts.into_iter().map(|font| font.ended()));
+    if ended.is_empty() {
+        return;
+    }
+    dom.mutate(|cx| {
+        for load in ended {
+            dom_api::add_ended_load(cx, load);
+        }
+    });
 }
 
 /// In-flight streaming `XMLHttpRequest` state on the renderer main thread.
@@ -7531,7 +7591,7 @@ impl RendererLoadSink {
     /// browser refusing it would, in a task of its own.
     fn refuse(&self, request_id: u64, url: &str, code: protocol::network::NetErrorCode) {
         self.request_urls
-            .sent_by_sink(request_id, self.local_root, false);
+            .sent_by_sink(request_id, self.local_root, false, None);
         self.scheduler.post_request_refused(request_id, url, code);
     }
 }
@@ -7567,6 +7627,8 @@ impl dom_api::LoadSink for RendererLoadSink {
         if self.network_agent.cache_disabled() {
             resource.load_flags = crate::loader::cache_disabled_load_flags(resource.load_flags);
         }
+        let asked = AskedResource::new(document, &request.url, origin)
+            .map(|asked| asked.with_redirect(resource.redirect));
         let request_id = self.scheduler.next_request_id();
         // Told to DevTools as it is sent, before anything of its response
         // can come (Blink's `ResourceLoadObserverForFrame::WillSendRequest`).
@@ -7599,8 +7661,9 @@ impl dom_api::LoadSink for RendererLoadSink {
                 initiator.as_ref(),
             );
         }
+        let streaming = resource.stream_response;
         self.request_urls
-            .sent_by_sink(request_id, self.local_root, resource.stream_response);
+            .sent_by_sink(request_id, self.local_root, streaming, asked);
         if self
             .to_browser
             .send(RendererHostMsg::FetchResource {
@@ -7615,6 +7678,7 @@ impl dom_api::LoadSink for RendererLoadSink {
             // fail: a beacon has no fetch of the page's for that to fail,
             // and only a fetch that went nowhere gives back its keepalive
             // quota.
+            self.request_urls.ended(request_id, &LoadEnd::stopped(None));
             self.request_urls.cancelled(request_id);
             self.network_agent.did_cancel(request_id);
             self.scheduler
@@ -7624,7 +7688,21 @@ impl dom_api::LoadSink for RendererLoadSink {
         Some(request_id)
     }
 
-    fn refuse_fetch(&mut self, _: FrameId, request: &dom::FetchRequest, _: dom::RefusalReason) {
+    fn refuse_fetch(
+        &mut self,
+        _: FrameId,
+        request: &dom::FetchRequest,
+        reason: dom::RefusalReason,
+        origin: &dom_api::FetchOrigin,
+    ) {
+        // Chrome asks a document's policy of a `fetch()` or a beacon before it
+        // starts a load, which a page isn't told of then (`FetchManager`).
+        if (request.is_xhr || reason != dom::RefusalReason::Csp)
+            && let Some(document) = request.document
+        {
+            let asked = AskedResource::new(document, &request.url, origin);
+            self.request_urls.refused(asked);
+        }
         self.scheduler
             .post_fetch_failed(self.local_root, request.id);
     }
@@ -7632,17 +7710,22 @@ impl dom_api::LoadSink for RendererLoadSink {
     fn refuse_subresource(
         &mut self,
         _: FrameId,
-        _: dom::NodeId,
+        document: dom::NodeId,
         url: &str,
         reason: dom::RefusalReason,
+        origin: &dom_api::FetchOrigin,
     ) -> Option<u64> {
+        self.request_urls
+            .refused(AskedResource::new(document, url, origin));
         let request_id = self.scheduler.next_request_id();
         self.refuse(request_id, url, crate::loader::refusal_code(reason));
         Some(request_id)
     }
 
     fn cancel_fetch(&mut self, request_id: u64) {
-        self.xhr_streams.borrow_mut().remove(&request_id);
+        let stream = self.xhr_streams.borrow_mut().remove(&request_id);
+        let end = LoadEnd::stopped(stream.as_ref().map(|stream| &*stream.head));
+        self.request_urls.ended(request_id, &end);
         cancel_request(
             &self.to_browser,
             &self.network_agent,
@@ -7681,6 +7764,7 @@ impl dom_api::LoadSink for RendererLoadSink {
         // Clear `stream_response` before sending the whole-body synchronous
         // XHR load; DevTools receives `is_xhr = true` explicitly.
         resource.stream_response = false;
+        let mut asked = AskedResource::new(document, &request.url, origin);
         let devtools_id = self.scheduler.next_request_id();
         let devtools_reported = if self.network_agent.enabled()
             && let (Some(frame_id), Some(document_url)) =
@@ -7723,6 +7807,13 @@ impl dom_api::LoadSink for RendererLoadSink {
                 result,
                 ..
             }) => {
+                if let Some(asked) = &mut asked {
+                    for hop in &redirects {
+                        asked.redirected(&hop.response);
+                    }
+                }
+                self.request_urls
+                    .ended_unsent(asked, &LoadEnd::of_result(&result));
                 if devtools_reported {
                     for hop in &redirects {
                         self.network_agent.did_redirect(devtools_id, hop);
@@ -7740,6 +7831,8 @@ impl dom_api::LoadSink for RendererLoadSink {
             // Failed (or answered otherwise): a network error, XHR's
             // `NetworkError`. A load the browser may still have goes.
             failed => {
+                self.request_urls
+                    .ended_unsent(asked, &LoadEnd::stopped(None));
                 if !matches!(failed, Err(RequestFailure::NotSent)) {
                     #[expect(
                         clippy::let_underscore_must_use,
@@ -7875,7 +7968,7 @@ impl dom_api::LoadSink for RendererLoadSink {
             && self.blob_urls.is_revoked(loader, &parsed)
         {
             self.request_urls
-                .sent_by_sink(request_id, self.local_root, false);
+                .sent_by_sink(request_id, self.local_root, false, None);
             self.scheduler.post_request_failed(request_id, &script.url);
             return Some(request_id);
         }
@@ -7887,7 +7980,7 @@ impl dom_api::LoadSink for RendererLoadSink {
         };
         let Ok(mut request) = ResourceRequest::try_new(&script.url, destination) else {
             self.request_urls
-                .sent_by_sink(request_id, self.local_root, false);
+                .sent_by_sink(request_id, self.local_root, false, None);
             self.scheduler.post_request_failed(request_id, "");
             return Some(request_id);
         };
@@ -7964,6 +8057,7 @@ pub(super) fn cancel_request(
     request_id: u64,
     client_gone: bool,
 ) {
+    request_urls.ended(request_id, &LoadEnd::stopped(None));
     request_urls.cancelled(request_id);
     network_agent.did_cancel(request_id);
     #[expect(

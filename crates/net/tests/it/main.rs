@@ -34,6 +34,7 @@ mod resend;
 mod sec_fetch;
 mod storage_access;
 mod timing;
+mod timing_allow;
 mod whole;
 
 struct TestOsCryptValue(os_crypt::Encryptor);

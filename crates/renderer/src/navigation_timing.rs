@@ -6,9 +6,13 @@
 
 use dom::NavigationType;
 use ipc::TimeTicks;
-use protocol::network::LoadTiming;
+use protocol::network::{CacheState, LoadTiming};
 use protocol::renderer::RedirectSummary;
 use url::Url;
+
+use crate::resource_timing::{
+    content_encoding, minimized_mime_type, next_hop_protocol, request_times, set_delivery,
+};
 
 /// What the renderer knows of a document's navigation (Blink's
 /// `DocumentLoadTiming` and the response's): times in milliseconds on the
@@ -20,10 +24,10 @@ pub(crate) struct NavigationTiming {
     /// The redirects followed, when every one was of the document's
     /// origin (0 otherwise, as their times are none).
     pub(crate) redirect_count: u32,
-    /// When the first redirect's request started, and the last one's
-    /// response ended.
-    pub(crate) redirect_start: Option<f64>,
-    pub(crate) redirect_end: Option<f64>,
+    /// What the network did: the document's own request's times, after the
+    /// redirects (and when the first of those started and the last one's
+    /// response ended); `response_end` only once its body has all come.
+    pub(crate) resource: dom::ResourceTiming,
     /// Whether a redirect of another origin than the document's came
     /// before it (Fetch's "has cross-origin redirects"): the `unload` of
     /// the document before isn't told then.
@@ -32,29 +36,6 @@ pub(crate) struct NavigationTiming {
     /// (`with_unload`).
     pub(crate) unload_event_start: Option<f64>,
     pub(crate) unload_event_end: Option<f64>,
-    /// When the document's own request started (after the redirects).
-    pub(crate) fetch_start: Option<f64>,
-    pub(crate) domain_lookup_start: Option<f64>,
-    pub(crate) domain_lookup_end: Option<f64>,
-    pub(crate) connect_start: Option<f64>,
-    pub(crate) connect_end: Option<f64>,
-    pub(crate) secure_connection_start: Option<f64>,
-    pub(crate) request_start: Option<f64>,
-    /// When the response's head came.
-    pub(crate) response_start: Option<f64>,
-    pub(crate) response_end: Option<f64>,
-    /// `http/1.1`, `h2`...; empty for none.
-    pub(crate) next_hop_protocol: String,
-    /// Over the network: the body's bytes, before and after
-    /// `Content-Encoding` was undone (0 for a document that didn't come
-    /// over it).
-    pub(crate) encoded_body_size: u64,
-    pub(crate) decoded_body_size: u64,
-    /// Whether it came over the network (its `transferSize` counts).
-    pub(crate) transferred: bool,
-    pub(crate) response_status: u32,
-    pub(crate) content_type: String,
-    pub(crate) content_encoding: String,
     /// `confidence.value`: `high`, or `low` (randomized, as Chrome's).
     pub(crate) confidence_high: bool,
 }
@@ -101,21 +82,16 @@ pub(crate) struct DocumentLoad<'a> {
     pub(crate) status: u16,
     pub(crate) mime_type: &'a str,
     pub(crate) content_encoding: Option<&'a str>,
-    pub(crate) encoded_body_size: u64,
-    pub(crate) decoded_body_size: u64,
+    pub(crate) cache_state: CacheState,
 }
 
 /// The network's part of a document's navigation timing, on the frame's
 /// clock (`at` puts a reading of the shared clock on it), from its load:
-/// Navigation Timing's steps, with what machopo can't measure as decided (a
-/// connection's TLS isn't apart from it: `secureConnectionStart` is
-/// `connectStart` for HTTPS; the request is sent as the connection is
-/// made, or as the fetch starts on one reused). A name it didn't resolve,
-/// or a connection it reused, is at the fetch's start, as in Chrome.
-/// Redirects count if each was of the document's origin; with one of
-/// another, only if every one opted in to it (its `Timing-Allow-Origin` is
-/// `*` or the document's origin), the same-origin ones too, as Chrome 152
-/// counts them (`probes/tao_probe.py`). A document
+/// Navigation Timing's steps, its request's times as a subresource's
+/// (`request_times`). Redirects count if each was of the document's origin;
+/// with one of another, only if every one opted in to it (its
+/// `Timing-Allow-Origin` is `*` or the document's origin), the same-origin
+/// ones too, as Chrome 152 counts them (`probes/tao_probe.py`). A document
 /// that wasn't loaded (`about:blank`, an error page) has every network
 /// time at its time origin, `origin`.
 pub(crate) fn network_timing(
@@ -130,62 +106,54 @@ pub(crate) fn network_timing(
         confidence_high,
         ..NavigationTiming::default()
     };
+    let nowhere = dom::ResourceTiming {
+        initiator: dom::ResourceInitiator::Navigation,
+        fetch_start: Some(origin),
+        domain_lookup_start: Some(origin),
+        domain_lookup_end: Some(origin),
+        connect_start: Some(origin),
+        connect_end: Some(origin),
+        request_start: Some(origin),
+        response_start: Some(origin),
+        response_end: Some(origin),
+        ..dom::ResourceTiming::default()
+    };
     let Some(load) = load else {
-        for time in [
-            &mut timing.fetch_start,
-            &mut timing.domain_lookup_start,
-            &mut timing.domain_lookup_end,
-            &mut timing.connect_start,
-            &mut timing.connect_end,
-            &mut timing.request_start,
-            &mut timing.response_start,
-            &mut timing.response_end,
-        ] {
-            *time = Some(origin);
-        }
+        timing.resource = nowhere;
         return timing;
     };
-    let fetch_start = load.timing.map_or(origin, |t| at(t.request_start));
-    let (lookup_start, lookup_end) = load
-        .timing
-        .and_then(|t| t.dns)
-        .map_or((fetch_start, fetch_start), |dns| {
-            (at(dns.start), at(dns.end))
-        });
-    let connect = load.timing.and_then(|t| t.connect);
-    let (connect_start, connect_end) =
-        connect.map_or((lookup_end, lookup_end), |c| (at(c.start), at(c.end)));
-    timing.fetch_start = Some(fetch_start);
-    timing.domain_lookup_start = Some(lookup_start);
-    timing.domain_lookup_end = Some(lookup_end);
-    timing.connect_start = Some(connect_start);
-    timing.connect_end = Some(connect_end);
-    timing.secure_connection_start = (load.url.scheme() == "https").then_some(connect_start);
-    timing.request_start = Some(if connect.is_some() {
-        connect_end
-    } else {
-        fetch_start
-    });
-    // With no times of its load (not over the network), its head came as
-    // it ended, or as it commits now.
-    timing.response_start = Some(load.timing.map_or_else(
-        || at(load.response_end.unwrap_or_else(TimeTicks::now)),
-        |t| at(t.receive_headers_end),
-    ));
-    timing.response_end = load.response_end.map(&at);
+    let is_secure = load.url.scheme() == "https";
+    let mut resource = match &load.timing {
+        Some(times) => {
+            let mut resource = request_times(times, is_secure, at(times.request_start), &at);
+            resource.initiator = dom::ResourceInitiator::Navigation;
+            resource.response_end = None;
+            set_delivery(&mut resource, load.cache_state);
+            resource
+        }
+        // With no times of its load (not over the network), its head came as
+        // it ended, or as it commits now.
+        None => dom::ResourceTiming {
+            secure_connection_start: is_secure.then_some(origin),
+            response_start: Some(at(load.response_end.unwrap_or_else(TimeTicks::now))),
+            response_end: None,
+            ..nowhere
+        },
+    };
+    if let Some(end) = load.response_end {
+        resource.response_end = Some(at(end));
+    }
     timing.has_cross_origin_redirects = load.redirects.has_cross_origin_redirects;
     if load.redirects.count > 0 {
         timing.redirect_count = load.redirects.count;
-        timing.redirect_start = load.redirects.start.map(&at);
-        timing.redirect_end = load.redirects.end.map(&at);
+        resource.redirect_start = load.redirects.start.map(&at);
+        resource.redirect_end = load.redirects.end.map(&at);
     }
-    timing.next_hop_protocol = load.protocol.to_owned();
-    timing.transferred = load.timing.is_some();
-    timing.encoded_body_size = load.encoded_body_size;
-    timing.decoded_body_size = load.decoded_body_size;
-    timing.response_status = u32::from(load.status);
-    timing.content_type = load.mime_type.to_owned();
-    timing.content_encoding = load.content_encoding.unwrap_or_default().to_owned();
+    resource.next_hop_protocol = next_hop_protocol(load.protocol, load.cache_state);
+    resource.response_status = u32::from(load.status);
+    resource.content_type = minimized_mime_type(load.mime_type).to_owned();
+    resource.content_encoding = content_encoding(load.content_encoding);
+    timing.resource = resource;
     timing
 }
 
@@ -223,7 +191,7 @@ pub(crate) fn document_timing(
 ) -> dom::NavigationTiming {
     let since = |time: Option<f64>| time.map(|time| time - time_origin);
     let committed = dom_loading;
-    let dom_loading = [timing.fetch_start, timing.response_end]
+    let dom_loading = [timing.resource.fetch_start, timing.resource.response_end]
         .into_iter()
         .flatten()
         .fold(dom_loading, f64::max);
@@ -235,26 +203,9 @@ pub(crate) fn document_timing(
     dom::NavigationTiming {
         navigation_type: timing.navigation_type,
         redirect_count: timing.redirect_count,
-        redirect_start: since(timing.redirect_start),
-        redirect_end: since(timing.redirect_end),
+        resource: timing.resource.clone().since(time_origin),
         unload_event_start: since(timing.unload_event_start),
         unload_event_end: since(timing.unload_event_end),
-        fetch_start: since(timing.fetch_start),
-        domain_lookup_start: since(timing.domain_lookup_start),
-        domain_lookup_end: since(timing.domain_lookup_end),
-        connect_start: since(timing.connect_start),
-        connect_end: since(timing.connect_end),
-        secure_connection_start: since(timing.secure_connection_start),
-        request_start: since(timing.request_start),
-        response_start: since(timing.response_start),
-        response_end: since(timing.response_end),
-        next_hop_protocol: timing.next_hop_protocol.clone(),
-        encoded_body_size: timing.encoded_body_size,
-        decoded_body_size: timing.decoded_body_size,
-        transferred: timing.transferred,
-        response_status: timing.response_status,
-        content_type: timing.content_type.clone(),
-        content_encoding: timing.content_encoding.clone(),
         dom_loading: Some(dom_loading - time_origin),
         confidence_high: timing.confidence_high,
         ..dom::NavigationTiming::default()
@@ -309,8 +260,7 @@ mod tests {
                 status: 200,
                 mime_type: "text/html",
                 content_encoding: None,
-                encoded_body_size: 0,
-                decoded_body_size: 0,
+                cache_state: CacheState::NotCached,
             };
             let timing = network_timing(Some(load), NavigationType::Navigate, 0.0, |_| 1.0, true);
             assert_eq!(timing.has_cross_origin_redirects, cross);
@@ -324,14 +274,17 @@ mod tests {
     #[test]
     fn dom_loading_is_after_the_response() {
         let timing = NavigationTiming {
-            fetch_start: Some(12.0),
-            response_end: Some(20.0),
+            resource: dom::ResourceTiming {
+                fetch_start: Some(12.0),
+                response_end: Some(20.0),
+                ..dom::ResourceTiming::default()
+            },
             ..NavigationTiming::default()
         };
         let early = document_timing(&timing, 10.0, 15.0);
         assert_eq!(early.dom_loading, Some(10.0));
         assert_eq!(
-            (early.fetch_start, early.response_end),
+            (early.resource.fetch_start, early.resource.response_end),
             (Some(2.0), Some(10.0))
         );
         assert_eq!(document_timing(&timing, 10.0, 25.0).dom_loading, Some(15.0));
@@ -355,6 +308,8 @@ mod tests {
                 start: tick(base, start + 2),
                 end: tick(base, start + 4),
             }),
+            ssl_start: connect.then(|| tick(base, start + 3)),
+            send_start: tick(base, if connect { start + 4 } else { start + 1 }),
             receive_headers_end: tick(base, headers),
             response_end: tick(base, end),
         };
@@ -371,40 +326,49 @@ mod tests {
             redirects,
             protocol: "h2",
             status: 200,
-            mime_type: "text/html",
+            mime_type: "application/xhtml+xml",
             content_encoding: Some("gzip"),
-            encoded_body_size: 100,
-            decoded_body_size: 400,
+            cache_state: CacheState::NotCached,
         };
         let timing = network_timing(Some(load(redirects)), NavigationType::Reload, 5.0, at, true);
         assert_eq!(timing.navigation_type, NavigationType::Reload);
-        assert_eq!(timing.fetch_start, Some(30.0));
+        assert_eq!(timing.resource.fetch_start, Some(30.0));
         assert_eq!(
-            (timing.domain_lookup_start, timing.domain_lookup_end),
+            (
+                timing.resource.domain_lookup_start,
+                timing.resource.domain_lookup_end
+            ),
             (Some(31.0), Some(32.0))
         );
         assert_eq!(
-            (timing.connect_start, timing.connect_end),
+            (timing.resource.connect_start, timing.resource.connect_end),
             (Some(32.0), Some(34.0))
         );
-        assert_eq!(timing.secure_connection_start, Some(32.0));
-        assert_eq!(timing.request_start, Some(34.0));
+        assert_eq!(timing.resource.secure_connection_start, Some(33.0));
+        assert_eq!(timing.resource.request_start, Some(34.0));
         assert_eq!(
-            (timing.response_start, timing.response_end),
+            (timing.resource.response_start, timing.resource.response_end),
             (Some(40.0), Some(50.0))
         );
         assert_eq!(timing.redirect_count, 2);
         assert_eq!(
-            (timing.redirect_start, timing.redirect_end),
+            (timing.resource.redirect_start, timing.resource.redirect_end),
             (Some(10.0), Some(25.0))
         );
-        assert_eq!(timing.next_hop_protocol, "h2");
-        assert!(timing.transferred);
+        assert_eq!(timing.resource.next_hop_protocol, "h2");
+        assert_eq!(timing.resource.delivery, dom::ResourceDelivery::Network);
+        assert_eq!(timing.resource.content_encoding, "gzip");
+        assert_eq!(timing.resource.content_type, "application/xml");
+        // While its body comes: when it ends isn't known, all else is.
+        let coming = DocumentLoad {
+            response_end: None,
+            ..load(RedirectSummary::default())
+        };
+        let coming = network_timing(Some(coming), NavigationType::Reload, 5.0, at, true);
         assert_eq!(
-            (timing.encoded_body_size, timing.decoded_body_size),
-            (100, 400)
+            (coming.resource.response_start, coming.resource.response_end),
+            (Some(40.0), None)
         );
-        assert_eq!(timing.content_encoding, "gzip");
         // Hidden cross-origin redirects leave count 0 and timestamps None
         // while keeping `has_cross_origin_redirects` set.
         let hidden = load(RedirectSummary {
@@ -416,9 +380,12 @@ mod tests {
         let timing = network_timing(Some(hidden), NavigationType::Navigate, 5.0, at, true);
         assert!(timing.has_cross_origin_redirects);
         assert_eq!(timing.redirect_count, 0);
-        assert_eq!((timing.redirect_start, timing.redirect_end), (None, None));
+        assert_eq!(
+            (timing.resource.redirect_start, timing.resource.redirect_end),
+            (None, None)
+        );
         // A reused connection, a name not resolved: at the fetch's start,
-        // the request sent then; HTTP has no secure connection.
+        // the request sent as its turn came; HTTP has no secure connection.
         let http = Url::parse("http://a.test/").unwrap();
         let reused = DocumentLoad {
             url: &http,
@@ -428,23 +395,42 @@ mod tests {
         let timing = network_timing(Some(reused), NavigationType::Navigate, 5.0, at, false);
         assert_eq!(
             [
-                timing.domain_lookup_start,
-                timing.domain_lookup_end,
-                timing.connect_start,
-                timing.connect_end,
-                timing.request_start
+                timing.resource.domain_lookup_start,
+                timing.resource.domain_lookup_end,
+                timing.resource.connect_start,
+                timing.resource.connect_end,
             ],
-            [Some(30.0); 5]
+            [Some(30.0); 4]
         );
-        assert_eq!(timing.secure_connection_start, None);
+        assert_eq!(timing.resource.request_start, Some(31.0));
+        assert_eq!(timing.resource.secure_connection_start, None);
         assert!(!timing.confidence_high);
+        // The cache's: no protocol, and as long as what is stored.
+        let cached = |cache_state| {
+            let load = DocumentLoad {
+                cache_state,
+                ..load(RedirectSummary::default())
+            };
+            let timing = network_timing(Some(load), NavigationType::Navigate, 5.0, at, true);
+            let resource = timing.resource;
+            assert_eq!(resource.next_hop_protocol, "");
+            (resource.delivery, resource.encoded_body_size)
+        };
+        assert_eq!(
+            cached(CacheState::Local { body_length: 7 }),
+            (dom::ResourceDelivery::Cache, 7)
+        );
+        assert_eq!(
+            cached(CacheState::Validated { body_length: 8 }),
+            (dom::ResourceDelivery::ValidatedCache, 8)
+        );
         // Not loaded: every network time at the origin.
         let timing = network_timing(None, NavigationType::Navigate, 5.0, at, true);
         assert_eq!(
-            (timing.fetch_start, timing.response_end),
+            (timing.resource.fetch_start, timing.resource.response_end),
             (Some(5.0), Some(5.0))
         );
-        assert!(!timing.transferred);
+        assert_eq!(timing.resource.delivery, dom::ResourceDelivery::Unknown);
     }
 
     /// Below the rate, the coin's; at or above it, the value itself.

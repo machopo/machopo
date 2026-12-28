@@ -1360,6 +1360,7 @@ impl Drop for SharedWorkerScriptClient {
                     "the shared worker's script's load went",
                 )),
                 encoded_body_length: 0,
+                decoded_body_length: 0,
                 completion_time: ipc::TimeTicks::now(),
             });
         }
@@ -1745,7 +1746,8 @@ mod tests {
                 remote_address: None,
                 protocol: String::new(),
                 encoded_headers_length: 0,
-                was_fetched_via_cache: false,
+                cache_state: protocol::network::CacheState::NotCached,
+                timing_allow_passed: false,
                 effective_referrer: None,
                 permanent_redirect_url: None,
                 activate_storage_access_load: false,
@@ -3118,6 +3120,7 @@ mod tests {
         ended.on_complete(CompletionStatus {
             error: Some(NetError::new(NetErrorCode::ConnectionRefused, "refused")),
             encoded_body_length: 0,
+            decoded_body_length: 0,
             completion_time: ipc::TimeTicks::now(),
         });
         drop(ended);

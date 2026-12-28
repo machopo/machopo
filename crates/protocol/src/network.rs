@@ -1027,9 +1027,14 @@ pub struct ResponseHead {
     /// headers aren't counted as such); 0 when it didn't come over the
     /// network.
     pub encoded_headers_length: u64,
-    /// The HTTP cache answered it from a stored response
-    /// (`URLResponseHead::was_fetched_via_cache`): DevTools' `fromDiskCache`.
-    pub was_fetched_via_cache: bool,
+    /// Whether the HTTP cache answered it, and how.
+    pub cache_state: CacheState,
+    /// Whether every server on its way let the initiator's origin know its
+    /// times and sizes (Fetch's "TAO check"; `URLResponseHead::
+    /// timing_allow_passed`): who gives them to a page hides them unless it
+    /// is so. False for a request of no initiator, which nobody asked them
+    /// about.
+    pub timing_allow_passed: bool,
     /// The `Referer` URL determined for the final hop (after policy stripping
     /// and redirect overrides), `None` when omitted. Single source of truth
     /// for `Document.referrer` on committed navigations.
@@ -1045,6 +1050,27 @@ pub struct ResponseHead {
     /// received `Activate-Storage-Access: load`, instructing the browser to
     /// initialize the committed document with `has_storage_access = true`.
     pub activate_storage_access_load: bool,
+}
+
+/// Whether the HTTP cache answered a request from a stored response, and
+/// how (`URLResponseHead::was_fetched_via_cache` and `is_validated`; Fetch's
+/// "cache state"). With how long the stored body is, in its codings, which
+/// [`CompletionStatus`] doesn't tell: it took nothing on the wire.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, MaxWireLen)]
+pub enum CacheState {
+    #[default]
+    NotCached,
+    /// No server was asked.
+    Local { body_length: u64 },
+    /// Its server said it still holds (a `304`).
+    Validated { body_length: u64 },
+}
+
+impl CacheState {
+    /// Whether the cache answered: DevTools' `fromDiskCache`.
+    pub fn is_cached(self) -> bool {
+        self != Self::NotCached
+    }
 }
 
 /// A response with the whole of its body, for those who take it in one
@@ -1077,6 +1103,10 @@ pub struct CompletionStatus {
     /// undone (`encoded_body_length`); 0 when it didn't come over the
     /// network.
     pub encoded_body_length: u64,
+    /// The bytes that went into the body's pipe, `Content-Encoding` undone
+    /// (`decoded_body_length`): how long the body is, once it is whole, for
+    /// whoever hasn't read it.
+    pub decoded_body_length: u64,
     /// When the load ended (`completion_time`): the whole body had come,
     /// or it failed.
     pub completion_time: TimeTicks,
@@ -1117,6 +1147,12 @@ pub struct LoadTiming {
     /// Opening the connection, TLS included, if this request did (after
     /// resolving, if it resolved).
     pub connect: Option<TimeSpan>,
+    /// When TLS started on that connection, if it has any; it ended with
+    /// `connect`. None too if nobody could tell.
+    pub ssl_start: Option<TimeTicks>,
+    /// When the request could go out: once its connection was there, or its
+    /// turn among its server's requests came, on one that was.
+    pub send_start: TimeTicks,
     /// When the response's head had come.
     pub receive_headers_end: TimeTicks,
     /// When the whole body had come.

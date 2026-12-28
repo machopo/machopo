@@ -126,6 +126,8 @@ pub struct NavigationLoad {
     #[wire_len(legacy_unbounded)]
     pub status_text: String,
     pub encoded_headers_length: u64,
+    /// Whether the HTTP cache answered, and how.
+    pub cache_state: crate::network::CacheState,
     /// When the parts of the last request happened (after the redirects).
     pub timing: Option<LoadTiming>,
     /// Filtered Navigation Timing summary of redirects followed before commit.

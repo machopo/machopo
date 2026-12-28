@@ -1,6 +1,7 @@
 //! `Performance` (https://w3c.github.io/hr-time/#sec-performance), its
 //! timeline (Performance Timeline's entries and `PerformanceObserver`),
-//! User Timing's marks and measures, and Navigation Timing's
+//! User Timing's marks and measures, Resource Timing's
+//! `PerformanceResourceTiming` and its buffer, and Navigation Timing's
 //! `PerformanceNavigationTiming`, `performance.timing` and
 //! `performance.navigation` (Blink's `core/timing`). A window's `performance` is on its timeline: times since its
 //! time origin, coarsened (`time_clamper`). Its document's navigation timing is
@@ -10,7 +11,8 @@
 use dom::{
     DomString, EventTargetImpl, ExecutionContext, NavigationTiming, NavigationType, NodeRoot,
     PerformanceEntry, PerformanceEntryType, PerformanceObserver, PerformanceObserverEntryList,
-    PerformanceObserverMode, PerformanceTiming, PerformanceTimingKind, Window,
+    PerformanceObserverMode, PerformanceTiming, PerformanceTimingKind, ResourceDelivery,
+    ResourceTiming, Window,
 };
 use elise::{Gc, Persistent};
 
@@ -152,9 +154,9 @@ pub(crate) fn duration<'gc>(
         PerformanceEntryType::Navigation => {
             relative(cx, this, entry_timing(cx, this).load_event_end)
         }
-        PerformanceEntryType::Mark | PerformanceEntryType::Measure => {
-            cx.performance_entry_times(this).1
-        }
+        PerformanceEntryType::Mark
+        | PerformanceEntryType::Measure
+        | PerformanceEntryType::Resource => cx.performance_entry_times(this).1,
     })
 }
 
@@ -417,10 +419,11 @@ pub(crate) fn measure<'gc>(
 // --- PerformanceObserver --------------------------------------------------------------
 
 /// The entry types machopo makes, in `supportedEntryTypes`' order (sorted).
-const SUPPORTED: [(&str, PerformanceEntryType); 3] = [
+const SUPPORTED: [(&str, PerformanceEntryType); 4] = [
     ("mark", PerformanceEntryType::Mark),
     ("measure", PerformanceEntryType::Measure),
     ("navigation", PerformanceEntryType::Navigation),
+    ("resource", PerformanceEntryType::Resource),
 ];
 
 fn supported(name: &str) -> Option<PerformanceEntryType> {
@@ -630,13 +633,15 @@ fn trace_entry<'gc>(
         ),
         // Its times are marked as they happen (`Cx::mark_navigation`).
         PerformanceEntryType::Navigation => {}
+        // A trace has the requests themselves.
+        PerformanceEntryType::Resource => {}
     }
 }
 
 /// Each observer registered with `performance` that observes `entry`'s
 /// type has it, and the task delivering them is queued if it isn't.
 fn queue_to_observers<'gc>(
-    cx: &ApiCx<'_, 'gc>,
+    cx: &dom::Cx<'_, 'gc>,
     performance: Gc<'gc, EventTargetImpl>,
     entry: Gc<'gc, PerformanceEntry>,
 ) {
@@ -657,8 +662,8 @@ fn queue_to_observers<'gc>(
 /// entries to deliver, in the order it got its first (one emptied by
 /// `takeRecords()` since is skipped), is called back with them as an entry
 /// list in `startTime` order, itself, and the options:
-/// `droppedEntriesCount` (0: machopo drops none) the first time after an
-/// `observe()`. What a callback throws is reported, and the next called.
+/// `droppedEntriesCount` (of the `resource` entries, the only ones a full
+/// buffer keeps out) the first time after an `observe()`. What a callback throws is reported, and the next called.
 pub(crate) fn notify<H: ScriptHost>(host: &mut H, performance: &Persistent<EventTargetImpl>) {
     let observers: Vec<Persistent<PerformanceObserver>> = host.mutate(|cx| {
         cx.take_active_performance_observers(performance.get(cx.gc))
@@ -677,7 +682,7 @@ pub(crate) fn notify<H: ScriptHost>(host: &mut H, performance: &Persistent<Event
             let list = cx.create_performance_observer_entry_list(&entries);
             let dropped = cx
                 .take_performance_observer_requires_dropped(observer)
-                .then_some(0);
+                .then(|| cx.dropped_performance_entries(performance.get(cx.gc), observer));
             Some((Persistent::new(cx.gc, list), dropped))
         });
         if let Some((list, dropped)) = call {
@@ -719,6 +724,121 @@ pub(crate) fn list_entries_by_name<'gc>(
         Some(name),
         entry_type,
     ))
+}
+
+// --- Resource Timing -------------------------------------------------------------------
+
+/// A subresource `name` (the URL asked for) of `context`'s that was asked for
+/// at `start` is over, as `timing` has it (its times since the context's
+/// time origin): a `resource` entry, for its observers and in the buffer
+/// (Resource Timing's "mark resource timing"; Blink's
+/// `Performance::AddResourceTiming`). Its `performance` is made if script
+/// hasn't read it, since it may read of the load later. To be called before
+/// whoever asked for the resource hears of its end, whose `load` listener
+/// finds the entry.
+pub fn add_resource_timing<'gc>(
+    cx: &dom::Cx<'_, 'gc>,
+    context: Gc<'gc, ExecutionContext>,
+    name: &str,
+    start: f64,
+    timing: ResourceTiming,
+) {
+    let coarse = |time| crate::time_clamper::coarsen_in(cx, context, time).max(0.0);
+    let start_time = coarse(start);
+    let duration = timing
+        .response_end
+        .map_or(0.0, |end| (coarse(end) - start_time).max(0.0));
+    let performance = cx.context_performance(context);
+    let entry = cx.create_resource_entry(context, name, (start_time, duration), timing);
+    queue_to_observers(cx, performance, entry);
+    cx.add_resource_entry(performance, entry);
+}
+
+/// [`add_resource_timing`] for `load`, in the window of the document that
+/// asked for it, which script may still have though its frame is gone (as in
+/// Chrome).
+pub fn add_ended_load(cx: &dom::Cx<'_, '_>, load: dom::EndedLoad) {
+    let Some(document) = cx.node_by_id(load.document) else {
+        return;
+    };
+    let Some(window) = cx.window_of(document) else {
+        return;
+    };
+    let context = cx.window_context(window);
+    let start = cx.time_at(context, load.start);
+    add_resource_timing(cx, context, &load.name, start, load.timing.since(-start));
+}
+
+pub(crate) fn clear_resource_timings<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    this: Gc<'gc, EventTargetImpl>,
+) -> Result<(), ApiError> {
+    cx.clear_resource_entries(this);
+    Ok(())
+}
+
+pub(crate) fn set_resource_timing_buffer_size<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    this: Gc<'gc, EventTargetImpl>,
+    size: u32,
+) -> Result<(), ApiError> {
+    cx.set_resource_buffer_size(this, usize::try_from(size).unwrap_or(usize::MAX));
+    Ok(())
+}
+
+/// The task (`ElementTaskKind::ResourceTimingBufferFull`): Resource Timing's
+/// "fire a buffer full event" (Blink's `Performance::
+/// FireResourceTimingBufferFull`). The page is told the buffer is full, and
+/// may clear it or make it larger, as often as that makes room for some of
+/// the entries that wait; what still waits then is dropped. It ends: each
+/// turn has fewer waiting than the one before, or is the last.
+pub(crate) fn fire_buffer_full<H: ScriptHost>(
+    host: &mut H,
+    performance: &Persistent<EventTargetImpl>,
+) {
+    loop {
+        let (before, is_full) = host.mutate(|cx| {
+            let performance = performance.get(cx.gc);
+            (
+                cx.excess_resource_entries(performance),
+                cx.is_resource_buffer_full(performance),
+            )
+        });
+        if before == 0 {
+            break;
+        }
+        if is_full {
+            crate::event_target::fire_event(
+                host,
+                &dom::TargetRoot::EventTarget(performance.clone()),
+                dom::names::event::RESOURCETIMINGBUFFERFULL,
+                false,
+                false,
+            );
+        }
+        let after = host.mutate(|cx| {
+            let performance = performance.get(cx.gc);
+            cx.copy_excess_resource_entries(performance);
+            cx.excess_resource_entries(performance)
+        });
+        if after >= before {
+            break;
+        }
+    }
+    host.mutate(|cx| cx.end_resource_buffer_full(performance.get(cx.gc)));
+}
+
+/// `read` of what the network did for `entry`: a `resource` entry's own, a
+/// navigation entry's its document's.
+fn read_network<'gc, R>(
+    cx: &ApiCx<'_, 'gc>,
+    entry: Gc<'gc, PerformanceEntry>,
+    read: impl FnOnce(&ResourceTiming) -> R,
+) -> R {
+    match cx.performance_entry_resource(entry) {
+        Some(timing) => read(timing),
+        None => read(&entry_timing(cx, entry).resource),
+    }
 }
 
 // --- Navigation Timing -----------------------------------------------------------------
@@ -797,17 +917,16 @@ fn relative<'gc>(cx: &ApiCx<'_, 'gc>, entry: Gc<'gc, PerformanceEntry>, time: Op
 }
 
 macro_rules! times {
-    ($($(#[$meta:meta])* $name:ident => $field:ident;)*) => {$(
+    ($read:expr; $($(#[$meta:meta])* $name:ident => $field:ident;)*) => {$(
         $(#[$meta])*
         pub(crate) fn $name<'gc>(cx: &ApiCx<'_, 'gc>, this: Gc<'gc, PerformanceEntry>) -> Result<f64, ApiError> {
-            Ok(relative(cx, this, entry_timing(cx, this).$field))
+            Ok(relative(cx, this, $read(cx, this, |timing| timing.$field)))
         }
     )*};
 }
 
 times! {
-    unload_event_start => unload_event_start;
-    unload_event_end => unload_event_end;
+    read_network;
     redirect_start => redirect_start;
     redirect_end => redirect_end;
     fetch_start => fetch_start;
@@ -822,6 +941,21 @@ times! {
     /// interim ones), as `responseStart`.
     final_response_headers_start => response_start;
     response_end => response_end;
+}
+
+/// `read` of `entry`'s document's own times, a navigation entry's.
+fn read_document<'gc, R>(
+    cx: &ApiCx<'_, 'gc>,
+    entry: Gc<'gc, PerformanceEntry>,
+    read: impl FnOnce(&NavigationTiming) -> R,
+) -> R {
+    read(&entry_timing(cx, entry))
+}
+
+times! {
+    read_document;
+    unload_event_start => unload_event_start;
+    unload_event_end => unload_event_end;
     dom_interactive => dom_interactive;
     dom_content_loaded_event_start => dom_content_loaded_event_start;
     dom_content_loaded_event_end => dom_content_loaded_event_end;
@@ -841,14 +975,29 @@ fn string<'gc>(text: impl Into<std::borrow::Cow<'static, str>>) -> Result<DomStr
 }
 
 pub(crate) fn initiator_type<'gc>(
-    _: &ApiCx<'_, 'gc>,
-    _: Gc<'gc, PerformanceEntry>,
+    cx: &ApiCx<'_, 'gc>,
+    this: Gc<'gc, PerformanceEntry>,
 ) -> Result<DomStr<'gc>, ApiError> {
-    string("navigation")
+    string(match cx.performance_entry_resource(this) {
+        Some(timing) => timing.initiator.name(),
+        None => dom::ResourceInitiator::Navigation.name(),
+    })
 }
 
-/// The attributes that are always the empty string in machopo: `deliveryType`
-/// (not from a cache, not prefetched), and the service worker's.
+/// `deliveryType`: `cache` for a response of the HTTP cache's, though its
+/// server was asked; machopo prefetches nothing.
+pub(crate) fn delivery_type<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    this: Gc<'gc, PerformanceEntry>,
+) -> Result<DomStr<'gc>, ApiError> {
+    string(match read_network(cx, this, |timing| timing.delivery) {
+        ResourceDelivery::Cache | ResourceDelivery::ValidatedCache => "cache",
+        ResourceDelivery::Network | ResourceDelivery::Unknown => "",
+    })
+}
+
+/// The attributes that are always the empty string in machopo: the service
+/// worker's.
 pub(crate) fn empty<'gc>(
     _: &ApiCx<'_, 'gc>,
     _: Gc<'gc, PerformanceEntry>,
@@ -860,72 +1009,86 @@ pub(crate) fn next_hop_protocol<'gc>(
     cx: &ApiCx<'_, 'gc>,
     this: Gc<'gc, PerformanceEntry>,
 ) -> Result<DomStr<'gc>, ApiError> {
-    string(entry_timing(cx, this).next_hop_protocol.clone())
+    string(read_network(cx, this, |timing| {
+        timing.next_hop_protocol.clone()
+    }))
 }
 
-/// A document is never render-blocking.
+/// `renderBlockingStatus`: a document is never `blocking`.
 pub(crate) fn render_blocking_status<'gc>(
-    _: &ApiCx<'_, 'gc>,
-    _: Gc<'gc, PerformanceEntry>,
+    cx: &ApiCx<'_, 'gc>,
+    this: Gc<'gc, PerformanceEntry>,
 ) -> Result<DomStr<'gc>, ApiError> {
-    string("non-blocking")
+    string(if read_network(cx, this, |timing| timing.render_blocking) {
+        "blocking"
+    } else {
+        "non-blocking"
+    })
 }
 
 pub(crate) fn content_type<'gc>(
     cx: &ApiCx<'_, 'gc>,
     this: Gc<'gc, PerformanceEntry>,
 ) -> Result<DomStr<'gc>, ApiError> {
-    string(entry_timing(cx, this).content_type.clone())
+    string(read_network(cx, this, |timing| timing.content_type.clone()))
 }
 
 pub(crate) fn content_encoding<'gc>(
     cx: &ApiCx<'_, 'gc>,
     this: Gc<'gc, PerformanceEntry>,
 ) -> Result<DomStr<'gc>, ApiError> {
-    string(entry_timing(cx, this).content_encoding.clone())
+    string(read_network(cx, this, |timing| {
+        timing.content_encoding.clone()
+    }))
 }
 
 #[expect(
     clippy::cast_precision_loss,
-    reason = "a document's bytes: far below 2^53"
+    reason = "a response's bytes: far below 2^53"
 )]
 fn bytes(n: u64) -> f64 {
     n as f64
 }
 
 /// `transferSize`: the body's encoded bytes and Blink's fixed size of a
-/// head, for a document that came over the network; 0 otherwise.
+/// head, for a response that came over the network; that size alone for one
+/// of the cache's that its server said still holds; 0 otherwise.
 pub(crate) fn transfer_size<'gc>(
     cx: &ApiCx<'_, 'gc>,
     this: Gc<'gc, PerformanceEntry>,
 ) -> Result<f64, ApiError> {
-    let timing = entry_timing(cx, this);
-    Ok(bytes(if timing.transferred {
-        timing.encoded_body_size.saturating_add(HEADER_SIZE)
-    } else {
-        0
-    }))
+    Ok(bytes(read_network(cx, this, |timing| {
+        match timing.delivery {
+            ResourceDelivery::Network => timing.encoded_body_size.saturating_add(HEADER_SIZE),
+            ResourceDelivery::ValidatedCache => HEADER_SIZE,
+            ResourceDelivery::Cache | ResourceDelivery::Unknown => 0,
+        }
+    })))
 }
 
 pub(crate) fn encoded_body_size<'gc>(
     cx: &ApiCx<'_, 'gc>,
     this: Gc<'gc, PerformanceEntry>,
 ) -> Result<f64, ApiError> {
-    Ok(bytes(entry_timing(cx, this).encoded_body_size))
+    Ok(bytes(read_network(cx, this, |timing| {
+        timing.encoded_body_size
+    })))
 }
 
 pub(crate) fn decoded_body_size<'gc>(
     cx: &ApiCx<'_, 'gc>,
     this: Gc<'gc, PerformanceEntry>,
 ) -> Result<f64, ApiError> {
-    Ok(bytes(entry_timing(cx, this).decoded_body_size))
+    Ok(bytes(read_network(cx, this, |timing| {
+        timing.decoded_body_size
+    })))
 }
 
 pub(crate) fn response_status<'gc>(
     cx: &ApiCx<'_, 'gc>,
     this: Gc<'gc, PerformanceEntry>,
 ) -> Result<u32, ApiError> {
-    Ok(entry_timing(cx, this).response_status)
+    Ok(read_network(cx, this, |timing| timing.response_status))
 }
 
 /// `serverTiming`: none (machopo doesn't parse `Server-Timing`): an empty
@@ -1012,19 +1175,20 @@ pub(crate) fn navigation<'gc>(
 /// names read them too).
 fn legacy_time<'gc>(cx: &ApiCx<'_, 'gc>, context: Gc<'gc, ExecutionContext>, name: &str) -> u64 {
     let timing = cx.context_navigation_timing(context).unwrap_or_default();
+    let network = &timing.resource;
     let time = match name {
         "navigationStart" => Some(0.0),
-        "redirectStart" => timing.redirect_start,
-        "redirectEnd" => timing.redirect_end,
-        "fetchStart" => timing.fetch_start,
-        "domainLookupStart" => timing.domain_lookup_start,
-        "domainLookupEnd" => timing.domain_lookup_end,
-        "connectStart" => timing.connect_start,
-        "connectEnd" => timing.connect_end,
-        "secureConnectionStart" => timing.secure_connection_start,
-        "requestStart" => timing.request_start,
-        "responseStart" => timing.response_start,
-        "responseEnd" => timing.response_end,
+        "redirectStart" => network.redirect_start,
+        "redirectEnd" => network.redirect_end,
+        "fetchStart" => network.fetch_start,
+        "domainLookupStart" => network.domain_lookup_start,
+        "domainLookupEnd" => network.domain_lookup_end,
+        "connectStart" => network.connect_start,
+        "connectEnd" => network.connect_end,
+        "secureConnectionStart" => network.secure_connection_start,
+        "requestStart" => network.request_start,
+        "responseStart" => network.response_start,
+        "responseEnd" => network.response_end,
         "domLoading" => timing.dom_loading,
         "domInteractive" => timing.dom_interactive,
         "domContentLoadedEventStart" => timing.dom_content_loaded_event_start,

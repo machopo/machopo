@@ -37,7 +37,7 @@ use protocol::websocket::{
     WEBSOCKET_FLOW_WINDOW_BYTES, WebSocketClientEvent, WebSocketMessageKind,
     is_valid_subprotocol_list,
 };
-use rustls::pki_types::{CertificateDer, ServerName};
+use rustls::pki_types::ServerName;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt as _, ReadBuf};
 use tokio::net::TcpStream;
 use tokio::sync::{Mutex as AsyncMutex, mpsc, watch};
@@ -129,37 +129,14 @@ impl WebSocketContext {
     fn tls_config(&self) -> Result<Arc<rustls::ClientConfig>, String> {
         self.inner
             .tls_config
-            .get_or_init(|| build_websocket_tls_config(&self.inner.additional_trust_anchors))
+            .get_or_init(|| {
+                // RFC 6455's opening handshake is HTTP/1.1's.
+                let protocols: &[&[u8]] = &[b"http/1.1"];
+                crate::tls::client_config(&self.inner.additional_trust_anchors, protocols)
+                    .map(Arc::new)
+            })
             .clone()
     }
-}
-
-/// Builds a `rustls::ClientConfig` matching `reqwest`'s trust roots (the OS
-/// platform verifier plus any DER `additional_trust_anchors`) with `aws-lc-rs`
-/// and ALPN restricted to `http/1.1` for RFC 6455 Upgrade handshakes.
-fn build_websocket_tls_config(
-    additional_trust_anchors: &[Vec<u8>],
-) -> Result<Arc<rustls::ClientConfig>, String> {
-    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-    let extra_roots: Vec<CertificateDer<'static>> = additional_trust_anchors
-        .iter()
-        .cloned()
-        .map(CertificateDer::from)
-        .collect();
-    let verifier = if extra_roots.is_empty() {
-        rustls_platform_verifier::Verifier::new(Arc::clone(&provider))
-    } else {
-        rustls_platform_verifier::Verifier::new_with_extra_roots(extra_roots, Arc::clone(&provider))
-    }
-    .map_err(|err| format!("failed to initialize WebSocket TLS verifier: {err}"))?;
-    let mut config = rustls::ClientConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()
-        .map_err(|err| format!("failed to configure WebSocket TLS versions: {err}"))?
-        .dangerous()
-        .with_custom_certificate_verifier(Arc::new(verifier))
-        .with_no_client_auth();
-    config.alpn_protocols = vec![b"http/1.1".to_vec()];
-    Ok(Arc::new(config))
 }
 
 /// Authoritative connection request constructed by the browser IO thread.
@@ -1205,8 +1182,8 @@ mod tests {
     use std::sync::mpsc as std_mpsc;
 
     use futures_util::{SinkExt as _, StreamExt as _};
-    use rustls::pki_types::PrivateKeyDer;
     use rustls::pki_types::pem::PemObject as _;
+    use rustls::pki_types::{CertificateDer, PrivateKeyDer};
     use tokio::io::AsyncReadExt as _;
     use tokio::net::TcpListener;
     use tokio_tungstenite::tungstenite::Message;
@@ -1983,12 +1960,14 @@ mod tests {
             .collect();
         let key = PrivateKeyDer::from_pem_slice(&key).unwrap();
         let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-        let server_cfg = rustls::ServerConfig::builder_with_provider(provider)
+        let mut server_cfg = rustls::ServerConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()
             .unwrap()
             .with_no_client_auth()
             .with_single_cert(chain, key)
             .unwrap();
+        // One that would rather speak HTTP/2, which has no `Upgrade`.
+        server_cfg.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
         let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server_cfg));
 
         let mut params = NetworkContextParams {
@@ -2005,6 +1984,7 @@ mod tests {
             let _ = port_tx.send(listener.local_addr().unwrap().port());
             let (tcp, _) = listener.accept().await.unwrap();
             let tls = acceptor.accept(tcp).await.unwrap();
+            assert_eq!(tls.get_ref().1.alpn_protocol(), Some(&b"http/1.1"[..]));
             let mut ws = tokio_tungstenite::accept_hdr_async(tls, SecFetchCallback { seen_tx })
                 .await
                 .unwrap();

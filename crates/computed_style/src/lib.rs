@@ -2446,6 +2446,9 @@ pub struct ImageUrl {
     /// the document's policy; non-default = external stylesheet's effective
     /// policy).
     pub referrer_policy: site::ReferrerPolicy,
+    /// Whether script may read the stylesheet it is in, which its request
+    /// is told of to the page by.
+    pub origin_clean: bool,
 }
 
 impl PartialEq for ImageUrl {
@@ -2461,6 +2464,7 @@ impl From<&str> for ImageUrl {
             url: url.into(),
             referrer: None,
             referrer_policy: site::ReferrerPolicy::Default,
+            origin_clean: true,
         }
     }
 }

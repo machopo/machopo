@@ -457,6 +457,7 @@ fn resolve_fetch_target(
         stack: state
             .dom
             .take_request_stack(dom::StackAsker::Fetch(request.id)),
+        resource_initiator: Some(request.resource_initiator()),
         ..dom_api::FetchOrigin::default()
     };
     Some((frame, local_root, origin))
@@ -478,13 +479,36 @@ pub(crate) fn fetch_xhr_sync(
     let Some((frame, local_root, origin)) = resolve_fetch_target(state, request) else {
         return dom_api::SyncXhrOutcome::NetworkError.into();
     };
-    state
+    let answer = state
         .frames
         .local_root_data_mut(local_root)
         .and_then(|data| data.load_sink.as_mut())
         .map_or(dom_api::SyncXhrOutcome::NetworkError.into(), |sink| {
             sink.fetch_sync(frame, request, &origin)
-        })
+        });
+    add_ended_loads(state);
+    answer
+}
+
+/// The loads that ended in the host's calls just made, told to their
+/// documents' `performance` before script goes on: what script does next
+/// may look for them.
+pub(crate) fn add_ended_loads(state: &mut crate::state::State) {
+    let ended = state
+        .caches
+        .hosts
+        .stream_sink
+        .as_deref()
+        .map(dom_api::StreamSink::take_ended_loads)
+        .unwrap_or_default();
+    if ended.is_empty() {
+        return;
+    }
+    state.dom.mutate(|cx| {
+        for load in ended {
+            dom_api::add_ended_load(cx, load);
+        }
+    });
 }
 
 /// The `fetch()`es and aborts the operation asked for, handed to each owning
@@ -535,7 +559,8 @@ pub(crate) fn send_fetches(scope: &mut Scope<'_, '_, '_>) {
                 }
             }
             dom::FetchHostRequest::Refused(request, reason) => {
-                let Some((frame, local_root, _)) = resolve_fetch_target(state, &request) else {
+                let Some((frame, local_root, origin)) = resolve_fetch_target(state, &request)
+                else {
                     continue;
                 };
                 if let Some(sink) = state
@@ -543,7 +568,7 @@ pub(crate) fn send_fetches(scope: &mut Scope<'_, '_, '_>) {
                     .local_root_data_mut(local_root)
                     .and_then(|data| data.load_sink.as_mut())
                 {
-                    sink.refuse_fetch(frame, &request, reason);
+                    sink.refuse_fetch(frame, &request, reason, &origin);
                 }
             }
             dom::FetchHostRequest::Cancel(id) => {
@@ -568,6 +593,7 @@ pub(crate) fn send_fetches(scope: &mut Scope<'_, '_, '_>) {
             }
         }
     }
+    add_ended_loads(state);
 }
 
 /// Sends queued image fetches for every local root through its own load sink.

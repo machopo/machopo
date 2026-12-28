@@ -4958,6 +4958,7 @@ impl WebContents {
                 protocol::network::CompletionStatus {
                     error: Some(error),
                     encoded_body_length: 0,
+                    decoded_body_length: 0,
                     completion_time: ipc::TimeTicks::now(),
                 },
             );
@@ -7622,6 +7623,7 @@ impl WebContents {
             status: CompletionStatus {
                 error: Some(error),
                 encoded_body_length: 0,
+                decoded_body_length: 0,
                 completion_time: TimeTicks::now(),
             },
         });
@@ -8793,6 +8795,7 @@ impl WebContents {
             status: head.status,
             status_text: head.status_text.clone(),
             encoded_headers_length: head.encoded_headers_length,
+            cache_state: head.cache_state,
             timing: head.timing,
             redirects: RedirectSummary::default(),
             protocol: head.protocol.clone(),

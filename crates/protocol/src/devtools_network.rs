@@ -113,7 +113,7 @@ pub fn response_json(head: &ResponseHead) -> Value {
             && !head.protocol.is_empty()
             && head.remote_address.is_some(),
         "connectionId": 0,
-        "fromDiskCache": head.was_fetched_via_cache,
+        "fromDiskCache": head.cache_state.is_cached(),
         "fromServiceWorker": false,
         "fromPrefetchCache": false,
         "encodedDataLength": head.encoded_headers_length,
@@ -142,8 +142,14 @@ pub fn timing_json(timing: &LoadTiming) -> Value {
         |span: Option<TimeSpan>| span.map_or((-1.0, -1.0), |span| (ms(span.start), ms(span.end)));
     let (dns_start, dns_end) = span(timing.dns);
     let (connect_start, connect_end) = span(timing.connect);
-    // Sent once the connection is there.
-    let send = timing.connect.map_or(0.0, |connect| ms(connect.end));
+    // TLS ends with the connection.
+    let ssl_start = timing.ssl_start.map_or(-1.0, ms);
+    let ssl_end = if timing.ssl_start.is_some() {
+        connect_end
+    } else {
+        -1.0
+    };
+    let send = ms(timing.send_start);
     let headers = ms(timing.receive_headers_end);
     json!({
         "requestTime": start.as_secs_f64(),
@@ -153,8 +159,8 @@ pub fn timing_json(timing: &LoadTiming) -> Value {
         "dnsEnd": dns_end,
         "connectStart": connect_start,
         "connectEnd": connect_end,
-        "sslStart": -1,
-        "sslEnd": -1,
+        "sslStart": ssl_start,
+        "sslEnd": ssl_end,
         "workerStart": -1,
         "workerReady": -1,
         "workerFetchStart": -1,

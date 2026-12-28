@@ -448,6 +448,7 @@ impl SpecifiedCustomAtom {
                     url: url.computed(),
                     referrer: url.referrer().cloned(),
                     referrer_policy: url.referrer_policy(),
+                    origin_clean: url.origin_clean(),
                 };
                 url_to_css(&computed.url, css);
                 ComputedCustomValue::Url(computed)

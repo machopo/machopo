@@ -40,6 +40,9 @@ pub(crate) struct Cors<'r> {
     /// a third; the request's origin is `null` from then on.
     tainted: bool,
     pub(crate) tainting: ResponseTainting,
+    /// Fetch's timing allow failed flag, the other way around: whether every
+    /// response so far let the initiator know what it took.
+    timing_allow_passed: bool,
 }
 
 /// A network error of CORS's (Chromium's `net::ERR_FAILED` with a CORS
@@ -101,6 +104,7 @@ impl<'r> Cors<'r> {
             origin: request.initiator.as_deref()?,
             tainted: false,
             tainting: ResponseTainting::Basic,
+            timing_allow_passed: true,
         })
     }
 
@@ -309,6 +313,16 @@ impl<'r> Cors<'r> {
         Ok(())
     }
 
+    /// Fetch's "TAO check" of a hop's response (a redirect's too): the
+    /// initiator may know its times and sizes if it is of the initiator's
+    /// origin, or says so (`Timing-Allow-Origin`). One that may not hides
+    /// the whole load's, whatever the others say.
+    pub(crate) fn check_timing_allow(&mut self, raw: &RawResponse) {
+        let allowed = self.tainting == ResponseTainting::Basic
+            || site::timing_allow_origin::allows(&raw.headers, Some(self.request_origin()));
+        self.timing_allow_passed &= allowed;
+    }
+
     /// Fetch's "HTTP-redirect fetch" for a redirect from `from` to `to`: a
     /// location with credentials is a network error for a CORS request
     /// (and a `cors` one to another origin); going from another origin to
@@ -326,7 +340,8 @@ impl<'r> Cors<'r> {
         Ok(())
     }
 
-    /// Sets the response's tainting without discarding its body yet.
+    /// Sets the response's tainting, and whether its times may be told,
+    /// without discarding its body yet.
     ///
     /// Fetch's filtering of what script sees (a CORS-filtered response's
     /// headers, an opaque one's status and headers) lives in the renderer so
@@ -337,6 +352,7 @@ impl<'r> Cors<'r> {
     /// ever enter the renderer.
     pub(crate) fn apply_tainting(&self, mut response: Response) -> Response {
         response.head.tainting = self.tainting;
+        response.head.timing_allow_passed = self.timing_allow_passed;
         response
     }
 

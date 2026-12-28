@@ -258,6 +258,7 @@ impl Drop for DocumentLoad {
                     "the document's load stopped",
                 )),
                 encoded_body_length: 0,
+                decoded_body_length: 0,
                 completion_time: ipc::TimeTicks::now(),
             });
         }

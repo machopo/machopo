@@ -764,6 +764,7 @@ fn make_engine(thread: &ThreadState) -> Box<dyn ScriptEngine> {
         bundle.common.stream_sink = Some(crate::blob::RendererStreamSink::boxed(
             &thread.blob_readers,
             &thread.fetch_streams,
+            Some(&thread.request_urls),
         ));
         bundle.storage_host = Some(Box::new(super::documents::RendererStorageHost {
             to_browser: thread.process_to_browser.clone(),

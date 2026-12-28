@@ -9,7 +9,7 @@ use std::time::Instant;
 use bytes::{Bytes, BytesMut};
 use ipc::TimeTicks;
 use protocol::network::{
-    LoadTiming, NetError, NetErrorCode, RedirectInfo, RedirectMode, RequestDestination,
+    CacheState, LoadTiming, NetError, NetErrorCode, RedirectInfo, RedirectMode, RequestDestination,
     ResourceRequest, ResourceResponse, ResponseHead, ResponseTainting, is_forbidden_method,
     is_forbidden_request_header,
 };
@@ -626,7 +626,7 @@ pub(crate) async fn load(
                 },
             )
             .await?;
-            if wire_url.scheme() == "https" && !raw.from_cache && hsts_allowed {
+            if wire_url.scheme() == "https" && !raw.cache_state.is_cached() && hsts_allowed {
                 transport_security.update_from_response(&wire_url, &raw.headers);
             }
             // A redirect's or 401 challenge's cookies are kept too, before
@@ -720,7 +720,7 @@ pub(crate) async fn load(
                     },
                 )
                 .await?;
-                if wire_url.scheme() == "https" && !raw.from_cache && hsts_allowed {
+                if wire_url.scheme() == "https" && !raw.cache_state.is_cached() && hsts_allowed {
                     transport_security.update_from_response(&wire_url, &raw.headers);
                 }
                 cookies.set_from_response(
@@ -798,7 +798,7 @@ pub(crate) async fn load(
                     },
                 )
                 .await?;
-                if wire_url.scheme() == "https" && !raw.from_cache && hsts_allowed {
+                if wire_url.scheme() == "https" && !raw.cache_state.is_cached() && hsts_allowed {
                     transport_security.update_from_response(&wire_url, &raw.headers);
                 }
                 if credentials {
@@ -831,8 +831,9 @@ pub(crate) async fn load(
         };
         let mut raw = raw;
         url = wire_url;
-        if !hsts_synthetic && let Some(cors) = &cors {
+        if !hsts_synthetic && let Some(cors) = &mut cors {
             cors.check(&url, &raw)?;
+            cors.check_timing_allow(&raw);
         }
         // A renderer's `no-cors` request (one with an initiator: the
         // browser's own have none), each hop's response.
@@ -1078,7 +1079,7 @@ fn synthetic_hsts_redirect(original: &Url, upgraded: &Url) -> RawResponse {
         remote_address: None,
         protocol: "",
         encoded_headers_length: 0,
-        from_cache: false,
+        cache_state: CacheState::NotCached,
     }
 }
 
@@ -1426,6 +1427,8 @@ pub(crate) fn local_timing(start: TimeTicks) -> LoadTiming {
         request_start: start,
         dns: None,
         connect: None,
+        ssl_start: None,
+        send_start: start,
         receive_headers_end: end,
         response_end: end,
     }
@@ -1592,7 +1595,9 @@ fn split(
         remote_address: raw.remote_address,
         protocol: raw.protocol.to_owned(),
         encoded_headers_length: raw.encoded_headers_length,
-        was_fetched_via_cache: raw.from_cache,
+        cache_state: raw.cache_state,
+        // By CORS, for a request with an initiator (`Cors::apply_tainting`).
+        timing_allow_passed: false,
         effective_referrer,
         permanent_redirect_url: None,
         activate_storage_access_load,
@@ -1615,7 +1620,7 @@ mod tests {
             remote_address: None,
             protocol: "http/1.1",
             encoded_headers_length: 0,
-            from_cache: false,
+            cache_state: CacheState::NotCached,
         }
     }
 

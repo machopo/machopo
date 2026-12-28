@@ -211,8 +211,8 @@ client-hints/accept-ch/non-secure.http.html
 client-hints/sandbox/iframe.https.html
 # W3C Beacon API (`navigator.sendBeacon()`): all `beacon/` tests except
 # `beacon/headers/header-content-type-and-body.html` (which polls
-# `performance.getEntriesByName` and requires Resource Timing; all six
-# `BodyInit` Content-Type and body combinations are covered in `shell`).
+# `performance.getEntriesByName`; all six `BodyInit` Content-Type and body
+# combinations are covered in `shell`).
 beacon/beacon-basic.https.window.js
 beacon/beacon-cors.https.window.js
 beacon/beacon-navigate.https.window.js
@@ -532,7 +532,7 @@ html/semantics/document-metadata/the-base-element/
 import-maps/
 
 # `<link rel=modulepreload>`, the files of `preload/` that test it. What still
-# fails needs Resource Timing (`performance.getEntriesByName`) or text modules.
+# fails needs text modules.
 preload/avoid-delaying-onload-link-modulepreload-exec.html
 preload/avoid-delaying-onload-link-modulepreload.html
 preload/link-header-modulepreload.html
@@ -2175,6 +2175,10 @@ performance-timeline/
 # Navigation Timing: the document's navigation entry, `performance.timing`
 # and `performance.navigation`.
 navigation-timing/
+
+# Resource Timing: an entry for each of a document's subresources, and the
+# buffer they are kept in.
+resource-timing/
 
 # User Timing. The files of `user-timing/` that run over HTTP, in a window
 # or a dedicated worker.

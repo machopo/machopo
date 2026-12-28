@@ -102,6 +102,15 @@ pub trait StreamSink {
     fn cancel_fetch_stream(&self, stream_id: u64) {
         let _ = stream_id;
     }
+
+    /// The loads that ended in the host's calls since the last time, taken
+    /// (a stream read to its end or cancelled, a `fetch()` aborted, a
+    /// synchronous `XMLHttpRequest` answered): for whoever made the call to
+    /// tell the documents' `performance` before script goes on
+    /// ([`crate::add_ended_load`]). The host has no DOM then, in script.
+    fn take_ended_loads(&self) -> Vec<dom::EndedLoad> {
+        Vec::new()
+    }
 }
 
 /// Packaging format applied once a promise-returning remote blob/body stream

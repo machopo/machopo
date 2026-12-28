@@ -105,6 +105,7 @@ impl LoadSink for RecordingSink {
         _: dom::NodeId,
         _: &str,
         _: dom::RefusalReason,
+        _: &dom_api::FetchOrigin,
     ) -> Option<u64> {
         let id = self.alloc();
         self.loads.borrow_mut().push(RecordedLoad::Refused);

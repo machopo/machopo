@@ -1258,7 +1258,7 @@ impl<'gc> Cx<'_, 'gc> {
                 values.status_code = self
                     .window_of(document)
                     .and_then(|window| self.navigation_timing(window))
-                    .and_then(|timing| u16::try_from(timing.response_status).ok())
+                    .and_then(|timing| u16::try_from(timing.resource.response_status).ok())
                     .unwrap_or(0);
                 let base_url = self
                     .with_parsed_document_url(document, |url| {

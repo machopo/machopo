@@ -62,19 +62,20 @@ use crate::typed::{
     PromiseOfFontFace, PromiseOfFontFaceSet, PromiseOfFontFaces, PromiseOfUndefined,
     PromiseRejectionEventObject, QuadJson, RadioNodeListObject, RadioNodeListOrElement,
     ReaderError, ReaderResult, Records, RelatedTarget, RenderingContext, ReportingObserverCallback,
-    RequestInfo, ResizeObserverCallback, Rest, RoundRectRadii, ScreenOrientationObject,
-    SecurityPolicyViolationEventObject, Sequence, Serialized, ShadowRootListArg,
-    SharedWorkerObject, SharedWorkerOptionsArg, ShowPopoverOptionsArg, SignalMember, SignalObject,
-    Slottables, SourceBufferListObject, SourceBufferObject, StaticRangeInitArg, StaticRangeListArg,
-    StorageAreaObject, StorageEventObject, StringOrNumber, StringPairs, StringSequence, Strings,
-    SubmitEventObject, SubmitterObject, TargetObject, TestReportBodyObject, TextEventObject,
-    TextTrackListObject, TextTrackObject, TimelineArg, TimerHandler, ToggleEventObject,
-    TogglePopoverOptionsArg, ToggleSourceObject, TrackEventObject, TrackObject,
-    TransitionEventObject, U16Default302, UaBrands, UaDataValuesPromise, UaLowEntropyJson,
-    UiEventObject, Uint8ClampedArray, UnrestrictedDouble, VideoFrameRequestCallback, ViewObject,
-    VisualViewportObject, WakeLockSentinelObject, WebIdlFloat, WebSocketObject,
-    WebSocketProtocolsArg, WebSocketSendData, WhatToShow, WheelEventObject, WindowProxy,
-    WorkerObject, XhrEventTargetObject, XhrObject, XhrResponse, XhrUploadObject,
+    RequestInfo, ResizeObserverCallback, ResourceTimingObject, Rest, RoundRectRadii,
+    ScreenOrientationObject, SecurityPolicyViolationEventObject, Sequence, Serialized,
+    ShadowRootListArg, SharedWorkerObject, SharedWorkerOptionsArg, ShowPopoverOptionsArg,
+    SignalMember, SignalObject, Slottables, SourceBufferListObject, SourceBufferObject,
+    StaticRangeInitArg, StaticRangeListArg, StorageAreaObject, StorageEventObject, StringOrNumber,
+    StringPairs, StringSequence, Strings, SubmitEventObject, SubmitterObject, TargetObject,
+    TestReportBodyObject, TextEventObject, TextTrackListObject, TextTrackObject, TimelineArg,
+    TimerHandler, ToggleEventObject, TogglePopoverOptionsArg, ToggleSourceObject, TrackEventObject,
+    TrackObject, TransitionEventObject, U16Default302, UaBrands, UaDataValuesPromise,
+    UaLowEntropyJson, UiEventObject, Uint8ClampedArray, UnrestrictedDouble,
+    VideoFrameRequestCallback, ViewObject, VisualViewportObject, WakeLockSentinelObject,
+    WebIdlFloat, WebSocketObject, WebSocketProtocolsArg, WebSocketSendData, WhatToShow,
+    WheelEventObject, WindowProxy, WorkerObject, XhrEventTargetObject, XhrObject, XhrResponse,
+    XhrUploadObject,
 };
 use crate::window::NavigationUrl;
 use crate::{
@@ -2020,7 +2021,7 @@ crate::declare! {
 
     // HR-Time's, a window's or a worker's: an event target of its own, on
     // its document's timeline or its worker's; Performance Timeline's and
-    // User Timing's partials.
+    // User Timing's partials, and Resource Timing's.
     #[exposed(Window, Worker)]
     interface Performance : EventTarget [type = PerformanceObject] {
         method now() -> f64 = performance::now;
@@ -2032,6 +2033,10 @@ crate::declare! {
         method clearMarks(markName?: OptionalString) = performance::clear_marks;
         method measure(measureName: DomString, startOrMeasureOptions?: MeasureStart, endMark?: OptionalString) -> PerformanceMeasure = performance::measure;
         method clearMeasures(measureName?: OptionalString) = performance::clear_measures;
+        method clearResourceTimings() = performance::clear_resource_timings;
+        method setResourceTimingBufferSize(maxSize: u32) = performance::set_resource_timing_buffer_size;
+        #[front]
+        attribute onresourcetimingbufferfull: EventHandler, get = handlers::port_handler::<{ event_type::RESOURCETIMINGBUFFERFULL }>, set = handlers::set_port_handler::<_, { event_type::RESOURCETIMINGBUFFERFULL }>;
         // Navigation Timing's, the same each time: a document's, so a
         // window's alone.
         #[exposed(Window)]
@@ -2104,13 +2109,13 @@ crate::declare! {
         method getEntriesByType(r#type: DomString) -> Sequence<PerformanceEntry> = performance::list_entries_by_type;
     }
 
-    // A navigation entry's times (machopo has no resource entries). The members
-    // in Chrome 152's order; the service worker's are 0 or empty.
+    // A resource entry's times, and a navigation entry's. The members in
+    // Chrome 152's order; the service worker's are 0 or empty.
     #[exposed(Window, Worker)]
-    interface PerformanceResourceTiming : PerformanceEntry [type = NavigationTimingObject] {
+    interface PerformanceResourceTiming : PerformanceEntry [type = ResourceTimingObject] {
         attribute initiatorType: DomString, get = performance::initiator_type;
         attribute nextHopProtocol: DomString, get = performance::next_hop_protocol;
-        attribute deliveryType: DomString, get = performance::empty;
+        attribute deliveryType: DomString, get = performance::delivery_type;
         attribute workerStart: f64, get = performance::zero;
         attribute redirectStart: f64, get = performance::redirect_start;
         attribute redirectEnd: f64, get = performance::redirect_end;

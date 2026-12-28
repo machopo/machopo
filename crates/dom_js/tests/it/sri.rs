@@ -113,6 +113,7 @@ impl LoadSink for SriSink {
         _: dom::NodeId,
         url: &str,
         _: dom::RefusalReason,
+        _: &dom_api::FetchOrigin,
     ) -> Option<u64> {
         let id = self.alloc();
         self.loads
@@ -701,7 +702,7 @@ fn wasm_script_sri_verification() {
                 integrity: integrity.clone(),
                 module: None,
             };
-            cx.queue_parser_script(s, req, true);
+            cx.queue_parser_script(s, req, true, false);
         }
     });
     h.flush_fetches();

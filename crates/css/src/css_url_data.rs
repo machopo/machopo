@@ -23,6 +23,10 @@ pub struct UrlContext {
     /// Stylesheet referrer policy (`Default` = inherit document policy;
     /// non-default = resolved policy of an external HTTP(S) stylesheet).
     pub referrer_policy: ReferrerPolicy,
+    /// Whether script may read the sheet (`CSSParserContext::
+    /// IsOriginClean`): not one of another origin that CORS didn't allow,
+    /// whose requests the page isn't told of.
+    pub origin_clean: bool,
 }
 
 impl UrlContext {
@@ -33,12 +37,19 @@ impl UrlContext {
             base,
             referrer: referrer.into(),
             referrer_policy: ReferrerPolicy::Default,
+            origin_clean: true,
         }
     }
 
     /// Attaches a stylesheet `ReferrerPolicy` (`Default` = inherit document policy).
     pub fn with_referrer_policy(mut self, referrer_policy: ReferrerPolicy) -> Self {
         self.referrer_policy = referrer_policy;
+        self
+    }
+
+    /// Says whether script may read the sheet.
+    pub fn with_origin_clean(mut self, origin_clean: bool) -> Self {
+        self.origin_clean = origin_clean;
         self
     }
 
@@ -60,6 +71,8 @@ struct CssUrlDataInner {
     referrer: Option<Arc<str>>,
     /// Stylesheet referrer policy copied from `UrlContext::referrer_policy`.
     referrer_policy: ReferrerPolicy,
+    /// `UrlContext::origin_clean`, once resolved.
+    origin_clean: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -76,6 +89,7 @@ impl CssUrlData {
                 absolute: None,
                 referrer: None,
                 referrer_policy: ReferrerPolicy::Default,
+                origin_clean: true,
             }),
         }
     }
@@ -100,6 +114,7 @@ impl CssUrlData {
                 .map(|url| url.as_str().into());
             inner.referrer = Some(context.referrer.clone());
             inner.referrer_policy = context.referrer_policy;
+            inner.origin_clean = context.origin_clean;
         }
     }
 
@@ -111,6 +126,12 @@ impl CssUrlData {
     /// Referrer policy from the resolving `UrlContext` (`Default` = inherit).
     pub fn referrer_policy(&self) -> ReferrerPolicy {
         self.inner.referrer_policy
+    }
+
+    /// Whether script may read the sheet it is in (`UrlContext::
+    /// origin_clean`).
+    pub fn origin_clean(&self) -> bool {
+        self.inner.origin_clean
     }
 
     pub(crate) fn is_resolved(&self) -> bool {

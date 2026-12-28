@@ -296,7 +296,7 @@ pub use menu_list::{
 pub use message::call_remote_window_post_message;
 pub use mutation_observer::deliver_mutations;
 pub use navigator::{InputMonitor, PendingInput};
-pub use performance::RANDOMIZED_TRIGGER_RATE;
+pub use performance::{RANDOMIZED_TRIGGER_RATE, add_ended_load, add_resource_timing};
 /// What a DevTools session has on, as an engine is given it with its attach
 /// (`DevToolsQueued::Attach`).
 /// A keyboard scrolling key shared with `protocol` and `compositor`.

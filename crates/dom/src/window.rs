@@ -179,6 +179,7 @@ pub(crate) const REPORTING_OBSERVER: u8 = 32;
 pub(crate) const MEDIA: u8 = 33;
 pub(crate) const SOURCE_BUFFER: u8 = 34;
 const TEXT_TRACK: u8 = 35;
+pub(crate) const RESOURCE_TIMING_BUFFER_FULL: u8 = 36;
 
 /// What an element task does (`Cx::take_element_task_numbered`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -218,6 +219,9 @@ pub enum ElementTaskKind {
     /// The task delivering a window's `performance`'s observers' entries
     /// (the task's target): Performance Timeline's.
     PerformanceTimeline,
+    /// `resourcetimingbufferfull` fired at a `performance` (the task's
+    /// target), whose buffer was full as an entry came: Resource Timing's.
+    ResourceTimingBufferFull,
     /// The coalesced task delivering queued reports to an execution context's
     /// active `ReportingObserver`s.
     ReportingObserver,
@@ -1053,6 +1057,7 @@ impl<'gc> Cx<'_, 'gc> {
                 },
             ),
             PERFORMANCE_TIMELINE => ElementTaskKind::PerformanceTimeline,
+            RESOURCE_TIMING_BUFFER_FULL => ElementTaskKind::ResourceTimingBufferFull,
             REPORTING_OBSERVER => ElementTaskKind::ReportingObserver,
             FONT_LOADING => ElementTaskKind::FontLoading,
             CRYPTO => ElementTaskKind::Crypto(data),

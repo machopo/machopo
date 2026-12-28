@@ -137,7 +137,7 @@ fn observers_are_called_in_a_task() {
              var q2 = new PerformanceObserver(() => {}); q2.observe({ type: 'mark' }); q2.disconnect(); q2.observe({ type: 'measure' }); performance.mark('v2'); r.push(q2.takeRecords().length); \
              r.push(JSON.stringify(PerformanceObserver.supportedEntryTypes), Object.getOwnPropertyDescriptor(PerformanceObserver.prototype, 'supportedEntryTypes')); r.join()"
         ),
-        "InvalidModificationError,TypeError,TypeError,t,0,InvalidModificationError,0,0,[\"mark\",\"measure\",\"navigation\"],"
+        "InvalidModificationError,TypeError,TypeError,t,0,InvalidModificationError,0,0,[\"mark\",\"measure\",\"navigation\",\"resource\"],"
     );
     // A frozen array, the same each time.
     assert_eq!(
@@ -197,16 +197,20 @@ fn the_navigation_entry_and_the_legacy_timing() {
         top,
         NavigationTiming {
             navigation_type: NavigationType::Reload,
-            fetch_start: Some(1.0),
-            request_start: Some(2.0),
-            response_start: Some(3.0),
-            response_end: Some(4.0),
-            next_hop_protocol: "h2".into(),
-            encoded_body_size: 10,
-            decoded_body_size: 20,
-            transferred: true,
-            response_status: 200,
-            content_type: "text/html".into(),
+            resource: dom::ResourceTiming {
+                initiator: dom::ResourceInitiator::Navigation,
+                fetch_start: Some(1.0),
+                request_start: Some(2.0),
+                response_start: Some(3.0),
+                response_end: Some(4.0),
+                next_hop_protocol: "h2".into(),
+                delivery: dom::ResourceDelivery::Network,
+                encoded_body_size: 10,
+                decoded_body_size: 20,
+                response_status: 200,
+                content_type: "text/html".into(),
+                ..dom::ResourceTiming::default()
+            },
             dom_loading: Some(4.5),
             confidence_high: true,
             ..NavigationTiming::default()
@@ -294,4 +298,123 @@ fn event_time_stamp_is_monotonic_with_performance_now() {
             "shift {shift} us"
         );
     }
+}
+
+/// A load of `name` that `page`'s document asked for at `start` and that is
+/// over 5 ms later, told of as the host does.
+fn load_ends(page: &mut Page, name: &str, start: f64) {
+    let top = page.engine.top_frame();
+    let document = page.engine.local_root_document(top).expect("a document");
+    page.engine.dom_mut().mutate(|cx| {
+        let document = document.get(cx.gc);
+        let context = cx.window_context(cx.window_of(document).expect("a window"));
+        let timing = dom::ResourceTiming {
+            initiator: dom::ResourceInitiator::Img,
+            fetch_start: Some(start),
+            response_end: Some(start + 5.0),
+            ..dom::ResourceTiming::default()
+        };
+        dom_api::add_resource_timing(cx, context, name, start, timing);
+    });
+}
+
+/// `resource` entries are listed with the others in the order they started,
+/// though the first to end is the first in the buffer; the marks' `clear`s
+/// leave them, and theirs leaves the marks.
+#[test]
+fn resource_entries_beside_the_others() {
+    let mut page = Page::new("https://example.test/");
+    load_ends(&mut page, "https://example.test/b", 20.0);
+    load_ends(&mut page, "https://example.test/a", 10.0);
+    assert_eq!(
+        page.eval(
+            "performance.mark('m', { startTime: 15 }); performance.mark('n', { startTime: 30 }); \
+             var names = () => performance.getEntries().map(e => e.name.split('/').pop()).join(); \
+             var e = performance.getEntriesByName('https://example.test/a', 'resource')[0]; \
+             var r = [names(), performance.getEntriesByType('resource').map(e => e.name.split('/').pop()).join(), \
+             e.entryType, Math.round(e.startTime), Math.round(e.duration), e === performance.getEntriesByType('resource')[0]]; \
+             performance.clearMarks('m'); r.push(names()); performance.clearResourceTimings(); r.push(names()); r.join(' ')"
+        ),
+        "a,m,b,n a,b resource 10 5 true a,b,n n"
+    );
+}
+
+/// A full buffer: the entries that don't fit wait for the page to be told, in
+/// one task, and go in if its listener clears the buffer or makes it larger, or
+/// else are dropped; a smaller limit drops nothing that is there. The observers
+/// have them all, and are told how many were dropped, once.
+#[test]
+fn a_full_resource_buffer() {
+    let mut page = Page::new("https://example.test/");
+    page.eval(
+        "var log = []; \
+         var names = () => performance.getEntriesByType('resource').map(e => e.name.split('/').pop()).join(''); \
+         var seen = ''; \
+         new PerformanceObserver((list, o, { droppedEntriesCount }) => { \
+           seen += list.getEntries().map(e => e.name.split('/').pop()).join('') + '-' + droppedEntriesCount + ' '; \
+         }).observe({ type: 'resource' }); \
+         performance.onresourcetimingbufferfull = e => { log.push('full ' + names() + ' ' + e.target.constructor.name + e.bubbles); then?.(); }; \
+         var then = null; performance.setResourceTimingBufferSize(2); 0",
+    );
+    let load = |page: &mut Page, names: &str| {
+        for name in names.chars() {
+            load_ends(page, &format!("https://example.test/{name}"), 1.0);
+        }
+    };
+    let run = |page: &mut Page| while page.engine.run_due_tasks() {};
+    // Exactly full: nothing to tell of.
+    load(&mut page, "ab");
+    run(&mut page);
+    assert_eq!(
+        page.eval("log.join() + '|' + names() + '|' + seen"),
+        "|ab|ab-0 "
+    );
+    // Two wait, and there is no room for them.
+    load(&mut page, "cd");
+    assert_eq!(page.eval("log.join() + '|' + names()"), "|ab");
+    run(&mut page);
+    assert_eq!(
+        page.eval("log.join() + '|' + names() + '|' + seen"),
+        "full ab Performancefalse|ab|ab-0 cd-undefined "
+    );
+    // Room for one: told again of the other.
+    page.eval(
+        "log = []; then = () => { performance.setResourceTimingBufferSize(3); }; seen = ''; 0",
+    );
+    load(&mut page, "ef");
+    run(&mut page);
+    assert_eq!(
+        page.eval("log.join() + '|' + names()"),
+        "full ab Performancefalse,full abe Performancefalse|abe"
+    );
+    // Cleared: they are all that is there.
+    page.eval("log = []; then = () => performance.clearResourceTimings(); 0");
+    load(&mut page, "gh");
+    run(&mut page);
+    assert_eq!(
+        page.eval("log.join() + '|' + names()"),
+        "full abe Performancefalse|gh"
+    );
+    // Cleared before the task: the page isn't told, and one that came after
+    // the one that waits goes in after it.
+    page.eval("log = []; then = null; 0");
+    load(&mut page, "ij");
+    page.eval("performance.clearResourceTimings(); 0");
+    load(&mut page, "k");
+    run(&mut page);
+    assert_eq!(page.eval("log.join() + '|' + names()"), "|jk");
+    // A smaller limit leaves what is there.
+    page.eval("performance.setResourceTimingBufferSize(1); 0");
+    run(&mut page);
+    assert_eq!(page.eval("log.join() + '|' + names()"), "|jk");
+    // An observer made now is told how many never went in: `c`, `d`, `f`, and
+    // those that had to wait, as Chrome counts them; one of marks, none.
+    page.eval(
+        "seen = ''; \
+         for (const type of ['resource', 'mark']) new PerformanceObserver((list, o, { droppedEntriesCount }) => { \
+           seen += type + droppedEntriesCount + ' '; }).observe({ type, buffered: true }); \
+         performance.mark('m'); 0",
+    );
+    run(&mut page);
+    assert_eq!(page.eval("seen"), "resource8 mark0 ");
 }

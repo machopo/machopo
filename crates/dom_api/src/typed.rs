@@ -763,6 +763,13 @@ pub trait ScriptFront: Front {
         unreachable!("a front end binding `XMLHttpRequest.send` performs sync fetches")
     }
 
+    /// `ScriptHost::send_fetches`, for the events that
+    /// `XMLHttpRequest.abort()` fires.
+    fn send_fetches(&mut self) {
+        const { assert!(Self::STUBS, "a front end with no stubs reaches one") };
+        unreachable!("a front end binding `XMLHttpRequest.abort` cancels fetches")
+    }
+
     /// Starts an asynchronous remote blob stream read (used by body mixin
     /// consumers executing outside a DOM operation).
     fn start_remote_blob_read(
@@ -3207,6 +3214,12 @@ pub trait ScriptHost {
         crate::SyncXhrOutcome::NetworkError.into()
     }
 
+    /// Starts and cancels the loads that the DOM has queued now, not once the
+    /// call returns: the listeners it is about to call find a cancelled one
+    /// over, its entry in `performance`. Nothing by default (a host that
+    /// fetches none).
+    fn send_fetches(&mut self) {}
+
     /// Throws `error` as the pending exception of the enclosing binding call
     /// (used by `#[then_script]` steps such as synchronous
     /// `XMLHttpRequest.send()`).
@@ -4074,6 +4087,10 @@ impl<F: ScriptFront> ScriptHost for FrontHost<'_, F> {
         timeout: Option<std::time::Duration>,
     ) -> crate::SyncXhrAnswer {
         self.0.fetch_xhr_sync(request, timeout)
+    }
+
+    fn send_fetches(&mut self) {
+        self.0.send_fetches();
     }
 
     fn throw_error(&mut self, error: ApiError) {
@@ -11070,6 +11087,9 @@ pub fn interface_of<'gc>(cx: &ApiCx<'_, 'gc>, object: ObjectRef<'gc>) -> usize {
             dom::PerformanceEntryType::Navigation => {
                 const { crate::declare::interface_index("PerformanceNavigationTiming") }
             }
+            dom::PerformanceEntryType::Resource => {
+                const { crate::declare::interface_index("PerformanceResourceTiming") }
+            }
         },
         ObjectRef::PerformanceTiming(timing) => match cx.performance_timing_kind(timing) {
             dom::PerformanceTimingKind::Timing => {
@@ -13164,6 +13184,17 @@ fn is_navigation<'gc>(cx: &ApiCx<'_, 'gc>, entry: Gc<'gc, dom::PerformanceEntry>
     is_entry_of(cx, entry, &[dom::PerformanceEntryType::Navigation])
 }
 
+fn has_network_times<'gc>(cx: &ApiCx<'_, 'gc>, entry: Gc<'gc, dom::PerformanceEntry>) -> bool {
+    is_entry_of(
+        cx,
+        entry,
+        &[
+            dom::PerformanceEntryType::Resource,
+            dom::PerformanceEntryType::Navigation,
+        ],
+    )
+}
+
 fn is_any_entry<'gc>(_: &ApiCx<'_, 'gc>, _: Gc<'gc, dom::PerformanceEntry>) -> bool {
     true
 }
@@ -13189,8 +13220,9 @@ marked_objects! {
     PerformanceEntryObject: dom::PerformanceEntry, is_any_entry, "a performance entry", PerformanceEntry;
     PerformanceMarkObject: dom::PerformanceEntry, is_mark, "a mark", PerformanceEntry;
     PerformanceMeasureObject: dom::PerformanceEntry, is_measure, "a measure", PerformanceEntry;
-    /// A navigation entry (`PerformanceResourceTiming`'s too: machopo has no
-    /// resource entries).
+    /// A resource entry, or a navigation entry.
+    ResourceTimingObject: dom::PerformanceEntry, has_network_times, "a resource entry", PerformanceEntry;
+    /// A navigation entry.
     NavigationTimingObject: dom::PerformanceEntry, is_navigation, "a navigation entry", PerformanceEntry;
     PerformanceTimingObject: dom::PerformanceTiming, is_timing, "performance.timing", PerformanceTiming;
     PerformanceNavigationObject: dom::PerformanceTiming, is_legacy_navigation, "performance.navigation", PerformanceTiming;

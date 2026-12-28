@@ -240,6 +240,7 @@ fn fetches_say_who_asked() {
                 },
                 document,
                 initiator: LoadInitiator::Element(img),
+                told: true,
                 referrer_policy: dom::ReferrerPolicy::StrictOriginWhenCrossOrigin,
                 upgrade_if_insecure: false,
             },
@@ -251,6 +252,7 @@ fn fetches_say_who_asked() {
                 },
                 document,
                 initiator: LoadInitiator::Stylesheet(Arc::from("https://example.test/s.css")),
+                told: true,
                 referrer_policy: dom::ReferrerPolicy::StrictOriginWhenCrossOrigin,
                 upgrade_if_insecure: false,
             },
@@ -262,6 +264,7 @@ fn fetches_say_who_asked() {
                 },
                 document,
                 initiator: LoadInitiator::Other,
+                told: true,
                 referrer_policy: dom::ReferrerPolicy::StrictOriginWhenCrossOrigin,
                 upgrade_if_insecure: false,
             },
@@ -279,4 +282,56 @@ fn fetches_say_who_asked() {
             LoadInitiator::Import("https://example.test/root.js".into())
         ]
     );
+}
+
+/// Who `performance` says asked for an element's load: the element by its
+/// name, `other` for one that isn't of its list.
+#[test]
+fn an_element_says_who_asked_for_a_resource() {
+    let mut dom = crate::run::dom();
+    let names = [
+        ("audio", "audio"),
+        ("body", "body"),
+        ("image", "image"),
+        ("img", "img"),
+        ("input", "input"),
+        ("link", "link"),
+        ("script", "script"),
+        ("track", "track"),
+        ("video", "video"),
+        ("div", "other"),
+        ("use", "other"),
+    ];
+    dom.mutate(|cx| {
+        let document = cx.create_document(true);
+        for (name, initiator) in names {
+            let element = cx.create_element(document, QualName::html(name));
+            assert_eq!(cx.element_initiator(element).name(), initiator, "{name}");
+        }
+        assert_eq!(cx.element_initiator(document).name(), "other");
+    });
+}
+
+/// A `<body>`'s background is asked for by the element if its `background`
+/// attribute has it, and by its style if that has another.
+#[test]
+fn a_bodys_background_attribute() {
+    let mut dom = crate::run::dom();
+    dom.mutate(|cx| {
+        let document = cx.create_document(true);
+        cx.set_document_url(document, "https://example.test/a/page");
+        let id = |name: &str, background: Option<&str>| {
+            let element = cx.create_element(document, QualName::html(name));
+            if let Some(background) = background {
+                cx.set_attribute(element, "background", background);
+            }
+            cx.node_id(element)
+        };
+        let body = id("body", Some(" bg.png "));
+        assert!(cx.is_body_background(body, "https://example.test/a/bg.png"));
+        assert!(!cx.is_body_background(body, "https://example.test/a/style.png"));
+        for other in [id("body", None), id("table", Some("bg.png"))] {
+            assert!(!cx.is_body_background(other, "https://example.test/a/bg.png"));
+        }
+    });
 }

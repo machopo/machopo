@@ -126,6 +126,9 @@ pub(crate) struct QueuedFontFetch {
     pub(crate) key: FontCacheKey,
     pub(crate) referrer: Option<String>,
     pub(crate) referrer_policy: ReferrerPolicy,
+    /// Whether script may read the stylesheet of its `@font-face`: if not,
+    /// the page isn't told of the fetch.
+    pub(crate) origin_clean: bool,
     pub(crate) upgrade_if_insecure: bool,
 }
 
@@ -210,6 +213,7 @@ enum FontCandidate {
         url: String,
         referrer: Option<String>,
         referrer_policy: ReferrerPolicy,
+        origin_clean: bool,
     },
 }
 
@@ -281,6 +285,7 @@ fn build_candidates(sources: &[FontFaceSource]) -> (Vec<FontCandidate>, Vec<Cand
                     url: computed.as_ref().to_owned(),
                     referrer: url.referrer().map(|r| r.as_ref().to_owned()),
                     referrer_policy: url.referrer_policy(),
+                    origin_clean: url.origin_clean(),
                 });
                 candidate_sigs.push(CandidateSignature::Remote(computed));
             }
@@ -502,6 +507,31 @@ enum CacheEntryState {
     Failed,
 }
 
+/// A font a document's face asked for without a request of its own to tell the
+/// document's `performance` of it: found in the cache that its origin's
+/// documents share, or refused by its policy.
+pub(crate) struct EndedFont {
+    document: NodeId,
+    url: String,
+    start: Instant,
+    end: Instant,
+    /// What a page may know of the response that brought it.
+    response: Option<Box<dom::ResourceTiming>>,
+}
+
+impl EndedFont {
+    pub(crate) fn ended(self) -> dom::EndedLoad {
+        dom::EndedLoad::unknown(
+            self.document,
+            self.url,
+            dom::ResourceInitiator::Css,
+            self.start,
+            self.end,
+        )
+        .found_as(self.response.as_deref())
+    }
+}
+
 struct CacheEntry {
     state: CacheEntryState,
     waiters: Vec<(NodeId, u64)>,
@@ -509,6 +539,11 @@ struct CacheEntry {
     /// The document whose face asked for it first: whose policies its
     /// request's redirects are asked of.
     requester: NodeId,
+    /// The documents that found it on its way, and when, till its response
+    /// comes: told of it then.
+    joined: Vec<(NodeId, Instant)>,
+    /// What a page may know of that response, once it came.
+    response: Option<Box<dom::ResourceTiming>>,
 }
 
 /// Main-thread shared handle to [`WebFontStore`].
@@ -550,6 +585,9 @@ pub(crate) struct WebFontStore {
     /// Violations of them found since the renderer last took them
     /// (`take_csp_violations`), to tell each document.
     csp_violations: Vec<(NodeId, Vec<site::csp::Violation>)>,
+    /// What the documents' `performance` is to be told of
+    /// (`take_ended_fonts`).
+    ended_fonts: Vec<EndedFont>,
     /// Documents that prohibit mixed security contexts, mapped to their URL
     /// for Mixed Content console errors when `@font-face` / `FontFace` tries
     /// an insecure remote source.
@@ -586,6 +624,7 @@ impl Default for WebFontStore {
             pending_recheck_load: false,
             policies: NodeIdHashMap::default(),
             csp_violations: Vec::new(),
+            ended_fonts: Vec::new(),
             prohibits_mixed: NodeIdHashMap::default(),
             insecure_requests_policy: NodeIdHashMap::default(),
             mixed_content_notes: Vec::new(),
@@ -1201,6 +1240,53 @@ impl WebFontStore {
         true
     }
 
+    /// The fonts the documents' `performance` is to be told of, taken: those
+    /// that no request of theirs brought.
+    pub(crate) fn take_ended_fonts(&mut self) -> Vec<EndedFont> {
+        std::mem::take(&mut self.ended_fonts)
+    }
+
+    /// `document`'s face, of a stylesheet that it may be told of, asked for
+    /// the font at `url` at `start`, over at `end` with `response`.
+    fn font_ended(
+        &mut self,
+        document: NodeId,
+        url: &str,
+        (start, end): (Instant, Instant),
+        response: Option<Box<dom::ResourceTiming>>,
+    ) {
+        if dom::EndedLoad::tells_of(url) {
+            self.ended_fonts.push(EndedFont {
+                document,
+                url: url.to_owned(),
+                start,
+                end,
+                response,
+            });
+        }
+    }
+
+    /// The response of request `request_id` came, or its load failed: what a
+    /// page may know of it, `response`, which the documents that waited for it
+    /// too are told.
+    pub(crate) fn response_came(
+        &mut self,
+        request_id: u64,
+        response: Option<Box<dom::ResourceTiming>>,
+        now: Instant,
+    ) {
+        let Some(key) = self.by_request.get(&request_id).cloned() else {
+            return;
+        };
+        let Some(entry) = self.entries.get_mut(&key) else {
+            return;
+        };
+        entry.response.clone_from(&response);
+        for (document, start) in std::mem::take(&mut entry.joined) {
+            self.font_ended(document, &key.url, (start, now), response.clone());
+        }
+    }
+
     /// Marks `request_id` as ready for off-thread decoding and returns its
     /// decode job identifier, or `None` if all waiters already went away.
     pub(crate) fn begin_decode(&mut self, request_id: u64) -> Option<u64> {
@@ -1611,6 +1697,7 @@ impl WebFontStore {
                     url,
                     referrer,
                     referrer_policy,
+                    origin_clean,
                 } => {
                     // W3C Upgrade Insecure Requests §4.1 before CSP (`font-src`)
                     // and Mixed Content Level 2 §4.3. Keep the pre-upgrade URL
@@ -1658,6 +1745,9 @@ impl WebFontStore {
                             let blocked = violations.iter().any(site::csp::Violation::blocks);
                             self.csp_violations.push((document, violations));
                             if blocked {
+                                if origin_clean {
+                                    self.font_ended(document, &url, (now, now), None);
+                                }
                                 continue;
                             }
                         }
@@ -1681,6 +1771,9 @@ impl WebFontStore {
                             url: page_url.clone(),
                             line: None,
                         });
+                        if origin_clean {
+                            self.font_ended(document, &url, (now, now), None);
+                        }
                         continue;
                     }
                     let key = FontCacheKey {
@@ -1688,10 +1781,29 @@ impl WebFontStore {
                         origin: origin.clone(),
                     };
                     if let Some(entry) = self.entries.get_mut(&key) {
-                        entry.refs.insert(document);
+                        // Told of once: as Chrome's documents each have what
+                        // they loaded.
+                        let told = entry.refs.insert(document) && origin_clean;
+                        if told
+                            && matches!(
+                                entry.state,
+                                CacheEntryState::Queued | CacheEntryState::Fetching { .. }
+                            )
+                        {
+                            entry.joined.push((document, now));
+                        }
+                        let here = told
+                            && matches!(
+                                entry.state,
+                                CacheEntryState::Decoding { .. } | CacheEntryState::Loaded(_)
+                            );
+                        let response = entry.response.clone().filter(|_| here);
                         match &entry.state {
                             CacheEntryState::Loaded(blob) => {
                                 let blob = blob.clone();
+                                if here {
+                                    self.font_ended(document, &key.url, (now, now), response);
+                                }
                                 if let Some(face) = self.face_mut(document, face_id) {
                                     face.state = FaceRuntimeState::Loaded {
                                         blob,
@@ -1716,6 +1828,9 @@ impl WebFontStore {
                                 if !entry.waiters.contains(&(document, face_id)) {
                                     entry.waiters.push((document, face_id));
                                 }
+                                if here {
+                                    self.font_ended(document, &key.url, (now, now), response);
+                                }
                             }
                         }
                     } else {
@@ -1728,6 +1843,8 @@ impl WebFontStore {
                                 waiters: vec![(document, face_id)],
                                 refs,
                                 requester: document,
+                                joined: Vec::new(),
+                                response: None,
                             },
                         );
                         self.queued_fetches.push(QueuedFontFetch {
@@ -1735,6 +1852,7 @@ impl WebFontStore {
                             key: key.clone(),
                             referrer,
                             referrer_policy,
+                            origin_clean,
                             upgrade_if_insecure,
                         });
                     }

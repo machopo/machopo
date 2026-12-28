@@ -208,8 +208,9 @@ fn a_backgrounds_request_is_asked_of_its_documents_policy() {
         let strict = document(cx, &[("img-src https://ok.test", Disposition::Enforce)]);
         let (free_id, strict_id) = (cx.node_id(free), cx.node_id(strict));
         // The other document's, loaded.
-        let none = dom::ReferrerPolicy::Default;
-        let ask = |url: &str, document| cx.background_image_with_policy(url, document, None, none);
+        let ask = |url: &str, document| {
+            cx.background_image_for(url, document, dom::BackgroundAsker::of_sheet(None))
+        };
         assert!(matches!(
             ask("https://example.test/bg.png", free_id),
             Ok(None)
@@ -945,11 +946,10 @@ fn mixed_content_images_autoupgrade_before_csp_and_respect_block_all_and_cors() 
     // 3. CSS background-image autoupgrades to https:// and `cached_image_for` finds it under http://.
     let doc_id = dom.read(|cx| cx.node_id(doc.get(cx.gc)));
     let bg_res = dom.mutate(|cx| {
-        cx.background_image_with_policy(
+        cx.background_image_for(
             "http://cdn.test/bg.png",
             doc_id,
-            None,
-            dom::ReferrerPolicy::Default,
+            dom::BackgroundAsker::of_sheet(None),
         )
     });
     assert!(matches!(bg_res, Ok(None)));
@@ -993,11 +993,10 @@ fn mixed_content_images_autoupgrade_before_csp_and_respect_block_all_and_cors() 
     });
     assert_eq!(fetched_urls(&dom), ["https://cdn.test/after-bamc.png"]);
     let bg_upgraded = dom.mutate(|cx| {
-        cx.background_image_with_policy(
+        cx.background_image_for(
             "http://cdn.test/bg-after-bamc.png",
             doc_id,
-            None,
-            dom::ReferrerPolicy::Default,
+            dom::BackgroundAsker::of_sheet(None),
         )
     });
     assert!(matches!(bg_upgraded, Ok(None)));
@@ -1155,11 +1154,10 @@ fn upgrade_insecure_requests_upgrades_subresources_reports_pre_upgrade_and_suppo
 
     // 2. CSS background-image upgrades, reports pre-upgrade URL, and `cached_image_for` finds it.
     let bg_res = dom.mutate(|cx| {
-        cx.background_image_with_policy(
+        cx.background_image_for(
             "http://cdn.test/bg.png",
             doc_id,
-            None,
-            dom::ReferrerPolicy::Default,
+            dom::BackgroundAsker::of_sheet(None),
         )
     });
     assert!(matches!(bg_res, Ok(None)));

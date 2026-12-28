@@ -76,6 +76,7 @@ mod renderer_sandbox_macos;
 #[cfg(windows)]
 mod renderer_sandbox_windows;
 mod resize_observers;
+mod resource_timing;
 mod scheduling;
 mod script;
 mod scroll_anchoring;

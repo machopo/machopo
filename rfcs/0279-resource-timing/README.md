@@ -1,8 +1,9 @@
 # RFC 0279：Resource Timing
 
 - 開始日期：2026-12-28
-- 狀態：👍 已接受：2026-12-28
+- 狀態：🚧 已排程：2026-12-28
 - 細節：`details.md`
+- 進度：`progress.md`
 
 [RFC 0278](../0278-html-css-dom-roadmap/README.md) 路線圖的 D1，也是它的第一份。
 
@@ -66,9 +67,14 @@ performance.onresourcetimingbufferfull = () => performance.clearResourceTimings(
 | 情況 | 有沒有 entry |
 | --- | --- |
 | `http:`、`https:` 的子資源，不管 status 是多少 | 有 |
-| 失敗的（DNS、CORS、ORB、Mixed Content、CSP 擋下的） | 有，只有開始和結束 |
+| 失敗的（DNS、CORS、ORB） | 有，只有開始和結束 |
+| 還沒送出就被擋下的（CSP、Mixed Content） | 有，開始和結束是同一刻；CSP 擋下的 `fetch()`、`sendBeacon()`、`<video>`、`<audio>` 沒有 |
+| 中途取消的 | 有，結束是取消的時刻；已經收到 header 的，時間和協定照給 |
+| body 收到一半斷掉或壞掉的 | 有，和成功的一樣，大小是收到的 |
+| `redirect: "manual"` 碰到轉址 | 有，只有開始和結束 |
+| `fetch()` 收到 header、body 沒人讀 | 有，body 從網路收完就有（Chrome 對 `no-store` 的回應要等有人讀） |
 | 從 HTTP 快取來的 | 有，`transferSize` 是 0，`deliveryType` 是 `"cache"`；問過伺服器還能用的（304）是 300 |
-| renderer 的圖片快取裡已經有的 | 每份文件第一次用到時一筆，之後沒有 |
+| renderer 裡別的文件已經載入、或正在載入的圖片和字型 | 每份文件第一次用到時一筆，之後沒有 |
 | `data:`、`blob:` | 沒有 |
 | 跨源、沒有 CORS 的樣式表裡抓的字型和圖片 | 沒有 |
 | iframe 的文件 | 有，算父文件的 |
@@ -79,8 +85,8 @@ performance.onresourcetimingbufferfull = () => performance.clearResourceTimings(
 
 `ResponseHead` 多兩個欄位（`crates/protocol/src/network.rs`）：
 
-- `timing_allow_passed: bool`：Fetch 的 TAO check 過了沒有。`net` 的 `Cors`（`crates/net/src/cors.rs`）本來就一跳一跳跟著轉址算 tainting，在同一個地方算：只要有一跳沒過就是沒過；`Timing-Allow-Origin` 有 `*` 或請求的 origin 就過，沒有這個 header 時 tainting 是 `Basic` 才過。origin 在跨源轉址之後變成 opaque 的，只有 `*` 能過。
-- `was_fetched_via_cache: bool` 換成三種的 `CacheState`（沒有用快取、直接用、驗證過）：現在直接用的和 304 之後用的都是 `true`，`transferSize` 分不出 0 和 300。DevTools 的 `fromDiskCache` 照舊從它算。
+- `timing_allow_passed: bool`：Fetch 的 TAO check 過了沒有。`net` 的 `Cors`（`crates/net/src/cors.rs`）本來就一跳一跳跟著轉址算 tainting，在同一個地方算：只要有一跳沒過就是沒過；`Timing-Allow-Origin` 有 `*` 或請求的 origin 就過，沒有這個 header 時 tainting 是 `Basic` 才過。origin 在跨源轉址之後變成 opaque 的，寫出來是 `null`，所以 `*` 或照字面寫的 `null` 能過（WPT 的 `opaque-origin.html`）。
+- `was_fetched_via_cache: bool` 換成三種的 `CacheState`（沒有用快取、直接用、驗證過）：原本直接用的和 304 之後用的都是 `true`，`transferSize` 分不出 0 和 300。用了快取的兩種帶著存著的 body 有多長，`encodedBodySize` 用它。DevTools 的 `fromDiskCache` 照舊從它算。
 
 `LoadTiming` 也多兩個時刻（「已決定的事項」第 3 條）：輪到這個請求的那一刻（`RequestGroups::acquire` 回來時），和 TLS 開始。TLS 開始由包住 rustls 的 session 儲存的那一層記進 `CONNECTING`，和現在記 DNS、連線的方法一樣（第 4 條）；儲存還是每個 `NetworkContext` 一份、最多 256 個主機。Navigation Timing 的 `requestStart`、`secureConnectionStart`，還有 DevTools 的 `sendStart`、`sslStart`、`sslEnd`（後兩個現在是 -1）都改用它們。
 
@@ -90,13 +96,17 @@ performance.onresourcetimingbufferfull = () => performance.clearResourceTimings(
 
 主執行緒的請求送出時都記在 `RequestUrls`（`crates/renderer/src/loader.rs`），多記四樣：送出的時刻（`startTime`，Chrome 也是 renderer 開始抓的時刻，不是 `net` 的）、`initiatorType`、哪一份文件、是不是擋住畫面。轉址時（`did_receive_redirect`）再記下最後一次轉址結束的時刻。
 
-請求結束的那幾條路（整份收完的、XHR 和 `fetch()` 串流的、媒體的、同步 XHR 的、失敗的）現在都會告訴 DevTools 的 `NetworkAgent::did_finish`。在同樣那幾個地方湊成一筆 `ResourceTiming` 交給 DOM。window 的同步 XHR 不經過 `RequestUrls`，自己記開始的時刻；`EventSource` 也不經過，放到第 2 段。
+`fetch()` 的結束是 body 從網路收完的那一刻，不管 script 讀了沒有，照規範，Firefox 和 WebKit 也是。那時 renderer 還沒拿到整個 body，不知道解開壓縮之後有多長，所以由 `net` 數，放進 `CompletionStatus` 的 `decoded_body_length`（Chromium 的 `URLLoaderCompletionStatus` 也有這個欄位）。跨源的 `no-cors` 的 `fetch()`，body 本來就不出 `net`：不取消，讓它載完，entry 才有真的結束時刻，HTTP 快取也才存得到。
 
-順序照 Blink：先加 entry，再讓元素拿到結果。所以 `load` 和 `error` 的 listener 裡已經查得到那一筆。
+請求結束的那幾條路（整份收完的、XHR 和 `fetch()` 串流的、媒體的、同步 XHR 的、失敗的、取消的）和告訴 DevTools 的 `NetworkAgent::did_finish`、`did_cancel` 是同樣那幾個地方，在那裡湊成一筆 `EndedLoad`（文件、網址、`ResourceTiming`）。同一個請求可能經過不只一條，第一個算數，所以由知道最多的那一條先說。window 的同步 XHR 不經過 `RequestUrls`，自己記開始的時刻；`EventSource` 也不經過，放到第 2 段。
+
+順序照 Blink：先加 entry，再讓元素拿到結果。所以 `load` 和 `error` 的 listener 裡已經查得到那一筆。有些請求是在 script 的呼叫裡結束的（`fetch()` 的 body 讀完、`abort()`、同步 XHR），那時只有 engine 碰得到 DOM，所以結束的先留在 `RequestUrls`，由有 DOM 的那一方拿去加：renderer 在通知 engine 之前，`dom_js` 在呼叫 host 回來之後。XHR 的 `abort()` 和逾時照 Blink 先取消再發事件，`ScriptHost::send_fetches` 讓排著的取消在發事件之前就送出去。
 
 `initiatorType` 只有開口要的那一端知道（同樣是圖片，可能是 `img`、`input`、`css` 或 SVG 的 `image`），所以由 DOM 送請求時帶著，不從 `RequestDestination` 猜。對照表在 `details.md`。
 
-沒過 TAO 的，在這裡就把時間、大小、協定清掉，DOM 拿不到。
+沒過 TAO 的，在這裡就把時間、大小、協定清掉，DOM 拿不到。跨源、沒有 CORS 的樣式表要的圖片和字型不加 entry：CSS 的 `url()` 帶著它的樣式表 script 讀不讀得到（Blink 的 `IsOriginClean`）。
+
+不經過請求的有三種，由知道的那一方自己加：圖片快取裡找到的（`dom` 的 `ImageCache`）、字型快取裡找到的（`WebFontStore`）、還沒送出就被 policy 擋下的。
 
 ### 3. DOM：entry 和 buffer
 
@@ -149,7 +159,7 @@ worker 的請求走自己的表（`worker_thread.rs` 的 `fetches`），欄位�
 - **由 `NetworkAgent` 產生 entry**：它已經有每個請求的開始和結束，但只在 DevTools 打開時才記，而且不知道 `initiatorType`。
 - **由 Browser 產生所有的 entry，送成一則新的訊息**：每個子資源多一則訊息，而且和回應的順序要另外保證（`load` 的 listener 裡要查得到）。只有 iframe 值得，因為父文件的 renderer 本來就不知道那次導覽。
 
-各成員在沒有值時的補法、`initiatorType` 的對照表、和 Chrome 不同的地方在 `details.md`。
+各成員在沒有值時的補法、`initiatorType` 的對照表在 `details.md`；和 Chrome 不同的地方在 `docs/limitations.md`。
 
 ## 先例
 

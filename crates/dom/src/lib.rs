@@ -249,9 +249,9 @@ pub use history::{
 pub use idle::{IdleCallback, IdleDeadline};
 pub use ids::{WindowNamed, id_table_changes_for_testing, id_walks};
 pub use image::{
-    Image, ImageCacheKey, ImageDecode, ImageEvent, ImageFetch, ImageForCanvas, ImageLoader,
-    ImageOriginKey, ImageRequestState, ImageState, ImageTaskAction, RefusedByPolicy, SvgImageRef,
-    SvgImageWatch,
+    BackgroundAsker, Image, ImageCacheKey, ImageDecode, ImageEvent, ImageFetch, ImageForCanvas,
+    ImageLoader, ImageOriginKey, ImageRequestState, ImageState, ImageTaskAction, RefusedByPolicy,
+    SvgImageRef, SvgImageWatch,
 };
 pub use indexed_db::{
     DomStringList, IdbContextData, IdbCursor, IdbCursorDir, IdbCursorState, IdbFactory, IdbIndex,
@@ -297,9 +297,10 @@ pub use navigator::{
 pub use numbers::{number_to_string, parse_float, parse_non_negative};
 pub use page::Page;
 pub use performance::{
-    NavigationMilestone, NavigationTiming, NavigationType, PerformanceData, PerformanceEntry,
-    PerformanceEntryType, PerformanceObserver, PerformanceObserverEntryList,
-    PerformanceObserverMode, PerformanceTiming, PerformanceTimingKind,
+    EndedLoad, NavigationMilestone, NavigationTiming, NavigationType, PerformanceData,
+    PerformanceEntry, PerformanceEntryType, PerformanceObserver, PerformanceObserverEntryList,
+    PerformanceObserverMode, PerformanceTiming, PerformanceTimingKind, ResourceDelivery,
+    ResourceInitiator, ResourceTiming,
 };
 pub use permissions_policy::PermissionsPolicy;
 pub use range::{BoundaryPoint, Range};

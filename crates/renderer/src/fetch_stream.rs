@@ -258,7 +258,8 @@ impl FetchStreamManager {
 
     /// Records `RendererMsg::ResourceComplete` for `stream_id`. Failed loads
     /// drop any unread `body_pipe` immediately so truncation or decode errors
-    /// surface without stalling behind incomplete data.
+    /// surface without stalling behind incomplete data. `on_finish` is told
+    /// now, not when script has read the body.
     pub(crate) fn on_complete(
         this: &Rc<RefCell<Self>>,
         stream_id: u64,
@@ -387,7 +388,7 @@ impl FetchStreamManager {
         stream_id: u64,
         status: CompletionStatus,
     ) -> (FetchCompleteOutcome, TerminalCallbacks) {
-        let (failed, ready, devtools_finished) = {
+        let (failed, ready, finished) = {
             let Some(entry) = self.active.get_mut(&stream_id) else {
                 return (FetchCompleteOutcome::Unknown, TerminalCallbacks::none());
             };
@@ -399,21 +400,26 @@ impl FetchStreamManager {
             entry.completion = CompletionState::Status(status);
             let ready = entry.pending_max.is_some()
                 && (failed || (entry.buffered.is_empty() && entry.body_pipe.is_none()));
-            let devtools_finished = if !ready && entry.drain_completed_for_devtools() {
-                entry
-                    .take_finished(stream_id)
-                    .map(|record| (Rc::clone(&self.on_finish), record))
-            } else {
-                None
-            };
-            (failed, ready, devtools_finished)
+            // The load is over whether script reads the body or not: what is
+            // left of it is in the pipe (Blink reads an ignored one to its end
+            // too, by its `BufferingBytesConsumer`). Only a record for
+            // DevTools waits for the body.
+            let finished =
+                if !ready && (!entry.record_for_devtools || entry.drain_completed_for_devtools()) {
+                    entry
+                        .take_finished(stream_id)
+                        .map(|record| (Rc::clone(&self.on_finish), record))
+                } else {
+                    None
+                };
+            (failed, ready, finished)
         };
         if !ready {
             return (
                 FetchCompleteOutcome::Deferred,
                 TerminalCallbacks {
                     cancel_id: None,
-                    finished: devtools_finished,
+                    finished,
                 },
             );
         }
@@ -463,7 +469,8 @@ mod tests {
             remote_address: None,
             protocol: "http/1.1".to_owned(),
             encoded_headers_length: 0,
-            was_fetched_via_cache: false,
+            cache_state: protocol::network::CacheState::NotCached,
+            timing_allow_passed: false,
             effective_referrer: None,
             permanent_redirect_url: None,
             activate_storage_access_load: false,
@@ -474,6 +481,7 @@ mod tests {
         CompletionStatus {
             error: None,
             encoded_body_length: 5,
+            decoded_body_length: 5,
             completion_time: TimeTicks::now(),
         }
     }
@@ -482,6 +490,7 @@ mod tests {
         CompletionStatus {
             error: Some(NetError::new(NetErrorCode::Failed, "truncated")),
             encoded_body_length: 2,
+            decoded_body_length: 2,
             completion_time: TimeTicks::now(),
         }
     }
@@ -518,7 +527,7 @@ mod tests {
                 Arc::new(|_| {}),
                 Box::new(|_, _| {}),
             );
-            let sink = crate::blob::RendererStreamSink::boxed(&blob_readers, &mgr);
+            let sink = crate::blob::RendererStreamSink::boxed(&blob_readers, &mgr, None);
             Self {
                 mgr,
                 sink,
@@ -609,6 +618,8 @@ mod tests {
             FetchStreamManager::on_complete(&h.mgr, 2, ok_status()),
             FetchCompleteOutcome::Deferred
         );
+        // It is over before script reads it, and only once.
+        assert_eq!(h.finished.borrow().len(), 1);
         assert_eq!(
             h.sink.pull_fetch_stream(2, 8),
             StreamPullResult::Chunk(b"abc".to_vec())

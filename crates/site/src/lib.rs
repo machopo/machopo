@@ -27,6 +27,7 @@ pub mod reporting;
 pub mod sandbox;
 pub mod sri;
 pub mod structured_headers;
+pub mod timing_allow_origin;
 pub mod user_agent;
 
 pub use permissions_policy::{PermissionsPolicy, PermissionsPolicyFeature};

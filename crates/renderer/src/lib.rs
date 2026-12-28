@@ -59,6 +59,7 @@ mod pending_user_input;
 mod port_bridge;
 mod relay_collector;
 mod render_thread;
+mod resource_timing;
 mod scroll;
 mod scroll_anchor;
 mod selection;

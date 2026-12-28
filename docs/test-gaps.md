@@ -202,6 +202,7 @@
 | 聲音的通道上被攻破的 renderer 送的東西沒有 fuzz（`browser` 的 fuzz 只走控制通道，會要到那條通道，但不在上面送） | 每一種壞的請求有 `audio` 的測試，解不開的訊息有 `browser` 的 `audio_service` 的；沒有試的是任意的先後 | 審查；`audio` 不能 panic（clippy 的 `unwrap_used` 那幾條） | 加進 `compromised_renderer_fuzz.rs`，拿著那一端送做出來的 `AudioHostRequest` |
 | `bindings` 和 rusty_v8 的 fork 讀 V8 的 heap 的 `unsafe`，在那裡被隨意改掉時（V8 的 sandbox 的假設）也只碰得到對的記憶體 | 改掉 V8 的 heap 要 V8 的測試用 API，一般編的 V8 沒有；知道有問題的四種各有測試（字串、wrapper 的 handle、context 的 slot、scavenge 的參照），新的 `unsafe` 沒有 | 審查，論證在 `crates/bindings/soundness.md` 的「V8 的 heap 不能相信（V8 的 sandbox）」；2026-12-27 另外用帶那個 API 的 V8 跑過隨機的攻擊頁，沒有越界 | 改了讀 V8 的 heap 的 `unsafe`、或換 V8 的分支時，再編一份那樣的 V8 跑一次 |
 | V8 的 sandbox 的位址不夠時，`bindings` 的 `sandbox_allocator` 一次少保留一半，太少就讓 V8 用自己的配置器；清空記憶體的 thread 要結束、剛好又有 buffer 還回來時，不會兩邊都以為對方會處理（`should_reclaim`、`reclaim` 的 `SeqCst`） | 前者要位址很少的系統；後者是兩個 thread 之間幾個指令的空隙，錯了也只是多留一點記憶體，到下一次有 buffer 還回來為止 | 審查 | 支援位址很少的平台時在那裡跑一次 |
+| 同步 XHR 沒有得到 Browser 的回答時照樣有 Resource Timing 的 entry（`renderer` 的 `render_thread/documents.rs` 的 `fetch_sync`，`failed` 那一條） | 只有請求送不出去、Browser 放掉它，或文件、renderer 正在結束時才走到：請求的每個欄位都有上限，所以送得出去，其他的時候頁面多半看不到了；連不上、斷掉的走另一條，有 `shell` 的 `resource_timing.rs` | 審查；拿掉時只少一筆 entry | 有了能讓 Browser 丟掉一個請求的測試 hook 時補 |
 
 ## 只做過手動確認
 

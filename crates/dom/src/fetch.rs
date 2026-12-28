@@ -280,6 +280,19 @@ pub struct FetchRequest {
     pub upgrade_if_insecure: bool,
 }
 
+impl FetchRequest {
+    /// What `performance` says asked for it.
+    pub fn resource_initiator(&self) -> crate::ResourceInitiator {
+        if self.is_xhr {
+            crate::ResourceInitiator::XmlHttpRequest
+        } else if self.is_beacon {
+            crate::ResourceInitiator::Beacon
+        } else {
+            crate::ResourceInitiator::Fetch
+        }
+    }
+}
+
 /// What the host is to do with `fetch()`'s requests, in order: the DOM's
 /// queue, which the engine takes (`Cx::take_fetch_requests`).
 #[derive(Debug, Clone, PartialEq, Eq)]

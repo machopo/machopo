@@ -399,7 +399,7 @@ fn hsts_include_subdomains_max_age_zero_cache_plaintext_401_and_clear_site_data(
     cached_req.mode = RequestMode::Navigate;
     cached_req.trusted = Some(main_nav_trusted(None));
     let first = fetch_sync(&network, cached_req.clone(), LoadOptions::default()).unwrap();
-    assert!(!first.head.was_fetched_via_cache);
+    assert!(!first.head.cache_state.is_cached());
 
     let mut sub_req = ResourceRequest::try_new(
         format!("http://www1.web-platform.test:{https_port}/sub"),
@@ -454,7 +454,7 @@ fn hsts_include_subdomains_max_age_zero_cache_plaintext_401_and_clear_site_data(
     // `max-age=0`, then re-fetch `/cached-sts` from HTTP cache: the cached
     // response (`from_cache == true`) must NOT resurrect HSTS!
     let fresh = fetch_sync(&network, cached_req.clone(), LoadOptions::default()).unwrap();
-    assert!(!fresh.head.was_fetched_via_cache);
+    assert!(!fresh.head.cache_state.is_cached());
 
     let mut disable_req = ResourceRequest::try_new(
         https.url_for_host("web-platform.test", "/disable"),
@@ -466,7 +466,7 @@ fn hsts_include_subdomains_max_age_zero_cache_plaintext_401_and_clear_site_data(
     assert!(fetch_sync(&network, disable_req, LoadOptions::default()).is_ok());
 
     let from_cache = fetch_sync(&network, cached_req, LoadOptions::default()).unwrap();
-    assert!(from_cache.head.was_fetched_via_cache);
+    assert!(from_cache.head.cache_state.is_cached());
 
     // HSTS must remain disabled (request hits plain HTTP server cleanly).
     assert_eq!(

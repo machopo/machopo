@@ -417,19 +417,22 @@ fn http_cache_respects_vary_referer_and_reports_current_effective_referrer() {
         !load(&network, make("/vary", &ref_one))
             .unwrap()
             .head
-            .was_fetched_via_cache
+            .cache_state
+            .is_cached()
     );
     assert!(
         load(&network, make("/vary", &ref_one))
             .unwrap()
             .head
-            .was_fetched_via_cache
+            .cache_state
+            .is_cached()
     );
     assert!(
         !load(&network, make("/vary", &ref_two))
             .unwrap()
             .head
-            .was_fetched_via_cache
+            .cache_state
+            .is_cached()
     );
     assert_eq!(
         server
@@ -443,8 +446,8 @@ fn http_cache_respects_vary_referer_and_reports_current_effective_referrer() {
     // Without `Vary: Referer`, the second fetch hits cache yet reports `ref_two`.
     let first = load(&network, make("/plain", &ref_one)).unwrap();
     let second = load(&network, make("/plain", &ref_two)).unwrap();
-    assert!(!first.head.was_fetched_via_cache);
-    assert!(second.head.was_fetched_via_cache);
+    assert!(!first.head.cache_state.is_cached());
+    assert!(second.head.cache_state.is_cached());
     assert_eq!(
         second.head.effective_referrer.as_deref(),
         Some(ref_two.as_str())

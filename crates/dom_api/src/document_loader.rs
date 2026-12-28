@@ -830,7 +830,11 @@ pub fn sheet_fetched(
         } else {
             site::ReferrerPolicy::Default
         };
-        Some(css::UrlContext::new(url, &referrer).with_referrer_policy(policy))
+        Some(
+            css::UrlContext::new(url, &referrer)
+                .with_referrer_policy(policy)
+                .with_origin_clean(origin_clean),
+        )
     });
     let contents = std::sync::Arc::new(css::StyleSheetContents::parse(
         css.as_deref().unwrap_or_default(),
@@ -993,14 +997,13 @@ fn stopped_at_script<P: ParserScripts + ?Sized>(
             crate::prepare_script(cx, script)
         };
         let queued = match &prepared {
-            Prepared::Blocking(request) | Prepared::Defer(request) => {
-                Some((request.clone(), false))
-            }
-            Prepared::Wasm(request) => Some((request.clone(), true)),
+            Prepared::Blocking(request) => Some((request, false, true)),
+            Prepared::Defer(request) => Some((request, false, false)),
+            Prepared::Wasm(request) => Some((request, true, false)),
             _ => None,
         };
-        if let Some((request, wasm)) = queued {
-            cx.queue_parser_script(script, request, wasm);
+        if let Some((request, wasm, blocks_parser)) = queued {
+            cx.queue_parser_script(script, request.clone(), wasm, blocks_parser);
         }
         prepared
     });

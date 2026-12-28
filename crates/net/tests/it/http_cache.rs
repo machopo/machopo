@@ -11,8 +11,8 @@ use ipc::data_pipe;
 use net::test_server::{Gate, Route, TestServer, Unanswered};
 use net::{AtRedirects, LoadHandle, NetworkContext, NetworkContextParams, UrlLoaderClient};
 use protocol::network::{
-    CompletionStatus, LoadFlags, LoadResult, NetErrorCode, RedirectInfo, RequestDestination,
-    ResourceRequest, ResponseHead, TrustedParams,
+    CacheState, CompletionStatus, LoadFlags, LoadResult, NetErrorCode, RedirectInfo,
+    RequestDestination, ResourceRequest, ResponseHead, TrustedParams,
 };
 
 mod parts;
@@ -99,6 +99,7 @@ fn a_fresh_response_answers_without_the_network() {
     assert_eq!(again.head.status, 200);
     // Nothing came over the network.
     assert_eq!(again.encoded_body_length, 0);
+    assert_eq!(again.head.cache_state, CacheState::Local { body_length: 6 });
     assert_eq!(hits(&server, "/i"), 1);
 }
 
@@ -142,20 +143,34 @@ fn no_store_and_nothing_to_go_by_go_to_the_network() {
 
 #[test]
 fn a_stale_one_is_validated_and_a_304_answers_with_it() {
-    let server = server(&[(
-        "/i",
-        Route::ok("image/png", "pixels")
-            .with_header("Cache-Control", "no-cache")
-            .with_header("ETag", "\"v1\"")
-            .with_header("Last-Modified", "Mon, 01 Jan 2024 00:00:00 GMT")
-            .revalidated(),
-    )]);
+    let route = Route::ok("image/png", "pixels")
+        .with_header("Cache-Control", "no-cache")
+        .with_header("ETag", "\"v1\"")
+        .with_header("Last-Modified", "Mon, 01 Jan 2024 00:00:00 GMT")
+        .revalidated();
+    let server = server(&[("/i", route.clone())]);
     let network = network();
-    body(&network, image(&server.url("/i")));
+    let first = load(&network, image(&server.url("/i"))).expect("it loads");
+    assert_eq!(first.head.cache_state, CacheState::NotCached);
+    let wait = Duration::from_millis(100);
+    server.serve("/i", route.with_delay(wait));
     let again = load(&network, image(&server.url("/i"))).expect("it loads");
     assert_eq!(again.head.status, 200);
     assert_eq!(again.body.to_vec(), b"pixels");
     assert_eq!(hits(&server, "/i"), 2);
+    // From the cache, but as long after its request as the server took.
+    assert_eq!(
+        again.head.cache_state,
+        CacheState::Validated { body_length: 6 }
+    );
+    let timing = again.head.timing.unwrap();
+    assert!(
+        timing
+            .receive_headers_end
+            .saturating_since(timing.request_start)
+            >= wait,
+        "{timing:?}"
+    );
     assert_eq!(
         sent(&server, "/i", 1, "if-none-match").as_deref(),
         Some("\"v1\"")
@@ -1289,13 +1304,13 @@ fn a_cache_on_disk_answers_after_a_restart() {
     let dir = scratch("restart");
     let network = on_disk(&dir, 0);
     let first = load(&network, image(&server.url("/i"))).unwrap();
-    assert!(!first.head.was_fetched_via_cache);
+    assert!(!first.head.cache_state.is_cached());
     // The folder is made, with the database in it.
     assert!(dir.join("Cache").is_file());
     drop(network);
     let network = on_disk(&dir, 0);
     let again = load(&network, image(&server.url("/i"))).unwrap();
-    assert!(again.head.was_fetched_via_cache);
+    assert!(again.head.cache_state.is_cached());
     assert_eq!(again.body.to_vec(), b"pixels");
     assert_eq!(hits(&server, "/i"), 1);
     // Another partition's isn't it.

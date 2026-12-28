@@ -821,7 +821,8 @@ mod tests {
                 remote_address: None,
                 protocol: "http/1.1".into(),
                 encoded_headers_length: 10,
-                was_fetched_via_cache: false,
+                cache_state: protocol::network::CacheState::NotCached,
+                timing_allow_passed: false,
                 effective_referrer: None,
                 permanent_redirect_url: None,
                 activate_storage_access_load: false,
@@ -1066,6 +1067,7 @@ mod tests {
             status: 200,
             status_text: "OK".into(),
             encoded_headers_length: 10,
+            cache_state: protocol::network::CacheState::NotCached,
             timing: None,
             redirects: protocol::renderer::RedirectSummary::default(),
             protocol: "http/1.1".into(),
@@ -1073,6 +1075,7 @@ mod tests {
             end: Some(protocol::network::CompletionStatus {
                 error: error.map(|code| NetError::new(code, "")),
                 encoded_body_length: 4,
+                decoded_body_length: 4,
                 completion_time: TimeTicks::now(),
             }),
         }

@@ -134,7 +134,8 @@ impl<T> OriginBound<T> {
 struct RedirectHopRecord {
     origin: Option<url::Origin>,
     timing: Option<LoadTiming>,
-    timing_allow_origin: Option<String>,
+    /// Its headers named `Timing-Allow-Origin`.
+    timing_allow_origin: Vec<(String, String)>,
 }
 
 /// Ordered redirect hops recorded during a navigation (Chromium's
@@ -155,8 +156,9 @@ impl RedirectChain {
                 .response
                 .headers
                 .iter()
-                .find(|(name, _)| name == "timing-allow-origin")
-                .map(|(_, value)| value.clone()),
+                .filter(|(name, _)| name == "timing-allow-origin")
+                .cloned()
+                .collect(),
         );
     }
 
@@ -164,7 +166,7 @@ impl RedirectChain {
         &mut self,
         url: &str,
         timing: Option<LoadTiming>,
-        timing_allow_origin: Option<String>,
+        timing_allow_origin: Vec<(String, String)>,
     ) {
         let origin = url::Url::parse(url).ok().map(|parsed| parsed.origin());
         self.hops.push(RedirectHopRecord {
@@ -203,14 +205,10 @@ impl RedirectChain {
         let destination_header =
             (!no_referrer && destination.is_tuple()).then(|| destination.ascii_serialization());
         let opted_in = |hop: &RedirectHopRecord| {
-            hop.timing_allow_origin.as_deref().is_some_and(|values| {
-                values.split(',').map(str::trim).any(|value| {
-                    value == "*"
-                        || destination_header
-                            .as_deref()
-                            .is_some_and(|expected| value == expected)
-                })
-            })
+            site::timing_allow_origin::allows(
+                &hop.timing_allow_origin,
+                destination_header.as_deref(),
+            )
         };
         let exposed = all_same_origin || self.hops.iter().all(opted_in);
         if !exposed {
@@ -292,7 +290,8 @@ mod tests {
             remote_address: None,
             protocol: "http/1.1".to_owned(),
             encoded_headers_length: 0,
-            was_fetched_via_cache: false,
+            cache_state: protocol::network::CacheState::NotCached,
+            timing_allow_passed: false,
             effective_referrer: None,
             permanent_redirect_url: None,
             activate_storage_access_load: false,
@@ -310,6 +309,8 @@ mod tests {
             request_start: tick(base, start_ms),
             dns: None,
             connect: None,
+            ssl_start: None,
+            send_start: tick(base, start_ms),
             receive_headers_end: tick(base, end_ms),
             response_end: tick(base, end_ms),
         }

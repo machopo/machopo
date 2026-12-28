@@ -548,7 +548,7 @@ fn storage_listeners_and_scripts_microtask_bits_are_precise() {
             match mode {
                 0 => cx.queue_script(script, req, false),
                 1 => {
-                    let _ = cx.queue_parser_script(script, req, false);
+                    let _ = cx.queue_parser_script(script, req, false, false);
                 }
                 _ => {
                     let _ = cx.queue_module_fetch(

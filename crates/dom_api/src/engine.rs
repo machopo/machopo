@@ -104,16 +104,17 @@ pub trait LoadSink {
     fn cancel_fetch(&mut self, request_id: u64);
 
     /// `request`, of `frame`'s realm's `fetch()`, which its document's
-    /// Content Security Policy refused: never sent, the host gives a
-    /// network error back in a task of its own, as for one that went
-    /// nowhere. Nothing by default.
+    /// Content Security Policy refused: never sent from `origin`, the host
+    /// gives a network error back in a task of its own, as for one that
+    /// went nowhere. Nothing by default.
     fn refuse_fetch(
         &mut self,
         frame: crate::FrameId,
         request: &dom::FetchRequest,
         reason: dom::RefusalReason,
+        origin: &FetchOrigin,
     ) {
-        let _ = (frame, request, reason);
+        let _ = (frame, request, reason, origin);
     }
 
     /// Performs a synchronous `XMLHttpRequest` fetch on behalf of `frame`,
@@ -188,17 +189,18 @@ pub trait LoadSink {
 
     /// The request for `url`, a script's or a `<link>`'s sheet's of
     /// `document` (`frame`'s), which its document's Content Security
-    /// Policy refused: never sent, it fails as one the browser refused
-    /// would, in a task of its own: its request's number, by which it
-    /// fails. None by default.
+    /// Policy refused: never sent from `origin`, it fails as one the
+    /// browser refused would, in a task of its own: its request's number,
+    /// by which it fails. None by default.
     fn refuse_subresource(
         &mut self,
         frame: crate::FrameId,
         document: dom::NodeId,
         url: &str,
         reason: dom::RefusalReason,
+        origin: &FetchOrigin,
     ) -> Option<u64> {
-        let _ = (frame, document, url, reason);
+        let _ = (frame, document, url, reason, origin);
         None
     }
 
@@ -1032,6 +1034,11 @@ pub struct FetchOrigin {
     /// Whether `ResourceRequest::upgrade_if_insecure` must be set so `net`
     /// upgrades subsequent insecure HTTP redirect hops.
     pub upgrade_if_insecure: bool,
+    /// What the document's `performance` says asked for it; none for a
+    /// load it doesn't tell of.
+    pub resource_initiator: Option<dom::ResourceInitiator>,
+    /// Whether nothing of the document is rendered until it has come.
+    pub render_blocking: bool,
 }
 
 /// The frame a document's load goes from, as an engine finds it for the
@@ -1055,8 +1062,18 @@ pub(crate) fn load_origin(
     frame_document: Option<&dom::NodeRoot>,
     initiator: &dom::LoadInitiator,
 ) -> (FetchOrigin, Option<String>) {
-    let (loader, document_url, request_origin, parser_line, cache_mode) = dom.read(|cx| {
+    let (loader, document_url, request_origin, parser_line, cache_mode, asker) = dom.read(|cx| {
         let node = cx.node_by_id(document);
+        let asker = match initiator {
+            dom::LoadInitiator::Element(element) => cx
+                .node_by_id(*element)
+                .map_or(dom::ResourceInitiator::Other, |at| cx.element_initiator(at)),
+            dom::LoadInitiator::Stylesheet(_) => dom::ResourceInitiator::Css,
+            // A script, which `send_script_fetches` says it is.
+            dom::LoadInitiator::Script(_)
+            | dom::LoadInitiator::Import(_)
+            | dom::LoadInitiator::Other => dom::ResourceInitiator::Other,
+        };
         let node_origin = node.and_then(|node| crate::origin(cx, node));
         let loader = node
             .and_then(|node| cx.document_loader(node))
@@ -1101,6 +1118,7 @@ pub(crate) fn load_origin(
             parser_line,
             node.map(|node| cx.subresource_cache_mode(node))
                 .unwrap_or_default(),
+            asker,
         )
     });
     let stack = match initiator {
@@ -1128,6 +1146,8 @@ pub(crate) fn load_origin(
         referrer: None,
         referrer_policy: protocol::network::ReferrerPolicy::Default,
         upgrade_if_insecure: false,
+        resource_initiator: Some(asker),
+        render_blocking: false,
     };
     (origin, request_origin)
 }

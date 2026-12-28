@@ -386,6 +386,7 @@ fn a_compressed_body_comes_decoded_as_it_arrives() {
     let status = complete(&events);
     assert_eq!(status.error, None);
     assert_eq!(status.encoded_body_length, gzipped.len() as u64);
+    assert_eq!(status.decoded_body_length, text.len() as u64);
 }
 
 #[test]

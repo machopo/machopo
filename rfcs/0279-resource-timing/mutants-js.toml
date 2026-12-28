@@ -1,0 +1,152 @@
+# The buffer of `resource` entries, by script.
+test = ["cargo", "test", "-q", "-p", "dom_js", "--test", "it", "performance::"]
+timeout = 600
+
+[[mutant]]
+name = "buffer: no limit"
+file = "crates/dom/src/performance.rs"
+from = '''data.resource_limit.get().saturating_sub(len)'''
+to = '''usize::MAX - data.resource_limit.get().min(len)'''
+
+[[mutant]]
+name = "buffer: one too many"
+file = "crates/dom/src/performance.rs"
+from = '''data.resource_limit.get().saturating_sub(len)'''
+to = '''(data.resource_limit.get() + 1).saturating_sub(len)'''
+
+[[mutant]]
+name = "buffer: in it while others wait"
+file = "crates/dom/src/performance.rs"
+from = '''if !pending && self.resource_buffer_room(data) > 0 {'''
+to = '''if self.resource_buffer_room(data) > 0 {'''
+
+[[mutant]]
+name = "buffer: dropped, not waiting"
+file = "crates/dom/src/performance.rs"
+from = '''self.push_entry(&data.into_ref().excess_resources, entry);'''
+to = ''''''
+
+[[mutant]]
+name = "buffer: none counted dropped"
+file = "crates/dom/src/performance.rs"
+from = '''.set(data.dropped_resources.get().saturating_add(1));'''
+to = '''.set(data.dropped_resources.get());'''
+
+[[mutant]]
+name = "buffer: the page is never told"
+file = "crates/dom/src/performance.rs"
+from = '''let action = crate::window::RESOURCE_TIMING_BUFFER_FULL;
+                self.push_target_task(context, performance, action, 0);'''
+to = '''let _ = (context, performance);'''
+
+[[mutant]]
+name = "buffer: a task for each"
+file = "crates/dom/src/performance.rs"
+from = '''data.buffer_full_pending.set(true);'''
+to = ''''''
+
+[[mutant]]
+name = "buffer: all moved"
+file = "crates/dom/src/performance.rs"
+from = '''let moved = self.resource_buffer_room(data).min(excess.len());'''
+to = '''let moved = excess.len();'''
+
+[[mutant]]
+name = "buffer: the newest first"
+file = "crates/dom/src/performance.rs"
+from = '''if at < moved {'''
+to = '''if excess.len() - 1 - at < moved {'''
+
+[[mutant]]
+name = "buffer: the rest is lost at once"
+file = "crates/dom/src/performance.rs"
+from = '''data.excess_resources.set(self.gc, Some(rest));'''
+to = '''let _ = rest;
+        data.excess_resources.set(self.gc, None);'''
+
+[[mutant]]
+name = "buffer: what still waits is kept"
+file = "crates/dom/src/performance.rs"
+from = '''data.excess_resources.set(self.gc, None);
+        data.buffer_full_pending.set(false);'''
+to = '''data.buffer_full_pending.set(false);'''
+
+[[mutant]]
+name = "buffer: pending for ever"
+file = "crates/dom/src/performance.rs"
+from = '''data.excess_resources.set(self.gc, None);
+        data.buffer_full_pending.set(false);'''
+to = '''data.excess_resources.set(self.gc, None);'''
+
+[[mutant]]
+name = "buffer: every observer is told of the dropped"
+file = "crates/dom/src/performance.rs"
+from = '''if self.performance_observer_observes(observer, PerformanceEntryType::Resource) {'''
+to = '''if self.performance_observer_observes(observer, PerformanceEntryType::Resource) || true {'''
+
+[[mutant]]
+name = "buffer: the limit is not set"
+file = "crates/dom/src/performance.rs"
+from = '''self.performance_data(performance).resource_limit.set(size);'''
+to = '''let _ = (performance, size);'''
+
+[[mutant]]
+name = "buffer: clear does nothing"
+file = "crates/dom_api/src/performance.rs"
+from = '''cx.clear_resource_entries(this);'''
+to = '''let _ = (cx, this);'''
+
+[[mutant]]
+name = "entries: only the marks"
+file = "crates/dom/src/performance.rs"
+from = '''[&data.entries, &data.resources]'''
+to = '''[&data.entries, &data.entries]'''
+
+[[mutant]]
+name = "event: fired with room"
+file = "crates/dom_api/src/performance.rs"
+from = '''        if is_full {
+            crate::event_target'''
+to = '''        if is_full || true {
+            crate::event_target'''
+
+[[mutant]]
+name = "event: once"
+file = "crates/dom_api/src/performance.rs"
+from = '''        if after >= before {'''
+to = '''        if after <= before {'''
+
+[[mutant]]
+name = "event: for ever"
+file = "crates/dom_api/src/performance.rs"
+from = '''        if after >= before {'''
+to = '''        if after > before {'''
+
+[[mutant]]
+name = "event: bubbles"
+file = "crates/dom_api/src/performance.rs"
+from = '''dom::names::event::RESOURCETIMINGBUFFERFULL,
+                false,
+                false,'''
+to = '''dom::names::event::RESOURCETIMINGBUFFERFULL,
+                true,
+                false,'''
+
+[[mutant]]
+name = "observers are not told"
+file = "crates/dom_api/src/performance.rs"
+from = '''    queue_to_observers(cx, performance, entry);
+    cx.add_resource_entry'''
+to = '''    cx.add_resource_entry'''
+
+[[mutant]]
+name = "dropped is always 0"
+file = "crates/dom_api/src/performance.rs"
+from = '''.then(|| cx.dropped_performance_entries(performance.get(cx.gc), observer));'''
+to = '''.then_some(0);'''
+
+[[mutant]]
+name = "duration from the origin"
+file = "crates/dom_api/src/performance.rs"
+from = '''(coarse(end) - start_time).max(0.0)'''
+to = '''coarse(end).max(0.0)'''

@@ -127,6 +127,10 @@ impl<'s> ScriptHost for Host<'_, '_, 's, '_> {
     type Lifecycle = std::convert::Infallible;
     type Engine = crate::frames::V8Frames;
 
+    fn send_fetches(&mut self) {
+        crate::frames::send_fetches(self.scope);
+    }
+
     fn with_frames<R>(
         &mut self,
         f: impl FnOnce(&mut crate::frames::Frames, &mut dom::Dom) -> R,

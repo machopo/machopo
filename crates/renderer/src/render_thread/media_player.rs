@@ -44,6 +44,7 @@ use site::mixed_content::ResourceKind;
 use super::media_source::PagePlayer;
 use crate::compositing::ShownVideo;
 use crate::loader::RequestUrls;
+use crate::resource_timing::LoadEnd;
 use crate::task_queue::MainThreadScheduler;
 use crate::video_decoder::GpuVideoDecoders;
 use crate::video_output::VideoOutput;
@@ -600,9 +601,7 @@ impl FilePlayer {
         } else {
             return Err(head);
         }
-        if self.request.network_agent.enabled() {
-            *self.head.borrow_mut() = Some(head);
-        }
+        *self.head.borrow_mut() = Some(head);
         Ok(())
     }
 
@@ -637,7 +636,8 @@ impl FilePlayer {
         self.respond_end(false);
     }
 
-    /// The response's head, once, if DevTools are to be told how it ends.
+    /// The head of its last request's response, once: for whoever is told how
+    /// that ends.
     pub(super) fn take_head(&self) -> Option<Box<ResponseHead>> {
         self.head.borrow_mut().take()
     }
@@ -696,6 +696,9 @@ impl FilePlayer {
         // with it.
         let id = self.request_id.get();
         if self.request.request_urls.owner(id).is_some() {
+            let head = self.take_head();
+            let end = LoadEnd::stopped(head.as_deref());
+            self.request.request_urls.ended(id, &end);
             super::documents::cancel_request(
                 &self.request.to_browser,
                 &self.request.network_agent,
@@ -1225,7 +1228,7 @@ pub(super) mod tests {
         ) -> Box<dyn dom::MediaPlayer> {
             let load = load(preload, is_video, false);
             let local_root = LocalFrameToken([1; 16]);
-            self.request_urls.sent_by_sink(id, local_root, true);
+            self.request_urls.sent_by_sink(id, local_root, true, None);
             let (request, scheduler) = ((self.request)(), &self.receiver.scheduler);
             self.players
                 .create(&load, (id, local_root), request, scheduler)
@@ -1287,7 +1290,7 @@ pub(super) mod tests {
             while self.next().0 != MediaEvent::Wanted {}
             let request = self.players.ask_again(&self.file(1), id).unwrap();
             self.request_urls
-                .sent_by_sink(id, LocalFrameToken([1; 16]), true);
+                .sent_by_sink(id, LocalFrameToken([1; 16]), true, None);
             (request.url.as_str().to_owned(), request.headers)
         }
 

@@ -30,10 +30,14 @@
 use std::cell::Cell;
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::Instant;
 
 use elise::{External, Gc, GcObject, HeapVector, Member, Persistent};
 
-use crate::{Cx, Dom, NodeId, NodeRef, QualifiedName, ScriptCors, names, sites};
+use crate::{
+    Cx, Dom, EndedLoad, NodeId, NodeRef, QualifiedName, ResourceInitiator, ResourceTiming,
+    ScriptCors, names, sites,
+};
 
 /// The origin component of [`ImageCacheKey`]: tuple origins share entries
 /// across same-origin documents in the same `Dom`, while opaque origins and
@@ -345,6 +349,14 @@ pub(crate) struct ImageCache {
     /// the image keeps it still, along with its own `origin_clean` flag.
     users: HashMap<ImageCacheKey, Vec<NodeId>>,
     fetches: Vec<ImageFetch>,
+    /// The documents that use an image entry another document's request is
+    /// loading, with what in each asked for it and when, on the clock of
+    /// their time origins: told of the load as it ends.
+    joined: HashMap<ImageCacheKey, Vec<(NodeId, ResourceInitiator, Instant)>>,
+    /// The loads that are over without the host having sent any, for the
+    /// documents' `performance` (`Cx::take_ended_image_loads`): of images
+    /// a document found here, or its policy refused.
+    ended: Vec<EndedLoad>,
     /// The image entries loading for a background, with the documents
     /// whose backgrounds wait for each: their load waits for them (an
     /// element's request delays it by its count instead), and one no such
@@ -358,11 +370,40 @@ pub(crate) struct ImageCache {
 }
 
 impl ImageCache {
-    /// `document` uses the image at `key` (once).
-    fn use_image(&mut self, key: &ImageCacheKey, document: NodeId) {
+    /// `document` uses the image at `key` (once): whether it didn't yet.
+    fn use_image(&mut self, key: &ImageCacheKey, document: NodeId) -> bool {
         let documents = self.users.entry(key.clone()).or_default();
-        if !documents.contains(&document) {
+        let first = !documents.contains(&document);
+        if first {
             documents.push(document);
+        }
+        first
+    }
+
+    /// `initiator`, of `document`, which didn't use the image at `key` yet,
+    /// found it here at `now`: a load of the document's too (Blink's
+    /// `ResourceFetcher::DidLoadResourceFromMemoryCache`), over at once,
+    /// or as the request it is loading by ends.
+    fn found_by(
+        &mut self,
+        key: &ImageCacheKey,
+        document: NodeId,
+        initiator: ResourceInitiator,
+        now: Instant,
+    ) {
+        if !EndedLoad::tells_of(&key.url) {
+            return;
+        }
+        match self.entries.get(key) {
+            Some(CacheEntry::Loading(_)) => {
+                let joined = self.joined.entry(key.clone()).or_default();
+                joined.push((document, initiator, now));
+            }
+            Some(CacheEntry::Loaded(.., response)) => {
+                let ended = EndedLoad::unknown(document, key.url.clone(), initiator, now, now);
+                self.ended.push(ended.found_as(response.as_deref()));
+            }
+            None => {}
         }
     }
 
@@ -386,8 +427,9 @@ impl ImageCache {
 enum CacheEntry {
     /// Fetching: the elements whose requests wait for it, by id.
     Loading(Vec<NodeId>),
-    /// Decoded image together with whether it is origin-clean for `key.origin`.
-    Loaded(Image, bool),
+    /// Decoded image together with whether it is origin-clean for `key.origin`,
+    /// and what its response was, as `Cx::image_fetched_as` was told.
+    Loaded(Image, bool, Option<Box<ResourceTiming>>),
 }
 
 /// The document's Content Security Policy refused a request: it isn't
@@ -405,12 +447,44 @@ pub struct ImageFetch {
     pub key: ImageCacheKey,
     pub document: NodeId,
     pub initiator: crate::LoadInitiator,
+    /// Whether the document's `performance` tells of it
+    /// (`BackgroundAsker::told`).
+    pub told: bool,
     /// Snapshotted referrer policy (`<img>`'s `referrerpolicy` falling back to
     /// its document's policy; `Default` for stylesheet background images).
     pub referrer_policy: crate::ReferrerPolicy,
     /// Whether `ResourceRequest::upgrade_if_insecure` must be set so `net`
     /// upgrades insecure redirect hops.
     pub upgrade_if_insecure: bool,
+}
+
+/// Who asks for a background's image (`Cx::background_image_for`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BackgroundAsker {
+    /// Its stylesheet; or the element, for an attribute of its
+    /// (`<body background>`).
+    pub initiator: crate::LoadInitiator,
+    /// `Default` inherits the document's policy; external HTTP(S)
+    /// stylesheets pass their own resolved non-default policy.
+    pub referrer_policy: crate::ReferrerPolicy,
+    /// Whether the document's `performance` tells of it: not of what a
+    /// sheet script may not read asks for (Blink's
+    /// `FetchParameters::SetFromOriginDirtyStyleSheet`).
+    pub told: bool,
+}
+
+impl BackgroundAsker {
+    /// The stylesheet at `url` (none: no one in particular), which script
+    /// may read.
+    pub fn of_sheet(url: Option<&Arc<str>>) -> Self {
+        Self {
+            initiator: url.map_or(crate::LoadInitiator::Other, |url| {
+                crate::LoadInitiator::Stylesheet(url.clone())
+            }),
+            referrer_policy: crate::ReferrerPolicy::Default,
+            told: true,
+        }
+    }
 }
 
 /// What an element's image task does (`Cx::queue_image_task`).
@@ -1157,7 +1231,7 @@ impl<'gc> Cx<'_, 'gc> {
     /// `key`, if loaded.
     fn available_image(&self, key: &ImageCacheKey) -> Option<(Image, bool)> {
         match self.changes.images.borrow().entries.get(key)? {
-            CacheEntry::Loaded(image, origin_clean) => Some((image.clone(), *origin_clean)),
+            CacheEntry::Loaded(image, origin_clean, _) => Some((image.clone(), *origin_clean)),
             CacheEntry::Loading(_) => None,
         }
     }
@@ -1171,7 +1245,11 @@ impl<'gc> Cx<'_, 'gc> {
     ) -> Option<(Image, bool)> {
         let entry = self.available_image(key)?;
         let document = self.node_id(self.document_of(element));
-        self.changes.images.borrow_mut().use_image(key, document);
+        let mut cache = self.changes.images.borrow_mut();
+        if cache.use_image(key, document) {
+            let initiator = self.element_initiator(element);
+            cache.found_by(key, document, initiator, Instant::now());
+        }
         Some(entry)
     }
 
@@ -1185,6 +1263,7 @@ impl<'gc> Cx<'_, 'gc> {
         let ImageCache {
             entries,
             users,
+            joined,
             backgrounds,
             animated_frames,
             ..
@@ -1206,6 +1285,10 @@ impl<'gc> Cx<'_, 'gc> {
                 entries.remove(key);
             }
             false
+        });
+        joined.retain(|_, documents| {
+            documents.retain(|&(user, ..)| user != id);
+            !documents.is_empty()
         });
         // Its backgrounds wait no more, nor does a load for them.
         backgrounds.retain(|_, documents| {
@@ -1274,6 +1357,7 @@ impl<'gc> Cx<'_, 'gc> {
             {
                 let mut cache = self.changes.images.borrow_mut();
                 cache.entries.remove(&key);
+                cache.joined.remove(&key);
                 cache.backgrounds.remove(&key);
                 cache.fetches.retain(|fetch| fetch.key != key);
             }
@@ -1623,6 +1707,12 @@ impl<'gc> Cx<'_, 'gc> {
             prepared.pre_upgrade_url.as_deref(),
         ) || !self.mixed_content_allows_request(at, kind, &fetch_key.url)
         {
+            let document = self.node_id(self.document_of(element));
+            self.image_refused(
+                document,
+                fetch_key.url.clone(),
+                self.element_initiator(element),
+            );
             self.image_request_done(element, loader, &fetch_key, None, true);
             return;
         }
@@ -1653,7 +1743,10 @@ impl<'gc> Cx<'_, 'gc> {
             .or_fallback(self.document_referrer_policy(doc))
             .effective();
         let mut cache = self.changes.images.borrow_mut();
-        cache.use_image(&key, document);
+        if cache.use_image(&key, document) {
+            let initiator = self.element_initiator(element);
+            cache.found_by(&key, document, initiator, Instant::now());
+        }
         match cache.entries.get_mut(&key) {
             Some(CacheEntry::Loading(waiting)) => {
                 if !waiting.contains(&id) {
@@ -1669,11 +1762,66 @@ impl<'gc> Cx<'_, 'gc> {
                     key,
                     document,
                     initiator: crate::LoadInitiator::Element(id),
+                    told: true,
                     referrer_policy,
                     upgrade_if_insecure,
                 });
             }
         }
+    }
+
+    /// What `performance` says asks for a load of `element`'s (Blink's
+    /// `initiator_info.name`, its local name).
+    pub fn element_initiator(&self, element: NodeRef<'gc>) -> ResourceInitiator {
+        let Some(name) = self.qualified_name(element) else {
+            return ResourceInitiator::Other;
+        };
+        match name.local() {
+            names::local::AUDIO => ResourceInitiator::Audio,
+            names::local::BODY => ResourceInitiator::Body,
+            names::local::IMAGE => ResourceInitiator::Image,
+            names::local::IMG => ResourceInitiator::Img,
+            names::local::INPUT => ResourceInitiator::Input,
+            names::local::LINK => ResourceInitiator::Link,
+            names::local::SCRIPT => ResourceInitiator::Script,
+            names::local::TRACK => ResourceInitiator::Track,
+            names::local::VIDEO => ResourceInitiator::Video,
+            _ => ResourceInitiator::Other,
+        }
+    }
+
+    /// Whether the background at `url`, resolved, which `element` has, is
+    /// what its `background` attribute says and it is a `<body>`: the
+    /// element asks for it then, not a stylesheet (Blink's `HTMLBodyElement::
+    /// CollectStyleForPresentationAttribute`; those of tables are its
+    /// style's).
+    pub fn is_body_background(&self, element: NodeId, url: &str) -> bool {
+        let Some(body) = self.node_by_id(element) else {
+            return false;
+        };
+        self.element_initiator(body) == ResourceInitiator::Body
+            && self
+                .attribute_value_by_id(body, names::local::BACKGROUND)
+                .and_then(|value| {
+                    self.resolve_url(self.document_of(body), &value.borrow().to_str())
+                })
+                .is_some_and(|resolved| resolved.as_str() == url)
+    }
+
+    /// The policy of `document` refused the image at `url`, which
+    /// `initiator` asked for: a load over as it began.
+    fn image_refused(&self, document: NodeId, url: String, initiator: ResourceInitiator) {
+        if EndedLoad::tells_of(&url) {
+            let now = Instant::now();
+            let ended = EndedLoad::unknown(document, url, initiator, now, now);
+            self.changes.images.borrow_mut().ended.push(ended);
+        }
+    }
+
+    /// The loads of images that ended without the host having sent any,
+    /// taken, for the documents' `performance`.
+    pub fn take_ended_image_loads(&self) -> Vec<EndedLoad> {
+        std::mem::take(&mut self.changes.images.borrow_mut().ended)
     }
 
     /// The image at `url` for a background (not an element's request) in
@@ -1686,22 +1834,30 @@ impl<'gc> Cx<'_, 'gc> {
         document: NodeId,
         referrer: Option<&Arc<str>>,
     ) -> Option<Image> {
-        self.background_image_with_policy(url, document, referrer, crate::ReferrerPolicy::Default)
+        self.background_image_for(url, document, BackgroundAsker::of_sheet(referrer))
             .ok()
             .flatten()
     }
 
-    /// [`Self::background_image`] with an explicit stylesheet `referrer_policy`
-    /// (`Default` inherits `document`'s policy; external HTTP(S) stylesheets
-    /// pass their own resolved non-default policy).
-    pub fn background_image_with_policy(
+    /// [`Self::background_image`], for `asker`.
+    pub fn background_image_for(
         &self,
         url: &str,
         document: NodeId,
-        referrer: Option<&Arc<str>>,
-        referrer_policy: crate::ReferrerPolicy,
+        asker: BackgroundAsker,
     ) -> Result<Option<Image>, RefusedByPolicy> {
+        let BackgroundAsker {
+            initiator,
+            referrer_policy,
+            told,
+        } = asker;
         let doc = self.node_by_id(document);
+        let resource_initiator = match &initiator {
+            crate::LoadInitiator::Element(element) => self
+                .node_by_id(*element)
+                .map_or(ResourceInitiator::Other, |at| self.element_initiator(at)),
+            _ => ResourceInitiator::Css,
+        };
         // Fetch §4.1 order before consulting the shared list of available
         // images: upgrade-insecure-requests / Mixed Content autoupgrade, then
         // CSP (Report-Only on pre-upgrade URL), then Mixed Content.
@@ -1720,6 +1876,9 @@ impl<'gc> Cx<'_, 'gc> {
                 site::mixed_content::ResourceKind::Image,
                 &prepared.url,
             ) {
+                if told {
+                    self.image_refused(document, prepared.url, resource_initiator);
+                }
                 return Err(RefusedByPolicy);
             }
             (prepared.url, prepared.upgrade_if_insecure)
@@ -1736,9 +1895,11 @@ impl<'gc> Cx<'_, 'gc> {
             origin: self.image_origin_key_by_id(document),
         };
         let mut cache = self.changes.images.borrow_mut();
-        cache.use_image(&key, document);
+        if cache.use_image(&key, document) && told {
+            cache.found_by(&key, document, resource_initiator, Instant::now());
+        }
         Ok(match cache.entries.get(&key) {
-            Some(CacheEntry::Loaded(image, _)) => Some(image.clone()),
+            Some(CacheEntry::Loaded(image, ..)) => Some(image.clone()),
             Some(CacheEntry::Loading(_)) => {
                 cache.wait_as_background(key, document);
                 None
@@ -1750,9 +1911,8 @@ impl<'gc> Cx<'_, 'gc> {
                 cache.fetches.push(ImageFetch {
                     key: key.clone(),
                     document,
-                    initiator: referrer.map_or(crate::LoadInitiator::Other, |referrer| {
-                        crate::LoadInitiator::Stylesheet(referrer.clone())
-                    }),
+                    initiator,
+                    told,
                     referrer_policy: effective_policy,
                     upgrade_if_insecure,
                 });
@@ -1837,6 +1997,18 @@ impl<'gc> Cx<'_, 'gc> {
     /// is `origin_clean` for `key.origin` (not another origin's without CORS).
     /// The requests waiting for it are done.
     pub fn image_fetched_for(&self, key: &ImageCacheKey, image: Option<Image>, origin_clean: bool) {
+        self.image_fetched_as(key, image, origin_clean, None);
+    }
+
+    /// [`Self::image_fetched_for`], by `response`: what a page that finds
+    /// the image in the list may know of it, its times aside.
+    pub fn image_fetched_as(
+        &self,
+        key: &ImageCacheKey,
+        image: Option<Image>,
+        origin_clean: bool,
+        response: Option<Box<ResourceTiming>>,
+    ) {
         let waiting = {
             let mut cache = self.changes.images.borrow_mut();
             let waiting = match cache.entries.remove(key) {
@@ -1844,15 +2016,25 @@ impl<'gc> Cx<'_, 'gc> {
                 _ => Vec::new(),
             };
             cache.backgrounds.remove(key);
+            if let Some(joined) = cache.joined.remove(key) {
+                let now = Instant::now();
+                let ended = joined.into_iter().map(|(document, initiator, start)| {
+                    let url = key.url.clone();
+                    EndedLoad::unknown(document, url, initiator, start, now)
+                        .found_as(response.as_deref())
+                });
+                cache.ended.extend(ended);
+            }
             // Kept while a document uses it (a failed one leaves the list).
             let used = image.is_some() && cache.users.contains_key(key);
             if !used {
                 cache.users.remove(key);
             }
             if let Some(image) = image.as_ref().filter(|_| used) {
-                cache
-                    .entries
-                    .insert(key.clone(), CacheEntry::Loaded(image.clone(), origin_clean));
+                cache.entries.insert(
+                    key.clone(),
+                    CacheEntry::Loaded(image.clone(), origin_clean, response),
+                );
             }
             waiting
         };

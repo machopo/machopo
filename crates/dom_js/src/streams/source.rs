@@ -300,10 +300,21 @@ fn finalize_removed_entries(
         }
         stream_sink
     });
-    if let Some(sink) = stream_sink {
+    if let Some(sink) = stream_sink
+        && !fetch_cancels.is_empty()
+    {
         for stream_id in fetch_cancels {
             sink.cancel_fetch_stream(stream_id);
         }
+        add_ended_loads(scope);
+    }
+}
+
+/// `frames::add_ended_loads`, after a call that may have ended a
+/// `fetch()`'s stream.
+fn add_ended_loads(scope: &mut v8::PinScope<'_, '_>) {
+    if let Some(mut dom_scope) = state::scope(scope) {
+        crate::frames::add_ended_loads(dom_scope.state_mut().0);
     }
 }
 
@@ -460,6 +471,7 @@ pub(crate) fn cancel_fetch_stream(scope: &mut v8::PinScope<'_, '_>, stream_id: u
         .and_then(|mut dom_scope| dom_scope.state().0.caches.hosts.stream_sink.clone());
     if let Some(sink) = sink {
         sink.cancel_fetch_stream(stream_id);
+        add_ended_loads(scope);
     }
 }
 
@@ -619,6 +631,7 @@ fn fetch_stream_abort_cb(
         && let Some(sink) = stream_sink
     {
         sink.cancel_fetch_stream(stream_id);
+        add_ended_loads(scope);
     }
     let controller = entry
         .in_flight
