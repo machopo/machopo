@@ -195,7 +195,7 @@ paint 的快取另外由測試的 harness 守著（`paint` 的 `paint_controller
 | `MACHOPO_SITE_REPO` | `metrics.py serve`、`publish` | 獨立站點 repo 的本機路徑（預設為 `../machopo.org`），可被 `--site-repo` 覆蓋。 |
 | `MACHOPO_UPDATE_GOLDEN` | `dom_wasm` 的 `wit` | 設了就用目前的宣告表重寫 `crates/dom_wasm/wit/machopo-dom.wit`，之後檢查 diff（`crates/dom_wasm/README.md`）。 |
 | `MACHOPO_SLOW_TESTS` | `shell` 的 `scenarios` | 設了才跑情境；`test.py scenarios` 會設，`cargo test --workspace` 不跑它們。 |
-| `MACHOPO_WINDOW_TESTS` | `shell` 的 `automation_pipe`、`viz_platform` 的 `linux::tests` | 設了才跑會在螢幕上開視窗的測試（要顯示器和 GPU）；`test.py scenarios --window` 跑完情境之後會設它跑這幾個，`cargo test --workspace` 不跑。 |
+| `MACHOPO_WINDOW_TESTS` | `shell` 的 `automation_pipe`、`viz_platform` 的 `linux::tests` 和 `windows::scheme_handlers` | 設了才跑會在螢幕上開視窗的測試（要顯示器和 GPU；`scheme_handlers` 的只是閃一下 console）；`test.py scenarios --window` 跑完情境之後會設它跑這幾個，`cargo test --workspace` 不跑。 |
 | `MACHOPO_TEST_SEED` | `bindings` 的 `cppgc_traced_marking`；`viz` 的 `webgl::any_commands` | 前者：亂數種子，十進位或 `0x` 開頭的十六進位；測試會印出用到的種子，失敗時拿來重播。後者：第一頁的號碼，十進位，平常從 0 開始做 60 頁；失敗時訊息說是哪一頁，設成別的號碼就跑別的 60 頁。 |
 | `MACHOPO_PRINT_FAILURES` | `html` 的 `tree_construction` | 設了就以 `<id> [ Failure ]` 印出每個失敗，可以直接貼進 `tests/wpt/tree-construction-expectations.txt`；沒設時只印前 10 個非預期的失敗。 |
 | `V8_FORCE_DEBUG` | `v8` 的 build script | 設成 `1` 時連結 debug 的 V8（有 DCHECK）。依賴 `v8` 的 crate 都會重編，所以另外指定 `CARGO_TARGET_DIR`（絕對路徑：trybuild 從各 crate 的目錄解析相對路徑）；`test.py matrix`、`fuzz` 用 `target/v8-debug`。 |

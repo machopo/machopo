@@ -834,10 +834,11 @@ def run_slow_test(target: str, filters: list[str], env: dict[str, str] | None = 
 # window, which runs only with `MACHOPO_WINDOW_TESTS`.
 WINDOW_PIPE_TEST = "automation_pipe::the_real_window_is_driven_the_same"
 
-# The tests in crates/viz_platform/src/linux/tests.rs, one of which shows a
-# window of its own on the session's Wayland compositor and runs only with
-# `MACHOPO_WINDOW_TESTS` (they skip themselves without a compositor).
-WINDOW_PLATFORM_TESTS = "linux::tests::"
+# The tests in crates/viz_platform with one that runs only with
+# `MACHOPO_WINDOW_TESTS`, by platform. On Linux it shows a window of its own on
+# the session's Wayland compositor (they skip themselves without one); on
+# Windows it starts a program of its own, which shows a console for a moment.
+WINDOW_PLATFORM_TESTS = {"linux": "linux::tests::", "win32": "windows::scheme_handlers::tests::"}
 
 
 def cmd_scenarios(args: argparse.Namespace) -> int:
@@ -854,8 +855,8 @@ def cmd_scenarios(args: argparse.Namespace) -> int:
     the system's keyboard shortcuts, its screenshots and machopo's log in
     `target/automation-results/`; then the pipe's test that drives the
     window; on Linux, the platform layer's tests against the Wayland
-    compositor; and on Windows, what the window itself shows
-    (`window_pixels.py`). Needs a display and a GPU. Each tab's renderer is a process of
+    compositor; and on Windows, its tests that start a program, and what
+    the window itself shows (`window_pixels.py`). Needs a display and a GPU. Each tab's renderer is a process of
     its own, machopo's default; with `--single-process` too, threads of
     machopo's (as for the wptrunner commands).
 
@@ -898,11 +899,11 @@ def cmd_scenarios(args: argparse.Namespace) -> int:
         else:
             failures += 1
             print(f"FAIL pipe --window {took}\n{pipe.stdout}{pipe.stderr}")
-    # The platform layer under the window, against the compositor itself.
-    if sys.platform == "linux" and (not args.filter or any(f in "platform" for f in args.filter)):
+    # The platform layer under the window, against the system itself.
+    if (platform_tests := WINDOW_PLATFORM_TESTS.get(sys.platform)) and (not args.filter or any(f in "platform" for f in args.filter)):
         start = time.monotonic()
         platform = subprocess.run(
-            ["cargo", "test", "-p", "viz_platform", "--lib", WINDOW_PLATFORM_TESTS],
+            ["cargo", "test", "-p", "viz_platform", "--lib", platform_tests],
             cwd=ROOT,
             env={**os.environ, "MACHOPO_WINDOW_TESTS": "1"},
             capture_output=True,

@@ -190,7 +190,7 @@ Renderer 可以是 Browser process 裡的 thread，也可以是自己的 process
 
 **交給別的程式開的網址（`mailto:`、`slack:`）**（Chromium 的 `ExternalProtocolHandler`）：頁面要導覽到 machopo 不載入的 scheme 時，`WebContents::page_may_navigate_to` 說要交出去，導覽不開始，頁面留在原地。`browser` 的 `external_protocol_handler` 有檢查的規則和分頁的狀態，`WebContents::hand_over` 照順序查：文件的 CSP、一律不開的 scheme、frame 的 sandbox、上次開過之後使用者有沒有再按過東西、系統有沒有程式認得，最後問使用者（`mailto:` 和使用者說過「一律允許」的不問）。每一步不准的理由寫在頁面的 console，只寫 scheme：網址裡可能有登入的授權碼。
 
-- **系統在介面後面**（`ExternalProtocolDelegate`）：查程式的名稱、叫它開，各在一條短的 thread 上，因為都可能等。`shell` 有兩種：真的（`SystemApplications`，現在只有 macOS，經過 `NSWorkspace`）和只記下網址的（`PretendApplications`）。`BrowserWindow` 只把真的那一種給使用者自己開的視窗，自動化的和其他 embedder 的分頁預設是「沒有程式認得」，所以測試開不了真的程式。
+- **系統在介面後面**（`ExternalProtocolDelegate`）：查程式的名稱、叫它開，各在一條短的 thread 上，因為都可能等。`shell` 有兩種：真的（`SystemApplications`：macOS 經過 `NSWorkspace`，Windows 經過 `viz_platform` 的 `application_name_for_scheme` 和 `open_url`，Linux 還沒有）和只記下網址的（`PretendApplications`）。`BrowserWindow` 只把真的那一種給使用者自己開的視窗，自動化的和其他 embedder 的分頁預設是「沒有程式認得」，所以測試開不了真的程式。
 - **使用者有沒有按過東西**只看 Browser 自己轉給網頁的滑鼠和鍵盤，不看 renderer 說的，整個視窗的分頁共用一次：一個分頁用掉了，另一個也要等。
 - **問的卡片**和網頁的對話框是同一種（`shell` 的 `dialog`），一個分頁一次一張，兩種都有時先顯示網頁的。它的預設按鈕是 Cancel，剛出現時按了不算（`InputEventActivationProtector`）：網頁可以叫使用者連按兩下，在中間叫出它。最上層換到別的網站、renderer 不在了就收掉，同一個網站的下一頁留著。
 - **開新視窗**：網頁拿不到新視窗的（`target=_blank` 的連結、`noopener`、Cmd 或 Ctrl 加點擊）不開分頁，在發起的那一頁檢查和詢問；`window.open` 照樣回 `null`，網頁分不出來。拿得到的照常開分頁，由它自己導覽時檢查。處理完，不管結果是什麼，`WebContents` 發現分頁還是空的就說 `ContentsEvent::LeftEmpty`，`BrowserView` 關掉它，最後一個分頁留著。「空的」是網頁開的、沒有載入過或正要載入別的東西、沒有 script 對裡面的文件呼叫過 `document.open()`。被封鎖的彈出視窗記著它的網址和發起的文件，使用者在氣泡裡按了才檢查，也不開分頁。
@@ -326,7 +326,7 @@ canvas 的快照是沒有 mipmap 的雙線性，`<img>` 和背景有 mipmap；2D
 - **`media_base`**：renderer 的 `media`（改速度、播到一半換格式）和 Browser 的 `audio`（每一條 stream）都要重新取樣和混成兩個聲道，算法只寫一份，對應 `//media/base`。H.264 的參數 renderer 的 `media` 和 GPU process 的 `viz` 都要讀，系統的解碼器每一包要另外知道什麼（`H264Stream`）兩邊也一樣，都在這裡。只算數字、讀位元組，只依賴 `gfx`。
 - **`dom_api_macros`**：`dom_api` 的 `declare!`，同上。
 - **`text`**：字型管理、Unicode 分析、OpenType shaping 與單行排版，由 `browser`、`layout` 與 `ui` 共用，避免拉進 `dom`、`css`、`taffy` 或 `protocol`。
-- **`viz_platform`**：各平台的視窗合成與系統 VSync 後端，刻意不依賴 `winit`、`viz`、`shell`、`browser` 或 renderer 側 crate，將 OS 繪圖／VSync 的 FFI 與 `unsafe` 集中在獨立邊界內並由 `sanity.py deps` 與 `sanity.py unsafe` 管控。
+- **`viz_platform`**：各平台的視窗合成與系統 VSync 後端，刻意不依賴 `winit`、`viz`、`shell`、`browser` 或 renderer 側 crate，將 OS 繪圖／VSync 的 FFI 與 `unsafe` 集中在獨立邊界內並由 `sanity.py deps` 與 `sanity.py unsafe` 管控。Windows 上查和開「別的程式」的兩個系統呼叫也在這裡，因為 `shell` 不能有 `unsafe`。
 
 ### V8 和 `unsafe` 的位置
 

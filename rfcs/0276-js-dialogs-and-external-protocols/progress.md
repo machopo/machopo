@@ -15,18 +15,18 @@
 | 3a. 外部網址的檢查、詢問的卡片、macOS 開程式 | ✅ | 2026-12-27 |
 | 3b. 記住和收回 | ✅ | 2026-12-28 |
 | 3c. 開新視窗和轉址 | ✅ | 2026-12-28 |
-| 4. 外部網址的 Windows 和 Linux | | |
+| 4a. 外部網址的 Windows | ✅ | 2026-12-28 |
+| 4b. 外部網址的 Linux | | |
 
-## 第 4 階段怎麼接手（Linux 和 Windows 的實機）
+## 4b 怎麼接手（Linux 的實機）
 
-第 1 到 3 階段在 macOS 上做完了。這兩個平台現在當成沒有程式認得，只寫 console。
+macOS 和 Windows 都做完了。Linux 現在當成沒有程式認得，只寫 console。
 
-- **要寫的只有一處**：`crates/shell/src/external_protocols.rs` 的 `SystemApplications`，不是 macOS 的那一份（`application_name` 查名稱，`open` 開程式）。兩個都在自己的 thread 上呼叫，可以等別的程式。檢查、卡片、記住和收回、新分頁、轉址都和平台無關。
-- **開程式的方法已經決定**（決定 7）：Linux 跑 `xdg-open`，Windows 用 `opener`。
-- **先做決定 8，再寫程式**：在實機上試怎麼查程式的名稱，列出選項和建議，確認之後記進 `README.md`。Chromium 的做法在 `details.md` 的「交給系統的比較」。
-- **Windows 另外要確認** `opener` 和 Chromium 的三個不同有沒有影響，也列在那裡。
-- **測試不會真的開程式**，所以最後要手動試，步驟照「做過的檢查」最後一節的表。`about:demo` 的 `facetime:` 在這兩個平台沒有程式，要用那台機器上有的 scheme。
-- **做完要跟著改的**：`docs/limitations.md` 說只有 macOS 會開程式的那一條、`docs/test-gaps.md` 裡 `SystemApplications::open` 那一列、`about:demo` 說 Windows 和 Linux 還不找程式的那一句。
+- **要寫的只有一處**：`crates/shell/src/external_protocols.rs` 的 `SystemApplications`，不是 macOS 也不是 Windows 的那一份（`application_name` 查名稱，`open` 開程式）。兩個都在自己的 thread 上呼叫，可以等別的程式。檢查、卡片、記住和收回、新分頁、轉址都和平台無關。
+- **開程式的方法已經決定**（決定 7）：跑 `xdg-open`。
+- **先做決定 9，再寫程式**：在實機上試怎麼查程式的名稱，列出選項和建議，確認之後記進 `README.md`。Chromium 的做法在 `details.md` 的「交給系統的比較」。
+- **測試不會真的開程式**，所以最後要手動試，步驟照「做過的檢查」最後兩節的表。`about:demo` 的 `facetime:` 和 `ms-settings:` 在 Linux 沒有程式，要用那台機器上有的 scheme。
+- **做完要跟著改的**：`docs/limitations.md` 說 Linux 不會開程式的那一條、`docs/architecture.md` 和 `crates/shell/README.md` 說 Linux 還沒有的地方、`docs/test-gaps.md` 裡 `SystemApplications::open` 那一列、`about:demo` 說 Linux 還不找程式的那一句。
 
 ## 驗收
 
@@ -229,6 +229,19 @@
   - `redirect-keepalive.https.any.html` 的「[iframe][load] mixed content redirect」預期寫失敗，現在每次都過：預期是 2026-12-11 寫的，混合內容的檢查是 12-20 做的。
   - `javascript-url-global-scope.html` 出錯一次，另外跑四次都過。wptrunner 列出視窗之後、關掉它之前，那個視窗自己關了。machopodriver 這時回 `unknown error`，規範是 `no such window`（wptrunner 會略過後者）：`driver` 的 `close_window` 沒有像 `switch_to_window` 那樣把找不到的分頁換成它。那次的 log 裡，在這之前沒有任何外部網址的請求，所以不是這一階段關掉的。
 
+### 4a（2026-12-28，Windows 11，RX 7900 XTX）
+
+- **接上了**：查名稱（決定 8）和開程式（決定 7）都在 `viz_platform` 的 `scheme_handlers.rs`，`shell` 先確認它登記成 scheme。`about:demo` 多一個 Windows 有的 `ms-settings:` 連結。
+- **弄壞程式**（`mutants-4a.toml`，要設 `MACHOPO_WINDOW_TESTS=1`）：7 條都抓到。第一輪只有查名稱的 6 條，漏了 2 條：
+  - 沒有名稱的程式：補了測試，轉換名稱的部分拆成自己的函式。
+  - 拿掉 `ASSOCF_IS_PROTOCOL`：那台機器上 238 種 scheme 的結果都一樣，測不出差別，從清單拿掉。旗標照 Microsoft 的文件和 Chromium 留著。
+- **開程式的測試只開自己的小程式**：確認它從 `system32` 啟動、開不起來時回錯誤。會閃一下 console，所以設了 `MACHOPO_WINDOW_TESTS` 才跑（`test.py scenarios --window` 會設）。測不到的是網址外面的引號（跳脫過的網址裡沒有空白，有沒有都一樣）和先初始化 COM，只靠審查。
+- **順便發現**：名稱太長時系統回錯誤，不是截斷。原本的註解寫錯了，改了。
+- **測試數字**：`shell` 1,406 個過；`browser` 973 個過、1 個失敗；`viz_platform` 45 個過。
+  - 失敗的是 `gpu_process::viz_in_a_gpu_process_draws_a_clients_frames`：好幾套測試同時跑時，Windows 和驅動要超過 2 秒才結束 GPU process。單獨跑 3 次都過，不是這一步造成的。
+- **情境**：名稱有 `external-protocol` 的三份、`javascript-dialogs`、`popup-blocker`、`storage-access`、`link-tabs`、`demo-` 開頭的，共 22 輪都過；`--window` 只跑了新加的 `platform`。
+- **真的把程式開起來**：手動試過（最後一節）。
+
 ### 手動試：macOS 上真的把程式開起來（2026-12-28，Apple M4）
 
 使用者在真的視窗裡試，五步都和預期一樣，沒有改程式。用的是另外一份 profile（`--user-data-dir`）。前三步在 `about:demo#ask-alert`；後兩步要有網站，用本機一個小 server 的頁面（`http://localhost:8276/`）。
@@ -242,3 +255,19 @@
 | 連結到 `http://127.0.0.1:8276/sign-in`，它 302 到 `facetime:` | 頁面留在 `localhost`，卡片寫的是 `127.0.0.1`；按「Open FaceTime」就開。在新分頁裡的一樣，按「Cancel」之後分頁關掉 |
 
 machopo 的紀錄也對得上：`facetime:` 一共交給系統 5 次，按「Cancel」的都沒有。
+
+### 手動試：Windows 上真的把程式開起來（2026-12-28，Windows 11）
+
+使用者在真的視窗裡試，七步都和預期一樣，沒有改程式。用的是另外一份 profile。前三步在 `about:demo#ask-alert`；後四步用本機一個小 server 的頁面（`http://localhost:8276/`）。
+
+| 做什麼 | 結果 |
+| --- | --- |
+| 點「A mailto: link」 | 不問，Outlook 直接打開 |
+| 點「an ms-settings: one」 | 先問；按「Cancel」不開，按「Open」才打開 Windows 的設定 |
+| 按「in a new tab」 | 在新分頁上問，回答之後新分頁關掉 |
+| `localhost` 的 `ms-settings:` 連結，勾「Always allow」 | 第一次問，第二次不問就開；從網址列的氣泡收回之後又會問 |
+| 連結到 `http://127.0.0.1:8276/sign-in`，它 302 到 `ms-settings:` | 頁面留在 `localhost`，卡片寫的是 `127.0.0.1`；按「Open」才開 |
+| 同一個連結開在新分頁 | 在新分頁上問，回答之後新分頁關掉 |
+| `slack:` 連結，那台機器沒有裝 | 不問，只寫 console |
+
+machopo 的紀錄也對得上，沒有警告或錯誤。

@@ -47,11 +47,6 @@ objc2-metal.workspace = true
 objc2-quartz-core.workspace = true
 objc2-video-toolbox.workspace = true
 
-# A window for the tests, of the system's own (in the tree already, through
-# `wgpu-hal`).
-[target.'cfg(windows)'.dev-dependencies]
-windows = { workspace = true, features = ["Win32_UI_WindowsAndMessaging"] }
-
 # To look at the bytes of a surface.
 [target.'cfg(target_os = "macos")'.dev-dependencies]
 objc2-io-surface = { workspace = true, features = ["IOSurfaceTypes", "bitflags", "libc"] }

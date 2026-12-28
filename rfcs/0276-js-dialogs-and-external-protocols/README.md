@@ -177,7 +177,9 @@ UI 的字先用英文，和現有的氣泡一樣。
    - 3a：檢查、詢問的卡片、macOS 開程式。
    - 3b：記住和收回。
    - 3c：開新視窗和轉址。
-4. **Windows 和 Linux**：開程式和查程式的名稱，在實機上跑。決定 8。
+4. **Windows 和 Linux**：開程式和查程式的名稱，在實機上跑。分兩步：
+   - 4a：Windows，決定 7、8（都已確認）。
+   - 4b：Linux，決定 9。
 
 第 2 階段放在外部網址之前，是因為它的卡片也要靠自動化來測。
 
@@ -238,17 +240,25 @@ Chromium 的規則照做，console 的文字也照抄（連同它附的 chromest
    - 代價：網頁可以一載入就轉址，自己跳出詢問。預設的按鈕是取消，而且問過一次之後要等使用者再操作才會再問。
    - 不選要有使用者的手勢才支援：擋得掉上面那一種，但登入的網站用 script 走最後一步時會壞掉（這是判斷，沒有量過有多少網站這樣做）。
    - 不選不支援：登入停在錯誤頁。
-7. **交給系統時，macOS 用 `NSWorkspace`，Linux 跑 `xdg-open`，Windows 用 `opener` 這個 crate。** 比較見 `details.md` 的「交給系統的比較」。
-   - 為什麼：machopo 不增加 `unsafe`；macOS 用同一套 API 就查得到程式的名稱；前兩個平台和 Chromium 一樣。
-   - 代價：三個平台各寫一小段。`opener` 在 Windows 上有三個地方和 Chromium 不同，第 4 階段在實機上確認，有影響就只把 Windows 改成自己呼叫 `ShellExecuteW`。
+7. **交給系統時，macOS 用 `NSWorkspace`，Linux 跑 `xdg-open`，Windows 自己呼叫 `ShellExecuteW`，都和 Chromium 一樣。** 比較見 `details.md` 的「交給系統的比較」。Windows 原本決定用 `opener` 這個 crate、不加 `unsafe`；2026-12-28 在實機上試過，改成自己呼叫。
+   - 為什麼：macOS 用同一套 API 就查得到程式的名稱。Windows 上 `opener` 開的程式會佔住 machopo 所在的資料夾，那個程式開著時就不能刪掉或換成新版；查名稱（決定 8）也已經要 `unsafe`。
+   - 代價：三個平台各寫一小段；`viz_platform` 多一處 `unsafe`。
    - 不選三個平台都用 `opener`：它在 macOS 是跑 `open` 指令，查名稱還是要另外寫。
-   - 不選全部自己呼叫系統 API：細節都能照 Chromium，但 Windows 要多一段 `unsafe`。
+
+2026-12-28 確認：
+
+8. **Windows 上用 `AssocQueryString` 查程式的名稱，和 Chromium 一樣；查不到就當成沒有程式。** 查之前先確認登錄檔裡那個 scheme 有 `URL Protocol`。實測的結果見 `details.md` 的「Windows 上查名稱」。
+   - 為什麼：能開網址的程式幾乎都查得到，名稱是使用者認得的。
+   - 為什麼查不到就不問：原本的看法是照樣問、標題改寫 scheme。實測時有登記開啟方式卻查不到名稱的，程式多半已經不在了，問了也打不開。Chromium 這時改從登錄檔讀執行檔的檔名，照樣問。
+   - 代價：`viz_platform` 多一處 `unsafe`。
+   - 不選只看有沒有登記：不用 `unsafe`，但卡片說不出會開什麼。
+   - 不選 WinRT 的 `Launcher::FindUriSchemeHandlersAsync`：不用 `unsafe`，但只查得到打包的應用程式，Discord、Steam、VS Code 都沒有。
 
 ## 待決定
 
 下面的看法是 2026-12-27 的，還沒確認。編號接著「已決定的事項」。
 
-8. **Windows 和 Linux 上程式的名稱怎麼查**（第 4 階段）：在實機上試過再決定。查不到名稱但確定有程式時，看法是照樣問，標題改寫 scheme。
+9. **Linux 上程式的名稱怎麼查**（4b）：在實機上試過再決定。查不到名稱但確定有程式時，看法是照樣問，標題改寫 scheme。
 
 ## 之後的可能
 

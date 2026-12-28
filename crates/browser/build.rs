@@ -13,7 +13,7 @@
 /// ignored.
 const DELAY_LOADED: &[&str] = &[
     "user32", "gdi32", "imm32", "ole32", "dwmapi", "uxtheme", "shell32", "oleaut32", "setupapi",
-    "dxgi", "opengl32", "winmm", "dbghelp", "crypt32", "ws2_32", "userenv", "dwrite",
+    "dxgi", "opengl32", "winmm", "dbghelp", "crypt32", "ws2_32", "userenv", "dwrite", "shlwapi",
 ];
 
 fn main() {

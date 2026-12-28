@@ -39,8 +39,28 @@ impl ExternalProtocolDelegate for SystemApplications {
     }
 }
 
+#[cfg(windows)]
+impl ExternalProtocolDelegate for SystemApplications {
+    fn application_name(&self, url: &str) -> Option<String> {
+        let (scheme, _) = url.split_once(':')?;
+        // Windows has programs for classes of files, too, which are listed
+        // with the schemes (`regfile:`, `JSFile:`): only one that says it is a
+        // scheme is a page's to ask for (Chromium's `IsValidCustomScheme`).
+        let class = windows_registry::CLASSES_ROOT.open(scheme).ok()?;
+        class.get_type("URL Protocol").ok()?;
+        viz_platform::windows::application_name_for_scheme(scheme)
+    }
+
+    fn open(&self, url: &str) {
+        if let Err(error) = viz_platform::windows::open_url(url) {
+            // Without the URL: a sign-in's says who signs in.
+            tracing::warn!(error, "another program didn't open a URL");
+        }
+    }
+}
+
 /// None are looked for yet.
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", windows)))]
 impl ExternalProtocolDelegate for SystemApplications {
     fn application_name(&self, _: &str) -> Option<String> {
         None
@@ -105,6 +125,29 @@ mod tests {
         // As the thread that asks for a tab does.
         let elsewhere = std::thread::spawn(move || name("mailto:a@b.example"));
         assert_eq!(elsewhere.join().unwrap(), Some(mail));
+    }
+
+    /// Only asked which it is: a test starts no program.
+    #[cfg(windows)]
+    #[test]
+    fn the_system_names_the_program_of_a_scheme() {
+        let name = |url| SystemApplications.application_name(url);
+        // Every Windows has a program of its own for it.
+        let settings = name("ms-settings:display").unwrap();
+        assert!(!settings.is_empty(), "{settings:?}");
+        assert_eq!(name("machopo-nobodys-scheme:a"), None);
+        // As the thread that asks for a tab does.
+        let elsewhere = std::thread::spawn(move || name("ms-settings:display"));
+        assert_eq!(elsewhere.join().unwrap(), Some(settings));
+    }
+
+    /// Though Windows has a program for it, and its name.
+    #[cfg(windows)]
+    #[test]
+    fn a_class_of_files_is_no_scheme() {
+        let editor = viz_platform::windows::application_name_for_scheme("regfile");
+        assert!(editor.is_some());
+        assert_eq!(SystemApplications.application_name("regfile:a"), None);
     }
 
     #[test]

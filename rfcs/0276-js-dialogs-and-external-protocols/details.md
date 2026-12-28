@@ -216,12 +216,28 @@ Chromium 的勾選框原本不分網站，77 拿掉，之後改成照網站記�
 | `open` 5.4.5 | 沒有查 | 沒有查 | 跑 PowerShell，不行再跑 `explorer.exe` |
 
 - `opener` 是 MIT／Apache-2.0，`open` 是 MIT（crates.io，2026-12-27）。Windows 上不選 `open`：為了開一個網址啟動 PowerShell 又慢又多一層要跳脫的字串。
-- `opener` 在 Windows 上和 Chromium 有三個不同，第 4 階段要在實機上確認對我們有沒有影響，有的話改成在 `viz_platform` 自己呼叫 `ShellExecuteW`：
-  - 工作目錄沒有換成 `system32`。Chromium 這樣做是怕開起來的程式從目前的目錄載入別人放的 DLL。
+- `opener` 在 Windows 上和 Chromium 有三個不同，第一個有影響，所以改成在 `viz_platform` 自己呼叫 `ShellExecuteW`：
+  - 工作目錄沒有換成 `system32`。2026-12-28 實測：用它開的程式，工作目錄就是呼叫它的程式的。Chromium 換掉有兩個理由（`platform_util_win.cc`）：開起來的程式會一直佔著那個目錄，和怕它從那裡載入別人放的 DLL（要那個程式關掉了 Windows 預設的保護）。
   - 網址沒有加引號，Chromium 有。
   - 失敗時會把網址當成檔案路徑再試一次。
+- 呼叫 `ShellExecuteW` 之前，在那條 thread 上把 COM 初始化成 apartment：Microsoft 的文件這樣要求，有的程式是經過 COM 啟動的。Chromium 用的也是這種 thread。
 - 不放在 UI thread：`xdg-open` 要等另一個程式。macOS 的 `openURL:configuration:completionHandler:` 不等，但查名稱第一次要 11 ms，之後不到 0.5 ms（2026-12-27，在 M 系列的 Mac 上量一次；在別的 thread 上也能查）。
 - 傳給指令的網址一定以 scheme 和 `:` 開頭，不會被當成選項；直接給參數、不經過 shell。
+
+### Windows 上查名稱
+
+2026-12-28 在一台 Windows 11（10.0.26300）上，把登錄檔裡有 `URL Protocol` 的 238 種 scheme 全部查過一遍，只查不開：
+
+| 方法 | 有名稱的 | 查不到的例子 |
+| --- | --- | --- |
+| `AssocQueryString`（`ASSOCSTR_FRIENDLYAPPNAME`） | 225 | 下面第二條 |
+| WinRT 的 `Launcher::FindUriSchemeHandlersAsync` | 108 | Discord、Steam、VS Code：不是打包的應用程式 |
+
+- **速度**：平均 13 ms，第一次 14 ms。
+- **登記了開啟方式、卻查不到名稱的有 4 種**：3 種的執行檔已經不在了，1 種是 Windows 自己的 `ms-windows-search`。其他 9 種 Windows 自己也說沒有程式能開（`Launcher::QueryUriSupportAsync`）。
+- **沒有人選過預設、又有好幾個程式能開的**（例如 `tel:`）：名稱是 Windows 的選單「挑選應用程式」。Chromium 用同一個查詢，照樣。
+- **為什麼要先看 `URL Protocol`**：檔案的類別和 scheme 登記在同一個地方，`AssocQueryString` 不分。那台機器上有 753 個不是 scheme 的類別也查得到名稱，例如 `regfile` 是「登錄編輯程式」。Chromium 的 `IsValidCustomScheme` 擋的就是這個。
+- **`shlwapi.dll` 延遲載入**（`crates/shell/build.rs`）：只有 Browser 會叫它，renderer 不用帶著它。
 
 ## 自動化
 

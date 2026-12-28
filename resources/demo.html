@@ -378,11 +378,12 @@
          the clock stops, the address field and the other tabs work.</span></p>
       <p><a href="mailto:someone@example.com?subject=Hello from machopo">A mailto: link</a>
          starts a letter in the system's mail program; <a href="facetime:">a facetime:
-         one</a>, as any other program's, asks first, and <span class="button"
-         onclick="window.open('facetime:')">in a new tab</span> on that tab, which is gone
+         one</a> (<a href="ms-settings:">an ms-settings: one</a> on Windows), as any other
+         program's, asks first, and <span class="button"
+         onclick="window.open(navigator.userAgent.includes('Windows') ? 'ms-settings:' : 'facetime:')">in a new tab</span> on that tab, which is gone
          with the answer. The card of a site (this page is of none) has a checkbox to be
          asked no more, which an icon in the address field takes back. Where no program
-         opens it, or machopo doesn't look for one yet (on Windows and Linux), only the
+         opens it, or machopo doesn't look for one yet (on Linux), only the
          console says so.</p>
       <p>Type <code>about:gpulost</code> in the address field to lose the GPU device, as a
          driver reset would: the page and the toolbar are drawn again on a new one. With
