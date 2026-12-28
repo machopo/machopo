@@ -3,6 +3,7 @@
 
 use protocol::webgl::{Data, Extension, Extensions, Question, TextOf};
 
+use crate::framebuffer::is_color_attachment;
 use crate::object::Shader;
 use crate::{Answer, Command, Context, Parameter, gl};
 
@@ -117,8 +118,18 @@ impl Context {
         });
     }
 
-    /// `drawBuffersWEBGL`.
+    /// `drawBuffers`, or the extension's `drawBuffersWEBGL`: which of them there may be at
+    /// which place, the GPU process knows.
     pub fn draw_buffers(&mut self, buffers: &[u32]) {
+        let is_one = |buffer: &u32| match &self.limits_2 {
+            Some(limits) => {
+                matches!(*buffer, gl::NONE | gl::BACK) || is_color_attachment(limits, *buffer)
+            }
+            None => true,
+        };
+        if !buffers.iter().all(is_one) {
+            return self.fail(gl::INVALID_ENUM);
+        }
         self.run(&Command::DrawBuffers {
             buffers: Data(bytemuck::cast_slice(buffers)),
         });

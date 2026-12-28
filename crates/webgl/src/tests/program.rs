@@ -162,8 +162,7 @@ fn a_uniform_is_found_by_its_name() {
 /// WebGL 2 has longer names.
 #[test]
 fn a_name_is_as_long_as_its_version_has_it() {
-    let gpu = Box::new(Fake::default());
-    let mut context = Context::new(gpu, WebGlVersion::Two, created(), ATTRIBUTES, CANVAS);
+    let (mut context, _) = context_2();
     let program = context.create_program();
     context.link_program(&program);
     for (len, wanted) in [(1024, vec![]), (1025, vec![gl::INVALID_VALUE])] {
@@ -184,7 +183,10 @@ fn a_uniform_is_set_where_it_was_as_its_program_was_linked() {
         context.set_uniform(&program, list, UniformKind::Int4, false, &[-1; 4]);
     });
     let set = |location, kind, len| {
-        format!("Uniform {{ location: {location}, kind: {kind}, values: Data({len} bytes) }}")
+        format!(
+            "Uniform {{ location: {location}, kind: {kind}, is_transposed: false, values: \
+             Data({len} bytes) }}"
+        )
     };
     let wanted = [
         set(1, "Float1", 8),

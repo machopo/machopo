@@ -4,7 +4,7 @@ use std::ffi::{CStr, CString, c_char, c_void};
 use std::marker::PhantomData;
 use std::ptr::{null, null_mut, without_provenance};
 
-use crate::context::Context;
+use crate::context::{Context, WebGl};
 use crate::display::Display;
 use crate::ffi;
 
@@ -16,6 +16,7 @@ use crate::ffi;
 /// buffers and the like are only this context's, and one that isn't there is
 /// such an error, too.
 pub struct Current<'a> {
+    webgl: WebGl,
     /// Borrowed, so that no other context is made the thread's meanwhile.
     _display: PhantomData<&'a mut Display>,
     _context: PhantomData<&'a mut Context>,
@@ -62,16 +63,36 @@ macro_rules! of_numbers {
     )*};
 }
 
+/// Which function does it: OpenGL ES 3 has it as its own, and OpenGL ES 2 only by the name
+/// of an extension, which the page turned on. Neither version has the other's.
+macro_rules! by_version {
+    ($webgl:expr, $two:ident, $three:ident) => {
+        match $webgl {
+            WebGl::One => ffi::$two,
+            WebGl::Two => ffi::$three,
+        }
+    };
+}
+
+/// As `of_numbers`, those that each version has by a name of its own ([`by_version`]).
+macro_rules! of_numbers_by_version {
+    ($($name:ident($($argument:ident: $type:ty),*) = $two:ident or $three:ident;)*) => {$(
+        /// In OpenGL ES 2, an extension's.
+        pub fn $name(&mut self, $($argument: $type),*) {
+            let function = by_version!(self.webgl, $two, $three);
+            // SAFETY: as in `of_numbers`.
+            unsafe { function($($argument.gl()),*) }
+        }
+    )*};
+}
+
 /// The functions that make one thing, or have one go, of those that OpenGL ES
 /// makes several of at a time.
 macro_rules! one_at_a_time {
     ($($create:ident = $gen:ident, $delete:ident = $gl:ident;)*) => {$(
         /// Its number, never 0 unless the context is lost.
         pub fn $create(&mut self) -> u32 {
-            let mut name = 0;
-            // SAFETY: the context is current. ANGLE writes one number, to `name`.
-            unsafe { ffi::$gen(1, &raw mut name) };
-            name
+            made_by(ffi::$gen)
         }
 
         pub fn $delete(&mut self, name: u32) {
@@ -107,11 +128,17 @@ macro_rules! matrix_uniforms {
 
 impl<'a> Current<'a> {
     /// `context` is the thread's current one.
-    pub(crate) fn new(_display: &'a mut Display, _context: &'a mut Context) -> Self {
+    pub(crate) fn new(_display: &'a mut Display, context: &'a mut Context) -> Self {
         Self {
+            webgl: context.webgl,
             _display: PhantomData,
             _context: PhantomData,
         }
+    }
+
+    /// Which WebGL the context is for.
+    pub fn webgl(&self) -> WebGl {
+        self.webgl
     }
 
     of_numbers! {
@@ -121,8 +148,6 @@ impl<'a> Current<'a> {
         bind_framebuffer(target: u32, framebuffer: u32) = glBindFramebuffer;
         bind_renderbuffer(target: u32, renderbuffer: u32) = glBindRenderbuffer;
         bind_texture(target: u32, texture: u32) = glBindTexture;
-        /// `GL_OES_vertex_array_object`'s.
-        bind_vertex_array(array: u32) = glBindVertexArrayOES;
         blend_color(red: f32, green: f32, blue: f32, alpha: f32) = glBlendColor;
         blend_equation(mode: u32) = glBlendEquation;
         blend_equation_separate(rgb: u32, alpha: u32) = glBlendEquationSeparate;
@@ -154,8 +179,6 @@ impl<'a> Current<'a> {
         disable(capability: u32) = glDisable;
         disable_vertex_attrib_array(index: u32) = glDisableVertexAttribArray;
         draw_arrays(mode: u32, first: i32, count: i32) = glDrawArrays;
-        /// `GL_ANGLE_instanced_arrays`'.
-        draw_arrays_instanced(mode: u32, first: i32, count: i32, instances: i32) = glDrawArraysInstancedANGLE;
         enable(capability: u32) = glEnable;
         enable_vertex_attrib_array(index: u32) = glEnableVertexAttribArray;
         /// Has the GPU do all that was asked for, and waits until it has.
@@ -197,9 +220,17 @@ impl<'a> Current<'a> {
         /// What a vertex shader reads as its input `index` while that isn't read from a
         /// buffer.
         vertex_attrib_4f(index: u32, x: f32, y: f32, z: f32, w: f32) = glVertexAttrib4f;
-        /// `GL_ANGLE_instanced_arrays`'.
-        vertex_attrib_divisor(index: u32, divisor: u32) = glVertexAttribDivisorANGLE;
+        /// As `vertex_attrib_4f`, whole numbers: for an input that is some.
+        vertex_attrib_i4i(index: u32, x: i32, y: i32, z: i32, w: i32) = glVertexAttribI4i;
+        /// As `vertex_attrib_i4i`, those without a sign.
+        vertex_attrib_i4ui(index: u32, x: u32, y: u32, z: u32, w: u32) = glVertexAttribI4ui;
         viewport(x: i32, y: i32, width: i32, height: i32) = glViewport;
+    }
+
+    of_numbers_by_version! {
+        bind_vertex_array(array: u32) = glBindVertexArrayOES or glBindVertexArray;
+        draw_arrays_instanced(mode: u32, first: i32, count: i32, instances: i32) = glDrawArraysInstancedANGLE or glDrawArraysInstanced;
+        vertex_attrib_divisor(index: u32, divisor: u32) = glVertexAttribDivisorANGLE or glVertexAttribDivisor;
     }
 
     one_at_a_time! {
@@ -207,7 +238,21 @@ impl<'a> Current<'a> {
         create_framebuffer = glGenFramebuffers, delete_framebuffer = glDeleteFramebuffers;
         create_renderbuffer = glGenRenderbuffers, delete_renderbuffer = glDeleteRenderbuffers;
         create_texture = glGenTextures, delete_texture = glDeleteTextures;
-        create_vertex_array = glGenVertexArraysOES, delete_vertex_array = glDeleteVertexArraysOES;
+    }
+
+    /// Its number, never 0 unless the context is lost. In OpenGL ES 2, an extension's.
+    pub fn create_vertex_array(&mut self) -> u32 {
+        made_by(by_version!(
+            self.webgl,
+            glGenVertexArraysOES,
+            glGenVertexArrays
+        ))
+    }
+
+    pub fn delete_vertex_array(&mut self, name: u32) {
+        let delete = by_version!(self.webgl, glDeleteVertexArraysOES, glDeleteVertexArrays);
+        // SAFETY: as in `one_at_a_time`.
+        unsafe { delete(1, &raw const name) }
     }
 
     uniforms! {
@@ -219,12 +264,22 @@ impl<'a> Current<'a> {
         uniform_2iv: [i32; 2] = glUniform2iv;
         uniform_3iv: [i32; 3] = glUniform3iv;
         uniform_4iv: [i32; 4] = glUniform4iv;
+        uniform_1uiv: [u32; 1] = glUniform1uiv;
+        uniform_2uiv: [u32; 2] = glUniform2uiv;
+        uniform_3uiv: [u32; 3] = glUniform3uiv;
+        uniform_4uiv: [u32; 4] = glUniform4uiv;
     }
 
     matrix_uniforms! {
         uniform_matrix_2fv: [f32; 4] = glUniformMatrix2fv;
         uniform_matrix_3fv: [f32; 9] = glUniformMatrix3fv;
         uniform_matrix_4fv: [f32; 16] = glUniformMatrix4fv;
+        uniform_matrix_2x3fv: [f32; 6] = glUniformMatrix2x3fv;
+        uniform_matrix_2x4fv: [f32; 8] = glUniformMatrix2x4fv;
+        uniform_matrix_3x2fv: [f32; 6] = glUniformMatrix3x2fv;
+        uniform_matrix_3x4fv: [f32; 12] = glUniformMatrix3x4fv;
+        uniform_matrix_4x2fv: [f32; 8] = glUniformMatrix4x2fv;
+        uniform_matrix_4x3fv: [f32; 12] = glUniformMatrix4x3fv;
     }
 
     /// Whether `capability` is on ([`enable`](Self::enable)).
@@ -327,8 +382,24 @@ impl<'a> Current<'a> {
         unsafe { ffi::glDrawElements(mode, count, kind, without_provenance(offset)) }
     }
 
-    /// As [`draw_elements`](Self::draw_elements), so many times over
-    /// (`GL_ANGLE_instanced_arrays`).
+    /// As [`draw_elements`](Self::draw_elements), where the page says that each number is
+    /// one from `start` to `end`.
+    pub fn draw_range_elements(
+        &mut self,
+        mode: u32,
+        [start, end]: [u32; 2],
+        count: i32,
+        kind: u32,
+        offset: usize,
+    ) {
+        let offset = without_provenance(offset);
+        // SAFETY: as in `draw_elements`. That a number is another than the page says is
+        // looked for as if it had said nothing.
+        unsafe { ffi::glDrawRangeElements(mode, start, end, count, kind, offset) }
+    }
+
+    /// As [`draw_elements`](Self::draw_elements), so many times over. In OpenGL ES 2, an
+    /// extension's.
     pub fn draw_elements_instanced(
         &mut self,
         mode: u32,
@@ -338,8 +409,13 @@ impl<'a> Current<'a> {
         instances: i32,
     ) {
         let offset = without_provenance(offset);
+        let draw = by_version!(
+            self.webgl,
+            glDrawElementsInstancedANGLE,
+            glDrawElementsInstanced
+        );
         // SAFETY: as in `draw_elements`.
-        unsafe { ffi::glDrawElementsInstancedANGLE(mode, count, kind, offset, instances) }
+        unsafe { draw(mode, count, kind, offset, instances) }
     }
 
     /// As many times [`draw_arrays`](Self::draw_arrays) as there are both a first and a
@@ -403,11 +479,12 @@ impl<'a> Current<'a> {
     }
 
     /// Which of what the framebuffer that is bound has the colors go to, one for each that a
-    /// shader gives (`GL_EXT_draw_buffers`).
+    /// shader gives. In OpenGL ES 2, an extension's.
     pub fn draw_buffers(&mut self, buffers: &[u32]) {
+        let set = by_version!(self.webgl, glDrawBuffersEXT, glDrawBuffers);
         // SAFETY: the context is current. ANGLE reads at most as many numbers as there are,
         // during the call.
-        unsafe { ffi::glDrawBuffersEXT(count(buffers), buffers.as_ptr()) }
+        unsafe { set(count(buffers), buffers.as_ptr()) }
     }
 
     /// Makes `target`'s buffer as long as `data`, and copies it there.
@@ -457,6 +534,16 @@ impl<'a> Current<'a> {
             // SAFETY: as in `get_active_attribs`.
             unsafe { ffi::glGetUniformLocation(program, name.as_ptr()) }
         })
+    }
+
+    /// Which of the colors that are drawn the output `name` of the program's fragment shader
+    /// is, once it is linked. Less than 0 if it has none of that name, as none has a NUL.
+    pub fn get_frag_data_location(&mut self, program: u32, name: &str) -> i32 {
+        let Ok(name) = CString::new(name) else {
+            return -1;
+        };
+        // SAFETY: as in `get_active_attribs`.
+        unsafe { ffi::glGetFragDataLocation(program, name.as_ptr()) }
     }
 
     /// The first `count` that `get` has of the program, no name of which is longer than
@@ -515,6 +602,14 @@ impl<'a> Current<'a> {
         written(values, |room, count, values| {
             // SAFETY: as in `get_integers`.
             unsafe { ffi::glGetFloatvRobustANGLE(name, room, count, values) }
+        })
+    }
+
+    /// As [`get_integers`](Self::get_integers), those that may have more than 32 bits.
+    pub fn get_long_integers(&mut self, name: u32, values: &mut [i64]) -> usize {
+        written(values, |room, count, values| {
+            // SAFETY: as in `get_integers`.
+            unsafe { ffi::glGetInteger64vRobustANGLE(name, room, count, values) }
         })
     }
 
@@ -608,6 +703,20 @@ impl<'a> Current<'a> {
         })
     }
 
+    /// What [`vertex_attrib_i4i`](Self::vertex_attrib_i4i) set input `index` to, which `name`
+    /// is to say (`GL_CURRENT_VERTEX_ATTRIB`), or the bits of what the others did.
+    pub fn get_vertex_attrib_pure_integers(
+        &mut self,
+        index: u32,
+        name: u32,
+        values: &mut [i32],
+    ) -> usize {
+        written(values, |room, count, values| {
+            // SAFETY: as in `get_integers`.
+            unsafe { ffi::glGetVertexAttribIivRobustANGLE(index, name, room, count, values) }
+        })
+    }
+
     /// As [`get_vertex_attrib_integers`](Self::get_vertex_attrib_integers), those that
     /// aren't whole.
     pub fn get_vertex_attrib_floats(&mut self, index: u32, name: u32, values: &mut [f32]) -> usize {
@@ -658,6 +767,21 @@ impl<'a> Current<'a> {
             // SAFETY: as in `get_uniform_integers`.
             unsafe {
                 ffi::glGetUniformfvRobustANGLE(program, location, bytes(room), count, values);
+            }
+        })
+    }
+
+    /// As [`get_uniform_integers`](Self::get_uniform_integers), what has no sign.
+    pub fn get_uniform_unsigned_integers(
+        &mut self,
+        program: u32,
+        location: i32,
+        values: &mut [u32],
+    ) -> usize {
+        written(values, |room, count, values| {
+            // SAFETY: as in `get_uniform_integers`.
+            unsafe {
+                ffi::glGetUniformuivRobustANGLE(program, location, bytes(room), count, values);
             }
         })
     }
@@ -969,7 +1093,35 @@ impl<'a> Current<'a> {
             );
         }
     }
+
+    /// As [`vertex_attrib_pointer`](Self::vertex_attrib_pointer), whole numbers for an input
+    /// that is some.
+    pub fn vertex_attrib_i_pointer(
+        &mut self,
+        index: u32,
+        size: i32,
+        kind: u32,
+        stride: i32,
+        offset: usize,
+    ) {
+        let offset = without_provenance(offset);
+        // SAFETY: as in `vertex_attrib_pointer`.
+        unsafe { ffi::glVertexAttribIPointer(index, size, kind, stride, offset) }
+    }
 }
+
+/// The number of what `make` makes, which is one of the functions that write as many as they
+/// are asked for: none is called with a context that isn't current.
+fn made_by(make: Make) -> u32 {
+    let mut name = 0;
+    // SAFETY: the context is current, as a `Current` calls this. ANGLE writes one number, to
+    // `name`.
+    unsafe { make(1, &raw mut name) };
+    name
+}
+
+/// `glGenBuffers`, and the like.
+type Make = unsafe extern "C" fn(ffi::GLsizei, *mut ffi::GLuint);
 
 /// `glGetActiveAttrib` or `glGetActiveUniform`.
 type GetActive = unsafe extern "C" fn(

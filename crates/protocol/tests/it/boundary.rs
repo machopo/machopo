@@ -44,8 +44,8 @@ use protocol::webdriver::WebDriverCommand;
 use protocol::webgl::{
     ActiveInfo, Answer, Command, Compiled, Created, DrawingBufferAttributes, Extension, FromWebGl,
     Limits, Linked, Log, MAX_BATCH_BYTES, Numbers, Pixels, PixelsOf, ProgramId, Question, ShaderId,
-    Text, TextOf, ToWebGl, WebGlClientMsg, WebGlContextId, WebGlMsg, WebGlPictureId, WebGlVersion,
-    commands, push,
+    Text, TextOf, ToWebGl, WebGl2Limits, WebGlClientMsg, WebGlContextId, WebGlMsg, WebGlPictureId,
+    WebGlVersion, commands, push,
 };
 use protocol::websocket::{WebSocketClientEvent, WebSocketHostRequest};
 use protocol::{
@@ -307,13 +307,18 @@ fn what_a_webgl_context_is_sent_and_says_round_trips() {
         extensions: [Extension::ALL[0], Extension::WebglPolygonMode]
             .into_iter()
             .collect(),
+        webgl_2: Some(WebGl2Limits {
+            max_element_index: 0xFFFF_FFFF,
+            max_texture_lod_bias: 15.5,
+            ..WebGl2Limits::LEAST
+        }),
         has_astc_hdr: true,
         is_antialiased: true,
     };
     let log = Log::new("ERROR: 0:1: 'x' : syntax error");
     for msg in [
         WebGlClientMsg::Taken { bytes: 1 << 20 },
-        WebGlClientMsg::Answer(Answer::Created(created)),
+        WebGlClientMsg::Answer(Answer::Created(Box::new(created))),
         WebGlClientMsg::Answer(Answer::Error(0x0502)),
         WebGlClientMsg::Answer(Answer::Integers(
             BoundedVec::try_new(vec![-1, 0, 300, 150]).unwrap(),

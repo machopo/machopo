@@ -5,6 +5,7 @@
 use std::cell::{Cell, RefCell};
 
 use bytemuck::NoUninit;
+use protocol::BoundedString;
 use protocol::webgl::{ActiveInfo, Data, Linked, MAX_DATA_BYTES, Numbers, ProgramId, UniformKind};
 
 use crate::object::{Object, Shader};
@@ -28,6 +29,31 @@ pub struct Program {
 pub struct UniformLocation {
     link: u32,
     location: i32,
+}
+
+/// Which of an array's numbers a page means: those from `offset` on, so many of them, or
+/// all if `length` is 0. WebGL 1 has no other than all.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Slice {
+    pub offset: u32,
+    pub length: u32,
+}
+
+impl Slice {
+    pub const ALL: Self = Self {
+        offset: 0,
+        length: 0,
+    };
+
+    /// Those of `all`. None if there aren't as many, or none at all.
+    pub fn of<T>(self, all: &[T]) -> Option<&[T]> {
+        let rest = all.get(usize::try_from(self.offset).ok()?..)?;
+        let some = match self.length {
+            0 => rest,
+            length => rest.get(..usize::try_from(length).ok()?)?,
+        };
+        (!some.is_empty()).then_some(some)
+    }
 }
 
 impl Program {
@@ -251,6 +277,26 @@ impl Context {
         })
     }
 
+    /// `getFragDataLocation`: -1 if `program` has no output that is called `name`.
+    pub fn output_location(&mut self, program: &Program, name: &str) -> i32 {
+        if !self.may_use_program(program) {
+            return -1;
+        }
+        // Nothing has a longer one.
+        let Ok(name) = BoundedString::try_new(name) else {
+            return -1;
+        };
+        let program = program.id();
+        let location = self.ask(
+            Question::FragDataLocation { program, name },
+            |answer| match answer {
+                Answer::Integers(location) => location.first().copied(),
+                _ => None,
+            },
+        );
+        location.unwrap_or(-1)
+    }
+
     /// Where `of` finds what is called `name`, if `program` is linked, which is wrong if
     /// not.
     fn location(
@@ -293,7 +339,8 @@ impl Context {
         if !self.may_use_location(program, of) {
             return;
         }
-        if is_transposed || !values.len().is_multiple_of(kind.numbers()) {
+        let is_right = !is_transposed || self.is_2();
+        if !is_right || !values.len().is_multiple_of(kind.numbers()) {
             return self.fail(gl::INVALID_VALUE);
         }
         // What is beyond an array's end goes nowhere, and none is as long as this: a whole
@@ -303,6 +350,7 @@ impl Context {
         self.run(&Command::Uniform {
             location: of.location,
             kind,
+            is_transposed,
             values: Data(bytemuck::cast_slice(values)),
         });
     }
@@ -324,7 +372,11 @@ impl Context {
             return Parameter::None;
         };
         let program = program.id();
-        self.asked(Numbers::OfUniform { program, location }, &kind)
+        let which = match kind {
+            Kind::Enum | Kind::Enums => Numbers::OfUnsignedUniform { program, location },
+            _ => Numbers::OfUniform { program, location },
+        };
+        self.asked(which, &kind)
     }
 
     /// `useProgram`, in place of `before`. Whether it draws with `program` now.

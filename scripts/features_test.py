@@ -42,6 +42,28 @@ class Rules(unittest.TestCase):
         self.assertEqual(len(unparsed), 1)
 
 
+class Interfaces(unittest.TestCase):
+    def test_a_mixin_s_members_are_each_interface_s_that_includes_it(self):
+        found = features.interfaces_of('''
+            interface One [type = dom::A] {
+                includes Shared;
+                constructor() = a::new;
+                method f() = a::f;
+            }
+            mixin Shared {
+                const A: u32 = 1;
+                attribute r#type: String { get = a::kind; }
+            }
+            interface Two : One [type = dom::A] {
+                includes Shared;
+            }
+            interface Three [type = dom::B] {}
+        ''')
+        self.assertEqual(
+            found, {"One": {"<constructor>", "f", "A", "type"}, "Two": {"A", "type"}, "Three": set()}
+        )
+
+
 class Expectations(unittest.TestCase):
     def test_no_section_passes(self):
         self.assertEqual(features.ini_status("# only a comment\n"), "pass")

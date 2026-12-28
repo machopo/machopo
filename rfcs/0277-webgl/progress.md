@@ -21,7 +21,7 @@
 | 2f context 不見和回來的事件，`WEBGL_lose_context` | 完成 | 2026-12-28 |
 | 2g Khronos 的 WebGL 1 測試，沒過的修好或說明 | 完成 | 2026-12-28 |
 | 2h fuzz、文件，整段的檢查 | 完成 | 2026-12-28 |
-| 3a `getContext("webgl2")`：和 WebGL 1 共用的成員，GLSL ES 3.00 的 shader、新的 uniform 和 attribute，一次畫很多個、vertex array、畫到好幾張 | | |
+| 3a `getContext("webgl2")`：和 WebGL 1 共用的成員，GLSL ES 3.00 的 shader、新的 uniform 和 attribute，一次畫很多個、vertex array、畫到好幾張 | 完成 | 2026-12-29 |
 | 3b 緩衝區：新的綁定點、互相複製、讀回來，uniform block | | |
 | 3c 3D 和陣列的 texture、`texStorage`、sampler，從緩衝區上傳和讀到緩衝區；framebuffer 分成讀和畫的、`blitFramebuffer`、MSAA 的 renderbuffer | | |
 | 3d query、sync、transform feedback | | |
@@ -407,3 +407,23 @@
 - process 邊界：84 個情境和 20 個新的隨機種子都和預期一樣。
 - 真視窗的情境（Wayland）：127 份都過；驅動視窗的 pipe 測試和 Wayland 的平台測試也過。
 - 沒有在 macOS 和 Windows 上跑過，留到整份 RFC 做完時一起。
+
+### 3a（2026-12-29，同一台）
+
+`gl_angle`、`protocol`、`webgl`、`dom`、`dom_api`、`dom_api_macros`、`dom_js`、`dom_wasm`、`renderer` 的全部測試，`viz`、`browser`、`shell` 的 WebGL 的測試通過；`viz` 和 `gl_angle` 的也用 lavapipe 跑過。隨機指令（加了這一步的指令和 ES 3.00 的 shader）顯示卡上 2,400 頁、lavapipe 上 1,800 頁，都過。clippy、`cargo fmt --check`、八個 `sanity.py`、`protocol_overview.py --check` 通過。
+
+**怎麼做的**：
+
+- **WebGL 1 和 2 的 context 是同一種物件**（`dom::WebGlRenderingContext`、`webgl::Context`），裡面記著是哪一版，JS 的 interface 照它選。Blink 是兩個類別，`WebGL2RenderingContext` 接在共用的底下（`WebGLRenderingContextBase`）。
+- **共用的成員只寫一次**：介面表多了 `mixin`，兩個 interface 各寫一行 `includes`，和 WebIDL 一樣。
+- **WebGL 1 用擴充才有的函式，WebGL 2 是自己的**（一次畫很多個、vertex array、畫到好幾張）：同一個函式，`gl_angle` 照版本叫 ANGLE 的哪一個，因為 ANGLE 在 OpenGL ES 3 裡關掉了擴充的名字。
+- **vertex array 兩種**：WebGL 2 的是 `WebGLVertexArrayObject`，擴充的是 `WebGLVertexArrayObjectOES`，給錯是 `TypeError`，和 Chrome、Firefox、WebKit 一樣。
+- **`srcOffset` 和 `srcLength` 只複製那一段**：WebAssembly 的程式每次都給它的整塊記憶體。
+
+**和 Chrome 不一樣的**：`uniform1fv(null, 清單, srcOffset)` 的 `srcOffset` 超過清單時，這裡是 `INVALID_VALUE`，Chrome 因為位置是 `null` 就什麼都不說。沒有看過網頁靠這個。
+
+**Khronos 的測試**：WebGL 1 過 971 頁裡的 937 頁，多了 `texture-srgb-upload`（要 WebGL 2 的那一頁）。WebGL 2 跑了和這一步有關的目錄，654 頁過 575 頁，`conformance/uniforms`、`programs`、`attribs`、`conformance2/attribs`、`vertex_arrays` 全過，`conformance/glsl` 310 頁過 309 頁。沒過的都對到了後面的步驟：叫了還沒有的函式（`texStorage2D`、`texImage3D`、`bindBufferBase`、`blitFramebuffer`、`createQuery` 這些），或用到 WebGL 2 才有的格式和 framebuffer 的規則（3c）。
+
+**找到的問題**：`viz` 的 WebGL 測試很多個 process 一起跑時偶爾整批失敗（120 次 3 次，1a 起就有）。是測試自己的：一個測試已經結束，它的 context 還有話要說，找不到人聽時整條共用的 `WebGL` thread 停掉，後面的測試都跟著失敗。改成沒人聽就算了，同樣的跑法 120 次都過。
+
+**mutation test**：87 條（`webgl` 35、`dom_api` 和 `dom_js` 18、`viz` 17、`gl_angle` 7、`dom_api_macros` 7、`protocol` 3），都在 overlay 裡跑，`viz` 和 `gl_angle` 的在 Radeon 和 lavapipe 上都跑。第一輪抓到 84 條，沒抓到的 3 條都補了測試，抓到了：不見的 context 的 `getFragDataLocation` 給 0；64 位元的上限沒有讀，用的是規範的最小值；WebGL 2 的 `EXT_color_buffer_half_float` 還要另一個擴充。

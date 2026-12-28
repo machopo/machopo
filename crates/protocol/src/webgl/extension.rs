@@ -3,10 +3,11 @@
 
 use serde::{Deserialize, Serialize};
 
+use super::WebGlVersion;
 use crate::MaxWireLen;
 
 macro_rules! extensions {
-    ($($(#[$doc:meta])* $extension:ident = $name:literal;)*) => {
+    ($($(#[$doc:meta])* $extension:ident = $name:literal, in $($version:ident)|+;)*) => {
         /// One of WebGL's extensions, in the order that a page is told them.
         ///
         /// Missing is `EXT_disjoint_timer_query`: how long the GPU takes tells one page of what
@@ -25,49 +26,57 @@ macro_rules! extensions {
                     $(Self::$extension => $name,)*
                 }
             }
+
+            /// Whether there is such a one for a context of `version`: much of what WebGL 1
+            /// has as an extension is WebGL 2 itself.
+            pub const fn is_of(self, version: WebGlVersion) -> bool {
+                match self {
+                    $(Self::$extension => matches!(version, $(WebGlVersion::$version)|+),)*
+                }
+            }
         }
     };
 }
 
 extensions! {
-    AngleInstancedArrays = "ANGLE_instanced_arrays";
-    ExtBlendMinmax = "EXT_blend_minmax";
-    ExtClipControl = "EXT_clip_control";
-    ExtColorBufferHalfFloat = "EXT_color_buffer_half_float";
-    ExtDepthClamp = "EXT_depth_clamp";
-    ExtFloatBlend = "EXT_float_blend";
-    ExtFragDepth = "EXT_frag_depth";
-    ExtPolygonOffsetClamp = "EXT_polygon_offset_clamp";
-    ExtShaderTextureLod = "EXT_shader_texture_lod";
-    ExtTextureCompressionBptc = "EXT_texture_compression_bptc";
-    ExtTextureCompressionRgtc = "EXT_texture_compression_rgtc";
-    ExtTextureFilterAnisotropic = "EXT_texture_filter_anisotropic";
-    ExtTextureMirrorClampToEdge = "EXT_texture_mirror_clamp_to_edge";
-    ExtSrgb = "EXT_sRGB";
-    KhrParallelShaderCompile = "KHR_parallel_shader_compile";
-    OesElementIndexUint = "OES_element_index_uint";
-    OesFboRenderMipmap = "OES_fbo_render_mipmap";
-    OesStandardDerivatives = "OES_standard_derivatives";
-    OesTextureFloat = "OES_texture_float";
-    OesTextureFloatLinear = "OES_texture_float_linear";
-    OesTextureHalfFloat = "OES_texture_half_float";
-    OesTextureHalfFloatLinear = "OES_texture_half_float_linear";
-    OesVertexArrayObject = "OES_vertex_array_object";
-    WebglBlendFuncExtended = "WEBGL_blend_func_extended";
-    WebglColorBufferFloat = "WEBGL_color_buffer_float";
-    WebglCompressedTextureAstc = "WEBGL_compressed_texture_astc";
-    WebglCompressedTextureEtc = "WEBGL_compressed_texture_etc";
-    WebglCompressedTextureEtc1 = "WEBGL_compressed_texture_etc1";
-    WebglCompressedTexturePvrtc = "WEBGL_compressed_texture_pvrtc";
-    WebglCompressedTextureS3tc = "WEBGL_compressed_texture_s3tc";
-    WebglCompressedTextureS3tcSrgb = "WEBGL_compressed_texture_s3tc_srgb";
-    WebglDebugRendererInfo = "WEBGL_debug_renderer_info";
-    WebglDebugShaders = "WEBGL_debug_shaders";
-    WebglDepthTexture = "WEBGL_depth_texture";
-    WebglDrawBuffers = "WEBGL_draw_buffers";
-    WebglLoseContext = "WEBGL_lose_context";
-    WebglMultiDraw = "WEBGL_multi_draw";
-    WebglPolygonMode = "WEBGL_polygon_mode";
+    AngleInstancedArrays = "ANGLE_instanced_arrays", in One;
+    ExtBlendMinmax = "EXT_blend_minmax", in One;
+    ExtClipControl = "EXT_clip_control", in One | Two;
+    ExtColorBufferHalfFloat = "EXT_color_buffer_half_float", in One | Two;
+    ExtDepthClamp = "EXT_depth_clamp", in One | Two;
+    ExtFloatBlend = "EXT_float_blend", in One | Two;
+    ExtFragDepth = "EXT_frag_depth", in One;
+    ExtPolygonOffsetClamp = "EXT_polygon_offset_clamp", in One | Two;
+    ExtShaderTextureLod = "EXT_shader_texture_lod", in One;
+    ExtTextureCompressionBptc = "EXT_texture_compression_bptc", in One | Two;
+    ExtTextureCompressionRgtc = "EXT_texture_compression_rgtc", in One | Two;
+    ExtTextureFilterAnisotropic = "EXT_texture_filter_anisotropic", in One | Two;
+    ExtTextureMirrorClampToEdge = "EXT_texture_mirror_clamp_to_edge", in One | Two;
+    ExtSrgb = "EXT_sRGB", in One;
+    KhrParallelShaderCompile = "KHR_parallel_shader_compile", in One | Two;
+    OesElementIndexUint = "OES_element_index_uint", in One;
+    OesFboRenderMipmap = "OES_fbo_render_mipmap", in One;
+    OesStandardDerivatives = "OES_standard_derivatives", in One;
+    OesTextureFloat = "OES_texture_float", in One;
+    OesTextureFloatLinear = "OES_texture_float_linear", in One | Two;
+    OesTextureHalfFloat = "OES_texture_half_float", in One;
+    OesTextureHalfFloatLinear = "OES_texture_half_float_linear", in One;
+    OesVertexArrayObject = "OES_vertex_array_object", in One;
+    WebglBlendFuncExtended = "WEBGL_blend_func_extended", in One | Two;
+    WebglColorBufferFloat = "WEBGL_color_buffer_float", in One;
+    WebglCompressedTextureAstc = "WEBGL_compressed_texture_astc", in One | Two;
+    WebglCompressedTextureEtc = "WEBGL_compressed_texture_etc", in One | Two;
+    WebglCompressedTextureEtc1 = "WEBGL_compressed_texture_etc1", in One | Two;
+    WebglCompressedTexturePvrtc = "WEBGL_compressed_texture_pvrtc", in One | Two;
+    WebglCompressedTextureS3tc = "WEBGL_compressed_texture_s3tc", in One | Two;
+    WebglCompressedTextureS3tcSrgb = "WEBGL_compressed_texture_s3tc_srgb", in One | Two;
+    WebglDebugRendererInfo = "WEBGL_debug_renderer_info", in One | Two;
+    WebglDebugShaders = "WEBGL_debug_shaders", in One | Two;
+    WebglDepthTexture = "WEBGL_depth_texture", in One;
+    WebglDrawBuffers = "WEBGL_draw_buffers", in One;
+    WebglLoseContext = "WEBGL_lose_context", in One | Two;
+    WebglMultiDraw = "WEBGL_multi_draw", in One | Two;
+    WebglPolygonMode = "WEBGL_polygon_mode", in One | Two;
 }
 
 /// Some of the [`Extension`]s.
@@ -130,5 +139,14 @@ mod tests {
         assert_eq!(some.iter().collect::<Vec<_>>(), [first, last]);
         let all: Extensions = Extension::ALL.iter().copied().collect();
         assert_eq!(all.iter().collect::<Vec<_>>(), Extension::ALL);
+    }
+
+    #[test]
+    fn a_version_has_extensions_of_its_own() {
+        let versions = [WebGlVersion::One, WebGlVersion::Two];
+        let of = |extension: Extension| versions.map(|version| extension.is_of(version));
+        assert_eq!(of(Extension::OesVertexArrayObject), [true, false]);
+        assert_eq!(of(Extension::WebglMultiDraw), [true, true]);
+        assert!(Extension::ALL.iter().all(|one| of(*one) != [false; 2]));
     }
 }

@@ -102,7 +102,7 @@ impl WebGlContexts {
             buffer: wanted.buffer,
         };
         match context.wait_for_answer(create) {
-            Some(Answer::Created(created)) => Ok((context, created)),
+            Some(Answer::Created(created)) => Ok((context, *created)),
             other => {
                 tracing::warn!(context = ?context.context.id, ?other, "it wasn't made");
                 Err(NoContext::Failed)
@@ -409,7 +409,9 @@ mod tests {
 
     use crossbeam_channel::{Receiver, Sender, unbounded};
     use gfx::Size;
-    use protocol::webgl::{Compiled, DrawingBufferAttributes, Limits, Log, ShaderId, WebGlVersion};
+    use protocol::webgl::{
+        Compiled, DrawingBufferAttributes, Limits, Log, ShaderId, WebGl2Limits, WebGlVersion,
+    };
 
     use super::*;
 
@@ -437,6 +439,7 @@ mod tests {
             ..Limits::LEAST
         },
         extensions: webgl::Extensions::NONE,
+        webgl_2: Some(WebGl2Limits::LEAST),
         has_astc_hdr: false,
         is_antialiased: true,
     };
@@ -520,7 +523,7 @@ mod tests {
                         buffer: BUFFER,
                     }
                 );
-                self.answers(asked.context, Answer::Created(CREATED));
+                self.answers(asked.context, Answer::Created(Box::new(CREATED)));
             });
             let (context, created) = made.unwrap();
             assert_eq!(created, CREATED);
@@ -720,7 +723,7 @@ mod tests {
                 assert_eq!((closed.context, closed.msg), (id, WebGlMsg::Close));
                 let asked = gpu.next();
                 assert!(matches!(asked.msg, WebGlMsg::Create { .. }));
-                gpu.answers(asked.context, Answer::Created(CREATED));
+                gpu.answers(asked.context, Answer::Created(Box::new(CREATED)));
             },
         );
         let lost = contexts.iter().map(WebGlContext::loss);
@@ -758,7 +761,7 @@ mod tests {
                 if asked.msg == WebGlMsg::Close {
                     asked = gpu.next();
                 }
-                gpu.answers(asked.context, Answer::Created(CREATED));
+                gpu.answers(asked.context, Answer::Created(Box::new(CREATED)));
             })
             .unwrap()
             .0

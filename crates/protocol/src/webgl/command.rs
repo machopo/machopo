@@ -63,6 +63,15 @@ pub enum Command<'a> {
         offset: u32,
         instances: i32,
     },
+    /// As `DrawElements`, where the page says that each index is one from `start` to `end`.
+    DrawRangeElements {
+        mode: u32,
+        start: u32,
+        end: u32,
+        count: i32,
+        kind: u32,
+        offset: u32,
+    },
     Flush,
     /// Many of the others that draw at once.
     MultiDraw {
@@ -129,6 +138,14 @@ pub enum Command<'a> {
         stride: i32,
         offset: u32,
     },
+    /// As `VertexAttribPointer`, whole numbers for an attribute that is some.
+    VertexAttribIPointer {
+        index: u32,
+        size: i32,
+        kind: u32,
+        stride: i32,
+        offset: u32,
+    },
 
     // Shaders and programs.
     AttachShader {
@@ -172,6 +189,8 @@ pub enum Command<'a> {
     Uniform {
         location: i32,
         kind: UniformKind,
+        /// Matrices are row by row, and else column by column.
+        is_transposed: bool,
         /// Numbers of 32 bits each, as many as `kind` says for one value after another.
         #[serde(borrow)]
         values: Data<'a>,
@@ -319,21 +338,35 @@ pub enum UniformKind {
     Int2,
     Int3,
     Int4,
+    Uint1,
+    Uint2,
+    Uint3,
+    Uint4,
     /// Two columns of two floats each, and so on.
     Matrix2,
     Matrix3,
     Matrix4,
+    /// Two columns of three floats each, and so on.
+    Matrix2x3,
+    Matrix2x4,
+    Matrix3x2,
+    Matrix3x4,
+    Matrix4x2,
+    Matrix4x3,
 }
 
 impl UniformKind {
     /// How many numbers one value has.
     pub const fn numbers(self) -> usize {
         match self {
-            Self::Float1 | Self::Int1 => 1,
-            Self::Float2 | Self::Int2 => 2,
-            Self::Float3 | Self::Int3 => 3,
-            Self::Float4 | Self::Int4 | Self::Matrix2 => 4,
+            Self::Float1 | Self::Int1 | Self::Uint1 => 1,
+            Self::Float2 | Self::Int2 | Self::Uint2 => 2,
+            Self::Float3 | Self::Int3 | Self::Uint3 => 3,
+            Self::Float4 | Self::Int4 | Self::Uint4 | Self::Matrix2 => 4,
+            Self::Matrix2x3 | Self::Matrix3x2 => 6,
+            Self::Matrix2x4 | Self::Matrix4x2 => 8,
             Self::Matrix3 => 9,
+            Self::Matrix3x4 | Self::Matrix4x3 => 12,
             Self::Matrix4 => 16,
         }
     }
@@ -405,6 +438,8 @@ macro_rules! plain_webgl_functions {
             TexParameteri = tex_parameter_i(target: u32, name: u32, value: i32);
             VertexAttrib4f = vertex_attrib_4f(index: u32, x: f32, y: f32, z: f32, w: f32);
             VertexAttribDivisor = vertex_attrib_divisor(index: u32, divisor: u32);
+            VertexAttribI4i = vertex_attrib_i4i(index: u32, x: i32, y: i32, z: i32, w: i32);
+            VertexAttribI4ui = vertex_attrib_i4ui(index: u32, x: u32, y: u32, z: u32, w: u32);
             Viewport = viewport(x: i32, y: i32, width: i32, height: i32);
         }
     };
@@ -452,7 +487,7 @@ numbers! {
     ShaderId;
     /// A `WebGLTexture`.
     TextureId;
-    /// A `WebGLVertexArrayObjectOES`.
+    /// A `WebGLVertexArrayObject`, or the extension's.
     VertexArrayId;
 }
 
@@ -632,6 +667,7 @@ mod tests {
             Command::Uniform {
                 location: -1,
                 kind: UniformKind::Matrix2,
+                is_transposed: true,
                 values: Data(&[7; 16]),
             },
             Command::TexImage2D {

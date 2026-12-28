@@ -21,7 +21,7 @@ use dom::{
     DomString, EventTargetImpl, NameId, Node, NodeRef, NodeRoot, ObjectRef, ObjectRoot, TargetRef,
     Window, names,
 };
-use dom_api::typed::{ListNumber, NumberListTaken, NumberVec};
+use dom_api::typed::{ListNumber, NumberListTaken, NumberVec, Slice};
 use dom_api::{AnyArg, ApiCx, ApiError, Callback, DictFront, Front, FrontTypes, OpFront};
 use elise::JsEdge;
 use elise::Persistent;
@@ -3172,8 +3172,12 @@ impl<'s, K: InfoKind<'s>> OpFront for InfoOp<'_, 's, K> {
         front::copy_validated_buffer_source(value)
     }
 
-    fn copy_number_list<T: ListNumber>(&mut self, array: v8::Local<'s, v8::Value>) -> NumberVec<T> {
-        front::copy_number_list(array)
+    fn copy_number_list<T: ListNumber>(
+        &mut self,
+        array: v8::Local<'s, v8::Value>,
+        which: Slice,
+    ) -> NumberVec<T> {
+        front::copy_number_list(array, which)
     }
 
     fn incumbent_context<'gc>(

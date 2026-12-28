@@ -3,6 +3,7 @@ mod framebuffer;
 mod loss;
 mod program;
 mod texture;
+mod webgl2;
 
 use std::sync::{Mutex, MutexGuard};
 
@@ -205,7 +206,7 @@ impl Gpu for Fake {
         let is_ok = !process.fails_to_compile;
         Some(match question {
             Question::Error => Answer::Error(process.errors.pop().unwrap_or(gl::NO_ERROR)),
-            Question::Integers(_) => {
+            Question::Integers(_) | Question::FragDataLocation { .. } => {
                 Answer::Integers(BoundedVec::try_new(process.integers.clone()).unwrap())
             }
             Question::Floats(_) => {
@@ -255,8 +256,25 @@ fn created() -> Created {
             ..Limits::LEAST
         },
         extensions: Extension::ALL.iter().copied().collect(),
+        webgl_2: None,
         has_astc_hdr: false,
         is_antialiased: false,
+    }
+}
+
+/// The same of WebGL 2's.
+fn created_2() -> Created {
+    let extensions = Extension::ALL.iter().copied();
+    Created {
+        extensions: extensions
+            .filter(|extension| extension.is_of(WebGlVersion::Two))
+            .collect(),
+        webgl_2: Some(WebGl2Limits {
+            max_element_index: 1 << 32,
+            max_texture_lod_bias: 15.5,
+            ..WebGl2Limits::LEAST
+        }),
+        ..created()
     }
 }
 
@@ -283,6 +301,14 @@ fn context() -> (Context, Fake) {
     let gpu = Fake::default();
     let near = Box::new(gpu.clone());
     let context = Context::new(near, WebGlVersion::One, created(), ATTRIBUTES, CANVAS);
+    (context, gpu)
+}
+
+/// One of WebGL 2's.
+fn context_2() -> (Context, Fake) {
+    let gpu = Fake::default();
+    let near = Box::new(gpu.clone());
+    let context = Context::new(near, WebGlVersion::Two, created_2(), ATTRIBUTES, CANVAS);
     (context, gpu)
 }
 
@@ -364,7 +390,7 @@ fn it_is_as_large_as_its_canvas() {
     assert_eq!(resized(&mut context, 5000, 7), is_now(2048, 7));
     let near = Box::new(gpu.clone());
     let size = Size::new(0, 5000);
-    let other = Context::new(near, WebGlVersion::Two, created(), ATTRIBUTES, size);
+    let other = Context::new(near, WebGlVersion::Two, created_2(), ATTRIBUTES, size);
     assert_eq!(other.size(), Size::new(1, 2048));
     gpu.process().loss = Some(Loss::Gpu);
     assert!(context.is_lost_now());
@@ -608,7 +634,7 @@ fn an_answer_to_something_else_is_the_contexts_end() {
             None
         }
         fn ask(&self, _: Question) -> Option<Answer> {
-            Some(Answer::Created(created()))
+            Some(Answer::Created(Box::new(created())))
         }
         fn loss(&self) -> Option<Loss> {
             None

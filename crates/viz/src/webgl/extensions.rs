@@ -4,7 +4,7 @@
 use std::ffi::CStr;
 
 use gl_angle::{Current, gl};
-use protocol::webgl::{Extension, Extensions as Some};
+use protocol::webgl::{Extension, Extensions as Some, WebGlVersion};
 
 /// One of ANGLE's extensions, and what it is to one of WebGL's.
 enum Name {
@@ -18,9 +18,14 @@ enum Name {
 
 use Name::{Also, Needs, On};
 
-/// Every name that ANGLE is ever asked for: none comes from a renderer.
-fn names(extension: Extension) -> &'static [Name] {
+/// Every name that ANGLE is ever asked for: none comes from a renderer. In WebGL 2, what
+/// some need besides is there without a name.
+fn names(extension: Extension, version: WebGlVersion) -> &'static [Name] {
     match extension {
+        Extension::ExtColorBufferHalfFloat if version == WebGlVersion::Two => {
+            &[On(c"GL_EXT_color_buffer_half_float")]
+        }
+        Extension::WebglMultiDraw if version == WebGlVersion::Two => &[On(c"GL_ANGLE_multi_draw")],
         Extension::AngleInstancedArrays => &[On(c"GL_ANGLE_instanced_arrays")],
         Extension::ExtBlendMinmax => &[On(c"GL_EXT_blend_minmax")],
         Extension::ExtClipControl => &[On(c"GL_EXT_clip_control")],
@@ -87,6 +92,7 @@ const FLOAT_RGB: &CStr = c"GL_CHROMIUM_color_buffer_float_rgb";
 
 /// What a context has beyond WebGL, or could have.
 pub(super) struct Extensions {
+    version: WebGlVersion,
     /// Those that a page can turn on.
     pub(super) supported: Some,
     pub(super) has_astc_hdr: bool,
@@ -103,22 +109,24 @@ fn has(list: &str, name: &CStr) -> bool {
 }
 
 impl Extensions {
-    /// Those of `gl`'s context, which is new.
-    pub(super) fn of(gl: &mut Current<'_>) -> Self {
-        Self::of_names(gl.extensions())
+    /// Those of `gl`'s context, which is new and of `version`.
+    pub(super) fn of(gl: &mut Current<'_>, version: WebGlVersion) -> Self {
+        Self::of_names(gl.extensions(), version)
     }
 
     /// Those of a context that has the names `on` on, and turns on the others when asked.
-    fn of_names([on, requestable]: [String; 2]) -> Self {
+    fn of_names([on, requestable]: [String; 2], version: WebGlVersion) -> Self {
         let is_there = |name| has(&on, name) || has(&requestable, name);
         let all = Extension::ALL.iter().copied();
+        let all = all.filter(|extension| extension.is_of(version));
         let supported = all.filter(|extension| {
-            names(*extension).iter().all(|name| match name {
+            names(*extension, version).iter().all(|name| match name {
                 On(name) | Needs(name) => is_there(name),
                 Also(_) => true,
             })
         });
         Self {
+            version,
             supported: supported.collect(),
             has_astc_hdr: is_there(ASTC_HDR),
             requestable,
@@ -128,7 +136,7 @@ impl Extensions {
 
     /// The page has `extension` from now on, if it can.
     pub(super) fn turn_on(&mut self, gl: &mut Current<'_>, extension: Extension) {
-        for name in names(extension) {
+        for name in names(extension, self.version) {
             if let On(name) | Also(name) = name
                 && has(&self.requestable, name)
             {
@@ -202,7 +210,7 @@ mod tests {
     #[test]
     fn a_context_can_have_what_angle_has_all_of() {
         let of = |on: &str, requestable: &str| {
-            Extensions::of_names([on, requestable].map(str::to_owned))
+            Extensions::of_names([on, requestable].map(str::to_owned), WebGlVersion::One)
         };
         let some = |on, requestable| {
             let mut supported: Vec<_> = of(on, requestable).supported.iter().collect();
@@ -234,13 +242,25 @@ mod tests {
         assert_eq!(some("", astc), [Extension::WebglCompressedTextureAstc]);
         assert!(!of("", astc).has_astc_hdr);
         assert!(of(astc, "GL_KHR_texture_compression_astc_hdr").has_astc_hdr);
+
+        // OpenGL ES 3 has the rest of what they need.
+        let names = [String::new(), format!("{half} GL_ANGLE_multi_draw")];
+        for (version, are_there) in [(WebGlVersion::One, false), (WebGlVersion::Two, true)] {
+            let supported = Extensions::of_names(names.clone(), version).supported;
+            let these = [
+                Extension::ExtColorBufferHalfFloat,
+                Extension::WebglMultiDraw,
+            ];
+            assert_eq!(these.map(|one| supported.has(one)), [are_there; 2]);
+        }
     }
 
     /// Not every GPU draws to those without alpha.
     #[test]
     fn floats_to_draw_to_have_names() {
         let names = |names: &str| {
-            let mut some = Extensions::of_names([String::new(), names.to_owned()]);
+            let names = [String::new(), names.to_owned()];
+            let mut some = Extensions::of_names(names, WebGlVersion::One);
             some.draws_on_floats = true;
             let of = |format: u32, kind| {
                 let format = some.internal_format(format.cast_signed(), kind);
@@ -266,11 +286,23 @@ mod tests {
     fn a_page_has_what_it_asks_for_and_no_more() {
         let _gpu = drawing_tests::gpu();
         with_angle(|display| {
-            for extension in Extension::ALL.iter().copied() {
-                let mut context = display.create_context(WebGl::One).unwrap();
+            let versions = [WebGlVersion::One, WebGlVersion::Two];
+            for (extension, version) in Extension::ALL
+                .iter()
+                .flat_map(|extension| versions.map(|version| (*extension, version)))
+            {
+                let webgl = match version {
+                    WebGlVersion::One => WebGl::One,
+                    WebGlVersion::Two => WebGl::Two,
+                };
+                let mut context = display.create_context(webgl).unwrap();
                 let mut gl = display.make_current(&mut context).unwrap();
-                let mut extensions = Extensions::of(&mut gl);
+                let mut extensions = Extensions::of(&mut gl, version);
                 let is_there = extensions.supported.has(extension);
+                if !extension.is_of(version) {
+                    assert!(!is_there);
+                    continue;
+                }
                 assert!(is_there || !EVERYWHERE.contains(&extension));
                 let on = |gl: &mut Current<'_>| {
                     let [on, _] = gl.extensions();
@@ -280,10 +312,11 @@ mod tests {
                 };
                 let before = on(&mut gl);
                 extensions.turn_on(&mut gl, extension);
-                assert_eq!(gl.get_error(), gl::GL_NO_ERROR, "{extension:?}");
+                let error = gl.get_error();
+                assert_eq!(error, gl::GL_NO_ERROR, "{extension:?} {version:?}");
                 let after = on(&mut gl);
                 let is_on = |name: &CStr| after.iter().any(|one| one == name.to_str().unwrap());
-                for name in names(extension) {
+                for name in names(extension, version) {
                     match name {
                         On(name) => assert!(is_on(name) || !is_there, "{name:?}"),
                         Needs(_) | Also(_) => {}
@@ -295,7 +328,8 @@ mod tests {
                         On(one) | Also(one) => one.to_str().unwrap() == name,
                         Needs(_) => false,
                     };
-                    assert!(names(extension).iter().any(is_one), "{extension:?} {name}");
+                    let names = names(extension, version);
+                    assert!(names.iter().any(is_one), "{extension:?} {name}");
                 }
             }
         });
@@ -308,19 +342,39 @@ mod tests {
         buffer: DrawingBufferAttributes,
         test: impl FnOnce(&mut Display, &mut Context, &mut Viz) + Send + 'static,
     ) {
+        with_in(WebGlVersion::One, extension, buffer, test);
+    }
+
+    /// As [`with`], and with one of WebGL 2's, which has it by itself if it isn't an
+    /// extension there.
+    fn with_or_in_two(
+        extension: Extension,
+        buffer: DrawingBufferAttributes,
+        test: impl FnOnce(&mut Display, &mut Context, &mut Viz) + Copy + Send + 'static,
+    ) {
+        with_in(WebGlVersion::One, extension, buffer, test);
+        with_in(WebGlVersion::Two, extension, buffer, test);
+    }
+
+    fn with_in(
+        version: WebGlVersion,
+        extension: Extension,
+        buffer: DrawingBufferAttributes,
+        test: impl FnOnce(&mut Display, &mut Context, &mut Viz) + Send + 'static,
+    ) {
         let _gpu = drawing_tests::gpu();
         with_angle(move |display| {
             let mut viz = Viz::new();
-            let version = WebGlVersion::One;
             let (mut context, created) = new(display, &viz.images, version, SIZE, buffer);
             if created.extensions.has(extension) {
                 let on = Command::EnableExtension(extension);
                 run(display, &mut context, &[on]);
-                test(display, &mut context, &mut viz);
-                assert_eq!(error(display, &mut context), gl::GL_NO_ERROR);
-            } else {
+            } else if extension.is_of(version) {
                 assert!(!EVERYWHERE.contains(&extension));
+                return;
             }
+            test(display, &mut context, &mut viz);
+            assert_eq!(error(display, &mut context), gl::GL_NO_ERROR);
         });
     }
 
@@ -354,7 +408,7 @@ mod tests {
     /// The left half in one, the right half in the other, however many are drawn how.
     #[test]
     fn many_are_drawn_as_each_alone_would_be() {
-        with(
+        with_or_in_two(
             Extension::WebglMultiDraw,
             DrawingBufferAttributes::default(),
             |display, context, _| {
@@ -428,7 +482,7 @@ mod tests {
 
     #[test]
     fn a_thing_is_drawn_many_times_over() {
-        with(
+        with_or_in_two(
             Extension::AngleInstancedArrays,
             DrawingBufferAttributes::default(),
             |display, context, _| {
@@ -473,23 +527,43 @@ mod tests {
                     run(display, context, &[CLEAR, draw]);
                     assert_eq!(pixel(display, context, [5, 5]), wanted, "{draw:?}");
                 }
-                // WebGL has one at least that isn't the same for all of its corners.
+            },
+        );
+    }
+
+    /// WebGL 1 has one attribute at least that isn't the same for all corners of an instance.
+    #[test]
+    fn a_thing_with_all_its_corners_in_one_place() {
+        for version in [WebGlVersion::One, WebGlVersion::Two] {
+            let (extension, buffer) = (Extension::AngleInstancedArrays, Default::default());
+            with_in(version, extension, buffer, move |display, context, _| {
+                run(display, context, &both());
                 let divisor = Command::Plain(Plain::VertexAttribDivisor {
                     index: 0,
                     divisor: 1,
                 });
-                run(display, context, &[CLEAR, divisor, arrays(1)]);
-                assert_eq!(error(display, context), gl::GL_INVALID_OPERATION);
+                let draw = Command::DrawArraysInstanced {
+                    mode: gl::GL_TRIANGLES,
+                    first: 0,
+                    count: 3,
+                    instances: 1,
+                };
+                run(display, context, &[CLEAR, divisor, draw]);
+                let wanted = match version {
+                    WebGlVersion::One => gl::GL_INVALID_OPERATION,
+                    WebGlVersion::Two => gl::GL_NO_ERROR,
+                };
+                assert_eq!(error(display, context), wanted, "{version:?}");
                 assert_eq!(pixel(display, context, [5, 5]), NOTHING);
-            },
-        );
+            });
+        }
     }
 
     /// Where the corners are is an array's own, and one that is deleted is the context's own
     /// again.
     #[test]
     fn an_array_of_vertices_is_bound_by_its_number() {
-        with(
+        with_or_in_two(
             Extension::OesVertexArrayObject,
             DrawingBufferAttributes::default(),
             |display, context, _| {
@@ -526,7 +600,7 @@ mod tests {
                 alpha,
                 ..Default::default()
             };
-            with(
+            with_or_in_two(
                 Extension::WebglDrawBuffers,
                 buffer,
                 |display, context, viz| {
@@ -917,7 +991,7 @@ mod tests {
                     Question::IsCompiled(ShaderId(1)),
                     Question::IsLinked(ProgramId(1)),
                 ] {
-                    while context.answer(display, question) == Ok(Answer::IsDone(false)) {
+                    while context.answer(display, question.clone()) == Ok(Answer::IsDone(false)) {
                         std::thread::yield_now();
                     }
                     assert_eq!(context.answer(display, question), Ok(Answer::IsDone(true)));

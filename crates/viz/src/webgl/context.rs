@@ -15,7 +15,7 @@ use protocol::webgl::{
     ActiveInfo, Answer, BadCommand, BufferId, Command, Compiled, Created, DrawingBufferAttributes,
     FramebufferId, Limits, Linked, Log, MAX_NUMBERS, MAX_PIXEL_BYTES, Numbers, Part, Pixels,
     PixelsOf, Plain, ProgramId, Question, ReadLimits, RenderbufferId, ShaderId, Text, TextOf,
-    TextureId, UniformKind, VertexArrayId, WebGlVersion, commands,
+    TextureId, UniformKind, VertexArrayId, WebGl2Limits, WebGlVersion, commands,
 };
 
 use super::Pictures;
@@ -67,6 +67,7 @@ struct Made {
     /// Where the numbers of a command are while they are looked at as such.
     floats: Vec<f32>,
     integers: Vec<i32>,
+    unsigned: Vec<u32>,
 }
 
 impl Context {
@@ -79,15 +80,19 @@ impl Context {
         size: Size,
         buffer: DrawingBufferAttributes,
     ) -> Result<(Self, Created), Over> {
-        let version = match version {
+        let webgl = match version {
             WebGlVersion::One => gl_angle::WebGl::One,
             WebGlVersion::Two => gl_angle::WebGl::Two,
         };
-        let mut context = display.create_context(version).map_err(lost)?;
+        let mut context = display.create_context(webgl).map_err(lost)?;
         let pictures = Pictures::new(display, images, buffer.premultiplied_alpha);
         let mut gl = display.make_current(&mut context).map_err(lost)?;
         let limits = Limits::read(&mut OfContext(&mut gl));
-        let extensions = Extensions::of(&mut gl);
+        let webgl_2 = match version {
+            WebGlVersion::One => None,
+            WebGlVersion::Two => Some(WebGl2Limits::read(&mut OfContext(&mut gl))),
+        };
+        let extensions = Extensions::of(&mut gl, version);
         let drawing_buffer = DrawingBuffer::new(&mut gl, pictures, buffer, limits, size)?;
         // How a page has its rows of pixels is its renderer's to know.
         gl.pixel_store_i(gl::GL_PACK_ALIGNMENT, 1);
@@ -99,6 +104,7 @@ impl Context {
         }
         let created = Created {
             limits,
+            webgl_2,
             extensions: extensions.supported,
             has_astc_hdr: extensions.has_astc_hdr,
             is_antialiased: drawing_buffer.is_antialiased(),
@@ -194,6 +200,11 @@ impl Context {
                     gl.get_translated_shader_source(self.made.shaders.name(shader)?)
                 }
             })),
+            Question::FragDataLocation { program, name } => {
+                let program = self.made.programs.name(program)?;
+                let location = gl.get_frag_data_location(program, &name);
+                Answer::Integers(BoundedVec::try_new(vec![location]).map_err(lost)?)
+            }
         })
     }
 }
@@ -237,6 +248,10 @@ struct OfContext<'a, 'b>(&'a mut Current<'b>);
 impl ReadLimits for OfContext<'_, '_> {
     fn integers(&mut self, name: u32, values: &mut [i32]) {
         self.0.get_integers(name, values);
+    }
+
+    fn long_integers(&mut self, name: u32, values: &mut [i64]) {
+        self.0.get_long_integers(name, values);
     }
 
     fn floats(&mut self, name: u32, values: &mut [f32]) {
@@ -335,6 +350,14 @@ impl Made {
                 offset,
                 instances,
             } => gl.draw_elements_instanced(mode, count, kind, offset_of(offset), instances),
+            Command::DrawRangeElements {
+                mode,
+                start,
+                end,
+                count,
+                kind,
+                offset,
+            } => gl.draw_range_elements(mode, [start, end], count, kind, offset_of(offset)),
             Command::Flush => gl.flush(),
             Command::MultiDraw {
                 mode,
@@ -386,6 +409,13 @@ impl Made {
                 let offset = offset_of(offset);
                 gl.vertex_attrib_pointer(index, size, kind, normalized, stride, offset);
             }
+            Command::VertexAttribIPointer {
+                index,
+                size,
+                kind,
+                stride,
+                offset,
+            } => gl.vertex_attrib_i_pointer(index, size, kind, stride, offset_of(offset)),
 
             Command::AttachShader { program, shader } => {
                 gl.attach_shader(self.programs.name(program)?, self.shaders.name(shader)?);
@@ -414,8 +444,9 @@ impl Made {
             Command::Uniform {
                 location,
                 kind,
+                is_transposed,
                 values,
-            } => self.set_uniform(gl, location, kind, &values),
+            } => self.set_uniform(gl, location, kind, is_transposed, &values),
             Command::UseProgram { program } => {
                 gl.use_program(self.programs.name_or_none(program)?);
             }
@@ -717,6 +748,10 @@ impl Made {
             Numbers::OfBuffer { target, name } => {
                 gl.get_buffer_integers(target, name, &mut integers)
             }
+            Numbers::OfAttribute {
+                index,
+                name: name @ gl::GL_CURRENT_VERTEX_ATTRIB,
+            } => gl.get_vertex_attrib_pure_integers(index, name, &mut integers),
             Numbers::OfAttribute { index, name } => {
                 gl.get_vertex_attrib_integers(index, name, &mut integers)
             }
@@ -728,6 +763,13 @@ impl Made {
             }
             Numbers::OfUniform { program, location } => {
                 gl.get_uniform_integers(self.programs.name(program)?, location, &mut integers)
+            }
+            Numbers::OfUnsignedUniform { program, location } => {
+                let mut unsigned = [0; MAX_NUMBERS];
+                let program = self.programs.name(program)?;
+                let count = gl.get_uniform_unsigned_integers(program, location, &mut unsigned);
+                let unsigned = unsigned.into_iter().take(count);
+                return Ok(unsigned.map(u32::cast_signed).collect());
             }
             Numbers::OfPrecision { shader, precision } => {
                 return Ok(gl.get_shader_precision_format(shader, precision).into());
@@ -765,6 +807,7 @@ impl Made {
             // Those are whole.
             Numbers::OfBuffer { .. }
             | Numbers::OffsetOfAttribute { .. }
+            | Numbers::OfUnsignedUniform { .. }
             | Numbers::OfPrecision { .. }
             | Numbers::OfRenderbuffer { .. }
             | Numbers::OfAttachment { .. }
@@ -774,13 +817,26 @@ impl Made {
         Ok(floats)
     }
 
-    fn set_uniform(&mut self, gl: &mut Current<'_>, at: i32, kind: UniformKind, values: &[u8]) {
+    fn set_uniform(
+        &mut self,
+        gl: &mut Current<'_>,
+        at: i32,
+        kind: UniformKind,
+        by_row: bool,
+        values: &[u8],
+    ) {
         let Self {
-            floats, integers, ..
+            floats,
+            integers,
+            unsigned,
+            ..
         } = self;
         match kind {
             UniformKind::Int1 | UniformKind::Int2 | UniformKind::Int3 | UniformKind::Int4 => {
                 read_numbers(integers, values, i32::from_ne_bytes);
+            }
+            UniformKind::Uint1 | UniformKind::Uint2 | UniformKind::Uint3 | UniformKind::Uint4 => {
+                read_numbers(unsigned, values, u32::from_ne_bytes);
             }
             _ => read_numbers(floats, values, f32::from_ne_bytes),
         }
@@ -793,9 +849,19 @@ impl Made {
             UniformKind::Int2 => gl.uniform_2iv(at, integers.as_chunks().0),
             UniformKind::Int3 => gl.uniform_3iv(at, integers.as_chunks().0),
             UniformKind::Int4 => gl.uniform_4iv(at, integers.as_chunks().0),
-            UniformKind::Matrix2 => gl.uniform_matrix_2fv(at, false, floats.as_chunks().0),
-            UniformKind::Matrix3 => gl.uniform_matrix_3fv(at, false, floats.as_chunks().0),
-            UniformKind::Matrix4 => gl.uniform_matrix_4fv(at, false, floats.as_chunks().0),
+            UniformKind::Uint1 => gl.uniform_1uiv(at, unsigned.as_chunks().0),
+            UniformKind::Uint2 => gl.uniform_2uiv(at, unsigned.as_chunks().0),
+            UniformKind::Uint3 => gl.uniform_3uiv(at, unsigned.as_chunks().0),
+            UniformKind::Uint4 => gl.uniform_4uiv(at, unsigned.as_chunks().0),
+            UniformKind::Matrix2 => gl.uniform_matrix_2fv(at, by_row, floats.as_chunks().0),
+            UniformKind::Matrix3 => gl.uniform_matrix_3fv(at, by_row, floats.as_chunks().0),
+            UniformKind::Matrix4 => gl.uniform_matrix_4fv(at, by_row, floats.as_chunks().0),
+            UniformKind::Matrix2x3 => gl.uniform_matrix_2x3fv(at, by_row, floats.as_chunks().0),
+            UniformKind::Matrix2x4 => gl.uniform_matrix_2x4fv(at, by_row, floats.as_chunks().0),
+            UniformKind::Matrix3x2 => gl.uniform_matrix_3x2fv(at, by_row, floats.as_chunks().0),
+            UniformKind::Matrix3x4 => gl.uniform_matrix_3x4fv(at, by_row, floats.as_chunks().0),
+            UniformKind::Matrix4x2 => gl.uniform_matrix_4x2fv(at, by_row, floats.as_chunks().0),
+            UniformKind::Matrix4x3 => gl.uniform_matrix_4x3fv(at, by_row, floats.as_chunks().0),
         }
     }
 }
@@ -1404,6 +1470,7 @@ pub(super) mod tests {
             let uniform = |location, kind, values| Command::Uniform {
                 location,
                 kind,
+                is_transposed: false,
                 values: Data(values),
             };
             let one = 1i32.to_ne_bytes();
@@ -1580,6 +1647,7 @@ pub(super) mod tests {
                 let set = batch(&[Command::Uniform {
                     location,
                     kind,
+                    is_transposed: false,
                     values: Data(&values),
                 }]);
                 context.run(display, &set).unwrap();
@@ -1592,6 +1660,228 @@ pub(super) mod tests {
             let error = context.answer(display, Question::Error);
             assert_eq!(error, Ok(Answer::Error(gl::GL_NO_ERROR)));
         });
+    }
+
+    /// Those that WebGL 2 has besides, and its matrices row by row.
+    #[test]
+    fn a_uniform_of_each_kind_that_webgl_2_has() {
+        let _gpu = drawing_tests::gpu();
+        with_context(WebGlVersion::Two, |display, context, _| {
+            let unsigned = [
+                (UniformKind::Uint1, "uint"),
+                (UniformKind::Uint2, "uvec2"),
+                (UniformKind::Uint3, "uvec3"),
+                (UniformKind::Uint4, "uvec4"),
+            ];
+            let matrices = [
+                (UniformKind::Matrix2, 2, 2),
+                (UniformKind::Matrix3, 3, 3),
+                (UniformKind::Matrix4, 4, 4),
+                (UniformKind::Matrix2x3, 2, 3),
+                (UniformKind::Matrix2x4, 2, 4),
+                (UniformKind::Matrix3x2, 3, 2),
+                (UniformKind::Matrix3x4, 3, 4),
+                (UniformKind::Matrix4x2, 4, 2),
+                (UniformKind::Matrix4x3, 4, 3),
+            ];
+            let (mut uniforms, mut sum) = (String::new(), String::from("0."));
+            for (index, (_, name)) in unsigned.iter().enumerate() {
+                uniforms.push_str(&format!("uniform {name} u{index};\n"));
+                let first = if index == 0 { "" } else { ".x" };
+                sum.push_str(&format!(" + float(u{index}{first})"));
+            }
+            for (_, columns, rows) in &matrices {
+                uniforms.push_str(&format!("uniform mat{columns}x{rows} m{columns}{rows};\n"));
+                sum.push_str(&format!(" + m{columns}{rows}[0].x"));
+            }
+            let vertex =
+                format!("#version 300 es\n{uniforms}void main() {{ gl_Position = vec4({sum}); }}");
+            let fragment = "#version 300 es\nvoid main() {}";
+            let linked = link(display, context, [&vertex, fragment], &[]);
+            let (program, all) = (PROGRAM, &linked.uniforms);
+            for (index, (kind, _)) in unsigned.into_iter().enumerate() {
+                let location = at(all, &format!("u{index}"));
+                let count = u32::try_from(kind.numbers()).unwrap();
+                let wanted: Vec<u32> = (0..count).map(|at| u32::MAX - at).collect();
+                let values = wanted
+                    .iter()
+                    .map(|one| one.to_ne_bytes())
+                    .collect::<Vec<_>>();
+                let set = batch(&[Command::Uniform {
+                    location,
+                    kind,
+                    is_transposed: false,
+                    values: Data(values.as_flattened()),
+                }]);
+                context.run(display, &set).unwrap();
+                let which = Numbers::OfUnsignedUniform { program, location };
+                let set = integers(display, context, which);
+                let set: Vec<u32> = set.into_iter().map(i32::cast_unsigned).collect();
+                assert_eq!(set, wanted, "{kind:?}");
+                assert_eq!(floats(display, context, which), [0.; 0], "it is whole");
+            }
+            for (kind, columns, rows) in matrices {
+                let location = at(all, &format!("m{columns}{rows}"));
+                assert_eq!(kind.numbers(), columns * rows);
+                let counted = (0..kind.numbers()).map(|at| at as f32);
+                let values = counted.clone().map(f32::to_ne_bytes).collect::<Vec<_>>();
+                for is_transposed in [false, true] {
+                    let set = batch(&[Command::Uniform {
+                        location,
+                        kind,
+                        is_transposed,
+                        values: Data(values.as_flattened()),
+                    }]);
+                    context.run(display, &set).unwrap();
+                    let wanted: Vec<f32> = if is_transposed {
+                        let of = |column| (0..rows).map(move |row| (row * columns + column) as f32);
+                        (0..columns).flat_map(of).collect()
+                    } else {
+                        counted.clone().collect()
+                    };
+                    let set = floats(display, context, Numbers::OfUniform { program, location });
+                    assert_eq!(set, wanted, "{kind:?} {is_transposed}");
+                }
+            }
+            let error = context.answer(display, Question::Error);
+            assert_eq!(error, Ok(Answer::Error(gl::GL_NO_ERROR)));
+        });
+    }
+
+    /// From a buffer and without one, by indices of a range, to an output with a name.
+    #[test]
+    fn a_program_of_webgl_2_reads_whole_numbers() {
+        let _gpu = drawing_tests::gpu();
+        with_context(WebGlVersion::Two, |display, context, _| {
+            let vertex = "#version 300 es
+                layout(location = 0) in ivec2 at;
+                layout(location = 1) in ivec4 whole;
+                layout(location = 2) in uvec4 natural;
+                flat out float is_right;
+                void main() {
+                    bool is_one = whole == ivec4(-1, 2, -3, 4);
+                    is_right = float(is_one && natural == uvec4(4294967295u, 2, 3, 4));
+                    gl_Position = vec4(at, 0, 1);
+                }";
+            let fragment = "#version 300 es
+                precision mediump float;
+                flat in float is_right;
+                layout(location = 0) out vec4 dye;
+                void main() { dye = vec4(0, 0, is_right, 1); }";
+            link(display, context, [vertex, fragment], &[]);
+            let corners = [0, 0, -1, -1, 3, -1, -1, 3].map(i32::to_ne_bytes);
+            let (array, elements) = (gl::GL_ARRAY_BUFFER, gl::GL_ELEMENT_ARRAY_BUFFER);
+            let mut begin = Vec::new();
+            for (target, buffer, data) in [
+                (array, CORNERS, corners.as_flattened()),
+                (elements, BufferId(8), &[9, 0, 1, 2]),
+            ] {
+                begin.extend([
+                    Command::CreateBuffer { buffer },
+                    Command::BindBuffer {
+                        target,
+                        buffer: Some(buffer),
+                    },
+                    Command::BufferDataFrom {
+                        target,
+                        data: Data(data),
+                        usage: gl::GL_STATIC_DRAW,
+                    },
+                ]);
+            }
+            begin.extend([
+                Command::VertexAttribIPointer {
+                    index: 0,
+                    size: 2,
+                    // `GL_INT`.
+                    kind: 0x1404,
+                    stride: 8,
+                    offset: 8,
+                },
+                Command::Plain(Plain::EnableVertexAttribArray { index: 0 }),
+                Command::Plain(Plain::VertexAttribI4i {
+                    index: 1,
+                    x: -1,
+                    y: 2,
+                    z: -3,
+                    w: 4,
+                }),
+                Command::Plain(Plain::VertexAttribI4ui {
+                    index: 2,
+                    x: u32::MAX,
+                    y: 2,
+                    z: 3,
+                    w: 4,
+                }),
+            ]);
+            context.run(display, &batch(&begin)).unwrap();
+            let draw = |start, end, offset| {
+                batch(&[Command::DrawRangeElements {
+                    mode: gl::GL_TRIANGLES,
+                    start,
+                    end,
+                    count: 3,
+                    kind: gl::GL_UNSIGNED_BYTE,
+                    offset,
+                }])
+            };
+            let wrong = gl::GL_INVALID_VALUE;
+            for (drawn, wanted, error) in [
+                (draw(2, 0, 1), [0; 4], wrong),
+                (draw(0, 2, 1), BLUE, gl::GL_NO_ERROR),
+            ] {
+                context.run(display, &drawn).unwrap();
+                let heard = context.answer(display, Question::Error);
+                assert_eq!(heard, Ok(Answer::Error(error)));
+                assert!(
+                    pixels(display, context)
+                        .iter()
+                        .all(|pixel| *pixel == wanted)
+                );
+            }
+            let name = gl::GL_CURRENT_VERTEX_ATTRIB;
+            let current = |index| Numbers::OfAttribute { index, name };
+            assert_eq!(integers(display, context, current(1)), [-1, 2, -3, 4]);
+            assert_eq!(integers(display, context, current(2)), [-1, 2, 3, 4]);
+
+            let mut location = |program, name: &str| {
+                let name = BoundedString::try_new(name.to_owned()).unwrap();
+                context.answer(display, Question::FragDataLocation { program, name })
+            };
+            let of = |location| {
+                Ok(Answer::Integers(
+                    BoundedVec::try_new(vec![location]).unwrap(),
+                ))
+            };
+            assert_eq!(location(PROGRAM, "dye"), of(0));
+            assert_eq!(location(PROGRAM, "is_right"), of(-1));
+            assert_eq!(location(ProgramId(1), "dye"), Err(no_such()));
+        });
+    }
+
+    /// What one of WebGL 2's has at most besides is told of that alone.
+    #[test]
+    fn a_version_has_limits_of_its_own() {
+        let _gpu = drawing_tests::gpu();
+        let of = |version| {
+            with_angle(move |display| {
+                let images = GpuSharedImages::new();
+                let _renderer = WgpuRenderer::offscreen(SIZE, Arc::clone(&images)).unwrap();
+                let buffer = DrawingBufferAttributes::default();
+                let made = Context::new(display, images, version, SIZE, buffer);
+                let (_, created) = made.map_err(|over| format!("{over:?}")).unwrap();
+                created.webgl_2
+            })
+        };
+        assert_eq!(of(WebGlVersion::One), None);
+        let limits = of(WebGlVersion::Two).unwrap();
+        let least = WebGl2Limits::LEAST;
+        assert!(limits.max_draw_buffers >= least.max_draw_buffers);
+        // Every GPU has 32 bits for them.
+        assert!(limits.max_element_index > least.max_element_index);
+        assert!(limits.max_uniform_block_size >= least.max_uniform_block_size);
+        assert!(limits.max_texture_lod_bias >= least.max_texture_lod_bias);
+        assert!(limits.max_elements_indices > 0, "{limits:?}");
     }
 
     #[test]

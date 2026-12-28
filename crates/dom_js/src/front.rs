@@ -20,7 +20,7 @@ use dom::{
     names,
 };
 use dom_api::typed::{
-    BlobPartArg, ListArray, ListNumber, NumberListTaken, Radius, Uint8ClampedArg,
+    BlobPartArg, ListArray, ListNumber, NumberListTaken, Radius, Slice, Uint8ClampedArg,
 };
 use dom_api::{AnyArg, ApiCx, ApiError, DictFront, FrontTypes};
 use elise::{JsEdge, Persistent};
@@ -5310,9 +5310,11 @@ pub(crate) fn copy_validated_buffer_source(value: v8::Local<'_, v8::Value>) -> V
     Vec::new()
 }
 
-/// The numbers of an array that `number_list_arg` took: none if it is detached.
+/// Those numbers of an array that `number_list_arg` took which are `which`: none if there
+/// aren't as many, or it is detached.
 pub(crate) fn copy_number_list<T: ListNumber>(
     array: v8::Local<'_, v8::Value>,
+    which: Slice,
 ) -> dom_api::typed::NumberVec<T> {
     let Ok(view) = v8::Local::<v8::ArrayBufferView>::try_from(array) else {
         return dom_api::typed::NumberVec::new();
@@ -5322,6 +5324,7 @@ pub(crate) fn copy_number_list<T: ListNumber>(
     }
     bindings::with_view_bytes(&view, |bytes| {
         let (numbers, _) = bytes.as_chunks();
+        let numbers = which.of(numbers).unwrap_or_default();
         numbers.iter().copied().map(T::of_bytes).collect()
     })
 }

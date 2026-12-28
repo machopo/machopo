@@ -18,6 +18,9 @@
 //! }
 //! interface Name : Parent [type = path::Type] { ... }
 //!
+//! mixin Name { attribute ...; method ...; }
+//! interface Name [type = path::Type] { includes Name; ... }
+//!
 //! dictionary Name {
 //!     member: Type = default,
 //! }
@@ -33,7 +36,9 @@
 //! returns the new object (into a `dom::ObjectRef`), which the front
 //! end wraps with the call's own new wrapper. A dictionary is a struct of
 //! its members, read in their names' order (WebIDL's) before the
-//! operation.
+//! operation. A mixin's members are each interface's that includes it, where
+//! it says so: their functions take each one's `this`, so the interfaces'
+//! objects are of one type.
 //! A function takes the operation (`ApiCx`), `this` and its arguments as
 //! their types give them (`ArgType::Param`), and returns
 //! `Result<_, ApiError>` of what becomes its result's (`RetType::Ret`, by
@@ -255,7 +260,8 @@ impl Member {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MemberKind {
-    Constant(u32),
+    /// Of 32 bits, with a sign or without.
+    Constant(i64),
     Getter,
     Setter,
     Method,

@@ -29,6 +29,7 @@ use dom::{
 };
 use elise::{Gc, HeapType, JsEdge, Persistent};
 use smallvec::SmallVec;
+use webgl::WebGlVersion;
 
 use crate::ApiCx;
 
@@ -37,7 +38,7 @@ use crate::exception::ApiError;
 /// One of `roundRect`'s radii as a front end reads it
 /// (`Front::round_rect_radii_arg`).
 pub use canvas::path::Radius;
-pub use webgl::{ArrayKind, ReadPixels};
+pub use webgl::{ArrayKind, ReadPixels, Slice};
 
 /// What a front end's arguments are as its engine holds them, out of an
 /// operation and in one alike.
@@ -2380,11 +2381,11 @@ pub trait OpFront: FrontTypes {
         unreachable!("a front end binding a member taking a BufferSource reads it")
     }
 
-    /// As [`OpFront::copy_buffer_source`], the numbers of an array that
-    /// [`Front::number_list_arg`] took.
-    fn copy_number_list<T: ListNumber>(&mut self, array: Self::Any) -> NumberVec<T> {
+    /// As [`OpFront::copy_buffer_source`], those numbers of an array that
+    /// [`Front::number_list_arg`] took which are `which`: none if there aren't as many.
+    fn copy_number_list<T: ListNumber>(&mut self, array: Self::Any, which: Slice) -> NumberVec<T> {
         const { assert!(Self::STUBS, "a front end with no stubs reaches one") };
-        let _ = array;
+        let _ = (array, which);
         unreachable!("a front end binding a member taking a list of numbers reads it")
     }
 
@@ -7011,6 +7012,45 @@ pub enum NumberListTaken<A, T> {
     Sequence(NumberVec<T>),
 }
 
+impl<A: Copy, N: ListNumber> NumberListTaken<A, N> {
+    /// The numbers that `which` are: none if there aren't as many.
+    pub fn part<O: OpFront<Any = A>>(&self, op: &mut O, which: Slice) -> NumberVec<N> {
+        match self {
+            Self::Array(array) => op.copy_number_list(*array, which),
+            Self::Sequence(numbers) => which.of(numbers).unwrap_or_default().into(),
+        }
+    }
+}
+
+/// A [`NumberList`] of which a page may mean a part (`srcOffset` and `srcLength`), which
+/// comes with the arguments after it: the array may be all the memory of a page's
+/// WebAssembly, so that no more is copied than what is meant.
+pub struct NumberListPart<T>(PhantomData<T>);
+
+pub type Float32ListPart = NumberListPart<f32>;
+pub type Int32ListPart = NumberListPart<i32>;
+pub type Uint32ListPart = NumberListPart<u32>;
+
+impl<N: ListNumber> ArgType for NumberListPart<N> {
+    const DESC: TypeDesc = TypeDesc::Any;
+    const UNDEFINED_IS_DEFAULT: bool = false;
+    type Taken<T: FrontTypes> = NumberListTaken<T::Any, N>;
+    type Param<'a, 'gc, T: FrontTypes + 'a> = &'a NumberListTaken<T::Any, N>;
+
+    fn take<F: Front>(front: &mut F, index: usize) -> Option<NumberListTaken<F::Any, N>> {
+        front.number_list_arg(index)
+    }
+
+    fn param<'a, 'gc, O: OpFront + 'a>(
+        _: &mut O,
+        _: &ApiCx<'_, 'gc>,
+        taken: &'a NumberListTaken<O::Any, N>,
+        _: usize,
+    ) -> Result<&'a NumberListTaken<O::Any, N>, ApiError> {
+        Ok(taken)
+    }
+}
+
 /// What a [`NumberList`] is one of: `f32`, `i32` or `u32`.
 pub trait ListNumber: Copy + 'static {
     /// The typed array of them.
@@ -7086,7 +7126,7 @@ impl<N: ListNumber> ArgType for NumberList<N> {
         _: usize,
     ) -> Result<NumberVec<N>, ApiError> {
         Ok(match taken {
-            NumberListTaken::Array(array) => op.copy_number_list(*array),
+            NumberListTaken::Array(array) => op.copy_number_list(*array, Slice::ALL),
             NumberListTaken::Sequence(numbers) => numbers.clone(),
         })
     }
@@ -9135,6 +9175,7 @@ impl RetType for Option<RenderingContext> {
         "CanvasRenderingContext2D",
         "ImageBitmapRenderingContext",
         "WebGLRenderingContext",
+        "WebGL2RenderingContext",
     ]);
     type Ret<'gc> = Option<RenderingContextRet<'gc>>;
     pending!(PendingObject, finish_object);
@@ -9236,7 +9277,7 @@ impl ObjectType for dom::WebGlRenderingContext {
     #[inline]
     fn this<'gc, O: OpFront>(op: &mut O, cx: &ApiCx<'_, 'gc>, _: usize) -> Self::Ref<'gc> {
         op.this_as::<dom::WebGlRenderingContext>(cx)
-            .expect("the front end's checks: `this` is a WebGLRenderingContext")
+            .expect("the front end's checks: `this` is a WebGL context")
     }
 
     fn object<'gc>(object: Self::Ref<'gc>) -> ObjectRef<'gc> {
@@ -9261,7 +9302,7 @@ impl ObjectType for dom::WebGlObject {
 /// The objects of each interface that has [`dom::WebGlObject`] for its type: those of
 /// one kind.
 macro_rules! webgl_objects {
-    ($($(#[$doc:meta])* $name:ident is $kind:ident;)*) => {$(
+    ($($(#[$doc:meta])* $name:ident is $kind:ident($of:pat) $(if $is_it:expr)?;)*) => {$(
         $(#[$doc])*
         pub struct $name;
 
@@ -9294,7 +9335,7 @@ macro_rules! webgl_objects {
             }
 
             fn is_one<'gc>(cx: &ApiCx<'_, 'gc>, object: Self::Ref<'gc>) -> bool {
-                matches!(cx.webgl_object_kind(object), dom::WebGlObjectKind::$kind(_))
+                matches!(cx.webgl_object_kind(object), dom::WebGlObjectKind::$kind($of) $(if $is_it)?)
             }
         }
     )*};
@@ -9302,19 +9343,21 @@ macro_rules! webgl_objects {
 
 webgl_objects! {
     /// `WebGLBuffer`'s.
-    WebGlBufferObject is Buffer;
+    WebGlBufferObject is Buffer(_);
     /// `WebGLFramebuffer`'s.
-    WebGlFramebufferObject is Framebuffer;
+    WebGlFramebufferObject is Framebuffer(_);
     /// `WebGLProgram`'s.
-    WebGlProgramObject is Program;
+    WebGlProgramObject is Program(_);
     /// `WebGLRenderbuffer`'s.
-    WebGlRenderbufferObject is Renderbuffer;
+    WebGlRenderbufferObject is Renderbuffer(_);
     /// `WebGLShader`'s.
-    WebGlShaderObject is Shader;
+    WebGlShaderObject is Shader(_);
     /// `WebGLTexture`'s.
-    WebGlTextureObject is Texture;
+    WebGlTextureObject is Texture(_);
+    /// `WebGLVertexArrayObject`'s.
+    WebGlVertexArrayObject is VertexArray(array) if array.version() == WebGlVersion::Two;
     /// `WebGLVertexArrayObjectOES`'s.
-    WebGlVertexArrayObject is VertexArray;
+    WebGlVertexArrayObjectOes is VertexArray(array) if array.version() == WebGlVersion::One;
 }
 
 impl ObjectType for dom::WebGlExtension {
@@ -9488,6 +9531,8 @@ impl RetType for WebGlParameter {
                 None
             }
             Parameter::Number(number) => op.ret_i32(number).map(Pending::Number),
+            #[expect(clippy::cast_precision_loss, reason = "WebIDL's `long long`")]
+            Parameter::Long(number) => op.ret_f64(number as f64).map(Pending::Number),
             Parameter::Enum(number) => op.ret_u32(number).map(Pending::Number),
             Parameter::Float(number) => op.ret_f64(number.into()).map(Pending::Number),
             Parameter::Text(text) => op.ret_fresh_string(text).map(Pending::Text),
@@ -12145,9 +12190,12 @@ pub fn interface_of<'gc>(cx: &ApiCx<'_, 'gc>, object: ObjectRef<'gc>) -> usize {
         ObjectRef::ImageBitmapRenderingContext(_) => {
             const { crate::declare::interface_index("ImageBitmapRenderingContext") }
         }
-        ObjectRef::WebGlRenderingContext(_) => {
-            const { crate::declare::interface_index("WebGLRenderingContext") }
-        }
+        ObjectRef::WebGlRenderingContext(context) => match cx.webgl_version(context) {
+            WebGlVersion::One => const { crate::declare::interface_index("WebGLRenderingContext") },
+            WebGlVersion::Two => {
+                const { crate::declare::interface_index("WebGL2RenderingContext") }
+            }
+        },
         ObjectRef::WebGlObject(object) => match cx.webgl_object_kind(object) {
             dom::WebGlObjectKind::Buffer(_) => {
                 const { crate::declare::interface_index("WebGLBuffer") }
@@ -12167,9 +12215,14 @@ pub fn interface_of<'gc>(cx: &ApiCx<'_, 'gc>, object: ObjectRef<'gc>) -> usize {
             dom::WebGlObjectKind::Texture(_) => {
                 const { crate::declare::interface_index("WebGLTexture") }
             }
-            dom::WebGlObjectKind::VertexArray(_) => {
-                const { crate::declare::interface_index("WebGLVertexArrayObjectOES") }
-            }
+            dom::WebGlObjectKind::VertexArray(array) => match array.version() {
+                WebGlVersion::One => {
+                    const { crate::declare::interface_index("WebGLVertexArrayObjectOES") }
+                }
+                WebGlVersion::Two => {
+                    const { crate::declare::interface_index("WebGLVertexArrayObject") }
+                }
+            },
         },
         ObjectRef::WebGlExtension(extension) => {
             webgl_extension_interface(cx.webgl_extension_kind(extension))

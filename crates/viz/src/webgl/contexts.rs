@@ -271,7 +271,7 @@ impl Sequence {
                 let images = Arc::clone(&webgl.images);
                 let (context, created) = Context::new(display, images, version, size, buffer)?;
                 contexts.insert(place.number, (context, Arc::downgrade(self)));
-                self.answers(Answer::Created(created));
+                self.answers(Answer::Created(Box::new(created)));
             }
             WebGlMsg::Commands(batch) => {
                 let (context, _) = contexts.get_mut(&place.number).ok_or_else(none)?;

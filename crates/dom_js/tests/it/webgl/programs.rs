@@ -4,8 +4,13 @@ use super::*;
 
 impl Page {
     /// One whose `p` is linked and drawn with, and whose `at` finds a uniform of it.
-    fn with_program() -> Self {
-        let mut page = Self::with_context();
+    pub(super) fn with_program() -> Self {
+        Self::with_context().and_program()
+    }
+
+    /// The same, of the context that it has.
+    pub(super) fn and_program(self) -> Self {
+        let mut page = self;
         page.eval(
             "var p = gl.createProgram(); gl.linkProgram(p); gl.useProgram(p);
              var at = name => gl.getUniformLocation(p, name); 0",
@@ -28,9 +33,9 @@ fn where_uniforms_are() {
         "var info = gl.getActiveUniform(p, 0), of = gl.getActiveAttrib(p, 0);
          [info, info instanceof WebGLActiveInfo, info.name, info.type === gl.FLOAT_VEC4, info.size,
           of.name, of.type === gl.FLOAT_VEC2, of.size, gl.getProgramParameter(p, gl.ACTIVE_UNIFORMS),
-          gl.getError(), gl.getActiveUniform(p, 3), gl.getError(), gl.getActiveAttrib(p, 1),
+          gl.getError(), gl.getActiveUniform(p, 4), gl.getError(), gl.getActiveAttrib(p, 1),
           gl.getError()].map(String).join()",
-        "[object WebGLActiveInfo],true,lights[0],true,3,at,true,1,3,0,null,1281,null,1281",
+        "[object WebGLActiveInfo],true,lights[0],true,3,at,true,1,4,0,null,1281,null,1281",
         &[],
     );
 }

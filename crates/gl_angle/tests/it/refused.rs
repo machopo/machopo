@@ -5,6 +5,9 @@ use gl_angle::{Context, Current, Display, WebGl, gl};
 
 use crate::angle::{BYTES, SIDE, picture, program, program_of, read, triangle, with_angle};
 
+/// `GL_INT`.
+const INT: u32 = 0x1404;
+
 fn webgl2(display: &Display) -> Context {
     display.create_context(WebGl::Two).unwrap()
 }
@@ -87,6 +90,44 @@ fn an_array_that_is_in_no_buffer() {
             gl.vertex_attrib_pointer(0, 2, gl::GL_FLOAT, false, 0, address);
             assert_eq!(gl.get_error(), gl::GL_INVALID_OPERATION, "{webgl:?}");
         }
+        // One of whole numbers may be set, but nothing is drawn by it.
+        let mut context = webgl2(display);
+        let mut gl = display.make_current(&mut context).unwrap();
+        picture(&mut gl, None);
+        let program = program_of(
+            &mut gl,
+            "#version 300 es
+            in ivec2 at; void main() { gl_Position = vec4(at, 0, 1); }",
+            "#version 300 es
+            out mediump vec4 color; void main() { color = vec4(1.0); }",
+        );
+        gl.use_program(program);
+        let array = [-1, -1, 3, -1, -1, 3];
+        let address = array.as_ptr().addr();
+        gl.vertex_attrib_i_pointer(0, 2, INT, 0, address);
+        gl.enable_vertex_attrib_array(0);
+        assert_eq!(gl.get_error(), gl::GL_NO_ERROR);
+        gl.draw_arrays(gl::GL_TRIANGLES, 0, 3);
+        assert_eq!(gl.get_error(), gl::GL_INVALID_OPERATION);
+        assert!(read(&mut gl).iter().all(|pixel| *pixel == [0; 4]));
+        // Nor is it set in an array of the page's.
+        let own = gl.create_vertex_array();
+        gl.bind_vertex_array(own);
+        gl.vertex_attrib_i_pointer(0, 2, INT, 0, address);
+        assert_eq!(gl.get_error(), gl::GL_INVALID_OPERATION);
+        // The same numbers from a buffer are drawn.
+        let buffer = gl.create_buffer();
+        gl.bind_buffer(gl::GL_ARRAY_BUFFER, buffer);
+        let numbers = array.map(i32::to_ne_bytes);
+        gl.buffer_data(
+            gl::GL_ARRAY_BUFFER,
+            numbers.as_flattened(),
+            gl::GL_STATIC_DRAW,
+        );
+        gl.vertex_attrib_i_pointer(0, 2, INT, 0, 0);
+        gl.enable_vertex_attrib_array(0);
+        gl.draw_arrays(gl::GL_TRIANGLES, 0, 3);
+        assert!(read(&mut gl).iter().all(|pixel| *pixel == [255; 4]));
     });
 }
 

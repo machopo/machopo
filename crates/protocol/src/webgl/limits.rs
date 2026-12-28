@@ -17,6 +17,9 @@ const MAX_DRAWING_BUFFER_AREA: f64 = 5760.0 * 5760.0;
 pub enum Limit {
     Integer(i32),
     Integers([i32; 2]),
+    /// One that may have more than 32 bits.
+    Long(i64),
+    Float(f32),
     Floats([f32; 2]),
 }
 
@@ -24,6 +27,7 @@ pub enum Limit {
 pub trait ReadLimits {
     /// Each stays as it is in `values` if there is none of that name.
     fn integers(&mut self, name: u32, values: &mut [i32]);
+    fn long_integers(&mut self, name: u32, values: &mut [i64]);
     fn floats(&mut self, name: u32, values: &mut [f32]);
 }
 
@@ -49,6 +53,24 @@ impl Read for [i32; 2] {
     }
 }
 
+impl Read for i64 {
+    fn or_read(self, name: u32, from: &mut impl ReadLimits) -> Self {
+        let mut value = [self];
+        from.long_integers(name, &mut value);
+        let [value] = value;
+        value
+    }
+}
+
+impl Read for f32 {
+    fn or_read(self, name: u32, from: &mut impl ReadLimits) -> Self {
+        let mut value = [self];
+        from.floats(name, &mut value);
+        let [value] = value;
+        value
+    }
+}
+
 impl Read for [f32; 2] {
     fn or_read(mut self, name: u32, from: &mut impl ReadLimits) -> Self {
         from.floats(name, &mut self);
@@ -68,6 +90,18 @@ impl From<[i32; 2]> for Limit {
     }
 }
 
+impl From<i64> for Limit {
+    fn from(value: i64) -> Self {
+        Self::Long(value)
+    }
+}
+
+impl From<f32> for Limit {
+    fn from(value: f32) -> Self {
+        Self::Float(value)
+    }
+}
+
 impl From<[f32; 2]> for Limit {
     fn from(value: [f32; 2]) -> Self {
         Self::Floats(value)
@@ -75,15 +109,20 @@ impl From<[f32; 2]> for Limit {
 }
 
 macro_rules! limits {
-    ($($(#[$doc:meta])* $field:ident: $kind:ty = $name:literal, at least $least:expr;)*) => {
-        /// What a context has at most, and it doesn't change.
+    (
+        $(#[$of:meta])*
+        $limits:ident {
+            $($(#[$doc:meta])* $field:ident: $kind:ty = $name:literal, at least $least:expr;)*
+        }
+    ) => {
+        $(#[$of])*
         #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, MaxWireLen)]
-        pub struct Limits {
+        pub struct $limits {
             $($(#[$doc])* pub $field: $kind,)*
         }
 
-        impl Limits {
-            /// As little as OpenGL ES 2 lets there be.
+        impl $limits {
+            /// As little as OpenGL ES lets there be.
             pub const LEAST: Self = Self { $($field: $least,)* };
 
             pub fn read(from: &mut impl ReadLimits) -> Self {
@@ -102,6 +141,8 @@ macro_rules! limits {
 }
 
 limits! {
+/// What a context has at most, and it doesn't change.
+Limits {
     aliased_line_width_range: [f32; 2] = 0x846E, at least [1.0, 1.0];
     aliased_point_size_range: [f32; 2] = 0x846D, at least [1.0, 1.0];
     max_combined_texture_image_units: i32 = 0x8B4D, at least 8;
@@ -118,6 +159,43 @@ limits! {
     /// How wide what it draws on is at most, and how high.
     max_viewport_dims: [i32; 2] = 0x0D3A, at least [64, 64];
     subpixel_bits: i32 = 0x0D50, at least 4;
+}
+}
+
+limits! {
+/// What one of WebGL 2's has besides.
+WebGl2Limits {
+    max_3d_texture_size: i32 = 0x8073, at least 256;
+    max_array_texture_layers: i32 = 0x88FF, at least 256;
+    max_color_attachments: i32 = 0x8CDF, at least 4;
+    max_combined_fragment_uniform_components: i64 = 0x8A33, at least 50_048;
+    max_combined_uniform_blocks: i32 = 0x8A2E, at least 24;
+    max_combined_vertex_uniform_components: i64 = 0x8A31, at least 50_176;
+    max_draw_buffers: i32 = 0x8824, at least 4;
+    max_element_index: i64 = 0x8D6B, at least 0x00FF_FFFF;
+    max_elements_indices: i32 = 0x80E9, at least 0;
+    max_elements_vertices: i32 = 0x80E8, at least 0;
+    max_fragment_input_components: i32 = 0x9125, at least 60;
+    max_fragment_uniform_blocks: i32 = 0x8A2D, at least 12;
+    max_fragment_uniform_components: i32 = 0x8B49, at least 896;
+    max_program_texel_offset: i32 = 0x8905, at least 7;
+    max_samples: i32 = 0x8D57, at least 4;
+    max_server_wait_timeout: i64 = 0x9111, at least 0;
+    max_texture_lod_bias: f32 = 0x84FD, at least 2.0;
+    max_transform_feedback_interleaved_components: i32 = 0x8C8A, at least 64;
+    max_transform_feedback_separate_attribs: i32 = 0x8C8B, at least 4;
+    max_transform_feedback_separate_components: i32 = 0x8C80, at least 4;
+    max_uniform_block_size: i64 = 0x8A30, at least 16_384;
+    max_uniform_buffer_bindings: i32 = 0x8A2F, at least 24;
+    max_varying_components: i32 = 0x8B4B, at least 60;
+    max_vertex_output_components: i32 = 0x9122, at least 64;
+    max_vertex_uniform_blocks: i32 = 0x8A2B, at least 12;
+    max_vertex_uniform_components: i32 = 0x8B4A, at least 1024;
+    /// It is negative: as far back as a shader may read.
+    min_program_texel_offset: i32 = 0x8904, at least -8;
+    /// What a part of a buffer that uniforms are read from begins at a multiple of.
+    uniform_buffer_offset_alignment: i32 = 0x8A34, at least 256;
+}
 }
 
 impl Limits {
@@ -159,10 +237,19 @@ mod tests {
             }
         }
 
+        fn long_integers(&mut self, name: u32, values: &mut [i64]) {
+            self.0 += 1;
+            if name == 0x8D6B {
+                values.fill(0xFFFF_FFFF);
+            }
+        }
+
         fn floats(&mut self, name: u32, values: &mut [f32]) {
             self.0 += 1;
-            if name == 0x846D {
-                values.copy_from_slice(&[1.0, 255.5]);
+            match name {
+                0x846D => values.copy_from_slice(&[1.0, 255.5]),
+                0x84FD => values.fill(15.5),
+                _ => {}
             }
         }
     }
@@ -184,6 +271,20 @@ mod tests {
         assert_eq!(limits.of_name(0x846D), Some(Limit::Floats([1.0, 255.5])));
         assert_eq!(limits.of_name(0x8869), Some(Limit::Integer(8)));
         assert_eq!(limits.of_name(0x0D34), None);
+
+        let mut driver = Driver(0);
+        let limits = WebGl2Limits::read(&mut driver);
+        assert_eq!(driver.0, 28);
+        let wanted = WebGl2Limits {
+            max_element_index: 0xFFFF_FFFF,
+            max_texture_lod_bias: 15.5,
+            ..WebGl2Limits::LEAST
+        };
+        assert_eq!(limits, wanted);
+        assert_eq!(limits.of_name(0x8D6B), Some(Limit::Long(0xFFFF_FFFF)));
+        assert_eq!(limits.of_name(0x84FD), Some(Limit::Float(15.5)));
+        assert_eq!(limits.of_name(0x8904), Some(Limit::Integer(-8)));
+        assert_eq!(limits.of_name(0x0D33), None);
     }
 
     /// As large as the canvas, but never nothing, longer than there can be, nor so large

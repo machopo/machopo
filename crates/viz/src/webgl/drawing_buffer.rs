@@ -4,7 +4,7 @@
 use std::mem::replace;
 
 use gfx::Size;
-use gl_angle::{Current, gl};
+use gl_angle::{Current, WebGl, gl};
 use protocol::webgl::{DrawingBufferAttributes, Limits};
 
 use super::context::{Over, lost};
@@ -57,6 +57,8 @@ struct Clearing {
     is_depth_written: bool,
     stencil_mask: u32,
     has_scissors: bool,
+    /// Nothing is drawn, nor cleared: only WebGL 2 can have it so.
+    is_discarded: bool,
 }
 
 impl Clearing {
@@ -80,6 +82,7 @@ impl Clearing {
             is_depth_written: is_depth_written != 0,
             stencil_mask: stencil_mask.cast_unsigned(),
             has_scissors: gl.is_enabled(gl::GL_SCISSOR_TEST),
+            is_discarded: gl.webgl() == WebGl::Two && gl.is_enabled(gl::GL_RASTERIZER_DISCARD),
         }
     }
 
@@ -91,15 +94,18 @@ impl Clearing {
         gl.depth_mask(self.is_depth_written);
         // What is cleared goes by this one, whichever way things face.
         gl.stencil_mask_separate(gl::GL_FRONT, self.stencil_mask);
-        set_scissors(gl, self.has_scissors);
+        turn(gl, gl::GL_SCISSOR_TEST, self.has_scissors);
+        if gl.webgl() == WebGl::Two {
+            turn(gl, gl::GL_RASTERIZER_DISCARD, self.is_discarded);
+        }
     }
 }
 
-fn set_scissors(gl: &mut Current<'_>, are_on: bool) {
-    if are_on {
-        gl.enable(gl::GL_SCISSOR_TEST);
+fn turn(gl: &mut Current<'_>, capability: u32, is_on: bool) {
+    if is_on {
+        gl.enable(capability);
     } else {
-        gl.disable(gl::GL_SCISSOR_TEST);
+        gl.disable(capability);
     }
 }
 
@@ -348,7 +354,7 @@ impl DrawingBuffer {
         gl.disable(gl::GL_SCISSOR_TEST);
         gl.bind_framebuffer(gl::GL_DRAW_FRAMEBUFFER, resolved);
         gl.resolve_framebuffer(side(self.size.width), side(self.size.height));
-        set_scissors(gl, has_scissors);
+        turn(gl, gl::GL_SCISSOR_TEST, has_scissors);
     }
 
     /// Has nothing on the canvas, whatever the page has set for how it draws and clears,
@@ -365,6 +371,7 @@ impl DrawingBuffer {
             is_depth_written: true,
             stencil_mask: u32::MAX,
             has_scissors: false,
+            is_discarded: false,
         };
         nothing.set(gl);
         gl.color_mask(true, true, true, true);
@@ -858,7 +865,7 @@ pub(super) mod tests {
                 (0x0BA2, &[0, 0, 61, 37]),
                 (gl::GL_RENDERBUFFER_BINDING, &[0]),
             ];
-            for bits in 0..8 {
+            for bits in 0..16 {
                 let buffer = DrawingBufferAttributes {
                     alpha: bits & 1 != 0,
                     stencil: true,
@@ -866,11 +873,25 @@ pub(super) mod tests {
                     is_preserved: bits & 4 != 0,
                     ..Default::default()
                 };
-                let version = WebGlVersion::One;
+                let version = if bits & 8 != 0 {
+                    WebGlVersion::Two
+                } else {
+                    WebGlVersion::One
+                };
                 let (mut context, _) = new(display, &viz.images, version, SIZE, buffer);
                 let context = &mut context;
                 assert_eq!(integers(display, context, 0x0C10), [0, 0, 61, 37]);
                 run(display, context, &sets);
+                let mut on = vec![gl::GL_SCISSOR_TEST];
+                if version == WebGlVersion::Two {
+                    let capability = gl::GL_RASTERIZER_DISCARD;
+                    run(
+                        display,
+                        context,
+                        &[Command::Plain(Plain::Enable { capability })],
+                    );
+                    on.push(capability);
+                }
                 let nothing = if buffer.alpha {
                     [255; 4]
                 } else {
@@ -887,8 +908,10 @@ pub(super) mod tests {
                     for (name, wanted) in kept {
                         assert_eq!(integers(display, context, name), wanted, "{name:#x}");
                     }
-                    let is_on = Question::IsEnabled(gl::GL_SCISSOR_TEST);
-                    assert_eq!(context.answer(display, is_on), Ok(Answer::IsEnabled(true)));
+                    for capability in &on {
+                        let is_on = context.answer(display, Question::IsEnabled(*capability));
+                        assert_eq!(is_on, Ok(Answer::IsEnabled(true)), "{capability:#x}");
+                    }
                     let mut floats = |name| match context
                         .answer(display, Question::Floats(Numbers::OfContext { name }))
                     {

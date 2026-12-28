@@ -30,6 +30,7 @@ use dom::{
 };
 use elise::{Gc, Persistent};
 use gfx::{AlphaType, Color, FillRule};
+use webgl::WebGlVersion;
 
 use crate::typed::{
     Callback, CanvasImageSourceParam, CanvasStyleParam, CanvasStyleRet, ImageBitmapSourceParam,
@@ -106,10 +107,10 @@ pub(crate) fn transfer_control_to_offscreen<'gc>(
     Ok(cx.transfer_control_to_offscreen(this, exec_context))
 }
 
-/// HTML's `getContext(contextId, options)`: supports `"2d"`, `"bitmaprenderer"` and
-/// `"webgl"` (mutually exclusive on a canvas; later calls with the
+/// HTML's `getContext(contextId, options)`: supports `"2d"`, `"bitmaprenderer"`,
+/// `"webgl"` and `"webgl2"` (mutually exclusive on a canvas; later calls with the
 /// same id return the existing context and ignore options); `null` for any
-/// other id (WebGL 2, WebGPU). Throws `InvalidStateError` once control has been
+/// other id (WebGPU). Throws `InvalidStateError` once control has been
 /// transferred to an `OffscreenCanvas`. Options are validated per `contextId`.
 ///
 /// None if there is to be a new WebGL context, which script may hear of ([`get_context`]).
@@ -148,8 +149,7 @@ pub(crate) fn get_context_first<'gc>(
             });
             Some(RenderingContextRet::BitmapRenderer(context))
         }
-        // Pages still ask for it by the name that it had first.
-        "webgl" | "experimental-webgl" => {
+        _ if let Some(version) = webgl_version(context_id) => {
             if cx.canvas_context(this).is_some() || cx.canvas_bitmap_renderer(this).is_some() {
                 return Ok(Some(None));
             }
@@ -159,7 +159,8 @@ pub(crate) fn get_context_first<'gc>(
             let Some(context) = cx.webgl_context(this) else {
                 return Ok(None);
             };
-            Some(RenderingContextRet::WebGl(context))
+            let is_it = cx.webgl_version(context) == version;
+            is_it.then_some(RenderingContextRet::WebGl(context))
         }
         _ => None,
     };
@@ -170,10 +171,23 @@ pub(crate) fn get_context_first<'gc>(
 pub(crate) fn get_context<H: ScriptHost>(
     host: &mut H,
     this: NodeRoot,
-    _context_id: String,
+    context_id: String,
     options: Option<crate::interfaces::CanvasContextCreationAttributes>,
 ) -> Result<Option<Persistent<dom::WebGlRenderingContext>>, ApiError> {
-    crate::webgl::create_context(host, this, options.as_ref())
+    match webgl_version(&context_id) {
+        Some(version) => crate::webgl::create_context(host, this, version, options.as_ref()),
+        None => Ok(None),
+    }
+}
+
+/// Which WebGL `context_id` is, if it is one. Pages still ask for the first by the name that
+/// it had before.
+fn webgl_version(context_id: &str) -> Option<WebGlVersion> {
+    match context_id {
+        "webgl" | "experimental-webgl" => Some(WebGlVersion::One),
+        "webgl2" => Some(WebGlVersion::Two),
+        _ => None,
+    }
 }
 
 /// The options as a context keeps them: `colorSpace` and `colorType` one

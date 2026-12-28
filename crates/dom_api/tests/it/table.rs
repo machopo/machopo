@@ -239,6 +239,7 @@ fn interfaces_have_their_parents_and_kinds_parents_first() {
             "ImageBitmap",
             "ImageBitmapRenderingContext",
             "WebGLRenderingContext",
+            "WebGL2RenderingContext",
             "WebGLContextEvent",
             "WebGLObject",
             "WebGLBuffer",
@@ -247,6 +248,7 @@ fn interfaces_have_their_parents_and_kinds_parents_first() {
             "WebGLRenderbuffer",
             "WebGLShader",
             "WebGLTexture",
+            "WebGLVertexArrayObject",
             "WebGLActiveInfo",
             "WebGLShaderPrecisionFormat",
             "WebGLUniformLocation",
@@ -501,6 +503,7 @@ fn interfaces_have_their_parents_and_kinds_parents_first() {
                 | "ImageBitmap"
                 | "ImageBitmapRenderingContext"
                 | "WebGLRenderingContext"
+                | "WebGL2RenderingContext"
                 | "WebGLObject"
                 | "WebGLBuffer"
                 | "WebGLFramebuffer"
@@ -508,6 +511,7 @@ fn interfaces_have_their_parents_and_kinds_parents_first() {
                 | "WebGLRenderbuffer"
                 | "WebGLShader"
                 | "WebGLTexture"
+                | "WebGLVertexArrayObject"
                 | "WebGLActiveInfo"
                 | "WebGLShaderPrecisionFormat"
                 | "WebGLUniformLocation"
@@ -858,6 +862,7 @@ fn interfaces_are_exposed_in_their_globals() {
             "WEBGL_lose_context",
             "WEBGL_multi_draw",
             "WEBGL_polygon_mode",
+            "WebGL2RenderingContext",
             "WebGLActiveInfo",
             "WebGLBuffer",
             "WebGLContextEvent",
@@ -870,6 +875,7 @@ fn interfaces_are_exposed_in_their_globals() {
             "WebGLShaderPrecisionFormat",
             "WebGLTexture",
             "WebGLUniformLocation",
+            "WebGLVertexArrayObject",
             "WebGLVertexArrayObjectOES",
             "WebSocket",
             "Worker",

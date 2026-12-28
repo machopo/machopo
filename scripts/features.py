@@ -317,6 +317,29 @@ class Wpt:
 # --- machopo: what the source declares ----------------------------------------
 
 
+def interfaces_of(table: str) -> dict[str, set[str]]:
+    """Each interface of `declare!`'s table and the names of its members,
+    those of the mixins that it includes with its own."""
+    interfaces: dict[str, set[str]] = {}
+    mixins: dict[str, set[str]] = {}
+    includes: list[tuple[set[str], str]] = []
+    members = None
+    for line in table.splitlines():
+        if m := re.match(r"\s*(?:partial\s+)?(interface|namespace|mixin)\s+(\w+)", line):
+            members = (mixins if m.group(1) == "mixin" else interfaces).setdefault(m.group(2), set())
+        elif members is None:
+            continue
+        elif m := re.match(r"\s*(?:static\s+)?(?:attribute|method|const)\s+(?:r#)?(\w+)", line):
+            members.add(m.group(1))
+        elif m := re.match(r"\s*includes\s+(\w+);", line):
+            includes.append((members, m.group(1)))
+        elif re.match(r"\s*constructor\(", line):
+            members.add("<constructor>")
+    for members, mixin in includes:
+        members |= mixins[mixin]
+    return interfaces
+
+
 class Source:
     """The names machopo's sources have: CSS properties, interfaces and
     their members, and every string literal that could be a name."""
@@ -327,17 +350,7 @@ class Source:
         self.properties: set[str] = set()
         for function in re.finditer(r"fn from_name\(name: &str\).*?\n    \}", text, re.S):
             self.properties.update(re.findall(r'"(-?[a-z-]+)"', function.group(0)))
-        self.interfaces: dict[str, set[str]] = {}
-        members = None
-        for line in (ROOT / "crates/dom_api/src/interfaces.rs").read_text(encoding="utf-8").splitlines():
-            if m := re.match(r"\s*(?:partial\s+)?(?:interface|namespace|mixin)\s+(\w+)", line):
-                members = self.interfaces.setdefault(m.group(1), set())
-            elif members is None:
-                continue
-            elif m := re.match(r"\s*(?:static\s+)?(?:attribute|method|const)\s+(?:r#)?(\w+)", line):
-                members.add(m.group(1))
-            elif re.match(r"\s*constructor\(", line):
-                members.add("<constructor>")
+        self.interfaces = interfaces_of((ROOT / "crates/dom_api/src/interfaces.rs").read_text(encoding="utf-8"))
         self.globals = self.interfaces.get("Window", set()) | self.interfaces.get("WindowOrWorkerGlobalScope", set())
         self.literals: set[str] = set()
         self.css_literals = set(SELECTORS_CRATE)

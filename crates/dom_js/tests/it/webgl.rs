@@ -8,6 +8,7 @@ mod loss;
 mod programs;
 mod sources;
 mod textures;
+mod webgl2;
 
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -23,7 +24,7 @@ use protocol::webgl::{
 use protocol::{BoundedBigBuffer, BoundedString, BoundedVec};
 use webgl::{
     Answer, Command, Compiled, Created, DrawingBufferAttributes, Gpu, Limits, Linked, Loss,
-    NoContext, Question, UniformKind, Wanted, WebGlPictureId, WebGlVersion,
+    NoContext, Question, UniformKind, Wanted, WebGl2Limits, WebGlPictureId, WebGlVersion,
 };
 
 /// What the GPU process was told, and what it answers.
@@ -92,6 +93,7 @@ impl Gpu for Fake {
             Command::Uniform {
                 location,
                 kind,
+                is_transposed,
                 values,
             } => {
                 let number = |bytes: &[u8; 4]| match kind {
@@ -99,10 +101,15 @@ impl Gpu for Fake {
                     | UniformKind::Int2
                     | UniformKind::Int3
                     | UniformKind::Int4 => i32::from_ne_bytes(*bytes).to_string(),
+                    UniformKind::Uint1
+                    | UniformKind::Uint2
+                    | UniformKind::Uint3
+                    | UniformKind::Uint4 => u32::from_ne_bytes(*bytes).to_string(),
                     _ => f32::from_ne_bytes(*bytes).to_string(),
                 };
                 let numbers: Vec<_> = values.as_chunks().0.iter().map(number).collect();
-                format!("{kind:?} at {location}: {}", numbers.join(" "))
+                let by_row = if is_transposed { " by row" } else { "" };
+                format!("{kind:?} at {location}{by_row}: {}", numbers.join(" "))
             }
             command => format!("{command:?}"),
         });
@@ -139,6 +146,12 @@ impl Gpu for Fake {
             Question::Integers(Numbers::OfPrecision { .. }) => {
                 Answer::Integers(BoundedVec::try_new(vec![127, 126, 23]).unwrap())
             }
+            Question::FragDataLocation { program, name } => {
+                process
+                    .told
+                    .push(format!("where {program:?} has {:?}", name.as_str()));
+                Answer::Integers(BoundedVec::try_new(vec![2]).unwrap())
+            }
             Question::Integers(_) => {
                 Answer::Integers(BoundedVec::try_new(vec![-1, 0, 5, 6]).unwrap())
             }
@@ -170,6 +183,7 @@ impl Gpu for Fake {
                     active("lights[0]", 0x8B52, 3, 0),
                     active("turn", 0x8B5C, 1, 5),
                     active("picture", 0x8B5E, 1, 6),
+                    active("how", 0x8B65, 1, 7),
                 ];
                 Answer::Linked(Linked {
                     is_ok,
@@ -241,6 +255,7 @@ impl dom_api::FrameLayout for Layout {
         }
         process.loss = None;
         let all = Extension::ALL.iter().copied();
+        let all = all.filter(|one| one.is_of(wanted.version));
         let extensions = all.filter(|one| !process.without.contains(one)).collect();
         drop(process);
         let limits = Limits {
@@ -253,6 +268,7 @@ impl dom_api::FrameLayout for Layout {
         let created = Created {
             limits,
             extensions,
+            webgl_2: (wanted.version == WebGlVersion::Two).then_some(WebGl2Limits::LEAST),
             has_astc_hdr: true,
             is_antialiased: wanted.buffer.antialias,
         };
@@ -348,6 +364,13 @@ impl Page {
         page
     }
 
+    /// The same with a context of WebGL 2's.
+    fn with_context_2() -> Self {
+        let mut page = Self::new(true);
+        page.eval("var c = canvas(), gl = c.getContext('webgl2'); 0");
+        page
+    }
+
     /// `source`'s completion value as a string, or what it throws, `!` first. It is a
     /// task.
     fn eval(&mut self, source: &str) -> String {
@@ -432,14 +455,29 @@ fn a_canvas_has_one_kind_of_context() {
         "true,1,7",
         &[],
     );
+    page.does(
+        "var c = canvas(), gl = c.getContext('webgl2');
+         [gl instanceof WebGL2RenderingContext, gl instanceof WebGLRenderingContext, String(gl),
+          gl.canvas === c, c.getContext('webgl2') === gl, c.getContext('webgl'),
+          c.getContext('experimental-webgl'), c.getContext('2d'), c.getContext('experimental-webgl2'),
+          canvas().getContext('experimental-webgl2')].join()",
+        "true,false,[object WebGL2RenderingContext],true,true,,,,,",
+        &[],
+    );
     let created = std::mem::take(&mut page.gpu.0.lock().unwrap().created);
-    let one = |width, height| Wanted {
-        version: WebGlVersion::One,
+    let one = |version, width, height| Wanted {
+        version,
         size: gfx::Size::new(width, height),
         buffer: DrawingBufferAttributes::default(),
         may_take_place: true,
     };
-    assert_eq!(created, [one(300, 150), one(0, 7)]);
+    let (first, second) = (WebGlVersion::One, WebGlVersion::Two);
+    let all = [
+        one(first, 300, 150),
+        one(first, 0, 7),
+        one(second, 300, 150),
+    ];
+    assert_eq!(created, all);
 }
 
 /// A canvas is as it was then: it may have another kind of context.

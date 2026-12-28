@@ -258,8 +258,13 @@ fn a_page_hears_why_there_is_no_context() {
             &[],
         );
         page.does(
-            "log = []; [c.getContext('none'), c.getContext('webgl2'), log.length].join()",
+            "log = []; [c.getContext('none'), c.getContext('webgpu'), log.length].join()",
             ",,0",
+            &[],
+        );
+        page.does(
+            "const said = [c.getContext('webgl2'), log.at(-1)].join(); log = []; said",
+            &format!(",{message}"),
             &[],
         );
         let wrong = page.eval("c.getContext('webgl', { powerPreference: 1 })");

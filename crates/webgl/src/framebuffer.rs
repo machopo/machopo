@@ -5,6 +5,7 @@ use std::cell::Cell;
 
 use protocol::webgl::{
     Extension, FramebufferId, MAX_PIXEL_BYTES, Numbers, Pixels, PixelsOf, RenderbufferId,
+    WebGl2Limits,
 };
 
 use crate::object::Object;
@@ -55,6 +56,13 @@ pub struct Area {
     pub format: u32,
     /// How the parts of a pixel are: WebGL's `type`.
     pub kind: u32,
+}
+
+/// Whether a framebuffer of WebGL 2's can have a color at `attachment`.
+pub(crate) fn is_color_attachment(limits: &WebGl2Limits, attachment: u32) -> bool {
+    let index = attachment.checked_sub(gl::COLOR_ATTACHMENT0);
+    let count = u32::try_from(limits.max_color_attachments).unwrap_or(0);
+    index.is_some_and(|index| index < count)
 }
 
 impl Context {
@@ -150,6 +158,9 @@ impl Context {
 
     /// Whether a framebuffer can have a color at `attachment` besides the first.
     fn has_color_attachment(&mut self, attachment: u32) -> bool {
+        if let Some(limits) = &self.limits_2 {
+            return is_color_attachment(limits, attachment);
+        }
         let Some(index) = attachment.checked_sub(gl::COLOR_ATTACHMENT0) else {
             return false;
         };
@@ -233,7 +244,8 @@ impl Context {
                     return false;
                 }
                 // Of the others, ANGLE knows which there are.
-                if level != 0 && !self.has_extension(Extension::OesFboRenderMipmap) {
+                let has_others = self.is_2() || self.has_extension(Extension::OesFboRenderMipmap);
+                if level != 0 && !has_others {
                     self.fail(gl::INVALID_VALUE);
                     return false;
                 }

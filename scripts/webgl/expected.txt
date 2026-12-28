@@ -26,9 +26,6 @@ conformance/textures/webgl_canvas/tex-2d-rgba-rgba-unsigned_byte.html
 conformance/textures/webgl_canvas/tex-2d-rgba-rgba-unsigned_short_4_4_4_4.html
 conformance/textures/webgl_canvas/tex-2d-rgba-rgba-unsigned_short_5_5_5_1.html
 
-# There is no WebGL 2 yet.
-conformance/textures/misc/texture-srgb-upload.html
-
 # An `<img>` of an SVG file has no pixels to give: a canvas doesn't draw it
 # either.
 conformance/textures/misc/tex-image-svg-image-no-natural-width-and-height.html

@@ -297,6 +297,7 @@ fn a_guest_gets_the_plain_members() {
             "ImageBitmap",
             "ImageBitmapRenderingContext",
             "WebGLRenderingContext",
+            "WebGL2RenderingContext",
             "WebGLContextEvent",
             "WebGLActiveInfo",
             "WebGLShaderPrecisionFormat",

@@ -22,7 +22,7 @@ pub use command::{BadCommand, Command, Commands, Data, NoRoom, Part, Plain, Unif
 pub use command::{BufferId, FramebufferId, ProgramId, RenderbufferId, ShaderId, TextureId};
 pub use command::{VertexArrayId, commands, push};
 pub use extension::{Extension, Extensions};
-pub use limits::{Limit, Limits, ReadLimits};
+pub use limits::{Limit, Limits, ReadLimits, WebGl2Limits};
 
 use crate::bounded::truncate_utf8_bytes;
 use crate::{BoundedBigBuffer, BoundedString, BoundedVec, MaxWireLen};
@@ -75,7 +75,7 @@ const MAX_UNIFORMS: usize = 32 << 10;
 const MAX_TEXT_BYTES: usize = 1 << 20;
 
 /// As long as a name is in a shader: WebGL 2's limit, and WebGL 1's is 256.
-const MAX_NAME_BYTES: usize = 1024;
+pub const MAX_NAME_BYTES: usize = 1024;
 
 /// One of a renderer process's contexts, as that numbers them: never the same
 /// number for two.
@@ -177,7 +177,7 @@ pub enum WebGlMsg {
 }
 
 /// What a page waits for.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, MaxWireLen)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, MaxWireLen)]
 pub enum Question {
     /// `getError`: one of the errors since it was asked last.
     Error,
@@ -199,6 +199,12 @@ pub enum Question {
     /// Whether the program is linked by now, neither.
     IsLinked(ProgramId),
     Text(TextOf),
+    /// `getFragDataLocation`: one whole number, which of the colors the output of this name
+    /// is. Less than 0 if the program has none, or isn't linked.
+    FragDataLocation {
+        program: ProgramId,
+        name: BoundedString<MAX_NAME_BYTES>,
+    },
 }
 
 /// What a page asks for that is a text.
@@ -239,6 +245,8 @@ pub enum Numbers {
     OffsetOfAttribute { index: u32, name: u32 },
     /// `getUniform`'s.
     OfUniform { program: ProgramId, location: i32 },
+    /// The same of one that has no sign.
+    OfUnsignedUniform { program: ProgramId, location: i32 },
     /// `getShaderPrecisionFormat`'s: the logarithms of the least and of the greatest that
     /// there are, and how many bits those between have.
     OfPrecision { shader: u32, precision: u32 },
@@ -282,7 +290,7 @@ pub enum WebGlClientMsg {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, MaxWireLen)]
 pub enum Answer {
     /// There is a context now.
-    Created(Created),
+    Created(Box<Created>),
     /// One of OpenGL's errors, or `GL_NO_ERROR`.
     Error(u32),
     /// None if there are none of that name, or it is wrong to ask for them.
@@ -315,6 +323,8 @@ pub const MAX_NUMBERS: usize = 16;
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, MaxWireLen)]
 pub struct Created {
     pub limits: Limits,
+    /// Of one of WebGL 2's.
+    pub webgl_2: Option<WebGl2Limits>,
     /// What a page can have turned on ([`Command::EnableExtension`]).
     pub extensions: Extensions,
     /// A texture of [`Extension::WebglCompressedTextureAstc`] may have more than 8 bits a

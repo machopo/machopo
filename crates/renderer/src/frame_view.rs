@@ -8497,6 +8497,7 @@ mod tests {
                     ..webgl::Limits::LEAST
                 },
                 extensions: webgl::Extensions::NONE,
+                webgl_2: None,
                 has_astc_hdr: false,
                 is_antialiased: false,
             };

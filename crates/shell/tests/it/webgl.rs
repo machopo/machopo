@@ -103,6 +103,70 @@ fn a_page_draws_with_webgl() {
     }
 }
 
+/// The same with WebGL 2: its shaders, whole numbers for each instance, and matrices that
+/// aren't square.
+#[test]
+fn a_page_draws_with_webgl_2() {
+    const DRAWS: &str = r#"
+        const canvas = Object.assign(document.createElement('canvas'), { width: 4, height: 1 });
+        const gl = canvas.getContext('webgl2');
+        const program = gl.createProgram();
+        for (const [kind, source] of [
+            [gl.VERTEX_SHADER, `#version 300 es
+                layout(location = 1) in ivec2 of;
+                uniform mat2x3 dyes;
+                uniform uint wide;
+                flat out vec3 dye;
+                void main() {
+                    // Two triangles, a pixel wide.
+                    vec2 corner = vec2(gl_VertexID & 1, gl_VertexID >> 1);
+                    float x = (float(of.x) + corner.x) / float(wide) * 2. - 1.;
+                    gl_Position = vec4(x, corner.y * 2. - 1., 0, 1);
+                    dye = dyes[of.y];
+                }`],
+            [gl.FRAGMENT_SHADER, `#version 300 es
+                precision mediump float;
+                flat in vec3 dye;
+                out vec4 color;
+                void main() { color = vec4(dye, 1); }`],
+        ]) {
+            const shader = gl.createShader(kind);
+            gl.shaderSource(shader, source);
+            gl.compileShader(shader);
+            gl.attachShader(program, shader);
+        }
+        gl.linkProgram(program);
+        gl.useProgram(program);
+        const at = name => gl.getUniformLocation(program, name);
+        gl.uniform1ui(at('wide'), 4);
+        const memory = new Float32Array(9);
+        memory.set([1, 0, 0, 0, 0, 1], 2);
+        gl.uniformMatrix2x3fv(at('dyes'), false, memory, 2, 6);
+        gl.bindVertexArray(gl.createVertexArray());
+        gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer());
+        gl.bufferData(gl.ARRAY_BUFFER, new Int32Array([0, 0, 1, 1, 3, 0]), gl.STATIC_DRAW);
+        gl.vertexAttribIPointer(1, 2, gl.INT, 0, 0);
+        gl.enableVertexAttribArray(1);
+        gl.vertexAttribDivisor(1, 1);
+        gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, 3);
+        const read = new Uint8Array(16);
+        gl.readPixels(0, 0, 4, 1, gl.RGBA, gl.UNSIGNED_BYTE, read);
+        return [gl.getProgramInfoLog(program), gl.getError(), [...read],
+                [...gl.getUniform(program, at('dyes'))], gl.getUniform(program, at('wide')),
+                gl.getFragDataLocation(program, 'color'), gl.getParameter(gl.MAX_DRAW_BUFFERS) >= 4];
+    "#;
+    let server = server(&[("/", Route::ok("text/html", "<!DOCTYPE html>"))]);
+    let mut browser = Browser::start_with_args_and_env(&[GPU_PROCESS, "--webgl=any"], &[]);
+    let session = browser.attach();
+    browser.navigate(&session, &server.url("/"));
+    let said = script(&mut browser, &session, DRAWS, json!([])).unwrap();
+    let (red, blue, nothing) = ([255, 0, 0, 255], [0, 0, 255, 255], [0; 4]);
+    let drawn = [red, blue, nothing, red].concat();
+    let dyes = json!([1, 0, 0, 0, 0, 1]);
+    assert_eq!(said, json!(["", 0, drawn, dyes, 4, 0, true]));
+    assert!(browser.end().success());
+}
+
 /// A picture that takes several messages each way, upside down.
 #[test]
 fn a_page_reads_the_pixels_that_it_gave_a_texture() {

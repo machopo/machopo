@@ -8,6 +8,7 @@ use std::sync::Arc;
 
 use gfx::Size;
 use gl_angle::{Display, gl};
+use protocol::bounded::BoundedString;
 use protocol::webgl::{
     Answer, BufferId, Command, Data, DrawingBufferAttributes, Extension, FramebufferId, Numbers,
     Part, PixelsOf, Plain, ProgramId, Question, ShaderId, TextOf, TextureId, WebGlVersion, push,
@@ -92,7 +93,7 @@ impl de::Error for Nothing {
 
 /// What can be turned on and off, the scissors more often than the others, and one that a
 /// page isn't to have.
-const CAPABILITIES: [u32; 13] = [
+const CAPABILITIES: [u32; 14] = [
     gl::GL_SCISSOR_TEST,
     gl::GL_SCISSOR_TEST,
     0x0B44, // culls what faces away
@@ -104,6 +105,7 @@ const CAPABILITIES: [u32; 13] = [
     0x809E, // samples by alpha
     0x80A0, // samples covered
     0x864F, // clamps the depths
+    gl::GL_RASTERIZER_DISCARD,
     0x2A02, // offsets the depths of lines
     0x92E0, // tells of errors as they are made: WebGL hasn't it
 ];
@@ -319,7 +321,7 @@ const DATA: [u8; 100] = {
 const VERTEX: &str = "attribute vec2 at; uniform mat2 turn; uniform vec2 by[2];
     void main() { gl_Position = vec4(at + turn * at + by[1], by[0].x, 1.0); }";
 
-const SOURCES: [&str; 14] = [
+const SOURCES: [&str; 16] = [
     VERTEX,
     "attribute vec4 at, too; varying vec4 v; void main() { v = too; gl_Position = at; }",
     "precision mediump float; uniform vec4 dye; uniform ivec3 parts; uniform bool is;
@@ -332,6 +334,14 @@ const SOURCES: [&str; 14] = [
     "precision mediump float; varying vec4 v; void main() { gl_FragColor = v; }",
     "#version 300 es\nin vec4 at; void main() { gl_Position = at; gl_PointSize = 9.0; }",
     "#version 300 es\nprecision highp float; out vec4 c; void main() { c = vec4(1); }",
+    "#version 300 es
+     layout(location = 0) in ivec4 at; in uvec4 too; uniform uvec2 by; uniform mat2x4 how;
+     flat out uvec4 of;
+     void main() { of = too + by.xyxy; gl_Position = vec4(at) + how[1] + float(gl_InstanceID); }",
+    "#version 300 es
+     precision highp float; flat in uvec4 of; uniform mat4x3 what;
+     layout(location = 0) out vec4 c; layout(location = 1) out uvec4 dye;
+     void main() { c = vec4(what[3], 1); dye = of; }",
     "#extension GL_ANGLE_multi_draw : require
      attribute vec2 at; void main() { gl_Position = vec4(at, float(gl_DrawID), 1.0); }",
     "#extension GL_EXT_draw_buffers : require
@@ -401,10 +411,15 @@ impl AnyCommand<'_> {
                     .of(&[gl::GL_VERTEX_SHADER, gl::GL_FRAGMENT_SHADER]);
             }
             ("VertexAttribPointer", "kind") if is_right => &[gl::GL_FLOAT],
+            // `INT` and `UNSIGNED_INT`.
+            ("VertexAttribIPointer", "kind") if is_right => &[0x1404, 0x1405],
             // The renderer lets it have 31 bits.
             (_, "offset") if is_right => &[0, 0, 0, 2, 4, 8],
             (_, "offset") => return self.random.of(&[1, 3, 1000, 1 << 20, 0x7FFF_FFFF]),
-            ("DrawElements" | "DrawElementsInstanced" | "MultiDraw", "kind") if is_right => &[
+            (
+                "DrawElements" | "DrawElementsInstanced" | "DrawRangeElements" | "MultiDraw",
+                "kind",
+            ) if is_right => &[
                 gl::GL_UNSIGNED_SHORT,
                 gl::GL_UNSIGNED_SHORT,
                 gl::GL_UNSIGNED_BYTE,
@@ -420,6 +435,7 @@ impl AnyCommand<'_> {
                 | "DrawArraysInstanced"
                 | "DrawElements"
                 | "DrawElementsInstanced"
+                | "DrawRangeElements"
                 | "MultiDraw",
                 "mode",
             ) if is_right => &[gl::GL_POINTS, gl::GL_TRIANGLES],
@@ -918,14 +934,21 @@ impl Page {
             }),
             6 if !shaders.is_empty() => {
                 let shader = ShaderId(self.random.of(shaders));
-                let of_shader = Question::Text(TextOf::Shader(shader));
-                self.random.of(&[
-                    of_shader,
-                    Question::IsCompiled(shader),
-                    Question::Text(TextOf::Renderer),
-                ])
+                match self.random.below(3) {
+                    0 => Question::Text(TextOf::Shader(shader)),
+                    1 => Question::IsCompiled(shader),
+                    _ => Question::Text(TextOf::Renderer),
+                }
             }
-            7 if !programs.is_empty() => Question::IsLinked(ProgramId(self.random.of(programs))),
+            7 if !programs.is_empty() => {
+                let program = ProgramId(self.random.of(programs));
+                if self.random.one_in(2) {
+                    return Question::IsLinked(program);
+                }
+                let name = self.random.of(&["c", "dye", "", "gl_FragColor", "c\0"]);
+                let name = BoundedString::try_new(name.to_owned()).unwrap();
+                Question::FragDataLocation { program, name }
+            }
             _ => Question::Error,
         }
     }
@@ -957,10 +980,15 @@ impl Page {
                     gl::GL_VERTEX_ATTRIB_ARRAY_STRIDE,
                 ]),
             },
-            3 if !programs.is_empty() => Numbers::OfUniform {
-                program: ProgramId(self.random.of(programs)),
-                location: self.random.of(&LOCATIONS),
-            },
+            3 if !programs.is_empty() => {
+                let program = ProgramId(self.random.of(programs));
+                let location = self.random.of(&LOCATIONS);
+                if self.random.one_in(2) {
+                    Numbers::OfUniform { program, location }
+                } else {
+                    Numbers::OfUnsignedUniform { program, location }
+                }
+            }
             // The renderer lets the page have no others.
             4 => Numbers::OfPrecision {
                 shader: self

@@ -9,6 +9,7 @@
 //!     attribute webIdlName: Type, get = module::getter, set = module::setter;
 //!     method webIdlName(arg: Type, ...) -> Type = module::function;
 //! }
+//! mixin Name { ... }
 //! ```
 //!
 //! It generates, where it is invoked:
@@ -51,6 +52,8 @@ use syn::{Attribute, Expr, Ident, LitStr, Path, Token, Type, braced, bracketed, 
 
 mod kw {
     syn::custom_keyword!(interface);
+    syn::custom_keyword!(mixin);
+    syn::custom_keyword!(includes);
     syn::custom_keyword!(dictionary);
     syn::custom_keyword!(callback);
     syn::custom_keyword!(constructor);
@@ -69,8 +72,8 @@ pub fn declare(input: TokenStream) -> TokenStream {
     }
 }
 
-/// The table: its interfaces, parents first, its dictionaries and its
-/// callback interfaces.
+/// The table: its interfaces, parents first, each with the members of the mixins it
+/// includes; its dictionaries and its callback interfaces.
 struct Table {
     interfaces: Vec<InterfaceDef>,
     dictionaries: Vec<DictionaryDef>,
@@ -123,6 +126,17 @@ struct InterfaceDef {
     /// of no global its interface isn't in: none if it is in its
     /// interface's.
     member_exposed: Vec<Option<Vec<Ident>>>,
+    /// The mixins whose members are still to be put among its own, and before which of them.
+    includes: Vec<(usize, Ident)>,
+}
+
+/// WebIDL's interface mixin (`mixin Name { .. }`): members that several interfaces have, each
+/// of which says so where they go (`includes Name;`). They are written once, and each of the
+/// interfaces has them as if they were its own.
+struct MixinDef {
+    name: Ident,
+    members: Vec<MemberDef>,
+    member_exposed: Vec<Option<Vec<Ident>>>,
 }
 
 /// The globals an interface may be exposed in (WebIDL's names, as Blink's
@@ -159,9 +173,12 @@ struct DictMemberDef {
     default: Expr,
 }
 
+#[derive(Clone)]
 enum MemberDef {
     Const {
         name: Ident,
+        /// `u32` or `i32`.
+        ty: Ident,
         value: Expr,
         secure_context: bool,
     },
@@ -305,6 +322,7 @@ enum MemberDef {
 impl Parse for Table {
     fn parse(input: ParseStream<'_>) -> syn::Result<Self> {
         let mut interfaces = Vec::new();
+        let mut mixins = Vec::new();
         let mut dictionaries = Vec::new();
         let mut callbacks = Vec::new();
         while !input.is_empty() {
@@ -312,6 +330,8 @@ impl Parse for Table {
             fork.call(Attribute::parse_outer)?;
             if fork.peek(kw::dictionary) {
                 dictionaries.push(input.parse()?);
+            } else if fork.peek(kw::mixin) {
+                mixins.push(input.parse()?);
             } else if fork.peek(kw::callback) {
                 let attrs = input.call(Attribute::parse_outer)?;
                 input.parse::<kw::callback>()?;
@@ -344,12 +364,82 @@ impl Parse for Table {
                 interfaces.push(input.parse()?);
             }
         }
+        include(&mut interfaces, &mixins)?;
         Ok(Self {
             interfaces,
             dictionaries,
             callbacks,
         })
     }
+}
+
+/// Puts the members of `mixins` among those of the `interfaces` that include them.
+fn include(interfaces: &mut [InterfaceDef], mixins: &[MixinDef]) -> syn::Result<()> {
+    for (at, mixin) in mixins.iter().enumerate() {
+        if mixins.iter().take(at).any(|other| other.name == mixin.name) {
+            let twice = format!("`{}` is declared twice", mixin.name);
+            return Err(syn::Error::new(mixin.name.span(), twice));
+        }
+        let mut included = interfaces.iter().flat_map(|interface| &interface.includes);
+        if !included.any(|(_, name)| *name == mixin.name) {
+            let unused = format!("no interface includes `{}`", mixin.name);
+            return Err(syn::Error::new(mixin.name.span(), unused));
+        }
+    }
+    for interface in interfaces {
+        // From the last on, so that where the others go stays the same.
+        while let Some((at, name)) = interface.includes.pop() {
+            let Some(mixin) = mixins.iter().find(|mixin| mixin.name == name) else {
+                let unknown = format!("no mixin `{name}` is declared");
+                return Err(syn::Error::new(name.span(), unknown));
+            };
+            let exposed = mixin.member_exposed.iter().cloned();
+            interface.member_exposed.splice(at..at, exposed);
+            let members = mixin.members.iter().cloned();
+            interface.members.splice(at..at, members);
+        }
+    }
+    Ok(())
+}
+
+impl Parse for MixinDef {
+    fn parse(input: ParseStream<'_>) -> syn::Result<Self> {
+        input.parse::<kw::mixin>()?;
+        let name = input.parse()?;
+        let body;
+        braced!(body in input);
+        let (mut members, mut member_exposed) = (Vec::new(), Vec::new());
+        while !body.is_empty() {
+            let (member, exposed) = member(&body)?;
+            members.push(member);
+            member_exposed.push(exposed);
+        }
+        Ok(Self {
+            name,
+            members,
+            member_exposed,
+        })
+    }
+}
+
+/// An interface's or a mixin's next member, and its `#[exposed(..)]`.
+fn member(body: ParseStream<'_>) -> syn::Result<(MemberDef, Option<Vec<Ident>>)> {
+    let mut attrs = body.call(Attribute::parse_outer)?;
+    let mut exposed = None;
+    if let Some(at) = attrs
+        .iter()
+        .position(|attr| attr.path().is_ident("exposed"))
+    {
+        let attr = attrs.remove(at);
+        if !body.peek(kw::attribute) && !body.peek(kw::method) {
+            return Err(syn::Error::new_spanned(
+                attr,
+                "`#[exposed(..)]` marks an interface, an attribute or a method",
+            ));
+        }
+        exposed = Some(globals(&attr)?);
+    }
+    Ok((MemberDef::parse_with(attrs, body)?, exposed))
 }
 
 impl Parse for DictionaryDef {
@@ -471,26 +561,24 @@ impl Parse for InterfaceDef {
         let body;
         braced!(body in input);
         let (mut members, mut member_exposed) = (Vec::new(), Vec::new());
+        let mut includes: Vec<(usize, Ident)> = Vec::new();
         while !body.is_empty() {
-            let mut attrs = body.call(Attribute::parse_outer)?;
-            let mut exposed = None;
-            if let Some(at) = attrs
-                .iter()
-                .position(|attr| attr.path().is_ident("exposed"))
-            {
-                let attr = attrs.remove(at);
-                if !body.peek(kw::attribute) && !body.peek(kw::method) {
-                    return Err(syn::Error::new_spanned(
-                        attr,
-                        "`#[exposed(..)]` marks an interface, an attribute or a method",
-                    ));
-                }
-                exposed = Some(globals(&attr)?);
+            if body.parse::<Option<kw::includes>>()?.is_some() {
+                includes.push((members.len(), body.parse()?));
+                body.parse::<Token![;]>()?;
+                continue;
             }
-            members.push(MemberDef::parse_with(attrs, &body)?);
+            let (member, exposed) = member(&body)?;
+            members.push(member);
             member_exposed.push(exposed);
         }
         if namespace {
+            if let Some((_, mixin)) = includes.first() {
+                return Err(syn::Error::new(
+                    mixin.span(),
+                    "a namespace includes no mixin",
+                ));
+            }
             if let Some(parent) = &parent {
                 return Err(syn::Error::new(parent.span(), "a namespace has no parent"));
             }
@@ -525,6 +613,7 @@ impl Parse for InterfaceDef {
             objects,
             members,
             member_exposed,
+            includes,
         })
     }
 }
@@ -860,13 +949,15 @@ impl MemberDef {
             let name = input.parse()?;
             input.parse::<Token![:]>()?;
             let ty: Ident = input.parse()?;
-            if ty != "u32" {
-                return Err(syn::Error::new(ty.span(), "a constant is a `u32`"));
+            if ty != "u32" && ty != "i32" {
+                let wrong = "a constant is a `u32` or an `i32`";
+                return Err(syn::Error::new(ty.span(), wrong));
             }
             input.parse::<Token![=]>()?;
             let value = input.parse()?;
             Self::Const {
                 name,
+                ty,
                 value,
                 secure_context,
             }
@@ -1053,6 +1144,7 @@ impl MemberDef {
 
 /// A method's or a constructor's argument: `name: Type`, or `name?: Type`
 /// if it is optional.
+#[derive(Clone)]
 struct Arg {
     name: Ident,
     optional: bool,
@@ -1822,18 +1914,27 @@ fn entries(interface: &InterfaceDef) -> Vec<Entry<'_>> {
         match member {
             MemberDef::Const {
                 name,
+                ty,
                 value,
                 secure_context,
             } => {
                 let js = js_name(name);
+                let returns = if ty == "i32" {
+                    quote!(I32)
+                } else {
+                    quote!(U32)
+                };
                 entries.push(Entry {
                     name: name.clone(),
                     desc: quote! {
                         #api::declare::Member {
                             name: #js,
-                            kind: #api::declare::MemberKind::Constant(#value),
+                            kind: #api::declare::MemberKind::Constant({
+                                const VALUE: #ty = #value;
+                                VALUE as i64
+                            }),
                             params: &[],
-                            returns: #api::declare::TypeDesc::U32,
+                            returns: #api::declare::TypeDesc::#returns,
                             unforgeable: false,
                             indexed: false,
                             named: ::std::option::Option::None,
@@ -3646,6 +3747,70 @@ mod tests {
         assert!(tokens.contains("type Ret = () ;"));
     }
 
+    /// What an interface includes is as if it were written there, wherever the mixin is.
+    #[test]
+    fn a_mixins_members_are_each_interfaces_that_includes_it() {
+        let expanded = |table| {
+            let table = syn::parse_str::<Table>(table).unwrap();
+            expand(&table).unwrap().to_string()
+        };
+        let included = expanded(
+            "#[exposed(Window, Worker)]
+            interface A [type = dom::A] {
+                const FIRST: u32 = 1;
+                includes Both;
+                method last() = a::last;
+                includes More;
+            }
+            mixin Both {
+                const SHARED: u32 = 2;
+                #[exposed(Window)]
+                attribute b: u32, get = both::b;
+                method c(x: u32, y?: Y) -> u32 = both::c;
+            }
+            mixin More { method d() = more::d; }
+            #[exposed(Window, Worker)]
+            interface B [type = dom::B] { includes Both; }",
+        );
+        let written = expanded(
+            "#[exposed(Window, Worker)]
+            interface A [type = dom::A] {
+                const FIRST: u32 = 1;
+                const SHARED: u32 = 2;
+                #[exposed(Window)]
+                attribute b: u32, get = both::b;
+                method c(x: u32, y?: Y) -> u32 = both::c;
+                method last() = a::last;
+                method d() = more::d;
+            }
+            #[exposed(Window, Worker)]
+            interface B [type = dom::B] {
+                const SHARED: u32 = 2;
+                #[exposed(Window)]
+                attribute b: u32, get = both::b;
+                method c(x: u32, y?: Y) -> u32 = both::c;
+            }",
+        );
+        assert_eq!(included, written);
+        for (table, wrong) in [
+            (
+                "interface A [type = dom::A] { includes Both; }",
+                "no mixin `Both` is declared",
+            ),
+            ("mixin Both {}", "no interface includes `Both`"),
+            (
+                "mixin Both {} mixin Both {} interface A [type = dom::A] { includes Both; }",
+                "`Both` is declared twice",
+            ),
+            (
+                "mixin Both {} #[namespace] interface A [type = dom::A] { includes Both; }",
+                "a namespace includes no mixin",
+            ),
+        ] {
+            assert_eq!(error(table), wrong);
+        }
+    }
+
     #[test]
     fn a_parent_is_declared_before_its_children() {
         assert_eq!(
@@ -3892,11 +4057,21 @@ mod tests {
     }
 
     #[test]
-    fn a_constant_is_a_u32() {
+    fn a_constant_has_32_bits() {
         assert_eq!(
             error("interface Node [] { const A: u16 = 1; }"),
-            "a constant is a `u32`"
+            "a constant is a `u32` or an `i32`"
         );
+        let table = "interface A [type = dom::A] { const B: u32 = 7; const C: i32 = -1; }";
+        let table = syn::parse_str::<Table>(table).unwrap();
+        let tokens = expand(&table).unwrap().to_string();
+        for (value, kind) in [("u32 = 7", "U32"), ("i32 = - 1", "I32")] {
+            let constant = format!(
+                "MemberKind :: Constant ({{ const VALUE : {value} ; VALUE as i64 }}) , \
+                 params : & [] , returns : :: dom_api :: declare :: TypeDesc :: {kind} ,"
+            );
+            assert!(tokens.contains(&constant), "{tokens}");
+        }
     }
 
     #[test]

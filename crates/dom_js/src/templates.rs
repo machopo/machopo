@@ -32,7 +32,7 @@ use crate::window::CachedAccessor;
 pub(crate) struct SecureMembers {
     /// Constants for the interface object (their prototype copies live in
     /// `prototype` in table order).
-    constants: Vec<(&'static str, u32)>,
+    constants: Vec<(&'static str, i64)>,
     /// Static methods and getters for the interface object (or namespace).
     static_members: Vec<SecureStatic>,
     /// Prototype members (or own members for `#[global]`), in table order.
@@ -56,7 +56,7 @@ enum SecureStatic {
 }
 
 enum SecureProto {
-    Constant(&'static str, u32),
+    Constant(&'static str, i64),
     Method(&'static str, v8::Global<v8::FunctionTemplate>),
     Attribute {
         name: &'static str,
@@ -164,7 +164,7 @@ fn make_template<'s>(
                 secure.constants.push((member.name, value));
             } else {
                 let name = string(scope, member.name);
-                let value = v8::Integer::new_from_unsigned(scope, value);
+                let value = whole_number(scope, value);
                 template.set_with_attr(name.into(), value.into(), constant());
             }
         }
@@ -461,7 +461,7 @@ impl<'s> Members<'_, 's, '_> {
                         secure.prototype.push(SecureProto::Constant(name, value));
                     } else {
                         let name = string(scope, name);
-                        let value = v8::Integer::new_from_unsigned(scope, value);
+                        let value = whole_number(scope, value);
                         prototype.set_with_attr(name.into(), value.into(), constant());
                     }
                 }
@@ -627,7 +627,7 @@ type InstallPairs = for<'s, 'i> fn(
 /// A constant, a method or an attribute of the prototype (or each
 /// object), put there in the table's order.
 enum Ordered<'s> {
-    Constant(&'static str, u32),
+    Constant(&'static str, i64),
     Method(&'static str, v8::Local<'s, v8::FunctionTemplate>, bool),
     Attribute(&'static str, v8::Local<'s, v8::FunctionTemplate>, bool),
 }
@@ -1457,7 +1457,7 @@ fn callback_interface_object<'s>(
     let function = template.get_function(scope)?;
     for &(name, value) in interface.constants {
         let name = string(scope, name);
-        let value = v8::Integer::new_from_unsigned(scope, value);
+        let value = whole_number(scope, value.into());
         function.define_own_property(
             scope,
             name.into(),
@@ -1885,14 +1885,14 @@ fn ensure_secure_on_interface_unchecked(
             // global object itself (installed by `install_global_secure_members`);
             // only constants go on its prototype.
             if INTERFACES[interface].global {
-                let constants: Vec<(&'static str, u32)> = scope.state().0.secure_members[interface]
+                let constants: Vec<(&'static str, i64)> = scope.state().0.secure_members[interface]
                     .as_ref()
                     .map(|secure| secure.constants.clone())
                     .unwrap_or_default();
                 let scope_ = scope.scope();
                 for (name, value) in constants {
                     let key = string(scope_, name);
-                    let value = v8::Integer::new_from_unsigned(scope_, value);
+                    let value = whole_number(scope_, value);
                     let _ = proto.define_own_property(scope_, key.into(), value.into(), constant());
                 }
             } else {
@@ -1908,7 +1908,7 @@ enum LocalStatic<'s> {
 }
 
 enum LocalProto<'s> {
-    Constant(&'static str, u32),
+    Constant(&'static str, i64),
     Method(&'static str, v8::Local<'s, v8::FunctionTemplate>),
     Attribute {
         name: &'static str,
@@ -1946,7 +1946,7 @@ fn install_secure_statics(
     let scope_ = scope.scope();
     for (name, value) in constants {
         let key = string(scope_, name);
-        let value = v8::Integer::new_from_unsigned(scope_, value);
+        let value = whole_number(scope_, value);
         let _ = target.define_own_property(scope_, key.into(), value.into(), constant());
     }
     for entry in statics {
@@ -2010,7 +2010,7 @@ fn install_secure_proto_entries(
         match entry {
             LocalProto::Constant(name, value) => {
                 let key = string(scope_, name);
-                let value = v8::Integer::new_from_unsigned(scope_, value);
+                let value = whole_number(scope_, value);
                 let _ = target.define_own_property(scope_, key.into(), value.into(), constant());
             }
             LocalProto::Method(name, ft) => {
@@ -2363,6 +2363,17 @@ pub(crate) fn to_string_tag(
 /// A WebIDL constant's attributes: read-only, not configurable.
 pub(crate) fn constant() -> v8::PropertyAttribute {
     v8::PropertyAttribute::READ_ONLY | v8::PropertyAttribute::DONT_DELETE
+}
+
+/// The value of a WebIDL constant.
+fn whole_number<'s>(scope: &v8::PinScope<'s, '_, ()>, value: i64) -> v8::Local<'s, v8::Integer> {
+    match i32::try_from(value) {
+        Ok(value) => v8::Integer::new(scope, value),
+        Err(_) => {
+            let value = u32::try_from(value).expect("a constant has 32 bits");
+            v8::Integer::new_from_unsigned(scope, value)
+        }
+    }
 }
 
 /// An internalized string of `text`, a name.

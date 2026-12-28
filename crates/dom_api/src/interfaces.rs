@@ -36,58 +36,59 @@ use crate::typed::{
     EmptyStringDefault, EncodeIntoWritten, EnforcedI32, EnforcedU32, EnforcedU64, EntryDetail,
     ErrorEventObject, EventHandler, EventOrUndefined, EventSourceObject, FetchPromise,
     FetchRequestInit, FetchResponseInit, FileObject, FileReaderObject, FilledView, FiniteDouble,
-    Float32ArrayArg, Float32List, Float64ArrayArg, FocusEventObject, FontFaceListArg,
-    FontFaceSetLoadEventObject, FontFaceSetObject, FontFaceSourceArg, FormControlsCollectionObject,
-    FormDataEntryValue, FormDataEntryValues, FormDataEventObject, FormDataObject,
-    FrameRequestCallback, FrozenArray, FrozenStrings, GetHtmlOptionsArg, HTMLCollectionOrElement,
-    HashChangeEventObject, HeaderPairs, HeadersMember, Hidden, IdbCursorKey, IdbCursorPrimaryKey,
-    IdbCursorSource, IdbCursorUpdateInput, IdbCursorValue, IdbCursorWithValueObject,
-    IdbDatabaseObject, IdbDatabasesPromise, IdbDomError, IdbEnforceRangeU32, IdbEnforceRangeU64,
-    IdbKeyArg, IdbKeyPathMember, IdbKeyPathRet, IdbKeyRangeBound, IdbOpenDbRequestObject,
-    IdbOptKeyArg, IdbOptQueryArg, IdbOptUtf16, IdbPutInput, IdbQueryArg, IdbReqEnforceRangeU32,
-    IdbReqKeyPathArg, IdbRequestObject, IdbRequestResult, IdbRequestSource, IdbStoreNames,
-    IdbTransactionObject, IdbUtf16, IdbVersionChangeEventObject, IdleRequestCallback,
-    ImageBitmapSource, InputEventObject, Int32List, IntersectionObserverCallback,
-    IntersectionObserverEntryInitArg, IntersectionObserverInitArg, IsNull, JsonData, JsonObject,
-    KeyboardEventObject, Keyframes, LegacyNullToEmptyString, LongDefaultMinusOne, LongDefaultOne,
-    LongLong, MeasureStart, MediaQueryListEventObject, MediaQueryListObject, MediaSourceObject,
-    MessageEventObject, MessageEventSource, MessagePortObject, MessagePorts, MouseEventObject,
-    MutationCallback, Names, NamespaceObject, NavigationTimingObject, NetworkInformationObject,
-    NewElement, NewFloat32Array, NewFloat64Array, NewFrozenArray, NewHtmlElement, NewImageData,
-    NewNodeLikeThis, NewObject, NewUint8Array, NoObject, NoPositionObject, NodesOrStrings,
-    NotificationObject, NotificationPermissionCallback, Nullable, NullableBody,
-    NullableElementOrLong, NullableImageBitmap, NullableNumber, NullableU32, NullableXhrBody,
-    NumberIfNumber, Numbers, ObservableArray, OffscreenCanvasObject, OffscreenContextOptions,
-    OffscreenRenderingContext, OffscreenRenderingContextId, OptionOrOptGroup, OptionalClampedI64,
-    OptionalClampedU16, OptionalInterface, OptionalNullableU32, OptionalPath2dOrString,
-    OptionalString, OptionalTimingArg, OptionalUnrestrictedDouble, OptionsCollectionObject,
-    PendingCryptoPromise, PendingOrResolvedUndefined, PendingPromise, PendingPromiseOfBool,
-    PendingPromiseOfString, PendingPromiseOfUndefined, PerformanceEntryObject,
-    PerformanceMarkObject, PerformanceMeasureObject, PerformanceNavigationObject,
-    PerformanceObject, PerformanceObserverCallback, PerformanceTimingObject,
-    PermissionStatusObject, PixelDestination, PixelSource, PointerEventListArg, PointerEventObject,
-    PointerEventSequence, PopStateEventObject, PopoverSourceObject, PositionCallback,
-    PositionErrorCallback, PresentString, ProgressEventObject, Promise, PromiseEdge,
-    PromiseOfAnimation, PromiseOfAny, PromiseOfFontFace, PromiseOfFontFaceSet, PromiseOfFontFaces,
-    PromiseOfUndefined, PromiseRejectionEventObject, QuadJson, RadioNodeListObject,
-    RadioNodeListOrElement, ReadIntoArray, ReaderError, ReaderResult, Records, RelatedTarget,
-    RenderingContext, ReportingObserverCallback, RequestInfo, ResizeObserverCallback,
-    ResourceTimingObject, Rest, RoundRectRadii, ScreenOrientationObject,
-    SecurityPolicyViolationEventObject, Sequence, Serialized, ShadowRootListArg,
-    SharedWorkerObject, SharedWorkerOptionsArg, ShowPopoverOptionsArg, SignalMember, SignalObject,
-    Slottables, SourceBufferListObject, SourceBufferObject, StaticRangeInitArg, StaticRangeListArg,
-    StorageAreaObject, StorageEventObject, StringOrNumber, StringPairs, StringSequence, Strings,
-    SubmitEventObject, SubmitterObject, TargetObject, TestReportBodyObject, TexImageSource,
-    TextEventObject, TextTrackListObject, TextTrackObject, TimelineArg, TimerHandler,
-    ToggleEventObject, TogglePopoverOptionsArg, ToggleSourceObject, TrackEventObject, TrackObject,
+    Float32ArrayArg, Float32List, Float32ListPart, Float64ArrayArg, FocusEventObject,
+    FontFaceListArg, FontFaceSetLoadEventObject, FontFaceSetObject, FontFaceSourceArg,
+    FormControlsCollectionObject, FormDataEntryValue, FormDataEntryValues, FormDataEventObject,
+    FormDataObject, FrameRequestCallback, FrozenArray, FrozenStrings, GetHtmlOptionsArg,
+    HTMLCollectionOrElement, HashChangeEventObject, HeaderPairs, HeadersMember, Hidden,
+    IdbCursorKey, IdbCursorPrimaryKey, IdbCursorSource, IdbCursorUpdateInput, IdbCursorValue,
+    IdbCursorWithValueObject, IdbDatabaseObject, IdbDatabasesPromise, IdbDomError,
+    IdbEnforceRangeU32, IdbEnforceRangeU64, IdbKeyArg, IdbKeyPathMember, IdbKeyPathRet,
+    IdbKeyRangeBound, IdbOpenDbRequestObject, IdbOptKeyArg, IdbOptQueryArg, IdbOptUtf16,
+    IdbPutInput, IdbQueryArg, IdbReqEnforceRangeU32, IdbReqKeyPathArg, IdbRequestObject,
+    IdbRequestResult, IdbRequestSource, IdbStoreNames, IdbTransactionObject, IdbUtf16,
+    IdbVersionChangeEventObject, IdleRequestCallback, ImageBitmapSource, InputEventObject,
+    Int32List, Int32ListPart, IntersectionObserverCallback, IntersectionObserverEntryInitArg,
+    IntersectionObserverInitArg, IsNull, JsonData, JsonObject, KeyboardEventObject, Keyframes,
+    LegacyNullToEmptyString, LongDefaultMinusOne, LongDefaultOne, LongLong, MeasureStart,
+    MediaQueryListEventObject, MediaQueryListObject, MediaSourceObject, MessageEventObject,
+    MessageEventSource, MessagePortObject, MessagePorts, MouseEventObject, MutationCallback, Names,
+    NamespaceObject, NavigationTimingObject, NetworkInformationObject, NewElement, NewFloat32Array,
+    NewFloat64Array, NewFrozenArray, NewHtmlElement, NewImageData, NewNodeLikeThis, NewObject,
+    NewUint8Array, NoObject, NoPositionObject, NodesOrStrings, NotificationObject,
+    NotificationPermissionCallback, Nullable, NullableBody, NullableElementOrLong,
+    NullableImageBitmap, NullableNumber, NullableU32, NullableXhrBody, NumberIfNumber, Numbers,
+    ObservableArray, OffscreenCanvasObject, OffscreenContextOptions, OffscreenRenderingContext,
+    OffscreenRenderingContextId, OptionOrOptGroup, OptionalClampedI64, OptionalClampedU16,
+    OptionalInterface, OptionalNullableU32, OptionalPath2dOrString, OptionalString,
+    OptionalTimingArg, OptionalUnrestrictedDouble, OptionsCollectionObject, PendingCryptoPromise,
+    PendingOrResolvedUndefined, PendingPromise, PendingPromiseOfBool, PendingPromiseOfString,
+    PendingPromiseOfUndefined, PerformanceEntryObject, PerformanceMarkObject,
+    PerformanceMeasureObject, PerformanceNavigationObject, PerformanceObject,
+    PerformanceObserverCallback, PerformanceTimingObject, PermissionStatusObject, PixelDestination,
+    PixelSource, PointerEventListArg, PointerEventObject, PointerEventSequence,
+    PopStateEventObject, PopoverSourceObject, PositionCallback, PositionErrorCallback,
+    PresentString, ProgressEventObject, Promise, PromiseEdge, PromiseOfAnimation, PromiseOfAny,
+    PromiseOfFontFace, PromiseOfFontFaceSet, PromiseOfFontFaces, PromiseOfUndefined,
+    PromiseRejectionEventObject, QuadJson, RadioNodeListObject, RadioNodeListOrElement,
+    ReadIntoArray, ReaderError, ReaderResult, Records, RelatedTarget, RenderingContext,
+    ReportingObserverCallback, RequestInfo, ResizeObserverCallback, ResourceTimingObject, Rest,
+    RoundRectRadii, ScreenOrientationObject, SecurityPolicyViolationEventObject, Sequence,
+    Serialized, ShadowRootListArg, SharedWorkerObject, SharedWorkerOptionsArg,
+    ShowPopoverOptionsArg, SignalMember, SignalObject, Slottables, SourceBufferListObject,
+    SourceBufferObject, StaticRangeInitArg, StaticRangeListArg, StorageAreaObject,
+    StorageEventObject, StringOrNumber, StringPairs, StringSequence, Strings, SubmitEventObject,
+    SubmitterObject, TargetObject, TestReportBodyObject, TexImageSource, TextEventObject,
+    TextTrackListObject, TextTrackObject, TimelineArg, TimerHandler, ToggleEventObject,
+    TogglePopoverOptionsArg, ToggleSourceObject, TrackEventObject, TrackObject,
     TransitionEventObject, U16Default302, UaBrands, UaDataValuesPromise, UaLowEntropyJson,
-    UiEventObject, Uint8ClampedArray, Uint32List, UnrestrictedDouble, UnrestrictedFloat,
-    VideoFrameRequestCallback, ViewObject, VisualViewportObject, WakeLockSentinelObject,
-    WebGlBufferObject, WebGlContextEventObject, WebGlFramebufferObject, WebGlParameter,
-    WebGlProgramObject, WebGlRenderbufferObject, WebGlShaderObject, WebGlTextureObject,
-    WebGlVertexArrayObject, WebIdlFloat, WebSocketObject, WebSocketProtocolsArg, WebSocketSendData,
-    WhatToShow, WheelEventObject, WindowProxy, WorkerObject, XhrEventTargetObject, XhrObject,
-    XhrResponse, XhrUploadObject,
+    UiEventObject, Uint8ClampedArray, Uint32List, Uint32ListPart, UnrestrictedDouble,
+    UnrestrictedFloat, VideoFrameRequestCallback, ViewObject, VisualViewportObject,
+    WakeLockSentinelObject, WebGlBufferObject, WebGlContextEventObject, WebGlFramebufferObject,
+    WebGlParameter, WebGlProgramObject, WebGlRenderbufferObject, WebGlShaderObject,
+    WebGlTextureObject, WebGlVertexArrayObject, WebGlVertexArrayObjectOes, WebIdlFloat,
+    WebSocketObject, WebSocketProtocolsArg, WebSocketSendData, WhatToShow, WheelEventObject,
+    WindowProxy, WorkerObject, XhrEventTargetObject, XhrObject, XhrResponse, XhrUploadObject,
 };
 use crate::window::NavigationUrl;
 use crate::{
@@ -5867,10 +5868,8 @@ crate::declare! {
             canvas::bitmap_renderer_transfer_from_image_bitmap;
     }
 
-    // WebGL's (Window and Worker): what a page draws with OpenGL ES. Every constant of
-    // the first version's; the functions that there are so far.
-    #[exposed(Window, Worker)]
-    interface WebGLRenderingContext [type = dom::WebGlRenderingContext] {
+    // WebGL's: what a page draws with OpenGL ES. Both of its versions have these.
+    mixin WebGLRenderingContextBase {
         const DEPTH_BUFFER_BIT: u32 = 0x00000100;
         const STENCIL_BUFFER_BIT: u32 = 0x00000400;
         const COLOR_BUFFER_BIT: u32 = 0x00004000;
@@ -6408,38 +6407,32 @@ crate::declare! {
             location: Option<WebGLUniformLocation>,
             x: UnrestrictedFloat,
         ) = webgl::uniform_1f;
-        method uniform1fv(location: Option<WebGLUniformLocation>, v: Float32List) = webgl::uniform_1fv;
         method uniform1i(
             location: Option<WebGLUniformLocation>,
             x: i32,
         ) = webgl::uniform_1i;
-        method uniform1iv(location: Option<WebGLUniformLocation>, v: Int32List) = webgl::uniform_1iv;
         method uniform2f(
             location: Option<WebGLUniformLocation>,
             x: UnrestrictedFloat,
             y: UnrestrictedFloat,
         ) = webgl::uniform_2f;
-        method uniform2fv(location: Option<WebGLUniformLocation>, v: Float32List) = webgl::uniform_2fv;
         method uniform2i(
             location: Option<WebGLUniformLocation>,
             x: i32,
             y: i32,
         ) = webgl::uniform_2i;
-        method uniform2iv(location: Option<WebGLUniformLocation>, v: Int32List) = webgl::uniform_2iv;
         method uniform3f(
             location: Option<WebGLUniformLocation>,
             x: UnrestrictedFloat,
             y: UnrestrictedFloat,
             z: UnrestrictedFloat,
         ) = webgl::uniform_3f;
-        method uniform3fv(location: Option<WebGLUniformLocation>, v: Float32List) = webgl::uniform_3fv;
         method uniform3i(
             location: Option<WebGLUniformLocation>,
             x: i32,
             y: i32,
             z: i32,
         ) = webgl::uniform_3i;
-        method uniform3iv(location: Option<WebGLUniformLocation>, v: Int32List) = webgl::uniform_3iv;
         method uniform4f(
             location: Option<WebGLUniformLocation>,
             x: UnrestrictedFloat,
@@ -6447,7 +6440,6 @@ crate::declare! {
             z: UnrestrictedFloat,
             w: UnrestrictedFloat,
         ) = webgl::uniform_4f;
-        method uniform4fv(location: Option<WebGLUniformLocation>, v: Float32List) = webgl::uniform_4fv;
         method uniform4i(
             location: Option<WebGLUniformLocation>,
             x: i32,
@@ -6455,22 +6447,6 @@ crate::declare! {
             z: i32,
             w: i32,
         ) = webgl::uniform_4i;
-        method uniform4iv(location: Option<WebGLUniformLocation>, v: Int32List) = webgl::uniform_4iv;
-        method uniformMatrix2fv(
-            location: Option<WebGLUniformLocation>,
-            transpose: bool,
-            value: Float32List,
-        ) = webgl::uniform_matrix_2fv;
-        method uniformMatrix3fv(
-            location: Option<WebGLUniformLocation>,
-            transpose: bool,
-            value: Float32List,
-        ) = webgl::uniform_matrix_3fv;
-        method uniformMatrix4fv(
-            location: Option<WebGLUniformLocation>,
-            transpose: bool,
-            value: Float32List,
-        ) = webgl::uniform_matrix_4fv;
         method useProgram(program: Option<WebGLProgram>) = webgl::use_program;
         method validateProgram(program: WebGLProgram) = webgl::validate_program;
         method vertexAttrib1f(
@@ -6508,6 +6484,511 @@ crate::declare! {
             offset: LongLong,
         ) = webgl::vertex_attrib_pointer;
         method viewport(x: i32, y: i32, width: i32, height: i32) = webgl::viewport;
+    }
+
+    // WebGL 1's (Window and Worker): of the functions that WebGL 2 has with more arguments,
+    // these.
+    #[exposed(Window, Worker)]
+    interface WebGLRenderingContext [type = dom::WebGlRenderingContext] {
+        includes WebGLRenderingContextBase;
+        method uniform1fv(location: Option<WebGLUniformLocation>, v: Float32List) = webgl::uniform_1fv;
+        method uniform1iv(location: Option<WebGLUniformLocation>, v: Int32List) = webgl::uniform_1iv;
+        method uniform2fv(location: Option<WebGLUniformLocation>, v: Float32List) = webgl::uniform_2fv;
+        method uniform2iv(location: Option<WebGLUniformLocation>, v: Int32List) = webgl::uniform_2iv;
+        method uniform3fv(location: Option<WebGLUniformLocation>, v: Float32List) = webgl::uniform_3fv;
+        method uniform3iv(location: Option<WebGLUniformLocation>, v: Int32List) = webgl::uniform_3iv;
+        method uniform4fv(location: Option<WebGLUniformLocation>, v: Float32List) = webgl::uniform_4fv;
+        method uniform4iv(location: Option<WebGLUniformLocation>, v: Int32List) = webgl::uniform_4iv;
+        method uniformMatrix2fv(
+            location: Option<WebGLUniformLocation>,
+            transpose: bool,
+            value: Float32List,
+        ) = webgl::uniform_matrix_2fv;
+        method uniformMatrix3fv(
+            location: Option<WebGLUniformLocation>,
+            transpose: bool,
+            value: Float32List,
+        ) = webgl::uniform_matrix_3fv;
+        method uniformMatrix4fv(
+            location: Option<WebGLUniformLocation>,
+            transpose: bool,
+            value: Float32List,
+        ) = webgl::uniform_matrix_4fv;
+    }
+
+    // WebGL 2's (Window and Worker). Every constant; the functions that there are so far.
+    #[exposed(Window, Worker)]
+    interface WebGL2RenderingContext [type = dom::WebGlRenderingContext] {
+        includes WebGLRenderingContextBase;
+        const READ_BUFFER: u32 = 0x0C02;
+        const UNPACK_ROW_LENGTH: u32 = 0x0CF2;
+        const UNPACK_SKIP_ROWS: u32 = 0x0CF3;
+        const UNPACK_SKIP_PIXELS: u32 = 0x0CF4;
+        const PACK_ROW_LENGTH: u32 = 0x0D02;
+        const PACK_SKIP_ROWS: u32 = 0x0D03;
+        const PACK_SKIP_PIXELS: u32 = 0x0D04;
+        const COLOR: u32 = 0x1800;
+        const DEPTH: u32 = 0x1801;
+        const STENCIL: u32 = 0x1802;
+        const RED: u32 = 0x1903;
+        const RGB8: u32 = 0x8051;
+        const RGB10_A2: u32 = 0x8059;
+        const TEXTURE_BINDING_3D: u32 = 0x806A;
+        const UNPACK_SKIP_IMAGES: u32 = 0x806D;
+        const UNPACK_IMAGE_HEIGHT: u32 = 0x806E;
+        const TEXTURE_3D: u32 = 0x806F;
+        const TEXTURE_WRAP_R: u32 = 0x8072;
+        const MAX_3D_TEXTURE_SIZE: u32 = 0x8073;
+        const UNSIGNED_INT_2_10_10_10_REV: u32 = 0x8368;
+        const MAX_ELEMENTS_VERTICES: u32 = 0x80E8;
+        const MAX_ELEMENTS_INDICES: u32 = 0x80E9;
+        const TEXTURE_MIN_LOD: u32 = 0x813A;
+        const TEXTURE_MAX_LOD: u32 = 0x813B;
+        const TEXTURE_BASE_LEVEL: u32 = 0x813C;
+        const TEXTURE_MAX_LEVEL: u32 = 0x813D;
+        const MIN: u32 = 0x8007;
+        const MAX: u32 = 0x8008;
+        const DEPTH_COMPONENT24: u32 = 0x81A6;
+        const MAX_TEXTURE_LOD_BIAS: u32 = 0x84FD;
+        const TEXTURE_COMPARE_MODE: u32 = 0x884C;
+        const TEXTURE_COMPARE_FUNC: u32 = 0x884D;
+        const CURRENT_QUERY: u32 = 0x8865;
+        const QUERY_RESULT: u32 = 0x8866;
+        const QUERY_RESULT_AVAILABLE: u32 = 0x8867;
+        const STREAM_READ: u32 = 0x88E1;
+        const STREAM_COPY: u32 = 0x88E2;
+        const STATIC_READ: u32 = 0x88E5;
+        const STATIC_COPY: u32 = 0x88E6;
+        const DYNAMIC_READ: u32 = 0x88E9;
+        const DYNAMIC_COPY: u32 = 0x88EA;
+        const MAX_DRAW_BUFFERS: u32 = 0x8824;
+        const DRAW_BUFFER0: u32 = 0x8825;
+        const DRAW_BUFFER1: u32 = 0x8826;
+        const DRAW_BUFFER2: u32 = 0x8827;
+        const DRAW_BUFFER3: u32 = 0x8828;
+        const DRAW_BUFFER4: u32 = 0x8829;
+        const DRAW_BUFFER5: u32 = 0x882A;
+        const DRAW_BUFFER6: u32 = 0x882B;
+        const DRAW_BUFFER7: u32 = 0x882C;
+        const DRAW_BUFFER8: u32 = 0x882D;
+        const DRAW_BUFFER9: u32 = 0x882E;
+        const DRAW_BUFFER10: u32 = 0x882F;
+        const DRAW_BUFFER11: u32 = 0x8830;
+        const DRAW_BUFFER12: u32 = 0x8831;
+        const DRAW_BUFFER13: u32 = 0x8832;
+        const DRAW_BUFFER14: u32 = 0x8833;
+        const DRAW_BUFFER15: u32 = 0x8834;
+        const MAX_FRAGMENT_UNIFORM_COMPONENTS: u32 = 0x8B49;
+        const MAX_VERTEX_UNIFORM_COMPONENTS: u32 = 0x8B4A;
+        const SAMPLER_3D: u32 = 0x8B5F;
+        const SAMPLER_2D_SHADOW: u32 = 0x8B62;
+        const FRAGMENT_SHADER_DERIVATIVE_HINT: u32 = 0x8B8B;
+        const PIXEL_PACK_BUFFER: u32 = 0x88EB;
+        const PIXEL_UNPACK_BUFFER: u32 = 0x88EC;
+        const PIXEL_PACK_BUFFER_BINDING: u32 = 0x88ED;
+        const PIXEL_UNPACK_BUFFER_BINDING: u32 = 0x88EF;
+        const FLOAT_MAT2x3: u32 = 0x8B65;
+        const FLOAT_MAT2x4: u32 = 0x8B66;
+        const FLOAT_MAT3x2: u32 = 0x8B67;
+        const FLOAT_MAT3x4: u32 = 0x8B68;
+        const FLOAT_MAT4x2: u32 = 0x8B69;
+        const FLOAT_MAT4x3: u32 = 0x8B6A;
+        const SRGB: u32 = 0x8C40;
+        const SRGB8: u32 = 0x8C41;
+        const SRGB8_ALPHA8: u32 = 0x8C43;
+        const COMPARE_REF_TO_TEXTURE: u32 = 0x884E;
+        const RGBA32F: u32 = 0x8814;
+        const RGB32F: u32 = 0x8815;
+        const RGBA16F: u32 = 0x881A;
+        const RGB16F: u32 = 0x881B;
+        const VERTEX_ATTRIB_ARRAY_INTEGER: u32 = 0x88FD;
+        const MAX_ARRAY_TEXTURE_LAYERS: u32 = 0x88FF;
+        const MIN_PROGRAM_TEXEL_OFFSET: u32 = 0x8904;
+        const MAX_PROGRAM_TEXEL_OFFSET: u32 = 0x8905;
+        const MAX_VARYING_COMPONENTS: u32 = 0x8B4B;
+        const TEXTURE_2D_ARRAY: u32 = 0x8C1A;
+        const TEXTURE_BINDING_2D_ARRAY: u32 = 0x8C1D;
+        const R11F_G11F_B10F: u32 = 0x8C3A;
+        const UNSIGNED_INT_10F_11F_11F_REV: u32 = 0x8C3B;
+        const RGB9_E5: u32 = 0x8C3D;
+        const UNSIGNED_INT_5_9_9_9_REV: u32 = 0x8C3E;
+        const TRANSFORM_FEEDBACK_BUFFER_MODE: u32 = 0x8C7F;
+        const MAX_TRANSFORM_FEEDBACK_SEPARATE_COMPONENTS: u32 = 0x8C80;
+        const TRANSFORM_FEEDBACK_VARYINGS: u32 = 0x8C83;
+        const TRANSFORM_FEEDBACK_BUFFER_START: u32 = 0x8C84;
+        const TRANSFORM_FEEDBACK_BUFFER_SIZE: u32 = 0x8C85;
+        const TRANSFORM_FEEDBACK_PRIMITIVES_WRITTEN: u32 = 0x8C88;
+        const RASTERIZER_DISCARD: u32 = 0x8C89;
+        const MAX_TRANSFORM_FEEDBACK_INTERLEAVED_COMPONENTS: u32 = 0x8C8A;
+        const MAX_TRANSFORM_FEEDBACK_SEPARATE_ATTRIBS: u32 = 0x8C8B;
+        const INTERLEAVED_ATTRIBS: u32 = 0x8C8C;
+        const SEPARATE_ATTRIBS: u32 = 0x8C8D;
+        const TRANSFORM_FEEDBACK_BUFFER: u32 = 0x8C8E;
+        const TRANSFORM_FEEDBACK_BUFFER_BINDING: u32 = 0x8C8F;
+        const RGBA32UI: u32 = 0x8D70;
+        const RGB32UI: u32 = 0x8D71;
+        const RGBA16UI: u32 = 0x8D76;
+        const RGB16UI: u32 = 0x8D77;
+        const RGBA8UI: u32 = 0x8D7C;
+        const RGB8UI: u32 = 0x8D7D;
+        const RGBA32I: u32 = 0x8D82;
+        const RGB32I: u32 = 0x8D83;
+        const RGBA16I: u32 = 0x8D88;
+        const RGB16I: u32 = 0x8D89;
+        const RGBA8I: u32 = 0x8D8E;
+        const RGB8I: u32 = 0x8D8F;
+        const RED_INTEGER: u32 = 0x8D94;
+        const RGB_INTEGER: u32 = 0x8D98;
+        const RGBA_INTEGER: u32 = 0x8D99;
+        const SAMPLER_2D_ARRAY: u32 = 0x8DC1;
+        const SAMPLER_2D_ARRAY_SHADOW: u32 = 0x8DC4;
+        const SAMPLER_CUBE_SHADOW: u32 = 0x8DC5;
+        const UNSIGNED_INT_VEC2: u32 = 0x8DC6;
+        const UNSIGNED_INT_VEC3: u32 = 0x8DC7;
+        const UNSIGNED_INT_VEC4: u32 = 0x8DC8;
+        const INT_SAMPLER_2D: u32 = 0x8DCA;
+        const INT_SAMPLER_3D: u32 = 0x8DCB;
+        const INT_SAMPLER_CUBE: u32 = 0x8DCC;
+        const INT_SAMPLER_2D_ARRAY: u32 = 0x8DCF;
+        const UNSIGNED_INT_SAMPLER_2D: u32 = 0x8DD2;
+        const UNSIGNED_INT_SAMPLER_3D: u32 = 0x8DD3;
+        const UNSIGNED_INT_SAMPLER_CUBE: u32 = 0x8DD4;
+        const UNSIGNED_INT_SAMPLER_2D_ARRAY: u32 = 0x8DD7;
+        const DEPTH_COMPONENT32F: u32 = 0x8CAC;
+        const DEPTH32F_STENCIL8: u32 = 0x8CAD;
+        const FLOAT_32_UNSIGNED_INT_24_8_REV: u32 = 0x8DAD;
+        const FRAMEBUFFER_ATTACHMENT_COLOR_ENCODING: u32 = 0x8210;
+        const FRAMEBUFFER_ATTACHMENT_COMPONENT_TYPE: u32 = 0x8211;
+        const FRAMEBUFFER_ATTACHMENT_RED_SIZE: u32 = 0x8212;
+        const FRAMEBUFFER_ATTACHMENT_GREEN_SIZE: u32 = 0x8213;
+        const FRAMEBUFFER_ATTACHMENT_BLUE_SIZE: u32 = 0x8214;
+        const FRAMEBUFFER_ATTACHMENT_ALPHA_SIZE: u32 = 0x8215;
+        const FRAMEBUFFER_ATTACHMENT_DEPTH_SIZE: u32 = 0x8216;
+        const FRAMEBUFFER_ATTACHMENT_STENCIL_SIZE: u32 = 0x8217;
+        const FRAMEBUFFER_DEFAULT: u32 = 0x8218;
+        const UNSIGNED_INT_24_8: u32 = 0x84FA;
+        const DEPTH24_STENCIL8: u32 = 0x88F0;
+        const UNSIGNED_NORMALIZED: u32 = 0x8C17;
+        const DRAW_FRAMEBUFFER_BINDING: u32 = 0x8CA6;
+        const READ_FRAMEBUFFER: u32 = 0x8CA8;
+        const DRAW_FRAMEBUFFER: u32 = 0x8CA9;
+        const READ_FRAMEBUFFER_BINDING: u32 = 0x8CAA;
+        const RENDERBUFFER_SAMPLES: u32 = 0x8CAB;
+        const FRAMEBUFFER_ATTACHMENT_TEXTURE_LAYER: u32 = 0x8CD4;
+        const MAX_COLOR_ATTACHMENTS: u32 = 0x8CDF;
+        const COLOR_ATTACHMENT1: u32 = 0x8CE1;
+        const COLOR_ATTACHMENT2: u32 = 0x8CE2;
+        const COLOR_ATTACHMENT3: u32 = 0x8CE3;
+        const COLOR_ATTACHMENT4: u32 = 0x8CE4;
+        const COLOR_ATTACHMENT5: u32 = 0x8CE5;
+        const COLOR_ATTACHMENT6: u32 = 0x8CE6;
+        const COLOR_ATTACHMENT7: u32 = 0x8CE7;
+        const COLOR_ATTACHMENT8: u32 = 0x8CE8;
+        const COLOR_ATTACHMENT9: u32 = 0x8CE9;
+        const COLOR_ATTACHMENT10: u32 = 0x8CEA;
+        const COLOR_ATTACHMENT11: u32 = 0x8CEB;
+        const COLOR_ATTACHMENT12: u32 = 0x8CEC;
+        const COLOR_ATTACHMENT13: u32 = 0x8CED;
+        const COLOR_ATTACHMENT14: u32 = 0x8CEE;
+        const COLOR_ATTACHMENT15: u32 = 0x8CEF;
+        const FRAMEBUFFER_INCOMPLETE_MULTISAMPLE: u32 = 0x8D56;
+        const MAX_SAMPLES: u32 = 0x8D57;
+        const HALF_FLOAT: u32 = 0x140B;
+        const RG: u32 = 0x8227;
+        const RG_INTEGER: u32 = 0x8228;
+        const R8: u32 = 0x8229;
+        const RG8: u32 = 0x822B;
+        const R16F: u32 = 0x822D;
+        const R32F: u32 = 0x822E;
+        const RG16F: u32 = 0x822F;
+        const RG32F: u32 = 0x8230;
+        const R8I: u32 = 0x8231;
+        const R8UI: u32 = 0x8232;
+        const R16I: u32 = 0x8233;
+        const R16UI: u32 = 0x8234;
+        const R32I: u32 = 0x8235;
+        const R32UI: u32 = 0x8236;
+        const RG8I: u32 = 0x8237;
+        const RG8UI: u32 = 0x8238;
+        const RG16I: u32 = 0x8239;
+        const RG16UI: u32 = 0x823A;
+        const RG32I: u32 = 0x823B;
+        const RG32UI: u32 = 0x823C;
+        const VERTEX_ARRAY_BINDING: u32 = 0x85B5;
+        const R8_SNORM: u32 = 0x8F94;
+        const RG8_SNORM: u32 = 0x8F95;
+        const RGB8_SNORM: u32 = 0x8F96;
+        const RGBA8_SNORM: u32 = 0x8F97;
+        const SIGNED_NORMALIZED: u32 = 0x8F9C;
+        const COPY_READ_BUFFER: u32 = 0x8F36;
+        const COPY_WRITE_BUFFER: u32 = 0x8F37;
+        const COPY_READ_BUFFER_BINDING: u32 = 0x8F36;
+        const COPY_WRITE_BUFFER_BINDING: u32 = 0x8F37;
+        const UNIFORM_BUFFER: u32 = 0x8A11;
+        const UNIFORM_BUFFER_BINDING: u32 = 0x8A28;
+        const UNIFORM_BUFFER_START: u32 = 0x8A29;
+        const UNIFORM_BUFFER_SIZE: u32 = 0x8A2A;
+        const MAX_VERTEX_UNIFORM_BLOCKS: u32 = 0x8A2B;
+        const MAX_FRAGMENT_UNIFORM_BLOCKS: u32 = 0x8A2D;
+        const MAX_COMBINED_UNIFORM_BLOCKS: u32 = 0x8A2E;
+        const MAX_UNIFORM_BUFFER_BINDINGS: u32 = 0x8A2F;
+        const MAX_UNIFORM_BLOCK_SIZE: u32 = 0x8A30;
+        const MAX_COMBINED_VERTEX_UNIFORM_COMPONENTS: u32 = 0x8A31;
+        const MAX_COMBINED_FRAGMENT_UNIFORM_COMPONENTS: u32 = 0x8A33;
+        const UNIFORM_BUFFER_OFFSET_ALIGNMENT: u32 = 0x8A34;
+        const ACTIVE_UNIFORM_BLOCKS: u32 = 0x8A36;
+        const UNIFORM_TYPE: u32 = 0x8A37;
+        const UNIFORM_SIZE: u32 = 0x8A38;
+        const UNIFORM_BLOCK_INDEX: u32 = 0x8A3A;
+        const UNIFORM_OFFSET: u32 = 0x8A3B;
+        const UNIFORM_ARRAY_STRIDE: u32 = 0x8A3C;
+        const UNIFORM_MATRIX_STRIDE: u32 = 0x8A3D;
+        const UNIFORM_IS_ROW_MAJOR: u32 = 0x8A3E;
+        const UNIFORM_BLOCK_BINDING: u32 = 0x8A3F;
+        const UNIFORM_BLOCK_DATA_SIZE: u32 = 0x8A40;
+        const UNIFORM_BLOCK_ACTIVE_UNIFORMS: u32 = 0x8A42;
+        const UNIFORM_BLOCK_ACTIVE_UNIFORM_INDICES: u32 = 0x8A43;
+        const UNIFORM_BLOCK_REFERENCED_BY_VERTEX_SHADER: u32 = 0x8A44;
+        const UNIFORM_BLOCK_REFERENCED_BY_FRAGMENT_SHADER: u32 = 0x8A46;
+        const INVALID_INDEX: u32 = 0xFFFFFFFF;
+        const MAX_VERTEX_OUTPUT_COMPONENTS: u32 = 0x9122;
+        const MAX_FRAGMENT_INPUT_COMPONENTS: u32 = 0x9125;
+        const MAX_SERVER_WAIT_TIMEOUT: u32 = 0x9111;
+        const OBJECT_TYPE: u32 = 0x9112;
+        const SYNC_CONDITION: u32 = 0x9113;
+        const SYNC_STATUS: u32 = 0x9114;
+        const SYNC_FLAGS: u32 = 0x9115;
+        const SYNC_FENCE: u32 = 0x9116;
+        const SYNC_GPU_COMMANDS_COMPLETE: u32 = 0x9117;
+        const UNSIGNALED: u32 = 0x9118;
+        const SIGNALED: u32 = 0x9119;
+        const ALREADY_SIGNALED: u32 = 0x911A;
+        const TIMEOUT_EXPIRED: u32 = 0x911B;
+        const CONDITION_SATISFIED: u32 = 0x911C;
+        const WAIT_FAILED: u32 = 0x911D;
+        const SYNC_FLUSH_COMMANDS_BIT: u32 = 0x00000001;
+        const VERTEX_ATTRIB_ARRAY_DIVISOR: u32 = 0x88FE;
+        const ANY_SAMPLES_PASSED: u32 = 0x8C2F;
+        const ANY_SAMPLES_PASSED_CONSERVATIVE: u32 = 0x8D6A;
+        const SAMPLER_BINDING: u32 = 0x8919;
+        const RGB10_A2UI: u32 = 0x906F;
+        const INT_2_10_10_10_REV: u32 = 0x8D9F;
+        const TRANSFORM_FEEDBACK: u32 = 0x8E22;
+        const TRANSFORM_FEEDBACK_PAUSED: u32 = 0x8E23;
+        const TRANSFORM_FEEDBACK_ACTIVE: u32 = 0x8E24;
+        const TRANSFORM_FEEDBACK_BINDING: u32 = 0x8E25;
+        const TEXTURE_IMMUTABLE_FORMAT: u32 = 0x912F;
+        const MAX_ELEMENT_INDEX: u32 = 0x8D6B;
+        const TEXTURE_IMMUTABLE_LEVELS: u32 = 0x82DF;
+        const TIMEOUT_IGNORED: i32 = -1;
+        const MAX_CLIENT_WAIT_TIMEOUT_WEBGL: u32 = 0x9247;
+
+        method getFragDataLocation(program: WebGLProgram, name: DomString) -> i32 =
+            webgl::webgl2::get_frag_data_location;
+        method uniform1ui(location: Option<WebGLUniformLocation>, x: u32) = webgl::uniform_1ui;
+        method uniform2ui(location: Option<WebGLUniformLocation>, x: u32, y: u32) =
+            webgl::uniform_2ui;
+        method uniform3ui(location: Option<WebGLUniformLocation>, x: u32, y: u32, z: u32) =
+            webgl::uniform_3ui;
+        method uniform4ui(location: Option<WebGLUniformLocation>, x: u32, y: u32, z: u32, w: u32) =
+            webgl::uniform_4ui;
+        #[front]
+        method uniform1fv(
+            location: Option<WebGLUniformLocation>,
+            v: Float32ListPart,
+            srcOffset?: u32,
+            srcLength?: u32,
+        ) = webgl::webgl2::uniform_1fv;
+        #[front]
+        method uniform2fv(
+            location: Option<WebGLUniformLocation>,
+            v: Float32ListPart,
+            srcOffset?: u32,
+            srcLength?: u32,
+        ) = webgl::webgl2::uniform_2fv;
+        #[front]
+        method uniform3fv(
+            location: Option<WebGLUniformLocation>,
+            v: Float32ListPart,
+            srcOffset?: u32,
+            srcLength?: u32,
+        ) = webgl::webgl2::uniform_3fv;
+        #[front]
+        method uniform4fv(
+            location: Option<WebGLUniformLocation>,
+            v: Float32ListPart,
+            srcOffset?: u32,
+            srcLength?: u32,
+        ) = webgl::webgl2::uniform_4fv;
+        #[front]
+        method uniform1iv(
+            location: Option<WebGLUniformLocation>,
+            v: Int32ListPart,
+            srcOffset?: u32,
+            srcLength?: u32,
+        ) = webgl::webgl2::uniform_1iv;
+        #[front]
+        method uniform2iv(
+            location: Option<WebGLUniformLocation>,
+            v: Int32ListPart,
+            srcOffset?: u32,
+            srcLength?: u32,
+        ) = webgl::webgl2::uniform_2iv;
+        #[front]
+        method uniform3iv(
+            location: Option<WebGLUniformLocation>,
+            v: Int32ListPart,
+            srcOffset?: u32,
+            srcLength?: u32,
+        ) = webgl::webgl2::uniform_3iv;
+        #[front]
+        method uniform4iv(
+            location: Option<WebGLUniformLocation>,
+            v: Int32ListPart,
+            srcOffset?: u32,
+            srcLength?: u32,
+        ) = webgl::webgl2::uniform_4iv;
+        #[front]
+        method uniform1uiv(
+            location: Option<WebGLUniformLocation>,
+            v: Uint32ListPart,
+            srcOffset?: u32,
+            srcLength?: u32,
+        ) = webgl::webgl2::uniform_1uiv;
+        #[front]
+        method uniform2uiv(
+            location: Option<WebGLUniformLocation>,
+            v: Uint32ListPart,
+            srcOffset?: u32,
+            srcLength?: u32,
+        ) = webgl::webgl2::uniform_2uiv;
+        #[front]
+        method uniform3uiv(
+            location: Option<WebGLUniformLocation>,
+            v: Uint32ListPart,
+            srcOffset?: u32,
+            srcLength?: u32,
+        ) = webgl::webgl2::uniform_3uiv;
+        #[front]
+        method uniform4uiv(
+            location: Option<WebGLUniformLocation>,
+            v: Uint32ListPart,
+            srcOffset?: u32,
+            srcLength?: u32,
+        ) = webgl::webgl2::uniform_4uiv;
+        #[front]
+        method uniformMatrix2fv(
+            location: Option<WebGLUniformLocation>,
+            transpose: bool,
+            value: Float32ListPart,
+            srcOffset?: u32,
+            srcLength?: u32,
+        ) = webgl::webgl2::uniform_matrix_2fv;
+        #[front]
+        method uniformMatrix3fv(
+            location: Option<WebGLUniformLocation>,
+            transpose: bool,
+            value: Float32ListPart,
+            srcOffset?: u32,
+            srcLength?: u32,
+        ) = webgl::webgl2::uniform_matrix_3fv;
+        #[front]
+        method uniformMatrix4fv(
+            location: Option<WebGLUniformLocation>,
+            transpose: bool,
+            value: Float32ListPart,
+            srcOffset?: u32,
+            srcLength?: u32,
+        ) = webgl::webgl2::uniform_matrix_4fv;
+        #[front]
+        method uniformMatrix2x3fv(
+            location: Option<WebGLUniformLocation>,
+            transpose: bool,
+            value: Float32ListPart,
+            srcOffset?: u32,
+            srcLength?: u32,
+        ) = webgl::webgl2::uniform_matrix_2x3fv;
+        #[front]
+        method uniformMatrix3x2fv(
+            location: Option<WebGLUniformLocation>,
+            transpose: bool,
+            value: Float32ListPart,
+            srcOffset?: u32,
+            srcLength?: u32,
+        ) = webgl::webgl2::uniform_matrix_3x2fv;
+        #[front]
+        method uniformMatrix2x4fv(
+            location: Option<WebGLUniformLocation>,
+            transpose: bool,
+            value: Float32ListPart,
+            srcOffset?: u32,
+            srcLength?: u32,
+        ) = webgl::webgl2::uniform_matrix_2x4fv;
+        #[front]
+        method uniformMatrix4x2fv(
+            location: Option<WebGLUniformLocation>,
+            transpose: bool,
+            value: Float32ListPart,
+            srcOffset?: u32,
+            srcLength?: u32,
+        ) = webgl::webgl2::uniform_matrix_4x2fv;
+        #[front]
+        method uniformMatrix3x4fv(
+            location: Option<WebGLUniformLocation>,
+            transpose: bool,
+            value: Float32ListPart,
+            srcOffset?: u32,
+            srcLength?: u32,
+        ) = webgl::webgl2::uniform_matrix_3x4fv;
+        #[front]
+        method uniformMatrix4x3fv(
+            location: Option<WebGLUniformLocation>,
+            transpose: bool,
+            value: Float32ListPart,
+            srcOffset?: u32,
+            srcLength?: u32,
+        ) = webgl::webgl2::uniform_matrix_4x3fv;
+        method vertexAttribI4i(index: u32, x: i32, y: i32, z: i32, w: i32) =
+            webgl::vertex_attrib_i4i;
+        method vertexAttribI4iv(index: u32, values: Int32List) = webgl::webgl2::vertex_attrib_i4iv;
+        method vertexAttribI4ui(index: u32, x: u32, y: u32, z: u32, w: u32) =
+            webgl::vertex_attrib_i4ui;
+        method vertexAttribI4uiv(index: u32, values: Uint32List) =
+            webgl::webgl2::vertex_attrib_i4uiv;
+        method vertexAttribIPointer(
+            index: u32,
+            size: i32,
+            r#type: u32,
+            stride: i32,
+            offset: LongLong,
+        ) = webgl::webgl2::vertex_attrib_i_pointer;
+        method vertexAttribDivisor(index: u32, divisor: u32) = webgl::vertex_attrib_divisor;
+        method drawArraysInstanced(mode: u32, first: i32, count: i32, instanceCount: i32) =
+            webgl::extension::draw_arrays_instanced;
+        method drawElementsInstanced(
+            mode: u32,
+            count: i32,
+            r#type: u32,
+            offset: LongLong,
+            instanceCount: i32,
+        ) = webgl::extension::draw_elements_instanced;
+        method drawRangeElements(
+            mode: u32,
+            start: u32,
+            end: u32,
+            count: i32,
+            r#type: u32,
+            offset: LongLong,
+        ) = webgl::webgl2::draw_range_elements;
+        method drawBuffers(buffers: Uint32List) = webgl::extension::draw_buffers;
+        method createVertexArray() -> WebGLVertexArrayObject =
+            webgl::extension::create_vertex_array;
+        method deleteVertexArray(vertexArray: Option<WebGLVertexArrayObject>) =
+            webgl::extension::delete_vertex_array;
+        method isVertexArray(vertexArray: Option<WebGLVertexArrayObject>) -> bool =
+            webgl::extension::is_vertex_array;
+        method bindVertexArray(array: Option<WebGLVertexArrayObject>) =
+            webgl::extension::bind_vertex_array;
     }
 
     // `powerPreference`: its enumeration's value.
@@ -6560,6 +7041,9 @@ crate::declare! {
 
     #[exposed(Window, Worker)]
     interface WebGLTexture : WebGLObject [type = WebGlTextureObject] {}
+
+    #[exposed(Window, Worker)]
+    interface WebGLVertexArrayObject : WebGLObject [type = WebGlVertexArrayObject] {}
 
     #[exposed(Window, Worker)]
     interface WebGLActiveInfo [type = dom::WebGlActiveInfo] {
@@ -6743,7 +7227,7 @@ crate::declare! {
 
     #[no_interface_object]
     #[exposed(Window, Worker)]
-    interface WebGLVertexArrayObjectOES : WebGLObject [type = WebGlVertexArrayObject] {}
+    interface WebGLVertexArrayObjectOES : WebGLObject [type = WebGlVertexArrayObjectOes] {}
 
     #[no_interface_object]
     #[exposed(Window, Worker)]

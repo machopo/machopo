@@ -11,15 +11,20 @@ use gfx::Size;
 use webgl::object::{
     Buffer, Framebuffer, Program, Renderbuffer, Shader, Texture, UniformLocation, VertexArray,
 };
-use webgl::{ActiveInfo, Created, Extension, Gpu, Loss, ShaderPrecision, WebGlPictureId};
+use webgl::{
+    ActiveInfo, Created, Extension, Gpu, Loss, ShaderPrecision, WebGlPictureId, WebGlVersion,
+};
 
 use crate::{Cx, DomString, Event, NativeAction, Node, NodeRef, sites};
 
-/// A `<canvas>`'s WebGL context (Blink's `WebGLRenderingContext`).
+/// A `<canvas>`'s WebGL context (Blink's `WebGLRenderingContext` and
+/// `WebGL2RenderingContext`).
 #[derive(GcObject)]
 pub struct WebGlRenderingContext {
     /// Its canvas element (`canvas`), which keeps it.
     canvas: Member<Node>,
+    /// Which is its interface.
+    version: External<WebGlVersion>,
     /// Taken and put back (a move, no borrow).
     context: External<Cell<Option<Box<webgl::Context>>>>,
     /// It has called something in this task, which is sent at its end.
@@ -172,10 +177,12 @@ impl<'gc> Cx<'_, 'gc> {
         context: webgl::Context,
     ) -> Gc<'gc, WebGlRenderingContext> {
         let vertices = self.create_webgl_vertices(attributes_of_each(&context));
+        let version = context.version();
         let context = self.gc.alloc_in(
             &sites::OTHER,
             WebGlRenderingContextInit {
                 canvas: Some(canvas),
+                version: External::new(version),
                 context: External::new(Cell::new(Some(Box::new(context)))),
                 is_used: Cell::new(false),
                 has_drawn: Cell::new(false),
@@ -321,6 +328,10 @@ impl<'gc> Cx<'_, 'gc> {
         let context = self.webgl_context(canvas)?;
         let has_drawn = context.has_drawn.replace(false);
         has_drawn.then(|| self.with_webgl(context, |data| Some((data.show()?, data.size()))))
+    }
+
+    pub fn webgl_version(&self, context: Gc<'gc, WebGlRenderingContext>) -> WebGlVersion {
+        *context.into_ref().version.get()
     }
 
     pub fn webgl_canvas(&self, context: Gc<'gc, WebGlRenderingContext>) -> NodeRef<'gc> {

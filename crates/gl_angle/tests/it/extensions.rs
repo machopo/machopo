@@ -13,11 +13,27 @@ const BLUE: [u8; 4] = [0, 0, 255, 255];
 /// Has `test` done in a context of WebGL 1's with those of `extensions`, if the driver has
 /// all of them.
 fn with(extensions: &'static [&str], test: fn(&mut Current<'_>)) {
-    with_angle(move |display| in_context(display, extensions, test));
+    with_angle(move |display| in_context(display, WebGl::One, extensions, test));
 }
 
-fn in_context(display: &mut Display, extensions: &[&str], test: fn(&mut Current<'_>)) {
-    let mut context = display.create_context(WebGl::One).unwrap();
+/// As [`with`], and in one of WebGL 2's with those of `in_two`: what the others bring it has
+/// by itself.
+fn with_or_in_two(
+    extensions: &'static [&str],
+    in_two: &'static [&str],
+    test: fn(&mut Current<'_>),
+) {
+    with(extensions, test);
+    with_angle(move |display| in_context(display, WebGl::Two, in_two, test));
+}
+
+fn in_context(
+    display: &mut Display,
+    webgl: WebGl,
+    extensions: &[&str],
+    test: fn(&mut Current<'_>),
+) {
+    let mut context = display.create_context(webgl).unwrap();
     let mut gl = display.make_current(&mut context).unwrap();
     if extensions.iter().all(|name| request(&mut gl, name)) {
         test(&mut gl);
@@ -131,7 +147,7 @@ const SHORT: u32 = gl::GL_UNSIGNED_SHORT;
 
 #[test]
 fn a_thing_is_drawn_many_times_over() {
-    with(&["GL_ANGLE_instanced_arrays"], |gl| {
+    with_or_in_two(&["GL_ANGLE_instanced_arrays"], &[], |gl| {
         squares(gl);
         gl.draw_arrays_instanced(STRIP, 0, 4, 3);
         assert_eq!(drawn(gl), [0, 1, 2]);
@@ -162,7 +178,7 @@ fn a_thing_is_drawn_many_times_over() {
 #[test]
 fn many_are_drawn_at_once() {
     const BOTH: &[&str] = &["GL_ANGLE_instanced_arrays", "GL_ANGLE_multi_draw"];
-    with(BOTH, |gl| {
+    with_or_in_two(BOTH, &["GL_ANGLE_multi_draw"], |gl| {
         squares(gl);
         gl.vertex_attrib_divisor(1, 0);
         // A line a pixel long would be another shape: points, each at its own column.
@@ -218,7 +234,7 @@ fn many_are_drawn_at_once() {
 /// Each has its own attributes and indices, and what is bound for others stays.
 #[test]
 fn an_array_of_vertices_keeps_where_they_are() {
-    with(&["GL_OES_vertex_array_object"], |gl| {
+    with_or_in_two(&["GL_OES_vertex_array_object"], &[], |gl| {
         picture(gl, None);
         let white = program(gl, "vec4(1.0)");
         gl.use_program(white);

@@ -21,6 +21,7 @@ pub enum WebGl {
 pub struct Context {
     display: ffi::EGLDisplay,
     context: ffi::EGLContext,
+    pub(crate) webgl: WebGl,
 }
 
 impl Context {
@@ -35,7 +36,11 @@ impl Context {
         if context.is_null() {
             return Err(Error::last());
         }
-        Ok(Self { display, context })
+        Ok(Self {
+            display,
+            context,
+            webgl,
+        })
     }
 
     pub(crate) fn make_current(&mut self) -> Result<(), Error> {
@@ -157,6 +162,7 @@ mod tests {
         let mut gone = Context {
             display: egl,
             context: gone,
+            webgl: WebGl::One,
         };
         let error = display.make_current(&mut gone).err();
         assert_eq!(error, Some(Error::Egl(0x3006)), "EGL_BAD_CONTEXT");

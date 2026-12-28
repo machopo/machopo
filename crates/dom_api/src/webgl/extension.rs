@@ -113,11 +113,11 @@ pub(crate) fn astc_profiles<'gc>(
     Ok(["ldr"].into_iter().chain(hdr).map(Into::into).collect())
 }
 
-// `ANGLE_instanced_arrays`.
+// `ANGLE_instanced_arrays`, and WebGL 2.
 
 pub(crate) fn draw_arrays_instanced<'gc>(
     cx: &ApiCx<'_, 'gc>,
-    this: This<'gc>,
+    this: impl OfContext<'gc>,
     mode: u32,
     first: i32,
     count: i32,
@@ -137,7 +137,7 @@ pub(crate) fn draw_arrays_instanced<'gc>(
 
 pub(crate) fn draw_elements_instanced<'gc>(
     cx: &ApiCx<'_, 'gc>,
-    this: This<'gc>,
+    this: impl OfContext<'gc>,
     mode: u32,
     count: i32,
     kind: u32,
@@ -203,11 +203,11 @@ multi_draws! {
     ) as [offsets offsets_start, counts counts_start, instances instances_start] by Some(kind);
 }
 
-// `WEBGL_draw_buffers`.
+// `WEBGL_draw_buffers`, and WebGL 2.
 
 pub(crate) fn draw_buffers<'gc>(
     cx: &ApiCx<'_, 'gc>,
-    this: This<'gc>,
+    this: impl OfContext<'gc>,
     buffers: NumberVec<u32>,
 ) -> Result<(), ApiError> {
     if let Some(this) = this.context(cx) {
@@ -216,11 +216,11 @@ pub(crate) fn draw_buffers<'gc>(
     Ok(())
 }
 
-// `OES_vertex_array_object`.
+// `OES_vertex_array_object`, and WebGL 2.
 
 pub(crate) fn create_vertex_array<'gc>(
     cx: &ApiCx<'_, 'gc>,
-    this: This<'gc>,
+    this: impl OfContext<'gc>,
 ) -> Result<Object<'gc>, ApiError> {
     let this = this.context(cx);
     let array = match this {
@@ -232,7 +232,7 @@ pub(crate) fn create_vertex_array<'gc>(
 
 pub(crate) fn delete_vertex_array<'gc>(
     cx: &ApiCx<'_, 'gc>,
-    this: This<'gc>,
+    this: impl OfContext<'gc>,
     array: Option<Object<'gc>>,
 ) -> Result<(), ApiError> {
     if let Some(object) = array
@@ -248,7 +248,7 @@ pub(crate) fn delete_vertex_array<'gc>(
 
 pub(crate) fn is_vertex_array<'gc>(
     cx: &ApiCx<'_, 'gc>,
-    this: This<'gc>,
+    this: impl OfContext<'gc>,
     array: Option<Object<'gc>>,
 ) -> Result<bool, ApiError> {
     Ok(array.zip(this.context(cx)).is_some_and(|(array, this)| {
@@ -259,7 +259,7 @@ pub(crate) fn is_vertex_array<'gc>(
 
 pub(crate) fn bind_vertex_array<'gc>(
     cx: &ApiCx<'_, 'gc>,
-    this: This<'gc>,
+    this: impl OfContext<'gc>,
     object: Option<Object<'gc>>,
 ) -> Result<(), ApiError> {
     let array = object.map(|object| vertex_array_of(cx, object));

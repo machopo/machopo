@@ -31,6 +31,7 @@ mod program;
 mod texture;
 mod vertex_array;
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use base::SequenceNumber;
@@ -39,7 +40,7 @@ use protocol::BoundedBigBuffer;
 pub use protocol::plain_webgl_functions;
 pub use protocol::webgl::{
     ActiveInfo, Answer, Command, Compiled, Created, DrawingBufferAttributes, Extension, Extensions,
-    Limits, Linked, Plain, Question, UniformKind, WebGlPictureId, WebGlVersion,
+    Limits, Linked, Plain, Question, UniformKind, WebGl2Limits, WebGlPictureId, WebGlVersion,
 };
 use protocol::webgl::{Data, FramebufferId, MAX_BATCH_BYTES, MAX_DATA_BYTES, RenderbufferId, push};
 
@@ -49,8 +50,10 @@ pub use crate::framebuffer::{Area, ReadPixels};
 pub use crate::loss::Loss;
 use crate::loss::Lost;
 use crate::object::LetGo;
+use crate::parameter::Kind;
 pub use crate::parameter::{Parameter, ShaderPrecision};
 pub use crate::pixels::ArrayKind;
+pub use crate::program::Slice;
 pub use crate::texture::{Array, Image, Source, Unpack};
 use crate::texture::{PixelStore, Units};
 
@@ -148,6 +151,8 @@ pub struct Context {
     gpu: Result<Box<dyn Gpu>, Lost>,
     version: WebGlVersion,
     limits: Limits,
+    /// Of WebGL 2's.
+    limits_2: Option<WebGl2Limits>,
     attributes: Attributes,
     /// Of what it draws on, in pixels.
     size: Size,
@@ -165,6 +170,9 @@ pub struct Context {
     framebuffer: Option<FramebufferId>,
     renderbuffer: Option<RenderbufferId>,
     pixel_store: PixelStore,
+    /// Of the attributes that no buffer is read for, those that were set to whole numbers
+    /// last, by whether these have a sign.
+    whole_attributes: BTreeMap<u32, bool>,
     extensions: Has,
     /// How many colors a framebuffer can have, once a page asked for more than one.
     color_attachments: Option<u32>,
@@ -182,6 +190,7 @@ impl Context {
     ) -> Self {
         let Created {
             limits,
+            webgl_2,
             extensions,
             has_astc_hdr,
             is_antialiased,
@@ -190,6 +199,7 @@ impl Context {
             gpu: Ok(gpu),
             version,
             limits,
+            limits_2: webgl_2,
             attributes: Attributes {
                 antialias: is_antialiased,
                 ..attributes
@@ -204,6 +214,7 @@ impl Context {
             framebuffer: None,
             renderbuffer: None,
             pixel_store: PixelStore::default(),
+            whole_attributes: BTreeMap::new(),
             extensions: Has {
                 supported: extensions,
                 on: Extensions::NONE,
@@ -215,6 +226,11 @@ impl Context {
 
     pub fn version(&self) -> WebGlVersion {
         self.version
+    }
+
+    /// Whether it is one of WebGL 2's.
+    pub(crate) fn is_2(&self) -> bool {
+        self.version == WebGlVersion::Two
     }
 
     pub fn limits(&self) -> &Limits {
@@ -327,6 +343,34 @@ impl Context {
         if is_right {
             self.run(&plain.into());
         }
+        match plain {
+            Plain::VertexAttrib4f { index, .. } => self.set_attribute_kind(index, None),
+            Plain::VertexAttribI4i { index, .. } => self.set_attribute_kind(index, Some(true)),
+            Plain::VertexAttribI4ui { index, .. } => self.set_attribute_kind(index, Some(false)),
+            _ => {}
+        }
+    }
+
+    /// The attribute `index`, if there is one, is of whole numbers from now on if these
+    /// have a sign or haven't, and else of floats.
+    fn set_attribute_kind(&mut self, index: u32, has_sign: Option<bool>) {
+        match has_sign {
+            Some(has_sign) if index < self.attribute_count() => {
+                self.whole_attributes.insert(index, has_sign);
+            }
+            _ => {
+                self.whole_attributes.remove(&index);
+            }
+        }
+    }
+
+    /// What a page is told an attribute as that no buffer is read for.
+    fn attribute_kind(&self, index: u32) -> Kind {
+        match self.whole_attributes.get(&index) {
+            None => Kind::Floats,
+            Some(true) => Kind::Numbers,
+            Some(false) => Kind::Enums,
+        }
     }
 
     /// `isEnabled`.
@@ -352,6 +396,7 @@ impl Context {
             | gl::SAMPLE_COVERAGE
             | gl::SCISSOR_TEST
             | gl::STENCIL_TEST => true,
+            gl::RASTERIZER_DISCARD if self.is_2() => true,
             gl::DEPTH_CLAMP => self.needs(Extension::ExtDepthClamp),
             gl::POLYGON_OFFSET_LINE => self.needs(Extension::WebglPolygonMode),
             _ => {

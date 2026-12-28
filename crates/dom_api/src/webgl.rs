@@ -1,8 +1,10 @@
-//! `WebGLRenderingContext` and what it makes (WebGL's specification, over OpenGL ES'), over
-//! `dom`'s context and the `webgl` crate's data. What a member draws goes to the GPU
-//! process at the end of the task; what it asks is waited for, if it isn't known here.
+//! `WebGLRenderingContext`, `WebGL2RenderingContext` and what they make (WebGL's
+//! specification, over OpenGL ES'), over `dom`'s context and the `webgl` crate's data. What a
+//! member draws goes to the GPU process at the end of the task; what it asks is waited for, if
+//! it isn't known here.
 
 pub(crate) mod extension;
+pub(crate) mod webgl2;
 
 use canvas::bitmap::{ImageBitmapOptions, ImageBitmapSourceData, PremultiplyAlpha};
 use dom::{
@@ -34,18 +36,19 @@ type Context<'gc> = Gc<'gc, WebGlRenderingContext>;
 type Object<'gc> = Gc<'gc, WebGlObject>;
 type Location<'gc> = Gc<'gc, WebGlUniformLocation>;
 
-/// `getContext("webgl")` where `canvas` has no context yet: a new one for `options`. If there
-/// can't be one, the canvas hears why.
+/// `getContext("webgl")` or `getContext("webgl2")` where `canvas` has no context yet: a new
+/// one for `options`. If there can't be one, the canvas hears why.
 pub(crate) fn create_context<H: ScriptHost>(
     host: &mut H,
     canvas: NodeRoot,
+    version: WebGlVersion,
     options: Option<&CanvasContextCreationAttributes>,
 ) -> Result<Option<Persistent<WebGlRenderingContext>>, ApiError> {
     let attributes = attributes(options.unwrap_or(&CanvasContextCreationAttributes::default()))?;
     let created: Result<_, NoContext> = host.mutate(|cx| {
         let canvas = canvas.get(cx.gc);
         let wanted = Wanted {
-            version: WebGlVersion::One,
+            version,
             size: size_of(cx, canvas),
             buffer: attributes.drawing_buffer(),
             may_take_place: true,
@@ -331,9 +334,7 @@ pub(crate) fn get_parameter<'gc>(
         gl::RENDERBUFFER_BINDING => cx.webgl_bound(this, WebGlBinding::Renderbuffer),
         gl::TEXTURE_BINDING_2D => bound_texture(cx, this, WebGlTextureTarget::Flat),
         gl::TEXTURE_BINDING_CUBE_MAP => bound_texture(cx, this, WebGlTextureTarget::Cube),
-        gl::VERTEX_ARRAY_BINDING if has_extension(cx, this, Extension::OesVertexArrayObject) => {
-            cx.webgl_vertex_array(this)
-        }
+        gl::VERTEX_ARRAY_BINDING if has_vertex_arrays(cx, this) => cx.webgl_vertex_array(this),
         _ => {
             let parameter = cx.with_webgl(this, |context| context.parameter(name));
             return Ok(WebGlParameterRet::Value(parameter));
@@ -342,8 +343,11 @@ pub(crate) fn get_parameter<'gc>(
     Ok(object_or_null(cx, this, bound))
 }
 
-fn has_extension<'gc>(cx: &ApiCx<'_, 'gc>, this: Context<'gc>, extension: Extension) -> bool {
-    cx.with_webgl(this, |context| context.has_extension(extension))
+fn has_vertex_arrays<'gc>(cx: &ApiCx<'_, 'gc>, this: Context<'gc>) -> bool {
+    let by = Extension::OesVertexArrayObject;
+    cx.with_webgl(this, |context| {
+        context.version() == WebGlVersion::Two || context.has_extension(by)
+    })
 }
 
 /// That of the unit that is active.
@@ -548,30 +552,43 @@ pub(crate) fn vertex_attrib_pointer<'gc>(
     stride: i32,
     offset: i64,
 ) -> Result<(), ApiError> {
+    set_attribute_pointer(cx, this, index, normalized, offset, |offset| {
+        Command::VertexAttribPointer {
+            index,
+            size,
+            kind,
+            normalized,
+            stride,
+            offset,
+        }
+    });
+    Ok(())
+}
+
+/// The attribute `index` is read from `offset` of the buffer that is bound on, as
+/// `command` says.
+fn set_attribute_pointer<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    this: Context<'gc>,
+    index: u32,
+    is_normalized: bool,
+    offset: i64,
+    command: impl FnOnce(u32) -> Command<'static>,
+) {
     let offset = cx.with_webgl(this, |context| {
         let is_one = context.has_attribute(index);
         is_one.then(|| context.offset(offset)).flatten()
     });
     let Some(offset) = offset else {
-        return Ok(());
+        return;
     };
     let buffer = cx.webgl_bound(this, WebGlBinding::ArrayBuffer);
     // OpenGL would take it for an address.
     if buffer.is_none() && offset != 0 {
-        fail(cx, this, gl::INVALID_OPERATION);
-        return Ok(());
+        return fail(cx, this, gl::INVALID_OPERATION);
     }
-    cx.set_webgl_attribute(this, index, buffer, normalized);
-    let command = Command::VertexAttribPointer {
-        index,
-        size,
-        kind,
-        normalized,
-        stride,
-        offset,
-    };
-    run(cx, this, &command);
-    Ok(())
+    cx.set_webgl_attribute(this, index, buffer, is_normalized);
+    run(cx, this, &command(offset));
 }
 
 pub(crate) fn get_buffer_parameter<'gc>(
@@ -685,7 +702,11 @@ attribute_members! {
 
 /// `uniform`'s members, but for the matrices.
 macro_rules! uniform_members {
-    ($($name:ident($($each:ident),*), $list:ident: $kind:ident of $number:ty;)*) => {$(
+    (
+        [$($name:ident($($each:ident),*): $kind:ident of $number:ty;)*]
+        [$($list:ident: $kind_of_list:ident of $number_of_list:ty;)*]
+    ) => {
+        $(
         pub(crate) fn $name<'gc>(
             cx: &ApiCx<'_, 'gc>,
             this: Context<'gc>,
@@ -695,28 +716,46 @@ macro_rules! uniform_members {
             set_uniform(cx, this, location, UniformKind::$kind, false, &[$($each),*]);
             Ok(())
         }
-
+        )*
+        $(
         pub(crate) fn $list<'gc>(
             cx: &ApiCx<'_, 'gc>,
             this: Context<'gc>,
             location: Option<Location<'gc>>,
-            values: NumberVec<$number>,
+            values: NumberVec<$number_of_list>,
         ) -> Result<(), ApiError> {
-            set_uniform(cx, this, location, UniformKind::$kind, false, &values);
+            set_uniform(cx, this, location, UniformKind::$kind_of_list, false, &values);
             Ok(())
         }
-    )*};
+        )*
+    };
 }
 
 uniform_members! {
-    uniform_1f(x), uniform_1fv: Float1 of f32;
-    uniform_2f(x, y), uniform_2fv: Float2 of f32;
-    uniform_3f(x, y, z), uniform_3fv: Float3 of f32;
-    uniform_4f(x, y, z, w), uniform_4fv: Float4 of f32;
-    uniform_1i(x), uniform_1iv: Int1 of i32;
-    uniform_2i(x, y), uniform_2iv: Int2 of i32;
-    uniform_3i(x, y, z), uniform_3iv: Int3 of i32;
-    uniform_4i(x, y, z, w), uniform_4iv: Int4 of i32;
+    [
+        uniform_1f(x): Float1 of f32;
+        uniform_2f(x, y): Float2 of f32;
+        uniform_3f(x, y, z): Float3 of f32;
+        uniform_4f(x, y, z, w): Float4 of f32;
+        uniform_1i(x): Int1 of i32;
+        uniform_2i(x, y): Int2 of i32;
+        uniform_3i(x, y, z): Int3 of i32;
+        uniform_4i(x, y, z, w): Int4 of i32;
+        uniform_1ui(x): Uint1 of u32;
+        uniform_2ui(x, y): Uint2 of u32;
+        uniform_3ui(x, y, z): Uint3 of u32;
+        uniform_4ui(x, y, z, w): Uint4 of u32;
+    ]
+    [
+        uniform_1fv: Float1 of f32;
+        uniform_2fv: Float2 of f32;
+        uniform_3fv: Float3 of f32;
+        uniform_4fv: Float4 of f32;
+        uniform_1iv: Int1 of i32;
+        uniform_2iv: Int2 of i32;
+        uniform_3iv: Int3 of i32;
+        uniform_4iv: Int4 of i32;
+    ]
 }
 
 /// The program that is drawn with has `values` at `location`, which a page may have none

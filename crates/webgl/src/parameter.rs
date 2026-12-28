@@ -1,9 +1,10 @@
 //! What a page is told of its context's numbers (`getParameter`): most are the GPU
-//! process's to say, and here is which type WebGL has for each.
+//! process's to say, and here is which type WebGL has for each. Those that WebGL 2 has
+//! besides are none of WebGL 1's.
 
 use std::borrow::Cow;
 
-use protocol::webgl::{Extension, Limit, Numbers, TextOf};
+use protocol::webgl::{Extension, Limit, Numbers, TextOf, WebGl2Limits, WebGlVersion};
 
 use crate::{Answer, Context, Question, gl};
 
@@ -15,7 +16,9 @@ pub enum Parameter {
     None,
     Bool(bool),
     Number(i32),
-    /// One of OpenGL's own, or bits.
+    /// One that may have more than 32 bits.
+    Long(i64),
+    /// One of OpenGL's own, bits, or another without a sign.
     Enum(u32),
     Float(f32),
     Text(Cow<'static, str>),
@@ -46,6 +49,7 @@ pub(crate) enum Kind {
     Number,
     Numbers,
     Enum,
+    Enums,
     Float,
     Floats,
 }
@@ -60,9 +64,32 @@ impl Kind {
             | gl::FLOAT_VEC4
             | gl::FLOAT_MAT2
             | gl::FLOAT_MAT3
-            | gl::FLOAT_MAT4 => Self::Floats,
-            gl::INT | gl::SAMPLER_2D | gl::SAMPLER_CUBE => Self::Number,
+            | gl::FLOAT_MAT4
+            | gl::FLOAT_MAT2X3
+            | gl::FLOAT_MAT2X4
+            | gl::FLOAT_MAT3X2
+            | gl::FLOAT_MAT3X4
+            | gl::FLOAT_MAT4X2
+            | gl::FLOAT_MAT4X3 => Self::Floats,
+            gl::INT
+            | gl::SAMPLER_2D
+            | gl::SAMPLER_CUBE
+            | gl::SAMPLER_3D
+            | gl::SAMPLER_2D_SHADOW
+            | gl::SAMPLER_2D_ARRAY
+            | gl::SAMPLER_2D_ARRAY_SHADOW
+            | gl::SAMPLER_CUBE_SHADOW
+            | gl::INT_SAMPLER_2D
+            | gl::INT_SAMPLER_3D
+            | gl::INT_SAMPLER_CUBE
+            | gl::INT_SAMPLER_2D_ARRAY
+            | gl::UNSIGNED_INT_SAMPLER_2D
+            | gl::UNSIGNED_INT_SAMPLER_3D
+            | gl::UNSIGNED_INT_SAMPLER_CUBE
+            | gl::UNSIGNED_INT_SAMPLER_2D_ARRAY => Self::Number,
             gl::INT_VEC2 | gl::INT_VEC3 | gl::INT_VEC4 => Self::Numbers,
+            gl::UNSIGNED_INT => Self::Enum,
+            gl::UNSIGNED_INT_VEC2 | gl::UNSIGNED_INT_VEC3 | gl::UNSIGNED_INT_VEC4 => Self::Enums,
             gl::BOOL => Self::Bool,
             gl::BOOL_VEC2 | gl::BOOL_VEC3 | gl::BOOL_VEC4 => Self::Bools,
             _ => return None,
@@ -70,14 +97,14 @@ impl Kind {
     }
 
     /// Of what a page is told of a vertex' attribute (whether it is normalized, the DOM
-    /// knows).
+    /// knows), but for the one that no buffer is read for.
     fn of_attribute(name: u32) -> Option<Self> {
         Some(match name {
-            gl::CURRENT_VERTEX_ATTRIB => Self::Floats,
             gl::VERTEX_ATTRIB_ARRAY_ENABLED => Self::Bool,
             gl::VERTEX_ATTRIB_ARRAY_SIZE | gl::VERTEX_ATTRIB_ARRAY_STRIDE => Self::Number,
             gl::VERTEX_ATTRIB_ARRAY_TYPE => Self::Enum,
             gl::VERTEX_ATTRIB_ARRAY_DIVISOR => Self::Number,
+            gl::VERTEX_ATTRIB_ARRAY_INTEGER => Self::Bool,
             _ => return None,
         })
     }
@@ -144,6 +171,16 @@ fn kind(name: u32) -> Option<Kind> {
     })
 }
 
+/// The one of what OpenGL calls `name`, if WebGL 2 has it and WebGL 1 hasn't, or only by an
+/// extension.
+fn kind_of_2(name: u32) -> Option<Kind> {
+    Some(match name {
+        gl::RASTERIZER_DISCARD => Kind::Bool,
+        gl::DRAW_BUFFER0..=gl::DRAW_BUFFER15 | gl::FRAGMENT_SHADER_DERIVATIVE_HINT => Kind::Enum,
+        _ => return None,
+    })
+}
+
 /// The one of what OpenGL calls `name`, and the extension that WebGL has it by.
 fn kind_by_extension(name: u32) -> Option<(Kind, Extension)> {
     Some(match name {
@@ -165,12 +202,22 @@ fn kind_by_extension(name: u32) -> Option<(Kind, Extension)> {
 
 /// What a page is told of who draws, as Chromium tells it: pages look for these. Which GPU
 /// it is, an extension says.
-fn text(name: u32) -> Option<&'static str> {
+fn text(name: u32, version: WebGlVersion) -> Option<&'static str> {
+    let [webgl, shaders] = match version {
+        WebGlVersion::One => [
+            "WebGL 1.0 (OpenGL ES 2.0 Chromium)",
+            "WebGL GLSL ES 1.0 (OpenGL ES GLSL ES 1.0 Chromium)",
+        ],
+        WebGlVersion::Two => [
+            "WebGL 2.0 (OpenGL ES 3.0 Chromium)",
+            "WebGL GLSL ES 3.00 (OpenGL ES GLSL ES 3.0 Chromium)",
+        ],
+    };
     Some(match name {
         gl::RENDERER => "WebKit WebGL",
-        gl::SHADING_LANGUAGE_VERSION => "WebGL GLSL ES 1.0 (OpenGL ES GLSL ES 1.0 Chromium)",
+        gl::SHADING_LANGUAGE_VERSION => shaders,
         gl::VENDOR => "WebKit",
-        gl::VERSION => "WebGL 1.0 (OpenGL ES 2.0 Chromium)",
+        gl::VERSION => webgl,
         _ => return None,
     })
 }
@@ -181,13 +228,17 @@ impl Context {
         if self.is_lost() {
             return Parameter::None;
         }
-        if let Some(text) = text(name) {
+        if let Some(text) = text(name, self.version) {
             return Parameter::Text(text.into());
         }
-        if let Some(limit) = self.limits.of_name(name) {
+        let of_2 = |limits: &WebGl2Limits| limits.of_name(name);
+        let limit = self.limits.of_name(name);
+        if let Some(limit) = limit.or_else(|| self.limits_2.as_ref().and_then(of_2)) {
             return match limit {
                 Limit::Integer(number) => Parameter::Number(number),
                 Limit::Integers(numbers) => Parameter::Numbers(numbers.to_vec()),
+                Limit::Long(number) => Parameter::Long(number),
+                Limit::Float(float) => Parameter::Float(float),
                 Limit::Floats(floats) => Parameter::Floats(floats.to_vec()),
             };
         }
@@ -210,7 +261,9 @@ impl Context {
             return text.map_or(Parameter::None, |text| Parameter::Text(text.into()));
         }
         let by_extension = kind_by_extension(name).filter(|(_, by)| self.has_extension(*by));
-        let Some(kind) = by_extension.map(|(kind, _)| kind).or_else(|| kind(name)) else {
+        let kind = by_extension.map(|(kind, _)| kind).or_else(|| kind(name));
+        let of_2 = kind_of_2(name).filter(|_| self.is_2());
+        let Some(kind) = kind.or(of_2) else {
             self.fail(gl::INVALID_ENUM);
             return Parameter::None;
         };
@@ -241,6 +294,10 @@ impl Context {
             Kind::Numbers => Parameter::Numbers(numbers),
             Kind::Bool => Parameter::Bool(*first != 0),
             Kind::Enum => Parameter::Enum(first.cast_unsigned()),
+            Kind::Enums => {
+                let numbers = numbers.into_iter().map(i32::cast_unsigned);
+                Parameter::Enums(numbers.collect())
+            }
             _ => Parameter::Number(*first),
         }
     }
@@ -273,11 +330,15 @@ impl Context {
 
     /// Whether a vertex has an attribute `index`, which is wrong if not.
     pub fn has_attribute(&mut self, index: u32) -> bool {
-        let count = u32::try_from(self.limits.max_vertex_attribs).unwrap_or(0);
-        if index >= count {
+        let is_one = index < self.attribute_count();
+        if !is_one {
             self.fail(gl::INVALID_VALUE);
         }
-        index < count
+        is_one
+    }
+
+    pub(crate) fn attribute_count(&self) -> u32 {
+        u32::try_from(self.limits.max_vertex_attribs).unwrap_or(0)
     }
 
     /// A page's offset into a buffer as OpenGL has it, which one below 0 or beyond 31 bits
@@ -297,9 +358,18 @@ impl Context {
         if self.is_lost() || !self.has_attribute(index) {
             return Parameter::None;
         }
-        let is_there = name != gl::VERTEX_ATTRIB_ARRAY_DIVISOR
-            || self.has_extension(Extension::AngleInstancedArrays);
-        let Some(kind) = Kind::of_attribute(name).filter(|_| is_there) else {
+        let is_there = match name {
+            gl::VERTEX_ATTRIB_ARRAY_DIVISOR => {
+                self.is_2() || self.has_extension(Extension::AngleInstancedArrays)
+            }
+            gl::VERTEX_ATTRIB_ARRAY_INTEGER => self.is_2(),
+            _ => true,
+        };
+        let kind = match name {
+            gl::CURRENT_VERTEX_ATTRIB => Some(self.attribute_kind(index)),
+            _ => Kind::of_attribute(name),
+        };
+        let Some(kind) = kind.filter(|_| is_there) else {
             self.fail(gl::INVALID_ENUM);
             return Parameter::None;
         };

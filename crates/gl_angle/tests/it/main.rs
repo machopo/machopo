@@ -30,3 +30,4 @@ mod open;
 mod pixels;
 mod programs;
 mod refused;
+mod webgl2;
