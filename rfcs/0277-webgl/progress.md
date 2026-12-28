@@ -12,7 +12,7 @@
 | 1b `webgl` 這個 crate 和 JS 的介面：`getContext`、`clear`、shader、緩衝區、一個三角形、`getError` | 完成 | 2026-12-28 |
 | 1c canvas 自己一層，圖在 Viz 裡上下翻過來，頁面的 frame 等它 | 完成 | 2026-12-28 |
 | 1d 量：一批多大、在路上的上限、問一次要多久；照數字決定 | 完成 | 2026-12-28 |
-| 1e 情境、fuzz、文件，整段的檢查 | | |
+| 1e fuzz、文件，整段的檢查 | 完成 | 2026-12-28 |
 | 2 WebGL 1 | | |
 | 3 WebGL 2 和其餘的擴充 | | |
 | 4 `OffscreenCanvas` 和 worker | | |
@@ -32,6 +32,8 @@
 | 圖還沒畫好時，那個網頁的 frame 等，不叫它畫下一個；別的網頁和瀏覽器的介面照常；畫不出來了就不等 | `cargo test -p viz --lib a_page_waits_for_what_webgl_draws_and_no_other_does`，和 `surface_aggregator`、`begin_frame_source`、`promised_images` 的測試 |
 | canvas 是自己一層，只有畫過才變，看不到時不送 | `cargo test -p compositor`；`cargo test -p paint --test it layerize::`；`cargo test -p renderer --lib webgl` |
 | 指令寫成位元組再讀回來一樣；不是指令的位元組之後都不讀 | `cargo test -p protocol webgl` |
+| 被接管的 renderer 送的 WebGL 訊息不會讓 GPU process panic；不該有的是壞訊息，建得起來的聽得到結果 | `cargo test -p browser --test it renderer_to_gpu_fuzz::`；`python3 scripts/test.py browser fuzz`（每天的 CI 也跑） |
+| 網頁照任何順序、用任何數字呼叫，它的 context 不會不見，旁邊那一頁的圖不變、也沒有錯誤 | `cargo test -p viz --lib webgl::any_commands`；`MACHOPO_TEST_SEED=<頁>` 跑別的 60 頁 |
 
 ## 做過的檢查
 
@@ -119,3 +121,27 @@
 量到的數字在 `details.md` 的「一批多大、在路上放多少」，照它決定了第 6、7 條：批次大小和上限都維持先前暫定的。改了一處：大的資料一塊從 8 MiB 改成 512 KiB，上傳快到兩到三倍。`bufferData` 從 JS 多複製的那一次留著：切小之後和 Chrome 差不多。
 
 `webgl`、`protocol` 的測試和 `browser`、`shell`、`viz`、`renderer` 的 WebGL 的測試通過。mutation test 5 條（切不切、切在哪、放不下時先送前面的、到了大小就送），全部抓到；一則多大本身沒有測試守著，記在 `docs/test-gaps.md`。
+
+### 1e（2026-12-28，同一台）
+
+**fuzz 分兩層**：
+
+- 收 renderer 訊息的那一層：現有的 `renderer_to_gpu` 多一種訊息。五個 fuzzer 各跑 5 分鐘、2 個 process（`renderer_to_gpu` 24 萬次），沒有找到問題。
+- 真的由 ANGLE 做的那一層：隨機指令的測試（`viz` 的 `webgl::any_commands`），平常 60 頁、不到 1 秒。定稿後顯示卡上跑 6,000 頁、lavapipe 上 3,600 頁，都過；寫的過程中另外跑過約 4 萬頁。
+
+**找到的問題**：
+
+- **canvas 換大小時，GPU process 的 WebGL 那條 thread 可能把自己鎖死，所有網頁的 WebGL 都停住。** 丟掉舊大小的圖時會等 GPU，等的時候在同一條 thread 上聽到另一張圖用完了，要放回清單，而清單正被它自己鎖著。改成先放開清單再丟。沒有修正時，隨機測試在顯示卡上 100 次卡住 54 次、lavapipe 上 50 次卡住 2 次；CI 只有 lavapipe，所以另外寫了一個每次都碰得到的（`a_picture_is_given_back_while_another_goes`）。Linux 丟圖時一定會等；Windows 有時會送出一次工作，那時一樣可能聽到，沒有實際碰過；macOS 不會。
+- **1c 的一個測試不穩**（`a_context_keeps_no_picture_that_it_drew`）：機器忙時 40 次失敗 9 到 12 次。它數 context 裡有幾張圖，GPU 還沒讀完的也算在內。改成每一步等 GPU 做完，160 次都過。
+
+**情境不在這一段寫**：情境和 `about:demo` 都用預設的設定跑，WebGL 現在預設關著。第 5 段預設打開時寫；在那之前由 `shell` 的 `webgl` 測試守。
+
+**mutation test**：12 條，`viz` 7 條、`browser` 5 條，在顯示卡和 lavapipe 上都抓到。第一輪「偶爾沒有切換 context」只有別的測試抓到，隨機測試沒有：旁邊那一頁每次畫一樣的東西，指令送錯地方時看起來還是對的。改成先清空、確認是空的、再畫，就抓到了。
+
+**整段的檢查**（整個第 1 段）：
+
+- 整個 workspace 的測試約 10,800 個，除了下面兩個都通過；單獨再跑，兩個都過。`shell` 的 `event_loop::a_parser_parses_on_while_responses_keep_coming` 是本來就不穩的，機器忙時頁面等不到結果，單獨跑 13 次都過，原因還沒找；`automation_pipe::a_signal_ends_machopo_as_closing_it_does` 是因為從 shell 的背景跑，收不到 SIGINT。
+- 整個 workspace 的 clippy、`cargo fmt --check`、八個 `sanity.py`、`protocol_overview.py --check` 通過。
+- process 邊界：84 個情境和 20 個新的隨機種子都和預期一樣。
+- 真視窗的情境（Wayland）：127 份都過，另外一份照設計跳過；驅動視窗的 pipe 測試和 Wayland 的平台測試也過。
+- 沒有在 macOS 和 Windows 上跑過，留到整份 RFC 做完時一起。`shell` 的 `webgl_sandbox_windows.rs` 改過，還沒有編過。

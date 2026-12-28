@@ -300,7 +300,7 @@ fn no_such() -> Over {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use protocol::webgl::{Data, push};
 
     use super::super::tests::with_angle;
@@ -340,7 +340,7 @@ mod tests {
     }
 
     /// What the page drew, from the lowest row.
-    fn pixels(display: &mut Display, context: &mut Context) -> Vec<[u8; 4]> {
+    pub(in crate::webgl) fn pixels(display: &mut Display, context: &mut Context) -> Vec<[u8; 4]> {
         let mut gl = display.make_current(&mut context.context).unwrap();
         let mut pixels = vec![0; 4 * 32 * 16];
         let (format, kind) = (gl::GL_RGBA, gl::GL_UNSIGNED_BYTE);

@@ -11,8 +11,9 @@
 //! (`viz::SinkGrants`), as Viz's thread does, and draws nothing (what Viz
 //! does with what it takes isn't what is fuzzed here). There is no GPU
 //! either, so a decoder is lost as it is made (what one does with its packets
-//! isn't fuzzed here). The first renderer is the one taken over; the second
-//! only has sinks, which the first names.
+//! isn't fuzzed here), and so is a WebGL context (what one does with its commands
+//! has a test of `viz`'s, `webgl::any_commands`). The first renderer is the one
+//! taken over; the second only has sinks, which the first names.
 //!
 //! An input is steps, each settled before the next (what it sent has
 //! reached Viz): the browser grants the first renderer something (made as
@@ -21,15 +22,15 @@
 //! sink (as the browser does: the renderer is told first), grants that
 //! sink, gives the second a sink, or lets go of the first; the first sends
 //! its sinks what it likes (made as its type says, naming what it was told
-//! most of the time), or its videos' decoders, an acknowledgement, or bytes as
-//! they come, to whichever destination.
+//! most of the time), or its videos' decoders, its WebGL contexts, an
+//! acknowledgement, or bytes as they come, to whichever destination.
 //!
 //! What it looks for: a panic, which would end the GPU process and every
 //! tab's drawing with it; a message of the first renderer's that Viz takes
 //! as a sink's it was never given, or a report that names any process but
 //! the first; a message for a sink it was told of, sent before the
 //! grant reached Viz (not waiting for the GPU process to say it has it),
-//! that isn't reported; and a decoder that it isn't told is lost.
+//! that isn't reported; and a decoder or a context that it isn't told is lost.
 
 use std::collections::{HashSet, VecDeque};
 use std::thread::JoinHandle;
@@ -50,6 +51,7 @@ use protocol::viz::{
     ChildProcessId, DecodedPictureId, FrameSinkBadMessage, FrameSinkId, SinkGrant, ToSink,
     VizHostMsg, VizMsg,
 };
+use protocol::webgl::{FromWebGl, ToWebGl, WebGlClientMsg, WebGlMsg};
 use serde::Serialize;
 use serde::ser::SerializeTuple;
 use viz::{Checked, SinkGrants};
@@ -79,6 +81,8 @@ pub struct Outcome {
     pub granted: u64,
     /// How many decoders it heard it had lost.
     pub lost_decoders: usize,
+    /// How many WebGL contexts it heard it had lost.
+    pub lost_contexts: usize,
     /// How many times it was told that a picture isn't there to read.
     pub not_read: usize,
 }
@@ -126,10 +130,11 @@ impl Handler<Local> for Browser {
 
 /// A renderer's end of its channel to the GPU process: it reads what it
 /// is told, and the counts of the grants Viz has go to the harness, and what
-/// its decoders say.
+/// its decoders and its WebGL contexts say.
 struct Renderer {
     granted: Sender<u64>,
     decoders: Sender<FromVideoDecoder>,
+    contexts: Sender<FromWebGl>,
     samples: Sender<PictureSamples>,
 }
 
@@ -137,6 +142,7 @@ struct Renderer {
 struct RendererHeard {
     granted: Receiver<u64>,
     decoders: Receiver<FromVideoDecoder>,
+    contexts: Receiver<FromWebGl>,
     samples: Receiver<PictureSamples>,
 }
 
@@ -150,6 +156,10 @@ impl Handler<Local> for Renderer {
             to_renderer::VIDEO_DECODER => {
                 let told = message.decode::<FromVideoDecoder>()?;
                 self.decoders.send(told).expect("the harness hears it");
+            }
+            to_renderer::WEBGL => {
+                let told = message.decode::<FromWebGl>()?;
+                self.contexts.send(told).expect("the harness hears it");
             }
             to_renderer::PICTURE_SAMPLES => {
                 let samples = message.decode::<PictureSamples>()?;
@@ -258,16 +268,19 @@ impl Gpu {
                 .expect("the renderer is given its end");
             let (granted, heard_granted) = unbounded();
             let (decoders, heard_decoders) = unbounded();
+            let (contexts, heard_contexts) = unbounded();
             let (samples, heard_samples) = unbounded();
             let renderer = Renderer {
                 granted,
                 decoders,
+                contexts,
                 samples,
             };
             handle.serve(endpoint, renderer);
             let heard = RendererHeard {
                 granted: heard_granted,
                 decoders: heard_decoders,
+                contexts: heard_contexts,
                 samples: heard_samples,
             };
             (link, heard)
@@ -382,9 +395,13 @@ impl Gpu {
         if link.send(destination, msg).is_err() {
             return false;
         }
-        // Viz is posted nothing of a decoder's: what comes after it is, of
-        // nothing that was ever retired, unless the channel ended before.
-        if destination == frame_sink_channel::to_gpu::VIDEO_DECODER {
+        // Viz is posted nothing of a decoder's or a WebGL context's: what comes
+        // after it is, of nothing that was ever retired, unless the channel ended
+        // before.
+        if matches!(
+            destination,
+            frame_sink_channel::to_gpu::VIDEO_DECODER | frame_sink_channel::to_gpu::WEBGL
+        ) {
             let _ = link.send(frame_sink_channel::to_gpu::ACK_RETIRED, &0_u64);
         }
         match self.next_for_viz() {
@@ -451,6 +468,35 @@ impl Gpu {
         }
     }
 
+    /// The first has a WebGL context of its do `msg`: one that it makes is lost at once,
+    /// and of any other nothing is said. One that there is already, or isn't, or that has
+    /// too much to do, is a bad message.
+    fn send_webgl(&mut self, msg: &ToWebGl) {
+        let sent = self.send(frame_sink_channel::to_gpu::WEBGL, msg);
+        if !sent || !matches!(msg.msg, WebGlMsg::Create { .. }) {
+            return;
+        }
+        if self.taken_over.is_none() {
+            assert_eq!(
+                self.outcome.refused.last(),
+                Some(&FrameSinkBadMessage::WebGl),
+                "{msg:?}"
+            );
+            return;
+        }
+        // It may be told of others first, which bytes as they come made.
+        loop {
+            let told = self.heard.contexts.recv_timeout(WAIT);
+            let FromWebGl { context, msg: told } =
+                told.expect("the renderer is told of its context");
+            assert_eq!(told, WebGlClientMsg::Lost);
+            self.outcome.lost_contexts += 1;
+            if context == msg.context {
+                break;
+            }
+        }
+    }
+
     /// The end of an input: the first heard each grant Viz had, in order,
     /// as long as its channel was there.
     fn end(mut self) -> Outcome {
@@ -494,7 +540,7 @@ pub fn run(data: &[u8]) -> Outcome {
         let len = usize::from(u16::from_le_bytes([*low, *high])).min(after.len());
         let (bytes, after) = after.split_at(len);
         rest = after;
-        match op % 11 {
+        match op % 12 {
             // A grant, made: of the first's sinks, or naming what either
             // was given, as the browser grants a renderer (never another's
             // sink to own or embed into, never the ends of its grants,
@@ -585,13 +631,23 @@ pub fn run(data: &[u8]) -> Outcome {
                 }
             }
             // The first has one of its decoders do what it likes, made.
-            _ => {
+            10 => {
                 let context = Context {
                     given: &gpu.given,
                     page: None,
                 };
                 if let Some(msg) = generate::<ToVideoDecoder>(bytes, &context) {
                     gpu.send_decoder(&msg);
+                }
+            }
+            // The first has one of its WebGL contexts do what it likes, made.
+            _ => {
+                let context = Context {
+                    given: &gpu.given,
+                    page: None,
+                };
+                if let Some(msg) = generate::<ToWebGl>(bytes, &context) {
+                    gpu.send_webgl(&msg);
                 }
             }
         }
@@ -735,6 +791,24 @@ fn made_messages_have_decoders_made() {
         not_read += outcome.not_read;
     }
     assert!(lost > 0 && not_read > 0, "{lost}, {not_read}");
+}
+
+/// Some are taken, till one is what no renderer sends.
+#[test]
+fn made_messages_have_webgl_contexts_made() {
+    let [mut lost, mut refused] = [0; 2];
+    for seed in 0..50 {
+        let mut input = Vec::new();
+        for n in 0..8 {
+            input.extend(step(11, &crate::message_generator::bytes(seed * 8 + n, 64)));
+        }
+        let outcome = run(&input);
+        let not_webgls = |bad: &&FrameSinkBadMessage| **bad != FrameSinkBadMessage::WebGl;
+        assert_eq!(outcome.refused.iter().find(not_webgls), None);
+        lost += outcome.lost_contexts;
+        refused += outcome.refused.len();
+    }
+    assert!(lost > 0 && refused > 0, "{lost}, {refused}");
 }
 
 #[test]

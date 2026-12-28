@@ -4,6 +4,8 @@
 //! page's shaders in the call that first draws by them, which may take it seconds: the
 //! window goes on meanwhile.
 
+#[cfg(test)]
+mod any_commands;
 mod context;
 mod contexts;
 mod drawing_buffer;

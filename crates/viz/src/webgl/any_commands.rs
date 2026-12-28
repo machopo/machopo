@@ -1,0 +1,621 @@
+//! A page may call anything in any order, with any numbers: its context goes on, and no
+//! other hears of it. The commands are made at random as [`Command`] says it is made, so
+//! that one that is new to it is called here too.
+
+use std::collections::HashMap;
+use std::fmt;
+use std::sync::Arc;
+
+use gfx::Size;
+use gl_angle::{Display, gl};
+use protocol::webgl::{
+    Answer, BufferId, Command, Data, DrawingBufferAttributes, ProgramId, Question, ShaderId,
+    WebGlVersion, push,
+};
+use serde::de::value::U32Deserializer;
+use serde::de::{self, Deserialize, DeserializeSeed, IntoDeserializer, Visitor};
+
+use super::context::tests::pixels;
+use super::context::{Context, Over};
+use super::tests::with_angle;
+use crate::wgpu_renderer::{GpuSharedImages, WgpuRenderer, drawing_tests};
+
+/// Pages in a run: each takes some 10 ms. [`SEED`] runs others.
+const PAGES: u64 = 60;
+
+/// The first page's number, where other than the first ones are to be had.
+const SEED: &str = "MACHOPO_TEST_SEED";
+
+const SIZE: Size = Size::new(32, 16);
+
+/// Numbers that look random and are the same each run (xorshift64*).
+struct Random(u64);
+
+impl Random {
+    fn of_page(page: u64) -> Self {
+        Self(page.wrapping_add(1).wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1)
+    }
+
+    fn next(&mut self) -> u64 {
+        self.0 ^= self.0 >> 12;
+        self.0 ^= self.0 << 25;
+        self.0 ^= self.0 >> 27;
+        self.0.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 32
+    }
+
+    fn below(&mut self, end: usize) -> usize {
+        usize::try_from(self.next()).unwrap() % end
+    }
+
+    fn one_in(&mut self, n: usize) -> bool {
+        self.below(n) == 0
+    }
+
+    fn of<T: Copy>(&mut self, all: &[T]) -> T {
+        all[self.below(all.len())]
+    }
+}
+
+/// What the renderer has numbers for, by the numbers' type.
+#[derive(Default)]
+struct Things {
+    there: HashMap<&'static str, Vec<u32>>,
+    made: u32,
+}
+
+/// Makes a command, field by field.
+struct AnyCommand<'a> {
+    random: &'a mut Random,
+    things: &'a mut Things,
+    /// Which of the commands it is, and what the number that is next is of.
+    command: &'static str,
+    field: &'static str,
+}
+
+/// There is nothing yet that it could be of.
+#[derive(Debug)]
+struct Nothing;
+
+impl fmt::Display for Nothing {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("nothing to name")
+    }
+}
+
+impl std::error::Error for Nothing {}
+
+impl de::Error for Nothing {
+    fn custom<T: fmt::Display>(why: T) -> Self {
+        panic!("a command of what isn't made here: {why}")
+    }
+}
+
+const U32S: [u32; 30] = [
+    gl::GL_ARRAY_BUFFER,
+    gl::GL_ARRAY_BUFFER + 1,
+    gl::GL_STATIC_DRAW,
+    gl::GL_STATIC_DRAW + 4,
+    gl::GL_VERTEX_SHADER,
+    gl::GL_FRAGMENT_SHADER,
+    gl::GL_FLOAT,
+    gl::GL_UNSIGNED_BYTE,
+    gl::GL_UNSIGNED_BYTE + 1,
+    gl::GL_COLOR_BUFFER_BIT,
+    // With the depth's and the stencil's.
+    gl::GL_COLOR_BUFFER_BIT | 0x500,
+    gl::GL_COLOR_BUFFER_BIT | 1,
+    0,
+    1,
+    2,
+    3,
+    4,
+    5,
+    6,
+    7,
+    8,
+    15,
+    16,
+    17,
+    255,
+    256,
+    0x7FFF_FFFF,
+    0x8000_0000,
+    u32::MAX - 1,
+    u32::MAX,
+];
+
+const I32S: [i32; 16] = [
+    0,
+    1,
+    2,
+    3,
+    4,
+    5,
+    8,
+    12,
+    16,
+    31,
+    255,
+    256,
+    -1,
+    -2,
+    i32::MAX,
+    i32::MIN,
+];
+
+const I64S: [i64; 15] = [
+    0,
+    1,
+    2,
+    4,
+    7,
+    8,
+    12,
+    16,
+    24,
+    1000,
+    1 << 20,
+    i64::MAX - 1,
+    i64::MAX,
+    -1,
+    i64::MIN,
+];
+
+const F32S: [f32; 8] = [
+    0.,
+    1.,
+    0.5,
+    -1.,
+    1e30,
+    f32::MIN_POSITIVE,
+    f32::NAN,
+    f32::INFINITY,
+];
+
+/// The corners of a triangle and more, as bytes.
+const DATA: [u8; 100] = {
+    let corners = [-1f32, -1., 1., -1., -1., 1.];
+    let mut data = [7; 100];
+    let mut at = 0;
+    while at < corners.len() * 4 {
+        data[at] = corners[at / 4].to_ne_bytes()[at % 4];
+        at += 1;
+    }
+    data
+};
+
+const VERTEX: &str = "attribute vec2 at; void main() { gl_Position = vec4(at, 0.0, 1.0); }";
+
+const SOURCES: [&str; 9] = [
+    VERTEX,
+    "attribute vec4 at, too; varying vec4 v; void main() { v = too; gl_Position = at; }",
+    "void main() { gl_FragColor = vec4(0.0, 0.0, 1.0, 1.0); }",
+    "precision mediump float; varying vec4 v; void main() { gl_FragColor = v; }",
+    "#version 300 es\nin vec4 at; void main() { gl_Position = at; gl_PointSize = 9.0; }",
+    "#version 300 es\nprecision highp float; out vec4 c; void main() { c = vec4(1); }",
+    "void main() {",
+    "#extension GL_EXT_nothing : require\n\u{1}\\",
+    "",
+];
+
+impl AnyCommand<'_> {
+    /// Of `all`, and now and then what no bits rule out.
+    fn number<T: Copy>(&mut self, all: &[T], any: impl Fn(u64) -> T) -> T {
+        if self.random.one_in(20) {
+            return any(self.random.next());
+        }
+        self.random.of(all)
+    }
+
+    fn u32(&mut self) -> u32 {
+        // So that most of what it makes draws, though not all.
+        let is_right = !self.random.one_in(12);
+        let all: &[u32] = match (self.command, self.field) {
+            // As wide as there can be, but not as high too: that takes long to clear.
+            (_, "width") => return self.random.of(&[0, 1, 7, 32, 100, u32::MAX]),
+            (_, "height") => return self.random.of(&[0, 1, 16, 40]),
+            // The renderer lets the page have no other.
+            ("CreateShader", "kind") => {
+                return self
+                    .random
+                    .of(&[gl::GL_VERTEX_SHADER, gl::GL_FRAGMENT_SHADER]);
+            }
+            ("VertexAttribPointer", "kind") if is_right => &[gl::GL_FLOAT],
+            (_, "target") if is_right => &[gl::GL_ARRAY_BUFFER],
+            (_, "usage") if is_right => &[gl::GL_STATIC_DRAW],
+            (_, "mode") if is_right => &[gl::GL_POINTS, gl::GL_TRIANGLES],
+            (_, "mask") if is_right => &[gl::GL_COLOR_BUFFER_BIT],
+            (_, "index") if is_right => &[0, 1],
+            _ => &U32S,
+        };
+        self.number(all, |any| u32::try_from(any).unwrap())
+    }
+
+    fn i32(&mut self) -> i32 {
+        match self.field {
+            // There is no end to more of them.
+            "count" => self
+                .random
+                .of(&[0, 1, 2, 3, 3, 3, 4, 64, 300, -1, i32::MIN]),
+            "size" if !self.random.one_in(12) => self.random.of(&[1, 2, 3, 4]),
+            _ => self.number(&I32S, |any| {
+                i32::from_ne_bytes(u32::try_from(any).unwrap().to_ne_bytes())
+            }),
+        }
+    }
+
+    fn i64(&mut self) -> i64 {
+        let number = match self.field {
+            "offset" if !self.random.one_in(12) => self.random.of(&[0, 0, 4, 8]),
+            // No more than some memory, unless it is more than there is.
+            _ => self.random.of(&I64S),
+        };
+        // The renderer lets the page have none less than 0 here.
+        if self.command == "VertexAttribPointer" {
+            return number.max(0);
+        }
+        number
+    }
+
+    /// A new number of `kind`, one of a thing that is there, or one that is there no more
+    /// after this.
+    fn id(&mut self, kind: &'static str) -> Result<u32, Nothing> {
+        let there = self.things.there.entry(kind).or_default();
+        if self.command.starts_with("Create") {
+            self.things.made += 1;
+            there.push(self.things.made);
+            return Ok(self.things.made);
+        }
+        if there.is_empty() {
+            return Err(Nothing);
+        }
+        let at = self.random.below(there.len());
+        Ok(if self.command.starts_with("Delete") {
+            there.swap_remove(at)
+        } else {
+            there[at]
+        })
+    }
+}
+
+macro_rules! no_command_has {
+    ($($kind:ident)*) => {
+        serde::forward_to_deserialize_any! { $($kind)* }
+    };
+}
+
+impl<'de> de::Deserializer<'de> for &mut AnyCommand<'_> {
+    type Error = Nothing;
+
+    fn deserialize_any<V: Visitor<'de>>(self, _: V) -> Result<V::Value, Nothing> {
+        panic!("{}.{} is of a new type", self.command, self.field)
+    }
+
+    fn deserialize_bool<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Nothing> {
+        visitor.visit_bool(self.random.one_in(2))
+    }
+
+    fn deserialize_u32<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Nothing> {
+        visitor.visit_u32(self.u32())
+    }
+
+    fn deserialize_i32<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Nothing> {
+        visitor.visit_i32(self.i32())
+    }
+
+    fn deserialize_i64<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Nothing> {
+        visitor.visit_i64(self.i64())
+    }
+
+    fn deserialize_f32<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Nothing> {
+        visitor.visit_f32(self.random.of(&F32S))
+    }
+
+    fn deserialize_str<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Nothing> {
+        visitor.visit_borrowed_str(self.random.of(&SOURCES))
+    }
+
+    fn deserialize_bytes<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Nothing> {
+        visitor.visit_borrowed_bytes(&DATA[..self.random.of(&[0, 1, 12, 24, 24, 100])])
+    }
+
+    fn deserialize_option<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Nothing> {
+        if self.random.one_in(5) {
+            visitor.visit_none()
+        } else {
+            visitor.visit_some(self)
+        }
+    }
+
+    fn deserialize_newtype_struct<V: Visitor<'de>>(
+        self,
+        kind: &'static str,
+        visitor: V,
+    ) -> Result<V::Value, Nothing> {
+        let id: U32Deserializer<Nothing> = self.id(kind)?.into_deserializer();
+        visitor.visit_newtype_struct(id)
+    }
+
+    fn deserialize_enum<V: Visitor<'de>>(
+        self,
+        _: &'static str,
+        commands: &'static [&'static str],
+        visitor: V,
+    ) -> Result<V::Value, Nothing> {
+        self.command = self.random.of(commands);
+        visitor.visit_enum(self)
+    }
+
+    no_command_has! {
+        i8 i16 i128 u8 u16 u64 u128 f64 char string byte_buf unit unit_struct seq tuple
+        tuple_struct map struct identifier ignored_any
+    }
+}
+
+impl<'de> de::EnumAccess<'de> for &mut AnyCommand<'_> {
+    type Error = Nothing;
+    type Variant = Self;
+
+    fn variant_seed<V: DeserializeSeed<'de>>(self, seed: V) -> Result<(V::Value, Self), Nothing> {
+        let command: de::value::StrDeserializer<'_, Nothing> = self.command.into_deserializer();
+        Ok((seed.deserialize(command)?, self))
+    }
+}
+
+impl<'de> de::VariantAccess<'de> for &mut AnyCommand<'_> {
+    type Error = Nothing;
+
+    fn unit_variant(self) -> Result<(), Nothing> {
+        Ok(())
+    }
+
+    fn newtype_variant_seed<T: DeserializeSeed<'de>>(self, seed: T) -> Result<T::Value, Nothing> {
+        seed.deserialize(self)
+    }
+
+    fn tuple_variant<V: Visitor<'de>>(self, _: usize, _: V) -> Result<V::Value, Nothing> {
+        panic!("{} has fields without names", self.command)
+    }
+
+    fn struct_variant<V: Visitor<'de>>(
+        self,
+        fields: &'static [&'static str],
+        visitor: V,
+    ) -> Result<V::Value, Nothing> {
+        let command = self;
+        visitor.visit_seq(Fields { command, fields })
+    }
+}
+
+struct Fields<'a, 'b> {
+    command: &'a mut AnyCommand<'b>,
+    fields: &'static [&'static str],
+}
+
+impl<'de> de::SeqAccess<'de> for Fields<'_, '_> {
+    type Error = Nothing;
+
+    fn next_element_seed<T: DeserializeSeed<'de>>(
+        &mut self,
+        seed: T,
+    ) -> Result<Option<T::Value>, Nothing> {
+        let Some((field, rest)) = self.fields.split_first() else {
+            return Ok(None);
+        };
+        self.command.field = field;
+        self.fields = rest;
+        seed.deserialize(&mut *self.command).map(Some)
+    }
+}
+
+/// What a page has yet to send, and what it called, for a failure to show.
+struct Page {
+    random: Random,
+    things: Things,
+    called: Vec<String>,
+}
+
+impl Page {
+    /// A program that draws, and what it reads: first of all, as few that are made at
+    /// random draw.
+    fn begin(&mut self) -> Vec<u8> {
+        self.things.made = 2;
+        for (kind, there) in [
+            ("BufferId", [1].as_slice()),
+            ("ProgramId", &[1]),
+            ("ShaderId", &[1, 2]),
+        ] {
+            self.things.there.insert(kind, there.to_vec());
+        }
+        let (buffer, program) = (BufferId(1), ProgramId(1));
+        let [vertex, fragment] = [ShaderId(1), ShaderId(2)];
+        let target = gl::GL_ARRAY_BUFFER;
+        let shader = |shader, kind, source| {
+            [
+                Command::CreateShader { shader, kind },
+                Command::ShaderSource { shader, source },
+                Command::CompileShader { shader },
+                Command::AttachShader { program, shader },
+            ]
+        };
+        let mut batch = Vec::new();
+        let commands = [
+            [Command::CreateProgram { program }].as_slice(),
+            &shader(vertex, gl::GL_VERTEX_SHADER, VERTEX),
+            &shader(fragment, gl::GL_FRAGMENT_SHADER, SOURCES[2]),
+            &[
+                Command::LinkProgram { program },
+                Command::UseProgram {
+                    program: Some(program),
+                },
+                Command::CreateBuffer { buffer },
+                Command::BindBuffer {
+                    target,
+                    buffer: Some(buffer),
+                },
+                Command::BufferDataFrom {
+                    target,
+                    data: Data(&DATA[..24]),
+                    usage: gl::GL_STATIC_DRAW,
+                },
+                Command::VertexAttribPointer {
+                    index: 0,
+                    size: 2,
+                    kind: gl::GL_FLOAT,
+                    normalized: false,
+                    stride: 0,
+                    offset: 0,
+                },
+                Command::EnableVertexAttribArray { index: 0 },
+                TRIANGLE,
+            ],
+        ]
+        .concat();
+        for command in &commands {
+            push(&mut batch, command).unwrap();
+        }
+        batch
+    }
+
+    /// Some commands more: often so few that none is wrong.
+    fn batch(&mut self) -> Vec<u8> {
+        let mut batch = Vec::new();
+        for _ in 0..self.random.of(&[1, 1, 3, 30]) {
+            let mut any = AnyCommand {
+                random: &mut self.random,
+                things: &mut self.things,
+                command: "",
+                field: "",
+            };
+            if let Ok(command) = Command::deserialize(&mut any) {
+                push(&mut batch, &command).unwrap();
+                self.called.push(format!("{command:?}"));
+            }
+        }
+        batch
+    }
+
+    /// Something to ask, if it isn't of what there isn't.
+    fn question(&mut self) -> Question {
+        let shaders = &self.things.there["ShaderId"];
+        let programs = &self.things.there["ProgramId"];
+        match self.random.below(3) {
+            0 if !shaders.is_empty() => Question::Compiled(ShaderId(self.random.of(shaders))),
+            1 if !programs.is_empty() => Question::Linked(ProgramId(self.random.of(programs))),
+            _ => Question::Error,
+        }
+    }
+
+    /// Bytes that are commands no more, most of them.
+    fn broken(&mut self) -> Vec<u8> {
+        let mut batch = [self.begin(), self.batch()].concat();
+        for _ in 0..=self.random.below(3) {
+            let at = self.random.below(batch.len());
+            batch[at] = u8::try_from(self.random.below(256)).unwrap();
+        }
+        batch.truncate(batch.len() - self.random.below(2));
+        batch
+    }
+}
+
+const CLEAR: Command<'_> = Command::Clear {
+    mask: gl::GL_COLOR_BUFFER_BIT,
+};
+const TRIANGLE: Command<'_> = Command::DrawArrays {
+    mode: gl::GL_TRIANGLES,
+    first: 0,
+    count: 3,
+};
+
+/// What `context` has after it draws its triangle again, on nothing.
+fn drawn_again(display: &mut Display, context: &mut Context) -> Vec<[u8; 4]> {
+    let mut after = |command| {
+        let mut batch = Vec::new();
+        push(&mut batch, command).unwrap();
+        assert_eq!(context.run(display, &batch), Ok(()));
+        pixels(display, context)
+    };
+    let cleared = after(&CLEAR);
+    assert!(
+        cleared.iter().all(|pixel| *pixel == [0; 4]),
+        "it is cleared"
+    );
+    after(&TRIANGLE)
+}
+
+fn new_context(display: &mut Display, images: &Arc<GpuSharedImages>, page: u64) -> Context {
+    let version = if page.is_multiple_of(2) {
+        WebGlVersion::One
+    } else {
+        WebGlVersion::Two
+    };
+    let buffer = DrawingBufferAttributes {
+        alpha: !page.is_multiple_of(3),
+        premultiplied_alpha: !page.is_multiple_of(5),
+        is_preserved: page.is_multiple_of(7),
+    };
+    let made = Context::new(display, Arc::clone(images), version, SIZE, buffer);
+    made.map_err(|over| format!("{over:?}")).unwrap().0
+}
+
+/// What a page did, up to `end`.
+fn story(page: u64, called: &[String], end: &Over) -> String {
+    let last = called.len().saturating_sub(60);
+    format!("page {page}: {end:?} after\n{}", called[last..].join("\n"))
+}
+
+#[test]
+fn a_page_calls_anything_and_only_it_hears_of_it() {
+    let first = std::env::var(SEED).map_or(0, |seed| seed.parse().unwrap());
+    let _gpu = drawing_tests::gpu();
+    let images = GpuSharedImages::new();
+    let _renderer = WgpuRenderer::offscreen(SIZE, Arc::clone(&images)).unwrap();
+    let fine = with_angle(move |display| {
+        // With another page beside them all.
+        let mut other = new_context(display, &images, 1);
+        let mut others = Page {
+            random: Random::of_page(0),
+            things: Things::default(),
+            called: Vec::new(),
+        };
+        assert_eq!(other.run(display, &others.begin()), Ok(()));
+        let triangle = drawn_again(display, &mut other);
+        assert!(triangle.contains(&[0, 0, 255, 255]) && triangle.contains(&[0; 4]));
+        let mut fine = 0;
+        for page in first..first + PAGES {
+            let mut context = new_context(display, &images, page);
+            let mut calls = Page {
+                random: Random::of_page(page),
+                things: Things::default(),
+                called: Vec::new(),
+            };
+            let begin = calls.begin();
+            assert_eq!(context.run(display, &begin), Ok(()));
+            for _ in 0..24 {
+                let batch = calls.batch();
+                let ran = context.run(display, &batch);
+                ran.unwrap_or_else(|over| panic!("{}", story(page, &calls.called, &over)));
+                let question = calls.question();
+                let answer = context.answer(display, question);
+                let answer =
+                    answer.unwrap_or_else(|over| panic!("{}", story(page, &calls.called, &over)));
+                if let Answer::Error(error) = answer {
+                    // `GL_INVALID_ENUM` to `GL_INVALID_FRAMEBUFFER_OPERATION`.
+                    assert!(matches!(error, 0 | 0x500..=0x506), "{error:#x}");
+                    fine += usize::from(error == 0);
+                }
+                if calls.random.one_in(3) {
+                    let shown = context.show(display);
+                    let shown = shown
+                        .unwrap_or_else(|over| panic!("{}", story(page, &calls.called, &over)));
+                    assert!(shown.is_some());
+                }
+            }
+            // What is no command may end it, and nothing else.
+            let _ = context.run(display, &calls.broken());
+            assert!(drawn_again(display, &mut other) == triangle, "page {page}");
+        }
+        fine
+    });
+    assert!(fine > 0, "none went without an error");
+}

@@ -135,8 +135,8 @@ renderer 只記它本來就得記的，其他的問 GPU process（WebKit 的做�
 
 - **Khronos 的 WebGL 測試**（約 3,000 頁，21 MB）：主要的驗收。不放進 repo 也不上 CI，照 `test.py players` 的做法，固定一個 commit、下載時驗證雜湊、在本機跑，預期不過的列成一份清單。
 - **WPT 的 `webgl/`**（19 個檔案）：介面的形狀、`texImage2D` 的來源。
-- **reftest 和情境**：DOM 和 canvas 同一個 frame 換、GPU process 換掉之後畫得回來、好幾頁同時用、背景的分頁。CI 上用 lavapipe。
-- **fuzz**：讓收指令的那一端吃任意的位元組。
+- **reftest 和情境**：DOM 和 canvas 同一個 frame 換、GPU process 換掉之後畫得回來、好幾頁同時用、背景的分頁。CI 上用 lavapipe。情境和 `about:demo` 都用預設的設定跑，所以第 5 段預設打開時才寫；在那之前由 `shell` 的 `webgl` 測試在真的 machopo 裡守。
+- **fuzz**：收 renderer 訊息的那一層由現有的 `renderer_to_gpu` 多一種訊息。真的由 ANGLE 做的那一層是隨機指令的測試，種子固定，平常的 `cargo test` 就跑，指令照型別產生，之後加的自動在裡面：fuzzer 靠 coverage 找路，ANGLE 裡面看不到，用 fuzzer 沒有比較好。
 - **mutation test**：每一段照慣例。
 - **watchdog**：網頁編一個很久的 shader，GPU process 被換掉。
 

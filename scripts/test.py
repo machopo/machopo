@@ -1982,7 +1982,7 @@ def cmd_browser(args: argparse.Namespace) -> int:
     process's side of a renderer's channel there, a renderer taken over
     whose messages are made, naming what the browser granted it, or bytes
     as they come, in between the grants (`renderer_to_gpu_fuzz.rs`; its
-    videos are told that there is no GPU to decode them);
+    videos and WebGL contexts are told that there is no GPU for them);
     against a renderer's side of the same channel, a GPU process taken over
     whose messages are made, or bytes as they come, in between what the
     renderer draws and the videos it has decoded there

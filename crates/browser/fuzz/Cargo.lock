@@ -1090,6 +1090,7 @@ dependencies = [
  "tracing",
  "url",
  "webcrypto",
+ "webgl",
 ]
 
 [[package]]
@@ -1123,6 +1124,7 @@ dependencies = [
  "tracing",
  "url",
  "webcrypto",
+ "webgl",
 ]
 
 [[package]]
@@ -3473,6 +3475,7 @@ dependencies = [
  "data-url",
  "gfx",
  "ipc",
+ "postcard",
  "protocol_macros",
  "serde",
  "serde_json",
@@ -3863,6 +3866,7 @@ dependencies = [
  "tracing",
  "url",
  "webcrypto",
+ "webgl",
 ]
 
 [[package]]
@@ -5552,6 +5556,15 @@ dependencies = [
  "serde",
  "serde_json",
  "zeroize",
+]
+
+[[package]]
+name = "webgl"
+version = "0.0.1"
+dependencies = [
+ "base",
+ "gfx",
+ "protocol",
 ]
 
 [[package]]
