@@ -212,6 +212,19 @@ A 的兩個地方要小心：
 | `vehicles.riv` | 每秒 1,120–1,135 張 | 412–414 張 |
 | `marty.riv` | 606–615 張 | 140–143 張 |
 
+## 畫布的顏色
+
+| | Chromium | Firefox | WebKit |
+| --- | --- | --- | --- |
+| `drawingBufferColorSpace`（畫布的顏色是 `srgb` 還是 `display-p3`） | 104 起 | 132 起 | 16.4 起 |
+| `unpackColorSpace`（圖片變成 texture 時換成哪一種） | 104 起 | 132 起 | 沒有 |
+| `drawingBufferStorage()`、`drawingBufferFormat`（畫布存成 `RGBA16F` 或 `SRGB8_ALPHA8`） | 有（`WebGLDrawingBufferStorage` 是 `stable`） | 沒有 | 沒有 |
+
+- 螢幕是 sRGB 時，Chrome 160 把 `display-p3` 的畫布換算過再顯示：畫 `(204, 77, 51)`，螢幕上是 `(221, 64, 37)`（2026-12-29 量的）。比 sRGB 鮮豔的顏色會被切掉。
+- three.js 每次都設前兩個屬性，預設是 `srgb`；0.188 的本體已經沒有 `display-p3`，要用的頁面自己加。
+- 約 0.6% 的網頁碰過前兩個屬性（chromestatus，2026-12-26 的 `Webgl2ColorManagement`、`WebglColorManagement`），大多應該是 three.js 設成 `srgb`【推論】。
+- machopo 的視窗是每個顏色 8 位元的 sRGB，圖片解碼時也換成 sRGB，沒有 `color-gamut` 這個 media query。
+
 ## Khronos 的 WebGL 測試
 
 - 2026-12-23 的 commit `2b9666b`：`sdk/tests` 有 5,224 個檔案、約 21 MB，其中 3,069 頁 HTML（`conformance` 964、`conformance2` 1,186、`deqp` 885）。
