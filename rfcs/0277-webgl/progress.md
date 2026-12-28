@@ -15,7 +15,7 @@
 | 1e fuzz、文件，整段的檢查 | 完成 | 2026-12-28 |
 | 2a 畫圖的設定（混色、深度、stencil、裁切……），畫布的深度、stencil 和 MSAA，`getParameter`；Khronos 測試的跑法 | 完成 | 2026-12-28 |
 | 2b shader 的 uniform 和 attribute，`drawElements` | 完成 | 2026-12-28 |
-| 2c texture、framebuffer、renderbuffer，`readPixels` | | |
+| 2c texture、framebuffer、renderbuffer，`readPixels` | 完成 | 2026-12-28 |
 | 2d 圖片、canvas、影片當 texture；`toDataURL`、`drawImage` 讀 WebGL 的 canvas | | |
 | 2e 擴充 | | |
 | 2f context 不見和回來的事件 | | |
@@ -41,6 +41,7 @@
 | 指令寫成位元組再讀回來一樣；不是指令的位元組之後都不讀 | `cargo test -p protocol webgl` |
 | 被接管的 renderer 送的 WebGL 訊息不會讓 GPU process panic；不該有的是壞訊息，建得起來的聽得到結果 | `cargo test -p browser --test it renderer_to_gpu_fuzz::`；`python3 scripts/test.py browser fuzz`（每天的 CI 也跑） |
 | 混色、深度、stencil、裁切這些設定送得到、問得回來；`depth`、`stencil`、`antialias` 要了就有，沒要就沒有；網頁怎麼設定都不影響清空和交圖，交完圖設定照舊 | `cargo test -p viz --lib webgl::drawing_buffer`；`cargo test -p webgl`；`cargo test -p dom_js --test it webgl::` |
+| texture 的像素照網頁的陣列怎麼排的到得了、讀得回來一樣，大的分幾次也是；畫到網頁自己的 framebuffer 時，canvas 照常顯示、換大小，兩邊互不影響；`alpha: false` 的 canvas 沒有 alpha 可以複製；讀到邊界外面的陣列不變 | `cargo test -p viz --lib webgl::textures`；`cargo test -p webgl`；`cargo test -p dom_js --test it webgl::textures`；`cargo test -p shell --test it webgl::a_page_reads` |
 | Khronos 的測試 | `python3 scripts/test.py webgl`；和 `scripts/webgl/expected.txt` 一樣（第 2 段做完時） |
 | 網頁照任何順序、用任何數字呼叫，它的 context 不會不見，旁邊那一頁的圖不變、也沒有錯誤 | `cargo test -p viz --lib webgl::any_commands`；`MACHOPO_TEST_SEED=<頁>` 跑別的 60 頁 |
 
@@ -206,3 +207,37 @@
 | 沒有驗證過的 program，說它驗證過了 | 連結好、還沒驗證時看一次 |
 | shader 的數字範圍，最小的和最大的對調 | 整數的下限比上限多一位，兩個不一樣 |
 | 別的 program 的 uniform 位置也收 | 拿另一個 context 的來用：兩邊都是第一次連結，號碼一樣 |
+
+### 2c（2026-12-28，同一台）
+
+`gl_angle`、`protocol`、`webgl`、`dom`、`dom_api`、`renderer` 的全部測試，`viz`、`dom_js`、`browser`、`shell` 的 WebGL 的測試通過；`viz` 和 `gl_angle` 的也用 lavapipe 跑過。隨機指令加了新的指令和問題，顯示卡上和 lavapipe 上各 2,400 頁，都過。clippy、`cargo fmt --check`、八個 `sanity.py`、`protocol_overview.py --check` 通過。
+
+**和原本想的不同的地方**：
+
+- **像素怎麼排都在 renderer 處理**（`pixelStorei` 的每列對齊、上下翻、乘上 alpha），送出去的一列接一列，中間沒有空隙。GPU process 的 ANGLE 一直是對齊 1，`pixelStorei` 不用送，`getParameter` 問它也不用等。
+- **超過 512 KiB 的圖照列切成幾個指令**（一塊資料的上限是 1d 量的），第一個指令不對時，後面的都不做：GPU process 在第一個前後看 ANGLE 有沒有錯，先收著原本就有的。`texSubImage2D` 先送最後幾列：放得下它們，前面的就都放得下。
+- **`readPixels` 一次最多要 8 MiB**，更大的分幾次問。GPU process 說讀到幾欄、幾列，framebuffer 外面的在網頁的陣列裡不動。答案從收到的那塊記憶體直接寫進網頁的陣列，不多複製一次。
+- **canvas 的 framebuffer 誰都不能改**：網頁綁著 canvas 時叫 `framebufferTexture2D` 這些，renderer 就回錯誤，不送；GPU process 真的收到時，那個 context 沒了。
+- **`alpha: false` 的 canvas 不能複製成有 alpha 的 texture**：它的圖其實有 alpha（一直是 1），所以 ANGLE 不會發現，由 GPU process 自己看。
+- **`checkFramebufferStatus`、`getFramebufferAttachmentParameter` 要等 GPU process**：framebuffer 有哪些東西 renderer 知道（物件由它拿著），完不完整由 ANGLE 說。`getFramebufferAttachmentParameter` 問是哪個物件、哪一種時不用等。
+
+**Khronos 的 WebGL 1 測試**：過 971 頁裡的 799 頁（2b 是 381 頁）。沒過的 172 頁都對得到原因（照訊息和頁面用到的函式分，分不出來的 7 頁看了頁面）：多數把圖片、canvas、影片當 texture，或用 `drawImage`、`toDataURL` 讀 WebGL 的 canvas（2d）；用到壓縮的 texture 的是 2e；拿不到 context 的 19 頁多半是前面的頁留下的還沒收走（2f），2b 時過、這次沒過的 3 頁就是這樣，單獨跑都過；`shader-with-double-underscore` Chrome 也不過，另外 2 頁是 `OffscreenCanvas` 的（第 4 段），Chrome 那次也沒跑過。
+
+**留到後面的**：
+
+| 什麼 | 什麼時候 |
+| --- | --- |
+| 圖片、canvas、影片、`ImageData` 當 texture（`texImage2D`、`texSubImage2D` 參數少的那幾種） | 2d |
+| 壓縮的 texture；半精度和浮點的 texture 和 `readPixels`；sRGB；`WEBGL_draw_buffers` 的其他掛點 | 2e |
+| 讀和畫分開的 framebuffer、`PIXEL_PACK_BUFFER` 這些、更多種 texture | 第 3 段 |
+| 上傳時多複製的那一次（陣列到一塊自己的記憶體，再到那一批）值不值得省 | 第 5 段量效能時 |
+
+**mutation test**：84 條（`webgl` 38、`viz` 24、`dom_js` 16、`gl_angle` 6）。第一輪沒抓到的 5 條：
+
+| 沒抓到的 | 怎麼處理 |
+| --- | --- |
+| 讀到最後一列了還繼續問 GPU process | 補了測試，抓到了 |
+| 讀出來的列照對齊 4 排（`PACK_ALIGNMENT` 沒設成 1） | RGBA 的一列一定是 4 的倍數，看不出來：補了一個像素 2 個位元組的，抓到了 |
+| 刪掉的 cube texture 還綁著 | 補了測試，抓到了 |
+| GPU process 收到要讀超過 8 MiB 的，過了 8 MiB 還收 | 結果一樣：答案本身裝不下，那個 context 一樣沒了。這一道檢查是不先要那麼多記憶體 |
+| `copy_tex_sub_image_2d` 的參數對調 | 改到的只是名字，順序沒變；順序錯的由 `viz` 的測試抓到 |

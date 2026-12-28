@@ -1,5 +1,6 @@
-//! What a page makes with its context: buffers, shaders, and programs, which have a module
-//! of their own (Blink's `WebGLObject`s). Each is one of the GPU process', by a number.
+//! What a page makes with its context (Blink's `WebGLObject`s): buffers and shaders are
+//! here, the others have modules of their own. Each is one of the GPU process', by a
+//! number.
 //!
 //! The page may delete one, or let go of it, which a GC finds out. A shader or a program
 //! that is deleted is there as long as a program has it, or the context draws with it:
@@ -11,7 +12,9 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use protocol::webgl::{BufferId, Command, Compiled, ShaderId};
 
+pub use crate::framebuffer::{Framebuffer, Renderbuffer};
 pub use crate::program::{Program, UniformLocation};
+pub use crate::texture::Texture;
 use crate::{Answer, Context, Parameter, Question, gl};
 
 /// Those that a page let go of without deleting them, for the context to delete.

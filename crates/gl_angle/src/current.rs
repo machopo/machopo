@@ -115,6 +115,7 @@ impl<'a> Current<'a> {
     }
 
     of_numbers! {
+        active_texture(unit: u32) = glActiveTexture;
         attach_shader(program: u32, shader: u32) = glAttachShader;
         bind_buffer(target: u32, buffer: u32) = glBindBuffer;
         bind_framebuffer(target: u32, framebuffer: u32) = glBindFramebuffer;
@@ -133,6 +134,10 @@ impl<'a> Current<'a> {
         /// Which of the colors are written where something is drawn or cleared.
         color_mask(red: bool, green: bool, blue: bool, alpha: bool) = glColorMask;
         compile_shader(shader: u32) = glCompileShader;
+        #[expect(clippy::too_many_arguments, reason = "OpenGL's own")]
+        copy_tex_image_2d(target: u32, level: i32, internal_format: u32, x: i32, y: i32, width: i32, height: i32, border: i32) = glCopyTexImage2D;
+        #[expect(clippy::too_many_arguments, reason = "OpenGL's own")]
+        copy_tex_sub_image_2d(target: u32, level: i32, to_x: i32, to_y: i32, x: i32, y: i32, width: i32, height: i32) = glCopyTexSubImage2D;
         create_program() -> u32 = glCreateProgram;
         create_shader(kind: u32) -> u32 = glCreateShader;
         cull_face(mode: u32) = glCullFace;
@@ -154,6 +159,7 @@ impl<'a> Current<'a> {
         framebuffer_renderbuffer(target: u32, attachment: u32, renderbuffer_target: u32, renderbuffer: u32) = glFramebufferRenderbuffer;
         framebuffer_texture_2d(target: u32, attachment: u32, texture_target: u32, texture: u32, level: i32) = glFramebufferTexture2D;
         front_face(mode: u32) = glFrontFace;
+        generate_mipmap(target: u32) = glGenerateMipmap;
         /// One of the errors since the last time, or `GL_NO_ERROR`.
         get_error() -> u32 = glGetError;
         /// Whether the GPU was reset, and by whom: then the context is lost, and
@@ -162,7 +168,10 @@ impl<'a> Current<'a> {
         hint(target: u32, mode: u32) = glHint;
         line_width(width: f32) = glLineWidth;
         link_program(program: u32) = glLinkProgram;
+        /// How rows of pixels are where OpenGL ES reads and writes them.
+        pixel_store_i(name: u32, value: i32) = glPixelStorei;
         polygon_offset(factor: f32, units: f32) = glPolygonOffset;
+        renderbuffer_storage(target: u32, internal_format: u32, width: i32, height: i32) = glRenderbufferStorage;
         sample_coverage(value: f32, inverts: bool) = glSampleCoverage;
         scissor(x: i32, y: i32, width: i32, height: i32) = glScissor;
         stencil_func(function: u32, reference: i32, mask: u32) = glStencilFunc;
@@ -171,6 +180,8 @@ impl<'a> Current<'a> {
         stencil_mask_separate(face: u32, mask: u32) = glStencilMaskSeparate;
         stencil_op(fail: u32, depth_fail: u32, depth_pass: u32) = glStencilOp;
         stencil_op_separate(face: u32, fail: u32, depth_fail: u32, depth_pass: u32) = glStencilOpSeparate;
+        tex_parameter_f(target: u32, name: u32, value: f32) = glTexParameterf;
+        tex_parameter_i(target: u32, name: u32, value: i32) = glTexParameteri;
         use_program(program: u32) = glUseProgram;
         validate_program(program: u32) = glValidateProgram;
         /// What a vertex shader reads as its input `index` while that isn't read from a
@@ -210,14 +221,15 @@ impl<'a> Current<'a> {
     }
 
     /// Turns on what a canvas is drawn on takes and WebGL 1 hasn't: one framebuffer to be
-    /// read and another to be drawn to (`GL_READ_FRAMEBUFFER`, `GL_DRAW_FRAMEBUFFER`), and
-    /// renderbuffers of `GL_RGBA8` and of more than one sample a pixel. The page isn't to
-    /// have them; nor `GL_DEPTH_COMPONENT24` and `GL_DEPTH24_STENCIL8`, which are there
-    /// unasked.
+    /// read and another to be drawn to (`GL_READ_FRAMEBUFFER`, `GL_DRAW_FRAMEBUFFER`),
+    /// renderbuffers of `GL_RGBA8` and of more than one sample a pixel, and to be told of a
+    /// texture's levels. The page isn't to have them; nor `GL_DEPTH_COMPONENT24` and
+    /// `GL_DEPTH24_STENCIL8`, which are there unasked.
     pub fn enable_drawing_buffers(&mut self) {
         for name in [
             c"GL_ANGLE_framebuffer_blit",
             c"GL_ANGLE_framebuffer_multisample",
+            c"GL_ANGLE_get_tex_level_parameter",
             c"GL_OES_rgb8_rgba8",
         ] {
             self.request_extension(name);
@@ -419,6 +431,66 @@ impl<'a> Current<'a> {
         })
     }
 
+    /// As [`get_integers`](Self::get_integers), those of the texture that is bound to
+    /// `target`.
+    pub fn get_tex_integers(&mut self, target: u32, name: u32, values: &mut [i32]) -> usize {
+        written(values, |room, count, values| {
+            // SAFETY: as in `get_integers`.
+            unsafe { ffi::glGetTexParameterivRobustANGLE(target, name, room, count, values) }
+        })
+    }
+
+    /// As [`get_integers`](Self::get_integers), those of a level of the texture that is bound
+    /// to `target` ([`enable_drawing_buffers`](Self::enable_drawing_buffers)).
+    pub fn get_tex_level_integers(
+        &mut self,
+        target: u32,
+        level: i32,
+        name: u32,
+        values: &mut [i32],
+    ) -> usize {
+        written(values, |room, count, values| {
+            // SAFETY: as in `get_integers`.
+            unsafe {
+                ffi::glGetTexLevelParameterivRobustANGLE(target, level, name, room, count, values);
+            }
+        })
+    }
+
+    /// As [`get_integers`](Self::get_integers), those of the renderbuffer that is bound.
+    pub fn get_renderbuffer_integers(
+        &mut self,
+        target: u32,
+        name: u32,
+        values: &mut [i32],
+    ) -> usize {
+        written(values, |room, count, values| {
+            // SAFETY: as in `get_integers`.
+            unsafe {
+                ffi::glGetRenderbufferParameterivRobustANGLE(target, name, room, count, values);
+            }
+        })
+    }
+
+    /// As [`get_integers`](Self::get_integers), those of what the framebuffer that is bound
+    /// to `target` has at `attachment`.
+    pub fn get_framebuffer_attachment_integers(
+        &mut self,
+        target: u32,
+        attachment: u32,
+        name: u32,
+        values: &mut [i32],
+    ) -> usize {
+        written(values, |room, count, values| {
+            // SAFETY: as in `get_integers`.
+            unsafe {
+                ffi::glGetFramebufferAttachmentParameterivRobustANGLE(
+                    target, attachment, name, room, count, values,
+                );
+            }
+        })
+    }
+
     /// As [`get_integers`](Self::get_integers), those of a vertex shader's input `index`.
     pub fn get_vertex_attrib_integers(
         &mut self,
@@ -539,8 +611,10 @@ impl<'a> Current<'a> {
         })
     }
 
-    /// Copies what was drawn to `pixels`, the lowest row first. It is an error if
-    /// they don't fit. No buffer is to be bound to `GL_PIXEL_PACK_BUFFER`.
+    /// Copies what was drawn to `pixels`, the lowest row first, and gives how many columns
+    /// and rows of it there were: what is outside the framebuffer isn't written. It is an
+    /// error if they don't fit, and then there are none. No buffer is to be bound to
+    /// `GL_PIXEL_PACK_BUFFER`.
     #[expect(clippy::too_many_arguments, reason = "OpenGL's own")]
     pub fn read_pixels(
         &mut self,
@@ -551,12 +625,13 @@ impl<'a> Current<'a> {
         format: u32,
         kind: u32,
         pixels: &mut [u8],
-    ) {
+    ) -> [i32; 2] {
         // More room than that is no use to it.
         let size = i32::try_from(pixels.len()).unwrap_or(i32::MAX);
+        let (mut columns, mut rows) = (0, 0);
         // SAFETY: the context is current. ANGLE writes at most `size` bytes, to
         // `pixels`; with such a buffer it takes the address for a distance into
-        // it, and writes nothing beyond its end.
+        // it, and writes nothing beyond its end. It writes one number to each of the two.
         unsafe {
             ffi::glReadPixelsRobustANGLE(
                 x,
@@ -567,11 +642,12 @@ impl<'a> Current<'a> {
                 kind,
                 size,
                 null_mut(),
-                null_mut(),
-                null_mut(),
+                &raw mut columns,
+                &raw mut rows,
                 pixels.as_mut_ptr().cast(),
             );
         }
+        [columns, rows]
     }
 
     /// The GPU and its driver, as ANGLE calls them.
@@ -635,6 +711,39 @@ impl<'a> Current<'a> {
                 kind,
                 size,
                 from,
+            );
+        }
+    }
+
+    /// Copies `pixels` over so many of the texture's `level`, from `x` and `y` on. It is an
+    /// error if they are too few, or there aren't so many.
+    #[expect(clippy::too_many_arguments, reason = "OpenGL's own")]
+    pub fn tex_sub_image_2d(
+        &mut self,
+        target: u32,
+        level: i32,
+        x: i32,
+        y: i32,
+        width: i32,
+        height: i32,
+        format: u32,
+        kind: u32,
+        pixels: &[u8],
+    ) {
+        let size = i32::try_from(pixels.len()).unwrap_or(i32::MAX);
+        // SAFETY: as in `tex_image_2d`.
+        unsafe {
+            ffi::glTexSubImage2DRobustANGLE(
+                target,
+                level,
+                x,
+                y,
+                width,
+                height,
+                format,
+                kind,
+                size,
+                pixels.as_ptr().cast(),
             );
         }
     }

@@ -1,0 +1,504 @@
+//! Of textures, and how the pixels of a page's arrays go into them.
+
+use super::*;
+use crate::object::Texture;
+
+const FLAT: u32 = gl::TEXTURE_2D;
+const CUBE: u32 = gl::TEXTURE_CUBE_MAP;
+const FACE: u32 = gl::TEXTURE_CUBE_MAP_POSITIVE_X;
+const RGBA: i32 = gl::RGBA as i32;
+
+/// A context with a texture bound to `TEXTURE_2D`, of which the GPU process was told.
+fn bound() -> (Context, Fake, Texture) {
+    let (mut context, gpu) = context();
+    let texture = context.create_texture().unwrap();
+    assert!(context.bind_texture(FLAT, Some(&texture)));
+    context.send();
+    gpu.told();
+    (context, gpu, texture)
+}
+
+fn image(width: i32, height: i32, format: u32, kind: u32) -> Image {
+    Image {
+        target: FLAT,
+        level: 0,
+        width,
+        height,
+        format,
+        kind,
+    }
+}
+
+#[test]
+fn a_texture_is_of_the_target_that_it_was_bound_to_first() {
+    let (mut context, gpu) = context();
+    let texture = context.create_texture().unwrap();
+    assert!(!context.is_texture(&texture));
+    assert!(!context.bind_texture(FACE, Some(&texture)));
+    assert_eq!(errors(&mut context), [gl::INVALID_ENUM]);
+    assert!(!context.is_texture(&texture));
+    assert!(context.bind_texture(CUBE, Some(&texture)));
+    assert!(context.is_texture(&texture));
+    assert!(!context.bind_texture(FLAT, Some(&texture)));
+    assert_eq!(errors(&mut context), [gl::INVALID_OPERATION]);
+    assert!(context.bind_texture(CUBE, None));
+    context.send();
+    let of = |texture: &str| format!("BindTexture {{ target: {CUBE}, texture: {texture} }}");
+    let told = [
+        "CreateTexture { texture: TextureId(1) }".to_owned(),
+        of("Some(TextureId(1))"),
+        of("None"),
+    ];
+    assert_eq!(gpu.told(), told);
+
+    let (mut other, _) = super::context();
+    assert!(!other.bind_texture(CUBE, Some(&texture)));
+    assert!(!other.delete_texture(&texture) && !other.is_texture(&texture));
+    assert_eq!(errors(&mut other), [gl::INVALID_OPERATION]);
+}
+
+/// Each unit has textures of its own, and a page changes those of one.
+#[test]
+fn what_is_changed_is_bound_in_the_active_unit() {
+    let (mut context, gpu, texture) = bound();
+    let unit = |unit| Plain::ActiveTexture { unit };
+    let mipmap = |target| Plain::GenerateMipmap { target };
+    assert_eq!(
+        context.parameter(gl::ACTIVE_TEXTURE),
+        Parameter::Enum(gl::TEXTURE0)
+    );
+    context.plain(mipmap(FLAT));
+    assert_eq!(errors(&mut context), NONE);
+    // It has no cube, nor has another unit anything.
+    context.plain(mipmap(CUBE));
+    assert_eq!(errors(&mut context), [gl::INVALID_OPERATION]);
+    context.plain(unit(gl::TEXTURE0 + 7));
+    assert_eq!(context.active_unit(), 7);
+    context.plain(mipmap(FLAT));
+    assert_eq!(errors(&mut context), [gl::INVALID_OPERATION]);
+    for beyond in [gl::TEXTURE0 + 8, gl::TEXTURE0 - 1, 0] {
+        context.plain(unit(beyond));
+        assert_eq!(errors(&mut context), [gl::INVALID_ENUM]);
+    }
+    assert_eq!(context.active_unit(), 7);
+    assert_eq!(
+        context.parameter(gl::ACTIVE_TEXTURE),
+        Parameter::Enum(gl::TEXTURE0 + 7)
+    );
+    assert!(gpu.process().asked.is_empty());
+    let cube = context.create_texture().unwrap();
+    context.bind_texture(CUBE, Some(&cube));
+    context.bind_texture(FLAT, Some(&texture));
+    context.plain(mipmap(CUBE));
+    context.plain(mipmap(FLAT));
+    context.plain(mipmap(FACE));
+    assert_eq!(errors(&mut context), [gl::INVALID_ENUM]);
+    context.send();
+    let told = gpu.told();
+    let changed = told.iter().filter(|told| !told.contains("Bind"));
+    let changed: Vec<_> = changed.map(String::as_str).collect();
+    let cubes = format!("Plain(GenerateMipmap {{ target: {CUBE} }})");
+    let flats = format!("Plain(GenerateMipmap {{ target: {FLAT} }})");
+    let active = format!("Plain(ActiveTexture {{ unit: {} }})", gl::TEXTURE0 + 7);
+    let created = "CreateTexture { texture: TextureId(2) }";
+    assert_eq!(changed, [&flats, &active, created, &cubes, &flats]);
+
+    // One that is deleted is in no unit any more.
+    assert!(context.delete_texture(&texture) && !context.delete_texture(&texture));
+    assert!(texture.is_deleted() && !context.is_texture(&texture));
+    for at in [gl::TEXTURE0 + 7, gl::TEXTURE0] {
+        context.plain(unit(at));
+        context.plain(mipmap(FLAT));
+        assert_eq!(errors(&mut context), [gl::INVALID_OPERATION]);
+    }
+    assert!(!context.bind_texture(FLAT, Some(&texture)));
+    assert_eq!(errors(&mut context), [gl::INVALID_OPERATION]);
+    context.plain(unit(gl::TEXTURE0 + 7));
+    context.plain(mipmap(CUBE));
+    assert_eq!(errors(&mut context), NONE, "the other stays");
+}
+
+#[test]
+fn a_texture_has_parameters_of_webgls() {
+    // ANGLE has it.
+    const MAX_ANISOTROPY: u32 = 0x84FE;
+    let (mut context, gpu, _its) = bound();
+    let set = |context: &mut Context, target, name| {
+        let value = 1;
+        context.plain(Plain::TexParameteri {
+            target,
+            name,
+            value,
+        });
+        let value = 1.0;
+        context.plain(Plain::TexParameterf {
+            target,
+            name,
+            value,
+        });
+        context.send();
+        (gpu.told().len(), errors(context))
+    };
+    gpu.process().integers = vec![0x2601];
+    for name in [
+        gl::TEXTURE_MAG_FILTER,
+        gl::TEXTURE_MIN_FILTER,
+        gl::TEXTURE_WRAP_S,
+        gl::TEXTURE_WRAP_T,
+    ] {
+        assert_eq!(set(&mut context, FLAT, name), (2, vec![]));
+        assert_eq!(context.tex_parameter(FLAT, name), Parameter::Enum(0x2601));
+        let target = FLAT;
+        let asked = format!("Integers({:?})", Numbers::OfTexture { target, name });
+        assert_eq!(gpu.process().asked.pop(), Some(asked));
+    }
+    let name = MAX_ANISOTROPY;
+    assert_eq!(set(&mut context, FLAT, name), (0, vec![gl::INVALID_ENUM]));
+    assert_eq!(context.tex_parameter(FLAT, name), Parameter::None);
+    assert_eq!(errors(&mut context), [gl::INVALID_ENUM]);
+    let name = gl::TEXTURE_WRAP_S;
+    let none = (0, vec![gl::INVALID_OPERATION]);
+    assert_eq!(set(&mut context, CUBE, name), none);
+    assert_eq!(context.tex_parameter(CUBE, name), Parameter::None);
+    assert_eq!(errors(&mut context), [gl::INVALID_OPERATION]);
+    assert!(gpu.process().asked.is_empty());
+}
+
+#[test]
+fn how_a_page_has_its_pixels_is_kept_here() {
+    let (mut context, gpu) = context();
+    let number = Parameter::Number;
+    let all = [
+        (gl::PACK_ALIGNMENT, number(4), 8, number(8)),
+        (gl::UNPACK_ALIGNMENT, number(4), 1, number(1)),
+        (
+            gl::UNPACK_FLIP_Y_WEBGL,
+            Parameter::Bool(false),
+            5,
+            Parameter::Bool(true),
+        ),
+        (
+            gl::UNPACK_PREMULTIPLY_ALPHA_WEBGL,
+            Parameter::Bool(false),
+            -1,
+            Parameter::Bool(true),
+        ),
+        (
+            gl::UNPACK_COLORSPACE_CONVERSION_WEBGL,
+            Parameter::Enum(gl::BROWSER_DEFAULT_WEBGL),
+            0,
+            Parameter::Enum(gl::NONE),
+        ),
+    ];
+    for (name, before, value, after) in all.clone() {
+        assert_eq!(context.parameter(name), before);
+        context.pixel_store(name, value);
+        assert_eq!(context.parameter(name), after, "{name:#x}");
+    }
+    assert_eq!(errors(&mut context), NONE);
+    for name in [gl::PACK_ALIGNMENT, gl::UNPACK_ALIGNMENT] {
+        for wrong in [0, 3, 16, -4] {
+            context.pixel_store(name, wrong);
+            assert_eq!(errors(&mut context), [gl::INVALID_VALUE]);
+        }
+    }
+    context.pixel_store(gl::UNPACK_COLORSPACE_CONVERSION_WEBGL, 1);
+    assert_eq!(errors(&mut context), [gl::INVALID_VALUE]);
+    // It is WebGL 2's.
+    context.pixel_store(0x0CF2, 1);
+    assert_eq!(errors(&mut context), [gl::INVALID_ENUM]);
+    for (name, _, _, after) in all {
+        assert_eq!(context.parameter(name), after, "{name:#x}");
+    }
+    context.pixel_store(gl::UNPACK_FLIP_Y_WEBGL, 0);
+    assert_eq!(
+        context.parameter(gl::UNPACK_FLIP_Y_WEBGL),
+        Parameter::Bool(false)
+    );
+    context.send();
+    assert!(gpu.told().is_empty() && gpu.process().asked.is_empty());
+}
+
+/// Which formats there are, how their pixels are, and in which arrays.
+#[test]
+fn pixels_are_of_the_format_that_they_say() {
+    let (mut context, gpu, _its) = bound();
+    let bytes = [0; 64];
+    let mut upload = |internal, format, kind, array, len| {
+        let pixels = Some((array, &bytes[..len]));
+        context.tex_image_2d(image(1, 1, format, kind), internal as i32, 0, pixels);
+        let of_all = errors(&mut context);
+        context.tex_sub_image_2d(image(1, 1, format, kind), [0, 0], pixels);
+        context.send();
+        (of_all, errors(&mut context), gpu.told().len())
+    };
+    let fine = (vec![], vec![], 2);
+    let wrong = |error| (vec![error], vec![error], 0);
+    let byte = gl::UNSIGNED_BYTE;
+    let shorts = [
+        gl::UNSIGNED_SHORT_4_4_4_4,
+        gl::UNSIGNED_SHORT_5_5_5_1,
+        gl::UNSIGNED_SHORT_5_6_5,
+    ];
+    for (format, len, short) in [
+        (gl::ALPHA, 1, [false; 3]),
+        (gl::LUMINANCE, 1, [false; 3]),
+        (gl::LUMINANCE_ALPHA, 2, [false; 3]),
+        (gl::RGB, 3, [false, false, true]),
+        (gl::RGBA, 4, [true, true, false]),
+    ] {
+        for array in [ArrayKind::Uint8, ArrayKind::Uint8Clamped] {
+            assert_eq!(upload(format, format, byte, array, len), fine);
+            let short = upload(format, format, byte, array, len - 1);
+            assert_eq!(short, wrong(gl::INVALID_OPERATION), "{format:#x}");
+        }
+        for array in [ArrayKind::Uint16, ArrayKind::Other] {
+            let other = upload(format, format, byte, array, 64);
+            assert_eq!(other, wrong(gl::INVALID_OPERATION));
+        }
+        for (kind, is_one) in shorts.into_iter().zip(short) {
+            let its = upload(format, format, kind, ArrayKind::Uint16, 2);
+            let of_it = if is_one {
+                fine.clone()
+            } else {
+                wrong(gl::INVALID_OPERATION)
+            };
+            assert_eq!(its, of_it, "{format:#x} {kind:#x}");
+            let other = upload(format, format, kind, ArrayKind::Uint8, 64);
+            assert_eq!(other, wrong(gl::INVALID_OPERATION));
+        }
+    }
+    // ANGLE has these.
+    let enumerator = wrong(gl::INVALID_ENUM);
+    let (float, red) = (gl::FLOAT, 0x1903);
+    let array = ArrayKind::Uint8;
+    assert_eq!(upload(gl::RGBA, gl::RGBA, float, array, 64), enumerator);
+    assert_eq!(upload(gl::RGBA, red, byte, array, 64), enumerator);
+    let sized = upload(0x8058, gl::RGBA, byte, array, 64);
+    assert_eq!(sized, (vec![gl::INVALID_VALUE], vec![], 1));
+}
+
+/// What is wrong before a page's pixels are looked at.
+#[test]
+fn an_image_is_of_a_texture_that_there_is() {
+    let (mut context, gpu, _its) = bound();
+    let pixels = Some((ArrayKind::Uint8, &[0; 4][..]));
+    for (target, error) in [
+        (CUBE, gl::INVALID_ENUM),
+        (0, gl::INVALID_ENUM),
+        (FACE, gl::INVALID_OPERATION),
+        (FACE + 5, gl::INVALID_OPERATION),
+        (FACE + 6, gl::INVALID_ENUM),
+    ] {
+        let of = Image {
+            target,
+            ..image(1, 1, gl::RGBA, gl::UNSIGNED_BYTE)
+        };
+        context.tex_image_2d(of, RGBA, 0, pixels);
+        assert_eq!(errors(&mut context), [error], "{target:#x}");
+        context.tex_sub_image_2d(of, [0, 0], pixels);
+        assert_eq!(errors(&mut context), [error], "{target:#x}");
+        context.copy_tex_image_2d(target, 0, gl::RGBA, 0, 0, 1, 1, 0);
+        assert_eq!(errors(&mut context), [error], "{target:#x}");
+        context.copy_tex_sub_image_2d(target, 0, 0, 0, 0, 0, 1, 1);
+        assert_eq!(errors(&mut context), [error], "{target:#x}");
+    }
+    let of = image(1, 1, gl::RGBA, gl::UNSIGNED_BYTE);
+    context.tex_sub_image_2d(of, [0, 0], None);
+    assert_eq!(errors(&mut context), [gl::INVALID_VALUE]);
+    for at in [[-1, 0], [0, -1]] {
+        context.tex_sub_image_2d(of, at, pixels);
+        assert_eq!(errors(&mut context), [gl::INVALID_VALUE]);
+    }
+    context.copy_tex_image_2d(FLAT, 0, 0x8058, 0, 0, 1, 1, 0);
+    assert_eq!(errors(&mut context), [gl::INVALID_ENUM]);
+    context.send();
+    assert!(gpu.told().is_empty());
+
+    context.copy_tex_image_2d(FLAT, 1, gl::RGB, 2, 3, 4, 5, 6);
+    context.copy_tex_sub_image_2d(FLAT, 1, 2, 3, 4, 5, 6, 7);
+    context.send();
+    let told = [
+        format!(
+            "CopyTexImage2D {{ target: {FLAT}, level: 1, internal_format: {}, x: 2, y: 3, width: 4, height: 5, border: 6 }}",
+            gl::RGB
+        ),
+        format!(
+            "CopyTexSubImage2D {{ target: {FLAT}, level: 1, to_x: 2, to_y: 3, x: 4, y: 5, width: 6, height: 7 }}"
+        ),
+    ];
+    assert_eq!(gpu.told(), told);
+}
+
+/// What `texImage2D` and `texSubImage2D` have the GPU process told, of pixels in an array of
+/// bytes, or of numbers of 16 bits if they are such.
+fn uploaded(context: &mut Context, gpu: &Fake, of: Image, bytes: &[u8]) -> Vec<String> {
+    let array = if of.kind == gl::UNSIGNED_BYTE {
+        ArrayKind::Uint8
+    } else {
+        ArrayKind::Uint16
+    };
+    context.tex_image_2d(of, of.format as i32, 0, Some((array, bytes)));
+    context.tex_sub_image_2d(of, [3, 5], Some((array, bytes)));
+    context.send();
+    assert_eq!(errors(context), NONE);
+    gpu.told()
+}
+
+#[test]
+fn rows_go_with_nothing_between_them() {
+    let (mut context, gpu, _its) = bound();
+    let of = image(1, 3, gl::RGB, gl::UNSIGNED_BYTE);
+    let bytes: Vec<u8> = (1..=19).collect();
+    let mut told = |set: &[(u32, i32)], len: usize| {
+        for (name, value) in set {
+            context.pixel_store(*name, *value);
+        }
+        uploaded(&mut context, &gpu, of, &bytes[..len])
+    };
+    let wanted = |bytes: [u8; 9]| {
+        [
+            format!("TexImage2D All [1, 3] {bytes:?}"),
+            format!("TexSubImage2D All [3, 5] [1, 3] {bytes:?}"),
+        ]
+    };
+    // The last row ends where its last pixel does.
+    assert_eq!(told(&[], 11), wanted([1, 2, 3, 5, 6, 7, 9, 10, 11]));
+    let eight = [(gl::UNPACK_ALIGNMENT, 8)];
+    assert_eq!(told(&eight, 19), wanted([1, 2, 3, 9, 10, 11, 17, 18, 19]));
+    // Just as they go.
+    let one = [(gl::UNPACK_ALIGNMENT, 1)];
+    assert_eq!(told(&one, 9), wanted([1, 2, 3, 4, 5, 6, 7, 8, 9]));
+    let flipped = [(gl::UNPACK_FLIP_Y_WEBGL, 1)];
+    assert_eq!(told(&flipped, 9), wanted([7, 8, 9, 4, 5, 6, 1, 2, 3]));
+    let both = [(gl::UNPACK_ALIGNMENT, 4)];
+    assert_eq!(told(&both, 11), wanted([9, 10, 11, 5, 6, 7, 1, 2, 3]));
+    // It has no alpha.
+    let premultiplied = [(gl::UNPACK_PREMULTIPLY_ALPHA_WEBGL, 1)];
+    assert_eq!(
+        told(&premultiplied, 11),
+        wanted([9, 10, 11, 5, 6, 7, 1, 2, 3])
+    );
+}
+
+/// Each by its alpha, to the nearest.
+#[test]
+fn colors_are_multiplied_by_their_alpha() {
+    let (mut context, gpu, _its) = bound();
+    context.pixel_store(gl::UNPACK_ALIGNMENT, 1);
+    context.pixel_store(gl::UNPACK_PREMULTIPLY_ALPHA_WEBGL, 1);
+    let byte = gl::UNSIGNED_BYTE;
+    let shorts = |all: [u16; 3]| all.map(u16::to_ne_bytes).concat();
+    for (format, kind, from, to) in [
+        (
+            gl::RGBA,
+            byte,
+            vec![255, 128, 1, 128, 9, 200, 255, 255, 255, 254, 0, 0],
+            vec![128, 64, 1, 128, 9, 200, 255, 255, 0, 0, 0, 0],
+        ),
+        (
+            gl::LUMINANCE_ALPHA,
+            byte,
+            vec![255, 128, 200, 100, 7, 0],
+            vec![128, 128, 78, 100, 0, 0],
+        ),
+        (gl::ALPHA, byte, vec![255, 128, 3], vec![255, 128, 3]),
+        (gl::LUMINANCE, byte, vec![255, 128, 3], vec![255, 128, 3]),
+        (
+            gl::RGBA,
+            gl::UNSIGNED_SHORT_4_4_4_4,
+            shorts([0xF818, 0xFA3F, 0xFFF0]),
+            shorts([0x8418, 0xFA3F, 0]),
+        ),
+        (
+            gl::RGBA,
+            gl::UNSIGNED_SHORT_5_5_5_1,
+            shorts([0xABCD, 0xABCC, 1]),
+            shorts([0xABCD, 0, 1]),
+        ),
+        (
+            gl::RGB,
+            gl::UNSIGNED_SHORT_5_6_5,
+            shorts([0xABCD, 0xABCC, 1]),
+            shorts([0xABCD, 0xABCC, 1]),
+        ),
+    ] {
+        let told = uploaded(&mut context, &gpu, image(3, 1, format, kind), &from);
+        let wanted = format!("TexImage2D All [3, 1] {to:?}");
+        assert_eq!(told[0], wanted, "{format:#x} {kind:#x}");
+        assert_eq!(told[1], format!("TexSubImage2D All [3, 5] [3, 1] {to:?}"));
+    }
+}
+
+/// Which ANGLE finds: without pixels, if there can't be any.
+#[test]
+fn an_image_of_no_size_or_beyond_any_goes_without_pixels() {
+    let (mut context, gpu, _its) = bound();
+    for (width, height) in [
+        (0, 1),
+        (1, 0),
+        (-1, 1),
+        (1, i32::MIN),
+        (2049, 1),
+        (1, i32::MAX),
+    ] {
+        let of = image(width, height, gl::RGBA, gl::UNSIGNED_BYTE);
+        let told = uploaded(&mut context, &gpu, of, &[0; 4]);
+        let size = format!("[{width}, {height}]");
+        let wanted = [
+            format!("TexImage2D All {size} None"),
+            format!("TexSubImage2D All [3, 5] {size} []"),
+        ];
+        assert_eq!(told, wanted);
+    }
+    // There is room for the largest, but not in this array.
+    let of = image(2048, 2048, gl::RGBA, gl::UNSIGNED_BYTE);
+    context.tex_image_2d(of, RGBA, 0, Some((ArrayKind::Uint8, &[0; 4])));
+    assert_eq!(errors(&mut context), [gl::INVALID_OPERATION]);
+    context.tex_image_2d(of, RGBA, 3, None);
+    context.send();
+    assert_eq!(gpu.told(), ["TexImage2D All [2048, 2048] None"]);
+}
+
+/// Room for all of it is made, or found, before any goes.
+#[test]
+fn a_large_image_goes_in_pieces() {
+    const SIDE: i32 = 512;
+    let (mut context, gpu, _its) = bound();
+    let of = |height| image(SIDE, height, gl::RGBA, gl::UNSIGNED_BYTE);
+    // As many rows as go at a time.
+    assert_eq!(MAX_DATA_BYTES, 256 * 512 * 4);
+    let bytes: Vec<u8> = (0..514_u32).flat_map(|row| [row as u8; 512 * 4]).collect();
+    let part = 512 * 256 * 4;
+    let told = uploaded(&mut context, &gpu, of(256), &bytes[..part]);
+    let wanted = [
+        format!("TexImage2D All [512, 256] {part} from 0 to 255"),
+        format!("TexSubImage2D All [3, 5] [512, 256] {part} from 0 to 255"),
+    ];
+    assert_eq!(told, wanted);
+    let told = uploaded(&mut context, &gpu, of(514), &bytes);
+    let last = 2 * 512 * 4;
+    let wanted = [
+        "TexImage2D First [512, 514] None".to_owned(),
+        format!("TexSubImage2D Next [0, 0] [512, 256] {part} from 0 to 255"),
+        format!("TexSubImage2D Next [0, 256] [512, 256] {part} from 0 to 255"),
+        format!("TexSubImage2D Next [0, 512] [512, 2] {last} from 0 to 1"),
+        format!("TexSubImage2D First [3, 263] [512, 256] {part} from 2 to 1"),
+        format!("TexSubImage2D Next [3, 5] [512, 256] {part} from 0 to 255"),
+        format!("TexSubImage2D Next [3, 261] [512, 2] {last} from 0 to 1"),
+    ];
+    assert_eq!(told, wanted);
+    context.pixel_store(gl::UNPACK_FLIP_Y_WEBGL, 1);
+    let told = uploaded(&mut context, &gpu, of(257), &bytes[..part + 512 * 4]);
+    let wanted = [
+        "TexImage2D First [512, 257] None".to_owned(),
+        format!("TexSubImage2D Next [0, 0] [512, 256] {part} from 0 to 1"),
+        format!(
+            "TexSubImage2D Next [0, 256] [512, 1] {} from 0 to 0",
+            512 * 4
+        ),
+        format!("TexSubImage2D First [3, 6] [512, 256] {part} from 255 to 0"),
+        format!("TexSubImage2D Next [3, 5] [512, 1] {} from 0 to 0", 512 * 4),
+    ];
+    assert_eq!(told, wanted);
+}

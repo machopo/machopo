@@ -22,8 +22,10 @@ pub(super) struct DrawingBuffer {
     pictures: Pictures,
     /// Has the colors that are shown next.
     picture: Picture,
-    /// What the page draws to: always the one that is bound.
+    /// What the page draws to, unless it has bound one of its own.
     framebuffer: u32,
+    /// The page's own, while that is bound.
+    of_page: Option<u32>,
     /// The colors are drawn to these, if the page has several samples a pixel, and else to
     /// the picture.
     samples: Option<Samples>,
@@ -141,6 +143,7 @@ impl DrawingBuffer {
             pictures,
             picture,
             framebuffer,
+            of_page: None,
             samples,
             depth_stencil,
             color_mask: [true; 4],
@@ -156,9 +159,57 @@ impl DrawingBuffer {
         self.samples.is_some()
     }
 
+    /// The page draws to `framebuffer` from now on, and none is the canvas.
+    pub(super) fn bind_framebuffer(&mut self, gl: &mut Current<'_>, framebuffer: Option<u32>) {
+        self.of_page = framebuffer;
+        self.bind_pages(gl);
+        self.mask_colors(gl);
+    }
+
+    /// The page's `framebuffer` is no more: if it was bound, the canvas is now, where OpenGL
+    /// has what isn't there.
+    pub(super) fn framebuffer_deleted(&mut self, gl: &mut Current<'_>, framebuffer: u32) {
+        if self.of_page == Some(framebuffer) {
+            self.bind_framebuffer(gl, None);
+        }
+    }
+
+    pub(super) fn is_bound(&self) -> bool {
+        self.of_page.is_none()
+    }
+
+    /// Whether what is read is the canvas and has no alpha: that of the picture is no
+    /// business of the page's.
+    pub(super) fn is_read_without_alpha(&self) -> bool {
+        self.is_bound() && !self.attributes.alpha
+    }
+
+    /// Does `read`, which reads the pixels of what is bound. Of the canvas they are the
+    /// picture's: OpenGL ES doesn't read where a pixel has several samples.
+    pub(super) fn read<T>(
+        &self,
+        gl: &mut Current<'_>,
+        read: impl FnOnce(&mut Current<'_>) -> T,
+    ) -> T {
+        let Some(samples) = self.samples.filter(|_| self.is_bound()) else {
+            return read(gl);
+        };
+        self.resolve(gl, samples);
+        gl.bind_framebuffer(gl::GL_FRAMEBUFFER, samples.resolved);
+        let result = read(gl);
+        gl.bind_framebuffer(gl::GL_FRAMEBUFFER, self.framebuffer);
+        result
+    }
+
+    fn bind_pages(&self, gl: &mut Current<'_>) {
+        let framebuffer = self.of_page.unwrap_or(self.framebuffer);
+        gl.bind_framebuffer(gl::GL_FRAMEBUFFER, framebuffer);
+    }
+
     /// The canvas is of `size` now, with nothing on it. The viewport stays as the page has
     /// it.
     pub(super) fn resize(&mut self, gl: &mut Current<'_>, size: Size) -> Result<(), Over> {
+        gl.bind_framebuffer(gl::GL_FRAMEBUFFER, self.framebuffer);
         self.size = self.limits.drawing_buffer(size);
         let next = self.pictures.next(gl, self.size).map_err(lost)?;
         // Nobody has seen it.
@@ -167,6 +218,7 @@ impl DrawingBuffer {
         self.make_room(gl);
         self.draw_to_picture(gl)?;
         self.clear(gl);
+        self.bind_pages(gl);
         Ok(())
     }
 
@@ -174,6 +226,7 @@ impl DrawingBuffer {
     /// None if Viz has lost the device that it is on.
     pub(super) fn show(&mut self, gl: &mut Current<'_>) -> Result<Option<SharedImageHandle>, Over> {
         let next = self.pictures.next(gl, self.size).map_err(lost)?;
+        gl.bind_framebuffer(gl::GL_FRAMEBUFFER, self.framebuffer);
         if let Some(samples) = self.samples {
             self.resolve(gl, samples);
         } else if self.attributes.is_preserved {
@@ -186,6 +239,7 @@ impl DrawingBuffer {
         if !self.attributes.is_preserved {
             self.clear(gl);
         }
+        self.bind_pages(gl);
         Ok(shown)
     }
 
@@ -198,7 +252,7 @@ impl DrawingBuffer {
     /// What the page is told `name` is, where what it is here is none of its doing.
     pub(super) fn integers(&self, name: u32) -> Option<Vec<i32>> {
         match name {
-            gl::GL_ALPHA_BITS if !self.attributes.alpha => Some(vec![0]),
+            gl::GL_ALPHA_BITS if self.is_read_without_alpha() => Some(vec![0]),
             gl::GL_COLOR_WRITEMASK => Some(self.color_mask.map(i32::from).to_vec()),
             _ => None,
         }
@@ -255,8 +309,8 @@ impl DrawingBuffer {
         Ok(())
     }
 
-    /// Gives the picture the pixels of what the page drew. The page's framebuffer isn't the
-    /// one that is bound any more ([`Self::draw_to_picture`]).
+    /// Gives the picture the pixels of what the page drew: the canvas is bound, but not any
+    /// more afterwards.
     fn resolve(&self, gl: &mut Current<'_>, Samples { resolved, .. }: Samples) {
         let has_scissors = gl.is_enabled(gl::GL_SCISSOR_TEST);
         gl.disable(gl::GL_SCISSOR_TEST);
@@ -289,7 +343,9 @@ impl DrawingBuffer {
 
     fn mask_colors(&self, gl: &mut Current<'_>) {
         let [red, green, blue, alpha] = self.color_mask;
-        gl.color_mask(red, green, blue, alpha && self.attributes.alpha);
+        // One of the page's own may have an alpha.
+        let has_alpha = self.attributes.alpha || !self.is_bound();
+        gl.color_mask(red, green, blue, alpha && has_alpha);
     }
 }
 
@@ -306,7 +362,7 @@ fn side(side: u32) -> i32 {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use std::sync::Arc;
 
     use gfx::Color;
@@ -322,11 +378,11 @@ mod tests {
     use super::*;
     use crate::wgpu_renderer::{GpuSharedImages, drawing_tests};
 
-    const CLEAR: Command<'_> = Command::Clear {
+    pub(in crate::webgl) const CLEAR: Command<'_> = Command::Clear {
         mask: gl::GL_COLOR_BUFFER_BIT,
     };
 
-    fn clear_color([red, green, blue, alpha]: [f32; 4]) -> Command<'static> {
+    pub(in crate::webgl) fn clear_color([red, green, blue, alpha]: [f32; 4]) -> Command<'static> {
         Command::Plain(Plain::ClearColor {
             red,
             green,
@@ -335,11 +391,11 @@ mod tests {
         })
     }
 
-    fn resize(Size { width, height }: Size) -> Command<'static> {
+    pub(in crate::webgl) fn resize(Size { width, height }: Size) -> Command<'static> {
         Command::Resize { width, height }
     }
 
-    fn new(
+    pub(in crate::webgl) fn new(
         display: &mut Display,
         images: &Arc<GpuSharedImages>,
         version: WebGlVersion,
@@ -350,7 +406,11 @@ mod tests {
         made.map_err(|over| format!("{over:?}")).unwrap()
     }
 
-    fn run(display: &mut Display, context: &mut Context, commands: &[Command<'_>]) {
+    pub(in crate::webgl) fn run(
+        display: &mut Display,
+        context: &mut Context,
+        commands: &[Command<'_>],
+    ) {
         let mut batch = Vec::new();
         for command in commands {
             push(&mut batch, command).unwrap();
@@ -358,14 +418,18 @@ mod tests {
         context.run(display, &batch).unwrap();
     }
 
-    fn error(display: &mut Display, context: &mut Context) -> u32 {
+    pub(in crate::webgl) fn error(display: &mut Display, context: &mut Context) -> u32 {
         match context.answer(display, Question::Error) {
             Ok(Answer::Error(error)) => error,
             other => panic!("{other:?}"),
         }
     }
 
-    fn integers(display: &mut Display, context: &mut Context, name: u32) -> Vec<i32> {
+    pub(in crate::webgl) fn integers(
+        display: &mut Display,
+        context: &mut Context,
+        name: u32,
+    ) -> Vec<i32> {
         match context.answer(display, Question::Integers(Numbers::OfContext { name })) {
             Ok(Answer::Integers(integers)) => integers.to_vec(),
             other => panic!("{other:?}"),
@@ -395,7 +459,11 @@ mod tests {
     }
 
     /// The color that all of `image` has over `background`.
-    fn color(viz: &mut Viz, image: &SharedImageHandle, background: Color) -> [u8; 4] {
+    pub(in crate::webgl) fn color(
+        viz: &mut Viz,
+        image: &SharedImageHandle,
+        background: Color,
+    ) -> [u8; 4] {
         let pixels = viz.pixels_over(image, background);
         assert!(pixels.iter().all(|pixel| *pixel == pixels[0]));
         pixels[0]
@@ -528,7 +596,7 @@ mod tests {
 
     /// Has triangles with these corners, each with its x, y, z and how red it is rather than
     /// blue.
-    fn triangles(corners: &[[f32; 4]]) -> Vec<Command<'static>> {
+    pub(in crate::webgl) fn triangles(corners: &[[f32; 4]]) -> Vec<Command<'static>> {
         let (program, vertex, fragment) = (ProgramId(1), ShaderId(1), ShaderId(2));
         let at = "attribute vec4 at; varying lowp float red;
             void main() { gl_Position = vec4(at.xyz, 1.0); red = at.w; }";
@@ -581,7 +649,7 @@ mod tests {
     }
 
     /// Draws the one with this number.
-    fn triangle(number: i32) -> Command<'static> {
+    pub(in crate::webgl) fn triangle(number: i32) -> Command<'static> {
         Command::DrawArrays {
             mode: gl::GL_TRIANGLES,
             first: 3 * number,

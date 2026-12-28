@@ -1,9 +1,13 @@
+mod framebuffer;
 mod program;
+mod texture;
 
 use std::sync::{Mutex, MutexGuard};
 
 use protocol::BoundedVec;
-use protocol::webgl::{ActiveInfo, BufferId, Log, Numbers, WebGlContextId, commands};
+use protocol::webgl::{
+    ActiveInfo, BufferId, Log, Numbers, Pixels, PixelsOf, WebGlContextId, commands,
+};
 
 use super::*;
 use crate::object::{Buffer, Program, Shader};
@@ -21,7 +25,58 @@ struct Process {
     /// What a program has: by its name, its type, how many of it there are, and where.
     uniforms: Vec<(&'static str, u32, i32, i32)>,
     fails_to_compile: bool,
+    /// How large what is drawn to is, if its pixels can be read.
+    drawn: Option<[i32; 2]>,
     is_lost: bool,
+}
+
+/// A page's pixels as text: how many bytes, and the first and the last, if they are many.
+fn seen(data: &[u8]) -> String {
+    match data {
+        [first, .., last] if data.len() > 64 => {
+            format!("{} from {first} to {last}", data.len())
+        }
+        _ => format!("{data:?}"),
+    }
+}
+
+/// The byte that a pixel has as its `index`th.
+fn pixel(x: i32, y: i32, index: i32) -> u8 {
+    (x * 100 + y * 10 + index) as u8
+}
+
+/// Those of `which` that are within `size`, as ANGLE has them: it leaves the others as they
+/// are.
+fn pixels(which: PixelsOf, size: Option<[i32; 2]>) -> Pixels {
+    let bytes = usize::try_from(which.bytes).unwrap();
+    let mut read = Pixels {
+        columns: 0,
+        rows: 0,
+        bytes: BoundedBigBuffer::try_new(vec![0xEE; bytes]).unwrap(),
+    };
+    let Some([columns, rows]) = size else {
+        return read;
+    };
+    assert!(which.x >= 0 && which.y >= 0 && which.width >= 0 && which.height >= 0);
+    let columns = which.width.min(columns - which.x).max(0);
+    let rows = which.height.min(rows - which.y).max(0);
+    if which.width * which.height > 0 {
+        let of_pixel = which.bytes as i32 / (which.width * which.height);
+        let mut all = read.bytes.to_vec();
+        for (at, byte) in all.iter_mut().enumerate() {
+            let (at, index) = (at as i32 / of_pixel, at as i32 % of_pixel);
+            let (x, y) = (at % which.width, at / which.width);
+            if x < columns && y < rows {
+                *byte = pixel(which.x + x, which.y + y, index);
+            }
+        }
+        read.bytes = BoundedBigBuffer::try_new(all).unwrap();
+    }
+    Pixels {
+        columns: columns as u32,
+        rows: rows as u32,
+        ..read
+    }
 }
 
 fn active((name, kind, size, location): (&str, u32, i32, i32)) -> ActiveInfo {
@@ -54,6 +109,28 @@ impl Gpu for Fake {
             Command::BufferSubData { offset, data, .. } => {
                 format!("BufferSubData {offset} {}", data.len())
             }
+            Command::TexImage2D {
+                part,
+                width,
+                height,
+                pixels,
+                ..
+            } => {
+                let pixels = pixels.map_or("None".into(), |pixels| seen(&pixels));
+                format!("TexImage2D {part:?} [{width}, {height}] {pixels}")
+            }
+            Command::TexSubImage2D {
+                part,
+                x,
+                y,
+                width,
+                height,
+                pixels,
+                ..
+            } => {
+                let pixels = seen(&pixels);
+                format!("TexSubImage2D {part:?} [{x}, {y}] [{width}, {height}] {pixels}")
+            }
             command => format!("{command:?}"),
         });
         let of_batch = of_batch.collect();
@@ -81,6 +158,7 @@ impl Gpu for Fake {
             Question::Floats(_) => {
                 Answer::Floats(BoundedVec::try_new(process.floats.clone()).unwrap())
             }
+            Question::Pixels(which) => Answer::Pixels(pixels(which, process.drawn)),
             Question::IsEnabled(capability) => Answer::IsEnabled(capability == gl::BLEND),
             Question::Compiled(_) => Answer::Compiled(Compiled {
                 is_ok,
@@ -158,6 +236,9 @@ fn told<T>(
     context.send();
     (gpu.told(), result)
 }
+
+/// Nothing is wrong.
+const NONE: [u32; 0] = [];
 
 /// The errors that `getError` has without asking.
 fn errors(context: &mut Context) -> Vec<u32> {

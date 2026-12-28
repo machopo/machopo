@@ -241,8 +241,11 @@ fn interfaces_have_their_parents_and_kinds_parents_first() {
             "WebGLRenderingContext",
             "WebGLObject",
             "WebGLBuffer",
+            "WebGLFramebuffer",
             "WebGLProgram",
+            "WebGLRenderbuffer",
             "WebGLShader",
+            "WebGLTexture",
             "WebGLActiveInfo",
             "WebGLShaderPrecisionFormat",
             "WebGLUniformLocation",
@@ -460,8 +463,11 @@ fn interfaces_have_their_parents_and_kinds_parents_first() {
                 | "WebGLRenderingContext"
                 | "WebGLObject"
                 | "WebGLBuffer"
+                | "WebGLFramebuffer"
                 | "WebGLProgram"
+                | "WebGLRenderbuffer"
                 | "WebGLShader"
+                | "WebGLTexture"
                 | "WebGLActiveInfo"
                 | "WebGLShaderPrecisionFormat"
                 | "WebGLUniformLocation"
@@ -736,11 +742,14 @@ fn interfaces_are_exposed_in_their_globals() {
             "URLSearchParams",
             "WebGLActiveInfo",
             "WebGLBuffer",
+            "WebGLFramebuffer",
             "WebGLObject",
             "WebGLProgram",
+            "WebGLRenderbuffer",
             "WebGLRenderingContext",
             "WebGLShader",
             "WebGLShaderPrecisionFormat",
+            "WebGLTexture",
             "WebGLUniformLocation",
             "WebSocket",
             "Worker",

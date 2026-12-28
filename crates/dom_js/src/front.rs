@@ -931,6 +931,38 @@ impl<'a, 's, 'i, 'r, A: CallArgs<'s>> Scoped<'a, 's, 'i, 'r, A> {
         Some(NumberListTaken::Sequence(numbers))
     }
 
+    pub(crate) fn pixel_array_arg(
+        &mut self,
+        index: usize,
+    ) -> Option<dom_api::typed::PixelArray<v8::Local<'s, v8::Value>>> {
+        use dom_api::typed::ArrayKind;
+
+        let array = arg(self.args, index);
+        let Ok(view) = v8::Local::<v8::ArrayBufferView>::try_from(array) else {
+            self.throw_type_error(&format!(
+                "parameter {} is not of type 'ArrayBufferView'.",
+                index.saturating_add(1)
+            ));
+            return None;
+        };
+        let flags = dom_api::typed::BufferFlags::new(true, false);
+        check_view(self.scope.scope(), &view, flags, "ArrayBufferView")?;
+        let kind = if array.is_uint8_array() {
+            ArrayKind::Uint8
+        } else if array.is_uint8_clamped_array() {
+            ArrayKind::Uint8Clamped
+        } else if array.is_uint16_array() {
+            ArrayKind::Uint16
+        } else {
+            ArrayKind::Other
+        };
+        Some(dom_api::typed::PixelArray {
+            array,
+            kind,
+            byte_length: view.byte_length(),
+        })
+    }
+
     pub(crate) fn font_face_source_arg(
         &mut self,
         index: usize,
@@ -2599,6 +2631,24 @@ impl<'a, 's, 'i, 'r, A: CallArgs<'s>> Scoped<'a, 's, 'i, 'r, A> {
         object.create_data_property(scope, read_key.into(), read.into());
         object.create_data_property(scope, written_key.into(), written.into());
         self.rv().set(object.into());
+    }
+
+    pub(crate) fn finish_read_pixels(&mut self, pixels: Vec<dom_api::typed::ReadPixels>) {
+        if pixels.is_empty() {
+            return;
+        }
+        let array = arg(self.args, dom_api::typed::ReadIntoArray::ARRAY);
+        let view = v8::Local::<v8::ArrayBufferView>::try_from(array)
+            .expect("a view, checked as it was taken");
+        let Some(buffer) = view.buffer(self.scope.scope()) else {
+            return;
+        };
+        let store = backing_store_of_view_buffer(buffer);
+        for (start, row) in pixels.iter().flat_map(|pixels| pixels.rows()) {
+            let start = view.byte_offset().saturating_add(start);
+            let is_there = bindings::write_backing_store_bytes(&store, start, row);
+            debug_assert!(is_there, "a row beyond the array that there was room in");
+        }
     }
 
     pub(crate) fn finish_cloned(

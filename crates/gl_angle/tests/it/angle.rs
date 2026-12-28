@@ -6,7 +6,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind, set_hook, take_hook};
 use std::sync::mpsc::{Sender, channel};
 use std::sync::{LazyLock, Mutex};
 
-use gl_angle::{Current, Display, Gpu, gl};
+use gl_angle::{Current, Display, Gpu, WebGl, gl};
 
 type Turn = Box<dyn FnOnce(&mut Display) + Send>;
 
@@ -48,6 +48,18 @@ pub fn with_angle(test: impl FnOnce(&mut Display) + Send + 'static) {
 
 pub const SIDE: i32 = 32;
 pub const BYTES: usize = (SIDE * SIDE * 4) as usize;
+
+/// Has `test` done in a context of either version.
+pub fn in_each(test: fn(&mut Current<'_>)) {
+    with_angle(move |display| {
+        for webgl in [WebGl::One, WebGl::Two] {
+            let mut context = display.create_context(webgl).unwrap();
+            let mut gl = display.make_current(&mut context).unwrap();
+            test(&mut gl);
+            assert_eq!(gl.get_error(), gl::GL_NO_ERROR, "{webgl:?}");
+        }
+    });
+}
 
 /// A picture of `SIDE` by `SIDE`, bound, for what is drawn from here on: its texture.
 pub fn picture(gl: &mut Current<'_>, pixels: Option<&[u8]>) -> u32 {

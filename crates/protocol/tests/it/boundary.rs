@@ -43,8 +43,9 @@ use protocol::viz::{
 use protocol::webdriver::WebDriverCommand;
 use protocol::webgl::{
     ActiveInfo, Answer, Command, Compiled, Created, DrawingBufferAttributes, FromWebGl, Limits,
-    Linked, Log, MAX_BATCH_BYTES, Numbers, ProgramId, Question, ShaderId, ToWebGl, WebGlClientMsg,
-    WebGlContextId, WebGlMsg, WebGlPictureId, WebGlVersion, commands, push,
+    Linked, Log, MAX_BATCH_BYTES, Numbers, Pixels, PixelsOf, ProgramId, Question, ShaderId,
+    ToWebGl, WebGlClientMsg, WebGlContextId, WebGlMsg, WebGlPictureId, WebGlVersion, commands,
+    push,
 };
 use protocol::websocket::{WebSocketClientEvent, WebSocketHostRequest};
 use protocol::{
@@ -254,6 +255,25 @@ fn what_a_webgl_context_is_sent_and_says_round_trips() {
             program: ProgramId(2),
             location: 7,
         })),
+        WebGlMsg::Ask(Question::Integers(Numbers::OfTexture {
+            target: 0x0DE1,
+            name: 0x2801,
+        })),
+        WebGlMsg::Ask(Question::Integers(Numbers::OfRenderbuffer { name: 0x8D42 })),
+        WebGlMsg::Ask(Question::Integers(Numbers::OfAttachment {
+            attachment: 0x8CE0,
+            name: 0x8CD0,
+        })),
+        WebGlMsg::Ask(Question::Integers(Numbers::StatusOfFramebuffer)),
+        WebGlMsg::Ask(Question::Pixels(PixelsOf {
+            x: i32::MIN,
+            y: -1,
+            width: 3,
+            height: i32::MAX,
+            format: 0x1908,
+            kind: 0x1401,
+            bytes: u32::MAX,
+        })),
         WebGlMsg::Ask(Question::IsEnabled(0x0C11)),
         WebGlMsg::Ask(Question::Compiled(ShaderId(1))),
         WebGlMsg::Ask(Question::Linked(ProgramId(2))),
@@ -302,6 +322,11 @@ fn what_a_webgl_context_is_sent_and_says_round_trips() {
             log,
             attributes: BoundedVec::try_new(vec![attribute]).unwrap(),
             uniforms: BoundedVec::try_new(vec![uniform]).unwrap(),
+        })),
+        WebGlClientMsg::Answer(Answer::Pixels(Pixels {
+            columns: 1,
+            rows: u32::MAX,
+            bytes: BoundedBigBuffer::try_new(vec![1, 2, 3]).unwrap(),
         })),
         WebGlClientMsg::Lost,
     ] {

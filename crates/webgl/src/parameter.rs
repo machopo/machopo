@@ -102,18 +102,15 @@ fn kind(name: u32) -> Option<Kind> {
         | gl::GREEN_BITS
         | gl::IMPLEMENTATION_COLOR_READ_FORMAT
         | gl::IMPLEMENTATION_COLOR_READ_TYPE
-        | gl::PACK_ALIGNMENT
         | gl::RED_BITS
         | gl::SAMPLE_BUFFERS
         | gl::SAMPLES
         | gl::STENCIL_BACK_REF
         | gl::STENCIL_BITS
         | gl::STENCIL_CLEAR_VALUE
-        | gl::STENCIL_REF
-        | gl::UNPACK_ALIGNMENT => Kind::Number,
+        | gl::STENCIL_REF => Kind::Number,
         gl::SCISSOR_BOX | gl::VIEWPORT => Kind::Numbers,
-        gl::ACTIVE_TEXTURE
-        | gl::BLEND_DST_ALPHA
+        gl::BLEND_DST_ALPHA
         | gl::BLEND_DST_RGB
         | gl::BLEND_EQUATION_ALPHA
         | gl::BLEND_EQUATION_RGB
@@ -173,6 +170,9 @@ impl Context {
                 Limit::Floats(floats) => Parameter::Floats(floats.to_vec()),
             };
         }
+        if let Some(kept) = self.kept_parameter(name) {
+            return kept;
+        }
         if name == gl::COMPRESSED_TEXTURE_FORMATS {
             // Those of extensions.
             return Parameter::Enums(Vec::new());
@@ -214,7 +214,7 @@ impl Context {
 
     /// The whole numbers that `which` are: none if it is wrong to ask for them, or the
     /// context is lost.
-    fn integers(&mut self, which: Numbers) -> Vec<i32> {
+    pub(crate) fn integers(&mut self, which: Numbers) -> Vec<i32> {
         let numbers = self.ask(Question::Integers(which), |answer| match answer {
             Answer::Integers(numbers) => Some(numbers.to_vec()),
             _ => None,

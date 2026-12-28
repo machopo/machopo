@@ -10,6 +10,8 @@ mod context;
 mod contexts;
 mod drawing_buffer;
 mod pictures;
+#[cfg(test)]
+mod textures;
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};

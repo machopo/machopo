@@ -9,10 +9,12 @@ use std::sync::Arc;
 
 use gfx::Size;
 use gl_angle::{Current, Display, gl};
+use protocol::BoundedBigBuffer;
 use protocol::bounded::{BoundedString, BoundedVec};
 use protocol::webgl::{
     ActiveInfo, Answer, BadCommand, BufferId, Command, Compiled, Created, DrawingBufferAttributes,
-    Limits, Linked, Log, MAX_NUMBERS, Numbers, Plain, ProgramId, Question, ReadLimits, ShaderId,
+    FramebufferId, Limits, Linked, Log, MAX_NUMBERS, MAX_PIXEL_BYTES, Numbers, Part, Pixels,
+    PixelsOf, Plain, ProgramId, Question, ReadLimits, RenderbufferId, ShaderId, TextureId,
     UniformKind, WebGlVersion, commands,
 };
 
@@ -44,8 +46,17 @@ pub(super) struct Context {
 #[derive(Default)]
 struct Made {
     buffers: Names<BufferId>,
+    framebuffers: Names<FramebufferId>,
     programs: Names<ProgramId>,
+    renderbuffers: Names<RenderbufferId>,
     shaders: Names<ShaderId>,
+    textures: Names<TextureId>,
+    /// Errors that aren't OpenGL's to tell any more, or never were: each once, in the order
+    /// they came.
+    errors: Vec<u32>,
+    /// Nothing was wrong with the first part of what goes in several
+    /// ([`Part`]).
+    goes_on: bool,
     /// Where the numbers of a command are while they are looked at as such.
     floats: Vec<f32>,
     integers: Vec<i32>,
@@ -70,6 +81,9 @@ impl Context {
         let mut gl = display.make_current(&mut context).map_err(lost)?;
         let limits = Limits::read(&mut OfContext(&mut gl));
         let drawing_buffer = DrawingBuffer::new(&mut gl, pictures, buffer, limits, size)?;
+        // How a page has its rows of pixels is its renderer's to know.
+        gl.pixel_store_i(gl::GL_PACK_ALIGNMENT, 1);
+        gl.pixel_store_i(gl::GL_UNPACK_ALIGNMENT, 1);
         // What went wrong till here isn't the page's to hear.
         match gl.get_error() {
             gl::GL_NO_ERROR => {}
@@ -118,7 +132,7 @@ impl Context {
     ) -> Result<Answer, Over> {
         let mut gl = display.make_current(&mut self.context).map_err(lost)?;
         Ok(match question {
-            Question::Error => Answer::Error(gl.get_error()),
+            Question::Error => Answer::Error(self.made.take_error(&mut gl)),
             Question::Integers(which) => {
                 let integers = self.made.integers(&mut gl, &self.drawing_buffer, which)?;
                 Answer::Integers(BoundedVec::try_new(integers).map_err(lost)?)
@@ -138,8 +152,45 @@ impl Context {
             Question::Linked(program) => {
                 Answer::Linked(linked(&mut gl, self.made.programs.name(program)?))
             }
+            Question::Pixels(which) => {
+                Answer::Pixels(pixels(&mut gl, &self.drawing_buffer, which)?)
+            }
         })
     }
+}
+
+/// Those of `which` that there are, waiting for all that is drawn.
+fn pixels(
+    gl: &mut Current<'_>,
+    drawing_buffer: &DrawingBuffer,
+    which: PixelsOf,
+) -> Result<Pixels, Over> {
+    let room = usize::try_from(which.bytes).unwrap_or(usize::MAX);
+    if room > MAX_PIXEL_BYTES {
+        return Err(lost("it wants too many pixels at a time"));
+    }
+    let mut bytes = vec![0; room];
+    let PixelsOf {
+        x,
+        y,
+        width,
+        height,
+        format,
+        kind,
+        ..
+    } = which;
+    let read = drawing_buffer.read(gl, |gl| {
+        gl.read_pixels(x, y, width, height, format, kind, &mut bytes)
+    });
+    let [columns, rows] = read.map(|count| u32::try_from(count).unwrap_or(0));
+    if columns == 0 || rows == 0 {
+        bytes.clear();
+    }
+    Ok(Pixels {
+        columns,
+        rows,
+        bytes: BoundedBigBuffer::try_new(bytes).map_err(lost)?,
+    })
 }
 
 struct OfContext<'a, 'b>(&'a mut Current<'b>);
@@ -295,8 +346,198 @@ impl Made {
             Command::ValidateProgram { program } => {
                 gl.validate_program(self.programs.name(program)?);
             }
+
+            Command::BindFramebuffer { framebuffer } => {
+                let framebuffer =
+                    framebuffer.map(|framebuffer| self.framebuffers.name(framebuffer));
+                drawing_buffer.bind_framebuffer(gl, framebuffer.transpose()?);
+            }
+            Command::BindRenderbuffer { renderbuffer } => {
+                let renderbuffer = self.renderbuffers.name_or_none(renderbuffer)?;
+                gl.bind_renderbuffer(gl::GL_RENDERBUFFER, renderbuffer);
+            }
+            Command::BindTexture { target, texture } => {
+                gl.bind_texture(target, self.textures.name_or_none(texture)?);
+            }
+            Command::CopyTexImage2D {
+                target,
+                level,
+                internal_format,
+                x,
+                y,
+                width,
+                height,
+                border,
+            } => {
+                if drawing_buffer.is_read_without_alpha() && has_alpha(internal_format) {
+                    self.fail(gl::GL_INVALID_OPERATION);
+                    return Ok(());
+                }
+                drawing_buffer.read(gl, |gl| {
+                    gl.copy_tex_image_2d(
+                        target,
+                        level,
+                        internal_format,
+                        x,
+                        y,
+                        width,
+                        height,
+                        border,
+                    );
+                });
+            }
+            Command::CopyTexSubImage2D {
+                target,
+                level,
+                to_x,
+                to_y,
+                x,
+                y,
+                width,
+                height,
+            } => {
+                if drawing_buffer.is_read_without_alpha() {
+                    let mut size = [0];
+                    gl.get_tex_level_integers(target, level, gl::GL_TEXTURE_ALPHA_SIZE, &mut size);
+                    if size != [0] {
+                        self.fail(gl::GL_INVALID_OPERATION);
+                        return Ok(());
+                    }
+                }
+                drawing_buffer.read(gl, |gl| {
+                    gl.copy_tex_sub_image_2d(target, level, to_x, to_y, x, y, width, height);
+                });
+            }
+            Command::CreateFramebuffer { framebuffer } => {
+                self.framebuffers
+                    .add(framebuffer, gl.create_framebuffer())?;
+            }
+            Command::CreateRenderbuffer { renderbuffer } => {
+                self.renderbuffers
+                    .add(renderbuffer, gl.create_renderbuffer())?;
+            }
+            Command::CreateTexture { texture } => {
+                self.textures.add(texture, gl.create_texture())?;
+            }
+            Command::DeleteFramebuffer { framebuffer } => {
+                let framebuffer = self.framebuffers.remove(framebuffer)?;
+                gl.delete_framebuffer(framebuffer);
+                drawing_buffer.framebuffer_deleted(gl, framebuffer);
+            }
+            Command::DeleteRenderbuffer { renderbuffer } => {
+                gl.delete_renderbuffer(self.renderbuffers.remove(renderbuffer)?);
+            }
+            Command::DeleteTexture { texture } => {
+                gl.delete_texture(self.textures.remove(texture)?);
+            }
+            Command::FramebufferRenderbuffer {
+                attachment,
+                renderbuffer,
+            } => {
+                is_pages(drawing_buffer)?;
+                let renderbuffer = self.renderbuffers.name_or_none(renderbuffer)?;
+                gl.framebuffer_renderbuffer(
+                    gl::GL_FRAMEBUFFER,
+                    attachment,
+                    gl::GL_RENDERBUFFER,
+                    renderbuffer,
+                );
+            }
+            Command::FramebufferTexture2D {
+                attachment,
+                texture_target,
+                texture,
+                level,
+            } => {
+                is_pages(drawing_buffer)?;
+                let texture = self.textures.name_or_none(texture)?;
+                let target = gl::GL_FRAMEBUFFER;
+                gl.framebuffer_texture_2d(target, attachment, texture_target, texture, level);
+            }
+            Command::TexImage2D {
+                part,
+                target,
+                level,
+                internal_format,
+                width,
+                height,
+                border,
+                format,
+                kind,
+                pixels,
+            } => self.run_part(gl, part, |gl| {
+                gl.tex_image_2d(
+                    target,
+                    level,
+                    internal_format,
+                    width,
+                    height,
+                    border,
+                    format,
+                    kind,
+                    pixels.as_deref(),
+                );
+            }),
+            Command::TexSubImage2D {
+                part,
+                target,
+                level,
+                x,
+                y,
+                width,
+                height,
+                format,
+                kind,
+                pixels,
+            } => self.run_part(gl, part, |gl| {
+                gl.tex_sub_image_2d(target, level, x, y, width, height, format, kind, &pixels);
+            }),
         }
         Ok(())
+    }
+
+    /// Does `run`, which is `part` of what the page called.
+    fn run_part(&mut self, gl: &mut Current<'_>, part: Part, run: impl FnOnce(&mut Current<'_>)) {
+        match part {
+            Part::All => run(gl),
+            Part::First => {
+                self.take_errors(gl);
+                run(gl);
+                self.goes_on = !self.take_errors(gl);
+            }
+            Part::Next if self.goes_on => run(gl),
+            Part::Next => {}
+        }
+    }
+
+    /// The page called something wrongly, which OpenGL didn't find.
+    fn fail(&mut self, error: u32) {
+        if !self.errors.contains(&error) {
+            self.errors.push(error);
+        }
+    }
+
+    /// OpenGL's errors are kept here from now on. Whether there were any.
+    fn take_errors(&mut self, gl: &mut Current<'_>) -> bool {
+        let mut any = false;
+        // It has one of each kind at most, but gives one of a lost context forever.
+        for _ in gl::GL_INVALID_ENUM..=gl::GL_CONTEXT_LOST {
+            match gl.get_error() {
+                gl::GL_NO_ERROR => break,
+                error => self.fail(error),
+            }
+            any = true;
+        }
+        any
+    }
+
+    /// One of the errors that the page hasn't heard of, or `GL_NO_ERROR`.
+    fn take_error(&mut self, gl: &mut Current<'_>) -> u32 {
+        if self.errors.is_empty() {
+            gl.get_error()
+        } else {
+            self.errors.remove(0)
+        }
     }
 
     fn integers(
@@ -331,6 +572,20 @@ impl Made {
             Numbers::OfPrecision { shader, precision } => {
                 return Ok(gl.get_shader_precision_format(shader, precision).into());
             }
+            Numbers::OfTexture { target, name } => gl.get_tex_integers(target, name, &mut integers),
+            Numbers::OfRenderbuffer { name } => {
+                gl.get_renderbuffer_integers(gl::GL_RENDERBUFFER, name, &mut integers)
+            }
+            Numbers::OfAttachment { attachment, name } => gl.get_framebuffer_attachment_integers(
+                gl::GL_FRAMEBUFFER,
+                attachment,
+                name,
+                &mut integers,
+            ),
+            Numbers::StatusOfFramebuffer => {
+                let status = gl.check_framebuffer_status(gl::GL_FRAMEBUFFER);
+                return Ok(vec![status.cast_signed()]);
+            }
         };
         integers.truncate(count);
         Ok(integers)
@@ -349,7 +604,11 @@ impl Made {
             // Those are whole.
             Numbers::OfBuffer { .. }
             | Numbers::OffsetOfAttribute { .. }
-            | Numbers::OfPrecision { .. } => 0,
+            | Numbers::OfPrecision { .. }
+            | Numbers::OfTexture { .. }
+            | Numbers::OfRenderbuffer { .. }
+            | Numbers::OfAttachment { .. }
+            | Numbers::StatusOfFramebuffer => 0,
         };
         floats.truncate(count);
         Ok(floats)
@@ -379,6 +638,23 @@ impl Made {
             UniformKind::Matrix4 => gl.uniform_matrix_4fv(at, false, floats.as_chunks().0),
         }
     }
+}
+
+/// Whether a texture of the format has an alpha, of those that `copyTexImage2D` takes.
+fn has_alpha(internal_format: u32) -> bool {
+    matches!(
+        internal_format,
+        gl::GL_ALPHA | gl::GL_LUMINANCE_ALPHA | gl::GL_RGBA
+    )
+}
+
+/// An error if the page has no framebuffer of its own bound: a renderer has none change what
+/// the canvas is drawn on.
+fn is_pages(drawing_buffer: &DrawingBuffer) -> Result<(), Over> {
+    if drawing_buffer.is_bound() {
+        return Err(lost("it has no framebuffer to change"));
+    }
+    Ok(())
 }
 
 /// Bytes into a buffer.
@@ -784,6 +1060,25 @@ pub(super) mod tests {
             },
             Command::ValidateProgram {
                 program: ProgramId(1),
+            },
+            Command::BindFramebuffer {
+                framebuffer: Some(FramebufferId(1)),
+            },
+            Command::BindRenderbuffer {
+                renderbuffer: Some(RenderbufferId(1)),
+            },
+            Command::BindTexture {
+                target: gl::GL_TEXTURE_2D,
+                texture: Some(TextureId(1)),
+            },
+            Command::DeleteFramebuffer {
+                framebuffer: FramebufferId(1),
+            },
+            Command::DeleteRenderbuffer {
+                renderbuffer: RenderbufferId(1),
+            },
+            Command::DeleteTexture {
+                texture: TextureId(1),
             },
         ] {
             assert_eq!(of(command).as_ref(), Err(&gone), "{command:?}");

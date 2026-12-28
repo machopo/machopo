@@ -139,6 +139,105 @@ pub enum Command<'a> {
     ValidateProgram {
         program: ProgramId,
     },
+
+    // Textures, and what else is drawn to than the canvas.
+    /// None is the canvas, which no framebuffer's function has changed.
+    BindFramebuffer {
+        framebuffer: Option<FramebufferId>,
+    },
+    BindRenderbuffer {
+        renderbuffer: Option<RenderbufferId>,
+    },
+    BindTexture {
+        target: u32,
+        texture: Option<TextureId>,
+    },
+    CopyTexImage2D {
+        target: u32,
+        level: i32,
+        internal_format: u32,
+        x: i32,
+        y: i32,
+        width: i32,
+        height: i32,
+        border: i32,
+    },
+    CopyTexSubImage2D {
+        target: u32,
+        level: i32,
+        to_x: i32,
+        to_y: i32,
+        x: i32,
+        y: i32,
+        width: i32,
+        height: i32,
+    },
+    CreateFramebuffer {
+        framebuffer: FramebufferId,
+    },
+    CreateRenderbuffer {
+        renderbuffer: RenderbufferId,
+    },
+    CreateTexture {
+        texture: TextureId,
+    },
+    DeleteFramebuffer {
+        framebuffer: FramebufferId,
+    },
+    DeleteRenderbuffer {
+        renderbuffer: RenderbufferId,
+    },
+    DeleteTexture {
+        texture: TextureId,
+    },
+    FramebufferRenderbuffer {
+        attachment: u32,
+        renderbuffer: Option<RenderbufferId>,
+    },
+    FramebufferTexture2D {
+        attachment: u32,
+        texture_target: u32,
+        texture: Option<TextureId>,
+        level: i32,
+    },
+    TexImage2D {
+        part: Part,
+        target: u32,
+        level: i32,
+        internal_format: i32,
+        width: i32,
+        height: i32,
+        border: i32,
+        format: u32,
+        kind: u32,
+        /// As [`TexSubImage2D`](Self::TexSubImage2D)'s, or none: then all of them are 0.
+        #[serde(borrow)]
+        pixels: Option<Data<'a>>,
+    },
+    TexSubImage2D {
+        part: Part,
+        target: u32,
+        level: i32,
+        x: i32,
+        y: i32,
+        width: i32,
+        height: i32,
+        format: u32,
+        kind: u32,
+        /// One row after another, with nothing between them, however the page has them.
+        #[serde(borrow)]
+        pixels: Data<'a>,
+    },
+}
+
+/// Whether a command is all of what the page called, or that goes in several: what
+/// [`MAX_DATA_BYTES`](super::MAX_DATA_BYTES) doesn't hold does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Part {
+    All,
+    /// It is wrong if all of it is, and then none of the others is done.
+    First,
+    Next,
 }
 
 /// What one value is that a function gives a uniform.
@@ -180,6 +279,7 @@ impl UniformKind {
 macro_rules! plain_webgl_functions {
     ($with:ident) => {
         $with! {
+            ActiveTexture = active_texture(unit: u32);
             BlendColor = blend_color(red: f32, green: f32, blue: f32, alpha: f32);
             BlendEquation = blend_equation(mode: u32);
             BlendEquationSeparate = blend_equation_separate(rgb: u32, alpha: u32);
@@ -202,9 +302,16 @@ macro_rules! plain_webgl_functions {
             Enable = enable(capability: u32);
             EnableVertexAttribArray = enable_vertex_attrib_array(index: u32);
             FrontFace = front_face(mode: u32);
+            GenerateMipmap = generate_mipmap(target: u32);
             Hint = hint(target: u32, mode: u32);
             LineWidth = line_width(width: f32);
             PolygonOffset = polygon_offset(factor: f32, units: f32);
+            RenderbufferStorage = renderbuffer_storage(
+                target: u32,
+                internal_format: u32,
+                width: i32,
+                height: i32
+            );
             SampleCoverage = sample_coverage(value: f32, inverts: bool);
             Scissor = scissor(x: i32, y: i32, width: i32, height: i32);
             StencilFunc = stencil_func(function: u32, reference: i32, mask: u32);
@@ -223,6 +330,8 @@ macro_rules! plain_webgl_functions {
                 depth_fail: u32,
                 depth_pass: u32
             );
+            TexParameterf = tex_parameter_f(target: u32, name: u32, value: f32);
+            TexParameteri = tex_parameter_i(target: u32, name: u32, value: i32);
             VertexAttrib4f = vertex_attrib_4f(index: u32, x: f32, y: f32, z: f32, w: f32);
             Viewport = viewport(x: i32, y: i32, width: i32, height: i32);
         }
@@ -261,10 +370,16 @@ macro_rules! numbers {
 numbers! {
     /// A `WebGLBuffer`.
     BufferId;
+    /// A `WebGLFramebuffer`.
+    FramebufferId;
     /// A `WebGLProgram`.
     ProgramId;
+    /// A `WebGLRenderbuffer`.
+    RenderbufferId;
     /// A `WebGLShader`.
     ShaderId;
+    /// A `WebGLTexture`.
+    TextureId;
 }
 
 /// What a page has in an array, which a command brings along.
@@ -437,6 +552,30 @@ mod tests {
                 location: -1,
                 kind: UniformKind::Matrix2,
                 values: Data(&[7; 16]),
+            },
+            Command::TexImage2D {
+                part: Part::First,
+                target: 0x0DE1,
+                level: 0,
+                internal_format: -1,
+                width: 1 << 14,
+                height: 1 << 14,
+                border: 0,
+                format: 0x1908,
+                kind: 0x1401,
+                pixels: None,
+            },
+            Command::TexSubImage2D {
+                part: Part::Next,
+                target: 0x0DE1,
+                level: 0,
+                x: 0,
+                y: -1,
+                width: 1,
+                height: 1,
+                format: 0x1908,
+                kind: 0x1401,
+                pixels: Data(&[1, 2, 3, 4]),
             },
         ];
         let mut batch = Vec::new();

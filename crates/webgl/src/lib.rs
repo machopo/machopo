@@ -19,10 +19,13 @@
     )
 )]
 
+mod framebuffer;
 pub mod gl;
 pub mod object;
 mod parameter;
+mod pixels;
 mod program;
+mod texture;
 
 use std::sync::Arc;
 
@@ -34,10 +37,14 @@ pub use protocol::webgl::{
     ActiveInfo, Answer, Command, Compiled, Created, DrawingBufferAttributes, Limits, Linked, Plain,
     Question, UniformKind, WebGlPictureId, WebGlVersion,
 };
-use protocol::webgl::{Data, MAX_BATCH_BYTES, MAX_DATA_BYTES, push};
+use protocol::webgl::{Data, FramebufferId, MAX_BATCH_BYTES, MAX_DATA_BYTES, RenderbufferId, push};
 
+pub use crate::framebuffer::{Area, ReadPixels};
 use crate::object::LetGo;
 pub use crate::parameter::{Parameter, ShaderPrecision};
+pub use crate::pixels::ArrayKind;
+pub use crate::texture::{Array, Image};
+use crate::texture::{PixelStore, Units};
 
 /// So many bytes of commands go at once, though the page goes on drawing: the GPU process
 /// draws those meanwhile. What most pages draw in a frame is less, and goes in one message.
@@ -112,6 +119,11 @@ pub struct Context {
     /// Of the times that programs were linked.
     links: SequenceNumber<u32>,
     let_go: Arc<LetGo>,
+    units: Units,
+    /// What the page draws to, and none is its canvas.
+    framebuffer: Option<FramebufferId>,
+    renderbuffer: Option<RenderbufferId>,
+    pixel_store: PixelStore,
     is_lost: bool,
 }
 
@@ -143,6 +155,10 @@ impl Context {
             numbers: SequenceNumber::starting_at(1),
             links: SequenceNumber::starting_at(1),
             let_go: Arc::default(),
+            units: Units::default(),
+            framebuffer: None,
+            renderbuffer: None,
+            pixel_store: PixelStore::default(),
             is_lost: false,
         }
     }
@@ -261,12 +277,26 @@ impl Context {
 
     /// One of the functions that are numbers alone, of which the GPU process looks at most.
     pub fn plain(&mut self, plain: Plain) {
-        if let Plain::Enable { capability } | Plain::Disable { capability } = plain
-            && !self.has_capability(capability)
-        {
-            return;
+        let is_right = match plain {
+            Plain::Enable { capability } | Plain::Disable { capability } => {
+                self.has_capability(capability)
+            }
+            Plain::ActiveTexture { unit } => self.set_active_unit(unit),
+            Plain::GenerateMipmap { target } => self.has_texture(target),
+            Plain::RenderbufferStorage {
+                target,
+                internal_format,
+                ..
+            } => self.may_store(target, internal_format),
+            Plain::TexParameterf { target, name, .. }
+            | Plain::TexParameteri { target, name, .. } => {
+                self.has_texture(target) && self.is_tex_parameter(name)
+            }
+            _ => true,
+        };
+        if is_right {
+            self.run(&plain.into());
         }
-        self.run(&plain.into());
     }
 
     /// `isEnabled`.

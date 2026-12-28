@@ -48,6 +48,8 @@ gl.clear(gl::GL_COLOR_BUFFER_BIT);
 | 檔案 | 測什麼 |
 | --- | --- |
 | `draw.rs` | 三角形的每個像素、texture 的內容、沒畫過的是 0、shader 寫錯時說得出來、設定問得回來、一個像素好幾個取樣的變成一個 |
+| `programs.rs` | 有哪些 uniform、在哪裡，設了問得回來，照編號畫 |
+| `pixels.rs` | texture 寫一部分、從畫的複製、縮小的那幾張，讀到 framebuffer 外面，每列從哪裡開始；綁著的 texture、renderbuffer、framebuffer 的設定問得回來 |
 | `contexts.rs` | 交錯著畫、一個關掉、拿別人的編號：都不影響別的 context |
 | `refused.rs` | 太短的 slice、程式自己的位址、沒有的編號、讀過緩衝區的結尾、WebGL 沒有的 |
 | `dmabuf.rs` | 不是 dmabuf 的檔案、太小的、不認得的版面都是錯誤；畫完的記號（只有 Linux）。真的畫進去的、匯入時清掉的、指定顯示卡的在 `viz` 的測試：配記憶體的和知道 UUID 的在那裡 |

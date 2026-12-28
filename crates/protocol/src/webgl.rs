@@ -17,8 +17,9 @@ mod limits;
 use gfx::Size;
 use serde::{Deserialize, Serialize};
 
-pub use command::{BadCommand, BufferId, Command, Commands, Data, NoRoom, Plain, ProgramId};
-pub use command::{ShaderId, UniformKind, commands, push};
+pub use command::{BadCommand, Command, Commands, Data, NoRoom, Part, Plain, UniformKind};
+pub use command::{BufferId, FramebufferId, ProgramId, RenderbufferId, ShaderId, TextureId};
+pub use command::{commands, push};
 pub use limits::{Limit, Limits, ReadLimits};
 
 use crate::bounded::truncate_utf8_bytes;
@@ -38,6 +39,10 @@ pub const MAX_DATA_BYTES: usize = 512 << 10;
 /// The most that a context is sent which the GPU process hasn't said it took, as
 /// [`on_the_way`] counts: whoever has more waits.
 pub const MAX_BYTES_ON_THE_WAY: usize = 2 * MAX_BATCH_BYTES;
+
+/// The most bytes of pixels that a page is told at a time, which waits for as many: more are
+/// asked for in several.
+pub const MAX_PIXEL_BYTES: usize = 8 << 20;
 
 /// What a message with so many bytes of commands counts for, of what may be on the
 /// way: a little more than those, as an empty one isn't free.
@@ -181,6 +186,22 @@ pub enum Question {
     Compiled(ShaderId),
     /// How linking the program went, and all that a page may ask of it then.
     Linked(ProgramId),
+    /// `readPixels`: what is drawn to has them, which may be the canvas.
+    Pixels(PixelsOf),
+}
+
+/// Which pixels a page asks for, and what each is to be as.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, MaxWireLen)]
+pub struct PixelsOf {
+    pub x: i32,
+    pub y: i32,
+    pub width: i32,
+    pub height: i32,
+    pub format: u32,
+    pub kind: u32,
+    /// How many bytes those are, one row after another with nothing between them: no more
+    /// than [`MAX_PIXEL_BYTES`].
+    pub bytes: u32,
 }
 
 /// The one or several numbers that a page asks for, most by OpenGL's name for them.
@@ -199,6 +220,14 @@ pub enum Numbers {
     /// `getShaderPrecisionFormat`'s: the logarithms of the least and of the greatest that
     /// there are, and how many bits those between have.
     OfPrecision { shader: u32, precision: u32 },
+    /// `getTexParameter`'s.
+    OfTexture { target: u32, name: u32 },
+    /// `getRenderbufferParameter`'s.
+    OfRenderbuffer { name: u32 },
+    /// `getFramebufferAttachmentParameter`'s.
+    OfAttachment { attachment: u32, name: u32 },
+    /// `checkFramebufferStatus`'.
+    StatusOfFramebuffer,
 }
 
 /// The GPU process -> a renderer process
@@ -240,6 +269,18 @@ pub enum Answer {
     IsEnabled(bool),
     Compiled(Compiled),
     Linked(Linked),
+    Pixels(Pixels),
+}
+
+/// The pixels that a page asked for.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, MaxWireLen)]
+pub struct Pixels {
+    /// So many columns and rows from the first on are there: the others are outside of what
+    /// is drawn to. None if it was wrong to ask.
+    pub columns: u32,
+    pub rows: u32,
+    /// As many as were asked for ([`PixelsOf::bytes`]).
+    pub bytes: BoundedBigBuffer<MAX_PIXEL_BYTES>,
 }
 
 /// The most numbers that there are of one name: a matrix's.

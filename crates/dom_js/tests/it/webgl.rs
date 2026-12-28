@@ -4,12 +4,15 @@
 //! its batches; `shell`'s one that ANGLE draws with.)
 
 mod programs;
+mod textures;
 
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use dom_api::{ClassicScript, EngineSettings, ScriptEngine};
-use protocol::webgl::{ActiveInfo, Log, MAX_BATCH_BYTES, Numbers, WebGlContextId, commands};
+use protocol::webgl::{
+    ActiveInfo, Log, MAX_BATCH_BYTES, Numbers, Pixels, PixelsOf, WebGlContextId, commands,
+};
 use protocol::{BoundedBigBuffer, BoundedString, BoundedVec};
 use webgl::{
     Answer, Command, Compiled, Created, DrawingBufferAttributes, Gpu, Limits, Linked, Question,
@@ -28,6 +31,19 @@ struct Process {
     errors: Vec<u32>,
     fails_to_compile: bool,
     is_lost: bool,
+}
+
+/// Those of `which` of something drawn that is 3 pixels wide and 2 high: their bytes are 1,
+/// 2, 3 and so on.
+fn pixels(which: PixelsOf) -> Pixels {
+    let columns = which.width.min(3 - which.x);
+    let rows = which.height.min(2 - which.y);
+    let bytes: Vec<u8> = (1..=u8::try_from(which.bytes).unwrap()).collect();
+    Pixels {
+        columns: columns.try_into().unwrap(),
+        rows: rows.try_into().unwrap(),
+        bytes: BoundedBigBuffer::try_new(bytes).unwrap(),
+    }
 }
 
 #[derive(Clone, Default)]
@@ -90,6 +106,10 @@ impl Gpu for Fake {
             }
             Question::Floats(_) => {
                 Answer::Floats(BoundedVec::try_new(vec![0.5, 0.0, 1.0, 0.25]).unwrap())
+            }
+            Question::Pixels(which) => {
+                process.told.push(format!("{which:?}"));
+                Answer::Pixels(pixels(which))
             }
             // `BLEND`.
             Question::IsEnabled(capability) => Answer::IsEnabled(capability == 3042),
@@ -193,6 +213,9 @@ impl dom_api::FrameLayout for Layout {
     }
 }
 
+/// A picture of a canvas: its number, width and height.
+type Shown = Option<(u64, u32, u32)>;
+
 struct Page {
     engine: crate::TestEngine,
     gpu: Fake,
@@ -253,6 +276,20 @@ impl Page {
     /// What the GPU process was told since the last time.
     fn told(&self) -> Vec<String> {
         std::mem::take(&mut self.gpu.0.lock().unwrap().told)
+    }
+
+    /// The pictures that a frame shows, each with its size, and what it has the GPU process
+    /// do.
+    fn frame(&mut self) -> (Vec<Shown>, Vec<String>) {
+        self.told();
+        let shown = self.engine.dom_mut().read(|cx| {
+            let drawn = cx.take_canvas_draws().into_iter();
+            let shown = drawn.map(|canvas| cx.show_webgl(cx.node_by_id(canvas).unwrap()));
+            shown
+                .map(|shown| shown.map(|(picture, size)| (picture.number, size.width, size.height)))
+                .collect()
+        });
+        (shown, self.told())
     }
 
     /// `source`'s value, and what it has the GPU process do.
@@ -372,15 +409,22 @@ fn a_contexts_attributes() {
 fn the_interfaces() {
     let mut page = Page::with_context();
     page.does(
-        "var kinds = [gl.createBuffer(), gl.createProgram(), gl.createShader(gl.VERTEX_SHADER)];
+        "var kinds = [gl.createBuffer(), gl.createProgram(), gl.createShader(gl.VERTEX_SHADER),
+             gl.createFramebuffer(), gl.createRenderbuffer(), gl.createTexture()];
+         var all = [WebGLBuffer, WebGLProgram, WebGLShader, WebGLFramebuffer, WebGLRenderbuffer,
+             WebGLTexture];
          kinds.map(o => [String(o), o instanceof WebGLObject,
-             ...[WebGLBuffer, WebGLProgram, WebGLShader].map(kind => o instanceof kind)].join()).join(' ')",
-        "[object WebGLBuffer],true,true,false,false [object WebGLProgram],true,false,true,false \
-         [object WebGLShader],true,false,false,true",
+             ...all.keys().filter(at => o instanceof all[at])].join()).join(' ')",
+        "[object WebGLBuffer],true,0 [object WebGLProgram],true,1 [object WebGLShader],true,2 \
+         [object WebGLFramebuffer],true,3 [object WebGLRenderbuffer],true,4 \
+         [object WebGLTexture],true,5",
         &[
             "CreateBuffer { buffer: BufferId(1) }",
             "CreateProgram { program: ProgramId(2) }",
             "CreateShader { shader: ShaderId(3), kind: 35633 }",
+            "CreateFramebuffer { framebuffer: FramebufferId(4) }",
+            "CreateRenderbuffer { renderbuffer: RenderbufferId(5) }",
+            "CreateTexture { texture: TextureId(6) }",
         ],
     );
     page.does(
@@ -397,6 +441,13 @@ fn the_interfaces() {
         ("gl.useProgram(kinds[0])", 1, "WebGLProgram"),
         ("gl.compileShader(kinds[1])", 1, "WebGLShader"),
         ("gl.attachShader(kinds[1], kinds[0])", 2, "WebGLShader"),
+        (
+            "gl.bindFramebuffer(gl.FRAMEBUFFER, kinds[4])",
+            2,
+            "WebGLFramebuffer",
+        ),
+        ("gl.isRenderbuffer(kinds[5])", 1, "WebGLRenderbuffer"),
+        ("gl.bindTexture(gl.TEXTURE_2D, kinds[3])", 2, "WebGLTexture"),
         ("gl.compileShader(null)", 1, "WebGLShader"),
         ("gl.compileShader(c)", 1, "WebGLShader"),
     ] {
@@ -553,6 +604,13 @@ fn what_get_parameter_returns() {
         ("ARRAY_BUFFER_BINDING", "undefined null"),
         ("ELEMENT_ARRAY_BUFFER_BINDING", "undefined null"),
         ("CURRENT_PROGRAM", "undefined null"),
+        ("FRAMEBUFFER_BINDING", "undefined null"),
+        ("RENDERBUFFER_BINDING", "undefined null"),
+        ("TEXTURE_BINDING_2D", "undefined null"),
+        ("TEXTURE_BINDING_CUBE_MAP", "undefined null"),
+        ("ACTIVE_TEXTURE", "Number 33984"),
+        ("UNPACK_FLIP_Y_WEBGL", "Boolean false"),
+        ("PACK_ALIGNMENT", "Number 4"),
     ] {
         assert_eq!(page.eval(&format!("tells('{name}')")), told, "{name}");
     }
@@ -583,24 +641,11 @@ fn what_get_parameter_returns() {
 #[test]
 fn a_frame_shows_what_was_drawn_since_the_last() {
     let mut page = Page::with_context();
-    // The pictures that a frame shows, each with its size, and what it has the GPU
-    // process do.
-    let frame = |page: &mut Page| {
-        page.told();
-        let shown: Vec<_> = page.engine.dom_mut().read(|cx| {
-            let drawn = cx.take_canvas_draws().into_iter();
-            let shown = drawn.map(|canvas| cx.show_webgl(cx.node_by_id(canvas).unwrap()));
-            shown
-                .map(|shown| shown.map(|(picture, size)| (picture.number, size.width, size.height)))
-                .collect()
-        });
-        (shown, page.told())
-    };
     let nothing = (vec![], vec![]);
     // It is there with nothing on it.
     let first = (vec![Some((1, 300, 150))], vec!["picture 1".to_owned()]);
-    assert_eq!(frame(&mut page), first);
-    assert_eq!(frame(&mut page), nothing);
+    assert_eq!(page.frame(), first);
+    assert_eq!(page.frame(), nothing);
     for source in [
         "gl.clear(1)",
         "gl.drawArrays(gl.TRIANGLES, 0, 3)",
@@ -612,20 +657,20 @@ fn a_frame_shows_what_was_drawn_since_the_last() {
         let before = version(&mut page);
         page.eval(source);
         assert_ne!(version(&mut page), before, "{source}");
-        let (shown, _) = frame(&mut page);
+        let (shown, _) = page.frame();
         assert!(matches!(shown[..], [Some(_)]), "{source}: {shown:?}");
-        assert_eq!(frame(&mut page), nothing, "{source}");
+        assert_eq!(page.frame(), nothing, "{source}");
     }
     for source in [
         "gl.clearColor(1, 1, 1, 1); gl.viewport(0, 0, 1, 1); gl.createBuffer(); gl.flush()",
         "c.height = 151",
     ] {
         page.eval(source);
-        assert_eq!(frame(&mut page), nothing, "{source}");
+        assert_eq!(page.frame(), nothing, "{source}");
     }
     page.gpu.0.lock().unwrap().is_lost = true;
     page.eval("gl.clear(1)");
-    assert_eq!(frame(&mut page), (vec![None], vec![]));
+    assert_eq!(page.frame(), (vec![None], vec![]));
 }
 
 /// With nothing on it, and what the page draws goes to it before and after.
@@ -974,6 +1019,25 @@ fn what_is_bound_is_kept() {
              gl.attachShader(p, gl.createShader(gl.FRAGMENT_SHADER));
              gl.linkProgram(p);
              gl.useProgram(p);
+             // In a unit that isn't active any more, and what a framebuffer has that isn't
+             // bound, but kept by the page.
+             gl.activeTexture(gl.TEXTURE3);
+             gl.bindTexture(gl.TEXTURE_2D, gl.createTexture());
+             gl.bindTexture(gl.TEXTURE_CUBE_MAP, gl.createTexture());
+             gl.activeTexture(gl.TEXTURE0);
+             const framebuffer = () => {
+                 const f = gl.createFramebuffer(), t = gl.createTexture(), r = gl.createRenderbuffer();
+                 gl.bindFramebuffer(gl.FRAMEBUFFER, f);
+                 gl.bindTexture(gl.TEXTURE_2D, t);
+                 gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, t, 0);
+                 gl.bindTexture(gl.TEXTURE_2D, null);
+                 gl.bindRenderbuffer(gl.RENDERBUFFER, r);
+                 gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.RENDERBUFFER, r);
+                 return f;
+             };
+             globalThis.kept = framebuffer();
+             framebuffer();
+             gl.bindRenderbuffer(gl.RENDERBUFFER, gl.createRenderbuffer());
              for (let i = 0; i < 100; i++) gl.createBuffer();
          })(); 0",
     );
@@ -986,9 +1050,16 @@ fn what_is_bound_is_kept() {
         deleted.extend(page.told());
     }
     assert!(deleted.len() >= 50, "{deleted:?}");
-    let kept = 1..=6;
+    let kept = 1..=15;
     for number in kept {
-        for one in ["BufferId", "ProgramId", "ShaderId"] {
+        for one in [
+            "BufferId",
+            "ProgramId",
+            "ShaderId",
+            "TextureId",
+            "FramebufferId",
+            "RenderbufferId",
+        ] {
             let one = format!("{one}({number}) }}");
             assert!(!deleted.iter().any(|told| told.ends_with(&one)), "{one}");
         }
@@ -999,9 +1070,9 @@ fn what_is_bound_is_kept() {
          gl.vertexAttribPointer(0, 1, gl.FLOAT, false, 0, 4); [gl.getError(), gl.isBuffer(b)].join()",
         "1282,false",
         &[
-            "CreateBuffer { buffer: BufferId(107) }",
-            "BindBuffer { target: 34962, buffer: Some(BufferId(107)) }",
-            "DeleteBuffer { buffer: BufferId(107) }",
+            "CreateBuffer { buffer: BufferId(116) }",
+            "BindBuffer { target: 34962, buffer: Some(BufferId(116)) }",
+            "DeleteBuffer { buffer: BufferId(116) }",
         ],
     );
 }

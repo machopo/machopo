@@ -7,7 +7,7 @@ use std::cell::Cell;
 
 use elise::{External, Gc, GcObject, HeapVector, JsEdge, Member, Persistent};
 use gfx::Size;
-use webgl::object::{Buffer, Program, Shader, UniformLocation};
+use webgl::object::{Buffer, Framebuffer, Program, Renderbuffer, Shader, Texture, UniformLocation};
 use webgl::{ActiveInfo, ShaderPrecision, WebGlPictureId};
 
 use crate::{Cx, Node, NodeRef, sites};
@@ -23,11 +23,14 @@ pub struct WebGlRenderingContext {
     is_used: Cell<bool>,
     /// It has drawn since it was last shown.
     has_drawn: Cell<bool>,
-    /// What `bindBuffer` bound to `ARRAY_BUFFER`, and to `ELEMENT_ARRAY_BUFFER`.
+    // What is bound, by `WebGlBinding`.
     array_buffer: Member<WebGlObject>,
     element_array_buffer: Member<WebGlObject>,
-    /// What `useProgram` took.
+    framebuffer: Member<WebGlObject>,
     program: Member<WebGlObject>,
+    renderbuffer: Member<WebGlObject>,
+    /// The units with textures, by their numbers, till the last that had one.
+    texture_units: Member<HeapVector<WebGlTextureUnit>>,
     /// Each of a vertex' attributes, by its number.
     attributes: Member<HeapVector<WebGlVertexAttribute>>,
     wrapper: JsEdge,
@@ -39,21 +42,39 @@ pub struct WebGlVertexAttribute {
     buffer: Member<WebGlObject>,
 }
 
+/// The textures that a unit has.
+#[derive(GcObject)]
+pub struct WebGlTextureUnit {
+    flat: Member<WebGlObject>,
+    cube: Member<WebGlObject>,
+}
+
 /// What a page made with a context (Blink's `WebGLObject`).
 #[derive(GcObject)]
 pub struct WebGlObject {
     kind: External<WebGlObjectKind>,
-    /// A program's shaders, by their kinds.
-    vertex_shader: Member<WebGlObject>,
-    fragment_shader: Member<WebGlObject>,
+    /// A program's shaders, by their kinds, and what a framebuffer has, by its attachment
+    /// points. None till there is one.
+    parts: Member<HeapVector<WebGlPart>>,
     wrapper: JsEdge,
+}
+
+/// An object that another has, which it stays alive for.
+#[derive(GcObject)]
+pub struct WebGlPart {
+    /// Where it has it, by OpenGL's number for that: one at each.
+    at: u32,
+    object: Member<WebGlObject>,
 }
 
 /// Which of the interfaces' it is, with what that has.
 pub enum WebGlObjectKind {
     Buffer(Buffer),
-    Shader(Shader),
+    Framebuffer(Framebuffer),
     Program(Program),
+    Renderbuffer(Renderbuffer),
+    Shader(Shader),
+    Texture(Texture),
 }
 
 /// Where a program has a uniform (Blink's `WebGLUniformLocation`): it keeps the program.
@@ -78,11 +99,23 @@ pub struct WebGlShaderPrecisionFormat {
     wrapper: JsEdge,
 }
 
-/// Where a context has a buffer bound.
+/// Where a context has one object bound, which its calls are about.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum WebGlBufferTarget {
-    Array,
-    ElementArray,
+pub enum WebGlBinding {
+    ArrayBuffer,
+    ElementArrayBuffer,
+    /// None is the canvas.
+    Framebuffer,
+    /// What it draws with.
+    Program,
+    Renderbuffer,
+}
+
+/// Which of a unit's textures.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WebGlTextureTarget {
+    Flat,
+    Cube,
 }
 
 impl<'gc> Cx<'_, 'gc> {
@@ -114,7 +147,10 @@ impl<'gc> Cx<'_, 'gc> {
                 has_drawn: Cell::new(false),
                 array_buffer: None,
                 element_array_buffer: None,
+                framebuffer: None,
                 program: None,
+                renderbuffer: None,
+                texture_units: Some(HeapVector::new(self.gc, 1)),
                 attributes: Some(attributes),
                 wrapper: (),
             },
@@ -202,8 +238,7 @@ impl<'gc> Cx<'_, 'gc> {
             &sites::OTHER,
             WebGlObjectInit {
                 kind: External::new(kind),
-                vertex_shader: None,
-                fragment_shader: None,
+                parts: None,
                 wrapper: (),
             },
         )
@@ -213,22 +248,63 @@ impl<'gc> Cx<'_, 'gc> {
         object.into_ref().kind.get()
     }
 
-    /// The buffer that `context` has bound to `target`.
-    pub fn webgl_buffer(
+    /// What `context` has bound there.
+    pub fn webgl_bound(
         &self,
         context: Gc<'gc, WebGlRenderingContext>,
-        target: WebGlBufferTarget,
+        at: WebGlBinding,
     ) -> Option<Gc<'gc, WebGlObject>> {
-        webgl_buffer(context, target).get(self.gc)
+        webgl_binding(context, at).get(self.gc)
     }
 
-    pub fn set_webgl_buffer(
+    pub fn set_webgl_bound(
         &self,
         context: Gc<'gc, WebGlRenderingContext>,
-        target: WebGlBufferTarget,
-        buffer: Option<Gc<'gc, WebGlObject>>,
+        at: WebGlBinding,
+        object: Option<Gc<'gc, WebGlObject>>,
     ) {
-        webgl_buffer(context, target).set(self.gc, buffer);
+        webgl_binding(context, at).set(self.gc, object);
+    }
+
+    /// The texture that the unit `unit` of `context` has.
+    pub fn webgl_texture(
+        &self,
+        context: Gc<'gc, WebGlRenderingContext>,
+        unit: usize,
+        target: WebGlTextureTarget,
+    ) -> Option<Gc<'gc, WebGlObject>> {
+        let units = self.webgl_texture_units(context);
+        let unit = (unit < units.len()).then(|| units.get(self.gc, unit))??;
+        webgl_unit_texture(unit, target).get(self.gc)
+    }
+
+    /// `unit` is one of those that `context` has: OpenGL's limit is what bounds it.
+    pub fn set_webgl_texture(
+        &self,
+        context: Gc<'gc, WebGlRenderingContext>,
+        unit: usize,
+        target: WebGlTextureTarget,
+        texture: Option<Gc<'gc, WebGlObject>>,
+    ) {
+        let units = self.webgl_texture_units(context);
+        while units.len() <= unit {
+            let empty = WebGlTextureUnitInit {
+                flat: None,
+                cube: None,
+            };
+            units.push(self.gc, self.gc.alloc_in(&sites::OTHER, empty));
+        }
+        if let Some(unit) = units.get(self.gc, unit) {
+            webgl_unit_texture(unit, target).set(self.gc, texture);
+        }
+    }
+
+    fn webgl_texture_units(
+        &self,
+        context: Gc<'gc, WebGlRenderingContext>,
+    ) -> Gc<'gc, HeapVector<WebGlTextureUnit>> {
+        let units = context.texture_units.get(self.gc);
+        units.expect("a context's texture units")
     }
 
     /// `context` reads a vertex' attribute `index` from `buffer`. Whether there is that
@@ -265,26 +341,67 @@ impl<'gc> Cx<'_, 'gc> {
         (index < attributes.len()).then(|| attributes.get(self.gc, index))?
     }
 
-    /// `buffer` is deleted: `context` has it bound to nothing any more.
-    pub fn unbind_webgl_buffer(
+    /// `object` is deleted: `context` has it bound nowhere any more, and nor does the
+    /// framebuffer have it that is bound. Those that aren't keep it, as in OpenGL.
+    pub fn unbind_webgl_object(
         &self,
         context: Gc<'gc, WebGlRenderingContext>,
-        buffer: Gc<'gc, WebGlObject>,
+        object: Gc<'gc, WebGlObject>,
     ) {
         let unbind = |from: &Member<WebGlObject>| {
             if from
                 .get(self.gc)
-                .is_some_and(|bound| Gc::ptr_eq(bound, buffer))
+                .is_some_and(|bound| Gc::ptr_eq(bound, object))
             {
                 from.set(self.gc, None);
             }
         };
-        unbind(&context.array_buffer);
-        unbind(&context.element_array_buffer);
-        let attributes = self.webgl_attributes(context);
-        for index in 0..attributes.len() {
-            if let Some(attribute) = attributes.get(self.gc, index) {
-                unbind(&attribute.buffer);
+        match self.webgl_object_kind(object) {
+            WebGlObjectKind::Buffer(_) => {
+                unbind(&context.array_buffer);
+                unbind(&context.element_array_buffer);
+                let attributes = self.webgl_attributes(context);
+                for index in 0..attributes.len() {
+                    if let Some(attribute) = attributes.get(self.gc, index) {
+                        unbind(&attribute.buffer);
+                    }
+                }
+            }
+            WebGlObjectKind::Framebuffer(_) => unbind(&context.framebuffer),
+            WebGlObjectKind::Renderbuffer(_) => {
+                unbind(&context.renderbuffer);
+                self.detach_webgl_object(context, object);
+            }
+            WebGlObjectKind::Texture(_) => {
+                let units = self.webgl_texture_units(context);
+                for index in 0..units.len() {
+                    if let Some(unit) = units.get(self.gc, index) {
+                        unbind(&unit.flat);
+                        unbind(&unit.cube);
+                    }
+                }
+                self.detach_webgl_object(context, object);
+            }
+            // A deleted one stays where it is.
+            WebGlObjectKind::Program(_) | WebGlObjectKind::Shader(_) => {}
+        }
+    }
+
+    /// The framebuffer that `context` has bound doesn't have `object` any more.
+    fn detach_webgl_object(
+        &self,
+        context: Gc<'gc, WebGlRenderingContext>,
+        object: Gc<'gc, WebGlObject>,
+    ) {
+        let framebuffer = context.framebuffer.get(self.gc);
+        let Some(parts) = framebuffer.and_then(|framebuffer| framebuffer.parts.get(self.gc)) else {
+            return;
+        };
+        for index in (0..parts.len()).rev() {
+            let part = parts.get(self.gc, index);
+            let part = part.and_then(|part| part.object.get(self.gc));
+            if part.is_some_and(|part| Gc::ptr_eq(part, object)) {
+                parts.remove(self.gc, index);
             }
         }
     }
@@ -297,88 +414,51 @@ impl<'gc> Cx<'_, 'gc> {
         attributes.expect("a context's attributes")
     }
 
-    /// The program that `context` draws with.
-    pub fn webgl_program(
+    /// What `object` has at `at`.
+    pub fn webgl_part(
         &self,
-        context: Gc<'gc, WebGlRenderingContext>,
+        object: Gc<'gc, WebGlObject>,
+        at: u32,
     ) -> Option<Gc<'gc, WebGlObject>> {
-        context.program.get(self.gc)
+        let (parts, index) = self.webgl_part_index(object, at)?;
+        parts.get(self.gc, index)?.object.get(self.gc)
     }
 
-    pub fn set_webgl_program(
+    /// `object` has `part` at `at`, and nothing else there.
+    pub fn set_webgl_part(
         &self,
-        context: Gc<'gc, WebGlRenderingContext>,
-        program: Option<Gc<'gc, WebGlObject>>,
+        object: Gc<'gc, WebGlObject>,
+        at: u32,
+        part: Option<Gc<'gc, WebGlObject>>,
     ) {
-        context.program.set(self.gc, program);
-    }
-
-    /// The shaders of `program`, that of its vertices first.
-    pub fn webgl_shaders(
-        &self,
-        program: Gc<'gc, WebGlObject>,
-    ) -> impl Iterator<Item = Gc<'gc, WebGlObject>> + use<'gc> {
-        let shaders = [&program.vertex_shader, &program.fragment_shader];
-        shaders
-            .map(|shader| shader.get(self.gc))
-            .into_iter()
-            .flatten()
-    }
-
-    /// `program` has `shader`, which is one. Whether it had none of its kind before.
-    pub fn add_webgl_shader(
-        &self,
-        program: Gc<'gc, WebGlObject>,
-        shader: Gc<'gc, WebGlObject>,
-    ) -> bool {
-        let of_its_kind = self.webgl_shader_of_kind(program, shader);
-        let has_none = of_its_kind.get(self.gc).is_none();
-        if has_none {
-            of_its_kind.set(self.gc, Some(shader));
+        if let Some((parts, index)) = self.webgl_part_index(object, at) {
+            parts.remove(self.gc, index);
         }
-        has_none
+        let Some(part) = part else {
+            return;
+        };
+        let parts = object.parts.get(self.gc).unwrap_or_else(|| {
+            // As many as a program has.
+            let parts = HeapVector::new(self.gc, 2);
+            object.parts.set(self.gc, Some(parts));
+            parts
+        });
+        let part = WebGlPartInit {
+            at,
+            object: Some(part),
+        };
+        parts.push(self.gc, self.gc.alloc_in(&sites::OTHER, part));
     }
 
-    /// `program` doesn't have `shader` any more. Whether it had it.
-    pub fn remove_webgl_shader(
+    /// Where the list of what `object` has has that at `at`.
+    fn webgl_part_index(
         &self,
-        program: Gc<'gc, WebGlObject>,
-        shader: Gc<'gc, WebGlObject>,
-    ) -> bool {
-        let of_its_kind = self.webgl_shader_of_kind(program, shader);
-        let has_it = of_its_kind
-            .get(self.gc)
-            .is_some_and(|its| Gc::ptr_eq(its, shader));
-        if has_it {
-            of_its_kind.set(self.gc, None);
-        }
-        has_it
-    }
-
-    /// Where `program` has a shader of the kind that `shader` is.
-    fn webgl_shader_of_kind(
-        &self,
-        program: Gc<'gc, WebGlObject>,
-        shader: Gc<'gc, WebGlObject>,
-    ) -> &'gc Member<WebGlObject> {
-        let program = program.into_ref();
-        match self.webgl_object_kind(shader) {
-            WebGlObjectKind::Shader(shader) if shader.kind() == webgl::gl::VERTEX_SHADER => {
-                &program.vertex_shader
-            }
-            _ => &program.fragment_shader,
-        }
-    }
-
-    /// `program`, which is gone, has no shaders any more: those it had.
-    pub fn take_webgl_shaders(
-        &self,
-        program: Gc<'gc, WebGlObject>,
-    ) -> impl Iterator<Item = Gc<'gc, WebGlObject>> + use<'gc> {
-        let shaders = self.webgl_shaders(program);
-        program.vertex_shader.set(self.gc, None);
-        program.fragment_shader.set(self.gc, None);
-        shaders
+        object: Gc<'gc, WebGlObject>,
+        at: u32,
+    ) -> Option<(Gc<'gc, HeapVector<WebGlPart>>, usize)> {
+        let parts = object.parts.get(self.gc)?;
+        let is_there = |index: &usize| parts.get(self.gc, *index).is_some_and(|part| part.at == at);
+        Some((parts, (0..parts.len()).find(is_there)?))
     }
 
     pub fn create_webgl_uniform_location(
@@ -467,13 +547,27 @@ impl<'gc> Cx<'_, 'gc> {
     }
 }
 
-fn webgl_buffer<'gc>(
+fn webgl_binding<'gc>(
     context: Gc<'gc, WebGlRenderingContext>,
-    target: WebGlBufferTarget,
+    at: WebGlBinding,
 ) -> &'gc Member<WebGlObject> {
     let context = context.into_ref();
+    match at {
+        WebGlBinding::ArrayBuffer => &context.array_buffer,
+        WebGlBinding::ElementArrayBuffer => &context.element_array_buffer,
+        WebGlBinding::Framebuffer => &context.framebuffer,
+        WebGlBinding::Program => &context.program,
+        WebGlBinding::Renderbuffer => &context.renderbuffer,
+    }
+}
+
+fn webgl_unit_texture<'gc>(
+    unit: Gc<'gc, WebGlTextureUnit>,
+    target: WebGlTextureTarget,
+) -> &'gc Member<WebGlObject> {
+    let unit = unit.into_ref();
     match target {
-        WebGlBufferTarget::Array => &context.array_buffer,
-        WebGlBufferTarget::ElementArray => &context.element_array_buffer,
+        WebGlTextureTarget::Flat => &unit.flat,
+        WebGlTextureTarget::Cube => &unit.cube,
     }
 }

@@ -2407,6 +2407,13 @@ impl<'s, K: InfoKind<'s>> Front for InfoFront<'s, K> {
         self.with_scoped(|scoped| scoped.number_list_arg(index))
     }
 
+    fn pixel_array_arg(
+        &mut self,
+        index: usize,
+    ) -> Option<dom_api::typed::PixelArray<v8::Local<'s, v8::Value>>> {
+        self.with_scoped(|scoped| scoped.pixel_array_arg(index))
+    }
+
     fn font_face_source_arg(
         &mut self,
         index: usize,
@@ -2516,6 +2523,10 @@ impl<'s, K: InfoKind<'s>> Front for InfoFront<'s, K> {
 
     fn finish_form_data_values(&mut self, values: Vec<dom_api::typed::PendingFormDataValue>) {
         self.with_scoped(|scoped| scoped.finish_form_data_values(values));
+    }
+
+    fn finish_read_pixels(&mut self, pixels: Vec<dom_api::typed::ReadPixels>) {
+        self.with_scoped(|scoped| scoped.finish_read_pixels(pixels));
     }
 
     fn finish_encode_into(&mut self, result: dom_api::typed::EncodeIntoResult) {

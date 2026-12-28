@@ -3,15 +3,16 @@
 //! process at the end of the task; what it asks is waited for, if it isn't known here.
 
 use dom::{
-    NodeRef, WebGlActiveInfo, WebGlBufferTarget, WebGlObject, WebGlObjectKind,
-    WebGlRenderingContext, WebGlShaderPrecisionFormat, WebGlUniformLocation,
+    NodeRef, WebGlActiveInfo, WebGlBinding, WebGlObject, WebGlObjectKind, WebGlRenderingContext,
+    WebGlShaderPrecisionFormat, WebGlTextureTarget, WebGlUniformLocation,
 };
 use elise::Gc;
 use gfx::Size;
 use webgl::gl;
-use webgl::object::{Buffer, Program, Shader};
+use webgl::object::{Buffer, Framebuffer, Program, Renderbuffer, Shader, Texture};
 use webgl::{
-    ActiveInfo, Attributes, Command, Parameter, Plain, PowerPreference, UniformKind, WebGlVersion,
+    ActiveInfo, Area, ArrayKind, Attributes, Command, Image, Parameter, Plain, PowerPreference,
+    ReadPixels, UniformKind, WebGlVersion,
 };
 
 use crate::interfaces::{CanvasContextCreationAttributes, WebGLContextAttributes};
@@ -76,35 +77,39 @@ fn attributes(options: &CanvasContextCreationAttributes) -> Result<Attributes, A
 
 const CHECKED: &str = "an argument's interface was checked";
 
-fn buffer_of<'gc>(cx: &ApiCx<'_, 'gc>, object: Object<'gc>) -> &'gc Buffer {
-    match cx.webgl_object_kind(object) {
-        WebGlObjectKind::Buffer(buffer) => buffer,
-        _ => unreachable!("{CHECKED}"),
-    }
+macro_rules! checked {
+    ($($name:ident is $kind:ident;)*) => {$(
+        fn $name<'gc>(cx: &ApiCx<'_, 'gc>, object: Object<'gc>) -> &'gc $kind {
+            match cx.webgl_object_kind(object) {
+                WebGlObjectKind::$kind(object) => object,
+                _ => unreachable!("{CHECKED}"),
+            }
+        }
+    )*};
 }
 
-fn shader_of<'gc>(cx: &ApiCx<'_, 'gc>, object: Object<'gc>) -> &'gc Shader {
-    match cx.webgl_object_kind(object) {
-        WebGlObjectKind::Shader(shader) => shader,
-        _ => unreachable!("{CHECKED}"),
-    }
-}
-
-fn program_of<'gc>(cx: &ApiCx<'_, 'gc>, object: Object<'gc>) -> &'gc Program {
-    match cx.webgl_object_kind(object) {
-        WebGlObjectKind::Program(program) => program,
-        _ => unreachable!("{CHECKED}"),
-    }
+checked! {
+    buffer_of is Buffer;
+    framebuffer_of is Framebuffer;
+    program_of is Program;
+    renderbuffer_of is Renderbuffer;
+    shader_of is Shader;
+    texture_of is Texture;
 }
 
 fn run<'gc>(cx: &ApiCx<'_, 'gc>, this: Context<'gc>, command: &Command<'_>) {
     cx.with_webgl(this, |context| context.run(command));
 }
 
-/// As [`run`], a command that may draw on the canvas: the page's next frame shows it.
+/// As [`run`], a command that draws: if on the canvas, the page's next frame shows it.
 fn draw<'gc>(cx: &ApiCx<'_, 'gc>, this: Context<'gc>, command: &Command<'_>) {
-    run(cx, this, command);
-    cx.webgl_drew(this);
+    let is_on_canvas = cx.with_webgl(this, |context| {
+        context.run(command);
+        context.draws_on_canvas()
+    });
+    if is_on_canvas {
+        cx.webgl_drew(this);
+    }
 }
 
 fn fail<'gc>(cx: &ApiCx<'_, 'gc>, this: Context<'gc>, error: u32) {
@@ -209,15 +214,29 @@ pub(crate) fn get_parameter<'gc>(
     name: u32,
 ) -> Result<WebGlParameterRet<'gc>, ApiError> {
     let bound = match name {
-        gl::ARRAY_BUFFER_BINDING => cx.webgl_buffer(this, WebGlBufferTarget::Array),
-        gl::ELEMENT_ARRAY_BUFFER_BINDING => cx.webgl_buffer(this, WebGlBufferTarget::ElementArray),
-        gl::CURRENT_PROGRAM => cx.webgl_program(this),
+        gl::ARRAY_BUFFER_BINDING => cx.webgl_bound(this, WebGlBinding::ArrayBuffer),
+        gl::ELEMENT_ARRAY_BUFFER_BINDING => cx.webgl_bound(this, WebGlBinding::ElementArrayBuffer),
+        gl::CURRENT_PROGRAM => cx.webgl_bound(this, WebGlBinding::Program),
+        gl::FRAMEBUFFER_BINDING => cx.webgl_bound(this, WebGlBinding::Framebuffer),
+        gl::RENDERBUFFER_BINDING => cx.webgl_bound(this, WebGlBinding::Renderbuffer),
+        gl::TEXTURE_BINDING_2D => bound_texture(cx, this, WebGlTextureTarget::Flat),
+        gl::TEXTURE_BINDING_CUBE_MAP => bound_texture(cx, this, WebGlTextureTarget::Cube),
         _ => {
             let parameter = cx.with_webgl(this, |context| context.parameter(name));
             return Ok(WebGlParameterRet::Value(parameter));
         }
     };
     Ok(object_or_null(cx, this, bound))
+}
+
+/// That of the unit that is active.
+fn bound_texture<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    this: Context<'gc>,
+    target: WebGlTextureTarget,
+) -> Option<Object<'gc>> {
+    let unit = cx.with_webgl(this, |context| context.active_unit());
+    cx.webgl_texture(this, unit, target)
 }
 
 /// `object`, which `this` uses, for a page that asks what that is.
@@ -332,7 +351,7 @@ pub(crate) fn delete_buffer<'gc>(
     if let Some(object) = buffer {
         let buffer = buffer_of(cx, object);
         if cx.with_webgl(this, |context| context.delete_buffer(buffer)) {
-            cx.unbind_webgl_buffer(this, object);
+            cx.unbind_webgl_object(this, object);
         }
     }
     Ok(())
@@ -358,10 +377,10 @@ pub(crate) fn bind_buffer<'gc>(
     let buffer = object.map(|object| buffer_of(cx, object));
     if cx.with_webgl(this, |context| context.bind_buffer(target, buffer)) {
         let target = match target {
-            gl::ARRAY_BUFFER => WebGlBufferTarget::Array,
-            _ => WebGlBufferTarget::ElementArray,
+            gl::ARRAY_BUFFER => WebGlBinding::ArrayBuffer,
+            _ => WebGlBinding::ElementArrayBuffer,
         };
-        cx.set_webgl_buffer(this, target, object);
+        cx.set_webgl_bound(this, target, object);
     }
     Ok(())
 }
@@ -416,7 +435,7 @@ pub(crate) fn vertex_attrib_pointer<'gc>(
     let Some(offset) = offset else {
         return Ok(());
     };
-    let buffer = cx.webgl_buffer(this, WebGlBufferTarget::Array);
+    let buffer = cx.webgl_bound(this, WebGlBinding::ArrayBuffer);
     // OpenGL would take it for an address.
     if buffer.is_none() && offset != 0 {
         fail(cx, this, gl::INVALID_OPERATION);
@@ -585,10 +604,12 @@ fn set_uniform<'gc, T: bytemuck::NoUninit>(
     let Some(location) = location else {
         return;
     };
-    let at = cx.webgl_program(this).and_then(|program| {
-        let location = cx.webgl_uniform_location(location, program)?;
-        Some((program_of(cx, program), location))
-    });
+    let at = cx
+        .webgl_bound(this, WebGlBinding::Program)
+        .and_then(|program| {
+            let location = cx.webgl_uniform_location(location, program)?;
+            Some((program_of(cx, program), location))
+        });
     let Some((program, location)) = at else {
         return fail(cx, this, gl::INVALID_OPERATION);
     };
@@ -818,11 +839,23 @@ pub(crate) fn delete_program<'gc>(
     Ok(())
 }
 
+/// Those of `program`, that of its vertices first.
+fn shaders<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    program: Object<'gc>,
+) -> impl Iterator<Item = Object<'gc>> + use<'gc> {
+    [gl::VERTEX_SHADER, gl::FRAGMENT_SHADER]
+        .map(|kind| cx.webgl_part(program, kind))
+        .into_iter()
+        .flatten()
+}
+
 /// `program` may be no more: its shaders aren't its then.
 fn release_shaders<'gc>(cx: &ApiCx<'_, 'gc>, this: Context<'gc>, program: Object<'gc>) {
     if program_of(cx, program).is_gone() {
-        for shader in cx.take_webgl_shaders(program) {
-            let shader = shader_of(cx, shader);
+        for object in shaders(cx, program) {
+            let shader = shader_of(cx, object);
+            cx.set_webgl_part(program, shader.kind(), None);
             cx.with_webgl(this, |context| context.release_shader(shader));
         }
     }
@@ -853,7 +886,8 @@ pub(crate) fn attach_shader<'gc>(
     if !may_use {
         return Ok(());
     }
-    if cx.add_webgl_shader(program_object, shader_object) {
+    if cx.webgl_part(program_object, shader.kind()).is_none() {
+        cx.set_webgl_part(program_object, shader.kind(), Some(shader_object));
         cx.with_webgl(this, |context| context.attach_shader(program, shader));
     } else {
         fail(cx, this, gl::INVALID_OPERATION);
@@ -875,7 +909,9 @@ pub(crate) fn detach_shader<'gc>(
     if !may_use {
         return Ok(());
     }
-    if cx.remove_webgl_shader(program_object, shader_object) {
+    let its = cx.webgl_part(program_object, shader.kind());
+    if its.is_some_and(|its| Gc::ptr_eq(its, shader_object)) {
+        cx.set_webgl_part(program_object, shader.kind(), None);
         cx.with_webgl(this, |context| context.detach_shader(program, shader));
     } else {
         fail(cx, this, gl::INVALID_OPERATION);
@@ -890,7 +926,7 @@ pub(crate) fn get_attached_shaders<'gc>(
 ) -> Result<Option<Vec<Object<'gc>>>, ApiError> {
     let program = program_of(cx, object);
     let may_use = cx.with_webgl(this, |context| context.may_use_program(program));
-    Ok(may_use.then(|| cx.webgl_shaders(object).collect()))
+    Ok(may_use.then(|| shaders(cx, object).collect()))
 }
 
 pub(crate) fn link_program<'gc>(
@@ -918,10 +954,10 @@ pub(crate) fn use_program<'gc>(
     this: Context<'gc>,
     object: Option<Object<'gc>>,
 ) -> Result<(), ApiError> {
-    let before = cx.webgl_program(this);
+    let before = cx.webgl_bound(this, WebGlBinding::Program);
     let [new, old] = [object, before].map(|object| object.map(|object| program_of(cx, object)));
     if cx.with_webgl(this, |context| context.use_program(new, old)) {
-        cx.set_webgl_program(this, object);
+        cx.set_webgl_bound(this, WebGlBinding::Program, object);
         if let Some(before) = before {
             release_shaders(cx, this, before);
         }
@@ -936,7 +972,7 @@ pub(crate) fn get_program_parameter<'gc>(
     name: u32,
 ) -> Result<WebGlParameterRet<'gc>, ApiError> {
     let program = program_of(cx, object);
-    let shaders = i32::try_from(cx.webgl_shaders(object).count()).unwrap_or(i32::MAX);
+    let shaders = i32::try_from(shaders(cx, object).count()).unwrap_or(i32::MAX);
     let parameter = cx.with_webgl(this, |context| {
         context.program_parameter(program, name, shaders)
     });
@@ -999,4 +1035,393 @@ pub(crate) fn get_active_uniform<'gc>(
     let program = program_of(cx, program);
     let info = cx.with_webgl(this, |context| context.active_uniform(program, index));
     Ok(info.map(|info| cx.create_webgl_active_info(info)))
+}
+
+// Textures.
+
+pub(crate) fn create_texture<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    this: Context<'gc>,
+) -> Result<Option<Object<'gc>>, ApiError> {
+    let texture = cx.with_webgl(this, webgl::Context::create_texture);
+    Ok(texture.map(|texture| cx.create_webgl_object(WebGlObjectKind::Texture(texture))))
+}
+
+pub(crate) fn delete_texture<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    this: Context<'gc>,
+    texture: Option<Object<'gc>>,
+) -> Result<(), ApiError> {
+    if let Some(object) = texture {
+        let texture = texture_of(cx, object);
+        if cx.with_webgl(this, |context| context.delete_texture(texture)) {
+            cx.unbind_webgl_object(this, object);
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn is_texture<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    this: Context<'gc>,
+    texture: Option<Object<'gc>>,
+) -> Result<bool, ApiError> {
+    Ok(texture.is_some_and(|texture| {
+        let texture = texture_of(cx, texture);
+        cx.with_webgl(this, |context| context.is_texture(texture))
+    }))
+}
+
+pub(crate) fn bind_texture<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    this: Context<'gc>,
+    target: u32,
+    object: Option<Object<'gc>>,
+) -> Result<(), ApiError> {
+    let texture = object.map(|object| texture_of(cx, object));
+    let unit = cx.with_webgl(this, |context| {
+        let is_bound = context.bind_texture(target, texture);
+        is_bound.then(|| context.active_unit())
+    });
+    if let Some(unit) = unit {
+        let target = match target {
+            gl::TEXTURE_2D => WebGlTextureTarget::Flat,
+            _ => WebGlTextureTarget::Cube,
+        };
+        cx.set_webgl_texture(this, unit, target, object);
+    }
+    Ok(())
+}
+
+pub(crate) fn pixel_store_i<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    this: Context<'gc>,
+    name: u32,
+    value: i32,
+) -> Result<(), ApiError> {
+    cx.with_webgl(this, |context| context.pixel_store(name, value));
+    Ok(())
+}
+
+pub(crate) fn get_tex_parameter<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    this: Context<'gc>,
+    target: u32,
+    name: u32,
+) -> Result<WebGlParameterRet<'gc>, ApiError> {
+    let parameter = cx.with_webgl(this, |context| context.tex_parameter(target, name));
+    Ok(WebGlParameterRet::Value(parameter))
+}
+
+#[expect(clippy::too_many_arguments, reason = "WebGL's")]
+pub(crate) fn tex_image_2d<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    this: Context<'gc>,
+    target: u32,
+    level: i32,
+    internal_format: i32,
+    width: i32,
+    height: i32,
+    border: i32,
+    format: u32,
+    kind: u32,
+    pixels: Option<(ArrayKind, Vec<u8>)>,
+) -> Result<(), ApiError> {
+    let image = Image {
+        target,
+        level,
+        width,
+        height,
+        format,
+        kind,
+    };
+    let pixels = pixels.as_ref().map(|(kind, bytes)| (*kind, &bytes[..]));
+    cx.with_webgl(this, |context| {
+        context.tex_image_2d(image, internal_format, border, pixels);
+    });
+    Ok(())
+}
+
+#[expect(clippy::too_many_arguments, reason = "WebGL's")]
+pub(crate) fn tex_sub_image_2d<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    this: Context<'gc>,
+    target: u32,
+    level: i32,
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+    format: u32,
+    kind: u32,
+    pixels: Option<(ArrayKind, Vec<u8>)>,
+) -> Result<(), ApiError> {
+    let image = Image {
+        target,
+        level,
+        width,
+        height,
+        format,
+        kind,
+    };
+    let pixels = pixels.as_ref().map(|(kind, bytes)| (*kind, &bytes[..]));
+    cx.with_webgl(this, |context| {
+        context.tex_sub_image_2d(image, [x, y], pixels)
+    });
+    Ok(())
+}
+
+#[expect(clippy::too_many_arguments, reason = "WebGL's")]
+pub(crate) fn copy_tex_image_2d<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    this: Context<'gc>,
+    target: u32,
+    level: i32,
+    internal_format: u32,
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+    border: i32,
+) -> Result<(), ApiError> {
+    cx.with_webgl(this, |context| {
+        context.copy_tex_image_2d(target, level, internal_format, x, y, width, height, border);
+    });
+    Ok(())
+}
+
+#[expect(clippy::too_many_arguments, reason = "WebGL's")]
+pub(crate) fn copy_tex_sub_image_2d<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    this: Context<'gc>,
+    target: u32,
+    level: i32,
+    to_x: i32,
+    to_y: i32,
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+) -> Result<(), ApiError> {
+    cx.with_webgl(this, |context| {
+        context.copy_tex_sub_image_2d(target, level, to_x, to_y, x, y, width, height);
+    });
+    Ok(())
+}
+
+// What is drawn to instead of the canvas, and reading what is drawn.
+
+pub(crate) fn create_framebuffer<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    this: Context<'gc>,
+) -> Result<Option<Object<'gc>>, ApiError> {
+    let framebuffer = cx.with_webgl(this, webgl::Context::create_framebuffer);
+    let kind = framebuffer.map(WebGlObjectKind::Framebuffer);
+    Ok(kind.map(|kind| cx.create_webgl_object(kind)))
+}
+
+pub(crate) fn delete_framebuffer<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    this: Context<'gc>,
+    framebuffer: Option<Object<'gc>>,
+) -> Result<(), ApiError> {
+    if let Some(object) = framebuffer {
+        let framebuffer = framebuffer_of(cx, object);
+        if cx.with_webgl(this, |context| context.delete_framebuffer(framebuffer)) {
+            cx.unbind_webgl_object(this, object);
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn is_framebuffer<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    this: Context<'gc>,
+    framebuffer: Option<Object<'gc>>,
+) -> Result<bool, ApiError> {
+    Ok(framebuffer.is_some_and(|framebuffer| {
+        let framebuffer = framebuffer_of(cx, framebuffer);
+        cx.with_webgl(this, |context| context.is_framebuffer(framebuffer))
+    }))
+}
+
+pub(crate) fn bind_framebuffer<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    this: Context<'gc>,
+    target: u32,
+    object: Option<Object<'gc>>,
+) -> Result<(), ApiError> {
+    let framebuffer = object.map(|object| framebuffer_of(cx, object));
+    if cx.with_webgl(this, |context| {
+        context.bind_framebuffer(target, framebuffer)
+    }) {
+        cx.set_webgl_bound(this, WebGlBinding::Framebuffer, object);
+    }
+    Ok(())
+}
+
+pub(crate) fn check_framebuffer_status<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    this: Context<'gc>,
+    target: u32,
+) -> Result<u32, ApiError> {
+    Ok(cx.with_webgl(this, |context| context.framebuffer_status(target)))
+}
+
+pub(crate) fn framebuffer_renderbuffer<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    this: Context<'gc>,
+    target: u32,
+    attachment: u32,
+    renderbuffer_target: u32,
+    object: Option<Object<'gc>>,
+) -> Result<(), ApiError> {
+    let renderbuffer = object.map(|object| renderbuffer_of(cx, object));
+    let is_attached = cx.with_webgl(this, |context| {
+        context.framebuffer_renderbuffer(target, attachment, renderbuffer_target, renderbuffer)
+    });
+    if is_attached {
+        attach(cx, this, attachment, object);
+    }
+    Ok(())
+}
+
+pub(crate) fn framebuffer_texture_2d<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    this: Context<'gc>,
+    target: u32,
+    attachment: u32,
+    texture_target: u32,
+    object: Option<Object<'gc>>,
+    level: i32,
+) -> Result<(), ApiError> {
+    let texture = object.map(|object| texture_of(cx, object));
+    let is_attached = cx.with_webgl(this, |context| {
+        context.framebuffer_texture_2d(target, attachment, texture_target, texture, level)
+    });
+    if is_attached {
+        attach(cx, this, attachment, object);
+    }
+    Ok(())
+}
+
+/// The framebuffer that is bound has `object` at `attachment`.
+fn attach<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    this: Context<'gc>,
+    attachment: u32,
+    object: Option<Object<'gc>>,
+) {
+    if let Some(framebuffer) = cx.webgl_bound(this, WebGlBinding::Framebuffer) {
+        cx.set_webgl_part(framebuffer, attachment, object);
+    }
+}
+
+pub(crate) fn get_framebuffer_attachment_parameter<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    this: Context<'gc>,
+    target: u32,
+    attachment: u32,
+    name: u32,
+) -> Result<WebGlParameterRet<'gc>, ApiError> {
+    if !cx.with_webgl(this, |context| {
+        context.may_ask_of_attachment(target, attachment)
+    }) {
+        return Ok(WebGlParameterRet::Value(Parameter::None));
+    }
+    let framebuffer = cx.webgl_bound(this, WebGlBinding::Framebuffer);
+    let object = framebuffer.and_then(|framebuffer| cx.webgl_part(framebuffer, attachment));
+    if let Some(object) = object
+        && name == gl::FRAMEBUFFER_ATTACHMENT_OBJECT_NAME
+    {
+        return Ok(WebGlParameterRet::Object(object));
+    }
+    let is_texture =
+        object.map(|object| matches!(cx.webgl_object_kind(object), WebGlObjectKind::Texture(_)));
+    let parameter = cx.with_webgl(this, |context| {
+        context.attachment_parameter(attachment, name, is_texture)
+    });
+    Ok(WebGlParameterRet::Value(parameter))
+}
+
+pub(crate) fn create_renderbuffer<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    this: Context<'gc>,
+) -> Result<Option<Object<'gc>>, ApiError> {
+    let renderbuffer = cx.with_webgl(this, webgl::Context::create_renderbuffer);
+    let kind = renderbuffer.map(WebGlObjectKind::Renderbuffer);
+    Ok(kind.map(|kind| cx.create_webgl_object(kind)))
+}
+
+pub(crate) fn delete_renderbuffer<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    this: Context<'gc>,
+    renderbuffer: Option<Object<'gc>>,
+) -> Result<(), ApiError> {
+    if let Some(object) = renderbuffer {
+        let renderbuffer = renderbuffer_of(cx, object);
+        if cx.with_webgl(this, |context| context.delete_renderbuffer(renderbuffer)) {
+            cx.unbind_webgl_object(this, object);
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn is_renderbuffer<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    this: Context<'gc>,
+    renderbuffer: Option<Object<'gc>>,
+) -> Result<bool, ApiError> {
+    Ok(renderbuffer.is_some_and(|renderbuffer| {
+        let renderbuffer = renderbuffer_of(cx, renderbuffer);
+        cx.with_webgl(this, |context| context.is_renderbuffer(renderbuffer))
+    }))
+}
+
+pub(crate) fn bind_renderbuffer<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    this: Context<'gc>,
+    target: u32,
+    object: Option<Object<'gc>>,
+) -> Result<(), ApiError> {
+    let renderbuffer = object.map(|object| renderbuffer_of(cx, object));
+    if cx.with_webgl(this, |context| {
+        context.bind_renderbuffer(target, renderbuffer)
+    }) {
+        cx.set_webgl_bound(this, WebGlBinding::Renderbuffer, object);
+    }
+    Ok(())
+}
+
+pub(crate) fn get_renderbuffer_parameter<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    this: Context<'gc>,
+    target: u32,
+    name: u32,
+) -> Result<WebGlParameterRet<'gc>, ApiError> {
+    let parameter = cx.with_webgl(this, |context| context.renderbuffer_parameter(target, name));
+    Ok(WebGlParameterRet::Value(parameter))
+}
+
+#[expect(clippy::too_many_arguments, reason = "WebGL's")]
+pub(crate) fn read_pixels<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    this: Context<'gc>,
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+    format: u32,
+    kind: u32,
+    array: Option<(ArrayKind, usize)>,
+) -> Result<Vec<ReadPixels>, ApiError> {
+    let area = Area {
+        x,
+        y,
+        width,
+        height,
+        format,
+        kind,
+    };
+    Ok(cx.with_webgl(this, |context| context.read_pixels(area, array)))
 }

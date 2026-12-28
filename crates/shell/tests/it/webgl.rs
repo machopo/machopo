@@ -103,6 +103,36 @@ fn a_page_draws_with_webgl() {
     }
 }
 
+/// A picture that takes several messages each way, upside down.
+#[test]
+fn a_page_reads_the_pixels_that_it_gave_a_texture() {
+    const READS: &str = r#"
+        const gl = document.createElement('canvas').getContext('webgl');
+        const side = 1500, row = 4 * side;
+        const given = Uint8Array.from({ length: row * side }, (_, i) => i * 7 ^ i >> 10);
+        const flat = gl.TEXTURE_2D;
+        const texture = gl.createTexture();
+        gl.bindTexture(flat, texture);
+        gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, true);
+        gl.texImage2D(flat, 0, gl.RGBA, side, side, 0, gl.RGBA, gl.UNSIGNED_BYTE, given);
+        gl.bindFramebuffer(gl.FRAMEBUFFER, gl.createFramebuffer());
+        gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, flat, texture, 0);
+        const complete = gl.checkFramebufferStatus(gl.FRAMEBUFFER) === gl.FRAMEBUFFER_COMPLETE;
+        const read = new Uint8Array(row * side);
+        gl.readPixels(0, 0, side, side, gl.RGBA, gl.UNSIGNED_BYTE, read);
+        const wrong = read.findIndex((byte, i) =>
+            byte !== given[(side - 1 - Math.floor(i / row)) * row + i % row]);
+        return [complete, wrong, gl.getError()];
+    "#;
+    let server = server(&[("/", Route::ok("text/html", "<!DOCTYPE html>"))]);
+    let mut browser = Browser::start_with_args_and_env(&[GPU_PROCESS, "--webgl=any"], &[]);
+    let session = browser.attach();
+    browser.navigate(&session, &server.url("/"));
+    let said = script(&mut browser, &session, READS, json!([])).unwrap();
+    assert_eq!(said, json!([true, -1, 0]));
+    assert!(browser.end().success());
+}
+
 /// The color at each of `points` of what the tab shows, as its next frame has it.
 fn seen<const N: usize>(
     browser: &mut Browser,

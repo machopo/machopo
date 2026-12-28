@@ -37,6 +37,7 @@ use crate::exception::ApiError;
 /// One of `roundRect`'s radii as a front end reads it
 /// (`Front::round_rect_radii_arg`).
 pub use canvas::path::Radius;
+pub use webgl::{ArrayKind, ReadPixels};
 
 /// What a front end's arguments are as its engine holds them, out of an
 /// operation and in one alike.
@@ -1109,6 +1110,13 @@ pub trait Front: DictFront {
         let _ = index;
         unreachable!("a front end binding a member taking a list of numbers reads it")
     }
+    /// Argument `index`, which is neither null nor undefined, as an `[AllowShared]
+    /// ArrayBufferView` that pixels are in, kept by the front end (WebGL's).
+    fn pixel_array_arg(&mut self, index: usize) -> Option<PixelArray<Self::Any>> {
+        const { assert!(Self::STUBS, "a front end with no stubs reaches one") };
+        let _ = index;
+        unreachable!("a front end binding a member taking an array of pixels reads it")
+    }
     /// Argument `index` as `(CSSOMString or BufferSource)` for `new FontFace`:
     /// buffer objects are validated as fixed, unshared `BufferSource` without
     /// copying bytes yet; all other values convert via WebIDL `ToString`.
@@ -2006,6 +2014,13 @@ pub trait Front: DictFront {
         const { assert!(Self::STUBS, "a front end with no stubs reaches one") };
         let _ = result;
         unreachable!("a front end binding `TextEncoder.encodeInto` writes its destination")
+    }
+    /// Writes these into the array that [`pixel_array_arg`](Self::pixel_array_arg) took of
+    /// the argument [`ReadIntoArray::ARRAY`].
+    fn finish_read_pixels(&mut self, pixels: Vec<ReadPixels>) {
+        const { assert!(Self::STUBS, "a front end with no stubs reaches one") };
+        let _ = pixels;
+        unreachable!("a front end binding `WebGLRenderingContext.readPixels` writes its array")
     }
     /// `payload` deserialized in the receiver's realm, its ports these
     /// objects (`structuredClone()`'s); a `DataCloneError` if it can't be.
@@ -6884,6 +6899,89 @@ impl ArgType for BufferDataOrSize {
     }
 }
 
+/// An array that a page has pixels in, or wants them in, as the front end took it: its
+/// bytes are read once all arguments are converted.
+pub struct PixelArray<A> {
+    pub array: A,
+    pub kind: ArrayKind,
+    pub byte_length: usize,
+}
+
+/// `[AllowShared] ArrayBufferView?` of pixels: the bytes that are in it.
+pub struct PixelSource;
+
+impl ArgType for PixelSource {
+    const DESC: TypeDesc = TypeDesc::Any;
+    type Taken<T: FrontTypes> = Option<PixelArray<T::Any>>;
+    type Param<'a, 'gc, T: FrontTypes + 'a> = Option<(ArrayKind, Vec<u8>)>;
+
+    fn take<F: Front>(front: &mut F, index: usize) -> Option<Option<PixelArray<F::Any>>> {
+        if front.is_null_or_undefined(index) {
+            return Some(None);
+        }
+        front.pixel_array_arg(index).map(Some)
+    }
+
+    fn param<'a, 'gc, O: OpFront + 'a>(
+        op: &mut O,
+        _: &ApiCx<'_, 'gc>,
+        taken: &'a Option<PixelArray<O::Any>>,
+        _: usize,
+    ) -> Result<Option<(ArrayKind, Vec<u8>)>, ApiError> {
+        let copy = |taken: &PixelArray<O::Any>| (taken.kind, op.copy_buffer_source(taken.array));
+        Ok(taken.as_ref().map(copy))
+    }
+}
+
+/// The same for pixels to be written into it ([`ReadIntoArray`]): how long it is.
+pub struct PixelDestination;
+
+impl ArgType for PixelDestination {
+    const DESC: TypeDesc = TypeDesc::Any;
+    type Taken<T: FrontTypes> = Option<PixelArray<T::Any>>;
+    type Param<'a, 'gc, T: FrontTypes + 'a> = Option<(ArrayKind, usize)>;
+
+    fn take<F: Front>(front: &mut F, index: usize) -> Option<Option<PixelArray<F::Any>>> {
+        PixelSource::take(front, index)
+    }
+
+    fn param<'a, 'gc, O: OpFront + 'a>(
+        _: &mut O,
+        _: &ApiCx<'_, 'gc>,
+        taken: &'a Option<PixelArray<O::Any>>,
+        _: usize,
+    ) -> Result<Option<(ArrayKind, usize)>, ApiError> {
+        Ok(taken.as_ref().map(|taken| (taken.kind, taken.byte_length)))
+    }
+}
+
+/// `undefined`, once the pixels are in the array that the member got.
+pub struct ReadIntoArray;
+
+impl ReadIntoArray {
+    /// Which argument that is.
+    pub const ARRAY: usize = 6;
+}
+
+impl RetType for ReadIntoArray {
+    const DESC: TypeDesc = TypeDesc::Any;
+    type Ret<'gc> = Vec<ReadPixels>;
+    no_prepared!();
+    type Pending<F: FrontTypes> = Vec<ReadPixels>;
+
+    fn give<'gc, O: OpFront>(
+        _: &mut O,
+        _: &ApiCx<'_, 'gc>,
+        pixels: Vec<ReadPixels>,
+    ) -> Vec<ReadPixels> {
+        pixels
+    }
+
+    fn finish<F: Front>(front: &mut F, pixels: Vec<ReadPixels>) {
+        front.finish_read_pixels(pixels);
+    }
+}
+
 /// WebGL's `Float32List` and `Int32List`: `([AllowShared] Float32Array or
 /// sequence<GLfloat>)`, and the same of `Int32Array` and `GLint`.
 pub struct NumberList<T>(PhantomData<T>);
@@ -9148,10 +9246,16 @@ macro_rules! webgl_objects {
 webgl_objects! {
     /// `WebGLBuffer`'s.
     WebGlBufferObject is Buffer;
+    /// `WebGLFramebuffer`'s.
+    WebGlFramebufferObject is Framebuffer;
     /// `WebGLProgram`'s.
     WebGlProgramObject is Program;
+    /// `WebGLRenderbuffer`'s.
+    WebGlRenderbufferObject is Renderbuffer;
     /// `WebGLShader`'s.
     WebGlShaderObject is Shader;
+    /// `WebGLTexture`'s.
+    WebGlTextureObject is Texture;
 }
 
 impl ObjectType for dom::WebGlUniformLocation {
@@ -11932,11 +12036,20 @@ pub fn interface_of<'gc>(cx: &ApiCx<'_, 'gc>, object: ObjectRef<'gc>) -> usize {
             dom::WebGlObjectKind::Buffer(_) => {
                 const { crate::declare::interface_index("WebGLBuffer") }
             }
+            dom::WebGlObjectKind::Framebuffer(_) => {
+                const { crate::declare::interface_index("WebGLFramebuffer") }
+            }
             dom::WebGlObjectKind::Program(_) => {
                 const { crate::declare::interface_index("WebGLProgram") }
             }
+            dom::WebGlObjectKind::Renderbuffer(_) => {
+                const { crate::declare::interface_index("WebGLRenderbuffer") }
+            }
             dom::WebGlObjectKind::Shader(_) => {
                 const { crate::declare::interface_index("WebGLShader") }
+            }
+            dom::WebGlObjectKind::Texture(_) => {
+                const { crate::declare::interface_index("WebGLTexture") }
             }
         },
         ObjectRef::WebGlUniformLocation(_) => {

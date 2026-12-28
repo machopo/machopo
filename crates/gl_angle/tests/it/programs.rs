@@ -2,21 +2,9 @@
 
 use gl_angle::{ActiveInfo, Current, WebGl, gl};
 
-use crate::angle::{picture, program, program_of, read, triangle, with_angle};
+use crate::angle::{in_each, picture, program, program_of, read, triangle, with_angle};
 
 const BLUE: [u8; 4] = [0, 0, 255, 255];
-
-/// Has `test` done in a context of either version.
-fn in_each(test: fn(&mut Current<'_>)) {
-    with_angle(move |display| {
-        for webgl in [WebGl::One, WebGl::Two] {
-            let mut context = display.create_context(webgl).unwrap();
-            let mut gl = display.make_current(&mut context).unwrap();
-            test(&mut gl);
-            assert_eq!(gl.get_error(), gl::GL_NO_ERROR, "{webgl:?}");
-        }
-    });
-}
 
 fn location(all: &[ActiveInfo], name: &str) -> i32 {
     all.iter().find(|info| info.name == name).unwrap().location

@@ -26,5 +26,6 @@ mod draw;
 #[cfg(target_os = "macos")]
 mod metal;
 mod open;
+mod pixels;
 mod programs;
 mod refused;

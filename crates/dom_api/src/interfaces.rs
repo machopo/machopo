@@ -64,26 +64,28 @@ use crate::typed::{
     PendingPromiseOfString, PendingPromiseOfUndefined, PerformanceEntryObject,
     PerformanceMarkObject, PerformanceMeasureObject, PerformanceNavigationObject,
     PerformanceObject, PerformanceObserverCallback, PerformanceTimingObject,
-    PermissionStatusObject, PointerEventListArg, PointerEventObject, PointerEventSequence,
-    PopStateEventObject, PopoverSourceObject, PositionCallback, PositionErrorCallback,
-    PresentString, ProgressEventObject, Promise, PromiseEdge, PromiseOfAnimation, PromiseOfAny,
-    PromiseOfFontFace, PromiseOfFontFaceSet, PromiseOfFontFaces, PromiseOfUndefined,
-    PromiseRejectionEventObject, QuadJson, RadioNodeListObject, RadioNodeListOrElement,
-    ReaderError, ReaderResult, Records, RelatedTarget, RenderingContext, ReportingObserverCallback,
-    RequestInfo, ResizeObserverCallback, ResourceTimingObject, Rest, RoundRectRadii,
-    ScreenOrientationObject, SecurityPolicyViolationEventObject, Sequence, Serialized,
-    ShadowRootListArg, SharedWorkerObject, SharedWorkerOptionsArg, ShowPopoverOptionsArg,
-    SignalMember, SignalObject, Slottables, SourceBufferListObject, SourceBufferObject,
-    StaticRangeInitArg, StaticRangeListArg, StorageAreaObject, StorageEventObject, StringOrNumber,
-    StringPairs, StringSequence, Strings, SubmitEventObject, SubmitterObject, TargetObject,
-    TestReportBodyObject, TextEventObject, TextTrackListObject, TextTrackObject, TimelineArg,
-    TimerHandler, ToggleEventObject, TogglePopoverOptionsArg, ToggleSourceObject, TrackEventObject,
-    TrackObject, TransitionEventObject, U16Default302, UaBrands, UaDataValuesPromise,
-    UaLowEntropyJson, UiEventObject, Uint8ClampedArray, UnrestrictedDouble, UnrestrictedFloat,
+    PermissionStatusObject, PixelDestination, PixelSource, PointerEventListArg, PointerEventObject,
+    PointerEventSequence, PopStateEventObject, PopoverSourceObject, PositionCallback,
+    PositionErrorCallback, PresentString, ProgressEventObject, Promise, PromiseEdge,
+    PromiseOfAnimation, PromiseOfAny, PromiseOfFontFace, PromiseOfFontFaceSet, PromiseOfFontFaces,
+    PromiseOfUndefined, PromiseRejectionEventObject, QuadJson, RadioNodeListObject,
+    RadioNodeListOrElement, ReadIntoArray, ReaderError, ReaderResult, Records, RelatedTarget,
+    RenderingContext, ReportingObserverCallback, RequestInfo, ResizeObserverCallback,
+    ResourceTimingObject, Rest, RoundRectRadii, ScreenOrientationObject,
+    SecurityPolicyViolationEventObject, Sequence, Serialized, ShadowRootListArg,
+    SharedWorkerObject, SharedWorkerOptionsArg, ShowPopoverOptionsArg, SignalMember, SignalObject,
+    Slottables, SourceBufferListObject, SourceBufferObject, StaticRangeInitArg, StaticRangeListArg,
+    StorageAreaObject, StorageEventObject, StringOrNumber, StringPairs, StringSequence, Strings,
+    SubmitEventObject, SubmitterObject, TargetObject, TestReportBodyObject, TextEventObject,
+    TextTrackListObject, TextTrackObject, TimelineArg, TimerHandler, ToggleEventObject,
+    TogglePopoverOptionsArg, ToggleSourceObject, TrackEventObject, TrackObject,
+    TransitionEventObject, U16Default302, UaBrands, UaDataValuesPromise, UaLowEntropyJson,
+    UiEventObject, Uint8ClampedArray, UnrestrictedDouble, UnrestrictedFloat,
     VideoFrameRequestCallback, ViewObject, VisualViewportObject, WakeLockSentinelObject,
-    WebGlBufferObject, WebGlParameter, WebGlProgramObject, WebGlShaderObject, WebIdlFloat,
-    WebSocketObject, WebSocketProtocolsArg, WebSocketSendData, WhatToShow, WheelEventObject,
-    WindowProxy, WorkerObject, XhrEventTargetObject, XhrObject, XhrResponse, XhrUploadObject,
+    WebGlBufferObject, WebGlFramebufferObject, WebGlParameter, WebGlProgramObject,
+    WebGlRenderbufferObject, WebGlShaderObject, WebGlTextureObject, WebIdlFloat, WebSocketObject,
+    WebSocketProtocolsArg, WebSocketSendData, WhatToShow, WheelEventObject, WindowProxy,
+    WorkerObject, XhrEventTargetObject, XhrObject, XhrResponse, XhrUploadObject,
 };
 use crate::window::NavigationUrl;
 use crate::{
@@ -6170,10 +6172,15 @@ crate::declare! {
         method isContextLost() -> bool = webgl::is_context_lost;
         method getSupportedExtensions() -> Nullable<Strings> = webgl::get_supported_extensions;
         method getExtension(name: DomString) -> AlwaysNull = webgl::get_extension;
+        method activeTexture(texture: u32) = webgl::active_texture;
         method attachShader(program: WebGLProgram, shader: WebGLShader) = webgl::attach_shader;
         method bindAttribLocation(program: WebGLProgram, index: u32, name: DomString) =
             webgl::bind_attrib_location;
         method bindBuffer(target: u32, buffer: Option<WebGLBuffer>) = webgl::bind_buffer;
+        method bindFramebuffer(target: u32, framebuffer: Option<WebGLFramebuffer>) = webgl::bind_framebuffer;
+        method bindRenderbuffer(target: u32, renderbuffer: Option<WebGLRenderbuffer>) =
+            webgl::bind_renderbuffer;
+        method bindTexture(target: u32, texture: Option<WebGLTexture>) = webgl::bind_texture;
         method blendColor(
             red: UnrestrictedFloat,
             green: UnrestrictedFloat,
@@ -6187,6 +6194,7 @@ crate::declare! {
             webgl::blend_func_separate;
         method bufferData(target: u32, data: BufferDataOrSize, usage: u32) = webgl::buffer_data;
         method bufferSubData(target: u32, offset: LongLong, data: AllowSharedBufferSource) = webgl::buffer_sub_data;
+        method checkFramebufferStatus(target: u32) -> u32 = webgl::check_framebuffer_status;
         method clear(mask: u32) = webgl::clear;
         method clearColor(
             red: UnrestrictedFloat,
@@ -6198,15 +6206,41 @@ crate::declare! {
         method clearStencil(s: i32) = webgl::clear_stencil;
         method colorMask(red: bool, green: bool, blue: bool, alpha: bool) = webgl::color_mask;
         method compileShader(shader: WebGLShader) = webgl::compile_shader;
+        method copyTexImage2D(
+            target: u32,
+            level: i32,
+            internalformat: u32,
+            x: i32,
+            y: i32,
+            width: i32,
+            height: i32,
+            border: i32,
+        ) = webgl::copy_tex_image_2d;
+        method copyTexSubImage2D(
+            target: u32,
+            level: i32,
+            xoffset: i32,
+            yoffset: i32,
+            x: i32,
+            y: i32,
+            width: i32,
+            height: i32,
+        ) = webgl::copy_tex_sub_image_2d;
         // Null once the context is lost, which their types in WebGL's specification
         // don't say.
         method createBuffer() -> Option<WebGLBuffer> = webgl::create_buffer;
+        method createFramebuffer() -> Option<WebGLFramebuffer> = webgl::create_framebuffer;
         method createProgram() -> Option<WebGLProgram> = webgl::create_program;
+        method createRenderbuffer() -> Option<WebGLRenderbuffer> = webgl::create_renderbuffer;
         method createShader(r#type: u32) -> Option<WebGLShader> = webgl::create_shader;
+        method createTexture() -> Option<WebGLTexture> = webgl::create_texture;
         method cullFace(mode: u32) = webgl::cull_face;
         method deleteBuffer(buffer: Option<WebGLBuffer>) = webgl::delete_buffer;
+        method deleteFramebuffer(framebuffer: Option<WebGLFramebuffer>) = webgl::delete_framebuffer;
         method deleteProgram(program: Option<WebGLProgram>) = webgl::delete_program;
+        method deleteRenderbuffer(renderbuffer: Option<WebGLRenderbuffer>) = webgl::delete_renderbuffer;
         method deleteShader(shader: Option<WebGLShader>) = webgl::delete_shader;
+        method deleteTexture(texture: Option<WebGLTexture>) = webgl::delete_texture;
         method depthFunc(func: u32) = webgl::depth_func;
         method depthMask(flag: bool) = webgl::depth_mask;
         method depthRange(zNear: UnrestrictedFloat, zFar: UnrestrictedFloat) = webgl::depth_range;
@@ -6220,7 +6254,21 @@ crate::declare! {
         // Nobody waits for the GPU: what the page would see of it, it waits for by asking.
         method finish() = webgl::flush;
         method flush() = webgl::flush;
+        method framebufferRenderbuffer(
+            target: u32,
+            attachment: u32,
+            renderbuffertarget: u32,
+            renderbuffer: Option<WebGLRenderbuffer>,
+        ) = webgl::framebuffer_renderbuffer;
+        method framebufferTexture2D(
+            target: u32,
+            attachment: u32,
+            textarget: u32,
+            texture: Option<WebGLTexture>,
+            level: i32,
+        ) = webgl::framebuffer_texture_2d;
         method frontFace(mode: u32) = webgl::front_face;
+        method generateMipmap(target: u32) = webgl::generate_mipmap;
         method getActiveAttrib(program: WebGLProgram, index: u32) -> Option<WebGLActiveInfo> =
             webgl::get_active_attrib;
         method getActiveUniform(program: WebGLProgram, index: u32) -> Option<WebGLActiveInfo> =
@@ -6230,10 +6278,17 @@ crate::declare! {
         method getAttribLocation(program: WebGLProgram, name: DomString) -> i32 = webgl::get_attrib_location;
         method getBufferParameter(target: u32, pname: u32) -> WebGlParameter = webgl::get_buffer_parameter;
         method getError() -> u32 = webgl::get_error;
+        method getFramebufferAttachmentParameter(
+            target: u32,
+            attachment: u32,
+            pname: u32,
+        ) -> WebGlParameter = webgl::get_framebuffer_attachment_parameter;
         method getParameter(pname: u32) -> WebGlParameter = webgl::get_parameter;
         method getProgramInfoLog(program: WebGLProgram) -> Option<DomString> = webgl::get_program_info_log;
         method getProgramParameter(program: WebGLProgram, pname: u32) -> WebGlParameter =
             webgl::get_program_parameter;
+        method getRenderbufferParameter(target: u32, pname: u32) -> WebGlParameter =
+            webgl::get_renderbuffer_parameter;
         method getShaderInfoLog(shader: WebGLShader) -> Option<DomString> = webgl::get_shader_info_log;
         method getShaderParameter(shader: WebGLShader, pname: u32) -> WebGlParameter = webgl::get_shader_parameter;
         method getShaderPrecisionFormat(
@@ -6241,6 +6296,7 @@ crate::declare! {
             precisiontype: u32,
         ) -> Option<WebGLShaderPrecisionFormat> = webgl::get_shader_precision_format;
         method getShaderSource(shader: WebGLShader) -> Option<DomString> = webgl::get_shader_source;
+        method getTexParameter(target: u32, pname: u32) -> WebGlParameter = webgl::get_tex_parameter;
         method getUniform(program: WebGLProgram, location: WebGLUniformLocation) -> WebGlParameter =
             webgl::get_uniform;
         method getUniformLocation(program: WebGLProgram, name: DomString) -> Option<WebGLUniformLocation> =
@@ -6250,11 +6306,26 @@ crate::declare! {
         method hint(target: u32, mode: u32) = webgl::hint;
         method isBuffer(buffer: Option<WebGLBuffer>) -> bool = webgl::is_buffer;
         method isEnabled(cap: u32) -> bool = webgl::is_enabled;
+        method isFramebuffer(framebuffer: Option<WebGLFramebuffer>) -> bool = webgl::is_framebuffer;
         method isProgram(program: Option<WebGLProgram>) -> bool = webgl::is_program;
+        method isRenderbuffer(renderbuffer: Option<WebGLRenderbuffer>) -> bool = webgl::is_renderbuffer;
         method isShader(shader: Option<WebGLShader>) -> bool = webgl::is_shader;
+        method isTexture(texture: Option<WebGLTexture>) -> bool = webgl::is_texture;
         method lineWidth(width: UnrestrictedFloat) = webgl::line_width;
         method linkProgram(program: WebGLProgram) = webgl::link_program;
+        method pixelStorei(pname: u32, param: i32) = webgl::pixel_store_i;
         method polygonOffset(factor: UnrestrictedFloat, units: UnrestrictedFloat) = webgl::polygon_offset;
+        method readPixels(
+            x: i32,
+            y: i32,
+            width: i32,
+            height: i32,
+            format: u32,
+            r#type: u32,
+            pixels: PixelDestination,
+        ) -> ReadIntoArray = webgl::read_pixels;
+        method renderbufferStorage(target: u32, internalformat: u32, width: i32, height: i32) =
+            webgl::renderbuffer_storage;
         method sampleCoverage(value: UnrestrictedFloat, invert: bool) = webgl::sample_coverage;
         method scissor(x: i32, y: i32, width: i32, height: i32) = webgl::scissor;
         method shaderSource(shader: WebGLShader, source: DomString) = webgl::shader_source;
@@ -6266,6 +6337,30 @@ crate::declare! {
         method stencilOp(fail: u32, zfail: u32, zpass: u32) = webgl::stencil_op;
         method stencilOpSeparate(face: u32, fail: u32, zfail: u32, zpass: u32) =
             webgl::stencil_op_separate;
+        method texImage2D(
+            target: u32,
+            level: i32,
+            internalformat: i32,
+            width: i32,
+            height: i32,
+            border: i32,
+            format: u32,
+            r#type: u32,
+            pixels: PixelSource,
+        ) = webgl::tex_image_2d;
+        method texParameterf(target: u32, pname: u32, param: UnrestrictedFloat) = webgl::tex_parameter_f;
+        method texParameteri(target: u32, pname: u32, param: i32) = webgl::tex_parameter_i;
+        method texSubImage2D(
+            target: u32,
+            level: i32,
+            xoffset: i32,
+            yoffset: i32,
+            width: i32,
+            height: i32,
+            format: u32,
+            r#type: u32,
+            pixels: PixelSource,
+        ) = webgl::tex_sub_image_2d;
         method uniform1f(
             location: Option<WebGLUniformLocation>,
             x: UnrestrictedFloat,
@@ -6394,10 +6489,19 @@ crate::declare! {
     interface WebGLBuffer : WebGLObject [type = WebGlBufferObject] {}
 
     #[exposed(Window, Worker)]
+    interface WebGLFramebuffer : WebGLObject [type = WebGlFramebufferObject] {}
+
+    #[exposed(Window, Worker)]
     interface WebGLProgram : WebGLObject [type = WebGlProgramObject] {}
 
     #[exposed(Window, Worker)]
+    interface WebGLRenderbuffer : WebGLObject [type = WebGlRenderbufferObject] {}
+
+    #[exposed(Window, Worker)]
     interface WebGLShader : WebGLObject [type = WebGlShaderObject] {}
+
+    #[exposed(Window, Worker)]
+    interface WebGLTexture : WebGLObject [type = WebGlTextureObject] {}
 
     #[exposed(Window, Worker)]
     interface WebGLActiveInfo [type = dom::WebGlActiveInfo] {
