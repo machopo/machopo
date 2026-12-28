@@ -5,14 +5,13 @@
 [![Discord][discord-badge]][discord-url]
 [![License][license-badge]](#license)
 
-A WebAssembly browser from the future: wasmtime runs WebAssembly scripts,
-V8 runs JavaScript, and the DOM lives on its own garbage collector
-([elise](https://github.com/wusyong/elise)), which wasm's GC objects share.
+Machopo is a WebAssembly browser engine with a modular DOM supporting both V8 for JavaScript and Wasmtime for WebAssembly.
+See [full post](https://machopo.org/news/2026-12-26-machopo/) of Machopo introduction to learn more about its vision.
 
-To try it, [download the newest nightly build](https://machopo.org/download/),
+To try it, you can [download the newest nightly build](https://machopo.org/download/),
 for macOS (Apple silicon), Windows 11 and Linux.
 
-The documentation is in Traditional Chinese. Start with
+The documentation is in `docs/`. Start with
 `docs/architecture.md` (how it is built), `docs/limitations.md` (what it
 doesn't do yet), `docs/testing.md` (the kinds of tests and how to run them)
 and `rfcs/README.md` (the features since the MVP, each an RFC);
