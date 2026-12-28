@@ -81,10 +81,21 @@ impl Formats {
         self.is_kind(kind) && (is_one || !self.is_2)
     }
 
-    /// The same of what `readPixels` may have.
+    /// Whether `readPixels` may have pixels of `format`.
+    pub(crate) fn is_format_to_read(self, format: u32) -> bool {
+        if self.is_2 {
+            self.is_format(format) && !is_depth(format)
+        } else {
+            matches!(format, gl::ALPHA | gl::RGB | gl::RGBA)
+        }
+    }
+
+    /// The same of their parts, which are of `kind`.
     pub(crate) fn is_kind_to_read(self, kind: u32) -> bool {
         let on = |extension| self.on.has(extension);
         match kind {
+            gl::FLOAT_32_UNSIGNED_INT_24_8_REV | gl::UNSIGNED_INT_24_8 => false,
+            _ if self.is_2 => self.is_kind(kind),
             gl::UNSIGNED_BYTE
             | gl::UNSIGNED_SHORT_4_4_4_4
             | gl::UNSIGNED_SHORT_5_5_5_1
@@ -95,6 +106,69 @@ impl Formats {
             _ => false,
         }
     }
+
+    /// Which renderbuffers of `format` there are, if there are any.
+    pub(crate) fn renderbuffer(self, format: u32) -> Option<Samples> {
+        let by = |is_there: bool| is_there.then_some(Samples::Several);
+        match format {
+            gl::DEPTH_COMPONENT16 | gl::RGB565 | gl::RGB5_A1 | gl::RGBA4 | gl::STENCIL_INDEX8 => {
+                Some(Samples::Several)
+            }
+            // WebGL 2 has it only as WebGL 1 has.
+            gl::DEPTH_STENCIL => Some(Samples::One),
+            gl::DEPTH24_STENCIL8
+            | gl::DEPTH32F_STENCIL8
+            | gl::DEPTH_COMPONENT24
+            | gl::DEPTH_COMPONENT32F
+            | gl::R8
+            | gl::RG8
+            | gl::RGB10_A2
+            | gl::RGB8
+            | gl::RGBA8 => by(self.is_2),
+            gl::SRGB8_ALPHA8 => by(self.is_2 || self.on.has(Extension::ExtSrgb)),
+            gl::RGBA16F => by(self.on.has(Extension::ExtColorBufferHalfFloat)),
+            gl::RGB16F => by(!self.is_2 && self.on.has(Extension::ExtColorBufferHalfFloat)),
+            gl::R16F | gl::RG16F => {
+                by(self.is_2 && self.on.has(Extension::ExtColorBufferHalfFloat))
+            }
+            gl::RGBA32F => by(self.on.has(Extension::WebglColorBufferFloat)),
+            _ => (self.is_2 && is_whole(format)).then_some(Samples::One),
+        }
+    }
+}
+
+/// How many samples a pixel of a renderbuffer may have.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Samples {
+    One,
+    /// As many as ANGLE says.
+    Several,
+}
+
+/// Whether `format` is what a texture or a renderbuffer is of whose colors are whole numbers.
+fn is_whole(format: u32) -> bool {
+    matches!(
+        format,
+        gl::R8I
+            | gl::R8UI
+            | gl::R16I
+            | gl::R16UI
+            | gl::R32I
+            | gl::R32UI
+            | gl::RG8I
+            | gl::RG8UI
+            | gl::RG16I
+            | gl::RG16UI
+            | gl::RG32I
+            | gl::RG32UI
+            | gl::RGB10_A2UI
+            | gl::RGBA8I
+            | gl::RGBA8UI
+            | gl::RGBA16I
+            | gl::RGBA16UI
+            | gl::RGBA32I
+            | gl::RGBA32UI
+    )
 }
 
 /// Whether `format` is one that both versions have without anything more.

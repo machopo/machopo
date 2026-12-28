@@ -162,7 +162,8 @@ fn add_video(page: &mut Page, ready: MediaReadyState, origin_clean: bool) {
     });
 }
 
-/// None of its colors has to be changed for its alpha, as it has none.
+/// None of its colors has to be changed for its alpha, as it has none, and it is as large as
+/// its pixels are many.
 #[test]
 fn a_texture_of_a_video() {
     let mut page = page();
@@ -172,9 +173,9 @@ fn a_texture_of_a_video() {
             "gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, {is_so})"
         ));
         let made = format!(
-            "Pixels {{ size: (8, 4), premultiplied: {is_so}, origin_clean: true, .. }} as {alpha}"
+            "Pixels {{ size: (4, 4), premultiplied: {is_so}, origin_clean: true, .. }} as {alpha}"
         );
-        page.does("image(v)", "0", &[&made, &whole(8, 4)]);
+        page.does("image(v)", "0", &[&made, &whole(4, 4)]);
     }
     // It will have one: that isn't an error, and the texture stays as it is.
     let mut page = self::page();
@@ -217,6 +218,29 @@ fn nothing_of_another_origin_is_taken() {
     page.gpu.0.lock().unwrap().loss = Some(webgl::Loss::Gpu);
     page.eval("gl.getError()");
     page.does("image(v)", "0", &[]);
+}
+
+/// Then it is there that the pixels are, whatever the image is.
+#[test]
+fn no_image_is_taken_while_a_buffer_is_bound() {
+    let mut page = Page::with_context_2();
+    page.eval("var img = new Image(); img.src = 'https://other.test/a.png'; 0");
+    image_fetched(&mut page, "https://other.test/a.png", vec![1], false);
+    page.eval(
+        "gl.bindTexture(gl.TEXTURE_2D, gl.createTexture());
+         gl.bindBuffer(gl.PIXEL_UNPACK_BUFFER, gl.createBuffer()); gl.getError()",
+    );
+    for source in [
+        "img",
+        "document.createElement('video')",
+        "new ImageData(1, 1)",
+    ] {
+        let call = format!(
+            "gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, gl.RGBA, gl.UNSIGNED_BYTE, {source});
+             gl.getError()"
+        );
+        page.does(&call, "1282", &[]);
+    }
 }
 
 /// Of what has no image, or what the texture can't be of.
@@ -278,7 +302,7 @@ fn what_isnt_taken() {
 #[test]
 fn an_image_of_what_was_drawn() {
     let mut page = page();
-    let read = "PixelsOf { x: 0, y: 0, width: 3, height: 2, format: 6408, kind: 5121, bytes: 24 }";
+    let read = "CanvasPixels(PixelsOf { x: 0, y: 0, width: 3, height: 2, format: 6408, kind: 5121, bytes: 24 })";
     // The top row first.
     let bytes: Vec<u8> = (13..=24).chain(1..=12).collect();
     for (options, is_premultiplied, alpha) in [

@@ -98,6 +98,7 @@ pub(crate) fn binding_called(name: u32) -> Option<Binding> {
         gl::PIXEL_UNPACK_BUFFER_BINDING => WebGlBinding::PixelUnpackBuffer,
         gl::TRANSFORM_FEEDBACK_BUFFER_BINDING => WebGlBinding::TransformFeedbackBuffer,
         gl::UNIFORM_BUFFER_BINDING => WebGlBinding::UniformBuffer,
+        gl::READ_FRAMEBUFFER_BINDING => WebGlBinding::ReadFramebuffer,
         gl::SAMPLER_BINDING => return Some(Binding::OfUnit(WebGlUnitBinding::Sampler)),
         gl::TEXTURE_BINDING_2D_ARRAY => return Some(Binding::OfUnit(WebGlUnitBinding::Layers)),
         gl::TEXTURE_BINDING_3D => return Some(Binding::OfUnit(WebGlUnitBinding::Volume)),

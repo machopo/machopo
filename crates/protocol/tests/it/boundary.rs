@@ -261,10 +261,17 @@ fn what_a_webgl_context_is_sent_and_says_round_trips() {
         })),
         WebGlMsg::Ask(Question::Integers(Numbers::OfRenderbuffer { name: 0x8D42 })),
         WebGlMsg::Ask(Question::Integers(Numbers::OfAttachment {
+            target: 0x8CA9,
             attachment: 0x8CE0,
             name: 0x8CD0,
         })),
-        WebGlMsg::Ask(Question::Integers(Numbers::StatusOfFramebuffer)),
+        WebGlMsg::Ask(Question::Integers(Numbers::StatusOfFramebuffer {
+            target: 0x8CA9,
+        })),
+        WebGlMsg::Ask(Question::Integers(Numbers::OfRenderbufferFormat {
+            format: 0x8058,
+            name: 0x80A9,
+        })),
         WebGlMsg::Ask(Question::Integers(Numbers::OfIndexed {
             name: 0x8A29,
             index: 71,

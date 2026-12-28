@@ -18,9 +18,10 @@ mod limits;
 use gfx::Size;
 use serde::{Deserialize, Serialize};
 
-pub use command::{BadCommand, Blocks, Command, Commands, Data, NoRoom, Part, PixelStoreParams};
+pub use command::{BadCommand, Blocks, ClearValues, Command, Commands, Data, NoRoom, Part};
 pub use command::{BufferId, FramebufferId, ProgramId, RenderbufferId, SamplerId, ShaderId};
-pub use command::{Plain, Texels, TextureId, UniformKind, VertexArrayId, commands, push};
+pub use command::{PixelStoreParams, Plain, Texels, TextureId, UniformKind, VertexArrayId};
+pub use command::{commands, push};
 pub use extension::{Extension, Extensions};
 pub use limits::{Limit, Limits, ReadLimits, WebGl2Limits};
 
@@ -196,8 +197,10 @@ pub enum Question {
     Compiled(ShaderId),
     /// How linking the program went, and all that a page may ask of it then.
     Linked(ProgramId),
-    /// `readPixels`: what is drawn to has them, which may be the canvas.
+    /// `readPixels`: what the page has bound to be read has them, which may be the canvas.
     Pixels(PixelsOf),
+    /// The same of the canvas, whatever the page has bound.
+    CanvasPixels(PixelsOf),
     /// Whether the shader is compiled by now, which isn't waited for.
     IsCompiled(ShaderId),
     /// Whether the program is linked by now, neither.
@@ -272,9 +275,15 @@ pub enum Numbers {
     /// `getRenderbufferParameter`'s.
     OfRenderbuffer { name: u32 },
     /// `getFramebufferAttachmentParameter`'s.
-    OfAttachment { attachment: u32, name: u32 },
+    OfAttachment {
+        target: u32,
+        attachment: u32,
+        name: u32,
+    },
     /// `checkFramebufferStatus`'.
-    StatusOfFramebuffer,
+    StatusOfFramebuffer { target: u32 },
+    /// `getInternalformatParameter`'s, of a renderbuffer.
+    OfRenderbufferFormat { format: u32, name: u32 },
     /// `getIndexedParameter`'s, of the `index`th of what the name says.
     OfIndexed { name: u32, index: u32 },
     /// `getActiveUniformBlockParameter`'s that change after the program is linked.

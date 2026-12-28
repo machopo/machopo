@@ -77,7 +77,7 @@ ANGLE 和驅動自己的記憶體錯誤（編譯惡意的 shader 時越界）不
 | `context.rs` | `Context::new`、`make_current` | I3；清單以 `EGL_NONE` 結尾；null 的 context 不包成 `Context` |
 | `context.rs` | `drop` | I2：沒有 `Current` 借著它；放開之後才毀掉，之後不再用（A7） |
 | `current.rs` | `of_numbers!`、`of_numbers_by_version!` | I2、I4，A1。後者照 context 的版本叫 OpenGL ES 3 自己的或擴充的那一個（`by_version!`），兩個的參數一樣；另一個版本的叫了也只是錯誤 |
-| `current.rs` | `is_enabled`、`copy_texture`、`resolve_framebuffer`、`renderbuffer_storage_multisample` | I2，A1；全部是數字。`glCopySubTextureCHROMIUM` 每種後端都有，不用打開；後兩個的擴充沒打開時是錯誤 |
+| `current.rs` | `is_enabled`、`copy_texture` | I2，A1；全部是數字。`glCopySubTextureCHROMIUM` 每種後端都有，不用打開 |
 | `current.rs` | `one_at_a_time!`、`create_vertex_array`、`delete_vertex_array`（`made_by`） | I2；數目是 1，讀寫的是自己的一個 `u32`。`made_by` 不公開，給它的只有 `glGen*` |
 | `current.rs` | `buffer_data`、`buffer_sub_data`、`shader_source` | I2、I5，A3 |
 | `current.rs` | `tex_image_2d`、`tex_sub_image_2d`、`tex_image_3d`、`tex_sub_image_3d`（`Texels`） | I2、I5，A2、A3；綁了緩衝區時照 A5，位址是距離，最多讀到緩衝區自己的內容。`Texels::Buffer` 的位址沒有 provenance，說的大小是 0：沒有綁緩衝區時，大小是 0 而位址不是 null 是錯誤（A2）。每列、每層從哪裡開始（`pixel_store_i` 設的）算在 A2 比的大小裡 |
@@ -91,11 +91,13 @@ ANGLE 和驅動自己的記憶體錯誤（編譯惡意的 shader 時越界）不
 | `current.rs` | `bind_attrib_location`、`get_frag_data_location` | I2，A3；名字以 NUL 結尾，自己裡面有 NUL 的不叫 |
 | `current.rs` | `draw_elements`、`draw_elements_instanced`、`draw_range_elements` | I2、I6，A4、A10；位址沒有 provenance，只是數字。`draw_range_elements` 的範圍是網頁說的，不可信：ANGLE 只比兩個數的大小（`libANGLE/validationES3.cpp` 的 `ValidateDrawRangeElements`），緩衝區裡實際的數字照 `draw_elements` 的做法擋 |
 | `current.rs` | `multi_draw_arrays`、`multi_draw_arrays_instanced`、`multi_draw_elements`、`multi_draw_elements_instanced` | I2、I6，A3、A4、A10；畫幾次是最短的那個清單的長度，每個清單 ANGLE 剛好讀那麼多個（`libANGLE/validationES2.cpp` 的 `ValidateMultiDrawArraysANGLE` 等四個，和 `libANGLE/Context.cpp` 的 `Context::multiDrawArrays` 等四個）。清單裡的位址同上一列 |
-| `current.rs` | `draw_buffers` | I2、I5，A3 |
-| `current.rs` | `get_integers`、`get_long_integers`、`get_floats`、`get_indexed_integers`、`get_uniform_block_integers`、`get_buffer_integers`、`get_vertex_attrib_integers`、`get_vertex_attrib_pure_integers`、`get_vertex_attrib_floats`、`get_uniform_integers`、`get_uniform_unsigned_integers`、`get_uniform_floats`、`get_tex_integers`、`get_tex_floats`、`get_sampler_integers`、`get_sampler_floats`、`get_tex_level_integers`、`get_renderbuffer_integers`、`get_framebuffer_attachment_integers`（`written`） | I2、I5，A2：放不下是錯誤。有多大是數字的個數，只有 `glGetUniform*vRobustANGLE` 要的是位元組（`validationES.cpp` 的 `ValidateSizedGetUniform`），所以乘 4。有幾個另外寫到一個自己的 `i32`，只拿來說寫了多少，不比 slice 長 |
+| `current.rs` | `draw_buffers`、`invalidate_framebuffer` | I2、I5，A3 |
+| `current.rs` | `clear_buffers!` | I2，A3；`glClearBuffer*v` 最多讀四個數字，陣列剛好四個（`GL_DEPTH`、`GL_STENCIL` 只讀第一個） |
+| `current.rs` | `get_integers`、`get_long_integers`、`get_floats`、`get_indexed_integers`、`get_uniform_block_integers`、`get_buffer_integers`、`get_vertex_attrib_integers`、`get_vertex_attrib_pure_integers`、`get_vertex_attrib_floats`、`get_uniform_integers`、`get_uniform_unsigned_integers`、`get_uniform_floats`、`get_tex_integers`、`get_tex_floats`、`get_sampler_integers`、`get_sampler_floats`、`get_tex_level_integers`、`get_renderbuffer_integers`、`get_framebuffer_attachment_integers`、`get_internal_format_integers`（`written`） | I2、I5，A2：放不下是錯誤。有多大是數字的個數，只有 `glGetUniform*vRobustANGLE` 要的是位元組（`validationES.cpp` 的 `ValidateSizedGetUniform`），所以乘 4。有幾個另外寫到一個自己的 `i32`，只拿來說寫了多少，不比 slice 長 |
 | `current.rs` | `get_vertex_attrib_offset` | I2，A2：說只放得下一個。寫回來的位址只當數字看（A4） |
 | `current.rs` | `get_shader_precision_format` | I2；最多寫兩個和一個數字，沒有 `RobustANGLE` 版，個數和參數無關（`libANGLE/Context.cpp` 的 `Context::getShaderPrecisionFormat`） |
 | `current.rs` | `read_pixels` | I2、I5，A2；綁了緩衝區時照 A5，不寫到 slice。讀到幾欄、幾列寫到自己的兩個 `i32`；framebuffer 外面的不寫，所以 slice 原本是什麼就是什麼 |
+| `current.rs` | `read_pixels_to_buffer` | I2，A5；位址沒有 provenance，是緩衝區裡的距離。先問有沒有綁緩衝區，沒有就不叫，免得 ANGLE 把距離當成位址去寫 |
 | `current.rs` | `get_program_parameter`、`get_shader_parameter` | I2，A2：說只放得下一個 |
 | `current.rs` | `get_program_info_log`、`get_shader_info_log`、`get_translated_shader_source` | I2；ANGLE 最多寫 `size` 個位元組，連同 NUL（`libANGLE/Program.cpp` 的 `InfoLog::getLog`、`libANGLE/Shader.cpp` 的 `GetSourceImpl`），緩衝區剛好那麼長；之後自己找 NUL，不看它說寫了多少 |
 | `current.rs` | `renderer`、`vendor`、`extensions`（`string`） | I2，A8；在 context 還借著時複製出來 |

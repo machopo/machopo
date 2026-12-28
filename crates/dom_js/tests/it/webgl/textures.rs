@@ -62,11 +62,11 @@ fn what_the_calls_are() {
         ),
         (
             "framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, t, 0)",
-            "FramebufferTexture2D { attachment: 36064, texture_target: 3553, texture: Some(TextureId(1)), level: 0 }",
+            "FramebufferTexture2D { target: 36160, attachment: 36064, texture_target: 3553, texture: Some(TextureId(1)), level: 0 }",
         ),
         (
             "framebufferRenderbuffer(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.RENDERBUFFER, r)",
-            "FramebufferRenderbuffer { attachment: 36096, renderbuffer: Some(RenderbufferId(3)) }",
+            "FramebufferRenderbuffer { target: 36160, attachment: 36096, renderbuffer: Some(RenderbufferId(3)) }",
         ),
         (
             "bindRenderbuffer(gl.RENDERBUFFER, null)",
@@ -74,7 +74,7 @@ fn what_the_calls_are() {
         ),
         (
             "bindFramebuffer(gl.FRAMEBUFFER, null)",
-            "BindFramebuffer { framebuffer: None }",
+            "BindFramebuffer { target: 36160, framebuffer: None }",
         ),
         (
             "bindTexture(gl.TEXTURE_CUBE_MAP, undefined)",
@@ -200,8 +200,8 @@ fn what_a_framebuffer_has_is_told() {
         &[
             "CreateTexture { texture: TextureId(4) }",
             "BindTexture { target: 3553, texture: Some(TextureId(4)) }",
-            "FramebufferTexture2D { attachment: 36064, texture_target: 3553, texture: Some(TextureId(4)), level: 0 }",
-            "FramebufferRenderbuffer { attachment: 36128, renderbuffer: None }",
+            "FramebufferTexture2D { target: 36160, attachment: 36064, texture_target: 3553, texture: Some(TextureId(4)), level: 0 }",
+            "FramebufferRenderbuffer { target: 36160, attachment: 36128, renderbuffer: None }",
         ],
     );
     // What is wrong changes nothing.
@@ -353,7 +353,7 @@ fn the_arrays_that_pixels_go_to() {
     let mut page = page();
     let asked = |x: i32, width: i32, height: i32, kind: u32, bytes: i32| {
         format!(
-            "PixelsOf {{ x: {x}, y: 0, width: {width}, height: {height}, format: 6408, kind: {kind}, bytes: {bytes} }}"
+            "Pixels(PixelsOf {{ x: {x}, y: 0, width: {width}, height: {height}, format: 6408, kind: {kind}, bytes: {bytes} }})"
         )
     };
     page.eval(

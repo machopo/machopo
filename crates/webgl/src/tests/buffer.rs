@@ -70,15 +70,14 @@ fn an_array_is_no_place_for_pixels_while_a_buffer_is_bound() {
         fill.push(errors(context));
         context.tex_image(image, from(0, 0), in_array(pixels));
         fill.push(errors(context));
-        let taken = context.takes_source(&image, to_all(rgba));
-        assert_eq!(taken.is_none(), fill[0] != NONE);
+        assert_eq!(context.takes_sources(), fill[0] == NONE);
         fill.push(errors(context));
         context.compressed_tex_image(block, s3tc, 0, in_blocks(&[0; 8]));
         fill.push(errors(context));
         context.compressed_tex_sub_image(block, [0; 3], s3tc, in_blocks(&[0; 8]));
         fill.push(errors(context));
         read.clear();
-        read = context.read_pixels(area(0, 0, 1, 1), Some((ArrayKind::Uint8, 4)));
+        read = context.read_pixels(area(0, 0, 1, 1), Some((ArrayKind::Uint8, 0..4)));
         (fill.clone(), read.len(), errors(context))
     };
     let fine = vec![vec![]; 5];
@@ -107,23 +106,6 @@ fn an_array_is_no_place_for_pixels_while_a_buffer_is_bound() {
     assert_eq!(all(&mut context), wanted);
     assert!(context.delete_buffer(&other));
     assert_eq!(all(&mut context), (fine, 1, vec![]));
-}
-
-/// A page that has its canvas as an image doesn't have it in its buffer.
-#[test]
-fn the_canvas_is_read_past_the_buffer_that_is_bound() {
-    let (mut context, gpu) = context_2();
-    gpu.process().drawn = Some([300, 150]);
-    let buffer = context.create_buffer();
-    let target = gl::PIXEL_PACK_BUFFER;
-    assert!(context.bind_buffer(target, Some(&buffer)));
-    context.send();
-    gpu.told();
-    assert!(context.read_canvas().is_some());
-    context.send();
-    let told = |buffer| format!("{:?}", Command::BindBuffer { target, buffer });
-    let id = Some(BufferId(1));
-    assert_eq!(gpu.told(), [told(None), told(id)]);
 }
 
 /// What is read of a buffer of these bytes, over 0x77 of an array of 6.

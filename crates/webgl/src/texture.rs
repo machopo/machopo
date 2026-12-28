@@ -124,6 +124,9 @@ impl PixelStore {
             gl::PACK_ALIGNMENT => &mut pack.alignment,
             gl::UNPACK_ALIGNMENT => &mut unpack.alignment,
             _ if !is_2 => return None,
+            gl::PACK_ROW_LENGTH => &mut pack.row_length,
+            gl::PACK_SKIP_PIXELS => &mut pack.skip_pixels,
+            gl::PACK_SKIP_ROWS => &mut pack.skip_rows,
             gl::UNPACK_IMAGE_HEIGHT => &mut unpack.image_height,
             gl::UNPACK_ROW_LENGTH => &mut unpack.row_length,
             gl::UNPACK_SKIP_IMAGES => &mut unpack.skip_images,
@@ -211,6 +214,9 @@ impl Array for Infallible {
         match self {}
     }
 }
+
+/// The one format that a page may give a texture's pixels as in an array but not as an image.
+const RGB10_A2UI: i32 = gl::RGB10_A2UI.cast_signed();
 
 /// An image that a page gives a texture, rather than an array (`TexImageSource`).
 #[derive(Debug, Clone, Copy)]
@@ -577,10 +583,17 @@ impl Context {
         Some([of(width, side)?, of(height, side)?, of(depth, layers)?])
     }
 
+    /// Whether a page may give images at all. Not while a buffer is bound for what is given,
+    /// which is an error before any of an image's own, or if the context is lost.
+    pub fn takes_sources(&mut self) -> bool {
+        !self.is_lost() && self.has_pixel_buffer(|bound| bound.unpack, false)
+    }
+
     /// How to take an image that is to be `image`, whose size needn't be known. None if it
-    /// can't be, which is an error, or the context is lost.
+    /// can't be, which is an error, or the context is lost. It
+    /// [`takes_sources`](Self::takes_sources).
     pub fn takes_source(&mut self, image: &Image, by: By) -> Option<Unpack> {
-        if !self.may_fill(&image.place, false) {
+        if !self.has_image(&image.place) {
             return None;
         }
         if let Err(error) = self.may_be_source(image, by) {
@@ -595,6 +608,13 @@ impl Context {
 
     fn may_be_source(&self, image: &Image, by: By) -> Result<(), u32> {
         self.has_internal_format(by)?;
+        if let By::TexImage {
+            internal_format: RGB10_A2UI,
+            ..
+        } = by
+        {
+            return Err(gl::INVALID_VALUE);
+        }
         let is_depth = is_depth(image.format);
         if !self.formats().is_kind_of_source(image.kind) || is_depth && self.is_2() {
             return Err(gl::INVALID_ENUM);

@@ -12,11 +12,12 @@ use gl_angle::{Current, Display, gl};
 use protocol::BoundedBigBuffer;
 use protocol::bounded::{BoundedString, BoundedVec, truncate_utf8_bytes};
 use protocol::webgl::{
-    ActiveInfo, Answer, BadCommand, Blocks, BufferId, BytesOf, Command, Compiled, Created,
-    DrawingBufferAttributes, FramebufferId, Limits, Linked, Log, MAX_NAME_BYTES, MAX_NUMBERS,
-    MAX_READ_BYTES, Numbers, Part, PixelStoreParams, Pixels, PixelsOf, Plain, ProgramId, Question,
-    ReadLimits, RenderbufferId, SamplerId, ShaderId, Texels, Text, TextOf, TextureId, UniformBlock,
-    UniformKind, UniformPlace, VertexArrayId, WebGl2Limits, WebGlVersion, commands,
+    ActiveInfo, Answer, BadCommand, Blocks, BufferId, BytesOf, ClearValues, Command, Compiled,
+    Created, DrawingBufferAttributes, FramebufferId, Limits, Linked, Log, MAX_NAME_BYTES,
+    MAX_NUMBERS, MAX_READ_BYTES, Numbers, Part, PixelStoreParams, Pixels, PixelsOf, Plain,
+    ProgramId, Question, ReadLimits, RenderbufferId, SamplerId, ShaderId, Texels, Text, TextOf,
+    TextureId, UniformBlock, UniformKind, UniformPlace, VertexArrayId, WebGl2Limits, WebGlVersion,
+    commands,
 };
 
 use super::Pictures;
@@ -183,7 +184,14 @@ impl Context {
                 Answer::Linked(linked(&mut gl, self.made.programs.name(program)?))
             }
             Question::Pixels(which) => {
-                Answer::Pixels(pixels(&mut gl, &self.drawing_buffer, which)?)
+                let drawing_buffer = &self.drawing_buffer;
+                Answer::Pixels(pixels(which, |read| drawing_buffer.read(&mut gl, read))?)
+            }
+            Question::CanvasPixels(which) => {
+                let drawing_buffer = &self.drawing_buffer;
+                Answer::Pixels(pixels(which, |read| {
+                    drawing_buffer.read_canvas(&mut gl, read)
+                })?)
             }
             Question::IsCompiled(shader) => {
                 let shader = self.made.shaders.name(shader)?;
@@ -233,11 +241,11 @@ fn buffer_bytes(
     BoundedBigBuffer::try_new(bytes).map(Some).map_err(lost)
 }
 
-/// Those of `which` that there are, waiting for all that is drawn.
+/// Those of `which` that there are of what `of` has bound to be read, waiting for all that is
+/// drawn.
 fn pixels(
-    gl: &mut Current<'_>,
-    drawing_buffer: &DrawingBuffer,
     which: PixelsOf,
+    of: impl FnOnce(&mut dyn FnMut(&mut Current<'_>) -> [i32; 2]) -> [i32; 2],
 ) -> Result<Pixels, Over> {
     let mut bytes = room_for(which.bytes)?;
     let PixelsOf {
@@ -249,9 +257,7 @@ fn pixels(
         kind,
         ..
     } = which;
-    let read = drawing_buffer.read(gl, |gl| {
-        gl.read_pixels(x, y, width, height, format, kind, &mut bytes)
-    });
+    let read = of(&mut |gl| gl.read_pixels(x, y, width, height, format, kind, &mut bytes));
     let [columns, rows] = read.map(|count| u32::try_from(count).unwrap_or(0));
     if columns == 0 || rows == 0 {
         bytes.clear();
@@ -377,6 +383,15 @@ impl Made {
             Command::EnableExtension(extension) => extensions.turn_on(gl, extension),
 
             Command::Clear { mask } => gl.clear(mask),
+            Command::ClearBuffer {
+                buffer,
+                index,
+                values,
+            } => match values {
+                ClearValues::Floats(values) => gl.clear_buffer_fv(buffer, index, &values),
+                ClearValues::Integers(values) => gl.clear_buffer_iv(buffer, index, &values),
+                ClearValues::Unsigned(values) => gl.clear_buffer_uiv(buffer, index, &values),
+            },
             Command::ColorMask(mask) => drawing_buffer.set_color_mask(gl, mask),
             Command::DrawArrays { mode, first, count } => gl.draw_arrays(mode, first, count),
             Command::DrawArraysInstanced {
@@ -388,9 +403,8 @@ impl Made {
             Command::DrawBuffers { buffers } => {
                 let mut numbers = Vec::new();
                 read_numbers(&mut numbers, &buffers, u32::from_ne_bytes);
-                if let Err(error) = drawing_buffer.set_draw_buffers(gl, &numbers) {
-                    self.fail(error);
-                }
+                let is_set = drawing_buffer.set_draw_buffers(gl, &numbers);
+                self.or_fail(is_set);
             }
             Command::DrawElements {
                 mode,
@@ -529,10 +543,15 @@ impl Made {
                 gl.validate_program(self.programs.name(program)?);
             }
 
-            Command::BindFramebuffer { framebuffer } => {
+            Command::BindFramebuffer {
+                target,
+                framebuffer,
+            } => {
                 let framebuffer =
                     framebuffer.map(|framebuffer| self.framebuffers.name(framebuffer));
-                drawing_buffer.bind_framebuffer(gl, framebuffer.transpose()?);
+                let is_bound =
+                    drawing_buffer.bind_framebuffer(gl, target, framebuffer.transpose()?);
+                self.or_fail(is_bound);
             }
             Command::BindRenderbuffer { renderbuffer } => {
                 let renderbuffer = self.renderbuffers.name_or_none(renderbuffer)?;
@@ -544,6 +563,12 @@ impl Made {
             Command::BindTexture { target, texture } => {
                 gl.bind_texture(target, self.textures.name_or_none(texture)?);
             }
+            Command::BlitFramebuffer {
+                from,
+                to,
+                mask,
+                filter,
+            } => drawing_buffer.blit(gl, from, to, mask, filter),
             Command::BlocksBefore(blocks) => {
                 if self.blocks.len().saturating_add(blocks.len()) > self.most_blocks {
                     return Err(lost("it has more for a texture than there is in any"));
@@ -681,29 +706,65 @@ impl Made {
                 gl.delete_texture(self.textures.remove(texture)?);
             }
             Command::FramebufferRenderbuffer {
+                target,
                 attachment,
                 renderbuffer,
             } => {
-                is_pages(drawing_buffer)?;
+                is_pages(drawing_buffer, target)?;
                 let renderbuffer = self.renderbuffers.name_or_none(renderbuffer)?;
-                gl.framebuffer_renderbuffer(
-                    gl::GL_FRAMEBUFFER,
-                    attachment,
-                    gl::GL_RENDERBUFFER,
-                    renderbuffer,
-                );
+                gl.framebuffer_renderbuffer(target, attachment, gl::GL_RENDERBUFFER, renderbuffer);
             }
             Command::FramebufferTexture2D {
+                target,
                 attachment,
                 texture_target,
                 texture,
                 level,
             } => {
-                is_pages(drawing_buffer)?;
+                is_pages(drawing_buffer, target)?;
                 let texture = self.textures.name_or_none(texture)?;
-                let target = gl::GL_FRAMEBUFFER;
                 gl.framebuffer_texture_2d(target, attachment, texture_target, texture, level);
             }
+            Command::FramebufferTextureLayer {
+                target,
+                attachment,
+                texture,
+                level,
+                layer,
+            } => {
+                is_pages(drawing_buffer, target)?;
+                let texture = self.textures.name(texture)?;
+                gl.framebuffer_texture_layer(target, attachment, texture, level, layer);
+            }
+            Command::InvalidateFramebuffer {
+                target,
+                attachments,
+                area,
+            } => {
+                let mut numbers = Vec::new();
+                read_numbers(&mut numbers, &attachments, u32::from_ne_bytes);
+                let is_done = drawing_buffer.invalidate(gl, target, &numbers, area);
+                self.or_fail(is_done);
+            }
+            Command::ReadBuffer { buffer } => {
+                let is_set = drawing_buffer.set_read_buffer(gl, buffer);
+                self.or_fail(is_set);
+            }
+            Command::ReadPixelsToBuffer {
+                x,
+                y,
+                width,
+                height,
+                format,
+                kind,
+                offset,
+                params,
+            } => drawing_buffer.read(gl, |gl| {
+                with_params(gl, &PACKING, params, |gl| {
+                    let offset = offset_of(offset);
+                    gl.read_pixels_to_buffer(x, y, width, height, format, kind, offset);
+                });
+            }),
             Command::SamplerParameterf {
                 sampler,
                 name,
@@ -847,6 +908,13 @@ impl Made {
         }
     }
 
+    /// It may be an error that OpenGL didn't find.
+    fn or_fail(&mut self, is_done: Result<(), u32>) {
+        if let Err(error) = is_done {
+            self.fail(error);
+        }
+    }
+
     /// The page called something wrongly, which OpenGL didn't find.
     fn fail(&mut self, error: u32) {
         if !self.errors.contains(&error) {
@@ -927,15 +995,16 @@ impl Made {
             Numbers::OfRenderbuffer { name } => {
                 gl.get_renderbuffer_integers(gl::GL_RENDERBUFFER, name, &mut integers)
             }
-            Numbers::OfAttachment { attachment, name } => gl.get_framebuffer_attachment_integers(
-                gl::GL_FRAMEBUFFER,
+            Numbers::OfAttachment {
+                target,
                 attachment,
                 name,
-                &mut integers,
-            ),
-            Numbers::StatusOfFramebuffer => {
-                let status = gl.check_framebuffer_status(gl::GL_FRAMEBUFFER);
-                return Ok(vec![status.cast_signed()]);
+            } => gl.get_framebuffer_attachment_integers(target, attachment, name, &mut integers),
+            Numbers::StatusOfFramebuffer { target } => {
+                return Ok(vec![gl.check_framebuffer_status(target).cast_signed()]);
+            }
+            Numbers::OfRenderbufferFormat { format, name } => {
+                gl.get_internal_format_integers(gl::GL_RENDERBUFFER, format, name, &mut integers)
             }
             Numbers::OfIndexed { name, index } => {
                 gl.get_indexed_integers(name, index, &mut integers)
@@ -975,8 +1044,9 @@ impl Made {
             | Numbers::OfUnsignedUniform { .. }
             | Numbers::OfPrecision { .. }
             | Numbers::OfRenderbuffer { .. }
+            | Numbers::OfRenderbufferFormat { .. }
             | Numbers::OfAttachment { .. }
-            | Numbers::StatusOfFramebuffer => 0,
+            | Numbers::StatusOfFramebuffer { .. } => 0,
         };
         floats.truncate(count);
         Ok(floats)
@@ -1057,6 +1127,36 @@ fn with_texels(
         Texels::Here(pixels) => return run(gl, gl_angle::Texels::Memory(&pixels)),
         Texels::InBuffer { offset, params } => (offset, params),
     };
+    with_params(gl, &UNPACKING, params, |gl| {
+        run(gl, gl_angle::Texels::Buffer(offset_of(offset)));
+    });
+}
+
+/// OpenGL's names for how the rows are of pixels that it reads from a buffer, and of those
+/// that it writes to one, as [`PixelStoreParams`] has them.
+const UNPACKING: [u32; 6] = [
+    gl::GL_UNPACK_ALIGNMENT,
+    gl::GL_UNPACK_ROW_LENGTH,
+    gl::GL_UNPACK_SKIP_PIXELS,
+    gl::GL_UNPACK_SKIP_ROWS,
+    gl::GL_UNPACK_IMAGE_HEIGHT,
+    gl::GL_UNPACK_SKIP_IMAGES,
+];
+const PACKING: [u32; 4] = [
+    gl::GL_PACK_ALIGNMENT,
+    gl::GL_PACK_ROW_LENGTH,
+    gl::GL_PACK_SKIP_PIXELS,
+    gl::GL_PACK_SKIP_ROWS,
+];
+
+/// Does `run` while the rows are as `params` says, by the `names` that there are for that:
+/// they have nothing between them otherwise.
+fn with_params(
+    gl: &mut Current<'_>,
+    names: &[u32],
+    params: PixelStoreParams,
+    run: impl FnOnce(&mut Current<'_>),
+) {
     let PixelStoreParams {
         alignment,
         row_length,
@@ -1065,35 +1165,28 @@ fn with_texels(
         skip_rows,
         skip_images,
     } = params;
-    let set = |gl: &mut Current<'_>, alignment, others: [i32; 5]| {
-        gl.pixel_store_i(gl::GL_UNPACK_ALIGNMENT, alignment);
-        let names = [
-            gl::GL_UNPACK_ROW_LENGTH,
-            gl::GL_UNPACK_IMAGE_HEIGHT,
-            gl::GL_UNPACK_SKIP_PIXELS,
-            gl::GL_UNPACK_SKIP_ROWS,
-            gl::GL_UNPACK_SKIP_IMAGES,
-        ];
-        for (name, value) in names.into_iter().zip(others) {
-            gl.pixel_store_i(name, value);
+    let set = |gl: &mut Current<'_>, values: [i32; 6]| {
+        for (name, value) in names.iter().zip(values) {
+            gl.pixel_store_i(*name, value);
         }
     };
-    let others = [
+    let values = [
+        alignment,
         row_length,
-        image_height,
         skip_pixels,
         skip_rows,
+        image_height,
         skip_images,
     ];
-    set(gl, alignment, others);
-    run(gl, gl_angle::Texels::Buffer(offset_of(offset)));
-    set(gl, 1, [0; 5]);
+    set(gl, values);
+    run(gl);
+    set(gl, [1, 0, 0, 0, 0, 0]);
 }
 
-/// An error if the page has no framebuffer of its own bound: a renderer has none change what
-/// the canvas is drawn on.
-fn is_pages(drawing_buffer: &DrawingBuffer) -> Result<(), Over> {
-    if drawing_buffer.is_bound() {
+/// An error if the page has no framebuffer of its own bound to `target`: a renderer has none
+/// change what the canvas is drawn on.
+fn is_pages(drawing_buffer: &DrawingBuffer, target: u32) -> Result<(), Over> {
+    if drawing_buffer.is_bound(target) {
         return Err(lost("it has no framebuffer to change"));
     }
     Ok(())
@@ -1521,6 +1614,7 @@ pub(super) mod tests {
                 program: ProgramId(1),
             },
             Command::BindFramebuffer {
+                target: gl::GL_FRAMEBUFFER,
                 framebuffer: Some(FramebufferId(1)),
             },
             Command::BindRenderbuffer {

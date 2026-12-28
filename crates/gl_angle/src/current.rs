@@ -2,7 +2,7 @@
 
 use std::ffi::{CStr, CString, c_char, c_void};
 use std::marker::PhantomData;
-use std::ptr::{copy_nonoverlapping, null, null_mut, without_provenance};
+use std::ptr::{copy_nonoverlapping, null, null_mut, without_provenance, without_provenance_mut};
 
 use crate::context::{Context, WebGl};
 use crate::display::Display;
@@ -76,7 +76,8 @@ macro_rules! by_version {
 
 /// As `of_numbers`, those that each version has by a name of its own ([`by_version`]).
 macro_rules! of_numbers_by_version {
-    ($($name:ident($($argument:ident: $type:ty),*) = $two:ident or $three:ident;)*) => {$(
+    ($($(#[$doc:meta])* $name:ident($($argument:ident: $type:ty),*) = $two:ident or $three:ident;)*) => {$(
+        $(#[$doc])*
         /// In OpenGL ES 2, an extension's.
         pub fn $name(&mut self, $($argument: $type),*) {
             let function = by_version!(self.webgl, $two, $three);
@@ -98,6 +99,19 @@ macro_rules! one_at_a_time {
         pub fn $delete(&mut self, name: u32) {
             // SAFETY: the context is current. ANGLE reads one number, `name`.
             unsafe { ffi::$gl(1, &raw const name) }
+        }
+    )*};
+}
+
+/// The functions that fill one of what the framebuffer that is bound has with one value: the
+/// `index`th that a shader's colors go to where `buffer` is `GL_COLOR`, or its depths or its
+/// stencils, which are the first number.
+macro_rules! clear_buffers {
+    ($($name:ident: $type:ty = $gl:ident;)*) => {$(
+        pub fn $name(&mut self, buffer: u32, index: i32, values: &[$type; 4]) {
+            // SAFETY: the context is current. ANGLE reads as many numbers as a color has,
+            // which there are, or one, during the call.
+            unsafe { ffi::$gl(buffer, index, values.as_ptr()) }
         }
     )*};
 }
@@ -162,6 +176,9 @@ impl<'a> Current<'a> {
         blend_func_separate(source_rgb: u32, destination_rgb: u32, source_alpha: u32, destination_alpha: u32) = glBlendFuncSeparate;
         check_framebuffer_status(target: u32) -> u32 = glCheckFramebufferStatus;
         clear(mask: u32) = glClear;
+        /// Fills the depths and the stencils of the framebuffer that is bound at once: `buffer`
+        /// is `GL_DEPTH_STENCIL` and `index` 0.
+        clear_buffer_fi(buffer: u32, index: i32, depth: f32, stencil: i32) = glClearBufferfi;
         clear_color(red: f32, green: f32, blue: f32, alpha: f32) = glClearColor;
         clear_depth(depth: f32) = glClearDepthf;
         clear_stencil(stencil: i32) = glClearStencil;
@@ -200,6 +217,8 @@ impl<'a> Current<'a> {
         flush() = glFlush;
         framebuffer_renderbuffer(target: u32, attachment: u32, renderbuffer_target: u32, renderbuffer: u32) = glFramebufferRenderbuffer;
         framebuffer_texture_2d(target: u32, attachment: u32, texture_target: u32, texture: u32, level: i32) = glFramebufferTexture2D;
+        /// As `framebuffer_texture_2d`, one layer of a texture that has some.
+        framebuffer_texture_layer(target: u32, attachment: u32, texture: u32, level: i32, layer: i32) = glFramebufferTextureLayer;
         front_face(mode: u32) = glFrontFace;
         generate_mipmap(target: u32) = glGenerateMipmap;
         /// One of the errors since the last time, or `GL_NO_ERROR`.
@@ -217,6 +236,8 @@ impl<'a> Current<'a> {
         polygon_offset(factor: f32, units: f32) = glPolygonOffset;
         /// `GL_EXT_polygon_offset_clamp`'s.
         polygon_offset_clamp(factor: f32, units: f32, clamp: f32) = glPolygonOffsetClampEXT;
+        /// Which of the colors of the framebuffer that is read are read.
+        read_buffer(buffer: u32) = glReadBuffer;
         renderbuffer_storage(target: u32, internal_format: u32, width: i32, height: i32) = glRenderbufferStorage;
         sample_coverage(value: f32, inverts: bool) = glSampleCoverage;
         sampler_parameter_f(sampler: u32, name: u32, value: f32) = glSamplerParameterf;
@@ -252,8 +273,24 @@ impl<'a> Current<'a> {
 
     of_numbers_by_version! {
         bind_vertex_array(array: u32) = glBindVertexArrayOES or glBindVertexArray;
+        /// Copies pixels from the framebuffer that is read to the one that is drawn to, those
+        /// between two corners to those between two others: what `mask` says of them, and as
+        /// `filter` says if there aren't as many. Of several samples it is the mean
+        /// ([`enable_drawing_buffers`](Self::enable_drawing_buffers)).
+        #[expect(clippy::too_many_arguments, reason = "OpenGL's own")]
+        blit_framebuffer(from_x0: i32, from_y0: i32, from_x1: i32, from_y1: i32, to_x0: i32, to_y0: i32, to_x1: i32, to_y1: i32, mask: u32, filter: u32) = glBlitFramebufferANGLE or glBlitFramebuffer;
         draw_arrays_instanced(mode: u32, first: i32, count: i32, instances: i32) = glDrawArraysInstancedANGLE or glDrawArraysInstanced;
+        /// Gives the renderbuffer that is bound room for so many pixels, with one sample each
+        /// if `samples` is 0, and else as many or more
+        /// ([`enable_drawing_buffers`](Self::enable_drawing_buffers)).
+        renderbuffer_storage_multisample(target: u32, samples: i32, internal_format: u32, width: i32, height: i32) = glRenderbufferStorageMultisampleANGLE or glRenderbufferStorageMultisample;
         vertex_attrib_divisor(index: u32, divisor: u32) = glVertexAttribDivisorANGLE or glVertexAttribDivisor;
+    }
+
+    clear_buffers! {
+        clear_buffer_fv: f32 = glClearBufferfv;
+        clear_buffer_iv: i32 = glClearBufferiv;
+        clear_buffer_uiv: u32 = glClearBufferuiv;
     }
 
     one_at_a_time! {
@@ -325,51 +362,6 @@ impl<'a> Current<'a> {
             c"GL_OES_rgb8_rgba8",
         ] {
             self.request_extension(name);
-        }
-    }
-
-    /// Copies the colors of `width` by `height` pixels from the framebuffer that is read
-    /// to the one that is drawn to, each of its samples' mean, where the scissors let it
-    /// ([`enable_drawing_buffers`](Self::enable_drawing_buffers)).
-    pub fn resolve_framebuffer(&mut self, width: i32, height: i32) {
-        // SAFETY: the context is current. All that is given is numbers, which ANGLE checks,
-        // also whether it has the function.
-        unsafe {
-            ffi::glBlitFramebufferANGLE(
-                0,
-                0,
-                width,
-                height,
-                0,
-                0,
-                width,
-                height,
-                ffi::GL_COLOR_BUFFER_BIT,
-                ffi::GL_NEAREST,
-            );
-        }
-    }
-
-    /// Gives the renderbuffer that is bound room for so many pixels, with one sample each
-    /// if `samples` is 0, and else as many or more
-    /// ([`enable_drawing_buffers`](Self::enable_drawing_buffers)).
-    pub fn renderbuffer_storage_multisample(
-        &mut self,
-        target: u32,
-        samples: i32,
-        internal_format: u32,
-        width: i32,
-        height: i32,
-    ) {
-        // SAFETY: as in `resolve_framebuffer`.
-        unsafe {
-            ffi::glRenderbufferStorageMultisampleANGLE(
-                target,
-                samples,
-                internal_format,
-                width,
-                height,
-            );
         }
     }
 
@@ -509,6 +501,28 @@ impl<'a> Current<'a> {
         // SAFETY: the context is current. ANGLE reads at most as many numbers as there are,
         // during the call.
         unsafe { set(count(buffers), buffers.as_ptr()) }
+    }
+
+    /// What the framebuffer that is bound to `target` has at `attachments` needn't be kept, as
+    /// nothing will read it before it is drawn over: all of it, or `width` by `height` pixels
+    /// from `x` and `y` on.
+    pub fn invalidate_framebuffer(
+        &mut self,
+        target: u32,
+        attachments: &[u32],
+        area: Option<[i32; 4]>,
+    ) {
+        let (count, attachments) = (count(attachments), attachments.as_ptr());
+        // SAFETY: the context is current. ANGLE reads at most `count` of `attachments`, during
+        // the call.
+        unsafe {
+            match area {
+                None => ffi::glInvalidateFramebuffer(target, count, attachments),
+                Some([x, y, width, height]) => {
+                    ffi::glInvalidateSubFramebuffer(target, count, attachments, x, y, width, height)
+                }
+            }
+        }
     }
 
     /// Makes `target`'s buffer as long as `data`, and copies it there.
@@ -852,6 +866,30 @@ impl<'a> Current<'a> {
         })
     }
 
+    /// As [`get_integers`](Self::get_integers), those of what is of `internal_format` and would
+    /// be bound to `target`.
+    pub fn get_internal_format_integers(
+        &mut self,
+        target: u32,
+        internal_format: u32,
+        name: u32,
+        values: &mut [i32],
+    ) -> usize {
+        written(values, |room, count, values| {
+            // SAFETY: as in `get_integers`.
+            unsafe {
+                ffi::glGetInternalformativRobustANGLE(
+                    target,
+                    internal_format,
+                    name,
+                    room,
+                    count,
+                    values,
+                );
+            }
+        })
+    }
+
     /// As [`get_integers`](Self::get_integers), those of a vertex shader's input `index`.
     pub fn get_vertex_attrib_integers(
         &mut self,
@@ -1050,6 +1088,29 @@ impl<'a> Current<'a> {
             );
         }
         [columns, rows]
+    }
+
+    /// As [`read_pixels`](Self::read_pixels), to the buffer that is bound to
+    /// `GL_PIXEL_PACK_BUFFER`, from its byte `offset` on: nothing is done if none is. It
+    /// doesn't wait for the GPU.
+    #[expect(clippy::too_many_arguments, reason = "OpenGL's own")]
+    pub fn read_pixels_to_buffer(
+        &mut self,
+        x: i32,
+        y: i32,
+        width: i32,
+        height: i32,
+        format: u32,
+        kind: u32,
+        offset: usize,
+    ) {
+        if !self.has_buffer(ffi::GL_PIXEL_PACK_BUFFER_BINDING) {
+            return;
+        }
+        let to = without_provenance_mut(offset);
+        // SAFETY: the context is current. There is a buffer bound, so ANGLE takes the address
+        // for a distance into it, and writes nothing beyond its end.
+        unsafe { ffi::glReadPixels(x, y, width, height, format, kind, to) }
     }
 
     /// The GPU and its driver, as ANGLE calls them.
@@ -1325,12 +1386,17 @@ impl<'a> Current<'a> {
     fn blocks_at(&mut self, blocks: Blocks<'_>) -> Option<(i32, *const c_void)> {
         match blocks {
             Blocks::Memory(blocks) => Some(Texels::Memory(blocks).at()),
-            Blocks::Buffer { offset, size } => {
-                let mut bound = [0];
-                self.get_integers(ffi::GL_PIXEL_UNPACK_BUFFER_BINDING, &mut bound);
-                (bound != [0]).then(|| (size, without_provenance(offset)))
-            }
+            Blocks::Buffer { offset, size } => self
+                .has_buffer(ffi::GL_PIXEL_UNPACK_BUFFER_BINDING)
+                .then(|| (size, without_provenance(offset))),
         }
+    }
+
+    /// Whether there is a buffer bound where `name` asks for.
+    fn has_buffer(&mut self, name: u32) -> bool {
+        let mut bound = [0];
+        self.get_integers(name, &mut bound);
+        bound != [0]
     }
 
     /// Has the vertex shader's input `index` read from the buffer bound to

@@ -22,12 +22,12 @@ const GREEN: [u8; 4] = [0, 255, 0, 255];
 const BLUE: [u8; 4] = [0, 0, 255, 255];
 const FLAT: u32 = gl::GL_TEXTURE_2D;
 
-const TEXTURE: TextureId = TextureId(3);
-const FRAMEBUFFER: FramebufferId = FramebufferId(4);
-const RENDERBUFFER: RenderbufferId = RenderbufferId(5);
+pub(super) const TEXTURE: TextureId = TextureId(3);
+pub(super) const FRAMEBUFFER: FramebufferId = FramebufferId(4);
+pub(super) const RENDERBUFFER: RenderbufferId = RenderbufferId(5);
 
 /// Has all of what is bound of one color.
-fn fill(color: [u8; 4]) -> [Command<'static>; 2] {
+pub(super) fn fill(color: [u8; 4]) -> [Command<'static>; 2] {
     [
         clear_color(color.map(|byte| f32::from(byte) / 255.0)),
         CLEAR,
@@ -35,7 +35,10 @@ fn fill(color: [u8; 4]) -> [Command<'static>; 2] {
 }
 
 fn draw_to(framebuffer: Option<FramebufferId>) -> Command<'static> {
-    Command::BindFramebuffer { framebuffer }
+    Command::BindFramebuffer {
+        target: gl::GL_FRAMEBUFFER,
+        framebuffer,
+    }
 }
 
 /// A texture's pixels, each of the bytes that `format` has.
@@ -77,7 +80,7 @@ fn tex_sub_image(
 }
 
 /// [`FRAMEBUFFER`], bound, which draws to [`TEXTURE`], bound, of 4 by 3 and `format`.
-fn own(format: u32) -> [Command<'static>; 6] {
+pub(super) fn own(format: u32) -> [Command<'static>; 6] {
     [
         Command::CreateTexture { texture: TEXTURE },
         Command::BindTexture {
@@ -90,6 +93,7 @@ fn own(format: u32) -> [Command<'static>; 6] {
         },
         draw_to(Some(FRAMEBUFFER)),
         Command::FramebufferTexture2D {
+            target: gl::GL_FRAMEBUFFER,
             attachment: gl::GL_COLOR_ATTACHMENT0,
             texture_target: FLAT,
             texture: Some(TEXTURE),
@@ -116,7 +120,11 @@ fn read(display: &mut Display, context: &mut Context, area: [i32; 4]) -> Pixels 
 }
 
 /// The pixels of all of what is bound, which is that large.
-fn read_all(display: &mut Display, context: &mut Context, size: [i32; 2]) -> Vec<[u8; 4]> {
+pub(super) fn read_all(
+    display: &mut Display,
+    context: &mut Context,
+    size: [i32; 2],
+) -> Vec<[u8; 4]> {
     let [width, height] = size;
     let pixels = read(display, context, [0, 0, width, height]);
     assert_eq!([pixels.columns, pixels.rows].map(u32::cast_signed), size);
@@ -124,7 +132,7 @@ fn read_all(display: &mut Display, context: &mut Context, size: [i32; 2]) -> Vec
 }
 
 /// The one color of all of what is bound.
-fn read_one(display: &mut Display, context: &mut Context, size: [i32; 2]) -> [u8; 4] {
+pub(super) fn read_one(display: &mut Display, context: &mut Context, size: [i32; 2]) -> [u8; 4] {
     let pixels = read_all(display, context, size);
     assert!(pixels.iter().all(|pixel| *pixel == pixels[0]), "{pixels:?}");
     pixels[0]
@@ -133,7 +141,11 @@ fn read_one(display: &mut Display, context: &mut Context, size: [i32; 2]) -> [u8
 const OWN: [i32; 2] = [4, 3];
 const CANVAS: [i32; 2] = [SIZE.width.cast_signed(), SIZE.height.cast_signed()];
 
-fn runs(display: &mut Display, context: &mut Context, command: Command<'_>) -> Result<(), Over> {
+pub(super) fn runs(
+    display: &mut Display,
+    context: &mut Context,
+    command: Command<'_>,
+) -> Result<(), Over> {
     let mut batch = Vec::new();
     push(&mut batch, &command).unwrap();
     context.run(display, &batch)
@@ -327,6 +339,7 @@ fn a_canvas_without_alpha() {
                     } => *texture = TextureId(30),
                     Command::CreateFramebuffer { framebuffer }
                     | Command::BindFramebuffer {
+                        target: gl::GL_FRAMEBUFFER,
                         framebuffer: Some(framebuffer),
                     } => *framebuffer = FramebufferId(40),
                     _ => {}
@@ -574,12 +587,14 @@ fn a_canvas_is_no_framebuffer_to_change() {
         let attachment = gl::GL_COLOR_ATTACHMENT0;
         for change in [
             Command::FramebufferTexture2D {
+                target: gl::GL_FRAMEBUFFER,
                 attachment,
                 texture_target: FLAT,
                 texture: None,
                 level: 0,
             },
             Command::FramebufferRenderbuffer {
+                target: gl::GL_FRAMEBUFFER,
                 attachment,
                 renderbuffer: None,
             },
@@ -612,7 +627,9 @@ fn what_a_page_asks_of_what_is_bound() {
             other => panic!("{other:?}"),
         };
         let complete = gl::GL_FRAMEBUFFER_COMPLETE.cast_signed();
-        let status = Numbers::StatusOfFramebuffer;
+        let status = Numbers::StatusOfFramebuffer {
+            target: gl::GL_FRAMEBUFFER,
+        };
         assert_eq!(asked(context, status), [complete]);
         let wrap = Numbers::OfTexture {
             target: FLAT,
@@ -623,6 +640,7 @@ fn what_a_page_asks_of_what_is_bound() {
         let depth = gl::GL_DEPTH_ATTACHMENT;
         // `FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE`.
         let of = |attachment| Numbers::OfAttachment {
+            target: gl::GL_FRAMEBUFFER,
             attachment,
             name: 0x8CD0,
         };
@@ -649,6 +667,7 @@ fn what_a_page_asks_of_what_is_bound() {
                 height: 3,
             }),
             Command::FramebufferRenderbuffer {
+                target: gl::GL_FRAMEBUFFER,
                 attachment: depth,
                 renderbuffer: Some(RENDERBUFFER),
             },

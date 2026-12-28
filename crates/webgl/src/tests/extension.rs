@@ -433,7 +433,7 @@ fn a_texture_of_depths_comes_without_pixels() {
         format: gl::RGBA,
         kind: gl::UNSIGNED_SHORT,
     };
-    context.read_pixels(area, Some((ArrayKind::Uint16, 64)));
+    context.read_pixels(area, Some((ArrayKind::Uint16, 0..64)));
     assert_eq!(told(&mut context), (vec![gl::INVALID_ENUM], vec![]));
 }
 
@@ -558,7 +558,7 @@ fn floats_are_read_as_such() {
             format,
             kind,
         };
-        let read = context.read_pixels(area, Some((array, len)));
+        let read = context.read_pixels(area, Some((array, 0..len)));
         let len = read.first().map(|read| {
             let mut rows = read.rows();
             rows.next().unwrap().1.len()
@@ -1074,16 +1074,16 @@ fn a_framebuffer_has_other_levels_and_formats() {
     ] {
         let (mut context, gpu, _its) = with_framebuffer(&[]);
         gpu.process().integers = vec![3];
-        let told = context.attachment_parameter(first, name, Some(false));
+        let told = context.attachment_parameter(TARGET, first, name, Attached::Renderbuffer);
         assert_eq!(told, Parameter::None);
         assert_eq!(errors(&mut context), [gl::INVALID_ENUM]);
         context.enable_extension(extension.name());
-        for is_texture in [false, true] {
-            let told = context.attachment_parameter(first, name, Some(is_texture));
+        for attached in [Attached::Renderbuffer, Attached::Texture] {
+            let told = context.attachment_parameter(TARGET, first, name, attached);
             assert_eq!(told, Parameter::Enum(3));
         }
         assert_eq!(errors(&mut context), NONE);
-        let told = context.attachment_parameter(first, name, None);
+        let told = context.attachment_parameter(TARGET, first, name, Attached::Nothing);
         assert_eq!(told, Parameter::None);
         assert_eq!(errors(&mut context), [gl::INVALID_ENUM]);
     }

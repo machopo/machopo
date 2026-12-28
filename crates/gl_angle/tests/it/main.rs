@@ -24,6 +24,7 @@ mod d3d11;
 mod dmabuf;
 mod draw;
 mod extensions;
+mod framebuffers;
 #[cfg(target_os = "macos")]
 mod metal;
 mod open;

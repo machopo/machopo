@@ -932,6 +932,15 @@ fn an_image_as_webgl_2s_formats() {
         let its = told(&mut context, &gpu);
         assert_eq!(its, wrong(gl::INVALID_ENUM), "{format:#x} {kind:#x}");
     }
+    // An array may be of it, or a part of what is.
+    let kind = gl::UNSIGNED_INT_2_10_10_10_REV;
+    let image = of(flat(FLAT, 0, 1, 1), gl::RGBA_INTEGER, kind);
+    let whole = to_all(gl::RGB10_A2UI.cast_signed());
+    assert_eq!(context.takes_source(&image, whole), None);
+    assert_eq!(told(&mut context, &gpu), wrong(gl::INVALID_VALUE));
+    assert!(context.takes_source(&image, from(0, 0)).is_some());
+    context.tex_image(image, whole, in_array(Some((ArrayKind::Uint32, &[0; 4]))));
+    assert_eq!(told(&mut context, &gpu).0, NONE);
 }
 
 /// `$kind`'s, as bytes.

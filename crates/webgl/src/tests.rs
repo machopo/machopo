@@ -1,6 +1,7 @@
 mod buffer;
 mod extension;
 mod framebuffer;
+mod framebuffer_2;
 mod loss;
 mod program;
 mod texture;
@@ -268,7 +269,9 @@ impl Gpu for Fake {
             Question::Floats(_) => {
                 Answer::Floats(BoundedVec::try_new(process.floats.clone()).unwrap())
             }
-            Question::Pixels(which) => Answer::Pixels(pixels(which, process.drawn)),
+            Question::Pixels(which) | Question::CanvasPixels(which) => {
+                Answer::Pixels(pixels(which, process.drawn))
+            }
             Question::IsEnabled(capability) => Answer::IsEnabled(capability == gl::BLEND),
             Question::IsCompiled(_) | Question::IsLinked(_) => Answer::IsDone(process.is_done),
             Question::Text(which) => Answer::Text(Text::new(&format!("{which:?}"))),

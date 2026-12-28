@@ -6997,13 +6997,13 @@ impl ArgType for PixelSource {
     }
 }
 
-/// The same for pixels to be written into it ([`ReadInto`]): how long it is.
+/// The same for pixels to be written into it ([`ReadInto`]): all of its bytes.
 pub struct PixelDestination;
 
 impl ArgType for PixelDestination {
     const DESC: TypeDesc = TypeDesc::NullableArrayBufferView;
     type Taken<T: FrontTypes> = Option<ViewTaken<T::Any>>;
-    type Param<'a, 'gc, T: FrontTypes + 'a> = Option<(ArrayKind, usize)>;
+    type Param<'a, 'gc, T: FrontTypes + 'a> = Option<(ArrayKind, Range<usize>)>;
 
     fn take<F: Front>(front: &mut F, index: usize) -> Option<Option<ViewTaken<F::Any>>> {
         PixelSource::take(front, index)
@@ -7014,9 +7014,9 @@ impl ArgType for PixelDestination {
         _: &ApiCx<'_, 'gc>,
         taken: &'a Option<ViewTaken<O::Any>>,
         _: usize,
-    ) -> Result<Option<(ArrayKind, usize)>, ApiError> {
+    ) -> Result<Option<(ArrayKind, Range<usize>)>, ApiError> {
         let taken = taken.as_ref();
-        Ok(taken.map(|taken| (taken.kind, op.view_len(taken.view))))
+        Ok(taken.map(|taken| (taken.kind, 0..op.view_len(taken.view))))
     }
 }
 

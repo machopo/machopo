@@ -30,6 +30,12 @@ pub enum Command<'a> {
     Clear {
         mask: u32,
     },
+    /// `clearBufferfv` and those like it.
+    ClearBuffer {
+        buffer: u32,
+        index: i32,
+        values: ClearValues,
+    },
     /// Which of the colors are written: of what the canvas shows, not the alpha of one
     /// that has none.
     ColorMask([bool; 4]),
@@ -228,6 +234,7 @@ pub enum Command<'a> {
     // is called is the one of its target.
     /// None is the canvas, which no framebuffer's function has changed.
     BindFramebuffer {
+        target: u32,
         framebuffer: Option<FramebufferId>,
     },
     BindRenderbuffer {
@@ -240,6 +247,13 @@ pub enum Command<'a> {
     BindTexture {
         target: u32,
         texture: Option<TextureId>,
+    },
+    /// The corners are two each, an x and a y of one and of the one across from it.
+    BlitFramebuffer {
+        from: [i32; 4],
+        to: [i32; 4],
+        mask: u32,
+        filter: u32,
     },
     /// The next part of what the command after it makes a texture of, which can't be sent in
     /// parts itself: a format of blocks is taken all at once.
@@ -306,14 +320,48 @@ pub enum Command<'a> {
         texture: TextureId,
     },
     FramebufferRenderbuffer {
+        target: u32,
         attachment: u32,
         renderbuffer: Option<RenderbufferId>,
     },
     FramebufferTexture2D {
+        target: u32,
         attachment: u32,
         texture_target: u32,
         texture: Option<TextureId>,
         level: i32,
+    },
+    /// Of a texture in space or in layers.
+    FramebufferTextureLayer {
+        target: u32,
+        attachment: u32,
+        texture: TextureId,
+        level: i32,
+        layer: i32,
+    },
+    /// `invalidateFramebuffer`, or `invalidateSubFramebuffer` of an area: its x and y, and how
+    /// wide and high it is.
+    InvalidateFramebuffer {
+        target: u32,
+        /// Numbers of 32 bits.
+        #[serde(borrow)]
+        attachments: Data<'a>,
+        area: Option<[i32; 4]>,
+    },
+    ReadBuffer {
+        buffer: u32,
+    },
+    /// `readPixels` to the buffer that is bound to `GL_PIXEL_PACK_BUFFER`, from `offset` on.
+    /// To an array it is a [question](super::Question::Pixels).
+    ReadPixelsToBuffer {
+        x: i32,
+        y: i32,
+        width: i32,
+        height: i32,
+        format: u32,
+        kind: u32,
+        offset: u32,
+        params: PixelStoreParams,
     },
     SamplerParameterf {
         sampler: SamplerId,
@@ -348,6 +396,15 @@ pub enum Command<'a> {
         #[serde(borrow)]
         pixels: Texels<'a>,
     },
+}
+
+/// What one of the things that a framebuffer has is filled with: a color, or a depth or a
+/// stencil, which is the first of the numbers.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub enum ClearValues {
+    Floats([f32; 4]),
+    Integers([i32; 4]),
+    Unsigned([u32; 4]),
 }
 
 /// Whether a command is all of what the page called, or that goes in several: what
@@ -463,6 +520,7 @@ macro_rules! plain_webgl_functions {
                 source_alpha: u32,
                 destination_alpha: u32
             );
+            ClearBufferfi = clear_buffer_fi(buffer: u32, index: i32, depth: f32, stencil: i32);
             ClearColor = clear_color(red: f32, green: f32, blue: f32, alpha: f32);
             ClearDepth = clear_depth(depth: f32);
             ClearStencil = clear_stencil(stencil: i32);
@@ -491,6 +549,13 @@ macro_rules! plain_webgl_functions {
             PolygonOffsetClamp = polygon_offset_clamp(factor: f32, units: f32, clamp: f32);
             RenderbufferStorage = renderbuffer_storage(
                 target: u32,
+                internal_format: u32,
+                width: i32,
+                height: i32
+            );
+            RenderbufferStorageMultisample = renderbuffer_storage_multisample(
+                target: u32,
+                samples: i32,
                 internal_format: u32,
                 width: i32,
                 height: i32

@@ -558,6 +558,7 @@ PROTOCOL_BOUNDED_WIRE_INNER_TYPES = {
     },
     "crates/protocol/src/webgl/command.rs": {
         "Blocks": "carried inside Command",
+        "ClearValues": "carried inside Command",
         "Command": "many carried inside WebGlMsg::Commands (BoundedBigBuffer)",
         "Data": "carried inside Command",
         "Part": "carried inside Command",

@@ -11,7 +11,12 @@ impl Page {
     /// another in its place while `wants` says so.
     fn that_listens() -> Self {
         let mut page = Self::with_context();
-        page.eval(
+        page.listens();
+        page
+    }
+
+    fn listens(&mut self) {
+        self.eval(
             "var log = [], wants = true;
              for (const what of ['lost', 'restored', 'creationerror'])
                  c.addEventListener('webglcontext' + what, event => {
@@ -19,7 +24,6 @@ impl Page {
                      if (wants) event.preventDefault();
                  }); 0",
         );
-        page
     }
 
     fn is_lost(&self, loss: Loss) {
@@ -68,6 +72,27 @@ impl Page {
 
 /// Where that isn't said, a test needn't wait till another is tried.
 const LATER: Duration = Duration::from_secs(5);
+
+/// Neither what was bound to be drawn to nor what was to be read is in the one that comes in
+/// its place.
+#[test]
+fn no_framebuffer_is_bound_in_a_context_that_is_back() {
+    let mut page = Page::with_context_2();
+    page.listens();
+    page.eval(
+        "var x = gl.getExtension('WEBGL_lose_context');
+         var bound = () => [gl.DRAW_FRAMEBUFFER_BINDING, gl.READ_FRAMEBUFFER_BINDING]
+             .map(name => gl.getParameter(name) !== null).join();
+         gl.bindFramebuffer(gl.FRAMEBUFFER, gl.createFramebuffer()); 0",
+    );
+    page.does("bound()", "true,true", &[]);
+    page.eval("x.loseContext()");
+    assert_eq!(page.hears_in(LATER), "lost true");
+    page.eval("x.restoreContext()");
+    page.frame();
+    assert_eq!(page.hears(), "restored false");
+    page.does("bound()", "false,false", &[]);
+}
 
 /// It hears of it in a task of its own, once, whoever finds out; and shows nothing.
 #[test]

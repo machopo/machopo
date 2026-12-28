@@ -187,6 +187,10 @@ fn samples_are_resolved() {
             let mut context = display.create_context(webgl).unwrap();
             let mut gl = display.make_current(&mut context).unwrap();
             gl.enable_drawing_buffers();
+            let resolve = |gl: &mut Current<'_>| {
+                let (mask, filter) = (gl::GL_COLOR_BUFFER_BIT, gl::GL_NEAREST);
+                gl.blit_framebuffer(0, 0, SIDE, SIDE, 0, 0, SIDE, SIDE, mask, filter);
+            };
             let texture = picture(&mut gl, Some(&[7; BYTES]));
             let [drawn, resolved] = [(); 2].map(|()| gl.create_framebuffer());
             let (target, color) = (gl::GL_RENDERBUFFER, gl::GL_COLOR_ATTACHMENT0);
@@ -210,12 +214,12 @@ fn samples_are_resolved() {
             gl.bind_framebuffer(gl::GL_DRAW_FRAMEBUFFER, resolved);
             let texture_2d = gl::GL_TEXTURE_2D;
             gl.framebuffer_texture_2d(gl::GL_DRAW_FRAMEBUFFER, color, texture_2d, texture, 0);
-            gl.resolve_framebuffer(SIDE, SIDE);
+            resolve(&mut gl);
             gl.bind_framebuffer(gl::GL_FRAMEBUFFER, resolved);
             let pixels = read(&mut gl);
             assert!(pixels.iter().all(|pixel| *pixel == [255, 0, 255, 0]));
             // To itself.
-            gl.resolve_framebuffer(SIDE, SIDE);
+            resolve(&mut gl);
             assert_eq!(gl.get_error(), gl::GL_INVALID_OPERATION, "{webgl:?}");
         }
     });

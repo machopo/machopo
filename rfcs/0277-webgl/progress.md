@@ -23,7 +23,7 @@
 | 2h fuzz、文件，整段的檢查 | 完成 | 2026-12-28 |
 | 3a `getContext("webgl2")`：和 WebGL 1 共用的成員，GLSL ES 3.00 的 shader、新的 uniform 和 attribute，一次畫很多個、vertex array、畫到好幾張 | 完成 | 2026-12-29 |
 | 3b 緩衝區：新的綁定點、互相複製、讀回來，uniform block | 完成 | 2026-12-29 |
-| 3c 3D 和陣列的 texture、`texStorage`、sampler，從緩衝區上傳和讀到緩衝區；framebuffer 分成讀和畫的、`blitFramebuffer`、MSAA 的 renderbuffer | | |
+| 3c 3D 和陣列的 texture、`texStorage`、sampler，從緩衝區上傳和讀到緩衝區；framebuffer 分成讀和畫的、`blitFramebuffer`、MSAA 的 renderbuffer | 完成 | 2026-12-29 |
 | 3d query、sync、transform feedback | | |
 | 3e WebGL 2 的擴充 | | |
 | 3f 畫布和 texture 的 `display-p3` | | |
@@ -459,3 +459,42 @@
 **和 Chrome 不一樣的**：`texImage2D(…, div)` 這樣最後給一個不是圖片的元素時，這裡是 `TypeError`；照 WebIDL 的字面，它會被當成數字 0（緩衝區裡的位置），變成 `INVALID_OPERATION`。
 
 **mutation test**：191 條（`webgl` 134、`dom`、`dom_api` 和 `dom_js` 32、`viz` 20、`gl_angle` 5），都在 overlay 裡跑，`viz` 和 `gl_angle` 的在 Radeon 和 lavapipe 上都跑。第一輪沒抓到的 11 條：6 條補了測試，抓到了（層和層之間有空隙時不能整塊複製、大得算不出來的 3D 的大小、陣列太短、大小算不出來、綁不成的 sampler、`ImageBitmap` 當來源），4 條是等價的（在 `docs/test-gaps.md`），1 條改了等於沒改。
+
+### 3c 後半：framebuffer（2026-12-29，同一台）
+
+`gl_angle`、`protocol`、`webgl`、`dom`、`dom_api`、`renderer` 的全部測試，`viz`、`dom_js`、`browser`、`shell` 的 WebGL 的測試和 `dom_wasm` 的 `wit` 通過；`viz` 和 `gl_angle` 的也用 lavapipe 跑過。隨機指令（加了這一步的）顯示卡和 lavapipe 上各 4,320 頁，都過。clippy、`cargo fmt --check`、八個 `sanity.py`、`protocol_overview.py --check` 通過。
+
+**怎麼做的**：
+
+- **網頁的 canvas 在 ANGLE 裡是一個普通的 framebuffer**，所以網頁說「畫到 canvas」「讀 canvas」時，GPU process 換成那一個；抗鋸齒的 canvas 要讀時先合成一張。哪個顏色要畫、要讀（`drawBuffers`、`readBuffer`）也另外記，網頁問的時候看到的是 `BACK`。
+- **WebGL 2 的 canvas 的深度一律是 `DEPTH24_STENCIL8`**，不管網頁要的是深度、stencil 還是兩個都要：複製深度時兩邊的格式要一樣，網頁沒辦法知道 canvas 是哪一種，Chrome 和 WebKit 也是這一種。
+- **`alpha: false` 的 canvas 底下其實有 alpha**（圖交給 Viz 時要 RGBA），所以複製完再把 alpha 填回 1。從一個像素取樣好幾次的 framebuffer 複製過來時，OpenGL ES 要兩邊格式一樣：先複製到一張沒有 alpha 的，再到 canvas。這樣才會和沒有 alpha 的 canvas 一樣，該收的收、該錯的錯。
+- **`readPixels` 讀到緩衝區裡**只送位置和怎麼排，ANGLE 寫，網頁不等。
+- **`toDataURL`、`drawImage` 要 canvas 的內容**改成一個自己的問題（`CanvasPixels`）：網頁那時綁著什麼 framebuffer、什麼緩衝區都不影響，也不用先換掉再換回來。
+- **`getInternalformatParameter`** 問的是顯示卡，整數的格式例外：OpenGL ES 3.0 說它們不能取樣好幾次，renderer 自己答。
+
+**找到的問題**：
+
+- 影片當 texture 時，大小用的是 `videoWidth`、`videoHeight`。像素不是正方形的影片這兩個不一樣，要用影片實際有幾個像素（Khronos 的 `npot-video-sizing` 找到的）。
+- 圖片當 texture 時收了 `RGB10_A2UI`，規範裡只有這一種格式不能用圖片填。綁著 `PIXEL_UNPACK_BUFFER` 時拿還沒有畫面的影片來填，錯誤是 `INVALID_VALUE`，要是 `INVALID_OPERATION`。
+- lavapipe（Mesa 用 CPU 畫的驅動）複製深度或 stencil 其中一個時，兩個都複製。是它自己的錯，顯示卡上沒有；測試在這裡放寬。
+
+**和 Chrome 不一樣的**：
+
+- renderbuffer 的格式給 `DEPTH_STENCIL` 時，`RENDERBUFFER_INTERNAL_FORMAT` 說的是 `DEPTH24_STENCIL8`，和 Firefox 一樣；Chrome 和 WebKit 說網頁給的那個。
+- `invalidateFramebuffer` 用在不完整的 framebuffer 上不是錯誤；Blink 是 `INVALID_FRAMEBUFFER_OPERATION`。
+- `getInternalformatParameter` 問 `SAMPLES` 以外的，一律是 `INVALID_ENUM`；Blink 對整數的格式不看問的是什麼，都給空的陣列。
+
+**Khronos 的測試**：WebGL 1 一樣過 971 頁裡的 937 頁。WebGL 2 跑了這一步的目錄：
+
+| 目錄 | 過 | 沒過的 |
+|---|---|---|
+| `conformance2/reading`、`renderbuffers`、`samplers`、`uniforms` | 27／27 | |
+| `conformance2/rendering` | 49／50 | 要 transform feedback（3d） |
+| `conformance2/buffers`、`misc`、`state` | 15／25 | 要 query、sync、transform feedback（3d）和 WebGL 2 的擴充（3e） |
+| `conformance2/textures` | 787／926 | 68 頁用 `OffscreenCanvas` 的 WebGL（第 4 段）、68 頁用 SVG 的圖片（原本就沒有）、`origin-clean-conformance-offscreencanvas`（第 4 段），另外 2 頁在下面 |
+| `conformance/textures` | 137／157 | 和 WebGL 1 時沒過的一樣 |
+
+另外 2 頁：`immutable-tex-render-feedback` Chrome 160 也沒過（ANGLE 對不能用的 mipmap 範圍說法不同）；`tex-image-10bpc` 要 16 位元的 PNG，我們的圖片一律先解成 8 位元（寫在 `docs/limitations.md`）。
+
+**mutation test**：192 條（`webgl` 94、`viz` 64、`dom`、`dom_api` 和 `dom_js` 28、`gl_angle` 6），都在 overlay 裡跑，`viz` 和 `gl_angle` 的在 Radeon 和 lavapipe 上都跑。第一輪抓到 178 條。沒抓到的 14 條：11 條補了測試，抓到了（大多是「讀的和畫的不是同一個 framebuffer」時沒有分開測），2 條是等價的（在 `docs/test-gaps.md`），1 條是多餘的檢查，拿掉了。

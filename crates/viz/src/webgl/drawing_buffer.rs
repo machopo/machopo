@@ -24,8 +24,9 @@ pub(super) struct DrawingBuffer {
     picture: Picture,
     /// What the page draws to, unless it has bound one of its own.
     framebuffer: u32,
-    /// The page's own, while that is bound.
-    of_page: Option<u32>,
+    /// The page's own that it draws to and that it reads, while one is bound for that.
+    draws_to: Option<u32>,
+    reads_from: Option<u32>,
     /// The colors are drawn to these, if the page has several samples a pixel, and else to
     /// the picture.
     samples: Option<Samples>,
@@ -34,9 +35,10 @@ pub(super) struct DrawingBuffer {
     depth_stencil: Option<u32>,
     /// Which of the colors the page has written.
     color_mask: [bool; 4],
-    /// Whether a shader's color goes to the canvas at all: else it is as if none of them were
-    /// written.
-    has_color: bool,
+    /// Whether a shader's color goes to the canvas at all, and whether there are any to read:
+    /// where it is `GL_BACK` that the page has it draw to and read, and not `GL_NONE`.
+    is_drawn: bool,
+    is_read: bool,
 }
 
 /// Several of each pixel, in a renderbuffer. The picture gets their mean once it is to be
@@ -152,11 +154,13 @@ impl DrawingBuffer {
             pictures,
             picture,
             framebuffer,
-            of_page: None,
+            draws_to: None,
+            reads_from: None,
             samples,
             depth_stencil,
             color_mask: [true; 4],
-            has_color: true,
+            is_drawn: true,
+            is_read: true,
         };
         this.make_room(gl);
         this.draw_to_picture(gl)?;
@@ -169,51 +173,121 @@ impl DrawingBuffer {
         self.samples.is_some()
     }
 
-    /// The page draws to `framebuffer` from now on, and none is the canvas.
-    pub(super) fn bind_framebuffer(&mut self, gl: &mut Current<'_>, framebuffer: Option<u32>) {
-        self.of_page = framebuffer;
+    /// The page draws to `framebuffer` from now on, or reads it, or both, as `target` says:
+    /// none is the canvas. It is an error if that says something else.
+    pub(super) fn bind_framebuffer(
+        &mut self,
+        gl: &mut Current<'_>,
+        target: u32,
+        framebuffer: Option<u32>,
+    ) -> Result<(), u32> {
+        match target {
+            gl::GL_FRAMEBUFFER => {
+                self.draws_to = framebuffer;
+                self.reads_from = framebuffer;
+            }
+            gl::GL_DRAW_FRAMEBUFFER => self.draws_to = framebuffer,
+            gl::GL_READ_FRAMEBUFFER => self.reads_from = framebuffer,
+            _ => return Err(gl::GL_INVALID_ENUM),
+        }
+        self.bind_pages(gl);
+        self.mask_colors(gl);
+        Ok(())
+    }
+
+    /// The page's `framebuffer` is no more: where it was bound, the canvas is now, where
+    /// OpenGL has what isn't there.
+    pub(super) fn framebuffer_deleted(&mut self, gl: &mut Current<'_>, framebuffer: u32) {
+        self.draws_to.take_if(|bound| *bound == framebuffer);
+        self.reads_from.take_if(|bound| *bound == framebuffer);
         self.bind_pages(gl);
         self.mask_colors(gl);
     }
 
-    /// The page's `framebuffer` is no more: if it was bound, the canvas is now, where OpenGL
-    /// has what isn't there.
-    pub(super) fn framebuffer_deleted(&mut self, gl: &mut Current<'_>, framebuffer: u32) {
-        if self.of_page == Some(framebuffer) {
-            self.bind_framebuffer(gl, None);
+    /// Whether what is bound to `target` is the canvas, and none of the page's own.
+    pub(super) fn is_bound(&self, target: u32) -> bool {
+        match target {
+            gl::GL_READ_FRAMEBUFFER => self.reads_from.is_none(),
+            _ => self.draws_to.is_none(),
         }
-    }
-
-    pub(super) fn is_bound(&self) -> bool {
-        self.of_page.is_none()
     }
 
     /// Whether what is read is the canvas and has no alpha: that of the picture is no
     /// business of the page's.
     pub(super) fn is_read_without_alpha(&self) -> bool {
-        self.is_bound() && !self.attributes.alpha
+        self.reads_from.is_none() && !self.attributes.alpha
     }
 
-    /// Does `read`, which reads the pixels of what is bound. Of the canvas they are the
-    /// picture's: OpenGL ES doesn't read where a pixel has several samples.
+    /// Does `read`, which reads the pixels of what is bound for that. Of the canvas they are
+    /// the picture's: OpenGL ES doesn't read where a pixel has several samples.
     pub(super) fn read<T>(
         &self,
         gl: &mut Current<'_>,
         read: impl FnOnce(&mut Current<'_>) -> T,
     ) -> T {
-        let Some(samples) = self.samples.filter(|_| self.is_bound()) else {
+        let is_one = self.reads_from.is_none() && self.is_read;
+        let Some(samples) = self.samples.filter(|_| is_one) else {
             return read(gl);
         };
         self.resolve(gl, samples);
-        gl.bind_framebuffer(gl::GL_FRAMEBUFFER, samples.resolved);
+        gl.bind_framebuffer(gl::GL_READ_FRAMEBUFFER, samples.resolved);
         let result = read(gl);
-        gl.bind_framebuffer(gl::GL_FRAMEBUFFER, self.framebuffer);
+        self.bind_pages(gl);
+        result
+    }
+
+    /// The same of the canvas, whatever the page has bound to read and to be read to.
+    pub(super) fn read_canvas<T>(
+        &self,
+        gl: &mut Current<'_>,
+        read: impl FnOnce(&mut Current<'_>) -> T,
+    ) -> T {
+        let target = gl::GL_PIXEL_PACK_BUFFER;
+        let buffer = match gl.webgl() {
+            WebGl::One => 0,
+            WebGl::Two => integer(gl, gl::GL_PIXEL_PACK_BUFFER_BINDING).cast_unsigned(),
+        };
+        if buffer != 0 {
+            gl.bind_buffer(target, 0);
+        }
+        let result = if let Some(samples) = self.samples {
+            self.resolve(gl, samples);
+            gl.bind_framebuffer(gl::GL_READ_FRAMEBUFFER, samples.resolved);
+            read(gl)
+        } else {
+            gl.bind_framebuffer(gl::GL_READ_FRAMEBUFFER, self.framebuffer);
+            self.with_colors_to_read(gl, read)
+        };
+        self.bind_pages(gl);
+        if buffer != 0 {
+            gl.bind_buffer(target, buffer);
+        }
+        result
+    }
+
+    /// Does `read` while the canvas is bound to be read and has its colors for that, whether
+    /// or not the page wants them.
+    fn with_colors_to_read<T>(
+        &self,
+        gl: &mut Current<'_>,
+        read: impl FnOnce(&mut Current<'_>) -> T,
+    ) -> T {
+        if self.is_read {
+            return read(gl);
+        }
+        gl.read_buffer(gl::GL_COLOR_ATTACHMENT0);
+        let result = read(gl);
+        gl.read_buffer(gl::GL_NONE);
         result
     }
 
     fn bind_pages(&self, gl: &mut Current<'_>) {
-        let framebuffer = self.of_page.unwrap_or(self.framebuffer);
-        gl.bind_framebuffer(gl::GL_FRAMEBUFFER, framebuffer);
+        let draws_to = self.draws_to.unwrap_or(self.framebuffer);
+        let reads_from = self.reads_from.unwrap_or(self.framebuffer);
+        gl.bind_framebuffer(gl::GL_FRAMEBUFFER, draws_to);
+        if reads_from != draws_to {
+            gl.bind_framebuffer(gl::GL_READ_FRAMEBUFFER, reads_from);
+        }
     }
 
     /// The canvas is of `size` now, with nothing on it. The viewport stays as the page has
@@ -266,32 +340,156 @@ impl DrawingBuffer {
         gl: &mut Current<'_>,
         buffers: &[u32],
     ) -> Result<(), u32> {
-        if !self.is_bound() {
+        if self.draws_to.is_some() {
             gl.draw_buffers(buffers);
             return Ok(());
         }
-        self.has_color = match buffers {
+        self.is_drawn = match buffers {
             [gl::GL_BACK] => true,
             [gl::GL_NONE] => false,
             _ => return Err(gl::GL_INVALID_OPERATION),
         };
+        gl.draw_buffers(&[of_canvas(self.is_drawn)]);
+        Ok(())
+    }
+
+    /// Which of what the page reads its colors are read from, as `set_draw_buffers` has it.
+    pub(super) fn set_read_buffer(&mut self, gl: &mut Current<'_>, buffer: u32) -> Result<(), u32> {
+        if self.reads_from.is_some() {
+            gl.read_buffer(buffer);
+            return Ok(());
+        }
+        self.is_read = match buffer {
+            gl::GL_BACK => true,
+            gl::GL_NONE => false,
+            gl::GL_COLOR_ATTACHMENT0..=gl::GL_COLOR_ATTACHMENT31 => {
+                return Err(gl::GL_INVALID_OPERATION);
+            }
+            _ => return Err(gl::GL_INVALID_ENUM),
+        };
+        gl.read_buffer(of_canvas(self.is_read));
+        Ok(())
+    }
+
+    /// Copies pixels from what the page reads to what it draws to: those between two corners,
+    /// each an x and a y.
+    pub(super) fn blit(
+        &self,
+        gl: &mut Current<'_>,
+        [from_x0, from_y0, from_x1, from_y1]: [i32; 4],
+        [to_x0, to_y0, to_x1, to_y1]: [i32; 4],
+        mask: u32,
+        filter: u32,
+    ) {
+        let copy = |gl: &mut Current<'_>| {
+            gl.blit_framebuffer(
+                from_x0, from_y0, from_x1, from_y1, to_x0, to_y0, to_x1, to_y1, mask, filter,
+            );
+        };
+        let is_colored =
+            mask & gl::GL_COLOR_BUFFER_BIT != 0 && self.draws_to.is_none() && self.is_drawn;
+        if !is_colored || self.attributes.alpha {
+            return copy(gl);
+        }
+        if self.samples.is_none() && self.has_samples_to_read(gl) {
+            self.copy_without_alpha(gl, copy);
+        } else {
+            copy(gl);
+        }
+        // Which colors are written says nothing of what is copied, and these may have an
+        // alpha. The scissors do of both.
+        let is_discarded = gl.is_enabled(gl::GL_RASTERIZER_DISCARD);
+        gl.disable(gl::GL_RASTERIZER_DISCARD);
+        gl.color_mask(false, false, false, true);
+        gl.clear_buffer_fv(gl::GL_COLOR, 0, &[0.0, 0.0, 0.0, 1.0]);
+        turn(gl, gl::GL_RASTERIZER_DISCARD, is_discarded);
         self.mask_colors(gl);
+    }
+
+    /// Whether a pixel of what the page reads has several samples.
+    fn has_samples_to_read(&self, gl: &mut Current<'_>) -> bool {
+        let Some(reads_from) = self.reads_from else {
+            return false;
+        };
+        // It says so only of what is drawn to.
+        gl.bind_framebuffer(gl::GL_DRAW_FRAMEBUFFER, reads_from);
+        let samples = integer(gl, gl::GL_SAMPLES);
+        gl.bind_framebuffer(gl::GL_DRAW_FRAMEBUFFER, self.framebuffer);
+        samples > 0
+    }
+
+    /// Does `copy`, from what has several samples a pixel to the canvas, which has one and no
+    /// alpha: OpenGL ES copies those only to what is of their format, which is without alpha
+    /// too then. The picture is not, so they go to such a one first.
+    fn copy_without_alpha(&self, gl: &mut Current<'_>, copy: impl FnOnce(&mut Current<'_>)) {
+        let bound = integer(gl, gl::GL_RENDERBUFFER_BINDING).cast_unsigned();
+        let [framebuffer, renderbuffer] = [gl.create_framebuffer(), gl.create_renderbuffer()];
+        let (width, height) = (side(self.size.width), side(self.size.height));
+        let all = |gl: &mut Current<'_>| {
+            let (mask, filter) = (gl::GL_COLOR_BUFFER_BIT, gl::GL_NEAREST);
+            gl.blit_framebuffer(0, 0, width, height, 0, 0, width, height, mask, filter);
+        };
+        gl.bind_framebuffer(gl::GL_FRAMEBUFFER, framebuffer);
+        let first = gl::GL_COLOR_ATTACHMENT0;
+        self.attach(gl, first, gl::GL_RGB8, renderbuffer);
+        if let Some(behind) = self.depth_stencil {
+            // The page's copy is one, which goes wrong as a whole.
+            let (attachment, _) = self.behind();
+            let target = gl::GL_RENDERBUFFER;
+            gl.framebuffer_renderbuffer(gl::GL_FRAMEBUFFER, attachment, target, behind);
+        }
+        // What the page's copy doesn't reach stays. The scissors are as the page has them,
+        // for all three.
+        gl.bind_framebuffer(gl::GL_READ_FRAMEBUFFER, self.framebuffer);
+        self.with_colors_to_read(gl, all);
+        self.bind_pages(gl);
+        gl.bind_framebuffer(gl::GL_DRAW_FRAMEBUFFER, framebuffer);
+        copy(gl);
+        gl.bind_framebuffer(gl::GL_READ_FRAMEBUFFER, framebuffer);
+        gl.bind_framebuffer(gl::GL_DRAW_FRAMEBUFFER, self.framebuffer);
+        all(gl);
+        self.bind_pages(gl);
+        gl.delete_framebuffer(framebuffer);
+        gl.bind_renderbuffer(gl::GL_RENDERBUFFER, bound);
+        gl.delete_renderbuffer(renderbuffer);
+    }
+
+    /// The page needs nothing any more of what is at `attachments` of what is bound to
+    /// `target`, or of `area` of that.
+    pub(super) fn invalidate(
+        &self,
+        gl: &mut Current<'_>,
+        target: u32,
+        attachments: &[u32],
+        area: Option<[i32; 4]>,
+    ) -> Result<(), u32> {
+        if !self.is_bound(target) {
+            gl.invalidate_framebuffer(target, attachments, area);
+            return Ok(());
+        }
+        let mut of_canvas = Vec::new();
+        for attachment in attachments {
+            match *attachment {
+                // They are shown yet, and one without an alpha has to keep it.
+                gl::GL_COLOR => {}
+                gl::GL_DEPTH => of_canvas.push(gl::GL_DEPTH_ATTACHMENT),
+                gl::GL_STENCIL => of_canvas.push(gl::GL_STENCIL_ATTACHMENT),
+                _ => return Err(gl::GL_INVALID_ENUM),
+            }
+        }
+        gl.invalidate_framebuffer(target, &of_canvas, area);
         Ok(())
     }
 
     /// What the page is told `name` is, where what it is here is none of its doing.
     pub(super) fn integers(&self, name: u32) -> Option<Vec<i32>> {
+        let buffer = |is_one| if is_one { gl::GL_BACK } else { gl::GL_NONE };
+        let buffer = |is_one| Some(vec![buffer(is_one).cast_signed()]);
         match name {
-            gl::GL_ALPHA_BITS if self.is_read_without_alpha() => Some(vec![0]),
+            gl::GL_ALPHA_BITS if self.draws_to.is_none() && !self.attributes.alpha => Some(vec![0]),
             gl::GL_COLOR_WRITEMASK => Some(self.color_mask.map(i32::from).to_vec()),
-            gl::GL_DRAW_BUFFER0 if self.is_bound() => {
-                let buffer = if self.has_color {
-                    gl::GL_BACK
-                } else {
-                    gl::GL_NONE
-                };
-                Some(vec![buffer.cast_signed()])
-            }
+            gl::GL_DRAW_BUFFER0 if self.draws_to.is_none() => buffer(self.is_drawn),
+            gl::GL_READ_BUFFER if self.reads_from.is_none() => buffer(self.is_read),
             _ => None,
         }
     }
@@ -303,20 +501,32 @@ impl DrawingBuffer {
             self.attach(gl, gl::GL_COLOR_ATTACHMENT0, gl::GL_RGBA8, renderbuffer);
         }
         if let Some(renderbuffer) = self.depth_stencil {
-            let (attachment, format) = match self.attributes {
-                DrawingBufferAttributes { depth: false, .. } => {
-                    (gl::GL_STENCIL_ATTACHMENT, gl::GL_STENCIL_INDEX8)
-                }
-                DrawingBufferAttributes { stencil: false, .. } => {
-                    (gl::GL_DEPTH_ATTACHMENT, gl::GL_DEPTH_COMPONENT24)
-                }
-                _ => (gl::GL_DEPTH_STENCIL_ATTACHMENT, gl::GL_DEPTH24_STENCIL8),
+            let (attachment, format) = self.behind();
+            let format = match gl.webgl() {
+                WebGl::One => format,
+                // A page copies them only from and to what is of the same format, which it
+                // can't ask for: other engines have this one, whichever it wants of them.
+                WebGl::Two => gl::GL_DEPTH24_STENCIL8,
             };
             self.attach(gl, attachment, format, renderbuffer);
         }
         gl.bind_renderbuffer(gl::GL_RENDERBUFFER, bound);
     }
 
+    /// Where what is behind the colors is, and of which format, if there is any.
+    fn behind(&self) -> (u32, u32) {
+        match self.attributes {
+            DrawingBufferAttributes { depth: false, .. } => {
+                (gl::GL_STENCIL_ATTACHMENT, gl::GL_STENCIL_INDEX8)
+            }
+            DrawingBufferAttributes { stencil: false, .. } => {
+                (gl::GL_DEPTH_ATTACHMENT, gl::GL_DEPTH_COMPONENT24)
+            }
+            _ => (gl::GL_DEPTH_STENCIL_ATTACHMENT, gl::GL_DEPTH24_STENCIL8),
+        }
+    }
+
+    /// Room at the attachment of what is bound, for as many pixels and samples as there are.
     fn attach(&self, gl: &mut Current<'_>, attachment: u32, format: u32, renderbuffer: u32) {
         let target = gl::GL_RENDERBUFFER;
         let (width, height) = (side(self.size.width), side(self.size.height));
@@ -347,13 +557,18 @@ impl DrawingBuffer {
         Ok(())
     }
 
-    /// Gives the picture the pixels of what the page drew: the canvas is bound, but not any
-    /// more afterwards.
+    /// Gives the picture the pixels of what the page drew. What it has bound isn't any more
+    /// afterwards.
     fn resolve(&self, gl: &mut Current<'_>, Samples { resolved, .. }: Samples) {
         let has_scissors = gl.is_enabled(gl::GL_SCISSOR_TEST);
         gl.disable(gl::GL_SCISSOR_TEST);
+        gl.bind_framebuffer(gl::GL_READ_FRAMEBUFFER, self.framebuffer);
         gl.bind_framebuffer(gl::GL_DRAW_FRAMEBUFFER, resolved);
-        gl.resolve_framebuffer(side(self.size.width), side(self.size.height));
+        let (width, height) = (side(self.size.width), side(self.size.height));
+        let (mask, filter) = (gl::GL_COLOR_BUFFER_BIT, gl::GL_NEAREST);
+        self.with_colors_to_read(gl, |gl| {
+            gl.blit_framebuffer(0, 0, width, height, 0, 0, width, height, mask, filter);
+        });
         turn(gl, gl::GL_SCISSOR_TEST, has_scissors);
     }
 
@@ -375,18 +590,32 @@ impl DrawingBuffer {
         };
         nothing.set(gl);
         gl.color_mask(true, true, true, true);
+        if !self.is_drawn {
+            gl.draw_buffers(&[of_canvas(true)]);
+        }
         gl.clear(gl::GL_COLOR_BUFFER_BIT | gl::GL_DEPTH_BUFFER_BIT | gl::GL_STENCIL_BUFFER_BIT);
+        if !self.is_drawn {
+            gl.draw_buffers(&[of_canvas(false)]);
+        }
         pages.set(gl);
         self.mask_colors(gl);
     }
 
     fn mask_colors(&self, gl: &mut Current<'_>) {
-        let [red, green, blue, alpha] = self
-            .color_mask
-            .map(|is_written| is_written && (self.has_color || !self.is_bound()));
+        let [red, green, blue, alpha] = self.color_mask;
         // One of the page's own may have an alpha.
-        let has_alpha = self.attributes.alpha || !self.is_bound();
+        let has_alpha = self.attributes.alpha || self.draws_to.is_some();
         gl.color_mask(red, green, blue, alpha && has_alpha);
+    }
+}
+
+/// What OpenGL has the canvas' colors as, which is a framebuffer to it like the page's own: or
+/// that it has none.
+fn of_canvas(is_one: bool) -> u32 {
+    if is_one {
+        gl::GL_COLOR_ATTACHMENT0
+    } else {
+        gl::GL_NONE
     }
 }
 

@@ -5,6 +5,7 @@
 
 mod buffers;
 mod extensions;
+mod framebuffers;
 mod loss;
 mod programs;
 mod sources;
@@ -169,9 +170,11 @@ impl Gpu for Fake {
             Question::Floats(_) => {
                 Answer::Floats(BoundedVec::try_new(vec![0.5, 0.0, 1.0, 0.25]).unwrap())
             }
-            Question::Pixels(_) if process.has_no_pixels => return None,
-            Question::Pixels(which) => {
-                process.told.push(format!("{which:?}"));
+            Question::Pixels(_) | Question::CanvasPixels(_) if process.has_no_pixels => {
+                return None;
+            }
+            Question::Pixels(which) | Question::CanvasPixels(which) => {
+                process.told.push(format!("{question:?}"));
                 Answer::Pixels(pixels(which))
             }
             // A buffer of 16 bytes.

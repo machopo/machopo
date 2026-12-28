@@ -336,7 +336,7 @@ fn fill_with<'gc, O: OpFront>(
     is_whole: bool,
     source: ImageBitmapSourceParam<'gc>,
 ) -> Result<(), ApiError> {
-    if cx.with_webgl(this, |context| context.is_lost()) {
+    if !cx.with_webgl(this, |context| context.takes_sources()) {
         return Ok(());
     }
     let video = match source {
@@ -383,7 +383,13 @@ fn fill_with<'gc, O: OpFront>(
         fail(cx, this, gl::INVALID_OPERATION);
         return Ok(());
     }
-    if let ImageBitmapSourceData::Pixels { premultiplied, .. } = &mut data {
+    if let ImageBitmapSourceData::Pixels {
+        data: pixels,
+        size,
+        premultiplied,
+        ..
+    } = &mut data
+    {
         if let ImageBitmapSourceParam::ImageBitmap(_) = source {
             // It is as its page had it made.
             unpack = Unpack {
@@ -393,6 +399,10 @@ fn fill_with<'gc, O: OpFront>(
         } else if video.is_some() {
             // No picture has alpha: it is the same either way.
             *premultiplied = unpack.is_premultiplied;
+            // It is as large as its pixels are many, and not as it is shown.
+            if let Some(decoded) = pixels.decoded {
+                *size = (decoded.width, decoded.height);
+            }
         }
     }
     let options = ImageBitmapOptions {

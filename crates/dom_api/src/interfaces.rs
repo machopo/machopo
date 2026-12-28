@@ -6180,9 +6180,9 @@ crate::declare! {
         method bindAttribLocation(program: WebGLProgram, index: u32, name: DomString) =
             webgl::bind_attrib_location;
         method bindBuffer(target: u32, buffer: Option<WebGLBuffer>) = webgl::bind_buffer;
-        method bindFramebuffer(target: u32, framebuffer: Option<WebGLFramebuffer>) = webgl::bind_framebuffer;
+        method bindFramebuffer(target: u32, framebuffer: Option<WebGLFramebuffer>) = webgl::framebuffer::bind_framebuffer;
         method bindRenderbuffer(target: u32, renderbuffer: Option<WebGLRenderbuffer>) =
-            webgl::bind_renderbuffer;
+            webgl::framebuffer::bind_renderbuffer;
         method bindTexture(target: u32, texture: Option<WebGLTexture>) = webgl::texture::bind_texture;
         method blendColor(
             red: UnrestrictedFloat,
@@ -6197,7 +6197,7 @@ crate::declare! {
             webgl::blend_func_separate;
         method bufferData(target: u32, data: BufferDataOrSize, usage: u32) = webgl::buffer_data;
         method bufferSubData(target: u32, offset: LongLong, data: AllowSharedBufferSource) = webgl::buffer_sub_data;
-        method checkFramebufferStatus(target: u32) -> u32 = webgl::check_framebuffer_status;
+        method checkFramebufferStatus(target: u32) -> u32 = webgl::framebuffer::check_framebuffer_status;
         method clear(mask: u32) = webgl::clear;
         method clearColor(
             red: UnrestrictedFloat,
@@ -6253,16 +6253,16 @@ crate::declare! {
         // Null once the context is lost, which their types in WebGL's specification
         // don't say.
         method createBuffer() -> WebGLBuffer = webgl::create_buffer;
-        method createFramebuffer() -> WebGLFramebuffer = webgl::create_framebuffer;
+        method createFramebuffer() -> WebGLFramebuffer = webgl::framebuffer::create_framebuffer;
         method createProgram() -> WebGLProgram = webgl::create_program;
-        method createRenderbuffer() -> WebGLRenderbuffer = webgl::create_renderbuffer;
+        method createRenderbuffer() -> WebGLRenderbuffer = webgl::framebuffer::create_renderbuffer;
         method createShader(r#type: u32) -> Option<WebGLShader> = webgl::create_shader;
         method createTexture() -> WebGLTexture = webgl::texture::create_texture;
         method cullFace(mode: u32) = webgl::cull_face;
         method deleteBuffer(buffer: Option<WebGLBuffer>) = webgl::delete_buffer;
-        method deleteFramebuffer(framebuffer: Option<WebGLFramebuffer>) = webgl::delete_framebuffer;
+        method deleteFramebuffer(framebuffer: Option<WebGLFramebuffer>) = webgl::framebuffer::delete_framebuffer;
         method deleteProgram(program: Option<WebGLProgram>) = webgl::delete_program;
-        method deleteRenderbuffer(renderbuffer: Option<WebGLRenderbuffer>) = webgl::delete_renderbuffer;
+        method deleteRenderbuffer(renderbuffer: Option<WebGLRenderbuffer>) = webgl::framebuffer::delete_renderbuffer;
         method deleteShader(shader: Option<WebGLShader>) = webgl::delete_shader;
         method deleteTexture(texture: Option<WebGLTexture>) = webgl::texture::delete_texture;
         method depthFunc(func: u32) = webgl::depth_func;
@@ -6283,14 +6283,14 @@ crate::declare! {
             attachment: u32,
             renderbuffertarget: u32,
             renderbuffer: Option<WebGLRenderbuffer>,
-        ) = webgl::framebuffer_renderbuffer;
+        ) = webgl::framebuffer::framebuffer_renderbuffer;
         method framebufferTexture2D(
             target: u32,
             attachment: u32,
             textarget: u32,
             texture: Option<WebGLTexture>,
             level: i32,
-        ) = webgl::framebuffer_texture_2d;
+        ) = webgl::framebuffer::framebuffer_texture_2d;
         method frontFace(mode: u32) = webgl::front_face;
         method generateMipmap(target: u32) = webgl::generate_mipmap;
         method getActiveAttrib(program: WebGLProgram, index: u32) -> Option<WebGLActiveInfo> =
@@ -6306,13 +6306,13 @@ crate::declare! {
             target: u32,
             attachment: u32,
             pname: u32,
-        ) -> WebGlParameter = webgl::get_framebuffer_attachment_parameter;
+        ) -> WebGlParameter = webgl::framebuffer::get_framebuffer_attachment_parameter;
         method getParameter(pname: u32) -> WebGlParameter = webgl::get_parameter;
         method getProgramInfoLog(program: WebGLProgram) -> Option<DomString> = webgl::get_program_info_log;
         method getProgramParameter(program: WebGLProgram, pname: u32) -> WebGlParameter =
             webgl::get_program_parameter;
         method getRenderbufferParameter(target: u32, pname: u32) -> WebGlParameter =
-            webgl::get_renderbuffer_parameter;
+            webgl::framebuffer::get_renderbuffer_parameter;
         method getShaderInfoLog(shader: WebGLShader) -> Option<DomString> = webgl::get_shader_info_log;
         method getShaderParameter(shader: WebGLShader, pname: u32) -> WebGlParameter = webgl::get_shader_parameter;
         method getShaderPrecisionFormat(
@@ -6330,9 +6330,9 @@ crate::declare! {
         method hint(target: u32, mode: u32) = webgl::hint;
         method isBuffer(buffer: Option<WebGLBuffer>) -> bool = webgl::is_buffer;
         method isEnabled(cap: u32) -> bool = webgl::is_enabled;
-        method isFramebuffer(framebuffer: Option<WebGLFramebuffer>) -> bool = webgl::is_framebuffer;
+        method isFramebuffer(framebuffer: Option<WebGLFramebuffer>) -> bool = webgl::framebuffer::is_framebuffer;
         method isProgram(program: Option<WebGLProgram>) -> bool = webgl::is_program;
-        method isRenderbuffer(renderbuffer: Option<WebGLRenderbuffer>) -> bool = webgl::is_renderbuffer;
+        method isRenderbuffer(renderbuffer: Option<WebGLRenderbuffer>) -> bool = webgl::framebuffer::is_renderbuffer;
         method isShader(shader: Option<WebGLShader>) -> bool = webgl::is_shader;
         method isTexture(texture: Option<WebGLTexture>) -> bool = webgl::texture::is_texture;
         method lineWidth(width: UnrestrictedFloat) = webgl::line_width;
@@ -6347,7 +6347,7 @@ crate::declare! {
             format: u32,
             r#type: u32,
             pixels: PixelDestination,
-        ) -> ReadInto<6> = webgl::read_pixels;
+        ) -> ReadInto<6> = webgl::framebuffer::read_pixels;
         method renderbufferStorage(target: u32, internalformat: u32, width: i32, height: i32) =
             webgl::renderbuffer_storage;
         method sampleCoverage(value: UnrestrictedFloat, invert: bool) = webgl::sample_coverage;
@@ -6817,6 +6817,68 @@ crate::declare! {
             dstOffset?: LongLong,
             length?: u32,
         ) -> ReadInto<2> = webgl::webgl2::get_buffer_sub_data;
+        method blitFramebuffer(
+            srcX0: i32,
+            srcY0: i32,
+            srcX1: i32,
+            srcY1: i32,
+            dstX0: i32,
+            dstY0: i32,
+            dstX1: i32,
+            dstY1: i32,
+            mask: u32,
+            filter: u32,
+        ) = webgl::framebuffer::blit_framebuffer;
+        method framebufferTextureLayer(
+            target: u32,
+            attachment: u32,
+            texture: Option<WebGLTexture>,
+            level: i32,
+            layer: i32,
+        ) = webgl::framebuffer::framebuffer_texture_layer;
+        method invalidateFramebuffer(target: u32, attachments: Uint32List) =
+            webgl::framebuffer::invalidate_framebuffer;
+        method invalidateSubFramebuffer(
+            target: u32,
+            attachments: Uint32List,
+            x: i32,
+            y: i32,
+            width: i32,
+            height: i32,
+        ) = webgl::framebuffer::invalidate_sub_framebuffer;
+        method readBuffer(src: u32) = webgl::framebuffer::read_buffer;
+        method getInternalformatParameter(
+            target: u32,
+            internalformat: u32,
+            pname: u32,
+        ) -> WebGlParameter = webgl::framebuffer::get_internalformat_parameter;
+        method renderbufferStorageMultisample(
+            target: u32,
+            samples: i32,
+            internalformat: u32,
+            width: i32,
+            height: i32,
+        ) = webgl::renderbuffer_storage_multisample;
+        method readPixels(
+            x: i32,
+            y: i32,
+            width: i32,
+            height: i32,
+            format: u32,
+            r#type: u32,
+            offset: LongLong,
+        ) = webgl::framebuffer::read_pixels_to_buffer;
+        #[front]
+        method readPixels(
+            x: i32,
+            y: i32,
+            width: i32,
+            height: i32,
+            format: u32,
+            r#type: u32,
+            dstData: ViewPart,
+            dstOffset: LongLong,
+        ) -> ReadInto<6> = webgl::framebuffer::read_pixels_from;
         method texImage2D(
             target: u32,
             level: i32,
@@ -7387,6 +7449,29 @@ crate::declare! {
             offset: LongLong,
         ) = webgl::webgl2::draw_range_elements;
         method drawBuffers(buffers: Uint32List) = webgl::extension::draw_buffers;
+        #[front]
+        method clearBufferfv(
+            buffer: u32,
+            drawbuffer: i32,
+            values: Float32ListPart,
+            srcOffset?: u32,
+        ) = webgl::framebuffer::clear_buffer_fv;
+        #[front]
+        method clearBufferiv(
+            buffer: u32,
+            drawbuffer: i32,
+            values: Int32ListPart,
+            srcOffset?: u32,
+        ) = webgl::framebuffer::clear_buffer_iv;
+        #[front]
+        method clearBufferuiv(
+            buffer: u32,
+            drawbuffer: i32,
+            values: Uint32ListPart,
+            srcOffset?: u32,
+        ) = webgl::framebuffer::clear_buffer_uiv;
+        method clearBufferfi(buffer: u32, drawbuffer: i32, depth: UnrestrictedFloat, stencil: i32) =
+            webgl::clear_buffer_fi;
         method createVertexArray() -> WebGLVertexArrayObject =
             webgl::extension::create_vertex_array;
         method deleteVertexArray(vertexArray: Option<WebGLVertexArrayObject>) =

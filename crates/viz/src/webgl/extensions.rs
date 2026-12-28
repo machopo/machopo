@@ -631,15 +631,20 @@ mod tests {
                         },
                         Command::CreateFramebuffer { framebuffer },
                         Command::BindFramebuffer {
+                            target: gl::GL_FRAMEBUFFER,
                             framebuffer: Some(framebuffer),
                         },
                         Command::FramebufferTexture2D {
+                            target: gl::GL_FRAMEBUFFER,
                             attachment: FIRST,
                             texture_target: FLAT,
                             texture: Some(texture),
                             level: 0,
                         },
-                        Command::BindFramebuffer { framebuffer: None },
+                        Command::BindFramebuffer {
+                            target: gl::GL_FRAMEBUFFER,
+                            framebuffer: None,
+                        },
                     ];
                     run(display, context, &own);
                     let buffer_and_mask = |display: &mut Display, context: &mut Context| {
@@ -666,6 +671,7 @@ mod tests {
                     assert!([[255; 4], [0, 0, 0, 255]].contains(&next), "{next:?}");
                     // Nor has it a part in what else is drawn to, and that none in it.
                     let bind = Command::BindFramebuffer {
+                        target: gl::GL_FRAMEBUFFER,
                         framebuffer: Some(framebuffer),
                     };
                     run(display, context, &[bind, CLEAR]);
@@ -676,7 +682,10 @@ mod tests {
                     assert_eq!(pixel(display, context, [1, 1]), RED);
                     run(display, context, &[to(&[FIRST]), CLEAR]);
                     assert_eq!(pixel(display, context, [1, 1]), BLUE);
-                    let canvas = Command::BindFramebuffer { framebuffer: None };
+                    let canvas = Command::BindFramebuffer {
+                        target: gl::GL_FRAMEBUFFER,
+                        framebuffer: None,
+                    };
                     run(display, context, &[canvas, CLEAR]);
                     assert_ne!(pixel(display, context, [1, 1]), BLUE);
                     run(display, context, &[to(&[gl::GL_BACK]), CLEAR]);
@@ -865,9 +874,11 @@ mod tests {
                     image(gl::GL_RGBA, Texels::Zeros),
                     Command::CreateFramebuffer { framebuffer },
                     Command::BindFramebuffer {
+                        target: gl::GL_FRAMEBUFFER,
                         framebuffer: Some(framebuffer),
                     },
                     Command::FramebufferTexture2D {
+                        target: gl::GL_FRAMEBUFFER,
                         attachment: gl::GL_COLOR_ATTACHMENT0,
                         texture_target: FLAT,
                         texture: Some(texture),
@@ -876,7 +887,9 @@ mod tests {
                 ];
                 run(display, context, &begin);
                 let is_complete = |display: &mut Display, context: &mut Context| {
-                    let status = Question::Integers(Numbers::StatusOfFramebuffer);
+                    let status = Question::Integers(Numbers::StatusOfFramebuffer {
+                        target: gl::GL_FRAMEBUFFER,
+                    });
                     match context.answer(display, status) {
                         Ok(Answer::Integers(status)) => {
                             status.to_vec() == [gl::GL_FRAMEBUFFER_COMPLETE.cast_signed()]

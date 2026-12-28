@@ -216,6 +216,28 @@ const ATTACHMENTS: [u32; 6] = [
     gl::GL_DEPTH_STENCIL_ATTACHMENT,
 ];
 
+/// What a framebuffer is bound to, both that is drawn to and is read more often.
+const FRAMEBUFFERS: [u32; 5] = [
+    gl::GL_FRAMEBUFFER,
+    gl::GL_FRAMEBUFFER,
+    gl::GL_DRAW_FRAMEBUFFER,
+    gl::GL_READ_FRAMEBUFFER,
+    5,
+];
+
+/// What a renderbuffer is of: `RGBA4`, `RGB565`, `DEPTH_STENCIL` and `RGBA8UI` among them.
+const STORED: [u32; 9] = [
+    gl::GL_DEPTH_COMPONENT16,
+    gl::GL_STENCIL_INDEX8,
+    gl::GL_DEPTH24_STENCIL8,
+    gl::GL_RGBA8,
+    gl::GL_RGBA8,
+    0x8056,
+    0x8D62,
+    0x84F9,
+    0x8D7C,
+];
+
 /// How a texture is read: its names and what they may be.
 const HOW_READ: [u32; 9] = [
     0x2800,
@@ -347,6 +369,20 @@ const DRAWN_TO: [&[u32]; 6] = [
     &[7; 40],
 ];
 
+/// What of a framebuffer, or of the canvas, needn't be kept.
+const NEEDED_NO_MORE: [&[u32]; 7] = [
+    &[gl::GL_COLOR_ATTACHMENT0],
+    &[gl::GL_DEPTH_ATTACHMENT, gl::GL_STENCIL_ATTACHMENT],
+    &[
+        gl::GL_DEPTH_STENCIL_ATTACHMENT,
+        gl::GL_COLOR_ATTACHMENT0 + 1,
+    ],
+    &[gl::GL_COLOR],
+    &[gl::GL_COLOR, gl::GL_DEPTH, gl::GL_STENCIL],
+    &[],
+    &[7; 40],
+];
+
 /// The corners of a triangle and more, as bytes.
 const DATA: [u8; 100] = {
     let corners = [-1f32, -1., 1., -1., -1., 1.];
@@ -424,7 +460,24 @@ impl AnyCommand<'_> {
             ("Resize", "height") => return self.random.of(&[0, 1, 16, 40]),
             // The renderer lets the page have no other.
             (_, "attachment") => return self.random.of(&ATTACHMENTS),
-            ("RenderbufferStorage", "target") => return gl::GL_RENDERBUFFER,
+            ("RenderbufferStorage" | "RenderbufferStorageMultisample", "target") => {
+                return gl::GL_RENDERBUFFER;
+            }
+            (command, "target") if command.contains("Framebuffer") => {
+                return self.random.of(&FRAMEBUFFERS);
+            }
+            ("ReadBuffer", _) if is_right => &[
+                gl::GL_BACK,
+                gl::GL_NONE,
+                gl::GL_COLOR_ATTACHMENT0,
+                gl::GL_COLOR_ATTACHMENT0 + 1,
+            ],
+            ("ClearBuffer", "buffer") if is_right => {
+                &[gl::GL_COLOR, gl::GL_COLOR, gl::GL_DEPTH, gl::GL_STENCIL]
+            }
+            ("ClearBufferfi", _) if is_right => &[gl::GL_DEPTH_STENCIL],
+            ("BlitFramebuffer", "filter") if is_right => &[gl::GL_NEAREST, gl::GL_LINEAR],
+            ("ReadPixelsToBuffer", "kind") if is_right => &PIXELS,
             ("BindTexture" | "GenerateMipmap" | "TexParameterf" | "TexParameteri", "target") => {
                 return self.random.of(&TEXTURES);
             }
@@ -440,14 +493,11 @@ impl AnyCommand<'_> {
                     self.random.of(&IMAGES)
                 };
             }
-            ("RenderbufferStorage", "internal_format") if is_right => &[
-                gl::GL_DEPTH_COMPONENT16,
-                gl::GL_STENCIL_INDEX8,
-                // `RGBA4`, `RGB565` and `DEPTH_STENCIL`.
-                0x8056,
-                0x8D62,
-                0x84F9,
-            ],
+            ("RenderbufferStorage" | "RenderbufferStorageMultisample", "internal_format")
+                if is_right =>
+            {
+                &STORED
+            }
             ("CompressedTexImage" | "CompressedTexSubImage", "format" | "internal_format")
                 if is_right =>
             {
@@ -498,7 +548,7 @@ impl AnyCommand<'_> {
             ) if is_right => &[gl::GL_POINTS, gl::GL_TRIANGLES],
             ("ClipControl" | "PolygonMode", _) if is_right => &CLIPPED,
             (_, "divisor") if is_right => &[0, 0, 1, 2],
-            ("Clear", "mask") if is_right => {
+            ("Clear" | "BlitFramebuffer", "mask") if is_right => {
                 &[gl::GL_COLOR_BUFFER_BIT, gl::GL_COLOR_BUFFER_BIT | 0x500]
             }
             (_, "capability") if is_right => &CAPABILITIES,
@@ -533,9 +583,17 @@ impl AnyCommand<'_> {
             "size" if !self.random.one_in(12) => self.random.of(&[1, 2, 3, 4]),
             "location" if !self.random.one_in(12) => self.random.of(&LOCATIONS),
             // No side is so long that all of them take long to clear.
-            "width" | "height" if self.command == "RenderbufferStorage" => {
+            "width" | "height" if self.command.starts_with("RenderbufferStorage") => {
                 self.random.of(&[0, 1, 4, 32, 100, -1, i32::MAX])
             }
+            "samples" => self.random.of(&[0, 1, 4, 4, 5, -1, i32::MAX]),
+            "width" | "height" if self.command == "ReadPixelsToBuffer" => {
+                self.random.of(&[0, 1, 1, 2, 4, 32, -1, i32::MAX])
+            }
+            "from" | "to" | "area" if !self.random.one_in(12) => {
+                self.random.of(&[0, 0, 1, 4, 16, 32, 40, -3])
+            }
+            "index" | "layer" if !self.random.one_in(12) => self.random.of(&[0, 0, 0, 1]),
             "width" if self.command.contains("Tex") => {
                 self.random.of(&[0, 1, 2, 4, 4, 4, 32, 100, -1, i32::MAX])
             }
@@ -650,6 +708,10 @@ impl<'de> de::Deserializer<'de> for &mut AnyCommand<'_> {
                 let all = self.random.of(&DRAWN_TO);
                 return visitor.visit_borrowed_bytes(bytemuck::cast_slice(all));
             }
+            "attachments" => {
+                let all = self.random.of(&NEEDED_NO_MORE);
+                return visitor.visit_borrowed_bytes(bytemuck::cast_slice(all));
+            }
             "blocks" => self.random.of(&[0, 8, 8, 16, 16, 32, 100]),
             // Of uniforms: what each kind has for one, and more.
             "values" => self.random.of(&[0, 1, 4, 8, 12, 16, 32, 36, 48, 64, 100]),
@@ -688,7 +750,7 @@ impl<'de> de::Deserializer<'de> for &mut AnyCommand<'_> {
         match kind {
             // What a field is: the command is what it was.
             "Part" | "UniformKind" | "Extension" => return visitor.visit_enum(Field(one)),
-            "Blocks" | "Texels" => {
+            "Blocks" | "ClearValues" | "Texels" => {
                 return visitor.visit_enum(Within { command: self, one });
             }
             _ => {}
@@ -863,8 +925,8 @@ impl<'de> de::SeqAccess<'de> for Fields<'_, '_> {
 struct Page {
     random: Random,
     things: Things,
-    /// Where it draws: none is the canvas.
-    framebuffer: Option<FramebufferId>,
+    /// Where it draws, and what it reads: none is the canvas.
+    bound: [Option<FramebufferId>; 2],
     called: Vec<String>,
 }
 
@@ -967,16 +1029,21 @@ impl Page {
                 },
                 Command::CreateFramebuffer { framebuffer },
                 Command::BindFramebuffer {
+                    target: gl::GL_FRAMEBUFFER,
                     framebuffer: Some(framebuffer),
                 },
                 Command::FramebufferTexture2D {
+                    target: gl::GL_FRAMEBUFFER,
                     attachment: gl::GL_COLOR_ATTACHMENT0,
                     texture_target: gl::GL_TEXTURE_2D,
                     texture: Some(texture),
                     level: 0,
                 },
                 TRIANGLE,
-                Command::BindFramebuffer { framebuffer: None },
+                Command::BindFramebuffer {
+                    target: gl::GL_FRAMEBUFFER,
+                    framebuffer: None,
+                },
             ],
         ]
         .concat();
@@ -1000,15 +1067,25 @@ impl Page {
                 continue;
             };
             match command {
-                Command::BindFramebuffer { framebuffer } => self.framebuffer = framebuffer,
-                Command::DeleteFramebuffer { framebuffer }
-                    if self.framebuffer == Some(framebuffer) =>
-                {
-                    self.framebuffer = None;
+                Command::BindFramebuffer {
+                    target,
+                    framebuffer,
+                } => match target {
+                    gl::GL_FRAMEBUFFER => self.bound = [framebuffer; 2],
+                    gl::GL_DRAW_FRAMEBUFFER => self.bound[0] = framebuffer,
+                    gl::GL_READ_FRAMEBUFFER => self.bound[1] = framebuffer,
+                    _ => {}
+                },
+                Command::DeleteFramebuffer { framebuffer } => {
+                    for bound in &mut self.bound {
+                        bound.take_if(|bound| *bound == framebuffer);
+                    }
                 }
                 // The renderer has none of the canvas changed.
-                Command::FramebufferRenderbuffer { .. } | Command::FramebufferTexture2D { .. }
-                    if self.framebuffer.is_none() =>
+                Command::FramebufferRenderbuffer { target, .. }
+                | Command::FramebufferTexture2D { target, .. }
+                | Command::FramebufferTextureLayer { target, .. }
+                    if self.bound[usize::from(target == gl::GL_READ_FRAMEBUFFER)].is_none() =>
                 {
                     continue;
                 }
@@ -1030,15 +1107,22 @@ impl Page {
             2 => Question::IsEnabled(self.random.of(&CAPABILITIES)),
             3 => Question::Integers(self.numbers()),
             4 => Question::Floats(self.numbers()),
-            5 => Question::Pixels(PixelsOf {
-                x: self.random.of(&[0, 0, 1, 31, -1, i32::MAX]),
-                y: self.random.of(&[0, 0, 1, 15, -1, i32::MIN]),
-                width: self.random.of(&[0, 1, 4, 32, 40, -1, i32::MAX]),
-                height: self.random.of(&[0, 1, 4, 16, 20, -1, i32::MAX]),
-                format: self.random.of(&FORMATS),
-                kind: self.random.of(&PIXELS),
-                bytes: self.random.of(&[0, 3, 64, 2048, 3200]),
-            }),
+            5 => {
+                let which = PixelsOf {
+                    x: self.random.of(&[0, 0, 1, 31, -1, i32::MAX]),
+                    y: self.random.of(&[0, 0, 1, 15, -1, i32::MIN]),
+                    width: self.random.of(&[0, 1, 4, 32, 40, -1, i32::MAX]),
+                    height: self.random.of(&[0, 1, 4, 16, 20, -1, i32::MAX]),
+                    format: self.random.of(&FORMATS),
+                    kind: self.random.of(&PIXELS),
+                    bytes: self.random.of(&[0, 3, 64, 2048, 3200]),
+                };
+                if self.random.one_in(3) {
+                    Question::CanvasPixels(which)
+                } else {
+                    Question::Pixels(which)
+                }
+            }
             6 if !shaders.is_empty() => {
                 let shader = ShaderId(self.random.of(shaders));
                 match self.random.below(3) {
@@ -1069,7 +1153,7 @@ impl Page {
         let programs = &self.things.there["ProgramId"];
         let samplers = &self.things.there["SamplerId"];
         let index = self.random.of(&[0, 0, 1, 15, 16, u32::MAX]);
-        match self.random.below(13) {
+        match self.random.below(14) {
             0 => Numbers::OfBuffer {
                 target: self.random.of(&BUFFERS),
                 name: self
@@ -1132,11 +1216,20 @@ impl Page {
                 name: self.random.of(&[gl::GL_RENDERBUFFER_WIDTH, 0x8D50, 5]),
             },
             7 => Numbers::OfAttachment {
+                target: self.random.of(&FRAMEBUFFERS),
                 attachment: self.random.of(&ATTACHMENTS),
                 // The object's type, the texture's level and side.
                 name: self.random.of(&[0x8CD0, 0x8CD2, 0x8CD3, 5]),
             },
-            8 => Numbers::StatusOfFramebuffer,
+            8 => Numbers::StatusOfFramebuffer {
+                target: self.random.of(&FRAMEBUFFERS),
+            },
+            13 => Numbers::OfRenderbufferFormat {
+                format: self.random.of(&STORED),
+                name: self
+                    .random
+                    .of(&[gl::GL_NUM_SAMPLE_COUNTS, gl::GL_SAMPLES, 5]),
+            },
             _ => Numbers::OfContext {
                 name: self.random.of(&NAMES),
             },
@@ -1217,7 +1310,7 @@ fn a_page_calls_anything_and_only_it_hears_of_it() {
         let mut others = Page {
             random: Random::of_page(0),
             things: Things::default(),
-            framebuffer: None,
+            bound: [None; 2],
             called: Vec::new(),
         };
         assert_eq!(other.run(display, &others.begin()), Ok(()));
@@ -1228,7 +1321,7 @@ fn a_page_calls_anything_and_only_it_hears_of_it() {
             let mut calls = Page {
                 random: Random::of_page(page),
                 things: Things::default(),
-                framebuffer: None,
+                bound: [None; 2],
                 called: Vec::new(),
             };
             let begin = calls.begin();

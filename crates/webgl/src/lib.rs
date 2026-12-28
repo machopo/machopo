@@ -43,8 +43,9 @@ use gfx::Size;
 use protocol::BoundedBigBuffer;
 pub use protocol::plain_webgl_functions;
 pub use protocol::webgl::{
-    ActiveInfo, Answer, Command, Compiled, Created, DrawingBufferAttributes, Extension, Extensions,
-    Limits, Linked, Plain, Question, UniformKind, WebGl2Limits, WebGlPictureId, WebGlVersion,
+    ActiveInfo, Answer, ClearValues, Command, Compiled, Created, DrawingBufferAttributes,
+    Extension, Extensions, Limits, Linked, Plain, Question, UniformKind, WebGl2Limits,
+    WebGlPictureId, WebGlVersion,
 };
 use protocol::webgl::{FramebufferId, MAX_BATCH_BYTES, RenderbufferId, push};
 
@@ -53,7 +54,7 @@ use crate::buffer::PixelBuffers;
 use crate::extension::Has;
 pub use crate::extension::List;
 pub use crate::formats::ArrayKind;
-pub use crate::framebuffer::{Area, ReadBack};
+pub use crate::framebuffer::{Area, Attached, ReadBack, values_to_clear};
 pub use crate::loss::Loss;
 use crate::loss::Lost;
 use crate::object::LetGo;
@@ -173,7 +174,9 @@ pub struct Context {
     let_go: Arc<LetGo>,
     units: Units,
     /// What the page draws to, and none is its canvas.
-    framebuffer: Option<FramebufferId>,
+    drawn: Option<FramebufferId>,
+    /// What it reads, which WebGL 1 has no other for.
+    read: Option<FramebufferId>,
     renderbuffer: Option<RenderbufferId>,
     pixel_store: PixelStore,
     pixel_buffers: PixelBuffers,
@@ -218,7 +221,8 @@ impl Context {
             links: SequenceNumber::starting_at(1),
             let_go: Arc::default(),
             units: Units::default(),
-            framebuffer: None,
+            drawn: None,
+            read: None,
             renderbuffer: None,
             pixel_store: PixelStore::default(),
             pixel_buffers: PixelBuffers::default(),
@@ -330,7 +334,7 @@ impl Context {
     }
 
     /// One of the functions that are numbers alone, of which the GPU process looks at most.
-    pub fn plain(&mut self, plain: Plain) {
+    pub fn plain(&mut self, mut plain: Plain) {
         let is_right = match plain {
             Plain::Enable { capability } | Plain::Disable { capability } => {
                 self.has_capability(capability)
@@ -339,9 +343,15 @@ impl Context {
             Plain::GenerateMipmap { target } => self.has_texture(target),
             Plain::RenderbufferStorage {
                 target,
-                internal_format,
+                ref mut internal_format,
                 ..
-            } => self.may_store(target, internal_format),
+            } => self.may_store(target, internal_format, 0),
+            Plain::RenderbufferStorageMultisample {
+                target,
+                samples,
+                ref mut internal_format,
+                ..
+            } => self.may_store(target, internal_format, samples),
             Plain::TexParameterf { target, name, .. }
             | Plain::TexParameteri { target, name, .. } => {
                 self.has_texture(target) && self.tex_parameter_kind(name).is_some()

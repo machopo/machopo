@@ -36,10 +36,11 @@ pub struct WebGlRenderingContext {
     array_buffer: Member<WebGlObject>,
     copy_read_buffer: Member<WebGlObject>,
     copy_write_buffer: Member<WebGlObject>,
-    framebuffer: Member<WebGlObject>,
+    draw_framebuffer: Member<WebGlObject>,
     pixel_pack_buffer: Member<WebGlObject>,
     pixel_unpack_buffer: Member<WebGlObject>,
     program: Member<WebGlObject>,
+    read_framebuffer: Member<WebGlObject>,
     renderbuffer: Member<WebGlObject>,
     transform_feedback_buffer: Member<WebGlObject>,
     uniform_buffer: Member<WebGlObject>,
@@ -163,12 +164,14 @@ pub enum WebGlBinding {
     CopyReadBuffer,
     CopyWriteBuffer,
     ElementArrayBuffer,
-    /// None is the canvas.
-    Framebuffer,
+    /// What it draws to, where none is the canvas.
+    DrawFramebuffer,
     PixelPackBuffer,
     PixelUnpackBuffer,
     /// What it draws with.
     Program,
+    /// The same as what it draws to, but for WebGL 2.
+    ReadFramebuffer,
     Renderbuffer,
     TransformFeedbackBuffer,
     UniformBuffer,
@@ -213,10 +216,11 @@ impl<'gc> Cx<'_, 'gc> {
                 array_buffer: None,
                 copy_read_buffer: None,
                 copy_write_buffer: None,
-                framebuffer: None,
+                draw_framebuffer: None,
                 pixel_pack_buffer: None,
                 pixel_unpack_buffer: None,
                 program: None,
+                read_framebuffer: None,
                 renderbuffer: None,
                 transform_feedback_buffer: None,
                 uniform_buffer: None,
@@ -252,7 +256,10 @@ impl<'gc> Cx<'_, 'gc> {
         });
         let vertices = self.create_webgl_vertices(count);
         let its = context.into_ref();
-        let others = [&its.framebuffer, &its.program, &its.renderbuffer];
+        let others = [&its.draw_framebuffer, &its.program];
+        let others = others
+            .into_iter()
+            .chain([&its.read_framebuffer, &its.renderbuffer]);
         let bound = webgl_buffers(context).into_iter().chain(others);
         for bound in bound.chain([&its.vertex_array]) {
             bound.set(self.gc, None);
@@ -562,10 +569,11 @@ impl<'gc> Cx<'_, 'gc> {
             WebGlBinding::ElementArrayBuffer => {
                 &self.webgl_vertices(context).into_ref().element_array_buffer
             }
-            WebGlBinding::Framebuffer => &its.framebuffer,
+            WebGlBinding::DrawFramebuffer => &its.draw_framebuffer,
             WebGlBinding::PixelPackBuffer => &its.pixel_pack_buffer,
             WebGlBinding::PixelUnpackBuffer => &its.pixel_unpack_buffer,
             WebGlBinding::Program => &its.program,
+            WebGlBinding::ReadFramebuffer => &its.read_framebuffer,
             WebGlBinding::Renderbuffer => &its.renderbuffer,
             WebGlBinding::TransformFeedbackBuffer => &its.transform_feedback_buffer,
             WebGlBinding::UniformBuffer => &its.uniform_buffer,
@@ -689,8 +697,8 @@ impl<'gc> Cx<'_, 'gc> {
         (index < attributes.len()).then(|| attributes.get(self.gc, index))?
     }
 
-    /// `object` is deleted: `context` has it bound nowhere any more, and nor does the
-    /// framebuffer have it that is bound, or the vertex array. Those that aren't keep it, as
+    /// `object` is deleted: `context` has it bound nowhere any more, and nor do the
+    /// framebuffers have it that are bound, or the vertex array. Those that aren't keep it, as
     /// in OpenGL.
     pub fn unbind_webgl_object(
         &self,
@@ -717,7 +725,10 @@ impl<'gc> Cx<'_, 'gc> {
                     }
                 }
             }
-            WebGlObjectKind::Framebuffer(_) => unbind(&context.framebuffer),
+            WebGlObjectKind::Framebuffer(_) => {
+                unbind(&context.draw_framebuffer);
+                unbind(&context.read_framebuffer);
+            }
             WebGlObjectKind::Renderbuffer(_) => {
                 unbind(&context.renderbuffer);
                 self.detach_webgl_object(context, object);
@@ -745,15 +756,18 @@ impl<'gc> Cx<'_, 'gc> {
         }
     }
 
-    /// The framebuffer that `context` has bound doesn't have `object` any more.
+    /// The framebuffers that `context` has bound don't have `object` any more.
     fn detach_webgl_object(
         &self,
         context: Gc<'gc, WebGlRenderingContext>,
         object: Gc<'gc, WebGlObject>,
     ) {
-        let framebuffer = context.framebuffer.get(self.gc);
-        if let Some(parts) = framebuffer.and_then(|framebuffer| framebuffer.parts.get(self.gc)) {
-            self.remove_from(parts, object);
+        for bound in [&context.draw_framebuffer, &context.read_framebuffer] {
+            let framebuffer = bound.get(self.gc);
+            if let Some(parts) = framebuffer.and_then(|framebuffer| framebuffer.parts.get(self.gc))
+            {
+                self.remove_from(parts, object);
+            }
         }
     }
 

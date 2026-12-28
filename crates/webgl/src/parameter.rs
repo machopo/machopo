@@ -178,7 +178,9 @@ fn kind(name: u32) -> Option<Kind> {
 fn kind_of_2(name: u32) -> Option<Kind> {
     Some(match name {
         gl::RASTERIZER_DISCARD => Kind::Bool,
-        gl::DRAW_BUFFER0..=gl::DRAW_BUFFER15 | gl::FRAGMENT_SHADER_DERIVATIVE_HINT => Kind::Enum,
+        gl::DRAW_BUFFER0..=gl::DRAW_BUFFER15
+        | gl::FRAGMENT_SHADER_DERIVATIVE_HINT
+        | gl::READ_BUFFER => Kind::Enum,
         _ => return None,
     })
 }
