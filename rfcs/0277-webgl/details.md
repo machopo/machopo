@@ -168,13 +168,15 @@ A 的兩個地方要小心：
 
 `WEBGL_debug_renderer_info` 的 `UNMASKED_RENDERER_WEBGL`，35% 的頁面瀏覽會讀。
 
-| | 說什麼 |
-| --- | --- |
-| Chromium | 照實說（`GL_RENDERER` 的字串） |
-| Firefox | 換成差不多的一類，加上「, or similar」；要求抵抗指紋時一律是「Mozilla」（`SanitizeRenderer.cpp`） |
-| WebKit | 一律「Apple GPU」 |
+| | 說什麼 | 這台筆電上（2026-12-28） |
+| --- | --- | --- |
+| Chromium | 照實說（`GL_RENDERER` 的字串） | `ANGLE (AMD, Vulkan 1.4.363 (AMD Radeon 890M Graphics (RADV STRIX1) (0x0000150E)), radv)` |
+| Firefox | 換成差不多的一類，加上「, or similar」；要求抵抗指紋時一律是「Mozilla」（`SanitizeRenderer.cpp`） | `Radeon R9 200 Series, or similar` |
+| WebKit | 一律「Apple GPU」 | |
 
-說得越細，越容易認出是同一個人；完全不說，有些網頁會以為沒有顯示卡，改用低畫質或擋下來【推論】。第 2 段決定。
+- ANGLE 給 WebGL 的 context 的字串不帶驅動的版本（`Display::generateRendererString` 的 `includeFullVersion`）。
+- 函式庫拿它做什麼：`detect-gpu` 查跑分表決定畫質；luma.gl 9.4.2（deck.gl 用的）看廠牌決定 shader 的 `#define`（`platform-defines.ts`）；Babylon.js 碰到 `Mali-G72` 時關掉一個功能。
+- 說得越細，越容易認出是同一個人；完全不說，有些網頁會以為沒有顯示卡，改用低畫質或擋下來【推論】。
 
 ## 函式和擴充
 
