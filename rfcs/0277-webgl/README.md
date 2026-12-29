@@ -249,6 +249,7 @@ renderer 只記它本來就得記的，其他的問 GPU process（WebKit 的做�
    - 不選一次就不給：驅動偶爾出錯一次，開著的地圖和遊戲就都要重新整理。
    - 不選不分網站（Firefox、WebKit）：一個壞的網頁害到所有網頁。
 16. **Khronos 的測試裡 Chrome 160 過的，我們也要過，才預設打開**（2026-12-29；數字和三家的做法見 `details.md` 的「Khronos 的 WebGL 測試」）。沒過的幾乎都是同一件事：SVG 檔的 `<img>` 畫不進 canvas，這一段補上。剩下的一頁一頁列在 `scripts/webgl/expected.txt`，各寫理由。Windows 和 macOS 上也各跑一次整套；沒過的都要知道為什麼。
+17. **影片的顏色由 Viz 換好，再交給 ANGLE**（2026-12-29，第 5 段）。Viz 用自己的 device、和螢幕上同一個 shader，把影片的 YUV 換成 RGB，畫進和 ANGLE 共用的 texture；ANGLE 再用 `GL_CHROMIUM_copy_texture` 複製進網頁的 texture（上下顛倒、乘上 alpha、換格式都由它做）。ANGLE 等 Viz 畫完是排在 GPU 上等，CPU 不停。Chrome 這樣做。好處是換顏色的程式只有一份，WebGL 裡和螢幕上的顏色一定一樣，以後 GPU 畫的 2D canvas 和 WebGPU 也走同一條路；代價是 GPU 多畫一次，每個用到影片的 context 多一張 RGB 的圖（1080p 約 8 MB，4K 約 32 MB）。不選的：ANGLE 直接讀 YUV、自己換（Firefox、WebKit），少畫一次，但換顏色的程式要有兩份、三個平台各要一套只給影片用的匯入，Windows 還要先和解影片的共用 device；由 CPU 等 Viz 畫完再複製，最簡單，但所有網頁的 WebGL 在同一條 thread 上，會一起停。
    - 不選照現在的樣子就打開：把 SVG 檔的圖示、地圖的標記畫進 WebGL 或 2D 的 canvas 很常見，現在什麼都沒有。
    - 不選一頁都不能不過（Khronos 發認證的規則）：剩下的 Chrome 也不過，要改的是 ANGLE 和驅動；另有幾頁和 WPT 要的相反。
 
