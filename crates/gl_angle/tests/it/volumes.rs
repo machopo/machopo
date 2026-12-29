@@ -369,13 +369,14 @@ fn a_sampler() {
         let both = [RED, BLUE];
         let both = both.as_flattened();
         gl.tex_image_2d(flat, 0, RGBA as i32, 2, 1, 0, RGBA, BYTE, both);
+        // As near the middle as every GPU tells from it: Direct3D's have a texel in 256 parts.
         let program = program_of(
             gl,
             VERTICES,
             "#version 300 es
             uniform mediump sampler2D it;
             out mediump vec4 color;
-            void main() { color = texture(it, vec2(0.5 - 1.0 / 1024.0, 0.5)); }",
+            void main() { color = texture(it, vec2(0.5 - 1.0 / 256.0, 0.5)); }",
         );
         gl.use_program(program);
         let middle = |gl: &mut Current<'_>| {
