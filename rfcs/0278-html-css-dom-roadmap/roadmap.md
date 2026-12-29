@@ -15,7 +15,7 @@
 | 代號 | RFC | 範圍 | 規模 | 依賴 | 主要動到 |
 | --- | --- | --- | --- | --- | --- |
 | D1：[RFC 0279](../0279-resource-timing/README.md)，做完 2026-12-29 | Resource Timing | 子資源的 `PerformanceResourceTiming`（window 和 worker）、`clearResourceTimings()`、`setResourceTimingBufferSize()` 和 buffer 滿的事件、`Timing-Allow-Origin`、`Server-Timing`、`PerformanceObserver` 的 `resource` | M | — | `net`、`protocol`、`renderer`、`dom_api` |
-| D2 | 權限、剪貼簿和常被直接呼叫的小 API | `navigator.permissions.query()`、`Notification.permission`（一律拒絕，不顯示通知）、`navigator.clipboard` 的文字、`navigator.storage.estimate()`、`checkVisibility()`、`caretPositionFromPoint()`、ARIA 屬性的 reflection | S–M | — | `dom_api`、`browser`、`protocol` |
+| D2：[RFC 0281](../0281-permissions-clipboard-and-small-apis/README.md) | 權限、剪貼簿和常被直接呼叫的小 API | `navigator.permissions.query()`、`Notification.permission`（一律拒絕，不顯示通知）、`navigator.clipboard` 的文字、`navigator.storage.estimate()`、`checkVisibility()`、`caretPositionFromPoint()`、ARIA 屬性的 reflection | S–M | — | `dom_api`、`browser`、`protocol` |
 | C1：[RFC 0280](../0280-css-paint-gaps/README.md) | 繪圖的小件 | `background-clip: text` 和它的 `-webkit-` 別名、`conic-gradient()`、`border-image` 畫出來、`list-style-image`、`content: url()` 和替代文字、`image-rendering`、`text-decoration-skip-ink`、`-webkit-text-stroke`、`background-attachment: fixed` | M | — | `css`、`computed_style`、`paint`、`raster` |
 | C2 | 值和文字的小件 | `env()`、`zoom`、`will-change`（containing block、stacking context 和 `@supports`）、`quotes` 和 `open-quote`、`text-wrap-style`、`text-align-last`、`line-break`、`grid` shorthand、`safe`／`unsafe`、`float: inline-start`、`field-sizing`、`accent-color`、字型的 `size-adjust` 和度量的 override、只要收下的（`touch-action`、`print-color-adjust`） | M | — | `css`、`computed_style`、`style_resolver`、`layout`、`text` |
 | C8 | `@import` | 載入（擋住 render、循環、重複的只抓一次）、`layer()`、`supports()`、media 條件、`scope()`、`CSSImportRule`；CSP 和 CORS 照 `<link>` 的 | S–M | — | `css`、`style`、`dom`、`dom_api`、`renderer` |
@@ -77,7 +77,7 @@
 ### 每一份開始時要定的（先記下來）
 
 - **D1**：定好了，在 [RFC 0279](../0279-resource-timing/README.md) 的「已決定的事項」。
-- **D2**：每個 API 各回答什麼：`permissions.query()` 對 machopo 沒有的功能回 `denied` 還是 `prompt`；讀剪貼簿要不要問使用者；`storage.estimate()` 照規範會洩漏大小，加多少雜訊。
+- **D2**：定好了，在 [RFC 0281](../0281-permissions-clipboard-and-small-apis/README.md) 的「已決定的事項」。
 - **C1**：漸層字的畫法定好了，在 [RFC 0280](../0280-css-paint-gaps/README.md) 的「已決定的事項」；`skip-ink` 的斷開在 layout 還是 paint 算，在它的第 4 段開始前定。
 - **C2**：`zoom` 影響每一個長度，在 computed style 套還是 layout 套；`env()` 的值固定是 0 和它的 fallback（桌面沒有 safe area），還是留給之後的平台。
 - **C3**：遮罩畫在哪裡：和 `clip-path` 一樣用一層 `DstIn` 的 mask layer；`mix-blend-mode` 在 Viz 畫，還是同一層裡的直接在 raster 畫。`crates/protocol` 的 `BlendMode` 現在只有兩種。
