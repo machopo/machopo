@@ -11,7 +11,7 @@
 | 0 升級 Vello，拿掉不再需要的補丁 | ✅ | 2026-12-29 |
 | 1 原型（不合併） | ✅ | 2026-12-30 |
 | 2 形狀和文字 | 🚧 | |
-| 　2a fork：記錄和執行的兩半，執行的那一半檢查每一個編號和範圍；字的快取滿了騰位子 | 🚧 | |
+| 　2a fork：記錄和執行的兩半，執行的那一半檢查每一個編號和範圍；字的快取滿了騰位子 | ✅ | 2026-12-30 |
 | 　2b `raster`：同一份 `Player` 畫給 CPU 和 GPU | ⬜ | |
 | 　2c `protocol` 和 `viz`：「畫這些 tile」的訊息、檢查、在背景編 shader | ⬜ | |
 | 　2d `compositor` 和 `shell`：字的快取、整頁切換、退路、`--gpu-raster` | ⬜ | |
@@ -25,6 +25,7 @@
 | 領域 | 項目 | 怎麼驗證 |
 | --- | --- | --- |
 | Vello 的 fork | 我們加的每一項都有 fork 自己的測試 | fork 的 `README.machopo.md` 的「Tests」 |
+| | 分成兩半畫出來的和原本的一樣；弄壞的資料不會讓執行的一半 panic 或做出 wgpu 不接受的事 | fork 的 `wgpu_remote` 的測試，和 `VELLO_REMOTE=1` 的 `vello_tests` |
 | CPU 的畫法 | 濾鏡、模糊、陰影切成 tile 畫和整塊畫一樣，tile 外面的東西照樣模糊進來 | `cargo test -p raster tiles_have_the_pixels_of_the_whole` |
 | | 頁面要多大的濾鏡都不會讓 Vello panic | `cargo test -p raster filters_reach_only_so_far` |
 | | 沒有變慢 | `python3 scripts/bench.py raster`，前後的 build 各一次（`--binary`） |
@@ -109,3 +110,21 @@
 - **MotionMark 現在的數字**：前七項合起來 1,063，第八項（Suits）跑不了，machopo 沒有它要的 SVG 介面。各項在 `details.md` 的「MotionMark」。
 - **彩色 emoji 畫錯的原因**：找到了，`details.md` 的「`vello_gpu` 畫得了什麼」。
 - **檢查**：上游的 GPU 畫面測試經過兩半跑，740 個過、0 個失敗（lavapipe，沒有在 Radeon 上跑）；11 頁的每一塊 tile 和 CPU 的像素比過。原型沒有寫自己的測試，也沒有跑 mutation test、`sanity.py` 和 clippy。
+
+### 第 2 段：形狀和文字
+
+**2a，fork 的兩半**（2026-12-30，Linux，同一台筆電；還沒有 push，只在這台電腦的 `machopo-next`）。比原型多的：
+
+- 兩半用同一份上限（`BatchLimits`：命令和位元組）。原型沒有上限；只有執行的一半有也不夠：一個太複雜的 tile 會讓整批被拒絕，重畫再被拒絕一次，沒完沒了。所以記錄的一半自己先擋，把那個場景整個收回來（`RenderError::BatchTooLarge`）。
+- 沒有畫到的 tile、檢查的程式裡會 panic 的寫法（clippy 的 lint）、換掉的中間 texture 都管到了。
+- 快取滿了騰位子時，不丟上一次 render 剛用過的字：可能有場景還沒畫。
+- 彩色 emoji 貼在整數的位置。上游的 8 張參考圖跟著換：差別只在邊緣的一排像素，以前因為位置是小數而被畫淡。
+
+檢查：
+
+- `vello_common` 104、`glifo` 195、`vello_cpu` 157、`vello_gpu` 40 個測試都過；`vello_tests` 用 CPU 的 6,417 個過，用 GPU 的 747 個經過兩半在 lavapipe 上過，都是 0 個失敗。`wgpu_remote` 的 6 個（不含弄壞資料的）在 Radeon 上也過。
+- **弄壞的資料**：最終版 20,000 批（8 個 seed，lavapipe），沒有 panic，也沒有 wgpu 的驗證錯誤。弄壞的不在真的顯示卡上跑。
+- **mutation test**：58 條，抓到 56 條，剩下兩條弄壞了也沒有差別。第一輪漏掉的是圖層的寬度上限、texture 變大之後丟掉舊的綁定、收回場景、可變字型的字也要算進最舊的四分之一，都補了測試。
+- 改到的上游原有的程式：多 322 行、少 84 行，其中 180 行是快取滿了騰位子和它的測試。
+
+**沒有試的**：macOS 和 Windows。
