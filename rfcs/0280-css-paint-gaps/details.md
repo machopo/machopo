@@ -72,11 +72,13 @@ C 的代價：樣式不再是純粹的值（比較時不看那一格，和現在
 
 ### 固定的背景（第 5 段）
 
-- **A. 一律合成**（2026-12-29 的看法）：背景畫在固定的 transform，元素的盒子當 clip。圓角和好幾層也走這條路，因為 machopo 的 `ClipNode` 本來就支援圓角。
+選了 A（`README.md` 已決定的事項第 14 到 16 條）。
+
+- **A. 一律合成**：背景畫在固定的 transform，元素的盒子當 clip。圓角和好幾層也走這條路，因為 machopo 的 `ClipNode` 本來就支援圓角。
 - **B. 照 Chromium 分兩條路**：簡單的合成，其他的每次捲動由 main thread 重畫。machopo 沒有第二條，要新做。
 - **C. 只做 canvas 的背景**（`<html>`、`<body>`）：最簡單，但是常見的用法是一個區塊的大圖。
 
-A 還沒解決的一種組合：同一個元素有 `background-clip: text` 又有 `fixed`，遮罩要跟著捲、背景不動，不能放在同一個 item 裡。Chromium 對這種情形走重畫。2026-12-29 的看法：這時當成 `scroll`，記成限制。
+A 還沒解決的一種組合：同一個元素有 `background-clip: text` 又有 `fixed`，遮罩要跟著捲、背景不動，不能放在同一個 item 裡。Chromium 對這種情形走重畫。這時當成 `scroll`，記成限制。
 
 第 5 段開始前查的（2026-12-29）：
 
@@ -90,6 +92,13 @@ A 還沒解決的一種組合：同一個元素有 `background-clip: text` 又�
 
   捲動都還有 60 fps。會多到幾十個的寫法：聊天的對話泡泡，每個都用同一個 `fixed` 的漸層。
 - **raster 不看 clip**：`prepare_tiles` 只看 layer 和 viewport 的交集，一個 40px 高的泡泡也 raster 整個 viewport。cc 的 `visible_layer_rect` 會算進 clip。超過 tile 的預算時，看得到的 tile 也可能分不到。
+- **做完後的記憶體**（2026-12-29，真的 `background-attachment: fixed`，同樣的視窗和頁面大小，靜止時）：
+
+  | 固定的背景 | 1 個 | 3 個 | 10 個 | 30 個 | 90 個 | 30 個，改成 `scroll` |
+  | --- | --- | --- | --- | --- | --- | --- |
+  | 整個程式 | 82、86 MB | 102 MB | 146 MB | 155 MB | 156、161 MB | 95、98 MB |
+
+  捲動都是 60 fps（中位數 16.5 ms）。一直捲到底之後最多 228 MB（改成 `scroll` 的 174 到 179 MB）。沒有固定背景的那一頁兩次量到 162 和 168 MB，比有 1 個的還多，原因沒有查；要看「多了多少」，拿最後一欄比。
 - **`local`**：最常見的寫法是「捲動的陰影」，上面兩層 `local`、下面兩層 `scroll`。Chromium 遇到兩種混用時走重畫；machopo 每一層各自畫在該在的地方，都不用重畫。
 
 ## Chromium 的行為
@@ -175,6 +184,12 @@ A 還沒解決的一種組合：同一個元素有 `background-clip: text` 又�
 - 自己或祖先有 `transform`（或 `will-change: transform`）時當成 `scroll`。
 - 位置照 layout viewport 算。只有圖片會固定，純色的沒有差別。
 
+**`background-attachment: local`**
+
+- 只對捲動容器（`overflow` 是 `auto`、`scroll`、`hidden`）有作用，其他盒子照 `scroll`。定位的範圍是可捲動的內容加上容器自己的邊框，至少和容器一樣大；再用 overflow clip（連圓角）裁掉。
+- 全部的層都是 `local` 時，畫在內容的 layer，在邊框之後（`ComputeBackgroundPaintLocation`）；和別的值混用、有內側的 `box-shadow` 或邊框圖時，main thread 每次捲動重畫。
+- WPT 的 `attachment-local-clipping-color-6`、`attachment-local-clipping-image-6` Chrome 160 自己也不過，machopo 畫的和 Chrome 一樣。
+
 ## WPT
 
 `../third_party/wpt` 的 `css/` 和 `compat/` 裡，檔名對得上的測試（不含 reference 和 support），和現在在清單裡的（`tests/wpt/include.txt`），2026-12-29 數的。這是找範圍用的，不是目標；每一段開始前先跑一次再挑。
@@ -212,6 +227,18 @@ A 還沒解決的一種組合：同一個元素有 `background-clip: text` 又�
 | `kind-of-widget-fallback-*-border-image-*` | 91 | 0 | |
 
 第 5 段開始前跑的（2026-12-29，用到 `fixed` 或 `local` 的背景、能自動跑的）：50 份沒過，24 份是 `fixed`，24 份是 `local`，另外 2 份無關（捲動的按鈕、Typed OM）。
+
+做完後（2026-12-29）：11 份沒過。
+
+| 沒過的 | 份數 | 為什麼 |
+| --- | --- | --- |
+| `root-element-background-image-transparency-002`、`-004`、`hidpi-invert-filter-background` | 3 | 根元素的 `opacity` 和 `filter` 沒有套到 canvas 的背景（`docs/limitations.md`） |
+| `background-attachment-353` | 1 | 用 `<link rel=preload>` 等圖，machopo 沒有，逾時 |
+| `background-image-cover-attachment-001` | 1 | 參考頁的 `<img height="100%">` machopo 排的大小不同 |
+| `attachment-local-clipping-color-6`、`-image-6` | 2 | Chrome 也不過 |
+| `css-break/background-attachment-fixed` | 1 | 多欄排版 |
+| `transform-fixed-bg-008.tentative` | 1 | `will-change` |
+| 捲動的按鈕、Typed OM | 2 | 和背景無關 |
 
 第 3 段開始前跑的（2026-12-29，`6068e5a5`），檔名對得上的，加上內容用到 `content` 或 `list-style` 的圖的：
 

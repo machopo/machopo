@@ -120,18 +120,23 @@
 
 ### 5. `background-attachment: fixed` 和 `local`
 
-**`fixed`**（2026-12-29 的看法：當成固定在 viewport 上的東西來合成，第 5 段開始前決定）：位置和大小照 viewport 算，畫在「不跟著捲」的 transform 底下，再用元素自己的盒子當 clip，clip 照樣跟著捲。捲動時 compositor 只移動 clip，main thread 不用重畫。property tree 本來就讓 clip 有自己的 transform，`position: fixed` 也已經有固定的 transform。「固定的 layer 配會捲的 clip」現在還沒有東西用到，compositor 已經畫得對（2026-12-29 用暫時的測試確認，見 `details.md`），做的時候補上測試。
+**`fixed`**：當成固定在 viewport 上的東西來合成（「已決定的事項」第 14 條）。位置和大小照 viewport 算，畫在「不跟著捲」的 transform 底下，再用元素自己的盒子當 clip，clip 照樣跟著捲。捲動時 compositor 只移動 clip，main thread 不用重畫。property tree 本來就讓 clip 有自己的 transform，`position: fixed` 也已經有固定的 transform。每個 `fixed` 的圖自成一個 layer，layer 和 viewport 一樣大，元素大小變了也不用重畫。
+
+- **哪裡的背景都一樣**：元素自己的、行內元素每一行的一塊、table 的列和欄（每格一塊）、canvas 的，各有一個 clip（圓角也在裡面）。邊框不透明時，clip 縮到邊框的內緣。
+- **沒有 `fixed` 的頁面**：盒子自己的看樣式就知道；行內元素的由 `layout` 算 ink 時順便記在盒子上，pre-paint 不用逐行看。
+
+**compositor 選 tile 時看 clip**（「已決定的事項」第 15 條）：看得到的範圍是 viewport 再切到 layer 外面的每一個 clip，不是整個 viewport；預先畫的範圍從 clip 往外算，clip 有多大就往外多遠。模糊之類會把像素往外帶的 filter，把範圍再放大那麼多。tile 不夠分時，露得出來的先拿。整塊都在 clip 外面的 tile 不送給 Viz。
 
 照 Chrome：元素或祖先有 `transform` 時，`fixed` 當成 `scroll`；`<html>`、`<body>` 傳到 canvas 的背景也照固定的畫；純色的背景沒有差別。
 
-**`local`**：背景跟著容器的內容一起捲，所以畫在內容的 transform 和 clip 底下，定位的範圍是整個可捲動的內容。
+**`local`**：背景跟著容器的內容一起捲，所以畫在內容的 transform 和 clip 底下，定位的範圍是整個可捲動的內容。不是捲動容器的盒子照 `scroll` 畫。最上面幾層是 `local`、使用者又能捲動時，它們在邊框之後畫，和內容同一個 layer；底下的 `local` 在邊框之前畫，順序才對。有內側的 `box-shadow` 或邊框圖時，全部在邊框之前。
 
 ### 測試
 
 - **單元測試**：每個 property 的解析、序列化、computed value、繼承、插值；漸層角度的色標；九宮格的切法（切片超過圖、`fill`、`auto` 的寬度、每一種重複）；字和線求交的區間。
 - **`paint` 的測試**：遮罩裡有哪些字；**只改子元素的字，父元素的漸層字也要重畫**；圖載入前、後、失敗各畫什麼。
 - **playback 的測試**：`DstIn` 的 group 只影響自己這一組，外面已經畫好的不變；`Sweep` 的重複和不滿一圈；跨 tile 的字遮罩接得起來。
-- **compositor 的測試**：固定的 layer 配會捲的 clip，在主 frame 和 iframe 裡各一個。
+- **compositor 的測試**：固定的 layer 配會捲的 clip；選哪些 tile、tile 不夠時誰先拿。
 - **WPT**：`css/css-backgrounds/`、`css/css-images/`、`css/css-lists/`、`css/css-content/`、`css/css-text-decor/` 裡對應的檔案加進清單，每一段開始前先量現在過多少。
 - **既有的測試會變**：第 4 段讓所有底線變樣，reftest 的兩邊會一起變，比對像素或 display item 的測試要逐個看過再改。
 - **效能**：第 4 段用 trace 比前後的 paint 時間，頁面是幾千個連結的長清單；第 1 段用 `bench.py raster` 的做法量一頁整個 `<body>` 都是漸層字的。
@@ -152,7 +157,7 @@
 - **不相干的東西放在一份**：審的時候要一樣一樣看。分成五段、每段單獨 merge，減輕一些。
 - **漸層字比較貴**：每個碰到的 tile 要多兩塊暫存的圖，而且重播整組字（`DrawRecord` 裡面沒有索引）。標題沒差；整個 `<body>` 都是漸層字時，每個 tile 花的時間是一般頁面的 1.7 倍（2026-12-29 量的，數字在 `progress.md`）。
 - **`skip-ink` 讓每條底線多算一次**：不用這些功能的頁面也要付。
-- **`fixed` 的背景多一到兩個 layer**【推論】：它自己一個（最大是 viewport 的大小），疊在它上面的內容再開一個。和 `position: fixed` 的元素一樣。
+- **`fixed` 的背景多一到兩個 layer**：它自己一個，疊在它上面的內容再開一個，和 `position: fixed` 的元素一樣。只 raster 露出來的部分和它附近，所以 30 個約多 60 MB，90 個也差不多（2026-12-29 量的，數字在 `details.md`）。
 - **遮罩的文字走訪是另一條路**：之後 `paint` 多畫一種文字的東西（例如 `text-emphasis`）時，要記得遮罩也要有。
 
 ## 理由和其他做法
@@ -171,7 +176,7 @@ Chromium 的 `main`（`1a825161`，2026-12-29 讀的原始碼）：
 
 - 漸層字：`BoxPainterBase::PaintFillLayerTextFillBox`，兩層 `BeginLayer`，第二層是 `kDstIn`，用 `PaintPhase::kTextClip` 再走一次後代。
 - `skip-ink`：`TextPainter::ClipDecorationLine` 在 paint 時用 Skia 求交，再 `ClipOut`。
-- 固定的背景：條件符合時（只有一層、沒有圓角、沒有 `box-shadow`……）用 `BackgroundClip` 這個 property node 合成，否則捲動時 main thread 重畫。machopo 打算一律用合成的那一種。
+- 固定的背景：條件符合時（只有一層、沒有圓角、沒有 `box-shadow`……）用 `BackgroundClip` 這個 property node 合成，否則捲動時 main thread 重畫。machopo 一律用合成的那一種。
 - 邊框圖：`NinePieceImagePainter` 和 `NinePieceImageGrid`。
 
 [RFC 0026](../0026-backgrounds-borders/README.md) 做了背景、圓角和邊框，把 `border-image`、`conic-gradient()` 和 `fixed` 留到之後；[RFC 0045](../0045-generated-content-lists/README.md) 做了 `content` 和 list，把圖片留到之後。這份接著做完。
@@ -211,14 +216,11 @@ Chromium 的 `main`（`1a825161`，2026-12-29 讀的原始碼）：
 12. **底線要斷在哪裡，在 `paint` 算**。理由：Chromium 和 Firefox 都在畫的時候算；滑過連結才加底線是最常見的寫法，只要重畫就好。不選 `layout`：沒變的行不用再算，但是底線的有無、粗細和位置會變成排版的輸入，滑過連結就要重排。
 13. **算過的交集記在 `text::GlyphInk`，每個字的上下緣旁邊，最多 3,584 筆（約 100 KB），滿了整批丟掉**。上限寫程式時從 4,096 改成 3,584：雜湊表配 4,096 格時只放得下這麼多，再多一筆就會長成兩倍大。理由：重算一個字約 0.8 µs，查記過的約 0.001 µs（2026-12-29 在另外寫的小程式量的，Arial 和系統字型，16px）；上下緣本來就記在那裡，碰不到線的字先用它跳過。Skia 也是記在每個字上，沒有上限。不選每次重算：最簡單，但是 4,000 個連結全部重畫時推算要多 12 ms。不選每個 `PaintController` 各記一份：同一個字在不同的 iframe 要重算。
 
-## 待決定
+2026-12-29，使用者決定（第 5 段開始前）。
 
-各段開始前：
-
-- 第 5 段（查到的在 `details.md` 的「固定的背景（第 5 段）」）：
-  - `fixed` 一律合成，還是像 Chromium 分兩條路。
-  - 固定的背景很多時，tile 的記憶體怎麼控制。
-  - `background-clip: text` 加 `fixed`：當成 `scroll`，還是另外做遮罩的 layer。
+14. **`fixed` 的背景一律交給 compositor**：畫在固定的 transform，元素的框當 clip，clip 跟著捲。理由：捲動時不用重畫；圓角、好幾層背景走同一條路；compositor 已經裁得對（`details.md`）。代價：每個固定的背景自成一個 layer，後面的內容再開一個。不選 Chromium 的兩條路：machopo 的捲動不等 main thread，要先做「等重畫完才捲」。不選只做 canvas 的背景：最常見的是一個區塊的大圖。
+15. **compositor 選 tile 時看 layer 的 clip**，露得出來的先畫，像 cc 的 `visible_layer_rect`。理由：原本每個固定的背景都 raster 整個 viewport，30 個就多 600 MB；超過預算時看得到的內容也可能沒有 tile。其他被裁切的 layer 也受惠。不選記成限制。
+16. **`background-clip: text` 加 `fixed` 當成 `scroll`**，記成限制。理由：少見，字照樣有漸層。不選遮罩的 layer：只為這一種組合多做一套。
 
 ## 之後的可能
 

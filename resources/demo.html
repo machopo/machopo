@@ -125,6 +125,12 @@
   #ink-dotted { text-decoration: underline dotted 3px #188038; }
   #ink-wavy { text-decoration: underline wavy #d93025; }
   #ink.whole { text-decoration-skip-ink: none; }
+  #stays { display: flex; gap: 16px; margin-top: 16px; }
+  #stays-window, #stays-paper { width: 220px; height: 120px; border-radius: 12px; }
+  #stays-window { background: linear-gradient(45deg, #1a73e8, #fbbc04, #d93025) fixed; }
+  #stays-paper { overflow: auto; border: 1px solid #dadce0; line-height: 24px;
+                 background: repeating-linear-gradient(#fff 0 23px, #a8c7fa 23px 24px) local; }
+  #stays.scroll > div { background-attachment: scroll; }
   #avatar-1 { z-index: 3; background-color: #ea4335; }
   #avatar-2 { z-index: 2; background-color: #fbbc04; }
   #avatar-3 { z-index: 1; background-color: #4285f4; }
@@ -708,6 +714,15 @@
       pigeon</span><span id="ink-wavy">Spelling</span></div>
     <p><span id="ink-change" class="button" onclick="changeInk()">Draw the lines whole</span>
        <span id="ink-note">The lines skip ink: auto.</span></p>
+    <p class="layer-note">What a background moves with (<code>background-attachment</code>): the
+       first box is a hole onto a gradient as big as the window, which stays as the page
+       scrolls (<code>fixed</code>); the second is ruled paper, whose lines scroll with its
+       text (<code>local</code>). "Tie them to the boxes" makes both <code>scroll</code>: the
+       gradient is the box's own, and the lines stay as the text goes by.</p>
+    <div id="stays"><div id="stays-window"></div><div id="stays-paper">Milk<br>Eggs<br>Bread<br>
+      Apples<br>Rice<br>Tea<br>Salt<br>Soap</div></div>
+    <p><span id="stays-change" class="button" onclick="changeStays()">Tie them to the boxes</span>
+       <span id="stays-note">They are fixed and local.</span></p>
     <p class="layer-note">A photo held sideways: this JPEG's pixels are 16 wide and 8 high, red
        on the left and blue on the right, and its EXIF orientation says to turn it a quarter
        to show it. It is shown 8 wide and 16 high, red on top, and that is the size the page
@@ -3865,6 +3880,13 @@
     ink.classList.toggle("whole");
     const skips = getComputedStyle(ink.firstChild).textDecorationSkipInk;
     document.getElementById("ink-note").textContent = `The lines skip ink: ${skips}.`;
+  }
+  // Backgrounds that move with the window and with the text, or as the boxes do.
+  function changeStays() {
+    document.getElementById("stays").classList.toggle("scroll");
+    const of = (id) => getComputedStyle(document.getElementById(id)).backgroundAttachment;
+    document.getElementById("stays-note").textContent =
+      `They are ${of("stays-window")} and ${of("stays-paper")}.`;
   }
   // Backgrounds: two layers (an image over stripes) or one (a gradient);
   // getComputedStyle reads them back, one size per layer.

@@ -10,6 +10,7 @@
 )]
 
 mod artifact;
+mod background_attachment;
 mod border_image;
 mod child_frames;
 mod cull;

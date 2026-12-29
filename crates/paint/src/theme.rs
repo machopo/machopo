@@ -124,6 +124,11 @@ fn draws(appearance: EffectiveAppearance) -> bool {
     )
 }
 
+/// Whether `fragment` has a native look ([`ops`]).
+pub(crate) fn has_native_look(fragment: &BoxFragment) -> bool {
+    fragment.control_state.is_some() && draws(fragment.style.effective_appearance)
+}
+
 /// The ops of `fragment`'s native look, its border box `rect`, if its
 /// style has one this theme draws: in place of its CSS background and
 /// border. `scale` is the device pixels per CSS pixel, which a few lines

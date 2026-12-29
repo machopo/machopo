@@ -7,8 +7,11 @@
 # "Change the pictures" changes how each is drawn. Then pictures among the
 # text: a list's markers, a link's icon and an element shown as a picture.
 # "Change the icons" gives each another one or none, which lays the text out
-# again; the second click brings them back at their sizes. Last, underlines
+# again; the second click brings them back at their sizes. Then underlines
 # with gaps where letters cross them, which "Draw the lines whole" closes.
+# Last, a box onto a gradient fixed to the window and a list on ruled paper
+# that scrolls with it, which "Tie them to the boxes" makes scroll as other
+# backgrounds do.
 window size=800x600
 navigate about:demo
 wait-loaded
@@ -60,3 +63,14 @@ expect-differs ink #ink-wavy
 screenshot ink-whole
 click #ink-change
 wait-text #ink-note "The lines skip ink: auto."
+scroll-to #stays
+wheel #stays-paper 0 30
+screenshot stays
+capture stays
+click #stays-change
+wait-text #stays-note "They are scroll and scroll."
+expect-differs stays #stays-window
+expect-differs stays #stays-paper
+screenshot stays-tied
+click #stays-change
+wait-text #stays-note "They are fixed and local."

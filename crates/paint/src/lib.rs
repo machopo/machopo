@@ -34,6 +34,7 @@
 )]
 
 mod background;
+mod background_attachment;
 mod border_image;
 mod clip_path;
 mod cull_rect;
@@ -57,8 +58,9 @@ use std::sync::Arc;
 use base::numerics::saturated_cast;
 use compositor_paint::{Dash, DisplayItemList, FilterQuality, LineCap, PaintFlags, PaintOp};
 use computed_style::{
-    AppliedTextDecoration, BackgroundBox, BackgroundClip, BackgroundImage, BorderStyle, BoxShadow,
-    CaptionSide, ComputedStyle, EmptyCells, OutlineStyle, Overflow, Sides, TableDisplay,
+    AppliedTextDecoration, BackgroundAttachment, BackgroundBox, BackgroundClip, BackgroundImage,
+    BorderStyle, BoxShadow, CaptionSide, ComputedStyle, EmptyCells, OutlineStyle, Overflow, Sides,
+    TableDisplay,
 };
 use gfx::{
     Affine, Color, ImageData, NodeId, NodeIdHashMap, NodeIdHashSet, Path, PointF, RRectF, RectF,
@@ -73,6 +75,10 @@ use smallvec::SmallVec;
 pub use background::{
     Caret, CaretPosition, CompositionUnderline, PaintImages, RemoteFramePaint, SelectionColors,
     TextSelection,
+};
+use background_attachment::{
+    BackgroundPart, BackgroundPlace, FixedBackgrounds, canvas_source, inline_geometry,
+    local_on_top, own_geometry, painting_area, part_geometry,
 };
 use border_image::{BorderImageBox, border_image_ops};
 use cull_rect::LineCull;
@@ -147,6 +153,10 @@ pub enum DisplayItemKind {
     /// The canvas background, taken from the root element or `<body>`.
     DocumentBackground,
     BoxDecorationBackground,
+    /// A box's background images fixed to its frame's viewport, cut to the
+    /// box by their chunk's clip, which scrolls over them (Blink's
+    /// `kFixedAttachmentBackground`).
+    FixedAttachmentBackground,
     /// A border image's pieces, in place of the border (Blink draws them as
     /// part of the box decoration background): an op is a piece of the
     /// image, or a record of one to tile.
@@ -226,6 +236,9 @@ pub struct ItemScope {
     /// Where inside `layout_box` the item was painted: directly on the box,
     /// on a line part, or on an SVG node in tree order.
     pub part: ItemScopePart,
+    /// Which run of its items under one state, of a box whose decoration is
+    /// under several (`Painter::apart`), which are chunks apart.
+    pub run: u32,
 }
 
 /// Where inside a box's [`ItemScope`] a display item was painted.
@@ -249,6 +262,7 @@ impl ItemScope {
         Self {
             layout_box: fragment.layout_box,
             part: ItemScopePart::Box,
+            run: 0,
         }
     }
 
@@ -260,6 +274,7 @@ impl ItemScope {
         Self {
             layout_box: fragment.layout_box,
             part: ItemScopePart::Line(index(line), index(part)),
+            run: 0,
         }
     }
 
@@ -268,6 +283,7 @@ impl ItemScope {
         Self {
             layout_box,
             part: ItemScopePart::SvgNode(index),
+            run: 0,
         }
     }
 }
@@ -449,10 +465,33 @@ struct Walked {
     properties: FragmentProperties,
     /// Its own nodes (and its SVG content's, and its child frame's place's).
     nodes: Vec<NodePlace>,
-    /// Whether an iframe in it (or it) has a child frame: walked again each
-    /// time, the frame's layout being apart from the iframe's fragment.
-    frames_below: bool,
+    below: Below,
+    /// Its backgrounds fixed to its frame's viewport, and how big that is.
+    fixed_backgrounds: Option<Box<FixedBackgrounds>>,
+    viewport: SizeF,
     epoch: u64,
+}
+
+/// What of a fragment, or of one in it, depends on what is outside them.
+#[derive(Clone, Copy, Default)]
+struct Below {
+    /// An iframe with a child frame: walked again each time, the frame's
+    /// layout being apart from the iframe's fragment.
+    frames: bool,
+    /// A background fixed to its frame's viewport, placed in that and as big:
+    /// walked again when its size changes (Blink's
+    /// `LocalFrameView::InvalidateBackgroundAttachmentFixedDescendantsOnScroll`
+    /// and its like on a resize).
+    fixed_backgrounds: bool,
+}
+
+impl Below {
+    fn with(self, other: Self) -> Self {
+        Self {
+            frames: self.frames || other.frames,
+            fixed_backgrounds: self.fixed_backgrounds || other.fixed_backgrounds,
+        }
+    }
 }
 
 /// Fields passed to [`PrePaintWalk::effect_node`].
@@ -473,6 +512,7 @@ struct WalkInputs {
     flatten_inherited: bool,
     extends_3d_context: bool,
     sorting_context_id: u32,
+    transformed: bool,
     /// For an out-of-flow box, the effect it is under in its parent.
     out_of_flow_effect: Option<EffectNodeId>,
     parent_scroll: Option<ScrollNodeId>,
@@ -537,11 +577,19 @@ impl PrePaint {
             && self
                 .records
                 .get(&(fragment as *const BoxFragment))
-                .is_some_and(|record| record.epoch <= generation.1 && !record.frames_below)
+                .is_some_and(|record| record.epoch <= generation.1 && !record.below.frames)
     }
 
     pub fn properties(&self, fragment: &BoxFragment) -> FragmentProperties {
         self.records[&(fragment as *const BoxFragment)].properties
+    }
+
+    /// What `fragment`'s backgrounds fixed to its frame's viewport are
+    /// painted under, if any is.
+    pub(crate) fn fixed_backgrounds(&self, fragment: &BoxFragment) -> Option<&FixedBackgrounds> {
+        self.records[&(fragment as *const BoxFragment)]
+            .fixed_backgrounds
+            .as_deref()
     }
 
     /// The child frame `fragment`'s iframe shows, if pre-paint went into
@@ -602,6 +650,8 @@ struct WalkContext<'a> {
     /// The scroll node a fixed box is under: the one around this frame,
     /// not this frame's own viewport.
     fixed_scroll: Option<ScrollNodeId>,
+    /// How big this frame's viewport is.
+    viewport: SizeF,
 }
 
 /// `PrePaintTreeWalk` / `PaintPropertyTreeBuilder`. `scroll` gives the
@@ -715,6 +765,7 @@ fn pre_paint_tree(
         frame: None,
         fixed: PropertyTreeState::ROOT,
         fixed_scroll: None,
+        viewport: layout_view.size,
     };
     let old_root = pre.root.take();
     pre.walk(
@@ -726,6 +777,7 @@ fn pre_paint_tree(
         true,
         false,
         0,
+        false,
         None,
         &context,
     );
@@ -1277,6 +1329,28 @@ impl PrePaint {
                 self.resolve(to_root, culled, properties.contents),
                 other.resolve(other_to_root, other_culled, theirs.contents)
             );
+            let backgrounds = |pre: &PrePaint, to_root: &[Transform], culled: &[bool]| {
+                let fixed = pre.fixed_backgrounds(record.fragment.as_ref()?)?;
+                let mut clips: Vec<_> = fixed
+                    .clips()
+                    .iter()
+                    .map(|(of, &clip)| {
+                        let state = PropertyTreeState {
+                            transform: fixed.transform(),
+                            clip,
+                            effect: EffectNodeId(0),
+                        };
+                        (format!("{of:?}"), pre.resolve(to_root, culled, state).2)
+                    })
+                    .collect();
+                clips.sort_by(|(a, _), (b, _)| a.cmp(b));
+                Some((fixed.viewport, to_root[fixed.transform().0], clips))
+            };
+            assert_eq!(
+                backgrounds(self, to_root, culled),
+                backgrounds(other, other_to_root, other_culled),
+                "fixed backgrounds"
+            );
             assert_eq!(
                 properties
                     .scroll
@@ -1370,8 +1444,9 @@ fn put<T>(nodes: &mut Vec<T>, place: usize, node: T) {
 impl PrePaint {
     /// `fragment` (held by `arc`, unless the root is walked without one),
     /// at `offset` in `parent`'s space, in place of `old`, the fragment of
-    /// the last pre-paint it is (the same one, or its box's last one).
-    /// Returns whether an iframe in it has a child frame.
+    /// the last pre-paint it is (the same one, or its box's last one);
+    /// `transformed` if it is in a box of its frame with a transform.
+    /// Returns what in it depends on what is outside it.
     #[allow(clippy::too_many_arguments)]
     fn walk(
         &mut self,
@@ -1383,9 +1458,10 @@ impl PrePaint {
         flatten_inherited: bool,
         extends_3d_context: bool,
         sorting_context_id: u32,
+        transformed: bool,
         parent_scroll: Option<ScrollNodeId>,
         context: &WalkContext<'_>,
-    ) -> bool {
+    ) -> Below {
         let address = fragment as *const BoxFragment;
         // An out-of-flow box is under the effects of the elements around
         // it where its parent places it in tree order, not its containing
@@ -1403,6 +1479,7 @@ impl PrePaint {
             flatten_inherited,
             extends_3d_context,
             sorting_context_id,
+            transformed,
             out_of_flow_effect,
             parent_scroll,
             frame: context.frame,
@@ -1412,12 +1489,12 @@ impl PrePaint {
         // The same fragment, found with the same: as it was, and all in it.
         if self.reuse
             && old.is_some_and(|old| std::ptr::eq(Arc::as_ptr(old), address))
-            && self
-                .records
-                .get(&address)
-                .is_some_and(|record| record.inputs == inputs && !record.frames_below)
+            && let Some(record) = self.records.get(&address)
+            && record.inputs == inputs
+            && !record.below.frames
+            && (!record.below.fixed_backgrounds || record.viewport == context.viewport)
         {
-            return false;
+            return record.below;
         }
         if let Some(old) = old {
             self.release(Arc::as_ptr(old));
@@ -1528,6 +1605,7 @@ impl PrePaint {
         // `sorting_context_id` (CSS Transforms 2 §6.1).
         let starts_3d_context = preserves_3d && (sorting_context_id == 0 || !extends_3d_context);
         let own_transform = layout::box_transform(fragment);
+        let transformed = transformed || own_transform.is_some() || preserves_3d;
         let backface_hidden = style.backface_hidden();
         // Per CSS Transforms 2 §5, `backface-visibility: hidden` on a
         // `preserve-3d` container hides only its own plane, not its
@@ -1884,7 +1962,9 @@ impl PrePaint {
             contents
         };
         self.walk_svg(fragment, offset, contents, context.frame);
-        let mut frames_below = self.walk_children(
+        let fixed_backgrounds =
+            self.fixed_backgrounds_of(fragment, &properties, transformed, context, key);
+        let mut below = self.walk_children(
             fragment,
             old,
             offset,
@@ -1892,14 +1972,16 @@ impl PrePaint {
             contents_flatten,
             child_extends_3d,
             local_sorting_context,
+            transformed || perspective.is_some(),
             scroll_node,
             context,
         );
+        below.fixed_backgrounds |= fixed_backgrounds.is_some();
         if fragment.pseudo.is_none()
             && let Some(frame) = fragment.node.and_then(|n| context.child_frames.get(&n))
         {
             self.walk_child_frame(fragment, offset, walk_state, scroll_node, context, frame);
-            frames_below = true;
+            below.frames = true;
         }
         let nodes = self.walking.drain(start..).collect();
         // Let go of with its last record (when it was walked again too).
@@ -1913,18 +1995,20 @@ impl PrePaint {
                 inputs,
                 properties,
                 nodes,
-                frames_below,
+                below,
+                fixed_backgrounds,
+                viewport: context.viewport,
                 epoch: self.epoch,
             },
         );
-        frames_below
+        below
     }
 
     /// `fragment`'s children, each in place of its old one among `old`'s:
     /// the same fragment, else its box's last one. Those of `old`'s none is
     /// are gone, with all in them: let go of first, for their nodes' owners
-    /// in the new children to take again. Returns whether an iframe in
-    /// them has a child frame.
+    /// in the new children to take again. Returns what in them depends on
+    /// what is outside them.
     #[expect(
         clippy::too_many_arguments,
         reason = "pre-paint recursive child walk carries parent tree state and flattening flag"
@@ -1938,9 +2022,10 @@ impl PrePaint {
         contents_flatten: bool,
         extends_3d_context: bool,
         sorting_context_id: u32,
+        transformed: bool,
         scroll_node: Option<ScrollNodeId>,
         context: &WalkContext<'_>,
-    ) -> bool {
+    ) -> Below {
         if !fragment.out_of_flow.is_empty() {
             let effects = Arc::make_mut(&mut self.out_of_flow_effects);
             for place in &fragment.out_of_flow {
@@ -2017,13 +2102,13 @@ impl PrePaint {
                 }
             }
         }
-        let mut frames_below = false;
+        let mut below = Below::default();
         for (i, child) in fragment.children.iter().enumerate() {
             let at = PointF::new(offset.x + child.offset.x, offset.y + child.offset.y);
             let old = matched[i].map(|j| &old_children[j].fragment);
             let child_flatten =
                 contents_flatten || !layout::child_inherits_perspective(fragment, &child.fragment);
-            frames_below |= self.walk(
+            below = below.with(self.walk(
                 &child.fragment,
                 Some(&child.fragment),
                 old,
@@ -2032,11 +2117,12 @@ impl PrePaint {
                 child_flatten,
                 extends_3d_context,
                 sorting_context_id,
+                transformed,
                 scroll_node,
                 context,
-            );
+            ));
         }
-        frames_below
+        below
     }
 
     /// Into the child frame an iframe shows: its document clipped to the
@@ -2162,6 +2248,7 @@ impl PrePaint {
                 effect: state.effect,
             },
             fixed_scroll: scroll_node,
+            viewport: frame.layout_view.size,
         };
         let old = self
             .previous_frames
@@ -2177,6 +2264,7 @@ impl PrePaint {
             true,
             false,
             iframe_ctx,
+            false,
             Some(viewport),
             &context,
         );
@@ -2271,6 +2359,7 @@ fn paint_with(
         glyph_ids: Vec::new(),
         glyph_positions: Vec::new(),
         scope: ItemScope::default(),
+        apart: None,
         #[cfg(debug_assertions)]
         ink_check: ink_check::InkCheck::default(),
     };
@@ -2345,6 +2434,10 @@ struct Painter<'a> {
     glyph_positions: Vec<PointF>,
     /// The box, line and part the items recorded now are painted in.
     scope: ItemScope,
+    /// While painting a decoration under more states than one (a background
+    /// that moves with something else than its box): the last item's. Each
+    /// time it changes, the scope's next run starts.
+    apart: Option<PropertyTreeState>,
     /// The box the items recorded now are for, which debug builds check
     /// they are in the ink of.
     #[cfg(debug_assertions)]
@@ -2374,10 +2467,8 @@ struct Stacking {
 
 impl Painter<'_> {
     /// A document: its canvas, then its root stacking context. The canvas
-    /// takes the root element's background, or else `<body>`'s, and that
-    /// box then paints none of its own (css-backgrounds, "the canvas
-    /// background and the root element"); not `<body>`'s if either has
-    /// containment (css-contain 2).
+    /// takes the root element's background, or else `<body>`'s
+    /// ([`canvas_source`]), and that box then paints none of its own.
     fn document(
         &mut self,
         layout_view: &Arc<BoxFragment>,
@@ -2385,39 +2476,20 @@ impl Painter<'_> {
         state: PropertyTreeState,
         is_root: bool,
     ) {
-        let root = layout_view
-            .children
-            .first()
-            .map(|link| &link.fragment)
-            .filter(|f| f.role == BoxRole::RootElement);
-        let body = root.and_then(|root| {
-            root.children
-                .iter()
-                .map(|link| &link.fragment)
-                .find(|f| f.role == BoxRole::Body)
-        });
-        let contained = root.is_some_and(|root| layout::applies_any_containment(&root.style))
-            || body.is_some_and(|body| layout::applies_any_containment(&body.style));
-        let canvas_source = root
-            .filter(|root| {
-                root.style.resolve(&root.style.background_color).a != 0
-                    || root.style.has_background_image()
-            })
-            .or(body.filter(|_| !contained));
+        let canvas = canvas_source(layout_view);
         if is_root {
-            self.artifact.canvas_background = canvas_source
-                .map(|source| source.style.resolve(&source.style.background_color))
+            self.artifact.canvas_background = canvas
+                .map(|(_, source)| source.style.resolve(&source.style.background_color))
                 .filter(|color| color.a != 0);
         }
         // A child frame's document has its own canvas, inside a document
         // whose canvas has been painted.
         let outer = self.skip_background;
         self.skip_background = None;
-        if let Some(source) = canvas_source {
+        if let Some((root, source)) = canvas {
             // Its images are placed against the root element's box,
             // whichever element they came from ("as if specified on the
             // root element").
-            let root = root.expect("the source is the root or its body");
             let at = self.pre.properties(root).offset;
             self.scope = ItemScope::of(layout_view);
             let geometry = BoxGeometry {
@@ -2427,15 +2499,24 @@ impl Painter<'_> {
                 radii: border_radii(&root.style, root.size),
                 has_own_border: true,
             };
+            let pre = self.pre;
+            let fixed = pre.fixed_backgrounds(layout_view);
+            self.apart = fixed.map(|_| state);
             self.box_background(
                 source.node,
                 DisplayItemKind::DocumentBackground,
                 &source.style,
+                BackgroundLayers::All,
                 &geometry,
                 Some(document_canvas(layout_view, document_size)),
                 BackgroundText::Canvas,
-                state,
+                BackgroundPlace {
+                    state,
+                    fixed: fixed.map(|fixed| (fixed, BackgroundPart::Canvas)),
+                    local: None,
+                },
             );
+            self.apart = None;
             self.skip_background = source.node;
         }
         self.stacking_context(layout_view);
@@ -2454,6 +2535,12 @@ impl Painter<'_> {
             visual_rect,
             op,
         } = drawing;
+        if let Some(last) = &mut self.apart
+            && *last != state
+        {
+            *last = state;
+            self.scope.run = self.scope.run.saturating_add(1);
+        }
         let item = DisplayItem {
             client,
             kind,
@@ -2999,6 +3086,7 @@ impl Painter<'_> {
                 child_frame: false,
                 lines: LineCull::All,
                 line_ends: None,
+                apart: false,
                 cached: None,
                 culled: true,
                 walked: self.artifact.id,
@@ -3017,7 +3105,12 @@ impl Painter<'_> {
         };
         #[cfg(debug_assertions)]
         let outer = self.ink_check.own(self.pre, fragment, &properties);
-        let cached = self.previous.and_then(|previous| {
+        // What it paints under other states than its own two is found by them
+        // only as it is painted. Whether it does isn't told by those: a box
+        // around it with `perspective` has its fixed backgrounds scroll.
+        let apart =
+            self.pre.fixed_backgrounds(fragment).is_some() || fragment.style.has_local_background();
+        let cached = self.previous.filter(|_| !apart).and_then(|previous| {
             previous.cached(
                 self.cache,
                 fragment,
@@ -3042,7 +3135,9 @@ impl Painter<'_> {
                     self.painted += 1;
                 }
                 self.scope = ItemScope::of(fragment);
+                self.apart = apart.then_some(properties.local);
                 self.box_decoration(fragment, &properties, skips_background);
+                self.apart = None;
             }
         }
         #[cfg(debug_assertions)]
@@ -3092,6 +3187,7 @@ impl Painter<'_> {
             child_frame: self.pre.child_frame(fragment).is_some(),
             lines,
             line_ends: None,
+            apart,
             cached,
             culled: false,
             walked: self.artifact.id,
@@ -3123,33 +3219,16 @@ impl Painter<'_> {
         properties: &FragmentProperties,
         skips_background: bool,
     ) {
-        let mut rect = RectF::new(
-            properties.offset.x,
-            properties.offset.y,
-            fragment.size.width,
-            fragment.size.height,
-        );
         match table_part(fragment) {
             Some(TableDisplay::RowGroup | TableDisplay::Row) => {
                 self.part_backgrounds(fragment, properties);
                 return;
             }
             Some(TableDisplay::Cell) if hides_empty_cell(fragment) => return,
-            Some(TableDisplay::Table) => {
-                let grid = table_grid(fragment);
-                rect = RectF::new(rect.x + grid.x, rect.y + grid.y, grid.width, grid.height);
-            }
             _ => {}
         }
-        let geometry = BoxGeometry {
-            border_box: rect,
-            border: fragment.border,
-            padding: fragment.padding,
-            radii: border_radii(&fragment.style, rect.size()),
-            // Collapsed, its table draws its border, and where another's
-            // wins, not as its style says.
-            has_own_border: !fragment.border_collapsed,
-        };
+        let geometry = own_geometry(fragment, properties.offset);
+        let rect = geometry.border_box;
         let (node, style, state) = (fragment.node, &fragment.style, properties.local);
         // `visibility: hidden`: laid out, not painted (its descendants
         // may be).
@@ -3191,23 +3270,51 @@ impl Painter<'_> {
                 self.column_backgrounds(fragment, properties);
                 return;
             }
-            if !skips_background {
+            let pre = self.pre;
+            let local = pre.local_backgrounds(fragment, properties);
+            // Those on top that move with its content are under it in its
+            // layer, if it has one and they come after the border; which they
+            // can, it being where none of them shows, unless something of it
+            // is drawn over them (Blink's `ComputeBackgroundPaintLocation`
+            // then has the main thread paint them as the box scrolls).
+            let last = match &local {
+                Some(local)
+                    if local.scrolled_by_user
+                        && style.rare.border_image.source == BackgroundImage::None
+                        && !style.effects.box_shadow.iter().any(|shadow| shadow.inset) =>
+                {
+                    local_on_top(style)
+                }
+                _ => 0,
+            };
+            let background = |painter: &mut Self, layers| {
+                if skips_background {
+                    return;
+                }
                 let inside = fragment
                     .background_inside_border
                     .then(|| inside_border(rect, fragment.border));
-                self.box_background(
+                painter.box_background(
                     node,
                     DisplayItemKind::BoxDecorationBackground,
                     style,
+                    layers,
                     &geometry,
                     inside,
                     BackgroundText::Box {
                         fragment,
                         at: properties.offset,
                     },
-                    state,
+                    BackgroundPlace {
+                        state,
+                        fixed: pre
+                            .fixed_backgrounds(fragment)
+                            .map(|fixed| (fixed, BackgroundPart::Own)),
+                        local: local.as_ref(),
+                    },
                 );
-            }
+            };
+            background(self, BackgroundLayers::Under(last));
             self.box_shadows(node, style, &geometry, true, state);
             // Collapsed, its table draws its border with the others.
             if !fragment.border_collapsed {
@@ -3233,6 +3340,9 @@ impl Painter<'_> {
                     },
                 );
             }
+            if last > 0 {
+                background(self, BackgroundLayers::Top(last));
+            }
         }
         self.column_backgrounds(fragment, properties);
     }
@@ -3247,43 +3357,29 @@ impl Painter<'_> {
         if fragment.columns.is_empty() {
             return;
         }
-        let origin = properties.offset;
-        let mut cells = Vec::new();
-        for child in &fragment.children {
-            if table_part(&child.fragment) == Some(TableDisplay::RowGroup) {
-                let at = PointF::new(origin.x + child.offset.x, origin.y + child.offset.y);
-                table_cells(&child.fragment, at, &mut cells);
-            }
-        }
-        for column in &fragment.columns {
-            let rect = RectF::new(
-                origin.x + column.rect.x,
-                origin.y + column.rect.y,
-                column.rect.width,
-                column.rect.height,
+        let pre = self.pre;
+        let fixed = pre.fixed_backgrounds(fragment);
+        for ColumnCell {
+            column,
+            rect,
+            cell,
+            part,
+        } in column_cells(fragment, properties.offset)
+        {
+            self.box_background(
+                column.node,
+                DisplayItemKind::BoxDecorationBackground,
+                &column.style,
+                BackgroundLayers::All,
+                &part_geometry(rect),
+                Some(cell.rect),
+                cell.text(),
+                BackgroundPlace {
+                    state: properties.local,
+                    fixed: fixed.map(|fixed| (fixed, part)),
+                    local: None,
+                },
             );
-            let geometry = BoxGeometry {
-                border_box: rect,
-                border: Sides::all(0.0),
-                padding: Sides::all(0.0),
-                radii: [SizeF::new(0.0, 0.0); 4],
-                has_own_border: false,
-            };
-            for cell in &cells {
-                // The cells that start in its columns.
-                if cell.rect.x < rect.x || cell.rect.x >= rect.x + rect.width {
-                    continue;
-                }
-                self.box_background(
-                    column.node,
-                    DisplayItemKind::BoxDecorationBackground,
-                    &column.style,
-                    &geometry,
-                    Some(cell.rect),
-                    cell.text(),
-                    properties.local,
-                );
-            }
         }
     }
 
@@ -3297,29 +3393,30 @@ impl Painter<'_> {
             return;
         }
         let origin = properties.offset;
-        let geometry = BoxGeometry {
-            border_box: RectF::new(
-                origin.x,
-                origin.y,
-                fragment.size.width,
-                fragment.size.height,
-            ),
-            border: Sides::all(0.0),
-            padding: Sides::all(0.0),
-            radii: [SizeF::new(0.0, 0.0); 4],
-            has_own_border: false,
-        };
+        let geometry = part_geometry(RectF::new(
+            origin.x,
+            origin.y,
+            fragment.size.width,
+            fragment.size.height,
+        ));
+        let pre = self.pre;
+        let fixed = pre.fixed_backgrounds(fragment);
         let mut cells = Vec::new();
         table_cells(fragment, origin, &mut cells);
-        for cell in cells {
+        for (index, cell) in cells.into_iter().enumerate() {
             self.box_background(
                 fragment.node,
                 DisplayItemKind::BoxDecorationBackground,
                 style,
+                BackgroundLayers::All,
                 &geometry,
                 Some(cell.rect),
                 cell.text(),
-                properties.local,
+                BackgroundPlace {
+                    state: properties.local,
+                    fixed: fixed.map(|fixed| (fixed, BackgroundPart::Cell(index))),
+                    local: None,
+                },
             );
         }
     }
@@ -3734,7 +3831,7 @@ impl Painter<'_> {
             }
             match part {
                 LinePart::InlineBox(inline_box) => {
-                    self.inline_box(fragment, line, inline_box, origin, state)
+                    self.inline_box(fragment, (index, line), inline_box, origin, state)
                 }
                 LinePart::Atomic(child) => {
                     let child = &fragment.children[child].fragment;
@@ -3839,41 +3936,32 @@ impl Painter<'_> {
     fn inline_box(
         &mut self,
         fragment: &BoxFragment,
-        line: &LineFragment,
+        (index, line): (usize, &LineFragment),
         inline_box: &InlineBoxFragment,
         origin: PointF,
         state: PropertyTreeState,
     ) {
-        let r = inline_box.rect;
-        let rect = RectF::new(origin.x + r.x, origin.y + r.y, r.width, r.height);
         let style = &inline_box.style;
         if !style.is_visible() {
             return;
         }
         let node = Some(inline_box.node);
-        // Each line's part on its own (`box-decoration-break: slice`): the
-        // start's corners only where it starts, the end's where it ends.
-        let mut radii = border_radii(style, r.size());
-        if !inline_box.first {
-            radii[0] = SizeF::new(0.0, 0.0);
-            radii[3] = SizeF::new(0.0, 0.0);
-        }
-        if !inline_box.last {
-            radii[1] = SizeF::new(0.0, 0.0);
-            radii[2] = SizeF::new(0.0, 0.0);
-        }
-        let geometry = BoxGeometry {
-            border_box: rect,
-            border: inline_box.border,
-            padding: inline_box.padding,
-            radii,
-            has_own_border: true,
-        };
+        let geometry = inline_geometry(inline_box, origin);
+        let (rect, radii) = (geometry.border_box, geometry.radii);
+        let pre = self.pre;
+        let fixed = pre.fixed_backgrounds(fragment).and_then(|fixed| {
+            let mut boxes = line.boxes.iter();
+            let inline_box = boxes.position(|b| std::ptr::eq(b, inline_box))?;
+            let line = index;
+            Some((fixed, BackgroundPart::Inline { line, inline_box }))
+        });
+        self.apart = fixed.map(|_| state);
         self.box_shadows(node, style, &geometry, false, state);
         self.box_background(
             node,
             DisplayItemKind::BoxDecorationBackground,
             style,
+            BackgroundLayers::All,
             &geometry,
             None,
             BackgroundText::InlineBox {
@@ -3882,7 +3970,11 @@ impl Painter<'_> {
                 inline_box,
                 at: origin,
             },
-            state,
+            BackgroundPlace {
+                state,
+                fixed,
+                local: None,
+            },
         );
         self.box_shadows(node, style, &geometry, true, state);
         let area = BorderImageBox {
@@ -3896,6 +3988,7 @@ impl Painter<'_> {
             },
         };
         self.border(node, style, &area, radii, state);
+        self.apart = None;
     }
 
     /// The outline phase below `fragment`, in tree order: each box's
@@ -4861,34 +4954,42 @@ impl Painter<'_> {
     /// `within` is the area it covers instead of its clip box: the whole
     /// canvas for the root element's, a table cell for its row's; its
     /// images are still placed in its box. `text` is what a layer clipped
-    /// to the text shows in.
+    /// to the text shows in. `layers` says which are painted, and `place`
+    /// under which state each is: the box's, or what its
+    /// `background-attachment` moves it with.
     #[expect(clippy::too_many_arguments, reason = "a box, and how it is painted")]
     fn box_background(
         &mut self,
         client: Option<NodeId>,
         kind: DisplayItemKind,
         style: &ComputedStyle,
+        layers: BackgroundLayers,
         geometry: &BoxGeometry,
         within: Option<RectF>,
         text: BackgroundText<'_>,
-        state: PropertyTreeState,
+        place: BackgroundPlace<'_>,
     ) {
         let dsf = self.pre.device_scale_factor;
-        let layers = style.background_layers();
-        let shrink = geometry.border_obscures_background(style, dsf);
-        // One clipped to the text is to the border box as well.
-        let area = |clip: BackgroundClip| match (within, clip) {
-            (Some(within), _) => RRectF::from_rect(snap(within, dsf)),
-            (None, BackgroundClip::Box(BackgroundBox::BorderBox)) if shrink => {
-                geometry.shrunk_border_box(dsf)
-            }
-            (None, BackgroundClip::Box(clip)) => geometry.rrect(clip, dsf),
-            (None, BackgroundClip::Text) => geometry.rrect(BackgroundBox::BorderBox, dsf),
+        let all = style.background_layers();
+        let (under, top) = match layers {
+            BackgroundLayers::All => (all.len(), 0),
+            BackgroundLayers::Under(top) => (all.len(), top),
+            BackgroundLayers::Top(under) => (under, 0),
         };
         // The color is the bottom layer's.
-        let mut color = Some(style.resolve(&style.background_color));
-        for layer in layers.iter().rev() {
-            let painting_area = area(layer.clip);
+        let mut color = (under == all.len()).then(|| style.resolve(&style.background_color));
+        for layer in all[top..under].iter().rev() {
+            // One that moves with the box's content is where that is.
+            let (geometry, within, state) = match place.local {
+                Some(local) if layer.attachment == BackgroundAttachment::Local => {
+                    (&local.geometry, None, local.state)
+                }
+                _ => (geometry, within, place.state),
+            };
+            let fixed = place.fixed.filter(|_| layer.is_fixed());
+            let fixed = fixed
+                .and_then(|(fixed, part)| Some((fixed, fixed.state(part, layer.clip, state)?)));
+            let painting_area = painting_area(style, geometry, within, layer.clip, dsf);
             let color = color.take().and_then(|color| {
                 let area = if painting_area.is_rect() {
                     RRectF::from_rect(snap(painting_area.rect, dsf))
@@ -4897,6 +4998,43 @@ impl Painter<'_> {
                 };
                 filled(area, PaintFlags::fill(color))
             });
+            if let Some((fixed, state)) = fixed {
+                // Under it, its color, which is where the box is.
+                for (state, kind, drawn) in [
+                    (place.state, kind, color),
+                    (
+                        state,
+                        match kind {
+                            DisplayItemKind::DocumentBackground => kind,
+                            _ => DisplayItemKind::FixedAttachmentBackground,
+                        },
+                        background::layer_paint(
+                            style,
+                            layer,
+                            self.images,
+                            client,
+                            fixed.viewport,
+                            fixed.viewport,
+                            dsf,
+                        )
+                        .and_then(|paint| {
+                            let flags = PaintFlags::shader(paint.shader);
+                            filled(RRectF::from_rect(paint.rect), flags)
+                        }),
+                    ),
+                ] {
+                    if let Some((op, visual_rect)) = drawn {
+                        let drawing = Drawing {
+                            client,
+                            kind,
+                            visual_rect,
+                            op,
+                        };
+                        self.push(state, drawing);
+                    }
+                }
+                continue;
+            }
             let positioning = geometry.rect(layer.origin, dsf);
             let image_area = match layer.clip {
                 BackgroundClip::Box(BackgroundBox::BorderBox) if within.is_none() => {
@@ -4943,6 +5081,16 @@ impl Painter<'_> {
             }
         }
     }
+}
+
+/// Which of a box's background layers to paint, counted from the top.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BackgroundLayers {
+    All,
+    /// Those under this many.
+    Under(usize),
+    /// This many.
+    Top(usize),
 }
 
 /// `rrect` filled with `flags` (a color or a shader), and what that
@@ -5210,6 +5358,7 @@ pub(crate) fn table_grid(fragment: &BoxFragment) -> RectF {
 }
 
 /// A cell its columns', row group's and row's backgrounds are painted in.
+#[derive(Clone, Copy)]
 struct TableCell<'a> {
     fragment: &'a BoxFragment,
     /// Where its border box is.
@@ -5226,6 +5375,51 @@ impl<'a> TableCell<'a> {
             at: self.at,
         }
     }
+}
+
+/// A column's or column group's background in a cell that starts in it.
+struct ColumnCell<'a> {
+    column: &'a layout::TableColumn,
+    /// The column's box: its extent, across the row groups.
+    rect: RectF,
+    cell: TableCell<'a>,
+    part: BackgroundPart,
+}
+
+/// The cells table `fragment`'s column groups' and columns' backgrounds are
+/// painted in, its border box at `origin`, in the order they are.
+fn column_cells(fragment: &BoxFragment, origin: PointF) -> Vec<ColumnCell<'_>> {
+    let mut cells = Vec::new();
+    for child in &fragment.children {
+        if table_part(&child.fragment) == Some(TableDisplay::RowGroup) {
+            let at = PointF::new(origin.x + child.offset.x, origin.y + child.offset.y);
+            table_cells(&child.fragment, at, &mut cells);
+        }
+    }
+    let mut out = Vec::new();
+    for (index, column) in fragment.columns.iter().enumerate() {
+        let rect = RectF::new(
+            origin.x + column.rect.x,
+            origin.y + column.rect.y,
+            column.rect.width,
+            column.rect.height,
+        );
+        for (at, &cell) in cells.iter().enumerate() {
+            // The cells that start in its columns.
+            if cell.rect.x >= rect.x && cell.rect.x < rect.x + rect.width {
+                out.push(ColumnCell {
+                    column,
+                    rect,
+                    cell,
+                    part: BackgroundPart::Column {
+                        column: index,
+                        cell: at,
+                    },
+                });
+            }
+        }
+    }
+    out
 }
 
 /// The border boxes of the cells in row group or row `fragment`, whose

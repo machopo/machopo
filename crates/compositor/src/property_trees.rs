@@ -412,6 +412,19 @@ impl PropertyTrees {
         }
     }
 
+    /// Whether what moves `space` moves `node` with it: it is that node, or
+    /// one around it.
+    pub(crate) fn moves_with(&self, node: TransformNodeId, space: TransformNodeId) -> bool {
+        let mut at = Some(node);
+        while let Some(id) = at {
+            if id == space {
+                return true;
+            }
+            at = self.transform.get(id.0).and_then(|node| node.parent);
+        }
+        false
+    }
+
     /// Whether `effect` and every ancestor effect along its chain have
     /// non-zero opacity (drawn on screen).
     pub(crate) fn is_effect_drawn(&self, mut effect: EffectNodeId) -> bool {

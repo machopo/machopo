@@ -2737,7 +2737,7 @@ pub enum BackgroundAttachment {
 
 /// `background-origin`, and what `background-clip` is unless it is `text`:
 /// one of the box's boxes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum BackgroundBox {
     BorderBox,
     PaddingBox,
@@ -2764,6 +2764,15 @@ pub struct BackgroundLayer {
     pub attachment: BackgroundAttachment,
     pub clip: BackgroundClip,
     pub origin: BackgroundBox,
+}
+
+impl BackgroundLayer {
+    /// Whether it is fixed to its frame's viewport: only an image is (Blink's
+    /// `BoxBackgroundPaintContext::ShouldUseFixedAttachment`), a color being
+    /// the same wherever it is.
+    pub fn is_fixed(&self) -> bool {
+        self.attachment == BackgroundAttachment::Fixed && self.image != BackgroundImage::None
+    }
 }
 
 /// One corner's `border-*-radius`: its horizontal and vertical radii,
@@ -5126,6 +5135,27 @@ impl ComputedStyle {
             .iter()
             .take(self.backgrounds.background_image.len())
             .any(|clip| *clip == BackgroundClip::Text)
+    }
+
+    /// Whether a background layer has an image fixed to the viewport
+    /// ([`BackgroundLayer::is_fixed`]).
+    pub fn has_fixed_background_image(&self) -> bool {
+        self.backgrounds
+            .background_attachment
+            .contains(&BackgroundAttachment::Fixed)
+            && self
+                .background_layers()
+                .iter()
+                .any(BackgroundLayer::is_fixed)
+    }
+
+    /// Whether a background layer moves with the content the box scrolls
+    /// (Blink's `FillLayer::AnyLayerHasLocalAttachment`). Or a value past
+    /// the last image's says so, which is of no layer: not worth counting.
+    pub fn has_local_background(&self) -> bool {
+        self.backgrounds
+            .background_attachment
+            .contains(&BackgroundAttachment::Local)
     }
 
     /// Whether any layer has an image.

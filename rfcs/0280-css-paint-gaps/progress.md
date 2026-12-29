@@ -16,7 +16,7 @@
 | 3b `list-style-image`、`content` 的圖、漸層和替代文字，一般元素的 `content` | ✅ | 2026-12-29 |
 | 3c 行內元素的 `vertical-align`：`middle`、`text-top`、`text-bottom` 連裡面的東西一起算 | ✅ | 2026-12-29 |
 | 4 `text-decoration-skip-ink` | ✅ | 2026-12-29 |
-| 5 `background-attachment` 的 `fixed` 和 `local` | | |
+| 5 `background-attachment` 的 `fixed` 和 `local` | ✅ | 2026-12-29 |
 | 收尾：量 Speedometer，和做之前的 `main`（`8596e495`）比（使用者 2026-12-29 要求；做到一半的各段不量） | | |
 
 ## 驗收
@@ -57,7 +57,10 @@
 | | 每個字用自己的字型和位置；`text-overflow` 藏起來的不算；選取的部分有哪些字 | `cargo test -p layout --test it text_ink::` |
 | | 線斷在哪裡：每一種線、上線、刪除線不斷、粗細、2x、頁面上的任何位置；陰影跟著斷 | `cargo test -p paint --test it skip_ink::`，`cargo test -p paint --lib text_decoration` |
 | | 選取的部分和兩側各自算；字型還在載入時線是完整的 | `cargo test -p paint --test it a_selected_underline`，`cargo test -p shell --test it selection_painting::`，`cargo test -p renderer --lib paint_skips_draw_glyphs` |
-| 視窗 | `about:demo` 的漸層字和空心字，「Change the words」改了字、漸層跟著變；圓餅圖、菱形的邊框和像素圖，「Change the pictures」換了畫法；清單的勾、連結的圖示和變成圖的字，「Change the icons」換了圖、字跟著移動；實線、點線和波浪線的底線避開字，「Draw the lines whole」把缺口補滿 | `python3 scripts/test.py scenarios backgrounds` |
+| `background-attachment: fixed` | 照 viewport 定位，盒子只是窗口：圓角、不透明的邊框、好幾層、行內元素逐行、table 的列和欄、canvas、iframe；有 `transform` 時照 `scroll` | `cargo test -p paint --test it background_attachment::`，`test.py wpt css/css-backgrounds css/CSS2/backgrounds css/css-transforms` |
+| | 捲動時只有 clip 移動；只 raster 窗口附近的 tile，不夠分時露得出來的先拿；整塊在 clip 外的不送、不等它的圖 | `cargo test -p compositor --lib fixed_background`，`cargo test -p compositor --lib clip` |
+| `background-attachment: local` | 跟著內容捲、照整個內容定位；從右到左和倒著排的容器；不能捲的盒子照 `scroll`；在邊框之前或之後畫 | `cargo test -p paint --test it background_attachment::`，`test.py wpt css/css-backgrounds` |
+| 視窗 | `about:demo` 的漸層字和空心字，「Change the words」改了字、漸層跟著變；圓餅圖、菱形的邊框和像素圖，「Change the pictures」換了畫法；清單的勾、連結的圖示和變成圖的字，「Change the icons」換了圖、字跟著移動；實線、點線和波浪線的底線避開字，「Draw the lines whole」把缺口補滿；捲動時不動的漸層和跟著字捲的橫線紙，「Tie them to the boxes」讓兩個都跟著盒子 | `python3 scripts/test.py scenarios backgrounds` |
 
 ## 做過的檢查
 
@@ -306,3 +309,56 @@ Chrome for Testing 160，100 多種寫法，1x 和 2x：每一種線、上線和
 - 第一次畫（還沒有記過的答案）多約 0.1 ms。
 - 4,000 種字級是刻意做的最差情況：`GlyphInk` 最多記 256 組「字型和大小」，超過就整批丟掉重算。250 種以內都用得到。
 - 換掉 60,000 字的文字再排版（英文 1.8 ms、中文 30 ms、日文 46 ms）：沒有變。每個字元的分類多了一項，但用的是原本就要查的那張表。
+
+### 第 5 段
+
+2026-12-29，macOS，Apple M4。
+
+**測試**
+
+| 跑了什麼 | 結果 |
+| --- | --- |
+| `cargo test --workspace` | 10,905 條過，13 條略過，1 條失敗：`renderer` 的 `resource_timing::tests::a_loads_times`，第 3 段查過的不穩定測試（兩個時鐘的捨入）；單獨跑 20 次都過。跑完之後只整理了一個函式的參數（clippy 要求），`paint`、`compositor`、`renderer` 重跑全過 |
+| clippy、`cargo fmt --check`、`sanity.py` 的八項、`protocol_overview.py --check` | 全過 |
+| `test.py reftest` | 170 份都過 |
+| `test.py scenarios backgrounds text-effects` | 過，截圖看過 |
+
+**和 Chrome 比**
+
+Chrome for Testing 160，四組頁面、捲動前後各截一張，逐個像素比：每一種盒子的 `fixed` 和 `local`、混用、圓角、陰影、從右到左和倒著排的容器。差別都有原因：裁到字上的 `fixed`（已決定的事項第 16 條）、`will-change`（machopo 沒有），剩下的是字、圓角、陰影和虛線邊緣的反鋸齒。
+
+**WPT**
+
+- 前後的數字在 `details.md`。清單多了 88 份，1 份寫了 `.ini`（要 `will-change`）。
+- 28 個目錄清單裡有的 9,206 份：沒有這一段造成的退步。不過的都和背景無關，前幾段就記過：`float-nowrap-8`、`-9`、`text-overflow-012`、`-022`、`selection-background-painting-order`、`drop-shadow-clipped-001`、`will-change-blur-filter-under-clip`、`input-type-button-clip`。
+- 前幾段沒有跑到、第 4 段的執行檔也不過的 4 份：`cssom-view/MediaQueryList-addListener-handleEvent`、`dom/events/EventListener-incumbent-global-1`、`-2`、`the-dialog-element/inertness-with-modal-dialogs-and-iframes`。都和繪圖無關，沒有在這裡查。
+- `span-limits`（6 萬多列的 table）在電腦忙時逾時一次，單獨跑過。它的時間幾乎都是 table 的排版，第 4 段的執行檔一樣慢；3 萬列的 table 排版一次 6 到 10 秒，原本就這樣，沒有在這裡處理。
+
+**過程中找到的 bug**
+
+- **捲動容器的 layer 範圍算錯**（原本就有，`main` 也是）：從右到左或 `column-reverse` 的容器，內容往左或往上長，layer 卻從容器的左上角算起，捲過去的部分沒有畫。改成從內容的起點算，補了測試。
+- **主 frame 捲動時選錯 tile**（這一段寫錯的）：viewport 的捲動在 property tree 裡沒有自己的節點，compositor 以為固定的 layer 和它的 clip 一起動，不替捲過來的部分準備 tile。寫測試時找到。
+- **行內元素多的頁面，pre-paint 慢了三成**（這一段寫錯的）：逐行看每個行內元素有沒有固定的背景。改成 `layout` 記在盒子上（見下面的效能）。
+
+**mutation test**
+
+61 條（`mutants-5.toml`），全部抓到，在原始碼的複本裡同時跑。第一輪 60 條裡有 13 條沒抓到、1 條寫錯不能編譯：
+
+- 補了測試的 10 條，另外寫錯的那一條改寫後也補了測試：原生外觀的控制項和看不到的盒子不多開 clip、同一個盒子裡裁到字的和固定的各走各的、行內元素在容器的 clip 底下、兩層 `local` 夾一層一般的順序、clip 自己也固定時、不擴散的 filter、容器可以捲到的 tile、整個看不到的容器的 tile 排在後面、clip 切在像素中間時那一排 tile 要畫、collapse 的邊框底下不畫。
+- `local` 的判斷多算了一步（比圖還多的值不算），只影響速度，拿掉，這 1 條也拿掉。
+- 兩個重複的保險（從上次的結果拿、記下這一次的）互相擋住，2 條都沒抓到。補了「外面的盒子加了 `perspective` 要重畫」的測試，兩條都抓到。
+
+**效能**
+
+`perf` profile，2x。
+
+- **記憶體和捲動**：數字在 `details.md`。30 個 viewport 大小的固定背景比照 `scroll` 畫多約 60 MB，沒有看 clip 之前推算要多 600 MB；捲動都是 60 fps。
+- **沒有用到的頁面**：和第 4 段的執行檔輪流跑 3 次，4,000 列，每個 frame 全部重畫，中位數：
+
+| 頁面 | pre-paint：第 4 段 | 第 5 段 | paint：第 4 段 | 第 5 段 | layout：第 4 段 | 第 5 段 |
+| --- | --- | --- | --- | --- | --- | --- |
+| 純文字 | 0.76 ms | 0.78 ms | 1.48 ms | 1.37 ms | 4.44 ms | 4.40 ms |
+| 有邊框和漸層 | 0.80 ms | 0.82 ms | 1.49 ms | 1.55 ms | 4.90 ms | 4.60 ms |
+| 每列兩個行內元素 | 0.82 ms | 0.87 ms | 1.87 ms | 1.90 ms | 7.60 ms | 7.63 ms |
+
+pre-paint 多 0.02 到 0.05 ms，其他差在雜訊裡。行內元素那一列，`layout` 還沒有記下來時 pre-paint 是 1.11 ms。

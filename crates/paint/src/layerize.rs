@@ -67,10 +67,15 @@ pub struct PendingLayer {
     /// clips are applied in their own space rather than projected through a
     /// non-affine inverse into the layer's flat display list.
     pub perspective_clip: Option<ClipNodeId>,
-    /// Whether its content is fixed to the main frame's viewport (RFC
-    /// 0013's decision 16): the compositor keeps it where it is drawn
-    /// when it scrolls the viewport, so it is a layer of its own.
+    /// Whether its content is fixed to the main frame's viewport: the
+    /// compositor keeps it where it is drawn when it scrolls the viewport,
+    /// so it is a layer of its own.
     pub fixed: bool,
+    /// The clip of the background fixed to its frame's viewport this is
+    /// ([`DisplayItemKind::FixedAttachmentBackground`]), which something
+    /// moves over it: handed to the compositor, as painted in it would stay
+    /// with it.
+    pub background_clip: Option<ClipNodeId>,
     /// Indices into the artifact's chunks.
     pub chunks: Range<usize>,
     /// The innermost effect handed to the compositor its chunks are in
@@ -382,6 +387,7 @@ pub fn layerize_with(
         perspective: None,
         perspective_clip: None,
         fixed: false,
+        background_clip: None,
         chunks: 0..0,
         effect: EffectNodeId(0),
         bounds: RectF::default(),
@@ -394,6 +400,15 @@ pub fn layerize_with(
         let perspective_clip =
             perspective.map(|p| outer_clip_for_perspective(trees, chunk.state.clip, p));
         let fixed = trees.is_fixed(chunk.state.transform);
+        // What moves a space.
+        let mover = |space: TransformNodeId| {
+            let by = (scroller_of[space.0], sticky_of[space.0]);
+            (by, trees.is_fixed(space))
+        };
+        let background_clip = Some(chunk.state.clip).filter(|clip| {
+            artifact.items[chunk.items.start].kind == DisplayItemKind::FixedAttachmentBackground
+                && mover(trees.clip[clip.0].transform) != mover(chunk.state.transform)
+        });
         let foreign = foreign_layer(artifact, trees, index);
         #[expect(
             clippy::arithmetic_side_effects,
@@ -407,6 +422,7 @@ pub fn layerize_with(
                     && last.perspective == perspective
                     && last.perspective_clip == perspective_clip
                     && last.fixed == fixed
+                    && last.background_clip == background_clip
                     && last.foreign.is_none()
                     && foreign.is_none() =>
             {
@@ -421,6 +437,7 @@ pub fn layerize_with(
                 perspective,
                 perspective_clip,
                 fixed,
+                background_clip,
                 chunks: index..next,
                 effect: EffectNodeId(0),
                 bounds: RectF::default(),
@@ -438,6 +455,13 @@ pub fn layerize_with(
         if layer.foreign.is_some() {
             layer.bounds =
                 artifact.items[artifact.chunks[layer.chunks.start].items.start].visual_rect;
+            continue;
+        }
+        // A fixed background's: what it paints of the viewport.
+        if layer.background_clip.is_some() {
+            let (space, around) = (layer.transform(trees), layer.clip(trees));
+            let painted = painted_rect(artifact, trees, layer.chunks.clone(), space, around);
+            layer.bounds = enclosing_snap(painted, dsf);
             continue;
         }
         // A promoted perspective layer's: tight enclosing bounds in its own
@@ -460,9 +484,11 @@ pub fn layerize_with(
         let bounds = match layer.scroller {
             Some(s) => {
                 let node = &trees.scroll(s);
+                // From its content's start, which is left or up of its box
+                // where it scrolls from the end (`direction: rtl`).
                 RectF::new(
-                    node.container.x,
-                    node.container.y,
+                    node.container.x - node.origin.x,
+                    node.container.y - node.origin.y,
                     node.contents.width.max(node.container.width),
                     node.contents.height.max(node.container.height),
                 )
@@ -1084,12 +1110,14 @@ impl PendingLayer {
     }
 
     /// The clip the compositor applies to the whole layer: a foreign layer's
-    /// own (and so all around it), the ancestor clip outside a promoted
-    /// perspective layer, the one its sticky box is under, its container's
-    /// overflow clip, or none.
+    /// own or a fixed background's (and so all around it), the ancestor
+    /// clip outside a promoted perspective layer, the one its sticky box is
+    /// under, its container's overflow clip, or none.
     pub fn clip(&self, trees: &PropertyTrees) -> ClipNodeId {
         let base = if let Some(foreign) = self.foreign {
             foreign.state.clip
+        } else if let Some(clip) = self.background_clip {
+            clip
         } else if let Some(clip) = self.perspective_clip {
             clip
         } else if let Some(sticky) = self.sticky {

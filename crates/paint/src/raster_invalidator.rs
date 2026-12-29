@@ -35,8 +35,8 @@ struct ItemId {
     kind: DisplayItemKind,
     scope: ItemScope,
     /// Its chunk's items with the rest of its id before it: a box's
-    /// decoration, a text's shadows and decorations, in a row under one
-    /// state.
+    /// decoration (each run of it under one state), a text's shadows and
+    /// decorations, in a row under one state.
     ordinal: u32,
 }
 

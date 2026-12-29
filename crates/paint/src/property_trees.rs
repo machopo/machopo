@@ -18,9 +18,11 @@
 use std::sync::Arc;
 
 use compositor_paint::ImageFilter;
-use computed_style::PseudoId;
+use computed_style::{BackgroundBox, PseudoId};
 use gfx::{NodeId, Path, PointF, RRectF, RectF, SizeF, Transform};
 use rustc_hash::FxHashMap;
+
+use crate::background_attachment::BackgroundPart;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct TransformNodeId(pub usize);
@@ -614,6 +616,10 @@ pub(crate) enum NodeOwner {
 pub(crate) enum NodeRole {
     /// Fixed to the main frame's viewport.
     Fixed,
+    /// The same for a box's backgrounds that are, and what cuts one of
+    /// them to where it is painted (Blink's `BackgroundClip`).
+    FixedBackground,
+    BackgroundClip(BackgroundPart, BackgroundBox),
     /// How far a sticky box sticks.
     StickyTranslation,
     Transform,

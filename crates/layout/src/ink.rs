@@ -25,11 +25,16 @@ pub const FOCUS_RING_WIDTH: f32 = 3.0;
 /// lines reaches in the block direction (`LineFragment::ink_top` and
 /// `ink_bottom`): its box's (an empty one's too, judged where it is), its
 /// ink's, and that of the atomic inlines painted on it, which the box takes
-/// in as its children.
+/// in as its children. And, of the same lines, whether an inline element on
+/// them has a fixed background (`BoxFragment::fixed_background_on_lines`).
 pub(crate) fn set(fragment: &mut BoxFragment) {
     let mut lines = RectF::default();
+    fragment.fixed_background_on_lines = false;
     for line in &mut fragment.lines {
         let ink = line_ink(line);
+        let mut on_line = line.boxes.iter();
+        fragment.fixed_background_on_lines |=
+            on_line.any(|part| part.style.has_fixed_background_image());
         lines = lines.union(&ink);
         let (mut top, mut bottom) = (line.rect.y, line.rect.bottom());
         let mut reach = |rect: RectF| {

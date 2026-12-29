@@ -1259,6 +1259,23 @@ impl LayerTreeHostImpl {
         })
     }
 
+    /// The resources of the active tree's tiles, drawn or not.
+    #[cfg(test)]
+    pub(crate) fn resident_resources(&self) -> Vec<u64> {
+        let layers = self.active_tree.iter().flat_map(|tree| &tree.layers);
+        layers
+            .filter_map(|layer| match layer {
+                LayerImpl::Picture(layer) => Some(layer.tiling.tiles.values()),
+                LayerImpl::Surface(_) | LayerImpl::Video(_) => None,
+            })
+            .flatten()
+            .filter_map(|tile| match &tile.draw_info {
+                Some(TileDrawInfo::Resource(resource, _)) => Some(resource.id.0),
+                _ => None,
+            })
+            .collect()
+    }
+
     /// How many of the active tree's tiles are currently marked incomplete
     /// waiting on `CheckerImaging` image decoding.
     #[cfg(test)]
@@ -2565,8 +2582,7 @@ impl LayerTreeHostImpl {
             return Vec::new();
         }
         let drawn = drawn_effects(&state.property_trees);
-        let to_screen = Transform::translate(f64::from(-scroll.x), f64::from(-scroll.y))
-            .then(&Transform::scale(f64::from(scale), f64::from(scale)));
+        let mut shown = ShownRects::new(&state.property_trees, &offsets, scroll, scale);
 
         let mut collected: Vec<raster::ImageDecodeRequest> = Vec::new();
         let mut index_by_key: HashMap<(u64, u32), usize> = HashMap::new();
@@ -2607,14 +2623,7 @@ impl LayerTreeHostImpl {
             else {
                 continue;
             };
-            let grown_viewport = grown_by_filters(
-                &state.property_trees,
-                &offsets,
-                layer.properties.effect,
-                &to_screen,
-                viewport,
-            );
-            let vis_rect = map_rect(&from_target, grown_viewport);
+            let vis_rect = map_rect(&from_target, shown.seen(&layer.properties, viewport));
             let layer_bounds = RectF::new(
                 0.0,
                 0.0,
@@ -2695,8 +2704,7 @@ impl LayerTreeHostImpl {
             return Vec::new();
         }
         let drawn = drawn_effects(&tree.property_trees);
-        let to_screen = Transform::translate(f64::from(-scroll.x), f64::from(-scroll.y))
-            .then(&Transform::scale(f64::from(scale), f64::from(scale)));
+        let mut shown = ShownRects::new(&tree.property_trees, &offsets, scroll, scale);
         let mut collected: Vec<raster::ImageDecodeRequest> = Vec::new();
         let mut index_by_key: HashMap<(u64, u32), usize> = HashMap::new();
         for layer in &tree.layers {
@@ -2730,14 +2738,8 @@ impl LayerTreeHostImpl {
             else {
                 continue;
             };
-            let grown_viewport = grown_by_filters(
-                &tree.property_trees,
-                &offsets,
-                layer.layer.properties.effect,
-                &to_screen,
-                viewport,
-            );
-            let vis_rect = map_rect(&from_target, grown_viewport);
+            let seen = shown.seen(&layer.layer.properties, viewport);
+            let vis_rect = map_rect(&from_target, seen);
             let layer_bounds = RectF::new(
                 0.0,
                 0.0,
@@ -2836,12 +2838,8 @@ impl LayerTreeHostImpl {
             None => full_viewport,
         };
         let drawn = drawn_effects(&tree.property_trees);
-        let to_screen = Transform::translate(f64::from(-scroll.x), f64::from(-scroll.y)).then(
-            &Transform::scale(
-                f64::from(tree.device_scale_factor),
-                f64::from(tree.device_scale_factor),
-            ),
-        );
+        let scale = tree.device_scale_factor;
+        let mut shown = ShownRects::new(&tree.property_trees, &offsets, scroll, scale);
         let visible: Vec<Option<RectF>> = tree
             .layers
             .iter()
@@ -2866,14 +2864,10 @@ impl LayerTreeHostImpl {
                         contents_scale,
                     ))
                     .inverse_2d_projection()?;
-                let grown = grown_by_filters(
-                    &tree.property_trees,
-                    &offsets,
-                    layer.properties().effect,
-                    &to_screen,
-                    viewport,
-                );
-                Some(map_rect(&from_target, grown))
+                Some(map_rect(
+                    &from_target,
+                    shown.seen(&layer.properties(), viewport),
+                ))
             })
             .collect();
 
@@ -3027,49 +3021,36 @@ impl LayerTreeHostImpl {
                     .inverse_2d_projection()
             })
             .collect();
-        // The viewport and the interest rect, grown by the filters around
-        // each layer (what they spread in from past them).
-        let to_screen = Transform::translate(f64::from(-scroll.x), f64::from(-scroll.y)).then(
-            &Transform::scale(
-                f64::from(tree.device_scale_factor),
-                f64::from(tree.device_scale_factor),
-            ),
-        );
-        let seen: Vec<(RectF, RectF)> = tree
-            .layers
-            .iter()
-            .map(|layer| {
-                let effect = layer.properties().effect;
-                let grown = |rect| {
-                    grown_by_filters(&tree.property_trees, &offsets, effect, &to_screen, rect)
-                };
-                (grown(viewport), grown(interest))
-            })
-            .collect();
-        let visible: Vec<Option<RectF>> = from_target
-            .iter()
-            .zip(&seen)
-            .map(|(from, (viewport, _))| from.map(|from| map_rect(&from, *viewport)))
-            .collect();
+        // What of the viewport and of the interest rect is of each layer.
+        let scale = tree.device_scale_factor;
+        let mut shown = ShownRects::new(&tree.property_trees, &offsets, scroll, scale);
+        let (visible, nearest, interests) = {
+            let mut visible: Vec<Option<RectF>> = Vec::with_capacity(tree.layers.len());
+            // What the tiles that aren't are near to: that, or the viewport
+            // for a layer clipped out of it.
+            let mut nearest = Vec::with_capacity(tree.layers.len());
+            let mut interests = Vec::with_capacity(tree.layers.len());
+            for (layer, from) in tree.layers.iter().zip(&from_target) {
+                let properties = layer.properties();
+                let seen = shown.seen(&properties, viewport);
+                let near = if seen.is_empty() { viewport } else { seen };
+                let in_layer = |rect| from.map(|from| map_rect(&from, rect));
+                visible.push(in_layer(seen));
+                nearest.push(in_layer(near).unwrap_or_default());
+                interests.push(in_layer(shown.near(&properties, interest)).unwrap_or_default());
+            }
+            (visible, nearest, interests)
+        };
         let mut prepared = TilesPrepared::default();
         // The tiles to raster, in the order they are drawn: their resources
         // are numbered in that order, however many threads raster them.
         let mut jobs = Vec::new();
         let mut has_unprepared_prepaint = false;
-        for (index, ((layer, from_target), (_, interest))) in tree
-            .layers
-            .iter_mut()
-            .zip(from_target.iter().copied())
-            .zip(seen.iter().copied())
-            .enumerate()
-        {
+        for (index, (layer, interest)) in tree.layers.iter_mut().zip(interests).enumerate() {
             let layer = match layer {
                 LayerImpl::Picture(layer) => layer,
                 LayerImpl::Surface(_) | LayerImpl::Video(_) => continue,
             };
-            // The interest rect in the layer's own space: its bounds there,
-            // where the layer is turned. None for one not drawn.
-            let interest = from_target.map_or(RectF::default(), |from| map_rect(&from, interest));
             // Always retain already-rastered tiles across the full interest
             // rect so a visible-only pass (e.g. during window shrink) does not
             // discard valid offscreen tiles.
@@ -3139,6 +3120,7 @@ impl LayerTreeHostImpl {
         let (mut planned, order, held) = assign_tile_memory(
             &mut tree.layers,
             &visible,
+            &nearest,
             limits,
             include_hidden_unrastered,
             &mut prepared,
@@ -4582,6 +4564,131 @@ fn grow(rect: RectF, reach: Vector2dF) -> RectF {
     )
 }
 
+/// What of each layer the screen shows, in its physical pixels (cc's
+/// `visible_layer_rect`, before it is mapped into the layer): which of its
+/// tiles to raster first, or at all.
+struct ShownRects<'a> {
+    trees: &'a PropertyTrees,
+    offsets: &'a ScrollOffsets,
+    /// Maps the document's CSS px into them.
+    to_screen: Transform,
+    /// The clips asked for, there: most layers are in the same few.
+    clips: HashMap<ClipNodeId, Option<RectF>>,
+}
+
+impl<'a> ShownRects<'a> {
+    /// With the viewport scrolled by `scroll` (physical pixels).
+    fn new(
+        trees: &'a PropertyTrees,
+        offsets: &'a ScrollOffsets,
+        scroll: PointF,
+        scale: f32,
+    ) -> Self {
+        Self {
+            trees,
+            offsets,
+            to_screen: Transform::translate(f64::from(-scroll.x), f64::from(-scroll.y))
+                .then(&Transform::scale(f64::from(scale), f64::from(scale))),
+            clips: HashMap::new(),
+        }
+    }
+
+    /// The bounds of `clip` alone, if it cuts anything. A pixel more on each
+    /// side: Viz cuts to whole ones.
+    fn clip(&mut self, clip: ClipNodeId) -> Option<RectF> {
+        let Self {
+            trees,
+            offsets,
+            to_screen,
+            clips,
+        } = self;
+        *clips.entry(clip).or_insert_with(|| {
+            let node = trees.clip.get(clip.0)?;
+            let rect = node.rect?;
+            let mut to = trees.to_document(node.transform, offsets);
+            if trees.is_fixed(node.transform)
+                && let Some(viewport) = offsets.get(&ElementId::VIEWPORT)
+            {
+                to = Transform::translate(f64::from(viewport.x), f64::from(viewport.y)).then(&to);
+            }
+            Some(map_rect(&to_screen.then(&to), rect).inset(-1.0))
+        })
+    }
+
+    /// The clips around a layer of `properties` that cut what is seen of it,
+    /// from the innermost. Not those around a filter that draws past what it
+    /// filters: what they cut away of the layer, it spreads into them.
+    fn clips_around(&self, properties: &LayerProperties) -> Vec<ClipNodeId> {
+        let mut stop = None;
+        let mut effect = Some(properties.effect);
+        while let Some(node) = effect.and_then(|id| self.trees.effect.get(id.0)) {
+            if node.filter.as_ref().is_some_and(|f| f.reach() > 0.0) {
+                stop = Some(self.trees.common_clip(node.clip, properties.clip));
+                break;
+            }
+            effect = node.parent;
+        }
+        let mut clips = Vec::new();
+        let mut at = Some(properties.clip);
+        while let Some(id) = at.filter(|_| at != stop) {
+            clips.push(id);
+            at = self.trees.clip.get(id.0).and_then(|node| node.parent);
+        }
+        clips
+    }
+
+    /// What of `viewport` shows a layer of `properties`: through its clips,
+    /// and as far past it as the filters around the layer spread what is
+    /// there.
+    fn seen(&mut self, properties: &LayerProperties, viewport: RectF) -> RectF {
+        let mut seen = self.grown(properties, viewport);
+        for clip in self.clips_around(properties) {
+            if let Some(clip) = self.clip(clip) {
+                seen = seen.intersect(&clip);
+            }
+        }
+        seen
+    }
+
+    /// `rect` with what the filters around a layer of `properties` spread
+    /// into it.
+    fn grown(&self, properties: &LayerProperties, rect: RectF) -> RectF {
+        let Self {
+            trees,
+            offsets,
+            to_screen,
+            ..
+        } = self;
+        grown_by_filters(trees, offsets, properties.effect, to_screen, rect)
+    }
+
+    /// What of `interest`, the viewport and what is around it, to have ready
+    /// of a layer of `properties`. Most are scrolled under their clips, and
+    /// any of it may be next. One a clip is scrolled over (a background
+    /// fixed to the viewport, as big as that however small its box is) isn't:
+    /// what is as near the clip as that is big. A page of many such would
+    /// hold as many viewports.
+    fn near(&mut self, properties: &LayerProperties, interest: RectF) -> RectF {
+        let mut near = self.grown(properties, interest);
+        for id in self.clips_around(properties) {
+            let over = self.trees.clip.get(id.0).is_some_and(|node| {
+                // The viewport scrolls the document with no node of its own.
+                (properties.fixed && !self.trees.is_fixed(node.transform))
+                    || !self.trees.moves_with(properties.transform, node.transform)
+            });
+            if over && let Some(clip) = self.clip(id) {
+                near = near.intersect(&RectF::new(
+                    clip.x - clip.width,
+                    clip.y - clip.height,
+                    clip.width * 3.0,
+                    clip.height * 3.0,
+                ));
+            }
+        }
+        near
+    }
+}
+
 /// `rect`, in the pixels `to_pixels` maps the document's CSS px into,
 /// grown by how far the filters of `effect` and those around it draw past
 /// what they filter: each time mapped into the filter's space, grown there
@@ -5082,6 +5189,16 @@ impl Drawing<'_> {
             };
             let drawn = cut_to(tile.content_rect);
             if drawn.is_empty() || drawn.intersect(&visible).is_empty() {
+                continue;
+            }
+            // Outside its clips: a background fixed to the viewport is as big
+            // as that, and its box may be small. Not by less than a pixel:
+            // Viz cuts to whole ones.
+            let past = |clip: RectF| {
+                let near = clip.inset(-1.0);
+                near.intersect(&map_rect(&to_target, drawn)).is_empty()
+            };
+            if clip_rect.is_some_and(past) {
                 continue;
             }
             let material = match draw_info {
@@ -5586,13 +5703,15 @@ type TileKey = (usize, (u64, u64));
 fn assign_tile_memory(
     layers: &mut [LayerImpl],
     visible: &[Option<RectF>],
+    nearest: &[RectF],
     limits: TileMemoryLimits,
     include_hidden_unrastered: bool,
     prepared: &mut TilesPrepared,
 ) -> (HashMap<TileKey, Planned>, Vec<TileKey>, TileMemory) {
     let mut wanted = Vec::new();
     let mut planned = HashMap::new();
-    for (index, (layer, visible)) in layers.iter().zip(visible).enumerate() {
+    for (index, ((layer, visible), nearest)) in layers.iter().zip(visible).zip(nearest).enumerate()
+    {
         let LayerImpl::Picture(layer) = layer else {
             continue;
         };
@@ -5638,7 +5757,7 @@ fn assign_tile_memory(
                     );
                 }
             }
-            wanted.push((!shown, distance_between(r, visible), index, key, bytes));
+            wanted.push((!shown, distance_between(r, *nearest), index, key, bytes));
         }
     }
     // The visible first, then the nearest; the same order every time among
@@ -6971,6 +7090,252 @@ mod tests {
         assert_eq!(rounded_clip(&frames.lock().unwrap()[0]), None);
     }
 
+    /// A 400x600 document, and over it a background fixed to the viewport
+    /// (200x200), cut to a box of 60x40 at (20, 60) that scrolls with the
+    /// document, in the effects of `effects` (the last one the layer's).
+    fn with_a_fixed_background(
+        host: &mut LayerTreeHost<SingleThreadProxy>,
+        radii: [SizeF; 4],
+        effects: Vec<crate::EffectNode>,
+    ) {
+        let mut trees = PropertyTrees::default();
+        trees.transform.push(TransformNode {
+            parent: Some(TransformNodeId(0)),
+            fixed: true,
+            ..TransformNode::default()
+        });
+        trees.clip.push(ClipNode {
+            parent: Some(ClipNodeId(0)),
+            transform: TransformNodeId(0),
+            rect: Some(RectF::new(20.0, 60.0, 60.0, 40.0)),
+            radii,
+            paths: None,
+        });
+        trees.effect.extend(effects);
+        let effect = crate::EffectNodeId(trees.effect.len() - 1);
+        let document = PictureLayer {
+            id: LayerId(1),
+            bounds: SizeF::new(400.0, 600.0),
+            display_list: solid(400.0, 600.0, Color::rgb(255, 0, 0)),
+            contents_opaque: true,
+            background_color: Color::WHITE,
+            invalidation: None,
+            properties: Default::default(),
+        };
+        let background = PictureLayer {
+            id: LayerId(2),
+            bounds: SizeF::new(200.0, 200.0),
+            display_list: solid(200.0, 200.0, Color::rgb(0, 255, 0)),
+            properties: LayerProperties {
+                transform: TransformNodeId(1),
+                clip: ClipNodeId(1),
+                effect,
+                fixed: true,
+                ..Default::default()
+            },
+            ..document.clone()
+        };
+        host.set_layers(vec![document, background], trees);
+        host.set_viewport_rect_and_scale(Size::new(200, 200), 1.0, LocalSurfaceId::default());
+    }
+
+    /// Scrolled, a fixed background stays, and its clip moves over it, its
+    /// corners too; in a render surface as well.
+    #[test]
+    fn a_fixed_backgrounds_clip_scrolls_over_it() {
+        let opacity = || effect(0, 0.5, Some(crate::RenderSurfaceReason::Opacity));
+        let round = [SizeF::new(8.0, 8.0); 4];
+        for (radii, effects) in [
+            (Default::default(), vec![]),
+            (round, vec![]),
+            (Default::default(), vec![opacity()]),
+            (round, vec![opacity()]),
+        ] {
+            let case = format!("{radii:?} {}", effects.len());
+            let (mut host, frames) = host();
+            with_a_fixed_background(&mut host, radii, effects);
+            host.composite();
+            host.set_root_scroll_offset(gfx::PointF::new(0.0, 25.0));
+            host.composite();
+            let frames = frames.lock().unwrap();
+            for (frame, top) in [(&frames[0], 60.0), (&frames[1], 35.0)] {
+                let (pass, quad) = frame
+                    .render_pass_list
+                    .iter()
+                    .flat_map(|pass| pass.quad_list.iter().map(move |quad| (pass, quad)))
+                    .find(|(pass, quad)| clipped(pass, quad) && pass_drawn(quad).is_none())
+                    .expect("the background's quads");
+                let state = &pass.shared_quad_state_list[quad.shared_quad_state];
+                // Where the pass is drawn, if it is one of its own.
+                let root = frame.root_pass().unwrap();
+                let drawn = root
+                    .quad_list
+                    .iter()
+                    .find(|q| pass_drawn(q) == Some(pass.id));
+                let on_screen = |rect: RectF| match drawn {
+                    Some(quad) => root.shared_quad_state_list[quad.shared_quad_state]
+                        .quad_to_target_transform
+                        .map_rect(rect),
+                    None => rect,
+                };
+                let clip = RectF::new(20.0, top, 60.0, 40.0);
+                assert_eq!(state.clip_rect.map(on_screen), Some(clip), "{case}");
+                assert_eq!(
+                    state.rounded_clip.map(|r| (on_screen(r.rect), r.radii)),
+                    (radii == round).then_some((clip, radii)),
+                    "{case}"
+                );
+                // Its first tile, at the viewport's corner both times.
+                let first = RectF::new(0.0, 0.0, 1.0, 1.0);
+                let at = on_screen(state.quad_to_target_transform.map_rect(first));
+                assert_eq!((at.x, at.y), (0.0, 0.0), "{case}");
+            }
+        }
+    }
+
+    /// The tiles of the layer `id` there are, by row and column.
+    fn tiles_of(host: &LayerTreeHost<SingleThreadProxy>, id: u32) -> Vec<(u64, u64)> {
+        let tree = host.host_impl().active_tree.as_ref().unwrap();
+        let layer = tree.layers.iter().find(|layer| layer.id() == LayerId(id));
+        let Some(super::LayerImpl::Picture(layer)) = layer else {
+            panic!("a picture layer")
+        };
+        let rastered =
+            layer.tiling.tiles.iter().filter(|(_, tile)| {
+                matches!(tile.draw_info, Some(super::TileDrawInfo::Resource(..)))
+            });
+        rastered.map(|(&key, _)| key).collect()
+    }
+
+    /// Of a background as big as the viewport, only the tiles near its box
+    /// are rastered: as far from it as it is big. Scrolled, those it comes
+    /// to are.
+    #[test]
+    fn a_fixed_backgrounds_tiles_are_those_near_its_box() {
+        let (mut host, frames) = host();
+        with_a_fixed_background(&mut host, Default::default(), vec![]);
+        host.composite();
+        // Tiles of 64px start 62 apart, after the first's 63. Its box with
+        // what is around it: 0 to 141 across, 19 to 141 down.
+        let near = |rows: std::ops::Range<u64>| -> Vec<(u64, u64)> {
+            rows.flat_map(|row| (0..3).map(move |column| (row, column)))
+                .collect()
+        };
+        assert_eq!(tiles_of(&host, 2), near(0..3));
+        // Drawn: only those in the box, 60 to 100 down, 20 to 80 across.
+        let (rects, _) = container_quads(&frames.lock().unwrap()[0]);
+        assert_eq!(rects.len(), 4);
+        // 60 past the viewport's top, it is near nothing of it.
+        host.set_root_scroll_offset(gfx::PointF::new(0.0, 240.0));
+        host.composite();
+        assert_eq!(tiles_of(&host, 2), []);
+        // The document's own are all there, wherever its boxes are.
+        assert!(!tiles_of(&host, 1).is_empty());
+        host.set_root_scroll_offset(gfx::PointF::new(0.0, 110.0));
+        host.composite();
+        assert_eq!(tiles_of(&host, 2), near(0..1));
+
+        // But where the clip doesn't scroll either, it is where it was.
+        let (mut host, _frames) = self::host();
+        with_a_fixed_background(&mut host, Default::default(), vec![]);
+        host.property_trees_mut().clip[1].transform = TransformNodeId(1);
+        host.host_impl_mut().set_tile_image_limit(5 * 4 + 4);
+        host.set_root_scroll_offset(gfx::PointF::new(0.0, 240.0));
+        host.composite();
+        assert_eq!(tiles_of(&host, 2), [(0, 0), (0, 1), (1, 0), (1, 1)]);
+    }
+
+    /// With memory for few tiles, those that show through the clips come
+    /// first, not those elsewhere in the viewport.
+    #[test]
+    fn the_tiles_a_clip_shows_come_first_for_the_tile_memory() {
+        let (mut host, _frames) = host();
+        with_a_container_layer(&mut host);
+        // The document's 16 in view, and the container's four in its box:
+        // rows 0 and 1 (its box shows 0 to 100 of its 300), 2 across.
+        host.host_impl_mut().set_tile_image_limit(20);
+        host.composite();
+        assert_eq!(tiles_of(&host, 1).len(), 16);
+        assert_eq!(tiles_of(&host, 2), [(0, 0), (0, 1), (1, 0), (1, 1)]);
+        // Scrolled, those the scroll brings in.
+        host.set_scroll_offsets(ScrollOffsets::from([(
+            ElementId(7),
+            gfx::PointF::new(0.0, 200.0),
+        )]));
+        host.composite();
+        assert_eq!(
+            tiles_of(&host, 2),
+            [(3, 0), (3, 1), (4, 0), (4, 1)],
+            "200 to 300 of it"
+        );
+    }
+
+    /// All of what a container scrolls is near, as far as the viewport's
+    /// is, whatever its clip shows: any of it may be next. Where the clip is
+    /// out of view, its tiles come by how near the viewport they are, among
+    /// the others.
+    #[test]
+    fn the_tiles_a_container_scrolls_to_are_near() {
+        let (mut host, _frames) = host();
+        with_a_container_layer(&mut host);
+        // In the space the container scrolls in, as paint's are.
+        host.property_trees_mut().clip[1].transform = TransformNodeId(0);
+        host.composite();
+        // 300 high.
+        assert_eq!(tiles_of(&host, 2).len(), 5 * 2);
+
+        // 10 above the container: its first row, that far, comes before the
+        // document's second, 23 away.
+        let (mut host, _frames) = self::host();
+        with_a_container_layer(&mut host);
+        host.set_viewport_rect_and_scale(Size::new(200, 40), 1.0, LocalSurfaceId::default());
+        host.host_impl_mut().set_tile_image_limit(4 + 2);
+        host.composite();
+        assert_eq!(tiles_of(&host, 1).len(), 4);
+        assert_eq!(tiles_of(&host, 2), [(0, 0), (0, 1)]);
+    }
+
+    /// A clip that ends in a pixel shows all of it: Viz cuts to whole ones.
+    #[test]
+    fn a_tile_that_ends_in_the_pixel_a_clip_starts_in_is_drawn() {
+        for (top, rows) in [(63.5, 2), (64.5, 1)] {
+            let (mut host, frames) = host();
+            with_a_container_layer(&mut host);
+            // The first row of tiles ends 63 down, at 113 in the document.
+            let clip = &mut host.property_trees_mut().clip[1];
+            clip.rect = Some(RectF::new(0.0, 50.0 + top, 60.0, 20.0));
+            host.composite();
+            let (rects, _) = container_quads(&frames.lock().unwrap()[0]);
+            assert_eq!(rects.len(), rows, "{top}");
+        }
+    }
+
+    /// What is out of a clip around a blur is spread into it, and so is
+    /// rastered and drawn; what is out of one in the blur isn't there.
+    #[test]
+    fn a_clip_around_a_filter_leaves_the_tiles_it_spreads_in() {
+        use compositor_paint::ImageFilter;
+        let blur = |clip| crate::EffectNode {
+            clip: ClipNodeId(clip),
+            ..filtered(ImageFilter::Blur { sigma: 20.0 })
+        };
+        let tiles = |effect| {
+            let (mut host, _frames) = host();
+            with_a_fixed_background(&mut host, Default::default(), vec![effect]);
+            host.composite();
+            tiles_of(&host, 2).len()
+        };
+        // In the blur, the clip cuts what is near; around it, nothing.
+        assert_eq!(tiles(blur(0)), 9);
+        assert_eq!(tiles(blur(1)), 16);
+        // Nor does a filter that spreads nothing leave any.
+        let recolored = crate::EffectNode {
+            clip: ClipNodeId(1),
+            ..filtered(ImageFilter::ColorMatrix([0.5; 20]))
+        };
+        assert_eq!(tiles(recolored), 9);
+    }
+
     /// The point of a container being a layer: scrolled, it moves, clipped
     /// where it was, and nothing is rastered again.
     #[test]
@@ -6978,19 +7343,18 @@ mod tests {
         let (mut host, frames) = host();
         with_a_container_layer(&mut host);
         host.composite();
+        // Those out of its clip too, not drawn yet.
+        let resident = host.host_impl().resident_tiles();
         host.set_scroll_offsets(ScrollOffsets::from([(
             ElementId(7),
             gfx::PointF::new(0.0, 30.0),
         )]));
         host.composite();
+        assert_eq!(host.host_impl().resident_tiles(), resident);
         let frames = frames.lock().unwrap();
-        let before: std::collections::HashSet<_> =
-            frames[0].resource_list.iter().map(|r| r.id).collect();
-        assert!(
-            frames[1]
-                .resource_list
-                .iter()
-                .all(|r| before.contains(&r.id)),
+        assert_eq!(
+            host.host_impl().tiles_prepared().rastered,
+            0,
             "rastered again"
         );
         let (rects, clip) = container_quads(&frames[1]);

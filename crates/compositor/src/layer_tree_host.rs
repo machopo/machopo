@@ -218,6 +218,11 @@ impl<P> LayerTreeHost<P> {
         self.set_needs_commit();
     }
 
+    #[cfg(test)]
+    pub(crate) fn property_trees_mut(&mut self) -> &mut PropertyTrees {
+        &mut self.property_trees
+    }
+
     /// The document's layers, in paint order, and the trees they are in
     /// (`PaintArtifactCompositor`'s output).
     pub fn set_layers(

@@ -138,6 +138,10 @@ pub(crate) struct PaintedBox {
     /// or without lines), and where each ended if it skipped any.
     pub(crate) lines: LineCull,
     pub(crate) line_ends: Option<Box<LineEnds>>,
+    /// Some of its items are under other states than its own two (a
+    /// background that moves with something else, `background-attachment`):
+    /// they are painted anew.
+    pub(crate) apart: bool,
     /// While painting it: what it took from the last paint.
     pub(crate) cached: Option<CachedBox>,
     /// Nothing of it showed, nor of what is in it but stacked: it painted
@@ -373,6 +377,7 @@ impl Previous {
             None => return None,
         };
         if painted.culled
+            || painted.apart
             || painted.properties != *properties
             || painted.skips_background != skips_background
             || painted.hit_testable != hit_testable

@@ -2257,7 +2257,10 @@ mod tests {
 
     #[test]
     fn a_container_scrolled_here_is_handed_over_and_drawn_from_its_tiles() {
-        let (mut s, first) = drawn_with_a_container_layer();
+        let (mut s, _) = drawn_with_a_container_layer();
+        // Idle, it has those out of the container's clip ready too.
+        s.proxy.host_impl.prepare_prepaint_chunk(64);
+        let resident = s.proxy.host_impl.resident_resources();
         assert!(s.proxy.scroll_container(CONTAINER, down(30.0)));
         assert_eq!(s.viz.take(), [ToViz::NeedsBeginFrame(true)]);
         s.proxy.begin_frame(args(2));
@@ -2272,8 +2275,9 @@ mod tests {
         let sent = s.viz.take();
         assert_eq!(clipped_top(&sent), -10.0, "at 20, up by 30");
         assert_eq!(frame_top(&sent), -10.0, "the page stays");
+        let drawn = frame_resources(&sent);
         assert!(
-            frame_resources(&sent).iter().all(|id| first.contains(id)),
+            drawn.iter().all(|id| resident.contains(id)),
             "rastered again"
         );
         assert_eq!(
@@ -2395,11 +2399,12 @@ mod tests {
         s.proxy.begin_main_frame_aborted();
         let sent = s.viz.take();
         // Rows of 64px tiles start 62 apart, after the first's 63.
-        assert_eq!(clipped_top(&sent), -55.0, "the row at 125, from -180");
+        assert_eq!(clipped_top(&sent), 7.0, "the row at 187, from -180");
         assert_eq!(
             frame_resources(&sent).len(),
-            4 + 6,
-            "the page's rows at 0 and 63, the container's at 125, 187 and 249, two tiles each"
+            4 + 4,
+            "the page's rows at 0 and 63, the container's in its clip, at 187 and 249, two tiles \
+             each"
         );
     }
 
@@ -4639,6 +4644,67 @@ mod tests {
         assert!(scheduler.token_cancelled(cancel_idx));
         assert!(s.proxy.pending_checker.is_none());
         assert!(s.proxy.checker_attempted.is_empty());
+    }
+
+    /// A frame waits for the tiles its clips show, and no more: the pixel a
+    /// clip starts in is shown whole, as Viz cuts to whole ones.
+    #[test]
+    fn the_tiles_a_clip_shows_are_rastered_before_the_frame_is_drawn() {
+        for (top, rows) in [(63.5, 2), (64.5, 1)] {
+            let mut s = setup_drawing(false);
+            let mut trees = PropertyTrees::default();
+            trees.clip.push(crate::ClipNode {
+                parent: Some(crate::ClipNodeId(0)),
+                transform: crate::TransformNodeId(0),
+                rect: Some(RectF::new(0.0, top, 100.0, 20.0)),
+                radii: Default::default(),
+                paths: None,
+            });
+            // Its first row of tiles ends 63 down.
+            let mut layer = layer(display_list(Color::rgb(0, 128, 0)));
+            layer.properties.clip = crate::ClipNodeId(1);
+            s.host.set_layers(vec![layer], trees);
+            s.proxy.set_needs_begin_main_frame(true);
+            s.proxy.begin_frame(args(1));
+            s.proxy.commit(commit(&mut s.host, Vec::new()));
+            let resident = s.proxy.host_impl.resident_resources();
+            assert_eq!(resident.len(), rows * 2, "clip at {top}");
+        }
+    }
+
+    /// An image a clip leaves nothing of in view isn't one the frame waits
+    /// for, nor its next frame one to have ready: a background fixed to the
+    /// viewport is as big as that, whatever its box shows of it.
+    #[test]
+    fn an_image_clipped_out_of_view_is_not_waited_for() {
+        for (top, decoded) in [(70.0, vec![]), (40.0, vec![DecodePriority::Visible])] {
+            let (mut s, scheduler, _notified) =
+                setup_async_decode(false, Some(Duration::from_millis(8)));
+            let t0 = Instant::now();
+            let image = large_test_png(41);
+            let mut trees = PropertyTrees::default();
+            trees.clip.push(crate::ClipNode {
+                parent: Some(crate::ClipNodeId(0)),
+                transform: crate::TransformNodeId(0),
+                rect: Some(RectF::new(0.0, top, 100.0, 20.0)),
+                radii: Default::default(),
+                paths: None,
+            });
+            let mut layer = layer(display_list_with_image(
+                Color::WHITE,
+                image.clone(),
+                RectF::new(0.0, 0.0, 60.0, 60.0),
+            ));
+            layer.properties.clip = crate::ClipNodeId(1);
+            s.host.set_layers(vec![layer], trees);
+            s.host.set_animated_next_frames(vec![(image.id, 1)]);
+            s.proxy.set_needs_begin_main_frame(true);
+            s.proxy.begin_frame_at(args(1), t0);
+            s.proxy.set_needs_begin_main_frame(false);
+            s.proxy.commit_at(commit(&mut s.host, Vec::new()), t0);
+            assert_eq!(scheduler.pending_priorities(), decoded, "clip at {top}");
+            assert!(s.proxy.pending_animated_prefetch.is_none());
+        }
     }
 
     #[test]

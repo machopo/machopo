@@ -134,6 +134,11 @@ pub struct BoxFragment {
     /// `PropagatedData::sticky_descendants`): what moves as a scrollport
     /// scrolls is found under the boxes that say so.
     pub sticky_below: bool,
+    /// An inline element on its lines has a background fixed to the viewport
+    /// (`background-attachment`), which pre-paint makes nodes for: it asks of
+    /// each box it passes, and few have one. Set with its ink, which looks at
+    /// each such element's style.
+    pub fixed_background_on_lines: bool,
     /// It is stacked (`ComputedStyle::is_stacked`; Blink's
     /// `LayoutObject::IsStacked`): painted apart from the normal flow, from
     /// its stacking context's lists. Kept with the fragment, as
