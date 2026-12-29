@@ -49,9 +49,9 @@
 
 | | A. `denied` | B. `prompt` | C. `TypeError` |
 | --- | --- | --- | --- |
-| 沒有接錯誤的 script | 不會壞 | 不會壞 | 中斷，和現在一樣 |
+| 沒有接錯誤的 script | 不會壞 | 不會壞 | 中斷，和做之前一樣 |
 | 頁面接著會做什麼 | 不去要，改走替代的路（手動輸入地址） | 顯示「開啟通知」的按鈕，按了才失敗 | 當成舊瀏覽器 |
-| 和 machopo 現在的 `geolocation` | 一致：每次都答「使用者拒絕」 | 問的時候說可以問，要的時候說拒絕 | 有 `geolocation` 卻說不認得 |
+| 和 machopo 的 `geolocation` | 一致：每次都答「使用者拒絕」 | 問的時候說可以問，要的時候說拒絕 | 有 `geolocation` 卻說不認得 |
 | 可能的壞處 | 頁面叫使用者去設定打開，machopo 沒有那個設定 | 頁面一直邀請使用者打開永遠打不開的東西 | 21% 的頁面會問，沒接的就中斷 |
 
 WebKit 的 `geolocation` 走的是 B 的一半：使用者拒絕過、但這份文件還沒要過時說 `prompt`，免得頁面知道使用者以前拒絕過。那是為了隱私；machopo 的 `denied` 對每個使用者都一樣，沒有東西可以洩漏。
@@ -224,7 +224,7 @@ Chrome 159 的 `caretPositionFromPoint()` 和 `caretRangeFromPoint()`：
 
 兩種的差別在有沒有看得到的效果：
 
-- 字串版寫的是屬性，網站的 CSS 常常看它（`[aria-expanded="true"]`）。現在寫了 `el.ariaExpanded = "true"` 屬性不會變，畫面也就不會變。
+- 字串版寫的是屬性，網站的 CSS 常常看它（`[aria-expanded="true"]`）。做之前，寫了 `el.ariaExpanded = "true"` 屬性不會變，畫面也就不會變。
 - 元素版是給螢幕報讀軟體的，屬性只變成空字串。machopo 沒有無障礙樹，做了也只有讀寫本身有用。沒有它時，寫入變成物件上普通的 property，不會丟例外。
 
 元素版比字串版多的事：
