@@ -42,6 +42,8 @@ fn with_context(test: impl FnOnce(&mut Display, &mut Context) + Send + 'static) 
                 numbers = vec2(gl_VertexID, 2 * gl_VertexID);
                 whole = -gl_VertexID;
                 gl_Position = vec4(0, 0, 0, 1);
+                // Without one, nothing is drawn on Direct3D.
+                gl_PointSize = 1.0;
             }";
         let fragment = "#version 300 es
             precision mediump float; out vec4 color; void main() { color = vec4(1); }";
