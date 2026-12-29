@@ -299,7 +299,7 @@
 - 硬體解的 VP9 不是在 key frame 換大小的（少見），從那裡起也由 CPU 解；Chrome 照樣用硬體，但是到下一個 key frame 之前不顯示。
   - Windows 的只在一張 AMD 的顯示卡（RX 7900 XTX）上解過，NVIDIA 和 Intel 的沒有試過；解錯了、驅動卻不說的，看不出來。
   - Windows 上顯示卡已經同時在解 8 部影片時（所有分頁合起來，VP9 也算），再來的 H.264 由 CPU 解；VP9 是 32 部。停著或看不到 10 秒的不算。
-  - Windows 上 GPU process 每次啟動都多花約 40 到 60 ms、30 MiB 開解 H.264 的 device，不管之後有沒有影片：進了 sandbox 就開不了。`--disable-accelerated-video-decode` 時不開。
+  - Windows 上 GPU process 每次啟動都多花約 40 ms、30 MiB 開一個 D3D11 的 device，解 H.264 和 WebGL 共用，不管之後用不用得到：進了 sandbox 就開不了。`--disable-accelerated-video-decode` 和 `--webgl off` 都給時才不開。
   - macOS 的只在一台 M4 上解過，Intel 的 Mac、有兩張顯示卡的 Mac 沒有試過。H.264 的順序照檔案寫的時間，不照影片自己寫的順序（FFmpeg 和 Chrome 照後者）：兩個不一致時會前後顛倒或少幾張，例如把有 B-frame 的 `.h264` 直接裝進 MP4、沒有算時間的。系統負責解碼的 process 突然沒了時，畫面停約 9 秒才換下一個，之後照常。
   - macOS 上硬體不解的 H.264 由系統自己的軟體解碼器解，也在 GPU process 裡，machopo 沒有別的。所以：
     - 沒有 GPU process 就播不了 H.264：`--single-process`、`--in-process-gpu`，和它 5 分鐘內當掉 3 次、改在 Browser 的 process 裡畫之後（重開 machopo 才恢復）。`canPlayType()` 這時回答空字串。
@@ -468,14 +468,14 @@
   - `OffscreenCanvas` 的 `transferToImageBitmap()` 把 WebGL 的圖從 GPU process 讀回來（`ImageBitmap` 的像素在 renderer 裡），所以要等 GPU 畫完；Chrome 留在 GPU 上，不用等。
   - 一個 renderer 的 context 全部加起來最多 64 個，main thread 和每個 worker 的都算在內（各自同時畫的上限是 16 個和 4 個）：很多個 worker 都開滿時，後面的 `getContext()` 拿不到（Chrome 沒有加起來的上限）。
   - 一個 renderer process 的 WebGL 合計最多用 GPU 能用的記憶體的一半，超過的那一次配置是 `OUT_OF_MEMORY`（Chrome 和 Firefox 沒有上限）；canvas 自己變大、超過時是 context 不見。用了多少是估的：驅動另外多用的不算；網頁刪掉了、但還接在沒有綁著的 framebuffer 或 vertex array 上的也不算，OpenGL 還留著它，所以故意這樣做的網頁可以用得比上限多。
-  - 圖片和 2D 的 canvas 當 texture 時，像素在 renderer 裡用 CPU 準備好再送給 GPU process（Chrome 的 2D canvas 在 GPU 上直接複製）。影片在 GPU 上轉換，網頁不用等，但只有最常見的用法：整張、`UNSIGNED_BYTE` 的 `RGB` 或 `RGBA`、放進 `TEXTURE_2D`、`unpackColorSpace` 是 `srgb`。其他的（cube map 的一面、3D 和陣列的一層、別的格式、只要其中一塊，或先變成 `ImageBitmap`）還是用 CPU：1080p 每張約 10 ms，4K 約 22 ms，網頁的 script 等著（Chrome 和 WebKit 快的也只有這些用法）。
+  - 圖片和 2D 的 canvas 當 texture 時，像素在 renderer 裡用 CPU 準備好再送給 GPU process（Chrome 的 2D canvas 在 GPU 上直接複製）。影片在 GPU 上轉換，網頁不用等，但只有最常見的用法：整張、`UNSIGNED_BYTE` 的 `RGB` 或 `RGBA`、放進 `TEXTURE_2D`、`unpackColorSpace` 是 `srgb`。其他的（cube map 的一面、3D 和陣列的一層、別的格式、只要其中一塊，或先變成 `ImageBitmap`）還是用 CPU：1080p 每張約 10 ms，4K 約 22 ms，網頁的 script 等著（Chrome 和 WebKit 快的也只有這些用法）。Windows 上放進 sRGB 的 texture（`SRGB8`、`SRGB8_ALPHA8`）時網頁不用等，但是最後一步由 ANGLE 在 CPU 上做，1080p 每張約 16 ms（Chrome 也是，約 21 ms）。
   - 影片變成的 texture 和同一張畫進 2D canvas 的，在兩種顏色的交界上不一樣：影片的顏色每四個像素才有一個，GPU 上從旁邊的平均過去（和 `<video>` 在畫面上一樣），2D canvas 取最近的那一個。Chrome 的兩種一樣。
   - 反過來 `drawImage`、`toDataURL` 這些讀 WebGL 的 canvas 時也要等 GPU 畫完、讀回來。`<img>` 顯示的是 SVG 檔時也是在 CPU 上畫好才送。
   - `display-p3` 的畫布（`drawingBufferColorSpace`）顯示和讀回來時換算成 sRGB，比 sRGB 鮮豔的顏色變成最接近的，因為視窗是 sRGB。`ImageBitmap` 裡面一律是 sRGB，所以 `display-p3` 的畫布或 `ImageData` 先變成 `ImageBitmap`、再變成 `display-p3` 的 texture 時，鮮豔的顏色也沒了（直接變成 texture 的不會）。沒有 `drawingBufferFormat` 和 `drawingBufferStorage()`：畫布一律是每個顏色 8 位元。`WebGLObject` 沒有 `label`：Khronos 的 IDL 有，Chrome、Firefox 和 WebKit 都還沒有。
   - Linux 上只在 AMD 的 Mesa 和 lavapipe 上跑過。驅動要 Vulkan 1.3 以上、說得出自己是誰（`driverId`），和 Chromium 用 ANGLE 的 Vulkan 後端時一樣；沒有顯示卡的電腦沒有 WebGL（`--webgl any` 時在 CPU 上畫）。不管有沒有網頁用，啟動時都打開它的驅動，第一個畫面晚約 10 ms。
   - macOS 上只在 M4 上跑過。Intel 的 Mac、有兩張顯示卡的沒有試過。transform feedback 進行中，`drawArrays` 的 `first` 大到寫入的位置放不進 32 位元時（一個頂點寫 16 個位元組的話約 5 億），context 會不見：ANGLE 的 Metal 後端這樣，Chrome 也是。
-  - Windows 上只在 RX 7900 XTX 和 WARP 上跑過。沒有顯示卡的電腦用 WARP 畫，在 CPU 上，很慢（Chromium 也這樣）。VMware 和 Matrox 的顯示卡沒有 WebGL（照 Chromium 的清單）。
-  - Windows 上 ANGLE 自己開一個 D3D11 的 device，和 Viz 的 D3D12 分開：GPU process 多約 30 MiB、第一個畫面晚約 50 ms，不管有沒有網頁用（`--webgl off` 時不開）。這個 device 壞掉之後要換一個 GPU process，因為在 sandbox 裡開不了新的；Viz 正在等它畫完、WebGL 又沒有別的事做的話，照設計要等 watchdog 才會換掉（沒有試過）。
+  - Windows 上只在 RX 7900 XTX 和 WARP 上跑過。沒有顯示卡的電腦用 WARP 畫，在 CPU 上，很慢（Chromium 也這樣）。VMware 和 Matrox 的顯示卡沒有 WebGL（照 Chromium 的清單）。第一個頂點的位置放不進 32 位元時（`drawArrays` 的 `first` 有好幾億），context 會不見：ANGLE 的 Direct3D 11 後端這樣，Chrome 也是。
+  - Windows 上 ANGLE 用解 H.264 的那個 D3D11 的 device 畫（多花多少見上面影片的那一條），沒有那一個時才自己開一個。這個 device 壞掉時 WebGL 和影片一起沒了，要換一個 GPU process，因為在 sandbox 裡開不了新的；Viz 正在等它畫完、WebGL 又沒有別的事做的話，照設計要等 watchdog 才會換掉（沒有試過）。
   - 一個網站的頁面 2 分鐘內讓 GPU 出錯兩次，它的 WebGL 就停用到 2 分鐘過去，或使用者自己重新整理、輸入網址（和 Chrome 一樣）。GPU process 不見時看不出是哪一頁造成的，所以同時有 WebGL 的別的網站也各記一次。停用之後，不會自己把 context 還給開著的頁面，要重新整理。
   - 打開它的驅動時 GPU process 不見了，那一次的 machopo 之後都沒有 WebGL，要重開 machopo 才會再試。
   - ANGLE 自己的錯誤直接印在 stderr（release 也是），不經過 machopo 的 log，也不照 `RUST_LOG`。

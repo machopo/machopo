@@ -36,9 +36,9 @@
 | 5a SVG 檔的 `<img>` 畫進 2D 和 WebGL 的 canvas | 完成 | 2026-12-29 |
 | 5b GPU 記憶體的上限 | 完成 | 2026-12-29 |
 | 5c 一直弄壞 GPU 的網站不給 WebGL | 完成 | 2026-12-29 |
-| 5d 影片在 GPU 上直接變成 texture | 完成（Windows 的還沒有跑過） | 2026-12-29 |
+| 5d 影片在 GPU 上直接變成 texture | 完成 | 2026-12-29 |
 | 5e 量效能：看不到的 canvas 變慢、上傳少複製一次、啟動 | 完成 | 2026-12-29 |
-| 5f Windows 和解影片的共用 device；Khronos 的整套在 Windows 和 macOS 上 | macOS 的做完了，Windows 的還沒有 | |
+| 5f Windows 和解影片的共用 device；Khronos 的整套在 Windows 和 macOS 上 | macOS 的做完了；Windows 的只差用顯示卡解的影片（下面「還沒有做的」） | |
 | 5g 預設打開：WPT 的清單、情境、`about:demo`、文件，整段的檢查 | 完成（Linux） | 2026-12-29 |
 
 ## 驗收
@@ -884,7 +884,7 @@ release、headless，輪流各 12 次的中位數，第一個畫面：
 | 錯 | 怎麼發現的 | 網頁會怎樣 | 改成 |
 | --- | --- | --- | --- |
 | GPU process 的 sandbox 不給問有幾顆 CPU（`hw.ncpu`）。ANGLE 照那個數字開編 shader 的 thread，問不到是 0，一條都不開，工作卻照排 | Khronos 的 `khr-parallel-shader-compile` 沒有回答 | 用 `KHR_parallel_shader_compile` 的網頁（three.js 會用）停住，25 到 50 秒後 watchdog 換掉 GPU process，context 不見。Linux 的兩個驅動都沒有這個擴充，所以沒看到 | profile 多放行 `hw.ncpu`（Chromium 的也放行） |
-| 交出去的圖，GPU 還沒畫就說畫完了：Viz 等 ANGLE 是直接對 Metal 的 queue 說的，wgpu 不知道，它自己的又都做完了 | `viz` 的 `what_is_presented_is_on_the_way_till_the_gpu_has_drawn_it`，每次都沒過 | 沒有東西擋住畫得比 GPU 快的 worker，GPU 上越排越多 | 等的後面多交一個空的給 wgpu。Windows 的寫法一樣，一起改了，**還沒有在那裡跑過** |
+| 交出去的圖，GPU 還沒畫就說畫完了：Viz 等 ANGLE 是直接對 Metal 的 queue 說的，wgpu 不知道，它自己的又都做完了 | `viz` 的 `what_is_presented_is_on_the_way_till_the_gpu_has_drawn_it`，每次都沒過 | 沒有東西擋住畫得比 GPU 快的 worker，GPU 上越排越多 | 等的後面多交一個空的給 wgpu。Windows 的寫法一樣，一起改了，在那裡也跑過了 |
 | 不見了的 context 的 fence 永遠不會做完：ANGLE 不再替它送出任何東西，而 Metal 的 fence 只記在還沒送的那一批裡 | `gl_angle` 的 `the_gpu_begins_with_what_is_submitted` 停在 30 秒 | 不會碰到：`viz` 馬上丟掉那種 fence | context 已經不見時不給 fence |
 | 每個 frame 把 60 fps 的影片變成 texture，有的連著拿到兩次、有的拿不到：挑的是「主執行緒開始做這個 frame 時加一個間隔」該出現的那一張，那個時刻每次早晚幾 ms。每個平台都一樣 | 看真的影片（下面） | `texImage2D`、`drawImage` 拿到的影片一頓一頓：在視窗裡是網頁同時有別的工作時，沒有視窗時一直都會（那時 frame 開始的時刻本來就晃）。頁面上的 `<video>` 沒事，那是 Viz 照螢幕更新的時刻挑的 | `BeginFrame` 說這個 frame 什麼時候看得到，照它挑（Chromium 的 `BeginFrameArgs` 也帶著時刻） |
 | 測試用的 `HeldQueue` 不能交給別的 thread | `viz` 的測試編不過 | 只有測試 | 說明為什麼可以（`viz_platform` 的 `soundness.md`） |
@@ -945,28 +945,58 @@ release、headless，輪流各 12 次的中位數，第一個畫面：
 
 **mutation test**：15 條全部抓到：修正的 7 條（其中三條是測試停住，WebGL 等不到回答）、影片時刻的 8 條。後面那 8 條第一輪漏了 3 條，補強了兩個測試。`seen_at` 的接線由 `shell` 的 `script_has_the_picture_that_is_seen_when_viz_says` 守著。`docs/test-gaps.md` 原本有一列說「拿掉 fence 的 `GL_SYNC_FLUSH_COMMANDS_BIT` 看不出來」，在 macOS 上會停住，刪掉了。
 
-### 5f：在 Windows 上要做的（2026-12-29 列的，還沒有做）
+### 5f：在 Windows 上（2026-12-29，Windows 11、RX 7900 XTX）
 
-`gl_angle` 和 `viz_platform` 在 Windows 上只過了 clippy，`viz` 的連編都還沒有編過。macOS 上找到的錯有一個也改了 Windows 的程式（`viz` 的 `webgl.rs` 的 `OnTheGpu::add`），看 `cargo test -p viz webgl` 的 `what_is_presented_is_on_the_way_till_the_gpu_has_drawn_it`。
+`viz` 的 Windows 部分第一次就編得過。第一次跑 `gl_angle` 有 1 個、`viz` 有 5 個測試沒過，Khronos 的有兩頁是我們的錯。找到的，各一個 commit：
 
-**和 macOS 一樣的**：
+| 錯 | 怎麼發現的 | 網頁會怎樣 | 改成 |
+| --- | --- | --- | --- |
+| 影片變成 sRGB 的 texture（`SRGB8`、`SRGB8_ALPHA8`）時一直是第一張。ANGLE 的 Direct3D 11 後端在 CPU 上複製到這些格式，把來源讀一份留著，不知道 Viz 又畫了新的進去；之後複製到別的格式時，還把那一份舊的寫回共用的 texture | Khronos 的 `tex-2d-srgb8-rgb-unsigned_byte`、`tex-2d-srgb8_alpha8-rgba-unsigned_byte` | 影片停在第一張 | 讀過之後再畫新的時，把同一塊記憶體再交給 ANGLE 一次（`gl_angle` 的 `is_drawn_to`） |
+| `bufferData` 說的大小超過 2 GiB 時 context 不見：Direct3D 沒有那麼大的緩衝區 | `webgl::any_commands` | 兩次之後整個網站沒有 WebGL | 送出去之前就是 `INVALID_OPERATION`，和 Chrome 一樣 |
+| 交出去的圖，GPU 還沒畫就說畫完了 | `what_is_presented_is_on_the_way_till_the_gpu_has_drawn_it` | 和 macOS 上的同一個，在那裡修了。這裡跑過，會過；拿掉那一段就不過 | |
+| 測試自己的假設：取樣的位置差 1/1024（Direct3D 只分到 1/256）、沒有寫 `gl_PointSize`、`glFinish` 之後馬上問 `ID3D11Fence`、用 5-6-5 讀 GPU 存成四個位元組的 texture | `gl_angle` 1 個、`viz` 3 個測試 | 只有測試 | 各自改好 |
 
-1. `cargo test` 這幾個：`-p gl_angle`、`-p viz_platform`、`-p viz`、`-p webgl`、`-p browser webgl`、`-p shell webgl`。第一次跑到的東西：
-   - 影片變成 texture：`viz` 的 `webgl/pictures/{macos,windows}.rs` 的 `lend` 和 `draw`、`viz_platform` 的 `LentTexture`、`gl_angle` 在 GPU 上等的（`tests/it/{metal,d3d11}.rs`）。
-   - 一個 task 結束時的 fence：`the_gpu_begins_with_what_is_submitted`、兩個 `a_task_…`。
-   - GPU 有多少記憶體（`gpu_memory`）、只有一個 context 不見、Viz 換 device 時全部不見（`all_are_lost_with_vizs_device`）。
-   - 這台沒有的 5 個擴充，和能畫到 `RGB32F` 的 texture。
-2. Khronos 的整套：`python3 scripts/test.py webgl` 和 `python3 scripts/test.py webgl --webgl 2`，再用 `--browser chrome` 各跑一次。Chrome 過而我們沒過的，要修或寫明理由（決定 16）；只在一個平台上不過的，在 `scripts/webgl/expected.txt` 分平台寫。
-3. 情境：`python3 scripts/test.py scenarios webgl`；再加 `--window` 看真的視窗。
-4. 用真的影片看一次：一頁的 `<video>` 每個 frame 變成 texture，1080p60，不頓。
+**和解影片的共用 device**（RFC 0273 的決定 16）：`VideoDecoders::d3d11_device` 給解 H.264 的那一個，`WebGl::open_beside` 讓 ANGLE 用它畫；沒有的時候（驅動不解 H.264、`--disable-accelerated-video-decode`、WARP）照舊另外開一個。`d3dcompiler_47.dll` 改成自己載入（`load_shader_compiler`），和用哪一個 device 無關。解影片的那一個改成先要 feature level 11.1，不說的話 Direct3D 只給 11.0，ANGLE 會少東西。`viz` 的 WebGL 測試現在全部在共用的 device 上跑，`webgl_sandbox_windows` 也是；`gl_angle` 的測試讓另一條 thread 一直用同一個 device 複製 texture，ANGLE 同時畫 500 次，兩邊都對。
 
-**只有 Windows**：
+啟動（release、headless，rebase 之後輪流各 11 次的中位數；之前量的 15 次差不到 4 ms）：
 
-1. 和解影片的共用 D3D11 的 device（RFC 0273 的決定 16）。現在 GPU process 啟動時開兩個：`media_platform` 的 `D3d11Device::open`（解 H.264）和 `viz_platform` 的 `open_d3d11_device`（給 ANGLE）。改成：
-   - 先開解影片的那一個（`viz_main.rs` 已經是這個順序），把它的 `ID3D11Device` 交給 `Gpu::Device`。它的 context 已經設成可以在任何 thread 用（`SetMultithreadProtected`），ANGLE 不用知道。
-   - 解影片的開不起來、驅動在 H.264 的清單上，或有 `--disable-accelerated-video-decode` 時，照現在的另外開一個；`--webgl off` 時只有解影片的。
-   - `d3dcompiler_47.dll` 還是要在進 sandbox 之前載入。
-   - 這個 device 不見時兩邊一起不見，照現在的換掉 GPU process。
-2. 確認不會頓：播 1080p60 的 H.264，同時有一頁一直編新的 shader（RFC 0273 的 `details.md` 量過 220 行的 48 到 88 ms、400 行的約 120 ms，先解好的 4 張撐約 67 ms）。
-3. 重量啟動的時間和記憶體，把 `docs/limitations.md` 說 30 MiB、50 ms 的那一條改成新的。
-4. `cargo test -p shell --test webgl_sandbox_windows`：改過，還沒有編過。
+| | 第一個畫面 | GPU process 自己的記憶體 |
+| --- | --- | --- |
+| 之前：兩個 device | 258 ms | 428 MiB |
+| **現在：共用一個** | 228 ms | 396 MiB |
+| `--webgl off` | 226 ms | 396 MiB |
+| `--disable-accelerated-video-decode`：只有 ANGLE 的 | 225 ms | 398 MiB |
+| 兩個都給：一個都不開 | 189 ms | 366 MiB |
+
+共用之後，WebGL 預設打開對啟動沒有多花什麼。
+
+**擴充**：WebGL 1 有 34 個、WebGL 2 有 31 個，比 Chrome 160 在這台上的少計時的和 `OVR_multiview2`，都是決定不做的（`docs/limitations.md`）。`gl.MAX_…` 這些數字全部一樣，能不能畫到 `RGB32F` 也一樣（不能）。
+
+**Khronos 的整套**（debug 的 machopo，全部修好、rebase 之後跑的；Chrome 160 在同一台；各 4 個同時跑）：
+
+| | machopo | Chrome |
+| --- | --- | --- |
+| WebGL 1（971 頁） | 968 | 967 |
+| WebGL 2（2,865 頁） | 2,855 | 2,850 |
+
+- Chrome 過而我們沒過的只有 `exif-orientation` 和 `tex-image-10bpc`，都在清單上、寫了理由。
+- 只有 Windows 不過的有六頁，Chrome 也不過，每一頁過幾項、沒過幾項都一樣，是 ANGLE 的 Direct3D 11 後端：`expected.txt` 現在可以寫是哪個系統的（`linux`、`macos`、`windows`）。
+- 跑整套時不用顯示卡解影片，所以 ANGLE 用的是另外開的 device。
+
+**情境**：`test.py scenarios webgl` 的 4 次、`--window` 的 2 次都過，截圖看過。
+
+**隨機的**：`webgl::any_commands` 跑了 4,800 頁。沒過的只有兩種，都是 Direct3D 收不了的數字：上面的 `bufferData`，和 `drawArrays` 的 `first` 有好幾億、第一個頂點的位置放不進 32 位元，這種 Chrome 的 context 也不見（用同一段 script 試過；寫進 `docs/limitations.md`）。測試不把後面這種算成錯。
+
+**測試**（debug，rebase 到 macOS 的修正之後）：整個 workspace 11,368 個全部通過，clippy、`cargo fmt --check` 和八個 `sanity.py` 通過。`viz` 的在沒有顯示卡時（`MACHOPO_GPU_ADAPTER=cpu`，用 WARP）和 `webgl_sandbox_windows` 在兩種上也都過。改到的 crate 用 Linux 和 macOS 的 target 檢查過型別。
+
+**mutation test**：14 條，抓到 13 條，其中兩條第一次漏掉（說沒有解影片的 device 時，測試照樣過），補強了測試。沒抓到的是問 fence 時不順便送出（`GL_SYNC_FLUSH_COMMANDS_BIT`）：在 macOS 上抓得到。
+
+**真的影片，由 CPU 解**（1080p60 的 H.264，14 秒，真的視窗，60 Hz 的螢幕，release）：影片自己放、每個 frame 變成 texture 再畫、旁邊另一個網站的 iframe 一直編 220 行的 shader（一個約 100 ms），三種都看到 840 張裡的 829 或 830 張；停了兩次更新的有 10 到 18 張，最久 35 ms，影片自己放時就有這麼多。頁面的 frame 間隔都在 20 ms 以內，只有變成 texture 的那次有一個 38 ms 的。各跑一次。
+
+**變成 sRGB 的 texture**：1080p 每張約 16 ms，RGBA 的不到 0.1 ms；同一台的 Chrome 約 21 ms，原因一樣。
+
+**還沒有做的**：由顯示卡解的影片。解碼器和 ANGLE 這時才真的用同一個 device，要看的是：
+
+1. 播 1080p60 的 H.264，旁邊一直編 220 行和 400 行的 shader，共用之前和之後各量一次。
+2. 每個 frame 把影片變成 texture，同時也編 shader；畫面要對。
+3. `viz` 平常不跑的 `by_the_gpu`、`shell` 的 `accelerated_video`。
