@@ -14,7 +14,7 @@
 
 | 代號 | RFC | 範圍 | 規模 | 依賴 | 主要動到 |
 | --- | --- | --- | --- | --- | --- |
-| D1：[RFC 0279](../0279-resource-timing/README.md) | Resource Timing | 子資源的 `PerformanceResourceTiming`（window 和 worker）、`clearResourceTimings()`、`setResourceTimingBufferSize()` 和 buffer 滿的事件、`Timing-Allow-Origin`、`Server-Timing`、`PerformanceObserver` 的 `resource` | M | — | `net`、`protocol`、`renderer`、`dom_api` |
+| D1：[RFC 0279](../0279-resource-timing/README.md)，做完 2026-12-29 | Resource Timing | 子資源的 `PerformanceResourceTiming`（window 和 worker）、`clearResourceTimings()`、`setResourceTimingBufferSize()` 和 buffer 滿的事件、`Timing-Allow-Origin`、`Server-Timing`、`PerformanceObserver` 的 `resource` | M | — | `net`、`protocol`、`renderer`、`dom_api` |
 | D2 | 權限、剪貼簿和常被直接呼叫的小 API | `navigator.permissions.query()`、`Notification.permission`（一律拒絕，不顯示通知）、`navigator.clipboard` 的文字、`navigator.storage.estimate()`、`checkVisibility()`、`caretPositionFromPoint()`、ARIA 屬性的 reflection | S–M | — | `dom_api`、`browser`、`protocol` |
 | C1 | 繪圖的小件 | `background-clip: text` 和它的 `-webkit-` 別名、`conic-gradient()`、`border-image` 畫出來、`list-style-image`、`content: url()` 和替代文字、`image-rendering`、`text-decoration-skip-ink`、`-webkit-text-stroke`、`background-attachment: fixed` | M | — | `css`、`computed_style`、`paint`、`raster` |
 | C2 | 值和文字的小件 | `env()`、`zoom`、`will-change`（containing block、stacking context 和 `@supports`）、`quotes` 和 `open-quote`、`text-wrap-style`、`text-align-last`、`line-break`、`grid` shorthand、`safe`／`unsafe`、`float: inline-start`、`field-sizing`、`accent-color`、字型的 `size-adjust` 和度量的 override、只要收下的（`touch-action`、`print-color-adjust`） | M | — | `css`、`computed_style`、`style_resolver`、`layout`、`text` |

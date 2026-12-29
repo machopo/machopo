@@ -1,21 +1,21 @@
 # RFC 0279 的細節：Resource Timing
 
-這份是 `README.md` 的補充：現況、每個成員從哪裡來、`initiatorType` 的對照、問 Chrome 的結果。結論和決定以 `README.md` 為準。Chromium 的部分是 2026-12-28 讀 `main` 的原始碼，標【照記憶】的沒有讀到。
+這份是 `README.md` 的補充：做之前的樣子、每個成員從哪裡來、`initiatorType` 的對照、問 Chrome 的結果。結論和決定以 `README.md` 為準。Chromium 的部分是 2026-12-28 讀 `main` 的原始碼，標【照記憶】的沒有讀到。
 
-## 現在的時間從哪裡來、到哪裡去
+## 做之前，時間從哪裡來、到哪裡去
 
-| 地方 | 做這份之前有什麼 |
+| 地方 | 有什麼 |
 | --- | --- |
-| `net`（`crates/net/src/http.rs`、`url_loader.rs`） | 每個請求的 `LoadTiming`：開始（在排隊等連線之前取的）、DNS、連線（含 TLS）、收到 header、結束。沒有送出請求的時刻，也分不出 TLS（要補，`README.md` 的「已決定的事項」第 3 條） |
+| `net`（`crates/net/src/http.rs`、`url_loader.rs`） | 每個請求的 `LoadTiming`：開始（在排隊等連線之前取的）、DNS、連線（含 TLS）、收到 header、結束。沒有送出請求的時刻，也分不出 TLS（補了，`README.md` 的「已決定的事項」第 3 條） |
 | `ResponseHead`（`crates/protocol/src/network.rs`） | 帶著 `timing`、`protocol`、`encoded_headers_length`、`was_fetched_via_cache`、所有的 header，原樣送到 renderer。過濾在 renderer 做，讓 DevTools 看得到原本的回應（`Cors::apply_tainting` 的註解） |
 | 轉址（`RendererMsg::ReceivedRedirect`） | 每一跳的回應，也帶 `timing` |
 | 結束（`CompletionStatus`） | 壓縮的大小和結束的時刻 |
 | `RequestUrls`（`crates/renderer/src/loader.rs`） | 主執行緒每個還沒結束的請求，但沒有記什麼時候送出、誰要的 |
 | 導覽 | 走另一條路：Browser 把轉址過濾成 `RedirectSummary`，`navigation_timing.rs` 算出時間，放在 window 的 `NavigationTiming` |
 
-所以這份要多量的只有那兩個時刻，要多送的訊息只有 iframe 的。
+所以多量的只有那兩個時刻，多送的訊息只有 iframe 的。
 
-`was_fetched_via_cache` 在驗證過（304）之後也是 `true`：`http_cache/transaction.rs` 的 `answer` 兩種情況都走 `from_cache`。所以換成三種的 `CacheState`。
+`was_fetched_via_cache` 在驗證過（304）之後也是 `true`，所以換成三種的 `CacheState`。
 
 ## 每個成員從哪裡來
 
@@ -44,7 +44,7 @@
 
 Chromium 有一個讓大小也看 tainting 的改動（`ResourceTimingUseCORSForBodySizes`），還是 `test`，沒有打開；這裡照打開之前的，看 TAO。三家在這一點不一樣：Firefox 的 `encodedBodySize`、`decodedBodySize` 已經看 tainting，WebKit 更嚴，跨源的一律是 0。
 
-從快取來的，`encodedBodySize` 要是存著的那份的大小：`ResourceResponse::encoded_body_length` 在沒有經過網路時是 0，所以 `CacheState` 帶著存的長度。
+從快取來的，`encodedBodySize` 是存著的那份的大小：`encoded_body_length` 在沒有經過網路時是 0，所以 `CacheState` 帶著存的長度。
 
 ## `initiatorType`
 
@@ -229,13 +229,13 @@ machopo 有幾種刻意和它不同，都是 Chrome 把先前那一次留到後�
 
 ## WPT
 
-2026-12-27 的全量量測（machopo `c8058b4b`，WPT `0f195499`）：`resource-timing/` 7／169，`server-timing/` 2／10（同一個檔在 window 和 worker 各算一次，所以比檔案數多）。
+做之前，2026-12-27 的全量量測（machopo `c8058b4b`，WPT `0f195499`）：`resource-timing/` 7／169，`server-timing/` 2／10（同一個檔在 window 和 worker 各算一次，所以比檔案數多）。做完的結果在 `progress.md`。
 
 磁碟上 153 個測試檔，照檔名和內容的字面分（會重複）：
 
 | 提到 | 檔數 | 哪一段 |
 | --- | --- | --- |
-| iframe、frame、`<object>`、`<embed>` | 48 | 第 3 段；`<object>`、`<embed>`、`<frameset>` 的留著不過 |
+| iframe、frame、`<object>`、`<embed>` | 48 | 第 3 段；`<object>`、`<embed>`、`<frameset>` 的還是不過 |
 | `Timing-Allow-Origin` | 28 | 第 1 段 |
 | worker | 22 | 第 2 段 |
 | buffer 的方法 | 18 | 第 1 段 |

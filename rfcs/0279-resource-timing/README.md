@@ -1,19 +1,20 @@
 # RFC 0279：Resource Timing
 
 - 開始日期：2026-12-28
-- 狀態：🚧 已排程：2026-12-28
-- 細節：`details.md`
-- 進度：`progress.md`
+- 狀態：✅ 已完成：2026-12-29
+- 細節：`details.md`；進度和驗收：`progress.md`
 
 [RFC 0278](../0278-html-css-dom-roadmap/README.md) 路線圖的 D1，也是它的第一份。
 
 ## 摘要
 
-讓網頁用 `performance` 查得到每個子資源（圖片、script、樣式表、字型、`fetch()`、iframe……）什麼時候開始、花多久、多大：`resource` 的 entry、存放它們的 buffer 和 buffer 滿的事件、`Timing-Allow-Origin` 和 `Server-Timing`。時間 `net` 大多已經量了，也已經送到 renderer（給 DevTools 用），這份主要是把它們變成網頁看得到的 entry，再照規範把跨源的藏起來；另外補量兩個現在用別的時刻代替的（送出請求和 TLS 開始）。
+網頁用 `performance` 查得到每個子資源（圖片、script、樣式表、字型、`fetch()`、iframe、worker 裡的載入……）什麼時候開始、花多久、多大：`resource` 的 entry、存放它們的 buffer 和 buffer 滿的事件、`Timing-Allow-Origin` 和 `Server-Timing`。
+
+時間 `net` 本來大多就量了，也送到 renderer（給 DevTools 用）。這份把它們變成網頁看得到的 entry，再照規範把跨源的藏起來，並且補量兩個以前用別的時刻代替的（輪到這個請求、TLS 開始）。iframe 的由 Browser 過濾好才告訴父文件。
 
 ## 動機
 
-現況：`PerformanceResourceTiming` 這個 interface 有，但只有文件自己的 `navigation` 那一筆用它；子資源沒有 entry，`clearResourceTimings()` 和 `setResourceTimingBufferSize()` 根本不存在。
+做之前，`PerformanceResourceTiming` 這個 interface 有，但只有文件自己的 `navigation` 那一筆用它；子資源沒有 entry，`clearResourceTimings()` 和 `setResourceTimingBufferSize()` 根本不存在。
 
 - **網站會壞**：GitHub 的 script 呼叫 `performance.clearResourceTimings()`，丟出 `TypeError`，點資料夾因此不會換頁。
 - **用得多**：Chrome 載入的頁面有 51% 讀過 `resource` 的 entry，44% 用 `PerformanceObserver` 觀察它（chromestatus，2026-12-26）。大多是監測效能的 script，少了它們就沒有資料。
@@ -26,20 +27,22 @@
 3. 跨源的資源沒有用 `Timing-Allow-Origin` 同意時，網頁只看得到開始和結束。
 4. `Server-Timing` 解析成 `serverTiming`，`navigation` 的 entry 也有。
 5. entry 有 `toJSON()`，`Performance` 也有；entry 有 `navigationId`。
-6. `requestStart` 和 `secureConnectionStart` 是真的時刻，`navigation` 的 entry 和 DevTools 的 Network 面板也是。
+6. `requestStart` 和 `secureConnectionStart` 不再用連線的開始和結束代替，`navigation` 的 entry 和 DevTools 的 Network 面板也是。
+
+六個都做到了，GitHub 點資料夾會換頁，結果在 `progress.md`。和 Chrome 不同的地方寫在 `docs/limitations.md` 的「Bindings 和 DOM API」。
+
+解決的 `docs/limitations.md` 裡的限制：
+
+- 「Bindings 和 DOM API」的 `Performance`：沒有 Resource Timing（連同 GitHub 的那一句）、沒有 `toJSON()`、`droppedEntriesCount` 一律是 0、`serverTiming` 一律是空的。
+- 同一節：分不開 TLS。送出請求的那一刻還是量不到真的（HTTP client 不說），改成連線開好或輪到它的那一刻。
+- 「事件」的 worker：`performance` 沒有 `resource` 的 entry。
 
 **不在範圍內**：
 
 - paint timing、LCP、Event Timing、long task：路線圖的 D4，接在這份的 timeline 後面。
-- 要先有別的功能才有 entry 的：`<link rel="preload">` 和 `prefetch`（D5）、`@import`（C8）、`<object>`、`<embed>`、`<frameset>`、service worker 的欄位（一律是 0 或空字串，和現在一樣）、web bundle。
+- 要先有別的功能才有 entry 的：`<link rel="preload">` 和 `prefetch`（D5）、`@import`（C8）、`<object>`、`<embed>`、`<frameset>`、service worker 的欄位（一律是 0 或空字串）、web bundle。
 - Chrome 還在試驗的 `initiatorUrl`。
 - 把 no-cors 回應的 status 和 header 也擋在 renderer 外面：RFC 0206 已經排除、要另案設計，這份不處理（見「已決定的事項」第 1 條）。
-
-要解決的 `docs/limitations.md` 裡的限制（完成後更新或移除）：
-
-- 「Bindings 和 DOM API」的 `Performance`：沒有 Resource Timing（連同 GitHub 的那一句）；沒有 `toJSON()`；`supportedEntryTypes` 多了 `resource`；`droppedEntriesCount` 一律是 0；`serverTiming` 一律是空的。
-- 同一節：量不到送出請求的那一刻，也分不開 TLS。
-- 「事件」的 worker：`performance` 沒有 `resource` 的 entry。
 
 ## 設計概要
 
@@ -90,12 +93,12 @@ performance.onresourcetimingbufferfull = () => performance.clearResourceTimings(
 
 `ResponseHead` 多兩個欄位（`crates/protocol/src/network.rs`）：
 
-- `timing_allow_passed: bool`：Fetch 的 TAO check 過了沒有。`net` 的 `Cors`（`crates/net/src/cors.rs`）本來就一跳一跳跟著轉址算 tainting，在同一個地方算：只要有一跳沒過就是沒過；`Timing-Allow-Origin` 有 `*` 或請求的 origin 就過，沒有這個 header 時 tainting 是 `Basic` 才過。origin 在跨源轉址之後變成 opaque 的，寫出來是 `null`，所以 `*` 或照字面寫的 `null` 能過（WPT 的 `opaque-origin.html`）。
-- `was_fetched_via_cache: bool` 換成三種的 `CacheState`（沒有用快取、直接用、驗證過）：原本直接用的和 304 之後用的都是 `true`，`transferSize` 分不出 0 和 300。用了快取的兩種帶著存著的 body 有多長，`encodedBodySize` 用它。DevTools 的 `fromDiskCache` 照舊從它算。
+- `timing_allow_passed: bool`：Fetch 的 TAO check 過了沒有。`net` 的 `Cors`（`crates/net/src/cors.rs`）本來就一跳一跳跟著轉址算 tainting，這個也在那裡算：只要有一跳沒過就是沒過；`Timing-Allow-Origin` 有 `*` 或請求的 origin 就過，沒有這個 header 時 tainting 是 `Basic` 才過。origin 在跨源轉址之後變成 opaque 的，寫出來是 `null`，所以 `*` 或照字面寫的 `null` 能過（WPT 的 `opaque-origin.html`）。
+- `was_fetched_via_cache: bool` 換成三種的 `CacheState`（沒有用快取、直接用、驗證過）：以前直接用的和 304 之後用的都是 `true`，`transferSize` 分不出 0 和 300。用了快取的兩種帶著存著的 body 有多長，`encodedBodySize` 用它。DevTools 的 `fromDiskCache` 照舊從它算。
 
-`LoadTiming` 也多兩個時刻（「已決定的事項」第 3 條）：輪到這個請求的那一刻（`RequestGroups::acquire` 回來時），和 TLS 開始。TLS 開始由包住 rustls 的 session 儲存的那一層記進 `CONNECTING`，和現在記 DNS、連線的方法一樣（第 4 條）；儲存還是每個 `NetworkContext` 一份、最多 256 個主機。Navigation Timing 的 `requestStart`、`secureConnectionStart`，還有 DevTools 的 `sendStart`、`sslStart`、`sslEnd`（後兩個現在是 -1）都改用它們。
+`LoadTiming` 也多兩個時刻（「已決定的事項」第 3 條）：輪到這個請求的那一刻（`RequestGroups::acquire` 回來時），和 TLS 開始。TLS 開始由包住 rustls 的 session 儲存的那一層記進 `CONNECTING`，和記 DNS、連線的方法一樣（第 4 條，`crates/net/src/tls.rs`）；儲存每個 `NetworkContext` 一份、最多 256 個主機。Navigation Timing 的 `requestStart`、`secureConnectionStart`，還有 DevTools 的 `sendStart`、`sslStart`、`sslEnd`（後兩個以前是 -1）都用它們。
 
-解析 `Timing-Allow-Origin` 的程式現在在 `browser::origin_bound`，只給導覽的轉址用；搬成 `net` 和 Browser 共用的一個函式，不寫第二份。
+解析 `Timing-Allow-Origin` 的程式在 `site`（`timing_allow_origin.rs`），`net` 和 Browser 共用。
 
 ### 2. renderer：把一個請求的開始和結束湊成一筆
 
@@ -115,8 +118,8 @@ performance.onresourcetimingbufferfull = () => performance.clearResourceTimings(
 
 ### 3. DOM：entry 和 buffer
 
-- `dom::NavigationTiming` 拆成兩塊：網路的部分成為 `ResourceTiming`，`navigation` 的 entry 是它加上文件自己的時刻。現有的 getter 改讀 `ResourceTiming`，兩種 entry 共用，和 Blink 的 `PerformanceNavigationTiming` 繼承 `PerformanceResourceTiming` 一樣。算「沒有開連線時用哪個時刻」的 `network_timing` 也兩邊共用。
-- `resource` 的 entry 自己帶著 `ResourceTiming`（文件的還是在 window 上，因為它的時刻會一直補）。
+- `dom::ResourceTiming` 是網路的部分，`navigation` 的 entry 是它加上文件自己的時刻（`dom::NavigationTiming`）。兩種 entry 共用讀 `ResourceTiming` 的 getter，和 Blink 的 `PerformanceNavigationTiming` 繼承 `PerformanceResourceTiming` 一樣。算「沒有開連線時用哪個時刻」的 `network_timing` 也兩邊共用。
+- `resource` 的 entry 自己帶著 `ResourceTiming`；文件的在 window 上，因為它的時刻會一直補。
 - buffer 照規範分成主要的和次要的：主要的滿了，新的進次要的，排一個 task 發 `resourcetimingbufferfull`；發完還放不下就丟掉。`droppedEntriesCount` 照 Chrome，從進次要的那一刻算起。`resource` 的和 `mark`、`measure` 分開數，不互相佔位子。
 - 第一個子資源結束時就建 `performance` 的資料，和 Blink 一樣。script 通常在很多子資源之後才第一次讀它。
 
@@ -136,26 +139,24 @@ dedicated worker 的主腳本和它靜態 `import` 的 module 是用開它的那
 
 ### 6. `Server-Timing` 和 `toJSON()`
 
-`Server-Timing` 的解析（名稱、`dur`、`desc`，含引號的字串）放在 `site`，renderer 做 entry 時才解析，沒過 TAO 的不解析。`PerformanceServerTiming` 從現在的空殼變成有 `name`、`duration`、`description` 的物件。`serverTiming` 照 Chrome，每次讀都是新的陣列，裡面是同樣的物件；script 第一次讀才建。
+`Server-Timing` 的解析（名稱、`dur`、`desc`，含引號的字串）放在 `site`，renderer 做 entry 時才解析，沒過 TAO 的不解析。`PerformanceServerTiming` 有 `name`、`duration`、`description`。`serverTiming` 照 Chrome，每次讀都是新的陣列，裡面是同樣的物件；script 第一次讀才建。
 
 `toJSON()` 給 `Performance`、`PerformanceEntry` 和它的子類別、`PerformanceServerTiming`、`PerformanceTimingConfidence`、舊的 `PerformanceTiming` 和 `PerformanceNavigation`，成員和順序照 Chrome（`details.md`）。`PerformanceMark` 和 `PerformanceMeasure` 用 `PerformanceEntry` 的，所以沒有 `detail`。
 
 ### 測試
 
-- `net` 的兩個時刻：伺服器收到連線後故意慢慢握手，TLS 開始要在它之前；新連線接回上次的 session 時也記得到，重用的連線不記；同一個主機排隊的請求，排隊不算在 `requestStart` 之後。
-- 單元測試：TAO check（同源、`*`、列出 origin、逗號分隔、轉址中有一跳沒過、opaque）、三種 `CacheState`、`Server-Timing` 的解析、buffer（滿、在事件裡加大或清掉、次要的放不下時丟掉）、`network_timing` 的補值。
-- 整合測試：每一種 `initiatorType` 一筆；`load` 的 listener 裡查得到；失敗的有 entry、`data:` 沒有；跨源沒同意時每個成員都是 0 或空字串，而開始和結束有值。
-- **每條結束的路各一個測試**，少接一條時測試要抓得到（mutation test 把每一條拿掉各跑一次）。
-- Browser 的測試：父子不同網站時，沒有同意的不送訊息，同意的訊息裡沒有 `responseStatus` 這些成員。
-- WPT：`resource-timing/`、`server-timing/` 加進清單，和 `navigation-timing/`、`performance-timeline/`、`preload/modulepreload.html` 一起跑。過不了的要能說出是缺哪個功能。
-- 效能：第 1 段前後各量一次載入很多子資源的頁面（時間和 renderer 的記憶體）。每個子資源多一筆紀錄和一個 GC 物件，buffer 有 250 筆的上限，預期量不出差別【推論】。
-- 手動：在 GitHub 點資料夾會換頁。
+測了什麼、怎麼跑，在 `progress.md` 的「驗收」。兩個做法：
+
+- **每條結束的路各一個測試**。湊成一筆的地方很多，少接一條時網頁只是少一筆 entry，不會有別的東西壞掉，所以 mutation test 把每一條拿掉各跑一次。
+- **只給該看的，用兩個網站測**：Browser 的測試直接看送給父文件的 renderer 的訊息，沒有同意時一則都沒有，同意的裡面沒有 `responseStatus` 這些成員。
 
 ### 分階段
 
-1. **window 的子資源**：第 1 到 3 節，和兩個 buffer 的方法。順序是兩個 buffer 的方法、`net` 的兩個時刻（Navigation Timing 和 DevTools 馬上用得到）、entry。做完 GitHub 的 `TypeError` 就沒有了，監測效能的 script 也有大部分的資料，可以先 merge。
-2. **worker、`Server-Timing`、`toJSON()`**：第 4、6 節，加上 `EventSource`（它的請求走另一條路）。
-3. **iframe**：第 5 節，唯一要多一則 Browser 到 renderer 的訊息的一段。先做父文件自己補開始和結束（不用訊息），再加上 Browser 送來的完整的；最後是整個目錄的 WPT 和文件的收尾。
+1. **window 的子資源**：第 1 到 3 節。順序是兩個 buffer 的方法、`net` 的兩個時刻（Navigation Timing 和 DevTools 馬上用得到）、entry。
+2. **worker、`Server-Timing`、`toJSON()`、`navigationId`**：第 4、6 節，加上 `EventSource`（它的請求走另一條路）。
+3. **iframe**：第 5 節，唯一要多一則 Browser 到 renderer 的訊息的一段。
+
+三段都做完才 merge，中間沒有分段進 `main`。
 
 ## 缺點
 
@@ -166,7 +167,7 @@ dedicated worker 的主腳本和它靜態 `import` 的 module 是用開它的那
 
 ## 理由和其他做法
 
-- **只補 `clearResourceTimings()` 和 `setResourceTimingBufferSize()` 兩個空的方法**：很快，GitHub 的 `TypeError` 也會不見。但 51% 的頁面讀的是 entry，空的方法讓它們以為支援、卻永遠沒有資料，也擋住 D4。第 1 段的第一個 commit 會先有這兩個方法，不另外開一份。
+- **只補 `clearResourceTimings()` 和 `setResourceTimingBufferSize()` 兩個空的方法**：很快，GitHub 的 `TypeError` 也會不見。但 51% 的頁面讀的是 entry，空的方法讓它們以為支援、卻永遠沒有資料，也擋住 D4。
 - **由 `NetworkAgent` 產生 entry**：它已經有每個請求的開始和結束，但只在 DevTools 打開時才記，而且不知道 `initiatorType`。
 - **由 Browser 產生所有的 entry，送成一則新的訊息**：每個子資源多一則訊息，而且和回應的順序要另外保證（`load` 的 listener 裡要查得到）。只有 iframe 值得，因為父文件的 renderer 本來就不知道那次導覽。
 
