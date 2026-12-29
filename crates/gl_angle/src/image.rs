@@ -21,6 +21,28 @@ impl Current<'_> {
         buffer: ffi::EGLClientBuffer,
         attributes: &[ffi::EGLAttrib],
     ) -> Result<u32, Error> {
+        let texture = self.create_texture();
+        // SAFETY: the caller says so.
+        let made = unsafe { self.set_texture_to_image(texture, target, buffer, attributes) };
+        if made.is_err() {
+            self.delete_texture(texture);
+        }
+        made.map(|()| texture)
+    }
+
+    /// The same for `texture`, which is no longer what it was. It is an error of the
+    /// context's if there is no such texture.
+    ///
+    /// # Safety
+    ///
+    /// As for [`create_texture_of_image`](Self::create_texture_of_image).
+    pub(crate) unsafe fn set_texture_to_image(
+        &mut self,
+        texture: u32,
+        target: u32,
+        buffer: ffi::EGLClientBuffer,
+        attributes: &[ffi::EGLAttrib],
+    ) -> Result<(), Error> {
         self.request_extension(c"GL_OES_EGL_image");
         // SAFETY: it takes nothing. The context is current, and so its display is the
         // thread's.
@@ -34,7 +56,6 @@ impl Current<'_> {
             return Err(Error::last());
         }
         let bound = self.bound_texture();
-        let texture = self.create_texture();
         self.bind_texture(ffi::GL_TEXTURE_2D, texture);
         // SAFETY: the context is current, and the image was made just now. The texture
         // keeps what is in it when the image's own name goes.
@@ -43,7 +64,7 @@ impl Current<'_> {
             ffi::eglDestroyImage(display, image);
         }
         self.bind_texture(ffi::GL_TEXTURE_2D, bound);
-        Ok(texture)
+        Ok(())
     }
 
     /// What is bound to `GL_TEXTURE_2D`.

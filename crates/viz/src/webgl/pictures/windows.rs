@@ -48,12 +48,13 @@ impl Maker {
     }
 }
 
-/// Submits `commands`, which draw to all of `lent`: once `gl` has read of it what it was asked
-/// to till now, if it `is_read`. What `gl` is asked to read of it from now on waits for that.
+/// Submits `commands`, which draw to all of `lent`, `texture` to `gl`: once `gl` has read of it
+/// what it was asked to till now, if it `is_read`. What `gl` is asked to read of it from now on
+/// waits for that.
 pub fn draw(
     gl: &mut Current<'_>,
     gpu: &GpuContext,
-    lent: &mut LentTexture,
+    (lent, texture): (&mut LentTexture, u32),
     is_read: bool,
     commands: wgpu::CommandBuffer,
 ) -> Result<(), String> {
@@ -66,6 +67,10 @@ pub fn draw(
             .unwrap_or_else(PoisonError::into_inner);
         lent.draw(is_signalled, commands)?
     };
+    if is_read {
+        let read = gl.is_drawn_to(texture, lent.memory());
+        read.map_err(|error| format!("ANGLE: {error}"))?;
+    }
     let (fence, _) = lent.to_signal();
     if gl.wait_for(fence, drawn) {
         Ok(())

@@ -54,10 +54,10 @@ ANGLE 和驅動自己的記憶體錯誤（編譯惡意的 shader 時越界）不
 | I3 | display 一直是開著的 | 開了就不關：沒有 `eglTerminate`。所以 `Context` 裡的 display 一直有效 |
 | I4 | 收數字的函式沒有收位址 | `of_numbers!` 的參數都經過 `Number::gl`，只有 `u32`、`i32`、`i64`、`f32` 和 `bool` 有，`bool` 變成 0 或 1 |
 | I5 | 說的長度不比 slice 長，也不是負的 | 從 `len()` 用 `try_from` 轉，放不下時變小（`i32::MAX`、0）。`glShaderSource` 的長度是負的時候會去找 NUL |
-| I6 | 每個 context 都照 WebGL 的規則、關掉程式自己的陣列、沒寫過的記憶體清成 0。`Dmabuf` 的記憶體 ANGLE 不會自己清，裡面可能是別人留下的，匯入時清（A13）；`ID3D11Texture2D` 也是，用 `ClearRenderTargetView`（A18）。`MTLTexture` 的這裡不清：由配的人清（`viz_platform` 的 `SharedTextures::make`） | 只有 `Context::new` 建 context，屬性是固定的一份（`attributes`）；匯入 `Dmabuf` 和 `ID3D11Texture2D` 各只有 `create_texture_in` 一個地方，清完才把 texture 交出去 |
+| I6 | 每個 context 都照 WebGL 的規則、關掉程式自己的陣列、沒寫過的記憶體清成 0。`Dmabuf` 的記憶體 ANGLE 不會自己清，裡面可能是別人留下的，匯入時清（A13）；`ID3D11Texture2D` 也是，用 `ClearRenderTargetView`（A18）。`MTLTexture` 的這裡不清：由配的人清（`viz_platform` 的 `SharedTextures::make`） | 只有 `Context::new` 建 context，屬性是固定的一份（`attributes`）；匯入 `Dmabuf` 和 `ID3D11Texture2D` 各只有 `create_texture_in` 一個地方，清完才把 texture 交出去。`is_drawn_to` 再匯入同一個 `ID3D11Texture2D` 時不清：裡面是呼叫者畫的，第一次匯入時清過了 |
 | I7 | `Dmabuf` 的像素那一塊每一列都在記憶體裡，其他塊的開頭也在；modifier 是 ANGLE 不會看成另一個的 | `Dmabuf::attributes` 先查，不對就不告訴 ANGLE |
 | I8 | 匯入的 `MTLTexture` 是 ANGLE 和 Metal 都能拿來畫、拿來取樣的：Metal 在 release 不檢查用法，用錯了結果沒有規定 | `metal.rs` 的 `is_a_picture`：2D、BGRA8 或 RGBA8、usage 有 `ShaderRead` 和 `RenderTarget`、一層、不是 `framebufferOnly`；不對就不告訴 ANGLE |
-| I9 | 匯入的 `ID3D11Texture2D` 是 ANGLE 那個 device 的、能畫能取樣的一張圖：ANGLE 的 D3D11 後端只查 device 和格式，其餘不對時要到畫了才由 Direct3D 說錯 | `d3d11.rs` 的 `create_texture_in` 比 device，`is_a_picture`：BGRA8 或 RGBA8、綁得成 render target 和 shader resource（這種的 usage 一定是 `D3D11_USAGE_DEFAULT`）、一層、一個取樣、不用 keyed mutex；不對就不告訴 ANGLE |
+| I9 | 匯入的 `ID3D11Texture2D` 是 ANGLE 那個 device 的、能畫能取樣的一張圖：ANGLE 的 D3D11 後端只查 device 和格式，其餘不對時要到畫了才由 Direct3D 說錯 | `d3d11.rs` 的 `device_of`（`create_texture_in` 和 `is_drawn_to` 都先叫它）比 device，`is_a_picture`：BGRA8 或 RGBA8、綁得成 render target 和 shader resource（這種的 usage 一定是 `D3D11_USAGE_DEFAULT`）、一層、一個取樣、不用 keyed mutex；不對就不告訴 ANGLE |
 
 ## 每一處 `unsafe`
 
@@ -65,7 +65,7 @@ ANGLE 和驅動自己的記憶體錯誤（編譯惡意的 shader 時越界）不
 | --- | --- | --- |
 | `display.rs` | `Display::open_once` | 屬性的清單以 `EGL_NONE` 結尾，活到呼叫完；Linux 上指定顯示卡時裡面有 UUID 的位址，它是 `gpu` 裡的 16 個位元組，也活到呼叫完（A12），macOS 上是數字；null 的 display 不往下用 |
 | `dmabuf.rs` | `query_modifiers` | I3；陣列有 `room` 個的空間，ANGLE 最多寫那麼多 |
-| `image.rs` | `create_texture_of_image` | 自己是 `unsafe fn`：清單以 `EGL_NONE` 結尾、裡面的和 buffer 是那個 target 收的、都活到呼叫完，由叫它的兩個地方說。其餘是 I2、I3；image 是剛建的，用完就毀掉（A11、A14） |
+| `image.rs` | `create_texture_of_image`、`set_texture_to_image` | 自己是 `unsafe fn`：清單以 `EGL_NONE` 結尾、裡面的和 buffer 是那個 target 收的、都活到呼叫完，由叫它們的地方說。沒有的 texture 編號只是錯誤（A1）。其餘是 I2、I3；image 是剛建的，用完就毀掉（A11、A14） |
 | `image.rs` | `bound_texture` | I2，A2：說只放得下一個 |
 | `dmabuf.rs` | `create_texture_in` | I2、I7，A13；WebGL 1 的 context 沒有 `GL_EXT_texture_storage` 時清不了，所以先打開；file descriptor 被 `Dmabuf` 借著；清的時候給的位址是 null，沒有東西要讀 |
 | `metal.rs` | `create_texture_in` | I8，A14；texture 借到呼叫完，型別保證它是 `MTLTexture`；清單只有 `EGL_NONE` |
@@ -78,7 +78,7 @@ ANGLE 和驅動自己的記憶體錯誤（編譯惡意的 shader 時越界）不
 | `display.rs` | `Display::is_lost` | I3；給的字串不讀，只看是不是 null |
 | `d3d11.rs` | `display_on` | A16；型別保證它是 `ID3D11Device`；null 的 EGLDevice 不往下用，清單只有 `EGL_NONE` |
 | `d3d11.rs` | `device` | I2、I3：display 是這條 thread 現在的；兩次各寫一個數字。讀出來的是 ANGLE 拿著的 device（A16），借來複製一個 reference；null 時是錯誤 |
-| `d3d11.rs` | `create_texture_in`、`is_a_picture` | I9，A17；`GetDevice`、`GetDesc` 只讀；texture 借到呼叫完，型別保證它是 `ID3D11Texture2D`；清單只有 `EGL_NONE` |
+| `d3d11.rs` | `create_texture_in`、`is_drawn_to`、`device_of`、`is_a_picture` | I9，A17；`GetDevice`、`GetDesc` 只讀；texture 借到呼叫完，型別保證它是 `ID3D11Texture2D`；清單只有 `EGL_NONE` |
 | `d3d11.rs` | `clear` | 叫它的已經比過 device；view 是剛建的。immediate context 只有這條 thread 用（上面「要保證的」），A18 |
 | `d3d11.rs` | `Mark::new`、`Mark::is_done` | 寫的位置是自己的 `Option`；`GetCompletedValue` 只讀 |
 | `d3d11.rs` | `flush_and_signal`、`wait_for`（`tell`） | 先比 fence 的 device，不同就不叫；immediate context 同上；它自己留著 fence 的 reference，到 GPU 用完。`Wait` 等的數字一直沒來時，這個 device 之後的工作都不做，不會碰到壞的記憶體 |

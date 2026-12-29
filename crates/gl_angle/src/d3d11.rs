@@ -63,17 +63,33 @@ impl Current<'_> {
     ///
     /// It is transparent, whatever was in it: that may be what another program drew.
     pub fn create_texture_in(&mut self, texture: &ID3D11Texture2D) -> Result<u32, Error> {
-        let device = self.device()?;
-        // SAFETY: it only says which.
-        let its = unsafe { texture.GetDevice() };
-        if its.as_ref() != Ok(&device) || !is_a_picture(texture) {
-            return Err(Error::Texture);
-        }
+        let device = self.device_of(texture)?;
         clear(&device, texture).map_err(|_| Error::Texture)?;
         let texture = texture.as_raw();
         // SAFETY: it is a texture of Direct3D 11's, borrowed until this returns, and ANGLE
         // takes a reference. The list is empty.
         unsafe { self.create_texture_of_image(ffi::EGL_D3D11_TEXTURE_ANGLE, texture, &[END]) }
+    }
+
+    /// `name`, which [`create_texture_in`](Self::create_texture_in) gave for `texture`, has
+    /// what was drawn to that since by others than ANGLE, wherever it is read from now on.
+    ///
+    /// ANGLE copies to some formats, those of sRGB among them, on the CPU, by a copy of what
+    /// it copies from. It makes that once, and has it be the texture's pixels from then on.
+    pub fn is_drawn_to(&mut self, name: u32, texture: &ID3D11Texture2D) -> Result<(), Error> {
+        self.device_of(texture)?;
+        let (target, texture) = (ffi::EGL_D3D11_TEXTURE_ANGLE, texture.as_raw());
+        // SAFETY: as in `create_texture_in`.
+        unsafe { self.set_texture_to_image(name, target, texture, &[END]) }
+    }
+
+    /// ANGLE's device, if `texture` is of that, and one that it can draw to.
+    fn device_of(&mut self, texture: &ID3D11Texture2D) -> Result<ID3D11Device, Error> {
+        let device = self.device()?;
+        // SAFETY: it only says which.
+        let its = unsafe { texture.GetDevice() };
+        let is_right = its.as_ref() == Ok(&device) && is_a_picture(texture);
+        is_right.then_some(device).ok_or(Error::Texture)
     }
 
     /// Has the GPU begin with what was asked for, as [`flush`](Self::flush), and set

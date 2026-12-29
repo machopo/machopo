@@ -250,7 +250,8 @@ impl Videos {
         let (drawn, error) = gpu.scoped("a video for WebGL", || {
             let commands = picture.converted(gpu, conversion, converted.lent.target());
             let commands = commands.ok_or("there is nothing of it")?;
-            draw(gl, gpu, &mut converted.lent, converted.is_read, commands)
+            let to = (&mut converted.lent, converted.texture);
+            draw(gl, gpu, to, converted.is_read, commands)
         });
         drawn?;
         converted.is_read = false;
@@ -663,6 +664,31 @@ mod tests {
             run(display, context, &[wrong, first]);
             assert_eq!(error(display, context), gl::GL_INVALID_VALUE);
             assert_eq!(error(display, context), gl::GL_NO_ERROR);
+        });
+    }
+
+    /// Those of formats that ANGLE copies on the CPU too, as Direct3D's of sRGB, each time
+    /// that the picture is another in the same texture of Viz's.
+    #[test]
+    fn a_texture_of_any_format_gets_each_picture() {
+        let _gpu = drawing_tests::gpu();
+        with_context(WebGlVersion::Two, |display, context, _| {
+            for format in [gl::GL_RGBA8, gl::GL_SRGB8_ALPHA8, gl::GL_RGBA4, gl::GL_RGB8] {
+                for salt in 0..4 {
+                    let picture = Picture::varied(Size::new(12, 8), HD, salt);
+                    let mut commands = rows(&picture, 8);
+                    commands.push(Command::Video(UPRIGHT));
+                    commands.push(tex_image(0, format, [12, 8]));
+                    run(display, context, &commands);
+                    assert_eq!(error(display, context), gl::GL_NO_ERROR, "{format:#x}");
+                    let has = read_all(display, context, [12, 8]);
+                    let of_format = if format == gl::GL_RGBA4 { 17 } else { 2 };
+                    for (at, (has, is)) in has.iter().zip(expected(&picture, &UPRIGHT)).enumerate()
+                    {
+                        assert_within(of_format, *has, is, (format, salt, at));
+                    }
+                }
+            }
         });
     }
 

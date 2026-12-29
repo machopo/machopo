@@ -48,12 +48,13 @@ impl Maker {
     }
 }
 
-/// Submits `commands`, which draw to all of `lent`: once `gl` has read of it what it was asked
-/// to till now, if it `is_read`. What `gl` is asked to read of it from now on waits for that.
+/// Submits `commands`, which draw to all of `lent`, a texture to `gl`: once `gl` has read of it
+/// what it was asked to till now, if it `is_read`. What `gl` is asked to read of it from now on
+/// waits for that.
 pub fn draw(
     gl: &mut Current<'_>,
     gpu: &GpuContext,
-    lent: &mut LentTexture,
+    (lent, _): (&mut LentTexture, u32),
     is_read: bool,
     commands: wgpu::CommandBuffer,
 ) -> Result<(), String> {

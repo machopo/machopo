@@ -79,6 +79,21 @@ fn texture(
     texture.unwrap()
 }
 
+/// Has all of `texture` be of `color`, as anyone but ANGLE would.
+fn fill(device: &ID3D11Device, texture: &ID3D11Texture2D, color: [u8; 4]) {
+    let mut whole = None;
+    // SAFETY: the texture is of the device, whose immediate context is this thread's to use.
+    // `whole` is a place for the view that is made.
+    unsafe {
+        device
+            .CreateRenderTargetView(texture, None, Some(&raw mut whole))
+            .unwrap();
+        let color = color.map(|part| f32::from(part) / 255.0);
+        let context = device.GetImmediateContext().unwrap();
+        context.ClearRenderTargetView(&whole.unwrap(), &color);
+    }
+}
+
 fn fence(device: &ID3D11Device) -> ID3D11Fence {
     let mut fence = None;
     // SAFETY: `fence` is a place for the one that is made.
@@ -246,6 +261,67 @@ fn what_is_drawn_to_anothers_texture_is_in_it() {
             let after = read(&mut gl);
             assert!(after.iter().all(|pixel| *pixel == [0, 255, 0, 255]));
         }
+    });
+}
+
+/// Also by those formats that ANGLE copies to on the CPU, whose copy of the texture is as old
+/// as the first time.
+#[test]
+fn what_others_draw_to_a_texture_is_read() {
+    with_angle(|display| {
+        let mut context = display.create_context(WebGl::Two).unwrap();
+        let mut gl = display.make_current(&mut context).unwrap();
+        let device = gl.device().unwrap();
+        let anothers = texture(&device, |_| ());
+        let from = gl.create_texture_in(&anothers).unwrap();
+        let own = picture(&mut gl, None);
+        let (rgba, byte) = (gl::GL_RGBA, gl::GL_UNSIGNED_BYTE);
+        let all = [
+            gl::GL_SRGB8_ALPHA8,
+            gl::GL_RGBA8,
+            gl::GL_SRGB8_ALPHA8,
+            gl::GL_SRGB8_ALPHA8,
+        ];
+        for (format, green) in all.into_iter().zip([51, 102, 153, 204]) {
+            fill(&device, &anothers, [0, green, 0, 255]);
+            gl.is_drawn_to(from, &anothers).unwrap();
+            gl.bind_texture(gl::GL_TEXTURE_2D, own);
+            let internal = format.cast_signed();
+            gl.tex_image_2d(
+                gl::GL_TEXTURE_2D,
+                0,
+                internal,
+                SIDE,
+                SIDE,
+                0,
+                rgba,
+                byte,
+                None,
+            );
+            gl.copy_texture(from, own, SIDE, SIDE);
+            onto(&mut gl, own);
+            let has = read(&mut gl);
+            assert_eq!(gl.get_error(), gl::GL_NO_ERROR);
+            assert!(
+                has.iter().all(|pixel| *pixel == [0, green, 0, 255]),
+                "{format:#x}: {:?}, which isn't of {green}",
+                has[0]
+            );
+            // Nor did ANGLE write to it what it had had.
+            let still = pixels(&device, &anothers);
+            assert!(still.iter().all(|pixel| *pixel == [0, green, 0, 255]));
+        }
+        // The one that is bound stays so.
+        gl.bind_texture(gl::GL_TEXTURE_2D, own);
+        gl.is_drawn_to(from, &anothers).unwrap();
+        let mut bound = [0];
+        gl.get_integers(gl::GL_TEXTURE_BINDING_2D, &mut bound);
+        assert_eq!(bound, [own.cast_signed()]);
+
+        let error = gl.is_drawn_to(from, &texture(&self::device(), |_| ()));
+        assert_eq!(error, Err(Error::Texture), "another device's");
+        let error = gl.is_drawn_to(from, &texture(&device, |desc| desc.MipLevels = 2));
+        assert_eq!(error, Err(Error::Texture));
     });
 }
 
