@@ -736,7 +736,16 @@ pub(crate) mod tests {
             done.send(given).unwrap();
         }));
         let given = was_done.recv().unwrap();
-        given.unwrap_or_else(|panic| resume_unwind(panic))
+        given.unwrap_or_else(|panic| {
+            // What that thread prints is told of the test that began it, not of this one.
+            let text = panic.downcast_ref::<String>().map(String::as_str);
+            let text = text.or_else(|| panic.downcast_ref::<&str>().copied());
+            eprintln!(
+                "on the thread that has ANGLE: {}",
+                text.unwrap_or("a panic")
+            );
+            resume_unwind(panic)
+        })
     }
 
     /// All of it in one test, in a process of its own: a process has one ANGLE.

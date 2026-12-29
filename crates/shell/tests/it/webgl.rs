@@ -2,8 +2,6 @@
 
 #[cfg(target_os = "linux")]
 use std::ffi::OsStr;
-#[cfg(target_os = "linux")]
-use std::io::Read as _;
 use std::path::Path;
 use std::process::{Command, Stdio};
 #[cfg(not(windows))]
@@ -1033,12 +1031,18 @@ fn a_page_that_keeps_the_gpu_busy_is_ended_by_the_watchdog() {
         const gl = begin(document.createElement('canvas'));
         gl.canvas.width = gl.canvas.height = 4096;
         gl.viewport(0, 0, 4096, 4096);
+        const pixel = () =>
+            gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array(4));
+        pixel();
+        if (gl.isContextLost()) return false;
         window.lost = new Promise(done => gl.canvas.addEventListener('webglcontextlost', done));
         setTimeout(() => {
             for (let i = 0; i < 100; i++) fill(gl);
-            gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array(4));
+            pixel();
             window.isLost = gl.isContextLost();
-        });";
+        });
+        return true;";
+    let log = Path::new(env!("CARGO_TARGET_TMPDIR")).join("shell-webgl-busy.log");
     let server = server(&[("/", Route::ok("text/html", CANVAS))]);
     let mut browser = Browser::start_in(
         &[
@@ -1051,23 +1055,20 @@ fn a_page_that_keeps_the_gpu_busy_is_ended_by_the_watchdog() {
             ("MACHOPO_GPU_ADAPTER", OsStr::new("cpu")),
             ("LP_NUM_THREADS", OsStr::new("1")),
         ],
-        Stdio::piped(),
+        std::fs::File::create(&log).unwrap().into(),
     );
-    let mut stderr = browser.child.stderr.take().expect("piped");
-    let log = std::thread::spawn(move || {
-        let mut text = String::new();
-        drop(stderr.read_to_string(&mut text));
-        text
-    });
     let session = browser.attach();
     browser.navigate(&session, &server.url("/"));
     let run = |browser: &mut Browser, body| script(browser, &session, body, json!([])).unwrap();
     let before = gpu_pid(&mut browser);
-    run(&mut browser, BUSY);
+    let is_busy = run(&mut browser, BUSY) == json!(true);
     let start = Instant::now();
-    while gpu_pid(&mut browser) == before {
-        assert!(start.elapsed() < LONG, "it isn't ended");
+    while is_busy && start.elapsed() < LONG && gpu_pid(&mut browser) == before {
         std::thread::sleep(Duration::from_millis(20));
+    }
+    if gpu_pid(&mut browser) == before {
+        let log = std::fs::read_to_string(&log).unwrap();
+        panic!("it isn't ended, busy: {is_busy}\n{log}");
     }
     assert_eq!(
         run(&mut browser, "return lost.then(() => window.isLost)"),
@@ -1085,7 +1086,7 @@ fn a_page_that_keeps_the_gpu_busy_is_ended_by_the_watchdog() {
     let point = [(50, 30)];
     assert_eq!(seen(&mut browser, &session, point), [GREEN]);
     assert!(browser.end().success());
-    let log = log.join().unwrap();
+    let log = std::fs::read_to_string(&log).unwrap();
     let hung: Vec<&str> = log
         .lines()
         .filter(|line| line.contains("the GPU process hung"))
