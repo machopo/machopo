@@ -124,6 +124,7 @@ mod sink;
 mod slot;
 mod step_range;
 mod storage;
+mod storage_manager;
 mod string;
 mod style;
 mod style_sheet;
@@ -336,6 +337,7 @@ pub use storage::{
     Storage, StorageChange, StorageEventData, StorageEventInfo, StorageEventValues, StorageKind,
     StorageMutation, StorageSetResult,
 };
+pub use storage_manager::StorageManager;
 pub use style_sheet::{CssStyleSheet, SheetContents, SheetMedia};
 pub use svg::{SvgAnimatedString, SvgMatrix, SvgPoint, SvgRect};
 pub use svg_use::MAX_COPIES;

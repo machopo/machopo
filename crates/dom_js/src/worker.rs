@@ -429,6 +429,9 @@ impl WorkerEngine for V8WorkerEngine {
         if let Some(ids) = common.indexed_db_ids {
             state.caches.hosts.indexed_db.ids = Some(ids);
         }
+        if let Some(sink) = common.storage_estimate_sink {
+            state.caches.hosts.storage_estimate_sink = Some(sink);
+        }
         if let Some(sink) = common.stream_sink {
             state.caches.hosts.stream_sink = Some(std::rc::Rc::from(sink));
         }
@@ -823,6 +826,34 @@ impl WorkerEngine for V8WorkerEngine {
             let mut host = crate::listeners::Host { scope: &mut scope };
             dom_api::handle_indexed_db_event(&mut host, &exec_context, event);
             state::report(&mut scope);
+        });
+        self.perform_microtask_checkpoint();
+    }
+
+    fn awaits_storage_estimate(&mut self, id: u64) -> bool {
+        let Some(global) = self.global.clone() else {
+            return false;
+        };
+        self.state().dom.read(|cx| {
+            let context = cx.worker_global_context(global.get(cx.gc));
+            cx.awaits_storage_estimate(context, id)
+        })
+    }
+
+    fn storage_estimate(&mut self, id: u64, estimate: Option<protocol::StorageEstimate>) {
+        let Some(global) = self.global.clone() else {
+            return;
+        };
+        self.in_realm(|scope| {
+            let Some(mut scope) = state::scope(scope) else {
+                return;
+            };
+            let exec_context = scope.state().0.dom.read(|cx| {
+                let exec = cx.worker_global_context(global.get(cx.gc));
+                Persistent::new(cx.gc, exec)
+            });
+            let mut host = crate::listeners::Host { scope: &mut scope };
+            dom_api::handle_storage_estimate(&mut host, &exec_context, id, estimate);
         });
         self.perform_microtask_checkpoint();
     }

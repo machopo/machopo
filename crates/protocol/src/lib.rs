@@ -103,6 +103,16 @@ pub use relay_buffer::RelayBuffer;
 use serde::{Deserialize, Serialize};
 pub use unverified::Unverified;
 
+/// What a site stores, and what it is told it may, in bytes
+/// (`navigator.storage.estimate()`; Chromium's `QueryStorageUsageAndQuota`'s
+/// answer).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, MaxWireLen)]
+pub struct StorageEstimate {
+    /// What its IndexedDB databases take: all that is counted.
+    pub indexed_db: u64,
+    pub quota: u64,
+}
+
 /// Identifies one tab in the browser (`WebContents`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, MaxWireLen)]
 pub struct TabId(pub u32);

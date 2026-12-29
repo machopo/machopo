@@ -1630,7 +1630,10 @@ dependencies = [
 name = "gl_angle"
 version = "0.0.1"
 dependencies = [
+ "objc2",
+ "objc2-metal",
  "prebuilt",
+ "windows",
 ]
 
 [[package]]
@@ -2154,6 +2157,7 @@ name = "indexed_db"
 version = "0.0.1"
 dependencies = [
  "crossbeam-channel",
+ "ipc",
  "protocol",
  "sha2",
  "site",
@@ -2567,6 +2571,7 @@ dependencies = [
  "libc",
  "objc2-audio-toolbox",
  "objc2-core-audio-types",
+ "windows",
 ]
 
 [[package]]
@@ -5291,6 +5296,7 @@ dependencies = [
  "ipc",
  "media_base",
  "media_ffmpeg",
+ "media_platform",
  "pollster",
  "protocol",
  "rustix",

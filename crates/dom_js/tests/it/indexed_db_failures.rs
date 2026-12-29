@@ -12,7 +12,7 @@ use dom_api::{
 };
 use protocol::indexed_db::{
     BoundedIdbMetadata, IdbClientEvent, IdbDatabaseMetadata, IdbHostRequest,
-    IdbObjectStoreMetadata, IdbString,
+    IdbObjectStoreMetadata, IdbString, IdbWireError,
 };
 
 /// The first number the page's requests take: the renderer's count, from
@@ -468,4 +468,26 @@ fn sender_prechecks_reject_oversized_idb_inputs_locally() {
     // Only the valid CreateObjectStore('s'), CreateIndex('i'), and CommitTransaction were sent.
     let upgrade_sent = page.take_sent();
     assert_eq!(upgrade_sent.len(), 3, "{upgrade_sent:?}");
+}
+
+/// A disk with no room is the page's to know of, as it asks what to do when
+/// it has stored too much.
+#[test]
+fn a_full_disk_is_a_quota_exceeded() {
+    let mut page = Page::new();
+    page.eval(
+        "var open = indexedDB.open('db', 1); \
+         open.onerror = () => log.push(open.error.name + ' ' + open.error.message);",
+    );
+    page.engine.indexed_db_event(
+        1,
+        AdoptedIdbEvent::plain(IdbClientEvent::OpenError {
+            request_id: FIRST_ID,
+            error: IdbWireError::DiskFull,
+        }),
+    );
+    assert_eq!(
+        page.log(),
+        "QuotaExceededError There is no room left on the disk."
+    );
 }

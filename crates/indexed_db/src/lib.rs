@@ -37,9 +37,11 @@
 mod catalog;
 mod context;
 mod engine;
+mod pages;
+mod shrink;
 mod store;
 
-pub use context::{IndexedDbContext, OnEvent};
+pub use context::{IndexedDbContext, OnEvent, UsageDone};
 pub use engine::IndexedDbEngine;
 use protocol::blob::WireFileInfo;
 use protocol::indexed_db::{
@@ -49,6 +51,7 @@ use protocol::indexed_db::{
     MAX_IDB_DATABASES_WIRE_BYTES, MAX_IDB_INDEXES_PER_STORE, MAX_IDB_METADATA_WIRE_BYTES,
     MAX_IDB_OBJECT_STORES, MAX_IDB_OPEN_DISK_DBS,
 };
+pub use shrink::ShrinkJob;
 
 /// Default LRU cap on idle file-backed SQLite database connections kept open in
 /// memory. Active databases and in-memory databases are never evicted.
@@ -80,6 +83,9 @@ pub struct IndexedDbLimits {
     pub max_metadata_wire_bytes: usize,
     pub max_queue_bytes_per_renderer: usize,
     pub max_queue_ops_per_renderer: usize,
+    /// The most pages one database's file may have, past which SQLite says
+    /// what it does of a full disk; `None` leaves it to the disk.
+    pub max_database_pages: Option<u32>,
 }
 
 impl Default for IndexedDbLimits {
@@ -95,6 +101,7 @@ impl Default for IndexedDbLimits {
             max_metadata_wire_bytes: MAX_IDB_METADATA_WIRE_BYTES,
             max_queue_bytes_per_renderer: DEFAULT_MAX_QUEUE_BYTES_PER_RENDERER,
             max_queue_ops_per_renderer: DEFAULT_MAX_QUEUE_OPS_PER_RENDERER,
+            max_database_pages: None,
         }
     }
 }
@@ -220,6 +227,8 @@ pub enum IdbError {
     Syntax,
     TransactionInactive,
     PayloadTooLarge,
+    /// The disk had no room for what was written.
+    DiskFull,
     Unknown(String),
 }
 

@@ -68,6 +68,23 @@ intersection-observer/
 # Web Storage: localStorage, sessionStorage and their storage events.
 webstorage/
 
+# `navigator.storage`. The others need the Cache API, a service worker or
+# Storage Buckets.
+storage/estimate-indexeddb.https.any.js
+storage/estimate-parallel.https.any.js
+storage/estimate-usage-details-indexeddb.https.tentative.any.js
+storage/estimate-usage-details.https.tentative.any.js
+storage/idlharness.https.any.js
+storage/opaque-origin.https.window.js
+storage/partitioned-estimate-usage-details-indexeddb.tentative.https.sub.html
+storage/permission-query.https.any.js
+storage/persisted.https.any.js
+storage/storagemanager-estimate.https.any.js
+storage/storagemanager-persist-persisted-match.https.window.js
+storage/storagemanager-persist.https.window.js
+storage/storagemanager-persist.https.worker.js
+storage/storagemanager-persisted.https.any.js
+
 # HTTP cookies: the whole directory, cookies in requests and responses,
 # `document.cookie`, `navigator.cookieEnabled` and testdriver's cookie
 # actions. What needs cross-site `window.open` (`samesite/`) or a service

@@ -1738,6 +1738,10 @@ impl RendererSender {
             | RendererMsg::WebSocket {
                 worker: Some(worker),
                 ..
+            }
+            | RendererMsg::StorageEstimate {
+                worker: Some(worker),
+                ..
             } => Some(*worker),
             RendererMsg::DedicatedWorkerScript { worker, .. } => {
                 Some(WorkerToken::Dedicated(*worker))

@@ -806,6 +806,16 @@ impl<'s> ScriptHost for Host<'_, '_, 's, '_> {
         });
     }
 
+    fn resolve_promise_with_dictionary(
+        &mut self,
+        promise: u64,
+        members: Vec<(&'static str, dom_api::typed::DictValue)>,
+    ) {
+        in_script(self.scope, |scope| {
+            crate::front::resolve_promise_with_dictionary(scope, promise, members)
+        });
+    }
+
     fn resolve_promise_with_read(&mut self, promise: u64, read: dom::BlobRead) {
         in_script(self.scope, |scope| {
             crate::front::resolve_promise_with_read(scope, promise, read)

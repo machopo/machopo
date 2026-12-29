@@ -31,6 +31,14 @@ pub fn available_disk_space(path: &std::path::Path) -> std::io::Result<u64> {
     Ok(stat.f_bavail.saturating_mul(stat.f_frsize))
 }
 
+/// The bytes the file system `path` is on has, free or not (Chromium's
+/// `base::SysInfo::AmountOfTotalDiskSpace`): all of `statvfs`'s blocks, times
+/// their size.
+pub fn total_disk_space(path: &std::path::Path) -> std::io::Result<u64> {
+    let stat = rustix::fs::statvfs(path)?;
+    Ok(stat.f_blocks.saturating_mul(stat.f_frsize))
+}
+
 /// The machine's physical memory, in bytes (Chromium's
 /// `base::SysInfo::AmountOfPhysicalMemory`): its pages times their size,
 /// as `sysconf` says (Linux's and macOS's alike). `None` if it doesn't.

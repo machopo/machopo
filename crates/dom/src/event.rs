@@ -369,6 +369,7 @@ pub enum ObjectRef<'gc> {
     GeolocationPositionError(Gc<'gc, crate::GeolocationPositionError>),
     WakeLock(Gc<'gc, crate::WakeLock>),
     Permissions(Gc<'gc, crate::Permissions>),
+    StorageManager(Gc<'gc, crate::StorageManager>),
     Scheduling(Gc<'gc, crate::Scheduling>),
     NavigatorUAData(Gc<'gc, crate::NavigatorUAData>),
     PluginArray(Gc<'gc, crate::PluginArray>),
@@ -482,6 +483,7 @@ impl<'gc> ObjectRef<'gc> {
             Self::GeolocationPositionError(object) => object.erase(),
             Self::WakeLock(object) => object.erase(),
             Self::Permissions(object) => object.erase(),
+            Self::StorageManager(object) => object.erase(),
             Self::Scheduling(object) => object.erase(),
             Self::NavigatorUAData(object) => object.erase(),
             Self::PluginArray(object) => object.erase(),
@@ -744,6 +746,12 @@ impl<'gc> From<Gc<'gc, crate::WakeLock>> for ObjectRef<'gc> {
 impl<'gc> From<Gc<'gc, crate::Permissions>> for ObjectRef<'gc> {
     fn from(object: Gc<'gc, crate::Permissions>) -> Self {
         Self::Permissions(object)
+    }
+}
+
+impl<'gc> From<Gc<'gc, crate::StorageManager>> for ObjectRef<'gc> {
+    fn from(object: Gc<'gc, crate::StorageManager>) -> Self {
+        Self::StorageManager(object)
     }
 }
 
@@ -1240,6 +1248,7 @@ pub enum ObjectRoot {
     GeolocationPositionError(Persistent<crate::GeolocationPositionError>),
     WakeLock(Persistent<crate::WakeLock>),
     Permissions(Persistent<crate::Permissions>),
+    StorageManager(Persistent<crate::StorageManager>),
     Scheduling(Persistent<crate::Scheduling>),
     NavigatorUAData(Persistent<crate::NavigatorUAData>),
     PluginArray(Persistent<crate::PluginArray>),
@@ -1354,6 +1363,7 @@ impl ObjectRoot {
             }
             Self::WakeLock(root) => ObjectRef::WakeLock(root.get(cx)),
             Self::Permissions(root) => ObjectRef::Permissions(root.get(cx)),
+            Self::StorageManager(root) => ObjectRef::StorageManager(root.get(cx)),
             Self::Scheduling(root) => ObjectRef::Scheduling(root.get(cx)),
             Self::NavigatorUAData(root) => ObjectRef::NavigatorUAData(root.get(cx)),
             Self::PluginArray(root) => ObjectRef::PluginArray(root.get(cx)),
@@ -2819,6 +2829,7 @@ impl<'gc> Cx<'_, 'gc> {
             }
             ObjectRef::WakeLock(wake_lock) => self.wake_lock_wrapper_edge(wake_lock),
             ObjectRef::Permissions(permissions) => self.permissions_wrapper_edge(permissions),
+            ObjectRef::StorageManager(storage) => self.storage_manager_wrapper_edge(storage),
             ObjectRef::Scheduling(scheduling) => self.scheduling_wrapper_edge(scheduling),
             ObjectRef::NavigatorUAData(data) => self.user_agent_data_wrapper_edge(data),
             ObjectRef::PluginArray(array) => self.plugin_array_wrapper_edge(array),
@@ -2977,6 +2988,9 @@ impl<'gc> Cx<'_, 'gc> {
             }
             ObjectRef::Permissions(permissions) => {
                 ObjectRoot::Permissions(Persistent::new(self.gc, permissions))
+            }
+            ObjectRef::StorageManager(storage) => {
+                ObjectRoot::StorageManager(Persistent::new(self.gc, storage))
             }
             ObjectRef::Scheduling(scheduling) => {
                 ObjectRoot::Scheduling(Persistent::new(self.gc, scheduling))

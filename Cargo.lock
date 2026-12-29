@@ -2869,6 +2869,7 @@ version = "0.0.1"
 dependencies = [
  "base",
  "crossbeam-channel",
+ "ipc",
  "protocol",
  "sha2",
  "site",

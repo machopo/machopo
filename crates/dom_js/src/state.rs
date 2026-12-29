@@ -206,6 +206,7 @@ pub(crate) struct HostServices {
     pub(crate) storage_host: Option<Box<dyn dom_api::StorageHost>>,
     pub(crate) cookie_host: Option<Box<dyn dom_api::CookieHost>>,
     pub(crate) indexed_db: crate::indexed_db::IdbState,
+    pub(crate) storage_estimate_sink: Option<dom_api::StorageEstimateSink>,
     pub(crate) blob_reads: RemoteBlobState,
     pub(crate) stream_sink: Option<std::rc::Rc<dyn dom_api::StreamSink>>,
     pub(crate) streams: crate::streams::StreamsCache,

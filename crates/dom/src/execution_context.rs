@@ -91,6 +91,9 @@ pub struct ExecutionContext {
     /// Its `Notification.requestPermission()` calls not answered yet
     /// (`notification`).
     pub(crate) notification_requests: Member<HeapVector<crate::NotificationPermissionRequest>>,
+    /// Its `navigator.storage.estimate()`s not answered yet
+    /// (`storage_manager`): each one's request's number, and its promise's.
+    pub(crate) storage_estimates: LocalExternal<Cell<Vec<crate::storage_manager::AskedEstimate>>>,
     /// Its media elements that have a player, or something to come of them
     /// (`media`): weak but for those.
     pub(crate) media: Member<HeapVector<crate::media::MediaRef>>,
@@ -165,6 +168,7 @@ impl<'gc> Cx<'_, 'gc> {
                 kept_broadcast_channels: None,
                 permission_statuses: None,
                 notification_requests: None,
+                storage_estimates: LocalExternal::new(Cell::new(Vec::new())),
                 media: None,
                 media_source_urls: None,
                 indexed_db: None,

@@ -3856,6 +3856,25 @@ pub(crate) fn resolve_promise_bool(scope: &mut Scope<'_, '_, '_>, promise: u64, 
     resolver.resolve(scope, val.into());
 }
 
+/// The DOM's pending promise numbered `promise` resolved with a new object
+/// with `members`, a dictionary's.
+pub(crate) fn resolve_promise_with_dictionary(
+    scope: &mut Scope<'_, '_, '_>,
+    promise: u64,
+    members: Vec<(&'static str, dom_api::typed::DictValue)>,
+) {
+    if crate::listeners::stopped(scope.scope()) {
+        return;
+    }
+    let Some(resolver) = scope.state_mut().0.when_defined.remove(&promise) else {
+        return;
+    };
+    let scope = scope.scope();
+    let resolver = v8::Local::new(scope, resolver);
+    let object = dictionary(scope, members);
+    resolver.resolve(scope, object);
+}
+
 pub(crate) fn settle_promises(
     scope: &mut Scope<'_, '_, '_>,
     promises: &[u64],
@@ -4391,6 +4410,7 @@ pub(crate) fn wrap_new_object<'gc, 's, N: WrapsNew<'s>>(
         ObjectRef::GeolocationPositionError(error) => no_gc.wrap(cx.gc, wrapper, error),
         ObjectRef::WakeLock(wake_lock) => no_gc.wrap(cx.gc, wrapper, wake_lock),
         ObjectRef::Permissions(permissions) => no_gc.wrap(cx.gc, wrapper, permissions),
+        ObjectRef::StorageManager(storage) => no_gc.wrap(cx.gc, wrapper, storage),
         ObjectRef::Scheduling(scheduling) => no_gc.wrap(cx.gc, wrapper, scheduling),
         ObjectRef::NavigatorUAData(data) => no_gc.wrap(cx.gc, wrapper, data),
         ObjectRef::PluginArray(array) => no_gc.wrap(cx.gc, wrapper, array),

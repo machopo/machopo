@@ -2786,6 +2786,11 @@ impl WorkerRuntime {
                 }),
             )
         });
+        let storage_estimate_sink = crate::storage_estimate::sink(
+            to_browser.clone(),
+            scheduler.clone(),
+            Some((worker_token, loader)),
+        );
         engine.bind_hosts(dom_api::WorkerHostBundle {
             common: dom_api::CommonThreadHosts {
                 port_waker: Some(scheduler.worker_port_waker(worker_token)),
@@ -2809,6 +2814,7 @@ impl WorkerRuntime {
                 worker_host: Some(workers.host()),
                 indexed_db_sink: Some(crate::blob::RendererIndexedDbSink::boxed(&idb_throttle)),
                 indexed_db_ids: Some(blob_transport.indexed_db_ids()),
+                storage_estimate_sink: Some(storage_estimate_sink),
                 stream_sink: Some(crate::blob::RendererStreamSink::boxed(
                     &blob_readers,
                     &fetch_streams,
@@ -3652,6 +3658,11 @@ impl WorkerRuntime {
                         let adopted = crate::blob::adopt_idb_client_event(Some(&transport), event);
                         engine.indexed_db_event(adopted);
                     }
+                    RendererMsg::StorageEstimate {
+                        request_id,
+                        estimate,
+                        ..
+                    } => engine.storage_estimate(request_id, estimate),
                     RendererMsg::WebSocket { event, .. } => {
                         for (socket_id, ev) in websockets.borrow_mut().on_client_event(event) {
                             engine.queue_websocket_event(socket_id, ev);
@@ -3692,15 +3703,8 @@ impl WorkerRuntime {
                     // have come, after what is queued.
                     RendererMsg::RequestFailed { id, .. } => {
                         idb_throttle.borrow_mut().on_request_failed(id);
-                        // An IndexedDB request's is in the engine's table.
-                        let failure = engine
-                            .indexed_db_request_failure(id)
-                            .map(|event| RendererMsg::IndexedDb {
-                                worker: Some(worker_token),
-                                scope_id: 0,
-                                event,
-                            })
-                            .or_else(|| {
+                        let failure =
+                            engine_request_failure(id, worker_token, engine).or_else(|| {
                                 worker_request_failure(
                                     id,
                                     worker_token,
@@ -3721,6 +3725,30 @@ impl WorkerRuntime {
         }
         failed
     }
+}
+
+/// What tells `engine` its request `id`, of a kind in its own tables, failed;
+/// none if it waits on no such one.
+fn engine_request_failure(
+    id: u64,
+    worker_token: WorkerToken,
+    engine: &mut dyn WorkerEngine,
+) -> Option<RendererMsg> {
+    let worker = Some(worker_token);
+    if let Some(event) = engine.indexed_db_request_failure(id) {
+        return Some(RendererMsg::IndexedDb {
+            worker,
+            scope_id: 0,
+            event,
+        });
+    }
+    engine
+        .awaits_storage_estimate(id)
+        .then_some(RendererMsg::StorageEstimate {
+            request_id: id,
+            worker,
+            estimate: None,
+        })
 }
 
 /// A redirect of a worker's load `request_id` to `url`, which its thread
@@ -4569,6 +4597,44 @@ mod tests {
             outside.tell();
             assert!(sent().is_none(), "once");
         }
+    }
+
+    /// A request that failed is found in the engine's tables: an IndexedDB
+    /// one's failure, or an `estimate()`'s with nothing told.
+    #[test]
+    fn a_workers_engines_request_fails_as_its_kind_does() {
+        use protocol::indexed_db::IdbClientEvent;
+
+        /// Waits on IndexedDB's 1 and an `estimate()`'s 2.
+        struct Waiting;
+        impl WorkerEngine for Waiting {
+            idle_engine!();
+            fn indexed_db_request_failure(&mut self, id: u64) -> Option<IdbClientEvent> {
+                (id == 1).then_some(IdbClientEvent::DeleteSuccess {
+                    request_id: id,
+                    old_version: 1,
+                })
+            }
+            fn awaits_storage_estimate(&mut self, id: u64) -> bool {
+                id == 2
+            }
+        }
+
+        let token = WorkerToken::Dedicated(DedicatedWorkerToken([3; 16]));
+        let failure = |id| engine_request_failure(id, token, &mut Waiting);
+        assert!(matches!(
+            failure(1),
+            Some(RendererMsg::IndexedDb { worker: Some(to), .. }) if to == token
+        ));
+        assert!(matches!(
+            failure(2),
+            Some(RendererMsg::StorageEstimate {
+                request_id: 2,
+                worker: Some(to),
+                estimate: None,
+            }) if to == token
+        ));
+        assert!(failure(3).is_none());
     }
 
     /// A worker's `fetch()` whose request isn't sent fails as one the

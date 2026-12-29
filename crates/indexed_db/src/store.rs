@@ -20,6 +20,7 @@ use sql::rusqlite::{
     Connection, ErrorCode, MAIN_DB, OpenFlags, OptionalExtension, params, params_from_iter,
 };
 
+use crate::pages::PageCounts;
 use crate::{
     BlobInput, CursorEntry, CursorId, DbInstanceId, IdbError, IndexBackfillEntry, IndexKeys,
     MAX_CURSORS_PER_TRANSACTION, QuerySource, RecordEntry, RecordInput, StoredBlobRef, StoredValue,
@@ -144,6 +145,7 @@ pub(crate) fn read_readonly_header(
 #[derive(Debug)]
 pub(crate) enum OpenStoreError {
     NewerSchema(String),
+    DiskFull,
     Failed(String),
 }
 
@@ -164,6 +166,9 @@ impl From<IdbError> for StoreError {
 fn map_sqlite_err(err: sql::rusqlite::Error) -> StoreError {
     if sql::is_corrupt(&err) {
         return StoreError::Corrupt(err.to_string());
+    }
+    if sql::is_disk_full(&err) {
+        return StoreError::Idb(IdbError::DiskFull);
     }
     if matches!(
         err,
@@ -204,6 +209,8 @@ pub(crate) struct SchemaLimits {
     pub(crate) max_object_stores: usize,
     pub(crate) max_indexes_per_store: usize,
     pub(crate) max_metadata_wire_bytes: usize,
+    /// [`crate::IndexedDbLimits::max_database_pages`].
+    pub(crate) max_pages: Option<u32>,
 }
 
 impl Default for SchemaLimits {
@@ -212,6 +219,7 @@ impl Default for SchemaLimits {
             max_object_stores: MAX_IDB_OBJECT_STORES,
             max_indexes_per_store: MAX_IDB_INDEXES_PER_STORE,
             max_metadata_wire_bytes: MAX_IDB_METADATA_WIRE_BYTES,
+            max_pages: None,
         }
     }
 }
@@ -576,6 +584,11 @@ impl DatabaseStore {
         schema_limits: SchemaLimits,
     ) -> Result<Self, OpenStoreError> {
         let mut db = Database::open(dir, filename).map_err(map_open_err)?;
+        if let Some(pages) = schema_limits.max_pages {
+            db.connection()
+                .pragma_update_and_check(None, "max_page_count", pages, |_| Ok(()))
+                .map_err(|err| map_open_err(err.into()))?;
+        }
         db.migrate(DB_MIGRATIONS).map_err(map_open_err)?;
         let encoded_name = name.encode_sortable();
 
@@ -598,7 +611,7 @@ impl DatabaseStore {
                          VALUES (1, ?1, ?2, 0, 1, 1, 1)",
                         params![storage_key, encoded_name],
                     )
-                    .map_err(|err| OpenStoreError::Failed(err.to_string()))?;
+                    .map_err(|err| map_open_err(err.into()))?;
             }
             Some((disk_sk, disk_name)) => {
                 if disk_sk != storage_key || disk_name != encoded_name {
@@ -635,6 +648,15 @@ impl DatabaseStore {
 
     pub(crate) fn committed_version(&self) -> u64 {
         self.committed_version
+    }
+
+    /// How much of its file it uses; `None` if SQLite can't say.
+    pub(crate) fn page_counts(&mut self) -> Option<PageCounts> {
+        PageCounts::of(self.db.connection())
+            .inspect_err(
+                |err| tracing::warn!(%err, "failed to count an IndexedDB database's pages"),
+            )
+            .ok()
     }
 
     pub(crate) fn next_blob_number(&self) -> i64 {
@@ -810,11 +832,20 @@ impl DatabaseStore {
         Ok(())
     }
 
+    /// Whether SQLite has ended the write transaction by itself, and undone
+    /// it, as it may when the disk is full or fails it: what is written from
+    /// here on would be a transaction of its own, kept.
+    pub(crate) fn write_was_undone(&mut self) -> bool {
+        self.db.connection().is_autocommit()
+    }
+
     pub(crate) fn rollback_write(&mut self) -> Result<(), StoreError> {
-        self.db
-            .connection()
-            .execute_batch("ROLLBACK;")
-            .map_err(map_sqlite_err)?;
+        if !self.write_was_undone() {
+            self.db
+                .connection()
+                .execute_batch("ROLLBACK;")
+                .map_err(map_sqlite_err)?;
+        }
         self.reload_metadata()?;
         self.committed_version = self.working_version;
         Ok(())
@@ -2570,6 +2601,7 @@ fn decode_stored_key(bytes: Vec<u8>) -> Result<EncodedIdbKey, StoreError> {
 fn map_open_err(err: sql::Error) -> OpenStoreError {
     match err {
         sql::Error::Newer { .. } => OpenStoreError::NewerSchema(err.to_string()),
+        other if other.is_disk_full() => OpenStoreError::DiskFull,
         other => OpenStoreError::Failed(other.to_string()),
     }
 }

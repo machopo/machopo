@@ -279,3 +279,43 @@ fn a_schema_that_fails_is_none() {
         .unwrap();
     assert_eq!(count(&mut db), 0);
 }
+
+/// SQLite's and the system's words for a full disk are one, and other
+/// errors aren't it.
+#[test]
+fn a_full_disk_is_known_from_the_error() {
+    let mut db = Database::open(None, "Full").unwrap();
+    db.migrate(&SCHEMA).unwrap();
+    db.connection()
+        .pragma_update_and_check(None, "max_page_count", 10, |_| Ok(()))
+        .unwrap();
+    let add = |db: &mut Database, bytes: usize| {
+        db.connection()
+            .execute(
+                "INSERT INTO kv (k, v) VALUES (?1, ?2)",
+                ("a", "v".repeat(bytes)),
+            )
+            .unwrap_err()
+    };
+    let full = add(&mut db, 1_000_000);
+    assert!(sql::is_disk_full(&full), "{full}");
+    assert!(Error::from(full).is_disk_full());
+    db.connection()
+        .execute("INSERT INTO kv (k, v) VALUES ('a', '1')", [])
+        .unwrap();
+    let there_already = add(&mut db, 1);
+    assert!(!sql::is_disk_full(&there_already));
+    assert!(!Error::from(there_already).is_disk_full());
+
+    let of_the_system = |kind: std::io::ErrorKind| Error::Io {
+        path: PathBuf::from("Full"),
+        error: kind.into(),
+    };
+    assert!(of_the_system(std::io::ErrorKind::StorageFull).is_disk_full());
+    assert!(!of_the_system(std::io::ErrorKind::NotFound).is_disk_full());
+    let newer = Error::Newer {
+        version: 2,
+        known: 1,
+    };
+    assert!(!newer.is_disk_full());
+}

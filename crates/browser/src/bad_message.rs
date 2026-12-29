@@ -380,8 +380,8 @@ impl BadMessageReason {
                 note: "subresource/worker loader never constructs Document/Iframe destination or Navigate mode",
             },
             Self::UnknownLoader => BadMessageGuard::SenderChecked {
-                check: "renderer checks non-zero document loader on every subresource, worker, cookie, blob URL, EventSource, WebSocket, BroadcastChannel, and DevTools refetch path (failing locally when absent); browser Loaders::params never removes document loaders while the process lives",
-                test: "crates/browser/tests/it/bad_messages.rs; crates/renderer/src/worker_thread.rs; crates/renderer/src/render_thread/documents.rs",
+                check: "renderer checks non-zero document loader on every subresource, worker, cookie, blob URL, EventSource, WebSocket, BroadcastChannel, storage estimate, and DevTools refetch path (failing locally when absent); browser Loaders::params never removes document loaders while the process lives",
+                test: "crates/browser/tests/it/bad_messages.rs; crates/renderer/src/worker_thread.rs; crates/renderer/src/render_thread/documents.rs; crates/renderer/src/storage_estimate.rs",
             },
             Self::WorkerLoaderMismatch => BadMessageGuard::CompromisedOnly {
                 note: "each worker thread holds only its own browser-assigned loader id",

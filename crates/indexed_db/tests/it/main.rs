@@ -30,7 +30,10 @@ use protocol::indexed_db::{
 use site::StorageKey;
 use url::Url;
 
+mod disk_full;
 mod replies;
+mod shrink;
+mod usage;
 
 /// A path of its own, not made yet: the engine makes it as it needs it.
 struct TempDir(base::ScopedTempDir);

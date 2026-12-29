@@ -3191,6 +3191,10 @@ impl<'s, K: InfoKind<'s>> OpFront for InfoOp<'_, 's, K> {
         self.caches.hosts.indexed_db.send(request);
     }
 
+    fn ask_storage_estimate(&mut self, loader: Option<u64>) -> Option<u64> {
+        self.caches.hosts.storage_estimate_sink.as_ref()?(loader)
+    }
+
     fn start_remote_blob_read(
         &mut self,
         handle: dom::RemoteBlob,

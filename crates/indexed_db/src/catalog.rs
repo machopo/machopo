@@ -13,6 +13,8 @@ use sha2::{Digest, Sha256};
 use sql::Database;
 use sql::rusqlite::{Connection, OpenFlags, params};
 
+use crate::IdbError;
+use crate::shrink::COPY_SUFFIX;
 use crate::store::{DB_SCHEMA_VERSION, read_readonly_header};
 
 const CATALOG_NAME: &str = "Catalog";
@@ -59,14 +61,15 @@ pub(crate) fn retired_filename_for(filename: &str, generation: u64) -> String {
     format!("{stem}{DELETED_MARKER}{generation}{DB_FILE_SUFFIX}")
 }
 
-/// Removes leftover `db-*.deleted-*.sqlite*` files left behind in `dir` after
-/// an unclean shutdown.
-pub(crate) fn sweep_retired_files(dir: &Path) {
+/// Removes what an unclean shutdown left in `dir`: deleted databases kept for
+/// their blobs (`db-*.deleted-*.sqlite*`), and copies being made of others
+/// ([`crate::shrink`]).
+pub(crate) fn sweep_leftover_files(dir: &Path) {
     let entries = match std::fs::read_dir(dir) {
         Ok(entries) => entries,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return,
         Err(err) => {
-            tracing::warn!(dir = %dir.display(), %err, "failed to scan IndexedDB directory for retired files");
+            tracing::warn!(dir = %dir.display(), %err, "failed to scan IndexedDB directory for leftover files");
             return;
         }
     };
@@ -75,14 +78,14 @@ pub(crate) fn sweep_retired_files(dir: &Path) {
         let Some(name) = name_os.to_str() else {
             continue;
         };
-        if !is_retired_artifact(name) {
+        if !is_retired_artifact(name) && !is_shrunk_copy(name) {
             continue;
         }
         let path = entry.path();
         if let Err(err) = std::fs::remove_file(&path)
             && err.kind() != std::io::ErrorKind::NotFound
         {
-            tracing::warn!(path = %path.display(), %err, "failed to remove retired IndexedDB artifact");
+            tracing::warn!(path = %path.display(), %err, "failed to remove leftover IndexedDB file");
         }
     }
 }
@@ -95,6 +98,13 @@ fn is_retired_artifact(name: &str) -> bool {
         return false;
     };
     after.contains(DB_FILE_SUFFIX)
+}
+
+/// A copy, or its journal.
+fn is_shrunk_copy(name: &str) -> bool {
+    name.strip_prefix(DB_FILE_PREFIX)
+        .and_then(|rest| rest.split_once(DB_FILE_SUFFIX))
+        .is_some_and(|(_, after)| after.starts_with(COPY_SUFFIX))
 }
 
 /// Removes a database file's rollback journal if present, ignoring `NotFound`.
@@ -127,16 +137,18 @@ pub(crate) fn remove_db_files(dir: &Path, filename: &str) -> Result<(), std::io:
 #[derive(Debug)]
 pub(crate) enum CatalogError {
     NewerSchema { version: u32, known: u32 },
+    DiskFull,
     Failed(String),
 }
 
-impl CatalogError {
-    pub(crate) fn into_message(self) -> String {
-        match self {
-            Self::NewerSchema { version, known } => {
-                format!("IndexedDB catalog schema version {version} is newer than known {known}")
-            }
-            Self::Failed(msg) => msg,
+impl From<CatalogError> for IdbError {
+    fn from(err: CatalogError) -> Self {
+        match err {
+            CatalogError::NewerSchema { version, known } => Self::Unknown(format!(
+                "IndexedDB catalog schema version {version} is newer than known {known}"
+            )),
+            CatalogError::DiskFull => Self::DiskFull,
+            CatalogError::Failed(msg) => Self::Unknown(msg),
         }
     }
 }
@@ -145,6 +157,7 @@ impl From<sql::Error> for CatalogError {
     fn from(err: sql::Error) -> Self {
         match err {
             sql::Error::Newer { version, known } => Self::NewerSchema { version, known },
+            full if full.is_disk_full() => Self::DiskFull,
             other => Self::Failed(other.to_string()),
         }
     }
@@ -161,8 +174,10 @@ impl Catalog {
     /// existing `db-*.sqlite` files when `Catalog` starts at schema version 0
     /// (first run, manual removal, or `.corrupt` recovery).
     pub(crate) fn open(dir: &Path) -> Result<Self, CatalogError> {
-        std::fs::create_dir_all(dir)
-            .map_err(|err| CatalogError::Failed(format!("{}: {err}", dir.display())))?;
+        std::fs::create_dir_all(dir).map_err(|error| sql::Error::Io {
+            path: dir.to_path_buf(),
+            error,
+        })?;
         let mut db = Database::open(Some(dir), CATALOG_NAME)?;
         let was_empty = db.version()? == 0;
         db.migrate(CATALOG_MIGRATIONS)?;
@@ -187,7 +202,7 @@ impl Catalog {
                     attempt = 1;
                     self.recover_corrupt(&err)?;
                 }
-                Err(err) => return Err(CatalogError::Failed(err.to_string())),
+                Err(err) => return Err(sql::Error::from(err).into()),
             }
         }
     }
@@ -223,6 +238,30 @@ impl Catalog {
         Ok(out)
     }
 
+    /// The files of `storage_key`'s databases.
+    pub(crate) fn filenames(&mut self, storage_key: &str) -> Result<Vec<String>, CatalogError> {
+        let mut attempt = 0_u8;
+        loop {
+            match self.filenames_once(storage_key) {
+                Ok(filenames) => return Ok(filenames),
+                Err(err) if attempt == 0 && sql::is_corrupt(&err) => {
+                    attempt = 1;
+                    self.recover_corrupt(&err)?;
+                }
+                Err(err) => return Err(sql::Error::from(err).into()),
+            }
+        }
+    }
+
+    fn filenames_once(&mut self, storage_key: &str) -> Result<Vec<String>, sql::rusqlite::Error> {
+        let mut stmt = self
+            .db
+            .connection()
+            .prepare_cached("SELECT filename FROM databases WHERE storage_key = ?1")?;
+        let rows = stmt.query_map(params![storage_key], |row| row.get::<_, String>(0))?;
+        rows.collect()
+    }
+
     /// Inserts or updates a committed database's catalog entry.
     pub(crate) fn upsert(
         &mut self,
@@ -249,7 +288,7 @@ impl Catalog {
                     attempt = 1;
                     self.recover_corrupt(&err)?;
                 }
-                Err(err) => return Err(CatalogError::Failed(err.to_string())),
+                Err(err) => return Err(sql::Error::from(err).into()),
             }
         }
     }
@@ -272,7 +311,7 @@ impl Catalog {
                     attempt = 1;
                     self.recover_corrupt(&err)?;
                 }
-                Err(err) => return Err(CatalogError::Failed(err.to_string())),
+                Err(err) => return Err(sql::Error::from(err).into()),
             }
         }
     }
@@ -291,7 +330,7 @@ impl Catalog {
                     attempt = 1;
                     self.recover_corrupt(&err)?;
                 }
-                Err(err) => return Err(CatalogError::Failed(err.to_string())),
+                Err(err) => return Err(sql::Error::from(err).into()),
             }
         }
     }

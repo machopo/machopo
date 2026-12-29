@@ -13103,6 +13103,7 @@ impl WebContents {
             | RendererHostMsg::ChangeStorage { .. }
             | RendererHostMsg::ForgetStorageAreas
             | RendererHostMsg::IndexedDb(_)
+            | RendererHostMsg::EstimateStorage { .. }
             | RendererHostMsg::Blob(_)
             | RendererHostMsg::WebSocket(_)
             | RendererHostMsg::BroadcastChannel(_)

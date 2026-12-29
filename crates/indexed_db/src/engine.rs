@@ -5,6 +5,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
+use std::time::Instant;
 
 use protocol::blob::BlobError;
 use protocol::indexed_db::{
@@ -15,8 +16,10 @@ use site::StorageKey;
 
 use crate::catalog::{
     Catalog, filename_for, remove_db_files, remove_journal_file, retired_filename_for,
-    sweep_retired_files,
+    sweep_leftover_files,
 };
+use crate::pages::PageCounts;
+use crate::shrink::{SHRINK_DELAY, Shrink, ShrinkJob, shrink};
 use crate::store::{
     CursorState, DatabaseStore, OpenStoreError, SchemaLimits, StoreError, open_retired_readonly,
     read_sqlite_blob_chunk,
@@ -244,6 +247,14 @@ struct BlobInstance {
     location: InstanceLocation,
 }
 
+impl BlobInstance {
+    /// Whether a page holds one of its blobs, or one let go of still has its
+    /// row.
+    fn is_held(&self) -> bool {
+        !self.state.active.is_empty() || !self.state.pending_gc.is_empty()
+    }
+}
+
 fn record_op_blobs(
     blob_instances: &mut HashMap<DbInstanceId, BlobInstance>,
     instance_id: DbInstanceId,
@@ -292,6 +303,10 @@ struct DbSlot<R> {
     active_tx: ActiveTx<R>,
     pending_txs: VecDeque<TxState<R>>,
     last_used: u64,
+    /// When to shrink its file: idle since, and enough of it free.
+    shrink_at: Option<Instant>,
+    /// Its file being shrunk: no store till that ends.
+    shrink: Option<Shrink>,
 }
 
 impl<R> DbSlot<R> {
@@ -307,6 +322,8 @@ impl<R> DbSlot<R> {
             active_tx: ActiveTx::None,
             pending_txs: VecDeque::new(),
             last_used,
+            shrink_at: None,
+            shrink: None,
         }
     }
 
@@ -316,6 +333,7 @@ impl<R> DbSlot<R> {
             && self.active_upgrade.is_none()
             && matches!(self.active_tx, ActiveTx::None)
             && self.pending_txs.is_empty()
+            && self.shrink.is_none()
     }
 }
 
@@ -361,7 +379,7 @@ impl<R: Reply> IndexedDbEngine<R> {
     #[must_use]
     pub fn with_limits(dir: Option<PathBuf>, limits: IndexedDbLimits) -> Self {
         if let Some(dir) = dir.as_deref() {
-            sweep_retired_files(dir);
+            sweep_leftover_files(dir);
         }
         Self {
             dir,
@@ -458,6 +476,7 @@ impl<R: Reply> IndexedDbEngine<R> {
             max_object_stores: self.limits.max_object_stores,
             max_indexes_per_store: self.limits.max_indexes_per_store,
             max_metadata_wire_bytes: self.limits.max_metadata_wire_bytes,
+            max_pages: self.limits.max_database_pages,
         }
     }
 
@@ -678,6 +697,9 @@ impl<R: Reply> IndexedDbEngine<R> {
                 let filename = filename.clone();
                 if self.dbs.contains_key(&db_key) {
                     let _ = self.try_flush_pending_gc(&db_key);
+                    // What it held may have been all that kept its file from
+                    // being shrunk.
+                    self.finalize_if_idle(&db_key);
                     return;
                 }
                 if has_pending
@@ -745,9 +767,7 @@ impl<R: Reply> IndexedDbEngine<R> {
                 Ok(Vec::new())
             } else {
                 match self.ensure_catalog() {
-                    Ok(Some(catalog)) => catalog
-                        .list(&sk)
-                        .map_err(|err| IdbError::Unknown(err.into_message())),
+                    Ok(Some(catalog)) => catalog.list(&sk).map_err(IdbError::from),
                     Ok(None) => Ok(Vec::new()),
                     Err(err) => Err(err),
                 }
@@ -780,6 +800,99 @@ impl<R: Reply> IndexedDbEngine<R> {
             request,
             IdbEvent::DatabasesResult { request_id, result },
         );
+    }
+
+    /// The bytes `storage_key`'s databases take (Chromium's
+    /// `DatabaseConnection::GetSize`): the pages in use, so that what a page
+    /// deletes is off it at once. The ones not open aren't opened for it.
+    pub fn usage(&mut self, storage_key: &StorageKey) -> u64 {
+        let Some(sk) = storage_key.serialize() else {
+            return 0;
+        };
+        let mut bytes = 0_u64;
+        let mut open = HashSet::new();
+        for (db_key, slot) in &mut self.dbs {
+            if db_key.storage_key == sk
+                && let Some(store) = slot.store.as_mut()
+            {
+                bytes = bytes.saturating_add(store.page_counts().map_or(0, PageCounts::used_bytes));
+                open.insert(slot.filename.clone());
+            }
+        }
+        let Some(dir) = self.dir.clone().filter(|dir| dir.exists()) else {
+            return bytes;
+        };
+        let filenames = match self.ensure_catalog() {
+            Ok(Some(catalog)) => catalog.filenames(&sk).unwrap_or_else(|err| {
+                tracing::warn!(?err, "failed to list a site's IndexedDB files");
+                Vec::new()
+            }),
+            Ok(None) | Err(_) => Vec::new(),
+        };
+        for filename in filenames {
+            if open.contains(&filename) {
+                continue;
+            }
+            match PageCounts::of_closed(&dir.join(&filename)) {
+                Ok(counts) => {
+                    bytes = bytes.saturating_add(counts.map_or(0, PageCounts::used_bytes));
+                }
+                Err(err) => {
+                    tracing::debug!(%filename, %err, "an IndexedDB file whose size can't be read");
+                }
+            }
+        }
+        bytes
+    }
+
+    /// When [`Self::start_shrink`] next has something to do; `None` while a
+    /// database is being shrunk, and while none is to be.
+    #[must_use]
+    pub fn next_shrink_at(&self) -> Option<Instant> {
+        if self.dbs.values().any(|slot| slot.shrink.is_some()) {
+            return None;
+        }
+        self.dbs.values().filter_map(|slot| slot.shrink_at).min()
+    }
+
+    /// Starts writing anew the file of a database closed for a while, if a
+    /// third of it is free, and none is being written already: the job is to
+    /// be run on another thread, and [`Self::finish_shrink`] called after.
+    /// Until then its database waits, and the others don't. A job must be run
+    /// or dropped before the engine is, which waits for it.
+    pub fn start_shrink(&mut self, now: Instant) -> Option<ShrinkJob> {
+        if self.next_shrink_at()? > now {
+            return None;
+        }
+        let dir = self.dir.as_deref()?;
+        let slot = self
+            .dbs
+            .values_mut()
+            .filter(|slot| slot.shrink_at.is_some())
+            .min_by_key(|slot| slot.shrink_at)?;
+        slot.shrink_at = None;
+        // Closed first: a connection locks its file.
+        let used = slot.store.take()?.page_counts()?.used_bytes();
+        let (shrink, job) = shrink(dir, &slot.filename, used);
+        slot.shrink = Some(shrink);
+        Some(job)
+    }
+
+    /// Puts what a job of [`Self::start_shrink`] wrote in its database's
+    /// place, if it wrote it, and does what waited for that database.
+    pub fn finish_shrink(&mut self, out: &mut Vec<TargetedEvent<R>>) {
+        let ended = self.dbs.iter_mut().find_map(|(db_key, slot)| {
+            let copied = slot.shrink.as_ref()?.ended()?;
+            Some((db_key.clone(), slot.shrink.take()?, copied))
+        });
+        let Some((db_key, shrink, copied)) = ended else {
+            return;
+        };
+        if copied && let Err(err) = shrink.replace() {
+            tracing::warn!(%err, "failed to replace an IndexedDB file with its shrunk copy");
+        }
+        drop(shrink);
+        self.pump_db(&db_key, out);
     }
 
     pub fn open_database(
@@ -1378,8 +1491,10 @@ impl<R: Reply> IndexedDbEngine<R> {
                 };
                 answer(out, req.client, req.reply, event);
             }
-            // Drop the SQLite handle strictly before unlinking the file.
+            // Drop the SQLite handle strictly before unlinking the file, one
+            // shrinking it included.
             drop(slot.store.take());
+            drop(slot.shrink.take());
         }
 
         // 2. Evicted-but-live blob instances whose database slot was LRU-evicted.
@@ -2026,16 +2141,27 @@ impl<R: Reply> IndexedDbEngine<R> {
                                     break;
                                 }
                             }
-                            Err(StoreError::Idb(err)) => answer(
-                                out,
-                                tx.client,
-                                reply,
-                                IdbEvent::OpResult {
-                                    transaction_id: tx.transaction_id,
-                                    request_id,
-                                    result: Err(err),
-                                },
-                            ),
+                            Err(StoreError::Idb(err)) => {
+                                // A transaction is kept whole or not at all:
+                                // after a write there was no room for, nothing
+                                // of it may be, whatever the page makes of the
+                                // request's error.
+                                let undone = err == IdbError::DiskFull || store.write_was_undone();
+                                answer(
+                                    out,
+                                    tx.client,
+                                    reply,
+                                    IdbEvent::OpResult {
+                                        transaction_id: tx.transaction_id,
+                                        request_id,
+                                        result: Err(err.clone()),
+                                    },
+                                );
+                                if undone {
+                                    outcome = Finish::Abort(err);
+                                    break;
+                                }
+                            }
                             // The transaction's abort, as the database is
                             // razed, answers it with the rest.
                             Err(StoreError::Corrupt(msg)) => {
@@ -2121,7 +2247,7 @@ impl<R: Reply> IndexedDbEngine<R> {
                     &filename,
                 )
             {
-                tracing::warn!(error = %err.into_message(), "failed to update IndexedDB catalog after upgrade commit");
+                tracing::warn!(error = ?err, "failed to update IndexedDB catalog after upgrade commit");
             }
             let event = IdbEvent::TransactionComplete {
                 transaction_id: tx.transaction_id,
@@ -2280,11 +2406,12 @@ impl<R: Reply> IndexedDbEngine<R> {
         db_key: &DbKey,
         out: &mut Vec<TargetedEvent<R>>,
     ) -> bool {
-        let is_upgrade_active = self
-            .dbs
-            .get(db_key)
-            .is_none_or(|slot| slot.active_upgrade.is_some() || slot.connection_queue.is_empty());
-        if is_upgrade_active {
+        let must_wait = self.dbs.get(db_key).is_none_or(|slot| {
+            slot.active_upgrade.is_some()
+                || slot.shrink.is_some()
+                || slot.connection_queue.is_empty()
+        });
+        if must_wait {
             return false;
         }
 
@@ -2787,9 +2914,8 @@ impl<R: Reply> IndexedDbEngine<R> {
         };
         if self.catalog.is_none() {
             let catalog = Catalog::open(dir).map_err(|err| {
-                let msg = err.into_message();
-                tracing::warn!(%msg, "failed to open IndexedDB catalog");
-                IdbError::Unknown(msg)
+                tracing::warn!(?err, "failed to open IndexedDB catalog");
+                IdbError::from(err)
             })?;
             self.catalog = Some(catalog);
         }
@@ -2819,9 +2945,7 @@ impl<R: Reply> IndexedDbEngine<R> {
             }
             if dir.exists() {
                 match self.ensure_catalog()? {
-                    Some(catalog) => catalog
-                        .list(&db_key.storage_key)
-                        .map_err(|err| IdbError::Unknown(err.into_message()))?,
+                    Some(catalog) => catalog.list(&db_key.storage_key).map_err(IdbError::from)?,
                     None => Vec::new(),
                 }
             } else {
@@ -2906,6 +3030,7 @@ impl<R: Reply> IndexedDbEngine<R> {
                         tracing::warn!(%filename, %msg, "failed to open IndexedDB database");
                         IdbError::Unknown(msg)
                     }
+                    OpenStoreError::DiskFull => IdbError::DiskFull,
                 })?;
         let committed = store.committed_version();
         let existing_instance_id = self.dbs.get(db_key).map(|slot| slot.instance_id);
@@ -3042,7 +3167,7 @@ impl<R: Reply> IndexedDbEngine<R> {
                 if let Ok(Some(catalog)) = self.ensure_catalog() {
                     catalog
                         .remove(&db_key.storage_key, &db_key.encoded_name)
-                        .map_err(|err| IdbError::Unknown(err.into_message()))?;
+                        .map_err(IdbError::from)?;
                 }
             } else if let Some(inst) = self.blob_instances.get_mut(&instance_id) {
                 inst.location = InstanceLocation::Retired {
@@ -3072,7 +3197,7 @@ impl<R: Reply> IndexedDbEngine<R> {
             if let Ok(Some(catalog)) = self.ensure_catalog() {
                 catalog
                     .remove(&db_key.storage_key, &db_key.encoded_name)
-                    .map_err(|err| IdbError::Unknown(err.into_message()))?;
+                    .map_err(IdbError::from)?;
             }
         }
         Ok(())
@@ -3163,9 +3288,23 @@ impl<R: Reply> IndexedDbEngine<R> {
             Some(slot) if !slot.is_idle() => return,
             Some(slot) => {
                 slot.last_used = tick;
-                slot.store
-                    .as_ref()
-                    .is_none_or(|store| store.committed_version() == 0)
+                let store = slot
+                    .store
+                    .as_mut()
+                    .filter(|store| store.committed_version() > 0);
+                let remove = store.is_none();
+                // Not while a page holds one of its blobs: that reads the
+                // file, and a deleted one's row goes with its last holder.
+                let blobs_held = self
+                    .blob_instances
+                    .get(&slot.instance_id)
+                    .is_some_and(BlobInstance::is_held);
+                slot.shrink_at = store
+                    .filter(|_| self.dir.is_some() && !blobs_held)
+                    .and_then(DatabaseStore::page_counts)
+                    .filter(|counts| counts.worth_shrinking())
+                    .and_then(|_| Instant::now().checked_add(SHRINK_DELAY));
+                remove
             }
         };
         if remove {
@@ -3242,6 +3381,11 @@ impl<R: Reply> IndexedDbEngine<R> {
         #[expect(clippy::expect_used, reason = "inserted directly above when absent")]
         let slot = self.dbs.get_mut(db_key).expect("slot present");
         slot.last_used = tick;
+        // It is wanted: not to be shrunk now, or no further.
+        slot.shrink_at = None;
+        if let Some(shrink) = &slot.shrink {
+            shrink.cancel();
+        }
         slot
     }
 
@@ -3253,9 +3397,7 @@ impl<R: Reply> IndexedDbEngine<R> {
             && self
                 .blob_instances
                 .get(&slot.instance_id)
-                .is_some_and(|inst| {
-                    !inst.state.active.is_empty() || !inst.state.pending_gc.is_empty()
-                });
+                .is_some_and(BlobInstance::is_held);
         if keep_instance {
             self.evicted_live_instances
                 .insert(db_key.clone(), slot.instance_id);

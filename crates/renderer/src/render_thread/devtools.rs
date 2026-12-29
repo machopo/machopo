@@ -761,6 +761,11 @@ fn make_engine(thread: &ThreadState) -> Box<dyn ScriptEngine> {
             &thread.idb_throttle,
         ));
         bundle.common.indexed_db_ids = Some(thread.blob_transport.indexed_db_ids());
+        bundle.common.storage_estimate_sink = Some(crate::storage_estimate::sink(
+            thread.process_to_browser.clone(),
+            thread.scheduler.clone(),
+            None,
+        ));
         bundle.common.stream_sink = Some(crate::blob::RendererStreamSink::boxed(
             &thread.blob_readers,
             &thread.fetch_streams,

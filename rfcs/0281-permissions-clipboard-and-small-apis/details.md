@@ -145,6 +145,27 @@ Chrome 159：
 
 **雜訊**：規範擔心的兩件事，machopo 都碰不到。一是磁碟的可用空間，`quota` 只看磁碟總共多大，不含它；二是用大小猜跨源回應的內容，那只有 Cache API 存得下 opaque 的回應，Chromium 也只在那裡加 padding，machopo 沒有 Cache API。所以 `usage` 給真的就好，加雜訊只會讓頁面算不準自己用了多少。之後做 Cache API 時要一起加 padding。
 
+**頁面刪掉資料之後**：
+
+| | `usage` | 磁碟空間 |
+| --- | --- | --- |
+| Chromium | 開著的資料庫不算空頁（`DatabaseConnection::GetSize`），馬上變小；沒開的是檔案大小。Chrome 159 存 20 MB 是 20,985,947，`clear()` 之後 21,099 | 最後一個連線關掉或長時間閒置時，空頁佔 33% 以上就 `VACUUM`（`NeedsVacuum`），在收尾用的 thread 上做 |
+| Firefox | 檔案大小，閒置時縮完才變小 | `auto_vacuum = INCREMENTAL`，連線閒置時每次還 10%（`ReclaimFreePagesWhileIdle`） |
+| WebKit | 檔案大小（`databasesSizeForDirectory`） | `SQLiteIDBBackingStore` 沒有縮檔 |
+
+Firefox 和 WebKit 只讀了原始碼。Chrome 159 的幾個大小都不是頁的整數倍，它的 IndexedDB 可能還是 LevelDB（SQLite 分批打開，`kIdbSqliteOnDiskRollout`）；頁面看得到的行為一樣。
+
+縮檔的三種做法：
+
+| | `VACUUM`（Chromium） | `VACUUM INTO` 再換檔（選這個） | `auto_vacuum = INCREMENTAL`（Firefox） |
+| --- | --- | --- | --- |
+| 暫時多用的空間 | 兩份：暫存檔和 journal | 一份 | 幾乎沒有 |
+| 頁面的資料寫到哪裡 | 系統的暫存資料夾 | 同一個資料夾 | 原檔 |
+| 能不能取消 | 寫回原檔那一段不行 | 隨時可以，原檔沒動過 | 兩批之間 |
+| 現有的資料庫 | 直接能用 | 直接能用 | 要先整個 `VACUUM` 一次才能打開 |
+
+`VACUUM INTO` 回來時新檔已經落到磁碟：SQLite 3.54.1 的 `sqlite3RunVacuum` 給新檔的是原檔這條連線的設定，`synchronous` 預設是 FULL。換檔（`rename`）之後，Unix 上還要把資料夾落到磁碟，不然當機後可能變回舊檔。
+
 `quota` 和實際不符的地方：machopo 沒有每個網站的上限，磁碟滿了 IndexedDB 才會失敗。Chrome 回報的也不是真正執行的數字。
 
 ## `checkVisibility()`、`caretPositionFromPoint()`

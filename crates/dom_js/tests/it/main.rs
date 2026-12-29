@@ -102,6 +102,7 @@ mod shadow_dom;
 mod shared_memory;
 mod sri;
 mod storage_access;
+mod storage_manager;
 mod streams;
 mod strings;
 mod style_sheets;

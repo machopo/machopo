@@ -25,7 +25,8 @@
 //!
 //! Beside the channel, three things of the system's that the rest asks
 //! for: how much a disk has free ([`available_disk_space`], for the HTTP
-//! cache's size), how much memory the machine has
+//! cache's size) and in all ([`total_disk_space`], for the quota a site is
+//! told), how much memory the machine has
 //! ([`amount_of_physical_memory`], for the GPU's budgets), and that a
 //! thread be run in time for sound ([`raise_thread_for_audio`]), system
 //! calls like the others, in the one place that makes them.
@@ -53,7 +54,7 @@ pub use macos::channel::{Channel, child_gone, inherited, spawn};
 #[cfg(unix)]
 pub use unix::{
     amount_of_physical_memory, available_disk_space, on_shutdown_signals,
-    terminate_current_process_immediately,
+    terminate_current_process_immediately, total_disk_space,
 };
 #[cfg(windows)]
 pub use windows::channel::{
@@ -170,6 +171,6 @@ pub fn spawn_in(
     spawn(command)
 }
 #[cfg(windows)]
-pub use windows::disk::{amount_of_physical_memory, available_disk_space};
+pub use windows::disk::{amount_of_physical_memory, available_disk_space, total_disk_space};
 #[cfg(windows)]
 pub use windows::{on_shutdown_signals, terminate_current_process_immediately};

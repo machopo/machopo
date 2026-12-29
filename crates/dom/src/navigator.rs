@@ -6,8 +6,9 @@
 //! that hang off it as they are first asked for: `geolocation`
 //! (`geolocation`), `wakeLock` (`wake_lock`), `scheduling` (Blink's
 //! `Scheduling`, whose `isInputPending()` asks the host), `permissions`
-//! (`permissions`) and `connection` (Network Information's, an event target
-//! of its own, `EventTargetImpl`'s `connection`).
+//! (`permissions`), `storage` (`storage_manager`) and `connection` (Network
+//! Information's, an event target of its own, `EventTargetImpl`'s
+//! `connection`).
 
 use elise::{Gc, GcObject, JsEdge, Member};
 
@@ -19,7 +20,8 @@ pub struct Navigator {
     window: Member<Window>,
     worker: Member<WorkerGlobalScope>,
     /// Its `userActivation`, `geolocation`, `wakeLock`, `permissions`,
-    /// `scheduling`, `connection`, `plugins`, and `mimeTypes`, once asked for.
+    /// `storage`, `scheduling`, `connection`, `plugins`, and `mimeTypes`, once
+    /// asked for.
     user_activation: Member<UserActivation>,
     user_agent_data: Member<NavigatorUAData>,
     plugins: Member<PluginArray>,
@@ -27,6 +29,7 @@ pub struct Navigator {
     pub(crate) geolocation: Member<crate::Geolocation>,
     pub(crate) wake_lock: Member<crate::WakeLock>,
     pub(crate) permissions: Member<crate::Permissions>,
+    pub(crate) storage: Member<crate::StorageManager>,
     scheduling: Member<Scheduling>,
     connection: Member<EventTargetImpl>,
     wrapper: JsEdge,
@@ -136,6 +139,7 @@ impl<'gc> Cx<'_, 'gc> {
                 geolocation: None,
                 wake_lock: None,
                 permissions: None,
+                storage: None,
                 scheduling: None,
                 connection: None,
                 wrapper: (),
@@ -162,6 +166,7 @@ impl<'gc> Cx<'_, 'gc> {
                 geolocation: None,
                 wake_lock: None,
                 permissions: None,
+                storage: None,
                 scheduling: None,
                 connection: None,
                 wrapper: (),

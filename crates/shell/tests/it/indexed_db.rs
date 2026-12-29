@@ -545,6 +545,57 @@ fn dedicated_and_shared_worker_coordination() {
     );
 }
 
+/// What a page stored is in the `estimate()` it asks for next, and in its
+/// workers', the profile's in memory; what another origin did isn't.
+#[test]
+fn an_estimate_is_told_to_a_window_and_its_workers() {
+    let script = Route::ok(
+        "text/javascript",
+        "const tell = async to => to.postMessage(JSON.stringify(await navigator.storage.estimate())); \
+         if (self.DedicatedWorkerGlobalScope) tell(self); else onconnect = e => tell(e.ports[0]);",
+    );
+    let other = Route::ok(
+        "text/html",
+        "<script>navigator.storage.estimate().then(e => parent.postMessage(JSON.stringify(e), '*'))</script>",
+    );
+    assert_eq!(
+        report_with_routes(
+            r#"
+            window.addEventListener('load', async () => {
+              try {
+                const said = target => new Promise(resolve => {
+                  target.onmessage = e => resolve(e.data);
+                });
+                const nothing = await navigator.storage.estimate();
+                assert(nothing.usage === 0 && nothing.quota === 10 * 2 ** 30, JSON.stringify(nothing));
+                const db = await new Promise((resolve, reject) => {
+                  const r = indexedDB.open('stored', 1);
+                  r.onupgradeneeded = () => r.result.createObjectStore('s').put(new Uint8Array(300000), 1);
+                  r.onsuccess = () => resolve(r.result);
+                  r.onerror = () => reject(r.error);
+                });
+                const stored = await navigator.storage.estimate();
+                assert(stored.usage > 300000 && stored.usage < 500000, JSON.stringify(stored));
+                assert(stored.quota === stored.usage + 10 * 2 ** 30, JSON.stringify(stored));
+                assert(stored.usageDetails.indexedDB === stored.usage, JSON.stringify(stored));
+                const same = JSON.stringify(stored);
+                assert((await said(new Worker('/w.js'))) === same, 'a worker');
+                assert((await said(new SharedWorker('/w.js').port)) === same, 'a shared worker');
+                const frame = document.createElement('iframe');
+                frame.src = location.href.replace('127.0.0.1', 'localhost') + 'other.html';
+                document.body.append(frame);
+                const other = JSON.parse(await said(window));
+                assert(other.usage === 0, 'another origin: ' + JSON.stringify(other));
+                report('PASS');
+              } catch (e) { fail(e); }
+            });
+            "#,
+            &[("/w.js", script), ("/other.html", other)],
+        ),
+        "PASS"
+    );
+}
+
 #[test]
 fn opaque_origin_rejects_access() {
     assert_eq!(

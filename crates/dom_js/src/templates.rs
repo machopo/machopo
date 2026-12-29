@@ -2475,6 +2475,7 @@ mod tests {
                 "CryptoKey",
                 "GeolocationCoordinates",
                 "GeolocationPosition",
+                "StorageManager",
                 "SubtleCrypto",
                 "WakeLock",
                 "WakeLockSentinel",
@@ -2485,9 +2486,11 @@ mod tests {
             [
                 "Crypto.randomUUID",
                 "Crypto.subtle",
+                "Navigator.storage",
                 "Navigator.userAgentData",
                 "Navigator.wakeLock",
                 "PointerEvent.getCoalescedEvents",
+                "WorkerNavigator.storage",
                 "WorkerNavigator.userAgentData",
             ]
         );

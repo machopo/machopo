@@ -69,6 +69,7 @@ pub mod shutdown;
 mod site_info;
 mod site_instance;
 mod storage_partition;
+mod storage_quota;
 mod unique_name;
 mod user_agent;
 mod web_contents;

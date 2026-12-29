@@ -156,6 +156,7 @@ mod slider;
 mod slot;
 mod storage;
 mod storage_access;
+mod storage_manager;
 pub mod subresource;
 mod svg;
 mod svg_geometry;
@@ -208,10 +209,10 @@ pub use engine::{
     MAX_TRANSFERRED_IMAGE_BITMAP_BYTES, MAX_TRANSFERRED_IMAGE_BITMAP_SIDE, MainThreadHostBundle,
     MessageCodec, NavigationAsked, NewWindow, NewWindowAsked, NoPortBridge, OpenedPage, PageId,
     PlatformTaskPriority, PlatformTaskWaker, PortBridge, RemoteFrameAttachment, RemoteFrameInfo,
-    RemoteFrameInit, RoutedMessage, ScriptEngine, ScriptRunOutcome, TransferableMessage,
-    TransferredArrayBuffer, TransferredImageBitmap, TransferredOffscreenCanvas, WasmScript,
-    WorkerEngine, WorkerGlobalParams, WorkerHostBundle, image_bitmaps_within_limit,
-    offscreen_canvases_within_limit, resizable_buffers_within_limit,
+    RemoteFrameInit, RoutedMessage, ScriptEngine, ScriptRunOutcome, StorageEstimateSink,
+    TransferableMessage, TransferredArrayBuffer, TransferredImageBitmap,
+    TransferredOffscreenCanvas, WasmScript, WorkerEngine, WorkerGlobalParams, WorkerHostBundle,
+    image_bitmaps_within_limit, offscreen_canvases_within_limit, resizable_buffers_within_limit,
 };
 pub use event::cancel as cancel_event;
 pub use event_target::{dispatch, fire_event};
@@ -327,6 +328,7 @@ pub use script::{
 pub use selection::clear_selection_in_tree;
 pub use storage::{OpenedStorageArea, StorageHost, open_for_listeners};
 pub use storage_access::handle_browser_storage_access_result;
+pub use storage_manager::handle_storage_estimate;
 pub use text_encoding::{DecodeChunkError, decode_text_chunk};
 pub use time_clamper::{clamp_time, coarsen_since};
 pub use timer::{Reported, next_due, report_exception, run_task, until_next_due};

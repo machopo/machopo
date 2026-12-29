@@ -1099,6 +1099,7 @@ pub enum IdbWireError {
     Syntax,
     TransactionInactive,
     PayloadTooLarge,
+    DiskFull,
     Unknown(BoundedIdbErrorMessage),
 }
 
@@ -1133,7 +1134,7 @@ impl IdbWireError {
             Self::ReadOnly => "ReadOnlyError",
             Self::Syntax => "SyntaxError",
             Self::TransactionInactive => "TransactionInactiveError",
-            Self::PayloadTooLarge => "QuotaExceededError",
+            Self::PayloadTooLarge | Self::DiskFull => "QuotaExceededError",
             Self::Unknown(_) => "UnknownError",
         }
     }
@@ -1154,6 +1155,7 @@ impl IdbWireError {
             Self::Syntax => "The keyPath argument contains an invalid key path.",
             Self::TransactionInactive => "The transaction is not active.",
             Self::PayloadTooLarge => "The serialized IndexedDB payload exceeds the size limit.",
+            Self::DiskFull => "There is no room left on the disk.",
             Self::Unknown(msg) if !msg.is_empty() => msg.as_str(),
             Self::Unknown(_) => "An internal IndexedDB error occurred.",
         }

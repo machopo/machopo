@@ -2473,6 +2473,15 @@ pub trait OpFront: FrontTypes {
         let _ = request;
     }
 
+    /// Asks the browser what a site stores and may
+    /// ([`crate::StorageEstimateSink`]): the site of the document of `loader`,
+    /// or on a worker's thread the worker's. The request's number, which the
+    /// answer has; `None` if there was no one to ask.
+    fn ask_storage_estimate(&mut self, loader: Option<u64>) -> Option<u64> {
+        let _ = loader;
+        None
+    }
+
     /// Starts an asynchronous remote blob stream read registered against the
     /// thread's [`crate::StreamSink`], returning its read ID if a sink is attached.
     fn start_remote_blob_read(
@@ -3686,6 +3695,17 @@ pub trait ScriptHost {
     fn resolve_promise_with(&mut self, promise: u64, object: &ObjectRoot) {
         let _ = (promise, object);
         unreachable!("a host settling a promise with an object resolves it")
+    }
+
+    /// The DOM's pending promise numbered `promise` resolved with a
+    /// dictionary's `members`, in the order script sees them.
+    fn resolve_promise_with_dictionary(
+        &mut self,
+        promise: u64,
+        members: Vec<(&'static str, DictValue)>,
+    ) {
+        let _ = (promise, members);
+        unreachable!("a host settling a promise with a dictionary resolves it")
     }
 
     /// The DOM's pending promise numbered `promise` (a blob read's)
@@ -10915,6 +10935,9 @@ pub fn realm_document<'gc>(cx: &dom::Cx<'_, 'gc>, object: ObjectRef<'gc>) -> Opt
         ObjectRef::Permissions(permissions) => {
             cx.context_window(cx.permissions_context(permissions))
         }
+        ObjectRef::StorageManager(storage) => {
+            cx.context_window(cx.storage_manager_context(storage))
+        }
         ObjectRef::PerformanceTiming(timing) => Some(cx.performance_timing_window(timing)),
         ObjectRef::PerformanceServerTiming(timing) => cx.server_timing_window(timing),
         ObjectRef::PerformanceEntry(entry) => cx.performance_entry_window(entry),
@@ -11196,6 +11219,7 @@ pub fn interface_of<'gc>(cx: &ApiCx<'_, 'gc>, object: ObjectRef<'gc>) -> usize {
         }
         ObjectRef::WakeLock(_) => const { crate::declare::interface_index("WakeLock") },
         ObjectRef::Permissions(_) => const { crate::declare::interface_index("Permissions") },
+        ObjectRef::StorageManager(_) => const { crate::declare::interface_index("StorageManager") },
         ObjectRef::Scheduling(_) => const { crate::declare::interface_index("Scheduling") },
         ObjectRef::NavigatorUAData(_) => {
             const { crate::declare::interface_index("NavigatorUAData") }
@@ -13648,6 +13672,20 @@ impl ObjectType for dom::Permissions {
 
     fn object<'gc>(object: Self::Ref<'gc>) -> ObjectRef<'gc> {
         ObjectRef::Permissions(object)
+    }
+}
+
+impl ObjectType for dom::StorageManager {
+    type Ref<'gc> = Gc<'gc, dom::StorageManager>;
+
+    #[inline]
+    fn this<'gc, O: OpFront>(op: &mut O, cx: &ApiCx<'_, 'gc>, _: usize) -> Self::Ref<'gc> {
+        op.this_as::<dom::StorageManager>(cx)
+            .expect("the front end's checks: `this` is a storage manager")
+    }
+
+    fn object<'gc>(object: Self::Ref<'gc>) -> ObjectRef<'gc> {
+        ObjectRef::StorageManager(object)
     }
 }
 

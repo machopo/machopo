@@ -151,6 +151,7 @@ fn a_guest_gets_the_plain_members() {
             "WakeLockSentinel",
             "Permissions",
             "PermissionStatus",
+            "StorageManager",
             "Notification",
             "Performance",
             "PerformanceEntry",

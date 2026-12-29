@@ -5,6 +5,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::future::poll_fn;
+use std::path::Path;
 use std::sync::{Arc, Mutex, PoisonError, RwLock, Weak};
 use std::task::Poll;
 use std::time::Instant;
@@ -35,7 +36,7 @@ use protocol::indexed_db::{
 };
 use protocol::renderer::RendererMsg;
 use protocol::request::{RequestIds, RequestRoute, Responder};
-use protocol::{SharedWorkerToken, WorkerToken};
+use protocol::{SharedWorkerToken, StorageEstimate, WorkerToken};
 use renderer::RendererSender;
 use site::StorageKey;
 
@@ -648,6 +649,8 @@ pub struct IndexedDbHost {
     staging: Arc<Mutex<StagingState>>,
     result_window: Arc<ResultWindowState>,
     ctx_slot: Arc<Mutex<Option<Weak<IndexedDbContext>>>>,
+    /// The profile's folder, whose disk the databases are on; none in memory.
+    profile_dir: Option<Arc<Path>>,
 }
 
 impl IndexedDbHost {
@@ -856,7 +859,25 @@ impl IndexedDbHost {
             staging,
             result_window,
             ctx_slot,
+            profile_dir: profile.dir().map(Arc::from),
         }
+    }
+
+    /// Tells `done` what `storage_key`'s site stores and may, in turn with
+    /// what renderer `renderer_id` asked of IndexedDB before; none if the
+    /// renderer has too much queued. Dropped unrun once the context closed.
+    pub(crate) fn estimate(
+        &self,
+        renderer_id: u64,
+        storage_key: StorageKey,
+        done: impl FnOnce(Option<StorageEstimate>) + Send + 'static,
+    ) {
+        let profile_dir = self.profile_dir.clone();
+        let done = move |usage: Option<u64>| {
+            // On the databases' thread: asking of the disk may wait for it.
+            done(usage.map(|usage| crate::storage_quota::estimate(usage, profile_dir.as_deref())));
+        };
+        self.context.usage(renderer_id, storage_key, Box::new(done));
     }
 
     /// Allocates a browser-side [`ClientId`] bound to one document scope or
@@ -1863,6 +1884,7 @@ fn to_wire_error(err: IdbError) -> IdbWireError {
         IdbError::Syntax => IdbWireError::Syntax,
         IdbError::TransactionInactive => IdbWireError::TransactionInactive,
         IdbError::PayloadTooLarge => IdbWireError::PayloadTooLarge,
+        IdbError::DiskFull => IdbWireError::DiskFull,
         IdbError::Unknown(msg) => IdbWireError::unknown(msg),
     }
 }
@@ -1881,6 +1903,7 @@ fn from_wire_error(err: IdbWireError) -> IdbError {
         IdbWireError::Syntax => IdbError::Syntax,
         IdbWireError::TransactionInactive => IdbError::TransactionInactive,
         IdbWireError::PayloadTooLarge => IdbError::PayloadTooLarge,
+        IdbWireError::DiskFull => IdbError::DiskFull,
         IdbWireError::Unknown(msg) => IdbError::Unknown(msg.into_inner()),
     }
 }
@@ -2640,6 +2663,14 @@ mod tests {
     }
 
     use super::*;
+
+    /// The page is told of a full disk as such, and the engine what a
+    /// renderer aborts with.
+    #[test]
+    fn a_full_disk_is_told_as_one() {
+        assert_eq!(to_wire_error(IdbError::DiskFull), IdbWireError::DiskFull);
+        assert_eq!(from_wire_error(IdbWireError::DiskFull), IdbError::DiskFull);
+    }
 
     type GateState = (Mutex<(bool, bool)>, Condvar);
 

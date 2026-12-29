@@ -330,6 +330,23 @@ impl V8Engine {
             .collect()
     }
 
+    /// The document's context that waits for the answer to an `estimate()`'s
+    /// request `id`, and its realm.
+    fn awaiting_storage_estimate(
+        &mut self,
+        id: u64,
+    ) -> Option<(v8::Global<v8::Context>, Persistent<dom::ExecutionContext>)> {
+        let frames = self.frames_as_made();
+        self.state().dom.read(|cx| {
+            frames.iter().find_map(|(_, context, document)| {
+                let window = cx.window_of(document.get(cx.gc))?;
+                let exec = cx.window_context(window);
+                cx.awaits_storage_estimate(exec, id)
+                    .then(|| (context.clone(), Persistent::new(cx.gc, exec)))
+            })
+        })
+    }
+
     /// The `Worker` of the worker numbered `id` (not terminated), and the
     /// realm of the frame whose window's it is.
     fn worker_object(
@@ -846,6 +863,9 @@ impl ScriptEngine for V8Engine {
         }
         if let Some(ids) = common.indexed_db_ids {
             state.caches.hosts.indexed_db.ids = Some(ids);
+        }
+        if let Some(sink) = common.storage_estimate_sink {
+            state.caches.hosts.storage_estimate_sink = Some(sink);
         }
         if let Some(sink) = common.stream_sink {
             state.caches.hosts.stream_sink = Some(std::rc::Rc::from(sink));
@@ -2809,6 +2829,27 @@ impl ScriptEngine for V8Engine {
                     event,
                 );
                 state::report(&mut scope);
+            }
+        });
+        self.perform_microtask_checkpoint();
+    }
+
+    fn awaits_storage_estimate(&mut self, id: u64) -> bool {
+        self.awaiting_storage_estimate(id).is_some()
+    }
+
+    fn storage_estimate(&mut self, id: u64, estimate: Option<protocol::StorageEstimate>) {
+        let Some((v8_context, exec_context)) = self.awaiting_storage_estimate(id) else {
+            return;
+        };
+        self.in_context(&v8_context, |scope| {
+            if let Some(mut scope) = state::scope(scope) {
+                dom_api::handle_storage_estimate(
+                    &mut Host { scope: &mut scope },
+                    &exec_context,
+                    id,
+                    estimate,
+                );
             }
         });
         self.perform_microtask_checkpoint();

@@ -5396,6 +5396,11 @@ impl IoThreadHost {
                 self.broadcast_channels.forget_renderer(self.renderer_id);
             }
             RendererHostMsg::IndexedDb(request) => self.handle_indexed_db(request),
+            RendererHostMsg::EstimateStorage {
+                request_id,
+                loader,
+                worker,
+            } => self.estimate_storage(request_id, loader, worker),
             RendererHostMsg::Blob(request) => self.handle_blob(request),
             RendererHostMsg::WebSocket(request) => self.handle_websocket(request),
             RendererHostMsg::BroadcastChannel(request) => self.handle_broadcast_channel(request),
@@ -5917,6 +5922,45 @@ impl IoThreadHost {
             staged_blobs,
             answer,
         );
+    }
+
+    /// Answers what the site of the document of `loader`, or of its
+    /// `worker`, stores (Chromium's `QuotaManagerHost`).
+    fn estimate_storage(&self, request_id: u64, loader: u64, worker: Option<WorkerToken>) {
+        // Dropped unanswered (a bad request, a worker that ended meanwhile),
+        // it tells the thread that asked that its request failed.
+        let answer = self.responder_of(request_id, worker);
+        let storage_key = {
+            let loaders = self.loaders.lock().unwrap_or_else(PoisonError::into_inner);
+            match worker {
+                Some(token) => match lookup_worker(&loaders, &self.workers, token) {
+                    Some(known) if known.creator_loader != loader => {
+                        Err(BadMessageReason::WorkerLoaderMismatch)
+                    }
+                    Some(known) => Ok(Some(known.params.storage_key.clone())),
+                    None => Ok(None),
+                },
+                None => loaders
+                    .params
+                    .get(&loader)
+                    .map(|params| Some(params.storage_key.clone()))
+                    .ok_or(BadMessageReason::UnknownLoader),
+            }
+        };
+        match storage_key {
+            Ok(Some(storage_key)) => {
+                self.indexed_db
+                    .estimate(self.renderer_id, storage_key, move |estimate| {
+                        answer.respond(|request_id| RendererMsg::StorageEstimate {
+                            request_id,
+                            worker,
+                            estimate,
+                        });
+                    });
+            }
+            Ok(None) => {}
+            Err(reason) => (self.forward)(Err(reason)),
+        }
     }
 
     fn handle_websocket(&self, request: protocol::websocket::WebSocketHostRequest) {
@@ -7488,6 +7532,121 @@ pub(crate) mod tests {
         }));
         wait_event(&|event| matches!(event, IdbClientEvent::UpgradeNeeded { request_id: 2, .. }));
         assert!(forwarded.try_recv().is_err());
+        host.indexed_db.close();
+    }
+
+    /// A document's or a worker's estimate is of its own site, by the
+    /// loader the browser gave it: what another site stores isn't in it; a
+    /// loader that isn't there or isn't the worker's is bad, and a worker
+    /// that has gone is told its request failed.
+    #[test]
+    fn an_estimate_is_of_the_loaders_site() {
+        use protocol::StorageEstimate;
+        use protocol::indexed_db::{IdbHostRequest, IdbSource, IdbString};
+        use protocol::request::RequestFailure;
+
+        const TEN_GIB: u64 = 10 << 30;
+        let (mut host, forwarded, renderer) = io_thread_host();
+        // One the browser is told of below, and one it no longer knows.
+        let worker = dedicated(5);
+        let (token, gone) = (WorkerToken::Dedicated(worker), worker_token(6));
+        for worker in [token, gone] {
+            renderer.add_worker_for_testing(worker);
+        }
+        let answer = |want: u64| {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            loop {
+                let mut heard: Vec<RendererMsg> = renderer
+                    .drain_browser_messages_for_testing()
+                    .into_iter()
+                    .map(|(_, msg)| msg)
+                    .collect();
+                for worker in [token, gone] {
+                    heard.extend(renderer.drain_worker_messages_for_testing(worker));
+                }
+                for msg in heard {
+                    match msg {
+                        RendererMsg::StorageEstimate {
+                            request_id,
+                            worker,
+                            estimate,
+                        } if request_id == want => {
+                            return (worker, Ok(estimate.expect("what it stores")));
+                        }
+                        RendererMsg::RequestFailed { id, worker, reason } if id == want => {
+                            return (worker, Err(reason));
+                        }
+                        _ => {}
+                    }
+                }
+                assert!(std::time::Instant::now() < deadline, "no answer to {want}");
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        };
+        let ask = |request_id, loader, worker| {
+            routed(RendererHostMsg::EstimateStorage {
+                request_id,
+                loader,
+                worker,
+            })
+        };
+        let nothing = StorageEstimate {
+            indexed_db: 0,
+            quota: TEN_GIB,
+        };
+        host.on_message(ask(1, 1, None));
+        assert_eq!(answer(1), (None, Ok(nothing)));
+
+        // Databases of `https://a.example`'s, all made before it is told: so
+        // many that asked out of turn it is told of some (the worker, below,
+        // is told of all).
+        for n in 0..32 {
+            let name = IdbString::from_utf8(&format!("db{n}")).0;
+            host.on_message(routed(RendererHostMsg::IndexedDb(IdbHostRequest::Open {
+                source: IdbSource::Document {
+                    loader: 1,
+                    scope_id: 9,
+                },
+                request_id: 100 + n,
+                name: protocol::indexed_db::BoundedIdbName::try_new(name).unwrap(),
+                version: Some(1),
+            })));
+        }
+        host.on_message(ask(3, 1, None));
+        let (_, Ok(stored)) = answer(3) else {
+            panic!("an estimate");
+        };
+        assert!(stored.indexed_db > 0);
+        assert_eq!(stored.quota, TEN_GIB + stored.indexed_db);
+
+        // A worker of that site's is told the same, the opaque document not.
+        let mut script =
+            ResourceRequest::try_new("https://a.example/worker.js", RequestDestination::Worker)
+                .unwrap();
+        script.initiator = Some("https://a.example".to_owned());
+        host.on_message(routed(RendererHostMsg::DedicatedWorkerCreated {
+            request_id: 4,
+            worker,
+            parent_worker: None,
+            loader: 1,
+            request: script,
+        }));
+        host.on_message(ask(5, 1, Some(token)));
+        assert_eq!(answer(5), (Some(token), Ok(stored)));
+        host.on_message(ask(6, 2, None));
+        assert_eq!(answer(6), (None, Ok(nothing)));
+        host.on_message(ask(7, 1, Some(gone)));
+        assert_eq!(answer(7), (Some(gone), Err(RequestFailure::Dropped)));
+        assert!(forwarded.try_recv().is_err());
+
+        for (request_id, loader, worker, bad) in [
+            (8, 99, None, BadMessageReason::UnknownLoader),
+            (9, 2, Some(token), BadMessageReason::WorkerLoaderMismatch),
+        ] {
+            host.on_message(ask(request_id, loader, worker));
+            assert_eq!(forwarded.try_recv().ok().and_then(Result::err), Some(bad));
+            assert_eq!(answer(request_id), (worker, Err(RequestFailure::Dropped)));
+        }
         host.indexed_db.close();
     }
 

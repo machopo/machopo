@@ -87,6 +87,7 @@ fn interfaces_have_their_parents_and_kinds_parents_first() {
             "WakeLockSentinel",
             "Permissions",
             "PermissionStatus",
+            "StorageManager",
             "Notification",
             "Performance",
             "PerformanceEntry",
@@ -494,6 +495,7 @@ fn interfaces_have_their_parents_and_kinds_parents_first() {
                 | "WakeLockSentinel"
                 | "Permissions"
                 | "PermissionStatus"
+                | "StorageManager"
                 | "Notification"
                 | "Performance"
                 | "PerformanceEntry"
@@ -706,6 +708,7 @@ fn interfaces_are_exposed_in_their_globals() {
             "Request",
             "Response",
             "SecurityPolicyViolationEvent",
+            "StorageManager",
             "SubtleCrypto",
             "TestReportBody",
             "TextDecoder",
@@ -796,6 +799,7 @@ fn members_are_exposed_in_their_interface_s_globals_or_fewer() {
     assert_eq!(
         fewer,
         [
+            "StorageManager.persist",
             "Notification.requestPermission",
             "Performance.timing",
             "Performance.navigation",

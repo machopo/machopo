@@ -1849,6 +1849,14 @@ pub enum RendererMsg {
         scope_id: u64,
         event: crate::indexed_db::IdbClientEvent,
     },
+    /// Answer to `RendererHostMsg::EstimateStorage`, to `worker`'s thread or
+    /// the main thread's; none if the browser couldn't tell.
+    /// @boundary size=fixed; reply=for RendererHostMsg::EstimateStorage; auth=browser->renderer
+    StorageEstimate {
+        request_id: u64,
+        worker: Option<crate::WorkerToken>,
+        estimate: Option<crate::StorageEstimate>,
+    },
     /// Asynchronous Blob registry stream reply routed directly to the worker
     /// thread when `worker` is `Some`, or to the renderer main thread otherwise.
     /// @boundary size=legacy-unbounded; auth=sub-protocol
@@ -3407,6 +3415,18 @@ pub enum RendererHostMsg {
     /// `indexed_db` thread without hopping through the UI thread.
     /// @boundary size=bounded(68MiB); auth=sub-protocol
     IndexedDb(crate::indexed_db::IdbHostRequest),
+    /// Asks what the site of the document of `loader`, or of its `worker`,
+    /// stores, and what it may (`navigator.storage.estimate()`; Blink's
+    /// `QuotaManagerHost::QueryStorageUsageAndQuota`). Answered with
+    /// `RendererMsg::StorageEstimate`, after what the renderer asked of
+    /// IndexedDB before. Handled on the IO thread; it never reaches the UI
+    /// thread.
+    /// @boundary size=fixed; reply=RendererMsg::StorageEstimate; retain=none; auth=loader-origin
+    EstimateStorage {
+        request_id: u64,
+        loader: u64,
+        worker: Option<crate::WorkerToken>,
+    },
     /// Renderer-to-browser Blob registry command (`Register`, `Read`, `Drop`)
     /// validated against this renderer's capability table on the IO thread
     /// without hopping through the UI thread.

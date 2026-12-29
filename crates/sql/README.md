@@ -32,6 +32,8 @@ db.connection().execute("INSERT INTO cookies ...", (...))?;
 
 用到一半才發現壞掉的（查詢的錯誤 `is_corrupt`）由用的一方決定怎麼辦：`raze` 關掉它、刪掉檔案和 journal、照原本的設定建一個新的、空的（版本 0，用的一方再 `migrate` 或 `start_at`；Chromium 的 `Database::Raze`）。
 
+磁碟滿了的錯誤由 `is_disk_full` 認出來，怎麼辦也是用的一方的事。
+
 ## 測試
 
-`cargo test -p sql`：記憶體和資料夾、跨開關保留、設定（journal、locking、被鎖住時不等、`synchronous`）、schema 的版本（只跑新的、較新的拒絕、失敗的退回；`start_at` 的同版留著、別版清掉重來、失敗的退回）、不是資料庫的檔案和 schema 壞掉的檔案、`raze`（資料夾裡和記憶體的，設定照舊）。
+`cargo test -p sql`：記憶體和資料夾、跨開關保留、設定（journal、locking、被鎖住時不等、`synchronous`）、schema 的版本（只跑新的、較新的拒絕、失敗的退回；`start_at` 的同版留著、別版清掉重來、失敗的退回）、不是資料庫的檔案和 schema 壞掉的檔案、`raze`（資料夾裡和記憶體的，設定照舊）、磁碟滿了的錯誤。

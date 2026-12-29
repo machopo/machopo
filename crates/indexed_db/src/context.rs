@@ -63,6 +63,8 @@ enum ControlCommand<R> {
         instance_id: DbInstanceId,
         blob_number: i64,
     },
+    /// The job of [`IndexedDbEngine::start_shrink`] has ended.
+    FinishShrink,
 }
 
 /// A request's [`Reply`] rides its command: a command the thread never runs
@@ -107,10 +109,22 @@ enum RendererCommand<R> {
         client: ClientId,
         connection_id: ConnectionId,
     },
+    /// Behind what the renderer asked for before it: a page that has written
+    /// something is told a size with that in it.
+    Usage {
+        storage_key: StorageKey,
+        done: UsageDone,
+    },
 }
 
+/// Told the bytes a site's databases take; `None` if the renderer has too
+/// much queued to be answered.
+pub type UsageDone = Box<dyn FnOnce(Option<u64>) + Send>;
+
 impl<R: Reply> RendererCommand<R> {
-    fn client(&self) -> ClientId {
+    /// The execution context it is for; none for what is the whole
+    /// renderer's.
+    fn client(&self) -> Option<ClientId> {
         match self {
             Self::Databases { client, .. }
             | Self::Open { client, .. }
@@ -118,7 +132,8 @@ impl<R: Reply> RendererCommand<R> {
             | Self::BeginTransaction { client, .. }
             | Self::SubmitOp { client, .. }
             | Self::CommitTransaction { client, .. }
-            | Self::CloseConnection { client, .. } => *client,
+            | Self::CloseConnection { client, .. } => Some(*client),
+            Self::Usage { .. } => None,
         }
     }
 
@@ -129,7 +144,7 @@ impl<R: Reply> RendererCommand<R> {
             | Self::DeleteDatabase { request, .. }
             | Self::SubmitOp { request, .. } => request.forget(),
             Self::BeginTransaction { transaction, .. } => transaction.forget(),
-            Self::CommitTransaction { .. } | Self::CloseConnection { .. } => {}
+            Self::CommitTransaction { .. } | Self::CloseConnection { .. } | Self::Usage { .. } => {}
         }
     }
 
@@ -206,7 +221,9 @@ impl<R: Reply> RendererCommand<R> {
                     Some(request),
                 ))
             }
-            Self::CommitTransaction { .. } | Self::CloseConnection { .. } => None,
+            Self::CommitTransaction { .. } | Self::CloseConnection { .. } | Self::Usage { .. } => {
+                None
+            }
         }
     }
 }
@@ -315,6 +332,7 @@ enum NextWork<R> {
     Renderer(RendererCommand<R>),
     PumpEngine,
     Barrier(BarrierKind),
+    StartShrink,
 }
 
 struct WorkState<R> {
@@ -488,10 +506,23 @@ impl<R> WorkQueue<R> {
             if guard.handles_dropped {
                 return None;
             }
-            guard = self
-                .cvar
-                .wait(guard)
-                .unwrap_or_else(PoisonError::into_inner);
+            // Only with nothing else to do.
+            guard = match engine.next_shrink_at() {
+                Some(at) => {
+                    let left = at.saturating_duration_since(Instant::now());
+                    if left.is_zero() {
+                        return Some(NextWork::StartShrink);
+                    }
+                    self.cvar
+                        .wait_timeout(guard, left)
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .0
+                }
+                None => self
+                    .cvar
+                    .wait(guard)
+                    .unwrap_or_else(PoisonError::into_inner),
+            };
         }
     }
 }
@@ -645,6 +676,18 @@ impl<R: Reply + Send + 'static> IndexedDbContext<R> {
                 storage_key,
             },
         );
+    }
+
+    /// Tells `done` the bytes `storage_key`'s databases take
+    /// ([`IndexedDbEngine::usage`]), in turn with what `renderer_id` asked
+    /// for before. Closed, the context drops `done` unrun.
+    pub fn usage(&self, renderer_id: u64, storage_key: StorageKey, done: UsageDone) {
+        let cmd = RendererCommand::Usage { storage_key, done };
+        if let Some(RendererCommand::Usage { done, .. }) =
+            self.try_enqueue_for_renderer(|_| renderer_id, 0, true, cmd)
+        {
+            done(None);
+        }
     }
 
     pub fn open_database(
@@ -905,7 +948,7 @@ impl<R: Reply + Send + 'static> IndexedDbContext<R> {
             if let Some(queue) = guard.renderers.get_mut(&renderer_id) {
                 let mut kept = VecDeque::with_capacity(queue.items.len());
                 while let Some(item) = queue.items.pop_front() {
-                    if item.cmd.client() == client {
+                    if item.cmd.client() == Some(client) {
                         if item.counts_toward_limit {
                             queue.queued_ops = queue.queued_ops.saturating_sub(1);
                             queue.queued_bytes = queue.queued_bytes.saturating_sub(item.bytes);
@@ -1089,6 +1132,21 @@ impl<R: Reply + Send + 'static> IndexedDbContext<R> {
         counts_toward_limit: bool,
         cmd: RendererCommand<R>,
     ) -> Option<RendererCommand<R>> {
+        self.try_enqueue_for_renderer(
+            |state| state.renderer_for(client),
+            bytes,
+            counts_toward_limit,
+            cmd,
+        )
+    }
+
+    fn try_enqueue_for_renderer(
+        &self,
+        renderer: impl FnOnce(&WorkState<R>) -> u64,
+        bytes: usize,
+        counts_toward_limit: bool,
+        cmd: RendererCommand<R>,
+    ) -> Option<RendererCommand<R>> {
         if self.shared.closed.load(Ordering::Relaxed) {
             return None;
         }
@@ -1101,7 +1159,7 @@ impl<R: Reply + Send + 'static> IndexedDbContext<R> {
         if guard.closed {
             return None;
         }
-        let renderer_id = guard.renderer_for(client);
+        let renderer_id = renderer(&guard);
         let limits = guard.limits;
         let (queued_ops, queued_bytes) = guard
             .renderers
@@ -1272,7 +1330,43 @@ fn wire_index_key_bytes(key: &IdbWireIndexKey) -> usize {
     }
 }
 
-fn run_loop<R: Reply>(mut engine: IndexedDbEngine<R>, queue: &WorkQueue<R>, on_event: OnEvent<R>) {
+/// Runs what [`IndexedDbEngine::start_shrink`] starts on a thread of its
+/// own, which copies for as long as the disk takes: the other databases go on
+/// meanwhile.
+fn start_shrink<R: Reply + Send + 'static>(
+    engine: &mut IndexedDbEngine<R>,
+    queue: &Arc<WorkQueue<R>>,
+) {
+    let Some(job) = engine.start_shrink(Instant::now()) else {
+        return;
+    };
+    let told = Arc::clone(queue);
+    let finished = move || {
+        told.state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .control
+            .push_back(ControlCommand::FinishShrink);
+        told.cvar.notify_one();
+    };
+    let failed = finished.clone();
+    let spawned = thread::Builder::new()
+        .name("indexed-db-shrink".to_owned())
+        .spawn(move || {
+            job.run();
+            finished();
+        });
+    if let Err(err) = spawned {
+        tracing::warn!(%err, "failed to spawn the thread that shrinks an IndexedDB database");
+        failed();
+    }
+}
+
+fn run_loop<R: Reply + Send + 'static>(
+    mut engine: IndexedDbEngine<R>,
+    queue: &Arc<WorkQueue<R>>,
+    on_event: OnEvent<R>,
+) {
     engine.set_result_yield_bytes(Some(IDB_ACK_BATCH_BYTES));
     let mut events = Vec::new();
     let mut synced_paused_gen = 0_u64;
@@ -1355,6 +1449,7 @@ fn run_loop<R: Reply>(mut engine: IndexedDbEngine<R>, queue: &WorkQueue<R>, on_e
                     instance_id,
                     blob_number,
                 } => engine.release_blob(instance_id, blob_number),
+                ControlCommand::FinishShrink => engine.finish_shrink(&mut events),
             },
             NextWork::Renderer(cmd) => match cmd {
                 RendererCommand::Databases {
@@ -1405,7 +1500,11 @@ fn run_loop<R: Reply>(mut engine: IndexedDbEngine<R>, queue: &WorkQueue<R>, on_e
                     client,
                     connection_id,
                 } => engine.close_connection(client, connection_id, &mut events),
+                RendererCommand::Usage { storage_key, done } => {
+                    done(Some(engine.usage(&storage_key)));
+                }
             },
+            NextWork::StartShrink => start_shrink(&mut engine, queue),
             NextWork::PumpEngine => {
                 let _ = engine.pump_deferred_work(&mut events);
             }

@@ -8,9 +8,9 @@
 
 | 頂層 Enum | 方向 | 變體數 | 非預設標註數 | 含舊無界欄位 |
 | --- | --- | ---: | ---: | ---: |
-| `RendererMsg` | Browser -> Renderer | 89 | 57 | 20 |
+| `RendererMsg` | Browser -> Renderer | 90 | 58 | 20 |
 | `CompositorMsg` | Browser/Viz -> Compositor | 5 | 2 | 1 |
-| `RendererHostMsg` | Renderer -> Browser | 102 | 68 | 18 |
+| `RendererHostMsg` | Renderer -> Browser | 103 | 69 | 18 |
 | `CompositorFrameSinkMsg` | Compositor -> Viz | 8 | 4 | 0 |
 | `VizHostMsg` | Viz -> Browser | 11 | 4 | 0 |
 | `ToGpu` | Browser -> GPU process | 8 | 2 | 0 |
@@ -71,6 +71,7 @@
 | `ResourceResponseHead` | `legacy-unbounded+pipe` | for RendererHostMsg::FetchResource | — | browser->renderer |
 | `ResourceComplete` | `legacy-unbounded` | for RendererHostMsg::FetchResource/FetchResourceSync/DedicatedWorkerCreated and RendererMsg::CreateSharedWorker | — | browser->renderer |
 | `IndexedDb` | `bounded(68MiB)` | — | — | sub-protocol |
+| `StorageEstimate` | `fixed` | for RendererHostMsg::EstimateStorage | — | browser->renderer |
 | `Blob` | `legacy-unbounded` | — | — | sub-protocol |
 | `WebSocket` | `bounded(128KiB+pipe)` | — | — | sub-protocol |
 | `BroadcastChannel` | `bounded(69MiB)` | — | — | sub-protocol |
@@ -221,6 +222,7 @@
 | `ChangeStorage` | `bounded(34MiB)` | — | dom-storage | renderer-scope |
 | `ForgetStorageAreas` | `fixed` | — | — | — |
 | `IndexedDb` | `bounded(68MiB)` | — | — | sub-protocol |
+| `EstimateStorage` | `fixed` | RendererMsg::StorageEstimate | none | loader-origin |
 | `Blob` | `legacy-unbounded` | — | — | sub-protocol |
 | `WebSocket` | `bounded(2MiB+128KiB)` | — | — | sub-protocol |
 | `BroadcastChannel` | `bounded(66MiB)` | — | — | sub-protocol |

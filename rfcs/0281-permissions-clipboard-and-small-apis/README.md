@@ -126,10 +126,11 @@ el.ariaExpanded = "true";                  // 等於 setAttribute("aria-expanded
 
 `estimate()`、`persist()`、`persisted()`，只在 secure context；window 和 worker 都有，`persist()` 只有 window。opaque origin 是 `TypeError`。
 
-- `usage`：這個 `StorageKey` 的 IndexedDB 檔案大小總和，由 IndexedDB 的 thread 從 `Catalog` 查檔名再看大小，不打開資料庫。記憶體 profile 用 SQLite 的頁數算。`localStorage` 不算，Chrome 也不算。
+- `usage`：這個 `StorageKey` 的每個 IndexedDB 資料庫用到的頁，空的頁不算，所以刪掉資料馬上變小。由 IndexedDB 的 thread 算：開著的問 SQLite，沒開的從 `Catalog` 查檔名再讀檔頭（頁的大小、頁數、空頁數都在裡面），不打開資料庫。`localStorage` 不算，Chrome 也不算。
+- **縮檔**：SQLite 的檔案只會長大，刪掉的資料變成空頁，留給同一個資料庫再用。資料庫的最後一個連線關掉 2 秒之後、空頁佔 1/3 以上時縮檔，把磁碟空間還給系統；門檻和等的時間照 Chromium（每一步都開關一次的頁面不會每次都縮）。用 `VACUUM INTO` 在同一個資料夾寫一份新檔，寫完落到磁碟再換掉舊的，在自己的 thread 上做，別的資料庫不必等。有人要開或刪這個資料庫、或 machopo 要結束時取消，下次關掉再試。磁碟放不下一份新檔、或放下之後剩不到 1% 時不縮。
 - `quota`：`usage` 加 10 GiB；profile 所在的磁碟不到 10 GiB 時，加的是磁碟大小往上取到整數 GiB。記憶體 profile 和問不到磁碟大小時都是 10 GiB。磁碟大小由 `ipc` 給：那裡已經有問剩餘空間的 `available_disk_space`，問的是同一個系統呼叫，旁邊加一個問總共多大的，`ipc` 的 `soundness.md` 跟著更新。
-- 磁碟真的滿了時，IndexedDB 現在給 `UnknownError`，一起改成規範的 `QuotaExceededError`：頁面準備接的是這個。
-- `usageDetails`：`{ indexedDB }`，照 Chrome。
+- 磁碟真的滿了時，IndexedDB 現在給 `UnknownError`，一起改成規範的 `QuotaExceededError`：頁面準備接的是這個。整個 transaction 中止：SQLite 遇到磁碟滿或讀寫失敗時可能自己取消整個 transaction，不中止的話，後面的寫入會各自存進去。
+- `usageDetails`：`{ indexedDB }`，是 0 時沒有這一項，照 Chrome。
 - `persist()`、`persisted()` 是 `false`，和 Chrome 對不熟的網站一樣。
 
 一則新的 renderer 到 Browser 的訊息 `EstimateStorage`，`StorageKey` 由 Browser 自己從 frame 或 worker 查，不收 renderer 說的。
@@ -156,7 +157,8 @@ el.ariaExpanded = "true";                  // 等於 setAttribute("aria-expanded
 
 - 單元測試：每個 `query()` 的名字在 secure、不 secure、跨源 iframe 各回什麼；`Notification.permission` 和 `query()` 一致；`checkVisibility()` 的每種情形；文字控制項和 shadow tree 裡的 `caretPositionFromPoint()`；每個 ARIA 屬性的名字對應（漏一個或打錯時要抓得到）。
 - 整合測試（`shell` 的假剪貼簿，不碰真的）：沒有手勢、沒有焦點、背景的分頁、沒有 `allow` 的跨源 iframe 都寫不進也讀不到；**偽造的 renderer 訊息**也一樣。
-- `estimate()`：別的 origin 的資料不算進來；同一個網站在不同的最上層網站底下分開算；磁碟不到、剛好、超過 10 GiB 時的 `quota`；寫到磁碟滿時是 `QuotaExceededError`。
+- `estimate()`：別的 origin 的資料不算進來；同一個網站在不同的最上層網站底下分開算；磁碟不到、剛好、超過 10 GiB 時的 `quota`；寫到磁碟滿時是 `QuotaExceededError`，整個 transaction 都沒有存進去。
+- 縮檔：刪掉大半之後關掉，檔案變小、內容和 blob 都還在；縮到一半有人要開、要刪、要清掉整個網站、要結束；空間不夠時不縮；當機留下的半份檔案下次啟動清掉。
 - 情境：點「貼上」的按鈕，選單出現，點 Paste、按 `Esc`、切分頁三種結果；同源的頁面自己放的不問，之後被別的程式改過就要問。
 - WPT：`permissions/`、`clipboard-apis/` 的文字部分、`storage/` 的 `estimate`、`css/cssom/` 的 `caret*`、`html/dom/` 的 `aria-attribute-reflection*` 加進清單。
 - 手動：三個平台上，從 machopo 複製到別的程式和反過來；選單的位置。
@@ -198,6 +200,8 @@ Chromium、Firefox、WebKit 的 `main`（2026-12-29 讀的原始碼）和 Chrome
 5. **ARIA 的元素版先不做**：這份只做 `role` 和 43 個字串的；`ariaLabelledByElements` 等 8 個等 `ElementInternals`（R8）或無障礙樹。理由：字串版會改到屬性，網站的 CSS 看得到；元素版是給螢幕報讀軟體的，machopo 沒有無障礙樹，現在做了沒有看得到的效果，而 `ElementInternals` 有同樣的 8 個。不選「在第 1 段一起做」。代價是 `html/dom/aria-element-reflection*.html` 先不會過。
 6. **`storage-access` 改變時，Browser 直接通知每個相符的 iframe，不必登記**：照 Firefox。理由：會變的只有這一種權限，改變又很少發生；只要一則新的訊息，Browser 不必記誰在聽，也沒有一份由 renderer 控制、要設上限的清單。收回時本來就要走過每個分頁。不選「有人在聽才登記」（Chromium、WebKit）：要三則訊息，還要處理換頁和 renderer 當掉時的清理，省下的只是幾則很少送的訊息。不選「先不發 `change`」：使用者收回之後，頁面還以為有權限。代價是沒在聽的 iframe 也會收到一則；之後有常常改變的權限時要再看一次。
 7. **自動化的 Set Permission 只收背後真的有功能的權限**：`storage-access`、`screen-wake-lock`、`clipboard-read`、`clipboard-write`，其他回錯誤。理由：設得成功就代表功能真的照著動；Chromium 和 Firefox 也只收自己認得的名字，那些背後都有功能。`screen-wake-lock` machopo 本來就有，它的 WPT 有 30 項卡在這裡。不選「`query()` 認得的都收」：定位設成 `granted` 之後 `query()` 說可以、真的去要還是被拒絕，測試會以為 machopo 有這個功能。不選「只收 `storage-access` 和剪貼簿」：wake lock 的測試繼續不過。代價是 `permissions/` 裡 9 項借 `geolocation` 測 `change` 的跑不了，同樣的行為用 `storage-access` 自己寫測試。
+
+8. **頁面刪掉資料後，`estimate()` 的 `usage` 馬上變小，檔案也縮**：照 Chrome，`usage` 不算檔案裡空的頁，資料庫關掉時空的佔 1/3 以上就縮檔。理由：頁面清完東西看得到效果，不會以為沒清掉而一直刪；磁碟空間真的還給系統。不選「變小，檔案不縮」：清掉的空間只有同一個資料庫能再用。不選「不變小」（WebKit；這份原本寫的「檔案大小總和」）：清過資料的頁面以為空間還被佔著。代價是 IndexedDB 要多一條 thread 和一套取消的規則，縮檔時暫時多用一份的空間；連線一直開著的資料庫不會縮，要等它關掉。
 
 ## 待決定
 

@@ -2921,6 +2921,17 @@ impl RenderThread {
                 event,
             });
         }
+        if self
+            .engine
+            .as_mut()
+            .is_some_and(|engine| engine.awaits_storage_estimate(id))
+        {
+            return Some(RendererMsg::StorageEstimate {
+                request_id: id,
+                worker: None,
+                estimate: None,
+            });
+        }
         let mut active = self.active_root(local_root?)?;
         if let Some(frame) = active.navigating_frame(id) {
             return Some(RendererMsg::NavigationDropped {
@@ -3538,6 +3549,9 @@ impl RenderThread {
             | RendererMsg::WebSocket {
                 worker: Some(_), ..
             }
+            | RendererMsg::StorageEstimate {
+                worker: Some(_), ..
+            }
             | RendererMsg::BroadcastChannel { .. }
             | RendererMsg::DedicatedWorkerScript { .. }
             | RendererMsg::SharedWorkerConnect { .. }
@@ -3594,6 +3608,16 @@ impl RenderThread {
                     crate::blob::adopt_idb_client_event(Some(&self.thread.blob_transport), event);
                 if let Some(engine) = self.engine.as_mut() {
                     engine.indexed_db_event(scope_id, adopted);
+                    self.send_harness_results();
+                }
+            }
+            RendererMsg::StorageEstimate {
+                request_id,
+                worker: None,
+                estimate,
+            } => {
+                if let Some(engine) = self.engine.as_mut() {
+                    engine.storage_estimate(request_id, estimate);
                     self.send_harness_results();
                 }
             }
@@ -5159,6 +5183,8 @@ mod tests {
     /// scope [`STUB_IDB_SCOPE`].
     const STUB_IDB_TRANSACTION: u64 = 1 << 40;
     const STUB_IDB_SCOPE: u64 = 3;
+    /// The `estimate()`'s request a [`StubEngine`] waits on.
+    const STUB_STORAGE_ESTIMATE: u64 = 1 << 41;
 
     struct StubRoot {
         page: dom_api::PageId,
@@ -5809,6 +5835,12 @@ mod tests {
             dom_api::ResizeObserverRound::default()
         }
         fn report_resize_loop_error(&mut self, _: dom_api::FrameId) {}
+        fn awaits_storage_estimate(&mut self, id: u64) -> bool {
+            id == STUB_STORAGE_ESTIMATE
+        }
+        fn storage_estimate(&mut self, id: u64, estimate: Option<protocol::StorageEstimate>) {
+            self.record(format!("storage_estimate {id} {estimate:?}"));
+        }
         fn run_platform_tasks(&mut self, _: dom_api::PlatformTaskPriority) -> bool {
             false
         }
@@ -6331,6 +6363,44 @@ mod tests {
             thread
                 .request_failure(None, STUB_IDB_TRANSACTION + 1)
                 .is_none()
+        );
+        shutdown_test_thread(thread);
+    }
+
+    /// What the browser says a site stores goes to the engine, and nothing
+    /// told of a request of that kind that failed.
+    #[test]
+    fn an_estimate_goes_to_the_engine_and_so_does_its_failure() {
+        let (mut thread, _from_renderer, _viz_rx) = make_test_thread();
+        thread.ensure_engine(false);
+        take_stub_events(&mut thread);
+        thread.handle_message(
+            None,
+            RendererMsg::StorageEstimate {
+                request_id: 5,
+                worker: None,
+                estimate: Some(protocol::StorageEstimate {
+                    indexed_db: 1,
+                    quota: 2,
+                }),
+            },
+        );
+        for id in [STUB_STORAGE_ESTIMATE, STUB_STORAGE_ESTIMATE + 1] {
+            thread.handle_message(
+                None,
+                RendererMsg::RequestFailed {
+                    id,
+                    worker: None,
+                    reason: protocol::request::RequestFailure::Dropped,
+                },
+            );
+        }
+        assert_eq!(
+            take_stub_events(&mut thread),
+            [
+                "storage_estimate 5 Some(StorageEstimate { indexed_db: 1, quota: 2 })".to_owned(),
+                format!("storage_estimate {STUB_STORAGE_ESTIMATE} None"),
+            ]
         );
         shutdown_test_thread(thread);
     }

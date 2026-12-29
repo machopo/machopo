@@ -615,6 +615,13 @@ pub enum NewWindow {
     Opened(Box<OpenedPage>),
 }
 
+/// Asks the browser what a site stores and may: the site of the document of
+/// the loader given, or on a worker's thread the worker's, whatever it is
+/// given. The request's number, which the answer has
+/// ([`ScriptEngine::storage_estimate`], [`WorkerEngine::storage_estimate`]);
+/// `None` if it asked no one.
+pub type StorageEstimateSink = Box<dyn Fn(Option<u64>) -> Option<u64>>;
+
 /// Thread-level host services shared by both the renderer main thread and
 /// worker threads ([`MainThreadHostBundle`] and [`WorkerHostBundle`]).
 #[derive(Default)]
@@ -628,6 +635,7 @@ pub struct CommonThreadHosts {
     pub worker_host: Option<Box<dyn crate::WorkerHost>>,
     pub indexed_db_sink: Option<Box<dyn crate::IndexedDbSink>>,
     pub indexed_db_ids: Option<crate::IndexedDbIds>,
+    pub storage_estimate_sink: Option<StorageEstimateSink>,
     pub stream_sink: Option<Box<dyn crate::StreamSink>>,
 }
 
@@ -2457,6 +2465,20 @@ pub trait ScriptEngine: ParserHost {
         None
     }
 
+    /// The browser's answer to an `estimate()`'s request `id`
+    /// ([`StorageEstimateSink`]; none: it couldn't tell), if a document
+    /// still waits for it.
+    fn storage_estimate(&mut self, id: u64, estimate: Option<protocol::StorageEstimate>) {
+        let _ = (id, estimate);
+    }
+
+    /// Whether a document waits for the answer to an `estimate()`'s request
+    /// `id`.
+    fn awaits_storage_estimate(&mut self, id: u64) -> bool {
+        let _ = id;
+        false
+    }
+
     /// Delivers a progress or terminal streaming event for remote blob read
     /// `read_id`.
     fn blob_read_event(&mut self, read_id: u64, event: crate::BlobReadEvent) {
@@ -2862,6 +2884,19 @@ pub trait WorkerEngine {
     ) -> Option<protocol::indexed_db::IdbClientEvent> {
         let _ = id;
         None
+    }
+
+    /// The browser's answer to an `estimate()`'s request `id`
+    /// ([`StorageEstimateSink`]; none: it couldn't tell).
+    fn storage_estimate(&mut self, id: u64, estimate: Option<protocol::StorageEstimate>) {
+        let _ = (id, estimate);
+    }
+
+    /// Whether the worker waits for the answer to an `estimate()`'s request
+    /// `id`.
+    fn awaits_storage_estimate(&mut self, id: u64) -> bool {
+        let _ = id;
+        false
     }
 
     /// Delivers a progress or terminal streaming event for remote blob read

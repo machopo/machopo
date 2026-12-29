@@ -15,7 +15,10 @@
 | 2b `storage-access`、`screen-wake-lock` 問 Browser，改變時發 `change` | ✅ | 2026-12-29 |
 | 2c `Notification` | ✅ | 2026-12-29 |
 | 2d `Machopo.setPermission` 和 WebDriver 的 Set Permission | ✅ | 2026-12-29 |
-| 3 `navigator.storage` | | |
+| 3a `navigator.storage`，從 renderer 問到 Browser | ✅ | 2026-12-29 |
+| 3b IndexedDB 用了多少、磁碟多大 | ✅ | 2026-12-29 |
+| 3c 磁碟滿了是 `QuotaExceededError`，整個 transaction 中止 | ✅ | 2026-12-29 |
+| 3d 資料庫關掉時縮檔 | ✅ | 2026-12-29 |
 | 4 剪貼簿 | | |
 
 ## 驗收
@@ -34,6 +37,13 @@
 | | 自動化設的到得了每個分頁，`reset` 之後恢復 | `cargo test -p shell --test it automation_pipe::set_permission` |
 | wake lock | 設成 `denied` 時 `wakeLock.request()` 以 `NotAllowedError` 拒絕 | `cargo test -p dom_js --test it permissions::a_wake_lock` |
 | `Notification` | 一律 `denied`；`new Notification()` 給出物件，晚一個 task 發 `error`；值和錯誤和 Chrome 159 一樣 | `cargo test -p dom_js --test it notifications::` |
+| `navigator.storage` | window 和 worker 有什麼、opaque origin 和問不到時的錯誤，和 Chrome 159 一樣；兩個 `estimate()` 照編號各自回答 | `cargo test -p dom_js --test it storage_manager::` |
+| | 頁面、worker、shared worker 看到剛存進去的，別的 origin 看不到 | `cargo test -p shell --test it indexed_db::an_estimate` |
+| | `StorageKey` 是 Browser 查的：不存在的 loader、不是那個 worker 的 loader，renderer 被結束；已經結束的 worker 只是失敗 | `cargo test -p browser --lib an_estimate_is_of` |
+| | 同一個 origin 在別的網站底下分開算；刪掉資料馬上變小；沒開的資料庫不打開 | `cargo test -p indexed_db --test it usage::` |
+| | 磁碟不到、剛好、超過 10 GiB 和不知道多大時的 `quota` | `cargo test -p browser --lib storage_quota::` |
+| 磁碟滿了 | 寫入、升級、開新的資料庫時滿了，都沒有留下一半；還讀得到，放得下的照樣寫得進去 | `cargo test -p indexed_db --test it disk_full::` |
+| 縮檔 | 檔案變小、內容和 blob 都在；縮到一半要開、要刪、要清掉網站、要結束；頁面拿著 blob 時不縮；當機留下的清掉 | `cargo test -p indexed_db shrink` |
 
 ## 做過的檢查
 
@@ -130,3 +140,55 @@
 
 - `test.py boundary` 的 84 個情境都和預期一樣，`--explore 20` 的 20 個新 seed 都過。
 - 量測工具自己的測試（`speedometer`、`blink_perf`、`raster`、`census`、`ipc`）都過；要 Chrome for Testing 的 12 項跳過，這台機器沒有下載。
+
+### 第 3 段：2026-12-29，同一台機器
+
+**和 Chrome 比**：三個暫時的頁面同時給 Chrome 159 跑。
+
+| 看什麼 | 結果 |
+| --- | --- |
+| 介面、錯誤訊息、`estimate()` 的欄位和順序、`quota` 減 `usage` | 一樣 |
+| 沙箱的 iframe、`data:` 的 worker、`blob:` 的 worker | 一樣 |
+| 剛建好的空白、`srcdoc`、`blob:` 的 iframe | 一樣 |
+| 一次問 5,000 個、寫完馬上問 | 一樣：都回答，剛寫的算進去 |
+| 拿掉的 iframe 的 `persist()`、`persisted()` | Chrome 一直不回答，machopo 回 `false`（`docs/limitations.md`） |
+
+存 20 MB 再清空，`usage` 各是多少（bytes）：
+
+| | Chrome 159 | machopo |
+| --- | --- | --- |
+| 沒有資料庫 | 0 | 0 |
+| 空的資料庫 | 742 | 61,440 |
+| 存了 20 MB | 20,985,945 | 21,061,632 |
+| `clear()` 之後，馬上問 | 21,097 | 61,440 |
+| 刪掉資料庫 | 10,073 | 0 |
+
+machopo 空的資料庫比較大，是因為每張表和索引至少一頁（4 KiB）。Chrome 存 300,000 個 0 時 `usage` 比內容還小，應該是壓縮過，machopo 不壓縮。
+
+#### WPT
+
+`storage/`、`IndexedDB/`、`permissions/`、`webstorage/`、`workers/interfaces/`：420 份，都和預期一樣。`storage/` 新加進清單的 14 個檔案（23 份測試，98 個子項）全過；其他的要 Cache API、service worker 或 Storage Buckets，沒有加。
+
+#### mutation test
+
+54 條（`stage3.toml`），都抓到。第一輪有 5 條沒有：
+
+- `estimate()` 不排在同一個 renderer 之前的請求後面：spec 選到只看 `indexed_db` 的測試，弄壞的卻是 `browser`。改用 `browser` 的測試，它也從開一個資料庫改成開 32 個再問，沒有排隊就只看得到一部分。
+- 64 KiB 的頁當成 1 byte：測試裡沒有空頁，頁數乘大小剛好一樣，加了一頁空的。
+- 清掉網站的資料時不等縮檔的 thread：那個 thread 太快，改成慢 100 ms 才開始，再確認清的時候等過它。
+- 抄好、沒有換上去的複本留在磁碟上：沒有測試走到「抄完才不要了」，加了。
+- 開著的資料庫算兩次：弄壞之後編譯不過，換了寫法。
+
+真的填滿磁碟才走得到的幾處沒有測試守著（`docs/test-gaps.md`）。
+
+#### 整個 workspace 的測試
+
+- 10,864 條都過，clippy、`cargo fmt --check`、`sanity.py` 的八項和 `protocol_overview.py --check` 也是。
+- 第一次有一張表（`dom_js` 的 `declared_secure_context_items_and_overload_agreement`）少了 `StorageManager`，補了。
+- `dom` 的 `tasks::a_task_of_each_kind_is_due` 失敗過一次，和這份無關：它要求剛排進去的工作「1 ms 前還沒到期」，機器忙時排進去到檢查之間就超過 1 ms。單獨跑 200 次都過。
+
+#### 邊界
+
+- `test.py boundary` 的 84 個情境都和預期一樣，`--explore 20` 的 20 個新 seed 都過。
+- `test.py browser fuzz --side-by-side`：五個 fuzzer 各 5 分鐘，沒有找到錯。
+- `ipc` 在 Linux 和 macOS 上只檢查過編譯和 clippy（`x86_64-unknown-linux-gnu`、`aarch64-apple-darwin`），`total_disk_space` 沒有在那兩個平台上跑過。

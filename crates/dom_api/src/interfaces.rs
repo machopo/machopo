@@ -16,6 +16,7 @@ use crate::notification::{
     PromiseOfNotificationPermission, VibratePattern,
 };
 use crate::permissions::{PromiseOfPermissionStatus, QueriedPermission};
+use crate::storage_manager::PromiseOfStorageEstimate;
 use crate::typed::{
     AbortReason, AbortSignalObject, AbortSignals, AllCollectionObject, AllowSharedBufferSource,
     AllowSharedUint8Array, AlwaysNull, AnimationEventObject, AnimationObject, AnimationOptions,
@@ -95,9 +96,10 @@ use crate::{
     markup, media_element, media_query_list, media_source, menu_list, message, mutation_observer,
     navigator, node, notification, parent_node, performance, permissions, permissions_policy,
     popover, query, range, reflect, reporting, request, resize_observer, response, screen, script,
-    scroll, select, selection, shadow_root, slot, storage, storage_access, svg, svg_geometry,
-    table, text_control, text_encoding, text_track, timer, token_list, traversal, ui_event, url,
-    validity, wake_lock, websocket, window, window_or_worker_global_scope, worker, xhr,
+    scroll, select, selection, shadow_root, slot, storage, storage_access, storage_manager, svg,
+    svg_geometry, table, text_control, text_encoding, text_track, timer, token_list, traversal,
+    ui_event, url, validity, wake_lock, websocket, window, window_or_worker_global_scope, worker,
+    xhr,
 };
 
 crate::declare! {
@@ -437,6 +439,8 @@ crate::declare! {
         attribute hardwareConcurrency: u32, get = navigator::hardware_concurrency;
         attribute connection: NetworkInformation, get = navigator::connection;
         attribute permissions: Permissions, get = permissions::navigator_permissions;
+        #[secure_context]
+        attribute storage: StorageManager, get = storage_manager::navigator_storage;
         #[secure_context]
         attribute userAgentData: NavigatorUAData, get = navigator::navigator_user_agent_data;
     }
@@ -1602,6 +1606,8 @@ crate::declare! {
         attribute geolocation: Geolocation, get = geolocation::navigator_geolocation;
         attribute permissions: Permissions, get = permissions::navigator_permissions;
         #[secure_context]
+        attribute storage: StorageManager, get = storage_manager::navigator_storage;
+        #[secure_context]
         attribute wakeLock: WakeLock, get = wake_lock::navigator_wake_lock;
         #[secure_context]
         attribute userAgentData: NavigatorUAData, get = navigator::navigator_user_agent_data;
@@ -2043,6 +2049,18 @@ crate::declare! {
         attribute state: DomString, get = permissions::status_state;
         #[front]
         attribute onchange: EventHandler, get = handlers::port_handler::<{ event_type::CHANGE }>, set = handlers::set_port_handler::<_, { event_type::CHANGE }>;
+    }
+
+    // A navigator's `storage`, a window's or a worker's. Its members in
+    // Chrome's order.
+    #[secure_context]
+    #[exposed(Window, Worker)]
+    interface StorageManager [type = dom::StorageManager] {
+        #[front]
+        method estimate() -> PromiseOfStorageEstimate = storage_manager::estimate;
+        method persisted() -> PendingPromiseOfBool = storage_manager::persisted;
+        #[exposed(Window)]
+        method persist() -> PendingPromiseOfBool = storage_manager::persist;
     }
 
     // Notifications', none of which is shown. Its members in Chrome's order.

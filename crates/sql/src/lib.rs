@@ -232,6 +232,22 @@ impl Database {
     }
 }
 
+impl Error {
+    /// Whether the disk had no room for it.
+    pub fn is_disk_full(&self) -> bool {
+        match self {
+            Self::Sqlite(error) => is_disk_full(error),
+            Self::Io { error, .. } => error.kind() == std::io::ErrorKind::StorageFull,
+            Self::Newer { .. } => false,
+        }
+    }
+}
+
+/// Whether SQLite had no room on the disk for what it was to write.
+pub fn is_disk_full(error: &rusqlite::Error) -> bool {
+    error.sqlite_error_code() == Some(ErrorCode::DiskFull)
+}
+
 /// Whether SQLite found the file isn't a database it can read, or is one
 /// damaged: what [`Database::raze`] is for.
 pub fn is_corrupt(error: &rusqlite::Error) -> bool {

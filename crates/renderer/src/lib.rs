@@ -63,6 +63,7 @@ mod resource_timing;
 mod scroll;
 mod scroll_anchor;
 mod selection;
+mod storage_estimate;
 mod svg_image;
 mod task_queue;
 #[cfg(test)]
