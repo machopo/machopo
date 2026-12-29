@@ -19,6 +19,8 @@
 //! may. Elsewhere [`enter`] does nothing.
 
 use std::ffi::OsString;
+#[cfg(target_os = "linux")]
+use std::path::Path;
 use std::process::Command;
 
 use crate::renderer_sandbox;
@@ -133,11 +135,95 @@ pub fn limit_environment(command: &mut Command) {
         return;
     }
     command.env_clear();
-    command.envs(
-        std::env::vars_os()
-            .filter(|(name, _)| passes_to_gpu(name))
-            .collect::<Vec<_>>(),
-    );
+    let given = std::env::vars_os().filter(|(name, _)| passes_to_gpu(name));
+    let given: Vec<_> = given.collect();
+    #[cfg(target_os = "linux")]
+    let kernels = kernels_gpu_drivers(Path::new(KERNELS_GPUS));
+    #[cfg(target_os = "linux")]
+    if let Some(others) = vulkan_drivers_of_others(&given, &kernels) {
+        command.env(LEAVES_OUT_DRIVERS, others);
+    }
+    command.envs(given);
+}
+
+/// How the Vulkan loader is told which drivers to leave out, by how their manifests' names
+/// begin (from its 1.3.234 on).
+#[cfg(target_os = "linux")]
+const LEAVES_OUT_DRIVERS: &str = "VK_LOADER_DRIVERS_DISABLE";
+
+/// Mesa's Vulkan drivers, as their manifests' names begin, and what the kernel's are called of
+/// the GPUs that each is for, where that is one of [`DESKTOP_GPUS`].
+#[cfg(target_os = "linux")]
+const MESAS_DRIVERS: &[(&str, &[&str])] = &[
+    ("asahi", &[]),
+    ("broadcom", &[]),
+    ("dzn", &[]),
+    ("freedreno", &[]),
+    ("gfxstream", &[]),
+    ("intel", &["i915", "xe"]),
+    ("nouveau", &["nouveau"]),
+    ("panfrost", &[]),
+    ("powervr", &[]),
+    ("radeon", &["amdgpu"]),
+    ("virtio", &[]),
+];
+
+/// The kernel's drivers of the GPUs that computers have which aren't a virtual machine or
+/// all on one chip: what draws on these is known, by Mesa's or by NVIDIA's own.
+#[cfg(target_os = "linux")]
+const DESKTOP_GPUS: &[&str] = &["amdgpu", "i915", "nouveau", "nvidia", "xe"];
+
+/// Mesa's Vulkan drivers that can't draw on any of the GPUs here, whose `kernels` drivers are
+/// these, as [`LEAVES_OUT_DRIVERS`] takes them. A distribution installs all of them, and the
+/// loader loads each that there is, once for Viz and once more for WebGL: that is about a
+/// third of the time till the first frame.
+///
+/// None if any GPU isn't known, or if the variables `given` already say which drivers to load.
+#[cfg(target_os = "linux")]
+fn vulkan_drivers_of_others(
+    given: &[(OsString, OsString)],
+    kernels: &[OsString],
+) -> Option<String> {
+    let says_which = |name: &OsString| {
+        let names = [
+            LEAVES_OUT_DRIVERS,
+            "VK_ADD_DRIVER_FILES",
+            "VK_DRIVER_FILES",
+            "VK_ICD_FILENAMES",
+            "VK_LOADER_DRIVERS_SELECT",
+        ];
+        names.iter().any(|one| name == one)
+    };
+    let is_known = |kernels: &OsString| DESKTOP_GPUS.iter().any(|one| kernels == one);
+    if given.iter().any(|(name, _)| says_which(name))
+        || kernels.is_empty()
+        || !kernels.iter().all(is_known)
+    {
+        return None;
+    }
+    let is_of_others = |of: &[&str]| !kernels.iter().any(|its| of.iter().any(|one| its == one));
+    let others = MESAS_DRIVERS.iter().filter(|(_, of)| is_of_others(of));
+    let others: Vec<_> = others.map(|(name, _)| format!("{name}_*")).collect();
+    Some(others.join(","))
+}
+
+/// Where the kernel lists the GPUs.
+#[cfg(target_os = "linux")]
+const KERNELS_GPUS: &str = "/sys/class/drm";
+
+/// What the kernel calls its driver of each GPU that can draw of those in `list`: an empty
+/// name where it doesn't say.
+#[cfg(target_os = "linux")]
+fn kernels_gpu_drivers(list: &Path) -> Vec<OsString> {
+    let draws =
+        |node: &std::fs::DirEntry| node.file_name().as_encoded_bytes().starts_with(b"renderD");
+    let driver = |node: std::fs::DirEntry| {
+        let driver = std::fs::read_link(node.path().join("device/driver")).ok()?;
+        driver.file_name().map(std::ffi::OsStr::to_owned)
+    };
+    let nodes = std::fs::read_dir(list).into_iter().flatten();
+    let nodes = nodes.flatten().filter(draws);
+    nodes.map(|node| driver(node).unwrap_or_default()).collect()
 }
 
 /// What tells the GPU process that Viz is threads of its browser's if it
@@ -1073,6 +1159,111 @@ mod tests {
             "HOMEDIR",
         ] {
             assert!(!passes_to_gpu(OsStr::new(name)), "{name}");
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_loader_leaves_out_the_drivers_of_gpus_that_arent_here() {
+        const ALWAYS: [&str; 8] = [
+            "asahi_*",
+            "broadcom_*",
+            "dzn_*",
+            "freedreno_*",
+            "gfxstream_*",
+            "panfrost_*",
+            "powervr_*",
+            "virtio_*",
+        ];
+        let names = |names: &[&str]| names.iter().map(OsString::from).collect::<Vec<_>>();
+        let of = |given: &[(OsString, OsString)], kernels: &[&str]| {
+            let others = vulkan_drivers_of_others(given, &names(kernels))?;
+            let others = others.split(',').map(str::to_owned);
+            Some(others.collect::<Vec<_>>())
+        };
+        for (kernels, too) in [
+            (&["amdgpu"][..], &["intel_*", "nouveau_*"][..]),
+            (&["i915"], &["nouveau_*", "radeon_*"]),
+            (&["xe"], &["nouveau_*", "radeon_*"]),
+            (&["nouveau"], &["intel_*", "radeon_*"]),
+            (&["nvidia"], &["intel_*", "nouveau_*", "radeon_*"]),
+            (&["i915", "nvidia"], &["nouveau_*", "radeon_*"]),
+            (&["amdgpu", "amdgpu", "xe"], &["nouveau_*"]),
+        ] {
+            let mut others = [&ALWAYS, too].concat();
+            others.sort_unstable();
+            let others: Vec<_> = others.into_iter().map(str::to_owned).collect();
+            assert_eq!(of(&[], kernels), Some(others), "{kernels:?}");
+        }
+        for kernels in [
+            &[][..],
+            &[""],
+            &["virtio_gpu"],
+            &["amdgpu", "virtio_gpu"],
+            &["msm"],
+            &["nova"],
+        ] {
+            assert_eq!(of(&[], kernels), None, "{kernels:?}");
+        }
+        let variable = |name: &str| [(OsString::from(name), OsString::from("x"))];
+        for says in [
+            "VK_ADD_DRIVER_FILES",
+            "VK_DRIVER_FILES",
+            "VK_ICD_FILENAMES",
+            "VK_LOADER_DRIVERS_DISABLE",
+            "VK_LOADER_DRIVERS_SELECT",
+        ] {
+            assert_eq!(of(&variable(says), &["amdgpu"]), None, "{says}");
+        }
+        assert!(of(&variable("VK_LOADER_DEBUG"), &["amdgpu"]).is_some());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_gpu_whose_driver_the_kernel_doesnt_say_is_one_all_the_same() {
+        let list = std::env::temp_dir().join(format!("machopo-gpus-{}", std::process::id()));
+        for (node, driver) in [
+            ("card1", Some("amdgpu")),
+            ("renderD128", Some("amdgpu")),
+            ("renderD129", None),
+        ] {
+            let device = list.join(node).join("device");
+            std::fs::create_dir_all(&device).unwrap();
+            if let Some(driver) = driver {
+                let driver = Path::new("../../../bus/pci/drivers").join(driver);
+                std::os::unix::fs::symlink(driver, device.join("driver")).unwrap();
+            }
+        }
+        let mut kernels = kernels_gpu_drivers(&list);
+        std::fs::remove_dir_all(&list).unwrap();
+        kernels.sort_unstable();
+        assert_eq!(kernels, ["", "amdgpu"]);
+        assert_eq!(kernels_gpu_drivers(&list), Vec::<OsString>::new());
+    }
+
+    /// Those that a GPU process is started with, where there is a GPU.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_gpu_process_is_told_which_drivers_to_leave_out() {
+        let mut command = Command::new("machopo");
+        limit_environment(&mut command);
+        let told = command
+            .get_envs()
+            .find(|(name, _)| *name == LEAVES_OUT_DRIVERS);
+        let told = told.and_then(|(_, value)| value.map(OsStr::to_owned));
+        let given: Vec<_> = std::env::vars_os().collect();
+        let users = std::env::var_os(LEAVES_OUT_DRIVERS);
+        let kernels = kernels_gpu_drivers(Path::new(KERNELS_GPUS));
+        let others = vulkan_drivers_of_others(&given, &kernels);
+        assert_eq!(told, users.or(others.map(OsString::from)));
+        for node in std::fs::read_dir("/dev/dri")
+            .into_iter()
+            .flatten()
+            .flatten()
+        {
+            if node.file_name().as_encoded_bytes().starts_with(b"renderD") {
+                assert!(!kernels.is_empty());
+            }
         }
     }
 

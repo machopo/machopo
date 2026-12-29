@@ -37,7 +37,7 @@
 | 5b GPU 記憶體的上限 | 完成 | 2026-12-29 |
 | 5c 一直弄壞 GPU 的網站不給 WebGL | 完成 | 2026-12-29 |
 | 5d 影片在 GPU 上直接變成 texture | | |
-| 5e 量效能：看不到的 canvas 變慢（完成，2026-12-29）、上傳少複製一次、啟動 | 進行中 | |
+| 5e 量效能：看不到的 canvas 變慢、上傳少複製一次、啟動 | 完成 | 2026-12-29 |
 | 5f Windows 和解影片的共用 device；Khronos 的整套在 Windows 和 macOS 上 | | |
 | 5g 預設打開：WPT 的清單、情境、`about:demo`、文件，整段的檢查 | | |
 
@@ -772,3 +772,40 @@ GPU 忙得過來時一樣；忙不過來時，worker 的比頁面自己畫的還
 **fuzz**：`renderer_to_gpu` 跑 5 分鐘（301,578 次），沒有找到問題。
 
 **macOS 和 Windows 上要看的**（和其他的一起，在 RFC 做完時）：`cargo test -p gl_angle` 的 `the_gpu_begins_with_what_is_submitted`、`cargo test -p viz webgl` 的兩個 `a_task_…`，新的 fence 在那裡第一次真的跑到。
+
+### 5e：上傳和啟動（2026-12-29，同一台）
+
+**上傳**（1920×1080，release、headless，各 5 次的中位數；ms，「呼叫」是 script 等的，「全部」到 GPU 做完）：
+
+| | machopo 呼叫 | 全部 | Chrome 160 呼叫 | 全部 |
+| --- | --- | --- | --- | --- |
+| `bufferData`，8 MB | 0.92 | 0.94 | 0.60 | 0.64 |
+| `texImage2D`，陣列 | 0.56 | 0.57 | 0.81 | 0.86 |
+| `texSubImage2D`，陣列 | 0.49 | 0.50 | 0.88 | 0.93 |
+| 陣列，上下顛倒 | 0.79 | 0.82 | 2.75 | 2.80 |
+| `ImageData` | 0.80 | 0.84 | 2.78 | 2.86 |
+| `ImageBitmap` | 0.52 | 0.55 | 2.63 | 2.71 |
+| `<img>` | 1.53 | 1.57 | 9.19 | 9.31 |
+| 2D canvas | 4.46 | 4.50 | 0.02 | 0.62 |
+| 64×64，2,000 次，每次 | 0.004 | 0.005 | 0.004 | 0.005 |
+
+多複製的那一次 3c 就沒有了，這裡不用再做什麼。2D canvas 慢，因為我們的由 CPU 畫：每次要拍一份快照、把 alpha 除回去、再放進那一批；Chrome 的本來就在 GPU 上。這要 2D canvas 也在 GPU 上畫才會不一樣，不在這份 RFC。
+
+**啟動**：打開 WebGL 讓第一個畫面晚約 40 ms，其中大部分是 Vulkan 的 loader 載入每一家的驅動。Fedora 裝了 13 個，Viz 的 device 載入一次，ANGLE 自己再載入一次。只載入這台有的 GPU 的（和 lavapipe）就省下來，所以 Browser 啟動 GPU process 時告訴 loader 不要載入別家的（`shell` 的 `gpu_sandbox`）。沒有打開 WebGL 的也快了。
+
+release、headless，輪流各 12 次的中位數，第一個畫面：
+
+| | 之前 | 現在 |
+| --- | --- | --- |
+| 沒有 WebGL | 101 ms | 87 ms |
+| 打開 WebGL | 140 ms | 97 ms |
+| 沒有 WebGL，GPU 解影片 | 112 ms | 101 ms |
+| 打開 WebGL，GPU 解影片 | 160 ms | 109 ms |
+
+- 打開 WebGL 剩下的代價是約 10 ms、GPU process 約 1 MiB、4 條 thread。原本想讓 VA-API 和 ANGLE 同時打開，剩下的太少，不做。
+- shared worker 的 process 現在也有通往 GPU process 的通道，帶著 4 MiB 的共用記憶體；沒有用到時只佔位址，實際的記憶體是 0。
+- 只試過這台（AMD，一張 GPU）。Intel、NVIDIA 和兩張 GPU 的電腦只有單元測試。
+
+**mutation test**：8 條全部抓到。第一次 kernel 沒說驅動名字的那一條沒抓到，補了 `a_gpu_whose_driver_the_kernel_doesnt_say_is_one_all_the_same`。
+
+**測試**：`shell` 的 `gpu_sandbox` 和 WebGL 測試過，clippy、`cargo fmt --check`、八個 `sanity.py` 通過。
