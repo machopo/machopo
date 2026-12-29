@@ -297,7 +297,7 @@ pub use navigator::{
 pub use numbers::{number_to_string, parse_float, parse_non_negative};
 pub use page::Page;
 pub use performance::{
-    EndedLoad, NavigationMilestone, NavigationTiming, NavigationType, PerformanceData,
+    EndedLoad, FrameLoad, NavigationMilestone, NavigationTiming, NavigationType, PerformanceData,
     PerformanceEntry, PerformanceEntryType, PerformanceObserver, PerformanceObserverEntryList,
     PerformanceObserverMode, PerformanceServerTiming, PerformanceTiming, PerformanceTimingKind,
     ResourceDelivery, ResourceInitiator, ResourceTiming,
@@ -818,6 +818,8 @@ pub struct DocumentData {
     /// its host told (`window`'s `set_frame_navigating`), which delays its
     /// parent's load event as it loads (Blink's provisional navigation).
     pub(crate) frame_navigating: Cell<bool>,
+    /// `Cx::set_frame_load`'s.
+    pub(crate) frame_loads: External<RefCell<window::FrameLoads>>,
     /// The latest `load` its iframe puts off (`window`'s `next_owner_load`).
     pub(crate) owner_load: Cell<u64>,
     /// HTML's unload counter: its `pagehide` and `unload` being fired

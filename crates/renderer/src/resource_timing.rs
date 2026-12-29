@@ -14,6 +14,7 @@ use protocol::network::{
     CacheState, CompletionStatus, LoadResult, LoadTiming, RedirectMode, ResponseHead,
     ResponseTainting,
 };
+use protocol::renderer::FrameLoadTiming;
 
 /// The loads that a thread's documents or its worker asked for, by request,
 /// till they end, and those that are over, till their `performance` is told of
@@ -168,6 +169,33 @@ impl AskedResource {
 
     /// It ended as `end` says: what the page is told.
     pub(crate) fn ended(self, end: &LoadEnd<'_>) -> EndedLoad {
+        // Of an opaque-redirect response nothing is known but that it came:
+        // Chrome stops the load there.
+        let redirect = |head: &ResponseHead| matches!(head.status, 301 | 302 | 303 | 307 | 308);
+        let Some(head) = end
+            .head
+            .filter(|head| !(self.manual_redirect && redirect(head)))
+        else {
+            return self.told(end.at, dom::ResourceTiming::default(), None);
+        };
+        let times = head.timing.as_ref().filter(|_| head.timing_allow_passed);
+        self.told(
+            end.at,
+            response_part(head, end.body),
+            times.map(|times| (times, head.url.starts_with("https:"))),
+        )
+    }
+
+    /// It was over at `end`: what the page is told, with `response`, what it
+    /// may know of its response but for its times; and, if it may know them,
+    /// when the parts of its last request happened, and whether that went over
+    /// TLS.
+    fn told(
+        self,
+        end: TimeTicks,
+        response: dom::ResourceTiming,
+        request: Option<(&LoadTiming, bool)>,
+    ) -> EndedLoad {
         let now = Instant::now();
         let ago = TimeTicks::now().saturating_since(self.start);
         let start = now.checked_sub(ago).unwrap_or(now);
@@ -180,21 +208,14 @@ impl AskedResource {
             (after.as_secs_f64() - before.as_secs_f64()) * 1000.0
         };
         let mut load = EndedLoad::unknown(self.document, self.name, self.initiator, start, start);
-        load.timing.response_end = Some(at(end.at));
-        load.timing.render_blocking = self.render_blocking;
-        // Of an opaque-redirect response nothing is known but that it came:
-        // Chrome stops the load there.
-        let redirect = |head: &ResponseHead| matches!(head.status, 301 | 302 | 303 | 307 | 308);
-        let Some(head) = end
-            .head
-            .filter(|head| !(self.manual_redirect && redirect(head)))
-        else {
-            return load;
+        let mut timing = dom::ResourceTiming {
+            initiator: load.timing.initiator,
+            render_blocking: self.render_blocking,
+            fetch_start: load.timing.fetch_start,
+            response_end: Some(at(end)),
+            ..response
         };
-        let mut timing = response_part(head, end.body);
-        if head.timing_allow_passed
-            && let Some(times) = &head.timing
-        {
+        if let Some((times, is_secure)) = request {
             let fetch_start = match self.redirect_end {
                 Some(redirect_end) => {
                     timing.redirect_start = Some(0.0);
@@ -203,7 +224,7 @@ impl AskedResource {
                 }
                 None => 0.0,
             };
-            let times = request_times(times, head.url.starts_with("https:"), fetch_start, at);
+            let times = request_times(times, is_secure, fetch_start, at);
             timing.fetch_start = times.fetch_start;
             timing.domain_lookup_start = times.domain_lookup_start;
             timing.domain_lookup_end = times.domain_lookup_end;
@@ -212,15 +233,49 @@ impl AskedResource {
             timing.secure_connection_start = times.secure_connection_start;
             timing.request_start = times.request_start;
             timing.response_start = times.response_start;
-        } else {
-            timing.fetch_start = load.timing.fetch_start;
         }
-        timing.initiator = load.timing.initiator;
-        timing.render_blocking = load.timing.render_blocking;
-        timing.response_end = load.timing.response_end;
         load.timing = timing;
         load
     }
+}
+
+/// The document that an `<iframe>` of `document`'s asked for, `load`, has come,
+/// as the browser told: what `document` is told.
+pub(crate) fn ended_frame_load(
+    document: dom::NodeId,
+    load: dom::FrameLoad,
+    told: &FrameLoadTiming,
+) -> EndedLoad {
+    let now = TimeTicks::now();
+    let asked = AskedResource {
+        document: Some(document),
+        name: load.name,
+        start: now.checked_sub(load.start.elapsed()).unwrap_or(now),
+        initiator: dom::ResourceInitiator::Iframe,
+        render_blocking: false,
+        manual_redirect: false,
+        redirect_end: told.redirect_end,
+    };
+    let body = BodyLength {
+        encoded: told.encoded_body_length,
+        decoded: told.decoded_body_length,
+    };
+    let mut response = delivery_part(
+        &told.protocol,
+        told.cache_state,
+        told.server_timing.as_deref(),
+        Some(body),
+    );
+    if let Some(answer) = &told.response {
+        set_answer(
+            &mut response,
+            answer.status,
+            &answer.mime_type,
+            Some(&answer.content_encoding),
+        );
+    }
+    let times = (&told.timing, told.is_secure);
+    asked.told(told.timing.response_end, response, Some(times))
 }
 
 /// Whether `performance` tells of `request`, which a policy refused for
@@ -308,22 +363,53 @@ pub(crate) fn response_of(result: &LoadResult) -> Option<Box<dom::ResourceTiming
 fn response_part(head: &ResponseHead, body: Option<BodyLength>) -> dom::ResourceTiming {
     let mut timing = dom::ResourceTiming::default();
     if head.timing_allow_passed {
-        timing.next_hop_protocol = next_hop_protocol(&head.protocol, head.cache_state);
-        timing.server_timing = protocol::header_list::get(&head.headers, "server-timing")
-            .map_or_else(Vec::new, |value| site::server_timing::parse(&value));
-        timing.encoded_body_size = body.map_or(0, |body| body.encoded);
-        set_delivery(&mut timing, head.cache_state);
-        match body {
-            Some(body) => timing.decoded_body_size = body.decoded,
-            None => timing.encoded_body_size = 0,
-        }
+        let server_timing = protocol::header_list::get(&head.headers, "server-timing");
+        timing = delivery_part(
+            &head.protocol,
+            head.cache_state,
+            server_timing.as_deref(),
+            body,
+        );
     }
     if body.is_some() && head.tainting != ResponseTainting::Opaque {
-        timing.response_status = u32::from(head.status);
-        timing.content_type = minimized_mime_type(&head.mime_type).to_owned();
-        timing.content_encoding = content_encoding(header(head, "content-encoding"));
+        let encoding = header(head, "content-encoding");
+        set_answer(&mut timing, head.status, &head.mime_type, encoding);
     }
     timing
+}
+
+/// How a response came, and what its server measured, as its `Server-Timing`
+/// says: what its server says who may know.
+fn delivery_part(
+    protocol: &str,
+    cache_state: CacheState,
+    server_timing: Option<&str>,
+    body: Option<BodyLength>,
+) -> dom::ResourceTiming {
+    let mut timing = dom::ResourceTiming {
+        next_hop_protocol: next_hop_protocol(protocol, cache_state),
+        server_timing: server_timing.map_or_else(Vec::new, site::server_timing::parse),
+        encoded_body_size: body.map_or(0, |body| body.encoded),
+        ..dom::ResourceTiming::default()
+    };
+    set_delivery(&mut timing, cache_state);
+    match body {
+        Some(body) => timing.decoded_body_size = body.decoded,
+        None => timing.encoded_body_size = 0,
+    }
+    timing
+}
+
+/// What a response was, in `timing`: for a page that may read it.
+fn set_answer(
+    timing: &mut dom::ResourceTiming,
+    status: u16,
+    mime_type: &str,
+    encoding: Option<&str>,
+) {
+    timing.response_status = u32::from(status);
+    timing.content_type = minimized_mime_type(mime_type).to_owned();
+    timing.content_encoding = content_encoding(encoding);
 }
 
 fn header<'a>(head: &'a ResponseHead, name: &str) -> Option<&'a str> {
@@ -546,6 +632,133 @@ mod tests {
         .into_iter()
         .map(|time| time.map(f64::round))
         .collect()
+    }
+
+    fn bounded<const MAX_BYTES: usize>(text: &str) -> protocol::BoundedString<MAX_BYTES> {
+        protocol::BoundedString::try_new(text).unwrap()
+    }
+
+    /// The document of an `<iframe>`, as the browser told: from when the
+    /// `<iframe>` asked for it, with what the browser said and no more.
+    #[test]
+    fn what_an_iframe_loaded_is_as_the_browser_told() {
+        let start = Instant::now();
+        let base = TimeTicks::now();
+        std::thread::sleep(Duration::from_millis(45));
+        let mut timing = head(base).timing.unwrap();
+        timing.response_end = tick(base, 40);
+        let mut told = FrameLoadTiming {
+            timing,
+            redirect_end: None,
+            is_secure: true,
+            protocol: bounded("h2"),
+            cache_state: CacheState::NotCached,
+            server_timing: Some(bounded("a, b;dur=2")),
+            encoded_body_length: 20,
+            decoded_body_length: 30,
+            response: Some(protocol::renderer::FrameLoadResponse {
+                status: 404,
+                mime_type: bounded("text/html"),
+                content_encoding: bounded("br"),
+            }),
+        };
+        let document = document();
+        let ended = |told: &FrameLoadTiming| {
+            let load = dom::FrameLoad {
+                navigation: Some(1),
+                name: "https://a.test/x#f".to_owned(),
+                start,
+            };
+            ended_frame_load(document, load, told)
+        };
+        let load = ended(&told);
+        assert_eq!(load.document, Some(document));
+        assert_eq!(load.name, "https://a.test/x#f");
+        assert!(load.start.elapsed() >= Duration::from_millis(45));
+        let at = |ms: i32| Some(f64::from(ms));
+        // Within a millisecond of when it was asked for, which is by another
+        // clock.
+        let near = |load: &EndedLoad, expected: [Option<f64>; 11]| {
+            let times = times(load);
+            assert!(
+                times
+                    .iter()
+                    .zip(expected)
+                    .all(|(time, expected)| match (time, expected) {
+                        (Some(time), Some(expected)) => (time - expected).abs() <= 1.0,
+                        (time, expected) => *time == expected,
+                    }),
+                "{times:?}, not {expected:?}"
+            );
+        };
+        near(
+            &load,
+            [
+                None,
+                None,
+                at(0),
+                at(11),
+                at(12),
+                at(13),
+                at(16),
+                at(14),
+                at(17),
+                at(18),
+                at(40),
+            ],
+        );
+        let timing = &load.timing;
+        assert_eq!(timing.initiator, dom::ResourceInitiator::Iframe);
+        assert!(!timing.render_blocking);
+        assert_eq!(
+            (timing.encoded_body_size, timing.decoded_body_size),
+            (20, 30)
+        );
+        let measured: Vec<_> = timing.server_timing.iter().map(|m| &*m.name).collect();
+        assert_eq!(measured, ["a", "b"]);
+        let answer = |load: &EndedLoad| {
+            let timing = &load.timing;
+            (
+                timing.next_hop_protocol.clone(),
+                timing.response_status,
+                timing.content_type.clone(),
+                timing.content_encoding.clone(),
+            )
+        };
+        let own = |protocol: &str, status, mime_type: &str, encoding: &str| {
+            (
+                protocol.to_owned(),
+                status,
+                mime_type.to_owned(),
+                encoding.to_owned(),
+            )
+        };
+        assert_eq!(answer(&load), own("h2", 404, "text/html", "br"));
+
+        // Another origin's, redirected, not over TLS, and out of the cache.
+        told.redirect_end = Some(tick(base, 5));
+        told.is_secure = false;
+        told.cache_state = CacheState::Local { body_length: 30 };
+        told.response = None;
+        let load = ended(&told);
+        near(
+            &load,
+            [
+                at(0),
+                at(5),
+                at(10),
+                at(11),
+                at(12),
+                at(13),
+                at(16),
+                None,
+                at(17),
+                at(18),
+                at(40),
+            ],
+        );
+        assert_eq!(load.timing.delivery, dom::ResourceDelivery::Cache);
+        assert_eq!(answer(&load), own("", 0, "", ""));
     }
 
     /// The times of a load, from when it was asked for (not when the network

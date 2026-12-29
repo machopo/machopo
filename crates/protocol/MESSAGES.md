@@ -8,7 +8,7 @@
 
 | 頂層 Enum | 方向 | 變體數 | 非預設標註數 | 含舊無界欄位 |
 | --- | --- | ---: | ---: | ---: |
-| `RendererMsg` | Browser -> Renderer | 86 | 54 | 20 |
+| `RendererMsg` | Browser -> Renderer | 87 | 55 | 20 |
 | `CompositorMsg` | Browser/Viz -> Compositor | 5 | 2 | 1 |
 | `RendererHostMsg` | Renderer -> Browser | 101 | 67 | 18 |
 | `CompositorFrameSinkMsg` | Compositor -> Viz | 8 | 4 | 0 |
@@ -59,6 +59,7 @@
 | `SetEmbedEpoch` | `fixed` | — | — | — |
 | `CommitNavigation` | `legacy-unbounded+pipe` | RendererHostMsg::DidCommitNavigation | — | browser->renderer |
 | `NavigationLoadCompleted` | `legacy-unbounded` | — | — | browser->renderer |
+| `AddResourceTimingFromChild` | `struct-bounded` | — | — | browser->renderer |
 | `NavigationDropped` | `fixed` | — | — | — |
 | `AddMessageToConsole` | `legacy-unbounded` | — | — | browser->renderer |
 | `CommitSameDocumentNavigation` | `legacy-unbounded` | RendererHostMsg::DidCommitSameDocumentNavigation/SameDocumentNavigationFailed | — | browser->renderer |

@@ -149,6 +149,48 @@ pub struct NavigationLoad {
     pub end: Option<CompletionStatus>,
 }
 
+/// The longest MIME type or `Content-Encoding` that a document is told of
+/// ([`FrameLoadResponse`]): the longest type there is (RFC 6838) fits.
+pub const MAX_FRAME_LOAD_TOKEN_BYTES: usize = 256;
+
+/// How the document that an `<iframe>` asked its frame to load came, as the
+/// document the `<iframe>` is in may know it (Blink's
+/// `mojom::ResourceTimingInfo`): the browser tells of it only if each server
+/// on its way lets that document's origin know (Fetch's "TAO check").
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, MaxWireLen)]
+pub struct FrameLoadTiming {
+    /// When the parts of the last request happened, its `response_end` that of
+    /// the whole body.
+    pub timing: LoadTiming,
+    /// When the last redirect on the way had come, if there was one.
+    pub redirect_end: Option<ipc::TimeTicks>,
+    /// Whether the last request went over TLS.
+    pub is_secure: bool,
+    /// [`NavigationLoad::protocol`].
+    pub protocol: crate::BoundedString<MAX_FRAME_LOAD_TOKEN_BYTES>,
+    /// Whether the HTTP cache answered, and how.
+    pub cache_state: crate::network::CacheState,
+    /// [`NavigationLoad::server_timing`].
+    pub server_timing: Option<crate::BoundedString<MAX_SERVER_TIMING_BYTES>>,
+    /// [`CompletionStatus::encoded_body_length`].
+    pub encoded_body_length: u64,
+    /// [`CompletionStatus::decoded_body_length`].
+    pub decoded_body_length: u64,
+    /// What the answer was: none if another origin's server had a part in it,
+    /// whatever that server lets know.
+    pub response: Option<FrameLoadResponse>,
+}
+
+/// What the document that an `<iframe>` asked for is ([`FrameLoadTiming`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, MaxWireLen)]
+pub struct FrameLoadResponse {
+    pub status: u16,
+    /// The essence of its MIME type.
+    pub mime_type: crate::BoundedString<MAX_FRAME_LOAD_TOKEN_BYTES>,
+    /// Its `Content-Encoding`, as sent; empty for one that has none.
+    pub content_encoding: crate::BoundedString<MAX_FRAME_LOAD_TOKEN_BYTES>,
+}
+
 /// Navigation Timing redirect summary computed by the browser for the
 /// committing document's origin (`PerformanceNavigationTiming.redirectCount`,
 /// `redirectStart`, `redirectEnd`, and Fetch's `has_cross_origin_redirects`).
@@ -1639,6 +1681,19 @@ pub enum RendererMsg {
         navigation_id: u64,
         #[wire_len(legacy_unbounded)]
         status: CompletionStatus,
+    },
+    /// The document that an `<iframe>` of `frame`'s asked for, as navigation
+    /// `id` (`BeginNavigation`'s), has all come, or was an answer that shows
+    /// none (a `204`), as `timing` says: for `frame`'s `performance`
+    /// (Chromium's `LocalFrame::AddResourceTimingFromChild`). Sent before what
+    /// makes the `<iframe>` fire `load`, which stands in for it where the
+    /// browser doesn't tell: the load failed, or a server doesn't let `frame`'s
+    /// origin know.
+    /// @boundary size=struct-bounded; auth=browser->renderer
+    AddResourceTimingFromChild {
+        frame: crate::LocalFrameToken,
+        id: u64,
+        timing: Box<FrameLoadTiming>,
     },
     /// `NavigationClient`'s disconnection, as Chromium's renderer hears it
     /// (`RenderFrameImpl::OnDroppedNavigation`): the navigation of `frame`

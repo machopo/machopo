@@ -171,6 +171,14 @@ pub fn navigate_child_to_fragment<H: ScriptHost>(host: &mut H, owner: &NodeRoot,
         if cx.is_completely_loaded(document)
             && !same_origin_domain(cx, document, cx.document_of(owner))
         {
+            // As another document's load would be told of, for the same reason.
+            let name = url.to_string();
+            let load = dom::EndedLoad::tells_of(&name).then(|| dom::FrameLoad {
+                navigation: None,
+                name,
+                start: std::time::Instant::now(),
+            });
+            cx.set_frame_load(cx.document_of(owner), cx.node_id(owner), load);
             let number = cx.next_owner_load(document);
             cx.add_native_timer(
                 owner,
@@ -410,6 +418,18 @@ fn sync_iframe_frame_policy<H: FrameHost>(host: &mut H, owner_id: dom::NodeId) {
 fn remove_child_frame<H: FrameHost>(host: &mut H, owner: dom::NodeId) {
     host.with_frames(|frames, _| {
         frames.forget_sent_frame_policy(owner);
+    });
+    // Nobody is told of what it was loading (as in Chrome), in the document it
+    // was in: it may be another's by now.
+    host.mutate(|cx| {
+        if let Some(frame) = cx
+            .node_by_id(owner)
+            .and_then(|owner| cx.content_frame(owner))
+            && let Some(parent) = cx.frame_parent(frame)
+            && let Some(document) = cx.frame_document(parent)
+        {
+            cx.take_frame_load(document, owner);
+        }
     });
     let found = host.read(|cx| {
         let owner = cx.node_by_id(owner)?;

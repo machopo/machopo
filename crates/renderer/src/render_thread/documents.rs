@@ -1658,6 +1658,35 @@ impl ActiveRoot<'_> {
         }
     }
 
+    /// The document that an `<iframe>` of `token`'s asked for as navigation
+    /// `id` has come, as `told`: its document's `performance` tells of it,
+    /// unless the `<iframe>` has asked for another since, or fired `load`
+    /// (`LocalFrame::AddResourceTimingFromChild`).
+    pub(super) fn add_resource_timing_from_child(
+        &mut self,
+        token: LocalFrameToken,
+        id: u64,
+        told: &protocol::renderer::FrameLoadTiming,
+    ) {
+        let Some(frame) = self.frame_of_token(token) else {
+            return;
+        };
+        let Some(document) = self.engine_document(frame) else {
+            return;
+        };
+        let Some(engine) = self.engine.as_mut() else {
+            return;
+        };
+        engine.dom_mut().mutate(|cx| {
+            let document = document.get(cx.gc);
+            if let Some(load) = cx.take_frame_load_of(document, id) {
+                let ended =
+                    crate::resource_timing::ended_frame_load(cx.node_id(document), load, told);
+                dom_api::add_ended_load(cx, ended);
+            }
+        });
+    }
+
     /// The frame of this local root's whose navigation `id` is on its way
     /// (sent, not committed or dropped): what a failure of the request
     /// `id` is of, if a navigation.

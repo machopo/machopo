@@ -10,8 +10,8 @@ use std::sync::Arc;
 use elise::{Gc, GcObject, HeapVector, JsEdge, LocalExternal, Member};
 
 use crate::{
-    Cx, DocumentData, DocumentDataInit, DocumentReadyState, DomString, Listener, NameId, NodeKind,
-    NodeRef, sites,
+    Cx, DocumentData, DocumentDataInit, DocumentReadyState, DomString, FrameLoad, Listener, NameId,
+    NodeId, NodeKind, NodeRef, sites,
 };
 
 /// A window: its document, its location once asked for, its listeners and
@@ -397,6 +397,10 @@ pub struct Location {
 /// HTML's transient activation duration, in milliseconds (Blink's
 /// `kActivationLifespan`).
 const TRANSIENT_ACTIVATION_DURATION: f64 = 5000.0;
+
+/// What a document's `<iframe>`s asked their frames to load, and its
+/// `performance` hasn't told of yet, by the element.
+pub(crate) type FrameLoads = Vec<(NodeId, FrameLoad)>;
 
 impl<'gc> Cx<'_, 'gc> {
     /// A new window of `document` (which has none), its time origin now.
@@ -1370,6 +1374,42 @@ impl<'gc> Cx<'_, 'gc> {
     pub fn frame_navigating(&self, document: NodeRef<'gc>) -> bool {
         self.document_data(document)
             .is_some_and(|data| data.frame_navigating.get())
+    }
+
+    /// What `owner`, an `<iframe>` of `document`'s, asked its frame to load, in
+    /// place of what it asked for before, if that isn't told of yet; none if
+    /// `performance` tells of nothing of the kind.
+    pub fn set_frame_load(&self, document: NodeRef<'gc>, owner: NodeId, load: Option<FrameLoad>) {
+        self.take_frame_load(document, owner);
+        if let Some(load) = load {
+            let data = self.ensure_document_data(document);
+            data.frame_loads.borrow_mut().push((owner, load));
+        }
+    }
+
+    /// What `owner`, an `<iframe>` of `document`'s, asked its frame to load,
+    /// taken: for `document`'s `performance` to tell of, or for nobody, the
+    /// frame gone.
+    pub fn take_frame_load(&self, document: NodeRef<'gc>, owner: NodeId) -> Option<FrameLoad> {
+        self.take_frame_load_if(document, |its, _| its == owner)
+    }
+
+    /// [`Self::take_frame_load`] of whichever `<iframe>` of `document`'s asked
+    /// for navigation `id`, its host's number; none if it has asked for
+    /// another since, or its frame went.
+    pub fn take_frame_load_of(&self, document: NodeRef<'gc>, id: u64) -> Option<FrameLoad> {
+        self.take_frame_load_if(document, |_, load| load.navigation == Some(id))
+    }
+
+    fn take_frame_load_if(
+        &self,
+        document: NodeRef<'gc>,
+        found: impl Fn(NodeId, &FrameLoad) -> bool,
+    ) -> Option<FrameLoad> {
+        let data = self.document_data(document)?;
+        let mut loads = data.frame_loads.borrow_mut();
+        let at = loads.iter().position(|(owner, load)| found(*owner, load))?;
+        Some(loads.swap_remove(at).1)
     }
 
     /// The latest of the `load`s `document`'s iframe puts off
@@ -2453,6 +2493,7 @@ pub(crate) fn new_document_data<'gc>() -> DocumentDataInit<'gc> {
         load_queued: Cell::new(false),
         load_ended: Cell::new(false),
         frame_navigating: Cell::new(false),
+        frame_loads: elise::External::new(RefCell::new(Vec::new())),
         owner_load: Cell::new(0),
         unload_counter: Cell::new(0),
         throw_on_dynamic_markup_insertion: Cell::new(0),

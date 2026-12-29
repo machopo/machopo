@@ -55,7 +55,7 @@ use crate::navigation_controller::{
 };
 use crate::navigation_request::{
     BeginSource, CspReporter, DocumentLoad, HeldCommit, Loading, MixedFormCheck, NavigationCsp,
-    NavigationRequest, NavigationResponse,
+    NavigationRequest, NavigationResponse, ParentTiming,
 };
 use crate::origin_bound::{OriginBound, RedirectChain};
 use crate::render_process_host::{
@@ -4691,6 +4691,7 @@ impl WebContents {
                     commit_params,
                     renderer_initiated,
                     initiator_renderer,
+                    parent_asked: false,
                     load: Loading::default(),
                     response: None,
                     end: None,
@@ -4875,6 +4876,8 @@ impl WebContents {
             .then(|| self.navigation_mixed_form(asked.initiator, asked.elsewhere.as_ref()))
             .flatten();
         let has_begin = asked.begin.is_some();
+        let parent_asked =
+            asked.initiator.is_some() && asked.initiator == self.frame_tree.parent(frame);
         let navigation = NavigationRequest {
             id: navigation_id,
             begin: asked.begin,
@@ -4884,6 +4887,7 @@ impl WebContents {
             commit_params,
             renderer_initiated,
             initiator_renderer,
+            parent_asked,
             load: Loading::default(),
             response: None,
             end: None,
@@ -7648,6 +7652,22 @@ impl WebContents {
         // without committing, preserving the current document and history.
         if matches!(head.status, 204 | 205) {
             drop(body);
+            // Such a response has no body: it is over with its head.
+            let status = CompletionStatus {
+                error: None,
+                encoded_body_length: 0,
+                decoded_body_length: 0,
+                completion_time: TimeTicks::now(),
+            };
+            let parent_timing = self
+                .frame_tree
+                .navigation(frame)
+                .filter(|navigation| navigation.id == navigation_id && navigation.parent_asked)
+                .and_then(|navigation| {
+                    let begin = navigation.begin.as_ref()?;
+                    self.parent_timing(frame, begin.id, &navigation.redirects, &head)
+                });
+            self.tell_parent(frame, parent_timing, &status);
             return self.abort_navigation(frame, navigation_id);
         }
         let post = self.poster();
@@ -7668,6 +7688,38 @@ impl WebContents {
             done: false,
         });
         self.read_body_start(hosts, peers, frame, navigation_id);
+    }
+
+    /// What the parent of `frame`, whose renderer asked as `begin_id` for the
+    /// navigation that `redirects` led to `head`, may know of how it went.
+    fn parent_timing(
+        &self,
+        frame: FrameTreeNodeId,
+        begin_id: u64,
+        redirects: &RedirectChain,
+        head: &ResponseHead,
+    ) -> Option<ParentTiming> {
+        let origin = self.frame_tree.origin(self.frame_tree.parent(frame)?)?;
+        let timing = redirects.timing_for_parent(head, origin)?;
+        Some(ParentTiming::new(begin_id, timing))
+    }
+
+    /// The load of `frame`'s document ended as `status`: its parent's hears how
+    /// it went, as far as `timing` says it may (Chromium's
+    /// `RenderFrameHostImpl::ForwardResourceTimingToParent`).
+    fn tell_parent(
+        &self,
+        frame: FrameTreeNodeId,
+        timing: Option<ParentTiming>,
+        status: &CompletionStatus,
+    ) {
+        if let Some(timing) = timing
+            && let Some(parent) = self.frame_tree.parent(frame)
+            && let Some(host) = self.frame_tree.host(parent)
+            && let Some(message) = timing.ended(host.local_token, status)
+        {
+            host.handle.send(message);
+        }
     }
 
     /// Navigation `navigation_id` of `frame` stops, no document committing
@@ -7748,7 +7800,10 @@ impl WebContents {
         navigation_id: u64,
         status: CompletionStatus,
     ) {
-        if let Some(load) = self.frame_tree.take_document_load(frame, navigation_id) {
+        if let Some(mut load) = self.frame_tree.take_document_load(frame, navigation_id) {
+            // First: its document's `load`, and so its iframe's, waits for the
+            // other.
+            self.tell_parent(frame, load.take_parent_timing(), &status);
             load.complete(status);
             return;
         }
@@ -8430,6 +8485,7 @@ impl WebContents {
             post_initiator,
             storage_access_inherit_origin,
             current_url_credentials,
+            parent_asked,
             ..
         } = navigation;
         let source = CommitSource {
@@ -8793,6 +8849,19 @@ impl WebContents {
         let server_timing = protocol::header_list::get(&head.headers, "server-timing")
             .and_then(|value| protocol::BoundedString::try_new(value).ok());
         let ended = end.is_some();
+        // Told before the document commits: its iframe's `load` comes after.
+        let parent_timing = source
+            .begin
+            .as_ref()
+            .filter(|_| parent_asked)
+            .and_then(|begin| self.parent_timing(frame, begin.id, &redirects, &head));
+        let parent_timing = match &end {
+            Some(status) => {
+                self.tell_parent(frame, parent_timing, status);
+                None
+            }
+            None => parent_timing,
+        };
         let loaded = NavigationLoad {
             status: head.status,
             status_text: head.status_text.clone(),
@@ -8916,8 +8985,10 @@ impl WebContents {
         if let Some(completer) = completer
             && !ended
         {
-            self.frame_tree
-                .set_document_load(frame, DocumentLoad::new(navigation_id, load, completer));
+            self.frame_tree.set_document_load(
+                frame,
+                DocumentLoad::new(navigation_id, load, completer, parent_timing),
+            );
         }
     }
 

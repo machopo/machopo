@@ -132,6 +132,8 @@ dedicated worker 的主腳本和它靜態 `import` 的 module 是用開它的那
 
 父文件要看到的是子 frame 的導覽，而子 frame 可能在別的 process。Browser 有全部的資料（回應、轉址鏈、結束的時刻），由它照父文件的 origin 過濾：過了 TAO 的才告訴父文件的 renderer，跨源的再去掉 `responseStatus` 這些不看 TAO 的成員。沒過的和載入失敗的不送，父文件在 iframe 的 `load` 事件前自己補一筆只有開始和結束的，照 Blink 的 fallback。只有父文件引起的那一次算（`src` 改變），子文件自己換頁不算。
 
+那則訊息是 `AddResourceTimingFromChild`，帶著父文件要那次導覽時的編號；父文件的 `<iframe>` 記著編號、網址和開始的時刻，之後換了 `src` 或移掉就對不上，訊息就不算。body 收完就送：commit 之前就收完的在 commit 之前送，其他的在告訴子文件的 renderer「收完了」之前送，所以一定比 iframe 的 `load` 早到。204、205 不 commit，也沒有 `load`，收到就送。body 收到一半斷掉的不送。
+
 ### 6. `Server-Timing` 和 `toJSON()`
 
 `Server-Timing` 的解析（名稱、`dur`、`desc`，含引號的字串）放在 `site`，renderer 做 entry 時才解析，沒過 TAO 的不解析。`PerformanceServerTiming` 從現在的空殼變成有 `name`、`duration`、`description` 的物件。`serverTiming` 照 Chrome，每次讀都是新的陣列，裡面是同樣的物件；script 第一次讀才建。

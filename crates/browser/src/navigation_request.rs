@@ -12,7 +12,7 @@ use protocol::{FrameToken, LocalFrameToken};
 
 use crate::cross_origin_opener_policy::CrossOriginOpenerPolicyStatus;
 use crate::origin_bound::RedirectChain;
-use protocol::renderer::RendererMsg;
+use protocol::renderer::{FrameLoadTiming, RendererMsg};
 use protocol::request::Responder;
 use renderer::RendererSender;
 
@@ -130,6 +130,10 @@ pub(crate) struct NavigationRequest {
     /// initiator's process.
     pub(crate) initiator_renderer: Option<RendererId>,
     pub(crate) load: Loading,
+    /// The document its frame's `<iframe>` is in asked for it (`src`
+    /// changed, or its script set the frame's `location`), which is told how
+    /// it went ([`ParentTiming`]).
+    pub(crate) parent_asked: bool,
     /// Its response, once its head has come, and the start of its body
     /// read so far: it commits with the head and the body's first bytes.
     pub(crate) response: Option<NavigationResponse>,
@@ -222,15 +226,23 @@ pub(crate) struct NavigationResponse {
 /// was aborted then, as it would of a load it cancelled.
 pub(crate) struct DocumentLoad {
     navigation_id: u64,
+    /// What the document its frame's `<iframe>` is in hears once it has ended.
+    parent_timing: Option<ParentTiming>,
     /// Held for what it does as it goes: the load stops.
     _load: Loading,
     completer: Option<LoadCompleter>,
 }
 
 impl DocumentLoad {
-    pub(crate) fn new(navigation_id: u64, load: Loading, completer: LoadCompleter) -> Self {
+    pub(crate) fn new(
+        navigation_id: u64,
+        load: Loading,
+        completer: LoadCompleter,
+        parent_timing: Option<ParentTiming>,
+    ) -> Self {
         Self {
             navigation_id,
+            parent_timing,
             _load: load,
             completer: Some(completer),
         }
@@ -238,6 +250,12 @@ impl DocumentLoad {
 
     pub(crate) fn navigation_id(&self) -> u64 {
         self.navigation_id
+    }
+
+    /// What the document its frame's `<iframe>` is in is to hear of it, which
+    /// ended, taken.
+    pub(crate) fn take_parent_timing(&mut self) -> Option<ParentTiming> {
+        self.parent_timing.take()
     }
 
     /// It ended as `status`: the renderer hears.
@@ -262,6 +280,46 @@ impl Drop for DocumentLoad {
                 completion_time: ipc::TimeTicks::now(),
             });
         }
+    }
+}
+
+/// How a navigation that the document its frame's `<iframe>` is in asked for
+/// went, as that document may know it, till its load has ended (Blink's
+/// `DocumentLoader::resource_timing_info_for_parent_`).
+#[derive(Debug)]
+pub(crate) struct ParentTiming {
+    /// The asking renderer's number for the navigation.
+    begin_id: u64,
+    timing: Box<FrameLoadTiming>,
+}
+
+impl ParentTiming {
+    pub(crate) fn new(begin_id: u64, timing: FrameLoadTiming) -> Self {
+        Self {
+            begin_id,
+            timing: Box::new(timing),
+        }
+    }
+
+    /// The message that tells `frame`, the parent, now that the load has ended
+    /// as `status`; none if it stopped short (as in Chrome, which tells of no
+    /// body that did).
+    pub(crate) fn ended(
+        mut self,
+        frame: LocalFrameToken,
+        status: &CompletionStatus,
+    ) -> Option<RendererMsg> {
+        if status.error.is_some() {
+            return None;
+        }
+        self.timing.timing.response_end = status.completion_time;
+        self.timing.encoded_body_length = status.encoded_body_length;
+        self.timing.decoded_body_length = status.decoded_body_length;
+        Some(RendererMsg::AddResourceTimingFromChild {
+            frame,
+            id: self.begin_id,
+            timing: self.timing,
+        })
     }
 }
 

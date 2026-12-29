@@ -1,0 +1,119 @@
+# What a page hears of its iframes' documents, in a browser.
+test = ["cargo", "test", "-q", "-p", "shell", "--test", "it", "resource_timing::"]
+timeout = 600
+
+[[mutant]]
+name = "local frame: not noted"
+file = "crates/dom_api/src/frame_ops.rs"
+from = '''                set_frame_load(dom, owner, &navigation, Some(begin_id), start);'''
+to = ''''''
+
+[[mutant]]
+name = "script: the earlier one kept"
+file = "crates/dom_api/src/frame_ops.rs"
+from = '''                    set_frame_load(dom, owner, &navigation, None, start);'''
+to = ''''''
+
+[[mutant]]
+name = "remote frame: not noted"
+file = "crates/dom_api/src/frame_ops.rs"
+from = '''            set_frame_load(dom, owner, &navigation, Some(begin_id), start);
+        }'''
+to = '''            let _ = begin_id;
+        }'''
+
+[[mutant]]
+name = "any url"
+file = "crates/dom_api/src/frame_ops.rs"
+from = '''ChildNavigation::Src(url) if dom::EndedLoad::tells_of(url) =>'''
+to = '''ChildNavigation::Src(url) if !url.starts_with("javascript:") =>'''
+
+[[mutant]]
+name = "what isn't told of leaves the earlier one"
+file = "crates/dom_api/src/frame_ops.rs"
+from = '''    dom.mutate(|cx| {
+        let owner = owner.get(cx.gc);
+        cx.set_frame_load('''
+to = '''    dom.mutate(|cx| {
+        let owner = owner.get(cx.gc);
+        if load.is_none() {
+            return;
+        }
+        cx.set_frame_load('''
+
+[[mutant]]
+name = "fragment: not noted"
+file = "crates/dom_api/src/frame.rs"
+from = '''            cx.set_frame_load(cx.document_of(owner), cx.node_id(owner), load);'''
+to = '''            drop(load);'''
+
+[[mutant]]
+name = "removed: still told"
+file = "crates/dom_api/src/frame.rs"
+from = '''            cx.take_frame_load(document, owner);
+'''
+to = ''''''
+
+[[mutant]]
+name = "load: a local frame's"
+file = "crates/dom_api/src/lifecycle.rs"
+from = '''        tell_of_frame_load(host, &owner);'''
+to = ''''''
+
+[[mutant]]
+name = "load: a remote frame's"
+file = "crates/dom_api/src/lifecycle.rs"
+from = '''    tell_of_frame_load(host, owner);'''
+to = ''''''
+
+[[mutant]]
+name = "unknown: another initiator"
+file = "crates/dom_api/src/lifecycle.rs"
+from = '''                dom::ResourceInitiator::Iframe,'''
+to = '''                dom::ResourceInitiator::Other,'''
+
+[[mutant]]
+name = "unknown: it took no time"
+file = "crates/dom_api/src/lifecycle.rs"
+from = '''                load.start,
+                Instant::now(),'''
+to = '''                load.start,
+                load.start,'''
+
+[[mutant]]
+name = "a new one beside the earlier"
+file = "crates/dom/src/window.rs"
+from = '''        self.take_frame_load(document, owner);
+        if let Some(load)'''
+to = '''        if let Some(load)'''
+
+[[mutant]]
+name = "whichever iframe's"
+file = "crates/dom/src/window.rs"
+from = '''self.take_frame_load_if(document, |its, _| its == owner)'''
+to = '''self.take_frame_load_if(document, |_, _| true)'''
+
+[[mutant]]
+name = "whichever navigation"
+file = "crates/dom/src/window.rs"
+from = '''self.take_frame_load_if(document, |_, load| load.navigation == Some(id))'''
+to = '''self.take_frame_load_if(document, |_, _| id > 0)'''
+
+[[mutant]]
+name = "from the browser: not told"
+file = "crates/renderer/src/render_thread/documents.rs"
+from = '''            if let Some(load) = cx.take_frame_load_of(document, id) {'''
+to = '''            if let Some(load) = cx.take_frame_load_of(document, id).filter(|_| false) {'''
+
+[[mutant]]
+name = "from the browser: left to its load"
+file = "crates/renderer/src/render_thread/documents.rs"
+from = '''            if let Some(load) = cx.take_frame_load_of(document, id) {'''
+to = '''            if let Some(load) = cx.take_frame_load_of(document, id).filter(|load| load.navigation.is_none()) {'''
+
+[[mutant]]
+name = "asked by the child's origin"
+file = "crates/browser/src/web_contents.rs"
+from = '''let origin = self.frame_tree.origin(self.frame_tree.parent(frame)?)?;'''
+to = '''self.frame_tree.parent(frame)?;
+        let origin = self.frame_tree.origin(frame)?;'''

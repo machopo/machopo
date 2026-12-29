@@ -86,6 +86,7 @@ pub enum ResourceInitiator {
     Body,
     Css,
     Fetch,
+    Iframe,
     /// SVG's `<image>`.
     Image,
     Img,
@@ -111,6 +112,7 @@ impl ResourceInitiator {
             Self::Body => "body",
             Self::Css => "css",
             Self::Fetch => "fetch",
+            Self::Iframe => "iframe",
             Self::Image => "image",
             Self::Img => "img",
             Self::Input => "input",
@@ -192,6 +194,21 @@ impl ResourceTiming {
         }
         self
     }
+}
+
+/// The document that an `<iframe>` asked its frame to load, till its own
+/// document's `performance` tells of it (`Cx::set_frame_load`; Blink's
+/// `HTMLFrameOwnerElement::fallback_timing_info_`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FrameLoad {
+    /// Its host's number for the navigation, by which the browser tells how it
+    /// went; none for one that only looks like another document's (one to a
+    /// fragment of the document shown).
+    pub navigation: Option<u64>,
+    /// The URL it asked for, before any redirect.
+    pub name: String,
+    /// When it asked.
+    pub start: Instant,
 }
 
 /// A load a document or a worker asked for that is over, for its

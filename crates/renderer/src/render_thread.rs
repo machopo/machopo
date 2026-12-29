@@ -3256,6 +3256,11 @@ impl RenderThread {
                     active.document_load_completed(frame, navigation_id, status);
                 }
             }
+            RendererMsg::AddResourceTimingFromChild { frame, id, timing } => {
+                if let Some(mut active) = local_root.and_then(|r| self.active_root(r)) {
+                    active.add_resource_timing_from_child(frame, id, &timing);
+                }
+            }
             RendererMsg::NavigationDropped { frame, id } => {
                 if let Some(frame) = frame.as_local()
                     && let Some(mut active) = local_root.and_then(|r| self.active_root(r))

@@ -5,13 +5,20 @@ timeout = 600
 [[mutant]]
 name = "the name after the redirect"
 file = "crates/renderer/src/resource_timing.rs"
-from = '''EndedLoad::unknown(self.document, self.name, self.initiator, start, start);'''
-to = '''EndedLoad::unknown(self.document, end.head.map_or(self.name, |head| head.url.clone()), self.initiator, start, start);'''
+from = '''        let times = head.timing.as_ref().filter(|_| head.timing_allow_passed);
+        self.told('''
+to = '''        let times = head.timing.as_ref().filter(|_| head.timing_allow_passed);
+        Self {
+            name: head.url.clone(),
+            ..self
+        }
+        .told('''
 
 [[mutant]]
 name = "no render blocking"
 file = "crates/renderer/src/resource_timing.rs"
-from = '''load.timing.render_blocking = self.render_blocking;'''
+from = '''            render_blocking: self.render_blocking,
+'''
 to = ''''''
 
 [[mutant]]
@@ -41,18 +48,16 @@ to = '''let _ = mode;'''
 [[mutant]]
 name = "times: told though not allowed"
 file = "crates/renderer/src/resource_timing.rs"
-from = '''        if head.timing_allow_passed
-            && let Some(times)'''
-to = '''        if true
-            && let Some(times)'''
+from = '''.filter(|_| head.timing_allow_passed);'''
+to = ''';'''
 
 [[mutant]]
 name = "sizes: told though not allowed"
 file = "crates/renderer/src/resource_timing.rs"
 from = '''    if head.timing_allow_passed {
-        timing.next_hop_protocol'''
+        let server_timing'''
 to = '''    if true {
-        timing.next_hop_protocol'''
+        let server_timing'''
 
 [[mutant]]
 name = "redirect: no start"
@@ -85,13 +90,15 @@ to = '''                None => at(times.request_start),'''
 [[mutant]]
 name = "hidden: no fetch start"
 file = "crates/renderer/src/resource_timing.rs"
-from = '''timing.fetch_start = load.timing.fetch_start;'''
+from = '''            fetch_start: load.timing.fetch_start,
+'''
 to = ''''''
 
 [[mutant]]
 name = "the network says when it ended"
 file = "crates/renderer/src/resource_timing.rs"
-from = '''timing.response_end = load.timing.response_end;'''
+from = '''            response_end: Some(at(end)),
+'''
 to = ''''''
 
 [[mutant]]
@@ -156,8 +163,8 @@ to = '''if head.tainting != ResponseTainting::Opaque {'''
 [[mutant]]
 name = "type: as it came"
 file = "crates/renderer/src/resource_timing.rs"
-from = '''timing.content_type = minimized_mime_type(&head.mime_type).to_owned();'''
-to = '''timing.content_type = head.mime_type.clone();'''
+from = '''minimized_mime_type(mime_type).to_owned()'''
+to = '''mime_type.to_owned()'''
 
 [[mutant]]
 name = "type: SVG is XML"

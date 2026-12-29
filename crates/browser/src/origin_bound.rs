@@ -5,8 +5,9 @@
 //! the origin filter before sending IPC or exporting capabilities (such as
 //! `Blob` grants) a compile error rather than a runtime cross-origin leak.
 
-use protocol::network::{LoadTiming, RedirectInfo};
-use protocol::renderer::RedirectSummary;
+use protocol::BoundedString;
+use protocol::network::{LoadTiming, RedirectInfo, ResponseHead};
+use protocol::renderer::{FrameLoadResponse, FrameLoadTiming, RedirectSummary};
 
 use crate::site_info::SiteInfo;
 
@@ -233,6 +234,67 @@ impl RedirectChain {
                 .and_then(|hop| hop.timing)
                 .map(|timing| timing.response_end),
         }
+    }
+
+    /// What of the load that ended in `response` the document of `parent`'s
+    /// origin may know, whose `<iframe>` asked for it (its body still to come):
+    /// nothing unless each server on the way lets it (Fetch's "TAO check", as
+    /// for its own subresources), and the answer itself only if none of them
+    /// was another origin's.
+    pub(crate) fn timing_for_parent(
+        &self,
+        response: &ResponseHead,
+        parent: &url::Origin,
+    ) -> Option<FrameLoadTiming> {
+        let url = url::Url::parse(&response.url).ok()?;
+        if !matches!(url.scheme(), "http" | "https") {
+            return None;
+        }
+        let response_origin = url.origin();
+        let hops = self
+            .hops
+            .iter()
+            .map(|hop| (hop.origin.as_ref(), &hop.timing_allow_origin));
+        let own = parent.ascii_serialization();
+        // Once another origin had a part in it, a server has to say so, its own
+        // too; to an origin it can't tell, after one origin that isn't the
+        // document's led to yet another.
+        let (mut crossed, mut tainted) = (false, false);
+        let mut before = None;
+        for (origin, headers) in hops.chain([(Some(&response_origin), &response.headers)]) {
+            if let Some(before) = before {
+                tainted |= before != origin && before != Some(parent);
+            }
+            crossed |= origin != Some(parent);
+            let asks = if tainted { "null" } else { own.as_str() };
+            if crossed && !site::timing_allow_origin::allows(headers, Some(asks)) {
+                return None;
+            }
+            before = Some(origin);
+        }
+        let header = |name: &str| protocol::header_list::get(&response.headers, name);
+        Some(FrameLoadTiming {
+            timing: response.timing?,
+            redirect_end: self
+                .hops
+                .last()
+                .and_then(|hop| hop.timing)
+                .map(|timing| timing.receive_headers_end),
+            is_secure: url.scheme() == "https",
+            protocol: BoundedString::try_new(response.protocol.as_str()).unwrap_or_default(),
+            cache_state: response.cache_state,
+            server_timing: header("server-timing")
+                .and_then(|value| BoundedString::try_new(value).ok()),
+            encoded_body_length: 0,
+            decoded_body_length: 0,
+            response: (!crossed).then(|| FrameLoadResponse {
+                status: response.status,
+                mime_type: BoundedString::try_new(response.mime_type.as_str()).unwrap_or_default(),
+                content_encoding: header("content-encoding")
+                    .and_then(|value| BoundedString::try_new(value).ok())
+                    .unwrap_or_default(),
+            }),
+        })
     }
 }
 
@@ -518,6 +580,114 @@ mod tests {
                 end: Some(tick(base, 25)),
             }
         );
+    }
+
+    /// What the parent of an iframe may know of how its document came: all of
+    /// it, all but the answer, or nothing.
+    #[test]
+    fn a_parent_knows_what_each_server_on_the_way_lets_it() {
+        let base = TimeTicks::now();
+        let a = origin("https://a.test/");
+        // The hops, and the document last: each its host, and what its
+        // `Timing-Allow-Origin` says.
+        let told = |hops: &[(&str, Option<&str>)], parent: &url::Origin| {
+            let mut chain = RedirectChain::default();
+            let (last, redirects) = hops.split_last().unwrap();
+            let response = |(host, allow): &(&str, Option<&str>), at| {
+                let url = format!("https://{host}.test/");
+                redirect_info(&url, Some(timing_at(base, at, at + 5)), *allow)
+            };
+            for (hop, at) in redirects.iter().zip((10..).step_by(10)) {
+                chain.push(&response(hop, at));
+            }
+            let mut head = response(last, 90).response;
+            head.status = 404;
+            let timing = chain.timing_for_parent(&head, parent)?;
+            assert_eq!(timing.timing, timing_at(base, 90, 95));
+            let redirected = u64::try_from(redirects.len()).unwrap();
+            assert_eq!(
+                timing.redirect_end,
+                (redirected > 0).then(|| tick(base, redirected * 10 + 5)),
+                "{hops:?}"
+            );
+            Some(timing.response.map(|response| response.status))
+        };
+        let (all, answer_hidden, nothing) = (Some(Some(404)), Some(None), None);
+        let any = Some("*");
+        let named = Some("https://a.test");
+        for (hops, expected) in [
+            (&[("a", None)][..], all),
+            (&[("a", None), ("a", None)], all),
+            (&[("a", None), ("a", None), ("a", None)], all),
+            (&[("b", None)], nothing),
+            (&[("b", any)], answer_hidden),
+            (&[("b", named)], answer_hidden),
+            (&[("b", Some("https://b.test"))], nothing),
+            (&[("a", None), ("b", None)], nothing),
+            (&[("a", None), ("b", any)], answer_hidden),
+            (&[("a", None), ("b", named)], answer_hidden),
+            (&[("b", None), ("a", None)], nothing),
+            (&[("b", None), ("a", any)], nothing),
+            (&[("b", any), ("a", None)], nothing),
+            (&[("b", any), ("a", any)], answer_hidden),
+            // Another origin led there: the document's own is not told whose
+            // it is, which goes for the document's too.
+            (&[("b", any), ("a", named)], nothing),
+            (&[("b", any), ("a", Some("null"))], answer_hidden),
+            (&[("b", any), ("b", named)], answer_hidden),
+            (&[("b", any), ("c", named)], nothing),
+            (&[("b", any), ("c", any), ("c", named)], nothing),
+            (&[("a", None), ("b", any), ("c", named)], nothing),
+            (&[("a", None), ("b", any), ("a", None)], nothing),
+            (&[("a", None), ("b", any), ("a", any)], answer_hidden),
+        ] {
+            assert_eq!(told(hops, &a), expected, "{hops:?}");
+        }
+        // A sandboxed parent is of no origin a server can name.
+        let opaque = url::Origin::new_opaque();
+        assert_eq!(told(&[("a", None)], &opaque), nothing);
+        assert_eq!(told(&[("a", named)], &opaque), nothing);
+        assert_eq!(told(&[("a", Some("null"))], &opaque), answer_hidden);
+    }
+
+    #[test]
+    fn a_parent_is_told_what_its_message_has_room_for() {
+        let base = TimeTicks::now();
+        let a = origin("http://a.test/");
+        let head = |url: &str, headers: &[(&str, &str)]| {
+            let mut head = redirect_info(url, Some(timing_at(base, 1, 2)), None).response;
+            head.mime_type = "text/html".to_owned();
+            head.headers = headers
+                .iter()
+                .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
+                .collect();
+            RedirectChain::default().timing_for_parent(&head, &a)
+        };
+        let timing = head(
+            "http://a.test/",
+            &[
+                ("server-timing", "a"),
+                ("content-encoding", "br"),
+                ("server-timing", "b"),
+                ("set-cookie", "secret"),
+            ],
+        )
+        .unwrap();
+        assert!(!timing.is_secure);
+        assert_eq!(timing.protocol, "http/1.1");
+        assert_eq!(timing.server_timing.as_deref(), Some("a, b"));
+        let response = timing.response.unwrap();
+        assert_eq!(response.mime_type, "text/html");
+        assert_eq!(response.content_encoding, "br");
+        // Longer than there is room for: as if not sent.
+        let long = "x".repeat(protocol::renderer::MAX_SERVER_TIMING_BYTES + 1);
+        let headers = [("server-timing", &*long), ("content-encoding", &*long)];
+        let timing = head("http://a.test/", &headers).unwrap();
+        assert_eq!(timing.server_timing, None);
+        assert_eq!(timing.response.unwrap().content_encoding, "");
+        // Not loaded over HTTP, though of the document's origin.
+        assert!(head("blob:http://a.test/x", &[]).is_none());
+        assert!(head("data:text/html,x", &[]).is_none());
     }
 
     #[test]

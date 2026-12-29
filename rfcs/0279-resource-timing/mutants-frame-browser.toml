@@ -1,0 +1,120 @@
+# When the browser tells a page of what its iframes loaded.
+test = ["cargo", "test", "-q", "-p", "browser", "--test", "it", "resource_timing::"]
+timeout = 600
+
+[[mutant]]
+name = "parent asked: whoever did"
+file = "crates/browser/src/web_contents.rs"
+from = '''asked.initiator.is_some() && asked.initiator == self.frame_tree.parent(frame);'''
+to = '''asked.initiator.is_some();'''
+
+[[mutant]]
+name = "parent asked: never"
+file = "crates/browser/src/web_contents.rs"
+from = '''asked.initiator.is_some() && asked.initiator == self.frame_tree.parent(frame);'''
+to = '''asked.initiator.is_none() && asked.initiator == self.frame_tree.parent(frame);'''
+
+[[mutant]]
+name = "no content: not told"
+file = "crates/browser/src/web_contents.rs"
+from = '''            self.tell_parent(frame, parent_timing, &status);
+            return self.abort_navigation'''
+to = '''            drop((parent_timing, status));
+            return self.abort_navigation'''
+
+[[mutant]]
+name = "no content: told after"
+file = "crates/browser/src/web_contents.rs"
+from = '''            self.tell_parent(frame, parent_timing, &status);
+            return self.abort_navigation(frame, navigation_id);'''
+to = '''            self.abort_navigation(frame, navigation_id);
+            return self.tell_parent(frame, parent_timing, &status);'''
+
+[[mutant]]
+name = "no content: whoever asked"
+file = "crates/browser/src/web_contents.rs"
+from = '''.filter(|navigation| navigation.id == navigation_id && navigation.parent_asked)'''
+to = '''.filter(|navigation| navigation.id == navigation_id)'''
+
+[[mutant]]
+name = "told as the load ends: not"
+file = "crates/browser/src/web_contents.rs"
+from = '''            self.tell_parent(frame, load.take_parent_timing(), &status);
+'''
+to = '''            drop(load.take_parent_timing());
+'''
+
+[[mutant]]
+name = "told as the load ends: after its document"
+file = "crates/browser/src/web_contents.rs"
+from = '''            self.tell_parent(frame, load.take_parent_timing(), &status);
+            load.complete(status);'''
+to = '''            let timing = load.take_parent_timing();
+            load.complete(status.clone());
+            self.tell_parent(frame, timing, &status);'''
+
+[[mutant]]
+name = "told as it commits: not"
+file = "crates/browser/src/web_contents.rs"
+from = '''                self.tell_parent(frame, parent_timing, status);
+                None'''
+to = '''                let _ = status;
+                None'''
+
+[[mutant]]
+name = "told as it commits: kept"
+file = "crates/browser/src/web_contents.rs"
+from = '''            Some(status) => {
+                self.tell_parent(frame, parent_timing, status);
+                None
+            }
+            None => parent_timing,'''
+to = '''            Some(_) => parent_timing,
+            None => parent_timing,'''
+
+[[mutant]]
+name = "told as it commits: whoever asked"
+file = "crates/browser/src/web_contents.rs"
+from = '''            .filter(|_| parent_asked)
+'''
+to = ''''''
+
+[[mutant]]
+name = "told as it commits, its body still to come"
+file = "crates/browser/src/web_contents.rs"
+from = '''            None => parent_timing,
+        };'''
+to = '''            None => {
+                let status = CompletionStatus { error: None, encoded_body_length: 0, decoded_body_length: 0, completion_time: TimeTicks::now() };
+                self.tell_parent(frame, parent_timing, &status);
+                None
+            }
+        };'''
+
+[[mutant]]
+name = "ended: broken off too"
+file = "crates/browser/src/navigation_request.rs"
+from = '''        if status.error.is_some() {
+            return None;
+        }
+        self.timing'''
+to = '''        self.timing'''
+
+[[mutant]]
+name = "ended: when its head came"
+file = "crates/browser/src/navigation_request.rs"
+from = '''        self.timing.timing.response_end = status.completion_time;
+'''
+to = ''''''
+
+[[mutant]]
+name = "ended: encoded"
+file = "crates/browser/src/navigation_request.rs"
+from = '''self.timing.encoded_body_length = status.encoded_body_length;'''
+to = ''''''
+
+[[mutant]]
+name = "ended: decoded"
+file = "crates/browser/src/navigation_request.rs"
+from = '''self.timing.decoded_body_length = status.decoded_body_length;'''
+to = ''''''

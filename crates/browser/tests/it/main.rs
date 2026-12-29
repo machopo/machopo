@@ -42,6 +42,7 @@ mod renderer_message_fuzz;
 mod renderer_process;
 mod renderer_to_gpu_fuzz;
 mod request_results;
+mod resource_timing;
 mod site_per_process;
 mod storage_access;
 mod video_decoder;

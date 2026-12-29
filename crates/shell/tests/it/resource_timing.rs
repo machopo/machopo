@@ -1389,3 +1389,367 @@ for (const p of ['/hidden', '/allowed']) {
         ]
     );
 }
+
+/// What the pages with iframes share: `frame(src, set)` adds one, whose `loads`
+/// has what the page's entries said of `src` at each of its `load`s.
+const FRAMES: &str = r#"
+const SAME_SITE = `http://sub.a.test:${location.port}`, OTHER = `http://b.test:${location.port}`;
+const bare = src => src.replace(/^http:\/\/[^/]+/, '');
+const frame = (src, set = {}) => {
+  const element = document.createElement('iframe');
+  for (const [key, value] of Object.entries(set)) element.setAttribute(key, value);
+  element.loads = [];
+  element.onload = () => element.loads.push(told(bare(element.getAttribute('src') ?? '')));
+  if (src !== undefined) element.src = src;
+  document.body.append(element);
+  return element;
+};
+const loaded = (element, times = 1) => until(() => element.loads.length >= times);
+const all = () => performance.getEntriesByType('resource')
+  .filter(e => e.initiatorType === 'iframe').map(e => path(e) + ' ' + times(e))
+  .sort().join(' + ') || 'none';
+const clear = () => performance.clearResourceTimings();
+"#;
+
+fn page_with_frames(head: &str, body: &str) -> Route {
+    page(head, &format!("{FRAMES}{body}"))
+}
+
+/// An iframe's document is in its page's `performance` by the iframe's `load`,
+/// wherever it was loaded: all of it, if it is the page's own server's; all but
+/// what it is, if another's lets the page's origin know; else when it started
+/// and that it is over.
+#[test]
+fn an_iframes_document_is_told_of_as_far_as_its_server_lets_it() {
+    let body = r#"
+for (const [src, set] of [
+  ['/html'], ['/missing'], ['/html#there'], ['/html', { sandbox: '' }], ['/to-same'],
+  [SAME_SITE + '/html'], [SAME_SITE + '/allowed'], [OTHER + '/html'], [OTHER + '/allowed'],
+  [OTHER + '/allowed', { sandbox: 'allow-scripts' }],
+  ['/to-other'], ['/to-other-allowed'], [OTHER + '/back'], [OTHER + '/back-allowed'],
+]) {
+  const element = frame(src, set);
+  await loaded(element);
+  const after = told(bare(src));
+  const measured = of(bare(src)).flatMap(e => e.serverTiming.map(m => m.name)).join();
+  log.push(src.replace(SAME_SITE, 'same-site ').replace(OTHER, 'other ') + ': '
+           + element.loads.join(' then ') + (after === element.loads[0] ? '' : ' then ' + after)
+           + ' ' + (measured || '-'));
+  element.remove();
+  clear();
+}
+const before = performance.now();
+const slow = frame('/slow');
+const asked = performance.now();
+await loaded(slow);
+const [e] = of('/slow');
+log.push([e.startTime >= before && e.startTime <= asked, e.responseStart >= e.startTime + 20,
+          e.responseEnd >= e.responseStart + 20, e.responseEnd <= performance.now()].join(' '));
+clear();
+const since = performance.now();
+await loaded(frame(OTHER + '/slow'));
+const [hidden] = of('/slow');
+log.push([hidden.startTime >= since, hidden.duration >= 40,
+          hidden.responseEnd <= performance.now()].join(' '));
+clear();
+const redirected = frame('/to-same');
+await loaded(redirected);
+const [r] = of('/to-same');
+log.push([r.redirectStart === r.startTime, r.redirectEnd >= r.redirectStart + 15,
+          r.fetchStart >= r.redirectEnd].join(' '));"#;
+    let html = |text: &str| Route::ok("text/html", text).with_header("Server-Timing", "m");
+    let allowed = |route: Route| route.with_header("Timing-Allow-Origin", "*");
+    let slow = |to: &str| Route::redirect(302, to).with_delay(Duration::from_millis(20));
+    let server = server(&[
+        ("/", page_with_frames("", body)),
+        ("/allowed", allowed(html("hello"))),
+        ("/html", html("hello")),
+        (
+            "/slow",
+            html(&"x".repeat(100_000))
+                .with_delay(Duration::from_millis(25))
+                .with_pause_in_body(50_000, Duration::from_millis(25)),
+        ),
+        ("/to-same", slow("/html")),
+    ]);
+    let (page, other) = ("a.test", "b.test");
+    for (from, to) in [
+        ("/to-other", server.url_for_host(other, "/html")),
+        ("/to-other-allowed", server.url_for_host(other, "/allowed")),
+        ("/back", server.url_for_host(page, "/allowed")),
+    ] {
+        server.serve(from, slow(&to));
+    }
+    let back = slow(&server.url_for_host(page, "/allowed"));
+    server.serve("/back-allowed", allowed(back));
+    let own = "iframe timed 305,5,5 200 - http/1.1 text/html m";
+    let let_know = "iframe timed 305,5,5 0 - http/1.1 - m";
+    let hidden = "iframe hidden 0,0,0 0 - - - -";
+    assert_eq!(
+        report(&server.url_for_host(page, "/"))
+            .lines()
+            .collect::<Vec<_>>(),
+        [
+            format!("/html: {own}"),
+            "/missing: iframe timed 309,9,9 404 - http/1.1 text/plain -".to_owned(),
+            format!("/html#there: {own}"),
+            format!("/html: {own}"),
+            format!("/to-same: {own}"),
+            format!("same-site /html: {hidden}"),
+            format!("same-site /allowed: {let_know}"),
+            format!("other /html: {hidden}"),
+            format!("other /allowed: {let_know}"),
+            format!("other /allowed: {let_know}"),
+            format!("/to-other: {hidden}"),
+            format!("/to-other-allowed: {let_know}"),
+            format!("other /back: {hidden}"),
+            format!("other /back-allowed: {let_know}"),
+            "true true true true".to_owned(),
+            "true true true".to_owned(),
+            "true true true".to_owned(),
+        ]
+    );
+}
+
+/// One whose document was refused, or never came, is told of with its `load`
+/// as well, though of the page's own server: when it started, and that it is
+/// over. One that shows nothing fires none, and is told of if it was answered;
+/// not one that is no load over HTTP, or broke off.
+#[test]
+fn an_iframe_that_shows_no_document_is_told_of_if_it_was_loaded() {
+    let refused = refused_port();
+    let body = r#"
+for (const src of [REFUSED, '/framed-by-nobody', '/no-ancestors', OTHER + '/refused-by-policy',
+                   '/to-refused']) {
+  const element = frame(src);
+  await loaded(element);
+  log.push(src.replace(REFUSED, 'refused').replace(OTHER, 'other ') + ': ' + element.loads);
+  element.remove();
+  clear();
+}
+for (const src of ['/nothing', OTHER + '/nothing-allowed']) {
+  const element = frame(src);
+  await until(() => of(bare(src)).length);
+  log.push(bare(src) + ': ' + told(bare(src)) + ' ' + element.loads.length);
+  element.remove();
+  clear();
+}
+const silent = [OTHER + '/nothing', '/short'].map(src => frame(src));
+const local = ['data:text/html,x', URL.createObjectURL(new Blob(['x'], { type: 'text/html' })),
+               'about:blank', undefined].map(src => frame(src));
+local.push(frame(undefined, { srcdoc: 'x' }));
+for (const element of local) await loaded(element);
+await until(() => silent[1].contentDocument.readyState === 'complete');
+const last = frame('/html');
+await loaded(last);
+log.push(all(), silent.map(element => element.loads.length).join());"#;
+    let policy = "<meta http-equiv=Content-Security-Policy content=\"frame-src 'self' data: blob: \
+                  http://b.test:PORT/nothing http://b.test:PORT/nothing-allowed REFUSED\">";
+    let html = || Route::ok("text/html", "hello");
+    let allowed = |route: Route| route.with_header("Timing-Allow-Origin", "*");
+    let server = server(&[
+        (
+            "/framed-by-nobody",
+            html().with_header("X-Frame-Options", "DENY"),
+        ),
+        ("/html", html()),
+        (
+            "/no-ancestors",
+            html().with_header("Content-Security-Policy", "frame-ancestors 'none'"),
+        ),
+        ("/nothing", Route::new(204, "")),
+        ("/nothing-allowed", allowed(Route::new(204, ""))),
+        ("/refused-by-policy", allowed(html())),
+        (
+            "/short",
+            html()
+                .close_delimited()
+                .with_header("Content-Length", "200"),
+        ),
+    ]);
+    let refused = format!("http://a.test:{}/refused", refused.port());
+    let port = server.url("/");
+    let port = port.trim_end_matches('/').rsplit(':').next().unwrap();
+    server.serve("/to-refused", Route::redirect(302, &refused));
+    server.serve(
+        "/",
+        page_with_frames(
+            &policy.replace("PORT", port).replace("REFUSED", &refused),
+            &format!("const REFUSED = '{refused}';{body}"),
+        ),
+    );
+    let hidden = "iframe hidden 0,0,0 0 - - -";
+    assert_eq!(
+        report(&server.url_for_host("a.test", "/"))
+            .lines()
+            .collect::<Vec<_>>(),
+        [
+            format!("refused: {hidden}"),
+            format!("/framed-by-nobody: {hidden}"),
+            format!("/no-ancestors: {hidden}"),
+            format!("other /refused-by-policy: {hidden}"),
+            format!("/to-refused: {hidden}"),
+            "/nothing: iframe timed 300,0,0 204 - http/1.1 text/plain 0".to_owned(),
+            "/nothing-allowed: iframe timed 300,0,0 0 - http/1.1 - 0".to_owned(),
+            "/html timed".to_owned(),
+            "0,0".to_owned(),
+        ]
+    );
+}
+
+/// Each time the page's `<iframe>` asks, by its `src`; not when its document
+/// goes elsewhere, whoever makes it go, or the page's script sets its
+/// `location`. What it asks for in place of what is still on its way is told of
+/// alone, and nothing of what was on its way as it went.
+#[test]
+fn only_what_the_iframe_asks_for_is_told_of() {
+    let body = r#"
+const element = frame('/html?1');
+await loaded(element);
+element.src = '/html?2';
+await loaded(element, 2);
+element.src = '/html?2';
+await loaded(element, 3);
+log.push('src: ' + all());
+clear();
+element.contentWindow.location = '/html?3';
+await loaded(element, 4);
+element.contentWindow.location.reload();
+await loaded(element, 5);
+element.name = 'named';
+const link = document.createElement('a');
+link.href = '/html?4';
+link.target = 'named';
+document.body.append(link);
+link.click();
+await loaded(element, 6);
+log.push('others: ' + all());
+const both = [frame(OTHER + '/html?1'), frame('/html?2')];
+for (const element of both) await loaded(element);
+log.push('at once: ' + all());
+clear();
+const other = frame(OTHER + '/allowed?1');
+await loaded(other);
+other.src = OTHER + '/allowed?2';
+await loaded(other, 2);
+other.src = '/html?3';
+await loaded(other, 3);
+log.push('from another site: ' + all());
+clear();
+const goes = frame('/goes');
+await until(() => goes.contentWindow.location.pathname === '/html'
+                  && goes.contentDocument.readyState === 'complete' && goes.loads.length);
+log.push('it goes itself: ' + all());
+clear();
+for (const [what, change] of [
+  ['another', e => { e.src = '/html?5'; }],
+  ['none', e => e.removeAttribute('src')],
+  ['markup', e => { e.srcdoc = 'x'; }],
+  ['data', e => { e.src = 'data:text/html,x'; }],
+  ['script', e => { e.src = 'javascript:1'; }],
+]) {
+  const element = frame('/held?' + what);
+  await fetch('/asked?' + what);
+  change(element);
+  await loaded(element);
+  log.push('in place, ' + what + ': ' + all());
+  element.remove();
+  clear();
+}
+const removed = frame('/held?removed');
+removed.remove();
+document.body.append(removed);
+removed.remove();
+// Answered as the script is busy, and gone before that is heard of.
+let gone;
+do {
+  gone?.remove();
+  clear();
+  gone = frame('/late');
+  await new Promise(resolve => setTimeout(resolve));
+} while (of('/late').length);
+for (const since = performance.now(); performance.now() < since + 150;) {}
+gone.remove();
+const moved = frame('/html?moved');
+const parent = document.createElement('p');
+document.body.append(parent);
+parent.append(moved);
+await loaded(moved);
+log.push('moved: ' + all());
+clear();
+frame('/held?stopped').contentWindow.stop();
+const last = frame('/html?last');
+await loaded(last);
+log.push('stopped: ' + all());"#;
+    let html = || Route::ok("text/html", "hello");
+    let held = Gate::new();
+    let server = server(&[
+        ("/", page_with_frames("", body)),
+        ("/allowed", html().with_header("Timing-Allow-Origin", "*")),
+        ("/asked", Route::ok("text/plain", "")),
+        (
+            "/goes",
+            Route::ok(
+                "text/html",
+                "<script>onload = () => { location = '/html?away'; }</script>",
+            ),
+        ),
+        ("/held", html().held(&held)),
+        ("/html", html()),
+        ("/late", html().with_delay(Duration::from_millis(50))),
+    ]);
+    assert_eq!(
+        report(&server.url_for_host("a.test", "/"))
+            .lines()
+            .collect::<Vec<_>>(),
+        [
+            "src: /html?1 timed + /html?2 timed + /html?2 timed",
+            "others: none",
+            "at once: /html?1 hidden + /html?2 timed",
+            "from another site: /allowed?1 timed + /allowed?2 timed + /html?3 timed",
+            "it goes itself: /goes timed",
+            "in place, another: /html?5 timed",
+            "in place, none: none",
+            "in place, markup: none",
+            "in place, data: none",
+            "in place, script: none",
+            "moved: /html?moved timed",
+            "stopped: /html?last timed",
+        ]
+    );
+    held.open();
+}
+
+/// An `<iframe>` sent to a fragment of the document it shows loads nothing; if
+/// that is another origin's, whose URL the page mustn't learn, it is told of as
+/// a load, as the `load` it fires says.
+#[test]
+fn a_fragment_of_another_origins_document_is_told_of_as_a_load() {
+    let body = r#"
+const own = frame('/html');
+await loaded(own);
+clear();
+own.src = '/html#there';
+await until(() => own.contentWindow.location.hash === '#there');
+own.contentWindow.location.reload();
+await loaded(own, 2);
+log.push(all());
+for (const origin of [SAME_SITE, OTHER]) {
+  const element = frame(origin + '/html');
+  await loaded(element);
+  clear();
+  element.src = origin + '/html#there';
+  await loaded(element, 2);
+  log.push(all());
+}"#;
+    let server = server(&[
+        ("/", page_with_frames("", body)),
+        ("/html", Route::ok("text/html", "hello")),
+    ]);
+    assert_eq!(
+        report(&server.url_for_host("a.test", "/"))
+            .lines()
+            .collect::<Vec<_>>(),
+        ["none", "/html#there hidden", "/html#there hidden",]
+    );
+}

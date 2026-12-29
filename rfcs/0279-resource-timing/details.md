@@ -199,6 +199,34 @@ machopo 跨網站的 iframe 在別的 process，所以照 WebKit 的話，廣告
 | `toJSON()` 裡的物件 | `serverTiming` 是新的陣列，裡面是同樣的 `PerformanceServerTiming`；`confidence` 是 `PerformanceTimingConfidence` |
 | `navigationId` | 同一份文件的每筆都一樣，是一個隨機的整數；iframe 有自己的，重新載入後換一個；worker 的是 0。`new PerformanceMark()` 的也是它那個 realm 的 |
 
+第 3 段的，2026-12-29 問的，同一個 Chrome。「只有開始和結束」的，開始是設 `src` 的當下，結束是 iframe 的 `load`；其他成員是 0 或空字串：
+
+| 情況 | Chrome 159 |
+| --- | --- |
+| 同源 | 完整的一筆，算父文件的，`iframe`、`non-blocking`，`name` 是要的網址（留著 `#fragment`）。404、500、沒有 `Location` 的 302、204、205 也是；204、205 沒有 `load`，照樣有 |
+| 什麼時候查得到 | iframe 的 `load` 之前。結束是 body 收完，不等子文件的子資源和它裡面的 iframe |
+| 跨源，沒有 `Timing-Allow-Origin` | 只有開始和結束；204 沒有 `load`，所以沒有 |
+| 跨源，有 `Timing-Allow-Origin` | 時間、大小、協定、`serverTiming` 都給；`responseStatus` 是 0，`contentType`、`contentEncoding` 是空的，加上 CORS 的 header 也一樣 |
+| 連不上、連線斷掉、不准連的 port、`X-Frame-Options`、`frame-ancestors`、父文件的 CSP 擋下（轉址之後才擋的也是） | 只有開始和結束 |
+| 轉址，都是同源 | 完整的一筆，有轉址的時間。兩次以上的只有開始和結束 |
+| 轉址，經過或到了別的 origin | 從離開父文件的 origin 起，每一個回應都要同意，父文件自己的伺服器也要；從別的 origin 再轉走之後，只有 `*` 和 `null` 算同意。`responseStatus`、`contentType` 不給 |
+| 從 HTTP 快取來的 | `transferSize` 是 0，`deliveryType` 是 `cache`，沒有協定 |
+| 沒有 `src`、`about:blank`、`data:`、`blob:`、`javascript:`、`srcdoc` | 沒有 |
+| 子文件自己換頁、父文件設 `contentWindow.location` 或叫它 `reload()`、`target` 指到它的連結、`document.open()` | 沒有 |
+| 下載、它顯示不了的型別 | 沒有，也沒有 `load` |
+| 還在路上或 body 收到一半時換 `src` | 只有新的那一筆 |
+| 還在路上或 body 收到一半時移掉 iframe、`window.stop()`；body 收到一半斷掉 | 沒有 |
+| 在樹裡搬到別的地方 | 一筆，重新載入的那一次 |
+| `src` 設成一樣的值 | 又一筆 |
+| `src` 只換 fragment | 同源的沒有；別的 origin 的文件有一筆只有開始和結束的，網頁分不出它沒有載入 |
+
+machopo 有幾種刻意和它不同，都是 Chrome 把先前那一次留到後來不相干的 `load` 才補，或者沒有照規範給：
+
+- 還在路上時拿掉 `src` 或改給 `srcdoc`：Chrome 在新文件的 `load` 補一筆先前那個網址的，machopo 沒有。規範裡新的導覽會蓋掉還沒報告的開始時刻。跨源的 204 之後再設成 `about:blank`、同源的只換 fragment 之後再 `reload()`，也一樣。
+- 兩次以上的同源轉址：machopo 給完整的（規範也是，每一跳都過得了 TAO）。
+- `loading=lazy` 的 iframe：Chrome 只有開始和結束，machopo 和一般的一樣。
+- 204 的 `contentType`：Chrome 是空的，machopo 照 header 給（規範也是）。
+
 ## WPT
 
 2026-12-27 的全量量測（machopo `c8058b4b`，WPT `0f195499`）：`resource-timing/` 7／169，`server-timing/` 2／10（同一個檔在 window 和 worker 各算一次，所以比檔案數多）。

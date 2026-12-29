@@ -4,6 +4,8 @@
 //! changed together, the frames' host told. What needs nothing of the
 //! engine is `Frames`'s; what does is asked of the `ScriptHost`.
 
+use std::time::Instant;
+
 use dom::{Dom, NodeRoot};
 use elise::Persistent;
 
@@ -32,6 +34,7 @@ pub fn navigate_child<H: ScriptHost>(
         cx.lend_layout(child_doc, |layout| layout.history_scroll_offset(child_id))
             .flatten()
     });
+    let start = Instant::now();
     // The document of the frame here whose navigation its host took.
     let mut sent = None;
     let fragment = host.with_frames(|frames, dom| {
@@ -78,6 +81,7 @@ pub fn navigate_child<H: ScriptHost>(
                 .and_then(|data| data.client.as_mut())
                 .and_then(|client| client.navigate_child(&asked, dom));
             if let Some(begin_id) = begin_id {
+                set_frame_load(dom, owner, &navigation, Some(begin_id), start);
                 let parent_document = parent
                     .and_then(|parent| frames.get(parent))
                     .map(|parent| parent.document.clone());
@@ -127,6 +131,7 @@ pub fn navigate_child<H: ScriptHost>(
                         return None;
                     }
                     dom.mutate(|cx| cx.set_frame_navigating(frame_document.get(cx.gc), true));
+                    set_frame_load(dom, owner, &navigation, None, start);
                     if let Some(found) = frames.get_mut(id) {
                         found.navigation = Some(Pending::Here(url));
                     }
@@ -165,8 +170,9 @@ pub fn navigate_child<H: ScriptHost>(
         if let Some(client) = frames
             .local_root_data_mut(local_root)
             .and_then(|data| data.client.as_mut())
+            && let Some(begin_id) = client.navigate_child(&asked, dom)
         {
-            let _ = client.navigate_child(&asked, dom);
+            set_frame_load(dom, owner, &navigation, Some(begin_id), start);
         }
         None
     });
@@ -176,6 +182,30 @@ pub fn navigate_child<H: ScriptHost>(
         crate::document_loader::abort_for_navigation(host, &document);
     }
     fragment
+}
+
+/// `owner`, an `<iframe>`, asked at `start` for its frame's `navigation`, its
+/// host's `id`: its document's `performance` tells of it as it ends, and no
+/// more of the one before, which it takes the place of.
+fn set_frame_load(
+    dom: &mut Dom,
+    owner: &NodeRoot,
+    navigation: &ChildNavigation,
+    id: Option<u64>,
+    start: Instant,
+) {
+    let load = match navigation {
+        ChildNavigation::Src(url) if dom::EndedLoad::tells_of(url) => Some(dom::FrameLoad {
+            navigation: id,
+            name: url.clone(),
+            start,
+        }),
+        ChildNavigation::Src(_) | ChildNavigation::Srcdoc(_) | ChildNavigation::AboutBlank => None,
+    };
+    dom.mutate(|cx| {
+        let owner = owner.get(cx.gc);
+        cx.set_frame_load(cx.document_of(owner), cx.node_id(owner), load);
+    });
 }
 
 /// `window.stop()` (HTML's "stop document loading", Blink's

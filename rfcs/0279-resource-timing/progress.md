@@ -14,7 +14,7 @@
 | 1d `net` 判斷 TAO，快取分三種 | ✅ | 2026-12-28 |
 | 1e window 的子資源有 `resource` 的 entry | ✅ | 2026-12-28 |
 | 2 worker、`Server-Timing`、`toJSON()`、`navigationId`、`EventSource` | ✅ | 2026-12-29 |
-| 3 iframe | | |
+| 3 iframe | ✅ | 2026-12-29 |
 
 ## 驗收
 
@@ -36,6 +36,9 @@
 | `EventSource` | 每一次連線一筆，每一條結束的路；轉址；被 CSP 擋下的 | `cargo test -p shell --test it resource_timing::each_connection`，`cargo test -p renderer --lib eventsource` |
 | `Server-Timing` | 解析的每一種寫法；子資源和文件的；沒過 TAO 的是空的 | `cargo test -p site server_timing`，`cargo test -p shell --test it resource_timing::a_server_says` |
 | `toJSON()`、`navigationId` | 每一種 entry 的成員和順序；同一份文件的都一樣，worker 的是 0 | `cargo test -p dom_js --test it performance::` |
+| iframe | 父文件看到什麼：同源、跨源有沒有同意、每一種轉址；在 `load` 之前；時間 | `cargo test -p shell --test it resource_timing::an_iframes_document`，`cargo test -p browser --lib a_parent_` |
+| | 每一條結束的路：載入失敗、被擋下、204、body 斷掉、換掉、移掉、停止；不是父文件要的沒有 | `cargo test -p shell --test it resource_timing::` 的 `an_iframe_that_shows_no_document`、`only_what_the_iframe_asks_for`、`a_fragment_of_another` |
+| | 沒有同意的，Browser 不送，不管父文件的 renderer 做什麼；送的比 iframe 的 `load` 早 | `cargo test -p browser --test it resource_timing::` |
 | WPT | `resource-timing/`、`server-timing/`、`navigation-timing/`、`performance-timeline/`、`user-timing/`、`hr-time/`、`preload/modulepreload.html` | `python scripts/test.py wpt <目錄>` |
 
 ## 做過的檢查
@@ -139,3 +142,49 @@ renderer 的記憶體在載入幾千個之後多 3 到 13 MiB（那個頁面跑�
 
 - 跨源 `no-cors` 的 `fetch()`，伺服器給了 `Timing-Allow-Origin` 時，Chrome 的 `decodedBodySize` 是真的大小，machopo 是 0：body 沒有交給任何人，沒有人數過。改成 `net` 讀的時候就數。
 - `xhr/send-redirect.htm` 整個目錄一起跑時偶爾有 1 項失敗，和這一段無關：測試的伺服器對 304 也送了 body，留在連線裡的 byte 被下一個請求讀到。`.ini` 標成偶爾失敗，寫了原因。
+
+### 第 3 段
+
+2026-12-29，Windows 11。
+
+**測試**
+
+| 跑了什麼 | 結果 |
+| --- | --- |
+| `cargo test --workspace` | 10,779 條過，13 條略過，2 條沒過，都看時間（`browser` 的 `viz_in_a_gpu_process_draws_a_clients_frames`，`net` 的 `clear_site_data_cookies_drops_queued_reports_for_matching_storage_key`，見下面），當時同一台機器還在編譯；各單獨跑 5 次都過，機器空出來後兩個 crate 整套再跑一次也都過 |
+| clippy、`cargo fmt --check`、`sanity.py` 的八項、`protocol_overview.py --check` | 全過 |
+| `test.py boundary`，再加 `--explore 20` | 84 個情境和 20 個新的 seed，都和預期一樣 |
+
+**WPT**
+
+| 目錄 | 結果 |
+| --- | --- |
+| `resource-timing/`，169 份 | 88 份全過（第 2 段 71 份），1,179 項過了 881 項（第 2 段 707 項） |
+| `performance-timeline/`、`navigation-timing/`、`user-timing/`、`hr-time/`、`server-timing/`、`preload/modulepreload.html`、`the-iframe-element/`、`x-frame-options/`，和 CSP 的 `frame-src/`、`frame-ancestors/`、`child-src/`，356 份 | 2,597 項過了 2,541 項；11 份和預期不同，都不是這一段造成的 |
+
+`resource-timing/` 裡和 iframe 有關、還沒過的，缺的都是別的東西：`<object>`、`<embed>` 和 `<frame>`，`<meta http-equiv=refresh>`（iframe 的文件靠它換頁），`csp` 屬性，下載。`iframe-with-download.html` 之前是因為 iframe 都沒有 entry 才過的，現在不過：machopo 沒有下載，把檔案當成文件。
+
+和預期不同的 11 份，換成 `main`（`959d052f`）的 machopo 再跑一次來比：
+
+- 10 份的結果和 `main` 一樣，是預期值過時（8 份比預期好），沒有在這裡更新。
+- `iframe_sandbox_allow_top_navigation_by_user_activation_with_user_gesture.html` 有時候逾時：WebDriver 點 iframe 裡的按鈕時得到 `element click intercepted`。兩邊各單獨跑 4 次，`main` 4 次都逾時，這一段逾時 3 次，所以原來就是這樣。
+
+**mutation test**（`mutants-frame-timing.toml`、`mutants-frame-browser.toml`、`mutants-frame-renderer.toml`、`mutants-frame-shell.toml`）：66 條全部抓到
+
+- 第一輪沒抓到、補了測試的 4 條：在別的 origin 連著轉址兩次；經過別的 origin 再到第三個；子文件自己要的 204；沒有同意的 entry 的結束和開始是同一刻。
+- `renderer` 的 `resource_timing.rs` 這一段重新分過函式，前兩段的 `mutants-renderer.toml` 和 `mutants-server-timing.toml` 裡弄壞它的 46 條，對不上的改過之後全部重跑，都抓到了。前兩段的其他條沒有重跑，它們弄壞的那幾行沒有動。
+
+**效能**：release，`main` 和這一段輪流各跑 20 次，頁面載入很多個很小的 iframe（一次 6 個，`load` 之後就拿掉），中位數（分兩輪，列的是兩輪的範圍）：
+
+| iframe 的文件 | `main`，每個載入（ms） | 這一段（ms） |
+| --- | --- | --- |
+| 同源 | 1.263 到 1.286 | 1.282 到 1.298 |
+| 別的 site，沒有 `Timing-Allow-Origin` | 5.463 到 5.510 | 5.188 到 5.262 |
+| 別的 site，有 `Timing-Allow-Origin` | 5.152 到 5.287 | 5.240 到 5.467 |
+
+同源的每個多 0.01 到 0.02 ms（1% 到 1.5%），兩輪都是；應該是 Browser 給父文件的一則訊息和多出來的那筆 entry，沒有再細分。別的 site 的一增一減，比每次之間的差別（最多差到 3 ms）小得多，看不出變化。renderer 的記憶體沒有變多。
+
+**做的時候才發現的**
+
+- 整個 workspace 和別的編譯一起跑時，`net` 的 `clear_site_data_cookies_drops_queued_reports_for_matching_storage_key` 失敗一次：它要在 100 ms 內做完一個請求，不然還沒清掉的報告就先送出去了。單獨跑 5 次都過，和這一段無關，沒有改它。
+- 網址裡帶帳號密碼的 iframe，Chrome 不載入，machopo 會。原來就是這樣，寫進 `docs/limitations.md`。

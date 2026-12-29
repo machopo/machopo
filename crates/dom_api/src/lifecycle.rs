@@ -132,6 +132,7 @@ pub fn dispatch_remote_frame_load<H: ScriptHost>(
             .then(|| cx.root(owner))
     });
     if let Some(owner) = owner {
+        tell_of_frame_load(host, &owner);
         fire_event(host, &TargetRoot::Node(owner), event::LOAD, false, false);
     }
     true
@@ -271,6 +272,29 @@ pub(crate) fn end_load<H: ScriptHost>(host: &mut H, document: &NodeRoot) {
     crate::frame::check_parent_completed(host, &parent);
 }
 
+/// `owner`'s `load` is about to fire: if its document's `performance` hasn't
+/// been told of what `owner` asked its frame to load, it is now, of when that
+/// was and that it is over, which is all the `load` says anyway (Blink's
+/// `HTMLFrameOwnerElement::ReportFallbackResourceTimingIfNeeded`): the browser
+/// hasn't told how it went, so it failed, or was a server's that doesn't let
+/// this document's origin know.
+fn tell_of_frame_load<H: ScriptHost>(host: &mut H, owner: &NodeRoot) {
+    host.mutate(|cx| {
+        let owner = owner.get(cx.gc);
+        let document = cx.document_of(owner);
+        if let Some(load) = cx.take_frame_load(document, cx.node_id(owner)) {
+            let ended = dom::EndedLoad::unknown(
+                cx.node_id(document),
+                load.name,
+                dom::ResourceInitiator::Iframe,
+                load.start,
+                Instant::now(),
+            );
+            crate::add_ended_load(cx, ended);
+        }
+    });
+}
+
 /// HTML's "iframe load event steps" for `owner`, whose frame is of this
 /// process: its `load`, unless its content document mutes it (opened
 /// while an earlier `load` of its iframe was fired, `Cx::open_document`);
@@ -285,6 +309,7 @@ pub(crate) fn fire_iframe_load<H: ScriptHost>(host: &mut H, owner: &NodeRoot) {
     {
         return;
     }
+    tell_of_frame_load(host, owner);
     fire_event(
         host,
         &TargetRoot::Node(owner.clone()),

@@ -115,18 +115,18 @@ to = '''matches!(c, ' ' | '\t' | ',' | ';' | '=' | '"')'''
 [[mutant]]
 name = "a resource's isn't read"
 file = "crates/renderer/src/resource_timing.rs"
-from = '''timing.server_timing = protocol::header_list::get(&head.headers, "server-timing")'''
-to = '''timing.server_timing = protocol::header_list::get(&head.headers, "x-server-timing")'''
+from = '''let server_timing = protocol::header_list::get(&head.headers, "server-timing")'''
+to = '''let server_timing = protocol::header_list::get(&head.headers, "x-server-timing")'''
 test = ["cargo", "test", "-q", "-p", "shell", "--test", "it", "resource_timing::a_server_says"]
 
 [[mutant]]
 name = "another origin's is told"
 file = "crates/renderer/src/resource_timing.rs"
 from = '''    if head.timing_allow_passed {
-        timing.next_hop_protocol'''
-to = '''    timing.server_timing = protocol::header_list::get(&head.headers, "server-timing").map_or_else(Vec::new, |value| site::server_timing::parse(&value));
+        let server_timing'''
+to = '''    timing.server_timing = protocol::header_list::get(&head.headers, "server-timing").as_deref().map_or_else(Vec::new, site::server_timing::parse);
     if head.timing_allow_passed {
-        timing.next_hop_protocol'''
+        let server_timing'''
 test = ["cargo", "test", "-q", "-p", "shell", "--test", "it", "resource_timing::a_server_says"]
 
 [[mutant]]
