@@ -1074,7 +1074,33 @@ struct Page {
     things: Things,
     /// Where it draws, and what it reads: none is the canvas.
     bound: [Option<FramebufferId>; 2],
+    /// It has drawn from a vertex that is too far for Direct3D.
+    went_too_far: bool,
     called: Vec<String>,
+}
+
+/// Whether it draws from a vertex that isn't to be had with 32 bits for how far it is, as
+/// Direct3D 11 has: the context that asks for one is given up, and no other.
+fn goes_too_far(command: &Command<'_>) -> bool {
+    let is_far = |first: i32| first > 1 << 20;
+    match command {
+        // Of each the first, and then the count, and how many instances if they are.
+        Command::MultiDraw {
+            kind: None,
+            is_instanced,
+            draws,
+            ..
+        } => {
+            let numbers = draws.as_chunks().0;
+            let firsts = numbers.len() / if *is_instanced { 3 } else { 2 };
+            let mut firsts = numbers[..firsts].iter();
+            firsts.any(|first| is_far(i32::from_ne_bytes(*first)))
+        }
+        Command::DrawArrays { first, .. } | Command::DrawArraysInstanced { first, .. } => {
+            is_far(*first)
+        }
+        _ => false,
+    }
 }
 
 impl Page {
@@ -1393,6 +1419,7 @@ impl Page {
                 _ => {}
             }
             push(&mut batch, &command).unwrap();
+            self.went_too_far |= cfg!(windows) && goes_too_far(&command);
             self.called.push(format!("{command:?}"));
         }
         batch
@@ -1634,6 +1661,7 @@ fn a_page_calls_anything_and_only_it_hears_of_it() {
             random: Random::of_page(0),
             things: Things::default(),
             bound: [None; 2],
+            went_too_far: false,
             called: Vec::new(),
         };
         // As one of WebGL 1's: none is written to a buffer.
@@ -1647,6 +1675,7 @@ fn a_page_calls_anything_and_only_it_hears_of_it() {
                 random: Random::of_page(page),
                 things: Things::default(),
                 bound: [None; 2],
+                went_too_far: false,
                 called: Vec::new(),
             };
             let begin = calls.begin(version_of(page));
@@ -1659,7 +1688,9 @@ fn a_page_calls_anything_and_only_it_hears_of_it() {
             let room = if is_short {
                 context.bytes() + 5000
             } else {
-                u64::MAX
+                // Direct3D has room for one buffer or texture of that much, and ANGLE gives up
+                // the context that asks for more than there is.
+                context.bytes() + (128 << 20)
             };
             context.has_room(room);
             for _ in 0..24 {
@@ -1667,7 +1698,8 @@ fn a_page_calls_anything_and_only_it_hears_of_it() {
                 let ran = context.run(display, &batch);
                 assert!(context.bytes() <= room, "{:?}", calls.called);
                 match ran {
-                    Err(Over::Lost(why)) if is_short && why.starts_with("its canvas has") => break,
+                    Err(Over::Lost(why)) if why.starts_with("its canvas has") => break,
+                    Err(Over::GivenUp(_) | Over::Lost(_)) if calls.went_too_far => break,
                     ran => {
                         ran.unwrap_or_else(|over| panic!("{}", story(page, &calls.called, &over)))
                     }
