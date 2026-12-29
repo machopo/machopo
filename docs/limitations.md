@@ -277,6 +277,7 @@
   - 影片看不到、也超過 10 秒沒有人拿，解碼器就放掉了。之後第一次拿到的是停下來時的那一張，再拿才是新的（Chrome 也這樣）。
   - 在 CPU 上轉成 RGBA，畫在哪條 thread 就在哪條做，1080p 一張約 3 ms；Chrome 用 GPU 的 canvas 時在 GPU 上轉。同一張畫幾次只轉一次。
   - 顯示卡解碼的影片，畫之前還要先從 GPU process 拿回來，1080p 一張約 3 到 5 ms、4K 約 7 到 20 ms。拿不回來時（GPU process 或顯示卡在那之前出錯）那一張是空的，網頁不會知道。
+  - 每次更新畫面拿到的是螢幕下一次更新時該出現的那一張，變成 WebGL 的 texture 時也是。影片的張數和螢幕的更新率幾乎一樣、又不剛好時，隔一陣子可能連著重複或跳過幾張（Viz 挑 `<video>` 自己的畫面時有 1 ms 的偏移擋著，這裡沒有；算出來的，沒有在視窗裡量過）。
   - BT.601 的影片只換算成 RGB，不換成 sRGB 的三原色，顏色和照色彩管理的差一點（Chrome、Firefox 一樣，Safari 會換）。
 - `canPlayType()` 對 VP8、AV1，和 10 bit、4:2:2、4:4:4 的 H.264 和 VP9 回答空字串（播不了；Chrome 播得了）。
 - 分頁在背景時，靜音的 `<video>` 一律暫停，切回來再接著播；Chrome 只暫停從來沒有出過聲音的，播到一半才靜音的在背景照樣走。
@@ -472,7 +473,7 @@
   - 反過來 `drawImage`、`toDataURL` 這些讀 WebGL 的 canvas 時也要等 GPU 畫完、讀回來。`<img>` 顯示的是 SVG 檔時也是在 CPU 上畫好才送。
   - `display-p3` 的畫布（`drawingBufferColorSpace`）顯示和讀回來時換算成 sRGB，比 sRGB 鮮豔的顏色變成最接近的，因為視窗是 sRGB。`ImageBitmap` 裡面一律是 sRGB，所以 `display-p3` 的畫布或 `ImageData` 先變成 `ImageBitmap`、再變成 `display-p3` 的 texture 時，鮮豔的顏色也沒了（直接變成 texture 的不會）。沒有 `drawingBufferFormat` 和 `drawingBufferStorage()`：畫布一律是每個顏色 8 位元。`WebGLObject` 沒有 `label`：Khronos 的 IDL 有，Chrome、Firefox 和 WebKit 都還沒有。
   - Linux 上只在 AMD 的 Mesa 和 lavapipe 上跑過。驅動要 Vulkan 1.3 以上、說得出自己是誰（`driverId`），和 Chromium 用 ANGLE 的 Vulkan 後端時一樣；沒有顯示卡的電腦沒有 WebGL（`--webgl any` 時在 CPU 上畫）。不管有沒有網頁用，啟動時都打開它的驅動，第一個畫面晚約 10 ms。
-  - macOS 上只在 M4 上跑過。Intel 的 Mac、有兩張顯示卡的沒有試過。
+  - macOS 上只在 M4 上跑過。Intel 的 Mac、有兩張顯示卡的沒有試過。transform feedback 進行中，`drawArrays` 的 `first` 大到寫入的位置放不進 32 位元時（一個頂點寫 16 個位元組的話約 5 億），context 會不見：ANGLE 的 Metal 後端這樣，Chrome 也是。
   - Windows 上只在 RX 7900 XTX 和 WARP 上跑過。沒有顯示卡的電腦用 WARP 畫，在 CPU 上，很慢（Chromium 也這樣）。VMware 和 Matrox 的顯示卡沒有 WebGL（照 Chromium 的清單）。
   - Windows 上 ANGLE 自己開一個 D3D11 的 device，和 Viz 的 D3D12 分開：GPU process 多約 30 MiB、第一個畫面晚約 50 ms，不管有沒有網頁用（`--webgl off` 時不開）。這個 device 壞掉之後要換一個 GPU process，因為在 sandbox 裡開不了新的；Viz 正在等它畫完、WebGL 又沒有別的事做的話，照設計要等 watchdog 才會換掉（沒有試過）。
   - 一個網站的頁面 2 分鐘內讓 GPU 出錯兩次，它的 WebGL 就停用到 2 分鐘過去，或使用者自己重新整理、輸入網址（和 Chrome 一樣）。GPU process 不見時看不出是哪一頁造成的，所以同時有 WebGL 的別的網站也各記一次。停用之後，不會自己把 context 還給開著的頁面，要重新整理。
@@ -579,6 +580,7 @@
   - 文件的 `Server-Timing` 超過 64 KiB 時整個不要，`serverTiming` 是空的（子資源的沒有這個上限）。
   - service worker 的欄位是 0 或空字串，`notRestoredReasons` 是 `null`（沒有 back-forward cache）；`confidence` 照 Chromium 的 randomized response 隨機，真正的值一律是 `high`（Chromium 在瀏覽器剛啟動時是 `low`）。
   - 時間照 Chrome 的 `TimeClamper`：cross-origin isolated 的 realm 5 µs、其他 100 µs，加上確定的 jitter；`Event.timeStamp` 的 jitter 落在相對於 time origin 的時鐘上（Blink 和 `performance.now()` 的落在單調時鐘上，事件只記著它的 realm 有沒有 capability）；`IdleDeadline.timeRemaining()` 照精度往下取整、沒有 jitter（Chrome 有，可能比剩下的時間多一點）。時間原點照 Chrome 從導覽開始算，但頁面請求的導覽（點連結、`location`）從 browser 收到請求算，Chrome 從 renderer 開始導覽算，差的是跨 thread 的時間。`Window.requestAnimationFrame` 的時間是 renderer 開始 main frame 的時刻，`DedicatedWorkerGlobalScope.requestAnimationFrame` 是 `CompositorThread` 收到 `BeginFrame` 時擷取的單一 `Instant::now()`（均經 `TimeClamper` 粗化並 clamp 為非負），Chrome 用 `BeginFrame` 本身的時間，稍早一點。
+- `requestAnimationFrame()` 的 callback 拿到的時間和 CSS 動畫走到哪裡，照 main thread 開始做這個 frame 的時刻，不是螢幕更新的時刻（Chrome 是後者）。前者每次早晚幾 ms：60 Hz 時兩次相差有時到 22 ms（在 macOS 上、沒有視窗時量的；Chrome 每次 16.7 ms），照時間移動的東西可能輕微地抖。
 - Resource Timing（`resource` 的 entry 和它的 buffer）和 Chrome 159 不同的地方：
   - `<a ping>` 不送請求，沒有 entry。
   - iframe 還在載入時拿掉 `src` 或改給 `srcdoc`，先前那個網址沒有 entry（Chrome 在新文件的 `load` 補一筆只有開始和結束的）。轉址兩次以上都是同源的、`loading=lazy` 的，都是完整的（Chrome 只有開始和結束）；204、205 照給 `contentType`（Chrome 是空字串）。

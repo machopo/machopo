@@ -36,9 +36,9 @@
 | 5a SVG 檔的 `<img>` 畫進 2D 和 WebGL 的 canvas | 完成 | 2026-12-29 |
 | 5b GPU 記憶體的上限 | 完成 | 2026-12-29 |
 | 5c 一直弄壞 GPU 的網站不給 WebGL | 完成 | 2026-12-29 |
-| 5d 影片在 GPU 上直接變成 texture | 完成（macOS 和 Windows 的還沒有跑過） | 2026-12-29 |
+| 5d 影片在 GPU 上直接變成 texture | 完成（Windows 的還沒有跑過） | 2026-12-29 |
 | 5e 量效能：看不到的 canvas 變慢、上傳少複製一次、啟動 | 完成 | 2026-12-29 |
-| 5f Windows 和解影片的共用 device；Khronos 的整套在 Windows 和 macOS 上 | | |
+| 5f Windows 和解影片的共用 device；Khronos 的整套在 Windows 和 macOS 上 | macOS 的做完了，Windows 的還沒有 | |
 | 5g 預設打開：WPT 的清單、情境、`about:demo`、文件，整段的檢查 | 完成（Linux） | 2026-12-29 |
 
 ## 驗收
@@ -877,11 +877,67 @@ release、headless，輪流各 12 次的中位數，第一個畫面：
 
 **rebase 到有 RFC 0279 的 `main` 之後**（2026-12-29）：整個 workspace 的測試 11,382 個全部通過，clippy、`cargo fmt --check`、八個 `sanity.py` 通過；沒有視窗的情境 173 個都過；WPT 的 `webgl/`、`html/canvas/`、`resource-timing/` 都和預期一樣。Khronos 的沒有重跑。
 
-### 5f：在 Windows 和 macOS 上要做的（2026-12-29 列的，還沒有做）
+### 5f：在 macOS 上（2026-12-29，M4 的 MacBook Air、macOS 26.7.3）
 
-這份 RFC 到現在只在 Linux 上跑過。`gl_angle` 和 `viz_platform` 在另外兩個平台上只過了 clippy，`viz` 的連編都還沒有編過。
+`viz` 的 macOS 部分（影片變成 texture 的 `lend` 和 `draw`）不用改就編得過、測試也過，編不過的只有測試自己的一個型別。第一次跑找到的錯，各一個 commit：
 
-**兩個平台都要**：
+| 錯 | 怎麼發現的 | 網頁會怎樣 | 改成 |
+| --- | --- | --- | --- |
+| GPU process 的 sandbox 不給問有幾顆 CPU（`hw.ncpu`）。ANGLE 照那個數字開編 shader 的 thread，問不到是 0，一條都不開，工作卻照排 | Khronos 的 `khr-parallel-shader-compile` 沒有回答 | 用 `KHR_parallel_shader_compile` 的網頁（three.js 會用）停住，25 到 50 秒後 watchdog 換掉 GPU process，context 不見。Linux 的兩個驅動都沒有這個擴充，所以沒看到 | profile 多放行 `hw.ncpu`（Chromium 的也放行） |
+| 交出去的圖，GPU 還沒畫就說畫完了：Viz 等 ANGLE 是直接對 Metal 的 queue 說的，wgpu 不知道，它自己的又都做完了 | `viz` 的 `what_is_presented_is_on_the_way_till_the_gpu_has_drawn_it`，每次都沒過 | 沒有東西擋住畫得比 GPU 快的 worker，GPU 上越排越多 | 等的後面多交一個空的給 wgpu。Windows 的寫法一樣，一起改了，**還沒有在那裡跑過** |
+| 不見了的 context 的 fence 永遠不會做完：ANGLE 不再替它送出任何東西，而 Metal 的 fence 只記在還沒送的那一批裡 | `gl_angle` 的 `the_gpu_begins_with_what_is_submitted` 停在 30 秒 | 不會碰到：`viz` 馬上丟掉那種 fence | context 已經不見時不給 fence |
+| 每個 frame 把 60 fps 的影片變成 texture，有的連著拿到兩次、有的拿不到：挑的是「主執行緒開始做這個 frame 時加一個間隔」該出現的那一張，那個時刻每次早晚幾 ms。每個平台都一樣 | 看真的影片（下面） | `texImage2D`、`drawImage` 拿到的影片一頓一頓。頁面上的 `<video>` 沒事，那是 Viz 照螢幕更新的時刻挑的 | `BeginFrame` 說這個 frame 什麼時候看得到，照它挑（Chromium 的 `BeginFrameArgs` 也帶著時刻） |
+| 測試用的 `HeldQueue` 不能交給別的 thread | `viz` 的測試編不過 | 只有測試 | 說明為什麼可以（`viz_platform` 的 `soundness.md`） |
+
+**測試**（debug，修好之後）：`gl_angle` 85 個、`viz_platform` 49 個、`viz` 462 個（WebGL 的 128 個）、`webgl` 173 個、`browser` 的 WebGL 12 個、`shell` 的 WebGL 和 GPU process 的 sandbox 31 個，全部通過。修好之前沒過的只有表裡那幾個。fence、共用 texture 和影片的測試另外各重跑 8 到 40 次，都過。
+
+全部改完之後跑了整個 workspace 的測試：只有兩個不過，都和這個分支無關，在 macOS 上本來就不穩，還沒有修：
+
+- `renderer` 的 `resource_timing::tests::a_loads_times`：整個 crate 一起跑時 4 次有 3 次不過，單獨跑 200 次都過。它先讀 `Instant` 再讀 `TimeTicks` 來換算開始的時刻，兩次之間過了多久，算出來就早多久，而測試一點誤差都不容許。
+- `shell` 的 `a_gpu_process_has_only_the_listed_part_of_its_browsers_environment`：`sunaba` 的 `macos::environment` 用空字串判斷環境變數到哪裡為止。總長度剛好對齊 8 時系統不補空字串，後面系統自己的字串（`pfz`、`stack_guard`……）就被當成環境變數。把一個變數一次加長一個字，每 8 種長度有 2 種不過。只有測試用到這個函式。
+
+整個 workspace 的 clippy、`cargo fmt --check` 和八個 `sanity.py` 通過。
+
+**擴充**：WebGL 1 有 38 個、WebGL 2 有 36 個，和 Chrome 160 在這台上的一樣，只少不給網頁的計時（`docs/limitations.md`）。Linux 沒有的 5 個都有；能畫到 `RGB32F`（WebGL 1 的 `RGB` 加 `FLOAT`）的，兩邊也一樣。
+
+**Khronos 的整套**（都是修好之後的 machopo，WebGL 1 用 `perf`、WebGL 2 用 debug；Chrome 160 在同一台）：
+
+| | machopo | Chrome |
+| --- | --- | --- |
+| WebGL 1（971 頁） | 969 | 968 |
+| WebGL 2（2,865 頁） | 2,861 | 2,858 |
+
+- Chrome 過而我們沒過的只有 `exif-orientation` 和 `tex-image-10bpc`，兩個都在清單上、寫了理由。兩邊都沒過的是 `shader-with-double-underscore` 和 `immutable-tex-render-feedback`。
+- 反過來 Chrome 沒過而我們過的：`offscreencanvas` 的四頁（worker 裡少了函式）和 `drawingbuffer-storage-test`。
+- 只有 macOS 不過的沒有。`angle-instanced-arrays-out-of-bounds` 在這台上兩邊都過，`expected.txt` 改成看驅動。
+- Chrome 的 WebGL 2 整套過 2,857 頁，`basic_types_separate_triangles` 在電腦忙的時候 30 秒沒有回應，單獨重跑 8 秒就過。
+- 用 Chrome 跑時 macOS 會跳出要鑰匙圈的對話框，沒有人回答就每一頁都停住：`test.py webgl --browser chrome` 現在給它假的鑰匙圈。
+
+**情境**：`test.py scenarios webgl` 的 4 次都過。`--window` 還沒有跑：螢幕鎖著、關著，macOS 這時不畫視窗。
+
+**真的影片**（headless；1080p60 的 H.264，20 秒，每張畫著自己的號碼；每個 frame `texImage2D(video)` 再畫滿 1920×1080 的 canvas，用 `readPixels` 進 buffer 讀回號碼。讀得到的有 1,193 到 1,195 張；`perf` 和 debug 的都有，看到的一樣）：
+
+| | 看到幾張 | 連著兩個 frame 同一張 | `texImage2D` 中位數／最多（ms） |
+| --- | --- | --- | --- |
+| 修好之前，顯示卡解碼（4 次） | 868–997 | 198–327 | 0.00／0.30 |
+| 修好之前，CPU 解碼 | 1,116 | 80 | |
+| 修好之後，顯示卡解碼（7 次） | 1,195 六次、1,194 一次 | 0 | 0.00／0.20 |
+| 修好之後，CPU 解碼 | 1,194（共 1,194） | 2 | 0.00／0.10 |
+| Chrome 160（2 次） | 1,177、1,195 | 19、1 | 0.20–0.30／0.50 |
+
+- 都是每秒 60 個 frame，解碼器沒有丟。少的那一張是一次 35 ms 的 frame。
+- 不讀號碼的，修好之前有一次 176 ms 的停頓，不知道為什麼；修好之後跑三次，最長的 frame 是 23 ms。
+- **真的視窗裡還沒有看過**：螢幕鎖著、關著，這時 macOS 不畫視窗（Chrome 也量不出來）。螢幕自己的更新率不剛好是 60 時，影片的時間會慢慢滑過更新的時刻；頁面拿到的沒有 Viz 挑圖時的那 1 ms 偏移，滑過的那一下可能重複或跳過幾張。
+
+**隨機的**：`webgl::any_commands` 用新的 seed 跑了 4,740 頁。第一次跑到第 840 頁左右時有一頁的 context 不見：transform feedback 進行中，`drawArrays` 的 `first` 是 19 億，ANGLE 的 Metal 後端算出來的寫入位置放不進 32 位元，說 `OUT_OF_MEMORY`，context 就沒了。Chrome 在這台上也一樣。測試在 macOS 上改成不給那麼大的 `first`，也寫進 `docs/limitations.md`。
+
+**mutation test**：15 條全部抓到：修正的 7 條（其中三條是測試停住，WebGL 等不到回答）、影片時刻的 8 條。後面那 8 條第一輪漏了 3 條，補強了兩個測試。`seen_at` 的接線由 `shell` 的 `script_has_the_picture_that_is_seen_when_viz_says` 守著。`docs/test-gaps.md` 原本有一列說「拿掉 fence 的 `GL_SYNC_FLUSH_COMMANDS_BIT` 看不出來」，在 macOS 上會停住，刪掉了。
+
+### 5f：在 Windows 上要做的（2026-12-29 列的，還沒有做）
+
+`gl_angle` 和 `viz_platform` 在 Windows 上只過了 clippy，`viz` 的連編都還沒有編過。macOS 上找到的錯有一個也改了 Windows 的程式（`viz` 的 `webgl.rs` 的 `OnTheGpu::add`），看 `cargo test -p viz webgl` 的 `what_is_presented_is_on_the_way_till_the_gpu_has_drawn_it`。
+
+**和 macOS 一樣的**：
 
 1. `cargo test` 這幾個：`-p gl_angle`、`-p viz_platform`、`-p viz`、`-p webgl`、`-p browser webgl`、`-p shell webgl`。第一次跑到的東西：
    - 影片變成 texture：`viz` 的 `webgl/pictures/{macos,windows}.rs` 的 `lend` 和 `draw`、`viz_platform` 的 `LentTexture`、`gl_angle` 在 GPU 上等的（`tests/it/{metal,d3d11}.rs`）。
