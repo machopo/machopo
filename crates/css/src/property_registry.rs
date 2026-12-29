@@ -1948,7 +1948,7 @@ mod tests {
         assert_eq!(rules[8].initial_value_text.as_deref(), Some("5px"));
 
         // DevTools inspector keeps exact 1:1 parity with parsed rules.
-        let inspected = rules_for_inspector(css);
+        let inspected = rules_for_inspector(css, crate::ImportRules::Allow);
         assert_eq!(inspected.len(), 9);
         assert!(inspected.iter().all(|r| r.kind == SourceRuleKind::Property));
     }

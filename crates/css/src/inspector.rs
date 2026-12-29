@@ -9,7 +9,7 @@ use std::ops::Range;
 use cssparser::{ParseErrorKind, Parser, ParserInput, RuleBodyParser};
 
 use crate::properties::DeclarationError;
-use crate::stylesheet::{DeclarationListParser, ParseLog, parse_rule_list};
+use crate::stylesheet::{DeclarationListParser, ImportRules, ParseLog, parse_rule_list};
 
 /// A rule the parser kept, where it is in its sheet's text.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -32,6 +32,7 @@ pub struct SourceRule {
 pub enum SourceRuleKind {
     Style,
     NestedDeclarations,
+    Import,
     Media,
     Supports,
     Container,
@@ -51,7 +52,8 @@ pub enum SourceRuleKind {
 pub(crate) struct Recorder {
     /// Where the prelude of the rule being parsed starts.
     pub(crate) prelude_start: usize,
-    /// Where the prelude of a statement at-rule (`@layer a, b;`) ends.
+    /// Where the prelude of a statement at-rule (`@layer a, b;`, an
+    /// `@import`) ends.
     pub(crate) prelude_end: usize,
     /// The rules kept of the list being parsed.
     pub(crate) rules: Vec<SourceRule>,
@@ -77,13 +79,14 @@ impl Recorder {
 
 /// Where the rules of `text`, parsed as an author's sheet, are: those the
 /// parser keeps, in its order (what `StyleSheetContents::parse` makes of
-/// it, rule for rule).
-pub fn rules_for_inspector(text: &str) -> Vec<SourceRule> {
+/// it, rule for rule, or `parse_constructed` if the sheet has no
+/// `@import`s).
+pub fn rules_for_inspector(text: &str, imports: ImportRules) -> Vec<SourceRule> {
     let mut log = ParseLog::default();
     let mut recorder = Recorder::default();
     let mut input = ParserInput::new(text);
     let mut input = Parser::new(&mut input);
-    parse_rule_list(&mut input, &mut log, false, Some(&mut recorder));
+    parse_rule_list(&mut input, &mut log, false, imports, Some(&mut recorder));
     let mut rules = recorder.rules;
     finish(text, &mut rules);
     rules
@@ -313,7 +316,7 @@ mod tests {
                     @page { margin: 0 }\n\
                     @media  (min-width: 1px) {\n  :unknown-thing { top: 0 }\n  @supports (display: grid) { p:is(.x, .y) {} }\n}\n\
                     @keyframes k { from { top: 0 } }\n.z{}";
-        let rules = rules_for_inspector(text);
+        let rules = rules_for_inspector(text, ImportRules::Allow);
         let kinds: Vec<SourceRuleKind> = rules.iter().map(|rule| rule.kind).collect();
         use SourceRuleKind::*;
         assert_eq!(kinds, [Style, FontFace, Media, Keyframes, Style]);
@@ -361,7 +364,7 @@ mod tests {
     fn declarations_are_found_as_written() {
         let text = ".a {\n  margin: 1px 2px;\n  color: red ! IMPORTANT;\n  foo: bar;;\n  color: blu;\n  \
                     /* gap: 1px; */ /* not one */ /* foo: 1 */\n  --x: { a };\n  top: 0 }";
-        let rules = rules_for_inspector(text);
+        let rules = rules_for_inspector(text, ImportRules::Allow);
         let found = declarations_for_inspector(text, rules[0].block.clone());
         let listed: Vec<(&str, &str, bool, bool, bool, &str)> = found
             .iter()
@@ -410,7 +413,7 @@ mod tests {
     #[test]
     fn ranges_are_bytes() {
         let text = "/* é */ .é { content: 'ü' }";
-        let rules = rules_for_inspector(text);
+        let rules = rules_for_inspector(text, ImportRules::Allow);
         assert_eq!(at(text, &rules[0].prelude), ".é");
         let found = declarations_for_inspector(text, rules[0].block.clone());
         assert_eq!(at(text, &found[0].range), "content: 'ü' ");
@@ -419,7 +422,7 @@ mod tests {
     #[test]
     fn layer_rules_are_found_where_they_are() {
         let text = "@layer a, b.c;\n@layer a { .x { color: red; } @keyframes k { from { opacity: 0 } } }\n@layer { .y {} }";
-        let rules = rules_for_inspector(text);
+        let rules = rules_for_inspector(text, ImportRules::Allow);
         let kinds: Vec<SourceRuleKind> = rules.iter().map(|rule| rule.kind).collect();
         use SourceRuleKind::*;
         assert_eq!(kinds, [LayerStatement, LayerBlock, LayerBlock]);
@@ -441,7 +444,7 @@ mod tests {
     #[test]
     fn nested_rules_and_declarations_keep_index_parity_and_ranges() {
         let text = ".a { color: red; @unknown { bad: 1; } :bad-sel { x: 1; } .b { color: blue; } opacity: 0.5; @media all { z-index: 2; } }";
-        let rules = rules_for_inspector(text);
+        let rules = rules_for_inspector(text, ImportRules::Allow);
         let contents = crate::StyleSheetContents::parse(text, None);
         assert_eq!(rules.len(), 1);
         let outer = &rules[0];
@@ -486,7 +489,7 @@ mod tests {
     #[test]
     fn scope_rules_keep_index_parity_and_ranges() {
         let text = "@scope (.a) to (.b) { color: red; .c { opacity: 0.5; } @layer x, y; @scope { z-index: 2; } }";
-        let rules = rules_for_inspector(text);
+        let rules = rules_for_inspector(text, ImportRules::Allow);
         let contents = crate::StyleSheetContents::parse(text, None);
         assert_eq!(rules.len(), 1);
         let scope = &rules[0];

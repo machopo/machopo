@@ -2517,10 +2517,10 @@ uievents/order-of-events/focus-events/focus-automated-blink-webkit.html
 
 # CSSOM: inline style, `getComputedStyle`, constructed stylesheets and
 # `adoptedStyleSheets`, `document.styleSheets` and `<style>`'s and
-# `<link>`'s `sheet`, the rules' interfaces. Those that need at-rules machopo
-# drops (`@import`, `@namespace`, `@font-face`, `@page`, `@layer`,
-# `CSSGroupingRule`), a `<link>`'s `load` and `error` events or XML fail,
-# or are disabled where they wait out the timeout. (`css/*/parsing/`'s
+# `<link>`'s `sheet`, the rules' interfaces. Those that need an at-rule
+# machopo drops (`@namespace`, `@page`) or the sheet of an `@import`, which
+# machopo doesn't load, a `<style>`'s `load` event or XML fail, or are
+# disabled where they wait out the timeout. (`css/*/parsing/`'s
 # `-computed` files aren't listed: every one of their subtests needs
 # `CSS.supports`, so none would compare a computed value.)
 css/cssom/
@@ -7543,7 +7543,8 @@ fetch/http-cache/
 fetch/range/cache-revalidate-construct-range-response.html
 
 # CSS Cascade (`@layer`, `@scope`, `revert`, `revert-layer`, presentational
-# hints, and the `all` shorthand). Tests depending on `@import` (including
+# hints, and the `all` shorthand). Tests depending on the sheet of an
+# `@import`, which machopo doesn't load (including
 # `scope-import-*` and `scope-implicit-external.html`), `@counter-style`,
 # `revert-rule`, Declarative Shadow DOM (`scope-shadow.html`), `::part()`,
 # `@starting-style`, `:visited` paint history, or paged/print media are omitted
@@ -7577,7 +7578,9 @@ css/css-cascade/layer-vs-inline-style.html
 css/css-cascade/layers-basic.html
 css/css-cascade/parsing/all-invalid.html
 css/css-cascade/parsing/all-valid.html
+css/css-cascade/parsing/layer-import-parsing.html
 css/css-cascade/parsing/layer.html
+css/css-cascade/parsing/supports-import-parsing.html
 css/css-cascade/presentational-hints-cascade.html
 css/css-cascade/presentational-hints-rollback.html
 css/css-cascade/revert-layer-001.html

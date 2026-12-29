@@ -1,8 +1,8 @@
 # RFC 0283：`@import`
 
 - 開始日期：2026-12-30
-- 狀態：👍 已接受：2026-12-30（已決定的事項第 1 條）
-- 細節：`details.md`
+- 狀態：🚧 已排程：2026-12-30（已決定的事項第 1 條；第 1 段做完）
+- 細節：`details.md`；進度和驗收：`progress.md`
 
 [RFC 0278](../0278-html-css-dom-roadmap/README.md) 路線圖的 C8。
 
@@ -75,7 +75,7 @@
 | --- | --- |
 | `prelude: Arc<ImportPrelude>` | 不會變的部分：`href`（照寫的）、`layer`、`scope`、`supports` 的原文和結果 |
 | `media` | 可以由 `CSSImportRule.media` 改 |
-| `sheet` | `Refused`（`supports()` 不成立，不抓）、`Pending`、`Failed`、`Loaded(Arc<StyleSheetContents>)` |
+| `sheet` | `Refused`（`supports()` 不成立，不抓）、`Pending`、`Loaded(Arc<StyleSheetContents>)`；載入失敗的 `Failed` 等第 2 段用到時才加 |
 
 `StyleSheetContents` 維持不可變的純資料：匯入的載入完，或被改了，就做一條新的 `ImportRule`、一份新的 `StyleSheetContents`，一路換到最外面的 sheet。這條路是現在改 `@media` 裡的規則時走的（`dom` 的 `set_css_rule`）。沒變的規則共用同一個 `Arc`。
 
@@ -87,7 +87,7 @@
 
 要另外處理的：
 
-- **失效**：`changed_rules` 現在只比最外層的規則。匯入的規則載入完時，換掉的是一整條 `Import`，要往裡面比，才不會讓改一條規則變成整份匯入的 sheet 都算變了。
+- **失效**：匯入的 sheet 載入完或被改了，換掉的是一整條 `Import`。`changed_rules` 用 `prelude` 認出兩邊是同一條，兩邊的 media 都符合時往裡面比，只算真的來去的規則。media 不符的不往裡面比：它的規則沒有套用，來了也不用重算。
 - **`is_large_rule_list`**：算規則數時把匯入的算進去。
 - **DevTools 的「哪一份 sheet」**：`RuleSet` 的規則現在記的是最外面的 sheet 的編號，要加一份對照，指到匯入的那一份。
 - **`@scope` 沒有寫 root 時**：是最外面那個 `<style>` 或 `<link>` 的 parent（規範的寫法）。
@@ -116,6 +116,7 @@
 - 匯入的 `CSSStyleSheet`：`ownerRule` 是那條規則，`parentStyleSheet` 是匯入它的，`ownerNode` 是 `null`，`href` 是解析過的 URL。規則從 sheet 移走之後 `parentStyleSheet` 是 `null`。
 - 改匯入的 sheet（`insertRule`、`style.color = …`）照第 1 節換到最外面。
 - `insertRule('@import …')` 收，並開始載入；位置不對是 `HierarchyRequestError`（其他規則前面不能插到 `@import` 之前，`@import` 不能插到其他規則之後）；constructed sheet 是 `SyntaxError`。
+- 條件的寫法照 Chromium：`layer`、`supports()`、`scope()` 照這個順序，`scope()` 裡的 selector 要有括號。css-cascade-6 現在的草稿比較寬（`details.md` 的「規範說的」）。
 
 ### 測試
 

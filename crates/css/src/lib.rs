@@ -55,6 +55,7 @@ pub mod font;
 pub mod font_face;
 pub mod font_features;
 pub mod grid;
+pub mod import;
 pub mod inspector;
 pub mod interpolate;
 pub mod masking;
@@ -95,6 +96,9 @@ pub use crate::font_face::{
     FontFaceWeightValue, FontFormat, FontFormatKeyword, FontTech, UnicodeRange,
     font_face_dashed_descriptor, font_face_dashed_descriptors,
 };
+pub use crate::import::{
+    ImportLayer, ImportPrelude, ImportRule, ImportScope, ImportSupports, ImportedSheet, imports_of,
+};
 pub use crate::property_registry::{
     PropertyRegistration, PropertyRegistrationError, PropertyRegistry, PropertyRule,
     PropertySyntax, RegisteredInitialValue, SpecifiedCustomAtom, SpecifiedCustomValue,
@@ -105,9 +109,10 @@ pub use crate::property_set::{
     CssPropertyValueSet, InspectorDeclaration, css_property_attributes, css_property_for_attribute,
 };
 pub use crate::stylesheet::{
-    ContainerRule, CssRule, InsertRuleError, KeyframeRule, KeyframesRule, LayerBlockRule,
-    LayerName, LayerStatementRule, MediaRule, NestedDeclarationsRule, NestingContext, ScopeContext,
-    ScopeRule, StyleRule, StyleSheetContents, SupportsRule, parse_key_text,
+    ContainerRule, CssRule, ImportRules, InsertRuleError, KeyframeRule, KeyframesRule,
+    LayerBlockRule, LayerName, LayerStatementRule, MediaRule, NestedDeclarationsRule,
+    NestingContext, ScopeContext, ScopeRule, StyleRule, StyleSheetContents, SupportsRule,
+    parse_key_text,
 };
 pub use crate::svg::{parse_d_attribute, path_from_string};
 pub use crate::values::{

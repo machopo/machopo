@@ -57,6 +57,7 @@ Chromium 的其他細節：
 - `scope` 沒有寫參數時，scoping root 是最外面那份 sheet 的 owner 的 parent。匯入的規則有 scope，但不算巢狀：最上層的 selector 不當成相對的，`&` 也不變。
 - `CSSImportRule.media` 就是匯入的 sheet 的 `media`；`layerName` 沒有 layer 時是 `null`，匿名的是空字串。
 - constructed sheet 裡的 `@import` 解析時丟掉。
+- css-cascade-6 現在的草稿讓 `layer`、`supports()`、`scope` 的順序隨意，也收單獨的 `scope` 和沒有括號的 `scope(.card)`。Chromium 只收 `layer`、`supports()`、`scope()` 這個順序，單獨的 `scope` 和 `scope(.card)` 都當成認不得的 media query。machopo 照 Chromium（2026-12-30 讀的程式）：頁面是照瀏覽器寫的，釘住的 WPT 也只測這種寫法。
 
 ## machopo 現在的樣子
 

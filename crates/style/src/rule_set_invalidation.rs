@@ -20,7 +20,8 @@
 //!
 //! The rules that changed are those of the sheets that came and went, less
 //! those both had (the same `Arc`): Blink's `CompareActiveStyleSheets`,
-//! with `RuleSetDiff`.
+//! with `RuleSetDiff`. Of an `@import` both had whose sheet changed (it
+//! came, or script edited it), those of its sheet, compared so too.
 //!
 //! Its elements are found as they are now, though, and a rule that went
 //! matched them as they were: what changed of the document in the same
@@ -33,6 +34,7 @@ use std::sync::Arc;
 use css::CssRule;
 use css::media::MediaEnvironment;
 use css::selector::{Impl, PseudoElement};
+use css::{ImportLayer, ImportPrelude, ImportRule, ImportedSheet};
 use dom::{Cx, NameId, NodeRef, names};
 use rustc_hash::{FxHashMap, FxHashSet};
 use selectors::SelectorList;
@@ -179,20 +181,17 @@ impl RuleSetInvalidation {
     /// those whose conditions hold in `environment`, as the rule sets have
     /// them; `None` if they may change any element.
     pub(crate) fn of<'r>(
-        rules: impl IntoIterator<Item = &'r CssRule>,
+        rules: impl IntoIterator<Item = ChangedRule<'r>>,
         environment: &MediaEnvironment,
     ) -> Option<Self> {
         let mut invalidation = Self::default();
-        for rule in rules {
-            if !invalidation.add_rule(rule, environment) {
+        for ChangedRule { rule, scope } in rules {
+            if !invalidation.add_rule_in_context(rule, environment, None, scope.start, scope.is_in)
+            {
                 return None;
             }
         }
         Some(invalidation)
-    }
-
-    fn add_rule(&mut self, rule: &CssRule, environment: &MediaEnvironment) -> bool {
-        self.add_rule_in_context(rule, environment, None, None, false)
     }
 
     fn add_rule_in_context(
@@ -240,6 +239,27 @@ impl RuleSetInvalidation {
                 }
                 None => true,
             },
+            CssRule::Import(import) => {
+                if matches!(import.sheet, ImportedSheet::Refused)
+                    || !import.media.matches(environment)
+                {
+                    return true;
+                }
+                // As an anonymous `@layer` block, below.
+                if matches!(import.prelude.layer, Some(ImportLayer::Anonymous)) {
+                    return false;
+                }
+                let around = ImportedScope {
+                    start: scope_start,
+                    is_in: in_scope,
+                };
+                let Some(scope) = around.of_import(import) else {
+                    return false;
+                };
+                import.rules().iter().all(|rule| {
+                    self.add_rule_in_context(rule, environment, None, scope.start, scope.is_in)
+                })
+            }
             CssRule::Media(rule) => {
                 !rule.media.matches(environment)
                     || rule.rules.iter().all(|rule| {
@@ -256,12 +276,6 @@ impl RuleSetInvalidation {
                 self.add_rule_in_context(rule, environment, parent, scope_start, in_scope)
             }),
             CssRule::Scope(scope) => {
-                let has_has = |list: &SelectorList<Impl>| {
-                    list.slice().iter().any(|sel| {
-                        sel.iter_raw_match_order()
-                            .any(|c| nests(c, |x| matches!(x, Component::Has(_))))
-                    })
-                };
                 if scope.start.as_ref().is_some_and(has_has)
                     || scope.end.as_ref().is_some_and(has_has)
                 {
@@ -560,6 +574,60 @@ impl RuleSetInvalidation {
     }
 }
 
+/// Whether a selector of `list` has a `:has()`, at any depth.
+fn has_has(list: &SelectorList<Impl>) -> bool {
+    list.slice().iter().any(|selector| {
+        selector
+            .iter_raw_match_order()
+            .any(|component| nests(component, |inner| matches!(inner, Component::Has(_))))
+    })
+}
+
+/// The scope the `@import`s around a rule put it in.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct ImportedScope<'a> {
+    /// The nearest `<scope-start>`.
+    start: Option<&'a SelectorList<Impl>>,
+    /// Whether it is in one at all: one with no start leaves `start` as it
+    /// is.
+    is_in: bool,
+}
+
+impl<'a> ImportedScope<'a> {
+    /// The scope of the rules `import` imported, `import` itself in this
+    /// one; `None` if what is in it may depend on any element (`:has()`).
+    fn of_import(self, import: &'a ImportRule) -> Option<Self> {
+        let Some(scope) = &import.prelude.scope else {
+            return Some(self);
+        };
+        if scope.start.as_deref().is_some_and(has_has) || scope.end.as_deref().is_some_and(has_has)
+        {
+            return None;
+        }
+        Some(Self {
+            start: scope.start.as_deref().or(self.start),
+            is_in: true,
+        })
+    }
+}
+
+/// A rule that came or went, and the scope its `@import`s put it in.
+#[derive(Clone, Copy)]
+pub(crate) struct ChangedRule<'a> {
+    rule: &'a CssRule,
+    scope: ImportedScope<'a>,
+}
+
+impl<'a> From<&'a CssRule> for ChangedRule<'a> {
+    /// `rule`, not imported.
+    fn from(rule: &'a CssRule) -> Self {
+        Self {
+            rule,
+            scope: ImportedScope::default(),
+        }
+    }
+}
+
 /// One of the document's sheets, old or new, as a change compares them:
 /// its rules if its condition holds (`None` if not), whether it is one
 /// of those both have, and its implicit `@scope` scoping root so moving a
@@ -576,6 +644,7 @@ fn address(rule: &CssRule) -> *const () {
     match rule {
         CssRule::Style(rule) => Arc::as_ptr(rule).cast(),
         CssRule::NestedDeclarations(rule) => Arc::as_ptr(rule).cast(),
+        CssRule::Import(rule) => Arc::as_ptr(rule).cast(),
         CssRule::Media(rule) => Arc::as_ptr(rule).cast(),
         CssRule::Supports(rule) => Arc::as_ptr(rule).cast(),
         CssRule::Container(rule) => Arc::as_ptr(rule).cast(),
@@ -589,47 +658,174 @@ fn address(rule: &CssRule) -> *const () {
     }
 }
 
+/// Where some rules of a side of a change are: those of a sheet that went
+/// or came, or of one it imported.
+#[derive(Clone, Copy)]
+struct RuleContext<'a> {
+    /// How many kept sheets come before the sheet.
+    place: usize,
+    root: ImplicitScopeRoot<dom::NodeId>,
+    /// The `@import` they came by (null: none, they are the sheet's own).
+    import: *const ImportPrelude,
+    scope: ImportedScope<'a>,
+}
+
+/// An `@import` of a side: which it is, whose, and the one it came by.
+type ImportKey = (
+    *const ImportPrelude,
+    ImplicitScopeRoot<dom::NodeId>,
+    *const ImportPrelude,
+);
+
+/// A side of a change: the rules of its sheets that went or came.
+#[derive(Default)]
+struct ChangedSide<'a> {
+    contexts: Vec<RuleContext<'a>>,
+    /// In cascade order, each with its context's index.
+    rules: Vec<(usize, &'a CssRule)>,
+}
+
+impl<'a> ChangedSide<'a> {
+    /// `sheets`' `@import`s whose media match, those of the sheets they
+    /// imported too.
+    fn imports(
+        sheets: &[ScopeSheetRules<'a>],
+        environment: &MediaEnvironment,
+    ) -> FxHashMap<ImportKey, &'a ImportRule> {
+        fn add<'a>(
+            rules: &'a [CssRule],
+            root: ImplicitScopeRoot<dom::NodeId>,
+            by: *const ImportPrelude,
+            environment: &MediaEnvironment,
+            found: &mut FxHashMap<ImportKey, &'a ImportRule>,
+        ) {
+            for (_, import) in css::imports_of(rules) {
+                if !import.media.matches(environment) {
+                    continue;
+                }
+                let prelude = Arc::as_ptr(&import.prelude);
+                found.insert((prelude, root, by), import);
+                add(import.rules(), root, prelude, environment, found);
+            }
+        }
+        let mut found = FxHashMap::default();
+        for sheet in sheets.iter().filter(|sheet| !sheet.kept) {
+            add(
+                sheet.rules.unwrap_or_default(),
+                sheet.scope_root,
+                std::ptr::null(),
+                environment,
+                &mut found,
+            );
+        }
+        found
+    }
+
+    /// `sheets`' rules, those of an imported sheet in its `@import`'s place
+    /// if `is_open` says to look in it.
+    fn new(sheets: &[ScopeSheetRules<'a>], is_open: &dyn Fn(&ImportKey) -> bool) -> Self {
+        let mut side = Self::default();
+        let mut place = 0;
+        for sheet in sheets {
+            if sheet.kept {
+                #[expect(clippy::arithmetic_side_effects, reason = "one per sheet: a slice's")]
+                {
+                    place += 1;
+                }
+            } else if let Some(rules) = sheet.rules {
+                side.add(
+                    rules,
+                    RuleContext {
+                        place,
+                        root: sheet.scope_root,
+                        import: std::ptr::null(),
+                        scope: ImportedScope::default(),
+                    },
+                    is_open,
+                );
+            }
+        }
+        side
+    }
+
+    fn add(
+        &mut self,
+        rules: &'a [CssRule],
+        context: RuleContext<'a>,
+        is_open: &dyn Fn(&ImportKey) -> bool,
+    ) {
+        let index = self.contexts.len();
+        self.contexts.push(context);
+        self.rules.reserve(rules.len());
+        for rule in rules {
+            if let CssRule::Import(import) = rule {
+                let prelude = Arc::as_ptr(&import.prelude);
+                if is_open(&(prelude, context.root, context.import))
+                    && let Some(scope) = context.scope.of_import(import)
+                {
+                    let inner = RuleContext {
+                        import: prelude,
+                        scope,
+                        ..context
+                    };
+                    self.add(import.rules(), inner, is_open);
+                    continue;
+                }
+            }
+            self.rules.push((index, rule));
+        }
+    }
+
+    fn iter(&self) -> impl Iterator<Item = (&RuleContext<'a>, &'a CssRule)> {
+        self.rules
+            .iter()
+            .map(|&(context, rule)| (&self.contexts[context], rule))
+    }
+}
+
 /// The rules of `old`'s sheets that went and `new`'s that came, in cascade
 /// order (those both kept in the same order), less those of both: a rule
 /// in a sheet that went and in one that came where as many kept sheets
 /// come before it and in the same order as the others' (Blink's
 /// `RuleSetDiff`). `None` if one is elsewhere: what it cascades with
-/// changed.
+/// changed. An `@import` of both with another sheet than it had is its
+/// rules, compared the same way, if its media match in `environment`.
 pub(crate) fn changed_rules<'a>(
     old: &[ScopeSheetRules<'a>],
     new: &[ScopeSheetRules<'a>],
-) -> Option<Vec<&'a CssRule>> {
-    type RuleKey = (*const (), ImplicitScopeRoot<dom::NodeId>);
-    // Each side's rules of the sheets that went or came, with how many kept
-    // sheets come before theirs and their implicit scoping root.
-    fn changed<'a>(
-        sheets: &[ScopeSheetRules<'a>],
-    ) -> Vec<(usize, ImplicitScopeRoot<dom::NodeId>, &'a CssRule)> {
-        let mut kept = 0;
-        let mut rules = Vec::new();
-        for sheet in sheets {
-            if sheet.kept {
-                #[expect(clippy::arithmetic_side_effects, reason = "one per sheet: a slice's")]
-                {
-                    kept += 1;
-                }
-            } else if let Some(sheet_rules) = sheet.rules {
-                let root = sheet.scope_root;
-                rules.extend(sheet_rules.iter().map(|rule| (kept, root, rule)));
-            }
-        }
-        rules
-    }
-    let (went, came) = (changed(old), changed(new));
-    // Each `(address, scope_root)` once on a side: one twice isn't taken as the
-    // same rule, and a rule whose implicit scoping root moved never cancels out.
-    let once = |rules: &[(usize, ImplicitScopeRoot<dom::NodeId>, &'a CssRule)]| {
+    environment: &MediaEnvironment,
+) -> Option<Vec<ChangedRule<'a>>> {
+    type RuleKey = (
+        *const (),
+        ImplicitScopeRoot<dom::NodeId>,
+        *const ImportPrelude,
+    );
+    // The same `@import` with another sheet: its layer and scope are where
+    // they were, and its media, the same or not, match.
+    let (old_imports, new_imports) = (
+        ChangedSide::imports(old, environment),
+        ChangedSide::imports(new, environment),
+    );
+    let is_open = |key: &ImportKey| match (old_imports.get(key), new_imports.get(key)) {
+        (Some(old), Some(new)) => !std::ptr::eq(*old, *new),
+        _ => false,
+    };
+    let (went, came) = (
+        ChangedSide::new(old, &is_open),
+        ChangedSide::new(new, &is_open),
+    );
+    let key = |context: &RuleContext<'a>, rule: &CssRule| -> RuleKey {
+        (address(rule), context.root, context.import)
+    };
+    // Each once on a side: one twice isn't taken as the same rule, and a
+    // rule whose implicit scoping root moved never cancels out.
+    let once = |side: &ChangedSide<'a>| {
         let mut count: FxHashMap<RuleKey, (usize, usize)> = FxHashMap::default();
-        for (index, (place, root, rule)) in rules.iter().enumerate() {
+        for (index, (context, rule)) in side.iter().enumerate() {
             count
-                .entry((address(rule), *root))
+                .entry(key(context, rule))
                 .and_modify(|entry| entry.1 = usize::MAX)
-                .or_insert((*place, index));
+                .or_insert((context.place, index));
         }
         count
     };
@@ -642,8 +838,8 @@ pub(crate) fn changed_rules<'a>(
     };
     // In the same place, and the same order, as before.
     let mut last = None;
-    for (_, root, rule) in &came {
-        if let Some((old_place, old_index, new_place)) = both((address(rule), *root)) {
+    for (context, rule) in came.iter() {
+        if let Some((old_place, old_index, new_place)) = both(key(context, rule)) {
             if old_place != new_place || last.is_some_and(|last| last > old_index) {
                 return None;
             }
@@ -652,9 +848,12 @@ pub(crate) fn changed_rules<'a>(
     }
     Some(
         went.iter()
-            .chain(&came)
-            .filter(|(_, root, rule)| both((address(rule), *root)).is_none())
-            .map(|(_, _, rule)| *rule)
+            .chain(came.iter())
+            .filter(|(context, rule)| both(key(context, rule)).is_none())
+            .map(|(context, rule)| ChangedRule {
+                rule,
+                scope: context.scope,
+            })
             .collect(),
     )
 }
@@ -662,7 +861,16 @@ pub(crate) fn changed_rules<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use css::StyleSheetContents;
     use css::stylesheet::{Origin, ParseLog, Stylesheet};
+
+    /// `super::changed_rules` in a window 800 px wide.
+    fn changed_rules<'a>(
+        old: &[ScopeSheetRules<'a>],
+        new: &[ScopeSheetRules<'a>],
+    ) -> Option<Vec<ChangedRule<'a>>> {
+        super::changed_rules(old, new, &MediaEnvironment::new(800.0, 600.0, 1.0))
+    }
 
     fn rules(css: &str) -> Vec<CssRule> {
         Stylesheet::parse(css, Origin::Author, &mut ParseLog::default()).rules
@@ -685,11 +893,11 @@ mod tests {
         let ab: Vec<CssRule> = a.iter().chain(&b).cloned().collect();
         let abc: Vec<CssRule> = ab.iter().chain(&c).cloned().collect();
         let ba: Vec<CssRule> = b.iter().chain(&a).cloned().collect();
-        let names = |found: Option<Vec<&CssRule>>| {
+        let names = |found: Option<Vec<ChangedRule<'_>>>| {
             found.map(|found| {
                 found
                     .iter()
-                    .map(|rule| match rule {
+                    .map(|changed| match changed.rule {
                         CssRule::Style(rule) => rule.selector_text(),
                         _ => unreachable!(),
                     })
@@ -755,14 +963,144 @@ mod tests {
         );
     }
 
+    /// An `@import` both have, whose sheet came or changed, is that sheet's
+    /// rules, in its place; new, or if its media don't match, it is a rule
+    /// like any other.
+    #[test]
+    fn changed_rules_look_in_an_import_both_have() {
+        fn load(contents: &StyleSheetContents, path: &[usize], css: &str) -> StyleSheetContents {
+            let mut import = contents.rules()[path[0]].as_import().unwrap();
+            for &index in &path[1..] {
+                import = import.rules()[index].as_import().unwrap();
+            }
+            let came = Arc::new(StyleSheetContents::parse(css, None));
+            contents.with_imported(&import.prelude, &came).unwrap()
+        }
+        let texts = |old: &[ScopeSheetRules<'_>], new: &[ScopeSheetRules<'_>]| {
+            changed_rules(old, new).map(|found| {
+                found
+                    .iter()
+                    .map(|changed| changed.rule.css_text())
+                    .collect::<Vec<_>>()
+            })
+        };
+        let between = |old: &StyleSheetContents, new: &StyleSheetContents| {
+            texts(&[sheet(old.rules(), false)], &[sheet(new.rules(), false)])
+        };
+        let some = |texts: &[&str]| Some(texts.iter().map(|text| (*text).to_owned()).collect());
+
+        let pending = StyleSheetContents::parse("@import 'a'; @import 'b'; .own {}", None);
+        let first = load(&pending, &[0], "@import 'c'; .a {}");
+        assert_eq!(
+            between(&pending, &first),
+            some(&[r#"@import url("c");"#, ".a { }"])
+        );
+        let nested = load(&first, &[0, 0], ".c {}");
+        assert_eq!(between(&first, &nested), some(&[".c { }"]));
+        assert_eq!(between(&nested, &first), some(&[".c { }"]));
+        assert_eq!(between(&nested, &nested), some(&[]));
+        // A rule put in an imported sheet, the others the same ones.
+        let import = nested.rules()[0].as_import().unwrap();
+        let edited = Arc::new(
+            import
+                .contents()
+                .unwrap()
+                .insert_rule(".new {}", 1)
+                .unwrap(),
+        );
+        let edited = nested.with_imported(&import.prelude, &edited).unwrap();
+        assert_eq!(between(&nested, &edited), some(&[".new { }"]));
+
+        // Its media others that match too: nothing came or went.
+        let screen = nested.rules()[0].with_media(css::media::MediaQueryList::parse("screen"));
+        let on_screen = nested.replace_rule(&nested.rules()[0], screen).unwrap();
+        assert_eq!(between(&nested, &on_screen), some(&[]));
+        // Others that don't: the rule went, and another came.
+        let print = nested.rules()[0].with_media(css::media::MediaQueryList::parse("print"));
+        let printed = nested.replace_rule(&nested.rules()[0], print).unwrap();
+        assert_eq!(
+            between(&nested, &printed),
+            some(&[r#"@import url("a");"#, r#"@import url("a") print;"#])
+        );
+        // One whose media don't match isn't looked in.
+        let came = load(&printed, &[0], ".d {}");
+        assert_eq!(
+            between(&printed, &came),
+            some(&[r#"@import url("a") print;"#, r#"@import url("a") print;"#])
+        );
+        // Not there before.
+        let none = StyleSheetContents::parse("", None);
+        assert_eq!(
+            between(&none, &nested),
+            some(&[r#"@import url("a");"#, r#"@import url("b");"#, ".own { }"])
+        );
+        // The same sheet twice on a side: neither is the other's.
+        assert_eq!(
+            texts(
+                &[sheet(pending.rules(), false), sheet(pending.rules(), false)],
+                &[sheet(first.rules(), false), sheet(first.rules(), false)],
+            ),
+            some(&[
+                r#"@import url("b");"#,
+                ".own { }",
+                r#"@import url("b");"#,
+                ".own { }",
+                r#"@import url("c");"#,
+                ".a { }",
+                r#"@import url("b");"#,
+                ".own { }",
+                r#"@import url("c");"#,
+                ".a { }",
+                r#"@import url("b");"#,
+                ".own { }",
+            ])
+        );
+        // Another order in an imported sheet: what its rules cascade with
+        // changed.
+        let (ab, ba) = (rules("a {} b {}"), rules("b {} a {}"));
+        assert_ne!(ab.len(), 0);
+        let of = |rules: &[CssRule]| {
+            let mut contents = StyleSheetContents::parse("", None);
+            for rule in rules.iter().rev() {
+                contents = contents.insert_rule("x {}", 0).unwrap();
+                contents = contents
+                    .replace_rule(&contents.rules()[0], rule.clone())
+                    .unwrap();
+            }
+            Arc::new(contents)
+        };
+        let swapped = [ab[1].clone(), ab[0].clone()];
+        let prelude = &pending.rules()[0].as_import().unwrap().prelude;
+        let with = |rules: &[CssRule]| pending.with_imported(prelude, &of(rules)).unwrap();
+        assert_eq!(between(&with(&ab), &with(&swapped)), None);
+        assert!(between(&with(&ab), &with(&ba)).is_some());
+    }
+
     #[test]
     fn layer_invalidation_distinguishes_statement_anonymous_and_named() {
         let env = MediaEnvironment::new(800.0, 600.0, 1.0);
         let stmt = rules("@layer a, b;");
-        assert!(RuleSetInvalidation::of(&stmt, &env).is_none());
+        assert!(RuleSetInvalidation::of(stmt.iter().map(ChangedRule::from), &env).is_none());
         let anon = rules("@layer { .x { color: red; } }");
-        assert!(RuleSetInvalidation::of(&anon, &env).is_none());
+        assert!(RuleSetInvalidation::of(anon.iter().map(ChangedRule::from), &env).is_none());
         let named = rules("@layer a { .x { color: red; } }");
-        assert!(RuleSetInvalidation::of(&named, &env).is_some());
+        assert!(RuleSetInvalidation::of(named.iter().map(ChangedRule::from), &env).is_some());
+        // An `@import`'s, on conditions that hold.
+        for (css, whole) in [
+            ("@import 'a' layer;", true),
+            ("@import 'a' layer print;", false),
+            ("@import 'a' layer supports(not (color: red));", false),
+            ("@import 'a' layer(a);", false),
+            ("@import 'a' scope((div:has(p)));", true),
+            ("@import 'a' scope((div));", false),
+        ] {
+            let contents = StyleSheetContents::parse(css, None);
+            let changed = contents.rules().iter().map(ChangedRule::from);
+            assert_eq!(
+                RuleSetInvalidation::of(changed, &env).is_none(),
+                whole,
+                "{css}"
+            );
+        }
     }
 }

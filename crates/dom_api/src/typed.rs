@@ -12368,6 +12368,7 @@ pub fn interface_of<'gc>(cx: &ApiCx<'_, 'gc>, object: ObjectRef<'gc>) -> usize {
             dom::RuleKind::NestedDeclarations => {
                 const { crate::declare::interface_index("CSSNestedDeclarations") }
             }
+            dom::RuleKind::Import => const { crate::declare::interface_index("CSSImportRule") },
             dom::RuleKind::Media => const { crate::declare::interface_index("CSSMediaRule") },
             dom::RuleKind::Supports => const { crate::declare::interface_index("CSSSupportsRule") },
             dom::RuleKind::Container => {

@@ -398,6 +398,8 @@ impl Condition {
     /// `( <media-condition> )`, `( <media-feature> )`, or
     /// `<general-enclosed>` (a function, or parentheses of anything else).
     fn parse_in_parens<'i>(input: &mut Parser<'i, '_>) -> Result<'i, Self> {
+        // Its text, if it isn't known, is from its first token.
+        input.skip_whitespace();
         let outer = input.position();
         match input.next()?.clone() {
             Token::ParenthesisBlock => input.parse_nested_block(|input| {

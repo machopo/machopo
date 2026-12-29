@@ -17,6 +17,12 @@
 //! the same object each time; inserting or deleting one moves the later
 //! ones along. One taken out keeps its rule, with no parent and no sheet.
 //!
+//! An `@import`'s object keeps the object of the sheet it imported
+//! (`styleSheet`, made when script first asks), which keeps it
+//! (`ownerRule`). Their contents hang on the rule (`css::ImportRule`), so an
+//! edit of that sheet makes its `@import` new too, and so on up to the
+//! outermost sheet's contents, which are all style looks at.
+//!
 //! An element keeps the sheet made for it last; the sheet keeps the
 //! element (`ownerNode`) while it is its sheet. It is made when style or
 //! script first needs it (`owner_sheet`): a `<style>`'s from its child
@@ -43,11 +49,12 @@ use crate::{
     CssStyleDeclaration, CssStyleSheet, Cx, Node, NodeKind, NodeRef, QualifiedName, names, sites,
 };
 
-/// Where a sheet came from: constructed by script; an element's, a
-/// `<style>`'s child text or a `<link>`'s loaded contents (what a new one
-/// of it starts from).
+/// Where a sheet came from: constructed by script; an `@import`; an
+/// element's, a `<style>`'s child text or a `<link>`'s loaded contents (what
+/// a new one of it starts from).
 pub(crate) enum SheetSource {
     Constructed,
+    Imported,
     Inline,
     Loaded(Arc<StyleSheetContents>),
 }
@@ -64,8 +71,8 @@ pub(crate) struct SheetTextCache {
 /// A rule's object: its rule now (an edit replaces it; in a `Cell`, taken
 /// and put back), its sheet and its group rule (none: taken out, or a
 /// sheet's own), its rules' objects and `cssRules` (a group rule's, a
-/// `@keyframes`'), its `style` (a style rule's, a keyframe's) and `media`
-/// (a media rule's).
+/// `@keyframes`'), its `style` (a style rule's, a keyframe's), `media` (a
+/// media rule's, an `@import`'s) and `styleSheet` (an `@import`'s).
 #[derive(GcObject)]
 pub struct CssRule {
     rule: External<Cell<Option<Rule>>>,
@@ -75,6 +82,7 @@ pub struct CssRule {
     list: Member<CssRuleList>,
     style: Member<CssStyleDeclaration>,
     media: Member<MediaList>,
+    imported: Member<CssStyleSheet>,
     wrapper: JsEdge,
 }
 
@@ -86,7 +94,7 @@ pub struct CssRuleList {
     wrapper: JsEdge,
 }
 
-/// A `media`: a sheet's or a media rule's.
+/// A `media`: a sheet's, or a media rule's or an `@import`'s.
 #[derive(GcObject)]
 pub struct MediaList {
     sheet: Member<CssStyleSheet>,
@@ -106,6 +114,7 @@ pub struct StyleSheetList {
 pub enum RuleKind {
     Style,
     NestedDeclarations,
+    Import,
     Media,
     Supports,
     Container,
@@ -772,6 +781,7 @@ impl<'gc> Cx<'_, 'gc> {
                 list: None,
                 style: None,
                 media: None,
+                imported: None,
                 wrapper: (),
             },
         )
@@ -867,8 +877,11 @@ impl<'gc> Cx<'_, 'gc> {
     }
 
     /// `rule` (an object) is no longer in its parent: it and the rules in
-    /// it have no sheet.
+    /// it have no sheet. An `@import` keeps the one it imported, whose
+    /// object takes its document and its URL from the sheet `rule` was in:
+    /// made now, while it still is.
     fn rule_taken_out(&self, rule: Gc<'gc, CssRule>) {
+        self.imported_sheet(rule);
         rule.parent.set(self.gc, None);
         self.rule_sheet_gone(rule);
     }
@@ -913,6 +926,7 @@ impl<'gc> Cx<'_, 'gc> {
         match self.css_rule(rule) {
             Rule::Style(_) => RuleKind::Style,
             Rule::NestedDeclarations(_) => RuleKind::NestedDeclarations,
+            Rule::Import(_) => RuleKind::Import,
             Rule::Media(_) => RuleKind::Media,
             Rule::Supports(_) => RuleKind::Supports,
             Rule::Container(_) => RuleKind::Container,
@@ -930,12 +944,7 @@ impl<'gc> Cx<'_, 'gc> {
     /// rule's too, up to its sheet's contents, which style sees at the
     /// next recalc. One taken out changes alone.
     pub fn set_css_rule(&self, rule: Gc<'gc, CssRule>, new: Rule) {
-        let old = rule
-            .into_ref()
-            .rule
-            .get()
-            .replace(Some(new.clone()))
-            .expect("a rule's object has its rule");
+        let old = self.replace_rule_object(rule, new.clone());
         if let Some(parent) = rule.parent.get(self.gc) {
             if let Some(replaced) = self.css_rule(parent).replace_rule(&old, new) {
                 self.set_css_rule(parent, replaced);
@@ -944,6 +953,128 @@ impl<'gc> Cx<'_, 'gc> {
             && let Some(contents) = self.style_sheet_contents(sheet).replace_rule(&old, new)
         {
             self.set_style_sheet_rules(sheet, Arc::new(contents));
+        }
+    }
+
+    /// `rule`'s rule is `new` now in its object alone; the one it had.
+    fn replace_rule_object(&self, rule: Gc<'gc, CssRule>, new: Rule) -> Rule {
+        rule.into_ref()
+            .rule
+            .get()
+            .replace(Some(new))
+            .expect("a rule's object has its rule")
+    }
+
+    // --- Imported sheets.
+
+    /// `rule`'s `styleSheet`, the same each time: `None` if it isn't an
+    /// `@import`, or its sheet hasn't come or won't.
+    pub fn imported_sheet(&self, rule: Gc<'gc, CssRule>) -> Option<Gc<'gc, CssStyleSheet>> {
+        let Rule::Import(import) = self.css_rule(rule) else {
+            return None;
+        };
+        let contents = import.contents()?;
+        if let Some(sheet) = rule.imported.get(self.gc) {
+            return Some(sheet);
+        }
+        // Its rule taken out, it was made then (`rule_taken_out`).
+        let parent = rule.sheet.get(self.gc)?;
+        let href = self
+            .style_sheet_contents(parent)
+            .base_url()
+            .and_then(|base| base.join(&import.prelude.href).ok());
+        let sheet = self.new_style_sheet(
+            self.style_sheet_document(parent),
+            contents.clone(),
+            "",
+            SheetSource::Imported,
+            href.as_ref().map(url::Url::as_str),
+            contents
+                .url_context()
+                .is_none_or(|context| context.origin_clean),
+        );
+        sheet.owner_rule.set(self.gc, Some(rule));
+        rule.imported.set(self.gc, Some(sheet));
+        Some(sheet)
+    }
+
+    /// The object of the `@import` that imported `sheet` (`ownerRule`), if
+    /// one did, taken out of its sheet since or not.
+    pub fn style_sheet_owner_rule(
+        &self,
+        sheet: Gc<'gc, CssStyleSheet>,
+    ) -> Option<Gc<'gc, CssRule>> {
+        sheet.owner_rule.get(self.gc)
+    }
+
+    /// The contents of the sheet `rule` (an `@import`'s object) imported are
+    /// `contents` now: the rule, and the sheet it is in, are others too. Not
+    /// an edit of that sheet.
+    pub(crate) fn imported_contents_changed(
+        &self,
+        rule: Gc<'gc, CssRule>,
+        contents: Arc<StyleSheetContents>,
+    ) {
+        let Rule::Import(import) = self.css_rule(rule) else {
+            unreachable!("an imported sheet's rule is an @import");
+        };
+        let new = Rule::Import(Arc::new(import.with_contents(contents)));
+        let old = self.replace_rule_object(rule, new.clone());
+        if let Some(sheet) = rule.sheet.get(self.gc)
+            && let Some(contents) = self.style_sheet_contents(sheet).replace_rule(&old, new)
+        {
+            self.style_sheet_contents_changed(sheet, Arc::new(contents));
+        }
+    }
+
+    /// The sheet of the `@import` of `prelude` came: `contents`. `sheet` is
+    /// the outermost one, an element's; the `@import` is one of its rules
+    /// or, at any depth, of a sheet it imported. Whether it was still
+    /// there. Objects made for the rules on the way take their new ones.
+    pub fn set_imported_contents(
+        &self,
+        sheet: Gc<'gc, CssStyleSheet>,
+        prelude: &Arc<css::ImportPrelude>,
+        contents: &Arc<StyleSheetContents>,
+    ) -> bool {
+        let Some(new) = self
+            .style_sheet_contents(sheet)
+            .with_imported(prelude, contents)
+        else {
+            return false;
+        };
+        self.sync_rule_objects(sheet.rules.get(self.gc), new.rules());
+        self.style_sheet_contents_changed(sheet, Arc::new(new));
+        true
+    }
+
+    /// The objects of a parent's rules, if made, take `rules`, those of them
+    /// that are other ones than they have: as many, in the same order.
+    fn sync_rule_objects(&self, objects: Option<Gc<'gc, HeapVector<CssRule>>>, rules: &[Rule]) {
+        let Some(objects) = objects else {
+            return;
+        };
+        for (at, rule) in rules.iter().enumerate() {
+            if let Some(object) = objects.get(self.gc, at)
+                && !self.css_rule(object).same(rule)
+            {
+                self.sync_rule_object(object, rule);
+            }
+        }
+    }
+
+    /// `object`'s rule is `rule` now, an edit's that didn't go through it:
+    /// so too the objects of the rules in it, and of the sheet it imported.
+    fn sync_rule_object(&self, object: Gc<'gc, CssRule>, rule: &Rule) {
+        self.replace_rule_object(object, rule.clone());
+        if let Some(children) = rule.child_rules() {
+            self.sync_rule_objects(object.children.get(self.gc), children);
+        }
+        if let Some(sheet) = object.imported.get(self.gc)
+            && let Some(contents) = rule.as_import().and_then(|import| import.contents())
+        {
+            self.sync_rule_objects(sheet.rules.get(self.gc), contents.rules());
+            self.set_sheet_contents_object(sheet, contents.clone());
         }
     }
 
@@ -962,8 +1093,9 @@ impl<'gc> Cx<'_, 'gc> {
 
     /// Replaces the `@font-face` rule identified by `Arc::ptr_eq(_, old)` with
     /// `new` inside `document`'s active stylesheets (including
-    /// `adoptedStyleSheets` and grouping rules such as `@media`, `@supports`,
-    /// and `@layer`), keeping materialized `CssRule` wrappers synchronized.
+    /// `adoptedStyleSheets`, grouping rules such as `@media`, `@supports`,
+    /// and `@layer`, and the sheets they import), keeping materialized
+    /// `CssRule` wrappers synchronized.
     pub fn replace_document_font_face_rule(
         &self,
         document: NodeRef<'gc>,
@@ -974,46 +1106,14 @@ impl<'gc> Cx<'_, 'gc> {
         sheets.extend(self.adopted_style_sheets(document));
         for sheet in sheets {
             let contents = self.style_sheet_contents(sheet);
-            let Some((index, replacement)) = contents
-                .rules()
-                .iter()
-                .enumerate()
-                .find_map(|(i, rule)| Some((i, replace_font_face_in_rule(rule, old, new)?)))
-            else {
+            let Some(updated) = replace_font_face_in_contents(contents, old, new) else {
                 continue;
             };
-            let Some(original) = contents.rules().get(index) else {
-                continue;
-            };
-            let Some(updated_contents) = contents.replace_rule(original, replacement.clone())
-            else {
-                continue;
-            };
-            if let Some(objects) = sheet.rules.get(self.gc)
-                && let Some(wrapper) = objects.get(self.gc, index)
-                && let Some(stored) = updated_contents.rules().get(index)
-            {
-                self.sync_font_face_rule_wrapper(wrapper, stored);
-            }
-            self.set_style_sheet_rules(sheet, Arc::new(updated_contents));
+            self.sync_rule_objects(sheet.rules.get(self.gc), updated.rules());
+            self.set_style_sheet_rules(sheet, Arc::new(updated));
             return true;
         }
         false
-    }
-
-    fn sync_font_face_rule_wrapper(&self, wrapper: Gc<'gc, CssRule>, replacement: &Rule) {
-        wrapper.into_ref().rule.get().set(Some(replacement.clone()));
-        if let Some(children) = wrapper.children.get(self.gc)
-            && let Some(new_children) = replacement.child_rules()
-        {
-            for (i, new_child) in new_children.iter().enumerate() {
-                if let Some(child_wrapper) = children.get(self.gc, i)
-                    && !self.css_rule(child_wrapper).same(new_child)
-                {
-                    self.sync_font_face_rule_wrapper(child_wrapper, new_child);
-                }
-            }
-        }
     }
 
     /// `rule`'s group rule (`parentRule`).
@@ -1047,8 +1147,16 @@ impl<'gc> Cx<'_, 'gc> {
 
     // --- Media lists.
 
-    /// `owner`'s `media`, the same each time.
+    /// `owner`'s `media`, the same each time: an imported sheet's is its
+    /// `@import`'s.
     pub fn media_list(&self, owner: MediaOwner<'gc>) -> Gc<'gc, MediaList> {
+        let owner = match owner {
+            MediaOwner::Sheet(sheet) => sheet
+                .owner_rule
+                .get(self.gc)
+                .map_or(owner, MediaOwner::Rule),
+            MediaOwner::Rule(_) => owner,
+        };
         let member = match owner {
             MediaOwner::Sheet(sheet) => &sheet.into_ref().media_list,
             MediaOwner::Rule(rule) => &rule.into_ref().media,
@@ -1194,6 +1302,12 @@ fn replace_font_face_in_rule(
     if let Rule::FontFace(face) = rule {
         return Arc::ptr_eq(face, old).then(|| Rule::FontFace(Arc::clone(new)));
     }
+    if let Rule::Import(import) = rule {
+        let contents = replace_font_face_in_contents(import.contents()?, old, new)?;
+        return Some(Rule::Import(Arc::new(
+            import.with_contents(Arc::new(contents)),
+        )));
+    }
     let children = rule.child_rules()?;
     for child in children {
         if let Some(updated_child) = replace_font_face_in_rule(child, old, new) {
@@ -1201,6 +1315,17 @@ fn replace_font_face_in_rule(
         }
     }
     None
+}
+
+fn replace_font_face_in_contents(
+    contents: &StyleSheetContents,
+    old: &Arc<css::FontFaceRule>,
+    new: &Arc<css::FontFaceRule>,
+) -> Option<StyleSheetContents> {
+    contents
+        .rules()
+        .iter()
+        .find_map(|rule| contents.replace_rule(rule, replace_font_face_in_rule(rule, old, new)?))
 }
 
 /// Parsed pseudo-attributes of an `<?xml-stylesheet ...?>` processing

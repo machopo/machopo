@@ -407,7 +407,7 @@ impl CssAgent {
         sources.retain(|source| source.contents.strong_count() > 0);
         let source = Rc::new(SheetSource {
             contents: Arc::downgrade(&sheet.contents),
-            rules: css::inspector::rules_for_inspector(&sheet.text),
+            rules: css::inspector::rules_for_inspector(&sheet.text, sheet.contents.import_rules()),
             lines: Lines::new(&sheet.text),
             text: sheet.text.clone(),
         });

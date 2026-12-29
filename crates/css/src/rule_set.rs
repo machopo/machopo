@@ -29,6 +29,7 @@ use selectors::context::QuirksMode;
 use selectors::parser::{AncestorHashes, Combinator, Component, Selector};
 
 use crate::font_face::FontFaceRule;
+use crate::import::{ImportLayer, ImportRule, ImportedSheet};
 use crate::media::{MediaEnvironment, MediaQueryList};
 use crate::property_registry::PropertyRule;
 use crate::property_set::CssPropertyValueSet;
@@ -596,6 +597,15 @@ impl RuleSet {
                         );
                     }
                 }
+                CssRule::Import(import) => self.add_imported_rules(
+                    import,
+                    environment,
+                    sheet,
+                    current_layer,
+                    current_container,
+                    current_scope,
+                    outer_scope,
+                ),
                 CssRule::Media(media) => {
                     if self.match_media(&media.media, environment) {
                         self.add_rules_in_layer(
@@ -660,18 +670,8 @@ impl RuleSet {
                         None => Arc::new(start.clone()),
                     });
                     let end = scope.end.as_ref().map(|end| Arc::new(end.clone()));
-                    self.scopes.push(ScopeNode {
-                        parent: current_scope,
-                        sheet,
-                        start,
-                        end,
-                    });
-                    let sub_scope = u32::try_from(self.scopes.len()).unwrap_or(u32::MAX);
-                    let sub_outer = if outer_scope == 0 {
-                        sub_scope
-                    } else {
-                        outer_scope
-                    };
+                    let (sub_scope, sub_outer) =
+                        self.push_scope(sheet, start, end, current_scope, outer_scope);
                     // Inside `@scope`, the nearest style/scope ancestor is this
                     // `@scope`, so `parent` resets to `None`: direct child
                     // style rules keep `&` as `:where(:scope)` and bare
@@ -747,6 +747,85 @@ impl RuleSet {
                 }
             }
         }
+    }
+
+    /// Adds the rules `import` imported, if its conditions hold, as though
+    /// they were where it is (Blink's `RuleSet::AddRulesFromSheet` of a
+    /// child sheet): in its layer, which is there whether its sheet came or
+    /// not, and in its scope, inside those `import` is in itself. They are
+    /// `sheet`'s too, the outermost sheet's: its element's parent is the
+    /// root of a scope with no start.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "recursive RuleSet builder threads active layer, container, and scope state"
+    )]
+    fn add_imported_rules(
+        &mut self,
+        import: &ImportRule,
+        environment: &MediaEnvironment,
+        sheet: u32,
+        current_layer: u16,
+        current_container: u32,
+        current_scope: u32,
+        outer_scope: u32,
+    ) {
+        if matches!(import.sheet, ImportedSheet::Refused) {
+            return;
+        }
+        if !import.media.is_empty() && !self.match_media(&import.media, environment) {
+            return;
+        }
+        let layer = match &import.prelude.layer {
+            None => current_layer,
+            Some(ImportLayer::Anonymous) => self.layers.add_anonymous(current_layer),
+            Some(ImportLayer::Named(name)) => {
+                self.layers.get_or_add_named(current_layer, name.segments())
+            }
+        };
+        let rules = import.rules();
+        if rules.is_empty() {
+            return;
+        }
+        let (scope, outer) = match &import.prelude.scope {
+            None => (current_scope, outer_scope),
+            Some(scope) => self.push_scope(
+                sheet,
+                scope.start.clone(),
+                scope.end.clone(),
+                current_scope,
+                outer_scope,
+            ),
+        };
+        self.add_rules_in_layer(
+            rules,
+            environment,
+            sheet,
+            layer,
+            current_container,
+            scope,
+            outer,
+            None,
+        );
+    }
+
+    /// Adds a scope inside `current` (`0`: none): its ID, and that of the
+    /// outermost scope it is in, `outer` (`0`: itself).
+    fn push_scope(
+        &mut self,
+        sheet: u32,
+        start: Option<Arc<SelectorList<Impl>>>,
+        end: Option<Arc<SelectorList<Impl>>>,
+        current: u32,
+        outer: u32,
+    ) -> (u32, u32) {
+        self.scopes.push(ScopeNode {
+            parent: current,
+            sheet,
+            start,
+            end,
+        });
+        let scope = u32::try_from(self.scopes.len()).unwrap_or(u32::MAX);
+        (scope, if outer == 0 { scope } else { outer })
     }
 
     /// Local cascade layer tree built from active `@layer` rules in this set.

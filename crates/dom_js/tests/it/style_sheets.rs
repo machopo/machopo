@@ -8,7 +8,8 @@
 //! time, changed in place through `push`, an index, `length`, `splice`,
 //! assigned a sequence), taking only the document's own constructed
 //! sheets; a `<style>`'s and a `<link>`'s `sheet` and a tree scope's
-//! `styleSheets`, as Chrome has them.
+//! `styleSheets`, as Chrome has them; `CSSImportRule` and the sheet it
+//! imported, whose loading the test does itself.
 
 use std::time::Instant;
 
@@ -239,6 +240,33 @@ impl Page {
             let link = cx.element_by_id(document.get(cx.gc), id).expect("the link");
             let contents = std::sync::Arc::new(css::StyleSheetContents::parse(css, None));
             cx.set_link_sheet(link, contents, href, origin_clean);
+        });
+    }
+
+    /// `css`, from `url`, as the sheet of the `@import` at `path` of the
+    /// sheet of the element whose id is `id`: an index in each sheet on the
+    /// way.
+    fn give_import(&mut self, id: &str, path: &[usize], css: &str, url: &str, origin_clean: bool) {
+        let document = &self.document;
+        self.engine.dom_mut().mutate(|cx| {
+            let owner = cx
+                .element_by_id(document.get(cx.gc), id)
+                .expect("the owner");
+            let sheet = cx.owner_sheet(owner).expect("its sheet");
+            let (last, outer) = path.split_last().expect("an @import's path");
+            let mut rules = cx.style_sheet_contents(sheet).rules();
+            for &index in outer {
+                rules = rules[index].as_import().expect("an @import").rules();
+            }
+            let prelude = rules[*last]
+                .as_import()
+                .expect("an @import")
+                .prelude
+                .clone();
+            let context =
+                css::UrlContext::new(url.parse().unwrap(), url).with_origin_clean(origin_clean);
+            let contents = css::StyleSheetContents::parse(css, Some(context));
+            assert!(cx.set_imported_contents(sheet, &prelude, &std::sync::Arc::new(contents)));
         });
     }
 }
@@ -1175,4 +1203,189 @@ fn css_scope_rule_cssom_and_nesting_contexts() {
             "kept|.a|.b|child",
         )],
     );
+}
+
+/// `CSSImportRule`'s members, before its sheet comes and for one whose
+/// `supports()` doesn't hold; where `insertRule` takes one.
+#[test]
+fn import_rules() {
+    let mut page = Page::new();
+    page.check(&[
+        (
+            "var style = document.createElement('style'); style.id = 's'; \
+             style.textContent = '@layer z; @import \"a.css\"; \
+               @import url(b.css) layer supports( color:red ) screen, print; \
+               @import \"c.css\" layer(x.y) supports(foo: bar); \
+               @import \"d.css\" supports(not (color: red)) scope((.a) to (.b)); p {}'; \
+             document.documentElement.append(style); var sheet = style.sheet; \
+             [...sheet.cssRules].map((rule) => `${rule.type}${rule.constructor.name}`).join()",
+            // The one whose `supports()` can't be read is none.
+            "0CSSLayerStatementRule,3CSSImportRule,3CSSImportRule,3CSSImportRule,1CSSStyleRule",
+        ),
+        (
+            "var [, a, b, d] = sheet.cssRules; \
+             [String(a), a instanceof CSSRule, Object.getPrototypeOf(CSSImportRule.prototype) === CSSRule.prototype, \
+              CSSRule.IMPORT_RULE, a.parentRule, a.parentStyleSheet === sheet, 'cssRules' in a].map(String).join()",
+            "[object CSSImportRule],true,true,3,null,true,false",
+        ),
+        (
+            "[a, b, d].map((rule) => [rule.href, rule.layerName, rule.supportsText, rule.media.mediaText, \
+              rule.styleSheet].map(String).join('|')).join(' ; ')",
+            "a.css|null|null||null ; b.css||color:red|screen, print|null ; d.css|null|not (color: red)||null",
+        ),
+        (
+            "[a, b, d].map((rule) => rule.cssText).join(' ')",
+            "@import url(\"a.css\"); @import url(\"b.css\") layer supports(color:red) screen, print; \
+             @import url(\"d.css\") supports(not (color: red)) scope((.a) to (.b));",
+        ),
+        // `media` is the same object, and forwards its text.
+        (
+            "var media = a.media; a.media = 'print'; media.appendMedium('screen'); \
+             a.href = 'other.css'; a.styleSheet = 1; a.layerName = 'q'; \
+             [a.media === media, a.cssText, sheet.cssRules[1] === a].join()",
+            "true,@import url(\"a.css\") print, screen;,true",
+        ),
+        (
+            "Object.getOwnPropertyNames(CSSImportRule.prototype).sort().join()",
+            "constructor,href,layerName,media,styleSheet,supportsText",
+        ),
+        ("new CSSImportRule()", "!TypeError"),
+        // `insertRule` and `deleteRule`.
+        ("sheet.insertRule('@import \"e.css\";', 5)", "!HierarchyRequestError"),
+        ("sheet.insertRule('@import \"e.css\";', 6)", "!IndexSizeError"),
+        ("sheet.insertRule('q {}', 1)", "!HierarchyRequestError"),
+        ("sheet.insertRule('@layer late;', 2)", "!HierarchyRequestError"),
+        (
+            "[sheet.insertRule('@import \"e.css\";', 4), sheet.cssRules[4].cssText, \
+              sheet.insertRule('@layer y;'), sheet.cssRules[2] === a].join()",
+            "4,@import url(\"e.css\");,0,true",
+        ),
+        (
+            "sheet.deleteRule(2); [a.parentStyleSheet, a.styleSheet, a.cssText].map(String).join()",
+            "null,null,@import url(\"a.css\") print, screen;",
+        ),
+        // A constructed sheet has none.
+        (
+            "var made = new CSSStyleSheet(); made.replaceSync('@import \"a.css\"; p {}'); made.cssRules.length",
+            "1",
+        ),
+        ("made.insertRule('@import \"a.css\";')", "!SyntaxError"),
+    ]);
+}
+
+/// The sheet an `@import` imported: its object, what it is of, what an edit
+/// of it changes, and what is left once its rule is out.
+#[test]
+fn imported_sheets() {
+    let mut page = Page::new();
+    page.check(&[(
+        "var style = document.createElement('style'); style.id = 's'; \
+         style.textContent = '@import \"dir/a.css\" screen; @import \"b.css\"; p {}'; \
+         document.documentElement.append(style); var sheet = style.sheet; var rule = sheet.cssRules[0]; \
+         rule.styleSheet",
+        "null",
+    )]);
+    page.give_import(
+        "s",
+        &[0],
+        "@import 'inner.css'; .a { background: url(i.png) }",
+        "https://example.test/dir/a.css",
+        true,
+    );
+    page.check(&[
+        (
+            "var imported = rule.styleSheet; \
+             [String(imported), imported === rule.styleSheet, sheet.cssRules[0] === rule, \
+              imported.ownerRule === rule, imported.parentStyleSheet === sheet, imported.ownerNode, \
+              imported.href, imported.title, imported.disabled, imported.type].map(String).join()",
+            "[object CSSStyleSheet],true,true,true,true,null,https://example.test/dir/a.css,null,false,text/css",
+        ),
+        (
+            "[document.styleSheets.length, sheet.ownerRule, sheet.parentStyleSheet, rule.parentStyleSheet === sheet, \
+              imported.cssRules[1].parentStyleSheet === imported, imported.cssRules[1].parentRule].map(String).join()",
+            "1,null,null,true,true,null",
+        ),
+        // One `media`, the rule's.
+        (
+            "imported.media = 'print'; \
+             [imported.media === rule.media, rule.media.mediaText, rule.cssText].join()",
+            "true,print,@import url(\"dir/a.css\") print;",
+        ),
+        // Its rules are its own to change: its text is not the outer one's.
+        (
+            "var ruleA = imported.cssRules[1]; ruleA.style.color = 'red'; \
+             imported.insertRule('.b {}', 2); imported.insertRule('.c { background: url(j.png) }', 3); \
+             [imported.cssRules.length, imported.cssRules[1] === ruleA, ruleA.cssText, \
+              imported.cssRules[3].cssText, rule.styleSheet === imported, sheet.cssRules.length, \
+              sheet.cssRules[0] === rule].join(' ')",
+            "4 true .a { background: url(\"i.png\"); color: red; } .c { background: url(\"j.png\"); } true 3 true",
+        ),
+        ("imported.replaceSync('')", "!NotAllowedError"),
+        ("var inner = imported.cssRules[0]; inner.styleSheet", "null"),
+    ]);
+    // The inner one comes: every object is the one it was.
+    page.give_import(
+        "s",
+        &[0, 0],
+        "@import 'x'; q {}",
+        "https://other.test/inner.css",
+        false,
+    );
+    page.check(&[
+        (
+            "[rule.styleSheet === imported, imported.cssRules[0] === inner, imported.cssRules[1] === ruleA, \
+              imported.cssRules.length, inner.styleSheet.parentStyleSheet === imported, \
+              inner.styleSheet.ownerRule === inner, inner.styleSheet.href].join()",
+            "true,true,true,4,true,true,https://example.test/dir/inner.css",
+        ),
+        // From another origin without CORS: its rules aren't read.
+        ("inner.styleSheet.cssRules", "!SecurityError"),
+        ("inner.styleSheet.insertRule('p {}')", "!SecurityError"),
+    ]);
+    // One no script saw comes with no object, and is let go of with one.
+    page.give_import("s", &[1], "r {}", "https://example.test/b.css", true);
+    page.check(&[
+        (
+            "sheet.cssRules[1].mark = 1; var second = sheet.cssRules[1]; sheet.deleteRule(1); \
+             [second.styleSheet.cssRules[0].cssText, second.styleSheet.href, second.styleSheet.ownerRule === second, \
+              second.styleSheet.parentStyleSheet, second.parentStyleSheet].map(String).join()",
+            "r { },https://example.test/b.css,true,null,null",
+        ),
+        // The first out: its sheet, and what that imports, stay whole.
+        (
+            "sheet.deleteRule(0); \
+             [rule.parentStyleSheet, imported.parentStyleSheet, imported.ownerRule === rule, \
+              rule.styleSheet === imported, imported.insertRule('.z {}', 1), \
+              imported.cssRules[1].cssText, inner.styleSheet.parentStyleSheet === imported, \
+              sheet.cssRules.length].map(String).join()",
+            "null,null,true,true,1,.z { },true,1",
+        ),
+    ]);
+}
+
+/// The rule keeps its sheet's object, and that its rule's.
+#[test]
+fn imported_sheets_are_kept_by_their_rules() {
+    let mut page = Page::new();
+    page.check(&[(
+        "var style = document.createElement('style'); style.id = 's'; \
+         style.textContent = '@import \"a.css\"; @import \"b.css\";'; document.documentElement.append(style); 0",
+        "0",
+    )]);
+    page.give_import("s", &[0], ".a {}", "https://example.test/a.css", true);
+    page.give_import("s", &[1], ".b {}", "https://example.test/b.css", true);
+    page.check(&[(
+        "style.sheet.cssRules[0].styleSheet.mark = 's'; style.sheet.cssRules[0].media.mark = 'm'; \
+         var kept = style.sheet.cssRules[1].styleSheet; kept.ownerRule.mark = 'r'; style.remove(); \
+         document.documentElement.append(style); 0",
+        "0",
+    )]);
+    page.eval("gc(); 0");
+    page.eval("gc(); 0");
+    page.check(&[(
+        // The element's is a new sheet; the old one's rule is kept.
+        "[kept.ownerRule.mark, kept.ownerRule.styleSheet === kept, kept.parentStyleSheet.cssRules[0].styleSheet.mark, \
+          kept.parentStyleSheet.cssRules[0].media.mark, style.sheet === kept.parentStyleSheet].join()",
+        "r,true,s,m,false",
+    )]);
 }

@@ -1,13 +1,13 @@
 //! Style sheets (https://drafts.csswg.org/cssom/#the-cssstylesheet-interface):
-//! constructed ones (`new CSSStyleSheet()`, `replace`, `replaceSync`) and
-//! those of `<style>`s and `<link>`s (`LinkStyle.sheet`), their `cssRules`,
-//! `insertRule`, `deleteRule` and `media`; a document's and a shadow root's
-//! `styleSheets` and `adoptedStyleSheets` (Blink's `CSSStyleSheet`,
-//! `StyleSheetList`, `TreeScope::SetAdoptedStyleSheets`). `parentStyleSheet`
-//! and `ownerRule` are `null`, as there are no `@import` rules; `replace`
-//! parses at once, as Blink's does, so it fails only on an element's
-//! sheet. A `<link>`'s sheet from another origin without CORS isn't
-//! origin-clean: its rules can't be read or changed (`SecurityError`).
+//! constructed ones (`new CSSStyleSheet()`, `replace`, `replaceSync`),
+//! those of `<style>`s and `<link>`s (`LinkStyle.sheet`) and those they
+//! import (`CSSImportRule.styleSheet`), their `cssRules`, `insertRule`,
+//! `deleteRule` and `media`; a document's and a shadow root's `styleSheets`
+//! and `adoptedStyleSheets` (Blink's `CSSStyleSheet`, `StyleSheetList`,
+//! `TreeScope::SetAdoptedStyleSheets`). `replace` parses at once, as
+//! Blink's does, so it fails only on an element's sheet or an imported one.
+//! One from another origin without CORS isn't origin-clean: its rules can't
+//! be read or changed (`SecurityError`).
 
 use std::sync::Arc;
 
@@ -48,7 +48,8 @@ fn url_context<'gc>(
 
 /// HTML's "create a CSS module script": a constructed `CSSStyleSheet` owned by
 /// `document` whose relative `url()` values resolve against `base_url` (the
-/// response URL after redirects), parsed synchronously with `@import` skipped.
+/// response URL after redirects), parsed synchronously; its `@import`s are
+/// dropped, as every constructed sheet's are.
 pub fn create_css_module_sheet<'gc>(
     cx: &dom::Cx<'_, 'gc>,
     document: NodeRef<'gc>,
@@ -61,7 +62,7 @@ pub fn create_css_module_sheet<'gc>(
     };
     cx.create_style_sheet(
         document,
-        Arc::new(StyleSheetContents::parse(source, Some(context))),
+        Arc::new(StyleSheetContents::parse_constructed(source, Some(context))),
         "",
         false,
     )
@@ -97,7 +98,7 @@ pub(crate) fn construct<'gc>(
     let context = url_context(cx, document, base);
     Ok(cx.create_style_sheet(
         document,
-        Arc::new(StyleSheetContents::parse("", context)),
+        Arc::new(StyleSheetContents::parse_constructed("", context)),
         &options.media,
         options.disabled,
     ))
@@ -111,7 +112,8 @@ pub(crate) fn type_<'gc>(
     Ok(DomStr::fresh("text/css"))
 }
 
-/// `href`: a `<link>`'s sheet's URL as asked for; `null` for any other.
+/// `href`: a `<link>`'s or an imported sheet's URL as asked for; `null` for
+/// any other.
 pub(crate) fn href<'gc>(
     cx: &ApiCx<'_, 'gc>,
     this: Gc<'gc, CssStyleSheet>,
@@ -128,20 +130,22 @@ pub(crate) fn owner_node<'gc>(
     Ok(cx.style_sheet_owner(this))
 }
 
-/// `parentStyleSheet`: `null`, as there are no `@import` rules.
+/// `parentStyleSheet`: the sheet whose `@import` imported it; `null` for
+/// any other, and once that rule was taken out.
 pub(crate) fn parent_style_sheet<'gc>(
-    _: &ApiCx<'_, 'gc>,
-    _: Gc<'gc, CssStyleSheet>,
+    cx: &ApiCx<'_, 'gc>,
+    this: Gc<'gc, CssStyleSheet>,
 ) -> Result<Option<Gc<'gc, CssStyleSheet>>, ApiError> {
-    Ok(None)
+    let rule = cx.style_sheet_owner_rule(this);
+    Ok(rule.and_then(|rule| cx.css_rule_sheet(rule)))
 }
 
-/// `ownerRule`: `null`, as there are no `@import` rules.
+/// `ownerRule`: the `@import` that imported it; `null` for any other.
 pub(crate) fn owner_rule<'gc>(
-    _: &ApiCx<'_, 'gc>,
-    _: Gc<'gc, CssStyleSheet>,
+    cx: &ApiCx<'_, 'gc>,
+    this: Gc<'gc, CssStyleSheet>,
 ) -> Result<Option<Gc<'gc, CssRule>>, ApiError> {
-    Ok(None)
+    Ok(cx.style_sheet_owner_rule(this))
 }
 
 /// `title`: its element's `title` (`null` without one, or for a
@@ -153,7 +157,8 @@ pub(crate) fn title<'gc>(
     Ok(cx.style_sheet_title(this).map(DomString::from))
 }
 
-/// `media` (`[SameObject]`: the sheet keeps the one list).
+/// `media` (`[SameObject]`: the sheet keeps the one list; an imported
+/// one's is its `@import`'s).
 pub(crate) fn media<'gc>(
     cx: &ApiCx<'_, 'gc>,
     this: Gc<'gc, CssStyleSheet>,
@@ -246,8 +251,9 @@ fn index_of(index: u32) -> usize {
 
 /// `insertRule(rule, index)` (CSSOM's "insert a CSS rule"): the index
 /// first (`IndexSizeError`), then exactly one rule machopo parses
-/// (`SyntaxError`: an at-rule but `@media`, `@supports` and
-/// `@keyframes`, `@import` included, is one). Returns the index.
+/// (`SyntaxError`: a constructed sheet's `@import` is none), then whether it
+/// may be there (`HierarchyRequestError`: an `@import` after other rules,
+/// another rule before an `@import`). Returns the index.
 pub(crate) fn insert_rule<'gc>(
     cx: &ApiCx<'_, 'gc>,
     this: Gc<'gc, CssStyleSheet>,
@@ -338,8 +344,7 @@ fn check_constructed<'gc>(
 
 /// `replaceSync(text)`: the sheet's rules are `text`'s, against its base
 /// URL (CSSOM's "synchronously replace the rules": an `@import` is left
-/// out, as machopo leaves out every at-rule but `@media`, `@supports` and
-/// `@keyframes`). Only a constructed sheet's (`NotAllowedError`).
+/// out). Only a constructed sheet's (`NotAllowedError`).
 pub(crate) fn replace_sync<'gc>(
     cx: &ApiCx<'_, 'gc>,
     this: Gc<'gc, CssStyleSheet>,
@@ -347,7 +352,10 @@ pub(crate) fn replace_sync<'gc>(
 ) -> Result<(), ApiError> {
     check_constructed(cx, this, "replaceSync")?;
     let context = cx.style_sheet_contents(this).url_context().cloned();
-    cx.replace_style_sheet_contents(this, Arc::new(StyleSheetContents::parse(text, context)));
+    cx.replace_style_sheet_contents(
+        this,
+        Arc::new(StyleSheetContents::parse_constructed(text, context)),
+    );
     Ok(())
 }
 

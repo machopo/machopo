@@ -436,9 +436,10 @@ struct AuthorSheets {
 const LARGE_SHEET_RULES: usize = 512;
 
 /// Whether `rules` (including rules nested inside grouping rules such as
-/// `@layer`, `@media`, and `@supports`) reaches `limit` rules. Short-circuits
-/// whenever a single slice already satisfies the remaining budget so large
-/// `@layer` stylesheets qualify for `large_indexes` caching.
+/// `@layer`, `@media`, and `@supports`, and those of sheets imported) reaches
+/// `limit` rules. Short-circuits whenever a single slice already satisfies
+/// the remaining budget so large `@layer` stylesheets qualify for
+/// `large_indexes` caching.
 fn is_large_rule_list(rules: &[css::CssRule], limit: usize) -> bool {
     fn count(rules: &[css::CssRule], remaining: &mut usize) -> bool {
         if rules.len() >= *remaining {
@@ -448,6 +449,7 @@ fn is_large_rule_list(rules: &[css::CssRule], limit: usize) -> bool {
         for rule in rules {
             let children = match rule {
                 css::CssRule::Style(r) => &r.rules[..],
+                css::CssRule::Import(r) => r.rules(),
                 css::CssRule::Media(r) => &r.rules[..],
                 css::CssRule::Supports(r) => &r.rules[..],
                 css::CssRule::Container(r) => &r.rules[..],
@@ -3113,6 +3115,7 @@ fn sheets_change(old: &[Sheet], new: &[Sheet], environment: &MediaEnvironment) -
     changed_rules(
         &rules(old, &taken, environment),
         &rules(new, &kept, environment),
+        environment,
     )
     .and_then(|rules| RuleSetInvalidation::of(rules, environment))
     .map_or(SheetsChange::Everything, SheetsChange::Rules)

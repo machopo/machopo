@@ -4999,8 +4999,8 @@ crate::declare! {
         extends: Option<String> = None,
     }
 
-    // A constructed sheet, or a `<style>`'s or `<link>`'s. There are no
-    // `@import` rules, so a parent sheet is null.
+    // A constructed sheet, a `<style>`'s or `<link>`'s, or one an `@import`
+    // imported.
     interface StyleSheet [type = dom::CssStyleSheet] {
         attribute type: DomString, get = css_style_sheet::type_;
         attribute href: Option<DomString>, get = css_style_sheet::href;
@@ -5062,7 +5062,7 @@ crate::declare! {
         method item(index: u32) -> Option<CSSRule> = cssom::rule_list_item;
     }
 
-    // Style, media, supports, keyframes and keyframe rules exist.
+    // Each rule machopo parses has its kind of these, below.
     interface CSSRule [type = dom::CssRule] {
         attribute cssText: DomString, get = cssom::css_text, set = cssom::set_css_text;
         attribute parentRule: Option<CSSRule>, get = cssom::parent_rule;
@@ -5096,6 +5096,14 @@ crate::declare! {
 
     interface CSSNestedDeclarations : CSSRule [type = dom::CssRule] {
         attribute style: CSSStyleProperties, get = cssom::style, set: DomString = cssom::set_style;
+    }
+
+    interface CSSImportRule : CSSRule [type = dom::CssRule] {
+        attribute href: DomString, get = cssom::import_href;
+        attribute media: MediaList, get = cssom::rule_media, set: DomString = cssom::set_rule_media;
+        attribute styleSheet: Option<CSSStyleSheet>, get = cssom::import_style_sheet;
+        attribute layerName: Option<DomString>, get = cssom::import_layer_name;
+        attribute supportsText: Option<DomString>, get = cssom::import_supports_text;
     }
 
     interface CSSConditionRule : CSSGroupingRule [type = dom::CssRule] {

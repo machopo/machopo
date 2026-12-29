@@ -203,6 +203,7 @@ fn interfaces_have_their_parents_and_kinds_parents_first() {
             "CSSGroupingRule",
             "CSSStyleRule",
             "CSSNestedDeclarations",
+            "CSSImportRule",
             "CSSConditionRule",
             "CSSMediaRule",
             "CSSSupportsRule",
@@ -691,6 +692,7 @@ fn interfaces_have_their_parents_and_kinds_parents_first() {
                 | "CSSGroupingRule"
                 | "CSSStyleRule"
                 | "CSSNestedDeclarations"
+                | "CSSImportRule"
                 | "CSSConditionRule"
                 | "CSSMediaRule"
                 | "CSSSupportsRule"

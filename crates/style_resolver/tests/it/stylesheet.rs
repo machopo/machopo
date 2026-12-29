@@ -27,7 +27,7 @@ fn css_texts(rules: &[CssRule]) -> Vec<String> {
 }
 
 #[test]
-fn parsing_keeps_style_media_and_supports_rules_and_drops_other_at_rules() {
+fn parsing_keeps_the_rules_machopo_has_and_drops_other_at_rules() {
     let contents = StyleSheetContents::parse(
         "@import url(a.css); .a { color: red } @media screen { .b { color: blue } } \
          ::unknown { color: red } @page { margin: 0 } \
@@ -37,6 +37,7 @@ fn parsing_keeps_style_media_and_supports_rules_and_drops_other_at_rules() {
     assert_eq!(
         css_texts(contents.rules()),
         [
+            "@import url(\"a.css\");",
             ".a { color: red; }",
             "@media screen {\n  .b { color: blue; }\n}",
             "@supports (display: grid) {\n  .c { }\n}",
@@ -256,7 +257,7 @@ fn insert_rule_checks_the_index_then_parses_one_rule() {
         "not a rule",
         ".x {} .y {}",
         ".x { color: red } garbage",
-        "@import url(a.css);",
+        "@import url(a.css) {}",
         "@page { margin: 0 }",
         "@font-face extra {}",
         "@supports nonsense { .x {} }",

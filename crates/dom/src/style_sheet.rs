@@ -1,6 +1,7 @@
 //! Style sheets (CSSOM's `CSSStyleSheet`, Blink's): constructed ones
-//! (`new CSSStyleSheet()`, Blink's `is_constructed_`), and those of
-//! `<style>`s and `<link>`s (`cssom`, which their elements keep), and the
+//! (`new CSSStyleSheet()`, Blink's `is_constructed_`), those of `<style>`s
+//! and `<link>`s (`cssom`, which their elements keep), those an `@import`
+//! imported (`cssom`, which its rule's object keeps), and the
 //! tree scopes' adopted sheets (`adoptedStyleSheets`, Blink's
 //! `TreeScope::adopted_style_sheets_`).
 //! A sheet holds its parsed contents (`css::StyleSheetContents`, replaced
@@ -26,9 +27,10 @@ use crate::{Cx, Node, NodeKind, NodeRef, sites};
 /// contents and its media as written and parsed (another object replaces
 /// each: read with no borrow), whether it is disabled, its number (what style
 /// tells it by: objects move), and whether it is in the list of changed
-/// sheets. Where it came from (constructed, or an element's: `cssom`), the
-/// element while it is its sheet, its `href` and whether it is
-/// origin-clean (a `<link>`'s). And its rules' objects, its `cssRules`
+/// sheets. Where it came from (constructed, an element's, or imported:
+/// `cssom`), the element while it is its sheet, the object of the `@import`
+/// that imported it, its `href` and whether it is origin-clean (a
+/// `<link>`'s, an imported one's). And its rules' objects, its `cssRules`
 /// and its `media`'s object, once script asked for them. Whether script
 /// edited its rules (DevTools' text of it is its source until then).
 #[derive(GcObject)]
@@ -43,6 +45,7 @@ pub struct CssStyleSheet {
     wrapper: JsEdge,
     pub(crate) source: External<crate::cssom::SheetSource>,
     pub(crate) owner: Member<Node>,
+    pub(crate) owner_rule: Member<crate::cssom::CssRule>,
     pub(crate) href: External<Option<Box<str>>>,
     pub(crate) origin_clean: Cell<bool>,
     pub(crate) rules: Member<HeapVector<crate::cssom::CssRule>>,
@@ -118,6 +121,7 @@ impl<'gc> Cx<'_, 'gc> {
                 wrapper: (),
                 source: External::new(source),
                 owner: None,
+                owner_rule: None,
                 href: External::new(href.map(Into::into)),
                 origin_clean: Cell::new(origin_clean),
                 rules: None,
@@ -237,11 +241,36 @@ impl<'gc> Cx<'_, 'gc> {
         sheet: Gc<'gc, CssStyleSheet>,
         contents: Arc<StyleSheetContents>,
     ) {
+        sheet.edited.set(true);
+        self.style_sheet_contents_changed(sheet, contents);
+    }
+
+    /// `sheet`'s contents are `contents` now, by an edit of its rules or a
+    /// change of a sheet it imports, which leaves its own text what it is.
+    /// The `@import` it came by is one of these contents too, and so on up
+    /// to the outermost sheet, the one style knows.
+    pub(crate) fn style_sheet_contents_changed(
+        &self,
+        sheet: Gc<'gc, CssStyleSheet>,
+        contents: Arc<StyleSheetContents>,
+    ) {
+        self.set_sheet_contents_object(sheet, contents.clone());
+        self.tree_changed();
+        if let Some(rule) = sheet.owner_rule.get(self.gc) {
+            self.imported_contents_changed(rule, contents);
+        } else {
+            self.sheet_changed(sheet);
+        }
+    }
+
+    /// `contents` in `sheet`'s object alone.
+    pub(crate) fn set_sheet_contents_object(
+        &self,
+        sheet: Gc<'gc, CssStyleSheet>,
+        contents: Arc<StyleSheetContents>,
+    ) {
         let contents = self.sheet_contents_object(contents);
         sheet.contents.set(self.gc, Some(contents));
-        sheet.edited.set(true);
-        self.tree_changed();
-        self.sheet_changed(sheet);
     }
 
     /// Whether script edited `sheet`'s rules (`insertRule`, `deleteRule`, a
@@ -253,7 +282,8 @@ impl<'gc> Cx<'_, 'gc> {
 
     /// `sheet` changed (its contents, media or `disabled`): a constructed
     /// one in the list style takes, an element's its tree scope's sheets
-    /// marked as changed.
+    /// marked as changed. An imported one changes its `@import`'s sheet
+    /// instead (`style_sheet_contents_changed`).
     pub(crate) fn sheet_changed(&self, sheet: Gc<'gc, CssStyleSheet>) {
         if let Some(owner) = sheet.owner.get(self.gc) {
             self.owner_sheet_changed(owner);

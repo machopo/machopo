@@ -1,9 +1,10 @@
 //! Parsing stylesheets and declaration blocks with `cssparser`.
 //!
 //! Style rules, the conditional group rules `@media` and `@supports` with
-//! the rules in them, `@layer` block and statement rules, `@keyframes`
-//! with its keyframes, and `@font-face` rules are kept; every other at-rule
-//! (`@import`, ...) is dropped, as is a rule whose selector we can't parse.
+//! the rules in them, `@layer` block and statement rules, `@import`s where
+//! one may be, `@keyframes` with its keyframes, and `@font-face` rules are
+//! kept; every other at-rule (`@namespace`, ...) is dropped, as is a rule
+//! whose selector we can't parse.
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
@@ -22,6 +23,9 @@ use crate::animation::{animation_name_to_css, is_reserved};
 use crate::container::ContainerQueryList;
 use crate::css_url_data::UrlContext;
 use crate::font_face::FontFaceRule;
+use crate::import::{
+    ImportPrelude, ImportRule, ImportedSheet, can_insert, imports_of, parse_import_prelude,
+};
 use crate::inspector::{Recorder, SourceRule, SourceRuleKind};
 use crate::media::{MediaEnvironment, MediaQueryList};
 use crate::properties::{DeclarationError, LonghandId, Shorthand};
@@ -56,6 +60,8 @@ pub(crate) fn parse_declaration_list(
 pub enum CssRule {
     Style(Arc<StyleRule>),
     NestedDeclarations(Arc<NestedDeclarationsRule>),
+    /// Only ever a sheet's own, before all but `@layer` statements.
+    Import(Arc<ImportRule>),
     Media(Arc<MediaRule>),
     Supports(Arc<SupportsRule>),
     Container(Arc<ContainerRule>),
@@ -123,6 +129,9 @@ impl NestingContext {
 /// font-metric length unit (`ex`/`cap`/`ch`/`ic`/`lh` or root variants).
 pub fn rules_use_font_metric_media(rules: &[CssRule]) -> bool {
     rules.iter().any(|rule| match rule {
+        CssRule::Import(import) => {
+            import.media.uses_font_metrics() || rules_use_font_metric_media(import.rules())
+        }
         CssRule::Media(media) => {
             media.media.uses_font_metrics() || rules_use_font_metric_media(&media.rules)
         }
@@ -333,6 +342,7 @@ impl CssRule {
         match (self, other) {
             (Self::Style(a), Self::Style(b)) => Arc::ptr_eq(a, b),
             (Self::NestedDeclarations(a), Self::NestedDeclarations(b)) => Arc::ptr_eq(a, b),
+            (Self::Import(a), Self::Import(b)) => Arc::ptr_eq(a, b),
             (Self::Media(a), Self::Media(b)) => Arc::ptr_eq(a, b),
             (Self::Supports(a), Self::Supports(b)) => Arc::ptr_eq(a, b),
             (Self::Container(a), Self::Container(b)) => Arc::ptr_eq(a, b),
@@ -359,6 +369,14 @@ impl CssRule {
     pub fn as_nested_declarations(&self) -> Option<&Arc<NestedDeclarationsRule>> {
         match self {
             Self::NestedDeclarations(rule) => Some(rule),
+            _ => None,
+        }
+    }
+
+    /// The `@import` it is; `None` for any other rule.
+    pub fn as_import(&self) -> Option<&Arc<ImportRule>> {
+        match self {
+            Self::Import(rule) => Some(rule),
             _ => None,
         }
     }
@@ -408,6 +426,7 @@ impl CssRule {
         match self {
             Self::Style(rule) => rule.css_text(),
             Self::NestedDeclarations(rule) => rule.css_text(),
+            Self::Import(rule) => rule.css_text(),
             Self::Media(rule) => {
                 let mut out = format!("@media {}", rule.media.to_css());
                 write_child_rules(&rule.rules, &mut out);
@@ -425,16 +444,7 @@ impl CssRule {
             }
             Self::Scope(rule) => {
                 let mut out = String::from("@scope");
-                if let Some(start) = rule.start_text() {
-                    out.push_str(" (");
-                    out.push_str(&start);
-                    out.push(')');
-                }
-                if let Some(end) = rule.end_text() {
-                    out.push_str(" to (");
-                    out.push_str(&end);
-                    out.push(')');
-                }
+                write_scope_boundaries(rule.start.as_ref(), rule.end.as_ref(), &mut out);
                 write_child_rules(&rule.rules, &mut out);
                 out
             }
@@ -483,6 +493,7 @@ impl CssRule {
         match self {
             Self::Style(_)
             | Self::NestedDeclarations(_)
+            | Self::Import(_)
             | Self::Scope(_)
             | Self::LayerBlock(_)
             | Self::LayerStatement(_)
@@ -498,10 +509,12 @@ impl CssRule {
 
     /// A grouping rule's rules (including a style rule's nested rules), or a
     /// `@keyframes`' keyframes; `None` for nested declarations, a layer
-    /// statement rule, or a keyframe.
+    /// statement rule, or a keyframe, and for an `@import`: those of the
+    /// sheet it imported are that sheet's.
     pub fn child_rules(&self) -> Option<&[CssRule]> {
         match self {
             Self::NestedDeclarations(_)
+            | Self::Import(_)
             | Self::LayerStatement(_)
             | Self::Keyframe(_)
             | Self::FontFace(_)
@@ -524,6 +537,7 @@ impl CssRule {
     pub fn with_child_rules(&self, rules: Vec<CssRule>) -> CssRule {
         match self {
             Self::NestedDeclarations(_)
+            | Self::Import(_)
             | Self::LayerStatement(_)
             | Self::Keyframe(_)
             | Self::FontFace(_)
@@ -643,19 +657,25 @@ impl CssRule {
         }))
     }
 
-    /// This media rule with `media` as its queries.
+    /// This media rule or `@import` with `media` as its queries.
     ///
     /// # Panics
     ///
-    /// If it isn't a media rule.
+    /// If it is neither.
     pub fn with_media(&self, media: MediaQueryList) -> CssRule {
-        let Self::Media(rule) = self else {
-            panic!("only a media rule has media");
-        };
-        Self::Media(Arc::new(MediaRule {
-            media: Arc::new(media),
-            rules: rule.rules.clone(),
-        }))
+        let media = Arc::new(media);
+        match self {
+            Self::Media(rule) => Self::Media(Arc::new(MediaRule {
+                media,
+                rules: rule.rules.clone(),
+            })),
+            Self::Import(rule) => Self::Import(Arc::new(ImportRule {
+                prelude: rule.prelude.clone(),
+                media,
+                sheet: rule.sheet.clone(),
+            })),
+            _ => panic!("only a media rule and an @import have media"),
+        }
     }
 
     /// The grouping rule's `insertRule(rule, index)`: this rule with
@@ -684,7 +704,7 @@ impl CssRule {
         if index > existing.len() {
             return Err(InsertRuleError::IndexSize);
         }
-        let mut parsed = parse_rule_in_context(rule, true, context)?;
+        let mut parsed = parse_rule_in_context(rule, context)?;
         if let Some(context) = url_context {
             resolve_rule_urls(std::slice::from_mut(&mut parsed), context);
         }
@@ -723,17 +743,40 @@ fn write_child_rules(rules: &[CssRule], out: &mut String) {
     out.push('}');
 }
 
-/// `rules` with `rule` parsed and put at `index`, the index checked first
-/// as Blink does.
+/// An `@scope`'s boundaries, those there are, each after a space:
+/// ` (<scope-start>) to (<scope-end>)`.
+pub(crate) fn write_scope_boundaries(
+    start: Option<&SelectorList<Impl>>,
+    end: Option<&SelectorList<Impl>>,
+    out: &mut String,
+) {
+    if let Some(start) = start {
+        out.push_str(" (");
+        out.push_str(&start.to_css_string());
+        out.push(')');
+    }
+    if let Some(end) = end {
+        out.push_str(" to (");
+        out.push_str(&end.to_css_string());
+        out.push(')');
+    }
+}
+
+/// A sheet's `rules` with `rule` parsed and put at `index`, the index
+/// checked first as Blink does.
 fn insert_rule(
     rules: &[CssRule],
     rule: &str,
     index: usize,
+    imports: ImportRules,
 ) -> Result<Vec<CssRule>, InsertRuleError> {
     if index > rules.len() {
         return Err(InsertRuleError::IndexSize);
     }
-    let rule = parse_rule(rule).ok_or(InsertRuleError::Syntax)?;
+    let rule = parse_rule(rule, imports).ok_or(InsertRuleError::Syntax)?;
+    if !can_insert(rules, index, &rule) {
+        return Err(InsertRuleError::HierarchyRequest);
+    }
     let mut rules = rules.to_vec();
     rules.insert(index, rule);
     Ok(rules)
@@ -882,6 +925,9 @@ pub struct StyleSheetContents {
     /// rules script puts in it later; `None` if there was none, which
     /// leaves them as written.
     url_context: Option<UrlContext>,
+    /// Whether it keeps `@import`s: a constructed sheet's rules have none,
+    /// nor may script put one in.
+    imports: ImportRules,
     /// The rules whose conditions held by bucket, made the first time a
     /// document cascades it, and shared by every document that adopts it;
     /// made again when one cascades it in an environment where one of its
@@ -906,28 +952,52 @@ pub enum InsertRuleError {
     /// A valid rule cannot be placed inside this parent rule
     /// (`HierarchyRequestError`), e.g. `@import`/`@namespace` inside a
     /// grouping rule or `@font-face`/`@keyframes`/`@layer a, b;` inside a
-    /// nested style rule.
+    /// nested style rule; or not there in its sheet: an `@import` after
+    /// other rules, another rule before an `@import`.
     HierarchyRequest,
     /// Not exactly one rule (or, in nesting context, one non-empty run of
     /// declarations) machopo parses (`SyntaxError`).
     Syntax,
 }
 
+/// What a sheet does with the `@import`s in its text (Blink's
+/// `CSSImportRules`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ImportRules {
+    /// Keeps those where one may be: an element's sheet, an imported one.
+    Allow,
+    /// Drops them: a constructed sheet (`new CSSStyleSheet()`, a CSS module
+    /// script), and the user agent's.
+    Ignore,
+}
+
 impl StyleSheetContents {
-    /// `replace` / `replaceSync`'s parse: every rule of `css`. At-rules but
-    /// `@media`, `@supports` and `@keyframes` are dropped (constructed sheets drop
-    /// `@import`; machopo drops the rest everywhere), as are rules whose
-    /// selector doesn't parse.
+    /// Every rule of `css`, an element's sheet or an imported one. At-rules
+    /// machopo doesn't know are dropped, as are rules whose selector doesn't
+    /// parse.
     pub fn parse(css: &str, url_context: Option<UrlContext>) -> Self {
+        Self::parse_with(css, url_context, ImportRules::Allow)
+    }
+
+    /// `replace` / `replaceSync`'s parse, and a CSS module script's: as
+    /// [`Self::parse`], but for `@import`s, which are dropped.
+    pub fn parse_constructed(css: &str, url_context: Option<UrlContext>) -> Self {
+        Self::parse_with(css, url_context, ImportRules::Ignore)
+    }
+
+    fn parse_with(css: &str, url_context: Option<UrlContext>, imports: ImportRules) -> Self {
         let mut log = ParseLog::default();
-        let mut sheet = Stylesheet::parse(css, Origin::Author, &mut log);
+        let mut input = ParserInput::new(css);
+        let mut rules =
+            parse_rule_list(&mut Parser::new(&mut input), &mut log, false, imports, None);
         log.report();
         if let Some(context) = &url_context {
-            resolve_rule_urls(&mut sheet.rules, context);
+            resolve_rule_urls(&mut rules, context);
         }
         Self {
-            rules: sheet.rules,
+            rules,
             url_context,
+            imports,
             rule_set: Mutex::new(None),
         }
     }
@@ -942,6 +1012,11 @@ impl StyleSheetContents {
 
     pub fn url_context(&self) -> Option<&UrlContext> {
         self.url_context.as_ref()
+    }
+
+    /// What it does with `@import`s.
+    pub fn import_rules(&self) -> ImportRules {
+        self.imports
     }
 
     /// Its rules whose conditions hold in `environment` by bucket, for the
@@ -964,7 +1039,8 @@ impl StyleSheetContents {
     /// `insertRule(rule, index)`: these contents with `rule` parsed and put
     /// at `index`. The index is checked first, as Blink does.
     pub fn insert_rule(&self, rule: &str, index: usize) -> Result<Self, InsertRuleError> {
-        Ok(self.with_rules(insert_rule(&self.rules, rule, index)?, Some(index)))
+        let rules = insert_rule(&self.rules, rule, index, self.imports)?;
+        Ok(self.with_rules(rules, Some(index)))
     }
 
     /// `deleteRule(index)`: these contents without the rule at `index`;
@@ -982,6 +1058,30 @@ impl StyleSheetContents {
         Some(self.with_rules(rules, Some(index)))
     }
 
+    /// These contents with `contents` as the sheet of the `@import` of
+    /// `prelude`, one of these or, at any depth, of a sheet they imported;
+    /// `None` if it isn't there any more, or its `supports()` doesn't hold.
+    pub fn with_imported(
+        &self,
+        prelude: &Arc<ImportPrelude>,
+        contents: &Arc<StyleSheetContents>,
+    ) -> Option<Self> {
+        let (index, import) = imports_of(&self.rules).find_map(|(index, import)| {
+            let sheet = if Arc::ptr_eq(&import.prelude, prelude) {
+                if matches!(import.sheet, ImportedSheet::Refused) {
+                    return None;
+                }
+                contents.clone()
+            } else {
+                Arc::new(import.contents()?.with_imported(prelude, contents)?)
+            };
+            Some((index, import.with_contents(sheet)))
+        })?;
+        let mut rules = self.rules.clone();
+        rules[index] = CssRule::Import(Arc::new(import));
+        Some(self.with_rules(rules, None))
+    }
+
     /// Contents of `rules`, the `url()`s of the one at `changed` (just put
     /// in) resolved: the others' were when they came in, so an edit of a
     /// large sheet doesn't look through each of its rules again.
@@ -992,6 +1092,7 @@ impl StyleSheetContents {
         Self {
             rules,
             url_context: self.url_context.clone(),
+            imports: self.imports,
             rule_set: Mutex::new(None),
         }
     }
@@ -1118,6 +1219,9 @@ fn has_unresolved_urls(rules: &[CssRule]) -> bool {
             style.block.has_unresolved_urls() || has_unresolved_urls(&style.rules)
         }
         CssRule::NestedDeclarations(decl) => decl.block.has_unresolved_urls(),
+        // Its sheet's are that sheet's, and its own is resolved when it is
+        // fetched.
+        CssRule::Import(_) => false,
         CssRule::Keyframe(keyframe) => keyframe.block.has_unresolved_urls(),
         CssRule::Media(media) => has_unresolved_urls(&media.rules),
         CssRule::Supports(supports) => has_unresolved_urls(&supports.rules),
@@ -1135,36 +1239,33 @@ fn has_unresolved_urls(rules: &[CssRule]) -> bool {
 
 /// CSS's "parse a rule": exactly one rule, white space around it allowed;
 /// `None` for anything else, at-rules machopo drops included.
-fn parse_rule(css: &str) -> Option<CssRule> {
-    parse_rule_in_context(css, false, NestingContext::NONE).ok()
+fn parse_rule(css: &str, imports: ImportRules) -> Option<CssRule> {
+    let mut log = ParseLog::default();
+    let mut input = ParserInput::new(css);
+    let mut input = Parser::new(&mut input);
+    let rule = cssparser::parse_one_rule(
+        &mut input,
+        &mut TopLevelParser {
+            log: &mut log,
+            user_agent: false,
+            imports: ImportPlace::first(imports),
+            recorder: None,
+        },
+    )
+    .ok();
+    log.report();
+    rule
 }
 
-/// Parses one rule for `insertRule`, enforcing grouping-rule, `@scope`, and
-/// CSS Nesting constraints (CSSOM "insert a CSS rule" + CSS Nesting 1 § 4 +
-/// CSS Cascade 6 § 2.5).
-fn parse_rule_in_context(
-    css: &str,
-    grouping: bool,
-    context: NestingContext,
-) -> Result<CssRule, InsertRuleError> {
+/// Parses one rule for a grouping rule's `insertRule`, enforcing
+/// grouping-rule, `@scope`, and CSS Nesting constraints (CSSOM "insert a CSS
+/// rule" + CSS Nesting 1 § 4 + CSS Cascade 6 § 2.5).
+fn parse_rule_in_context(css: &str, context: NestingContext) -> Result<CssRule, InsertRuleError> {
     if context.scope == ScopeContext::None {
-        let mut log = ParseLog::default();
-        let mut input = ParserInput::new(css);
-        let mut input = Parser::new(&mut input);
-        let rule = cssparser::parse_one_rule(
-            &mut input,
-            &mut TopLevelParser {
-                log: &mut log,
-                user_agent: false,
-                recorder: None,
-            },
-        )
-        .ok();
-        log.report();
-        if let Some(rule) = rule {
+        if let Some(rule) = parse_rule(css, ImportRules::Ignore) {
             return Ok(rule);
         }
-        if grouping && is_disallowed_at_rule(css, false) {
+        if is_disallowed_at_rule(css, false) {
             return Err(InsertRuleError::HierarchyRequest);
         }
         return Err(InsertRuleError::Syntax);
@@ -1288,12 +1389,19 @@ pub struct Stylesheet {
 }
 
 impl Stylesheet {
+    /// Its `@import`s are dropped: only a [`StyleSheetContents`] has any.
     pub fn parse(css: &str, origin: Origin, log: &mut ParseLog) -> Self {
         let mut input = ParserInput::new(css);
         let mut input = Parser::new(&mut input);
         Self {
             origin,
-            rules: parse_rule_list(&mut input, log, origin == Origin::UserAgent, None),
+            rules: parse_rule_list(
+                &mut input,
+                log,
+                origin == Origin::UserAgent,
+                ImportRules::Ignore,
+                None,
+            ),
             base_url: None,
         }
     }
@@ -1324,6 +1432,7 @@ impl Stylesheet {
                         }
                         return Some(rule);
                     }
+                    CssRule::Import(import) => stack.push(import.rules().iter()),
                     CssRule::Media(media) => stack.push(media.rules.iter()),
                     CssRule::Supports(supports) => stack.push(supports.rules.iter()),
                     CssRule::Container(container) => stack.push(container.rules.iter()),
@@ -1342,17 +1451,20 @@ impl Stylesheet {
 }
 
 /// The rules of a sheet, or of a group rule's block (the UA
-/// stylesheet's, if `user_agent`); where each one kept is in the text told
+/// stylesheet's, if `user_agent`), and what becomes of the `@import`s in
+/// it (a group rule may have none); where each one kept is in the text told
 /// `recorder`, if given.
 pub(crate) fn parse_rule_list(
     input: &mut Parser<'_, '_>,
     log: &mut ParseLog,
     user_agent: bool,
+    imports: ImportRules,
     recorder: Option<&mut Recorder>,
 ) -> Vec<CssRule> {
     let mut parser = TopLevelParser {
         log,
         user_agent,
+        imports: ImportPlace::first(imports),
         recorder,
     };
     let mut rules = Vec::new();
@@ -1361,6 +1473,7 @@ pub(crate) fn parse_rule_list(
     while let Some(result) = sheet.next() {
         match result {
             Ok(rule) => {
+                sheet.parser.imports = sheet.parser.imports.after(&rule);
                 rules.push(rule);
                 // Where it is: what its block's parse left.
                 if let Some(recorder) = sheet.parser.recorder.as_deref_mut()
@@ -1410,10 +1523,44 @@ impl ParseLog {
     }
 }
 
+/// Whether an `@import` may come next in a list of rules, going by those
+/// kept before it (Blink's `CSSParserImpl::AllowedRulesType`): one dropped
+/// changes nothing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ImportPlace {
+    /// One may: nothing but `@layer` statements yet.
+    Before,
+    /// One may, right after another: an `@layer` statement ends them now.
+    Among,
+    /// None from here on.
+    Past,
+}
+
+impl ImportPlace {
+    /// At the start of a list.
+    fn first(imports: ImportRules) -> Self {
+        match imports {
+            ImportRules::Allow => Self::Before,
+            ImportRules::Ignore => Self::Past,
+        }
+    }
+
+    /// Past `rule`, which was kept.
+    fn after(self, rule: &CssRule) -> Self {
+        match (self, rule) {
+            (Self::Before, CssRule::LayerStatement(_)) => Self::Before,
+            (Self::Before | Self::Among, CssRule::Import(_)) => Self::Among,
+            _ => Self::Past,
+        }
+    }
+}
+
 struct TopLevelParser<'a> {
     log: &'a mut ParseLog,
     /// Whether it parses the UA stylesheet.
     user_agent: bool,
+    /// Whether it keeps an `@import` it comes to.
+    imports: ImportPlace,
     /// What is told where the rules are, for DevTools: none but when it
     /// asks.
     recorder: Option<&'a mut Recorder>,
@@ -1901,6 +2048,7 @@ impl<'i> AtRuleParser<'i> for NestedBodyParser<'_> {
                         AtRulePrelude::Container(_) => SourceRuleKind::Container,
                         AtRulePrelude::Scope(..) => SourceRuleKind::Scope,
                         AtRulePrelude::Layer(_) => SourceRuleKind::LayerBlock,
+                        AtRulePrelude::Import(..) => unreachable!("none is parsed here"),
                         AtRulePrelude::Keyframes(_)
                         | AtRulePrelude::FontFace
                         | AtRulePrelude::Property(_) => {
@@ -1955,6 +2103,7 @@ impl<'i> AtRuleParser<'i> for NestedBodyParser<'_> {
                 name: names.pop(),
                 rules,
             })),
+            AtRulePrelude::Import(..) => unreachable!("none is parsed here"),
             AtRulePrelude::Keyframes(_) | AtRulePrelude::FontFace | AtRulePrelude::Property(_) => {
                 unreachable!("handled above")
             }
@@ -1974,6 +2123,8 @@ impl<'i> RuleBodyItemParser<'i, NestedItem, NestedError> for NestedBodyParser<'_
 
 /// An at-rule's prelude, of those kept.
 enum AtRulePrelude {
+    /// All but its media, and those.
+    Import(Arc<ImportPrelude>, MediaQueryList),
     Media(MediaQueryList),
     /// The condition as written, and whether it holds.
     Supports(String, bool),
@@ -1994,7 +2145,7 @@ type ScopePrelude = (Option<SelectorList<Impl>>, Option<SelectorList<Impl>>);
 
 /// Parses `@scope [ (<scope-start>) ]? [ to (<scope-end>) ]?` using strict
 /// (unforgiving) selector lists without pseudo-elements (CSSWG #10042).
-fn parse_scope_prelude(
+pub(crate) fn parse_scope_prelude(
     input: &mut Parser<'_, '_>,
     user_agent: bool,
     start_relative: ParseRelative,
@@ -2045,8 +2196,8 @@ fn parse_scope_prelude(
     Ok((start, end))
 }
 
-/// `@media`, `@supports`, `@container`, `@layer`, `@keyframes` and `@font-face`;
-/// every other at-rule is rejected.
+/// `@import` where one may be, `@media`, `@supports`, `@container`, `@layer`,
+/// `@keyframes` and `@font-face`; every other at-rule is rejected.
 impl<'i> AtRuleParser<'i> for TopLevelParser<'_> {
     type Prelude = AtRulePrelude;
     type AtRule = CssRule;
@@ -2062,6 +2213,14 @@ impl<'i> AtRuleParser<'i> for TopLevelParser<'_> {
             recorder.prelude_start = start.byte_index();
         }
         match_ignore_ascii_case! { &name,
+            "import" if self.imports != ImportPlace::Past => {
+                let (prelude, media) = parse_import_prelude(input)
+                    .map_err(|_| input.new_error(BasicParseErrorKind::AtRuleBodyInvalid))?;
+                if let Some(recorder) = self.recorder.as_deref_mut() {
+                    recorder.prelude_end = input.position().byte_index();
+                }
+                Ok(AtRulePrelude::Import(Arc::new(prelude), media))
+            },
             // A query that doesn't parse is `not all`: the rule stays.
             "media" => Ok(AtRulePrelude::Media(MediaQueryList::parse_from(input))),
             // A condition that doesn't parse drops the rule.
@@ -2127,24 +2286,29 @@ impl<'i> AtRuleParser<'i> for TopLevelParser<'_> {
         prelude: Self::Prelude,
         _: &ParserState,
     ) -> Result<Self::AtRule, ()> {
-        let AtRulePrelude::Layer(names) = prelude else {
-            return Err(());
+        let (kind, rule) = match prelude {
+            AtRulePrelude::Import(prelude, media) => (
+                SourceRuleKind::Import,
+                CssRule::Import(Arc::new(ImportRule::new(prelude, media))),
+            ),
+            AtRulePrelude::Layer(names) if !names.is_empty() => (
+                SourceRuleKind::LayerStatement,
+                CssRule::LayerStatement(Arc::new(LayerStatementRule {
+                    names: names.into_boxed_slice(),
+                })),
+            ),
+            _ => return Err(()),
         };
-        if names.is_empty() {
-            return Err(());
-        }
         if let Some(recorder) = self.recorder.as_deref_mut() {
             recorder.done = Some(SourceRule {
-                kind: SourceRuleKind::LayerStatement,
+                kind,
                 prelude: recorder.prelude_start..recorder.prelude_end,
                 selectors: Vec::new(),
                 block: recorder.prelude_end..recorder.prelude_end,
                 rules: Vec::new(),
             });
         }
-        Ok(CssRule::LayerStatement(Arc::new(LayerStatementRule {
-            names: names.into_boxed_slice(),
-        })))
+        Ok(rule)
     }
 
     fn parse_block<'t>(
@@ -2153,9 +2317,12 @@ impl<'i> AtRuleParser<'i> for TopLevelParser<'_> {
         _: &ParserState,
         input: &mut Parser<'i, 't>,
     ) -> Result<Self::AtRule, ParseError<'i, Self::Error>> {
-        if let AtRulePrelude::Layer(names) = &prelude
-            && names.len() > 1
-        {
+        let statement = match &prelude {
+            AtRulePrelude::Import(..) => true,
+            AtRulePrelude::Layer(names) => names.len() > 1,
+            _ => false,
+        };
+        if statement {
             return Err(input.new_error(BasicParseErrorKind::AtRuleBodyInvalid));
         }
         let start = input.position().byte_index();
@@ -2243,6 +2410,7 @@ impl<'i> AtRuleParser<'i> for TopLevelParser<'_> {
                         AtRulePrelude::Supports(..) => SourceRuleKind::Supports,
                         AtRulePrelude::Container(_) => SourceRuleKind::Container,
                         AtRulePrelude::Layer(_) => SourceRuleKind::LayerBlock,
+                        AtRulePrelude::Import(..) => unreachable!("rejected above"),
                         AtRulePrelude::Scope(..)
                         | AtRulePrelude::Keyframes(_)
                         | AtRulePrelude::FontFace
@@ -2254,13 +2422,19 @@ impl<'i> AtRuleParser<'i> for TopLevelParser<'_> {
                     start,
                 );
                 let outer = std::mem::take(&mut recorder.rules);
-                let rules = parse_rule_list(input, self.log, self.user_agent, Some(&mut *recorder));
+                let rules = parse_rule_list(
+                    input,
+                    self.log,
+                    self.user_agent,
+                    ImportRules::Ignore,
+                    Some(&mut *recorder),
+                );
                 source.rules = std::mem::replace(&mut recorder.rules, outer);
                 source.block.end = input.position().byte_index();
                 (rules, Some(source))
             }
             None => (
-                parse_rule_list(input, self.log, self.user_agent, None),
+                parse_rule_list(input, self.log, self.user_agent, ImportRules::Ignore, None),
                 None,
             ),
         };
@@ -2287,6 +2461,7 @@ impl<'i> AtRuleParser<'i> for TopLevelParser<'_> {
                 name: names.pop(),
                 rules,
             })),
+            AtRulePrelude::Import(..) => unreachable!("rejected above"),
             AtRulePrelude::Scope(..)
             | AtRulePrelude::Keyframes(_)
             | AtRulePrelude::FontFace
@@ -2299,7 +2474,9 @@ impl<'i> AtRuleParser<'i> for TopLevelParser<'_> {
 
 /// `<layer-name>`: `<ident> [ '.' <ident> ]*` with no whitespace or comments
 /// around `.` (CSS Cascade 5 § 6.4.1; Blink's `ConsumeLayerName`).
-fn parse_layer_name<'i>(input: &mut Parser<'i, '_>) -> Result<LayerName, ParseError<'i, ()>> {
+pub(crate) fn parse_layer_name<'i>(
+    input: &mut Parser<'i, '_>,
+) -> Result<LayerName, ParseError<'i, ()>> {
     let location = input.current_source_location();
     let first = input
         .expect_ident()

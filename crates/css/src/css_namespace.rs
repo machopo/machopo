@@ -1,7 +1,7 @@
 //! What CSSOM's `CSS` namespace asks of style (Blink's `DOMWindowCSS`):
 //! whether a declaration parses, conditions of them (css-conditional 3's
-//! `<supports-condition>`; machopo has no `@supports` rule yet, whose
-//! condition would be this one), and identifiers escaped.
+//! `<supports-condition>`, an `@supports`' and an `@import`'s too), and
+//! identifiers escaped.
 
 use cssparser::{ParseError, Parser, ParserInput, Token, match_ignore_ascii_case};
 
@@ -44,6 +44,22 @@ fn condition_text(text: &str) -> Option<bool> {
 /// <in-parens>]*`: `and` and `or` don't mix without parentheses.
 /// An `@supports` rule's prelude, `<supports-condition>`: whether it holds.
 pub(crate) fn parse_supports_condition<'i>(input: &mut Parser<'i, '_>) -> Result<'i, bool> {
+    condition(input)
+}
+
+/// What an `@import`'s `supports()` has in it, a declaration or a
+/// `<supports-condition>`: whether it holds. As in Blink, a declaration
+/// machopo doesn't support isn't one that doesn't hold but one that doesn't
+/// parse.
+pub(crate) fn parse_import_supports<'i>(input: &mut Parser<'i, '_>) -> Result<'i, bool> {
+    let supported = input.try_parse(|input| match declaration(input) {
+        Ok(true) => Ok(()),
+        Ok(false) => Err(input.new_custom_error(())),
+        Err(error) => Err(error),
+    });
+    if supported.is_ok() {
+        return Ok(true);
+    }
     condition(input)
 }
 

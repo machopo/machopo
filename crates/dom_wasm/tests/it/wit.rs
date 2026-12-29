@@ -262,6 +262,7 @@ fn a_guest_gets_the_plain_members() {
             "CSSGroupingRule",
             "CSSStyleRule",
             "CSSNestedDeclarations",
+            "CSSImportRule",
             "CSSConditionRule",
             "CSSMediaRule",
             "CSSContainerRule",

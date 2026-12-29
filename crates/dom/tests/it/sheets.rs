@@ -4,13 +4,14 @@
 //! element went; a `<link>`'s as the host gave it, a new one of the same
 //! contents after it came back. The `<style>`s of a document with the
 //! same text share their contents. An edit of a sheet's rules marks its
-//! tree scope's sheets as changed.
+//! tree scope's sheets as changed. An `@import`'s sheet, as the host gave
+//! it, is in its rule's, up to the element's sheet's contents.
 
 use std::sync::Arc;
 
 use css::StyleSheetContents;
 use dom::{
-    Cx, Dom, NodeRef, QualName, RuleParent, Rules, ShadowRootInit, ShadowRootMode,
+    CssStyleSheet, Cx, Dom, NodeRef, QualName, RuleParent, Rules, ShadowRootInit, ShadowRootMode,
     SlotAssignmentMode, StyleFlags,
 };
 use elise::Gc;
@@ -287,6 +288,126 @@ fn edits_mark_the_sheets<'gc>(cx: &Cx<'_, 'gc>) {
         cx.set_style_sheet_disabled(sheet, false);
         assert!(!changed(cx));
     }
+}
+
+/// `css` as the sheet of the `@import` at `index` of `sheet`'s rules.
+fn import<'gc>(cx: &Cx<'_, 'gc>, sheet: Gc<'gc, CssStyleSheet>, index: usize, css: &str) -> bool {
+    let rules = cx.style_sheet_contents(sheet).rules();
+    let prelude = rules[index].as_import().unwrap().prelude.clone();
+    cx.set_imported_contents(sheet, &prelude, &contents(css))
+}
+
+/// The rules of the sheet an `@import` of `sheet`'s imported, as style sees
+/// them: in the contents of `sheet`.
+fn imported_texts<'gc>(
+    cx: &Cx<'_, 'gc>,
+    sheet: Gc<'gc, CssStyleSheet>,
+    index: usize,
+) -> Vec<String> {
+    let rule = &cx.style_sheet_contents(sheet).rules()[index];
+    let rules = rule.as_import().unwrap().rules();
+    rules.iter().map(css::CssRule::css_text).collect()
+}
+
+/// A sheet that comes is in the outermost one's contents: that it changed is
+/// noted, but not as an edit of its text; another `<style>` of the same text
+/// has none of it.
+#[test]
+fn an_imported_sheet_is_in_the_contents_of_the_one_that_imports_it() {
+    fn check<'gc>(cx: &Cx<'_, 'gc>) {
+        let body = page(cx);
+        let document = cx.document_of(body);
+        let text = "@import 'a.css'; p {}";
+        let (one, two) = (style(cx, body, text), style(cx, body, text));
+        let changed = |cx: &Cx<'_, 'gc>| {
+            cx.style_flags(document)
+                .contains(StyleFlags::STYLE_SHEETS_CHANGED)
+        };
+        let (sheet, other) = (cx.owner_sheet(one).unwrap(), cx.owner_sheet(two).unwrap());
+        cx.clear_style_flags(document);
+        assert!(import(cx, sheet, 0, ".a {} .b {}"));
+        assert!(changed(cx));
+        assert!(!cx.style_sheet_edited(sheet));
+        assert_eq!(imported_texts(cx, sheet, 0), [".a { }", ".b { }"]);
+        assert_eq!(imported_texts(cx, other, 0), [""; 0]);
+
+        // An edit of it is its own; of the outer one, contents alone.
+        let rule = cx.rule_at(RuleParent::Sheet(sheet), 0).unwrap();
+        let imported = cx.imported_sheet(rule).unwrap();
+        cx.clear_style_flags(document);
+        let edited = cx.style_sheet_contents(imported).insert_rule(".c {}", 2);
+        cx.css_rule_inserted(
+            RuleParent::Sheet(imported),
+            Rules::Sheet(edited.unwrap()),
+            2,
+        );
+        assert!(changed(cx));
+        assert!(cx.style_sheet_edited(imported) && !cx.style_sheet_edited(sheet));
+        assert_eq!(imported_texts(cx, sheet, 0), [".a { }", ".b { }", ".c { }"]);
+
+        // The rule out: an edit of its sheet changes the element's no more,
+        // and a sheet that comes for it has no place.
+        let prelude = cx.css_rule(rule).as_import().unwrap().prelude.clone();
+        let without = cx.style_sheet_contents(sheet).delete_rule(0).unwrap();
+        cx.css_rule_deleted(RuleParent::Sheet(sheet), Rules::Sheet(without), 0);
+        cx.clear_style_flags(document);
+        let edited = cx.style_sheet_contents(imported).delete_rule(0).unwrap();
+        cx.css_rule_deleted(RuleParent::Sheet(imported), Rules::Sheet(edited), 0);
+        assert!(!changed(cx));
+        assert!(!cx.set_imported_contents(sheet, &prelude, &contents("")));
+        assert_eq!(cx.css_rule(rule).as_import().unwrap().rules().len(), 2);
+    }
+    let mut dom = Dom::new();
+    dom.mutate(check);
+}
+
+/// A `FontFace`'s descriptor changed: its `@font-face` is found in a sheet
+/// imported, however deep, and the objects of the rules around it have it.
+#[test]
+fn a_font_face_rule_is_replaced_in_an_imported_sheet() {
+    let mut dom = Dom::new();
+    dom.mutate(|cx| {
+        let body = page(cx);
+        let sheet = cx.owner_sheet(style(cx, body, "@import 'a.css';")).unwrap();
+        assert!(import(cx, sheet, 0, "@import 'b.css'; .a {}"));
+        let object = |index| cx.rule_at(RuleParent::Sheet(sheet), index).unwrap();
+        let outer = cx.imported_sheet(object(0)).unwrap();
+        let nested = cx.rule_at(RuleParent::Sheet(outer), 0).unwrap();
+        let prelude = cx.css_rule(nested).as_import().unwrap().prelude.clone();
+        let css = ".b {} @media all { @font-face { font-family: f; src: url(f.ttf) } }";
+        assert!(cx.set_imported_contents(sheet, &prelude, &contents(css)));
+
+        let inner = cx.imported_sheet(nested).unwrap();
+        let media = cx.rule_at(RuleParent::Sheet(inner), 1).unwrap();
+        let face = cx.rule_at(RuleParent::Rule(media), 0).unwrap();
+        let css::CssRule::FontFace(old) = cx.css_rule(face) else {
+            panic!("a font face rule");
+        };
+        let mut new = (*old).clone();
+        new.parse_and_set_descriptor("font-style", "italic", || None);
+        let new = Arc::new(new);
+        let document = cx.document_of(body);
+        assert!(cx.replace_document_font_face_rule(document, &old, &new));
+        assert!(!cx.replace_document_font_face_rule(document, &old, &new));
+
+        // From the element's sheet's contents down, and through the objects.
+        let new = css::CssRule::FontFace(new);
+        let contents = cx.style_sheet_contents(sheet);
+        let a = contents.rules()[0].as_import().unwrap();
+        let b = a.rules()[0].as_import().unwrap();
+        assert!(b.rules()[1].child_rules().unwrap()[0].same(&new));
+        assert!(cx.css_rule(face).same(&new));
+        assert!(cx.css_rule(media).same(&b.rules()[1]));
+        assert!(cx.css_rule(nested).same(&a.rules()[0]));
+        assert!(Arc::ptr_eq(
+            cx.style_sheet_contents(inner),
+            b.contents().unwrap()
+        ));
+        assert!(Arc::ptr_eq(
+            cx.style_sheet_contents(outer),
+            a.contents().unwrap()
+        ));
+    });
 }
 
 /// A shadow root connected again is in the list of those whose sheets may

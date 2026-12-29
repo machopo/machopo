@@ -82,12 +82,13 @@ pub(crate) fn parent_style_sheet<'gc>(
     Ok(cx.css_rule_sheet(this))
 }
 
-/// `type`: `STYLE_RULE`, `MEDIA_RULE`, `FONT_FACE_RULE`, `SUPPORTS_RULE`,
+/// `type`: `STYLE_RULE`, `IMPORT_RULE`, `MEDIA_RULE`, `FONT_FACE_RULE`, `SUPPORTS_RULE`,
 /// `KEYFRAMES_RULE`, `KEYFRAME_RULE`, or `0` for rules with no legacy constant
 /// (`CSSLayerBlockRule`, `CSSLayerStatementRule`, `CSSNestedDeclarations`).
 pub(crate) fn rule_type<'gc>(cx: &ApiCx<'_, 'gc>, this: Gc<'gc, CssRule>) -> Result<u32, ApiError> {
     Ok(match cx.css_rule_kind(this) {
         RuleKind::Style => 1,
+        RuleKind::Import => 3,
         RuleKind::Media => 4,
         RuleKind::FontFace => 5,
         RuleKind::Keyframes => 7,
@@ -146,6 +147,52 @@ fn container_nesting_context<'gc>(
         scope,
         in_style_rule,
     }
+}
+
+/// The `@import` `this` is: the front end calls its members only on one's
+/// object.
+fn import_rule<'gc>(cx: &ApiCx<'_, 'gc>, this: Gc<'gc, CssRule>) -> Arc<css::ImportRule> {
+    cx.css_rule(this)
+        .as_import()
+        .expect("an import rule's member on an import rule")
+        .clone()
+}
+
+/// `CSSImportRule.href`: as written, not resolved.
+pub(crate) fn import_href<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    this: Gc<'gc, CssRule>,
+) -> Result<DomStr<'gc>, ApiError> {
+    let import = import_rule(cx, this);
+    Ok(DomStr::fresh(import.prelude.href.to_string()))
+}
+
+/// `CSSImportRule.styleSheet` (`[SameObject]`): `null` until it is loaded,
+/// and for good if its `supports()` doesn't hold.
+pub(crate) fn import_style_sheet<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    this: Gc<'gc, CssRule>,
+) -> Result<Option<Gc<'gc, CssStyleSheet>>, ApiError> {
+    Ok(cx.imported_sheet(this))
+}
+
+/// `CSSImportRule.layerName`: `""` for an anonymous layer, `null` for none.
+pub(crate) fn import_layer_name<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    this: Gc<'gc, CssRule>,
+) -> Result<Option<DomStr<'gc>>, ApiError> {
+    Ok(import_rule(cx, this).layer_name().map(DomStr::fresh))
+}
+
+/// `CSSImportRule.supportsText`: what is in its `supports()`, as written;
+/// `null` without one.
+pub(crate) fn import_supports_text<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    this: Gc<'gc, CssRule>,
+) -> Result<Option<DomStr<'gc>>, ApiError> {
+    let import = import_rule(cx, this);
+    let supports = import.prelude.supports.as_ref();
+    Ok(supports.map(|supports| DomStr::fresh(supports.text.to_string())))
 }
 
 /// `CSSScopeRule.start`: serialized `<scope-start>` selector list, or `null`
@@ -423,7 +470,7 @@ pub(crate) fn condition_text<'gc>(
     Ok(DomStr::fresh(text))
 }
 
-/// A media rule's `media` (`[SameObject]`).
+/// A media rule's or an `@import`'s `media` (`[SameObject]`).
 pub(crate) fn rule_media<'gc>(
     cx: &ApiCx<'_, 'gc>,
     this: Gc<'gc, CssRule>,
@@ -553,19 +600,20 @@ pub(crate) fn set_key_text<'gc>(
     Ok(())
 }
 
-/// `list`'s queries now: its sheet's, or its media rule's.
+/// `list`'s queries now: its sheet's, or its media rule's or `@import`'s.
 fn media_of<'gc>(cx: &ApiCx<'_, 'gc>, list: Gc<'gc, MediaList>) -> Arc<MediaQueryList> {
     match cx.media_list_owner(list) {
         MediaOwner::Sheet(sheet) => cx.style_sheet_media(sheet).1.clone(),
         MediaOwner::Rule(rule) => match cx.css_rule(rule) {
             Rule::Media(media) => media.media.clone(),
-            _ => unreachable!("a media list is a media rule's"),
+            Rule::Import(import) => import.media.clone(),
+            _ => unreachable!("a media list is a media rule's or an @import's"),
         },
     }
 }
 
 /// Puts `media` in as the list's owner's: a sheet's media (written as
-/// they serialize), or a new media rule.
+/// they serialize), or a new media rule or `@import`.
 fn set_media<'gc>(cx: &ApiCx<'_, 'gc>, list: Gc<'gc, MediaList>, media: MediaQueryList) {
     match cx.media_list_owner(list) {
         MediaOwner::Sheet(sheet) => {
