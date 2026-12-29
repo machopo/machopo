@@ -875,6 +875,8 @@ release、headless，輪流各 12 次的中位數，第一個畫面：
 - fuzz 沒有再跑：5c 跑過五個，之後改的只有 renderer 給 GPU process 的訊息，5d 和 5e 各跑過 `renderer_to_gpu`。
 - 沒有在 macOS 和 Windows 上跑過（下一節）。
 
+**rebase 到有 RFC 0279 的 `main` 之後**（2026-12-29）：整個 workspace 的測試 11,382 個全部通過，clippy、`cargo fmt --check`、八個 `sanity.py` 通過；沒有視窗的情境 173 個都過；WPT 的 `webgl/`、`html/canvas/`、`resource-timing/` 都和預期一樣。Khronos 的沒有重跑。
+
 ### 5f：在 Windows 和 macOS 上要做的（2026-12-29 列的，還沒有做）
 
 這份 RFC 到現在只在 Linux 上跑過。`gl_angle` 和 `viz_platform` 在另外兩個平台上只過了 clippy，`viz` 的連編都還沒有編過。
