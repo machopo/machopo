@@ -888,6 +888,33 @@ fn a_page_draws_again_once_its_context_is_back() {
     assert!(browser.end().success());
 }
 
+/// A shared worker draws, though its process has no page.
+#[test]
+fn a_shared_worker_draws() {
+    const WORKER: &str = "onconnect = ({ ports: [port] }) => {
+            const gl = new OffscreenCanvas(2, 2).getContext('webgl');
+            gl?.clearColor(0, 1, 0, 1);
+            gl?.clear(gl.COLOR_BUFFER_BIT);
+            const pixel = new Uint8Array(4);
+            gl?.readPixels(1, 1, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, pixel);
+            port.postMessage([...pixel]);
+        };";
+    let server = server(&[
+        ("/", Route::ok("text/html", "<!DOCTYPE html>")),
+        ("/worker.js", Route::ok("text/javascript", WORKER)),
+    ]);
+    let mut browser = Browser::start_with_args_and_env(&[GPU_PROCESS, "--webgl=any"], &[]);
+    let session = browser.attach();
+    browser.navigate(&session, &server.url("/"));
+    let asks = "return new Promise(done => {
+        window.worker = new SharedWorker('/worker.js');
+        worker.port.onmessage = event => done(event.data);
+    })";
+    let pixel = script(&mut browser, &session, asks, json!([]));
+    assert_eq!(pixel, Ok(json!([0, 255, 0, 255])));
+    assert!(browser.end().success());
+}
+
 /// On Linux both drivers are open when the process enters its sandbox, on macOS none is.
 /// In there WebGL's compiles a shader, makes a context and is given memory of Viz's, and
 /// Viz draws what is in it. (On Windows a process's first thread has to begin it, which is

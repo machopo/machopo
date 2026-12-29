@@ -2497,7 +2497,7 @@ impl RenderProcessHost {
                     let process = RendererId(renderer_id).child_process_id();
                     // With Viz in a GPU process, the renderer's own channel
                     // there, which what it sends its sinks goes by (it has
-                    // no other); a worker-only renderer draws nothing.
+                    // no other), and what its workers draw with WebGL.
                     // None made (the system's out of what a channel takes,
                     // or the GPU process has gone and machopo is ending),
                     // the renderer doesn't start, and is ended: started, it
@@ -2505,7 +2505,7 @@ impl RenderProcessHost {
                     // channel that never comes would hold its compositor
                     // thread.
                     let gpu_process = viz.is_process();
-                    let to_viz = if gpu_process && !worker_only {
+                    let to_viz = if gpu_process {
                         let Some(end) = viz.connect_renderer(process, &link) else {
                             end_child(child, &link, None);
                             return Err(std::io::Error::other(
