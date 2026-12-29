@@ -18,6 +18,8 @@ use base::SequenceNumber;
 use bytes::Bytes;
 use gfx::Size;
 use ipc::LiveTicks;
+#[cfg(windows)]
+use media_platform::D3d11Device;
 use protocol::BoundedBigBuffer;
 use protocol::video_decoder::{
     DecodedBy, DecodedPictureInfo, FromVideoDecoder, MAX_BYTES_ON_THE_WAY, MAX_PACKETS_ON_THE_WAY,
@@ -150,6 +152,13 @@ pub trait PictureDecoderFactory: Send + Sync {
     /// Loads that driver, for the GPU of `_device`, which Viz draws with. Called once at
     /// the most, before any decoder is asked for.
     fn open(&self, _device: &DecodingDevice) {}
+
+    /// The device of its own that it decodes on once it is [open](Self::open), if that is one
+    /// that WebGL can be drawn by.
+    #[cfg(windows)]
+    fn d3d11_device(&self) -> Option<Arc<D3d11Device>> {
+        None
+    }
 
     /// Whether a device of its own is lost that it decodes on, whatever became of Viz's.
     fn is_lost(&self) -> bool {
@@ -286,6 +295,13 @@ impl VideoDecoders {
         (self.says_it_decodes)(true);
         self.factory.open(&device);
         (self.says_it_decodes)(false);
+    }
+
+    /// The device that the driver decodes on, once it is [open](Self::open_driver), for WebGL
+    /// to be drawn by it too.
+    #[cfg(windows)]
+    pub fn d3d11_device(&self) -> Option<Arc<D3d11Device>> {
+        self.factory.d3d11_device()
     }
 
     /// Whether the GPU's driver decodes by it.

@@ -35,7 +35,8 @@ pub(crate) fn display_on(device: &ID3D11Device) -> Result<ffi::EGLDisplay, Error
 impl Current<'_> {
     /// The device that ANGLE draws by: what [`create_texture_in`](Self::create_texture_in)
     /// and [`flush_and_signal`](Self::flush_and_signal) take is made on it, which any
-    /// thread may do. Its immediate context is ANGLE's.
+    /// thread may do. Its immediate context is ANGLE's, as [`Gpu::Device`](crate::Gpu::Device)
+    /// says.
     pub fn device(&mut self) -> Result<ID3D11Device, Error> {
         let mut angles = 0;
         let mut device = 0;
@@ -135,8 +136,8 @@ impl Current<'_> {
         let Ok(device) = self.device() else {
             return false;
         };
-        // SAFETY: this is the thread that uses the device's immediate context, and nobody
-        // does meanwhile.
+        // SAFETY: the device's immediate context is this thread's to use, and if it is
+        // another's too, Direct3D has one wait for the other.
         let context = unsafe {
             if fence.GetDevice().as_ref() != Ok(&device) {
                 return false;
@@ -171,8 +172,8 @@ impl Mark {
 fn clear(device: &ID3D11Device, texture: &ID3D11Texture2D) -> windows::core::Result<()> {
     let mut whole = None;
     // SAFETY: the texture is of this device. `whole` is a place for the one that is made.
-    // This is the thread that uses the device's immediate context, and nobody does
-    // meanwhile; that changes nothing of what ANGLE has set there.
+    // The device's immediate context is this thread's to use, as in `Current::tell`; that
+    // changes nothing of what ANGLE has set there.
     unsafe {
         device.CreateRenderTargetView(texture, None, Some(&raw mut whole))?;
         let whole = whole.ok_or_else(windows::core::Error::empty)?;

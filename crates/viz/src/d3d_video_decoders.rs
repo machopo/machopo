@@ -64,6 +64,10 @@ impl PictureDecoderFactory for D3dVideoDecoders {
         }
     }
 
+    fn d3d11_device(&self) -> Option<Arc<D3d11Device>> {
+        self.h264.get().cloned()
+    }
+
     fn is_lost(&self) -> bool {
         self.h264.get().is_some_and(|device| device.is_lost())
     }
@@ -120,6 +124,7 @@ mod tests {
         assert!(!decoders.is_lost());
         // Where a GPU draws that decodes; the CPU's own device doesn't.
         let is_there = decoders.h264.get().is_some();
+        assert_eq!(decoders.d3d11_device().is_some(), is_there);
         assert!(!is_there || device.adapter_info().device_type != wgpu::DeviceType::Cpu);
         let most = |gpu| decoders.most(gpu, VideoCodec::H264);
         assert_eq!(most(&broadwell), if is_there { 8 } else { 0 });

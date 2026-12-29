@@ -63,7 +63,7 @@
 | W4 | `MFCreateMemoryBuffer(len)` 的 buffer，`Lock` 到 `Unlock` 之間給的指標有 `len` 個 byte 可以讀寫，記憶體不會搬走 | `IMFMediaBuffer::Lock` 的說明 |
 | W5 | `ProcessOutput` 不寫到 buffer 的大小以外，回來之後不再碰它 | 它知道 buffer 多大（`GetMaxLength`）：給得比它要的少一個 byte 時，量到的是什麼都不寫、說還沒有東西。有餘的時候只寫說的那一段，HE-AAC 的另外在 buffer 的最後一個 byte 寫一個 0；單元測試 `nothing_is_written_but_what_is_said` 每次都看，封包多半是改壞的。H.264 的只寫一張畫面那麼多（它要的空間比那多三分之一），給得比一張畫面少一個 byte 時也什麼都不寫，由 `nothing_is_written_but_the_picture`、`nothing_is_written_where_there_is_no_room` 看；它用好幾條 thread 解，回來之後畫面不再變，由 `a_picture_may_be_kept` 看 |
 | W6 | `ProcessInput` 不寫封包，也不讀過 `SetCurrentLength` 說的長度 | `IMFTransform::ProcessInput` 的說明：輸入的 sample 不能改 |
-| W7 | `ID3D11Device`、`ID3D12Device` 和它們的 fence 可以在任何 thread 同時用；D3D11 的 context 在 `SetMultithreadProtected(true)` 之後也是，`Enter` 到 `Leave` 之間不會有別人的呼叫插進來 | Direct3D 的說明；給 Media Foundation 用的 device 一定要這樣設，它的解碼器自己就在別的 thread 上用 |
+| W7 | `ID3D11Device`、`ID3D12Device` 和它們的 fence 可以在任何 thread 同時用；D3D11 的 context 在 `SetMultithreadProtected(true)` 之後也是，`Enter` 到 `Leave` 之間不會有別人的呼叫插進來 | Direct3D 的說明；給 Media Foundation 用的 device 一定要這樣設，它的解碼器自己就在別的 thread 上用。`device()` 把同一個 device 給 ANGLE 畫 WebGL，靠的也是這個（`gl_angle` 的 `soundness.md`） |
 | W8 | D3D11 照叫它的順序做，做的時候自己留著用到的 texture：還沒做完就放掉我們的引用是可以的 | Direct3D 11 的說明。D3D12 不是這樣，所以複製都在 D3D11 這一邊做 |
 | W9 | 交給 `SetEventOnCompletion` 的 event，系統自己留一個引用 | 說明沒有明寫，照 kernel 的物件都是這樣來想的【推論】。只有 device 壞了、不等了的時候才會先關掉；猜錯的話，最多是同一個 process 裡別的 event 被多叫醒一次，不會動到記憶體 |
 | W10 | `OpenSharedHandle` 打開的 texture 自己留著那塊記憶體：handle 和 D3D11 那一邊的都放掉之後還在 | COM 的規則：打開的是另一個物件，有自己的引用。`a_picture_that_is_kept_stays_as_it_is` 在解碼器放掉之後讀過 |
@@ -105,7 +105,7 @@
 | `h264_decoder.rs` | `unsafe impl Send for VideoFrame`、`Sync` | J7；`Unlock` 在哪一條 thread 都可以（W3），`&self` 只讀記憶體，不叫系統 |
 | `h264_decoder.rs` | `VideoFrame::new`、`planes`、`drop` | W4、W5、J2、J7；中途不成的也由 `drop` 來 `Unlock` |
 | `h264_decoder.rs` | `input_type`、`set_up`、`Shape::of`、`Pictures::shape` | W2 |
-| `d3d11.rs` | `D3d11Device::with` 的 `CreateDXGIFactory1`、`EnumAdapterByLuid`、`D3D11CreateDevice`、`MFStartup` | W1；沒有給的陣列長度都是 0。`MFStartup` 從不 `MFShutdown`，到 process 結束 |
+| `d3d11.rs` | `D3d11Device::with` 的 `CreateDXGIFactory1`、`EnumAdapterByLuid`、`D3D11CreateDevice`、`MFStartup` | W1；level 的陣列和它的長度一起給，沒有給的陣列長度是 0。`MFStartup` 從不 `MFShutdown`，到 process 結束 |
 | `d3d11.rs` | `manager` 的 `MFCreateDXGIDeviceManager`、`ResetDevice` | W1、W2 |
 | `d3d11.rs` | `wait_for`：`CreateEventW`、`SetEventOnCompletion`、`WaitForSingleObject` | W7、W9；event 由 `OwnedHandle` 關，只關一次 |
 | `d3d11.rs` | `Texture::new`：`CreateTexture2D`、`CreateSharedHandle`、`OpenSharedHandle` | `desc` 是我們填的，大小在 J8 看過；W10；handle 由 `OwnedHandle` 關 |

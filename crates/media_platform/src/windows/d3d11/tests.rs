@@ -208,6 +208,19 @@ fn read(texture: &ID3D12Resource, size: (u32, u32)) -> Vec<u8> {
     }
 }
 
+/// WebGL is drawn by it as well, on a thread of its own, and has more of the better level.
+#[test]
+fn it_is_for_others_to_draw_by_too() {
+    let device = beside(&warp());
+    // SAFETY: they only say what it is.
+    let (level, is_protected) = unsafe {
+        let level = device.device().GetFeatureLevel();
+        (level, device.lock.GetMultithreadProtected())
+    };
+    assert_eq!(level, D3D_FEATURE_LEVEL_11_1);
+    assert!(is_protected.as_bool());
+}
+
 /// Whichever layer of a decoder's texture it is in, and each with its own time.
 #[test]
 fn a_picture_is_there_for_the_other_device() {

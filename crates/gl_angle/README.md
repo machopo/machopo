@@ -21,7 +21,7 @@ gl.clear(gl::GL_COLOR_BUFFER_BIT);
 - **讀過緩衝區的結尾**：讀到的是 0 或同一個緩衝區裡別的數字，不會是別人的，或者整個不畫、說錯（看驅動，WebGL 兩種都准）。
 - **OpenGL ES 以外的要先打開**：`extensions` 說已經有哪些、可以要哪些，`request_extension` 打開一個。沒打開的函式什麼都不做，是錯誤。
 - **沒畫過的記憶體是 0**，不是別的網頁留下的。
-- **指定顯示卡**：給要共用記憶體的另一邊的，Linux 上是 `Gpu::Uuid`（`deviceUUID`），macOS 上是 `Gpu::RegistryId`（`MTLDevice.registryID`）。這兩種找不到時 ANGLE 自己挑，不是錯誤。Windows 上是 `Gpu::Device`：一個開好的 `ID3D11Device`，ANGLE 就用它畫。給了之後，**它的 immediate context 只有 ANGLE 用**（`soundness.md`），在上面建 texture、fence 可以在任何 thread。
+- **指定顯示卡**：給要共用記憶體的另一邊的，Linux 上是 `Gpu::Uuid`（`deviceUUID`），macOS 上是 `Gpu::RegistryId`（`MTLDevice.registryID`）。這兩種找不到時 ANGLE 自己挑，不是錯誤。Windows 上是 `Gpu::Device`：一個開好的 `ID3D11Device`，ANGLE 就用它畫。給了之後，**它的 immediate context 只有 ANGLE 用，或者先叫過 `SetMultithreadProtected`**（`soundness.md`），在上面建 texture、fence 可以在任何 thread。
 - **畫進別人配的記憶體，Linux**：`Current::create_texture_in` 收一個 `Dmabuf`，給一個 texture，版面要是配它的驅動說的（`soundness.md`），modifier 是 `Display::dmabuf_modifiers` 裡的。**匯入時就清成透明**，裡面原本有什麼（可能是別的程式的畫面）看不到。OpenGL 的第 0 列在下面，它在記憶體裡是第一列。畫完叫 `flush_with_fence`：給一個 sync_file，別的驅動等它；`None` 是已經在 CPU 上等完了（lavapipe 沒有）。
 - **畫進別人配的記憶體，macOS**：`Current::create_texture_in` 收一個 `MTLTexture`，要是 ANGLE 那張顯示卡的同一個 `MTLDevice` 做的、BGRA8 或 RGBA8、能畫也能取樣；不是的話是錯誤。**這裡不清**：ANGLE 的 Metal 後端沒有清 texture 的函式，由配它的人先清好。畫完叫 `flush_and_signal`：GPU 做完時把那個 `MTLSharedEvent` 設成說的數字；`false` 是已經在 CPU 上等完了，不會設。
 - **畫進別人配的記憶體，Windows**：`Current::create_texture_in` 收一個 `ID3D11Texture2D`，要是 `Current::device` 那個 device 做的、BGRA8 或 RGBA8、能畫也能取樣、只有一層；不是的話是錯誤。**匯入時就清成透明**，和 Linux 一樣。別人又畫了進去之後，讀之前叫 `is_drawn_to`：複製到 sRGB 這些格式時，ANGLE 在 CPU 上複製，第一次讀到的它會留著，之後一直給那一張。畫完叫 `flush_and_signal`：GPU 做完時把那個 `ID3D11Fence` 設成說的數字；`false` 同上。

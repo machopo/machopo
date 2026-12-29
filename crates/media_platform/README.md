@@ -105,7 +105,7 @@ Media Foundation 的軟體解碼器。解出來的和 FFmpeg 逐 byte 相同（�
 同一個 Media Foundation 的解碼器，給它一個 D3D11 的 device 它就用顯示卡解，解析也是它做（Firefox 的做法）。上面說的多半一樣，不一樣的：
 
 - **它解進自己的 texture，別的 device 用不了**，所以每一張由顯示卡複製一次，到 D3D11 和 D3D12 都打得開的 texture。
-- **`D3d11Device::open` 要在進 sandbox 之前叫**：之後建不了 device，而且沒有先叫過 `MFStartup` 的話，解碼器會一直等不到畫面。整個 process 開一個，每個解碼器共用，中位數約 60 ms。
+- **`D3d11Device::open` 要在進 sandbox 之前叫**：之後建不了 device，而且沒有先叫過 `MFStartup` 的話，解碼器會一直等不到畫面。整個 process 開一個，每個解碼器共用，中位數約 60 ms。`device()` 給別人也在上面畫（`viz` 的 WebGL）：immediate context 已經設成哪條 thread 都能用，但別人的一個呼叫還沒做完時，解碼器要等。
 - **一個解碼器只解一種大小、一組參數**：換了就 `finish`、`receive` 到沒有、丟掉，再建一個。
 - **前一張沒做完不給下一包，丟掉之前也先等完**：驅動一次收到太多，或還在解時 texture 就沒了，可能讓整台電腦的影片引擎停住，要重新開機。這兩件事由這個 crate 守，用的人不用管；**同時有幾個解碼器由用的人管**，試過的最多是 8 個。
 - **顯示卡不解的是錯誤**，不會悄悄換成 CPU：建不起來，或第一次 `receive` 時說。

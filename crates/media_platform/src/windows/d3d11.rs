@@ -1,18 +1,20 @@
 //! A Direct3D 11 device beside the Direct3D 12 one that pictures are drawn with, on the same
 //! GPU. Media Foundation decodes on it, into textures that no other device can have; so each
 //! picture is copied, by the GPU, to one that both devices have. Firefox does the same where
-//! it draws on another device than it decodes on.
+//! it draws on another device than it decodes on. WebGL is drawn on it as well, as Chromium
+//! decodes on ANGLE's.
 
 use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::fmt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
-use std::ptr::{null, null_mut};
+use std::ptr::null_mut;
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 
 use windows::Win32::Foundation::{HANDLE, HMODULE, LUID, WAIT_OBJECT_0, WAIT_TIMEOUT};
 use windows::Win32::Graphics::Direct3D::{
-    D3D_DRIVER_TYPE, D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL,
+    D3D_DRIVER_TYPE, D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL, D3D_FEATURE_LEVEL_11_0,
+    D3D_FEATURE_LEVEL_11_1,
 };
 use windows::Win32::Graphics::Direct3D11::{
     D3D11_BIND_SHADER_RESOURCE, D3D11_CREATE_DEVICE_FLAG,
@@ -60,6 +62,13 @@ type CreateDevice = unsafe extern "system" fn(
     *mut D3D_FEATURE_LEVEL,
     *mut *mut c_void,
 ) -> HRESULT;
+
+/// Those that whatever Direct3D 12 draws by has, the better one first: decoding takes either,
+/// and WebGL has more of the first.
+const LEVELS: [D3D_FEATURE_LEVEL; 2] = [D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0];
+
+/// The number of [`LEVELS`].
+const LEVELS_COUNT: u32 = 2;
 
 /// Why the GPU doesn't decode something, for a log.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -145,9 +154,8 @@ impl D3d11Device {
             unsafe { factory.EnumAdapterByLuid(adapter) }.map_err(failed("no such adapter"))?;
         let flags = flags | D3D11_CREATE_DEVICE_PREVENT_INTERNAL_THREADING_OPTIMIZATIONS;
         let mut code = HRESULT(0);
-        // SAFETY: the adapter is there for the call, the flags are ones that it has, no list
-        // of levels is given and none is said to be, and what it isn't to say is null. It
-        // makes a device (W1).
+        // SAFETY: the adapter and the list of `LEVELS_COUNT` levels are there for the call, the
+        // flags are ones that it has, and what it isn't to say is null. It makes a device (W1).
         let device: Option<ID3D11Device> = unsafe {
             made(|to| {
                 code = create_device(
@@ -155,8 +163,8 @@ impl D3d11Device {
                     D3D_DRIVER_TYPE_UNKNOWN,
                     HMODULE::default(),
                     flags,
-                    null(),
-                    0,
+                    LEVELS.as_ptr(),
+                    LEVELS_COUNT,
                     D3D11_SDK_VERSION,
                     to,
                     null_mut(),
@@ -187,6 +195,13 @@ impl D3d11Device {
             adapter,
             create_manager,
         })
+    }
+
+    /// The device itself, for another to draw by as well. The decoders have the GPU do what they
+    /// need by its immediate context, on threads of their own, and leave all that is set there
+    /// as it is; Direct3D sees to it that one call to it waits for another.
+    pub fn device(&self) -> &ID3D11Device {
+        &self.device
     }
 
     /// Why it is gone, if it is: nothing more comes of it, or of another made after it.

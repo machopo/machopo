@@ -1024,11 +1024,11 @@ pub fn run_gpu_process(
             let make_renderer = move |make: Make| {
                 let once_made = before_device();
                 let mut renderer = make()?;
-                if let Some(video_decoders) = video_decoders {
+                if let Some(video_decoders) = &video_decoders {
                     video_decoders.open_driver();
                 }
                 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-                webgl.open(preferences.webgl);
+                webgl.open_beside(video_decoders.as_deref(), preferences.webgl);
                 let made = MadeDevice {
                     no_gpu: renderer.found_no_gpu(),
                 };

@@ -43,9 +43,10 @@ pub enum Gpu {
     /// then the one that whoever else has of it. Where there is none such, it is as `Any`.
     #[cfg(target_os = "macos")]
     RegistryId(u64),
-    /// The one that this device is on, and by it: with another opened device ANGLE needs
-    /// no file. From then on only ANGLE has the GPU do anything by its immediate context,
-    /// which is of one thread at a time.
+    /// The one that this device is on, and by it: with a device that is open ANGLE needs no
+    /// file. Its immediate context is of one thread at a time: from then on it is ANGLE's
+    /// alone, or Direct3D guards it (`ID3D11Multithread::SetMultithreadProtected`), and
+    /// whoever else uses it leaves what is set there as it is.
     #[cfg(windows)]
     Device(ID3D11Device),
 }

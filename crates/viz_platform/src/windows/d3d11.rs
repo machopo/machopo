@@ -1,6 +1,6 @@
-//! A device of Direct3D 11's beside wgpu's, on the same GPU: what ANGLE draws WebGL by. (In
-//! Chromium ANGLE opens it, and all that draws has it from there:
-//! `gl::QueryD3D11DeviceObjectFromANGLE`.)
+//! A device of Direct3D 11's beside wgpu's, on the same GPU: what ANGLE draws WebGL by where
+//! no video is decoded on one. (In Chromium ANGLE opens it, and all that draws or decodes has
+//! it from there: `gl::QueryD3D11DeviceObjectFromANGLE`.)
 //!
 //! `d3d11.dll` is found as it is needed, not linked: a renderer process, of the same
 //! executable, has nothing to do with it.
@@ -44,17 +44,22 @@ const LEVELS: [D3D_FEATURE_LEVEL; 2] = [D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVE
 /// The number of [`LEVELS`].
 const LEVELS_COUNT: u32 = 2;
 
-/// Opens one on the GPU that `device` is on, or on WARP as that is, for ANGLE to draw by,
-/// and has it all ready that needs the system's files: the GPU's driver, and what compiles
-/// a page's shaders. A process that has entered its sandbox can open none, nor another
-/// when this one is lost.
+/// Loads what ANGLE compiles a page's shaders by, whichever device it draws on: it looks for
+/// that by its name once there is a shader, when the process is in its sandbox and can load
+/// nothing. (wgpu may have loaded the same for Viz's, or have another compile them.)
+pub fn load_shader_compiler() -> Result<(), String> {
+    let loaded = system_library(w!("d3dcompiler_47.dll"));
+    loaded
+        .map(|_| ())
+        .map_err(|error| format!("d3dcompiler_47.dll: {error}"))
+}
+
+/// Opens one on the GPU that `device` is on, or on WARP as that is, for ANGLE to draw by. A
+/// process that has entered its sandbox can open none, nor another when this one is lost.
 pub fn open_d3d11_device(device: &wgpu::Device) -> Result<ID3D11Device, String> {
     let beside = d3d12_device(device)?;
     let failed = |what| move |error: windows::core::Error| format!("{what}: {error}");
     let library = system_library(w!("d3d11.dll")).map_err(failed("d3d11.dll"))?;
-    // ANGLE looks for it by its name once there is a shader. (wgpu may have loaded the same
-    // for Viz's, or have another compile them.)
-    system_library(w!("d3dcompiler_47.dll")).map_err(failed("d3dcompiler_47.dll"))?;
     // SAFETY: the library stays loaded, and the name is a constant that ends in a 0.
     let create = unsafe { GetProcAddress(library, s!("D3D11CreateDevice")) };
     let create = create.ok_or("no D3D11CreateDevice")?;

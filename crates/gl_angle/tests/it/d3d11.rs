@@ -1,6 +1,7 @@
 //! Textures of Direct3D 11's that another made: what is drawn to one is in it, once its
 //! fence says so.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use gl_angle::{Current, Display, Error, Gpu, WebGl, gl};
@@ -479,7 +480,32 @@ fn nothing_of_anothers_is_kept() {
     });
 }
 
-/// In a process of its own, which opens ANGLE for itself.
+/// Has the GPU copy `from` to `to` over and over, by `device`'s immediate context on this
+/// thread, till `is_over`: how often.
+fn copy(
+    device: &ID3D11Device,
+    [from, to]: &[ID3D11Texture2D; 2],
+    fence: &ID3D11Fence,
+    is_over: &AtomicBool,
+) -> u64 {
+    let mut copies = 0;
+    while !is_over.load(Ordering::Relaxed) {
+        copies += 1;
+        // SAFETY: the device guards its context, and the textures and the fence are its own.
+        unsafe {
+            let context = device.GetImmediateContext().unwrap();
+            context.CopyResource(to, from);
+            let context: ID3D11DeviceContext4 = context.cast().unwrap();
+            context.Signal(fence, copies).unwrap();
+            context.Flush();
+        }
+        wait_for(fence, copies);
+    }
+    copies
+}
+
+/// In a process of its own, which opens ANGLE for itself. Another thread uses the device's
+/// immediate context too, as what decodes videos does: neither sees anything of it.
 #[test]
 fn angle_draws_by_the_device_that_it_is_given() {
     const INSIDE: &str = "GL_ANGLE_TEST_BY_A_DEVICE";
@@ -496,16 +522,45 @@ fn angle_draws_by_the_device_that_it_is_given() {
         return;
     }
     let device = device();
+    let lock: ID3D11Multithread = device.cast().unwrap();
+    // SAFETY: nobody uses the context yet.
+    let _ = unsafe { lock.SetMultithreadProtected(true) };
     let mut display = Display::open(Gpu::Device(device.clone())).unwrap();
     assert!(references(&device) > 1, "it is ANGLE's too");
     let mut context = display.create_context(WebGl::Two).unwrap();
     let mut gl = display.make_current(&mut context).unwrap();
     assert_eq!(gl.device(), Ok(device.clone()));
-    let anothers = texture(&device, |_| ());
+    let [anothers, from, to] = [(); 3].map(|()| texture(&device, |_| ()));
+    let copied = [from, to];
     let texture = gl.create_texture_in(&anothers).unwrap();
     onto(&mut gl, texture);
     gl.clear_color(1.0, 0.0, 0.0, 1.0);
     gl.clear(gl::GL_COLOR_BUFFER_BIT);
     let red = [0, 0, 255, 255];
     assert!(pixels(&device, &anothers).iter().all(|pixel| *pixel == red));
+
+    // SAFETY: it only says something.
+    assert!(unsafe { lock.GetMultithreadProtected() }.as_bool());
+    let program = program(&mut gl, "vec4(0.0, 1.0, 0.0, 1.0)");
+    gl.use_program(program);
+    triangle(&mut gl);
+    let mut draw = || {
+        gl.clear(gl::GL_COLOR_BUFFER_BIT);
+        gl.draw_arrays(gl::GL_TRIANGLES, 0, 3);
+        read(&mut gl)
+    };
+    let alone = draw();
+    let has = |color| alone.contains(&color);
+    assert!(has([255, 0, 0, 255]) && has([0, 255, 0, 255]));
+    let (its_fence, is_over) = (fence(&device), AtomicBool::new(false));
+    let copies = std::thread::scope(|threads| {
+        let copies = threads.spawn(|| copy(&device, &copied, &its_fence, &is_over));
+        for _ in 0..500 {
+            assert!(draw() == alone);
+        }
+        is_over.store(true, Ordering::Relaxed);
+        copies.join().unwrap()
+    });
+    assert!(copies > 10, "{copies}");
+    assert_eq!(gl.get_error(), gl::GL_NO_ERROR);
 }

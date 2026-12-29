@@ -32,6 +32,8 @@ use std::time::Duration;
 
 use base::SequenceNumber;
 use gl_angle::{Display, Fence, Gpu};
+#[cfg(windows)]
+use media_platform::D3d11Device;
 use protocol::LocalFrameToken;
 use protocol::gpu_channel::WebGlDrivers;
 use protocol::viz::{ChildProcessId, VizHostMsg, gpu_text};
@@ -41,12 +43,13 @@ use viz_platform::linux::{SharedTextures, VulkanDriver, gpu_memory, vulkan_drive
 #[cfg(target_os = "macos")]
 use viz_platform::macos::{gpu_memory, registry_id};
 #[cfg(windows)]
-use viz_platform::windows::{gpu_memory, open_d3d11_device};
+use viz_platform::windows::{gpu_memory, load_shader_compiler, open_d3d11_device};
 
 use crate::gpu_context::GpuContext;
 #[cfg(any(target_os = "linux", windows))]
 use crate::gpu_driver_bug_list::draws_webgl;
 use crate::gpu_watchdog::WatchedThread;
+use crate::video_decoders::VideoDecoders;
 use crate::webgl_images::{PromisedImage, WebGlImages};
 use crate::wgpu_renderer::GpuSharedImages;
 
@@ -291,6 +294,9 @@ pub struct WebGl {
     /// What may draw it, to be opened when there is something to draw.
     #[cfg(target_os = "macos")]
     drivers: OnceLock<WebGlDrivers>,
+    /// The device that videos are decoded on, if there is one, to be opened with.
+    #[cfg(windows)]
+    decoders_device: OnceLock<Arc<D3d11Device>>,
     /// Once it is open, or being opened; none if it can't be.
     line: OnceLock<Option<Line>>,
 }
@@ -317,6 +323,8 @@ impl WebGl {
             memory_limit: OnceLock::new(),
             #[cfg(target_os = "macos")]
             drivers: OnceLock::new(),
+            #[cfg(windows)]
+            decoders_device: OnceLock::new(),
             line: OnceLock::new(),
         });
         let near = Arc::downgrade(&webgl);
@@ -351,6 +359,30 @@ impl WebGl {
         {
             tracing::error!("viz: WebGL was open already");
         }
+    }
+
+    /// [Opens](Self::open) ANGLE in a process whose `video_decoders`, if there are some, have
+    /// their driver open.
+    ///
+    /// On Windows it draws by the device that they decode on, if they have one, as another on
+    /// the same GPU would take each start of the browser some dozens of milliseconds and of
+    /// megabytes. (Chromium has them decode on ANGLE's.) A decoder then waits while the driver
+    /// compiles a shader; and if either has the device lost the other has none, though the
+    /// sandbox lets neither have a new one in this process anyway.
+    #[cfg_attr(
+        not(windows),
+        expect(
+            unused_variables,
+            reason = "only there have they a device of their own"
+        )
+    )]
+    pub fn open_beside(&self, video_decoders: Option<&VideoDecoders>, drivers: WebGlDrivers) {
+        #[cfg(windows)]
+        if let Some(device) = video_decoders.and_then(VideoDecoders::d3d11_device) {
+            // Only the first is opened with, and the others are said to be wrong there.
+            self.decoders_device.get_or_init(|| device);
+        }
+        self.open(drivers);
     }
 
     /// Has ANGLE opened when the first task comes, if `drivers` may be: called once, when
@@ -450,7 +482,10 @@ impl WebGl {
         let gpu = self.images.gpu().ok_or("there is no GPU".to_owned());
         let started = gpu.and_then(|gpu| {
             let opening = Opening::begins(&self.tell_browser);
+            #[cfg(not(windows))]
             let on = gpu_for_angle(&gpu, drivers)?;
+            #[cfg(windows)]
+            let on = gpu_for_angle(&gpu, self.decoders_device.get())?;
             // Half of it, for the other pages and what draws the window: no one page may have
             // it all. Of a GPU that doesn't say how much it has, as much as there is.
             let limit = gpu_memory(&gpu.adapter).map_or(u64::MAX, |bytes| bytes / 2);
@@ -518,16 +553,23 @@ fn gpu_for_angle(gpu: &GpuContext, _: WebGlDrivers) -> Result<Gpu, String> {
 }
 
 /// Which GPU ANGLE is to draw WebGL on for Viz to sample it on `gpu`, if its driver is good
-/// enough, or why none: by a device that is opened there for it, as only this thread may
-/// have to. All `drivers` may be WARP, where there is no GPU: that is Windows' own, and
-/// Chromium has it draw WebGL too.
+/// enough, or why none: by the `decoders_device`, or one that is opened there for it, as only
+/// this thread may have to. It may be WARP's, where there is no GPU, whichever drivers are
+/// asked for: that is Windows' own, and Chromium has it draw WebGL too.
 #[cfg(windows)]
-fn gpu_for_angle(gpu: &GpuContext, _: WebGlDrivers) -> Result<Gpu, String> {
+fn gpu_for_angle(
+    gpu: &GpuContext,
+    decoders_device: Option<&Arc<D3d11Device>>,
+) -> Result<Gpu, String> {
     let its = gpu.adapter.get_info();
     if !draws_webgl(&its) {
         return Err(format!("not by {}", its.name));
     }
-    open_d3d11_device(&gpu.device).map(Gpu::Device)
+    load_shader_compiler()?;
+    match decoders_device {
+        Some(device) => Ok(Gpu::Device(device.device().clone())),
+        None => open_d3d11_device(&gpu.device).map(Gpu::Device),
+    }
 }
 
 /// Starts the thread, which has ANGLE opened on `gpu` first and tells whether it is.
@@ -599,6 +641,8 @@ pub(crate) mod tests {
     use std::time::{Duration, Instant};
 
     use crossbeam_channel::bounded;
+    #[cfg(windows)]
+    use protocol::video_decoder::DecodedBy;
     use viz_platform::DeviceNeeds;
 
     use super::*;
@@ -657,11 +701,27 @@ pub(crate) mod tests {
             let images = GpuSharedImages::new();
             let size = gfx::Size::new(1, 1);
             let _renderer = WgpuRenderer::offscreen(size, Arc::clone(&images)).unwrap();
+            // As in the GPU process.
+            #[cfg(windows)]
+            let decoders = video_decoders(&images);
             let webgl = WebGl::new(images, Arc::default(), WatchedThread::default(), |_| {});
+            #[cfg(windows)]
+            webgl.open_beside(Some(&decoders), WebGlDrivers::Any);
+            #[cfg(not(windows))]
             webgl.open(WebGlDrivers::Any);
             webgl.line().unwrap().clone()
         };
         ANGLE.get_or_init(line).clone()
+    }
+
+    /// The GPU's for the Viz that `images` are of, with their driver open. They aren't given
+    /// anything to decode here.
+    #[cfg(windows)]
+    fn video_decoders(images: &Arc<GpuSharedImages>) -> Arc<VideoDecoders> {
+        let factory = Box::new(crate::D3dVideoDecoders::default());
+        let decoders = VideoDecoders::new(images.clone(), DecodedBy::Hardware, factory, |_| {});
+        decoders.open_driver();
+        decoders
     }
 
     /// What `task` gives, done on the thread that has ANGLE, as [`webgl_for`] says.
@@ -819,14 +879,39 @@ pub(crate) mod tests {
         }
     }
 
+    /// By the one that videos are decoded on, if there is one, or else by one of its own.
     #[cfg(windows)]
     #[test]
     fn angle_draws_by_a_device_that_is_open() {
+        use crate::PictureDecoderFactory;
         let _gpu = drawing_tests::gpu();
-        let gpu = GpuContext::shared(None, &DeviceNeeds::default()).unwrap();
-        for drivers in [WebGlDrivers::Any, WebGlDrivers::Gpu] {
-            let taken = gpu_for_angle(&gpu, drivers);
-            assert!(matches!(taken, Ok(Gpu::Device(_))), "{taken:?}");
+        let images = GpuSharedImages::new();
+        let size = gfx::Size::new(1, 1);
+        let _renderer = WgpuRenderer::offscreen(size, Arc::clone(&images)).unwrap();
+        let gpu = images.gpu().unwrap();
+        let decoders = video_decoders(&images);
+        let device = |has_decoders: bool| {
+            let watched = WatchedThread::default();
+            let webgl = WebGl::new(images.clone(), Arc::default(), watched, |_| {});
+            // ANGLE isn't opened, as there is one in a process.
+            let decoders = has_decoders.then_some(&*decoders);
+            webgl.open_beside(decoders, WebGlDrivers::Off);
+            match gpu_for_angle(&gpu, webgl.decoders_device.get()) {
+                Ok(Gpu::Device(device)) => device,
+                other => panic!("{other:?}"),
+            }
+        };
+        let its_own = device(false);
+        let alone = crate::D3dVideoDecoders::default();
+        alone.open(&images.decoding_device().unwrap());
+        let is_there = alone.d3d11_device().is_some();
+        assert_eq!(decoders.d3d11_device().is_some(), is_there);
+        match decoders.d3d11_device() {
+            Some(theirs) => {
+                assert_ne!(&its_own, theirs.device());
+                assert_eq!(&device(true), theirs.device());
+            }
+            None => assert_ne!(device(true), its_own),
         }
     }
 

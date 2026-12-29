@@ -50,6 +50,7 @@ mod windows {
     use std::sync::Arc;
 
     use protocol::gpu_channel::WebGlDrivers;
+    use protocol::video_decoder::DecodedBy;
     use shell::gpu_sandbox::windows::{before_device, policy};
 
     use crate::webgl_drawing::{SIZE, draws_and_shows};
@@ -90,7 +91,15 @@ mod windows {
                 viz::WatchedThread::default(),
                 |_| {},
             );
-            webgl.open(WebGlDrivers::Any);
+            // By the device that videos are decoded on, but where that is the CPU's.
+            let decoders = Box::new(viz::D3dVideoDecoders::default());
+            let hardware = DecodedBy::Hardware;
+            let decoders = viz::VideoDecoders::new(images.clone(), hardware, decoders, |_| {});
+            decoders.open_driver();
+            if std::env::var_os("MACHOPO_GPU_ADAPTER").is_some() {
+                assert!(decoders.d3d11_device().is_none(), "the CPU's has them");
+            }
+            webgl.open_beside(Some(&decoders), WebGlDrivers::Any);
             once_made(&viz::MadeDevice { no_gpu: false }).unwrap();
             assert!(std::fs::File::open(&library).is_err(), "it is outside");
             draws_and_shows(&webgl, images, &mut renderer);
