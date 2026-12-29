@@ -38,7 +38,7 @@
 | 5c 一直弄壞 GPU 的網站不給 WebGL | 完成 | 2026-12-29 |
 | 5d 影片在 GPU 上直接變成 texture | 完成 | 2026-12-29 |
 | 5e 量效能：看不到的 canvas 變慢、上傳少複製一次、啟動 | 完成 | 2026-12-29 |
-| 5f Windows 和解影片的共用 device；Khronos 的整套在 Windows 和 macOS 上 | macOS 的做完了；Windows 的只差用顯示卡解的影片（下面「還沒有做的」） | |
+| 5f Windows 和解影片的共用 device；Khronos 的整套在 Windows 和 macOS 上 | 完成（平常不跑的顯示卡解碼測試還沒有在 Windows 上跑，見下面） | 2026-12-29 |
 | 5g 預設打開：WPT 的清單、情境、`about:demo`、文件，整段的檢查 | 完成（Linux） | 2026-12-29 |
 
 ## 驗收
@@ -1001,19 +1001,18 @@ release、headless，輪流各 12 次的中位數，第一個畫面：
 | --- | --- | --- |
 | 沒事 | 1，26 ms | 2，29 ms |
 | 同一頁每個 frame 把影片變成 texture | 2，33 ms | 1，27 ms |
-| 別的網站一個接一個編 220 行的 shader | 1，沒有停 | **14，50 ms** |
+| 別的網站一個接一個編 60 行的 shader | 沒有量 | 2，28 ms |
+| 同上，120 行 | 沒有量 | 1，沒有停 |
+| 同上，220 行 | 1，沒有停 | **14，50 ms** |
 | 同上，400 行 | 1，沒有停 | **143，117 ms** |
-| 變成 texture，別的網站同時編 220 行的 | 沒有量 | 整個停住：下面的錯，修好之後還沒有再量 |
+| 變成 texture，別的網站同時編 220 行的 | 沒有量 | 19，61 ms（第一次整個停住：下面的錯，這是修好之後的） |
 
-- **一直編大的 shader 時會頓**，是共用造成的：驅動編的時候拿著 context 的鎖，解碼器拿一張解好的圖平常 0.1 ms，這時最久等 53 ms（220 行）和 108 ms（400 行），各自的 device 時最久 7 ms。先解好的 4 張撐不過去。RFC 0273 的決定 16 估一般的 shader 撐得住（33 ms 以內），那種還沒有用真的影片量過。
-- 要不要改（多解幾張、各自開一個 device，或照現在的），還沒有決定。
+- **一直編大的 shader 時會頓**，是共用造成的：驅動編的時候拿著 context 的鎖，解碼器拿一張解好的圖平常 0.1 ms，這時最久等 53 ms（220 行）和 108 ms（400 行），各自的 device 時最久 7 ms。先解好的 4 張撐不過去。
+- **120 行以內的不會**，不停地編也一樣：最久等 16 ms（60 行）和 34 ms（120 行），先解好的撐得過去。和 RFC 0273 的決定 16 估的一樣，所以照那一條繼續共用，沒有多解幾張，也沒有改回各自一個。
 - 這些 iframe 是故意的：不停地編從來沒有編過的 shader。一般的網頁多半在載入時編一次。
 
 **找到的錯：GPU process 自己等自己**，和共用無關，三個平台都是同一段。影片的圖變成 texture 之後，要等 GPU 讀完才還給解碼器；留著的是整個 image。網頁和 Viz 都先放手時，發現 GPU 讀完的那條 thread 放掉最後一份，image 又要拿 `submit_lock` 去等 GPU。wgpu 在 `submit` 裡看 GPU 做完了沒有，那時 `submit_lock` 就在這條 thread 自己手上，於是永遠停住：視窗不動，30 到 60 秒後 watchdog 換掉 GPU process。只有顯示卡解的、頁面上也在放的影片會，所以 CPU 解的那些測試都看不到；別的網站在編 shader 時 GPU 讀得晚，才容易碰上。改成留著的是 image 時直接放手，它自己本來就會等 GPU（`PictureToRead::drop_once_read`）。測試 `a_picture_whose_image_is_gone_goes_back_as_viz_submits` 在修之前停住，修好之後過；弄壞它的 4 條 mutant 都抓到。改的只有 `viz`：它的 467 個測試、`shell` 的 WebGL 和影片的測試都過。
 
 **同一頁的 frame 會晚**：所有網頁的 WebGL 在同一條 thread 上，別的網站編 220 行的 shader 時，把影片變成 texture 的那一頁 14 秒裡有 128 個 frame 超過 25 ms，最久 121 ms（CPU 解時量的）；它的 `<video>` 沒有因此多停。寫進 `docs/limitations.md`。
 
-**還沒有做的**：
-1. 修好之後，再量一次「變成 texture，別的網站同時編 shader」，畫面要對。
-2. 用真的影片量 120 行以內的 shader。
-3. `viz` 平常不跑的 `by_the_gpu`、`shell` 的 `accelerated_video`。
+**還沒有做的**：`viz` 平常不跑的 `by_the_gpu`、`shell` 的 `accelerated_video`，要用顯示卡解碼。

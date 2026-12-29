@@ -475,7 +475,7 @@
   - Linux 上只在 AMD 的 Mesa 和 lavapipe 上跑過。驅動要 Vulkan 1.3 以上、說得出自己是誰（`driverId`），和 Chromium 用 ANGLE 的 Vulkan 後端時一樣；沒有顯示卡的電腦沒有 WebGL（`--webgl any` 時在 CPU 上畫）。不管有沒有網頁用，啟動時都打開它的驅動，第一個畫面晚約 10 ms。
   - macOS 上只在 M4 上跑過。Intel 的 Mac、有兩張顯示卡的沒有試過。transform feedback 進行中，`drawArrays` 的 `first` 大到寫入的位置放不進 32 位元時（一個頂點寫 16 個位元組的話約 5 億），context 會不見：ANGLE 的 Metal 後端這樣，Chrome 也是。
   - Windows 上只在 RX 7900 XTX 和 WARP 上跑過。沒有顯示卡的電腦用 WARP 畫，在 CPU 上，很慢（Chromium 也這樣）。VMware 和 Matrox 的顯示卡沒有 WebGL（照 Chromium 的清單）。第一個頂點的位置放不進 32 位元時（`drawArrays` 的 `first` 有好幾億），context 會不見：ANGLE 的 Direct3D 11 後端這樣，Chrome 也是。
-  - Windows 上 ANGLE 用解 H.264 的那個 D3D11 的 device 畫（多花多少見上面影片的那一條），沒有那一個時才自己開一個。驅動在編網頁的 shader 時解碼器要等：別的網頁不停地編很大的 shader 時，由顯示卡解的 H.264 會頓（1080p60 旁邊一直編 220 行的，840 張裡 14 張沒看到；400 行的 143 張；各自一個 device 時都是 1 張）。這個 device 壞掉時 WebGL 和影片一起沒了，要換一個 GPU process，因為在 sandbox 裡開不了新的；Viz 正在等它畫完、WebGL 又沒有別的事做的話，照設計要等 watchdog 才會換掉（沒有試過）。
+  - Windows 上 ANGLE 用解 H.264 的那個 D3D11 的 device 畫（多花多少見上面影片的那一條），沒有那一個時才自己開一個。驅動在編網頁的 shader 時解碼器要等：別的網頁不停地編很大的 shader 時，由顯示卡解的 H.264 會頓（1080p60 旁邊一直編 220 行的，840 張裡 14 張沒看到；400 行的 143 張；120 行以內的不會）。這個 device 壞掉時 WebGL 和影片一起沒了，要換一個 GPU process，因為在 sandbox 裡開不了新的；Viz 正在等它畫完、WebGL 又沒有別的事做的話，照設計要等 watchdog 才會換掉（沒有試過）。
   - 所有網頁的 WebGL 在 GPU process 的同一條 thread 上畫（Chrome 也是），一頁在編很大的 shader 時，別頁的 WebGL 要等：旁邊一直編 220 行的（一個約 100 ms）時，另一頁的 frame 有的晚到 120 ms。
   - 一個網站的頁面 2 分鐘內讓 GPU 出錯兩次，它的 WebGL 就停用到 2 分鐘過去，或使用者自己重新整理、輸入網址（和 Chrome 一樣）。GPU process 不見時看不出是哪一頁造成的，所以同時有 WebGL 的別的網站也各記一次。停用之後，不會自己把 context 還給開著的頁面，要重新整理。
   - 打開它的驅動時 GPU process 不見了，那一次的 machopo 之後都沒有 WebGL，要重開 machopo 才會再試。
