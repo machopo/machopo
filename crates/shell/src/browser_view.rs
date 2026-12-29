@@ -12,7 +12,7 @@
 //! Kept apart from winit (`window` translates its events), so tests can
 //! drive a window's worth of browser with plain calls.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -1095,6 +1095,32 @@ impl BrowserView {
     /// The active tab's.
     pub fn web_contents(&self) -> &WebContents {
         self.tabs.active()
+    }
+
+    /// The site of the page that `renderer` has in `local_root`, or of its shared workers', if
+    /// there may be WebGL for it now: there is none for a page that it doesn't have.
+    pub fn may_have_webgl(
+        &mut self,
+        renderer: RendererId,
+        local_root: Option<LocalFrameToken>,
+    ) -> Option<String> {
+        let site = match local_root {
+            Some(local_root) => {
+                let tab = self.hosts.tab_of_local_root(renderer, local_root)?;
+                self.contents(tab)?.webgl_site(local_root)
+            }
+            None => self.hosts.webgl_site_of_shared_workers(renderer)?,
+        };
+        let is_allowed = self.hosts.webgl_blocks().allows(&site, Instant::now());
+        if !is_allowed {
+            tracing::info!(site, "no WebGL for now: the GPU broke too often");
+        }
+        is_allowed.then_some(site)
+    }
+
+    /// The GPU broke under `sites`, which had WebGL.
+    pub fn gpu_broke_with_webgl(&mut self, sites: BTreeSet<String>) {
+        self.hosts.webgl_blocks().gpu_broke(sites, Instant::now());
     }
 
     /// The web contents of `tab`, a tab's or another web view's.
@@ -3109,8 +3135,9 @@ impl BrowserView {
             | ContentsEvent::TestReportDelivered { .. }
             | ContentsEvent::IdleFrameReady { .. }
             | ContentsEvent::IdleFrameFailed => Vec::new(),
-            // The `GpuHost`'s, which `BrowserWindow` takes before the view.
-            ContentsEvent::Gpu(_) => Vec::new(),
+            // The `GpuHost`'s, which `BrowserWindow` takes before the view, or
+            // has answer with what the view knows.
+            ContentsEvent::Gpu(_) | ContentsEvent::AsksForWebGl { .. } => Vec::new(),
             // Latest Viz aggregated hit-test snapshot for cross-process routing.
             ContentsEvent::HitTestRegions(regions) => {
                 self.set_hit_test_regions(regions);

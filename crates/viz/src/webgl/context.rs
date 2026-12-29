@@ -33,12 +33,22 @@ use crate::wgpu_renderer::GpuSharedImages;
 pub(super) enum Over {
     /// What it was sent is no command, which no renderer sends that is what it was.
     Refused,
+    /// The driver gave it up, as this says: it, or all that there are.
+    GivenUp(String),
     /// Anything else, for the log.
     Lost(String),
 }
 
 pub(super) fn lost(why: impl ToString) -> Over {
     Over::Lost(why.to_string())
+}
+
+/// What ANGLE's own error is for the context.
+fn failed(error: gl_angle::Error) -> Over {
+    match error {
+        gl_angle::Error::ContextLost => Over::GivenUp(error.to_string()),
+        _ => lost(error),
+    }
 }
 
 pub(super) struct Context {
@@ -96,9 +106,9 @@ impl Context {
             WebGlVersion::One => gl_angle::WebGl::One,
             WebGlVersion::Two => gl_angle::WebGl::Two,
         };
-        let mut context = display.create_context(webgl).map_err(lost)?;
+        let mut context = display.create_context(webgl).map_err(failed)?;
         let pictures = Pictures::new(display, images, buffer.premultiplied_alpha);
-        let mut gl = display.make_current(&mut context).map_err(lost)?;
+        let mut gl = display.make_current(&mut context).map_err(failed)?;
         let limits = Limits::read(&mut OfContext(&mut gl));
         let webgl_2 = match version {
             WebGlVersion::One => None,
@@ -153,7 +163,7 @@ impl Context {
 
     /// Does what the commands of `batch` say, in order.
     pub(super) fn run(&mut self, display: &mut Display, batch: &[u8]) -> Result<(), Over> {
-        let mut gl = display.make_current(&mut self.context).map_err(lost)?;
+        let mut gl = display.make_current(&mut self.context).map_err(failed)?;
         for command in commands(batch) {
             let command = command.map_err(|BadCommand| Over::Refused)?;
             self.made.run(
@@ -166,8 +176,27 @@ impl Context {
         // An error is the page's to ask for; this is ANGLE's word that it can't go on.
         match gl.get_graphics_reset_status() {
             gl::GL_NO_ERROR => Ok(()),
-            reset => Err(lost(format!("the GPU was reset: {reset:#x}"))),
+            status => Err(Over::GivenUp(format!("ANGLE lost it: {status:#x}"))),
         }
+    }
+
+    /// Has the GPU do all that it was asked to, for ANGLE to see if it no longer does
+    /// anything ([`Display::is_lost`]).
+    pub(super) fn finish(&mut self, display: &mut Display) {
+        if let Ok(mut gl) = display.make_current(&mut self.context) {
+            gl.finish();
+            // Direct3D's says only as it is asked.
+            gl.get_graphics_reset_status();
+        }
+    }
+
+    /// Loses it, as if the driver had given it up.
+    #[cfg(test)]
+    pub(super) fn lose(&mut self, display: &mut Display) {
+        let mut gl = display.make_current(&mut self.context).unwrap();
+        gl.request_extension(c"GL_CHROMIUM_lose_context");
+        let why = gl::GL_UNKNOWN_CONTEXT_RESET_EXT;
+        gl.lose_context(why, why);
     }
 
     /// What its canvas has, in pixels.
@@ -181,7 +210,7 @@ impl Context {
         &mut self,
         display: &mut Display,
     ) -> Result<Option<SharedImageHandle>, Over> {
-        let mut gl = display.make_current(&mut self.context).map_err(lost)?;
+        let mut gl = display.make_current(&mut self.context).map_err(failed)?;
         self.drawing_buffer.show(&mut gl)
     }
 
@@ -190,7 +219,7 @@ impl Context {
         display: &mut Display,
         question: Question,
     ) -> Result<Answer, Over> {
-        let mut gl = display.make_current(&mut self.context).map_err(lost)?;
+        let mut gl = display.make_current(&mut self.context).map_err(failed)?;
         Ok(match question {
             Question::Error => Answer::Error(self.made.take_error(&mut gl)),
             Question::Integers(which) => {

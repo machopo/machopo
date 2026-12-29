@@ -24,18 +24,20 @@
 //! refuses, ends the GPU process and then machopo, which is right.
 
 use std::sync::{Arc, OnceLock};
+use std::time::Instant;
 
 use browser::{
-    BadMessageReason, ContentsEvent, GpuConnected, GpuHost, GpuHostOutcome, GpuLauncher,
-    GpuPresentation, NetworkContextParams, Profile, StoragePartition,
+    BadMessageReason, ContentsEvent, GpuConnected, GpuHost, GpuHostEvent, GpuHostOutcome,
+    GpuLauncher, GpuPresentation, NetworkContextParams, Profile, StoragePartition,
 };
 use crossbeam_channel::{Receiver, unbounded};
 use ipc::codec::{self, NoRegions};
 use ipc::core::frame::BadMessage;
-use protocol::TabId;
 use protocol::gpu_channel::{BufferId, PresentationMsg, ToClient, to_browser};
 use protocol::input::{InputEvent, Modifiers, MouseButton};
-use protocol::viz::{FrameSinkId, VizHostMsg, VizInit, VizMsg};
+use protocol::viz::{ChildProcessId, FrameSinkId, VizHostMsg, VizInit, VizMsg};
+use protocol::webgl::WebGlAsk;
+use protocol::{LocalFrameToken, TabId};
 use serde::Serialize;
 
 use crate::fake_renderer::{FakeRenderer, Given};
@@ -58,6 +60,8 @@ pub struct Outcome {
     pub failed: bool,
     /// What the tab's renderer was ended for, as Viz said.
     pub renderer_refused: Vec<BadMessageReason>,
+    /// How many contexts for WebGL there may be.
+    pub webgl: usize,
 }
 
 /// The storage every input shares: a network that reaches nothing, in
@@ -153,6 +157,9 @@ impl Browser {
             copies: unbounded(),
             outcome: Outcome::default(),
         };
+        // It may ask for WebGL for the page there is.
+        let page = browser.tab.web_contents.frame_tree();
+        browser.given.hear(&page.root_local_token());
         browser.settle();
         browser
     }
@@ -191,7 +198,31 @@ impl Browser {
                 (None, ContentsEvent::HitTestRegions(regions)) => {
                     self.tab.web_contents.set_hit_test_regions(regions);
                 }
-                (None, ContentsEvent::Gpu(event)) => match self.gpu.on_event(event) {
+                (
+                    None,
+                    ContentsEvent::AsksForWebGl {
+                        ask,
+                        renderer,
+                        local_root,
+                    },
+                ) => {
+                    let FakeRenderer {
+                        web_contents,
+                        hosts,
+                        ..
+                    } = &mut self.tab;
+                    let site = match local_root {
+                        Some(local_root) => hosts
+                            .tab_of_local_root(renderer, local_root)
+                            .map(|_| web_contents.webgl_site(local_root)),
+                        None => hosts.webgl_site_of_shared_workers(renderer),
+                    };
+                    let now = Instant::now();
+                    let site = site.filter(|site| hosts.webgl_blocks().allows(site, now));
+                    self.outcome.webgl += usize::from(site.is_some());
+                    self.gpu.answer_webgl(ask, site);
+                }
+                (None, ContentsEvent::Gpu(event)) => match self.took(event) {
                     GpuHostOutcome::Nothing => {}
                     // What the embedder does: tells the new one again what
                     // the tab and its renderers told the one gone.
@@ -218,6 +249,15 @@ impl Browser {
         while let Ok(copy) = self.copies.1.try_recv() {
             self.outcome.copies += usize::from(copy);
         }
+    }
+
+    /// What there is to do after the GPU process said so.
+    fn took(&mut self, event: GpuHostEvent) -> GpuHostOutcome {
+        let outcome = self.gpu.on_event(event);
+        let sites = self.gpu.take_broken_with_webgl();
+        let blocks = self.tab.hosts.webgl_blocks();
+        blocks.gpu_broke(sites, Instant::now());
+        outcome
     }
 
     /// A click at the point `bytes` say, routed by Viz's hit-test regions.
@@ -485,4 +525,43 @@ fn regressions_run() {
             run(&std::fs::read(&path).unwrap());
         }
     }
+}
+
+/// There is WebGL for a page that there is, of the renderer that has it, till the GPU broke
+/// under it twice: whatever the GPU process says of it.
+#[test]
+fn there_is_webgl_for_a_page_till_the_gpu_breaks() {
+    let mut browser = Browser::new();
+    let contents = &browser.tab.web_contents;
+    let its = contents.renderer_id().child_process_id();
+    let page = contents.frame_tree().root_local_token();
+    let ask = |browser: &mut Browser, process, local_root| {
+        let before = browser.outcome.webgl;
+        let asks = VizHostMsg::AsksForWebGl {
+            ask: WebGlAsk(1),
+            process,
+            local_root,
+        };
+        browser.send(to_browser::HOST, &asks);
+        browser.outcome.webgl > before
+    };
+    let others = ChildProcessId(its.0 + 1);
+    let none = LocalFrameToken([0; 16]);
+    for (process, local_root) in [(its, None), (its, Some(none)), (others, Some(page))] {
+        assert!(!ask(&mut browser, process, local_root));
+    }
+    for _ in 0..2 {
+        assert!(ask(&mut browser, its, Some(page)));
+        let broke = VizHostMsg::WebGlBroke(WebGlAsk(1));
+        browser.send(to_browser::HOST, &broke);
+        browser.send(to_browser::HOST, &VizHostMsg::WebGlGone(WebGlAsk(1)));
+        // Not known any more.
+        browser.send(to_browser::HOST, &broke);
+    }
+    assert!(!ask(&mut browser, its, Some(page)));
+    let outcome = browser.end();
+    assert_eq!(
+        (outcome.taken, outcome.webgl, outcome.failed),
+        (12, 2, false)
+    );
 }

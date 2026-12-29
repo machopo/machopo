@@ -45,7 +45,7 @@ use protocol::webgl::{
     ActiveInfo, Answer, Awaited, BytesOf, Command, Compiled, Created, DrawingBufferAttributes,
     Extension, FromWebGl, Limits, Linked, Log, MAX_BATCH_BYTES, Numbers, Pixels, PixelsOf,
     PresentedRows, ProgramId, QueryId, Question, ShaderId, SyncId, Text, TextOf, ToWebGl,
-    UniformBlock, UniformPlace, WebGl2Limits, WebGlClientMsg, WebGlContextId, WebGlMsg,
+    UniformBlock, UniformPlace, WebGl2Limits, WebGlAsk, WebGlClientMsg, WebGlContextId, WebGlMsg,
     WebGlPictureId, WebGlVersion, commands, push,
 };
 use protocol::websocket::{WebSocketClientEvent, WebSocketHostRequest};
@@ -224,14 +224,15 @@ fn what_a_webgl_context_is_sent_and_says_round_trips() {
     push(&mut batch, &cleared).unwrap();
     let batch = BoundedBigBuffer::try_new(batch).unwrap();
     let size = gfx::Size::new(300, 150);
-    let create = |version| WebGlMsg::Create {
+    let create = |version, local_root| WebGlMsg::Create {
         version,
         size,
         buffer: DrawingBufferAttributes::default(),
+        local_root,
     };
     for msg in [
-        create(WebGlVersion::One),
-        create(WebGlVersion::Two),
+        create(WebGlVersion::One, None),
+        create(WebGlVersion::Two, Some(LocalFrameToken([0xA5; 16]))),
         WebGlMsg::Commands(batch),
         WebGlMsg::Show(9),
         WebGlMsg::Present,
@@ -504,6 +505,18 @@ fn what_viz_tells_the_client_and_the_browser_round_trips() {
         ),
         VizHostMsg::DecodesVideos(true),
         VizHostMsg::OpensWebGl(true),
+        VizHostMsg::AsksForWebGl {
+            ask: WebGlAsk(u64::MAX),
+            process: protocol::viz::ChildProcessId(4),
+            local_root: Some(LocalFrameToken([0x5A; 16])),
+        },
+        VizHostMsg::AsksForWebGl {
+            ask: WebGlAsk(1),
+            process: protocol::viz::ChildProcessId(4),
+            local_root: None,
+        },
+        VizHostMsg::WebGlBroke(WebGlAsk(2)),
+        VizHostMsg::WebGlGone(WebGlAsk(2)),
         VizHostMsg::CopyOutputResult(
             CopyOutputRequestId(7),
             CopyOutputResult::new(gfx::Size::new(2, 1), vec![1, 2, 3, 4, 5, 6, 7, 8]),

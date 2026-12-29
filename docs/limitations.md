@@ -471,7 +471,8 @@
   - Linux 上只在 AMD 的 Mesa 和 lavapipe 上跑過。驅動要 Vulkan 1.3 以上、說得出自己是誰（`driverId`），和 Chromium 用 ANGLE 的 Vulkan 後端時一樣；沒有顯示卡的電腦沒有 WebGL。
   - macOS 上只在 M4 上跑過。Intel 的 Mac、有兩張顯示卡的沒有試過。
   - Windows 上只在 RX 7900 XTX 和 WARP 上跑過。沒有顯示卡的電腦用 WARP 畫，在 CPU 上，很慢（Chromium 也這樣）。VMware 和 Matrox 的顯示卡沒有 WebGL（照 Chromium 的清單）。
-  - Windows 上 ANGLE 自己開一個 D3D11 的 device，和 Viz 的 D3D12 分開：`--webgl` 時 GPU process 多約 30 MiB、第一個畫面晚約 50 ms。這個 device 壞掉之後，在 sandbox 裡開不了新的，那個 GPU process 就沒有 WebGL 了；Viz 正在等它畫完的話，照設計要等 watchdog 換掉 GPU process 才會再有畫面（沒有試過）。
+  - Windows 上 ANGLE 自己開一個 D3D11 的 device，和 Viz 的 D3D12 分開：`--webgl` 時 GPU process 多約 30 MiB、第一個畫面晚約 50 ms。這個 device 壞掉之後要換一個 GPU process，因為在 sandbox 裡開不了新的；Viz 正在等它畫完、WebGL 又沒有別的事做的話，照設計要等 watchdog 才會換掉（沒有試過）。
+  - 一個網站的頁面 2 分鐘內讓 GPU 出錯兩次，它的 WebGL 就停用到 2 分鐘過去，或使用者自己重新整理、輸入網址（和 Chrome 一樣）。GPU process 不見時看不出是哪一頁造成的，所以同時有 WebGL 的別的網站也各記一次。停用之後，不會自己把 context 還給開著的頁面，要重新整理。
   - 打開它的驅動時 GPU process 不見了，那一次的 machopo 之後都沒有 WebGL，要重開 machopo 才會再試。
   - ANGLE 自己的錯誤直接印在 stderr（release 也是），不經過 machopo 的 log，也不照 `RUST_LOG`。
 - 截圖（Viz 讀回的輸出）最多是一則訊息裝得下的（`protocol::viz::MAX_COPY_OUTPUT_BYTES`，約 128 MiB，8192×4096 實體像素）：更大的輸出沒有截圖（Viz 不讀回，automation 回錯誤），Viz 是 thread 時也一樣，兩種跑法才沒有差別。automation 設的大小每邊夾到 8192，所以 8192×8192 的截不到。Chromium 的截圖照輸出的大小放進共用記憶體，沒有這個上限。

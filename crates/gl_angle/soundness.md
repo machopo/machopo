@@ -69,6 +69,7 @@ ANGLE 和驅動自己的記憶體錯誤（編譯惡意的 shader 時越界）不
 | `metal.rs` | `flush_and_signal` | I2、I3，A15；event 借到呼叫完，型別保證它是 `MTLSharedEvent`；清單以 `EGL_NONE` 結尾，活到呼叫完；sync 是剛建的，送出之後才毀掉，之後不再用 |
 | `dmabuf.rs` | `flush_with_fence` | I2、I3；sync 是剛建的，用完就毀掉；給的 file descriptor 是新的，歸呼叫者 |
 | `display.rs` | `Display::initialized` | 給的 display 是 EGL 剛給的，null 的不往下用 |
+| `display.rs` | `Display::is_lost` | I3；給的字串不讀，只看是不是 null |
 | `d3d11.rs` | `display_on` | A16；型別保證它是 `ID3D11Device`；null 的 EGLDevice 不往下用，清單只有 `EGL_NONE` |
 | `d3d11.rs` | `device` | I2、I3：display 是這條 thread 現在的；兩次各寫一個數字。讀出來的是 ANGLE 拿著的 device（A16），借來複製一個 reference；null 時是錯誤 |
 | `d3d11.rs` | `create_texture_in`、`is_a_picture` | I9，A17；`GetDevice`、`GetDesc` 只讀；texture 借到呼叫完，型別保證它是 `ID3D11Texture2D`；清單只有 `EGL_NONE` |

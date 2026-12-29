@@ -22,6 +22,7 @@ use crate::viz::{
     FrameSinkClient, FrameSinkId, MAX_VIDEO_IMAGE_BYTES, Mailbox, SharedImageFormat, SinkGrant,
     VizInit, VizMsg,
 };
+use crate::webgl::WebGlAsk;
 use crate::{BoundedSharedBuffer, BoundedVec, MaxWireLen};
 
 /// The destinations at the GPU process's end: what the browser's messages
@@ -414,6 +415,8 @@ pub enum ToGpu {
     },
     /// `VizMsg::Grant`: what the browser lets a renderer process do.
     Grant(ChildProcessId, SinkGrant),
+    /// `VizMsg::AnswersWebGl`: whether there may be a context that was asked for.
+    AnswersWebGl(WebGlAsk, bool),
 }
 
 impl ToGpu {
@@ -445,6 +448,7 @@ impl ToGpu {
             VizMsg::FrameSink(sink, msg) => (Self::FrameSink(sink, msg), None),
             VizMsg::FrameSinkFrom(..) | VizMsg::RetiredAckFrom(..) => return None,
             VizMsg::Grant(process, grant) => (Self::Grant(process, grant), None),
+            VizMsg::AnswersWebGl(ask, may) => (Self::AnswersWebGl(ask, may), None),
             VizMsg::Display(msg) => (Self::Display(msg), None),
             VizMsg::RegisterFrameSinkId(sink, process, client) => (
                 Self::RegisterFrameSinkId(sink, process),
@@ -485,6 +489,7 @@ impl ToGpu {
                 },
             ),
             Self::Grant(process, grant) => VizMsg::Grant(process, grant),
+            Self::AnswersWebGl(ask, may) => VizMsg::AnswersWebGl(ask, may),
             Self::Display(msg) => VizMsg::Display(msg),
             Self::RegisterFrameSinkId(sink, process) => {
                 VizMsg::RegisterFrameSinkId(sink, process, client(sink, process))

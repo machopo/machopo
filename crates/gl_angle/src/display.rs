@@ -11,6 +11,12 @@ use crate::current::Current;
 use crate::error::Error;
 use crate::ffi;
 
+#[expect(
+    clippy::cast_possible_wrap,
+    reason = "EGL's own constant, 0x3054, which it takes as an EGLint"
+)]
+const VERSION: ffi::EGLint = ffi::EGL_VERSION as ffi::EGLint;
+
 /// Whether a `Display` was given out.
 static OPEN: AtomicBool = AtomicBool::new(false);
 
@@ -87,6 +93,16 @@ impl Display {
             return Err(Error::last());
         }
         Ok(Self { display })
+    }
+
+    /// Whether the GPU was reset, or its device is gone, as far as ANGLE has seen: then no
+    /// context draws any more, nor does another that is created. While it isn't, one that is
+    /// lost was [given up](Current::get_graphics_reset_status) alone. Metal has no such thing.
+    pub fn is_lost(&self) -> bool {
+        // SAFETY: the display is open. The text that it gives is ANGLE's own, and nobody reads
+        // it.
+        let version = unsafe { ffi::eglQueryString(self.display, VERSION) };
+        version.is_null() && Error::last() == Error::ContextLost
     }
 
     /// A context that takes what WebGL takes and nothing else. It shares nothing

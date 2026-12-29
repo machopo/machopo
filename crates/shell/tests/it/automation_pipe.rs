@@ -617,7 +617,7 @@ fn answers(browser: &mut Browser, ids: &[i32]) -> HashMap<i32, Result<Value, Err
 }
 
 /// Two sites on one server: its address's, and `localhost`'s.
-fn other_site(server: &TestServer, path: &str) -> String {
+pub(crate) fn other_site(server: &TestServer, path: &str) -> String {
     server.url_for_host("localhost", path)
 }
 

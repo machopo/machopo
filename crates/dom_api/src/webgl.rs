@@ -120,8 +120,8 @@ pub(crate) fn run_restore<H: ScriptHost>(host: &mut H, canvas: &TargetRoot) {
                 cx.restore_webgl(context, gpu, created);
                 true
             }
-            Err(_) => {
-                let time = cx.with_webgl(context, webgl::Context::cant_restore);
+            Err(why) => {
+                let time = cx.with_webgl(context, |data| data.cant_restore(why));
                 cx.restore_webgl_after(context, time);
                 false
             }

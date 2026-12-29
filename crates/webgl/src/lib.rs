@@ -169,6 +169,8 @@ pub enum NoContext {
     NoGpu,
     /// This one wasn't made, though others may be.
     Failed,
+    /// The page's site has none for now: the GPU broke under it too often.
+    Blocked,
 }
 
 impl NoContext {
@@ -177,6 +179,8 @@ impl NoContext {
         match self {
             Self::NoGpu => "WebGL is disabled, or there is no GPU that can draw it.",
             Self::Failed => "Could not create a WebGL context.",
+            // Chromium's words.
+            Self::Blocked => "Web page caused context loss and was blocked",
         }
     }
 }

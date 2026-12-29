@@ -32,6 +32,7 @@ use crate::render_process_host::{EpochsExhausted, LoaderParams, RenderProcessHos
 use crate::renderer_budget::{RendererBudgetReading, RendererBudgets};
 use crate::shared_worker::{ConnectRequest, SharedWorkerService};
 use crate::site_info::SiteInfo;
+use crate::webgl_blocks::WebGlBlocks;
 
 /// `content::BrowsingInstance`, by its number: browsing contexts that may
 /// reach one another (HTML's browsing context group). A tab the user opens
@@ -379,11 +380,32 @@ pub struct RenderProcessHosts {
     /// renderer's, the frame, and the name. Each change routed replaces it,
     /// so one not delivered leaves nothing for long.
     newer_name: Option<(RendererId, LocalFrameToken, protocol::BoundedFrameName)>,
+    /// Which sites may have no WebGL for now, in whatever tab.
+    webgl_blocks: WebGlBlocks,
 }
 
 impl RenderProcessHosts {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn webgl_blocks(&mut self) -> &mut WebGlBlocks {
+        &mut self.webgl_blocks
+    }
+
+    /// The tab whose local root `local_root` is, if `renderer` has it.
+    pub fn tab_of_local_root(
+        &self,
+        renderer: RendererId,
+        local_root: LocalFrameToken,
+    ) -> Option<TabId> {
+        let hosted = self.hosts.get(&renderer)?;
+        Some(hosted.find_local_root(local_root)?.tab)
+    }
+
+    /// The site that WebGL counts for in the shared workers that `renderer` has, if it has any.
+    pub fn webgl_site_of_shared_workers(&self, renderer: RendererId) -> Option<String> {
+        self.shared_workers.host_of_pages(renderer)
     }
 
     /// Registers `host` for `browsing_instance`, hosting the initial local

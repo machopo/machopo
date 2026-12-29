@@ -25,7 +25,7 @@ gl.clear(gl::GL_COLOR_BUFFER_BIT);
 - **畫進別人配的記憶體，Linux**：`Current::create_texture_in` 收一個 `Dmabuf`，給一個 texture，版面要是配它的驅動說的（`soundness.md`），modifier 是 `Display::dmabuf_modifiers` 裡的。**匯入時就清成透明**，裡面原本有什麼（可能是別的程式的畫面）看不到。OpenGL 的第 0 列在下面，它在記憶體裡是第一列。畫完叫 `flush_with_fence`：給一個 sync_file，別的驅動等它；`None` 是已經在 CPU 上等完了（lavapipe 沒有）。
 - **畫進別人配的記憶體，macOS**：`Current::create_texture_in` 收一個 `MTLTexture`，要是 ANGLE 那張顯示卡的同一個 `MTLDevice` 做的、BGRA8 或 RGBA8、能畫也能取樣；不是的話是錯誤。**這裡不清**：ANGLE 的 Metal 後端沒有清 texture 的函式，由配它的人先清好。畫完叫 `flush_and_signal`：GPU 做完時把那個 `MTLSharedEvent` 設成說的數字；`false` 是已經在 CPU 上等完了，不會設。
 - **畫進別人配的記憶體，Windows**：`Current::create_texture_in` 收一個 `ID3D11Texture2D`，要是 `Current::device` 那個 device 做的、BGRA8 或 RGBA8、能畫也能取樣、只有一層；不是的話是錯誤。**匯入時就清成透明**，和 Linux 一樣。畫完叫 `flush_and_signal`：GPU 做完時把那個 `ID3D11Fence` 設成說的數字；`false` 同上。
-- **GPU 重置之後**，`make_current` 是 `Error::ContextLost`，或 `get_graphics_reset_status` 不是 0；之前的 context 都不能再用。ANGLE 的後端碰到它沒料到的錯誤時，也會讓出錯的那一個 context 這樣（Windows 上，第一個頂點的位置超過 32 位元就會），別的照常。
+- **context 會不見**：`get_graphics_reset_status` 不是 0，或 `make_current` 是 `Error::ContextLost`。有兩種，用 `Display::is_lost` 分：GPU 重置了，之前的 context 都不能再用，也建不了新的（Metal 沒有這種）；或者只有這一個，別的照常：驅動出錯、記憶體配置失敗，或 ANGLE 的後端碰到它沒料到的錯誤（Windows 上，第一個頂點的位置超過 32 位元就會）。`lose_context` 讓一個不見，給測試用。
 
 ## 加一個函式
 
@@ -57,7 +57,7 @@ gl.clear(gl::GL_COLOR_BUFFER_BIT);
 | `queries.rs` | 只有 WebGL 2 有的：有沒有畫到東西，GPU 做到哪裡了（fence），沒有的編號是錯誤 |
 | `feedback.rs` | 只有 WebGL 2 有的：vertex shader 寫到緩衝區裡的數字（transform feedback），暫停時不寫，寫不下是錯誤 |
 | `volumes.rs` | 有好幾層的 texture，像素在陣列裡和在緩衝區裡（一塊一塊壓縮的也是），一次要好每一級的大小，sampler |
-| `contexts.rs` | 交錯著畫、一個關掉、拿別人的編號：都不影響別的 context |
+| `contexts.rs` | 交錯著畫、一個關掉、一個不見了、拿別人的編號：都不影響別的 context |
 | `refused.rs` | 太短的 slice、程式自己的位址、沒有的編號、讀過緩衝區的結尾、WebGL 沒有的 |
 | `dmabuf.rs` | 不是 dmabuf 的檔案、太小的、不認得的版面都是錯誤；畫完的記號（只有 Linux）。真的畫進去的、匯入時清掉的、指定顯示卡的在 `viz` 的測試：配記憶體的和知道 UUID 的在那裡 |
 | `metal.rs` | 畫進別人的 `MTLTexture`，讀回來每個像素都對；不能畫的是錯誤；event 真的會設；照號碼指定顯示卡（只有 macOS） |

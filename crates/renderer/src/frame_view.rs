@@ -38,6 +38,7 @@ use gfx::{
 use layout::svg_dom::SvgElement;
 use layout::{BoxFragment, BoxTree, TextContext};
 use paint::PrePaint;
+use protocol::LocalFrameToken;
 
 use crate::compositing::{self, ShownVideo};
 use crate::scroll::{self, ScrollState};
@@ -4530,22 +4531,26 @@ pub(crate) struct Frame {
     selected: NodeId,
     /// The frame's widget (the local root's until the first frame takes it).
     pub(crate) widget: crate::frame_widget::FrameWidget,
+    /// The local root it is, for the browser to tell whose its WebGL contexts are.
+    local_root: LocalFrameToken,
 }
 
 impl Frame {
     /// `view`, of the document whose id is `document`, with the thread's
-    /// shared token and text and the local root's widget.
+    /// shared token and text and the widget of the local root, `local_root`.
     pub(crate) fn new(
         view: FrameView,
         document: NodeId,
         shared: Rc<ThreadShared>,
         widget: crate::frame_widget::FrameWidget,
+        local_root: LocalFrameToken,
     ) -> Self {
         Self {
             view,
             document,
             shared,
             widget,
+            local_root,
             viewport: SizeF::default(),
             last_viewport_size: None,
             root_resize_pending: false,
@@ -5521,7 +5526,8 @@ impl dom_api::FrameLayout for Frame {
         wanted: webgl::Wanted,
     ) -> Result<(Box<dyn webgl::Gpu>, webgl::Created), webgl::NoContext> {
         let webgl = self.shared.webgl.as_ref();
-        let (context, created) = webgl.ok_or(webgl::NoContext::NoGpu)?.create(wanted)?;
+        let webgl = webgl.ok_or(webgl::NoContext::NoGpu)?;
+        let (context, created) = webgl.create(wanted, Some(self.local_root))?;
         Ok((Box::new(context), created))
     }
 

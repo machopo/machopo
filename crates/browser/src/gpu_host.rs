@@ -3,7 +3,7 @@
 //! gone, or Viz threads of the browser's in place of one that can't run,
 //! the copies it asks Viz for, and the GPU Viz draws with.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -24,6 +24,7 @@ use protocol::viz::{
     CaContextId, CopyOutputRequestId, CopyOutputResult, DisplayMsg, FrameSinkClients, GpuInfo,
     VizHostMsg, VizInit, VizMsg, VizSender, gpu_text,
 };
+use protocol::webgl::{MAX_CONTEXTS_IN_ALL, WebGlAsk};
 
 use serde::de::DeserializeOwned;
 
@@ -168,6 +169,10 @@ pub enum GpuHostEvent {
     /// Whether a GPU process is opening the driver that WebGL is drawn by: if it goes
     /// as it does, none after it opens one.
     OpensWebGl(bool),
+    /// The driver gave up the WebGL context that there might be ([`GpuHost::answer_webgl`]).
+    WebGlBroke(WebGlAsk),
+    /// That one is gone.
+    WebGlGone(WebGlAsk),
 }
 
 /// What the embedder is to do after Viz told the browser something of no
@@ -292,6 +297,11 @@ pub struct GpuHost {
     decodes_videos: bool,
     /// Whether it last said that it is opening the driver that WebGL is drawn by.
     opens_webgl: bool,
+    /// The WebGL contexts that there may be in it, each with its page's site.
+    webgl: HashMap<WebGlAsk, String>,
+    /// The sites of those that there were in one that has gone, and of those that the driver
+    /// gave up.
+    broken_with_webgl: BTreeSet<String>,
     /// The display whose ticks go to the GPU process, till Viz is shut
     /// down.
     vsync: Option<Box<dyn viz::VSyncSource>>,
@@ -315,6 +325,8 @@ impl GpuHost {
             ca_layer_params: None,
             decodes_videos: false,
             opens_webgl: false,
+            webgl: HashMap::new(),
+            broken_with_webgl: BTreeSet::new(),
             vsync: None,
             presentation: None,
         }
@@ -590,8 +602,34 @@ impl GpuHost {
             }
             GpuHostEvent::DecodesVideos(on) => self.decodes_videos = on,
             GpuHostEvent::OpensWebGl(on) => self.opens_webgl = on,
+            GpuHostEvent::WebGlBroke(ask) => {
+                let site = self.webgl.get(&ask).cloned();
+                self.broken_with_webgl.extend(site);
+            }
+            GpuHostEvent::WebGlGone(ask) => drop(self.webgl.remove(&ask)),
         }
         GpuHostOutcome::Nothing
+    }
+
+    /// Tells the GPU process whether there may be the WebGL context that it asked for
+    /// (`VizHostMsg::AsksForWebGl`): for a page of `site`, or none. There are never more than
+    /// it says that it may have.
+    pub fn answer_webgl(&mut self, ask: WebGlAsk, site: Option<String>) {
+        let site = site.filter(|_| self.webgl.len() < MAX_CONTEXTS_IN_ALL);
+        let there_may_be = site.is_some();
+        if let Some(site) = site {
+            self.webgl.insert(ask, site);
+        }
+        if let Err(error) = self.viz.send(VizMsg::AnswersWebGl(ask, there_may_be)) {
+            tracing::debug!(?error, "WebGL for a GPU process gone");
+        }
+    }
+
+    /// The sites under which the GPU broke since this was asked last: those that had WebGL in
+    /// a GPU process that has gone, any of which may be why, or the one whose context the
+    /// driver gave up.
+    pub fn take_broken_with_webgl(&mut self) -> BTreeSet<String> {
+        std::mem::take(&mut self.broken_with_webgl)
     }
 
     fn gpu_failed(&mut self, error: String) -> GpuHostOutcome {
@@ -628,8 +666,15 @@ impl GpuHost {
             tracing::warn!("a GPU process has gone as it opened WebGL's driver: none does again");
             again.preferences.webgl = WebGlDrivers::Off;
         }
+        let had_webgl = !self.webgl.is_empty();
+        let sites = self.webgl.drain().map(|(_, site)| site);
+        self.broken_with_webgl.extend(sites);
         let ran = std::mem::take(&mut self.ran);
         let again = match &mut self.again {
+            // A page's doing, most likely, which is kept from doing it again and again by its
+            // site having no WebGL: no page is to have the window drawn without a GPU process,
+            // and its sandbox.
+            Some(_) if ran && had_webgl => true,
             // One that went as it opened a driver besides the one that draws the window,
             // before it ran, does without next time.
             Some(again) if ran || decoded || opened_webgl => again.crashes.crashed(Instant::now()),
@@ -1732,6 +1777,87 @@ mod tests {
             other => panic!("{other:?}"),
         };
         host.on_event(GpuHostEvent::GpuFailed(error))
+    }
+
+    /// Whether the GPU process may have the context that it asked for by this number.
+    fn answer(host: &mut GpuHost, viz: &crossbeam_channel::Receiver<VizMsg>, ask: u64) -> bool {
+        host.answer_webgl(WebGlAsk(ask), Some("a".into()));
+        match viz.try_recv() {
+            Ok(VizMsg::AnswersWebGl(WebGlAsk(answered), there_may_be)) if answered == ask => {
+                there_may_be
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// Those that have WebGL are known as the GPU process goes, once, and of no other: any of
+    /// them may be why, or whose context the driver gave up alone. As long as they have any, it
+    /// is started again however often it goes.
+    #[test]
+    fn who_had_webgl_as_the_gpu_broke() {
+        let (mut host, told, viz) = launched_detached();
+        let sites = |sites: &[&str]| -> BTreeSet<String> {
+            sites.iter().map(|site| (*site).to_owned()).collect()
+        };
+        let runs = |host: &mut GpuHost| {
+            let _ = host.on_event(GpuHostEvent::GpuInfo(GpuInfo::default()));
+        };
+        for _ in 0..2 * CRASH_LIMIT {
+            runs(&mut host);
+            for (ask, site) in [(1, "a"), (2, "b"), (3, "a"), (4, "c"), (5, "d")] {
+                host.answer_webgl(WebGlAsk(ask), Some(site.into()));
+            }
+            host.answer_webgl(WebGlAsk(6), None);
+            let answers = viz.try_iter().map(|msg| match msg {
+                VizMsg::AnswersWebGl(ask, there_may_be) => (ask.0, there_may_be),
+                other => panic!("{other:?}"),
+            });
+            let all = (1..=6).map(|ask| (ask, ask < 6));
+            assert!(answers.eq(all));
+            for event in [
+                GpuHostEvent::WebGlGone(WebGlAsk(4)),
+                GpuHostEvent::WebGlBroke(WebGlAsk(4)),
+                GpuHostEvent::WebGlGone(WebGlAsk(1)),
+                GpuHostEvent::WebGlGone(WebGlAsk(9)),
+            ] {
+                assert_eq!(host.on_event(event), GpuHostOutcome::Nothing);
+            }
+            assert_eq!(host.take_broken_with_webgl(), sites(&[]));
+            let _ = host.on_event(GpuHostEvent::WebGlBroke(WebGlAsk(5)));
+            assert_eq!(host.take_broken_with_webgl(), sites(&["d"]));
+            let _ = host.on_event(GpuHostEvent::WebGlGone(WebGlAsk(5)));
+            assert_eq!(gone(&mut host, &told), GpuHostOutcome::StartedAgain);
+            assert_eq!(host.take_broken_with_webgl(), sites(&["a", "b"]));
+            assert_eq!(host.take_broken_with_webgl(), sites(&[]));
+        }
+        // None of those was a crash that counts: there are as many as ever, and nobody is why.
+        for _ in 1..CRASH_LIMIT {
+            runs(&mut host);
+            assert_eq!(gone(&mut host, &told), GpuHostOutcome::StartedAgain);
+        }
+        runs(&mut host);
+        assert!(matches!(gone(&mut host, &told), GpuHostOutcome::Failed(_)));
+        assert_eq!(host.take_broken_with_webgl(), sites(&[]));
+    }
+
+    /// One that fails before it draws isn't started again for that it had WebGL, and there are
+    /// never more of it than it may have.
+    #[test]
+    fn a_gpu_process_that_says_it_has_webgl_is_as_another() {
+        let (mut host, told, viz) = launched_detached();
+        let mut asks = 1..;
+        let mut answers = asks.by_ref().map(|ask| answer(&mut host, &viz, ask));
+        assert!(
+            answers
+                .by_ref()
+                .take(MAX_CONTEXTS_IN_ALL)
+                .all(|there_may_be| there_may_be)
+        );
+        assert_eq!(answers.next(), Some(false));
+        drop(answers);
+        let _ = host.on_event(GpuHostEvent::WebGlGone(WebGlAsk(7)));
+        assert!(answer(&mut host, &viz, 7));
+        assert!(matches!(gone(&mut host, &told), GpuHostOutcome::Failed(_)));
     }
 
     /// A GPU process that has gone after it said what it draws with is

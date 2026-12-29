@@ -75,6 +75,7 @@ mod unique_name;
 mod user_agent;
 mod web_contents;
 mod webdriver_router;
+mod webgl_blocks;
 mod websocket;
 
 pub use audio_service::AudioService;
@@ -126,3 +127,4 @@ pub use web_contents::{
     NavigationStarted, NewWindowParams, OpenUrlParams, Peers, PermissionChange,
     StorageAccessPromptResponse, WebContents, viz_host_event,
 };
+pub use webgl_blocks::WebGlBlocks;

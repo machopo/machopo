@@ -919,9 +919,12 @@ fn drive_with_partition(
             }
             Ok(Event::Viz(VizMsg::Display(_))) => {}
             // Checked as they were taken: a renderer process's message is
-            // taken as its sink's, a grant or an ack kept.
+            // taken as its sink's, a grant or an ack kept. Nothing here asks for WebGL.
             Ok(Event::Viz(
-                VizMsg::FrameSinkFrom(..) | VizMsg::RetiredAckFrom(..) | VizMsg::Grant(..),
+                VizMsg::FrameSinkFrom(..)
+                | VizMsg::RetiredAckFrom(..)
+                | VizMsg::Grant(..)
+                | VizMsg::AnswersWebGl(..),
             )) => {}
             Ok(Event::Navigation(event)) => web_contents.on_navigation_event(&mut hosts, *event),
             Ok(Event::VisualStateReady {

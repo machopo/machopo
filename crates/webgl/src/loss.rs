@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use gfx::Size;
 
-use crate::{ColorSpaces, Context, Created, Gpu, Wanted, gl};
+use crate::{ColorSpaces, Context, Created, Gpu, NoContext, Wanted, gl};
 
 /// How long a page's context is lost at least that the GPU lost, and how long till that is
 /// tried again: a GPU that was reset may be again at once (Blink's
@@ -140,10 +140,14 @@ impl Context {
         })
     }
 
-    /// There can't be another now. How long till the next try, if there is to be one: one
-    /// that there was no room for is told once there may be.
-    pub fn cant_restore(&mut self) -> Option<Duration> {
+    /// There can't be another now, for `why`. How long till the next try, if there is to be
+    /// one: one that there was no room for is told once there may be, and one whose site has
+    /// none for now isn't tried again by itself, only as the page asks for it.
+    pub fn cant_restore(&mut self, why: NoContext) -> Option<Duration> {
         let lost = self.gpu.as_mut().err()?;
+        if why == NoContext::Blocked {
+            return None;
+        }
         match lost.loss {
             Loss::Gpu => return lost.is_due_after(BETWEEN_TRIES),
             Loss::TooMany => {}

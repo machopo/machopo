@@ -231,6 +231,29 @@ fn a_context_that_the_gpu_lost_is_there_again_later() {
     assert_eq!(page.hears_in(LATER), "");
 }
 
+/// Nor is there another by itself for a page whose site has none for now.
+#[test]
+fn a_page_that_is_blocked_has_another_only_as_it_asks() {
+    let mut page = Page::that_listens();
+    page.eval("var its = gl.getExtension('WEBGL_lose_context'); 0");
+    page.asked_for();
+    page.is_lost(Loss::Gpu);
+    page.refuses(Some(NoContext::Blocked));
+    page.has_news();
+    assert_eq!(page.hears_in(LATER), "lost true");
+    assert_eq!(page.asked_for(), [true]);
+    assert_eq!(page.hears_in(LATER), "");
+    assert!(page.asked_for().is_empty());
+    let restore = "its.restoreContext()";
+    page.eval(restore);
+    assert_eq!(page.hears_in(LATER), "");
+    assert_eq!(page.asked_for(), [true]);
+    page.refuses(None);
+    page.eval(restore);
+    assert_eq!(page.hears_in(LATER), "restored false");
+    assert_eq!(page.eval("gl.getError()"), "0");
+}
+
 /// The page's author is warned, and there is another in its place once there is room.
 #[test]
 fn one_context_too_many() {
@@ -266,6 +289,10 @@ fn a_page_hears_why_there_is_no_context() {
             "WebGL is disabled, or there is no GPU that can draw it.",
         ),
         (NoContext::Failed, "Could not create a WebGL context."),
+        (
+            NoContext::Blocked,
+            "Web page caused context loss and was blocked",
+        ),
     ] {
         let mut page = Page::new(true);
         page.refuses(Some(why));

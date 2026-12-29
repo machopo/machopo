@@ -7,16 +7,16 @@
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 
-use protocol::BoundedBigBuffer;
 use protocol::viz::ChildProcessId;
 use protocol::webgl::{
     Answer, FromWebGl, MAX_BATCH_BYTES, MAX_BYTES_ON_THE_WAY, MAX_CONTEXTS, MAX_READ_BYTES,
-    PresentedRows, SHOWN_ON_THE_WAY, ToWebGl, WebGlClientMsg, WebGlContextId, WebGlMsg,
+    PresentedRows, SHOWN_ON_THE_WAY, ToWebGl, WebGlAsk, WebGlClientMsg, WebGlContextId, WebGlMsg,
     WebGlPictureId, on_the_way,
 };
+use protocol::{BoundedBigBuffer, LocalFrameToken};
 
 use super::context::{Context, Over};
-use super::{Angle, InAngle, Place, WebGl};
+use super::{Allowed, Angle, InAngle, Place, WebGl};
 use crate::picture_reader::read_rows;
 use crate::video_decoders::PastRoom;
 use crate::webgl_images::{CantPromise, ContextOf, Promise, PromisedImage};
@@ -72,12 +72,15 @@ impl ClientWebGl {
     /// Has a context do what the renderer says, in its turn.
     pub fn received(&mut self, msg: ToWebGl) -> Result<(), PastRoom> {
         let ToWebGl { context: id, msg } = msg;
-        if matches!(msg, WebGlMsg::Create { .. }) {
+        if let WebGlMsg::Create { local_root, .. } = msg {
             if self.contexts.len() >= MAX_CONTEXTS || self.contexts.contains_key(&id) {
                 return Err(PastRoom);
             }
             let sequence = Arc::new(Sequence::new(id, &self.client, self.webgl.as_ref()));
-            self.contexts.insert(id, sequence);
+            self.contexts.insert(id, Arc::clone(&sequence));
+            sequence.add(msg)?;
+            sequence.asks(local_root);
+            return Ok(());
         }
         if msg == WebGlMsg::Close {
             self.contexts.remove(&id).ok_or(PastRoom)?.close();
@@ -128,6 +131,10 @@ struct Line {
     is_finished: bool,
     /// It has a [`Turn`].
     has_turn: bool,
+    /// The browser hasn't said yet whether there may be one: it has no turn till then.
+    is_asked_for: bool,
+    /// It has, and the context is yet to be made.
+    allowed: Option<Allowed>,
     /// Its client closed it, or it is lost: it does nothing any more.
     is_over: bool,
 }
@@ -178,12 +185,48 @@ impl Drop for ToBeDrawn {
 impl Sequence {
     fn new(id: WebGlContextId, client: &Arc<Client>, webgl: Option<&Arc<WebGl>>) -> Self {
         let place = |webgl: &Arc<WebGl>| Some((Arc::clone(webgl), webgl.line()?.place()?));
+        let webgl = webgl.and_then(place);
+        let line = Line {
+            is_asked_for: webgl.is_some(),
+            ..Line::default()
+        };
         Self {
             id,
             client: Arc::clone(client),
-            webgl: webgl.and_then(place),
-            line: Mutex::default(),
+            webgl,
+            line: Mutex::new(line),
         }
+    }
+
+    pub(super) fn process(&self) -> ChildProcessId {
+        self.client.process
+    }
+
+    /// The number by which the browser is asked for it: none if it can't be drawn.
+    pub(super) fn ask(&self) -> Option<WebGlAsk> {
+        let (_, place) = self.webgl.as_ref()?;
+        Some(WebGlAsk(place.number))
+    }
+
+    /// Has the browser say whether there may be one, for a page in this local root.
+    fn asks(self: &Arc<Self>, local_root: Option<LocalFrameToken>) {
+        if let Some((webgl, _)) = &self.webgl
+            && !webgl.ask(self, local_root)
+        {
+            self.lose();
+        }
+    }
+
+    /// The browser says that there may be one, or it isn't `allowed`.
+    pub(super) fn answered(self: &Arc<Self>, allowed: Option<Allowed>) {
+        let Some(allowed) = allowed else {
+            self.is_over(WebGlClientMsg::Blocked);
+            return;
+        };
+        let mut line = self.line();
+        line.is_asked_for = false;
+        line.allowed = Some(allowed);
+        self.needs_turn(line);
     }
 
     fn line(&self) -> MutexGuard<'_, Line> {
@@ -237,9 +280,9 @@ impl Sequence {
         drop(given_up);
     }
 
-    /// Lines up, if it isn't in line already.
+    /// Lines up, if it isn't in line already, and there may be one.
     fn needs_turn(self: &Arc<Self>, mut line: MutexGuard<'_, Line>) {
-        if std::mem::replace(&mut line.has_turn, true) {
+        if line.is_asked_for || std::mem::replace(&mut line.has_turn, true) {
             return;
         }
         drop(line);
@@ -261,13 +304,18 @@ impl Sequence {
 
     /// It does nothing any more, which its client hears: one that closed it doesn't mind.
     pub(super) fn lose(&self) {
+        self.is_over(WebGlClientMsg::Lost);
+    }
+
+    /// It does nothing any more, and its client hears `why`.
+    fn is_over(&self, why: WebGlClientMsg) {
         let mut line = self.line();
-        let given_up = std::mem::take(&mut line.waiting);
+        let given_up = (std::mem::take(&mut line.waiting), line.allowed.take());
         line.is_over = true;
         drop(line);
         drop(given_up);
         self.withdraw();
-        self.tell(WebGlClientMsg::Lost);
+        self.tell(why);
     }
 
     fn context(&self) -> ContextOf {
@@ -313,6 +361,7 @@ impl Sequence {
             display,
             contexts,
             presented,
+            ..
         } = angle;
         let (webgl, _) = self.webgl.as_ref().ok_or_else(there_is_none)?;
         let ToDo(msg, promise) = to_do;
@@ -322,18 +371,23 @@ impl Sequence {
                 version,
                 size,
                 buffer,
+                local_root: _,
             } => {
+                let its = InAngle {
+                    context: None,
+                    process: self.client.process,
+                    sequence: Arc::downgrade(self),
+                    read: None,
+                    allowed: self.line().allowed.take(),
+                };
+                // Before it is made: if the driver gives it up already as it is, the browser
+                // hears that before it hears that it is gone.
+                contexts.insert(place.number, its);
                 let images = Arc::clone(&webgl.images);
                 let room = self.room(webgl, contexts, place);
                 let made = Context::new(display, images, version, size, buffer, room);
                 let (context, created) = made?;
-                let its = InAngle {
-                    context: Some(context),
-                    process: self.client.process,
-                    sequence: Arc::downgrade(self),
-                    read: None,
-                };
-                contexts.insert(place.number, its);
+                at(contexts, place)?.context = Some(context);
                 self.answers(Answer::Created(Box::new(created)));
             }
             WebGlMsg::Commands(batch) => {
@@ -371,7 +425,11 @@ impl Sequence {
             WebGlMsg::Ask(question) => {
                 self.answers(at(contexts, place)?.context()?.answer(display, question)?);
             }
-            WebGlMsg::Finish => at(contexts, place)?.context = None,
+            WebGlMsg::Finish => {
+                let its = at(contexts, place)?;
+                its.context = None;
+                its.allowed = None;
+            }
             // Never in line.
             WebGlMsg::Close => {}
         }
@@ -459,7 +517,7 @@ impl Turn {
     /// Has the context do one message. It lines up again if there is another.
     pub(super) fn take(mut self, angle: &mut Angle) -> Option<Self> {
         let sequence = self.0.take()?;
-        let (_, place) = sequence.webgl.as_ref()?;
+        let (webgl, place) = sequence.webgl.as_ref()?;
         let next = sequence.line().waiting.pop_front();
         if let Some(to_do) = next
             && let Err(over) = sequence.do_next(angle, place, to_do)
@@ -469,8 +527,16 @@ impl Turn {
             } = &*sequence.client;
             tracing::info!(?process, context = ?sequence.id, ?over, "viz: a WebGL context is lost");
             sequence.lose();
-            if over == Over::Refused {
-                refuse();
+            match over {
+                Over::Refused => refuse(),
+                Over::GivenUp(why) if angle.is_lost() => webgl.was_reset(&why),
+                Over::GivenUp(_) => {
+                    let its = angle.contexts.get(&place.number);
+                    if let Some(allowed) = its.and_then(|its| its.allowed.as_ref()) {
+                        allowed.broke();
+                    }
+                }
+                Over::Lost(_) => {}
             }
         }
         let mut line = sequence.line();
@@ -488,6 +554,26 @@ impl Turn {
     }
 }
 
+/// Viz's device is gone, and all contexts are lost.
+pub(super) fn lose_all(angle: &mut Angle) {
+    // ANGLE's may have gone as well, of which it hears only as the GPU is to do something. The
+    // browser does before it hears that they are gone.
+    let mut contexts = angle.contexts.values_mut();
+    let there = contexts.find_map(|its| Some((its.sequence.upgrade()?, its.context.as_mut()?)));
+    if let Some((sequence, context)) = there {
+        context.finish(&mut angle.display);
+        if let Some((webgl, _)) = sequence.webgl.as_ref().filter(|_| angle.is_lost()) {
+            webgl.was_reset("ANGLE's device went with Viz's");
+        }
+    }
+    for its in std::mem::take(&mut angle.contexts).into_values() {
+        drop(its.context);
+        if let Some(sequence) = its.sequence.upgrade() {
+            sequence.lose();
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::HashSet;
@@ -498,6 +584,7 @@ mod tests {
     use gfx::Size;
     use gl_angle::gl;
     use protocol::BoundedBigBuffer;
+    use protocol::viz::VizHostMsg;
     use protocol::webgl::{
         BufferId, Command, DrawingBufferAttributes, Plain, Question, WebGlVersion, push,
     };
@@ -509,7 +596,7 @@ mod tests {
     #[cfg(windows)]
     use viz_platform::windows::test_decoder::HeldQueue;
 
-    use super::super::tests::{TIMEOUT, webgl_for};
+    use super::super::tests::{TIMEOUT, webgl_for, webgl_on, webgl_that_asks};
     use super::super::{Line as ToThread, PLACES, lock};
     use super::*;
     use crate::display::DirectRenderer;
@@ -520,6 +607,8 @@ mod tests {
     const ONE: WebGlContextId = WebGlContextId(1);
     const OTHER: WebGlContextId = WebGlContextId(2);
     const QUARTER: usize = MAX_BYTES_ON_THE_WAY / 4;
+    /// The page's that draws.
+    const PAGE: Option<LocalFrameToken> = Some(LocalFrameToken([1; 16]));
 
     /// A process's, whose GPU no other test has meanwhile.
     struct Process {
@@ -581,6 +670,7 @@ mod tests {
             version: WebGlVersion::One,
             size: Size::new(8, 8),
             buffer: DrawingBufferAttributes::default(),
+            local_root: PAGE,
         }
     }
 
@@ -1010,6 +1100,7 @@ mod tests {
                 premultiplied_alpha: false,
                 ..Default::default()
             },
+            local_root: None,
         };
         process.send(ONE, create).unwrap();
         process.next();
@@ -1280,18 +1371,7 @@ mod tests {
         drop(places);
         process.create(ONE);
 
-        let on_line = |line: ToThread| {
-            let webgl = WebGl::new(
-                GpuSharedImages::new(),
-                Arc::default(),
-                Default::default(),
-                |_| {},
-            );
-            #[cfg(target_os = "macos")]
-            webgl.drivers.set(super::super::WebGlDrivers::Any).unwrap();
-            assert!(webgl.line.set(Some(line)).is_ok());
-            Process::new(Some(webgl))
-        };
+        let on_line = |line: ToThread| Process::new(Some(webgl_on(line, GpuSharedImages::new())));
         let (line, to_do) = ToThread::new();
         let mut process = on_line(line.clone());
         process.send(ONE, create()).unwrap();
@@ -1301,5 +1381,288 @@ mod tests {
         let mut process = on_line(line);
         process.send(ONE, create()).unwrap();
         lost(&mut process);
+    }
+
+    /// WebGL whose browser is a test: what it is told, and how many hold on to the images as it
+    /// is, of which each context is one. The last is to be kept meanwhile.
+    fn asking() -> (Arc<WebGl>, Receiver<(VizHostMsg, usize)>, impl Sized) {
+        let alone = drawing_tests::gpu();
+        let images = GpuSharedImages::new();
+        let size = Size::new(4, 4);
+        let renderer = WgpuRenderer::offscreen(size, Arc::clone(&images)).unwrap();
+        let (tell, told) = unbounded();
+        let held = Arc::downgrade(&images);
+        let webgl = webgl_that_asks(images, move |msg| {
+            // A test may be over before the thread has done all.
+            tell.send((msg, held.strong_count())).ok();
+        });
+        (webgl, told, (renderer, alone))
+    }
+
+    /// The browser is asked next for one of `of`'s, in the page's local root.
+    fn asked(told: &Receiver<(VizHostMsg, usize)>, of: ChildProcessId) -> WebGlAsk {
+        match told.recv_timeout(TIMEOUT).unwrap() {
+            (
+                VizHostMsg::AsksForWebGl {
+                    ask,
+                    process,
+                    local_root,
+                },
+                _,
+            ) => {
+                assert_eq!((process, local_root), (of, PAGE));
+                ask
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// All that the thread was given by now is done.
+    fn is_done(webgl: &WebGl) {
+        drop(busy(webgl));
+        drop(busy(webgl));
+    }
+
+    /// Nothing is made or done till the browser has said that there may be one, and it hears
+    /// once that it is gone, however that is.
+    #[test]
+    fn the_browser_is_asked_for_each() {
+        let (webgl, told, _device) = asking();
+        let none = Arc::strong_count(&webgl.images);
+        let mut process = Process::new(Some(Arc::clone(&webgl)));
+        let is_gone = |ask| {
+            let (msg, held) = told.recv_timeout(TIMEOUT).unwrap();
+            assert_eq!(msg, VizHostMsg::WebGlGone(ask));
+            // What that drew with is gone already.
+            assert_eq!(held, none);
+        };
+        let of = ChildProcessId(7);
+        process.send(ONE, create()).unwrap();
+        process
+            .send(ONE, batch(&[Command::Clear { mask: 1 }]))
+            .unwrap();
+        let ask = asked(&told, of);
+        is_done(&webgl);
+        assert!(process.said.try_recv().is_err());
+        assert_eq!(Arc::strong_count(&webgl.images), none);
+        webgl.answered(ask, true);
+        let created = process.next();
+        assert!(matches!(
+            created,
+            (ONE, WebGlClientMsg::Answer(Answer::Created(_)))
+        ));
+        process.send(ONE, WebGlMsg::Ask(Question::Error)).unwrap();
+        assert_eq!(process.next(), (ONE, error(gl::GL_INVALID_VALUE)));
+        assert!(told.try_recv().is_err());
+        process.send(ONE, WebGlMsg::Close).unwrap();
+        is_gone(ask);
+
+        // One that can't be made.
+        webgl.memory_limit.set(1 << 20).unwrap();
+        let mut too_large = create();
+        if let WebGlMsg::Create { size, .. } = &mut too_large {
+            *size = Size::new(1 << 10, 1 << 10);
+        }
+        process.send(ONE, too_large).unwrap();
+        let ask = asked(&told, of);
+        webgl.answered(ask, true);
+        assert_eq!(process.next(), (ONE, WebGlClientMsg::Lost));
+        is_gone(ask);
+
+        // The others that end one, each once.
+        type End = fn(&mut Process, &WebGl);
+        let ends: [End; 4] = [
+            |process, _| process.send(ONE, WebGlMsg::Finish).unwrap(),
+            |process, _| process.send(ONE, sent(vec![0x7F])).unwrap(),
+            |_, webgl| webgl.lose_all(),
+            |process, _| process.contexts = Process::new(None).contexts,
+        ];
+        for end in ends {
+            let mut process = Process::new(Some(Arc::clone(&webgl)));
+            process.send(ONE, create()).unwrap();
+            let ask = asked(&told, of);
+            webgl.answered(ask, true);
+            process.next();
+            end(&mut process, &webgl);
+            is_gone(ask);
+            drop(process);
+            is_done(&webgl);
+            assert!(told.try_recv().is_err());
+        }
+    }
+
+    /// One that there may not be is lost, which says why, and does nothing of what it was sent.
+    #[test]
+    fn there_is_none_that_the_browser_refuses() {
+        let (webgl, told, _device) = asking();
+        let mut process = Process::new(Some(Arc::clone(&webgl)));
+        process.send(ONE, create()).unwrap();
+        process.send(ONE, WebGlMsg::Show(1)).unwrap();
+        process.send(ONE, sent(vec![0x7F])).unwrap();
+        let image = promised(&webgl, ONE, 1);
+        assert!(!image.is_settled());
+        webgl.answered(asked(&told, ChildProcessId(7)), false);
+        assert_eq!(process.next(), (ONE, WebGlClientMsg::Blocked));
+        assert!(image.is_settled() && image.image().is_none());
+        process.send(ONE, of_bytes(QUARTER)).unwrap();
+        process.send(ONE, WebGlMsg::Close).unwrap();
+        none_is_left(&webgl);
+        assert!(process.said.try_recv().is_err() && process.refused.try_recv().is_err());
+        assert!(told.try_recv().is_err(), "there never was one");
+    }
+
+    /// Its page may have closed it, or be gone, before the browser answers, or before the thread
+    /// comes to make it.
+    #[test]
+    fn one_that_is_closed_before_it_is_there_is_gone_at_once() {
+        let (webgl, told, _device) = asking();
+        let of = ChildProcessId(7);
+        let gone = |ask| {
+            let (msg, _) = told.recv_timeout(TIMEOUT).unwrap();
+            assert_eq!(msg, VizHostMsg::WebGlGone(ask));
+        };
+        let mut process = Process::new(Some(Arc::clone(&webgl)));
+        for there_may_be in [true, false] {
+            process.send(ONE, create()).unwrap();
+            process.send(OTHER, create()).unwrap();
+            let [ask, others] = [(); 2].map(|()| asked(&told, of));
+            process.send(ONE, WebGlMsg::Close).unwrap();
+            process.contexts = Process::new(Some(Arc::clone(&webgl))).contexts;
+            none_is_left(&webgl);
+            for ask in [ask, others] {
+                webgl.answered(ask, there_may_be);
+                if there_may_be {
+                    gone(ask);
+                }
+            }
+        }
+
+        let go_on = busy(&webgl);
+        process.send(ONE, create()).unwrap();
+        let ask = asked(&told, of);
+        webgl.answered(ask, true);
+        process.send(ONE, WebGlMsg::Close).unwrap();
+        drop(go_on);
+        gone(ask);
+        // Of one that nobody asked for it needn't be told that it is there.
+        webgl.answered(WebGlAsk(u64::MAX), true);
+        gone(WebGlAsk(u64::MAX));
+        webgl.answered(WebGlAsk(u64::MAX), false);
+        is_done(&webgl);
+        assert!(process.said.try_recv().is_err() && told.try_recv().is_err());
+    }
+
+    /// Those that a process closed before they were answered count as well, and none of another's.
+    #[test]
+    fn a_process_asks_for_so_many_at_a_time() {
+        let (webgl, told, _device) = asking();
+        let new = |id| Process::of(ChildProcessId(id), Some(Arc::clone(&webgl)));
+        let (mut process, mut another) = (new(7), new(8));
+        let mut asks = Vec::new();
+        for _ in 0..MAX_CONTEXTS {
+            process.send(ONE, create()).unwrap();
+            asks.push(asked(&told, ChildProcessId(7)));
+            process.send(ONE, WebGlMsg::Close).unwrap();
+        }
+        process.send(ONE, create()).unwrap();
+        assert_eq!(process.next(), (ONE, WebGlClientMsg::Lost));
+        another.send(ONE, create()).unwrap();
+        webgl.answered(asked(&told, ChildProcessId(8)), true);
+        assert!(matches!(
+            another.next(),
+            (ONE, WebGlClientMsg::Answer(Answer::Created(_)))
+        ));
+        webgl.answered(asks[5], false);
+        process.send(OTHER, create()).unwrap();
+        asked(&told, ChildProcessId(7));
+    }
+
+    /// The driver may give up one for what its page had it do, and go on with the others: the
+    /// browser hears whose it was. If it is the GPU, it hears that the process can't go on.
+    #[test]
+    fn the_browser_hears_whose_context_the_driver_gave_up() {
+        let (webgl, told, _device) = asking();
+        let mut process = Process::new(Some(Arc::clone(&webgl)));
+        let mut create = |id| {
+            process.send(id, self::create()).unwrap();
+            let ask = asked(&told, ChildProcessId(7));
+            webgl.answered(ask, true);
+            process.next();
+            ask
+        };
+        let [one, _] = [ONE, OTHER].map(&mut create);
+        give_up(&webgl, &process, ONE);
+        process.send(ONE, batch(&[Command::Flush])).unwrap();
+        assert_eq!(process.next(), (ONE, WebGlClientMsg::Lost));
+        for said in [VizHostMsg::WebGlBroke(one), VizHostMsg::WebGlGone(one)] {
+            assert_eq!(told.recv_timeout(TIMEOUT).unwrap().0, said);
+        }
+        process.send(OTHER, WebGlMsg::Ask(Question::Error)).unwrap();
+        assert_eq!(process.next(), (OTHER, error(gl::GL_NO_ERROR)));
+        assert!(process.refused.try_recv().is_err() && told.try_recv().is_err());
+    }
+
+    /// Has ANGLE's thread do `task`.
+    fn with(webgl: &WebGl, task: impl FnOnce(&mut Angle) + Send + 'static) {
+        let line = webgl.line().unwrap();
+        let task = super::super::Turn::Task(Box::new(task), line.place().unwrap());
+        assert!(line.send(task));
+    }
+
+    /// The driver gives this one of `process`'s up, which nobody knows yet.
+    fn give_up(webgl: &WebGl, process: &Process, id: WebGlContextId) {
+        let of = Arc::downgrade(&process.contexts.contexts[&id]);
+        with(webgl, move |angle| {
+            let mut contexts = angle.contexts.values_mut();
+            let its = contexts.find(|its| its.sequence.ptr_eq(&of)).unwrap();
+            its.context.as_mut().unwrap().lose(&mut angle.display);
+        });
+    }
+
+    /// The GPU was reset, till this is dropped.
+    struct Reset(Arc<WebGl>);
+
+    impl Reset {
+        fn new(webgl: &Arc<WebGl>) -> Self {
+            with(webgl, |angle| angle.is_lost = true);
+            Self(Arc::clone(webgl))
+        }
+    }
+
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            with(&self.0, |angle| angle.is_lost = false);
+        }
+    }
+
+    /// The browser hears that the GPU was reset while it still knows whose contexts there were,
+    /// whether a context finds that it was or Viz does first.
+    #[test]
+    fn the_browser_hears_of_a_reset_before_all_are_gone() {
+        let (webgl, told, _device) = asking();
+        let mut process = Process::new(Some(Arc::clone(&webgl)));
+        let [one, other] = [ONE, OTHER].map(|id| {
+            process.send(id, create()).unwrap();
+            let ask = asked(&told, ChildProcessId(7));
+            webgl.answered(ask, true);
+            process.next();
+            ask
+        });
+        let next = || told.recv_timeout(TIMEOUT).unwrap().0;
+        let was_reset = || matches!(next(), VizHostMsg::GpuFailed(_));
+
+        let reset = Reset::new(&webgl);
+        give_up(&webgl, &process, ONE);
+        process.send(ONE, batch(&[Command::Flush])).unwrap();
+        assert!(was_reset());
+        assert_eq!(next(), VizHostMsg::WebGlGone(one));
+        webgl.lose_all();
+        assert!(was_reset());
+        assert_eq!(next(), VizHostMsg::WebGlGone(other));
+        drop(reset);
+        assert_eq!(process.next(), (ONE, WebGlClientMsg::Lost));
+        assert_eq!(process.next(), (OTHER, WebGlClientMsg::Lost));
+        is_done(&webgl);
+        assert!(told.try_recv().is_err());
     }
 }

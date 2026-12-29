@@ -11,7 +11,9 @@ use net::test_server::{Gate, Route};
 use protocol::gpu_channel::WebGlDrivers;
 use serde_json::{Value, json};
 
-use crate::automation_pipe::{Browser, GPU_PROCESS, gpu_pid, pixel, png, script, server};
+use crate::automation_pipe::{
+    Browser, GPU_PROCESS, gpu_pid, other_site, pixel, png, script, server,
+};
 #[cfg(not(windows))]
 use crate::webgl_drawing::{SIZE, draws_and_shows};
 
@@ -912,6 +914,99 @@ fn a_shared_worker_draws() {
     })";
     let pixel = script(&mut browser, &session, asks, json!([]));
     assert_eq!(pixel, Ok(json!([0, 255, 0, 255])));
+    assert!(browser.end().success());
+}
+
+/// A page under which the GPU process went twice has no WebGL any more, nor have its workers,
+/// however it takes itself there again; another site has. The user has it back by going there.
+/// However often it goes so, another is started.
+#[test]
+fn a_site_that_breaks_the_gpu_has_no_webgl_till_the_user_comes_back() {
+    const ASK: &str = "let its;
+        function ask(canvas) {
+            let why = 'there';
+            canvas.addEventListener('webglcontextcreationerror', event => {
+                why = event.statusMessage;
+            });
+            its = canvas.getContext('webgl');
+            return its ? 'there' : why;
+        }";
+    const WORKER: &str = "importScripts('/ask.js');
+        const answer = port => port.onmessage =
+            () => port.postMessage(ask(new OffscreenCanvas(1, 1)));
+        onconnect = event => answer(event.ports[0]);
+        answer(self);";
+    const PAGE: &str = "<!DOCTYPE html><title>a</title><script src=/ask.js></script>";
+    const HERE: &str = "return ask(document.createElement('canvas'))";
+    const IN_WORKER: &str = "return new Promise(done => {
+        const worker = window.worker ??= new Worker('/worker.js');
+        worker.onmessage = event => done(event.data);
+        worker.postMessage(0);
+    })";
+    const IN_SHARED: &str = "return new Promise(done => {
+        const { port } = window.shared ??= new SharedWorker('/worker.js');
+        port.onmessage = event => done(event.data);
+        port.postMessage(0);
+    })";
+    const BLOCKED: &str = "Web page caused context loss and was blocked";
+    let server = server(&[
+        ("/", Route::ok("text/html", PAGE)),
+        ("/ask.js", Route::ok("text/javascript", ASK)),
+        ("/worker.js", Route::ok("text/javascript", WORKER)),
+    ]);
+    let mut browser = Browser::start_with_args_and_env(&[GPU_PROCESS, "--webgl=any"], &[]);
+    let session = browser.attach();
+    let its = server.url("/");
+    browser.navigate(&session, &its);
+    let start = Instant::now();
+    let wait = |for_what: &str| {
+        assert!(start.elapsed() < 2 * LONG, "{for_what}");
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    // Whoever asks before its renderer has its way to the next GPU process has none either.
+    let says = |browser: &mut Browser, asks: &str| loop {
+        match script(browser, &session, asks, json!([])).unwrap() {
+            Value::String(why) if why.starts_with("WebGL is disabled") => wait(asks),
+            Value::String(says) => return says,
+            other => panic!("{other}"),
+        }
+    };
+    let crash = |browser: &mut Browser| {
+        let before = gpu_pid(browser);
+        let crash = json!({ "url": "about:gpucrash" });
+        browser
+            .call(None, "Machopo.navigateFromAddressBar", crash)
+            .unwrap();
+        while gpu_pid(browser) == before {
+            wait("it isn't started again");
+        }
+    };
+    let goes = |browser: &mut Browser, how: &str| {
+        let goes = format!("window.isOld = true; {how}");
+        script(browser, &session, &goes, json!([])).unwrap();
+        let is_there = "return !window.isOld && document.readyState == 'complete'";
+        while script(browser, &session, is_there, json!([])) != Ok(json!(true)) {
+            wait("the page isn't there again");
+        }
+    };
+    assert_eq!(says(&mut browser, HERE), "there");
+    crash(&mut browser);
+    assert_eq!(says(&mut browser, IN_WORKER), "there");
+    crash(&mut browser);
+    for asks in [HERE, IN_WORKER, IN_SHARED] {
+        assert_eq!(says(&mut browser, asks), BLOCKED);
+    }
+    goes(&mut browser, "location.reload()");
+    assert_eq!(says(&mut browser, HERE), BLOCKED);
+    browser.navigate(&session, &other_site(&server, "/"));
+    assert_eq!(says(&mut browser, HERE), "there");
+    goes(&mut browser, &format!("location.href = '{its}'"));
+    assert_eq!(says(&mut browser, HERE), BLOCKED);
+    browser.navigate(&session, &its);
+    for asks in [HERE, IN_WORKER, IN_SHARED] {
+        assert_eq!(says(&mut browser, asks), "there");
+    }
+    crash(&mut browser);
     assert!(browser.end().success());
 }
 

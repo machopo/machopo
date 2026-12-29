@@ -735,7 +735,13 @@ impl ActiveRoot<'_> {
                     .widget
                     .take()
                     .expect("the local root's widget, before any frame");
-                let frame = Frame::new(view, node, Rc::clone(&self.thread.shared), widget);
+                let frame = Frame::new(
+                    view,
+                    node,
+                    Rc::clone(&self.thread.shared),
+                    widget,
+                    self.root.token,
+                );
                 lr.set_layout(Box::new(frame));
             }
         }
@@ -818,7 +824,13 @@ impl ActiveRoot<'_> {
                     .widget
                     .take()
                     .expect("the local root's widget, before any frame");
-                let frame = Frame::new(view, node, Rc::clone(&self.thread.shared), widget);
+                let frame = Frame::new(
+                    view,
+                    node,
+                    Rc::clone(&self.thread.shared),
+                    widget,
+                    self.root.token,
+                );
                 lr.set_layout(Box::new(frame));
             }
         }

@@ -28,6 +28,7 @@ use protocol::viz::{
     LocalSurfaceId, ParentLocalSurfaceIdAllocator, SurfaceId, SurfaceRange, VizHostMsg, VizMsg,
     VizSender,
 };
+use protocol::webgl::WebGlAsk;
 use protocol::{
     DevToolsFrameToken, FrameToken, LocalFrameToken, PageToken, RemoteFrameToken, TabId, Unverified,
 };
@@ -73,7 +74,9 @@ use crate::site_instance::{
     BrowsingInstanceId, BrowsingInstanceSwap, RenderProcessHosts, SiteInstance,
 };
 use crate::webdriver_router::{self, AskedOf, Asking, Placed, Placing};
-use crate::{RenderProcessHost, RendererFlags, RendererId, RendererLauncher, StoragePartition};
+use crate::{
+    RenderProcessHost, RendererFlags, RendererId, RendererLauncher, StoragePartition, webgl_blocks,
+};
 use protocol::webdriver::{ErrorKind, WebDriverCommand, WebDriverError, WebDriverValue};
 
 /// What a tab's other threads have for its UI thread: the embedder posts
@@ -102,6 +105,14 @@ pub enum ContentsEvent {
     BadMessage {
         renderer: RendererId,
         reason: BadMessageReason,
+    },
+    /// The GPU process asks whether there may be a WebGL context, for the page that `renderer`
+    /// says it has in this local root, or for a shared worker of its: the embedder answers
+    /// ([`GpuHost::answer_webgl`](crate::GpuHost::answer_webgl)), which knows the pages.
+    AsksForWebGl {
+        ask: WebGlAsk,
+        renderer: RendererId,
+        local_root: Option<LocalFrameToken>,
     },
     /// A navigation started, on the UI thread, for those that watch
     /// (DevTools' `frameStartedNavigating` and its request, Chromium's
@@ -426,6 +437,24 @@ pub fn viz_host_event(msg: VizHostMsg) -> Option<(Option<TabId>, ContentsEvent)>
         }
         VizHostMsg::OpensWebGl(on) => {
             Some((None, ContentsEvent::Gpu(GpuHostEvent::OpensWebGl(on))))
+        }
+        VizHostMsg::AsksForWebGl {
+            ask,
+            process,
+            local_root,
+        } => Some((
+            None,
+            ContentsEvent::AsksForWebGl {
+                ask,
+                renderer: RendererId(process.0),
+                local_root,
+            },
+        )),
+        VizHostMsg::WebGlBroke(ask) => {
+            Some((None, ContentsEvent::Gpu(GpuHostEvent::WebGlBroke(ask))))
+        }
+        VizHostMsg::WebGlGone(ask) => {
+            Some((None, ContentsEvent::Gpu(GpuHostEvent::WebGlGone(ask))))
         }
     }
 }
@@ -7015,6 +7044,12 @@ impl WebContents {
         {
             params.set_frame_name(name.clone());
         }
+        // Before its script can ask for any. A page takes itself to another as often as it
+        // likes, and so does whoever has its renderer say that the user acted.
+        if frame == self.frame_tree.root() && params.browser_initiated() {
+            let site = webgl_blocks::site_of(&document.url);
+            hosts.webgl_blocks().user_went_to(&site);
+        }
         let local = origin.local;
         if frame == self.frame_tree.root() {
             target_handle.set_file_access(local);
@@ -7456,6 +7491,7 @@ impl WebContents {
             | ContentsEvent::NavigationRefused { .. }
             | ContentsEvent::NavigationAborted { .. }
             | ContentsEvent::CspViolation { .. }
+            | ContentsEvent::AsksForWebGl { .. }
             | ContentsEvent::Gpu(_) => {}
         }
     }
@@ -9672,6 +9708,13 @@ impl WebContents {
     /// The size the renderer was last told, physical px.
     pub fn viewport_size(&self) -> Size {
         self.visual_properties.viewport_size
+    }
+
+    /// The site that WebGL counts for in the page whose local root `local_root` is: the top
+    /// page's, as it is that page that the user sees and can close.
+    pub fn webgl_site(&self, local_root: LocalFrameToken) -> String {
+        let url = self.frame_tree.page_url_at(local_root);
+        webgl_blocks::site_of(url.unwrap_or_default())
     }
 
     /// Updates the latest Viz aggregated hit-test snapshot used by the
@@ -17666,6 +17709,48 @@ mod tests {
         (renderer, main_root, child, child_root)
     }
 
+    /// A site that has no WebGL has it again as the user goes to a page of it themselves: not as
+    /// a page takes itself there, nor for what is in a frame.
+    #[test]
+    fn who_goes_to_a_site_gives_it_webgl_again() {
+        let (mut contents, mut hosts, _events) = detached_tab(test_flags());
+        let root = contents.frame_tree.root();
+        let (_, main_root, child, child_root) =
+            attach_same_renderer_child_local_root(&mut contents, &mut hosts);
+        let now = Instant::now();
+        let mut id = 200;
+        for (frame, by_browser, url, is_allowed) in [
+            (root, false, "https://a.example/", false),
+            (child, true, "https://a.example/sub", false),
+            (root, true, "https://b.example/", false),
+            (root, true, "https://a.example:99/other", true),
+        ] {
+            let sites = || ["a.example".to_owned()].into();
+            hosts.webgl_blocks().gpu_broke(sites(), now);
+            hosts.webgl_blocks().gpu_broke(sites(), now);
+            let mut params = test_commit_params();
+            params.set_browser_initiated(by_browser);
+            id += 1;
+            contents.commit(
+                &mut hosts,
+                &mut Peers::none(),
+                frame,
+                id,
+                params,
+                CommittedDocument::page(url.to_owned(), "<p>a</p>".to_owned()),
+                None,
+                CommitSource::default(),
+            );
+            let is_allowed_now = hosts.webgl_blocks().allows("a.example", now);
+            assert_eq!(is_allowed_now, is_allowed, "{url}");
+            hosts.webgl_blocks().user_went_to("a.example");
+        }
+        // It counts for the page that is there, whatever is in it: none is yet.
+        assert_eq!(contents.webgl_site(main_root), "");
+        assert_eq!(contents.webgl_site(child_root), "");
+        contents.shutdown(&mut hosts);
+    }
+
     /// A sibling local root in the same renderer (`A -> B -> sub.A`) cannot
     /// spoof main-frame-only messages (`UpdateTitle`, `RequestClose`,
     /// `RequestFocus`) or commit the main frame's local token from the child
@@ -18717,6 +18802,38 @@ mod tests {
                 Some((None, ContentsEvent::Gpu(GpuHostEvent::OpensWebGl(o)))) if o == on
             ));
         }
+        for page in [None, Some(LocalFrameToken([9; 16]))] {
+            let asks = VizHostMsg::AsksForWebGl {
+                ask: WebGlAsk(3),
+                process: ChildProcessId(4),
+                local_root: page,
+            };
+            assert!(matches!(
+                viz_host_event(asks),
+                Some((
+                    None,
+                    ContentsEvent::AsksForWebGl {
+                        ask: WebGlAsk(3),
+                        renderer: RendererId(4),
+                        local_root,
+                    }
+                )) if local_root == page
+            ));
+        }
+        assert!(matches!(
+            viz_host_event(VizHostMsg::WebGlBroke(WebGlAsk(3))),
+            Some((
+                None,
+                ContentsEvent::Gpu(GpuHostEvent::WebGlBroke(WebGlAsk(3)))
+            ))
+        ));
+        assert!(matches!(
+            viz_host_event(VizHostMsg::WebGlGone(WebGlAsk(3))),
+            Some((
+                None,
+                ContentsEvent::Gpu(GpuHostEvent::WebGlGone(WebGlAsk(3)))
+            ))
+        ));
         let browsers = FrameSinkId {
             client_id: 0,
             sink_id: 1,

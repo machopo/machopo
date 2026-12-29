@@ -12,14 +12,14 @@ use ipc::core::channel::Gone;
 use ipc::core::frame::BadMessage;
 use ipc::endpoint::{self, Handler, IoLoop, Link, LoopHandle, Received};
 use ipc::local::{self, Local};
-use protocol::BoundedBigBuffer;
 use protocol::frame_sink_channel::{self, VizChannel};
-use protocol::gpu_channel::{self, RendererChannel, WebGlDrivers, to_browser, to_gpu};
+use protocol::gpu_channel::{self, RendererChannel, ToGpu, WebGlDrivers, to_browser, to_gpu};
 use protocol::viz::{ChildProcessId, FrameSinkBadMessage, VizHostMsg};
 use protocol::webgl::{
     Answer, BufferId, Command, Data, DrawingBufferAttributes, MAX_BYTES_ON_THE_WAY, MAX_DATA_BYTES,
-    ProgramId, Question, ShaderId, ToWebGl, WebGlContextId, WebGlMsg, WebGlVersion, push,
+    ProgramId, Question, ShaderId, ToWebGl, WebGlAsk, WebGlContextId, WebGlMsg, WebGlVersion, push,
 };
+use protocol::{BoundedBigBuffer, LocalFrameToken};
 use renderer::NewVizChannel;
 use renderer::video_decoder::GpuVideoDecoders;
 use renderer::webgl::{Loss, News, NoContext, Wanted, WebGlContext, WebGlContexts};
@@ -32,13 +32,31 @@ const PROCESS: ChildProcessId = ChildProcessId(7);
 
 const SIZE: Size = Size::new(8, 4);
 
-/// The browser's end of its channel to the GPU process: what is told it of a renderer.
-struct Browser(Sender<VizHostMsg>);
+/// The browser's end of its channel to the GPU process: what is told it of a renderer. It
+/// allows each context, but for one in [`BLOCKED`].
+struct Browser {
+    told: Sender<VizHostMsg>,
+    link: Link<Local>,
+}
+
+/// The local root of a page whose site may have no WebGL.
+const BLOCKED: LocalFrameToken = LocalFrameToken([3; 16]);
 
 impl Handler<Local> for Browser {
     fn message(&mut self, mut message: Received<'_, Local>) -> Result<(), BadMessage> {
         assert_eq!(message.destination(), to_browser::HOST);
-        self.0.send(message.decode()?).unwrap();
+        let msg = message.decode()?;
+        if let VizHostMsg::AsksForWebGl {
+            ask,
+            process,
+            local_root,
+        } = msg
+        {
+            assert_eq!(process, PROCESS);
+            let answer = ToGpu::AnswersWebGl(ask, local_root != Some(BLOCKED));
+            self.link.send(to_gpu::VIZ, &answer).unwrap();
+        }
+        self.told.send(msg).unwrap();
         Ok(())
     }
 
@@ -47,6 +65,7 @@ impl Handler<Local> for Browser {
 
 /// The two processes, and the browser that made the channel between them.
 struct Processes {
+    webgl: Arc<WebGl>,
     /// Each has its own IO thread.
     renderer_io: LoopHandle<Local>,
     gpu_io: LoopHandle<Local>,
@@ -57,7 +76,7 @@ struct Processes {
 }
 
 impl Processes {
-    fn new(webgl: Arc<WebGl>) -> Self {
+    fn new() -> Self {
         let io = || {
             let (io, handle) = IoLoop::<Local>::new().unwrap();
             std::thread::spawn(move || io.run());
@@ -68,18 +87,32 @@ impl Processes {
         let (browser, browser_endpoint) =
             endpoint::endpoint(browser_end, gpu_channel::config(true));
         let (link, gpu_endpoint) = endpoint::endpoint(gpu_end, gpu_channel::config(false));
+        let images = GpuSharedImages::new();
+        let _renderer = WgpuRenderer::offscreen(SIZE, Arc::clone(&images)).unwrap();
+        let to_browser = link.clone();
+        let webgl = WebGl::new(
+            images,
+            Arc::default(),
+            viz::WatchedThread::default(),
+            move |msg| {
+                // The browser may have gone at the test's end.
+                to_browser.send(to_browser::HOST, &msg).ok();
+            },
+        );
         // Viz itself hears nothing here.
         let (to_viz, _) = unbounded();
         let beside = viz::BesideViz {
-            webgl: Some(webgl),
+            webgl: Some(Arc::clone(&webgl)),
             ..viz::BesideViz::default()
         };
         viz::serve_gpu_channel(&gpu_io, gpu_endpoint, link, to_viz, beside).open();
         let (told, told_browser) = unbounded();
-        renderer_io.serve(browser_endpoint, Browser(told));
+        let link = browser.clone();
+        renderer_io.serve(browser_endpoint, Browser { told, link });
         let viz = VizChannel::new();
         let contexts = WebGlContexts::new(viz.clone());
         Self {
+            webgl,
             renderer_io,
             gpu_io,
             browser,
@@ -87,6 +120,16 @@ impl Processes {
             viz,
             contexts,
         }
+    }
+
+    /// The next that the browser is told.
+    fn browser_is_told(&self) -> VizHostMsg {
+        self.told_browser.recv_timeout(TIMEOUT).unwrap()
+    }
+
+    /// The browser is asked for a context next, of a page in this local root: the number.
+    fn browser_is_asked(&self, of: Option<LocalFrameToken>) -> WebGlAsk {
+        ask_for(self.browser_is_told(), of)
     }
 
     /// Gives each its end of a channel, and tells the renderer whether a driver draws
@@ -125,6 +168,16 @@ impl Drop for Processes {
     }
 }
 
+/// The number of what asks for a context, of a page in this local root.
+fn ask_for(asks: VizHostMsg, of: Option<LocalFrameToken>) -> WebGlAsk {
+    match asks {
+        VizHostMsg::AsksForWebGl {
+            ask, local_root, ..
+        } if local_root == of => ask,
+        other => panic!("{other:?}"),
+    }
+}
+
 fn run(context: &WebGlContext, commands: &[Command<'_>]) {
     let mut batch = Vec::new();
     for command in commands {
@@ -144,16 +197,9 @@ fn error(context: &WebGlContext) -> Option<u32> {
 /// One test, as a process opens ANGLE once.
 #[test]
 fn what_a_renderer_draws_the_gpu_process_does() {
-    let images = GpuSharedImages::new();
-    let _renderer = WgpuRenderer::offscreen(SIZE, Arc::clone(&images)).unwrap();
-    let webgl = WebGl::new(
-        images,
-        Arc::default(),
-        viz::WatchedThread::default(),
-        |_| {},
-    );
-    webgl.open(WebGlDrivers::Any);
-    let processes = Processes::new(webgl);
+    const PAGE: Option<LocalFrameToken> = Some(LocalFrameToken([1; 16]));
+    let processes = Processes::new();
+    processes.webgl.open(WebGlDrivers::Any);
     let wanted = |version| Wanted {
         version,
         size: SIZE,
@@ -168,7 +214,7 @@ fn what_a_renderer_draws_the_gpu_process_does() {
     };
     // Whoever is first waits for the channel.
     let of_first = processes.contexts.of_worker(news("first"));
-    let first = std::thread::spawn(move || of_first.create(one));
+    let first = std::thread::spawn(move || of_first.create(one, PAGE));
     processes.connect(true);
     let (context, created) = first
         .join()
@@ -177,8 +223,25 @@ fn what_a_renderer_draws_the_gpu_process_does() {
     assert!(created.limits.max_texture_size >= 2048, "{created:?}");
     assert!(created.is_antialiased);
     let of_other = processes.contexts.of_main_thread(news("other"));
-    let (other, _) = of_other.create(two).unwrap();
+    let (other, _) = of_other.create(two, None).unwrap();
     assert_eq!([error(&context), error(&other)], [Some(0); 2]);
+    // ANGLE is open before the browser is asked, or on macOS is opened meanwhile.
+    let told_browser = [(); 4].map(|()| processes.browser_is_told());
+    let (opens, asks): (Vec<_>, Vec<_>) = told_browser
+        .into_iter()
+        .partition(|msg| matches!(msg, VizHostMsg::OpensWebGl(_)));
+    assert_eq!(opens, [true, false].map(VizHostMsg::OpensWebGl));
+    let asks = asks.into_iter().zip([PAGE, None]);
+    let [first_ask, other_ask] = asks
+        .map(|(asks, of)| ask_for(asks, of))
+        .collect::<Vec<_>>()
+        .try_into()
+        .unwrap();
+    // One that the browser doesn't allow, which hears nothing more of it.
+    let blocked = of_other.create(one, Some(BLOCKED));
+    assert_eq!(blocked.err(), Some(NoContext::Blocked));
+    assert_eq!(told.recv_timeout(TIMEOUT), Ok("other"));
+    processes.browser_is_asked(Some(BLOCKED));
 
     // `GL_VERTEX_SHADER` and `GL_FRAGMENT_SHADER`.
     let (program, vertex, fragment) = (ProgramId(1), ShaderId(1), ShaderId(2));
@@ -234,9 +297,12 @@ fn what_a_renderer_draws_the_gpu_process_does() {
     assert_eq!(error(&context), None);
     assert_eq!((context.loss(), other.loss()), (Some(Loss::Gpu), None));
     assert_eq!(told.recv_timeout(TIMEOUT), Ok("first"));
-    let browser_told = processes.told_browser.recv_timeout(TIMEOUT);
     let refused = VizHostMsg::BadMessage(PROCESS, FrameSinkBadMessage::WebGl);
-    assert_eq!(browser_told.as_ref(), Ok(&refused));
+    assert_eq!(processes.browser_is_told(), refused);
+    assert_eq!(
+        processes.browser_is_told(),
+        VizHostMsg::WebGlGone(first_ask)
+    );
     // The other goes with the channel, which is over for what is no context's.
     let channel = processes.viz.open_channel().unwrap();
     let close = ToWebGl {
@@ -247,10 +313,14 @@ fn what_a_renderer_draws_the_gpu_process_does() {
     assert_eq!(error(&other), None);
     assert_eq!(other.loss(), Some(Loss::Gpu));
     assert_eq!(told.recv_timeout(TIMEOUT), Ok("other"));
-    let browser_told = processes.told_browser.recv_timeout(TIMEOUT);
-    assert_eq!(browser_told, Ok(refused));
+    let mut told_browser = [(); 2].map(|()| processes.browser_is_told());
+    // By two threads.
+    if told_browser[0] != refused {
+        told_browser.reverse();
+    }
+    assert_eq!(told_browser, [refused, VizHostMsg::WebGlGone(other_ask)]);
     let of_next = processes.contexts.of_main_thread(news("next"));
-    let next = || of_next.create(one);
+    let next = || of_next.create(one, PAGE);
     assert_eq!(next().err(), Some(NoContext::NoGpu));
     // There may be one by the next, if a driver is said to be there.
     processes.connect(false);

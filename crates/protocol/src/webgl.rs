@@ -29,7 +29,7 @@ pub use extension::{Extension, Extensions};
 pub use limits::{Limit, Limits, ReadLimits, WebGl2Limits};
 
 use crate::bounded::truncate_utf8_bytes;
-use crate::{BoundedBigBuffer, BoundedString, BoundedVec, MaxWireLen};
+use crate::{BoundedBigBuffer, BoundedString, BoundedVec, LocalFrameToken, MaxWireLen};
 
 /// The most bytes of commands in one message: no more than half of
 /// [`MAX_BYTES_ON_THE_WAY`], so that there is room for one again before the GPU
@@ -148,6 +148,16 @@ impl Default for DrawingBufferAttributes {
     }
 }
 
+/// The number by which the GPU process asks the browser whether there may be a context
+/// ([`VizHostMsg::AsksForWebGl`](crate::viz::VizHostMsg::AsksForWebGl)), and both name the
+/// context from then on: no other's in that GPU process, ever.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, MaxWireLen)]
+pub struct WebGlAsk(pub u64);
+
+/// The most contexts that there are in the GPU process, those of all renderer processes and
+/// what else waits there: Firefox has 1,000 in all.
+pub const MAX_CONTEXTS_IN_ALL: usize = 1024;
+
 /// A renderer process -> the GPU process
 /// ([`to_gpu::WEBGL`](crate::frame_sink_channel::to_gpu::WEBGL)): what it has one
 /// of its contexts do.
@@ -165,12 +175,16 @@ pub struct ToWebGl {
 pub enum WebGlMsg {
     /// There is one from now on, that draws on a canvas of `size`, in pixels. It is
     /// asked for what there is to know of it ([`Created`]); if there can't be one, it is
-    /// lost.
+    /// lost. The GPU process asks the browser first ([`WebGlAsk`]): if its site may have
+    /// none for now, it is [blocked](WebGlClientMsg::Blocked).
     /// @boundary size=fixed; reply=WebGlClientMsg::Answer; retain=webgl-context; auth=none
     Create {
         version: WebGlVersion,
         size: Size,
         buffer: DrawingBufferAttributes,
+        /// The local root whose page it is for, by a dedicated worker of the page's as well;
+        /// none if it is for a shared worker, which is no page's.
+        local_root: Option<LocalFrameToken>,
     },
     /// [Commands], one after another. No more of them than there is room for
     /// ([`MAX_BYTES_ON_THE_WAY`]).
@@ -365,6 +379,8 @@ pub enum WebGlClientMsg {
     /// what it was sent can't be. It says nothing more, and a question that it was
     /// asked has no answer.
     Lost,
+    /// As `Lost`, and there never was one: its site has broken the GPU too often of late.
+    Blocked,
 }
 
 /// Some rows of what a context presented, RGBA of a byte each, with nothing between them.

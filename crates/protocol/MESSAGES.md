@@ -12,13 +12,13 @@
 | `CompositorMsg` | Browser/Viz -> Compositor | 5 | 2 | 1 |
 | `RendererHostMsg` | Renderer -> Browser | 105 | 71 | 18 |
 | `CompositorFrameSinkMsg` | Compositor -> Viz | 9 | 5 | 0 |
-| `VizHostMsg` | Viz -> Browser | 11 | 4 | 0 |
-| `ToGpu` | Browser -> GPU process | 8 | 2 | 0 |
+| `VizHostMsg` | Viz -> Browser | 14 | 5 | 0 |
+| `ToGpu` | Browser -> GPU process | 9 | 2 | 0 |
 | `FromBrowser` | Browser -> Renderer (Viz's way) | 3 | 1 | 0 |
 | `VideoDecoderMsg` | Renderer -> GPU process (video) | 7 | 3 | 0 |
 | `VideoDecoderClientMsg` | GPU process -> Renderer (video) | 4 | 0 | 0 |
 | `WebGlMsg` | Renderer -> GPU process (WebGL) | 8 | 6 | 0 |
-| `WebGlClientMsg` | GPU process -> Renderer (WebGL) | 4 | 2 | 0 |
+| `WebGlClientMsg` | GPU process -> Renderer (WebGL) | 5 | 2 | 0 |
 | `IdbHostRequest` | Renderer -> Browser (IndexedDB) | 11 | 8 | 0 |
 | `IdbClientEvent` | Browser -> Renderer (IndexedDB) | 12 | 11 | 0 |
 | `AudioHostRequest` | Renderer -> Browser (audio) | 7 | 3 | 0 |
@@ -287,6 +287,9 @@
 | `NeedsVSync` | `fixed` | — | — | — |
 | `DecodesVideos` | `fixed` | — | — | — |
 | `OpensWebGl` | `fixed` | — | — | — |
+| `AsksForWebGl` | `fixed` | VizMsg::AnswersWebGl | webgl-context | gpu-process |
+| `WebGlBroke` | `fixed` | — | — | — |
+| `WebGlGone` | `fixed` | — | — | — |
 
 ## `ToGpu`（Browser -> GPU process）
 
@@ -302,6 +305,7 @@
 | `RegisterFrameSinkHierarchy` | `fixed` | — | — | — |
 | `UnregisterFrameSinkHierarchy` | `fixed` | — | — | — |
 | `Grant` | `fixed` | — | — | — |
+| `AnswersWebGl` | `fixed` | — | — | — |
 
 ## `FromBrowser`（Browser -> Renderer (Viz's way)）
 
@@ -363,6 +367,7 @@
 | `Answer` | `bounded(44MiB)` | none | none | none |
 | `Presented` | `bounded(8MiB)` | none | none | none |
 | `Lost` | `fixed` | — | — | — |
+| `Blocked` | `fixed` | — | — | — |
 
 ## `IdbHostRequest`（Renderer -> Browser (IndexedDB)）
 

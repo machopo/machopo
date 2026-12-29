@@ -88,7 +88,7 @@ fn a_page_loses_its_context_and_has_it_back() {
     assert_eq!(take_due(&mut context), wanted(true));
     assert_eq!(take_due(&mut context), None);
     // It can't be: the page may try again.
-    assert_eq!(context.cant_restore(), None);
+    assert_eq!(context.cant_restore(NoContext::Failed), None);
     assert_eq!(errors(&mut context), WRONG);
     assert_eq!(context.want_back(), AT_ONCE);
 
@@ -107,7 +107,7 @@ fn what_the_gpu_lost_is_tried_each_second() {
     assert_eq!(context.heard_of_loss(true), IN_A_SECOND);
     for _ in 0..3 {
         assert_eq!(take_due(&mut context), wanted(true));
-        assert_eq!(context.cant_restore(), IN_A_SECOND);
+        assert_eq!(context.cant_restore(NoContext::Failed), IN_A_SECOND);
     }
     assert_eq!(context.has_room(), None);
     assert_eq!(context.want_back(), None, "it is about to be tried");
@@ -118,7 +118,7 @@ fn what_the_gpu_lost_is_tried_each_second() {
     let mut context = lost(Loss::Gpu);
     assert_eq!(context.heard_of_loss(false), None);
     assert_eq!(context.want_back(), None);
-    assert_eq!(context.cant_restore(), None);
+    assert_eq!(context.cant_restore(NoContext::Failed), None);
     assert_eq!(errors(&mut context), NONE, "it isn't the page's doing");
 }
 
@@ -134,7 +134,7 @@ fn what_there_was_no_room_for_waits_for_some() {
     assert_eq!(context.heard_of_loss(true), AT_ONCE);
     assert_eq!(context.has_room(), None, "it is about to be tried");
     assert_eq!(take_due(&mut context), wanted(false));
-    assert_eq!(context.cant_restore(), None);
+    assert_eq!(context.cant_restore(NoContext::Failed), None);
     assert_eq!(take_due(&mut context), None);
     assert_eq!(context.has_room(), AT_ONCE);
     assert_eq!(take_due(&mut context), wanted(false));
@@ -203,8 +203,33 @@ fn one_that_is_back_is_as_new() {
         context.take_loss(),
         context.heard_of_loss(true),
         context.has_room(),
-        context.cant_restore(),
+        context.cant_restore(NoContext::Failed),
     );
     assert_eq!(all, nothing);
     assert_eq!(take_due(context), None);
+}
+
+/// One whose site has none for now isn't tried again by itself, nor is it wrong: its page may
+/// ask.
+#[test]
+fn what_is_blocked_is_only_tried_as_its_page_asks() {
+    for loss in [Loss::Gpu, Loss::TooMany] {
+        let mut context = lost(loss);
+        assert!(context.heard_of_loss(true).is_some());
+        assert!(take_due(&mut context).is_some());
+        assert_eq!(context.cant_restore(NoContext::Blocked), None);
+        assert_eq!(take_due(&mut context), None);
+        assert_eq!(context.want_back(), AT_ONCE);
+        assert!(take_due(&mut context).is_some());
+        assert_eq!(errors(&mut context), NONE);
+    }
+    let (mut context, _) = context();
+    context.lose_by_page();
+    errors(&mut context);
+    context.heard_of_loss(true);
+    context.want_back();
+    assert!(take_due(&mut context).is_some());
+    assert_eq!(context.cant_restore(NoContext::Blocked), None);
+    assert_eq!(errors(&mut context), NONE);
+    assert_eq!(context.want_back(), AT_ONCE);
 }

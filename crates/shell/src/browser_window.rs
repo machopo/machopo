@@ -219,16 +219,33 @@ impl BrowserWindow {
         event: ContentsEvent,
     ) -> Result<Vec<(TabId, RendererHostMsg)>, String> {
         match event {
-            ContentsEvent::Gpu(event) => match self.gpu_host.on_event(event) {
-                GpuHostOutcome::Nothing => Ok(Vec::new()),
-                // Viz threads of this process in place of a GPU process
-                // that can't run are told again as another GPU process is.
-                GpuHostOutcome::StartedAgain | GpuHostOutcome::FellBack => {
-                    self.view.gpu_process_started_again();
-                    Ok(Vec::new())
+            ContentsEvent::Gpu(event) => {
+                let outcome = self.gpu_host.on_event(event);
+                let sites = self.gpu_host.take_broken_with_webgl();
+                if !sites.is_empty() {
+                    self.view.gpu_broke_with_webgl(sites);
                 }
-                GpuHostOutcome::Failed(error) => Err(error),
-            },
+                match outcome {
+                    GpuHostOutcome::Nothing => Ok(Vec::new()),
+                    // Viz threads of this process in place of a GPU process
+                    // that can't run are told again as another GPU process is.
+                    GpuHostOutcome::StartedAgain | GpuHostOutcome::FellBack => {
+                        self.view.gpu_process_started_again();
+                        Ok(Vec::new())
+                    }
+                    GpuHostOutcome::Failed(error) => Err(error),
+                }
+            }
+            // Of the browser's processes, only this one knows whose it is.
+            ContentsEvent::AsksForWebGl {
+                ask,
+                renderer,
+                local_root,
+            } => {
+                let site = self.view.may_have_webgl(renderer, local_root);
+                self.gpu_host.answer_webgl(ask, site);
+                Ok(Vec::new())
+            }
             event => Ok(self.view.on_contents_event(tab, event)),
         }
     }

@@ -35,7 +35,7 @@
 | 4d fuzz、文件，整段的檢查 | 完成 | 2026-12-29 |
 | 5a SVG 檔的 `<img>` 畫進 2D 和 WebGL 的 canvas | 完成 | 2026-12-29 |
 | 5b GPU 記憶體的上限 | 完成 | 2026-12-29 |
-| 5c 一直弄壞 GPU 的網站不給 WebGL | | |
+| 5c 一直弄壞 GPU 的網站不給 WebGL | 完成 | 2026-12-29 |
 | 5d 影片在 GPU 上直接變成 texture | | |
 | 5e 量效能：看不到的 canvas 變慢、上傳少複製一次、啟動 | | |
 | 5f Windows 和解影片的共用 device；Khronos 的整套在 Windows 和 macOS 上 | | |
@@ -711,3 +711,33 @@ GPU 忙得過來時一樣；忙不過來時，worker 的比頁面自己畫的還
 **mutation test**：70 條全部抓到。第一輪有 3 條沒抓到（canvas 有多少空間時沒有扣掉別的 context 的、負的大小當成很大的數、把之前的錯誤當成這次分配的），各補了測試。
 
 **測試**：`protocol`、`gl_angle`、`viz_platform`、`webgl`、`viz` 全部過，`renderer` 和 `dom_js` 的 WebGL 測試過；`viz` 的 WebGL 測試也用 lavapipe 跑過。整個 workspace 的 clippy、`cargo fmt --check`、八個 `sanity.py` 通過。`viz_platform` 問 GPU 有多少記憶體的三個平台都有寫，Windows 和 macOS 的只從這台檢查編得過，留到整份 RFC 做完時跑。
+
+### 5c（2026-12-29，同一台）
+
+**做了什麼**（決定 15）：一個網站 2 分鐘內讓 GPU 出錯兩次，就不給它 WebGL，到 2 分鐘過去，或使用者自己重新整理、輸入網址時才再給；所有網站合起來三次時，都不給。
+
+- **每個 context 建之前，GPU process 先問 Browser**，不見了再告訴它。所以 GPU process 突然沒了時，Browser 知道那時哪些網站有 WebGL。網站是 Browser 自己查的，renderer 只說是哪個 local root 要的。
+- **網頁聽到的和 Chrome 一樣**：`webglcontextcreationerror` 說「Web page caused context loss and was blocked」。已經打開的頁面不會自己每秒再試，要網頁呼叫 `restoreContext()`，或重新整理。
+- **有 WebGL 時的當掉不算進 GPU process 自己的次數**（最近的第 3 次就不再開）。不然網頁可以讓整個瀏覽器退回不用 GPU process。
+- **不需要像 Chrome 那樣，給 Khronos 的測試一個關掉它的開關**：我們的每一頁都是工具導覽過去的，算使用者自己去的。
+
+**做的時候改的設計**：原本照 Chrome 分「驅動說是誰造成的」。查了 ANGLE 的程式，它從來不說。它分得出的是另一種：驅動或 ANGLE 自己出錯時，只放棄一個 context，別的照常。所以現在是：
+
+- GPU 整個重置了（`Display::is_lost`）：換一個 GPU process，那時有 WebGL 的網站都記一次。
+- 只有一個 context 不見：只記那一個網站，別的網頁不受影響。第一版沒有分，任何一個 context 不見都會換掉整個 GPU process。
+
+**寫的過程中找到的**：shared worker 從第 4 段起就沒有 WebGL。只跑 shared worker 的 process，Browser 不給它通往 GPU process 的通道，因為以前 worker 不畫東西；之前的測試只有 dedicated worker 的。現在給了，也有測試（自己一個 commit）。
+
+**最後審查時找到的**：Browser 聽到「context 不見了」之後才聽到「GPU 重置了」的話，就不知道那時哪些網站有 WebGL，那一次不會記到任何網站。有兩種情形會這樣：Viz 自己的 device 先發現重置時，和 context 正在建的時候。改成先說重置、再說不見；前一種有測試，後一種要驅動剛好在那時放棄，只靠審查。
+
+**Khronos 的整套**（Radeon）：WebGL 1 過 971 頁裡的 968 頁，WebGL 2 過 2,865 頁裡的 2,860 頁，和這一步之前一樣，沒過的都在清單上。
+
+**mutation test**：58 條全部抓到。
+
+**測試**：`protocol`、`gl_angle`、`viz`、`webgl`、`renderer`、`browser` 全部過，`dom_js` 和 `shell` 的 WebGL 測試過；`gl_angle` 和 `viz` 的 WebGL 測試也用 lavapipe 跑過。新的測試在機器很忙時重複跑（`shell` 的 240 次、`viz` 的 60 次）都過。整個 workspace 的 clippy、`cargo fmt --check`、八個 `sanity.py` 通過。
+
+**fuzz**：`test.py browser fuzz` 的五個各跑 5 分鐘，都沒有找到問題。`renderer_to_gpu` 那一個輪到時正好碰上改到一半的程式、編不過，之後自己補跑。
+
+**花多少時間**（release，建一個 context 的中位數）：0.4–0.5 ms，和之前一樣；多問 Browser 一次在誤差裡。
+
+**沒有試的**：真的 GPU 重置（`docs/test-gaps.md`）。Windows 和 macOS 上，只有一個 context 不見的那幾種也還沒有跑過，等整份 RFC 做完時一起。

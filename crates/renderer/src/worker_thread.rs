@@ -98,6 +98,8 @@ struct WorkerCanvasLayout {
     text: Option<Option<layout::TextContext>>,
     /// What it draws WebGL with, if there is a GPU process.
     webgl: Option<WebGlOfThread>,
+    /// The local root whose page's it is; none if it is a shared worker, or one of its own.
+    local_root: Option<LocalFrameToken>,
 }
 
 impl WorkerCanvasLayout {
@@ -106,6 +108,7 @@ impl WorkerCanvasLayout {
         to_browser: BrowserSender,
         scheduler: Arc<MainThreadScheduler>,
         webgl: Option<WebGlOfThread>,
+        local_root: Option<LocalFrameToken>,
     ) -> Self {
         Self {
             fonts,
@@ -114,6 +117,7 @@ impl WorkerCanvasLayout {
             raster_cache: None,
             text: None,
             webgl,
+            local_root,
         }
     }
 }
@@ -225,7 +229,8 @@ impl dom_api::FrameLayout for WorkerCanvasLayout {
         wanted: webgl::Wanted,
     ) -> Result<(Box<dyn webgl::Gpu>, webgl::Created), webgl::NoContext> {
         let webgl = self.webgl.as_ref();
-        let (context, created) = webgl.ok_or(webgl::NoContext::NoGpu)?.create(wanted)?;
+        let webgl = webgl.ok_or(webgl::NoContext::NoGpu)?;
+        let (context, created) = webgl.create(wanted, self.local_root)?;
         Ok((Box::new(context), created))
     }
 
@@ -2157,6 +2162,7 @@ fn run(thread: WorkerThread) {
         fonts.clone(),
         to_browser.clone(),
         scheduler.clone(),
+        begin_frame.as_ref().map(|(local_root, _)| *local_root),
     );
     // Terminated before its engine was there to stop.
     if shared.stopping() {
@@ -2474,6 +2480,7 @@ fn run_shared(thread: SharedWorkerThread) {
         fonts.clone(),
         to_browser.clone(),
         scheduler.clone(),
+        None,
     );
     if shared.stopping() {
         return;
@@ -2952,6 +2959,7 @@ fn setup_worker_engine(
     fonts: WorkerFonts,
     to_browser: BrowserSender,
     scheduler: Arc<MainThreadScheduler>,
+    local_root: Option<LocalFrameToken>,
 ) -> (
     Box<dyn WorkerEngine>,
     Arc<crate::task_queue::PlatformTasksPosted>,
@@ -3001,7 +3009,7 @@ fn setup_worker_engine(
             ..Default::default()
         },
         canvas_layout: Some(Box::new(WorkerCanvasLayout::new(
-            fonts, to_browser, scheduler, webgl,
+            fonts, to_browser, scheduler, webgl, local_root,
         ))),
     });
     let script = engine.terminator();

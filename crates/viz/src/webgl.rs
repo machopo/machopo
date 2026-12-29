@@ -31,8 +31,10 @@ use std::time::Duration;
 
 use base::SequenceNumber;
 use gl_angle::{Display, Gpu};
+use protocol::LocalFrameToken;
 use protocol::gpu_channel::WebGlDrivers;
-use protocol::viz::ChildProcessId;
+use protocol::viz::{ChildProcessId, VizHostMsg, gpu_text};
+use protocol::webgl::{MAX_CONTEXTS, MAX_CONTEXTS_IN_ALL, WebGlAsk};
 #[cfg(target_os = "linux")]
 use viz_platform::linux::{SharedTextures, VulkanDriver, gpu_memory, vulkan_driver};
 #[cfg(target_os = "macos")]
@@ -59,16 +61,16 @@ pub(crate) const THREAD: &str = "WebGL";
 /// as a page may nest one, and Firefox found a thread's usual 2 MiB too little for it.
 const STACK_SIZE: usize = 4 * 1024 * 1024;
 
-/// How many contexts there may be in the process, and tasks that wait: Firefox has 1,000 in
-/// all. There is room in line for each, so that whoever lines up never waits.
-const PLACES: usize = 1024;
+/// How many contexts there may be in the process, and tasks that wait. There is room in line
+/// for each, so that whoever lines up never waits.
+const PLACES: usize = MAX_CONTEXTS_IN_ALL;
 
 /// How often it is seen whether the GPU has drawn what is presented, while there is nothing
 /// else to do. Viz looks as well, as it draws a frame.
 const LOOK_EVERY: Duration = Duration::from_millis(1);
 
 /// Something to be done with ANGLE, on its thread.
-type Task = Box<dyn FnOnce(&mut Display) + Send>;
+type Task = Box<dyn FnOnce(&mut Angle) + Send>;
 
 /// Who is in line for the thread.
 enum Turn {
@@ -159,6 +161,20 @@ struct Angle {
     /// By the numbers of their places.
     contexts: HashMap<u64, InAngle>,
     presented: OnTheGpu,
+    /// As if [`Display::is_lost`]: no test resets a GPU.
+    #[cfg(test)]
+    is_lost: bool,
+}
+
+impl Angle {
+    /// Whether the GPU was reset, as far as ANGLE has seen.
+    fn is_lost(&self) -> bool {
+        #[cfg(test)]
+        if self.is_lost {
+            return true;
+        }
+        self.display.is_lost()
+    }
 }
 
 /// What contexts presented and the GPU has yet to draw.
@@ -206,6 +222,31 @@ struct InAngle {
     sequence: Weak<Sequence>,
     /// The picture of its that is being read, of which more rows are to be told.
     read: Option<Arc<PromisedImage>>,
+    /// Till the context is gone.
+    allowed: Option<Allowed>,
+}
+
+/// What tells the browser something.
+type TellBrowser = Arc<dyn Fn(VizHostMsg) + Send + Sync>;
+
+/// That the browser lets a context be there, which hears once this is dropped that it is
+/// gone: if the process goes before, this context may be why.
+struct Allowed {
+    ask: WebGlAsk,
+    tell_browser: TellBrowser,
+}
+
+impl Allowed {
+    /// The driver gave the context up for what its page had it do.
+    fn broke(&self) {
+        (self.tell_browser)(VizHostMsg::WebGlBroke(self.ask));
+    }
+}
+
+impl Drop for Allowed {
+    fn drop(&mut self) {
+        (self.tell_browser)(VizHostMsg::WebGlGone(self.ask));
+    }
 }
 
 /// WebGL in this process: nothing till it is [opened](Self::open), and only the thread
@@ -213,7 +254,11 @@ struct InAngle {
 pub struct WebGl {
     images: Arc<GpuSharedImages>,
     to_viz: Arc<WebGlImages>,
-    says_it_opens: Arc<dyn Fn(bool) + Send + Sync>,
+    tell_browser: TellBrowser,
+    // Whose contexts the browser was asked for and hasn't answered yet, by the numbers of
+    // their places: they may be closed by then. Taken by the IO thread alone, which asks and
+    // hears the answers. Nothing is done or told while it is held.
+    asked: Mutex<HashMap<WebGlAsk, (ChildProcessId, Weak<Sequence>)>>,
     watched: WatchedThread,
     /// As much of the GPU's memory as a renderer process's contexts may have together, in
     /// bytes, once it is being opened.
@@ -228,18 +273,21 @@ pub struct WebGl {
 impl WebGl {
     /// To be drawn on the GPU that `images` are on, for the Viz that looks at what is given
     /// `to_viz`, by a thread that is in and out of its tasks as `watched` says.
-    /// `says_it_opens` is told before the driver is opened, and again once it is: whoever
-    /// hears of the process that it has gone then knows what it was doing.
+    /// `tell_browser` is told before the driver is opened, and again once it is: whoever
+    /// hears of the process that it has gone then knows what it was doing. It is asked for
+    /// each context, which is there once that is [answered](Self::answered), and told when the
+    /// GPU is reset.
     pub fn new(
         images: Arc<GpuSharedImages>,
         to_viz: Arc<WebGlImages>,
         watched: WatchedThread,
-        says_it_opens: impl Fn(bool) + Send + Sync + 'static,
+        tell_browser: impl Fn(VizHostMsg) + Send + Sync + 'static,
     ) -> Arc<Self> {
         let webgl = Arc::new(Self {
             images: Arc::clone(&images),
             to_viz,
-            says_it_opens: Arc::new(says_it_opens),
+            tell_browser: Arc::new(tell_browser),
+            asked: Mutex::default(),
             watched,
             memory_limit: OnceLock::new(),
             #[cfg(target_os = "macos")]
@@ -297,9 +345,58 @@ impl WebGl {
     /// wait. If there turns out to be none only as ANGLE is opened for it, it is dropped.
     pub fn post(&self, task: impl FnOnce(&mut Display) + Send + 'static) -> bool {
         self.line().is_some_and(|line| {
+            let task = |angle: &mut Angle| task(&mut angle.display);
             let place = line.place();
             place.is_some_and(|place| line.send(Turn::Task(Box::new(task), place)))
         })
+    }
+
+    /// Asks the browser whether there may be the context of `sequence`, for the page that
+    /// `process` has in this local root. Whether it is asked: not if too many of the process's
+    /// wait for their answers, which it may have closed since.
+    fn ask(&self, sequence: &Arc<Sequence>, local_root: Option<LocalFrameToken>) -> bool {
+        let Some(ask) = sequence.ask() else {
+            return false;
+        };
+        let process = sequence.process();
+        let mut asked = self.asked();
+        let its = asked.values().filter(|(other, _)| *other == process);
+        if its.count() >= MAX_CONTEXTS {
+            return false;
+        }
+        asked.insert(ask, (process, Arc::downgrade(sequence)));
+        drop(asked);
+        (self.tell_browser)(VizHostMsg::AsksForWebGl {
+            ask,
+            process,
+            local_root,
+        });
+        true
+    }
+
+    /// The browser says whether there may be the context that it was asked for. It hears of
+    /// each that there may be that it is gone, also if that was closed meanwhile.
+    pub fn answered(&self, ask: WebGlAsk, there_may_be: bool) {
+        let asked = self.asked().remove(&ask);
+        let allowed = there_may_be.then(|| Allowed {
+            ask,
+            tell_browser: Arc::clone(&self.tell_browser),
+        });
+        if let Some(sequence) = asked.and_then(|(_, its)| its.upgrade()) {
+            sequence.answered(allowed);
+        }
+    }
+
+    fn asked(&self) -> MutexGuard<'_, HashMap<WebGlAsk, (ChildProcessId, Weak<Sequence>)>> {
+        self.asked.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The GPU was reset, for `why`. ANGLE opens no other device where there is one that is
+    /// lost, and the sandbox has the driver's files out of reach: the browser starts another
+    /// process (as Chromium's GPU process ends itself then).
+    fn was_reset(&self, why: &str) {
+        tracing::warn!(why, "viz: WebGL can't go on in this process");
+        (self.tell_browser)(VizHostMsg::GpuFailed(gpu_text(why)));
     }
 
     fn memory_limit(&self) -> u64 {
@@ -327,7 +424,7 @@ impl WebGl {
         }
         let gpu = self.images.gpu().ok_or("there is no GPU".to_owned());
         let started = gpu.and_then(|gpu| {
-            let opening = Opening::begins(&self.says_it_opens);
+            let opening = Opening::begins(&self.tell_browser);
             let on = gpu_for_angle(&gpu, drivers)?;
             // Half of it, for the other pages and what draws the window: no one page may have
             // it all. Of a GPU that doesn't say how much it has, as much as there is.
@@ -345,18 +442,18 @@ fn there_is_none(why: &str) {
 }
 
 /// While it is there a driver may be being opened, which it says as it begins and ends.
-struct Opening(Arc<dyn Fn(bool) + Send + Sync>);
+struct Opening(TellBrowser);
 
 impl Opening {
-    fn begins(says: &Arc<dyn Fn(bool) + Send + Sync>) -> Self {
-        says(true);
-        Self(Arc::clone(says))
+    fn begins(tell_browser: &TellBrowser) -> Self {
+        tell_browser(VizHostMsg::OpensWebGl(true));
+        Self(Arc::clone(tell_browser))
     }
 }
 
 impl Drop for Opening {
     fn drop(&mut self) {
-        (self.0)(false);
+        (self.0)(VizHostMsg::OpensWebGl(false));
     }
 }
 
@@ -443,6 +540,8 @@ fn run(display: Display, to_do: &Receiver<Turn>, task: &crate::gpu_watchdog::Tas
         display,
         contexts: HashMap::new(),
         presented: OnTheGpu::default(),
+        #[cfg(test)]
+        is_lost: false,
     };
     let mut in_line = VecDeque::new();
     let next = |in_line: &mut VecDeque<_>, presented: &OnTheGpu| {
@@ -453,17 +552,12 @@ fn run(display: Display, to_do: &Receiver<Turn>, task: &crate::gpu_watchdog::Tas
         let again = match next {
             Turn::Context(turn) => turn.take(&mut angle).map(Turn::Context),
             Turn::Task(task, _place) => {
-                task(&mut angle.display);
+                task(&mut angle);
                 None
             }
             Turn::LoseAll(is_in_line) => {
                 is_in_line.store(false, Ordering::Release);
-                for its in std::mem::take(&mut angle.contexts).into_values() {
-                    drop(its.context);
-                    if let Some(sequence) = its.sequence.upgrade() {
-                        sequence.lose();
-                    }
-                }
+                contexts::lose_all(&mut angle);
                 None
             }
         };
@@ -490,21 +584,58 @@ pub(crate) mod tests {
     /// WebGL for the Viz that `images` are of, by the thread that has ANGLE: these tests'
     /// one, as a process has one. For who holds `drawing_tests::gpu`.
     pub(crate) fn webgl_for(images: Arc<GpuSharedImages>) -> Arc<WebGl> {
+        webgl_on(line(), images)
+    }
+
+    /// The same by the thread at the end of `line`, for a browser that lets each context be
+    /// there.
+    pub(super) fn webgl_on(line: Line, images: Arc<GpuSharedImages>) -> Arc<WebGl> {
+        let itself = Arc::new(OnceLock::<Weak<WebGl>>::new());
+        let asked = Arc::clone(&itself);
+        let webgl = new_on(line, images, move |msg| {
+            let webgl = asked.get().and_then(Weak::upgrade);
+            if let (Some(webgl), VizHostMsg::AsksForWebGl { ask, .. }) = (webgl, msg) {
+                webgl.answered(ask, true);
+            }
+        });
+        itself.set(Arc::downgrade(&webgl)).unwrap();
+        webgl
+    }
+
+    /// What [`webgl_for`] gives, for the browser that is told so.
+    pub(crate) fn webgl_that_asks(
+        images: Arc<GpuSharedImages>,
+        tell_browser: impl Fn(VizHostMsg) + Send + Sync + 'static,
+    ) -> Arc<WebGl> {
+        new_on(line(), images, tell_browser)
+    }
+
+    fn new_on(
+        line: Line,
+        images: Arc<GpuSharedImages>,
+        tell_browser: impl Fn(VizHostMsg) + Send + Sync + 'static,
+    ) -> Arc<WebGl> {
+        let watched = WatchedThread::default();
+        let webgl = WebGl::new(images, Arc::default(), watched, tell_browser);
+        #[cfg(target_os = "macos")]
+        webgl.drivers.set(WebGlDrivers::Any).unwrap();
+        assert!(webgl.line.set(Some(line)).is_ok());
+        webgl
+    }
+
+    /// The way to the thread that has these tests' ANGLE.
+    fn line() -> Line {
         // Not all of `WebGl`, which would hold on to Viz's device.
         static ANGLE: OnceLock<Line> = OnceLock::new();
-        let line = ANGLE.get_or_init(|| {
+        let line = || {
             let images = GpuSharedImages::new();
             let size = gfx::Size::new(1, 1);
             let _renderer = WgpuRenderer::offscreen(size, Arc::clone(&images)).unwrap();
             let webgl = WebGl::new(images, Arc::default(), WatchedThread::default(), |_| {});
             webgl.open(WebGlDrivers::Any);
             webgl.line().unwrap().clone()
-        });
-        let webgl = WebGl::new(images, Arc::default(), WatchedThread::default(), |_| {});
-        #[cfg(target_os = "macos")]
-        webgl.drivers.set(WebGlDrivers::Any).unwrap();
-        assert!(webgl.line.set(Some(line.clone())).is_ok());
-        webgl
+        };
+        ANGLE.get_or_init(line).clone()
     }
 
     /// What `task` gives, done on the thread that has ANGLE, as [`webgl_for`] says.
@@ -545,7 +676,10 @@ pub(crate) mod tests {
                 Arc::clone(&images),
                 Arc::default(),
                 watched.clone(),
-                move |opens| {
+                move |msg| {
+                    let VizHostMsg::OpensWebGl(opens) = msg else {
+                        panic!("{msg:?}")
+                    };
                     // That is an error once it is open.
                     let is_open = !opens && Display::open(Gpu::Any).is_err();
                     say.send((opens, is_open)).unwrap();

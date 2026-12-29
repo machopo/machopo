@@ -1419,6 +1419,19 @@ impl FrameTree {
         self.node(frame).map(|node| node.current.local_token)
     }
 
+    /// The URL of the page that a renderer has local root `local` of: of the one that takes
+    /// the main frame's place, if it is that one's and was sent it, though the renderer has
+    /// yet to say that it did.
+    pub(crate) fn page_url_at(&self, local: LocalFrameToken) -> Option<&str> {
+        let root = self.node(self.root)?;
+        let speculative = root.speculative.as_ref();
+        if speculative.is_some_and(|host| host.local_token == local) {
+            let mut sent = root.committing.iter().rev();
+            return Some(&sent.find(|sent| sent.local_token == local)?.url);
+        }
+        root.url.as_deref()
+    }
+
     /// The tree node currently bound to `local`, if any.
     pub fn node_of_local(&self, local: LocalFrameToken) -> Option<FrameTreeNodeId> {
         self.by_local.get(&local).copied()
@@ -4140,6 +4153,48 @@ mod tests {
         assert!(!tree.contains(child));
         assert_eq!(tree.pending_sandbox(root), sandbox);
         assert_eq!(tree.navigation(root).map(|nav| nav.id), Some(42));
+    }
+
+    /// Whoever asks from a local root is in the page there, of which the root's URL says what it
+    /// is: a page that takes the place of another may ask before it is heard that it did.
+    #[test]
+    fn whose_page_a_local_root_is_in() {
+        let (mut tree, root) = tree();
+        let [first, child_root, next] = [0, 1, 2].map(local);
+        assert_eq!(tree.page_url_at(first), None);
+        commit_at(&mut tree, root, 1, "https://a.example/");
+        let child = add(&mut tree, root, 1, "sub", false, SandboxFlags::NONE).unwrap();
+        commit_at(&mut tree, child, 2, "https://b.example/");
+        for local in [first, child_root] {
+            assert_eq!(tree.page_url_at(local), Some("https://a.example/"));
+        }
+        let _ = tree.set_speculative_host(root, FrameHost::detached_for_testing(2, next));
+        assert_eq!(tree.page_url_at(next), None, "it was sent nothing yet");
+        let mut commit = |local, id, url: &str| {
+            let origin = url::Url::parse(url).unwrap().origin();
+            tree.committing_on(
+                root,
+                local,
+                id,
+                url,
+                CommittedOrigin {
+                    origin,
+                    local: false,
+                },
+                SandboxFlags::NONE,
+                opener(CrossOriginOpenerPolicy::UnsafeNone),
+            );
+        };
+        commit(next, 3, "https://c.example/1");
+        commit(next, 4, "https://c.example/2");
+        commit(first, 5, "https://a.example/2");
+        assert_eq!(tree.page_url_at(next), Some("https://c.example/2"));
+        for local in [first, child_root] {
+            assert_eq!(tree.page_url_at(local), Some("https://a.example/"));
+        }
+        tree.did_commit_on(root, next, 4, "https://c.example/2")
+            .unwrap();
+        assert_eq!(tree.page_url_at(next), Some("https://c.example/2"));
     }
 
     /// Two-slot (`current` + `speculative`) lifecycle:

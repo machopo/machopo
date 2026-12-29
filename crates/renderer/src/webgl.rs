@@ -12,7 +12,6 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 
 use base::{AtomicSequenceNumber, SequenceNumber};
 use ipc::endpoint::Platform;
-use protocol::BoundedBigBuffer;
 use protocol::control_channel::SendError;
 use protocol::frame_sink_channel::VizChannel;
 use protocol::webgl::{
@@ -20,6 +19,7 @@ use protocol::webgl::{
     Question, SHOWN_ON_THE_WAY, ToWebGl, WebGlClientMsg, WebGlContextId, WebGlMsg, WebGlPictureId,
     on_the_way,
 };
+use protocol::{BoundedBigBuffer, LocalFrameToken};
 pub use webgl::{Loss, NoContext, Wanted};
 
 /// How many of the main thread draw at once: each has pictures and a state of its own, and
@@ -158,9 +158,14 @@ impl WebGlContexts {
 }
 
 impl WebGlOfThread {
-    /// One as it is `wanted`, and what its page is to know of it: once it is there. Not on
-    /// the IO thread, which hears of it.
-    pub fn create(&self, wanted: Wanted) -> Result<(WebGlContext, Created), NoContext> {
+    /// One as it is `wanted`, and what its page is to know of it: once it is there. It is for
+    /// the page in `local_root`, or for a shared worker, which is in none. Not on the IO
+    /// thread, which hears of it.
+    pub fn create(
+        &self,
+        wanted: Wanted,
+        local_root: Option<LocalFrameToken>,
+    ) -> Result<(WebGlContext, Created), NoContext> {
         let Self { all, thread } = self;
         let channel = all.channel.wait_for_webgl().ok_or(NoContext::NoGpu)?;
         let context = all.add(channel, wanted.may_take_place, thread);
@@ -169,9 +174,11 @@ impl WebGlOfThread {
             version: wanted.version,
             size: wanted.size,
             buffer: wanted.buffer,
+            local_root,
         };
         match context.wait_for_answer(create) {
             Some(Answer::Created(created)) => Ok((context, *created)),
+            None if context.is_blocked() => Err(NoContext::Blocked),
             other => {
                 tracing::warn!(context = ?context.opened, ?other, "it wasn't made");
                 Err(NoContext::Failed)
@@ -324,6 +331,8 @@ struct State {
     asked: Asked,
     read: Read,
     loss: Option<Loss>,
+    /// There never was one, as its site has none for now.
+    is_blocked: bool,
     /// The thread that draws with it is to end, and waits no more.
     is_ended: bool,
     /// Nobody draws with it any more, but somebody has what it presented.
@@ -364,7 +373,8 @@ impl Context {
             // One to nothing that was asked is forgotten with the next question.
             WebGlClientMsg::Answer(answer) => state.asked = Asked::Answered(answer),
             WebGlClientMsg::Presented(rows) => state.read = Read::Told(rows),
-            WebGlClientMsg::Lost => {
+            WebGlClientMsg::Lost | WebGlClientMsg::Blocked => {
+                state.is_blocked = msg == WebGlClientMsg::Blocked;
                 drop(state);
                 return self.lose(Loss::Gpu);
             }
@@ -509,6 +519,11 @@ impl WebGlContext {
     pub fn loss(&self) -> Option<Loss> {
         let state = self.opened.context.state();
         state.loss.or(state.is_ended.then_some(Loss::Gpu))
+    }
+
+    /// Whether there never was one, as its site has none for now.
+    fn is_blocked(&self) -> bool {
+        self.opened.context.state().is_blocked
     }
 
     /// Has it do what `batch` says ([`protocol::webgl::push`] writes it), after what it
@@ -738,7 +753,7 @@ mod tests {
 
         fn create_of(&self, thread: &WebGlOfThread) -> WebGlContext {
             let made = self.answering(
-                || thread.create(WANTED),
+                || thread.create(WANTED, None),
                 |mut asked| {
                     if asked.msg == WebGlMsg::Close {
                         // Another gives way.
@@ -751,6 +766,7 @@ mod tests {
                             version,
                             size: SIZE,
                             buffer: BUFFER,
+                            local_root: None,
                         }
                     );
                     self.answers(asked.context, Answer::Created(Box::new(CREATED)));
@@ -812,7 +828,7 @@ mod tests {
         assert_eq!(other.loss(), None);
         // One that says something else than that it was made is of no use.
         let made = gpu.answering(
-            || gpu.main.create(WANTED),
+            || gpu.main.create(WANTED, None),
             |asked| gpu.answers(asked.context, Answer::Error(0)),
         );
         assert_eq!(made.err(), Some(NoContext::Failed));
@@ -1015,7 +1031,7 @@ mod tests {
             may_take_place: false,
             ..WANTED
         };
-        assert_eq!(gpu.main.create(polite).err(), Some(NoContext::Failed));
+        assert_eq!(gpu.main.create(polite, None).err(), Some(NoContext::Failed));
         assert!(gpu.sent.try_recv().is_err());
         let another = gpu.create();
         let is_there = |id| gpu.contexts.0.state().contexts.contains_key(&id);
@@ -1027,6 +1043,33 @@ mod tests {
         all.remove(1);
         assert!(gpu.sent.try_recv().is_err(), "it was closed");
         assert!(is_there(another.opened.context.id), "in its place");
+    }
+
+    /// The browser hears whose it is to be, and may say that there is none for its site: that is
+    /// told, and there may be another.
+    #[test]
+    fn a_page_may_have_none() {
+        let gpu = Gpu::new();
+        let page = Some(LocalFrameToken([5; 16]));
+        let mut its = None;
+        let none = gpu.answering(
+            || gpu.main.create(WANTED, page),
+            |asked| {
+                let WebGlMsg::Create { local_root, .. } = asked.msg else {
+                    panic!("{asked:?}")
+                };
+                assert_eq!(local_root, page);
+                its = Some(asked.context);
+                gpu.says(asked.context, WebGlClientMsg::Blocked);
+            },
+        );
+        assert_eq!(none.err(), Some(NoContext::Blocked));
+        let closed = ToWebGl {
+            context: its.unwrap(),
+            msg: WebGlMsg::Close,
+        };
+        assert_eq!(gpu.next(), closed);
+        gpu.create();
     }
 
     /// Nor does it take the place of one that draws.
@@ -1043,7 +1086,7 @@ mod tests {
             may_take_place: false,
             ..WANTED
         };
-        assert_eq!(worker.create(polite).err(), Some(NoContext::Failed));
+        assert_eq!(worker.create(polite, None).err(), Some(NoContext::Failed));
         let _presented = webgl::Gpu::presented(&all[0]);
         assert!(heard.try_recv().is_err());
         all.remove(0);
@@ -1078,7 +1121,7 @@ mod tests {
         gpu.says(context.opened.context.id, WebGlClientMsg::Lost);
         assert_eq!(context.loss(), None);
         *gpu.channel.lock().unwrap() = None;
-        let none = gpu.main.create(WANTED);
+        let none = gpu.main.create(WANTED, None);
         assert_eq!(none.err(), Some(NoContext::NoGpu));
         assert!(gpu.sent.try_recv().is_err());
     }
@@ -1101,7 +1144,7 @@ mod tests {
         let another = gpu.create();
         assert!(contexts[2..].iter().all(|context| context.loss().is_none()));
         let made = gpu.answering(
-            || gpu.main.create(WANTED).unwrap(),
+            || gpu.main.create(WANTED, None).unwrap(),
             |closed| {
                 let id = contexts[3].opened.context.id;
                 assert_eq!((closed.context, closed.msg), (id, WebGlMsg::Close));
@@ -1160,12 +1203,12 @@ mod tests {
         let error = gpu.answering(|| context.ask(Question::Error), |_| waits.end());
         assert_eq!(error, None);
         assert_eq!((context.loss(), of_main.loss()), (Some(Loss::Gpu), None));
-        assert_eq!(worker.create(WANTED).err(), Some(NoContext::Failed));
+        assert_eq!(worker.create(WANTED, None).err(), Some(NoContext::Failed));
         assert!(gpu.sent.try_recv().is_err());
         // Also for one that has yet to be made.
         let worker = gpu.contexts.of_worker(no_news());
         let waits = worker.waits();
-        let made = gpu.answering(|| worker.create(WANTED), |_| waits.end());
+        let made = gpu.answering(|| worker.create(WANTED, None), |_| waits.end());
         assert_eq!(made.err(), Some(NoContext::Failed));
         assert_eq!(gpu.next().msg, WebGlMsg::Close);
     }
@@ -1192,7 +1235,7 @@ mod tests {
             ..WANTED
         };
         for thread in [&main, &worker, &worker] {
-            let none = thread.create(polite);
+            let none = thread.create(polite, None);
             assert_eq!(none.err(), Some(NoContext::Failed));
         }
         assert!(heard().is_empty() && gpu.sent.try_recv().is_err());
@@ -1224,7 +1267,7 @@ mod tests {
         let (tell, told) = unbounded();
         let sent = gpu.sent.clone();
         let news = Arc::new(move || tell.send(sent.len()).unwrap());
-        let none = gpu.contexts.of_worker(news).create(WANTED);
+        let none = gpu.contexts.of_worker(news).create(WANTED, None);
         assert_eq!(none.err(), Some(NoContext::Failed));
         assert!(gpu.sent.try_recv().is_err(), "it isn't even asked for");
         contexts.pop();
@@ -1232,7 +1275,7 @@ mod tests {
         assert_eq!(told.try_iter().collect::<Vec<_>>(), [1]);
         assert_eq!(gpu.next().msg, WebGlMsg::Close);
         let made = gpu.answering(
-            || gpu.main.create(WANTED),
+            || gpu.main.create(WANTED, None),
             |asked| gpu.says(asked.context, WebGlClientMsg::Lost),
         );
         assert_eq!(made.err(), Some(NoContext::Failed));

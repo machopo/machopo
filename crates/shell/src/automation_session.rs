@@ -2097,6 +2097,7 @@ impl AutomationSession {
             | ContentsEvent::IdleFrameFailed
             | ContentsEvent::HitTestRegions(_)
             | ContentsEvent::Gpu(_)
+            | ContentsEvent::AsksForWebGl { .. }
             | ContentsEvent::ReadClipboard { .. }
             | ContentsEvent::WriteClipboard { .. }
             | ContentsEvent::TextInputStateChanged(_)

@@ -1110,6 +1110,19 @@ impl SharedWorkerService {
         self.workers.keys().copied().collect()
     }
 
+    /// The host of the pages whose shared workers `renderer` has: those of one origin at most
+    /// ([`WorkerProcessKey`]), and none has no name. `None` if it has no shared worker.
+    pub(crate) fn host_of_pages(&self, renderer: RendererId) -> Option<String> {
+        let mut workers = self.workers.values();
+        let its = workers.find(|worker| worker.renderer() == Some(renderer))?;
+        let origin = its.key.as_ref().map(|key| key.storage_key.origin());
+        let host = match origin {
+            Some(url::Origin::Tuple(_, host, _)) => host.to_string(),
+            Some(url::Origin::Opaque(_)) | None => String::new(),
+        };
+        Some(host)
+    }
+
     #[cfg(test)]
     pub(crate) fn renderer_for_testing(&self, token: SharedWorkerToken) -> Option<RendererId> {
         self.workers
@@ -2275,6 +2288,46 @@ mod tests {
         );
         assert!(p.ports().route(|r| r.post(r1, staying, Default::default())));
 
+        p.close();
+    }
+
+    /// WebGL in a shared worker counts for the site of its pages, whatever their tabs are.
+    #[test]
+    fn a_workers_webgl_is_its_pages_sites() {
+        let mut f = Fixture::new();
+        let p = f.partition.clone();
+        let (r1, root1, l1) = f.add_client(&p, "https://a.test/");
+        for (n, script) in [(1, "https://a.test/sw.js"), (2, "data:,1")] {
+            let (port, _) = f.export_port(&p, r1, n);
+            f.connect(
+                &p,
+                r1,
+                root1,
+                l1,
+                1,
+                script,
+                "",
+                false,
+                CredentialsMode::SameOrigin,
+                port,
+            )
+            .unwrap();
+            let token = f.only_worker_token();
+            assert_eq!(f.hosts.webgl_site_of_shared_workers(r1), None);
+            f.hosts.on_shared_worker_script_fetched(
+                token,
+                js_response(script, "onconnect = () => {};", None),
+                None,
+            );
+            let its = f.hosts.shared_worker_renderer_for_testing(token).unwrap();
+            let site = f.hosts.webgl_site_of_shared_workers(its);
+            assert_eq!(site.as_deref(), Some("a.test"));
+            f.hosts.handle_process_message(
+                its,
+                &RendererHostMsg::SharedWorkerScriptFailed { worker: token },
+            );
+            assert_eq!(f.hosts.webgl_site_of_shared_workers(its), None);
+        }
         p.close();
     }
 

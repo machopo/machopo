@@ -68,3 +68,25 @@ fn a_number_of_anothers_is_an_error() {
         assert!(read(&mut gl).iter().all(|pixel| *pixel == BLUE));
     });
 }
+
+/// One that is lost alone draws nothing any more, and the others go on: the GPU is there.
+#[test]
+fn one_that_is_lost_leaves_the_others() {
+    with_angle(|display| {
+        assert!(!display.is_lost());
+        let new = || display.create_context(WebGl::One).unwrap();
+        let (mut lost, mut other) = (new(), new());
+        let mut gl = display.make_current(&mut lost).unwrap();
+        let (right, unknown) = (gl::GL_NO_ERROR, gl::GL_UNKNOWN_CONTEXT_RESET_EXT);
+        gl.lose_context(unknown, unknown);
+        assert_eq!(gl.get_graphics_reset_status(), right, "it isn't open yet");
+        gl.request_extension(c"GL_CHROMIUM_lose_context");
+        gl.lose_context(unknown, unknown);
+        assert_eq!(gl.get_graphics_reset_status(), unknown);
+        assert!(!display.is_lost());
+        let mut gl = display.make_current(&mut other).unwrap();
+        gl.clear_color(0.0, 1.0, 0.0, 1.0);
+        assert_eq!(gl.get_error(), right);
+        assert_eq!(gl.get_graphics_reset_status(), right);
+    });
+}

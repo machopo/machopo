@@ -179,7 +179,8 @@ A 的兩個地方要小心：
 
 - Chromium 算的是那時有 WebGL 的每一個網站（GPU process 沒了，不知道是誰），或驅動說是它的 context 造成重置的那一個（`gpu_host_impl.cc`）；使用者自己重新整理或輸入網址時，那個網站就又可以了（`web_contents_impl.cc`）。
 - `webglcontextlost` 有 `preventDefault()` 的才會還給它；Chromium 每 1 秒試一次。
-- 現在 GPU process 當掉三次（5 分鐘原諒一次），Viz 就退回 Browser 的 process。WebGL 弄壞的不該算在裡面，不然網頁可以故意讓它發生。
+- GPU process 當掉三次（5 分鐘原諒一次），Viz 就退回 Browser 的 process。WebGL 弄壞的不算在裡面，不然網頁可以故意讓它發生。
+- ANGLE 從來不說重置是誰造成的：Vulkan、Metal 的後端都只會說「不知道」（`ContextVk::getResetStatus`、`ContextMtl::getResetStatus`），Chromium 收到時也就不分。它分得出的是另一件事：驅動或 ANGLE 自己出錯、記憶體配置失敗時，只有那個 context 不見，別的照常（`ErrorSet::handleError`）；Metal 上 GPU 做到一半失敗也是這樣，因為 Metal 沒有整個 device 不見這回事。
 
 ## GPU 記憶體的上限
 

@@ -1025,10 +1025,12 @@ where
                         VizMsg::Display(DisplayMsg::Shutdown) => break 'run,
                         // Checked as they were taken: a renderer process's
                         // message is taken as its sink's, a grant or an ack
-                        // kept.
+                        // kept. WebGL isn't drawn here: what asked for it has
+                        // the answer already.
                         VizMsg::FrameSinkFrom(..)
                         | VizMsg::RetiredAckFrom(..)
-                        | VizMsg::Grant(..) => {}
+                        | VizMsg::Grant(..)
+                        | VizMsg::AnswersWebGl(..) => {}
                         VizMsg::RegisterFrameSinkId(sink, process, client) => {
                             core.add_frame_sink(sink, process);
                             clients.insert(sink, client.clone());
@@ -1303,7 +1305,10 @@ mod tests {
                     | VizHostMsg::CaLayerParams(_)
                     | VizHostMsg::NeedsVSync(_)
                     | VizHostMsg::DecodesVideos(_)
-                    | VizHostMsg::OpensWebGl(_) => hearing.others.lock().unwrap().clone(),
+                    | VizHostMsg::OpensWebGl(_)
+                    | VizHostMsg::AsksForWebGl { .. }
+                    | VizHostMsg::WebGlBroke(_)
+                    | VizHostMsg::WebGlGone(_) => hearing.others.lock().unwrap().clone(),
                 };
                 if let Some(listener) = listener {
                     listener(msg);

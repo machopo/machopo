@@ -194,6 +194,14 @@ impl<P: Platform> Handler<P> for GpuChannel<P> {
             to_gpu::VIZ => {
                 let msg = message.decode::<ToGpu>()?;
                 let _span = trace_event::trace_event!("GpuChannel::OnMessage");
+                if let ToGpu::AnswersWebGl(ask, there_may_be) = msg {
+                    // Not Viz's thread's to hear: what asked is this one's.
+                    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+                    if let Some(webgl) = &self.webgl {
+                        webgl.answered(ask, there_may_be);
+                    }
+                    return Ok(());
+                }
                 let granted = match &msg {
                     ToGpu::Grant(process, grant) => Some((*process, *grant)),
                     _ => None,
@@ -929,19 +937,19 @@ pub fn run_gpu_process(
     let (webgl, webgl_watched) = {
         let to_browser = link.clone();
         let webgl_watched = watched();
-        let says_it_opens = move |opens| {
+        let tell_browser = move |msg| {
             send_on(
                 &to_browser,
                 to_browser::HOST,
-                &VizHostMsg::OpensWebGl(opens),
-                "whether WebGL's driver is being opened after the channel",
+                &msg,
+                "what WebGL tells the browser after the channel",
             );
         };
         let webgl = WebGl::new(
             Arc::clone(&images),
             Arc::clone(&promised),
             webgl_watched.clone(),
-            says_it_opens,
+            tell_browser,
         );
         (webgl, webgl_watched)
     };
@@ -1347,7 +1355,7 @@ mod tests {
         }
     }
 
-    fn next(heard: &Receiver<Heard>) -> Heard {
+    fn next<T>(heard: &Receiver<T>) -> T {
         heard.recv_timeout(TIMEOUT).expect("heard in time")
     }
 
@@ -1843,7 +1851,10 @@ mod tests {
         let images = GpuSharedImages::new();
         let size = gfx::Size::new(4, 4);
         let _renderer = WgpuRenderer::offscreen(size, Arc::clone(&images)).unwrap();
-        let webgl = crate::webgl::tests::webgl_for(Arc::clone(&images));
+        let (ask, asks) = unbounded();
+        let webgl = crate::webgl::tests::webgl_that_asks(Arc::clone(&images), move |msg| {
+            ask.send(msg).unwrap();
+        });
         let without = Arc::strong_count(&images);
         let gpu = Gpu::serving(BesideViz {
             webgl: Some(webgl),
@@ -1860,14 +1871,28 @@ mod tests {
             version: WebGlVersion::One,
             size,
             buffer: Default::default(),
+            local_root: None,
         };
+        // What Viz's thread doesn't hear of.
+        let answers = |there_may_be| {
+            let VizHostMsg::AsksForWebGl { ask, process, .. } = next(&asks) else {
+                panic!("the browser is asked")
+            };
+            assert_eq!(process, PROCESS);
+            let answer = ToGpu::AnswersWebGl(ask, there_may_be);
+            gpu.browser.send(to_gpu::VIZ, &answer).unwrap();
+            ask
+        };
+        let is_gone = |ask| assert_eq!(next(&asks), VizHostMsg::WebGlGone(ask));
         let create = |renderer: &Link<Local>, heard: &Receiver<Heard>| {
             send(renderer, create_msg());
+            let ask = answers(true);
             let Heard::WebGl(FromWebGl { context, msg }) = next(heard) else {
                 panic!("the context says that it is there")
             };
             assert_eq!(context, WebGlContextId(1));
             assert!(matches!(msg, WebGlClientMsg::Answer(Answer::Created(_))));
+            ask
         };
         let none_is_left = || {
             let deadline = Instant::now() + TIMEOUT;
@@ -1884,17 +1909,27 @@ mod tests {
         };
         let refused = VizHostMsg::BadMessage(PROCESS, FrameSinkBadMessage::WebGl);
         let (renderer, heard) = gpu.renderer(PROCESS, true, None);
-        create(&renderer, &heard);
+        send(&renderer, create_msg());
+        answers(false);
+        let not_allowed = FromWebGl {
+            context: WebGlContextId(1),
+            msg: WebGlClientMsg::Blocked,
+        };
+        assert_eq!(next(&heard), Heard::WebGl(not_allowed));
+        send(&renderer, WebGlMsg::Close);
+        let ask = create(&renderer, &heard);
         renderer.close();
         channel_gone();
         none_is_left();
+        is_gone(ask);
         assert!(gpu.heard.try_recv().is_err(), "it did nothing wrong");
 
         // Two of one number.
         let (renderer, heard) = gpu.renderer(PROCESS, true, None);
-        create(&renderer, &heard);
+        let ask = create(&renderer, &heard);
         send(&renderer, create_msg());
         channel_gone();
+        is_gone(ask);
         assert_eq!(next(&gpu.heard), Heard::Host(refused.clone()));
         none_is_left();
 

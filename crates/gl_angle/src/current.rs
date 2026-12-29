@@ -264,12 +264,16 @@ impl<'a> Current<'a> {
         generate_mipmap(target: u32) = glGenerateMipmap;
         /// One of the errors since the last time, or `GL_NO_ERROR`.
         get_error() -> u32 = glGetError;
-        /// Whether the GPU was reset, and by whom: then the context is lost, and
-        /// this isn't `GL_NO_ERROR`.
+        /// Whether the context is lost: then this isn't `GL_NO_ERROR`. ANGLE knows of none who
+        /// it was: the GPU was reset ([`Display::is_lost`]), or what this one had it do went
+        /// wrong, and the others go on.
         get_graphics_reset_status() -> u32 = glGetGraphicsResetStatusEXT;
         hint(target: u32, mode: u32) = glHint;
         line_width(width: f32) = glLineWidth;
         link_program(program: u32) = glLinkProgram;
+        /// `GL_CHROMIUM_lose_context`'s: the context is lost as if its status had become
+        /// `current`. `other` is for those that share with it, of which there are none.
+        lose_context(current: u32, other: u32) = glLoseContextCHROMIUM;
         pause_transform_feedback() = glPauseTransformFeedback;
         /// What is drawn after it has what was stored before it.
         pixel_local_storage_barrier() = glPixelLocalStorageBarrierANGLE;

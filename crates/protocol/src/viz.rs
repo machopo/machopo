@@ -11,7 +11,8 @@ use crate::bounded::{checked_add, checked_mul, varint_max_len};
 use crate::control_channel::{ChannelLink, SendError, send_over, to_browser};
 use crate::frame_sink_channel::VizChannel;
 use crate::message_name::Named;
-use crate::{BigBuffer, MaxWireLen};
+use crate::webgl::WebGlAsk;
+use crate::{BigBuffer, LocalFrameToken, MaxWireLen};
 use base::numerics::saturated_cast;
 use gfx::{Color, RRectF, RectF, Size, Transform, Vector2dF};
 use serde::{Deserialize, Serialize};
@@ -1797,6 +1798,24 @@ pub enum VizHostMsg {
     /// it says what it draws with, or on macOS once a page draws. If the process ends in
     /// between, that may be why.
     OpensWebGl(bool),
+    /// A renderer process wants a WebGL context for the page that it says it has in this local
+    /// root, or for a shared worker of its (`WebGlMsg::Create`). There is none till the browser
+    /// answers ([`VizMsg::AnswersWebGl`]), which knows what site that is and whether it keeps
+    /// breaking the GPU: a renderer isn't asked, as it may be the page's. Of a renderer process,
+    /// no more of them wait for their answers than it may have contexts.
+    /// @boundary size=fixed; reply=VizMsg::AnswersWebGl; retain=webgl-context; auth=gpu-process
+    AsksForWebGl {
+        ask: WebGlAsk,
+        process: ChildProcessId,
+        local_root: Option<LocalFrameToken>,
+    },
+    /// The driver gave up the WebGL context that there might be by the answer to this ask, for
+    /// what its page had it do, and goes on with the others: it is gone next. The browser
+    /// ignores one that it knows nothing of.
+    WebGlBroke(WebGlAsk),
+    /// Nothing is drawn any more with a context that the browser said there may be, or never
+    /// was: said once of each.
+    WebGlGone(WebGlAsk),
 }
 
 /// The number of a Core Animation context (macOS's `CAContextID`,
@@ -1969,6 +1988,9 @@ pub enum VizMsg {
     RetiredAckFrom(ChildProcessId, u64),
     /// What the browser lets a renderer process do, or no longer.
     Grant(ChildProcessId, SinkGrant),
+    /// Whether there may be the WebGL context that the GPU process asked for
+    /// ([`VizHostMsg::AsksForWebGl`]): once for each.
+    AnswersWebGl(WebGlAsk, bool),
     Display(DisplayMsg),
     /// `HostFrameSinkManager::RegisterFrameSinkId`, from the browser: a new
     /// client (a tab's renderer) may submit frames for this sink and ask
