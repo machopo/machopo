@@ -73,7 +73,7 @@
   /* Backgrounds: a gradient card, and an avatar whose image covers it, cut
      to a circle. */
   .backgrounds { display: flex; gap: 12px; margin-top: 16px; }
-  #canvas-demo, #canvas-paths, #canvas-text, #canvas-styles { display: block; margin-top: 16px; border: 1px solid #ccc; border-radius: 8px; }
+  #canvas-demo, #canvas-paths, #canvas-text, #canvas-styles, #webgl-canvas { display: block; margin-top: 16px; border: 1px solid #ccc; border-radius: 8px; }
   #canvas-copy-img { display: block; }
   #ro-box { margin-top: 16px; padding: 8px; height: 20px; border: 2px solid #1a73e8; border-radius: 8px; }
   #io-list { margin-top: 16px; height: 100px; overflow: auto; border: 2px solid #1a73e8; border-radius: 8px; }
@@ -767,6 +767,132 @@
     <p><span id="canvas-copy" class="button" onclick="copyStyles()">Copy as image</span>
        <span id="canvas-copy-note">Not copied yet.</span> <span id="canvas-copy-size"></span></p>
     <img id="canvas-copy-img" alt="">
+    <p class="layer-note">WebGL: a cube that the GPU draws, each face a texture made of the
+       canvas above. "Spin" turns it a little each <code>requestAnimationFrame</code>, "Stop"
+       leaves it; a click on the cube has it turn the other way. "Lose the context" takes away
+       all that the GPU has for it (<code>WEBGL_lose_context</code>), as a driver that fails
+       does, and half a second later the page has a context again: it makes everything anew, and
+       the cube goes on from where it was.</p>
+    <canvas id="webgl-canvas" width="240" height="160"></canvas>
+    <p><span id="webgl-spin" class="button">Spin</span>
+       <span id="webgl-lose" class="button">Lose the context</span>
+       <span id="webgl-note">Not drawn yet.</span></p>
+    <script>
+      // The GPU's driver is asked for WebGL only once somebody wants the cube.
+      (() => {
+        const canvas = document.getElementById("webgl-canvas");
+        const spin = document.getElementById("webgl-spin");
+        const note = document.getElementById("webgl-note");
+        const VERTEX = `#version 300 es
+          uniform float angle;
+          out vec2 at;
+          out float light;
+          void main() {
+            const vec2 corners[6] = vec2[](
+              vec2(-1, -1), vec2(1, -1), vec2(1, 1), vec2(-1, -1), vec2(1, 1), vec2(-1, 1));
+            // Six faces of two triangles: one each way along x, y and z.
+            int face = gl_VertexID / 6;
+            float side = face < 3 ? 1.0 : -1.0;
+            vec2 corner = corners[gl_VertexID % 6];
+            vec3 position = vec3(corner.x * side, corner.y, side);
+            vec3 normal = vec3(0, 0, side);
+            for (int i = 0; i < face % 3; i++) { position = position.yzx; normal = normal.yzx; }
+            float c = cos(angle), s = sin(angle);
+            mat3 turn = mat3(1, 0, 0, 0, 0.88, 0.48, 0, -0.48, 0.88) * mat3(c, 0, -s, 0, 1, 0, s, 0, c);
+            position = turn * position;
+            light = 0.4 + 0.6 * max(dot(turn * normal, vec3(0.36, 0.48, 0.8)), 0.0);
+            at = corner * 0.5 + 0.5;
+            // The canvas is three wide to two high; what is nearer is larger.
+            gl_Position = vec4(position.x / 1.5, position.y, -position.z * 0.3, 2.6 - position.z * 0.3);
+          }`;
+        const FRAGMENT = `#version 300 es
+          precision mediump float;
+          uniform sampler2D tile;
+          in vec2 at;
+          in float light;
+          out vec4 color;
+          void main() { color = vec4(texture(tile, at).rgb * light, 1); }`;
+        let gl, angle, turned = 0.6, way = 1, last = 0, frame = 0, spun = false, lost = 0;
+
+        // All that the context has: made again when there is another.
+        function make() {
+          const program = gl.createProgram();
+          for (const [kind, source] of [[gl.VERTEX_SHADER, VERTEX], [gl.FRAGMENT_SHADER, FRAGMENT]]) {
+            const shader = gl.createShader(kind);
+            gl.shaderSource(shader, source);
+            gl.compileShader(shader);
+            gl.attachShader(program, shader);
+          }
+          gl.linkProgram(program);
+          gl.useProgram(program);
+          angle = gl.getUniformLocation(program, "angle");
+          gl.bindTexture(gl.TEXTURE_2D, gl.createTexture());
+          gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE,
+                        document.getElementById("canvas-styles"));
+          gl.generateMipmap(gl.TEXTURE_2D);
+          gl.enable(gl.DEPTH_TEST);
+          gl.clearColor(0.91, 0.93, 0.97, 1);
+        }
+
+        function draw() {
+          gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+          gl.uniform1f(angle, turned);
+          gl.drawArrays(gl.TRIANGLES, 0, 36);
+        }
+
+        function step(now) {
+          turned += way * Math.min(now - last, 50) / 1000;
+          last = now;
+          draw();
+          frame = requestAnimationFrame(step);
+        }
+
+        function spins(does) {
+          cancelAnimationFrame(frame);
+          frame = 0;
+          if (does) {
+            last = performance.now();
+            frame = requestAnimationFrame(step);
+          }
+          spin.textContent = does ? "Stop" : "Spin";
+          note.textContent = does ? "It spins." : "It stands still.";
+        }
+
+        spin.addEventListener("click", () => {
+          if (!gl) {
+            gl = canvas.getContext("webgl2");
+            if (!gl) {
+              note.textContent = "There is no WebGL here.";
+              return;
+            }
+            make();
+          }
+          if (!gl.isContextLost()) spins(!frame);
+        });
+        canvas.addEventListener("click", () => { way = -way; });
+        document.getElementById("webgl-lose").addEventListener("click", () => {
+          const extension = gl?.getExtension("WEBGL_lose_context");
+          if (!extension || gl.isContextLost()) return;
+          extension.loseContext();
+          setTimeout(() => extension.restoreContext(), 500);
+        });
+        canvas.addEventListener("webglcontextlost", event => {
+          // The page can go on with another.
+          event.preventDefault();
+          spun = frame !== 0;
+          cancelAnimationFrame(frame);
+          frame = 0;
+          note.textContent = "The context is lost.";
+        });
+        canvas.addEventListener("webglcontextrestored", () => {
+          make();
+          draw();
+          spins(spun);
+          lost += 1;
+          note.textContent += ` The context is back (${lost}).`;
+        });
+      })();
+    </script>
     <p class="layer-note">A <code>ResizeObserver</code> watches the box below, as wide as the
        page: the note says the size of its content box the observer was last given, in the
        frame that lays it out, before it is painted. Resize the window and the note follows.

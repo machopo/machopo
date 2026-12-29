@@ -39,7 +39,7 @@
 | 5d 影片在 GPU 上直接變成 texture | 完成（macOS 和 Windows 的還沒有跑過） | 2026-12-29 |
 | 5e 量效能：看不到的 canvas 變慢、上傳少複製一次、啟動 | 完成 | 2026-12-29 |
 | 5f Windows 和解影片的共用 device；Khronos 的整套在 Windows 和 macOS 上 | | |
-| 5g 預設打開：WPT 的清單、情境、`about:demo`、文件，整段的檢查 | | |
+| 5g 預設打開：WPT 的清單、情境、`about:demo`、文件，整段的檢查 | 完成（Linux） | 2026-12-29 |
 
 ## 驗收
 
@@ -847,3 +847,56 @@ release、headless，輪流各 12 次的中位數，第一個畫面：
 **mutation test**：8 條全部抓到。第一次 kernel 沒說驅動名字的那一條沒抓到，補了 `a_gpu_whose_driver_the_kernel_doesnt_say_is_one_all_the_same`。
 
 **測試**：`shell` 的 `gpu_sandbox` 和 WebGL 測試過，clippy、`cargo fmt --check`、八個 `sanity.py` 通過。
+
+### 5g：預設打開（2026-12-29，同一台）
+
+`--webgl` 的預設從 `off` 改成 `gpu`。merge 回 `main` 之前還要做完 5f（決定 16，和 RFC 0273 的決定 16）。
+
+**WPT**：`webgl/` 整個、`html/canvas/offscreen/manual` 和 `imagebitmap` 裡用 WebGL 的、`canvas-webgl-translate-in-animation` 加進 `tests/wpt/include.txt`；跑 WPT 時帶 `--webgl=any`，沒有顯示卡的機器也一樣。沒過的只有 2h 的表裡不做的（`label`、`drawingBufferFormat`、`drawingBufferStorage()`、`drawingBufferToneMapping()`）和測試自己重複的成員。Radeon 和 lavapipe 上的結果相同。`paint-timing/first-contentful-canvas-webgl2` 沒有加：它要 Paint Timing，我們沒有。
+
+**情境**：
+
+- `demo-webgl`：`about:demo` 多了一個 WebGL 2 畫的方塊，六面貼著上面那個 2D canvas。轉、停、網頁自己弄掉 context、`about:gpucrash` 換掉 GPU process，之後都接著畫。
+- `webgl`：兩個網站的兩個分頁，每頁有三張一直畫的 canvas（頁面、worker、別的網站的 iframe）。看得到的會動，背景的不畫，切回來接著畫。
+- 「DOM 和 canvas 同一個 frame 換」由 `shell` 的 `a_page_changes_with_what_it_draws` 守：情境只比得出有沒有變，比不出兩個顏色一不一樣。
+
+**watchdog**：`shell` 的 `a_page_that_keeps_the_gpu_busy_is_ended_by_the_watchdog`。網頁畫 100 次 4096×4096 的重 shader，watchdog 2 秒後說卡住的是 `WebGL`，換一個 GPU process，網頁再畫得出來。只在 lavapipe 上、用一個核心跑：在真的顯示卡上可能帶走整個桌面。同時 20 個、共 60 次都過。
+
+**找到的**：Viz 是 Browser 的 thread 時（`--in-process-gpu`、`--single-process`）網頁沒有 WebGL，之前沒有寫下來；記進 `docs/limitations.md`，兩個情境都用預設的 GPU process。
+
+**mutation test**：watchdog 不看 `WebGL` 這條 thread、預設改回 `off`，兩條都抓到。
+
+**整段的檢查**（整個第 5 段，除了 5f）：
+
+- 整個 workspace 的測試 11,324 個全部通過，13 個照設定跳過。整個 workspace 的 clippy、`cargo fmt --check`、八個 `sanity.py`、`protocol_overview.py --check` 通過。
+- 情境：沒有視窗的 173 個，第一次 `demo-script` 沒過，因為它數 `about:demo` 有幾個按鈕，這裡多了兩個；改了預期，重跑通過。真視窗的（Wayland）129 個都過，驅動視窗的 pipe 測試和 Wayland 的平台測試也過。
+- process 邊界：84 個情境和 20 個新的隨機種子都和預期一樣。
+- WPT 的 `webgl/`、`html/canvas/`、`<canvas>` 和 `<video>` 的目錄，和 canvas、影片的 reftest，都和預期一樣。
+- fuzz 沒有再跑：5c 跑過五個，之後改的只有 renderer 給 GPU process 的訊息，5d 和 5e 各跑過 `renderer_to_gpu`。
+- 沒有在 macOS 和 Windows 上跑過（下一節）。
+
+### 5f：在 Windows 和 macOS 上要做的（2026-12-29 列的，還沒有做）
+
+這份 RFC 到現在只在 Linux 上跑過。`gl_angle` 和 `viz_platform` 在另外兩個平台上只過了 clippy，`viz` 的連編都還沒有編過。
+
+**兩個平台都要**：
+
+1. `cargo test` 這幾個：`-p gl_angle`、`-p viz_platform`、`-p viz`、`-p webgl`、`-p browser webgl`、`-p shell webgl`。第一次跑到的東西：
+   - 影片變成 texture：`viz` 的 `webgl/pictures/{macos,windows}.rs` 的 `lend` 和 `draw`、`viz_platform` 的 `LentTexture`、`gl_angle` 在 GPU 上等的（`tests/it/{metal,d3d11}.rs`）。
+   - 一個 task 結束時的 fence：`the_gpu_begins_with_what_is_submitted`、兩個 `a_task_…`。
+   - GPU 有多少記憶體（`gpu_memory`）、只有一個 context 不見、Viz 換 device 時全部不見（`all_are_lost_with_vizs_device`）。
+   - 這台沒有的 5 個擴充，和能畫到 `RGB32F` 的 texture。
+2. Khronos 的整套：`python3 scripts/test.py webgl` 和 `python3 scripts/test.py webgl --webgl 2`，再用 `--browser chrome` 各跑一次。Chrome 過而我們沒過的，要修或寫明理由（決定 16）；只在一個平台上不過的，在 `scripts/webgl/expected.txt` 分平台寫。
+3. 情境：`python3 scripts/test.py scenarios webgl`；再加 `--window` 看真的視窗。
+4. 用真的影片看一次：一頁的 `<video>` 每個 frame 變成 texture，1080p60，不頓。
+
+**只有 Windows**：
+
+1. 和解影片的共用 D3D11 的 device（RFC 0273 的決定 16）。現在 GPU process 啟動時開兩個：`media_platform` 的 `D3d11Device::open`（解 H.264）和 `viz_platform` 的 `open_d3d11_device`（給 ANGLE）。改成：
+   - 先開解影片的那一個（`viz_main.rs` 已經是這個順序），把它的 `ID3D11Device` 交給 `Gpu::Device`。它的 context 已經設成可以在任何 thread 用（`SetMultithreadProtected`），ANGLE 不用知道。
+   - 解影片的開不起來、驅動在 H.264 的清單上，或有 `--disable-accelerated-video-decode` 時，照現在的另外開一個；`--webgl off` 時只有解影片的。
+   - `d3dcompiler_47.dll` 還是要在進 sandbox 之前載入。
+   - 這個 device 不見時兩邊一起不見，照現在的換掉 GPU process。
+2. 確認不會頓：播 1080p60 的 H.264，同時有一頁一直編新的 shader（RFC 0273 的 `details.md` 量過 220 行的 48 到 88 ms、400 行的約 120 ms，先解好的 4 張撐約 67 ms）。
+3. 重量啟動的時間和記憶體，把 `docs/limitations.md` 說 30 MiB、50 ms 的那一條改成新的。
+4. `cargo test -p shell --test webgl_sandbox_windows`：改過，還沒有編過。

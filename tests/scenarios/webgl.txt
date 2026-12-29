@@ -1,0 +1,32 @@
+# WebGL drawn by a page, its worker and an iframe of another site, each frame, in two tabs of
+# two sites at once: what the tab shown has moves, what the other has stands still, and goes
+# on once it is shown again. (With Viz in the browser's threads pages have no WebGL.)
+window size=640x480 gpu=default
+navigate-site a.test pages/webgl.html
+wait-loaded
+wait-text #drawn "Each drew thirty frames."
+capture first
+expect-differs first #own
+expect-differs first #worker
+expect-differs first #other
+key primary+t
+navigate-site c.test pages/webgl.html
+wait-loaded
+wait-text #drawn "Each drew thirty frames."
+capture second
+expect-differs second #own
+expect-differs second #worker
+expect-differs second #other
+key primary+1
+wait-text #hidden "None was drawn while hidden."
+capture back
+expect-differs back #own
+expect-differs back #worker
+expect-differs back #other
+screenshot back
+key primary+w
+wait-text #hidden "None was drawn while hidden."
+capture left
+expect-differs left #own
+expect-differs left #worker
+expect-differs left #other

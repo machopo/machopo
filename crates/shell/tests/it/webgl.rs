@@ -1,5 +1,9 @@
 //! What draws WebGL, in a whole machopo: its GPU process is in its sandbox.
 
+#[cfg(target_os = "linux")]
+use std::ffi::OsStr;
+#[cfg(target_os = "linux")]
+use std::io::Read as _;
 use std::path::Path;
 use std::process::{Command, Stdio};
 #[cfg(not(windows))]
@@ -28,16 +32,16 @@ const OPENS: &str = if cfg!(target_os = "macos") {
     "WebGL can be drawn"
 };
 
-/// ANGLE is opened if a switch says so, and machopo goes on in either case.
+/// ANGLE is opened unless a switch says not to, and machopo goes on in either case.
 #[test]
-fn webgls_driver_is_opened_if_a_switch_says_so() {
-    for (switches, opens) in [(&["--webgl=any"][..], true), (&[], false)] {
+fn webgls_driver_is_opened_unless_a_switch_says_not_to() {
+    for (switch, opens) in [("--webgl=any", true), ("--webgl=off", false)] {
         let log = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("shell-webgl-{opens}.log"));
         let mut command = Command::new(env!("CARGO_BIN_EXE_machopo"));
         command
             .args(["--remote-debugging-pipe", "--headless", GPU_PROCESS])
             .arg(shell::DISABLE_ACCELERATED_VIDEO_DECODE_SWITCH)
-            .args(switches)
+            .arg(switch)
             .env("RUST_LOG", "viz=info")
             .stdout(Stdio::null())
             .stderr(std::fs::File::create(&log).unwrap());
@@ -54,7 +58,7 @@ fn webgls_driver_is_opened_if_a_switch_says_so() {
 }
 
 /// A page draws with WebGL: what is drawn is ANGLE's to do, and what it says of that comes
-/// back. Without the switch there is none for a page.
+/// back. Where it is switched off there is none for a page.
 #[test]
 fn a_page_draws_with_webgl() {
     const DRAWS: &str = r#"
@@ -94,7 +98,7 @@ fn a_page_draws_with_webgl() {
             &[GPU_PROCESS, "--webgl=any"][..],
             json!([true, 0, 0, true, false, true, false]),
         ),
-        (&[GPU_PROCESS], Value::Null),
+        (&[GPU_PROCESS, "--webgl=off"], Value::Null),
     ] {
         let mut browser = Browser::start_with_args_and_env(switches, &[]);
         let session = browser.attach();
@@ -513,7 +517,7 @@ fn a_worker_draws_with_webgl() {
             &[GPU_PROCESS, "--webgl=any"][..],
             json!([drawn, nothing, 0, drawn, given, lost, false]),
         ),
-        (&[GPU_PROCESS], json!([true, null])),
+        (&[GPU_PROCESS, "--webgl=off"], json!([true, null])),
     ] {
         let mut browser = Browser::start_with_args_and_env(switches, &[]);
         let session = browser.attach();
@@ -979,6 +983,77 @@ fn a_page_draws_again_once_its_context_is_back() {
     );
     assert_eq!(seen(&mut browser, &session, point), [GREEN]);
     assert!(browser.end().success());
+}
+
+/// A page that has the GPU at work for very long has the GPU process's watchdog end it, which
+/// says that it is WebGL's thread that is stuck. Another draws the page, and the page draws
+/// again. On the CPU, whatever GPU there is, as the driver of one may take the rest of the
+/// screen down with it; and on one core of it, for the tests that run meanwhile.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_page_that_keeps_the_gpu_busy_is_ended_by_the_watchdog() {
+    const BUSY: &str = "
+        const gl = begin(document.createElement('canvas'));
+        gl.canvas.width = gl.canvas.height = 4096;
+        gl.viewport(0, 0, 4096, 4096);
+        window.lost = new Promise(done => gl.canvas.addEventListener('webglcontextlost', done));
+        setTimeout(() => {
+            for (let i = 0; i < 100; i++) fill(gl);
+            gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array(4));
+            window.isLost = gl.isContextLost();
+        });";
+    let server = server(&[("/", Route::ok("text/html", CANVAS))]);
+    let mut browser = Browser::start_in(
+        &[
+            GPU_PROCESS,
+            "--webgl=any",
+            "--gpu-watchdog-timeout-seconds=2",
+        ],
+        &[
+            ("NO_COLOR", OsStr::new("1")),
+            ("MACHOPO_GPU_ADAPTER", OsStr::new("cpu")),
+            ("LP_NUM_THREADS", OsStr::new("1")),
+        ],
+        Stdio::piped(),
+    );
+    let mut stderr = browser.child.stderr.take().expect("piped");
+    let log = std::thread::spawn(move || {
+        let mut text = String::new();
+        drop(stderr.read_to_string(&mut text));
+        text
+    });
+    let session = browser.attach();
+    browser.navigate(&session, &server.url("/"));
+    let run = |browser: &mut Browser, body| script(browser, &session, body, json!([])).unwrap();
+    let before = gpu_pid(&mut browser);
+    run(&mut browser, BUSY);
+    let start = Instant::now();
+    while gpu_pid(&mut browser) == before {
+        assert!(start.elapsed() < LONG, "it isn't ended");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(
+        run(&mut browser, "return lost.then(() => window.isLost)"),
+        json!(true)
+    );
+    while run(
+        &mut browser,
+        "window.its = begin(c); return its && !its.isContextLost()",
+    ) != json!(true)
+    {
+        assert!(start.elapsed() < LONG, "there is no other");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    run(&mut browser, "fill(its)");
+    let point = [(50, 30)];
+    assert_eq!(seen(&mut browser, &session, point), [GREEN]);
+    assert!(browser.end().success());
+    let log = log.join().unwrap();
+    let hung: Vec<&str> = log
+        .lines()
+        .filter(|line| line.contains("the GPU process hung"))
+        .collect();
+    assert!(hung.len() == 1 && hung[0].contains("WebGL"), "{log}");
 }
 
 /// A shared worker draws, though its process has no page.

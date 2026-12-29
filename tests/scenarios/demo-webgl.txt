@@ -1,0 +1,33 @@
+# about:demo's cube, drawn by WebGL 2. "Spin" has it drawn, a frame after another, and
+# "Stop" leaves it as it is. A context that is lost comes back, by the page's own asking
+# and with another GPU process: the page makes all it had again, and goes on. (With Viz in
+# the browser's threads pages have no WebGL.)
+window gpu=default
+navigate about:demo
+wait-loaded
+scroll-to #webgl-canvas
+capture nothing
+click #webgl-spin
+wait-text #webgl-note "It spins."
+expect-differs nothing #webgl-canvas
+capture spins
+expect-differs spins #webgl-canvas
+screenshot cube
+click #webgl-spin
+wait-text #webgl-note "It stands still."
+capture stands
+click #webgl-spin
+wait-text #webgl-note "It spins."
+expect-differs stands #webgl-canvas
+click #webgl-lose
+wait-text #webgl-note "It spins. The context is back (1)."
+capture back
+expect-differs back #webgl-canvas
+# As in gpu-crash.txt: typed, as no page can go there.
+key F6
+type "about:gpucrash"
+key Enter
+wait-text #webgl-note "It spins. The context is back (2)."
+capture again
+expect-differs again #webgl-canvas
+screenshot again

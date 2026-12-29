@@ -1,0 +1,8 @@
+<!DOCTYPE html>
+<!-- The canvas of another site in webgl.html, which it tells how many frames it drew. -->
+<style>body { margin: 0; } canvas { display: block; }</style>
+<canvas id="canvas" width="160" height="80"></canvas>
+<script src="webgl.js"></script>
+<script>
+  draws(document.getElementById("canvas"), count => parent.postMessage(count, "*"));
+</script>

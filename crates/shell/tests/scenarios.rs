@@ -54,6 +54,7 @@ use std::time::{Duration, Instant};
 
 use crossbeam_channel::{RecvTimeoutError, unbounded};
 use protocol::automation::{Command, Message, Method};
+use protocol::gpu_channel::{GpuPreferences, WebGlDrivers};
 use shell::automation::{self, Client, Context, Failure};
 use shell::scenario::{self, Step};
 use shell::windowless::{self, Options};
@@ -112,6 +113,11 @@ fn main() -> ExitCode {
         renderer_process: Some(machopo()),
         ..Options::default()
     };
+    // WebGL also where there is no GPU, for the scenarios to be the same everywhere.
+    shell::set_gpu_preferences(GpuPreferences {
+        decodes_videos: false,
+        webgl: WebGlDrivers::Any,
+    });
     let mut runs = Vec::new();
     for path in &scenarios {
         let name = path.file_stem().unwrap().to_string_lossy().into_owned();

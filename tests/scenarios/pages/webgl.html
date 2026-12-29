@@ -1,0 +1,44 @@
+<!DOCTYPE html>
+<!-- Three canvases that WebGL draws again each frame: one by the page, one by its
+     worker, and one by a page of another site in an iframe (webgl-child.html). Each has a
+     square that goes from side to side. #drawn says when each has drawn thirty frames;
+     #hidden, once the page is shown again, whether any were drawn while it wasn't: a frame
+     or two may have been on their way as it was hidden. -->
+<title>WebGL</title>
+<style>
+  body { margin: 20px; font-family: sans-serif; }
+  canvas, iframe { width: 160px; height: 80px; border: 1px solid #333; }
+</style>
+<canvas id="own" width="160" height="80"></canvas>
+<canvas id="worker" width="160" height="80"></canvas>
+<iframe id="other"></iframe>
+<p id="drawn">Drawing...</p>
+<p id="hidden">Not hidden yet.</p>
+<script src="webgl.js"></script>
+<script>
+  const worker = new Worker("webgl.js");
+  const canvas = document.getElementById("worker").transferControlToOffscreen();
+  worker.postMessage({ canvas }, [canvas]);
+  const other = document.getElementById("other");
+  other.src = "http://b.test:" + location.port + "/webgl-child.html";
+  // How many frames each has drawn, as it said last.
+  const frames = [0, 0, 0];
+  let then = null;
+  const says = (which, count) => {
+    frames[which] = count;
+    if (frames.every(count => count >= 30))
+      document.getElementById("drawn").textContent = "Each drew thirty frames.";
+  };
+  draws(document.getElementById("own"), count => says(0, count));
+  worker.onmessage = event => says(1, event.data);
+  onmessage = event => says(2, event.data);
+  document.onvisibilitychange = () => {
+    if (document.hidden) {
+      then = [...frames];
+      return;
+    }
+    const more = frames.map((count, i) => count - then[i]);
+    document.getElementById("hidden").textContent =
+      more.every(count => count < 5) ? "None was drawn while hidden." : `Drawn while hidden: ${more}.`;
+  };
+</script>

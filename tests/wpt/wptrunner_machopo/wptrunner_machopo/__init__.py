@@ -39,11 +39,13 @@ def machopo_args(ca_cert_path):
     `ScrollbarAnimations`), as the expectations assume. Media plays though no
     user has acted on the page, as in Chrome's runs: tests play it with none.
     Videos are decoded on the CPU, whatever GPU the machine has: a run has many
-    at once, and a driver that fails may take other programs down with it."""
+    at once, and a driver that fails may take other programs down with it.
+    WebGL is there without a GPU, too, drawn on the CPU."""
     args = [
         "--test-fonts",
         "--hide-scrollbars",
         "--disable-accelerated-video-decode",
+        "--webgl=any",
         "--autoplay-policy=no-user-gesture-required",
         "--host-resolver-rules",
         HOST_RESOLVER_RULES,

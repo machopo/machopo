@@ -3076,8 +3076,8 @@ html/semantics/embedded-content/the-canvas-element/
 
 # OffscreenCanvas 2D: the context, host sizing, conformance, rects, shadows,
 # state, transforms, constructor, transfer and placeholder tests (Window and
-# worker). Other offscreen subdirectories still contain tests awaiting
-# `FontFace`, `filter`, `DOMMatrix`, `float16`, or WebGL.
+# worker), WebGL's among them. Other offscreen subdirectories still contain
+# tests awaiting `FontFace`, `filter`, `DOMMatrix` or `float16`.
 html/canvas/offscreen/canvas-context/
 html/canvas/offscreen/canvas-host/
 html/canvas/offscreen/conformance-requirements/
@@ -3087,16 +3087,22 @@ html/canvas/offscreen/the-canvas-state/
 html/canvas/offscreen/transformations/
 html/canvas/offscreen/manual/the-offscreen-canvas/offscreencanvas.constructor.html
 html/canvas/offscreen/manual/the-offscreen-canvas/offscreencanvas.constructor.worker.js
+html/canvas/offscreen/manual/the-offscreen-canvas/offscreencanvas.getcontext.html
+html/canvas/offscreen/manual/the-offscreen-canvas/offscreencanvas.getcontext.worker.js
+html/canvas/offscreen/manual/the-offscreen-canvas/offscreencanvas.resize.html
 html/canvas/offscreen/manual/the-offscreen-canvas/offscreencanvas.transfer.lowlatency.nocrash.html
+html/canvas/offscreen/manual/the-offscreen-canvas/offscreencanvas.transfer.to.imagebitmap.html
 html/canvas/offscreen/manual/the-offscreen-canvas/offscreencanvas.transfer.to.imagebitmap.nocrash.html
+html/canvas/offscreen/manual/the-offscreen-canvas/offscreencanvas.transfer.to.imagebitmap.w.html
 html/canvas/offscreen/manual/the-offscreen-canvas/offscreencanvas.transfercontrol.to.offscreen-crash.html
 html/canvas/offscreen/manual/the-offscreen-canvas/offscreencanvas.transfercontrol.to.offscreen.html
 html/canvas/offscreen/manual/the-offscreen-canvas/offscreencanvas.transfercontrol.to.offscreen.w.html
 html/canvas/offscreen/manual/the-offscreen-canvas/offscreencanvas.transferrable.html
+html/canvas/offscreen/manual/the-offscreen-canvas/offscreencanvas.transferrable.w.html
 
 # `createImageBitmap()` and `ImageBitmapRenderingContext` (whole): the manual
-# `imagebitmap` files that run without `XMLHttpRequest`, SVG's `<image>`,
-# or WebGL (and omitting async reftests missing `reftest-wait`).
+# `imagebitmap` files that run without `XMLHttpRequest` or SVG's `<image>`
+# (and omitting async reftests missing `reftest-wait`).
 html/canvas/element/manual/imagebitmap/canvas-ImageBitmap-close.html
 html/canvas/element/manual/imagebitmap/canvas-createImageBitmap-video-resize.html
 html/canvas/element/manual/imagebitmap/createImageBitmap-blob-invalidtype.html
@@ -3107,8 +3113,15 @@ html/canvas/element/manual/imagebitmap/createImageBitmap-exif-orientation_none.h
 html/canvas/element/manual/imagebitmap/createImageBitmap-premultiplyAlpha.html
 html/canvas/element/manual/imagebitmap/createImageBitmap-sizeOverflow.html
 html/canvas/element/manual/imagebitmap/createImageBitmap-svg-resize.html
+html/canvas/element/manual/imagebitmap/imageBitmapRendering-transferFromImageBitmap-webgl.html
 html/canvas/element/manual/imagebitmap/imagebitmap-replication-exif-orientation.html
 imagebitmap-renderingcontext/
+
+# WebGL, whole. What fails is what machopo doesn't have: `label`,
+# `drawingBufferFormat`, `drawingBufferStorage()` and
+# `drawingBufferToneMapping()`; and the members the specification has twice.
+webgl/
+css/css-transforms/animation/canvas-webgl-translate-in-animation.html
 
 # ===== Reftests =====
 

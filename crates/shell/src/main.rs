@@ -156,11 +156,10 @@ Options:
   --webgl off|gpu|any
                       The GPU process opens the driver that WebGL is drawn
                       by, on Linux and Windows as it starts and on macOS
-                      once a page draws: not at all, which is the default
-                      as pages' WebGL isn't finished yet; a GPU's (or
-                      Windows' own that draws on the CPU, where there is
-                      no GPU); or also one that draws on the CPU, for
-                      tests.
+                      once a page draws: not at all, and pages have no
+                      WebGL; a GPU's (or Windows' own that draws on the
+                      CPU, where there is no GPU), which is the default;
+                      or also one that draws on the CPU, for tests.
   --no-sandbox        A renderer process isn't put in the operating
                       system's sandbox, nor the GPU process, as
                       Chromium's switch: a page that takes over its
@@ -464,7 +463,7 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Command, String>
     let mut disable_gpu_watchdog = false;
     let mut gpu_preferences = GpuPreferences {
         decodes_videos: true,
-        webgl: WebGlDrivers::Off,
+        webgl: WebGlDrivers::Gpu,
     };
     let mut allow_third_party_modules = false;
     let mut remote_debugging_port = None;
@@ -1611,8 +1610,8 @@ mod tests {
     }
 
     #[test]
-    fn webgl_has_no_driver_unless_told_otherwise() {
-        assert_eq!(run(&[]).gpu_preferences.webgl, WebGlDrivers::Off);
+    fn a_gpu_may_draw_webgl_unless_told_otherwise() {
+        assert_eq!(run(&[]).gpu_preferences.webgl, WebGlDrivers::Gpu);
         for (value, drivers) in [
             ("off", WebGlDrivers::Off),
             ("gpu", WebGlDrivers::Gpu),
