@@ -11,13 +11,13 @@
 //! `LayoutUnit::Round` (half away from zero); scroll offsets aren't.
 
 use base::numerics::{clamp_round, f32_from_f64, saturated_cast};
-use computed_style::ComputedStyle;
+use computed_style::{ComputedStyle, Display};
 use dom::names::{self, NameId, local};
 use dom::{DomRect, DomRectList, NodeKind, NodeRef, QuirksMode, Window};
 use elise::Gc;
 use gfx::{ElementBox, PointF, RectF};
 
-use crate::interfaces::DOMRectInit;
+use crate::interfaces::{CheckVisibilityOptions, DOMRectInit};
 use crate::layout::{FrameLayout, Hit};
 use crate::typed::DictValue;
 use crate::{ApiCx, ApiError};
@@ -675,20 +675,27 @@ pub(crate) fn element_at<'gc>(
         .text
         .and_then(|text| cx.parent(cx.node_by_id(text)?))
         .filter(|&parent| cx.kind(parent) == NodeKind::Element);
-    let mut node = text_parent
+    let node = text_parent
         .or_else(|| hit.element.and_then(|element| cx.node_by_id(element)))
         .or_else(|| document_element(cx, document).filter(|&root| !cx.is_inert(root)))?;
+    hit_in_document(cx, document, node).or_else(|| document_element(cx, document))
+}
+
+/// `node`, or the iframe of `document`'s it is in; none for one in neither (a
+/// parent's).
+pub(crate) fn hit_in_document<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    document: NodeRef<'gc>,
+    mut node: NodeRef<'gc>,
+) -> Option<NodeRef<'gc>> {
     // A frame tree is fewer than u16::MAX deep.
     for _ in 0..u16::MAX {
         if Gc::ptr_eq(cx.document_of(node), document) {
             return Some(node);
         }
-        match cx.frame_owner(cx.document_of(node)) {
-            Some(owner) => node = owner,
-            None => break,
-        }
+        node = cx.frame_owner(cx.document_of(node))?;
     }
-    document_element(cx, document)
+    None
 }
 
 /// The topmost element at `point` (CSS px of the viewport) in `document`'s
@@ -735,7 +742,7 @@ pub(crate) fn deepest_hit_at<'gc>(
 /// What the layout of `document`'s frame, laid out and pre-painted first,
 /// hit at `point` (CSS px of the viewport); none without a frame, or
 /// outside the viewport if `in_viewport_only`.
-fn hit_at<'gc>(
+pub(crate) fn hit_at<'gc>(
     cx: &ApiCx<'_, 'gc>,
     document: NodeRef<'gc>,
     point: PointF,
@@ -751,6 +758,52 @@ fn hit_at<'gc>(
         Some(layout.hit_test(point))
     })
     .flatten()
+}
+
+/// `checkVisibility(options)`: whether `this` has a box (Blink's
+/// `Element::checkVisibility`), its style up to date first but nothing laid
+/// out; what the options add is its own `visibility` and the `opacity` of
+/// everything it is in. The first name each has is from before the
+/// specification renamed it. Nothing skips its contents, so
+/// `contentVisibilityAuto` finds nothing.
+pub(crate) fn check_visibility<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    this: NodeRef<'gc>,
+    options: &CheckVisibilityOptions,
+) -> Result<bool, ApiError> {
+    let needs_visible = options.checkVisibilityCSS || options.visibilityProperty;
+    let needs_opaque = options.checkOpacity || options.opacityProperty;
+    Ok(cx
+        .with_style(this, |layout| {
+            let mut at = this;
+            loop {
+                let Some(style) = layout.computed_style(cx, at) else {
+                    return false;
+                };
+                let own = Gc::ptr_eq(at, this);
+                if style.display == Display::None
+                    || (own && style.display == Display::Contents)
+                    || (own && needs_visible && !style.is_visible())
+                    || (needs_opaque && style.opacity == 0.0)
+                    || (!own && hides_children(cx, at))
+                {
+                    return false;
+                }
+                match cx.flat_tree_parent(at) {
+                    Some(parent) if cx.kind(parent) == NodeKind::Element => at = parent,
+                    Some(parent) => return cx.kind(parent) == NodeKind::Document,
+                    // A host's child in no slot, or in no document.
+                    None => return false,
+                }
+            }
+        })
+        .unwrap_or(false))
+}
+
+/// Whether `element` shows something else in place of its children, which
+/// have no boxes.
+fn hides_children<'gc>(cx: &ApiCx<'_, 'gc>, element: NodeRef<'gc>) -> bool {
+    cx.is_img(element) || cx.is_canvas(element) || cx.is_video(element) || cx.is_iframe(element)
 }
 
 /// `innerWidth`: the viewport's width, CSS px (with no scrollbars, all of

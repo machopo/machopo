@@ -2865,6 +2865,8 @@ html/dom/reflection-obsolete.html
 html/dom/reflection-sections.html
 html/dom/reflection-tabular.html
 html/dom/reflection-text.html
+html/dom/aria-attribute-reflection.html
+html/dom/aria-attribute-reflection.tentative.html
 html/dom/elements/global-attributes/document-dir.html
 html/dom/elements/global-attributes/the-translate-attribute-007.html
 html/dom/elements/global-attributes/the-translate-attribute-008.html

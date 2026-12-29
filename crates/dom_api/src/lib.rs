@@ -49,6 +49,7 @@ mod attr;
 mod blob;
 mod broadcast_channel;
 mod canvas;
+mod caret_position;
 mod character_data;
 mod child_node;
 mod clipboard;

@@ -22,6 +22,7 @@ use computed_style::{LengthPercentageOrAuto, TransformBox};
 use gfx::{BlockBox, ElementBox, NodeId, NodeIdHashMap};
 use gfx::{PointF, RectF, SizeF, Transform};
 
+use crate::caret::CaretTargets;
 use crate::{BoxFragment, BoxTree, FragmentLink, LAYOUT_VIEW, LineFragment, StickyOffsets};
 
 /// Each scroll container's scroll offset, by element: how far its content
@@ -1266,19 +1267,14 @@ impl<'a> Geometry<'a> {
         is_atomic: &dyn Fn(NodeId) -> bool,
         is_editable: &dyn Fn(NodeId) -> bool,
     ) -> Option<crate::CaretHit> {
-        // 1. Direct text-run hit: map directly into the text node's enclosing
-        //    inline-formatting block so 3D transforms and ancestor scrolls are
-        //    unmapped accurately.
-        if let Some(text_id) = hit_text
-            && let Some(&box_idx) = self.tree.texts.get(&text_id)
-            && let Some(path) = self.tree.path(self.layout_view, box_idx)
-            && let Some((fragment, local_point)) = self.path_content_point(&path, viewport_point)
-            && let Some(hit) = crate::caret::position_for_point_in_lines(
-                fragment,
-                local_point,
-                is_atomic,
-                is_editable,
-            )
+        let targets = CaretTargets {
+            is_atomic,
+            selection: Some(is_editable),
+            out_of_flow: true,
+        };
+        // 1. Direct text-run hit.
+        if let Some(hit) =
+            hit_text.and_then(|text| self.position_in_text(text, viewport_point, targets))
         {
             return Some(hit);
         }
@@ -1290,21 +1286,14 @@ impl<'a> Geometry<'a> {
                     self.path_content_point(&path, viewport_point)
                 {
                     if (is_atomic(node_id) || crate::caret::is_replaced_leaf(fragment))
-                        && crate::caret::is_selectable_node(&fragment.style, node_id, is_editable)
+                        && targets.takes(&fragment.style, node_id)
                     {
                         return Some(crate::CaretHit::ElementEdge {
                             node: node_id,
                             after: local_point.x > fragment.size.width * 0.5,
                         });
                     }
-                    if let Some(hit) = crate::caret::position_for_point_in_subtree(
-                        fragment,
-                        local_point,
-                        self.scroll,
-                        self.sticky,
-                        is_atomic,
-                        is_editable,
-                    ) {
+                    if let Some(hit) = self.position_in(fragment, local_point, targets) {
                         return Some(hit);
                     }
                 }
@@ -1317,53 +1306,15 @@ impl<'a> Geometry<'a> {
                     else {
                         continue;
                     };
-                    if let Some(hit) = crate::caret::position_for_point_in_subtree(
-                        anc_frag,
-                        anc_pt,
-                        self.scroll,
-                        self.sticky,
-                        is_atomic,
-                        is_editable,
-                    ) {
+                    if let Some(hit) = self.position_in(anc_frag, anc_pt, targets) {
                         return Some(hit);
                     }
                 }
-            } else {
-                // Inline element without its own `BoxFragment`: search the
-                // enclosing block(s) containing its inline boxes.
-                let mut best_block: Option<(f32, &'a BoxFragment, PointF)> = None;
-                for path in self.tree.paths(self.layout_view, node_id) {
-                    let Some((fragment, local_point)) =
-                        self.path_content_point(&path, viewport_point)
-                    else {
-                        continue;
-                    };
-                    let dy = if local_point.y < 0.0 {
-                        -local_point.y
-                    } else if local_point.y > fragment.size.height {
-                        local_point.y - fragment.size.height
-                    } else {
-                        0.0
-                    };
-                    if best_block
-                        .as_ref()
-                        .is_none_or(|(best_dy, _, _)| dy.total_cmp(best_dy).is_lt())
-                    {
-                        best_block = Some((dy, fragment, local_point));
-                    }
-                }
-                if let Some((_, fragment, local_point)) = best_block
-                    && let Some(hit) = crate::caret::position_for_point_in_subtree(
-                        fragment,
-                        local_point,
-                        self.scroll,
-                        self.sticky,
-                        is_atomic,
-                        is_editable,
-                    )
-                {
-                    return Some(hit);
-                }
+            } else if let Some((fragment, local_point)) =
+                self.closest_block_of_inline(node_id, viewport_point)
+                && let Some(hit) = self.position_in(fragment, local_point, targets)
+            {
+                return Some(hit);
             }
         }
 
@@ -1373,14 +1324,106 @@ impl<'a> Geometry<'a> {
             viewport_point.x + self.viewport_scroll.x,
             viewport_point.y + self.viewport_scroll.y,
         );
+        self.position_in(self.layout_view, root_point, targets)
+    }
+
+    /// Where a caret goes at `viewport_point` (CSS px of the viewport), in
+    /// `element`, the one hit there, and `text`, the text of it, if one was:
+    /// what script asks (`caretPositionFromPoint`; Blink's
+    /// `HitTestResult::GetPosition`). Unlike a selection the pointer makes
+    /// (`position_for_point`), text that can't be selected counts, and an
+    /// element with nothing in it is the answer itself. Floats and
+    /// out-of-flow boxes only when nothing else is in `element` (Blink's
+    /// `IsHitTestCandidate`): a caret beside a paragraph isn't in the menu
+    /// over it.
+    pub fn closest_position_for_point(
+        &self,
+        viewport_point: PointF,
+        element: NodeId,
+        text: Option<NodeId>,
+        is_atomic: &dyn Fn(NodeId) -> bool,
+    ) -> crate::CaretHit {
+        let in_flow = CaretTargets {
+            is_atomic,
+            selection: None,
+            out_of_flow: false,
+        };
+        text.and_then(|text| self.position_in_text(text, viewport_point, in_flow))
+            .or_else(|| {
+                let (fragment, local_point) = match self.tree.own_path(self.layout_view, element) {
+                    Some(path) => self.path_content_point(&path, viewport_point),
+                    None => self.closest_block_of_inline(element, viewport_point),
+                }?;
+                self.position_in(fragment, local_point, in_flow)
+                    .or_else(|| {
+                        let anywhere = CaretTargets {
+                            out_of_flow: true,
+                            ..in_flow
+                        };
+                        self.position_in(fragment, local_point, anywhere)
+                    })
+            })
+            .unwrap_or(crate::CaretHit::EmptyContainer { node: element })
+    }
+
+    /// The position in `text`'s enclosing inline-formatting block, so 3D
+    /// transforms and ancestor scrolls are unmapped accurately.
+    fn position_in_text(
+        &self,
+        text: NodeId,
+        viewport_point: PointF,
+        targets: CaretTargets<'_>,
+    ) -> Option<crate::CaretHit> {
+        let &box_idx = self.tree.texts.get(&text)?;
+        let path = self.tree.path(self.layout_view, box_idx)?;
+        let (fragment, local_point) = self.path_content_point(&path, viewport_point)?;
+        crate::caret::position_for_point_in_lines(fragment, local_point, targets)
+    }
+
+    fn position_in(
+        &self,
+        fragment: &BoxFragment,
+        local_point: PointF,
+        targets: CaretTargets<'_>,
+    ) -> Option<crate::CaretHit> {
         crate::caret::position_for_point_in_subtree(
-            self.layout_view,
-            root_point,
+            fragment,
+            local_point,
             self.scroll,
             self.sticky,
-            is_atomic,
-            is_editable,
+            targets,
         )
+    }
+
+    /// The block with `inline`'s boxes, an inline element without its own
+    /// `BoxFragment`, and the point in it: the closest to `viewport_point`,
+    /// if several have some.
+    fn closest_block_of_inline(
+        &self,
+        inline: NodeId,
+        viewport_point: PointF,
+    ) -> Option<(&'a BoxFragment, PointF)> {
+        let mut best_block: Option<(f32, &'a BoxFragment, PointF)> = None;
+        for path in self.tree.paths(self.layout_view, inline) {
+            let Some((fragment, local_point)) = self.path_content_point(&path, viewport_point)
+            else {
+                continue;
+            };
+            let dy = if local_point.y < 0.0 {
+                -local_point.y
+            } else if local_point.y > fragment.size.height {
+                local_point.y - fragment.size.height
+            } else {
+                0.0
+            };
+            if best_block
+                .as_ref()
+                .is_none_or(|(best_dy, _, _)| dy.total_cmp(best_dy).is_lt())
+            {
+                best_block = Some((dy, fragment, local_point));
+            }
+        }
+        best_block.map(|(_, fragment, local_point)| (fragment, local_point))
     }
 
     /// Maps `viewport_point` to the closest selectable caret position strictly
@@ -1397,15 +1440,13 @@ impl<'a> Geometry<'a> {
     ) -> Option<crate::CaretHit> {
         let path = self.tree.own_path(self.layout_view, container)?;
         let (fragment, local_point) = self.path_content_point(&path, viewport_point)?;
-        crate::caret::position_for_point_in_subtree(
-            fragment,
-            local_point,
-            self.scroll,
-            self.sticky,
+        let targets = CaretTargets {
             is_atomic,
-            is_editable,
-        )
-        .or(Some(crate::CaretHit::EmptyContainer { node: container }))
+            selection: Some(is_editable),
+            out_of_flow: true,
+        };
+        self.position_in(fragment, local_point, targets)
+            .or(Some(crate::CaretHit::EmptyContainer { node: container }))
     }
 
     /// Maps `local_rect` (in `element`'s local content space, relative to its

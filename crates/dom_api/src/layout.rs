@@ -374,6 +374,23 @@ pub trait FrameLayout: Any {
         None
     }
 
+    /// Where a caret goes at `point` (CSS px of the viewport of `element`'s
+    /// frame) in `element`, the one hit there, and `text`, the text of it, if
+    /// one was: whether or not it can be selected, which is what script asks
+    /// (Blink's `HitTestResult::GetPosition`). Elements the page can't see
+    /// into give their edges, a text control too. `None` without a laid-out
+    /// frame.
+    fn closest_caret_position<'gc>(
+        &self,
+        cx: &Cx<'_, 'gc>,
+        element: NodeRef<'gc>,
+        text: Option<NodeId>,
+        point: PointF,
+    ) -> Option<PageCaretHit> {
+        let _ = (cx, element, text, point);
+        None
+    }
+
     /// Maps `point` (CSS px of `document`'s viewport) to the closest selectable
     /// caret position strictly within `container`'s laid-out subtree (used to
     /// clamp drag selections inside an editing host).

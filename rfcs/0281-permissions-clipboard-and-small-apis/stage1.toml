@@ -1,0 +1,278 @@
+test = ["cargo", "test", "-q", "-p", "shell", "--test", "it", "geometry::caret_positions_at_points"]
+timeout = 900
+
+[[mutant]]
+name = "aria: null writes an empty string"
+file = "crates/dom_api/src/reflect.rs"
+from = '''
+            cx.remove_attribute(this, &names::get(N));'''
+to = '''
+            set(cx, this, N, "");'''
+test = ["cargo", "test", "-q", "-p", "dom_js", "--test", "it", "html_elements::aria"]
+
+[[mutant]]
+name = "aria: a wrong pair"
+file = "crates/dom_api/src/interfaces.rs"
+from = '''
+attribute ariaColIndexText: Option<DomString>, get = reflect::nullable_string::<{ local::ARIA_COLINDEXTEXT }>'''
+to = '''
+attribute ariaColIndexText: Option<DomString>, get = reflect::nullable_string::<{ local::ARIA_COLINDEX }>'''
+test = ["cargo", "test", "-q", "-p", "dom_js", "--test", "it", "html_elements::aria"]
+
+[[mutant]]
+name = "visible: contents has a box"
+file = "crates/dom_api/src/geometry.rs"
+from = '''
+                    || (own && style.display == Display::Contents)
+'''
+to = ''''''
+test = ["cargo", "test", "-q", "-p", "shell", "--test", "it", "geometry::check_visibility"]
+
+[[mutant]]
+name = "visible: an outer visibility counts"
+file = "crates/dom_api/src/geometry.rs"
+from = '''
+|| (own && needs_visible && !style.is_visible())'''
+to = '''
+|| (needs_visible && !style.is_visible())'''
+test = ["cargo", "test", "-q", "-p", "shell", "--test", "it", "geometry::check_visibility"]
+
+[[mutant]]
+name = "visible: only its own opacity"
+file = "crates/dom_api/src/geometry.rs"
+from = '''
+|| (needs_opaque && style.opacity == 0.0)'''
+to = '''
+|| (own && needs_opaque && style.opacity == 0.0)'''
+test = ["cargo", "test", "-q", "-p", "shell", "--test", "it", "geometry::check_visibility"]
+
+[[mutant]]
+name = "visible: fallback content has boxes"
+file = "crates/dom_api/src/geometry.rs"
+from = '''
+                    || (!own && hides_children(cx, at))
+'''
+to = ''''''
+test = ["cargo", "test", "-q", "-p", "shell", "--test", "it", "geometry::check_visibility"]
+
+[[mutant]]
+name = "visible: a child in no slot has a box"
+file = "crates/dom_api/src/geometry.rs"
+from = '''
+                    None => return false,
+                }
+            }
+        })
+        .unwrap_or(false))'''
+to = '''
+                    None => return true,
+                }
+            }
+        })
+        .unwrap_or(false))'''
+test = ["cargo", "test", "-q", "-p", "shell", "--test", "it", "geometry::check_visibility"]
+
+[[mutant]]
+name = "visible: the old name for visibility"
+file = "crates/dom_api/src/geometry.rs"
+from = '''
+options.checkVisibilityCSS || options.visibilityProperty'''
+to = '''
+options.visibilityProperty'''
+test = ["cargo", "test", "-q", "-p", "shell", "--test", "it", "geometry::check_visibility"]
+
+[[mutant]]
+name = "visible: the new name for opacity"
+file = "crates/dom_api/src/geometry.rs"
+from = '''
+options.checkOpacity || options.opacityProperty'''
+to = '''
+options.checkOpacity'''
+test = ["cargo", "test", "-q", "-p", "shell", "--test", "it", "geometry::check_visibility"]
+
+[[mutant]]
+name = "caret: outside the viewport"
+file = "crates/dom_api/src/caret_position.rs"
+from = '''
+hit_at(cx, document, point, true)?'''
+to = '''
+hit_at(cx, document, point, false)?'''
+
+[[mutant]]
+name = "caret: a child frame's nodes"
+file = "crates/dom_api/src/caret_position.rs"
+from = '''
+let own = hit_in_document(cx, document, found);'''
+to = '''
+let own = Some(found);'''
+
+[[mutant]]
+name = "caret: a point in no box"
+file = "crates/dom_api/src/caret_position.rs"
+from = '''
+    .or_else(|| document_element(cx, document))
+    .unwrap_or(document);'''
+to = '''
+    .unwrap_or(document);'''
+
+[[mutant]]
+name = "caret: a control is looked into"
+file = "crates/dom_api/src/caret_position.rs"
+from = '''
+.filter(|&root| cx.is_user_agent_shadow_root(root))'''
+to = '''
+.filter(|&root| cx.is_user_agent_shadow_root(root) && false)'''
+
+[[mutant]]
+name = "caret: nothing there is the root"
+file = "crates/dom_api/src/caret_position.rs"
+from = '''
+Some((body.unwrap_or(empty), 0))'''
+to = '''
+Some((body.and(None).unwrap_or(empty), 0))'''
+
+[[mutant]]
+name = "caret: a control beside the point"
+file = "crates/dom_api/src/caret_position.rs"
+from = '''
+if inside && let Some(Some((offset, _)))'''
+to = '''
+if let Some(Some((offset, _)))'''
+
+[[mutant]]
+name = "caret: beside is inside"
+file = "crates/dom_api/src/caret_position.rs"
+from = '''
+if inside && (!is_replaced'''
+to = '''
+if (!is_replaced'''
+
+[[mutant]]
+name = "caret: a control has a place after it"
+file = "crates/dom_api/src/caret_position.rs"
+from = '''
+(!is_replaced || cx.has_media_controls(element))'''
+to = '''
+cx.has_media_controls(element)'''
+
+[[mutant]]
+name = "caret: a video with controls has one too"
+file = "crates/dom_api/src/caret_position.rs"
+from = '''
+(!is_replaced || cx.has_media_controls(element))'''
+to = '''
+!is_replaced'''
+
+[[mutant]]
+name = "caret: a canvas holds no caret"
+file = "crates/dom_api/src/caret_position.rs"
+from = '''
+if holds_a_caret && !after {'''
+to = '''
+if holds_a_caret && !after && false {'''
+
+[[mutant]]
+name = "caret: a range in a control"
+file = "crates/dom_api/src/caret_position.rs"
+from = '''
+if cx.inner_editor(node).is_some() {'''
+to = '''
+if false && cx.inner_editor(node).is_some() {'''
+
+[[mutant]]
+name = "caret: listed roots do not count"
+file = "crates/dom_api/src/caret_position.rs"
+from = '''
+.filter(|&root| !is_listed(root))'''
+to = '''
+.filter(|&root| !is_listed(root) || true)'''
+
+[[mutant]]
+name = "caret: any listed root lets out all"
+file = "crates/dom_api/src/caret_position.rs"
+from = '''
+Gc::ptr_eq(listed, root))'''
+to = '''
+Gc::ptr_eq(listed, root) || true)'''
+
+[[mutant]]
+name = "caret: no rect in a control's value"
+file = "crates/dom_api/src/caret_position.rs"
+from = '''
+cx.inner_editor_text(node).unwrap_or(node)'''
+to = '''
+cx.inner_editor_text(node).and(None).unwrap_or(node)'''
+
+[[mutant]]
+name = "layout: skips what cannot be selected"
+file = "crates/layout/src/caret.rs"
+from = '''
+self.selection.is_none_or(|is_editable| {'''
+to = '''
+self.selection.map_or(style.rare_inherited.user_select != UserSelect::None, |is_editable| {'''
+test = ["cargo", "test", "-q", "-p", "layout", "--test", "it", "caret::"]
+
+[[mutant]]
+name = "layout: floats are in the flow"
+file = "crates/layout/src/caret.rs"
+from = '''
+!(child.style.is_out_of_flow() || child.style.float != Float::None))'''
+to = '''
+!child.style.is_out_of_flow())'''
+test = ["cargo", "test", "-q", "-p", "layout", "--test", "it", "caret::"]
+
+[[mutant]]
+name = "layout: out-of-flow boxes are in it"
+file = "crates/layout/src/caret.rs"
+from = '''
+!(child.style.is_out_of_flow() || child.style.float != Float::None))'''
+to = '''
+child.style.float == Float::None)'''
+test = ["cargo", "test", "-q", "-p", "layout", "--test", "it", "caret::"]
+
+[[mutant]]
+name = "layout: never in floats"
+file = "crates/layout/src/geometry.rs"
+from = '''
+                            out_of_flow: true,
+                            ..in_flow'''
+to = '''
+                            out_of_flow: false,
+                            ..in_flow'''
+test = ["cargo", "test", "-q", "-p", "layout", "--test", "it", "caret::"]
+
+[[mutant]]
+name = "layout: the nearer of two"
+file = "crates/layout/src/caret.rs"
+from = '''
+(is_before, dx) < (best_is_before, best_dx)'''
+to = '''
+dx < best_dx && is_before | best_is_before | true'''
+test = ["cargo", "test", "-q", "-p", "layout", "--test", "it", "caret::"]
+
+[[mutant]]
+name = "layout: an image on a line counts twice"
+file = "crates/layout/src/caret.rs"
+from = '''
+(is_on_a_line && targets.is_leaf(child))'''
+to = '''
+(is_on_a_line && targets.is_leaf(child) && false)'''
+test = ["cargo", "test", "-q", "-p", "layout", "--test", "it", "caret::"]
+
+[[mutant]]
+name = "layout: below an image like in it"
+file = "crates/layout/src/caret.rs"
+from = '''
+point.y >= bottom || (point.y >= top &&'''
+to = '''
+(point.y >= top &&'''
+test = ["cargo", "test", "-q", "-p", "layout", "--test", "it", "caret::"]
+
+[[mutant]]
+name = "layout: above an image like in it"
+file = "crates/layout/src/caret.rs"
+from = '''
+(point.y >= top && point.x >'''
+to = '''
+(point.x >'''
+test = ["cargo", "test", "-q", "-p", "layout", "--test", "it", "caret::"]

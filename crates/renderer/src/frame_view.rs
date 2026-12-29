@@ -5619,6 +5619,27 @@ impl dom_api::FrameLayout for Frame {
         })
     }
 
+    fn closest_caret_position<'gc>(
+        &self,
+        cx: &Cx<'_, 'gc>,
+        element: NodeRef<'gc>,
+        text: Option<NodeId>,
+        point: PointF,
+    ) -> Option<dom_api::PageCaretHit> {
+        let view = self.view.view_of(cx.node_id(cx.document_of(element)))?;
+        let is_atomic = |id: NodeId| {
+            cx.node_by_id(id)
+                .is_some_and(|n| cx.editing_ignores_content(n))
+        };
+        let hit = view.geometry()?.closest_position_for_point(
+            point,
+            cx.node_id(element),
+            text,
+            &is_atomic,
+        );
+        Some(map_caret_hit(hit))
+    }
+
     fn page_position_for_point_in_element<'gc>(
         &self,
         cx: &Cx<'_, 'gc>,

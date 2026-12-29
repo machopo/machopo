@@ -80,13 +80,13 @@ use crate::typed::{
 use crate::window::NavigationUrl;
 use crate::{
     abort, activation, animation, animation_frame, animations, attr, blob, broadcast_channel,
-    canvas, character_data, child_node, clipboard, collection, computed_style, cookie, crypto, csp,
-    css_namespace, css_style, css_style_sheet, cssom, custom_elements, dataset, dialog, document,
-    document_loader, document_type, dom_implementation, effect, element, event, event_target,
-    eventsource, fetch, file_reader, focus, font_loading, form_data, forms, frame, frame_ops,
-    fullscreen, geolocation, geometry, geometry_interfaces, handlers, headers, history, html,
-    hyperlink, idle, image, indexed_db, inner_text, intersection_observer, location, markup,
-    media_element, media_query_list, media_source, menu_list, message, mutation_observer,
+    canvas, caret_position, character_data, child_node, clipboard, collection, computed_style,
+    cookie, crypto, csp, css_namespace, css_style, css_style_sheet, cssom, custom_elements,
+    dataset, dialog, document, document_loader, document_type, dom_implementation, effect, element,
+    event, event_target, eventsource, fetch, file_reader, focus, font_loading, form_data, forms,
+    frame, frame_ops, fullscreen, geolocation, geometry, geometry_interfaces, handlers, headers,
+    history, html, hyperlink, idle, image, indexed_db, inner_text, intersection_observer, location,
+    markup, media_element, media_query_list, media_source, menu_list, message, mutation_observer,
     navigator, node, parent_node, performance, permissions_policy, popover, query, range, reflect,
     reporting, request, resize_observer, response, screen, script, scroll, select, selection,
     shadow_root, slot, storage, storage_access, svg, svg_geometry, table, text_control,
@@ -2743,6 +2743,11 @@ crate::declare! {
         // CSSOM View's.
         method elementFromPoint(x: f64, y: f64) -> Option<Element> = geometry::element_from_point;
         method elementsFromPoint(x: f64, y: f64) -> Sequence<Element> = geometry::elements_from_point;
+        #[front]
+        method caretPositionFromPoint(x: f64, y: f64, options?: CaretPositionFromPointOptions) -> Option<CaretPosition> =
+            caret_position::caret_position_from_point;
+        // Not in the specification, though every engine has it.
+        method caretRangeFromPoint(x?: i32, y?: i32) -> Option<Range> = caret_position::caret_range_from_point;
 
         #[ce_reactions]
         attribute title: DomString, get = document::title, set = document::set_title;
@@ -3000,6 +3005,7 @@ crate::declare! {
         // scroll instant).
         method getClientRects() -> DOMRectList = geometry::get_client_rects;
         method getBoundingClientRect() -> DOMRect = geometry::get_bounding_client_rect;
+        method checkVisibility(options?: CheckVisibilityOptions) -> bool = geometry::check_visibility;
         attribute scrollTop: UnrestrictedDouble, get = geometry::scroll_top, set = scroll::set_scroll_top;
         attribute scrollLeft: UnrestrictedDouble, get = geometry::scroll_left, set = scroll::set_scroll_left;
         method scroll(options?: ScrollToOptions) -> PromiseOfUndefined = scroll::element_scroll_to;
@@ -3023,6 +3029,96 @@ crate::declare! {
         method setPointerCapture(pointerId: i32) = element::set_pointer_capture;
         method releasePointerCapture(pointerId: i32) = element::release_pointer_capture;
         method hasPointerCapture(pointerId: i32) -> bool = element::has_pointer_capture;
+        // `ARIAMixin`'s strings, each as its attribute is written; those that
+        // are elements (`ariaLabelledByElements`) wait for `ElementInternals`.
+        #[ce_reactions]
+        attribute role: Option<DomString>, get = reflect::nullable_string::<{ local::ROLE }>, set = reflect::set_nullable_string::<{ local::ROLE }>;
+        #[ce_reactions]
+        attribute ariaAtomic: Option<DomString>, get = reflect::nullable_string::<{ local::ARIA_ATOMIC }>, set = reflect::set_nullable_string::<{ local::ARIA_ATOMIC }>;
+        #[ce_reactions]
+        attribute ariaAutoComplete: Option<DomString>, get = reflect::nullable_string::<{ local::ARIA_AUTOCOMPLETE }>, set = reflect::set_nullable_string::<{ local::ARIA_AUTOCOMPLETE }>;
+        #[ce_reactions]
+        attribute ariaBrailleLabel: Option<DomString>, get = reflect::nullable_string::<{ local::ARIA_BRAILLELABEL }>, set = reflect::set_nullable_string::<{ local::ARIA_BRAILLELABEL }>;
+        #[ce_reactions]
+        attribute ariaBrailleRoleDescription: Option<DomString>, get = reflect::nullable_string::<{ local::ARIA_BRAILLEROLEDESCRIPTION }>, set = reflect::set_nullable_string::<{ local::ARIA_BRAILLEROLEDESCRIPTION }>;
+        #[ce_reactions]
+        attribute ariaBusy: Option<DomString>, get = reflect::nullable_string::<{ local::ARIA_BUSY }>, set = reflect::set_nullable_string::<{ local::ARIA_BUSY }>;
+        #[ce_reactions]
+        attribute ariaChecked: Option<DomString>, get = reflect::nullable_string::<{ local::ARIA_CHECKED }>, set = reflect::set_nullable_string::<{ local::ARIA_CHECKED }>;
+        #[ce_reactions]
+        attribute ariaColCount: Option<DomString>, get = reflect::nullable_string::<{ local::ARIA_COLCOUNT }>, set = reflect::set_nullable_string::<{ local::ARIA_COLCOUNT }>;
+        #[ce_reactions]
+        attribute ariaColIndex: Option<DomString>, get = reflect::nullable_string::<{ local::ARIA_COLINDEX }>, set = reflect::set_nullable_string::<{ local::ARIA_COLINDEX }>;
+        #[ce_reactions]
+        attribute ariaColIndexText: Option<DomString>, get = reflect::nullable_string::<{ local::ARIA_COLINDEXTEXT }>, set = reflect::set_nullable_string::<{ local::ARIA_COLINDEXTEXT }>;
+        #[ce_reactions]
+        attribute ariaColSpan: Option<DomString>, get = reflect::nullable_string::<{ local::ARIA_COLSPAN }>, set = reflect::set_nullable_string::<{ local::ARIA_COLSPAN }>;
+        #[ce_reactions]
+        attribute ariaCurrent: Option<DomString>, get = reflect::nullable_string::<{ local::ARIA_CURRENT }>, set = reflect::set_nullable_string::<{ local::ARIA_CURRENT }>;
+        #[ce_reactions]
+        attribute ariaDescription: Option<DomString>, get = reflect::nullable_string::<{ local::ARIA_DESCRIPTION }>, set = reflect::set_nullable_string::<{ local::ARIA_DESCRIPTION }>;
+        #[ce_reactions]
+        attribute ariaDisabled: Option<DomString>, get = reflect::nullable_string::<{ local::ARIA_DISABLED }>, set = reflect::set_nullable_string::<{ local::ARIA_DISABLED }>;
+        #[ce_reactions]
+        attribute ariaExpanded: Option<DomString>, get = reflect::nullable_string::<{ local::ARIA_EXPANDED }>, set = reflect::set_nullable_string::<{ local::ARIA_EXPANDED }>;
+        #[ce_reactions]
+        attribute ariaHasPopup: Option<DomString>, get = reflect::nullable_string::<{ local::ARIA_HASPOPUP }>, set = reflect::set_nullable_string::<{ local::ARIA_HASPOPUP }>;
+        #[ce_reactions]
+        attribute ariaHidden: Option<DomString>, get = reflect::nullable_string::<{ local::ARIA_HIDDEN }>, set = reflect::set_nullable_string::<{ local::ARIA_HIDDEN }>;
+        #[ce_reactions]
+        attribute ariaInvalid: Option<DomString>, get = reflect::nullable_string::<{ local::ARIA_INVALID }>, set = reflect::set_nullable_string::<{ local::ARIA_INVALID }>;
+        #[ce_reactions]
+        attribute ariaKeyShortcuts: Option<DomString>, get = reflect::nullable_string::<{ local::ARIA_KEYSHORTCUTS }>, set = reflect::set_nullable_string::<{ local::ARIA_KEYSHORTCUTS }>;
+        #[ce_reactions]
+        attribute ariaLabel: Option<DomString>, get = reflect::nullable_string::<{ local::ARIA_LABEL }>, set = reflect::set_nullable_string::<{ local::ARIA_LABEL }>;
+        #[ce_reactions]
+        attribute ariaLevel: Option<DomString>, get = reflect::nullable_string::<{ local::ARIA_LEVEL }>, set = reflect::set_nullable_string::<{ local::ARIA_LEVEL }>;
+        #[ce_reactions]
+        attribute ariaLive: Option<DomString>, get = reflect::nullable_string::<{ local::ARIA_LIVE }>, set = reflect::set_nullable_string::<{ local::ARIA_LIVE }>;
+        #[ce_reactions]
+        attribute ariaModal: Option<DomString>, get = reflect::nullable_string::<{ local::ARIA_MODAL }>, set = reflect::set_nullable_string::<{ local::ARIA_MODAL }>;
+        #[ce_reactions]
+        attribute ariaMultiLine: Option<DomString>, get = reflect::nullable_string::<{ local::ARIA_MULTILINE }>, set = reflect::set_nullable_string::<{ local::ARIA_MULTILINE }>;
+        #[ce_reactions]
+        attribute ariaMultiSelectable: Option<DomString>, get = reflect::nullable_string::<{ local::ARIA_MULTISELECTABLE }>, set = reflect::set_nullable_string::<{ local::ARIA_MULTISELECTABLE }>;
+        #[ce_reactions]
+        attribute ariaOrientation: Option<DomString>, get = reflect::nullable_string::<{ local::ARIA_ORIENTATION }>, set = reflect::set_nullable_string::<{ local::ARIA_ORIENTATION }>;
+        #[ce_reactions]
+        attribute ariaPlaceholder: Option<DomString>, get = reflect::nullable_string::<{ local::ARIA_PLACEHOLDER }>, set = reflect::set_nullable_string::<{ local::ARIA_PLACEHOLDER }>;
+        #[ce_reactions]
+        attribute ariaPosInSet: Option<DomString>, get = reflect::nullable_string::<{ local::ARIA_POSINSET }>, set = reflect::set_nullable_string::<{ local::ARIA_POSINSET }>;
+        #[ce_reactions]
+        attribute ariaPressed: Option<DomString>, get = reflect::nullable_string::<{ local::ARIA_PRESSED }>, set = reflect::set_nullable_string::<{ local::ARIA_PRESSED }>;
+        #[ce_reactions]
+        attribute ariaReadOnly: Option<DomString>, get = reflect::nullable_string::<{ local::ARIA_READONLY }>, set = reflect::set_nullable_string::<{ local::ARIA_READONLY }>;
+        #[ce_reactions]
+        attribute ariaRelevant: Option<DomString>, get = reflect::nullable_string::<{ local::ARIA_RELEVANT }>, set = reflect::set_nullable_string::<{ local::ARIA_RELEVANT }>;
+        #[ce_reactions]
+        attribute ariaRequired: Option<DomString>, get = reflect::nullable_string::<{ local::ARIA_REQUIRED }>, set = reflect::set_nullable_string::<{ local::ARIA_REQUIRED }>;
+        #[ce_reactions]
+        attribute ariaRoleDescription: Option<DomString>, get = reflect::nullable_string::<{ local::ARIA_ROLEDESCRIPTION }>, set = reflect::set_nullable_string::<{ local::ARIA_ROLEDESCRIPTION }>;
+        #[ce_reactions]
+        attribute ariaRowCount: Option<DomString>, get = reflect::nullable_string::<{ local::ARIA_ROWCOUNT }>, set = reflect::set_nullable_string::<{ local::ARIA_ROWCOUNT }>;
+        #[ce_reactions]
+        attribute ariaRowIndex: Option<DomString>, get = reflect::nullable_string::<{ local::ARIA_ROWINDEX }>, set = reflect::set_nullable_string::<{ local::ARIA_ROWINDEX }>;
+        #[ce_reactions]
+        attribute ariaRowIndexText: Option<DomString>, get = reflect::nullable_string::<{ local::ARIA_ROWINDEXTEXT }>, set = reflect::set_nullable_string::<{ local::ARIA_ROWINDEXTEXT }>;
+        #[ce_reactions]
+        attribute ariaRowSpan: Option<DomString>, get = reflect::nullable_string::<{ local::ARIA_ROWSPAN }>, set = reflect::set_nullable_string::<{ local::ARIA_ROWSPAN }>;
+        #[ce_reactions]
+        attribute ariaSelected: Option<DomString>, get = reflect::nullable_string::<{ local::ARIA_SELECTED }>, set = reflect::set_nullable_string::<{ local::ARIA_SELECTED }>;
+        #[ce_reactions]
+        attribute ariaSetSize: Option<DomString>, get = reflect::nullable_string::<{ local::ARIA_SETSIZE }>, set = reflect::set_nullable_string::<{ local::ARIA_SETSIZE }>;
+        #[ce_reactions]
+        attribute ariaSort: Option<DomString>, get = reflect::nullable_string::<{ local::ARIA_SORT }>, set = reflect::set_nullable_string::<{ local::ARIA_SORT }>;
+        #[ce_reactions]
+        attribute ariaValueMax: Option<DomString>, get = reflect::nullable_string::<{ local::ARIA_VALUEMAX }>, set = reflect::set_nullable_string::<{ local::ARIA_VALUEMAX }>;
+        #[ce_reactions]
+        attribute ariaValueMin: Option<DomString>, get = reflect::nullable_string::<{ local::ARIA_VALUEMIN }>, set = reflect::set_nullable_string::<{ local::ARIA_VALUEMIN }>;
+        #[ce_reactions]
+        attribute ariaValueNow: Option<DomString>, get = reflect::nullable_string::<{ local::ARIA_VALUENOW }>, set = reflect::set_nullable_string::<{ local::ARIA_VALUENOW }>;
+        #[ce_reactions]
+        attribute ariaValueText: Option<DomString>, get = reflect::nullable_string::<{ local::ARIA_VALUETEXT }>, set = reflect::set_nullable_string::<{ local::ARIA_VALUETEXT }>;
         // Fullscreen API (WHATWG Fullscreen).
         #[calls_script]
         method requestFullscreen(options?: FullscreenOptions) -> PendingPromiseOfUndefined =
@@ -3031,6 +3127,15 @@ crate::declare! {
         attribute onfullscreenchange: EventHandler, get = handlers::document_handler::<{ event_type::FULLSCREENCHANGE }>, set = handlers::set_document_handler::<_, { event_type::FULLSCREENCHANGE }>;
         #[front]
         attribute onfullscreenerror: EventHandler, get = handlers::document_handler::<{ event_type::FULLSCREENERROR }>, set = handlers::set_document_handler::<_, { event_type::FULLSCREENERROR }>;
+    }
+
+    #[expect(non_snake_case, reason = "WebIDL's member names")]
+    dictionary CheckVisibilityOptions {
+        checkOpacity: bool = false,
+        checkVisibilityCSS: bool = false,
+        contentVisibilityAuto: bool = false,
+        opacityProperty: bool = false,
+        visibilityProperty: bool = false,
     }
 
     #[expect(non_snake_case, reason = "WebIDL's member names")]
@@ -6564,6 +6669,17 @@ crate::declare! {
         attribute length: u32, get = geometry::rect_list_length;
         #[indexed]
         method item(index: u32) -> Option<DOMRect> = geometry::rect_list_item;
+    }
+
+    #[expect(non_snake_case, reason = "WebIDL's member names")]
+    dictionary CaretPositionFromPointOptions {
+        shadowRoots: Option<ShadowRootListArg<T::Node>> = None,
+    }
+
+    interface CaretPosition [type = dom::CaretPosition] {
+        attribute offsetNode: Option<Node>, get = caret_position::offset_node;
+        attribute offset: u32, get = caret_position::offset;
+        method getClientRect() -> Option<DOMRect> = caret_position::get_client_rect;
     }
 
     interface CharacterData : Node [] {

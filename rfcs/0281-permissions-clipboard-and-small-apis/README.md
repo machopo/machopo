@@ -1,8 +1,9 @@
 # RFC 0281：權限、剪貼簿和常被直接呼叫的小 API
 
 - 開始日期：2026-12-29
-- 狀態：👍 已接受：2026-12-29
+- 狀態：🚧 已排程：2026-12-29
 - 細節：`details.md`
+- 進度：`progress.md`
 
 [RFC 0278](../0278-html-css-dom-roadmap/README.md) 路線圖的 D2。
 
@@ -84,10 +85,11 @@ el.ariaExpanded = "true";                  // 等於 setAttribute("aria-expanded
 ### 1. 只在 renderer 裡的三個
 
 - **`checkVisibility()`**（`dom_api`）：先把 style 更新好。沒有盒子（`display: none`、`display: contents`、不在文件裡）是 `false`；`opacityProperty` 看自己和祖先有沒有 `opacity: 0`，`visibilityProperty` 看自己的 `visibility`；舊名 `checkOpacity`、`checkVisibilityCSS` 也收。`contentVisibilityAuto` 收下但沒有作用，因為 machopo 沒有 `content-visibility`。
-- **`caretPositionFromPoint()`、`caretRangeFromPoint()`**：用滑鼠選字已經在用的 `FrameLayout::page_position_for_point`，再照 Blink 的 `Document::caretPositionFromPoint` 調整：
+- **`caretPositionFromPoint()`、`caretRangeFromPoint()`**：和滑鼠選字共用 `layout` 找最近一個字的程式，另外開一個入口（`FrameLayout::closest_caret_position`），再照 Blink 的 `Document::caretPositionFromPoint` 調整：
   - 點在文字控制項裡時，`offsetNode` 是那個控制項，`offset` 是它的值裡的位置；
   - 點在 shadow tree 裡時，退到 host 在父節點裡的位置，除非那個 root 列在 `shadowRoots`；
-  - 選字會跳過 `user-select: none`，這兩個不跳，所以 layout 要能分開。
+  - 選字會跳過 `user-select: none`，這兩個不跳；選字找不到時往外層找，這兩個只找點到的那個元素裡面，裡面沒有字就回元素自己；float 和 `position: absolute` 的盒子最後才看；
+  - 點在 iframe 上時，iframe 對父文件就是一個盒子，不管裡面是什麼。hit test 會走進子 frame，子文件的節點不能交給父文件。
   - `getClientRect()` 回游標的矩形。三家都有 `caretRangeFromPoint()`，做了前一個就幾乎是附帶的。
 - **ARIA 的字串**：`role` 和 43 個 `aria*`，用宣告表現有的 reflection，要多一種「可以是 `null`」的字串：沒有屬性時讀到 `null`，寫 `null` 或 `undefined` 是拿掉屬性。照原樣反映，不檢查值（三家都是；只收合法值的版本還在標準化）。
 

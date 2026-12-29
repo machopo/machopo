@@ -4373,6 +4373,7 @@ pub(crate) fn wrap_new_object<'gc, 's, N: WrapsNew<'s>>(
         ObjectRef::DomMatrix(matrix) => no_gc.wrap(cx.gc, wrapper, matrix),
         ObjectRef::DomRect(rect) => no_gc.wrap(cx.gc, wrapper, rect),
         ObjectRef::DomRectList(list) => no_gc.wrap(cx.gc, wrapper, list),
+        ObjectRef::CaretPosition(position) => no_gc.wrap(cx.gc, wrapper, position),
         ObjectRef::DomImplementation(implementation) => no_gc.wrap(cx.gc, wrapper, implementation),
         ObjectRef::CssStyleSheet(sheet) => no_gc.wrap(cx.gc, wrapper, sheet),
         ObjectRef::CssRule(rule) => no_gc.wrap(cx.gc, wrapper, rule),

@@ -1858,6 +1858,7 @@ pub fn erase(object: ObjectRef<'_>) -> elise::Gc<'_, elise::Erased> {
         ObjectRef::MutationRecord(record) => record.erase(),
         ObjectRef::DomRect(rect) => rect.erase(),
         ObjectRef::DomRectList(list) => list.erase(),
+        ObjectRef::CaretPosition(position) => position.erase(),
         ObjectRef::DomImplementation(implementation) => implementation.erase(),
         ObjectRef::CssRule(rule) => rule.erase(),
         ObjectRef::CssRuleList(list) => list.erase(),

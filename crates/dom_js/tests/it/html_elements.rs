@@ -51,6 +51,79 @@ fn interfaces_by_local_name_and_reflections() {
     );
 }
 
+/// `ARIAMixin`'s strings: null without the attribute, else the attribute as
+/// written, whatever it is; null and `undefined` remove it. Each name by its
+/// attribute, so a wrong pair shows.
+#[test]
+fn aria_attributes_reflect_as_nullable_strings() {
+    let mut page = Page::new("https://example.test/");
+    let names = [
+        "Atomic",
+        "AutoComplete",
+        "BrailleLabel",
+        "BrailleRoleDescription",
+        "Busy",
+        "Checked",
+        "ColCount",
+        "ColIndex",
+        "ColIndexText",
+        "ColSpan",
+        "Current",
+        "Description",
+        "Disabled",
+        "Expanded",
+        "HasPopup",
+        "Hidden",
+        "Invalid",
+        "KeyShortcuts",
+        "Label",
+        "Level",
+        "Live",
+        "Modal",
+        "MultiLine",
+        "MultiSelectable",
+        "Orientation",
+        "Placeholder",
+        "PosInSet",
+        "Pressed",
+        "ReadOnly",
+        "Relevant",
+        "Required",
+        "RoleDescription",
+        "RowCount",
+        "RowIndex",
+        "RowIndexText",
+        "RowSpan",
+        "Selected",
+        "SetSize",
+        "Sort",
+        "ValueMax",
+        "ValueMin",
+        "ValueNow",
+        "ValueText",
+    ];
+    let pairs =
+        std::iter::once(("role".to_owned(), "role".to_owned())).chain(names.iter().map(|name| {
+            (
+                format!("aria{name}"),
+                format!("aria-{}", name.to_lowercase()),
+            )
+        }));
+    for (property, attribute) in pairs {
+        assert_eq!(
+            page.eval(&format!(
+                "var e = document.createElementNS('urn:x', 'e'); var r = [String(e.{property})]; \
+                 e.{property} = 'Not A Value'; r.push(e.getAttribute('{attribute}'), e.attributes.length); \
+                 e.setAttribute('{attribute}', ''); r.push(JSON.stringify(e.{property})); \
+                 e.{property} = null; r.push(e.hasAttribute('{attribute}')); \
+                 e.{property} = 5; r.push(e.{property}); e.{property} = undefined; r.push(e.hasAttribute('{attribute}')); r.join()"
+            )),
+            "null,Not A Value,1,\"\",false,5,false",
+            "{property}"
+        );
+    }
+}
+
 #[test]
 fn html_elements_global_attributes() {
     let mut page = Page::new("https://example.test/");

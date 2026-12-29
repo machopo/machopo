@@ -26,7 +26,7 @@ use elise::Gc;
 
 use crate::exception::ExceptionName;
 use crate::interfaces::GetComposedRangesOptions;
-use crate::typed::{DomStr, OpFront, Root, ScriptHost, ThenScript};
+use crate::typed::{DomStr, OpFront, Root, ScriptHost, ShadowRootListArg, ThenScript};
 use crate::{ApiCx, ApiError};
 
 /// `document.getSelection()`: its selection, made the first time; null for
@@ -444,6 +444,31 @@ pub(crate) fn get_range_at<'gc>(
     }
 }
 
+/// The shadow roots an options' `shadowRoots` lists; `message`, the
+/// `TypeError`'s, if a node of it isn't one.
+pub(crate) fn listed_shadow_roots<'gc, O: OpFront>(
+    op: &mut O,
+    cx: &ApiCx<'_, 'gc>,
+    listed: Option<&ShadowRootListArg<O::Node>>,
+    message: impl Fn() -> &'static str,
+) -> Result<Vec<NodeRef<'gc>>, ApiError> {
+    let Some(listed) = listed else {
+        return Ok(Vec::new());
+    };
+    listed
+        .0
+        .iter()
+        .map(|handle| {
+            let node = op.node(cx, handle);
+            if cx.is_shadow_root(node) {
+                Ok(node)
+            } else {
+                Err(ApiError::type_error(message()))
+            }
+        })
+        .collect()
+}
+
 /// `getComposedRanges(options)` (W3C Selection API; Blink's
 /// `DOMSelection::getComposedRanges`): returns an empty sequence when empty,
 /// or a single `StaticRange` representing the composed selection rescoped out
@@ -455,19 +480,12 @@ pub(crate) fn get_composed_ranges<'gc, O: OpFront>(
     this: Gc<'gc, Selection>,
     options: &GetComposedRangesOptions<O::Node>,
 ) -> Result<Vec<Gc<'gc, Range>>, ApiError> {
-    let mut shadow_roots = Vec::new();
-    if let Some(listed) = &options.shadowRoots {
-        shadow_roots.reserve(listed.0.len());
-        for handle in &listed.0 {
-            let node = op.node(cx, handle);
-            if !cx.is_shadow_root(node) {
-                return Err(ApiError::type_error(
-                    "Failed to execute 'getComposedRanges' on 'Selection': Failed to read the 'shadowRoots' property from 'GetComposedRangesOptions': Failed to convert value to 'ShadowRoot'.",
-                ));
-            }
-            shadow_roots.push(node);
-        }
-    }
+    let shadow_roots = listed_shadow_roots(
+        op,
+        cx,
+        options.shadowRoots.as_ref(),
+        || "Failed to execute 'getComposedRanges' on 'Selection': Failed to read the 'shadowRoots' property from 'GetComposedRangesOptions': Failed to convert value to 'ShadowRoot'.",
+    )?;
     let Some((mut start, mut end)) = composed_endpoints_of(cx, this) else {
         return Ok(Vec::new());
     };

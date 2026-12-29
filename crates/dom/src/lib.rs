@@ -271,8 +271,8 @@ pub use intersection::{
 };
 pub use link_sheet::SentSheet;
 pub use lists::{
-    CssStyleDeclaration, DeclarationOwner, DomImplementation, DomMatrix, DomPoint, DomQuad,
-    DomRect, DomRectList, DomStringMap, DomTokenList, NodeList, StyleTarget,
+    CaretPosition, CssStyleDeclaration, DeclarationOwner, DomImplementation, DomMatrix, DomPoint,
+    DomQuad, DomRect, DomRectList, DomStringMap, DomTokenList, NodeList, StyleTarget,
 };
 pub use media::{
     DueMediaTask, MediaDecoders, MediaDecodersNow, MediaError, MediaFailure, MediaLoad,

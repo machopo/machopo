@@ -16,11 +16,11 @@ use std::cell::{Cell, RefCell};
 use elise::{Erased, Gc, GcObject, HeapVector, JsEdge, LocalExternal, Member, Persistent};
 
 use crate::{
-    CharacterData, CssStyleDeclaration, Cx, DoctypeData, DocumentData, DomImplementation,
-    DomMatrix, DomPoint, DomQuad, DomRect, DomRectList, DomString, DomStringMap, DomTokenList,
-    ElementData, HAS_LISTENERS, HtmlCollection, Location, MutationObserver, MutationRecord, NameId,
-    Node, NodeKind, NodeList, NodeRareData, NodeRareDataInit, NodeRef, NodeRoot, Window, names,
-    sites,
+    CaretPosition, CharacterData, CssStyleDeclaration, Cx, DoctypeData, DocumentData,
+    DomImplementation, DomMatrix, DomPoint, DomQuad, DomRect, DomRectList, DomString, DomStringMap,
+    DomTokenList, ElementData, HAS_LISTENERS, HtmlCollection, Location, MutationObserver,
+    MutationRecord, NameId, Node, NodeKind, NodeList, NodeRareData, NodeRareDataInit, NodeRef,
+    NodeRoot, Window, names, sites,
 };
 
 /// An event: its type, its flags, when it was made, and what a dispatch
@@ -431,6 +431,7 @@ pub enum ObjectRef<'gc> {
     DomMatrix(Gc<'gc, DomMatrix>),
     DomRect(Gc<'gc, DomRect>),
     DomRectList(Gc<'gc, DomRectList>),
+    CaretPosition(Gc<'gc, CaretPosition>),
     DomImplementation(Gc<'gc, DomImplementation>),
     CssStyleSheet(Gc<'gc, crate::CssStyleSheet>),
     CssRule(Gc<'gc, crate::CssRule>),
@@ -542,6 +543,7 @@ impl<'gc> ObjectRef<'gc> {
             Self::DomMatrix(object) => object.erase(),
             Self::DomRect(object) => object.erase(),
             Self::DomRectList(object) => object.erase(),
+            Self::CaretPosition(object) => object.erase(),
             Self::DomImplementation(object) => object.erase(),
             Self::CssStyleSheet(object) => object.erase(),
             Self::CssRule(object) => object.erase(),
@@ -954,6 +956,12 @@ impl<'gc> From<Gc<'gc, DomRectList>> for ObjectRef<'gc> {
     }
 }
 
+impl<'gc> From<Gc<'gc, CaretPosition>> for ObjectRef<'gc> {
+    fn from(position: Gc<'gc, CaretPosition>) -> Self {
+        Self::CaretPosition(position)
+    }
+}
+
 impl<'gc> From<Gc<'gc, MutationObserver>> for ObjectRef<'gc> {
     fn from(observer: Gc<'gc, MutationObserver>) -> Self {
         Self::MutationObserver(observer)
@@ -1286,6 +1294,7 @@ pub enum ObjectRoot {
     DomMatrix(Persistent<DomMatrix>),
     DomRect(Persistent<DomRect>),
     DomRectList(Persistent<DomRectList>),
+    CaretPosition(Persistent<CaretPosition>),
     DomImplementation(Persistent<DomImplementation>),
     CssStyleSheet(Persistent<crate::CssStyleSheet>),
     CssRule(Persistent<crate::CssRule>),
@@ -1408,6 +1417,7 @@ impl ObjectRoot {
             Self::DomMatrix(root) => ObjectRef::DomMatrix(root.get(cx)),
             Self::DomRect(root) => ObjectRef::DomRect(root.get(cx)),
             Self::DomRectList(root) => ObjectRef::DomRectList(root.get(cx)),
+            Self::CaretPosition(root) => ObjectRef::CaretPosition(root.get(cx)),
             Self::DomImplementation(root) => ObjectRef::DomImplementation(root.get(cx)),
             Self::CssStyleSheet(root) => ObjectRef::CssStyleSheet(root.get(cx)),
             Self::CssRule(root) => ObjectRef::CssRule(root.get(cx)),
@@ -2873,6 +2883,7 @@ impl<'gc> Cx<'_, 'gc> {
             ObjectRef::DomMatrix(matrix) => self.matrix_wrapper_edge(matrix),
             ObjectRef::DomRect(rect) => self.rect_wrapper_edge(rect),
             ObjectRef::DomRectList(list) => self.rect_list_wrapper_edge(list),
+            ObjectRef::CaretPosition(position) => self.caret_position_wrapper_edge(position),
             ObjectRef::DomImplementation(implementation) => {
                 self.dom_implementation_wrapper_edge(implementation)
             }
@@ -3106,6 +3117,9 @@ impl<'gc> Cx<'_, 'gc> {
             ObjectRef::DomMatrix(matrix) => ObjectRoot::DomMatrix(Persistent::new(self.gc, matrix)),
             ObjectRef::DomRect(rect) => ObjectRoot::DomRect(Persistent::new(self.gc, rect)),
             ObjectRef::DomRectList(list) => ObjectRoot::DomRectList(Persistent::new(self.gc, list)),
+            ObjectRef::CaretPosition(position) => {
+                ObjectRoot::CaretPosition(Persistent::new(self.gc, position))
+            }
             ObjectRef::DomImplementation(implementation) => {
                 ObjectRoot::DomImplementation(Persistent::new(self.gc, implementation))
             }

@@ -321,6 +321,7 @@ fn a_guest_gets_the_plain_members() {
             "DOMRectReadOnly",
             "DOMRect",
             "DOMRectList",
+            "CaretPosition",
             "CharacterData",
             "Text",
             "NamedNodeMap",
@@ -422,6 +423,8 @@ fn a_guest_gets_the_plain_members() {
                     "replaceChildren",
                     "querySelectorAll",
                     "elementsFromPoint",
+                    "caretPositionFromPoint",
+                    "caretRangeFromPoint",
                     "getElementsByName",
                     "links",
                     "anchors",
@@ -505,6 +508,8 @@ fn a_guest_gets_the_plain_members() {
                     "querySelectorAll",
                     "getClientRects",
                     "getBoundingClientRect",
+                    // A dictionary.
+                    "checkVisibility",
                     // Promises, a dictionary or a boolean (`scrollIntoView`).
                     "scroll",
                     "scroll",

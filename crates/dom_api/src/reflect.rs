@@ -38,6 +38,30 @@ pub(crate) fn set_string<'gc, const N: NameId>(
     Ok(())
 }
 
+/// A `DOMString?` (ARIA's): the attribute's value as it is written, null
+/// without the attribute.
+pub(crate) fn nullable_string<'gc, const N: NameId>(
+    cx: &ApiCx<'_, 'gc>,
+    this: NodeRef<'gc>,
+) -> Result<Option<DomStr<'gc>>, ApiError> {
+    Ok(cx.attribute_value_by_id(this, N).map(DomStr::from))
+}
+
+/// Null (and `undefined`) removes the attribute.
+pub(crate) fn set_nullable_string<'gc, const N: NameId>(
+    cx: &ApiCx<'_, 'gc>,
+    this: NodeRef<'gc>,
+    value: Option<&str>,
+) -> Result<(), ApiError> {
+    match value {
+        Some(value) => set(cx, this, N, value),
+        None => {
+            cx.remove_attribute(this, &names::get(N));
+        }
+    }
+    Ok(())
+}
+
 /// A `USVString` reflecting a URL (`src`): none for no attribute; else
 /// its value parsed against the document's base URL, or as it is if that
 /// fails.

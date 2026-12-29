@@ -1977,3 +1977,304 @@ onload = () => testRunner.reportHarnessResults(run());
     assert_eq!(report(&url), expected.join(" / "));
     assert_eq!(report(&url), expected.join(" / "), "the DOM");
 }
+
+/// `checkVisibility()`: each row is what Chrome 159 answers with no options,
+/// `checkOpacity`, `opacityProperty`, `checkVisibilityCSS`,
+/// `visibilityProperty` and `contentVisibilityAuto`.
+#[test]
+fn check_visibility() {
+    let url = page(
+        "check-visibility.html",
+        r#"<!DOCTYPE html>
+<div id="collapse" style="visibility: collapse">x</div>
+<div id="clear" style="opacity: 0"><div id="in-clear" style="opacity: 1">x</div></div>
+<div id="faint" style="opacity: 0.001">x</div>
+<div id="hidden" style="visibility: hidden"><b id="shown" style="visibility: visible">x</b></div>
+<div id="contents" style="display: contents"><p id="in-contents">x</p></div>
+<div id="none" style="display: none"><p id="in-none">x</p></div>
+<div id="clear-host" style="opacity: 0"><i id="slotted">x</i></div>
+<div id="host"><i id="unslotted">x</i></div>
+<span id="empty"></span>
+<select id="select"><option id="option">x</option></select>
+<canvas id="canvas"><p id="fallback">x</p></canvas>
+<video id="video"><p id="in-video">x</p></video>
+<iframe id="iframe"></iframe>
+<svg><g id="group"></g></svg>
+<table><col id="col"><tr><td>x</td></tr></table>
+<input id="hidden-input" type="hidden">
+<script>
+onload = () => {
+  const $ = id => document.getElementById(id);
+  $('clear-host').attachShadow({ mode: 'open' }).innerHTML = '<p><slot></slot></p>';
+  $('host').attachShadow({ mode: 'closed' }).innerHTML = 'x';
+  $('iframe').append(document.createElement('p'));
+  const options = [undefined, { checkOpacity: true }, { opacityProperty: true },
+                   { checkVisibilityCSS: true }, { visibilityProperty: true },
+                   { contentVisibilityAuto: true }];
+  const row = e => options.map(o => +e.checkVisibility(o)).join('');
+  const log = [...document.querySelectorAll('[id]')].map(e => `${e.id} ${row(e)}`);
+  log.push(`in-iframe ${row($('iframe').firstChild)}`, `html ${row(document.documentElement)}`,
+           `head ${row(document.head)}`);
+  // As script leaves it, attached or not.
+  const e = document.createElement('div');
+  log.push(`detached ${row(e)}`);
+  document.body.append(e);
+  log.push(`attached ${row(e)}`);
+  e.style.display = 'none';
+  log.push(`now none ${row(e)}`);
+  log.push(`no frame ${row(document.implementation.createHTMLDocument().body)}`);
+  testRunner.reportHarnessResults(log.join('\n'));
+};
+</script>"#,
+    );
+    assert_eq!(
+        report(&url),
+        "collapse 111001\n\
+         clear 100111\n\
+         in-clear 100111\n\
+         faint 111111\n\
+         hidden 111001\n\
+         shown 111111\n\
+         contents 000000\n\
+         in-contents 111111\n\
+         none 000000\n\
+         in-none 000000\n\
+         clear-host 100111\n\
+         slotted 100111\n\
+         host 111111\n\
+         unslotted 000000\n\
+         empty 111111\n\
+         select 111111\n\
+         option 000000\n\
+         canvas 111111\n\
+         fallback 000000\n\
+         video 111111\n\
+         in-video 000000\n\
+         iframe 111111\n\
+         group 111111\n\
+         col 111111\n\
+         hidden-input 000000\n\
+         in-iframe 000000\n\
+         html 111111\n\
+         head 000000\n\
+         detached 000000\n\
+         attached 111111\n\
+         now none 000000\n\
+         no frame 000000"
+    );
+}
+
+/// `caretPositionFromPoint()` and `caretRangeFromPoint()`: each row is what
+/// Chrome 159 answers, the position, then the range's start (`=` if the
+/// same).
+#[test]
+fn caret_positions_at_points() {
+    let url = page(
+        "caret-positions.html",
+        r#"<!DOCTYPE html>
+<style>
+  body { margin: 0; font: 20px/24px monospace; width: 600px }
+  #empty { height: 30px }
+  #side { float: left; width: 60px }
+  #menu { position: absolute; left: 400px }
+  #scroller { height: 24px; overflow: hidden }
+  #transformed { transform: translateX(100px) }
+</style>
+<div id="text">hello</div>
+<div id="none" style="user-select: none">hello</div>
+<div id="clear" style="opacity: 0">hello</div>
+<div id="empty"></div>
+<div id="float"><div id="side">side</div>beside</div>
+<div id="over"><div id="menu">menu</div><span id="flow">flow</span></div>
+<div id="only-float" style="height: 40px"><div style="float: left">fl</div></div>
+<div id="before"><i id="i">it</i> tail</div>
+<div id="scroller">one<br>two</div>
+<div id="transformed">hello</div>
+<div id="br">x<br><br>y</div>
+<div id="images"><img id="img" width="40" height="20"><canvas id="canvas" width="40" height="20"></canvas><iframe id="iframe" width="40" height="20" srcdoc="framed"></iframe></div>
+<div id="media"><video id="video" width="60" height="30"></video><video id="controls" width="300" height="60" controls></video></div>
+<div id="controls-row"><input id="input" value="abcdef"><input id="no-value" placeholder="hint"><input id="check" type="checkbox"><button id="button">push</button></div>
+<div id="area"><textarea id="textarea" rows="3" cols="10">ab
+cdef</textarea></div>
+<div id="host"></div>
+<div id="around-input"><input id="wide" value="ab"></div>
+<div id="around-video"><video id="other" width="60" height="30" controls></video></div>
+<div id="tall" style="height: 60px"><img id="low" width="40" height="20"></div>
+<div id="padded">ab<span id="padding" style="padding: 0 40px"></span>cd</div>
+<svg width="40" height="40" style="display: block"><circle id="circle" cx="20" cy="20" r="20" /></svg>
+<div id="behind"><div id="through" style="pointer-events: none">hello</div></div>
+<script>
+onload = () => {
+  const $ = id => document.getElementById(id);
+  const log = [];
+  const name = node => node.id || (node.nodeType === 3 ? JSON.stringify(node.data) : node.nodeName);
+  const show = (node, offset) => `${name(node)} ${offset}`;
+  const ask = (label, x, y, options) => {
+    const position = document.caretPositionFromPoint(x, y, options);
+    const range = document.caretRangeFromPoint(x, y);
+    const at = position && show(position.offsetNode, position.offset);
+    const start = range && show(range.startContainer, range.startOffset);
+    log.push(`${label}: ${at}, ${at === start ? '=' : start}`);
+    return position;
+  };
+  // At a part of `element`'s box; or by a character of its text, all of it on
+  // one line.
+  const at = (element, x, y = 0.5, options) => {
+    element.scrollIntoView({ block: 'center' });
+    const box = element.getBoundingClientRect();
+    return ask(`${element.id} ${x}`, box.left + box.width * x, box.top + box.height * y, options);
+  };
+  const after = (element, count, options) => {
+    element.scrollIntoView({ block: 'center' });
+    const text = element.firstChild;
+    const range = new Range();
+    range.setStart(text, 0);
+    range.setEnd(text, count);
+    const box = range.getBoundingClientRect();
+    return ask(`${element.id} after ${count}`, box.right, box.top + 5, options);
+  };
+  $('scroller').scrollTop = 24;
+  after($('text'), 2);
+  at($('text'), 0.99);
+  after($('none'), 2);
+  after($('clear'), 2);
+  at($('empty'), 0.5);
+  after($('side'), 1);
+  at($('float'), 0.99);
+  after($('menu'), 1);
+  // Nearer to the box over it than to the text in it.
+  ask('near menu', 380, $('over').getBoundingClientRect().top + 5);
+  at($('only-float'), 0.5);
+  after($('i'), 1);
+  at($('before'), 0.99);
+  at($('scroller'), 0.99);
+  after($('transformed'), 2);
+  at($('br'), 0.5, 0.5);
+  for (const id of ['img', 'canvas', 'iframe', 'video', 'controls', 'check']) {
+    at($(id), 0.3);
+    at($(id), 0.9);
+  }
+  at($('input'), 0.02);
+  const inInput = at($('input'), 0.95);
+  at($('no-value'), 0.3);
+  after($('button'), 2);
+  const inArea = at($('textarea'), 0.9, 0.5);
+  const root = $('host').attachShadow({ mode: 'closed' });
+  root.innerHTML = '<b id="b">hello</b><div id="inner"></div><input id="in-shadow" value="abc">';
+  const inner = root.getElementById('inner').attachShadow({ mode: 'open' });
+  inner.innerHTML = '<u id="u">hello</u>';
+  const b = root.getElementById('b'), u = inner.getElementById('u');
+  after(b, 2);
+  after(b, 2, { shadowRoots: [root] });
+  after(u, 2, { shadowRoots: [root] });
+  after(u, 2, { shadowRoots: [inner] });
+  at(root.getElementById('in-shadow'), 0.95, 0.5, { shadowRoots: [root] });
+  // Around what a caret can't go into: before it, after it, below it.
+  for (const id of ['around-input', 'around-video', 'tall']) {
+    $(id).scrollIntoView({ block: 'center' });
+    const box = $(id).firstChild.getBoundingClientRect();
+    ask(`right of ${$(id).firstChild.id}`, box.right + 50, box.top + 5);
+  }
+  at($('tall'), 0.01, 0.95);
+  at($('padding'), 0.1, 0.5);
+  at($('circle'), 0.5);
+  at($('through'), 0.01);
+  scrollTo(0, 0);
+  ask('left of the viewport', -1, 5);
+  ask('above the viewport', 5, -1);
+  ask('right of the viewport', innerWidth, 5);
+  ask('below the viewport', 5, innerHeight);
+  // The carets' rects: the text's, of no width; none where there is none.
+  const same = (rect, box) => rect.width === 0 && rect.height > 10 &&
+      rect.left >= box.left && rect.right <= box.right && rect.top >= box.top - 5 && rect.bottom <= box.bottom + 5;
+  for (const [position, element] of [[after($('text'), 2), $('text')], [inInput, $('input')], [inArea, $('textarea')]]) {
+    log.push(same(position.getClientRect(), element.getBoundingClientRect()));
+  }
+  const none = at($('empty'), 0.5).getClientRect();
+  log.push([none.x, none.y, none.width, none.height]);
+  const position = after($('text'), 2);
+  log.push(position.getClientRect() !== position.getClientRect(), position instanceof CaretPosition);
+  // It stays where it was.
+  $('text').firstChild.data = '';
+  log.push(show(position.offsetNode, position.offset), position.getClientRect().height);
+  const thrown = f => { try { f(); return 'nothing'; } catch (e) { return e.name; } };
+  log.push(thrown(() => document.caretPositionFromPoint()), thrown(() => document.caretPositionFromPoint(NaN, 1)),
+           thrown(() => document.caretPositionFromPoint(1, 1, { shadowRoots: [document.body] })),
+           thrown(() => document.caretRangeFromPoint(NaN)));
+  const other = document.implementation.createHTMLDocument();
+  log.push(`${other.caretPositionFromPoint(0, 0)} ${other.caretRangeFromPoint(0, 0)}`);
+  document.body.textContent = '';
+  ask('nothing', 5, 5);
+  testRunner.reportHarnessResults(log.join('\n'));
+};
+</script>"#,
+    );
+    assert_eq!(
+        report(&url),
+        r#"text after 2: "hello" 2, =
+text 0.99: "hello" 5, =
+none after 2: "hello" 2, =
+clear after 2: "hello" 2, =
+empty 0.5: empty 0, =
+side after 1: "side" 1, =
+float 0.99: "beside" 6, =
+menu after 1: "menu" 1, =
+near menu: "flow" 4, =
+only-float 0.5: "fl" 2, =
+i after 1: "it" 1, =
+before 0.99: " tail" 5, =
+scroller 0.99: "two" 3, =
+transformed after 2: "hello" 2, =
+br 0.5: br 2, =
+img 0.3: images 0, =
+img 0.9: images 1, =
+canvas 0.3: canvas 0, =
+canvas 0.9: images 2, =
+iframe 0.3: images 2, =
+iframe 0.9: images 3, =
+video 0.3: video 0, =
+video 0.9: media 1, =
+controls 0.3: media 1, =
+controls 0.9: media 1, =
+check 0.3: controls-row 2, =
+check 0.9: controls-row 2, =
+input 0.02: input 0, controls-row 0
+input 0.95: input 6, controls-row 0
+no-value 0.3: no-value 0, controls-row 1
+button after 2: "push" 2, =
+textarea 0.9: textarea 7, area 0
+b after 2: BODY 30, =
+b after 2: "hello" 2, BODY 30
+u after 2: #document-fragment 1, BODY 30
+u after 2: "hello" 2, BODY 30
+in-shadow 0.95: in-shadow 3, BODY 30
+right of wide: around-input 1, =
+right of other: around-video 1, =
+right of low: tall 1, =
+tall 0.01: tall 1, =
+padding 0.1: "cd" 0, =
+circle 0.5: circle 0, =
+through 0.01: "hello" 1, =
+left of the viewport: null, =
+above the viewport: null, =
+right of the viewport: null, =
+below the viewport: null, =
+text after 2: "hello" 2, =
+true
+true
+true
+empty 0.5: empty 0, =
+0,0,0,0
+text after 2: "hello" 2, =
+true
+true
+"" 2
+0
+TypeError
+TypeError
+TypeError
+nothing
+null null
+nothing: BODY 0, ="#
+    );
+}

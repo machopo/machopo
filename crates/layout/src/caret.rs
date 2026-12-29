@@ -11,7 +11,7 @@
 //! empty inline elements before it back to there), as the candidate must
 //! stay in the host's editable content.
 
-use computed_style::{Display, TableDisplay, UserSelect};
+use computed_style::{Display, Float, TableDisplay, UserSelect};
 use dom::{Cx, NodeKind, NodeRef, names};
 use gfx::{CaretAffinity, NodeId, PointF};
 
@@ -491,17 +491,45 @@ impl ScoredHit {
     }
 }
 
-/// Whether a box or text run with `style` for `node` can be selected by page
-/// pointer hit-testing. Per CSS UI 4, editable elements (`contenteditable`)
-/// compute used `user-select: contain` and remain selectable even when
-/// `user-select: none` is authored.
-pub(crate) fn is_selectable_node(
-    style: &computed_style::ComputedStyle,
-    node: NodeId,
-    is_editable: &dyn Fn(NodeId) -> bool,
-) -> bool {
-    style.is_visible()
-        && (style.rare_inherited.user_select != UserSelect::None || is_editable(node))
+/// What a point can be resolved to (`Geometry::position_for_point`,
+/// `Geometry::closest_position_for_point`).
+#[derive(Clone, Copy)]
+pub(crate) struct CaretTargets<'a> {
+    /// Elements a caret goes before or after, never into (form controls and
+    /// replaced elements, whose UA shadow trees aren't the page's).
+    pub(crate) is_atomic: &'a dyn Fn(NodeId) -> bool,
+    /// For a selection the pointer makes, whether a node is editable; none
+    /// for script's question, which `user-select` doesn't matter to.
+    pub(crate) selection: Option<&'a dyn Fn(NodeId) -> bool>,
+    /// Whether to look into floats and out-of-flow boxes.
+    pub(crate) out_of_flow: bool,
+}
+
+impl CaretTargets<'_> {
+    /// Whether a box or text run with `style` for `node` can be found. Per
+    /// CSS UI 4, editable elements (`contenteditable`) compute used
+    /// `user-select: contain` and remain selectable even when
+    /// `user-select: none` is authored.
+    pub(crate) fn takes(&self, style: &computed_style::ComputedStyle, node: NodeId) -> bool {
+        style.is_visible()
+            && self.selection.is_none_or(|is_editable| {
+                style.rare_inherited.user_select != UserSelect::None || is_editable(node)
+            })
+    }
+
+    /// Whether a caret goes before or after `fragment`, not into it.
+    fn is_leaf(&self, fragment: &BoxFragment) -> bool {
+        fragment
+            .node
+            .is_some_and(|id| (self.is_atomic)(id) || is_replaced_leaf(fragment))
+    }
+
+    /// Whether to look into `child`, a box in the one being searched.
+    fn enters(&self, child: &BoxFragment) -> bool {
+        !(child.hidden || child.pseudo.is_some())
+            && (self.out_of_flow
+                || !(child.style.is_out_of_flow() || child.style.float != Float::None))
+    }
 }
 
 pub(crate) fn is_replaced_leaf(fragment: &BoxFragment) -> bool {
@@ -527,8 +555,7 @@ fn score_line(
     fragment: &BoxFragment,
     line: &LineFragment,
     local_point: PointF,
-    is_atomic: &dyn Fn(NodeId) -> bool,
-    is_editable: &dyn Fn(NodeId) -> bool,
+    targets: CaretTargets<'_>,
 ) -> Option<ScoredHit> {
     if line.hidden {
         return None;
@@ -536,13 +563,17 @@ fn score_line(
     let dy = axis_distance(local_point.y, line.rect.y, line.rect.bottom());
     let center_dy = (local_point.y - (line.rect.y + line.rect.height * 0.5)).abs();
 
-    let mut best: Option<(f32, CaretHit)> = None;
-    let mut consider = |dx: f32, hit: CaretHit| {
+    // Between two (in an inline box's padding), the one after the point, as
+    // Blink's `InlineCursor::PositionForPointInInlineBox`.
+    let mut best: Option<(bool, f32, CaretHit)> = None;
+    let mut consider = |left: f32, right: f32, hit: CaretHit| {
+        let is_before = right < local_point.x;
+        let dx = axis_distance(local_point.x, left, right);
         if best
             .as_ref()
-            .is_none_or(|(best_dx, _)| dx.total_cmp(best_dx).is_lt())
+            .is_none_or(|&(best_is_before, best_dx, _)| (is_before, dx) < (best_is_before, best_dx))
         {
-            best = Some((dx, hit));
+            best = Some((is_before, dx, hit));
         }
     };
 
@@ -555,12 +586,11 @@ fn score_line(
         let Some((text_node, _)) = &run.source else {
             continue;
         };
-        if !is_selectable_node(run.style(), *text_node, is_editable) {
+        if !targets.takes(run.style(), *text_node) {
             continue;
         }
         let left = run.x;
         let right = run.x + run.advance;
-        let dx = axis_distance(local_point.x, left, right);
         let clamped_x = local_point.x.clamp(left, right);
         if let Some((mut offset, mut affinity)) = run.offset_for_x(clamped_x) {
             if let Some((nl_node, nl_offset)) = newline_end
@@ -571,7 +601,8 @@ fn score_line(
                 affinity = CaretAffinity::Upstream;
             }
             consider(
-                dx,
+                left,
+                right,
                 CaretHit::Text {
                     node: *text_node,
                     offset,
@@ -595,19 +626,20 @@ fn score_line(
         let Some(id) = child.node else {
             continue;
         };
-        if !(is_atomic(id) || is_replaced_leaf(child))
-            || !is_selectable_node(&child.style, id, is_editable)
-        {
+        if !targets.is_leaf(child) || !targets.takes(&child.style, id) {
             continue;
         }
         let left = link.offset.x;
         let right = left + child.size.width;
-        let dx = axis_distance(local_point.x, left, right);
-        let after = local_point.x > left + child.size.width * 0.5;
-        consider(dx, CaretHit::ElementEdge { node: id, after });
+        let after = is_after(
+            local_point,
+            (left, right),
+            (line.rect.y, line.rect.bottom()),
+        );
+        consider(left, right, CaretHit::ElementEdge { node: id, after });
     }
 
-    if let Some((dx, hit)) = best {
+    if let Some((_, dx, hit)) = best {
         return Some(ScoredHit {
             hit,
             dy,
@@ -619,7 +651,7 @@ fn score_line(
     // Line with only a `<br>` (no selectable runs or atomic inlines).
     if let Some(end) = &line.end
         && let LineEndKind::Break(br) = end.kind(&line.runs)
-        && is_selectable_node(&end.style, br, is_editable)
+        && targets.takes(&end.style, br)
     {
         let br_x = end.x(&line.runs);
         let dx = (local_point.x - br_x).abs();
@@ -637,6 +669,13 @@ fn score_line(
     None
 }
 
+/// Whether the caret goes after an element with nothing in it to go into: the
+/// point is past its middle, or below it, and not above it (Blink's
+/// `LayoutReplaced::PositionForPoint`).
+fn is_after(point: PointF, (left, right): (f32, f32), (top, bottom): (f32, f32)) -> bool {
+    point.y >= bottom || (point.y >= top && point.x > (left + right) * 0.5)
+}
+
 /// Finds the closest selectable position inside `fragment` (directly on its
 /// lines or recursively within non-atomic descendant boxes) to `local_point`
 /// in `fragment`'s border-box content coordinates.
@@ -645,19 +684,10 @@ pub(crate) fn position_for_point_in_subtree(
     local_point: PointF,
     scroll: &ScrollOffsets,
     sticky: &StickyOffsets,
-    is_atomic: &dyn Fn(NodeId) -> bool,
-    is_editable: &dyn Fn(NodeId) -> bool,
+    targets: CaretTargets<'_>,
 ) -> Option<CaretHit> {
     let mut best: Option<ScoredHit> = None;
-    search_subtree(
-        fragment,
-        local_point,
-        scroll,
-        sticky,
-        is_atomic,
-        is_editable,
-        &mut best,
-    );
+    search_subtree(fragment, local_point, scroll, sticky, targets, &mut best);
     best.map(|s| s.hit)
 }
 
@@ -666,8 +696,7 @@ fn search_subtree(
     local_point: PointF,
     scroll: &ScrollOffsets,
     sticky: &StickyOffsets,
-    is_atomic: &dyn Fn(NodeId) -> bool,
-    is_editable: &dyn Fn(NodeId) -> bool,
+    targets: CaretTargets<'_>,
     best: &mut Option<ScoredHit>,
 ) {
     if fragment.hidden || fragment.pseudo.is_some() {
@@ -675,16 +704,20 @@ fn search_subtree(
     }
 
     if let Some(id) = fragment.node
-        && (is_atomic(id) || is_replaced_leaf(fragment))
+        && targets.is_leaf(fragment)
     {
-        if is_selectable_node(&fragment.style, id, is_editable) {
+        if targets.takes(&fragment.style, id) {
             let dy = axis_distance(local_point.y, 0.0, fragment.size.height);
             let dx = axis_distance(local_point.x, 0.0, fragment.size.width);
             let center_dy = (local_point.y - fragment.size.height * 0.5).abs();
             let candidate = ScoredHit {
                 hit: CaretHit::ElementEdge {
                     node: id,
-                    after: local_point.x > fragment.size.width * 0.5,
+                    after: is_after(
+                        local_point,
+                        (0.0, fragment.size.width),
+                        (0.0, fragment.size.height),
+                    ),
                 },
                 dy,
                 dx,
@@ -699,16 +732,23 @@ fn search_subtree(
     }
 
     for line in &fragment.lines {
-        if let Some(candidate) = score_line(fragment, line, local_point, is_atomic, is_editable)
+        if let Some(candidate) = score_line(fragment, line, local_point, targets)
             && best.as_ref().is_none_or(|b| candidate.is_better_than(b))
         {
             *best = Some(candidate);
         }
     }
 
-    for link in &fragment.children {
+    // A form control or a replaced element on a line had its turn there.
+    let mut is_on_a_line = vec![false; fragment.children.len()];
+    for atomic in fragment.lines.iter().flat_map(|line| &line.atomic_inlines) {
+        if let Some(is_on_a_line) = is_on_a_line.get_mut(atomic.child) {
+            *is_on_a_line = true;
+        }
+    }
+    for (link, is_on_a_line) in fragment.children.iter().zip(is_on_a_line) {
         let child = &link.fragment;
-        if child.hidden || child.pseudo.is_some() {
+        if !targets.enters(child) || (is_on_a_line && targets.is_leaf(child)) {
             continue;
         }
         let mut child_origin = link.offset;
@@ -725,15 +765,7 @@ fn search_subtree(
             local_point.x - child_origin.x + child_scroll.x,
             local_point.y - child_origin.y + child_scroll.y,
         );
-        search_subtree(
-            child,
-            child_point,
-            scroll,
-            sticky,
-            is_atomic,
-            is_editable,
-            best,
-        );
+        search_subtree(child, child_point, scroll, sticky, targets, best);
     }
 }
 
@@ -742,12 +774,11 @@ fn search_subtree(
 pub(crate) fn position_for_point_in_lines(
     fragment: &BoxFragment,
     local_point: PointF,
-    is_atomic: &dyn Fn(NodeId) -> bool,
-    is_editable: &dyn Fn(NodeId) -> bool,
+    targets: CaretTargets<'_>,
 ) -> Option<CaretHit> {
     let mut best: Option<ScoredHit> = None;
     for line in &fragment.lines {
-        if let Some(candidate) = score_line(fragment, line, local_point, is_atomic, is_editable)
+        if let Some(candidate) = score_line(fragment, line, local_point, targets)
             && best.as_ref().is_none_or(|b| candidate.is_better_than(b))
         {
             best = Some(candidate);

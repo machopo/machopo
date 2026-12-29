@@ -30,6 +30,8 @@ capture
 charCode
 characterData
 characterDataOldValue
+checkOpacity
+checkVisibilityCSS
 childList
 clientX
 clientY
@@ -44,6 +46,7 @@ colorType
 columnNumber
 composed
 container
+contentVisibilityAuto
 credentials
 ctrlKey
 currentTime
@@ -154,6 +157,7 @@ oldURL
 oldValue
 oldVersion
 once
+opacityProperty
 origin
 originalPolicy
 p1
@@ -222,6 +226,7 @@ unique
 url
 view
 violatedDirective
+visibilityProperty
 w
 wasClean
 weight

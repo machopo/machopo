@@ -158,12 +158,18 @@ Chrome 159 的 `caretPositionFromPoint()` 和 `caretRangeFromPoint()`：
 | 文字 | text 節點和 offset | 一樣 |
 | `<input>`、`<textarea>` 的字 | 控制項本身，offset 是值裡的位置 | 控制項在父節點裡的位置 |
 | shadow tree 的字 | host 在父節點裡的位置；列在 `shadowRoots` 時是裡面的 text 節點 | host 在父節點裡的位置 |
-| 圖片的左半、checkbox | 它在父節點裡的位置 | 一樣 |
-| 圖片的右半 | 後面的 text 節點的開頭 | 一樣 |
+| 圖片、iframe | 左半是它前面，右半是它後面（父節點裡的位置） | 一樣 |
+| `<canvas>`、沒有控制列的 `<video>` | 左半是它自己和 0，右半是它後面 | 一樣 |
+| checkbox、`<select>`、`<progress>`、有控制列的 `<video>` | 一律是它前面 | 一樣 |
 | `<button>` 的字 | 裡面的 text 節點 | 一樣 |
+| 上面這些圖片和控制項的旁邊（它是最近的） | 左邊、上面是它前面，右邊、下面是它後面 | 一樣 |
 | `user-select: none` 的字、`opacity: 0` 的字 | 照樣是 text 節點 | 一樣 |
 | `pointer-events: none`、`visibility: hidden` 的字 | 後面的東西（這裡是 `body`） | 一樣 |
-| 視窗外面、什麼都沒有的地方 | `null` | `null` |
+| 字旁邊的空白 | 點到的元素裡最近的字；float 和 `position: absolute` 的盒子最後才看 | 一樣 |
+| 行內兩段東西中間的空隙（例如 padding） | 後面那一段的開頭 | 一樣 |
+| `<pre>` 的空行 | 那個換行的 offset | 一樣 |
+| 裡面沒有字的元素 | 那個元素和 0 | 一樣 |
+| 視窗外面 | `null` | `null` |
 | 沒有參數 | `TypeError` | 當成 0, 0 |
 
 三家都有這兩個方法；`shadowRoots` 三家也都收。`CaretPosition.getClientRect()` 也都有。

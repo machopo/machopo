@@ -1158,6 +1158,31 @@ fn the_element_at_a_point() {
     }
 }
 
+/// `checkVisibility()` needs styles only: nothing is laid out. (What it
+/// answers is tested in a whole browser.)
+#[test]
+fn whether_an_element_is_visible_lays_nothing_out() {
+    let (mut dom, nodes, log) = page(false, &["div"]);
+    let [_, _, _, div] = nodes.as_slice() else {
+        unreachable!()
+    };
+    let div_id = id(&dom, div);
+    fake(&dom, |fake| {
+        fake.hidden.push(div_id);
+    });
+    log.borrow_mut().clear();
+    let visible = |dom: &mut TestDom, options: &[Arg]| {
+        let ret = method(dom, div, "Element", "checkVisibility", options);
+        matches!(ret.unwrap(), Ret::Bool(true))
+    };
+    assert!(visible(&mut dom, &[]));
+    assert!(!visible(
+        &mut dom,
+        &[Arg::Dict(vec![("visibilityProperty", Some(true))])]
+    ));
+    assert!(!log.borrow().iter().any(|did| did == "layout"), "{log:?}");
+}
+
 /// The window's viewport: its size whole CSS px, its scroll offset, its
 /// scale; the browser window's rect, 0 without one; none lays out.
 #[test]

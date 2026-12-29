@@ -9409,6 +9409,20 @@ impl ObjectType for dom::DomRectList {
     }
 }
 
+impl ObjectType for dom::CaretPosition {
+    type Ref<'gc> = Gc<'gc, dom::CaretPosition>;
+
+    #[inline]
+    fn this<'gc, O: OpFront>(op: &mut O, cx: &ApiCx<'_, 'gc>, _: usize) -> Self::Ref<'gc> {
+        op.this_as::<dom::CaretPosition>(cx)
+            .expect("the front end's checks: `this` is a caret position")
+    }
+
+    fn object<'gc>(object: Self::Ref<'gc>) -> ObjectRef<'gc> {
+        ObjectRef::CaretPosition(object)
+    }
+}
+
 impl ObjectType for dom::History {
     type Ref<'gc> = Gc<'gc, dom::History>;
 
@@ -11279,6 +11293,7 @@ pub fn interface_of<'gc>(cx: &ApiCx<'_, 'gc>, object: ObjectRef<'gc>) -> usize {
         }
         ObjectRef::DomRect(_) => const { crate::declare::interface_index("DOMRect") },
         ObjectRef::DomRectList(_) => const { crate::declare::interface_index("DOMRectList") },
+        ObjectRef::CaretPosition(_) => const { crate::declare::interface_index("CaretPosition") },
         ObjectRef::DomImplementation(_) => {
             const { crate::declare::interface_index("DOMImplementation") }
         }

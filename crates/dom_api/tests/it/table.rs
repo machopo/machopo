@@ -328,6 +328,7 @@ fn interfaces_have_their_parents_and_kinds_parents_first() {
             "DOMRectReadOnly",
             "DOMRect",
             "DOMRectList",
+            "CaretPosition",
             "CharacterData",
             "Text",
             "Attr",
@@ -461,6 +462,7 @@ fn interfaces_have_their_parents_and_kinds_parents_first() {
                 | "DOMRectReadOnly"
                 | "DOMRect"
                 | "DOMRectList"
+                | "CaretPosition"
                 | "DOMImplementation"
                 | "CustomElementRegistry"
                 | "Navigator"

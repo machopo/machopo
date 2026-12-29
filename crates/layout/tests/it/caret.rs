@@ -207,6 +207,107 @@ fn position_for_point_resolves_text_replaced_user_select_none_and_editable() {
     });
 }
 
+/// What script asks is only in the element hit: whether it can be selected
+/// doesn't matter, floats and out-of-flow boxes come last, and an element
+/// with no text is the answer.
+#[test]
+fn closest_position_is_in_the_element_hit() {
+    let mut page = Page::build(
+        "<style>html, body { margin: 0; font: 16px/20px monospace; }</style>\
+         <p id=p>above</p>\
+         <div id=none style='user-select: none'>none</div>\
+         <div id=over style='position: relative'><b id=menu style='position: absolute; left: 300px'>menu</b>\
+         <i id=side style='float: right'>side</i>flow</div>\
+         <div id=only><b style='float: left'>side</b></div>\
+         <div id=empty style='height: 20px'></div>\
+         <div id=hidden style='visibility: hidden'>hidden</div>",
+    );
+    let view = page.lay_out().view;
+    let scroll = layout::ScrollOffsets::default();
+    let sticky = layout::StickyOffsets::default();
+    let geom = page
+        .tree
+        .geometry(&view, gfx::PointF::new(0.0, 0.0), &scroll, &sticky);
+    page.read(|cx, document| {
+        let is_atomic = |_| false;
+        // The text (or the element) found, and the offset in it.
+        let ask = |id: &str, x: f32| {
+            let element = find(cx, document, id);
+            let rect = geom.client_rects(cx.node_id(element))[0];
+            let point = gfx::PointF::new(x, rect.y + 5.0);
+            match geom.closest_position_for_point(point, cx.node_id(element), None, &is_atomic) {
+                layout::CaretHit::Text { node, offset, .. } => {
+                    let text = cx.node_by_id(node).unwrap();
+                    (cx.data(text).unwrap().to_string(), offset)
+                }
+                layout::CaretHit::EmptyContainer { node } => {
+                    assert_eq!(node, cx.node_id(element));
+                    ("itself".to_owned(), 0)
+                }
+                hit => panic!("{hit:?}"),
+            }
+        };
+        assert_eq!(ask("none", 500.0), ("none".to_owned(), 4));
+        // Beside the out-of-flow box, and over the float.
+        assert_eq!(ask("over", 290.0), ("flow".to_owned(), 4));
+        assert_eq!(ask("over", 799.0), ("flow".to_owned(), 4));
+        assert_eq!(ask("only", 500.0).1, 4);
+        assert_eq!(ask("empty", 5.0), ("itself".to_owned(), 0));
+        assert_eq!(ask("hidden", 5.0), ("itself".to_owned(), 0));
+    });
+}
+
+/// On a line, between two things the one after the point; above an image the
+/// caret goes before it, and below its line after it, wherever the point is
+/// across it.
+#[test]
+fn positions_between_and_around_things() {
+    let mut page = Page::build(
+        "<style>html, body { margin: 0; font: 16px/20px monospace; }</style>\
+         <div id=gap>ab<span id=pad style='padding: 0 40px'></span>cd</div>\
+         <div><img width=40 height=20><span id=beside style='padding-left: 10px'>text</span></div>\
+         <div id=tall style='padding: 20px 0'><img id=img width=40 height=10></div>",
+    );
+    let view = page.lay_out().view;
+    let scroll = layout::ScrollOffsets::default();
+    let sticky = layout::StickyOffsets::default();
+    let geom = page
+        .tree
+        .geometry(&view, gfx::PointF::new(0.0, 0.0), &scroll, &sticky);
+    page.read(|cx, document| {
+        let is_atomic = |id| cx.is_img(cx.node_by_id(id).unwrap());
+        // At a point of the element's box.
+        let ask = |id: &str, x: f32, y: f32| {
+            let element = find(cx, document, id);
+            let rect = geom.client_rects(cx.node_id(element))[0];
+            let point = gfx::PointF::new(rect.x + x, rect.y + y);
+            geom.closest_position_for_point(point, cx.node_id(element), None, &is_atomic)
+        };
+        let text = |hit| match hit {
+            layout::CaretHit::Text { node, offset, .. } => {
+                let text = cx.node_by_id(node).unwrap();
+                (cx.data(text).unwrap().to_string(), offset)
+            }
+            hit => panic!("{hit:?}"),
+        };
+        assert_eq!(text(ask("pad", 5.0, 5.0)), ("cd".to_owned(), 0));
+        assert_eq!(text(ask("pad", 75.0, 5.0)), ("cd".to_owned(), 0));
+        // Past the image that is closer, too.
+        assert_eq!(text(ask("beside", 2.0, 5.0)), ("text".to_owned(), 0));
+        let img = cx.node_id(find(cx, document, "img"));
+        let around = |x, y| match ask("tall", x, y) {
+            layout::CaretHit::ElementEdge { node, after } => {
+                assert_eq!(node, img);
+                after
+            }
+            hit => panic!("{hit:?}"),
+        };
+        assert!(!around(5.0, 30.0) && around(35.0, 30.0) && around(500.0, 30.0));
+        assert!(!around(5.0, 5.0) && !around(35.0, 5.0));
+        assert!(around(5.0, 55.0) && around(35.0, 55.0));
+    });
+}
+
 #[test]
 fn empty_editing_host_has_line_if_empty_and_visual_lines() {
     let mut page = Page::build(

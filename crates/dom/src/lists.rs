@@ -186,6 +186,16 @@ pub struct DomRectList {
     wrapper: JsEdge,
 }
 
+/// Where a caret goes (`CaretPosition`, Blink's): a node and an offset into
+/// it as they were when it was made, or a text control and an offset into
+/// its value.
+#[derive(GcObject)]
+pub struct CaretPosition {
+    node: Member<Node>,
+    offset: u32,
+    wrapper: JsEdge,
+}
+
 /// A document's `implementation` (DOM's `DOMImplementation`, Blink's): what
 /// makes doctypes and documents for it.
 #[derive(GcObject)]
@@ -652,6 +662,31 @@ impl<'gc> Cx<'_, 'gc> {
     ) -> Option<Gc<'gc, DomRect>> {
         let index = usize::try_from(index).ok()?;
         list.rects.get(self.gc)?.get(self.gc, index)
+    }
+
+    /// A new `CaretPosition` at `offset` in `node`.
+    pub fn new_caret_position(&self, node: NodeRef<'gc>, offset: u32) -> Gc<'gc, CaretPosition> {
+        self.gc.alloc_in(
+            &sites::OTHER,
+            CaretPositionInit {
+                node: Some(node),
+                offset,
+                wrapper: (),
+            },
+        )
+    }
+
+    /// The node and the offset into it `position` was made with.
+    pub fn caret_position(&self, position: Gc<'gc, CaretPosition>) -> (NodeRef<'gc>, u32) {
+        let node = position.node.get(self.gc).expect("a caret position's node");
+        (node, position.offset)
+    }
+
+    pub(crate) fn caret_position_wrapper_edge(
+        &self,
+        position: Gc<'gc, CaretPosition>,
+    ) -> &'gc JsEdge {
+        &position.into_ref().wrapper
     }
 
     pub(crate) fn rect_wrapper_edge(&self, rect: Gc<'gc, DomRect>) -> &'gc JsEdge {
