@@ -125,18 +125,23 @@ def pages(tests: Path, version: int) -> list[str]:
     return found
 
 
-class Expected:
-    """What `text`, `expected.txt`'s, has of this version's pages."""
+# What `expected.txt` calls the systems, by `sys.platform`.
+SYSTEMS = {"linux": "linux", "darwin": "macos", "win32": "windows"}
 
-    def __init__(self, text: str, version: int) -> None:
+
+class Expected:
+    """What `text`, `expected.txt`'s, has of this version's pages on `system`, one of `SYSTEMS`."""
+
+    def __init__(self, text: str, version: int, system: str) -> None:
         # Pages, and folders with all that is in them.
         self.fail: set[str] = set()
         # Those that some GPUs' drivers do right.
         self.may_pass: set[str] = set()
         for line in text.splitlines():
             path, *more = line.split("#", 1)[0].split() or [""]
-            versions = [word for word in more if word != "?"]
-            if path and (not versions or str(version) in versions):
+            systems = [word for word in more if word in SYSTEMS.values()]
+            versions = [word for word in more if word != "?" and word not in systems]
+            if path and (not versions or str(version) in versions) and (not systems or system in systems):
                 (self.may_pass if "?" in more else self.fail).add(path)
 
     def is_as_expected(self, page: str, is_ok: bool) -> bool:
@@ -401,7 +406,8 @@ def main(asked: list[str], version: int, browser: str, profile: str, build: bool
     except Problem as problem:
         print(problem)
         return 2
-    expected = Expected(EXPECTED.read_text(encoding="utf-8") if binary else "", version)
+    system = SYSTEMS.get(sys.platform, sys.platform)
+    expected = Expected(EXPECTED.read_text(encoding="utf-8") if binary else "", version, system)
     lines, is_expected = report(said, expected)
     print("\n".join(lines))
     passed = sum(one.is_ok() for one in said)
