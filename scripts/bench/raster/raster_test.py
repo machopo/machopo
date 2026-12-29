@@ -9,7 +9,9 @@ headless) on a tall page of its own, scrolled and resized a few steps.
 from __future__ import annotations
 
 import argparse
-import os
+import contextlib
+import io
+import json
 import sys
 import tempfile
 import time
@@ -19,6 +21,7 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import raster  # noqa: E402
+import replay  # noqa: E402
 import speedometer  # noqa: E402
 
 
@@ -200,18 +203,67 @@ class ReadingTests(unittest.TestCase):
                       text)
         self.assertIn("headless, device scale factor 2, the default raster threads;", text)
         self.assertIn("headless, device scale factor 2, 3 raster threads;", threaded)
-        self.assertIn("| page | scroll | 4 | 10.0 | 2.5, 5.0 | 2.0 | 8 | 6 (75%) | 12 |", text)
-        self.assertIn("| page | resize | 0 | 0 | 0.0, 0 | 0 | 0 | 0 | 0 |", text)
+        self.assertIn("| page | scroll | 4 | 10.0 | 2.5, 5.0 | 2.0 | 8 | 1250 | 6 (75%) | 12 |", text)
+        self.assertIn("| page | resize | 0 | 0 | 0.0, 0 | 0 | 0 |  | 0 | 0 |", text)
+        self.assertIn("One run;", text)
+        self.assertNotIn("From recordings", text)
         # The parts of the raster, of `PrepareTiles`; the tiles, of those rastered.
         self.assertIn("| page | scroll | 5.0 (50%) | 2.0 (20%) | 0.5 (5%) | 1.0 (10%) (0.6, 0.3) | 4 (50%) | 2 (25%) "
                       "| 1 (12%) | 1 (12%) | 0 (0%) |", text)
         # A run from before the parts were told has none.
         self.assertIn("| page | resize | 0 | 0 | 0 | 0 (0, 0) | 0 | 0 | 0 | 0 | 0 |", text)
 
-    def test_an_unknown_page(self):
-        args = argparse.Namespace(pages="nowhere", window=False, scale=2.0, raster_threads=None)
-        with open(os.devnull, "w", encoding="utf-8") as quiet, mock.patch("sys.stdout", new=quiet):
+    def test_several_runs_as_one(self):
+        def run(total, count, solid):
+            return {"scroll": {"prepare_tiles": {"count": count, "total_ms": total, "max_ms": 1.0},
+                               "main_frames": {"count": 1, "total_ms": 1.0, "max_ms": 1.0},
+                               "tiles": {"rastered": 10, "solid": solid, "skipped": 0}}}
+
+        three = raster.together([run(9.0, 3, 1), run(4.0, 5, 9), run(5.0, 4, 2)])
+        self.assertEqual(three["scroll"]["prepare_tiles"], {"count": 4, "total_ms": 5.0, "max_ms": 1.0})
+        self.assertEqual(three["scroll"]["tiles"], {"rastered": 10, "solid": 2, "skipped": 0})
+        self.assertEqual(three["scroll"]["raster_runs_ms"], [9.0, 4.0, 5.0])
+        # Two: halfway, a count still a whole number if that is one.
+        two = raster.together([run(4.0, 3, 1), run(5.0, 5, 2)])
+        self.assertEqual(two["scroll"]["prepare_tiles"]["total_ms"], 4.5)
+        self.assertEqual(repr(two["scroll"]["prepare_tiles"]["count"]), "4")
+        self.assertEqual(two["scroll"]["tiles"]["solid"], 1.5)
+        with tempfile.TemporaryDirectory() as folder, mock.patch.object(raster, "RESULTS", Path(folder)):
+            env = {"os": "Linux", "cpu": "x", "power": "AC"}
+            alone = raster.write_report({"page": raster.together([run(5.0, 4, 2)])}, env, False, 2.0).read_text(
+                encoding="utf-8")
+            text = raster.write_report({"page": three}, env, False, 2.0, runs=3,
+                                       replayed={"page": "https://a.test/, recorded"}).read_text(encoding="utf-8")
+        self.assertIn("Each number is the median of 3 runs;", text)
+        self.assertIn("| page | scroll | 4 | 5.0 (4.0–9.0) | 1.2, 1.0 | 1.0 | 10 | 500 | 2 (20%) | 0 |", text)
+        # One run has no least and most.
+        self.assertIn("| page | scroll | 4 | 5.0 | 1.2, 1.0 |", alone)
+        self.assertIn("From recordings:\n\n- page: https://a.test/, recorded\n", text)
+
+    def test_what_a_replayed_page_asked_for(self):
+        pages = mock.Mock(same=7, close_to=2, missing=[])
+        self.assertEqual(raster.asked_text(pages),
+                         "asked 9: 7 as recorded, 2 answered with the closest URL's, 0 not recorded")
+        pages.missing = ["GET https://a.test/x"] * 2 + [f"GET https://b.test/{i}" for i in range(6)]
+        self.assertEqual(raster.asked_text(pages),
+                         "asked 17: 7 as recorded, 2 answered with the closest URL's, 8 not recorded (GET "
+                         "https://a.test/x; GET https://b.test/0; GET https://b.test/1; GET https://b.test/2; GET "
+                         "https://b.test/3; and 2 more)")
+
+    def refused(self, **arguments) -> str:
+        """What `bench.py raster` says as it refuses its `arguments`."""
+        args = argparse.Namespace(**{"window": False, "scale": 2.0, "raster_threads": None, **arguments})
+        said = io.StringIO()
+        with tempfile.TemporaryDirectory() as empty, mock.patch.object(replay, "RECORDINGS", Path(empty)), \
+                contextlib.redirect_stdout(said):
             self.assertEqual(raster.cmd_raster(args), 2)
+        return said.getvalue()
+
+    def test_pages_it_cant_measure(self):
+        self.assertIn("no page nowhere;", self.refused(pages="nowhere"))
+        # A site has to be recorded before, and only sites are.
+        self.assertIn("no recording of wikipedia:", self.refused(pages="gutenberg,wikipedia"))
+        self.assertIn("no site gutenberg;", self.refused(pages="gutenberg", record=True))
 
 
 class RunTests(unittest.TestCase):
@@ -261,6 +313,48 @@ class RunTests(unittest.TestCase):
             self.assertEqual(r["browser"]["FrameSinkChannel::OnMessage"]["count"], 0, phase)
         # Resizing lays the page out again on the main thread.
         self.assertGreater(results["resize"]["main_frames"]["count"], 0)
+
+    def test_a_site_recorded_and_measured_without_it(self):
+        # Its script is on another host, at a URL that differs each time,
+        # and makes the page tall and red.
+        page = b"""<!DOCTYPE html><body style="margin:0"><script>
+            const script = document.createElement("script");
+            script.src = `https://cdn.other.test/x.js?v=1&r=${Math.random()}`;
+            document.body.append(script);
+            </script>"""
+        script = b"""document.body.innerHTML = "<p style='height:300px;background:red'>red</p>".repeat(20)"""
+        asked = []
+
+        def site(method, url, headers, body):
+            asked.append(url)
+            kind, answer = ("text/javascript", script) if "/x.js" in url else ("text/html", page)
+            return replay.Exchange(method, url, "", "", 200, [["Content-Type", kind]], answer)
+
+        with tempfile.TemporaryDirectory() as folder, \
+                mock.patch.object(replay, "RECORDINGS", Path(folder) / "recordings"), \
+                mock.patch.object(raster, "RESULTS", Path(folder)), \
+                mock.patch.object(raster, "SITES", {"site": "https://www.site.test/"}), \
+                mock.patch.object(replay, "ask_site", site), \
+                mock.patch.object(raster, "SCROLL_STEPS", 4), mock.patch.object(raster, "RESIZE_STEPS", 2), \
+                contextlib.redirect_stdout(io.StringIO()) as said:
+            args = argparse.Namespace(pages="site", window=False, scale=1.0, raster_threads=None, single_process=False,
+                                      binary=str(self.binary), name=None, record=True, runs=2)
+            self.assertEqual(raster.cmd_raster(args), 0)
+            self.assertIn("https://www.site.test/", asked)
+            self.assertIn("1 answered with the closest URL's, 0 not recorded", said.getvalue())
+            live, recorded = ((Path(folder) / f"site-{label}.png").read_bytes() for label in ("live", "recorded"))
+            self.assertEqual(live, recorded)
+            self.assertFalse((Path(folder) / "raster.json").exists(), "nothing was measured")
+            asked.clear()
+            args.record = False
+            self.assertEqual(raster.cmd_raster(args), 0)
+            self.assertEqual(asked, [])
+            results = json.loads((Path(folder) / "raster.json").read_text(encoding="utf-8"))
+            text = (Path(folder) / "raster.md").read_text(encoding="utf-8")
+        # The recording's page: the script ran, or nothing would scroll.
+        self.assertGreater(results["site"]["scroll"]["tiles"]["rastered"], 0)
+        self.assertEqual(len(results["site"]["resize"]["raster_runs_ms"]), 2)
+        self.assertIn("- site: https://www.site.test/, recorded ", text)
 
     def test_a_renderer_in_a_process_of_its_own(self):
         page = "<!DOCTYPE html><body style='margin:0'>" + "".join(

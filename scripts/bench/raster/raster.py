@@ -41,24 +41,34 @@ drawn` of the same token. The renderer is a process of its own
 browser's; with `--single-process` it is threads of the browser's; `--binary` measures another build of machopo (an older
 commit's), and `--name` keeps each run's results in a folder of its own.
 
+Besides those pages, real sites (`SITES`), each from what it answered when
+it was recorded (`replay.py`): `--record` records them, live, going
+through the same phases; without it, those that have a recording are
+measured from it, with no network. Every page runs `--runs` times, all of
+them once and then again, and each number is the runs' median.
+
 Standard library only (with `speedometer.py`'s pipe, server and trace
-reader).
+reader, and what `replay.py` needs).
 """
 
 from __future__ import annotations
 
+import base64
 import json
 import os
 import re
+import statistics
 import subprocess
 import sys
+import tempfile
 import time
 from datetime import date, datetime
 from pathlib import Path
 
-# `speedometer.py`'s pipe, server and trace reading, from its folder beside
-# this one.
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "speedometer"))
+# `replay.py`, and `speedometer.py`'s pipe, server and trace reading, from
+# its folder beside this one.
+sys.path[:0] = [str(Path(__file__).resolve().parents[1]), str(Path(__file__).resolve().parents[1] / "speedometer")]
+import replay  # noqa: E402
 import speedometer  # noqa: E402
 
 RESULTS = speedometer.ROOT / "target" / "bench" / "raster"
@@ -71,6 +81,19 @@ PAGES = {
     "newssite-next": ("speedometer", "/resources/newssite/news-next/dist/index.html"),
 }
 
+# Real sites, measured from a recording: text, tables and code; many
+# pictures and advertisements; large pictures; gradients and moving canvases.
+SITES = {
+    "wikipedia": "https://en.wikipedia.org/wiki/Web_browser",
+    "github": "https://github.com/rust-lang/rust",
+    "mdn": "https://developer.mozilla.org/en-US/docs/Web/CSS/filter",
+    "hackernews": "https://news.ycombinator.com/",
+    "cnn": "https://www.cnn.com/",
+    "apple": "https://www.apple.com/",
+    "stripe": "https://stripe.com/",
+    "youtube": "https://www.youtube.com/@YouTube/videos",
+}
+
 WINDOW = (1280, 800)
 SMALLEST = (680, 500)
 SCROLL_STEPS = 120
@@ -78,6 +101,7 @@ SCROLL_DELTA = 100
 RESIZE_STEPS = 41
 # Between two events: about a frame.
 PAUSE = 0.016
+
 
 def trace_now() -> int:
     """Now, in ns on the trace's clock (Perfetto's): CLOCK_UPTIME_RAW on
@@ -138,14 +162,20 @@ def page_url(kind: str, where: str, server: speedometer.Server) -> str:
 child_traces = speedometer.child_traces
 
 
+def recording_of(site: str) -> Path:
+    return replay.RECORDINGS / f"{site}.zip"
+
+
 def run_page(binary: Path, url: str, folder: Path, name: str, window: bool, scale: float,
-             raster_threads: int | None = None, single_process: bool = False, gpu_process: bool = True) -> dict:
+             raster_threads: int | None = None, single_process: bool = False, gpu_process: bool = True,
+             pages: replay.PageServer | None = None, picture: Path | None = None) -> dict:
     """`url` in machopo (with `--num-raster-threads raster_threads`, if given;
     the renderer threads of the browser's process if `single_process`, as
     Viz then; else Viz a GPU process of its own if `gpu_process`, threads
     of the browser's if not), scrolled then resized: each phase's span, on
     the trace's clock and the wall clock (the log's), and where its trace
-    and log are."""
+    and log are. Every host is `pages`, if given; `picture` gets the page
+    as it was before the phases."""
     trace = folder / f"{name}.pftrace"
     log_path = folder / f"{name}.log"
     for old in [trace, *child_traces(trace)]:
@@ -154,7 +184,8 @@ def run_page(binary: Path, url: str, folder: Path, name: str, window: bool, scal
     arguments = [str(binary), "--remote-debugging-pipe", *([] if window else ["--headless", "--scale", str(scale)]),
                  *(["--num-raster-threads", str(raster_threads)] if raster_threads else []),
                  *(["--single-process"] if single_process else
-                   ["--gpu-process" if gpu_process else "--in-process-gpu"])]
+                   ["--gpu-process" if gpu_process else "--in-process-gpu"]),
+                 *(pages.switches() if pages else [])]
     phases = {}
     with open(log_path, "w", encoding="utf-8") as log:
         process, to_browser, from_browser = speedometer.start_with_pipe(
@@ -167,6 +198,9 @@ def run_page(binary: Path, url: str, folder: Path, name: str, window: bool, scal
             session = machopo.navigate(url)
             machopo.call("Machopo.waitForLoad", {}, timeout=60)
             time.sleep(2)
+            if picture:
+                shot = machopo.call("Page.captureScreenshot", {"format": "png"}, session)
+                picture.write_bytes(base64.b64decode(shot["data"]))
 
             def phase(label: str, steps) -> None:
                 start = (trace_now(), time.time())
@@ -358,13 +392,66 @@ def analyze(run: dict) -> dict:
     return results
 
 
+def median_of(runs: list):
+    """The runs' results as one: each number's median."""
+    if isinstance(runs[0], dict):
+        return {key: median_of([run[key] for run in runs]) for key in runs[0]}
+    middle = round(statistics.median(runs), 2)
+    # Between two counts, the median of an even number of runs is a float.
+    return int(middle) if middle == int(middle) and all(isinstance(run, int) for run in runs) else middle
+
+
+def together(runs: list[dict]) -> dict:
+    """A page's runs as one (`median_of`), each phase with every run's
+    raster beside it: how far apart the runs were."""
+    results = median_of(runs)
+    for phase in results:
+        results[phase]["raster_runs_ms"] = [run[phase]["prepare_tiles"]["total_ms"] for run in runs]
+    return results
+
+
+def record(binary: Path, site: str, certificates: replay.Certificates, folder: Path, window: bool,
+           scale: float) -> None:
+    """Records `site` while machopo goes through the phases on it, then
+    shows it once more from the recording alone. Says what the second time
+    asked for that wasn't recorded, and where both times' pictures are, to
+    see that they are the same."""
+    recording = replay.Recording(SITES[site])
+    for label, live in (("live", replay.ask_site), ("recorded", None)):
+        pages = replay.PageServer(recording, certificates, live)
+        try:
+            run_page(binary, SITES[site], folder, f"{site}-{label}", window, scale, pages=pages,
+                     picture=folder / f"{site}-{label}.png")
+            if live:
+                pages.wait_until_quiet()
+        finally:
+            pages.close()
+        if live:
+            recording.save(recording_of(site))
+    size = recording_of(site).stat().st_size / (1 << 20)
+    print(f"    {len(recording.exchanges)} answers, {size:.1f} MiB; {asked_text(pages)}")
+    print(f"    pictures: {folder / site}-live.png, {folder / site}-recorded.png")
+
+
+def asked_text(pages: replay.PageServer) -> str:
+    """What a replayed page asked for."""
+    missing = sorted(set(pages.missing))
+    shown = "; ".join(request[:120] for request in missing[:5])
+    more = f"; and {len(missing) - 5} more" if len(missing) > 5 else ""
+    return (f"asked {pages.same + pages.close_to + len(pages.missing)}: {pages.same} as recorded, {pages.close_to} "
+            f"answered with the closest URL's, {len(pages.missing)} not recorded"
+            + (f" ({shown}{more})" if missing else ""))
+
+
 def write_report(results: dict[str, dict], env: dict, window: bool, scale: float,
                  raster_threads: int | None = None, single_process: bool = False, folder: Path | None = None,
-                 binary: Path | None = None, gpu_process: bool = True) -> Path:
+                 binary: Path | None = None, gpu_process: bool = True, runs: int = 1,
+                 replayed: dict[str, str] | None = None) -> Path:
     """`raster.md`: for each page and phase, the content updates
     (`PrepareTiles`), the raster's total and each update's mean and
-    longest, the main frames', the tiles rastered and how many were one
-    color, and those not rastered."""
+    longest, the main frames', the tiles rastered, what each took and how
+    many were one color, and those not rastered. `replayed` is what to say
+    of each page that came from a recording."""
     # Not in the f-string: before Python 3.12 its expressions can't hold a
     # backslash.
     renderer = "the renderer in the browser's process" if single_process else "a renderer process for the tab"
@@ -380,19 +467,25 @@ def write_report(results: dict[str, dict], env: dict, window: bool, scale: float
         f"{env['os']}, {env['cpu']}, power: {env['power']}. "
         f"Scroll: {SCROLL_STEPS} wheel events of {SCROLL_DELTA} px; resize: {WINDOW[0]} × {WINDOW[1]} to "
         f"{SMALLEST[0]} × {SMALLEST[1]} and back, {RESIZE_STEPS} sizes each way. Times in ms; a content update is "
-        "one `TileManager::PrepareTiles` on the compositor thread.",
+        "one `TileManager::PrepareTiles` on the compositor thread. "
+        f"{f'Each number is the median of {runs} runs' if runs > 1 else 'One run'}; in parentheses, the least and "
+        "the most any run took. How many updates and tiles a phase has goes with how fast they are: compare two "
+        "builds by what a tile takes.",
         "",
-        "| Page | Phase | Updates | Raster (`PrepareTiles`) | Mean, longest | Main frames | Tiles rastered | One color "
-        "| Not rastered |",
-        "| --- | --- | --- | --- | --- | --- | --- | --- | --- |",
+        "| Page | Phase | Updates | Raster (`PrepareTiles`) | Mean, longest | Main frames | Tiles rastered "
+        "| A tile, µs | One color | Not rastered |",
+        "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |",
     ]
     for page, phases in results.items():
         for phase, r in phases.items():
             prepare, main, tiles = r["prepare_tiles"], r["main_frames"], r["tiles"]
             mean = prepare["total_ms"] / prepare["count"] if prepare["count"] else 0
             share = f"{tiles['solid']} ({100 * tiles['solid'] / tiles['rastered']:.0f}%)" if tiles["rastered"] else "0"
-            lines.append(f"| {page} | {phase} | {prepare['count']} | {prepare['total_ms']} | {mean:.1f}, "
-                         f"{prepare['max_ms']} | {main['total_ms']} | {tiles['rastered']} | {share} | "
+            each = f"{1000 * prepare['total_ms'] / tiles['rastered']:.0f}" if tiles["rastered"] else ""
+            every = r.get("raster_runs_ms", [])
+            spread = f" ({min(every)}–{max(every)})" if len(every) > 1 else ""
+            lines.append(f"| {page} | {phase} | {prepare['count']} | {prepare['total_ms']}{spread} | {mean:.1f}, "
+                         f"{prepare['max_ms']} | {main['total_ms']} | {tiles['rastered']} | {each} | {share} | "
                          f"{tiles['skipped']} |")
     lines += [
         "",
@@ -446,6 +539,8 @@ def write_report(results: dict[str, dict], env: dict, window: bool, scale: float
                          f"{spent('FrameSinkChannel::OnMessage')} | {spent('SharedImage::Write')} | "
                          f"{spent('SharedImage::StageTexture')} | {spent('CrGpuMain::DrawFrame')} | "
                          f"{frames.get('to_screen', {}).get('count', 0)} | {took('to_viz')} | {took('to_screen')} |")
+    if replayed:
+        lines += ["", "From recordings:", "", *(f"- {page}: {said}" for page, said in replayed.items())]
     folder = folder or RESULTS
     report = folder / "raster.md"
     report.write_text("\n".join(lines) + "\n", encoding="utf-8", newline="\n")
@@ -454,11 +549,20 @@ def write_report(results: dict[str, dict], env: dict, window: bool, scale: float
 
 
 def cmd_raster(args) -> int:
-    names = args.pages.split(",") if args.pages else list(PAGES)
+    recording = getattr(args, "record", False)
+    known = [*SITES] if recording else [*PAGES, *SITES]
+    names = args.pages.split(",") if args.pages else known
     for name in names:
-        if name not in PAGES:
-            print(f"no page {name}; the pages: {', '.join(PAGES)}")
+        if name not in known:
+            print(f"no {'site' if recording else 'page'} {name}; there are: {', '.join(known)}")
             return 2
+    if not recording:
+        unrecorded = [name for name in names if name in SITES and not recording_of(name).exists()]
+        if unrecorded:
+            print(f"no recording of {', '.join(unrecorded)}: `bench.py raster --record` makes them")
+            if args.pages:
+                return 2
+            names = [name for name in names if name not in unrecorded]
     env = speedometer.environment(speedometer.MACHOPO_PROFILE)
     if env["power"] == "battery":
         print("warning: on battery power, the times may not be comparable")
@@ -466,17 +570,38 @@ def cmd_raster(args) -> int:
     folder.mkdir(parents=True, exist_ok=True)
     binary = Path(args.binary) if args.binary else speedometer.machopo_binary(speedometer.MACHOPO_PROFILE)
     gpu_process = not getattr(args, "in_process_gpu", False)
+    runs = getattr(args, "runs", 1)
     server = speedometer.Server()
-    results = {}
+    found: dict[str, list[dict]] = {name: [] for name in names}
+    replayed = {}
     try:
-        for name in names:
-            kind, where = PAGES[name]
-            print(f"  {name}")
-            results[name] = analyze(run_page(binary, page_url(kind, where, server), folder, name, args.window,
-                                             args.scale, args.raster_threads, args.single_process, gpu_process))
+        with tempfile.TemporaryDirectory() as made:
+            certificates = replay.Certificates(Path(made)) if any(name in SITES for name in names) else None
+            if recording:
+                for name in names:
+                    print(f"  {name}")
+                    record(binary, name, certificates, folder, args.window, args.scale)
+                return 0
+            recordings = {name: replay.Recording.load(recording_of(name)) for name in names if name in SITES}
+            for run in range(1, runs + 1):
+                for name in names:
+                    print(f"  {name}, run {run} of {runs}", flush=True)
+                    recorded = recordings.get(name)
+                    pages = replay.PageServer(recorded, certificates) if recorded else None
+                    url = recorded.page if recorded else page_url(*PAGES[name], server)
+                    try:
+                        found[name].append(analyze(run_page(
+                            binary, url, folder, f"{name}-{run}", args.window, args.scale, args.raster_threads,
+                            args.single_process, gpu_process, pages)))
+                    finally:
+                        if pages:
+                            pages.close()
+                    if pages:
+                        replayed[name] = f"{recorded.page}, recorded {recorded.made}; the last run {asked_text(pages)}"
     finally:
         server.close()
+    results = {name: together(each) for name, each in found.items()}
     report = write_report(results, env, args.window, args.scale, args.raster_threads, args.single_process, folder,
-                          Path(args.binary) if args.binary else None, gpu_process)
+                          Path(args.binary) if args.binary else None, gpu_process, runs, replayed)
     print(report.read_text(encoding="utf-8"))
     return 0

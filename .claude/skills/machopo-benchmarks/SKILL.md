@@ -32,6 +32,7 @@ description: >-
 python3 scripts/bench/speedometer/speedometer_test.py
 python3 scripts/bench/blink_perf/blink_perf_test.py
 python3 scripts/bench/raster/raster_test.py
+python3 scripts/bench/replay_test.py
 python3 scripts/bench/census/census_test.py
 python3 scripts/bench/ipc/ipc_test.py
 ```

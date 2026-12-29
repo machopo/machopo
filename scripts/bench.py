@@ -4,7 +4,7 @@ one to compare with. Each benchmark's scripts are in `scripts/bench/<name>/`,
 its results in `target/bench/<name>/`.
 
     python scripts/bench.py speedometer [--inventory]  # Speedometer 3.1 in Chrome and machopo; what its suites need that machopo lacks
-    python scripts/bench.py raster [--window]  # machopo's tile raster while pages scroll and its window is resized
+    python scripts/bench.py raster [--window | --record]  # machopo's tile raster while pages scroll and its window is resized; record the real sites among them
     python scripts/bench.py video [--cases 1080p60-still-main,...]  # a video on a page that scrolls or stops: the pictures nobody sees, and its CPU time
     python scripts/bench.py blink-perf [dom/ ...] [--against REV | --gc]  # Blink's perf tests in Chrome and machopo (or two machopos; or their GC, from traces): the list, or part of it
     python scripts/bench.py calls [--cases firstChild,...]  # what one DOM call costs from JS, in instructions
@@ -105,7 +105,12 @@ def main() -> int:
         "PrepareTiles, the tiles and how many are one color (target/bench/raster/raster.md)",
     )
     raster.add_argument("--window", action="store_true", help="a real window (it stays on top); default: headless")
-    raster.add_argument("--pages", help="only these pages (comma-separated): gutenberg, sqlite, newssite-next")
+    raster.add_argument("--pages", help="only these pages (comma-separated): gutenberg, sqlite, newssite-next, and "
+                        "the recorded sites wikipedia, github, mdn, hackernews, cnn, apple, stripe, youtube")
+    raster.add_argument("--record", action="store_true",
+                        help="record the sites, live, for later runs to replay with no network "
+                        "(../third_party/recorded_pages/), instead of measuring; with --pages, only those")
+    raster.add_argument("--runs", type=int, default=3, help="how many times each page runs (default 3)")
     raster.add_argument("--scale", type=float, default=2.0,
                         help="headless: the device scale factor (default 2, a high-DPI screen's)")
     raster.add_argument("--raster-threads", type=int,
