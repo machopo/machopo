@@ -1,0 +1,191 @@
+# RFC 0280：繪圖的小件：漸層字、`conic-gradient()`、`border-image` 和其他六樣
+
+- 開始日期：2026-12-29
+- 狀態：👍 已接受：2026-12-29
+- 細節：`details.md`
+
+[RFC 0278](../0278-html-css-dom-roadmap/README.md) 路線圖的 C1，CSS 線的第一份。
+
+## 摘要
+
+補上九樣常見、少了就看得出來的繪圖功能：`background-clip: text`、`-webkit-text-stroke`、`conic-gradient()`、`border-image`、`image-rendering`、`list-style-image`、`content: url()`、`text-decoration-skip-ink`、`background-attachment: fixed`。每一樣都不大，彼此也幾乎不相干，所以分五段做，每段可以單獨 merge。行為照 Chrome。raster 要的東西大多已經有了，主要動 `css`、`computed_style`、`layout` 和 `paint`。
+
+## 動機
+
+使用率是 chromestatus 的公開統計（2026-12-27 的資料）：Chrome 載入的頁面裡，樣式表有這個 property 的百分比，不是它有作用的百分比。
+
+| 項目 | 使用率 % | machopo 現在 | 頁面上看到的 |
+| --- | --- | --- | --- |
+| `-webkit-background-clip`（漸層字用的，也有別的值） | 19.4 | 別名不認得，`text` 無效 | 標題只剩一塊漸層，**字看不到**：一起寫的 `-webkit-text-fill-color: transparent`（16.7）有作用 |
+| `text-decoration-skip-ink` | 12.6 | 不認得，底線一律畫滿 | 底線穿過 g、p、y 的尾巴；它的預設值是 `auto`，所以**每個有底線的連結都和 Chrome 不同** |
+| `background-attachment` | 10.2 | `fixed`、`local` 照 `scroll` 畫 | 背景該固定時跟著捲走 |
+| `image-rendering` | 7.9 | 不認得 | 像素圖和 QR code 放大後是糊的 |
+| `border-image` | 7.0 | 解析了，不畫也不下載 | 漸層的邊框變成一般的邊框或沒有 |
+| `list-style-image` | 5.3 | 只收 `none` | 清單的圖示變成圓點 |
+| `-webkit-text-stroke` | 3.7 | 不認得 | 空心字變成實心，或看不到 |
+| `conic-gradient()` | 沒有數字 | 整條宣告無效 | 圓餅圖、色環、旋轉的光暈不見 |
+| `content: url()` | 沒有單獨的數字 | 整條宣告無效 | `::before` 的圖示不見 |
+
+目標：
+
+1. 上面九樣畫出來和 Chrome 一樣，`CSS.supports()` 和 `getComputedStyle()` 也是。
+2. 沒有用到這些功能的頁面不變慢。`skip-ink` 是例外，它碰到每一條底線，要量。
+
+**不在範圍內**：
+
+- `mask`、`mix-blend-mode`、`background-blend-mode`（路線圖的 C3）；`box-decoration-break`（C6）；`paint-order`（G1）；`content` 的 quote（C2）。
+- `background-clip: border-area`（「已決定的事項」第 1 條）、舊的 `-webkit-border-image`、`image()`、`cross-fade()`。
+- `content` 的替代文字念出來：machopo 沒有無障礙的輸出，只解析和序列化。
+- `<video>` 的 `image-rendering`：影片的畫面由 Viz 取樣，不經過 `paint`。
+
+要解決的 `docs/limitations.md` 裡的限制（完成後更新或移除）：
+
+- 「Style」：背景那一條的 `background-attachment`、`background-clip` 的 `text`、`conic-gradient()`；「只解析、沒有效果的 property」裡的 `border-image`。
+- 「Layout」：`content` 沒有 `url()` 和替代文字；沒有 marker 的圖片（`list-style-image`、`list-style`）。
+- 「Paint 和 raster」：`text-decoration-skip-ink`、`-webkit-text-stroke`。
+
+## 設計概要
+
+```html
+<style>
+  h1      { background: linear-gradient(90deg, #f06, #06f); -webkit-background-clip: text;
+            -webkit-text-fill-color: transparent }                  /* 漸層的字 */
+  .hollow { -webkit-text-stroke: 2px navy; -webkit-text-fill-color: transparent }
+  .pie    { background: conic-gradient(from 90deg, tomato 0 25%, gold 0 60%, teal 0) }
+  .frame  { border: 8px solid; border-image: linear-gradient(gold, tomato) 1 }
+  .sprite { image-rendering: pixelated }
+  ul      { list-style-image: url(tick.svg) }
+  a.pdf::before { content: url(pdf.png) / "PDF" }
+  .hero   { background: url(sky.jpg) center / cover fixed }         /* 捲動時背景不動 */
+</style>
+```
+
+- 圖還沒載好時：`border-image` 先什麼邊框都不畫，`content` 的圖先不佔位置，marker 先留一小塊空的；載好後重排一次。載入失敗時，`border-image` 退回 `border-style` 的邊框，marker 退回 `list-style-type`。
+- 不用寫任何東西就會變的只有底線：英文字的尾巴旁邊會斷開。中文、日文、韓文的字照 Chrome 不斷開（`auto`）。
+
+## 詳細設計
+
+### 1. `background-clip: text` 和 `-webkit-text-stroke`
+
+**值**：`background-clip` 和 `background-origin` 現在共用 `BackgroundBox`，`text` 只有前者收，所以 clip 用自己的型別。別名 `-webkit-background-clip` 照 Blink 還收舊的 `border`、`padding`、`content`。`background` shorthand 裡也可以寫 `text`。
+
+**怎麼畫**：照 Chromium，把字當遮罩（「已決定的事項」第 3 條）。這一層的背景畫進一個 group，再用 `DstIn` 疊上全黑的字，只留下有字的地方。`compositor_paint` 的 `SaveLayer` 已經有混色，整組收進一個 `DrawRecord`，還是一個 display item：不用動 `compositor`、`viz` 和 `protocol`，所以不必等 WebGL，也不必等 C3。
+
+**遮罩裡有什麼**，照 Blink：盒子裡所有的字和它們的裝飾線，包含浮動、`position: relative` 和自成 stacking context 的後代（絕對定位的見 `details.md`）；不看字的顏色、陰影、選取和後代的 `opacity`；`visibility: hidden` 和 `text-overflow` 藏起來的不算。
+
+**快取要跟著改**：`paint_controller.rs` 的 `Previous::cached` 對「自己沒有行」的盒子，換了 fragment 也沿用上次畫的背景。有 `background-clip: text` 時背景取決於後代的字，這條路不能走，否則改了子元素的字，漸層還是舊的字形。
+
+**描邊**：`-webkit-text-stroke-width`、`-webkit-text-stroke-color` 兩個會繼承的 longhand 和一個 shorthand。先填再描，線的中心在字的邊緣上。`DrawGlyphs` 本來就會描邊（SVG 的字在用）。字的 ink 往外加半個線寬，否則會被 tile 切掉。遮罩也包含描邊。
+
+### 2. `conic-gradient()`、`border-image` 和 `image-rendering`
+
+- **`conic-gradient()`、`repeating-conic-gradient()`**：`GradientKind` 多一種，色標的位置可以是角度或百分比，要照寫的樣子序列化。色標的整理（`place_stops`）和另外兩種共用，把一圈當成長度 360；畫的是 canvas 已經在用的 `GradientShaderKind::Sweep`。canvas 沒有用到「重複」和「起點終點不是整圈」，這兩種要先用 playback 的測試確認 Vello 畫得對。
+- **`border-image`**：照 Blink 的 `NinePieceImageGrid` 切九塊：角落拉伸，邊和中間照 `stretch`、`repeat`、`round`、`space`。要重複的那幾塊用 `ShaderImage::Record` 包一張只畫那一塊的圖，raster 不用改。漸層沒有自然大小，用邊框圖的範圍當大小。它取代一般的邊框；`border-collapse: collapse` 的不畫；`border-image-outset` 算進盒子的 ink。
+- **`image-rendering`**：會繼承。`pixelated` 和 `crisp-edges` 對應 `FilterQuality::None`，`-webkit-optimize-contrast` 對應 `Low`，`auto` 維持現在的。用在 `<img>`、`<canvas>`、背景、邊框圖、marker 和 `content` 的圖。
+- **下載**：`take_background_image_urls` 改成收集樣式裡所有的圖。CSP、referrer、`display: none` 不下載這些規則跟著現有的路走。
+
+### 3. `list-style-image` 和 `content: url()`
+
+這兩樣和背景圖不同：圖的大小會影響排版。現在 `layout` 只從 DOM 的元素拿圖，樣式的圖它看不到。
+
+- **圖從哪裡來**（2026-12-29 的看法，第 3 段開始前決定）：建 box tree 時給 `layout` 一個「用網址查圖」的介面，和 `paint` 的 `BackgroundImages` 同一份資料。圖到了時，`FrameView` 知道哪些元素在等，標記它們的盒子重建；只有背景在等的照舊只重畫。
+- **盒子**：圖是一個匿名的 inline replaced box，接在現有的 `Replaced` 上。`content` 可以混著文字和圖。
+- **marker**：圖取代文字，和內容之間隔 7px。沒有自然大小的圖（漸層、部分 SVG）用字型 ascent 的一半當邊長。這兩個數字照 Blink 的 `ListMarker`。
+- **一般元素的 `content: url()`**：照 Chrome，`content` 只有一張圖時，整個元素變成那張圖，子元素不顯示。
+- **替代文字**：`/` 後面的字串、`attr()` 和 counter 解析、序列化，不顯示。
+
+### 4. `text-decoration-skip-ink`
+
+值是 `auto`（預設）、`none`、`all`，會繼承。只有底線和頂線會斷，刪除線不斷。
+
+**怎麼算**（2026-12-29 的看法：在 `paint`，第 4 段開始前決定）：照 Blink，畫線的時候拿線的上下緣去和每個字的外框線求交，在每一段左右各多讓開一個線寬（最多 13px）。交到不足 0.5px 的不算。`auto` 時中日韓的字跳過。
+
+**成本**：這是預設值，每一條底線都要算。用兩層擋掉大部分：
+
+1. `text::GlyphInk` 已經記著每個字的上下緣。整個字都在線的上面（a、e、n……）就不用看外框線。
+2. 真的碰到線的字，把交到的區間記起來，用字型、大小、字和線的位置當 key，同一頁的下一個 g 直接用。
+
+波浪線用它外框的上下緣算，和 Blink 一樣。
+
+### 5. `background-attachment: fixed` 和 `local`
+
+**`fixed`**（2026-12-29 的看法：當成固定在 viewport 上的東西來合成，第 5 段開始前決定）：位置和大小照 viewport 算，畫在「不跟著捲」的 transform 底下，再用元素自己的盒子當 clip，clip 照樣跟著捲。捲動時 compositor 只移動 clip，main thread 不用重畫。property tree 本來就讓 clip 有自己的 transform，`position: fixed` 也已經有固定的 transform。「固定的 layer 配會捲的 clip」現在還沒有東西用到【推論】，要先寫 compositor 的測試確認。
+
+照 Chrome：元素或祖先有 `transform` 時，`fixed` 當成 `scroll`；`<html>`、`<body>` 傳到 canvas 的背景也照固定的畫；純色的背景沒有差別。
+
+**`local`**：背景跟著容器的內容一起捲，所以畫在內容的 transform 和 clip 底下，定位的範圍是整個可捲動的內容。
+
+### 測試
+
+- **單元測試**：每個 property 的解析、序列化、computed value、繼承、插值；漸層角度的色標；九宮格的切法（切片超過圖、`fill`、`auto` 的寬度、每一種重複）；字和線求交的區間。
+- **`paint` 的測試**：遮罩裡有哪些字；**只改子元素的字，父元素的漸層字也要重畫**；圖載入前、後、失敗各畫什麼。
+- **playback 的測試**：`DstIn` 的 group 只影響自己這一組，外面已經畫好的不變；`Sweep` 的重複和不滿一圈；跨 tile 的字遮罩接得起來。
+- **compositor 的測試**：固定的 layer 配會捲的 clip，在主 frame 和 iframe 裡各一個。
+- **WPT**：`css/css-backgrounds/`、`css/css-images/`、`css/css-lists/`、`css/css-content/`、`css/css-text-decor/` 裡對應的檔案加進清單，每一段開始前先量現在過多少。
+- **既有的測試會變**：第 4 段讓所有底線變樣，reftest 的兩邊會一起變，比對像素或 display item 的測試要逐個看過再改。
+- **效能**：第 4 段用 trace 比前後的 paint 時間，頁面是幾千個連結的長清單；第 1 段用 `bench.py raster` 的做法量一頁整個 `<body>` 都是漸層字的。
+- **情境和 `about:demo`**：每段加上看得到的項目；第 5 段的情境要捲動之後截圖。
+
+### 分階段
+
+1. **漸層字和描邊**：`background-clip: text`、別名、`-webkit-text-stroke`。
+2. **圖和漸層**：`conic-gradient()`、`border-image`、`image-rendering`。
+3. **樣式的圖進到排版**：`list-style-image`、`content: url()` 和替代文字。
+4. **底線避開字**：`text-decoration-skip-ink`。
+5. **固定的背景**：`background-attachment` 的 `fixed` 和 `local`。
+
+先後照「看不到內容的先做」；第 4 段動到最多既有的測試，第 5 段動到 layer，風險比較高，放後面。
+
+## 缺點
+
+- **不相干的東西放在一份**：審的時候要一樣一樣看。分成五段、每段單獨 merge，減輕一些。
+- **漸層字比較貴**：每個碰到的 tile 要多兩塊暫存的圖，而且重播整組字（`DrawRecord` 裡面沒有索引）。標題沒差，整頁都是漸層字時會慢【推論】，第 1 段要量。
+- **`skip-ink` 讓每條底線多算一次**：不用這些功能的頁面也要付。
+- **`fixed` 的背景多一到兩個 layer**【推論】：它自己一個（最大是 viewport 的大小），疊在它上面的內容再開一個。和 `position: fixed` 的元素一樣。
+- **遮罩的文字走訪是另一條路**：之後 `paint` 多畫一種文字的東西（例如 `text-emphasis`）時，要記得遮罩也要有。
+
+## 理由和其他做法
+
+- **漸層字用漸層直接填字**：不開 group，少兩次合成。但半透明的漸層在字和字重疊的地方會疊兩次，彩色的 emoji 填不了，好幾層背景時邊緣會比較粗。要正確就得再做遮罩當後備，變成兩條路。所以先用一條路做對；量了真的慢，再替「一層、不重疊」的情形加快。
+- **漸層字用 compositor 的 mask layer**（`clip-path` 現在的做法）：每個標題多一個 layer 和 render surface，而且要動 `viz`。
+- **`skip-ink` 在 `layout` 算**：滑過連結時加底線是最常見的寫法，算在 layout 就變成每次滑過都要重排。
+- **`fixed` 每次捲動由 main thread 重畫**：Chromium 在條件不符時的做法。machopo 的捲動不等 main thread，背景會慢一個 frame、看起來在抖。
+- **拆成五份 RFC**：每一段都很小，光是開 RFC 和收尾就占掉一大塊（RFC 0278 已決定的事項第 3 條）。
+
+和 Chromium 的逐項對照、每一項的替代做法在 `details.md`。
+
+## 先例
+
+Chromium 的 `main`（`1a825161`，2026-12-29 讀的原始碼）：
+
+- 漸層字：`BoxPainterBase::PaintFillLayerTextFillBox`，兩層 `BeginLayer`，第二層是 `kDstIn`，用 `PaintPhase::kTextClip` 再走一次後代。
+- `skip-ink`：`TextPainter::ClipDecorationLine` 在 paint 時用 Skia 求交，再 `ClipOut`。
+- 固定的背景：條件符合時（只有一層、沒有圓角、沒有 `box-shadow`……）用 `BackgroundClip` 這個 property node 合成，否則捲動時 main thread 重畫。machopo 打算一律用合成的那一種。
+- 邊框圖：`NinePieceImagePainter` 和 `NinePieceImageGrid`。
+
+[RFC 0026](../0026-backgrounds-borders/README.md) 做了背景、圓角和邊框，把 `border-image`、`conic-gradient()` 和 `fixed` 留到之後；[RFC 0045](../0045-generated-content-lists/README.md) 做了 `content` 和 list，把圖片留到之後。這份接著做完。
+
+## 已決定的事項
+
+2026-12-29，使用者決定。
+
+1. **範圍：加三樣，不做 `border-area`**：
+   - 加 `text-decoration-skip-ink: all`、`background-attachment: local` 和一般元素的 `content: url()`。理由：和原本要做的走同一條路，另外做要再動一次同樣的地方。
+   - 不做 `background-clip: border-area`。理由：它要另一種遮罩（邊框的形狀），而且沒有使用率的數字。代價：Chrome 已經預設打開，machopo 上整條宣告無效，記成限制。
+2. **分五段，照「分階段」的順序，每段單獨 merge**。理由：看不到內容的先做；動到最多既有測試的（第 4 段）和動到 layer 的（第 5 段）放後面。不選拆成五份 RFC：每一段都很小，開 RFC 和收尾會占掉一大塊。
+3. **漸層字用字當遮罩，在 raster 裡畫**：一個 `DrawRecord`，背景一層，再用 `DstIn` 疊上字。理由：Chromium 就是這樣，字重疊、emoji、好幾層背景都畫得對，而且不用動 `compositor`、`viz` 和 `protocol`，不必等 WebGL。代價：碰到的 tile 各多兩塊暫存的圖，第 1 段量。不選用漸層直接填字：比較快，但那幾種情形會畫錯，還是要有遮罩當後備。不選 compositor 的 mask layer：每個元素多一個 layer 和 render surface，還要動 `viz`。
+
+## 待決定
+
+各段開始前：
+
+- 第 2 段：`<canvas>` 的 `image-rendering` 要不要和 `<img>` 一起做。
+- 第 3 段：樣式的圖怎麼進到 `layout`（用網址查的介面，還是存在 DOM 的元素上）；圖載入前要不要先佔位置。
+- 第 4 段：在 `paint` 還是 `layout` 算；交集的快取放在哪裡、上限多少。
+- 第 5 段：`fixed` 一律合成，還是像 Chromium 分兩條路；圓角和好幾層背景時怎麼辦。
+
+## 之後的可能
+
+- `background-clip: border-area`。
+- C3 的 `mask` 如果有一部分在 raster 裡畫，可以用第 1 段的 group。
+- `text-emphasis`（路線圖的 R4）做的時候要進到漸層字的遮罩裡。
