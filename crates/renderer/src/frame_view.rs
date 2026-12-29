@@ -5491,6 +5491,23 @@ impl dom_api::FrameLayout for Frame {
         crate::canvas_encoder::encode_bitmap(bitmap, encoding)
     }
 
+    fn svg_drawing(
+        &mut self,
+        cx: &Cx<'_, '_>,
+        image: u64,
+        size: SizeF,
+    ) -> Option<canvas::image::SvgDrawing> {
+        // A canvas has a pixel for each CSS px, whatever the screen has.
+        const SCALE: f32 = 1.0;
+        self.shared.with_svg_images(|images| {
+            let image = images.get(image)?;
+            self.shared
+                .with_both(|token, text| image.prepare(cx, token, text, size, SCALE));
+            let (record, size) = image.record(size, SCALE)?;
+            Some(canvas::image::SvgDrawing { record, size })
+        })
+    }
+
     fn image_bitmap(
         &mut self,
         source: canvas::bitmap::ImageBitmapSourceData,

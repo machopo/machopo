@@ -4,13 +4,14 @@
 //! and records that its canvas has ops to draw (`record_canvas_draw`); the
 //! renderer draws them (`FrameLayout::flush_canvas`, and before a frame).
 
+use base::numerics::{clamp_round, f32_from_f64};
 use canvas::bitmap::{
     ColorSpaceConversion, ImageBitmapData, ImageBitmapOptions, ImageBitmapSourceData,
     ImageOrientation, PremultiplyAlpha, ResizeQuality,
 };
 use canvas::context::{self, MAX_RECORDED_OPS};
 use canvas::export::{self, ExportBitmap};
-use canvas::image::{self, SourceImage};
+use canvas::image::{self, CanvasImage, SourceImage, SvgDrawing};
 use canvas::path::{CanvasPath, PathBuilder, PathError};
 use canvas::text;
 use canvas::{
@@ -26,8 +27,8 @@ use dom::{
     CanvasContext2dRef, CanvasGradient, CanvasHost, CanvasPattern, CanvasRenderingContext2d,
     CanvasStyleObject, EventTargetImpl, ExecutionContext, ImageBitmap, ImageBitmapRenderingContext,
     ImageData, ImageForCanvas, NodeRef, NodeRoot, OffscreenCanvasMode,
-    OffscreenCanvasRenderingContext2d, Path2d, PlaceholderFlush, PlaceholderFrame, TargetRoot,
-    Window, WorkerGlobalScope, names,
+    OffscreenCanvasRenderingContext2d, Path2d, PlaceholderFlush, PlaceholderFrame, SvgForCanvas,
+    TargetRoot, Window, WorkerGlobalScope, names,
 };
 use elise::{Gc, Persistent};
 use gfx::{AlphaType, Color, FillRule};
@@ -894,12 +895,47 @@ fn parse_image_bitmap_options(
     })
 }
 
+/// `svg`, which is `img`'s, drawn `size` big. None if it isn't there.
+pub(crate) fn svg_bitmap_source<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    img: NodeRef<'gc>,
+    svg: &SvgForCanvas,
+    size: (u32, u32),
+) -> Option<ImageBitmapSourceData> {
+    Some(ImageBitmapSourceData::Svg {
+        drawing: svg_drawing(cx, img, svg, size_f(size))?,
+        size,
+        origin_clean: svg.origin_clean,
+    })
+}
+
+/// `svg`, which is `img`'s, painted to be drawn into a box `size` big.
+fn svg_drawing<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    img: NodeRef<'gc>,
+    svg: &SvgForCanvas,
+    size: gfx::SizeF,
+) -> Option<SvgDrawing> {
+    let document = cx.node_id(cx.document_of(img));
+    cx.lend_frame_layout(Some(document), |layout| {
+        layout.svg_drawing(cx, svg.image.id(), size)
+    })
+    .flatten()
+}
+
+pub(crate) fn size_f((width, height): (u32, u32)) -> gfx::SizeF {
+    let side = |side: u32| f32_from_f64(f64::from(side));
+    gfx::SizeF::new(side(width), side(height))
+}
+
 /// `source`'s pixels, or what they are made of, as they are now: an `InvalidStateError` if it
-/// has none.
+/// has none. An SVG image that doesn't say how large it is is drawn `svg_size` big, if that
+/// is known.
 pub(crate) fn snapshot_bitmap_source<'gc, O: OpFront>(
     op: &mut O,
     cx: &ApiCx<'_, 'gc>,
     source: ImageBitmapSourceParam<'gc>,
+    svg_size: Option<(u32, u32)>,
 ) -> Result<ImageBitmapSourceData, ApiError> {
     match source {
         ImageBitmapSourceParam::Node(node) if cx.is_img(node) => match cx.image_for_canvas(node) {
@@ -907,6 +943,23 @@ pub(crate) fn snapshot_bitmap_source<'gc, O: OpFront>(
                 "The image element contains no usable image data.",
             )),
             ImageForCanvas::Broken => Err(invalid_state(image::BROKEN_IMAGE_MESSAGE)),
+            ImageForCanvas::Svg(svg) => {
+                let natural = svg.natural.width.zip(svg.natural.height);
+                let own = natural.map(|(width, height)| (clamp_round(width), clamp_round(height)));
+                let size = own.or(svg_size).ok_or_else(|| {
+                    invalid_state(
+                        "The image element contains an SVG image without natural dimensions, and no resize options are specified.",
+                    )
+                })?;
+                if size.0 == 0 || size.1 == 0 {
+                    return Err(invalid_state(
+                        "The image element has a width or height of 0.",
+                    ));
+                }
+                svg_bitmap_source(cx, node, &svg, size).ok_or_else(|| {
+                    invalid_state("The image element contains no usable image data.")
+                })
+            }
             ImageForCanvas::Image {
                 data,
                 size,
@@ -1213,7 +1266,8 @@ fn create_image_bitmap_in<'gc, O: OpFront>(
             }
         }
     }
-    let source = snapshot_bitmap_source(op, cx, source)?;
+    let resized = options.resize_width.zip(options.resize_height);
+    let source = snapshot_bitmap_source(op, cx, source, resized)?;
     Ok(cx.request_image_bitmap(exec_context, source, options))
 }
 
@@ -3132,7 +3186,7 @@ fn bitmap_renderer_source<'gc>(
     fallback_size: (u32, u32),
 ) -> Result<SourceImage, ApiError> {
     if let Some(source) = cx.with_bitmap_renderer_bitmap(renderer, |bmp| SourceImage {
-        data: bmp.premultiplied_for_draw(),
+        data: bmp.premultiplied_for_draw().map(CanvasImage::Raster),
         size: (f64::from(bmp.size.0), f64::from(bmp.size.1)),
         density: (1.0, 1.0),
         origin_clean: bmp.origin_clean,
@@ -3153,13 +3207,35 @@ fn bitmap_renderer_source<'gc>(
         [0, 0, 0, 255]
     };
     let data = canvas::bitmap::solid_pixels(fallback_size, background).map(|bytes| {
-        gfx::ImageData::decoded(gfx::Size::new(fallback_size.0, fallback_size.1), bytes)
+        let size = gfx::Size::new(fallback_size.0, fallback_size.1);
+        gfx::ImageData::decoded(size, bytes).into()
     });
     Ok(SourceImage {
         data,
         size: (f64::from(fallback_size.0), f64::from(fallback_size.1)),
         density: (1.0, 1.0),
         origin_clean: true,
+    })
+}
+
+/// `svg`, which is `img`'s, as a canvas draws it: as large as it says, and where it doesn't, as
+/// the `canvas` (CSS's concrete object size, HTML's of an image with no natural dimensions).
+/// None if that is nothing.
+fn svg_source<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    img: NodeRef<'gc>,
+    svg: &SvgForCanvas,
+    canvas: (u32, u32),
+) -> Option<SourceImage> {
+    let size = svg.natural.concrete_size(size_f(canvas));
+    if size.is_empty() {
+        return None;
+    }
+    Some(SourceImage {
+        data: Some(CanvasImage::Svg(svg_drawing(cx, img, svg, size)?)),
+        size: (f64::from(size.width), f64::from(size.height)),
+        density: (1.0, 1.0),
+        origin_clean: svg.origin_clean,
     })
 }
 
@@ -3175,7 +3251,7 @@ fn video_source(picture: dom::VideoPicture) -> SourceImage {
     let size = (f64::from(size.width), f64::from(size.height));
     let pixels = image.decoded.unwrap_or_default();
     SourceImage {
-        data: Some(image),
+        data: Some(image.into()),
         size,
         density: (
             f64::from(pixels.width) / size.0,
@@ -3187,6 +3263,7 @@ fn video_source(picture: dom::VideoPicture) -> SourceImage {
 
 fn source_image<'gc>(
     cx: &ApiCx<'_, 'gc>,
+    this: impl CanvasContext<'gc>,
     source: CanvasImageSourceParam<'gc>,
 ) -> Result<Option<SourceImage>, ApiError> {
     let source = match source {
@@ -3194,7 +3271,7 @@ fn source_image<'gc>(
         CanvasImageSourceParam::ImageBitmap(bitmap) => {
             return cx
                 .with_image_bitmap_data(bitmap, |bmp| SourceImage {
-                    data: bmp.premultiplied_for_draw(),
+                    data: bmp.premultiplied_for_draw().map(CanvasImage::Raster),
                     size: (f64::from(bmp.size.0), f64::from(bmp.size.1)),
                     density: (1.0, 1.0),
                     origin_clean: bmp.origin_clean,
@@ -3250,17 +3327,18 @@ fn source_image<'gc>(
                 size,
                 density,
                 origin_clean,
-            } => {
-                let density = if density > 0.0 { density } else { 1.0 };
-                Ok(Some(SourceImage {
-                    data: Some(data),
-                    size: (
-                        f64::from(size.width) / density,
-                        f64::from(size.height) / density,
-                    ),
-                    density: (density, density),
-                    origin_clean,
-                }))
+            } => Ok(Some(SourceImage {
+                data: Some(data.into()),
+                size: (
+                    f64::from(size.width) / density,
+                    f64::from(size.height) / density,
+                ),
+                density: (density, density),
+                origin_clean,
+            })),
+            ImageForCanvas::Svg(svg) => {
+                let canvas = with_data(cx, this, |data| data.size);
+                Ok(svg_source(cx, source, &svg, canvas))
             }
         };
     }
@@ -3282,7 +3360,7 @@ fn source_image<'gc>(
                 )));
             }
             return Ok(Some(SourceImage {
-                data: Some(data),
+                data: Some(data.into()),
                 size: (f64::from(frame_size.0), f64::from(frame_size.1)),
                 density: (1.0, 1.0),
                 origin_clean,
@@ -3334,7 +3412,7 @@ fn webgl_source<'gc>(
     let own = bitmap.size;
     let (width, height) = (f64::from(size.0), f64::from(size.1));
     SourceImage {
-        data: bitmap.premultiplied_for_draw(),
+        data: bitmap.premultiplied_for_draw().map(CanvasImage::Raster),
         size: (width, height),
         density: (f64::from(own.0) / width, f64::from(own.1) / height),
         origin_clean: true,
@@ -3348,7 +3426,7 @@ fn webgl_bitmap(image: gfx::ImageData, alpha: AlphaType) -> ImageBitmapData {
     ImageBitmapData::new(size, image, is_premultiplied, true)
 }
 
-/// `drawImage` (`canvas::image::draw_image_op`): nothing for a number that
+/// `drawImage` (`canvas::image::draw_image_ops`): nothing for a number that
 /// isn't finite, or an image with nothing to draw; a canvas that draws an
 /// image another origin's isn't origin-clean after.
 fn draw_image<'gc>(
@@ -3361,17 +3439,17 @@ fn draw_image<'gc>(
     if !image::draw_image_args_finite(src, dst) {
         return Ok(());
     }
-    let Some(source) = source_image(cx, source)? else {
+    let Some(source) = source_image(cx, this, source)? else {
         return Ok(());
     };
-    let op = with_data(cx, this, |data| {
-        let op = image::draw_image_op(data.state(), &source, src, dst)?;
-        if !source.origin_clean {
+    let ops = with_data(cx, this, |data| {
+        let ops = image::draw_image_ops(data.state(), &source, src, dst);
+        if !ops.is_empty() && !source.origin_clean {
             data.origin_clean = false;
         }
-        Some(op)
+        ops
     });
-    record(cx, this, op);
+    record_ops(cx, this, ops, true);
     Ok(())
 }
 
@@ -3478,7 +3556,7 @@ pub(crate) fn set_image_smoothing_quality<'gc>(
 /// image has nothing to draw.
 pub(crate) fn create_pattern<'gc>(
     cx: &ApiCx<'_, 'gc>,
-    _: impl CanvasContext<'gc>,
+    this: impl CanvasContext<'gc>,
     source: CanvasImageSourceParam<'gc>,
     repetition: &str,
 ) -> Result<Option<Gc<'gc, CanvasPattern>>, ApiError> {
@@ -3488,7 +3566,7 @@ pub(crate) fn create_pattern<'gc>(
             message,
         })
     })?;
-    let Some(source) = source_image(cx, source)? else {
+    let Some(source) = source_image(cx, this, source)? else {
         return Ok(None);
     };
     Ok(Some(cx.create_canvas_pattern(image::pattern_data(

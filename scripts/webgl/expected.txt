@@ -5,13 +5,6 @@
 # if it isn't both, and `?` if some GPUs' drivers do pass it:
 # `conformance/a/b.html 1 ?`.
 
-# An `<img>` of an SVG file has no pixels to give: a canvas doesn't draw it
-# either.
-conformance/textures/misc/tex-image-svg-image-no-natural-width-and-height.html
-conformance/textures/misc/texture-upload-size.html
-conformance/textures/svg_image/
-conformance2/textures/svg_image/
-
 # `createImageBitmap`'s `imageOrientation: "none"` gives the pixels as the file
 # has them, as WPT has it; browsers take it as `"from-image"`.
 conformance/textures/misc/exif-orientation.html

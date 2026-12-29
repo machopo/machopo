@@ -33,7 +33,7 @@
 | 4b worker 畫的圖到畫面上，main thread 讀得到 | 完成 | 2026-12-29 |
 | 4c Khronos 和 WPT 的 `OffscreenCanvas` 測試，沒過的修好或說明 | 完成 | 2026-12-29 |
 | 4d fuzz、文件，整段的檢查 | 完成 | 2026-12-29 |
-| 5a SVG 檔的 `<img>` 畫進 2D 和 WebGL 的 canvas | | |
+| 5a SVG 檔的 `<img>` 畫進 2D 和 WebGL 的 canvas | 完成 | 2026-12-29 |
 | 5b GPU 記憶體的上限 | | |
 | 5c 一直弄壞 GPU 的網站不給 WebGL | | |
 | 5d 影片在 GPU 上直接變成 texture | | |
@@ -668,3 +668,22 @@ GPU 忙得過來時一樣；忙不過來時，worker 的比頁面自己畫的還
 - process 邊界：84 個情境和 20 個新的隨機種子都和預期一樣。
 - 真視窗的情境（Wayland）：127 份都過；驅動視窗的 pipe 測試和 Wayland 的平台測試也過。
 - 沒有在 macOS 和 Windows 上跑過，留到整份 RFC 做完時一起。
+
+### 5a（2026-12-29，同一台）
+
+**做了什麼**：`<img>` 顯示的是 SVG 檔時，`drawImage()`、`createPattern()`、`createImageBitmap()` 和 WebGL 的 texture 都收。
+
+- **2D 的 canvas 照向量畫**：錄的是圖的繪圖指令，不先變成像素，放大之後邊緣還是清楚的（三家都這樣）。`globalAlpha` 或合成模式不是預設的時候，整張圖先畫在一個 layer 上，疊在一起的形狀才不會互相透出來。
+- **檔案沒說多大時**照 canvas 的大小（有長寬比的照比例放到最大），和規範、Chrome、WebKit 一樣；Firefox 用 300×150。
+- **`createImageBitmap()` 直接畫成要的大小**，不是畫好再縮放。檔案沒說多寬多高、也沒給 `resizeWidth` 和 `resizeHeight` 兩個時是 `InvalidStateError`（Chrome 和 WebKit 也是）。
+- **WebGL 的 texture 是 `img.width` × `img.height` 那麼大**。檔案和 `<img>` 都沒說多大時，texture 變成 0×0，而且是 `INVALID_VALUE`：Khronos 的 `tex-image-svg-image-no-natural-width-and-height` 要這樣，Chrome 也是。
+
+**沒有做**：SVG 的 `<image>` 元素當來源（`docs/limitations.md`），Khronos 的測試沒有用到。
+
+**Khronos 的測試**：原本因為 SVG 沒過的 88 頁，Radeon 和 lavapipe 上都過了，從 `scripts/webgl/expected.txt` 拿掉。整套再跑一次（Radeon）：WebGL 1 過 971 頁裡的 968 頁，WebGL 2 過 2,865 頁裡的 2,860 頁，沒過的 8 頁都在清單上。
+
+**WPT**：`html/canvas/element/drawing-images-to-the-canvas/2d.drawImage.svg` 變成過了；加進清單的是 `createImageBitmap-svg-resize` 和 `drawimage_svg_image_with_foreign_object_does_not_taint`。`canvas-createImageBitmap-resize` 的 SVG 那一項不過，也不加進清單：它要 `resizeQuality` 不同時畫出來的不一樣，照向量畫的本來就一樣；Chrome 160 那一項也不過。
+
+**mutation test**：45 條，一次編進去，第一輪抓到 38 條。沒抓到的 7 條都補了測試，重跑都抓到：圖只畫下面那一部分時的位置和高度、高是 0 的圖、什麼都沒畫時不算用過別的來源的圖、別的來源的圖做的 `ImageBitmap`、自己給了大小的 `texImage2D`、`copy` 模式。最後一條原本以為是多的檢查，拿掉之後新的測試才看出來：有裁切時，`copy` 會把裁切外面的也清掉。
+
+**測試**：`gfx`、`canvas`、`dom`、`dom_api`、`dom_js`、`renderer`、`webgl` 全部過；WPT 的 `html/canvas` 清單上的 3,184 項都和預期一樣；整個 workspace 的 clippy、`cargo fmt --check`、八個 `sanity.py` 通過。

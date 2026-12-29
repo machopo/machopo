@@ -439,12 +439,24 @@ impl dom_api::FrameLayout for Layout {
             }
             ImageBitmapSourceData::Encoded { .. } => (2, 1),
             ImageBitmapSourceData::Pixels { size, .. }
+            | ImageBitmapSourceData::Svg { size, .. }
             | ImageBitmapSourceData::Blank { size, .. } => size,
         };
         let bytes = (0..size.0 * size.1 * 4).map(|at| (at + 1) as u8).collect();
         let pixels = gfx::ImageData::decoded(gfx::Size::new(size.0, size.1), bytes);
         let is_premultiplied = alpha != PremultiplyAlpha::None;
         Some(ImageBitmapData::new(size, pixels, is_premultiplied, true))
+    }
+    fn svg_drawing(
+        &mut self,
+        _: &dom::Cx<'_, '_>,
+        _: u64,
+        size: gfx::SizeF,
+    ) -> Option<canvas::image::SvgDrawing> {
+        Some(canvas::image::SvgDrawing {
+            record: Default::default(),
+            size,
+        })
     }
     /// A file that says what it was made of.
     fn encode_image(

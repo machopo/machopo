@@ -396,6 +396,18 @@ impl dom_api::FrameLayout for Drawing {
         data.matrix = None;
         let _ = data.pixels_mut(canvas::background(settings));
     }
+    /// The one numbered 7, laid out as large as it is to be.
+    fn svg_drawing(
+        &mut self,
+        _: &dom::Cx<'_, '_>,
+        image: u64,
+        size: gfx::SizeF,
+    ) -> Option<canvas::image::SvgDrawing> {
+        (image == 7).then(|| canvas::image::SvgDrawing {
+            record: Default::default(),
+            size,
+        })
+    }
     /// Each character a glyph 10px across, of a font 8px up and 2px down
     /// (its 1em box 7 and 3) with no BASE table; its ink each glyph's
     /// box, 1 less on each side.
@@ -1015,6 +1027,181 @@ fn images_and_origin_clean() {
     );
     assert_eq!(page.log(), "null");
     assert_eq!(draw_images(&mut page).len(), 2);
+}
+
+/// Gives `page`'s `img` the SVG file numbered `id`, which says no more of its size than
+/// `natural`.
+fn svg_fetched(page: &mut Page, id: u64, natural: [Option<f32>; 3], origin_clean: bool) {
+    page.run(&format!("img.src = '{id}.svg?' + ++fetched; 0"));
+    let [url] = &image_fetches(page)[..] else {
+        panic!("one fetch");
+    };
+    let [width, height, ratio] = natural;
+    let natural = gfx::svg::SvgNaturalSize {
+        width,
+        height,
+        ratio,
+    };
+    let image = dom::Image::Svg(dom::SvgImageRef::new(id), natural);
+    page.engine
+        .dom_mut()
+        .mutate(|cx| cx.image_fetched(url, Some(image), origin_clean));
+}
+
+/// A page that has an `img`, for [`svg_fetched`].
+fn page_with_img() -> Page {
+    let mut page = Page::new();
+    with_drawing(&mut page);
+    page.run("var img = document.createElement('img'), fetched = 0;");
+    page
+}
+
+/// An `<img>` of an SVG file is drawn as large as the file says; what it doesn't say is the
+/// canvas's, in its shape if it has one.
+#[test]
+fn an_svg_file_is_drawn_as_large_as_it_says() {
+    let mut page = page_with_img();
+    let mut draws = |natural, canvas: &str| {
+        svg_fetched(&mut page, 7, natural, true);
+        page.run(&format!(
+            "[c.width, c.height] = [{canvas}]; ctx.drawImage(img, 1, 2);"
+        ));
+        page.data(|data| {
+            let drawn = data.ops.iter().filter_map(|op| match op {
+                compositor_paint::PaintOp::DrawRecord { size, dst, .. } => {
+                    assert_eq!((dst.x, dst.y), (1.0, 2.0));
+                    assert_eq!((dst.width, dst.height), (size.width, size.height));
+                    Some((dst.width, dst.height))
+                }
+                _ => None,
+            });
+            drawn.collect::<Vec<_>>()
+        })
+    };
+    let (twenty, two) = (Some(20.0), Some(2.0));
+    assert_eq!(draws([twenty, twenty, two], "300, 150"), [(20.0, 20.0)]);
+    assert_eq!(draws([twenty, None, two], "300, 150"), [(20.0, 10.0)]);
+    assert_eq!(draws([None, twenty, two], "300, 150"), [(40.0, 20.0)]);
+    assert_eq!(draws([twenty, None, None], "300, 150"), [(20.0, 150.0)]);
+    assert_eq!(draws([None, twenty, None], "300, 150"), [(300.0, 20.0)]);
+    assert_eq!(draws([None, None, two], "300, 100"), [(200.0, 100.0)]);
+    assert_eq!(draws([None, None, two], "100, 100"), [(100.0, 50.0)]);
+    assert_eq!(draws([None; 3], "90, 80"), [(90.0, 80.0)]);
+    // Nothing is in it.
+    assert_eq!(draws([Some(0.0), twenty, None], "90, 80"), []);
+    assert_eq!(draws([Some(0.0), None, two], "90, 80"), []);
+}
+
+/// A canvas that draws one of another origin isn't origin-clean after, nor one that fills with
+/// a pattern of it. A pattern of one has its drawing, and none is of an image that isn't there.
+#[test]
+fn an_svg_files_pattern_and_origin() {
+    let mut page = page_with_img();
+    svg_fetched(&mut page, 7, [Some(20.0), Some(10.0), None], true);
+    page.run(
+        "var pattern = ctx.createPattern(img, 'repeat'); ctx.fillStyle = pattern;
+         ctx.fillRect(0, 0, 9, 9);",
+    );
+    let tiles = page.data(|data| {
+        let shaders = data.ops.iter().filter_map(|op| match op {
+            compositor_paint::PaintOp::DrawRect { flags, .. } => flags.shader.as_deref(),
+            _ => None,
+        });
+        let tiles = shaders.filter_map(|shader| match shader {
+            compositor_paint::PaintShader::Tiled(tiled) => match &tiled.image {
+                compositor_paint::ShaderImage::Record { size, .. } => Some((tiled.tile, *size)),
+                _ => None,
+            },
+            _ => None,
+        });
+        tiles.collect::<Vec<_>>()
+    });
+    let size = gfx::SizeF::new(20.0, 10.0);
+    assert_eq!(tiles, [(gfx::RectF::new(0.0, 0.0, 20.0, 10.0), size)]);
+    page.run("ctx.drawImage(img, 0, 0); log.push(error(() => ctx.getImageData(0, 0, 1, 1)));");
+
+    svg_fetched(&mut page, 7, [Some(20.0), Some(10.0), None], false);
+    page.run(
+        "ctx.fillStyle = ctx.createPattern(img, 'repeat');
+         log.push(error(() => ctx.getImageData(0, 0, 1, 1)));
+         c.width = 300; ctx.drawImage(img, 0, 0, 0, 9, 0, 0, 9, 9);
+         log.push(error(() => ctx.getImageData(0, 0, 1, 1)));
+         ctx.drawImage(img, 0, 0); log.push(error(() => ctx.getImageData(0, 0, 1, 1)));",
+    );
+    for (id, width) in [(7, 0.0), (8, 20.0)] {
+        svg_fetched(&mut page, id, [Some(width), Some(10.0), None], true);
+        page.run("log.push(String(ctx.createPattern(img, 'repeat')));");
+    }
+    assert_eq!(
+        page.log(),
+        "no error / SecurityError / no error / SecurityError / null / null"
+    );
+}
+
+/// `createImageBitmap()` draws it as large as it says, or as it is to be if it doesn't.
+#[test]
+fn an_image_bitmap_of_an_svg_file() {
+    use canvas::bitmap::ImageBitmapSourceData::Svg;
+    let mut page = page_with_img();
+    let mut made = |id, natural, options: &str| {
+        svg_fetched(&mut page, id, natural, id == 7);
+        page.run(&format!(
+            "log = []; createImageBitmap(img{options}).catch(e => log.push(e.name + ': ' + e.message));"
+        ));
+        page.engine.perform_microtask_checkpoint();
+        let jobs = page.sink.take_image_bitmap_jobs();
+        let made = jobs.iter().map(|job| match &job.source {
+            Svg {
+                drawing,
+                size,
+                origin_clean: true,
+            } => (
+                *size,
+                (drawing.size.width, drawing.size.height),
+                job.options.crop,
+            ),
+            source => panic!("{source:?}"),
+        });
+        (made.collect::<Vec<_>>(), page.log())
+    };
+    let both = [Some(20.4), Some(10.0), None];
+    let shape = [None, None, Some(2.0)];
+    let resized = ", { resizeWidth: 30, resizeHeight: 40 }";
+    let said = String::new;
+    assert_eq!(
+        made(7, both, ""),
+        (vec![((20, 10), (20.0, 10.0), None)], said())
+    );
+    assert_eq!(
+        made(7, both, resized),
+        (vec![((20, 10), (20.0, 10.0), None)], said())
+    );
+    assert_eq!(
+        made(7, both, ", 1, 2, 3, 4"),
+        (vec![((20, 10), (20.0, 10.0), Some([1, 2, 3, 4]))], said())
+    );
+    assert_eq!(
+        made(7, shape, resized),
+        (vec![((30, 40), (30.0, 40.0), None)], said())
+    );
+    let none = "InvalidStateError: The image element contains an SVG image without natural \
+                dimensions, and no resize options are specified.";
+    for natural in [shape, [Some(20.0), None, Some(2.0)], [None; 3]] {
+        for options in ["", ", { resizeWidth: 30 }", ", { resizeHeight: 30 }"] {
+            assert_eq!(made(7, natural, options), (vec![], none.into()));
+        }
+    }
+    let empty = "InvalidStateError: The image element has a width or height of 0.";
+    for natural in [[Some(0.0), Some(1.0), None], [Some(1.0), Some(0.4), None]] {
+        assert_eq!(made(7, natural, resized), (vec![], empty.into()));
+    }
+    let gone = "InvalidStateError: The image element contains no usable image data.";
+    assert_eq!(made(8, both, ""), (vec![], gone.into()));
+
+    svg_fetched(&mut page, 7, both, false);
+    page.run("createImageBitmap(img);");
+    let jobs = page.sink.take_image_bitmap_jobs();
+    assert!(matches!(&jobs[..], [job] if !job.source.origin_clean()));
 }
 
 /// A page whose `v` is a `<video>` that has `picture`, and is told of no more than

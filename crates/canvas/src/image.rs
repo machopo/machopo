@@ -4,22 +4,50 @@
 //! the image smoothing's names. Both DOMs find the source (an `<img>`'s
 //! image, a canvas's snapshot); these steps are the same for both.
 
+use std::sync::Arc;
+
 use base::numerics::f32_from_f64;
-use compositor_paint::{FilterQuality, PaintFlags, PaintOp, PaintShader, ShaderImage, TiledShader};
-use gfx::{Color, RectF, SizeF};
+use compositor_paint::{
+    BlendMode, DisplayItemList, FilterQuality, LayerFlags, PaintFlags, PaintOp, PaintShader,
+    ShaderImage, TiledShader,
+};
+use gfx::{Color, PointF, RectF, SizeF};
 
 use crate::context::{IDENTITY, clamp_f32, to_gfx, with_global_alpha};
 use crate::{CanvasData, CanvasDrawingState, CanvasPatternData};
 
+/// An SVG file as it was painted, in a space `size` big. It is drawn as vectors, at whatever
+/// size that is (Blink's `SVGImageForContainer`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct SvgDrawing {
+    /// Shared with the image it is of, which has it for the next canvas that asks.
+    pub record: Arc<DisplayItemList>,
+    pub size: SizeF,
+}
+
+/// What an image source is drawn from.
+#[derive(Debug, Clone, PartialEq)]
+pub enum CanvasImage {
+    Raster(gfx::ImageData),
+    Svg(SvgDrawing),
+}
+
+impl From<gfx::ImageData> for CanvasImage {
+    fn from(data: gfx::ImageData) -> Self {
+        Self::Raster(data)
+    }
+}
+
 /// What a canvas draws an image source as: the image, its size in the
 /// space it is drawn in (an `<img>`'s density-corrected natural size, a
 /// `<video>`'s, a canvas's bitmap size), how many of its pixels make one unit
-/// of that, across and down (a video's needn't be square), and whether a canvas that draws it stays origin-clean.
+/// of that, across and down (a video's needn't be square; an SVG file has none),
+/// and whether a canvas that draws it stays origin-clean.
 pub struct SourceImage {
     /// `None` for a canvas whose bitmap can't have pixels (Blink's
     /// `kInvalidSourceImageStatus`), or that there is no memory for: it
     /// draws nothing, and a pattern of it paints nothing.
-    pub data: Option<gfx::ImageData>,
+    pub data: Option<CanvasImage>,
     pub size: (f64, f64),
     pub density: (f64, f64),
     pub origin_clean: bool,
@@ -68,7 +96,7 @@ pub fn canvas_source(
         Some(gfx::ImageData::decoded(size, pixels))
     });
     SourceImage {
-        data,
+        data: data.map(CanvasImage::Raster),
         size: (f64::from(size.0), f64::from(size.1)),
         density: (1.0, 1.0),
         origin_clean,
@@ -125,29 +153,31 @@ pub fn draw_image_args_finite(src: Option<[f64; 4]>, dst: ([f64; 2], Option<[f64
         .all(f64::is_finite)
 }
 
-/// `drawImage`'s op (Blink's `drawImage`): `src` of the image (its whole
+/// `drawImage`'s ops (Blink's `drawImage`): `src` of the image (its whole
 /// for `None`) into `dst` (its size for `None`), sampled as the image
-/// smoothing says, with `globalAlpha`. `None` for an image with nothing to
+/// smoothing says, with `globalAlpha`. None for an image with nothing to
 /// draw, or a rect of no size. A canvas that draws an image another
 /// origin's isn't origin-clean after: the caller's.
-pub fn draw_image_op(
+pub fn draw_image_ops(
     state: &CanvasDrawingState,
     image: &SourceImage,
     src: Option<[f64; 4]>,
     dst: ([f64; 2], Option<[f64; 2]>),
-) -> Option<PaintOp> {
-    let data = image.data.clone()?;
+) -> Vec<PaintOp> {
+    let Some(data) = image.data.clone() else {
+        return Vec::new();
+    };
     let (width, height) = image.size;
     let src = normalized(src.unwrap_or([0.0, 0.0, width, height]));
     let [dx, dy] = dst.0;
     let [dw, dh] = dst.1.unwrap_or([src[2], src[3]]);
     let dst = normalized([dx, dy, dw, dh]);
     if src[2] == 0.0 || src[3] == 0.0 || dst[2] == 0.0 || dst[3] == 0.0 {
-        return None;
+        return Vec::new();
     }
     let (src, dst) = clip_to_image([width, height], src, dst);
     if src[2] <= 0.0 || src[3] <= 0.0 {
-        return None;
+        return Vec::new();
     }
     let rect = |[x, y, w, h]: [f64; 4], (across, down): (f64, f64)| {
         RectF::new(
@@ -157,16 +187,59 @@ pub fn draw_image_op(
             clamp_f32(h * down),
         )
     };
-    Some(PaintOp::DrawImage {
-        image: data,
-        src: Some(rect(src, image.density)),
-        dst: rect(dst, (1.0, 1.0)),
-        filter: state.image_filter(),
-        flags: Some(PaintFlags::fill(with_global_alpha(
-            Color::BLACK,
-            state.global_alpha,
-        ))),
-    })
+    let part = rect(dst, (1.0, 1.0));
+    let drawing = match data {
+        CanvasImage::Raster(data) => {
+            return vec![PaintOp::DrawImage {
+                image: data,
+                src: Some(rect(src, image.density)),
+                dst: part,
+                filter: state.image_filter(),
+                flags: Some(PaintFlags::fill(with_global_alpha(
+                    Color::BLACK,
+                    state.global_alpha,
+                ))),
+            }];
+        }
+        CanvasImage::Svg(drawing) => drawing,
+    };
+    // Where all of it is, for `src` to be where it is to be.
+    let scale = (dst[2] / src[2], dst[3] / src[3]);
+    let whole = [
+        dst[0] - src[0] * scale.0,
+        dst[1] - src[1] * scale.1,
+        width * scale.0,
+        height * scale.1,
+    ];
+    let mut op = PaintOp::DrawRecord {
+        record: drawing.record,
+        size: drawing.size,
+        dst: rect(whole, (1.0, 1.0)),
+    };
+    if src != [0.0, 0.0, width, height] {
+        let (right, bottom) = (part.x + part.width, part.y + part.height);
+        op = PaintOp::DrawClipped {
+            polygon: Arc::new([
+                PointF::new(part.x, part.y),
+                PointF::new(right, part.y),
+                PointF::new(right, bottom),
+                PointF::new(part.x, bottom),
+            ]),
+            op: Box::new(op),
+        };
+    }
+    if state.global_alpha == 1.0 && state.global_composite == BlendMode::SrcOver {
+        return vec![op];
+    }
+    // It is of many ops, and is to be there as one (Blink's `SVGImage::DrawInternal`).
+    let layer = PaintOp::SaveLayer {
+        bounds: None,
+        flags: LayerFlags {
+            alpha: f32_from_f64(state.global_alpha),
+            ..LayerFlags::default()
+        },
+    };
+    vec![layer, op, PaintOp::Restore]
 }
 
 /// `createPattern`'s `repetition`, which axes it repeats on: `repeat` (the
@@ -197,7 +270,7 @@ pub fn pattern_data(source: SourceImage, (repeat_x, repeat_y): (bool, bool)) -> 
             (f32_from_f64(source.size.0), f32_from_f64(source.size.1)),
         ),
         None => (
-            gfx::ImageData::decoded(gfx::Size::new(1, 1), vec![0; 4]),
+            gfx::ImageData::decoded(gfx::Size::new(1, 1), vec![0; 4]).into(),
             (1.0, 1.0),
         ),
     };
@@ -217,7 +290,10 @@ pub fn pattern_data(source: SourceImage, (repeat_x, repeat_y): (bool, bool)) -> 
 /// says.
 pub fn pattern_shader(pattern: &CanvasPatternData, filter: FilterQuality) -> PaintShader {
     PaintShader::Tiled(TiledShader {
-        image: ShaderImage::Image(pattern.image.clone()),
+        image: match pattern.image.clone() {
+            CanvasImage::Raster(data) => ShaderImage::Image(data),
+            CanvasImage::Svg(SvgDrawing { record, size }) => ShaderImage::Record { record, size },
+        },
         tile: RectF::new(0.0, 0.0, pattern.size.0, pattern.size.1),
         spacing: SizeF::new(0.0, 0.0),
         repeat_x: pattern.repeat_x,
@@ -268,15 +344,110 @@ mod tests {
             ..CanvasDrawingState::default()
         };
         let mut image = invalid_canvas_source((2, 2));
-        assert!(draw_image_op(&state, &image, None, ([0.0, 0.0], None)).is_none());
-        image.data = Some(gfx::ImageData::decoded(gfx::Size::new(2, 2), vec![0; 16]));
-        let Some(PaintOp::DrawImage {
-            flags: Some(flags), ..
-        }) = draw_image_op(&state, &image, None, ([0.0, 0.0], None))
+        assert!(draw_image_ops(&state, &image, None, ([0.0, 0.0], None)).is_empty());
+        let pixels = gfx::ImageData::decoded(gfx::Size::new(2, 2), vec![0; 16]);
+        image.data = Some(pixels.into());
+        let ops = draw_image_ops(&state, &image, None, ([0.0, 0.0], None));
+        let [
+            PaintOp::DrawImage {
+                flags: Some(flags), ..
+            },
+        ] = &ops[..]
         else {
             panic!("an image op with flags");
         };
         assert_eq!(flags.color.a, 128);
+    }
+
+    /// An SVG file, painted in a space 20 by 10, whose `<img>` is 40 by 20.
+    fn svg() -> SourceImage {
+        let drawing = SvgDrawing {
+            record: Arc::new(DisplayItemList::record()),
+            size: SizeF::new(20.0, 10.0),
+        };
+        SourceImage {
+            data: Some(CanvasImage::Svg(drawing)),
+            ..invalid_canvas_source((40, 20))
+        }
+    }
+
+    /// Where all of the file is drawn.
+    fn drawn_in(op: &PaintOp) -> RectF {
+        let PaintOp::DrawRecord { size, dst, .. } = op else {
+            panic!("a record: {op:?}");
+        };
+        assert_eq!(*size, SizeF::new(20.0, 10.0));
+        *dst
+    }
+
+    /// It is drawn as vectors: all of it at once, or cut to the part that is wanted.
+    #[test]
+    fn an_svg_file_is_drawn_whole_or_a_part_of_it() {
+        let state = CanvasDrawingState::default();
+        let draw = |src, dst| draw_image_ops(&state, &svg(), src, dst);
+        let ops = draw(None, ([3.0, 4.0], None));
+        let [op] = &ops[..] else { panic!("{ops:?}") };
+        assert_eq!(drawn_in(op), RectF::new(3.0, 4.0, 40.0, 20.0));
+        let ops = draw(None, ([3.0, 4.0], Some([80.0, 10.0])));
+        assert_eq!(drawn_in(&ops[0]), RectF::new(3.0, 4.0, 80.0, 10.0));
+
+        // What is below and on the right of its middle, twice as wide and six times as high.
+        let src = Some([20.0, 10.0, 20.0, 10.0]);
+        let ops = draw(src, ([5.0, 6.0], Some([40.0, 60.0])));
+        let [PaintOp::DrawClipped { polygon, op }] = &ops[..] else {
+            panic!("{ops:?}");
+        };
+        let corners = [(5.0, 6.0), (45.0, 6.0), (45.0, 66.0), (5.0, 66.0)];
+        assert_eq!(polygon[..], corners.map(|(x, y)| PointF::new(x, y)));
+        assert_eq!(drawn_in(op), RectF::new(-35.0, -54.0, 80.0, 120.0));
+
+        assert!(draw(Some([0.0; 4]), ([0.0, 0.0], None)).is_empty());
+        assert!(draw(Some([40.0, 0.0, 1.0, 1.0]), ([0.0, 0.0], None)).is_empty());
+    }
+
+    /// It is there as one, however many things are in it: `globalAlpha` and the like are of a
+    /// layer that it is in.
+    #[test]
+    fn an_svg_file_is_composited_as_one() {
+        let draw = |global_alpha, global_composite| {
+            let state = CanvasDrawingState {
+                global_alpha,
+                global_composite,
+                ..CanvasDrawingState::default()
+            };
+            draw_image_ops(&state, &svg(), None, ([0.0, 0.0], None))
+        };
+        assert_eq!(draw(1.0, BlendMode::SrcOver).len(), 1);
+        for (alpha, mode) in [(0.5, BlendMode::SrcOver), (1.0, BlendMode::Multiply)] {
+            let ops = draw(alpha, mode);
+            let [
+                PaintOp::SaveLayer {
+                    bounds: None,
+                    flags,
+                },
+                op,
+                PaintOp::Restore,
+            ] = &ops[..]
+            else {
+                panic!("{ops:?}");
+            };
+            assert_eq!(f64::from(flags.alpha), alpha);
+            drawn_in(op);
+        }
+    }
+
+    /// A pattern of one is of its drawing, a tile as large as the `<img>`.
+    #[test]
+    fn a_pattern_of_an_svg_file() {
+        let pattern = pattern_data(svg(), (true, false));
+        let PaintShader::Tiled(tiled) = pattern_shader(&pattern, FilterQuality::Low) else {
+            panic!("a tiled shader");
+        };
+        assert_eq!(tiled.tile, RectF::new(0.0, 0.0, 40.0, 20.0));
+        let ShaderImage::Record { size, .. } = tiled.image else {
+            panic!("a record");
+        };
+        assert_eq!(size, SizeF::new(20.0, 10.0));
     }
 
     #[test]

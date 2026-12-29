@@ -321,6 +321,9 @@ pub fn blended(mut op: PaintOp, mode: BlendMode) -> PaintOp {
         | PaintOp::DrawImage {
             flags: Some(flags), ..
         } => flags.blend_mode = mode,
+        // `copy` has cleared what is there. A layer put on by it would clear what is outside of
+        // the clip too.
+        PaintOp::SaveLayer { flags, .. } if mode != BlendMode::Src => flags.blend_mode = mode,
         _ => {}
     }
     op

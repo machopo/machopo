@@ -3060,6 +3060,7 @@ html/canvas/element/canvas-host/
 html/canvas/element/compositing/
 html/canvas/element/conformance-requirements/
 html/canvas/element/drawing-images-to-the-canvas/
+html/canvas/element/manual/drawing-images-to-the-canvas/drawimage_svg_image_with_foreign_object_does_not_taint.html
 html/canvas/element/drawing-rectangles-to-the-canvas/
 html/canvas/element/fill-and-stroke-styles/
 html/canvas/element/line-styles/
@@ -3076,7 +3077,7 @@ html/semantics/embedded-content/the-canvas-element/
 # OffscreenCanvas 2D: the context, host sizing, conformance, rects, shadows,
 # state, transforms, constructor, transfer and placeholder tests (Window and
 # worker). Other offscreen subdirectories still contain tests awaiting
-# `FontFace`, `filter`, `DOMMatrix`, `float16`, WebGL, or SVG `<img>` drawing.
+# `FontFace`, `filter`, `DOMMatrix`, `float16`, or WebGL.
 html/canvas/offscreen/canvas-context/
 html/canvas/offscreen/canvas-host/
 html/canvas/offscreen/conformance-requirements/
@@ -3094,7 +3095,7 @@ html/canvas/offscreen/manual/the-offscreen-canvas/offscreencanvas.transfercontro
 html/canvas/offscreen/manual/the-offscreen-canvas/offscreencanvas.transferrable.html
 
 # `createImageBitmap()` and `ImageBitmapRenderingContext` (whole): the manual
-# `imagebitmap` files that run without `XMLHttpRequest`, SVG `<img>`,
+# `imagebitmap` files that run without `XMLHttpRequest`, SVG's `<image>`,
 # or WebGL (and omitting async reftests missing `reftest-wait`).
 html/canvas/element/manual/imagebitmap/canvas-ImageBitmap-close.html
 html/canvas/element/manual/imagebitmap/canvas-createImageBitmap-video-resize.html
@@ -3105,6 +3106,7 @@ html/canvas/element/manual/imagebitmap/createImageBitmap-exif-orientation.html
 html/canvas/element/manual/imagebitmap/createImageBitmap-exif-orientation_none.html
 html/canvas/element/manual/imagebitmap/createImageBitmap-premultiplyAlpha.html
 html/canvas/element/manual/imagebitmap/createImageBitmap-sizeOverflow.html
+html/canvas/element/manual/imagebitmap/createImageBitmap-svg-resize.html
 html/canvas/element/manual/imagebitmap/imagebitmap-replication-exif-orientation.html
 imagebitmap-renderingcontext/
 

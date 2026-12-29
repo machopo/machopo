@@ -105,6 +105,11 @@ impl SizeF {
     pub const fn new(width: f32, height: f32) -> Self {
         Self { width, height }
     }
+
+    /// Whether nothing is in it: a side that isn't more than 0, or is no number.
+    pub fn is_empty(self) -> bool {
+        !(self.width > 0.0 && self.height > 0.0)
+    }
 }
 
 /// Floating point point (`gfx::PointF`).

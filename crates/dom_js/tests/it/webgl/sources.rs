@@ -174,6 +174,113 @@ fn a_texture_of_an_image_element() {
     page.does("image(img)", "1281", &[&made]);
 }
 
+/// Gives what the page waits for as `url` an SVG file that says no more of its size than
+/// `natural`: its width, its height and its shape.
+fn svg_fetched(page: &mut Page, url: &str, natural: [Option<f32>; 3], origin_clean: bool) {
+    let [width, height, ratio] = natural;
+    let natural = gfx::svg::SvgNaturalSize {
+        width,
+        height,
+        ratio,
+    };
+    let image = dom::Image::Svg(dom::SvgImageRef::new(1), natural);
+    page.engine
+        .dom_mut()
+        .mutate(|cx| cx.image_fetched(url, Some(image), origin_clean));
+}
+
+/// Of an SVG file, a texture is as large as the element.
+#[test]
+fn a_texture_of_an_svg_file() {
+    let mut page = page();
+    page.eval("var img = new Image(); img.src = '/a.svg'; 0");
+    let url = "https://example.test/a.svg";
+    svg_fetched(&mut page, url, [Some(2.0), Some(1.0), None], true);
+    let made = |width, height| {
+        format!("Svg {{ size: ({width}, {height}), origin_clean: true, .. }} as None")
+    };
+    page.does("image(img)", "0", &[&made(2, 1), &whole(2, 1)]);
+    page.eval("img.width = 3; img.height = 5; 0");
+    page.does("image(img)", "0", &[&made(3, 5), &whole(3, 5)]);
+
+    // One attribute is enough for a file that has only a shape.
+    page.eval("img = new Image(); img.src = '/b.svg'; 0");
+    let url = "https://example.test/b.svg";
+    svg_fetched(&mut page, url, [None, None, Some(2.0)], true);
+    for given in ["width", "height"] {
+        page.eval(&format!("img.{given} = 300; 0"));
+        let (width, height) = if given == "width" {
+            (300, 150)
+        } else {
+            (300, 300)
+        };
+        let size = [made(width, height), whole(width, height)];
+        page.does("image(img)", "0", &size.each_ref().map(String::as_str));
+        page.eval(&format!("img.removeAttribute('{given}'); 0"));
+    }
+}
+
+/// Of one that doesn't say how large it is, in an `<img>` that doesn't either, it has nothing,
+/// and that is an error.
+#[test]
+fn a_texture_of_an_svg_file_of_no_size() {
+    let mut page = page();
+    page.eval("var img = new Image(); img.src = '/a.svg'; 0");
+    let url = "https://example.test/a.svg";
+    svg_fetched(&mut page, url, [None, None, Some(1.0)], true);
+    let nothing = |format| {
+        format!(
+            "TexImage {{ part: All, target: 3553, level: 1, internal_format: {format}, \
+             size: [0, 0, 1], border: 0, format: 6408, kind: 5121, pixels: Zeros }}"
+        )
+    };
+    page.does("image(img)", "1281", &[&nothing(6407)]);
+    page.does("part(img)", "1281", &[&nothing(6408)]);
+    // Unless there is something wrong with the call, which is the one error then.
+    page.does(
+        "gl.bindTexture(gl.TEXTURE_2D, null); image(img)",
+        "1282",
+        &["BindTexture { target: 3553, texture: None }"],
+    );
+    page.does("gl.getError()", "0", &[]);
+
+    // A width that is 0 is no size either, whatever the element says.
+    let mut page = self::page();
+    page.eval("var img = new Image(); img.src = '/a.svg'; img.width = img.height = 4; 0");
+    svg_fetched(&mut page, url, [Some(0.0), Some(4.0), None], true);
+    page.does("image(img)", "1281", &[&nothing(6407)]);
+}
+
+/// Nor has a layer of a texture that has them: it stays as it is.
+#[test]
+fn a_layer_of_an_svg_file_of_no_size() {
+    let mut page = Page::with_context_2();
+    page.eval(
+        "gl.bindTexture(gl.TEXTURE_3D, gl.createTexture());
+         var img = new Image(); img.src = '/a.svg'; 0",
+    );
+    svg_fetched(&mut page, "https://example.test/a.svg", [None; 3], true);
+    page.does(
+        "gl.texSubImage3D(gl.TEXTURE_3D, 0, 0, 0, 0, 1, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, img);
+         gl.getError()",
+        "1281",
+        &[],
+    );
+    // One that isn't in layers has nothing, however large it was to be.
+    page.does(
+        "gl.bindTexture(gl.TEXTURE_2D, gl.createTexture());
+         gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGB, 2, 2, 0, gl.RGB, gl.UNSIGNED_BYTE, img);
+         gl.getError()",
+        "1281",
+        &[
+            "CreateTexture { texture: TextureId(2) }",
+            "BindTexture { target: 3553, texture: Some(TextureId(2)) }",
+            "TexImage { part: All, target: 3553, level: 0, internal_format: 6407, \
+             size: [0, 0, 1], border: 0, format: 6407, kind: 5121, pixels: Zeros }",
+        ],
+    );
+}
+
 /// Gives `page` a `v`, a `<video>` of 8 by 4, which has a picture of 4 by 4 pixels, and is
 /// told of no more than `ready` of its file.
 fn add_video(page: &mut Page, ready: MediaReadyState, origin_clean: bool) {
@@ -233,6 +340,8 @@ fn nothing_of_another_origin_is_taken() {
     let mut page = page();
     page.eval("var img = new Image(); img.src = 'https://other.test/a.png'; 0");
     image_fetched(&mut page, "https://other.test/a.png", vec![1], false);
+    page.eval("var svg = new Image(); svg.src = 'https://other.test/a.svg'; 0");
+    svg_fetched(&mut page, "https://other.test/a.svg", [None; 3], false);
     add_video(&mut page, MediaReadyState::CurrentData, false);
     page.eval(
         "var tainted = canvas(); tainted.getContext('2d').drawImage(v, 0, 0);
@@ -246,6 +355,7 @@ fn nothing_of_another_origin_is_taken() {
     for (source, said) in [
         ("v", video),
         ("img", element),
+        ("svg", element),
         ("bitmap", made),
         ("tainted", canvas),
         ("off", canvas),

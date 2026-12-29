@@ -890,6 +890,18 @@ pub trait FrameLayout: Any {
         None
     }
 
+    /// The SVG image numbered `image` (`dom::SvgImageRef`), painted to be drawn into a box
+    /// `size` big, CSS px. None if it isn't there, and by default: a host that has none.
+    fn svg_drawing(
+        &mut self,
+        cx: &Cx<'_, '_>,
+        image: u64,
+        size: gfx::SizeF,
+    ) -> Option<canvas::image::SvgDrawing> {
+        let _ = (cx, image, size);
+        None
+    }
+
     /// `source` as `options` want it, made at once: `createImageBitmap`'s, which has it made
     /// by another thread. None if there is no image in it, and by default: a host that
     /// decodes none.

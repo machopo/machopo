@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 use gfx::{PredefinedColorSpace, Size};
 
+use crate::image::SvgDrawing;
 use crate::is_valid_bitmap_size;
 use crate::pixels::{pixel_bytes, premultiply, source_rect, unpremultiply, zeroed_pixels};
 
@@ -209,6 +210,13 @@ pub enum ImageBitmapSourceData {
         color_space: PredefinedColorSpace,
         origin_clean: bool,
     },
+    /// An SVG file, drawn `size` big, or as much larger or smaller as it is asked for: as
+    /// vectors, and not from pixels of that size.
+    Svg {
+        drawing: SvgDrawing,
+        size: (u32, u32),
+        origin_clean: bool,
+    },
     /// A valid-sized blank canvas whose pixels were not yet allocated.
     Blank {
         size: (u32, u32),
@@ -222,6 +230,7 @@ impl ImageBitmapSourceData {
         match self {
             Self::Encoded { origin_clean, .. }
             | Self::Pixels { origin_clean, .. }
+            | Self::Svg { origin_clean, .. }
             | Self::Blank { origin_clean, .. } => *origin_clean,
         }
     }
@@ -250,6 +259,13 @@ impl std::fmt::Debug for ImageBitmapSourceData {
                 .field("size", size)
                 .field("premultiplied", premultiplied)
                 .field("color_space", color_space)
+                .field("origin_clean", origin_clean)
+                .finish_non_exhaustive(),
+            Self::Svg {
+                size, origin_clean, ..
+            } => f
+                .debug_struct("Svg")
+                .field("size", size)
                 .field("origin_clean", origin_clean)
                 .finish_non_exhaustive(),
             Self::Blank {

@@ -620,7 +620,7 @@ fn a_density_is_the_natural_sizes() {
 /// (one missing through the other and its ratio, else 300×150, with a
 /// ratio alone the height through it), over its source's density where
 /// the image gave the dimension (not the default's), as layout's
-/// dimensions are; no canvas draws it.
+/// dimensions are, and as what a canvas draws: with only what it says itself.
 #[test]
 fn an_svg_images_natural_size() {
     let mut dom = crate::run::dom();
@@ -683,10 +683,18 @@ fn an_svg_images_natural_size() {
             }
             _ => panic!("the SVG image"),
         }
-        assert!(matches!(
-            cx.image_for_canvas(element),
-            dom::ImageForCanvas::Nothing
-        ));
+        let as_canvases_draw = |element| match cx.image_for_canvas(element) {
+            dom::ImageForCanvas::Svg(svg) => (
+                svg.image.id(),
+                svg.natural.width,
+                svg.natural.ratio,
+                svg.origin_clean,
+            ),
+            _ => panic!("the SVG image"),
+        };
+        assert_eq!(as_canvases_draw(element), (7, Some(10.0), Some(2.0), true));
+        assert_eq!(as_canvases_draw(plain), (8, None, Some(3.0), true));
+        assert_eq!(as_canvases_draw(wide), (9, Some(10.0), None, true));
     });
 }
 

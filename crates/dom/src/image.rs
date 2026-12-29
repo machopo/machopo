@@ -473,6 +473,16 @@ pub enum ImageForCanvas {
         density: f64,
         origin_clean: bool,
     },
+    Svg(SvgForCanvas),
+}
+
+/// An `<img>`'s image that is an SVG file, as a canvas's image source.
+pub struct SvgForCanvas {
+    pub image: SvgImageRef,
+    /// Over its source's density.
+    pub natural: gfx::svg::SvgNaturalSize,
+    /// Whether a canvas that draws it stays origin-clean.
+    pub origin_clean: bool,
 }
 
 /// What layout draws for an element (`Cx::image_state`): an image its
@@ -2280,53 +2290,58 @@ impl<'gc> Cx<'_, 'gc> {
         if loader.microtask_queued.get() {
             return ImageForCanvas::Nothing;
         }
-        let found = self.read_requests(loader, |requests| {
+        let mut found = self.read_requests(loader, |requests| {
             let current = &requests.current;
             if requests.pending.is_some() {
-                return Err(false);
+                return ImageForCanvas::Nothing;
             }
+            let density = if current.density > 0.0 {
+                current.density
+            } else {
+                1.0
+            };
+            let origin_clean = current.origin_clean;
             match (current.state, &current.image) {
-                (ImageRequestState::Broken, _) => Err(true),
-                // An SVG image isn't drawn (Chrome draws it
-                // at its natural size).
+                (ImageRequestState::Broken, _) => ImageForCanvas::Broken,
                 (ImageRequestState::CompletelyAvailable, Some(Image::Raster(data, size)))
                     if size.width > 0 && size.height > 0 =>
                 {
-                    Ok((data.clone(), *size, current.density, current.origin_clean))
+                    ImageForCanvas::Image {
+                        data: data.clone(),
+                        size: *size,
+                        density,
+                        origin_clean,
+                    }
                 }
-                _ => Err(false),
+                (ImageRequestState::CompletelyAvailable, Some(Image::Svg(image, natural))) => {
+                    ImageForCanvas::Svg(SvgForCanvas {
+                        image: image.clone(),
+                        natural: natural.at_density(density),
+                        origin_clean,
+                    })
+                }
+                _ => ImageForCanvas::Nothing,
             }
         });
-        match found {
-            Ok((data, size, density, origin_clean)) => {
-                let doc = self.document_of(element);
-                let root_doc = self
-                    .frame_of_document(doc)
-                    .and_then(|frame| self.frame_document(self.frame_local_root(frame)))
-                    .map_or_else(|| self.node_id(doc), |root| self.node_id(root));
-                let frame_index = self
-                    .changes
-                    .images
-                    .borrow()
-                    .animated_frames
-                    .get(&(root_doc, data.id))
-                    .copied()
-                    .unwrap_or(0);
-                let data = if frame_index == data.frame_index {
-                    data
-                } else {
-                    data.with_frame_index(frame_index)
-                };
-                ImageForCanvas::Image {
-                    data,
-                    size,
-                    density,
-                    origin_clean,
-                }
+        if let ImageForCanvas::Image { data, .. } = &mut found {
+            let doc = self.document_of(element);
+            let root_doc = self
+                .frame_of_document(doc)
+                .and_then(|frame| self.frame_document(self.frame_local_root(frame)))
+                .map_or_else(|| self.node_id(doc), |root| self.node_id(root));
+            let frame_index = self
+                .changes
+                .images
+                .borrow()
+                .animated_frames
+                .get(&(root_doc, data.id))
+                .copied()
+                .unwrap_or(0);
+            if frame_index != data.frame_index {
+                *data = data.with_frame_index(frame_index);
             }
-            Err(true) => ImageForCanvas::Broken,
-            Err(false) => ImageForCanvas::Nothing,
         }
+        found
     }
 
     /// `element`'s current request's state and URL (`complete`,

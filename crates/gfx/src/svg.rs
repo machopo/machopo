@@ -94,6 +94,42 @@ impl SvgNaturalSize {
             [width.is_some(), height.is_some()],
         )
     }
+
+    /// As it is at `density` of its pixels to a CSS px: what it says of its size over that,
+    /// and the same shape.
+    pub fn at_density(self, density: f64) -> Self {
+        let corrected = |length: f32| f32_from_f64(f64::from(length) / density);
+        Self {
+            width: self.width.map(corrected),
+            height: self.height.map(corrected),
+            ratio: self.ratio,
+        }
+    }
+
+    /// CSS's concrete object size (Blink's `ConcreteObjectSize`): each natural dimension, one
+    /// missing through the other and the ratio, else `default`'s; with a ratio alone, the
+    /// largest of that shape in `default`.
+    pub fn concrete_size(self, default: crate::SizeF) -> crate::SizeF {
+        let (width, height) = match (self.width, self.height, self.ratio) {
+            (Some(width), Some(height), _) => (width, height),
+            (Some(width), None, ratio) => {
+                (width, ratio.map_or(default.height, |ratio| width / ratio))
+            }
+            (None, Some(height), ratio) => {
+                (ratio.map_or(default.width, |ratio| height * ratio), height)
+            }
+            (None, None, Some(ratio)) => {
+                let width = default.height * ratio;
+                if width <= default.width {
+                    (width, default.height)
+                } else {
+                    (default.width, default.width / ratio)
+                }
+            }
+            (None, None, None) => (default.width, default.height),
+        };
+        crate::SizeF::new(width, height)
+    }
 }
 
 /// An `SVGMatrix`'s `a` to `f`: the 2D matrix [a c e; b d f; 0 0 1].
@@ -305,4 +341,67 @@ pub fn point_at_length(path: &Path, is_path: bool, distance: f64) -> Option<Poin
     } else {
         path.point_at_length(distance)
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::SvgNaturalSize;
+    use crate::SizeF;
+
+    const fn natural(
+        width: Option<f32>,
+        height: Option<f32>,
+        ratio: Option<f32>,
+    ) -> SvgNaturalSize {
+        SvgNaturalSize {
+            width,
+            height,
+            ratio,
+        }
+    }
+
+    /// What it doesn't say comes from what it says, and only then from what it is in.
+    #[test]
+    fn a_concrete_size() {
+        let of = |width, height, ratio, default: (f32, f32)| {
+            let default = SizeF::new(default.0, default.1);
+            let size = natural(width, height, ratio).concrete_size(default);
+            (size.width, size.height)
+        };
+        let (eight, two) = (Some(8.0), Some(2.0));
+        assert_eq!(of(eight, two, Some(1.0), (90.0, 50.0)), (8.0, 2.0));
+        assert_eq!(of(eight, None, two, (90.0, 50.0)), (8.0, 4.0));
+        assert_eq!(of(None, eight, two, (90.0, 50.0)), (16.0, 8.0));
+        assert_eq!(of(eight, None, None, (90.0, 50.0)), (8.0, 50.0));
+        assert_eq!(of(None, eight, None, (90.0, 50.0)), (90.0, 8.0));
+        assert_eq!(of(None, None, None, (90.0, 50.0)), (90.0, 50.0));
+        // As large as it fits, whichever side is the short one.
+        assert_eq!(of(None, None, two, (90.0, 50.0)), (90.0, 45.0));
+        assert_eq!(of(None, None, two, (110.0, 50.0)), (100.0, 50.0));
+        assert_eq!(of(None, None, two, (0.0, 0.0)), (0.0, 0.0));
+    }
+
+    /// Either side is enough for there to be nothing in it.
+    #[test]
+    fn a_size_with_nothing_in_it() {
+        for (width, height) in [
+            (0.0, 0.0),
+            (0.0, 2.0),
+            (2.0, 0.0),
+            (-1.0, 2.0),
+            (f32::NAN, 2.0),
+        ] {
+            assert!(SizeF::new(width, height).is_empty(), "{width} by {height}");
+        }
+        assert!(!SizeF::new(0.5, 2.0).is_empty());
+    }
+
+    #[test]
+    fn a_density_is_of_what_it_says() {
+        let given = natural(Some(8.0), Some(2.0), Some(4.0));
+        let halved = natural(Some(4.0), Some(1.0), Some(4.0));
+        assert_eq!(given.at_density(2.0), halved);
+        let shape = natural(None, None, Some(4.0));
+        assert_eq!(shape.at_density(2.0), shape);
+    }
 }

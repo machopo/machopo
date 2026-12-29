@@ -8069,6 +8069,34 @@ mod tests {
         shutdown_test_thread(thread);
     }
 
+    /// Script has an SVG image to draw on a canvas painted for it there and then, and none that
+    /// isn't there.
+    #[test]
+    fn an_svg_image_is_painted_for_a_canvas() {
+        let (mut thread, _from_renderer, _viz_rx) = make_test_thread();
+        let root = LocalFrameToken([0xD7; 16]);
+        create_committed_root(&mut thread, root, DevToolsFrameToken([0xD8; 16]), 24);
+        let (_, key) = ask_for_svg(&mut thread, root);
+        svg_comes(&mut thread, root, &key);
+        let (Some(dom::Image::Svg(image, _)), _) = ask_for_svg(&mut thread, root) else {
+            panic!("the SVG image");
+        };
+        let active = thread.active_root(root).unwrap();
+        let (dom, frame) = documents::engine_frame(active.engine, active.root.root_frame).unwrap();
+        let mut draw = |image, width, height| {
+            let size = gfx::SizeF::new(width, height);
+            let draw =
+                |cx: &dom::Cx<'_, '_>| dom_api::FrameLayout::svg_drawing(frame, cx, image, size);
+            let drawing = dom.read(draw)?;
+            Some((drawing.size.width, drawing.size.height))
+        };
+        assert_eq!(draw(image.id(), 40.0, 10.0), Some((4.0, 2.0)));
+        assert_eq!(draw(image.id() + 1, 40.0, 10.0), None);
+        drop(image);
+        destroy_root(&mut thread, root);
+        shutdown_test_thread(thread);
+    }
+
     /// The SVG images kept as the renderer ends go before the DOM, whose
     /// documents they hold.
     #[test]

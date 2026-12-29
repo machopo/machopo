@@ -161,6 +161,105 @@ mod tests {
         snapshot.as_bytes().to_vec()
     }
 
+    /// The pixels of a blue canvas 4 by 1 after an SVG file 2 by 1 is drawn on the two in its
+    /// middle, whose own two things are over each other: green, and on its right half red.
+    fn with_svg(state: canvas::CanvasDrawingState) -> [[u8; 4]; 4] {
+        use canvas::image::{CanvasImage, SourceImage, SvgDrawing, draw_image_ops};
+        let mut list = DisplayItemList::record();
+        for (x, color) in [
+            (0.0, Color::rgba(0, 255, 0, 255)),
+            (1.0, Color::rgba(255, 0, 0, 255)),
+        ] {
+            list.push_op(PaintOp::DrawRect {
+                rect: RectF::new(x, 0.0, 9.0, 1.0),
+                flags: PaintFlags::fill(color),
+            });
+        }
+        list.finalize();
+        let svg = SourceImage {
+            data: Some(CanvasImage::Svg(SvgDrawing {
+                record: Arc::new(list),
+                size: gfx::SizeF::new(2.0, 1.0),
+            })),
+            size: (2.0, 1.0),
+            density: (1.0, 1.0),
+            origin_clean: true,
+        };
+        let mut data = CanvasData::new((4, 1));
+        let identity = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
+        let blue = PaintOp::DrawRect {
+            rect: RectF::new(0.0, 0.0, 4.0, 1.0),
+            flags: PaintFlags::fill(Color::rgba(0, 0, 255, 255)),
+        };
+        let draw = |data: &mut CanvasData, ops| {
+            canvas::context::record_ops_into(data, false, identity, ops, true);
+            let ops = std::mem::take(&mut data.ops);
+            data.matrix = None;
+            let cache = raster::RasterCache::default();
+            draw_here_with_cache(data, ops, false, [0; 4], &cache);
+        };
+        draw(&mut data, vec![blue]);
+        *data.state_mut() = state;
+        let ops = draw_image_ops(data.state(), &svg, None, ([1.0, 0.0], None));
+        draw(&mut data, ops);
+        data.pixels.unwrap().as_chunks::<4>().0.try_into().unwrap()
+    }
+
+    /// An SVG file on a canvas is one thing, whatever is in it: what is under another in it
+    /// doesn't show through, and a mode is of all of it with what the canvas has.
+    #[test]
+    fn an_svg_file_is_on_a_canvas_as_one_thing() {
+        use compositor_paint::BlendMode;
+        const BLUE: [u8; 4] = [0, 0, 255, 255];
+        const NONE: [u8; 4] = [0; 4];
+        let state = canvas::CanvasDrawingState::default;
+        let with = |global_composite| {
+            with_svg(canvas::CanvasDrawingState {
+                global_composite,
+                ..state()
+            })
+        };
+        let (green, red) = ([0, 255, 0, 255], [255, 0, 0, 255]);
+        assert_eq!(with(BlendMode::SrcOver), [BLUE, green, red, BLUE]);
+        assert_eq!(with(BlendMode::Src), [NONE, green, red, NONE]);
+        assert_eq!(with(BlendMode::SrcIn), [NONE, green, red, NONE]);
+        assert_eq!(with(BlendMode::DstOver), [BLUE; 4]);
+        assert_eq!(with(BlendMode::DstOut), [BLUE, NONE, NONE, BLUE]);
+        assert_eq!(with(BlendMode::Xor), [BLUE, NONE, NONE, BLUE]);
+        let black = [0, 0, 0, 255];
+        assert_eq!(with(BlendMode::Multiply), [BLUE, black, black, BLUE]);
+        let (cyan, magenta) = ([0, 255, 255, 255], [255, 0, 255, 255]);
+        assert_eq!(with(BlendMode::Screen), [BLUE, cyan, magenta, BLUE]);
+
+        let halved = with_svg(canvas::CanvasDrawingState {
+            global_alpha: 0.5,
+            ..state()
+        });
+        let near = |pixel: [u8; 4], wanted: [u8; 4]| {
+            std::iter::zip(pixel, wanted).all(|(one, other)| one.abs_diff(other) <= 2)
+        };
+        assert_eq!([halved[0], halved[3]], [BLUE; 2]);
+        assert!(near(halved[1], [0, 128, 128, 255]), "{halved:?}");
+        assert!(near(halved[2], [128, 0, 128, 255]), "{halved:?}");
+        let copied = with_svg(canvas::CanvasDrawingState {
+            global_alpha: 0.5,
+            global_composite: BlendMode::Src,
+            ..state()
+        });
+        assert_eq!([copied[0], copied[3]], [NONE; 2]);
+        assert!(near(copied[1], [0, 128, 0, 128]), "{copied:?}");
+        assert!(near(copied[2], [128, 0, 0, 128]), "{copied:?}");
+        // Only what is clipped to is replaced.
+        let mut path = gfx::Path::new();
+        path.add_rect(gfx::PointF::new(0.0, 0.0), gfx::PointF::new(2.0, 1.0));
+        let clipped = with_svg(canvas::CanvasDrawingState {
+            global_composite: BlendMode::Src,
+            clips: vec![path],
+            ..state()
+        });
+        assert_eq!(clipped, [NONE, green, BLUE, BLUE]);
+    }
+
     #[test]
     fn a_flush_sends_the_recording_to_the_thread_and_forgets_it() {
         let draws = raster::draws_into_for_testing();

@@ -450,7 +450,7 @@ impl CanvasResource {
 /// A pattern's image and how it tiles.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CanvasPatternData {
-    pub image: gfx::ImageData,
+    pub image: image::CanvasImage,
     /// The image's size in the space it is drawn in, a tile's (an
     /// `<img>`'s density-corrected natural size; a canvas's bitmap size).
     pub size: (f32, f32),

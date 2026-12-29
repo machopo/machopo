@@ -13,14 +13,18 @@ use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::thread::JoinHandle;
 
+use base::numerics::f32_from_f64;
 use canvas::bitmap::{
     ImageBitmapData, ImageBitmapOptions, ImageBitmapSourceData, ImageOrientation, ResizeQuality,
     convert_alpha_in_place, crop_and_convert, flip_y_in_place, target_resize_dimensions,
 };
 use canvas::color::convert_colors;
 use canvas::export::{ExportBitmap, ImageEncoding};
+use canvas::image::SvgDrawing;
+use canvas::pixels::{source_rect, zeroed_pixels};
+use compositor_paint::{DisplayItemList, PaintOp};
 use dom::{CanvasEncode, ImageBitmapJob};
-use gfx::PredefinedColorSpace;
+use gfx::{PredefinedColorSpace, RectF};
 
 use crate::task_queue::MainThreadScheduler;
 use crate::worker_thread::{WorkerScheduler, WorkerTask, post_task};
@@ -301,6 +305,14 @@ pub(crate) fn build_image_bitmap(
                 (origin_clean, out_size, out)
             }
         }
+        ImageBitmapSourceData::Svg {
+            drawing,
+            size,
+            origin_clean,
+        } => {
+            let (size, pixels) = draw_svg(drawing, size, &options)?;
+            (origin_clean, size, pixels)
+        }
         ImageBitmapSourceData::Blank {
             size,
             background,
@@ -347,6 +359,52 @@ pub(crate) fn build_image_bitmap(
     ))
 }
 
+/// The part of `drawing`, which is `size` big, that `options` want, at the size they want it:
+/// drawn that large, not resized after (Blink's `ImageBitmap::RasterizeImageOnBackgroundThread`).
+fn draw_svg(
+    drawing: SvgDrawing,
+    size: (u32, u32),
+    options: &ImageBitmapOptions,
+) -> Option<((u32, u32), Vec<u8>)> {
+    let (x, y, width, height) = match options.crop {
+        Some([x, y, width, height]) => source_rect(x, y, width, height),
+        None => (0, 0, size.0, size.1),
+    };
+    let to =
+        target_resize_dimensions((width, height), options.resize_width, options.resize_height)?;
+    let mut pixels = zeroed_pixels(to.0, to.1)?;
+    let (across, down) = (
+        f64::from(to.0) / f64::from(width),
+        f64::from(to.1) / f64::from(height),
+    );
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "no larger than two of a page's i32s"
+    )]
+    let (x, y) = (x as f64, y as f64);
+    let mut list = DisplayItemList::record();
+    list.push_op(PaintOp::DrawRecord {
+        record: drawing.record,
+        size: drawing.size,
+        dst: RectF::new(
+            f32_from_f64(-x * across),
+            f32_from_f64(-y * down),
+            f32_from_f64(f64::from(size.0) * across),
+            f32_from_f64(f64::from(size.1) * down),
+        ),
+    });
+    list.finalize();
+    raster::draw_into(
+        &list,
+        &raster::RasterCache::default(),
+        gfx::Size::new(to.0, to.1),
+        false,
+        &mut pixels,
+    );
+    convert_alpha_in_place(&mut pixels, true, options.wants_premultiplied());
+    Some((to, pixels))
+}
+
 /// `bitmap` as a file of `encoding`, its pixels waited for (Blink's
 /// `ImageEncoder`): `None` if they never came, or can't be encoded.
 pub(crate) fn encode_bitmap(bitmap: &ExportBitmap, encoding: ImageEncoding) -> Option<Vec<u8>> {
@@ -365,6 +423,7 @@ pub(crate) fn encode_bitmap(bitmap: &ExportBitmap, encoding: ImageEncoding) -> O
 #[cfg(test)]
 mod tests {
     use canvas::bitmap::PremultiplyAlpha;
+    use compositor_paint::PaintFlags;
     use gfx::{ImageData, Size};
 
     use super::*;
@@ -447,6 +506,90 @@ mod tests {
         };
         let of_file = made(file, DisplayP3, PremultiplyAlpha::None);
         assert_eq!(of_file, [234, 51, 35, 255]);
+    }
+
+    /// An SVG file 4 by 2, its left half red and the other half as red and green as it is
+    /// clear, in a space twice as large.
+    fn svg() -> ImageBitmapSourceData {
+        let mut list = DisplayItemList::record();
+        for (x, color) in [(0.0, [255, 0, 0, 255]), (4.0, [255, 255, 0, 128])] {
+            let [r, g, b, a] = color;
+            list.push_op(PaintOp::DrawRect {
+                rect: RectF::new(x, 0.0, 4.0, 4.0),
+                flags: PaintFlags::fill(gfx::Color::rgba(r, g, b, a)),
+            });
+        }
+        list.finalize();
+        ImageBitmapSourceData::Svg {
+            drawing: SvgDrawing {
+                record: Arc::new(list),
+                size: gfx::SizeF::new(8.0, 4.0),
+            },
+            size: (4, 2),
+            origin_clean: false,
+        }
+    }
+
+    /// It is drawn as large as it is wanted, and not from pixels of its own size: what is on
+    /// two sides of an edge doesn't run into each other, however large it is.
+    #[test]
+    fn an_svg_file_is_drawn_at_the_size_that_is_wanted() {
+        const RED: [u8; 4] = [255, 0, 0, 255];
+        const CLEAR: [u8; 4] = [128, 128, 0, 128];
+        const NONE: [u8; 4] = [0; 4];
+        let made = |options| {
+            let bitmap = build_image_bitmap(svg(), options).unwrap();
+            assert!(!bitmap.origin_clean);
+            let pixels = bitmap.image.pixels().unwrap().into_owned();
+            (bitmap.size, pixels.as_chunks::<4>().0.to_vec())
+        };
+        let options = ImageBitmapOptions::default();
+        let row = [RED, RED, CLEAR, CLEAR];
+        assert_eq!(made(options), ((4, 2), [row; 2].concat()));
+
+        let resized = ImageBitmapOptions {
+            resize_width: Some(12),
+            ..options
+        };
+        let row = [[RED; 6], [CLEAR; 6]].concat();
+        assert_eq!(made(resized), ((12, 6), vec![row; 6].concat()));
+
+        // A part of it, and past it; as many times as large as that is to be.
+        let part = ImageBitmapOptions {
+            crop: Some([1, 1, 4, 2]),
+            ..options
+        };
+        let (row, empty) = ([RED, CLEAR, CLEAR, NONE], [NONE; 4]);
+        assert_eq!(made(part), ((4, 2), [row, empty].concat()));
+        let both = ImageBitmapOptions {
+            resize_height: Some(4),
+            ..part
+        };
+        let row = [[RED; 2], [CLEAR; 2], [CLEAR; 2], [NONE; 2]].concat();
+        let rows = [&row[..], &row, &[NONE; 8], &[NONE; 8]];
+        assert_eq!(made(both), ((8, 4), rows.concat()));
+
+        let flipped = ImageBitmapOptions {
+            image_orientation: ImageOrientation::FlipY,
+            premultiply_alpha: PremultiplyAlpha::None,
+            ..part
+        };
+        let row = [RED, [255, 255, 0, 128], [255, 255, 0, 128], NONE];
+        assert_eq!(made(flipped), ((4, 2), [[NONE; 4], row].concat()));
+
+        for (width, height) in [(0, 1), (1, 0), (65536, 1)] {
+            let options = ImageBitmapOptions {
+                resize_width: Some(width),
+                resize_height: Some(height),
+                ..options
+            };
+            assert!(build_image_bitmap(svg(), options).is_none());
+        }
+        let nothing = ImageBitmapOptions {
+            crop: Some([0, 0, 0, 2]),
+            ..options
+        };
+        assert!(build_image_bitmap(svg(), nothing).is_none());
     }
 
     /// Those of a video are as many as it is shown with before a part is taken of them.

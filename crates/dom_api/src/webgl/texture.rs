@@ -4,7 +4,7 @@ use std::convert::Infallible;
 use std::ops::Range;
 
 use canvas::bitmap::{ImageBitmapOptions, ImageBitmapSourceData, PremultiplyAlpha};
-use dom::{WebGlObjectKind, WebGlUnitBinding};
+use dom::{ImageForCanvas, NodeRef, SvgForCanvas, WebGlObjectKind, WebGlUnitBinding};
 use gfx::PredefinedColorSpace;
 use webgl::{Array, ArrayKind, Blocks, By, Image, Pixels, Place, Slice, Source, Unpack, gl};
 
@@ -344,15 +344,30 @@ fn fill_with<'gc, O: OpFront>(
         ImageBitmapSourceParam::Node(node) if cx.is_video(node) => Some(cx.video_size(node)),
         _ => None,
     };
-    let mut data = match crate::canvas::snapshot_bitmap_source(op, cx, source) {
-        Ok(data) => data,
-        Err(_) => {
-            // A video that has no picture yet leaves the texture as it is, in Blink.
-            if video.flatten().is_none_or(|size| size.is_empty()) {
-                fail(cx, this, gl::INVALID_VALUE);
-            }
-            return Ok(());
+    let svg = match source {
+        ImageBitmapSourceParam::Node(node) if cx.is_img(node) => match cx.image_for_canvas(node) {
+            ImageForCanvas::Svg(svg) => Some((node, svg)),
+            _ => None,
+        },
+        _ => None,
+    };
+    let data = match &svg {
+        Some((_, svg)) if !svg.origin_clean => return Err(of_another_origin(IMG_MESSAGE)),
+        Some((img, svg)) => {
+            let Some(size) = svg_size(cx, *img, svg)? else {
+                fill_with_nothing(cx, this, image, by);
+                return Ok(());
+            };
+            crate::canvas::svg_bitmap_source(cx, *img, svg, size)
         }
+        None => crate::canvas::snapshot_bitmap_source(op, cx, source, None).ok(),
+    };
+    let Some(mut data) = data else {
+        // A video that has no picture yet leaves the texture as it is, in Blink.
+        if video.flatten().is_none_or(|size| size.is_empty()) {
+            fail(cx, this, gl::INVALID_VALUE);
+        }
+        return Ok(());
     };
     if !data.origin_clean() {
         let message = match source {
@@ -362,15 +377,10 @@ fn fill_with<'gc, O: OpFront>(
             _ if video.is_some() => {
                 "The video element contains cross-origin data, and may not be loaded."
             }
-            ImageBitmapSourceParam::Node(node) if cx.is_img(node) => {
-                "The image element contains cross-origin data, and may not be loaded."
-            }
+            ImageBitmapSourceParam::Node(node) if cx.is_img(node) => IMG_MESSAGE,
             _ => "Tainted canvases may not be loaded.",
         };
-        return Err(ApiError::Dom(DomException {
-            name: ExceptionName::Security,
-            message: message.into(),
-        }));
+        return Err(of_another_origin(message));
     }
     let unpack = cx.with_webgl(this, |context| context.takes_source(&image, by));
     let Some(mut unpack) = unpack else {
@@ -450,6 +460,65 @@ fn fill_with<'gc, O: OpFront>(
     };
     cx.with_webgl(this, |context| context.tex_image_of(image, by, source));
     Ok(())
+}
+
+const IMG_MESSAGE: &str = "The image element contains cross-origin data, and may not be loaded.";
+
+fn of_another_origin(message: &str) -> ApiError {
+    ApiError::Dom(DomException {
+        name: ExceptionName::Security,
+        message: message.into(),
+    })
+}
+
+/// How large a texture of `svg`, which is `img`'s, is: as the element, whatever the file says.
+/// None if neither says how large it is: it isn't what an `<img>` is then (Blink's
+/// `TexImageHelperHTMLImageElement`, and Khronos' tests).
+fn svg_size<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    img: NodeRef<'gc>,
+    svg: &SvgForCanvas,
+) -> Result<Option<(u32, u32)>, ApiError> {
+    use dom::names::local::{HEIGHT, WIDTH};
+    let size = (
+        crate::image::width(cx, img)?,
+        crate::image::height(cx, img)?,
+    );
+    let is_given = |name| cx.attribute_value_by_id(img, name).is_some();
+    let default = if is_given(WIDTH) || is_given(HEIGHT) {
+        crate::canvas::size_f(size)
+    } else {
+        gfx::SizeF::default()
+    };
+    let is_some = !svg.natural.concrete_size(default).is_empty();
+    Ok(is_some.then_some(size))
+}
+
+/// Has a texture be of no size, for an image that is of none: an error besides.
+fn fill_with_nothing<'gc>(cx: &ApiCx<'_, 'gc>, this: Context<'gc>, mut image: Image, by: By) {
+    let is_taken = cx.with_webgl(this, |context| {
+        if context.takes_source(&image, by).is_none() {
+            return false;
+        }
+        if !image.place.is_deep {
+            image.place.size = [0, 0, 1];
+            let internal_format = match by {
+                By::TexImage {
+                    internal_format, ..
+                } => internal_format,
+                By::TexSubImage { .. } => image.format.cast_signed(),
+            };
+            let by = By::TexImage {
+                internal_format,
+                border: 0,
+            };
+            context.tex_image(image, by, Pixels::<Infallible>::None);
+        }
+        true
+    });
+    if is_taken {
+        fail(cx, this, gl::INVALID_VALUE);
+    }
 }
 
 #[expect(clippy::too_many_arguments, reason = "WebGL's")]
