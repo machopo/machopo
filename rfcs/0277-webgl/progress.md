@@ -1018,3 +1018,17 @@ release、headless，輪流各 12 次的中位數，第一個畫面：
 **平常不跑的、用顯示卡解碼的測試**：`shell` 的 `accelerated_video` 和 `viz` 的 `by_the_gpu` 裡的五個，一個一個跑，都過：在共用的 device 上解的 H.264（和 D3D12 的 VP9），每個 pixel 都和 CPU 解的一樣，中途換大小、從中間開始也是。
 
 **沒有跑的**：`by_the_gpu` 的 `as_many_decoders_as_there_may_be_decode_at_once`，它同時開到能開的上限（VP9 是 32 個）。
+
+### 5f：Linux 的 CI（2026-12-30）
+
+三個平台都做完之後，CI（Ubuntu 24.04，lavapipe，Mesa 25.2.8）上有三個測試不過，在開發用的 Linux（Mesa 26.3.2）上都過。都是測試的問題，產品的程式沒有改：
+
+| 測試 | 為什麼 | 改成 |
+| --- | --- | --- |
+| `shell` 的 `a_page_has_its_shaders_compiled_beside_it` | 在 macOS 上加的，一定要有 `KHR_parallel_shader_compile`，Linux 的兩個驅動都沒有 | Linux 上沒有那個擴充時不問 |
+| `shell` 的 `a_page_that_keeps_the_gpu_busy_is_ended_by_the_watchdog` | 畫布 4096×4096，加上替 lavapipe 多留的 3 列，比 64 MiB 多一點。配不出來（`VK_ERROR_OUT_OF_DEVICE_MEMORY`），context 不見，GPU 沒有忙到 | 畫布改成 2048×2048；不過的時候說網頁有沒有忙到，和 machopo 的記錄 |
+| `viz` 的 `pixels_are_read_to_a_buffer` | 每個 pixel 有好幾個 sample 時，這一版的 lavapipe 用 scissor 清的多蓋到左邊半個 pixel。讀進 buffer 的位置都對 | 和畫布上真的有的比 |
+
+- 最後一個原本看不到錯在哪：`viz` 的測試在 ANGLE 的 thread 上發現的錯，印成開那條 thread 的測試的，而那個測試過了。現在印在發現的測試上。
+- 4096×4096 的寫進 `docs/limitations.md`：只有在 CPU 上畫（`--webgl any`）時會。
+- 改過的 `pixels_are_read_to_a_buffer` 跑了 4 條 mutant（沒有先合起 sample、不照排法、錯一欄、不看 offset），都抓到。
