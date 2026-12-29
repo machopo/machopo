@@ -816,6 +816,7 @@ fn text_decorations() {
     assert!(interpolates("text-underline-offset", "auto", "auto"));
     assert!(!interpolates("text-decoration-style", "solid", "wavy"));
     assert!(!interpolates("text-underline-position", "under", "auto"));
+    assert!(!interpolates("image-rendering", "pixelated", "auto"));
 }
 
 /// `filter`: function by function of the same kinds in order, the shorter

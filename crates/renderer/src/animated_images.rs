@@ -329,6 +329,7 @@ impl AnimatedImageController {
                     {
                         record.ops().iter().find_map(op_image)
                     }
+                    op if item.kind == paint::DisplayItemKind::BorderImage => border_image(op),
                     op => op_image(op),
                 };
                 let Some(image) = image else {
@@ -451,6 +452,18 @@ impl AnimatedImageController {
             .filter(|t| t.next_due().is_some())
             .count()
     }
+}
+
+/// The raster `ImageData` a piece of a border image is cut from, if any: a
+/// piece that is tiled is a record of its own.
+fn border_image(op: &PaintOp) -> Option<&gfx::ImageData> {
+    if let PaintOp::DrawRect { flags, .. } = op
+        && let Some(PaintShader::Tiled(tiled)) = flags.shader.as_deref()
+        && let ShaderImage::Record { record, .. } = &tiled.image
+    {
+        return record.ops().iter().find_map(op_image);
+    }
+    op_image(op)
 }
 
 /// Extracts the raster `ImageData` referenced by a display item op, if any.

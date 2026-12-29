@@ -251,6 +251,7 @@ pub enum LonghandId {
     TableLayout,
     CaptionSide,
     EmptyCells,
+    ImageRendering,
     UserSelect,
     WebkitUserModify,
     Hyphens,
@@ -553,7 +554,7 @@ impl LonghandId {
     }
 
     /// Every longhand, in declaration order.
-    pub const ALL: [Self; 269] = [
+    pub const ALL: [Self; 270] = [
         Display,
         BoxSizing,
         Position,
@@ -752,6 +753,7 @@ impl LonghandId {
         TableLayout,
         CaptionSide,
         EmptyCells,
+        ImageRendering,
         UserSelect,
         WebkitUserModify,
         Hyphens,
@@ -1049,6 +1051,7 @@ impl LonghandId {
             "table-layout" => TableLayout,
             "caption-side" => CaptionSide,
             "empty-cells" => EmptyCells,
+            "image-rendering" => ImageRendering,
             "user-select" | "-webkit-user-select" => UserSelect,
             "-webkit-user-modify" => WebkitUserModify,
             "hyphens" => Hyphens,
@@ -1325,6 +1328,7 @@ impl LonghandId {
             TableLayout => "table-layout",
             CaptionSide => "caption-side",
             EmptyCells => "empty-cells",
+            ImageRendering => "image-rendering",
             UserSelect => "user-select",
             WebkitUserModify => "-webkit-user-modify",
             Hyphens => "hyphens",
@@ -1633,10 +1637,13 @@ impl LonghandId {
         BACKGROUND.contains(&self)
     }
 
-    /// Whether it is a physical side's border width, style or color (Blink's
-    /// `HasAuthorBorder`).
+    /// Whether it is a physical side's border width, style or color, or one
+    /// of `border-image`'s longhands (Blink's `HasAuthorBorder`).
     pub fn is_border(self) -> bool {
-        BORDER_WIDTH.contains(&self) || BORDER_STYLE.contains(&self) || BORDER_COLOR.contains(&self)
+        BORDER_WIDTH.contains(&self)
+            || BORDER_STYLE.contains(&self)
+            || BORDER_COLOR.contains(&self)
+            || BORDER_IMAGE.contains(&self)
     }
 
     /// Whether it is a corner's `border-*-radius` (Blink's
@@ -1829,6 +1836,7 @@ impl LonghandId {
                 | WebkitBorderVerticalSpacing
                 | CaptionSide
                 | EmptyCells
+                | ImageRendering
                 | UserSelect
                 | WebkitUserModify
                 | Hyphens
@@ -2460,6 +2468,17 @@ impl LonghandId {
                 Some(match_ignore_ascii_case! { k,
                     "show" => computed_style::EmptyCells::Show,
                     "hide" => computed_style::EmptyCells::Hide,
+                    _ => return None,
+                })
+            })?),
+            // Chrome's values: `smooth` and `high-quality` aren't among them.
+            ImageRendering => Value::ImageRendering(parse_keyword(input, |k| {
+                use computed_style::ImageRendering::*;
+                Some(match_ignore_ascii_case! { k,
+                    "auto" => Auto,
+                    "-webkit-optimize-contrast" => OptimizeContrast,
+                    "crisp-edges" => CrispEdges,
+                    "pixelated" => Pixelated,
                     _ => return None,
                 })
             })?),
@@ -3565,6 +3584,7 @@ pub enum Value {
     TableLayout(computed_style::TableLayout),
     CaptionSide(computed_style::CaptionSide),
     EmptyCells(computed_style::EmptyCells),
+    ImageRendering(computed_style::ImageRendering),
     UserSelect(computed_style::UserSelect),
     UserModify(computed_style::UserModify),
     Hyphens(computed_style::Hyphens),
@@ -3774,6 +3794,7 @@ impl Value {
             | Self::TableLayout(_)
             | Self::CaptionSide(_)
             | Self::EmptyCells(_)
+            | Self::ImageRendering(_)
             | Self::UserSelect(_)
             | Self::UserModify(_)
             | Self::Hyphens(_)
@@ -6034,6 +6055,9 @@ pub fn apply(
         (TableLayout, Value::TableLayout(v)) => style.table_layout = v,
         (CaptionSide, Value::CaptionSide(v)) => set_rare_inherited!(style, caption_side, v),
         (EmptyCells, Value::EmptyCells(v)) => set_rare_inherited!(style, empty_cells, v),
+        (ImageRendering, Value::ImageRendering(v)) => {
+            set_rare_inherited!(style, image_rendering, v)
+        }
         (UserSelect, Value::UserSelect(v)) => style.rare_inherited_mut().user_select = v,
         (WebkitUserModify, Value::UserModify(v)) => style.rare_inherited_mut().user_modify = v,
         (Hyphens, Value::Hyphens(v)) => style.rare_inherited_mut().hyphens = v,
@@ -6546,6 +6570,9 @@ fn copy(id: LonghandId, from: &ComputedStyle, to: &mut ComputedStyle) {
         TableLayout => to.table_layout = from.table_layout,
         CaptionSide => set_rare_inherited!(to, caption_side, from.rare_inherited.caption_side),
         EmptyCells => set_rare_inherited!(to, empty_cells, from.rare_inherited.empty_cells),
+        ImageRendering => {
+            set_rare_inherited!(to, image_rendering, from.rare_inherited.image_rendering)
+        }
         UserSelect => to.rare_inherited_mut().user_select = from.rare_inherited.user_select,
         WebkitUserModify => to.rare_inherited_mut().user_modify = from.rare_inherited.user_modify,
         Hyphens => to.rare_inherited_mut().hyphens = from.rare_inherited.hyphens,

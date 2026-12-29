@@ -1666,7 +1666,7 @@ impl StyleRangeValue {
                         .then(|| ResolvedRangeValue::Time(f64::from(lin.number))),
                     CalcKind::Resolution => (!lin.number.is_nan())
                         .then(|| ResolvedRangeValue::Resolution(f64::from(lin.number))),
-                    CalcKind::LengthPercent => None,
+                    CalcKind::LengthPercent | CalcKind::AnglePercent => None,
                 }
             }
         }

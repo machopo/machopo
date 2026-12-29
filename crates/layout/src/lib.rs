@@ -848,6 +848,7 @@ fn rare_inherited_layout_equal(
         text_fill_color: _,
         text_stroke_width: _,
         text_stroke_color: _,
+        image_rendering: _,
         text_underline_offset: _,
         text_underline_position: _,
         user_select: _,
@@ -5922,6 +5923,11 @@ mod style_difference_tests {
         );
         assert_eq!(
             diff_after(|s| s.border_mut().style.top = computed_style::BorderStyle::Solid),
+            StyleDifference::Paint
+        );
+        assert_eq!(
+            diff_after(|s| s.rare_inherited_mut().image_rendering =
+                computed_style::ImageRendering::Pixelated),
             StyleDifference::Paint
         );
         assert_eq!(

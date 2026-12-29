@@ -88,7 +88,9 @@
 - **`conic-gradient()`、`repeating-conic-gradient()`**：`GradientKind` 多一種，色標的位置可以是角度或百分比，要照寫的樣子序列化。色標的整理（`place_stops`）和另外兩種共用，把一圈當成長度 360；畫的是 canvas 已經在用的 `GradientShaderKind::Sweep`。canvas 沒有用到「重複」和「起點終點不是整圈」，這兩種要先用 playback 的測試確認 Vello 畫得對。
 - **`border-image`**：照 Blink 的 `NinePieceImageGrid` 切九塊：角落拉伸，邊和中間照 `stretch`、`repeat`、`round`、`space`。要重複的那幾塊用 `ShaderImage::Record` 包一張只畫那一塊的圖，raster 不用改。漸層沒有自然大小，用邊框圖的範圍當大小。它取代一般的邊框；`border-collapse: collapse` 的不畫；`border-image-outset` 算進盒子的 ink。
 - **`image-rendering`**：會繼承。`pixelated` 和 `crisp-edges` 對應 `FilterQuality::None`，`-webkit-optimize-contrast` 對應 `Low`，`auto` 維持現在的。用在 `<img>`、`<canvas>`、背景、邊框圖、marker 和 `content` 的圖。
-- **下載**：`take_background_image_urls` 改成收集樣式裡所有的圖。CSP、referrer、`display: none` 不下載這些規則跟著現有的路走。
+- **下載**：`ComputedStyle::background_image_urls` 加上邊框圖的網址，CSP、referrer、`display: none` 不下載這些規則跟著現有的路走。圖失敗時也要重畫元素（背景失敗時沒有東西要改，邊框圖失敗時要換成邊框），所以 `FrameView` 記著哪些網址失敗了。
+- **背景只畫到不透明邊框的內緣**（「已決定的事項」第 5 條）：漸層的定位範圍是 padding box，原本要重複到邊框底下，變成每個 raster tile 都先畫整塊漸層；現在只剩一塊，直接畫。
+- **控制項**：作者設了 `border-image-*` 的 `<button>`、`<input>` 改用 CSS 的樣子畫，和設了 `border-color` 一樣（Blink 的 `is_border`）。
 
 ### 3. `list-style-image` 和 `content: url()`
 
@@ -181,11 +183,20 @@ Chromium 的 `main`（`1a825161`，2026-12-29 讀的原始碼）：
 2. **分五段，照「分階段」的順序，每段單獨 merge**。理由：看不到內容的先做；動到最多既有測試的（第 4 段）和動到 layer 的（第 5 段）放後面。不選拆成五份 RFC：每一段都很小，開 RFC 和收尾會占掉一大塊。
 3. **漸層字用字當遮罩，在 raster 裡畫**：一個 `DrawRecord`，背景一層，再用 `DstIn` 疊上字。理由：Chromium 就是這樣，字重疊、emoji、好幾層背景都畫得對，而且不用動 `compositor`、`viz` 和 `protocol`，不必等 WebGL。代價：碰到的 tile 各多兩塊暫存的圖。不選用漸層直接填字：比較快，但那幾種情形會畫錯，還是要有遮罩當後備。不選 compositor 的 mask layer：每個元素多一個 layer 和 render surface，還要動 `viz`。
 
+2026-12-29，使用者決定（第 2 段開始前）。
+
+4. **`<canvas>` 的 `image-rendering` 和 `<img>` 一起做**。理由：兩個走同一個畫圖的函式，只差取樣方式；放大的像素風 canvas 是它最常見的用法，Chrome 也支援。
+5. **有邊框的盒子，背景的圖只畫到不透明邊框的內緣，照 Blink 的 `ObscuredBorderOutsets`**。理由：漸層的定位範圍是 padding box，要重複到邊框底下，所以原本每個 raster tile 都先畫整塊漸層（2026-12-29 量到 5.12 ms，沒有邊框是 0.58 ms）；不透明的邊框底下本來就看不到，不畫就只剩一塊。代價：半透明、虛線的邊框還是慢。不選每一塊分開畫：比較完整，但要多一條畫法，這種情形也少見。
+6. **第 1 段先不 merge，留在 branch 上接著寫第 2 段**（第 2 條的「每段單獨 merge」由使用者改）。
+
+2026-12-29，使用者決定（第 2 段做完時）。
+
+7. **`::before`、`::after` 的背景圖和邊框圖沒有下載，在第 3 段開頭修**（做第 2 段時發現，原本就這樣）。理由：`::before { content: url() }` 要走同一條收集網址的路，一起改只動一次。不選提前單獨修。
+
 ## 待決定
 
 各段開始前：
 
-- 第 2 段：`<canvas>` 的 `image-rendering` 要不要和 `<img>` 一起做。
 - 第 3 段：樣式的圖怎麼進到 `layout`（用網址查的介面，還是存在 DOM 的元素上）；圖載入前要不要先佔位置。
 - 第 4 段：在 `paint` 還是 `layout` 算；交集的快取放在哪裡、上限多少。
 - 第 5 段：`fixed` 一律合成，還是像 Chromium 分兩條路；圓角和好幾層背景時怎麼辦。

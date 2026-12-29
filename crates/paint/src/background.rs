@@ -11,10 +11,10 @@ use compositor_paint::{
     GradientStop, ShaderImage, TileMode, TiledShader,
 };
 use computed_style::{
-    BackgroundLayer, BackgroundRepeat, BackgroundSize, ColorInterpolationMethod, ColorSpace,
-    ComputedStyle, CssColor, Gradient, GradientItem, GradientKind, HorizontalSide,
-    LengthPercentage, LengthPercentageOrAuto, LinearDirection, RadialShape, RadialSize,
-    VerticalSide,
+    BackgroundImage, BackgroundLayer, BackgroundRepeat, BackgroundSize, ColorInterpolationMethod,
+    ColorSpace, ComputedStyle, CssColor, Gradient, GradientItem, GradientKind, HorizontalSide,
+    ImageRendering, LengthPercentage, LengthPercentageOrAuto, LinearDirection, RadialShape,
+    RadialSize, VerticalSide,
 };
 use gfx::{Affine, Color, ImageData, PointF, RectF, Size, SizeF};
 use layout::SvgNaturalSize;
@@ -127,6 +127,13 @@ pub enum RemoteFramePaint {
 pub trait BackgroundImages {
     fn image(&self, url: &str) -> Option<(ImageData, Size)>;
 
+    /// Whether `url`'s image isn't there because it won't be: it failed to
+    /// load, or wasn't let to, and isn't loading still. By default none did.
+    fn image_failed(&self, url: &str) -> bool {
+        let _ = url;
+        false
+    }
+
     /// Current animation frame index for raster image `image_id` (`0` for
     /// still images or animations on their first frame).
     fn image_frame(&self, image_id: u64) -> u32 {
@@ -234,7 +241,7 @@ fn resolve(length: &LengthPercentage, basis: f32) -> f32 {
 /// ratio (width over height), any of which it may lack (an SVG image; a
 /// gradient has none).
 #[derive(Debug, Clone, Copy, Default)]
-struct Natural {
+pub(crate) struct Natural {
     width: Option<f32>,
     height: Option<f32>,
     ratio: Option<f32>,
@@ -260,7 +267,7 @@ impl Natural {
 /// `background-size` gives, an axis it leaves `auto` through the natural
 /// ratio, else the natural dimension, else the positioning area's; `cover`
 /// and `contain` scale the ratio to the area, without one the area.
-fn tile_size(size: &BackgroundSize, natural: Natural, area: SizeF) -> SizeF {
+pub(crate) fn tile_size(size: &BackgroundSize, natural: Natural, area: SizeF) -> SizeF {
     let ratio = natural.ratio.filter(|r| *r > 0.0 && r.is_finite());
     match size {
         BackgroundSize::Cover | BackgroundSize::Contain => {
@@ -371,28 +378,29 @@ fn rounded(size: f32, extent: f32) -> f32 {
     extent / (extent / size).round().max(1.0)
 }
 
-/// What `layer` draws: its tile in `positioning` (the `background-origin`
-/// box), filling `painting` (the `background-clip` box, or the canvas),
-/// snapped to device pixels, `dsf` of them per CSS px. `None` if it draws
-/// nothing: no image yet, an empty tile or area.
-pub(crate) fn layer_paint(
-    style: &ComputedStyle,
-    layer: &BackgroundLayer,
+/// How `style`'s `image-rendering` samples an image that is scaled
+/// (Blink's `ComputedStyle::GetInterpolationQuality`).
+pub(crate) fn image_filter(style: &ComputedStyle) -> FilterQuality {
+    match style.rare_inherited.image_rendering {
+        ImageRendering::Auto => FilterQuality::Medium,
+        ImageRendering::OptimizeContrast => FilterQuality::Low,
+        ImageRendering::CrispEdges | ImageRendering::Pixelated => FilterQuality::None,
+    }
+}
+
+/// What `image` shows at `dsf` device pixels per CSS px, its natural size in
+/// CSS px, and how many of its pixels there are for each of those (more
+/// than one in an `image-set()`: Blink's `StyleImage::ImageScaleFactor`).
+/// `None` if there is nothing to show yet, or at all.
+pub(crate) fn find_image<'a>(
+    image: &'a BackgroundImage,
     images: &dyn BackgroundImages,
-    client: Option<gfx::NodeId>,
-    painting: RectF,
-    positioning: RectF,
     dsf: f32,
-) -> Option<LayerPaint> {
-    let snap = |v: f32| (v * dsf).round() / dsf;
-    // An `image-set()`'s image for `dsf`, its natural size divided by its
-    // resolution (Blink's `StyleImage::ImageScaleFactor`).
-    let (shown, resolution) = layer.image.shown(dsf)?;
-    let (image, natural) = match shown {
-        computed_style::BackgroundImage::None | computed_style::BackgroundImage::Set(_) => {
-            return None;
-        }
-        computed_style::BackgroundImage::Url(url) => match images.image(&url.url) {
+) -> Option<(Source<'a>, Natural, f32)> {
+    let (shown, resolution) = image.shown(dsf)?;
+    let (source, natural) = match shown {
+        BackgroundImage::None | BackgroundImage::Set(_) => return None,
+        BackgroundImage::Url(url) => match images.image(&url.url) {
             Some((data, size)) => (
                 Source::Image(data),
                 Natural::of_size(SizeF::new(size.width as f32, size.height as f32)),
@@ -410,15 +418,31 @@ pub(crate) fn layer_paint(
                 (Source::Svg(image), natural)
             }
         },
-        computed_style::BackgroundImage::Gradient(gradient) => {
-            (Source::Gradient(gradient), Natural::default())
-        }
+        BackgroundImage::Gradient(gradient) => (Source::Gradient(gradient), Natural::default()),
     };
     let natural = Natural {
         width: natural.width.map(|w| w / resolution),
         height: natural.height.map(|h| h / resolution),
         ratio: natural.ratio,
     };
+    Some((source, natural, resolution))
+}
+
+/// What `layer` draws: its tile in `positioning` (the `background-origin`
+/// box), filling `painting` (the `background-clip` box, or the canvas),
+/// snapped to device pixels, `dsf` of them per CSS px. `None` if it draws
+/// nothing: no image yet, an empty tile or area.
+pub(crate) fn layer_paint(
+    style: &ComputedStyle,
+    layer: &BackgroundLayer,
+    images: &dyn BackgroundImages,
+    client: Option<gfx::NodeId>,
+    painting: RectF,
+    positioning: RectF,
+    dsf: f32,
+) -> Option<LayerPaint> {
+    let snap = |v: f32| (v * dsf).round() / dsf;
+    let (image, natural, _) = find_image(&layer.image, images, dsf)?;
     if painting.width <= 0.0 || painting.height <= 0.0 {
         return None;
     }
@@ -486,11 +510,14 @@ pub(crate) fn layer_paint(
     // One tile covers all there is to fill: it is drawn once, not repeated
     // (Blink's `DrawTiledBackground`). `repeat` is the initial value, so
     // that is most gradients, and raster draws one that repeats into a
-    // bitmap of its whole tile first, every time.
-    let once = tile_rect.x <= rect.x
-        && tile_rect.y <= rect.y
-        && tile_rect.right() >= rect.right()
-        && tile_rect.bottom() >= rect.bottom();
+    // bitmap of its whole tile first, every time. The tile's far edges are
+    // a sum, a little off the area's at a scale such as 1.5: nothing of a
+    // gap that small would show.
+    let slack = 1.0 / 64.0;
+    let once = tile_rect.x <= rect.x + slack
+        && tile_rect.y <= rect.y + slack
+        && tile_rect.right() >= rect.right() - slack
+        && tile_rect.bottom() >= rect.bottom() - slack;
     let image = match image {
         Source::Image(data) => ShaderImage::Image(data),
         // Painted for the tile's size, or the layer waits for it.
@@ -513,13 +540,13 @@ pub(crate) fn layer_paint(
             repeat_x: x.repeats && !once,
             repeat_y: y.repeats && !once,
             transform: Affine::IDENTITY,
-            filter: FilterQuality::Medium,
+            filter: image_filter(style),
             decal: false,
         },
     })
 }
 
-enum Source<'a> {
+pub(crate) enum Source<'a> {
     Image(ImageData),
     /// An SVG image, by layout's number for it.
     Svg(u64),
@@ -626,6 +653,28 @@ pub(crate) fn gradient_shader(
                 interpolation: ColorInterpolation::Premultiplied,
             }
         }
+        GradientKind::Conic { from, position } => {
+            let center = PointF::new(position.x.resolve(w), position.y.resolve(h));
+            // A turn is a line of 360 degrees: its stops can be before it
+            // or past it, which only the ones between show.
+            let (stops, start, end) = place_stops(style, gradient, 360.0, false);
+            GradientShader {
+                kind: GradientShaderKind::Sweep {
+                    center,
+                    start_angle: start,
+                    end_angle: end,
+                },
+                stops,
+                tile_mode: tile_mode(gradient),
+                // The backend's angles are from the x axis and within one
+                // turn, CSS's from "up": the whole of it is rotated
+                // (Blink's `ConicGradient::CreateShader`).
+                transform: Affine::translate(center.x, center.y)
+                    .then(&Affine::rotate(from - 90.0))
+                    .then(&Affine::translate(-center.x, -center.y)),
+                interpolation: ColorInterpolation::Premultiplied,
+            }
+        }
     }
 }
 
@@ -692,11 +741,12 @@ fn radii(shape: RadialShape, size: &RadialSize, center: PointF, area: SizeF) -> 
     }
 }
 
-/// The stops placed along a line of `length` px (css-images 4, "color
-/// stop fixup"), hints and non-sRGB interpolation turned into stops, and
-/// offsets made 0 to 1 for the backend: returns them with where on the
-/// line offsets 0 and 1 are. A radial gradient (`radial`) can't start
-/// before its center: a non-repeating one starts at the color there.
+/// The stops placed along a line of `length` px, or around a turn of
+/// `length` degrees (css-images 4, "color stop fixup"), hints and non-sRGB
+/// interpolation turned into stops, and offsets made 0 to 1 for the backend:
+/// returns them with where on the line offsets 0 and 1 are. A radial
+/// gradient (`radial`) can't start before its center: a non-repeating one
+/// starts at the color there.
 fn place_stops(
     style: &ComputedStyle,
     gradient: &Gradient,
@@ -712,7 +762,7 @@ fn place_stops(
             GradientItem::Stop(color, position) => {
                 stops.push((
                     style.resolve_css(color),
-                    position.as_ref().map(|p| resolve(p, length)),
+                    position.as_ref().map(|p| p.resolve(length)),
                 ));
             }
             GradientItem::Hint(position) => {
@@ -721,7 +771,7 @@ fn place_stops(
                     reason = "a hint comes after a stop (the gradient's grammar)"
                 )]
                 let after = stops.len() - 1;
-                hints.push((after, resolve(position, length)))
+                hints.push((after, position.resolve(length)))
             }
         }
     }
@@ -1153,7 +1203,7 @@ fn color_at(placed: &[(f32, Color)], position: f32) -> Color {
 
 #[cfg(test)]
 mod tests {
-    use computed_style::{PositionComponent, StyleColor};
+    use computed_style::{GradientPosition, PositionComponent, StyleColor};
 
     use super::*;
 
@@ -1271,7 +1321,7 @@ mod tests {
         repeat: (BackgroundRepeat, BackgroundRepeat),
     ) -> BackgroundLayer {
         BackgroundLayer {
-            image: computed_style::BackgroundImage::Url("i".into()),
+            image: BackgroundImage::Url("i".into()),
             position_x: PositionComponent::START,
             position_y: PositionComponent::START,
             size,
@@ -1311,7 +1361,7 @@ mod tests {
             BackgroundSize::AUTO,
             (BackgroundRepeat::Repeat, BackgroundRepeat::Repeat),
         );
-        layer.image = computed_style::BackgroundImage::Gradient(
+        layer.image = BackgroundImage::Gradient(
             gradient(
                 GradientKind::Linear(LinearDirection::Angle(0.0)),
                 vec![stop(RED, None), stop(BLUE, None)],
@@ -1355,7 +1405,83 @@ mod tests {
     const BLUE: Color = Color::rgb(0, 0, 255);
 
     fn stop(color: Color, at: Option<LengthPercentage>) -> GradientItem {
-        GradientItem::Stop(StyleColor::Rgba(color), at)
+        GradientItem::Stop(
+            StyleColor::Rgba(color),
+            at.map(GradientPosition::LengthPercentage),
+        )
+    }
+
+    fn hint(at: LengthPercentage) -> GradientItem {
+        GradientItem::Hint(GradientPosition::LengthPercentage(at))
+    }
+
+    /// A conic gradient's turn is a line of 360 degrees, turned about its
+    /// center to start up plus `from`; stops outside the turn make the line
+    /// longer, and repeating ones make their period the line.
+    #[test]
+    fn conic_gradients_go_round_their_center() {
+        let conic = |from, items, repeating| {
+            let kind = GradientKind::Conic {
+                from,
+                position: computed_style::Position2D {
+                    x: PositionComponent {
+                        from_end: false,
+                        offset: LengthPercentage::Percent(25.0),
+                    },
+                    y: PositionComponent {
+                        from_end: true,
+                        offset: LengthPercentage::Px(10.0),
+                    },
+                },
+            };
+            let gradient = gradient(kind, items, repeating);
+            gradient_shader(&style(), &gradient, SizeF::new(100.0, 60.0))
+        };
+        let sweep = |start_angle, end_angle| GradientShaderKind::Sweep {
+            center: PointF::new(25.0, 50.0),
+            start_angle,
+            end_angle,
+        };
+        let at = |color, degrees| {
+            GradientItem::Stop(
+                StyleColor::Rgba(color),
+                Some(GradientPosition::Angle(degrees)),
+            )
+        };
+        let shader = conic(0.0, vec![stop(RED, None), stop(BLUE, None)], false);
+        assert_eq!(shader.kind, sweep(0.0, 360.0));
+        assert_eq!(shader.tile_mode, TileMode::Clamp);
+        // The center stays; right of it, the x axis, comes to be up.
+        let map = |x, y| shader.transform.map_point(PointF::new(x, y));
+        assert_eq!(map(25.0, 50.0), PointF::new(25.0, 50.0));
+        assert_eq!(map(35.0, 50.0), PointF::new(25.0, 40.0));
+        // `from`: clockwise from there, so to the right.
+        let shader = conic(90.0, vec![stop(RED, None), stop(BLUE, None)], false);
+        let map = |x, y| shader.transform.map_point(PointF::new(x, y));
+        assert_eq!(map(35.0, 50.0), PointF::new(35.0, 50.0));
+        // An angle and a percentage of the turn, a hint between.
+        let shader = conic(
+            0.0,
+            vec![
+                at(RED, 90.0),
+                GradientItem::Hint(GradientPosition::Angle(135.0)),
+                stop(BLUE, Some(LengthPercentage::Percent(50.0))),
+            ],
+            false,
+        );
+        assert_eq!(shader.kind, sweep(0.0, 360.0));
+        let offsets = |shader: &GradientShader| {
+            let last = shader.stops.last().unwrap();
+            (shader.stops[0].offset, last.offset)
+        };
+        assert_eq!(offsets(&shader), (0.25, 0.5));
+        // Past the turn both ways.
+        let shader = conic(0.0, vec![at(RED, -90.0), at(BLUE, 450.0)], false);
+        assert_eq!(shader.kind, sweep(-90.0, 450.0));
+        assert_eq!(offsets(&shader), (0.0, 1.0));
+        let shader = conic(0.0, vec![at(RED, -30.0), at(BLUE, 60.0)], true);
+        assert_eq!(shader.kind, sweep(-30.0, 60.0));
+        assert_eq!(shader.tile_mode, TileMode::Repeat);
     }
 
     #[test]
@@ -1464,7 +1590,7 @@ mod tests {
             GradientKind::Linear(LinearDirection::To(None, Some(VerticalSide::Bottom))),
             vec![
                 stop(RED, None),
-                GradientItem::Hint(LengthPercentage::Percent(25.0)),
+                hint(LengthPercentage::Percent(25.0)),
                 stop(BLUE, None),
             ],
             false,
@@ -1600,7 +1726,7 @@ mod tests {
         let hinted = with_method(
             vec![
                 stop(RED, None),
-                GradientItem::Hint(LengthPercentage::Percent(25.0)),
+                hint(LengthPercentage::Percent(25.0)),
                 stop(BLUE, None),
             ],
             Some(oklch),
@@ -1617,7 +1743,7 @@ mod tests {
         let h0 = with_method(
             vec![
                 stop(RED, None),
-                GradientItem::Hint(LengthPercentage::Percent(0.0)),
+                hint(LengthPercentage::Percent(0.0)),
                 stop(BLUE, None),
             ],
             Some(oklch),
@@ -1631,7 +1757,7 @@ mod tests {
         let h1 = with_method(
             vec![
                 stop(RED, None),
-                GradientItem::Hint(LengthPercentage::Percent(100.0)),
+                hint(LengthPercentage::Percent(100.0)),
                 stop(BLUE, None),
             ],
             Some(oklch),

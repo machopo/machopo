@@ -123,6 +123,24 @@ A 還沒解決的一種組合：同一個元素有 `background-clip: text` 又�
 
 清單裡有幾個測試的預期結果現在寫的是「失敗」，做完要更新：`background-clip` 的解析、`border-image` 的 computed value、`list-style-image` 的解析和插值、`::marker` 的 `skip-ink`。
 
+第 2 段開始前跑的（2026-12-29，`05dd86d4`，不含 `css-paint-api` 和 `printing`）：
+
+| 檔名有 | 過 | 沒過 | 沒過的是什麼 |
+| --- | --- | --- | --- |
+| `border-image` | 37 | 80 | 大多是沒有畫；另外有動畫的疊加（`add`）、Typed OM，和 `calc()` 裡帶長度的 `sign()` |
+| `conic` | 9 | 17 | 沒有解析 |
+| `image-rendering` | 1 | 5 | 沒有這個 property |
+| `kind-of-widget-fallback-*-border-image-*` | 40 | 51 | 作者設了 `border-image-*` 的控制項要改用 CSS 的樣子畫（Blink 的 `is_border` 包含這五個 longhand，machopo 的只有 `border-*-{width,style,color}`） |
+
+做完後（2026-12-29）：
+
+| 檔名有 | 過 | 沒過 | 沒過的是什麼 |
+| --- | --- | --- | --- |
+| `border-image` | 99 | 18 | 動畫的疊加 3、Typed OM 5、帶長度的 `sign()` 3、`zoom` 2，和 `border-area`、`mix-blend-mode`、`box-decoration-break`、`image-orientation`、SVG 圖裡的 `light-dark()` 各 1 |
+| `conic` | 23 | 3 | `sibling-index()` 1、`filter()` 圖片 2 |
+| `image-rendering` | 3 | 3 | `smooth` 和 `high-quality`（Chrome 也沒有）2、Typed OM 1 |
+| `kind-of-widget-fallback-*-border-image-*` | 91 | 0 | |
+
 ## 參考資料
 
 - 規範：[CSS Backgrounds 4](https://drafts.csswg.org/css-backgrounds-4/)、[CSS Images 4](https://drafts.csswg.org/css-images-4/)、[CSS Lists 3](https://drafts.csswg.org/css-lists-3/)、[CSS Content 3](https://drafts.csswg.org/css-content-3/)、[CSS Text Decoration 4](https://drafts.csswg.org/css-text-decor-4/)、[Compatibility](https://compat.spec.whatwg.org/)。

@@ -11,9 +11,9 @@ use std::sync::Arc;
 use computed_style::{
     BackgroundAttachment, BackgroundBox, BackgroundClip, BackgroundImage, BackgroundRepeat,
     BackgroundSize, BoxSizing, ComputedStyle, Content, ContentItem, Display, FlexBasis,
-    GradientItem, GradientKind, ItemAlignment, LengthPercentage, LengthPercentageOrAuto,
-    LinearDirection, MaxSize, Position2D, PositionComponent, PseudoId, RadialShape, RadialSize,
-    Sides, Size, StyleColor, VerticalSide,
+    GradientItem, GradientKind, GradientPosition, ItemAlignment, LengthPercentage,
+    LengthPercentageOrAuto, LinearDirection, MaxSize, Position2D, PositionComponent, PseudoId,
+    RadialShape, RadialSize, Sides, Size, StyleColor, VerticalSide,
 };
 use css::{StyleSheetContents, UrlContext};
 use gfx::Color;
@@ -1030,7 +1030,7 @@ fn borders() {
     assert_eq!(style_of(&s, "invalid").border.style, Sides::all(none));
 }
 
-/// The background images to load are those of rendered elements only:
+/// The background and border images to load are those of rendered elements only:
 /// not of one that is `display: none`, nor of one in such a subtree
 /// (Chrome loads neither); once shown, it is styled again and its image
 /// is asked for then.
@@ -1041,7 +1041,8 @@ fn background_images_are_asked_for_where_rendered() {
          <div id=outer style='display: none'>
            <div style='background: url(inner.png)'></div>
          </div>
-         <div style='display: none; background: url(none.png)'></div>",
+         <div style='display: none; background: url(none.png)'></div>
+         <div style='border-image: url(border.png) 10; background: url(under.png)'></div>",
     );
     let taken = |page: &mut Page| -> Vec<String> {
         page.engine
@@ -1050,7 +1051,8 @@ fn background_images_are_asked_for_where_rendered() {
             .map(|(_, image)| String::from(&*image.url))
             .collect()
     };
-    assert_eq!(taken(&mut page), ["shown.png"]);
+    // A border image's too.
+    assert_eq!(taken(&mut page), ["shown.png", "under.png", "border.png"]);
     page.with("outer", |cx, outer| cx.set_attribute(outer, "style", ""));
     page.recalc();
     assert_eq!(taken(&mut page), ["inner.png"]);
@@ -1345,8 +1347,15 @@ fn gradients_compute_their_lengths_and_defaults() {
         *linear.items,
         [
             GradientItem::Stop(red, None),
-            GradientItem::Hint(LengthPercentage::Px(20.0)),
-            GradientItem::Stop(blue, Some(LengthPercentage::Percent(50.0))),
+            GradientItem::Hint(GradientPosition::LengthPercentage(LengthPercentage::Px(
+                20.0
+            ))),
+            GradientItem::Stop(
+                blue,
+                Some(GradientPosition::LengthPercentage(
+                    LengthPercentage::Percent(50.0)
+                ))
+            ),
         ]
     );
     let turn = gradient("turn");

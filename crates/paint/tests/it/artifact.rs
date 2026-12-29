@@ -1483,10 +1483,11 @@ fn background_layers_paint_bottom_up_in_their_boxes() {
             // is drawn, so it isn't repeated.
             (bg, padding_box, Fill::Gradient(padding_box, false)),
             // 40x20 (the ratio kept), 3px from the right and at the
-            // bottom of the border box; repeated across it only.
+            // bottom of the border box; repeated across it only, and not
+            // under the border.
             (
                 bg,
-                RectF::new(0.0, 60.0, 130.0, 20.0),
+                RectF::new(5.0, 60.0, 120.0, 15.0),
                 Fill::Image(RectF::new(87.0, 60.0, 40.0, 20.0), false)
             ),
             // The top layer last: at the content box's corner, drawn
@@ -1643,6 +1644,167 @@ fn a_loaded_background_image_paints_its_columns_table_anew() {
             2
         );
     }
+}
+
+/// A background's image isn't drawn under the sides of the border that hide
+/// it (Blink's `ObscuredBorderOutsets`), so the tile in the padding box is
+/// all of it and isn't repeated; the color is. Under the others the next
+/// tiles show.
+#[test]
+fn a_backgrounds_image_stops_at_an_opaque_border() {
+    let gradient = |style: &str, dsf: f32| {
+        let html = format!(
+            "<style>html, body {{ margin: 0 }}</style>
+             <div style='width: 80px; height: 30px; border: 10px solid green;
+               background: linear-gradient(red, blue) lime; {style}'></div>"
+        );
+        let (_, artifact, _) = paint_html_with(&html, &Default::default(), dsf, &());
+        let [
+            (_, color, Fill::Color(_)),
+            (_, image, Fill::Gradient(tile, repeats)),
+            ..,
+        ] = layer_fills(&artifact)[..]
+        else {
+            panic!("{style}")
+        };
+        assert_eq!(color, RectF::new(0.0, 0.0, 100.0, 50.0), "{style}");
+        (image, tile, repeats)
+    };
+    let padding_box = RectF::new(10.0, 10.0, 80.0, 30.0);
+    let border_box = RectF::new(0.0, 0.0, 100.0, 50.0);
+    assert_eq!(gradient("", 1.0), (padding_box, padding_box, false));
+    for style in ["groove", "ridge", "inset", "outset"] {
+        let style = format!("border-style: {style}");
+        assert_eq!(gradient(&style, 1.0).0, padding_box, "{style}");
+    }
+    for style in [
+        "border-color: rgba(0, 128, 0, 0.5)",
+        "border-style: dashed",
+        "border-style: dotted",
+        "border-style: double",
+        "border-image: url(http://t/loading.png)",
+    ] {
+        assert_eq!(
+            gradient(style, 1.0),
+            (border_box, padding_box, true),
+            "{style}"
+        );
+    }
+    // Each side for itself.
+    assert_eq!(
+        gradient("border-top-style: dashed", 1.0),
+        (RectF::new(10.0, 0.0, 80.0, 40.0), padding_box, true)
+    );
+    assert_eq!(
+        gradient("border-left-color: transparent", 1.0),
+        (RectF::new(0.0, 10.0, 90.0, 30.0), padding_box, true)
+    );
+    // Placed in the border box, it still is.
+    assert_eq!(
+        gradient("background-origin: border-box", 1.0),
+        (padding_box, border_box, false)
+    );
+}
+
+/// Clipped to a box inside the border, a background's image stays in it,
+/// whatever the border hides.
+#[test]
+fn a_backgrounds_image_stays_in_its_clip_box() {
+    for border in ["solid", "dashed"] {
+        for (clip, rect) in [
+            ("padding-box", RectF::new(10.0, 10.0, 80.0, 30.0)),
+            ("content-box", RectF::new(15.0, 15.0, 70.0, 20.0)),
+        ] {
+            let artifact = paint_html(&format!(
+                "<style>html, body {{ margin: 0 }}</style>
+                 <div style='width: 70px; height: 20px; padding: 5px;
+                   border: 10px {border} green;
+                   background: linear-gradient(red, blue) lime; background-clip: {clip}'></div>"
+            ));
+            let [
+                (_, color, Fill::Color(_)),
+                (_, image, Fill::Gradient(..)),
+                ..,
+            ] = layer_fills(&artifact)[..]
+            else {
+                panic!("{border} {clip}")
+            };
+            assert_eq!((color, image), (rect, rect), "{border} {clip}");
+        }
+    }
+}
+
+/// One tile covers its box at a scale whose device pixels aren't whole CSS
+/// px too, where the sums that place it are a little off.
+#[test]
+fn a_backgrounds_one_tile_is_not_repeated_at_any_scale() {
+    let html = "<style>html, body { margin: 0 }
+           div { border: 7px solid green; background: linear-gradient(red, blue) }</style>
+         <div style='width: 77px; height: 31px'></div>
+         <div style='width: 101.3px; height: 47.7px; margin-left: 13px'></div>
+         <div style='width: 213px; height: 19px; margin-left: 5.5px'></div>";
+    for dsf in [1.0, 1.1, 1.25, 1.5, 1.75, 2.0, 2.2, 3.0] {
+        let (_, artifact, _) = paint_html_with(html, &Default::default(), dsf, &());
+        let gradients: Vec<_> = layer_fills(&artifact)
+            .into_iter()
+            .filter(|(_, _, fill)| matches!(fill, Fill::Gradient(..)))
+            .collect();
+        assert_eq!(gradients.len(), 3);
+        for (_, rect, fill) in gradients {
+            assert!(
+                matches!(fill, Fill::Gradient(_, false)),
+                "{dsf}: {rect:?} {fill:?}"
+            );
+        }
+    }
+}
+
+/// Under a rounded border that hides it, a background's image is one tile
+/// too, and nothing past it.
+#[test]
+fn a_backgrounds_image_under_a_rounded_border_is_one_tile() {
+    use compositor_paint::PaintShader;
+    let tile = |style: &str| {
+        let html = format!(
+            "<style>html, body {{ margin: 0 }}</style>
+             <div style='width: 80px; height: 30px; border: 10px solid green;
+               border-radius: 20px; background: linear-gradient(red, blue); {style}'></div>"
+        );
+        let (_, artifact, _) = paint_html_with(&html, &Default::default(), 1.0, &());
+        artifact
+            .items
+            .iter()
+            .find_map(|item| match &item.op {
+                PaintOp::DrawRRect { flags, .. } => match flags.shader.as_deref() {
+                    Some(PaintShader::Tiled(tiled)) => {
+                        assert!(tiled.decal);
+                        Some((tiled.tile, tiled.repeat_x))
+                    }
+                    _ => None,
+                },
+                _ => None,
+            })
+            .expect("a gradient")
+    };
+    let padding_box = RectF::new(10.0, 10.0, 80.0, 30.0);
+    assert_eq!(tile(""), (padding_box, false));
+    assert_eq!(tile("border-style: dashed"), (padding_box, true));
+}
+
+/// Collapsed borders are the table's to draw, where another's may win: a
+/// cell's own doesn't say what shows of its background.
+#[test]
+fn a_collapsed_border_does_not_stop_a_background() {
+    let html = "<style>html, body { margin: 0 } table { border-collapse: collapse }
+           td { width: 40px; height: 40px; padding: 0; border: 10px solid green;
+                background: linear-gradient(red, blue) }</style>
+         <table><td></td></table>";
+    let (_, artifact, _) = paint_html_with(html, &Default::default(), 1.0, &());
+    let fills = layer_fills(&artifact);
+    let [(_, rect, Fill::Gradient(..)), ..] = fills[..] else {
+        panic!("{fills:?}")
+    };
+    assert_eq!(rect, RectF::new(5.0, 5.0, 50.0, 50.0));
 }
 
 #[test]
@@ -2573,6 +2735,60 @@ impl paint::BackgroundImages for Canvases {
     fn canvas(&self, _: NodeId) -> Option<gfx::ImageData> {
         self.0.clone()
     }
+}
+
+/// `image-rendering` says how an `<img>`, a background and a canvas are
+/// sampled; a canvas no better than bilinearly (Blink's
+/// `InterpolationQualityForCanvas`).
+#[test]
+fn image_rendering_picks_the_sampling() {
+    use compositor_paint::{FilterQuality, PaintShader};
+    let filters = |rendering: &str| {
+        let html = format!(
+            "<style>body {{ image-rendering: {rendering} }}</style>
+             <img src='a.png' style='display: block'><canvas width=2 height=1></canvas>
+             <div style='height: 10px; background: url(http://t/a.png)'></div>"
+        );
+        let snapshot = gfx::ImageData::decoded(gfx::Size::new(2, 1), vec![0; 8]);
+        struct Both(Canvases);
+        impl paint::BackgroundImages for Both {
+            fn image(&self, url: &str) -> Option<(gfx::ImageData, gfx::Size)> {
+                TestImages.image(url)
+            }
+            fn canvas(&self, element: NodeId) -> Option<gfx::ImageData> {
+                self.0.canvas(element)
+            }
+        }
+        let (_, artifact, _) = paint_html_with_images(
+            &html,
+            &Default::default(),
+            1.0,
+            Some(&image(4, 4)),
+            &Both(Canvases(Some(snapshot))),
+        );
+        let filter = |kind| {
+            let item = artifact.items.iter().find(|item| item.kind == kind);
+            match &item.expect("painted").op {
+                PaintOp::DrawImage { filter, .. } => *filter,
+                PaintOp::DrawRect { flags, .. } => match flags.shader.as_deref() {
+                    Some(PaintShader::Tiled(tiled)) => tiled.filter,
+                    shader => panic!("{shader:?}"),
+                },
+                op => panic!("{op:?}"),
+            }
+        };
+        [
+            filter(DisplayItemKind::Image),
+            filter(DisplayItemKind::BoxDecorationBackground),
+            filter(DisplayItemKind::Canvas),
+        ]
+    };
+    use FilterQuality::{Low, Medium, None};
+    // Inherited, all three.
+    assert_eq!(filters("auto"), [Medium, Medium, Low]);
+    assert_eq!(filters("-webkit-optimize-contrast"), [Low, Low, Low]);
+    assert_eq!(filters("crisp-edges"), [None, None, None]);
+    assert_eq!(filters("pixelated"), [None, None, None]);
 }
 
 /// A canvas's snapshot is drawn into its content box (Blink's

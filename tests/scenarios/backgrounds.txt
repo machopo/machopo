@@ -2,7 +2,9 @@
 # painted; "Restyle the card" gives the card two layers (an image over
 # repeating stripes), which repaints it, and getComputedStyle reads them
 # back. Below it a gradient shows only in the text over it: "Change the
-# words" changes that text alone, and the gradient with it.
+# words" changes that text alone, and the gradient with it. Then a pie of a
+# conic gradient, a frame of a border image and a face of a few pixels:
+# "Change the pictures" changes how each is drawn.
 window size=800x600
 navigate about:demo
 wait-loaded
@@ -23,3 +25,12 @@ click #ct-change
 wait-text #ct-note "Painted letters."
 expect-differs words #ct-gradient
 screenshot cut-text-changed
+scroll-to #pictures
+capture pictures
+screenshot pictures
+click #pic-change
+wait-text #pic-note "Frame: round. Face: auto."
+expect-differs pictures #pic-pie
+expect-differs pictures #pic-frame
+expect-differs pictures #pic-face
+screenshot pictures-changed

@@ -858,3 +858,4 @@
 - `gl_angle` 在 Linux 上給記號之後的 `glFlush`：拿掉也看不出，ANGLE 建記號時已經送出了。留著是因為 EGL 的規格要呼叫的人自己送。
 - `gl_angle` 的 `d3d11.rs` 裡先擋下的三種：ANGLE 給的 EGLDevice 是 null（下一步也是錯誤）、不能畫的 texture（清的時候也是錯誤）、別的 device 的 fence（Direct3D 自己拒絕）。先擋下，錯誤才說得出原因。
 - `viz_platform` 的 `windows/shared_texture.rs` 給共用的 texture 能寫的權限：只給能讀的也看不出，Direct3D 12 這邊只讀。照 Chromium 兩個都要。
+- `css` 的 `calc.rs` 的 `same_kind`、`parse_sum` 在角度或長度和百分比相加、但那個 property 不收時當場拒絕：不拒絕也看不出，整個函式讀完後照樣看結果的種類在不在 property 收的裡面。

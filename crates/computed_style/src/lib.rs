@@ -2546,8 +2546,9 @@ impl BackgroundImage {
     }
 }
 
-/// `linear-gradient()` / `radial-gradient()` and their `repeating-`
-/// forms, computed: lengths in px, colors as for a color property.
+/// `linear-gradient()` / `radial-gradient()` / `conic-gradient()` and their
+/// `repeating-` forms, computed: lengths in px, angles in degrees, colors
+/// as for a color property.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Gradient {
     pub kind: GradientKind,
@@ -2566,6 +2567,11 @@ pub enum GradientKind {
     Radial {
         shape: RadialShape,
         size: RadialSize,
+        position: Position2D,
+    },
+    Conic {
+        /// Where the turn starts, in degrees clockwise from "up".
+        from: f32,
         position: Position2D,
     },
 }
@@ -2616,8 +2622,29 @@ pub enum RadialSize {
 /// color is halfway.
 #[derive(Debug, Clone, PartialEq)]
 pub enum GradientItem {
-    Stop(StyleColor, Option<LengthPercentage>),
-    Hint(LengthPercentage),
+    Stop(StyleColor, Option<GradientPosition>),
+    Hint(GradientPosition),
+}
+
+/// Where a gradient's stop or hint is.
+#[derive(Debug, Clone, PartialEq)]
+pub enum GradientPosition {
+    /// Along the gradient's line; a percentage of the turn in a conic
+    /// gradient, which takes no length.
+    LengthPercentage(LengthPercentage),
+    /// Around a conic gradient's center: degrees from where it starts.
+    Angle(f32),
+}
+
+impl GradientPosition {
+    /// Where it is on a line of `length` px, or in a turn of `length`
+    /// degrees.
+    pub fn resolve(&self, length: f32) -> f32 {
+        match self {
+            Self::LengthPercentage(position) => position.resolve(length),
+            Self::Angle(degrees) => *degrees,
+        }
+    }
 }
 
 /// A `<position>` component, computed (css-values 4): the offset from the
@@ -2649,7 +2676,7 @@ impl PositionComponent {
     }
 }
 
-/// A `<position>` (a radial gradient's center), computed.
+/// A `<position>` (a radial or conic gradient's center), computed.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Position2D {
     pub x: PositionComponent,
@@ -2813,8 +2840,7 @@ pub enum BorderImageRepeat {
     Space,
 }
 
-/// The `border-image-*` longhands. machopo doesn't draw a border image (the
-/// border is drawn as its style says) nor loads one: parsed only.
+/// The `border-image-*` longhands (Blink's `NinePieceImage`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct BorderImage {
     pub source: BackgroundImage,
@@ -3231,6 +3257,20 @@ pub enum TableLayout {
 pub enum CaptionSide {
     Top,
     Bottom,
+}
+
+/// `image-rendering` (inherited): how images are sampled when they are
+/// scaled.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ImageRendering {
+    Auto,
+    /// `-webkit-optimize-contrast`: the four nearest pixels, made smaller
+    /// too.
+    OptimizeContrast,
+    /// The nearest pixel, as `Pixelated` (Blink's
+    /// `ComputedStyle::GetInterpolationQuality`).
+    CrispEdges,
+    Pixelated,
 }
 
 /// `empty-cells` (inherited): whether a separated table's cell with no
@@ -3854,6 +3894,7 @@ pub struct RareInherited {
     pub border_collapse: BorderCollapse,
     pub caption_side: CaptionSide,
     pub empty_cells: EmptyCells,
+    pub image_rendering: ImageRendering,
     pub user_select: UserSelect,
     pub user_modify: UserModify,
     pub hyphens: Hyphens,
@@ -4357,6 +4398,7 @@ impl ComputedStyle {
                 border_collapse: BorderCollapse::Separate,
                 caption_side: CaptionSide::Top,
                 empty_cells: EmptyCells::Show,
+                image_rendering: ImageRendering::Auto,
                 user_select: UserSelect::Auto,
                 user_modify: UserModify::ReadOnly,
                 hyphens: Hyphens::Manual,
@@ -5079,8 +5121,8 @@ impl ComputedStyle {
             .any(|image| *image != BackgroundImage::None)
     }
 
-    /// The URLs of the background's images shown at
-    /// `device_scale_factor`, to load.
+    /// The URLs of the images of the background and the border image shown
+    /// at `device_scale_factor`, to load.
     pub fn background_image_urls(
         &self,
         device_scale_factor: f32,
@@ -5088,16 +5130,29 @@ impl ComputedStyle {
         self.backgrounds
             .background_image
             .iter()
+            .chain([&self.rare.border_image.source])
             .filter_map(move |image| image.shown_url(device_scale_factor))
     }
 
-    /// Whether a layer's image is an `image-set()`: which of its images
-    /// shows depends on the device scale factor.
-    pub fn has_background_image_set(&self) -> bool {
-        self.backgrounds
-            .background_image
-            .iter()
-            .any(|image| matches!(image, BackgroundImage::Set(_)))
+    /// How far out of the border box the border image goes, if it has one:
+    /// a number is of the border's width (Blink's
+    /// `ComputedStyle::ImageOutsets`).
+    pub fn border_image_outsets(&self) -> Sides<f32> {
+        let image = &self.rare.border_image;
+        if image.source == BackgroundImage::None {
+            return Sides::all(0.0);
+        }
+        let of = |outset: BorderImageOutset, width: f32| match outset {
+            BorderImageOutset::Number(number) => number * width,
+            BorderImageOutset::Px(px) => px,
+        };
+        let (outset, width) = (&image.outset, &self.border.width);
+        Sides {
+            top: of(outset.top, width.top),
+            right: of(outset.right, width.right),
+            bottom: of(outset.bottom, width.bottom),
+            left: of(outset.left, width.left),
+        }
     }
 
     /// Whether any corner is rounded.

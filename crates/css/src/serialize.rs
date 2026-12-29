@@ -203,6 +203,7 @@ pub(crate) fn value_to_css(value: &Value, dest: &mut String) {
         Value::TableLayout(v) => keyword(dest, table_layout_name(*v)),
         Value::CaptionSide(v) => keyword(dest, caption_side_name(*v)),
         Value::EmptyCells(v) => keyword(dest, empty_cells_name(*v)),
+        Value::ImageRendering(v) => keyword(dest, image_rendering_name(*v)),
         Value::UserSelect(v) => keyword(dest, user_select_name(*v)),
         Value::UserModify(v) => keyword(dest, user_modify_name(*v)),
         Value::Hyphens(v) => keyword(dest, hyphens_name(*v)),
@@ -1607,6 +1608,16 @@ pub(crate) fn aspect_ratio_to_css(value: computed_style::AspectRatio, dest: &mut
     write_part(dest, w);
     dest.push_str(" / ");
     write_part(dest, h);
+}
+
+pub(crate) fn image_rendering_name(value: computed_style::ImageRendering) -> &'static str {
+    use computed_style::ImageRendering::*;
+    match value {
+        Auto => "auto",
+        OptimizeContrast => "-webkit-optimize-contrast",
+        CrispEdges => "crisp-edges",
+        Pixelated => "pixelated",
+    }
 }
 
 pub(crate) fn empty_cells_name(value: computed_style::EmptyCells) -> &'static str {

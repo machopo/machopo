@@ -97,6 +97,18 @@
   #ct-gradient { width: 340px; height: 56px; color: transparent;
     background: linear-gradient(90deg, #d93025, #f9ab00 40%, #1a73e8 80%) text; }
   #ct-outline { -webkit-text-stroke: 1.5px #188038; -webkit-text-fill-color: transparent; }
+  /* A pie of a conic gradient, a frame of an image's nine parts (its corners
+     are squares, its edges diamonds), and a face of 8 by 8 pixels. */
+  #pictures { display: flex; align-items: center; gap: 24px; margin-top: 16px; }
+  #pic-pie { width: 80px; height: 80px; border-radius: 50%;
+             background: conic-gradient(#4285f4 40%, #ea4335 0 65%, #fbbc04 0 85%, #34a853 0); }
+  #pic-frame { width: 150px; padding: 12px; border: 10px solid #34a853;
+               border-image: url("data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' width='30' height='30'><path fill='%23ea4335' d='M0 0h10v10H0zM20 0h10v10H20zM0 20h10v10H0zM20 20h10v10H20z'/><path fill='%231a73e8' d='M15 0l5 5-5 5-5-5zM15 20l5 5-5 5-5-5zM5 10l5 5-5 5-5-5zM25 10l5 5-5 5-5-5z'/></svg>") 10; }
+  #pic-face { width: 80px; height: 80px; image-rendering: pixelated; }
+  #pictures.changed #pic-pie {
+    background: conic-gradient(from 90deg, #4285f4 10%, #ea4335 0 30%, #fbbc04 0 60%, #34a853 0); }
+  #pictures.changed #pic-frame { border-image-repeat: round; }
+  #pictures.changed #pic-face { image-rendering: auto; }
   #avatar-1 { z-index: 3; background-color: #ea4335; }
   #avatar-2 { z-index: 2; background-color: #fbbc04; }
   #avatar-3 { z-index: 1; background-color: #4285f4; }
@@ -650,6 +662,17 @@
       id="ct-outline">Outline</div></div>
     <p><span id="ct-change" class="button" onclick="changeWords()">Change the words</span>
        <span id="ct-note">Painted words.</span></p>
+    <p class="layer-note">Three pictures the style draws: a pie chart that is one
+       <code>conic-gradient()</code>, a frame made of an image cut in nine
+       (<code>border-image</code>), and a face of 8 by 8 pixels, drawn 80 wide without
+       blurring them (<code>image-rendering: pixelated</code>). "Change the pictures" gives
+       the pie other shares and turns it a quarter, repeats the diamonds along the frame
+       instead of stretching one (<code>round</code>), and smooths the face
+       (<code>auto</code>).</p>
+    <div id="pictures"><div id="pic-pie"></div><div id="pic-frame">Framed</div><img id="pic-face"
+      alt="A face of 8 by 8 pixels" src="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAgAAAAICAYAAADED76LAAAAT0lEQVR42mNkgILfe1j+MyABVpc/jAwMDAxM2CSRxZhgDNVUBbgkjP17D8t/Rmy6kQETum50UxixWcHAwMBwe/YDiAJcjoT5hAnZS9i8CQCIlCCdjZqQHAAAAABJRU5ErkJggg=="></div>
+    <p><span id="pic-change" class="button" onclick="changePictures()">Change the pictures</span>
+       <span id="pic-note">Frame: stretch. Face: pixelated.</span></p>
     <p class="layer-note">A photo held sideways: this JPEG's pixels are 16 wide and 8 high, red
        on the left and blue on the right, and its EXIF orientation says to turn it a quarter
        to show it. It is shown 8 wide and 16 high, red on top, and that is the size the page
@@ -3786,6 +3809,13 @@
     word.firstChild.data = word.textContent === "words" ? "letters" : "words";
     document.getElementById("ct-note").textContent =
       `${document.getElementById("ct-gradient").textContent}.`;
+  }
+  // The pictures a style draws, read back from it.
+  function changePictures() {
+    document.getElementById("pictures").classList.toggle("changed");
+    const style = (id) => getComputedStyle(document.getElementById(id));
+    document.getElementById("pic-note").textContent =
+      `Frame: ${style("pic-frame").borderImageRepeat}. Face: ${style("pic-face").imageRendering}.`;
   }
   // Backgrounds: two layers (an image over stripes) or one (a gradient);
   // getComputedStyle reads them back, one size per layer.

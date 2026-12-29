@@ -96,12 +96,18 @@ fn of_box(fragment: &BoxFragment, lines: RectF) -> RectF {
 }
 
 /// What a box draws of its own around its border box `rect` (an inline
-/// element's part of a line too): the box, its outer shadows (`inset`
-/// ones are inside it) moved, spread and blurred (three standard
-/// deviations of a blur twice the radius, as paint draws them), and its
-/// outline.
+/// element's part of a line too): the box, its border image as far as it is
+/// outside it, its outer shadows (`inset` ones are inside it) moved, spread
+/// and blurred (three standard deviations of a blur twice the radius, as
+/// paint draws them), and its outline.
 pub(crate) fn effects(rect: RectF, style: &ComputedStyle) -> RectF {
-    let mut ink = rect;
+    let outsets = style.border_image_outsets();
+    let mut ink = RectF::new(
+        rect.x - outsets.left,
+        rect.y - outsets.top,
+        rect.width + outsets.left + outsets.right,
+        rect.height + outsets.top + outsets.bottom,
+    );
     for shadow in style.effects.box_shadow.iter().filter(|s| !s.inset) {
         let shape = spread(moved(rect, PointF::new(shadow.x, shadow.y)), shadow.spread);
         if shape.width > 0.0 && shape.height > 0.0 {

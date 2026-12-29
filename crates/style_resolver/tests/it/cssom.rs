@@ -516,6 +516,24 @@ fn border_images() {
     );
 }
 
+/// `image-rendering`: Chrome's values.
+#[test]
+fn image_rendering() {
+    assert_values(&[
+        ("image-rendering", "auto", "auto"),
+        ("image-rendering", "PIXELATED", "pixelated"),
+        ("image-rendering", "crisp-edges", "crisp-edges"),
+        (
+            "image-rendering",
+            "-webkit-optimize-contrast",
+            "-webkit-optimize-contrast",
+        ),
+    ]);
+    for value in ["smooth", "none", "pixelated auto", "0"] {
+        assert_eq!(read_back("image-rendering", value), None, "{value}");
+    }
+}
+
 /// The properties machopo parses but doesn't act on yet (the user's selection
 /// and editing, a resizer, smooth scrolling, a mobile browser's): Chrome's
 /// values, in lowercase; its `-webkit-` aliases write the property's name.

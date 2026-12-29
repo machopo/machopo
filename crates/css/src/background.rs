@@ -9,12 +9,14 @@ use std::sync::Arc;
 
 use computed_style::{
     BackgroundAttachment, BackgroundBox, BackgroundClip, BackgroundImage, BackgroundRepeat,
-    BackgroundSize, ComputedStyle, Gradient, GradientItem, GradientKind, HorizontalSide,
-    ImageSetOption, ImageUrl, LengthPercentage as ComputedLengthPercentage, LengthPercentageOrAuto,
-    LinearDirection, Position2D, PositionComponent, RadialShape, RadialSize, VerticalSide,
+    BackgroundSize, ComputedStyle, Gradient, GradientItem, GradientKind, GradientPosition,
+    HorizontalSide, ImageSetOption, ImageUrl, LengthPercentage as ComputedLengthPercentage,
+    LengthPercentageOrAuto, LinearDirection, Position2D, PositionComponent, RadialShape,
+    RadialSize, VerticalSide,
 };
 use cssparser::{Parser, Token, match_ignore_ascii_case};
 
+use crate::calc::{Calc, Kind};
 use crate::css_url_data::CssUrlData;
 use crate::values::{
     ComputeContext, Length, LengthPercentage, ParseResult, SpecifiedColor, parse_style_color,
@@ -199,15 +201,17 @@ pub(crate) fn parse_image_value<'i>(
                 .map(|options| SpecifiedImage::Set(options.into()))
         }
         Token::Function(name) => {
-            let (repeating, radial) = match_ignore_ascii_case! { &name,
-                "linear-gradient" => (false, false),
-                "repeating-linear-gradient" => (true, false),
-                "radial-gradient" => (false, true),
-                "repeating-radial-gradient" => (true, true),
+            let (repeating, function) = match_ignore_ascii_case! { &name,
+                "linear-gradient" => (false, GradientFunction::Linear),
+                "repeating-linear-gradient" => (true, GradientFunction::Linear),
+                "radial-gradient" => (false, GradientFunction::Radial),
+                "repeating-radial-gradient" => (true, GradientFunction::Radial),
+                "conic-gradient" => (false, GradientFunction::Conic),
+                "repeating-conic-gradient" => (true, GradientFunction::Conic),
                 _ => return Err(location.new_custom_error::<(), ()>(())),
             };
             input
-                .parse_nested_block(|i| SpecifiedGradient::parse(i, repeating, radial))
+                .parse_nested_block(|i| SpecifiedGradient::parse(i, repeating, function))
                 .map(|gradient| SpecifiedImage::Gradient(Arc::new(gradient)))
         }
         _ => Err(location.new_custom_error::<(), ()>(())),
@@ -485,12 +489,80 @@ enum SpecifiedGradientKind {
         size: Option<SpecifiedRadialSize>,
         position: Option<SpecifiedPosition>,
     },
+    Conic {
+        from: Option<Angle>,
+        position: Option<SpecifiedPosition>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq)]
 enum SpecifiedGradientItem {
-    Stop(SpecifiedColor, Option<LengthPercentage>),
-    Hint(LengthPercentage),
+    Stop(SpecifiedColor, Option<SpecifiedGradientPosition>),
+    Hint(SpecifiedGradientPosition),
+}
+
+/// Where a stop or a hint is, as written: a `<length-percentage>` along a
+/// line, an `<angle-percentage>` in a turn.
+#[derive(Debug, Clone, PartialEq)]
+enum SpecifiedGradientPosition {
+    LengthPercentage(LengthPercentage),
+    Angle(Angle),
+    /// A math function of angles, percentages or both.
+    AnglePercentage(Arc<Calc>),
+}
+
+impl SpecifiedGradientPosition {
+    /// One in `function` (Blink's `ConsumeGradientLengthOrPercent` and
+    /// `ConsumeGradientAngleOrPercent`, whose unitless 0 is an angle).
+    fn parse<'i>(input: &mut Parser<'i, '_>, function: GradientFunction) -> ParseResult<'i, Self> {
+        if function != GradientFunction::Conic {
+            return LengthPercentage::parse(input, true).map(Self::LengthPercentage);
+        }
+        if let Ok(calc) = input.try_parse(crate::calc::parse_angle_percentage) {
+            return Ok(Self::AnglePercentage(Arc::new(calc)));
+        }
+        if let Ok(percent) = input.try_parse(|i| i.expect_percentage()) {
+            return Ok(Self::LengthPercentage(LengthPercentage::Percent(
+                percent * 100.0,
+            )));
+        }
+        Angle::parse_or_zero(input).map(Self::Angle)
+    }
+
+    fn any_unit(&self, pred: fn(crate::values::LengthUnit) -> bool) -> bool {
+        match self {
+            Self::LengthPercentage(position) => position.any_unit(pred),
+            Self::Angle(_) => false,
+            Self::AnglePercentage(calc) => calc.any_unit(pred),
+        }
+    }
+
+    fn compute(&self, cx: &ComputeContext<'_>) -> GradientPosition {
+        match self {
+            Self::LengthPercentage(position) => {
+                GradientPosition::LengthPercentage(position.compute(cx))
+            }
+            Self::Angle(angle) => GradientPosition::Angle(angle.degrees()),
+            // Of percentages alone, it stays one; with an angle, it is
+            // worked out (Blink's `ResolveAngle`).
+            Self::AnglePercentage(calc) if calc.kind == Kind::Percent => {
+                GradientPosition::LengthPercentage(ComputedLengthPercentage::Percent(
+                    calc.compute_percent(cx),
+                ))
+            }
+            Self::AnglePercentage(calc) => {
+                GradientPosition::Angle(calc.compute_angle_percentage(cx))
+            }
+        }
+    }
+
+    fn to_css(&self, dest: &mut String) {
+        match self {
+            Self::LengthPercentage(position) => position.to_css(dest),
+            Self::Angle(angle) => angle.to_css(dest),
+            Self::AnglePercentage(calc) => calc.to_css(dest),
+        }
+    }
 }
 
 /// A gradient function as written.
@@ -525,6 +597,9 @@ impl SpecifiedGradient {
                     SpecifiedRadialSize::Ellipse(rx, ry) => rx.any_unit(pred) || ry.any_unit(pred),
                 }) || position.as_ref().is_some_and(|p| p.any_unit(pred))
             }
+            SpecifiedGradientKind::Conic { position, .. } => {
+                position.as_ref().is_some_and(|p| p.any_unit(pred))
+            }
         };
         kind_uses
             || self.items.iter().any(|item| match item {
@@ -546,12 +621,32 @@ impl SpecifiedGradient {
     fn parse<'i>(
         input: &mut Parser<'i, '_>,
         repeating: bool,
-        radial: bool,
+        function: GradientFunction,
     ) -> ParseResult<'i, Self> {
         let mut interpolation = input
             .try_parse(crate::color::parse_color_interpolation_method)
             .ok();
-        let kind = if radial {
+        let kind = if function == GradientFunction::Conic {
+            let from = if input.try_parse(|i| i.expect_ident_matching("from")).is_ok() {
+                Some(Angle::parse_or_zero(input)?)
+            } else {
+                None
+            };
+            let position = if input.try_parse(|i| i.expect_ident_matching("at")).is_ok() {
+                Some(SpecifiedPosition::parse_position(input)?)
+            } else {
+                None
+            };
+            if interpolation.is_none() {
+                interpolation = input
+                    .try_parse(crate::color::parse_color_interpolation_method)
+                    .ok();
+            }
+            if from.is_some() || position.is_some() || interpolation.is_some() {
+                input.expect_comma()?;
+            }
+            SpecifiedGradientKind::Conic { from, position }
+        } else if function == GradientFunction::Radial {
             let (mut shape, mut size) = (None, None);
             loop {
                 if shape.is_none()
@@ -621,7 +716,7 @@ impl SpecifiedGradient {
             }
             SpecifiedGradientKind::Linear(direction)
         };
-        let items = parse_color_stop_list(input)?;
+        let items = parse_color_stop_list(input, function)?;
         Ok(Self {
             kind,
             repeating,
@@ -664,6 +759,12 @@ impl SpecifiedGradient {
                         .map_or(Position2D::CENTER, |position| position.compute(cx)),
                 }
             }
+            SpecifiedGradientKind::Conic { from, position } => GradientKind::Conic {
+                from: from.map_or(0.0, Angle::degrees),
+                position: position
+                    .as_ref()
+                    .map_or(Position2D::CENTER, |position| position.compute(cx)),
+            },
         };
         Gradient {
             kind,
@@ -686,8 +787,12 @@ impl SpecifiedGradient {
     }
 
     fn to_css(&self, dest: &mut String) {
-        let radial = matches!(self.kind, SpecifiedGradientKind::Radial { .. });
-        dest.push_str(gradient_name(self.repeating, radial));
+        let function = match self.kind {
+            SpecifiedGradientKind::Linear(_) => GradientFunction::Linear,
+            SpecifiedGradientKind::Radial { .. } => GradientFunction::Radial,
+            SpecifiedGradientKind::Conic { .. } => GradientFunction::Conic,
+        };
+        dest.push_str(function.name(self.repeating));
         dest.push('(');
         let mut prelude = Vec::new();
         match &self.kind {
@@ -735,6 +840,20 @@ impl SpecifiedGradient {
                     prelude.push(text);
                 }
             }
+            // The defaults left out (Blink's `AppendAngle` and
+            // `AppendPosition`).
+            SpecifiedGradientKind::Conic { from, position } => {
+                if let Some(from) = from.filter(|from| from.degrees() != 0.0) {
+                    let mut text = String::from("from ");
+                    from.to_css(&mut text);
+                    prelude.push(text);
+                }
+                if let Some(position) = position.as_ref().filter(|p| !p.is_center()) {
+                    let mut text = String::from("at ");
+                    position.to_css(&mut text);
+                    prelude.push(text);
+                }
+            }
         }
         let all_legacy = self.items.iter().all(|item| match item {
             SpecifiedGradientItem::Stop(color, _) => color.is_legacy(),
@@ -765,12 +884,24 @@ impl SpecifiedGradient {
     }
 }
 
-fn gradient_name(repeating: bool, radial: bool) -> &'static str {
-    match (repeating, radial) {
-        (false, false) => "linear-gradient",
-        (true, false) => "repeating-linear-gradient",
-        (false, true) => "radial-gradient",
-        (true, true) => "repeating-radial-gradient",
+/// A gradient function, `repeating-` or not.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GradientFunction {
+    Linear,
+    Radial,
+    Conic,
+}
+
+impl GradientFunction {
+    fn name(self, repeating: bool) -> &'static str {
+        match (self, repeating) {
+            (Self::Linear, false) => "linear-gradient",
+            (Self::Linear, true) => "repeating-linear-gradient",
+            (Self::Radial, false) => "radial-gradient",
+            (Self::Radial, true) => "repeating-radial-gradient",
+            (Self::Conic, false) => "conic-gradient",
+            (Self::Conic, true) => "repeating-conic-gradient",
+        }
     }
 }
 
@@ -861,11 +992,12 @@ fn parse_radial_size<'i>(input: &mut Parser<'i, '_>) -> ParseResult<'i, Specifie
 /// least two stops.
 fn parse_color_stop_list<'i>(
     input: &mut Parser<'i, '_>,
+    function: GradientFunction,
 ) -> ParseResult<'i, Vec<SpecifiedGradientItem>> {
     let mut items = Vec::new();
     loop {
         if let Ok(hint) = input.try_parse(|i| {
-            let hint = LengthPercentage::parse(i, true)?;
+            let hint = SpecifiedGradientPosition::parse(i, function)?;
             i.expect_comma()?;
             Ok::<_, cssparser::ParseError<'i, ()>>(hint)
         }) {
@@ -876,10 +1008,9 @@ fn parse_color_stop_list<'i>(
             items.push(SpecifiedGradientItem::Hint(hint));
         }
         let color = parse_style_color(input)?;
-        let first = input.try_parse(|i| LengthPercentage::parse(i, true)).ok();
-        let second = first
-            .as_ref()
-            .and_then(|_| input.try_parse(|i| LengthPercentage::parse(i, true)).ok());
+        let position = |i: &mut Parser<'i, '_>| SpecifiedGradientPosition::parse(i, function);
+        let first = input.try_parse(position).ok();
+        let second = first.as_ref().and_then(|_| input.try_parse(position).ok());
         if let Some(second) = second {
             items.push(SpecifiedGradientItem::Stop(color.clone(), first));
             items.push(SpecifiedGradientItem::Stop(color, Some(second)));
@@ -904,8 +1035,12 @@ fn parse_color_stop_list<'i>(
 /// A gradient's computed value as Chrome writes it: the default direction,
 /// shape, size and position left out.
 fn gradient_to_css(style: Option<&ComputedStyle>, gradient: &Gradient, dest: &mut String) {
-    let radial = matches!(gradient.kind, GradientKind::Radial { .. });
-    dest.push_str(gradient_name(gradient.repeating, radial));
+    let function = match gradient.kind {
+        GradientKind::Linear(_) => GradientFunction::Linear,
+        GradientKind::Radial { .. } => GradientFunction::Radial,
+        GradientKind::Conic { .. } => GradientFunction::Conic,
+    };
+    dest.push_str(function.name(gradient.repeating));
     dest.push('(');
     let mut prelude = Vec::new();
     match &gradient.kind {
@@ -951,11 +1086,18 @@ fn gradient_to_css(style: Option<&ComputedStyle>, gradient: &Gradient, dest: &mu
                 }
             }
             if *position != Position2D::CENTER {
-                let mut text = String::from("at ");
-                position_component_to_css(&position.x, &mut text);
-                text.push(' ');
-                position_component_to_css(&position.y, &mut text);
+                prelude.push(center_to_css(position));
+            }
+        }
+        GradientKind::Conic { from, position } => {
+            if *from != 0.0 {
+                let mut text = String::from("from ");
+                write_number(&mut text, (*from).into());
+                text.push_str("deg");
                 prelude.push(text);
+            }
+            if *position != Position2D::CENTER {
+                prelude.push(center_to_css(position));
             }
         }
     }
@@ -988,12 +1130,31 @@ fn gradient_to_css(style: Option<&ComputedStyle>, gradient: &Gradient, dest: &mu
             }
             if let Some(position) = position {
                 dest.push(' ');
-                length_percentage_to_css(position, dest);
+                gradient_position_to_css(position, dest);
             }
         }
-        GradientItem::Hint(position) => length_percentage_to_css(position, dest),
+        GradientItem::Hint(position) => gradient_position_to_css(position, dest),
     });
     dest.push(')');
+}
+
+/// `at` and a radial or conic gradient's computed center.
+fn center_to_css(position: &Position2D) -> String {
+    let mut text = String::from("at ");
+    position_component_to_css(&position.x, &mut text);
+    text.push(' ');
+    position_component_to_css(&position.y, &mut text);
+    text
+}
+
+fn gradient_position_to_css(position: &GradientPosition, dest: &mut String) {
+    match position {
+        GradientPosition::LengthPercentage(position) => length_percentage_to_css(position, dest),
+        GradientPosition::Angle(degrees) => {
+            write_number(dest, (*degrees).into());
+            dest.push_str("deg");
+        }
+    }
 }
 
 fn length_percentage_to_css(value: &ComputedLengthPercentage, dest: &mut String) {
@@ -1172,6 +1333,18 @@ pub struct SpecifiedPosition {
 impl SpecifiedPosition {
     pub(crate) fn any_unit(&self, pred: fn(crate::values::LengthUnit) -> bool) -> bool {
         self.x.any_unit(pred) || self.y.any_unit(pred)
+    }
+
+    /// Whether it is written as `center` or `50%` both ways (Blink's
+    /// `PositionCSSValueIsDefault`: not a math function).
+    fn is_center(&self) -> bool {
+        [&self.x, &self.y].into_iter().all(|component| {
+            matches!(
+                component,
+                SpecifiedPositionComponent::Center
+                    | SpecifiedPositionComponent::Offset(LengthPercentage::Percent(50.0))
+            )
+        })
     }
 }
 
@@ -1670,6 +1843,33 @@ mod tests {
                 "radial-gradient(ellipse farthest-side, red, blue)",
             ),
             ("linear-gradient(red)", "linear-gradient(red)"),
+            ("CONIC-gradient(red, blue)", "conic-gradient(red, blue)"),
+            // The defaults left out, unless a math function says them.
+            (
+                "conic-gradient(from 0 at 50% center, red, blue)",
+                "conic-gradient(red, blue)",
+            ),
+            (
+                "conic-gradient(at calc(50%) center, red, blue)",
+                "conic-gradient(at calc(50%) center, red, blue)",
+            ),
+            (
+                "repeating-conic-gradient(from 0.25turn at left 10px, red 0 10%, 50grad, blue 1rad)",
+                "repeating-conic-gradient(from 0.25turn at left 10px, red 0deg, red 10%, 50grad, \
+                 blue 1rad)",
+            ),
+            (
+                "conic-gradient(in hsl longer hue from 5deg, red, blue)",
+                "conic-gradient(from 5deg in hsl longer hue, red, blue)",
+            ),
+            (
+                "conic-gradient(at top in oklch, red, blue)",
+                "conic-gradient(at center top in oklch, red, blue)",
+            ),
+            (
+                "conic-gradient(red calc(90deg + 50%), min(10%, 20deg), blue calc(1% + 1%))",
+                "conic-gradient(red calc(50% + 90deg), min(10%, 20deg), blue calc(2%))",
+            ),
         ] {
             assert_eq!(image(css).as_deref(), Some(expected), "{css}");
         }
@@ -1683,7 +1883,19 @@ mod tests {
             "radial-gradient(circle 10% 10%, red, blue)",
             "radial-gradient(ellipse 10px, red, blue)",
             "radial-gradient(circle 10%, red, blue)",
-            "conic-gradient(red, blue)",
+            "conic-gradient()",
+            "conic-gradient(red 10px, blue)",
+            "conic-gradient(red calc(10px + 10%), blue)",
+            "conic-gradient(red calc(50% + 0), blue)",
+            "conic-gradient(red 1, blue)",
+            "conic-gradient(from, red, blue)",
+            "conic-gradient(from 10%, red, blue)",
+            "conic-gradient(from calc(50% + 30deg), red, blue)",
+            "conic-gradient(at top from 10deg, red, blue)",
+            "conic-gradient(from 10deg red, blue)",
+            "conic-gradient(90deg, red, blue)",
+            "linear-gradient(red 10deg, blue)",
+            "linear-gradient(red calc(50% + 30deg), blue)",
             "linear-gradient(in srgb longer hue, red, blue)",
             "linear-gradient(in oklch longer, red, blue)",
             "linear-gradient(in srgb in lab, red, blue)",

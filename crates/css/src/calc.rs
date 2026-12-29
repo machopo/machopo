@@ -42,6 +42,8 @@ pub(crate) enum Kind {
     /// A sum of lengths and percentages.
     LengthPercent,
     Angle,
+    /// A sum of angles and percentages (of a whole turn).
+    AnglePercent,
     Time,
     Resolution,
 }
@@ -52,16 +54,18 @@ impl Kind {
         use Kind::*;
         match (self, other) {
             (a, b) if a == b => Some(a),
-            (Number, _)
-            | (_, Number)
-            | (Angle, _)
-            | (_, Angle)
-            | (Time, _)
-            | (_, Time)
-            | (Resolution, _)
-            | (_, Resolution) => None,
-            _ => Some(LengthPercent),
+            (Length | Percent | LengthPercent, Length | Percent | LengthPercent) => {
+                Some(LengthPercent)
+            }
+            (Angle | Percent | AnglePercent, Angle | Percent | AnglePercent) => Some(AnglePercent),
+            _ => None,
         }
+    }
+
+    /// Whether it is a sum of a dimension and percentages, which only some
+    /// properties take.
+    fn is_mixed(self) -> bool {
+        matches!(self, Self::LengthPercent | Self::AnglePercent)
     }
 }
 
@@ -252,7 +256,7 @@ impl Calc {
         let name = name.to_ascii_lowercase();
         let env = ParseEnv {
             channels,
-            allow_length_percent: allowed.contains(&Kind::LengthPercent),
+            mixed: allowed.iter().copied().find(|kind| kind.is_mixed()),
         };
         let (node, kind) =
             input.parse_nested_block(|input| parse_function_args(&name, input, env))?;
@@ -358,6 +362,13 @@ impl Calc {
         clamp_angle(self.compute(cx).number)
     }
 
+    /// Evaluates an `<angle-percentage>` math function in `cx`, in degrees:
+    /// a percentage is of a whole turn (Blink's `ResolveAngle`).
+    pub(crate) fn compute_angle_percentage(&self, cx: &ComputeContext) -> f32 {
+        let root = lower_node_length_percentage(&self.node, cx);
+        clamp_angle(CalcExpression::new(root, false).evaluate(360.0))
+    }
+
     /// Evaluates a `<resolution>` math function in `cx`, in dppx (`>= 0`).
     pub(crate) fn compute_resolution(&self, cx: &ComputeContext) -> f32 {
         censor(self.compute(cx).number).max(0.0)
@@ -451,7 +462,8 @@ fn invalid<'i, T>(input: &Parser<'i, '_>) -> ParseResult<'i, T> {
 #[derive(Clone, Copy)]
 struct ParseEnv<'a> {
     channels: Option<&'a [&'static str; 4]>,
-    allow_length_percent: bool,
+    /// What a sum with percentages may be of, if anything.
+    mixed: Option<Kind>,
 }
 
 fn parse_function_args<'i>(
@@ -583,7 +595,8 @@ fn canonical_leaf(kind: Kind, value: f32) -> Node {
 
 /// The combined kind of every argument of `min()`, `max()`, `clamp()`, or a
 /// math function. Lengths and percentages combine into `Kind::LengthPercent`
-/// when `env.allow_length_percent` permits percentages to resolve to lengths.
+/// (as angles and percentages do into `Kind::AnglePercent`) when `env.mixed`
+/// permits percentages to resolve to them.
 fn same_kind<'i>(
     input: &Parser<'i, '_>,
     args: &[(Node, Kind)],
@@ -594,7 +607,7 @@ fn same_kind<'i>(
         if arg_kind == kind {
             continue;
         }
-        if env.allow_length_percent
+        if env.mixed.is_some()
             && let Some(combined) = kind.add(arg_kind)
         {
             kind = combined;
@@ -602,7 +615,7 @@ fn same_kind<'i>(
             return invalid(input);
         }
     }
-    if !env.allow_length_percent && kind == Kind::LengthPercent {
+    if kind.is_mixed() && env.mixed != Some(kind) {
         return invalid(input);
     }
     Ok(kind)
@@ -629,7 +642,7 @@ fn parse_sum<'i>(input: &mut Parser<'i, '_>, env: ParseEnv<'_>) -> ParseResult<'
         };
         let (term, term_kind) = parse_product(input, env)?;
         kind = match kind.add(term_kind) {
-            Some(Kind::LengthPercent) if !env.allow_length_percent => return invalid(input),
+            Some(kind) if kind.is_mixed() && env.mixed != Some(kind) => return invalid(input),
             Some(kind) => kind,
             None => return invalid(input),
         };
@@ -1885,6 +1898,17 @@ pub(crate) fn parse_percentage<'i>(input: &mut Parser<'i, '_>) -> ParseResult<'i
         ref node if !needs_element(node, false) => Ok(censor(calc.evaluate(&NO_ELEMENT).percent)),
         _ => Err(input.new_custom_error(())),
     }
+}
+
+/// An `<angle-percentage>` written as a math function: of angles, of
+/// percentages or of both.
+pub(crate) fn parse_angle_percentage<'i>(input: &mut Parser<'i, '_>) -> ParseResult<'i, Calc> {
+    let name = input.expect_function()?.clone();
+    if !is_math_function(&name) {
+        return Err(input.new_custom_error(()));
+    }
+    let allowed = [Kind::Angle, Kind::Percent, Kind::AnglePercent];
+    Calc::parse_function(&name, input, &allowed, false)
 }
 
 /// A math function inside a CSS Color 4 channel: keeps element-dependent

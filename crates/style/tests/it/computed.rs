@@ -665,6 +665,33 @@ fn background_values() {
     );
 }
 
+/// A conic gradient computed: angles in degrees, a math function of an angle
+/// and a percentage worked out against the turn, one of percentages alone a
+/// percentage; the defaults left out (Blink's `ResolveAngle`).
+#[test]
+fn conic_gradients_compute_to_degrees() {
+    let html = r#"<style>
+      #a { background-image: conic-gradient(from 0.25turn at right 1em top 0%, red 100grad, blue) }
+      #b { background-image: conic-gradient(from calc(90deg - 1turn / 4) at center,
+                                            red calc(50% + 90deg), 55%, blue calc(30% * 2)) }
+      #c { background-image: repeating-conic-gradient(red calc(10% - 45deg),
+                                                      blue min(50%, 90deg + 1%)) }
+    </style><div id=a style="font-size: 10px"></div><div id=b></div><div id=c></div>"#;
+    let v = |id: &str| value(html, id, "background-image");
+    assert_eq!(
+        v("a"),
+        "conic-gradient(from 90deg at calc(100% - 10px) 0%, rgb(255, 0, 0) 90deg, rgb(0, 0, 255))"
+    );
+    assert_eq!(
+        v("b"),
+        "conic-gradient(rgb(255, 0, 0) 270deg, 55%, rgb(0, 0, 255) 60%)"
+    );
+    assert_eq!(
+        v("c"),
+        "repeating-conic-gradient(rgb(255, 0, 0) -9deg, rgb(0, 0, 255) 93.6deg)"
+    );
+}
+
 /// `image-set()` computed, as Chrome 152 has it: the whole set, URLs
 /// absolute, resolutions in dppx (`calc()` worked out, a negative one 0),
 /// gradients computed; `cursor` and `border-image-source` too.
@@ -963,6 +990,28 @@ fn the_properties_parsed_only() {
     }
     assert_eq!(v("area", "resize"), "both");
     assert_eq!(v("auto", "resize"), "both");
+}
+
+/// `image-rendering`: inherited; the prefixed value reads back as it is.
+#[test]
+fn image_rendering_is_inherited() {
+    let styles = styles(
+        "<div id=initial></div>
+         <p id=p style='image-rendering: -webkit-optimize-contrast'><b id=child></b>
+           <i id=own style='image-rendering: crisp-edges'></i></p>",
+    );
+    for (id, value) in [
+        ("initial", "auto"),
+        ("p", "-webkit-optimize-contrast"),
+        ("child", "-webkit-optimize-contrast"),
+        ("own", "crisp-edges"),
+    ] {
+        assert_eq!(
+            computed_value(&styles[id], "image-rendering").as_deref(),
+            Some(value),
+            "{id}"
+        );
+    }
 }
 
 /// `cursor`: `auto` at first, inherited; its images' URLs absolute (an

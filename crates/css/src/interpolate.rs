@@ -466,6 +466,7 @@ pub const fn style_group(id: LonghandId) -> StyleGroupMask {
         | WebkitBorderVerticalSpacing
         | CaptionSide
         | EmptyCells
+        | ImageRendering
         | UserSelect
         | WebkitUserModify
         | Hyphens
@@ -906,6 +907,7 @@ discrete!(
     computed_style::TableLayout,
     computed_style::CaptionSide,
     computed_style::EmptyCells,
+    computed_style::ImageRendering,
     computed_style::UserSelect,
     computed_style::UserModify,
     computed_style::Hyphens,
@@ -2857,6 +2859,7 @@ fn visit(id: LonghandId, from: &ComputedStyle, to: &ComputedStyle, op: Op<'_>) -
         TableLayout => field!(table_layout),
         CaptionSide => field!(rare_inherited.caption_side),
         EmptyCells => field!(rare_inherited.empty_cells),
+        ImageRendering => field!(rare_inherited.image_rendering),
         UserSelect => field!(rare_inherited.user_select),
         WebkitUserModify => field!(rare_inherited.user_modify),
         Hyphens => field!(rare_inherited.hyphens),

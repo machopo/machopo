@@ -19,7 +19,7 @@
 //! their iframes' content boxes and painted with it.
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -155,9 +155,9 @@ pub(crate) struct FrameView {
     caret: Option<paint::Caret>,
     caret_shown: bool,
     caret_moved: bool,
-    /// The images its backgrounds show that the DOM's list of available
-    /// images has, by URL; those it is yet to have, with the elements whose
-    /// backgrounds show them (looked for again once an image came:
+    /// The images its backgrounds and border images show that the DOM's list
+    /// of available images has, by URL; those it is yet to have, with the
+    /// elements that show them (looked for again once an image came:
     /// `images_changed`; those elements paint anew, as Blink's
     /// `ImageChanged`).
     background_images: HashMap<String, dom::Image>,
@@ -169,7 +169,7 @@ pub(crate) struct FrameView {
     /// those that failed to load or decode (each asking fetches again).
     /// Blink keeps a failed image on the declaration's value, so a new
     /// declaration of the URL fetches again; here the next document does.
-    given_up_backgrounds: std::collections::HashSet<String>,
+    given_up_backgrounds: HashSet<String>,
     images_came: bool,
     /// How many times it was pre-painted (`pre_paints`).
     pre_paints: u64,
@@ -365,6 +365,22 @@ fn background_tables<'a>(
     tables
 }
 
+/// The URLs of the background images a frame (`given_up`) and the frames in
+/// it won't have.
+fn given_up_tables<'a>(
+    given_up: &'a HashSet<String>,
+    children: &'a [FrameView],
+) -> Vec<&'a HashSet<String>> {
+    let mut tables = vec![given_up];
+    for child in children {
+        tables.extend(given_up_tables(
+            &child.given_up_backgrounds,
+            &child.children,
+        ));
+    }
+    tables
+}
+
 /// The selected text of a frame (`selected`) and of the frames in it.
 fn selection_tables<'a>(
     selected: &'a HashMap<NodeId, paint::TextSelection>,
@@ -455,6 +471,8 @@ impl SvgImages {
 struct FrameImages<'a> {
     /// Each frame's background images, the tree's (one paint for all).
     images: Vec<&'a HashMap<String, dom::Image>>,
+    /// The URLs each frame has given up on (`given_up_backgrounds`).
+    given_up: Vec<&'a HashSet<String>>,
     svg: &'a SvgImages,
     device_scale_factor: f32,
     missing: RefCell<Vec<(u64, SizeF, Option<NodeId>)>>,
@@ -483,6 +501,10 @@ impl paint::BackgroundImages for FrameImages<'_> {
             }
             dom::Image::Svg(..) => None,
         }
+    }
+
+    fn image_failed(&self, url: &str) -> bool {
+        self.given_up.iter().any(|urls| urls.contains(url))
     }
 
     fn image_frame(&self, image_id: u64) -> u32 {
@@ -603,7 +625,7 @@ impl FrameView {
             composition: None,
             background_images: HashMap::new(),
             awaited_backgrounds: HashMap::new(),
-            given_up_backgrounds: std::collections::HashSet::new(),
+            given_up_backgrounds: HashSet::new(),
             images_came: false,
             pre_paints: 0,
             canvases: HashMap::new(),
@@ -2550,21 +2572,22 @@ impl FrameView {
                 ..
             } = self;
             let document = document.get(cx.gc);
-            let mut showing = Vec::new();
+            // Those whose image failed too: they draw their border then, not
+            // the border image.
+            let mut settled = Vec::new();
             awaited_backgrounds.retain(|url, elements| {
                 if let Some(image) = cx.cached_image_for(document, url, None) {
                     background_images.insert(url.clone(), image);
-                    showing.extend(elements.drain());
-                    false
                 } else if cx.image_loading_for(document, url, None) {
-                    true
+                    return true;
                 } else {
                     given_up_backgrounds.insert(url.clone());
-                    false
                 }
+                settled.extend(elements.drain());
+                false
             });
-            if !showing.is_empty() {
-                paint_controller.invalidate(showing);
+            if !settled.is_empty() {
+                paint_controller.invalidate(settled);
                 self.paint_dirty = true;
             }
         }
@@ -3061,6 +3084,7 @@ impl FrameView {
         let painted = unscrolled.as_ref().unwrap_or(pre);
         let images = FrameImages {
             images: background_tables(&self.background_images, &self.children),
+            given_up: given_up_tables(&self.given_up_backgrounds, &self.children),
             svg,
             device_scale_factor: self.device_scale_factor,
             missing: RefCell::default(),
@@ -6514,7 +6538,7 @@ pub(crate) struct PaintOutput {
 pub(crate) fn composited_sticky_keys(
     trees: &paint::PropertyTrees,
     composited: &[bool],
-) -> std::collections::HashSet<layout::StickyKey> {
+) -> HashSet<layout::StickyKey> {
     paint::composited_sticky(trees, composited)
         .into_iter()
         .zip(&trees.transform)
@@ -6870,6 +6894,45 @@ mod tests {
             page.view.awaited_backgrounds
         );
         assert_eq!(images_drawn(&page), 0);
+    }
+
+    /// A border image is drawn once it came, and the border in its place
+    /// once it failed: its element is painted again for either.
+    #[test]
+    fn a_border_image_that_fails_leaves_the_border() {
+        let mut page = Page::new(
+            "<!doctype html><style>div { width: 20px; height: 10px; border: 5px solid red; \
+               border-image: url(a.png) 1 } #f { border-image: url(f.png) 1 }</style>\
+             <body style='margin: 0'><div></div><div id=f></div>",
+        );
+        let document = page.view.document.clone();
+        page.dom.mutate(|cx| {
+            cx.set_document_url(document.get(cx.gc), "https://example.test/");
+        });
+        // How many items are border images', and how many border's.
+        let drawn = |page: &Page| {
+            let artifact = page.view.paint_controller.last_artifact().expect("painted");
+            let of = |kind| artifact.items.iter().filter(move |item| item.kind == kind);
+            (
+                of(paint::DisplayItemKind::BorderImage).count(),
+                of(paint::DisplayItemKind::BoxDecorationBackground).count(),
+            )
+        };
+        page.update(SIZE, 1.0);
+        assert_eq!(page.dom.take_image_fetches().len(), 2);
+        assert_eq!(drawn(&page), (0, 0));
+        let pixels = dom::Image::Raster(gfx::ImageData::new(vec![0u8; 4]), gfx::Size::new(3, 3));
+        page.dom
+            .mutate(|cx| cx.image_fetched("https://example.test/a.png", Some(pixels), true));
+        page.view.images_changed();
+        page.update(SIZE, 1.0);
+        assert_eq!(drawn(&page), (8, 0));
+        page.dom
+            .mutate(|cx| cx.image_fetched("https://example.test/f.png", None, true));
+        page.view.images_changed();
+        page.update(SIZE, 1.0);
+        assert_eq!(drawn(&page), (8, 1));
+        assert!(page.dom.take_image_fetches().is_empty());
     }
 
     /// Elements styled with a background while its image loads wait for
@@ -10922,6 +10985,34 @@ mod tests {
             page.view.fragment.as_ref().expect("laid out")
         ));
         assert_eq!(page.view.pre_paints(), pre_paints_before);
+    }
+
+    /// An animated border image plays, all its pieces tiled (its record in a
+    /// shader) or not.
+    #[test]
+    fn an_animated_border_image_plays() {
+        for repeat in ["stretch", "round"] {
+            // No corners: the top and the bottom have no width.
+            let mut page = Page::new(&format!(
+                "<!doctype html><body style='margin:0'><div style='width: 20px; height: 20px; \
+                   border-image: url(anim.webp) 0 1 / 0 5px {repeat}'></div>"
+            ));
+            let document = page.view.document.clone();
+            page.dom.mutate(|cx| {
+                cx.set_document_url(document.get(cx.gc), "https://example.test/");
+            });
+            page.update(SIZE, 1.0);
+            let image_id = load_animated_webp(&mut page, "https://example.test/anim.webp");
+            page.update(SIZE, 1.0);
+            let artifact = page.view.paint_controller.last_artifact().expect("painted");
+            assert_eq!(artifact.items.len(), 2, "{repeat}");
+            assert_eq!(page.view.active_animated_images(), 1, "{repeat}");
+            let due = page.view.next_animated_image_due().expect("it plays");
+            assert!(page.view.advance_animated_images(&page.dom, due).0);
+            assert_eq!(page.view.animated_image_frame(image_id), 1);
+            page.update(SIZE, 1.0);
+            assert!(page.view.next_animated_image_due().is_some(), "{repeat}");
+        }
     }
 
     /// An animated image below the viewport (even while inside `cull_rect`'s

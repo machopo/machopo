@@ -237,8 +237,8 @@ pub struct StyleEngine {
     /// `Arc<CssPropertyValueSet>` across elements with identical presentation
     /// attributes so new elements allocate nothing and hit MPC via `Arc::ptr_eq`.
     whole_presentation: hints::WholeElementPresentationCache,
-    /// The images the backgrounds of the elements styled since the host
-    /// last took them show, by element (`take_background_image_urls`).
+    /// The images the backgrounds and border images of the elements styled
+    /// since the host last took them show, by element (`take_background_image_urls`).
     background_image_urls: Vec<(gfx::NodeId, computed_style::ImageUrl)>,
     /// What the `url()`s of the document's own sheets (its `<style>`s and
     /// its shadow trees') resolve against: its URL (`set_url_context`).
@@ -983,10 +983,10 @@ impl StyleEngine {
             || self.font_metrics_invalidated
     }
 
-    /// The URLs of the images the backgrounds of the elements styled since
-    /// the last call show (an `image-set()`'s at the device pixel ratio),
-    /// with each element: for the host to load those it hasn't (Blink's
-    /// style loads them as it resolves them:
+    /// The URLs of the images the backgrounds and border images of the
+    /// elements styled since the last call show (an `image-set()`'s at the
+    /// device pixel ratio), with each element: for the host to load those it
+    /// hasn't (Blink's style loads them as it resolves them:
     /// `ElementStyleResources::LoadPendingResources`), and paint the
     /// elements again once they come (Blink's `ImageChanged`). Not those of
     /// an element that is `display: none` or in such a subtree, which

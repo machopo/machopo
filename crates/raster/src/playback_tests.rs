@@ -1645,6 +1645,104 @@ fn a_sweep_goes_round_its_center_and_empty_draws_nothing() {
     assert_eq!(fill(PaintShader::Empty).pixel(20, 20), WHITE);
 }
 
+/// A sweep of a part of a turn: its end colors outside it, or repeated all
+/// the way round; one that starts before 0 shows what is after it.
+#[test]
+fn a_sweep_of_a_part_of_a_turn_extends_or_repeats() {
+    let fill = |start_angle, end_angle, tile_mode| {
+        let sweep = GradientShaderKind::Sweep {
+            center: gfx::PointF::new(20.0, 20.0),
+            start_angle,
+            end_angle,
+        };
+        let shader = plane(sweep, tile_mode, Affine::IDENTITY);
+        fill_with(shader, RectF::new(0.0, 0.0, 40.0, 40.0), Size::new(40, 40))
+    };
+    let red = |[r, _, b, _]: [u8; 4]| r > 225 && b < 30;
+    let blue = |[r, _, b, _]: [u8; 4]| r < 30 && b > 225;
+    // Clockwise from the right: the lower right quarter is the gradient.
+    let bmp = fill(0.0, 90.0, TileMode::Clamp);
+    assert!(red(bmp.pixel(38, 21)), "{:?}", bmp.pixel(38, 21));
+    assert!(close(bmp.pixel(35, 35), [127, 0, 128, 255]));
+    assert!(blue(bmp.pixel(5, 35)), "{:?}", bmp.pixel(5, 35));
+    assert!(blue(bmp.pixel(38, 18)), "{:?}", bmp.pixel(38, 18));
+    let bmp = fill(0.0, 90.0, TileMode::Repeat);
+    for (x, y) in [(35, 35), (4, 35), (4, 4), (35, 4)] {
+        assert!(close(bmp.pixel(x, y), [127, 0, 128, 255]), "{x} {y}");
+    }
+    assert!(red(bmp.pixel(18, 38)), "{:?}", bmp.pixel(18, 38));
+    assert!(blue(bmp.pixel(21, 38)), "{:?}", bmp.pixel(21, 38));
+    // Halfway at 0, and repeated from there.
+    let bmp = fill(-45.0, 45.0, TileMode::Repeat);
+    assert!(
+        close(bmp.pixel(39, 20), [125, 0, 130, 255]),
+        "{:?}",
+        bmp.pixel(39, 20)
+    );
+    let bmp = fill(-90.0, 90.0, TileMode::Clamp);
+    assert!(
+        close(bmp.pixel(35, 35), [64, 0, 191, 255]),
+        "{:?}",
+        bmp.pixel(35, 35)
+    );
+    assert!(blue(bmp.pixel(35, 4)), "{:?}", bmp.pixel(35, 4));
+}
+
+/// A border image's tiled piece: a part of an image in a record, the record
+/// a tile, with nothing of the rest of the image at its edges, and nothing
+/// between the tiles that are apart.
+#[test]
+fn a_part_of_an_image_tiles() {
+    // From the last green pixel to the third blue: a quarter green.
+    let part = |filter, spacing: f32| {
+        let whole = RectF::new(0.0, 0.0, 4.0, 10.0);
+        let mut record = DisplayItemList::record();
+        record.push(
+            PaintOp::DrawImage {
+                image: ImageData::new(GREEN_BLUE),
+                src: Some(RectF::new(9.0, 0.0, 4.0, 10.0)),
+                dst: whole,
+                filter,
+                flags: None,
+            },
+            Some(whole),
+        );
+        record.finalize();
+        let shader = TiledShader {
+            image: ShaderImage::Record {
+                record: std::sync::Arc::new(record),
+                size: whole.size(),
+            },
+            tile: RectF::new(0.0, 0.0, 16.0, 10.0),
+            spacing: gfx::SizeF::new(spacing, 0.0),
+            repeat_x: true,
+            repeat_y: false,
+            transform: Affine::IDENTITY,
+            filter: compositor_paint::FilterQuality::Medium,
+            decal: false,
+        };
+        fill_with(shader, RectF::new(0.0, 0.0, 60.0, 10.0), Size::new(60, 10))
+    };
+    let (green, blue) = ([0, 128, 0, 255], [0, 0, 255, 255]);
+    let bmp = part(compositor_paint::FilterQuality::None, 0.0);
+    for x in 0..60 {
+        let color = if x % 16 < 4 { green } else { blue };
+        assert_eq!(bmp.pixel(x, 5), color, "{x}");
+    }
+    let bmp = part(compositor_paint::FilterQuality::Medium, 6.0);
+    for (x, color) in [
+        (0, green),
+        (15, blue),
+        (18, [255; 4]),
+        (22, green),
+        (37, blue),
+        (40, [255; 4]),
+        (44, green),
+    ] {
+        assert_eq!(bmp.pixel(x, 5), color, "{x}");
+    }
+}
+
 #[test]
 fn a_gradient_covers_the_plane_through_its_transform() {
     let linear = GradientShaderKind::Linear {

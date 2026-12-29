@@ -1,6 +1,5 @@
 //! `border-image` and its longhands (css-backgrounds 3, "Border Images"):
-//! parsing, computing and serializing them. machopo doesn't draw a border
-//! image: they are parsed only.
+//! parsing, computing and serializing them.
 
 use computed_style::{
     BorderImageOutset, BorderImageRepeat, BorderImageSlice, BorderImageWidth, ComputedStyle,

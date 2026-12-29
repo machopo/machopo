@@ -34,6 +34,7 @@
 )]
 
 mod background;
+mod border_image;
 mod clip_path;
 mod cull_rect;
 mod filter;
@@ -56,8 +57,8 @@ use std::sync::Arc;
 use base::numerics::saturated_cast;
 use compositor_paint::{Dash, DisplayItemList, FilterQuality, LineCap, PaintFlags, PaintOp};
 use computed_style::{
-    AppliedTextDecoration, BackgroundBox, BackgroundClip, BorderStyle, BoxShadow, CaptionSide,
-    ComputedStyle, EmptyCells, OutlineStyle, Overflow, Sides, TableDisplay,
+    AppliedTextDecoration, BackgroundBox, BackgroundClip, BackgroundImage, BorderStyle, BoxShadow,
+    CaptionSide, ComputedStyle, EmptyCells, OutlineStyle, Overflow, Sides, TableDisplay,
 };
 use gfx::{
     Affine, Color, ImageData, NodeId, NodeIdHashMap, NodeIdHashSet, Path, PointF, RRectF, RectF,
@@ -73,6 +74,7 @@ pub use background::{
     BackgroundImages, Caret, CaretPosition, CompositionUnderline, RemoteFramePaint,
     SelectionColors, TextSelection,
 };
+use border_image::{BorderImageBox, border_image_ops};
 use cull_rect::LineCull;
 pub use cull_rect::Viewport;
 use hit_test::hittable;
@@ -145,6 +147,10 @@ pub enum DisplayItemKind {
     /// The canvas background, taken from the root element or `<body>`.
     DocumentBackground,
     BoxDecorationBackground,
+    /// A border image's pieces, in place of the border (Blink draws them as
+    /// part of the box decoration background): an op is a piece of the
+    /// image, or a record of one to tile.
+    BorderImage,
     /// Zero-sized placeholder anchoring a visible box's `backdrop-filter`
     /// effect chunk when the box otherwise paints nothing; skipped when
     /// recording into a `DisplayItemList` so empty elements raster no tiles.
@@ -2412,6 +2418,7 @@ impl Painter<'_> {
                 border: root.border,
                 padding: root.padding,
                 radii: border_radii(&root.style, root.size),
+                has_own_border: true,
             };
             self.box_background(
                 source.node,
@@ -3132,6 +3139,9 @@ impl Painter<'_> {
             border: fragment.border,
             padding: fragment.padding,
             radii: border_radii(&fragment.style, rect.size()),
+            // Collapsed, its table draws its border, and where another's
+            // wins, not as its style says.
+            has_own_border: !fragment.border_collapsed,
         };
         let (node, style, state) = (fragment.node, &fragment.style, properties.local);
         // `visibility: hidden`: laid out, not painted (its descendants
@@ -3194,14 +3204,12 @@ impl Painter<'_> {
             self.box_shadows(node, style, &geometry, true, state);
             // Collapsed, its table draws its border with the others.
             if !fragment.border_collapsed {
-                self.border(
-                    fragment.node,
-                    &fragment.style,
-                    fragment.border,
-                    rect,
-                    border_radii(&fragment.style, rect.size()),
-                    properties.local,
-                );
+                let area = BorderImageBox {
+                    border_box: rect,
+                    border: fragment.border,
+                    sides: Sides::all(true),
+                };
+                self.border(node, style, &area, geometry.radii, state);
             }
             // What of a native look is drawn over them.
             for op in theme::decorations(fragment, rect, self.pre.device_scale_factor)
@@ -3252,6 +3260,7 @@ impl Painter<'_> {
                 border: Sides::all(0.0),
                 padding: Sides::all(0.0),
                 radii: [SizeF::new(0.0, 0.0); 4],
+                has_own_border: false,
             };
             for cell in &cells {
                 // The cells that start in its columns.
@@ -3291,6 +3300,7 @@ impl Painter<'_> {
             border: Sides::all(0.0),
             padding: Sides::all(0.0),
             radii: [SizeF::new(0.0, 0.0); 4],
+            has_own_border: false,
         };
         let mut cells = Vec::new();
         table_cells(fragment, origin, &mut cells);
@@ -3465,7 +3475,7 @@ impl Painter<'_> {
                 fragment.node,
                 DisplayItemKind::Image,
                 &current,
-                FilterQuality::Medium,
+                background::image_filter(&fragment.style),
                 object,
                 properties.contents,
             );
@@ -3490,7 +3500,7 @@ impl Painter<'_> {
         }
         // A canvas's bitmap, scaled into its content box (Blink's
         // `HTMLCanvasPainter::PaintReplaced`, sampled as
-        // `CanvasDefaultInterpolationQuality`).
+        // `InterpolationQualityForCanvas`: without mipmaps at best).
         if fragment.canvas
             && visible
             && let Some(snapshot) = fragment.node.and_then(|node| self.images.canvas(node))
@@ -3499,7 +3509,10 @@ impl Painter<'_> {
                 fragment.node,
                 DisplayItemKind::Canvas,
                 &snapshot,
-                FilterQuality::Low,
+                match background::image_filter(&fragment.style) {
+                    FilterQuality::None => FilterQuality::None,
+                    _ => FilterQuality::Low,
+                },
                 object,
                 properties.contents,
             );
@@ -3829,6 +3842,7 @@ impl Painter<'_> {
             border: inline_box.border,
             padding: inline_box.padding,
             radii,
+            has_own_border: true,
         };
         self.box_shadows(node, style, &geometry, false, state);
         self.box_background(
@@ -3846,7 +3860,17 @@ impl Painter<'_> {
             state,
         );
         self.box_shadows(node, style, &geometry, true, state);
-        self.border(node, style, inline_box.border, rect, radii, state);
+        let area = BorderImageBox {
+            border_box: rect,
+            border: inline_box.border,
+            sides: Sides {
+                top: true,
+                right: inline_box.last,
+                bottom: true,
+                left: inline_box.first,
+            },
+        };
+        self.border(node, style, &area, radii, state);
     }
 
     /// The outline phase below `fragment`, in tree order: each box's
@@ -4549,24 +4573,39 @@ impl Painter<'_> {
         );
     }
 
-    /// `BoxBorderPainter`: the border of the box `rect` with corners
-    /// `radii`, each side as its style says ([`Self::border_ring`]). The
-    /// outer edge snaps like a background, and each side's width as a
-    /// border width (css-values): down to whole device pixels, at least one
-    /// if it has any, so a 1px border at 1.5x is one sharp device pixel,
-    /// not two faint ones. Layout keeps the unsnapped widths (Blink snaps
-    /// them in style, before layout): what is inside moves by less than a
-    /// device pixel.
+    /// The border image round `area` (Blink's `NinePieceImagePainter`), or
+    /// without one that can be drawn, the border (`BoxBorderPainter`): with
+    /// corners `radii`, each side as its style says
+    /// ([`Self::border_ring`]). The outer edge snaps like a background, and
+    /// each side's width as a border width (css-values): down to whole
+    /// device pixels, at least one if it has any, so a 1px border at 1.5x is
+    /// one sharp device pixel, not two faint ones. Layout keeps the
+    /// unsnapped widths (Blink snaps them in style, before layout): what is
+    /// inside moves by less than a device pixel.
     fn border(
         &mut self,
         client: Option<NodeId>,
         style: &ComputedStyle,
-        width: Sides<f32>,
-        rect: RectF,
+        area: &BorderImageBox,
         radii: [SizeF; 4],
         state: PropertyTreeState,
     ) {
         let dsf = self.pre.device_scale_factor;
+        let (rect, width) = (area.border_box, area.border);
+        if let Some(pieces) = border_image_ops(style, self.images, client, area, dsf) {
+            for (op, visual_rect) in pieces {
+                self.push(
+                    state,
+                    Drawing {
+                        client,
+                        kind: DisplayItemKind::BorderImage,
+                        visual_rect,
+                        op,
+                    },
+                );
+            }
+            return;
+        }
         let side = |width: f32, border_style, color: &computed_style::StyleColor| BorderSide {
             width: snap_border_width(width, dsf),
             style: border_style,
@@ -4813,12 +4852,18 @@ impl Painter<'_> {
                 filled(area, PaintFlags::fill(color))
             });
             let positioning = geometry.rect(layer.origin, dsf);
+            let image_area = match layer.clip {
+                BackgroundClip::Box(BackgroundBox::BorderBox) if within.is_none() => {
+                    geometry.unobscured_border_box(style, dsf)
+                }
+                _ => painting_area.rect,
+            };
             let image = background::layer_paint(
                 style,
                 layer,
                 self.images,
                 client,
-                painting_area.rect,
+                image_area,
                 positioning,
                 dsf,
             )
@@ -5170,6 +5215,8 @@ struct BoxGeometry {
     padding: Sides<f32>,
     /// `border-radius`, resolved against the border box.
     radii: [SizeF; 4],
+    /// Whether `border` is drawn as the box's style says.
+    has_own_border: bool,
 }
 
 impl BoxGeometry {
@@ -5208,27 +5255,53 @@ impl BoxGeometry {
         self.rrect(which, dsf).rect
     }
 
+    /// The widths of the sides (top, right, bottom, left) whose border hides
+    /// what is under it, drawn solid and opaque, 0 for the others (Blink's
+    /// `BorderEdge::ObscuresBackground`). None does with a border image,
+    /// which is drawn in place of the border (Blink's
+    /// `DisallowBorderDerivedAdjustment`).
+    fn obscuring_border(&self, style: &ComputedStyle, dsf: f32) -> [f32; 4] {
+        if !self.has_own_border || style.rare.border_image.source != BackgroundImage::None {
+            return [0.0; 4];
+        }
+        let (b, s, c) = (&self.border, &style.border.style, &style.border.color);
+        [
+            (b.top, s.top, &c.top),
+            (b.right, s.right, &c.right),
+            (b.bottom, s.bottom, &c.bottom),
+            (b.left, s.left, &c.left),
+        ]
+        .map(|(width, border_style, color)| {
+            if border_style.is_filled() && style.resolve(color).a == 255 {
+                snap_border_width(width, dsf)
+            } else {
+                0.0
+            }
+        })
+    }
+
     /// Whether the border hides the edge of a background clipped to the
-    /// border box: its corners are rounded, and every side is there, drawn
-    /// solid and opaque (Blink's `BorderObscuresBackgroundEdge`, which
-    /// picks `kBackgroundBleedShrinkBackground`).
+    /// border box: its corners are rounded, and every side hides what is
+    /// under it (Blink's `BorderObscuresBackgroundEdge`, which picks
+    /// `kBackgroundBleedShrinkBackground`).
     fn border_obscures_background(&self, style: &ComputedStyle, dsf: f32) -> bool {
-        let w = |width: f32| snap_border_width(width, dsf);
-        let b = &self.border;
-        let sides = [
-            (b.top, style.border.style.top, &style.border.color.top),
-            (b.right, style.border.style.right, &style.border.color.right),
-            (
-                b.bottom,
-                style.border.style.bottom,
-                &style.border.color.bottom,
-            ),
-            (b.left, style.border.style.left, &style.border.color.left),
-        ];
         !RRectF::new(snap(self.border_box, dsf), self.radii).is_rect()
-            && sides.iter().all(|&(width, border_style, color)| {
-                w(width) > 0.0 && border_style.is_filled() && style.resolve(color).a == 255
-            })
+            && self
+                .obscuring_border(style, dsf)
+                .iter()
+                .all(|&width| width > 0.0)
+    }
+
+    /// The part of the border box where a background's image can show: not
+    /// under the sides that hide it (Blink's
+    /// `BoxBackgroundPaintContext::ObscuredBorderOutsets`). An image placed
+    /// in the padding box, as by default, then covers it with one tile,
+    /// where the whole border box would take the next ones' edges.
+    fn unobscured_border_box(&self, style: &ComputedStyle, dsf: f32) -> RectF {
+        let [top, right, bottom, left] = self.obscuring_border(style, dsf);
+        RRectF::from_rect(snap(self.border_box, dsf))
+            .inset(top, right, bottom, left)
+            .rect
     }
 
     /// The border box less half the border: where a background clipped to

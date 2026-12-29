@@ -331,9 +331,11 @@ fn an_authors_background_or_border_draws_a_control_as_css_does() {
            .radius { border-top-left-radius: 1px }
            .logical { border-inline-start-color: red }
            .important { background-color: red !important }
+           .image { border-image-width: 2 }
            .color { color: red; padding: 9px; box-shadow: 1px 1px red }
          </style>
          <button class=bg id=button-bg></button><input class=border id=text-border>
+         <button class=image id=button-image></button>
          <input type=search class=radius id=search-radius><textarea class=logical id=textarea-logical></textarea>
          <input type=color class=important id=color-important>
          <input type=reset style='background: none' id=reset-inline>
@@ -347,6 +349,7 @@ fn an_authors_background_or_border_draws_a_control_as_css_does() {
     for (id, part) in [
         ("button-bg", None),
         ("text-border", None),
+        ("button-image", None),
         ("search-radius", None),
         ("textarea-logical", None),
         ("color-important", None),
