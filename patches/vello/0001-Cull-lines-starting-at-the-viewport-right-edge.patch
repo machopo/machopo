@@ -26,20 +26,20 @@ matching the multi-tile branches.
  2 files changed, 126 insertions(+), 7 deletions(-)
 
 diff --git a/vello_common/src/clip.rs b/vello_common/src/clip.rs
-index cd1ad6179a7a5bf458e5ad3dc5542ecade3c47e3..e91a110a97d6612683d77229b63c6bc4f125560e 100644
+index 035f3edbd44982b2783c128c7691046f997e0224..df44c5924a8e7c461c4f12a7fc8488d0efbbd0b4 100644
 --- a/vello_common/src/clip.rs
 +++ b/vello_common/src/clip.rs
-@@ -837,7 +837,7 @@ mod tests {
+@@ -847,7 +847,7 @@ mod tests {
          first_strip_at_or_after, intersect,
      };
-     use crate::geometry::RectU16;
+     use crate::geometry::{PaddingU16, RectU16};
 -    use crate::kurbo::{Affine, BezPath, Rect};
 +    use crate::kurbo::{Affine, BezPath, Cap, Join, Rect, Stroke};
      use crate::peniko::Fill;
      use crate::strip::Strip;
      use crate::strip_generator::{StripGenerator, StripStorage};
-@@ -912,6 +912,79 @@ mod tests {
-         assert_eq!(clips.get().unwrap().shape, ClipShape::AxisAlignedRect(rect));
+@@ -1007,6 +1007,79 @@ mod tests {
+         );
      }
  
 +    #[test]
@@ -61,7 +61,7 @@ index cd1ad6179a7a5bf458e5ad3dc5542ecade3c47e3..e91a110a97d6612683d77229b63c6bc4
 +            visible_clip.close_path();
 +
 +            clips.push_clip_path(
-+                visible_clip.iter(),
++                &visible_clip,
 +                &mut generator,
 +                Fill::NonZero,
 +                Affine::IDENTITY,
@@ -89,7 +89,7 @@ index cd1ad6179a7a5bf458e5ad3dc5542ecade3c47e3..e91a110a97d6612683d77229b63c6bc4
 +            outside_clip.close_path();
 +
 +            clips.push_clip_path(
-+                outside_clip.iter(),
++                &outside_clip,
 +                &mut generator,
 +                Fill::NonZero,
 +                Affine::IDENTITY,
@@ -103,7 +103,7 @@ index cd1ad6179a7a5bf458e5ad3dc5542ecade3c47e3..e91a110a97d6612683d77229b63c6bc4
 +            let stroke = Stroke::new(3.0).with_caps(Cap::Butt).with_join(Join::Miter);
 +            let mut stroke_strips = StripStorage::default();
 +            generator.generate_stroked_path(
-+                line.iter(),
++                &line,
 +                &stroke,
 +                Affine::IDENTITY,
 +                None,

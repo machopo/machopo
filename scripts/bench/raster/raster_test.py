@@ -46,7 +46,7 @@ class ReadingTests(unittest.TestCase):
             "prepared tiles rastered=180 solid=171 skipped=3 kept=2985",
             "2026-10-18T10:00:01.000000Z DEBUG Compositor compositor::layer_tree_host_impl: "
             "prepared tiles rastered=20 solid=5 skipped=40 kept=10 gpu=12 gpu_but_images=5 images=6 masks=1 "
-            "filters=0 blurs=2 patterns=0 bitmap_glyphs=1",
+            "patterns=2 bitmap_glyphs=1",
             "2026-10-18T10:00:01.000000Z  INFO main browser: something else",
             "2026-10-18T10:00:03.000000Z DEBUG Compositor compositor::layer_tree_host_impl: "
             "prepared tiles rastered=7 solid=7 kept=0",
@@ -57,7 +57,7 @@ class ReadingTests(unittest.TestCase):
         # What the log didn't say yet is 0.
         self.assertEqual(raster.tiles_in_log(log, (start, start + 2)),
                          {**none, "rastered": 200, "solid": 176, "skipped": 43, "gpu": 12, "gpu_but_images": 5,
-                          "images": 6, "masks": 1, "blurs": 2, "bitmap_glyphs": 1})
+                          "images": 6, "masks": 1, "patterns": 2, "bitmap_glyphs": 1})
         self.assertEqual(raster.tiles_in_log(log, (start + 2.5, start + 4)), {**none, "rastered": 7, "solid": 7})
 
     def test_the_logs_frames_on_their_way_to_the_screen(self):
@@ -165,7 +165,7 @@ class ReadingTests(unittest.TestCase):
                        "frames": {"to_viz": {"count": 4, "median_ms": 0.05, "p95_ms": 0.2, "max_ms": 0.2},
                                   "to_screen": {"count": 4, "median_ms": 1.2, "p95_ms": 2.5, "max_ms": 2.5}},
                        "tiles": {"rastered": 8, "solid": 6, "skipped": 12, "gpu": 4, "gpu_but_images": 2, "masks": 1,
-                                 "blurs": 1}},
+                                 "patterns": 1}},
             "resize": {"prepare_tiles": {"count": 0, "total_ms": 0, "max_ms": 0},
                        "raster": {"count": 0, "total_ms": 0, "max_ms": 0},
                        "main_frames": {"count": 0, "total_ms": 0, "max_ms": 0},
@@ -204,9 +204,9 @@ class ReadingTests(unittest.TestCase):
         self.assertIn("| page | resize | 0 | 0 | 0.0, 0 | 0 | 0 | 0 | 0 |", text)
         # The parts of the raster, of `PrepareTiles`; the tiles, of those rastered.
         self.assertIn("| page | scroll | 5.0 (50%) | 2.0 (20%) | 0.5 (5%) | 1.0 (10%) (0.6, 0.3) | 4 (50%) | 2 (25%) "
-                      "| 1 (12%) | 0 (0%) | 1 (12%) | 0 (0%) | 0 (0%) |", text)
+                      "| 1 (12%) | 1 (12%) | 0 (0%) |", text)
         # A run from before the parts were told has none.
-        self.assertIn("| page | resize | 0 | 0 | 0 | 0 (0, 0) | 0 | 0 | 0 | 0 | 0 | 0 | 0 |", text)
+        self.assertIn("| page | resize | 0 | 0 | 0 | 0 (0, 0) | 0 | 0 | 0 | 0 | 0 |", text)
 
     def test_an_unknown_page(self):
         args = argparse.Namespace(pages="nowhere", window=False, scale=2.0, raster_threads=None)

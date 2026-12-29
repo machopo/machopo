@@ -1,0 +1,91 @@
+# RFC 0282 的進度：用 GPU 畫網頁的內容
+
+<!-- 設計理由寫在 README.md，支撐決定的查證和量測寫在 details.md，目前仍然成立的限制寫在 docs/limitations.md。 -->
+
+開始日期：2026-12-29
+
+## 步驟
+
+| 步驟 | 狀態 | 完成日期 |
+| --- | --- | --- |
+| 0 升級 Vello，拿掉不再需要的補丁 | ✅ | 2026-12-29 |
+| 1 原型（不合併） | ⬜ | |
+| 2 形狀和文字 | ⬜ | |
+| 3 圖片 | ⬜ | |
+| 4 大的 tile，和剩下的畫法 | ⬜ | |
+| 5 三個平台 | ⬜ | |
+
+## 驗收
+
+| 領域 | 項目 | 怎麼驗證 |
+| --- | --- | --- |
+| Vello 的 fork | 我們加的每一項都有 fork 自己的測試 | fork 的 `README.machopo.md` 的「Tests」 |
+| CPU 的畫法 | 濾鏡、模糊、陰影切成 tile 畫和整塊畫一樣，tile 外面的東西照樣模糊進來 | `cargo test -p raster tiles_have_the_pixels_of_the_whole` |
+| | 頁面要多大的濾鏡都不會讓 Vello panic | `cargo test -p raster filters_reach_only_so_far` |
+| | 沒有變慢 | `python3 scripts/bench.py raster`，前後的 build 各一次（`--binary`） |
+
+## 做過的檢查
+
+### 第 0 段：升級 Vello
+
+2026-12-29，Linux（Framework 筆電，Ryzen AI 9 HX 370、Radeon 890M，Fedora 45）。
+
+**fork**：跟到上游的 `b14c41d4`（2026-12-21，那天最新的），從我們原本的起點（2026-11-10）過了 59 個 commit。上面有 5 個我們的改動：右邊界的 clip（原本就有）、顏色濾鏡（上游的 PR `#1765`，兩個 commit）、斜的字不用快取（PR `#2155`）、字在快取裡留多久可以設定。兩個 PR 那天都還開著。fork 自己的測試在 lavapipe 上跑：`vello_common` 104、`vello_cpu` 157、`glifo` 195、`vello_gpu` 37 個都過，`vello_tests` 7,157 個過、0 個失敗。
+
+**拿掉的補丁**：顏色濾鏡、好幾個濾鏡一個接一個、濾鏡只看得到 tile 裡的東西、清掉東西的 blend mode 不管 clip。模糊、陰影和濾鏡都不再畫到旁邊，直接是 Vello 的一個圖層；`Player` 因此不用先把圖層裡的指令切出來另外畫。量測裡「只有 CPU 畫得了」的項目也少了濾鏡和模糊兩種。
+
+**跟著升級的字型函式庫**：`skrifa` 0.50、`read-fonts` 0.47、`fontique` 0.14、`harfrust` 0.16，測試用的 `write-fonts` 0.56（Vello 和我們要用同一版的 `skrifa`）。
+
+找到的問題：
+
+- **`fontique` 0.14 把後加入的字型排在前面**（照 `@font-face` 的規則）。Browser 給 renderer 的字型清單是第一個優先，所以同一個樣式有兩個檔案時，會選到另一個（`layout` 的 `served_system_fonts_lay_text_out_as_the_systems_own` 抓到）。改成倒著加入；字型集合（一個檔案有好幾個字型）在它第一個字型的位置整份加入。
+- **Vello 照濾鏡伸得到的範圍配置像素**，頁面要多大就多大，邊長超過 65,535 時 panic。我們設上限 2,048 個 device pixel（`docs/render-gaps.md`）：最大的模糊剛好在裡面，離得更遠的 `drop-shadow()` 不畫。
+- **`Fill` 樣式的線**：註解說畫成髮絲線，其實前後的 Vello 都不畫寬度 0 的線。沒有地方這樣用，改成直接不畫。
+
+**速度**（一條 thread，512×512 的 tile，scale 2，perf build，兩次的平均，ms）：
+
+| 畫什麼 | 升級前 | 升級後 |
+| --- | --- | --- |
+| 形狀 | 0.07 | 0.06 |
+| 16 行字 | 0.89 | 0.89 |
+| `box-shadow`，四個角相同 | 1.43 | 1.25 |
+| `box-shadow`，四個角不同，sigma 5 | 28.0 | 2.4 |
+| 同上，sigma 20 | 64.9 | 7.8 |
+| inset 的陰影 | 27.8 | 2.3 |
+| 模糊的字 | 5.6 | 0.57 |
+| `blur()`，一個小元素 | 4.1 | 0.43 |
+| `blur()`，整個 tile，sigma 3 | 4.1 | 3.1 |
+| `blur()`，整個 tile，sigma 20 | 10.6 | 4.7 |
+| `drop-shadow()`，一個小元素 | 10.2 | 1.05 |
+| `drop-shadow()`，整個 tile | 10.2 | 7.8 |
+| `grayscale()`，一個小元素 | 2.6 | 0.18 |
+| `grayscale()`，整個 tile | 2.6 | 1.6 |
+
+快的原因：以前每個濾鏡都配一塊和 tile 一樣大的，現在只有內容那麼大。
+
+**整頁**（`bench.py raster`，改大小時每次更新的 `PrepareTiles`，ms，前後交錯各跑兩次）：沒有變慢也沒有變快，這三頁幾乎沒有濾鏡。
+
+| 頁面 | 升級前 | 升級後 |
+| --- | --- | --- |
+| Gutenberg | 4.7、4.7 | 4.6、4.8 |
+| SQLite | 7.6、7.8 | 7.8、7.7 |
+| NewsSite-Next | 7.9、7.9 | 7.8、7.8 |
+
+**很多小濾鏡的頁面**（6×6 px、`blur(1px)` 加 `opacity`，每個畫面移動其中一個，headless）：`docs/limitations.md` 原本有一條「有 `filter` 的元素多的時候每個畫面都很慢，原因還沒查」，就是上面那個原因。那一條刪掉了。
+
+| 元素的數量 | 升級前，一個畫面 | 升級後 |
+| --- | --- | --- |
+| 100 | 222 ms | 16.6 ms（畫面更新率的上限） |
+| 500 | 1,118 ms | 16.6 ms |
+| 1,500 | 3,349 ms | 16.6 ms |
+
+**mutation test**：35 條。第一次抓到 16 條；沒抓到的 19 條多半是原本只有 reftest 守著的（不平滑的邊緣、模糊的東西的 blend mode、濾鏡跟著矩陣轉、陰影的半徑和 sigma……），補了 7 個 `raster` 的測試和 1 個字型的案例之後，18 條抓到。最後一條是上面那條髮絲線，拿掉了那段程式。
+
+**測試**：
+
+- `cargo test --workspace`：10,802 個過，1 個失敗、14 個跳過。失敗的是 `browser` 的 `a_page_hears_once_the_whole_body_has_come`，和這次的改動無關：它要求 body 比 header 晚 30 ms 以上收完，機器忙的時候 header 聽到得晚，差距就不夠。負載下舊的寫法 300 次失敗 6 次，改成從送出請求算起之後 300 次都過。rebase 到 RFC 0281 之後、用 push 上去的 fork 再跑一次：10,919 個過，0 個失敗（不含文件測試）。
+- `test.py reftest`：全部和預期一樣。
+- WPT（`css/filter-effects`、`css-backgrounds`、`css-masking`、`compositing`、`css-images`、`css-fonts`、`css-text-decor`、`css-text`、`css-writing-modes`、`css-pseudo`、`css-transforms`、`css-ui`、`css-color`、`html/canvas`、`svg`）：21 個和預期不同（16 個變成過、5 個失敗），升級前的 build 上是同樣的 21 個，所以不是這次造成的；預期檔沒有動。
+- `sanity.py` 的八項、`cargo fmt --check`、clippy 都過。
+
+**沒有試的**：macOS 和 Windows。

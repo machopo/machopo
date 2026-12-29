@@ -1331,8 +1331,7 @@ impl Harf<'_> {
         let synth_vars: SmallVec<[([u8; 4], u32); 4]> = font
             .synthesis
             .variation_settings()
-            .iter()
-            .map(|(tag, val)| (tag.to_be_bytes(), val.to_bits()))
+            .map(|(tag, val)| (tag.to_bytes(), val.to_bits()))
             .collect();
         let user_vars: SmallVec<[([u8; 4], u32); 4]> = self
             .variations
@@ -1355,8 +1354,7 @@ impl Harf<'_> {
             let synth = font
                 .synthesis
                 .variation_settings()
-                .iter()
-                .map(|(tag, val)| (harfrust::Tag::new(&tag.to_be_bytes()), *val));
+                .map(|(tag, val)| (harfrust::Tag::new(&tag.to_bytes()), val));
             let user = variations
                 .iter()
                 .map(|v| (harfrust::Tag::new(&v.tag), v.value));
@@ -2469,7 +2467,7 @@ fn merge_variations(
         None => out.push(gfx::FontVariation { tag, value }),
     };
     for (tag, value) in synthesis.variation_settings() {
-        set(tag.to_be_bytes(), *value);
+        set(tag.to_bytes(), value);
     }
     for v in user {
         set(v.tag, v.value);

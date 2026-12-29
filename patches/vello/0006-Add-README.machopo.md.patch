@@ -1,29 +1,29 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
-From: Wu Yu Wei <yuweiwu@pm.me>
-Date: Sat, 5 Dec 2026 12:41:47 +0900
+From: Wu <yuweiwu@pm.me>
+Date: Tue, 29 Dec 2026 21:49:57 +0900
 Subject: [PATCH] Add README.machopo.md
 
 ---
- README.machopo.md | 60 +++++++++++++++++++++++++++++++++++++++++++++++
- 1 file changed, 60 insertions(+)
+ README.machopo.md | 71 +++++++++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 71 insertions(+)
  create mode 100644 README.machopo.md
 
 diff --git a/README.machopo.md b/README.machopo.md
 new file mode 100644
-index 0000000000000000000000000000000000000000..646a329735108616b6414548d3a9569a64fb25b6
+index 0000000000000000000000000000000000000000..8a7d5fa02b46be3b14be215c4c616ab359b74263
 --- /dev/null
 +++ b/README.machopo.md
-@@ -0,0 +1,60 @@
+@@ -0,0 +1,71 @@
 +# vello (machopo's fork)
 +
 +| | |
 +| --- | --- |
 +| Upstream | https://github.com/linebender/vello (fetched by URL; no remote) |
 +| Fork | https://github.com/wusyong/vello (remote `origin`) |
-+| Branch | `machopo`, from upstream's `main` at `112736df24` (2026-11-10); the fork's `main` is upstream's, untouched |
-+| Version | 0.3.0 in `Cargo.toml` (`vello_cpu`, `vello_common`; `glifo` 0.4.0): v0.3.0's and the unreleased changes after it |
++| Branch | `machopo`, from upstream's `main` at `b14c41d435` (2026-12-21); the fork's `main` is upstream's, untouched |
++| Version | 0.5.0 in `Cargo.toml` (`vello_cpu`, `vello_common`, `vello_gpu`; `glifo` 0.6.0): the unreleased changes since those |
 +| License | Apache-2.0 OR MIT (`LICENSE-APACHE`, `LICENSE-MIT`) |
-+| Used by | machopo's `crates/raster` (`vello_cpu` and `glifo`: tiles and canvases drawn from machopo's display lists), by path |
++| Used by | machopo's `crates/raster` (`vello_cpu` and `glifo`: tiles and canvases drawn from machopo's display lists) and `crates/viz` (`vello_common`: how a blur is planned), as git dependencies pinned by `rev` |
 +
 +## Why a fork
 +
@@ -38,12 +38,19 @@ index 0000000000000000000000000000000000000000..646a329735108616b6414548d3a9569a
 +
 +The commits on `machopo` after upstream's, each a patch in machopo's
 +`patches/vello/` (`python3 scripts/ci.py patches vello` exports them;
-+`python3 scripts/ci.py third-party` checks that they give this branch):
++`python3 scripts/ci.py patches --check` checks that they give this branch):
 +
 +| Commit | What | Upstream |
 +| --- | --- | --- |
 +| Cull lines starting at the viewport right edge | In `vello_common/src/tile.rs`, cull `line_left_x >= tile_columns` (instead of `>`) and clamp the single-tile branch to `tile_columns - 1` (instead of `tile_columns + 1`) so lines starting at `x == viewport_width` cannot emit an out-of-bounds tile past `viewport_width` and underflow `clip.rs`'s `cur_strip_fill_area`. | To be sent |
++| vello_gpu: Pack filter data with a per-filter stride | A filter's parameters take only the room they need, which the next commit's larger ones build on. | Pull request 1765's first commit, open since 2026-07-24 |
++| sparse_strips: Add `ColorMatrix` filter | CSS's `grayscale()`, `invert()` and the like, in `vello_cpu` and `vello_gpu`. | Pull request 1765's second commit |
++| glifo: Skip the glyph atlas for rotated, skewed and stretched runs | Such a run drew the upright glyphs the atlas had. | Pull request 2155, open; its two commits as one, with three reference images made again on the newer main |
++| vello_gpu: Let callers configure how long glyphs stay in the atlas | `RenderSettings::with_glyph_cache_config`: with a render a tile, the 64 renders a glyph stays by default pass within a frame. | To be sent |
 +| Add README.machopo.md | This file. Always the last commit, and the only one that changes it, so that the others can go upstream as they are. | Fork only |
++
++A commit taken from a pull request keeps its author. When upstream merges
++it, or a later version of it, ours is dropped.
 +
 +Changes are marked with `machopo:` comments. A change meant for upstream
 +keeps Vello's `rust-version` (1.89), checked with that toolchain before it
@@ -53,13 +60,17 @@ index 0000000000000000000000000000000000000000..646a329735108616b6414548d3a9569a
 +## Tests
 +
 +```sh
-+cargo test -p vello_common -p vello_cpu -p glifo   # in this checkout
++cargo test -p vello_common -p vello_cpu -p vello_gpu -p glifo   # in this checkout
++cargo test -p vello_tests
 +```
 +
 +Upstream's snapshot tests (`vello_tests`) compare with images kept in Git
-+LFS: they need `git lfs pull` first.
++LFS: they need `git lfs pull` first. They draw with the GPU too: compare
++with what plain upstream gives on the same one, as some fail on some GPUs
++(with Mesa's lavapipe, `VK_DRIVER_FILES` set to its file, those we know of
++pass).
 +
-+and, in machopo, `cargo test -p raster` and the reftests and WPT of what
++Then, in machopo, `cargo test -p raster` and the reftests and WPT of what
 +the change touches.
 +
 +## Updating
@@ -71,6 +82,6 @@ index 0000000000000000000000000000000000000000..646a329735108616b6414548d3a9569a
 +2. Update the start and version above, and the table.
 +3. Push `machopo` (`--force-with-lease`); first tag the old tip
 +   (`machopo-<date>`) so that machopo's older pins can still be fetched.
-+4. In machopo: `third_party.toml`'s `rev` and `upstream_rev`, then
++4. In machopo: `Cargo.toml`'s `rev`s and `third_party.toml`'s `upstream_rev`, then
 +   `python3 scripts/ci.py patches vello`, in the same change; fix what the
 +   new API breaks in `crates/raster`, and go through the tests above.

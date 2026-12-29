@@ -3,11 +3,10 @@
 //!
 //! Each `PaintOp` is drawn on a `RenderContext`, one per raster thread,
 //! then rendered into the pixels. What Vello has no call for is made up
-//! here from what it has: filters it doesn't run and filters at a tile's
-//! edge (the layer drawn off to the side, in a context larger than the
-//! tile), a clip to a union of paths (a mask), shadows and blurs of any
-//! shape, patterns of records or with gaps. Each such place has a comment
-//! that begins `vello:`, saying what Vello lacks or does wrong.
+//! here from what it has: a clip to a union of paths (a mask), shadows and
+//! blurs of any shape (a layer with a blur), patterns of records or with
+//! gaps (drawn off to the side). Each such place has a comment that begins
+//! `vello:`, saying what Vello lacks or does wrong.
 
 #![expect(
     clippy::arithmetic_side_effects,
@@ -30,15 +29,16 @@ use compositor_paint::{
 use gfx::{
     Color, FillRule, FontData, ImageData, PathElement, PointF, RRectF, RectF, Size, WeakImageData,
 };
-use vello_cpu::filter_effects::{EdgeMode, Filter, FilterPrimitive};
+use vello_cpu::filter_effects::{EdgeMode, Filter, FilterGraph, FilterPrimitive};
 use vello_cpu::kurbo::{self, Affine, BezPath, Cap, Join, Point, Rect, Shape, Stroke};
 use vello_cpu::peniko::{
     self, Compose, Extend, Fill, Gradient, ImageAlphaType, ImageQuality, ImageSampler,
     InterpolationAlphaSpace, Mix,
 };
 use vello_cpu::{
-    Image, ImageSource, Mask, PixelMetadata, Pixmap, PixmapMut, RasterizerSettings, RenderContext,
-    Resources, TargetInit,
+    BlurredRoundedRect, BlurredRoundedRectDraw, Clip, DrawShape, FillDraw, Image, ImageSource,
+    Layer, Mask, MaskRef, Paint, PaintRef, PixelMetadata, Pixmap, PixmapMut, RasterizerSettings,
+    RenderContext, ResetOptions, Resources, StrokeDraw, TargetInit,
 };
 
 use crate::animation::AnimState;
@@ -993,7 +993,10 @@ pub(crate) fn playback(
     CONTEXT.with_borrow_mut(|slot| {
         let (context, resources) =
             slot.get_or_insert_with(|| (RenderContext::new(width, height), Resources::new()));
-        context.reset_and_resize(width, height);
+        context.reset_with(ResetOptions {
+            size: Some((width, height)),
+            shrink: false,
+        });
         let scale = params.contents_scale;
         let base = Affine::translate((
             -f64::from(params.content_rect.x),
@@ -1006,8 +1009,7 @@ pub(crate) fn playback(
         let mut player = Player::new(context, resources, cache, base);
         player.skip_uncached_images = options.skip_uncached_images;
         let all = list.ops();
-        let ops: Vec<&PaintOp> = ops.iter().map(|&op| &all[op]).collect();
-        player.play(&ops);
+        player.play(ops.iter().map(|&op| &all[op]));
         player.finish();
         let cpu_only = player.cpu_only;
         let skipped_images = player.skipped_images;
@@ -1037,12 +1039,14 @@ pub(crate) fn draw_into(list: &DisplayItemList, cache: &VelloCache, size: Size, 
     CONTEXT.with_borrow_mut(|slot| {
         let (context, resources) =
             slot.get_or_insert_with(|| (RenderContext::new(width, height), Resources::new()));
-        context.reset_and_resize(width, height);
+        context.reset_with(ResetOptions {
+            size: Some((width, height)),
+            shrink: false,
+        });
         let mut player = Player::new(context, resources, cache, Affine::IDENTITY);
         player.canvas = Some(pixels);
         player.seed_canvas();
-        let ops: Vec<&PaintOp> = list.ops().iter().collect();
-        player.play(&ops);
+        player.play(list.ops());
         player.finish();
     });
 }
@@ -1097,6 +1101,7 @@ fn settings(target_init: TargetInit) -> RasterizerSettings {
 /// `Restore` pops those, last first.
 struct Save {
     transform: Affine,
+    visible: Rect,
     pushed: Vec<Pushed>,
 }
 
@@ -1115,6 +1120,33 @@ enum Pushed {
     Layer,
 }
 
+/// What an op's flags draw with, as Vello takes it.
+struct Ink {
+    paint: Paint,
+    stroke: Stroke,
+    /// The coverage from which a pixel is drawn, where edges aren't smoothed.
+    threshold: Option<u8>,
+    /// What a pattern that doesn't repeat is cut to, in the current space.
+    decal: Option<BezPath>,
+}
+
+impl Ink {
+    fn new(paint: Paint) -> Self {
+        Self {
+            paint,
+            stroke: Stroke::default(),
+            threshold: None,
+            decal: None,
+        }
+    }
+}
+
+/// The coverage from which a pixel is drawn with `anti_alias`, as Vello
+/// takes it.
+fn threshold(anti_alias: bool) -> Option<u8> {
+    (!anti_alias).then_some(128)
+}
+
 struct Player<'a> {
     context: &'a mut RenderContext,
     resources: &'a mut Resources,
@@ -1123,14 +1155,13 @@ struct Player<'a> {
     base: Affine,
     /// The current matrix: Vello's layers and clips don't keep it.
     transform: Affine,
+    /// What is seen of what is drawn, in whole pixels: the context, and in
+    /// a layer with a filter what the filter takes in from past its edges.
+    visible: Rect,
     saves: Vec<Save>,
     /// How many clips in force are wholly outside the context: while any
     /// is, nothing is drawn.
     hidden: usize,
-    /// Whether the flags set for the op being drawn pushed a clip (a
-    /// pattern that draws nothing past its tile), which resetting them
-    /// pops.
-    decal: bool,
     /// A canvas's pixels, which what was drawn is rendered over at the
     /// end, and where pixels are written into them.
     canvas: Option<&'a mut [u8]>,
@@ -1430,123 +1461,101 @@ fn cropped(pixmap: &Arc<Pixmap>, src: RectF) -> Option<(Arc<Pixmap>, RectF)> {
 }
 
 /// `pixmap` as a paint, each pixel where it is (not smoothed, not repeated).
-fn pixmap_paint(pixmap: Pixmap, alpha: f32) -> Image {
+fn pixmap_paint(pixmap: Pixmap) -> Image {
     Image {
         image: ImageSource::Pixmap(Arc::new(pixmap)),
         sampler: ImageSampler {
             x_extend: Extend::Pad,
             y_extend: Extend::Pad,
             quality: ImageQuality::Low,
-            alpha,
+            alpha: 1.0,
         },
     }
 }
 
-/// The pixels a context is enlarged by on each side for what reaches
-/// `reach` device pixels past a tile; no more than a tile's side or so.
-fn pad_for(reach: f64) -> u16 {
-    clamp_ceil::<u16>(reach.max(0.0) + 1.0).min(1024)
-}
+/// How far past the context's edges, in its pixels, filters take in what
+/// is drawn. A layer's pixmap may be larger than the context by this on
+/// every side, and a page asks for any blur, shadow's offset and number of
+/// them one in another. The largest blur fits.
+const MOST_REACH: f64 = 2048.0;
 
-/// `pixmap` through `filter`, which is in a space `to_device` maps to the
-/// pixmap's: the filters Vello runs on a layer of its own, a color matrix
-/// here, a chain one after the other.
-fn filtered(cache: &VelloCache, pixmap: Pixmap, filter: &ImageFilter, to_device: Affine) -> Pixmap {
-    let scale = scale_of(to_device);
-    let sigma = |sigma: f32| (f64::from(sigma) * scale).min(f64::from(MAX_BLUR_SIGMA));
-    #[expect(
-        clippy::cast_possible_truncation,
-        reason = "a sigma at most MAX_BLUR_SIGMA; an offset in device pixels, which `as` \
-                  saturates if an f32 can't hold it"
-    )]
-    let primitive = match filter {
-        // vello: no color matrix filter (linebender/vello#1296; it panics
-        // on one); done on the
-        // layer's pixels here.
-        ImageFilter::ColorMatrix(matrix) => {
-            let (width, height) = (pixmap.width(), pixmap.height());
-            let mut pixels = pixmap.take_rgba8(ImageAlphaType::AlphaPremultiplied);
-            color_matrix(&mut pixels, matrix);
-            return premultiplied_pixmap(pixels, width, height);
-        }
-        // vello: no filter of several primitives (linebender/vello#1296;
-        // it panics on one); each is run on the last one's pixels.
-        ImageFilter::Chain(filters) => {
-            return filters.iter().fold(pixmap, |pixmap, filter| {
-                filtered(cache, pixmap, filter, to_device)
-            });
-        }
-        ImageFilter::Blur { sigma: s } => {
-            FilterPrimitive::gaussian_blur(sigma(*s) as f32, EdgeMode::None)
-        }
-        ImageFilter::DropShadow {
-            offset,
-            sigma: s,
-            color: c,
-            shadow_only,
-        } => {
-            // The offset is a vector: turned and scaled, not moved.
-            let [a, b, c2, d, ..] = to_device.as_coeffs();
-            let (x, y) = (f64::from(offset.0), f64::from(offset.1));
-            let dx = (a * x + c2 * y) as f32;
-            let dy = (b * x + d * y) as f32;
-            let std_deviation = sigma(*s) as f32;
-            if *shadow_only {
-                FilterPrimitive::DropShadowOnly {
-                    dx,
-                    dy,
-                    std_deviation,
-                    color: color(*c),
-                    edge_mode: EdgeMode::None,
+/// `filter`, which is in a space `to_device` maps to the context's, as
+/// Vello takes it, in the context's; `None` if it changes nothing. It
+/// reaches no farther than `left`: a blur is made smaller, a shadow from
+/// farther away left out.
+fn vello_filter(filter: &ImageFilter, to_device: Affine, left: f64) -> Option<Filter> {
+    fn add(graph: &mut FilterGraph, filter: &ImageFilter, to_device: Affine, left: &mut f64) {
+        let blur = |sigma: f32, left: &mut f64| {
+            let sigma = (f64::from(sigma) * scale_of(to_device))
+                .min(f64::from(MAX_BLUR_SIGMA))
+                .clamp(0.0, *left / 3.0);
+            *left -= sigma * 3.0;
+            f32_from_f64(sigma)
+        };
+        let primitive = match filter {
+            ImageFilter::ColorMatrix(matrix) => FilterPrimitive::ColorMatrix { matrix: *matrix },
+            ImageFilter::Chain(filters) => {
+                for filter in filters.iter() {
+                    add(graph, filter, to_device, left);
                 }
-            } else {
-                FilterPrimitive::DropShadow {
-                    dx,
-                    dy,
-                    std_deviation,
-                    color: color(*c),
-                    edge_mode: EdgeMode::None,
+                return;
+            }
+            ImageFilter::Blur { sigma } => {
+                let sigma = blur(*sigma, left);
+                if sigma == 0.0 {
+                    return;
+                }
+                FilterPrimitive::gaussian_blur(sigma, EdgeMode::None)
+            }
+            ImageFilter::DropShadow {
+                offset,
+                sigma,
+                color: c,
+                shadow_only,
+            } => {
+                // The offset is a vector: turned and scaled, not moved.
+                let [a, b, c2, d, ..] = to_device.as_coeffs();
+                let (x, y) = (f64::from(offset.0), f64::from(offset.1));
+                let (dx, dy) = (a * x + c2 * y, b * x + d * y);
+                let std_deviation = blur(*sigma, left);
+                let (color, edge_mode) = (color(*c), EdgeMode::None);
+                let away = dx.abs().max(dy.abs());
+                if away > *left {
+                    if !shadow_only {
+                        return;
+                    }
+                    // Nothing but the shadow is drawn, and it isn't.
+                    FilterPrimitive::ColorMatrix { matrix: [0.0; 20] }
+                } else {
+                    *left -= away;
+                    let (dx, dy) = (f32_from_f64(dx), f32_from_f64(dy));
+                    if *shadow_only {
+                        FilterPrimitive::DropShadowOnly {
+                            dx,
+                            dy,
+                            std_deviation,
+                            color,
+                            edge_mode,
+                        }
+                    } else {
+                        FilterPrimitive::DropShadow {
+                            dx,
+                            dy,
+                            std_deviation,
+                            color,
+                            edge_mode,
+                        }
+                    }
                 }
             }
-        }
-    };
-    let (width, height) = (pixmap.width(), pixmap.height());
-    render_pixmap(cache, width, height, Affine::IDENTITY, |player| {
-        player
-            .context
-            .push_filter_layer(Filter::from_primitive(primitive));
-        player.context.set_paint(pixmap_paint(pixmap, 1.0));
-        player
-            .context
-            .fill_rect(&Rect::new(0.0, 0.0, f64::from(width), f64::from(height)));
-        player.context.pop_layer();
-    })
-}
-
-/// Premultiplied RGBA8 `pixels` through a 4 × 5 color matrix, as Skia's
-/// matrix color filter: each color not premultiplied, from 0 to 1, the
-/// last column added, the result kept in 0 to 1 and premultiplied again.
-fn color_matrix(pixels: &mut [u8], m: &[f32; 20]) {
-    for pixel in pixels.as_chunks_mut::<4>().0 {
-        let alpha = f32::from(pixel[3]) / 255.0;
-        let unpremultiplied = |channel: u8| {
-            if alpha > 0.0 {
-                (f32::from(channel) / 255.0 / alpha).min(1.0)
-            } else {
-                0.0
-            }
         };
-        let [r, g, b] = [pixel[0], pixel[1], pixel[2]].map(unpremultiplied);
-        let row = |i: usize| {
-            (m[i] * r + m[i + 1] * g + m[i + 2] * b + m[i + 3] * alpha + m[i + 4]).clamp(0.0, 1.0)
-        };
-        let out = [row(0), row(5), row(10), row(15)];
-        let byte = |value: f32| saturated_cast::<u8, _>((value * 255.0).round());
-        pixel[0] = byte(out[0] * out[3]);
-        pixel[1] = byte(out[1] * out[3]);
-        pixel[2] = byte(out[2] * out[3]);
-        pixel[3] = byte(out[3]);
+        graph.add(primitive, None);
     }
+    let mut graph = FilterGraph::new();
+    add(&mut graph, filter, to_device, &mut left.max(0.0));
+    (!graph.primitives().is_empty()).then(|| Filter {
+        graph: Arc::new(graph),
+    })
 }
 
 /// The flags an op is drawn with, if it has any to blur it by.
@@ -1578,28 +1587,6 @@ fn mask_blur(op: &PaintOp) -> Option<f32> {
     (flags.blur > 0.0).then_some(flags.blur)
 }
 
-/// How many of `ops` are inside the layer (or save) that the op before
-/// them opened: up to its `Restore`, which is the next op if there is one
-/// (a tile's ops may stop short of it).
-fn inside(ops: &[&PaintOp]) -> usize {
-    let mut depth = 0usize;
-    for (index, op) in ops.iter().enumerate() {
-        match op {
-            PaintOp::Save | PaintOp::SaveLayer { .. } | PaintOp::SaveLayerAlpha { .. } => {
-                depth = depth.saturating_add(1);
-            }
-            PaintOp::Restore => {
-                if depth == 0 {
-                    return index;
-                }
-                depth = depth.saturating_sub(1);
-            }
-            _ => {}
-        }
-    }
-    ops.len()
-}
-
 impl<'a> Player<'a> {
     fn new(
         context: &'a mut RenderContext,
@@ -1607,19 +1594,25 @@ impl<'a> Player<'a> {
         cache: &'a VelloCache,
         transform: Affine,
     ) -> Self {
-        context.set_transform(transform);
+        let visible = Rect::new(
+            0.0,
+            0.0,
+            f64::from(context.width()),
+            f64::from(context.height()),
+        );
         Self {
             context,
             resources,
             cache,
             base: transform,
             transform,
+            visible,
             saves: vec![Save {
                 transform,
+                visible,
                 pushed: Vec::new(),
             }],
             hidden: 0,
-            decal: false,
             canvas: None,
             cpu_only: CpuOnly::default(),
             skip_uncached_images: false,
@@ -1649,35 +1642,31 @@ impl<'a> Player<'a> {
         (self.context.width(), self.context.height())
     }
 
-    fn bounds(&self) -> Rect {
-        let (width, height) = self.size();
-        Rect::new(0.0, 0.0, f64::from(width), f64::from(height))
-    }
-
-    fn set_transform(&mut self, transform: Affine) {
-        self.transform = transform;
-        self.context.set_transform(transform);
-    }
-
     fn top(&mut self) -> &mut Save {
         self.saves.last_mut().expect("the first save stays")
     }
 
     /// Pushes a clip on the context as the op that asked for it has it.
-    fn push_clip_now(&mut self, path: &BezPath, fill: Fill, anti_alias: bool) {
-        self.context.set_fill_rule(fill);
-        self.context
-            .set_aliasing_threshold((!anti_alias).then_some(128));
-        self.context.push_clip_path(path);
-        self.context.set_aliasing_threshold(None);
-        self.context.set_fill_rule(Fill::NonZero);
+    fn push_clip_now(
+        &mut self,
+        path: &BezPath,
+        transform: Affine,
+        fill_rule: Fill,
+        anti_alias: bool,
+    ) {
+        let clip = Clip {
+            shape: path.into(),
+            fill_rule,
+            aliasing_threshold: threshold(anti_alias),
+        };
+        self.context.push_clip(clip, transform);
     }
 
-    /// Whether anything of `path`, in the current space, is inside the
-    /// context. What isn't doesn't go to Vello: it shows nothing.
+    /// Whether anything of `path`, in the current space, is seen. What
+    /// isn't doesn't go to Vello: it shows nothing.
     fn shows(&self, path: &BezPath) -> bool {
         let seen = self.transform.transform_rect_bbox(path.bounding_box());
-        let bounds = self.bounds();
+        let bounds = self.visible;
         seen.x0 < bounds.x1 && seen.x1 > bounds.x0 && seen.y0 < bounds.y1 && seen.y1 > bounds.y0
     }
 
@@ -1688,8 +1677,8 @@ impl<'a> Player<'a> {
             self.top().pushed.push(Pushed::Hidden);
             return;
         }
-        self.push_clip_now(&path, fill, anti_alias);
         let transform = self.transform;
+        self.push_clip_now(&path, transform, fill, anti_alias);
         self.top().pushed.push(Pushed::Clip {
             path,
             transform,
@@ -1709,6 +1698,7 @@ impl<'a> Player<'a> {
     fn save(&mut self) {
         self.saves.push(Save {
             transform: self.transform,
+            visible: self.visible,
             pushed: Vec::new(),
         });
     }
@@ -1723,7 +1713,8 @@ impl<'a> Player<'a> {
         for pushed in save.pushed.iter().rev() {
             self.pop(pushed);
         }
-        self.set_transform(save.transform);
+        self.transform = save.transform;
+        self.visible = save.visible;
     }
 
     /// Pops what is left, and for a canvas renders over its pixels.
@@ -1750,12 +1741,8 @@ impl<'a> Player<'a> {
             return;
         };
         let pixmap = premultiplied_pixmap(pixels.to_vec(), width, height);
-        let bounds = self.bounds();
-        self.context.set_transform(Affine::IDENTITY);
-        self.context.set_paint_transform(Affine::IDENTITY);
-        self.context.set_paint(pixmap_paint(pixmap, 1.0));
-        self.context.fill_rect(&bounds);
-        self.context.set_transform(self.transform);
+        let image = pixmap_paint(pixmap);
+        self.context.fill(FillDraw::new(self.visible, &image));
     }
 
     /// Renders what was drawn so far (the canvas's pixels first) as the
@@ -1830,79 +1817,30 @@ impl<'a> Player<'a> {
                     anti_alias,
                 } = pushed
                 {
-                    self.context.set_transform(*transform);
-                    self.push_clip_now(path, *fill, *anti_alias);
+                    self.push_clip_now(path, *transform, *fill, *anti_alias);
                 }
             }
         }
         self.saves = saves;
-        self.context.set_transform(self.transform);
     }
 
-    /// `draw` drawn off to the side, in this context's space, on a context
-    /// `pad` larger on every side (what reaches into the tile from past
-    /// its edge is there to filter).
-    fn offscreen(&mut self, pad: u16, draw: impl FnOnce(&mut Player<'_>)) -> Option<Pixmap> {
-        let (width, height) = self.size();
-        let grown = |side: u16| side.checked_add(pad.checked_mul(2)?);
-        let shift = Affine::translate((f64::from(pad), f64::from(pad)));
-        let base = shift * self.base;
-        let transform = shift * self.transform;
-        // What is drawn there is drawn here, as far as what a GPU could
-        // draw goes.
-        let mut inside = CpuOnly::default();
-        let mut inside_skipped = Vec::new();
-        let skip_uncached = self.skip_uncached_images;
-        let pixmap = render_pixmap(self.cache, grown(width)?, grown(height)?, base, |player| {
-            player.skip_uncached_images = skip_uncached;
-            player.set_transform(transform);
-            draw(player);
-            inside = player.cpu_only;
-            inside_skipped = std::mem::take(&mut player.skipped_images);
-        });
-        self.cpu_only.add(inside);
-        self.merge_skipped_images(inside_skipped);
-        Some(pixmap)
-    }
-
-    /// `pixmap`, which `offscreen` made with `pad`, drawn where it was
-    /// drawn from, with `alpha` and `blend`.
-    fn composite(&mut self, pixmap: Pixmap, pad: u16, alpha: f32, blend: peniko::BlendMode) {
-        let transform = self.transform;
-        let bounds = self.bounds();
-        self.context.set_transform(Affine::IDENTITY);
-        self.context.set_paint(pixmap_paint(pixmap, alpha));
-        self.context
-            .set_paint_transform(Affine::translate((-f64::from(pad), -f64::from(pad))));
-        self.context.set_blend_mode(blend);
-        self.context.fill_rect(&bounds);
-        self.reset_flags();
-        self.context.set_transform(transform);
-    }
-
-    /// Sets the context up to draw with `flags` (but their blur, which
-    /// `draw` sees to); false if they draw nothing.
-    fn set_flags(&mut self, flags: &PaintFlags) -> bool {
-        self.context.set_paint_transform(Affine::IDENTITY);
+    /// What `flags` (but their blur, which `draw` sees to) draw with;
+    /// `None` if they draw nothing.
+    fn ink(&mut self, flags: &PaintFlags) -> Option<Ink> {
         // A shader takes the color's place, but not its alpha's (a
         // canvas's `globalAlpha` over a gradient or a pattern).
         let alpha = f32::from(flags.color.a) / 255.0;
-        match flags.shader.as_deref() {
-            None => self.context.set_paint(color(flags.color)),
-            Some(PaintShader::Empty) => return false,
-            Some(PaintShader::Gradient(shader)) => {
-                self.context
-                    .set_paint(gradient(shader).multiply_alpha(alpha));
-                self.context.set_paint_transform(affine(&shader.transform));
-            }
-            Some(PaintShader::Tiled(tiled)) => {
-                if !self.set_tiled(tiled, alpha) {
-                    return false;
-                }
-            }
-        }
+        let mut ink = match flags.shader.as_deref() {
+            None => Ink::new(color(flags.color).into()),
+            Some(PaintShader::Empty) => return None,
+            Some(PaintShader::Gradient(shader)) => Ink::new(
+                Paint::from(gradient(shader).multiply_alpha(alpha))
+                    .with_transform(affine(&shader.transform)),
+            ),
+            Some(PaintShader::Tiled(tiled)) => self.tiled(tiled, alpha)?,
+        };
         if let PaintStyle::Stroke { width } = flags.style {
-            let mut stroke = Stroke::new(f64::from(width))
+            ink.stroke = Stroke::new(f64::from(width))
                 .with_caps(match flags.cap {
                     LineCap::Butt => Cap::Butt,
                     LineCap::Round => Cap::Round,
@@ -1915,7 +1853,7 @@ impl<'a> Player<'a> {
                 })
                 .with_miter_limit(f64::from(flags.miter_limit));
             if let Some(dash) = &flags.dash {
-                stroke = stroke.with_dashes(
+                ink.stroke = ink.stroke.with_dashes(
                     f64::from(dash.phase()),
                     // A dash of no length is a dot under a round or
                     // square cap (Skia's); kurbo drops it, so it gets a
@@ -1923,12 +1861,10 @@ impl<'a> Player<'a> {
                     dash.intervals().iter().map(|&i| f64::from(i).max(1e-3)),
                 );
             }
-            self.context.set_stroke(stroke);
         }
-        self.context.set_blend_mode(blend_mode(flags.blend_mode));
-        self.context
-            .set_aliasing_threshold((!flags.anti_alias).then_some(128));
-        true
+        ink.paint.blend_mode = blend_mode(flags.blend_mode);
+        ink.threshold = threshold(flags.anti_alias);
+        Some(ink)
     }
 
     /// A pattern as the paint. An image, or a gradient that isn't seen to
@@ -1938,12 +1874,12 @@ impl<'a> Player<'a> {
     ///
     /// vello: no pattern of a recording, none with gaps between its tiles
     /// or that stops after one tile along an axis.
-    fn set_tiled(&mut self, tiled: &TiledShader, alpha: f32) -> bool {
+    fn tiled(&mut self, tiled: &TiledShader, alpha: f32) -> Option<Ink> {
         let tile = Affine::translate((f64::from(tiled.tile.x), f64::from(tiled.tile.y)));
         let local = affine(&tiled.transform);
         let extend = |repeat| if repeat { Extend::Repeat } else { Extend::Pad };
         let gaps = tiled.spacing.width != 0.0 || tiled.spacing.height != 0.0;
-        match &tiled.image {
+        let paint = match &tiled.image {
             ShaderImage::Image(data) if !gaps => {
                 let target =
                     tiled_image_mipmap_target(self.transform, local, tiled.tile, tiled.filter);
@@ -1952,25 +1888,21 @@ impl<'a> Player<'a> {
                     && !self.cache.is_image_ready(data, target)
                 {
                     self.record_skipped_image(data, target);
-                    return false;
+                    return None;
                 }
-                let Some(whole) = self.cache.image(data) else {
-                    return false;
-                };
+                let whole = self.cache.image(data)?;
                 self.cpu_only.images = true;
                 let seen = axis_scales(self.transform * local);
                 let seen = (
                     seen.0 * f64::from(tiled.tile.width) / f64::from(whole.width()),
                     seen.1 * f64::from(tiled.tile.height) / f64::from(whole.height()),
                 );
-                let Some((pixmap, _)) = self.cache.image_at(data, tiled.filter, seen) else {
-                    return false;
-                };
+                let (pixmap, _) = self.cache.image_at(data, tiled.filter, seen)?;
                 let scale = Affine::scale_non_uniform(
                     f64::from(tiled.tile.width) / f64::from(pixmap.width()),
                     f64::from(tiled.tile.height) / f64::from(pixmap.height()),
                 );
-                self.context.set_paint(Image {
+                Paint::from(Image {
                     image: ImageSource::Pixmap(pixmap),
                     sampler: ImageSampler {
                         x_extend: extend(tiled.repeat_x),
@@ -1978,14 +1910,12 @@ impl<'a> Player<'a> {
                         quality: quality(tiled.filter),
                         alpha,
                     },
-                });
-                self.context.set_paint_transform(local * tile * scale);
+                })
+                .with_transform(local * tile * scale)
             }
             ShaderImage::Gradient(shader) if !gaps && !tiled.repeat_x && !tiled.repeat_y => {
-                self.context
-                    .set_paint(gradient(shader).multiply_alpha(alpha));
-                self.context
-                    .set_paint_transform(local * tile * affine(&shader.transform));
+                Paint::from(gradient(shader).multiply_alpha(alpha))
+                    .with_transform(local * tile * affine(&shader.transform))
             }
             image => {
                 if let ShaderImage::Image(data) = image {
@@ -1996,7 +1926,7 @@ impl<'a> Player<'a> {
                         && !self.cache.is_image_ready(data, target)
                     {
                         self.record_skipped_image(data, target);
-                        return false;
+                        return None;
                     }
                 }
                 let cell = (
@@ -2004,7 +1934,7 @@ impl<'a> Player<'a> {
                     f64::from(tiled.tile.height) + f64::from(tiled.spacing.height),
                 );
                 if !(cell.0 > 0.0 && cell.1 > 0.0) {
-                    return false;
+                    return None;
                 }
                 let [a, b, c, d, ..] = (self.transform * local).as_coeffs();
                 let seen = ((a * a + b * b).sqrt(), (c * c + d * d).sqrt());
@@ -2032,12 +1962,13 @@ impl<'a> Player<'a> {
                                 flags: None,
                             }),
                             ShaderImage::Gradient(shader) => {
-                                player.context.set_paint(gradient(shader));
-                                player
-                                    .context
-                                    .set_paint_transform(affine(&shader.transform));
-                                player.context.fill_rect(&rect(content));
-                                player.reset_flags();
+                                let gradient = gradient(shader);
+                                let paint = PaintRef::from(&gradient)
+                                    .with_transform(affine(&shader.transform));
+                                player.context.fill(
+                                    FillDraw::new(rect(content), paint)
+                                        .with_transform(player.transform),
+                                );
                             }
                             ShaderImage::Record { record, size } => {
                                 player.draw(&PaintOp::DrawRecord {
@@ -2051,7 +1982,7 @@ impl<'a> Player<'a> {
                     },
                 );
                 self.merge_skipped_images(pattern_skipped);
-                self.context.set_paint(Image {
+                Paint::from(Image {
                     image: ImageSource::Pixmap(Arc::new(pixmap)),
                     sampler: ImageSampler {
                         x_extend: extend(tiled.repeat_x),
@@ -2059,12 +1990,13 @@ impl<'a> Player<'a> {
                         quality: ImageQuality::Medium,
                         alpha,
                     },
-                });
-                self.context.set_paint_transform(
+                })
+                .with_transform(
                     local * tile * Affine::scale_non_uniform(1.0 / scale.0, 1.0 / scale.1),
-                );
+                )
             }
-        }
+        };
+        let mut ink = Ink::new(paint);
         // Nothing past the tile on an axis it doesn't repeat on.
         if tiled.decal && (!tiled.repeat_x || !tiled.repeat_y) {
             const FAR: f64 = 1e7;
@@ -2075,111 +2007,116 @@ impl<'a> Player<'a> {
                 if tiled.repeat_x { FAR } else { t.x1 },
                 if tiled.repeat_y { FAR } else { t.y1 },
             );
-            self.context.push_clip_path(&(local * seen.to_path(0.1)));
-            self.decal = true;
+            ink.decal = Some(local * seen.to_path(0.1));
         }
-        true
+        Some(ink)
     }
 
-    fn reset_flags(&mut self) {
-        if std::mem::take(&mut self.decal) {
+    /// `shape` filled or stroked as `flags` say.
+    fn draw_shape<'s>(
+        &mut self,
+        shape: impl Into<DrawShape<'s>>,
+        fill_rule: Fill,
+        flags: &PaintFlags,
+    ) {
+        let Some(ink) = self.ink(flags) else {
+            return;
+        };
+        self.within(ink.decal.as_ref(), |player| match flags.style {
+            PaintStyle::Fill => player.context.fill(FillDraw {
+                shape: shape.into(),
+                paint: (&ink.paint).into(),
+                transform: player.transform,
+                fill_rule,
+                aliasing_threshold: ink.threshold,
+                mask: None,
+            }),
+            PaintStyle::Stroke { .. } => player.context.stroke(StrokeDraw {
+                shape: shape.into(),
+                stroke: &ink.stroke,
+                paint: (&ink.paint).into(),
+                transform: player.transform,
+                aliasing_threshold: ink.threshold,
+                mask: None,
+            }),
+        });
+    }
+
+    /// `draw`, cut to `clip` (in the current space) if there is one.
+    fn within(&mut self, clip: Option<&BezPath>, draw: impl FnOnce(&mut Self)) {
+        if let Some(clip) = clip {
+            self.context.push_clip(clip, self.transform);
+        }
+        draw(self);
+        if clip.is_some() {
             self.context.pop_clip();
         }
-        self.context.set_blend_mode(peniko::BlendMode::default());
-        self.context.set_aliasing_threshold(None);
-        self.context.set_paint_transform(Affine::IDENTITY);
-        self.context.set_fill_rule(Fill::NonZero);
     }
 
-    fn draw_path(&mut self, path: &BezPath, fill: Fill, flags: &PaintFlags) {
-        if !self.set_flags(flags) {
-            return;
-        }
-        match flags.style {
-            PaintStyle::Fill => {
-                self.context.set_fill_rule(fill);
-                self.context.fill_path(path);
-            }
-            PaintStyle::Stroke { .. } => self.context.stroke_path(path),
-        }
-        self.reset_flags();
-    }
-
-    /// Plays `ops`, which may be a part of a list (a tile's): a layer with
-    /// a filter takes the ops up to its `Restore` with it.
-    fn play(&mut self, ops: &[&PaintOp]) {
-        let mut index = 0;
-        while let Some(&op) = ops.get(index) {
-            index += 1;
-            match op {
-                PaintOp::SaveLayer { bounds, flags } if flags.image_filter.is_some() => {
-                    let body = &ops[index..];
-                    let body = &body[..inside(body)];
-                    index += body.len() + 1;
-                    let filter = flags.image_filter.as_ref().expect("checked");
-                    self.filter_layer(*bounds, flags.alpha, flags.blend_mode, filter, body);
-                }
-                op => self.draw(op),
-            }
+    /// Plays `ops`, which may be a part of a list (a tile's).
+    fn play<'o>(&mut self, ops: impl IntoIterator<Item = &'o PaintOp>) {
+        for op in ops {
+            self.draw(op);
         }
     }
 
-    /// A layer with a filter: its ops drawn off to the side with room for
-    /// what the filter reaches, filtered, and drawn back.
-    ///
-    /// vello: a filter layer sees only what is inside the context, so a
-    /// blur at a tile's edge would miss what the next tile has.
-    fn filter_layer(
-        &mut self,
-        bounds: Option<RectF>,
-        alpha: f32,
-        blend: BlendMode,
-        filter: &ImageFilter,
-        body: &[&PaintOp],
-    ) {
+    /// Opens a layer, up to the `Restore` of the save it makes, that is
+    /// put through `filter` (in the current space) and then put back with
+    /// `alpha` and `blend`.
+    fn save_filter_layer(&mut self, filter: &ImageFilter, alpha: f32, blend: peniko::BlendMode) {
+        self.save();
         if self.hidden > 0 {
             return;
         }
-        match filter {
-            ImageFilter::Blur { .. } | ImageFilter::DropShadow { .. } => self.cpu_only.blurs = true,
-            _ => self.cpu_only.filters = true,
+        let visible = self.visible;
+        let (width, height) = self.size();
+        let past = [
+            -visible.x0,
+            -visible.y0,
+            visible.x1 - f64::from(width),
+            visible.y1 - f64::from(height),
+        ];
+        let left = MOST_REACH - past.into_iter().fold(0.0, f64::max);
+        let filter = vello_filter(filter, self.transform, left);
+        if let Some(filter) = &filter {
+            // As Vello has it, which rounds each side up to its tiles.
+            const TILE: f64 = 4.0;
+            let taken = filter.source_expansion(&Affine::IDENTITY);
+            let out = |side: f64| (side / TILE).ceil() * TILE;
+            self.visible = Rect::new(
+                visible.x0 - out(-taken.x0),
+                visible.y0 - out(-taken.y0),
+                visible.x1 + out(taken.x1),
+                visible.y1 + out(taken.y1),
+            );
         }
-        let to_device = self.transform;
-        let pad = pad_for(f64::from(filter.reach()) * scale_of(to_device));
-        let Some(pixmap) = self.offscreen(pad, |player| {
-            if let Some(bounds) = bounds {
-                player.push_clip(rect(bounds).to_path(0.1), Fill::NonZero, true);
-            }
-            player.play(body);
-        }) else {
-            skipped("SaveLayer: a filter's layer too large");
-            return;
+        let layer = Layer {
+            blend_mode: blend,
+            opacity: alpha,
+            filter,
+            ..Layer::default()
         };
-        let pixmap = filtered(self.cache, pixmap, filter, to_device);
-        self.composite(pixmap, pad, alpha, blend_mode(blend));
+        // The filter is in the context's space already.
+        self.context.push_layer(layer, Affine::IDENTITY);
+        self.top().pushed.push(Pushed::Layer);
     }
 
-    /// `op`, whose flags blur it by `sigma`: drawn sharp off to the side,
-    /// blurred, and drawn back with its blend mode.
+    /// `op`, whose flags blur it by `sigma`: drawn sharp on a layer that
+    /// is blurred, and put back with its blend mode.
     ///
     /// vello: no blur on a paint (Skia's mask filter), only of a rounded
     /// rect of one radius.
     fn draw_blurred(&mut self, op: &PaintOp, sigma: f32) {
-        self.cpu_only.blurs = true;
         let mut sharp = op.clone();
         let Some(flags) = flags_mut(&mut sharp) else {
             return;
         };
         let blend = std::mem::replace(&mut flags.blend_mode, BlendMode::SrcOver);
         flags.blur = 0.0;
-        let to_device = self.transform;
-        let pad = pad_for(f64::from(sigma) * 3.0 * scale_of(to_device));
-        let Some(pixmap) = self.offscreen(pad, |player| player.draw(&sharp)) else {
-            skipped("a mask blur's layer too large");
-            return;
-        };
-        let pixmap = filtered(self.cache, pixmap, &ImageFilter::Blur { sigma }, to_device);
-        self.composite(pixmap, pad, 1.0, blend_mode(blend));
+        let blur = ImageFilter::Blur { sigma };
+        self.save_filter_layer(&blur, 1.0, blend_mode(blend));
+        self.draw(&sharp);
+        self.restore();
     }
 
     fn draw(&mut self, op: &PaintOp) {
@@ -2217,15 +2154,13 @@ impl<'a> Player<'a> {
             PaintOp::Save => self.save(),
             PaintOp::Restore => self.restore(),
             PaintOp::Translate { dx, dy } => {
-                self.set_transform(
-                    self.transform * Affine::translate((f64::from(*dx), f64::from(*dy))),
-                );
+                self.transform *= Affine::translate((f64::from(*dx), f64::from(*dy)));
             }
             PaintOp::Concat { transform } => {
-                self.set_transform(self.transform * affine(transform));
+                self.transform *= affine(transform);
             }
             PaintOp::SetMatrix { transform } => {
-                self.set_transform(self.base * affine(transform));
+                self.transform = self.base * affine(transform);
             }
             PaintOp::ClipRect {
                 rect: r,
@@ -2242,73 +2177,64 @@ impl<'a> Player<'a> {
             PaintOp::ClipPath { path, anti_alias } => {
                 self.push_clip(bez_path(path), fill_rule(path), *anti_alias);
             }
-            // vello: no union of paths. Each is filled into a mask the
-            // size of the context, and what follows is drawn through it.
-            // None is an empty mask, which clips everything away.
+            // vello: no union of paths. Each is filled into a mask of what
+            // is seen, and what follows is drawn through it. None is an
+            // empty mask, which clips everything away.
             PaintOp::ClipPaths { paths, anti_alias } => {
                 self.cpu_only.masks = true;
-                let (width, height) = self.size();
-                let transform = self.transform;
+                let seen = self.visible;
+                let (width, height) = (clamp_ceil(seen.width()), clamp_ceil(seen.height()));
+                let transform = Affine::translate((-seen.x0, -seen.y0)) * self.transform;
                 let anti_alias = *anti_alias;
                 let mask = render_pixmap(self.cache, width, height, transform, |player| {
                     for path in paths {
-                        player.context.set_paint(peniko::Color::WHITE);
-                        player.context.set_fill_rule(fill_rule(path));
-                        player
-                            .context
-                            .set_aliasing_threshold((!anti_alias).then_some(128));
-                        player.context.fill_path(&bez_path(path));
-                        player.reset_flags();
+                        player.context.fill(FillDraw {
+                            transform,
+                            fill_rule: fill_rule(path),
+                            aliasing_threshold: threshold(anti_alias),
+                            ..FillDraw::new(&bez_path(path), peniko::Color::WHITE)
+                        });
                     }
                 });
-                self.context.push_mask_layer(Mask::new_alpha(&mask));
+                let mask = Mask::new_alpha(&mask);
+                let mask =
+                    MaskRef::new(&mask).with_offset(clamp_round(seen.x0), clamp_round(seen.y0));
+                self.context
+                    .push_layer(Layer::default().with_mask(mask), Affine::IDENTITY);
                 self.top().pushed.push(Pushed::Layer);
             }
             PaintOp::SaveLayerAlpha { bounds, alpha } => {
                 self.save_layer(*bounds, *alpha, None);
             }
-            // One with a filter is `play`'s; here (an op drawn alone) its
-            // filter has no ops to take.
             PaintOp::SaveLayer { bounds, flags } => {
-                if flags.image_filter.is_some() {
-                    skipped("SaveLayer: a filter outside a list");
+                let blend = blend_mode(flags.blend_mode);
+                if let Some(filter) = &flags.image_filter {
+                    self.save_filter_layer(filter, flags.alpha, blend);
+                    if let Some(bounds) = bounds {
+                        self.push_clip(rect(*bounds).to_path(0.1), Fill::NonZero, true);
+                    }
+                } else {
+                    self.save_layer(*bounds, flags.alpha, Some(blend));
                 }
-                self.save_layer(*bounds, flags.alpha, Some(blend_mode(flags.blend_mode)));
             }
             PaintOp::DrawColor {
                 color: c,
                 blend_mode: mode,
             } => {
-                let transform = self.transform;
-                let bounds = self.bounds();
-                self.context.set_transform(Affine::IDENTITY);
-                self.context.set_paint_transform(Affine::IDENTITY);
-                self.context.set_paint(color(*c));
-                self.context.set_blend_mode(blend_mode(*mode));
-                self.context.fill_rect(&bounds);
-                self.reset_flags();
-                self.context.set_transform(transform);
+                let paint = PaintRef::from(color(*c)).with_blend_mode(blend_mode(*mode));
+                self.context.fill(FillDraw::new(self.visible, paint));
             }
             PaintOp::DrawRect { rect: r, flags } => {
-                if !self.set_flags(flags) {
-                    return;
-                }
-                match flags.style {
-                    PaintStyle::Fill => self.context.fill_rect(&rect(*r)),
-                    PaintStyle::Stroke { .. } => self.context.stroke_rect(&rect(*r)),
-                }
-                self.reset_flags();
+                self.draw_shape(rect(*r), Fill::NonZero, flags);
             }
             PaintOp::ClearRect { rect: r } => {
-                self.context.set_paint_transform(Affine::IDENTITY);
-                self.context.set_paint(peniko::Color::BLACK);
+                let clear = PaintRef::from(peniko::Color::BLACK)
+                    .with_blend_mode(peniko::BlendMode::new(Mix::Normal, Compose::Clear));
                 self.context
-                    .set_blend_mode(peniko::BlendMode::new(Mix::Normal, Compose::Clear));
-                self.context.fill_rect(&rect(*r));
-                self.reset_flags();
+                    .fill(FillDraw::new(rect(*r), clear).with_transform(self.transform));
             }
             PaintOp::DrawRRect { rrect: r, flags } => {
-                self.draw_path(&rrect(r), Fill::NonZero, flags);
+                self.draw_shape(&rrect(r), Fill::NonZero, flags);
             }
             PaintOp::DrawDRRect {
                 outer,
@@ -2322,34 +2248,37 @@ impl<'a> Player<'a> {
                 if let Some(polygon) = clip {
                     let clip = polygon_path(polygon);
                     if self.shows(&clip) {
-                        self.context.push_clip_path(&clip);
-                        self.draw_path(&ring, Fill::EvenOdd, flags);
-                        self.context.pop_clip();
+                        self.within(Some(&clip), |player| {
+                            player.draw_shape(&ring, Fill::EvenOdd, flags);
+                        });
                     }
                 } else {
-                    self.draw_path(&ring, Fill::EvenOdd, flags);
+                    self.draw_shape(&ring, Fill::EvenOdd, flags);
                 }
             }
             PaintOp::DrawLine { p0, p1, flags } => {
+                if matches!(flags.style, PaintStyle::Fill) {
+                    // A line has no area to fill.
+                    return;
+                }
                 let mut line = BezPath::new();
                 line.move_to(point(*p0));
                 line.line_to(point(*p1));
-                if !self.set_flags(flags) {
+                let Some(ink) = self.ink(flags) else {
                     return;
-                }
-                if matches!(flags.style, PaintStyle::Fill) {
-                    // A line has no area: Skia draws a hairline.
-                    self.context.set_stroke(Stroke::new(0.0));
-                }
-                self.context.stroke_path(&line);
-                self.reset_flags();
+                };
+                self.within(ink.decal.as_ref(), |player| {
+                    player.context.stroke(StrokeDraw {
+                        transform: player.transform,
+                        aliasing_threshold: ink.threshold,
+                        ..StrokeDraw::new(&line, &ink.stroke, &ink.paint)
+                    });
+                });
             }
             PaintOp::DrawClipped { polygon, op } => {
                 let clip = polygon_path(polygon);
                 if self.shows(&clip) {
-                    self.context.push_clip_path(&clip);
-                    self.draw(op);
-                    self.context.pop_clip();
+                    self.within(Some(&clip), |player| player.draw(op));
                 }
             }
             PaintOp::DrawShadow {
@@ -2360,7 +2289,7 @@ impl<'a> Player<'a> {
                 flags,
             } => self.draw_shadow(shape, hole.as_ref(), clip, *inside, flags),
             PaintOp::DrawPath { path, flags } => {
-                self.draw_path(&bez_path(path), fill_rule(path), flags);
+                self.draw_shape(&bez_path(path), fill_rule(path), flags);
             }
             PaintOp::DrawGlyphs {
                 font,
@@ -2444,7 +2373,7 @@ impl<'a> Player<'a> {
                     f64::from(dst.width) / f64::from(src.width),
                     f64::from(dst.height) / f64::from(src.height),
                 );
-                self.context.set_paint(Image {
+                let image = Image {
                     image: ImageSource::Pixmap(pixmap),
                     sampler: ImageSampler {
                         x_extend: Extend::Pad,
@@ -2454,18 +2383,18 @@ impl<'a> Player<'a> {
                             .as_ref()
                             .map_or(1.0, |flags| f32::from(flags.color.a) / 255.0),
                     },
-                });
-                self.context.set_paint_transform(
+                };
+                let mut paint = PaintRef::from(&image).with_transform(
                     Affine::translate((
                         f64::from(dst.x) - f64::from(src.x) * scale.0,
                         f64::from(dst.y) - f64::from(src.y) * scale.1,
                     )) * Affine::scale_non_uniform(scale.0, scale.1),
                 );
                 if let Some(flags) = flags {
-                    self.context.set_blend_mode(blend_mode(flags.blend_mode));
+                    paint = paint.with_blend_mode(blend_mode(flags.blend_mode));
                 }
-                self.context.fill_rect(&rect(*dst));
-                self.reset_flags();
+                self.context
+                    .fill(FillDraw::new(rect(*dst), paint).with_transform(self.transform));
             }
             PaintOp::WritePixels { x, y, size, pixels } => {
                 self.write_pixels(*x, *y, *size, pixels);
@@ -2478,18 +2407,15 @@ impl<'a> Player<'a> {
                 }
                 self.save();
                 self.push_clip(rect(*dst).to_path(0.1), Fill::NonZero, true);
-                self.set_transform(
-                    self.transform
-                        * Affine::translate((f64::from(dst.x), f64::from(dst.y)))
-                        * Affine::scale_non_uniform(
-                            f64::from(dst.width) / f64::from(size.width),
-                            f64::from(dst.height) / f64::from(size.height),
-                        ),
-                );
+                self.transform = self.transform
+                    * Affine::translate((f64::from(dst.x), f64::from(dst.y)))
+                    * Affine::scale_non_uniform(
+                        f64::from(dst.width) / f64::from(size.width),
+                        f64::from(dst.height) / f64::from(size.height),
+                    );
                 let base = std::mem::replace(&mut self.base, self.transform);
                 let depth = self.saves.len();
-                let ops: Vec<&PaintOp> = record.ops().iter().collect();
-                self.play(&ops);
+                self.play(record.ops());
                 while self.saves.len() > depth {
                     self.restore();
                 }
@@ -2507,16 +2433,20 @@ impl<'a> Player<'a> {
         if self.hidden > 0 {
             return;
         }
-        let clip = bounds.map(|bounds| rect(bounds).to_path(0.1));
-        self.context
-            .push_layer(clip.as_ref(), blend, Some(alpha), None, None);
+        let layer = Layer {
+            clip: bounds.map(|bounds| rect(bounds).into()),
+            blend_mode: blend.unwrap_or_default(),
+            opacity: alpha,
+            ..Layer::default()
+        };
+        self.context.push_layer(layer, self.transform);
         self.top().pushed.push(Pushed::Layer);
     }
 
     /// A box shadow: `shape`, less `hole`, blurred by the flags' blur and
     /// drawn only outside `clip`, or only inside it. A rounded rect of one
     /// round radius, without a hole, is Vello's own blurred one; any other
-    /// is drawn sharp off to the side and blurred.
+    /// is drawn sharp on a layer that is blurred.
     ///
     /// vello: a blurred rounded rect has one radius for its four corners,
     /// both ways (linebender/vello#1245), and no hole.
@@ -2543,7 +2473,7 @@ impl<'a> Player<'a> {
             rrect_path(clip, &mut region);
             Fill::EvenOdd
         };
-        self.push_clip_now(&region, fill, true);
+        self.push_clip_now(&region, self.transform, fill, true);
         let first = shape.radii[0];
         let round = shape
             .radii
@@ -2551,35 +2481,36 @@ impl<'a> Player<'a> {
             .all(|radius| *radius == first && radius.width == radius.height);
         let blend = blend_mode(flags.blend_mode);
         if hole.is_none() && round && sigma > 0.0 {
-            self.context.set_paint_transform(Affine::IDENTITY);
-            self.context.set_paint(color(flags.color));
-            self.context.set_blend_mode(blend);
-            self.context
-                .fill_blurred_rounded_rect(&rect(shape.rect), first.width, sigma);
-            self.reset_flags();
+            let blurred = BlurredRoundedRect {
+                rect: rect(shape.rect),
+                radius: first.width,
+                std_dev: sigma,
+                color: color(flags.color),
+            };
+            self.context.fill_blurred_rounded_rect(
+                BlurredRoundedRectDraw::new(blurred)
+                    .with_blend_mode(blend)
+                    .with_transform(self.transform),
+            );
         } else {
             let mut outline = rrect(shape);
             if let Some(hole) = hole {
                 rrect_path(hole, &mut outline);
             }
-            self.cpu_only.blurs = true;
-            let to_device = self.transform;
-            let pad = pad_for(f64::from(sigma) * 3.0 * scale_of(to_device));
             let paint = color(flags.color);
-            match self.offscreen(pad, |player| {
-                player.context.set_paint(paint);
-                player.context.set_fill_rule(Fill::EvenOdd);
-                player.context.fill_path(&outline);
-                player.reset_flags();
-            }) {
-                Some(mut pixmap) => {
-                    if sigma > 0.0 {
-                        pixmap =
-                            filtered(self.cache, pixmap, &ImageFilter::Blur { sigma }, to_device);
-                    }
-                    self.composite(pixmap, pad, 1.0, blend);
-                }
-                None => skipped("DrawShadow: its layer too large"),
+            let sharp = |player: &mut Self, blend| {
+                player.context.fill(
+                    FillDraw::new(&outline, PaintRef::from(paint).with_blend_mode(blend))
+                        .with_transform(player.transform)
+                        .with_fill_rule(Fill::EvenOdd),
+                );
+            };
+            if sigma > 0.0 {
+                self.save_filter_layer(&ImageFilter::Blur { sigma }, 1.0, blend);
+                sharp(self, peniko::BlendMode::default());
+                self.restore();
+            } else {
+                sharp(self, blend);
             }
         }
         self.context.pop_clip();
@@ -2612,11 +2543,14 @@ impl<'a> Player<'a> {
             };
             (f64::from(size) * 2.0 + stroke) * scale_of(to_device)
         };
-        let visible = self.bounds().inflate(reach, reach);
+        let visible = self.visible.inflate(reach, reach);
         let near = move |position: &PointF| visible.contains(to_device * point(*position));
-        if !positions.iter().any(near) || !self.set_flags(flags) {
+        if !positions.iter().any(near) {
             return;
         }
+        let Some(ink) = self.ink(flags) else {
+            return;
+        };
         let slant = gfx::slant(skew);
         let (font, bitmaps) = self.cache.font(font);
         self.cpu_only.bitmap_glyphs |= bitmaps;
@@ -2654,78 +2588,71 @@ impl<'a> Player<'a> {
         };
         let pairs = glyphs.iter().zip(positions.iter());
         let mut failed = false;
-        if rotations.is_empty() {
-            let run = glyph_run(
-                self.context,
-                self.resources,
-                &font,
-                size,
-                &coords,
-                embolden,
-                (skew != 0.0).then_some(slant),
-            );
-            let glyphs = pairs.filter(|(_, position)| near(position)).map(glyph);
-            failed = if stroked {
-                run.stroke_glyphs(glyphs).is_err()
-            } else {
-                run.fill_glyphs(glyphs).is_err()
-            };
-        } else {
+        self.within(ink.decal.as_ref(), |player| {
+            if rotations.is_empty() {
+                let run = player.glyph_run(
+                    &font,
+                    size,
+                    &coords,
+                    embolden,
+                    (skew != 0.0).then_some(slant),
+                    &ink,
+                );
+                let glyphs = pairs.filter(|(_, position)| near(position)).map(glyph);
+                failed = if stroked {
+                    run.stroke_glyphs(&ink.stroke, glyphs).is_err()
+                } else {
+                    run.fill_glyphs(glyphs).is_err()
+                };
+                return;
+            }
             // Each glyph turned about its origin (SVG's `rotate`): a run
             // of its own, as a run has one transform for its glyphs.
             let turns = rotations.iter().chain(std::iter::repeat(&0.0));
             for (pair, degrees) in pairs.zip(turns).filter(|((_, p), _)| near(p)) {
                 let turn = Affine::rotate(f64::from(degrees.to_radians())) * slant;
-                let run = glyph_run(
-                    self.context,
-                    self.resources,
-                    &font,
-                    size,
-                    &coords,
-                    embolden,
-                    Some(turn),
-                );
+                let run = player.glyph_run(&font, size, &coords, embolden, Some(turn), &ink);
                 let one = std::iter::once(glyph(pair));
                 failed |= if stroked {
-                    run.stroke_glyphs(one).is_err()
+                    run.stroke_glyphs(&ink.stroke, one).is_err()
                 } else {
                     run.fill_glyphs(one).is_err()
                 };
             }
-        }
+        });
         if failed {
             skipped("DrawGlyphs: a glyph Vello can't draw");
         }
-        self.reset_flags();
     }
-}
 
-/// A run of `font`'s glyphs at `size`, not hinted (their positions come
-/// from layout: nothing moves them), each through `glyph_transform`.
-fn glyph_run<'a>(
-    context: &'a mut RenderContext,
-    resources: &'a mut Resources,
-    font: &peniko::FontData,
-    size: f32,
-    coords: &'a [i16],
-    embolden: bool,
-    glyph_transform: Option<Affine>,
-) -> vello_cpu::GlyphRunBuilder<'a> {
-    let mut run = context
-        .glyph_run(resources, font)
-        .font_size(size)
-        .hint(false)
-        .normalized_coords(coords);
-    if let Some(transform) = glyph_transform {
-        run = run.glyph_transform(transform);
+    /// A run of `font`'s glyphs at `size`, not hinted (their positions come
+    /// from layout: nothing moves them), each through `glyph_transform`.
+    fn glyph_run<'r>(
+        &'r mut self,
+        font: &peniko::FontData,
+        size: f32,
+        coords: &'r [i16],
+        embolden: bool,
+        glyph_transform: Option<Affine>,
+        ink: &'r Ink,
+    ) -> vello_cpu::GlyphRunBuilder<'r> {
+        let mut run = self
+            .context
+            .glyph_run(self.resources, font, &ink.paint, self.transform, None)
+            .font_size(size)
+            .hint(false)
+            .normalized_coords(coords);
+        if let Some(transform) = glyph_transform {
+            run = run.glyph_transform(transform);
+        }
+        if embolden {
+            // With `FontEmbolden`'s own joins, which text measures glyphs'
+            // ink with too.
+            let side = gfx::embolden_side(size);
+            run = run.font_embolden(glifo::FontEmbolden::new(kurbo::Diagonal2::new(side, side)));
+        }
+        run
     }
-    if embolden {
-        // With `FontEmbolden`'s own joins, which text measures glyphs'
-        // ink with too.
-        let side = gfx::embolden_side(size);
-        run = run.font_embolden(glifo::FontEmbolden::new(kurbo::Diagonal2::new(side, side)));
-    }
-    run
 }
 
 /// A variable font's axis values as the normalized coordinates Vello draws
@@ -2782,10 +2709,9 @@ mod tests {
             assert!(!player.shows(&outside_clip));
             drop(player);
 
-            context.push_clip_path(&outside_clip);
-            context.set_paint(peniko::Color::BLACK);
-            context.set_stroke(Stroke::new(3.0).with_caps(Cap::Butt).with_join(Join::Miter));
-            context.stroke_path(&line);
+            context.push_clip(&outside_clip, Affine::IDENTITY);
+            let stroke = Stroke::new(3.0).with_caps(Cap::Butt).with_join(Join::Miter);
+            context.stroke(StrokeDraw::new(&line, &stroke, peniko::Color::BLACK));
             context.pop_clip();
             context.flush();
             let mut pixmap = Pixmap::new(width, 256);
@@ -2813,9 +2739,9 @@ mod tests {
             visible_clip.close_path();
 
             context.reset();
-            context.push_clip_path(&visible_clip);
-            context.set_paint(peniko::Color::from_rgb8(255, 0, 0));
-            context.fill_rect(&Rect::new(0.0, 8.5, edge + 4.0, 11.5));
+            context.push_clip(&visible_clip, Affine::IDENTITY);
+            let across = Rect::new(0.0, 8.5, edge + 4.0, 11.5);
+            context.fill(FillDraw::new(across, peniko::Color::from_rgb8(255, 0, 0)));
             context.pop_clip();
             context.flush();
             let mut pixmap = Pixmap::new(width, 256);
@@ -2945,55 +2871,6 @@ mod tests {
         assert_eq!(cache.image_count(), 1);
     }
 
-    /// A rect on a layer with `filter`, rendered by Vello alone.
-    fn render_filtered(filter: Filter) {
-        let mut context = RenderContext::new(16, 16);
-        let mut resources = Resources::new();
-        context.push_filter_layer(filter);
-        context.set_paint(peniko::Color::BLACK);
-        context.fill_rect(&Rect::new(2.0, 2.0, 10.0, 10.0));
-        context.pop_layer();
-        let mut pixmap = Pixmap::new(16, 16);
-        context.flush();
-        context.render_with(
-            &mut pixmap,
-            &mut resources,
-            settings(TargetInit::Clear(peniko::Color::TRANSPARENT)),
-        );
-    }
-
-    /// What upstream lacks, at the commit pinned: a color matrix (CSS's
-    /// `grayscale()`, `invert()` and the like), which `filtered` does on
-    /// the layer's pixels. When this stops panicking, Vello has it.
-    #[test]
-    #[should_panic(expected = "Other filter primitives not yet implemented")]
-    fn upstream_lacks_color_matrix_filters() {
-        let mut matrix = [0.0; 20];
-        for channel in 0..4 {
-            matrix[channel * 6] = 1.0;
-        }
-        render_filtered(Filter::from_primitive(FilterPrimitive::ColorMatrix {
-            matrix,
-        }));
-    }
-
-    /// What upstream lacks, at the commit pinned: a filter of more than
-    /// one primitive (`blur(2px) drop-shadow(...)`), which `filtered` runs
-    /// one after the other, each from the last one's pixels. When this
-    /// stops panicking, Vello has it.
-    #[test]
-    #[should_panic(expected = "Multi-primitive filter graphs are not yet supported")]
-    fn upstream_lacks_filters_of_several_primitives() {
-        use vello_cpu::filter_effects::FilterGraph;
-        let mut graph = FilterGraph::new();
-        let _ = graph.add(FilterPrimitive::gaussian_blur(2.0, EdgeMode::None), None);
-        let last = graph.add(FilterPrimitive::Offset { dx: 1.0, dy: 1.0 }, None);
-        graph.set_output(last);
-        render_filtered(Filter {
-            graph: Arc::new(graph),
-        });
-    }
-
     /// Upstream's bug, at the commit pinned: past the end of a gradient
     /// whose last two stops are both at offset 1, Vello pads with the
     /// first of the two (red here) where the second (blue) is meant.
@@ -3014,8 +2891,7 @@ mod tests {
         gradient.extend = Extend::Pad;
         let mut context = RenderContext::new(32, 4);
         let mut resources = Resources::new();
-        context.set_paint(gradient);
-        context.fill_rect(&Rect::new(0.0, 0.0, 32.0, 4.0));
+        context.fill(FillDraw::new(Rect::new(0.0, 0.0, 32.0, 4.0), &gradient));
         let mut pixmap = Pixmap::new(32, 4);
         context.flush();
         context.render_with(

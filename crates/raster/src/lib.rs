@@ -375,21 +375,13 @@ pub struct PlaybackParams {
 /// What of a playback only a CPU draws: what a renderer that fills on the
 /// GPU (Vello's, which takes no masks and no pictures but textures) could
 /// not have been given. Told by what was drawn, not by the ops: an image
-/// that isn't one, or a filter in a clip outside the tile, isn't counted.
+/// that isn't one, or one in a clip outside the tile, isn't counted.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct CpuOnly {
     /// An image, or a pattern of one.
     pub images: bool,
     /// A clip to several paths together.
     pub masks: bool,
-    /// A layer's filter that Vello lacks (a color matrix, several in a
-    /// row): drawn off to the side, filtered here, and put back as a
-    /// picture.
-    pub filters: bool,
-    /// A blur Vello has as a layer's filter, drawn off to the side all the
-    /// same for what it reaches past the tile's edge: a layer's blur or
-    /// drop shadow, a blurred shape, a shadow of corners that differ.
-    pub blurs: bool,
     /// A pattern of a record, or with gaps between its tiles: drawn into a
     /// picture first.
     pub patterns: bool,
@@ -400,21 +392,7 @@ pub struct CpuOnly {
 impl CpuOnly {
     /// Whether anything is.
     pub fn any(&self) -> bool {
-        self.images
-            || self.masks
-            || self.filters
-            || self.blurs
-            || self.patterns
-            || self.bitmap_glyphs
-    }
-
-    pub(crate) fn add(&mut self, other: Self) {
-        self.images |= other.images;
-        self.masks |= other.masks;
-        self.filters |= other.filters;
-        self.blurs |= other.blurs;
-        self.patterns |= other.patterns;
-        self.bitmap_glyphs |= other.bitmap_glyphs;
+        self.images || self.masks || self.patterns || self.bitmap_glyphs
     }
 }
 

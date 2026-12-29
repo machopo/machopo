@@ -801,8 +801,7 @@ pub fn selected_font_metrics(
     let location = face.axes().location(
         font.synthesis
             .variation_settings()
-            .iter()
-            .map(|(tag, value)| (skrifa::Tag::new(&tag.to_be_bytes()), *value))
+            .map(|(tag, value)| (skrifa::Tag::new(&tag.to_bytes()), value))
             .chain(
                 variations
                     .iter()
@@ -828,8 +827,7 @@ pub fn selected_font_glyph_advance(
     let location = face.axes().location(
         font.synthesis
             .variation_settings()
-            .iter()
-            .map(|(tag, value)| (skrifa::Tag::new(&tag.to_be_bytes()), *value))
+            .map(|(tag, value)| (skrifa::Tag::new(&tag.to_bytes()), value))
             .chain(
                 variations
                     .iter()

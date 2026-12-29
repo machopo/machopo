@@ -232,8 +232,6 @@ pub(crate) struct TilesPrepared {
     pub(crate) gpu_but_images: usize,
     pub(crate) images: usize,
     pub(crate) masks: usize,
-    pub(crate) filters: usize,
-    pub(crate) blurs: usize,
     pub(crate) patterns: usize,
     pub(crate) bitmap_glyphs: usize,
 }
@@ -256,8 +254,6 @@ impl TilesPrepared {
         );
         one(&mut self.images, cpu_only.images);
         one(&mut self.masks, cpu_only.masks);
-        one(&mut self.filters, cpu_only.filters);
-        one(&mut self.blurs, cpu_only.blurs);
         one(&mut self.patterns, cpu_only.patterns);
         one(&mut self.bitmap_glyphs, cpu_only.bitmap_glyphs);
     }
@@ -3452,8 +3448,6 @@ impl LayerTreeHostImpl {
                 gpu_but_images = prepared.gpu_but_images,
                 images = prepared.images,
                 masks = prepared.masks,
-                filters = prepared.filters,
-                blurs = prepared.blurs,
                 patterns = prepared.patterns,
                 bitmap_glyphs = prepared.bitmap_glyphs,
                 "prepared tiles"
@@ -6486,8 +6480,8 @@ mod tests {
         let (mut host, _frames) = host();
         host.set_viewport_rect_and_scale(Size::new(128, 128), 1.0, LocalSurfaceId::default());
         // Four tiles of 64: a small rect in each, so none is one color; an
-        // image in the second, a blurred rect in the third, both in the
-        // fourth.
+        // image in the second, two shapes as one clip in the third, both in
+        // the fourth.
         let mut list = DisplayItemList::new();
         let image = |x: f32, y: f32| PaintOp::DrawImage {
             image: gfx::ImageData::decoded(Size::new(1, 1), vec![255, 0, 0, 255]),
@@ -6496,12 +6490,25 @@ mod tests {
             filter: compositor_paint::FilterQuality::Low,
             flags: None,
         };
-        let blurred = |x: f32, y: f32| PaintOp::DrawRect {
-            rect: RectF::new(x, y, 4.0, 4.0),
-            flags: PaintFlags {
-                blur: 1.0,
-                ..PaintFlags::fill(Color::BLACK)
-            },
+        let masked = |x: f32, y: f32| {
+            let square = |x: f32| {
+                [(0.0, 0.0), (4.0, 0.0), (4.0, 4.0), (0.0, 4.0)]
+                    .map(|(dx, dy)| gfx::PointF::new(x + dx, y + dy))
+                    .to_vec()
+            };
+            let paths = [x, x + 8.0].map(|x| gfx::Path::polygons([square(x)]));
+            [
+                PaintOp::Save,
+                PaintOp::ClipPaths {
+                    paths: paths.to_vec(),
+                    anti_alias: true,
+                },
+                PaintOp::DrawRect {
+                    rect: RectF::new(x, y, 12.0, 4.0),
+                    flags: PaintFlags::fill(Color::BLACK),
+                },
+                PaintOp::Restore,
+            ]
         };
         for (x, y) in [(10.0, 10.0), (74.0, 10.0), (10.0, 74.0), (74.0, 74.0)] {
             list.push_op(PaintOp::DrawRect {
@@ -6510,9 +6517,10 @@ mod tests {
             });
         }
         list.push_op(image(84.0, 10.0));
-        list.push_op(blurred(20.0, 84.0));
         list.push_op(image(84.0, 84.0));
-        list.push_op(blurred(84.0, 94.0));
+        for op in [masked(20.0, 84.0), masked(84.0, 94.0)].concat() {
+            list.push_op(op);
+        }
         list.finalize();
         draw(
             &mut host,
@@ -6529,16 +6537,8 @@ mod tests {
         let prepared = host.host_impl().tiles_prepared();
         assert_eq!((prepared.rastered, prepared.solid), (4, 0));
         assert_eq!((prepared.gpu, prepared.gpu_but_images), (1, 1));
-        assert_eq!((prepared.images, prepared.blurs), (2, 2));
-        assert_eq!(
-            (
-                prepared.masks,
-                prepared.filters,
-                prepared.patterns,
-                prepared.bitmap_glyphs
-            ),
-            (0, 0, 0, 0)
-        );
+        assert_eq!((prepared.images, prepared.masks), (2, 2));
+        assert_eq!((prepared.patterns, prepared.bitmap_glyphs), (0, 0));
     }
 
     /// A tile whose ops tell its color isn't rastered: one no op draws in

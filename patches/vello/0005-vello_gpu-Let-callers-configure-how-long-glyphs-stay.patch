@@ -1,0 +1,255 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Wu <yuweiwu@pm.me>
+Date: Tue, 29 Dec 2026 21:34:01 +0900
+Subject: [PATCH] vello_gpu: Let callers configure how long glyphs stay in the
+ atlas
+
+The glyph atlas drops a glyph that no render has drawn for 64 renders, and
+the numbers couldn't be changed. A renderer that renders many scenes a
+frame, such as one for each tile of a page, gets through 64 renders within
+one frame, and so drops and draws again the glyphs that few tiles have.
+
+This adds `RenderSettings::with_glyph_cache_config`, beside
+`with_hint_cache_config`, and re-exports `GlyphCacheConfig`. The setting is
+kept when the resources are cleared. The defaults are unchanged.
+---
+ vello_gpu/CHANGELOG.md                        |  1 +
+ vello_gpu/src/lib.rs                          |  2 +-
+ vello_gpu/src/render/common/mod.rs            | 50 +++++++++++++++++++
+ vello_gpu/src/render/common/scene_preparer.rs |  2 +
+ vello_gpu/src/resources.rs                    | 12 ++++-
+ vello_gpu/src/scene.rs                        | 19 ++++++-
+ vello_gpu/src/text.rs                         |  3 +-
+ 7 files changed, 84 insertions(+), 5 deletions(-)
+
+diff --git a/vello_gpu/CHANGELOG.md b/vello_gpu/CHANGELOG.md
+index 8148d5b00d1825b30a8951e931e9fa0a28182ab3..d83b180b35c976a549529b1b4f67666082d8e787 100644
+--- a/vello_gpu/CHANGELOG.md
++++ b/vello_gpu/CHANGELOG.md
+@@ -18,6 +18,7 @@ This release has an [MSRV][] of 1.89.
+ - Pixmap images that use pad extend, nearest or bilinear sampling, and no tint other than opacity are sampled with the GPU's texture sampler, and no longer require the `full_image_support` feature. This includes bitmap glyphs drawn without glyph atlas caching.
+ - The WebGL renderer can draw to an `OffscreenCanvas`, including in Web Workers. `WebGlRenderer::new`, `new_with`, `begin` and `begin_with` accept any `WebGlCanvas`, which is implemented for `HtmlCanvasElement` and `OffscreenCanvas`, and `WebGlRenderer::begin_with_precompiled` accepts shaders that `compileVelloShaders` compiled on either canvas.
+ - Support for `FilterPrimitive::ColorMatrix`, behind the `filter_color_matrix` feature (enabled by default through `all_shader_features`). ([#1765][] by [@AdrianEddy][], [@waywardmonkeys][])
++- `RenderSettings::with_glyph_cache_config` and a re-export of `GlyphCacheConfig`, which set how many renders an unused glyph stays in the glyph atlas, and how large a cached glyph can be.
+ 
+ ### Changed
+ 
+diff --git a/vello_gpu/src/lib.rs b/vello_gpu/src/lib.rs
+index 9d6409b471e534b497b729da8881caccd5f8687f..f7b48585acb62ff7ebb47de3a526ecf77ad7d5c4 100644
+--- a/vello_gpu/src/lib.rs
++++ b/vello_gpu/src/lib.rs
+@@ -127,7 +127,7 @@ pub(crate) mod draw;
+ pub mod util;
+ 
+ #[cfg(feature = "text")]
+-pub use glifo::HintCacheConfig;
++pub use glifo::{GlyphCacheConfig, HintCacheConfig};
+ pub use render::{ClearSettings, Config, GpuStrip, RenderSize, TargetInit};
+ #[cfg(feature = "webgl")]
+ pub use render::{
+diff --git a/vello_gpu/src/render/common/mod.rs b/vello_gpu/src/render/common/mod.rs
+index 23af5bb6b8498d248325a2ba31e3bf03121c26eb..0e60be751c2d9f4f759256b95828f852927089db 100644
+--- a/vello_gpu/src/render/common/mod.rs
++++ b/vello_gpu/src/render/common/mod.rs
+@@ -368,6 +368,56 @@ mod tests {
+         assert_eq!(resources.glyph_prep_cache.hint_cache_config(), &config);
+     }
+ 
++    #[cfg(feature = "text")]
++    #[test]
++    fn glyph_cache_config_decides_how_long_a_glyph_stays() {
++        use crate::{GlyphCacheConfig, RenderSettings, Scene};
++        use alloc::sync::Arc;
++        use glifo::Glyph;
++        use vello_common::kurbo::Affine;
++        use vello_common::peniko::{Blob, FontData, color::palette::css::BLACK};
++
++        const ROBOTO_FONT: &[u8] = include_bytes!("../../../../assets/roboto/Roboto-Regular.ttf");
++        let font = FontData::new(Blob::new(Arc::new(ROBOTO_FONT)), 0);
++        let default = GlyphCacheConfig::default();
++        let renders = 2 * (default.max_entry_age + default.eviction_frequency);
++        let longer = GlyphCacheConfig {
++            max_entry_age: 2 * renders,
++            ..default
++        };
++
++        let mut settings = RenderSettings::default().with_glyph_cache_config(longer);
++        let (_, mut configured) = super::ScenePreparer::new(&mut settings, &device_limits(4096));
++        // Kept when the resources are cleared.
++        configured.clear();
++        let (_, default) =
++            super::ScenePreparer::new(&mut RenderSettings::default(), &device_limits(4096));
++
++        for (mut resources, stays) in [(default, false), (configured, true)] {
++            let glyph = Glyph {
++                id: 36,
++                x: 0.0,
++                y: 0.0,
++            };
++            Scene::new(100, 100)
++                .glyph_run(
++                    &mut resources,
++                    &font,
++                    BLACK,
++                    Affine::translate((10.0, 50.0)),
++                )
++                .atlas_cache(true)
++                .fill_glyphs(core::iter::once(glyph))
++                .unwrap();
++            let glyph_resources = resources.glyph_resources.as_mut().unwrap();
++            assert_eq!(glyph_resources.glyph_atlas.len(), 1);
++            for _ in 0..renders {
++                glyph_resources.maintain(&mut resources.image_cache);
++            }
++            assert_eq!(!glyph_resources.glyph_atlas.is_empty(), stays);
++        }
++    }
++
+     #[test]
+     fn resource_texture_dimension_is_capped_at_4k() {
+         assert_eq!(device_limits(16384).resource_texture_dimension_2d(), 4096);
+diff --git a/vello_gpu/src/render/common/scene_preparer.rs b/vello_gpu/src/render/common/scene_preparer.rs
+index 6a8088c16bde4d5f42d45ee029772608dcfb457f..fc17e9b40418be599f4ae81fddffd84102904bff 100644
+--- a/vello_gpu/src/render/common/scene_preparer.rs
++++ b/vello_gpu/src/render/common/scene_preparer.rs
+@@ -51,6 +51,8 @@ impl ScenePreparer {
+             settings.memory_settings.glyph_atlas_config,
+             #[cfg(feature = "text")]
+             settings.hint_cache_config,
++            #[cfg(feature = "text")]
++            settings.glyph_cache_config.clone(),
+         );
+         let resource_texture_dimension_2d = device_limits.resource_texture_dimension_2d();
+         // Estimate the maximum number of gradient cache entries based on the resource texture
+diff --git a/vello_gpu/src/resources.rs b/vello_gpu/src/resources.rs
+index 96537860c927450fef8dcf7f2f38f17e50cf34a4..c0737a38884b50d06747461ddacce8b0f70e309a 100644
+--- a/vello_gpu/src/resources.rs
++++ b/vello_gpu/src/resources.rs
+@@ -9,7 +9,7 @@ use crate::text::GlyphAtlasResources;
+ use alloc::sync::Arc;
+ use alloc::vec::Vec;
+ #[cfg(feature = "text")]
+-use glifo::{GlyphPrepCache, HintCacheConfig};
++use glifo::{GlyphCacheConfig, GlyphPrepCache, HintCacheConfig};
+ use hashbrown::HashMap;
+ use vello_common::encode::EncodedPaint;
+ use vello_common::image_cache::ImageCache;
+@@ -26,6 +26,9 @@ pub struct Resources {
+     pub(crate) pixmap_images: PixmapImages,
+     #[cfg(feature = "text")]
+     pub(crate) glyph_prep_cache: GlyphPrepCache,
++    /// The configuration `glyph_resources` is created with.
++    #[cfg(feature = "text")]
++    pub(crate) glyph_cache_config: GlyphCacheConfig,
+     #[cfg(feature = "text")]
+     pub(crate) glyph_resources: Option<GlyphAtlasResources>,
+ }
+@@ -34,12 +37,15 @@ impl Resources {
+     pub(crate) fn new(
+         glyph_atlas_config: AtlasConfig,
+         #[cfg(feature = "text")] hint_cache_config: HintCacheConfig,
++        #[cfg(feature = "text")] glyph_cache_config: GlyphCacheConfig,
+     ) -> Self {
+         Self {
+             image_cache: ImageCache::new_with_config(glyph_atlas_config),
+             pixmap_images: PixmapImages::default(),
+             #[cfg(feature = "text")]
+             glyph_prep_cache: GlyphPrepCache::with_hint_cache_config(hint_cache_config),
++            #[cfg(feature = "text")]
++            glyph_cache_config,
+             // Will be initialized lazily.
+             #[cfg(feature = "text")]
+             glyph_resources: None,
+@@ -52,6 +58,8 @@ impl Resources {
+             *self.image_cache.atlas_manager().config(),
+             #[cfg(feature = "text")]
+             *self.glyph_prep_cache.hint_cache_config(),
++            #[cfg(feature = "text")]
++            self.glyph_cache_config.clone(),
+         );
+     }
+ 
+@@ -222,6 +230,8 @@ mod tests {
+             },
+             #[cfg(feature = "text")]
+             crate::HintCacheConfig::default(),
++            #[cfg(feature = "text")]
++            crate::GlyphCacheConfig::default(),
+         )
+     }
+ 
+diff --git a/vello_gpu/src/scene.rs b/vello_gpu/src/scene.rs
+index d0b2e7b38539cec4fdfcfe8b5cfcf1b196372242..71e0e13946e2483a02abd73ba05a06963b0dfbd6 100644
+--- a/vello_gpu/src/scene.rs
++++ b/vello_gpu/src/scene.rs
+@@ -12,7 +12,7 @@ use alloc::vec::Vec;
+ use core::cell::RefCell;
+ use core::ops::Range;
+ #[cfg(feature = "text")]
+-use glifo::HintCacheConfig;
++use glifo::{GlyphCacheConfig, HintCacheConfig};
+ use vello_common::blurred_rounded_rect::painted_rect;
+ use vello_common::clip::{ClipRef, ClipShape};
+ use vello_common::draw::{BlurredRoundedRectDraw, Clip, DrawShape, FillDraw, Layer, StrokeDraw};
+@@ -115,6 +115,8 @@ pub struct RenderSettings {
+     pub(crate) memory_settings: MemorySettings,
+     #[cfg(feature = "text")]
+     pub(crate) hint_cache_config: HintCacheConfig,
++    #[cfg(feature = "text")]
++    pub(crate) glyph_cache_config: GlyphCacheConfig,
+     #[cfg(feature = "wgpu")]
+     pub(crate) pipeline_cache: Option<wgpu::PipelineCache>,
+ }
+@@ -151,6 +153,18 @@ impl RenderSettings {
+         self
+     }
+ 
++    /// Sets how long glyphs stay in the glyph atlas, and how large they can be to be cached.
++    ///
++    /// The ages in [`GlyphCacheConfig`] count renders, not frames: a renderer that renders many
++    /// scenes a frame, such as one for each tile of a page, needs larger ones than the default.
++    // machopo: the age was the default's, whatever the renderer draws.
++    #[cfg(feature = "text")]
++    #[must_use]
++    pub fn with_glyph_cache_config(mut self, config: GlyphCacheConfig) -> Self {
++        self.glyph_cache_config = config;
++        self
++    }
++
+     /// Sets the cache used when creating the wgpu render pipelines.
+     ///
+     /// A cache can substantially reduce startup times, especially on low-tier devices.
+@@ -246,6 +260,8 @@ impl Default for RenderSettings {
+             memory_settings: MemorySettings::default(),
+             #[cfg(feature = "text")]
+             hint_cache_config: HintCacheConfig::default(),
++            #[cfg(feature = "text")]
++            glyph_cache_config: GlyphCacheConfig::default(),
+             #[cfg(feature = "wgpu")]
+             pipeline_cache: None,
+         }
+@@ -976,6 +992,7 @@ mod tests {
+         let mut resources = Resources::new(
+             vello_common::multi_atlas::AtlasConfig::default(),
+             crate::HintCacheConfig::default(),
++            crate::GlyphCacheConfig::default(),
+         );
+         let mut triangle = BezPath::new();
+         triangle.move_to((10.0, 10.0));
+diff --git a/vello_gpu/src/text.rs b/vello_gpu/src/text.rs
+index 0588dc0b6d2029f2582cd6e2de693530715c1a37..72cdd29afa00b4f84b41bb57e276c60960902b69 100644
+--- a/vello_gpu/src/text.rs
++++ b/vello_gpu/src/text.rs
+@@ -57,11 +57,10 @@ impl Resources {
+     fn ensure_glyph_resources(&mut self) {
+         if self.glyph_resources.is_none() {
+             let (atlas_width, atlas_height) = self.image_cache.atlas_manager().config().atlas_size;
+-            // TODO: Use a config optionally provided by the user!
+             self.glyph_resources = Some(GlyphAtlasResources::with_config(
+                 atlas_width,
+                 atlas_height,
+-                GlyphCacheConfig::default(),
++                self.glyph_cache_config.clone(),
+             ));
+         }
+     }

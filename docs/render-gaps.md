@@ -10,7 +10,7 @@
 - **加新的繪圖功能前先看這份**：Vello 有沒有；沒有的話看現在同類的東西怎麼補。
 - 要回報上游的，先在本地寫好草稿給人審，不直接開 issue 或 PR。
 
-上游的狀態是 2026-11-10 對照 `linebender/vello` 的 main 查的。
+上游的狀態是 2026-12-21 對照 `linebender/vello` 的 main 查的。
 
 ## 補在 playback 裡的
 
@@ -18,13 +18,10 @@
 
 | 缺的 | 上游的狀態 | machopo 哪裡用到 | 補在哪、怎麼補 | 「上游還缺」的測試 | 什麼時候可以拿掉 |
 | --- | --- | --- | --- | --- | --- |
-| color matrix 的 filter | 碰到就 panic（`unimplemented!`）。`linebender/vello#1296` 追蹤，PR `#1765` 在做 | CSS `filter` 的 `brightness`、`contrast`、`grayscale`、`sepia`、`saturate`、`hue-rotate`、`invert` | `filtered`：layer 畫到旁邊的 pixmap，自己對像素套矩陣 | `upstream_lacks_color_matrix_filters` | 上游合了之後，單一的 color matrix 直接交給 Vello |
-| 多個 primitive 的 filter | 碰到就 panic。`linebender/vello#1296` 只有清單 | 一個 `filter` 裡好幾個 function（`ImageFilter::Chain`） | `filtered`：一個一個套，每個拿前一個的像素 | `upstream_lacks_filters_of_several_primitives` | 上游能執行 filter graph |
-| filter 只看得到 context 裡面的東西 | 設計如此 | tile 邊緣的 blur 和陰影：隔壁 tile 的內容也要算進來 | `filter_layer`：layer 畫在比 tile 大的 context 上（多出 filter 伸得到的範圍），再裁回來 | 沒有（不是 API 的缺） | 不會拿掉 |
-| paint 上的 blur（Skia 的 mask filter） | 沒有；只有模糊的圓角矩形 | canvas 的陰影、`DrawShadow` 以外模糊的形狀 | `draw_blurred`：不模糊地畫進 blur 的 filter layer | 沒有 | 不會拿掉 |
-| 模糊的圓角矩形：四個角各自的橢圓半徑、中間挖洞 | 只有一個圓形的半徑。`linebender/vello#1245` 開著 | `box-shadow`（`DrawShadow`：四個角各自的半徑；inset 和不畫在盒子底下的陰影要挖洞） | `draw_shadow`：四個角相同、是圓的、不挖洞時用 Vello 的；其他的畫形狀、包 blur 的 filter layer | 沒有 | 上游支援每個角的半徑（挖洞的還是要自己來） |
-| path 的聯集 | kurbo 和 Vello 都沒有布林運算 | `ClipPaths`（好幾條 path 合起來當 clip） | `draw`：每條 path 填進和 context 一樣大的 alpha mask，後面的東西經過它畫 | 沒有 | 不會拿掉（除非 kurbo 有布林運算） |
-| 圖案：圖塊是 display list、圖塊之間有間隔、某一軸只畫一塊 | 圖片的 paint 只有 `Extend`（pad、repeat、reflect） | `PaintShader::Tiled`：背景圖的 `background-repeat: space`、`no-repeat`，SVG 圖片當背景，canvas 的 pattern | `set_tiled`：圖塊（連同間隔）先畫成 pixmap；只畫一塊的那一軸用 clip 切 | 沒有 | 不會拿掉 |
+| paint 上的 blur（Skia 的 mask filter） | 沒有；只有模糊的圓角矩形 | canvas 的陰影、`DrawShadow` 以外模糊的形狀 | `draw_blurred`：不模糊地畫在一個有 blur 的 layer 上 | 沒有 | 不會拿掉 |
+| 模糊的圓角矩形：四個角各自的橢圓半徑、中間挖洞 | 只有一個圓形的半徑。`linebender/vello#1245` 開著 | `box-shadow`（`DrawShadow`：四個角各自的半徑；inset 和不畫在盒子底下的陰影要挖洞） | `draw_shadow`：四個角相同、是圓的、不挖洞時用 Vello 的；其他的把形狀畫在有 blur 的 layer 上 | 沒有 | 上游支援每個角的半徑（挖洞的還是要自己來） |
+| path 的聯集 | kurbo 和 Vello 都沒有布林運算 | `ClipPaths`（好幾條 path 合起來當 clip） | `draw`：每條 path 填進和看得到的範圍一樣大的 alpha mask，後面的東西經過它畫 | 沒有 | 不會拿掉（除非 kurbo 有布林運算） |
+| 圖案：圖塊是 display list、圖塊之間有間隔、某一軸只畫一塊 | 圖片的 paint 只有 `Extend`（pad、repeat、reflect） | `PaintShader::Tiled`：背景圖的 `background-repeat: space`、`no-repeat`，SVG 圖片當背景，canvas 的 pattern | `tiled`：圖塊（連同間隔）先畫成 pixmap；只畫一塊的那一軸用 clip 切 | 沒有 | 不會拿掉 |
 | mipmap | 沒有；縮小超過一半時只取四個像素。`linebender/vello#1289` 開著 | `<img>` 和背景圖縮小（`FilterQuality::Medium`、`High`） | `VelloCache::image_at`、`shrunk`：圖片的快取裡照 cc 的規則取一層預先縮好的（面積平均），第一次用到時才做 | 沒有 | 上游的圖片取樣支援 mipmap |
 | 結尾硬切的漸層，超過終點的顏色 | **bug**：最後兩個色標都在 offset 1、顏色不同時，超過終點的地方用兩個裡的第一個。還沒回報 | `linear-gradient(blue 0% 50px, green 50px)` 這類結尾硬切、漸層線比盒子短的 | `gradient`：這種漸層拉長一倍、色標的 offset 減半（只做不重複的 linear 和 radial） | `upstream_pads_a_gradient_past_a_hard_stop_with_the_color_before_it` | 上游修好 |
 | 場景的 blend mode 只看得到場景裡的東西 | 設計如此：render 到已經有內容的像素上時，blend mode 不和那些像素混 | canvas：每次 flush 畫在已有的 bitmap 上 | `seed_canvas`、`render_canvas`：先把 bitmap 當成場景的第一樣東西畫進去；`putImageData` 之前先 render 一次 | 沒有 | 不會拿掉 |
@@ -39,16 +36,16 @@
 | --- | --- | --- | --- |
 | 文字沒有 gamma 和對比的調整 | `linebender/vello#1694` 開著 | **看得出來**：字比較細、淡，深色背景上的淺色字最明顯 | 接受：這是做法的差異，不是畫錯；上游做了就跟著有 |
 | 漸層沒有 dithering | `linebender/vello#856` 開著 | 大面積、顏色相近的漸層可能有色帶 | 接受，有頁面碰到再看 |
-| 會清掉形狀以外的 blend mode（`source-in`、`source-out`、`destination-in`、`destination-atop`）不受 clip 限制 | layer 用這種 blend mode 疊回去時，作用在整個 context 上，不只在它所在的 clip 裡。還沒回報。`playback_tests.rs` 的 `upstream_doesnt_keep_a_clearing_layer_to_its_clip` 記著現在的行為，上游改了它會失敗 | canvas 上這四種模式配落在畫布裡的 `clip()` 時，clip 外面也被清掉。clip 整個在畫布外面時沒事（那一層根本不畫）；`destination-out`（橡皮擦）不受影響 | 回報上游；或在 playback 把目前的 clip 當成 mask 套在疊回去的那一步 |
+| filter 伸到 context 外面 2,048 個 device pixel 為止（好幾個 filter 一個接一個、一層包一層時合起來算） | 我們自己設的上限（`vello_filter` 的 `MOST_REACH`）：Vello 照 filter 伸得到的範圍配置 layer 的像素，頁面要多大就多大，邊長超過 65,535 時 panic | 最大的一個模糊（sigma 532）剛好在裡面。`drop-shadow()` 的陰影離原來的東西更遠時不畫（把東西推到畫面外、只留陰影的寫法，canvas 的陰影也是）；好幾個很大的模糊疊在一起時後面的比較不模糊 | 有頁面碰到時改成照面積算：只往一個方向伸得很遠的，像素其實不多 |
 | 線寬遠大於線段長度時，bevel 接合的內側多畫一塊 | kurbo 的 stroker。還沒回報 | 很少見（WPT 的 `2d.line.cross`：線寬 200、兩段各 10） | 回報上游 |
 | 8-bit 的混色用整數算，捨入和 Skia 不同 | 設計如此（f32 的管線準，但每個 tile 慢三到八成，不用） | 看不出來；`getImageData` 讀得到差 1（半透明的顏色疊兩次、漸層中間的顏色） | 接受 |
-| 同一塊內容切成 tile 畫和整塊畫，邊緣和模糊的範圍最多差 1 | 設計如此：覆蓋率用浮點數算，從不同的原點算捨入不同 | 看不出來；scale 是 1 的形狀、文字和陰影逐位相同 | 接受 |
+| 同一塊內容切成 tile 畫和整塊畫，邊緣和模糊的範圍最多差 1 | 設計如此：覆蓋率用浮點數算，從不同的原點算捨入不同 | 看不出來；scale 是 1 的形狀、文字和一般的陰影（四個角的半徑相同、不挖洞）逐位相同 | 接受 |
 | 邊長超過 65,535 的像素不畫 | context 的邊長是 `u16` | tile 不會這麼大；這麼大的 canvas 畫不出東西（記一筆 log） | 需要時分塊畫 |
 | 沒有外框線的 COLR glyph 沒有 ink bounds | 和 Vello 無關：`text` 的 `GlyphInk` 只量外框線和點陣圖 | `measureText` 的 `actualBoundingBox*` 對這種 glyph 是 0；頁面上的文字只算 text box，glyph 畫到 text box 外的部分在別的 tile 裡被切掉 | 需要時照 COLR 的 clip box 或 paint 的範圍量 |
 | release 沒有整數溢位的檢查 | Vello 裡的溢位在 release 算出錯的值繼續跑，不 panic，接不到 | 已知的右邊界 clip 溢位已在 fork 修掉；其他的不知道 | 只對 Vello 的 crate 打開溢位檢查：慢多少還沒量 |
 
 ## 只在速度上看得出來的
 
-- **沒有 glyph 的快取**：每個 glyph 每次都從外框線畫。Vello 的 atlas 快取（上游標成實驗性）試過、沒有開：改視窗大小時每個 tile 快一成半到兩成半、捲動時快不到一成，但同一個 glyph 畫進 atlas 的不同位置，邊緣的像素可以差 1，而每個 raster thread 有自己的 atlas，測試頁和參考頁的同一段文字就對不上（WPT 的 reftest 隨機失敗）。它還會把直的 glyph 給同一個 scene 裡斜的、轉過或拉伸的 run。要再試的話：上游的預設（頁面 4096、保留 64 次 render）在一個 tile render 一次時比不開還慢，頁面大小和保留時間要能設（上游不是公開的）。
+- **沒有 glyph 的快取**：每個 glyph 每次都從外框線畫。Vello 的 atlas 快取（上游標成實驗性）試過、沒有開：改視窗大小時每個 tile 快一成半到兩成半、捲動時快不到一成，但同一個 glyph 畫進 atlas 的不同位置，邊緣的像素可以差 1，而每個 raster thread 有自己的 atlas，測試頁和參考頁的同一段文字就對不上（WPT 的 reftest 隨機失敗）。要再試的話：上游的預設（頁面 4096、保留 64 次 render）在一個 tile render 一次時比不開還慢；頁面大小可以設（`RenderSettings` 的 `glyph_atlas_config`），保留多久還不行（我們的 fork 只在 `vello_gpu` 加了設定）。
 - **x86 的速度**：上游說 x86 還有改進的空間。
-- **離屏的每一項**（上面第一張表裡「畫到旁邊」的）每個 tile 都配置新的 context 和 pixmap。
+- **畫到旁邊的**（上面第一張表裡的 mask 和圖塊）每個 tile 都配置新的 context 和 pixmap。

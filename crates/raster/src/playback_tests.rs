@@ -2315,28 +2315,41 @@ fn tiles_have_the_pixels_of_the_whole() {
             PaintFlags::stroke(Color::BLACK, 3.0),
         ),
     ];
-    let shadows = vec![
-        PaintOp::DrawShadow {
-            shape: rrect.offset(5.0, 7.0),
-            hole: None,
-            clip: rrect,
-            inside: false,
-            flags: PaintFlags {
-                blur: 6.0,
-                ..PaintFlags::fill(Color::BLACK)
-            },
+    let shadow = PaintOp::DrawShadow {
+        shape: rrect.offset(5.0, 7.0),
+        hole: None,
+        clip: rrect,
+        inside: false,
+        flags: PaintFlags {
+            blur: 6.0,
+            ..PaintFlags::fill(Color::BLACK)
         },
-        PaintOp::DrawShadow {
-            shape: rrect,
-            hole: Some(rrect.inset(4.0, 4.0, 4.0, 4.0).offset(3.0, 3.0)),
-            clip: rrect,
-            inside: true,
-            flags: PaintFlags {
-                blur: 4.0,
-                ..PaintFlags::fill(Color::rgb(0, 0, 255))
-            },
+    };
+    let inset_shadow = PaintOp::DrawShadow {
+        shape: rrect,
+        hole: Some(rrect.inset(4.0, 4.0, 4.0, 4.0).offset(3.0, 3.0)),
+        clip: rrect,
+        inside: true,
+        flags: PaintFlags {
+            blur: 4.0,
+            ..PaintFlags::fill(Color::rgb(0, 0, 255))
+        },
+    };
+    // A mask, and all there is to see painted, both past the tile's edge.
+    let mut masked = vec![
+        PaintOp::ClipPaths {
+            paths: vec![
+                gfx::Path::polygons([vec![p(5.0, 5.0), p(60.0, 8.0), p(12.0, 70.0)]]),
+                gfx::Path::polygons([vec![p(90.0, 90.0), p(30.0, 85.0), p(80.0, 20.0)]]),
+            ],
+            anti_alias: true,
+        },
+        PaintOp::DrawColor {
+            color: Color::rgb(255, 200, 0),
+            blend_mode: BlendMode::SrcOver,
         },
     ];
+    masked.extend(shapes.clone());
     let filters = [
         ImageFilter::Blur { sigma: 4.0 },
         ImageFilter::DropShadow {
@@ -2356,8 +2369,16 @@ fn tiles_have_the_pixels_of_the_whole() {
     let mut cases = vec![
         ("shapes", shapes.clone(), true),
         ("text", text, true),
-        ("shadows", shadows, true),
+        ("shadow", vec![shadow], true),
+        ("inset shadow", vec![inset_shadow], false),
     ];
+    let blur = |sigma: f32| ImageFilter::Blur { sigma };
+    cases.push(("masked", layer(blur(3.0), masked.clone()), false));
+    cases.push((
+        "a blur in a blur",
+        layer(blur(3.0), layer(blur(2.0), masked)),
+        false,
+    ));
     for (name, filter) in ["blur", "drop shadow", "chain"].into_iter().zip(filters) {
         cases.push((name, layer(filter, shapes.clone()), false));
     }
@@ -2372,6 +2393,64 @@ fn tiles_have_the_pixels_of_the_whole() {
         }
     }
     assert!(seams.is_empty(), "{seams:#?}");
+}
+
+/// A shadow comes from as far as 2,048 device pixels away. From farther
+/// it isn't drawn, and what casts it still is, unless only the shadow was
+/// asked for. Blurs one after another, or one in another, that would reach
+/// farther than that together are made smaller: the pixels they are worked
+/// out on stay few enough to have.
+#[test]
+fn filters_reach_only_so_far() {
+    let cache = RasterCache::default();
+    let play = |ops: Vec<PaintOp>, x: f32| {
+        let params = PlaybackParams {
+            content_rect: RectF::new(x, 0.0, 32.0, 32.0),
+            contents_scale: Vector2dF::new(1.0, 1.0),
+            clear_color: Color::WHITE,
+        };
+        let pixels = crate::playback(&list_of(ops), &params, &cache);
+        assert!(cache.take_failure().is_none());
+        pixels.pixel(16, 16)
+    };
+    let green = || {
+        filled(
+            RectF::new(0.0, 0.0, 32.0, 32.0),
+            Color::rgb(0, 128, 0),
+            BlendMode::SrcOver,
+        )
+    };
+    let shadow = |away: f32, shadow_only: bool| {
+        let shadow = ImageFilter::DropShadow {
+            offset: (away, 0.0),
+            sigma: 0.0,
+            color: Color::rgb(0, 0, 255),
+            shadow_only,
+        };
+        layer(shadow, vec![green()])
+    };
+    const BLUE: [u8; 4] = [0, 0, 255, 255];
+    assert_eq!(play(shadow(2048.0, false), 2048.0), BLUE);
+    assert_eq!(play(shadow(2048.0, true), 2048.0), BLUE);
+    assert_eq!(play(shadow(2049.0, false), 2049.0), WHITE);
+    assert_eq!(play(shadow(2049.0, false), 0.0), [0, 128, 0, 255]);
+    assert_eq!(play(shadow(2049.0, true), 0.0), WHITE);
+
+    let blur = ImageFilter::Blur {
+        sigma: MAX_BLUR_SIGMA,
+    };
+    // Far larger than any blur reaches: its middle stays green.
+    let wide = || {
+        filled(
+            RectF::new(-9000.0, -9000.0, 18000.0, 18000.0),
+            Color::rgb(0, 128, 0),
+            BlendMode::SrcOver,
+        )
+    };
+    let many = ImageFilter::Chain(vec![blur.clone(); 40].into());
+    assert_eq!(play(layer(many, vec![wide()]), 0.0), [0, 128, 0, 255]);
+    let nested = (0..40).fold(vec![wide()], |ops, _| layer(blur.clone(), ops));
+    assert_eq!(play(nested, 0.0), [0, 128, 0, 255]);
 }
 
 /// A glyph is drawn at the nearest quarter of a device pixel along the
@@ -3215,9 +3294,9 @@ fn with_debug_assertions_a_playback_that_panics_panics() {
     crate::playback_ops(&red_tile(), &[0], &tile_params(Color::WHITE), &cache);
 }
 
-/// A red square in a layer put back by `mode`, in `clip`, on a green
-/// canvas of 10 by 10.
-fn clearing_layer_in(clip: RectF, mode: BlendMode) -> Vec<u8> {
+/// A red square in a layer put through `filter` and back by `mode`, in
+/// `clip`, on a green canvas of 10 by 10.
+fn clearing_layer_in(clip: RectF, mode: BlendMode, filter: Option<ImageFilter>) -> Vec<u8> {
     let list = list_of(vec![
         PaintOp::Save,
         PaintOp::ClipRect {
@@ -3228,6 +3307,7 @@ fn clearing_layer_in(clip: RectF, mode: BlendMode) -> Vec<u8> {
             bounds: None,
             flags: LayerFlags {
                 blend_mode: mode,
+                image_filter: filter,
                 ..LayerFlags::default()
             },
         },
@@ -3252,26 +3332,26 @@ const CLEARING: [BlendMode; 4] = [
 ];
 
 /// A layer put back with a blend mode that clears what it doesn't cover
-/// changes nothing when the clip it is in is wholly outside the pixels:
-/// the layer is hidden whole, not put back unclipped.
+/// changes nothing outside the clip it is in: all of the pixels, when the
+/// clip is wholly outside them.
 #[test]
-fn a_clearing_layer_in_a_clip_outside_changes_nothing() {
-    for mode in CLEARING {
-        let pixels = clearing_layer_in(RectF::new(-20.0, -20.0, 10.0, 10.0), mode);
-        assert_eq!(pixels, [0, 255, 0, 255].repeat(100), "{mode:?}");
-    }
-}
-
-/// What upstream does, at the commit pinned: a layer's blend mode isn't
-/// kept to the clip the layer is in, so one that clears what the layer
-/// doesn't cover clears outside the clip too (a canvas's `source-in` after
-/// `clip()`). When this fails, Vello keeps it to the clip.
-#[test]
-fn upstream_doesnt_keep_a_clearing_layer_to_its_clip() {
-    for mode in CLEARING {
-        let pixels = clearing_layer_in(RectF::new(2.0, 2.0, 4.0, 4.0), mode);
-        // (8, 8) is outside the clip, and should be green.
-        assert_eq!(pixels[(8 * 10 + 8) * 4..][..4], [0, 0, 0, 0], "{mode:?}");
+fn a_clearing_layer_clears_only_in_its_clip() {
+    let blur = ImageFilter::Blur { sigma: 1.0 };
+    for (mode, filter) in CLEARING
+        .into_iter()
+        .flat_map(|mode| [(mode, None), (mode, Some(blur.clone()))])
+    {
+        let in_clip = |clip| clearing_layer_in(clip, mode, filter.clone());
+        let pixels = in_clip(RectF::new(-20.0, -20.0, 10.0, 10.0));
+        assert_eq!(pixels, [0, 255, 0, 255].repeat(100), "{mode:?} {filter:?}");
+        let pixels = in_clip(RectF::new(2.0, 2.0, 4.0, 4.0));
+        for (i, pixel) in pixels.as_chunks::<4>().0.iter().enumerate() {
+            let (x, y) = (i % 10, i / 10);
+            if !((2..6).contains(&x) && (2..6).contains(&y)) {
+                let at = format!("{mode:?} {filter:?} at {x}, {y}");
+                assert_eq!(*pixel, [0, 255, 0, 255], "{at}");
+            }
+        }
     }
 }
 
@@ -3370,14 +3450,7 @@ fn a_playback_tells_what_only_a_cpu_draws() {
         masks
     );
 
-    let filters = CpuOnly {
-        filters: true,
-        ..none
-    };
-    let blurs = CpuOnly {
-        blurs: true,
-        ..none
-    };
+    // Filters are none of them, but what is in the layer counts.
     let blur = ImageFilter::Blur { sigma: 2.0 };
     let shadow = ImageFilter::DropShadow {
         offset: (2.0, 2.0),
@@ -3385,60 +3458,25 @@ fn a_playback_tells_what_only_a_cpu_draws() {
         color: Color::BLACK,
         shadow_only: false,
     };
-    assert_eq!(
-        cpu_only(layer(ImageFilter::ColorMatrix(invert()), vec![red()])),
-        filters
+    let filters = ImageFilter::Chain(
+        [
+            blur.clone(),
+            ImageFilter::ColorMatrix(invert()),
+            shadow.clone(),
+        ]
+        .into(),
     );
-    assert_eq!(
-        cpu_only(layer(
-            ImageFilter::Chain(vec![blur.clone(), blur.clone()].into()),
-            vec![red()]
-        )),
-        filters
-    );
-    assert_eq!(cpu_only(layer(blur.clone(), vec![red()])), blurs);
-    assert_eq!(cpu_only(layer(shadow, vec![red()])), blurs);
-    // What a layer drawn off to the side has in it counts too.
-    assert_eq!(
-        cpu_only(layer(blur.clone(), vec![picture()])),
-        CpuOnly {
-            images: true,
-            ..blurs
-        }
-    );
+    assert_eq!(cpu_only(layer(filters, vec![red()])), none);
+    assert_eq!(cpu_only(layer(blur.clone(), vec![picture()])), images);
     // A layer in a clip outside the tile isn't drawn.
     let outside = PaintOp::ClipRect {
         rect: RectF::new(100.0, 100.0, 10.0, 10.0),
         anti_alias: true,
     };
     let mut hidden = vec![PaintOp::Save, outside];
-    hidden.extend(layer(blur, vec![red()]));
+    hidden.extend(layer(blur, vec![picture()]));
     hidden.push(PaintOp::Restore);
     assert_eq!(cpu_only(hidden), none);
-
-    // A blurred shape; a shadow with a hole, but not a plain one, which
-    // Vello has.
-    let blurred = PaintOp::DrawRect {
-        rect: square,
-        flags: PaintFlags {
-            blur: 2.0,
-            ..PaintFlags::fill(Color::BLACK)
-        },
-    };
-    assert_eq!(cpu_only(vec![blurred]), blurs);
-    let box_rect = gfx::RRectF::from_rect(square);
-    let box_shadow = |hole: Option<gfx::RRectF>| PaintOp::DrawShadow {
-        shape: box_rect.offset(2.0, 2.0),
-        hole,
-        clip: box_rect,
-        inside: false,
-        flags: PaintFlags {
-            blur: 2.0,
-            ..PaintFlags::fill(Color::BLACK)
-        },
-    };
-    assert_eq!(cpu_only(vec![box_shadow(None)]), none);
-    assert_eq!(cpu_only(vec![box_shadow(Some(box_rect))]), blurs);
 
     // A font with bitmaps.
     let emoji = std::fs::read(concat!(
@@ -3845,4 +3883,258 @@ fn collect_uncached_images_for_frames_overrides_frame_and_preserves_mipmap_targe
         crate::collect_uncached_images_for_frames(&list, &all, &params, &cache, &[(img_a.id, 1)],)
             .is_empty()
     );
+}
+
+/// A triangle, whose long side cuts pixels.
+fn wedge(size: f32) -> gfx::Path {
+    let p = PointF::new;
+    gfx::Path::polygons([vec![p(0.0, 0.0), p(size, 0.0), p(0.0, size * 0.7)]])
+}
+
+/// Where edges aren't smoothed a pixel is drawn whole or not at all: a
+/// shape's, a line's, a clip's, a clip to several paths'.
+#[test]
+fn without_smoothed_edges_pixels_are_whole() {
+    let all = || {
+        let mode = BlendMode::SrcOver;
+        filled(RectF::new(0.0, 0.0, 20.0, 20.0), RED_COLOR, mode)
+    };
+    for anti_alias in [true, false] {
+        let flags = || PaintFlags {
+            anti_alias,
+            ..PaintFlags::fill(RED_COLOR)
+        };
+        let path = wedge(16.0);
+        let paths = vec![wedge(16.0)];
+        let ways = [
+            vec![PaintOp::DrawPath {
+                path: path.clone(),
+                flags: flags(),
+            }],
+            vec![PaintOp::DrawLine {
+                p0: PointF::new(1.0, 2.0),
+                p1: PointF::new(18.0, 13.0),
+                flags: PaintFlags {
+                    style: compositor_paint::PaintStyle::Stroke { width: 3.0 },
+                    ..flags()
+                },
+            }],
+            vec![PaintOp::ClipPath { path, anti_alias }, all()],
+            vec![PaintOp::ClipPaths { paths, anti_alias }, all()],
+        ];
+        for (way, ops) in ways.into_iter().enumerate() {
+            let pixels = played(ops, 20.0, 20.0);
+            let alphas = pixels.pixels.as_chunks::<4>().0.iter().map(|p| p[3]);
+            let cut = alphas.clone().any(|alpha| alpha != 0 && alpha != 255);
+            assert_eq!(cut, anti_alias, "{way}");
+            assert!(alphas.clone().any(|alpha| alpha == 255), "{way}");
+        }
+    }
+}
+
+/// What is blurred, or put through a layer's filter, is combined with what
+/// is under it as a whole: by its blend mode and alpha, in its bounds.
+#[test]
+fn what_is_filtered_is_combined_as_a_whole() {
+    let under = || {
+        let all = RectF::new(0.0, 0.0, 40.0, 40.0);
+        filled(all, BLUE_COLOR, BlendMode::SrcOver)
+    };
+    let square = RectF::new(10.0, 10.0, 20.0, 20.0);
+    let out = PaintFlags {
+        blur: 1.0,
+        blend_mode: BlendMode::DstOut,
+        ..PaintFlags::fill(RED_COLOR)
+    };
+    let around = gfx::RRectF::from_rect(RectF::new(0.0, 0.0, 40.0, 40.0));
+    let ways = [
+        PaintOp::DrawRect {
+            rect: square,
+            flags: out.clone(),
+        },
+        // An inset shadow, its hole all outside.
+        PaintOp::DrawShadow {
+            shape: gfx::RRectF::from_rect(square),
+            hole: Some(gfx::RRectF::from_rect(RectF::new(90.0, 90.0, 1.0, 1.0))),
+            clip: around,
+            inside: true,
+            flags: out,
+        },
+    ];
+    for (way, op) in ways.into_iter().enumerate() {
+        let pixels = played(vec![under(), op], 40.0, 40.0);
+        assert_eq!(pixels.pixel(20, 20), [0; 4], "{way}");
+        assert_eq!(pixels.pixel(2, 2), BLUE, "{way}");
+        let edge = pixels.pixel(10, 20);
+        assert!((60..200).contains(&edge[3]), "{way}: {edge:?}");
+    }
+
+    let filtered = |alpha, blend_mode| {
+        let layer = PaintOp::SaveLayer {
+            bounds: Some(RectF::new(0.0, 0.0, 20.0, 40.0)),
+            flags: LayerFlags {
+                alpha,
+                blend_mode,
+                image_filter: Some(ImageFilter::Blur { sigma: 1.0 }),
+            },
+        };
+        let red = filled(square, RED_COLOR, BlendMode::SrcOver);
+        played(vec![under(), layer, red, PaintOp::Restore], 40.0, 40.0)
+    };
+    let pixels = filtered(0.5, BlendMode::SrcOver);
+    let [r, g, b, a] = pixels.pixel(14, 20);
+    assert!(r.abs_diff(128) < 2 && b.abs_diff(127) < 2, "{r} {b}");
+    assert_eq!((g, a), (0, 255));
+    // Past the bounds, where the square is not.
+    assert_eq!(pixels.pixel(26, 20), BLUE);
+    assert_eq!(filtered(1.0, BlendMode::DstOut).pixel(14, 20), [0; 4]);
+}
+
+/// A filter is in the space it is drawn in: its blur scaled, its shadow's
+/// offset turned.
+#[test]
+fn a_filter_goes_through_the_matrix() {
+    let square = |side: f32| {
+        filled(
+            RectF::new(0.0, 0.0, side, side),
+            RED_COLOR,
+            BlendMode::SrcOver,
+        )
+    };
+    let through = |transform, filter, side| {
+        let mut ops = vec![
+            PaintOp::Translate { dx: 30.0, dy: 30.0 },
+            PaintOp::Concat { transform },
+        ];
+        ops.extend(layer(filter, vec![square(side)]));
+        played(ops, 60.0, 60.0)
+    };
+    let blur = |sigma| ImageFilter::Blur { sigma };
+    let doubled = through(Affine::scale(2.0, 2.0), blur(2.0), 8.0);
+    let same = through(Affine::IDENTITY, blur(4.0), 16.0);
+    assert_eq!(doubled.pixels, same.pixels);
+
+    let shadow = ImageFilter::DropShadow {
+        offset: (20.0, 0.0),
+        sigma: 0.0,
+        color: BLUE_COLOR,
+        shadow_only: false,
+    };
+    // A quarter turn: right is down.
+    let turned = through(Affine::rotate(90.0), shadow, 8.0);
+    assert_eq!(turned.pixel(26, 34), [255, 0, 0, 255]);
+    assert_eq!(turned.pixel(26, 54), BLUE);
+    assert_eq!(turned.pixel(46, 34), [0; 4]);
+}
+
+/// How far a filter reaches is counted for the layers it is in, not for
+/// those before it.
+#[test]
+fn a_filter_reaches_as_far_as_the_one_before_it() {
+    let shadow = ImageFilter::DropShadow {
+        offset: (1500.0, 0.0),
+        sigma: 0.0,
+        color: BLUE_COLOR,
+        shadow_only: true,
+    };
+    let away = |y: f32| {
+        let square = RectF::new(-1500.0, y, 10.0, 10.0);
+        let square = filled(square, RED_COLOR, BlendMode::SrcOver);
+        layer(shadow.clone(), vec![square])
+    };
+    let pixels = played([away(0.0), away(10.0)].concat(), 10.0, 20.0);
+    assert_eq!((pixels.pixel(5, 5), pixels.pixel(5, 15)), (BLUE, BLUE));
+}
+
+/// A shadow of corners all alike, which Vello has as it is, is as one of
+/// corners a hair apart, which is a shape blurred.
+#[test]
+fn a_shadow_is_alike_whichever_way_it_is_blurred() {
+    let shadow = |radius: f32| {
+        let mut shape = gfx::RRectF::from_rect(RectF::new(20.0, 20.0, 60.0, 60.0));
+        shape.radii = [gfx::SizeF::new(24.0, 24.0); 4];
+        shape.radii[0] = gfx::SizeF::new(radius, radius);
+        let shadow = PaintOp::DrawShadow {
+            shape,
+            hole: None,
+            clip: gfx::RRectF::from_rect(RectF::new(200.0, 200.0, 1.0, 1.0)),
+            inside: false,
+            flags: PaintFlags {
+                blur: 6.0,
+                ..PaintFlags::fill(Color::BLACK)
+            },
+        };
+        played(vec![shadow], 100.0, 100.0)
+    };
+    let (alike, apart) = (shadow(24.0), shadow(24.01));
+    let off = std::iter::zip(&alike.pixels, &apart.pixels).map(|(a, b)| a.abs_diff(*b));
+    let most = off.max().unwrap();
+    assert!(most <= 8, "{most}");
+}
+
+/// What goes by the matrix besides shapes: a cleared rect, an op's own
+/// clip, and the clips there were when a canvas's pixels are written.
+#[test]
+fn clears_and_clips_go_through_the_matrix() {
+    let all = |mode| filled(RectF::new(-20.0, -20.0, 60.0, 60.0), RED_COLOR, mode);
+    let there = PaintOp::Translate { dx: 10.0, dy: 0.0 };
+    let square = RectF::new(0.0, 0.0, 5.0, 5.0);
+    let cleared = played(
+        vec![
+            all(BlendMode::SrcOver),
+            there.clone(),
+            PaintOp::ClearRect { rect: square },
+        ],
+        20.0,
+        5.0,
+    );
+    let p = PointF::new;
+    let clipped = played(
+        vec![
+            there.clone(),
+            PaintOp::DrawClipped {
+                polygon: vec![p(0.0, 0.0), p(5.0, 0.0), p(5.0, 5.0), p(0.0, 5.0)].into(),
+                op: Box::new(all(BlendMode::SrcOver)),
+            },
+        ],
+        20.0,
+        5.0,
+    );
+    for x in 0..20 {
+        let inside = (10..15).contains(&x);
+        assert_eq!(cleared.pixel(x, 2)[3] == 0, inside, "{x}");
+        assert_eq!(clipped.pixel(x, 2)[3] == 255, inside, "{x}");
+    }
+
+    let list = list_of(vec![
+        there,
+        PaintOp::ClipRect {
+            rect: square,
+            anti_alias: false,
+        },
+        PaintOp::WritePixels {
+            x: 0,
+            y: 0,
+            size: Size::new(1, 1),
+            pixels: Arc::from([0, 0, 255, 255]),
+        },
+        all(BlendMode::SrcOver),
+    ]);
+    let mut pixels = [0; 20 * 5 * 4];
+    let size = Size::new(20, 5);
+    crate::draw_into(&list, &RasterCache::default(), size, false, &mut pixels);
+    let row: Vec<[u8; 4]> = pixels[20 * 4 * 2..20 * 4 * 3].as_chunks::<4>().0.to_vec();
+    for (x, pixel) in row.iter().enumerate() {
+        assert_eq!(pixel[3] == 255, (10..15).contains(&x), "{x}");
+    }
+}
+
+#[test]
+fn a_line_has_no_area_to_fill() {
+    let line = |flags| {
+        let (p0, p1) = (PointF::new(0.0, 5.0), PointF::new(10.0, 5.0));
+        played(vec![PaintOp::DrawLine { p0, p1, flags }], 10.0, 10.0).pixel(5, 5)
+    };
+    assert_eq!(line(PaintFlags::fill(BLUE_COLOR)), [0; 4]);
+    assert_eq!(line(PaintFlags::stroke(BLUE_COLOR, 2.0)), BLUE);
 }

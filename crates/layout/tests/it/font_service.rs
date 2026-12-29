@@ -453,7 +453,8 @@ fn files_are_asked_for_sixteen_at_a_time() {
 }
 
 /// A browser of one family, `Mixed`, whose faces are of files that name
-/// other families: Ahem, and Lato, a file of two of its faces.
+/// other families: Ahem, and Lato, a file of two of its faces. Each has a
+/// second one just like it, of the other file.
 struct Mixed {
     log: Log,
 }
@@ -474,6 +475,8 @@ impl FontDataService for Mixed {
                 face(0, 400.0, FaceStyle::Normal),
                 face(1, 700.0, FaceStyle::Normal),
                 face(1, 700.0, FaceStyle::Italic),
+                face(1, 400.0, FaceStyle::Normal),
+                face(0, 700.0, FaceStyle::Normal),
             ],
         })
     }
@@ -502,7 +505,7 @@ impl FontDataService for Mixed {
 /// A family's faces are the family's, as the browser has them, whatever
 /// family their files name (a family of DirectWrite's may group files of
 /// several typographic families); a file of several of its faces is asked
-/// for once.
+/// for once. Of faces just alike, the first is used.
 #[test]
 fn a_familys_faces_are_its_own_whatever_their_files_name() {
     let log = Log::default();
@@ -519,6 +522,79 @@ fn a_familys_faces_are_its_own_whatever_their_files_name() {
         fonts,
         [&font_file("Ahem.ttf"), &font_file("Lato-Medium.ttf")]
     );
+}
+
+/// A browser of one family, `name`, of the first face of each of `files`, in
+/// `order`.
+struct Collections {
+    name: &'static str,
+    files: [Vec<u8>; 2],
+    order: [u32; 3],
+}
+
+impl FontDataService for Collections {
+    fn family(&mut self, _: u32) -> Option<FontFamilyFaces> {
+        Some(FontFamilyFaces {
+            name: self.name.to_owned(),
+            faces: self
+                .order
+                .map(|file| faces("", file..file + 1).faces.remove(0))
+                .to_vec(),
+        })
+    }
+
+    fn fallback(&mut self, _: [u8; 4]) -> Vec<u32> {
+        Vec::new()
+    }
+
+    fn files(&mut self, files: &[u32]) -> Vec<Option<FontFileBytes>> {
+        let bytes = |&file: &u32| -> FontFileBytes { Arc::new(self.files[file as usize].clone()) };
+        files.iter().map(|file| Some(bytes(file))).collect()
+    }
+}
+
+/// `font` as a collection of itself alone, and `more` bytes at the end.
+fn collection_of(font: &[u8], more: usize) -> Vec<u8> {
+    const HEADER: u32 = 16;
+    let mut out = b"ttcf".to_vec();
+    for field in [0x0001_0000, 1, HEADER] {
+        out.extend(field.to_be_bytes());
+    }
+    out.extend(font);
+    let tables = usize::from(u16::from_be_bytes([font[4], font[5]]));
+    for table in 0..tables {
+        // A table's offset is from the start of the file.
+        let at = HEADER as usize + 12 + 16 * table + 8;
+        let offset = u32::from_be_bytes(out[at..at + 4].try_into().unwrap());
+        out[at..at + 4].copy_from_slice(&(offset + HEADER).to_be_bytes());
+    }
+    out.resize(out.len() + more, 0);
+    out
+}
+
+/// Of faces just alike in font collections, the family's first is used; and
+/// where the files' own names differ from the family's, its first file's.
+#[test]
+fn the_first_of_like_faces_of_collections_is_used() {
+    let lato = std::fs::read(test_fonts().join("Lato-Medium.ttf")).unwrap();
+    let collections = || [collection_of(&lato, 0), collection_of(&lato, 4)];
+    for (name, files, order) in [
+        ("Lato", collections(), [0, 1, 0]),
+        ("Lato", collections(), [1, 0, 1]),
+        ("Mixed", [collection_of(&lato, 0), lato.clone()], [0, 1, 1]),
+    ] {
+        let names = FontNames {
+            names: vec![(name.to_owned(), 0)],
+            families: 1,
+            generics: Vec::new(),
+        };
+        let first = files[order[0] as usize].len();
+        let service = Collections { name, files, order };
+        let cx = TextContext::with_font_service(names, Box::new(service));
+        let html = format!("<div style='font: 20px {name}'>x</div>");
+        let (runs, _) = laid_out(&html, cx);
+        assert_eq!(runs[0].font.len, first, "{name} {order:?}");
+    }
 }
 
 fn font_file(name: &str) -> Font {

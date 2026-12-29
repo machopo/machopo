@@ -93,8 +93,7 @@ def trace_now() -> int:
 PREPARED = re.compile(r"^(?P<time>\d{4}-\d\d-\d\dT[\d:.]+Z)\s.*prepared tiles (?P<counts>.*)$")
 COUNT = re.compile(r"(\w+)=(\d+)")
 # What the log counts of the tiles a `PrepareTiles` rastered.
-COUNTS = ("rastered", "solid", "skipped", "gpu", "gpu_but_images", "images", "masks", "filters", "blurs", "patterns",
-          "bitmap_glyphs")
+COUNTS = ("rastered", "solid", "skipped", "gpu", "gpu_but_images", "images", "masks", "patterns", "bitmap_glyphs")
 # The parts of a tile's raster, each a span on the thread that rasters it:
 # the playback (the scene built, then rendered), its pixels read for one
 # color, and put on the GPU (Viz's write and submit, in the upload).
@@ -401,8 +400,8 @@ def write_report(results: dict[str, dict], env: dict, window: bool, scale: float
         "could have drawn (of those rastered; `+ images`: those only their images kept from it):",
         "",
         "| Page | Phase | Scene | Render | Read for one color | Upload (write, submit) | GPU could | + images "
-        "| Masks | Filters | Blurs | Patterns | Bitmap glyphs |",
-        "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |",
+        "| Masks | Patterns | Bitmap glyphs |",
+        "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |",
     ]
     for page, phases in results.items():
         for phase, r in phases.items():
@@ -420,8 +419,8 @@ def write_report(results: dict[str, dict], env: dict, window: bool, scale: float
             submit = parts.get("SharedImage::Submit", {}).get("total_ms", 0)
             lines.append(f"| {page} | {phase} | {part('raster::scene')} | {part('raster::render')} | "
                          f"{part('TileManager::ScanTile')} | {part('TileManager::UploadTile')} ({write}, {submit}) | "
-                         f"{share('gpu')} | {share('gpu_but_images')} | {share('masks')} | {share('filters')} | "
-                         f"{share('blurs')} | {share('patterns')} | {share('bitmap_glyphs')} |")
+                         f"{share('gpu')} | {share('gpu_but_images')} | {share('masks')} | "
+                         f"{share('patterns')} | {share('bitmap_glyphs')} |")
     lines += [
         "",
         "The browser's side and the GPU process's (ms: count, total, longest), and each frame's time from the "

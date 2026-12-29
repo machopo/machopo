@@ -21,10 +21,10 @@ upstream = "https://github.com/DioxusLabs/taffy"
 upstream_rev = "6d53ad8f1512974d8bdeb9d1a298702388106173"
 
 [vello]
-# The `machopo` branch: upstream's main (2026-11-10) at `upstream_rev` and the
+# The `machopo` branch: upstream's main (2026-12-21) at `upstream_rev` and the
 # commits in `patches/vello/`.
 upstream = "https://github.com/linebender/vello"
-upstream_rev = "112736df245f36181b73b0f34cf29de8159fb1a2"
+upstream_rev = "b14c41d4efb5aa1127c8509366185559cbd08720"
 
 [wpt]
 # Upstream, not a fork: machopo never changes it. Its files must stay byte for

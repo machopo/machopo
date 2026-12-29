@@ -309,12 +309,12 @@ jpeg-encoder = "0.7.1"
 # API is the next release's and whose skrifa is ours, plus our changes, each a
 # patch in `patches/vello/`); see the fork's README.machopo.md
 # (github.com/wusyong/vello).
-vello_cpu = { git = "https://github.com/wusyong/vello", rev = "57d3408f0e0e6f71a5ee7d1b8bf5e11d037aa84b", default-features = false, features = ["std", "text", "png", "u8_pipeline"] }
+vello_cpu = { git = "https://github.com/wusyong/vello", rev = "b18c1ad3ce7b56217dc9190eaae5a5f068c930e9", default-features = false, features = ["std", "text", "png", "u8_pipeline"] }
 # vello_cpu's own, for Viz to plan its blur as raster's is planned.
-vello_common = { git = "https://github.com/wusyong/vello", rev = "57d3408f0e0e6f71a5ee7d1b8bf5e11d037aa84b", default-features = false, features = ["std"] }
-glifo = { git = "https://github.com/wusyong/vello", rev = "57d3408f0e0e6f71a5ee7d1b8bf5e11d037aa84b", default-features = false, features = ["std"] }
+vello_common = { git = "https://github.com/wusyong/vello", rev = "b18c1ad3ce7b56217dc9190eaae5a5f068c930e9", default-features = false, features = ["std"] }
+glifo = { git = "https://github.com/wusyong/vello", rev = "b18c1ad3ce7b56217dc9190eaae5a5f068c930e9", default-features = false, features = ["std"] }
 # Font metrics and variable-font axis coordinates (`text` and Vello).
-skrifa = "0.49"
+skrifa = "0.50"
 # PNG's deflate, to read back what `png` wrote (raster's tests).
 fdeflate = "0.3"
 tracing = "0.1"
@@ -336,9 +336,9 @@ icu_properties = { version = "2.3", features = ["compiled_data"] }
 # Unicode normalization for OpenType shaping (`text`).
 icu_normalizer = { version = "2.3", features = ["compiled_data"] }
 # System font enumeration and matching (`text`, unmodified crates.io release).
-fontique = "0.13"
+fontique = "0.14"
 # OpenType shaping (`text`, pure Rust HarfBuzz port on `read-fonts`).
-harfrust = "0.15"
+harfrust = "0.16"
 # UAX #9 bidirectional algorithm (`text`), driven by `icu_properties` via
 # `BidiDataSource` so no duplicate Unicode bidi tables are compiled in.
 unicode-bidi = { version = "0.3", default-features = false }
@@ -353,7 +353,7 @@ kurbo = "0.13"
 # README.machopo.md (github.com/wusyong/taffy).
 taffy = { git = "https://github.com/wusyong/taffy", rev = "6f90b06e5583f828b4145ecf9b07f7e2d9a648f7", default-features = false, features = ["std", "block_layout", "float_layout", "flexbox", "grid", "content_size", "calc"] }
 # OpenType table reading (`text`, `layout`, and splitting font collections).
-read-fonts = "0.46"
+read-fonts = "0.47"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 # Rust's allocator in the `machopo` executable (`shell`): mimalloc v3, built with
 # `cc`, as Chromium's allocations go through PartitionAlloc; the platform's
@@ -464,7 +464,7 @@ quote = "1"
 proc-macro2 = "1"
 trybuild = "1"
 # Synthetic OpenType fonts built in `text` crate tests.
-write-fonts = "0.55"
+write-fonts = "0.56"
 # Only the declarative `ctor!`, through `bindings`'s re-export.
 ctor = { version = "1", default-features = false, features = ["std"] }
 

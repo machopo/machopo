@@ -402,17 +402,24 @@ impl ServedFonts {
                 self.files.insert(file, bytes);
             }
         }
-        let mut ours = None;
-        for face in &faces {
-            let Some(Some(blob)) = self.files.get(&face.file) else {
-                continue;
-            };
+        let usable: Vec<(&FontFace, &Blob<u8>)> = faces
+            .iter()
+            .filter_map(|face| Some((face, self.files.get(&face.file)?.as_ref()?)))
             // Skip faces without a `head` table or with `unitsPerEm == 0`
             // (e.g. Apple bitmap fonts such as GB18030 Bitmap).
-            if !font_has_usable_em(blob.as_ref(), face.index) {
-                continue;
-            }
+            .filter(|(face, blob)| font_has_usable_em(blob.as_ref(), face.index))
+            .collect();
+        // Of faces that match alike the first is taken, and the collection
+        // puts those it is given before those the family has: the last goes
+        // first.
+        let mut ours = None;
+        for (at, &(face, blob)) in usable.iter().enumerate().rev() {
             let id = if is_font_collection(blob.as_ref()) {
+                // Its faces go together, where its first one is.
+                let of_file = |other: &&(&FontFace, _)| other.0.file == face.file;
+                if usable[..at].iter().any(|other| of_file(&other)) {
+                    continue;
+                }
                 let families = self.collections.entry(face.file).or_insert_with(|| {
                     collection
                         .register_fonts(blob.clone(), None)
@@ -420,10 +427,12 @@ impl ServedFonts {
                         .map(|(id, fonts)| (id, fonts.iter().map(|font| font.index()).collect()))
                         .collect()
                 });
-                families
-                    .iter()
-                    .find(|(_, indices)| indices.contains(&face.index))
-                    .map(|&(id, _)| id)
+                usable[at..].iter().filter(of_file).find_map(|(face, _)| {
+                    families
+                        .iter()
+                        .find(|(_, indices)| indices.contains(&face.index))
+                        .map(|&(id, _)| id)
+                })
             } else {
                 let info = FontInfoOverride {
                     family_name: Some(&name),
@@ -435,13 +444,14 @@ impl ServedFonts {
                     }),
                     weight: Some(FontWeight::new(face.weight)),
                     axes: None,
+                    unicode_range: None,
                 };
                 collection
                     .register_fonts(blob.clone(), Some(info))
                     .first()
                     .map(|&(id, _)| id)
             };
-            ours = ours.or(id);
+            ours = id.or(ours);
         }
         ours
     }

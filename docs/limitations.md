@@ -370,7 +370,7 @@
 - 合成粗體：測試字型的 Lato 只放了 Medium，`bold` 由 raster 合成（把外框線往外推，glifo 的做法），和真正的 Bold 字重不同、也和 Skia 合成的粗細略有不同。合成的條件是 `font-synthesis-weight` 是 `auto`、要求的字重到 600、字型不到 600、沒有 `wght` 軸（`text` 的 `needs_synthetic_bold`），和 Blink 的 fallback 字型、Firefox 一樣；Blink 在 Linux 和 Windows 上的一般路徑（fontique 也是）要求的字重要比字型重 200 以上，所以在那裡 Medium 字型的 `bold` 不加粗，machopo 會加粗；Blink 在 macOS 上從 501 起就合成，machopo 的 501 到 599 不合成。
 - raster 用 vello_cpu，它缺的和 Skia 不同的地方每一項列在 `docs/render-gaps.md`；看得到、讀得到的：
   - 文字比 Chrome 細、淡（沒有 gamma 和對比的調整），深色背景上的淺色字最明顯；大面積、顏色相近的漸層可能有色帶（沒有 dithering）。
-  - canvas 的 `source-in`、`source-out`、`destination-in`、`destination-atop` 配落在畫布裡的 `clip()` 時，clip 外面的像素也被清掉。
+  - `drop-shadow()` 和 canvas 的陰影（`shadowOffsetX`、`shadowOffsetY`）離原來的東西超過 2,048 個 device pixel 時不畫。
   - 線寬遠大於線段長度的 bevel 接合，內側多畫一塊。
   - `getImageData` 讀到的半透明混色和漸層的顏色可能和 Chrome 差 1。
   - 邊長超過 65,535 的 canvas 畫不出東西。
@@ -383,7 +383,6 @@
 
 ## Compositor、layer 和 input
 
-- 有 `filter` 的元素多的時候，renderer 每個畫面都很慢：6×6 px、`blur(1px)` 加 `opacity` 的元素每個讓一個畫面多約 2.4 ms（Linux 的 ci build：100 個畫 5 個畫面 1.6 秒，1,000 個 12 秒；release build 一樣），1,500 個時 Viz 的 `BeginFrame` 等好幾秒才有回應。Chrome 畫 1,500 個的 5 個畫面不到 2 秒。時間花在 renderer 送出 frame 之前，原因還沒查。
 - 視窗被遮住或縮小時，renderer 照樣每個 `BeginFrame` 跑 main frame，只是 Viz 不畫：CPU 照樣在用（Chromium 會把被遮住的分頁設成隱藏，`WasHidden`，停掉 `BeginFrame` 和 `requestAnimationFrame`）。
 - 視窗模式的 `BeginFrame` 跟系統的 VSync（Windows 的 Compositor Clock／DXGI VBlank、macOS 14+ 的 `CADisplayLink`、Linux Wayland 的 `wl_surface.frame` callback），macOS 13 以下仍照固定的 16.7 ms。Wayland 的視窗沒被顯示時（最小化、被完全遮住）compositor 不送 callback，100 ms 後改由計時器照最後的更新率送，不降頻。headless 一回答就送下一個。
 - Browser 等 renderer 回答 hit test（滑鼠落在別的 process 的 iframe、Browser 自己判斷不了的地方）只在視窗裡有期限（200 ms，到期時照 Browser 自己的判斷送）：automation 和 headless 裡，那個 renderer 一直不回答時，那個輸入和之後的輸入一直等著，也不算進「沒有回應」（只看送出去等 ack 的輸入事件和 commit）。這兩個模式不開，是因為到期時送去的地方不同，忙碌的機器上測試會不穩。
