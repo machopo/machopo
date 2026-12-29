@@ -663,7 +663,7 @@ GPU 忙得過來時一樣；忙不過來時，worker 的比頁面自己畫的還
 
 **整段的檢查**（整個第 4 段）：
 
-- 整個 workspace 的測試過 11,236 個，1 個沒過：`shell` 的 `whatever_a_renderer_does_each_picture_comes_once_and_goes_back`，解影片的測試。機器很忙時 900 次裡約 40 次不過，4b 之前的版本也一樣，所以不是這一段弄壞的。原因在測試自己：它送出一包會讓驅動失敗的資料，GPU 那一側可能在 `send()` 回來之前就說失敗了，`send()` 直接回錯誤，測試還沒有記下這是它自己弄壞的。在 repo 外試過先記下再看錯誤，1,500 次都過；還沒有改進來。
+- 整個 workspace 的測試過 11,236 個，1 個沒過：`shell` 的 `whatever_a_renderer_does_each_picture_comes_once_and_goes_back`，解影片的測試。機器很忙時 900 次裡約 40 次不過，4b 之前的版本也一樣，所以不是這一段弄壞的。原因在測試自己：它送出一包會讓驅動失敗的資料，GPU 那一側可能在 `send()` 回來之前就說失敗了，`send()` 直接回錯誤，測試還沒有記下這是它自己弄壞的。改成先記下再看錯誤（2026-12-29，和這份 RFC 無關，自己一個 commit），機器很忙時跑 1,500 次都過。
 - 整個 workspace 的 clippy、`cargo fmt --check`、八個 `sanity.py`、`protocol_overview.py --check` 通過。
 - process 邊界：84 個情境和 20 個新的隨機種子都和預期一樣。
 - 真視窗的情境（Wayland）：127 份都過；驅動視窗的 pipe 測試和 Wayland 的平台測試也過。

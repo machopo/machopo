@@ -298,12 +298,14 @@ impl Video {
     /// and may be one that the driver fails at.
     fn send(&mut self, time: Duration, gives: u8, keeps: u8, fails: bool) -> Result<(), Over> {
         let packet = [gives, keeps, u8::from(fails)];
-        if self.decoder.send(&packet, Some(time))? == Sent::Full {
+        let sent = self.decoder.send(&packet, Some(time));
+        // Its driver may have failed at this one by now.
+        self.fails |= fails && sent != Ok(Sent::Full);
+        if sent? == Sent::Full {
             assert!(!self.needs_packet || self.has_finished, "it takes one");
             return Ok(());
         }
         self.needs_packet = false;
-        self.fails |= fails;
         if self.fails {
             return Ok(());
         }
