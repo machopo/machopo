@@ -4,13 +4,16 @@
 //! system. Web tests use them to send WPT's domains to the local wptserve
 //! without touching the machine's hosts file.
 
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 
 /// What a rule does with the host names it matches.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HostMapping {
-    /// Resolves to this address.
-    Address(IpAddr),
+    /// Resolves to this address, and to this port of it for a URL that
+    /// names none; port 0 (the rule has none) is the URL's scheme's. A URL
+    /// that names a port keeps it: hyper's connector puts it on whatever
+    /// address the resolver gives (Chromium replaces that one too).
+    Address(SocketAddr),
     /// Fails to resolve (Chromium's `^NOTFOUND`).
     NotFound,
 }
@@ -33,9 +36,11 @@ pub struct HostMappingRules {
 impl HostMappingRules {
     /// Parses Chromium's syntax: rules separated by commas, each
     /// `MAP <pattern> <replacement>`, where the replacement is an IP
-    /// address (IPv6 with or without brackets) or `^NOTFOUND`. Chromium's
-    /// other forms (`EXCLUDE`, a host name or a port as the replacement)
-    /// are errors: nothing needs them yet.
+    /// address (IPv6 with or without brackets), with `:<port>` if URLs
+    /// that name no port go to that one (IPv6 in brackets), or
+    /// `^NOTFOUND`. Chromium's other forms (`EXCLUDE`, a host name as the
+    /// replacement, a port in the pattern) are errors or match nothing:
+    /// nothing needs them yet.
     pub fn parse(text: &str) -> Result<Self, String> {
         let mut rules = Vec::new();
         for rule in text.split(',') {
@@ -52,12 +57,11 @@ impl HostMappingRules {
             let mapping = if replacement == "^NOTFOUND" {
                 HostMapping::NotFound
             } else {
-                let address = replacement
-                    .strip_prefix('[')
-                    .and_then(|a| a.strip_suffix(']'))
-                    .unwrap_or(replacement);
-                HostMapping::Address(address.parse().map_err(|_| {
-                    format!("the replacement must be an IP address or ^NOTFOUND: {rule:?}")
+                HostMapping::Address(address(replacement).ok_or_else(|| {
+                    format!(
+                        "the replacement must be an IP address, with a port or not, or \
+                         ^NOTFOUND: {rule:?}"
+                    )
                 })?)
             };
             rules.push(Rule {
@@ -83,6 +87,20 @@ impl HostMappingRules {
     }
 }
 
+/// `<address>` (its port 0), `<address>:<port>`, `[<address>]` or
+/// `[<address>]:<port>`; port 0 can't be asked for.
+fn address(replacement: &str) -> Option<SocketAddr> {
+    let bare = replacement
+        .strip_prefix('[')
+        .and_then(|a| a.strip_suffix(']'))
+        .unwrap_or(replacement);
+    if let Ok(ip) = bare.parse::<IpAddr>() {
+        return Some(SocketAddr::new(ip, 0));
+    }
+    let address: SocketAddr = replacement.parse().ok()?;
+    (address.port() != 0).then_some(address)
+}
+
 /// `base::MatchPattern`'s glob: `*` any run, `?` any one character.
 fn matches(pattern: &[u8], text: &[u8]) -> bool {
     match pattern.split_first() {
@@ -101,7 +119,10 @@ fn matches(pattern: &[u8], text: &[u8]) -> bool {
 mod tests {
     use super::*;
 
-    const LOCAL: HostMapping = HostMapping::Address(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST));
+    const LOCAL: HostMapping = HostMapping::Address(SocketAddr::new(
+        IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+        0,
+    ));
 
     #[test]
     fn the_first_matching_rule_decides() {
@@ -131,16 +152,28 @@ mod tests {
     #[test]
     fn patterns_and_replacements() {
         let rules = HostMappingRules::parse(
-            " map A?C.example [::1] ,, MAP *.example.org 10.0.0.1, MAP * ^NOTFOUND ",
+            " map A?C.example [::1] ,, MAP *.example.org 10.0.0.1, MAP six.port [::1]:8443, \
+             MAP *.port 127.0.0.1:8443, MAP six.bare ::1, MAP * ^NOTFOUND ",
         )
         .unwrap();
         assert_eq!(
             rules.map("abc.example"),
-            Some(HostMapping::Address("::1".parse().unwrap()))
+            Some(HostMapping::Address("[::1]:0".parse().unwrap()))
         );
+        for (host, address) in [
+            ("six.port", "[::1]:8443"),
+            ("four.port", "127.0.0.1:8443"),
+            ("six.bare", "[::1]:0"),
+        ] {
+            assert_eq!(
+                rules.map(host),
+                Some(HostMapping::Address(address.parse().unwrap())),
+                "{host}"
+            );
+        }
         assert_eq!(
             rules.map("x.y.example.org"),
-            Some(HostMapping::Address("10.0.0.1".parse().unwrap()))
+            Some(HostMapping::Address("10.0.0.1:0".parse().unwrap()))
         );
         // `?` is one character; the catch-all gets the rest.
         assert_eq!(rules.map("abbc.example"), Some(HostMapping::NotFound));
@@ -157,7 +190,11 @@ mod tests {
             "EXCLUDE localhost",
             "MAPS *.test 127.0.0.1",
             "MAP *.test localhost",
-            "MAP *.test 127.0.0.1:8000",
+            "MAP *.test localhost:8000",
+            "MAP *.test 127.0.0.1:0",
+            "MAP *.test 127.0.0.1:65536",
+            "MAP *.test 127.0.0.1:",
+            "MAP *.test [127.0.0.1",
         ] {
             assert!(HostMappingRules::parse(bad).is_err(), "{bad}");
         }

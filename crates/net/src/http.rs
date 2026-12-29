@@ -963,19 +963,23 @@ impl reqwest::dns::Resolve for MappedHostResolver {
             .flatten();
         Box::pin(async move {
             let start = TimeTicks::now();
-            // Port 0: the connector puts the URL's port on each address.
+            // Port 0: the connector puts the URL's port on each address
+            // (and on one a rule gave a port, if the URL names its own).
             let resolved: Vec<SocketAddr> = match mapping {
-                Some(HostMapping::Address(ip)) => vec![SocketAddr::new(ip, 0)],
+                Some(HostMapping::Address(address)) => vec![address],
                 Some(HostMapping::NotFound) => {
                     return Err(format!("{host}: not found (host mapping rules)").into());
                 }
                 None => tokio::net::lookup_host((host.as_str(), 0)).await?.collect(),
             };
-            if let Some(port) = target_port
-                && resolved
-                    .iter()
-                    .any(|addr| blocked_loopback.blocks_ip_port(addr.ip(), port))
-            {
+            // Either port may be the one connected to.
+            let blocked = resolved.iter().find_map(|addr| {
+                [Some(addr.port()), target_port]
+                    .into_iter()
+                    .flatten()
+                    .find(|&port| blocked_loopback.blocks_ip_port(addr.ip(), port))
+            });
+            if let Some(port) = blocked {
                 let err: Box<dyn std::error::Error + Send + Sync> =
                     Box::new(BlockedLoopbackPortError { host, port });
                 return Err(err);

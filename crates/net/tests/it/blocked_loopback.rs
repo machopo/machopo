@@ -69,9 +69,10 @@ fn blocks_literal_loopback_localhost_redirects_dns_rebinding_and_cache() {
         ),
     ]);
 
-    let rules = HostMappingRules::parse(
-        "MAP rebind.test 127.0.0.1, MAP rebind6.test ::ffff:127.0.0.1, MAP rebind0.test 0.0.0.0",
-    )
+    let rules = HostMappingRules::parse(&format!(
+        "MAP rebind.test 127.0.0.1, MAP rebind6.test ::ffff:127.0.0.1, MAP rebind0.test 0.0.0.0, \
+         MAP to-port.test 127.0.0.1:{blocked_port}, MAP from-port.test 127.0.0.1:1",
+    ))
     .unwrap();
     let params = NetworkContextParams {
         host_resolver_rules: rules,
@@ -91,6 +92,9 @@ fn blocks_literal_loopback_localhost_redirects_dns_rebinding_and_cache() {
         format!("http://rebind.test:{blocked_port}/json"),
         format!("http://rebind6.test:{blocked_port}/json"),
         format!("http://rebind0.test:{blocked_port}/json"),
+        // The rule's port, and the URL's over the rule's.
+        "http://to-port.test/json".to_owned(),
+        format!("http://from-port.test:{blocked_port}/json"),
         allowed_server.url("/redirect-ip"),
         allowed_server.url("/redirect-localhost"),
         allowed_server.url("/redirect-rebind"),
@@ -148,7 +152,10 @@ fn blocks_websocket_connections_to_blocked_loopback_ports() {
         }
     });
 
-    let rules = HostMappingRules::parse("MAP ws-rebind.test 127.0.0.1").unwrap();
+    let rules = HostMappingRules::parse(&format!(
+        "MAP ws-rebind.test 127.0.0.1, MAP ws-to-port.test 127.0.0.1:{blocked_port}"
+    ))
+    .unwrap();
     let network = NetworkContext::start(NetworkContextParams {
         host_resolver_rules: rules,
         blocked_loopback_ports: vec![blocked_port],
@@ -160,6 +167,7 @@ fn blocks_websocket_connections_to_blocked_loopback_ports() {
         format!("ws://127.0.0.1:{blocked_port}/devtools/browser"),
         format!("ws://localhost:{blocked_port}/devtools/browser"),
         format!("ws://ws-rebind.test:{blocked_port}/devtools/browser"),
+        "ws://ws-to-port.test/devtools/browser".to_owned(),
     ]
     .into_iter()
     .enumerate()

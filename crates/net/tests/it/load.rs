@@ -409,6 +409,7 @@ fn https_server() -> TestServer {
 
 #[test]
 fn host_mapping_rules() {
+    let other = server(&[("/page", Route::ok("text/plain", "the other"))]);
     let server = server(&[("/page", Route::ok("text/plain", "mapped"))]);
     let network = NetworkContext::start(web_test_params()).unwrap();
     let get = |host: &str| {
@@ -454,6 +455,25 @@ fn host_mapping_rules() {
         assert_eq!(refused.code, NetErrorCode::NameNotResolved, "{host}");
     }
     assert_eq!(server.requests().len(), before, "nothing was connected to");
+
+    // A rule with a port sends the URLs that name none there, and leaves
+    // the others the port they name; what the server is asked for is still
+    // the URL's host.
+    let port = url::Url::parse(&server.url("/")).unwrap().port().unwrap();
+    let ports = NetworkContext::start(NetworkContextParams {
+        host_resolver_rules: net::HostMappingRules::parse(&format!("MAP *.test 127.0.0.1:{port}"))
+            .unwrap(),
+        ..Default::default()
+    })
+    .unwrap();
+    let get = |url: &str| fetch(&ports, url, RequestDestination::Document).unwrap();
+    assert_eq!(get("http://a.test/page").body, &b"mapped"[..]);
+    let asked = server.requests().pop().unwrap();
+    assert_eq!(asked.header("host"), Some("a.test"));
+    assert_eq!(
+        get(&other.url_for_host("a.test", "/page")).body,
+        &b"the other"[..]
+    );
 
     // Without rules, `.test` is the system's, which never resolves it
     // (RFC 6761).

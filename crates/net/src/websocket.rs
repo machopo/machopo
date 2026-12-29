@@ -508,6 +508,7 @@ async fn connect_tcp(
     blocked_loopback: &crate::blocked_loopback::BlockedLoopbackPorts,
     host: &str,
     port: u16,
+    names_port: bool,
 ) -> io::Result<TcpStream> {
     if blocked_loopback.contains_port(port) && crate::blocked_loopback::is_localhost_domain(host) {
         return Err(io::Error::new(
@@ -517,7 +518,12 @@ async fn connect_tcp(
     }
     let mapped = rules.map(host);
     let addrs: Vec<SocketAddr> = match mapped {
-        Some(HostMapping::Address(ip)) => vec![SocketAddr::new(ip, port)],
+        // The rule's port only for a URL that names none, as the requests'
+        // connector does.
+        Some(HostMapping::Address(address)) if address.port() != 0 && !names_port => {
+            vec![address]
+        }
+        Some(HostMapping::Address(address)) => vec![SocketAddr::new(address.ip(), port)],
         Some(HostMapping::NotFound) => {
             return Err(io::Error::new(
                 io::ErrorKind::NotFound,
@@ -528,7 +534,7 @@ async fn connect_tcp(
     };
     if addrs
         .iter()
-        .any(|addr| blocked_loopback.blocks_ip_port(addr.ip(), port))
+        .any(|addr| blocked_loopback.blocks_ip_port(addr.ip(), addr.port()))
     {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
@@ -789,6 +795,7 @@ pub(crate) async fn run_connection(
         return;
     };
 
+    let names_port = http_url.port().is_some();
     let host_lock = ctx.host_handshake_lock(&unbracketed_host, port);
     let handshake = async move {
         let _permit = host_lock.lock_owned().await;
@@ -798,6 +805,7 @@ pub(crate) async fn run_connection(
                 &ctx.inner.blocked_loopback,
                 &unbracketed_host,
                 port,
+                names_port,
             )
             .await
             .map_err(|_| HandshakeError::Transport)?;
@@ -1920,6 +1928,37 @@ mod tests {
         refused_rx.recv_timeout(Duration::from_secs(5)).unwrap();
         assert_eq!(eof_rx.recv_timeout(Duration::from_secs(5)).unwrap(), 0);
         assert!(handle.is_terminated());
+    }
+
+    #[test]
+    fn a_rules_port_is_for_urls_that_name_none() {
+        let listener = || std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let (rules_own, urls_own) = (listener(), listener());
+        let (rules_port, urls_port) = (
+            rules_own.local_addr().unwrap().port(),
+            urls_own.local_addr().unwrap().port(),
+        );
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let connected = |rule: &str, names_port| {
+            let rules = HostMappingRules::parse(rule).unwrap();
+            let blocked = crate::blocked_loopback::BlockedLoopbackPorts::default();
+            runtime
+                .block_on(connect_tcp(
+                    &rules, &blocked, "a.test", urls_port, names_port,
+                ))
+                .unwrap()
+                .peer_addr()
+                .unwrap()
+                .port()
+        };
+        let with_port = format!("MAP *.test 127.0.0.1:{rules_port}");
+        assert_eq!(connected(&with_port, false), rules_port);
+        assert_eq!(connected(&with_port, true), urls_port);
+        // A rule with none leaves the scheme's.
+        assert_eq!(connected("MAP *.test 127.0.0.1", false), urls_port);
     }
 
     #[test]

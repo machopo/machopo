@@ -227,8 +227,9 @@ Options:
                       second).
   --host-resolver-rules RULES
                       With --remote-debugging-pipe: hosts that resolve to a fixed
-                      address, or not at all, as Chromium's switch; web
-                      tests map WPT's domains to this machine with
+                      address (and port, for URLs that name none), or not
+                      at all, as Chromium's switch; web tests map WPT's
+                      domains to this machine with
                       \"MAP nonexistent.*.test ^NOTFOUND, MAP *.test 127.0.0.1\".
   --additional-trust-anchors PEM
                       With --remote-debugging-pipe: trust the root
