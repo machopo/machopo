@@ -995,8 +995,25 @@ release、headless，輪流各 12 次的中位數，第一個畫面：
 
 **變成 sRGB 的 texture**：1080p 每張約 16 ms，RGBA 的不到 0.1 ms；同一台的 Chrome 約 21 ms，原因一樣。
 
-**還沒有做的**：由顯示卡解的影片。解碼器和 ANGLE 這時才真的用同一個 device，要看的是：
+**真的影片，由顯示卡解**（同一段影片、真的視窗，共用之前和之後的 release，各一次；解碼器和 ANGLE 這時才真的用同一個 device）。每一格是 840 張裡沒看到幾張、最久停多久：
 
-1. 播 1080p60 的 H.264，旁邊一直編 220 行和 400 行的 shader，共用之前和之後各量一次。
-2. 每個 frame 把影片變成 texture，同時也編 shader；畫面要對。
+| 旁邊在做什麼 | 各自的 device | 共用 |
+| --- | --- | --- |
+| 沒事 | 1，26 ms | 2，29 ms |
+| 同一頁每個 frame 把影片變成 texture | 2，33 ms | 1，27 ms |
+| 別的網站一個接一個編 220 行的 shader | 1，沒有停 | **14，50 ms** |
+| 同上，400 行 | 1，沒有停 | **143，117 ms** |
+| 變成 texture，別的網站同時編 220 行的 | 沒有量 | 整個停住：下面的錯，修好之後還沒有再量 |
+
+- **一直編大的 shader 時會頓**，是共用造成的：驅動編的時候拿著 context 的鎖，解碼器拿一張解好的圖平常 0.1 ms，這時最久等 53 ms（220 行）和 108 ms（400 行），各自的 device 時最久 7 ms。先解好的 4 張撐不過去。RFC 0273 的決定 16 估一般的 shader 撐得住（33 ms 以內），那種還沒有用真的影片量過。
+- 要不要改（多解幾張、各自開一個 device，或照現在的），還沒有決定。
+- 這些 iframe 是故意的：不停地編從來沒有編過的 shader。一般的網頁多半在載入時編一次。
+
+**找到的錯：GPU process 自己等自己**，和共用無關，三個平台都是同一段。影片的圖變成 texture 之後，要等 GPU 讀完才還給解碼器；留著的是整個 image。網頁和 Viz 都先放手時，發現 GPU 讀完的那條 thread 放掉最後一份，image 又要拿 `submit_lock` 去等 GPU。wgpu 在 `submit` 裡看 GPU 做完了沒有，那時 `submit_lock` 就在這條 thread 自己手上，於是永遠停住：視窗不動，30 到 60 秒後 watchdog 換掉 GPU process。只有顯示卡解的、頁面上也在放的影片會，所以 CPU 解的那些測試都看不到；別的網站在編 shader 時 GPU 讀得晚，才容易碰上。改成留著的是 image 時直接放手，它自己本來就會等 GPU（`PictureToRead::drop_once_read`）。測試 `a_picture_whose_image_is_gone_goes_back_as_viz_submits` 在修之前停住，修好之後過；弄壞它的 4 條 mutant 都抓到。改的只有 `viz`：它的 467 個測試、`shell` 的 WebGL 和影片的測試都過。
+
+**同一頁的 frame 會晚**：所有網頁的 WebGL 在同一條 thread 上，別的網站編 220 行的 shader 時，把影片變成 texture 的那一頁 14 秒裡有 128 個 frame 超過 25 ms，最久 121 ms（CPU 解時量的）；它的 `<video>` 沒有因此多停。寫進 `docs/limitations.md`。
+
+**還沒有做的**：
+1. 修好之後，再量一次「變成 texture，別的網站同時編 shader」，畫面要對。
+2. 用真的影片量 120 行以內的 shader。
 3. `viz` 平常不跑的 `by_the_gpu`、`shell` 的 `accelerated_video`。
