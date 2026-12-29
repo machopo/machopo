@@ -19,7 +19,7 @@
 | C1：[RFC 0280](../0280-css-paint-gaps/README.md)，做完 2026-12-29 | 繪圖的小件 | `background-clip: text` 和它的 `-webkit-` 別名、`conic-gradient()`、`border-image` 畫出來、`list-style-image`、`content: url()` 和替代文字、`image-rendering`、`text-decoration-skip-ink`、`-webkit-text-stroke`、`background-attachment: fixed` | M | — | `css`、`computed_style`、`paint`、`raster` |
 | C2 | 值和文字的小件 | `env()`、`zoom`、`will-change`（containing block、stacking context 和 `@supports`）、`quotes` 和 `open-quote`、`text-wrap-style`、`text-align-last`、`line-break`、`grid` shorthand、`safe`／`unsafe`、`float: inline-start`、`field-sizing`、`accent-color`、字型的 `size-adjust` 和度量的 override、只要收下的（`touch-action`、`print-color-adjust`） | M | — | `css`、`computed_style`、`style_resolver`、`layout`、`text` |
 | C8：[RFC 0283](../0283-css-import/README.md) | `@import` | 載入（擋住 render、循環、重複的只抓一次）、`layer()`、`supports()`、media 條件、`scope()`、`CSSImportRule`；CSP 和 CORS 照 `<link>` 的 | S–M | — | `css`、`style`、`dom`、`dom_api`、`renderer` |
-| C3 | `mask` 和混色 | `mask` 的全部 longhand（圖片、漸層、`mask-composite`、`mask-mode`）、`mask-border` 不做；`mix-blend-mode`、`background-blend-mode`、和 `isolation` 接起來 | M | RFC 0277 先進 `main`（`README.md` 已決定的事項第 4 條） | `css`、`paint`、`compositor`、`viz`、`raster`、`protocol` |
+| C3 | `mask` 和混色 | `mask` 的全部 longhand（圖片、漸層、`mask-composite`、`mask-mode`）、`mask-border` 不做；`mix-blend-mode`、`background-blend-mode`、和 `isolation` 接起來 | M | —（等的 RFC 0277 在 2026-12-30 做完了） | `css`、`paint`、`compositor`、`viz`、`raster`、`protocol` |
 | H1 | 只有名字的 HTML 元素 | `<details>` 和 `<summary>`（`HTMLDetailsElement`、`name` 的互斥、`toggle`、`::details-content`）、`<fieldset>` 和 `<legend>` 的排版、`<progress>` 和 `<meter>` 的外觀、圖片的 `alt` 和破圖的圖示、`hidden=until-found` | M | — | `dom`、`dom_api`、`style`、`layout`、`paint` |
 | C4 | 捲軸和捲動的邊界 | `scrollbar-width`、`scrollbar-color`、`scrollbar-gutter`、`::-webkit-scrollbar`、`overscroll-behavior`、`scroll-margin`、`scroll-padding`、`overflow-clip-margin` | S–M | — | `css`、`layout`、`paint`、`compositor` |
 
@@ -141,7 +141,7 @@ B10
 - **三條線可以同時做**，也可以交給不同的機器：CSS 線動 `css`、`computed_style`、`style_resolver`、`paint`；HTML 線動 `dom`、`dom_api` 的元素和 `layout` 的 SVG；DOM 線動 `net`、`protocol`、`dom_api` 的 API。
 - **一條線裡一次一份**：CSS 線的每一份都改同樣的幾個檔案。
 - **真的相依的**：
-  - C3 最多人等：G2 用它的遮罩，C6 和 B5 用它的 `mix-blend-mode`。它和 G2、B5 都等 WebGL（RFC 0277）進 `main`；等的時候 C4 和 C5 先做。
+  - C3 最多人等：G2 用它的遮罩，C6 和 B5 用它的 `mix-blend-mode`。它和 G2、B5 等的 WebGL（RFC 0277）在 2026-12-30 做完了，可以開始。
   - C5 用 C4 的 `scroll-margin`、`scroll-padding`；B8 用 C7 的 `animation-composition`；D4 接 D1 的 timeline。
   - H4 等對話框（RFC 0276）。
   - B1 和 B3 都改每一種 layout，不能同時做。先 B1：分段的斷點記在 block 方向上，先有邏輯座標就不用寫兩次。

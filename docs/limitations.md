@@ -463,6 +463,7 @@
   - 頁面的 `<canvas>` 有 WebGL 1 和 2 的 context（`webgl`、`experimental-webgl`、`webgl2`），規範裡的函式和核准的擴充都有，少了的列在下面；有哪些擴充看顯示卡和驅動。
   - Viz 是 Browser 的 process 裡的 thread 時（`--in-process-gpu`、`--single-process`、GPU process 一直結束而退回之後）網頁沒有 WebGL：指令走 renderer 和 GPU process 之間的通道，這時沒有那條通道。Chrome 退回用 CPU 合成之後也沒有。
   - 沒有的擴充：`EXT_disjoint_timer_query`、`EXT_disjoint_timer_query_webgl2` 不給網頁（讓網頁很準地量 GPU 畫了多久，可以推出別的網頁在做什麼；Firefox 和 WebKit 也不給，Chrome 給）。`OVR_multiview2` 只有 VR 用得到，和兩個還是草案的（`WEBGL_draw_instanced_base_vertex_base_instance`、`WEBGL_multi_draw_instanced_base_vertex_base_instance`）都沒有做。
+  - 和 Chrome 不一樣、沒看過網頁靠它的小地方：`uniform1fv(null, 清單, srcOffset)` 的 `srcOffset` 超過清單時是 `INVALID_VALUE`（Chrome 因為位置是 `null` 什麼都不說）；`texImage2D()` 最後給一個不是圖片的元素時是 `TypeError`（照 WebIDL 的字面會變成緩衝區裡的位置 0，是 `INVALID_OPERATION`）；`renderbufferStorage` 給 `DEPTH_STENCIL` 時，問格式得到的是 `DEPTH24_STENCIL8`（Firefox 也是，Chrome 和 WebKit 說網頁給的那個）；`invalidateFramebuffer` 用在不完整的 framebuffer 上不是錯誤；`getInternalformatParameter` 對整數的格式只收 `SAMPLES`，打開擴充之後也收它帶來的格式。
   - 圖片一律先解成每個顏色 8 位元，當 `RGB10_A2`、`RGBA16F` 的 texture 時也是：10 或 16 位元的 PNG 少掉多的那些（Chrome 留著）。
   - 從 `<canvas>` 用 `transferControlToOffscreen()` 拿來的 `OffscreenCanvas`，worker 改了它的大小時，圖馬上換，頁面的排版要等 main thread，中間那幾個 frame 圖是拉開或壓扁的（Chrome 也是各走各的）。worker 結束之後最後一張留在畫面上；一個 renderer 的 context 滿了 64 個、別的 canvas 要開新的時，這種留著的先收掉，那裡變成空的。
   - `OffscreenCanvas` 的 `transferToImageBitmap()` 把 WebGL 的圖從 GPU process 讀回來（`ImageBitmap` 的像素在 renderer 裡），所以要等 GPU 畫完；Chrome 留在 GPU 上，不用等。

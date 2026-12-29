@@ -1,16 +1,16 @@
 # RFC 0277：網頁上的 WebGL 1 和 2
 
 - 開始日期：2026-12-28
-- 狀態：🚧 已排程：2026-12-28
+- 狀態：✅ 已完成：2026-12-30
 - 細節：`details.md`；進度和驗收：`progress.md`
 
 ## 摘要
 
-讓網頁用得到 WebGL：`canvas.getContext('webgl')` 和 `'webgl2'` 給出真的 context，網頁叫的 OpenGL 指令從 renderer 送到 GPU process，由 ANGLE 畫，畫好的圖不複製就由 Viz 合成。這是 WebGL 的第二份 RFC，底層（ANGLE、怎麼畫、怎麼把圖給 Viz）在 [RFC 0273](../0273-angle/README.md) 做完了。做完之後預設打開。
+讓網頁用得到 WebGL：`canvas.getContext('webgl')` 和 `'webgl2'` 給出真的 context，網頁叫的 OpenGL 指令從 renderer 送到 GPU process，由 ANGLE 畫，畫好的圖不複製就由 Viz 合成。這是 WebGL 的第二份 RFC，底層（ANGLE、怎麼畫、怎麼把圖給 Viz）在 [RFC 0273](../0273-angle/README.md)。三個平台都預設打開；Chrome 160 過得了的 Khronos 的測試，我們只有兩頁不過（`progress.md`）。
 
 ## 動機
 
-現況（2026-12-28，`main` 的 `e04c3b82`）：`getContext('webgl')` 和 `'webgl2'` 回 `null`，地圖、3D 的網頁、遊戲都不能用。GPU process 裡已經畫得出來，但只有測試用得到，`--webgl` 預設是 `off`。
+做之前（2026-12-28，`main` 的 `e04c3b82`），`getContext('webgl')` 和 `'webgl2'` 回 `null`，地圖、3D 的網頁、遊戲都不能用。GPU process 裡已經畫得出來，但只有測試用得到，`--webgl` 預設是 `off`。
 
 Chrome 的統計（chromestatus，2026-12-26，頁面瀏覽的百分比）：
 
@@ -30,7 +30,7 @@ Chrome 的統計（chromestatus，2026-12-26，頁面瀏覽的百分比）：
 3. 網頁不能靠 WebGL 讀到別的網頁或別的程式的東西，也不能弄壞瀏覽器：指令是不可信的輸入，畫太久或弄壞 GPU 的只影響它自己。
 4. 沒有用 WebGL 的網頁不多付：啟動時間、記憶體都量過。
 
-要解決的 `docs/limitations.md` 裡的限制：「WebGL 只有底層……網頁上還沒有」那一條和它的 Windows 那兩點、`<canvas>` 和 `OffscreenCanvas` 兩條裡的 WebGL 部分；`docs/test-gaps.md` 裡 `WebGL` 的 thread 卡住時 watchdog 會不會發現的那一列。
+還差的在 `docs/limitations.md` 的「Viz、GPU 和記憶體」的 WebGL 那一條。
 
 **不在範圍內**：
 
@@ -128,11 +128,11 @@ renderer 只記它本來就得記的，其他的問 GPU process（WebKit 的做�
 | 哪裡 | 做什麼 |
 | --- | --- |
 | `protocol` | 指令的表、問題和答案、每一種的上限 |
-| 新的 crate `webgl`（renderer 這一側，純 safe Rust，不碰 DOM） | context 記得的事、renderer 該做的檢查、排成一批；和 `canvas` 之於 2D 一樣 |
+| `webgl` 這個 crate（renderer 這一側，純 safe Rust，不碰 DOM） | context 記得的事、renderer 該做的檢查、排成一批；和 `canvas` 之於 2D 一樣 |
 | `dom_api`、`dom_js` | JS 的介面：約 230 個函式、560 個常數 |
 | `renderer`、`compositor` | 送出去、等答案、那一層、什麼時候交一張 |
 | `viz` | 收指令、檢查、叫 `gl_angle`；圖到了沒有 |
-| `gl_angle` | 其餘的 OpenGL 函式（現在約 45 個） |
+| `gl_angle` | WebGL 用得到的全部 OpenGL 函式（做之前約 45 個） |
 | `browser`、`shell` | 哪個網站不給、GPU process 換掉、`--webgl` 的預設 |
 
 ### 安全
@@ -144,18 +144,17 @@ renderer 只記它本來就得記的，其他的問 GPU process（WebKit 的做�
 
 ### 測試
 
-- **Khronos 的 WebGL 測試**（約 3,000 頁，21 MB）：主要的驗收。不放進 repo 也不上 CI，照 `test.py players` 的做法，固定一個 commit、下載時驗證雜湊、在本機跑，預期不過的列成一份清單。
+- **Khronos 的 WebGL 測試**（WebGL 1 有 971 頁，WebGL 2 有 2,865 頁；21 MB）：主要的驗收。不放進 repo 也不上 CI，照 `test.py players` 的做法，固定一個 commit、下載時驗證雜湊、在本機跑，預期不過的列成一份清單。
 - **WPT 的 `webgl/`**（19 個檔案）：介面的形狀、`texImage2D` 的來源。
-- **reftest 和情境**：DOM 和 canvas 同一個 frame 換、GPU process 換掉之後畫得回來、好幾頁同時用、背景的分頁。CI 上用 lavapipe。情境和 `about:demo` 都用預設的設定跑，所以第 5 段預設打開時才寫；在那之前由 `shell` 的 `webgl` 測試在真的 machopo 裡守。
+- **情境**：GPU process 換掉之後畫得回來、好幾頁同時用、背景的分頁。CI 上用 lavapipe。DOM 和 canvas 同一個 frame 換的由 `shell` 的 `webgl` 測試在真的 machopo 裡守：情境只比得出有沒有變，比不出兩個顏色一不一樣。
 - **fuzz**：收 renderer 訊息的那一層由現有的 `renderer_to_gpu` 多一種訊息。真的由 ANGLE 做的那一層是隨機指令的測試，種子固定，平常的 `cargo test` 就跑，指令照型別產生，之後加的自動在裡面：fuzzer 靠 coverage 找路，ANGLE 裡面看不到，用 fuzzer 沒有比較好。
-- **mutation test**：每一段照慣例。
 - **watchdog**：網頁編一個很久的 shader，GPU process 被換掉。
 
 ### 分階段
 
-每一段開始前只決定那一段的事。
+五段依序做，前四段要加 `--webgl=gpu` 才有。
 
-1. **一條路打通**：指令的表、一批一批送、問問題、canvas 自己一層、和頁面的 frame 對齊；`clear`、一個三角形、`getError`。要用 `--webgl=gpu` 才有。
+1. **一條路打通**：指令的表、一批一批送、問問題、canvas 自己一層、和頁面的 frame 對齊；`clear`、一個三角形、`getError`。
 2. **WebGL 1**：其餘的函式、圖片和影片當 texture、讀回像素、擴充（只有量 GPU 時間的不做，「已決定的事項」第 9 條）、context 不見和回來、數量的上限。
 3. **WebGL 2** 和它的擴充。
 4. **`OffscreenCanvas` 和 worker**。
@@ -222,7 +221,7 @@ renderer 只記它本來就得記的，其他的問 GPU process（WebKit 的做�
    - 全部：Chromium 登記 39 個，WebKit 的清單幾乎一樣，Firefox 少幾個。量過的 4 個用 WebGL 1 的頁面合起來問了 28 個（`details.md` 的「函式和擴充」），剩下的 11 個大多只是打開 ANGLE 的一個開關，其中一大半 WebGL 2 也要。原本寫的是只做最常用的，分兩次做沒有省到什麼。
    - 不給的那一個讓網頁很準地量 GPU 畫了多久，可以拿來從時間差推別人的資料。Firefox 和 WebKit 預設不給；Chromium 在有 site isolation 的平台上給，精度沒有看到調低。量過的頁面會問有沒有它，但沒有一頁真的拿它量時間。之後要給時只是多一個擴充，不影響別的；WebGL 2 的 `EXT_disjoint_timer_query_webgl2` 一樣。
    - 不選給但把時間取粗（像 `performance.now()` 的 0.1 ms）：要做的和照實給一樣多，沒查到誰這樣做，現在也沒有網頁需要。
-10. **影片在 GPU 上直接變成 texture，不經過 renderer，第 5 段、預設打開之前做**。顯示卡解碼的直接用 Viz 那邊的圖；CPU 解碼的把解出來的 YUV 送過去，由 GPU 換成 RGB。現在是在 renderer 裡用 CPU 換好再送（`progress.md` 的 2d）：1080p 一張要網頁等 6–10 ms，4K 要 18–22 ms，每秒 60 張的影片跟不上；Chrome 160 是 0.1 ms。
+10. **影片在 GPU 上直接變成 texture，不經過 renderer，第 5 段、預設打開之前做**。顯示卡解碼的直接用 Viz 那邊的圖；CPU 解碼的把解出來的 YUV 送過去，由 GPU 換成 RGB。原本是在 renderer 裡用 CPU 換好再送：1080p 一張要網頁等 6–10 ms，4K 要 18–22 ms，每秒 60 張的影片跟不上；Chrome 160 是 0.1 ms（`progress.md` 的「數字」）。
    - 誰這樣做：Chromium（`PaintCanvasVideoRenderer`）、Firefox（`SurfaceDescriptorGPUVideo`，CPU 解的走共用記憶體）、WebKit 在 Cocoa 上（`copyTextureFromVideoFrame`）。三家都留著經過 CPU 的路，走不了 GPU 時才用；我們的也留著。
    - 放在第 5 段：它只影響速度，先做的話第 3、4 段加上 WebGL 2 和 worker 時還要再改一次。
    - 不選維持現在：360 度影片、影片貼圖、視訊會議的背景模糊會卡。
@@ -244,17 +243,17 @@ renderer 只記它本來就得記的，其他的問 GPU process（WebKit 的做�
    - 代價：會配置的指令做之前要先估大小；很大的內容可能被擋。
 15. **一個網站 2 分鐘內第 2 次弄壞 GPU，就不給它 WebGL**；過 2 分鐘，或使用者自己重新整理、輸入網址時再給，和 Chromium 一樣（2026-12-29；三家的做法見 `details.md` 的「數量的上限和壞的網站」）。算的是兩種：GPU process 沒了，或 GPU 整個重置（看不出是誰弄的，那時有 WebGL 的網站都記一次）；驅動只放棄一個 context、別的照常（只記那一個網站）。不同的網站合起來 2 分鐘內 3 次時，誰都不給，一樣過 2 分鐘再給。
    - 合起來的那一條也用 2 分鐘，不用算 GPU process 當掉次數的 5 分鐘：一個網站 2 分鐘內到 2 次就停了，自己湊不到 3 次；用 5 分鐘的話，它隔 2 分鐘再來一次，就害所有網站都沒有。
-   - 原本想的是照驅動說的，只記造成重置的那個網站。做的時候查了 ANGLE：它從來不說是誰，一律是「不知道」；而且重置之後要換一個 GPU process 才開得了新的 context，所以和 GPU process 沒了是同一件事（5c）。
+   - 原本想的是照驅動說的，只記造成重置的那個網站。做的時候查了 ANGLE：它從來不說是誰，一律是「不知道」；而且重置之後要換一個 GPU process 才開得了新的 context，所以和 GPU process 沒了是同一件事。
    - 不選等使用者重新整理才再給：被連累的網站不會自己好。代價是壞的網頁一直開著時，過 2 分鐘又可以再弄壞。
    - 不選一次就不給：驅動偶爾出錯一次，開著的地圖和遊戲就都要重新整理。
    - 不選不分網站（Firefox、WebKit）：一個壞的網頁害到所有網頁。
-16. **Khronos 的測試裡 Chrome 160 過的，我們也要過，才預設打開**（2026-12-29；數字和三家的做法見 `details.md` 的「Khronos 的 WebGL 測試」）。沒過的幾乎都是同一件事：SVG 檔的 `<img>` 畫不進 canvas，這一段補上。剩下的一頁一頁列在 `scripts/webgl/expected.txt`，各寫理由。Windows 和 macOS 上也各跑一次整套；沒過的都要知道為什麼。
-17. **影片的顏色由 Viz 換好，再交給 ANGLE**（2026-12-29，第 5 段）。Viz 用自己的 device、和螢幕上同一個 shader，把影片的 YUV 換成 RGB，畫進和 ANGLE 共用的 texture；ANGLE 再用 `GL_CHROMIUM_copy_texture` 複製進網頁的 texture（上下顛倒、乘上 alpha、換格式都由它做）。ANGLE 等 Viz 畫完是排在 GPU 上等，CPU 不停。Chrome 這樣做。好處是換顏色的程式只有一份，WebGL 裡和螢幕上的顏色一定一樣，以後 GPU 畫的 2D canvas 和 WebGPU 也走同一條路；代價是 GPU 多畫一次，每個用到影片的 context 多一張 RGB 的圖（1080p 約 8 MB，4K 約 32 MB）。不選的：ANGLE 直接讀 YUV、自己換（Firefox、WebKit），少畫一次，但換顏色的程式要有兩份、三個平台各要一套只給影片用的匯入，Windows 還要先和解影片的共用 device；由 CPU 等 Viz 畫完再複製，最簡單，但所有網頁的 WebGL 在同一條 thread 上，會一起停。
-   - 不選照現在的樣子就打開：把 SVG 檔的圖示、地圖的標記畫進 WebGL 或 2D 的 canvas 很常見，現在什麼都沒有。
+16. **Khronos 的測試裡 Chrome 160 過的，我們也要過，才預設打開**（2026-12-29；數字和三家的做法見 `details.md` 的「Khronos 的 WebGL 測試」）。那時沒過的幾乎都是同一件事：SVG 檔的 `<img>` 畫不進 canvas，第 5 段補上。剩下的一頁一頁列在 `scripts/webgl/expected.txt`，各寫理由。Windows 和 macOS 上也各跑一次整套；沒過的都要知道為什麼。
+   - 不選不補就打開：把 SVG 檔的圖示、地圖的標記畫進 WebGL 或 2D 的 canvas 很常見，那時什麼都沒有。
    - 不選一頁都不能不過（Khronos 發認證的規則）：剩下的 Chrome 也不過，要改的是 ANGLE 和驅動；另有幾頁和 WPT 要的相反。
+17. **影片的顏色由 Viz 換好，再交給 ANGLE**（2026-12-29，第 5 段）。Viz 用自己的 device、和螢幕上同一個 shader，把影片的 YUV 換成 RGB，畫進和 ANGLE 共用的 texture；ANGLE 再用 `GL_CHROMIUM_copy_texture` 複製進網頁的 texture（上下顛倒、乘上 alpha、換格式都由它做）。ANGLE 等 Viz 畫完是排在 GPU 上等，CPU 不停。Chrome 這樣做。好處是換顏色的程式只有一份，WebGL 裡和螢幕上的顏色一定一樣，以後 GPU 畫的 2D canvas 和 WebGPU 也走同一條路；代價是 GPU 多畫一次，每個用到影片的 context 多一張 RGB 的圖（1080p 約 8 MB，4K 約 32 MB）。不選的：ANGLE 直接讀 YUV、自己換（Firefox、WebKit），少畫一次，但換顏色的程式要有兩份、三個平台各要一套只給影片用的匯入，Windows 還要先和解影片的共用 device；由 CPU 等 Viz 畫完再複製，最簡單，但所有網頁的 WebGL 在同一條 thread 上，會一起停。
 
 ## 之後的可能
 
 - WebGPU：自己一層的 canvas、圖和頁面對齊、context 不見的處理都用得到。
 - 用 GPU 畫 2D 的 canvas：它的圖可以直接當 WebGL 的 texture，不用讀回來再送。
-- Fast API calls：預設打開之後，真的網頁上量到呼叫的成本看得出來時再試。
+- Fast API calls：真的網頁上量到呼叫的成本看得出來時再試。
