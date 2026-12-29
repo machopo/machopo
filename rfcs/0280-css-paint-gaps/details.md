@@ -1,13 +1,13 @@
 # RFC 0280 的細節：繪圖的小件
 
-這份是 `README.md` 的補充：現在的程式碼有什麼可以用、每一個選擇的其他做法、和 Chromium 的對照、WPT 有多少。結論和決定以 `README.md` 為準。Chromium 的部分是 2026-12-29 讀 `main`（`1a825161`）的原始碼；標【推論】的還沒有用測試確認。
+這份是 `README.md` 的補充：做之前有什麼可以用、每一個選擇的其他做法、和 Chromium 的對照、WPT 前後過多少。結論和決定以 `README.md` 為準。Chromium 的部分是 2026-12-29 讀 `main`（`1a825161`）的原始碼。
 
-## 現在有什麼可以用
+## 做之前有什麼可以用
 
-| 要做的 | 已經有的 | 還缺的 |
+| 要做的 | 已經有的 | 缺的 |
 | --- | --- | --- |
 | `background-clip: text` | `PaintOp::SaveLayer` 的 `BlendMode::DstIn`、`PaintOp::DrawRecord`（`compositor_paint`） | 只畫後代的字的走訪（`paint`） |
-| `-webkit-text-stroke` | `DrawGlyphs` 配 `PaintStyle::Stroke`（`paint/src/svg.rs` 的 SVG 文字在用） | property、ink |
+| `-webkit-text-stroke` | `DrawGlyphs` 配 `PaintStyle::Stroke`（SVG 文字在用） | property、ink |
 | `conic-gradient()` | `GradientShaderKind::Sweep`（canvas 在用） | 解析、色標 |
 | `border-image` | 五個 longhand 和 shorthand 都解析、算好了（`css/src/border_image.rs`） | 下載、九宮格、ink |
 | `image-rendering` | `FilterQuality::{None, Low, Medium, High}` | property、傳到每個畫圖的地方 |
@@ -15,7 +15,7 @@
 | `text-decoration-skip-ink` | `GlyphInk`：每個字的上下左右（`text/src/ink.rs`） | 外框線和一條橫帶求交 |
 | `background-attachment` | 三個值都解析了；`ClipNode` 有自己的 transform；`WalkContext::fixed` | 用哪個 property tree 的 state、位置怎麼算 |
 
-`background-clip: text` 在 `paint_controller.rs` 的 `Previous::cached` 有陷阱：沒有自己的行的新 fragment，樣式、大小和圖都沒變時會沿用上次的 item。例子是 `<h1 class="gradient"><div>字</div></h1>`：改了 `<div>` 的字，`<h1>` 有新的 fragment，但是比的東西都一樣。
+`background-clip: text` 不能走 `paint_controller.rs` 的 `Previous::cached`：沒有自己的行的新 fragment，樣式、大小和圖都沒變時會沿用上次的 item。例子是 `<h1 class="gradient"><div>字</div></h1>`：改了 `<div>` 的字，`<h1>` 有新的 fragment，但是比的東西都一樣。
 
 ## 選擇和其他做法
 
@@ -32,16 +32,16 @@
 ### 樣式的圖怎麼進到 `layout`（第 3 段）
 
 - **C. 樣式指著圖**（2026-12-29 決定用這個）：`ImageUrl` 裡放一個 `OnceLock`，指向這份文件裡那個網址的圖；圖的結果（點陣圖、SVG、失敗）也是只寫一次的 `OnceLock`，還沒寫就是載入中。樣式平行算完之後，由 main thread 填。`layout` 和 `paint` 直接從樣式拿圖，兩邊都不用查網址，也不用 `unsafe` 和鎖。背景圖和邊框圖一起搬過來，只留一套；`FrameView` 還要記的是「同一個網址共用哪一張」和「哪些元素在等」。
-- **A. 用網址查圖的介面**（原本的看法）：建 box tree 時傳進去，和 `paint` 的 `BackgroundImages` 同一份。改動最小，但是現在的背景圖就是這樣做的，2026-12-29 查到兩個問題：
+- **A. 用網址查圖的介面**：建 box tree 時傳進去，和 `paint` 的 `BackgroundImages` 同一份。改動最小，但是原本的背景圖就是這樣做的，2026-12-29 查到兩個問題：
   - **認錯圖**：`FrameImages` 照順序查每個 frame 的表。iframe 的 CSP 是 `img-src 'none'`、背景的網址和外層頁面的一樣時，iframe 也畫出那張圖；Chrome 不畫。
   - **`data:` 網址很貴**：每次查都要把整個網址算一次 hash。6000 個小元素、每個 frame 都重算樣式和重畫，網址 1 KB 以下時每個 frame 16.7 ms（螢幕更新的上限），4 KB 是 33 ms，20 KB 是 67 ms；20 KB 時 main thread 六成以上的時間在算 hash。
 - **B. 圖的狀態存在 DOM 的元素上**：像 `<img>`，`layout` 不用改介面。但是 pseudo-element 沒有元素可以存，一個元素也可能有好幾張。
 
 其他瀏覽器（2026-12-29 看的原始碼）：Blink 的 `StyleImage`、WebKit 的 `StyleCachedImage`、Firefox 的 `LoadData` 都是 C；Servo 是 A（`resolved_images_cache`，用網址當 key，layout 是平行的所以有一個 `RwLock`）。Firefox 的樣式也是平行算的：worker 只算出網址，圖的請求等平行的部分結束後才由 main thread 寫進去（`nsIFrame::DidSetComputedStyle` 呼叫 `StartImageLoads`），不用鎖，靠 `unsafe impl Sync` 保證只有 main thread 會改；`OnceLock` 讓編譯器來保證。
 
-C 的代價：樣式不再是純粹的值（比較時不看那一格，和現在的 `referrer` 一樣）；沒有經過收集的樣式會畫不出圖，要在 debug build 檢查；`paint` 測試裡假的圖要改成填進樣式。圖還是留到文件結束，因為 DOM 的 list of available images 也拿著。
+C 的代價：樣式不再是純粹的值（比較時不看那一格，和 `referrer` 一樣）；沒有經過收集的樣式會畫不出圖，由 debug build 檢查。圖還是留到文件結束，因為 DOM 的 list of available images 也拿著。
 
-圖到了的時候要重建多少，兩種做法一樣：`::before`、`::after` 和 marker 走 `PSEUDO_STYLES_CHANGED` 現在的路，只重新收集那個元素的內容，裡面的盒子留著；一般元素的 `content` 沒有子盒子，整個重建也不貴。`layout` 的 `Images` 這個 trait 沒有人用，C 可以把它刪掉。
+圖到了的時候要重建多少，和選哪一種無關：`::before`、`::after` 和 marker 走 `PSEUDO_STYLES_CHANGED` 的路，只重新收集那個元素的內容，裡面的盒子留著；一般元素的 `content` 沒有子盒子，整個重建也不貴。
 
 ### 圖載入前要不要佔位置（第 3 段）
 
@@ -54,7 +54,7 @@ C 的代價：樣式不再是純粹的值（比較時不看那一格，和現在
 | `<img>` 的 `content: url()` | 0×0 | 40×20 | 16×16 的破圖圖示 |
 | 內側的 marker（連同後面的 7px） | 7px，不畫圓點 | 47px | 15px，變回圓點 |
 
-原本推論載入中的 marker 留 ascent 的一半，是錯的：留的是 0。都照 Chrome，除了破圖的圖示（machopo 的 `<img>` 也沒有，`docs/limitations.md`）。
+都照 Chrome，除了破圖的圖示（machopo 的 `<img>` 也沒有，`docs/limitations.md`）。
 
 ### `content` 和 `list-style-image` 收不收漸層（第 3 段）
 
@@ -66,7 +66,7 @@ C 的代價：樣式不再是純粹的值（比較時不看那一格，和現在
 選了 A（`README.md` 已決定的事項第 12、13 條）。
 
 - **A. `paint`**：和 Chromium 一樣。`paint` 沒有依賴 `text`，求交的函式從 `layout` 的 `TextFragment` 轉出去。
-- **B. `layout`**：結果跟著 fragment 一起快取，沒變的行不用再算。但是底線的有無、粗細和位置就變成 layout 的輸入，滑過連結加底線會重排。
+- **B. `layout`**：結果跟著 fragment 一起快取，沒變的行不用再算。但是底線的有無、粗細和位置會變成 layout 的輸入，滑過連結加底線會重排。
 
 快取的上限照 `GlyphInk` 的做法：滿了整批丟掉。
 
@@ -78,12 +78,12 @@ C 的代價：樣式不再是純粹的值（比較時不看那一格，和現在
 - **B. 照 Chromium 分兩條路**：簡單的合成，其他的每次捲動由 main thread 重畫。machopo 沒有第二條，要新做。
 - **C. 只做 canvas 的背景**（`<html>`、`<body>`）：最簡單，但是常見的用法是一個區塊的大圖。
 
-A 還沒解決的一種組合：同一個元素有 `background-clip: text` 又有 `fixed`，遮罩要跟著捲、背景不動，不能放在同一個 item 裡。Chromium 對這種情形走重畫。這時當成 `scroll`，記成限制。
+A 沒有解決的一種組合：同一個元素有 `background-clip: text` 又有 `fixed`，遮罩要跟著捲、背景不動，不能放在同一個 item 裡。Chromium 對這種情形走重畫。這時當成 `scroll`，記成限制。
 
-第 5 段開始前查的（2026-12-29）：
+動手前查的（2026-12-29）：
 
-- **A 的裁切，compositor 現在就會**：用一個暫時的測試確認過（沒有留在 repo 裡）。固定的 layer 配上跟著捲的 clip，捲 25px 後 clip 移 25px、內容不動；矩形、圓角、外面有 `opacity` 三種都對。要改的是 `paint` 的 `layerize`：這個 clip 要交給 compositor，不能畫進 layer 裡。
-- **B 還缺一樣**：machopo 的 compositor 捲動不等 main thread，重畫的背景會慢一個 frame。Chromium 有這種元素時，捲動等 main thread 重畫完才顯示。
+- **A 的裁切，compositor 本來就會**：用一個暫時的測試確認過（沒有留在 repo 裡）。固定的 layer 配上跟著捲的 clip，捲 25px 後 clip 移 25px、內容不動；矩形、圓角、外面有 `opacity` 三種都對。改的是 `paint` 的 `layerize`：這個 clip 交給 compositor，不畫進 layer 裡。
+- **B 缺一樣**：machopo 的 compositor 捲動不等 main thread，重畫的背景會慢一個 frame。Chromium 有這種元素時，捲動等 main thread 重畫完才顯示。
 - **每個固定的背景自成一個 layer，後面的內容再開一個**。`position: fixed` 的滿版方塊和文字交錯來模擬，800×526 的視窗、2x，靜止時的記憶體：
 
   | 固定的背景 | 0 個 | 1 個 | 3 個 | 10 個 | 30 個 | 90 個 |
@@ -91,7 +91,7 @@ A 還沒解決的一種組合：同一個元素有 `background-clip: text` 又�
   | 整個程式 | 80 MB | 100 MB | 140 MB | 278 MB | 686 MB | 1187 MB |
 
   捲動都還有 60 fps。會多到幾十個的寫法：聊天的對話泡泡，每個都用同一個 `fixed` 的漸層。
-- **raster 不看 clip**：`prepare_tiles` 只看 layer 和 viewport 的交集，一個 40px 高的泡泡也 raster 整個 viewport。cc 的 `visible_layer_rect` 會算進 clip。超過 tile 的預算時，看得到的 tile 也可能分不到。
+- **原本 raster 不看 clip**：`prepare_tiles` 只看 layer 和 viewport 的交集，一個 40px 高的泡泡也 raster 整個 viewport；超過 tile 的預算時，看得到的 tile 也可能分不到。cc 的 `visible_layer_rect` 會算進 clip，machopo 現在也是（已決定的事項第 15 條）。
 - **做完後的記憶體**（2026-12-29，真的 `background-attachment: fixed`，同樣的視窗和頁面大小，靜止時）：
 
   | 固定的背景 | 1 個 | 3 個 | 10 個 | 30 個 | 90 個 | 30 個，改成 `scroll` |
@@ -192,7 +192,7 @@ A 還沒解決的一種組合：同一個元素有 `background-clip: text` 又�
 
 ## WPT
 
-`../third_party/wpt` 的 `css/` 和 `compat/` 裡，檔名對得上的測試（不含 reference 和 support），和現在在清單裡的（`tests/wpt/include.txt`），2026-12-29 數的。這是找範圍用的，不是目標；每一段開始前先跑一次再挑。
+`../third_party/wpt` 的 `css/` 和 `compat/` 裡，檔名對得上的測試（不含 reference 和 support），和做之前在清單裡的（`tests/wpt/include.txt`），2026-12-29 數的。這是找範圍用的，不是目標：
 
 | 檔名有 | 測試 | 清單裡 |
 | --- | --- | --- |
@@ -206,9 +206,11 @@ A 還沒解決的一種組合：同一個元素有 `background-clip: text` 又�
 | `skip-ink` | 20 | 2 |
 | `text-stroke` | 4 | 0 |
 
-清單裡有幾個測試的預期結果現在寫的是「失敗」，做完要更新：`background-clip` 的解析、`border-image` 的 computed value、`list-style-image` 的解析和插值、`::marker` 的 `skip-ink`。
+下面是各段前後能自動跑的，都在 2026-12-29。漸層字、描邊和底線的在 `progress.md`。
 
-第 2 段開始前跑的（2026-12-29，`05dd86d4`，不含 `css-paint-api` 和 `printing`）：
+### 邊框圖、`conic-gradient()` 和 `image-rendering`
+
+做之前（第 1 段做完時，不含 `css-paint-api` 和 `printing`）：
 
 | 檔名有 | 過 | 沒過 | 沒過的是什麼 |
 | --- | --- | --- | --- |
@@ -217,7 +219,7 @@ A 還沒解決的一種組合：同一個元素有 `background-clip: text` 又�
 | `image-rendering` | 1 | 5 | 沒有這個 property |
 | `kind-of-widget-fallback-*-border-image-*` | 40 | 51 | 作者設了 `border-image-*` 的控制項要改用 CSS 的樣子畫（Blink 的 `is_border` 包含這五個 longhand，machopo 的只有 `border-*-{width,style,color}`） |
 
-做完後（2026-12-29）：
+做完後：
 
 | 檔名有 | 過 | 沒過 | 沒過的是什麼 |
 | --- | --- | --- | --- |
@@ -226,9 +228,27 @@ A 還沒解決的一種組合：同一個元素有 `background-clip: text` 又�
 | `image-rendering` | 3 | 3 | `smooth` 和 `high-quality`（Chrome 也沒有）2、Typed OM 1 |
 | `kind-of-widget-fallback-*-border-image-*` | 91 | 0 | |
 
-第 5 段開始前跑的（2026-12-29，用到 `fixed` 或 `local` 的背景、能自動跑的）：50 份沒過，24 份是 `fixed`，24 份是 `local`，另外 2 份無關（捲動的按鈕、Typed OM）。
+### 樣式的圖
 
-做完後（2026-12-29）：11 份沒過。
+檔名對得上的，加上內容用到 `content` 或 `list-style` 的圖的。做之前（第 2 段做完時）：
+
+| 哪些 | 過 | 沒過 | 沒過的是什麼 |
+| --- | --- | --- | --- |
+| 檔名有 `list-style-image` | 23 | 6 | 解析和插值沒有圖；另外有 Typed OM 和 `zoom` |
+| 檔名有 `element-replacement` | 5 | 11 | 一般元素的 `content` 沒有作用 |
+| 其他目錄裡用到的 | 15 | 26 | 大多是 `::before`、`::after` 和 marker 的圖沒有畫 |
+
+做完後：
+
+| 哪些 | 過 | 沒過 | 沒過的是什麼 |
+| --- | --- | --- | --- |
+| 檔名有 `list-style-image` | 24 | 5 | 插值（沒寫 `allow-discrete` 的 transition）、Typed OM、`zoom`、`image-orientation`、空的 list item 旁邊有 float |
+| 檔名有 `element-replacement` | 16 | 0 | |
+| 其他目錄裡用到的 | 25 | 16 | `open-quote` 4、直書 4、`filter()` 圖片 2、`image-orientation` 1、`@function` 1、捲動的 pseudo-element 1、marker 3（不是 list item 的 `::marker`、`::before::marker`、和旁邊的字分開 shape） |
+
+### 固定的背景
+
+用到 `fixed` 或 `local` 的背景的，做之前 50 份沒過（24 份 `fixed`、24 份 `local`、2 份無關），做完後 11 份沒過：
 
 | 沒過的 | 份數 | 為什麼 |
 | --- | --- | --- |
@@ -239,22 +259,6 @@ A 還沒解決的一種組合：同一個元素有 `background-clip: text` 又�
 | `css-break/background-attachment-fixed` | 1 | 多欄排版 |
 | `transform-fixed-bg-008.tentative` | 1 | `will-change` |
 | 捲動的按鈕、Typed OM | 2 | 和背景無關 |
-
-第 3 段開始前跑的（2026-12-29，`6068e5a5`），檔名對得上的，加上內容用到 `content` 或 `list-style` 的圖的：
-
-| 哪些 | 過 | 沒過 | 沒過的是什麼 |
-| --- | --- | --- | --- |
-| 檔名有 `list-style-image` | 23 | 6 | 解析和插值沒有圖；另外有 Typed OM 和 `zoom` |
-| 檔名有 `element-replacement` | 5 | 11 | 一般元素的 `content` 沒有作用 |
-| 其他目錄裡用到的 | 15 | 26 | 大多是 `::before`、`::after` 和 marker 的圖沒有畫 |
-
-做完後（2026-12-29）：
-
-| 哪些 | 過 | 沒過 | 沒過的是什麼 |
-| --- | --- | --- | --- |
-| 檔名有 `list-style-image` | 24 | 5 | 插值（沒寫 `allow-discrete` 的 transition）、Typed OM、`zoom`、`image-orientation`、空的 list item 旁邊有 float |
-| 檔名有 `element-replacement` | 16 | 0 | |
-| 其他目錄裡用到的 | 25 | 16 | `open-quote` 4、直書 4、`filter()` 圖片 2、`image-orientation` 1、`@function` 1、捲動的 pseudo-element 1、marker 3（不是 list item 的 `::marker`、`::before::marker`、和旁邊的字分開 shape） |
 
 ## 參考資料
 
