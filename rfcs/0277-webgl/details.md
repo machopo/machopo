@@ -175,10 +175,21 @@ A 的兩個地方要小心：
 | --- | --- | --- | --- |
 | 同時幾個 context | 一個 process 16 個（Android 8 個），worker 4 個（`webgraphicscontext3d_provider_impl.cc`） | 全部 1,000 個，一個網站 300 個 | 一個 process 16 個，worker 4 個（`WebGLRenderingContextBase.cpp`） |
 | 超過時 | 收掉最久沒用的，Console 有警告 | 同左【照記憶】 | 收掉最久沒用的 |
-| 弄壞 GPU 之後 | 2 分鐘內同一個網站兩次以上就不給；2 分鐘內共三波以上，所有網站都不給（`gpu_data_manager_impl_private.cc`） | 沒查 | 沒查 |
+| 弄壞 GPU 之後 | 2 分鐘內同一個網站兩次以上就不給；2 分鐘內共三波以上，所有網站都不給（`gpu_data_manager_impl_private.cc`） | 不看是哪個網站：GPU process 沒撐過 30 秒就又沒了的，第 7 次之後不再開（`GPUProcessManager.cpp`，`layers.gpu-process.max_restarts`） | 不看是哪個網站：30 秒內第 3 次時，所有網頁的 process 都結束（`WebProcessPool.cpp`） |
 
+- Chromium 算的是那時有 WebGL 的每一個網站（GPU process 沒了，不知道是誰），或驅動說是它的 context 造成重置的那一個（`gpu_host_impl.cc`）；使用者自己重新整理或輸入網址時，那個網站就又可以了（`web_contents_impl.cc`）。
 - `webglcontextlost` 有 `preventDefault()` 的才會還給它；Chromium 每 1 秒試一次。
 - 現在 GPU process 當掉三次（5 分鐘原諒一次），Viz 就退回 Browser 的 process。WebGL 弄壞的不該算在裡面，不然網頁可以故意讓它發生。
+
+## GPU 記憶體的上限
+
+| | Chromium | Firefox | WebKit |
+| --- | --- | --- | --- |
+| 上限 | 沒有。只記錄用了多少，不擋（`memory_tracking.h`） | 總量沒有；一張 texture 的第一層最多 1 GiB（`webgl.max-size-per-texture-mib`），超過是 `OUT_OF_MEMORY` | 沒有。用了多少告訴網頁的 GC（`EGL_CONTEXT_MEMORY_USAGE_ANGLE`）；網頁的 process 整個用太多時會被結束（`MemoryPressureHandler.cpp`） |
+
+- 2026-12-29 在這台筆電（Radeon 890M，GPU 最多用約 31 GiB 的 RAM）上，一頁一直要 64 MiB 的 texture，machopo 和 Chrome 160 都在幾秒內給到 8 GiB，沒有擋。沒有試到用光，那可能卡住整個桌面。
+- 真的網頁載入後 14 秒內，GPU process 多用的（MiB）：three.js 的 keyframes 241、水族箱 169、deck.gl 106、three.js 的 shadowmap 61、Babylon.js 的 playground 43、MapLibre 的示範地圖 40、three.js 的 sprites 26。
+- ANGLE 的 `EGL_CONTEXT_MEMORY_USAGE_ANGLE` 三個平台都有，說的是一個 context 的緩衝區、renderbuffer 和 texture 合計（每次問都把物件數一遍）。
 
 ## 顯示卡的型號
 

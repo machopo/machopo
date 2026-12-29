@@ -213,7 +213,7 @@ renderer 只記它本來就得記的，其他的問 GPU process（WebKit 的做�
    - 不選 1 MiB：指令很多時 GPU process 空等，15 萬個慢約五成。
 7. **送出去、還沒做完的，每個 context 最多 16 MiB**，超過時網頁的 script 等。只有 GPU process 在忙時才有差：它編一個約 150 ms 的 shader 時，網頁接著傳 8 MB 不用等，32 MB 要等，和 Chrome 量到的一樣（Chromium 放大資料的地方上限也是 16 MiB）。
    - 不選 4 MiB：傳 8 MB 就要等。
-   - 不選 64 MiB：傳 32 MB 也不用等，但一個惡意網頁開滿 64 個 context 可以佔 4 GiB。所有 context 合計的上限在第 5 段決定。
+   - 不選 64 MiB：傳 32 MB 也不用等，但一個惡意網頁開滿 64 個 context 可以佔 4 GiB。一個 process 的 context 合計能用多少 GPU 記憶體見第 14 條。
 8. **網頁問顯示卡的型號時照實說**，給 ANGLE 的字串，和 Chromium 一樣（`details.md` 的「顯示卡的型號」）。我們的 User-Agent 帶著 Chrome 的版本，型號的格式和它對得上，才不會被當成假的瀏覽器【推論】；函式庫也靠它決定畫質、避開驅動的 bug。代價是比較容易認出是同一台電腦；ANGLE 給網頁的字串不帶驅動的版本。
    - 不選說差不多的一類（Firefox）：要維護一張型號的對照表，新的顯示卡會被說成很舊的，畫質可能被調低。
    - 不選每台都說同一句（WebKit）：它只跑在 Apple 的裝置上，我們有各種廠牌。
@@ -238,12 +238,16 @@ renderer 只記它本來就得記的，其他的問 GPU process（WebKit 的做�
    - 不選經過 main thread：做的最少，但 main thread 忙著時動畫就停住，三家的 WebGL 都不這樣。
    - 不選每個 canvas 自己一個 frame sink（Chromium）：登記、換大小、交 frame 都要各做一套，網頁看不出差別。
    - 代價：canvas 換大小時，頁面的排版還是要等 main thread。
+14. **一個 renderer process 的 WebGL 合計最多用 GPU 能用的記憶體的一半，超過的那一次配置失敗**：網頁的 `getError` 是 `OUT_OF_MEMORY`，其他的照常（2026-12-29；三家的做法和量到的見 `details.md` 的「GPU 記憶體的上限」）。GPU process 是所有網頁共用的，內顯用的又是電腦的 RAM，一個網頁不該用光它。量過的七個頁面只用 26 到 241 MiB，離上限很遠。
+   - 不選沒有上限（Chromium、Firefox）：一個網頁幾秒就拿得到 8 GiB，用光時別的網頁一起受影響。
+   - 不選超過就讓 context 不見：只超過一點的網頁也整個畫布沒了；`OUT_OF_MEMORY` 是 WebGL 本來就有的錯誤，網頁可以自己處理。
+   - 代價：會配置的指令做之前要先估大小；很大的內容可能被擋。
 
 ## 待決定
 
 各段開始前：
 
-- 第 5 段：記憶體的上限；一個網站弄壞幾次、多久之內就不給；Khronos 的測試要過到什麼程度才預設打開。
+- 第 5 段：一個網站弄壞幾次、多久之內就不給；Khronos 的測試要過到什麼程度才預設打開。
 
 ## 之後的可能
 
