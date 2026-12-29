@@ -7,8 +7,8 @@ use super::items::{
     BREAK_TOLERANCE, BreakReason, LaidOutGlyphRun, LaidOutItem, LaidOutLine, LineMetrics,
 };
 use crate::fragment::{
-    AtomicInline, InlineBoxFragment, LineEnd, LineEndAt, LineFragment, SharedTextRun, TextEnd,
-    TextFragment, TextGlyphs,
+    AtomicInline, InlineBoxFragment, InlineContents, LineEnd, LineEndAt, LineFragment,
+    SharedTextRun, TextEnd, TextFragment, TextGlyphs,
 };
 use crate::text::{TextContext, shape_single};
 use computed_style::{ComputedStyle, LengthPercentage, LengthPercentageOrAuto, Position, Sides};
@@ -513,6 +513,10 @@ impl InlineContent {
             boxes.push(LineBox {
                 moved: box_moved(element),
                 paint_before: runs,
+                contents: self.elements[element]
+                    .style
+                    .has_text_clipped_background()
+                    .then(Box::default),
                 ..LineBox::continued(element)
             });
             boxes.len().saturating_sub(1)
@@ -560,6 +564,9 @@ impl InlineContent {
                             let of = self.elements[element].node;
                             let own = run.node == Some(of.node) && run.pseudo == of.pseudo;
                             boxes[at].cover(&run, own);
+                            if let Some(contents) = &mut boxes[at].contents {
+                                contents.runs.push(runs.len());
+                            }
                         }
                         // The boxes are moved as a whole, after this.
                         run.translate(moved(within));
@@ -581,6 +588,9 @@ impl InlineContent {
                             let at = line_box(&mut boxes, element, runs.len());
                             boxes[at].left = boxes[at].left.min(x);
                             boxes[at].right = boxes[at].right.max(x + width);
+                            if let Some(contents) = &mut boxes[at].contents {
+                                contents.atomics.push(atomic_index);
+                            }
                         }
                         children.push((
                             LineChild::Atomic(atomic_inlines.len()),
@@ -644,7 +654,7 @@ impl InlineContent {
                 } else {
                     start
                 };
-                let by = moved(&self.holding(self.run_seq(brush as usize)));
+                let within = self.holding(self.run_seq(brush as usize));
                 let at = PointF::new(x, origin.y + hyphen_baseline);
                 let mut fragment = fragment.clone();
                 let (style, owner) = self.styles[brush as usize].clone();
@@ -655,7 +665,14 @@ impl InlineContent {
                     ..SharedTextRun::clone(&fragment.run)
                 });
                 fragment.translate(at);
-                fragment.translate(by);
+                // In the elements the word is in, as its text is.
+                for line_box in boxes.iter_mut().filter(|b| within.contains(&b.element)) {
+                    line_box.cover(&fragment, false);
+                    if let Some(contents) = &mut line_box.contents {
+                        contents.runs.push(runs.len());
+                    }
+                }
+                fragment.translate(moved(&within));
                 children.push((
                     LineChild::Run(runs.len()),
                     fragment.x,
@@ -1083,6 +1100,7 @@ impl InlineContent {
             first: line_box.first,
             last: line_box.last,
             paint_before: line_box.paint_before,
+            contents: line_box.contents,
         }
     }
 }
@@ -1221,6 +1239,8 @@ struct LineBox {
     baseline: Option<f32>,
     /// The run it paints before.
     paint_before: usize,
+    /// What is in it (`InlineBoxFragment::contents`).
+    contents: Option<Box<InlineContents>>,
     /// How far `position: relative` moves it: its own, and that of the
     /// elements it is in.
     moved: PointF,
@@ -1242,6 +1262,7 @@ impl LineBox {
             own_metrics: false,
             baseline: None,
             paint_before: 0,
+            contents: None,
             moved: PointF::new(0.0, 0.0),
         }
     }

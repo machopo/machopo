@@ -1068,6 +1068,22 @@ pub enum ListStyleType {
     String(Arc<str>),
 }
 
+impl ListStyleType {
+    /// Whether it is a symbol, the same whatever the counter's value, which
+    /// Blink draws as a shape in a marker (`ListMarker::
+    /// MarkerTextType::kSymbolValue`).
+    pub fn is_symbol(&self) -> bool {
+        matches!(
+            self,
+            Self::Disc
+                | Self::Circle
+                | Self::Square
+                | Self::DisclosureOpen
+                | Self::DisclosureClosed
+        )
+    }
+}
+
 /// `list-style-position`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ListStylePosition {
@@ -2681,12 +2697,21 @@ pub enum BackgroundAttachment {
     Local,
 }
 
-/// `background-clip` / `background-origin`: one of the box's boxes.
+/// `background-origin`, and what `background-clip` is unless it is `text`:
+/// one of the box's boxes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BackgroundBox {
     BorderBox,
     PaddingBox,
     ContentBox,
+}
+
+/// `background-clip`: one of the box's boxes, or the text in it (Blink's
+/// `EFillBox`, whose `kBorderArea` this doesn't have).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BackgroundClip {
+    Box(BackgroundBox),
+    Text,
 }
 
 /// One background layer, the longhands' values for it put together
@@ -2699,7 +2724,7 @@ pub struct BackgroundLayer {
     pub size: BackgroundSize,
     pub repeat: (BackgroundRepeat, BackgroundRepeat),
     pub attachment: BackgroundAttachment,
-    pub clip: BackgroundBox,
+    pub clip: BackgroundClip,
     pub origin: BackgroundBox,
 }
 
@@ -3817,6 +3842,10 @@ pub struct RareInherited {
     /// `-webkit-text-fill-color`: what the text is filled with, `color`
     /// unless set.
     pub text_fill_color: StyleColor,
+    /// `-webkit-text-stroke-width`: the width in px of the line drawn along
+    /// the text's outlines, half of it outside them; 0 draws none.
+    pub text_stroke_width: f32,
+    pub text_stroke_color: StyleColor,
     /// `None` is `auto`.
     pub text_underline_offset: Option<LengthPercentage>,
     pub text_underline_position: TextUnderlinePosition,
@@ -3960,7 +3989,7 @@ pub struct Backgrounds {
     pub background_size: Arc<[BackgroundSize]>,
     pub background_repeat: Arc<[(BackgroundRepeat, BackgroundRepeat)]>,
     pub background_attachment: Arc<[BackgroundAttachment]>,
-    pub background_clip: Arc<[BackgroundBox]>,
+    pub background_clip: Arc<[BackgroundClip]>,
     pub background_origin: Arc<[BackgroundBox]>,
 }
 
@@ -4314,6 +4343,8 @@ impl ComputedStyle {
                 applied_text_decorations: Arc::new([]),
                 text_shadow: Arc::new([]),
                 text_fill_color: StyleColor::CurrentColor,
+                text_stroke_width: 0.0,
+                text_stroke_color: StyleColor::CurrentColor,
                 text_underline_offset: None,
                 text_underline_position: TextUnderlinePosition {
                     from_font: false,
@@ -4353,7 +4384,7 @@ impl ComputedStyle {
                 background_size: Arc::new([BackgroundSize::AUTO]),
                 background_repeat: Arc::new([(BackgroundRepeat::Repeat, BackgroundRepeat::Repeat)]),
                 background_attachment: Arc::new([BackgroundAttachment::Scroll]),
-                background_clip: Arc::new([BackgroundBox::BorderBox]),
+                background_clip: Arc::new([BackgroundClip::Box(BackgroundBox::BorderBox)]),
                 background_origin: Arc::new([BackgroundBox::PaddingBox]),
             }),
             svg_non_inherited: Arc::new(SvgNonInherited::initial()),
@@ -5029,6 +5060,17 @@ impl ComputedStyle {
             .collect()
     }
 
+    /// Whether a background layer is clipped to the text: the background
+    /// then depends on what is in the box, not on the box alone.
+    pub fn has_text_clipped_background(&self) -> bool {
+        let clips = &self.backgrounds.background_clip;
+        // A longer list than the images' has values for no layer.
+        clips
+            .iter()
+            .take(self.backgrounds.background_image.len())
+            .any(|clip| *clip == BackgroundClip::Text)
+    }
+
     /// Whether any layer has an image.
     pub fn has_background_image(&self) -> bool {
         self.backgrounds
@@ -5082,6 +5124,27 @@ impl ComputedStyle {
         color.resolve_css(&self.color)
     }
 
+    /// The color its text decorations are drawn in: `currentcolor` is what
+    /// the text looks like, its stroke's color, else its fill's (Blink's
+    /// `ComputedStyle::DecorationColorIncludingFallback`: the stroke's not
+    /// when it is `currentcolor` too, or fully transparent).
+    fn decoration_color(&self) -> Color {
+        let color = &self.rare.text_decoration_color;
+        if *color != StyleColor::CurrentColor {
+            return self.resolve(color);
+        }
+        let inherited = &self.rare_inherited;
+        if inherited.text_stroke_width > 0.0
+            && inherited.text_stroke_color != StyleColor::CurrentColor
+        {
+            let stroke = self.resolve(&inherited.text_stroke_color);
+            if stroke.a > 0 {
+                return stroke;
+            }
+        }
+        self.resolve(&inherited.text_fill_color)
+    }
+
     /// The decorations drawn on its text with `parent`'s drawn on the
     /// parent's: those, then its own (Blink's `ComputedStyle::
     /// ApplyTextDecorations`); its own alone for a box they don't go
@@ -5096,7 +5159,7 @@ impl ComputedStyle {
         let own = AppliedTextDecoration {
             lines: self.text_decoration_line,
             style: self.rare.text_decoration_style,
-            color: self.resolve(&self.rare.text_decoration_color),
+            color: self.decoration_color(),
             thickness: self.rare.text_decoration_thickness.clone(),
             underline_offset: self.rare_inherited.text_underline_offset.clone(),
         };
@@ -5603,7 +5666,8 @@ mod tests {
         assert_ne!(base, s);
 
         let mut s = base.clone();
-        s.backgrounds_mut().background_clip = Arc::new([BackgroundBox::ContentBox]);
+        s.backgrounds_mut().background_clip =
+            Arc::new([BackgroundClip::Box(BackgroundBox::ContentBox)]);
         assert_ne!(base, s);
 
         let mut s = base.clone();
@@ -5804,7 +5868,8 @@ mod tests {
         source.flex_mut().flex_grow = 3.0;
         source.effects_mut().transform = Arc::new([TransformOperation::Rotate(1.0)]);
         source.transitions_mut().duration = Arc::new([0.5]);
-        source.backgrounds_mut().background_clip = Arc::new([BackgroundBox::ContentBox]);
+        source.backgrounds_mut().background_clip =
+            Arc::new([BackgroundClip::Box(BackgroundBox::ContentBox)]);
         source.svg_non_inherited_mut().x = LengthPercentage::Px(11.0);
         source.rare_mut().outline_offset = 4.0;
         source.unit_flags = UnitFlags::VIEWPORT;

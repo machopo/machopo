@@ -9,10 +9,11 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use computed_style::{
-    BackgroundAttachment, BackgroundBox, BackgroundImage, BackgroundRepeat, BackgroundSize,
-    BoxSizing, ComputedStyle, Content, ContentItem, Display, FlexBasis, GradientItem, GradientKind,
-    ItemAlignment, LengthPercentage, LengthPercentageOrAuto, LinearDirection, MaxSize, Position2D,
-    PositionComponent, PseudoId, RadialShape, RadialSize, Sides, Size, StyleColor, VerticalSide,
+    BackgroundAttachment, BackgroundBox, BackgroundClip, BackgroundImage, BackgroundRepeat,
+    BackgroundSize, BoxSizing, ComputedStyle, Content, ContentItem, Display, FlexBasis,
+    GradientItem, GradientKind, ItemAlignment, LengthPercentage, LengthPercentageOrAuto,
+    LinearDirection, MaxSize, Position2D, PositionComponent, PseudoId, RadialShape, RadialSize,
+    Sides, Size, StyleColor, VerticalSide,
 };
 use css::{StyleSheetContents, UrlContext};
 use gfx::Color;
@@ -1109,7 +1110,10 @@ fn background_shorthand_resets_every_longhand() {
     // One box is both.
     assert_eq!(
         (top.origin, top.clip),
-        (BackgroundBox::ContentBox, BackgroundBox::ContentBox)
+        (
+            BackgroundBox::ContentBox,
+            BackgroundClip::Box(BackgroundBox::ContentBox)
+        )
     );
     assert!(matches!(bottom.image, BackgroundImage::Gradient(_)));
     // What a layer left out is reset.
@@ -1117,7 +1121,10 @@ fn background_shorthand_resets_every_longhand() {
     assert_eq!(bottom.attachment, BackgroundAttachment::Scroll);
     assert_eq!(
         (bottom.origin, bottom.clip),
-        (BackgroundBox::PaddingBox, BackgroundBox::BorderBox)
+        (
+            BackgroundBox::PaddingBox,
+            BackgroundClip::Box(BackgroundBox::BorderBox)
+        )
     );
 }
 
@@ -1559,6 +1566,36 @@ fn text_decorations_propagate() {
     assert_eq!(applied("block"), [red_underline]);
     assert_eq!(lines("none"), []);
     assert_eq!(lines("link"), [underline]);
+}
+
+/// A decoration of no color of its own is drawn in what its text looks
+/// like: the stroke's color, else the fill's, of the element decorated
+/// (Chrome 160). Its computed value stays `currentcolor`'s.
+#[test]
+fn text_decorations_take_the_strokes_or_the_fills_color() {
+    let s = styles(
+        "<style>u { color: red }</style>
+         <u id=fill style='-webkit-text-fill-color: lime'></u>
+         <u id=stroke style='-webkit-text-stroke: 1px blue; -webkit-text-fill-color: lime'></u>
+         <u id=transparent style='-webkit-text-stroke: 1px transparent'></u>
+         <u id=no-width style='-webkit-text-stroke: 0 blue'></u>
+         <u id=current style='-webkit-text-stroke: 1px; -webkit-text-fill-color: lime'></u>
+         <u id=own style='-webkit-text-stroke: 1px blue; text-decoration-color: aqua'></u>
+         <u id=outside><span id=inside style='-webkit-text-stroke: 1px blue'></span></u>",
+    );
+    let color = |id| style_of(&s, id).rare_inherited.applied_text_decorations[0].color;
+    let (red, lime, blue) = (
+        gfx::Color::rgb(255, 0, 0),
+        gfx::Color::rgb(0, 255, 0),
+        gfx::Color::rgb(0, 0, 255),
+    );
+    assert_eq!(color("fill"), lime);
+    assert_eq!(color("stroke"), blue);
+    assert_eq!(color("transparent"), red);
+    assert_eq!(color("no-width"), red);
+    assert_eq!(color("current"), lime);
+    assert_eq!(color("own"), gfx::Color::rgb(0, 255, 255));
+    assert_eq!(color("inside"), red);
 }
 
 /// An ancestor's decorations stop at an atomic inline, a float and an

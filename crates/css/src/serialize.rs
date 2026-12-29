@@ -5,12 +5,12 @@
 //! here.
 
 use computed_style::{
-    BackgroundAttachment, BackgroundBox, BackgroundRepeat, BorderStyle, BoxSizing, Clear, Content,
-    ContentAlignment, ContentItem, CounterChange, CounterReset, Display, FlexDirection, FlexWrap,
-    Float, FontStyle, GridLine, ItemAlignment, ListStylePosition, ListStyleType, OverflowWrap,
-    Position, StrokeLinecap, StrokeLinejoin, TableDisplay, TextAlign, TextDecorationLine,
-    TextOverflow, TextTransform, TextWrapMode, VerticalAlign, Visibility, WhiteSpace,
-    WhiteSpaceCollapse, WordBreak,
+    BackgroundAttachment, BackgroundBox, BackgroundClip, BackgroundRepeat, BorderStyle, BoxSizing,
+    Clear, Content, ContentAlignment, ContentItem, CounterChange, CounterReset, Display,
+    FlexDirection, FlexWrap, Float, FontStyle, GridLine, ItemAlignment, ListStylePosition,
+    ListStyleType, OverflowWrap, Position, StrokeLinecap, StrokeLinejoin, TableDisplay, TextAlign,
+    TextDecorationLine, TextOverflow, TextTransform, TextWrapMode, VerticalAlign, Visibility,
+    WhiteSpace, WhiteSpaceCollapse, WordBreak,
 };
 
 use crate::animation::{
@@ -20,7 +20,7 @@ use crate::animation::{
 };
 use crate::background::{
     SpecifiedBackgroundSize, SpecifiedImage, SpecifiedPositionComponent, attachments_to_css,
-    box_name, boxes_to_css, repeats_to_css, specified_list_to_css,
+    box_name, boxes_to_css, clip_name, clips_to_css, repeats_to_css, specified_list_to_css,
 };
 use crate::effects::{
     backface_visibility_name, specified_perspective_to_css, specified_rotate_to_css,
@@ -85,6 +85,7 @@ pub(crate) fn value_to_css(value: &Value, dest: &mut String) {
         Value::BackgroundRepeats(v) => repeats_to_css(v, dest),
         Value::BackgroundAttachments(v) => attachments_to_css(v, dest),
         Value::BackgroundBoxes(v) => boxes_to_css(v, dest),
+        Value::BackgroundClips(v) => clips_to_css(v, dest),
         Value::TextDecorationLine(v) => text_decoration_line_to_css(*v, dest),
         Value::TextDecorationStyle(v) => {
             keyword(dest, crate::text_decor::text_decoration_style_name(*v))
@@ -319,6 +320,7 @@ pub(crate) fn shorthand_to_css(shorthand: Shorthand, values: &[(&Value, bool)]) 
         Shorthand::BorderRadius => border_radius_to_css(values),
         // Color, style, width, as `border-top` is written.
         Shorthand::Outline => border_side_to_css(values),
+        Shorthand::WebkitTextStroke => border_side_to_css(values),
         Shorthand::Background => background_to_css(values)?,
         Shorthand::BackgroundPosition => {
             let (Value::PositionsX(x), Value::PositionsY(y)) = (values[0].0, values[1].0) else {
@@ -473,7 +475,7 @@ struct BackgroundLists<'a> {
     repeats: &'a [(BackgroundRepeat, BackgroundRepeat)],
     attachments: &'a [BackgroundAttachment],
     origins: &'a [BackgroundBox],
-    clips: &'a [BackgroundBox],
+    clips: &'a [BackgroundClip],
     color: &'a Value,
 }
 
@@ -489,7 +491,7 @@ impl<'a> BackgroundLists<'a> {
             (Value::BackgroundRepeats(repeats), _),
             (Value::BackgroundAttachments(attachments), _),
             (Value::BackgroundBoxes(origins), _),
-            (Value::BackgroundBoxes(clips), _),
+            (Value::BackgroundClips(clips), _),
             (color, _),
         ] = values
         else {
@@ -565,12 +567,12 @@ fn background_to_css(values: &[(&Value, bool)]) -> Option<String> {
         }
         let (origin, clip) = (lists.origins[i], lists.clips[i]);
         let origin_written = written(6, origin == BackgroundBox::PaddingBox);
-        let clip_written = written(7, clip == BackgroundBox::BorderBox);
+        let clip_written = written(7, clip == BackgroundClip::Box(BackgroundBox::BorderBox));
         if origin_written || clip_written {
             parts.push(box_name(origin).to_owned());
             // One box stands for both.
-            if clip != origin {
-                parts.push(box_name(clip).to_owned());
+            if clip != BackgroundClip::Box(origin) {
+                parts.push(clip_name(clip).to_owned());
             }
         }
         let transparent = matches!(
@@ -616,7 +618,7 @@ pub(crate) fn background_computed_to_css(values: &[(&Value, bool)]) -> Option<St
         text.push(' ');
         text.push_str(box_name(lists.origins[i]));
         text.push(' ');
-        text.push_str(box_name(lists.clips[i]));
+        text.push_str(clip_name(lists.clips[i]));
         layers.push(text);
     }
     Some(layers.join(", "))

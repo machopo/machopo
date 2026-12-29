@@ -320,7 +320,18 @@ impl AnimatedImageController {
                 continue;
             };
             for item in items {
-                let Some(image) = op_image(&item.op) else {
+                let image = match &item.op {
+                    // A background clipped to the text, its layer's image in
+                    // the record. Any other record is an SVG image's, whose
+                    // own document plays what is in it.
+                    PaintOp::DrawRecord { record, .. }
+                        if item.kind == paint::DisplayItemKind::BoxDecorationBackground =>
+                    {
+                        record.ops().iter().find_map(op_image)
+                    }
+                    op => op_image(op),
+                };
+                let Some(image) = image else {
                     continue;
                 };
                 if image.decoded.is_some() || self.known_still.contains(&image.id) {

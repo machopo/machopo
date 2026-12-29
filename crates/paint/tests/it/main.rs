@@ -24,4 +24,5 @@ mod raster_invalidation;
 mod stacking;
 mod svg;
 mod tables;
+mod text_clip;
 mod theme;

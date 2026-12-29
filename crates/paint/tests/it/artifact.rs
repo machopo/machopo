@@ -737,15 +737,15 @@ fn decoration_styles() {
     assert_eq!(dashed.dash, compositor_paint::Dash::new(&[6.0, 3.4], 0.0));
 }
 
-/// A decoration is its decorating box's: its color (`currentcolor` its
-/// `color`, not the text's), style and thickness on the text of the boxes
-/// in it; `-webkit-text-fill-color` fills the glyphs alone.
+/// A decoration is its decorating box's: its color (`currentcolor` what
+/// that box's text is filled with, not the text it is drawn on nor either's
+/// `color`: Chrome 160), style and thickness on the text of the boxes in it.
 #[test]
 fn decorations_are_their_decorating_boxs() {
     let artifact = paint_html(
         "<style>html, body { margin: 0 } div { font: 20px/1 Ahem }</style>
          <div style='color: red; text-decoration: underline dashed; -webkit-text-fill-color: lime'>
-           X<span style='color: blue; text-decoration: overline 4px'>X</span></div>",
+           X<span style='-webkit-text-fill-color: blue; text-decoration: overline 4px'>X</span></div>",
     );
     let ops: Vec<(DisplayItemKind, Color)> = artifact
         .items
@@ -760,20 +760,16 @@ fn decorations_are_their_decorating_boxs() {
             (item.kind, color)
         })
         .collect();
-    let (red, blue, lime) = (
-        Color::rgb(255, 0, 0),
-        Color::rgb(0, 0, 255),
-        Color::rgb(0, 255, 0),
-    );
+    let (blue, lime) = (Color::rgb(0, 0, 255), Color::rgb(0, 255, 0));
     assert_eq!(
         ops,
         [
-            (DisplayItemKind::TextDecoration, red),
+            (DisplayItemKind::TextDecoration, lime),
             (DisplayItemKind::Text, lime),
-            // The span's: the div's red underline, its own blue overline.
-            (DisplayItemKind::TextDecoration, red),
+            // The span's: the div's lime underline, its own blue overline.
+            (DisplayItemKind::TextDecoration, lime),
             (DisplayItemKind::TextDecoration, blue),
-            (DisplayItemKind::Text, lime),
+            (DisplayItemKind::Text, blue),
         ]
     );
     let PaintOp::DrawRect { rect, .. } = &artifact.items[3].op else {
@@ -1483,8 +1479,9 @@ fn background_layers_paint_bottom_up_in_their_boxes() {
         [
             // The color, clipped as the bottom layer is.
             (bg, padding_box, Fill::Color(Color::rgb(0, 128, 0))),
-            // A gradient fills its positioning area, repeated.
-            (bg, padding_box, Fill::Gradient(padding_box, true)),
+            // A gradient fills its positioning area: one tile covers what
+            // is drawn, so it isn't repeated.
+            (bg, padding_box, Fill::Gradient(padding_box, false)),
             // 40x20 (the ratio kept), 3px from the right and at the
             // bottom of the border box; repeated across it only.
             (

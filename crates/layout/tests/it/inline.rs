@@ -734,6 +734,35 @@ fn inline_box_split_by_a_block() {
     assert_eq!(lines(&view)[2].glyph_x, [0.0, 20.0]);
 }
 
+/// The hyphen of a word broken in an element is in its box, on its line's
+/// side (Chrome 160).
+#[test]
+fn an_inline_box_has_its_words_hyphen_in_it() {
+    let rects = |html: &str| -> Vec<Vec<RectF>> {
+        inline_boxes(&lay_out(&format!("{AHEM}{html}")))
+            .iter()
+            .map(|line| line.iter().map(|b| b.0).collect())
+            .collect()
+    };
+    let r = |x, y, width| RectF::new(x, y, width, 20.0);
+    assert_eq!(
+        rects("<div style='width: 70px'><span>XX&shy;XX</span></div>"),
+        [vec![r(0.0, 0.0, 60.0)], vec![r(0.0, 20.0, 40.0)]]
+    );
+    assert_eq!(
+        rects("<div style='width: 70px' dir=rtl><span>XX&shy;XX</span></div>"),
+        [vec![r(10.0, 0.0, 60.0)], vec![r(30.0, 20.0, 40.0)]]
+    );
+    // Not in the box of the element after it, nor of one before it.
+    assert_eq!(
+        rects("<div style='width: 70px'><b>X</b><span>X&shy;</span><i>XX</i></div>"),
+        [
+            vec![r(0.0, 0.0, 20.0), r(20.0, 0.0, 40.0)],
+            vec![r(0.0, 20.0, 40.0)]
+        ]
+    );
+}
+
 #[test]
 fn inline_box_edges_resolve_percentages_against_the_block() {
     // 10% of the 200px block, on each side.

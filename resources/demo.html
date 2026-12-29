@@ -92,6 +92,11 @@
   #bg-set { width: 64px; height: 64px; border: 1px solid #ccc; border-radius: 8px;
             background: image-set(url(data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAIAAACQkWg2AAAAFklEQVR42mNwav1CEmIY1TCqYfhqAADQu7sQzMqUQgAAAABJRU5ErkJggg==) 1x,
                                   url(data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAACAAAAAgCAIAAAD8GO2jAAAAKklEQVR42mMwWRFMU8QwasGoBaMWjFowasGoBaMWjFowasGoBaMWDBULAP6svD3I4Km6AAAAAElFTkSuQmCC) 2x) center no-repeat; }
+  .cut-text { display: flex; gap: 24px; font: 700 40px/1.2 sans-serif; }
+  .cut-text p { margin: 0; }
+  #ct-gradient { width: 340px; height: 56px; color: transparent;
+    background: linear-gradient(90deg, #d93025, #f9ab00 40%, #1a73e8 80%) text; }
+  #ct-outline { -webkit-text-stroke: 1.5px #188038; -webkit-text-fill-color: transparent; }
   #avatar-1 { z-index: 3; background-color: #ea4335; }
   #avatar-2 { z-index: 2; background-color: #fbbc04; }
   #avatar-3 { z-index: 1; background-color: #4285f4; }
@@ -636,6 +641,15 @@
       id="bg-set"></div></div>
     <p><span id="bg-restyle" class="button" onclick="restyleCard()">Restyle the card</span>
        <span id="bg-restyle-note">One layer: a gradient.</span></p>
+    <p class="layer-note">Text cut out of a background: the words on the left are a gradient that
+       shows only where the text and its underline are (<code>background-clip: text</code>, the
+       text itself transparent); the one on the right is an outline with nothing in it
+       (<code>-webkit-text-stroke</code>). "Change the words" changes only the text: the
+       gradient shows in the new one, at the same colors in the same places.</p>
+    <div class="cut-text"><div id="ct-gradient"><p>Painted <u id="ct-word">words</u></p></div><div
+      id="ct-outline">Outline</div></div>
+    <p><span id="ct-change" class="button" onclick="changeWords()">Change the words</span>
+       <span id="ct-note">Painted words.</span></p>
     <p class="layer-note">A photo held sideways: this JPEG's pixels are 16 wide and 8 high, red
        on the left and blue on the right, and its EXIF orientation says to turn it a quarter
        to show it. It is shown 8 wide and 16 high, red on top, and that is the size the page
@@ -3765,6 +3779,13 @@
       };
       img.src = URL.createObjectURL(blob);
     });
+  }
+  // A background clipped to the text: only the text in it changes.
+  function changeWords() {
+    const word = document.getElementById("ct-word");
+    word.firstChild.data = word.textContent === "words" ? "letters" : "words";
+    document.getElementById("ct-note").textContent =
+      `${document.getElementById("ct-gradient").textContent}.`;
   }
   // Backgrounds: two layers (an image over stripes) or one (a gradient);
   // getComputedStyle reads them back, one size per layer.

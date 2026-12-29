@@ -18,8 +18,8 @@ use crate::animation::{
     playback_direction_name, seconds_to_css, transition_behavior_name, transition_property_to_css,
 };
 use crate::background::{
-    attachments_to_css, boxes_to_css, images_to_css, position_components_to_css, repeats_to_css,
-    sizes_to_css,
+    attachments_to_css, boxes_to_css, clips_to_css, images_to_css, position_components_to_css,
+    repeats_to_css, sizes_to_css,
 };
 use crate::font::font_family_to_css;
 use crate::grid::{
@@ -708,7 +708,7 @@ fn longhand_to_css(style: &ComputedStyle, id: LonghandId, dest: &mut String) {
         BackgroundSize => sizes_to_css(&style.backgrounds.background_size, dest),
         BackgroundRepeat => repeats_to_css(&style.backgrounds.background_repeat, dest),
         BackgroundAttachment => attachments_to_css(&style.backgrounds.background_attachment, dest),
-        BackgroundClip => boxes_to_css(&style.backgrounds.background_clip, dest),
+        BackgroundClip => clips_to_css(&style.backgrounds.background_clip, dest),
         BackgroundOrigin => boxes_to_css(&style.backgrounds.background_origin, dest),
         TextDecorationLine => text_decoration_line_to_css(style.text_decoration_line, dest),
         TextDecorationStyle => dest.push_str(crate::text_decor::text_decoration_style_name(
@@ -730,6 +730,10 @@ fn longhand_to_css(style: &ComputedStyle, id: LonghandId, dest: &mut String) {
         TextShadow => shadows_to_css(style, &style.rare_inherited.text_shadow, false, dest),
         WebkitTextFillColor => {
             style_color_to_css(style, &style.rare_inherited.text_fill_color, dest)
+        }
+        WebkitTextStrokeWidth => px_to_css(style.rare_inherited.text_stroke_width, dest),
+        WebkitTextStrokeColor => {
+            style_color_to_css(style, &style.rare_inherited.text_stroke_color, dest)
         }
         Filter => {
             crate::filter::computed_filter_to_css(&style.rare.filter, dest, &|color, dest| {

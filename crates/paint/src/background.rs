@@ -483,6 +483,14 @@ pub(crate) fn layer_paint(
     if rect.width <= 0.0 || rect.height <= 0.0 {
         return None;
     }
+    // One tile covers all there is to fill: it is drawn once, not repeated
+    // (Blink's `DrawTiledBackground`). `repeat` is the initial value, so
+    // that is most gradients, and raster draws one that repeats into a
+    // bitmap of its whole tile first, every time.
+    let once = tile_rect.x <= rect.x
+        && tile_rect.y <= rect.y
+        && tile_rect.right() >= rect.right()
+        && tile_rect.bottom() >= rect.bottom();
     let image = match image {
         Source::Image(data) => ShaderImage::Image(data),
         // Painted for the tile's size, or the layer waits for it.
@@ -502,8 +510,8 @@ pub(crate) fn layer_paint(
             image,
             tile: tile_rect,
             spacing: SizeF::new(x.spacing, y.spacing),
-            repeat_x: x.repeats,
-            repeat_y: y.repeats,
+            repeat_x: x.repeats && !once,
+            repeat_y: y.repeats && !once,
             transform: Affine::IDENTITY,
             filter: FilterQuality::Medium,
             decal: false,
@@ -1269,7 +1277,7 @@ mod tests {
             size,
             repeat,
             attachment: computed_style::BackgroundAttachment::Scroll,
-            clip: computed_style::BackgroundBox::BorderBox,
+            clip: computed_style::BackgroundClip::Box(computed_style::BackgroundBox::BorderBox),
             origin: computed_style::BackgroundBox::PaddingBox,
         }
     }
@@ -1292,6 +1300,42 @@ mod tests {
         assert_eq!(paint(&thin, 1.0).shader.tile.size(), SizeF::new(10.0, 1.0));
         // At 2x, half pixels.
         assert_eq!(paint(&thin, 2.0).shader.tile.size(), SizeF::new(10.5, 0.5));
+    }
+
+    /// Repeated only where one tile leaves some of the area to fill: past
+    /// any one of its edges.
+    #[test]
+    fn a_tile_that_covers_the_area_is_drawn_once() {
+        let positioning = RectF::new(10.0, 10.0, 100.0, 50.0);
+        let mut layer = image_layer(
+            BackgroundSize::AUTO,
+            (BackgroundRepeat::Repeat, BackgroundRepeat::Repeat),
+        );
+        layer.image = computed_style::BackgroundImage::Gradient(
+            gradient(
+                GradientKind::Linear(LinearDirection::Angle(0.0)),
+                vec![stop(RED, None), stop(BLUE, None)],
+                false,
+            )
+            .into(),
+        );
+        let repeats = |painting: RectF| {
+            let paint =
+                layer_paint(&style(), &layer, &Images, None, painting, positioning, 1.0).unwrap();
+            assert_eq!(paint.rect, painting);
+            assert_eq!(paint.shader.tile, positioning);
+            (paint.shader.repeat_x, paint.shader.repeat_y)
+        };
+        assert_eq!(repeats(positioning), (false, false));
+        assert_eq!(repeats(positioning.inset(5.0)), (false, false));
+        for past in [
+            RectF::new(9.0, 10.0, 101.0, 50.0),
+            RectF::new(10.0, 9.0, 100.0, 51.0),
+            RectF::new(10.0, 10.0, 101.0, 50.0),
+            RectF::new(10.0, 10.0, 100.0, 51.0),
+        ] {
+            assert_eq!(repeats(past), (true, true), "{past:?}");
+        }
     }
 
     fn style() -> ComputedStyle {

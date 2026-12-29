@@ -21,7 +21,7 @@
 | paint 上的 blur（Skia 的 mask filter） | 沒有；只有模糊的圓角矩形 | canvas 的陰影、`DrawShadow` 以外模糊的形狀 | `draw_blurred`：不模糊地畫在一個有 blur 的 layer 上 | 沒有 | 不會拿掉 |
 | 模糊的圓角矩形：四個角各自的橢圓半徑、中間挖洞 | 只有一個圓形的半徑。`linebender/vello#1245` 開著 | `box-shadow`（`DrawShadow`：四個角各自的半徑；inset 和不畫在盒子底下的陰影要挖洞） | `draw_shadow`：四個角相同、是圓的、不挖洞時用 Vello 的；其他的把形狀畫在有 blur 的 layer 上 | 沒有 | 上游支援每個角的半徑（挖洞的還是要自己來） |
 | path 的聯集 | kurbo 和 Vello 都沒有布林運算 | `ClipPaths`（好幾條 path 合起來當 clip） | `draw`：每條 path 填進和看得到的範圍一樣大的 alpha mask，後面的東西經過它畫 | 沒有 | 不會拿掉（除非 kurbo 有布林運算） |
-| 圖案：圖塊是 display list、圖塊之間有間隔、某一軸只畫一塊 | 圖片的 paint 只有 `Extend`（pad、repeat、reflect） | `PaintShader::Tiled`：背景圖的 `background-repeat: space`、`no-repeat`，SVG 圖片當背景，canvas 的 pattern | `tiled`：圖塊（連同間隔）先畫成 pixmap；只畫一塊的那一軸用 clip 切 | 沒有 | 不會拿掉 |
+| 圖案：圖塊是 display list 或漸層、圖塊之間有間隔、某一軸只畫一塊 | 圖片的 paint 只有 `Extend`（pad、repeat、reflect） | `PaintShader::Tiled`：背景圖的 `background-repeat: space`、`no-repeat`，SVG 圖片當背景，canvas 的 pattern | `tiled`：圖塊（連同間隔）先畫成 pixmap；只畫一塊的那一軸用 clip 切。每個 raster tile 都重畫一次整個圖塊，圖塊很大時慢，所以一塊就蓋滿的背景不當成重複的（`paint` 的 `layer_paint`）；有邊框的盒子，漸層要重複到邊框底下，還是走這裡 | 沒有 | 不會拿掉 |
 | mipmap | 沒有；縮小超過一半時只取四個像素。`linebender/vello#1289` 開著 | `<img>` 和背景圖縮小（`FilterQuality::Medium`、`High`） | `VelloCache::image_at`、`shrunk`：圖片的快取裡照 cc 的規則取一層預先縮好的（面積平均），第一次用到時才做 | 沒有 | 上游的圖片取樣支援 mipmap |
 | 結尾硬切的漸層，超過終點的顏色 | **bug**：最後兩個色標都在 offset 1、顏色不同時，超過終點的地方用兩個裡的第一個。還沒回報 | `linear-gradient(blue 0% 50px, green 50px)` 這類結尾硬切、漸層線比盒子短的 | `gradient`：這種漸層拉長一倍、色標的 offset 減半（只做不重複的 linear 和 radial） | `upstream_pads_a_gradient_past_a_hard_stop_with_the_color_before_it` | 上游修好 |
 | 場景的 blend mode 只看得到場景裡的東西 | 設計如此：render 到已經有內容的像素上時，blend mode 不和那些像素混 | canvas：每次 flush 畫在已有的 bitmap 上 | `seed_canvas`、`render_canvas`：先把 bitmap 當成場景的第一樣東西畫進去；`putImageData` 之前先 render 一次 | 沒有 | 不會拿掉 |

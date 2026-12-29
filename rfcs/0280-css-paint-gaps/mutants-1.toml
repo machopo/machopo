@@ -1,0 +1,299 @@
+# Stage 1: backgrounds clipped to the text, and text's stroke.
+test = ["cargo", "test", "-q", "-p", "paint", "--test", "it"]
+timeout = 300
+
+[[mutant]]
+name = "css: `text` isn't parsed"
+file = "crates/css/src/background.rs"
+from = '''if input.try_parse(|i| i.expect_ident_matching("text")).is_ok() {'''
+to = '''if input.try_parse(|i| i.expect_ident_matching("glyphs")).is_ok() {'''
+test = ["cargo", "test", "-q", "-p", "style", "--test", "it", "background"]
+
+[[mutant]]
+name = "css: a thin stroke is an em's 1/24"
+file = "crates/css/src/values.rs"
+from = '''Self::Thin => em(1.0 / 48.0).to_px(cx),'''
+to = '''Self::Thin => em(1.0 / 24.0).to_px(cx),'''
+test = ["cargo", "test", "-q", "-p", "style", "--test", "it", "text_strokes"]
+
+[[mutant]]
+name = "css: a medium stroke is an em's 1/24"
+file = "crates/css/src/values.rs"
+from = '''Self::Medium => em(3.0 / 48.0).to_px(cx),'''
+to = '''Self::Medium => em(2.0 / 48.0).to_px(cx),'''
+test = ["cargo", "test", "-q", "-p", "style", "--test", "it", "text_strokes"]
+
+[[mutant]]
+name = "style: a decoration never has the stroke's color"
+file = "crates/computed_style/src/lib.rs"
+from = '''if inherited.text_stroke_width > 0.0'''
+to = '''if inherited.text_stroke_width > 1e9'''
+test = ["cargo", "test", "-q", "-p", "style", "--test", "it", "decorations"]
+
+[[mutant]]
+name = "style: a decoration has the color of a stroke of no width"
+file = "crates/computed_style/src/lib.rs"
+from = '''if inherited.text_stroke_width > 0.0'''
+to = '''if inherited.text_stroke_width >= 0.0'''
+test = ["cargo", "test", "-q", "-p", "style", "--test", "it", "decorations"]
+
+[[mutant]]
+name = "style: a decoration has a transparent stroke's color"
+file = "crates/computed_style/src/lib.rs"
+from = '''if stroke.a > 0 {'''
+to = '''if stroke.a < 255 || stroke.a > 0 {'''
+test = ["cargo", "test", "-q", "-p", "style", "--test", "it", "decorations"]
+
+[[mutant]]
+name = "style: a decoration has a currentcolor stroke's color"
+file = "crates/computed_style/src/lib.rs"
+from = '''&& inherited.text_stroke_color != StyleColor::CurrentColor'''
+to = '''&& inherited.text_stroke_width > 0.0'''
+test = ["cargo", "test", "-q", "-p", "style", "--test", "it", "decorations"]
+
+[[mutant]]
+name = "style: a decoration has `color`, not the fill's"
+file = "crates/computed_style/src/lib.rs"
+from = '''        self.resolve(&inherited.text_fill_color)
+    }'''
+to = '''        self.resolve(&StyleColor::CurrentColor)
+    }'''
+test = ["cargo", "test", "-q", "-p", "style", "--test", "it", "decorations"]
+
+[[mutant]]
+name = "layout: a stroke isn't ink"
+file = "crates/layout/src/ink.rs"
+from = '''if style.rare_inherited.text_stroke_width > 0.0 {'''
+to = '''if style.rare_inherited.text_stroke_width > 1e9 {'''
+test = ["cargo", "test", "-q", "-p", "layout", "--test", "it", "ink"]
+
+[[mutant]]
+name = "layout: a stroke reaches half its width"
+file = "crates/layout/src/fragment.rs"
+from = '''self.style().rare_inherited.text_stroke_width / 2.0 * TEXT_STROKE_MITER_LIMIT'''
+to = '''self.style().rare_inherited.text_stroke_width / 2.0'''
+test = ["cargo", "test", "-q", "-p", "layout", "--test", "it", "ink"]
+
+[[mutant]]
+name = "layout: an inline box doesn't have its runs"
+file = "crates/layout/src/inline/fragments.rs"
+from = '''                            if let Some(contents) = &mut boxes[at].contents {
+                                contents.runs.push(runs.len());'''
+to = '''                            if let Some(contents) = &mut boxes[at].contents {
+                                contents.runs.truncate(runs.len());'''
+
+[[mutant]]
+name = "layout: an inline box doesn't have its atomic inlines"
+file = "crates/layout/src/inline/fragments.rs"
+from = '''contents.atomics.push(atomic_index);'''
+to = '''contents.atomics.truncate(atomic_index);'''
+
+[[mutant]]
+name = "layout: an inline box doesn't have its hyphen"
+file = "crates/layout/src/inline/fragments.rs"
+from = '''                    if let Some(contents) = &mut line_box.contents {
+                        contents.runs.push(runs.len());'''
+to = '''                    if let Some(contents) = &mut line_box.contents {
+                        contents.runs.truncate(runs.len());'''
+
+[[mutant]]
+name = "layout: every box on the line has the hyphen"
+file = "crates/layout/src/inline/fragments.rs"
+from = '''boxes.iter_mut().filter(|b| within.contains(&b.element)) {'''
+to = '''boxes.iter_mut().filter(|b| within.contains(&b.element) || !within.is_empty()) {'''
+test = ["cargo", "test", "-q", "-p", "layout", "--test", "it", "inline::"]
+
+[[mutant]]
+name = "paint: the mask is of the box, not the text's size"
+file = "crates/paint/src/text_clip.rs"
+from = '''let within = snap(reached.inset(-1.0 / dsf), dsf).intersect(&area);'''
+to = '''let within = snap(reached.union(&area).inset(-1.0 / dsf), dsf).intersect(&area);'''
+
+[[mutant]]
+name = "paint: the mask goes past the border box"
+file = "crates/paint/src/text_clip.rs"
+from = '''let within = snap(reached.inset(-1.0 / dsf), dsf).intersect(&area);'''
+to = '''let within = snap(reached.inset(-1.0 / dsf), dsf);'''
+
+[[mutant]]
+name = "paint: the text isn't what is kept"
+file = "crates/paint/src/text_clip.rs"
+from = '''record.push(layer(BlendMode::DstIn), None);'''
+to = '''record.push(layer(BlendMode::DstOut), None);'''
+
+[[mutant]]
+name = "paint: hidden text shows the background"
+file = "crates/paint/src/text_clip.rs"
+from = '''if !style.is_visible() || symbol {'''
+to = '''if symbol {'''
+
+[[mutant]]
+name = "paint: a disc shows the background"
+file = "crates/paint/src/text_clip.rs"
+from = '''if !style.is_visible() || symbol {'''
+to = '''if !style.is_visible() {'''
+
+[[mutant]]
+name = "paint: a marker with content is a symbol"
+file = "crates/paint/src/text_clip.rs"
+from = '''            && style.rare.content == Content::Normal'''
+to = '''            && style.is_visible()'''
+
+[[mutant]]
+name = "paint: out-of-flow boxes are in a box with lines"
+file = "crates/paint/src/text_clip.rs"
+from = '''if fragment.lines.is_empty() || child.fragment.floating {'''
+to = '''if fragment.lines.is_empty() || child.fragment.floating || child.fragment.style.is_out_of_flow() {'''
+
+[[mutant]]
+name = "paint: floats aren't in a box with lines"
+file = "crates/paint/src/text_clip.rs"
+from = '''if fragment.lines.is_empty() || child.fragment.floating {'''
+to = '''if fragment.lines.is_empty() {'''
+
+[[mutant]]
+name = "paint: an inline box shows the line's atomic inlines"
+file = "crates/paint/src/text_clip.rs"
+from = '''if contents.atomics.contains(&atomic.child) {'''
+to = '''if contents.atomics.contains(&atomic.child) || !contents.runs.is_empty() {'''
+
+[[mutant]]
+name = "paint: decorations aren't text"
+file = "crates/paint/src/text_clip.rs"
+from = '''                .chain(lines)'''
+to = '''                .chain(lines.take(0))'''
+
+[[mutant]]
+name = "paint: the stroke isn't text"
+file = "crates/paint/src/text_clip.rs"
+from = '''                .chain(stroke)'''
+to = '''                .chain(stroke.into_iter().take(0))'''
+
+[[mutant]]
+name = "paint: decorations keep their color in the mask"
+file = "crates/paint/src/text_clip.rs"
+from = '''                color: Color::BLACK,
+                ..decoration.clone()'''
+to = '''                color: decoration.color,
+                ..decoration.clone()'''
+
+[[mutant]]
+name = "paint: text outside the box is in the mask"
+file = "crates/paint/src/text_clip.rs"
+from = '''.filter(|(_, bounds)| !bounds.intersect(&area).is_empty()),'''
+to = '''.filter(|(_, bounds)| !bounds.is_empty() || area.is_empty()),'''
+
+[[mutant]]
+name = "paint: the canvas is clipped"
+file = "crates/paint/src/text_clip.rs"
+from = '''!matches!(self, Self::Canvas)'''
+to = '''matches!(self, Self::Canvas) || !matches!(self, Self::Canvas)'''
+
+[[mutant]]
+name = "paint: no layer is clipped"
+file = "crates/paint/src/lib.rs"
+from = '''if layer.clip == BackgroundClip::Text && text.clips() {'''
+to = '''if layer.clip == BackgroundClip::Text && !text.clips() {'''
+
+[[mutant]]
+name = "paint: every layer has the color"
+file = "crates/paint/src/lib.rs"
+from = '''let color = color.take().and_then(|color| {'''
+to = '''let color = color.and_then(|color| {'''
+
+[[mutant]]
+name = "paint: a stroke joins its miters less far"
+file = "crates/paint/src/lib.rs"
+from = '''miter_limit: layout::TEXT_STROKE_MITER_LIMIT,'''
+to = '''miter_limit: 1.0,'''
+
+[[mutant]]
+name = "paint: a stroke's bounds are its glyphs'"
+file = "crates/paint/src/lib.rs"
+from = '''let reached = bounds.inset(-run.stroke_reach());'''
+to = '''let reached = *bounds;'''
+
+[[mutant]]
+name = "paint: a stroke of no width is drawn"
+file = "crates/paint/src/lib.rs"
+from = '''    if width <= 0.0 {
+        return GlyphOps::new();'''
+to = '''    if width < 0.0 {
+        return GlyphOps::new();'''
+
+[[mutant]]
+name = "paint: a ::selection style keeps the stroke"
+file = "crates/paint/src/lib.rs"
+from = '''if highlight.is_some_and(|highlight| highlight.author_colors) {
+                    Vec::new()'''
+to = '''if highlight.is_some_and(|highlight| highlight.author_colors) && dsf < 0.0 {
+                    Vec::new()'''
+
+[[mutant]]
+name = "paint: the default selection has no stroke"
+file = "crates/paint/src/lib.rs"
+from = '''if highlight.is_some_and(|highlight| highlight.author_colors) {
+                    Vec::new()'''
+to = '''if highlight.is_none_or(|highlight| highlight.author_colors || dsf > 0.0) {
+                    Vec::new()'''
+
+[[mutant]]
+name = "paint: a clipped background is taken from the last paint"
+file = "crates/paint/src/paint_controller.rs"
+from = '''&& !fragment.style.has_text_clipped_background() =>'''
+to = '''&& (!fragment.style.has_text_clipped_background() || fragment.lines.is_empty()) =>'''
+
+[[mutant]]
+name = "renderer: an image in the text doesn't play"
+file = "crates/renderer/src/animated_images.rs"
+from = '''record.ops().iter().find_map(op_image)'''
+to = '''record.ops().iter().take(0).find_map(op_image)'''
+test = ["cargo", "test", "-q", "-p", "shell", "--test", "it", "animated_images_advance"]
+
+[[mutant]]
+name = "layout: an inline box doesn't cover its hyphen"
+file = "crates/layout/src/inline/fragments.rs"
+from = '''                    line_box.cover(&fragment, false);'''
+to = '''                    let _ = &fragment;'''
+test = ["cargo", "test", "-q", "-p", "layout", "--test", "it", "inline::"]
+
+[[mutant]]
+name = "paint: one tile is always repeated"
+file = "crates/paint/src/background.rs"
+from = '''repeat_x: x.repeats && !once,
+            repeat_y: y.repeats && !once,'''
+to = '''repeat_x: x.repeats,
+            repeat_y: y.repeats,'''
+test = ["cargo", "test", "-q", "-p", "paint", "--lib", "background"]
+
+[[mutant]]
+name = "paint: a tile past the left is enough once"
+file = "crates/paint/src/background.rs"
+from = '''let once = tile_rect.x <= rect.x
+        && tile_rect.y'''
+to = '''let once = tile_rect.y'''
+test = ["cargo", "test", "-q", "-p", "paint", "--lib", "background"]
+
+[[mutant]]
+name = "paint: a tile past the top is enough once"
+file = "crates/paint/src/background.rs"
+from = '''
+        && tile_rect.y <= rect.y'''
+to = ''''''
+test = ["cargo", "test", "-q", "-p", "paint", "--lib", "background"]
+
+[[mutant]]
+name = "paint: a tile past the right is enough once"
+file = "crates/paint/src/background.rs"
+from = '''
+        && tile_rect.right() >= rect.right()'''
+to = ''''''
+test = ["cargo", "test", "-q", "-p", "paint", "--lib", "background"]
+
+[[mutant]]
+name = "paint: a tile past the bottom is enough once"
+file = "crates/paint/src/background.rs"
+from = '''
+        && tile_rect.bottom() >= rect.bottom();'''
+to = ''';'''
+test = ["cargo", "test", "-q", "-p", "paint", "--lib", "background"]

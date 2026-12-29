@@ -1,7 +1,8 @@
 # about:demo's backgrounds: the card's gradient and the avatar's image are
 # painted; "Restyle the card" gives the card two layers (an image over
 # repeating stripes), which repaints it, and getComputedStyle reads them
-# back.
+# back. Below it a gradient shows only in the text over it: "Change the
+# words" changes that text alone, and the gradient with it.
 window size=800x600
 navigate about:demo
 wait-loaded
@@ -15,3 +16,10 @@ expect-differs gradient #bg-card
 screenshot restyled
 click #bg-restyle
 wait-text #bg-restyle-note "One layer: a gradient."
+scroll-to #ct-gradient
+capture words
+screenshot cut-text
+click #ct-change
+wait-text #ct-note "Painted letters."
+expect-differs words #ct-gradient
+screenshot cut-text-changed

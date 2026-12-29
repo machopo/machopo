@@ -239,6 +239,32 @@ fn text_decorations() {
     );
 }
 
+/// `-webkit-text-stroke` and its longhands: a line's width (`thin` and the
+/// others kept) and a color, in any order, what is left out not written.
+#[test]
+fn text_strokes() {
+    assert_values(&[
+        ("-webkit-text-stroke-width", "THICK", "thick"),
+        ("-webkit-text-stroke-width", "0", "0px"),
+        ("-webkit-text-stroke-width", "0.1em", "0.1em"),
+        ("-webkit-text-stroke-color", "currentColor", "currentcolor"),
+        ("-webkit-text-stroke", "red 2px", "2px red"),
+        ("-webkit-text-stroke", "medium", "medium"),
+        ("-webkit-text-stroke", "red", "red"),
+    ]);
+    for (property, value) in [
+        ("-webkit-text-stroke-width", "-1px"),
+        ("-webkit-text-stroke-width", "10%"),
+        ("-webkit-text-stroke-width", "1px 2px"),
+        ("-webkit-text-stroke", "1px solid red"),
+        ("-webkit-text-stroke", "1px 2px"),
+        ("-webkit-text-stroke", "red blue"),
+        ("-webkit-text-stroke", ""),
+    ] {
+        assert_eq!(read_back(property, value), None, "{property}: {value}");
+    }
+}
+
 /// `filter`'s functions as written (an argument left out stays out, a
 /// grayscale, invert, opacity or sepia past 100% written as 100%), and
 /// `isolation`.
@@ -1928,6 +1954,12 @@ fn background_serialization() {
             r#"url("x") 1px 2px / 3px 4px space round local padding-box content-box, url("x") 1px 2px / 3px 4px space round local padding-box content-box rgb(5, 6, 7)"#,
         ),
         ("background", "content-box", "content-box"),
+        ("background-clip", "TEXT, border-box", "text, border-box"),
+        ("-webkit-background-clip", "text", "text"),
+        // `text` is the clip alone, the box with it the origin.
+        ("background", "text red", "padding-box text red"),
+        ("background", "text content-box", "content-box text"),
+        ("background", "content-box text", "content-box text"),
         // A value at its initial value is left out, even when given.
         ("background", "padding-box border-box", "none"),
         (
@@ -1963,7 +1995,13 @@ fn background_serialization() {
         ("background-position-x", "top"),
         ("background-size", "-1px"),
         ("background-repeat", "repeat-x repeat"),
-        ("background-clip", "text"),
+        ("background-clip", "text text"),
+        ("background-clip", "text border-box"),
+        ("background-clip", "border-area"),
+        ("background-origin", "text"),
+        ("-webkit-background-clip", "padding"),
+        ("background", "text text"),
+        ("background", "text border-box padding-box"),
     ] {
         let mut block = CssPropertyValueSet::default();
         assert!(

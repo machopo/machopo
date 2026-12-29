@@ -797,6 +797,15 @@ fn text_decorations() {
         "blue",
         &[(0.5, "rgb(128, 0, 128)")],
     );
+    assert_at(
+        "-webkit-text-stroke-color",
+        "red",
+        "blue",
+        &[(0.5, "rgb(128, 0, 128)")],
+    );
+    // The stroke's width steps (Chrome 160).
+    assert!(!interpolates("-webkit-text-stroke-width", "1px", "3px"));
+    assert!(!interpolates("background-clip", "text", "border-box"));
     assert!(!interpolates("text-decoration-thickness", "auto", "10px"));
     assert!(!interpolates(
         "text-decoration-thickness",

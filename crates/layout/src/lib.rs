@@ -120,8 +120,9 @@ pub use clip_path::ClipPaths;
 pub use control::empty_caret_metrics;
 pub use fragment::{
     AtomicInline, BoxFragment, BoxRole, CollapsedBorder, CollapsedBorders, ControlState, FontRun,
-    FragmentLink, InlineBoxFragment, InlineLines, LineEnd, LineEndKind, LineFragment,
-    OutOfFlowPlace, RunFont, TableColumn, TextCluster, TextFragment,
+    FragmentLink, InlineBoxFragment, InlineContents, InlineLines, LineEnd, LineEndKind,
+    LineFragment, OutOfFlowPlace, RunFont, TEXT_STROKE_MITER_LIMIT, TableColumn, TextCluster,
+    TextFragment,
 };
 pub use geometry::{
     BoxQuads, Geometry, Quad, ScrollOffsets, border_quads, bounding_rect, box_perspective,
@@ -845,6 +846,8 @@ fn rare_inherited_layout_equal(
         applied_text_decorations: _,
         text_shadow: _,
         text_fill_color: _,
+        text_stroke_width: _,
+        text_stroke_color: _,
         text_underline_offset: _,
         text_underline_position: _,
         user_select: _,
@@ -5906,7 +5909,7 @@ mod style_difference_tests {
         );
         assert_eq!(
             diff_after(|s| s.backgrounds_mut().background_clip =
-                Arc::new([computed_style::BackgroundBox::ContentBox])),
+                Arc::new([computed_style::BackgroundClip::Text])),
             StyleDifference::Paint
         );
         assert_eq!(

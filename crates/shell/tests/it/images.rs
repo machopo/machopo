@@ -632,6 +632,7 @@ fn animated_images_advance_on_screen_and_in_canvas_apis() {
 <img id="w" src="/anim.webp" style="position:absolute;left:50px;top:0;width:40px;height:40px">
 <img id="p" src="/anim.png" style="position:absolute;left:100px;top:0;width:40px;height:40px">
 <div style="position:absolute;left:150px;top:0;width:40px;height:40px;background:url(/anim.webp) 0 0/40px 40px no-repeat"></div>
+<div style="position:absolute;left:200px;top:0;font:40px/1 Ahem;color:transparent;background:url(/anim.webp) 0 0/40px 40px text">X</div>
 <script>
 window.addEventListener("load", () => {
   setTimeout(() => document.documentElement.classList.remove("reftest-wait"), 300);
@@ -675,15 +676,21 @@ window.addEventListener("load", () => {
         ("/anim.png", Route::ok("image/apng", ANIM_APNG_ONCE)),
     ]);
 
-    let size = gfx::Size::new(220, 60);
-    let frame = headless::render(&srv.url("/visual"), size, 1.0, Default::default())
-        .expect("rendered visual page");
+    let size = gfx::Size::new(270, 60);
+    let frame =
+        headless::render(&srv.url("/visual"), size, 1.0, true).expect("rendered visual page");
     let pixels = &frame.pixels;
     let sample = |x: u32, y: u32| -> [u8; 4] {
         let i = ((y * size.width + x) * 4) as usize;
         [pixels[i], pixels[i + 1], pixels[i + 2], pixels[i + 3]]
     };
-    for (name, x) in [("gif", 20), ("webp", 70), ("apng", 120), ("bg-webp", 170)] {
+    for (name, x) in [
+        ("gif", 20),
+        ("webp", 70),
+        ("apng", 120),
+        ("bg-webp", 170),
+        ("bg-text-webp", 220),
+    ] {
         let px = sample(x, 20);
         assert!(
             px[0] == 0 && px[1] == 0 && px[2] >= 254 && px[3] == 255,

@@ -1131,6 +1131,8 @@ fn a_transform_origin_makes_fragments_only() {
         "text-underline-offset: 2px; text-underline-position: under",
         "text-shadow: 1px 1px red",
         "-webkit-text-fill-color: red",
+        "-webkit-text-stroke: 2px red",
+        "background: red text",
         "filter: blur(1px)",
         "backdrop-filter: blur(1px)",
         "isolation: isolate",
@@ -1139,6 +1141,12 @@ fn a_transform_origin_makes_fragments_only() {
         set_style(&mut page, "two", style);
         assert_eq!(page.laid_out(), laid_out(0, 4), "{style}");
     }
+    // The new fragments' ink is the new style's.
+    let mut page = Page::new(THREE);
+    let ink = |page: &Page| fragments(&page.view(), page)["two"].ink;
+    let before = ink(&page);
+    set_style(&mut page, "two", "-webkit-text-stroke: 200px");
+    assert!(ink(&page).height > before.height + 200.0);
 }
 
 /// A property machopo parses but doesn't act on yet, or that only the pointer

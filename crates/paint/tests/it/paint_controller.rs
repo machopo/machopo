@@ -6,8 +6,9 @@ use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 
+use compositor_paint::{PaintOp, PaintStyle};
 use dom::{Cx, NodeRef, QualName, TargetRef, names};
-use gfx::{ImageData, RectF, Size, SizeF};
+use gfx::{Color, ImageData, RectF, Size, SizeF};
 use gfx::{NodeId, svg::SvgNaturalSize};
 use paint::{PaintArtifact, PaintController, PaintedLayer};
 
@@ -334,6 +335,77 @@ fn changed_text_paints_its_block_again() {
     for id in ["a", "b", "c", "section"] {
         assert!(!repainted.contains(&Some(page.id(id))), "#{id}");
     }
+}
+
+/// A background clipped to the text is painted from what is in the box, how
+/// deep in it whatever: painted again when that changes, the box's own
+/// place, size and style as they were. (Each paint is checked against
+/// painting everything.)
+#[test]
+fn text_in_a_box_paints_the_background_clipped_to_it_again() {
+    let mut page = Page::new(
+        "<style>html, body { margin: 0; font: 20px/1 Ahem }\
+         #clip { background: linear-gradient(red, blue) text }</style>\
+         <div id=clip><div id=outer><p id=p>X</p><p id=still>X</p></div></div><div id=after>X</div>",
+    );
+    let clip = Some(page.id("clip"));
+    let painted = page.change(|cx, document| {
+        let text = cx.first_child(find(cx, document, "p")).unwrap();
+        cx.set_data(text, "XX");
+    });
+    assert!(painted.repainted().contains(&clip));
+    assert!(!painted.repainted().contains(&Some(page.id("still"))));
+    // As far as the text was and is, not the whole box.
+    let rastered = painted
+        .invalidation
+        .iter()
+        .fold(0.0_f32, |right, r| right.max(r.right()));
+    assert!(
+        (40.0..=42.0).contains(&rastered),
+        "{:?}",
+        painted.invalidation
+    );
+    for style in [
+        "text-decoration: underline",
+        "visibility: hidden",
+        "position: relative; left: 5px",
+    ] {
+        let painted = page.set_style("p", style);
+        assert!(painted.repainted().contains(&clip), "{style}");
+    }
+    // Nothing in it changed.
+    let painted = page.set_style("after", "color: red");
+    assert!(!painted.repainted().contains(&clip));
+}
+
+/// An inline element's background comes to be clipped to its text, and
+/// stops: a style that only paints differently, whose lines still say then
+/// what is in the element.
+#[test]
+fn an_inline_elements_background_is_clipped_to_its_text_and_back() {
+    let mut page = Page::new(
+        "<style>html, body, p { margin: 0; font: 20px/1 Ahem }</style>\
+         <p>X<span id=s>X</span>X</p>",
+    );
+    let s = Some(page.id("s"));
+    let mut background = |style: &str| {
+        let painted = page.set_style("s", style);
+        painted
+            .artifact
+            .items
+            .iter()
+            .find(|item| item.client == s && !matches!(item.op, PaintOp::DrawGlyphs { .. }))
+            .map(|item| {
+                (
+                    matches!(item.op, PaintOp::DrawRecord { .. }),
+                    item.visual_rect,
+                )
+            })
+    };
+    let text = RectF::new(20.0, 0.0, 20.0, 20.0);
+    assert_eq!(background("background: lime"), Some((false, text)));
+    assert_eq!(background("background: lime text"), Some((true, text)));
+    assert_eq!(background("background: lime"), Some((false, text)));
 }
 
 #[test]
@@ -1160,6 +1232,49 @@ fn a_selection_paints_again_what_it_leaves_and_takes() {
         assert_eq!(painted.repainted(), want, "{selected:?}");
         last = now;
     }
+}
+
+/// Stroked text over its selection keeps its stroke, but in a `::selection`
+/// style's colors, which has none (Chrome 160).
+#[test]
+fn selected_text_keeps_its_stroke_unless_it_has_its_own_colors() {
+    let strokes = |rule: &str| {
+        let mut page = Page::new(&format!(
+            "<style>html, body {{ margin: 0 }} {rule}</style>\
+             <p id=p style='font: 20px/1 Ahem; -webkit-text-stroke: 2px red'>XX</p>"
+        ));
+        let (text, element) = page.text_of("p");
+        let selection = paint::TextSelection {
+            range: 0..1,
+            active: true,
+        };
+        page.selected.0.borrow_mut().insert(text, selection);
+        page.controller.invalidate([element]);
+        page.paint()
+            .artifact
+            .items
+            .iter()
+            .filter_map(|item| {
+                let PaintOp::DrawClipped { op, polygon } = &item.op else {
+                    return None;
+                };
+                let PaintOp::DrawGlyphs { flags, .. } = &**op else {
+                    return None;
+                };
+                let stroke = matches!(flags.style, PaintStyle::Stroke { .. });
+                let left = polygon.iter().fold(f32::INFINITY, |left, p| left.min(p.x));
+                stroke.then_some((flags.color, left))
+            })
+            .collect::<Vec<_>>()
+    };
+    let red = Color::rgb(255, 0, 0);
+    // Outside the selection, on its right, then in it; and on its left,
+    // where the stroke starts before the glyphs.
+    assert_eq!(strokes(""), [(red, -4.0), (red, 20.0), (red, 0.0)]);
+    assert_eq!(
+        strokes("::selection { color: lime }"),
+        [(red, -4.0), (red, 20.0)]
+    );
 }
 
 /// A selected line's end is told from what the line paints first: its

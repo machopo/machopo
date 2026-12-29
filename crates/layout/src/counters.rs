@@ -623,11 +623,7 @@ pub(crate) fn marker_text(style: &ListStyleType, value: i32) -> Option<String> {
 /// number.
 fn suffix(style: &ListStyleType) -> &'static str {
     match style {
-        ListStyleType::Disc
-        | ListStyleType::Circle
-        | ListStyleType::Square
-        | ListStyleType::DisclosureOpen
-        | ListStyleType::DisclosureClosed => " ",
+        style if style.is_symbol() => " ",
         ListStyleType::None | ListStyleType::String(_) => "",
         _ => ". ",
     }

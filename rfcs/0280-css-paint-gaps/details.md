@@ -61,10 +61,21 @@ A 還沒解決的一種組合：同一個元素有 `background-clip: text` 又�
 **`background-clip: text`**
 
 - 遮罩用 `PaintPhase::kTextClip` 畫：一律黑色、不看陰影，含描邊和裝飾線。後代的 `opacity` 不算，否則背景會跟著變淡。
-- 絕對定位的後代：WPT 的 `clip-text-out-of-flow-child` 是父元素直接裝文字的情形，不算進遮罩。父元素裝的是區塊時，照程式碼讀起來會算【推論】。第 1 段開始時問 Chrome 再定。
-- `-webkit-background-clip` 是別名，多收 `border`、`padding`、`content`。
+- 絕對定位的後代（2026-12-29 問 Chrome 160）：看它的 containing block 裝的是什麼。裝區塊的，遮罩走它的每個子 fragment，絕對定位的也在內；直接裝文字的，只走行裡的東西，所以不在內（WPT 的 `clip-text-out-of-flow-child`）。`position: fixed` 的 containing block 是 viewport，不在內。
+- 後代的 `opacity`、`clip-path`、`overflow` 的 clip 都不算：被子元素切掉的字，漸層還是會露出來。背景自己的 `border-radius` 照樣切。
+- 後代的捲動不算：容器自己或裡面的東西捲了，字移動、遮罩留在原地。後代有 `transform` 時，遮罩在沒有變形的位置，或整個不見（看它的 paint offset 在哪個 transform space）。machopo 一律放在沒有變形的位置。
+- 表單控制項裡的字算；SVG 的 `<text>` 和 marker 的圖形（`disc`、`square`、`<details>` 的三角形）不算。
+- `-webkit-background-clip` 是別名，值和 `background-clip` 一樣，只是不收 `border-area`；舊的 `border`、`padding`、`content` 不收。
+- `background` shorthand 裡的 `text` 只設 clip，origin 留在 `padding-box`，所以讀回來是 `padding-box text`；和一個盒子一起寫時，前後都可以，盒子是 origin。
 
-**`-webkit-text-stroke`**：width 和 color 都會繼承，color 的初始值是 `currentcolor`、可以插值。先填再描，順序由 `paint-order` 決定（machopo 還沒有）。
+**`-webkit-text-stroke`**：width 和 color 都會繼承，color 的初始值是 `currentcolor`、可以插值，width 不能（動畫在一半時跳過去）。`thin`、`medium`、`thick` 是 1/48、3/48、5/48 em，不是 1、3、5px。先填再描，順序由 `paint-order` 決定（machopo 還沒有）。
+
+2026-12-29 問 Chrome 160：
+
+- 描邊沒有陰影。`text-shadow` 只有填色的那一份，填色透明時也一樣。
+- 選到的字：網頁寫了 `::selection` 時不描邊（在 `::selection` 裡寫描邊也沒有用），沒寫時照舊描。
+- `text-decoration-color` 是 `currentcolor` 時，線的顏色依序是：描邊的顏色（要有寬度，而且不是 `currentcolor`、不是全透明）、`-webkit-text-fill-color`。看的是產生線的元素，不是線底下的字。讀回來的 computed value 還是 `color` 的值。
+- 行尾自動加的連字號在行內元素的盒子裡，背景和遮罩都包含它。
 
 **`border-image`**
 

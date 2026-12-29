@@ -206,7 +206,8 @@ fn line_ink(line: &LineFragment) -> RectF {
 }
 
 /// A run's ink on a line whose box is `line`: its text's (`TextFragment::
-/// ink`) with its decorations, and their shadows; and what a selection
+/// ink`) with its decorations, and their shadows; its stroke, which casts
+/// none; and what a selection
 /// over it draws (paint's `text_run`): a background over its advance as
 /// tall as the line, and the text again with the `::selection` style's
 /// decoration and shadows as well.
@@ -229,6 +230,9 @@ fn run_ink(run: &TextFragment, line: RectF) -> RectF {
             });
     let drawn = text.union(&decorations);
     let mut ink = shadowed(drawn, &style.rare_inherited.text_shadow);
+    if style.rare_inherited.text_stroke_width > 0.0 {
+        ink = ink.union(&spread(text, run.stroke_reach()));
+    }
     // A selection's background over its whole advance: over the glyphs
     // `text-overflow` hides too, which its text box in `run.ink` leaves
     // out.

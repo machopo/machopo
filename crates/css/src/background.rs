@@ -8,10 +8,10 @@
 use std::sync::Arc;
 
 use computed_style::{
-    BackgroundAttachment, BackgroundBox, BackgroundImage, BackgroundRepeat, BackgroundSize,
-    ComputedStyle, Gradient, GradientItem, GradientKind, HorizontalSide, ImageSetOption, ImageUrl,
-    LengthPercentage as ComputedLengthPercentage, LengthPercentageOrAuto, LinearDirection,
-    Position2D, PositionComponent, RadialShape, RadialSize, VerticalSide,
+    BackgroundAttachment, BackgroundBox, BackgroundClip, BackgroundImage, BackgroundRepeat,
+    BackgroundSize, ComputedStyle, Gradient, GradientItem, GradientKind, HorizontalSide,
+    ImageSetOption, ImageUrl, LengthPercentage as ComputedLengthPercentage, LengthPercentageOrAuto,
+    LinearDirection, Position2D, PositionComponent, RadialShape, RadialSize, VerticalSide,
 };
 use cssparser::{Parser, Token, match_ignore_ascii_case};
 
@@ -1552,6 +1552,26 @@ pub(crate) fn box_name(value: BackgroundBox) -> &'static str {
 
 pub(crate) fn boxes_to_css(boxes: &[BackgroundBox], dest: &mut String) {
     list_to_css(boxes, dest, |value, dest| dest.push_str(box_name(*value)));
+}
+
+/// `<bg-clip>`: `<visual-box>` or `text` (Blink's `ConsumeBackgroundClip`,
+/// but for `border-area`).
+pub(crate) fn parse_clip<'i>(input: &mut Parser<'i, '_>) -> ParseResult<'i, BackgroundClip> {
+    if input.try_parse(|i| i.expect_ident_matching("text")).is_ok() {
+        return Ok(BackgroundClip::Text);
+    }
+    parse_box(input).map(BackgroundClip::Box)
+}
+
+pub(crate) fn clip_name(value: BackgroundClip) -> &'static str {
+    match value {
+        BackgroundClip::Box(value) => box_name(value),
+        BackgroundClip::Text => "text",
+    }
+}
+
+pub(crate) fn clips_to_css(clips: &[BackgroundClip], dest: &mut String) {
+    list_to_css(clips, dest, |value, dest| dest.push_str(clip_name(*value)));
 }
 
 pub(crate) fn position_components_to_css(components: &[PositionComponent], dest: &mut String) {

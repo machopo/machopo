@@ -283,6 +283,67 @@ fn a_layer_is_composited_by_its_flags() {
     assert!(edge > 0 && edge < 255, "{edge}");
 }
 
+/// A layer cut by one in it (`DstIn`; a background clipped to the text),
+/// drawn into a rect as a record: what was under it stays, wherever the
+/// mask draws nothing, in a tile where it draws nothing at all too.
+#[test]
+fn a_layer_cut_by_a_mask_keeps_what_is_under_it() {
+    let within = RectF::new(2.0, 0.0, 12.0, 2.0);
+    let layer = |blend_mode| PaintOp::SaveLayer {
+        bounds: Some(within),
+        flags: LayerFlags {
+            blend_mode,
+            ..LayerFlags::default()
+        },
+    };
+    let mut record = DisplayItemList::record();
+    for op in [
+        PaintOp::Translate { dx: -2.0, dy: 0.0 },
+        layer(BlendMode::SrcOver),
+        filled(within, RED_COLOR, BlendMode::SrcOver),
+        layer(BlendMode::DstIn),
+        filled(
+            RectF::new(4.0, 0.0, 2.0, 2.0),
+            Color::BLACK,
+            BlendMode::SrcOver,
+        ),
+        PaintOp::Restore,
+        PaintOp::Restore,
+    ] {
+        record.push(op, None);
+    }
+    record.finalize();
+    let mut list = DisplayItemList::new();
+    list.push_op(filled(
+        RectF::new(0.0, 0.0, 16.0, 2.0),
+        BLUE_COLOR,
+        BlendMode::SrcOver,
+    ));
+    list.push_op(PaintOp::DrawRecord {
+        record: Arc::new(record),
+        size: within.size(),
+        dst: within,
+    });
+    list.finalize();
+    let tile = |x: f32| {
+        crate::playback(
+            &list,
+            &PlaybackParams {
+                content_rect: RectF::new(x, 0.0, 8.0, 2.0),
+                contents_scale: Vector2dF::new(1.0, 1.0),
+                clear_color: Color::TRANSPARENT,
+            },
+            &RasterCache::default(),
+        )
+    };
+    let (red, blue) = ([255, 0, 0, 255], [0, 0, 255, 255]);
+    let first = tile(0.0);
+    let pixels: Vec<_> = (0..8).map(|x| first.pixel(x, 1)).collect();
+    assert_eq!(pixels, [blue, blue, blue, blue, red, red, blue, blue]);
+    let second = tile(8.0);
+    assert!((0..8).all(|x| second.pixel(x, 1) == blue));
+}
+
 /// `DrawColor` fills the clip by its mode: `Src` clears it, `DstOver`
 /// fills only what is transparent.
 #[test]

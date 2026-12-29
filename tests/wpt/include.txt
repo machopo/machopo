@@ -5371,7 +5371,7 @@ css/css-masking/parsing/clip-valid.html
 # computed-value and inheritance ones whose failures are what machopo hasn't.
 # Not those of what machopo hasn't (`text-emphasis`, `text-decoration-inset`,
 # `-skip-ink` and `-skip-spaces`, `spelling-error` and `grammar-error`,
-# `::selection`, `-webkit-text-stroke`, vertical text, SVG text's shadows),
+# `::selection`, vertical text, SVG text's shadows),
 # nor those where Chrome draws a decoration with its decorating box's font
 # and place (an underline straight across runs of other sizes, across
 # `display: contents`) or that set a style through an element's `id` as a
@@ -6828,6 +6828,45 @@ css/css-ui/outline-style-inherit.html
 css/css-ui/outline-with-padding-001.html
 css/css-ui/subpixel-outline-width.tentative.html
 css/css-values/calc-size/calc-size-flex-007.html
+
+# Backgrounds clipped to the text (`background-clip: text`) and text's stroke
+# (`-webkit-text-stroke`): the tests that pass whole. Not those of what machopo
+# hasn't (`border-area`, `background-blend-mode`, multi-column, `zoom`,
+# `paint-order`), nor those Chrome draws otherwise than their references too
+# (`clip-text-background-table-cell.html`, `-constrain-geometry.html`), nor
+# those a pixel or a color step off where the text's antialiased edges cut the
+# background (`-multiline-background-image.html`, `-multiline-linebreak.html`,
+# `-on-body-not-propagated-to-root.html`, `-text-decorations.html`).
+css/compositing/root-element-filter-background-clip-text-crash.html
+css/css-backgrounds/background-clip/clip-text-animated-text.html
+css/css-backgrounds/background-clip/clip-text-composited-descendant-with-bg-color.html
+css/css-backgrounds/background-clip/clip-text-descendants.html
+css/css-backgrounds/background-clip/clip-text-dynamic-2.html
+css/css-backgrounds/background-clip/clip-text-dynamic-text-change.html
+css/css-backgrounds/background-clip/clip-text-ellipsis.html
+css/css-backgrounds/background-clip/clip-text-flex.html
+css/css-backgrounds/background-clip/clip-text-inline-block-child.html
+css/css-backgrounds/background-clip/clip-text-inline.html
+css/css-backgrounds/background-clip/clip-text-multi-line.html
+css/css-backgrounds/background-clip/clip-text-on-body-propagated-to-root.html
+css/css-backgrounds/background-clip/clip-text-on-body-scroll.html
+css/css-backgrounds/background-clip/clip-text-on-root.html
+css/css-backgrounds/background-clip/clip-text-out-of-flow-child.html
+css/css-backgrounds/background-clip/clip-text-relative-child.html
+css/css-backgrounds/background-clip/clip-text-scaled.html
+css/css-backgrounds/background-clip/clip-text-stacking-context-child-002.html
+css/css-backgrounds/background-clip/clip-text-stacking-context-child.html
+css/css-backgrounds/background-clip/clip-text-text-align.html
+css/css-backgrounds/background-clip/clip-text-text-emphasis.html
+css/css-backgrounds/background-clip/clip-text-transform.html
+css/css-backgrounds/background-gradient-interpolation-002.html
+css/css-backgrounds/background-gradient-interpolation-003.html
+css/css-contain/content-visibility/content-visibility-background-clip-crash.html
+css/css-tables/crashtests/webkit-background-clip-on-row-crash.html
+css/css-text-decor/text-decoration-color.html
+css/css-text/text-stroke-width-subpixel.html
+css/fill-stroke/webkit-text-stroke-computed.html
+css/selectors/text-stroke-color-visited-inheritance.html
 
 # Border styles: every candidate that `dotted`, `dashed`, `double`, `groove`,
 # `ridge`, `inset` and `outset` let in.

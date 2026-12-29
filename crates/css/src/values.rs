@@ -1288,6 +1288,21 @@ impl LineWidth {
         }
     }
 
+    /// As `-webkit-text-stroke-width`, whose keywords are parts of an em
+    /// (Blink's `WebkitTextStrokeWidth::ApplyValue`), not px.
+    pub(crate) fn to_text_stroke_px(&self, cx: &ComputeContext) -> f32 {
+        let em = |value| Length::Dimension {
+            value,
+            unit: LengthUnit::Em,
+        };
+        match self {
+            Self::Thin => em(1.0 / 48.0).to_px(cx),
+            Self::Medium => em(3.0 / 48.0).to_px(cx),
+            Self::Thick => em(5.0 / 48.0).to_px(cx),
+            Self::Length(length) => length.to_px(cx),
+        }
+    }
+
     /// `thin` / `medium` / `thick` or a non-negative length.
     pub(crate) fn parse<'i>(input: &mut Parser<'i, '_>) -> ParseResult<'i, Self> {
         let keyword: ParseResult<'i, Self> = input.try_parse(|i| {
@@ -2481,7 +2496,7 @@ mod tests {
             assert!(!set.set_property(name, "rgb(1, 2)", ""));
             assert_eq!(set.property_value(name), "var(--c)");
         }
-        assert_eq!(count, 11);
+        assert_eq!(count, 12);
     }
 
     #[test]

@@ -46,6 +46,7 @@ mod paint_controller;
 mod property_trees;
 mod raster_invalidator;
 mod svg;
+mod text_clip;
 mod text_decoration;
 mod theme;
 
@@ -54,10 +55,9 @@ use std::sync::Arc;
 
 use base::numerics::saturated_cast;
 use compositor_paint::{Dash, DisplayItemList, FilterQuality, LineCap, PaintFlags, PaintOp};
-use computed_style::BackgroundBox;
 use computed_style::{
-    AppliedTextDecoration, BorderStyle, BoxShadow, CaptionSide, ComputedStyle, EmptyCells,
-    OutlineStyle, Overflow, Sides, TableDisplay,
+    AppliedTextDecoration, BackgroundBox, BackgroundClip, BorderStyle, BoxShadow, CaptionSide,
+    ComputedStyle, EmptyCells, OutlineStyle, Overflow, Sides, TableDisplay,
 };
 use gfx::{
     Affine, Color, ImageData, NodeId, NodeIdHashMap, NodeIdHashSet, Path, PointF, RRectF, RectF,
@@ -99,6 +99,7 @@ pub use property_trees::{
 use property_trees::{NodeIds, NodeKey, NodeOwner, NodePlace, NodeRole};
 pub use raster_invalidator::PaintedLayer;
 pub use svg::svg_shape_contains;
+use text_clip::BackgroundText;
 
 pub use layout::{ScrollOffsets, StickyOffsets, StickyState};
 
@@ -2418,6 +2419,7 @@ impl Painter<'_> {
                 &source.style,
                 &geometry,
                 Some(document_canvas(layout_view, document_size)),
+                BackgroundText::Canvas,
                 state,
             );
             self.skip_background = source.node;
@@ -3182,6 +3184,10 @@ impl Painter<'_> {
                     style,
                     &geometry,
                     inside,
+                    BackgroundText::Box {
+                        fragment,
+                        at: properties.offset,
+                    },
                     state,
                 );
             }
@@ -3247,9 +3253,9 @@ impl Painter<'_> {
                 padding: Sides::all(0.0),
                 radii: [SizeF::new(0.0, 0.0); 4],
             };
-            for &cell in &cells {
+            for cell in &cells {
                 // The cells that start in its columns.
-                if cell.x < rect.x || cell.x >= rect.x + rect.width {
+                if cell.rect.x < rect.x || cell.rect.x >= rect.x + rect.width {
                     continue;
                 }
                 self.box_background(
@@ -3257,7 +3263,8 @@ impl Painter<'_> {
                     DisplayItemKind::BoxDecorationBackground,
                     &column.style,
                     &geometry,
-                    Some(cell),
+                    Some(cell.rect),
+                    cell.text(),
                     properties.local,
                 );
             }
@@ -3293,7 +3300,8 @@ impl Painter<'_> {
                 DisplayItemKind::BoxDecorationBackground,
                 style,
                 &geometry,
-                Some(cell),
+                Some(cell.rect),
+                cell.text(),
                 properties.local,
             );
         }
@@ -3687,7 +3695,9 @@ impl Painter<'_> {
                 self.push_hit(rect, state, properties.scroll, None, wheel);
             }
             match part {
-                LinePart::InlineBox(inline_box) => self.inline_box(inline_box, origin, state),
+                LinePart::InlineBox(inline_box) => {
+                    self.inline_box(fragment, line, inline_box, origin, state)
+                }
                 LinePart::Atomic(child) => {
                     let child = &fragment.children[child].fragment;
                     // A stacked one is painted from its stacking
@@ -3790,6 +3800,8 @@ impl Painter<'_> {
     /// one's text there.
     fn inline_box(
         &mut self,
+        fragment: &BoxFragment,
+        line: &LineFragment,
         inline_box: &InlineBoxFragment,
         origin: PointF,
         state: PropertyTreeState,
@@ -3825,6 +3837,12 @@ impl Painter<'_> {
             style,
             &geometry,
             None,
+            BackgroundText::InlineBox {
+                fragment,
+                line,
+                inline_box,
+                at: origin,
+            },
             state,
         );
         self.box_shadows(node, style, &geometry, true, state);
@@ -4109,83 +4127,25 @@ impl Painter<'_> {
             return;
         }
         let dsf = self.pre.device_scale_factor;
-        let exact = origin.y + run.baseline;
-        let baseline = snap_to(exact, dsf);
-        let shift = baseline - exact;
-        // Placed from the shaped text the run is a span of.
-        let (ids, positions) = (&mut self.glyph_ids, &mut self.glyph_positions);
-        ids.clear();
-        positions.clear();
-        run.for_each_visible_glyph(|id, at| {
-            ids.push(glyph_id(id));
-            positions.push(PointF::new(origin.x + at.x, origin.y + at.y + shift));
-        });
-        if ids.is_empty() {
+        let baseline = snap_to(origin.y + run.baseline, dsf);
+        let fill = style.resolve(&style.rare_inherited.text_fill_color);
+        let Some(glyphs) = self.glyph_ops(run, origin, fill) else {
             return;
-        }
-        let x = origin.x + run.x + run.visible_start;
-        let place = (x, baseline - run.ascent(), run.visible_advance);
-        let decorations = style.rare_inherited.applied_text_decorations.clone();
-        let lines = |line: text_decoration::Line| {
-            decorations
-                .iter()
-                .filter(move |decoration| match line {
-                    text_decoration::Line::Under => decoration.lines.underline,
-                    text_decoration::Line::Over => decoration.lines.overline,
-                    text_decoration::Line::Through => decoration.lines.line_through,
-                })
-                .flat_map(move |decoration| {
-                    text_decoration::line_ops(run, decoration, line, place, decoration.color, dsf)
-                })
         };
+        let place = decoration_place(run, origin, dsf);
+        let decorations = style.rare_inherited.applied_text_decorations.clone();
+        let lines = |line| decoration_ops(run, &decorations, line, place, dsf);
         let under_over: Vec<(PaintOp, RectF)> = lines(text_decoration::Line::Under)
             .chain(lines(text_decoration::Line::Over))
             .collect();
         let through: Vec<(PaintOp, RectF)> = lines(text_decoration::Line::Through).collect();
-
-        let size = run.font_size();
-        // Its ink (with its text box), measured from its start on its
-        // baseline, where they are painted.
-        let bounds = RectF::new(
-            origin.x + run.x + run.ink.x,
-            baseline + run.ink.y,
-            run.ink.width,
-            run.ink.height,
+        // Over the fill (`paint-order`'s default), and in no shadow (Blink
+        // casts them from the fill alone).
+        let stroke = stroke_ops(
+            run,
+            &glyphs,
+            style.resolve(&style.rare_inherited.text_stroke_color),
         );
-        // Each font's glyphs, in the order they are drawn (Blink's
-        // `ShapeResultBloberizer` makes a blob run for each font).
-        let fill = style.resolve(&style.rare_inherited.text_fill_color);
-        // A run is of one style, in the fonts that have its characters:
-        // where each stretch of its glyphs in one font starts.
-        let mut fonts: SmallVec<[(&RunFont, usize); 1]> = SmallVec::new();
-        run.for_each_font_of_visible_glyphs(|font, start| fonts.push((font, start)));
-        let ends = fonts
-            .iter()
-            .skip(1)
-            .map(|&(_, start)| start)
-            .chain([ids.len()]);
-        let mut glyphs: SmallVec<[(PaintOp, RectF); 1]> = SmallVec::new();
-        for (&(font, start), end) in fonts.iter().zip(ends) {
-            // Omit glyph drawing while an author `@font-face` is in its block
-            // period (FOIT); layout metrics and text decorations stay intact.
-            if font.is_loading_fallback {
-                continue;
-            }
-            let of = start..end;
-            let op = PaintOp::DrawGlyphs {
-                font: font.font.clone(),
-                size,
-                glyphs: Arc::from(&ids[of.clone()]),
-                positions: Arc::from(&positions[of]),
-                rotations: Arc::default(),
-                flags: PaintFlags::fill(fill),
-                embolden: font.embolden,
-                skew: font.skew,
-                variations: font.variations.clone(),
-                bounds,
-            };
-            glyphs.push((op, bounds));
-        }
 
         let item = (client, state);
         let selected = self.selected(run, line, origin);
@@ -4207,16 +4167,10 @@ impl Painter<'_> {
             self.text_item_outside(item, kind, op, visual_rect, visual_rect, outside);
         }
         // Drawn again over the selection, in its color.
-        let selected_glyphs = outside.is_some().then(|| glyphs.clone());
-        for (op, visual_rect) in glyphs {
-            self.text_item_outside(
-                item,
-                DisplayItemKind::Text,
-                op,
-                visual_rect,
-                bounds,
-                outside,
-            );
+        let selected_glyphs = outside.is_some().then(|| (glyphs.clone(), stroke.clone()));
+        for (op, visual_rect) in glyphs.into_iter().chain(stroke) {
+            let kind = DisplayItemKind::Text;
+            self.text_item_outside(item, kind, op, visual_rect, visual_rect, outside);
         }
         self.text_shadows(
             item,
@@ -4261,45 +4215,37 @@ impl Painter<'_> {
             let clip = |(op, visual_rect): (PaintOp, RectF)| {
                 (clipped(&op, rect.x, rect.right(), visual_rect), visual_rect)
             };
-            let lines = |line: text_decoration::Line| {
-                decorations
-                    .iter()
-                    .filter(move |decoration| match line {
-                        text_decoration::Line::Under => decoration.lines.underline,
-                        text_decoration::Line::Over => decoration.lines.overline,
-                        text_decoration::Line::Through => decoration.lines.line_through,
-                    })
-                    .flat_map(move |decoration| {
-                        text_decoration::line_ops(
-                            run,
-                            decoration,
-                            line,
-                            place,
-                            decoration.color,
-                            dsf,
-                        )
-                    })
-                    .map(clip)
-            };
+            let lines = |line| decoration_ops(run, &decorations, line, place, dsf).map(clip);
             let under_over: Vec<(PaintOp, RectF)> = lines(text_decoration::Line::Under)
                 .chain(lines(text_decoration::Line::Over))
                 .collect();
             let through: Vec<(PaintOp, RectF)> = lines(text_decoration::Line::Through).collect();
-            let text: Vec<(PaintOp, RectF)> = selected_glyphs
-                .expect("kept for the selection")
+            let (glyphs, stroke) = selected_glyphs.expect("kept for the selection");
+            let text: Vec<(PaintOp, RectF)> = glyphs
                 .into_iter()
                 .map(|(mut text, visual_rect)| {
                     if let PaintOp::DrawGlyphs { flags, .. } = &mut text {
                         *flags = PaintFlags::fill(selected_text_srgb);
                     }
-                    (clipped(&text, rect.x, rect.right(), bounds), visual_rect)
+                    (text, visual_rect)
                 })
+                .map(clip)
                 .collect();
+            // A `::selection` style has no stroke, and its text is drawn
+            // without the element's (Chrome 160); the default colors leave
+            // the stroke as it is.
+            let stroke: Vec<(PaintOp, RectF)> =
+                if highlight.is_some_and(|highlight| highlight.author_colors) {
+                    Vec::new()
+                } else {
+                    stroke.into_iter().map(clip).collect()
+                };
             let shadows = highlight.map_or(&[][..], |highlight| &highlight.text_shadow[..]);
             self.text_shadows(item, DisplayItemKind::Text, &text, shadows, &selected.text);
             for (kind, ops) in [
                 (DisplayItemKind::TextDecoration, under_over),
                 (DisplayItemKind::Text, text),
+                (DisplayItemKind::Text, stroke),
                 (DisplayItemKind::TextDecoration, through),
             ] {
                 if kind == DisplayItemKind::TextDecoration {
@@ -4348,6 +4294,61 @@ impl Painter<'_> {
                 }
             }
         }
+    }
+
+    /// `run`'s glyphs that are visible, painted at `origin` in `color`:
+    /// each font's, in the order they are drawn (Blink's
+    /// `ShapeResultBloberizer` makes a blob run for each font), each with
+    /// what it may touch. `None` if it has none.
+    fn glyph_ops(&mut self, run: &TextFragment, origin: PointF, color: Color) -> Option<GlyphOps> {
+        let dsf = self.pre.device_scale_factor;
+        let exact = origin.y + run.baseline;
+        let shift = snap_to(exact, dsf) - exact;
+        // Placed from the shaped text the run is a span of.
+        let (ids, positions) = (&mut self.glyph_ids, &mut self.glyph_positions);
+        ids.clear();
+        positions.clear();
+        run.for_each_visible_glyph(|id, at| {
+            ids.push(glyph_id(id));
+            positions.push(PointF::new(origin.x + at.x, origin.y + at.y + shift));
+        });
+        if ids.is_empty() {
+            return None;
+        }
+        let size = run.font_size();
+        let bounds = glyph_bounds(run, origin, dsf);
+        // A run is of one style, in the fonts that have its characters:
+        // where each stretch of its glyphs in one font starts.
+        let mut fonts: SmallVec<[(&RunFont, usize); 1]> = SmallVec::new();
+        run.for_each_font_of_visible_glyphs(|font, start| fonts.push((font, start)));
+        let ends = fonts
+            .iter()
+            .skip(1)
+            .map(|&(_, start)| start)
+            .chain([ids.len()]);
+        let mut glyphs = GlyphOps::new();
+        for (&(font, start), end) in fonts.iter().zip(ends) {
+            // Omit glyph drawing while an author `@font-face` is in its block
+            // period (FOIT); layout metrics and text decorations stay intact.
+            if font.is_loading_fallback {
+                continue;
+            }
+            let of = start..end;
+            let op = PaintOp::DrawGlyphs {
+                font: font.font.clone(),
+                size,
+                glyphs: Arc::from(&ids[of.clone()]),
+                positions: Arc::from(&positions[of]),
+                rotations: Arc::default(),
+                flags: PaintFlags::fill(color),
+                embolden: font.embolden,
+                skew: font.skew,
+                variations: font.variations.clone(),
+                bounds,
+            };
+            glyphs.push((op, bounds));
+        }
+        Some(glyphs)
     }
 
     /// Where `run` (on `line`, painted at `origin`) is selected, and the
@@ -4772,38 +4773,47 @@ impl Painter<'_> {
 
     /// `BoxPainterBase::PaintFillLayers`: the background color, clipped
     /// as the bottom layer says, then each layer's image, bottom first.
-    /// `canvas` is the area the root element's background covers instead
-    /// of its clip box (the whole canvas), its images still placed in its
-    /// box.
+    /// `within` is the area it covers instead of its clip box: the whole
+    /// canvas for the root element's, a table cell for its row's; its
+    /// images are still placed in its box. `text` is what a layer clipped
+    /// to the text shows in.
+    #[expect(clippy::too_many_arguments, reason = "a box, and how it is painted")]
     fn box_background(
         &mut self,
         client: Option<NodeId>,
         kind: DisplayItemKind,
         style: &ComputedStyle,
         geometry: &BoxGeometry,
-        canvas: Option<RectF>,
+        within: Option<RectF>,
+        text: BackgroundText<'_>,
         state: PropertyTreeState,
     ) {
         let dsf = self.pre.device_scale_factor;
         let layers = style.background_layers();
-        let bottom = layers.last().expect("at least one layer");
         let shrink = geometry.border_obscures_background(style, dsf);
-        let area = |clip: BackgroundBox| match canvas {
-            Some(canvas) => RRectF::from_rect(snap(canvas, dsf)),
-            None if shrink && clip == BackgroundBox::BorderBox => geometry.shrunk_border_box(dsf),
-            None => geometry.rrect(clip, dsf),
+        // One clipped to the text is to the border box as well.
+        let area = |clip: BackgroundClip| match (within, clip) {
+            (Some(within), _) => RRectF::from_rect(snap(within, dsf)),
+            (None, BackgroundClip::Box(BackgroundBox::BorderBox)) if shrink => {
+                geometry.shrunk_border_box(dsf)
+            }
+            (None, BackgroundClip::Box(clip)) => geometry.rrect(clip, dsf),
+            (None, BackgroundClip::Text) => geometry.rrect(BackgroundBox::BorderBox, dsf),
         };
-        let color_area = area(bottom.clip);
-        let color = style.resolve(&style.background_color);
-        if color_area.is_rect() {
-            self.fill(client, kind, color_area.rect, color, state);
-        } else {
-            self.fill_rrect(client, kind, color_area, PaintFlags::fill(color), state);
-        }
+        // The color is the bottom layer's.
+        let mut color = Some(style.resolve(&style.background_color));
         for layer in layers.iter().rev() {
             let painting_area = area(layer.clip);
+            let color = color.take().and_then(|color| {
+                let area = if painting_area.is_rect() {
+                    RRectF::from_rect(snap(painting_area.rect, dsf))
+                } else {
+                    painting_area
+                };
+                filled(area, PaintFlags::fill(color))
+            });
             let positioning = geometry.rect(layer.origin, dsf);
-            let Some(paint) = background::layer_paint(
+            let image = background::layer_paint(
                 style,
                 layer,
                 self.images,
@@ -4811,92 +4821,121 @@ impl Painter<'_> {
                 painting_area.rect,
                 positioning,
                 dsf,
-            ) else {
-                continue;
-            };
-            if painting_area.is_rect() {
-                self.push(
-                    state,
-                    Drawing {
-                        client,
-                        kind,
-                        visual_rect: paint.rect,
-                        op: PaintOp::DrawRect {
-                            rect: paint.rect,
-                            flags: PaintFlags::shader(paint.shader),
-                        },
-                    },
-                );
-            } else {
+            )
+            .and_then(|paint| {
+                if painting_area.is_rect() {
+                    let flags = PaintFlags::shader(paint.shader);
+                    return filled(RRectF::from_rect(paint.rect), flags);
+                }
                 // The whole rounded area: the shader draws nothing past a
                 // tile on an axis that doesn't repeat.
                 let shader = compositor_paint::TiledShader {
                     decal: true,
                     ..paint.shader
                 };
-                self.fill_rrect(
+                filled(painting_area, PaintFlags::shader(shader))
+            });
+            let mut drawn: SmallVec<[(PaintOp, RectF); 2]> =
+                color.into_iter().chain(image).collect();
+            if layer.clip == BackgroundClip::Text && text.clips() {
+                let clipped = self.clipped_to_text(&drawn, painting_area.rect, text);
+                drawn = clipped.into_iter().collect();
+            }
+            for (op, visual_rect) in drawn {
+                let drawing = Drawing {
                     client,
                     kind,
-                    painting_area,
-                    PaintFlags::shader(shader),
-                    state,
-                );
+                    visual_rect,
+                    op,
+                };
+                self.push(state, drawing);
             }
         }
     }
+}
 
-    /// `rrect` filled with `flags` (a color or a shader), unless it is
-    /// empty or a transparent color.
-    fn fill_rrect(
-        &mut self,
-        client: Option<NodeId>,
-        kind: DisplayItemKind,
-        rrect: RRectF,
-        flags: PaintFlags,
-        state: PropertyTreeState,
-    ) {
-        if rrect.rect.width <= 0.0
-            || rrect.rect.height <= 0.0
-            || (flags.shader.is_none() && flags.color.a == 0)
-        {
-            return;
-        }
-        self.push(
-            state,
-            Drawing {
-                client,
-                kind,
-                visual_rect: rrect.rect,
-                op: PaintOp::DrawRRect { rrect, flags },
-            },
-        );
+/// `rrect` filled with `flags` (a color or a shader), and what that
+/// touches; `None` if it is empty or the color transparent.
+fn filled(rrect: RRectF, flags: PaintFlags) -> Option<(PaintOp, RectF)> {
+    let rect = rrect.rect;
+    if rect.width <= 0.0 || rect.height <= 0.0 || (flags.shader.is_none() && flags.color.a == 0) {
+        return None;
     }
+    let op = if rrect.is_rect() {
+        PaintOp::DrawRect { rect, flags }
+    } else {
+        PaintOp::DrawRRect { rrect, flags }
+    };
+    Some((op, rect))
+}
 
-    fn fill(
-        &mut self,
-        client: Option<NodeId>,
-        kind: DisplayItemKind,
-        rect: RectF,
-        color: Color,
-        state: PropertyTreeState,
-    ) {
-        let rect = snap(rect, self.pre.device_scale_factor);
-        if color.a == 0 || rect.width <= 0.0 || rect.height <= 0.0 {
-            return;
-        }
-        self.push(
-            state,
-            Drawing {
-                client,
-                kind,
-                visual_rect: rect,
-                op: PaintOp::DrawRect {
-                    rect,
-                    flags: PaintFlags::fill(color),
-                },
-            },
-        );
+/// A text run's glyphs: an op for each font, and what it may touch.
+type GlyphOps = SmallVec<[(PaintOp, RectF); 1]>;
+
+/// Where `run`, painted at `origin`, draws its glyphs: its ink (with its
+/// text box), measured from its start on its baseline, where they are
+/// painted.
+fn glyph_bounds(run: &TextFragment, origin: PointF, dsf: f32) -> RectF {
+    RectF::new(
+        origin.x + run.x + run.ink.x,
+        snap_to(origin.y + run.baseline, dsf) + run.ink.y,
+        run.ink.width,
+        run.ink.height,
+    )
+}
+
+/// Where the decorations of `run`, painted at `origin`, go: from where, the
+/// top of its text, and how far.
+fn decoration_place(run: &TextFragment, origin: PointF, dsf: f32) -> (f32, f32, f32) {
+    let baseline = snap_to(origin.y + run.baseline, dsf);
+    (
+        origin.x + run.x + run.visible_start,
+        baseline - run.ascent(),
+        run.visible_advance,
+    )
+}
+
+/// The lines `line` of `decorations` on `run`, at `place`, each with what
+/// it may touch.
+fn decoration_ops<'a>(
+    run: &'a TextFragment,
+    decorations: &'a [AppliedTextDecoration],
+    line: text_decoration::Line,
+    place: (f32, f32, f32),
+    dsf: f32,
+) -> impl Iterator<Item = (PaintOp, RectF)> + 'a {
+    decorations
+        .iter()
+        .filter(move |decoration| match line {
+            text_decoration::Line::Under => decoration.lines.underline,
+            text_decoration::Line::Over => decoration.lines.overline,
+            text_decoration::Line::Through => decoration.lines.line_through,
+        })
+        .flat_map(move |decoration| {
+            text_decoration::line_ops(run, decoration, line, place, decoration.color, dsf)
+        })
+}
+
+/// `run`'s `glyphs` stroked in `color` (`-webkit-text-stroke`), if it has a
+/// stroke.
+fn stroke_ops(run: &TextFragment, glyphs: &GlyphOps, color: Color) -> GlyphOps {
+    let width = run.style().rare_inherited.text_stroke_width;
+    if width <= 0.0 {
+        return GlyphOps::new();
     }
+    let stroked = |(op, bounds): &(PaintOp, RectF)| {
+        let mut op = op.clone();
+        let reached = bounds.inset(-run.stroke_reach());
+        if let PaintOp::DrawGlyphs { flags, bounds, .. } = &mut op {
+            *flags = PaintFlags {
+                miter_limit: layout::TEXT_STROKE_MITER_LIMIT,
+                ..PaintFlags::stroke(color, width)
+            };
+            *bounds = reached;
+        }
+        (op, reached)
+    };
+    glyphs.iter().map(stroked).collect()
 }
 
 /// Which table box `fragment` is, by its `display` (a table, a row group,
@@ -5076,11 +5115,30 @@ pub(crate) fn table_grid(fragment: &BoxFragment) -> RectF {
     )
 }
 
+/// A cell its columns', row group's and row's backgrounds are painted in.
+struct TableCell<'a> {
+    fragment: &'a BoxFragment,
+    /// Where its border box is.
+    at: PointF,
+    /// Where they are painted.
+    rect: RectF,
+}
+
+impl<'a> TableCell<'a> {
+    /// Its text, which one clipped to the text shows in.
+    fn text(&self) -> BackgroundText<'a> {
+        BackgroundText::Box {
+            fragment: self.fragment,
+            at: self.at,
+        }
+    }
+}
+
 /// The border boxes of the cells in row group or row `fragment`, whose
 /// border box is at `origin` (inside their border if their backgrounds
 /// stay there), but those hidden as empty or by their `visibility` (in
 /// which Blink paints no table part's background).
-fn table_cells(fragment: &BoxFragment, origin: PointF, out: &mut Vec<RectF>) {
+fn table_cells<'a>(fragment: &'a BoxFragment, origin: PointF, out: &mut Vec<TableCell<'a>>) {
     for child in &fragment.children {
         let at = PointF::new(origin.x + child.offset.x, origin.y + child.offset.y);
         let part = &child.fragment;
@@ -5088,10 +5146,15 @@ fn table_cells(fragment: &BoxFragment, origin: PointF, out: &mut Vec<RectF>) {
             Some(TableDisplay::Row) => table_cells(part, at, out),
             Some(TableDisplay::Cell) if !hides_empty_cell(part) && part.style.is_visible() => {
                 let rect = RectF::new(at.x, at.y, part.size.width, part.size.height);
-                out.push(if part.background_inside_border {
+                let rect = if part.background_inside_border {
                     inside_border(rect, part.border)
                 } else {
                     rect
+                };
+                out.push(TableCell {
+                    fragment: part,
+                    at,
+                    rect,
                 });
             }
             _ => {}

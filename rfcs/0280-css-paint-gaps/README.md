@@ -1,7 +1,7 @@
 # RFC 0280：繪圖的小件：漸層字、`conic-gradient()`、`border-image` 和其他六樣
 
 - 開始日期：2026-12-29
-- 狀態：👍 已接受：2026-12-29
+- 狀態：🚧 已排程：2026-12-29
 - 細節：`details.md`
 
 [RFC 0278](../0278-html-css-dom-roadmap/README.md) 路線圖的 C1，CSS 線的第一份。
@@ -67,15 +67,21 @@
 
 ### 1. `background-clip: text` 和 `-webkit-text-stroke`
 
-**值**：`background-clip` 和 `background-origin` 現在共用 `BackgroundBox`，`text` 只有前者收，所以 clip 用自己的型別。別名 `-webkit-background-clip` 照 Blink 還收舊的 `border`、`padding`、`content`。`background` shorthand 裡也可以寫 `text`。
+**值**：`background-clip` 和 `background-origin` 現在共用 `BackgroundBox`，`text` 只有前者收，所以 clip 用自己的型別。別名 `-webkit-background-clip` 收的值和它一樣：舊的 `border`、`padding`、`content` Chrome 已經不收了。`background` shorthand 裡也可以寫 `text`。
 
 **怎麼畫**：照 Chromium，把字當遮罩（「已決定的事項」第 3 條）。這一層的背景畫進一個 group，再用 `DstIn` 疊上全黑的字，只留下有字的地方。`compositor_paint` 的 `SaveLayer` 已經有混色，整組收進一個 `DrawRecord`，還是一個 display item：不用動 `compositor`、`viz` 和 `protocol`，所以不必等 WebGL，也不必等 C3。
 
-**遮罩裡有什麼**，照 Blink：盒子裡所有的字和它們的裝飾線，包含浮動、`position: relative` 和自成 stacking context 的後代（絕對定位的見 `details.md`）；不看字的顏色、陰影、選取和後代的 `opacity`；`visibility: hidden` 和 `text-overflow` 藏起來的不算。
+**遮罩裡有什麼**，照 Blink：盒子裡所有的字和它們的裝飾線，包含浮動、`position: relative` 和自成 stacking context 的後代（絕對定位的見 `details.md`）；不看字的顏色、陰影、選取和後代的 `opacity`；`visibility: hidden` 和 `text-overflow` 藏起來的不算。字放在排版的位置：後代的 `transform`、捲動和 clip 都不算（Chrome 160 也是），所以遮罩只由 fragment 決定，捲動時不用重畫。
 
 **快取要跟著改**：`paint_controller.rs` 的 `Previous::cached` 對「自己沒有行」的盒子，換了 fragment 也沿用上次畫的背景。有 `background-clip: text` 時背景取決於後代的字，這條路不能走，否則改了子元素的字，漸層還是舊的字形。
 
-**描邊**：`-webkit-text-stroke-width`、`-webkit-text-stroke-color` 兩個會繼承的 longhand 和一個 shorthand。先填再描，線的中心在字的邊緣上。`DrawGlyphs` 本來就會描邊（SVG 的字在用）。字的 ink 往外加半個線寬，否則會被 tile 切掉。遮罩也包含描邊。
+**描邊**：`-webkit-text-stroke-width`、`-webkit-text-stroke-color` 兩個會繼承的 longhand 和一個 shorthand。先填再描，線的中心在字的邊緣上。`DrawGlyphs` 本來就會描邊（SVG 的字在用）。字的 ink 往外加半個線寬乘上 miter 的上限（4 倍，尖角會凸出去），否則會被 tile 切掉。遮罩也包含描邊。
+
+**做的時候發現、一起改的三處**，都是原本就和 Chrome 不同。前兩處不改，漸層字和空心字會畫錯；第三處不改，漸層字會很慢：
+
+- 沒寫 `text-decoration-color` 的線，顏色原本是 `color`；改成描邊的顏色，沒有才是 `-webkit-text-fill-color`。
+- 行尾自動加的連字號原本不在行內元素的盒子裡，背景少一格，漸層字的連字號看不到；改成算進去。
+- `background-repeat` 的初始值是 `repeat`，所以一塊就蓋滿的漸層原本也當成重複的，每個 raster tile 都先把整塊漸層畫成一張圖，再從裡面取一小塊。改成一塊就蓋滿時只畫一次（Blink 的 `DrawTiledBackground` 也是），所有的漸層背景都跟著變快（數字在 `progress.md`）。
 
 ### 2. `conic-gradient()`、`border-image` 和 `image-rendering`
 
@@ -139,7 +145,7 @@
 ## 缺點
 
 - **不相干的東西放在一份**：審的時候要一樣一樣看。分成五段、每段單獨 merge，減輕一些。
-- **漸層字比較貴**：每個碰到的 tile 要多兩塊暫存的圖，而且重播整組字（`DrawRecord` 裡面沒有索引）。標題沒差，整頁都是漸層字時會慢【推論】，第 1 段要量。
+- **漸層字比較貴**：每個碰到的 tile 要多兩塊暫存的圖，而且重播整組字（`DrawRecord` 裡面沒有索引）。標題沒差；整個 `<body>` 都是漸層字時，每個 tile 花的時間是一般頁面的 1.7 倍（2026-12-29 量的，數字在 `progress.md`）。
 - **`skip-ink` 讓每條底線多算一次**：不用這些功能的頁面也要付。
 - **`fixed` 的背景多一到兩個 layer**【推論】：它自己一個（最大是 viewport 的大小），疊在它上面的內容再開一個。和 `position: fixed` 的元素一樣。
 - **遮罩的文字走訪是另一條路**：之後 `paint` 多畫一種文字的東西（例如 `text-emphasis`）時，要記得遮罩也要有。
@@ -173,7 +179,7 @@ Chromium 的 `main`（`1a825161`，2026-12-29 讀的原始碼）：
    - 加 `text-decoration-skip-ink: all`、`background-attachment: local` 和一般元素的 `content: url()`。理由：和原本要做的走同一條路，另外做要再動一次同樣的地方。
    - 不做 `background-clip: border-area`。理由：它要另一種遮罩（邊框的形狀），而且沒有使用率的數字。代價：Chrome 已經預設打開，machopo 上整條宣告無效，記成限制。
 2. **分五段，照「分階段」的順序，每段單獨 merge**。理由：看不到內容的先做；動到最多既有測試的（第 4 段）和動到 layer 的（第 5 段）放後面。不選拆成五份 RFC：每一段都很小，開 RFC 和收尾會占掉一大塊。
-3. **漸層字用字當遮罩，在 raster 裡畫**：一個 `DrawRecord`，背景一層，再用 `DstIn` 疊上字。理由：Chromium 就是這樣，字重疊、emoji、好幾層背景都畫得對，而且不用動 `compositor`、`viz` 和 `protocol`，不必等 WebGL。代價：碰到的 tile 各多兩塊暫存的圖，第 1 段量。不選用漸層直接填字：比較快，但那幾種情形會畫錯，還是要有遮罩當後備。不選 compositor 的 mask layer：每個元素多一個 layer 和 render surface，還要動 `viz`。
+3. **漸層字用字當遮罩，在 raster 裡畫**：一個 `DrawRecord`，背景一層，再用 `DstIn` 疊上字。理由：Chromium 就是這樣，字重疊、emoji、好幾層背景都畫得對，而且不用動 `compositor`、`viz` 和 `protocol`，不必等 WebGL。代價：碰到的 tile 各多兩塊暫存的圖。不選用漸層直接填字：比較快，但那幾種情形會畫錯，還是要有遮罩當後備。不選 compositor 的 mask layer：每個元素多一個 layer 和 render surface，還要動 `viz`。
 
 ## 待決定
 

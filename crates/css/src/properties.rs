@@ -24,7 +24,7 @@ use crate::animation::{
 };
 use crate::background::{
     SpecifiedBackgroundSize, SpecifiedImage, SpecifiedPosition, SpecifiedPositionComponent,
-    parse_attachment, parse_box, parse_image, parse_list, parse_repeat,
+    parse_attachment, parse_box, parse_clip, parse_image, parse_list, parse_repeat,
 };
 use crate::css_url_data::UrlContext;
 use crate::effects::{
@@ -118,6 +118,8 @@ pub enum LonghandId {
     TextUnderlinePosition,
     TextShadow,
     WebkitTextFillColor,
+    WebkitTextStrokeWidth,
+    WebkitTextStrokeColor,
     Opacity,
     Filter,
     BackdropFilter,
@@ -551,7 +553,7 @@ impl LonghandId {
     }
 
     /// Every longhand, in declaration order.
-    pub const ALL: [Self; 267] = [
+    pub const ALL: [Self; 269] = [
         Display,
         BoxSizing,
         Position,
@@ -617,6 +619,8 @@ impl LonghandId {
         TextUnderlinePosition,
         TextShadow,
         WebkitTextFillColor,
+        WebkitTextStrokeWidth,
+        WebkitTextStrokeColor,
         Opacity,
         Filter,
         BackdropFilter,
@@ -837,6 +841,7 @@ impl LonghandId {
                 | Self::StopColor
                 | Self::TextDecorationColor
                 | Self::WebkitTextFillColor
+                | Self::WebkitTextStrokeColor
                 | Self::WebkitTapHighlightColor
                 | Self::Color
         )
@@ -899,7 +904,7 @@ impl LonghandId {
             "background-size" => BackgroundSize,
             "background-repeat" => BackgroundRepeat,
             "background-attachment" => BackgroundAttachment,
-            "background-clip" => BackgroundClip,
+            "background-clip" | "-webkit-background-clip" => BackgroundClip,
             "background-origin" => BackgroundOrigin,
             "text-decoration-line" => TextDecorationLine,
             "text-decoration-style" => TextDecorationStyle,
@@ -909,6 +914,8 @@ impl LonghandId {
             "text-underline-position" => TextUnderlinePosition,
             "text-shadow" => TextShadow,
             "-webkit-text-fill-color" => WebkitTextFillColor,
+            "-webkit-text-stroke-width" => WebkitTextStrokeWidth,
+            "-webkit-text-stroke-color" => WebkitTextStrokeColor,
             "filter" => Filter,
             "backdrop-filter" | "-webkit-backdrop-filter" => BackdropFilter,
             "isolation" => Isolation,
@@ -1185,6 +1192,8 @@ impl LonghandId {
             TextUnderlinePosition => "text-underline-position",
             TextShadow => "text-shadow",
             WebkitTextFillColor => "-webkit-text-fill-color",
+            WebkitTextStrokeWidth => "-webkit-text-stroke-width",
+            WebkitTextStrokeColor => "-webkit-text-stroke-color",
             Filter => "filter",
             BackdropFilter => "backdrop-filter",
             Isolation => "isolation",
@@ -1797,6 +1806,8 @@ impl LonghandId {
                 | TextUnderlinePosition
                 | TextShadow
                 | WebkitTextFillColor
+                | WebkitTextStrokeWidth
+                | WebkitTextStrokeColor
                 | Fill
                 | FillOpacity
                 | FillRule
@@ -1927,8 +1938,12 @@ impl LonghandId {
             PaddingTop | PaddingRight | PaddingBottom | PaddingLeft => {
                 Value::LengthPercentage(LengthPercentage::parse(input, false)?)
             }
-            BorderTopWidth | BorderRightWidth | BorderBottomWidth | BorderLeftWidth
-            | OutlineWidth => Value::LineWidth(LineWidth::parse(input)?),
+            BorderTopWidth
+            | BorderRightWidth
+            | BorderBottomWidth
+            | BorderLeftWidth
+            | OutlineWidth
+            | WebkitTextStrokeWidth => Value::LineWidth(LineWidth::parse(input)?),
             // `auto` is the platform's focus ring; `hidden` is a border's
             // only.
             OutlineStyle => Value::OutlineStyle(parse_keyword(input, |k| {
@@ -1956,6 +1971,7 @@ impl LonghandId {
             | StopColor
             | TextDecorationColor
             | WebkitTextFillColor
+            | WebkitTextStrokeColor
             | WebkitTapHighlightColor
             | Color => Value::Color(parse_style_color(input)?),
             // `auto | <color>`.
@@ -1989,9 +2005,8 @@ impl LonghandId {
             BackgroundAttachment => {
                 Value::BackgroundAttachments(parse_list(input, parse_attachment)?)
             }
-            BackgroundClip | BackgroundOrigin => {
-                Value::BackgroundBoxes(parse_list(input, parse_box)?)
-            }
+            BackgroundClip => Value::BackgroundClips(parse_list(input, parse_clip)?),
+            BackgroundOrigin => Value::BackgroundBoxes(parse_list(input, parse_box)?),
             TextDecorationLine => Value::TextDecorationLine(parse_text_decoration_line(input)?),
             TextDecorationStyle => Value::TextDecorationStyle(parse_keyword(
                 input,
@@ -3429,6 +3444,7 @@ pub enum Value {
     ),
     BackgroundAttachments(Arc<[computed_style::BackgroundAttachment]>),
     BackgroundBoxes(Arc<[computed_style::BackgroundBox]>),
+    BackgroundClips(Arc<[computed_style::BackgroundClip]>),
     TextDecorationLine(TextDecorationLine),
     TextDecorationStyle(computed_style::TextDecorationStyle),
     TextDecorationThickness(crate::text_decor::SpecifiedThickness),
@@ -3680,6 +3696,7 @@ impl Value {
             | Self::BackgroundRepeats(_)
             | Self::BackgroundAttachments(_)
             | Self::BackgroundBoxes(_)
+            | Self::BackgroundClips(_)
             | Self::TextDecorationLine(_)
             | Self::TextDecorationStyle(_)
             | Self::TextUnderlinePosition(_)
@@ -3946,6 +3963,8 @@ pub enum Shorthand {
     FontSynthesis,
     /// `text-decoration`, of which only the line is supported.
     TextDecoration,
+    /// `-webkit-text-stroke`: `<line-width> || <color>`.
+    WebkitTextStroke,
     /// `overflow`: one value for both axes, or x then y.
     Overflow,
     /// `white-space`: a keyword (`normal`, `pre`, `nowrap`, `pre-wrap`,
@@ -4061,6 +4080,7 @@ impl Shorthand {
             "font-variant" => Self::FontVariant,
             "font-synthesis" => Self::FontSynthesis,
             "text-decoration" => Self::TextDecoration,
+            "-webkit-text-stroke" => Self::WebkitTextStroke,
             "overflow" => Self::Overflow,
             "white-space" => Self::WhiteSpace,
             "text-wrap" => Self::TextWrap,
@@ -4109,6 +4129,7 @@ impl Shorthand {
             Self::FontVariant => "font-variant",
             Self::FontSynthesis => "font-synthesis",
             Self::TextDecoration => "text-decoration",
+            Self::WebkitTextStroke => "-webkit-text-stroke",
             Self::Overflow => "overflow",
             Self::WhiteSpace => "white-space",
             Self::TextWrap => "text-wrap",
@@ -4138,7 +4159,7 @@ impl Shorthand {
     }
 
     /// Every shorthand, each once.
-    pub(crate) const ALL: [Self; 59] = [
+    pub(crate) const ALL: [Self; 60] = [
         Self::All,
         Self::Sides(0),
         Self::Sides(1),
@@ -4161,6 +4182,7 @@ impl Shorthand {
         Self::FontVariant,
         Self::FontSynthesis,
         Self::TextDecoration,
+        Self::WebkitTextStroke,
         Self::Overflow,
         Self::WhiteSpace,
         Self::TextWrap,
@@ -4283,6 +4305,11 @@ impl Shorthand {
                 f(TextDecorationThickness);
                 f(TextDecorationStyle);
                 f(TextDecorationColor);
+            }
+            // Blink's order, which its serialization goes by.
+            Self::WebkitTextStroke => {
+                f(WebkitTextStrokeWidth);
+                f(WebkitTextStrokeColor);
             }
             Self::Overflow => {
                 f(OverflowX);
@@ -4488,6 +4515,7 @@ impl Shorthand {
             Self::BorderImage => crate::border_image::parse_border_image(input),
             Self::Outline => parse_outline(input).map(|v| v.to_vec()),
             Self::TextDecoration => parse_text_decoration(input).map(|v| v.to_vec()),
+            Self::WebkitTextStroke => parse_text_stroke(input).map(|v| v.to_vec()),
             Self::BackgroundPosition => {
                 let positions = parse_list(input, SpecifiedPosition::parse)?;
                 Ok(vec![
@@ -4521,6 +4549,7 @@ impl Shorthand {
             | Self::BorderImage
             | Self::Outline
             | Self::TextDecoration
+            | Self::WebkitTextStroke
             | Self::Background
             | Self::Animation
             | Self::BackgroundPosition
@@ -4981,6 +5010,38 @@ fn parse_text_decoration<'i>(input: &mut Parser<'i, '_>) -> ParseResult<'i, [(Va
     Ok(std::array::from_fn(|_| out.next().expect("four")))
 }
 
+/// `-webkit-text-stroke`: `<line-width> || <color>`, in
+/// `Shorthand::longhands` order.
+fn parse_text_stroke<'i>(input: &mut Parser<'i, '_>) -> ParseResult<'i, [(Value, bool); 2]> {
+    let (mut width, mut color) = (None, None);
+    loop {
+        if width.is_none()
+            && let Ok(v) = input.try_parse(|i| WebkitTextStrokeWidth.parse_value(i))
+        {
+            width = Some(v);
+            continue;
+        }
+        if color.is_none()
+            && let Ok(v) = input.try_parse(|i| WebkitTextStrokeColor.parse_value(i))
+        {
+            color = Some(v);
+            continue;
+        }
+        break;
+    }
+    if width.is_none() && color.is_none() {
+        return Err(input.new_custom_error(()));
+    }
+    let or_initial = |value: Option<Value>, initial: Value| match value {
+        Some(value) => (value, false),
+        None => (initial, true),
+    };
+    Ok([
+        or_initial(width, Value::LineWidth(LineWidth::Length(Length::px(0.0)))),
+        or_initial(color, Value::Color(SpecifiedColor::CurrentColor)),
+    ])
+}
+
 fn parse_outline<'i>(input: &mut Parser<'i, '_>) -> ParseResult<'i, [(Value, bool); 3]> {
     let (mut color, mut style, mut width) = (None, None, None);
     loop {
@@ -5187,7 +5248,9 @@ fn parse_border_radius<'i>(input: &mut Parser<'i, '_>) -> ParseResult<'i, Vec<(V
 /// initial value; a longhand left out of every layer is marked as such,
 /// as Blink marks each implicit value.
 fn parse_background<'i>(input: &mut Parser<'i, '_>) -> ParseResult<'i, Vec<(Value, bool)>> {
-    use computed_style::{BackgroundAttachment as Attachment, BackgroundBox as Box};
+    use computed_style::{
+        BackgroundAttachment as Attachment, BackgroundBox as Box, BackgroundClip as Clip,
+    };
     #[derive(Default)]
     struct Layer {
         image: Option<SpecifiedImage>,
@@ -5198,7 +5261,8 @@ fn parse_background<'i>(input: &mut Parser<'i, '_>) -> ParseResult<'i, Vec<(Valu
             computed_style::BackgroundRepeat,
         )>,
         attachment: Option<Attachment>,
-        boxes: Vec<Box>,
+        origin: Option<Box>,
+        clip: Option<Clip>,
         color: Option<SpecifiedColor>,
     }
     let mut layers: Vec<Layer> = Vec::new();
@@ -5229,10 +5293,14 @@ fn parse_background<'i>(input: &mut Parser<'i, '_>) -> ParseResult<'i, Vec<(Valu
                 && let Ok(v) = input.try_parse(parse_attachment)
             {
                 layer.attachment = Some(v);
-            } else if layer.boxes.len() < 2
+            } else if layer.origin.is_none()
                 && let Ok(v) = input.try_parse(parse_box)
             {
-                layer.boxes.push(v);
+                layer.origin = Some(v);
+            } else if layer.clip.is_none()
+                && let Ok(v) = input.try_parse(parse_clip)
+            {
+                layer.clip = Some(v);
             } else if layer.color.is_none()
                 && let Ok(v) = input.try_parse(parse_style_color)
             {
@@ -5245,6 +5313,8 @@ fn parse_background<'i>(input: &mut Parser<'i, '_>) -> ParseResult<'i, Vec<(Valu
         if !any {
             return Err(input.new_custom_error(()));
         }
+        // One box is both; `text` is only what it is clipped to.
+        layer.clip = layer.clip.or(layer.origin.map(Clip::Box));
         // Only the last layer may have a color.
         last = input.is_exhausted();
         if layer.color.is_some() && !last {
@@ -5280,8 +5350,8 @@ fn parse_background<'i>(input: &mut Parser<'i, '_>) -> ParseResult<'i, Vec<(Valu
     );
     let (repeats, repeats_implicit) = list(&layers, |l| l.repeat, repeat);
     let (attachments, attachments_implicit) = list(&layers, |l| l.attachment, Attachment::Scroll);
-    let (origins, origins_implicit) = list(&layers, |l| l.boxes.first().copied(), Box::PaddingBox);
-    let (clips, clips_implicit) = list(&layers, |l| l.boxes.last().copied(), Box::BorderBox);
+    let (origins, origins_implicit) = list(&layers, |l| l.origin, Box::PaddingBox);
+    let (clips, clips_implicit) = list(&layers, |l| l.clip, Clip::Box(Box::BorderBox));
     let color = layers.last().and_then(|layer| layer.color.clone());
     let color_implicit = color.is_none();
     Ok(vec![
@@ -5295,7 +5365,7 @@ fn parse_background<'i>(input: &mut Parser<'i, '_>) -> ParseResult<'i, Vec<(Valu
             attachments_implicit,
         ),
         (Value::BackgroundBoxes(origins), origins_implicit),
-        (Value::BackgroundBoxes(clips), clips_implicit),
+        (Value::BackgroundClips(clips), clips_implicit),
         (
             // Left out, it reads back as `rgba(0, 0, 0, 0)`, as in Chrome.
             Value::Color(color.unwrap_or(SpecifiedColor::Rgba(gfx::Color::TRANSPARENT))),
@@ -5590,7 +5660,7 @@ pub fn apply(
         (BackgroundAttachment, Value::BackgroundAttachments(v)) => {
             style.backgrounds_mut().background_attachment = v
         }
-        (BackgroundClip, Value::BackgroundBoxes(v)) => style.backgrounds_mut().background_clip = v,
+        (BackgroundClip, Value::BackgroundClips(v)) => style.backgrounds_mut().background_clip = v,
         (BackgroundOrigin, Value::BackgroundBoxes(v)) => {
             style.backgrounds_mut().background_origin = v
         }
@@ -5618,6 +5688,12 @@ pub fn apply(
         }
         (WebkitTextFillColor, Value::Color(v)) => {
             style.rare_inherited_mut().text_fill_color = v.compute(cx)
+        }
+        (WebkitTextStrokeWidth, Value::LineWidth(v)) => {
+            style.rare_inherited_mut().text_stroke_width = v.to_text_stroke_px(cx)
+        }
+        (WebkitTextStrokeColor, Value::Color(v)) => {
+            style.rare_inherited_mut().text_stroke_color = v.compute(cx)
         }
         (Filter, Value::Filter(v)) => {
             style.rare_mut().filter = crate::filter::compute_filter(&v, cx)
@@ -6280,6 +6356,13 @@ fn copy(id: LonghandId, from: &ComputedStyle, to: &mut ComputedStyle) {
         TextShadow => to.rare_inherited_mut().text_shadow = from.rare_inherited.text_shadow.clone(),
         WebkitTextFillColor => {
             to.rare_inherited_mut().text_fill_color = from.rare_inherited.text_fill_color.clone()
+        }
+        WebkitTextStrokeWidth => {
+            to.rare_inherited_mut().text_stroke_width = from.rare_inherited.text_stroke_width
+        }
+        WebkitTextStrokeColor => {
+            to.rare_inherited_mut().text_stroke_color =
+                from.rare_inherited.text_stroke_color.clone()
         }
         Filter => to.rare_mut().filter = from.rare.filter.clone(),
         BackdropFilter => set_rare!(to, backdrop_filter, from.rare.backdrop_filter.clone()),

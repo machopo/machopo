@@ -107,6 +107,7 @@ impl LonghandId {
             | TextUnderlineOffset
             | TextShadow
             | WebkitTextFillColor
+            | WebkitTextStrokeColor
             | Filter
             | BackdropFilter
             | OutlineColor
@@ -449,6 +450,8 @@ pub const fn style_group(id: LonghandId) -> StyleGroupMask {
         | TextUnderlinePosition
         | TextShadow
         | WebkitTextFillColor
+        | WebkitTextStrokeWidth
+        | WebkitTextStrokeColor
         | ListStyleType
         | ListStylePosition
         | LetterSpacing
@@ -863,6 +866,7 @@ discrete!(
     >,
     Arc<[computed_style::BackgroundAttachment]>,
     Arc<[computed_style::BackgroundBox]>,
+    Arc<[computed_style::BackgroundClip]>,
     computed_style::TextDecorationLine,
     computed_style::TextDecorationStyle,
     computed_style::TextUnderlinePosition,
@@ -2684,6 +2688,12 @@ fn visit(id: LonghandId, from: &ComputedStyle, to: &ComputedStyle, op: Op<'_>) -
         TextUnderlinePosition => field!(rare_inherited.text_underline_position),
         TextShadow => field!(rare_inherited.text_shadow),
         WebkitTextFillColor => field!(rare_inherited.text_fill_color),
+        // A length, but Blink doesn't interpolate it.
+        WebkitTextStrokeWidth => {
+            field!(@step [rare_inherited.text_stroke_width]
+                [rare_inherited_mut().text_stroke_width])
+        }
+        WebkitTextStrokeColor => field!(rare_inherited.text_stroke_color),
         Filter => field!(rare.filter),
         BackdropFilter => field!(rare.backdrop_filter),
         Isolation => field!(rare.isolation),

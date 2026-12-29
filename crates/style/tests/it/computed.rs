@@ -334,6 +334,32 @@ fn text_decorations() {
     assert_eq!(v("c", "-webkit-text-fill-color"), "rgb(0, 255, 0)");
 }
 
+/// `-webkit-text-stroke`: its width in px, the keywords parts of the font
+/// size (Blink's 1/48, 3/48 and 5/48 em), its color resolved; both
+/// inherited, the width as computed; `0px currentcolor` with none.
+#[test]
+fn text_strokes() {
+    let html = r#"<div id=none style="color: blue"></div>
+      <div id=a style="font-size: 48px; color: blue; -webkit-text-stroke: medium">
+      <span id=b style="font-size: 10px; color: lime"></span>
+      <span id=c style="-webkit-text-stroke: thin red"></span>
+      <span id=d style="-webkit-text-stroke-width: thick"></span>
+      <span id=e style="-webkit-text-stroke: 0.5em; -webkit-text-stroke-width: initial"></span>
+      </div>"#;
+    let v = |id: &str| {
+        let part = |part: &str| value(html, id, &format!("-webkit-text-stroke-{part}"));
+        (part("width"), part("color"))
+    };
+    let is = |width: &str, color: &str| (width.to_owned(), color.to_owned());
+    assert_eq!(v("none"), is("0px", "rgb(0, 0, 255)"));
+    assert_eq!(v("a"), is("3px", "rgb(0, 0, 255)"));
+    // `currentcolor` is inherited as that.
+    assert_eq!(v("b"), is("3px", "rgb(0, 255, 0)"));
+    assert_eq!(v("c"), is("1px", "rgb(255, 0, 0)"));
+    assert_eq!(v("d"), is("5px", "rgb(0, 0, 255)"));
+    assert_eq!(v("e"), is("0px", "rgb(0, 0, 255)"));
+}
+
 /// `filter`: amounts as numbers, at least 0, at most 1 where they stop
 /// there; lengths in px, angles in degrees, the shadow's color resolved;
 /// not inherited, nor `isolation`.
@@ -574,6 +600,8 @@ fn background_values() {
            background-origin: content-box; background-clip: padding-box, border-box }
       #b { background: url(http://x.test/b.png) right 11% bottom / 2em auto no-repeat
                        border-box content-box, red }
+      #e { background: red text; -webkit-background-clip: text, content-box }
+      #f { background: text content-box red }
       #c { background-image: linear-gradient(to left bottom, red, blue),
                              linear-gradient(to bottom, red, blue) }
       #d { background-image: radial-gradient(farthest-corner at 50%, red, blue),
@@ -581,7 +609,8 @@ fn background_values() {
                              repeating-radial-gradient(circle, red 0, 25%, blue 1em 2em),
                              radial-gradient(ellipse 10% 2em at left top, red, blue),
                              linear-gradient(0.25turn, red, blue) }
-    </style><div id=a></div><div id=b></div><div id=c></div><div id=d style="color: blue"></div>"#;
+    </style><div id=a></div><div id=b></div><div id=c></div><div id=d style="color: blue"></div>
+      <div id=e></div><div id=f></div>"#;
     let v = |id: &str, property: &str| value(html, id, property);
     assert_eq!(
         v("a", "background-image"),
@@ -594,6 +623,11 @@ fn background_values() {
     assert_eq!(v("a", "background-attachment"), "local, fixed");
     assert_eq!(v("a", "background-origin"), "content-box");
     assert_eq!(v("a", "background-clip"), "padding-box, border-box");
+    assert_eq!(v("e", "background-clip"), "text, content-box");
+    // The shorthand's `text` leaves the origin as it is.
+    assert_eq!(v("e", "background-origin"), "padding-box");
+    assert_eq!(v("f", "background-clip"), "text");
+    assert_eq!(v("f", "background-origin"), "content-box");
     assert_eq!(v("b", "background-position-x"), "89%, 0%");
     assert_eq!(v("b", "background-position-y"), "100%, 0%");
     assert_eq!(v("b", "background-size"), "32px auto, auto");

@@ -339,10 +339,12 @@ impl Previous {
             // the same. Not a table part's: it paints from where its
             // children are too (a table's border goes around its grid, not
             // its captions; a row's background is painted in its cells; an
-            // empty cell may paint nothing).
+            // empty cell may paint nothing). Nor one with a background
+            // clipped to its text: that is painted from what is in it.
             None if fragment.lines.is_empty()
                 && fragment.pseudo.is_none()
-                && table_part(fragment).is_none() =>
+                && table_part(fragment).is_none()
+                && !fragment.style.has_text_clipped_background() =>
             {
                 let old = cache.boxes.get(cache.by_node.get(&fragment.node?)?)?;
                 let (a, b) = (&old.fragment, fragment);

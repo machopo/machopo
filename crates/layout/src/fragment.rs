@@ -493,9 +493,35 @@ pub struct InlineBoxFragment {
     /// says: an element's background and border, then its text and its
     /// children's boxes in order.
     pub paint_before: usize,
+    /// What of the line is in the element, if its background is clipped to
+    /// its text (`background-clip: text`), which paint then draws; `None`
+    /// if it isn't. Bidi may have put other text between, so where it
+    /// starts and ends doesn't say.
+    pub contents: Option<Box<InlineContents>>,
 }
 
+/// What of a line an inline element's box on it has in it, in the elements
+/// in it too.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct InlineContents {
+    /// The runs, by their index in the line's.
+    pub runs: Vec<usize>,
+    /// The atomic inlines, as `AtomicInline::child`.
+    pub atomics: Vec<usize>,
+}
+
+/// How far a join of a text's stroke may reach, in half stroke widths,
+/// before it is beveled: Skia's default, which Blink strokes text with.
+pub const TEXT_STROKE_MITER_LIMIT: f32 = 4.0;
+
 impl TextFragment {
+    /// How far its stroke (`-webkit-text-stroke`), which is centered on
+    /// its glyphs' outlines, may draw past them: as far as a miter join
+    /// goes. 0 without one.
+    pub fn stroke_reach(&self) -> f32 {
+        self.style().rare_inherited.text_stroke_width / 2.0 * TEXT_STROKE_MITER_LIMIT
+    }
+
     /// The run moved by `by`: its glyphs and clusters are placed from its
     /// start.
     pub(crate) fn translate(&mut self, by: PointF) {

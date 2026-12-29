@@ -96,6 +96,7 @@ fn a_lines_ink_is_its_texts_with_decorations_shadows_and_selection() {
         "{PAGE}<style>div {{ font: 20px/1 Ahem; width: 200px }}</style>\
          <div id=plain>XX</div>\
          <div id=shadow style='text-shadow: 10px 300px 4px'>XX</div>\
+         <div id=stroke style='-webkit-text-stroke: 10px; text-shadow: 10px 300px 4px'>XX</div>\
          <div id=under style='text-decoration: underline; text-underline-offset: 100px'>XX</div>\
          <div id=over style='text-decoration: overline wavy; text-decoration-thickness: 4px'>\
          XX</div>\
@@ -108,6 +109,9 @@ fn a_lines_ink_is_its_texts_with_decorations_shadows_and_selection() {
     assert_eq!(ink("plain"), r(0.0, 0.0, 200.0, 20.0));
     // The text box (0, 0, 40, 20) moved 10 and 300, blurred 6.
     assert_eq!(ink("shadow"), r(0.0, 0.0, 200.0, 326.0));
+    // The stroke 5px past the glyphs, 20px where a miter may go; its
+    // shadow is the fill's.
+    assert_eq!(ink("stroke"), r(-20.0, -20.0, 220.0, 346.0));
     // 2px thick (a tenth of the font), its top the ascent (16) and the
     // offset below the text's top.
     assert_eq!(ink("under"), r(0.0, 0.0, 200.0, 118.0));
