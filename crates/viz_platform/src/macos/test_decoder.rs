@@ -97,6 +97,12 @@ pub struct HeldQueue {
     commands: Retained<ProtocolObject<dyn MTLCommandBuffer>>,
 }
 
+// SAFETY: an event is for any thread, and so is a command buffer once it is committed,
+// which it is when this is made: nobody encodes to it any more, but only asks how far the
+// GPU is and waits for it, one thread at a time (it isn't `Sync`). wgpu has its own go to
+// other threads as well.
+unsafe impl Send for HeldQueue {}
+
 impl HeldQueue {
     pub fn new(queue: &wgpu::Queue) -> Result<Self, String> {
         // SAFETY: nothing is destroyed through it.
