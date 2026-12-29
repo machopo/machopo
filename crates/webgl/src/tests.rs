@@ -576,6 +576,26 @@ fn it_is_as_large_as_its_canvas() {
     assert_eq!(context.size(), Size::default());
 }
 
+/// Direct3D has none, and would have the context lost.
+#[test]
+fn a_buffer_has_no_more_than_32_bits_hold() {
+    let (mut context, gpu) = context();
+    let mut told = |size| {
+        let is_asked = context.buffer_data_of_size(gl::ARRAY_BUFFER, size, 7);
+        context.send();
+        (is_asked, gpu.told().len())
+    };
+    let most = i64::from(i32::MAX);
+    // That there are fewer than none is for the driver to say.
+    for size in [-1, 0, most] {
+        assert_eq!(told(size), (true, 1), "{size}");
+    }
+    for size in [most + 1, i64::MAX] {
+        assert_eq!(told(size), (false, 0), "{size}");
+    }
+    assert_eq!(errors(&mut context), [gl::INVALID_OPERATION]);
+}
+
 #[test]
 fn a_lot_of_data_goes_in_pieces() {
     let (mut context, gpu) = context();

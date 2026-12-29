@@ -167,12 +167,25 @@ impl Context {
         let Ok(size) = i64::try_from(data.len()) else {
             return self.fail(gl::INVALID_VALUE);
         };
+        if self.buffer_data_of_size(target, size, usage) {
+            self.buffer_sub_data(target, 0, data);
+        }
+    }
+
+    /// `bufferData` of zeros. False if there can't be so many: 32 bits are to hold it, as
+    /// Chromium's client has it. Direct3D has no buffer as large, and the driver would give up
+    /// the context rather than say so.
+    pub fn buffer_data_of_size(&mut self, target: u32, size: i64, usage: u32) -> bool {
+        if size > i64::from(i32::MAX) {
+            self.fail(gl::INVALID_OPERATION);
+            return false;
+        }
         self.run(&Command::BufferData {
             target,
             size,
             usage,
         });
-        self.buffer_sub_data(target, 0, data);
+        true
     }
 
     /// `bufferSubData`. More than a batch holds goes in pieces (as Chromium's client

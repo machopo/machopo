@@ -1104,15 +1104,19 @@ fn a_buffers_data() {
         ("-1.5", -1),
         ("NaN", 0),
         ("-Infinity", 0),
-        ("2 ** 53", 1 << 53),
+        ("2 ** 31 - 1", (1 << 31) - 1),
         ("2 ** 63", i64::MIN),
         ("2 ** 64 + 4096", 4096),
         ("-(2 ** 64) - 4096", -4096),
-        ("-(2 ** 63) - 4096", i64::MAX - 4095),
         ("{ valueOf: () => 7 }", 7),
     ] {
         let source = format!("gl.bufferData(gl.ARRAY_BUFFER, {size}, gl.STATIC_DRAW)");
         page.does(&source, "undefined", &[&of_size(sent)]);
+    }
+    for too_large in ["2 ** 31", "2 ** 53", "-(2 ** 63) - 4096"] {
+        let source =
+            format!("gl.bufferData(gl.ARRAY_BUFFER, {too_large}, gl.STATIC_DRAW); gl.getError()");
+        page.does(&source, "1282", &[]);
     }
     for (source, sent) in [
         ("new Uint8Array([1, 2, 3])", "[1, 2, 3]"),

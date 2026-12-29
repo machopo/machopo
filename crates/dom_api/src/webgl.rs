@@ -598,11 +598,9 @@ pub(crate) fn buffer_data<'gc>(
     usage: u32,
 ) -> Result<(), ApiError> {
     cx.with_webgl(this, |context| match source {
-        BufferDataSource::Size(size) => context.run(&Command::BufferData {
-            target,
-            size,
-            usage,
-        }),
+        BufferDataSource::Size(size) => {
+            context.buffer_data_of_size(target, size, usage);
+        }
         BufferDataSource::Bytes(data) => context.buffer_data(target, &data, usage),
         BufferDataSource::Null => context.fail(gl::INVALID_VALUE),
     });
