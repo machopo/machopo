@@ -174,12 +174,15 @@ fn a_page_draws_with_webgl_2() {
 }
 
 /// A page that asks whether its shaders are ready has them compiled on ANGLE's own threads,
-/// of which there are as many as the sandbox lets it count CPUs.
+/// of which there are as many as the sandbox lets it count CPUs. On Linux a driver may have
+/// nothing to ask that by.
 #[test]
 fn a_page_has_its_shaders_compiled_beside_it() {
     const COMPILES: &str = r#"return (async () => {
         const gl = document.createElement('canvas').getContext('webgl2');
-        const ready = gl.getExtension('KHR_parallel_shader_compile').COMPLETION_STATUS_KHR;
+        const asks = gl.getExtension('KHR_parallel_shader_compile');
+        if (!asks) return 'nothing to ask by';
+        const ready = asks.COMPLETION_STATUS_KHR;
         const program = gl.createProgram();
         for (const [kind, source] of [
             [gl.VERTEX_SHADER, 'void main() { gl_Position = vec4(0, 0, 0, 1); }'],
@@ -201,7 +204,9 @@ fn a_page_has_its_shaders_compiled_beside_it() {
     let session = browser.attach();
     browser.navigate(&session, &server.url("/"));
     let said = script(&mut browser, &session, COMPILES, json!([])).unwrap();
-    assert_eq!(said, json!([false, true]));
+    if !cfg!(target_os = "linux") || said != "nothing to ask by" {
+        assert_eq!(said, json!([false, true]));
+    }
     assert!(browser.end().success());
 }
 
