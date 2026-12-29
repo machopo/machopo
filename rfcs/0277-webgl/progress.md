@@ -36,7 +36,7 @@
 | 5a SVG 檔的 `<img>` 畫進 2D 和 WebGL 的 canvas | 完成 | 2026-12-29 |
 | 5b GPU 記憶體的上限 | 完成 | 2026-12-29 |
 | 5c 一直弄壞 GPU 的網站不給 WebGL | 完成 | 2026-12-29 |
-| 5d 影片在 GPU 上直接變成 texture | | |
+| 5d 影片在 GPU 上直接變成 texture | 完成（macOS 和 Windows 的還沒有跑過） | 2026-12-29 |
 | 5e 量效能：看不到的 canvas 變慢、上傳少複製一次、啟動 | 完成 | 2026-12-29 |
 | 5f Windows 和解影片的共用 device；Khronos 的整套在 Windows 和 macOS 上 | | |
 | 5g 預設打開：WPT 的清單、情境、`about:demo`、文件，整段的檢查 | | |
@@ -741,6 +741,44 @@ GPU 忙得過來時一樣；忙不過來時，worker 的比頁面自己畫的還
 **花多少時間**（release，建一個 context 的中位數）：0.4–0.5 ms，和之前一樣；多問 Browser 一次在誤差裡。
 
 **沒有試的**：真的 GPU 重置（`docs/test-gaps.md`）。Windows 和 macOS 上，只有一個 context 不見的那幾種也還沒有跑過，等整份 RFC 做完時一起。
+
+### 5d：影片變成 texture（2026-12-29，同一台）
+
+照決定 17 做：renderer 只說是哪一張（顯示卡解碼的），或送 Y、U、V 三個平面（CPU 解碼的）；Viz 用自己的 device 換成轉正的 RGB，畫進和 ANGLE 共用的 texture；ANGLE 複製進網頁的。兩邊互相等都是 GPU 在等。怎麼做的在 `docs/architecture.md`。
+
+**花多少時間**（release、headless，`texImage2D(video)`，90 張的中位數，ms；「呼叫」是 script 等的，「全部」到 GPU 做完）：
+
+| 影片 | 之前：呼叫／全部 | 現在 | Chrome 160 |
+| --- | --- | --- | --- |
+| 1080p，顯示卡解碼（VP9） | 9.5／10.6 | 0.00／1.40–1.50 | 0.10／2.20 |
+| 4K，顯示卡解碼（VP9） | 22.3／24.9 | 0.00／3.00 | 0.10／4.60 |
+| 1080p，CPU 解碼（VP9） | 6.3／7.8 | 0.90–1.00／2.55–3.60 | |
+| 4K，CPU 解碼（VP9） | 18.0／20.7 | 2.20／5.40–5.80 | |
+| 1080p60，CPU 解碼（H.264） | | 0.50／1.5–1.6 | 0.00／1.65–1.70 |
+| 4K60，CPU 解碼（H.264） | | 1.4–1.9／3.5–4.7 | 0.00／2.9–3.1 |
+
+- Chrome 的影片由誰解碼沒有指定，兩種開關量到的一樣。同一張放進第二個 texture 是 0.00–0.10 ms：不再送、也不再轉換。
+- CPU 解碼時 script 等的是把三個平面複製到共用記憶體。
+- 這台的 Mesa 現在只有 VP9 的硬體解碼（H.264 的驅動沒有裝），所以顯示卡解碼的只量 VP9。
+
+**哪些用法這樣做**：整張、`UNSIGNED_BYTE` 的 `RGB`、`RGBA`、`TEXTURE_2D`，`texImage2D` 和 `texSubImage2D` 都是；轉過的影片（手機直著拍的）和 `UNPACK_FLIP_Y_WEBGL`、預乘 alpha 也是。其他的照舊用 CPU（`docs/limitations.md`）。Chromium 和 WebKit 快的更少：都只有 `texImage2D`，Chromium 的轉過的不算。
+
+**和 2D canvas 不一樣的地方**：顏色交界的地方，GPU 把四個像素共用的顏色從旁邊平均過去（和螢幕上一樣），2D canvas 取最近的那一個。96×64 的測試影片 6,144 個像素裡有 531 個不同，最多差 82；四個色塊裡面的完全一樣。
+
+**做的時候改的**：
+
+- 平面和 RGB 的圖都算在 context 的記憶體裡（5b 的上限），放不下時不換，網頁在 `texImage2D` 聽到 `OUT_OF_MEMORY`；只有沒有那張圖（解碼器或 GPU process 剛換掉）時什麼都不說。
+- Linux 的測試原本用「擋住 Viz 的 queue」看 ANGLE 有沒有等。但 Mesa 要那一次真的送出去才給 sync_file，連測試自己都停住，拿掉等待也看不出。改成讓 GPU 在另一條 queue 上做零點幾秒的事（`SlowWork`），兩個驅動都等它，每一種漏等才抓得到。
+
+**mutation test**：83 條，80 條抓到。第一輪 68 條漏了 13 條：兩條是多餘的程式，拿掉了；補了三個新測試，另外加強六個。剩下 3 條寫進 `docs/test-gaps.md`：換手的 barrier 方向（兩條）和顯示記憶體真的用完時。
+
+**測試**：`gfx`、`media`、`protocol`、`gl_angle`、`viz_platform`、`viz`、`webgl`、`renderer`、`browser` 全部過，`dom_js` 和 `shell` 的 WebGL 測試過；`gl_angle` 和 `viz` 的也用 lavapipe 跑過。整個 workspace 的 clippy、`cargo fmt --check`、八個 `sanity.py` 通過；`gl_angle` 和 `viz_platform` 在 Windows、macOS 的 clippy 也過（只編譯，沒有跑）。
+
+**隨機的**：`webgl::any_commands` 用新的 seed 在 Radeon 和 lavapipe 上各 3,000 頁，沒有問題。fuzz 的 `renderer_to_gpu` 跑 5 分鐘（24.8 萬次），沒有找到問題。
+
+**Khronos 的整套**（Radeon）：WebGL 1 過 971 頁裡的 968 頁，WebGL 2 過 2,865 頁裡的 2,860 頁，和之前一樣。
+
+**macOS 和 Windows 上要看的**（和其他的一起，在 RFC 做完時）：`cargo test -p gl_angle`、`cargo test -p viz_platform`、`cargo test -p viz webgl`（`webgl::videos` 的全部）、`cargo test -p shell webgl`（`a_texture_has_a_videos_picture`）。`viz` 的 `pictures/macos.rs`、`pictures/windows.rs` 的 `lend` 和 `draw` 還沒有編譯過。
 
 ### 5e：看不到的 canvas（2026-12-29，同一台）
 

@@ -1640,6 +1640,7 @@ dependencies = [
  "flate2",
  "gfx",
  "html",
+ "media",
  "protocol",
  "rustc-hash 2.1.3",
  "serde_json",

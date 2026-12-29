@@ -58,6 +58,8 @@ computed_style.workspace = true
 # A `<link>`'s sheet, parsed as the renderer gives it.
 css.workspace = true
 gfx.workspace = true
+# A video's picture that is on the GPU.
+media.workspace = true
 # Markup parsed into a window's document: its event handlers' lines.
 html.workspace = true
 # What stands for the GPU process in the tests of WebGL.

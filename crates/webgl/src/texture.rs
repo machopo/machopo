@@ -88,13 +88,13 @@ pub(crate) struct PixelStore {
     /// Those that it reads.
     pub(crate) pack: PixelStoreParams,
     /// Those that a texture is to have, in its buffers too.
-    unpack: PixelStoreParams,
+    pub(crate) unpack: PixelStoreParams,
     /// It has a texture's last row first, for which OpenGL has the first at the bottom.
-    is_flipped: bool,
+    pub(crate) is_flipped: bool,
     /// Its pixels are to be multiplied by their alpha.
     is_premultiplied: bool,
     /// Whether an image is taken as the browser shows it.
-    colorspace_conversion: u32,
+    pub(crate) colorspace_conversion: u32,
 }
 
 impl Default for PixelStore {
@@ -803,7 +803,7 @@ impl Context {
 
 impl By {
     /// Whether where the pixels go may be in a texture, or which error it is.
-    fn has_place(self) -> Result<(), u32> {
+    pub(crate) fn has_place(self) -> Result<(), u32> {
         match self {
             Self::TexSubImage { at } if at.iter().any(|at| *at < 0) => Err(gl::INVALID_VALUE),
             _ => Ok(()),
@@ -825,7 +825,7 @@ fn is_deep(target: u32) -> bool {
 }
 
 /// What has a texture have `pixels`, which are `image`, by `by`.
-fn command<'a>(image: &Image, by: By, part: Part, pixels: Texels<'a>) -> Command<'a> {
+pub(crate) fn command<'a>(image: &Image, by: By, part: Part, pixels: Texels<'a>) -> Command<'a> {
     let Image {
         place:
             Place {

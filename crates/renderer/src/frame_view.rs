@@ -8485,6 +8485,9 @@ mod tests {
             None
         }
         fn submit(&self) {}
+        fn video(&self, _: &gfx::ImageData, _: protocol::webgl::VideoConversion) -> bool {
+            false
+        }
         fn presented(&self) -> Arc<dyn webgl::Presented> {
             unreachable!("the page's thread draws")
         }

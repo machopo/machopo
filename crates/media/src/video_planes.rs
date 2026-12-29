@@ -23,6 +23,8 @@ pub struct VideoPlane<'a>(Plane<'a>);
 #[derive(Clone, Copy)]
 enum Plane<'a> {
     Ffmpeg(media_ffmpeg::VideoPlane<'a>),
+    /// The rows, with nothing between them, and how many bytes each has.
+    Packed(&'a [u8], usize),
     #[cfg(windows)]
     Cropped(Cropped<'a>),
 }
@@ -115,10 +117,16 @@ fn cropped(frame: &media_platform::VideoFrame, visible: Rect) -> Option<[Cropped
 }
 
 impl<'a> VideoPlane<'a> {
+    /// Rows of `width` bytes, of which there are some, with nothing between them.
+    pub(crate) fn packed(rows: &'a [u8], width: usize) -> Self {
+        Self(Plane::Packed(rows, width))
+    }
+
     /// Bytes in a row.
     pub fn width(&self) -> usize {
         match &self.0 {
             Plane::Ffmpeg(plane) => plane.width(),
+            Plane::Packed(_, width) => *width,
             #[cfg(windows)]
             Plane::Cropped(plane) => plane.width,
         }
@@ -128,6 +136,7 @@ impl<'a> VideoPlane<'a> {
     pub fn height(&self) -> usize {
         match &self.0 {
             Plane::Ffmpeg(plane) => plane.height(),
+            Plane::Packed(rows, width) => rows.chunks_exact(*width).len(),
             #[cfg(windows)]
             Plane::Cropped(plane) => plane.rows.chunks_exact(plane.stride).len(),
         }
@@ -137,6 +146,7 @@ impl<'a> VideoPlane<'a> {
     pub fn row(&self, at: usize) -> Option<&'a [u8]> {
         match &self.0 {
             Plane::Ffmpeg(plane) => plane.row(at),
+            Plane::Packed(rows, width) => rows.chunks_exact(*width).nth(at),
             #[cfg(windows)]
             Plane::Cropped(plane) => plane.row(at),
         }

@@ -28,7 +28,7 @@ use dom_api::{ClassicScript, EngineSettings, ScriptEngine};
 use gfx::PredefinedColorSpace;
 use protocol::webgl::{
     ActiveInfo, Awaited, Blocks, BytesOf, Data, Extension, Log, MAX_BATCH_BYTES, Numbers, Pixels,
-    PixelsOf, Texels, Text, UniformBlock, UniformPlace, WebGlContextId, commands,
+    PixelsOf, Texels, Text, UniformBlock, UniformPlace, VideoConversion, WebGlContextId, commands,
 };
 use protocol::{BoundedBigBuffer, BoundedString, BoundedVec};
 use webgl::{
@@ -69,6 +69,8 @@ struct Process {
     done: Vec<(Awaited, u32)>,
     /// The number of the texture that any plane is of.
     of_plane: Option<i32>,
+    /// Whether it has the pictures of videos that are on the GPU.
+    has_videos: bool,
 }
 
 /// Those of `which` of something drawn that is 3 pixels wide and 2 high: their bytes are 1,
@@ -163,7 +165,7 @@ impl Gpu for Fake {
             Command::TexImage { pixels, .. } | Command::TexSubImage { pixels, .. } => {
                 match pixels {
                     Texels::Here(pixels) => Some(pixels.0.to_vec()),
-                    Texels::InBuffer { .. } | Texels::Zeros => None,
+                    Texels::InBuffer { .. } | Texels::Zeros | Texels::Video => None,
                 }
             }
             Command::CompressedTexImage { blocks, .. }
@@ -198,6 +200,12 @@ impl Gpu for Fake {
 
     fn submit(&self) {
         self.0.lock().unwrap().submitted += 1;
+    }
+
+    fn video(&self, _: &gfx::ImageData, conversion: VideoConversion) -> bool {
+        let mut process = self.0.lock().unwrap();
+        process.told.push(format!("{conversion:?}"));
+        process.has_videos
     }
 
     fn presented(&self) -> Arc<dyn Presented> {

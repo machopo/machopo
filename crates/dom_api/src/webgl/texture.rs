@@ -6,7 +6,8 @@ use std::ops::Range;
 use canvas::bitmap::{ImageBitmapOptions, ImageBitmapSourceData, PremultiplyAlpha};
 use dom::{ImageForCanvas, NodeRef, SvgForCanvas, WebGlObjectKind, WebGlUnitBinding};
 use gfx::PredefinedColorSpace;
-use webgl::{Array, ArrayKind, Blocks, By, Image, Pixels, Place, Slice, Source, Unpack, gl};
+use media::LeftPixels;
+use webgl::{Array, ArrayKind, Blocks, By, Image, Pixels, Place, Slice, Source, Unpack, Video, gl};
 
 use super::webgl2::slice;
 use super::{ApiCx, ApiError, Context, Object, fail, sampler_of, texture_of};
@@ -419,6 +420,21 @@ fn fill_with<'gc, O: OpFront>(
             }
         }
     }
+    // Nothing else has one: an `ImageBitmap` of a video has pixels of its own.
+    if let ImageBitmapSourceData::Pixels { data, .. } = &data
+        && let Some(video) = left_video(data)
+    {
+        let mut image = image;
+        if is_whole {
+            let size = video.rotation.turned(video.size);
+            image.place.size = [size.width.cast_signed(), size.height.cast_signed(), 1];
+        }
+        if cx.with_webgl(this, |context| {
+            context.tex_image_of_video(&image, by, &video)
+        }) {
+            return Ok(());
+        }
+    }
     let is_of_file = match source {
         ImageBitmapSourceParam::Node(node) => video.is_some() || cx.is_img(node),
         _ => false,
@@ -460,6 +476,21 @@ fn fill_with<'gc, O: OpFront>(
     };
     cx.with_webgl(this, |context| context.tex_image_of(image, by, source));
     Ok(())
+}
+
+/// The picture that `image` is, for the GPU to make a texture of it.
+fn left_video(image: &gfx::ImageData) -> Option<Video<'_>> {
+    let picture = media::left_picture(image)?;
+    Some(Video {
+        image,
+        size: picture.size,
+        rotation: picture.rotation,
+        color_space: picture.color_space,
+        planes: match picture.pixels {
+            LeftPixels::InMemory(planes) => Some(planes.map(|plane| plane.rows().collect())),
+            LeftPixels::OnGpu(_) => None,
+        },
+    })
 }
 
 const IMG_MESSAGE: &str = "The image element contains cross-origin data, and may not be loaded.";

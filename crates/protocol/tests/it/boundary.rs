@@ -45,8 +45,8 @@ use protocol::webgl::{
     ActiveInfo, Answer, Awaited, BytesOf, Command, Compiled, Created, DrawingBufferAttributes,
     Extension, FromWebGl, Limits, Linked, Log, MAX_BATCH_BYTES, Numbers, Pixels, PixelsOf,
     PresentedRows, ProgramId, QueryId, Question, ShaderId, SyncId, Text, TextOf, ToWebGl,
-    UniformBlock, UniformPlace, WebGl2Limits, WebGlAsk, WebGlClientMsg, WebGlContextId, WebGlMsg,
-    WebGlPictureId, WebGlVersion, commands, push,
+    UniformBlock, UniformPlace, VideoConversion, WebGl2Limits, WebGlAsk, WebGlClientMsg,
+    WebGlContextId, WebGlMsg, WebGlPictureId, WebGlVersion, commands, push,
 };
 use protocol::websocket::{WebSocketClientEvent, WebSocketHostRequest};
 use protocol::{
@@ -234,6 +234,20 @@ fn what_a_webgl_context_is_sent_and_says_round_trips() {
         create(WebGlVersion::One, None),
         create(WebGlVersion::Two, Some(LocalFrameToken([0xA5; 16]))),
         WebGlMsg::Commands(batch),
+        WebGlMsg::Video {
+            picture: DecodedPictureId {
+                decoder: VideoDecoderId(u64::MAX),
+                number: 3,
+            },
+            conversion: VideoConversion {
+                color_space: YuvColorSpace {
+                    matrix: YuvMatrix::Bt709,
+                    range: YuvRange::Full,
+                },
+                rotation: gfx::VideoRotation::ThreeQuarters,
+                is_flipped: true,
+            },
+        },
         WebGlMsg::Show(9),
         WebGlMsg::Present,
         WebGlMsg::Submit,

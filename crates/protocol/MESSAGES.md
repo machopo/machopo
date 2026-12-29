@@ -17,7 +17,7 @@
 | `FromBrowser` | Browser -> Renderer (Viz's way) | 3 | 1 | 0 |
 | `VideoDecoderMsg` | Renderer -> GPU process (video) | 7 | 3 | 0 |
 | `VideoDecoderClientMsg` | GPU process -> Renderer (video) | 4 | 0 | 0 |
-| `WebGlMsg` | Renderer -> GPU process (WebGL) | 9 | 7 | 0 |
+| `WebGlMsg` | Renderer -> GPU process (WebGL) | 10 | 8 | 0 |
 | `WebGlClientMsg` | GPU process -> Renderer (WebGL) | 5 | 2 | 0 |
 | `IdbHostRequest` | Renderer -> Browser (IndexedDB) | 11 | 8 | 0 |
 | `IdbClientEvent` | Browser -> Renderer (IndexedDB) | 12 | 11 | 0 |
@@ -350,6 +350,7 @@
 | --- | --- | --- | --- | --- |
 | `Create` | `fixed` | WebGlClientMsg::Answer | webgl-context | none |
 | `Commands` | `bounded(8MiB)` | WebGlClientMsg::Taken | webgl-context | none |
+| `Video` | `fixed` | WebGlClientMsg::Taken | webgl-context | none |
 | `Show` | `fixed` | WebGlClientMsg::Taken | webgl-context | none |
 | `Present` | `fixed` | WebGlClientMsg::Taken | webgl-context | none |
 | `Submit` | `fixed` | WebGlClientMsg::Taken | webgl-context | none |

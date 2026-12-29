@@ -37,7 +37,7 @@ fn a_stand_in_decodes_what_the_tracks_have() {
 
 /// The textures a decoder left a picture in.
 #[derive(Debug)]
-pub(super) enum Textures {
+pub(crate) enum Textures {
     Apart {
         y: wgpu::Texture,
         uv: wgpu::Texture,
@@ -55,7 +55,7 @@ pub(super) enum Textures {
 
 impl Textures {
     /// Of each kind the GPU's decoders leave, all of `coded` in them.
-    pub(super) fn each(device: &DecodingDevice, coded: &Picture) -> Vec<Self> {
+    pub(crate) fn each(device: &DecodingDevice, coded: &Picture) -> Vec<Self> {
         let [y, u, v] = &coded.planes;
         let uv = u.samples.iter().zip(&v.samples);
         let uv: Vec<u8> = uv.flat_map(|(&u, &v)| [u, v]).collect();
@@ -86,7 +86,7 @@ impl Textures {
         vec![apart]
     }
 
-    fn planes(&self) -> DecodedPlanes<'_> {
+    pub(crate) fn planes(&self) -> DecodedPlanes<'_> {
         match self {
             Self::Apart { y, uv } => DecodedPlanes::Apart { y, uv },
             #[cfg(windows)]
@@ -165,13 +165,9 @@ pub(super) fn create_decoded(
     assert_eq!(display.shared_image_count(SINK), before + 1);
 }
 
-/// `picture` in textures of each kind a decoder leaves it in, larger than it
-/// and of another color around it, as images numbered from `first`.
-pub(super) fn create_each(
-    display: &mut Display<WgpuRenderer>,
-    first: u64,
-    picture: &Picture,
-) -> Vec<Mailbox> {
+/// `picture` as decoders leave it, in planes that are larger than it and of another color
+/// around it, and where it is in them.
+pub(crate) fn surrounded(picture: &Picture) -> (Picture, Rect) {
     let Size { width, height } = picture.size();
     let visible = Rect::new(2, 4, width, height);
     let coded = Size::new(
@@ -189,6 +185,17 @@ pub(super) fn create_each(
             _ => 0,
         }
     });
+    (coded, visible)
+}
+
+/// `picture` in textures of each kind a decoder leaves it in, larger than it
+/// and of another color around it, as images numbered from `first`.
+pub(super) fn create_each(
+    display: &mut Display<WgpuRenderer>,
+    first: u64,
+    picture: &Picture,
+) -> Vec<Mailbox> {
+    let (coded, visible) = surrounded(picture);
     let each = Textures::each(&device(display), &coded);
     let mailboxes = (first..).map(Mailbox).zip(&each);
     mailboxes

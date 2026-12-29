@@ -37,12 +37,13 @@ mod sampler;
 mod texture;
 mod uniform_buffer;
 mod vertex_array;
+mod video;
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use base::SequenceNumber;
-use gfx::{PredefinedColorSpace, Size};
+use gfx::{ImageData, PredefinedColorSpace, Size};
 use protocol::BoundedBigBuffer;
 pub use protocol::plain_webgl_functions;
 pub use protocol::webgl::{
@@ -50,7 +51,7 @@ pub use protocol::webgl::{
     Extension, Extensions, Limits, Linked, Plain, PresentedRows, Question, UniformKind,
     WebGl2Limits, WebGlContextId, WebGlPictureId, WebGlVersion,
 };
-use protocol::webgl::{FramebufferId, MAX_BATCH_BYTES, RenderbufferId, push};
+use protocol::webgl::{FramebufferId, MAX_BATCH_BYTES, RenderbufferId, VideoConversion, push};
 
 pub use crate::awaited::Counted;
 use crate::awaited::Waiting;
@@ -71,6 +72,8 @@ pub use crate::parameter::{Parameter, ShaderPrecision};
 pub use crate::program::Slice;
 pub use crate::texture::{Array, By, Image, Pixels, Place, Source, Unpack};
 use crate::texture::{PixelStore, Units};
+pub use crate::video::Video;
+use crate::video::Videos;
 
 /// So many bytes of commands go at once, though the page goes on drawing: the GPU process
 /// draws those meanwhile. What most pages draw in a frame is less, and goes in one message.
@@ -90,6 +93,10 @@ pub trait Gpu: Send {
     fn present(&self) -> Option<()>;
     /// The GPU begins with what it was asked for till now, though nothing of it is shown.
     fn submit(&self);
+    /// The video's picture that `image` is, which a decoder left on the GPU, is what textures
+    /// get from now on that are made of a video's, once all is done that it was sent before.
+    /// False if it isn't there.
+    fn video(&self, image: &ImageData, conversion: VideoConversion) -> bool;
     /// For whoever has the canvas.
     fn presented(&self) -> Arc<dyn Presented>;
     /// Whether the GPU is so far behind with what is presented that whoever draws is to skip
@@ -234,6 +241,7 @@ pub struct Context {
     /// How many colors a framebuffer can have, once a page asked for more than one.
     color_attachments: Option<u32>,
     local_storage: LocalStorage,
+    videos: Videos,
 }
 
 impl Context {
@@ -288,6 +296,7 @@ impl Context {
             },
             color_attachments: None,
             local_storage: LocalStorage::default(),
+            videos: Videos::default(),
         }
     }
 

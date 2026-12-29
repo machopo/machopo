@@ -10,6 +10,7 @@ mod loss;
 mod program;
 mod texture;
 mod uniform_buffer;
+mod video;
 mod volume;
 mod webgl2;
 
@@ -54,6 +55,8 @@ struct Process {
     is_behind: bool,
     /// How many times the GPU was to begin.
     submitted: u32,
+    /// The images that are videos' pictures which it has.
+    on_gpu: Vec<u64>,
 }
 
 /// Those that a command has as bytes.
@@ -211,6 +214,15 @@ impl Gpu for Fake {
                 format!("BufferSubData {offset} {}", data.len())
             }
             Command::BlocksBefore(blocks) => format!("BlocksBefore {}", seen(&blocks)),
+            Command::VideoRows {
+                size,
+                plane,
+                row,
+                samples,
+            } => {
+                let Size { width, height } = size;
+                format!("{width}x{height} {plane} from {row}: {}", seen(&samples))
+            }
             Command::CompressedTexImage {
                 level,
                 internal_format,
@@ -292,6 +304,14 @@ impl Gpu for Fake {
 
     fn submit(&self) {
         self.process().submitted += 1;
+    }
+
+    fn video(&self, image: &ImageData, conversion: VideoConversion) -> bool {
+        let mut process = self.process();
+        let is_there = process.on_gpu.contains(&image.id);
+        let told = format!("video {is_there} {conversion:?}");
+        process.told.push(vec![told]);
+        is_there
     }
 
     fn presented(&self) -> Arc<dyn Presented> {
@@ -846,6 +866,9 @@ fn an_answer_to_something_else_is_the_contexts_end() {
             None
         }
         fn submit(&self) {}
+        fn video(&self, _: &ImageData, _: VideoConversion) -> bool {
+            false
+        }
         fn presented(&self) -> Arc<dyn Presented> {
             unreachable!("nothing is")
         }

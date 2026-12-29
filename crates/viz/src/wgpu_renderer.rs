@@ -3975,7 +3975,7 @@ pub(crate) mod drawing_tests {
     use super::*;
     use crate::Display;
 
-    mod video;
+    pub(crate) mod video;
 
     pub(crate) const SINK: FrameSinkId = FrameSinkId {
         client_id: 1,

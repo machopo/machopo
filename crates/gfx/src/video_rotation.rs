@@ -1,11 +1,13 @@
 //! How the pictures of a video are turned.
 
+use serde::{Deserialize, Serialize};
+
 use crate::{Size, SizeF, Transform};
 
 /// How far a video's picture is to be turned to be upright, clockwise: a phone
 /// writes them as its camera has them, however it is held (Chromium's
 /// `media::VideoRotation`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum VideoRotation {
     #[default]
     None,

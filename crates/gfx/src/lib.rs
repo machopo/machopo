@@ -28,6 +28,7 @@ pub mod svg;
 mod transform;
 mod video_rotation;
 
+use std::any::Any;
 use std::borrow::Cow;
 use std::fmt;
 use std::sync::{Arc, Weak};
@@ -1496,11 +1497,18 @@ enum ImageSource {
 
 /// Makes an image's pixels from what else they are kept as (cc's
 /// `PaintImageGenerator`).
-pub trait ImageGenerator: Send + Sync {
+pub trait ImageGenerator: Any + Send + Sync {
     /// All of them, as [`ImageData::decoded`] has them; `None` without the
     /// memory for them. That takes as long as it takes: raster asks, on its
     /// own threads if it has some.
     fn pixels(&self) -> Option<Vec<u8>>;
+}
+
+impl dyn ImageGenerator {
+    /// For who has made it, and has something else of it than its pixels.
+    pub fn downcast_ref<T: ImageGenerator>(&self) -> Option<&T> {
+        (self as &dyn Any).downcast_ref()
+    }
 }
 
 /// Whether anybody still has an image, for whoever caches what is made of it.
@@ -1636,6 +1644,14 @@ impl ImageData {
         match &self.source {
             ImageSource::Generated(generator) => generator.pixels().map(Cow::Owned),
             _ => self.wait_ready().then(|| Cow::Borrowed(self.as_bytes())),
+        }
+    }
+
+    /// What makes the pixels, if they are generated.
+    pub fn generator(&self) -> Option<&dyn ImageGenerator> {
+        match &self.source {
+            ImageSource::Generated(generator) => Some(&**generator),
+            ImageSource::Bytes(_) | ImageSource::Pending(_) => None,
         }
     }
 

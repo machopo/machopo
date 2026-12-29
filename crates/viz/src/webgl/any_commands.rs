@@ -6,13 +6,15 @@ use std::collections::HashMap;
 use std::fmt;
 use std::sync::Arc;
 
-use gfx::Size;
+use gfx::{Size, VideoRotation};
 use gl_angle::{Display, gl};
 use protocol::bounded::{BoundedString, BoundedVec};
+use protocol::viz::{YuvColorSpace, YuvMatrix, YuvRange};
 use protocol::webgl::{
     Answer, Awaited, BufferId, BytesOf, Command, Data, DrawingBufferAttributes, Extension,
     FramebufferId, Numbers, Part, PixelsOf, Plain, ProgramId, QueryId, Question, SamplerId,
-    ShaderId, SyncId, Texels, TextOf, TextureId, TransformFeedbackId, WebGlVersion, push,
+    ShaderId, SyncId, Texels, TextOf, TextureId, TransformFeedbackId, VideoConversion,
+    WebGlVersion, push,
 };
 use serde::de::value::U32Deserializer;
 use serde::de::{self, Deserialize, DeserializeSeed, IntoDeserializer, Visitor};
@@ -562,6 +564,11 @@ impl AnyCommand<'_> {
             // As wide as there can be, but not as high too: that takes long to clear.
             ("Resize", "width") => return self.random.of(&[0, 1, 7, 32, 100, u32::MAX]),
             ("Resize", "height") => return self.random.of(&[0, 1, 16, 40]),
+            // All rows of a plane are its renderer's to have right.
+            ("VideoRows", "width") => return 8,
+            ("VideoRows", "height") => return self.random.of(&[4, 4, 6]),
+            ("VideoRows", "plane") => return self.random.of(&[0, 1, 2]),
+            ("VideoRows", _) => return 0,
             // The renderer lets the page have no other.
             (_, "attachment") => return self.random.of(&ATTACHMENTS),
             ("RenderbufferStorage" | "RenderbufferStorageMultisample", "target") => {
@@ -845,6 +852,8 @@ impl<'de> de::Deserializer<'de> for &mut AnyCommand<'_> {
             // Of uniforms: what each kind has for one, and more.
             "values" => self.random.of(&[0, 1, 4, 8, 12, 16, 32, 36, 48, 64, 100]),
             "pixels" => self.random.of(&[0, 8, 16, 32, 100, 100, 100]),
+            // One row of Y, or two of a color.
+            "samples" => 8,
             _ => self.random.of(&[0, 1, 12, 24, 24, 100]),
         };
         visitor.visit_borrowed_bytes(&DATA[..len])
@@ -878,7 +887,9 @@ impl<'de> de::Deserializer<'de> for &mut AnyCommand<'_> {
         let one = self.random.of(commands);
         match kind {
             // What a field is: the command is what it was.
-            "Part" | "UniformKind" | "Extension" => return visitor.visit_enum(Field(one)),
+            "Part" | "UniformKind" | "Extension" | "YuvMatrix" | "YuvRange" | "VideoRotation" => {
+                return visitor.visit_enum(Field(one));
+            }
             "Blocks" | "ClearValues" | "Texels" => {
                 return visitor.visit_enum(Within { command: self, one });
             }
@@ -1299,6 +1310,23 @@ impl Page {
                     target: gl::GL_FRAMEBUFFER,
                     framebuffer: None,
                 },
+            ],
+            // And a video, for some of its textures.
+            &[
+                Command::VideoRows {
+                    size: Size::new(8, 4),
+                    plane: 0,
+                    row: 0,
+                    samples: Data(&DATA[..32]),
+                },
+                Command::Video(VideoConversion {
+                    color_space: YuvColorSpace {
+                        matrix: YuvMatrix::Bt709,
+                        range: YuvRange::Limited,
+                    },
+                    rotation: VideoRotation::None,
+                    is_flipped: false,
+                }),
             ],
             if is_begun { &begun } else { &[] },
             if has_planes { &on_planes } else { &[] },

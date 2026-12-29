@@ -1,8 +1,12 @@
 //! Images, canvases, videos and `ImageData` as textures, and what others read of a canvas
 //! that WebGL draws on.
 
+use std::sync::Arc;
+use std::time::Duration;
+
 use dom::{MediaPlayerEvent, MediaReadyState};
 use dom_api::ScriptEngine;
+use media::{DecodedInfo, PictureOnGpu, VideoCodec, VideoConfig, VideoFrame, VideoPixels};
 
 use super::Page;
 
@@ -284,10 +288,20 @@ fn a_layer_of_an_svg_file_of_no_size() {
 /// Gives `page` a `v`, a `<video>` of 8 by 4, which has a picture of 4 by 4 pixels, and is
 /// told of no more than `ready` of its file.
 fn add_video(page: &mut Page, ready: MediaReadyState, origin_clean: bool) {
+    let image = gfx::ImageData::decoded(gfx::Size::new(4, 4), vec![255; 64]);
+    add_video_of(page, image, ready, origin_clean);
+}
+
+fn add_video_of(
+    page: &mut Page,
+    image: gfx::ImageData,
+    ready: MediaReadyState,
+    origin_clean: bool,
+) {
     let size = gfx::Size::new(8, 4);
     let sink = crate::media_elements::Sink::default();
     *sink.1.borrow_mut() = Some(dom::VideoPicture {
-        image: gfx::ImageData::decoded(gfx::Size::new(4, 4), vec![255; 64]),
+        image,
         size,
         origin_clean,
         number: 1,
@@ -332,6 +346,84 @@ fn a_texture_of_a_video() {
     let mut page = self::page();
     add_video(&mut page, MediaReadyState::Metadata, true);
     page.does("image(v)", "0", &[]);
+}
+
+/// The picture that a decoder left on the GPU, of 2 by 4 once it is turned, and as gray as its
+/// samples say.
+fn on_gpu() -> gfx::ImageData {
+    struct Gray;
+    impl PictureOnGpu for Gray {
+        fn copy(&self) -> Option<Box<[u8]>> {
+            Some([[126; 8].as_slice(), &[128; 4]].concat().into())
+        }
+    }
+    let size = gfx::Size::new(4, 2);
+    let config = VideoConfig {
+        codec: VideoCodec::Vp9,
+        size,
+        pixel_aspect: None,
+        rotation: gfx::VideoRotation::Quarter,
+        color_space: None,
+        is_pushed: false,
+        extra_data: Box::default(),
+    };
+    let info = DecodedInfo {
+        size,
+        pixel_aspect: None,
+        matrix: 1,
+        is_full_range: true,
+    };
+    let picture = VideoPixels::OnGpu(Arc::new(Gray));
+    Arc::new(VideoFrame::new(&config, Duration::ZERO, &info, picture)).image()
+}
+
+/// The GPU has it, and makes it a texture by itself: none of its pixels comes here, as long as
+/// it is as the page wants it. It is as any image otherwise, and if the GPU hasn't it any more.
+#[test]
+fn a_texture_of_a_video_that_is_on_the_gpu() {
+    let video = |is_flipped| {
+        format!(
+            "VideoConversion {{ color_space: YuvColorSpace {{ matrix: Bt709, range: Full }}, \
+             rotation: Quarter, is_flipped: {is_flipped} }}"
+        )
+    };
+    let uploaded = |page: &Page| std::mem::take(&mut page.gpu.0.lock().unwrap().uploaded);
+    let mut page = page();
+    page.gpu.0.lock().unwrap().has_videos = true;
+    add_video_of(&mut page, on_gpu(), MediaReadyState::CurrentData, true);
+    let whole = whole(2, 4).replace("Here(Data(32 bytes))", "Video");
+    let part = "TexSubImage { part: All, target: 3553, level: 1, at: [2, 3, 0], size: [2, 4, 1], format: 6408, kind: 5121, pixels: Video }";
+    page.does("image(v)", "0", &[&video(false), &whole]);
+    page.does("part(v)", "0", &[part]);
+    page.eval("gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, true)");
+    page.does("image(v)", "0", &[&video(true), &whole]);
+    assert!(uploaded(&page).is_empty());
+
+    let made = "Pixels { size: (2, 4), premultiplied: false, color_space: Srgb, origin_clean: true, .. } as None";
+    page.eval("gl.getExtension('OES_texture_float')");
+    page.told();
+    page.eval("gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.FLOAT, v)");
+    assert_eq!(page.told()[0], made);
+    assert_eq!(uploaded(&page).concat().len(), 2 * 4 * 16);
+
+    let mut page = self::page();
+    let picture = on_gpu();
+    add_video_of(
+        &mut page,
+        picture.clone(),
+        MediaReadyState::CurrentData,
+        true,
+    );
+    let as_image = self::whole(2, 4);
+    page.does("image(v)", "0", &[&video(false), made, &as_image]);
+    // Something has had its samples copied: they go as they are.
+    assert!(picture.pixels().is_some());
+    page.eval("image(v)");
+    let told = page.told();
+    assert_eq!(told.len(), 5, "{told:?}");
+    assert!(told[..3].iter().all(|of| of.starts_with("VideoRows")));
+    assert_eq!(told[3], format!("Video({})", video(false)));
+    assert_eq!(told[4], whole);
 }
 
 /// A page could read what it isn't to see out of a texture.

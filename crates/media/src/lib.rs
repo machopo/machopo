@@ -126,6 +126,7 @@ pub use video_decoder::{
     VideoDecoderFactory, Wake,
 };
 pub use video_frame::{DecodedInfo, PictureOnGpu, VideoFrame, VideoPixels};
+pub use video_image::{LeftPicture, LeftPixels, left_picture};
 pub use video_planes::{PictureInMemory, VideoPlane};
 pub use video_renderer_algorithm::PlaybackQuality;
 pub use video_sink::{VideoEvent, VideoOutput, VideoSink, VideoSinkFactory, VideoSource};

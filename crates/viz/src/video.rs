@@ -9,11 +9,9 @@ use bytemuck::{Pod, Zeroable};
 use gfx::{Rect, RectF, Size};
 use protocol::viz::{YuvColorSpace, chroma_size};
 
-/// The fragment shader of a video's quads, an entry point for each way its
-/// planes are laid out ([`PlaneConfig`]): their vertices are those of every
-/// quad, and what they share with the rest (`wgpu_renderer::QUAD_WGSL`, and
-/// the rounded clips') is added to it.
-pub(crate) const VIDEO_WGSL: &str = r#"
+/// What a video's picture is at a place in it, for the shaders that draw one: a function
+/// for each way its planes are laid out ([`PlaneConfig`]).
+pub(crate) const PICTURE_WGSL: &str = r#"
 @group(0) @binding(0) var y_plane: texture_2d<f32>;
 @group(0) @binding(1) var u_plane: texture_2d<f32>;
 @group(0) @binding(2) var v_plane: texture_2d<f32>;
@@ -39,11 +37,11 @@ fn sampled_at(uv: vec2<f32>) -> vec4<f32> {
     );
 }
 
-// What the samples `yuv` stand for, as the quad draws it.
-fn drawn(yuv: vec3<f32>, in: VsOut) -> vec4<f32> {
+// What the samples `yuv` stand for.
+fn rgb_of(yuv: vec3<f32>) -> vec3<f32> {
     let samples = vec4<f32>(yuv, 1.0);
     // Samples may stand for colors past what RGB has.
-    let rgb = clamp(
+    return clamp(
         vec3<f32>(
             dot(video.to_rgb[0], samples),
             dot(video.to_rgb[1], samples),
@@ -52,28 +50,44 @@ fn drawn(yuv: vec3<f32>, in: VsOut) -> vec4<f32> {
         vec3<f32>(0.0),
         vec3<f32>(1.0),
     );
+}
+
+fn i420_at(uv: vec2<f32>) -> vec3<f32> {
+    let at = sampled_at(uv);
+    return rgb_of(vec3<f32>(
+        textureSample(y_plane, plane_sampler, at.xy).r,
+        textureSample(u_plane, plane_sampler, at.zw).r,
+        textureSample(v_plane, plane_sampler, at.zw).r,
+    ));
+}
+
+// U and V are both in `u_plane`.
+fn nv12_at(uv: vec2<f32>) -> vec3<f32> {
+    let at = sampled_at(uv);
+    let y = textureSample(y_plane, plane_sampler, at.xy).r;
+    let of_colors = textureSample(u_plane, plane_sampler, at.zw).rg;
+    return rgb_of(vec3<f32>(y, of_colors));
+}
+"#;
+
+/// The fragment shader of a video's quads, an entry point for each way its
+/// planes are laid out: their vertices are those of every quad, and what they
+/// share with the rest (`wgpu_renderer::QUAD_WGSL`, and the rounded clips') is
+/// added to it, and [`PICTURE_WGSL`].
+pub(crate) const VIDEO_WGSL: &str = r#"
+fn drawn(rgb: vec3<f32>, in: VsOut) -> vec4<f32> {
     let coverage = quad_coverage(in.position.xy, in.clip, in.clip_rx, in.clip_ry, in.edges);
     return vec4<f32>(rgb, 1.0) * in.color * coverage;
 }
 
 @fragment
 fn fs_i420(in: VsOut) -> @location(0) vec4<f32> {
-    let at = sampled_at(in.uv);
-    let yuv = vec3<f32>(
-        textureSample(y_plane, plane_sampler, at.xy).r,
-        textureSample(u_plane, plane_sampler, at.zw).r,
-        textureSample(v_plane, plane_sampler, at.zw).r,
-    );
-    return drawn(yuv, in);
+    return drawn(i420_at(in.uv), in);
 }
 
-// U and V are both in `u_plane`.
 @fragment
 fn fs_nv12(in: VsOut) -> @location(0) vec4<f32> {
-    let at = sampled_at(in.uv);
-    let y = textureSample(y_plane, plane_sampler, at.xy).r;
-    let uv = textureSample(u_plane, plane_sampler, at.zw).rg;
-    return drawn(vec3<f32>(y, uv), in);
+    return drawn(nv12_at(in.uv), in);
 }
 "#;
 
@@ -93,7 +107,7 @@ impl PlaneConfig {
     #[cfg(test)]
     pub(crate) const ALL: [Self; 2] = [Self::I420, Self::Nv12];
 
-    /// The entry point of [`VIDEO_WGSL`] that draws it.
+    /// The entry point that draws it, of [`VIDEO_WGSL`] and of `video_converter`'s shader.
     pub(crate) const fn entry_point(self) -> &'static str {
         match self {
             Self::I420 => "fs_i420",

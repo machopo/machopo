@@ -247,6 +247,9 @@ fn a_uniforms_numbers_go_as_they_are() {
             None
         }
         fn submit(&self) {}
+        fn video(&self, _: &ImageData, _: VideoConversion) -> bool {
+            false
+        }
         fn presented(&self) -> Arc<dyn Presented> {
             unreachable!("nothing is")
         }

@@ -17,7 +17,8 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 
 use gfx::{PredefinedColorSpace, Size};
 use gl_angle::{Current, Display};
-use platform::{AcquiredTexture, Maker, SharedTexture, acquire};
+use platform::{AcquiredTexture, SharedTexture, acquire};
+pub(super) use platform::{LentTexture, Maker, draw};
 
 use crate::display::SharedImageHandle;
 use crate::gpu_context::GpuContext;
@@ -319,6 +320,22 @@ pub(super) mod tests {
         pub(crate) fn lose_device(&mut self, image: &SharedImageHandle) {
             self.renderer.lose_context();
             self.pixels(image);
+        }
+
+        /// The same with nothing to draw.
+        pub(crate) fn replace_device(&mut self) {
+            self.renderer.lose_context();
+            let frame = drawing_tests::frame(SIZE, SharedQuadState::default(), Vec::new());
+            let copy = self.renderer.draw_frame_and_copy(&AggregatedFrame {
+                render_pass_list: frame.render_pass_list,
+                resources: HashMap::new(),
+                images: HashMap::new(),
+                videos: HashMap::new(),
+                background_color: Color::WHITE,
+                size_in_pixels: SIZE,
+                embedded: HashSet::new(),
+            });
+            assert!(copy.is_ok());
         }
 
         fn pixels(&mut self, image: &SharedImageHandle) -> Vec<[u8; 4]> {

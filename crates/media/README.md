@@ -119,7 +119,7 @@ decoder.finish();                                          // 沒有下一包了
 - **影像的解碼器可能在別的地方做事**（顯示卡，在別的 process），所以和聲音的不同：問它的 thread 不會在裡面等，沒有答案時它說 `Working` 或 `Full`，有了就叫醒。那一種由外面給（`VideoDecoderFactory`，和 `AudioSinkFactory` 一樣），建的時候拿到叫醒的方法（`Wake`）：在哪條 thread、拿著什麼鎖都可以叫，多叫幾次也沒關係。
 - **那個 process 可能沒了，新的還沒來**：解碼器中途說 `Gone`（不是它解不了；解不了是 `Lost`），建的時候說 `NoDecoder::Yet`，來了再叫醒。這個 process 自己解得了的話不等，自己接手；解不了才等，聲音照放。還沒解出一張就又沒了、連著第 3 次就不再等。`can_decode` 是不用試就知道解得了的：都說不行的檔案在 `Metadata` 之前就是播不了，網頁才會換下一個 `<source>`。
 - **影像的解碼器有三種錯誤**（`VideoDecoderError`）：`File` 是檔案的錯，換誰解都一樣；`Lost` 是這個解碼器不行了，隨時可能，換一個接著解就好；`Gone` 是它所在的 process 沒了（上一條）。不能從最後交給它的 key frame 接，它可能還欠那之前的畫面。
-- **一張畫面（`VideoFrame`）可以留著、交給別的 thread**，解碼器先關掉也沒關係，丟掉就是還給解碼器。`most_held` 是它最多讓人拿著幾張，拿滿了就不再給（FFmpeg 的沒有上限）。只在 GPU 上的（`VideoPixels::OnGpu`）`planes()` 是 `None`；`image()` 是給 canvas 的圖片，兩種都有，像素在畫到時才拿：GPU 上的由 `PictureOnGpu::copy` 抄回來，等得到為止，一張最多一次；抄完那張圖片就不再拿著 GPU 上的畫面。網頁留著很多張都沒畫時（圖案，或畫在還沒有人看到的 canvas 上），影像的 thread 先抄最舊的，只留 `most_held` 減掉播放要用的 5 張那麼多：不然解碼器沒有畫面可用，影片會停住。像素只拿來複製或上傳，不拿來算位置：壞掉的串流，同一個位元組讀兩次可能不一樣。
+- **一張畫面（`VideoFrame`）可以留著、交給別的 thread**，解碼器先關掉也沒關係，丟掉就是還給解碼器。`most_held` 是它最多讓人拿著幾張，拿滿了就不再給（FFmpeg 的沒有上限）。只在 GPU 上的（`VideoPixels::OnGpu`）`planes()` 是 `None`；`image()` 是給 canvas 的圖片，兩種都有，像素在畫到時才拿：GPU 上的由 `PictureOnGpu::copy` 抄回來，等得到為止，一張最多一次；抄完那張圖片就不再拿著 GPU 上的畫面。網頁留著很多張都沒畫時（圖案，或畫在還沒有人看到的 canvas 上），影像的 thread 先抄最舊的，只留 `most_held` 減掉播放要用的 5 張那麼多：不然解碼器沒有畫面可用，影片會停住。要在 GPU 上用那張圖片的不用等像素：`left_picture` 從圖片找回解碼器留下的那張（GPU 上的，或記憶體裡的三個平面）、要怎麼轉、是什麼色彩；不是影片的圖片沒有。像素只拿來複製或上傳，不拿來算位置：壞掉的串流，同一個位元組讀兩次可能不一樣。
 - **`Error`**：`Read` 是資料來不了（不要了，或斷線），`NotSupported` 是播不了的檔案，`Malformed` 是壞掉的。出錯之後那個 demuxer 或 decoder 就不能再用。
 
 ## player 怎麼運作

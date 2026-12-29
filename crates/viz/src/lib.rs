@@ -73,6 +73,7 @@ mod thread;
 #[cfg(target_os = "linux")]
 mod vaapi_video_decoder;
 mod video;
+mod video_converter;
 mod video_decoders;
 mod video_streams;
 #[cfg(any(target_os = "macos", test))]

@@ -1072,6 +1072,33 @@ fn a_video_is_played_by_it() {
     assert_eq!(process.heard(), [(id, Heard::Close)]);
 }
 
+/// The picture of a `<video>` that a decoder has, which is told by `channel`, and what the GPU
+/// process there knows it by.
+pub(crate) fn left_on_gpu(channel: u64) -> (Arc<VideoFrame>, DecodedPictureId) {
+    let process = Process::new();
+    *process.gpu.channel.lock().unwrap() = Some(channel);
+    let (mut decoder, id) = process.plays();
+    let id = DecodedPictureId {
+        decoder: VideoDecoderId(id),
+        number: 3,
+    };
+    let has = VideoDecoderClientMsg::Picture {
+        epoch: 0,
+        picture: id.number,
+        time: Duration::ZERO,
+        info: INFO,
+    };
+    let told = FromVideoDecoder {
+        decoder: id.decoder,
+        msg: has,
+    };
+    process.decoders.received(channel, told);
+    match decoder.receive() {
+        Ok(media::Received::Picture(picture)) => (Arc::new(picture), id),
+        _ => panic!("no picture"),
+    }
+}
+
 /// Script draws a picture as its samples have it, which are read once; and then it is
 /// the decoder's again as soon as the player is done with it, whatever script keeps.
 #[test]

@@ -20,6 +20,7 @@ mod memory;
 mod pictures;
 #[cfg(test)]
 mod textures;
+mod videos;
 #[cfg(test)]
 mod volumes;
 

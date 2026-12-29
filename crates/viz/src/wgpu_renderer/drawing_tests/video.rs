@@ -5,15 +5,15 @@
 
 use super::*;
 
-mod decoded;
+pub(crate) mod decoded;
 
 const STREAM: VideoStreamId = VideoStreamId(5);
 const WHOLE: RectF = RectF::new(0.0, 0.0, 1.0, 1.0);
-const HD: YuvColorSpace = YuvColorSpace {
+pub(crate) const HD: YuvColorSpace = YuvColorSpace {
     matrix: YuvMatrix::Bt709,
     range: YuvRange::Limited,
 };
-const ALL_COLOR_SPACES: [YuvColorSpace; 4] = [
+pub(crate) const ALL_COLOR_SPACES: [YuvColorSpace; 4] = [
     HD,
     YuvColorSpace {
         matrix: YuvMatrix::Bt709,
@@ -31,9 +31,9 @@ const ALL_COLOR_SPACES: [YuvColorSpace; 4] = [
 
 /// A plane's samples, with nothing between the rows.
 #[derive(Clone)]
-struct Plane {
-    size: Size,
-    samples: Vec<u8>,
+pub(crate) struct Plane {
+    pub(crate) size: Size,
+    pub(crate) samples: Vec<u8>,
 }
 
 impl Plane {
@@ -65,13 +65,13 @@ impl Plane {
 }
 
 #[derive(Clone)]
-struct Picture {
-    planes: [Plane; 3],
+pub(crate) struct Picture {
+    pub(crate) planes: [Plane; 3],
     color_space: YuvColorSpace,
 }
 
 impl Picture {
-    fn size(&self) -> Size {
+    pub(crate) fn size(&self) -> Size {
         self.planes[0].size
     }
 
@@ -91,7 +91,7 @@ impl Picture {
     }
 
     /// All of one color.
-    fn solid(size: Size, color_space: YuvColorSpace, yuv: [u8; 3]) -> Self {
+    pub(crate) fn solid(size: Size, color_space: YuvColorSpace, yuv: [u8; 3]) -> Self {
         Self::new(size, color_space, |plane, _, _| yuv[plane])
     }
 
@@ -105,7 +105,7 @@ impl Picture {
     }
 
     /// Samples unlike their neighbors', each plane's its own.
-    fn varied(size: Size, color_space: YuvColorSpace, salt: u32) -> Self {
+    pub(crate) fn varied(size: Size, color_space: YuvColorSpace, salt: u32) -> Self {
         Self::new(size, color_space, |plane, x, y| {
             let n = x * 37 + y * 59 + (plane as u32) * 83 + salt * 101;
             (60 + n % 130) as u8
@@ -128,7 +128,7 @@ impl Picture {
     }
 
     /// The color at (`x`, `y`) of the picture, a pixel being 1 wide.
-    fn color_at(&self, x: f64, y: f64) -> [u8; 4] {
+    pub(crate) fn color_at(&self, x: f64, y: f64) -> [u8; 4] {
         let [y_plane, u_plane, v_plane] = &self.planes;
         let luma = y_plane.bilinear(x, y);
         let (u, v) = (
@@ -161,7 +161,12 @@ fn rgb(color_space: YuvColorSpace, [y, cb, cr]: [f64; 3]) -> [u8; 4] {
 }
 
 #[track_caller]
-fn assert_within(most: u8, actual: [u8; 4], expected: [u8; 4], what: impl std::fmt::Debug) {
+pub(crate) fn assert_within(
+    most: u8,
+    actual: [u8; 4],
+    expected: [u8; 4],
+    what: impl std::fmt::Debug,
+) {
     assert!(
         actual
             .iter()

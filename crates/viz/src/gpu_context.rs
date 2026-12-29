@@ -23,7 +23,8 @@ use viz_platform::DeviceNeeds;
 
 use crate::display::{PixelBytes, Pixels};
 use crate::picture_reader::PlanePipelines;
-use crate::video::{UploadedVideo, VIDEO_WGSL};
+use crate::video::{PICTURE_WGSL, UploadedVideo, VIDEO_WGSL};
+use crate::video_converter::ConverterPipelines;
 use crate::wgpu_renderer::{
     AlphaType, QUAD_WGSL, QuadShader, SHADER, SurfaceOrigin, UploadedResource, Vertex,
 };
@@ -187,6 +188,8 @@ pub(crate) struct GpuContext {
     video_shader: OnceLock<(wgpu::ShaderModule, wgpu::PipelineLayout)>,
     /// What a picture is read back by, made when one first is.
     plane_pipelines: OnceLock<PlanePipelines>,
+    /// What a video's picture is made RGB by for WebGL, made when one first is.
+    converter_pipelines: OnceLock<ConverterPipelines>,
     /// The quads' pipeline for each output format drawn to.
     pipelines: Mutex<HashMap<PipelineKey, wgpu::RenderPipeline>>,
     /// 1x1 opaque white, used for solid color quads.
@@ -232,7 +235,7 @@ pub(crate) fn quad_shader() -> String {
 /// That of videos' quads.
 pub(crate) fn video_shader() -> String {
     format!(
-        "{QUAD_WGSL}{VIDEO_WGSL}{}",
+        "{QUAD_WGSL}{PICTURE_WGSL}{VIDEO_WGSL}{}",
         crate::rounded_corner::ROUNDED_CLIP_WGSL
     )
 }
@@ -789,6 +792,7 @@ impl GpuContext {
             pipeline_layout,
             video_shader: OnceLock::new(),
             plane_pipelines: OnceLock::new(),
+            converter_pipelines: OnceLock::new(),
             pipelines: Mutex::default(),
             white,
             submit_lock: Arc::new(Mutex::new(())),
@@ -933,6 +937,12 @@ impl GpuContext {
     pub(crate) fn plane_pipelines(&self) -> &PlanePipelines {
         self.plane_pipelines.get_or_init(|| {
             PlanePipelines::new(&self.device, &self.video_layout, &self.bind_group_layout)
+        })
+    }
+
+    pub(crate) fn converter_pipelines(&self) -> &ConverterPipelines {
+        self.converter_pipelines.get_or_init(|| {
+            ConverterPipelines::new(&self.device, &self.video_layout, &self.uniforms_layout)
         })
     }
 

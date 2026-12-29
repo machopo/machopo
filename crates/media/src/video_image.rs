@@ -13,6 +13,7 @@ use gfx::{ImageData, ImageGenerator, Size, VideoRotation};
 use protocol::viz::{YuvColorSpace, chroma_size};
 
 use crate::video_frame::{PictureOnGpu, VideoFrame};
+use crate::video_planes::VideoPlane;
 
 /// How many pixels of a row are made at a time: loops of so many turns the compiler
 /// makes of what the processor does at once.
@@ -22,6 +23,48 @@ type Rgba = [u8; 4];
 
 /// The rows of Y, U and V.
 type Planes<'a> = [Vec<&'a [u8]>; 3];
+
+/// A video's picture as its decoder left it, for who has the GPU make it RGB.
+pub struct LeftPicture<'a> {
+    /// In pixels, before it is turned.
+    pub size: Size,
+    pub rotation: VideoRotation,
+    pub color_space: YuvColorSpace,
+    pub pixels: LeftPixels<'a>,
+}
+
+pub enum LeftPixels<'a> {
+    /// Its brightness and its two colors.
+    InMemory([VideoPlane<'a>; 3]),
+    OnGpu(Arc<dyn PictureOnGpu>),
+}
+
+/// The picture that `image` is of, if [`VideoFrame::image`] gave it. None that was to be
+/// copied and couldn't be.
+pub fn left_picture(image: &ImageData) -> Option<LeftPicture<'_>> {
+    let generator = image.generator()?;
+    if let Some(frame) = generator.downcast_ref::<VideoFrame>() {
+        return Some(LeftPicture {
+            size: frame.size,
+            rotation: frame.rotation,
+            color_space: frame.color_space,
+            pixels: LeftPixels::InMemory(frame.planes()?),
+        });
+    }
+    let image = generator.downcast_ref::<GpuImage>()?;
+    let picture = image.picture().clone();
+    let pixels = match picture {
+        Some(picture) => LeftPixels::OnGpu(picture),
+        // It is copied, or being copied, which this waits for.
+        None => LeftPixels::InMemory(planes(image.copy()?, image.size)?),
+    };
+    Some(LeftPicture {
+        size: image.size,
+        rotation: image.rotation,
+        color_space: image.color_space,
+        pixels,
+    })
+}
 
 impl VideoFrame {
     /// The picture, turned upright, with its pixels as they are: how large it is
@@ -101,27 +144,31 @@ impl GpuImage {
     }
 }
 
-/// The rows of the planes of a picture of `size`, which `bytes` are one after the
-/// other: `None` if they aren't as many.
-fn split(mut bytes: &[u8], size: Size) -> Option<Planes<'_>> {
+/// The planes of a picture of `size`, which `bytes` are one after the other: `None` if they
+/// aren't as many.
+fn planes(mut bytes: &[u8], size: Size) -> Option<[VideoPlane<'_>; 3]> {
     if size.is_empty() {
         return None;
     }
-    let mut planes = Planes::default();
     let colors = chroma_size(size);
-    for (plane, size) in planes.iter_mut().zip([size, colors, colors]) {
+    let mut next = |size: Size| {
         let width = usize::try_from(size.width).ok()?;
         let len = width.checked_mul(usize::try_from(size.height).ok()?)?;
         let (rows, rest) = bytes.split_at_checked(len)?;
-        *plane = rows.chunks_exact(width).collect();
         bytes = rest;
-    }
+        Some(VideoPlane::packed(rows, width))
+    };
+    let planes = [next(size)?, next(colors)?, next(colors)?];
     bytes.is_empty().then_some(planes)
+}
+
+fn rows_of(planes: [VideoPlane<'_>; 3]) -> Planes<'_> {
+    planes.map(|plane| plane.rows().collect())
 }
 
 impl ImageGenerator for VideoFrame {
     fn pixels(&self) -> Option<Vec<u8>> {
-        let planes = self.planes()?.map(|plane| plane.rows().collect());
+        let planes = rows_of(self.planes()?);
         let to_rgb = ToRgb::new(self.color_space);
         upright(&planes, self.size, self.rotation, &to_rgb)
     }
@@ -129,7 +176,7 @@ impl ImageGenerator for VideoFrame {
 
 impl ImageGenerator for GpuImage {
     fn pixels(&self) -> Option<Vec<u8>> {
-        let planes = split(self.copy()?, self.size)?;
+        let planes = rows_of(planes(self.copy()?, self.size)?);
         let to_rgb = ToRgb::new(self.color_space);
         upright(&planes, self.size, self.rotation, &to_rgb)
     }
@@ -445,32 +492,35 @@ mod tests {
         }
     }
 
+    /// `picture` as one that gives `copied` as its samples, and how often it did.
+    fn on_gpu(picture: &Picture, copied: Option<&[u8]>) -> (Arc<VideoFrame>, Arc<Mutex<u32>>) {
+        let count = Arc::new(Mutex::new(0));
+        let config = VideoConfig {
+            codec: VideoCodec::H264,
+            size: picture.size,
+            pixel_aspect: None,
+            rotation: VideoRotation::Quarter,
+            color_space: Some(HD),
+            is_pushed: false,
+            extra_data: Box::default(),
+        };
+        let info = DecodedInfo {
+            size: picture.size,
+            pixel_aspect: None,
+            matrix: 2,
+            is_full_range: false,
+        };
+        let one = OnGpu(copied.map(Box::from), Arc::clone(&count));
+        let pixels = VideoPixels::OnGpu(Arc::new(one));
+        let frame = VideoFrame::new(&config, Duration::ZERO, &info, pixels);
+        (Arc::new(frame), count)
+    }
+
     #[test]
     fn one_on_the_gpu_is_copied_once() {
         let picture = Picture::new(35, 5, |plane, x, y| (30 + x * 5 + y * 3 + plane * 40) as u8);
         let all = picture.planes.concat().concat();
-        let frame = |copied: Option<&[u8]>| {
-            let count = Arc::new(Mutex::new(0));
-            let config = VideoConfig {
-                codec: VideoCodec::H264,
-                size: picture.size,
-                pixel_aspect: None,
-                rotation: VideoRotation::Quarter,
-                color_space: Some(HD),
-                is_pushed: false,
-                extra_data: Box::default(),
-            };
-            let info = DecodedInfo {
-                size: picture.size,
-                pixel_aspect: None,
-                matrix: 2,
-                is_full_range: false,
-            };
-            let one = OnGpu(copied.map(Box::from), Arc::clone(&count));
-            let pixels = VideoPixels::OnGpu(Arc::new(one));
-            let frame = VideoFrame::new(&config, Duration::ZERO, &info, pixels);
-            (Arc::new(frame), count)
-        };
+        let frame = |copied| on_gpu(&picture, copied);
         let (one, count) = frame(Some(&all));
         let image = one.image();
         assert_eq!(image.decoded, Some(Size::new(5, 35)));
@@ -511,7 +561,47 @@ mod tests {
             assert!(one.image().pixels().is_none());
             assert_eq!(*count.lock().unwrap(), 1);
         }
-        assert!(split(&[], Size::new(0, 5)).is_none());
+        assert!(planes(&[], Size::new(0, 5)).is_none());
+    }
+
+    /// Who has the GPU make it RGB has it from there for as long as it is there, and then as
+    /// it was copied.
+    #[test]
+    fn a_picture_is_left_where_it_is() {
+        let picture = Picture::new(35, 5, |plane, x, y| (30 + x * 5 + y * 3 + plane * 40) as u8);
+        let all = picture.planes.concat().concat();
+        for copied in [None, Some(&all[..])] {
+            let (one, count) = on_gpu(&picture, copied);
+            let image = one.image();
+            let left = || {
+                let left = left_picture(&image)?;
+                assert_eq!((left.size, left.color_space), (picture.size, HD));
+                assert_eq!(left.rotation, VideoRotation::Quarter);
+                Some(left.pixels)
+            };
+            let Some(LeftPixels::OnGpu(its)) = left() else {
+                panic!("it is on the GPU");
+            };
+            assert!(its.downcast_ref::<OnGpu>().is_some());
+            drop(its);
+            assert_eq!(*count.lock().unwrap(), 0);
+            assert_eq!(image.pixels().is_some(), copied.is_some());
+            assert_eq!(*count.lock().unwrap(), 1);
+            match left() {
+                Some(LeftPixels::InMemory(planes)) => {
+                    let sizes = planes.map(|plane| (plane.width(), plane.height()));
+                    assert_eq!(sizes, [(35, 5), (18, 3), (18, 3)]);
+                    let rows = planes.map(|plane| plane.rows().collect::<Vec<_>>().concat());
+                    assert_eq!(rows.concat(), all);
+                    assert!(planes[1].row(3).is_none());
+                }
+                Some(LeftPixels::OnGpu(_)) => panic!("it is copied"),
+                None => assert!(copied.is_none()),
+            }
+            assert_eq!(*count.lock().unwrap(), 1);
+        }
+        let other = ImageData::decoded(Size::new(1, 1), vec![0; 4]);
+        assert!(left_picture(&other).is_none());
     }
 
     #[test]

@@ -1,7 +1,7 @@
 //! What a WebGL context is had do, and how that is written one after another
 //! (Chromium's `gles2_cmd_format`).
 
-use gfx::PredefinedColorSpace;
+use gfx::{PredefinedColorSpace, Size};
 use std::fmt;
 use std::iter::FusedIterator;
 use std::ops::Deref;
@@ -10,7 +10,7 @@ use postcard::ser_flavors::Flavor;
 use serde::de::Visitor;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-use super::{Extension, MAX_BATCH_BYTES};
+use super::{Extension, MAX_BATCH_BYTES, VideoConversion};
 use crate::MaxWireLen;
 
 /// What a function of `WebGLRenderingContext` has done that gives nothing back: named
@@ -483,6 +483,21 @@ pub enum Command<'a> {
         #[serde(borrow)]
         pixels: Texels<'a>,
     },
+
+    // The picture of a video that a decoder left in the renderer's memory.
+    /// Rows of one of its planes, which are those of Y, U and V: from `row` on, one after
+    /// another with nothing between them. The picture is of `size`, and the planes have what
+    /// they had if the one before was, too.
+    VideoRows {
+        size: Size,
+        plane: u32,
+        row: u32,
+        #[serde(borrow)]
+        samples: Data<'a>,
+    },
+    /// What the planes have is what textures get that are made of a video's picture from now
+    /// on, as with [`WebGlMsg::Video`](super::WebGlMsg::Video).
+    Video(VideoConversion),
 }
 
 /// What one of the things that a framebuffer has is filled with: a color, or a depth or a
@@ -516,6 +531,9 @@ pub enum Texels<'a> {
         offset: u32,
         params: PixelStoreParams,
     },
+    /// The picture of a video that was named last: a texture of two dimensions gets all of it,
+    /// for which the page gives the format of RGB or RGBA, a byte each.
+    Video,
 }
 
 /// How rows of pixels are where a page has them: OpenGL's numbers for that, none of which is
@@ -881,8 +899,11 @@ impl FusedIterator for Commands<'_> {}
 
 #[cfg(test)]
 mod tests {
+    use gfx::VideoRotation;
+
     use super::super::MAX_DATA_BYTES;
     use super::*;
+    use crate::viz::{YuvColorSpace, YuvMatrix, YuvRange};
 
     #[test]
     fn commands_come_as_they_were_written() {
@@ -1025,6 +1046,31 @@ mod tests {
                 sampler: SamplerId(9),
                 name: 0x813A,
                 value: 0.5,
+            },
+            Command::VideoRows {
+                size: Size::new(4, 2),
+                plane: 2,
+                row: 0,
+                samples: Data(&[128; 2]),
+            },
+            Command::Video(VideoConversion {
+                color_space: YuvColorSpace {
+                    matrix: YuvMatrix::Bt601,
+                    range: YuvRange::Limited,
+                },
+                rotation: VideoRotation::Quarter,
+                is_flipped: false,
+            }),
+            Command::TexImage {
+                part: Part::All,
+                target: 0x0DE1,
+                level: 0,
+                internal_format: 0x1907,
+                size: [2, 4, 1],
+                border: 0,
+                format: 0x1907,
+                kind: 0x1401,
+                pixels: Texels::Video,
             },
         ];
         let mut batch = Vec::new();

@@ -7,7 +7,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 
-use protocol::viz::ChildProcessId;
+use protocol::viz::{ChildProcessId, DecodedPictureId};
 use protocol::webgl::{
     Answer, FromWebGl, MAX_BATCH_BYTES, MAX_BYTES_ON_THE_WAY, MAX_CONTEXTS, MAX_READ_BYTES,
     PresentedRows, SHOWN_ON_THE_WAY, TASK_ON_THE_WAY, ToWebGl, WebGlAsk, WebGlClientMsg,
@@ -17,7 +17,7 @@ use protocol::{BoundedBigBuffer, LocalFrameToken};
 
 use super::context::{Context, Over};
 use super::{Allowed, Angle, InAngle, Place, WebGl};
-use crate::picture_reader::read_rows;
+use crate::picture_reader::{PictureToRead, read_rows};
 use crate::video_decoders::PastRoom;
 use crate::webgl_images::{CantPromise, ContextOf, Promise, PromisedImage};
 
@@ -112,9 +112,16 @@ pub(super) struct Sequence {
     line: Mutex<Line>,
 }
 
-/// What is to be done, with what was promised of it. Dropped before it is, what it was to
-/// show never will be.
-struct ToDo(WebGlMsg, Option<Promise>);
+/// What is to be done, with what was promised of it, or what it is to be done with. Dropped
+/// before it is, what it was to show never will be.
+struct ToDo(WebGlMsg, With);
+
+enum With {
+    Nothing,
+    Promise(Promise),
+    /// The decoder doesn't have it back till then, though its client is done with it.
+    Picture(PictureToRead),
+}
 
 #[derive(Default)]
 struct Line {
@@ -235,11 +242,12 @@ impl Sequence {
 
     /// `msg` is to be done after those before it, if there is room for it.
     fn add(self: &Arc<Self>, msg: WebGlMsg) -> Result<(), PastRoom> {
-        let promise = match msg {
-            WebGlMsg::Show(number) => self.promise(number)?,
+        let with = match msg {
+            WebGlMsg::Show(number) => self.promise(number)?.map(With::Promise),
+            WebGlMsg::Video { picture, .. } => self.picture(picture).map(With::Picture),
             _ => None,
         };
-        let to_do = ToDo(msg, promise);
+        let to_do = ToDo(msg, with.unwrap_or(With::Nothing));
         let mut line = self.line();
         line.takes(&to_do.0)?;
         if line.is_over {
@@ -265,6 +273,14 @@ impl Sequence {
         };
         let promise = webgl.to_viz.promise(self.client.process, picture);
         promise.map(Some).map_err(|CantPromise| PastRoom)
+    }
+
+    /// The one that a decoder of the client's left on the GPU, if it is still there: one that
+    /// went with its device isn't.
+    fn picture(&self, id: DecodedPictureId) -> Option<PictureToRead> {
+        let (webgl, _) = self.webgl.as_ref()?;
+        let images = &webgl.images;
+        images.decoded_picture_to_read(self.client.process, id)
     }
 
     fn close(self: &Arc<Self>) {
@@ -364,7 +380,7 @@ impl Sequence {
             ..
         } = angle;
         let (webgl, _) = self.webgl.as_ref().ok_or_else(there_is_none)?;
-        let ToDo(msg, promise) = to_do;
+        let ToDo(msg, with) = to_do;
         let bytes = bytes_of(&msg);
         match msg {
             WebGlMsg::Create {
@@ -391,15 +407,22 @@ impl Sequence {
                 self.answers(Answer::Created(Box::new(created)));
             }
             WebGlMsg::Commands(batch) => {
-                let room = self.room(webgl, contexts, place);
-                let context = at(contexts, place)?.context()?;
-                context.has_room(room);
+                let context = self.with_room(webgl, contexts, place)?;
                 context.run(display, &batch)?;
+                self.took(bytes);
+            }
+            WebGlMsg::Video { conversion, .. } => {
+                let picture = match with {
+                    With::Picture(picture) => Some(picture),
+                    _ => None,
+                };
+                let context = self.with_room(webgl, contexts, place)?;
+                context.video(display, picture, &conversion)?;
                 self.took(bytes);
             }
             WebGlMsg::Show(_) => {
                 let image = at(contexts, place)?.context()?.show(display)?;
-                if let Some(promise) = promise {
+                if let With::Promise(promise) = with {
                     promise.keep(image);
                 }
                 self.took(bytes);
@@ -439,6 +462,19 @@ impl Sequence {
             WebGlMsg::Close => {}
         }
         Ok(())
+    }
+
+    /// The one at `place`, which knows how much of the GPU's memory it may have by now.
+    fn with_room<'a>(
+        &self,
+        webgl: &WebGl,
+        contexts: &'a mut HashMap<u64, InAngle>,
+        place: &Place,
+    ) -> Result<&'a mut Context, Over> {
+        let room = self.room(webgl, contexts, place);
+        let context = at(contexts, place)?.context()?;
+        context.has_room(room);
+        Ok(context)
     }
 
     /// How much of the GPU's memory the one at `place` may have: what the others of its
@@ -501,6 +537,7 @@ impl InAngle {
 fn bytes_of(msg: &WebGlMsg) -> usize {
     match msg {
         WebGlMsg::Commands(batch) => on_the_way(batch.len()),
+        WebGlMsg::Video { .. } => on_the_way(0),
         WebGlMsg::Show(_) | WebGlMsg::Present => SHOWN_ON_THE_WAY,
         WebGlMsg::Submit => TASK_ON_THE_WAY,
         _ => 0,
@@ -586,13 +623,14 @@ mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::Instant;
 
-    use crossbeam_channel::{Receiver, Sender, bounded, unbounded};
-    use gfx::Size;
+    use crossbeam_channel::{Receiver, Sender, TryRecvError, bounded, unbounded};
+    use gfx::{Rect, Size, VideoRotation};
     use gl_angle::gl;
     use protocol::BoundedBigBuffer;
-    use protocol::viz::VizHostMsg;
+    use protocol::viz::{VideoDecoderId, VizHostMsg};
     use protocol::webgl::{
-        BufferId, Command, DrawingBufferAttributes, Plain, Question, WebGlVersion, push,
+        BufferId, Command, DrawingBufferAttributes, FramebufferId, Part, PixelsOf, Plain, Question,
+        Texels, TextureId, VideoConversion, WebGlVersion, push,
     };
 
     #[cfg(target_os = "linux")]
@@ -608,6 +646,8 @@ mod tests {
     use crate::display::DirectRenderer;
     use crate::surface_aggregator::AggregatedFrame;
     use crate::webgl_images::PromisedImageLease;
+    use crate::wgpu_renderer::drawing_tests::video::decoded::Textures;
+    use crate::wgpu_renderer::drawing_tests::video::{HD, Picture};
     use crate::wgpu_renderer::{GpuSharedImages, WgpuRenderer, drawing_tests};
 
     const ONE: WebGlContextId = WebGlContextId(1);
@@ -741,7 +781,8 @@ mod tests {
         let mut process = Process::new(Some(Arc::clone(&webgl)));
         process.create(ONE);
         process.create(OTHER);
-        assert_eq!(Arc::strong_count(&webgl.images), 4);
+        // Each has it twice.
+        assert_eq!(Arc::strong_count(&webgl.images), 2 + 4);
         let go_on = busy(&webgl);
         // An error each, which only what comes after hears of.
         let wrong = batch(&[Command::Clear { mask: 1 }]);
@@ -770,6 +811,113 @@ mod tests {
         assert!(process.refused.try_recv().is_err());
     }
 
+    /// The renderer is done with a picture once it has said that a video is of it: its decoder
+    /// has it again only once it is drawn. One of another process's is none of its.
+    #[test]
+    fn a_videos_picture_is_there_till_it_is_drawn() {
+        let (webgl, _device) = webgl();
+        let mut process = Process::new(Some(Arc::clone(&webgl)));
+        process.create(ONE);
+        let device = webgl.images.decoding_device().unwrap();
+        let gray = Picture::solid(Size::new(8, 8), HD, [126, 128, 128]);
+        let textures = &Textures::each(&device, &gray)[0];
+        let (give_back, given_back) = bounded::<()>(0);
+        let id = DecodedPictureId {
+            decoder: VideoDecoderId(1),
+            number: 1,
+        };
+        let leave = |of, held| {
+            let whole = Rect::new(0, 0, 8, 8);
+            let picture = device.picture(textures.planes(), whole, held).unwrap();
+            webgl.images.add_decoded_picture(of, id, picture);
+        };
+        let video = WebGlMsg::Video {
+            picture: id,
+            conversion: VideoConversion {
+                color_space: HD,
+                rotation: VideoRotation::None,
+                is_flipped: false,
+            },
+        };
+        let texture = TextureId(1);
+        let target = gl::GL_TEXTURE_2D;
+        let framebuffer = FramebufferId(1);
+        let made = [
+            Command::CreateTexture { texture },
+            Command::BindTexture {
+                target,
+                texture: Some(texture),
+            },
+            Command::TexImage {
+                part: Part::All,
+                target,
+                level: 0,
+                internal_format: gl::GL_RGBA.cast_signed(),
+                size: [8, 8, 1],
+                border: 0,
+                format: gl::GL_RGBA,
+                kind: gl::GL_UNSIGNED_BYTE,
+                pixels: Texels::Video,
+            },
+            Command::CreateFramebuffer { framebuffer },
+            Command::BindFramebuffer {
+                target: gl::GL_FRAMEBUFFER,
+                framebuffer: Some(framebuffer),
+            },
+            Command::FramebufferTexture2D {
+                target: gl::GL_FRAMEBUFFER,
+                attachment: gl::GL_COLOR_ATTACHMENT0,
+                texture_target: target,
+                texture: Some(texture),
+                level: 0,
+            },
+        ];
+        let pixel = WebGlMsg::Ask(Question::Pixels(PixelsOf {
+            x: 0,
+            y: 0,
+            width: 1,
+            height: 1,
+            format: gl::GL_RGBA,
+            kind: gl::GL_UNSIGNED_BYTE,
+            bytes: 4,
+        }));
+        let is = |process: &Process, pixel: [u8; 4]| match process.next() {
+            (ONE, WebGlClientMsg::Answer(Answer::Pixels(pixels))) => {
+                let near = pixels.bytes.iter().zip(pixel);
+                assert!(
+                    { near }.all(|(one, other)| one.abs_diff(other) <= 2),
+                    "{pixels:?}"
+                );
+            }
+            other => panic!("{other:?}"),
+        };
+
+        leave(ChildProcessId(8), None);
+        process.send(ONE, video.clone()).unwrap();
+        process.send(ONE, batch(&made)).unwrap();
+        process.send(ONE, pixel.clone()).unwrap();
+        is(&process, [0; 4]);
+
+        leave(ChildProcessId(7), Some(give_back));
+        let go_on = busy(&webgl);
+        process.send(ONE, video).unwrap();
+        webgl.images.release_decoded_picture(ChildProcessId(7), id);
+        process.send(ONE, batch(&made[2..3])).unwrap();
+        process.send(ONE, pixel).unwrap();
+        let is_held = |given_back: &Receiver<()>| given_back.try_recv() == Err(TryRecvError::Empty);
+        assert!(is_held(&given_back));
+        drop(go_on);
+        is(&process, [128, 128, 128, 255]);
+        let gpu = webgl.images.gpu().unwrap();
+        let deadline = Instant::now() + TIMEOUT;
+        while gpu.still_reads() {
+            assert!(Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+        assert!(!is_held(&given_back));
+        assert!(process.refused.try_recv().is_err());
+    }
+
     /// Its renderer hears of the room before there is none, and not of each message.
     #[test]
     fn there_is_so_much_room_and_a_context_says_when_there_is_again() {
@@ -785,6 +933,18 @@ mod tests {
         assert_eq!(process.send(ONE, of_bytes(101)), Err(PastRoom));
         process.send(ONE, of_bytes(100)).unwrap();
         assert_eq!(process.send(ONE, of_bytes(64)), Err(PastRoom));
+        let video = WebGlMsg::Video {
+            picture: DecodedPictureId {
+                decoder: VideoDecoderId(1),
+                number: 1,
+            },
+            conversion: VideoConversion {
+                color_space: HD,
+                rotation: VideoRotation::None,
+                is_flipped: false,
+            },
+        };
+        assert_eq!(process.send(ONE, video.clone()), Err(PastRoom));
         // A question needs none, nor does another context have less.
         process.send(ONE, WebGlMsg::Ask(Question::Error)).unwrap();
         process.send(OTHER, of_bytes(QUARTER)).unwrap();
@@ -807,6 +967,11 @@ mod tests {
         assert_eq!(process.next(), (ONE, error(gl::GL_NO_ERROR)));
         process.send(ONE, of_bytes(65)).unwrap();
         let bytes = u32::try_from(QUARTER - 1 + 65).unwrap();
+        assert_eq!(process.next(), (ONE, WebGlClientMsg::Taken { bytes }));
+        // Whatever it was.
+        process.send(ONE, of_bytes(QUARTER - 1)).unwrap();
+        process.send(ONE, video).unwrap();
+        let bytes = u32::try_from(QUARTER - 1 + on_the_way(0)).unwrap();
         assert_eq!(process.next(), (ONE, WebGlClientMsg::Taken { bytes }));
     }
 
@@ -1039,7 +1204,7 @@ mod tests {
         let held = Arc::strong_count(&webgl.images);
         process.send(ONE, WebGlMsg::Finish).unwrap();
         assert_eq!(process.color(ONE), Some(BLUE));
-        assert_eq!(Arc::strong_count(&webgl.images), held - 1, "that is gone");
+        assert_eq!(Arc::strong_count(&webgl.images), held - 2, "that is gone");
         assert!(is_shown(&webgl, ONE));
         process.send(ONE, WebGlMsg::Close).unwrap();
         process.send(OTHER, WebGlMsg::Present).unwrap();
@@ -1383,7 +1548,7 @@ mod tests {
             process.send(id, WebGlMsg::Close).unwrap();
         }
         another.send(ONE, WebGlMsg::Close).unwrap();
-        assert_eq!(Arc::strong_count(&webgl.images), 3);
+        assert_eq!(Arc::strong_count(&webgl.images), 2 + 2);
         another.send(new, WebGlMsg::Ask(Question::Error)).unwrap();
         assert_eq!(another.next(), (new, error(gl::GL_NO_ERROR)));
         // Till there is yet another device.

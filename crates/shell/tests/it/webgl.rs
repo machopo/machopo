@@ -266,6 +266,72 @@ fn what_is_drawn_on_no_page_is_done() {
     assert!(browser.end().success());
 }
 
+/// A video's picture in a texture is what a 2D canvas has of it, however the page wants it:
+/// the GPU makes the one, and the page's thread the other. Not where one of its four colors
+/// ends: there the GPU has some of both, as where the page shows it.
+#[test]
+fn a_texture_has_a_videos_picture() {
+    const READS: &str = r#"return (async () => {
+        const video = document.createElement('video');
+        video.preload = 'auto';
+        video.src = 'turned.mp4';
+        await new Promise(done => video.onloadeddata = done);
+        const [width, height] = [video.videoWidth, video.videoHeight];
+        const canvas = Object.assign(document.createElement('canvas'), { width, height });
+        const context = canvas.getContext('2d', { willReadFrequently: true });
+        context.drawImage(video, 0, 0);
+        const drawn = context.getImageData(0, 0, width, height).data;
+        const said = [width, height];
+        for (const version of ['webgl', 'webgl2']) {
+            const gl = document.createElement('canvas').getContext(version);
+            const flat = gl.TEXTURE_2D, bytes = new Uint8Array(drawn.length);
+            gl.bindFramebuffer(gl.FRAMEBUFFER, gl.createFramebuffer());
+            for (const isFlipped of [false, true]) {
+                gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, isFlipped);
+                for (const make of [
+                    () => gl.texImage2D(flat, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, video),
+                    () => gl.texImage2D(flat, 0, gl.RGB, gl.RGB, gl.UNSIGNED_BYTE, video),
+                    () => {
+                        gl.texImage2D(flat, 0, gl.RGBA, width, height, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+                        gl.texSubImage2D(flat, 0, 0, 0, gl.RGBA, gl.UNSIGNED_BYTE, video);
+                    },
+                ]) {
+                    gl.bindTexture(flat, gl.createTexture());
+                    make();
+                    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, flat,
+                        gl.getParameter(gl.TEXTURE_BINDING_2D), 0);
+                    gl.readPixels(0, 0, width, height, gl.RGBA, gl.UNSIGNED_BYTE, bytes);
+                    const isNear = bytes.every((byte, i) => {
+                        const row = Math.floor(i / (4 * width)), column = (i >> 2) % width;
+                        if (Math.abs(row - 47.5) < 5 || Math.abs(column - 31.5) < 5) return true;
+                        const from = isFlipped ? i + (height - 1 - 2 * row) * 4 * width : i;
+                        return Math.abs(byte - drawn[from]) <= 3;
+                    });
+                    said.push(isNear && gl.getError() === 0);
+                }
+            }
+        }
+        return said;
+    })()"#;
+    let file = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/reftests/video/resources/quadrants-turned.mp4");
+    let video = std::fs::read(file).unwrap();
+    let server = server(&[
+        ("/", Route::ok("text/html", "<!DOCTYPE html>")),
+        ("/turned.mp4", Route::ok("video/mp4", video)),
+    ]);
+    let mut browser = Browser::start_with_args_and_env(&[GPU_PROCESS, "--webgl=any"], &[]);
+    let session = browser.attach();
+    browser.navigate(&session, &server.url("/"));
+    let said = script(&mut browser, &session, READS, json!([])).unwrap();
+    let wanted: Vec<Value> = [json!(64), json!(96)]
+        .into_iter()
+        .chain(std::iter::repeat_n(json!(true), 12))
+        .collect();
+    assert_eq!(said, Value::Array(wanted));
+    assert!(browser.end().success());
+}
+
 /// A picture that takes several messages each way, upside down.
 #[test]
 fn a_page_reads_the_pixels_that_it_gave_a_texture() {

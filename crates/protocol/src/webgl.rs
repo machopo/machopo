@@ -16,7 +16,7 @@ mod command;
 mod extension;
 mod limits;
 
-use gfx::{PredefinedColorSpace, Size};
+use gfx::{PredefinedColorSpace, Size, VideoRotation};
 use serde::{Deserialize, Serialize};
 
 pub use blocks::{BLOCK_FORMATS, Block, BlockFormats};
@@ -29,6 +29,7 @@ pub use extension::{Extension, Extensions};
 pub use limits::{Limit, Limits, ReadLimits, WebGl2Limits};
 
 use crate::bounded::truncate_utf8_bytes;
+use crate::viz::{DecodedPictureId, YuvColorSpace};
 use crate::{BoundedBigBuffer, BoundedString, BoundedVec, LocalFrameToken, MaxWireLen};
 
 /// The most bytes of commands in one message: no more than half of
@@ -197,6 +198,14 @@ pub enum WebGlMsg {
     /// [Commands]: Command
     /// @boundary size=bounded(8MiB); reply=WebGlClientMsg::Taken; retain=webgl-context; auth=none
     Commands(BoundedBigBuffer<MAX_BATCH_BYTES>),
+    /// A video's picture is what textures get that are made of one ([`Texels::Video`]) from
+    /// now on: one that a decoder of the process's left on the GPU, which the renderer may be
+    /// done with once it has said this. If it isn't there any more, they are 0.
+    /// @boundary size=fixed; reply=WebGlClientMsg::Taken; retain=webgl-context; auth=none
+    Video {
+        picture: DecodedPictureId,
+        conversion: VideoConversion,
+    },
     /// What it drew till now is its picture of this number, which the renderer makes a
     /// shared image of
     /// ([`CreateWebGlImage`](crate::viz::CompositorFrameSinkMsg::CreateWebGlImage)). It
@@ -233,6 +242,17 @@ pub enum WebGlMsg {
     /// The renderer has no use for it any more, and hears nothing more of it. Said
     /// once of each, also if it is lost.
     Close,
+}
+
+/// How the picture of a video that textures get is made of what a decoder left.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, MaxWireLen)]
+pub struct VideoConversion {
+    /// What its samples stand for: in a texture they are RGB.
+    pub color_space: YuvColorSpace,
+    /// It is upright once it is turned by this.
+    pub rotation: VideoRotation,
+    /// The first row that a texture has is then the picture's last.
+    pub is_flipped: bool,
 }
 
 /// What a page waits for.

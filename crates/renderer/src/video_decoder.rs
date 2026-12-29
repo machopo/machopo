@@ -675,6 +675,11 @@ impl TrackPicture {
         }
     }
 
+    /// What it is known by in the GPU process that `channel` goes to, if it is there.
+    pub(crate) fn id_by(&self, channel: u64) -> Option<DecodedPictureId> {
+        (self.held.decoder.channel == channel).then(|| self.held.id())
+    }
+
     /// The image that it is, one of `images`: those of the player's one way to
     /// the screen, whichever time this is.
     pub(crate) fn image(
@@ -900,4 +905,4 @@ impl Decoder {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

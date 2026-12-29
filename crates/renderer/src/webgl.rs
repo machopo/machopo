@@ -11,16 +11,20 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 
 use base::{AtomicSequenceNumber, SequenceNumber};
+use gfx::ImageData;
 use ipc::endpoint::Platform;
+use media::{LeftPixels, left_picture};
 use protocol::control_channel::SendError;
 use protocol::frame_sink_channel::VizChannel;
 use protocol::webgl::{
     Answer, Created, FromWebGl, MAX_BATCH_BYTES, MAX_BYTES_ON_THE_WAY, MAX_CONTEXTS, PresentedRows,
-    Question, SHOWN_ON_THE_WAY, TASK_ON_THE_WAY, ToWebGl, WebGlClientMsg, WebGlContextId, WebGlMsg,
-    WebGlPictureId, on_the_way,
+    Question, SHOWN_ON_THE_WAY, TASK_ON_THE_WAY, ToWebGl, VideoConversion, WebGlClientMsg,
+    WebGlContextId, WebGlMsg, WebGlPictureId, on_the_way,
 };
 use protocol::{BoundedBigBuffer, LocalFrameToken};
 pub use webgl::{Loss, NoContext, Wanted};
+
+use crate::video_decoder::TrackPicture;
 
 /// How many of the main thread draw at once: each has pictures and a state of its own, and
 /// pages make more without letting go of those they had (Blink's `kMaxGLActiveContexts`, and
@@ -565,6 +569,29 @@ impl WebGlContext {
         }
     }
 
+    /// Has the picture that `image` is, if a decoder of this GPU process has it, be what
+    /// textures get that are made of a video's. Whether it is.
+    pub fn video(&self, image: &ImageData, conversion: VideoConversion) -> bool {
+        let Some(LeftPixels::OnGpu(picture)) = left_picture(image).map(|picture| picture.pixels)
+        else {
+            return false;
+        };
+        let picture = picture.downcast_ref::<TrackPicture>();
+        let id = picture.and_then(|picture| picture.id_by(self.opened.context.channel));
+        let Some(id) = id else {
+            return false;
+        };
+        if self.waits_for_room(on_the_way(0)) {
+            // Whoever had it may be done with it by now: this has it till that is sent, by
+            // the channel that says so of it, too.
+            self.opened.tell(WebGlMsg::Video {
+                picture: id,
+                conversion,
+            });
+        }
+        true
+    }
+
     /// Whether the GPU has yet to draw what two pictures count for, or more.
     pub fn is_behind(&self) -> bool {
         self.opened.context.state().on_the_way >= IS_BEHIND
@@ -617,6 +644,10 @@ impl webgl::Gpu for WebGlContext {
         Self::submit(self);
     }
 
+    fn video(&self, image: &ImageData, conversion: VideoConversion) -> bool {
+        Self::video(self, image, conversion)
+    }
+
     fn presented(&self) -> Arc<dyn webgl::Presented> {
         Arc::clone(&self.opened) as Arc<dyn webgl::Presented>
     }
@@ -652,12 +683,14 @@ mod tests {
     use std::time::Duration;
 
     use crossbeam_channel::{Receiver, Sender, unbounded};
-    use gfx::Size;
+    use gfx::{Size, VideoRotation};
+    use protocol::viz::{YuvColorSpace, YuvMatrix, YuvRange};
     use protocol::webgl::{
         Compiled, DrawingBufferAttributes, Limits, Log, ShaderId, WebGl2Limits, WebGlVersion,
     };
 
     use super::*;
+    use crate::video_decoder::tests::left_on_gpu;
 
     /// Longer than anything here takes on a machine as busy as it gets.
     const BUFFER: DrawingBufferAttributes = DrawingBufferAttributes {
@@ -793,6 +826,38 @@ mod tests {
 
     fn no_news() -> News {
         Arc::new(|| {})
+    }
+
+    /// A decoder's picture is told of by what its GPU process knows it by, and only there. All
+    /// else is an image for the page's thread to read.
+    #[test]
+    fn a_videos_picture_is_told_of_where_it_is() {
+        let gpu = Gpu::new();
+        let context = gpu.create();
+        let conversion = VideoConversion {
+            color_space: YuvColorSpace {
+                matrix: YuvMatrix::Bt709,
+                range: YuvRange::Limited,
+            },
+            rotation: VideoRotation::Half,
+            is_flipped: true,
+        };
+        let (picture, id) = left_on_gpu(1);
+        let before = context.opened.context.state().on_the_way;
+        assert!(context.video(&picture.image(), conversion));
+        let told = WebGlMsg::Video {
+            picture: id,
+            conversion,
+        };
+        assert_eq!(gpu.next().msg, told);
+        let after = context.opened.context.state().on_the_way;
+        assert_eq!(after, before + on_the_way(0));
+
+        let (of_another, _) = left_on_gpu(2);
+        assert!(!context.video(&of_another.image(), conversion));
+        let image = ImageData::decoded(Size::new(1, 1), vec![0; 4]);
+        assert!(!context.video(&image, conversion));
+        assert!(gpu.sent.try_recv().is_err());
     }
 
     /// One that counts for `bytes` on the way.

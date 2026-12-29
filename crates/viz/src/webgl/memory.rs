@@ -27,6 +27,8 @@ pub(super) struct Memory {
     /// As much as it may have.
     pub(super) room: u64,
     canvas: u64,
+    /// What a video's pictures are made RGB in.
+    videos: u64,
     buffers: HashMap<u32, u64>,
     renderbuffers: HashMap<u32, u64>,
     textures: HashMap<u32, Texture>,
@@ -37,6 +39,7 @@ pub(super) struct Memory {
 /// What there is of one thing once a command is done.
 pub(super) enum Change {
     Canvas(u64),
+    Videos(u64),
     Buffer {
         name: u32,
         bytes: u64,
@@ -96,6 +99,7 @@ impl Memory {
         let of = |all: &HashMap<u32, u64>, name| all.get(name).copied().unwrap_or(0);
         let (had, has) = match change {
             Change::Canvas(bytes) => (self.canvas, *bytes),
+            Change::Videos(bytes) => (self.videos, *bytes),
             Change::Buffer { name, bytes } => (of(&self.buffers, name), *bytes),
             Change::Renderbuffer { name, bytes, .. } => (of(&self.renderbuffers, name), *bytes),
             Change::Texture(name, texture) => {
@@ -111,6 +115,7 @@ impl Memory {
         self.sum = self.after(&change);
         match change {
             Change::Canvas(bytes) => self.canvas = bytes,
+            Change::Videos(bytes) => self.videos = bytes,
             Change::Buffer { name, bytes } => drop(self.buffers.insert(name, bytes)),
             Change::Renderbuffer { name, bytes, .. } => {
                 self.renderbuffers.insert(name, bytes);
@@ -238,7 +243,7 @@ impl Change {
     /// no room for it.
     pub(super) fn is_impossible(&self, gl: &mut Current<'_>) -> bool {
         match self {
-            Self::Canvas(_) | Self::Buffer { .. } => false,
+            Self::Canvas(_) | Self::Videos(_) | Self::Buffer { .. } => false,
             Self::Renderbuffer { side, .. } => *side > most(gl, gl::GL_MAX_RENDERBUFFER_SIZE),
             Self::Texture(_, texture) => texture.levels.iter().any(|level| {
                 let flat = gl::GL_MAX_TEXTURE_SIZE;
@@ -409,7 +414,7 @@ fn images(target: u32) -> std::ops::RangeInclusive<u32> {
 }
 
 /// The texture that is bound to `target`, or that is the cube whose side it is.
-fn bound_texture(gl: &mut Current<'_>, target: u32) -> u32 {
+pub(super) fn bound_texture(gl: &mut Current<'_>, target: u32) -> u32 {
     let binding = match target {
         gl::GL_TEXTURE_2D_ARRAY => gl::GL_TEXTURE_BINDING_2D_ARRAY,
         gl::GL_TEXTURE_3D => gl::GL_TEXTURE_BINDING_3D,
