@@ -570,8 +570,12 @@ test = ["cargo", "test", "-q", "-p", "shell", "--lib", "--", "dialog", "input_ev
 [[mutant]]
 name = "a scheme that starts so is it"
 file = "crates/shell/src/external_protocols.rs"
-from = '''let (scheme, _) = url.split_once(':')?;'''
-to = '''let scheme = url.get(..5)?;'''
+from = '''
+        let (scheme, _) = url.split_once(':')?;
+        self.lock()'''
+to = '''
+        let scheme = url.get(..5)?;
+        self.lock()'''
 test = ["cargo", "test", "-q", "-p", "shell", "--lib", "--", "dialog", "input_event", "external_protocols", "automation::", "scenario::", "browser_window"]
 
 [[mutant]]

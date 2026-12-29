@@ -3,9 +3,11 @@
 
 use std::time::{Duration, Instant};
 
+use browser::ExternalProtocolHandler;
 use net::test_server::{Route, TestServer};
 use protocol::TabId;
 use protocol::input::{MouseButton, ScrollDelta};
+use shell::external_protocols::PretendApplications;
 use shell::keyboard::KeyInput;
 use winit::keyboard::{Key, NamedKey};
 
@@ -290,6 +292,45 @@ fn one_of_the_menu_and_a_select_s_list_is_open() {
     w.until(|h| h.view.popup_menu().is_some());
     assert!(!w.is_asked());
     assert_eq!(w.log_of(1), REFUSED);
+}
+
+/// A page can't have what the user does to a dialog of its give it the
+/// clipboard: a dialog takes the focus, so the menu goes as it comes, and
+/// doesn't come over one.
+#[test]
+fn the_menu_is_never_over_a_dialog() {
+    let mut w = Window::new();
+    w.h.view.set_javascript_dialogs_override(Some(true));
+    w.h.view.set_paste_menu_interval(Duration::ZERO);
+    w.asked();
+    w.h.eval_string("setTimeout(() => log.push('confirm ' + confirm('Go on?')))");
+    w.until(|h| h.view.dialog().is_some());
+    assert!(!w.is_asked());
+    w.key(NamedKey::Enter);
+    w.until(|h| h.view.dialog().is_none());
+    let log = w.log_of(2);
+    assert!(
+        log.contains("confirm true") && log.contains(REFUSED),
+        "{log}"
+    );
+
+    // One about another program: the page's script goes on under it.
+    let applications = PretendApplications::default();
+    applications.register("slack".to_owned(), "Slack".to_owned());
+    let handler = ExternalProtocolHandler::new(Box::new(applications));
+    w.h.view.set_external_protocol_handler_override(handler);
+    w.h.eval_string("write.onclick = () => { location.href = 'slack:one'; }");
+    w.click(60.0, 110.0);
+    w.until(|h| h.view.dialog().is_some());
+    w.h.eval_string("told('read', navigator.clipboard.readText())");
+    // Though the user clicks the page beside it.
+    let unfocused = "read Document is not focused.";
+    assert_eq!(w.log_of(2), format!("down 60 110; {unfocused}"));
+    w.click(5.0, 200.0);
+    assert!(w.h.view.dialog().is_some());
+    w.h.eval_string("told('read', navigator.clipboard.readText())");
+    assert_eq!(w.log_of(1), unfocused);
+    assert!(!w.is_asked());
 }
 
 /// Nobody is there to pick anything while automation drives the page.

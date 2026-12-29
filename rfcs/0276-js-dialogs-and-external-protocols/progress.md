@@ -242,6 +242,22 @@ macOS 和 Windows 都做完了。Linux 現在當成沒有程式認得，只寫 c
 - **情境**：名稱有 `external-protocol` 的三份、`javascript-dialogs`、`popup-blocker`、`storage-access`、`link-tabs`、`demo-` 開頭的，共 22 輪都過；`--window` 只跑了新加的 `platform`。
 - **真的把程式開起來**：手動試過（最後一節）。
 
+### 接到新的 `main`（2026-12-30，Windows 11，RX 7900 XTX）
+
+第 1 到 4a 步的 8 個 commit 從 `7d6611a2b` 移到 `5ad991d8a`（中間 119 個 commit：WebGL、Resource Timing、權限和剪貼簿、繪圖的小件）。
+
+- **衝突 22 個檔案**，多半是兩邊在同一處各加一段，都留下。要照新的 `main` 改寫的三處：
+  - Storage Access 的回答現在會告訴其他 frame 權限變了，合併後的氣泡照著呼叫（`dismiss_storage_access_prompt`、`decide_storage_access`）。
+  - 開「Paste」選單時收掉氣泡，改用這份的 `dismiss_bubble`。
+  - `Clipboard::write` 會回報有沒有寫進去，測試用的三份剪貼簿跟著改。改在加進它們的 commit 裡。
+- **「Paste」選單和對話框不會同時出現**：兩個都蓋在頁面上，也都收按鍵，兩條 branch 各自看不到對方。原本擔心網頁先叫出「Paste」再 `confirm()`，使用者要給對話框的按鍵會把剪貼簿交出去。查過不會：對話框拿走焦點，頁面失去焦點時等著的讀取就被拒絕。沒有改程式，補了測試 `the_menu_is_never_over_a_dialog`。
+- **弄壞程式**：`mutants-merge.toml` 的 2 條都抓到。之前的清單沒有重跑，只確認每一條還對得到程式；`mutants-3a.toml` 有一條因為 4a 多了一樣的一行而對到兩處，改成只對到原本那處。
+- **測試數字**：整個 workspace 11,873 個過，0 個失敗。clippy、`cargo fmt --check`、`sanity.py` 的八項、`protocol_overview.py --check` 過。
+- **情境**：名稱有 `external-protocol` 的三份、`javascript-dialogs`、`popup-blocker`、`storage-access`、`link-tabs`、`clipboard`、`permissions`、`demo-` 開頭的，共 27 輪都過；`external-protocol` 到 `clipboard` 的 8 輪加 `--window` 也過，截圖看過。`demo-script` 第一次失敗：它列的按鈕少了 `main` 上先加的五個，`main` 自己也過不了，補上了。
+- **WPT**：`the-iframe-element/`、`unsafe-hashes/`、`form-action/`、`clipboard-apis/`、`navigating-across-documents/`、`the-window-object/` 都和預期一樣；`fetch/api/redirect/` 多過一項，就是第 3 階段記的 `redirect-keepalive`。wdspec 的 `dismiss_alert`、`accept_alert`、`get_alert_text`、`send_alert_text` 都過。
+- **`test.py boundary`**：84 個裡 83 個和預期一樣，`--explore 20` 的 20 個新 seed 都過。`filtered-elements` 預期不過、現在會過（3 秒，連跑三次都是）：`main` 的 `6d40951c4` 升級 Vello 之後，小的 filter 快了幾十倍，和這份無關。預期改成過。
+- **沒有做的**：移過來之後沒有在 macOS 上編過或跑過；`crates/shell/Cargo.toml` 的 macOS 依賴是兩邊合起來的，要在那裡確認。
+
 ### 手動試：macOS 上真的把程式開起來（2026-12-28，Apple M4）
 
 使用者在真的視窗裡試，五步都和預期一樣，沒有改程式。用的是另外一份 profile（`--user-data-dir`）。前三步在 `about:demo#ask-alert`；後兩步要有網站，用本機一個小 server 的頁面（`http://localhost:8276/`）。
