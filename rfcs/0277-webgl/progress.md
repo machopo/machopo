@@ -886,7 +886,7 @@ release、headless，輪流各 12 次的中位數，第一個畫面：
 | GPU process 的 sandbox 不給問有幾顆 CPU（`hw.ncpu`）。ANGLE 照那個數字開編 shader 的 thread，問不到是 0，一條都不開，工作卻照排 | Khronos 的 `khr-parallel-shader-compile` 沒有回答 | 用 `KHR_parallel_shader_compile` 的網頁（three.js 會用）停住，25 到 50 秒後 watchdog 換掉 GPU process，context 不見。Linux 的兩個驅動都沒有這個擴充，所以沒看到 | profile 多放行 `hw.ncpu`（Chromium 的也放行） |
 | 交出去的圖，GPU 還沒畫就說畫完了：Viz 等 ANGLE 是直接對 Metal 的 queue 說的，wgpu 不知道，它自己的又都做完了 | `viz` 的 `what_is_presented_is_on_the_way_till_the_gpu_has_drawn_it`，每次都沒過 | 沒有東西擋住畫得比 GPU 快的 worker，GPU 上越排越多 | 等的後面多交一個空的給 wgpu。Windows 的寫法一樣，一起改了，**還沒有在那裡跑過** |
 | 不見了的 context 的 fence 永遠不會做完：ANGLE 不再替它送出任何東西，而 Metal 的 fence 只記在還沒送的那一批裡 | `gl_angle` 的 `the_gpu_begins_with_what_is_submitted` 停在 30 秒 | 不會碰到：`viz` 馬上丟掉那種 fence | context 已經不見時不給 fence |
-| 每個 frame 把 60 fps 的影片變成 texture，有的連著拿到兩次、有的拿不到：挑的是「主執行緒開始做這個 frame 時加一個間隔」該出現的那一張，那個時刻每次早晚幾 ms。每個平台都一樣 | 看真的影片（下面） | `texImage2D`、`drawImage` 拿到的影片一頓一頓。頁面上的 `<video>` 沒事，那是 Viz 照螢幕更新的時刻挑的 | `BeginFrame` 說這個 frame 什麼時候看得到，照它挑（Chromium 的 `BeginFrameArgs` 也帶著時刻） |
+| 每個 frame 把 60 fps 的影片變成 texture，有的連著拿到兩次、有的拿不到：挑的是「主執行緒開始做這個 frame 時加一個間隔」該出現的那一張，那個時刻每次早晚幾 ms。每個平台都一樣 | 看真的影片（下面） | `texImage2D`、`drawImage` 拿到的影片一頓一頓：在視窗裡是網頁同時有別的工作時，沒有視窗時一直都會（那時 frame 開始的時刻本來就晃）。頁面上的 `<video>` 沒事，那是 Viz 照螢幕更新的時刻挑的 | `BeginFrame` 說這個 frame 什麼時候看得到，照它挑（Chromium 的 `BeginFrameArgs` 也帶著時刻） |
 | 測試用的 `HeldQueue` 不能交給別的 thread | `viz` 的測試編不過 | 只有測試 | 說明為什麼可以（`viz_platform` 的 `soundness.md`） |
 
 **測試**（debug，修好之後）：`gl_angle` 85 個、`viz_platform` 49 個、`viz` 462 個（WebGL 的 128 個）、`webgl` 173 個、`browser` 的 WebGL 12 個、`shell` 的 WebGL 和 GPU process 的 sandbox 31 個，全部通過。修好之前沒過的只有表裡那幾個。fence、共用 texture 和影片的測試另外各重跑 8 到 40 次，都過。
@@ -913,9 +913,9 @@ release、headless，輪流各 12 次的中位數，第一個畫面：
 - Chrome 的 WebGL 2 整套過 2,857 頁，`basic_types_separate_triangles` 在電腦忙的時候 30 秒沒有回應，單獨重跑 8 秒就過。
 - 用 Chrome 跑時 macOS 會跳出要鑰匙圈的對話框，沒有人回答就每一頁都停住：`test.py webgl --browser chrome` 現在給它假的鑰匙圈。
 
-**情境**：`test.py scenarios webgl` 的 4 次都過。`--window` 還沒有跑：螢幕鎖著、關著，macOS 這時不畫視窗。
+**情境**：`test.py scenarios webgl` 的 4 次都過；`--window` 的 2 個（`webgl`、`demo-webgl`）也過，截圖看過。螢幕鎖著、關著時 macOS 不畫視窗，`--window` 要等解鎖才能跑。
 
-**真的影片**（headless；1080p60 的 H.264，20 秒，每張畫著自己的號碼；每個 frame `texImage2D(video)` 再畫滿 1920×1080 的 canvas，用 `readPixels` 進 buffer 讀回號碼。讀得到的有 1,193 到 1,195 張；`perf` 和 debug 的都有，看到的一樣）：
+**真的影片，沒有視窗**（1080p60 的 H.264，20 秒，每張畫著自己的號碼；每個 frame `texImage2D(video)` 再畫滿 1920×1080 的 canvas，用 `readPixels` 進 buffer 讀回號碼。讀得到的有 1,193 到 1,195 張；`perf` 和 debug 的都有，看到的一樣）：
 
 | | 看到幾張 | 連著兩個 frame 同一張 | `texImage2D` 中位數／最多（ms） |
 | --- | --- | --- | --- |
@@ -927,7 +927,19 @@ release、headless，輪流各 12 次的中位數，第一個畫面：
 
 - 都是每秒 60 個 frame，解碼器沒有丟。少的那一張是一次 35 ms 的 frame。
 - 不讀號碼的，修好之前有一次 176 ms 的停頓，不知道為什麼；修好之後跑三次，最長的 frame 是 23 ms。
-- **真的視窗裡還沒有看過**：螢幕鎖著、關著，這時 macOS 不畫視窗（Chrome 也量不出來）。螢幕自己的更新率不剛好是 60 時，影片的時間會慢慢滑過更新的時刻；頁面拿到的沒有 Viz 挑圖時的那 1 ms 偏移，滑過的那一下可能重複或跳過幾張。
+
+**真的影片，在視窗裡**（同一頁，60 Hz 的螢幕）：不頓。整段播一次的，`perf` 兩次、debug 三次：每秒 60 個 frame，1,195 張都看到（一次因為有一個 33 ms 的 frame 少兩張）；Chrome 兩次也都看到。這樣修好之前也一樣（debug 4 次都沒有少），因為網頁沒有別的事時，frame 開始的時刻在視窗裡很平均。
+
+跳不跳要看影片的時間和螢幕更新差多少，播一次只碰到一種。所以另外從頭播 12 輪、每輪晚一點開始、各看 2.8 秒（共約 1,643 張），網頁同時做別的事（每 0 到 12 ms 來一個 0 到 8 ms 的工作）：
+
+| | 沒看到的張數 | 有跳的輪數（12 輪裡） |
+| --- | --- | --- |
+| 修好之前（2 次） | 58、117 | 7、6 |
+| 修好之後（2 次） | 0、0 | 0、0 |
+| Chrome 160（1 次） | 390 | 12 |
+
+- 網頁閒著時，修好前後都是 0（各 1 次）。
+- 還是可能跳：影片的時間慢慢滑過螢幕更新的時刻時，頁面拿到的沒有 Viz 挑圖時的那 1 ms 偏移。修好之後、網頁忙著時整段播兩次，有一次少 9 張（共 1,194 張），應該就是這個（`docs/limitations.md`）。
 
 **隨機的**：`webgl::any_commands` 用新的 seed 跑了 4,740 頁。第一次跑到第 840 頁左右時有一頁的 context 不見：transform feedback 進行中，`drawArrays` 的 `first` 是 19 億，ANGLE 的 Metal 後端算出來的寫入位置放不進 32 位元，說 `OUT_OF_MEMORY`，context 就沒了。Chrome 在這台上也一樣。測試在 macOS 上改成不給那麼大的 `first`，也寫進 `docs/limitations.md`。
 
