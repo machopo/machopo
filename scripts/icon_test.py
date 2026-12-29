@@ -60,21 +60,39 @@ class Drawing(unittest.TestCase):
     def test_what_is_where(self):
         drawn = icon.draw(64)
         self.assertEqual(at(drawn, 64, 0, 0)[3], 0, "the corner is clear")
-        self.assertEqual(at(drawn, 64, 32, 5), (*icon.BACKGROUND, 255))
-        self.assertEqual(at(drawn, 64, 17, 40), (*icon.LETTER_COLOR, 255), "the M's left leg")
-        self.assertEqual(at(drawn, 64, 32, 38), (*icon.LETTER_COLOR, 255), "where its middle meets")
-        self.assertEqual(at(drawn, 64, 32, 20), (*icon.BACKGROUND, 255), "between its shoulders")
+        self.assertEqual(at(drawn, 64, 32, 4), (*icon.BACKGROUND, 255), "the rounded-square backdrop")
+        self.assertEqual(at(drawn, 64, 26, 17), (*icon.WAVE_FOAM_COLOR, 255), "the wave's white foam crest")
+        self.assertEqual(at(drawn, 64, 27, 11), (*icon.WAVE_OUTLINE_COLOR, 255), "the wave's dark-blue outline")
+        self.assertEqual(at(drawn, 64, 32, 24), (*icon.WAVE_GRADIENT_STOPS[0][1], 255), "the bright cyan upper body")
+        self.assertEqual(at(drawn, 64, 47, 49), (*icon.WAVE_GRADIENT_STOPS[-1][1], 255), "the deep-blue lower base")
+        # Mid-body sits between the lightest and darkest radial-gradient stops.
+        mid = at(drawn, 64, 30, 41)
+        self.assertEqual(mid[3], 255)
+        self.assertLess(icon.WAVE_GRADIENT_STOPS[-1][1][1], mid[1])
+        self.assertLess(mid[1], icon.WAVE_GRADIENT_STOPS[0][1][1])
 
-    def test_it_is_the_same_from_both_sides(self):
+    def test_rounded_square_alpha_is_symmetric(self):
         drawn = icon.draw(32)
         for y in range(32):
-            row = [at(drawn, 32, x, y) for x in range(32)]
-            self.assertEqual(row, row[::-1])
+            alphas = [at(drawn, 32, x, y)[3] for x in range(32)]
+            self.assertEqual(alphas, alphas[::-1])
+        for x in range(32):
+            alphas = [at(drawn, 32, x, y)[3] for y in range(32)]
+            self.assertEqual(alphas, alphas[::-1])
 
     def test_macs_margin(self):
         drawn = icon.draw(128, icon.MAC_FILL)
         self.assertEqual(at(drawn, 128, 64, 11)[3], 0)
         self.assertEqual(at(drawn, 128, 64, 14)[3], 255)
+
+    def test_smooth_cubic_reflects_previous_control_point(self):
+        smooth = icon._parse_path("M0,0 C10,20 30,40 50,50 S90,20 100,0")
+        explicit = icon._parse_path("M0,0 C10,20 30,40 50,50 C70,60 90,20 100,0")
+        self.assertEqual(smooth, explicit)
+
+    def test_unsupported_svg_command_raises(self):
+        with self.assertRaises(ValueError):
+            icon._parse_path("M0,0 A10,10 0 0 0 10,10")
 
 
 class Files(unittest.TestCase):
@@ -91,6 +109,11 @@ class Files(unittest.TestCase):
     def test_svg(self):
         committed, written = self.both("machopo.svg")
         self.assertEqual(committed, written)
+        text = committed.decode("utf-8")
+        self.assertIn("radialGradient", text)
+        self.assertIn(icon.WAVE_BODY_PATH, text)
+        self.assertIn(icon.WAVE_OUTLINE_PATH, text)
+        self.assertIn(icon.WAVE_FOAM_PATH, text)
 
     def test_png(self):
         for png in self.both("machopo.png"):
@@ -109,8 +132,8 @@ class Files(unittest.TestCase):
         self.assertEqual((header, width, height, depth), (40, size, size * 2, 32))
         self.assertEqual(len(image), 40 + size * size * 4 + (size + 31) // 32 * 4 * size)
         drawn = icon.draw(size)
-        # From the bottom up, blue first: the M is no more the same upside
-        # down than orange is with its red for its blue.
+        # From the bottom up, blue first: the wave is neither vertically
+        # symmetric nor invariant under red/blue channel swaps.
         for y in range(size):
             for x in range(size):
                 blue, green, red, alpha = image[40 + (y * size + x) * 4:44 + (y * size + x) * 4]

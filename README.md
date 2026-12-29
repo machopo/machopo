@@ -106,8 +106,9 @@ scripts (`crates/dom_wasm/wit/machopo-dom.wit`). The FFmpeg it links is
 under the LGPL 2.1 or later. Files copied from other
 projects keep their licenses: `crates/dom/fixed_names.txt` is from
 web_atoms (`MIT OR Apache-2.0`); `CODE_OF_CONDUCT.md` is adapted from the
-Contributor Covenant (CC BY-SA 4.0); the fonts and pages used in tests are
-listed in `resources/test_fonts/README.md` and `tests/sites/README.md`.
+Contributor Covenant (CC BY-SA 4.0); the icon, fonts and pages used in
+machopo and its tests are listed in `resources/icon/README.md`,
+`resources/test_fonts/README.md` and `tests/sites/README.md`.
 
 [ci-badge]: https://img.shields.io/github/actions/workflow/status/machopo/machopo/ci.yml?branch=main&label=CI
 [ci-url]: https://github.com/machopo/machopo/actions/workflows/ci.yml

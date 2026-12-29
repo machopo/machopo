@@ -235,6 +235,7 @@ def write(target: str, folder: Path) -> None:
         "Rust-standard-library.html": read(library) + "\n",
         "V8.txt": v8(),
         "Lato-font.txt": read(ROOT / "resources" / "test_fonts" / "Lato-OFL.txt") + "\n",
+        "Noto-Emoji-icon.txt": read(ROOT / "resources" / "icon" / "Noto-Emoji-OFL.txt") + "\n",
     }
     folder.mkdir(parents=True, exist_ok=True)
     for name, text in texts.items():
