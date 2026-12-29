@@ -248,6 +248,8 @@ class Browser:
         gpu = ["--ignore-gpu-blocklist", "--use-angle=vulkan", "--enable-features=Vulkan"]
         return common.ChromePipe([
             "--headless=new", f"--user-data-dir={self.profile.name}", "--no-first-run", "--no-default-browser-check",
+            # On macOS it asks the user for its keychain otherwise, and waits.
+            "--use-mock-keychain",
             f"--window-size={common.WINDOW[0]},{common.WINDOW[1]}", "--disable-accelerated-video-decode",
             *(gpu if sys.platform.startswith("linux") else []), "about:blank"])
 
