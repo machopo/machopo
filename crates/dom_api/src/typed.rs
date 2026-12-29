@@ -5765,9 +5765,16 @@ impl RetType for EnforcedU64 {
 pub enum OffscreenContextId {
     TwoD,
     BitmapRenderer,
-    WebGl,
-    WebGl2,
+    WebGl(WebGlVersion),
     WebGpu,
+}
+
+impl<'gc> Root<'gc> for OffscreenContextId {
+    type Rooted = Self;
+
+    fn root(self, _: &ApiCx<'_, 'gc>) -> Self {
+        self
+    }
 }
 
 /// WebIDL `[EnforceRange] unsigned long` dictionary member
@@ -5825,8 +5832,8 @@ impl ArgType for OffscreenRenderingContextId {
         match op.str_param(taken) {
             "2d" => Ok(OffscreenContextId::TwoD),
             "bitmaprenderer" => Ok(OffscreenContextId::BitmapRenderer),
-            "webgl" => Ok(OffscreenContextId::WebGl),
-            "webgl2" => Ok(OffscreenContextId::WebGl2),
+            "webgl" => Ok(OffscreenContextId::WebGl(WebGlVersion::One)),
+            "webgl2" => Ok(OffscreenContextId::WebGl(WebGlVersion::Two)),
             "webgpu" => Ok(OffscreenContextId::WebGpu),
             other => Err(ApiError::type_error(format!(
                 "Failed to execute 'getContext' on 'OffscreenCanvas': The provided value '{other}' is not a valid enum value of type OffscreenRenderingContextId."
@@ -9265,12 +9272,15 @@ pub struct OffscreenRenderingContext;
 pub enum OffscreenRenderingContextRet<'gc> {
     TwoD(Gc<'gc, dom::OffscreenCanvasRenderingContext2d>),
     BitmapRenderer(Gc<'gc, dom::ImageBitmapRenderingContext>),
+    WebGl(Gc<'gc, dom::WebGlRenderingContext>),
 }
 
 impl RetType for Option<OffscreenRenderingContext> {
     const DESC: TypeDesc = TypeDesc::NullableUnion(&[
         "OffscreenCanvasRenderingContext2D",
         "ImageBitmapRenderingContext",
+        "WebGLRenderingContext",
+        "WebGL2RenderingContext",
     ]);
     type Ret<'gc> = Option<OffscreenRenderingContextRet<'gc>>;
     pending!(PendingObject, finish_object);
@@ -9287,6 +9297,9 @@ impl RetType for Option<OffscreenRenderingContext> {
             Some(OffscreenRenderingContextRet::BitmapRenderer(ctx)) => {
                 op.ret_object(cx, ObjectRef::ImageBitmapRenderingContext(ctx))
             }
+            Some(OffscreenRenderingContextRet::WebGl(ctx)) => {
+                op.ret_object(cx, ObjectRef::WebGlRenderingContext(ctx))
+            }
             None => {
                 op.ret_null();
                 None
@@ -9295,12 +9308,21 @@ impl RetType for Option<OffscreenRenderingContext> {
     }
 }
 
-/// `(HTMLCanvasElement or OffscreenCanvas)` (`ImageBitmapRenderingContext.canvas`).
-pub struct BitmapRendererOwner;
+/// What `OffscreenCanvas.getContext()` gives that may call script: a WebGL context.
+impl<'gc> Unroot<'gc, Option<OffscreenRenderingContextRet<'gc>>>
+    for Option<Persistent<dom::WebGlRenderingContext>>
+{
+    fn unroot(self, cx: &ApiCx<'_, 'gc>) -> Option<OffscreenRenderingContextRet<'gc>> {
+        self.map(|context| OffscreenRenderingContextRet::WebGl(context.get(cx.gc)))
+    }
+}
 
-impl RetType for BitmapRendererOwner {
+/// `(HTMLCanvasElement or OffscreenCanvas)`: the `canvas` of a context that either may have.
+pub struct AnyCanvas;
+
+impl RetType for AnyCanvas {
     const DESC: TypeDesc = TypeDesc::Union(&["HTMLCanvasElement", "OffscreenCanvas"]);
-    type Ret<'gc> = dom::BitmapRendererCanvas<'gc>;
+    type Ret<'gc> = dom::CanvasHost<'gc>;
     pending!(PendingObject, finish_object);
 
     fn give<'gc, O: OpFront>(
@@ -9308,12 +9330,11 @@ impl RetType for BitmapRendererOwner {
         cx: &ApiCx<'_, 'gc>,
         value: Self::Ret<'gc>,
     ) -> Self::Pending<O> {
-        match value {
-            dom::BitmapRendererCanvas::Html(node) => op.ret_object(cx, ObjectRef::Node(node)),
-            dom::BitmapRendererCanvas::Offscreen(target) => {
-                op.ret_object(cx, ObjectRef::EventTarget(target))
-            }
-        }
+        let canvas = match value {
+            dom::CanvasHost::Html(canvas) => ObjectRef::Node(canvas),
+            dom::CanvasHost::Offscreen(canvas) => ObjectRef::EventTarget(canvas),
+        };
+        op.ret_object(cx, canvas)
     }
 }
 

@@ -10,6 +10,7 @@ mod feedback;
 mod framebuffers;
 mod local_storage;
 mod loss;
+mod offscreen;
 mod programs;
 mod sources;
 mod textures;
@@ -303,13 +304,14 @@ impl Gpu for Fake {
 
 /// A frame's layout that styles nothing, and has a GPU process or none.
 struct Layout {
-    document: dom::NodeId,
+    /// None for a worker.
+    document: Option<dom::NodeId>,
     gpu: Option<Fake>,
 }
 
 impl dom_api::FrameLayout for Layout {
     fn shows(&mut self, document: dom::NodeId) -> bool {
-        document == self.document
+        Some(document) == self.document
     }
     fn update_style_and_layout(&mut self, _: &dom::Cx<'_, '_>) {}
     fn element_box(&self, _: dom::NodeId) -> Option<gfx::ElementBox> {
@@ -344,7 +346,6 @@ impl dom_api::FrameLayout for Layout {
     }
     fn create_webgl_context(
         &mut self,
-        _: dom::NodeId,
         wanted: Wanted,
     ) -> Result<(Box<dyn Gpu>, Created), NoContext> {
         let gpu = self.gpu.clone().ok_or(NoContext::NoGpu)?;
@@ -436,8 +437,29 @@ type Shown = Option<(u64, u32, u32)>;
 
 struct Page {
     engine: crate::TestEngine,
-    document: dom::NodeId,
     gpu: Fake,
+}
+
+/// Reports `source`'s completion value as a string, or what it throws, `!` first.
+fn reporting(source: &str) -> String {
+    format!(
+        "testRunner.reportHarnessResults((() => {{ try {{ return String((0, eval)({source:?})); }} \
+         catch (e) {{ return '!' + e; }} }})())"
+    )
+}
+
+fn script(source: &str) -> ClassicScript<'_> {
+    ClassicScript {
+        source,
+        url: "https://example.test/",
+        base_url: None,
+        line: 1,
+        muted: false,
+        use_credentials: false,
+        referrer_policy: dom::ReferrerPolicy::Default,
+        nonce: "",
+        parser_inserted: false,
+    }
 }
 
 impl Page {
@@ -451,14 +473,10 @@ impl Page {
         drop(document);
         let gpu = Fake::default();
         engine.set_layout(Box::new(Layout {
-            document: id,
+            document: Some(id),
             gpu: has_gpu.then(|| gpu.clone()),
         }));
-        let mut page = Self {
-            engine,
-            document: id,
-            gpu,
-        };
+        let mut page = Self { engine, gpu };
         page.eval("var canvas = () => document.createElement('canvas'); 0");
         page
     }
@@ -480,24 +498,9 @@ impl Page {
     /// `source`'s completion value as a string, or what it throws, `!` first. It is a
     /// task.
     fn eval(&mut self, source: &str) -> String {
-        let source = format!(
-            "testRunner.reportHarnessResults((() => {{ try {{ return String((0, eval)({source:?})); }} \
-             catch (e) {{ return '!' + e; }} }})())"
-        );
-        self.engine.run_classic_script(
-            self.engine.top_frame(),
-            &ClassicScript {
-                source: &source,
-                url: "https://example.test/",
-                base_url: None,
-                line: 1,
-                muted: false,
-                use_credentials: false,
-                referrer_policy: dom::ReferrerPolicy::Default,
-                nonce: "",
-                parser_inserted: false,
-            },
-        );
+        let frame = self.engine.top_frame();
+        self.engine
+            .run_classic_script(frame, &script(&reporting(source)));
         self.engine.perform_microtask_checkpoint();
         self.engine.send_webgl_commands();
         self.engine.take_harness_results().expect("reported")

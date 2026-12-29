@@ -153,6 +153,22 @@ A 的兩個地方要小心：
 - **WebKit**：main thread 等同步訊息的回答，15 秒沒有回答就當 GPU process 沒反應（`WebProcess::gpuProcessTimeoutDuration`）。
 - 不想停住的網頁有辦法：用 `KHR_parallel_shader_compile` 問「編好了沒」，好了才畫。
 
+### worker 的圖怎麼到畫面上
+
+網頁用 `transferControlToOffscreen()` 把 `<canvas>` 交給 worker 之後，圖是 worker 那邊畫的，位置和大小還是頁面決定的。
+
+| | A. 經過 main thread | B. 直接到 Viz，像影片 | C. 自己一個 frame sink，像 iframe |
+| --- | --- | --- | --- |
+| main thread 忙著時 | 動畫停住 | 照走 | 照走 |
+| canvas 換大小 | 排版和圖一起換 | 排版等 main thread，圖先換 | 同左 |
+| 要新做什麼 | 最少，2D 的已經這樣 | Viz 記得每個 context 最新的一張；layer 說的是 context | 每個 canvas 登記一個 frame sink、自己交 frame、換大小時換 surface |
+| 誰這樣做 | 沒有 | Firefox、WebKit | Chromium |
+
+- **Chromium**：worker 裡的 `CanvasResourceDispatcher` 自己向 Viz 交 `CompositorFrame`；沒畫好的有兩個（`kMaxPendingCompositorFrames`）時不叫 worker 畫下一個。
+- **Firefox**：`OffscreenCanvasDisplayHelper` 把圖交給 `ImageBridge`，和 `<video>` 同一條 thread、同一種 layer；在 GPU process 裡由 `RemoteTextureMap` 記得每個擁有者最新的一張。
+- **WebKit**：canvas 的 layer 有一個可以從別的 thread 換內容的把手（`GraphicsLayerAsyncContentsDisplayDelegate`），worker 直接換。
+- B 不用再開一條路：WebGL 的 thread 本來就在 GPU process 裡，知道哪一張畫好了，也已經會叫醒 Viz。
+
 ## 數量的上限和壞的網站
 
 | | Chromium | Firefox | WebKit |

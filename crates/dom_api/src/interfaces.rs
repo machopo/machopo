@@ -20,8 +20,8 @@ use crate::storage_manager::PromiseOfStorageEstimate;
 use crate::typed::{
     AbortReason, AbortSignalObject, AbortSignals, AllCollectionObject, AllowSharedBufferSource,
     AllowSharedUint8Array, AlwaysNull, AnimationEventObject, AnimationObject, AnimationOptions,
-    AnimationPlaybackEventObject, Any, AnyArg, AnyOrNull, AnyOrUndefined, AnyWebGlExtension,
-    ArrayView, AttributeQualifiedName, BitmapRendererOwner, BlobCallback, BlobOrMediaSource,
+    AnimationPlaybackEventObject, Any, AnyArg, AnyCanvas, AnyOrNull, AnyOrUndefined,
+    AnyWebGlExtension, ArrayView, AttributeQualifiedName, BlobCallback, BlobOrMediaSource,
     BlobParts, BodyMember, BodyPromiseArrayBuffer, BodyPromiseBlob, BodyPromiseFormData,
     BodyPromiseJson, BodyPromiseString, BodyPromiseUint8Array, BroadcastChannelObject,
     BroadcastMessage, BufferDataOrSize, BufferSource, ByteString, CanvasImageSource,
@@ -5618,6 +5618,8 @@ crate::declare! {
         constructor(width: EnforcedU64, height: EnforcedU64) = canvas::construct_offscreen;
         attribute width: EnforcedU64, get = canvas::offscreen_width, set = canvas::set_offscreen_width;
         attribute height: EnforcedU64, get = canvas::offscreen_height, set = canvas::set_offscreen_height;
+        #[calls_script]
+        #[first(canvas::offscreen_get_context_first)]
         method getContext(
             contextId: OffscreenRenderingContextId,
             options?: OffscreenContextOptions,
@@ -5863,7 +5865,7 @@ crate::declare! {
     // lightweight canvas context displaying transferred `ImageBitmap` frames.
     #[exposed(Window, Worker)]
     interface ImageBitmapRenderingContext [type = dom::ImageBitmapRenderingContext] {
-        attribute canvas: BitmapRendererOwner, get = canvas::bitmap_renderer_canvas;
+        attribute canvas: AnyCanvas, get = canvas::bitmap_renderer_canvas;
         method transferFromImageBitmap(bitmap: NullableImageBitmap) =
             canvas::bitmap_renderer_transfer_from_image_bitmap;
     }
@@ -6168,7 +6170,7 @@ crate::declare! {
         const UNPACK_COLORSPACE_CONVERSION_WEBGL: u32 = 0x9243;
         const BROWSER_DEFAULT_WEBGL: u32 = 0x9244;
 
-        attribute canvas: HTMLCanvasElement, get = webgl::canvas;
+        attribute canvas: AnyCanvas, get = webgl::canvas;
         attribute drawingBufferWidth: i32, get = webgl::drawing_buffer_width;
         attribute drawingBufferHeight: i32, get = webgl::drawing_buffer_height;
         attribute drawingBufferColorSpace: DomString,

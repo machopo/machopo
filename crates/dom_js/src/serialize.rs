@@ -1660,7 +1660,8 @@ pub(crate) fn serialize_message<'s>(
                         Some(("DataCloneError", "is already detached"))
                     }
                     dom::OffscreenCanvasMode::Context2d
-                    | dom::OffscreenCanvasMode::BitmapRenderer => {
+                    | dom::OffscreenCanvasMode::BitmapRenderer
+                    | dom::OffscreenCanvasMode::WebGl => {
                         Some(("InvalidStateError", "already has a rendering context"))
                     }
                 }

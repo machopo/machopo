@@ -68,6 +68,7 @@ use crate::crypto_worker::CryptoWorker;
 use crate::render_thread::SystemFontSource;
 use crate::resource_timing::{AskedResource, LoadEnd, LoadTimings};
 use crate::task_queue::MainThreadScheduler;
+use crate::webgl::WebGlOfThread;
 
 /// Font source configuration shared cheaply across worker threads in a
 /// renderer process for lazy `OffscreenCanvas` 2D text shaping.
@@ -95,6 +96,8 @@ struct WorkerCanvasLayout {
     scheduler: Arc<MainThreadScheduler>,
     raster_cache: Option<raster::RasterCache>,
     text: Option<Option<layout::TextContext>>,
+    /// What it draws WebGL with, if there is a GPU process.
+    webgl: Option<WebGlOfThread>,
 }
 
 impl WorkerCanvasLayout {
@@ -102,6 +105,7 @@ impl WorkerCanvasLayout {
         fonts: WorkerFonts,
         to_browser: BrowserSender,
         scheduler: Arc<MainThreadScheduler>,
+        webgl: Option<WebGlOfThread>,
     ) -> Self {
         Self {
             fonts,
@@ -109,6 +113,7 @@ impl WorkerCanvasLayout {
             scheduler,
             raster_cache: None,
             text: None,
+            webgl,
         }
     }
 }
@@ -207,6 +212,23 @@ impl dom_api::FrameLayout for WorkerCanvasLayout {
         Some(shaped)
     }
 
+    fn image_bitmap(
+        &mut self,
+        source: canvas::bitmap::ImageBitmapSourceData,
+        options: canvas::bitmap::ImageBitmapOptions,
+    ) -> Option<canvas::bitmap::ImageBitmapData> {
+        crate::canvas_encoder::build_image_bitmap(source, options)
+    }
+
+    fn create_webgl_context(
+        &mut self,
+        wanted: webgl::Wanted,
+    ) -> Result<(Box<dyn webgl::Gpu>, webgl::Created), webgl::NoContext> {
+        let webgl = self.webgl.as_ref();
+        let (context, created) = webgl.ok_or(webgl::NoContext::NoGpu)?.create(wanted)?;
+        Ok((Box::new(context), created))
+    }
+
     fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
         self
     }
@@ -273,6 +295,9 @@ pub(crate) enum WorkerTask {
     /// From the owning local root's compositor `ProxyImpl`: a `BeginFrame`
     /// tick carrying the compositor-captured instant shared across observers.
     BeginFrame { frame_time: std::time::Instant },
+    /// From the IO thread, or whoever draws WebGL: a context of the worker's is lost, or
+    /// there may be room for one (`WorkerEngine::webgl_news`).
+    WebGlNews,
     /// What the worker it made numbered `id` sends its `Worker`. Boxed, as
     /// `Browser`.
     Child { id: u64, event: Box<WorkerEvent> },
@@ -318,6 +343,7 @@ impl WorkerTask {
             | Self::ImageBitmapReady { .. }
             | Self::CryptoReady { .. }
             | Self::BeginFrame { .. }
+            | Self::WebGlNews
             | Self::PlatformTasks(dom_api::PlatformTaskPriority::Normal) => WorkerQueue::Internal,
             Self::PlatformTasks(dom_api::PlatformTaskPriority::Low) => {
                 WorkerQueue::LowPriorityPlatform
@@ -2931,6 +2957,15 @@ fn setup_worker_engine(
     Arc<crate::task_queue::PlatformTasksPosted>,
 ) {
     let mut engine = make(settings, kind);
+    let webgl = scheduler.webgl().map(|webgl| {
+        let tasks = Arc::downgrade(tasks);
+        webgl.of_worker(Arc::new(move || {
+            if let Some(tasks) = tasks.upgrade() {
+                post_task(&tasks, WorkerTask::WebGlNews);
+            }
+        }))
+    });
+    let waits = webgl.as_ref().map(WebGlOfThread::waits);
     let platform_posted = Arc::new(crate::task_queue::PlatformTasksPosted::default());
     let weak_tasks = Arc::downgrade(tasks);
     engine.bind_hosts(dom_api::WorkerHostBundle {
@@ -2966,13 +3001,19 @@ fn setup_worker_engine(
             ..Default::default()
         },
         canvas_layout: Some(Box::new(WorkerCanvasLayout::new(
-            fonts, to_browser, scheduler,
+            fonts, to_browser, scheduler, webgl,
         ))),
     });
+    let script = engine.terminator();
     *shared
         .terminator
         .lock()
-        .unwrap_or_else(PoisonError::into_inner) = Some(engine.terminator());
+        .unwrap_or_else(PoisonError::into_inner) = Some(Box::new(move || {
+        script();
+        if let Some(waits) = &waits {
+            waits.end();
+        }
+    }));
     (engine, platform_posted)
 }
 
@@ -3273,6 +3314,7 @@ impl WorkerRuntime {
                 // updates cannot be stranded.
                 engine.flush_dirty_placeholders();
             }
+            engine.send_webgl_commands();
             let wanted = |queue| ran || queue != WorkerQueue::Owner;
             // A task of the DOM's due a while ago with nothing in the scheduler
             // for it never runs (its token was lost), and nothing else says
@@ -3328,6 +3370,7 @@ impl WorkerRuntime {
                         sub.finish_frame(engine.has_animation_frames());
                     }
                 }
+                WorkerTask::WebGlNews => engine.webgl_news(),
                 WorkerTask::PlatformTasks(priority) => {
                     platform_posted.of(priority).store(false, Ordering::Release);
                     engine.run_platform_tasks(priority);
@@ -4094,8 +4137,15 @@ mod tests {
     /// beside what it does.
     macro_rules! idle_engine {
         () => {
+            idle_engine!(but_hosts_and_script);
+
             fn bind_hosts(&mut self, _: dom_api::WorkerHostBundle) {}
 
+            fn run_classic_script(&mut self, _: &ClassicScript<'_>) -> ScriptRunOutcome {
+                ScriptRunOutcome::Ran
+            }
+        };
+        (but_hosts_and_script) => {
             fn teardown(&mut self) {}
 
             fn create_global(
@@ -4103,10 +4153,6 @@ mod tests {
                 _: dom_api::WorkerGlobalParams,
                 _: Box<dyn dom_api::WorkerGlobalHost>,
             ) {
-            }
-
-            fn run_classic_script(&mut self, _: &ClassicScript<'_>) -> ScriptRunOutcome {
-                ScriptRunOutcome::Ran
             }
 
             fn post_message(&mut self, _: dom::SerializedMessage) {}
@@ -4276,6 +4322,189 @@ mod tests {
         });
         workers.terminate_all();
         assert!(ENGINE_GONE.load(Ordering::Acquire));
+    }
+
+    /// A shared worker to start, whose script is `body`.
+    fn make_shared_init(
+        token: SharedWorkerToken,
+        req_id: u64,
+        body: &'static [u8],
+    ) -> SharedWorkerInit {
+        SharedWorkerInit {
+            worker: token,
+            browser_request_id: req_id,
+            request_url: "data:text/javascript,1".to_owned(),
+            name: String::new(),
+            origin: "https://example.test".to_owned(),
+            owner_origin: "https://example.test".to_owned(),
+            opaque: false,
+            module: false,
+            credentials: protocol::network::CredentialsMode::SameOrigin,
+            result: Ok(protocol::network::ResourceResponse {
+                head: protocol::network::ResponseHead {
+                    url: "data:text/javascript,1".to_owned(),
+                    ..*crate::body_collector::tests::head(&[])
+                },
+                encoded_body_length: u64::try_from(body.len()).unwrap(),
+                body: protocol::BigBuffer::from(body),
+            }),
+            body_pipe: None,
+            cross_origin_isolated: false,
+            is_secure_context: true,
+            prohibits_mixed_security_contexts: true,
+            insecure_requests_policy:
+                site::mixed_content::InsecureRequestPolicy::LEAVE_INSECURE_REQUESTS_ALONE,
+            owner_insecure_requests_policy:
+                site::mixed_content::InsecureRequestPolicy::LEAVE_INSECURE_REQUESTS_ALONE,
+            referrer_policy: protocol::network::ReferrerPolicy::Default,
+            owner_referrer_policy: protocol::network::ReferrerPolicy::Default,
+            response_referrer_policy: None,
+            content_security_policies: Default::default(),
+            owner_content_security_policies: Default::default(),
+        }
+    }
+
+    /// Shared workers with `engine`, and what the browser is told of them.
+    fn make_shared_workers(
+        engine: WorkerEngineMake,
+        scheduler: Arc<MainThreadScheduler>,
+    ) -> (
+        SharedWorkers,
+        crossbeam_channel::Receiver<protocol::renderer::Routed<RendererHostMsg>>,
+    ) {
+        let (to_browser, from_renderer) = crossbeam_channel::unbounded();
+        let to_browser: protocol::control_channel::BrowserSender = to_browser.into();
+        let workers = SharedWorkers::new(
+            Some(engine),
+            EngineSettings { web_tests: false },
+            Agent::default(),
+            WorkerFonts::new(true, Arc::new(SystemFontSource::None)),
+            Arc::new(CanvasEncoder::new(scheduler.clone())),
+            Arc::new(CryptoWorker::new(scheduler.clone())),
+            Arc::new(crate::blob::RendererBlobTransport::new(
+                to_browser.clone(),
+                scheduler.request_ids(),
+            )),
+            scheduler,
+            to_browser,
+        );
+        (workers, from_renderer)
+    }
+
+    /// Who hears what the engine that draws does.
+    static DRAWS: Mutex<Option<crossbeam_channel::Sender<&str>>> = Mutex::new(None);
+
+    /// An engine whose script makes a WebGL context, and which makes another once there is
+    /// news of it.
+    #[derive(Default)]
+    struct Draws {
+        layout: Option<Box<dyn dom_api::FrameLayout>>,
+        contexts: Vec<Box<dyn webgl::Gpu>>,
+    }
+
+    impl Draws {
+        fn says(what: &'static str) {
+            let draws = DRAWS.lock().unwrap();
+            draws.as_ref().unwrap().send(what).unwrap();
+        }
+
+        fn create(&mut self) {
+            let wanted = webgl::Wanted {
+                version: protocol::webgl::WebGlVersion::One,
+                size: gfx::Size::new(1, 1),
+                buffer: protocol::webgl::DrawingBufferAttributes::default(),
+                may_take_place: true,
+            };
+            let layout = self.layout.as_mut().unwrap();
+            match layout.create_webgl_context(wanted) {
+                Ok((context, _)) => self.contexts.push(context),
+                Err(_) => Self::says("there is none"),
+            }
+        }
+    }
+
+    impl WorkerEngine for Draws {
+        idle_engine!(but_hosts_and_script);
+
+        fn bind_hosts(&mut self, hosts: dom_api::WorkerHostBundle) {
+            // They come in two parts.
+            self.layout = self.layout.take().or(hosts.canvas_layout);
+        }
+
+        fn run_classic_script(&mut self, _: &ClassicScript<'_>) -> ScriptRunOutcome {
+            self.create();
+            Self::says("made");
+            ScriptRunOutcome::Ran
+        }
+
+        fn send_webgl_commands(&mut self) {
+            Self::says("sends");
+        }
+
+        fn webgl_news(&mut self) {
+            Self::says("news");
+            self.create();
+        }
+    }
+
+    /// A GPU process that answers as its test does.
+    struct ToTest(crossbeam_channel::Sender<protocol::webgl::ToWebGl>);
+
+    impl crate::webgl::WebGlChannel for ToTest {
+        fn wait_for_webgl(&self) -> Option<u64> {
+            Some(1)
+        }
+
+        fn send(
+            &self,
+            _: u64,
+            msg: &protocol::webgl::ToWebGl,
+        ) -> Result<(), protocol::control_channel::SendError> {
+            self.0.send(msg.clone()).unwrap();
+            Ok(())
+        }
+    }
+
+    /// What a worker draws goes at the end of its task, and it hears the news of its
+    /// contexts as a task. Whoever stops it doesn't wait for a GPU process that is long to
+    /// answer it.
+    #[test]
+    fn a_worker_draws_with_webgl() {
+        use protocol::webgl::{Answer, Created, FromWebGl, Limits, WebGlClientMsg, WebGlMsg};
+        const LONG: std::time::Duration = std::time::Duration::from_secs(30);
+
+        let (says, said) = crossbeam_channel::unbounded();
+        *DRAWS.lock().unwrap() = Some(says);
+        let (to_gpu, sent) = crossbeam_channel::unbounded();
+        let contexts = crate::webgl::WebGlContexts::new(ToTest(to_gpu));
+        let scheduler = Arc::new(MainThreadScheduler::default());
+        scheduler.set_webgl(contexts.clone());
+        let (mut workers, _to_browser) =
+            make_shared_workers(|_, _| Box::new(Draws::default()), scheduler);
+        workers.create(make_shared_init(SharedWorkerToken([7; 16]), 1, b"1"));
+        let asked = sent.recv_timeout(LONG).unwrap();
+        assert!(matches!(asked.msg, WebGlMsg::Create { .. }));
+        let (context, tell) = (asked.context, |msg| {
+            let context = asked.context;
+            contexts.received(1, FromWebGl { context, msg });
+        });
+        tell(WebGlClientMsg::Answer(Answer::Created(Box::new(Created {
+            limits: Limits::LEAST,
+            extensions: protocol::webgl::Extensions::NONE,
+            webgl_2: None,
+            has_astc_hdr: false,
+            has_coherent_planes: false,
+            is_antialiased: true,
+        }))));
+        let next = || said.recv_timeout(LONG).unwrap();
+        assert_eq!([next(), next()], ["made", "sends"]);
+        tell(WebGlClientMsg::Lost);
+        while next() != "news" {}
+        // Another one, which nobody makes.
+        let asked = sent.recv_timeout(LONG).unwrap();
+        assert!(asked.context != context && matches!(asked.msg, WebGlMsg::Create { .. }));
+        workers.terminate_all();
+        assert_eq!(said.try_iter().next(), Some("there is none"));
     }
 
     /// A shared worker's start is answered once, by what its thread says
@@ -6202,6 +6431,8 @@ mod tests {
     fn worker_runtime_raii_tears_down_on_all_early_exits_and_drains_csp_reports() {
         const TEARDOWN_CHANNEL_ID: u64 = 88;
         const CSP_DRAIN_CHANNEL_ID: u64 = 999;
+        /// What a script says that nothing stopped.
+        const NOT_STOPPED_CHANNEL_ID: u64 = 99;
 
         struct SpyEngine {
             sink: Option<Box<dyn dom::DomSink>>,
@@ -6274,6 +6505,15 @@ mod tests {
                             && std::time::Instant::now() < deadline
                         {
                             std::thread::sleep(std::time::Duration::from_millis(2));
+                        }
+                        if !self.stop_released.load(Ordering::Acquire)
+                            && let Some(sink) = self.sink.as_deref()
+                        {
+                            sink.submit_broadcast_channel(
+                                dom::BroadcastChannelCommand::Unregister {
+                                    channel_id: NOT_STOPPED_CHANNEL_ID,
+                                },
+                            );
                         }
                         ScriptRunOutcome::Ran
                     }
@@ -6359,60 +6599,6 @@ mod tests {
                 .count()
         };
 
-        let make_shared_init = |token, req_id, body: &'static [u8]| SharedWorkerInit {
-            worker: token,
-            browser_request_id: req_id,
-            request_url: "data:text/javascript,1".to_owned(),
-            name: String::new(),
-            origin: "https://example.test".to_owned(),
-            owner_origin: "https://example.test".to_owned(),
-            opaque: false,
-            module: false,
-            credentials: protocol::network::CredentialsMode::SameOrigin,
-            result: Ok(protocol::network::ResourceResponse {
-                head: protocol::network::ResponseHead {
-                    url: "data:text/javascript,1".to_owned(),
-                    ..*crate::body_collector::tests::head(&[])
-                },
-                encoded_body_length: u64::try_from(body.len()).unwrap(),
-                body: protocol::BigBuffer::from(body),
-            }),
-            body_pipe: None,
-            cross_origin_isolated: false,
-            is_secure_context: true,
-            prohibits_mixed_security_contexts: true,
-            insecure_requests_policy:
-                site::mixed_content::InsecureRequestPolicy::LEAVE_INSECURE_REQUESTS_ALONE,
-            owner_insecure_requests_policy:
-                site::mixed_content::InsecureRequestPolicy::LEAVE_INSECURE_REQUESTS_ALONE,
-            referrer_policy: protocol::network::ReferrerPolicy::Default,
-            owner_referrer_policy: protocol::network::ReferrerPolicy::Default,
-            response_referrer_policy: None,
-            content_security_policies: Default::default(),
-            owner_content_security_policies: Default::default(),
-        };
-
-        let make_shared_workers = || {
-            let scheduler = Arc::new(MainThreadScheduler::default());
-            let (to_browser, from_renderer) = crossbeam_channel::unbounded();
-            let to_browser: protocol::control_channel::BrowserSender = to_browser.into();
-            let workers = SharedWorkers::new(
-                Some(make_spy),
-                EngineSettings { web_tests: false },
-                Agent::default(),
-                WorkerFonts::new(true, Arc::new(SystemFontSource::None)),
-                Arc::new(CanvasEncoder::new(scheduler.clone())),
-                Arc::new(CryptoWorker::new(scheduler.clone())),
-                Arc::new(crate::blob::RendererBlobTransport::new(
-                    to_browser.clone(),
-                    scheduler.request_ids(),
-                )),
-                scheduler,
-                to_browser,
-            );
-            (workers, from_renderer)
-        };
-
         let collect_until =
             |rx: &crossbeam_channel::Receiver<protocol::renderer::Routed<RendererHostMsg>>,
              done: fn(&RendererHostMsg) -> bool|
@@ -6432,7 +6618,7 @@ mod tests {
 
         // Case 1: SharedWorker parse error (`ran == Some(false)`) must still run RAII teardown.
         {
-            let (mut sw, rx) = make_shared_workers();
+            let (mut sw, rx) = make_shared_workers(make_spy, Arc::default());
             let tok = SharedWorkerToken([11; 16]);
             sw.create(make_shared_init(tok, 1, b"parse_error"));
             let msgs = collect_until(&rx, |m| {
@@ -6459,7 +6645,7 @@ mod tests {
 
         // Case 2: SharedWorker top-level `self.close()` runs RAII teardown cleanly.
         {
-            let (mut sw, rx) = make_shared_workers();
+            let (mut sw, rx) = make_shared_workers(make_spy, Arc::default());
             let tok = SharedWorkerToken([12; 16]);
             sw.create(make_shared_init(tok, 2, b"close_now"));
             let msgs = collect_until(&rx, |m| {
@@ -6486,7 +6672,7 @@ mod tests {
 
         // Case 3: SharedWorker stopped mid-script (`shared.stopping()`) still runs RAII teardown.
         {
-            let (mut sw, rx) = make_shared_workers();
+            let (mut sw, rx) = make_shared_workers(make_spy, Arc::default());
             let tok = SharedWorkerToken([13; 16]);
             sw.create(make_shared_init(tok, 3, b"wait_stop"));
             // Wait for script to register its BroadcastChannel before stopping externally.
@@ -6504,6 +6690,7 @@ mod tests {
             // Terminate sets `shared.stopping()` and invokes terminator() releasing script.
             sw.terminate_all();
             msgs.extend(rx.try_iter().map(|r| r.msg));
+            assert_eq!(count_channel_unregisters(&msgs, NOT_STOPPED_CHANNEL_ID), 0);
             assert_eq!(count_channel_unregisters(&msgs, TEARDOWN_CHANNEL_ID), 1);
             assert!(count_channel_unregisters(&msgs, CSP_DRAIN_CHANNEL_ID) >= 1);
             assert!(

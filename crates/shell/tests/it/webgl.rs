@@ -344,6 +344,93 @@ fn an_image_goes_through_webgl() {
     assert!(browser.end().success());
 }
 
+/// A worker draws, reads what it drew and gives it to its page as an image, which is nothing
+/// but that picture. The page's contexts and each worker's don't take each other's place.
+#[test]
+fn a_worker_draws_with_webgl() {
+    const WORKER: &str = r#"
+        const next = () => new Promise(done => onmessage = done);
+        const halves = (gl, ...colors) => {
+            gl.enable(gl.SCISSOR_TEST);
+            colors.forEach((color, x) => {
+                gl.scissor(x, 0, 1, 1);
+                gl.clearColor(...color);
+                gl.clear(gl.COLOR_BUFFER_BIT);
+            });
+        };
+        (async () => {
+            const canvas = new OffscreenCanvas(2, 1), gl = canvas.getContext('webgl2');
+            if (!gl) return postMessage(null);
+            const read = () => {
+                const bytes = new Uint8Array(8);
+                gl.readPixels(0, 0, 2, 1, gl.RGBA, gl.UNSIGNED_BYTE, bytes);
+                return [...bytes];
+            };
+            halves(gl, [1, 0, 0, 1], [0, 1, 0, 1]);
+            const said = [read()];
+            // It stays there till it is given away, whatever happens meanwhile.
+            await new Promise(done => setTimeout(done));
+            const image = canvas.transferToImageBitmap();
+            said.push(read(), gl.getError());
+            postMessage([said, image], [image]);
+            await next();
+            // The top row is the first.
+            gl.bindTexture(gl.TEXTURE_2D, gl.createTexture());
+            gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE,
+                          new ImageData(new Uint8ClampedArray([1, 2, 3, 255, 4, 5, 6, 255]), 2));
+            gl.bindFramebuffer(gl.FRAMEBUFFER, gl.createFramebuffer());
+            gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D,
+                                    gl.getParameter(gl.TEXTURE_BINDING_2D), 0);
+            postMessage(read());
+            await next();
+            const others = Array.from({ length: 4 }, () => new OffscreenCanvas(1, 1).getContext('webgl'));
+            // It hears of that though it calls nothing.
+            await new Promise(done => canvas.addEventListener('webglcontextlost', done));
+            postMessage([gl.isContextLost(), ...others.map(other => other.isContextLost())]);
+        })();
+    "#;
+    const RUNS: &str = r#"return (async () => {
+        const own = Array.from({ length: 5 }, () => document.createElement('canvas').getContext('webgl'));
+        const worker = new Worker('/worker.js');
+        const next = () => new Promise(done => worker.onmessage = event => done(event.data));
+        const drawn = await next();
+        if (!drawn) return [own.every(gl => !gl), null];
+        const [said, image] = drawn;
+        const to = Object.assign(document.createElement('canvas'), { width: 2, height: 1 }).getContext('2d');
+        to.drawImage(image, 0, 0);
+        said.push([...to.getImageData(0, 0, 2, 1).data]);
+        worker.postMessage(0);
+        said.push(await next());
+        worker.postMessage(0);
+        said.push(await next(), own.some(gl => gl.isContextLost()));
+        // One that may wait for the GPU process isn't waited for.
+        worker.terminate();
+        return said;
+    })()"#;
+    let routes = [
+        ("/", Route::ok("text/html", "<!DOCTYPE html>")),
+        ("/worker.js", Route::ok("text/javascript", WORKER)),
+    ];
+    let server = server(&routes);
+    let drawn = [[255, 0, 0, 255], [0, 255, 0, 255]].concat();
+    let (nothing, given) = ([0; 8], [1, 2, 3, 255, 4, 5, 6, 255]);
+    let lost = [true, false, false, false, false];
+    for (switches, wanted) in [
+        (
+            &[GPU_PROCESS, "--webgl=any"][..],
+            json!([drawn, nothing, 0, drawn, given, lost, false]),
+        ),
+        (&[GPU_PROCESS], json!([true, null])),
+    ] {
+        let mut browser = Browser::start_with_args_and_env(switches, &[]);
+        let session = browser.attach();
+        browser.navigate(&session, &server.url("/"));
+        let said = script(&mut browser, &session, RUNS, json!([])).unwrap();
+        assert_eq!(said, wanted, "{switches:?}");
+        assert!(browser.end().success());
+    }
+}
+
 /// The color at each of `points` of what the tab shows, as its next frame has it.
 fn seen<const N: usize>(
     browser: &mut Browser,

@@ -3205,6 +3205,13 @@ pub trait WorkerEngine {
     /// closing.
     fn flush_dirty_placeholders(&mut self) {}
 
+    /// What script had its WebGL contexts do in a task goes to the GPU process: at its end,
+    /// as `ScriptEngine::send_webgl_commands`.
+    fn send_webgl_commands(&mut self) {}
+
+    /// There is news of its WebGL contexts (`Cx::webgl_news`).
+    fn webgl_news(&mut self) {}
+
     /// Whether this worker's global has queued `requestAnimationFrame`
     /// callbacks awaiting a `BeginFrame`.
     fn has_animation_frames(&mut self) -> bool {

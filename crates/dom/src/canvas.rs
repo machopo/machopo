@@ -38,7 +38,8 @@ use canvas::{
 use elise::{External, Gc, GcObject, HeapVector, JsEdge, Member, Persistent};
 
 use crate::{
-    Blob, BlobData, Cx, EventTargetImpl, ExecutionContext, Node, NodeId, NodeRef, names, sites,
+    Blob, BlobData, Cx, EventTargetImpl, ExecutionContext, Node, NodeId, NodeRef,
+    WebGlRenderingContext, names, sites,
 };
 
 /// An `OffscreenCanvas`'s context mode (HTML's "offscreen context mode").
@@ -49,6 +50,7 @@ pub enum OffscreenCanvasMode {
     Context2d = 1,
     Detached = 2,
     BitmapRenderer = 3,
+    WebGl = 4,
 }
 
 impl OffscreenCanvasMode {
@@ -57,6 +59,7 @@ impl OffscreenCanvasMode {
             1 => Self::Context2d,
             2 => Self::Detached,
             3 => Self::BitmapRenderer,
+            4 => Self::WebGl,
             _ => Self::None,
         }
     }
@@ -211,6 +214,7 @@ pub struct OffscreenCanvasData {
     placeholder: External<Cell<Option<PlaceholderSink>>>,
     context_2d: Member<OffscreenCanvasRenderingContext2d>,
     bitmap_renderer: Member<ImageBitmapRenderingContext>,
+    webgl_context: Member<WebGlRenderingContext>,
 }
 
 /// An immutable decoded bitmap ready for painting (Blink's `ImageBitmap`).
@@ -222,11 +226,24 @@ pub struct ImageBitmap {
     wrapper: JsEdge,
 }
 
-/// The owning canvas of an [`ImageBitmapRenderingContext`].
+/// A canvas that has a context: an element, or an `OffscreenCanvas` (Blink's
+/// `CanvasRenderingContextHost`).
 #[derive(Clone, Copy)]
-pub enum BitmapRendererCanvas<'gc> {
+pub enum CanvasHost<'gc> {
     Html(NodeRef<'gc>),
     Offscreen(Gc<'gc, EventTargetImpl>),
+}
+
+impl<'gc> From<NodeRef<'gc>> for CanvasHost<'gc> {
+    fn from(canvas: NodeRef<'gc>) -> Self {
+        Self::Html(canvas)
+    }
+}
+
+impl<'gc> From<Gc<'gc, EventTargetImpl>> for CanvasHost<'gc> {
+    fn from(canvas: Gc<'gc, EventTargetImpl>) -> Self {
+        Self::Offscreen(canvas)
+    }
 }
 
 /// HTML's `ImageBitmapRenderingContext` (`getContext("bitmaprenderer")`,
@@ -535,6 +552,7 @@ impl<'gc> Cx<'_, 'gc> {
                 placeholder: External::new(Cell::new(placeholder)),
                 context_2d: None,
                 bitmap_renderer: None,
+                webgl_context: None,
             },
         );
         let target = self.create_event_target();
@@ -581,6 +599,25 @@ impl<'gc> Cx<'_, 'gc> {
         offscreen_placeholder_size(self.offscreen_canvas_size(canvas))
     }
 
+    /// The size of `canvas`, whichever it is, for whoever draws on it.
+    pub fn canvas_host_size(&self, canvas: CanvasHost<'gc>) -> gfx::Size {
+        let (width, height) = match canvas {
+            CanvasHost::Html(canvas) => self.canvas_size(canvas),
+            CanvasHost::Offscreen(canvas) => self.offscreen_canvas_placeholder_size(canvas),
+        };
+        gfx::Size::new(width, height)
+    }
+
+    /// The document that `canvas` is in: none in a worker.
+    pub fn canvas_host_document(&self, canvas: CanvasHost<'gc>) -> Option<NodeId> {
+        match canvas {
+            CanvasHost::Html(canvas) => Some(self.node_id(self.document_of(canvas))),
+            CanvasHost::Offscreen(canvas) => {
+                self.context_document_id(self.offscreen_canvas_execution_context(canvas)?)
+            }
+        }
+    }
+
     /// `canvas`'s current offscreen context mode.
     pub fn offscreen_canvas_mode(&self, canvas: Gc<'gc, EventTargetImpl>) -> OffscreenCanvasMode {
         OffscreenCanvasMode::from_code(self.offscreen_canvas_data(canvas).mode.get())
@@ -598,6 +635,7 @@ impl<'gc> Cx<'_, 'gc> {
         let _ = data.placeholder.take();
         data.context_2d.set(self.gc, None);
         data.bitmap_renderer.set(self.gc, None);
+        data.webgl_context.set(self.gc, None);
     }
 
     /// Moves `canvas`'s `(width, height, placeholder)` out and detaches it
@@ -736,7 +774,28 @@ impl<'gc> Cx<'_, 'gc> {
         if let Some(renderer) = data.bitmap_renderer.get(self.gc) {
             renderer.into_ref().bitmap.set(None);
         }
+        if let Some(context) = data.webgl_context.get(self.gc) {
+            self.resize_webgl(context);
+        }
         self.mark_offscreen_placeholder_dirty(canvas);
+    }
+
+    pub(crate) fn offscreen_canvas_webgl(
+        &self,
+        canvas: Gc<'gc, EventTargetImpl>,
+    ) -> &'gc Member<WebGlRenderingContext> {
+        let data = self.offscreen_canvas_data(canvas);
+        &data.into_ref().webgl_context
+    }
+
+    pub(crate) fn set_offscreen_canvas_webgl(
+        &self,
+        canvas: Gc<'gc, EventTargetImpl>,
+        context: Gc<'gc, WebGlRenderingContext>,
+    ) {
+        let data = self.offscreen_canvas_data(canvas);
+        data.mode.set(OffscreenCanvasMode::WebGl as u8);
+        data.webgl_context.set(self.gc, Some(context));
     }
 
     /// `canvas`'s 2D context, if `getContext("2d")` created one.
@@ -1794,11 +1853,11 @@ impl<'gc> Cx<'_, 'gc> {
     pub fn bitmap_renderer_canvas(
         &self,
         context: Gc<'gc, ImageBitmapRenderingContext>,
-    ) -> BitmapRendererCanvas<'gc> {
+    ) -> CanvasHost<'gc> {
         if let Some(node) = context.html_canvas.get(self.gc) {
-            BitmapRendererCanvas::Html(node)
+            CanvasHost::Html(node)
         } else {
-            BitmapRendererCanvas::Offscreen(
+            CanvasHost::Offscreen(
                 context
                     .offscreen_canvas
                     .get(self.gc)

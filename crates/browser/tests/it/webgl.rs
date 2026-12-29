@@ -167,8 +167,8 @@ fn what_a_renderer_draws_the_gpu_process_does() {
         Arc::new(move || tell.send(context).unwrap())
     };
     // Whoever is first waits for the channel.
-    let (contexts, first_news) = (processes.contexts.clone(), news("first"));
-    let first = std::thread::spawn(move || contexts.create(one, first_news));
+    let of_first = processes.contexts.of_worker(news("first"));
+    let first = std::thread::spawn(move || of_first.create(one));
     processes.connect(true);
     let (context, created) = first
         .join()
@@ -176,7 +176,8 @@ fn what_a_renderer_draws_the_gpu_process_does() {
         .expect("there is a GPU, or a driver's CPU");
     assert!(created.limits.max_texture_size >= 2048, "{created:?}");
     assert!(created.is_antialiased);
-    let (other, _) = processes.contexts.create(two, news("other")).unwrap();
+    let of_other = processes.contexts.of_main_thread(news("other"));
+    let (other, _) = of_other.create(two).unwrap();
     assert_eq!([error(&context), error(&other)], [Some(0); 2]);
 
     // `GL_VERTEX_SHADER` and `GL_FRAGMENT_SHADER`.
@@ -248,7 +249,8 @@ fn what_a_renderer_draws_the_gpu_process_does() {
     assert_eq!(told.recv_timeout(TIMEOUT), Ok("other"));
     let browser_told = processes.told_browser.recv_timeout(TIMEOUT);
     assert_eq!(browser_told, Ok(refused));
-    let next = || processes.contexts.create(one, news("next"));
+    let of_next = processes.contexts.of_main_thread(news("next"));
+    let next = || of_next.create(one);
     assert_eq!(next().err(), Some(NoContext::NoGpu));
     // There may be one by the next, if a driver is said to be there.
     processes.connect(false);

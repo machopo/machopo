@@ -321,6 +321,12 @@ impl Context {
         is_new
     }
 
+    /// There is nothing on its canvas any more, whether or not what is drawn is to stay.
+    pub fn empty_canvas(&mut self) {
+        let Size { width, height } = self.size;
+        self.run(&Command::Resize { width, height });
+    }
+
     /// As it has them, not always as they were asked for. None once it is lost.
     pub fn attributes(&self) -> Option<Attributes> {
         (!self.is_lost()).then_some(self.attributes)

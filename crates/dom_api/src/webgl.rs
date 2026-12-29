@@ -13,8 +13,8 @@ pub(crate) mod webgl2;
 
 use canvas::color::convert_colors;
 use dom::{
-    Event, EventFlags, NameId, NodeRef, NodeRoot, TargetRoot, WebGlActiveInfo, WebGlBinding,
-    WebGlObject, WebGlObjectKind, WebGlRenderingContext, WebGlShaderPrecisionFormat,
+    CanvasHost, Event, EventFlags, EventTargetImpl, NameId, TargetRef, TargetRoot, WebGlActiveInfo,
+    WebGlBinding, WebGlObject, WebGlObjectKind, WebGlRenderingContext, WebGlShaderPrecisionFormat,
     WebGlUniformLocation, WebGlUnitBinding,
 };
 use elise::{Gc, Persistent};
@@ -43,19 +43,18 @@ type Object<'gc> = Gc<'gc, WebGlObject>;
 type Location<'gc> = Gc<'gc, WebGlUniformLocation>;
 
 /// `getContext("webgl")` or `getContext("webgl2")` where `canvas` has no context yet: a new
-/// one for `options`. If there can't be one, the canvas hears why.
+/// one with `attributes`. If there can't be one, the canvas hears why.
 pub(crate) fn create_context<H: ScriptHost>(
     host: &mut H,
-    canvas: NodeRoot,
+    canvas: &TargetRoot,
     version: WebGlVersion,
-    options: Option<&CanvasContextCreationAttributes>,
-) -> Result<Option<Persistent<WebGlRenderingContext>>, ApiError> {
-    let attributes = attributes(options.unwrap_or(&CanvasContextCreationAttributes::default()))?;
+    attributes: Attributes,
+) -> Option<Persistent<WebGlRenderingContext>> {
     let created: Result<_, NoContext> = host.mutate(|cx| {
-        let canvas = canvas.get(cx.gc);
+        let canvas = canvas_of(cx, canvas);
         let wanted = Wanted {
             version,
-            size: size_of(cx, canvas),
+            size: cx.canvas_host_size(canvas),
             buffer: attributes.drawing_buffer(),
             may_take_place: true,
         };
@@ -64,40 +63,41 @@ pub(crate) fn create_context<H: ScriptHost>(
         let context = cx.create_webgl_context(canvas, context);
         Ok(Persistent::new(cx.gc, context))
     });
-    Ok(match created {
+    match created {
         Ok(context) => Some(context),
         Err(why) => {
             let event = names::event::WEBGLCONTEXTCREATIONERROR;
             fire(host, canvas, event, why.message());
             None
         }
-    })
+    }
 }
 
-fn size_of<'gc>(cx: &ApiCx<'_, 'gc>, canvas: NodeRef<'gc>) -> Size {
-    let (width, height) = cx.canvas_size(canvas);
-    Size::new(width, height)
+/// The canvas that `target` is.
+fn canvas_of<'gc>(cx: &ApiCx<'_, 'gc>, target: &TargetRoot) -> CanvasHost<'gc> {
+    match target.get(cx.gc) {
+        TargetRef::Node(canvas) => CanvasHost::Html(canvas),
+        TargetRef::EventTarget(canvas) => CanvasHost::Offscreen(canvas),
+        TargetRef::Window(_) | TargetRef::WorkerGlobal(_) => unreachable!("no canvas is a global"),
+    }
 }
 
 fn ask_for<'gc>(
     cx: &ApiCx<'_, 'gc>,
-    canvas: NodeRef<'gc>,
+    canvas: CanvasHost<'gc>,
     wanted: Wanted,
 ) -> Result<(Box<dyn Gpu>, Created), NoContext> {
-    let document = cx.node_id(cx.document_of(canvas));
-    let canvas = cx.node_id(canvas);
-    let made = cx.lend_frame_layout(Some(document), |layout| {
-        layout.create_webgl_context(canvas, wanted)
-    });
+    let document = cx.canvas_host_document(canvas);
+    let made = cx.lend_frame_layout(document, |layout| layout.create_webgl_context(wanted));
     made.unwrap_or(Err(NoContext::NoGpu))
 }
 
 /// The canvas hears that its context is lost, and has another later if script wants one,
 /// which it says by preventing the event's default.
-pub(crate) fn run_lost<H: ScriptHost>(host: &mut H, canvas: &NodeRoot) {
-    let is_wanted = !fire(host, canvas.clone(), names::event::WEBGLCONTEXTLOST, "");
+pub(crate) fn run_lost<H: ScriptHost>(host: &mut H, canvas: &TargetRoot) {
+    let is_wanted = !fire(host, canvas, names::event::WEBGLCONTEXTLOST, "");
     host.mutate(|cx| {
-        if let Some(context) = cx.webgl_context(canvas.get(cx.gc)) {
+        if let Some(context) = cx.webgl_context(canvas_of(cx, canvas)) {
             let time = cx.with_webgl(context, |data| data.heard_of_loss(is_wanted));
             cx.restore_webgl_after(context, time);
         }
@@ -105,13 +105,13 @@ pub(crate) fn run_lost<H: ScriptHost>(host: &mut H, canvas: &NodeRoot) {
 }
 
 /// It is time to try to have another in place of the context of `canvas` that is lost.
-pub(crate) fn run_restore<H: ScriptHost>(host: &mut H, canvas: &NodeRoot) {
+pub(crate) fn run_restore<H: ScriptHost>(host: &mut H, canvas: &TargetRoot) {
     let is_there = host.mutate(|cx| {
-        let canvas = canvas.get(cx.gc);
+        let canvas = canvas_of(cx, canvas);
         let Some(context) = cx.webgl_context(canvas) else {
             return false;
         };
-        let size = size_of(cx, canvas);
+        let size = cx.canvas_host_size(canvas);
         let Some(wanted) = cx.with_webgl(context, |data| data.take_due(size)) else {
             return false;
         };
@@ -128,25 +128,25 @@ pub(crate) fn run_restore<H: ScriptHost>(host: &mut H, canvas: &NodeRoot) {
         }
     });
     if is_there {
-        fire(host, canvas.clone(), names::event::WEBGLCONTEXTRESTORED, "");
+        fire(host, canvas, names::event::WEBGLCONTEXTRESTORED, "");
     }
 }
 
 /// Fires `event` at `canvas`, a `WebGLContextEvent` that says `message`. Whether script
 /// didn't prevent its default.
-fn fire<H: ScriptHost>(host: &mut H, canvas: NodeRoot, event: NameId, message: &str) -> bool {
+fn fire<H: ScriptHost>(host: &mut H, canvas: &TargetRoot, event: NameId, message: &str) -> bool {
     let event = host.mutate(|cx| {
-        let window = cx.window_of(cx.document_of(canvas.get(cx.gc)));
+        let context = cx.target_context(canvas.get(cx.gc));
         let flags = EventFlags {
             cancelable: true,
             trusted: true,
             ..EventFlags::default()
         };
-        let event = cx.create_event(event, flags, window.map(|window| cx.window_context(window)));
+        let event = cx.create_event(event, flags, context);
         cx.set_webgl_context_event_data(event, message.into());
         Persistent::new(cx.gc, event)
     });
-    dispatch(host, &TargetRoot::Node(canvas), &event)
+    dispatch(host, canvas, &event)
 }
 
 /// `new WebGLContextEvent(type, eventInit)`.
@@ -176,8 +176,10 @@ pub(crate) fn status_message<'gc>(
     Ok(DomStr::Owned(message.clone()))
 }
 
+/// Those that a context of a canvas is asked for with, which is an `interface`.
 pub(crate) fn attributes(
     options: &CanvasContextCreationAttributes,
+    interface: &str,
 ) -> Result<Attributes, ApiError> {
     let power_preference = match options.powerPreference.as_str() {
         "default" => PowerPreference::Default,
@@ -185,7 +187,7 @@ pub(crate) fn attributes(
         "high-performance" => PowerPreference::HighPerformance,
         other => {
             return Err(ApiError::type_error(format!(
-                "Failed to execute 'getContext' on 'HTMLCanvasElement': The provided value '{other}' is not a valid enum value of type WebGLPowerPreference."
+                "Failed to execute 'getContext' on '{interface}': The provided value '{other}' is not a valid enum value of type WebGLPowerPreference."
             )));
         }
     };
@@ -261,7 +263,7 @@ fn fail<'gc>(cx: &ApiCx<'_, 'gc>, this: Context<'gc>, error: u32) {
 pub(crate) fn canvas<'gc>(
     cx: &ApiCx<'_, 'gc>,
     this: Context<'gc>,
-) -> Result<NodeRef<'gc>, ApiError> {
+) -> Result<CanvasHost<'gc>, ApiError> {
     Ok(cx.webgl_canvas(this))
 }
 
@@ -1299,7 +1301,7 @@ pub(crate) struct CanvasPixels {
 /// [`canvas_pixels`] as an image, whose colors are of sRGB, and what its alpha is.
 pub(crate) fn canvas_image<'gc>(
     cx: &ApiCx<'_, 'gc>,
-    canvas: NodeRef<'gc>,
+    canvas: CanvasHost<'gc>,
 ) -> Option<(gfx::ImageData, AlphaType)> {
     let CanvasPixels {
         size,
@@ -1313,12 +1315,26 @@ pub(crate) fn canvas_image<'gc>(
     Some((gfx::ImageData::decoded(size, pixels), alpha))
 }
 
+/// [`canvas_image`], which isn't on `canvas` any more after that, though its page may have
+/// asked for what it draws to stay (Blink's
+/// `WebGLRenderingContextBase::TransferToImageBitmapBase`).
+pub(crate) fn take_canvas_image<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    canvas: Gc<'gc, EventTargetImpl>,
+) -> Option<(gfx::ImageData, AlphaType)> {
+    let image = canvas_image(cx, canvas.into())?;
+    let context = cx.webgl_context(canvas)?;
+    cx.with_webgl(context, webgl::Context::empty_canvas);
+    cx.webgl_drew(context);
+    Some(image)
+}
+
 /// What `canvas`'s WebGL context has on it, which the next frame would show, once the GPU
 /// process has drawn it (Blink's `WebGLRenderingContextBase::GetImage`). None if it has no
 /// such context, or nothing any more: it is lost.
 pub(crate) fn canvas_pixels<'gc>(
     cx: &ApiCx<'_, 'gc>,
-    canvas: NodeRef<'gc>,
+    canvas: CanvasHost<'gc>,
 ) -> Option<CanvasPixels> {
     let context = cx.webgl_context(canvas)?;
     cx.with_webgl(context, |context| {

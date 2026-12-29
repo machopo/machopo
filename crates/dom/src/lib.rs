@@ -176,11 +176,11 @@ pub use broadcast_channel::{
     BroadcastChannelDelivery, BroadcastChannelRef, BroadcastChannelState, BroadcastMessageData,
 };
 pub use canvas::{
-    BitmapRendererCanvas, CanvasBlobCallback, CanvasContext2dRef, CanvasEncode, CanvasGradient,
-    CanvasGradientData, CanvasPattern, CanvasPlaceholder, CanvasRenderingContext2d,
-    CanvasStyleObject, ImageBitmap, ImageBitmapJob, ImageBitmapRenderingContext, ImageData,
-    MAX_CACHED_FONTS, OffscreenCanvasData, OffscreenCanvasMode, OffscreenCanvasRenderingContext2d,
-    Path2d, PlaceholderFrame, PlaceholderSink, TextMetrics, TransferredOffscreenCanvas,
+    CanvasBlobCallback, CanvasContext2dRef, CanvasEncode, CanvasGradient, CanvasGradientData,
+    CanvasHost, CanvasPattern, CanvasPlaceholder, CanvasRenderingContext2d, CanvasStyleObject,
+    ImageBitmap, ImageBitmapJob, ImageBitmapRenderingContext, ImageData, MAX_CACHED_FONTS,
+    OffscreenCanvasData, OffscreenCanvasMode, OffscreenCanvasRenderingContext2d, Path2d,
+    PlaceholderFrame, PlaceholderSink, TextMetrics, TransferredOffscreenCanvas,
 };
 pub use clipboard::{ClipboardEventData, DataTransfer, DataTransferMode};
 pub use collection::HtmlCollection;
@@ -1469,6 +1469,8 @@ struct Changes {
     dirty_placeholders: Cell<Option<Persistent<HeapVector<EventTargetImpl>>>>,
     /// The WebGL contexts that the current task has called.
     used_webgl: Cell<Option<Persistent<HeapVector<WebGlRenderingContext>>>>,
+    /// All of them that there are.
+    webgl_contexts: Cell<Option<Persistent<HeapVector<webgl::WebGlContextRef>>>>,
     /// Cross-thread inbox of `<canvas>` placeholder node ids whose linked
     /// `OffscreenCanvas` committed a newer frame (`Arc` shared with each
     /// placeholder's [`PlaceholderSink`], which may move to a dedicated worker).

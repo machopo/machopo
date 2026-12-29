@@ -1165,6 +1165,14 @@ impl WorkerEngine for V8WorkerEngine {
         });
     }
 
+    fn send_webgl_commands(&mut self) {
+        self.state().dom.read(|cx| cx.send_webgl_commands());
+    }
+
+    fn webgl_news(&mut self) {
+        self.state().dom.mutate(|cx| cx.webgl_news());
+    }
+
     fn has_animation_frames(&mut self) -> bool {
         let Some(global) = self.global.clone() else {
             return false;

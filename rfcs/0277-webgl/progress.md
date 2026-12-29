@@ -29,7 +29,10 @@
 | 3f 畫布和 texture 的 `display-p3` | 完成 | 2026-12-29 |
 | 3g Khronos 的 WebGL 2 測試，沒過的修好或說明 | 完成 | 2026-12-29 |
 | 3h fuzz、文件，整段的檢查 | 完成 | 2026-12-29 |
-| 4 `OffscreenCanvas` 和 worker | | |
+| 4a `OffscreenCanvas` 的 context，在 main thread 和 worker 裡：畫、讀回來、`transferToImageBitmap()`、數量的上限、不見和回來 | 完成 | 2026-12-29 |
+| 4b worker 畫的圖到畫面上，main thread 讀得到 | | |
+| 4c Khronos 和 WPT 的 `OffscreenCanvas` 測試，沒過的修好或說明 | | |
+| 4d fuzz、文件，整段的檢查 | | |
 | 5 預設打開 | | |
 
 ## 驗收
@@ -582,3 +585,16 @@
 - process 邊界：84 個情境和 20 個新的隨機種子都和預期一樣。
 - 真視窗的情境（Wayland）：127 份都過；驅動視窗的 pipe 測試和 Wayland 的平台測試也過。
 - 沒有在 macOS 和 Windows 上跑過，留到整份 RFC 做完時一起。
+
+### 4a（2026-12-29，同一台）
+
+**做了什麼**：`OffscreenCanvas` 的 `getContext('webgl')` 和 `getContext('webgl2')`，在網頁和 worker 裡都有。`transferToImageBitmap()` 把圖交出去，之後畫布是空的（`preserveDrawingBuffer` 也一樣，和 Blink 相同）；context 不見了時丟 `InvalidStateError`。`convertToBlob()`、`createImageBitmap()`、`drawImage()`、`texImage2D()` 讀得到。`transferControlToOffscreen()` 來的還不會到畫面上，那是 4b。
+
+**和原本想的不一樣的**：
+
+- **消息不再說是哪個 canvas**：原本 main thread 收到「某個 `<canvas>` 的 context 有消息」，`OffscreenCanvas` 沒有節點可以說。改成「這個 thread 的 context 有消息」，`dom` 自己有一份清單，全部問一遍（沒有要送什麼，看的是 renderer 這一側記的）。
+- **停掉 worker 時不等 GPU**：renderer 結束時會等 worker 的 thread，worker 又可能在等 GPU 畫一個很慢的 shader。所以停掉時它的 context 當場算不見了，等的就醒來。
+
+**測試**：`dom_js`（全部 1,235 個）、`renderer`（479 個）、`dom`、`dom_api`、`webgl`、`viz`、`browser`、`shell` 有關的都過；`shell` 多一個真的跑起來的：網頁有 5 個 context，worker 用 WebGL 2 畫、讀、交出 `ImageBitmap`、再開 4 個把自己的第一個擠掉，網頁的都還在。WPT 的 `html/canvas/offscreen/manual`、`html/canvas/element/manual/imagebitmap`、`workers/semantics` 在清單裡的 53 個測試沒有不該有的結果。
+
+**mutation test**：48 條，都在 overlay 裡跑，47 條抓到，剩的 1 條只差記憶體，寫在 `docs/test-gaps.md`。第一輪沒抓到的補了測試：第二個 context 也要聽到消息、Console 的警告要算在自己的文件上，還有停掉 worker 時真的停掉它的 script（這條原本就沒有東西守著，script 自己等 5 秒結束，測試看不出來）。worker 裡的圖片那條要在 renderer 的 process 裡弄壞才看得到，另外 build 了一次。

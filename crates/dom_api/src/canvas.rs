@@ -23,10 +23,11 @@ use canvas::CanvasColorStop;
 use compositor_paint::{PaintFlags, PaintOp};
 use computed_style::ComputedColor;
 use dom::{
-    BitmapRendererCanvas, CanvasContext2dRef, CanvasGradient, CanvasPattern,
-    CanvasRenderingContext2d, CanvasStyleObject, EventTargetImpl, ExecutionContext, ImageBitmap,
-    ImageBitmapRenderingContext, ImageData, ImageForCanvas, NodeRef, NodeRoot, OffscreenCanvasMode,
-    OffscreenCanvasRenderingContext2d, Path2d, PlaceholderFrame, Window, WorkerGlobalScope, names,
+    CanvasContext2dRef, CanvasGradient, CanvasHost, CanvasPattern, CanvasRenderingContext2d,
+    CanvasStyleObject, EventTargetImpl, ExecutionContext, ImageBitmap, ImageBitmapRenderingContext,
+    ImageData, ImageForCanvas, NodeRef, NodeRoot, OffscreenCanvasMode,
+    OffscreenCanvasRenderingContext2d, Path2d, PlaceholderFrame, TargetRoot, Window,
+    WorkerGlobalScope, names,
 };
 use elise::{Gc, Persistent};
 use gfx::{AlphaType, Color, FillRule};
@@ -154,7 +155,7 @@ pub(crate) fn get_context_first<'gc>(
                 return Ok(Some(None));
             }
             if let Some(options) = options {
-                crate::webgl::attributes(options)?;
+                crate::webgl::attributes(options, "HTMLCanvasElement")?;
             }
             let Some(context) = cx.webgl_context(this) else {
                 return Ok(None);
@@ -175,7 +176,14 @@ pub(crate) fn get_context<H: ScriptHost>(
     options: Option<crate::interfaces::CanvasContextCreationAttributes>,
 ) -> Result<Option<Persistent<dom::WebGlRenderingContext>>, ApiError> {
     match webgl_version(&context_id) {
-        Some(version) => crate::webgl::create_context(host, this, version, options.as_ref()),
+        Some(version) => {
+            let options = options.unwrap_or_default();
+            let attributes = crate::webgl::attributes(&options, "HTMLCanvasElement")?;
+            let canvas = TargetRoot::Node(this);
+            Ok(crate::webgl::create_context(
+                host, &canvas, version, attributes,
+            ))
+        }
         None => Ok(None),
     }
 }
@@ -281,15 +289,25 @@ fn bitmap_to_export<'gc>(
                 export::export_bitmap(Some(data), background, size)
             })
         }
-        None => match crate::webgl::canvas_image(cx, canvas) {
-            Some((pixels, alpha)) => Some(ExportBitmap {
-                size: placeholder_frame_size(&pixels, size),
-                pixels,
-                alpha,
-            }),
-            None => export::export_bitmap(None, [0; 4], size),
-        },
+        None => webgl_export(cx, canvas.into(), size),
     })
+}
+
+/// What a WebGL context has on `canvas`, to encode: nothing, on one of `size`, if there is no
+/// such context, or it is lost.
+fn webgl_export<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    canvas: CanvasHost<'gc>,
+    size: (u32, u32),
+) -> Option<ExportBitmap> {
+    match crate::webgl::canvas_image(cx, canvas) {
+        Some((pixels, alpha)) => Some(ExportBitmap {
+            size: placeholder_frame_size(&pixels, size),
+            pixels,
+            alpha,
+        }),
+        None => export::export_bitmap(None, [0; 4], size),
+    }
 }
 
 /// What the alpha of a 2D canvas's pixels is.
@@ -520,48 +538,79 @@ pub(crate) fn set_offscreen_height<'gc>(
 /// HTML's `OffscreenCanvas.getContext(contextId, options)`: `contextId` has
 /// already been validated as `OffscreenRenderingContextId`; a detached canvas
 /// throws `InvalidStateError` before returning `null` for unsupported ids.
-pub(crate) fn offscreen_get_context<'gc>(
+///
+/// None if there is to be a new WebGL context, which script may hear of
+/// ([`offscreen_get_context`]).
+pub(crate) fn offscreen_get_context_first<'gc>(
     cx: &ApiCx<'_, 'gc>,
     this: Gc<'gc, EventTargetImpl>,
     context_id: OffscreenContextId,
     options: Option<&crate::interfaces::CanvasContextCreationAttributes>,
-) -> Result<Option<OffscreenRenderingContextRet<'gc>>, ApiError> {
+) -> Result<Option<Option<OffscreenRenderingContextRet<'gc>>>, ApiError> {
     let mode = cx.offscreen_canvas_mode(this);
     if mode == OffscreenCanvasMode::Detached {
         return Err(invalid_state("OffscreenCanvas object is detached."));
     }
-    match context_id {
+    let has_or = |wanted| mode == OffscreenCanvasMode::None || mode == wanted;
+    let context = match context_id {
         OffscreenContextId::TwoD => {
-            if mode == OffscreenCanvasMode::BitmapRenderer {
-                return Ok(None);
+            if !has_or(OffscreenCanvasMode::Context2d) {
+                return Ok(Some(None));
             }
             let context_settings = match options {
                 Some(options) => settings(options, "OffscreenCanvas")?,
                 None => CanvasSettings::default(),
             };
-            if let Some(context) = cx.offscreen_canvas_context_2d(this) {
-                return Ok(Some(OffscreenRenderingContextRet::TwoD(context)));
-            }
-            Ok(Some(OffscreenRenderingContextRet::TwoD(
-                cx.create_offscreen_canvas_context_2d(this, context_settings),
-            )))
+            let context = cx
+                .offscreen_canvas_context_2d(this)
+                .unwrap_or_else(|| cx.create_offscreen_canvas_context_2d(this, context_settings));
+            Some(OffscreenRenderingContextRet::TwoD(context))
         }
         OffscreenContextId::BitmapRenderer => {
-            if mode == OffscreenCanvasMode::Context2d {
+            if !has_or(OffscreenCanvasMode::BitmapRenderer) {
+                return Ok(Some(None));
+            }
+            let context = cx
+                .offscreen_canvas_bitmap_renderer(this)
+                .unwrap_or_else(|| {
+                    let alpha = options.is_none_or(|options| options.alpha);
+                    cx.create_offscreen_canvas_bitmap_renderer(this, alpha)
+                });
+            Some(OffscreenRenderingContextRet::BitmapRenderer(context))
+        }
+        OffscreenContextId::WebGl(version) => {
+            if !has_or(OffscreenCanvasMode::WebGl) {
+                return Ok(Some(None));
+            }
+            if let Some(options) = options {
+                crate::webgl::attributes(options, "OffscreenCanvas")?;
+            }
+            let Some(context) = cx.webgl_context(this) else {
                 return Ok(None);
-            }
-            if let Some(context) = cx.offscreen_canvas_bitmap_renderer(this) {
-                return Ok(Some(OffscreenRenderingContextRet::BitmapRenderer(context)));
-            }
-            let alpha = options.is_none_or(|options| options.alpha);
-            Ok(Some(OffscreenRenderingContextRet::BitmapRenderer(
-                cx.create_offscreen_canvas_bitmap_renderer(this, alpha),
-            )))
+            };
+            let is_it = cx.webgl_version(context) == version;
+            is_it.then_some(OffscreenRenderingContextRet::WebGl(context))
         }
-        OffscreenContextId::WebGl | OffscreenContextId::WebGl2 | OffscreenContextId::WebGpu => {
-            Ok(None)
-        }
-    }
+        OffscreenContextId::WebGpu => None,
+    };
+    Ok(Some(context))
+}
+
+/// `getContext` with what [`offscreen_get_context_first`] leaves.
+pub(crate) fn offscreen_get_context<H: ScriptHost>(
+    host: &mut H,
+    this: Persistent<EventTargetImpl>,
+    context_id: OffscreenContextId,
+    options: Option<crate::interfaces::CanvasContextCreationAttributes>,
+) -> Result<Option<Persistent<dom::WebGlRenderingContext>>, ApiError> {
+    let OffscreenContextId::WebGl(version) = context_id else {
+        return Ok(None);
+    };
+    let attributes = crate::webgl::attributes(&options.unwrap_or_default(), "OffscreenCanvas")?;
+    let canvas = TargetRoot::EventTarget(this);
+    Ok(crate::webgl::create_context(
+        host, &canvas, version, attributes,
+    ))
 }
 
 /// HTML's `OffscreenCanvas.transferToImageBitmap()`: transfers the current
@@ -631,6 +680,14 @@ pub(crate) fn offscreen_transfer_to_image_bitmap<'gc>(
             })?;
             Ok(cx.create_image_bitmap_object(data))
         }
+        OffscreenCanvasMode::WebGl => {
+            let (image, alpha) = crate::webgl::take_canvas_image(cx, this).ok_or_else(|| {
+                invalid_state(
+                    "Cannot transfer an ImageBitmap from an OffscreenCanvas whose WebGL context is lost.",
+                )
+            })?;
+            Ok(cx.create_image_bitmap_object(webgl_bitmap(image, alpha)))
+        }
     }
 }
 
@@ -691,7 +748,7 @@ pub(crate) fn convert_to_blob<'gc, O: OpFront>(
                     export::export_bitmap(Some(data), background, size)
                 })
             }
-            None => export::export_bitmap(None, [0; 4], size),
+            None => webgl_export(cx, this.into(), size),
         }
         .ok_or_else(encoding_error)?
     };
@@ -730,7 +787,7 @@ pub(crate) fn image_bitmap_close<'gc>(
 pub(crate) fn bitmap_renderer_canvas<'gc>(
     cx: &ApiCx<'_, 'gc>,
     this: Gc<'gc, ImageBitmapRenderingContext>,
-) -> Result<BitmapRendererCanvas<'gc>, ApiError> {
+) -> Result<CanvasHost<'gc>, ApiError> {
     Ok(cx.bitmap_renderer_canvas(this))
 }
 
@@ -945,20 +1002,7 @@ pub(crate) fn snapshot_bitmap_source<'gc, O: OpFront>(
                         },
                     })
                 }
-                None => Ok(match crate::webgl::canvas_pixels(cx, canvas) {
-                    Some(canvas) => ImageBitmapSourceData::Pixels {
-                        data: gfx::ImageData::decoded(canvas.size, canvas.pixels),
-                        size,
-                        premultiplied: canvas.alpha != AlphaType::Unpremultiplied,
-                        color_space: canvas.color_space,
-                        origin_clean: true,
-                    },
-                    None => ImageBitmapSourceData::Blank {
-                        size,
-                        background: [0; 4],
-                        origin_clean: true,
-                    },
-                }),
+                None => Ok(snapshot_webgl(cx, canvas.into(), size)),
             }
         }
         ImageBitmapSourceParam::Offscreen(canvas) => {
@@ -1007,11 +1051,7 @@ pub(crate) fn snapshot_bitmap_source<'gc, O: OpFront>(
                         },
                     })
                 }
-                None => Ok(ImageBitmapSourceData::Blank {
-                    size,
-                    background: [0; 4],
-                    origin_clean: true,
-                }),
+                None => Ok(snapshot_webgl(cx, canvas.into(), size)),
             }
         }
         ImageBitmapSourceParam::ImageBitmap(bitmap) => cx
@@ -1057,6 +1097,29 @@ pub(crate) fn snapshot_bitmap_source<'gc, O: OpFront>(
                 origin_clean: true,
             })
         }
+    }
+}
+
+/// What a WebGL context has on `canvas`, which has the size `size`: nothing, if there is no
+/// such context, or it is lost.
+fn snapshot_webgl<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    canvas: CanvasHost<'gc>,
+    size: (u32, u32),
+) -> ImageBitmapSourceData {
+    match crate::webgl::canvas_pixels(cx, canvas) {
+        Some(canvas) => ImageBitmapSourceData::Pixels {
+            data: gfx::ImageData::decoded(canvas.size, canvas.pixels),
+            size,
+            premultiplied: canvas.alpha != AlphaType::Unpremultiplied,
+            color_space: canvas.color_space,
+            origin_clean: true,
+        },
+        None => ImageBitmapSourceData::Blank {
+            size,
+            background: [0; 4],
+            origin_clean: true,
+        },
     }
 }
 
@@ -1324,6 +1387,11 @@ pub fn flush_dirty_placeholders(cx: &ApiCx<'_, '_>) {
                     }
                 }
             }
+            OffscreenCanvasMode::WebGl => PlaceholderFrame {
+                size: placeholder_size,
+                image: None,
+                origin_clean: true,
+            },
         };
         cx.commit_offscreen_placeholder(canvas, frame);
     }
@@ -3144,7 +3212,7 @@ fn source_image<'gc>(
                         image::canvas_source(Some(data), background, size)
                     })
                 }
-                None => image::canvas_source(None, [0; 4], size),
+                None => webgl_source(cx, canvas.into(), size),
             }));
         }
     };
@@ -3222,25 +3290,36 @@ fn source_image<'gc>(
                 image::canvas_source(Some(data), background, size)
             })
         }
-        None => match crate::webgl::canvas_image(cx, source) {
-            Some((image, alpha)) => webgl_source(image, alpha, size),
-            None => image::canvas_source(None, [0; 4], size),
-        },
+        None => webgl_source(cx, source.into(), size),
     }))
 }
 
-/// What a WebGL context has on its canvas of `size`.
-fn webgl_source(image: gfx::ImageData, alpha: AlphaType, size: (u32, u32)) -> SourceImage {
-    let own = image.decoded.unwrap_or_default();
-    let is_premultiplied = alpha != AlphaType::Unpremultiplied;
-    let mut bitmap = ImageBitmapData::new((own.width, own.height), image, is_premultiplied, true);
+/// What a WebGL context has on `canvas`, which has the size `size`: nothing, if there is no
+/// such context, or it is lost.
+fn webgl_source<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    canvas: CanvasHost<'gc>,
+    size: (u32, u32),
+) -> SourceImage {
+    let Some((image, alpha)) = crate::webgl::canvas_image(cx, canvas) else {
+        return image::canvas_source(None, [0; 4], size);
+    };
+    let mut bitmap = webgl_bitmap(image, alpha);
+    let own = bitmap.size;
     let (width, height) = (f64::from(size.0), f64::from(size.1));
     SourceImage {
         data: bitmap.premultiplied_for_draw(),
         size: (width, height),
-        density: (f64::from(own.width) / width, f64::from(own.height) / height),
+        density: (f64::from(own.0) / width, f64::from(own.1) / height),
         origin_clean: true,
     }
+}
+
+/// `image`, which was on a canvas by WebGL, with that `alpha`.
+fn webgl_bitmap(image: gfx::ImageData, alpha: AlphaType) -> ImageBitmapData {
+    let size = placeholder_frame_size(&image, (0, 0));
+    let is_premultiplied = alpha != AlphaType::Unpremultiplied;
+    ImageBitmapData::new(size, image, is_premultiplied, true)
 }
 
 /// `drawImage` (`canvas::image::draw_image_op`): nothing for a number that

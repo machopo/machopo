@@ -43,7 +43,7 @@ use crate::compositing::{self, ShownVideo};
 use crate::scroll::{self, ScrollState};
 use crate::style_images::StyleImages;
 use crate::svg_image::SvgImage;
-use crate::webgl::{News, WebGlContexts};
+use crate::webgl::WebGlOfThread;
 
 thread_local! {
     /// The renderer's next document id: each renderer's thread its own, so
@@ -4411,16 +4411,12 @@ enum LazyText {
     Ready(Box<TextContext>),
 }
 
-/// Who is told that there is news of the WebGL context of a canvas.
-pub(crate) type NewsOf = Box<dyn Fn(NodeId) -> News>;
-
 pub(crate) struct ThreadShared {
     token: Cell<Option<LocalToken>>,
     text: Cell<Option<LazyText>>,
     svg_images: Cell<Option<SvgImages>>,
-    /// What its pages draw WebGL with, if there is a GPU process, and who hears of the
-    /// context of a canvas.
-    webgl: Option<(WebGlContexts, NewsOf)>,
+    /// What its pages draw WebGL with, if there is a GPU process.
+    webgl: Option<WebGlOfThread>,
 }
 
 impl ThreadShared {
@@ -4446,7 +4442,7 @@ impl ThreadShared {
         }
     }
 
-    pub(crate) fn with_webgl(self, webgl: Option<(WebGlContexts, NewsOf)>) -> Self {
+    pub(crate) fn with_webgl(self, webgl: Option<WebGlOfThread>) -> Self {
         Self { webgl, ..self }
     }
 
@@ -5497,12 +5493,10 @@ impl dom_api::FrameLayout for Frame {
 
     fn create_webgl_context(
         &mut self,
-        canvas: NodeId,
         wanted: webgl::Wanted,
     ) -> Result<(Box<dyn webgl::Gpu>, webgl::Created), webgl::NoContext> {
         let webgl = self.shared.webgl.as_ref();
-        let (contexts, news_of) = webgl.ok_or(webgl::NoContext::NoGpu)?;
-        let (context, created) = contexts.create(wanted, news_of(canvas))?;
+        let (context, created) = webgl.ok_or(webgl::NoContext::NoGpu)?.create(wanted)?;
         Ok((Box::new(context), created))
     }
 
@@ -8582,8 +8576,7 @@ mod tests {
         assert_ne!(third[0].1, second[0].1);
 
         is_lost.store(true, std::sync::atomic::Ordering::Relaxed);
-        page.dom
-            .mutate(|cx| cx.webgl_news(cx.node_by_id(canvas).unwrap()));
+        page.dom.mutate(|cx| cx.webgl_news());
         for _ in 0..2 {
             let shown: Vec<_> = page.view.show_webgl(&page.dom, &images).collect();
             assert_eq!(shown, [(third[0].0, None)]);

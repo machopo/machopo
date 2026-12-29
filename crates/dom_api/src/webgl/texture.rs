@@ -377,10 +377,12 @@ fn fill_with<'gc, O: OpFront>(
         return Ok(());
     };
     // Taking its pixels is when that may be found out.
-    if let ImageBitmapSourceParam::Node(node) = source
-        && let Some(other) = cx.webgl_context(node)
-        && cx.with_webgl(other, |context| context.is_lost())
-    {
+    let other = match source {
+        ImageBitmapSourceParam::Node(node) => cx.webgl_context(node),
+        ImageBitmapSourceParam::Offscreen(canvas) => cx.webgl_context(canvas),
+        _ => None,
+    };
+    if other.is_some_and(|other| cx.with_webgl(other, |context| context.is_lost())) {
         fail(cx, this, gl::INVALID_OPERATION);
         return Ok(());
     }
@@ -425,8 +427,8 @@ fn fill_with<'gc, O: OpFront>(
         },
         ..Default::default()
     };
-    let document = cx.node_id(cx.document_of(cx.webgl_canvas(this)));
-    let bitmap = cx.lend_frame_layout(Some(document), |layout| layout.image_bitmap(data, options));
+    let document = cx.webgl_document(this);
+    let bitmap = cx.lend_frame_layout(document, |layout| layout.image_bitmap(data, options));
     let bitmap = bitmap.flatten();
     let pixels = bitmap.as_ref().and_then(|bitmap| {
         let (width, height) = bitmap.size;

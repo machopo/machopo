@@ -10,8 +10,8 @@ use std::sync::Arc;
 use elise::{Gc, GcObject, HeapVector, JsEdge, LocalExternal, Member};
 
 use crate::{
-    Cx, DocumentData, DocumentDataInit, DocumentReadyState, DomString, FrameLoad, Listener, NameId,
-    NodeId, NodeKind, NodeRef, sites,
+    CanvasHost, Cx, DocumentData, DocumentDataInit, DocumentReadyState, DomString, FrameLoad,
+    Listener, NameId, NodeId, NodeKind, NodeRef, sites,
 };
 
 /// A window: its document, its location once asked for, its listeners and
@@ -709,11 +709,20 @@ impl<'gc> Cx<'_, 'gc> {
         true
     }
 
-    /// `queue_element_task` of `canvas` hearing that its WebGL context is lost.
-    pub(crate) fn queue_webgl_lost_task(&self, canvas: NodeRef<'gc>) {
-        if let Some(window) = self.window_of(self.document_of(canvas)) {
-            let event = crate::names::event::WEBGLCONTEXTLOST;
-            self.push_element_task(window, canvas, event, WEBGL_LOST, 0);
+    /// A task in which `canvas` hears that its WebGL context is lost.
+    pub(crate) fn queue_webgl_lost_task(&self, canvas: CanvasHost<'gc>) {
+        match canvas {
+            CanvasHost::Html(canvas) => {
+                if let Some(window) = self.window_of(self.document_of(canvas)) {
+                    let event = crate::names::event::WEBGLCONTEXTLOST;
+                    self.push_element_task(window, canvas, event, WEBGL_LOST, 0);
+                }
+            }
+            CanvasHost::Offscreen(canvas) => {
+                if let Some(context) = self.offscreen_canvas_execution_context(canvas) {
+                    self.push_target_task(context, canvas, WEBGL_LOST, 0);
+                }
+            }
         }
     }
 

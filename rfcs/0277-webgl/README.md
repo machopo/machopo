@@ -105,10 +105,20 @@ renderer 只記它本來就得記的，其他的問 GPU process（WebKit 的做�
 - `alpha`、`premultipliedAlpha`、`antialias`（MSAA，交出去之前合成一張）、`preserveDrawingBuffer`（留著原本的、交一份複本）都照規範。
 - 要像素的地方（`toDataURL`、`toBlob`、`drawImage`、`createImageBitmap`、列印）從 GPU process 讀回來。
 
+### worker 裡的 canvas
+
+網頁把 `<canvas>` 交給 worker 之後（`transferControlToOffscreen()`），圖直接到 Viz，不經過 main thread（「已決定的事項」第 13 條）：
+
+- **那一層說的是哪個 context，不是第幾張**。WebGL 的 thread 每畫好一張，就換掉那個 context 給人看的那一張，叫 Viz 重畫。
+- **main thread 只在大小或 context 換了時才要做事**，每一張它都不知道，忙著時動畫照樣走。
+- **不和頁面的 frame 對齊**：worker 和 main thread 本來就各跑各的，規範也沒有說要對齊。
+- **worker 跑得比 GPU 快時**，沒畫好的到了兩張就不叫它的 `requestAnimationFrame()`（Chromium 也是兩張）。
+- **main thread 要像素時**（`drawImage(canvas)`、`toDataURL()`、列印），向 GPU process 要那個 context 最新給人看的那一張。
+
 ### context 會不見
 
 - **網頁要準備好它隨時會沒了**，這是規範的一部分：`webglcontextlost`、`webglcontextrestored`。GPU process 換掉、GPU 重置、開太多個，都走這條路。
-- **數量有上限**：一個 renderer 同時畫的 16 個，超過時收掉最久沒用的，Console 有警告（和 Chromium、WebKit 一樣；它們的 worker 是 4 個，第 4 段再加）。
+- **數量有上限**：一個 renderer 同時畫的 16 個，超過時收掉最久沒用的，Console 有警告，worker 裡每個 worker 4 個（和 Chromium、WebKit 一樣）。
 - **GPU 重置之後**，ANGLE 在 sandbox 裡開不了新的 device，所以那個 GPU process 結束、換一個新的（Chromium 也是）。
 - **一個網站一直弄壞它時，不再給它 WebGL**，而且不算進「GPU process 當掉太多次就退回 Browser 的 process」：不然一個壞的網頁就讓整個瀏覽器少一層保護。
 
@@ -222,6 +232,11 @@ renderer 只記它本來就得記的，其他的問 GPU process（WebKit 的做�
 12. **畫布的顏色做 `display-p3`，浮點數的畫布先不做**（2026-12-29；三家的做法見 `details.md` 的「畫布的顏色」）。`drawingBufferColorSpace` 和 `unpackColorSpace` 都做：顯示、讀回來和圖片變成 texture 時換算成對的顏色，視窗是 sRGB，更鮮豔的顏色會被切掉。
    - 不選只有 sRGB：三家都有 `display-p3`，用它的網頁在我們這裡顏色會偏淡。之後整個瀏覽器支援廣色域時，這段換算還用得到。
    - 不選連 `drawingBufferStorage()` 一起做（Chromium）：它主要給 HDR 用，我們的視窗每個顏色是 8 位元，做了看不出差別；查過的 7 個函式庫都沒有用到。等視窗支援廣色域或 HDR 時一起做。
+13. **worker 畫的圖直接到 Viz，不經過 main thread**，和 `<video>` 一樣；main thread 只說 canvas 在哪裡、多大（2026-12-29；三種做法見 `details.md` 的「worker 的圖怎麼到畫面上」）。網頁把 WebGL 搬到 worker，就是要 main thread 忙的時候動畫還能走。
+   - 誰這樣做：Firefox（影片和 `OffscreenCanvas` 走同一條路）、WebKit（worker 直接換掉那一層的內容）。
+   - 不選經過 main thread：做的最少，但 main thread 忙著時動畫就停住，三家的 WebGL 都不這樣。
+   - 不選每個 canvas 自己一個 frame sink（Chromium）：登記、換大小、交 frame 都要各做一套，網頁看不出差別。
+   - 代價：canvas 換大小時，頁面的排版還是要等 main thread。
 
 ## 待決定
 

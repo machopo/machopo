@@ -311,7 +311,13 @@ pub(crate) fn run_element_task<H: ScriptHost>(
             (ElementTaskKind::Media(task), Some(element)) => {
                 crate::media_element::run_media_task(host, &element, task);
             }
-            (ElementTaskKind::WebGlLost, Some(canvas)) => crate::webgl::run_lost(host, &canvas),
+            (ElementTaskKind::WebGlLost, element) => {
+                // An `OffscreenCanvas`'s has its window's document as the element.
+                let offscreen = target.map(TargetRoot::EventTarget);
+                if let Some(canvas) = offscreen.or(element.map(TargetRoot::Node)) {
+                    crate::webgl::run_lost(host, &canvas);
+                }
+            }
             (ElementTaskKind::CanvasBlob(id), _) => crate::canvas::run_blob_task(host, id),
             (ElementTaskKind::ImageBitmap(id), _) => crate::canvas::run_image_bitmap_task(host, id),
             (ElementTaskKind::Script, Some(element)) => {
@@ -466,7 +472,6 @@ pub(crate) fn run_element_task<H: ScriptHost>(
                 | ElementTaskKind::Script
                 | ElementTaskKind::HashChange(..)
                 | ElementTaskKind::Storage(_)
-                | ElementTaskKind::WebGlLost
                 | ElementTaskKind::WindowLoad
                 | ElementTaskKind::DocumentEnd
                 | ElementTaskKind::JavaScriptUrls

@@ -34,14 +34,9 @@ impl Page {
         self.gpu.0.lock().unwrap().refuses = why;
     }
 
-    /// Whoever draws has news of the context of `c`.
+    /// Whoever draws has news of a context.
     fn has_news(&mut self) {
-        let document = self.document;
-        self.engine.dom_mut().mutate(|cx| {
-            let document = cx.node_by_id(document).unwrap();
-            let canvas = cx.element_by_id(document, "c").unwrap();
-            cx.webgl_news(canvas);
-        });
+        self.engine.dom_mut().mutate(|cx| cx.webgl_news());
     }
 
     /// What the page wrote in `log` since the last time, once the tasks are done that are due
@@ -119,14 +114,17 @@ fn a_page_hears_that_its_context_is_lost() {
 
     // Also one that calls nothing.
     let mut page = Page::that_listens();
-    page.eval("c.id = 'c'; document.append(c); 0");
+    page.eval(
+        "var o = new OffscreenCanvas(1, 1); o.getContext('webgl');
+         o.addEventListener('webglcontextlost', () => log.push('offscreen')); 0",
+    );
     page.has_news();
     assert_eq!(page.hears(), "", "nothing of it is news");
     page.frame();
     page.is_lost(Loss::Gpu);
     page.has_news();
     assert_eq!(page.frame(), (vec![None], vec![]));
-    assert_eq!(page.hears(), "lost true");
+    assert_eq!(page.hears(), "lost true,offscreen");
 }
 
 /// `WEBGL_lose_context`: the page has the same context and the same extension, and all else
@@ -237,7 +235,6 @@ fn a_context_that_the_gpu_lost_is_there_again_later() {
 #[test]
 fn one_context_too_many() {
     let mut page = Page::that_listens();
-    page.eval("c.id = 'c'; document.append(c); 0");
     page.asked_for();
     page.is_lost(Loss::TooMany);
     page.refuses(Some(NoContext::Failed));

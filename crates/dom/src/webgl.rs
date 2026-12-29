@@ -1,4 +1,4 @@
-//! A `<canvas>`'s WebGL context and what a page makes with it (Blink's
+//! A canvas's WebGL context and what a page makes with it (Blink's
 //! `WebGLRenderingContextBase` and `WebGLObject`s), over the `webgl` crate's data:
 //! here is what they keep alive. OpenGL goes on using what is bound though a page let go
 //! of it, so the context keeps that.
@@ -6,7 +6,9 @@
 use std::cell::Cell;
 use std::time::Duration;
 
-use elise::{External, Gc, GcObject, HeapVector, JsEdge, LocalExternal, Member, Persistent};
+use elise::{
+    External, Gc, GcObject, HeapVector, JsEdge, LocalExternal, Member, Persistent, WeakMember,
+};
 use gfx::Size;
 use webgl::object::{
     Buffer, FenceSync, Framebuffer, Program, Query, Renderbuffer, Sampler, Shader, Texture,
@@ -16,14 +18,16 @@ use webgl::{
     ActiveInfo, Created, Extension, Gpu, Loss, ShaderPrecision, WebGlPictureId, WebGlVersion,
 };
 
-use crate::{Cx, DomString, Event, NativeAction, Node, NodeRef, sites};
+use crate::{
+    CanvasHost, Cx, DomString, Event, EventTargetImpl, NativeAction, Node, NodeId, NodeRef, sites,
+};
 
-/// A `<canvas>`'s WebGL context (Blink's `WebGLRenderingContext` and
-/// `WebGL2RenderingContext`).
+/// A canvas's WebGL context (Blink's `WebGLRenderingContext` and `WebGL2RenderingContext`).
 #[derive(GcObject)]
 pub struct WebGlRenderingContext {
-    /// Its canvas element (`canvas`), which keeps it.
-    canvas: Member<Node>,
+    /// Its canvas (`canvas`), which keeps it: an element, or else the next.
+    html_canvas: Member<Node>,
+    offscreen_canvas: Member<EventTargetImpl>,
     /// Which is its interface.
     version: External<WebGlVersion>,
     /// Taken and put back (a move, no borrow).
@@ -62,6 +66,12 @@ pub struct WebGlRenderingContext {
     /// What the page asked for by `getExtension`, one of each.
     extensions: Member<HeapVector<WebGlExtension>>,
     wrapper: JsEdge,
+}
+
+/// One of a DOM's contexts, as long as its page can reach it.
+#[derive(GcObject)]
+pub(crate) struct WebGlContextRef {
+    context: WeakMember<WebGlRenderingContext>,
 }
 
 /// Which buffers vertices are read from: a context has them, and each vertex array.
@@ -207,24 +217,37 @@ pub enum WebGlUnitBinding {
 
 impl<'gc> Cx<'_, 'gc> {
     /// `canvas`'s WebGL context, if it has one.
-    pub fn webgl_context(&self, canvas: NodeRef<'gc>) -> Option<Gc<'gc, WebGlRenderingContext>> {
-        self.existing_element_data(canvas)?
-            .webgl_context
-            .get(self.gc)
+    pub fn webgl_context(
+        &self,
+        canvas: impl Into<CanvasHost<'gc>>,
+    ) -> Option<Gc<'gc, WebGlRenderingContext>> {
+        match canvas.into() {
+            CanvasHost::Html(canvas) => {
+                let data = self.existing_element_data(canvas)?;
+                data.webgl_context.get(self.gc)
+            }
+            CanvasHost::Offscreen(canvas) => self.offscreen_canvas_webgl(canvas).get(self.gc),
+        }
     }
 
     /// `canvas`, which has no context, has one from now on.
     pub fn create_webgl_context(
         &self,
-        canvas: NodeRef<'gc>,
+        canvas: impl Into<CanvasHost<'gc>>,
         context: webgl::Context,
     ) -> Gc<'gc, WebGlRenderingContext> {
+        let canvas = canvas.into();
+        let (html_canvas, offscreen_canvas) = match canvas {
+            CanvasHost::Html(canvas) => (Some(canvas), None),
+            CanvasHost::Offscreen(canvas) => (None, Some(canvas)),
+        };
         let vertices = self.create_webgl_vertices(attributes_of_each(&context));
         let version = context.version();
         let context = self.gc.alloc_in(
             &sites::OTHER,
             WebGlRenderingContextInit {
-                canvas: Some(canvas),
+                html_canvas,
+                offscreen_canvas,
                 version: External::new(version),
                 context: External::new(Cell::new(Some(Box::new(context)))),
                 is_used: Cell::new(false),
@@ -253,12 +276,34 @@ impl<'gc> Cx<'_, 'gc> {
                 wrapper: (),
             },
         );
-        self.element_data(canvas)
-            .webgl_context
-            .set(self.gc, Some(context));
+        match canvas {
+            CanvasHost::Html(canvas) => {
+                let data = self.element_data(canvas);
+                data.webgl_context.set(self.gc, Some(context));
+            }
+            CanvasHost::Offscreen(canvas) => self.set_offscreen_canvas_webgl(canvas, context),
+        }
+        self.remember_webgl(context);
         // What it draws on shows with nothing on it, too: without alpha it is black.
         self.webgl_drew(context);
         context
+    }
+
+    /// `context` hears of news from now on.
+    fn remember_webgl(&self, context: Gc<'gc, WebGlRenderingContext>) {
+        let slot = &self.changes.webgl_contexts;
+        let contexts = slot
+            .take()
+            .unwrap_or_else(|| Persistent::new(self.gc, HeapVector::new(self.gc, 1)));
+        let all = contexts.get(self.gc);
+        crate::intersection::prune(self, all, |one: Gc<'gc, WebGlContextRef>| {
+            one.context.get(self.gc).is_some()
+        });
+        let one = WebGlContextRefInit {
+            context: Some(context),
+        };
+        all.push(self.gc, self.gc.alloc_in(&sites::OTHER, one));
+        slot.set(Some(contexts));
     }
 
     /// There is `gpu` for `context`, which was lost, made as `created` says: it is as new
@@ -269,9 +314,9 @@ impl<'gc> Cx<'_, 'gc> {
         gpu: Box<dyn Gpu>,
         created: Created,
     ) {
-        let (width, height) = self.canvas_size(self.webgl_canvas(context));
+        let size = self.canvas_host_size(self.webgl_canvas(context));
         let count = self.with_webgl(context, |data| {
-            data.restore(gpu, created, Size::new(width, height));
+            data.restore(gpu, created, size);
             attributes_of_each(data)
         });
         let vertices = self.create_webgl_vertices(count);
@@ -315,20 +360,27 @@ impl<'gc> Cx<'_, 'gc> {
     /// `context` was just found to be lost: its page is told in a task of its own, and shows
     /// nothing of it any more.
     fn webgl_lost(&self, context: Gc<'gc, WebGlRenderingContext>, loss: Loss) {
-        let canvas = self.webgl_canvas(context);
         if loss == Loss::TooMany {
-            let document = self.node_id(self.document_of(canvas));
             let text = "There are too many WebGL contexts: the one not used for longest is lost.";
-            self.warn_console(Some(document), text.to_owned());
+            self.warn_console(self.webgl_document(context), text.to_owned());
         }
-        self.queue_webgl_lost_task(canvas);
+        self.queue_webgl_lost_task(self.webgl_canvas(context));
         self.webgl_drew(context);
     }
 
-    /// Whoever draws for the WebGL context of `canvas` has news of it: it may be lost, or
-    /// there may be room for another in its place.
-    pub fn webgl_news(&self, canvas: NodeRef<'gc>) {
-        if let Some(context) = self.webgl_context(canvas) {
+    /// Whoever draws for the DOM's WebGL contexts has news of some: one may be lost, or there
+    /// may be room for another in its place.
+    pub fn webgl_news(&self) {
+        let Some(contexts) = self.changes.webgl_contexts.take() else {
+            return;
+        };
+        let all = contexts.get(self.gc);
+        self.changes.webgl_contexts.set(Some(contexts));
+        for index in 0..all.len() {
+            let one = all.get(self.gc, index);
+            let Some(context) = one.and_then(|one| one.context.get(self.gc)) else {
+                continue;
+            };
             let time = self.with_webgl(context, |data| {
                 data.is_lost_now();
                 data.has_room()
@@ -346,8 +398,15 @@ impl<'gc> Cx<'_, 'gc> {
     ) {
         if let Some(time) = time {
             let time = time.as_secs_f64() * 1000.0;
-            let canvas = self.webgl_canvas(context);
-            self.add_native_timer(canvas, NativeAction::RestoreWebGl, 0, time, None);
+            let action = NativeAction::RestoreWebGl;
+            match self.webgl_canvas(context) {
+                CanvasHost::Html(canvas) => self.add_native_timer(canvas, action, 0, time, None),
+                CanvasHost::Offscreen(canvas) => {
+                    if let Some(context) = self.offscreen_canvas_execution_context(canvas) {
+                        self.add_target_timer(context, canvas, action, time);
+                    }
+                }
+            }
         }
     }
 
@@ -369,8 +428,8 @@ impl<'gc> Cx<'_, 'gc> {
 
     /// The canvas of `context` may be of another size: with nothing on it, if it is.
     pub(crate) fn resize_webgl(&self, context: Gc<'gc, WebGlRenderingContext>) {
-        let (width, height) = self.canvas_size(self.webgl_canvas(context));
-        if self.with_webgl(context, |data| data.resize(Size::new(width, height))) {
+        let size = self.canvas_host_size(self.webgl_canvas(context));
+        if self.with_webgl(context, |data| data.resize(size)) {
             self.webgl_drew(context);
         }
     }
@@ -378,8 +437,12 @@ impl<'gc> Cx<'_, 'gc> {
     /// `context` has something to show that it hadn't: the next frame does, if its canvas
     /// is in it.
     pub fn webgl_drew(&self, context: Gc<'gc, WebGlRenderingContext>) {
-        if !context.has_drawn.replace(true) {
-            self.record_canvas_draw(self.webgl_canvas(context));
+        if context.has_drawn.replace(true) {
+            return;
+        }
+        match self.webgl_canvas(context) {
+            CanvasHost::Html(canvas) => self.record_canvas_draw(canvas),
+            CanvasHost::Offscreen(canvas) => self.mark_offscreen_placeholder_dirty(canvas),
         }
     }
 
@@ -395,8 +458,17 @@ impl<'gc> Cx<'_, 'gc> {
         *context.into_ref().version.get()
     }
 
-    pub fn webgl_canvas(&self, context: Gc<'gc, WebGlRenderingContext>) -> NodeRef<'gc> {
-        context.canvas.get(self.gc).expect("a context's canvas")
+    pub fn webgl_canvas(&self, context: Gc<'gc, WebGlRenderingContext>) -> CanvasHost<'gc> {
+        if let Some(canvas) = context.html_canvas.get(self.gc) {
+            return CanvasHost::Html(canvas);
+        }
+        let canvas = context.offscreen_canvas.get(self.gc);
+        CanvasHost::Offscreen(canvas.expect("a context's canvas"))
+    }
+
+    /// The document that `context` is in: none in a worker.
+    pub fn webgl_document(&self, context: Gc<'gc, WebGlRenderingContext>) -> Option<NodeId> {
+        self.canvas_host_document(self.webgl_canvas(context))
     }
 
     /// `f` on `context`'s data (taken out and put back). What it has to send goes at the

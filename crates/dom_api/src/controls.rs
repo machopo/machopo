@@ -343,7 +343,9 @@ pub fn run_native_timer<H: ScriptHost>(
             host.mutate(|cx| cx.media_timer_due(element.get(cx.gc), action, data, now));
         }
         NativeAction::OwnerLoad => crate::frame::owner_load_due(host, element, data),
-        NativeAction::RestoreWebGl => crate::webgl::run_restore(host, element),
+        NativeAction::RestoreWebGl => {
+            crate::webgl::run_restore(host, &TargetRoot::Node(element.clone()));
+        }
         // Target-scoped native timers (`AbortSignal` / `XMLHttpRequest` / `EventSource`),
         // handled in `timer::run_task`.
         NativeAction::AbortTimeout

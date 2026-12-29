@@ -1092,8 +1092,9 @@ impl RenderThread {
             build_text_context(test_fonts, &main_fonts, &text_to_browser, &text_scheduler)
                 .expect("worker-only renderer attempted to initialize main-thread TextContext")
         });
-        let webgl = scheduler.webgl().cloned();
-        let shared = shared.with_webgl(webgl.map(|webgl| (webgl, scheduler.webgl_news())));
+        let webgl = scheduler.webgl();
+        let webgl = webgl.map(|webgl| webgl.of_main_thread(scheduler.webgl_news()));
+        let shared = shared.with_webgl(webgl);
         let shared = Rc::new(shared);
         tracing::info!(raster = raster::BACKEND, "renderer main thread up");
         #[expect(
@@ -2032,14 +2033,9 @@ impl RenderThread {
                 }
                 true
             }
-            MainThreadTask::WebGlNews { canvas } => {
+            MainThreadTask::WebGlNews => {
                 if let Some(engine) = &mut self.engine {
-                    engine.dom_mut().mutate(|cx| {
-                        // It may be gone.
-                        if let Some(canvas) = cx.node_by_id(canvas) {
-                            cx.webgl_news(canvas);
-                        }
-                    });
+                    engine.dom_mut().mutate(|cx| cx.webgl_news());
                 }
                 true
             }

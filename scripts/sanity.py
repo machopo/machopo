@@ -433,6 +433,7 @@ STATICS_ALLOWED = {
         "a renderer in a process of its own has its own flag, set as its own trace starts",
     ("crates/renderer/src/worker_thread.rs", "ENGINE_GONE"):
         "a unit test's flag, set as its worker's engine goes (its module is the tests')",
+    ("crates/renderer/src/worker_thread.rs", "DRAWS"): "who hears what a unit test's worker's engine does, as ENGINE_GONE",
     ("crates/bindings/src/unified_heap.rs", "RECEIVER_UNWRAPS"): "tests' counters (thread-local)",
     ("crates/media_ffmpeg/src/d3d12.rs", "WARP"): "the unit tests' turns with the CPU's device, which a process has one of",
     ("crates/media_platform/src/macos/library.rs", "LIBRARY"):

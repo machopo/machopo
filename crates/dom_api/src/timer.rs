@@ -9,7 +9,9 @@
 //! reported at its window (`report_exception`): an `ErrorEvent`, logged by
 //! the engine if no listener cancels it.
 
-use dom::{Dom, ErrorInfo, ExecutionContext, GlobalRef, GlobalRoot, Window, WorkerGlobalScope};
+use dom::{
+    Dom, ErrorInfo, ExecutionContext, GlobalRef, GlobalRoot, TargetRoot, Window, WorkerGlobalScope,
+};
 use elise::{Gc, Persistent};
 
 use crate::typed::{Callback, OpFront, ScriptHost};
@@ -196,6 +198,9 @@ fn run_native_timer<H: ScriptHost>(
             }
             (dom::NativeAction::EventSourceReconnect, Some(es), _) => {
                 crate::eventsource::reconnect_fired(host, &es, data);
+            }
+            (dom::NativeAction::RestoreWebGl, Some(canvas), _) => {
+                crate::webgl::run_restore(host, &TargetRoot::EventTarget(canvas));
             }
             (_, _, Some(element)) => {
                 crate::controls::run_native_timer(host, &element, action, data, now);

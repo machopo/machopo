@@ -902,17 +902,16 @@ pub trait FrameLayout: Any {
         None
     }
 
-    /// A WebGL context for `canvas` as it is `wanted`, and what doesn't change of it, once it
-    /// is there (Blink's `Platform::CreateWebGLGraphicsContextProvider`). The host says when
-    /// there is news of it (`Cx::webgl_news`): it is lost, or there may be one where there
-    /// was no room.
+    /// A WebGL context as it is `wanted`, and what doesn't change of it, once it is there
+    /// (Blink's `Platform::CreateWebGLGraphicsContextProvider`). The host says when there is
+    /// news of one (`Cx::webgl_news`): it is lost, or there may be one where there was no
+    /// room.
     /// By default there can't be one: a host with no GPU.
     fn create_webgl_context(
         &mut self,
-        canvas: NodeId,
         wanted: webgl::Wanted,
     ) -> Result<(Box<dyn webgl::Gpu>, webgl::Created), webgl::NoContext> {
-        let _ = (canvas, wanted);
+        let _ = wanted;
         Err(webgl::NoContext::NoGpu)
     }
 
