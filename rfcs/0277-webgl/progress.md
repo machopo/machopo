@@ -32,7 +32,7 @@
 | 4a `OffscreenCanvas` 的 context，在 main thread 和 worker 裡：畫、讀回來、`transferToImageBitmap()`、數量的上限、不見和回來 | 完成 | 2026-12-29 |
 | 4b worker 畫的圖到畫面上，main thread 讀得到 | 完成 | 2026-12-29 |
 | 4c Khronos 和 WPT 的 `OffscreenCanvas` 測試，沒過的修好或說明 | 完成 | 2026-12-29 |
-| 4d fuzz、文件，整段的檢查 | | |
+| 4d fuzz、文件，整段的檢查 | 完成 | 2026-12-29 |
 | 5 預設打開 | | |
 
 ## 驗收
@@ -607,7 +607,7 @@
 **和原本想的不一樣的**：
 
 - **一張要到 GPU 畫完才算不在路上**。原本和頁面的 canvas 一樣，指令做完就算；但頁面的有 frame 擋著，worker 的沒有，GPU 慢的時候沒畫的會越積越多。代價是 GPU 還在畫的時候，`WebGL` 那條 thread 每 1 ms 看一次畫完了沒有。
-- **看得到、讀得到的那一張不跟著 worker 走**：worker 停掉之後 `<canvas>` 上還是最後一張，所以 context 收掉、圖留著，直到 `<canvas>` 沒了。留著的也算在 32 個裡，不夠時先收它們。
+- **看得到、讀得到的那一張不跟著 worker 走**：worker 停掉之後 `<canvas>` 上還是最後一張，所以 context 收掉、圖留著，直到 `<canvas>` 沒了。留著的也算在一個 process 的上限裡，不夠時先收它們。
 - **停掉 worker 時，它的 context 不再算「不見了」**（4a 是這樣做的）：不見了的話，畫面上那一張也會沒有。改成 worker 自己不能再等、不能再畫，別人照樣讀得到。
 
 **查證**：4a 說 Chrome 沒有全部加起來的上限，那時沒有看原始碼。這次看了：Blink 的清單是每個 thread 一份（`webgl_rendering_context_base.cc` 的 `ActiveContexts()`），GPU process 建 context 時也不數有幾個（`gpu_channel.cc` 的 `CreateCommandBuffer`），所以沒有錯。
@@ -648,3 +648,17 @@ GPU 忙得過來時一樣；忙不過來時，worker 的比頁面自己畫的還
 **找到的問題**：`offscreencanvas-transfer-image-bitmap` 第一次沒過。它在頁面上開 16 個 context，再開 16 個 worker 各一個，再開 16 個 worker 裡的 worker 各一個，一共 48 個，超過一個 process 的 32 個；Chrome 沒有這個上限。改成 64 個（頁面的 16 個加上 12 個 worker 各 4 個）。不拿掉：惡意的網頁可以用它佔 GPU process 的記憶體。
 
 **WPT**：`html/canvas/offscreen/manual`、`imagebitmap` 裡用到 WebGL 的（`offscreencanvas.getcontext`、`transfer.to.imagebitmap`、`resize`、`transferrable`，頁面和 worker 的都有；`imageBitmapRendering-transferFromImageBitmap-webgl`）和 `css/css-transforms/animation/canvas-webgl-translate-in-animation`，加上 `--webgl=any` 時全過。清單上的測試不帶這個開關，所以到第 5 段預設打開時才加進 `tests/wpt/include.txt`。同一次跑的別的測試沒過的，都和 WebGL 無關（SVG 的圖片、影片的顏色、worker 裡的字型、2D context 的 `toneMapping`）。
+
+### 4d（2026-12-29，同一台）
+
+**fuzz**：五個 fuzzer 各跑 5 分鐘、2 個 process（`renderer_to_gpu` 30 萬次，`gpu_to_renderer` 16 萬次），沒有找到問題；4b 加的訊息照型別產生，自動在裡面。隨機的 WebGL 指令在顯示卡上跑 36,000 頁、lavapipe 上 18,000 頁，都過。
+
+**Khronos 的整套**（Radeon）：WebGL 1 過 971 頁裡的 958 頁（3g 是 937），WebGL 2 過 2,865 頁裡的 2,782 頁（3g 是 2,684）。多的剛好是 4c 的 21 頁和 98 頁，沒過的都在 `scripts/webgl/expected.txt`。
+
+**整段的檢查**（整個第 4 段）：
+
+- 整個 workspace 的測試過 11,236 個，1 個沒過：`shell` 的 `whatever_a_renderer_does_each_picture_comes_once_and_goes_back`，解影片的測試。機器很忙時 900 次裡約 40 次不過，4b 之前的版本也一樣，所以不是這一段弄壞的。原因在測試自己：它送出一包會讓驅動失敗的資料，GPU 那一側可能在 `send()` 回來之前就說失敗了，`send()` 直接回錯誤，測試還沒有記下這是它自己弄壞的。在 repo 外試過先記下再看錯誤，1,500 次都過；還沒有改進來。
+- 整個 workspace 的 clippy、`cargo fmt --check`、八個 `sanity.py`、`protocol_overview.py --check` 通過。
+- process 邊界：84 個情境和 20 個新的隨機種子都和預期一樣。
+- 真視窗的情境（Wayland）：127 份都過；驅動視窗的 pipe 測試和 Wayland 的平台測試也過。
+- 沒有在 macOS 和 Windows 上跑過，留到整份 RFC 做完時一起。
