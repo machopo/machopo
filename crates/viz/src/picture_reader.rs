@@ -19,7 +19,7 @@ use crate::decoded_pictures::DecodingDevice;
 use crate::display::SharedImageHandle;
 use crate::gpu_context::GpuContext;
 use crate::video::PictureArea;
-use crate::wgpu_renderer::{AlphaType, SurfaceOrigin, uploaded};
+use crate::wgpu_renderer::{AlphaType, SurfaceOrigin, VideoImageBacking, uploaded};
 
 /// How often it is seen whether the GPU is done: it takes a millisecond or
 /// two.
@@ -403,10 +403,29 @@ pub(crate) struct PictureToRead {
     pub(crate) gpu: Weak<GpuContext>,
     pub(crate) bind_group: wgpu::BindGroup,
     pub(crate) area: PictureArea,
-    pub(crate) _held: Arc<dyn Any + Send + Sync>,
+    pub(crate) held: HeldPicture,
+}
+
+/// What a decoder doesn't have a picture back for.
+pub(crate) enum HeldPicture {
+    /// It has it back as soon as nobody holds this.
+    ByItself(Arc<dyn Any + Send + Sync>),
+    /// An image of it, which sees to it by itself that the GPU has read it before.
+    ByImage(Arc<VideoImageBacking>),
 }
 
 impl PictureToRead {
+    /// Lets go of it: the decoder has it back once `gpu`, which it is on, has done all that was
+    /// submitted till now.
+    pub(crate) fn drop_once_read(self, gpu: &GpuContext) {
+        match self.held {
+            HeldPicture::ByItself(held) => gpu.drop_once_read(held),
+            // Not once the GPU has read it: whoever finds that may be submitting, and an image
+            // waits for its turn to submit as it goes, for good then.
+            HeldPicture::ByImage(image) => drop(image),
+        }
+    }
+
     /// Its samples of Y, then those of U, and those of V: each plane's rows from
     /// the top, with nothing between them. `None` if the device is lost, or
     /// fails it.

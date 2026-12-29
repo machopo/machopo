@@ -567,6 +567,8 @@ impl GpuContext {
 
     /// Drops `held` once the GPU has done everything submitted to the device
     /// till now, on the thread that finds it has: this one, if so already.
+    /// That may have `submit_lock`, as wgpu looks while something is
+    /// submitted: nothing that takes it as it is dropped is to be `held`.
     /// [`still_reads`](Self::still_reads) is asked till then.
     pub(crate) fn drop_once_read(&self, held: impl Send + 'static) {
         let being_read = self.being_read.clone();

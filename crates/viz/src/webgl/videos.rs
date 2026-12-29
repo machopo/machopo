@@ -221,7 +221,7 @@ impl Videos {
         }
         if let Left::OnGpu(Some(picture)) = left {
             // The decoder writes over it once it has it back.
-            gpu.drop_once_read(picture);
+            picture.drop_once_read(&gpu);
         }
     }
 
@@ -343,6 +343,10 @@ mod tests {
     ];
     const FLAT: u32 = gl::GL_TEXTURE_2D;
     const PROCESS: ChildProcessId = ChildProcessId(7);
+    const PICTURE: DecodedPictureId = DecodedPictureId {
+        decoder: VideoDecoderId(1),
+        number: 1,
+    };
 
     /// What a device is given next it does later. Too early, and nothing is seen here.
     struct Later {
@@ -400,15 +404,11 @@ mod tests {
         visible: Rect,
         held: impl Send + Sync + 'static,
     ) -> PictureToRead {
-        let id = DecodedPictureId {
-            decoder: VideoDecoderId(1),
-            number: 1,
-        };
         let device: DecodingDevice = images.decoding_device().unwrap();
         let picture = device.picture(textures.planes(), visible, held).unwrap();
-        images.add_decoded_picture(PROCESS, id, picture);
-        let picture = images.decoded_picture_to_read(PROCESS, id).unwrap();
-        images.release_decoded_picture(PROCESS, id);
+        images.add_decoded_picture(PROCESS, PICTURE, picture);
+        let picture = images.decoded_picture_to_read(PROCESS, PICTURE).unwrap();
+        images.release_decoded_picture(PROCESS, PICTURE);
         picture
     }
 
@@ -914,6 +914,45 @@ mod tests {
             gpu.finish();
             assert!(!gpu.still_reads());
             assert_eq!(given_back.try_recv(), Err(TryRecvError::Disconnected));
+        });
+    }
+
+    /// The page and Viz are done with its image before the GPU has read it for a texture, and
+    /// it is Viz that finds it has, in the midst of submitting a frame.
+    #[test]
+    fn a_picture_whose_image_is_gone_goes_back_as_viz_submits() {
+        let _gpu = drawing_tests::gpu();
+        with_context(WebGlVersion::Two, |display, context, images| {
+            let device = images.decoding_device().unwrap();
+            let picture = Picture::solid(Size::new(8, 8), HD, [126, 128, 128]);
+            let textures = &Textures::each(&device, &picture)[0];
+            let (give_back, given_back) = bounded::<()>(0);
+            let whole = Rect::new(0, 0, 8, 8);
+            let its = device.picture(textures.planes(), whole, give_back);
+            images.add_decoded_picture(PROCESS, PICTURE, its.unwrap());
+            let image = images.take_decoded_picture(PROCESS, PICTURE, HD).unwrap();
+            let left = images.decoded_picture_to_read(PROCESS, PICTURE).unwrap();
+            let gpu = images.gpu().unwrap();
+            gpu.finish();
+            let later = Later::new(&gpu);
+            context.video(display, Some(left), &UPRIGHT).unwrap();
+            drop(image);
+            images.release_decoded_picture(PROCESS, PICTURE);
+            let is_back = move || given_back.try_recv() == Err(TryRecvError::Disconnected);
+            assert!(!is_back() || later.is_now());
+            let (say, said) = bounded(1);
+            std::thread::spawn(move || {
+                while !is_back() {
+                    let _submitting = gpu.submit_lock.lock().unwrap();
+                    gpu.queue.submit([]);
+                }
+                say.send(()).unwrap();
+            });
+            if said.recv_timeout(Duration::from_secs(30)).is_err() {
+                // All that is here waits for that lock too as it goes: no test would end.
+                eprintln!("the thread that submits waits for itself");
+                std::process::abort();
+            }
         });
     }
 

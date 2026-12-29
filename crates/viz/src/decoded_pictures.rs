@@ -19,7 +19,7 @@ use protocol::viz::{ChildProcessId, DecodedPictureId, YuvColorSpace, chroma_size
 
 use crate::display::SharedImageHandle;
 use crate::gpu_context::GpuContext;
-use crate::picture_reader::PictureToRead;
+use crate::picture_reader::{HeldPicture, PictureToRead};
 use crate::video::{PictureArea, PlaneConfig, VideoPicture};
 use crate::video_decoders::Decoder;
 use crate::wgpu_renderer::{GpuSharedImages, VideoImageBacking, VideoTextures};
@@ -233,7 +233,7 @@ impl Kept {
                 gpu: picture.gpu.clone(),
                 bind_group: picture.bind_group.clone(),
                 area: picture.area,
-                _held: Arc::clone(&picture.held) as _,
+                held: HeldPicture::ByItself(Arc::clone(&picture.held)),
             }),
             Self::Image(image) => {
                 let image = image.upgrade()?;
@@ -243,7 +243,7 @@ impl Kept {
                     area: image.picture.area,
                     // Not dropped here, where nothing is to be done as the decoder
                     // has it back.
-                    _held: image,
+                    held: HeldPicture::ByImage(image),
                 })
             }
         }
