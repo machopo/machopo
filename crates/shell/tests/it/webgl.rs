@@ -173,6 +173,38 @@ fn a_page_draws_with_webgl_2() {
     assert!(browser.end().success());
 }
 
+/// A page that asks whether its shaders are ready has them compiled on ANGLE's own threads,
+/// of which there are as many as the sandbox lets it count CPUs.
+#[test]
+fn a_page_has_its_shaders_compiled_beside_it() {
+    const COMPILES: &str = r#"return (async () => {
+        const gl = document.createElement('canvas').getContext('webgl2');
+        const ready = gl.getExtension('KHR_parallel_shader_compile').COMPLETION_STATUS_KHR;
+        const program = gl.createProgram();
+        for (const [kind, source] of [
+            [gl.VERTEX_SHADER, 'void main() { gl_Position = vec4(0, 0, 0, 1); }'],
+            [gl.FRAGMENT_SHADER,
+             'precision mediump float; void main() { gl_FragColor = vec4(1); }'],
+        ]) {
+            const shader = gl.createShader(kind);
+            gl.shaderSource(shader, source);
+            gl.compileShader(shader);
+            gl.attachShader(program, shader);
+        }
+        gl.linkProgram(program);
+        while (!gl.getProgramParameter(program, ready))
+            await new Promise(resolve => setTimeout(resolve, 1));
+        return [gl.isContextLost(), gl.getProgramParameter(program, gl.LINK_STATUS)];
+    })()"#;
+    let server = server(&[("/", Route::ok("text/html", "<!DOCTYPE html>"))]);
+    let mut browser = Browser::start_with_args_and_env(&[GPU_PROCESS, "--webgl=any"], &[]);
+    let session = browser.attach();
+    browser.navigate(&session, &server.url("/"));
+    let said = script(&mut browser, &session, COMPILES, json!([])).unwrap();
+    assert_eq!(said, json!([false, true]));
+    assert!(browser.end().success());
+}
+
 /// Uniforms from a buffer that was copied from another, written as part of an array, and read
 /// back into one.
 #[test]

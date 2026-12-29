@@ -906,8 +906,11 @@ pub mod macos {
 (allow file-read-data (subpath "/usr/share/icu"))
 (allow file-read* (subpath "/private/var/db/timezone"))
 
+; What Metal asks of the machine, and the number of CPUs: ANGLE has that
+; many threads compile shaders, and with none it would wait for ever.
 (allow sysctl-read
   (sysctl-name "hw.memsize")
+  (sysctl-name "hw.ncpu")
   (sysctl-name "kern.hv_vmm_present")
   (sysctl-name "kern.osproductversion")
   (sysctl-name-prefix "hw.perflevel"))

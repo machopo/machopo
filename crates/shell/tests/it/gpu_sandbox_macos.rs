@@ -275,8 +275,9 @@ fn a_gpu_process_reaches_nothing_outside_its_process() {
 }
 
 #[test]
-fn a_gpu_process_reads_what_metal_asks_of_the_machine_and_not_what_names_it() {
+fn a_gpu_process_reads_what_metal_and_angle_ask_of_the_machine_and_not_what_names_it() {
     assert_eq!(probe(&["sysctl", "hw.memsize"]), Outcome::Ok(8));
+    assert_eq!(probe(&["sysctl", "hw.ncpu"]), Outcome::Ok(4));
     assert!(matches!(probe(&["sysctl", "kern.osproductversion"]), Outcome::Ok(bytes) if bytes > 0));
     assert_eq!(probe(&["sysctl", "kern.hostname"]), REFUSED);
     assert_eq!(probe(&["sysctl", "kern.bootargs"]), REFUSED);
