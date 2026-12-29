@@ -8,43 +8,26 @@ use compositor_paint::{
     DisplayItemList, FilterQuality, GradientShaderKind, PaintFlags, PaintOp, PaintShader,
     ShaderImage, TiledShader,
 };
-use gfx::{Color, NodeId, RectF, Size, SizeF};
-use layout::SvgNaturalSize;
-use paint::{BackgroundImages, DisplayItem, DisplayItemKind, PaintArtifact};
+use gfx::{Color, NodeId, RectF, SizeF};
+use paint::{DisplayItem, DisplayItemKind, PaintArtifact, PaintImages};
 
 const STYLE: &str = "<style>html, body { margin: 0 } body { font: 20px/1 Ahem }\
      div { width: 80px; height: 80px; border: 10px solid red }</style>";
 
-/// `a.png`, 30x30, and `a.svg`, 15x15; `failed.png` failed, and anything
-/// else is loading.
+/// The one SVG image there is.
 struct Images;
 
-impl BackgroundImages for Images {
-    fn image(&self, url: &str) -> Option<(gfx::ImageData, Size)> {
-        url.ends_with("a.png")
-            .then(|| (gfx::ImageData::new(&b""[..]), Size::new(30, 30)))
-    }
-
-    fn image_failed(&self, url: &str) -> bool {
-        url.ends_with("failed.png")
-    }
-
-    fn svg_url(&self, url: &str) -> Option<(u64, SvgNaturalSize)> {
-        let natural = SvgNaturalSize {
-            width: Some(15.0),
-            height: Some(15.0),
-            ratio: None,
-        };
-        url.ends_with("a.svg").then_some((7, natural))
-    }
-
+impl PaintImages for Images {
     fn svg_image(
         &self,
         image: u64,
         size: SizeF,
         _: Option<NodeId>,
     ) -> Option<(Arc<DisplayItemList>, SizeF)> {
-        assert_eq!((image, size), (7, SizeF::new(15.0, 15.0)));
+        assert_eq!(
+            (image, size),
+            (crate::page::SVG_IMAGE, SizeF::new(15.0, 15.0))
+        );
         let mut record = DisplayItemList::record();
         record.finalize();
         // In device pixels.
@@ -124,8 +107,9 @@ fn draws_red(artifact: &PaintArtifact) -> bool {
 /// The corners and the edges in place of the border, over the background.
 #[test]
 fn a_border_image_is_drawn_in_place_of_the_border() {
-    let artifact =
-        paint_html("<div style='background: lime; border-image: url(http://t/a.png) 10'></div>");
+    let artifact = paint_html(
+        "<div style='background: lime; border-image: url(http://t/square.png) 10'></div>",
+    );
     assert!(!draws_red(&artifact));
     assert_eq!(
         artifact.items[0].kind,
@@ -167,7 +151,7 @@ fn the_border_is_drawn_for_an_image_that_failed() {
     assert!(!red("url(http://t/loading.png)"));
     assert!(red("url(http://t/failed.png)"));
     assert!(red(
-        "image-set(url(http://t/a.png) type(\"image/unknown\"))"
+        "image-set(url(http://t/square.png) type(\"image/unknown\"))"
     ));
     assert!(red("none"));
 }
@@ -177,7 +161,7 @@ fn the_border_is_drawn_for_an_image_that_failed() {
 #[test]
 fn an_image_sets_slices_are_in_css_pixels() {
     let artifact = paint_at(
-        "<div style='border-image: image-set(url(http://t/a.png) 2x) 5 / 7.25px'></div>",
+        "<div style='border-image: image-set(url(http://t/square.png) 2x) 5 / 7.25px'></div>",
         2.0,
     );
     let (src, dst) = stretched(&pieces(&artifact)[3].op);
@@ -190,7 +174,7 @@ fn an_image_sets_slices_are_in_css_pixels() {
 fn a_border_image_is_sampled_as_image_rendering_says() {
     let filter = |rendering: &str| {
         let artifact = paint_html(&format!(
-            "<div style='border-image: url(http://t/a.png) 10 round; \
+            "<div style='border-image: url(http://t/square.png) 10 round; \
                image-rendering: {rendering}'></div>"
         ));
         let pieces = pieces(&artifact);
@@ -209,8 +193,9 @@ fn a_border_image_is_sampled_as_image_rendering_says() {
 /// A tiled piece is a record of its part of the image, repeated.
 #[test]
 fn a_tiled_piece_is_a_record_of_it() {
-    let artifact =
-        paint_html("<div style='border-image: url(http://t/a.png) 10 / 20px space stretch'></div>");
+    let artifact = paint_html(
+        "<div style='border-image: url(http://t/square.png) 10 / 20px space stretch'></div>",
+    );
     let pieces = pieces(&artifact);
     assert_eq!(pieces.len(), 8);
     // The top: 60 long, three tiles of 20 with nothing left.
@@ -229,12 +214,12 @@ fn a_tiled_piece_is_a_record_of_it() {
         (r(0.0, 10.0, 10.0, 10.0), r(0.0, 20.0, 20.0, 60.0))
     );
     let artifact =
-        paint_html("<div style='border-image: url(http://t/a.png) 10 / 25px space'></div>");
+        paint_html("<div style='border-image: url(http://t/square.png) 10 / 25px space'></div>");
     let (tiles, ..) = tiled(&self::pieces(&artifact)[4].op);
     // 50 long: two of 25.
     assert_eq!(tiles.spacing, SizeF::new(0.0, 0.0));
     let artifact =
-        paint_html("<div style='border-image: url(http://t/a.png) 10 / 15px space'></div>");
+        paint_html("<div style='border-image: url(http://t/square.png) 10 / 15px space'></div>");
     let (tiles, ..) = tiled(&self::pieces(&artifact)[4].op);
     // 70 long: four of 15, and 2 round each.
     assert_eq!(tiles.tile, r(17.0, 0.0, 15.0, 15.0));
@@ -332,7 +317,7 @@ fn an_svg_images_pieces_are_records() {
 /// is drawn out there is in the box's ink, or it would be culled.
 #[test]
 fn an_outset_moves_the_pieces_out() {
-    let html = "<div style='margin: 100px; border-image: url(http://t/a.png) 10 / 1 / 2 5px 0 1px'>\
+    let html = "<div style='margin: 100px; border-image: url(http://t/square.png) 10 / 1 / 2 5px 0 1px'>\
          </div>";
     // From 20 above the border box and 1 to its left, to 5 to its right.
     let places = places(html);
@@ -353,7 +338,9 @@ fn an_outset_moves_the_pieces_out() {
 #[test]
 fn a_border_image_does_not_need_a_border() {
     let html = |width: &str| {
-        format!("<div style='border: none; border-image: url(http://t/a.png) 10 {width}'></div>")
+        format!(
+            "<div style='border: none; border-image: url(http://t/square.png) 10 {width}'></div>"
+        )
     };
     assert!(places(&html("")).is_empty());
     assert_eq!(places(&html("/ 10px")).len(), 8);
@@ -369,7 +356,7 @@ fn an_inline_elements_lines_have_their_sides() {
     let places = places(
         "<div style='border: none; width: 60px; line-height: 100px'>\
            <span style='border: 2px solid red; \
-             border-image: url(http://t/a.png) 10 / 2px / 1px'>XX XX XX</span></div>",
+             border-image: url(http://t/square.png) 10 / 2px / 1px'>XX XX XX</span></div>",
     );
     let line = |y: f32| {
         let on = |place: &&RectF| place.y >= y && place.bottom() <= y + 100.0;
@@ -391,7 +378,7 @@ fn collapsed_borders_have_no_image() {
     let table = |collapse: &str| {
         places(&format!(
             "<table style='border-collapse: {collapse}'><td style='width: 50px; height: 50px; \
-               border: 10px solid red; border-image: url(http://t/a.png) 10'></td></table>"
+               border: 10px solid red; border-image: url(http://t/square.png) 10'></td></table>"
         ))
         .len()
     };

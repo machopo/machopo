@@ -44,7 +44,7 @@ use rustc_hash::FxHashMap;
 use crate::cull_rect::{
     self, Changes, CullInputs, CullRects, Judged, LineCull, ScrollRecords, Viewport,
 };
-use crate::{BackgroundImages, FragmentProperties, PaintArtifact, PrePaint, table_part, theme};
+use crate::{FragmentProperties, PaintArtifact, PaintImages, PrePaint, table_part, theme};
 
 /// Which paint an artifact is from: the items it copied say which paint
 /// they came from.
@@ -353,7 +353,8 @@ impl Previous {
                 // padding: the border's widths are the style's, and the
                 // padding changes only an image's content box, which is
                 // in its size (`box-sizing` aside, a replaced element is
-                // sized by its content box). A native look paints its
+                // sized by its content box). Not the gradient it shows,
+                // which is the style's. A native look paints its
                 // control's state too, which isn't in its style, and a
                 // range's how far its thumb is.
                 let same = a.lines.is_empty()
@@ -484,7 +485,7 @@ impl PaintController {
         layout_view: &Arc<BoxFragment>,
         pre: &PrePaint,
         document_size: SizeF,
-        images: &dyn BackgroundImages,
+        images: &dyn PaintImages,
     ) -> Arc<PaintArtifact> {
         if pre.device_scale_factor != self.device_scale_factor {
             self.previous = None;

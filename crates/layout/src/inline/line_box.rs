@@ -47,13 +47,14 @@ pub(super) struct StyleMetrics {
     pub(super) x_height: f32,
     pub(super) over: f32,
     pub(super) under: f32,
-    /// Offset of this span's baseline above its independent aligned subtree's
-    /// root baseline (positive upwards, quantized).
+    /// Offset of this span's baseline above its aligned subtree's root
+    /// baseline (positive upwards, quantized).
     pub(super) baseline_offset: f32,
     /// Unquantized `baseline_offset` so nested children don't compound rounding.
     pub(super) exact_baseline_offset: f32,
-    /// Span index of the root of the independent aligned subtree (`0` for root,
-    /// or nearest ancestor/self with `vertical-align: top | bottom`).
+    /// Span index of the root of the aligned subtree: `0`, or the nearest
+    /// ancestor or self whose own offset only a line tells
+    /// ([`VerticalAlign::is_line_dependent`]).
     pub(super) aligned_subtree_root: u32,
     pub(super) parent: u32,
     pub(super) font_size: f32,
@@ -124,7 +125,7 @@ pub(super) fn resolve_style_metrics(
                 .unwrap_or(0);
             metrics.parent = u32::try_from(parent_index).unwrap_or(0);
             let parent = out[parent_index];
-            if span.vertical_align.is_line_relative() {
+            if span.vertical_align.is_line_dependent() {
                 metrics.aligned_subtree_root = u32::try_from(index).unwrap_or(0);
             } else {
                 let shift = shift_from_parent(span.vertical_align, bm.over, bm.under, &parent);
@@ -162,12 +163,9 @@ impl InlineLayout {
             let Some(m) = self.style_metrics.get(style_index as usize) else {
                 return line.metrics.baseline;
             };
-            let subtree_offset = line
-                .subtree_offsets
-                .iter()
-                .find(|&&(root, _)| root == m.aligned_subtree_root)
-                .map_or(0.0, |&(_, off)| off);
-            line.metrics.baseline - subtree_offset - m.baseline_offset
+            line.metrics.baseline
+                - subtree_offset(&line.subtree_offsets, m.aligned_subtree_root)
+                - m.baseline_offset
         };
 
         let soft_hyphen_break = line.soft_hyphen_style.map(|style_idx| {
@@ -362,13 +360,23 @@ fn atomic_top(
             let descent = height - ascent;
             let shift = shift_from_parent(vertical_align, ascent, descent, &parent);
             let baseline_offset = (parent.exact_baseline_offset + shift).round();
-            let subtree_offset = subtree_offsets
-                .iter()
-                .find(|&&(root, _)| root == parent.aligned_subtree_root)
-                .map_or(0.0, |&(_, off)| off);
-            metrics.baseline - subtree_offset - baseline_offset - ascent
+            metrics.baseline
+                - subtree_offset(subtree_offsets, parent.aligned_subtree_root)
+                - baseline_offset
+                - ascent
         }
     }
+}
+
+/// How far above the line's baseline that of the aligned subtree of `root`
+/// is, in the offsets [`LineBoxMetrics::finish`] gives.
+fn subtree_offset(subtree_offsets: &[(u32, f32)], root: u32) -> f32 {
+    if root == 0 {
+        return 0.0;
+    }
+    subtree_offsets
+        .binary_search_by_key(&root, |&(root, _)| root)
+        .map_or(0.0, |at| subtree_offsets[at].1)
 }
 
 /// Vertical extents above (`over`) and below (`under`) a baseline.
@@ -426,8 +434,8 @@ impl SubtreeExtents {
     }
 }
 
-/// Append-only history of non-root (`vertical-align: top | bottom`) aligned
-/// subtrees so saving/restoring a break opportunity is O(1).
+/// Append-only history of the aligned subtrees other than the root's, so
+/// saving/restoring a break opportunity is O(1).
 #[derive(Default)]
 struct SubtreeHistory {
     entries: Vec<SubtreeExtents>,
@@ -459,13 +467,15 @@ impl SubtreeHistory {
         self.frozen_count = len;
     }
 
+    /// Each subtree as it is now, by its root: one inside another comes
+    /// after it.
     fn current(&self) -> Vec<SubtreeExtents> {
-        let mut out = Vec::new();
-        for entry in self.entries.iter().rev() {
-            if out.iter().all(|s: &SubtreeExtents| s.root != entry.root) {
-                out.push(*entry);
-            }
-        }
+        let mut out = self.entries.clone();
+        // The last entry of a root is what it is now: the first of them, once
+        // they are back to front.
+        out.reverse();
+        out.sort_by_key(|subtree| subtree.root);
+        out.dedup_by_key(|subtree| subtree.root);
         out
     }
 }
@@ -511,6 +521,11 @@ impl LineBoxMetrics {
             this.add_style(0, style_metrics);
         }
         this
+    }
+
+    /// The line is at least `ascent` above its baseline.
+    pub(super) fn reach_up(&mut self, ascent: f32) {
+        self.root.add(0.0, ascent, -ascent);
     }
 
     pub(super) fn save(&mut self) -> BoxMetricsSave {
@@ -640,7 +655,36 @@ impl LineBoxMetrics {
             self.root.or_zero()
         };
 
-        let subtrees = self.subtrees.current();
+        let mut subtrees = self.subtrees.current();
+        let mut offsets: Vec<(u32, f32)> = subtrees.iter().map(|sub| (sub.root, 0.0)).collect();
+        // A subtree placed by its own height, once all in it has made it as
+        // high as it is, and before it makes the one it is in higher: from
+        // the innermost out (Blink's `ApplyBaselineShift`, as each box ends).
+        for index in (0..subtrees.len()).rev() {
+            let SubtreeExtents { root, line_box } = subtrees[index];
+            let Some(metrics) = style_metrics.get(root as usize) else {
+                continue;
+            };
+            if metrics.vertical_align.is_line_relative() {
+                continue;
+            }
+            let parent = style_metrics
+                .get(metrics.parent as usize)
+                .copied()
+                .unwrap_or_default();
+            let Extents { over, under } = line_box.or_zero();
+            let shift = shift_from_parent(metrics.vertical_align, over, under, &parent);
+            let offset = (parent.exact_baseline_offset + shift).round();
+            offsets[index].1 = offset;
+            if parent.aligned_subtree_root == 0 {
+                extents.add(offset, over, under);
+            } else if let Ok(outer) =
+                subtrees.binary_search_by_key(&parent.aligned_subtree_root, |sub| sub.root)
+            {
+                subtrees[outer].line_box.add(offset, over, under);
+            }
+        }
+
         let mut top_height = self.line_relative_top_height;
         let mut bottom_height = self.line_relative_bottom_height;
         if !invisible {
@@ -651,7 +695,8 @@ impl LineBoxMetrics {
                     .map(|m| m.vertical_align)
                 {
                     Some(VerticalAlign::Bottom) => bottom_height = bottom_height.max(h),
-                    _ => top_height = top_height.max(h),
+                    Some(VerticalAlign::Top) => top_height = top_height.max(h),
+                    _ => {}
                 }
             }
             let root_height = extents.over + extents.under;
@@ -664,18 +709,22 @@ impl LineBoxMetrics {
             }
         }
 
-        let mut offsets = Vec::new();
-        for sub in &subtrees {
+        // Each from the line's baseline, the outer ones first.
+        for (index, sub) in subtrees.iter().enumerate() {
+            let Some(metrics) = style_metrics.get(sub.root as usize) else {
+                continue;
+            };
             let sub_ext = sub.line_box.or_zero();
-            let offset = match style_metrics
-                .get(sub.root as usize)
-                .map(|m| m.vertical_align)
-            {
-                Some(VerticalAlign::Bottom) => sub_ext.under - extents.under,
-                _ => extents.over - sub_ext.over,
-            }
-            .round();
-            offsets.push((sub.root, offset));
+            offsets[index].1 = match metrics.vertical_align {
+                VerticalAlign::Top => (extents.over - sub_ext.over).round(),
+                VerticalAlign::Bottom => (sub_ext.under - extents.under).round(),
+                _ => {
+                    let outer = style_metrics
+                        .get(metrics.parent as usize)
+                        .map_or(0, |parent| parent.aligned_subtree_root);
+                    offsets[index].1 + subtree_offset(&offsets[..index], outer)
+                }
+            };
         }
 
         let line_height = if invisible {

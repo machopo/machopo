@@ -3020,7 +3020,7 @@ fn style_single_node<'s>(
             delegate_node(out_slot);
             return None;
         }
-        if let Content::Items(items) = &pseudo_style.rare.content
+        if let Content::Items { items, .. } = &pseudo_style.rare.content
             && items
                 .iter()
                 .any(|item| matches!(item, ContentItem::Attr { .. }))

@@ -1,0 +1,505 @@
+# Stage 3: `list-style-image`, images in `content`, and the images of styles.
+test = ["cargo", "test", "-q", "-p", "layout", "--test", "it"]
+timeout = 300
+
+[[mutant]]
+name = "css: alternative text may be empty"
+file = "crates/css/src/content.rs"
+from = '''items.is_empty() || slash == alt.is_empty()'''
+to = '''items.is_empty()'''
+test = ["cargo", "test", "-q", "-p", "style_resolver", "--test", "it"]
+
+[[mutant]]
+name = "css: `list-style` takes a type and a `none` with an image"
+file = "crates/css/src/properties.rs"
+from = '''(0, ..) | (1, true, false) => {}'''
+to = '''(0, ..) | (1, true, _) => {}'''
+test = ["cargo", "test", "-q", "-p", "style_resolver", "--test", "it"]
+
+[[mutant]]
+name = "css: `list-style` takes two `none`s with an image"
+file = "crates/css/src/properties.rs"
+from = '''(1, false, _) | (2, false, false) => kind'''
+to = '''(1, false, _) | (2, false, _) => kind'''
+test = ["cargo", "test", "-q", "-p", "style_resolver", "--test", "it"]
+
+[[mutant]]
+name = "css: `list-style` writes an image that is `none`"
+file = "crates/css/src/serialize.rs"
+from = '''Value::ListStyleImage(image) if **image == SpecifiedImage::None => {}'''
+to = '''Value::ListStyleImage(image) if false && **image == SpecifiedImage::None => {}'''
+test = ["cargo", "test", "-q", "-p", "style_resolver", "--test", "it"]
+
+[[mutant]]
+name = "style: a marker's image isn't its own"
+file = "crates/style/src/lib.rs"
+from = '''let is_marker = content == ImageUse::Generated;'''
+to = '''let is_marker = false;'''
+test = ["cargo", "test", "-q", "-p", "style", "--test", "it", "--", "cascade"]
+
+[[mutant]]
+name = "style: an element's `content` isn't told"
+file = "crates/style/src/lib.rs"
+from = '''        for image in style.rare.content.images() {'''
+to = '''        for image in style.rare.content.images().take(0) {'''
+test = ["cargo", "test", "-q", "-p", "style", "--test", "it", "--", "cascade"]
+
+[[mutant]]
+name = "style: only the first image of a `content` is told"
+file = "crates/style/src/lib.rs"
+from = '''        for image in style.rare.content.images() {'''
+to = '''        for image in style.rare.content.images().take(1) {'''
+test = ["cargo", "test", "-q", "-p", "style", "--test", "it", "--", "cascade"]
+
+[[mutant]]
+name = "style: a pseudo-element's images aren't told"
+file = "crates/style/src/lib.rs"
+from = '''self.note_images_of(element, style, ImageUse::Generated);'''
+to = '''let _ = (element, style);'''
+test = ["cargo", "test", "-q", "-p", "style", "--test", "it", "--", "cascade"]
+
+[[mutant]]
+name = "style: a pseudo-element of `content: none` has its images told"
+file = "crates/style/src/lib.rs"
+from = '''.filter(|style| style.rare.content != Content::None);'''
+to = '''.filter(|_| true);'''
+test = ["cargo", "test", "-q", "-p", "style", "--test", "it", "--", "cascade"]
+
+[[mutant]]
+name = "style: images that came are told again"
+file = "crates/style/src/lib.rs"
+from = '''Some(image) => image.is_loading() && shown_as != ImageUse::Inherited,'''
+to = '''Some(_) => true,'''
+test = ["cargo", "test", "-q", "-p", "style", "--test", "it", "--", "cascade"]
+
+[[mutant]]
+name = "style: NUL of an attribute marks an image"
+file = "crates/style/src/lib.rs"
+from = '''element_attribute_text(cx, element, &local)
+                        .replace('\0', "\u{FFFD}")'''
+to = '''element_attribute_text(cx, element, &local)
+                        .replace('\0', "\0")'''
+test = ["cargo", "test", "-q", "-p", "style", "--test", "it", "--", "cascade"]
+
+[[mutant]]
+name = "layout: what is in a replaced element counts"
+file = "crates/layout/src/counters.rs"
+from = '''if crate::tree_builder::is_replaced(dom.dom, element, &style) {'''
+to = '''if false && crate::tree_builder::is_replaced(dom.dom, element, &style) {'''
+test = ["cargo", "test", "-q", "-p", "layout", "--test", "it", "--", "images"]
+
+[[mutant]]
+name = "layout: an image replaces an `<input>`"
+file = "crates/layout/src/tree_builder.rs"
+from = '''            local::INPUT,
+            local::METER,'''
+to = '''            local::METER,'''
+test = ["cargo", "test", "-q", "-p", "layout", "--test", "it", "--", "images"]
+
+[[mutant]]
+name = "layout: an image replaces an `<svg>`"
+file = "crates/layout/src/tree_builder.rs"
+from = '''        || is_svg_root(dom, element)
+        || ['''
+to = '''        || ['''
+test = ["cargo", "test", "-q", "-p", "layout", "--test", "it", "--", "images"]
+
+[[mutant]]
+name = "layout: an image replaces an element of no box"
+file = "crates/layout/src/tree_builder.rs"
+from = '''        || style.display == Display::Contents
+        || is_svg_root'''
+to = '''        || is_svg_root'''
+test = ["cargo", "test", "-q", "-p", "layout", "--test", "it", "--", "images"]
+
+[[mutant]]
+name = "layout: a replaced table part is one"
+file = "crates/layout/src/tree_builder.rs"
+from = '''        Display::Table(_) => Arc::new(ComputedStyle {
+            display: Display::Block,
+            ..ComputedStyle::clone(&style)
+        }),
+        _ => style,'''
+to = '''        _ => style,'''
+test = ["cargo", "test", "-q", "-p", "layout", "--test", "it", "--", "images"]
+
+[[mutant]]
+name = "layout: an element shows its children under its image"
+file = "crates/layout/src/tree_builder.rs"
+from = '''        || replacing_image(dom, element, style).is_some()
+}'''
+to = '''}'''
+test = ["cargo", "test", "-q", "-p", "layout", "--test", "it", "--", "images"]
+
+[[mutant]]
+name = "layout: images go after the text"
+file = "crates/layout/src/tree_builder.rs"
+from = '''            pieces.extend(images.next().map(Piece::Image));'''
+to = '''            pieces.splice(0..0, images.next().map(Piece::Image));'''
+test = ["cargo", "test", "-q", "-p", "layout", "--test", "it", "--", "images"]
+
+[[mutant]]
+name = "layout: text after an image is lost"
+file = "crates/layout/src/tree_builder.rs"
+from = '''        if !part.is_empty() {
+            pieces.push'''
+to = '''        if !part.is_empty() && i == 0 {
+            pieces.push'''
+test = ["cargo", "test", "-q", "-p", "layout", "--test", "it", "--", "images"]
+
+[[mutant]]
+name = "layout: a marker's image has no room after it"
+file = "crates/layout/src/tree_builder.rs"
+from = '''const MARKER_PADDING: f32 = 7.0;'''
+to = '''const MARKER_PADDING: f32 = 0.0;'''
+test = ["cargo", "test", "-q", "-p", "layout", "--test", "it", "--", "images"]
+
+[[mutant]]
+name = "layout: the room is on the left in `rtl` too"
+file = "crates/layout/src/tree_builder.rs"
+from = '''Direction::Rtl => margin.left = padding,'''
+to = '''Direction::Rtl => margin.right = padding,'''
+test = ["cargo", "test", "-q", "-p", "layout", "--test", "it", "--", "images"]
+
+[[mutant]]
+name = "layout: a marker of its own `content` shows the list's image"
+file = "crates/layout/src/tree_builder.rs"
+from = '''if style.rare.content != Content::Normal || *image'''
+to = '''if *image'''
+test = ["cargo", "test", "-q", "-p", "layout", "--test", "it", "--", "images"]
+
+[[mutant]]
+name = "layout: a marker shows an image that failed"
+file = "crates/layout/src/tree_builder.rs"
+from = '''(!failed).then_some(image)'''
+to = '''(!failed || failed).then_some(image)'''
+test = ["cargo", "test", "-q", "-p", "layout", "--test", "it", "--", "images"]
+
+[[mutant]]
+name = "layout: an image box is the pseudo-element's own"
+file = "crates/layout/src/tree_builder.rs"
+from = '''            BoxRole::GeneratedImage,'''
+to = '''            BoxRole::Other,'''
+test = ["cargo", "test", "-q", "-p", "layout", "--test", "it", "--", "images"]
+
+[[mutant]]
+name = "layout: an `image-set()` of a pseudo-element isn't noted"
+file = "crates/layout/src/tree_builder.rs"
+from = '''                Piece::Image(image) => {
+                    self.note_image_set(image);'''
+to = '''                Piece::Image(image) => {'''
+test = ["cargo", "test", "-q", "-p", "layout", "--test", "it", "--", "images"]
+
+[[mutant]]
+name = "layout: an `image-set()` of a marker isn't noted"
+file = "crates/layout/src/tree_builder.rs"
+from = '''        self.note_image_set(image);
+        // Only what'''
+to = '''        // Only what'''
+test = ["cargo", "test", "-q", "-p", "layout", "--test", "it", "--", "images"]
+
+[[mutant]]
+name = "layout: an `image-set()` in place of an element isn't noted"
+file = "crates/layout/src/tree_builder.rs"
+from = '''                self.note_image_set(image);
+                Replaced::styled'''
+to = '''                Replaced::styled'''
+test = ["cargo", "test", "-q", "-p", "layout", "--test", "it", "--", "images"]
+
+[[mutant]]
+name = "layout: another scale makes no box again"
+file = "crates/layout/src/lib.rs"
+from = '''self.rescaled |= self.shows_image_set;'''
+to = '''self.rescaled |= false;'''
+test = ["cargo", "test", "-q", "-p", "layout", "--test", "it", "--", "images"]
+
+[[mutant]]
+name = "layout: another `content` image is only painted"
+file = "crates/layout/src/lib.rs"
+from = '''if old.rare.content.only_image() != new.rare.content.only_image() {'''
+to = '''if false {'''
+test = ["cargo", "test", "-q", "-p", "layout", "--test", "it", "--", "images"]
+
+[[mutant]]
+name = "layout: a line doesn't go down for a tall image marker"
+file = "crates/layout/src/lib.rs"
+from = '''inline.set_marker_ascent(ascent);'''
+to = '''inline.set_marker_ascent(ascent.filter(|_| false));'''
+test = ["cargo", "test", "-q", "-p", "layout", "--test", "it", "--", "images"]
+
+[[mutant]]
+name = "layout: a line goes down for a symbol"
+file = "crates/layout/src/lib.rs"
+from = '''laid_out.baseline.filter(|_| shows_image)'''
+to = '''laid_out.baseline.filter(|_| true || shows_image)'''
+test = ["cargo", "test", "-q", "-p", "layout", "--test", "it", "--", "images", "lists", "generated"]
+
+[[mutant]]
+name = "layout: every line goes down for a tall marker"
+file = "crates/layout/src/inline/break_lines.rs"
+from = '''        if start.is_first_line
+            && let Some(ascent)'''
+to = '''        if let Some(ascent)'''
+test = ["cargo", "test", "-q", "-p", "layout", "--test", "it", "--", "images"]
+
+[[mutant]]
+name = "layout: a gradient in a block is of no size"
+file = "crates/layout/src/lib.rs"
+from = '''if replaced.fills_block() {'''
+to = '''if false {'''
+test = ["cargo", "test", "-q", "-p", "layout", "--test", "it", "--", "images"]
+
+[[mutant]]
+name = "layout: a gradient in place of an element fills its block"
+file = "crates/layout/src/replaced.rs"
+from = '''BackgroundImage::Gradient(gradient) => {
+                return Self {'''
+to = '''BackgroundImage::Gradient(gradient) => {
+                return Self {
+                    kind: Some(ReplacedKind::FillsBlock),'''
+test = ["cargo", "test", "-q", "-p", "layout", "--test", "it", "--", "images"]
+
+[[mutant]]
+name = "layout: an `image-set()`'s resolution isn't counted"
+file = "crates/layout/src/replaced.rs"
+from = '''size.width as f32 / resolution,'''
+to = '''size.width as f32,'''
+test = ["cargo", "test", "-q", "-p", "layout", "--test", "it", "--", "images"]
+
+[[mutant]]
+name = "layout: an SVG image's resolution isn't counted"
+file = "crates/layout/src/replaced.rs"
+from = '''width: natural.width.map(|width| width / resolution),'''
+to = '''width: natural.width,'''
+test = ["cargo", "test", "-q", "-p", "layout", "--test", "it", "--", "images"]
+
+[[mutant]]
+name = "layout: a marker's image of no size is as big as the font"
+file = "crates/layout/src/replaced.rs"
+from = '''let side = ascent / 2.0;'''
+to = '''let side = ascent;'''
+test = ["cargo", "test", "-q", "-p", "layout", "--test", "it", "--", "images"]
+
+[[mutant]]
+name = "layout: a marker's image keeps no ratio"
+file = "crates/layout/src/replaced.rs"
+from = '''(None, None, Some(ratio)) if ratio > 1.0 => SizeF::new(side, side / ratio),'''
+to = '''(None, None, Some(ratio)) if ratio > 1.0 => SizeF::new(side, side),'''
+test = ["cargo", "test", "-q", "-p", "layout", "--test", "it", "--", "images"]
+
+[[mutant]]
+name = "layout: a marker whose image is loading has a size"
+file = "crates/layout/src/replaced.rs"
+from = '''            && url.loaded().is_none()
+'''
+to = '''            && url.loaded().is_none()
+            && url.failed()
+'''
+test = ["cargo", "test", "-q", "-p", "layout", "--test", "it", "--", "images"]
+
+[[mutant]]
+name = "layout: a line starts at its leftmost"
+file = "crates/layout/src/inline/fragments.rs"
+from = '''        let mut pos = line_left.unwrap_or_default();'''
+to = '''        let mut pos = units.iter().map(|u| u.1).chain(line_left).reduce(f32::min).unwrap_or_default();'''
+test = ["cargo", "test", "-q", "-p", "layout", "--test", "it", "--", "inline"]
+
+[[mutant]]
+name = "layout: a pseudo-element's size is its image's"
+file = "crates/layout/src/geometry.rs"
+from = '''                && fragment.role != BoxRole::GeneratedImage
+'''
+to = ''''''
+test = ["cargo", "test", "-q", "-p", "layout", "--test", "it", "--", "images"]
+
+[[mutant]]
+name = "layout: `middle` is by an element's own line height"
+file = "crates/layout/src/inline/items.rs"
+from = '''Self::Top | Self::Bottom | Self::Middle | Self::TextTop | Self::TextBottom => true,
+            Self::Baseline'''
+to = '''Self::Top | Self::Bottom | Self::TextTop | Self::TextBottom => true,
+            Self::Middle | Self::Baseline'''
+test = ["cargo", "test", "-q", "-p", "layout", "--test", "it", "--", "vertical_align"]
+
+[[mutant]]
+name = "layout: `text-top` is by an element's own line height"
+file = "crates/layout/src/inline/items.rs"
+from = '''Self::Top | Self::Bottom | Self::Middle | Self::TextTop | Self::TextBottom => true,
+            Self::Baseline'''
+to = '''Self::Top | Self::Bottom | Self::Middle | Self::TextBottom => true,
+            Self::TextTop | Self::Baseline'''
+test = ["cargo", "test", "-q", "-p", "layout", "--test", "it", "--", "vertical_align"]
+
+[[mutant]]
+name = "layout: `text-bottom` is by an element's own line height"
+file = "crates/layout/src/inline/items.rs"
+from = '''Self::Top | Self::Bottom | Self::Middle | Self::TextTop | Self::TextBottom => true,
+            Self::Baseline'''
+to = '''Self::Top | Self::Bottom | Self::Middle | Self::TextTop => true,
+            Self::TextBottom | Self::Baseline'''
+test = ["cargo", "test", "-q", "-p", "layout", "--test", "it", "--", "vertical_align"]
+
+[[mutant]]
+name = "layout: the outer aligned box is placed before the inner"
+file = "crates/layout/src/inline/line_box.rs"
+from = '''for index in (0..subtrees.len()).rev() {'''
+to = '''for index in 0..subtrees.len() {'''
+test = ["cargo", "test", "-q", "-p", "layout", "--test", "it", "--", "vertical_align"]
+
+[[mutant]]
+name = "layout: a line isn't as high as an aligned box in it"
+file = "crates/layout/src/inline/line_box.rs"
+from = '''                extents.add(offset, over, under);'''
+to = '''                extents.add(offset, over.min(0.0), under.min(0.0));'''
+test = ["cargo", "test", "-q", "-p", "layout", "--test", "it", "--", "vertical_align"]
+
+[[mutant]]
+name = "layout: an aligned box isn't as high as one in it"
+file = "crates/layout/src/inline/line_box.rs"
+from = '''subtrees[outer].line_box.add(offset, over, under);'''
+to = '''subtrees[outer].line_box.add(offset, over.min(0.0), under.min(0.0));'''
+test = ["cargo", "test", "-q", "-p", "layout", "--test", "it", "--", "vertical_align"]
+
+[[mutant]]
+name = "layout: an aligned box isn't moved with the one it is in"
+file = "crates/layout/src/inline/line_box.rs"
+from = '''offsets[index].1 + subtree_offset(&offsets[..index], outer)'''
+to = '''offsets[index].1 + subtree_offset(&offsets[..index], outer) * 0.0'''
+test = ["cargo", "test", "-q", "-p", "layout", "--test", "it", "--", "vertical_align"]
+
+[[mutant]]
+name = "layout: an aligned box isn't moved with the raised one it is in"
+file = "crates/layout/src/inline/line_box.rs"
+from = '''let offset = (parent.exact_baseline_offset + shift).round();'''
+to = '''let offset = (parent.exact_baseline_offset * 0.0 + shift).round();'''
+test = ["cargo", "test", "-q", "-p", "layout", "--test", "it", "--", "vertical_align"]
+
+[[mutant]]
+name = "layout: an aligned box is as high as it was at first"
+file = "crates/layout/src/inline/line_box.rs"
+from = '''        out.reverse();
+'''
+to = ''''''
+test = ["cargo", "test", "-q", "-p", "layout", "--test", "it", "--", "vertical_align"]
+
+[[mutant]]
+name = "layout: all of an aligned box's heights are kept"
+file = "crates/layout/src/inline/line_box.rs"
+from = '''        out.dedup_by_key(|subtree| subtree.root);
+'''
+to = ''''''
+test = ["cargo", "test", "-q", "-p", "layout", "--test", "it", "--", "vertical_align"]
+
+[[mutant]]
+name = "paint: a hidden gradient is painted"
+file = "crates/paint/src/lib.rs"
+from = '''fragment.gradient.as_ref().filter(|_| visible)'''
+to = '''fragment.gradient.as_ref().filter(|_| visible || !visible)'''
+test = ["cargo", "test", "-q", "-p", "paint", "--test", "it", "--", "generated_images", "another_gradient"]
+
+[[mutant]]
+name = "paint: a gradient isn't snapped to device pixels"
+file = "crates/paint/src/lib.rs"
+from = '''            let dst = snap(object, self.pre.device_scale_factor);
+            if dst.width > 0.0 && dst.height > 0.0 {
+                self.push(
+                    properties.contents,
+                    Drawing {
+                        client: fragment.node,
+                        kind: DisplayItemKind::Image,
+                        visual_rect: dst,
+                        op: PaintOp::DrawRect'''
+to = '''            let dst = object;
+            if dst.width > 0.0 && dst.height > 0.0 {
+                self.push(
+                    properties.contents,
+                    Drawing {
+                        client: fragment.node,
+                        kind: DisplayItemKind::Image,
+                        visual_rect: dst,
+                        op: PaintOp::DrawRect'''
+test = ["cargo", "test", "-q", "-p", "paint", "--test", "it", "--", "generated_images", "another_gradient"]
+
+[[mutant]]
+name = "paint: a gradient image repeats"
+file = "crates/paint/src/background.rs"
+from = '''        repeat_x: false,
+        repeat_y: false,
+        transform: Affine::IDENTITY,
+        filter: image_filter(style),'''
+to = '''        repeat_x: true,
+        repeat_y: false,
+        transform: Affine::IDENTITY,
+        filter: image_filter(style),'''
+test = ["cargo", "test", "-q", "-p", "paint", "--test", "it", "--", "generated_images", "another_gradient"]
+
+[[mutant]]
+name = "renderer: a generated image that came makes no box again"
+file = "crates/renderer/src/style_images.rs"
+from = '''cx.set_pseudo_styles_changed(element);'''
+to = '''let _ = element;'''
+test = ["cargo", "test", "-q", "-p", "renderer", "--lib", "--", "frame_view"]
+
+[[mutant]]
+name = "renderer: an element's `content` that came makes no box again"
+file = "crates/renderer/src/style_images.rs"
+from = '''cx.set_needs_reattach(element);'''
+to = '''let _ = element;'''
+test = ["cargo", "test", "-q", "-p", "renderer", "--lib", "--", "frame_view"]
+
+[[mutant]]
+name = "renderer: a painted image that came isn't painted"
+file = "crates/renderer/src/style_images.rs"
+from = '''ImageUse::Painted => painted.push(id),'''
+to = '''ImageUse::Painted => {}'''
+test = ["cargo", "test", "-q", "-p", "renderer", "--lib", "--", "frame_view"]
+
+[[mutant]]
+name = "renderer: an inherited image is waited for"
+file = "crates/renderer/src/style_images.rs"
+from = '''if image.is_loading() && shown_as != ImageUse::Inherited {'''
+to = '''if image.is_loading() {'''
+test = ["cargo", "test", "-q", "-p", "renderer", "--lib", "--", "frame_view"]
+
+[[mutant]]
+name = "renderer: a refused image loads for ever"
+file = "crates/renderer/src/style_images.rs"
+from = '''Err(dom::RefusedByPolicy) => image.settle(None),'''
+to = '''Err(dom::RefusedByPolicy) => {}'''
+test = ["cargo", "test", "-q", "-p", "renderer", "--lib", "--", "frame_view"]
+
+[[mutant]]
+name = "renderer: an image that is there already is waited for"
+file = "crates/renderer/src/style_images.rs"
+from = '''            Ok(None) => {}
+            Ok(found) => image.settle(found),'''
+to = '''            Ok(_) => {}'''
+test = ["cargo", "test", "-q", "-p", "renderer", "--lib", "--", "frame_view"]
+
+[[mutant]]
+name = "renderer: each style's image is asked for"
+file = "crates/renderer/src/style_images.rs"
+from = '''        self.images.insert(url.url.clone(), image.clone());'''
+to = ''''''
+test = ["cargo", "test", "-q", "-p", "renderer", "--lib", "--", "frame_view"]
+
+[[mutant]]
+name = "renderer: a container rule's image isn't asked for in layout"
+file = "crates/renderer/src/frame_view.rs"
+from = '''            self.images.load(self.cx, document, images);'''
+to = '''            let _ = (document, images);'''
+test = ["cargo", "test", "-q", "-p", "renderer", "--lib", "--", "frame_view"]
+
+[[mutant]]
+name = "renderer: boxes aren't told of another scale"
+file = "crates/renderer/src/frame_view.rs"
+from = '''let rescaled = tree.set_device_scale_factor(device_scale_factor);'''
+to = '''let rescaled = tree.set_device_scale_factor(1.0);'''
+test = ["cargo", "test", "-q", "-p", "renderer", "--lib", "--", "frame_view"]
+
+[[mutant]]
+name = "renderer: styles' images aren't asked for before layout"
+file = "crates/renderer/src/frame_view.rs"
+from = '''            self.style_images.load(cx, document, images);'''
+to = '''            let _ = (document, images);'''
+test = ["cargo", "test", "-q", "-p", "renderer", "--lib", "--", "frame_view"]

@@ -24,12 +24,12 @@ fn paint_html_at(
     paint_html_with(html, scroll, dsf, &())
 }
 
-/// [`paint_html_at`] with background images from `images`.
+/// [`paint_html_at`], what isn't in the fragments from `images`.
 fn paint_html_with(
     html: &str,
     scroll: &paint::ScrollOffsets,
     dsf: f32,
-    images: &dyn paint::BackgroundImages,
+    images: &dyn paint::PaintImages,
 ) -> (paint::PrePaint, PaintArtifact, HashMap<String, NodeId>) {
     paint_html_with_images(html, scroll, dsf, None, images)
 }
@@ -40,7 +40,7 @@ fn paint_html_with_images(
     scroll: &paint::ScrollOffsets,
     dsf: f32,
     img_image: Option<&dom::Image>,
-    images: &dyn paint::BackgroundImages,
+    images: &dyn paint::PaintImages,
 ) -> (paint::PrePaint, PaintArtifact, HashMap<String, NodeId>) {
     let mut page = match img_image {
         Some(image) => Page::with_images(html, image),
@@ -1416,16 +1416,6 @@ fn positioned_boxes_paint_after_the_flow_as_if_stacking_contexts() {
     );
 }
 
-/// Background images by URL, every one 20x10.
-struct TestImages;
-
-impl paint::BackgroundImages for TestImages {
-    fn image(&self, url: &str) -> Option<(gfx::ImageData, gfx::Size)> {
-        url.starts_with("http://t/")
-            .then(|| (gfx::ImageData::new(url.as_bytes()), gfx::Size::new(20, 10)))
-    }
-}
-
 /// What each item fills: a color, or a shader with its tile.
 #[derive(Debug, PartialEq)]
 enum Fill {
@@ -1471,7 +1461,7 @@ fn background_layers_paint_bottom_up_in_their_boxes() {
            background: url(http://t/a.png) no-repeat content-box,
                        url(http://t/b.png) right 3px bottom / auto 20px repeat-x border-box,
                        linear-gradient(red, blue) padding-box, padding-box green'></div>";
-    let (_, artifact, _) = paint_html_with(html, &Default::default(), 1.0, &TestImages);
+    let (_, artifact, _) = paint_html_with(html, &Default::default(), 1.0, &());
     let bg = DisplayItemKind::BoxDecorationBackground;
     let padding_box = RectF::new(5.0, 5.0, 120.0, 70.0);
     assert_eq!(
@@ -1499,8 +1489,11 @@ fn background_layers_paint_bottom_up_in_their_boxes() {
             ),
         ]
     );
-    // An image not loaded yet isn't painted; the rest are.
-    let (_, artifact, _) = paint_html_with(html, &Default::default(), 1.0, &());
+    // Nor is one not loaded yet painted, or that failed; the rest are.
+    let html = html
+        .replace("a.png", "loading.png")
+        .replace("b.png", "failed.png");
+    let (_, artifact, _) = paint_html_with(&html, &Default::default(), 1.0, &());
     assert_eq!(layer_fills(&artifact).len(), 2);
 }
 
@@ -1509,7 +1502,7 @@ fn the_root_background_covers_the_canvas_placed_in_the_root_box() {
     let html = "<html style='margin: 7px; height: 100px;
                   background: url(http://t/a.png) 10px 20px no-repeat'>
                 <body style='margin: 0'></body>";
-    let (_, artifact, _) = paint_html_with(html, &Default::default(), 1.0, &TestImages);
+    let (_, artifact, _) = paint_html_with(html, &Default::default(), 1.0, &());
     assert_eq!(
         layer_fills(&artifact),
         [(
@@ -1522,7 +1515,7 @@ fn the_root_background_covers_the_canvas_placed_in_the_root_box() {
     // box; repeated over the whole canvas, not just the box.
     let html = "<html style='margin: 7px; height: 100px'>
                 <body style='margin: 0; background: url(http://t/a.png) 10px 20px repeat-x'>";
-    let (_, artifact, _) = paint_html_with(html, &Default::default(), 1.0, &TestImages);
+    let (_, artifact, _) = paint_html_with(html, &Default::default(), 1.0, &());
     assert_eq!(
         layer_fills(&artifact),
         [(
@@ -1554,12 +1547,12 @@ fn an_inline_element_paints_its_background_on_each_line() {
 
 #[test]
 fn a_loaded_background_image_paints_its_element_anew() {
-    let (view, ids) = page::lay_out(
-        "<div id=d style='width: 20px; height: 10px; background: url(http://t/a.png)'></div>
+    let mut page = Page::new(
+        "<div id=d style='width: 20px; height: 10px; background: url(http://t/loading.png)'></div>
          <div style='width: 20px; height: 10px; background: red'></div>
-         <p>Some <span id=s style='background: url(http://t/b.png)'>text</span></p>",
-        VIEWPORT,
+         <p>Some <span id=s style='background: url(http://t/loading.png)'>text</span></p>",
     );
+    let (view, ids) = (page.lay_out(VIEWPORT), page.ids());
     let (d, span) = (ids["d"], ids["s"]);
     let pre = paint::pre_paint(&view, &Default::default(), 1.0);
     let size = layout::document_size(&view);
@@ -1571,13 +1564,13 @@ fn a_loaded_background_image_paints_its_element_anew() {
             .count()
     };
     assert_eq!(shaders(&controller.paint(&view, &pre, size, &())), 0);
+    let mut inline = paint::PaintController::default();
+    inline.paint(&view, &pre, size, &());
+    page.load_images();
     // Nothing says it changed: the items of the last paint.
-    assert_eq!(
-        shaders(&controller.paint(&view, &pre, size, &TestImages)),
-        0
-    );
+    assert_eq!(shaders(&controller.paint(&view, &pre, size, &())), 0);
     controller.invalidate([d]);
-    let artifact = controller.paint(&view, &pre, size, &TestImages);
+    let artifact = controller.paint(&view, &pre, size, &());
     assert_eq!(shaders(&artifact), 1);
     // The other box's items are still the last paint's.
     let red = artifact
@@ -1590,7 +1583,7 @@ fn a_loaded_background_image_paints_its_element_anew() {
         .unwrap();
     assert!(artifact.cached.as_ref().unwrap().indices[red].is_some());
     // Once.
-    let again = controller.paint(&view, &pre, size, &TestImages);
+    let again = controller.paint(&view, &pre, size, &());
     assert!(
         again
             .cached
@@ -1602,14 +1595,8 @@ fn a_loaded_background_image_paints_its_element_anew() {
     );
     // An inline element's background is among its line's items: its block
     // paints its lines anew (and `#d` its items from the last paint).
-    let mut controller = paint::PaintController::default();
-    controller.paint(&view, &pre, size, &());
-    controller.paint(&view, &pre, size, &TestImages);
-    controller.invalidate([span]);
-    assert_eq!(
-        shaders(&controller.paint(&view, &pre, size, &TestImages)),
-        1
-    );
+    inline.invalidate([span]);
+    assert_eq!(shaders(&inline.paint(&view, &pre, size, &())), 1);
 }
 
 /// A column's and a column group's backgrounds are painted in their cells
@@ -1618,31 +1605,28 @@ fn a_loaded_background_image_paints_its_element_anew() {
 /// image loading after the first paint).
 #[test]
 fn a_loaded_background_image_paints_its_columns_table_anew() {
-    let (view, ids) = page::lay_out(
-        "<style>td { width: 20px; height: 10px; padding: 0 }</style>
-         <table><colgroup id=g style='background: url(http://t/g.png)'><col></colgroup>
-           <col id=c style='background: url(http://t/c.png)'>
-           <tr><td></td><td></td></tr></table>",
-        VIEWPORT,
-    );
-    let (group, column) = (ids["g"], ids["c"]);
-    let pre = paint::pre_paint(&view, &Default::default(), 1.0);
-    let size = layout::document_size(&view);
     let shaders = |artifact: &PaintArtifact| {
         layer_fills(artifact)
             .into_iter()
             .filter(|(_, _, fill)| matches!(fill, Fill::Image(..)))
             .count()
     };
-    for invalidated in [group, column] {
+    for invalidated in ["g", "c"] {
+        let mut page = Page::new(
+            "<style>td { width: 20px; height: 10px; padding: 0 }</style>
+             <table><colgroup id=g style='background: url(http://t/loading.png)'><col></colgroup>
+               <col id=c style='background: url(http://t/loading.png)'>
+               <tr><td></td><td></td></tr></table>",
+        );
+        let view = page.lay_out(VIEWPORT);
+        let pre = paint::pre_paint(&view, &Default::default(), 1.0);
+        let size = layout::document_size(&view);
         let mut controller = paint::PaintController::default();
         assert_eq!(shaders(&controller.paint(&view, &pre, size, &())), 0);
-        controller.invalidate([invalidated]);
+        page.load_images();
+        controller.invalidate([page.id(invalidated)]);
         // Both: the table paints each of them again.
-        assert_eq!(
-            shaders(&controller.paint(&view, &pre, size, &TestImages)),
-            2
-        );
+        assert_eq!(shaders(&controller.paint(&view, &pre, size, &())), 2);
     }
 }
 
@@ -1837,7 +1821,7 @@ fn rounded_backgrounds_and_borders() {
            background: url(http://t/a.png) no-repeat, red'></div>
          <div style='width: 80px; height: 30px; border: 10px solid green;
            border-top-color: blue; border-radius: 5px'></div>";
-    let (_, artifact, _) = paint_html_with(html, &Default::default(), 1.0, &TestImages);
+    let (_, artifact, _) = paint_html_with(html, &Default::default(), 1.0, &());
     let ops: Vec<&PaintOp> = artifact.items.iter().map(|item| &item.op).collect();
     let r = |w: f32, h: f32| SizeF::new(w, h);
     // The color inside the border: the radii less its width.
@@ -2727,11 +2711,7 @@ fn dash_lengths_follow_the_width_and_the_path() {
 /// Every canvas's snapshot is `0`, or none.
 struct Canvases(Option<gfx::ImageData>);
 
-impl paint::BackgroundImages for Canvases {
-    fn image(&self, _: &str) -> Option<(gfx::ImageData, gfx::Size)> {
-        None
-    }
-
+impl paint::PaintImages for Canvases {
     fn canvas(&self, _: NodeId) -> Option<gfx::ImageData> {
         self.0.clone()
     }
@@ -2750,21 +2730,12 @@ fn image_rendering_picks_the_sampling() {
              <div style='height: 10px; background: url(http://t/a.png)'></div>"
         );
         let snapshot = gfx::ImageData::decoded(gfx::Size::new(2, 1), vec![0; 8]);
-        struct Both(Canvases);
-        impl paint::BackgroundImages for Both {
-            fn image(&self, url: &str) -> Option<(gfx::ImageData, gfx::Size)> {
-                TestImages.image(url)
-            }
-            fn canvas(&self, element: NodeId) -> Option<gfx::ImageData> {
-                self.0.canvas(element)
-            }
-        }
         let (_, artifact, _) = paint_html_with_images(
             &html,
             &Default::default(),
             1.0,
             Some(&image(4, 4)),
-            &Both(Canvases(Some(snapshot))),
+            &Canvases(Some(snapshot)),
         );
         let filter = |kind| {
             let item = artifact.items.iter().find(|item| item.kind == kind);

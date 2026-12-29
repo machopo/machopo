@@ -12,7 +12,7 @@
 
 use std::sync::Arc;
 
-use gfx::{ImageData, PointF, Size, SizeF};
+use gfx::{PointF, SizeF};
 use paint::{DisplayItemKind, PaintArtifact, PaintController};
 
 use crate::page::{Frames, Page, find};
@@ -25,7 +25,7 @@ fn paint_scrolled(
     page: &mut Page,
     scroll: &[(&str, PointF)],
     device_scale_factor: f32,
-    images: &dyn paint::BackgroundImages,
+    images: &dyn paint::PaintImages,
 ) -> (Arc<PaintArtifact>, usize) {
     let view = page.lay_out(VIEWPORT);
     let offsets: paint::ScrollOffsets = scroll
@@ -426,11 +426,7 @@ fn a_child_frame_the_user_cant_scroll_is_culled_by_its_viewport() {
 #[test]
 fn a_culled_boxs_caret_is_not_painted() {
     struct Caret(paint::Caret);
-    impl paint::BackgroundImages for Caret {
-        fn image(&self, _: &str) -> Option<(ImageData, Size)> {
-            None
-        }
-
+    impl paint::PaintImages for Caret {
         fn caret(&self) -> Option<paint::Caret> {
             Some(self.0)
         }

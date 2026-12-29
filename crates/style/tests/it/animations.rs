@@ -609,3 +609,29 @@ fn animated_child_updates_while_non_animated_sibling_stays_fast() {
     assert_eq!(page.value("anim", "padding-left"), "40px");
     assert!(Arc::ptr_eq(&plain_before, &page.style("plain")));
 }
+
+/// The image of a keyframe is asked for at the frame that first shows it,
+/// which cascades nothing.
+#[test]
+fn a_keyframes_image_is_asked_for_once_it_is_shown() {
+    let mut page = Page::timed(
+        "<style>\
+         @keyframes swap { from { background-image: url(a.png) } to { background-image: url(b.png) } }\
+         #t, #p::before { content: ''; animation: swap 1s linear }\
+         </style>\
+         <div id=t></div><div id=p></div>",
+    );
+    let taken = |page: &mut Page| -> Vec<String> {
+        let images = page.engine.take_images();
+        images
+            .iter()
+            .map(|image| image.url.url.to_string())
+            .collect()
+    };
+    page.frame(0.0);
+    assert_eq!(taken(&mut page), ["a.png"; 2]);
+    page.frame(400.0);
+    assert_eq!(taken(&mut page), Vec::<String>::new());
+    page.frame(600.0);
+    assert_eq!(taken(&mut page), ["b.png"; 2]);
+}

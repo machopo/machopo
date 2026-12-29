@@ -2539,7 +2539,7 @@ mod tests {
                 let doc = document.get(cx.gc);
                 text_cx.with_document_fonts(doc_fonts, |text_cx| {
                     style_engine.recalc_style(cx, &mut token, doc, Some(text_cx));
-                    let mut tree = layout::BoxTree::build(cx, &token, doc, text_cx);
+                    let mut tree = layout::BoxTree::build(cx, &token, doc, text_cx, 1.0);
                     tree.layout(viewport, text_cx)
                 })
             });

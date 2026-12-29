@@ -3,9 +3,10 @@
 //! 800×600. [`lay_out`] builds and lays out once; a [`Page`] is changed
 //! and updated, each update checked against building it all again.
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
+use computed_style::StyleImage;
 use dom::{Cx, Dom, LayoutTreeFlags, LocalToken, NodeKind, NodeRef, NodeRoot, QualName};
 use gfx::{NodeId, PointF, RectF, SizeF};
 use layout::{
@@ -41,6 +42,10 @@ pub struct Page {
     pub engine: StyleEngine,
     pub text: TextContext,
     pub tree: BoxTree,
+    /// The images its styles show, by URL ([`image_at`]).
+    pub images: HashMap<Arc<str>, Arc<StyleImage>>,
+    /// What [`update`](Self::update) builds the tree for.
+    pub device_scale_factor: f32,
     /// What [`check`](Self::check) lays out at.
     pub viewport: SizeF,
     /// The last check's fragments, and what laying them out did.
@@ -88,8 +93,10 @@ impl Page {
     }
 
     fn styled((mut dom, document): (Dom, NodeRoot), mut text: TextContext) -> Self {
-        let (token, engine) = style(&mut dom, &document);
-        let tree = dom.read(|cx| BoxTree::build(cx, &token, document.get(cx.gc), &mut text));
+        let (token, mut engine) = style(&mut dom, &document);
+        let mut images = HashMap::new();
+        set_images(&mut engine, &mut images);
+        let tree = dom.read(|cx| BoxTree::build(cx, &token, document.get(cx.gc), &mut text, 1.0));
         Self {
             document,
             dom,
@@ -97,6 +104,8 @@ impl Page {
             engine,
             text,
             tree,
+            images,
+            device_scale_factor: 1.0,
             viewport: VIEWPORT,
             view: None,
             layout: LayoutUpdate::default(),
@@ -129,12 +138,16 @@ impl Page {
             engine,
             text,
             tree,
+            images,
+            device_scale_factor,
             ..
         } = self;
         dom.mutate(|cx| {
             cx.update_use_trees();
             engine.recalc_style(cx, token, document.get(cx.gc), Some(text));
         });
+        set_images(engine, images);
+        tree.set_device_scale_factor(*device_scale_factor);
         let update = dom.read(|cx| tree.update(cx, token, document.get(cx.gc), text));
         self.check();
         update
@@ -150,6 +163,7 @@ impl Page {
             engine,
             text,
             tree,
+            device_scale_factor,
             viewport,
             ..
         } = self;
@@ -169,7 +183,7 @@ impl Page {
                     cx.node_id(node).get()
                 );
             });
-            BoxTree::build(cx, token, document, text)
+            BoxTree::build(cx, token, document, text, *device_scale_factor)
         });
         let (got_nodes, want_nodes): (Vec<_>, Vec<_>) = dom.read(|cx| {
             let mut nodes = Vec::new();
@@ -388,9 +402,54 @@ pub fn style_with_fonts(
 /// with `text`, whose caches building fills.
 pub fn build(html: &str, text: &mut TextContext) -> BoxTree {
     let (mut dom, document) = parse(html, true);
-    let (token, _) = style_with_fonts(&mut dom, &document, Some(text));
-    dom.read(|cx| BoxTree::build(cx, &token, document.get(cx.gc), text))
+    let (token, mut engine) = style_with_fonts(&mut dom, &document, Some(text));
+    set_images(&mut engine, &mut HashMap::new());
+    dom.read(|cx| BoxTree::build(cx, &token, document.get(cx.gc), text, 1.0))
 }
+
+/// Sets the images the styles show, as a frame does before layout: one for
+/// each URL, in `images`.
+fn set_images(engine: &mut StyleEngine, images: &mut HashMap<Arc<str>, Arc<StyleImage>>) {
+    for style::StyledImage { url, .. } in engine.take_images() {
+        let image = images.entry(url.url.clone()).or_insert_with(|| {
+            let image = StyleImage::default();
+            if let Some(settled) = image_at(&url.url) {
+                image.settle(settled);
+            }
+            Arc::new(image)
+        });
+        url.set_image(image);
+    }
+}
+
+/// What became of the image that styles show by `url`: `20x10.png` is a
+/// raster image that big, `20x10.svg` an SVG one, `0x10.svg` one with no
+/// natural width, and `2.svg` one with a ratio alone; `failed.png` failed,
+/// and any other is loading.
+fn image_at(url: &str) -> Option<Option<dom::Image>> {
+    if url == "failed.png" {
+        return Some(None);
+    }
+    let (name, kind) = url.split_once('.')?;
+    let size = name.split_once('x');
+    let size = size.and_then(|(w, h)| Some((w.parse::<u32>().ok()?, h.parse::<u32>().ok()?)));
+    let dimension = |v: u32| (v > 0).then_some(v as f32);
+    Some(Some(match (kind, size) {
+        ("png", Some((width, height))) => raster(width, height),
+        ("svg", _) => dom::Image::Svg(
+            dom::SvgImageRef::new(SVG_IMAGE),
+            layout::SvgNaturalSize {
+                width: size.and_then(|(width, _)| dimension(width)),
+                height: size.and_then(|(_, height)| dimension(height)),
+                ratio: name.parse().ok(),
+            },
+        ),
+        _ => return None,
+    }))
+}
+
+/// The number of the SVG images that styles show.
+pub const SVG_IMAGE: u64 = 7;
 
 /// A raster image of `width` × `height` (its pixels unread).
 pub fn raster(width: u32, height: u32) -> dom::Image {
@@ -489,11 +548,14 @@ fn layout_with_engine(
 
 /// What geometry's walk rests on: the boxes fixed to the viewport are the
 /// `LayoutView`'s children (it takes the page's scroll off at that step
-/// alone), and an element, or a pseudo-element of it, has one box.
+/// alone), and an element, or a pseudo-element of it, has one box (but the
+/// images it generates).
 fn assert_for_geometry(view: &BoxFragment) {
     type Seen = HashSet<(NodeId, Option<computed_style::PseudoId>)>;
     fn once(view: &BoxFragment, fragment: &BoxFragment, seen: &mut Seen) {
-        if let Some(node) = fragment.node {
+        if let Some(node) = fragment.node
+            && fragment.role != layout::BoxRole::GeneratedImage
+        {
             assert!(
                 seen.insert((node, fragment.pseudo)),
                 "two boxes of node {}:

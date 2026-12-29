@@ -24,8 +24,9 @@ use std::ops::{Deref, DerefMut};
 use std::sync::Arc;
 
 use computed_style::{
-    BorderCollapse, ComputedStyle, Content, ContentItem, Display, EffectiveAppearance, Float,
-    ListStylePosition, ListStyleType, Overflow, PseudoId, TableDisplay,
+    BackgroundImage, BorderCollapse, ComputedStyle, Content, ContentItem, Direction, Display,
+    EffectiveAppearance, Float, LengthPercentage, LengthPercentageOrAuto, ListStylePosition,
+    ListStyleType, Overflow, PseudoId, TableDisplay,
 };
 use dom::{Cx, LayoutTreeFlags, LocalToken, NameId, NodeKind, NodeRef, QualifiedName, names};
 
@@ -113,15 +114,94 @@ fn image_state(state: dom::ImageState) -> ImageState {
     }
 }
 
+/// The image that replaces `element`: its `content`'s, if that is one image
+/// and nothing else (css-content 3, "element replacement"). Not of an element
+/// that Blink makes a layout object of its own for whatever its style
+/// (`Element::CreateLayoutObject`), nor of one without a box.
+pub(crate) fn replacing_image<'s, 'gc>(
+    dom: &Cx<'_, 'gc>,
+    element: NodeRef<'gc>,
+    style: &'s ComputedStyle,
+) -> Option<&'s BackgroundImage> {
+    use names::local;
+    let image = style.rare.content.only_image()?;
+    let keeps_its_own = style.display.generates_no_box()
+        || style.display == Display::Contents
+        || is_svg_root(dom, element)
+        || [
+            local::AREA,
+            local::AUDIO,
+            local::BUTTON,
+            local::CANVAS,
+            local::EMBED,
+            local::FIELDSET,
+            local::IFRAME,
+            local::INPUT,
+            local::METER,
+            local::OBJECT,
+            local::PROGRESS,
+            local::SELECT,
+            local::TEXTAREA,
+            local::WBR,
+        ]
+        .into_iter()
+        .any(|name| is_html(dom, element, name));
+    (!keeps_its_own).then_some(image)
+}
+
+/// The style the box of an element that an image replaced goes by: it isn't
+/// the table part that its `display` says (Blink's `LayoutImage` is none).
+fn replaced_box_style(style: Arc<ComputedStyle>) -> Arc<ComputedStyle> {
+    match style.display {
+        Display::Table(_) => Arc::new(ComputedStyle {
+            display: Display::Block,
+            ..ComputedStyle::clone(&style)
+        }),
+        _ => style,
+    }
+}
+
 /// A replaced element: its box shows the image, canvas, video, frame or SVG,
 /// not its children (but for a video's controls, `has_controls`).
-pub(crate) fn is_replaced<'gc>(dom: &Cx<'_, 'gc>, element: NodeRef<'gc>) -> bool {
+pub(crate) fn is_replaced<'gc>(
+    dom: &Cx<'_, 'gc>,
+    element: NodeRef<'gc>,
+    style: &ComputedStyle,
+) -> bool {
     dom.is_img(element)
         || dom.is_canvas(element)
         || dom.is_video(element)
         || dom.is_iframe(element)
         || is_svg_root(dom, element)
+        || replacing_image(dom, element, style).is_some()
 }
+
+/// Generated content: text, which layout shapes, and images, each a box of
+/// its own among it.
+enum Piece<'a> {
+    Text(&'a str),
+    Image(&'a BackgroundImage),
+}
+
+/// `text`, generated from `content`, with the images where it marks them
+/// (`counters::IMAGE`).
+fn pieces<'a>(text: &'a str, content: &'a Content) -> Vec<Piece<'a>> {
+    let mut images = content.images();
+    let mut pieces = Vec::new();
+    for (i, part) in text.split(counters::IMAGE).enumerate() {
+        if i > 0 {
+            pieces.extend(images.next().map(Piece::Image));
+        }
+        if !part.is_empty() {
+            pieces.push(Piece::Text(part));
+        }
+    }
+    pieces
+}
+
+/// The room between a marker's image and the list item's content, px
+/// (Blink's `kCMarkerPaddingPx`).
+const MARKER_PADDING: f32 = 7.0;
 
 /// Whether `element` is a video whose UA shadow tree has its controls: boxes
 /// over its pictures (Blink's `LayoutMedia` takes these children alone).
@@ -479,6 +559,7 @@ fn is_top_layer_visible<'gc>(dom: Reader<'_, 'gc>, element: NodeRef<'gc>) -> boo
                         || dom.dom.is_canvas(node)
                         || dom.dom.is_video(node)
                         || dom.dom.is_iframe(node)
+                        || replacing_image(dom.dom, node, &style).is_some()
                         || matches!(
                             style.display,
                             Display::Table(
@@ -591,13 +672,18 @@ impl BoxTree {
     /// "overflow viewport propagation"), and that element's own is then
     /// `visible`: it doesn't clip, and isn't a scroll container. With the
     /// root's not `visible`, `<body>` keeps its own and clips.
+    ///
+    /// An `image-set()` is the image it is at `device_scale_factor`
+    /// ([`BoxTree::set_device_scale_factor`] for another one from then on).
     pub fn build<'gc>(
         dom: &Cx<'_, 'gc>,
         token: &LocalToken,
         document: NodeRef<'gc>,
         text: &mut TextContext,
+        device_scale_factor: f32,
     ) -> Self {
-        let (tree, stats) = Self::build_document(Reader { dom, token }, document, text);
+        let dom = Reader { dom, token };
+        let (tree, stats) = Self::build_document(dom, document, text, device_scale_factor);
         tracing::debug!(
             built = stats.built,
             shaped = stats.shaped,
@@ -838,10 +924,12 @@ impl BoxTree {
         dom: Reader<'_, 'gc>,
         document: NodeRef<'gc>,
         text: &mut TextContext,
+        device_scale_factor: f32,
     ) -> (Self, BoxTreeUpdate) {
         let _span = trace_event::trace_event!("Document::AttachLayoutTree");
         let mut tree = Self::empty(document_boxes(dom, document));
         let b = &mut tree;
+        b.device_scale_factor = device_scale_factor;
         // Before the boxes: their text shows them. The lists number their
         // own unless something else uses theirs.
         let root = root_element(dom.dom, document);
@@ -918,15 +1006,17 @@ impl BoxTree {
         document: NodeRef<'gc>,
         text: &mut TextContext,
     ) -> BoxTreeUpdate {
-        if document_boxes(dom, document) != self.document {
-            let (tree, stats) = BoxTree::build_document(dom, document, text);
+        if self.rescaled || document_boxes(dom, document) != self.document {
+            let (tree, stats) =
+                BoxTree::build_document(dom, document, text, self.device_scale_factor);
             self.replace_keeping_anchoring(dom, tree);
             return stats;
         }
         let mut walk = Walk::new(dom);
         self.walk(&mut walk, document, Container::View);
         if walk.full {
-            let (tree, stats) = BoxTree::build_document(dom, document, text);
+            let (tree, stats) =
+                BoxTree::build_document(dom, document, text, self.device_scale_factor);
             *self = tree;
             // What the `LayoutView` holds was built again: every box in
             // it is new, and no anchor stays.
@@ -1779,7 +1869,10 @@ impl BoxTree {
                 self.mark_needs_layout(index);
                 return;
             }
-            if !has_controls(cx.dom.dom, element) {
+            let style = &self.boxes[index].style;
+            if !has_controls(cx.dom.dom, element)
+                || replacing_image(cx.dom.dom, element, style).is_some()
+            {
                 return;
             }
         }
@@ -1826,8 +1919,10 @@ impl BoxTree {
     ) -> Option<taffy::NodeId> {
         let mut style = cx.dom.style(element)?;
         let dom = cx.dom.dom;
+        let image = replacing_image(dom, element, &style).cloned();
         let atomic = style.display.is_atomic_inline()
-            || (style.display == Display::Inline && is_atomic_when_inline(dom, element));
+            || (style.display == Display::Inline
+                && (image.is_some() || is_atomic_when_inline(dom, element)));
         if !style.display.is_block_level() && !atomic {
             return None;
         }
@@ -1836,6 +1931,9 @@ impl BoxTree {
             style = visible_overflow(&style);
         } else {
             style = box_style(control(dom, element), style);
+        }
+        if image.is_some() {
+            style = replaced_box_style(style);
         }
         cx.stats.built = cx.stats.built.wrapping_add(1);
         let mut layout_box = LayoutBox::new(Some(id), role, style.clone(), &self.calcs);
@@ -1849,8 +1947,11 @@ impl BoxTree {
             cx.text,
         );
         layout_box.clip_source = clip;
-        if is_replaced(dom, element) {
-            let replaced = if dom.is_canvas(element) {
+        if is_replaced(dom, element, &style) {
+            let replaced = if let Some(image) = &image {
+                self.note_image_set(image);
+                Replaced::styled(image, self.device_scale_factor)
+            } else if dom.is_canvas(element) {
                 Replaced::canvas(dom.canvas_size(element))
             } else if dom.is_video(element) {
                 let size = dom.video_size(element);
@@ -1874,7 +1975,7 @@ impl BoxTree {
             layout_box.replaced = Some(replaced);
             let index = self.allocate(layout_box);
             self.elements.insert(id, index);
-            if has_controls(dom, element) {
+            if image.is_none() && has_controls(dom, element) {
                 let fresh = cx.fresh;
                 cx.fresh |= cx.rebuild.contains(&id);
                 let inside_inline = std::mem::take(&mut cx.inside_inline);
@@ -1996,12 +2097,7 @@ impl BoxTree {
                 pseudo: Some(PseudoId::Marker),
             };
             out.push(Child::Inline(InlineItem::Open(owner, style.clone())));
-            out.push(Child::Inline(InlineItem::Text(
-                text,
-                style.clone(),
-                Some(owner),
-                None,
-            )));
+            self.generate_marker(cx, owner, &style, text.as_deref(), out);
             out.push(Child::Inline(InlineItem::Close(owner, style)));
         }
         self.collect_pseudo(cx, parent, PseudoId::Before, out);
@@ -2033,6 +2129,8 @@ impl BoxTree {
                     if dom.is_svg(child) && !is_svg_root(dom.dom, child) {
                         continue;
                     }
+                    let is_atomic_when_inline = is_atomic_when_inline(dom.dom, child)
+                        || replacing_image(dom.dom, child, &style).is_some();
                     match style.display {
                         Display::None => {}
                         // A table's columns and column groups have boxes
@@ -2091,7 +2189,7 @@ impl BoxTree {
                         }
                         // A form control's box is atomic whatever its
                         // `display`.
-                        Display::Inline if is_atomic_when_inline(dom.dom, child) => {
+                        Display::Inline if is_atomic_when_inline => {
                             if let Some(id) = self.kept_or_built(cx, child) {
                                 out.push(Child::Inline(InlineItem::Atomic(id, style.clone())));
                             }
@@ -2127,8 +2225,8 @@ impl BoxTree {
     }
 
     /// Appends what `element`'s `pseudo` generates to `out`: its `content`
-    /// as text, in an inline box, or in a box of its own as its `display`
-    /// says.
+    /// as text and images, in an inline box, or in a box of its own as its
+    /// `display` says.
     fn collect_pseudo<'gc>(
         &mut self,
         cx: &mut BuildContext<'_, 'gc>,
@@ -2142,56 +2240,41 @@ impl BoxTree {
         let Some(style) = cx.dom.pseudo_style(element, pseudo) else {
             return;
         };
-        let Content::Items(items) = &style.rare.content else {
+        let Content::Items { items, .. } = &style.rare.content else {
             return;
         };
         let id = cx.dom.id(element);
         // With counters, the text their pass made.
         let text: String = match self.counters.texts.get(&(id, pseudo)) {
             Some(text) => text.to_string(),
-            None => items
-                .iter()
-                .map(|item| match item {
-                    ContentItem::String(string) => &**string,
-                    ContentItem::Attr { value, .. } => &**value,
-                    ContentItem::Counter { .. } | ContentItem::Counters { .. } => "",
-                })
-                .collect(),
+            None => counters::text_without_counters(items),
         };
         let owner = Owner {
             node: id,
             pseudo: Some(pseudo),
-        };
-        let content = |style: &Arc<ComputedStyle>| {
-            (!text.is_empty()).then(|| {
-                Child::Inline(InlineItem::Text(
-                    text.clone(),
-                    style.clone(),
-                    Some(owner),
-                    None,
-                ))
-            })
         };
         if style.display.generates_no_box() {
             return;
         }
         // `display: contents`: its text, with no box around it.
         if style.display == Display::Contents {
-            out.extend(content(&style));
+            self.generate(cx, owner, &style, &text, out);
             return;
         }
         if style.display == Display::Inline {
             out.push(Child::Inline(InlineItem::Open(owner, style.clone())));
-            out.extend(content(&style));
+            self.generate(cx, owner, &style, &text, out);
             out.push(Child::Inline(InlineItem::Close(owner, style.clone())));
             return;
         }
-        // A box of its own, with the text in it.
+        // A box of its own, with the content in it.
         cx.stats.built = cx.stats.built.wrapping_add(1);
         let mut b = LayoutBox::new(Some(id), BoxRole::Other, style.clone(), &self.calcs);
         b.pseudo = Some(pseudo);
         let index = self.allocate(b);
-        self.set_content(cx, index, content(&style).into_iter().collect());
+        let mut content = Vec::new();
+        self.generate(cx, owner, &style, &text, &mut content);
+        self.set_content(cx, index, content);
         let box_id = taffy::NodeId::from(index);
         out.push(if style.is_out_of_flow() {
             Child::Inline(InlineItem::OutOfFlow(box_id, style.clone()))
@@ -2204,13 +2287,110 @@ impl BoxTree {
         });
     }
 
-    /// List item `element`'s marker's style and text, if it shows one
-    /// (`marker_text`), kept in `marker_texts`.
+    /// Appends what `owner`'s `content` generates to `out`: `text`, in its
+    /// style, `style`, and the images it marks.
+    fn generate(
+        &mut self,
+        cx: &mut ContentContext<'_>,
+        owner: Owner,
+        style: &Arc<ComputedStyle>,
+        text: &str,
+        out: &mut Vec<Child>,
+    ) {
+        for piece in pieces(text, &style.rare.content) {
+            out.push(Child::Inline(match piece {
+                Piece::Text(text) => {
+                    InlineItem::Text(text.to_owned(), style.clone(), Some(owner), None)
+                }
+                Piece::Image(image) => {
+                    self.note_image_set(image);
+                    let image = Replaced::generated(image, self.device_scale_factor);
+                    let style = table::anonymous_style(style, Display::Inline);
+                    self.image_box(cx, owner, style, image)
+                }
+            }));
+        }
+    }
+
+    /// Appends what a list item's marker shows to `out`: the image of its
+    /// `list-style-image`, or `text` ([`Self::marker_content`]).
+    fn generate_marker(
+        &mut self,
+        cx: &mut ContentContext<'_>,
+        owner: Owner,
+        style: &Arc<ComputedStyle>,
+        text: Option<&str>,
+        out: &mut Vec<Child>,
+    ) {
+        let Some(image) = self.marker_image(style) else {
+            self.generate(cx, owner, style, text.unwrap_or_default(), out);
+            return;
+        };
+        self.note_image_set(image);
+        // Only what has no size of its own asks for the font's.
+        let ascent = control::empty_caret_metrics(cx.text, style).0;
+        let image = Replaced::marker(image, self.device_scale_factor, ascent);
+        let mut image_style = ComputedStyle::clone(&table::anonymous_style(style, Display::Inline));
+        let padding =
+            LengthPercentageOrAuto::LengthPercentage(LengthPercentage::Px(MARKER_PADDING));
+        let margin = &mut image_style.surround_mut().margin;
+        match style.rare_inherited.direction {
+            Direction::Ltr => margin.right = padding,
+            Direction::Rtl => margin.left = padding,
+        }
+        let item = self.image_box(cx, owner, Arc::new(image_style), image);
+        out.push(Child::Inline(item));
+    }
+
+    /// An image that `owner` generates, a box of its own on the line
+    /// (Blink's anonymous `LayoutImage`).
+    fn image_box(
+        &mut self,
+        cx: &mut ContentContext<'_>,
+        owner: Owner,
+        style: Arc<ComputedStyle>,
+        image: Replaced,
+    ) -> InlineItem {
+        cx.stats.built = cx.stats.built.wrapping_add(1);
+        let mut b = LayoutBox::new(
+            Some(owner.node),
+            BoxRole::GeneratedImage,
+            style.clone(),
+            &self.calcs,
+        );
+        b.pseudo = owner.pseudo;
+        b.replaced = Some(image);
+        InlineItem::Atomic(self.allocate(b).into(), style)
+    }
+
+    /// The image that a list item's marker shows, by its style, in place of
+    /// its bullet or number: its `list-style-image`, but once it failed to
+    /// load.
+    fn marker_image<'s>(&self, style: &'s ComputedStyle) -> Option<&'s BackgroundImage> {
+        let image = &style.rare_inherited.list_style_image;
+        if style.rare.content != Content::Normal || *image == BackgroundImage::None {
+            return None;
+        }
+        let failed = image
+            .shown_url(self.device_scale_factor)
+            .is_some_and(|url| url.failed());
+        (!failed).then_some(image)
+    }
+
+    /// A box shows `image`: which one an `image-set()` is, the device scale
+    /// factor says.
+    fn note_image_set(&mut self, image: &BackgroundImage) {
+        self.shows_image_set |= matches!(image, BackgroundImage::Set(_));
+    }
+
+    /// List item `element`'s marker's style and text, if it shows one or an
+    /// image; the text (`marker_text`), which an image takes the place of,
+    /// kept in `marker_texts`.
     fn marker_content<'gc>(
         &mut self,
         dom: Reader<'_, 'gc>,
         element: NodeRef<'gc>,
-    ) -> Option<(Arc<ComputedStyle>, String)> {
+    ) -> Option<(Arc<ComputedStyle>, Option<String>)> {
         let style = dom.pseudo_style(element, PseudoId::Marker)?;
         let id = dom.id(element);
         let text = match self.marker_text(dom, element) {
@@ -2233,7 +2413,7 @@ impl BoxTree {
             Some(text) => self.marker_texts.insert(id, text.as_str().into()),
             None => self.marker_texts.remove(&id),
         };
-        Some((style, text?))
+        (text.is_some() || self.marker_image(&style).is_some()).then_some((style, text))
     }
 
     /// The text list item `element`'s marker shows: the lists' number in
@@ -2251,7 +2431,7 @@ impl BoxTree {
         match &style.rare.content {
             Content::Normal if lists => {}
             // Strings and attributes: no counter's value.
-            Content::Items(items)
+            Content::Items { items, .. }
                 if lists
                     && !items.iter().any(|item| {
                         matches!(
@@ -2260,16 +2440,7 @@ impl BoxTree {
                         )
                     }) =>
             {
-                return Ok(Some(
-                    items
-                        .iter()
-                        .map(|item| match item {
-                            ContentItem::String(string) => &**string,
-                            ContentItem::Attr { value, .. } => &**value,
-                            ContentItem::Counter { .. } | ContentItem::Counters { .. } => "",
-                        })
-                        .collect(),
-                ));
+                return Ok(Some(counters::text_without_counters(items)));
             }
             _ => {
                 return Ok(self
@@ -2297,7 +2468,7 @@ impl BoxTree {
     }
 
     /// Gives list item box `index` its outside marker, if it shows one: a
-    /// box of its own with the marker's text. The one it had is unused
+    /// box of its own with the marker's text or image. The one it had is unused
     /// from now on.
     fn set_marker<'gc>(
         &mut self,
@@ -2327,12 +2498,8 @@ impl BoxTree {
             node: id,
             pseudo: Some(PseudoId::Marker),
         };
-        let content = vec![Child::Inline(InlineItem::Text(
-            text,
-            style,
-            Some(owner),
-            None,
-        ))];
+        let mut content = Vec::new();
+        self.generate_marker(cx, owner, &style, text.as_deref(), &mut content);
         self.set_content(cx, marker, content);
         self.boxes[index].marker = Some(marker.into());
     }

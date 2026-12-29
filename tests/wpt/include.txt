@@ -593,8 +593,7 @@ preload/modulepreload-text.html
 preload/modulepreload.html
 
 # `image-set()`: its parsing, computed values and the image it shows. Those
-# of `content` and `list-style-image` fail (machopo shows no image in either),
-# as do the math functions and gradients machopo hasn't (`sign()`,
+# of the math functions and gradients machopo hasn't fail (`sign()`,
 # `sibling-index()`, a gradient of one color stop).
 css/css-images/image-set/
 
@@ -7069,6 +7068,13 @@ css/css-ui/compute-kind-widget-generated/kind-of-widget-fallback-textarea-border
 css/css-ui/compute-kind-widget-generated/kind-of-widget-fallback-textarea-border-image-source-001.html
 css/css-ui/compute-kind-widget-generated/kind-of-widget-fallback-textarea-border-image-width-001.html
 css/css-values/calc-linear-radial-conic-gradient-001.html
+
+# The images of `content` in other directories than its own (which are listed
+# whole, as `list-style-image`'s are).
+css/css-images/image-orientation/image-orientation-from-image-content-images.html
+css/css-ui/crashtests/input-range-content-url.html
+css/css-viewport/zoom/zoom-pseudo-image.html
+css/css-writing-modes/replaced-content-image-004.html
 
 # Border styles: every candidate that `dotted`, `dashed`, `double`, `groove`,
 # `ridge`, `inset` and `outset` let in.

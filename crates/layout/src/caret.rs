@@ -534,6 +534,7 @@ impl CaretTargets<'_> {
 
 pub(crate) fn is_replaced_leaf(fragment: &BoxFragment) -> bool {
     fragment.image.is_some()
+        || fragment.gradient.is_some()
         || fragment.canvas
         || fragment.svg.is_some()
         || fragment.svg_image.is_some()

@@ -951,6 +951,25 @@ fn keywords_read_back_in_lowercase() {
             "\"x\" ATTR(data-x) ''",
             "\"x\" attr(data-x) \"\"",
         ),
+        // Images, and what stands for the content in speech, after a slash.
+        ("content", "URL(a.png)", "url(\"a.png\")"),
+        (
+            "content",
+            "'a' url(a.png) linear-gradient(red, blue) 'b'",
+            "\"a\" url(\"a.png\") linear-gradient(red, blue) \"b\"",
+        ),
+        (
+            "content",
+            "image-set('a.png' 2x)",
+            "image-set(url(\"a.png\") 2x)",
+        ),
+        ("content", "'a' / 'b'", "\"a\" / \"b\""),
+        ("content", "url(a.png)/''", "url(\"a.png\") / \"\""),
+        (
+            "content",
+            "url(a.png) / 'a' attr(x) counter(c) counters(c, '.')",
+            "url(\"a.png\") / \"a\" attr(x) counter(c) counters(c, \".\")",
+        ),
         ("display", "TABLE", "table"),
         ("display", "inline-table", "inline-table"),
         ("display", "table-cell", "table-cell"),
@@ -977,12 +996,26 @@ fn keywords_read_back_in_lowercase() {
         ("list-style-type", "Armenian", "Armenian"),
         ("list-style-position", "INSIDE", "inside"),
         ("list-style-image", "none", "none"),
+        ("list-style-image", "url(a.png)", "url(\"a.png\")"),
+        (
+            "list-style-image",
+            "linear-gradient(red, blue)",
+            "linear-gradient(red, blue)",
+        ),
         // The values that aren't initial; a lone `none` for both.
         ("list-style", "none", "none"),
         ("list-style", "disc outside none", "outside"),
         ("list-style", "none inside", "inside none"),
         ("list-style", "square", "square"),
         ("list-style", "outside outside", "outside outside"),
+        ("list-style", "url(a.png)", "url(\"a.png\")"),
+        ("list-style", "none url(a.png)", "url(\"a.png\") none"),
+        ("list-style", "url(a.png) none", "url(\"a.png\") none"),
+        (
+            "list-style",
+            "square url(a.png) inside",
+            "inside url(\"a.png\") square",
+        ),
         ("vertical-align", "MIDDLE", "middle"),
         ("vertical-align", "text-bottom", "text-bottom"),
         ("word-break", "break-all", "break-all"),
@@ -1380,11 +1413,17 @@ fn invalid_values_are_not_set() {
         ("object-position", "center left 1px"),
         ("object-position", "left right"),
         ("object-position", "1px 2px 3px"),
-        // Not yet: images, quotes, the alternative text; and no item is no
-        // value. `counters()` needs its separator.
-        ("content", "url(a.png)"),
+        // Not yet: quotes. No item is no value, before or after the slash,
+        // and no image stands for the content in speech. `counters()` needs
+        // its separator.
         ("content", "open-quote"),
-        ("content", "'a' / 'b'"),
+        ("content", "/ 'b'"),
+        ("content", "'a' /"),
+        ("content", "none / 'b'"),
+        ("content", "normal / 'b'"),
+        ("content", "'a' / url(a.png)"),
+        ("content", "'a' / 'b' / 'c'"),
+        ("content", "url(a.png) none"),
         ("content", "attr()"),
         ("content", "normal 'a'"),
         ("content", "counters(x)"),
@@ -1397,10 +1436,14 @@ fn invalid_values_are_not_set() {
         ("counter-reset", "a 1.5"),
         ("counter-increment", "reversed(a)"),
         ("counter-set", "inherit 1"),
-        // No marker images; `none` at most twice, once with a type.
-        ("list-style-image", "url(a.png)"),
+        // `none` at most twice, once with a type or an image.
+        ("list-style-image", "url(a.png) url(b.png)"),
         ("list-style", "none none none"),
         ("list-style", "none none disc"),
+        ("list-style", "none none url(a.png)"),
+        ("list-style", "none disc url(a.png)"),
+        ("list-style", "url(a.png) none none"),
+        ("list-style", "url(a.png) url(b.png)"),
         ("list-style-type", "symbols('a')"),
         ("list-style-position", "middle"),
         // The flow-relative values aren't supported.

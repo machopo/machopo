@@ -109,6 +109,17 @@
     background: conic-gradient(from 90deg, #4285f4 10%, #ea4335 0 30%, #fbbc04 0 60%, #34a853 0); }
   #pictures.changed #pic-frame { border-image-repeat: round; }
   #pictures.changed #pic-face { image-rendering: auto; }
+  /* Pictures in the text's layout: a list's markers, a link's icon and an
+     element that shows one instead of its text. */
+  #icons { display: flex; align-items: center; gap: 32px; margin-top: 16px; }
+  #icon-list { margin: 0; padding-left: 32px;
+               list-style-image: url("data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' width='14' height='14'><path d='M1 7l4 5 8-10' fill='none' stroke='%23188038' stroke-width='3'/></svg>"); }
+  #icon-link::before { vertical-align: middle; content: url("data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' width='16' height='20'><path d='M1 1h9l5 5v13H1z' fill='%23fce8e6' stroke='%23d93025' stroke-width='2'/></svg>") / "PDF";
+                       margin-right: 6px; }
+  #icon-badge { content: url("data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' width='72' height='28'><rect width='72' height='28' rx='14' fill='%231a73e8'/><circle cx='14' cy='14' r='8' fill='white'/><path d='M30 14h30' stroke='white' stroke-width='6'/></svg>"); }
+  #icons.changed #icon-list { list-style-image: linear-gradient(#f9ab00, #d93025); }
+  #icons.changed #icon-link::before { content: url("data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' width='40' height='40'><circle cx='20' cy='20' r='18' fill='%23e6f4ea' stroke='%23188038' stroke-width='4'/></svg>") / "Done"; }
+  #icons.changed #icon-badge { content: normal; }
   #avatar-1 { z-index: 3; background-color: #ea4335; }
   #avatar-2 { z-index: 2; background-color: #fbbc04; }
   #avatar-3 { z-index: 1; background-color: #4285f4; }
@@ -673,6 +684,17 @@
       alt="A face of 8 by 8 pixels" src="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAgAAAAICAYAAADED76LAAAAT0lEQVR42mNkgILfe1j+MyABVpc/jAwMDAxM2CSRxZhgDNVUBbgkjP17D8t/Rmy6kQETum50UxixWcHAwMBwe/YDiAJcjoT5hAnZS9i8CQCIlCCdjZqQHAAAAABJRU5ErkJggg=="></div>
     <p><span id="pic-change" class="button" onclick="changePictures()">Change the pictures</span>
        <span id="pic-note">Frame: stretch. Face: pixelated.</span></p>
+    <p class="layer-note">Pictures the style puts among the text, which makes room for them: a
+       list's ticks (<code>list-style-image</code>), a link's icon (<code>content: url()</code>
+       in its <code>::before</code>, with "PDF" as its text for who can't see it), and an
+       element that shows a picture instead of its text (<code>content: url()</code> of its
+       own). "Change the icons" makes the ticks a gradient, as big as half the font's ascent,
+       gives the link a larger icon that pushes its text along, and shows the element's own
+       text again.</p>
+    <div id="icons"><ul id="icon-list"><li>Milk</li><li>Bread</li></ul><a id="icon-link"
+      href="#icons">Report</a><span id="icon-badge">A badge in words</span></div>
+    <p><span id="icon-change" class="button" onclick="changeIcons()">Change the icons</span>
+       <span id="icon-note">The badge is a picture, 72 wide.</span></p>
     <p class="layer-note">A photo held sideways: this JPEG's pixels are 16 wide and 8 high, red
        on the left and blue on the right, and its EXIF orientation says to turn it a quarter
        to show it. It is shown 8 wide and 16 high, red on top, and that is the size the page
@@ -3816,6 +3838,13 @@
     const style = (id) => getComputedStyle(document.getElementById(id));
     document.getElementById("pic-note").textContent =
       `Frame: ${style("pic-frame").borderImageRepeat}. Face: ${style("pic-face").imageRendering}.`;
+  }
+  // The pictures among the text: what the last one's box is now.
+  function changeIcons() {
+    const changed = document.getElementById("icons").classList.toggle("changed");
+    const width = document.getElementById("icon-badge").getBoundingClientRect().width;
+    document.getElementById("icon-note").textContent =
+      changed ? "The badge is its text." : `The badge is a picture, ${width} wide.`;
   }
   // Backgrounds: two layers (an image over stripes) or one (a gradient);
   // getComputedStyle reads them back, one size per layer.

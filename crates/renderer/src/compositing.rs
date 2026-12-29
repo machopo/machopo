@@ -897,11 +897,7 @@ mod tests {
     /// The canvases' snapshots as paint asks for them.
     struct Painted<'a>(CanvasSnapshot<'a>);
 
-    impl paint::BackgroundImages for Painted<'_> {
-        fn image(&self, _: &str) -> Option<(gfx::ImageData, gfx::Size)> {
-            None
-        }
-
+    impl paint::PaintImages for Painted<'_> {
         fn canvas(&self, element: gfx::NodeId) -> Option<gfx::ImageData> {
             (self.0)(element)
         }
@@ -1504,10 +1500,7 @@ mod tests {
         struct RemotePainted {
             owner: gfx::NodeId,
         }
-        impl paint::BackgroundImages for RemotePainted {
-            fn image(&self, _: &str) -> Option<(gfx::ImageData, gfx::Size)> {
-                None
-            }
+        impl paint::PaintImages for RemotePainted {
             fn remote_frame(&self, element: gfx::NodeId) -> Option<paint::RemoteFramePaint> {
                 (element == self.owner).then_some(paint::RemoteFramePaint::Live)
             }

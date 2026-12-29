@@ -22,7 +22,7 @@ pub(crate) fn box_tree(html: &str) -> (BoxTree, HashMap<String, NodeId>, TextCon
         let document = document.get(cx.gc);
         let mut ids = HashMap::new();
         collect_ids(cx, document, &mut ids);
-        let tree = BoxTree::build(cx, &token, document, &mut text);
+        let tree = BoxTree::build(cx, &token, document, &mut text, 1.0);
         (tree, ids, text)
     })
 }

@@ -38,6 +38,7 @@ mod animation;
 mod calc;
 mod color_space;
 mod path_data;
+mod style_image;
 mod variables;
 
 use std::sync::Arc;
@@ -58,6 +59,7 @@ pub use crate::color_space::{
     RelativeRounding, StyleColor, fill_mix_weights, hsl_to_srgb, hwb_to_srgb, interpolate_hue,
     missing_bit, normalize_hue, srgb_u8,
 };
+pub use crate::style_image::{ImageUrl, ImageUrlData, StyleImage};
 pub use crate::variables::{
     ComputedCustomValue, CustomTransformOp, StyleVariables, TransformFunctionKind,
     TypedCustomValue, VariableValue,
@@ -1003,19 +1005,52 @@ impl PseudoStyles {
 }
 
 /// `content` (css-content 3): what a `::before`, `::after` or `::marker`
-/// generates.
+/// generates, or an image that replaces an element.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Content {
-    /// `none` on `::before` and `::after`; a marker's text from its
-    /// `list-style-type`; an element's own `content` doesn't replace it.
+    /// `none` on `::before` and `::after`; a marker's image or text from its
+    /// `list-style-image` and `list-style-type`; an element's own.
     Normal,
     None,
-    Items(Arc<[ContentItem]>),
+    Items {
+        items: Arc<[ContentItem]>,
+        /// The alternative text, after a `/`: only for `getComputedStyle`,
+        /// as nothing reads a page aloud. Its `attr()`s have no values.
+        alt: Arc<[ContentItem]>,
+    },
+}
+
+impl Content {
+    /// The image that is all of it, which replaces an element's content (as
+    /// Blink's `LayoutObject::CreateObject` tells).
+    pub fn only_image(&self) -> Option<&BackgroundImage> {
+        match self {
+            Self::Items { items, .. } => match &**items {
+                [ContentItem::Image(image)] => Some(image),
+                _ => None,
+            },
+            Self::Normal | Self::None => None,
+        }
+    }
+
+    /// Its images, in order.
+    pub fn images(&self) -> impl Iterator<Item = &BackgroundImage> {
+        let items: &[ContentItem] = match self {
+            Self::Items { items, .. } => items,
+            Self::Normal | Self::None => &[],
+        };
+        items.iter().filter_map(|item| match item {
+            ContentItem::Image(image) => Some(image),
+            _ => None,
+        })
+    }
 }
 
 /// One item of `content`'s list.
 #[derive(Debug, Clone, PartialEq)]
 pub enum ContentItem {
+    /// Not `none`, and not in the alternative text.
+    Image(BackgroundImage),
     String(Arc<str>),
     /// `attr(name)`: the element's attribute's value, which `style` puts
     /// in, so that a new value is a new style; serialized as the function.
@@ -2434,8 +2469,8 @@ pub struct AppliedTextDecoration {
 }
 
 /// One layer's `background-image` (css-backgrounds 3; Blink's
-/// `StyleImage` on a `FillLayer`). An image is only its URL: the renderer
-/// loads it, and paint looks it up by URL, so the style stays plain data.
+/// `StyleImage` on a `FillLayer`), `border-image-source`,
+/// `list-style-image` and an image in `content`.
 #[derive(Debug, Clone, PartialEq)]
 pub enum BackgroundImage {
     None,
@@ -2446,43 +2481,6 @@ pub enum BackgroundImage {
     /// Blink picks it once the style is resolved (`ElementStyleResources`)
     /// and keeps the set for `getComputedStyle` (`StyleImageSet`).
     Set(Arc<[ImageSetOption]>),
-}
-
-/// A `url()` image (Blink's `StyleFetchedImage`'s `CSSImageValue`): the
-/// URL resolved against the stylesheet's (or the document's) base URL, as
-/// written if it didn't resolve; and who it is fetched for, the referrer
-/// of where it was parsed (the stylesheet's URL, or the document's),
-/// which DevTools names as the request's initiator. Two of one URL are the
-/// same image, whoever they are for.
-#[derive(Debug, Clone)]
-pub struct ImageUrl {
-    pub url: Arc<str>,
-    pub referrer: Option<Arc<str>>,
-    /// Referrer policy from the originating `UrlContext` (`Default` = inherit
-    /// the document's policy; non-default = external stylesheet's effective
-    /// policy).
-    pub referrer_policy: site::ReferrerPolicy,
-    /// Whether script may read the stylesheet it is in, which its request
-    /// is told of to the page by.
-    pub origin_clean: bool,
-}
-
-impl PartialEq for ImageUrl {
-    fn eq(&self, other: &Self) -> bool {
-        self.url == other.url
-    }
-}
-
-impl From<&str> for ImageUrl {
-    /// `url`, for no one in particular.
-    fn from(url: &str) -> Self {
-        Self {
-            url: url.into(),
-            referrer: None,
-            referrer_policy: site::ReferrerPolicy::Default,
-            origin_clean: true,
-        }
-    }
 }
 
 /// One option of an `image-set()`.
@@ -3863,6 +3861,7 @@ pub struct FontDescription {
 pub struct RareInherited {
     pub list_style_type: ListStyleType,
     pub list_style_position: ListStylePosition,
+    pub list_style_image: BackgroundImage,
     /// px; `None` is `normal`, which 0 computes to as well (Chrome).
     pub letter_spacing: Option<f32>,
     /// px; `normal` is 0, as Chrome computes it.
@@ -4374,6 +4373,7 @@ impl ComputedStyle {
             rare_inherited: Arc::new(RareInherited {
                 list_style_type: ListStyleType::Disc,
                 list_style_position: ListStylePosition::Outside,
+                list_style_image: BackgroundImage::None,
                 letter_spacing: None,
                 word_spacing: 0.0,
                 tab_size: TabSize::Spaces(8.0),
@@ -5121,12 +5121,9 @@ impl ComputedStyle {
             .any(|image| *image != BackgroundImage::None)
     }
 
-    /// The URLs of the images of the background and the border image shown
-    /// at `device_scale_factor`, to load.
-    pub fn background_image_urls(
-        &self,
-        device_scale_factor: f32,
-    ) -> impl Iterator<Item = &ImageUrl> {
+    /// The URLs of the images painted behind the box and as its border at
+    /// `device_scale_factor` (the option of an `image-set()` that is shown).
+    pub fn painted_image_urls(&self, device_scale_factor: f32) -> impl Iterator<Item = &ImageUrl> {
         self.backgrounds
             .background_image
             .iter()

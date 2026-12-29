@@ -716,6 +716,8 @@
 
 **layout**
 
+- `list-style-image` 換了時 list item 自己要重新排版（`layout` 的 `rare_inherited_layout_equal`）：不比較它也一樣，marker 的樣式繼承了新的值，`PSEUDO_STYLES_CHANGED` 已經讓那個 list item 重建。照 `list-style-type` 一起比。
+- 外側 marker 的圖的高度變了時忘掉斷好的行（`InlineContent::set_marker_ascent` 的 `broken = None`）：marker 換了圖，list item 的行內內容也一起重建，本來就沒有斷好的行。留著是因為斷行的結果取決於它。
 - 從 inline 內容往上交的 out-of-flow box 的靜態位置用別的 writing mode 算內容區的起點（`layout` 的 `passed_up` 的 `content_box_origin`）：內容區的左上角在每種 writing mode 都是邊框和 padding 往內的同一點，writing mode 只決定 `block_shift` 往哪個方向移，這裡不移（`0.0`）。有移的 `content_origin` 用別的 writing mode 時有測試失敗。
 - `layout` 給 `text` 的 variation 在 `font-variation-settings` 自己設了 `opsz` 時不另外加字級的 `opsz`（`font_features.rs` 的 `variations`）：設定排在後面、後面的贏，兩個都給結果一樣；照樣不加，不依賴 shaper 取哪一個。
 - `layout` 的 `inline/widths.rs` 的軟連字號：min/max-content 的量測在 `hyphens: none` 的軟連字號之後只在 `overflow-wrap: anywhere` 時斷（拿掉 `NoBreak` 的條件也不斷，`anywhere` 本來就在每個 cluster 之前斷，量到的最寬的一段一樣）。

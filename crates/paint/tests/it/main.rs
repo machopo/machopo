@@ -13,6 +13,7 @@ mod artifact;
 mod border_image;
 mod child_frames;
 mod cull;
+mod generated_images;
 mod geometry;
 mod hit_test;
 mod ink;

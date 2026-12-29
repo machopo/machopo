@@ -280,6 +280,9 @@ pub(crate) struct InlineLayout {
     /// The metrics of each span's first available font: `None` where its
     /// families have no font.
     font_metrics: Vec<Option<ScaledMetrics>>,
+    /// How far above the first line's baseline what is beside it reaches
+    /// (`InlineContent::set_marker_ascent`).
+    pub(super) marker_ascent: Option<f32>,
     pub(super) items: Vec<PreparedItem>,
     pub(super) base_level: u8,
     line_after_final_break: bool,
@@ -313,6 +316,7 @@ impl InlineLayout {
             span_styles,
             style_metrics,
             font_metrics,
+            marker_ascent: None,
             items,
             base_level,
             line_after_final_break,
@@ -510,6 +514,11 @@ impl InlineLayout {
             near_room,
         };
         trial.max_advance = trial.max_advance_for(remaining_room);
+        if start.is_first_line
+            && let Some(ascent) = self.marker_ascent
+        {
+            trial.state.box_metrics.reach_up(ascent);
+        }
 
         while trial.item_idx < self.items.len() {
             let step = match self.items[trial.item_idx] {

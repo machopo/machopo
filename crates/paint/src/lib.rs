@@ -71,8 +71,8 @@ use layout::{
 use smallvec::SmallVec;
 
 pub use background::{
-    BackgroundImages, Caret, CaretPosition, CompositionUnderline, RemoteFramePaint,
-    SelectionColors, TextSelection,
+    Caret, CaretPosition, CompositionUnderline, PaintImages, RemoteFramePaint, SelectionColors,
+    TextSelection,
 };
 use border_image::{BorderImageBox, border_image_ops};
 use cull_rect::LineCull;
@@ -2191,14 +2191,14 @@ pub(crate) fn document_canvas(layout_view: &BoxFragment, size: SizeF) -> RectF {
 }
 
 /// Paints the fragment tree. `document_size` is the canvas the document
-/// background covers; `images`, where the background images are.
-/// Paints everything; [`PaintController`] takes what didn't change from
+/// background covers; `images`, what isn't in the fragments. Paints
+/// everything; [`PaintController`] takes what didn't change from
 /// the last paint.
 pub fn paint(
     layout_view: &Arc<BoxFragment>,
     pre: &PrePaint,
     document_size: SizeF,
-    images: &dyn BackgroundImages,
+    images: &dyn PaintImages,
 ) -> PaintArtifact {
     let expansions = cull_rect::Expansions::default();
     paint_with(
@@ -2229,7 +2229,7 @@ fn paint_with(
     layout_view: &Arc<BoxFragment>,
     pre: &PrePaint,
     document_size: SizeF,
-    images: &dyn BackgroundImages,
+    images: &dyn PaintImages,
     previous: Option<&Previous>,
     cache: &mut PaintCache,
     cull_rects: cull_rect::CullRects<'_>,
@@ -2299,7 +2299,7 @@ fn paint_with(
 
 struct Painter<'a> {
     pre: &'a PrePaint,
-    images: &'a dyn BackgroundImages,
+    images: &'a dyn PaintImages,
     artifact: PaintArtifact,
     /// The box whose background went to the canvas.
     skip_background: Option<NodeId>,
@@ -3465,12 +3465,7 @@ impl Painter<'_> {
             )
         });
         if let Some(image) = fragment.image.as_ref().filter(|_| visible) {
-            let frame_index = self.images.image_frame(image.id);
-            let current = if frame_index == image.frame_index {
-                image.clone()
-            } else {
-                image.with_frame_index(frame_index)
-            };
+            let current = background::at_its_frame(image, self.images);
             self.image(
                 fragment.node,
                 DisplayItemKind::Image,
@@ -3479,6 +3474,29 @@ impl Painter<'_> {
                 object,
                 properties.contents,
             );
+        }
+        // A gradient that `content` or a marker shows as an image, made for
+        // its box's size (Blink's `GradientGeneratedImage`).
+        if let Some(gradient) = fragment.gradient.as_ref().filter(|_| visible) {
+            let dst = snap(object, self.pre.device_scale_factor);
+            if dst.width > 0.0 && dst.height > 0.0 {
+                self.push(
+                    properties.contents,
+                    Drawing {
+                        client: fragment.node,
+                        kind: DisplayItemKind::Image,
+                        visual_rect: dst,
+                        op: PaintOp::DrawRect {
+                            rect: dst,
+                            flags: PaintFlags::shader(background::one_tile(
+                                &fragment.style,
+                                gradient,
+                                dst,
+                            )),
+                        },
+                    },
+                );
+            }
         }
         // An SVG image, its paint scaled into the content box (Blink's
         // `SVGImage` through `ImagePainter`).

@@ -84,7 +84,7 @@ use std::cell::OnceCell;
 use std::sync::Arc;
 
 use computed_style::{
-    ComputedStyle, Content, ContentItem, Display, PseudoId, PseudoStyles, UnitFlags,
+    ComputedStyle, Content, ContentItem, Display, ImageUrl, PseudoId, PseudoStyles, UnitFlags,
 };
 use css::container::ContainerQuerySize;
 use css::media::{MediaEnvironment, MediaQueryList};
@@ -191,6 +191,31 @@ impl ExplainedRule {
 /// `MatchedPropertiesCache` or `KeyframeSource` on pages without those units.
 const UNUSED_FONT_GENERATION: (u64, u64) = (u64::MAX, u64::MAX);
 
+/// An image that an element's style, or a pseudo-element's of it, shows
+/// (`StyleEngine::take_images`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct StyledImage {
+    pub element: NodeId,
+    pub url: ImageUrl,
+    pub shown_as: ImageUse,
+}
+
+/// What an element shows an image as, which says what is done again once it
+/// comes, or fails.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ImageUse {
+    /// Its background, its border or those of its pseudo-elements: painted.
+    Painted,
+    /// The `content` of its `::before`, `::after` or `::marker`, or its
+    /// marker's `list-style-image`: a box of its own, as big as the image.
+    Generated,
+    /// Its own `content`, which it is replaced by.
+    Content,
+    /// A `list-style-image` for the list items in it, if any: Blink loads
+    /// it for whichever element's style has it.
+    Inherited,
+}
+
 /// A document's style (Blink's `StyleEngine` and `StyleResolver`): its
 /// sheets, what the cascade shares between elements, and the frame's
 /// environment. One a document, on the thread of its DOM.
@@ -237,9 +262,9 @@ pub struct StyleEngine {
     /// `Arc<CssPropertyValueSet>` across elements with identical presentation
     /// attributes so new elements allocate nothing and hit MPC via `Arc::ptr_eq`.
     whole_presentation: hints::WholeElementPresentationCache,
-    /// The images the backgrounds and border images of the elements styled
-    /// since the host last took them show, by element (`take_background_image_urls`).
-    background_image_urls: Vec<(gfx::NodeId, computed_style::ImageUrl)>,
+    /// The images that the styles worked out since the host last took them
+    /// show (`take_images`).
+    images: Vec<StyledImage>,
     /// What the `url()`s of the document's own sheets (its `<style>`s and
     /// its shadow trees') resolve against: its URL (`set_url_context`).
     url_context: Option<css::UrlContext>,
@@ -640,7 +665,7 @@ impl StyleEngine {
             scope_frame: ScopeFrame::default(),
             presentation_attributes: style_resolver::PresentationAttributeCache::default(),
             whole_presentation: hints::WholeElementPresentationCache::default(),
-            background_image_urls: Vec::new(),
+            images: Vec::new(),
             url_context: None,
             #[cfg(debug_assertions)]
             restyled: Vec::new(),
@@ -983,16 +1008,17 @@ impl StyleEngine {
             || self.font_metrics_invalidated
     }
 
-    /// The URLs of the images the backgrounds and border images of the
-    /// elements styled since the last call show (an `image-set()`'s at the
-    /// device pixel ratio), with each element: for the host to load those it
-    /// hasn't (Blink's style loads them as it resolves them:
-    /// `ElementStyleResources::LoadPendingResources`), and paint the
-    /// elements again once they come (Blink's `ImageChanged`). Not those of
-    /// an element that is `display: none` or in such a subtree, which
-    /// Chrome doesn't load either: once it is shown, it is styled again.
-    pub fn take_background_image_urls(&mut self) -> Vec<(gfx::NodeId, computed_style::ImageUrl)> {
-        std::mem::take(&mut self.background_image_urls)
+    /// The images that the styles worked out since the last call show (an
+    /// `image-set()`'s at the device pixel ratio), with each element: for
+    /// the host to load those it hasn't (Blink's style loads them as it
+    /// resolves them: `ElementStyleResources::LoadPendingResources`), set
+    /// each URL's (`ImageUrl::set_image`), and paint the elements again, or
+    /// make their boxes again, once they come (Blink's `ImageChanged`). Not
+    /// those of an element that is `display: none` or in such a subtree,
+    /// which Chrome doesn't load either: once it is shown, it is styled
+    /// again.
+    pub fn take_images(&mut self) -> Vec<StyledImage> {
+        std::mem::take(&mut self.images)
     }
 
     /// The elements the last recalc styled again, in the order it did
@@ -1313,7 +1339,7 @@ impl StyleEngine {
             initial_root_font,
             attr_names: Vec::new(),
             device_pixel_ratio: self.device_pixel_ratio,
-            background_image_urls: Vec::new(),
+            images: Vec::new(),
             url_context: self.url_context.as_ref(),
             presentation: std::mem::take(&mut self.presentation_attributes),
             whole_presentation: std::mem::take(&mut self.whole_presentation),
@@ -1459,8 +1485,7 @@ impl StyleEngine {
         for name in std::mem::take(&mut walk.attr_names) {
             self.names_stale |= self.attr_names.insert(name);
         }
-        self.background_image_urls
-            .append(&mut walk.background_image_urls);
+        self.images.append(&mut walk.images);
         self.presentation_attributes = std::mem::take(&mut walk.presentation);
         self.whole_presentation = std::mem::take(&mut walk.whole_presentation);
         cx.forget_removed(&walk.met);
@@ -1873,7 +1898,7 @@ impl StyleEngine {
             initial_root_font,
             attr_names: Vec::new(),
             device_pixel_ratio: self.device_pixel_ratio,
-            background_image_urls: Vec::new(),
+            images: Vec::new(),
             url_context: self.url_context.as_ref(),
             presentation: std::mem::take(&mut self.presentation_attributes),
             whole_presentation: std::mem::take(&mut self.whole_presentation),
@@ -1980,8 +2005,7 @@ impl StyleEngine {
         for name in std::mem::take(&mut walk.attr_names) {
             self.names_stale |= self.attr_names.insert(name);
         }
-        self.background_image_urls
-            .append(&mut walk.background_image_urls);
+        self.images.append(&mut walk.images);
         self.presentation_attributes = std::mem::take(&mut walk.presentation);
         self.whole_presentation = std::mem::take(&mut walk.whole_presentation);
         cx.forget_removed(&walk.met);
@@ -2130,7 +2154,7 @@ impl StyleEngine {
             initial_root_font,
             attr_names: Vec::new(),
             device_pixel_ratio: self.device_pixel_ratio,
-            background_image_urls: Vec::new(),
+            images: Vec::new(),
             url_context: self.url_context.as_ref(),
             presentation: std::mem::take(&mut self.presentation_attributes),
             whole_presentation: std::mem::take(&mut self.whole_presentation),
@@ -2406,7 +2430,7 @@ impl StyleEngine {
             initial_root_font,
             attr_names: Vec::new(),
             device_pixel_ratio: self.device_pixel_ratio,
-            background_image_urls: Vec::new(),
+            images: Vec::new(),
             url_context: self.url_context.as_ref(),
             presentation: std::mem::take(&mut self.presentation_attributes),
             whole_presentation: std::mem::take(&mut self.whole_presentation),
@@ -3697,10 +3721,9 @@ struct Walk<'s, 'a, 'gc> {
     /// DOM notes changes of from now on: `StyleEngine::attr_names`).
     attr_names: Vec<dom::NameId>,
     /// The device pixel ratio an `image-set()` picks its image by, and the
-    /// images the backgrounds it styled show, by element
-    /// (`StyleEngine::take_background_image_urls`).
+    /// images the styles it worked out show (`StyleEngine::take_images`).
     device_pixel_ratio: f32,
-    background_image_urls: Vec<(gfx::NodeId, computed_style::ImageUrl)>,
+    images: Vec<StyledImage>,
     /// What the `url()` of a `background` attribute's hint resolves
     /// against (`StyleEngine::set_url_context`).
     url_context: Option<&'s css::UrlContext>,
@@ -5122,16 +5145,6 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
                     if out_flags & parallel::OUT_STYLE_CHANGED != 0 {
                         cx.set_style_changed(node);
                     }
-                    if out_flags & parallel::OUT_RENDERED != 0 && style.display != Display::None {
-                        let mut urls = style
-                            .background_image_urls(self.device_pixel_ratio)
-                            .peekable();
-                        if urls.peek().is_some() {
-                            let id = cx.node_id(node);
-                            self.background_image_urls
-                                .extend(urls.map(|url| (id, url.clone())));
-                        }
-                    }
                     if out_flags & parallel::OUT_VIEWPORT_USED != 0 {
                         self.viewport_used = true;
                     }
@@ -5162,6 +5175,9 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
                         cx.set_child_has_explicit_inheritance(p);
                     }
                     written.computed = Some(style.clone());
+                    if out_flags & parallel::OUT_RENDERED != 0 {
+                        self.note_images(node, &style, written.pseudo.as_deref());
+                    }
                     cx.clear_style_flags(node);
 
                     let delegate_child_mode =
@@ -5278,26 +5294,14 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
         element: NodeRef<'gc>,
         pseudo_style: &mut Arc<ComputedStyle>,
     ) {
-        if let Content::Items(items) = &pseudo_style.rare.content
+        if let Content::Items { items, alt } = &pseudo_style.rare.content
             && items
                 .iter()
                 .any(|item| matches!(item, ContentItem::Attr { .. }))
         {
-            let items = items
-                .iter()
-                .map(|item| match item {
-                    ContentItem::Attr { name, .. } => {
-                        let local = self.attribute_name(element, name);
-                        self.attr_names.push(names::intern(&local));
-                        ContentItem::Attr {
-                            name: name.clone(),
-                            value: self.attribute_text(element, &local).into(),
-                        }
-                    }
-                    other => other.clone(),
-                })
-                .collect();
-            Arc::make_mut(pseudo_style).rare_mut().content = Content::Items(items);
+            let items = resolve_content_attr_items(self.cx, element, items, &mut self.attr_names);
+            let alt = alt.clone();
+            Arc::make_mut(pseudo_style).rare_mut().content = Content::Items { items, alt };
         }
     }
 
@@ -6642,19 +6646,8 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
                 style
             }
         };
-        // Not in a `display: none` subtree either: Blink doesn't style
-        // one, so loads none of its images.
-        if parents.rendered && style.display != Display::None {
-            let mut urls = style
-                .background_image_urls(self.device_pixel_ratio)
-                .peekable();
-            if urls.peek().is_some() {
-                let id = self.cx.node_id(element);
-                self.background_image_urls
-                    .extend(urls.map(|url| (id, url.clone())));
-            }
-        }
-        let written = self.cx.element_style_mut(element, token);
+        let cx = self.cx;
+        let written = cx.element_style_mut(element, token);
         if !defer_pseudos {
             let pseudo = (pseudo != PseudoStyles::default()).then(|| Box::new(pseudo));
             if written.pseudo != pseudo {
@@ -6673,6 +6666,12 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
             self.cx.set_child_has_explicit_inheritance(parent);
         }
         written.computed = Some(style.clone());
+        // Not in a `display: none` subtree: Blink doesn't style one, so
+        // loads none of its images.
+        if parents.rendered {
+            let pseudo = written.pseudo.as_deref().filter(|_| !defer_pseudos);
+            self.note_images(element, &style, pseudo);
+        }
         style
     }
 
@@ -6826,14 +6825,15 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
                 fonts: pseudo_fonts,
             };
             let mut pseudo_style = pseudo_cascade.cascade(None, None, Some(&mut self.cache));
-            if let Content::Items(items) = &pseudo_style.rare.content
+            if let Content::Items { items, alt } = &pseudo_style.rare.content
                 && items
                     .iter()
                     .any(|item| matches!(item, ContentItem::Attr { .. }))
             {
                 let items =
                     resolve_content_attr_items(self.cx, element, items, &mut self.attr_names);
-                Arc::make_mut(&mut pseudo_style).rare_mut().content = Content::Items(items);
+                let alt = alt.clone();
+                Arc::make_mut(&mut pseudo_style).rare_mut().content = Content::Items { items, alt };
             }
             let rendered = element_rendered
                 && pseudo_style.display != Display::None
@@ -6906,13 +6906,97 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
         self.record_container_unit_usage(cq_used.get(), cq_inline_owner, cq_block_owner);
         self.matched_rules = matched;
         let pseudo = (pseudo_styles != PseudoStyles::default()).then(|| Box::new(pseudo_styles));
-        let written = self.cx.element_style_mut(element, token);
+        let cx = self.cx;
+        let written = cx.element_style_mut(element, token);
         if written.pseudo != pseudo {
             written.pseudo = pseudo;
-            self.cx.set_pseudo_styles_changed(element);
+            cx.set_pseudo_styles_changed(element);
             any_changed = true;
         }
+        if element_rendered && let Some(pseudo) = &written.pseudo {
+            self.note_pseudo_images(element, pseudo);
+        }
         any_changed
+    }
+
+    /// Notes for the host the images that `element` shows: by its `style`,
+    /// as it was written (the old one's if it came out the same, which has
+    /// what was set of its images), and by its pseudo-elements'.
+    fn note_images(
+        &mut self,
+        element: NodeRef<'gc>,
+        style: &ComputedStyle,
+        pseudo: Option<&PseudoStyles>,
+    ) {
+        if style.display == Display::None {
+            return;
+        }
+        self.note_images_of(element, style, ImageUse::Content);
+        if let Some(pseudo) = pseudo {
+            self.note_pseudo_images(element, pseudo);
+        }
+    }
+
+    /// [`Self::note_images`] of the pseudo-elements that `element`
+    /// generates.
+    fn note_pseudo_images(&mut self, element: NodeRef<'gc>, pseudo: &PseudoStyles) {
+        let PseudoStyles {
+            before,
+            after,
+            marker,
+            backdrop,
+        } = pseudo;
+        // A backdrop is there whatever its `content`.
+        let of_content = [before, after, marker]
+            .into_iter()
+            .flatten()
+            .filter(|style| style.rare.content != Content::None);
+        for style in of_content.chain(backdrop) {
+            if style.display != Display::None {
+                self.note_images_of(element, style, ImageUse::Generated);
+            }
+        }
+    }
+
+    /// Those of `style`, `element`'s or a pseudo-element's of it, which
+    /// shows its `content`'s as `content`. Not one that is set and came or
+    /// failed: the style is laid out and painted with it.
+    fn note_images_of(&mut self, element: NodeRef<'gc>, style: &ComputedStyle, content: ImageUse) {
+        let ratio = self.device_pixel_ratio;
+        let element = self.cx.node_id(element);
+        let images = &mut self.images;
+        let mut note = |url: &ImageUrl, shown_as: ImageUse| {
+            let awaited = match url.image() {
+                Some(image) => image.is_loading() && shown_as != ImageUse::Inherited,
+                None => true,
+            };
+            if awaited {
+                images.push(StyledImage {
+                    element,
+                    url: url.clone(),
+                    shown_as,
+                });
+            }
+        };
+        for url in style.painted_image_urls(ratio) {
+            note(url, ImageUse::Painted);
+        }
+        for image in style.rare.content.images() {
+            if let Some(url) = image.shown_url(ratio) {
+                note(url, content);
+            }
+        }
+        if let Some(url) = style.rare_inherited.list_style_image.shown_url(ratio) {
+            let is_marker = content == ImageUse::Generated;
+            note(
+                url,
+                if is_marker {
+                    ImageUse::Generated
+                } else {
+                    ImageUse::Inherited
+                },
+            );
+        }
     }
 
     fn record_container_unit_usage(
@@ -7017,7 +7101,7 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
     /// don't need the cascade): its base style and its pseudo-elements',
     /// with their values now; what changed written.
     fn sample_animations(
-        &self,
+        &mut self,
         element: NodeRef<'gc>,
         old: Arc<ComputedStyle>,
         token: &mut LocalToken,
@@ -7033,11 +7117,14 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
             return old;
         };
         let [own, before, after, marker, backdrop] = sampled;
-        let written = self.cx.element_style_mut(element, token);
+        let cx = self.cx;
+        let written = cx.element_style_mut(element, token);
         let style = match own {
             Some(style) if style != *old => {
                 let style = Arc::new(style);
                 written.computed = Some(style.clone());
+                // A keyframe's image is asked for once it is shown.
+                self.note_images_of(element, &style, ImageUse::Content);
                 Some(style)
             }
             _ => None,
@@ -7053,6 +7140,7 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
                 if let (Some(old), Some(new)) = (slot.as_ref(), new)
                     && **old != new
                 {
+                    self.note_images_of(element, &new, ImageUse::Generated);
                     *slot = Some(Arc::new(new));
                     pseudo_changed = true;
                 }
@@ -7750,14 +7838,15 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
             let mut pseudo_style = pseudo_cascade.cascade(None, None, pseudo_cache);
             // `attr()`'s values are the element's: after the matched
             // properties cache, which shares the rest.
-            if let Content::Items(items) = &pseudo_style.rare.content
+            if let Content::Items { items, alt } = &pseudo_style.rare.content
                 && items
                     .iter()
                     .any(|item| matches!(item, ContentItem::Attr { .. }))
             {
                 let items =
                     resolve_content_attr_items(self.cx, element, items, &mut self.attr_names);
-                Arc::make_mut(&mut pseudo_style).rare_mut().content = Content::Items(items);
+                let alt = alt.clone();
+                Arc::make_mut(&mut pseudo_style).rare_mut().content = Content::Items { items, alt };
             }
             // A `::before` or `::after` with no `content` has no box: as if
             // it were not there.
@@ -8003,14 +8092,6 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
     /// lowercase for an HTML element in an HTML document, as attribute
     /// names are there (Blink's `CSSAttrValue` lookup). Not an XHTML one,
     /// which machopo parses as HTML but Chrome as XML (`text/html` alone).
-    fn attribute_name<'n>(&self, element: NodeRef<'gc>, name: &'n str) -> Cow<'n, str> {
-        element_attribute_name(self.cx, element, name)
-    }
-
-    fn attribute_text(&self, element: NodeRef<'gc>, name: &str) -> String {
-        element_attribute_text(self.cx, element, name)
-    }
-
     /// Each rule of `index` that `element` matches, for the element itself
     /// or one of its pseudo-elements: what it is for, its order in the
     /// index, its most specific matching selector's specificity and the
@@ -9171,7 +9252,10 @@ fn resolve_content_attr_items<'gc>(
                 attr_names.push(names::intern(&local));
                 ContentItem::Attr {
                     name: name.clone(),
-                    value: element_attribute_text(cx, element, &local).into(),
+                    // Without what layout marks an image's place with.
+                    value: element_attribute_text(cx, element, &local)
+                        .replace('\0', "\u{FFFD}")
+                        .into(),
                 }
             }
             other => other.clone(),

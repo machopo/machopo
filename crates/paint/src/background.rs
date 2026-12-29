@@ -13,11 +13,10 @@ use compositor_paint::{
 use computed_style::{
     BackgroundImage, BackgroundLayer, BackgroundRepeat, BackgroundSize, ColorInterpolationMethod,
     ColorSpace, ComputedStyle, CssColor, Gradient, GradientItem, GradientKind, HorizontalSide,
-    ImageRendering, LengthPercentage, LengthPercentageOrAuto, LinearDirection, RadialShape,
-    RadialSize, VerticalSide,
+    ImageRendering, ImageUrl, LengthPercentage, LengthPercentageOrAuto, LinearDirection,
+    RadialShape, RadialSize, VerticalSide,
 };
-use gfx::{Affine, Color, ImageData, PointF, RectF, Size, SizeF};
-use layout::SvgNaturalSize;
+use gfx::{Affine, Color, Image, ImageData, PointF, RectF, SizeF};
 
 /// The part of a text node's data drawn as selected (Blink's
 /// `LayoutSelection` state of its `LayoutText`), UTF-16 (an end past the
@@ -119,19 +118,14 @@ pub enum RemoteFramePaint {
     Crashed,
 }
 
-/// Where paint finds the images backgrounds name, by URL (Blink's
-/// `StyleImage`, which points at the document's `ImageResourceContent`):
-/// the image and its natural size, once loaded. And what else it draws
-/// from the document rather than the fragments: canvases' bitmaps, the
-/// selection.
-pub trait BackgroundImages {
-    fn image(&self, url: &str) -> Option<(ImageData, Size)>;
-
-    /// Whether `url`'s image isn't there because it won't be: it failed to
-    /// load, or wasn't let to, and isn't loading still. By default none did.
-    fn image_failed(&self, url: &str) -> bool {
+/// What paint draws from the document rather than from the fragments and
+/// their styles: SVG images' paint, the frames animations are at, canvases'
+/// bitmaps, the selection.
+pub trait PaintImages {
+    /// A style that is painted shows an image that nobody asked for, which
+    /// so never comes: the host's mistake, if it loads images.
+    fn image_not_asked_for(&self, url: &ImageUrl) {
         let _ = url;
-        false
     }
 
     /// Current animation frame index for raster image `image_id` (`0` for
@@ -162,13 +156,6 @@ pub trait BackgroundImages {
     fn video(&self, element: gfx::NodeId) -> bool {
         let _ = element;
         false
-    }
-
-    /// The SVG image a background's URL shows, once loaded: the number
-    /// layout knows it by, and its natural dimensions.
-    fn svg_url(&self, url: &str) -> Option<(u64, SvgNaturalSize)> {
-        let _ = url;
-        None
     }
 
     /// SVG image `image` (layout's number for it) painted to be drawn into
@@ -218,12 +205,8 @@ pub trait BackgroundImages {
     }
 }
 
-/// No images loaded: only gradients paint.
-impl BackgroundImages for () {
-    fn image(&self, _: &str) -> Option<(ImageData, Size)> {
-        None
-    }
-}
+/// Nothing but what the fragments and their styles have.
+impl PaintImages for () {}
 
 /// What one layer draws: `rect` filled with `shader`.
 #[derive(Debug, Clone, PartialEq)]
@@ -388,25 +371,39 @@ pub(crate) fn image_filter(style: &ComputedStyle) -> FilterQuality {
     }
 }
 
+/// `image` at the frame its animation is at.
+pub(crate) fn at_its_frame(image: &ImageData, images: &dyn PaintImages) -> ImageData {
+    match images.image_frame(image.id) {
+        frame if frame == image.frame_index => image.clone(),
+        frame => image.with_frame_index(frame),
+    }
+}
+
 /// What `image` shows at `dsf` device pixels per CSS px, its natural size in
 /// CSS px, and how many of its pixels there are for each of those (more
 /// than one in an `image-set()`: Blink's `StyleImage::ImageScaleFactor`).
 /// `None` if there is nothing to show yet, or at all.
 pub(crate) fn find_image<'a>(
     image: &'a BackgroundImage,
-    images: &dyn BackgroundImages,
+    images: &dyn PaintImages,
     dsf: f32,
 ) -> Option<(Source<'a>, Natural, f32)> {
     let (shown, resolution) = image.shown(dsf)?;
     let (source, natural) = match shown {
         BackgroundImage::None | BackgroundImage::Set(_) => return None,
-        BackgroundImage::Url(url) => match images.image(&url.url) {
-            Some((data, size)) => (
-                Source::Image(data),
+        BackgroundImage::Url(url) => match url
+            .image()
+            .or_else(|| {
+                images.image_not_asked_for(url);
+                None
+            })?
+            .loaded()?
+        {
+            Image::Raster(data, size) => (
+                Source::Image(at_its_frame(data, images)),
                 Natural::of_size(SizeF::new(size.width as f32, size.height as f32)),
             ),
-            None => {
-                let (image, natural) = images.svg_url(&url.url)?;
+            Image::Svg(image, natural) => {
                 let natural = Natural {
                     width: natural.width,
                     height: natural.height,
@@ -415,7 +412,7 @@ pub(crate) fn find_image<'a>(
                         _ => natural.ratio,
                     },
                 };
-                (Source::Svg(image), natural)
+                (Source::Svg(image.id()), natural)
             }
         },
         BackgroundImage::Gradient(gradient) => (Source::Gradient(gradient), Natural::default()),
@@ -435,7 +432,7 @@ pub(crate) fn find_image<'a>(
 pub(crate) fn layer_paint(
     style: &ComputedStyle,
     layer: &BackgroundLayer,
-    images: &dyn BackgroundImages,
+    images: &dyn PaintImages,
     client: Option<gfx::NodeId>,
     painting: RectF,
     positioning: RectF,
@@ -564,6 +561,20 @@ fn intersect_y(rect: RectF, y0: f32, y1: f32) -> RectF {
 }
 
 // --- gradients -------------------------------------------------------------
+
+/// `gradient` as an image as big as `rect`, there.
+pub(crate) fn one_tile(style: &ComputedStyle, gradient: &Gradient, rect: RectF) -> TiledShader {
+    TiledShader {
+        image: ShaderImage::Gradient(gradient_shader(style, gradient, rect.size())),
+        tile: rect,
+        spacing: SizeF::new(0.0, 0.0),
+        repeat_x: false,
+        repeat_y: false,
+        transform: Affine::IDENTITY,
+        filter: image_filter(style),
+        decal: false,
+    }
+}
 
 /// The gradient in a tile of `size` (css-images 3): its line or rays, and
 /// its stops placed along them, ready for Skia.
@@ -1307,13 +1318,14 @@ mod tests {
         assert_eq!(rounded(300.0, 100.0), 100.0);
     }
 
-    /// Every image 20x10.
-    struct Images;
-
-    impl BackgroundImages for Images {
-        fn image(&self, _: &str) -> Option<(ImageData, Size)> {
-            Some((ImageData::new(&b"x"[..]), Size::new(20, 10)))
-        }
+    /// An image that is 20x10.
+    fn image() -> BackgroundImage {
+        let image = computed_style::StyleImage::default();
+        let size = gfx::Size::new(20, 10);
+        image.settle(Some(Image::Raster(ImageData::new(&b"x"[..]), size)));
+        let url = ImageUrl::from("i");
+        url.set_image(&image.into());
+        BackgroundImage::Url(url)
     }
 
     fn image_layer(
@@ -1321,7 +1333,7 @@ mod tests {
         repeat: (BackgroundRepeat, BackgroundRepeat),
     ) -> BackgroundLayer {
         BackgroundLayer {
-            image: BackgroundImage::Url("i".into()),
+            image: image(),
             position_x: PositionComponent::START,
             position_y: PositionComponent::START,
             size,
@@ -1336,7 +1348,7 @@ mod tests {
     fn tiles_are_whole_device_pixels() {
         let area = RectF::new(0.0, 0.0, 66.0, 10.0);
         let paint = |layer: &BackgroundLayer, dsf: f32| {
-            layer_paint(&style(), layer, &Images, None, area, area, dsf).unwrap()
+            layer_paint(&style(), layer, &(), None, area, area, dsf).unwrap()
         };
         use BackgroundRepeat::*;
         // `round` across, the height kept in ratio: 22x11.
@@ -1371,7 +1383,7 @@ mod tests {
         );
         let repeats = |painting: RectF| {
             let paint =
-                layer_paint(&style(), &layer, &Images, None, painting, positioning, 1.0).unwrap();
+                layer_paint(&style(), &layer, &(), None, painting, positioning, 1.0).unwrap();
             assert_eq!(paint.rect, painting);
             assert_eq!(paint.shader.tile, positioning);
             (paint.shader.repeat_x, paint.shader.repeat_y)

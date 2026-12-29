@@ -1392,10 +1392,7 @@ fn fullscreen_iframe_backdrop_is_not_treated_as_child_frame() {
     //    must NOT claim remote-frame geometry (size stays 100x60, not 800x600),
     //    and hit-testing outside the 100x60 iframe must NOT hit the remote frame.
     struct OneRemote(NodeId);
-    impl paint::BackgroundImages for OneRemote {
-        fn image(&self, _: &str) -> Option<(gfx::ImageData, gfx::Size)> {
-            None
-        }
+    impl paint::PaintImages for OneRemote {
         fn remote_frame(&self, element: NodeId) -> Option<paint::RemoteFramePaint> {
             (element == self.0).then_some(paint::RemoteFramePaint::Live)
         }

@@ -291,7 +291,7 @@ fn pseudo_elements_alike_share_their_style() {
     );
     assert!(!Arc::ptr_eq(&y, &z));
     let value = |style: &ComputedStyle| match &style.rare.content {
-        computed_style::Content::Items(items) => match &items[..] {
+        computed_style::Content::Items { items, .. } => match &items[..] {
             [computed_style::ContentItem::Attr { value, .. }] => value.to_string(),
             other => panic!("{other:?}"),
         },
@@ -315,7 +315,7 @@ fn attr_names_are_lowercased_in_html_documents_alone() {
             .and_then(|styles| styles.get(computed_style::PseudoId::Before).cloned())
             .expect("styled");
         match &before.rare.content {
-            computed_style::Content::Items(items) => match &items[..] {
+            computed_style::Content::Items { items, .. } => match &items[..] {
                 [computed_style::ContentItem::Attr { value, .. }] => value.to_string(),
                 other => panic!("{other:?}"),
             },

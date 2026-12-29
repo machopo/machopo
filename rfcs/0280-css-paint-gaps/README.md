@@ -88,7 +88,7 @@
 - **`conic-gradient()`、`repeating-conic-gradient()`**：`GradientKind` 多一種，色標的位置可以是角度或百分比，要照寫的樣子序列化。色標的整理（`place_stops`）和另外兩種共用，把一圈當成長度 360；畫的是 canvas 已經在用的 `GradientShaderKind::Sweep`。canvas 沒有用到「重複」和「起點終點不是整圈」，這兩種要先用 playback 的測試確認 Vello 畫得對。
 - **`border-image`**：照 Blink 的 `NinePieceImageGrid` 切九塊：角落拉伸，邊和中間照 `stretch`、`repeat`、`round`、`space`。要重複的那幾塊用 `ShaderImage::Record` 包一張只畫那一塊的圖，raster 不用改。漸層沒有自然大小，用邊框圖的範圍當大小。它取代一般的邊框；`border-collapse: collapse` 的不畫；`border-image-outset` 算進盒子的 ink。
 - **`image-rendering`**：會繼承。`pixelated` 和 `crisp-edges` 對應 `FilterQuality::None`，`-webkit-optimize-contrast` 對應 `Low`，`auto` 維持現在的。用在 `<img>`、`<canvas>`、背景、邊框圖、marker 和 `content` 的圖。
-- **下載**：`ComputedStyle::background_image_urls` 加上邊框圖的網址，CSP、referrer、`display: none` 不下載這些規則跟著現有的路走。圖失敗時也要重畫元素（背景失敗時沒有東西要改，邊框圖失敗時要換成邊框），所以 `FrameView` 記著哪些網址失敗了。
+- **下載**：邊框圖和背景圖走同一條路（第 3 段起是樣式直接指著圖，見下一節），CSP、referrer、`display: none` 不下載這些規則都跟著它。圖失敗時也要重畫元素：背景失敗時沒有東西要改，邊框圖失敗時要換成邊框。
 - **背景只畫到不透明邊框的內緣**（「已決定的事項」第 5 條）：漸層的定位範圍是 padding box，原本要重複到邊框底下，變成每個 raster tile 都先畫整塊漸層；現在只剩一塊，直接畫。
 - **控制項**：作者設了 `border-image-*` 的 `<button>`、`<input>` 改用 CSS 的樣子畫，和設了 `border-color` 一樣（Blink 的 `is_border`）。
 
@@ -96,9 +96,10 @@
 
 這兩樣和背景圖不同：圖的大小會影響排版。現在 `layout` 只從 DOM 的元素拿圖，樣式的圖它看不到。
 
-- **圖從哪裡來**（2026-12-29 的看法，第 3 段開始前決定）：建 box tree 時給 `layout` 一個「用網址查圖」的介面，和 `paint` 的 `BackgroundImages` 同一份資料。圖到了時，`FrameView` 知道哪些元素在等，標記它們的盒子重建；只有背景在等的照舊只重畫。
+- **圖從哪裡來**（「已決定的事項」第 8 條）：樣式直接指著圖，像 Blink 的 `StyleImage`，由 main thread 在樣式平行算完之後填；背景圖和邊框圖一起搬過去。原本的看法是用網址查，查到它會認錯 frame，`data:` 網址也慢（`details.md`）。圖到了時，`FrameView` 知道哪些元素在等，標記它們的盒子重建；只有背景在等的照舊只重畫。
 - **盒子**：圖是一個匿名的 inline replaced box，接在現有的 `Replaced` 上。`content` 可以混著文字和圖。
 - **marker**：圖取代文字，和內容之間隔 7px。沒有自然大小的圖（漸層、部分 SVG）用字型 ascent 的一半當邊長。這兩個數字照 Blink 的 `ListMarker`。
+- **對齊**（「已決定的事項」第 11 條）：行內元素的 `middle`、`text-top`、`text-bottom` 用它在這一行上所有內容的高度算位移，像 Blink 的 `InlineBoxState::metrics`。沿用 `top`、`bottom` 每一行各自算的做法，由內往外；沒有用到這幾個值的段落走原本的路。
 - **一般元素的 `content: url()`**：照 Chrome，`content` 只有一張圖時，整個元素變成那張圖，子元素不顯示。
 - **替代文字**：`/` 後面的字串、`attr()` 和 counter 解析、序列化，不顯示。
 
@@ -138,7 +139,7 @@
 
 1. **漸層字和描邊**：`background-clip: text`、別名、`-webkit-text-stroke`。
 2. **圖和漸層**：`conic-gradient()`、`border-image`、`image-rendering`。
-3. **樣式的圖進到排版**：`list-style-image`、`content: url()` 和替代文字。
+3. **樣式的圖進到排版**：`list-style-image`、`content: url()` 和替代文字，圖示的 `vertical-align`。
 4. **底線避開字**：`text-decoration-skip-ink`。
 5. **固定的背景**：`background-attachment` 的 `fixed` 和 `local`。
 
@@ -193,11 +194,20 @@ Chromium 的 `main`（`1a825161`，2026-12-29 讀的原始碼）：
 
 7. **`::before`、`::after` 的背景圖和邊框圖沒有下載，在第 3 段開頭修**（做第 2 段時發現，原本就這樣）。理由：`::before { content: url() }` 要走同一條收集網址的路，一起改只動一次。不選提前單獨修。
 
+2026-12-29，使用者決定（第 3 段開始前）。
+
+8. **樣式直接指著圖，用 `OnceLock`，背景圖和邊框圖一起搬過去**（`details.md` 的 C）。理由：用網址查會把別的 frame 的圖當成自己的（iframe 畫出它的 CSP 禁止的圖），`data:` 網址每查一次要整個算一次 hash；Blink、WebKit、Firefox 都是樣式指著圖。代價：樣式多了一格不算在值裡的東西，沒有經過收集的樣式會畫不出圖，要在 debug build 檢查。不選用網址查（Servo 的做法，改動最小）和把圖存在 DOM 的元素上。
+9. **圖載入中和失敗時照 Chrome**：載入中大小當 0（marker 只留 7px 的間隔，不先畫圓點）；失敗時 marker 變回圓點，`content` 的圖什麼都不畫。理由：量過 Chrome，Firefox 在載入中也不畫圓點。一處不照：`<img>` 的 `content` 失敗時 Chrome 畫破圖的圖示，machopo 沒有這個圖示，留空。不選載入中先畫圓點。
+10. **`content` 和 `list-style-image` 收漸層**。理由：Chrome 和 Firefox 都收，`paint` 已經會畫，只多了算大小。
+
+2026-12-29，使用者決定（第 3 段做完後）。
+
+11. **行內元素的 `vertical-align: middle` 在第 3 段一起修，連裡面的東西一起算**（做第 3 段時發現，原本就這樣）。理由：`::before` 的圖示最常這樣寫，字卻偏下 19px。代價：動到斷行的高度，要量效能。不選留在限制裡。
+
 ## 待決定
 
 各段開始前：
 
-- 第 3 段：樣式的圖怎麼進到 `layout`（用網址查的介面，還是存在 DOM 的元素上）；圖載入前要不要先佔位置。
 - 第 4 段：在 `paint` 還是 `layout` 算；交集的快取放在哪裡、上限多少。
 - 第 5 段：`fixed` 一律合成，還是像 Chromium 分兩條路；圓角和好幾層背景時怎麼辦。
 

@@ -16,7 +16,7 @@ use computed_style::{
 use gfx::{Affine, ImageData, NodeId, RectF, SizeF};
 
 use crate::background::{
-    BackgroundImages, Source, find_image, gradient_shader, image_filter, tile_size,
+    PaintImages, Source, find_image, gradient_shader, image_filter, tile_size,
 };
 use crate::{snap, snap_border_width};
 
@@ -37,7 +37,7 @@ pub(crate) struct BorderImageBox {
 /// style says then.
 pub(crate) fn border_image_ops(
     style: &ComputedStyle,
-    images: &dyn BackgroundImages,
+    images: &dyn PaintImages,
     client: Option<NodeId>,
     area: &BorderImageBox,
     dsf: f32,
@@ -51,7 +51,7 @@ pub(crate) fn border_image_ops(
         let failed = border_image
             .source
             .shown_url(dsf)
-            .is_none_or(|url| images.image_failed(&url.url));
+            .is_none_or(|url| url.failed());
         return (!failed).then(Vec::new);
     };
     let place = snap(outset_border_box(style, area), dsf);

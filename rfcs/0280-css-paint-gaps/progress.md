@@ -12,7 +12,9 @@
 | 1b 值：`background-clip` 的 `text`、別名、`-webkit-text-stroke` | ✅ | 2026-12-29 |
 | 1c 畫：字的遮罩和描邊，快取和 ink | ✅ | 2026-12-29 |
 | 2 `conic-gradient()`、`border-image`、`image-rendering` | ✅ | 2026-12-29 |
-| 3 `list-style-image`、`content: url()` | | |
+| 3a 樣式直接指著圖，背景圖和邊框圖搬過去；下載 `::before`、`::after` 的圖 | ✅ | 2026-12-29 |
+| 3b `list-style-image`、`content` 的圖、漸層和替代文字，一般元素的 `content` | ✅ | 2026-12-29 |
+| 3c 行內元素的 `vertical-align`：`middle`、`text-top`、`text-bottom` 連裡面的東西一起算 | ✅ | 2026-12-29 |
 | 4 `text-decoration-skip-ink` | | |
 | 5 `background-attachment` 的 `fixed` 和 `local` | | |
 | 收尾：量 Speedometer，和做之前的 `main`（`8596e495`）比（使用者 2026-12-29 要求；做到一半的各段不量） | | |
@@ -39,7 +41,17 @@
 | | `<img>`、`<canvas>`、背景、邊框圖各用哪一種取樣 | `cargo test -p paint --test it image_rendering` |
 | 有邊框的背景 | 圖只畫到不透明的實線邊框的內緣，半透明、虛線、`double` 和有邊框圖的照舊；`padding-box`、`content-box` 的不變；1.5x 時也只畫一塊 | `cargo test -p paint --test it a_backgrounds`，`cargo test -p paint --test it a_collapsed_border` |
 | 動圖 | 裁到字的背景是動圖時照樣播 | `cargo test -p shell --test it animated_images_advance` |
-| 視窗 | `about:demo` 的漸層字和空心字，「Change the words」改了字、漸層跟著變；圓餅圖、菱形的邊框和像素圖，「Change the pictures」換了畫法 | `python3 scripts/test.py scenarios backgrounds` |
+| 樣式的圖 | `::before`、`::after`、`::marker` 的背景、邊框和 `content` 的圖會下載；`display: none` 的、CSP 擋掉的不下載；同一個網址一份文件一張，iframe 不會拿到外層頁面的 | `cargo test -p style --test it cascade::`，`cargo test -p renderer --lib frame_view` |
+| | 圖到了或失敗時，背景和邊框只重畫，`content` 和 marker 只重建那個元素的盒子 | `cargo test -p renderer --lib boxes_of_images` |
+| `content` | 解析、序列化、computed value：圖、漸層、`image-set()`、`/` 後面的替代文字 | `cargo test -p style_resolver --test it cssom::`，`test.py wpt css/css-content` |
+| | 圖和文字、counter 混著；每一種 `display`；載入中、失敗、沒有自然大小；換了 device scale factor | `cargo test -p layout --test it images::` |
+| | 一般元素只有一張圖時被取代，哪些元素不會 | `cargo test -p layout --test it replace`，`test.py wpt css/css-content` |
+| `list-style-image` | 解析、`list-style` shorthand、computed value、繼承 | `cargo test -p style_resolver --test it cssom::`，`test.py wpt css/css-lists` |
+| | 大小、7px 的間隔、內側和外側、比第一行高時往下推、失敗時變回圓點 | `cargo test -p layout --test it marker` |
+| | 畫：點陣圖、SVG、漸層；換了漸層會重畫 | `cargo test -p paint --test it generated_images`，`cargo test -p paint --test it another_gradient` |
+| `vertical-align` | 行內元素的 `middle`、`text-top`、`text-bottom` 照它在每一行上的內容算，互相包、換行、放不下退回時也是 | `cargo test -p layout --test it vertical_align` |
+| 行內的負 margin | 內容只往左移一次 | `cargo test -p layout --test it a_negative_margin` |
+| 視窗 | `about:demo` 的漸層字和空心字，「Change the words」改了字、漸層跟著變；圓餅圖、菱形的邊框和像素圖，「Change the pictures」換了畫法；清單的勾、連結的圖示和變成圖的字，「Change the icons」換了圖、字跟著移動 | `python3 scripts/test.py scenarios backgrounds` |
 
 ## 做過的檢查
 
@@ -140,3 +152,94 @@
 - 半透明、虛線的邊框還是慢（「已決定的事項」第 5 條）。
 
 **查到的既有問題**：`::before`、`::after` 的背景圖從來沒有下載（除非頁面上有元素用同一個網址），第 1 段的執行檔也是。記進 `docs/limitations.md`。
+
+### 第 3 段
+
+2026-12-29，macOS，Apple M4。
+
+**測試**
+
+| 跑了什麼 | 結果 |
+| --- | --- |
+| `cargo test --workspace` | 10,839 條全過，13 條略過。3b 做完那一次有 1 條失敗：`bindings` 的 `cpu_profiles::idle_and_busy_out_of_script`，第 2 段查過，機器忙時取樣不夠；單獨跑 5 次都過 |
+| clippy、`cargo fmt --check`、`sanity.py` 的八項、`protocol_overview.py --check` | 全過 |
+| `test.py reftest` | 170 份都過 |
+| `test.py scenarios backgrounds` | 過，截圖看過 |
+
+- **`resource_timing::tests::a_loads_times` 本來就不穩定**：它先後讀 `Instant::now()` 和 `TimeTicks::now()`，再要求兩個時間照順序，差距在微秒的捨入以內時就反過來。單獨跑 25 次失敗 7 次；這一段沒有改到那個檔案。沒有在這裡修。
+
+**和 Chrome 比**
+
+Chrome for Testing 160，十幾頁不同的寫法（內側和外側的 marker、每一種 `display`、每一種標籤、載入中、失敗、SVG、`image-set()`），盒子的位置和大小逐個比，再比 1x 的像素。除了 `docs/limitations.md` 寫的幾處，全部一樣。
+
+**WPT**
+
+- 前後的數字在 `details.md`。清單多了 4 份（其他目錄裡用到 `content` 的圖的），38 份 `.ini` 更新或刪掉，另外 3 份只改了過期的說明。
+- `css` 的 18 個目錄裡清單有的 5,511 份跑了三次，最後的版本再跑 15 個目錄的 4,947 份：沒有退步。不過的 8 份第 2 段的執行檔也不過，畫面的 hash 相同：`text-overflow-012`、`-022`、`text-indent-min-max-content-001`、`float-nowrap-8`、`-9`、`selection-background-painting-order`、`drop-shadow-clipped-001`、`will-change-blur-filter-under-clip`。
+- `css-content`、`css-lists`、`css-pseudo`、`CSS2`、`css-inline`、`css-images` 整個目錄的 7,901 份（含不在清單裡的）和第 2 段比：清單裡的沒有退步。清單外有 2 份從過變成不過（`cross-fade()` 和 `image-orientation: none` 的各一份）：原本兩邊都沒有畫，所以「過」。
+- `css-pseudo/text-selection.html` 在 debug build 會 panic（`crates/text/src/shape/positions.rs` 的檢查，兩種算法的寬度差 0.000003 px），第 2 段的執行檔也是，不在清單裡。沒有在這裡修。
+
+**過程中找到的 bug**
+
+- **認錯 frame 的圖**（原本就有）：iframe 的 CSP 是 `img-src 'none'`，外層頁面用過同一個網址時，iframe 照樣畫出那張圖。圖改成跟著文件之後就不會，補了測試。
+- **行內的負 margin 算了兩次**（原本就有，一般的文字也是）：一行的第一個東西有負的左 margin、超出行首時，內容多往左移一次。改成照第一個東西的位置，補了測試。
+- **`list-style` 多收了兩種無效的寫法**（這一段寫錯的）：圖加兩個 `none`，和圖、type 再加一個 `none`。WPT 的 `list-style-020` 找到的。
+- **pseudo-element 和它的圖共用同一個 id**（這一段寫錯的）：`getComputedStyle(e, '::before')` 讀到圖的大小。圖改成自己的 `BoxRole::GeneratedImage`。
+- **捲動的 pseudo-element**（原本就有，沒有修）：記進 `docs/limitations.md`。
+
+**mutation test**
+
+64 條（`mutants-3.toml`），全部抓到。分成幾份在原始碼的複本裡同時跑。第一輪沒抓到的 11 條：
+
+- 補了測試的 7 條：`image-set()` 在 pseudo-element、marker 上各自要記下來（原本三種寫在同一頁，記到一種就全部重建）；`<img>` 已經載好的圖，樣式第一次用到時當場就有；`@container` 的規則在排版途中帶進來的圖；藏起來的漸層（原本的測試高度是 0，本來就不畫）；`display: contents` 的元素不會被圖取代，裡面的 top layer 照樣顯示；屬性裡的 U+0000（平行和單執行緒各有一份同樣的程式，測試只走到一份，改成共用）。
+- 多餘的程式 2 條，直接拿掉：被取代的 list item 換成 block（它本來就不會有 marker）、`/` 不能在最前面（後面還有一次檢查）。
+- 等價的 2 條，從清單拿掉，記進 `docs/test-gaps.md`。
+- 順便發現一條空的斷言：被取代的元素裡面的 counter 不算，原本因為沒有 `counter-reset`，怎樣都看不到。修好，並多加一條 mutant。
+
+**效能**
+
+`perf` profile，和第 2 段的執行檔（`6068e5a5`）輪流跑。
+
+6000 個小元素、每個 frame 都重算樣式和重畫，每個 frame 的時間（16.7 ms 是螢幕更新的上限）：
+
+| 背景 | 第 2 段 | 第 3 段 |
+| --- | --- | --- |
+| 沒有圖、檔案、1 KB 的 `data:` 網址 | 16.7 ms | 16.7 ms |
+| 4 KB 的 `data:` 網址 | 33.3 ms | 16.7 ms |
+| 20 KB 的 `data:` 網址 | 66.7 ms | 16.7 ms |
+
+3000 個 block，全部一起重算的時間（中位數）：
+
+| 頁面 | 只換顏色：第 2 段 | 第 3 段 | 換字的大小：第 2 段 | 第 3 段 |
+| --- | --- | --- | --- | --- |
+| `<p>` | 2.9 ms | 2.9 ms | 5.4 ms | 5.4 ms |
+| `<p>`，有 `::before` | 7.5 ms | 7.4 ms | 7.6 ms | 7.6 ms |
+| `<p>`，有背景圖 | 3.0 ms | 2.9 ms | 5.5 ms | 5.4 ms |
+| `<li>` | 12.5 ms | 12.8 ms | 13.0 ms | 13.4 ms |
+| `<div>` 裡的 `<p>` 裡的 `<b>` | 7.8 ms | 7.9 ms | 15.6 ms | 15.6 ms |
+
+- `<li>` 慢了 2 到 3%（每個 0.1 µs）：每個 marker 多看一次有沒有圖。沒有再處理。
+
+**行內元素的 `vertical-align`**
+
+行內元素的 `middle`、`text-top`、`text-bottom` 原本照它自己的字型和 `line-height` 算，不看裡面的東西，60px 高的圖示旁邊的字比 Chrome 低 19px。改成照這一行上所有的內容算。
+
+- **和 Chrome 比**：10 種值兩兩互相包、前後相接，加上換行、float、不同的字型，共 560 種寫法。這三種值最常見的寫法原本差 19px，現在都在 1px 以內（machopo 的 baseline 取整數）。Ahem 的 17 種有 16 種完全相同，寫成測試。剩下差超過 1px 的是既有的：`top`、`bottom` 和別的位移互相包、空的行內元素、`sub` 和 `super` 的 1px。
+- **WPT**：21 個目錄清單裡有的 5,403 份沒有退步。含不在清單裡的，寫了這三種值、能自動跑的 58 份前後的結果都相同：WPT 沒有測到這件事。
+- **`main` 上也不過的**：`text-overflow-012`、`-022`、`float-nowrap-8`、`-9`、`input-type-button-clip` 這 5 份，用 `main`（`8596e495`）編出來的執行檔跑，畫面的 hash 相同，不是這份 RFC 造成的。
+- **mutation test**：10 條，全部抓到（算在上面的 64 條裡）。
+- **效能**（`perf` profile，和改之前輪流跑 3 次，整頁重排一次的中位數）：
+
+| 頁面 | 換寬度：之前 | 之後 | 換字的大小：之前 | 之後 |
+| --- | --- | --- | --- | --- |
+| 一段 60,000 個英文字的純文字 | 2.7 ms | 2.7 ms | 2.6 ms | 2.7 ms |
+| 4,000 個 `<p>`，裡面有 `<b>` | 5.4 ms | 5.5 ms | 16.1 ms | 16.1 ms |
+| 一段裡 12,000 個 `<b>` 和 `<i>` | 402 ms | 403 ms | 421 ms | 423 ms |
+| 一段裡 6,000 個 `middle` 的 `<span>` | 104.2 ms | 104.2 ms | 111.1 ms | 111.5 ms |
+| 4,000 個 `<p>`，各有一個 `middle` 的圖示 | 5.6 ms | 5.8 ms | 17.6 ms | 17.8 ms |
+| 3,000 個 `<p>`，`middle` 包三層 | 6.4 ms | 6.7 ms | 21.3 ms | 21.6 ms |
+| 不換行的一行裡 3,000 個 `middle` | 50.5 ms | 51.6 ms | 62.5 ms | 63.3 ms |
+
+沒有用到的頁面差在雜訊裡；用到的多 0 到 5%，一個圖示約 0.05 µs。
+
+**查到的既有差別**：一段開頭的 float 比容器還寬時，machopo 放到第一行下面，Chrome 放在最上面。記進 `docs/limitations.md`，沒有在這裡修。

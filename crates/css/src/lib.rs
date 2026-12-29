@@ -45,6 +45,7 @@ pub mod canvas;
 pub mod color;
 pub mod computed;
 pub mod container;
+pub mod content;
 pub mod css_namespace;
 pub mod css_url_data;
 pub mod cursor;

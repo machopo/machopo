@@ -118,7 +118,7 @@ fn changes_list_item(style: &ComputedStyle) -> bool {
 }
 
 fn shows_list_item(style: &ComputedStyle) -> bool {
-    let Content::Items(items) = &style.rare.content else {
+    let Content::Items { items, .. } = &style.rare.content else {
         return false;
     };
     items.iter().any(|item| match item {

@@ -21,8 +21,9 @@
 //!   `tab-size`, soft hyphens, hanging whitespace, and inline edge gluing.
 //! - `widths`: min-content and max-content widths, without breaking lines.
 //! - `line_box`: `StyleMetrics` / `LineBoxMetrics`, CSS 2 §10.8 and CSS
-//!   Inline 3 §4.2.3 independent aligned subtrees (`top`/`bottom` vs
-//!   parent-relative `vertical-align`) and line-height distribution; bidi
+//!   Inline 3 §4.2.3 aligned subtrees (`top`/`bottom`, placed by the line's
+//!   height, and `middle`/`text-top`/`text-bottom`, by their own, vs the
+//!   other `vertical-align`s) and line-height distribution; bidi
 //!   reordering and alignment (`InlineBoxState`, `LogicalLineBuilder`).
 //! - `fragments`: the lines turned into text and inline box fragments
 //!   (`FragmentItemsBuilder`).

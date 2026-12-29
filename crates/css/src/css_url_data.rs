@@ -7,6 +7,7 @@
 
 use std::sync::Arc;
 
+use computed_style::ImageUrl;
 use site::ReferrerPolicy;
 
 /// What the `url()`s of where they were parsed resolve against, and who
@@ -132,6 +133,18 @@ impl CssUrlData {
     /// origin_clean`).
     pub fn origin_clean(&self) -> bool {
         self.inner.origin_clean
+    }
+
+    /// It as a style's image, at `url` ([`Self::computed`], or one it is
+    /// serialized as).
+    pub(crate) fn image_at(&self, url: Arc<str>) -> ImageUrl {
+        let inner = &*self.inner;
+        ImageUrl::new(
+            url,
+            inner.referrer.clone(),
+            inner.referrer_policy,
+            inner.origin_clean,
+        )
     }
 
     pub(crate) fn is_resolved(&self) -> bool {

@@ -342,7 +342,9 @@ impl InlineContent {
         // The edges: the item, its tag index, element, whether it is its
         // left edge, and its x.
         let mut edges_met: Vec<(usize, usize, usize, bool, f32)> = Vec::new();
-        let mut line_left = f32::INFINITY;
+        // Where the first is, not the leftmost: what a negative margin moves
+        // is left of where the line starts.
+        let mut line_left = None;
         for (index, item) in line.items.iter().enumerate() {
             match *item {
                 LaidOutItem::GlyphRun(ref glyph_run) => {
@@ -352,7 +354,7 @@ impl InlineContent {
                     within[index] = self.holding(self.run_seq(glyph_run.brush as usize));
                     let width = glyph_run.advance.min(content_end - glyph_run.offset);
                     units.push((index, glyph_run.offset, width.max(0.0)));
-                    line_left = line_left.min(glyph_run.offset);
+                    line_left.get_or_insert(glyph_run.offset);
                 }
                 LaidOutItem::Atomic {
                     tag_index,
@@ -362,7 +364,7 @@ impl InlineContent {
                 } => {
                     within[index] = self.holding(tag_index);
                     units.push((index, x, width));
-                    line_left = line_left.min(x);
+                    line_left.get_or_insert(x);
                 }
                 LaidOutItem::Edge {
                     element,
@@ -372,12 +374,12 @@ impl InlineContent {
                     ..
                 } => {
                     edges_met.push((index, tag_index, element, left, x));
-                    line_left = line_left.min(x);
+                    line_left.get_or_insert(x);
                 }
                 LaidOutItem::OutOfFlow { tag_index, x, .. } => {
                     within[index] = self.holding(tag_index);
                     units.push((index, x, 0.0));
-                    line_left = line_left.min(x);
+                    line_left.get_or_insert(x);
                 }
                 LaidOutItem::Float => {}
             }
@@ -413,7 +415,7 @@ impl InlineContent {
                 .any(|&(_, _, of, is_left, _)| of == element && is_left == left)
         };
         let mut edges: Vec<(usize, Option<f32>, Option<f32>)> = Vec::new();
-        let mut pos = line_left;
+        let mut pos = line_left.unwrap_or_default();
         for (at, &(unit, x, width)) in units.iter().enumerate() {
             for &element in &within[unit] {
                 if span(element).is_some_and(|span| span.1 == at) && has(element, true) {

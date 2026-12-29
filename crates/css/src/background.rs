@@ -10,7 +10,7 @@ use std::sync::Arc;
 use computed_style::{
     BackgroundAttachment, BackgroundBox, BackgroundClip, BackgroundImage, BackgroundRepeat,
     BackgroundSize, ComputedStyle, Gradient, GradientItem, GradientKind, GradientPosition,
-    HorizontalSide, ImageSetOption, ImageUrl, LengthPercentage as ComputedLengthPercentage,
+    HorizontalSide, ImageSetOption, LengthPercentage as ComputedLengthPercentage,
     LengthPercentageOrAuto, LinearDirection, Position2D, PositionComponent, RadialShape,
     RadialSize, VerticalSide,
 };
@@ -258,12 +258,7 @@ impl SpecifiedImage {
     pub(crate) fn compute(&self, cx: &ComputeContext<'_>) -> BackgroundImage {
         match self {
             Self::None => BackgroundImage::None,
-            Self::Url(url) => BackgroundImage::Url(ImageUrl {
-                url: url.computed(),
-                referrer: url.referrer().cloned(),
-                referrer_policy: url.referrer_policy(),
-                origin_clean: url.origin_clean(),
-            }),
+            Self::Url(url) => BackgroundImage::Url(url.image_at(url.computed())),
             Self::Gradient(gradient) => BackgroundImage::Gradient(Arc::new(gradient.compute(cx))),
             Self::Set(options) => BackgroundImage::Set(
                 options
@@ -335,12 +330,7 @@ impl SpecifiedImage {
     /// each URL by `url`.
     pub(crate) fn compute_urls(&self, url: &impl Fn(&CssUrlData) -> Arc<str>) -> BackgroundImage {
         match self {
-            Self::Url(data) => BackgroundImage::Url(ImageUrl {
-                url: url(data),
-                referrer: data.referrer().cloned(),
-                referrer_policy: data.referrer_policy(),
-                origin_clean: data.origin_clean(),
-            }),
+            Self::Url(data) => BackgroundImage::Url(data.image_at(url(data))),
             Self::Set(options) => BackgroundImage::Set(
                 options
                     .iter()

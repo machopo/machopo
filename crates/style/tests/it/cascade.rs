@@ -193,7 +193,7 @@ fn before_takes_its_attribute() {
     let pseudo = page.pseudo("p").expect("pseudo-elements styled");
     let before = pseudo.get(PseudoId::Before).expect("::before");
     match &before.rare.content {
-        Content::Items(items) => assert!(matches!(
+        Content::Items { items, .. } => assert!(matches!(
             &items[..],
             [ContentItem::Attr { value, .. }] if &**value == "hello"
         )),
@@ -335,7 +335,7 @@ fn adopted_sheets_cascade_after_the_documents_own() {
     // Fetched for the sheet they were parsed in; one left as written, for
     // no one.
     let referrer = |id: &str| match image(id) {
-        BackgroundImage::Url(url) => url.referrer,
+        BackgroundImage::Url(url) => url.referrer.clone(),
         image => panic!("{image:?}"),
     };
     assert_eq!(
@@ -1046,9 +1046,9 @@ fn background_images_are_asked_for_where_rendered() {
     );
     let taken = |page: &mut Page| -> Vec<String> {
         page.engine
-            .take_background_image_urls()
+            .take_images()
             .into_iter()
-            .map(|(_, image)| String::from(&*image.url))
+            .map(|image| String::from(&*image.url.url))
             .collect()
     };
     // A border image's too.
@@ -1056,6 +1056,131 @@ fn background_images_are_asked_for_where_rendered() {
     page.with("outer", |cx, outer| cx.set_attribute(outer, "style", ""));
     page.recalc();
     assert_eq!(taken(&mut page), ["inner.png"]);
+}
+
+/// The images of pseudo-elements are asked for too, once there is one: not
+/// of a `::before` with no `content`, nor of one or in an element that is
+/// `display: none`. (Chrome asks for those of one whose `content` is `none`,
+/// not of one without.)
+#[test]
+fn pseudo_elements_images_are_asked_for_where_generated() {
+    let mut page = Page::new(
+        "<style>
+           ::before { background: url(before.png) }
+           .a::before, .none::before { content: '' }
+           .b::after { content: 'x'; border-image: url(after.png) 1 }
+           .c::before { content: ''; display: none }
+           .d::before { content: none }
+           li::marker { content: 'm' }
+         </style>
+         <div class=a id=a></div><div class=b></div><div class=c></div><div class=d></div>
+         <div style='display: none'><p class=a></p></div><p class=none style='display: none'></p>",
+    );
+    let taken = |page: &mut Page| -> Vec<String> {
+        let images = page.engine.take_images();
+        images
+            .iter()
+            .map(|image| image.url.url.to_string())
+            .collect()
+    };
+    assert_eq!(taken(&mut page), ["before.png", "after.png"]);
+    // Styled again, the image is the one it was told of before.
+    page.with("a", |cx, a| cx.set_attribute(a, "class", "b"));
+    page.recalc();
+    assert_eq!(taken(&mut page), ["after.png"]);
+}
+
+/// Each image is told of with what it is shown as: painted, an element's
+/// or a pseudo-element's box, or neither (a `list-style-image` on what isn't
+/// a list item, for the items in it). One that is set and is loading is told
+/// of again, for the elements styled since to wait for it too; one that came
+/// or failed isn't.
+#[test]
+fn images_are_asked_for_with_what_they_are_shown_as() {
+    use style::ImageUse::{Content, Generated, Inherited, Painted};
+    let mut page = Page::new(
+        "<style>
+           #p::before { content: url(before.png) 'x' url(b2.png); background: url(bg.png) }
+           #p::after { content: linear-gradient(red, blue) }
+           #e { content: url(own.png); border-image: url(border.png) }
+           ul { list-style-image: url(marker.png) }
+           #m::marker { content: url(m.png) }
+         </style><p id=p></p><p id=e></p><ul id=u><li id=l></li></ul><li id=m></li>",
+    );
+    fn taken(page: &mut Page) -> Vec<(String, String, style::ImageUse)> {
+        let images = page.engine.take_images();
+        let mut all = Vec::new();
+        for image in images {
+            let mut id = String::new();
+            for name in ["p", "e", "u", "l", "m"] {
+                if page.with(name, |cx, node| cx.node_id(node)) == image.element {
+                    id = name.into();
+                }
+            }
+            if image.url.image().is_none() {
+                image.url.set_image(&Default::default());
+            }
+            all.push((id, image.url.url.to_string(), image.shown_as));
+        }
+        all
+    }
+    let got = taken(&mut page);
+    let got: Vec<_> = got.iter().map(|(a, b, c)| (&**a, &**b, *c)).collect();
+    assert_eq!(
+        got,
+        [
+            ("p", "bg.png", Painted),
+            ("p", "before.png", Generated),
+            ("p", "b2.png", Generated),
+            ("e", "border.png", Painted),
+            ("e", "own.png", Content),
+            ("u", "marker.png", Inherited),
+            ("l", "marker.png", Inherited),
+            ("l", "marker.png", Generated),
+            ("m", "m.png", Generated),
+        ]
+    );
+    // Styled again, while they load: `Inherited` is only for asking.
+    for id in ["e", "l"] {
+        page.with(id, |cx, e| cx.set_attribute(e, "style", "color: red"));
+    }
+    page.recalc();
+    let got = taken(&mut page);
+    let got: Vec<_> = got.iter().map(|(a, b, c)| (&**a, &**b, *c)).collect();
+    let loading = [
+        ("e", "border.png", Painted),
+        ("e", "own.png", Content),
+        ("l", "marker.png", Generated),
+    ];
+    assert_eq!(got, loading);
+    // The item's is its list's, not made anew: not once it came, or failed.
+    let l = page.style("l");
+    let marker = l.rare_inherited.list_style_image.shown_url(1.0);
+    marker.expect("a URL").image().expect("set").settle(None);
+    page.with("l", |cx, l| cx.set_attribute(l, "style", "color: blue"));
+    page.recalc();
+    assert_eq!(taken(&mut page), []);
+}
+
+/// The place of an image among generated text is marked with U+0000, which
+/// an attribute's value then can't have.
+#[test]
+fn a_nul_of_an_attribute_is_replaced() {
+    let mut page = Page::new("<style>p::before { content: attr(x) }</style><p id=p></p>");
+    for value in ["a\0b", "\0c"] {
+        page.with("p", |cx, p| cx.set_attribute(p, "x", value));
+        page.recalc();
+        let pseudo = page.pseudo("p").expect("pseudo-elements styled");
+        let before = pseudo.get(PseudoId::Before).expect("::before");
+        let Content::Items { items, .. } = &before.rare.content else {
+            panic!("no items");
+        };
+        let want = value.replace('\0', "\u{FFFD}");
+        assert!(
+            matches!(&items[..], [ContentItem::Attr { value, .. }] if **value == *want),
+            "{items:?}"
+        );
+    }
 }
 
 #[test]

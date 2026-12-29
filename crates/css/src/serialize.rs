@@ -6,11 +6,11 @@
 
 use computed_style::{
     BackgroundAttachment, BackgroundBox, BackgroundClip, BackgroundRepeat, BorderStyle, BoxSizing,
-    Clear, Content, ContentAlignment, ContentItem, CounterChange, CounterReset, Display,
-    FlexDirection, FlexWrap, Float, FontStyle, GridLine, ItemAlignment, ListStylePosition,
-    ListStyleType, OverflowWrap, Position, StrokeLinecap, StrokeLinejoin, TableDisplay, TextAlign,
-    TextDecorationLine, TextOverflow, TextTransform, TextWrapMode, VerticalAlign, Visibility,
-    WhiteSpace, WhiteSpaceCollapse, WordBreak,
+    Clear, ContentAlignment, CounterChange, CounterReset, Display, FlexDirection, FlexWrap, Float,
+    FontStyle, GridLine, ItemAlignment, ListStylePosition, ListStyleType, OverflowWrap, Position,
+    StrokeLinecap, StrokeLinejoin, TableDisplay, TextAlign, TextDecorationLine, TextOverflow,
+    TextTransform, TextWrapMode, VerticalAlign, Visibility, WhiteSpace, WhiteSpaceCollapse,
+    WordBreak,
 };
 
 use crate::animation::{
@@ -45,12 +45,12 @@ pub(crate) fn value_to_css(value: &Value, dest: &mut String) {
         Value::Position(v) => keyword(dest, position_name(*v)),
         Value::Float(v) => keyword(dest, float_name(*v)),
         Value::Clear(v) => keyword(dest, clear_name(*v)),
-        Value::Content(v) => content(v, dest),
+        Value::Content(v) => v.to_css(dest),
         Value::CounterReset(v) => counter_reset(v, dest),
         Value::CounterChanges(v) => counter_changes(v, dest),
         Value::ListStyleType(v) => list_style_type(v, dest),
         Value::ListStylePosition(v) => keyword(dest, list_style_position_name(*v)),
-        Value::ListStyleImage => keyword(dest, "none"),
+        Value::ListStyleImage(v) => v.to_css(dest),
         Value::BoxSizing(v) => keyword(dest, box_sizing_name(*v)),
         Value::AutoOr(None) => keyword(dest, "auto"),
         Value::AutoOr(Some(v)) | Value::LengthPercentage(v) => v.to_css(dest),
@@ -410,6 +410,10 @@ pub(crate) fn shorthand_to_css(shorthand: Shorthand, values: &[(&Value, bool)]) 
             let mut parts = Vec::new();
             if !outside || kind == "inside" || kind == "outside" {
                 parts.push(text(0));
+            }
+            match values[1].0 {
+                Value::ListStyleImage(image) if **image == SpecifiedImage::None => {}
+                _ => parts.push(text(1)),
             }
             match values[2].0 {
                 Value::ListStyleType(kind) if **kind == ListStyleType::Disc => {}
@@ -908,60 +912,6 @@ pub(crate) fn float_name(float: Float) -> &'static str {
         Float::None => "none",
         Float::Left => "left",
         Float::Right => "right",
-    }
-}
-
-/// `content`, as Chrome writes it: its keyword, or its items with a
-/// space between them, each string quoted and each `attr()` as the function
-/// (not the value it stands for).
-pub(crate) fn content(content: &Content, dest: &mut String) {
-    match content {
-        Content::Normal => dest.push_str("normal"),
-        Content::None => dest.push_str("none"),
-        Content::Items(items) => {
-            for (i, item) in items.iter().enumerate() {
-                if i > 0 {
-                    dest.push(' ');
-                }
-                match item {
-                    ContentItem::String(string) => {
-                        cssparser::serialize_string(string, dest).expect("writing to a String");
-                    }
-                    ContentItem::Attr { name, .. } => {
-                        dest.push_str("attr(");
-                        cssparser::serialize_identifier(name, dest).expect("writing to a String");
-                        dest.push(')');
-                    }
-                    ContentItem::Counter { name, style } => {
-                        dest.push_str("counter(");
-                        cssparser::serialize_identifier(name, dest).expect("writing to a String");
-                        counter_style_argument(style, dest);
-                        dest.push(')');
-                    }
-                    ContentItem::Counters {
-                        name,
-                        separator,
-                        style,
-                    } => {
-                        dest.push_str("counters(");
-                        cssparser::serialize_identifier(name, dest).expect("writing to a String");
-                        dest.push_str(", ");
-                        cssparser::serialize_string(separator, dest).expect("writing to a String");
-                        counter_style_argument(style, dest);
-                        dest.push(')');
-                    }
-                }
-            }
-        }
-    }
-}
-
-/// A counter function's style after a comma, left out when it is
-/// `decimal`, as Chrome writes it.
-fn counter_style_argument(style: &ListStyleType, dest: &mut String) {
-    if *style != ListStyleType::Decimal {
-        dest.push_str(", ");
-        list_style_type(style, dest);
     }
 }
 

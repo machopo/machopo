@@ -23,7 +23,9 @@ use gfx::{BlockBox, ElementBox, NodeId, NodeIdHashMap};
 use gfx::{PointF, RectF, SizeF, Transform};
 
 use crate::caret::CaretTargets;
-use crate::{BoxFragment, BoxTree, FragmentLink, LAYOUT_VIEW, LineFragment, StickyOffsets};
+use crate::{
+    BoxFragment, BoxRole, BoxTree, FragmentLink, LAYOUT_VIEW, LineFragment, StickyOffsets,
+};
 
 /// Each scroll container's scroll offset, by element: how far its content
 /// is moved up and left. Containers not in it are at the origin.
@@ -774,7 +776,10 @@ fn box_of<'a>(
         scroll,
         sticky,
         &mut |fragment, offset, mapping, _| {
-            if fragment.node == Some(element) && fragment.pseudo == pseudo {
+            if fragment.node == Some(element)
+                && fragment.pseudo == pseudo
+                && fragment.role != BoxRole::GeneratedImage
+            {
                 let to_box = Transform::translate(f64::from(offset.x), f64::from(offset.y));
                 found = Some((fragment, mapping.then(&to_box)));
                 return false;

@@ -27,7 +27,7 @@ struct ElementSnapshot {
 #[derive(PartialEq, Debug)]
 struct StepSnapshot {
     elements: Vec<ElementSnapshot>,
-    background_urls: Vec<computed_style::ImageUrl>,
+    images: Vec<style::StyledImage>,
 }
 
 fn snapshot_step(page: &mut Page) -> StepSnapshot {
@@ -42,15 +42,9 @@ fn snapshot_step(page: &mut Page) -> StepSnapshot {
         let doc = document.get(cx.gc);
         collect_snapshots(cx, token, doc, &mut elements);
     });
-    let background_urls = page
-        .engine
-        .take_background_image_urls()
-        .into_iter()
-        .map(|(_, url)| url)
-        .collect();
     StepSnapshot {
         elements,
-        background_urls,
+        images: page.engine.take_images(),
     }
 }
 
@@ -151,10 +145,7 @@ fn compare_single_vs_parallel(
                 se.tag, se.id
             );
         }
-        assert_eq!(
-            s.background_urls, p.background_urls,
-            "{label}: background_image_urls mismatch"
-        );
+        assert_eq!(s.images, p.images, "{label}: images mismatch");
     }
 }
 
@@ -437,11 +428,11 @@ fn complex_selectors_combinators_nth_lang_dir_quirks_and_ancestor_siblings() {
 }
 
 #[test]
-fn pseudo_elements_marker_selection_content_attr_and_background_urls() {
+fn pseudo_elements_marker_selection_content_attr_and_images() {
     let mut html = String::from(
         "<!doctype html><style>
             .card::before { content: attr(data-label) '!'; color: rgb(1, 2, 3); }
-            .card::after { content: 'end'; width: 10vw; }
+            .card::after { content: 'end'; width: 10vw; background: url('https://example.test/after.png'); }
             .card::selection { color: rgb(255, 255, 0); background-color: rgb(0, 0, 128); }
             li { display: list-item; }
             li::marker { color: rgb(120, 40, 20); }

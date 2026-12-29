@@ -321,7 +321,6 @@ pub const fn style_group(id: LonghandId) -> StyleGroupMask {
         | Contain
         | ContainerType
         | ContainerName
-        | ListStyleImage
         | TransitionProperty
         | TransitionDuration
         | TransitionTimingFunction
@@ -454,6 +453,7 @@ pub const fn style_group(id: LonghandId) -> StyleGroupMask {
         | WebkitTextStrokeColor
         | ListStyleType
         | ListStylePosition
+        | ListStyleImage
         | LetterSpacing
         | WordSpacing
         | TabSize
@@ -2817,8 +2817,7 @@ fn visit(id: LonghandId, from: &ComputedStyle, to: &ComputedStyle, op: Op<'_>) -
         TextTransform => field!(text_transform),
         ListStyleType => field!(rare_inherited.list_style_type),
         ListStylePosition => field!(rare_inherited.list_style_position),
-        // Only `none`.
-        ListStyleImage => matches!(op, Op::Same),
+        ListStyleImage => field!(rare_inherited.list_style_image),
         TextOverflow => field!(text_overflow),
         Appearance => field!(appearance),
         LetterSpacing => field!(rare_inherited.letter_spacing),
@@ -2935,9 +2934,7 @@ mod tests {
         assert_eq!(actual, expected);
         for &(id, group) in physical_animatable_all() {
             assert_eq!(group, style_group(id));
-            if id != LonghandId::ListStyleImage {
-                assert!(!group.is_empty(), "{id:?} must belong to a style group");
-            }
+            assert!(!group.is_empty(), "{id:?} must belong to a style group");
         }
     }
 

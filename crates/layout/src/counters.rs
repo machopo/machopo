@@ -126,7 +126,7 @@ pub(crate) fn directives_of(
         contained: style.effective_contain().contains(Contain::STYLE),
         // A `normal` one shows the lists' own number.
         marker: pseudo_style(PseudoId::Marker)
-            .filter(|marker| !lists || matches!(marker.rare.content, Content::Items(_)))
+            .filter(|marker| !lists || matches!(marker.rare.content, Content::Items { .. }))
             .map(|marker| {
                 (
                     marker.rare.content.clone(),
@@ -183,8 +183,27 @@ fn changes_counters(style: &ComputedStyle, lists: bool) -> bool {
             .any(|change| other(&change.name))
 }
 
+/// Where an image is in generated text: what no text of a stylesheet or an
+/// attribute has in it (css-syntax 3 reads U+0000 as U+FFFD, and so does
+/// `attr()`'s value).
+pub(crate) const IMAGE: char = '\0';
+
+/// The text that `content`'s items generate, without what the counters show.
+pub(crate) fn text_without_counters(items: &[ContentItem]) -> String {
+    let mut text = String::new();
+    for item in items {
+        match item {
+            ContentItem::Image(_) => text.push(IMAGE),
+            ContentItem::String(string) => text.push_str(string),
+            ContentItem::Attr { value, .. } => text.push_str(value),
+            ContentItem::Counter { .. } | ContentItem::Counters { .. } => {}
+        }
+    }
+    text
+}
+
 fn shows_counters(style: &ComputedStyle) -> bool {
-    let Content::Items(items) = &style.rare.content else {
+    let Content::Items { items, .. } = &style.rare.content else {
         return false;
     };
     items.iter().any(|item| {
@@ -322,8 +341,9 @@ impl<'gc> Pass<'gc> {
         items
             .iter()
             .map(|item| match item {
-                ContentItem::String(string) => Piece::Text(string.to_string()),
-                ContentItem::Attr { value, .. } => Piece::Text(value.to_string()),
+                ContentItem::Image(_) | ContentItem::String(_) | ContentItem::Attr { .. } => {
+                    Piece::Text(text_without_counters(std::slice::from_ref(item)))
+                }
                 ContentItem::Counter { name, style } => {
                     let instance = self.innermost_or_new(set, name, element);
                     Piece::Counters {
@@ -770,13 +790,13 @@ impl<'gc> Pass<'gc> {
         if contained {
             self.contained_from = self.instances.len();
         }
-        if crate::tree_builder::is_replaced(dom.dom, element) {
+        if crate::tree_builder::is_replaced(dom.dom, element, &style) {
             return Some(set);
         }
         if list_item && let Some(marker) = dom.pseudo_style(element, PseudoId::Marker) {
             let pieces = match &marker.rare.content {
                 Content::None => None,
-                Content::Items(items) => {
+                Content::Items { items, .. } => {
                     let mut marker_set = set.clone();
                     Some(self.items(&mut marker_set, id, items))
                 }
@@ -820,7 +840,7 @@ impl<'gc> Pass<'gc> {
         set: &Set,
     ) -> Option<Set> {
         let style = dom.pseudo_style(element, pseudo)?;
-        let Content::Items(items) = &style.rare.content else {
+        let Content::Items { items, .. } = &style.rare.content else {
             return None;
         };
         if style.display.generates_no_box() {

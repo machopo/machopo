@@ -375,6 +375,29 @@ fn the_measured_min_content_width_keeps_a_start_edge_with_its_word() {
     assert_eq!(line_box_widths(&laid), [90.0, 60.0]);
 }
 
+/// An inline element's negative margin on the line's left moves what is
+/// after it once, past the line's start too: the line starts where it did.
+#[test]
+fn a_negative_margin_moves_the_content_once() {
+    let laid = lay_out(&format!(
+        "{AHEM}<div><span style='margin-left: -15px'>XX</span>X</div>
+         <div>X<span style='margin-left: -30px'>XX</span></div>
+         <div><span style='margin-left: -5px'><span style='margin-left: -10px'>XX</span></span></div>
+         <div style='text-align: center'><span style='margin-left: -30px'>XX</span></div>
+         <div style='direction: rtl'><span style='margin-left: -15px'>XX</span></div>"
+    ));
+    let glyphs: Vec<_> = lines(&laid).into_iter().map(|line| line.glyph_x).collect();
+    let want: [&[f32]; 5] = [
+        &[-15.0, 5.0, 25.0],
+        &[0.0, -10.0, 10.0],
+        &[-15.0, 5.0],
+        // A line 10px long, in the middle of 800.
+        &[365.0, 385.0],
+        &[760.0, 780.0],
+    ];
+    assert_eq!(glyphs, want);
+}
+
 /// Tab stops are counted in the block container's space, Chrome's: its
 /// font's and its spacing, whatever the tab's own; the tab's own
 /// `tab-size` says how many, a `display: contents` element's too. They are
@@ -547,6 +570,164 @@ fn vertical_align_nests() {
     assert_eq!(line(&l[3]), (25.0, vec![21.0]));
     assert_eq!(line(&l[4]), (20.0, vec![16.0]));
     assert_eq!(l[4].rect.y, l[3].rect.y);
+}
+
+/// `middle`, `text-top` and `text-bottom` move an inline element by the
+/// height of all it has on the line, not by its own `line-height` alone: text
+/// beside an icon is at its middle, whether the icon is in a `<span>` of
+/// that `vertical-align` or has it itself. The numbers are Chrome's.
+#[test]
+fn vertical_align_of_an_element_with_taller_contents() {
+    /// Of each line its height; each text's baseline, and each box's top,
+    /// from the top of the first line.
+    fn placed(html: &str) -> (Vec<f32>, Vec<f32>, Vec<f32>) {
+        fn boxes(fragment: &BoxFragment, y: f32, out: &mut Vec<f32>) {
+            if fragment.style.display == computed_style::Display::InlineBlock {
+                out.push(y);
+            }
+            for child in &fragment.children {
+                boxes(&child.fragment, y + child.offset.y, out);
+            }
+        }
+        let view = lay_out(&format!(
+            "{AHEM}<style>i {{ display: inline-block; width: 10px; height: 60px }}</style>
+             <div>{html}</div>"
+        ));
+        let lines = lines(&view);
+        let mut tops = Vec::new();
+        boxes(&view, 0.0, &mut tops);
+        (
+            lines.iter().map(|line| line.rect.height).collect(),
+            lines
+                .iter()
+                .flat_map(|line| line.baseline.clone())
+                .collect(),
+            tops,
+        )
+    }
+    /// What is in a block, and what [`placed`] gives.
+    type Case = (&'static str, &'static [f32], &'static [f32], &'static [f32]);
+    let cases: [Case; 16] = [
+        // The icon is 60px above the span's baseline and the text 4px under
+        // it: their middle is at half the x-height (16px) of the block.
+        (
+            "X<span style='vertical-align: middle'>X<i></i></span>",
+            &[64.0],
+            &[40.0, 60.0],
+            &[0.0],
+        ),
+        (
+            "X<span style='vertical-align: middle'><i></i></span>",
+            &[64.0],
+            &[40.0],
+            &[0.0],
+        ),
+        (
+            "X<span style='vertical-align: text-top'>X<i></i></span>",
+            &[64.0],
+            &[16.0, 60.0],
+            &[0.0],
+        ),
+        (
+            "X<span style='vertical-align: text-bottom'>X<i style='vertical-align: -30px'></i></span>",
+            &[60.0],
+            &[56.0, 30.0],
+            &[0.0],
+        ),
+        // Of the element it is in, not of the block.
+        (
+            "<p style='font-size: 40px; margin: 0'><span style='font-size: 20px'>X<span \
+             style='vertical-align: middle'>X<i></i></span>X</span></p>",
+            &[64.0],
+            &[40.0, 60.0, 40.0],
+            &[0.0],
+        ),
+        // However deep the contents are, and what moves them there.
+        (
+            "X<span style='vertical-align: middle'>X<span style='vertical-align: 10px'>X<i></i></span></span>",
+            &[74.0],
+            &[45.0, 70.0, 60.0],
+            &[0.0],
+        ),
+        (
+            "X<span style='vertical-align: middle'>X<span style='font-size: 60px'>X</span></span>",
+            &[60.0],
+            &[38.0, 48.0, 48.0],
+            &[],
+        ),
+        (
+            "X<span style='vertical-align: middle'>X<span style='line-height: 80px'>X</span></span>",
+            &[80.0],
+            &[48.0, 46.0, 46.0],
+            &[],
+        ),
+        // One in another: the outer is as high as the inner makes it, once
+        // that is where it goes.
+        (
+            "X<span style='vertical-align: middle'>X<span style='vertical-align: middle'>X<i></i></span>\
+             <i style='height: 80px'></i></span>",
+            &[104.0],
+            &[60.0, 80.0, 100.0],
+            &[40.0, 0.0],
+        ),
+        (
+            "X<span style='vertical-align: text-top'>X<span style='vertical-align: text-bottom'>X\
+             <i style='vertical-align: -30px'></i></span></span>",
+            &[60.0],
+            &[16.0, 56.0, 30.0],
+            &[0.0],
+        ),
+        (
+            "X<span style='vertical-align: 10px'>X<span style='vertical-align: middle'>X<i></i></span></span>",
+            &[64.0],
+            &[50.0, 40.0, 60.0],
+            &[0.0],
+        ),
+        (
+            "X<span style='vertical-align: top'>X<span style='vertical-align: middle'>X<i></i></span></span>",
+            &[64.0],
+            &[16.0, 40.0, 60.0],
+            &[0.0],
+        ),
+        // Each by its own.
+        (
+            "X<span style='vertical-align: middle'>X<i></i></span><span style='vertical-align: middle'>X\
+             <i style='height: 40px'></i></span>",
+            &[64.0],
+            &[40.0, 60.0, 50.0],
+            &[0.0, 10.0],
+        ),
+        // On each line by what is on it: of the lines here, the first alone
+        // has the icon. (The second ends with the block's own space.)
+        (
+            "<p style='width: 90px; margin: 0'>X<span style='vertical-align: middle'>X X<i></i> XX X</span> X</p>",
+            &[64.0, 22.0, 20.0],
+            &[40.0, 60.0, 60.0, 80.0, 82.0, 102.0],
+            &[0.0],
+        ),
+        // Not by what was tried on it and didn't fit.
+        (
+            "<p style='width: 70px; margin: 0'>X<span style='vertical-align: middle'>X X \
+             <i style='width: 20px'></i></span></p>",
+            &[22.0, 64.0],
+            &[18.0, 16.0, 82.0],
+            &[22.0],
+        ),
+        (
+            "<p style='width: 70px; margin: 0'>X<span style='vertical-align: middle'>X<i></i> \
+             <i style='height: 100px; width: 30px'></i></span></p>",
+            &[64.0, 104.0],
+            &[40.0, 60.0, 60.0],
+            &[0.0, 64.0],
+        ),
+    ];
+    for (html, heights, baselines, tops) in cases {
+        assert_eq!(
+            placed(html),
+            (heights.to_vec(), baselines.to_vec(), tops.to_vec()),
+            "{html}"
+        );
+    }
 }
 
 #[test]

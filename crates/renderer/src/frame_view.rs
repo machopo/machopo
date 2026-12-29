@@ -28,6 +28,7 @@ use compositor::{
     CompositorScrollDelta, DocumentId, ElementId, Layer, ScrollKey, ScrollNode,
     SmoothScrollCommand, SmoothScrollOp, SmoothScrollTarget,
 };
+use computed_style::ImageUrl;
 use dom::{Cx, Dom, LocalToken, NodeId, NodeRef, NodeRoot};
 use gfx::{
     ElementBox, PointF, RectF, ScrollBehaviorOption, SizeF, SvgGeometry, SvgTextChar, Viewport,
@@ -38,6 +39,7 @@ use paint::PrePaint;
 
 use crate::compositing::{self, ShownVideo};
 use crate::scroll::{self, ScrollState};
+use crate::style_images::StyleImages;
 use crate::svg_image::SvgImage;
 
 thread_local! {
@@ -155,22 +157,8 @@ pub(crate) struct FrameView {
     caret: Option<paint::Caret>,
     caret_shown: bool,
     caret_moved: bool,
-    /// The images its backgrounds and border images show that the DOM's list
-    /// of available images has, by URL; those it is yet to have, with the
-    /// elements that show them (looked for again once an image came:
-    /// `images_changed`; those elements paint anew, as Blink's
-    /// `ImageChanged`).
-    background_images: HashMap<String, dom::Image>,
-    awaited_backgrounds: HashMap<String, dom::NodeIdHashSet>,
-    /// Those not asked for again while it shows its document (style lists
-    /// a URL each time it styles an element with it): those its Content
-    /// Security Policy refused (each asking tells the console; nor looked
-    /// for in the list, which has what other documents were allowed), and
-    /// those that failed to load or decode (each asking fetches again).
-    /// Blink keeps a failed image on the declaration's value, so a new
-    /// declaration of the URL fetches again; here the next document does.
-    given_up_backgrounds: HashSet<String>,
-    images_came: bool,
+    /// The images its styles show.
+    style_images: StyleImages,
     /// How many times it was pre-painted (`pre_paints`).
     pre_paints: u64,
     /// Each canvas's snapshot as it was last drawn (`canvases_drawn`): what
@@ -351,36 +339,6 @@ pub(crate) fn snap_subframe_physical_size(css_size: SizeF, dsf: f32) -> gfx::Siz
     gfx::Size::new(to_px(css_size.width), to_px(css_size.height))
 }
 
-/// A frame's background images (`images`) and those of the frames below
-/// it (`children`): borrowed apart from the rest of the view, which paint
-/// writes.
-fn background_tables<'a>(
-    images: &'a HashMap<String, dom::Image>,
-    children: &'a [FrameView],
-) -> Vec<&'a HashMap<String, dom::Image>> {
-    let mut tables = vec![images];
-    for child in children {
-        tables.extend(child.background_tables());
-    }
-    tables
-}
-
-/// The URLs of the background images a frame (`given_up`) and the frames in
-/// it won't have.
-fn given_up_tables<'a>(
-    given_up: &'a HashSet<String>,
-    children: &'a [FrameView],
-) -> Vec<&'a HashSet<String>> {
-    let mut tables = vec![given_up];
-    for child in children {
-        tables.extend(given_up_tables(
-            &child.given_up_backgrounds,
-            &child.children,
-        ));
-    }
-    tables
-}
-
 /// The selected text of a frame (`selected`) and of the frames in it.
 fn selection_tables<'a>(
     selected: &'a HashMap<NodeId, paint::TextSelection>,
@@ -464,15 +422,10 @@ impl SvgImages {
     }
 }
 
-/// What paint reads of the document besides the fragments: the images of
-/// its backgrounds, the SVG images (those it asks for at a size not painted
-/// yet noted, `missing`), its canvases' snapshots, the selection and the
-/// caret.
+/// What paint reads of the document besides the fragments: the SVG images
+/// (those it asks for at a size not painted yet noted, `missing`), its
+/// canvases' snapshots, the selection and the caret.
 struct FrameImages<'a> {
-    /// Each frame's background images, the tree's (one paint for all).
-    images: Vec<&'a HashMap<String, dom::Image>>,
-    /// The URLs each frame has given up on (`given_up_backgrounds`).
-    given_up: Vec<&'a HashSet<String>>,
     svg: &'a SvgImages,
     device_scale_factor: f32,
     missing: RefCell<Vec<(u64, SizeF, Option<NodeId>)>>,
@@ -487,35 +440,13 @@ struct FrameImages<'a> {
     animated_images: &'a crate::animated_images::AnimatedImageController,
 }
 
-impl paint::BackgroundImages for FrameImages<'_> {
-    fn image(&self, url: &str) -> Option<(gfx::ImageData, gfx::Size)> {
-        match self.images.iter().find_map(|images| images.get(url))? {
-            dom::Image::Raster(data, size) => {
-                let frame = self.animated_images.frame_index(data.id);
-                let current = if frame == data.frame_index {
-                    data.clone()
-                } else {
-                    data.with_frame_index(frame)
-                };
-                Some((current, *size))
-            }
-            dom::Image::Svg(..) => None,
-        }
-    }
-
-    fn image_failed(&self, url: &str) -> bool {
-        self.given_up.iter().any(|urls| urls.contains(url))
+impl paint::PaintImages for FrameImages<'_> {
+    fn image_not_asked_for(&self, url: &ImageUrl) {
+        debug_assert!(false, "a shown style's image wasn't loaded: {}", url.url);
     }
 
     fn image_frame(&self, image_id: u64) -> u32 {
         self.animated_images.frame_index(image_id)
-    }
-
-    fn svg_url(&self, url: &str) -> Option<(u64, layout::SvgNaturalSize)> {
-        match self.images.iter().find_map(|images| images.get(url))? {
-            dom::Image::Svg(image, natural) => Some((image.id(), *natural)),
-            dom::Image::Raster(..) => None,
-        }
     }
 
     /// As painted for that size; one not yet is noted, for the frame to
@@ -623,10 +554,7 @@ impl FrameView {
             container_scrolls: Vec::new(),
             selected: HashMap::new(),
             composition: None,
-            background_images: HashMap::new(),
-            awaited_backgrounds: HashMap::new(),
-            given_up_backgrounds: HashSet::new(),
-            images_came: false,
+            style_images: StyleImages::default(),
             pre_paints: 0,
             canvases: HashMap::new(),
             is_main_frame: true,
@@ -1320,15 +1248,10 @@ impl FrameView {
     }
 
     pub(crate) fn images_changed(&mut self) {
-        self.images_came = true;
+        self.style_images.changed();
         for child in &mut self.children {
             child.images_changed();
         }
-    }
-
-    /// The background images of this frame and the ones below it.
-    fn background_tables(&self) -> Vec<&HashMap<String, dom::Image>> {
-        background_tables(&self.background_images, &self.children)
     }
 
     pub(crate) fn document(&self) -> &NodeRoot {
@@ -2558,38 +2481,15 @@ impl FrameView {
             self.web_font_context_version = Some(context_version);
         }
         let font_rules = style.document_font_faces();
-        // The images the backgrounds styled since show: those the list of
-        // available images has drawn, the others fetched (Blink's style
+        // The images the styles worked out since show: those the list of
+        // available images has shown, the others fetched (Blink's style
         // loads its pending images), and looked for again once some came.
-        self.collect_style_background_images(cx);
-        if std::mem::take(&mut self.images_came) {
-            let Self {
-                document,
-                awaited_backgrounds,
-                background_images,
-                given_up_backgrounds,
-                paint_controller,
-                ..
-            } = self;
-            let document = document.get(cx.gc);
-            // Those whose image failed too: they draw their border then, not
-            // the border image.
-            let mut settled = Vec::new();
-            awaited_backgrounds.retain(|url, elements| {
-                if let Some(image) = cx.cached_image_for(document, url, None) {
-                    background_images.insert(url.clone(), image);
-                } else if cx.image_loading_for(document, url, None) {
-                    return true;
-                } else {
-                    given_up_backgrounds.insert(url.clone());
-                }
-                settled.extend(elements.drain());
-                false
-            });
-            if !settled.is_empty() {
-                paint_controller.invalidate(settled);
-                self.paint_dirty = true;
-            }
+        self.load_style_images(cx);
+        let document = self.document.get(cx.gc);
+        let painted = self.style_images.settle(cx, document);
+        if !painted.is_empty() {
+            self.paint_controller.invalidate(painted);
+            self.paint_dirty = true;
         }
         let has_font_rules = !font_rules.is_empty();
         if (has_font_rules || self.has_document_font_rules)
@@ -2762,52 +2662,12 @@ impl FrameView {
         }
     }
 
-    /// Fetches or records newly referenced `background-image` URLs from style
-    /// (called after both pre-layout `update_style` and interleaved container
-    /// layout so `@container`-matched background images fetch on frame 1).
-    fn collect_style_background_images(&mut self, cx: &Cx<'_, '_>) {
-        let background_urls = self.style.take_background_image_urls();
-        if background_urls.is_empty() {
-            return;
-        }
-        let document_id = cx.node_id(self.document.get(cx.gc));
-        for (element, image) in background_urls {
-            let url = String::from(&*image.url);
-            if self.background_images.contains_key(&url) || self.given_up_backgrounds.contains(&url)
-            {
-                continue;
-            }
-            // Asked for already: loading, or come or failed since (looked
-            // for once `images_came`); asking again would fetch a failed
-            // one again.
-            if let Some(elements) = self.awaited_backgrounds.get_mut(&url) {
-                elements.insert(element);
-                continue;
-            }
-            let asker = dom::BackgroundAsker {
-                initiator: if cx.is_body_background(element, &url) {
-                    dom::LoadInitiator::Element(element)
-                } else {
-                    let sheet = image.referrer.clone();
-                    sheet.map_or(dom::LoadInitiator::Other, dom::LoadInitiator::Stylesheet)
-                },
-                referrer_policy: image.referrer_policy,
-                told: image.origin_clean,
-            };
-            match cx.background_image_for(&url, document_id, asker) {
-                Ok(Some(image)) => {
-                    self.background_images.insert(url, image);
-                }
-                Ok(None) => {
-                    self.awaited_backgrounds
-                        .entry(url)
-                        .or_default()
-                        .insert(element);
-                }
-                Err(dom::RefusedByPolicy) => {
-                    self.given_up_backgrounds.insert(url);
-                }
-            }
+    /// Finds or fetches the images that newly worked out styles show.
+    fn load_style_images(&mut self, cx: &Cx<'_, '_>) {
+        let images = self.style.take_images();
+        if !images.is_empty() {
+            let document = cx.node_id(self.document.get(cx.gc));
+            self.style_images.load(cx, document, images);
         }
     }
 
@@ -2850,7 +2710,10 @@ impl FrameView {
                         // When the document has no layout tree flags, skip
                         // `BoxTree::update` in release builds (debug builds verify
                         // it produces an empty update).
-                        if cx.layout_tree_flags(document) == dom::LayoutTreeFlags::CLEAN {
+                        let rescaled = tree.set_device_scale_factor(device_scale_factor);
+                        if !rescaled
+                            && cx.layout_tree_flags(document) == dom::LayoutTreeFlags::CLEAN
+                        {
                             #[cfg(debug_assertions)]
                             {
                                 let update = tree.update(cx, &*token, document, text);
@@ -2869,7 +2732,13 @@ impl FrameView {
                         }
                     }
                     None => {
-                        self.box_tree = Some(BoxTree::build(cx, &*token, document, text));
+                        self.box_tree = Some(BoxTree::build(
+                            cx,
+                            &*token,
+                            document,
+                            text,
+                            device_scale_factor,
+                        ));
                         true
                     }
                 };
@@ -2895,6 +2764,7 @@ impl FrameView {
                         token,
                         document,
                         style: &mut self.style,
+                        images: &mut self.style_images,
                         any_updated: false,
                     };
                     let fragment = box_tree.layout_with_containers(viewport, text, &mut callback);
@@ -2911,7 +2781,7 @@ impl FrameView {
                 };
                 (true, Some(fragment))
             });
-            self.collect_style_background_images(cx);
+            self.load_style_images(cx);
             let pending = text.take_pending_web_fonts();
             if !pending.is_empty() {
                 let outcome = self.web_fonts.borrow_mut().activate_faces(
@@ -3083,8 +2953,6 @@ impl FrameView {
             (!composited.is_empty() || !moved.is_empty()).then(|| pre.unscrolled(&composited));
         let painted = unscrolled.as_ref().unwrap_or(pre);
         let images = FrameImages {
-            images: background_tables(&self.background_images, &self.children),
-            given_up: given_up_tables(&self.given_up_backgrounds, &self.children),
             svg,
             device_scale_factor: self.device_scale_factor,
             missing: RefCell::default(),
@@ -5247,6 +5115,7 @@ struct FrameContainerCallback<'a, 'b, 'gc> {
     token: &'b mut LocalToken,
     document: NodeRef<'gc>,
     style: &'b mut style::StyleEngine,
+    images: &'b mut StyleImages,
     any_updated: bool,
 }
 
@@ -5273,6 +5142,12 @@ impl layout::ContainerLayoutCallback for FrameContainerCallback<'_, '_, '_> {
             block_size,
             Some(text),
         );
+        // `@container` rules' images: a box is as big as its image.
+        let images = self.style.take_images();
+        if !images.is_empty() {
+            let document = self.cx.node_id(self.document);
+            self.images.load(self.cx, document, images);
+        }
         if outcome.changed {
             self.any_updated = true;
             if let Some(el_node) = self.cx.node_by_id(element) {
@@ -6856,6 +6731,281 @@ mod tests {
         assert!(refusals(&page).is_empty());
     }
 
+    /// Nor is it drawn where another frame, whose policy allows it, draws
+    /// it: a frame's images are its own.
+    #[test]
+    fn a_background_a_childs_policy_refuses_is_not_drawn_in_it() {
+        use site::csp::{Delivery, Disposition, Policy, SelfSource};
+        let styled = "<!doctype html><style>div { width: 20px; height: 10px; \
+                      background-image: url(https://example.test/a.png) }</style><div></div>";
+        let mut page = Page::new(&format!("{styled}<iframe></iframe>"));
+        let (top, iframe) = (
+            page.view.document.clone(),
+            page.dom.read(|cx| {
+                let body = cx.last_child(cx.last_child(page.view.document.get(cx.gc)).unwrap());
+                cx.node_id(cx.last_child(body.unwrap()).unwrap())
+            }),
+        );
+        let document = html::parser::parse_document(&mut page.dom, styled, true)
+            .root()
+            .clone();
+        let node = page.dom.read(|cx| cx.node_id(document.get(cx.gc)));
+        page.dom.mutate(|cx| {
+            cx.set_document_url(top.get(cx.gc), "https://example.test/");
+            let document = document.get(cx.gc);
+            cx.set_document_url(document, "https://example.test/child");
+            let policies: Arc<[Policy]> = [Policy::parse(
+                "img-src 'none'",
+                Disposition::Enforce,
+                Delivery::Header,
+                &SelfSource::new("https", "example.test", Some(443)),
+            )]
+            .into();
+            cx.set_document_content_security_policies(document, policies);
+        });
+        let colors = gfx::SystemColors::DEFAULT;
+        let child = FrameView::new(document, node, DocumentId::default(), colors);
+        page.view
+            .show_child(None, child.into_child(dom_api::FrameId(1), iframe));
+        page.update(SIZE, 1.0);
+        assert_eq!(page.dom.take_image_fetches().len(), 1);
+        let image = dom::Image::Raster(gfx::ImageData::new(vec![0u8; 4]), gfx::Size::new(2, 1));
+        page.dom
+            .mutate(|cx| cx.image_fetched("https://example.test/a.png", Some(image), true));
+        page.view.images_changed();
+        page.update(SIZE, 1.0);
+        assert_eq!(images_drawn(&page), 1, "the top frame's");
+    }
+
+    /// The images of a pseudo-element's background and border are fetched
+    /// and drawn once they came, as its element's are.
+    #[test]
+    fn pseudo_elements_images_are_drawn_once_they_come() {
+        let mut page = Page::new(
+            "<!doctype html><style>div::before, div::after { content: 'x'; display: block; \
+               width: 20px; height: 10px } div::before { background: url(a.png) } \
+             div::after { border: 5px solid red; border-image: url(b.png) 1 }</style><div></div>",
+        );
+        let document = page.view.document.clone();
+        page.dom.mutate(|cx| {
+            cx.set_document_url(document.get(cx.gc), "https://example.test/");
+        });
+        page.update(SIZE, 1.0);
+        let fetched = page.dom.take_image_fetches();
+        let fetched: Vec<_> = fetched.iter().map(|fetch| &*fetch.key.url).collect();
+        let urls = ["https://example.test/a.png", "https://example.test/b.png"];
+        assert_eq!(fetched, urls);
+        assert_eq!(images_drawn(&page), 0);
+        page.dom.mutate(|cx| {
+            for url in urls {
+                let image = gfx::ImageData::new(vec![0u8; 4]);
+                let image = dom::Image::Raster(image, gfx::Size::new(3, 3));
+                cx.image_fetched(url, Some(image), true);
+            }
+        });
+        page.view.images_changed();
+        page.update(SIZE, 1.0);
+        assert_eq!(images_drawn(&page), 1);
+        let artifact = page.view.paint_controller.last_artifact().expect("painted");
+        let borders = artifact.items.iter();
+        let borders = borders.filter(|item| item.kind == paint::DisplayItemKind::BorderImage);
+        assert_eq!(borders.count(), 8);
+    }
+
+    /// The boxes of `content`'s and markers' images are made as big as they
+    /// are once they came, and a marker is its bullet again once its failed:
+    /// the first frame has them of no size.
+    #[test]
+    fn boxes_of_images_are_made_again_once_they_come() {
+        let mut page = Page::new(
+            "<!doctype html><style>body, ul { margin: 0 } p { margin: 0 } \
+             #b::before { content: url(a.png) } #e { content: url(a.png) } \
+             ul { list-style: inside url(a.png) } #f { list-style-image: url(f.png) }</style>\
+             <div id=b></div><div id=e>x</div><ul><li><li id=f></ul>",
+        );
+        let document = page.view.document.clone();
+        page.dom.mutate(|cx| {
+            cx.set_document_url(document.get(cx.gc), "https://example.test/");
+        });
+        let drawn = |page: &Page| -> (Vec<(f32, f32)>, usize) {
+            let artifact = page.view.paint_controller.last_artifact().expect("painted");
+            let of = |kind| artifact.items.iter().filter(move |item| item.kind == kind);
+            let images = of(paint::DisplayItemKind::Image);
+            (
+                images
+                    .map(|item| (item.visual_rect.width, item.visual_rect.height))
+                    .collect(),
+                of(paint::DisplayItemKind::Text).count(),
+            )
+        };
+        page.update(SIZE, 1.0);
+        let fetched = page.dom.take_image_fetches();
+        let fetched: Vec<_> = fetched.iter().map(|fetch| &*fetch.key.url).collect();
+        let [a, f] = ["https://example.test/a.png", "https://example.test/f.png"];
+        assert_eq!(fetched, [a, f]);
+        assert_eq!(drawn(&page), (vec![], 0));
+        // One for each that shows it, none for an element whose
+        // `list-style-image` is only for its items.
+        assert_eq!(page.view.style_images.awaited(), [(a, 3), (f, 1)].into());
+        page.dom.mutate(|cx| {
+            let pixels = gfx::ImageData::new(vec![0u8; 4]);
+            let image = dom::Image::Raster(pixels, gfx::Size::new(30, 10));
+            cx.image_fetched(a, Some(image), true);
+        });
+        page.view.images_changed();
+        page.update(SIZE, 1.0);
+        assert_eq!(drawn(&page), (vec![(30.0, 10.0); 3], 0));
+        page.dom.mutate(|cx| cx.image_fetched(f, None, true));
+        page.view.images_changed();
+        page.update(SIZE, 1.0);
+        assert_eq!(drawn(&page), (vec![(30.0, 10.0); 3], 1));
+        assert!(page.view.style_images.awaited().is_empty());
+        assert!(page.dom.take_image_fetches().is_empty());
+    }
+
+    /// An image that a `@container` rule shows is set before the container's
+    /// boxes are made, in the middle of layout: one that has come is there
+    /// in that frame, and another is asked for.
+    #[test]
+    fn a_container_rules_image_is_there_in_its_first_frame() {
+        let mut page = Page::new(
+            "<!doctype html><style>#x::before { content: url(a.png) } \
+             div.c { container-type: inline-size } \
+             @container (min-width: 50px) { .c p::before { content: url(a.png) url(b.png) } } \
+             </style><div id=x></div>",
+        );
+        let document = page.view.document.clone();
+        page.dom.mutate(|cx| {
+            cx.set_document_url(document.get(cx.gc), "https://example.test/");
+        });
+        page.update(SIZE, 1.0);
+        page.dom.mutate(|cx| {
+            let pixels = gfx::ImageData::new(vec![0u8; 4]);
+            let image = dom::Image::Raster(pixels, gfx::Size::new(30, 10));
+            cx.image_fetched("https://example.test/a.png", Some(image), true);
+        });
+        page.view.images_changed();
+        page.update(SIZE, 1.0);
+        let drawn = |page: &Page| {
+            let artifact = page.view.paint_controller.last_artifact().expect("painted");
+            let items = artifact.items.iter();
+            items
+                .filter(|item| item.kind == paint::DisplayItemKind::Image)
+                .count()
+        };
+        assert_eq!(drawn(&page), 1);
+        page.dom.take_image_fetches();
+        page.dom.mutate(|cx| {
+            let document = document.get(cx.gc);
+            let body = cx.last_child(cx.last_child(document).unwrap()).unwrap();
+            // Of no size till it is laid out, so its contents have no style
+            // before.
+            let container = cx.create_element(document, dom::QualName::html("div"));
+            cx.set_attribute(container, "class", "c");
+            let p = cx.create_element(document, dom::QualName::html("p"));
+            cx.append_child(container, p).unwrap();
+            cx.append_child(body, container).unwrap();
+        });
+        page.update(SIZE, 1.0);
+        assert_eq!(drawn(&page), 2);
+        let fetched = page.dom.take_image_fetches();
+        let fetched: Vec<_> = fetched.iter().map(|fetch| &*fetch.key.url).collect();
+        assert_eq!(fetched, ["https://example.test/b.png"]);
+    }
+
+    /// An image that an `<img>` loaded before any style showed it is there
+    /// in the first frame of a style that does, without another load.
+    #[test]
+    fn an_image_that_is_there_already_is_not_waited_for() {
+        let mut page = Page::new(
+            "<!doctype html><style>.x::before { content: url(a.png) } \
+             .y { width: 9px; height: 9px; background: url(a.png) }</style>\
+             <img><div></div><div></div>",
+        );
+        let document = page.view.document.clone();
+        page.dom.mutate(|cx| {
+            let document = document.get(cx.gc);
+            cx.create_window(document);
+            cx.set_document_url(document, "https://example.test/");
+            let body = cx.last_child(cx.last_child(document).unwrap()).unwrap();
+            cx.set_attribute(cx.first_child(body).unwrap(), "src", "a.png");
+            for image in cx.take_image_updates() {
+                cx.run_image_update(image, cx.image_src(image));
+            }
+        });
+        page.update(SIZE, 1.0);
+        assert_eq!(page.dom.take_image_fetches().len(), 1);
+        page.dom.mutate(|cx| {
+            let pixels = gfx::ImageData::new(vec![0u8; 4]);
+            let image = dom::Image::Raster(pixels, gfx::Size::new(30, 10));
+            cx.image_fetched("https://example.test/a.png", Some(image), true);
+        });
+        page.view.images_changed();
+        page.update(SIZE, 1.0);
+        let drawn = |page: &Page| {
+            let artifact = page.view.paint_controller.last_artifact().expect("painted");
+            let items = artifact.items.iter();
+            items
+                .filter(|item| item.kind == paint::DisplayItemKind::Image)
+                .count()
+        };
+        assert_eq!((drawn(&page), images_drawn(&page)), (1, 0));
+        page.dom.mutate(|cx| {
+            let body = cx.last_child(cx.last_child(document.get(cx.gc)).unwrap());
+            let last = cx.last_child(body.unwrap()).unwrap();
+            cx.set_attribute(last, "class", "y");
+            cx.set_attribute(cx.previous_sibling(last).unwrap(), "class", "x");
+        });
+        page.update(SIZE, 1.0);
+        assert_eq!((drawn(&page), images_drawn(&page)), (2, 1));
+        assert!(page.dom.take_image_fetches().is_empty());
+    }
+
+    /// An `image-set()`'s image is another one at another scale.
+    #[test]
+    fn a_generated_image_set_follows_the_scale() {
+        let mut page = Page::new(
+            "<!doctype html><style>div::before { content: image-set(url(a.png) 1x, url(b.png) 2x) } \
+             </style><div></div>",
+        );
+        let document = page.view.document.clone();
+        page.dom.mutate(|cx| {
+            cx.set_document_url(document.get(cx.gc), "https://example.test/");
+            for (url, side) in [("a", 10), ("b", 40)] {
+                let pixels = gfx::ImageData::new(vec![0u8; 4]);
+                let image = dom::Image::Raster(pixels, gfx::Size::new(side, side));
+                cx.image_fetched(
+                    &format!("https://example.test/{url}.png"),
+                    Some(image),
+                    true,
+                );
+            }
+        });
+        let mut widths = Vec::new();
+        for scale in [1.0, 2.0, 1.0] {
+            page.update(SIZE, scale);
+            // Those not there before the first frame that shows them.
+            page.view.images_changed();
+            for fetch in page.dom.take_image_fetches() {
+                let side = if fetch.key.url.contains("/a.") {
+                    10
+                } else {
+                    40
+                };
+                let pixels = gfx::ImageData::new(vec![0u8; 4]);
+                let image = dom::Image::Raster(pixels, gfx::Size::new(side, side));
+                page.dom
+                    .mutate(|cx| cx.image_fetched(&fetch.key.url, Some(image), true));
+            }
+            page.update(SIZE, scale);
+            let artifact = page.view.paint_controller.last_artifact().expect("painted");
+            let images = artifact.items.iter();
+            let images = images.filter(|item| item.kind == paint::DisplayItemKind::Image);
+            widths.extend(images.map(|item| item.visual_rect.width));
+        }
+        assert_eq!(widths, [10.0, 20.0, 10.0]);
+    }
+
     /// A background whose image failed to load is not fetched again as
     /// its element is styled again, nor waited for: style lists it each
     /// time, and the list of available images has dropped it.
@@ -6888,11 +7038,8 @@ mod tests {
             fetched.extend(page.dom.take_image_fetches().into_iter().map(|f| f.key.url));
         }
         assert!(fetched.is_empty(), "{fetched:?}");
-        assert!(
-            page.view.awaited_backgrounds.is_empty(),
-            "{:?}",
-            page.view.awaited_backgrounds
-        );
+        let awaited = page.view.style_images.awaited();
+        assert!(awaited.is_empty(), "{awaited:?}");
         assert_eq!(images_drawn(&page), 0);
     }
 
@@ -6964,7 +7111,7 @@ mod tests {
         page.update(SIZE, 1.0);
         assert!(page.dom.take_image_fetches().is_empty());
         assert_eq!(
-            page.view.awaited_backgrounds["https://example.test/a.png"].len(),
+            page.view.style_images.awaited()["https://example.test/a.png"],
             2
         );
         let image = || {
@@ -6982,15 +7129,15 @@ mod tests {
         page.update(SIZE, 1.0);
         assert_eq!(images_drawn(&page), 2);
         assert_eq!(
-            page.view.awaited_backgrounds.keys().collect::<Vec<_>>(),
-            ["https://example.test/c.png"]
+            page.view.style_images.awaited(),
+            [("https://example.test/c.png", 1)].into()
         );
         page.dom
             .mutate(|cx| cx.image_fetched("https://example.test/c.png", Some(image()), true));
         page.view.images_changed();
         page.update(SIZE, 1.0);
         assert_eq!(images_drawn(&page), 3);
-        assert!(page.view.awaited_backgrounds.is_empty());
+        assert!(page.view.style_images.awaited().is_empty());
     }
 
     /// How many backgrounds the last paint filled with an SVG image's paint.

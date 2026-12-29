@@ -26,6 +26,7 @@ use crate::background::{
     SpecifiedBackgroundSize, SpecifiedImage, SpecifiedPosition, SpecifiedPositionComponent,
     parse_attachment, parse_box, parse_clip, parse_image, parse_list, parse_repeat,
 };
+use crate::content::SpecifiedContent;
 use crate::css_url_data::UrlContext;
 use crate::effects::{
     SpecifiedRotate, SpecifiedScale, SpecifiedTransformOrigin, SpecifiedTranslate,
@@ -1916,7 +1917,7 @@ impl LonghandId {
                     _ => return None,
                 })
             })?),
-            Content => Value::Content(Box::new(parse_content(input)?)),
+            Content => Value::Content(Box::new(SpecifiedContent::parse(input)?)),
             CounterReset => Value::CounterReset(parse_counter_reset(input)?),
             CounterIncrement => Value::CounterChanges(parse_counter_changes(input, 1)?),
             CounterSet => Value::CounterChanges(parse_counter_changes(input, 0)?),
@@ -1928,10 +1929,8 @@ impl LonghandId {
                     _ => return None,
                 })
             })?),
-            // Only `none`: machopo has no marker images.
             ListStyleImage => {
-                input.expect_ident_matching("none")?;
-                Value::ListStyleImage
+                Value::ListStyleImage(Box::new(crate::background::parse_image(input)?))
             }
             Clear => Value::Clear(parse_keyword(input, |k| {
                 Some(match_ignore_ascii_case! { k,
@@ -2763,67 +2762,9 @@ fn parse_text_size_adjust<'i>(
     Ok(SpecifiedTextSizeAdjust::Percent(percent))
 }
 
-/// `content` (css-content 3) as machopo has it: `normal | none | [ <string> |
-/// attr(<ident>) | counter() | counters() ]+`. The other items (`url()`,
-/// the quotes) and the alternative text after `/` aren't supported: the
-/// declaration is invalid, as an unsupported value is.
-fn parse_content<'i>(input: &mut Parser<'i, '_>) -> ParseResult<'i, computed_style::Content> {
-    use computed_style::{Content, ContentItem};
-    if input
-        .try_parse(|i| i.expect_ident_matching("normal"))
-        .is_ok()
-    {
-        return Ok(Content::Normal);
-    }
-    if input.try_parse(|i| i.expect_ident_matching("none")).is_ok() {
-        return Ok(Content::None);
-    }
-    let mut items = Vec::new();
-    while !input.is_exhausted() {
-        let location = input.current_source_location();
-        let item = match input.next()?.clone() {
-            cssparser::Token::QuotedString(string) => ContentItem::String(Arc::from(&*string)),
-            cssparser::Token::Function(name) if name.eq_ignore_ascii_case("attr") => input
-                .parse_nested_block(|input| {
-                    let name = input.expect_ident()?.clone();
-                    Ok(ContentItem::Attr {
-                        name: Arc::from(&*name),
-                        value: Arc::from(""),
-                    })
-                })?,
-            // `counter( <counter-name>, <counter-style>? )` and
-            // `counters( <counter-name>, <string>, <counter-style>? )`.
-            cssparser::Token::Function(name) if name.eq_ignore_ascii_case("counter") => input
-                .parse_nested_block(|input| {
-                    let name = parse_counter_name(input)?;
-                    let style = parse_counter_style_argument(input)?;
-                    Ok(ContentItem::Counter { name, style })
-                })?,
-            cssparser::Token::Function(name) if name.eq_ignore_ascii_case("counters") => input
-                .parse_nested_block(|input| {
-                    let name = parse_counter_name(input)?;
-                    input.expect_comma()?;
-                    let separator = Arc::from(&*input.expect_string()?.clone());
-                    let style = parse_counter_style_argument(input)?;
-                    Ok(ContentItem::Counters {
-                        name,
-                        separator,
-                        style,
-                    })
-                })?,
-            token => return Err(location.new_unexpected_token_error(token)),
-        };
-        items.push(item);
-    }
-    if items.is_empty() {
-        return Err(input.new_custom_error(()));
-    }
-    Ok(Content::Items(items.into()))
-}
-
 /// A `<counter-name>`: a `<custom-ident>` other than `none`, kept as
 /// written (counter names are case-sensitive).
-fn parse_counter_name<'i>(input: &mut Parser<'i, '_>) -> ParseResult<'i, Arc<str>> {
+pub(crate) fn parse_counter_name<'i>(input: &mut Parser<'i, '_>) -> ParseResult<'i, Arc<str>> {
     let location = input.current_source_location();
     let ident = input.expect_ident()?.clone();
     match_ignore_ascii_case! { &ident,
@@ -2836,7 +2777,7 @@ fn parse_counter_name<'i>(input: &mut Parser<'i, '_>) -> ParseResult<'i, Arc<str
 
 /// `counter()`'s and `counters()`'s last argument, after a comma:
 /// `decimal` if left out. A `<counter-style-name>` isn't `none`.
-fn parse_counter_style_argument<'i>(
+pub(crate) fn parse_counter_style_argument<'i>(
     input: &mut Parser<'i, '_>,
 ) -> ParseResult<'i, computed_style::ListStyleType> {
     if input.is_exhausted() {
@@ -3419,14 +3360,13 @@ pub enum Value {
     Position(computed_style::Position),
     Float(computed_style::Float),
     Clear(computed_style::Clear),
-    Content(Box<computed_style::Content>),
+    Content(Box<SpecifiedContent>),
     CounterReset(Arc<[computed_style::CounterReset]>),
     /// `counter-increment` and `counter-set`.
     CounterChanges(Arc<[computed_style::CounterChange]>),
     ListStyleType(Box<computed_style::ListStyleType>),
     ListStylePosition(computed_style::ListStylePosition),
-    /// `list-style-image: none`, the only value machopo takes.
-    ListStyleImage,
+    ListStyleImage(Box<SpecifiedImage>),
     /// `None` is `auto`.
     AutoOr(Option<LengthPercentage>),
     Size(SizeValue),
@@ -3663,7 +3603,8 @@ impl Value {
                 pair.0.any_unit(pred) || pair.1.as_ref().is_some_and(|v| v.any_unit(pred))
             }
             Self::BackgroundImages(images) => images.iter().any(|img| img.any_unit(pred)),
-            Self::BorderImageSource(image) => image.any_unit(pred),
+            Self::BorderImageSource(image) | Self::ListStyleImage(image) => image.any_unit(pred),
+            Self::Content(content) => content.any_unit(pred),
             Self::PositionsX(pos) | Self::PositionsY(pos) => pos.iter().any(|p| p.any_unit(pred)),
             Self::BackgroundSizes(sizes) => sizes.iter().any(|s| s.any_unit(pred)),
             Self::TextDecorationThickness(thickness) => thickness.any_unit(pred),
@@ -3691,12 +3632,10 @@ impl Value {
             | Self::Position(_)
             | Self::Float(_)
             | Self::Clear(_)
-            | Self::Content(_)
             | Self::CounterReset(_)
             | Self::CounterChanges(_)
             | Self::ListStyleType(_)
             | Self::ListStylePosition(_)
-            | Self::ListStyleImage
             | Self::Size(
                 SizeValue::Auto
                 | SizeValue::None
@@ -3851,10 +3790,21 @@ impl Declaration {
                 }
                 *images = resolved.into();
             }
-            Value::BorderImageSource(image) if image.has_unresolved_urls() => {
+            Value::BorderImageSource(image) | Value::ListStyleImage(image)
+                if image.has_unresolved_urls() =>
+            {
                 for url in image.urls_mut() {
                     url.resolve(base);
                 }
+            }
+            Value::Content(content) if content.has_unresolved_urls() => {
+                **content = content.map_images(|image| {
+                    let mut image = image.clone();
+                    for url in image.urls_mut() {
+                        url.resolve(base);
+                    }
+                    image
+                });
             }
             Value::Cursor(cursor) if cursor.has_unresolved_urls() => cursor.resolve_urls(base),
             Value::Paint(paint) => {
@@ -3893,7 +3843,10 @@ impl Declaration {
     pub(crate) fn has_unresolved_urls(&self) -> bool {
         match &self.value {
             Value::BackgroundImages(images) => images.iter().any(unresolved_image),
-            Value::BorderImageSource(image) => unresolved_image(image),
+            Value::BorderImageSource(image) | Value::ListStyleImage(image) => {
+                unresolved_image(image)
+            }
+            Value::Content(content) => content.images().any(unresolved_image),
             Value::Cursor(cursor) => cursor.has_unresolved_urls(),
             Value::Paint(paint) => paint
                 .url()
@@ -3914,6 +3867,10 @@ impl Declaration {
             }
             Value::BorderImageSource(image) => {
                 Value::BorderImageSource(Box::new(image.as_written()))
+            }
+            Value::ListStyleImage(image) => Value::ListStyleImage(Box::new(image.as_written())),
+            Value::Content(content) => {
+                Value::Content(Box::new(content.map_images(SpecifiedImage::as_written)))
             }
             Value::Cursor(cursor) => Value::Cursor(Box::new(cursor.as_written())),
             Value::Paint(paint) => Value::Paint(paint.as_written()),
@@ -4649,13 +4606,10 @@ impl Shorthand {
                 // Each `none` is the image's or the type's, whichever
                 // nothing else gave.
                 let none_type = Value::ListStyleType(Box::new(computed_style::ListStyleType::None));
-                match (nones, kind.is_some()) {
-                    (0, _) => {}
-                    (1, false) => kind = Some(none_type),
-                    (1, true) | (2, false) => {
-                        image = Some(Value::ListStyleImage);
-                        kind = kind.or(Some(none_type));
-                    }
+                match (nones, kind.is_some(), image.is_some()) {
+                    // The image's initial value is `none` already.
+                    (0, ..) | (1, true, false) => {}
+                    (1, false, _) | (2, false, false) => kind = Some(none_type),
                     _ => return Err(input.new_custom_error(())),
                 }
                 if position.is_none() && image.is_none() && kind.is_none() {
@@ -4665,7 +4619,7 @@ impl Shorthand {
                     position.unwrap_or(Value::ListStylePosition(
                         computed_style::ListStylePosition::Outside,
                     )),
-                    image.unwrap_or(Value::ListStyleImage),
+                    image.unwrap_or_else(|| Value::ListStyleImage(Box::new(SpecifiedImage::None))),
                     kind.unwrap_or_else(|| {
                         Value::ListStyleType(Box::new(computed_style::ListStyleType::Disc))
                     }),
@@ -5530,7 +5484,7 @@ pub fn apply(
         (Position, Value::Position(v)) => style.position = v,
         (Float, Value::Float(v)) => style.float = v,
         (Clear, Value::Clear(v)) => style.clear = v,
-        (Content, Value::Content(v)) => style.rare_mut().content = *v,
+        (Content, Value::Content(v)) => style.rare_mut().content = v.compute(cx),
         (CounterReset, Value::CounterReset(v)) => style.rare_mut().counter_reset = v,
         (CounterIncrement, Value::CounterChanges(v)) => style.rare_mut().counter_increment = v,
         (CounterSet, Value::CounterChanges(v)) => style.rare_mut().counter_set = v,
@@ -5538,7 +5492,12 @@ pub fn apply(
         (ListStylePosition, Value::ListStylePosition(v)) => {
             set_rare_inherited!(style, list_style_position, v)
         }
-        (ListStyleImage, Value::ListStyleImage) => {}
+        (ListStyleImage, Value::ListStyleImage(v)) => {
+            let image = v.compute(cx);
+            if style.rare_inherited.list_style_image != image {
+                style.rare_inherited_mut().list_style_image = image;
+            }
+        }
         (Top | Right | Bottom | Left, Value::AutoOr(v)) => {
             let i = side(INSET);
             let value = auto_or(v);
@@ -6319,7 +6278,12 @@ fn copy(id: LonghandId, from: &ComputedStyle, to: &mut ComputedStyle) {
                 from.rare_inherited.list_style_position
             )
         }
-        ListStyleImage => {}
+        ListStyleImage => {
+            if to.rare_inherited.list_style_image != from.rare_inherited.list_style_image {
+                to.rare_inherited_mut().list_style_image =
+                    from.rare_inherited.list_style_image.clone();
+            }
+        }
         Width => set_box!(to, width, from.box_data.width.clone()),
         Height => set_box!(to, height, from.box_data.height.clone()),
         MinWidth => set_box!(to, min_width, from.box_data.min_width.clone()),

@@ -2,16 +2,16 @@
 //! (`LayoutIFrame`, whose content is its child frame's, laid out and
 //! painted on its own), `<canvas>` (`LayoutHTMLCanvas`, as big as its
 //! bitmap) and an outermost `<svg>` (`LayoutSVGRoot`, whose content is
-//! laid out by [`crate::svg`]). Layout doesn't load images; the renderer
-//! does, and
-//! answers [`Images`] with what it has.
+//! laid out by [`crate::svg`]); and the images of `content` and
+//! `list-style-image`, which generate a box of their own or replace an
+//! element. Layout doesn't load images; the renderer does.
 
 use computed_style::{
-    BoxSizing, ComputedStyle, LengthPercentage, LengthPercentageOrAuto, MaxSize, ObjectFit,
+    BackgroundImage, BoxSizing, ComputedStyle, Gradient, LengthPercentage, LengthPercentageOrAuto,
+    MaxSize, ObjectFit,
 };
 use std::sync::Arc;
 
-use gfx::NodeId;
 use gfx::{ImageData, RectF, Size, SizeF};
 
 use crate::svg::{SvgNaturalSize, SvgSource};
@@ -37,28 +37,19 @@ pub enum ImageState {
     Failed,
 }
 
-/// Where layout finds each image element's image.
-pub trait Images {
-    /// The image of `element`, or `None` if it has none to load (no `src`).
-    fn image(&self, element: NodeId) -> Option<ImageState>;
-}
-
-/// No images at all, for callers that load none.
-impl Images for () {
-    fn image(&self, _: NodeId) -> Option<ImageState> {
-        None
-    }
-}
-
 /// One replaced element's image, as the box tree keeps it.
 #[derive(Debug, Clone)]
 pub(crate) struct Replaced {
-    /// The image and its natural size, once loaded.
-    pub(crate) image: Option<(ImageData, Size)>,
+    /// The image, once loaded.
+    pub(crate) image: Option<ImageData>,
+    /// A gradient that stands for an image (Blink's `GradientGeneratedImage`):
+    /// it has no natural dimensions, nor a default size.
+    pub(crate) gradient: Option<Arc<Gradient>>,
     /// What it shows that isn't layout's.
     kind: Option<ReplacedKind>,
-    /// The natural size of a canvas, its bitmap's, or of a video, its pictures', in
-    /// CSS px.
+    /// The natural size of an image, of a canvas, its bitmap's, or of a video, its
+    /// pictures', in CSS px; of a marker's image, what it is as big as
+    /// ([`Replaced::marker`]).
     natural: Option<SizeF>,
     /// What it is sized as where it has no natural size (CSS's default
     /// object size): an iframe's 300×150. An image has none: without one
@@ -78,6 +69,8 @@ enum ReplacedKind {
     Canvas,
     Video,
     Control,
+    /// Generated content as big as the block it is in ([`Replaced::generated`]).
+    FillsBlock,
 }
 
 /// CSS's default object size (css-images 3, "default sizing algorithm").
@@ -85,15 +78,19 @@ const DEFAULT_OBJECT_SIZE: SizeF = SizeF::new(300.0, 150.0);
 
 impl Replaced {
     pub(crate) fn new(state: Option<ImageState>) -> Self {
-        let (image, svg_image) = match state {
-            Some(ImageState::Loaded { data, size }) => (Some((data, size)), None),
-            Some(ImageState::Svg { image, natural }) => (None, Some((image, natural))),
-            _ => (None, None),
+        let (image, natural, svg_image) = match state {
+            Some(ImageState::Loaded { data, size }) => {
+                let natural = SizeF::new(size.width as f32, size.height as f32);
+                (Some(data), Some(natural), None)
+            }
+            Some(ImageState::Svg { image, natural }) => (None, None, Some((image, natural))),
+            _ => (None, None, None),
         };
         Self {
             image,
+            gradient: None,
             kind: None,
-            natural: None,
+            natural,
             // An SVG image lacking a natural dimension takes the default
             // object size's there.
             default_size: svg_image.map(|_| DEFAULT_OBJECT_SIZE),
@@ -103,12 +100,102 @@ impl Replaced {
         }
     }
 
+    /// An `<image>` of CSS that is an element's whole `content`, as shown
+    /// at `device_scale_factor`: an `<img>`'s image, or a gradient, which
+    /// is as big as the style says, 0 on an axis it says nothing of.
+    pub(crate) fn styled(image: &BackgroundImage, device_scale_factor: f32) -> Self {
+        let none = Self::new(None);
+        // An `image-set()` with nothing to show has no size, as a gradient
+        // (Blink's `StyleImageSet`).
+        let Some((image, resolution)) = image.shown(device_scale_factor) else {
+            return none;
+        };
+        let url = match image {
+            BackgroundImage::Url(url) => url,
+            BackgroundImage::Gradient(gradient) => {
+                return Self {
+                    gradient: Some(gradient.clone()),
+                    ..none
+                };
+            }
+            BackgroundImage::None | BackgroundImage::Set(_) => return none,
+        };
+        debug_assert!(
+            url.image().is_some(),
+            "a shown style's image wasn't loaded: {}",
+            url.url
+        );
+        match url.loaded() {
+            None => none,
+            Some(gfx::Image::Raster(data, size)) => Self {
+                image: Some(data.clone()),
+                natural: Some(SizeF::new(
+                    size.width as f32 / resolution,
+                    size.height as f32 / resolution,
+                )),
+                ..none
+            },
+            Some(gfx::Image::Svg(image, natural)) => Self::new(Some(ImageState::Svg {
+                image: image.id(),
+                natural: SvgNaturalSize {
+                    width: natural.width.map(|width| width / resolution),
+                    height: natural.height.map(|height| height / resolution),
+                    ..*natural
+                },
+            })),
+        }
+    }
+
+    /// [`Replaced::styled`] in a pseudo-element: a gradient (what is made,
+    /// not loaded) is as big as the block it is in (Blink's `LayoutObject::
+    /// SetPseudoElementStyle` with `match_parent_size`).
+    pub(crate) fn generated(image: &BackgroundImage, device_scale_factor: f32) -> Self {
+        let made = !matches!(
+            image.shown(device_scale_factor),
+            Some((BackgroundImage::Url(_), _))
+        );
+        Self {
+            kind: made.then_some(ReplacedKind::FillsBlock),
+            ..Self::styled(image, device_scale_factor)
+        }
+    }
+
+    /// A list item's marker's image: what has no size of its own is as if
+    /// in a square of half the font's `ascent` (Blink's
+    /// `LayoutListMarkerImage`). One that is loading has none.
+    pub(crate) fn marker(image: &BackgroundImage, device_scale_factor: f32, ascent: f32) -> Self {
+        let mut this = Self::styled(image, device_scale_factor);
+        if let Some((BackgroundImage::Url(url), _)) = image.shown(device_scale_factor)
+            && url.loaded().is_none()
+        {
+            return this;
+        }
+        let side = ascent / 2.0;
+        let (width, height) = this.natural_dimensions();
+        let size = match (width, height, this.ratio()) {
+            (Some(width), Some(height), _) => SizeF::new(width, height),
+            (Some(width), None, Some(ratio)) => SizeF::new(width, width / ratio),
+            (None, Some(height), Some(ratio)) => SizeF::new(height * ratio, height),
+            (None, None, Some(ratio)) if ratio > 1.0 => SizeF::new(side, side / ratio),
+            (None, None, Some(ratio)) => SizeF::new(side * ratio, side),
+            (width, height, None) => SizeF::new(width.unwrap_or(side), height.unwrap_or(side)),
+        };
+        this.natural = Some(size);
+        this
+    }
+
+    /// Whether it is as big as the block it is in.
+    pub(crate) fn fills_block(&self) -> bool {
+        self.kind == Some(ReplacedKind::FillsBlock)
+    }
+
     /// A canvas whose bitmap is `width` × `height`: that is its natural
     /// size, and so its ratio (HTML's "intrinsic dimensions" of a canvas;
     /// none for a 0 on either axis, as for an image).
     pub(crate) fn canvas((width, height): (u32, u32)) -> Self {
         Self {
             image: None,
+            gradient: None,
             kind: Some(ReplacedKind::Canvas),
             natural: Some(SizeF::new(width as f32, height as f32)),
             default_size: None,
@@ -123,6 +210,7 @@ impl Replaced {
     pub(crate) fn video(size: Option<Size>) -> Self {
         Self {
             image: None,
+            gradient: None,
             kind: Some(ReplacedKind::Video),
             natural: size.map(|size| SizeF::new(size.width as f32, size.height as f32)),
             default_size: Some(DEFAULT_OBJECT_SIZE),
@@ -148,6 +236,7 @@ impl Replaced {
     pub(crate) fn iframe() -> Self {
         Self {
             image: None,
+            gradient: None,
             kind: None,
             natural: None,
             default_size: Some(DEFAULT_OBJECT_SIZE),
@@ -163,6 +252,7 @@ impl Replaced {
     pub(crate) fn control(content: SizeF) -> Self {
         Self {
             image: None,
+            gradient: None,
             kind: Some(ReplacedKind::Control),
             natural: None,
             default_size: Some(content),
@@ -181,6 +271,7 @@ impl Replaced {
     pub(crate) fn svg(source: SvgSource, natural: SvgNaturalSize) -> Self {
         Self {
             image: None,
+            gradient: None,
             kind: None,
             natural: None,
             default_size: Some(DEFAULT_OBJECT_SIZE),
@@ -208,15 +299,11 @@ impl Replaced {
 
     /// Its natural size, where it has one on both axes.
     pub(crate) fn natural_size(&self) -> Option<SizeF> {
-        let image = self
-            .image
-            .as_ref()
-            .map(|(_, size)| SizeF::new(size.width as f32, size.height as f32))
-            .or(self.natural);
-        let svg = self
-            .svg_dimensions()
-            .and_then(|n| Some(SizeF::new(n.width?, n.height?)));
-        image.or(svg)
+        let svg = || {
+            self.svg_dimensions()
+                .and_then(|n| Some(SizeF::new(n.width?, n.height?)))
+        };
+        self.natural.or_else(svg)
     }
 
     /// Its natural width and height, each where it has one.
@@ -825,13 +912,9 @@ mod tests {
 
     fn loaded(w: u32, h: u32) -> Replaced {
         Replaced {
-            image: Some((ImageData::new(&b""[..]), Size::new(w, h))),
-            kind: None,
-            natural: None,
-            default_size: None,
-            svg: None,
-            svg_natural: None,
-            svg_image: None,
+            image: Some(ImageData::new(&b""[..])),
+            natural: Some(SizeF::new(w as f32, h as f32)),
+            ..Replaced::new(None)
         }
     }
 

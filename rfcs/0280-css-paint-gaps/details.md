@@ -31,13 +31,35 @@
 
 ### 樣式的圖怎麼進到 `layout`（第 3 段）
 
-- **A. 用網址查圖的介面**（2026-12-29 的看法）：建 box tree 時傳進去，和 `paint` 的 `BackgroundImages` 同一份。圖只存一份；`layout` 的測試可以給假的。要多記「哪個元素在等哪張圖、等到了要重建還是只重畫」。
+- **C. 樣式指著圖**（2026-12-29 決定用這個）：`ImageUrl` 裡放一個 `OnceLock`，指向這份文件裡那個網址的圖；圖的結果（點陣圖、SVG、失敗）也是只寫一次的 `OnceLock`，還沒寫就是載入中。樣式平行算完之後，由 main thread 填。`layout` 和 `paint` 直接從樣式拿圖，兩邊都不用查網址，也不用 `unsafe` 和鎖。背景圖和邊框圖一起搬過來，只留一套；`FrameView` 還要記的是「同一個網址共用哪一張」和「哪些元素在等」。
+- **A. 用網址查圖的介面**（原本的看法）：建 box tree 時傳進去，和 `paint` 的 `BackgroundImages` 同一份。改動最小，但是現在的背景圖就是這樣做的，2026-12-29 查到兩個問題：
+  - **認錯圖**：`FrameImages` 照順序查每個 frame 的表。iframe 的 CSP 是 `img-src 'none'`、背景的網址和外層頁面的一樣時，iframe 也畫出那張圖；Chrome 不畫。
+  - **`data:` 網址很貴**：每次查都要把整個網址算一次 hash。6000 個小元素、每個 frame 都重算樣式和重畫，網址 1 KB 以下時每個 frame 16.7 ms（螢幕更新的上限），4 KB 是 33 ms，20 KB 是 67 ms；20 KB 時 main thread 六成以上的時間在算 hash。
 - **B. 圖的狀態存在 DOM 的元素上**：像 `<img>`，`layout` 不用改介面。但是 pseudo-element 沒有元素可以存，一個元素也可能有好幾張。
-- **C. `ComputedStyle` 指著圖**：Blink 的 `StyleImage` 就是這樣。`ComputedStyle` 是可以跨執行緒共用的不變資料，圖載入後要能改，得加鎖。
+
+其他瀏覽器（2026-12-29 看的原始碼）：Blink 的 `StyleImage`、WebKit 的 `StyleCachedImage`、Firefox 的 `LoadData` 都是 C；Servo 是 A（`resolved_images_cache`，用網址當 key，layout 是平行的所以有一個 `RwLock`）。Firefox 的樣式也是平行算的：worker 只算出網址，圖的請求等平行的部分結束後才由 main thread 寫進去（`nsIFrame::DidSetComputedStyle` 呼叫 `StartImageLoads`），不用鎖，靠 `unsafe impl Sync` 保證只有 main thread 會改；`OnceLock` 讓編譯器來保證。
+
+C 的代價：樣式不再是純粹的值（比較時不看那一格，和現在的 `referrer` 一樣）；沒有經過收集的樣式會畫不出圖，要在 debug build 檢查；`paint` 測試裡假的圖要改成填進樣式。圖還是留到文件結束，因為 DOM 的 list of available images 也拿著。
+
+圖到了的時候要重建多少，兩種做法一樣：`::before`、`::after` 和 marker 走 `PSEUDO_STYLES_CHANGED` 現在的路，只重新收集那個元素的內容，裡面的盒子留著；一般元素的 `content` 沒有子盒子，整個重建也不貴。`layout` 的 `Images` 這個 trait 沒有人用，C 可以把它刪掉。
 
 ### 圖載入前要不要佔位置（第 3 段）
 
-`content` 的圖沒來之前當 0×0，載好再重排，和 `<img>` 一樣【推論】。marker 的圖還沒來時，Chrome 已經用圖的 marker、不先畫圓點（`GeneratesMarkerImage` 把載入中也算有圖），留的位置是沒有自然大小時的那個方塊（ascent 的一半）【推論】。2026-12-29 的看法：都照 Chrome，開工時先問 Chrome 確認。
+2026-12-29 用 Chrome for Testing 160 量的（`20px/30px Arial`，圖是 40×20）：
+
+| | 載入中 | 載好 | 失敗 |
+| --- | --- | --- | --- |
+| `::before { content: url() }` | 寬 0 | 寬 40 | 寬 0，沒有破圖的圖示 |
+| `<div>`、`<span>` 的 `content: url()` | 0×0，子元素不顯示 | 40×20 | 0×0，子元素還是不顯示 |
+| `<img>` 的 `content: url()` | 0×0 | 40×20 | 16×16 的破圖圖示 |
+| 內側的 marker（連同後面的 7px） | 7px，不畫圓點 | 47px | 15px，變回圓點 |
+
+原本推論載入中的 marker 留 ascent 的一半，是錯的：留的是 0。都照 Chrome，除了破圖的圖示（machopo 的 `<img>` 也沒有，`docs/limitations.md`）。
+
+### `content` 和 `list-style-image` 收不收漸層（第 3 段）
+
+- **收**（2026-12-29 決定用這個）：Chrome 收；`paint` 已經會把漸層畫進一個矩形，多的只有大小怎麼算。
+- **不收**：宣告無效，marker 變回圓點。少一種盒子的內容，但是 `list-style-image` 的 WPT 有幾份用漸層。
 
 ### `skip-ink` 在哪裡算（第 4 段）
 
@@ -90,8 +112,32 @@ A 還沒解決的一種組合：同一個元素有 `background-clip: text` 又�
 - 沒有自然大小時，邊長是字型 ascent 的一半。
 - 外側的 marker 離內容 7px，內側的後面空 7px；`::marker` 自己寫了 `content` 就沒有這個間隔。
 - `list-style-type: none` 時圖還是會顯示。
+- 只有寬的 SVG 照那個寬；只有比例的和漸層一樣用 ascent 的一半。
 
-**`content`**：一般元素只有在 `content` 剛好是一張圖時才被取代，其他的值沒有作用。
+第 3 段做的時候再量的（2026-12-29，Chrome for Testing 160，`20px/30px Arial`，圖是 40×20）：
+
+- 內側的 marker 連同間隔是 47（40 + 7），漸層是 16；`::marker { content: url() }` 只有 40。`::marker { content: none }` 時連 `list-style-image` 也不顯示。
+- `::marker { font-size: 40px }` 的漸層照 `::marker` 的字型算：連同間隔 25，`<li>` 高 37。
+- 外側的圖比第一行高時，把第一行往下推，基線還是對齊：10×60 的圖讓 `<li>` 高 68。空的 `<li>` 也是 68。內容是 block 或 flex 的 `<li>` 也推（Blink 的 `UnpositionedListMarker::AddToBox`），第一行旁邊的 float 一起往下。
+- `list-style: none` 加上失敗的圖，間隔也沒有（0）；`image-set()` 沒有能用的選項時和漸層一樣是 16。
+- 7px 不乘 device scale factor：2x 時是 3.5 CSS px。machopo 一律 7 CSS px，字和圖的比例才不會跟著螢幕變。
+- `list-style` 裡有圖又有兩個 `none`，或是有圖、有 type 又有 `none`，整條無效。
+
+**`content`**（2026-12-29 用 Chrome for Testing 160 量的）
+
+- 一般元素只有在 `content` 剛好是一張圖（可以有替代文字）時才被取代，其他的值沒有作用。取代後不產生 `::before`、`::after`。
+- `display: contents` 的不取代。`<input>`、`<textarea>`、`<select>`、`<button>`、`<progress>`、`<canvas>`、`<iframe>`、`<svg>`、`<object>` 也不取代；`<img>`、`<video>`、`<br>`、`<table>` 會。
+- 漸層在 `::before` 裡是外框的 100%×100%，在一般元素上沒寫大小就是 0×0。沒有大小的 SVG 是 300×150。
+  - 一般元素只寫寬 50 是 50×0，只寫高是 0×50：沒有自然大小，也沒有比例。
+  - `::before` 的漸層在寬 100、高度自動的盒子裡是 100×0，在 100×60 裡是 100×60。
+- 量過會被取代的標籤：`<details>`、`<summary>`、`<hr>`、`<li>`、`<legend>`、`<label>`、`<marquee>`、`<menu>`、`<p>`、`<h1>`、`<ruby>`、`<rt>`、`<map>`、`<picture>`、`<q>`、`<dialog>`、`<option>`、`<img>`、`<video>`、`<br>`、`<table>`、`<html>`、`<body>`。不會的除了上一條，還有 `<audio>`、`<meter>`、`<fieldset>`、`<embed>`、`<wbr>`、`<area>`、`<slot>`。
+- 被取代的元素不管 `display` 是什麼都是那張圖的盒子：`list-item` 沒有 marker，`table-cell` 不是 cell。
+- `image-set()` 的圖照它的解析度縮小。
+
+**什麼時候下載**（同上量的）
+
+- `::before` 沒有 `content` 或是 `display: none` 時，它的背景圖不下載；沒有打開的 `<dialog>` 的 `::backdrop` 也是。`content: none` 的卻會下載。
+- `list-style-image` 設在哪個元素上都下載，不管是不是清單；`content` 有好幾項而沒有作用時也是。
 
 **`text-decoration-skip-ink`**
 
@@ -140,6 +186,22 @@ A 還沒解決的一種組合：同一個元素有 `background-clip: text` 又�
 | `conic` | 23 | 3 | `sibling-index()` 1、`filter()` 圖片 2 |
 | `image-rendering` | 3 | 3 | `smooth` 和 `high-quality`（Chrome 也沒有）2、Typed OM 1 |
 | `kind-of-widget-fallback-*-border-image-*` | 91 | 0 | |
+
+第 3 段開始前跑的（2026-12-29，`6068e5a5`），檔名對得上的，加上內容用到 `content` 或 `list-style` 的圖的：
+
+| 哪些 | 過 | 沒過 | 沒過的是什麼 |
+| --- | --- | --- | --- |
+| 檔名有 `list-style-image` | 23 | 6 | 解析和插值沒有圖；另外有 Typed OM 和 `zoom` |
+| 檔名有 `element-replacement` | 5 | 11 | 一般元素的 `content` 沒有作用 |
+| 其他目錄裡用到的 | 15 | 26 | 大多是 `::before`、`::after` 和 marker 的圖沒有畫 |
+
+做完後（2026-12-29）：
+
+| 哪些 | 過 | 沒過 | 沒過的是什麼 |
+| --- | --- | --- | --- |
+| 檔名有 `list-style-image` | 24 | 5 | 插值（沒寫 `allow-discrete` 的 transition）、Typed OM、`zoom`、`image-orientation`、空的 list item 旁邊有 float |
+| 檔名有 `element-replacement` | 16 | 0 | |
+| 其他目錄裡用到的 | 25 | 16 | `open-quote` 4、直書 4、`filter()` 圖片 2、`image-orientation` 1、`@function` 1、捲動的 pseudo-element 1、marker 3（不是 list item 的 `::marker`、`::before::marker`、和旁邊的字分開 shape） |
 
 ## 參考資料
 

@@ -48,11 +48,7 @@ struct Selected(
     std::cell::Cell<Option<paint::Caret>>,
 );
 
-impl paint::BackgroundImages for Selected {
-    fn image(&self, _: &str) -> Option<(ImageData, Size)> {
-        None
-    }
-
+impl paint::PaintImages for Selected {
     fn selection(&self, text: NodeId) -> Option<paint::TextSelection> {
         self.0.borrow().get(&text).cloned()
     }
@@ -466,6 +462,26 @@ fn an_image_that_arrives_is_painted() {
     let image = dom::Image::Raster(ImageData::new(&b""[..]), Size::new(20, 20));
     let painted = page.image_arrives(image);
     assert!(painted.repainted().contains(&Some(id)));
+}
+
+/// Another gradient as an image, its box as big as before, is painted: in
+/// a pseudo-element, in a marker, and in place of an element.
+#[test]
+fn another_gradient_as_an_image_is_painted() {
+    let mut page = Page::new(
+        "<style>#b::before { content: var(--g); display: block; height: 20px }
+           #l { display: list-item; list-style: inside var(--g) } #e { content: var(--g); height: 20px; width: 20px }
+         </style><div id=b></div><div id=l></div><div id=e></div>",
+    );
+    for id in ["b", "l", "e"] {
+        let red = page.set_style(id, "--g: linear-gradient(red, blue)");
+        let green = page.set_style(id, "--g: linear-gradient(green, blue)");
+        let node = page.id(id);
+        assert!(green.repainted().contains(&Some(node)), "{id}");
+        assert_ne!(red.artifact.items, green.artifact.items, "{id}");
+        // Nor painted again as nothing changes.
+        assert!(page.paint().repainted().is_empty(), "{id}");
+    }
 }
 
 /// So does an SVG image's, which the fragment has apart from a bitmap

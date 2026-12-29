@@ -34,7 +34,7 @@ fn paint_html_at(html: &str, dsf: f32) -> Painted {
 }
 
 /// `html` painted on `dsf` device pixels per CSS px, with `images`.
-fn paint_html_with(html: &str, dsf: f32, images: &dyn paint::BackgroundImages) -> Painted {
+fn paint_html_with(html: &str, dsf: f32, images: &dyn paint::PaintImages) -> Painted {
     let (view, ids) = page::lay_out(html, VIEWPORT);
     let pre = paint::pre_paint(&view, &Default::default(), dsf);
     let artifact = paint::paint(&view, &pre, layout::document_size(&view), images);
@@ -659,11 +659,7 @@ fn a_scroller_is_a_layer_under_rounded_clips() {
 /// Every canvas shows a 1×1 snapshot.
 struct Snapshots;
 
-impl paint::BackgroundImages for Snapshots {
-    fn image(&self, _: &str) -> Option<(gfx::ImageData, gfx::Size)> {
-        None
-    }
-
+impl paint::PaintImages for Snapshots {
     fn canvas(&self, _: NodeId) -> Option<gfx::ImageData> {
         Some(gfx::ImageData::decoded(gfx::Size::new(1, 1), vec![0; 4]))
     }
@@ -1389,11 +1385,7 @@ fn an_effects_group_is_around_its_layers_clips() {
 
 struct RemoteFrames(gfx::NodeIdHashMap<paint::RemoteFramePaint>);
 
-impl paint::BackgroundImages for RemoteFrames {
-    fn image(&self, _url: &str) -> Option<(gfx::ImageData, gfx::Size)> {
-        None
-    }
-
+impl paint::PaintImages for RemoteFrames {
     fn remote_frame(&self, element: gfx::NodeId) -> Option<paint::RemoteFramePaint> {
         self.0.get(&element).copied()
     }
@@ -2686,11 +2678,7 @@ fn preserve_3d_layerizes_distinct_planes_merges_coplanar_and_flattens_nested_3d(
 /// Those that would have something that shows their pictures, if they were videos.
 struct Shown(Vec<gfx::NodeId>);
 
-impl paint::BackgroundImages for Shown {
-    fn image(&self, _url: &str) -> Option<(gfx::ImageData, gfx::Size)> {
-        None
-    }
-
+impl paint::PaintImages for Shown {
     fn video(&self, element: gfx::NodeId) -> bool {
         self.0.contains(&element)
     }

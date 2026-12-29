@@ -18,9 +18,10 @@ use crate::animation::{
     playback_direction_name, seconds_to_css, transition_behavior_name, transition_property_to_css,
 };
 use crate::background::{
-    attachments_to_css, boxes_to_css, clips_to_css, images_to_css, position_components_to_css,
-    repeats_to_css, sizes_to_css,
+    attachments_to_css, boxes_to_css, clips_to_css, image_to_css, images_to_css,
+    position_components_to_css, repeats_to_css, sizes_to_css,
 };
+use crate::content::content_to_css;
 use crate::font::font_family_to_css;
 use crate::grid::{
     auto_flow_to_css, grid_line_to_css, template_areas_to_css, track_list_to_css,
@@ -31,11 +32,11 @@ use crate::property_registry::{PropertyRegistry, resolve_computed_custom_value_c
 use crate::property_set::{CssPropertyValueSet, is_custom_property_name};
 use crate::serialize::{
     border_collapse_name, border_style_name, box_sizing_name, caption_side_name, clear_name,
-    color_scheme_to_css, content, content_alignment_name, counter_changes, counter_reset,
-    direction_name, display_name, empty_cells_name, fill_rule_name, flex_direction_name,
-    flex_wrap_name, float_name, font_smoothing_name, font_style_name, forced_color_adjust_name,
-    hyphens_name, image_rendering_name, item_alignment_name, list_style_position_name,
-    list_style_type, outline_style_name, overflow_anchor_name, overflow_wrap_name, percent_to_css,
+    color_scheme_to_css, content_alignment_name, counter_changes, counter_reset, direction_name,
+    display_name, empty_cells_name, fill_rule_name, flex_direction_name, flex_wrap_name,
+    float_name, font_smoothing_name, font_style_name, forced_color_adjust_name, hyphens_name,
+    image_rendering_name, item_alignment_name, list_style_position_name, list_style_type,
+    outline_style_name, overflow_anchor_name, overflow_wrap_name, percent_to_css,
     pointer_events_name, position_name, resize_name, scroll_behavior_name, stroke_linecap_name,
     stroke_linejoin_name, table_layout_name, text_align_name, text_decoration_line_to_css,
     text_overflow_name, text_rendering_name, text_transform_name, text_wrap_mode_name,
@@ -644,7 +645,7 @@ fn longhand_to_css(style: &ComputedStyle, id: LonghandId, dest: &mut String) {
         Position => dest.push_str(position_name(style.position)),
         Float => dest.push_str(float_name(style.float)),
         Clear => dest.push_str(clear_name(style.clear)),
-        Content => content(&style.rare.content, dest),
+        Content => content_to_css(Some(style), &style.rare.content, dest),
         CounterReset => counter_reset(&style.rare.counter_reset, dest),
         CounterIncrement => counter_changes(&style.rare.counter_increment, dest),
         CounterSet => counter_changes(&style.rare.counter_set, dest),
@@ -652,7 +653,9 @@ fn longhand_to_css(style: &ComputedStyle, id: LonghandId, dest: &mut String) {
         ListStylePosition => dest.push_str(list_style_position_name(
             style.rare_inherited.list_style_position,
         )),
-        ListStyleImage => dest.push_str("none"),
+        ListStyleImage => {
+            image_to_css(Some(style), &style.rare_inherited.list_style_image, dest);
+        }
         // The computed value; Chrome's resolved value for a positioned box
         // is the used offset, which needs the box.
         Top => auto_or(&style.surround.inset.top, dest),

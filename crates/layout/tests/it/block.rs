@@ -507,7 +507,15 @@ fn building_clears_the_layout_tree_flags() {
         })
     };
     assert!(flagged(&dom) > 0, "the parser's insertions flag them");
-    dom.read(|cx| BoxTree::build(cx, &token, document.get(cx.gc), &mut TextContext::new(true)));
+    dom.read(|cx| {
+        BoxTree::build(
+            cx,
+            &token,
+            document.get(cx.gc),
+            &mut TextContext::new(true),
+            1.0,
+        )
+    });
     assert_eq!(flagged(&dom), 0);
 }
 

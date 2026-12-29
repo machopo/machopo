@@ -17,6 +17,7 @@
 )]
 
 mod element_box;
+mod image;
 mod node_id;
 mod path_hit;
 mod path_measure;
@@ -39,6 +40,7 @@ pub use crate::element_box::{
     BlockBox, CaretAffinity, ElementBox, ScrollAlignment, ScrollBehaviorOption,
     ScrollIntoViewParams, Viewport,
 };
+pub use crate::image::{Image, SvgImageRef, SvgImageWatch};
 pub use crate::node_id::{NodeId, NodeIdHashMap, NodeIdHashSet};
 pub use crate::path_hit::{LineCap, LineJoin, StrokeStyle};
 pub use crate::svg::{SvgGeometry, SvgTextChar};

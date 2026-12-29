@@ -150,9 +150,9 @@ fn is_html_space(c: char) -> bool {
     matches!(c, ' ' | '\t' | '\n' | '\r' | '\x0c')
 }
 
-/// An anonymous table box's style: `display`, inheriting from `parent`
+/// An anonymous box's style: `display`, inheriting from `parent`
 /// (Blink's `ComputedStyle::CreateAnonymousStyleWithDisplay`).
-fn anonymous_style(parent: &ComputedStyle, display: Display) -> Arc<ComputedStyle> {
+pub(crate) fn anonymous_style(parent: &ComputedStyle, display: Display) -> Arc<ComputedStyle> {
     Arc::new(ComputedStyle {
         display,
         original_display: display,

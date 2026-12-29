@@ -1039,6 +1039,15 @@ impl InlineContent {
         }
     }
 
+    /// A list item's outside marker reaches `ascent` above its baseline,
+    /// which is the first line's: the line goes down for one that is taller.
+    pub(crate) fn set_marker_ascent(&mut self, ascent: Option<f32>) {
+        if ascent != self.layout.marker_ascent {
+            self.layout.marker_ascent = ascent;
+            self.broken = None;
+        }
+    }
+
     /// The containing block's height for percentages, if definite.
     pub(crate) fn height(&self) -> Option<f32> {
         self.height

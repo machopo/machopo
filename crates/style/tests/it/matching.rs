@@ -455,16 +455,17 @@ fn a_list_items_marker_has_a_style() {
     );
     assert_eq!(
         b.rare.content,
-        computed_style::Content::Items(
-            [
+        computed_style::Content::Items {
+            items: [
                 computed_style::ContentItem::String("x".into()),
                 computed_style::ContentItem::Attr {
                     name: "data-x".into(),
                     value: "y".into()
                 }
             ]
-            .into()
-        )
+            .into(),
+            alt: [].into()
+        }
     );
     assert!(marker("div").is_none());
     let query = SelectorQuery::parse("li::marker").expect("a valid selector");

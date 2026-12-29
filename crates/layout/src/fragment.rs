@@ -4,7 +4,7 @@
 use std::fmt::Write;
 use std::sync::Arc;
 
-use computed_style::{BorderStyle, ComputedStyle, PseudoId, Sides};
+use computed_style::{BorderStyle, ComputedStyle, Gradient, PseudoId, Sides};
 use gfx::NodeId;
 use gfx::{Color, FontData, ImageData, PointF, RectF, SizeF};
 use smallvec::SmallVec;
@@ -67,6 +67,9 @@ pub struct BoxFragment {
     /// A replaced element's image, drawn into its content box; `None` for
     /// other boxes, and while the image is loading or broken.
     pub image: Option<ImageData>,
+    /// A gradient drawn into its content box: `content`'s, or a marker's
+    /// `list-style-image`'s.
+    pub gradient: Option<Arc<Gradient>>,
     /// A canvas's box (Blink's `LayoutHTMLCanvas`): paint draws its 2D
     /// context's bitmap in its content box, which the canvas, not layout,
     /// has.
@@ -1259,6 +1262,10 @@ pub enum BoxRole {
     /// the stacking context around. Nothing in it comes over what is over
     /// the video.
     MediaControls,
+    /// An image in what a pseudo-element's `content` generates, or in a
+    /// marker (Blink's anonymous `LayoutImage`): it is hit as its node, like
+    /// that pseudo-element's box, which it isn't.
+    GeneratedImage,
     Other,
 }
 

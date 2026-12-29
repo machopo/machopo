@@ -5,7 +5,7 @@
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 
-use gfx::{ImageData, NodeId, RectF, Size, SizeF};
+use gfx::{NodeId, RectF, SizeF};
 use layout::BoxFragment;
 
 use crate::page::Page;
@@ -227,11 +227,7 @@ fn an_empty_item_is_not_checked() {
 #[test]
 fn a_caret_is_not_checked() {
     struct Caret(paint::Caret);
-    impl paint::BackgroundImages for Caret {
-        fn image(&self, _: &str) -> Option<(ImageData, Size)> {
-            None
-        }
-
+    impl paint::PaintImages for Caret {
         fn caret(&self) -> Option<paint::Caret> {
             Some(self.0)
         }

@@ -5,6 +5,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use computed_style::StyleImage;
 use dom::{
     Cx, Dom, ListenerFlags, LocalToken, NodeKind, NodeRef, NodeRoot, ShadowRootMode, TargetRef,
     names,
@@ -26,6 +27,8 @@ pub struct Page {
     engine: StyleEngine,
     pub text: TextContext,
     pub tree: BoxTree,
+    /// The images its styles show that are loading.
+    loading: Vec<Arc<StyleImage>>,
 }
 
 impl Page {
@@ -52,7 +55,7 @@ impl Page {
             .clone();
         dom.mutate(|cx| setup(cx, document.get(cx.gc)));
         let mut engine = StyleEngine::new();
-        let tree = style_and_build(&mut dom, &mut engine, &document, &mut text);
+        let (tree, loading) = style_and_build(&mut dom, &mut engine, &document, &mut text);
         Self {
             document,
             frames: Vec::new(),
@@ -60,6 +63,7 @@ impl Page {
             engine,
             text,
             tree,
+            loading,
         }
     }
 
@@ -95,11 +99,19 @@ impl Page {
             engine,
             text,
             tree,
+            loading,
             ..
         } = self;
         let mut token = LocalToken::new();
-        style(dom, &mut token, engine, document, Some(text));
+        loading.extend(style(dom, &mut token, engine, document, Some(text)));
         dom.read(|cx| tree.update(cx, &token, document.get(cx.gc), text))
+    }
+
+    /// The images that were loading come, each 20x10.
+    pub fn load_images(&mut self) {
+        for image in self.loading.drain(..) {
+            image.settle(raster_image(20, 10));
+        }
     }
 
     /// The box tree laid out in `viewport`.
@@ -136,7 +148,7 @@ impl Page {
         self.dom.mutate(|cx| setup(cx, document.get(cx.gc)));
         // One a document, as the renderer's frames have.
         let mut engine = StyleEngine::new();
-        let tree = style_and_build(&mut self.dom, &mut engine, &document, &mut self.text);
+        let (tree, _) = style_and_build(&mut self.dom, &mut engine, &document, &mut self.text);
         let id = self.dom.read(|cx| cx.node_id(document.get(cx.gc)));
         self.frames.push(document);
         (tree, id)
@@ -255,10 +267,11 @@ fn style_and_build(
     engine: &mut StyleEngine,
     document: &NodeRoot,
     text: &mut TextContext,
-) -> BoxTree {
+) -> (BoxTree, Vec<Arc<StyleImage>>) {
     let mut token = LocalToken::new();
-    style(dom, &mut token, engine, document, Some(text));
-    dom.read(|cx| BoxTree::build(cx, &token, document.get(cx.gc), text))
+    let loading = style(dom, &mut token, engine, document, Some(text));
+    let tree = dom.read(|cx| BoxTree::build(cx, &token, document.get(cx.gc), text, 1.0));
+    (tree, loading)
 }
 
 fn style(
@@ -267,7 +280,7 @@ fn style(
     engine: &mut StyleEngine,
     document: &NodeRoot,
     text: Option<&mut TextContext>,
-) {
+) -> Vec<Arc<StyleImage>> {
     dom.mutate(|cx| {
         cx.update_use_trees();
         engine.recalc_style(
@@ -277,6 +290,46 @@ fn style(
             text.map(|t| t as &mut dyn style::FontMetricsProvider),
         );
     });
+    // The images the styles show, as the renderer's frame sets them.
+    let mut loading = Vec::new();
+    for style::StyledImage { url, .. } in engine.take_images() {
+        let image = Arc::new(StyleImage::default());
+        url.set_image(&image);
+        match image_at(&url.url) {
+            Some(settled) => image.settle(settled),
+            None => loading.push(image),
+        }
+    }
+    loading
+}
+
+/// The number of the SVG image at `a.svg` (`image_at`).
+pub const SVG_IMAGE: u64 = 7;
+
+/// What became of the image that styles show by `url`: `loading.png` is
+/// loading, `failed.png` failed, `square.png` is 30x30, `a.svg` is
+/// [`SVG_IMAGE`], 15x15, and any other of `http://t/` is 20x10.
+fn image_at(url: &str) -> Option<Option<gfx::Image>> {
+    match url.strip_prefix("http://t/")? {
+        "loading.png" => None,
+        "failed.png" => Some(None),
+        "square.png" => Some(raster_image(30, 30)),
+        "a.svg" => {
+            let natural = layout::SvgNaturalSize {
+                width: Some(15.0),
+                height: Some(15.0),
+                ratio: None,
+            };
+            let image = gfx::SvgImageRef::new(SVG_IMAGE);
+            Some(Some(gfx::Image::Svg(image, natural)))
+        }
+        _ => Some(raster_image(20, 10)),
+    }
+}
+
+fn raster_image(width: u32, height: u32) -> Option<gfx::Image> {
+    let size = gfx::Size::new(width, height);
+    Some(gfx::Image::Raster(gfx::ImageData::new(&b""[..]), size))
 }
 
 /// `node` and its descendants in tree order, into the shadow trees

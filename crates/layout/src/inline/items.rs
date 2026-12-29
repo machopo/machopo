@@ -69,6 +69,18 @@ impl VerticalAlign {
     pub(crate) fn is_line_relative(self) -> bool {
         matches!(self, Self::Top | Self::Bottom)
     }
+
+    /// Whether only a line tells how far it moves an inline element: by the
+    /// line's height, or by the element's own, which is that of all it has
+    /// on the line (as Blink's `InlineBoxState::metrics`; CSS 2 has it the
+    /// element's `line-height` alone).
+    #[inline]
+    pub(crate) fn is_line_dependent(self) -> bool {
+        match self {
+            Self::Top | Self::Bottom | Self::Middle | Self::TextTop | Self::TextBottom => true,
+            Self::Baseline | Self::Sub | Self::Super | Self::Length(_) => false,
+        }
+    }
 }
 
 /// Resolved CSS `line-height` for a span.

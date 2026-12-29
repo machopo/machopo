@@ -135,8 +135,8 @@ use inline::{
     relative_offset,
 };
 pub use platform_fonts::{PlatformFont, platform_fonts};
+pub use replaced::ImageState;
 use replaced::Replaced;
-pub use replaced::{ImageState, Images};
 pub use scroll_anchor::{
     ScrollAnchorNode, find_scroll_anchor, scroll_anchor_offset,
     scroll_anchor_offset_walked_for_testing, scroll_containers_in_tree_order,
@@ -215,6 +215,12 @@ pub struct BoxTree {
     lists: list_items::ListOrdinals,
     /// The text each list item's marker shows, as it was built.
     marker_texts: NodeIdHashMap<Arc<str>>,
+    /// The device scale factor an `image-set()` picks its image by, whether
+    /// a box shows such an image, and whether they are to be made again for
+    /// another factor (`BoxTree::set_device_scale_factor`).
+    device_scale_factor: f32,
+    shows_image_set: bool,
+    rescaled: bool,
     /// How many times an update worked the counters out again (for
     /// tests).
     counter_passes: usize,
@@ -829,6 +835,7 @@ fn rare_inherited_layout_equal(
     let computed_style::RareInherited {
         list_style_type,
         list_style_position,
+        list_style_image,
         letter_spacing,
         word_spacing,
         tab_size,
@@ -863,6 +870,7 @@ fn rare_inherited_layout_equal(
     } = old;
     *list_style_type == new.list_style_type
         && *list_style_position == new.list_style_position
+        && *list_style_image == new.list_style_image
         && *letter_spacing == new.letter_spacing
         && *word_spacing == new.word_spacing
         && *tab_size == new.tab_size
@@ -1067,6 +1075,10 @@ impl StyleDifference {
                 matches!(style.rare.clip_path, computed_style::ClipPath::Url(_))
             };
             if (url(old) || url(new)) && old.rare.clip_path != new.rare.clip_path {
+                return Self::Reattach;
+            }
+            // An image that replaces an element, or did.
+            if old.rare.content.only_image() != new.rare.content.only_image() {
                 return Self::Reattach;
             }
         }
@@ -1277,6 +1289,17 @@ enum Child {
 }
 
 impl BoxTree {
+    /// The device scale factor that an `image-set()` picks its image by from
+    /// now on: whether the boxes are to be made again for it, by the next
+    /// [`BoxTree::update`].
+    pub fn set_device_scale_factor(&mut self, device_scale_factor: f32) -> bool {
+        if device_scale_factor != self.device_scale_factor {
+            self.device_scale_factor = device_scale_factor;
+            self.rescaled |= self.shows_image_set;
+        }
+        self.rescaled
+    }
+
     /// What the style changes since last taken mean for scroll anchoring.
     pub fn take_scroll_anchoring_changes(&mut self) -> ScrollAnchoringChanges {
         std::mem::take(&mut self.scroll_anchoring)
@@ -1311,6 +1334,9 @@ impl BoxTree {
             counters: counters::Counters::default(),
             lists: list_items::ListOrdinals::default(),
             marker_texts: NodeIdHashMap::default(),
+            device_scale_factor: 1.0,
+            shows_image_set: false,
+            rescaled: false,
             counter_passes: 0,
             measuring_width: false,
             scroll_anchoring: ScrollAnchoringChanges::default(),
@@ -2048,10 +2074,8 @@ impl BoxTree {
             layout_box: u32::try_from(usize::from(id)).unwrap_or(u32::MAX),
             role: b.role,
             floating,
-            image: b
-                .replaced
-                .as_ref()
-                .and_then(|r| r.image.as_ref().map(|(data, _)| data.clone())),
+            image: b.replaced.as_ref().and_then(|r| r.image.clone()),
+            gradient: b.replaced.as_ref().and_then(|r| r.gradient.clone()),
             canvas: b
                 .replaced
                 .as_ref()
@@ -2654,14 +2678,22 @@ trait LayoutOps: LayoutDriver + Sized {
         ) {
             self.tree_mut().order_children(index);
         }
-        let marker_height = match self.tree().boxes[index].marker {
-            Some(marker) => {
-                self.lay_out(marker, AvailableSpace::MaxContent, None)
-                    .margin_box
-                    .height
+        let mut marker_height = 0.0;
+        if let Some(marker) = self.tree().boxes[index].marker {
+            let laid_out = self.lay_out(marker, AvailableSpace::MaxContent, None);
+            marker_height = laid_out.margin_box.height;
+            // An image may be taller than the first line, which goes down
+            // for it (Blink's `UnpositionedListMarker::AddToBox`). Not for a
+            // symbol, which Blink draws itself: here it is a glyph of
+            // whichever font has it, as tall as that is.
+            let shows_image = !self.tree().boxes[usize::from(marker)].children.is_empty();
+            let ascent = laid_out.baseline.filter(|_| shows_image);
+            if let Some(inline) = &mut self.tree_mut().boxes[index].inline {
+                inline.set_marker_ascent(ascent);
             }
-            None => 0.0,
-        };
+        } else if let Some(inline) = &mut self.tree_mut().boxes[index].inline {
+            inline.set_marker_ascent(None);
+        }
         let mut output = if table::TablePart::of(self.tree().boxes[index].style.display)
             == Some(table::TablePart::Table)
         {
@@ -5495,7 +5527,12 @@ macro_rules! impl_layout_driver_traits {
                 };
                 self.tree_mut().boxes[index].oof_candidates = OofCandidates::NONE;
                 if let Some(replaced) = &self.tree().boxes[index].replaced {
-                    let border_box = edge.outset(replaced.content_size(&style, width), false);
+                    let content = if replaced.fills_block() {
+                        SizeF::new(width.unwrap_or(0.0), height.unwrap_or(0.0))
+                    } else {
+                        replaced.content_size(&style, width)
+                    };
+                    let border_box = edge.outset(content, false);
                     self.tree_mut().set_atomic_layout(index, border_box, &edge);
                     if !self.tree().boxes[index].children.is_empty() {
                         let size = taffy::Size {
@@ -6205,6 +6242,7 @@ mod reach_tests {
             lines: Vec::new(),
             inline_lines: Default::default(),
             image: None,
+            gradient: None,
             canvas: false,
             video: false,
             svg: None,

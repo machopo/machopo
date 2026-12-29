@@ -1328,7 +1328,7 @@ fn standalone_root_svg_fills_viewport_height() {
         let mut text = layout::TextContext::new(true);
         let mut tree = dom.read(|cx| {
             let doc = document.get(cx.gc);
-            layout::BoxTree::build(cx, &token, doc, &mut text)
+            layout::BoxTree::build(cx, &token, doc, &mut text, 1.0)
         });
         let view = tree.layout(viewport, &mut text);
         let root_id = dom.read(|cx| {

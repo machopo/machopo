@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use base::numerics::clamp_floor;
 use computed_style::{
-    BackgroundImage, ComputedCustomValue, ComputedStyle, CustomTransformOp, GradientItem, ImageUrl,
+    BackgroundImage, ComputedCustomValue, ComputedStyle, CustomTransformOp, GradientItem,
     LengthPercentage as ComputedLengthPercentage, StyleColor, TypedCustomValue, VariableValue,
 };
 use cssparser::{
@@ -444,12 +444,7 @@ impl SpecifiedCustomAtom {
                 ComputedCustomValue::Image(computed)
             }
             Self::Url(url) => {
-                let computed = ImageUrl {
-                    url: url.computed(),
-                    referrer: url.referrer().cloned(),
-                    referrer_policy: url.referrer_policy(),
-                    origin_clean: url.origin_clean(),
-                };
+                let computed = url.image_at(url.computed());
                 url_to_css(&computed.url, css);
                 ComputedCustomValue::Url(computed)
             }
