@@ -4,6 +4,7 @@
 use crate::current::Current;
 #[cfg(windows)]
 use crate::d3d11::Mark;
+use crate::gl;
 
 /// What a context asked for till a time: whether the GPU did it all is seen without waiting,
 /// whatever context is drawn with by then, or if its own is gone.
@@ -20,6 +21,11 @@ impl Current<'_> {
             self.flush();
         } else {
             self.finish();
+        }
+        // ANGLE flushes nothing of a context that is lost. Vulkan's was told of the mark as it
+        // was made, but Metal's is never told, and would never be done.
+        if cfg!(target_os = "macos") && self.get_graphics_reset_status() != gl::GL_NO_ERROR {
+            return Fence(None);
         }
         Fence(mark)
     }
