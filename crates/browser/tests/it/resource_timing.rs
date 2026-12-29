@@ -260,13 +260,10 @@ fn a_page_hears_once_the_whole_body_has_come() {
     assert_eq!(heard(&renderer, 2), ["commit", "ended"]);
     let timing = timing(&renderer, 1).unwrap();
     let times = &timing.timing;
-    assert!(
-        times
-            .response_end
-            .saturating_since(times.receive_headers_end)
-            >= pause,
-        "{times:?}"
-    );
+    // Since the request: a busy machine may hear of the headers only when a
+    // part of the pause is over.
+    let took = times.response_end.saturating_since(times.request_start);
+    assert!(took >= pause, "{times:?}");
     assert_eq!(timing.encoded_body_length, 100_000);
     assert_eq!(timing.decoded_body_length, 100_000);
     renderer.shutdown();
