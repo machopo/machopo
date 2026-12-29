@@ -246,9 +246,12 @@ subjectKeyIdentifier = hash
         with self.lock:
             if host not in self.contexts:
                 name = f"host-{len(self.contexts)}"
+                # macOS takes a certificate for a server's only if it says
+                # that it is one (extendedKeyUsage).
                 (self.folder / f"{name}.cnf").write_text(
                     f"subjectAltName = DNS:{host}\nbasicConstraints = critical, CA:FALSE\n"
-                    "authorityKeyIdentifier = keyid\n", encoding="utf-8", newline="\n")
+                    "extendedKeyUsage = serverAuth\nauthorityKeyIdentifier = keyid\n",
+                    encoding="utf-8", newline="\n")
                 self._run("x509", "-req", "-sha256", "-days", "3", "-in", "host.csr", "-CA", "root.pem", "-CAkey",
                           "root.key", "-set_serial", str(len(self.contexts) + 2), "-extfile", f"{name}.cnf",
                           "-out", f"{name}.pem")

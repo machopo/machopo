@@ -1754,9 +1754,9 @@ DOC_GLOBS = [
 # `../third_party` (each project its own repository); its `README.machopo.md`
 # files follow the same rules.
 THIRD_PARTY = ROOT.parent / "third_party"
-# Built there by `ci.py v8`: never in a fresh checkout, so
-# the docs may name it although it isn't there.
-V8_ARTIFACTS = THIRD_PARTY / "rusty_v8_artifacts"
+# Made there by our tools (`ci.py v8`, `bench.py raster --record`): never in
+# a fresh checkout, so the docs may name them although they aren't there.
+MADE_HERE = ("rusty_v8_artifacts", "recorded_pages")
 # Our forks Cargo fetches as git dependencies: `ci.py fork` checks one out
 # there only to work on it, so the docs may name paths in one that isn't.
 FORK_CHECKOUTS = ("rusty_v8", "taffy", "vello", "wasmtime")
@@ -1917,9 +1917,10 @@ def path_exists(token: str, doc: Path) -> bool:
         bases.append(doc.parent)
     for base in bases:
         candidate = base / token
-        # Built here by `v8`: never in a fresh checkout.
-        if candidate.resolve() == V8_ARTIFACTS.resolve() or V8_ARTIFACTS.resolve() in candidate.resolve().parents:
-            return True
+        for name in MADE_HERE:
+            made = (THIRD_PARTY / name).resolve()
+            if candidate.resolve() == made or made in candidate.resolve().parents:
+                return True
         for fork in FORK_CHECKOUTS:
             checkout = (THIRD_PARTY / fork).resolve()
             if not checkout.exists() and (candidate.resolve() == checkout or checkout in candidate.resolve().parents):

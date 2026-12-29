@@ -14,6 +14,7 @@ import http.client
 import http.server
 import socket
 import ssl
+import subprocess
 import sys
 import tempfile
 import threading
@@ -210,6 +211,15 @@ class ServerTests(unittest.TestCase):
         with socket.create_connection(("127.0.0.1", server.port), timeout=10) as plain:
             with self.assertRaises(ssl.SSLCertVerificationError):
                 ssl.create_default_context().wrap_socket(plain, server_hostname="a.test")
+
+    def test_a_certificate_says_it_is_a_servers(self):
+        # macOS refuses one that doesn't; Python's client, and the other
+        # systems', wouldn't notice.
+        with tempfile.TemporaryDirectory() as folder:
+            replay.Certificates(Path(folder)).context("a.test")
+            text = subprocess.run([replay.openssl(), "x509", "-in", "host-0.pem", "-noout", "-text"], cwd=folder,
+                                  capture_output=True, text=True, check=True).stdout
+        self.assertIn("TLS Web Server Authentication", text)
 
     def test_what_isnt_a_name_never_reaches_openssl(self):
         for name in ("", "a.test\nsubjectAltName = DNS:b.test", "a test", "a,DNS:b"):
