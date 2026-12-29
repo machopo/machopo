@@ -236,6 +236,7 @@ fn what_a_webgl_context_is_sent_and_says_round_trips() {
         WebGlMsg::Commands(batch),
         WebGlMsg::Show(9),
         WebGlMsg::Present,
+        WebGlMsg::Submit,
         WebGlMsg::ReadPresented { from: u32::MAX },
         WebGlMsg::Finish,
         WebGlMsg::Ask(Question::Error),

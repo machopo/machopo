@@ -79,6 +79,7 @@ mod display;
 #[cfg(target_os = "linux")]
 mod dmabuf;
 mod error;
+mod fence;
 mod ffi;
 pub mod gl;
 mod image;
@@ -91,3 +92,4 @@ pub use display::{Display, Gpu};
 #[cfg(target_os = "linux")]
 pub use dmabuf::{Dmabuf, DmabufPlane};
 pub use error::Error;
+pub use fence::Fence;

@@ -41,6 +41,7 @@ ANGLE 和驅動自己的記憶體錯誤（編譯惡意的 shader 時越界）不
 | A18 | D3D11 的後端一收到畫圖的指令就告訴 immediate context，不自己留著；`glFlush` 是它的 `Flush`。在它上面多做「清一張 texture」「設 fence」不改 ANGLE 以為設好的狀態（只有 Windows） | `renderer/d3d/d3d11/Context11.cpp` 的 `drawArrays`、`flush`，`StateManager11` 只記自己設的。測試 `a_fence_is_set_once_what_was_asked_for_is_done` |
 | A19 | `glMapBufferRange` 只要讀（`GL_MAP_READ_BIT`）時，給的是 null（同時記一個錯誤），或 `length` 個位元組的開頭：範圍都在緩衝區裡，GPU 要寫的都寫完了，到 `glUnmapBuffer` 為止都在。`length` 是 0 時是錯誤 | `libANGLE/validationES.cpp` 的 `ValidateMapBufferRangeBase`、`libANGLE/Buffer.cpp` 的 `Buffer::mapRange`、`renderer/vulkan/BufferVk.cpp` 的 `mapRangeImpl` |
 | A20 | `GLsync` 是一個 32 位元的編號，不是位址：ANGLE 拿它查表，沒有的是錯誤 | `common/PackedEnums.h` 的 `PackParam`（`IsGLSync`）、`libANGLE/Context.cpp` 的 `Context::fenceSync`、`Context::getSync`。測試 `the_gpu_gets_to_a_fence` 給過沒有的編號 |
+| A21 | `EGL_SYNC_FENCE` 的 `EGLSync` 是 display 的，不是 context 的：建它的 context 毀掉之後還能問、還能毀掉。它也是編號，ANGLE 拿它查表。`eglGetSyncAttrib` 不需要現在的 context，成功時寫一個 `EGLAttrib`（Linux、macOS；Direct3D 11 的後端沒有這種 sync） | `libGLESv2/egl_stubs.cpp` 的 `CreateSync`、`GetSyncAttrib`，`libANGLE/Display.cpp` 的 `SyncSet`，`renderer/vulkan/SyncVk.cpp` 和 `renderer/metal/SyncMtl.mm` 的 `getStatus`。測試 `the_gpu_begins_with_what_is_submitted` |
 
 ## 我們守的
 
@@ -67,6 +68,7 @@ ANGLE 和驅動自己的記憶體錯誤（編譯惡意的 shader 時越界）不
 | `dmabuf.rs` | `create_texture_in` | I2、I7，A13；WebGL 1 的 context 沒有 `GL_EXT_texture_storage` 時清不了，所以先打開；file descriptor 被 `Dmabuf` 借著；清的時候給的位址是 null，沒有東西要讀 |
 | `metal.rs` | `create_texture_in` | I8，A14；texture 借到呼叫完，型別保證它是 `MTLTexture`；清單只有 `EGL_NONE` |
 | `metal.rs` | `flush_and_signal` | I2、I3，A15；event 借到呼叫完，型別保證它是 `MTLSharedEvent`；清單以 `EGL_NONE` 結尾，活到呼叫完；sync 是剛建的，送出之後才毀掉，之後不再用 |
+| `fence.rs` | `Mark` 的 `new`、`is_done`、`drop` | I2、I3，A21；沒有清單；sync 是自己的，到 `drop` 才毀掉。寫的是自己的一個數字 |
 | `dmabuf.rs` | `flush_with_fence` | I2、I3；sync 是剛建的，用完就毀掉；給的 file descriptor 是新的，歸呼叫者 |
 | `display.rs` | `Display::initialized` | 給的 display 是 EGL 剛給的，null 的不往下用 |
 | `display.rs` | `Display::is_lost` | I3；給的字串不讀，只看是不是 null |
@@ -74,6 +76,7 @@ ANGLE 和驅動自己的記憶體錯誤（編譯惡意的 shader 時越界）不
 | `d3d11.rs` | `device` | I2、I3：display 是這條 thread 現在的；兩次各寫一個數字。讀出來的是 ANGLE 拿著的 device（A16），借來複製一個 reference；null 時是錯誤 |
 | `d3d11.rs` | `create_texture_in`、`is_a_picture` | I9，A17；`GetDevice`、`GetDesc` 只讀；texture 借到呼叫完，型別保證它是 `ID3D11Texture2D`；清單只有 `EGL_NONE` |
 | `d3d11.rs` | `clear` | 叫它的已經比過 device；view 是剛建的。immediate context 只有這條 thread 用（上面「要保證的」），A18 |
+| `d3d11.rs` | `Mark::new`、`Mark::is_done` | 寫的位置是自己的 `Option`；`GetCompletedValue` 只讀 |
 | `d3d11.rs` | `signal` | 先比 fence 的 device，不同就不叫；immediate context 同上；它自己留著 fence 的 reference，到 GPU 用完 |
 | `error.rs` | `Error::last` | 不收東西，給一個數字 |
 | `context.rs` | `Context::new`、`make_current` | I3；清單以 `EGL_NONE` 結尾；null 的 context 不包成 `Context` |

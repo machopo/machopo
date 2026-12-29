@@ -241,6 +241,31 @@ fn a_page_draws_with_what_is_in_buffers() {
     assert!(browser.end().success());
 }
 
+/// The GPU does what a page asks of it though nothing shows it and the page never flushes: it
+/// hears in a later task that it is done.
+#[test]
+fn what_is_drawn_on_no_page_is_done() {
+    const DRAWS: &str = r#"
+        const gl = document.createElement('canvas').getContext('webgl2');
+        gl.clear(gl.COLOR_BUFFER_BIT);
+        const fence = gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0);
+        const is_done = () => gl.getSyncParameter(fence, gl.SYNC_STATUS) === gl.SIGNALED;
+        const at_once = is_done();
+        return new Promise(resolve => {
+            const look = () => is_done() ? resolve([at_once, gl.getError()]) : setTimeout(look, 1);
+            look();
+        });
+    "#;
+    let server = server(&[("/", Route::ok("text/html", "<!DOCTYPE html>"))]);
+    let switches = [GPU_PROCESS, "--webgl=any"];
+    let mut browser = Browser::start_with_args_and_env(&switches, &[]);
+    let session = browser.attach();
+    browser.navigate(&session, &server.url("/"));
+    let said = script(&mut browser, &session, DRAWS, json!([])).unwrap();
+    assert_eq!(said, json!([false, 0]));
+    assert!(browser.end().success());
+}
+
 /// A picture that takes several messages each way, upside down.
 #[test]
 fn a_page_reads_the_pixels_that_it_gave_a_texture() {

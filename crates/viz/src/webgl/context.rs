@@ -9,7 +9,7 @@ use std::hash::Hash;
 use std::sync::Arc;
 
 use gfx::Size;
-use gl_angle::{Current, Display, WebGl, gl};
+use gl_angle::{Current, Display, Fence, WebGl, gl};
 use protocol::BoundedBigBuffer;
 use protocol::bounded::{BoundedString, BoundedVec, truncate_utf8_bytes};
 use protocol::webgl::{
@@ -48,6 +48,14 @@ fn failed(error: gl_angle::Error) -> Over {
     match error {
         gl_angle::Error::ContextLost => Over::GivenUp(error.to_string()),
         _ => lost(error),
+    }
+}
+
+/// Whether ANGLE says that it can. An error is the page's to ask for, and nothing here.
+fn goes_on(gl: &mut Current<'_>) -> Result<(), Over> {
+    match gl.get_graphics_reset_status() {
+        gl::GL_NO_ERROR => Ok(()),
+        status => Err(Over::GivenUp(format!("ANGLE lost it: {status:#x}"))),
     }
 }
 
@@ -173,11 +181,16 @@ impl Context {
                 command,
             )?;
         }
-        // An error is the page's to ask for; this is ANGLE's word that it can't go on.
-        match gl.get_graphics_reset_status() {
-            gl::GL_NO_ERROR => Ok(()),
-            status => Err(Over::GivenUp(format!("ANGLE lost it: {status:#x}"))),
-        }
+        goes_on(&mut gl)
+    }
+
+    /// Has the GPU begin with all that it was asked to, and gives what says when it is done.
+    pub(super) fn submit(&mut self, display: &mut Display) -> Result<Fence, Over> {
+        let mut gl = display.make_current(&mut self.context).map_err(failed)?;
+        let fence = gl.submit();
+        // The driver may have found only now that it can't.
+        goes_on(&mut gl)?;
+        Ok(fence)
     }
 
     /// Has the GPU do all that it was asked to, for ANGLE to see if it no longer does

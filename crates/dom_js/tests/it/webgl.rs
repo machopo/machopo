@@ -45,6 +45,8 @@ struct Process {
     refuses: Option<NoContext>,
     /// How many pictures it was to show.
     shown: u64,
+    /// How many times the GPU was to begin with what nothing shows.
+    submitted: u32,
     /// Whether there are too many that it has yet to draw.
     is_behind: bool,
     /// What each read of what it presented gives.
@@ -192,6 +194,10 @@ impl Gpu for Fake {
         let mut process = self.0.lock().unwrap();
         process.told.push("presents".into());
         process.loss.is_none().then_some(())
+    }
+
+    fn submit(&self) {
+        self.0.lock().unwrap().submitted += 1;
     }
 
     fn presented(&self) -> Arc<dyn Presented> {
@@ -546,7 +552,7 @@ impl Page {
         self.engine
             .run_classic_script(frame, &script(&reporting(source)));
         self.engine.perform_microtask_checkpoint();
-        self.engine.send_webgl_commands();
+        self.engine.end_webgl_task();
         self.engine.take_harness_results().expect("reported")
     }
 
@@ -974,6 +980,42 @@ fn what_get_parameter_returns() {
         ",,,",
         &[],
     );
+}
+
+/// The GPU begins with what a task drew: as a frame shows it, or else at the task's end, but
+/// not twice.
+#[test]
+fn the_gpu_begins_with_what_no_frame_shows() {
+    let mut page = Page::with_context();
+    let shown = page.engine.dom_mut().read(|cx| cx.take_canvas_draws());
+    let [shown] = shown[..] else {
+        panic!("{shown:?}")
+    };
+    page.eval("var other = canvas().getContext('webgl'); 0");
+    let mut submits = |shows: bool| {
+        let submitted = |page: &Page| page.gpu.0.lock().unwrap().submitted;
+        let before = submitted(&page);
+        page.told();
+        let frame = page.engine.top_frame();
+        let draws = script("gl.clear(1); other.clear(1)");
+        page.engine.run_classic_script(frame, &draws);
+        // As a frame does after its callbacks, and it has yet to show anything.
+        page.engine.send_webgl_commands();
+        assert_eq!(page.told(), ["Clear { mask: 1 }"; 2]);
+        assert_eq!(submitted(&page), before);
+        if shows {
+            let picture = page
+                .engine
+                .dom_mut()
+                .read(|cx| cx.show_webgl(cx.node_by_id(shown).unwrap()));
+            assert!(picture.unwrap().is_some());
+        }
+        page.engine.end_webgl_task();
+        page.engine.end_webgl_task();
+        submitted(&page) - before
+    };
+    assert_eq!(submits(true), 1);
+    assert_eq!(submits(false), 2);
 }
 
 /// A canvas asks for a frame as something is drawn on it, and that shows it: once.

@@ -25,6 +25,7 @@ gl.clear(gl::GL_COLOR_BUFFER_BIT);
 - **畫進別人配的記憶體，Linux**：`Current::create_texture_in` 收一個 `Dmabuf`，給一個 texture，版面要是配它的驅動說的（`soundness.md`），modifier 是 `Display::dmabuf_modifiers` 裡的。**匯入時就清成透明**，裡面原本有什麼（可能是別的程式的畫面）看不到。OpenGL 的第 0 列在下面，它在記憶體裡是第一列。畫完叫 `flush_with_fence`：給一個 sync_file，別的驅動等它；`None` 是已經在 CPU 上等完了（lavapipe 沒有）。
 - **畫進別人配的記憶體，macOS**：`Current::create_texture_in` 收一個 `MTLTexture`，要是 ANGLE 那張顯示卡的同一個 `MTLDevice` 做的、BGRA8 或 RGBA8、能畫也能取樣；不是的話是錯誤。**這裡不清**：ANGLE 的 Metal 後端沒有清 texture 的函式，由配它的人先清好。畫完叫 `flush_and_signal`：GPU 做完時把那個 `MTLSharedEvent` 設成說的數字；`false` 是已經在 CPU 上等完了，不會設。
 - **畫進別人配的記憶體，Windows**：`Current::create_texture_in` 收一個 `ID3D11Texture2D`，要是 `Current::device` 那個 device 做的、BGRA8 或 RGBA8、能畫也能取樣、只有一層；不是的話是錯誤。**匯入時就清成透明**，和 Linux 一樣。畫完叫 `flush_and_signal`：GPU 做完時把那個 `ID3D11Fence` 設成說的數字；`false` 同上。
+- **做完了沒有，不等**：`Current::submit` 叫 GPU 開始做到現在為止的全部，給一個 `Fence`；`Fence::is_done` 隨時可以問，那時哪個 context 是現在的、它自己的還在不在都沒關係。`flush` 不保證開始：同一張圖還在畫時 ANGLE 可以先留著。建不出記號時當場等完，GPU 重置了也算做完，所以不會有人一直等。
 - **context 會不見**：`get_graphics_reset_status` 不是 0，或 `make_current` 是 `Error::ContextLost`。有兩種，用 `Display::is_lost` 分：GPU 重置了，之前的 context 都不能再用，也建不了新的（Metal 沒有這種）；或者只有這一個，別的照常：驅動出錯、記憶體配置失敗，或 ANGLE 的後端碰到它沒料到的錯誤（Windows 上，第一個頂點的位置超過 32 位元就會）。`lose_context` 讓一個不見，給測試用。
 
 ## 加一個函式

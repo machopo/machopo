@@ -2576,6 +2576,10 @@ impl ScriptEngine for V8Engine {
         self.state().dom.read(|cx| cx.send_webgl_commands());
     }
 
+    fn end_webgl_task(&mut self) {
+        self.state().dom.read(|cx| cx.end_webgl_task());
+    }
+
     fn flush_pending_validity_patterns(&mut self) {
         if !self.state().dom.read(|cx| cx.has_pending_patterns()) {
             return;

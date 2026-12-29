@@ -30,7 +30,7 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 use std::time::Duration;
 
 use base::SequenceNumber;
-use gl_angle::{Display, Gpu};
+use gl_angle::{Display, Fence, Gpu};
 use protocol::LocalFrameToken;
 use protocol::gpu_channel::WebGlDrivers;
 use protocol::viz::{ChildProcessId, VizHostMsg, gpu_text};
@@ -51,7 +51,7 @@ use crate::wgpu_renderer::GpuSharedImages;
 
 use context::Context;
 pub use contexts::ClientWebGl;
-use contexts::Sequence;
+use contexts::{Sequence, ToBeDrawn};
 pub use pictures::{Picture, Pictures};
 
 /// The thread's name.
@@ -177,13 +177,18 @@ impl Angle {
     }
 }
 
-/// What contexts presented and the GPU has yet to draw.
+/// What contexts presented, or asked for with nothing to show, and the GPU has yet to draw.
 #[derive(Default)]
 struct OnTheGpu {
     /// The last that was given something.
     gpu: Weak<GpuContext>,
     /// Cloned for each.
     counted: Arc<()>,
+    /// What isn't presented, each with ANGLE's word for when it is done.
+    submitted: Vec<(Fence, ToBeDrawn)>,
+    /// As if the GPU were still at it.
+    #[cfg(test)]
+    is_held: Arc<AtomicBool>,
 }
 
 impl OnTheGpu {
@@ -194,14 +199,24 @@ impl OnTheGpu {
     }
 
     /// Whether there is still something: nobody else may see that the GPU has drawn it.
-    fn is_any(&self) -> bool {
+    fn is_any(&mut self) -> bool {
+        self.look();
         let is_counted = || Arc::strong_count(&self.counted) > 1;
         let gpu = is_counted().then(|| self.gpu.upgrade()).flatten();
-        gpu.is_some_and(|gpu| gpu.still_reads())
+        !self.submitted.is_empty() || gpu.is_some_and(|gpu| gpu.still_reads())
+    }
+
+    /// Lets go of what isn't presented and is drawn: nobody else ever does.
+    fn look(&mut self) {
+        #[cfg(test)]
+        if self.is_held.load(Ordering::Relaxed) {
+            return;
+        }
+        self.submitted.retain(|(fence, _)| !fence.is_done());
     }
 
     /// The next of `to_do`, once there is one.
-    fn wait_for(&self, to_do: &Receiver<Turn>) -> Option<Turn> {
+    fn wait_for(&mut self, to_do: &Receiver<Turn>) -> Option<Turn> {
         while self.is_any() {
             match to_do.recv_timeout(LOOK_EVERY) {
                 Err(RecvTimeoutError::Timeout) => {}
@@ -544,11 +559,12 @@ fn run(display: Display, to_do: &Receiver<Turn>, task: &crate::gpu_watchdog::Tas
         is_lost: false,
     };
     let mut in_line = VecDeque::new();
-    let next = |in_line: &mut VecDeque<_>, presented: &OnTheGpu| {
+    let next = |in_line: &mut VecDeque<_>, presented: &mut OnTheGpu| {
+        presented.look();
         let next = in_line.pop_front();
         task.idle(|| next.or_else(|| presented.wait_for(to_do)))
     };
-    while let Some(next) = next(&mut in_line, &angle.presented) {
+    while let Some(next) = next(&mut in_line, &mut angle.presented) {
         let again = match next {
             Turn::Context(turn) => turn.take(&mut angle).map(Turn::Context),
             Turn::Task(task, _place) => {

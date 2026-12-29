@@ -88,6 +88,8 @@ pub trait Gpu: Send {
     /// for a canvas that no frame of the page's waits for. The context goes on with another
     /// picture. None if it is lost.
     fn present(&self) -> Option<()>;
+    /// The GPU begins with what it was asked for till now, though nothing of it is shown.
+    fn submit(&self);
     /// For whoever has the canvas.
     fn presented(&self) -> Arc<dyn Presented>;
     /// Whether the GPU is so far behind with what is presented that whoever draws is to skip
@@ -206,6 +208,8 @@ pub struct Context {
     size: Size,
     /// What the page called since the last were sent.
     batch: Vec<u8>,
+    /// Whether the GPU process was sent some that nothing has the GPU begin with yet.
+    is_to_submit: bool,
     /// Its errors that the GPU process doesn't know of, each once, in the order they came.
     errors: Vec<u32>,
     /// Its objects are numbered here, so that a page needn't wait for a new one.
@@ -262,6 +266,7 @@ impl Context {
             color_spaces: ColorSpaces::default(),
             size: limits.drawing_buffer(canvas),
             batch: Vec::new(),
+            is_to_submit: false,
             errors: Vec::new(),
             numbers: SequenceNumber::starting_at(1),
             links: SequenceNumber::starting_at(1),
@@ -397,9 +402,16 @@ impl Context {
         }
     }
 
-    /// A task is over that called it: what it had to do is sent.
+    /// A task is over that called it: what it had to do is sent. If nothing of that is shown,
+    /// the GPU is told to begin all the same. Else a canvas that isn't on the page would have
+    /// it do nothing till something is read, and then more at once than its driver bears.
     pub fn end_task(&mut self) {
         self.send();
+        if std::mem::take(&mut self.is_to_submit)
+            && let Ok(gpu) = &self.gpu
+        {
+            gpu.submit();
+        }
         self.awaited.end_task();
     }
 
@@ -414,7 +426,10 @@ impl Context {
             return;
         }
         match (&self.gpu, BoundedBigBuffer::try_new(batch)) {
-            (Ok(gpu), Ok(batch)) => gpu.run(batch),
+            (Ok(gpu), Ok(batch)) => {
+                gpu.run(batch);
+                self.is_to_submit = true;
+            }
             // `push` lets no more in.
             _ => self.lose(Loss::Gpu),
         }
@@ -522,14 +537,18 @@ impl Context {
     /// What was drawn till now, for a frame of the page's to show: the frame waits for it,
     /// and nobody else. None if the context is lost.
     pub fn show(&mut self) -> Option<WebGlPictureId> {
-        self.wait(|gpu| gpu.show())
+        let shown = self.wait(|gpu| gpu.show());
+        self.is_to_submit = false;
+        shown
     }
 
     /// What was drawn till now is on the canvas from now on, if `is_new`, which is another
     /// thread's: what that has of it. None if the context is lost.
     pub fn present(&mut self, is_new: bool) -> Option<Arc<dyn Presented>> {
         if is_new {
-            self.wait(|gpu| gpu.present())?;
+            let presented = self.wait(|gpu| gpu.present());
+            self.is_to_submit = false;
+            presented?;
         }
         self.gpu.as_ref().ok().map(|gpu| gpu.presented())
     }

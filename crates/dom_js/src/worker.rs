@@ -1167,8 +1167,8 @@ impl WorkerEngine for V8WorkerEngine {
         });
     }
 
-    fn send_webgl_commands(&mut self) {
-        self.state().dom.read(|cx| cx.send_webgl_commands());
+    fn end_webgl_task(&mut self) {
+        self.state().dom.read(|cx| cx.end_webgl_task());
     }
 
     fn webgl_news(&mut self) {

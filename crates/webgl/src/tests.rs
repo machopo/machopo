@@ -52,6 +52,8 @@ struct Process {
     drawn: Option<[i32; 2]>,
     loss: Option<Loss>,
     is_behind: bool,
+    /// How many times the GPU was to begin.
+    submitted: u32,
 }
 
 /// Those that a command has as bytes.
@@ -286,6 +288,10 @@ impl Gpu for Fake {
         let mut process = self.process();
         process.asked.push("present".into());
         process.loss.is_none().then_some(())
+    }
+
+    fn submit(&self) {
+        self.process().submitted += 1;
     }
 
     fn presented(&self) -> Arc<dyn Presented> {
@@ -777,6 +783,56 @@ fn only_what_webgl_can_do_is_turned_on() {
     assert_eq!(gpu.told(), told);
 }
 
+/// What a task had drawn that nothing shows: the GPU begins with it at the task's end, whenever
+/// it was sent, and once.
+#[test]
+fn the_gpu_begins_at_the_end_of_a_task_that_shows_nothing() {
+    let (mut context, gpu) = context();
+    let mut submits = |task: &mut dyn FnMut(&mut Context)| {
+        let before = gpu.process().submitted;
+        task(&mut context);
+        assert_eq!(gpu.process().submitted, before);
+        context.end_task();
+        gpu.process().submitted - before
+    };
+    let draw = |context: &mut Context| context.run(&Command::Flush);
+    assert_eq!(submits(&mut |_| {}), 0);
+    assert_eq!(submits(&mut |context| draw(context)), 1);
+    assert_eq!(submits(&mut |_| {}), 0, "there is no more");
+    let sends = &mut |context: &mut Context| {
+        draw(context);
+        context.send();
+    };
+    assert_eq!(submits(sends), 1);
+    assert_eq!(
+        submits(&mut |context| assert_eq!(context.take_error(), 0)),
+        0
+    );
+    let shows: [fn(&mut Context); 2] = [
+        |context| assert!(context.show().is_some()),
+        |context| assert!(context.present(true).is_some()),
+    ];
+    for shows in shows {
+        let shows_all = &mut |context: &mut Context| {
+            draw(context);
+            shows(context);
+        };
+        assert_eq!(submits(shows_all), 0);
+        let goes_on = &mut |context: &mut Context| {
+            shows(context);
+            draw(context);
+        };
+        assert_eq!(submits(goes_on), 1);
+    }
+    let shows_what_was = &mut |context: &mut Context| {
+        draw(context);
+        context.present(false);
+    };
+    assert_eq!(submits(shows_what_was), 1);
+    gpu.process().loss = Some(Loss::Gpu);
+    assert_eq!(submits(&mut |context| draw(context)), 0);
+}
+
 /// An answer to another question is of no more use than none.
 #[test]
 fn an_answer_to_something_else_is_the_contexts_end() {
@@ -789,6 +845,7 @@ fn an_answer_to_something_else_is_the_contexts_end() {
         fn present(&self) -> Option<()> {
             None
         }
+        fn submit(&self) {}
         fn presented(&self) -> Arc<dyn Presented> {
             unreachable!("nothing is")
         }

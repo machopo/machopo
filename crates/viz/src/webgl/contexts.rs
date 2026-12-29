@@ -10,8 +10,8 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use protocol::viz::ChildProcessId;
 use protocol::webgl::{
     Answer, FromWebGl, MAX_BATCH_BYTES, MAX_BYTES_ON_THE_WAY, MAX_CONTEXTS, MAX_READ_BYTES,
-    PresentedRows, SHOWN_ON_THE_WAY, ToWebGl, WebGlAsk, WebGlClientMsg, WebGlContextId, WebGlMsg,
-    WebGlPictureId, on_the_way,
+    PresentedRows, SHOWN_ON_THE_WAY, TASK_ON_THE_WAY, ToWebGl, WebGlAsk, WebGlClientMsg,
+    WebGlContextId, WebGlMsg, WebGlPictureId, on_the_way,
 };
 use protocol::{BoundedBigBuffer, LocalFrameToken};
 
@@ -169,15 +169,15 @@ impl Line {
     }
 }
 
-/// A picture that a context presented, till this is dropped, as the GPU has drawn it: so
-/// long it is on the way, for the client not to be ahead of the GPU by more than there is
-/// room for.
-struct ToBeDrawn(Weak<Sequence>);
+/// What a context had the GPU draw, and what it counts for on the way, till this is dropped,
+/// as the GPU has drawn it: so long it is, for the client not to be ahead of the GPU by more
+/// than there is room for.
+pub(super) struct ToBeDrawn(Weak<Sequence>, usize);
 
 impl Drop for ToBeDrawn {
     fn drop(&mut self) {
         if let Some(sequence) = self.0.upgrade() {
-            sequence.took(SHOWN_ON_THE_WAY);
+            sequence.took(self.1);
         }
     }
 }
@@ -407,7 +407,7 @@ impl Sequence {
             WebGlMsg::Present => {
                 let context = at(contexts, place)?.context()?;
                 let size = context.size();
-                let to_be_drawn = ToBeDrawn(Arc::downgrade(self));
+                let to_be_drawn = ToBeDrawn(Arc::downgrade(self), bytes);
                 let image = context.show(display)?;
                 // There is none for a device that is gone, and nothing to wait for.
                 if let Some(gpu) = webgl.images.gpu().filter(|_| image.is_some()) {
@@ -415,6 +415,11 @@ impl Sequence {
                 }
                 let image = image.map(|image| (image, size));
                 webgl.to_viz.present(self.context(), image);
+            }
+            WebGlMsg::Submit => {
+                let fence = at(contexts, place)?.context()?.submit(display)?;
+                let to_be_drawn = ToBeDrawn(Arc::downgrade(self), bytes);
+                presented.submitted.push((fence, to_be_drawn));
             }
             WebGlMsg::ReadPresented { from } => {
                 let rows = self.read_presented(webgl, &mut at(contexts, place)?.read, from);
@@ -497,6 +502,7 @@ fn bytes_of(msg: &WebGlMsg) -> usize {
     match msg {
         WebGlMsg::Commands(batch) => on_the_way(batch.len()),
         WebGlMsg::Show(_) | WebGlMsg::Present => SHOWN_ON_THE_WAY,
+        WebGlMsg::Submit => TASK_ON_THE_WAY,
         _ => 0,
     }
 }
@@ -577,7 +583,7 @@ pub(super) fn lose_all(angle: &mut Angle) {
 #[cfg(test)]
 mod tests {
     use std::collections::HashSet;
-    use std::sync::atomic::Ordering;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::Instant;
 
     use crossbeam_channel::{Receiver, Sender, bounded, unbounded};
@@ -1085,6 +1091,78 @@ mod tests {
         process.is_drawn(ONE);
     }
 
+    /// What a task had drawn with nothing to show is on the way as well, till the GPU has drawn
+    /// it, though nothing else is done meanwhile.
+    #[test]
+    fn a_task_that_shows_nothing_is_on_the_way_till_the_gpu_has_done_it() {
+        const TASKS: usize = MAX_BYTES_ON_THE_WAY / TASK_ON_THE_WAY;
+        let (webgl, _device) = webgl();
+        let mut process = Process::new(Some(Arc::clone(&webgl)));
+        process.create(ONE);
+        process.create(OTHER);
+        let is_held = Arc::new(AtomicBool::new(false));
+        let its = Arc::clone(&is_held);
+        with(&webgl, |angle| angle.presented.is_held = its);
+        // From here, for its thread not to have anything to do for that.
+        let hold = |held| is_held.store(held, Ordering::Relaxed);
+        let all_are_drawn = |process: &Process| {
+            let taken = |_| match process.next() {
+                (ONE, WebGlClientMsg::Taken { bytes }) => bytes as usize,
+                other => panic!("{other:?}"),
+            };
+            let taken: usize = (0..4).map(taken).sum();
+            assert_eq!(taken, MAX_BYTES_ON_THE_WAY);
+        };
+        for _ in 0..2 {
+            hold(true);
+            for _ in 0..TASKS {
+                process.send(ONE, WebGlMsg::Submit).unwrap();
+            }
+            assert_eq!(process.send(ONE, WebGlMsg::Submit), Err(PastRoom));
+            // The thread is done with them.
+            process.send(OTHER, WebGlMsg::Ask(Question::Error)).unwrap();
+            assert_eq!(process.next(), (OTHER, error(gl::GL_NO_ERROR)));
+            assert!(process.said.recv_timeout(A_WHILE).is_err());
+            hold(false);
+            all_are_drawn(&process);
+        }
+        // It is lost meanwhile, and gone.
+        hold(true);
+        process.send(ONE, WebGlMsg::Submit).unwrap();
+        process.send(ONE, WebGlMsg::Close).unwrap();
+        hold(false);
+        process.create(ONE);
+        give_up(&webgl, &process, ONE);
+        process.send(ONE, WebGlMsg::Submit).unwrap();
+        assert_eq!(process.next(), (ONE, WebGlClientMsg::Lost));
+    }
+
+    /// Nor does it take till there is nothing else to do.
+    #[test]
+    fn a_task_is_seen_to_be_done_though_there_is_always_more_to_do() {
+        let (webgl, _device) = webgl();
+        let mut process = Process::new(Some(Arc::clone(&webgl)));
+        process.create(ONE);
+        let go_on = busy(&webgl);
+        with(&webgl, |angle| {
+            angle.presented.is_held.store(true, Ordering::Relaxed);
+        });
+        process.send(ONE, WebGlMsg::Submit).unwrap();
+        with(&webgl, |angle| {
+            angle.presented.is_held.store(false, Ordering::Relaxed);
+            assert_eq!(angle.presented.submitted.len(), 1);
+            for its in angle.contexts.values_mut() {
+                its.context.as_mut().unwrap().finish(&mut angle.display);
+            }
+        });
+        let (tell, told) = bounded(1);
+        with(&webgl, move |angle| {
+            tell.send(angle.presented.submitted.len()).unwrap();
+        });
+        drop(go_on);
+        assert_eq!(told.recv_timeout(TIMEOUT).unwrap(), 0);
+    }
+
     /// The whole of a large one in some pieces, though others are presented meanwhile.
     #[test]
     fn a_large_picture_is_read_in_pieces() {
@@ -1174,10 +1252,11 @@ mod tests {
         let mut process = Process::new(Some(Arc::clone(&webgl)));
         process.create(ONE);
         process.send(ONE, WebGlMsg::Finish).unwrap();
-        let drawn: [fn() -> WebGlMsg; 5] = [
+        let drawn: [fn() -> WebGlMsg; 6] = [
             || batch(&[]),
             || WebGlMsg::Show(1),
             || WebGlMsg::Present,
+            || WebGlMsg::Submit,
             || WebGlMsg::Ask(Question::Error),
             || WebGlMsg::Finish,
         ];

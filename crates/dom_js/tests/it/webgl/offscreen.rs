@@ -86,7 +86,7 @@ impl Worker {
     /// As [`Page::eval`].
     fn eval(&mut self, source: &str) -> String {
         self.engine.run_classic_script(&script(&reporting(source)));
-        self.engine.send_webgl_commands();
+        self.engine.end_webgl_task();
         self.engine.take_harness_results().expect("reported")
     }
 

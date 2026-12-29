@@ -37,7 +37,7 @@
 | 5b GPU 記憶體的上限 | 完成 | 2026-12-29 |
 | 5c 一直弄壞 GPU 的網站不給 WebGL | 完成 | 2026-12-29 |
 | 5d 影片在 GPU 上直接變成 texture | | |
-| 5e 量效能：看不到的 canvas 變慢、上傳少複製一次、啟動 | | |
+| 5e 量效能：看不到的 canvas 變慢（完成，2026-12-29）、上傳少複製一次、啟動 | 進行中 | |
 | 5f Windows 和解影片的共用 device；Khronos 的整套在 Windows 和 macOS 上 | | |
 | 5g 預設打開：WPT 的清單、情境、`about:demo`、文件，整段的檢查 | | |
 
@@ -117,7 +117,7 @@
 
 - **圖的號碼由 renderer 給，`Show` 是一則普通的訊息**，不用等回答：GPU process 的 IO thread 收到時就答應有這張圖，所以頁面的 frame 到 Viz 時一定找得到它（`docs/architecture.md`）。
 - **翻過來和乘上 alpha 都在 Viz 畫 quad 時做**，不多畫一次。
-- **畫面上看不到的 canvas 不交圖**，留到看得到的時候；它一直畫時還沒有變慢（第 5 段）。
+- **畫面上看不到的 canvas 不交圖**，留到看得到的時候；它一直畫時也會變慢（5e）。
 - **`alpha: false` 的圖還是帶 alpha**，一直是 1，網頁寫不到：沒有一種不帶 alpha 的格式是兩邊的 device 在三個平台上都收的。
 - **太大的 canvas 畫小一點**，和 Blink 同樣的算法，提前從第 2 段做了。
 
@@ -132,7 +132,7 @@
 | Viz 的 device 不見時，context 也要馬上不見（Chromium 是這樣）：現在不再畫的 canvas 一直是空的 | 第 2 段，和 `webglcontextlost` 一起 |
 | `drawImage`、`toDataURL` 這些讀 WebGL 的 canvas | 第 2 段，和 `readPixels` 一起 |
 | 清空新的一張圖時，要不受網頁的 `colorMask`、`scissor`、綁著的 framebuffer、`RASTERIZER_DISCARD` 影響；網頁的 `colorMask` 和 `alpha: false` 的要合起來 | 加這些函式的時候（第 2、3 段） |
-| 看不到的 canvas 一直畫時要變慢 | 第 5 段 |
+| 看不到的 canvas 一直畫時要變慢 | 5e，做完了 |
 | canvas 搬到另一個分頁的文件時，再畫一次才看得到（2D 的 canvas 也是） | 不排 |
 
 **mutation test**：106 條，一次編進去，執行時用環境變數選，跑完約 85 秒。第一輪抓到 98 條，其他的：
@@ -249,7 +249,7 @@
 | 圖片、canvas、影片、`ImageData` 當 texture（`texImage2D`、`texSubImage2D` 參數少的那幾種） | 2d |
 | 壓縮的 texture；半精度和浮點的 texture 和 `readPixels`；sRGB；`WEBGL_draw_buffers` 的其他掛點 | 2e |
 | 讀和畫分開的 framebuffer、`PIXEL_PACK_BUFFER` 這些、更多種 texture | 第 3 段 |
-| 上傳時多複製的那一次（陣列到一塊自己的記憶體，再到那一批）值不值得省 | 第 5 段量效能時 |
+| 上傳時多複製的那一次（陣列到一塊自己的記憶體，再到那一批）值不值得省 | 3c 改成直接寫進那一批，沒有了 |
 
 **mutation test**：84 條（`webgl` 38、`viz` 24、`dom_js` 16、`gl_angle` 6）。第一輪沒抓到的 5 條：
 
@@ -741,3 +741,34 @@ GPU 忙得過來時一樣；忙不過來時，worker 的比頁面自己畫的還
 **花多少時間**（release，建一個 context 的中位數）：0.4–0.5 ms，和之前一樣；多問 Browser 一次在誤差裡。
 
 **沒有試的**：真的 GPU 重置（`docs/test-gaps.md`）。Windows 和 macOS 上，只有一個 context 不見的那幾種也還沒有跑過，等整份 RFC 做完時一起。
+
+### 5e：看不到的 canvas（2026-12-29，同一台）
+
+**找到的問題**：不在頁面上的 canvas 一直畫時，沒有東西讓 GPU 開始做。ANGLE 用 Vulkan 時把指令留著，到交圖、讀像素或 `finish()` 才一次交給驅動。量測時留了 2 秒的份量，交出去超過驅動一次能做的時間，核心把這台筆電的 GPU 重置了一次（幾秒後自己恢復，只有那個 context 不見）。`glFlush` 不夠：同一張圖還在畫時，ANGLE 可以先不送。
+
+**做了什麼**：一個 task 結束時，送過指令、又沒有交圖的 context 多送一則 `WebGlMsg::Submit`。GPU process 收到時建一個 fence，ANGLE 這時一定會送；GPU 做完之前算 1 MiB 在路上（`TASK_ON_THE_WAY`），所以最多落後 16 個 task，再多時網頁等。交了圖的 task 不用送，所以平常每個 frame 畫一次的網頁沒有多做什麼。
+
+**三個平台的 fence 不一樣**：Linux 和 macOS 用 EGL 的；Windows 上 ANGLE 的 Direct3D 11 後端沒有，用 `ID3D11Fence`。問做完了沒有用 `eglGetSyncAttrib`，不用 `eglClientWaitSync`：後者在 Metal 上，沒有現在的 context 時是錯誤。後面這兩件是讀 ANGLE 的程式找到的，這台只編得過 Windows 和 macOS 的 `gl_angle`（clippy），沒有跑。
+
+**量的**（release、headless，每個 frame 畫 25 ms，36 個 frame，各三次；落後是最後一個 frame 之後還要等多久）：
+
+| canvas | 之前 | 現在 | Chrome 160 |
+| --- | --- | --- | --- |
+| 不在頁面上 | 745–888 ms | 385–409 ms | 943 ms |
+| 看得到 | 296–342 ms | 314–336 ms | 99 ms |
+| 看得到，真的視窗 | 沒有量 | 9–27 ms | 50–52 ms |
+
+- 真的視窗裡，視窗的 buffer 要等螢幕用完才還，落後自然有上限；headless 沒有螢幕，所以那一列的差別不處理。
+- **代價**：沒有交圖的 task，GPU process 每個多約 15 µs（4,000 個 task，每個只畫 5 次：之前每個 6–7 µs，現在 21–22 µs）。網頁只有在落後 16 個時才等得到。
+
+**做的時候改的**：第一版在 frame 中間送指令的那一次也算 task 結束，看得到的 canvas 每個 frame 就會多送一次。分成兩個：交圖之前只送（`send_webgl_commands`），task 真的結束才叫 GPU 開始（`end_webgl_task`）。
+
+**mutation test**：27 條全部抓到，另外手動弄壞 renderer 主執行緒的那一個呼叫，`shell` 的 `what_is_drawn_on_no_page_is_done` 抓得到。
+
+**測試**：`protocol`、`gl_angle`、`viz`、`webgl`、`renderer`、`browser` 全部過，`dom_js` 和 `shell` 的 WebGL 測試過；`gl_angle` 和 `viz` 的也用 lavapipe 跑過。整個 workspace 的 clippy、`cargo fmt --check`、八個 `sanity.py` 通過。
+
+**Khronos 的整套**（Radeon）：WebGL 1 過 971 頁裡的 968 頁，WebGL 2 過 2,865 頁裡的 2,860 頁，和之前一樣。
+
+**fuzz**：`renderer_to_gpu` 跑 5 分鐘（301,578 次），沒有找到問題。
+
+**macOS 和 Windows 上要看的**（和其他的一起，在 RFC 做完時）：`cargo test -p gl_angle` 的 `the_gpu_begins_with_what_is_submitted`、`cargo test -p viz webgl` 的兩個 `a_task_…`，新的 fence 在那裡第一次真的跑到。

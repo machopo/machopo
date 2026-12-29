@@ -60,6 +60,11 @@ pub const fn on_the_way(batch: usize) -> usize {
 /// GPU process, however little it takes to say what is in them.
 pub const SHOWN_ON_THE_WAY: usize = MAX_BYTES_ON_THE_WAY / 4;
 
+/// What a task of a page's counts for on the way that shows nothing of what it had drawn
+/// ([`WebGlMsg::Submit`]), till the GPU has drawn that: there are more of them to a frame than
+/// one, but they may be as much to draw.
+pub const TASK_ON_THE_WAY: usize = MAX_BYTES_ON_THE_WAY / 16;
+
 /// The most contexts that a renderer process has at a time: a page's, and those of a dozen
 /// workers. Chromium has no such limit, but for how much each thread draws with.
 pub const MAX_CONTEXTS: usize = 64;
@@ -206,6 +211,11 @@ pub enum WebGlMsg {
     /// it: no frame waits for it, and so nothing else holds back who draws.
     /// @boundary size=fixed; reply=WebGlClientMsg::Taken; retain=webgl-context; auth=none
     Present,
+    /// The GPU begins with what it was asked for till now: nothing of that is shown yet, or
+    /// ever, and so nothing else has it begin, nor holds back who draws. As much is on the way
+    /// with it as [`TASK_ON_THE_WAY`] says, till the GPU has done it.
+    /// @boundary size=fixed; reply=WebGlClientMsg::Taken; retain=webgl-context; auth=none
+    Submit,
     /// It is told the rows of what it [presented](Self::Present) last from this one on, the
     /// uppermost first, once all before is done: as many as go into [`MAX_READ_BYTES`]. From
     /// the first row on, that is the picture there is by then, and from another on, the one

@@ -176,7 +176,7 @@
 | 惡意的 renderer 送的 WebGL 指令在 ANGLE 和驅動裡造成的記憶體錯誤 | ANGLE 是編好的函式庫，沒有 sanitizer，也看不到 coverage，所以沒有 fuzzer 對著它；`viz` 的 `webgl::any_commands` 只看得到當掉、卡住、context 不見和別的 context 受影響，每次跑的是同樣 60 頁，CI 上只有 lavapipe | 上游的 fuzzer 和每個月的修正；GPU process 的 sandbox | 加了一批新指令時，用 `MACHOPO_TEST_SEED` 多跑幾千頁，真的顯示卡和 lavapipe 都跑 |
 | 建 WebGL 的 context 時 ANGLE 已經有錯就不給網頁用（`viz` 的 `webgl/context.rs` 的 `Context::new`） | 只有 ANGLE 或驅動自己出錯時才會，沒有辦法故意造成 | 每種 context 都建得起來、一開始沒有錯有測試（`webgl::` 的） | 不用處理 |
 | 顯示卡真的重置時，WebGL 說得出是整個重置（`gl_angle` 的 `Display::is_lost` 是 true），於是請 Browser 換一個 GPU process（`viz` 的 `webgl/contexts.rs` 的 `Turn::take`） | 真的重置沒有辦法故意造成，試了也可能帶走整個桌面 | 說得出之後的都有測試（用假的旗標）：先告訴 Browser 再說 context 不見了，只有一個不見時不會換；ANGLE 的三個後端在 device 不見時都設那個旗標（審查） | 有人的顯示卡重置過時，看 log 的「WebGL can't go on in this process」和之後的 GPU process |
-| WebGL 的指令在 task 和 main frame 結束時送出去（`renderer` 的 `render_thread.rs` 的兩個 `send_webgl_commands`） | 拿掉時畫面一樣：canvas 給頁面看之前、問問題之前、一批滿了時都會送，只差 GPU process 晚一點開始做 | 審查 | 有網頁因為 GPU process 太晚開始做而趕不上一個 frame 時，量拿掉前後差多少 |
+| WebGL 的指令在 main frame 交圖之前先送出去（`renderer` 的 `render_thread.rs` 的 `send_webgl_commands`） | 拿掉時畫面一樣：canvas 給頁面看時也會送，只差 GPU process 晚一點開始做 | 審查 | 有網頁因為 GPU process 太晚開始做而趕不上一個 frame 時，量拿掉前後差多少 |
 | 網頁問 WebGL 2 的 fence 做完了沒有時，順便叫 ANGLE 把前面的工作送給顯示卡（`viz` 的 `webgl/context.rs` 的 `is_done` 給的 `GL_SYNC_FLUSH_COMMANDS_BIT`） | 拿掉也看不出：ANGLE 用 Vulkan 時建 fence 就送出去了 | 審查；規格說不送的話，fence 可能永遠不會做完 | macOS（Metal）和 Windows（Direct3D 11）上跑 `cargo test -p viz webgl` 時，拿掉試一次，看得出就刪掉這一列 |
 | WebGL 的圖在 macOS 上（`viz_platform` 的 `macos/shared_texture.rs`）：GPU 重置；Intel 的 Mac、有兩張顯示卡的，連同 ANGLE 說收不下別張卡的 texture 時是錯誤 | 沒有那些電腦；重置沒有辦法故意造成 | `crates/viz_platform/soundness.md`、審查；`the_gpu_waits_for_what_the_other_draws` 證明會等 | 有人在那種 Mac 上用時跑一次 `cargo test -p viz webgl` |
 | WebGL 的圖在 Windows 上（`viz_platform` 的 `windows/shared_texture.rs`、`viz` 的 `webgl.rs`）：GPU 重置；別家的顯示卡；開 D3D11 的 device 時當掉，下一個 GPU process 不再開 | 沒有那些顯示卡；重置和當掉沒有辦法故意造成。`OpensWebGl` 在開 device 之前就送，測試只看得到它有送、有收回，看不到先後 | `crates/viz_platform/soundness.md`、審查；`the_gpu_waits_for_what_the_other_draws` 證明會等；`browser` 的 `gpu_host` 測試證明說了「正在開」就結束的，下一個不開 | 有人在 Intel、NVIDIA 上用時跑一次 `cargo test -p viz webgl` 和 `cargo test -p shell --test webgl_sandbox_windows` |
@@ -866,7 +866,7 @@
 - `viz` 的 `webgl.rs` 的 `OnTheGpu` 在 device 不見之後就不再看 GPU 畫完了沒有：一直看也看不出，只是那條 thread 每 1 ms 醒來一次，到那個 device 放掉為止。
 - `dom` 的 `webgl.rs` 的 `remember_webgl` 順便丟掉網頁已經放掉的 context：留著也看不出，它們什麼都聽不到，只是那份清單越來越長。
 - `dom` 的 `webgl.rs` 的 `webgl_drew` 只在上次給頁面看之後第一次畫時記下那個 canvas：每次都記也看不出，記的地方本來就不會重複，只是每個指令多找一次。
-- `gl_angle` 在 Linux 上給記號之後的 `glFlush`：拿掉也看不出，ANGLE 建記號時已經送出了。留著是因為 EGL 的規格要呼叫的人自己送。
+- `gl_angle` 在 Linux 上給記號之後（`dmabuf.rs`、`fence.rs`）的 `glFlush`：拿掉也看不出，ANGLE 建記號時已經送出了。留著是因為 EGL 的規格要呼叫的人自己送；macOS 和 Windows 上不送就不會做。
 - `gl_angle` 的 `d3d11.rs` 裡先擋下的三種：ANGLE 給的 EGLDevice 是 null（下一步也是錯誤）、不能畫的 texture（清的時候也是錯誤）、別的 device 的 fence（Direct3D 自己拒絕）。先擋下，錯誤才說得出原因。
 - `viz_platform` 的 `windows/shared_texture.rs` 給共用的 texture 能寫的權限：只給能讀的也看不出，Direct3D 12 這邊只讀。照 Chromium 兩個都要。
 - `css` 的 `calc.rs` 的 `same_kind`、`parse_sum` 在角度或長度和百分比相加、但那個 property 不收時當場拒絕：不拒絕也看不出，整個函式讀完後照樣看結果的種類在不在 property 收的裡面。

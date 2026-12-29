@@ -1593,7 +1593,7 @@ impl RenderThread {
         if let Some(engine) = &mut self.engine {
             engine.flush_pending_validity_patterns();
             engine.flush_dirty_placeholders(PlaceholderFlush::Task);
-            engine.send_webgl_commands();
+            engine.end_webgl_task();
             let _ = engine.dom_mut().mutate(|cx| cx.apply_placeholder_frames());
         }
         self.send_all_webdriver_results();

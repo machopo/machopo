@@ -8484,6 +8484,7 @@ mod tests {
         fn present(&self) -> Option<()> {
             None
         }
+        fn submit(&self) {}
         fn presented(&self) -> Arc<dyn webgl::Presented> {
             unreachable!("the page's thread draws")
         }

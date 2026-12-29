@@ -491,7 +491,7 @@ impl<'gc> Cx<'_, 'gc> {
     }
 
     /// `f` on `context`'s data (taken out and put back). What it has to send goes at the
-    /// end of the task ([`Cx::send_webgl_commands`]). If it finds out that the context is
+    /// end of the task ([`Cx::end_webgl_task`]). If it finds out that the context is
     /// lost, the page will hear of it.
     ///
     /// # Panics
@@ -521,9 +521,24 @@ impl<'gc> Cx<'_, 'gc> {
         result
     }
 
-    /// At the end of a task: what it had WebGL contexts do goes to the GPU process, and the
-    /// next may hear of what that did.
+    /// What the task had WebGL contexts do till now goes to the GPU process. It goes on, and
+    /// may yet show what they drew.
     pub fn send_webgl_commands(&self) {
+        let Some(used) = self.changes.used_webgl.take() else {
+            return;
+        };
+        let contexts = used.get(self.gc);
+        for index in 0..contexts.len() {
+            if let Some(context) = contexts.get(self.gc, index) {
+                self.with_webgl(context, webgl::Context::send);
+            }
+        }
+        self.changes.used_webgl.set(Some(used));
+    }
+
+    /// At the end of a task: what it had WebGL contexts do goes to the GPU process, which has
+    /// the GPU begin with it, and the next may hear of what that did.
+    pub fn end_webgl_task(&self) {
         let Some(used) = self.changes.used_webgl.take() else {
             return;
         };

@@ -16,8 +16,8 @@ use protocol::control_channel::SendError;
 use protocol::frame_sink_channel::VizChannel;
 use protocol::webgl::{
     Answer, Created, FromWebGl, MAX_BATCH_BYTES, MAX_BYTES_ON_THE_WAY, MAX_CONTEXTS, PresentedRows,
-    Question, SHOWN_ON_THE_WAY, ToWebGl, WebGlClientMsg, WebGlContextId, WebGlMsg, WebGlPictureId,
-    on_the_way,
+    Question, SHOWN_ON_THE_WAY, TASK_ON_THE_WAY, ToWebGl, WebGlClientMsg, WebGlContextId, WebGlMsg,
+    WebGlPictureId, on_the_way,
 };
 use protocol::{BoundedBigBuffer, LocalFrameToken};
 pub use webgl::{Loss, NoContext, Wanted};
@@ -557,6 +557,14 @@ impl WebGlContext {
             .then(|| self.opened.tell(WebGlMsg::Present))
     }
 
+    /// Has the GPU begin with what it was asked for till now, of which nothing is shown: it
+    /// isn't waited for, but what tasks before had it draw may be, if there are too many.
+    pub fn submit(&self) {
+        if self.waits_for_room(TASK_ON_THE_WAY) {
+            self.opened.tell(WebGlMsg::Submit);
+        }
+    }
+
     /// Whether the GPU has yet to draw what two pictures count for, or more.
     pub fn is_behind(&self) -> bool {
         self.opened.context.state().on_the_way >= IS_BEHIND
@@ -603,6 +611,10 @@ impl webgl::Gpu for WebGlContext {
 
     fn present(&self) -> Option<()> {
         Self::present(self)
+    }
+
+    fn submit(&self) {
+        Self::submit(self);
     }
 
     fn presented(&self) -> Arc<dyn webgl::Presented> {
@@ -941,6 +953,33 @@ mod tests {
         assert!(!context.is_behind());
         gpu.says(id, WebGlClientMsg::Lost);
         assert_eq!(context.present(), None);
+        assert!(gpu.sent.try_recv().is_err());
+    }
+
+    /// Tasks that show nothing are on the way as well, but more of them may be.
+    #[test]
+    fn who_shows_nothing_is_only_so_many_tasks_ahead() {
+        let gpu = Gpu::new();
+        let context = gpu.create();
+        let id = context.opened.context.id;
+        for task in 0..16 {
+            assert_eq!(context.is_behind(), task >= 8, "{task}");
+            context.submit();
+            assert_eq!(gpu.next().msg, WebGlMsg::Submit);
+        }
+        std::thread::scope(|scope| {
+            let submits = scope.spawn(|| context.submit());
+            let none = gpu.sent.recv_timeout(Duration::from_millis(20));
+            assert!(none.is_err() && !submits.is_finished());
+            let bytes = TASK_ON_THE_WAY.try_into().unwrap();
+            gpu.says(id, WebGlClientMsg::Taken { bytes });
+            assert_eq!(gpu.next().msg, WebGlMsg::Submit);
+            submits.join().unwrap();
+            // Nor does it wait any more once it is lost, or say anything.
+            let submits = scope.spawn(|| context.submit());
+            gpu.says(id, WebGlClientMsg::Lost);
+            submits.join().unwrap();
+        });
         assert!(gpu.sent.try_recv().is_err());
     }
 

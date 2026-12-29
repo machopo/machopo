@@ -6,8 +6,9 @@
 use std::ptr::{null, with_exposed_provenance_mut};
 
 use windows::Win32::Graphics::Direct3D11::{
-    D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX,
-    D3D11_TEXTURE2D_DESC, ID3D11Device, ID3D11DeviceContext4, ID3D11Fence, ID3D11Texture2D,
+    D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_FENCE_FLAG_NONE,
+    D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX, D3D11_TEXTURE2D_DESC, ID3D11Device, ID3D11Device5,
+    ID3D11DeviceContext4, ID3D11Fence, ID3D11Texture2D,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM,
@@ -106,6 +107,26 @@ impl Current<'_> {
                     .and_then(|context| context.Signal(fence, value))
                     .is_ok()
         }
+    }
+}
+
+/// A fence of its own, after what the current context asked for: 1 once that is done.
+pub(crate) struct Mark(ID3D11Fence);
+
+impl Mark {
+    pub(crate) fn new(gl: &mut Current<'_>) -> Option<Self> {
+        let device = gl.device().ok()?.cast::<ID3D11Device5>().ok()?;
+        let mut fence = None;
+        // SAFETY: `fence` is a place for the one that is made.
+        unsafe { device.CreateFence(0, D3D11_FENCE_FLAG_NONE, &raw mut fence) }.ok()?;
+        let fence = fence?;
+        gl.signal(&fence, 1).then_some(Self(fence))
+    }
+
+    pub(crate) fn is_done(&self) -> bool {
+        // As high as it gets if the device was removed.
+        // SAFETY: it only says what it is at.
+        unsafe { self.0.GetCompletedValue() >= 1 }
     }
 }
 

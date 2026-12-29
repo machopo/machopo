@@ -2464,8 +2464,12 @@ pub trait ScriptEngine: ParserHost {
     }
 
     /// What script had its WebGL contexts do since they were sent something goes to the
-    /// GPU process: at the end of a task (Blink's `DidProcessTask`), and of a frame.
+    /// GPU process, before the frame shows it.
     fn send_webgl_commands(&mut self) {}
+
+    /// So it does at the end of a task (Blink's `DidProcessTask`), and the GPU begins with
+    /// what no frame showed.
+    fn end_webgl_task(&mut self) {}
 
     /// Evaluates queued connected `<input pattern>` elements whose document
     /// stylesheets may observe `:valid` / `:invalid` (called before rendering
@@ -3208,8 +3212,8 @@ pub trait WorkerEngine {
     fn flush_dirty_placeholders(&mut self) {}
 
     /// What script had its WebGL contexts do in a task goes to the GPU process: at its end,
-    /// as `ScriptEngine::send_webgl_commands`.
-    fn send_webgl_commands(&mut self) {}
+    /// as `ScriptEngine::end_webgl_task`.
+    fn end_webgl_task(&mut self) {}
 
     /// There is news of its WebGL contexts (`Cx::webgl_news`).
     fn webgl_news(&mut self) {}

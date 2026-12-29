@@ -1,8 +1,13 @@
 //! Each context draws its own.
 
+use std::time::{Duration, Instant};
+
 use gl_angle::{Context, WebGl, gl};
 
-use crate::angle::{picture, read, with_angle};
+use crate::angle::{picture, program, read, triangle, with_angle};
+
+/// Longer than anything here takes.
+const TIMEOUT: Duration = Duration::from_secs(30);
 
 const RED: [u8; 4] = [255, 0, 0, 255];
 const BLUE: [u8; 4] = [0, 0, 255, 255];
@@ -66,6 +71,59 @@ fn a_number_of_anothers_is_an_error() {
 
         let mut gl = display.make_current(&mut one).unwrap();
         assert!(read(&mut gl).iter().all(|pixel| *pixel == BLUE));
+    });
+}
+
+/// The GPU begins with what is submitted, though nothing has it do anything else, and says
+/// when it is done, whichever context is drawn with then.
+#[test]
+fn the_gpu_begins_with_what_is_submitted() {
+    with_angle(|display| {
+        let new = || display.create_context(WebGl::One).unwrap();
+        let (mut draws, mut other) = (new(), new());
+        let mut was_waited_for = false;
+        // The more there is to draw, the longer that takes: some time it is seen.
+        for loops in (8..20).map(|power| 1 << power) {
+            let mut gl = display.make_current(&mut draws).unwrap();
+            picture(&mut gl, None);
+            let color = format!(
+                "vec4(0.0); for (int i = 0; i < {loops}; i++) {{ \
+                 gl_FragColor.r = fract(sin(gl_FragColor.r * 1.7 + gl_FragCoord.x) * 43758.5); \
+                 }} gl_FragColor.ba = vec2(1.0)"
+            );
+            let program = program(&mut gl, &color);
+            gl.use_program(program);
+            triangle(&mut gl);
+            gl.draw_arrays(gl::GL_TRIANGLES, 0, 3);
+            let fence = gl.submit();
+            assert_eq!(gl.get_error(), gl::GL_NO_ERROR);
+            display.make_current(&mut other).unwrap().get_error();
+            let asked = Instant::now();
+            while !fence.is_done() {
+                was_waited_for = true;
+                assert!(asked.elapsed() < TIMEOUT);
+                std::thread::sleep(Duration::from_micros(100));
+            }
+            if was_waited_for {
+                break;
+            }
+        }
+        assert!(was_waited_for);
+
+        // It is as good once its context is gone, and so is one of a context that is lost.
+        let of_gone = display.make_current(&mut draws).unwrap().submit();
+        drop(draws);
+        let mut gl = display.make_current(&mut other).unwrap();
+        gl.request_extension(c"GL_CHROMIUM_lose_context");
+        let unknown = gl::GL_UNKNOWN_CONTEXT_RESET_EXT;
+        gl.lose_context(unknown, unknown);
+        let of_lost = gl.submit();
+        for fence in [of_gone, of_lost] {
+            let asked = Instant::now();
+            while !fence.is_done() {
+                assert!(asked.elapsed() < TIMEOUT);
+            }
+        }
     });
 }
 

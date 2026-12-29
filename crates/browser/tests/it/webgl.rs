@@ -225,6 +225,12 @@ fn what_a_renderer_draws_the_gpu_process_does() {
     let of_other = processes.contexts.of_main_thread(news("other"));
     let (other, _) = of_other.create(two, None).unwrap();
     assert_eq!([error(&context), error(&other)], [Some(0); 2]);
+    // Many more than there is room for at a time.
+    for _ in 0..100 {
+        run(&other, &[Command::Flush]);
+        other.submit();
+    }
+    assert_eq!(error(&other), Some(0));
     // ANGLE is open before the browser is asked, or on macOS is opened meanwhile.
     let told_browser = [(); 4].map(|()| processes.browser_is_told());
     let (opens, asks): (Vec<_>, Vec<_>) = told_browser

@@ -3322,7 +3322,7 @@ impl WorkerRuntime {
                 // updates cannot be stranded.
                 engine.flush_dirty_placeholders();
             }
-            engine.send_webgl_commands();
+            engine.end_webgl_task();
             let wanted = |queue| ran || queue != WorkerQueue::Owner;
             // A task of the DOM's due a while ago with nothing in the scheduler
             // for it never runs (its token was lost), and nothing else says
@@ -4450,7 +4450,7 @@ mod tests {
             ScriptRunOutcome::Ran
         }
 
-        fn send_webgl_commands(&mut self) {
+        fn end_webgl_task(&mut self) {
             Self::says("sends");
         }
 
