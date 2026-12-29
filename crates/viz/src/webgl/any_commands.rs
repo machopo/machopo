@@ -747,10 +747,17 @@ impl AnyCommand<'_> {
             // A texture's format, once it is made.
             "internal_format" if !self.random.one_in(12) => self.random.of(&FORMATS).cast_signed(),
             "value" if !self.random.one_in(12) => self.random.of(&READ_SO),
-            _ => self.number(&I32S, |any| {
-                i32::from_ne_bytes(u32::try_from(any).unwrap().to_ne_bytes())
-            }),
+            // Where ANGLE draws with Metal, one so far on that its place in the buffer that
+            // vertices are written to isn't one of 32 bits loses the context, in Chrome too.
+            "first" if cfg!(target_os = "macos") => self.any_i32().min(1 << 24),
+            _ => self.any_i32(),
         }
+    }
+
+    fn any_i32(&mut self) -> i32 {
+        self.number(&I32S, |any| {
+            i32::from_ne_bytes(u32::try_from(any).unwrap().to_ne_bytes())
+        })
     }
 
     fn i64(&mut self) -> i64 {
