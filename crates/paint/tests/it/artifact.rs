@@ -49,7 +49,13 @@ fn paint_html_with_images(
     let view = page.lay_out(VIEWPORT);
     let ids = page.ids();
     let pre = paint::pre_paint(&view, scroll, dsf);
-    let artifact = paint::paint(&view, &pre, layout::document_size(&view), images);
+    let artifact = paint::paint(
+        &view,
+        &pre,
+        layout::document_size(&view),
+        images,
+        &mut Default::default(),
+    );
     (pre, artifact, ids)
 }
 
@@ -384,7 +390,7 @@ fn what_text_overflow_hides_on_the_left_is_not_painted() {
         "<style>html, body { margin: 0 }</style>
          <div dir=rtl style='margin-left: 30px; width: 100px; font: 20px/1 Ahem; overflow: hidden;
                      text-overflow: ellipsis; white-space: nowrap;
-                     text-decoration: underline'>XXXXXXXX</div>",
+                     text-decoration: underline; text-decoration-skip-ink: none'>XXXXXXXX</div>",
     );
     let texts: Vec<(usize, f32)> = artifact
         .items
@@ -413,7 +419,7 @@ fn text_after_all_backgrounds_with_decorations_around_it() {
     let artifact = paint_html(
         "<style>html, body { margin: 0 }</style>
          <div style='font: 20px/1 Ahem; color: lime; background-color: red;
-                     text-decoration: underline line-through'>X</div>
+                     text-decoration: underline line-through; text-decoration-skip-ink: none'>X</div>
          <div style='height: 10px; background-color: blue'></div>",
     );
     let kinds: Vec<DisplayItemKind> = artifact.items.iter().map(|i| i.kind).collect();
@@ -456,10 +462,12 @@ fn text_after_all_backgrounds_with_decorations_around_it() {
 }
 
 /// The decorations' ops in `html` (one text run in Ahem, 20px, line
-/// height 1, at the top: its ascent 16px), in paint order.
+/// height 1, at the top: its ascent 16px), in paint order: whole, as Ahem's
+/// squares reach below the baseline and would leave nothing of an underline.
 fn decoration_ops(html: &str) -> Vec<PaintOp> {
     paint_html(&format!(
-        "<style>html, body {{ margin: 0 }} div {{ font: 20px/1 Ahem }}</style>{html}"
+        "<style>html, body {{ margin: 0 }} \
+         div {{ font: 20px/1 Ahem; text-decoration-skip-ink: none }}</style>{html}"
     ))
     .items
     .iter()
@@ -743,7 +751,8 @@ fn decoration_styles() {
 #[test]
 fn decorations_are_their_decorating_boxs() {
     let artifact = paint_html(
-        "<style>html, body { margin: 0 } div { font: 20px/1 Ahem }</style>
+        "<style>html, body { margin: 0 }
+                div { font: 20px/1 Ahem; text-decoration-skip-ink: none }</style>
          <div style='color: red; text-decoration: underline dashed; -webkit-text-fill-color: lime'>
            X<span style='-webkit-text-fill-color: blue; text-decoration: overline 4px'>X</span></div>",
     );
@@ -788,7 +797,7 @@ fn text_shadows_are_under_the_text_and_its_lines() {
     let artifact = paint_html(
         "<style>html, body { margin: 0 }</style>
          <div style='font: 20px/1 Ahem; color: transparent; text-decoration: underline line-through lime;
-                     text-shadow: 1px 2px 4px red, blue 3px 3px'>X</div>",
+                     text-decoration-skip-ink: none; text-shadow: 1px 2px 4px red, blue 3px 3px'>X</div>",
     );
     let ops: Vec<(DisplayItemKind, Color, f32, RectF)> = artifact
         .items
@@ -856,7 +865,13 @@ fn filters_are_layers_cut_by_the_clips_around_them() {
         VIEWPORT,
     );
     let pre = paint::pre_paint(&view, &Default::default(), 1.0);
-    let artifact = paint::paint(&view, &pre, layout::document_size(&view), &());
+    let artifact = paint::paint(
+        &view,
+        &pre,
+        layout::document_size(&view),
+        &(),
+        &mut Default::default(),
+    );
     let list = paint::to_display_list(&artifact, &pre.trees);
     let ops = list.ops();
     let layer = ops
@@ -937,7 +952,13 @@ fn effects_span_chunks_and_transforms_set_the_matrix() {
         (3, 2, 2)
     );
     assert_eq!(pre.trees.scroll.len(), 1);
-    let artifact = paint::paint(&view, &pre, layout::document_size(&view), &());
+    let artifact = paint::paint(
+        &view,
+        &pre,
+        layout::document_size(&view),
+        &(),
+        &mut Default::default(),
+    );
     let list = paint::to_display_list(&artifact, &pre.trees);
     let names: Vec<&str> = list
         .ops()
@@ -1104,7 +1125,13 @@ fn a_videos_controls_paint_where_the_video_does() {
     let view = page.lay_out(VIEWPORT);
     let ids = page.ids();
     let pre = paint::pre_paint(&view, &Default::default(), 1.0);
-    let artifact = paint::paint(&view, &pre, layout::document_size(&view), &());
+    let artifact = paint::paint(
+        &view,
+        &pre,
+        layout::document_size(&view),
+        &(),
+        &mut Default::default(),
+    );
     let mut order: Vec<&str> = artifact
         .items
         .iter()
@@ -1563,14 +1590,20 @@ fn a_loaded_background_image_paints_its_element_anew() {
             .filter(|(_, _, fill)| matches!(fill, Fill::Image(..)))
             .count()
     };
-    assert_eq!(shaders(&controller.paint(&view, &pre, size, &())), 0);
+    assert_eq!(
+        shaders(&controller.paint(&view, &pre, size, &(), &mut Default::default())),
+        0
+    );
     let mut inline = paint::PaintController::default();
-    inline.paint(&view, &pre, size, &());
+    inline.paint(&view, &pre, size, &(), &mut Default::default());
     page.load_images();
     // Nothing says it changed: the items of the last paint.
-    assert_eq!(shaders(&controller.paint(&view, &pre, size, &())), 0);
+    assert_eq!(
+        shaders(&controller.paint(&view, &pre, size, &(), &mut Default::default())),
+        0
+    );
     controller.invalidate([d]);
-    let artifact = controller.paint(&view, &pre, size, &());
+    let artifact = controller.paint(&view, &pre, size, &(), &mut Default::default());
     assert_eq!(shaders(&artifact), 1);
     // The other box's items are still the last paint's.
     let red = artifact
@@ -1583,7 +1616,7 @@ fn a_loaded_background_image_paints_its_element_anew() {
         .unwrap();
     assert!(artifact.cached.as_ref().unwrap().indices[red].is_some());
     // Once.
-    let again = controller.paint(&view, &pre, size, &());
+    let again = controller.paint(&view, &pre, size, &(), &mut Default::default());
     assert!(
         again
             .cached
@@ -1596,7 +1629,10 @@ fn a_loaded_background_image_paints_its_element_anew() {
     // An inline element's background is among its line's items: its block
     // paints its lines anew (and `#d` its items from the last paint).
     inline.invalidate([span]);
-    assert_eq!(shaders(&inline.paint(&view, &pre, size, &())), 1);
+    assert_eq!(
+        shaders(&inline.paint(&view, &pre, size, &(), &mut Default::default())),
+        1
+    );
 }
 
 /// A column's and a column group's backgrounds are painted in their cells
@@ -1622,11 +1658,17 @@ fn a_loaded_background_image_paints_its_columns_table_anew() {
         let pre = paint::pre_paint(&view, &Default::default(), 1.0);
         let size = layout::document_size(&view);
         let mut controller = paint::PaintController::default();
-        assert_eq!(shaders(&controller.paint(&view, &pre, size, &())), 0);
+        assert_eq!(
+            shaders(&controller.paint(&view, &pre, size, &(), &mut Default::default())),
+            0
+        );
         page.load_images();
         controller.invalidate([page.id(invalidated)]);
         // Both: the table paints each of them again.
-        assert_eq!(shaders(&controller.paint(&view, &pre, size, &())), 2);
+        assert_eq!(
+            shaders(&controller.paint(&view, &pre, size, &(), &mut Default::default())),
+            2
+        );
     }
 }
 

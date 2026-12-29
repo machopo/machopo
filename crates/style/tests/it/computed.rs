@@ -291,16 +291,20 @@ fn webkit_boxes() {
 
 /// The text decorations' properties: lengths in px, percentages kept (of
 /// the font size, which they are used with); `text-shadow`'s color
-/// resolved, its blur written; the `text-underline-*`, `text-shadow` and
-/// `-webkit-text-fill-color` inherited, the `text-decoration-*` not.
+/// resolved, its blur written; the `text-underline-*`,
+/// `text-decoration-skip-ink`, `text-shadow` and `-webkit-text-fill-color`
+/// inherited, the other `text-decoration-*` not.
 #[test]
 fn text_decorations() {
     let html = r#"<div id=a style="font-size: 20px; color: blue; text-decoration: overline wavy 1em red;
            text-underline-offset: 0.5em; text-underline-position: under left;
+           text-decoration-skip-ink: none;
            text-shadow: 1em 2px, red 0 0 3px; -webkit-text-fill-color: lime">
       <span id=b style="text-decoration-thickness: 10%; text-underline-offset: calc(10% + 1em)"></span>
       <span id=c style="text-decoration-color: unset; text-underline-position: unset; text-shadow: unset;
-           -webkit-text-fill-color: unset"></span></div>"#;
+           text-decoration-skip-ink: initial;
+           -webkit-text-fill-color: unset"></span>
+      <span id=d style="text-decoration-skip-ink: inherit"></span></div>"#;
     let v = |id: &str, property: &str| value(html, id, property);
     assert_eq!(v("a", "text-decoration-line"), "overline");
     assert_eq!(v("a", "text-decoration-style"), "wavy");
@@ -313,6 +317,10 @@ fn text_decorations() {
         "rgb(0, 0, 255) 20px 2px 0px, rgb(255, 0, 0) 0px 0px 3px"
     );
     assert_eq!(v("a", "-webkit-text-fill-color"), "rgb(0, 255, 0)");
+    assert_eq!(v("a", "text-decoration-skip-ink"), "none");
+    assert_eq!(v("b", "text-decoration-skip-ink"), "none");
+    assert_eq!(v("c", "text-decoration-skip-ink"), "auto");
+    assert_eq!(v("d", "text-decoration-skip-ink"), "none");
     assert_eq!(v("b", "text-decoration-line"), "none");
     assert_eq!(v("b", "text-decoration-style"), "solid");
     assert_eq!(v("b", "text-decoration-color"), "rgb(0, 0, 255)");

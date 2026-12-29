@@ -2965,9 +2965,13 @@ impl FrameView {
             system_colors: self.style.system_colors(),
             animated_images: &self.animated_images,
         };
-        let mut artifact =
-            self.paint_controller
-                .paint(fragment, painted, self.document_size, &images);
+        let mut artifact = self.paint_controller.paint(
+            fragment,
+            painted,
+            self.document_size,
+            &images,
+            text.glyph_ink(),
+        );
         // The SVG images paint asked for at a size not painted yet (just
         // loaded, or in a box or tile of a new size): painted now, and the
         // boxes showing them painted again.
@@ -2983,9 +2987,13 @@ impl FrameView {
                 }
             });
             self.paint_controller.invalidate(clients);
-            artifact = self
-                .paint_controller
-                .paint(fragment, painted, self.document_size, &images);
+            artifact = self.paint_controller.paint(
+                fragment,
+                painted,
+                self.document_size,
+                &images,
+                text.glyph_ink(),
+            );
         }
         drop(paint_tree);
         if artifact.has_images || self.animated_images.has_tracks() {

@@ -15,7 +15,7 @@
 | 3a 樣式直接指著圖，背景圖和邊框圖搬過去；下載 `::before`、`::after` 的圖 | ✅ | 2026-12-29 |
 | 3b `list-style-image`、`content` 的圖、漸層和替代文字，一般元素的 `content` | ✅ | 2026-12-29 |
 | 3c 行內元素的 `vertical-align`：`middle`、`text-top`、`text-bottom` 連裡面的東西一起算 | ✅ | 2026-12-29 |
-| 4 `text-decoration-skip-ink` | | |
+| 4 `text-decoration-skip-ink` | ✅ | 2026-12-29 |
 | 5 `background-attachment` 的 `fixed` 和 `local` | | |
 | 收尾：量 Speedometer，和做之前的 `main`（`8596e495`）比（使用者 2026-12-29 要求；做到一半的各段不量） | | |
 
@@ -51,7 +51,13 @@
 | | 畫：點陣圖、SVG、漸層；換了漸層會重畫 | `cargo test -p paint --test it generated_images`，`cargo test -p paint --test it another_gradient` |
 | `vertical-align` | 行內元素的 `middle`、`text-top`、`text-bottom` 照它在每一行上的內容算，互相包、換行、放不下退回時也是 | `cargo test -p layout --test it vertical_align` |
 | 行內的負 margin | 內容只往左移一次 | `cargo test -p layout --test it a_negative_margin` |
-| 視窗 | `about:demo` 的漸層字和空心字，「Change the words」改了字、漸層跟著變；圓餅圖、菱形的邊框和像素圖，「Change the pictures」換了畫法；清單的勾、連結的圖示和變成圖的字，「Change the icons」換了圖、字跟著移動 | `python3 scripts/test.py scenarios backgrounds` |
+| `text-decoration-skip-ink` | 解析、繼承、computed value、動畫、`::marker` 可以設；改了只重畫 | `cargo test -p style --test it`，`cargo test -p style_resolver --test it cssom::`，`cargo test -p layout --lib`，`test.py wpt css/css-text-decor` |
+| | 哪些字元不避開；ligature、好幾個 glyph 的 cluster、從右到左 | `cargo test -p text skip_ink`，`cargo test -p text --test it shape_` |
+| | 外框線和線交在哪裡：直線、曲線、合成的粗體和斜體、彩色的字；記住的那一份和重算的一樣 | `cargo test -p text --lib ink::` |
+| | 每個字用自己的字型和位置；`text-overflow` 藏起來的不算；選取的部分有哪些字 | `cargo test -p layout --test it text_ink::` |
+| | 線斷在哪裡：每一種線、上線、刪除線不斷、粗細、2x、頁面上的任何位置；陰影跟著斷 | `cargo test -p paint --test it skip_ink::`，`cargo test -p paint --lib text_decoration` |
+| | 選取的部分和兩側各自算；字型還在載入時線是完整的 | `cargo test -p paint --test it a_selected_underline`，`cargo test -p shell --test it selection_painting::`，`cargo test -p renderer --lib paint_skips_draw_glyphs` |
+| 視窗 | `about:demo` 的漸層字和空心字，「Change the words」改了字、漸層跟著變；圓餅圖、菱形的邊框和像素圖，「Change the pictures」換了畫法；清單的勾、連結的圖示和變成圖的字，「Change the icons」換了圖、字跟著移動；實線、點線和波浪線的底線避開字，「Draw the lines whole」把缺口補滿 | `python3 scripts/test.py scenarios backgrounds` |
 
 ## 做過的檢查
 
@@ -243,3 +249,60 @@ Chrome for Testing 160，十幾頁不同的寫法（內側和外側的 marker、
 沒有用到的頁面差在雜訊裡；用到的多 0 到 5%，一個圖示約 0.05 µs。
 
 **查到的既有差別**：一段開頭的 float 比容器還寬時，machopo 放到第一行下面，Chrome 放在最上面。記進 `docs/limitations.md`，沒有在這裡修。
+
+### 第 4 段
+
+2026-12-29，macOS，Apple M4。
+
+**測試**
+
+| 跑了什麼 | 結果 |
+| --- | --- |
+| `cargo test --workspace` | 10,867 條全過，13 條略過 |
+| clippy、`cargo fmt --check`、`sanity.py` 的八項、`protocol_overview.py --check` | 全過 |
+| `test.py reftest` | 170 份都過。`text/t17-text-decorations` 用整塊的 Ahem 字加底線，照新規則整條都避開（Chrome 也是）；它測的是線的位置，加上 `text-decoration-skip-ink: none` |
+| `test.py scenarios backgrounds text-effects` | 過，截圖看過 |
+
+**和 Chrome 比**
+
+Chrome for Testing 160，100 多種寫法，1x 和 2x：每一種線、上線和刪除線、粗細、位移、字的大小、合成的粗體和斜體、十幾種語言的文字、不避開的那些字元、從右到左、`letter-spacing`、陰影、選取一部分的文字。缺口的左右兩端全部相同或差 1px。剩下的差別都是既有的，和缺口無關：emoji、`※`、`「` 用的後備字型不同；2x 時線的上下差 1 到 2px，`text-underline-position: under` 高 1px；Ahem 邊緣的反鋸齒。
+
+**WPT**
+
+- 清單多了 9 份（6 份畫面、3 份解析），3 份 `.ini` 拿掉過期的預期。
+- 16 個目錄裡清單有的 4,925 份：沒有退步。不過的 7 份在 `main` 上也不過：`text-overflow-012`、`-022`、`float-nowrap-8`、`-9`、`selection-background-painting-order`、`text-indent-min-max-content-001`、`input-type-button-clip`。
+- `css-text-decor` 整個目錄（含不在清單裡的）：和這個屬性有關的只剩直排文字的 2 份不過（machopo 沒有直排）。
+- `css-pseudo/marker-text-decoration-skip-ink.html` 還是不過：缺口都對，差在空的 `<li>` 的 marker 結尾多一個空白寬的底線。記進 `docs/limitations.md`，`.ini` 寫了原因。
+
+**過程中找到的 bug**
+
+都是這一段寫錯的，和 Chrome 比對或跑既有的測試時找到，修好並補了測試：
+
+- **只有頁面左上角的線會斷**：算缺口時少加了文字在頁面上的位置。
+- **差半個像素時多斷或少斷**：線的位置要從取整過的 ascent 算（`FontMetrics`），原本用沒有取整的。
+- **寬度是奇數的點線和虛線，有缺口時最下面一排只剩一半**：裁切的範圍沒有跟著線移半個像素。
+- **`::marker` 設了沒有作用**：漏了加進 marker 可以用的 property。
+- **選取的字旁邊多一個缺口**：原本整段文字一起算。Chrome 把選取的部分和兩側分開畫，每一塊只避開自己的字。`shell` 既有的 `selection_painting::decorations_and_shadows`（期待值是 Chrome 的）抓到的。
+
+順便查到、原本就有的：從右到左的文字只選取一部分時不畫反白（`TextFragment::x_range` 只認從左到右）。記進 `docs/limitations.md`，沒有在這裡修。
+
+**mutation test**
+
+65 條（`mutants-4.toml`），全部抓到，在原始碼的複本裡同時跑。第一輪沒抓到 10 條，都補了測試：缺口兩端取整到像素、缺口的先後順序、一個缺口在另一個裡面、超過線尾的缺口、取整的 ascent、三次曲線的係數、`inherit`、動畫、選取的前面那一塊、選取的字自己的缺口。
+
+**效能**
+
+`perf` profile，和第 3 段的執行檔（`dc13fe66`）輪流跑 3 次。4,000 個連結的頁面，每個 frame 全部重畫，2x，`LocalFrameView::PaintTree` 的中位數：
+
+| 頁面 | 第 3 段 | 第 4 段 |
+| --- | --- | --- |
+| 沒有底線 | 1.42 ms | 1.40 ms |
+| 連結 | 1.57 ms | 1.63 ms |
+| 連結，`text-decoration-skip-ink: none` | 1.55 ms | 1.56 ms |
+| 連結，點線 | 1.58 ms | 1.64 ms |
+| 連結，1 到 250 種不同的字級 | 2.35 到 2.42 ms | 2.44 到 2.56 ms |
+| 連結，4,000 種不同的字級 | 2.52 ms | 4.59 ms |
+
+- 第一次畫（還沒有記過的答案）多約 0.1 ms。
+- 4,000 種字級是刻意做的最差情況：`GlyphInk` 最多記 256 組「字型和大小」，超過就整批丟掉重算。250 種以內都用得到。
+- 換掉 60,000 字的文字再排版（英文 1.8 ms、中文 30 ms、日文 46 ms）：沒有變。每個字元的分類多了一項，但用的是原本就要查的那張表。

@@ -14,7 +14,13 @@ const VIEWPORT: SizeF = SizeF::new(800.0, 600.0);
 fn paint_html(html: &str) -> (PrePaint, PaintArtifact, HashMap<String, NodeId>) {
     let (view, ids) = page::lay_out(html, VIEWPORT);
     let pre = paint::pre_paint(&view, &Default::default(), 1.0);
-    let artifact = paint::paint(&view, &pre, layout::document_size(&view), &());
+    let artifact = paint::paint(
+        &view,
+        &pre,
+        layout::document_size(&view),
+        &(),
+        &mut Default::default(),
+    );
     (pre, artifact, ids)
 }
 
@@ -228,8 +234,20 @@ fn an_svgs_content_paints_anew() {
     );
     let pre = paint::pre_paint(&view, &Default::default(), 1.0);
     let mut controller = paint::PaintController::default();
-    let first = controller.paint(&view, &pre, layout::document_size(&view), &());
-    let second = controller.paint(&view, &pre, layout::document_size(&view), &());
+    let first = controller.paint(
+        &view,
+        &pre,
+        layout::document_size(&view),
+        &(),
+        &mut Default::default(),
+    );
+    let second = controller.paint(
+        &view,
+        &pre,
+        layout::document_size(&view),
+        &(),
+        &mut Default::default(),
+    );
     let states = |artifact: &PaintArtifact| -> Vec<paint::PropertyTreeState> {
         shapes(artifact)
             .into_iter()

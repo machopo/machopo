@@ -6,6 +6,7 @@ pub mod bidi;
 pub mod emoji;
 pub mod line_table;
 pub mod script;
+mod skip_ink;
 
 use std::ops::Range;
 
@@ -48,8 +49,9 @@ pub struct AnalysisOptions {
 /// Blink keeps none of these: it asks ICU for a break opportunity when a
 /// line gets there, and reads the rest off the text.
 ///
-/// Five flags, and in the top three bits which of the characters a line
-/// treats on their own it is, if any: a character is at most one of them.
+/// Five flags, and in the top three bits which of the characters a line or
+/// its decorations treat on their own it is, if any: a character is at most
+/// one of them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct CharFlags(u8);
 
@@ -63,15 +65,19 @@ const KIND: u8 = 0b111 << 5;
 const KIND_SPACE: u8 = 1 << 5;
 /// U+00A0.
 const KIND_NO_BREAK_SPACE: u8 = 2 << 5;
-const KIND_TAB: u8 = 3 << 5;
-const KIND_MANDATORY_BREAK: u8 = 4 << 5;
-const KIND_SOFT_HYPHEN: u8 = 5 << 5;
-const KIND_INLINE_OBJECT: u8 = 6 << 5;
+/// One an underline that skips ink isn't cut at
+/// ([`skip_ink::keeps_decoration_line`]): laid out as any other.
+const KIND_KEEPS_DECORATION_LINE: u8 = 3 << 5;
+const KIND_TAB: u8 = 4 << 5;
+const KIND_MANDATORY_BREAK: u8 = 5 << 5;
+const KIND_SOFT_HYPHEN: u8 = 6 << 5;
+const KIND_INLINE_OBJECT: u8 = 7 << 5;
 /// What is of the place before a character, not of the character: only its
 /// first byte has these, the others repeat the rest.
 const FLAGS_OF_PLACE: u8 = FLAG_GRAPHEME_START | FLAG_LINE_BREAK;
 
-/// What `ch` is of the characters a line treats on their own.
+/// What `ch` is of the characters a line or its decorations treat on their
+/// own.
 #[inline]
 fn kind_of(ch: char) -> u8 {
     match ch {
@@ -83,6 +89,7 @@ fn kind_of(ch: char) -> u8 {
         }
         '\u{AD}' => KIND_SOFT_HYPHEN,
         '\u{FFFC}' => KIND_INLINE_OBJECT,
+        _ if skip_ink::keeps_decoration_line(ch) => KIND_KEEPS_DECORATION_LINE,
         _ => 0,
     }
 }
@@ -145,6 +152,13 @@ impl CharFlags {
         self.0 & KIND == KIND_NO_BREAK_SPACE
     }
 
+    /// Whether an under- or overline is whole at it under an `auto`
+    /// `text-decoration-skip-ink`.
+    #[inline]
+    pub(crate) fn keeps_decoration_line(self) -> bool {
+        self.0 & KIND == KIND_KEEPS_DECORATION_LINE
+    }
+
     /// Whether it is one of the characters a line treats on their own
     /// wherever they are: a forced break or an inline object.
     #[inline]
@@ -165,8 +179,8 @@ impl CharFlags {
     /// [`Self::or`], neither is when this isn't.
     #[inline]
     pub(crate) fn may_be_on_its_own(self) -> bool {
-        // The kinds of those are the ones from the tab's up, and a space
-        // with a no-break space comes to the tab's.
+        // The kinds of those are the ones with the top bit, which no two of
+        // the others come to together.
         self.0 >= KIND_TAB
     }
 
@@ -274,6 +288,16 @@ impl TextAnalysis {
         self.flags
             .get(bytes)
             .is_some_and(|flags| flags.iter().all(|of| !of.may_be_on_its_own()))
+    }
+
+    /// Whether an under- or overline that skips ink is whole at some
+    /// character in `bytes` of the text, and whether at all of them.
+    pub(crate) fn keep_decoration_line(&self, bytes: Range<usize>) -> (bool, bool) {
+        let flags = self.flags.get(bytes).unwrap_or_default();
+        (
+            flags.iter().any(|of| of.keeps_decoration_line()),
+            flags.iter().all(|of| of.keeps_decoration_line()),
+        )
     }
 
     /// Whether every byte of `bytes` has `flag`, which a character's bytes
@@ -722,6 +746,9 @@ const LATIN_ASCII: [u8; 0x80] = {
     flags[0x0C] |= FLAG_WHITESPACE | KIND_MANDATORY_BREAK;
     flags[0x0D] |= FLAG_WHITESPACE | KIND_MANDATORY_BREAK;
     flags[0x20] |= FLAG_WHITESPACE | KIND_SPACE;
+    flags[b'/' as usize] |= KIND_KEEPS_DECORATION_LINE;
+    flags[b'\\' as usize] |= KIND_KEEPS_DECORATION_LINE;
+    flags[b'_' as usize] |= KIND_KEEPS_DECORATION_LINE;
     flags
 };
 
@@ -743,6 +770,11 @@ fn latin_flags(ch: char) -> Option<u8> {
         '\u{A0}' => FLAG_GRAPHEME_START | FLAG_WHITESPACE | KIND_NO_BREAK_SPACE,
         '\u{202F}' => FLAG_GRAPHEME_START | FLAG_WHITESPACE,
         '\u{AD}' => FLAG_GRAPHEME_START | FLAG_DEFAULT_IGNORABLE | KIND_SOFT_HYPHEN,
+        '\u{2020}'..='\u{2021}'
+        | '\u{2030}'
+        | '\u{203B}'..='\u{203C}'
+        | '\u{2042}'
+        | '\u{2047}'..='\u{2049}' => FLAG_GRAPHEME_START | KIND_KEEPS_DECORATION_LINE,
         '\u{80}'..='\u{24F}' | '\u{2010}'..='\u{2027}' | '\u{2030}'..='\u{204E}' => {
             FLAG_GRAPHEME_START
         }

@@ -32,7 +32,13 @@ impl PaintImages for Images {
 fn paint_at(html: &str, dsf: f32) -> PaintArtifact {
     let (view, _) = crate::page::lay_out(&format!("{STYLE}{html}"), SizeF::new(800.0, 600.0));
     let pre = paint::pre_paint(&view, &Default::default(), dsf);
-    paint::paint(&view, &pre, layout::document_size(&view), &Images)
+    paint::paint(
+        &view,
+        &pre,
+        layout::document_size(&view),
+        &Images,
+        &mut Default::default(),
+    )
 }
 
 fn images(artifact: &PaintArtifact) -> Vec<&DisplayItem> {

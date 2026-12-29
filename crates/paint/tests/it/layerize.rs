@@ -37,7 +37,13 @@ fn paint_html_at(html: &str, dsf: f32) -> Painted {
 fn paint_html_with(html: &str, dsf: f32, images: &dyn paint::PaintImages) -> Painted {
     let (view, ids) = page::lay_out(html, VIEWPORT);
     let pre = paint::pre_paint(&view, &Default::default(), dsf);
-    let artifact = paint::paint(&view, &pre, layout::document_size(&view), images);
+    let artifact = paint::paint(
+        &view,
+        &pre,
+        layout::document_size(&view),
+        images,
+        &mut Default::default(),
+    );
     Painted {
         view,
         pre,
@@ -1402,7 +1408,13 @@ fn paint_remote_frames(
     }
     let pre = paint::pre_paint(&view, &Default::default(), 1.0);
     let images = RemoteFrames(map.clone());
-    let artifact = paint::paint(&view, &pre, layout::document_size(&view), &images);
+    let artifact = paint::paint(
+        &view,
+        &pre,
+        layout::document_size(&view),
+        &images,
+        &mut Default::default(),
+    );
     (
         Painted {
             view,
@@ -1561,7 +1573,7 @@ fn remote_frame_live_to_crashed_updates_through_paint_controller() {
         iframe,
         paint::RemoteFramePaint::Live,
     )]));
-    let first = controller.paint(&view, &pre, doc_size, &live);
+    let first = controller.paint(&view, &pre, doc_size, &live, &mut Default::default());
     assert!(first.items.iter().any(|i| matches!(
         i.kind,
         paint::DisplayItemKind::RemoteFrame { hittable: true }
@@ -1572,7 +1584,7 @@ fn remote_frame_live_to_crashed_updates_through_paint_controller() {
         iframe,
         paint::RemoteFramePaint::Crashed,
     )]));
-    let second = controller.paint(&view, &pre, doc_size, &crashed);
+    let second = controller.paint(&view, &pre, doc_size, &crashed, &mut Default::default());
     assert!(
         second
             .items
@@ -2170,7 +2182,13 @@ fn backdrop_root_promotes_only_nearest_ancestor_with_backdrop_descendant() {
             gfx::PointF::default(),
             None,
         );
-        let artifact = paint::paint(&parent_view, &pre, layout::document_size(&parent_view), &());
+        let artifact = paint::paint(
+            &parent_view,
+            &pre,
+            layout::document_size(&parent_view),
+            &(),
+            &mut Default::default(),
+        );
         let layers = paint::layerize(&artifact, &pre.trees, layout::document_size(&parent_view));
         let effects = paint::composited_effects(&pre.trees, &layers);
         let promoted = effects
@@ -2195,9 +2213,9 @@ fn backdrop_filter_placeholder_matches_fresh_paint_on_cached_reuse() {
     let doc_size = layout::document_size(&view);
     let pre = paint::pre_paint(&view, &Default::default(), 1.0);
     let mut controller = paint::PaintController::default();
-    let first = controller.paint(&view, &pre, doc_size, &());
-    let second = controller.paint(&view, &pre, doc_size, &());
-    let fresh = paint::paint(&view, &pre, doc_size, &());
+    let first = controller.paint(&view, &pre, doc_size, &(), &mut Default::default());
+    let second = controller.paint(&view, &pre, doc_size, &(), &mut Default::default());
+    let fresh = paint::paint(&view, &pre, doc_size, &(), &mut Default::default());
     assert_eq!(first.items, fresh.items);
     assert_eq!(second.items, fresh.items);
     assert_eq!(second.chunks, fresh.chunks);
@@ -2691,7 +2709,13 @@ fn paint_video(html: &str) -> Painted {
     let (view, ids) = page::lay_out(&html, VIEWPORT);
     let pre = paint::pre_paint(&view, &Default::default(), 1.0);
     let images = Shown(ids.values().copied().collect());
-    let artifact = paint::paint(&view, &pre, layout::document_size(&view), &images);
+    let artifact = paint::paint(
+        &view,
+        &pre,
+        layout::document_size(&view),
+        &images,
+        &mut Default::default(),
+    );
     Painted {
         view,
         pre,

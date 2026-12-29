@@ -29,7 +29,13 @@ fn with_ink(fragment: &Arc<BoxFragment>, node: NodeId, ink: RectF) -> Arc<BoxFra
 fn painting_fails(view: &Arc<BoxFragment>, dsf: f32) -> Option<String> {
     let pre = paint::pre_paint(view, &Default::default(), dsf);
     catch_unwind(AssertUnwindSafe(|| {
-        paint::paint(view, &pre, layout::document_size(view), &());
+        paint::paint(
+            view,
+            &pre,
+            layout::document_size(view),
+            &(),
+            &mut Default::default(),
+        );
     }))
     .err()
     .map(|panic| match panic.downcast::<String>() {
@@ -250,7 +256,13 @@ fn a_caret_is_not_checked() {
         block: e,
     });
     let pre = paint::pre_paint(&view, &Default::default(), 1.0);
-    let artifact = paint::paint(&view, &pre, layout::document_size(&view), &caret);
+    let artifact = paint::paint(
+        &view,
+        &pre,
+        layout::document_size(&view),
+        &caret,
+        &mut Default::default(),
+    );
     let drawn: Vec<RectF> = artifact
         .items
         .iter()
@@ -270,7 +282,7 @@ fn a_caret_is_not_checked() {
 fn snapping_stays_in_what_the_check_allows_at_any_scale() {
     let mut page = Page::new(
         "<style>html, body { margin: 0 } div { margin: 3.3px 0 0 0.7px; width: 50.3px; \
-         font: 13.3px/1 Ahem }</style>\
+         font: 13.3px/1 Ahem; text-decoration-skip-ink: none }</style>\
          <div style='outline: 1.3px solid; outline-offset: 0.4px'>X</div>\
          <div style='outline: 0.5px dashed; outline-offset: -2.7px'>X</div>\
          <div style='outline: auto; outline-offset: 0.6px'>X</div>\

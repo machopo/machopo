@@ -173,7 +173,8 @@ fn image_sets() {
     assert_eq!(read_back("width", "calc(1px + 1x)"), None);
 }
 
-/// The `text-decoration` longhands, `text-underline-*`, `text-shadow` and
+/// The `text-decoration` longhands, `text-decoration-skip-ink` (which the
+/// shorthand neither sets nor resets), `text-underline-*`, `text-shadow` and
 /// `-webkit-text-fill-color`; `text-decoration` in any order, written back
 /// with only what isn't initial, `none` if nothing.
 #[test]
@@ -185,6 +186,9 @@ fn text_decorations() {
         ("text-decoration-thickness", "FROM-FONT", "from-font"),
         ("text-decoration-thickness", "-1em", "-1em"),
         ("text-decoration-thickness", "10%", "10%"),
+        ("text-decoration-skip-ink", "AUTO", "auto"),
+        ("text-decoration-skip-ink", "none", "none"),
+        ("text-decoration-skip-ink", "all", "all"),
         ("text-underline-offset", "AUTO", "auto"),
         ("text-underline-offset", "-2px", "-2px"),
         ("text-underline-position", "right under", "under right"),
@@ -221,6 +225,8 @@ fn text_decorations() {
         ("text-decoration-line", "underline underline"),
         ("text-decoration-line", "none underline"),
         ("text-decoration-style", "none"),
+        ("text-decoration-skip-ink", "auto none"),
+        ("text-decoration-skip-ink", "skip"),
         ("text-underline-position", "under from-font"),
         ("text-underline-position", "left right"),
         ("text-underline-position", "auto under"),
@@ -236,6 +242,10 @@ fn text_decorations() {
     assert_eq!(
         css_text("text-decoration: underline wavy"),
         "text-decoration: underline wavy;"
+    );
+    assert_eq!(
+        css_text("text-decoration-skip-ink: none; text-decoration: underline wavy"),
+        "text-decoration-skip-ink: none; text-decoration: underline wavy;"
     );
 }
 

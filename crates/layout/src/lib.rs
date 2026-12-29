@@ -108,7 +108,7 @@ use taffy::{
 
 pub use ::text::{
     FONT_FILES_PER_CALL, FaceStyle, FontDataService, FontFace, FontFamilyFaces, FontFileBytes,
-    FontNames, SystemFontManager, SystemFonts,
+    FontNames, GlyphInk, SystemFontManager, SystemFonts,
 };
 pub use canvas_text::shape_canvas_text;
 pub use caret::{
@@ -858,6 +858,7 @@ fn rare_inherited_layout_equal(
         image_rendering: _,
         text_underline_offset: _,
         text_underline_position: _,
+        text_decoration_skip_ink: _,
         user_select: _,
         user_modify: _,
         cursor: _,
@@ -5930,6 +5931,11 @@ mod style_difference_tests {
         assert_eq!(diff_after(|s| s.opacity = 0.5), StyleDifference::Paint);
         assert_eq!(
             diff_after(|s| s.text_decoration_line.underline = true),
+            StyleDifference::Paint
+        );
+        assert_eq!(
+            diff_after(|s| s.rare_inherited_mut().text_decoration_skip_ink =
+                computed_style::TextDecorationSkipInk::All),
             StyleDifference::Paint
         );
         assert_eq!(

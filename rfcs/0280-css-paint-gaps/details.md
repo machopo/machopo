@@ -63,10 +63,12 @@ C 的代價：樣式不再是純粹的值（比較時不看那一格，和現在
 
 ### `skip-ink` 在哪裡算（第 4 段）
 
-- **A. `paint`**（2026-12-29 的看法）：和 Chromium 一樣。`paint` 現在沒有依賴 `text`，求交的函式從 `layout` 轉出去，或給 `paint` 加這個依賴。
+選了 A（`README.md` 已決定的事項第 12、13 條）。
+
+- **A. `paint`**：和 Chromium 一樣。`paint` 沒有依賴 `text`，求交的函式從 `layout` 的 `TextFragment` 轉出去。
 - **B. `layout`**：結果跟著 fragment 一起快取，沒變的行不用再算。但是底線的有無、粗細和位置就變成 layout 的輸入，滑過連結加底線會重排。
 
-快取的上限可以照 `GlyphInk` 的做法：滿了整批丟掉。
+快取的上限照 `GlyphInk` 的做法：滿了整批丟掉。
 
 ### 固定的背景（第 5 段）
 
@@ -75,6 +77,20 @@ C 的代價：樣式不再是純粹的值（比較時不看那一格，和現在
 - **C. 只做 canvas 的背景**（`<html>`、`<body>`）：最簡單，但是常見的用法是一個區塊的大圖。
 
 A 還沒解決的一種組合：同一個元素有 `background-clip: text` 又有 `fixed`，遮罩要跟著捲、背景不動，不能放在同一個 item 裡。Chromium 對這種情形走重畫。2026-12-29 的看法：這時當成 `scroll`，記成限制。
+
+第 5 段開始前查的（2026-12-29）：
+
+- **A 的裁切，compositor 現在就會**：用一個暫時的測試確認過（沒有留在 repo 裡）。固定的 layer 配上跟著捲的 clip，捲 25px 後 clip 移 25px、內容不動；矩形、圓角、外面有 `opacity` 三種都對。要改的是 `paint` 的 `layerize`：這個 clip 要交給 compositor，不能畫進 layer 裡。
+- **B 還缺一樣**：machopo 的 compositor 捲動不等 main thread，重畫的背景會慢一個 frame。Chromium 有這種元素時，捲動等 main thread 重畫完才顯示。
+- **每個固定的背景自成一個 layer，後面的內容再開一個**。`position: fixed` 的滿版方塊和文字交錯來模擬，800×526 的視窗、2x，靜止時的記憶體：
+
+  | 固定的背景 | 0 個 | 1 個 | 3 個 | 10 個 | 30 個 | 90 個 |
+  | --- | --- | --- | --- | --- | --- | --- |
+  | 整個程式 | 80 MB | 100 MB | 140 MB | 278 MB | 686 MB | 1187 MB |
+
+  捲動都還有 60 fps。會多到幾十個的寫法：聊天的對話泡泡，每個都用同一個 `fixed` 的漸層。
+- **raster 不看 clip**：`prepare_tiles` 只看 layer 和 viewport 的交集，一個 40px 高的泡泡也 raster 整個 viewport。cc 的 `visible_layer_rect` 會算進 clip。超過 tile 的預算時，看得到的 tile 也可能分不到。
+- **`local`**：最常見的寫法是「捲動的陰影」，上面兩層 `local`、下面兩層 `scroll`。Chromium 遇到兩種混用時走重畫；machopo 每一層各自畫在該在的地方，都不用重畫。
 
 ## Chromium 的行為
 
@@ -143,7 +159,15 @@ A 還沒解決的一種組合：同一個元素有 `background-clip: text` 又�
 
 - 線的範圍先上下各縮 0.5px 再求交，所以碰到不足 0.5px 的不斷。
 - 每一段左右多讓 `min(線寬, 13px)`，上下多 1px。
-- `auto` 跳過中日韓的字，`all` 不跳過；`all` 已經預設打開。
+- `auto` 不避開 `_`、`/`、`\`、中日韓的字和全形的標點、符號（`IsCjkIdeographOrSymbol`：①、★、※ 也是）、韓文字母、Linear B 的表意文字（`Character::CanTextDecorationSkipInk`）；`all` 全部避開，已經預設打開。
+- 一個字最多斷一段：交點裡最左的到最右的（Skia 的 `SkGlyph::ensureIntercepts`，記在字上）。線穿過 n 的兩隻腳時，中間那一段也不畫。
+- 樣式看文字自己的，不看是哪個元素加的底線；每一段文字只看自己的字，不看旁邊伸過來的。
+- 雙線的兩條、點線、虛線、波浪線斷在同樣的地方；點和虛線的間隔照沒斷的時候排。線的陰影也斷。文字描邊的寬度不算。
+- 彩色的 emoji 不斷。
+- 選取的部分和它兩側各自算：選取的 X 旁邊、沒選取的那一段底線從 X 的邊緣直接開始，不多讓一個線寬。
+- 線的上下緣照取整後的 ascent 算（`FontMetrics`），所以同一個字型在不同的位置答案都一樣。
+
+以上 2026-12-29 在 Chrome 160 截圖量過。Firefox（`nsCSSRendering::PaintDecorationLine`）也是畫的時候用 Skia 求交，左右讓開的距離不同。
 
 **`background-attachment: fixed`**
 
@@ -186,6 +210,8 @@ A 還沒解決的一種組合：同一個元素有 `background-clip: text` 又�
 | `conic` | 23 | 3 | `sibling-index()` 1、`filter()` 圖片 2 |
 | `image-rendering` | 3 | 3 | `smooth` 和 `high-quality`（Chrome 也沒有）2、Typed OM 1 |
 | `kind-of-widget-fallback-*-border-image-*` | 91 | 0 | |
+
+第 5 段開始前跑的（2026-12-29，用到 `fixed` 或 `local` 的背景、能自動跑的）：50 份沒過，24 份是 `fixed`，24 份是 `local`，另外 2 份無關（捲動的按鈕、Typed OM）。
 
 第 3 段開始前跑的（2026-12-29，`6068e5a5`），檔名對得上的，加上內容用到 `content` 或 `list-style` 的圖的：
 

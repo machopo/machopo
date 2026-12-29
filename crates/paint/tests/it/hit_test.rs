@@ -505,7 +505,7 @@ impl Page {
         let pre = self.pre(scroll);
         let composited = self.composited(&pre.trees);
         let size = layout::document_size(&self.view);
-        let artifact = paint::paint(&self.view, &pre, size, &());
+        let artifact = paint::paint(&self.view, &pre, size, &(), &mut Default::default());
         paint::main_thread_scroll_hit_test_region(&artifact, &pre, &composited)
     }
 
@@ -1033,7 +1033,13 @@ impl Page {
     fn wheel_region(&self, scroll: &ScrollOffsets, whole_document: bool) -> ScrollHitTestRegion {
         let pre = self.pre(scroll);
         let composited = self.composited(&pre.trees);
-        let artifact = paint::paint(&self.view, &pre, layout::document_size(&self.view), &());
+        let artifact = paint::paint(
+            &self.view,
+            &pre,
+            layout::document_size(&self.view),
+            &(),
+            &mut Default::default(),
+        );
         paint::wheel_event_handler_region(&artifact, &pre, &composited, whole_document)
     }
 }
@@ -1118,7 +1124,13 @@ fn a_turned_container_layers_wheel_region_is_in_its_content_space() {
             .iter()
             .map(|node| node.as_ref().is_some_and(|node| node.element == outer))
             .collect();
-        let artifact = paint::paint(&page.view, &pre, layout::document_size(&page.view), &());
+        let artifact = paint::paint(
+            &page.view,
+            &pre,
+            layout::document_size(&page.view),
+            &(),
+            &mut Default::default(),
+        );
         paint::wheel_event_handler_region(&artifact, &pre, &composited, false)
     };
     let turned = region(&page(""));
@@ -1428,7 +1440,13 @@ impl Page {
             None,
         );
         let composited = self.composited(&pre.trees);
-        let artifact = paint::paint(&self.view, &pre, layout::document_size(&self.view), &());
+        let artifact = paint::paint(
+            &self.view,
+            &pre,
+            layout::document_size(&self.view),
+            &(),
+            &mut Default::default(),
+        );
         (
             paint::main_thread_scroll_hit_test_region(&artifact, &pre, &composited),
             paint::wheel_event_handler_region(&artifact, &pre, &composited, false),

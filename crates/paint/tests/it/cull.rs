@@ -34,7 +34,13 @@ fn paint_scrolled(
         .collect();
     let pre = paint::pre_paint(&view, &offsets, device_scale_factor);
     let mut controller = PaintController::default();
-    let artifact = controller.paint(&view, &pre, layout::document_size(&view), images);
+    let artifact = controller.paint(
+        &view,
+        &pre,
+        layout::document_size(&view),
+        images,
+        &mut Default::default(),
+    );
     (artifact, controller.culled_for_testing())
 }
 
@@ -93,7 +99,7 @@ fn paint_recording(
     let composited = paint::composited_scrollers(&pre.trees);
     let viewport = viewport.as_ref().map(|(viewport, at)| (viewport, *at));
     let recorded_anew = controller.update_scroll_records(&pre, &composited, &offsets, viewport);
-    let artifact = controller.paint(&view, &pre, document, &());
+    let artifact = controller.paint(&view, &pre, document, &(), &mut Default::default());
     (artifact, recorded_anew)
 }
 
@@ -408,7 +414,13 @@ fn a_child_frame_the_user_cant_scroll_is_culled_by_its_viewport() {
             PointF::new(0.0, 0.0),
             None,
         );
-        let artifact = paint::paint(&page, &pre, layout::document_size(&page), &());
+        let artifact = paint::paint(
+            &page,
+            &pre,
+            layout::document_size(&page),
+            &(),
+            &mut Default::default(),
+        );
         let has = |id| {
             let node = frames.id(id);
             artifact.items.iter().any(|item| item.client == Some(node))
@@ -708,7 +720,13 @@ fn a_container_that_changed_records_anew() {
     });
     let view = page.lay_out(VIEWPORT);
     let pre = paint::pre_paint(&view, &paint::ScrollOffsets::default(), 1.0);
-    let artifact = controller.paint(&view, &pre, layout::document_size(&view), &());
+    let artifact = controller.paint(
+        &view,
+        &pre,
+        layout::document_size(&view),
+        &(),
+        &mut Default::default(),
+    );
     assert_eq!(painted(&artifact, &page, &["far"]), ["far"]);
     let (artifact, recorded_anew) = paint_recording(&mut page, &mut controller, frame, &[]);
     assert_eq!(

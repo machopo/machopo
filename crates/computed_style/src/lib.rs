@@ -2454,6 +2454,19 @@ pub struct TextUnderlinePosition {
     pub right: bool,
 }
 
+/// `text-decoration-skip-ink`: whether under- and overlines leave a gap
+/// where the text's glyphs cross them (Blink's `ETextDecorationSkipInk`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TextDecorationSkipInk {
+    /// They do, but at the glyphs of characters that would leave little of
+    /// the line (CJK ones, `_`, `/` and `\`).
+    #[default]
+    Auto,
+    None,
+    /// At every glyph.
+    All,
+}
+
 /// What an element with `text-decoration-line` draws on the text in it
 /// (css-text-decor 3, "decorating box"; Blink's `AppliedTextDecoration`):
 /// its lines in its style, color (`currentcolor` its own `color`) and
@@ -3888,6 +3901,7 @@ pub struct RareInherited {
     /// `None` is `auto`.
     pub text_underline_offset: Option<LengthPercentage>,
     pub text_underline_position: TextUnderlinePosition,
+    pub text_decoration_skip_ink: TextDecorationSkipInk,
     pub text_security: TextSecurity,
     pub border_spacing: BorderSpacing,
     pub border_collapse: BorderCollapse,
@@ -4393,6 +4407,7 @@ impl ComputedStyle {
                     left: false,
                     right: false,
                 },
+                text_decoration_skip_ink: TextDecorationSkipInk::Auto,
                 text_security: TextSecurity::None,
                 border_spacing: BorderSpacing::ZERO,
                 border_collapse: BorderCollapse::Separate,

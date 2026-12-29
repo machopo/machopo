@@ -5368,9 +5368,9 @@ css/css-masking/parsing/clip-valid.html
 # Text decorations, `text-shadow` and `-webkit-text-fill-color`
 # (css/css-text-decor): the tests that pass whole, and the parsing,
 # computed-value and inheritance ones whose failures are what machopo hasn't.
-# Not those of what machopo hasn't (`text-emphasis`, `text-decoration-inset`,
-# `-skip-ink` and `-skip-spaces`, `spelling-error` and `grammar-error`,
-# `::selection`, vertical text, SVG text's shadows),
+# Not those of what machopo hasn't (`text-emphasis`, `text-decoration-inset`
+# and `-skip-spaces`, `spelling-error` and `grammar-error`, `::selection`,
+# vertical text, SVG text's shadows),
 # nor those where Chrome draws a decoration with its decorating box's font
 # and place (an underline straight across runs of other sizes, across
 # `display: contents`) or that set a style through an element's `id` as a
@@ -5393,6 +5393,9 @@ css/css-text-decor/parsing/text-decoration-color-invalid.html
 css/css-text-decor/parsing/text-decoration-color-valid.html
 css/css-text-decor/parsing/text-decoration-computed.html
 css/css-text-decor/parsing/text-decoration-line-computed.html
+css/css-text-decor/parsing/text-decoration-skip-ink-computed.html
+css/css-text-decor/parsing/text-decoration-skip-ink-invalid.html
+css/css-text-decor/parsing/text-decoration-skip-ink-valid.html
 css/css-text-decor/parsing/text-decoration-style-computed.html
 css/css-text-decor/parsing/text-decoration-style-invalid.html
 css/css-text-decor/parsing/text-decoration-style-valid.html
@@ -5418,7 +5421,12 @@ css/css-text-decor/text-decoration-propagation-dynamic-001.html
 css/css-text-decor/text-decoration-propagation-shadow.html
 css/css-text-decor/text-decoration-shorthands-001.html
 css/css-text-decor/text-decoration-shorthands-002.html
+css/css-text-decor/text-decoration-skip-ink-001.html
+css/css-text-decor/text-decoration-skip-ink-002.html
 css/css-text-decor/text-decoration-skip-ink-003.html
+css/css-text-decor/text-decoration-skip-ink-004.html
+css/css-text-decor/text-decoration-skip-ink-005.html
+css/css-text-decor/text-decoration-skip-ink.html
 css/css-text-decor/text-decoration-style-multiple.html
 css/css-text-decor/text-decoration-subelements-004.html
 css/css-text-decor/text-decoration-subelements-005.html
@@ -5428,6 +5436,7 @@ css/css-text-decor/text-decoration-thickness-computed.html
 css/css-text-decor/text-decoration-thickness-from-font-variable.html
 css/css-text-decor/text-decoration-thickness-from-zero-sized-font.html
 css/css-text-decor/text-decoration-thickness-initial.html
+css/css-text-decor/text-decoration-thickness-ink-skip-dilation.html
 css/css-text-decor/text-decoration-thickness-invalid.html
 css/css-text-decor/text-decoration-thickness-length-rounding-001.html
 css/css-text-decor/text-decoration-thickness-length-rounding-min-val.html

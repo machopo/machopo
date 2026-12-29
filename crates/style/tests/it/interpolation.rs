@@ -816,6 +816,13 @@ fn text_decorations() {
     assert!(interpolates("text-underline-offset", "auto", "auto"));
     assert!(!interpolates("text-decoration-style", "solid", "wavy"));
     assert!(!interpolates("text-underline-position", "under", "auto"));
+    assert!(!interpolates("text-decoration-skip-ink", "none", "all"));
+    assert_at(
+        "text-decoration-skip-ink",
+        "none",
+        "all",
+        &[(0.4, "none"), (0.5, "all")],
+    );
     assert!(!interpolates("image-rendering", "pixelated", "auto"));
 }
 

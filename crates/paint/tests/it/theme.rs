@@ -57,7 +57,13 @@ fn paint_with(
     });
     let view = page.lay_out(SizeF::new(800.0, 600.0));
     let pre = paint::pre_paint(&view, &Default::default(), scale);
-    let artifact = paint::paint(&view, &pre, layout::document_size(&view), &());
+    let artifact = paint::paint(
+        &view,
+        &pre,
+        layout::document_size(&view),
+        &(),
+        &mut Default::default(),
+    );
     (artifact, ids)
 }
 

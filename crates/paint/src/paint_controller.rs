@@ -38,7 +38,7 @@ use std::sync::Arc;
 
 use base::AtomicSequenceNumber;
 use gfx::{NodeId, NodeIdHashSet, PointF, SizeF};
-use layout::BoxFragment;
+use layout::{BoxFragment, GlyphInk};
 use rustc_hash::FxHashMap;
 
 use crate::cull_rect::{
@@ -486,6 +486,7 @@ impl PaintController {
         pre: &PrePaint,
         document_size: SizeF,
         images: &dyn PaintImages,
+        glyph_ink: &mut GlyphInk,
     ) -> Arc<PaintArtifact> {
         if pre.device_scale_factor != self.device_scale_factor {
             self.previous = None;
@@ -520,6 +521,7 @@ impl PaintController {
             pre,
             document_size,
             images,
+            glyph_ink,
             self.previous.as_ref(),
             &mut self.cache,
             CullRects::with_moves(moves, cull_inputs.expansions()),

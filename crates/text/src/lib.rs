@@ -48,9 +48,10 @@ pub use fonts::{
 pub use ink::{GlyphInk, InkBounds, StrikeInk};
 pub use line::{LineRun, ShapedLine, shape_line, shape_line_ranged};
 pub use shape::{
-    Cluster, ClusterPosition, Clusters, FontFeature, GlyphSpan, LineRoom, PlainCluster, PlainEnd,
-    PlainStretch, RunParts, RunSpacing, RunStart, ShapeContext, ShapeInput, ShapeStats, ShapeStyle,
-    ShapedGlyph, ShapedRun, ShapedText, SpanCluster, Stretch, StretchPlace, StyleRange, sums_apart,
+    Cluster, ClusterPosition, Clusters, FontFeature, GlyphSpan, GlyphsKeepingLine, LineRoom,
+    PlainCluster, PlainEnd, PlainStretch, RunParts, RunSpacing, RunStart, ShapeContext, ShapeInput,
+    ShapeStats, ShapeStyle, ShapedGlyph, ShapedRun, ShapedText, SpanCluster, Stretch, StretchPlace,
+    StyleRange, sums_apart,
 };
 pub use web_font::{
     DecodedWebFont, MAX_WEB_FONT_COLLECTION_FACES, MAX_WEB_FONT_INPUT_BYTES,

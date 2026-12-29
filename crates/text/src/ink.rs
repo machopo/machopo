@@ -6,9 +6,12 @@
 //! what is kept is a function of the strike and the glyph alone, so it is
 //! never out of date.
 
+use std::ops::Range;
+
 use base::numerics::f32_from_f64;
 use gfx::{FontData, FontVariation, GlyphRun, RectF};
-use kurbo::{Affine, BezPath, PathEl, Point, Rect, Vec2};
+use kurbo::common::{solve_cubic, solve_quadratic};
+use kurbo::{Affine, BezPath, ParamCurve, PathEl, PathSeg, Point, Rect, Vec2};
 use rustc_hash::FxHashMap;
 use skrifa::bitmap::{BitmapData, BitmapFormat, BitmapGlyph, Origin};
 use skrifa::instance::{LocationRef, NormalizedCoord, Size};
@@ -102,6 +105,13 @@ const UNKNOWN: InkBounds = InkBounds {
 /// until the next strike is.
 const MAX_PAGES: usize = 256;
 
+/// How many places where a line crosses a glyph are kept, all strikes'
+/// together, before all are dropped: what fills a hash table of 4,096,
+/// 100 KiB of them. A page's underlines are at a few places under a few
+/// fonts, and a few glyphs of each reach down to them; one whose
+/// `text-underline-offset` is animated asks for another every frame.
+const MAX_CROSSINGS: usize = 4096 / 8 * 7;
+
 /// The glyphs' ink of each strike text was drawn in on this thread (one
 /// [`crate::FontContext`]'s): a font face at a size, under axis values,
 /// made bold or slanted or neither.
@@ -113,7 +123,29 @@ pub struct GlyphInk {
     /// Glyphs measured from their fonts since the last
     /// [`GlyphInk::take_measured`].
     measured: usize,
+    /// Where lines cross glyphs, all strikes' (Skia keeps a glyph's with
+    /// it: `SkGlyph::ensureIntercepts`).
+    crossings: Crossings,
 }
+
+#[derive(Default)]
+struct Crossings {
+    kept: FxHashMap<CrossingKey, Crossing>,
+    /// Those found from an outline since the last
+    /// [`GlyphInk::take_crossings_measured`].
+    measured: usize,
+}
+
+/// A strike's number, a glyph of it, and the bits of how far above and
+/// below its origin a line goes.
+type CrossingKey = (u32, u16, u32, u32);
+
+/// The leftmost and rightmost a glyph's outline is within a line, from its
+/// origin.
+type Crossing = (f32, f32);
+
+/// The line doesn't cross the glyph.
+const NO_CROSSING: Crossing = (f32::INFINITY, f32::NEG_INFINITY);
 
 /// A blob's id, the face's index in it, the size's bits, whether bold is
 /// made up, the slant's bits, and each axis's tag and value's bits.
@@ -121,6 +153,8 @@ type StrikeKey = (u64, u32, u32, bool, u32, SmallVec<[([u8; 4], u32); 2]>);
 
 /// One strike's glyphs' ink, measured as they are asked for.
 struct Strike {
+    /// Which of the ones kept it is, in the order they were made.
+    number: u32,
     font: FontData,
     /// What its glyphs are measured with, read when it is made; `None` for
     /// a font that can't be read, none of whose glyphs has ink.
@@ -145,6 +179,8 @@ impl GlyphInk {
         if self.pages >= MAX_PAGES {
             self.strikes.clear();
             self.pages = 0;
+            // They go by the strikes' numbers, given anew.
+            self.crossings.kept.clear();
         }
         let key = (
             font.id,
@@ -157,6 +193,7 @@ impl GlyphInk {
                 .map(|variation| (variation.tag, variation.value.to_bits()))
                 .collect(),
         );
+        let number = u32::try_from(self.strikes.len()).unwrap_or(u32::MAX);
         let strike = self.strikes.entry(key).or_insert_with(|| {
             let measure = FontRef::from_index((*font.bytes).as_ref(), font.index)
                 .ok()
@@ -165,6 +202,7 @@ impl GlyphInk {
                 tracing::warn!(font = ?font, "font data that can't be read");
             }
             Strike {
+                number,
                 font: font.clone(),
                 measure,
                 pages: Vec::new(),
@@ -174,6 +212,7 @@ impl GlyphInk {
             strike,
             pages: &mut self.pages,
             measured: &mut self.measured,
+            crossings: &mut self.crossings,
         }
     }
 
@@ -219,6 +258,12 @@ impl GlyphInk {
     pub fn take_measured(&mut self) -> usize {
         std::mem::take(&mut self.measured)
     }
+
+    /// How many times where a line crosses a glyph was found from its
+    /// outline (not answered from those kept) since the last call.
+    pub fn take_crossings_measured(&mut self) -> usize {
+        std::mem::take(&mut self.crossings.measured)
+    }
 }
 
 /// A strike's glyphs' ink ([`GlyphInk::strike`]).
@@ -226,6 +271,7 @@ pub struct StrikeInk<'a> {
     strike: &'a mut Strike,
     pages: &'a mut usize,
     measured: &'a mut usize,
+    crossings: &'a mut Crossings,
 }
 
 impl StrikeInk<'_> {
@@ -275,6 +321,7 @@ impl StrikeInk<'_> {
             font,
             measure,
             pages,
+            ..
         } = &mut *self.strike;
         let (page, slot) = (usize::from(glyph >> 8), usize::from(glyph & 0xff));
         if pages.len() <= page {
@@ -289,6 +336,65 @@ impl StrikeInk<'_> {
         page[slot] = ink;
         ink
     }
+
+    /// From where to where `glyph`'s outline is within a line that goes
+    /// from `top` to `bottom`, y down from the glyph's origin: its leftmost
+    /// and its rightmost there, whatever is between them (Skia's
+    /// `SkGlyph::ensureIntercepts`). `None` for a glyph the line passes by,
+    /// or one that isn't drawn as an outline (a color emoji).
+    #[inline]
+    pub fn crossing(&mut self, glyph: u32, top: f32, bottom: f32) -> Option<(f32, f32)> {
+        // Most glyphs end above an underline: said by their bounds.
+        let ink = self.glyph(glyph);
+        if !(ink.top < bottom && top < ink.bottom) {
+            return None;
+        }
+        let (left, right) = self.crossing_kept(u16::try_from(glyph).ok()?, top, bottom);
+        (left < right).then_some((left, right))
+    }
+
+    /// [`Self::crossing`] of a glyph that reaches into the line, kept from
+    /// when it was asked for before.
+    fn crossing_kept(&mut self, glyph: u16, top: f32, bottom: f32) -> Crossing {
+        let measure = || {
+            measure_crossing(
+                &self.strike.font,
+                self.strike.measure.as_ref(),
+                glyph,
+                f64::from(top)..f64::from(bottom),
+            )
+        };
+        let key = (self.strike.number, glyph, top.to_bits(), bottom.to_bits());
+        if let Some(&kept) = self.crossings.kept.get(&key) {
+            debug_assert_eq!(kept, measure(), "the crossing kept isn't the glyph's");
+            return kept;
+        }
+        let crossing = measure();
+        self.crossings.measured = self.crossings.measured.saturating_add(1);
+        if self.crossings.kept.len() >= MAX_CROSSINGS {
+            self.crossings.kept.clear();
+        }
+        self.crossings.kept.insert(key, crossing);
+        crossing
+    }
+}
+
+/// Where the outline of `glyph` of `font` is within `line`, measured with
+/// `measure` (nowhere without), each edge the f32 nearest it.
+fn measure_crossing(
+    font: &FontData,
+    measure: Option<&Measure>,
+    glyph: u16,
+    line: Range<f64>,
+) -> Crossing {
+    measure
+        .and_then(|measure| {
+            let face = FontRef::from_index((*font.bytes).as_ref(), font.index).ok()?;
+            measure.crossing(&face, GlyphId::new(u32::from(glyph)), line)
+        })
+        .map_or(NO_CROSSING, |(left, right)| {
+            (f32_from_f64(left), f32_from_f64(right))
+        })
 }
 
 /// Where `glyph` of `font` puts ink, measured with `measure` (none
@@ -381,6 +487,75 @@ fn control_bounds(path: &BezPath, transform: Affine) -> Option<Rect> {
     bounds
 }
 
+/// From where to where `path` is within `line`, a range of y: the leftmost
+/// and the rightmost of where it crosses the line's edges, and of its points
+/// between them, control points too (Skia's `calculate_path_gap`). `None` if
+/// it has none.
+#[expect(
+    clippy::arithmetic_side_effects,
+    reason = "kurbo's `Point - Point`, on f64s, which the lint takes for integers': no overflow"
+)]
+fn path_within(path: &BezPath, line: Range<f64>) -> Option<(f64, f64)> {
+    let mut within: Option<(f64, f64)> = None;
+    let mut add = |x: f64| {
+        within = Some(within.map_or((x, x), |(left, right)| (left.min(x), right.max(x))));
+    };
+    for segment in path.segments() {
+        let points: SmallVec<[Point; 4]> = match segment {
+            PathSeg::Line(line) => SmallVec::from_slice(&[line.p0, line.p1]),
+            PathSeg::Quad(quad) => SmallVec::from_slice(&[quad.p0, quad.p1, quad.p2]),
+            PathSeg::Cubic(cubic) => {
+                SmallVec::from_slice(&[cubic.p0, cubic.p1, cubic.p2, cubic.p3])
+            }
+        };
+        // A curve is among its points.
+        if points.iter().all(|point| point.y < line.start)
+            || points.iter().all(|point| point.y > line.end)
+        {
+            continue;
+        }
+        for point in &points {
+            if line.start < point.y && point.y < line.end {
+                add(point.x);
+            }
+        }
+        for edge in [line.start, line.end] {
+            // Its y as a polynomial of how far along it is, less the edge.
+            let roots: SmallVec<[f64; 3]> = match segment {
+                PathSeg::Line(line) => {
+                    let along = (edge - line.p0.y) / (line.p1.y - line.p0.y);
+                    // Neither infinite nor NaN, for a level one.
+                    along.is_finite().then_some(along).into_iter().collect()
+                }
+                PathSeg::Quad(quad) => {
+                    let (a, b) = (quad.p1 - quad.p0, quad.p2 - quad.p1);
+                    solve_quadratic(quad.p0.y - edge, 2.0 * a.y, b.y - a.y)
+                        .into_iter()
+                        .collect()
+                }
+                PathSeg::Cubic(cubic) => {
+                    let (a, b) = (cubic.p1 - cubic.p0, cubic.p2 - cubic.p1);
+                    let c = cubic.p3 - cubic.p2;
+                    solve_cubic(
+                        cubic.p0.y - edge,
+                        3.0 * a.y,
+                        3.0 * (b.y - a.y),
+                        c.y - 2.0 * b.y + a.y,
+                    )
+                    .into_iter()
+                    .collect()
+                }
+            };
+            for along in roots {
+                if (0.0..=1.0).contains(&along) {
+                    add(segment.eval(along).x);
+                }
+            }
+        }
+    }
+    within
+}
+
 /// A PNG's width and height in pixels, from its header (`IHDR`, its first
 /// chunk), as Vello's glyph runs decode a bitmap glyph's (no EXIF
 /// orientation); `None` for bytes that aren't one, or have no pixels.
@@ -446,22 +621,46 @@ impl Measure {
     /// else its outline.
     fn ink(&self, face: &FontRef<'_>, glyph: GlyphId) -> Option<Rect> {
         if face.color_glyphs().get(glyph).is_none()
-            && let Some(bitmap) = face
-                .bitmap_strikes()
-                .glyph_for_size(Size::new(self.size), glyph)
-            && let Some(rect) = self.bitmap_ink(&bitmap)
+            && let Some(rect) = self.bitmap_rect(face, glyph)
         {
             return Some(rect);
         }
-        self.outline_ink(face, glyph)
+        let outline = self.outline(face, glyph)?;
+        control_bounds(&outline, self.outline_transform())
     }
 
-    /// The bounds of `glyph`'s outline, made bold and slanted.
+    /// The rect `glyph`'s bitmap is drawn in, if it has one.
+    fn bitmap_rect(&self, face: &FontRef<'_>, glyph: GlyphId) -> Option<Rect> {
+        let bitmap = face
+            .bitmap_strikes()
+            .glyph_for_size(Size::new(self.size), glyph)?;
+        self.bitmap_ink(&bitmap)
+    }
+
+    /// From where to where `glyph`'s outline is within `line`, y down from
+    /// its origin; `None` if it is drawn as something else (Skia gives a
+    /// color glyph no path).
+    fn crossing(&self, face: &FontRef<'_>, glyph: GlyphId, line: Range<f64>) -> Option<(f64, f64)> {
+        if face.color_glyphs().get(glyph).is_some() || self.bitmap_rect(face, glyph).is_some() {
+            return None;
+        }
+        let mut outline = self.outline(face, glyph)?;
+        outline.apply_affine(self.outline_transform());
+        path_within(&outline, line)
+    }
+
+    /// From an outline as the font has it, y up, to how it is drawn, y
+    /// down.
     #[expect(
         clippy::arithmetic_side_effects,
         reason = "kurbo's `Affine * Affine`, on f64s, which the lint takes for integers': no overflow"
     )]
-    fn outline_ink(&self, face: &FontRef<'_>, glyph: GlyphId) -> Option<Rect> {
+    fn outline_transform(&self) -> Affine {
+        self.transform * Affine::FLIP_Y
+    }
+
+    /// `glyph`'s outline at the size, made bold, y up and not yet slanted.
+    fn outline(&self, face: &FontRef<'_>, glyph: GlyphId) -> Option<BezPath> {
         let outline = face.outline_glyphs().get(glyph)?;
         let mut pen = PathPen::default();
         // In the font's units, scaled here: skrifa scales an outline to
@@ -482,7 +681,7 @@ impl Measure {
                 EMBOLDEN_TOLERANCE,
             );
         }
-        control_bounds(&path, self.transform * Affine::FLIP_Y)
+        Some(path)
     }
 
     /// The rect `bitmap` is drawn in, as Vello's glyph runs place one
@@ -902,6 +1101,172 @@ mod tests {
         glyph_ink.strike(&run.font, 1.0, false, 0.0, &[]).glyph(x);
         glyph_ink.strike(&run.font, 2.0, false, 0.0, &[]).glyph(x);
         assert_eq!(glyph_ink.take_measured(), 1);
+    }
+
+    /// What of a path is within a line across it: where it crosses the
+    /// line's edges, and its points between them, a curve's control points
+    /// among them. A point on an edge is where it crosses it.
+    #[test]
+    fn what_of_a_path_is_within_a_line() {
+        let within = |svg: &str, line: Range<f64>| {
+            path_within(&BezPath::from_svg(svg).unwrap(), line)
+                .map(|(left, right)| ((left * 1e6).round() / 1e6, (right * 1e6).round() / 1e6))
+        };
+        // A slope of one: at the line's edges.
+        assert_eq!(within("M0 0 L10 10", 2.0..5.0), Some((2.0, 5.0)));
+        assert_eq!(within("M10 0 L0 10", 2.0..5.0), Some((5.0, 8.0)));
+        // Ending in it: as far as its end.
+        assert_eq!(within("M0 0 L4 4", 2.0..5.0), Some((2.0, 4.0)));
+        // Above it, below it, and touching it.
+        assert_eq!(within("M0 0 L10 1", 2.0..5.0), None);
+        assert_eq!(within("M0 6 L10 7", 2.0..5.0), None);
+        assert_eq!(within("M0 0 L10 2", 2.0..5.0), Some((10.0, 10.0)));
+        // Level in it, its points; and on its edge, where it isn't crossed.
+        assert_eq!(within("M1 3 L9 3", 2.0..5.0), Some((1.0, 9.0)));
+        assert_eq!(within("M1 2 L9 2", 2.0..5.0), None);
+        // A line of no height is crossed.
+        assert_eq!(within("M0 0 L10 10", 3.0..3.0), Some((3.0, 3.0)));
+        // Curves: a parabola's arms, y = 4t(1 - t) times 5 at x = 10t.
+        assert_eq!(within("M0 0 Q5 10 10 0", 3.75..20.0), Some((2.5, 7.5)));
+        // Its control point is in the line, which it never is.
+        assert_eq!(within("M0 0 Q5 10 10 0", 6.0..20.0), Some((5.0, 5.0)));
+        // The same curve as a cubic.
+        let cubic = "M0 0 C3.3333333333 6.6666666667 6.6666666667 6.6666666667 10 0";
+        assert_eq!(within(cubic, 3.75..20.0), Some((2.5, 7.5)));
+        // One that goes down as it goes on, y = 10(3t² - 2t³) at x = 10t,
+        // from where it comes into the line to its end.
+        let down = "M0 0 C3.3333333333 0 6.6666666667 10 10 10";
+        assert_eq!(within(down, 1.5625..20.0), Some((2.5, 10.0)));
+        // Only a part of the path counts, the parts together.
+        assert_eq!(
+            within("M0 0 L10 10 M20 0 L20 3 M30 0 L30 1", 2.0..5.0),
+            Some((2.0, 20.0))
+        );
+        assert_eq!(within("", 2.0..5.0), None);
+    }
+
+    /// Where a line crosses a glyph is where its outline is within it, as
+    /// it is drawn: none of a glyph that ends before the line; an Ahem
+    /// square's sides; more of one made bold, and moved with one slanted.
+    #[test]
+    fn a_line_crosses_a_glyph_where_its_outline_is_in_it() {
+        let run = ahem("X", 0.0, 0.0);
+        let x = u32::from(run.glyphs[0]);
+        let mut glyph_ink = GlyphInk::default();
+        let mut cross = |embolden: bool, skew: f32, top: f32, bottom: f32| {
+            glyph_ink
+                .strike(&run.font, 10.0, embolden, skew, &[])
+                .crossing(x, top, bottom)
+                .map(|(left, right)| ((left * 1e3).round() / 1e3, (right * 1e3).round() / 1e3))
+        };
+        // From 8px above the baseline to 2px below.
+        assert_eq!(cross(false, 0.0, 1.0, 3.0), Some((0.0, 10.0)));
+        assert_eq!(cross(false, 0.0, -3.0, -3.0), Some((0.0, 10.0)));
+        assert_eq!(cross(false, 0.0, 2.0, 3.0), None);
+        assert_eq!(cross(false, 0.0, -9.0, -8.0), None);
+        let bold = cross(true, 0.0, 1.0, 3.0).unwrap();
+        assert!(bold.0 < 0.0 && bold.1 > 10.0, "{bold:?}");
+        // Leaning right above the baseline, by a tangent of 45 degrees.
+        assert_eq!(cross(false, 45.0, -5.0, -4.0), Some((4.0, 15.0)));
+
+        // A letter's: its tail, not its bowl above the baseline.
+        let lato = FontData {
+            bytes: Arc::new(LATO.to_vec()),
+            index: 0,
+            id: 9,
+        };
+        let mut strike = glyph_ink.strike(&lato, 100.0, false, 0.0, &[]);
+        let p = u32::from(glyph(LATO, 'p'));
+        let ink = strike.glyph(p);
+        let tail = strike.crossing(p, 5.0, 10.0).unwrap();
+        assert!(tail.0 >= ink.left && tail.1 < ink.right / 2.0, "{tail:?}");
+        assert!(tail.1 - tail.0 > 5.0, "{tail:?}");
+        assert_eq!(
+            strike.crossing(u32::from(glyph(LATO, 'x')), 5.0, 10.0),
+            None
+        );
+        assert_eq!(
+            strike.crossing(u32::from(glyph(LATO, ' ')), -50.0, 10.0),
+            None
+        );
+        // No font has it.
+        assert_eq!(strike.crossing(0x1_0000 + p, 5.0, 10.0), None);
+    }
+
+    /// A line crosses no color glyph, of layers or a bitmap, though it goes
+    /// through what is drawn: Skia has no path of one. The same font's
+    /// glyph that isn't one is crossed.
+    #[test]
+    fn a_line_crosses_no_color_glyph() {
+        let crossed = |file: &str, glyphs: [u32; 2]| {
+            let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../../third_party/wpt/");
+            let font = FontData {
+                bytes: Arc::new(std::fs::read(format!("{path}{file}")).unwrap()),
+                index: 0,
+                id: 9,
+            };
+            let mut glyph_ink = GlyphInk::default();
+            let mut strike = glyph_ink.strike(&font, 40.0, false, 0.0, &[]);
+            glyphs.map(|glyph| {
+                let ink = strike.glyph(glyph);
+                let middle = f32::midpoint(ink.top, ink.bottom);
+                assert!(ink.bottom - ink.top > 2.0, "{file} {glyph}: {ink:?}");
+                strike.crossing(glyph, middle - 1.0, middle + 1.0).is_some()
+            })
+        };
+        // The second has layers, and an outline of its own as well.
+        let layers = "css/css-fonts/resources/colorization_SVG_COLR.ttf";
+        assert_eq!(crossed(layers, [1, 2]), [true, false]);
+        let bitmap = "fonts/noto/color-emoji/NotoColorEmoji-subset.ttf";
+        assert_eq!(crossed(bitmap, [2, 2]), [false, false]);
+    }
+
+    /// Where a line crosses a glyph is found once for each line and strike,
+    /// and what doesn't reach the line is never looked for. Past the most
+    /// kept all are dropped, and so they are with the strikes, whose
+    /// numbers they go by.
+    #[test]
+    fn a_crossing_is_found_once_for_each_line_and_strike() {
+        let run = ahem("X", 0.0, 0.0);
+        let x = u32::from(run.glyphs[0]);
+        let mut glyph_ink = GlyphInk::default();
+        let mut cross = |size: f32, top: f32, bottom: f32| {
+            let crossing = glyph_ink
+                .strike(&run.font, size, false, 0.0, &[])
+                .crossing(x, top, bottom);
+            (crossing, glyph_ink.take_crossings_measured())
+        };
+        assert_eq!(cross(10.0, 1.0, 2.0), (Some((0.0, 10.0)), 1));
+        assert_eq!(cross(10.0, 1.0, 2.0), (Some((0.0, 10.0)), 0));
+        assert_eq!(cross(10.0, 0.5, 2.0), (Some((0.0, 10.0)), 1));
+        assert_eq!(cross(10.0, 1.0, 1.5), (Some((0.0, 10.0)), 1));
+        assert_eq!(cross(20.0, 1.0, 2.0), (Some((0.0, 20.0)), 1));
+        assert_eq!(cross(10.0, 1.0, 2.0), (Some((0.0, 10.0)), 0));
+        assert_eq!(cross(10.0, 5.0, 6.0), (None, 0));
+
+        let kept = glyph_ink.crossings.kept.len();
+        assert_eq!(kept, 4);
+        let mut strike = glyph_ink.strike(&run.font, 10.0, false, 0.0, &[]);
+        for line in kept..MAX_CROSSINGS {
+            strike.crossing(x, -(line as f32) / 1000.0, 1.0);
+        }
+        assert_eq!(glyph_ink.crossings.kept.len(), MAX_CROSSINGS);
+        glyph_ink
+            .strike(&run.font, 10.0, false, 0.0, &[])
+            .crossing(x, 1.25, 1.5);
+        assert_eq!(glyph_ink.crossings.kept.len(), 1);
+
+        // The strikes made anew take the numbers of others.
+        for size in 1..=MAX_PAGES {
+            glyph_ink
+                .strike(&run.font, 100.0 + size as f32, false, 0.0, &[])
+                .glyph(x);
+        }
+        let first = glyph_ink
+            .strike(&run.font, 30.0, false, 0.0, &[])
+            .crossing(x, 1.25, 1.5);
+        assert_eq!(first, Some((0.0, 30.0)));
+        assert_eq!(glyph_ink.crossings.kept.len(), 1);
     }
 
     /// Bounds together are the outermost edges; none leaves the other as

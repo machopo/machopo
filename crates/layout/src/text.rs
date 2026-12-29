@@ -62,6 +62,12 @@ impl TextContext {
         }
     }
 
+    /// Where the glyphs of its fonts put ink, as it is measured: what lines
+    /// that skip it are painted with (`text-decoration-skip-ink`).
+    pub fn glyph_ink(&mut self) -> &mut text::GlyphInk {
+        &mut self.fonts.glyph_ink
+    }
+
     /// The font family names looked up in the fonts since the last call
     /// (`BoxTreeUpdate`'s `font_family_names`).
     pub(crate) fn take_family_names(&mut self) -> usize {

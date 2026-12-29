@@ -961,7 +961,13 @@ mod tests {
             None,
         );
         let composited = layers.unwrap_or_else(|| paint::composited_scrollers(&pre.trees));
-        let artifact = Arc::new(paint::paint(&view, &pre, size, &Painted(painted)));
+        let artifact = Arc::new(paint::paint(
+            &view,
+            &pre,
+            size,
+            &Painted(painted),
+            &mut Default::default(),
+        ));
         let region = paint::main_thread_scroll_hit_test_region(&artifact, &pre, &composited);
         let attribution = paint::frame_attribution_region(&artifact, &pre, &composited);
         let remote_ask = paint::remote_frame_hit_test_ask(&view, &artifact, &pre, &composited);
@@ -1541,6 +1547,7 @@ mod tests {
             &pre,
             size,
             &RemotePainted { owner: iframe },
+            &mut Default::default(),
         ));
         let region = paint::main_thread_scroll_hit_test_region(&artifact, &pre, &composited);
         let attribution = paint::frame_attribution_region(&artifact, &pre, &composited);
@@ -1649,7 +1656,13 @@ mod tests {
             let size = layout::document_size(&view);
             let pre = paint::pre_paint(&view, &Default::default(), 1.0);
             let composited = paint::composited_scrollers(&pre.trees);
-            let artifact = Arc::new(paint::paint(&view, &pre, size, &()));
+            let artifact = Arc::new(paint::paint(
+                &view,
+                &pre,
+                size,
+                &(),
+                &mut Default::default(),
+            ));
             let region = paint::main_thread_scroll_hit_test_region(&artifact, &pre, &composited);
             let attribution = paint::frame_attribution_region(&artifact, &pre, &composited);
             compositor.update(

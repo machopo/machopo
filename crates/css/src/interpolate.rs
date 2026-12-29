@@ -447,6 +447,7 @@ pub const fn style_group(id: LonghandId) -> StyleGroupMask {
 
         TextUnderlineOffset
         | TextUnderlinePosition
+        | TextDecorationSkipInk
         | TextShadow
         | WebkitTextFillColor
         | WebkitTextStrokeWidth
@@ -871,6 +872,7 @@ discrete!(
     computed_style::TextDecorationLine,
     computed_style::TextDecorationStyle,
     computed_style::TextUnderlinePosition,
+    computed_style::TextDecorationSkipInk,
     computed_style::Isolation,
     computed_style::Overflow,
     computed_style::FlexDirection,
@@ -2688,6 +2690,7 @@ fn visit(id: LonghandId, from: &ComputedStyle, to: &ComputedStyle, op: Op<'_>) -
         TextDecorationThickness => field!(rare.text_decoration_thickness),
         TextUnderlineOffset => field!(rare_inherited.text_underline_offset),
         TextUnderlinePosition => field!(rare_inherited.text_underline_position),
+        TextDecorationSkipInk => field!(rare_inherited.text_decoration_skip_ink),
         TextShadow => field!(rare_inherited.text_shadow),
         WebkitTextFillColor => field!(rare_inherited.text_fill_color),
         // A length, but Blink doesn't interpolate it.

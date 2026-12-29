@@ -2,7 +2,9 @@
 //! `text-underline-position` (css-text-decor 3 and 4): parsing, computing
 //! and serializing. `text-shadow` is a list of shadows (`shadow`).
 
-use computed_style::{TextDecorationStyle, TextDecorationThickness, TextUnderlinePosition};
+use computed_style::{
+    TextDecorationSkipInk, TextDecorationStyle, TextDecorationThickness, TextUnderlinePosition,
+};
 use cssparser::{Parser, match_ignore_ascii_case};
 
 use crate::values::{ComputeContext, LengthPercentage, ParseResult};
@@ -26,6 +28,24 @@ pub(crate) fn text_decoration_style_name(style: TextDecorationStyle) -> &'static
         TextDecorationStyle::Dotted => "dotted",
         TextDecorationStyle::Dashed => "dashed",
         TextDecorationStyle::Wavy => "wavy",
+    }
+}
+
+/// `auto | none | all`.
+pub(crate) fn text_decoration_skip_ink(keyword: &str) -> Option<TextDecorationSkipInk> {
+    Some(match_ignore_ascii_case! { keyword,
+        "auto" => TextDecorationSkipInk::Auto,
+        "none" => TextDecorationSkipInk::None,
+        "all" => TextDecorationSkipInk::All,
+        _ => return None,
+    })
+}
+
+pub(crate) fn text_decoration_skip_ink_name(value: TextDecorationSkipInk) -> &'static str {
+    match value {
+        TextDecorationSkipInk::Auto => "auto",
+        TextDecorationSkipInk::None => "none",
+        TextDecorationSkipInk::All => "all",
     }
 }
 

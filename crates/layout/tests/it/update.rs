@@ -1129,6 +1129,7 @@ fn a_transform_origin_makes_fragments_only() {
         "clip: rect(0, 1px, 2px, 3px)",
         "text-decoration: underline wavy red 3px",
         "text-underline-offset: 2px; text-underline-position: under",
+        "text-decoration-skip-ink: none",
         "text-shadow: 1px 1px red",
         "-webkit-text-fill-color: red",
         "-webkit-text-stroke: 2px red",

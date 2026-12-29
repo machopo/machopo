@@ -174,7 +174,13 @@ fn top_layer_paints_and_hit_tests_above_root_stacking_context_and_respects_inert
     assert!(!found_names.contains(&"p2".to_owned()));
 
     let pre = paint::pre_paint(&view, &Default::default(), 1.0);
-    let artifact = paint::paint(&view, &pre, layout::document_size(&view), &());
+    let artifact = paint::paint(
+        &view,
+        &pre,
+        layout::document_size(&view),
+        &(),
+        &mut Default::default(),
+    );
     // Paint order: `#behind` (z-index: 2147483647) comes BEFORE `#d1::backdrop`, `#d1`, `#p2`.
     let pos_of = |name: &str| {
         let id = page.id(name);

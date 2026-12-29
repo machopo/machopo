@@ -5,14 +5,14 @@
 use std::sync::Arc;
 
 use text::{
-    AnalysisOptions, Cluster, FontFamily, GlyphSpan, PlainEnd, RunSpacing, ShapeContext,
-    ShapeInput, ShapeStyle, ShapedText,
+    AnalysisOptions, Cluster, FontFamily, GlyphSpan, GlyphsKeepingLine, PlainEnd, RunSpacing,
+    ShapeContext, ShapeInput, ShapeStyle, ShapedText,
 };
 use write_fonts::tables::layout::LookupFlag;
 
 use crate::shape_read::plain_from;
 use crate::shape_words::{WordContexts, shaped_as_whole};
-use crate::shape_words_space::{Rules, extra, font, font_named, g, ligature, multiple};
+use crate::shape_words_space::{Rules, also, extra, font, font_named, g, ligature, multiple};
 
 /// One more than the last byte of a run a cluster can start at.
 const RUN_BYTES: usize = 1 << 14;
@@ -742,4 +742,41 @@ fn words_given_up_on_leave_nothing_of_their_glyphs() {
     let glyphs = shaped.glyphs_for_testing();
     assert_eq!(glyphs.len(), 5);
     assert!(glyphs[1].x_offset != 0.0 || glyphs[1].y_offset != 0.0);
+}
+
+/// A line under a text is whole, or not, at all of a cluster's glyphs, as
+/// its first character says: one made into two, and two into one.
+#[test]
+fn a_cluster_keeps_a_line_whole_by_its_first_character() {
+    let keeping = |lookup, text: &str| {
+        let shaped = shaped_with(
+            Rules {
+                gsub: vec![lookup],
+                also: Some('_'),
+                ..Default::default()
+            },
+            text,
+        );
+        GlyphSpan {
+            run_index: 0,
+            cluster_range: shaped.all_clusters(),
+            is_rtl: false,
+            spacing: RunSpacing::default(),
+        }
+        .glyphs_keeping_line(&shaped)
+    };
+    let two = || multiple(also(), &[extra(0), extra(1)]);
+    let one = |of: [_; 2]| ligature(&of, extra(0), LookupFlag::empty());
+    assert_eq!(
+        keeping(two(), "a_b"),
+        GlyphsKeepingLine::Each(vec![false, true, true, false])
+    );
+    assert_eq!(
+        keeping(one([g('a'), also()]), "a_b_"),
+        GlyphsKeepingLine::Each(vec![false, false, true])
+    );
+    assert_eq!(
+        keeping(one([also(), g('a')]), "b_a"),
+        GlyphsKeepingLine::Each(vec![false, true])
+    );
 }

@@ -1115,6 +1115,13 @@ impl<'a> Cluster<'a> {
         self.shaped.analysis.flags(self.byte_start)
     }
 
+    /// Whether an under- or overline is whole at it under an `auto`
+    /// `text-decoration-skip-ink`: its first character says, as in Blink.
+    #[inline]
+    pub(super) fn keeps_decoration_line(&self) -> bool {
+        self.first_flags().keeps_decoration_line()
+    }
+
     /// Its advance in px without spacing: its glyphs', or what a tab or an
     /// inline object was given.
     #[inline]

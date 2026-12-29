@@ -608,6 +608,17 @@ pub struct GlyphSpan {
     pub spacing: RunSpacing,
 }
 
+/// The glyphs of a span at which a decoration line is left whole
+/// ([`GlyphSpan::glyphs_keeping_line`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GlyphsKeepingLine {
+    None,
+    All,
+    /// Whether at each, in the order [`GlyphSpan::for_each_glyph`] gives
+    /// them.
+    Each(Vec<bool>),
+}
+
 impl GlyphSpan {
     /// The [`ShapedRun`] its first cluster is in: its run, when it is of
     /// one.
@@ -667,19 +678,13 @@ impl GlyphSpan {
 
     /// Visits every cluster in visual left-to-right order without allocating.
     pub fn for_each_cluster(&self, shaped: &ShapedText, mut f: impl FnMut(SpanCluster)) {
-        let clusters = shaped.clusters(self.cluster_range.clone());
-        let mut each = |c: Cluster<'_>| {
+        self.for_each_kept_cluster(shaped, |c| {
             f(SpanCluster {
                 text_range: c.byte_range(),
                 advance: c.spaced_advance(self.spacing),
                 is_rtl: self.is_rtl,
             });
-        };
-        if self.is_rtl {
-            clusters.rev().for_each(&mut each);
-        } else {
-            clusters.for_each(&mut each);
-        }
+        });
     }
 
     /// Returns the first cluster in visual left-to-right order without
@@ -756,6 +761,45 @@ impl GlyphSpan {
                     each(c, glyphs.end.wrapping_sub(1), index);
                 }
             }
+        }
+    }
+
+    /// At which of its glyphs an under- or overline is left whole by an
+    /// `auto` `text-decoration-skip-ink`, going by their characters.
+    pub fn glyphs_keeping_line(&self, shaped: &ShapedText) -> GlyphsKeepingLine {
+        let Some(bytes) = self.text_range(shaped) else {
+            return GlyphsKeepingLine::None;
+        };
+        // Nearly every text has none of them, or nothing else: said without
+        // going over its glyphs.
+        match shaped.analysis.keep_decoration_line(bytes) {
+            (false, _) => return GlyphsKeepingLine::None,
+            (_, true) => return GlyphsKeepingLine::All,
+            _ => {}
+        }
+        let mut keep = Vec::new();
+        self.for_each_kept_cluster(shaped, |c| {
+            keep.extend(std::iter::repeat_n(
+                c.keeps_decoration_line(),
+                c.glyph_indices().len(),
+            ));
+        });
+        GlyphsKeepingLine::Each(keep)
+    }
+
+    /// How many glyphs each cluster [`Self::for_each_cluster`] gives has,
+    /// in its order: of those [`Self::for_each_glyph`] gives, the next.
+    pub fn for_each_glyph_count(&self, shaped: &ShapedText, mut f: impl FnMut(usize)) {
+        self.for_each_kept_cluster(shaped, |c| f(c.glyph_indices().len()));
+    }
+
+    /// Each cluster in visual left-to-right order, as it is kept.
+    fn for_each_kept_cluster(&self, shaped: &ShapedText, mut f: impl FnMut(Cluster<'_>)) {
+        let clusters = shaped.clusters(self.cluster_range.clone());
+        if self.is_rtl {
+            clusters.rev().for_each(&mut f);
+        } else {
+            clusters.for_each(&mut f);
         }
     }
 

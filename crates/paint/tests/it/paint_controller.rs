@@ -197,12 +197,19 @@ impl Page {
                 Some((&viewport, offset)),
             )
         });
-        let artifact = self.controller.paint(&view, &pre, document, &self.selected);
+        let artifact = self.controller.paint(
+            &view,
+            &pre,
+            document,
+            &self.selected,
+            &mut Default::default(),
+        );
         let fresh = self.controller.with_same_records_for_testing().paint(
             &view,
             &pre,
             document,
             &self.selected,
+            &mut Default::default(),
         );
         assert_eq!(
             artifact.items, fresh.items,
@@ -340,7 +347,7 @@ fn changed_text_paints_its_block_again() {
 #[test]
 fn text_in_a_box_paints_the_background_clipped_to_it_again() {
     let mut page = Page::new(
-        "<style>html, body { margin: 0; font: 20px/1 Ahem }\
+        "<style>html, body { margin: 0; font: 20px/1 Ahem; text-decoration-skip-ink: none }\
          #clip { background: linear-gradient(red, blue) text }</style>\
          <div id=clip><div id=outer><p id=p>X</p><p id=still>X</p></div></div><div id=after>X</div>",
     );
@@ -1290,6 +1297,69 @@ fn selected_text_keeps_its_stroke_unless_it_has_its_own_colors() {
     assert_eq!(
         strokes("::selection { color: lime }"),
         [(red, -4.0), (red, 20.0)]
+    );
+}
+
+/// The part of an underline in a selection, drawn again in the selected
+/// text's color, has the gaps of the glyphs in it, and what is outside
+/// those of the glyphs there: neither stops short for one beyond where they
+/// meet (Chrome 160).
+#[test]
+fn a_selected_underline_has_its_gaps() {
+    // What is drawn outside the selection of the characters in `range`, and
+    // in it, each from where to where.
+    let drawn = |range: std::ops::Range<u32>| -> [Vec<(f32, f32)>; 2] {
+        let mut page = Page::new(
+            "<style>html, body { margin: 0 }</style>\
+             <p id=p style='font: 20px/1 Ahem; text-decoration: underline red'>\u{c9}p\u{c9}p\u{c9}</p>",
+        );
+        let (text, element) = page.text_of("p");
+        let selection = paint::TextSelection {
+            range,
+            active: true,
+        };
+        page.selected.0.borrow_mut().insert(text, selection);
+        page.controller.invalidate([element]);
+        let painted = page.paint();
+        let mut drawn = [Vec::new(), Vec::new()];
+        for item in painted.artifact.items.iter() {
+            if item.kind != paint::DisplayItemKind::TextDecoration {
+                continue;
+            }
+            let PaintOp::DrawClipped { op, polygon } = &item.op else {
+                panic!("{:?}", item.op)
+            };
+            let PaintOp::DrawRect { rect, flags } = &**op else {
+                panic!("{op:?}")
+            };
+            let left = polygon.iter().fold(f32::INFINITY, |left, p| left.min(p.x));
+            let right = polygon.iter().fold(0.0_f32, |right, p| right.max(p.x));
+            let (left, right) = (left.max(rect.x), right.min(rect.right()));
+            if left < right {
+                drawn[usize::from(flags.color != Color::rgb(255, 0, 0))].push((left, right));
+            }
+        }
+        drawn.each_mut().map(|parts| {
+            parts.sort_by(|a, b| a.0.total_cmp(&b.0));
+            std::mem::take(parts)
+        })
+    };
+    // Its end next to a `p` that isn't selected, whose gap would go on in
+    // it.
+    assert_eq!(
+        drawn(0..3),
+        [vec![(82.0, 100.0)], vec![(0.0, 18.0), (42.0, 60.0)]]
+    );
+    // One on both sides.
+    assert_eq!(
+        drawn(2..3),
+        [vec![(0.0, 18.0), (82.0, 100.0)], vec![(40.0, 60.0)]]
+    );
+    // Only a `p` is selected: nothing of the line is in it, and what is on
+    // either side goes up to it.
+    assert_eq!(
+        drawn(1..2),
+        [vec![(0.0, 20.0), (40.0, 58.0), (82.0, 100.0)], Vec::new()]
     );
 }
 

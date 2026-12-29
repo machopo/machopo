@@ -52,7 +52,13 @@ impl Frames {
         implicit: paint::ImplicitRoot,
         requests: &[IntersectionRequest],
     ) -> Vec<IntersectionGeometry> {
-        let artifact = paint::paint(view, pre, layout::document_size(view), &());
+        let artifact = paint::paint(
+            view,
+            pre,
+            layout::document_size(view),
+            &(),
+            &mut Default::default(),
+        );
         let contains = |target, node| self.contains(target, node);
         paint::intersections(
             view,

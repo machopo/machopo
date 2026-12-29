@@ -1090,6 +1090,23 @@ fn pseudo_elements_images_are_asked_for_where_generated() {
     assert_eq!(taken(&mut page), ["after.png"]);
 }
 
+/// A marker's rules say whether a line under it skips ink, not where the
+/// line is, which is the list item's.
+#[test]
+fn a_markers_rules_say_whether_its_lines_skip_ink() {
+    let mut page = Page::new(
+        "<style>li::marker { text-decoration-skip-ink: none; text-underline-offset: 3px }</style>
+         <ul><li id=li>x</li></ul>",
+    );
+    let pseudo = page.pseudo("li").and_then(|pseudo| pseudo.marker);
+    let inherited = &pseudo.expect("::marker styled").rare_inherited;
+    assert_eq!(
+        inherited.text_decoration_skip_ink,
+        computed_style::TextDecorationSkipInk::None
+    );
+    assert!(inherited.text_underline_offset.is_none());
+}
+
 /// Each image is told of with what it is shown as: painted, an element's
 /// or a pseudo-element's box, or neither (a `list-style-image` on what isn't
 /// a list item, for the items in it). One that is set and is loading is told

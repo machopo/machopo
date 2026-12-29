@@ -23,6 +23,7 @@ mod page;
 mod paint_controller;
 mod property_trees;
 mod raster_invalidation;
+mod skip_ink;
 mod stacking;
 mod svg;
 mod tables;

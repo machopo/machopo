@@ -6,7 +6,8 @@ use std::sync::Arc;
 
 use text::{
     AnalysisOptions, BaseDirection, Cluster, ClusterPosition, FontContext, FontFamily, GlyphSpan,
-    PlainCluster, PlainEnd, RunSpacing, RunStart, ShapeContext, ShapeInput, ShapeStyle, ShapedText,
+    GlyphsKeepingLine, PlainCluster, PlainEnd, RunSpacing, RunStart, ShapeContext, ShapeInput,
+    ShapeStyle, ShapedText,
 };
 
 fn shape(family: &str, text: &str, options: AnalysisOptions) -> Arc<ShapedText> {
@@ -701,4 +702,41 @@ fn a_range_is_read_a_run_at_a_time() {
         assert!(glyphs.len() >= 2, "{text}");
         assert_eq!(glyphs, span.glyphs(&shaped), "{text}");
     }
+}
+
+/// At which of a span's glyphs a line under it is left whole, as its
+/// characters say: none, all, or each glyph's own in the order they are
+/// drawn, of the span's own characters only.
+#[test]
+fn a_span_says_at_which_glyphs_a_line_stays_whole() {
+    let keeping = |text: &str, bytes: std::ops::Range<usize>, is_rtl: bool| {
+        let shaped = shape("Lato", text, AnalysisOptions::default());
+        let span = GlyphSpan {
+            run_index: 0,
+            cluster_range: shaped.position_at(bytes.start)..shaped.position_at(bytes.end),
+            is_rtl,
+            spacing: RunSpacing::default(),
+        };
+        let keeping = span.glyphs_keeping_line(&shaped);
+        if let GlyphsKeepingLine::Each(each) = &keeping {
+            assert_eq!(each.len(), span.glyphs(&shaped).len(), "{text}");
+        }
+        keeping
+    };
+    let each = |keep: &[bool]| GlyphsKeepingLine::Each(keep.to_vec());
+    assert_eq!(keeping("gap", 0..3, false), GlyphsKeepingLine::None);
+    assert_eq!(keeping("/_\\", 0..3, false), GlyphsKeepingLine::All);
+    assert_eq!(
+        keeping("a_b/", 0..4, false),
+        each(&[false, true, false, true])
+    );
+    assert_eq!(keeping("a_b/", 2..4, false), each(&[false, true]));
+    assert_eq!(keeping("a_b/", 0..1, false), GlyphsKeepingLine::None);
+    assert_eq!(keeping("a_b/", 1..2, false), GlyphsKeepingLine::All);
+    assert_eq!(keeping("", 0..0, false), GlyphsKeepingLine::None);
+    // From right to left the last is drawn first.
+    assert_eq!(
+        keeping("\u{5D0}\u{5D1}_\u{5D2}", 0..7, true),
+        each(&[false, true, false, false])
+    );
 }

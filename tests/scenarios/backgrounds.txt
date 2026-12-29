@@ -4,10 +4,11 @@
 # back. Below it a gradient shows only in the text over it: "Change the
 # words" changes that text alone, and the gradient with it. Then a pie of a
 # conic gradient, a frame of a border image and a face of a few pixels:
-# "Change the pictures" changes how each is drawn. Last, pictures among the
+# "Change the pictures" changes how each is drawn. Then pictures among the
 # text: a list's markers, a link's icon and an element shown as a picture.
 # "Change the icons" gives each another one or none, which lays the text out
-# again; the second click brings them back at their sizes.
+# again; the second click brings them back at their sizes. Last, underlines
+# with gaps where letters cross them, which "Draw the lines whole" closes.
 window size=800x600
 navigate about:demo
 wait-loaded
@@ -48,3 +49,14 @@ expect-differs icons #icon-badge
 screenshot icons-changed
 click #icon-change
 wait-text #icon-note "The badge is a picture, 72 wide."
+scroll-to #ink
+capture ink
+screenshot ink
+click #ink-change
+wait-text #ink-note "The lines skip ink: none."
+expect-differs ink #ink-solid
+expect-differs ink #ink-dotted
+expect-differs ink #ink-wavy
+screenshot ink-whole
+click #ink-change
+wait-text #ink-note "The lines skip ink: auto."

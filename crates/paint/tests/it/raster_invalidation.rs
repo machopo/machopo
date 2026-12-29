@@ -39,7 +39,13 @@ fn painted_view(view: &Arc<BoxFragment>) -> Vec<PaintedLayer> {
     let view = view.clone();
     let pre = paint::pre_paint(&view, &Default::default(), 1.0);
     let document = layout::document_size(&view);
-    let artifact = Arc::new(paint::paint(&view, &pre, document, &()));
+    let artifact = Arc::new(paint::paint(
+        &view,
+        &pre,
+        document,
+        &(),
+        &mut Default::default(),
+    ));
     paint::layerize(&artifact, &pre.trees, document)
         .iter()
         .map(|layer| PaintedLayer::new(&artifact, &pre.trees, layer))
@@ -499,7 +505,13 @@ fn backface_visibility_hidden_culls_display_list_and_invalidates_on_flip() {
     let count_red_rects = |html: &str| {
         let view = laid_out(html);
         let pre = paint::pre_paint(&view, &Default::default(), 1.0);
-        let artifact = paint::paint(&view, &pre, layout::document_size(&view), &());
+        let artifact = paint::paint(
+            &view,
+            &pre,
+            layout::document_size(&view),
+            &(),
+            &mut Default::default(),
+        );
         let list = paint::to_display_list(&artifact, &pre.trees);
         list.ops()
             .iter()
@@ -567,7 +579,13 @@ fn svg_use_shapes_across_chunks_have_distinct_ids_and_invalidate_individually() 
     // and a distinct `ItemScopePart::SvgNode` index.
     let view = laid_out(&svg("blue"));
     let pre = paint::pre_paint(&view, &Default::default(), 1.0);
-    let artifact = paint::paint(&view, &pre, layout::document_size(&view), &());
+    let artifact = paint::paint(
+        &view,
+        &pre,
+        layout::document_size(&view),
+        &(),
+        &mut Default::default(),
+    );
     let svg_items: Vec<_> = artifact
         .items
         .iter()

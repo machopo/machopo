@@ -2510,7 +2510,7 @@ mod tests {
     #[test]
     fn paint_skips_draw_glyphs_during_block_period_for_dom_and_svg() {
         let html = r#"<!DOCTYPE html>
-<div style="font-family: WebBlock, sans-serif; font-size: 20px; text-decoration: underline">Hello</div>
+<div style="font-family: WebBlock, sans-serif; font-size: 20px; text-decoration: underline">Higher</div>
 <svg width="200" height="50"><text y="24" font-family="WebBlock, sans-serif" font-size="20">Hello</text></svg>"#;
         let run_paint = |period: AuthorFontDisplayPeriod| {
             let mut dom = dom::Dom::new();
@@ -2544,7 +2544,13 @@ mod tests {
                 })
             });
             let pre = paint::pre_paint(&fragment, &Default::default(), 1.0);
-            let artifact = paint::paint(&fragment, &pre, layout::document_size(&fragment), &());
+            let artifact = paint::paint(
+                &fragment,
+                &pre,
+                layout::document_size(&fragment),
+                &(),
+                &mut Default::default(),
+            );
             let mut dom_glyphs = 0usize;
             let mut svg_glyphs = 0usize;
             let mut decorations = 0usize;
@@ -2569,11 +2575,15 @@ mod tests {
             block_dec > 0,
             "DOM text-decoration must remain visible during FOIT"
         );
+        assert_eq!(
+            block_dec, 1,
+            "the line has no gaps at glyphs that aren't drawn"
+        );
 
         let (swap_dom, swap_svg, swap_dec) = run_paint(AuthorFontDisplayPeriod::Swap);
         assert!(swap_dom > 0, "DOM DrawGlyphs must render during swap");
         assert!(swap_svg > 0, "SVG DrawGlyphs must render during swap");
-        assert!(swap_dec > 0, "DOM text-decoration must render during swap");
+        assert!(swap_dec > 1, "the line has gaps at the glyphs drawn");
     }
 
     #[test]

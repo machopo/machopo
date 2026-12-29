@@ -11,14 +11,21 @@ const RED: Color = Color::rgb(255, 0, 0);
 const LIME: Color = Color::rgb(0, 255, 0);
 const BLUE: Color = Color::rgb(0, 0, 255);
 
-/// Ahem: each character a square of 20px, its line as high.
-const STYLE: &str = "<style>html, body { margin: 0 } body { font: 20px/1 Ahem } p { margin: 0 }\
-     ul { margin: 0 } .clip { background: lime text; width: 200px }</style>";
+/// Ahem: each character a square of 20px, its line as high. An underline is
+/// in it, and there is none of it left if it skips its ink.
+const STYLE: &str = "<style>html, body { margin: 0 } p { margin: 0 }\
+     body { font: 20px/1 Ahem; text-decoration-skip-ink: none } ul { margin: 0 } .clip { background: lime text; width: 200px }</style>";
 
 fn paint_html(html: &str) -> PaintArtifact {
     let (view, _) = crate::page::lay_out(&format!("{STYLE}{html}"), SizeF::new(800.0, 600.0));
     let pre = paint::pre_paint(&view, &Default::default(), 1.0);
-    paint::paint(&view, &pre, layout::document_size(&view), &())
+    paint::paint(
+        &view,
+        &pre,
+        layout::document_size(&view),
+        &(),
+        &mut Default::default(),
+    )
 }
 
 fn r(x: f32, y: f32, width: f32, height: f32) -> RectF {
@@ -246,6 +253,18 @@ fn decorations_strokes_and_markers_are_text() {
             r(0.0, 0.0, 20.0, 20.0),
             r(0.0, 17.0, 20.0, 2.0),
             r(0.0, 10.0, 20.0, 2.0)
+        ]
+    );
+    // With its gaps, where the line skips the text's ink.
+    assert_eq!(
+        only_text(
+            "<div class=clip style='text-decoration: underline 2px red;
+                                    text-decoration-skip-ink: auto'>\u{c9}p\u{c9}</div>"
+        ),
+        [
+            r(0.0, 0.0, 60.0, 20.0),
+            r(0.0, 17.0, 18.0, 2.0),
+            r(42.0, 17.0, 18.0, 2.0)
         ]
     );
     let stroked = "<div class=clip style='-webkit-text-stroke: 2px red'>X</div>";

@@ -47,24 +47,25 @@ impl SvgImagePaint {
     }
 
     /// Paints its document laid out to be drawn into a box `size` big
-    /// (`lay_out` lays it out at a size), CSS px, at
+    /// (`lay_out` lays it out at a size, with `text`), CSS px, at
     /// `device_scale_factor`, unless it already was.
     fn prepare(
         &self,
         size: SizeF,
         device_scale_factor: f32,
-        lay_out: impl FnOnce(SizeF) -> Option<Arc<BoxFragment>>,
+        text: &mut TextContext,
+        lay_out: impl FnOnce(SizeF, &mut TextContext) -> Option<Arc<BoxFragment>>,
     ) {
         let size = self.layout_size(size);
         let key = key(size, device_scale_factor);
         if self.records.borrow().contains_key(&key) {
             return;
         }
-        let Some(fragment) = lay_out(size) else {
+        let Some(fragment) = lay_out(size, text) else {
             return;
         };
         let pre = paint::pre_paint(&fragment, &ScrollOffsets::default(), device_scale_factor);
-        let artifact = paint::paint(&fragment, &pre, size, &());
+        let artifact = paint::paint(&fragment, &pre, size, &(), text.glyph_ink());
         let mut list = paint::to_display_list(&artifact, &pre.trees);
         list.finalize();
         self.records.borrow_mut().insert(key, Arc::new(list));
@@ -140,14 +141,15 @@ impl SvgImage {
         size: SizeF,
         device_scale_factor: f32,
     ) {
-        self.paint.prepare(size, device_scale_factor, |size| {
-            let root = svg_root(cx, &self.document)?;
-            Some(layout::svg_image_fragment(
-                layout::svg_element(cx, token, root),
-                text,
-                size,
-            ))
-        });
+        self.paint
+            .prepare(size, device_scale_factor, text, |size, text| {
+                let root = svg_root(cx, &self.document)?;
+                Some(layout::svg_image_fragment(
+                    layout::svg_element(cx, token, root),
+                    text,
+                    size,
+                ))
+            });
     }
 
     pub(crate) fn record(

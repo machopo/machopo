@@ -730,6 +730,9 @@ fn longhand_to_css(style: &ComputedStyle, id: LonghandId, dest: &mut String) {
             style.rare_inherited.text_underline_position,
             dest,
         ),
+        TextDecorationSkipInk => dest.push_str(crate::text_decor::text_decoration_skip_ink_name(
+            style.rare_inherited.text_decoration_skip_ink,
+        )),
         TextShadow => shadows_to_css(style, &style.rare_inherited.text_shadow, false, dest),
         WebkitTextFillColor => {
             style_color_to_css(style, &style.rare_inherited.text_fill_color, dest)

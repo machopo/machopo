@@ -588,27 +588,19 @@ impl TextFragment {
 
     fn glyphs_ink(&self, glyph_ink: &mut text::GlyphInk) -> RectF {
         let size = self.font_size();
-        let mut fonts: SmallVec<[(&RunFont, usize); 1]> = SmallVec::new();
-        self.for_each_font_of_visible_glyphs(|font, start| fonts.push((font, start)));
-        let ends = fonts
-            .iter()
-            .skip(1)
-            .map(|&(_, start)| start)
-            .chain([usize::MAX]);
         let mut ink = text::InkBounds::EMPTY;
-        for (&(font, start), end) in fonts.iter().zip(ends) {
+        self.for_each_stretch_in_a_font(|font, glyphs| {
             let mut strike =
                 glyph_ink.strike(&font.font, size, font.embolden, font.skew, &font.variations);
             // Each glyph's as kept, with nothing measured in the walk (see
             // `StrikeInk::kept`); glyphs the strike hasn't measured yet
             // (the first text in it) are measured as the walk is made
             // again.
-            let glyphs = start..end;
             let ink_of_font = self
                 .visible_glyphs_ink(glyphs.clone(), |id| strike.kept(id))
                 .or_else(|| self.visible_glyphs_ink(glyphs, |id| Some(strike.glyph(id))));
             ink = ink.union(ink_of_font.unwrap_or(text::InkBounds::EMPTY));
-        }
+        });
         let ink = ink.union(text::InkBounds {
             left: self.visible_start,
             top: -self.ascent(),
@@ -643,6 +635,106 @@ impl TextFragment {
             index = index.saturating_add(1);
         });
         all.then_some(ink)
+    }
+
+    /// Which of the visible glyphs ([`Self::for_each_visible_glyph`]) are
+    /// of characters in `part` of its text node's data: of every cluster
+    /// with one, as [`Self::x_range`] has the whole of a cluster. They are
+    /// next to one another, the run being in one direction.
+    pub fn visible_glyphs_of(&self, part: &std::ops::Range<u32>) -> std::ops::Range<usize> {
+        let TextGlyphs::Shaped(span) = &self.glyphs else {
+            return 0..0;
+        };
+        let mut of_part = 0..0;
+        let mut index = 0_usize;
+        let mut clusters = self.clusters().iter();
+        span.for_each_glyph_count(&self.run.shaped, |glyphs| {
+            let next = index.saturating_add(glyphs);
+            if clusters
+                .next()
+                .is_some_and(|c| c.start < part.end && part.start < c.end)
+            {
+                if of_part.is_empty() {
+                    of_part.start = index;
+                }
+                of_part.end = next;
+            }
+            index = next;
+        });
+        let visible = |index: usize| index.saturating_sub(self.hidden_before);
+        visible(of_part.start)..visible(of_part.end)
+    }
+
+    /// Gives `f` from where to where each visible glyph's outline is within
+    /// a line across the run, from `line.start` to `line.end` below its
+    /// baseline: which glyph it is ([`Self::for_each_visible_glyph`]), and
+    /// its leftmost and rightmost there, from the run's start (`x`; Blink's
+    /// `Font::GetTextIntercepts`). Not of a glyph the line passes by, nor,
+    /// unless `every_glyph`, of one whose character such a line is left
+    /// whole at (`text-decoration-skip-ink`'s `all` and `auto`).
+    pub fn for_each_crossing(
+        &self,
+        line: std::ops::Range<f32>,
+        every_glyph: bool,
+        glyph_ink: &mut text::GlyphInk,
+        mut f: impl FnMut(usize, f32, f32),
+    ) {
+        // Glyphs of no text (an ellipsis) are cut at as any.
+        let keeping = match &self.glyphs {
+            TextGlyphs::Shaped(span) if !every_glyph => span.glyphs_keeping_line(&self.run.shaped),
+            _ => text::GlyphsKeepingLine::None,
+        };
+        let keeps = |index: usize| match &keeping {
+            text::GlyphsKeepingLine::None => false,
+            text::GlyphsKeepingLine::All => true,
+            text::GlyphsKeepingLine::Each(keep) => keep
+                .get(index.saturating_add(self.hidden_before))
+                .copied()
+                .unwrap_or_default(),
+        };
+        if keeping == text::GlyphsKeepingLine::All {
+            return;
+        }
+        let size = self.font_size();
+        self.for_each_stretch_in_a_font(|font, glyphs| {
+            // Its glyphs aren't drawn.
+            if font.is_loading_fallback {
+                return;
+            }
+            let mut strike =
+                glyph_ink.strike(&font.font, size, font.embolden, font.skew, &font.variations);
+            let mut index = 0_usize;
+            self.for_each_visible_glyph(|id, at| {
+                if glyphs.contains(&index) && !keeps(index) {
+                    // The line from the glyph's origin, which may not be on
+                    // the baseline.
+                    let (x, up) = (at.x - self.x, at.y - self.baseline);
+                    if let Some((left, right)) = strike.crossing(id, line.start - up, line.end - up)
+                    {
+                        f(index, x + left, x + right);
+                    }
+                }
+                index = index.saturating_add(1);
+            });
+        });
+    }
+
+    /// Gives `f` each font the visible glyphs are drawn in, with which of
+    /// them are ([`Self::for_each_font_of_visible_glyphs`]).
+    fn for_each_stretch_in_a_font<'a>(
+        &'a self,
+        mut f: impl FnMut(&'a RunFont, std::ops::Range<usize>),
+    ) {
+        let mut fonts: SmallVec<[(&RunFont, usize); 1]> = SmallVec::new();
+        self.for_each_font_of_visible_glyphs(|font, start| fonts.push((font, start)));
+        let ends = fonts
+            .iter()
+            .skip(1)
+            .map(|&(_, start)| start)
+            .chain([usize::MAX]);
+        for (&(font, start), end) in fonts.iter().zip(ends) {
+            f(font, start..end);
+        }
     }
 
     /// The fonts the glyphs [`Self::for_each_visible_glyph`] gives are

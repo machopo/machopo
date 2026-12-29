@@ -168,3 +168,149 @@ fn a_hyphen_and_an_ellipsis_have_their_ink() {
         assert_eq!(run.ink, RectF::new(0.0, -16.0, 20.0, 20.0));
     }
 }
+
+/// Where `run`'s glyphs cross a line from `top` to `bottom` below its
+/// baseline, from its start.
+fn crossings(run: &TextFragment, top: f32, bottom: f32, every_glyph: bool) -> Vec<(f32, f32)> {
+    let mut crossings = Vec::new();
+    run.for_each_crossing(
+        top..bottom,
+        every_glyph,
+        &mut text::GlyphInk::default(),
+        |_, left, right| crossings.push((left, right)),
+    );
+    crossings
+}
+
+/// A line under a run is crossed by each glyph that reaches down to it,
+/// where the glyph is: an Ahem square, not one that is all above the
+/// baseline; not at a character that leaves such a line whole, unless
+/// every glyph is asked for.
+#[test]
+fn a_line_is_crossed_where_the_glyphs_are() {
+    let laid = lay_out(&format!(
+        "{AHEM}<div id=d style='padding: 7px 0 0 30px'>X\u{c9} pX</div>\
+         <div id=s>X/_X</div><div id=all>/_</div><div id=c>\u{4E2D}X</div>"
+    ));
+    let run = &runs(&laid, "d", 0)[0];
+    assert_eq!(
+        crossings(run, 1.0, 3.0, false),
+        [(0.0, 20.0), (60.0, 80.0), (80.0, 100.0)]
+    );
+    // Above the baseline `p` has nothing.
+    assert_eq!(
+        crossings(run, -3.0, -1.0, false),
+        [(0.0, 20.0), (20.0, 40.0), (80.0, 100.0)]
+    );
+    assert_eq!(crossings(run, 4.0, 6.0, false), []);
+    let run = &runs(&laid, "s", 0)[0];
+    assert_eq!(crossings(run, 1.0, 3.0, false), [(0.0, 20.0), (60.0, 80.0)]);
+    assert_eq!(crossings(run, 1.0, 3.0, true).len(), 4);
+    let run = &runs(&laid, "all", 0)[0];
+    assert_eq!(crossings(run, 1.0, 3.0, false), []);
+    assert_eq!(crossings(run, 1.0, 3.0, true).len(), 2);
+}
+
+/// Only the glyphs that show are crossed, each going by its own character:
+/// not those `text-overflow` hides, at the end or before the first that
+/// shows; the ellipsis as any.
+#[test]
+fn only_glyphs_that_show_cross_a_line() {
+    let cut = "width: 70px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap";
+    let laid = lay_out(&format!(
+        "{AHEM}<div id=e style='{cut}'>_X_XXX</div>\
+         <div id=s dir=rtl style='{cut}'>XXXX_X</div>"
+    ));
+    let of = |id: &str| -> Vec<(f32, f32)> {
+        runs(&laid, id, 0)
+            .iter()
+            .flat_map(|run| {
+                crossings(run, 1.0, 3.0, false)
+                    .into_iter()
+                    .map(|c| (c.0 + run.x, c.1 + run.x))
+            })
+            .collect()
+    };
+    // `_X`, and the ellipsis after them.
+    assert_eq!(of("e"), [(20.0, 40.0), (40.0, 60.0)]);
+    // `_X` at the right, and the ellipsis left of them.
+    let mut from_the_left = of("s");
+    from_the_left.sort_by(|a, b| a.0.total_cmp(&b.0));
+    assert_eq!(from_the_left, [(10.0, 30.0), (50.0, 70.0)]);
+}
+
+/// The glyphs of a part of a run's text (what of it is selected) are told,
+/// and what crosses a line is told with which glyph it is: each of a
+/// cluster's, from the left whatever the direction, and only of those that
+/// show.
+#[test]
+fn the_glyphs_of_a_part_are_told() {
+    let cut = "width: 70px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap";
+    let laid = lay_out(&format!(
+        "{AHEM}<div id=p style='padding-left: 30px'>\u{c9}X\u{c9}X</div>\
+         <div id=m style='font: 100px/1 Lato'>aQ\u{326}Q</div>\
+         <div id=r><bdo dir=rtl>abcd</bdo></div>\
+         <div id=s dir=rtl style='{cut}'>XXXX\u{c9}X</div>"
+    ));
+    let between = |id: &str, start: u32, end: u32| {
+        let mut of_text = runs(&laid, id, 0).iter().filter(|run| run.source.is_some());
+        let run = of_text.next().expect("a run of text");
+        run.visible_glyphs_of(&(start..end))
+    };
+    assert_eq!(between("p", 0, 4), 0..4);
+    assert_eq!(between("p", 1, 3), 1..3);
+    assert_eq!(between("p", 0, 1), 0..1);
+    assert_eq!(between("p", 3, u32::MAX), 3..4);
+    // A letter and its mark are two glyphs.
+    assert_eq!(between("m", 1, 3), 1..3);
+    assert_eq!(between("m", 3, 4), 3..4);
+    assert_eq!(between("m", 0, 1), 0..1);
+    assert_eq!(between("r", 0, 1), 3..4);
+    assert_eq!(between("r", 1, 3), 1..3);
+    // The last two show, of six.
+    assert_eq!(between("s", 4, 5), 0..1);
+    assert_eq!(between("s", 5, 6), 1..2);
+    assert_eq!(between("s", 0, 3), 0..0);
+
+    let run = &runs(&laid, "p", 0)[0];
+    let mut which = Vec::new();
+    let glyph_ink = &mut text::GlyphInk::default();
+    run.for_each_crossing(1.0..3.0, false, glyph_ink, |glyph, _, _| which.push(glyph));
+    assert_eq!(which, [1, 3]);
+}
+
+/// Each glyph is crossed in the font it is drawn in, and where it is drawn:
+/// a mark moved off the baseline is as much nearer the line.
+#[test]
+fn a_glyph_is_crossed_in_its_font_and_place() {
+    let laid = lay_out(&format!(
+        "{AHEM}<div id=m style='font-family: Ahem, Lato'>X\u{174}X</div>\
+         <div id=k style='font: 100px/1 Lato'>Q\u{326}</div>"
+    ));
+    let run = &runs(&laid, "m", 0)[0];
+    assert_eq!(run.font_runs().len(), 3, "Ahem, Lato, Ahem");
+    let across = crossings(run, -1.0, 1.0, false);
+    assert_eq!(across.len(), 3);
+    assert_eq!(across[0], (0.0, 20.0));
+    let wide = run.visible_advance;
+    assert_eq!(across[2], (wide - 20.0, wide));
+    // Two of `W`'s strokes meet the baseline, inside its advance.
+    assert!(
+        20.0 < across[1].0 && across[1].1 < wide - 20.0,
+        "{across:?}"
+    );
+
+    let run = &runs(&laid, "k", 0)[0];
+    let (mark, at) = run.glyphs().nth(1).expect("the comma");
+    let down = at.y - run.baseline;
+    assert!(down > 10.0, "Lato puts it lower under a capital: {down}");
+    let font = run.font_runs()[0].font;
+    let mut glyph_ink = text::GlyphInk::default();
+    let own = glyph_ink
+        .strike(&font.font, 100.0, false, 0.0, &[])
+        .crossing(mark, 30.0 - down, 32.0 - down)
+        .expect("the comma is there");
+    let (x, across) = (at.x - run.x, crossings(run, 30.0, 32.0, false));
+    // The tail of `Q` ends above it.
+    assert_eq!(across, [(x + own.0, x + own.1)]);
+}

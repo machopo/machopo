@@ -68,7 +68,13 @@ fn a_child_frame_is_painted_in_its_iframe() {
         PointF::new(0.0, 0.0),
         None,
     );
-    let artifact = paint::paint(&page, &pre, layout::document_size(&page), &());
+    let artifact = paint::paint(
+        &page,
+        &pre,
+        layout::document_size(&page),
+        &(),
+        &mut Default::default(),
+    );
     let painted = fills(&pre, &artifact);
     let yellow = painted
         .iter()
@@ -105,7 +111,13 @@ fn a_child_frame_is_painted_in_its_iframe() {
     );
     // Without the child frame (never laid out), the iframe shows nothing.
     let pre = paint::pre_paint(&page, &Default::default(), 1.0);
-    let artifact = paint::paint(&page, &pre, layout::document_size(&page), &());
+    let artifact = paint::paint(
+        &page,
+        &pre,
+        layout::document_size(&page),
+        &(),
+        &mut Default::default(),
+    );
     assert_eq!(fills(&pre, &artifact).len(), yellow + 1);
     assert_eq!(paint::element_bounds(&page, &pre, frames.id("c")), None);
 }
@@ -136,7 +148,13 @@ fn an_rtl_child_frames_canvas_starts_at_its_origin() {
         PointF::new(0.0, 0.0),
         None,
     );
-    let artifact = paint::paint(&page, &pre, layout::document_size(&page), &());
+    let artifact = paint::paint(
+        &page,
+        &pre,
+        layout::document_size(&page),
+        &(),
+        &mut Default::default(),
+    );
     let canvas = fills(&pre, &artifact)
         .into_iter()
         .find(|&(kind, _, color)| kind == DisplayItemKind::DocumentBackground && color == LIME)
@@ -181,7 +199,13 @@ fn a_hidden_iframe_shows_no_child_frame() {
         PointF::new(0.0, 0.0),
         None,
     );
-    let artifact = paint::paint(&page, &pre, layout::document_size(&page), &());
+    let artifact = paint::paint(
+        &page,
+        &pre,
+        layout::document_size(&page),
+        &(),
+        &mut Default::default(),
+    );
     assert!(
         fills(&pre, &artifact)
             .iter()
@@ -334,7 +358,13 @@ fn nested_child_frames() {
         PointF::new(0.0, 0.0),
         None,
     );
-    let artifact = paint::paint(&page, &pre, layout::document_size(&page), &());
+    let artifact = paint::paint(
+        &page,
+        &pre,
+        layout::document_size(&page),
+        &(),
+        &mut Default::default(),
+    );
     assert_eq!(
         fills(&pre, &artifact).last(),
         Some(&(
@@ -376,7 +406,13 @@ fn a_child_frame_paints_anew_in_an_unchanged_iframe() {
             PointF::new(0.0, 0.0),
             None,
         );
-        let artifact = controller.paint(&page, &pre, layout::document_size(&page), &());
+        let artifact = controller.paint(
+            &page,
+            &pre,
+            layout::document_size(&page),
+            &(),
+            &mut Default::default(),
+        );
         fills(&pre, &artifact).last().map(|(_, _, color)| *color)
     };
     assert_eq!(paint_with(&one), Some(NAVY));
@@ -403,7 +439,13 @@ fn an_iframe_whose_child_frame_went_paints_none_of_it() {
             PointF::new(0.0, 0.0),
             None,
         );
-        let artifact = controller.paint(&page, &pre, layout::document_size(&page), &());
+        let artifact = controller.paint(
+            &page,
+            &pre,
+            layout::document_size(&page),
+            &(),
+            &mut Default::default(),
+        );
         fills(&pre, &artifact)
             .iter()
             .any(|(_, _, color)| *color == NAVY)
@@ -598,7 +640,13 @@ fn a_child_frames_viewport_the_user_cant_scroll_is_no_layer() {
         );
         let composited = paint::composited_scrollers(&pre.trees);
         assert_eq!(composited, [scrollable]);
-        let artifact = paint::paint(&page, &pre, layout::document_size(&page), &());
+        let artifact = paint::paint(
+            &page,
+            &pre,
+            layout::document_size(&page),
+            &(),
+            &mut Default::default(),
+        );
         assert_eq!(
             paint::main_thread_scroll_hit_test_region(&artifact, &pre, &composited),
             paint::ScrollHitTestRegion {
@@ -646,7 +694,13 @@ fn child_frames_viewports_in_the_scroll_hit_test_region() {
         );
         let composited = paint::composited_scrollers(&pre.trees);
         assert_eq!(composited, [true], "the viewport is a layer");
-        let artifact = paint::paint(&page, &pre, layout::document_size(&page), &());
+        let artifact = paint::paint(
+            &page,
+            &pre,
+            layout::document_size(&page),
+            &(),
+            &mut Default::default(),
+        );
         paint::main_thread_scroll_hit_test_region(&artifact, &pre, &composited)
     };
     let region = |cover: &str| region_with("", cover);
@@ -698,7 +752,13 @@ fn a_child_frames_listener_is_over_its_canvas() {
         None,
     );
     let composited = paint::composited_scrollers(&pre.trees);
-    let artifact = paint::paint(&page, &pre, layout::document_size(&page), &());
+    let artifact = paint::paint(
+        &page,
+        &pre,
+        layout::document_size(&page),
+        &(),
+        &mut Default::default(),
+    );
     let region = paint::wheel_event_handler_region(&artifact, &pre, &composited, false);
     let all: Vec<RectF> = region
         .root
@@ -975,7 +1035,13 @@ fn attribution(
         None,
     );
     let composited = paint::composited_scrollers(&pre.trees);
-    let artifact = paint::paint(&page, &pre, layout::document_size(&page), &());
+    let artifact = paint::paint(
+        &page,
+        &pre,
+        layout::document_size(&page),
+        &(),
+        &mut Default::default(),
+    );
     (
         paint::frame_attribution_region(&artifact, &pre, &composited),
         documents,
@@ -1287,7 +1353,13 @@ fn child_frame_canvas_does_not_overwrite_outer_canvas_background() {
         PointF::new(0.0, 0.0),
         None,
     );
-    let artifact = paint::paint(&page, &pre, layout::document_size(&page), &());
+    let artifact = paint::paint(
+        &page,
+        &pre,
+        layout::document_size(&page),
+        &(),
+        &mut Default::default(),
+    );
     assert_eq!(
         artifact.canvas_background,
         Some(gfx::Color::rgb(30, 30, 30)),
@@ -1361,7 +1433,13 @@ fn fullscreen_iframe_backdrop_is_not_treated_as_child_frame() {
         pre_no_children.trees.transform.len() + 2,
         "PrePaint::walk must not walk child frame on iframe::backdrop"
     );
-    let artifact = paint::paint(&view, &pre, layout::document_size(&view), &());
+    let artifact = paint::paint(
+        &view,
+        &pre,
+        layout::document_size(&view),
+        &(),
+        &mut Default::default(),
+    );
     let painted = fills(&pre, &artifact);
     // Child document's `#c` (navy) must be painted ONCE (only inside 100x60 iframe,
     // never duplicated inside the 800x600 backdrop).
@@ -1403,6 +1481,7 @@ fn fullscreen_iframe_backdrop_is_not_treated_as_child_frame() {
         &pre_remote,
         layout::document_size(&view),
         &OneRemote(f_id),
+        &mut Default::default(),
     );
     let remote_items: Vec<_> = art_remote
         .items
@@ -1444,6 +1523,7 @@ fn fullscreen_iframe_backdrop_is_not_treated_as_child_frame() {
         &fs_pre,
         layout::document_size(&fs_view),
         &OneRemote(f_id),
+        &mut Default::default(),
     );
     assert_eq!(
         fs_art

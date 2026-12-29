@@ -117,6 +117,7 @@ pub enum LonghandId {
     TextDecorationThickness,
     TextUnderlineOffset,
     TextUnderlinePosition,
+    TextDecorationSkipInk,
     TextShadow,
     WebkitTextFillColor,
     WebkitTextStrokeWidth,
@@ -555,7 +556,7 @@ impl LonghandId {
     }
 
     /// Every longhand, in declaration order.
-    pub const ALL: [Self; 270] = [
+    pub const ALL: [Self; 271] = [
         Display,
         BoxSizing,
         Position,
@@ -619,6 +620,7 @@ impl LonghandId {
         TextDecorationThickness,
         TextUnderlineOffset,
         TextUnderlinePosition,
+        TextDecorationSkipInk,
         TextShadow,
         WebkitTextFillColor,
         WebkitTextStrokeWidth,
@@ -915,6 +917,7 @@ impl LonghandId {
             "text-decoration-thickness" => TextDecorationThickness,
             "text-underline-offset" => TextUnderlineOffset,
             "text-underline-position" => TextUnderlinePosition,
+            "text-decoration-skip-ink" => TextDecorationSkipInk,
             "text-shadow" => TextShadow,
             "-webkit-text-fill-color" => WebkitTextFillColor,
             "-webkit-text-stroke-width" => WebkitTextStrokeWidth,
@@ -1194,6 +1197,7 @@ impl LonghandId {
             TextDecorationThickness => "text-decoration-thickness",
             TextUnderlineOffset => "text-underline-offset",
             TextUnderlinePosition => "text-underline-position",
+            TextDecorationSkipInk => "text-decoration-skip-ink",
             TextShadow => "text-shadow",
             WebkitTextFillColor => "-webkit-text-fill-color",
             WebkitTextStrokeWidth => "-webkit-text-stroke-width",
@@ -1655,11 +1659,11 @@ impl LonghandId {
 
     /// Whether it applies to `::marker` (css-pseudo 4, "List Markers":
     /// the font properties, `white-space`, `color`, `content`, the text
-    /// properties machopo has (`text-shadow` too, not the decorations), and
-    /// the animation and transition properties;
-    /// Blink's `kValidForMarker`): the others'
-    /// declarations for a marker are ignored, as the list properties',
-    /// which are the list item's.
+    /// properties machopo has (`text-shadow` too, and of the decorations
+    /// only whether they skip ink), and the animation and transition
+    /// properties; Blink's `kValidForMarker`): the others' declarations for
+    /// a marker are ignored, as the list properties', which are the list
+    /// item's.
     pub fn applies_to_marker(self) -> bool {
         matches!(
             self,
@@ -1696,6 +1700,7 @@ impl LonghandId {
                 | OverflowWrap
                 | Direction
                 | UnicodeBidi
+                | TextDecorationSkipInk
                 | TextShadow
                 | Content
                 | TransitionProperty
@@ -1812,6 +1817,7 @@ impl LonghandId {
                 | OverflowWrap
                 | TextUnderlineOffset
                 | TextUnderlinePosition
+                | TextDecorationSkipInk
                 | TextShadow
                 | WebkitTextFillColor
                 | WebkitTextStrokeWidth
@@ -2026,6 +2032,10 @@ impl LonghandId {
             TextUnderlinePosition => {
                 Value::TextUnderlinePosition(crate::text_decor::parse_underline_position(input)?)
             }
+            TextDecorationSkipInk => Value::TextDecorationSkipInk(parse_keyword(
+                input,
+                crate::text_decor::text_decoration_skip_ink,
+            )?),
             // A percentage is the same number (`50%` is `0.5`); out of
             // range is clamped only when computed.
             Opacity | FillOpacity | StrokeOpacity | StopOpacity => {
@@ -3408,6 +3418,7 @@ pub enum Value {
     TextDecorationStyle(computed_style::TextDecorationStyle),
     TextDecorationThickness(crate::text_decor::SpecifiedThickness),
     TextUnderlinePosition(computed_style::TextUnderlinePosition),
+    TextDecorationSkipInk(computed_style::TextDecorationSkipInk),
     /// `filter`; empty for `none`.
     Filter(Arc<[crate::filter::SpecifiedFilter]>),
     Isolation(computed_style::Isolation),
@@ -3659,6 +3670,7 @@ impl Value {
             | Self::TextDecorationLine(_)
             | Self::TextDecorationStyle(_)
             | Self::TextUnderlinePosition(_)
+            | Self::TextDecorationSkipInk(_)
             | Self::Isolation(_)
             | Self::Opacity(_)
             | Self::Overflow(_)
@@ -5663,6 +5675,9 @@ pub fn apply(
         (TextUnderlinePosition, Value::TextUnderlinePosition(v)) => {
             style.rare_inherited_mut().text_underline_position = v
         }
+        (TextDecorationSkipInk, Value::TextDecorationSkipInk(v)) => {
+            set_rare_inherited!(style, text_decoration_skip_ink, v)
+        }
         (TextShadow, Value::BoxShadows(v)) => {
             style.rare_inherited_mut().text_shadow = compute_shadows(&v, cx)
         }
@@ -6340,6 +6355,13 @@ fn copy(id: LonghandId, from: &ComputedStyle, to: &mut ComputedStyle) {
         TextUnderlinePosition => {
             to.rare_inherited_mut().text_underline_position =
                 from.rare_inherited.text_underline_position
+        }
+        TextDecorationSkipInk => {
+            set_rare_inherited!(
+                to,
+                text_decoration_skip_ink,
+                from.rare_inherited.text_decoration_skip_ink
+            )
         }
         TextShadow => to.rare_inherited_mut().text_shadow = from.rare_inherited.text_shadow.clone(),
         WebkitTextFillColor => {

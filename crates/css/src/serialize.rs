@@ -92,6 +92,9 @@ pub(crate) fn value_to_css(value: &Value, dest: &mut String) {
         }
         Value::TextDecorationThickness(v) => v.to_css(dest),
         Value::TextUnderlinePosition(v) => crate::text_decor::underline_position_to_css(*v, dest),
+        Value::TextDecorationSkipInk(v) => {
+            keyword(dest, crate::text_decor::text_decoration_skip_ink_name(*v))
+        }
         Value::Filter(v) => crate::filter::filter_to_css(v, dest),
         Value::Isolation(v) => keyword(dest, crate::filter::isolation_name(*v)),
         Value::Opacity(v) | Value::Number(v) => write_number(dest, (*v).into()),

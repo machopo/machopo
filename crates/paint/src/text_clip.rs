@@ -199,13 +199,14 @@ impl Painter<'_> {
                 ..decoration.clone()
             })
             .collect();
-        let lines = [
+        let lines: Vec<(PaintOp, RectF)> = [
             text_decoration::Line::Under,
             text_decoration::Line::Over,
             text_decoration::Line::Through,
         ]
         .into_iter()
-        .flat_map(|line| decoration_ops(run, &decorations, line, place, dsf));
+        .flat_map(|line| decoration_ops(run, &decorations, line, &place, dsf, self.glyph_ink))
+        .collect();
         mask.extend(
             glyphs
                 .into_iter()

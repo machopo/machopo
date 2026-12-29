@@ -10,7 +10,13 @@ use paint::PaintArtifact;
 fn paint_html(html: &str) -> PaintArtifact {
     let (view, _) = crate::page::lay_out(html, SizeF::new(800.0, 600.0));
     let pre = paint::pre_paint(&view, &Default::default(), 1.0);
-    paint::paint(&view, &pre, layout::document_size(&view), &())
+    paint::paint(
+        &view,
+        &pre,
+        layout::document_size(&view),
+        &(),
+        &mut Default::default(),
+    )
 }
 
 /// The rectangles filled with `color`, in paint order.
