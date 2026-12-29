@@ -2,6 +2,7 @@
 //! some that is there is tested where such memory is made (`viz`).
 
 use std::fs::File;
+use std::io::Read as _;
 use std::os::fd::AsFd as _;
 
 use gl_angle::{Dmabuf, DmabufPlane, Error, WebGl, gl};
@@ -73,5 +74,37 @@ fn what_was_asked_for_is_done_once_its_fence_says_so() {
         let after = open();
         // Other tests have files open meanwhile, a few.
         assert!(after < before + 100, "{before} files, then {after}");
+    });
+}
+
+/// That the GPU does wait is tested where there is something else for it to do (`viz`).
+#[test]
+fn a_fence_that_is_waited_for_is_angles() {
+    with_angle(|display| {
+        let mut context = display.create_context(WebGl::One).unwrap();
+        let mut gl = display.make_current(&mut context).unwrap();
+        picture(&mut gl, None);
+        let open = || std::fs::read_dir("/proc/self/fd").unwrap().count();
+        let before = open();
+        for _ in 0..200 {
+            gl.clear(gl::GL_COLOR_BUFFER_BIT);
+            // Mesa's driver on the CPU has none.
+            if let Some(fence) = gl.flush_with_fence() {
+                assert!(gl.wait_for(fence).is_ok());
+            }
+        }
+        let after = open();
+        assert!(after < before + 100, "{before} files, then {after}");
+        gl.clear_color(0.0, 0.0, 1.0, 1.0);
+        gl.clear(gl::GL_COLOR_BUFFER_BIT);
+        assert!(read(&mut gl).iter().all(|pixel| *pixel == [0, 0, 255, 255]));
+        if gl.renderer().contains("llvmpipe") {
+            // It is still the caller's, to wait for.
+            let (fence, writer) = std::io::pipe().unwrap();
+            let fence = gl.wait_for(fence.into()).unwrap_err();
+            drop(writer);
+            assert_eq!(File::from(fence).read(&mut [0]).unwrap(), 0);
+        }
+        assert_eq!(gl.get_error(), gl::GL_NO_ERROR);
     });
 }

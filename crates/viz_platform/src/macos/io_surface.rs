@@ -153,6 +153,27 @@ impl SurfaceTexture {
         format: wgpu::TextureFormat,
         label: &str,
     ) -> wgpu::Texture {
+        let (usage, used) = (
+            wgpu::TextureUsages::TEXTURE_BINDING,
+            wgpu::TextureUses::RESOURCE,
+        );
+        // SAFETY: the caller's.
+        unsafe { self.to_use(device, format, label, usage, used) }
+    }
+
+    /// As one of `device`'s, for wgpu to use as `usage` says, `initially` as it says.
+    ///
+    /// # Safety
+    ///
+    /// As of [`to_sample`](Self::to_sample), and it was made for that.
+    pub(super) unsafe fn to_use(
+        &self,
+        device: &wgpu::Device,
+        format: wgpu::TextureFormat,
+        label: &str,
+        usage: wgpu::TextureUsages,
+        initially: wgpu::TextureUses,
+    ) -> wgpu::Texture {
         let descriptor = wgpu::TextureDescriptor {
             label: Some(label),
             size: wgpu::Extent3d {
@@ -164,11 +185,11 @@ impl SurfaceTexture {
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
             format,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING,
+            usage,
             view_formats: &[],
         };
         // SAFETY: that is what it was made as (`new`). The reference to it goes with the
-        // texture, which wgpu keeps as long as anything submitted samples it.
+        // texture, which wgpu keeps as long as anything submitted uses it.
         let texture = unsafe {
             wgpu::hal::metal::Device::texture_from_raw(
                 self.raw.clone(),
@@ -182,13 +203,7 @@ impl SurfaceTexture {
         };
         // SAFETY: it is of this device, as `descriptor` says, and there is something in
         // it, as the caller says.
-        unsafe {
-            device.create_texture_from_hal::<Metal>(
-                texture,
-                &descriptor,
-                wgpu::TextureUses::RESOURCE,
-            )
-        }
+        unsafe { device.create_texture_from_hal::<Metal>(texture, &descriptor, initially) }
     }
 }
 

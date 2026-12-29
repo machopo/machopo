@@ -5,6 +5,8 @@
 //! A texture is a [`SharedTexture`] while it is the other's, and an [`AcquiredTexture`]
 //! while it is this device's. Each is had by whoever may use it then, so that neither
 //! draws to it while the other reads.
+//!
+//! A [`LentTexture`] is the other way round: this device draws to it, and ANGLE samples it.
 
 use gfx::Size;
 use objc2::rc::{Retained, autoreleasepool};
@@ -15,9 +17,10 @@ use objc2_io_surface::{
     kIOSurfaceWidth,
 };
 use objc2_metal::{
-    MTLClearColor, MTLCommandBuffer as _, MTLCommandBufferStatus, MTLCommandEncoder as _,
-    MTLCommandQueue as _, MTLDevice as _, MTLLoadAction, MTLPixelFormat, MTLRenderPassDescriptor,
-    MTLResource as _, MTLSharedEvent, MTLStoreAction, MTLTexture, MTLTextureUsage,
+    MTLClearColor, MTLCommandBuffer, MTLCommandBufferStatus, MTLCommandEncoder as _,
+    MTLCommandQueue as _, MTLDevice as _, MTLEvent, MTLLoadAction, MTLPixelFormat,
+    MTLRenderPassDescriptor, MTLResource as _, MTLSharedEvent, MTLStoreAction, MTLTexture,
+    MTLTextureUsage,
 };
 use wgpu::hal::api::Metal;
 
@@ -63,6 +66,28 @@ impl SharedTextures {
 
     /// One of `size`, which is transparent. It is the other's first.
     pub fn make(&self, size: Size) -> Result<SharedTexture, String> {
+        let (usage, used) = (
+            wgpu::TextureUsages::TEXTURE_BINDING,
+            wgpu::TextureUses::RESOURCE,
+        );
+        self.make_for(size, usage, used).map(SharedTexture)
+    }
+
+    /// One of `size` for this device to draw to and the other to sample. It is transparent.
+    pub fn make_lent(&self, size: Size) -> Result<LentTexture, String> {
+        let (usage, used) = (
+            wgpu::TextureUsages::RENDER_ATTACHMENT,
+            wgpu::TextureUses::COLOR_TARGET,
+        );
+        self.make_for(size, usage, used).map(LentTexture)
+    }
+
+    fn make_for(
+        &self,
+        size: Size,
+        usage: wgpu::TextureUsages,
+        initially: wgpu::TextureUses,
+    ) -> Result<Shared, String> {
         // Before there is memory for it, which may be a lot.
         let sides = 1..=self.device.limits().max_texture_dimension_2d;
         if !sides.contains(&size.width) || !sides.contains(&size.height) {
@@ -70,12 +95,17 @@ impl SharedTextures {
         }
         autoreleasepool(|_| {
             let surface = surface(size)?;
-            self.of(&surface)
+            self.of(&surface, usage, initially)
         })
     }
 
     /// The memory of `surface`, one of [`surface`]'s, whatever is in it.
-    fn of(&self, surface: &IOSurfaceRef) -> Result<SharedTexture, String> {
+    fn of(
+        &self,
+        surface: &IOSurfaceRef,
+        usage: wgpu::TextureUsages,
+        initially: wgpu::TextureUses,
+    ) -> Result<Shared, String> {
         let size = (surface.width(), surface.height());
         // SAFETY: `surface` made it of one plane, whose pixels are of 4 bytes.
         let texture = unsafe {
@@ -91,19 +121,19 @@ impl SharedTextures {
         clear(&texture.raw)?;
         let event = texture.raw.device().newSharedEvent().ok_or("no event")?;
         // SAFETY: it was made for this device, of that format, and is clear.
-        let sampled = unsafe {
+        let used = unsafe {
             let format = wgpu::TextureFormat::Bgra8Unorm;
-            texture.to_sample(&self.device, format, "viz shared texture")
+            texture.to_use(&self.device, format, "viz shared texture", usage, initially)
         };
-        Ok(SharedTexture(Shared {
+        Ok(Shared {
             queue: self.queue.clone(),
-            texture: sampled,
+            texture: used,
             metal: OfMetal {
                 texture: texture.raw,
                 event,
             },
-            drawn: 1,
-        }))
+            next: 1,
+        })
     }
 }
 
@@ -113,14 +143,16 @@ pub struct SharedTexture(Shared);
 /// A texture that is this device's to sample.
 pub struct AcquiredTexture(Shared);
 
+/// A texture that is the other's to sample, but for what [`draw`](Self::draw) does.
+pub struct LentTexture(Shared);
+
 struct Shared {
     queue: wgpu::Queue,
     texture: wgpu::Texture,
     metal: OfMetal,
-    /// What the event is set to when the other has drawn to it the next time. Each
-    /// texture has an event of its own: what is drawn to two of them may be done in any
-    /// order.
-    drawn: u64,
+    /// What the event is set to when either is done with it the next time. Each texture has
+    /// an event of its own: what is drawn to two of them may be done in any order.
+    next: u64,
 }
 
 struct OfMetal {
@@ -145,7 +177,7 @@ impl SharedTexture {
     /// The event, and what the other is to have the GPU set it to once what it draws from
     /// now on is drawn.
     pub fn to_signal(&self) -> (&ProtocolObject<dyn MTLSharedEvent>, u64) {
-        (&self.0.metal.event, self.0.drawn)
+        self.0.to_signal()
     }
 
     /// Has it be this device's, in what is submitted from now on. The GPU waits for the
@@ -155,9 +187,6 @@ impl SharedTexture {
         let mut shared = self.0;
         if is_signalled {
             shared.wait();
-            // 2^64 times are never drawn: at 1000 each second they are half a billion
-            // years.
-            shared.drawn = shared.drawn.saturating_add(1);
         }
         AcquiredTexture(shared)
     }
@@ -176,24 +205,89 @@ impl AcquiredTexture {
     }
 }
 
+impl LentTexture {
+    /// What the other samples.
+    pub fn memory(&self) -> &ProtocolObject<dyn MTLTexture> {
+        &self.0.metal.texture
+    }
+
+    /// The event, and what the other is to have the GPU set it to once all is done that it
+    /// was asked to do with the texture till now.
+    pub fn to_signal(&self) -> (&ProtocolObject<dyn MTLSharedEvent>, u64) {
+        self.0.to_signal()
+    }
+
+    /// To be drawn to only by what [`draw`](Self::draw) is given.
+    pub fn target(&self) -> &wgpu::Texture {
+        &self.0.texture
+    }
+
+    /// Submits `commands`, which draw to all of it. The GPU waits for the other to be done
+    /// with it first, if `is_signalled`, as [`to_signal`](Self::to_signal) says; without,
+    /// that is done already. The other is to have the GPU wait for the event to be what is
+    /// given.
+    pub fn draw(
+        &mut self,
+        is_signalled: bool,
+        commands: wgpu::CommandBuffer,
+    ) -> Result<u64, String> {
+        let Self(shared) = self;
+        if is_signalled {
+            shared.wait();
+        }
+        shared.queue.submit([commands]);
+        shared.signal().ok_or_else(|| "the device is lost".into())
+    }
+}
+
 impl Shared {
+    fn to_signal(&self) -> (&ProtocolObject<dyn MTLSharedEvent>, u64) {
+        (&self.metal.event, self.next)
+    }
+
+    /// 2^64 times are never drawn: at 1000 each second they are half a billion years.
+    fn take_next(&mut self) -> u64 {
+        let next = self.next;
+        self.next = next.saturating_add(1);
+        next
+    }
+
     /// Has the queue wait for the event: Metal does nothing that comes after such a wait
     /// on a queue before the event is set, of whatever is submitted. If it never is, as
     /// when the GPU was reset, the system goes on after five seconds.
-    fn wait(&self) {
+    fn wait(&mut self) {
+        let value = self.take_next();
+        let waits = self.submit(|commands, event| commands.encodeWaitForEvent_value(event, value));
+        if !waits {
+            tracing::debug!("viz_platform: a picture was not acquired");
+        }
+    }
+
+    /// Has the queue set the event once it did all that was submitted till now, to what is
+    /// given.
+    fn signal(&mut self) -> Option<u64> {
+        let value = self.take_next();
+        let signals = self.submit(|commands, event| commands.encodeSignalEvent_value(event, value));
+        signals.then_some(value)
+    }
+
+    /// Submits what `encode` has the queue do with the event: whether it is, which it isn't
+    /// if the device is lost, as wgpu has it.
+    fn submit(
+        &self,
+        encode: impl FnOnce(&ProtocolObject<dyn MTLCommandBuffer>, &ProtocolObject<dyn MTLEvent>),
+    ) -> bool {
         autoreleasepool(|_| {
             // SAFETY: nothing is destroyed through it.
             let queue = unsafe { self.queue.as_hal::<Metal>() };
             let commands = queue.and_then(|queue| queue.as_raw().commandBuffer());
             let Some(commands) = commands else {
-                // The device is lost, as wgpu has it.
-                tracing::debug!("viz_platform: a picture was not acquired");
-                return;
+                return false;
             };
-            let event = ProtocolObject::from_ref(&*self.metal.event);
-            commands.encodeWaitForEvent_value(event, self.drawn);
+            encode(&commands, ProtocolObject::from_ref(&*self.metal.event));
             commands.commit();
-        });
+            true
+        })
     }
 }
 
@@ -326,13 +420,17 @@ mod tests {
         let gpu = Gpu::new();
         let surface = surface(Size::new(61, 37)).unwrap();
         with_bytes(&surface, |bytes| bytes.fill(0x5a));
-        let texture = gpu.textures().of(&surface).unwrap();
+        let (usage, used) = (
+            wgpu::TextureUsages::TEXTURE_BINDING,
+            wgpu::TextureUses::RESOURCE,
+        );
+        let texture = gpu.textures().of(&surface, usage, used).unwrap();
         with_bytes(&surface, |bytes| {
             for row in bytes.chunks(surface.bytes_per_row()) {
                 assert!(row[..61 * 4].iter().all(|byte| *byte == 0));
             }
         });
-        let texture = texture.memory();
+        let texture = &texture.metal.texture;
         assert_eq!((texture.width(), texture.height()), (61, 37));
         assert_eq!(
             registry_id(&gpu.device),
@@ -355,8 +453,10 @@ mod tests {
         }
         let most = gpu.device.limits().max_texture_dimension_2d;
         for size in [(0, 8), (8, 0), (most + 1, 8), (8, u32::MAX)] {
-            let error = textures.make(Size::new(size.0, size.1)).err().unwrap();
+            let size = Size::new(size.0, size.1);
+            let error = textures.make(size).err().unwrap();
             assert!(error.starts_with("no texture is"), "{error}");
+            assert_eq!(textures.make_lent(size).err(), Some(error));
         }
     }
 
@@ -392,6 +492,48 @@ mod tests {
         let (event, value) = texture.to_signal();
         assert!(event.signaledValue() < value);
         assert_eq!(value, next);
+    }
+
+    /// The other way round: what this device draws waits for the other to have read, and is
+    /// what the other waits for.
+    #[test]
+    fn the_gpu_waits_for_what_the_other_reads() {
+        let gpu = Gpu::new();
+        let mut texture = gpu.textures().make_lent(Size::new(8, 8)).unwrap();
+        let format = wgpu::TextureFormat::Bgra8Unorm;
+        assert_eq!(texture.target().format(), format);
+        let drawing = |texture: &LentTexture| {
+            let view = texture.target().create_view(&Default::default());
+            let mut encoder = gpu.device.create_command_encoder(&Default::default());
+            encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations::default(),
+                })],
+                ..Default::default()
+            });
+            encoder.finish()
+        };
+        let event = texture.to_signal().0.retain();
+        let drawn = texture.draw(false, drawing(&texture)).unwrap();
+        assert!(gpu.is_done_within(TIMEOUT));
+        assert!(event.waitUntilSignaledValue_timeoutMS(drawn, 30_000));
+        let mut last = drawn;
+        for _ in 0..2 {
+            let (_, read) = texture.to_signal();
+            assert!(read > last);
+            let drawn = texture.draw(true, drawing(&texture)).unwrap();
+            assert!(!gpu.is_done_within(Duration::from_millis(100)));
+            assert_eq!(event.signaledValue(), last);
+            event.setSignaledValue(read);
+            assert!(gpu.is_done_within(TIMEOUT));
+            assert!(drawn > read);
+            assert!(event.waitUntilSignaledValue_timeoutMS(drawn, 30_000));
+            assert_eq!(event.signaledValue(), drawn);
+            last = drawn;
+        }
     }
 
     /// What is drawn to one says nothing of another.

@@ -90,23 +90,44 @@ impl Current<'_> {
         is_told
     }
 
-    /// ANGLE has told the device's immediate context of all that it was asked for, as it
-    /// was: what that is told now comes after.
+    /// What is asked for from now on the GPU does only once `fence`, of
+    /// [`device`](Self::device), is set to `value`, by another device on it: whether it
+    /// waits.
+    pub fn wait_for(&mut self, fence: &ID3D11Fence, value: u64) -> bool {
+        self.tell(fence, |context| {
+            // SAFETY: the fence is of the context's device, which has a reference to it until
+            // the GPU is done with it.
+            unsafe { context.Wait(fence, value) }
+        })
+    }
+
     fn signal(&mut self, fence: &ID3D11Fence, value: u64) -> bool {
+        self.tell(fence, |context| {
+            // SAFETY: as in `wait_for`.
+            unsafe { context.Signal(fence, value) }
+        })
+    }
+
+    /// Has the device's immediate context be told something of `fence`: whether it was, which
+    /// it isn't if that is another device's. ANGLE has told it of all that it was asked for,
+    /// as it was: what that is told now comes after.
+    fn tell(
+        &mut self,
+        fence: &ID3D11Fence,
+        what: impl FnOnce(&ID3D11DeviceContext4) -> windows::core::Result<()>,
+    ) -> bool {
         let Ok(device) = self.device() else {
             return false;
         };
-        // SAFETY: the fence is of this device, or else nothing is asked for. This is the
-        // thread that uses the device's immediate context, and nobody does meanwhile. The
-        // context has a reference to the fence until the GPU is done with it.
-        unsafe {
-            fence.GetDevice().as_ref() == Ok(&device)
-                && device
-                    .GetImmediateContext()
-                    .and_then(|context| context.cast::<ID3D11DeviceContext4>())
-                    .and_then(|context| context.Signal(fence, value))
-                    .is_ok()
-        }
+        // SAFETY: this is the thread that uses the device's immediate context, and nobody
+        // does meanwhile.
+        let context = unsafe {
+            if fence.GetDevice().as_ref() != Ok(&device) {
+                return false;
+            }
+            device.GetImmediateContext()
+        };
+        context.and_then(|context| what(&context.cast()?)).is_ok()
     }
 }
 

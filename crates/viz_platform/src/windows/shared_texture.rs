@@ -5,6 +5,8 @@
 //! A texture is a [`SharedTexture`] while it is the other's, and an [`AcquiredTexture`]
 //! while it is this device's. Each is had by whoever may use it then, so that neither
 //! draws to it while the other reads.
+//!
+//! A [`LentTexture`] is the other way round: this device draws to it, and ANGLE samples it.
 
 use std::os::windows::io::{AsRawHandle as _, FromRawHandle as _, OwnedHandle};
 
@@ -16,7 +18,9 @@ use windows::Win32::Graphics::Direct3D11::{
     D3D11_RESOURCE_MISC_SHARED, D3D11_RESOURCE_MISC_SHARED_NTHANDLE, D3D11_TEXTURE2D_DESC,
     D3D11_USAGE_DEFAULT, ID3D11Device, ID3D11Device5, ID3D11Fence, ID3D11Texture2D,
 };
-use windows::Win32::Graphics::Direct3D12::{ID3D12Device, ID3D12Fence, ID3D12Resource};
+use windows::Win32::Graphics::Direct3D12::{
+    ID3D12CommandQueue, ID3D12Device, ID3D12Fence, ID3D12Resource,
+};
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC};
 use windows::Win32::Graphics::Dxgi::{
     DXGI_SHARED_RESOURCE_READ, DXGI_SHARED_RESOURCE_WRITE, IDXGIResource1,
@@ -46,6 +50,30 @@ impl SharedTextures {
     /// One of `size`, which is the other's first. What is in it may be what another
     /// program left there: the other clears it before all else.
     pub fn make(&self, size: Size) -> Result<SharedTexture, String> {
+        let (usage, used) = (
+            wgpu::TextureUsages::TEXTURE_BINDING,
+            // It is in `D3D12_RESOURCE_STATE_COMMON` whenever the other is done with it, which
+            // a queue that samples it takes it from, and leaves it in, with no barrier:
+            // `RESOURCE` is that.
+            wgpu::TextureUses::RESOURCE,
+        );
+        self.make_for(size, usage, used).map(SharedTexture)
+    }
+
+    /// One of `size` for this device to draw to and the other to sample. As with
+    /// [`make`](Self::make), the other clears it.
+    pub fn make_lent(&self, size: Size) -> Result<LentTexture, String> {
+        // wgpu's name for `D3D12_RESOURCE_STATE_COMMON` with a barrier from it.
+        let (usage, used) = (wgpu::TextureUsages::RENDER_ATTACHMENT, LENT);
+        self.make_for(size, usage, used).map(LentTexture)
+    }
+
+    fn make_for(
+        &self,
+        size: Size,
+        usage: wgpu::TextureUsages,
+        initially: wgpu::TextureUses,
+    ) -> Result<Shared, String> {
         // Before there is memory for it, which may be a lot.
         let sides = 1..=self.device.limits().max_texture_dimension_2d;
         if !sides.contains(&size.width) || !sides.contains(&size.height) {
@@ -56,17 +84,24 @@ impl SharedTextures {
         let (memory, opened) =
             texture(&self.others, &here, size).map_err(failed("a shared texture"))?;
         let fences = Fences::new(&self.others, &here).map_err(failed("a shared fence"))?;
-        Ok(SharedTexture(Shared {
+        Ok(Shared {
+            device: self.device.clone(),
             queue: self.queue.clone(),
-            texture: self.sampled(opened, size),
+            texture: self.used(opened, size, usage, initially),
             memory,
             fences,
-            drawn: 1,
-        }))
+            next: 1,
+        })
     }
 
     /// `opened`, which is of this device and `size`, as [`texture`] made it, as wgpu's.
-    fn sampled(&self, opened: ID3D12Resource, size: Size) -> wgpu::Texture {
+    fn used(
+        &self,
+        opened: ID3D12Resource,
+        size: Size,
+        usage: wgpu::TextureUsages,
+        initially: wgpu::TextureUses,
+    ) -> wgpu::Texture {
         let descriptor = wgpu::TextureDescriptor {
             label: Some("viz shared texture"),
             size: wgpu::Extent3d {
@@ -78,11 +113,11 @@ impl SharedTextures {
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
             format: wgpu::TextureFormat::Rgba8Unorm,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING,
+            usage,
             view_formats: &[],
         };
         // SAFETY: `descriptor` says what it was made as. wgpu has a reference to it as long
-        // as anything submitted samples it.
+        // as anything submitted uses it.
         let texture = unsafe {
             wgpu::hal::dx12::Device::texture_from_raw(
                 opened,
@@ -93,15 +128,10 @@ impl SharedTextures {
                 descriptor.sample_count,
             )
         };
-        // SAFETY: it is of this device. It is in `D3D12_RESOURCE_STATE_COMMON` whenever the
-        // other is done with it, which a queue that samples it takes it from, and leaves it
-        // in, with no barrier: `RESOURCE` is that.
+        // SAFETY: it is of this device. `initially` stands for how the other leaves it.
         unsafe {
-            self.device.create_texture_from_hal::<Dx12>(
-                texture,
-                &descriptor,
-                wgpu::TextureUses::RESOURCE,
-            )
+            self.device
+                .create_texture_from_hal::<Dx12>(texture, &descriptor, initially)
         }
     }
 }
@@ -112,16 +142,22 @@ pub struct SharedTexture(Shared);
 /// A texture that is this device's to sample.
 pub struct AcquiredTexture(Shared);
 
+/// A texture that is the other's to sample, but for what [`draw`](Self::draw) does.
+pub struct LentTexture(Shared);
+
+/// What wgpu has one as while the other samples it: in `D3D12_RESOURCE_STATE_COMMON`.
+const LENT: wgpu::TextureUses = wgpu::TextureUses::PRESENT;
+
 struct Shared {
+    device: wgpu::Device,
     queue: wgpu::Queue,
     texture: wgpu::Texture,
     /// The same, as the other has it.
     memory: ID3D11Texture2D,
     fences: Fences,
-    /// What the fence is set to when the other has drawn to it the next time. Each
-    /// texture has a fence of its own: what is drawn to two of them may be done in any
-    /// order.
-    drawn: u64,
+    /// What the fence is set to when either is done with it the next time. Each texture has
+    /// a fence of its own: what is drawn to two of them may be done in any order.
+    next: u64,
 }
 
 impl SharedTexture {
@@ -133,7 +169,7 @@ impl SharedTexture {
     /// The fence, and what the other is to have the GPU set it to once what it draws from
     /// now on is drawn.
     pub fn to_signal(&self) -> (&ID3D11Fence, u64) {
-        (&self.0.fences.others, self.0.drawn)
+        self.0.to_signal()
     }
 
     /// Has it be this device's, in what is submitted from now on. The GPU waits for the
@@ -143,9 +179,6 @@ impl SharedTexture {
         let mut shared = self.0;
         if is_signalled {
             shared.wait();
-            // 2^64 times are never drawn: at 1000 each second they are half a billion
-            // years.
-            shared.drawn = shared.drawn.saturating_add(1);
         }
         AcquiredTexture(shared)
     }
@@ -164,23 +197,97 @@ impl AcquiredTexture {
     }
 }
 
+impl LentTexture {
+    /// What the other samples.
+    pub fn memory(&self) -> &ID3D11Texture2D {
+        &self.0.memory
+    }
+
+    /// The fence, and what the other is to have the GPU set it to once all is done that it
+    /// was asked to do with the texture till now.
+    pub fn to_signal(&self) -> (&ID3D11Fence, u64) {
+        self.0.to_signal()
+    }
+
+    /// To be drawn to only by what [`draw`](Self::draw) is given.
+    pub fn target(&self) -> &wgpu::Texture {
+        &self.0.texture
+    }
+
+    /// Submits `commands`, which draw to all of it. The GPU waits for the other to be done
+    /// with it first, if `is_signalled`, as [`to_signal`](Self::to_signal) says; without,
+    /// that is done already. The other is to have the GPU wait for the fence to be what is
+    /// given.
+    pub fn draw(
+        &mut self,
+        is_signalled: bool,
+        commands: wgpu::CommandBuffer,
+    ) -> Result<u64, String> {
+        let Self(shared) = self;
+        if is_signalled {
+            shared.wait();
+        }
+        let label = Some("lent texture's handing over");
+        let described = wgpu::CommandEncoderDescriptor { label };
+        let mut hand_over = shared.device.create_command_encoder(&described);
+        hand_over.transition_resources(
+            std::iter::empty(),
+            std::iter::once(wgpu::TextureTransition {
+                texture: &shared.texture,
+                selector: None,
+                state: LENT,
+            }),
+        );
+        shared.queue.submit([commands, hand_over.finish()]);
+        shared.signal()
+    }
+}
+
 impl Shared {
+    fn to_signal(&self) -> (&ID3D11Fence, u64) {
+        (&self.fences.others, self.next)
+    }
+
+    /// 2^64 times are never drawn: at 1000 each second they are half a billion years.
+    fn take_next(&mut self) -> u64 {
+        let next = self.next;
+        self.next = next.saturating_add(1);
+        next
+    }
+
     /// Has the queue wait for the fence: it does nothing of what is submitted from now on
     /// before.
     fn wait(&mut self) {
-        // SAFETY: nothing is destroyed through it.
-        let queue = unsafe { self.queue.as_hal::<Dx12>() };
-        let Some(queue) = queue else {
-            tracing::debug!("viz_platform: a picture was not acquired");
-            return;
-        };
-        self.fences.waited = self.drawn;
+        let value = self.take_next();
         // SAFETY: a queue may be told to wait on any thread. The fence, which is of its
         // device, is there till it has (`Shared::drop`).
-        if let Err(error) = unsafe { queue.as_raw().Wait(&self.fences.here, self.drawn) } {
-            // The device is lost.
+        let waits = self.tell(value, |queue, fence| unsafe { queue.Wait(fence, value) });
+        if let Err(error) = waits {
             tracing::debug!(%error, "viz_platform: a picture was not acquired");
         }
+    }
+
+    /// Has the queue set the fence once it did all that was submitted till now, to what is
+    /// given.
+    fn signal(&mut self) -> Result<u64, String> {
+        let value = self.take_next();
+        // SAFETY: as in `wait`.
+        self.tell(value, |queue, fence| unsafe { queue.Signal(fence, value) })?;
+        Ok(value)
+    }
+
+    /// Tells the queue of the fence, which it has something to do with till that is `value`.
+    /// An error if the device is lost.
+    fn tell(
+        &mut self,
+        value: u64,
+        what: impl FnOnce(&ID3D12CommandQueue, &ID3D12Fence) -> windows::core::Result<()>,
+    ) -> Result<(), String> {
+        // SAFETY: nothing is destroyed through it.
+        let queue = unsafe { self.queue.as_hal::<Dx12>() };
+        let queue = queue.ok_or("the device is lost")?;
+        self.fences.told = value;
+        what(queue.as_raw(), &self.fences.here).map_err(|error| error.to_string())
     }
 }
 
@@ -188,8 +295,8 @@ impl Shared {
 struct Fences {
     others: ID3D11Fence,
     here: ID3D12Fence,
-    /// What a queue was last told to wait for.
-    waited: u64,
+    /// What the queue was last told to wait for, or to set it to.
+    told: u64,
 }
 
 impl Fences {
@@ -214,7 +321,7 @@ impl Fences {
         Ok(Self {
             others,
             here: open(here, &handle)?,
-            waited: 0,
+            told: 0,
         })
     }
 }
@@ -222,8 +329,8 @@ impl Fences {
 impl Drop for Shared {
     fn drop(&mut self) {
         // SAFETY: any thread may ask what it is at, which is past all if the device is lost.
-        if unsafe { self.fences.here.GetCompletedValue() } < self.fences.waited {
-            // The queue may still wait for it, and isn't said to hold on to it. What is
+        if unsafe { self.fences.here.GetCompletedValue() } < self.fences.told {
+            // The queue may still have to do with it, and isn't said to hold on to it. What is
             // submitted now is done after that, though it is nothing. (Never to let go of
             // the fence would keep its device, too: Direct3D 12 has one for a GPU, and
             // gives no other for one that is lost as long as anyone has it.)
@@ -412,9 +519,10 @@ mod tests {
         for gpu in &gpus {
             let most = gpu.ours.0.limits().max_texture_dimension_2d;
             for size in [(0, 8), (8, 0), (most + 1, 8), (8, u32::MAX)] {
-                let error = gpu.textures().make(Size::new(size.0, size.1)).err();
-                let error = error.unwrap();
+                let size = Size::new(size.0, size.1);
+                let error = gpu.textures().make(size).err().unwrap();
                 assert!(error.starts_with("no texture is"), "{error}");
+                assert_eq!(gpu.textures().make_lent(size).err(), Some(error));
             }
         }
         // For one GPU to sample what another drew, where there are two.
@@ -461,6 +569,54 @@ mod tests {
             let (_, value) = texture.to_signal();
             assert!(at(&texture) < value);
             assert_eq!(value, next);
+        }
+    }
+
+    /// The other way round: what this device draws waits for the other to have read, and is
+    /// what the other waits for.
+    #[test]
+    fn the_gpu_waits_for_what_the_other_reads() {
+        let _alone = one_at_a_time();
+        for gpu in gpus() {
+            let mut texture = gpu.textures().make_lent(Size::new(8, 8)).unwrap();
+            let fence = texture.0.fences.here.clone();
+            // SAFETY: any thread may ask.
+            let at = || unsafe { fence.GetCompletedValue() };
+            let format = wgpu::TextureFormat::Rgba8Unorm;
+            assert_eq!(texture.target().format(), format);
+            let drawing = |texture: &LentTexture| {
+                let view = texture.target().create_view(&Default::default());
+                let mut encoder = gpu.ours.0.create_command_encoder(&Default::default());
+                encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations::default(),
+                    })],
+                    ..Default::default()
+                });
+                encoder.finish()
+            };
+            let mut last = texture.draw(false, drawing(&texture)).unwrap();
+            assert!(gpu.is_done_within(TIMEOUT));
+            for _ in 0..2 {
+                let (_, read) = texture.to_signal();
+                assert!(read > last);
+                let drawn = texture.draw(true, drawing(&texture)).unwrap();
+                assert!(!gpu.is_done_within(Duration::from_millis(100)));
+                assert_eq!(at(), last);
+                set(&fence, read);
+                assert!(gpu.is_done_within(TIMEOUT));
+                assert!(drawn > read);
+                // It is set after what was submitted, which is all that is waited for.
+                let asked = std::time::Instant::now();
+                while at() < drawn {
+                    assert!(asked.elapsed() < TIMEOUT, "it is at {}", at());
+                    std::thread::yield_now();
+                }
+                last = drawn;
+            }
         }
     }
 

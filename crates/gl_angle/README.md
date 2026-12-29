@@ -25,6 +25,7 @@ gl.clear(gl::GL_COLOR_BUFFER_BIT);
 - **畫進別人配的記憶體，Linux**：`Current::create_texture_in` 收一個 `Dmabuf`，給一個 texture，版面要是配它的驅動說的（`soundness.md`），modifier 是 `Display::dmabuf_modifiers` 裡的。**匯入時就清成透明**，裡面原本有什麼（可能是別的程式的畫面）看不到。OpenGL 的第 0 列在下面，它在記憶體裡是第一列。畫完叫 `flush_with_fence`：給一個 sync_file，別的驅動等它；`None` 是已經在 CPU 上等完了（lavapipe 沒有）。
 - **畫進別人配的記憶體，macOS**：`Current::create_texture_in` 收一個 `MTLTexture`，要是 ANGLE 那張顯示卡的同一個 `MTLDevice` 做的、BGRA8 或 RGBA8、能畫也能取樣；不是的話是錯誤。**這裡不清**：ANGLE 的 Metal 後端沒有清 texture 的函式，由配它的人先清好。畫完叫 `flush_and_signal`：GPU 做完時把那個 `MTLSharedEvent` 設成說的數字；`false` 是已經在 CPU 上等完了，不會設。
 - **畫進別人配的記憶體，Windows**：`Current::create_texture_in` 收一個 `ID3D11Texture2D`，要是 `Current::device` 那個 device 做的、BGRA8 或 RGBA8、能畫也能取樣、只有一層；不是的話是錯誤。**匯入時就清成透明**，和 Linux 一樣。畫完叫 `flush_and_signal`：GPU 做完時把那個 `ID3D11Fence` 設成說的數字；`false` 同上。
+- **等別人做完，由 GPU 等**：`Current::wait_for` 之後要 GPU 做的，都等另一個 device 做完才開始，CPU 不等。Linux 上收一個 sync_file，收不了時還回來（`Err`），由呼叫者自己等；macOS 和 Windows 上收畫完時設的那種 event、fence 和數字，`false` 是沒有在等。讀別人畫好的 texture 用這個：等、`copy_sub_texture` 複製出來、`flush_with_fence`（或 `flush_and_signal`）告訴對方讀完了。
 - **做完了沒有，不等**：`Current::submit` 叫 GPU 開始做到現在為止的全部，給一個 `Fence`；`Fence::is_done` 隨時可以問，那時哪個 context 是現在的、它自己的還在不在都沒關係。`flush` 不保證開始：同一張圖還在畫時 ANGLE 可以先留著。建不出記號時當場等完，GPU 重置了也算做完，所以不會有人一直等。
 - **context 會不見**：`get_graphics_reset_status` 不是 0，或 `make_current` 是 `Error::ContextLost`。有兩種，用 `Display::is_lost` 分：GPU 重置了，之前的 context 都不能再用，也建不了新的（Metal 沒有這種）；或者只有這一個，別的照常：驅動出錯、記憶體配置失敗，或 ANGLE 的後端碰到它沒料到的錯誤（Windows 上，第一個頂點的位置超過 32 位元就會）。`lose_context` 讓一個不見，給測試用。
 
@@ -60,9 +61,9 @@ gl.clear(gl::GL_COLOR_BUFFER_BIT);
 | `volumes.rs` | 有好幾層的 texture，像素在陣列裡和在緩衝區裡（一塊一塊壓縮的也是），一次要好每一級的大小，sampler |
 | `contexts.rs` | 交錯著畫、一個關掉、一個不見了、拿別人的編號：都不影響別的 context |
 | `refused.rs` | 太短的 slice、程式自己的位址、沒有的編號、讀過緩衝區的結尾、WebGL 沒有的 |
-| `dmabuf.rs` | 不是 dmabuf 的檔案、太小的、不認得的版面都是錯誤；畫完的記號（只有 Linux）。真的畫進去的、匯入時清掉的、指定顯示卡的在 `viz` 的測試：配記憶體的和知道 UUID 的在那裡 |
-| `metal.rs` | 畫進別人的 `MTLTexture`，讀回來每個像素都對；不能畫的是錯誤；event 真的會設；照號碼指定顯示卡（只有 macOS） |
-| `d3d11.rs` | 畫進別人的 `ID3D11Texture2D`，讀回來每個像素都對，匯入時清掉；不能畫的、別的 device 的是錯誤；fence 真的會設；放掉之後不留 reference；照給的 device 畫（只有 Windows） |
+| `dmabuf.rs` | 不是 dmabuf 的檔案、太小的、不認得的版面都是錯誤；畫完的記號，等別人的（只有 Linux）。真的畫進去的、匯入時清掉的、指定顯示卡的在 `viz` 的測試：配記憶體的和知道 UUID 的在那裡 |
+| `metal.rs` | 畫進別人的 `MTLTexture`，讀回來每個像素都對；不能畫的是錯誤；event 真的會設，真的會等；照號碼指定顯示卡（只有 macOS） |
+| `d3d11.rs` | 畫進別人的 `ID3D11Texture2D`，讀回來每個像素都對，匯入時清掉；不能畫的、別的 device 的是錯誤；fence 真的會設，真的會等；放掉之後不留 reference；照給的 device 畫（只有 Windows） |
 | `open.rs` | 只開一次；沒有驅動時是錯誤，不當掉（只有 Linux） |
 
 「同時拿兩個 context」這類編譯不過的，在 `src/lib.rs` 的文件測試。

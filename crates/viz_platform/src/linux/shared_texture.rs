@@ -20,7 +20,7 @@ use super::vulkan::{
 /// What they are: R8G8B8A8, which is what WebGL draws. Both devices make an image of the
 /// memory for the same uses, as how it is laid out may depend on them; these are
 /// ANGLE's (`DmaBufImageSiblingVkLinux`).
-const KIND: ImageKind = ImageKind {
+pub(super) const KIND: ImageKind = ImageKind {
     label: "viz shared texture",
     format: vk::Format::R8G8B8A8_UNORM,
     usage: vk::ImageUsageFlags::from_raw(
@@ -37,16 +37,16 @@ const KIND: ImageKind = ImageKind {
 
 /// Makes them, all on one device.
 pub struct SharedTextures {
-    on: Arc<Device>,
+    pub(super) on: Arc<Device>,
 }
 
 /// The device they are on. Each has a part in it, as they go to other threads and may
 /// be there after whoever made them.
-struct Device {
-    vulkan: VulkanDevice,
-    queue: wgpu::Queue,
+pub(super) struct Device {
+    pub(super) vulkan: VulkanDevice,
+    pub(super) queue: wgpu::Queue,
     /// Held by whoever submits.
-    submit_lock: Arc<Mutex<()>>,
+    pub(super) submit_lock: Arc<Mutex<()>>,
 }
 
 impl SharedTextures {
@@ -169,21 +169,7 @@ impl Shared {
     fn set_ready(&self, drawn: OwnedFd) -> bool {
         // SAFETY: `ready` is of this device, and the last submission it was in is done
         // (`acquire`).
-        let Err((drawn, err)) = (unsafe { import_sync_file(&self.on.vulkan, self.ready, drawn) })
-        else {
-            return true;
-        };
-        tracing::warn!(%err, "viz_platform: a picture's fence is waited for on the CPU");
-        let timeout = rustix::event::Timespec::try_from(SUBMISSION_TIMEOUT).ok();
-        let mut waits = [rustix::event::PollFd::new(
-            &drawn,
-            rustix::event::PollFlags::IN,
-        )];
-        // A GPU that takes longer has hung: what is shown then doesn't matter.
-        if let Err(err) = rustix::event::poll(&mut waits, timeout.as_ref()) {
-            tracing::warn!(%err, "viz_platform: waiting for a picture's fence");
-        }
-        false
+        unsafe { has_wait(&self.on.vulkan, self.ready, drawn) }
     }
 
     /// Submits the change of who the image is of, after `ready` if it `waits`.
@@ -220,6 +206,39 @@ impl Shared {
     }
 }
 
+/// Has the next wait for `semaphore` be one for `fence`, a sync_file: whether it is. If the
+/// driver doesn't take it, `fence` is waited for here.
+///
+/// # Safety
+///
+/// `semaphore` is one of `vulkan`'s, and in no submission that isn't done.
+pub(super) unsafe fn has_wait(
+    vulkan: &VulkanDevice,
+    semaphore: vk::Semaphore,
+    fence: OwnedFd,
+) -> bool {
+    // SAFETY: the caller's.
+    let Err((fence, err)) = (unsafe { import_sync_file(vulkan, semaphore, fence) }) else {
+        return true;
+    };
+    tracing::warn!(%err, "viz_platform: another driver's fence is waited for on the CPU");
+    wait_for_sync_file(&fence);
+    false
+}
+
+/// Waits till the GPU did what `fence` is of, a sync_file: for a driver that takes none.
+pub fn wait_for_sync_file(fence: &OwnedFd) {
+    let timeout = rustix::event::Timespec::try_from(SUBMISSION_TIMEOUT).ok();
+    let mut waits = [rustix::event::PollFd::new(
+        fence,
+        rustix::event::PollFlags::IN,
+    )];
+    // A GPU that takes longer has hung: what is shown then doesn't matter.
+    if let Err(err) = rustix::event::poll(&mut waits, timeout.as_ref()) {
+        tracing::warn!(%err, "viz_platform: waiting for another driver's fence");
+    }
+}
+
 impl Drop for Shared {
     fn drop(&mut self) {
         // SAFETY: `ready` was made by `create_semaphore`, and goes. This waits for the
@@ -233,22 +252,21 @@ impl Drop for Shared {
 }
 
 #[cfg(test)]
-mod tests {
-    use std::os::fd::{BorrowedFd, FromRawFd as _};
+pub(super) mod tests {
+    use std::os::fd::BorrowedFd;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::{Duration, Instant};
 
-    use wgpu::hal::api::Vulkan;
-
+    use super::super::test_decoder::SlowWork;
     use super::super::{
         VulkanDriver, gpu_memory, request_device_exporting_sync_files, vulkan_driver,
     };
     use super::*;
 
-    const LINEAR: u64 = 0;
+    pub const LINEAR: u64 = 0;
     const MESAS_ON_THE_CPU: i32 = vk::DriverId::MESA_LLVMPIPE.as_raw();
 
-    fn instance() -> wgpu::Instance {
+    pub fn instance() -> wgpu::Instance {
         let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
         descriptor.backends = wgpu::Backends::VULKAN;
         wgpu::Instance::new(descriptor)
@@ -256,7 +274,7 @@ mod tests {
 
     /// Textures on each GPU here whose driver can share them, the CPU's too: none on a
     /// machine without any.
-    fn on_each(instance: &wgpu::Instance) -> Vec<(wgpu::Adapter, SharedTextures)> {
+    pub fn on_each(instance: &wgpu::Instance) -> Vec<(wgpu::Adapter, SharedTextures)> {
         let adapters = pollster::block_on(instance.enumerate_adapters(wgpu::Backends::VULKAN));
         let mut all = Vec::new();
         for adapter in adapters {
@@ -346,88 +364,7 @@ mod tests {
         }
     }
 
-    /// Work for a queue that only computes, which goes on while the one that draws does
-    /// something else: a GPU does what is on one queue in turn, whoever waits.
-    struct SlowWork {
-        raw: ash::Device,
-        /// When it is done: a sync_file.
-        done: OwnedFd,
-    }
-
-    impl SlowWork {
-        /// None where the GPU has no such queue.
-        fn new(adapter: &wgpu::Adapter) -> Option<Self> {
-            const LEN: u64 = 64 << 20;
-            // SAFETY: everything is made here, of a device that is here alone, and is
-            // used as Vulkan has it. It is let go of with the process, but for the
-            // device, which is kept.
-            unsafe {
-                let hal = adapter.as_hal::<Vulkan>().unwrap();
-                let instance = hal.shared_instance().raw_instance();
-                let physical = hal.raw_physical_device();
-                let families = instance.get_physical_device_queue_family_properties(physical);
-                let family = families.iter().position(|family| {
-                    let has = |flags| family.queue_flags.contains(flags);
-                    has(vk::QueueFlags::COMPUTE) && !has(vk::QueueFlags::GRAPHICS)
-                })?;
-                let queues = [vk::DeviceQueueCreateInfo::default()
-                    .queue_family_index(family as u32)
-                    .queue_priorities(&[1.0])];
-                let extensions = [ash::khr::external_semaphore_fd::NAME.as_ptr()];
-                let info = vk::DeviceCreateInfo::default()
-                    .queue_create_infos(&queues)
-                    .enabled_extension_names(&extensions);
-                let raw = instance.create_device(physical, &info, None).unwrap();
-                let info = vk::BufferCreateInfo::default()
-                    .size(LEN)
-                    .usage(vk::BufferUsageFlags::TRANSFER_DST);
-                let buffer = raw.create_buffer(&info, None).unwrap();
-                let needs = raw.get_buffer_memory_requirements(buffer);
-                let info = vk::MemoryAllocateInfo::default()
-                    .allocation_size(needs.size)
-                    .memory_type_index(needs.memory_type_bits.trailing_zeros());
-                let memory = raw.allocate_memory(&info, None).unwrap();
-                raw.bind_buffer_memory(buffer, memory, 0).unwrap();
-                let info = vk::CommandPoolCreateInfo::default().queue_family_index(family as u32);
-                let pool = raw.create_command_pool(&info, None).unwrap();
-                let info = vk::CommandBufferAllocateInfo::default()
-                    .command_pool(pool)
-                    .command_buffer_count(1);
-                let commands = raw.allocate_command_buffers(&info).unwrap();
-                raw.begin_command_buffer(commands[0], &Default::default())
-                    .unwrap();
-                for with in 0..200 {
-                    raw.cmd_fill_buffer(commands[0], buffer, 0, LEN, with);
-                }
-                raw.end_command_buffer(commands[0]).unwrap();
-                let sync_file = vk::ExternalSemaphoreHandleTypeFlags::SYNC_FD;
-                let mut export = vk::ExportSemaphoreCreateInfo::default().handle_types(sync_file);
-                let info = vk::SemaphoreCreateInfo::default().push_next(&mut export);
-                let semaphores = [raw.create_semaphore(&info, None).unwrap()];
-                let submit = vk::SubmitInfo::default()
-                    .command_buffers(&commands)
-                    .signal_semaphores(&semaphores);
-                let queue = raw.get_device_queue(family as u32, 0);
-                raw.queue_submit(queue, &[submit], vk::Fence::null())
-                    .unwrap();
-                let exports = ash::khr::external_semaphore_fd::Device::new(instance, &raw);
-                let info = vk::SemaphoreGetFdInfoKHR::default()
-                    .semaphore(semaphores[0])
-                    .handle_type(sync_file);
-                let done = OwnedFd::from_raw_fd(exports.get_semaphore_fd(&info).unwrap());
-                Some(Self { raw, done })
-            }
-        }
-    }
-
-    impl Drop for SlowWork {
-        fn drop(&mut self) {
-            // SAFETY: nothing else uses the device's queue.
-            unsafe { self.raw.device_wait_idle() }.unwrap();
-        }
-    }
-
-    fn is_done(fence: BorrowedFd<'_>) -> bool {
+    pub fn is_done(fence: BorrowedFd<'_>) -> bool {
         let mut waits = [rustix::event::PollFd::new(
             &fence,
             rustix::event::PollFlags::IN,
@@ -444,42 +381,50 @@ mod tests {
         texture.on.vulkan.device.poll(wait).unwrap();
     }
 
-    /// In a process of its own: when another test lets go of the GPU's memory, all that
-    /// this process has the GPU do next waits for what it does already, and so for the
-    /// other's work, asked to or not.
-    #[test]
-    fn the_gpu_waits_for_what_the_other_draws() {
+    /// Whether this is a process for the test `name` alone; if not, it passes in one.
+    pub fn is_alone(name: &str) -> bool {
         const INSIDE: &str = "VIZ_PLATFORM_TEST_ALONE";
-        if std::env::var_os(INSIDE).is_none() {
-            let name = "linux::shared_texture::tests::the_gpu_waits_for_what_the_other_draws";
+        let is_alone = std::env::var_os(INSIDE).is_some();
+        if !is_alone {
             let status = std::process::Command::new(std::env::current_exe().unwrap())
                 .args(["--exact", "--nocapture", name])
                 .env(INSIDE, "1")
                 .status()
                 .unwrap();
             assert!(status.success());
+        }
+        is_alone
+    }
+
+    /// In a process of its own: when another test lets go of the GPU's memory, all that
+    /// this process has the GPU do next waits for what it does already, and so for the
+    /// other's work, asked to or not.
+    #[test]
+    fn the_gpu_waits_for_what_the_other_draws() {
+        let name = "linux::shared_texture::tests::the_gpu_waits_for_what_the_other_draws";
+        if !is_alone(name) {
             return;
         }
         let instance = instance();
         for (adapter, textures) in on_each(&instance) {
             let name = adapter.get_info().name;
-            let slow = || SlowWork::new(&adapter);
-            let fence = |slow: &SlowWork| Some(slow.done.try_clone().unwrap());
+            let slow = || SlowWork::new(&adapter).unwrap();
+            let fence = |slow: &SlowWork| Some(slow.fence().unwrap());
             let texture = textures.make(Size::new(64, 64), &[LINEAR]).unwrap();
             let Some(one) = slow() else {
                 eprintln!("skipped {name}: no queue of its own for the other's work");
                 continue;
             };
             let acquired = texture.acquire(fence(&one));
-            let was_done = is_done(one.done.as_fd());
+            let was_done = one.is_done();
             eprintln!("{name}: done before it was waited for: {was_done}");
             finish(&acquired.0);
-            assert!(is_done(one.done.as_fd()), "{name}: it was read too early");
+            assert!(one.is_done(), "{name}: it was read too early");
 
             // What it is waited for with is used again, and gone, only once it isn't
             // waited for any more.
             let waited = |slow: &SlowWork, began: Instant| {
-                is_done(slow.done.as_fd()) || began.elapsed() >= SUBMISSION_TIMEOUT
+                slow.is_done() || began.elapsed() >= SUBMISSION_TIMEOUT
             };
             let (began, other) = (Instant::now(), slow().unwrap());
             let texture = acquired.release().acquire(fence(&other)).release();

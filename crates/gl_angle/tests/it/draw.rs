@@ -2,7 +2,9 @@
 
 use gl_angle::{ActiveInfo, Current, WebGl, gl};
 
-use crate::angle::{BYTES, SIDE, picture, program, program_of, read, triangle, with_angle};
+use crate::angle::{
+    BYTES, SIDE, in_each, picture, program, program_of, read, triangle, with_angle,
+};
 
 const RED: [u8; 4] = [255, 0, 0, 255];
 const BLUE: [u8; 4] = [0, 0, 255, 255];
@@ -249,6 +251,98 @@ fn a_texture_is_copied_to_another() {
             gl.copy_texture(from, from, SIDE, SIDE);
             assert_eq!(gl.get_error(), gl::GL_INVALID_OPERATION, "{webgl:?}");
         }
+    });
+}
+
+/// The numbers in it are the same as if they were written there, whatever its format says
+/// that they stand for.
+#[test]
+fn a_texture_of_another_format_has_the_same_numbers() {
+    with_angle(|display| {
+        let mut context = display.create_context(WebGl::Two).unwrap();
+        let mut gl = display.make_current(&mut context).unwrap();
+        gl.pixel_store_i(gl::GL_UNPACK_ALIGNMENT, 1);
+        let mut pixels: Vec<u8> = (0..BYTES).map(|at| (at * 7 % 256) as u8).collect();
+        for pixel in pixels.chunks_mut(4) {
+            pixel[3] = 255;
+        }
+        let from = picture(&mut gl, Some(&pixels));
+        let without_alpha: Vec<u8> = pixels
+            .chunks(4)
+            .flat_map(|its| &its[..3])
+            .copied()
+            .collect();
+        picture(&mut gl, None);
+        let sampled = program_of(
+            &mut gl,
+            "attribute vec2 at; void main() { gl_Position = vec4(at * 4.0, 0.0, 1.0); }",
+            "precision highp float; uniform sampler2D its;
+            void main() { gl_FragColor = texture2D(its, gl_FragCoord.xy / 32.0); }",
+        );
+        triangle(&mut gl);
+        gl.use_program(sampled);
+        // How far one number is from the next in it, of 255.
+        for (format, of, step) in [
+            (gl::GL_RGBA, gl::GL_RGBA, 0),
+            (gl::GL_RGBA8, gl::GL_RGBA, 0),
+            (gl::GL_SRGB8_ALPHA8, gl::GL_RGBA, 0),
+            (gl::GL_RGB5_A1, gl::GL_RGBA, 9),
+            (gl::GL_RGBA4, gl::GL_RGBA, 17),
+            (gl::GL_RGB, gl::GL_RGB, 0),
+            (gl::GL_RGB8, gl::GL_RGB, 0),
+            (gl::GL_SRGB8, gl::GL_RGB, 0),
+            (gl::GL_RGB565, gl::GL_RGB, 9),
+        ] {
+            let written = if of == gl::GL_RGB {
+                &without_alpha
+            } else {
+                &pixels
+            };
+            let [written, copied] = [Some(&written[..]), None].map(|pixels| {
+                let texture = gl.create_texture();
+                gl.bind_texture(gl::GL_TEXTURE_2D, texture);
+                let nearest = gl::GL_NEAREST as i32;
+                gl.tex_parameter_i(gl::GL_TEXTURE_2D, gl::GL_TEXTURE_MIN_FILTER, nearest);
+                gl.tex_parameter_i(gl::GL_TEXTURE_2D, gl::GL_TEXTURE_MAG_FILTER, nearest);
+                let (target, format) = (gl::GL_TEXTURE_2D, format as i32);
+                let kind = gl::GL_UNSIGNED_BYTE;
+                gl.tex_image_2d(target, 0, format, SIDE, SIDE, 0, of, kind, pixels);
+                if pixels.is_none() {
+                    gl.copy_sub_texture(from, texture, 0, [0, 0], [SIDE, SIDE]);
+                }
+                gl.draw_arrays(gl::GL_TRIANGLES, 0, 3);
+                read(&mut gl)
+            });
+            let numbers = written.as_flattened().iter().zip(copied.as_flattened());
+            let most = numbers.map(|(one, other)| one.abs_diff(*other)).max();
+            assert!(most <= Some(step), "{format:#x}: {most:?}");
+            assert!(written.iter().any(|pixel| pixel[..3] != written[0][..3]));
+        }
+    });
+}
+
+#[test]
+fn a_texture_is_copied_to_a_part_of_another() {
+    in_each(|gl| {
+        let from = picture(gl, Some(&[0x7F; BYTES]));
+        let to = picture(gl, Some(&[0; BYTES]));
+        gl.copy_sub_texture(from, to, 0, [3, 5], [7, 9]);
+        let pixels = read(gl);
+        for (at, pixel) in pixels.iter().enumerate() {
+            let (x, y) = (at as i32 % SIDE, at as i32 / SIDE);
+            let is_copied = (3..10).contains(&x) && (5..14).contains(&y);
+            assert_eq!(*pixel, [if is_copied { 0x7F } else { 0 }; 4], "{x}, {y}");
+        }
+        // There is no such level yet, and it isn't as large.
+        gl.copy_sub_texture(from, to, 1, [0, 0], [1, 1]);
+        assert_eq!(gl.get_error(), gl::GL_INVALID_OPERATION);
+        gl.copy_sub_texture(from, to, 0, [SIDE - 6, 0], [7, 1]);
+        assert_eq!(gl.get_error(), gl::GL_INVALID_VALUE);
+        let half = SIDE / 2;
+        let (target, rgba) = (gl::GL_TEXTURE_2D, gl::GL_RGBA);
+        let kind = gl::GL_UNSIGNED_BYTE;
+        gl.tex_image_2d(target, 1, rgba as i32, half, half, 0, rgba, kind, None);
+        gl.copy_sub_texture(from, to, 1, [0, 0], [half, half]);
     });
 }
 

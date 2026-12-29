@@ -253,3 +253,25 @@ fn a_gpu_is_asked_for_by_its_number() {
     // It takes only those of its own `MTLDevice`.
     gl.create_texture_in(&other.texture(|_| ())).unwrap();
 }
+
+#[test]
+fn what_is_asked_for_waits_for_an_event() {
+    with_angle(|display| {
+        let other = Other::new();
+        let mut context = display.create_context(WebGl::One).unwrap();
+        let mut gl = display.make_current(&mut context).unwrap();
+        picture(&mut gl, None);
+        let (event, done) = (other.event(), other.event());
+        for (turn, value) in [(1, 0xffff_ffff), (2, 0x1_0000_0000)] {
+            assert!(gl.wait_for(&event, value));
+            gl.clear(gl::GL_COLOR_BUFFER_BIT);
+            assert!(gl.flush_and_signal(&done, turn));
+            assert!(!done.waitUntilSignaledValue_timeoutMS(turn, 100));
+            // It isn't set here.
+            assert!(event.signaledValue() < value);
+            event.setSignaledValue(value);
+            assert!(done.waitUntilSignaledValue_timeoutMS(turn, TIMEOUT_MS));
+        }
+        assert_eq!(gl.get_error(), gl::GL_NO_ERROR);
+    });
+}

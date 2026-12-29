@@ -4,11 +4,11 @@
 use std::time::{Duration, Instant};
 
 use gl_angle::{Current, Display, Error, Gpu, WebGl, gl};
-use windows::Win32::Foundation::HMODULE;
+use windows::Win32::Foundation::{CloseHandle, GENERIC_ALL, HMODULE};
 use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP};
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
-use windows::core::{BOOL, IUnknown, Interface};
+use windows::core::{BOOL, IUnknown, Interface, PCWSTR};
 
 use crate::angle::{SIDE, picture, program, read, triangle, with_angle};
 
@@ -88,6 +88,26 @@ fn fence(device: &ID3D11Device) -> ID3D11Fence {
     }
     .unwrap();
     fence.unwrap()
+}
+
+/// One fence, as `its` device has it and as `another` on the same GPU does.
+fn shared_fence(its: &ID3D11Device, another: &ID3D11Device) -> (ID3D11Fence, ID3D11Fence) {
+    let (mut fence, mut anothers) = (None::<ID3D11Fence>, None);
+    // SAFETY: each is a place for the one that is made. The handle is closed once it is
+    // opened.
+    unsafe {
+        let its: ID3D11Device5 = its.cast().unwrap();
+        its.CreateFence(0, D3D11_FENCE_FLAG_SHARED, &raw mut fence)
+            .unwrap();
+        let fence = fence.unwrap();
+        let handle = fence
+            .CreateSharedHandle(None, GENERIC_ALL.0, PCWSTR::null())
+            .unwrap();
+        let another: ID3D11Device5 = another.cast().unwrap();
+        another.OpenSharedFence(handle, &raw mut anothers).unwrap();
+        CloseHandle(handle).unwrap();
+        (fence, anothers.unwrap())
+    }
 }
 
 /// What `fence` is at.
@@ -280,6 +300,40 @@ fn a_fence_is_set_once_what_was_asked_for_is_done() {
             wait_for(&fence, value);
             assert_eq!(at(&fence), value);
         }
+        assert_eq!(gl.get_error(), gl::GL_NO_ERROR);
+    });
+}
+
+#[test]
+fn what_is_asked_for_waits_for_a_fence() {
+    with_angle(|display| {
+        let mut context = display.create_context(WebGl::One).unwrap();
+        let mut gl = display.make_current(&mut context).unwrap();
+        picture(&mut gl, None);
+        let its = gl.device().unwrap();
+        let done = fence(&its);
+        let another = device();
+        let (other, anothers) = shared_fence(&its, &another);
+        let set = |value| {
+            // SAFETY: the fence is of the device, whose immediate context nobody else uses.
+            unsafe {
+                let context = another.GetImmediateContext().unwrap();
+                let context: ID3D11DeviceContext4 = context.cast().unwrap();
+                context.Signal(&anothers, value).unwrap();
+                context.Flush();
+            }
+        };
+        for (turn, value) in [(1, 0xffff_ffff), (2, 0x1_0000_0000)] {
+            assert!(gl.wait_for(&other, value));
+            gl.clear(gl::GL_COLOR_BUFFER_BIT);
+            assert!(gl.flush_and_signal(&done, turn));
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            assert_eq!(at(&done), turn - 1);
+            set(value);
+            wait_for(&done, turn);
+        }
+        // Another device's is left alone.
+        assert!(!gl.wait_for(&anothers, u64::MAX));
         assert_eq!(gl.get_error(), gl::GL_NO_ERROR);
     });
 }

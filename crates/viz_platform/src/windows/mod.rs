@@ -33,7 +33,7 @@ pub use adapters::{gpu_listed, gpu_memory};
 pub use d3d11::open_d3d11_device;
 pub use dcomp::WindowsDCompPresenter;
 pub use nv12::{d3d12_device, is_device_removed, nv12_texture};
-pub use shared_texture::{AcquiredTexture, SharedTexture, SharedTextures};
+pub use shared_texture::{AcquiredTexture, LentTexture, SharedTexture, SharedTextures};
 pub use surface_host::{SurfaceHost, WindowSurfaces, composition_surfaces_supported};
 pub use vsync::{WindowsVSyncBackend, WindowsVSyncSource, create_windows_vsync_source};
 

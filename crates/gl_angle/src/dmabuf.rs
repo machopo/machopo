@@ -3,7 +3,7 @@
 
 use std::fs::File;
 use std::io::{Seek as _, SeekFrom};
-use std::os::fd::{AsRawFd as _, BorrowedFd, FromRawFd as _, OwnedFd};
+use std::os::fd::{AsRawFd as _, BorrowedFd, FromRawFd as _, IntoRawFd as _, OwnedFd};
 use std::ptr::{null, null_mut};
 
 use crate::current::Current;
@@ -253,6 +253,39 @@ impl Current<'_> {
             self.finish();
         }
         fence
+    }
+
+    /// What is asked for from now on the GPU does only once `fence` says so, a sync_file of
+    /// what another driver on it does. It is given back if the driver takes none (Mesa's on
+    /// the CPU): it is for the caller to wait for.
+    pub fn wait_for(&mut self, fence: OwnedFd) -> Result<(), OwnedFd> {
+        let attributes = [
+            ffi::EGL_SYNC_NATIVE_FENCE_FD_ANDROID.cast_signed(),
+            fence.as_raw_fd(),
+            ffi::EGL_NONE.cast_signed(),
+        ];
+        // SAFETY: the context is current, and so its display is the thread's, and open. The
+        // list ends with `EGL_NONE`, and ANGLE reads it only during the call. The file in it
+        // is open, and ANGLE's from then on if there is a sync.
+        let (display, sync) = unsafe {
+            let display = ffi::eglGetCurrentDisplay();
+            let kind = ffi::EGL_SYNC_NATIVE_FENCE_ANDROID;
+            let sync = ffi::eglCreateSyncKHR(display, kind, attributes.as_ptr());
+            (display, sync)
+        };
+        if sync.is_null() {
+            return Err(fence);
+        }
+        // Not to be closed twice.
+        let _angles = fence.into_raw_fd();
+        // SAFETY: the display is open, and the sync was made just now and not used after
+        // this. What is to wait for it still does. Nothing is only if the context is lost,
+        // and then nothing is done either.
+        unsafe {
+            ffi::eglWaitSyncKHR(display, sync, 0);
+            ffi::eglDestroySyncKHR(display, sync);
+        }
+        Ok(())
     }
 }
 

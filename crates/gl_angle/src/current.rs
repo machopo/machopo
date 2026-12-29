@@ -428,11 +428,25 @@ impl<'a> Current<'a> {
     /// as large. Nothing else of the context's has a part in it, nor is changed
     /// (`GL_CHROMIUM_copy_texture`, which ANGLE has in each context).
     pub fn copy_texture(&mut self, from: u32, to: u32, width: i32, height: i32) {
+        self.copy_sub_texture(from, to, 0, [0, 0], [width, height]);
+    }
+
+    /// The same of the lowest rows of `from` and their first pixels, `size` of them, which are
+    /// at `at` in the `level` of `to` then.
+    pub fn copy_sub_texture(
+        &mut self,
+        from: u32,
+        to: u32,
+        level: i32,
+        at: [i32; 2],
+        size: [i32; 2],
+    ) {
         let (target, as_it_is) = (ffi::GL_TEXTURE_2D, 0);
+        let ([x, y], [width, height]) = (at, size);
         // SAFETY: the context is current. All that is given is numbers, which ANGLE checks.
         unsafe {
             ffi::glCopySubTextureCHROMIUM(
-                from, 0, target, to, 0, 0, 0, 0, 0, width, height, as_it_is, as_it_is, as_it_is,
+                from, 0, target, to, level, x, y, 0, 0, width, height, as_it_is, as_it_is, as_it_is,
             );
         }
     }

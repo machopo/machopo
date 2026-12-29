@@ -66,6 +66,31 @@ impl Current<'_> {
         unsafe { ffi::eglDestroySync(display, sync) };
         true
     }
+
+    /// What is asked for from now on the GPU does only once `event` is set to `value`, by
+    /// another of its queues: whether it waits.
+    pub fn wait_for(&mut self, event: &ProtocolObject<dyn MTLSharedEvent>, value: u64) -> bool {
+        let [object, of, low_name, low, high_name, high, end] = signal(event, value);
+        // Without this it would be set here.
+        let is_set = name(ffi::EGL_SYNC_METAL_SHARED_EVENT_SIGNALED_ANGLE);
+        let condition = name(ffi::EGL_SYNC_CONDITION);
+        let attributes = [
+            object, of, low_name, low, high_name, high, condition, is_set, end,
+        ];
+        // SAFETY: as in `flush_and_signal`. The sync is not used after this: what is to wait
+        // for it still does.
+        unsafe {
+            let display = ffi::eglGetCurrentDisplay();
+            let kind = ffi::EGL_SYNC_METAL_SHARED_EVENT_ANGLE;
+            let sync = ffi::eglCreateSync(display, kind, attributes.as_ptr());
+            if sync.is_null() {
+                return false;
+            }
+            let waits = ffi::eglWaitSync(display, sync, 0);
+            ffi::eglDestroySync(display, sync);
+            waits == ffi::EGL_TRUE
+        }
+    }
 }
 
 /// Whether ANGLE can draw to it and sample it: Metal doesn't say, but goes wrong.
@@ -78,7 +103,7 @@ fn is_a_picture(texture: &ProtocolObject<dyn MTLTexture>) -> bool {
         && !texture.isFramebufferOnly()
 }
 
-/// What EGL is told, for the GPU to set `event` to `value`.
+/// What EGL is told, for the GPU to set `event` to `value`, or to wait till it is.
 fn signal(event: &ProtocolObject<dyn MTLSharedEvent>, value: u64) -> [ffi::EGLAttrib; 7] {
     let [low, high] = halves(value);
     [
