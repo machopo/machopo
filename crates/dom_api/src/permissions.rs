@@ -4,8 +4,8 @@
 //!
 //! It takes the names Chrome takes, and says `denied` of every one machopo
 //! has nothing behind: a page then does without, as when its user refused.
-//! Two are the browser's to tell (`site::PermissionName`), as Chrome's are:
-//! a window's document asks it, and hears of their changes. A worker
+//! The others are the browser's to tell (`site::PermissionName`), as Chrome's
+//! are: a window's document asks it, and hears of their changes. A worker
 //! doesn't: it has no frame for the browser to go by.
 
 use dom::{EventTargetImpl, ExecutionContext, Navigator, NodeRoot, ObjectRef, Permissions};
@@ -48,8 +48,6 @@ const REFUSED: &[&str] = &[
     "gyroscope",
     "magnetometer",
     "display-capture",
-    "clipboard-read",
-    "clipboard-write",
     "payment-handler",
     "idle-detection",
     "periodic-background-sync",
@@ -93,7 +91,11 @@ pub struct QueriedPermission;
 
 /// `QueriedPermission` in the operation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct QueriedName(&'static str);
+pub struct QueriedName {
+    name: &'static str,
+    /// It asks for more than the feature ever does, whatever is granted.
+    beyond: bool,
+}
 
 impl ArgType for QueriedPermission {
     const DESC: TypeDesc = TypeDesc::Dictionary("PermissionDescriptor");
@@ -118,7 +120,7 @@ impl ArgType for QueriedPermission {
             return None;
         }
         match read_descriptor(front, index)? {
-            Ok(name) => Some(Some(QueriedName(name))),
+            Ok(queried) => Some(Some(queried)),
             Err(error) => {
                 front.throw(error);
                 None
@@ -181,10 +183,7 @@ fn read_name<F: Front>(front: &mut F, index: usize) -> Option<Result<&'static st
 
 /// Blink's `ParsePermissionDescriptor`: the name first, then its own
 /// descriptor, whose getters run. `None` if reading one threw.
-fn read_descriptor<F: Front>(
-    front: &mut F,
-    index: usize,
-) -> Option<Result<&'static str, ApiError>> {
+fn read_descriptor<F: Front>(front: &mut F, index: usize) -> Option<Result<QueriedName, ApiError>> {
     let known = match read_name(front, index)? {
         Ok(known) => known,
         Err(error) => return Some(Err(error)),
@@ -196,13 +195,17 @@ fn read_descriptor<F: Front>(
         known,
         "push" | "fullscreen" | "midi" | "camera" | "clipboard-read" | "clipboard-write"
     ) {
-        return Some(Ok(known));
+        return Some(Ok(QueriedName {
+            name: known,
+            beyond: false,
+        }));
     }
     // Its own descriptor inherits the name, read again before the rest. One
     // that isn't a name any more is refused; another's changes nothing.
     if let Err(error) = read_name(front, index)? {
         return Some(Err(error));
     }
+    let mut beyond = false;
     match known {
         "push" if !PushPermissionDescriptor::read(front, index)?.userVisibleOnly => {
             return Some(Err(ApiError::Dom(DomException {
@@ -228,11 +231,19 @@ fn read_descriptor<F: Front>(
             CameraDevicePermissionDescriptor::read(front, index)?;
         }
         "clipboard-read" | "clipboard-write" => {
-            ClipboardPermissionDescriptor::read(front, index)?;
+            let descriptor = ClipboardPermissionDescriptor::read(front, index)?;
+            // A write always needs the user to have just done something, and
+            // the text is all that is written. (Chrome asks its user about
+            // such a write, as about a read.)
+            beyond = known == "clipboard-write"
+                && (descriptor.allowWithoutGesture || descriptor.allowWithoutSanitization);
         }
         _ => {}
     }
-    Some(Ok(known))
+    Some(Ok(QueriedName {
+        name: known,
+        beyond,
+    }))
 }
 
 /// `Promise<PermissionStatus>`: its answer known at once, or the browser's.
@@ -289,7 +300,7 @@ enum Known {
 fn known<'gc>(
     cx: &ApiCx<'_, 'gc>,
     context: Gc<'gc, ExecutionContext>,
-    name: &'static str,
+    QueriedName { name, beyond }: QueriedName,
 ) -> Known {
     let secure = cx.context_is_secure_context(context);
     let document = cx
@@ -321,6 +332,25 @@ fn known<'gc>(
             }
             (PermissionName::ScreenWakeLock, PermissionState::Granted)
         }
+        Some(name @ (PermissionName::ClipboardRead | PermissionName::ClipboardWrite))
+            if secure && !beyond =>
+        {
+            let (feature, without) = if name == PermissionName::ClipboardRead {
+                (
+                    PermissionsPolicyFeature::ClipboardRead,
+                    PermissionState::Prompt,
+                )
+            } else {
+                (
+                    PermissionsPolicyFeature::ClipboardWrite,
+                    PermissionState::Granted,
+                )
+            };
+            if document.is_some_and(|document| !cx.document_allows_feature(document, feature)) {
+                return Known::Always(PermissionState::Denied);
+            }
+            (name, without)
+        }
         _ => return Known::Always(PermissionState::Denied),
     };
     match document {
@@ -337,7 +367,7 @@ fn known<'gc>(
 pub(crate) fn query<H: ScriptHost>(
     host: &mut H,
     this: Persistent<Permissions>,
-    QueriedName(asked): QueriedName,
+    asked: QueriedName,
 ) -> Result<QueryAnswer, ApiError> {
     let (known, promise) = host.mutate(|cx| {
         let context = cx.permissions_context(this.get(cx.gc));
@@ -364,7 +394,7 @@ pub(crate) fn query<H: ScriptHost>(
         let context = cx.permissions_context(this.get(cx.gc));
         Persistent::new(
             cx.gc,
-            cx.create_permission_status(context, asked, state, follows),
+            cx.create_permission_status(context, asked.name, state, follows),
         )
     })))
 }

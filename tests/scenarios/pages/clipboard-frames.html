@@ -1,0 +1,12 @@
+<!DOCTYPE html>
+<title>Clipboard in frames</title>
+<style>
+  body { margin: 0; }
+  iframe { display: block; width: 400px; height: 200px; border: 0; }
+</style>
+<script>
+  // Another site's page twice: this one lets the first use the clipboard.
+  const src = `http://b.localhost:${location.port}/clipboard.html`;
+  document.write(`<iframe id="allowed" allow="clipboard-read; clipboard-write" src="${src}"></iframe>
+                  <iframe id="plain" src="${src}"></iframe>`);
+</script>

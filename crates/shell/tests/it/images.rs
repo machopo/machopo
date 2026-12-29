@@ -919,7 +919,9 @@ fn windowed_async_image_decoding_scrolls_and_animates_without_stalling() {
         fn read(&mut self) -> Option<String> {
             None
         }
-        fn write(&mut self, _: &str) {}
+        fn write(&mut self, _: &str) -> bool {
+            false
+        }
     }
 
     struct Tabs {

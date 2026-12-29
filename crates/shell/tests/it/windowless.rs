@@ -881,7 +881,9 @@ impl Clipboard for NoClipboard {
     fn read(&mut self) -> Option<String> {
         None
     }
-    fn write(&mut self, _: &str) {}
+    fn write(&mut self, _: &str) -> bool {
+        false
+    }
 }
 
 /// A browser window, what its tabs tell the embedder, and what Viz tells

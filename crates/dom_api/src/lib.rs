@@ -64,6 +64,7 @@ mod css_style_sheet;
 mod cssom;
 mod custom_elements;
 mod indexed_db;
+mod navigator_clipboard;
 mod popover;
 /// The document parser's host, which `ScriptEngine` is.
 pub use ::html::parser::ParserHost;
@@ -300,6 +301,9 @@ pub use menu_list::{
 pub use message::call_remote_window_post_message;
 pub use mutation_observer::deliver_mutations;
 pub use navigator::{InputMonitor, PendingInput};
+pub use navigator_clipboard::{
+    handle_browser_clipboard_text, handle_browser_clipboard_text_written,
+};
 pub use performance::{
     RANDOMIZED_TRIGGER_RATE, add_ended_load, add_ended_load_in, add_resource_timing,
 };

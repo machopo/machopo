@@ -6,6 +6,7 @@
 //! and Viz's own `BeginFrame`s included.
 
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use browser::{
     ContentsEvent, ContentsEventCallback, GpuHost, GpuHostOutcome, GpuLauncher,
@@ -176,6 +177,10 @@ impl BrowserWindow {
             on_ui_frame_sink,
         );
         view.set_tab_factory(Box::new(tabs));
+        if options.automation {
+            // A driver does nothing by mistake.
+            view.set_paste_menu_interval(Duration::ZERO);
+        }
         view.resize(size, scale);
         Ok(Self {
             view,

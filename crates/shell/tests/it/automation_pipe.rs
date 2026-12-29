@@ -5487,6 +5487,7 @@ const watch = (who, navigator, name) => navigator.permissions.query({ name }).th
 });
 onmessage = e => log.push(e.data);
 watch('lock', navigator, 'screen-wake-lock');
+watch('paste', navigator, 'clipboard-read');
 document.querySelector('iframe').src = `http://b.localhost:${location.port}/embed`;
 </script>"#;
     let embed = r#"<!DOCTYPE html><script>
@@ -5514,8 +5515,8 @@ navigator.permissions.query({ name: 'storage-access' }).then(status => {
         browser.navigate(session, &srv.url_for_host("a.localhost", "/page"));
     }
 
-    // The next two things each tab says, sorted: of two processes.
-    let said = |browser: &mut Browser, expected: [&str; 2]| {
+    // The next things each tab says, sorted: of two processes.
+    let said = |browser: &mut Browser, expected: [&str; 3]| {
         for session in &sessions {
             let deadline = Instant::now() + TIMEOUT;
             loop {
@@ -5524,7 +5525,7 @@ navigator.permissions.query({ name: 'storage-access' }).then(status => {
                         Some(session),
                         "Machopo.executeScript",
                         json!({
-                            "script": "return log.length < 2 ? null : log.splice(0).sort();",
+                            "script": "return log.length < 3 ? null : log.splice(0).sort();",
                             "args": [],
                             "async": false,
                         }),
@@ -5551,21 +5552,33 @@ navigator.permissions.query({ name: 'storage-access' }).then(status => {
             "state": state,
         })
     };
-    said(&mut browser, ["access prompt", "lock granted"]);
-    set(
+    said(
         &mut browser,
-        json!({ "name": "screen-wake-lock", "state": "denied" }),
-    )
-    .unwrap();
+        ["access prompt", "lock granted", "paste prompt"],
+    );
+    for (name, state) in [
+        ("screen-wake-lock", "denied"),
+        ("clipboard-read", "granted"),
+    ] {
+        set(&mut browser, json!({ "name": name, "state": state })).unwrap();
+    }
     set(&mut browser, access("granted")).unwrap();
     said(
         &mut browser,
-        ["access became granted", "lock became denied"],
+        [
+            "access became granted",
+            "lock became denied",
+            "paste became granted",
+        ],
     );
     set(&mut browser, json!({ "reset": true })).unwrap();
     said(
         &mut browser,
-        ["access became prompt", "lock became granted"],
+        [
+            "access became prompt",
+            "lock became granted",
+            "paste became prompt",
+        ],
     );
 
     for params in [

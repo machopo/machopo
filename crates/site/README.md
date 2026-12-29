@@ -60,11 +60,11 @@ HTML 的 sandboxing flag set 與解析器（對應 Chromium 的 `network::mojom:
 ## `structured_headers` 與 `permissions_policy`
 
 - `structured_headers`：無 panic、純 safe Rust 的 RFC 8941 Structured Field Values 子集解析器（Dictionary、List、Inner List、Token、String、Boolean、Integer 與 Parameters），供 `Permissions-Policy` 與 Client Hints 共用；非測試碼開啟不可信輸入 panic lint。
-- `permissions_policy`：W3C Permissions Policy 核心引擎（對應 Chromium 的 `//services/network/public/cpp/permissions_policy/`），包含 `PermissionsPolicyFeature`（目前註冊 `geolocation`、`screen-wake-lock`、`cross-origin-isolated`、`sync-xhr`、11 個 HTTP `ch-ua*`、JS 端 `ch-ua-high-entropy-values`、`fullscreen` 與 `autoplay` 共 18 個 feature）、`OriginWithPossibleWildcards`（HTTP 標頭子網域萬用字元；`<iframe allow>` 拒收）、四欄 `Allowlist`（`matches_all`、`matches_opaque_src`、`self_if_matches`、`allowed_origins`）、`parse_header`／`parse_header_value`、`parse_allow_attribute` 與 §7.3 繼承／查詢／`iframe.permissionsPolicy` 計算演算法；非測試碼同樣開啟不可信輸入 panic lint。
+- `permissions_policy`：W3C Permissions Policy 核心引擎（對應 Chromium 的 `//services/network/public/cpp/permissions_policy/`），包含 `PermissionsPolicyFeature`（目前註冊 `geolocation`、`screen-wake-lock`、`cross-origin-isolated`、`sync-xhr`、11 個 HTTP `ch-ua*`、JS 端 `ch-ua-high-entropy-values`、`fullscreen`、`autoplay`、`clipboard-read` 與 `clipboard-write` 共 20 個 feature）、`OriginWithPossibleWildcards`（HTTP 標頭子網域萬用字元；`<iframe allow>` 拒收）、四欄 `Allowlist`（`matches_all`、`matches_opaque_src`、`self_if_matches`、`allowed_origins`）、`parse_header`／`parse_header_value`、`parse_allow_attribute` 與 §7.3 繼承／查詢／`iframe.permissionsPolicy` 計算演算法；非測試碼同樣開啟不可信輸入 panic lint。
 
 ## `permissions`
 
-Permissions API 的權限裡背後真的有功能的那幾個（`PermissionName`：`storage-access`、`screen-wake-lock`）和它的三種 `PermissionState`（對應 Chromium 的 `blink::PermissionType`、`blink::mojom::PermissionStatus`），由 `protocol`、`browser`、`shell`、`driver`、`dom` 與 `dom_api` 共用。`query()` 認得的其他名字在 `dom_api`；某個功能做了，在這裡加一個，自動化的 `Machopo.setPermission` 和 WebDriver 的 Set Permission 就跟著收。
+Permissions API 的權限裡背後真的有功能的那幾個（`PermissionName`：`storage-access`、`screen-wake-lock`、`clipboard-read`、`clipboard-write`）和它的三種 `PermissionState`（對應 Chromium 的 `blink::PermissionType`、`blink::mojom::PermissionStatus`），由 `protocol`、`browser`、`shell`、`driver`、`dom` 與 `dom_api` 共用。`query()` 認得的其他名字在 `dom_api`；某個功能做了，在這裡加一個，自動化的 `Machopo.setPermission` 和 WebDriver 的 Set Permission 就跟著收。
 
 ## `user_agent`
 

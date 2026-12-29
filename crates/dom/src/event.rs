@@ -146,6 +146,8 @@ pub struct EventTargetImpl {
     pub(crate) notification: Member<crate::NotificationData>,
     /// A navigator's `connection`'s navigator (`navigator`).
     pub(crate) connection: Member<crate::Navigator>,
+    /// A navigator's `clipboard`'s navigator (`navigator`).
+    pub(crate) clipboard: Member<crate::Navigator>,
     /// A screen's `orientation`'s screen (`screen`).
     pub(crate) screen_orientation: Member<crate::Screen>,
     /// A window's `visualViewport`'s window (`screen`).
@@ -178,9 +180,9 @@ pub struct EventTargetImpl {
     /// A `TextTrack`'s and a `TextTrackList`'s data (`text_track`).
     pub(crate) text_track: Member<crate::text_track::TextTrackData>,
     pub(crate) text_track_list: Member<crate::text_track::TextTrackListData>,
-    /// `new EventTarget()`'s, a `PermissionStatus`'s and a `Notification`'s:
-    /// the execution context of the realm whose script made it, its relevant
-    /// global's.
+    /// `new EventTarget()`'s, a `PermissionStatus`'s, a `Notification`'s and a
+    /// navigator's `connection`'s and `clipboard`'s: the execution context of
+    /// the realm whose script made it, its relevant global's.
     context: Member<crate::ExecutionContext>,
     wrapper: JsEdge,
 }
@@ -2054,6 +2056,7 @@ impl<'gc> Cx<'_, 'gc> {
                 permission_status: None,
                 notification: None,
                 connection: None,
+                clipboard: None,
                 screen_orientation: None,
                 visual_viewport: None,
                 abort: None,

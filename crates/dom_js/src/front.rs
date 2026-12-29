@@ -3856,6 +3856,21 @@ pub(crate) fn resolve_promise_bool(scope: &mut Scope<'_, '_, '_>, promise: u64, 
     resolver.resolve(scope, val.into());
 }
 
+/// The DOM's pending promise numbered `promise` resolved with the string
+/// `value`.
+pub(crate) fn resolve_promise_string(scope: &mut Scope<'_, '_, '_>, promise: u64, value: &str) {
+    if crate::listeners::stopped(scope.scope()) {
+        return;
+    }
+    let Some(resolver) = scope.state_mut().0.when_defined.remove(&promise) else {
+        return;
+    };
+    let scope = scope.scope();
+    let resolver = v8::Local::new(scope, resolver);
+    let value = v8::String::new(scope, value).expect("shorter than a string may be");
+    resolver.resolve(scope, value.into());
+}
+
 /// The DOM's pending promise numbered `promise` resolved with a new object
 /// with `members`, a dictionary's.
 pub(crate) fn resolve_promise_with_dictionary(

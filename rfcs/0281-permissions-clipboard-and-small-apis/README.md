@@ -104,23 +104,21 @@ el.ariaExpanded = "true";                  // 等於 setAttribute("aria-expanded
 | 名字 | 回答 | 誰知道 |
 | --- | --- | --- |
 | `screen-wake-lock` | `granted` | Browser（自動化可能改過） |
-| `clipboard-write` | `granted` | renderer |
+| `clipboard-write` | `granted` | Browser（自動化可能改過） |
 | `clipboard-write` 帶 `allowWithoutGesture: true` 或 `allowWithoutSanitization: true` | `denied` | renderer |
-| `clipboard-read` | `prompt` | renderer |
+| `clipboard-read` | `prompt` | Browser（自動化可能改過） |
 | `storage-access` | 最上層是 `granted`；iframe 是 `granted` 或 `prompt`，使用者拒絕過的照規範也說 `prompt`，不讓網站知道 | Browser |
 | Chrome 收的其他名字，都是 machopo 沒有的功能（`geolocation`、`notifications`、`camera`、`microphone`、`persistent-storage`……） | `denied` | renderer |
 
-三種 `clipboard-*` 等第 4 段有了功能才照這張表，在那之前是 `denied`。
+表是 `dom_api` 的一個 `match`：之後做了某個功能就改那一行，不必動別的地方。問 Browser 用一則新的訊息；worker 沒有 frame 可以問，照 Chrome：`storage-access` 和 `clipboard-read` 是 `prompt`，`screen-wake-lock` 和 `clipboard-write` 是 `granted`。`PermissionStatus.name` 照規範是問的那個名字（Chrome 回的是內部的名字，例如 `camera` 變成 `video_capture`）。
 
-表是 `dom_api` 的一個 `match`：之後做了某個功能就改那一行，不必動別的地方。問 Browser 用一則新的訊息；worker 沒有 frame 可以問，`storage-access` 照 Chrome 是 `prompt`，`screen-wake-lock` 是 `granted`。`PermissionStatus.name` 照規範是問的那個名字（Chrome 回的是內部的名字，例如 `camera` 變成 `video_capture`）。
-
-`change` 只有 Browser 知道的兩個會發生：使用者允許或收回 `storage-access`，或自動化設定其中一個。Browser 走過每個分頁，給相符的每個 frame 送一則新的訊息，不必先登記：`storage-access` 看網站和最上層網站，`screen-wake-lock` 看 origin。renderer 更新還在的 `PermissionStatus`，`state` 真的不同才發 `change`；沒問過的忽略。拒絕也說成 `prompt`，和 `query()` 一樣。允許滿 30 天到期時不通知，下次 `query()` 才是對的。
+`change` 只有 Browser 知道的四個會發生：使用者允許或收回 `storage-access`，或自動化設定其中一個。Browser 走過每個分頁，給相符的每個 frame 送一則新的訊息，不必先登記：`storage-access` 看網站和最上層網站，其他三個看 origin。renderer 更新還在的 `PermissionStatus`，`state` 真的不同才發 `change`；沒問過的忽略。拒絕也說成 `prompt`，和 `query()` 一樣。允許滿 30 天到期時不通知，下次 `query()` 才是對的。
 
 `Notification`（window 和 worker）：`permission` 是 `"denied"`，`requestPermission()` resolve `"denied"` 並叫舊的 callback，不問使用者；`new Notification()` 給出物件，再發 `error`，和 Chrome 被拒絕時一樣。
 
 **`Notification.permission` 和 `query({name: "notifications"})` 一定要一致**：舊的 headless Chrome 一個說 `denied`、一個說 `prompt`，防機器人的 script 專門抓這個矛盾【照記憶】。
 
-自動化：`Machopo.setStorageAccessPermission` 換成通用的 `Machopo.setPermission`，WebDriver 的 Set Permission 收 `storage-access`、`screen-wake-lock`、`clipboard-read`、`clipboard-write`，都是背後真的有功能的；其他名字是 `invalid argument`。設定了就蓋過上表，功能也跟著：`screen-wake-lock` 設成 `denied` 時 `wakeLock.request()` 以 `NotAllowedError` 拒絕。`clipboard-*` 等第 4 段有了功能才收。
+自動化：`Machopo.setStorageAccessPermission` 換成通用的 `Machopo.setPermission`，WebDriver 的 Set Permission 收 `storage-access`、`screen-wake-lock`、`clipboard-read`、`clipboard-write`，都是背後真的有功能的；其他名字是 `invalid argument`。設定了就蓋過上表，功能也跟著：`screen-wake-lock` 設成 `denied` 時 `wakeLock.request()` 以 `NotAllowedError` 拒絕；`clipboard-read` 設成 `granted` 時不問使用者，也不用手勢，`clipboard-write` 的也不用手勢，和 Chrome 一樣，焦點照樣要。
 
 ### 3. `navigator.storage`
 
@@ -139,19 +137,21 @@ el.ariaExpanded = "true";                  // 等於 setAttribute("aria-expanded
 
 `Clipboard`（`EventTarget`，只在 secure context 的 window）有 `writeText()` 和 `readText()`。
 
-**renderer 檢查**（順序照 Chrome，錯誤都是 `NotAllowedError`）：文件有焦點 → Permissions Policy 的 `clipboard-read`／`clipboard-write`（`site` 新增這兩個，預設 `self`）→ 有 transient activation。
+**renderer 檢查**（順序照 Chrome，錯誤都是 `NotAllowedError`）：文件有焦點 → Permissions Policy 的 `clipboard-read`／`clipboard-write`（`site` 新增這兩個，預設 `self`）→ 有 transient activation。最後一項 renderer 只把自己知道的帶在訊息裡，由 Browser 拒絕：自動化設成 `granted` 時不用手勢，這只有 Browser 知道。
 
-**Browser 再檢查一次**，不信 renderer 說的：frame 還在、它的分頁在前景、視窗有焦點，而且 `InputRouter` 最近真的送過滑鼠或鍵盤的輸入給這個分頁。現在的 `Ctrl+C`、`Ctrl+V` 靠 Browser 每次按鍵發的一次性 `ClipboardToken`；`writeText()` 常在 `await` 之後才呼叫，綁不到某一次按鍵，所以改看時間。
+**Browser 再檢查一次**，不信 renderer 說的：frame 還在、它的分頁在前景、視窗有焦點，而且 `InputRouter` 最近真的送過滑鼠或鍵盤的輸入給這個分頁。現在的 `Ctrl+C`、`Ctrl+V` 靠 Browser 每次按鍵發的一次性 `ClipboardToken`；`writeText()` 常在 `await` 之後才呼叫，綁不到某一次按鍵，所以改看時間：頁面處理完那次輸入的 6 秒內（renderer 的 5 秒，多留 1 秒給訊息的往返），還沒處理完的也算。
 
 **寫**：`WriteClipboardText` 帶現有的 `ClipboardPayload`（最多 16 MiB，超過就 reject，不截斷）。Browser 寫進系統剪貼簿，回一則結果，promise 才 resolve。
 
 **讀**：Browser 在 `shell` 顯示「Paste」：
 
 - 用 `<select>` 已經在用的 `PopupMenu` 畫，一項，位置在最後一次滑鼠的位置；鍵盤觸發的在 focus 的元素旁邊。
-- 剛出現的一小段時間不收點擊，免得使用者正要點網頁時誤按。
+- 剛出現的 0.5 秒（系統的雙擊間隔）是灰色的，點了沒有作用，選單留著，免得使用者正要點網頁時誤按。這段時間內又點、又按鍵，重新計時。
+- 開著時按鍵都歸它，快捷鍵也沒有作用，和 `<select>` 的清單一樣。`Esc`、點別的地方、捲動、切分頁、視窗失去焦點或改變大小都算不給；點別的地方時，那一下網頁照樣收到。
 - 同一份文件連叫幾次，共用同一個選單；別的文件要讀就先 reject。
 - 按了才讀系統剪貼簿，之前不讀，內容不會先進 renderer。
-- Browser 記得剪貼簿最後一次是哪個 origin 寫的，還沒被別人改過而且同源就直接給。系統剪貼簿有沒有被改過看各平台的變更計數，不靠先讀內容來比（`details.md` 的「讀的選項」）。
+- Browser 記得剪貼簿最後一次是哪個 origin 寫的，還沒被別人改過而且同源就直接給。Windows 和 macOS 看系統的變更計數，不先讀內容；Linux 沒有計數，上次寫的就是同一個 origin 時，Browser 讀出來和它寫的比（只記雜湊），一樣才給（`details.md` 的「剪貼簿被改過沒有」）。
+- macOS 的使用者可以在系統設定裡一律不准 machopo 讀剪貼簿：讀之前先看，不准就拒絕，不出現「Paste」。
 
 ### 測試
 
@@ -159,7 +159,7 @@ el.ariaExpanded = "true";                  // 等於 setAttribute("aria-expanded
 - 整合測試（`shell` 的假剪貼簿，不碰真的）：沒有手勢、沒有焦點、背景的分頁、沒有 `allow` 的跨源 iframe 都寫不進也讀不到；**偽造的 renderer 訊息**也一樣。
 - `estimate()`：別的 origin 的資料不算進來；同一個網站在不同的最上層網站底下分開算；磁碟不到、剛好、超過 10 GiB 時的 `quota`；寫到磁碟滿時是 `QuotaExceededError`，整個 transaction 都沒有存進去。
 - 縮檔：刪掉大半之後關掉，檔案變小、內容和 blob 都還在；縮到一半有人要開、要刪、要清掉整個網站、要結束；空間不夠時不縮；當機留下的半份檔案下次啟動清掉。
-- 情境：點「貼上」的按鈕，選單出現，點 Paste、按 `Esc`、切分頁三種結果；同源的頁面自己放的不問，之後被別的程式改過就要問。
+- 情境：點「貼上」的按鈕，選單出現，點 Paste、按 `Esc`、切分頁三種結果；同源的頁面自己放的不問，之後被別的網站改過就要問；跨源的 iframe 有沒有 `allow`。被別的程式改過的，用假的剪貼簿在整合測試裡看。
 - WPT：`permissions/`、`clipboard-apis/` 的文字部分、`storage/` 的 `estimate`、`css/cssom/` 的 `caret*`、`html/dom/` 的 `aria-attribute-reflection*` 加進清單。
 - 手動：三個平台上，從 machopo 複製到別的程式和反過來；選單的位置。
 
@@ -202,10 +202,13 @@ Chromium、Firefox、WebKit 的 `main`（2026-12-29 讀的原始碼）和 Chrome
 7. **自動化的 Set Permission 只收背後真的有功能的權限**：`storage-access`、`screen-wake-lock`、`clipboard-read`、`clipboard-write`，其他回錯誤。理由：設得成功就代表功能真的照著動；Chromium 和 Firefox 也只收自己認得的名字，那些背後都有功能。`screen-wake-lock` machopo 本來就有，它的 WPT 有 30 項卡在這裡。不選「`query()` 認得的都收」：定位設成 `granted` 之後 `query()` 說可以、真的去要還是被拒絕，測試會以為 machopo 有這個功能。不選「只收 `storage-access` 和剪貼簿」：wake lock 的測試繼續不過。代價是 `permissions/` 裡 9 項借 `geolocation` 測 `change` 的跑不了，同樣的行為用 `storage-access` 自己寫測試。
 
 8. **頁面刪掉資料後，`estimate()` 的 `usage` 馬上變小，檔案也縮**：照 Chrome，`usage` 不算檔案裡空的頁，資料庫關掉時空的佔 1/3 以上就縮檔。理由：頁面清完東西看得到效果，不會以為沒清掉而一直刪；磁碟空間真的還給系統。不選「變小，檔案不縮」：清掉的空間只有同一個資料庫能再用。不選「不變小」（WebKit；這份原本寫的「檔案大小總和」）：清過資料的頁面以為空間還被佔著。代價是 IndexedDB 要多一條 thread 和一套取消的規則，縮檔時暫時多用一份的空間；連線一直開著的資料庫不會縮，要等它關掉。
+9. **「Paste」出現 0.5 秒之後才能點，之前是灰色**：時間是系統的雙擊間隔，和 Chromium 防誤按的元件、RFC 0276 的卡片同一套規則。理由：選單就在滑鼠旁邊，連點兩下的第二下不能剛好把剪貼簿交出去，頁面叫人一直點也不行；正常使用幾乎感覺不到。不選「1 秒」（Firefox）：每次都看得出要等，多擋的不多。不選「馬上能點」（WebKit）：擋不住連點。代價是很快就去點「Paste」的人要再點一次。
+10. **Linux 上比內容，判斷剪貼簿裡還是不是同一個網站自己放的字**：Browser 讀出來和那個網站上次寫的比，一樣才不問。理由：給出去的一定是它自己寫過的字，不可能把別的程式的交出去；規則和平台無關，用假的剪貼簿就測得到。不選「聽系統的通知」（三家的 Linux 版）：多一條 X11 連線和一條 thread，只有真的 Linux 上測得到，通知慢到時還可能給錯。不選「每次都問」：使用者在 Linux 上白白多點一次。代價是放剪貼簿的程式卡住時最多等 4 秒，和現在按 `Ctrl+V` 一樣。
+11. **macOS 也用自己畫的「Paste」，系統設成不准時拒絕**：照 Chromium 看 `NSPasteboard.accessBehavior`（macOS 15.4 起），是「一律不准」就以 `NotAllowedError` 拒絕，其他的照樣讀，系統要問就讓它問。理由：三個平台同一個選單、同一套測試，網頁也分得出「不准」和「空的」。不選「用系統的選單」（WebKit）：要 macOS 專用的 `unsafe` 和另一套測試，系統會不會因此不問也沒有證實。不選「先不處理」：設成不准時網頁會以為剪貼簿是空的。不選「系統會問時就不出現 Paste」：系統現在還沒有真的在問，網頁會不經同意就讀到。代價是 Apple 打開這個功能之後可能問兩次，要在 Mac 上看過再決定要不要換。
 
 ## 待決定
 
-無。剪貼簿的細節（選單出現多久之後才收點擊、macOS 自己問的那一次）等第 4 段開始前再定。
+無。
 
 ## 之後的可能
 

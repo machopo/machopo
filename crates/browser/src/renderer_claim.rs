@@ -308,6 +308,21 @@ pub(crate) fn verify_popup_menu(
     })
 }
 
+/// Where in the tab the box a clipboard read is asked beside is: what of it
+/// shows in its local root's viewport, and of that in the tab's. For one that is
+/// scrolled out of it, a point at the edge it is past.
+pub(crate) fn verify_clipboard_anchor(
+    claim: Unverified<RectF>,
+    local_viewport: Option<SizeF>,
+    map_to_tab: impl FnOnce(RectF) -> Option<RectF>,
+    tab_viewport: Option<SizeF>,
+) -> Option<RectF> {
+    claim.verify_with(|focused| {
+        let local_bounds = clamp_rect_to_viewport(focused, local_viewport)?;
+        clamp_rect_to_viewport(map_to_tab(local_bounds)?, tab_viewport)
+    })
+}
+
 /// Validates and clamps a renderer-supplied [`TextInputState`] into the
 /// reporting local root's viewport CSS coordinate space.
 pub(crate) fn verify_text_input_state(
@@ -466,6 +481,43 @@ mod tests {
         )
         .unwrap();
         assert_eq!(verified_nan.font_size, DEFAULT_POPUP_FONT_SIZE);
+    }
+
+    #[test]
+    fn verify_clipboard_anchor_is_what_of_the_box_shows_in_the_tab() {
+        let anchor = |x, y, width, height| {
+            verify_clipboard_anchor(
+                Unverified::new(RectF::new(x, y, width, height)),
+                Some(SizeF::new(200.0, 150.0)),
+                |local| Some(local.offset(700.0, 80.0)),
+                Some(SizeF::new(800.0, 600.0)),
+            )
+        };
+        assert_eq!(
+            anchor(10.0, 20.0, 30.0, 40.0),
+            Some(RectF::new(710.0, 100.0, 30.0, 40.0))
+        );
+        // Its frame shows a part of it, and the tab a part of the frame.
+        assert_eq!(
+            anchor(-10.0, 20.0, 500.0, 400.0),
+            Some(RectF::new(700.0, 100.0, 100.0, 130.0))
+        );
+        assert_eq!(
+            anchor(-300.0, 20.0, 30.0, 40.0),
+            Some(RectF::new(700.0, 100.0, 0.0, 40.0)),
+            "scrolled out"
+        );
+        assert_eq!(anchor(f32::NAN, 20.0, 30.0, 40.0), None);
+        assert_eq!(
+            verify_clipboard_anchor(
+                Unverified::new(RectF::new(1.0, 1.0, 1.0, 1.0)),
+                Some(SizeF::new(200.0, 150.0)),
+                |_| None,
+                Some(SizeF::new(800.0, 600.0)),
+            ),
+            None,
+            "a frame that isn't drawn"
+        );
     }
 
     #[test]

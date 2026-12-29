@@ -1142,7 +1142,9 @@ fn run_shared_worker_multi_tab_scenario(launcher: browser::RendererLauncher) {
         fn read(&mut self) -> Option<String> {
             None
         }
-        fn write(&mut self, _: &str) {}
+        fn write(&mut self, _: &str) -> bool {
+            false
+        }
     }
 
     struct Tabs {
@@ -1955,7 +1957,9 @@ fn dedicated_worker_raf_pauses_when_hidden_and_stops_on_terminate() {
         fn read(&mut self) -> Option<String> {
             None
         }
-        fn write(&mut self, _: &str) {}
+        fn write(&mut self, _: &str) -> bool {
+            false
+        }
     }
 
     struct Tabs {

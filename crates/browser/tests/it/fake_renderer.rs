@@ -44,6 +44,8 @@ pub struct FakeRenderer {
     pub heard: Vec<RendererMsg>,
     /// `ContentsEvent::FullscreenChanged(active)` notifications emitted by the tab.
     pub fullscreen_events: Vec<bool>,
+    /// What the tab asked of whoever has the clipboard, or no longer asks.
+    pub clipboard_events: Vec<ContentsEvent>,
 }
 
 /// A document the browser had the renderer commit, and the renderer did.
@@ -106,6 +108,7 @@ impl FakeRenderer {
             given: Given::default(),
             heard: Vec::new(),
             fullscreen_events: Vec::new(),
+            clipboard_events: Vec::new(),
         };
         renderer.settle();
         renderer
@@ -228,6 +231,7 @@ impl FakeRenderer {
             hosts,
             refused,
             fullscreen_events,
+            clipboard_events,
             ..
         } = self;
         match event {
@@ -266,6 +270,9 @@ impl FakeRenderer {
             ContentsEvent::FullscreenChanged(active) => {
                 fullscreen_events.push(active);
             }
+            event @ (ContentsEvent::WriteClipboardText { .. }
+            | ContentsEvent::ReadClipboardText(_)
+            | ContentsEvent::ClipboardReadDismissed) => clipboard_events.push(event),
             ContentsEvent::NavigationStarted(_)
             | ContentsEvent::NavigationRefused { .. }
             | ContentsEvent::NavigationAborted { .. }

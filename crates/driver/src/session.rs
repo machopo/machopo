@@ -1620,6 +1620,8 @@ mod tests {
             for (name, expected_name) in [
                 ("storage-access", PermissionName::StorageAccess),
                 ("screen-wake-lock", PermissionName::ScreenWakeLock),
+                ("clipboard-read", PermissionName::ClipboardRead),
+                ("clipboard-write", PermissionName::ClipboardWrite),
             ] {
                 let params = SetPermissionParameters {
                     descriptor: SetPermissionDescriptor { name: name.into() },

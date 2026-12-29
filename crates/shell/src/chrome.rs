@@ -642,11 +642,9 @@ impl Chrome {
             .and_then(|clipboard| clipboard.read())
     }
 
-    /// Writes plain text to the window's clipboard, if attached.
-    pub fn write_clipboard(&mut self, text: &str) {
-        if let Some(clipboard) = self.tree.clipboard_mut() {
-            clipboard.write(text);
-        }
+    /// The window's clipboard, if attached.
+    pub fn clipboard(&mut self) -> Option<&mut (dyn ui::Clipboard + 'static)> {
+        self.tree.clipboard_mut()
     }
 
     /// Paints the UI light or dark from now on: all of it again, if that's
@@ -960,7 +958,9 @@ mod tests {
         fn read(&mut self) -> Option<String> {
             None
         }
-        fn write(&mut self, _: &str) {}
+        fn write(&mut self, _: &str) -> bool {
+            false
+        }
     }
 
     /// The UI's state, 800 CSS px wide.
@@ -1270,7 +1270,9 @@ mod description_tests {
         fn read(&mut self) -> Option<String> {
             None
         }
-        fn write(&mut self, _: &str) {}
+        fn write(&mut self, _: &str) -> bool {
+            false
+        }
     }
 
     #[test]
@@ -1356,7 +1358,9 @@ mod web_view_tests {
         fn read(&mut self) -> Option<String> {
             None
         }
-        fn write(&mut self, _: &str) {}
+        fn write(&mut self, _: &str) -> bool {
+            false
+        }
     }
 
     /// Where the tab's web view is in a window `width` × `height` physical
@@ -1435,7 +1439,9 @@ mod sidebar_tests {
         fn read(&mut self) -> Option<String> {
             None
         }
-        fn write(&mut self, _: &str) {}
+        fn write(&mut self, _: &str) -> bool {
+            false
+        }
     }
 
     /// Three tabs, the second active, in the sidebar of an 800 × 600 window.

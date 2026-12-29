@@ -85,6 +85,7 @@ Chrome 的 worker 裡也有 `Notification`，沒有 `requestPermission()`。`Not
 | 寫要焦點嗎 | 要 | 沒有另外檢查 | 沒有另外檢查 |
 | 讀要手勢嗎 | 不用；要焦點和 `clipboard-read` 的權限 | 要 transient activation | 要 transient activation |
 | 讀怎麼問 | 問一次允不允許這個網站，記住答案（`CLIPBOARD_READ_WRITE` 預設是問） | 每次出現「貼上」（`ConfirmUserPaste`） | 每次出現只有「貼上」一項的選單 |
+| 「貼上」出現多久才能點 | — | 1 秒（`security.dialog_enable_delay`），之前是灰色 | 馬上（`WebViewImpl::requestDOMPasteAccess` 沒有等） |
 | 同源寫的 | 照樣要權限 | 不問 | 不問 |
 | 跨源 iframe | 要 `allow="clipboard-read"`／`clipboard-write` | 沒有這兩個 policy | 沒有這兩個 policy |
 | 在哪裡問 | — | 只有前景分頁、有焦點的視窗；同時只有一個，別的文件要讀就拒絕 | 同左 |
@@ -104,7 +105,19 @@ Clipboard API 的規範現在的「check clipboard read permission」只有一�
 | `query("clipboard-read")` | 一直是 `prompt` | `prompt`、`granted` 或 `denied` | `denied` |
 | 為 Chrome 寫的頁面 | 能用；在 `readText()` 之前等太久的不行 | 都能用 | 「貼上」按鈕沒有反應 |
 
-macOS 自己也管程式讀剪貼簿：Chromium 的 `readText()` 在網站的權限之外，還要看系統給不給（`GetPlatformPermissionState`，不給時是「Permission denied by system.」）。所以 A 和 B 在 macOS 上都可能再被系統問一次，做的時候要在 Mac 上看；「同源就不問」要用系統的變更計數來判斷，不要靠先讀內容來比。
+macOS 自己也管程式讀剪貼簿（`NSPasteboard.accessBehavior`，15.4 起）：使用者按的不是系統認得的「貼上」時，系統會先問，之後可以在系統設定裡改成一律准或一律不准。2026-12-29 查的時候，Apple 的文件還說這是即將推出的功能，要開發者自己打開。Chromium 的 `readText()` 在網站的權限之外還看這個設定（`GetPlatformPermissionState`），一律不准時是「Permission denied by system.」；Firefox 和 WebKit 的原始碼裡沒有看它，WebKit 用的是系統的選單。
+
+### 剪貼簿被改過沒有
+
+「同源就不問」要知道網站寫完之後，剪貼簿有沒有被別的程式換掉。
+
+| | 怎麼知道 |
+| --- | --- |
+| Windows | `GetClipboardSequenceNumber`，`clipboard-win`（`arboard` 已經在用）有不用 `unsafe` 的 `seq_num` |
+| macOS | `NSPasteboard.changeCount`，`objc2-app-kit` 0.3 的不用 `unsafe`。不讀內容來比：讀了系統可能會問使用者 |
+| Linux | 沒有計數。Chromium 聽 X11 的 XFixes 和 Wayland 的 data offer，Firefox 聽 GTK 的 `owner-change`，WebKitGTK 聽 `changed`，各自數次數。`arboard` 沒有給通知，所以比內容 |
+
+Linux 上只在上次寫的就是同一個 origin 時才讀，其他的直接出現「Paste」。`arboard` 讀別的程式的內容最多等 4 秒（`LONG_TIMEOUT_DUR`）；剪貼簿還是 machopo 的時不必等。
 
 ### 寫的選項
 

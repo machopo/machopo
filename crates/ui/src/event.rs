@@ -176,5 +176,20 @@ impl Handled {
 /// the tree has the platform's and lends it.
 pub trait Clipboard {
     fn read(&mut self) -> Option<String>;
-    fn write(&mut self, text: &str);
+
+    /// Puts `text` on it. Whether it is there.
+    fn write(&mut self, text: &str) -> bool;
+
+    /// A number that is another one whenever something else is on it,
+    /// whichever program put it there; none where the platform doesn't count
+    /// (`ui::ClipboardSequenceNumberToken`).
+    fn change_count(&mut self) -> Option<u64> {
+        None
+    }
+
+    /// Whether the user has told the system never to let this program read it
+    /// unless they paste (macOS').
+    fn denies_reading(&mut self) -> bool {
+        false
+    }
 }

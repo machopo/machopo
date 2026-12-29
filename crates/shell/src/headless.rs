@@ -13,8 +13,8 @@ use std::time::{Duration, Instant};
 use base::SequenceNumber;
 use base::numerics::saturated_cast;
 use browser::{
-    ContentsEvent, NetworkContextParams, RenderProcessHosts, RendererFlags, Route,
-    StoragePartition, WebContents,
+    ClipboardReadAnswer, ContentsEvent, NetworkContextParams, RenderProcessHosts, RendererFlags,
+    Route, StoragePartition, WebContents,
 };
 use crossbeam_channel::{Sender, unbounded};
 use gfx::Size;
@@ -103,8 +103,20 @@ enum Event {
     IdleFrameFailed,
     /// Validated clipboard read from a renderer paste shortcut.
     ReadClipboard(protocol::input::ClipboardToken),
-    /// Validated clipboard write from a renderer copy/cut shortcut.
-    WriteClipboard(String),
+    /// Validated clipboard write from a renderer copy/cut shortcut, and the
+    /// origin whose text it is.
+    WriteClipboard {
+        text: String,
+        origin: Option<url::Origin>,
+    },
+    /// A page's script wrote the clipboard.
+    WriteClipboardText {
+        request: browser::ClipboardWriteRequest,
+        origin: url::Origin,
+        text: String,
+    },
+    /// A page's script wants its text.
+    ReadClipboardText(browser::ClipboardRead),
     /// What headless doesn't look at.
     Other,
 }
@@ -518,7 +530,19 @@ fn drive_with_partition(
                 }
                 ContentsEvent::IdleFrameFailed => Event::IdleFrameFailed,
                 ContentsEvent::ReadClipboard { token } => Event::ReadClipboard(token),
-                ContentsEvent::WriteClipboard { text } => Event::WriteClipboard(text),
+                ContentsEvent::WriteClipboard { text, origin } => {
+                    Event::WriteClipboard { text, origin }
+                }
+                ContentsEvent::WriteClipboardText {
+                    request,
+                    origin,
+                    text,
+                } => Event::WriteClipboardText {
+                    request,
+                    origin,
+                    text,
+                },
+                ContentsEvent::ReadClipboardText(read) => Event::ReadClipboardText(read),
                 ContentsEvent::NavigationStarted(_)
                 | ContentsEvent::TestReportDelivered { .. }
                 | ContentsEvent::HitTestRegions(_)
@@ -526,7 +550,8 @@ fn drive_with_partition(
                 | ContentsEvent::TextInputStateChanged(_)
                 | ContentsEvent::FullscreenChanged(_)
                 | ContentsEvent::StorageAccessPrompt { .. }
-                | ContentsEvent::StorageAccessPromptDismissed => Event::Other,
+                | ContentsEvent::StorageAccessPromptDismissed
+                | ContentsEvent::ClipboardReadDismissed => Event::Other,
                 event => Event::Navigation(Box::new(event)),
             });
         }),
@@ -951,8 +976,31 @@ fn drive_with_partition(
             Ok(Event::ReadClipboard(token)) => {
                 web_contents.deliver_clipboard_paste(token, clipboard.clone());
             }
-            Ok(Event::WriteClipboard(text)) => {
+            Ok(Event::WriteClipboard { text, origin }) => {
+                if let Some(origin) = origin {
+                    web_contents.clipboard_source().wrote(&origin, &text, None);
+                }
                 clipboard = Some(text);
+            }
+            Ok(Event::WriteClipboardText {
+                request,
+                origin,
+                text,
+            }) => {
+                web_contents.clipboard_source().wrote(&origin, &text, None);
+                clipboard = Some(text);
+                web_contents.clipboard_text_written(request, true);
+            }
+            // Nobody is there to ask.
+            Ok(Event::ReadClipboardText(read)) => {
+                let own = web_contents
+                    .clipboard_source()
+                    .read_if_own(&read.origin, None, || clipboard.clone());
+                let answer = match own {
+                    Some(text) => ClipboardReadAnswer::Text(text),
+                    None => ClipboardReadAnswer::Denied,
+                };
+                web_contents.answer_clipboard_read(read.id, answer);
             }
             Ok(Event::Other) => {}
             Ok(Event::Host(renderer, local_root, msg)) => {

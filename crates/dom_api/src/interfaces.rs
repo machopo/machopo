@@ -25,64 +25,64 @@ use crate::typed::{
     BodyMember, BodyPromiseArrayBuffer, BodyPromiseBlob, BodyPromiseFormData, BodyPromiseJson,
     BodyPromiseString, BodyPromiseUint8Array, BroadcastChannelObject, BroadcastMessage,
     BufferSource, ByteString, CanvasImageSource, CanvasStyleValue, ClipboardEventObject,
-    CloneValue, Cloned, CloseEventObject, CoepReportBodyObject, CompositionEventObject,
-    ConfidenceObject, ContainerConditions, CryptoAlgorithmName, CryptoCipherAlgorithm,
-    CryptoDeriveAlgorithm, CryptoDerivedKeyAlgorithm, CryptoGenerateAlgorithm,
-    CryptoImportAlgorithm, CryptoKeyAlgorithm, CryptoKeyDataArg, CryptoKeyUsages,
-    CryptoKeyUsagesArg, CryptoSignAlgorithm, CryptoWrapAlgorithm, CspViolationReportBodyObject,
-    CustomElementConstructor, CustomEventObject, DataTransferObject, DictOrBool, DictionaryOut,
-    DomMatrixInitArg, Doubles, EffectOptions, ElementLocalName, EmptyStringDefault,
-    EncodeIntoWritten, EnforcedI32, EnforcedU32, EnforcedU64, EntryDetail, ErrorEventObject,
-    EventHandler, EventOrUndefined, EventSourceObject, FetchPromise, FetchRequestInit,
-    FetchResponseInit, FileObject, FileReaderObject, FilledView, FiniteDouble, Float32ArrayArg,
-    Float64ArrayArg, FocusEventObject, FontFaceListArg, FontFaceSetLoadEventObject,
-    FontFaceSetObject, FontFaceSourceArg, FormControlsCollectionObject, FormDataEntryValue,
-    FormDataEntryValues, FormDataEventObject, FormDataObject, FrameRequestCallback, FrozenArray,
-    FrozenStrings, GetHtmlOptionsArg, HTMLCollectionOrElement, HashChangeEventObject, HeaderPairs,
-    HeadersMember, Hidden, IdbCursorKey, IdbCursorPrimaryKey, IdbCursorSource,
-    IdbCursorUpdateInput, IdbCursorValue, IdbCursorWithValueObject, IdbDatabaseObject,
-    IdbDatabasesPromise, IdbDomError, IdbEnforceRangeU32, IdbEnforceRangeU64, IdbKeyArg,
-    IdbKeyPathMember, IdbKeyPathRet, IdbKeyRangeBound, IdbOpenDbRequestObject, IdbOptKeyArg,
-    IdbOptQueryArg, IdbOptUtf16, IdbPutInput, IdbQueryArg, IdbReqEnforceRangeU32, IdbReqKeyPathArg,
-    IdbRequestObject, IdbRequestResult, IdbRequestSource, IdbStoreNames, IdbTransactionObject,
-    IdbUtf16, IdbVersionChangeEventObject, IdleRequestCallback, ImageBitmapSource,
-    InputEventObject, IntersectionObserverCallback, IntersectionObserverEntryInitArg,
-    IntersectionObserverInitArg, IsNull, JsonData, JsonObject, KeyboardEventObject, Keyframes,
-    LegacyNullToEmptyString, LongDefaultMinusOne, LongDefaultOne, MeasureStart,
-    MediaQueryListEventObject, MediaQueryListObject, MediaSourceObject, MessageEventObject,
-    MessageEventSource, MessagePortObject, MessagePorts, MouseEventObject, MutationCallback, Names,
-    NamespaceObject, NavigationTimingObject, NetworkInformationObject, NewElement, NewFloat32Array,
-    NewFloat64Array, NewFrozenArray, NewHtmlElement, NewImageData, NewNodeLikeThis, NewObject,
-    NewUint8Array, NoObject, NoPositionObject, NodesOrStrings, NotificationObject,
-    NotificationPermissionCallback, NullableBody, NullableElementOrLong, NullableImageBitmap,
-    NullableNumber, NullableU32, NullableXhrBody, NumberIfNumber, Numbers, ObservableArray,
-    OffscreenCanvasObject, OffscreenContextOptions, OffscreenRenderingContext,
+    ClipboardObject, CloneValue, Cloned, CloseEventObject, CoepReportBodyObject,
+    CompositionEventObject, ConfidenceObject, ContainerConditions, CryptoAlgorithmName,
+    CryptoCipherAlgorithm, CryptoDeriveAlgorithm, CryptoDerivedKeyAlgorithm,
+    CryptoGenerateAlgorithm, CryptoImportAlgorithm, CryptoKeyAlgorithm, CryptoKeyDataArg,
+    CryptoKeyUsages, CryptoKeyUsagesArg, CryptoSignAlgorithm, CryptoWrapAlgorithm,
+    CspViolationReportBodyObject, CustomElementConstructor, CustomEventObject, DataTransferObject,
+    DictOrBool, DictionaryOut, DomMatrixInitArg, Doubles, EffectOptions, ElementLocalName,
+    EmptyStringDefault, EncodeIntoWritten, EnforcedI32, EnforcedU32, EnforcedU64, EntryDetail,
+    ErrorEventObject, EventHandler, EventOrUndefined, EventSourceObject, FetchPromise,
+    FetchRequestInit, FetchResponseInit, FileObject, FileReaderObject, FilledView, FiniteDouble,
+    Float32ArrayArg, Float64ArrayArg, FocusEventObject, FontFaceListArg,
+    FontFaceSetLoadEventObject, FontFaceSetObject, FontFaceSourceArg, FormControlsCollectionObject,
+    FormDataEntryValue, FormDataEntryValues, FormDataEventObject, FormDataObject,
+    FrameRequestCallback, FrozenArray, FrozenStrings, GetHtmlOptionsArg, HTMLCollectionOrElement,
+    HashChangeEventObject, HeaderPairs, HeadersMember, Hidden, IdbCursorKey, IdbCursorPrimaryKey,
+    IdbCursorSource, IdbCursorUpdateInput, IdbCursorValue, IdbCursorWithValueObject,
+    IdbDatabaseObject, IdbDatabasesPromise, IdbDomError, IdbEnforceRangeU32, IdbEnforceRangeU64,
+    IdbKeyArg, IdbKeyPathMember, IdbKeyPathRet, IdbKeyRangeBound, IdbOpenDbRequestObject,
+    IdbOptKeyArg, IdbOptQueryArg, IdbOptUtf16, IdbPutInput, IdbQueryArg, IdbReqEnforceRangeU32,
+    IdbReqKeyPathArg, IdbRequestObject, IdbRequestResult, IdbRequestSource, IdbStoreNames,
+    IdbTransactionObject, IdbUtf16, IdbVersionChangeEventObject, IdleRequestCallback,
+    ImageBitmapSource, InputEventObject, IntersectionObserverCallback,
+    IntersectionObserverEntryInitArg, IntersectionObserverInitArg, IsNull, JsonData, JsonObject,
+    KeyboardEventObject, Keyframes, LegacyNullToEmptyString, LongDefaultMinusOne, LongDefaultOne,
+    MeasureStart, MediaQueryListEventObject, MediaQueryListObject, MediaSourceObject,
+    MessageEventObject, MessageEventSource, MessagePortObject, MessagePorts, MouseEventObject,
+    MutationCallback, Names, NamespaceObject, NavigationTimingObject, NetworkInformationObject,
+    NewElement, NewFloat32Array, NewFloat64Array, NewFrozenArray, NewHtmlElement, NewImageData,
+    NewNodeLikeThis, NewObject, NewUint8Array, NoObject, NoPositionObject, NodesOrStrings,
+    NotificationObject, NotificationPermissionCallback, NullableBody, NullableElementOrLong,
+    NullableImageBitmap, NullableNumber, NullableU32, NullableXhrBody, NumberIfNumber, Numbers,
+    ObservableArray, OffscreenCanvasObject, OffscreenContextOptions, OffscreenRenderingContext,
     OffscreenRenderingContextId, OptionOrOptGroup, OptionalClampedI64, OptionalClampedU16,
     OptionalInterface, OptionalNullableU32, OptionalPath2dOrString, OptionalString,
     OptionalTimingArg, OptionalUnrestrictedDouble, OptionsCollectionObject, PendingCryptoPromise,
-    PendingOrResolvedUndefined, PendingPromise, PendingPromiseOfBool, PendingPromiseOfUndefined,
-    PerformanceEntryObject, PerformanceMarkObject, PerformanceMeasureObject,
-    PerformanceNavigationObject, PerformanceObject, PerformanceObserverCallback,
-    PerformanceTimingObject, PermissionStatusObject, PointerEventListArg, PointerEventObject,
-    PointerEventSequence, PopStateEventObject, PopoverSourceObject, PositionCallback,
-    PositionErrorCallback, PresentString, ProgressEventObject, Promise, PromiseEdge,
-    PromiseOfAnimation, PromiseOfAny, PromiseOfFontFace, PromiseOfFontFaceSet, PromiseOfFontFaces,
-    PromiseOfUndefined, PromiseRejectionEventObject, QuadJson, RadioNodeListObject,
-    RadioNodeListOrElement, ReaderError, ReaderResult, Records, RelatedTarget, RenderingContext,
-    ReportingObserverCallback, RequestInfo, ResizeObserverCallback, ResourceTimingObject, Rest,
-    RoundRectRadii, ScreenOrientationObject, SecurityPolicyViolationEventObject, Sequence,
-    Serialized, ShadowRootListArg, SharedWorkerObject, SharedWorkerOptionsArg,
-    ShowPopoverOptionsArg, SignalMember, SignalObject, Slottables, SourceBufferListObject,
-    SourceBufferObject, StaticRangeInitArg, StaticRangeListArg, StorageAreaObject,
-    StorageEventObject, StringOrNumber, StringPairs, StringSequence, Strings, SubmitEventObject,
-    SubmitterObject, TargetObject, TestReportBodyObject, TextEventObject, TextTrackListObject,
-    TextTrackObject, TimelineArg, TimerHandler, ToggleEventObject, TogglePopoverOptionsArg,
-    ToggleSourceObject, TrackEventObject, TrackObject, TransitionEventObject, U16Default302,
-    UaBrands, UaDataValuesPromise, UaLowEntropyJson, UiEventObject, Uint8ClampedArray,
-    UnrestrictedDouble, VideoFrameRequestCallback, ViewObject, VisualViewportObject,
-    WakeLockSentinelObject, WebIdlFloat, WebSocketObject, WebSocketProtocolsArg, WebSocketSendData,
-    WhatToShow, WheelEventObject, WindowProxy, WorkerObject, XhrEventTargetObject, XhrObject,
-    XhrResponse, XhrUploadObject,
+    PendingOrResolvedUndefined, PendingPromise, PendingPromiseOfBool, PendingPromiseOfString,
+    PendingPromiseOfUndefined, PerformanceEntryObject, PerformanceMarkObject,
+    PerformanceMeasureObject, PerformanceNavigationObject, PerformanceObject,
+    PerformanceObserverCallback, PerformanceTimingObject, PermissionStatusObject,
+    PointerEventListArg, PointerEventObject, PointerEventSequence, PopStateEventObject,
+    PopoverSourceObject, PositionCallback, PositionErrorCallback, PresentString,
+    ProgressEventObject, Promise, PromiseEdge, PromiseOfAnimation, PromiseOfAny, PromiseOfFontFace,
+    PromiseOfFontFaceSet, PromiseOfFontFaces, PromiseOfUndefined, PromiseRejectionEventObject,
+    QuadJson, RadioNodeListObject, RadioNodeListOrElement, ReaderError, ReaderResult, Records,
+    RelatedTarget, RenderingContext, ReportingObserverCallback, RequestInfo,
+    ResizeObserverCallback, ResourceTimingObject, Rest, RoundRectRadii, ScreenOrientationObject,
+    SecurityPolicyViolationEventObject, Sequence, Serialized, ShadowRootListArg,
+    SharedWorkerObject, SharedWorkerOptionsArg, ShowPopoverOptionsArg, SignalMember, SignalObject,
+    Slottables, SourceBufferListObject, SourceBufferObject, StaticRangeInitArg, StaticRangeListArg,
+    StorageAreaObject, StorageEventObject, StringOrNumber, StringPairs, StringSequence, Strings,
+    SubmitEventObject, SubmitterObject, TargetObject, TestReportBodyObject, TextEventObject,
+    TextTrackListObject, TextTrackObject, TimelineArg, TimerHandler, ToggleEventObject,
+    TogglePopoverOptionsArg, ToggleSourceObject, TrackEventObject, TrackObject,
+    TransitionEventObject, U16Default302, UaBrands, UaDataValuesPromise, UaLowEntropyJson,
+    UiEventObject, Uint8ClampedArray, UnrestrictedDouble, VideoFrameRequestCallback, ViewObject,
+    VisualViewportObject, WakeLockSentinelObject, WebIdlFloat, WebSocketObject,
+    WebSocketProtocolsArg, WebSocketSendData, WhatToShow, WheelEventObject, WindowProxy,
+    WorkerObject, XhrEventTargetObject, XhrObject, XhrResponse, XhrUploadObject,
 };
 use crate::window::NavigationUrl;
 use crate::{
@@ -94,12 +94,12 @@ use crate::{
     frame, frame_ops, fullscreen, geolocation, geometry, geometry_interfaces, handlers, headers,
     history, html, hyperlink, idle, image, indexed_db, inner_text, intersection_observer, location,
     markup, media_element, media_query_list, media_source, menu_list, message, mutation_observer,
-    navigator, node, notification, parent_node, performance, permissions, permissions_policy,
-    popover, query, range, reflect, reporting, request, resize_observer, response, screen, script,
-    scroll, select, selection, shadow_root, slot, storage, storage_access, storage_manager, svg,
-    svg_geometry, table, text_control, text_encoding, text_track, timer, token_list, traversal,
-    ui_event, url, validity, wake_lock, websocket, window, window_or_worker_global_scope, worker,
-    xhr,
+    navigator, navigator_clipboard, node, notification, parent_node, performance, permissions,
+    permissions_policy, popover, query, range, reflect, reporting, request, resize_observer,
+    response, screen, script, scroll, select, selection, shadow_root, slot, storage,
+    storage_access, storage_manager, svg, svg_geometry, table, text_control, text_encoding,
+    text_track, timer, token_list, traversal, ui_event, url, validity, wake_lock, websocket,
+    window, window_or_worker_global_scope, worker, xhr,
 };
 
 crate::declare! {
@@ -1606,6 +1606,8 @@ crate::declare! {
         attribute geolocation: Geolocation, get = geolocation::navigator_geolocation;
         attribute permissions: Permissions, get = permissions::navigator_permissions;
         #[secure_context]
+        attribute clipboard: Clipboard, get = navigator_clipboard::navigator_clipboard;
+        #[secure_context]
         attribute storage: StorageManager, get = storage_manager::navigator_storage;
         #[secure_context]
         attribute wakeLock: WakeLock, get = wake_lock::navigator_wake_lock;
@@ -2039,6 +2041,16 @@ crate::declare! {
     interface Permissions [type = dom::Permissions] {
         #[calls_script]
         method query(permissionDesc: QueriedPermission) -> PromiseOfPermissionStatus = permissions::query;
+    }
+
+    // A navigator's `clipboard`, its plain text. Its members in Chrome's
+    // order.
+    #[secure_context]
+    interface Clipboard : EventTarget [type = ClipboardObject] {
+        #[calls_script]
+        method readText() -> PendingPromiseOfString = navigator_clipboard::read_text;
+        #[calls_script]
+        method writeText(data: DomString) -> PendingPromiseOfUndefined = navigator_clipboard::write_text;
     }
 
     // Its members in Chrome's order.

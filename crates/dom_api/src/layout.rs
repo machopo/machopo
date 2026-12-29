@@ -256,6 +256,13 @@ pub trait FrameLayout: Any {
     /// viewport (scrolled), in order; empty without one.
     fn client_rects(&self, node: NodeId) -> Vec<RectF>;
 
+    /// `rect`, of the frame's viewport, in its local root's (the page's, or
+    /// that of a subframe in another process); `None` if a frame between has
+    /// no box. The frame is the local root by default.
+    fn rect_in_local_root(&self, rect: RectF) -> Option<RectF> {
+        Some(rect)
+    }
+
     /// `node`'s scrollable overflow as last laid out, from its padding
     /// box's origin, at least the padding box (`scrollWidth`,
     /// `scrollHeight`); `None` without a box of its own (an inline

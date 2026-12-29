@@ -19,7 +19,9 @@
 | 3b IndexedDB 用了多少、磁碟多大 | ✅ | 2026-12-29 |
 | 3c 磁碟滿了是 `QuotaExceededError`，整個 transaction 中止 | ✅ | 2026-12-29 |
 | 3d 資料庫關掉時縮檔 | ✅ | 2026-12-29 |
-| 4 剪貼簿 | | |
+| 4a `writeText()`、`readText()` 和 Browser 的檢查 | ✅ | 2026-12-29 |
+| 4b 「Paste」選單，和誰寫了剪貼簿 | ✅ | 2026-12-29 |
+| 4c `clipboard-read`、`clipboard-write` 的 `query()` 和 Set Permission | ✅ | 2026-12-29 |
 
 ## 驗收
 
@@ -44,6 +46,13 @@
 | | 磁碟不到、剛好、超過 10 GiB 和不知道多大時的 `quota` | `cargo test -p browser --lib storage_quota::` |
 | 磁碟滿了 | 寫入、升級、開新的資料庫時滿了，都沒有留下一半；還讀得到，放得下的照樣寫得進去 | `cargo test -p indexed_db --test it disk_full::` |
 | 縮檔 | 檔案變小、內容和 blob 都在；縮到一半要開、要刪、要清掉網站、要結束；頁面拿著 blob 時不縮；當機留下的清掉 | `cargo test -p indexed_db shrink` |
+| 剪貼簿：renderer | 只有 secure context 的 window 有；沒有焦點、policy 不准、太長時的錯誤和 Chrome 159 一樣，都不問 Browser；回答照編號對到 promise | `cargo test -p dom_js --test it navigator_clipboard::` |
+| 剪貼簿：Browser | **偽造的 renderer 訊息**：使用者沒有按過、分頁沒有焦點或沒有顯示、別的 frame 有焦點、policy 不准、不是 secure context 時都拒絕；不存在的 frame、不是 UTF-8 的內容，renderer 被結束 | `cargo test -p browser --test it clipboard::` |
+| | 按過之後算多久，哪些輸入算；同一份文件的 8 個 `readText()` 共用一個回答，別的文件的拒絕；文件或 frame 不在了、分頁切走、失去焦點就結束 | 同上，和 `cargo test -p browser --lib what_the_user_does` |
+| 誰寫了剪貼簿 | 同源而且沒有換過才直接給；有計數時不讀別的程式的內容，沒有計數時比雜湊；opaque origin 不算 | `cargo test -p browser --lib clipboard::` |
+| 「Paste」 | 灰色的時間、這段時間內按了重新計時、只有按下和放開都在它上面才算、鍵盤 | `cargo test -p shell --lib paste_menu::` |
+| | 選它之前不讀系統剪貼簿；`Esc`、點別的地方、捲動、換大小、切分頁、`<select>` 的清單都算不給；鍵盤觸發的在按鈕下面；寫不進去、系統不准讀時的錯誤 | `cargo test -p shell --test it navigator_clipboard::` |
+| | 頁面讀自己寫的不問；讀別的網站的，點 Paste、按 `Esc`、點別的地方、切分頁；跨源 iframe 有沒有 `allow` | `python3 scripts/test.py scenarios clipboard` |
 
 ## 做過的檢查
 
@@ -192,3 +201,55 @@ machopo 空的資料庫比較大，是因為每張表和索引至少一頁（4 K
 - `test.py boundary` 的 84 個情境都和預期一樣，`--explore 20` 的 20 個新 seed 都過。
 - `test.py browser fuzz --side-by-side`：五個 fuzzer 各 5 分鐘，沒有找到錯。
 - `ipc` 在 Linux 和 macOS 上只檢查過編譯和 clippy（`x86_64-unknown-linux-gnu`、`aarch64-apple-darwin`），`total_disk_space` 沒有在那兩個平台上跑過。
+
+### 第 4 段：2026-12-29，同一台機器
+
+**和 Chrome 比**：一個暫時的頁面和它的 iframe 同時給 Chrome 159 跑，只看介面、順序和錯誤，沒有真的讀寫（會蓋掉這台機器的剪貼簿）。
+
+| 看什麼 | 結果 |
+| --- | --- |
+| 介面和 `navigator.clipboard` 的屬性、在哪些 context 有 | 一樣，少了 `read()`、`write()`、`onclipboardchange` |
+| 沒有焦點、policy 不准時的錯誤和順序 | 種類和順序一樣；policy 的訊息，Chrome 後面多一個網址 |
+| `query()` 的 `clipboard-read`、`clipboard-write` | 差別都是決定好的 |
+| 拿掉的 iframe 的 | Chrome 馬上 resolve 成 `undefined`，machopo 是 `NotAllowedError`（`docs/limitations.md`） |
+
+**測試和檢查找到的錯**，都修了：
+
+- 自動化開的真視窗用的是系統的剪貼簿：情境和 WPT 會蓋掉正在用這台機器的人複製的東西。改用自己的，只在記憶體裡。
+- 選單的時間相加沒有寫明溢位（clippy）：改成 `checked_add`。
+- 情境原本用 `Ctrl+T` 切分頁來關選單，關不掉：選單開著時按鍵都歸它，和 `<select>` 的清單一樣。行為照舊，情境改成用滑鼠點分頁。
+
+`about:demo` 沒有加：它是 opaque origin，不是 secure context，沒有 `navigator.clipboard`。
+
+#### WPT
+
+`clipboard-apis/`（加進清單）、`permissions/`、`screen-wake-lock/`、`permissions-policy/`：427 個子項過 363 個，都和預期一樣。`clipboard-apis/` 裡沒過的：`read()`、`write()`、`ClipboardItem`、`clipboardchange` 都沒有做；拿掉的 iframe 那一項照上面的表。
+
+#### mutation test
+
+64 條（`stage4.toml`），都抓到。第一輪有 4 條沒有：
+
+- 別的 frame 的回答也能 settle：`dom_js` 的測試只試過編號不對和問的東西不同，加了 frame 不對的。
+- 自動化設成 `granted` 還是問使用者：只有 WPT 走到，在 `shell` 加了測試。
+- 「Paste」開著時 `<select>` 的清單疊在上面：原本的測試是使用者去點 `<select>`，那一下已經先關掉選單。改成頁面呼叫 `showPicker()`。
+- 沒有告訴 Browser 焦點在哪裡：spec 選錯了測試，守著它的在 `shell`。
+
+#### 整個 workspace 的測試
+
+- 10,914 條都過，clippy、`cargo fmt --check`、`sanity.py` 的八項和 `protocol_overview.py --check` 也是。
+- 第一次之後又改了一處註解、加了一條測試、補了兩條，只重跑了 `dom_js` 和 `shell` 全部。
+- `media_platform` 的 `h264::memory_is_used_again` 失敗過一次，和這份無關：它要求解碼器只輪流用兩塊記憶體，偶爾會用到三塊。單獨跑 40 次也有 1 次。原因沒有查。
+
+#### 邊界和視窗
+
+- `test.py boundary` 的 84 個情境都和預期一樣，`--explore 20` 的 20 個新 seed 都過。
+- `test.py browser fuzz --side-by-side`：五個 fuzzer 各 5 分鐘，沒有找到錯。
+- `test.py scenarios --window`：新的 `clipboard` 過了，選單的位置和樣子看過截圖。第一次 130 份裡有兩份沒過：
+  - `permissions-policy`：它列出所有 policy 的名字，少了新的兩個，補了。
+  - `media-source`：在這台機器的真視窗裡每次都停在同一行，時間停在 0.9 秒，它等的是 1.0。`main`（`d0b4e6ab`）也一樣。沒有視窗時偶爾停在別的地方，兩邊各試 16 次都是 1 次。原因沒有查，沒有修。
+- 量測工具自己的測試（`speedometer`、`blink_perf`、`raster`、`census`、`ipc`）都過；要 Chrome for Testing 的跳過。
+
+#### 沒有試過的
+
+- 三個平台上真的剪貼簿（`docs/test-gaps.md`）：變更的計數、和別的程式互相複製貼上。
+- macOS 的那幾行只檢查過編譯和 clippy：同樣的程式放在一個小 crate 裡，用 `aarch64-apple-darwin`。`shell` 整個沒有在這台機器上替別的平台編過。

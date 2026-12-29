@@ -211,8 +211,10 @@ pub enum BadMessageReason {
     /// `Content-Type`, or non-HTTP(S) target URL).
     InvalidPostData,
     /// A clipboard request carrying a forged zero `ClipboardToken(0)` (never
-    /// minted by the browser) or a `WriteClipboard` payload containing invalid
-    /// UTF-8 bytes.
+    /// minted by the browser), a `WriteClipboard` or `WriteClipboardText`
+    /// payload containing invalid UTF-8 bytes, or a `WriteClipboardText` or
+    /// `ReadClipboardText` naming a `LocalFrameToken` that is unknown,
+    /// speculative, or routed through the wrong local root.
     InvalidClipboardRequest,
     /// A fullscreen IPC (`RequestFullscreen`, `ExitFullscreen`, or
     /// `DidExitFullscreenLocal`) naming a `LocalFrameToken` that is unknown,
@@ -511,8 +513,8 @@ impl BadMessageReason {
                 test: "crates/browser/tests/it/bad_messages.rs; crates/renderer/src/blob.rs",
             },
             Self::InvalidClipboardRequest => BadMessageGuard::SenderChecked {
-                check: "renderer only echoes browser-minted non-zero ClipboardToken and constructs WriteClipboard via ClipboardPayload::from_utf8_capped",
-                test: "crates/shell/tests/it/clipboard.rs",
+                check: "renderer only echoes browser-minted non-zero ClipboardToken and constructs payloads via ClipboardPayload::from_utf8_capped or try_from_utf8; dom_api::Frames looks up the committed local frame token and its owning local root before calling FrameClient::write_clipboard_text and read_clipboard_text",
+                test: "crates/shell/tests/it/clipboard.rs; crates/browser/tests/it/clipboard.rs",
             },
             Self::InvalidFullscreenRequest => BadMessageGuard::SenderChecked {
                 check: "dom_api::Frames looks up the committed local frame token and its owning local root before calling FrameClient fullscreen methods",

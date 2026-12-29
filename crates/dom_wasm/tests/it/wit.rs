@@ -150,6 +150,7 @@ fn a_guest_gets_the_plain_members() {
             "WakeLock",
             "WakeLockSentinel",
             "Permissions",
+            "Clipboard",
             "PermissionStatus",
             "StorageManager",
             "Notification",

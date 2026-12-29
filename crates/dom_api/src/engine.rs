@@ -414,6 +414,35 @@ pub trait FrameClient {
         false
     }
 
+    /// Asks the browser to put `payload` on the clipboard for `frame`
+    /// (`RendererHostMsg::WriteClipboardText`). Returns `true` when a browser
+    /// will answer.
+    fn write_clipboard_text(
+        &mut self,
+        request_id: u64,
+        frame: crate::LocalFrameToken,
+        has_user_activation: bool,
+        payload: protocol::renderer::ClipboardPayload,
+    ) -> bool {
+        let _ = (request_id, frame, has_user_activation, payload);
+        false
+    }
+
+    /// Asks the browser for the clipboard's text for `frame`, whose focused
+    /// element's box in its local root's viewport is `focused`
+    /// (`RendererHostMsg::ReadClipboardText`). Returns `true` when a browser
+    /// will answer.
+    fn read_clipboard_text(
+        &mut self,
+        request_id: u64,
+        frame: crate::LocalFrameToken,
+        has_user_activation: bool,
+        focused: Option<gfx::RectF>,
+    ) -> bool {
+        let _ = (request_id, frame, has_user_activation, focused);
+        false
+    }
+
     /// Parent focused remote child `target` (`FocusRemoteFrame`). Nothing by
     /// default.
     fn focus_remote_frame(&mut self, target: crate::RemoteFrameToken) {
@@ -2058,6 +2087,32 @@ pub trait ScriptEngine: ParserHost {
         state: site::PermissionState,
     ) {
         let _ = (root, request_id, frame, state);
+    }
+
+    /// Applies `RendererMsg::ClipboardTextWritten`, the answer to `frame`'s
+    /// `write_clipboard_text` inside `root`, then performs a microtask
+    /// checkpoint.
+    fn handle_clipboard_text_written(
+        &mut self,
+        root: crate::FrameId,
+        request_id: u64,
+        frame: crate::LocalFrameToken,
+        written: bool,
+    ) {
+        let _ = (root, request_id, frame, written);
+    }
+
+    /// Applies `RendererMsg::ClipboardText`, the answer to `frame`'s
+    /// `read_clipboard_text` inside `root`, then performs a microtask
+    /// checkpoint.
+    fn handle_clipboard_text(
+        &mut self,
+        root: crate::FrameId,
+        request_id: u64,
+        frame: crate::LocalFrameToken,
+        result: protocol::renderer::ClipboardReadResult,
+    ) {
+        let _ = (root, request_id, frame, result);
     }
 
     /// Applies `RendererMsg::PermissionChanged`: `frame`'s permission `name`

@@ -15,12 +15,13 @@
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use base::SequenceNumber;
 use browser::{
-    BadMessageReason, ContentsEvent, InitiatedElsewhere, NewWindowParams, OpenUrlParams, Peers,
-    PermissionChange, RenderProcessHosts, RendererId, Route, StorageAccessDecision, WebContents,
+    BadMessageReason, ClipboardReadAnswer, ContentsEvent, InitiatedElsewhere, NewWindowParams,
+    OpenUrlParams, Peers, PermissionChange, RenderProcessHosts, RendererId, Route,
+    StorageAccessDecision, WebContents,
 };
 use compositor::mojo_embedder::ChannelLayerTreeFrameSink;
 use compositor::{
@@ -46,6 +47,7 @@ use crate::fullscreen_bubble;
 use crate::keyboard::{self, KeyInput};
 use crate::omnibox::Clipboard;
 use crate::omnibox::Omnibox;
+use crate::paste_menu::{PasteMenu, PasteMenuKey};
 use crate::popup_bubble::{PopupBubbleState, PopupIndicator, anchor_card_origin};
 use crate::popup_menu::{KeyOutcome, PopupMenu};
 use crate::sad_tab::{self, SadTab};
@@ -389,6 +391,11 @@ pub struct BrowserView {
     /// The primary button went down in the dropdown: its up is the
     /// dropdown's too.
     pressed_in_popup: bool,
+    /// What the user is asked with for a page that reads the clipboard, in
+    /// the dropdown's place: there is one of the two at most.
+    paste_menu: Option<PasteMenu>,
+    /// How long it is grey as it comes up.
+    paste_menu_interval: Duration,
     /// Open popup blocker bubble's anchored card top-left and clamped max
     /// height (window CSS px), or `None` when closed.
     popup_bubble: Option<(PointF, f32)>,
@@ -547,6 +554,8 @@ impl BrowserView {
             popup: None,
             popup_dirty: false,
             pressed_in_popup: false,
+            paste_menu: None,
+            paste_menu_interval: crate::mouse::double_click_interval(),
             popup_bubble: None,
             block_popups_override: None,
             storage_access_bubble: None,
@@ -932,9 +941,120 @@ impl BrowserView {
         }
     }
 
+    /// The menu a page's read of the clipboard is asked with, if one is open.
+    pub fn paste_menu(&self) -> Option<&PasteMenu> {
+        self.paste_menu.as_ref()
+    }
+
+    /// How long that is grey as it comes up: the system's double-click
+    /// interval, unless told otherwise.
+    pub fn set_paste_menu_interval(&mut self, interval: Duration) {
+        self.paste_menu_interval = interval;
+    }
+
+    /// Answers `tab`'s page's `read` of the clipboard, or asks the user.
+    fn read_clipboard_for(&mut self, tab: TabId, read: &browser::ClipboardRead) {
+        let Some(contents) = self.contents(tab) else {
+            return;
+        };
+        let source = contents.clipboard_source().clone();
+        let answer = match self.chrome.clipboard() {
+            None => Some(ClipboardReadAnswer::Denied),
+            Some(clipboard) => {
+                if clipboard.denies_reading() {
+                    Some(ClipboardReadAnswer::DeniedBySystem)
+                } else if read.granted {
+                    let text = clipboard.read().unwrap_or_default();
+                    Some(ClipboardReadAnswer::Text(text))
+                } else {
+                    let change_count = clipboard.change_count();
+                    source
+                        .read_if_own(&read.origin, change_count, || clipboard.read())
+                        .map(ClipboardReadAnswer::Text)
+                }
+            }
+        };
+        // Beside what has the focus, for who got here by the keyboard.
+        let anchor = match read.anchor {
+            Some(focused) => self.web_view_to_window(tab, focused),
+            None => Some(RectF::new(self.pointer.x, self.pointer.y, 0.0, 0.0)),
+        };
+        match (answer, anchor, self.web_view_bounds(tab)) {
+            (None, Some(anchor), Some(web_view)) => {
+                self.close_popup(PopupMenuResult::Canceled { by_press: false });
+                self.close_popup_bubble();
+                self.dismiss_storage_access_bubble();
+                self.paste_menu = Some(PasteMenu::new(
+                    tab,
+                    read.id,
+                    anchor,
+                    web_view,
+                    self.paste_menu_interval,
+                    Instant::now(),
+                    self.chrome.tree.text(),
+                ));
+                self.popup_dirty = true;
+                self.update();
+            }
+            (answer, ..) => {
+                if let Some(contents) = self.contents_mut(tab) {
+                    contents.answer_clipboard_read(
+                        read.id,
+                        answer.unwrap_or(ClipboardReadAnswer::Denied),
+                    );
+                }
+            }
+        }
+    }
+
+    /// Closes the paste menu, if it is open, and gives its page the
+    /// clipboard's text if the user `picked` that.
+    fn close_paste_menu(&mut self, picked: bool) {
+        let Some(menu) = self.paste_menu.take() else {
+            return;
+        };
+        self.popup_dirty = true;
+        self.pressed_in_popup = false;
+        let answer = if picked {
+            ClipboardReadAnswer::Text(self.chrome.read_clipboard().unwrap_or_default())
+        } else {
+            ClipboardReadAnswer::Denied
+        };
+        if let Some(contents) = self.contents_mut(menu.tab()) {
+            contents.answer_clipboard_read(menu.read(), answer);
+        }
+    }
+
+    /// Puts `text` on the clipboard, which a document of `origin` has from
+    /// then on unasked. Whether it is there.
+    fn write_clipboard_from(
+        &mut self,
+        tab: Option<TabId>,
+        origin: Option<&url::Origin>,
+        text: &str,
+    ) -> bool {
+        let Some(clipboard) = self.chrome.clipboard() else {
+            return false;
+        };
+        if !clipboard.write(text) {
+            return false;
+        }
+        let change_count = clipboard.change_count();
+        if let Some(origin) = origin
+            && let Some(contents) = tab.and_then(|tab| self.contents(tab))
+        {
+            contents
+                .clipboard_source()
+                .wrote(origin, text, change_count);
+        }
+        true
+    }
+
     /// Closes the dropdown, if one is shown, and tells its renderer how
-    /// (Chromium's `PopupMenuHelper`).
+    /// (Chromium's `PopupMenuHelper`); and the paste menu, which that is no
+    /// answer to.
     fn close_popup(&mut self, result: PopupMenuResult) {
+        self.close_paste_menu(false);
         let Some(popup) = self.popup.take() else {
             return;
         };
@@ -2079,6 +2199,16 @@ impl BrowserView {
             self.update();
             return;
         }
+        if let Some(menu) = &mut self.paste_menu {
+            if menu.pointer_moved(point) {
+                self.popup_dirty = true;
+            }
+            if menu.contains(point) || self.pressed_in_popup {
+                self.leave_hovered_web_view(None);
+                self.update();
+                return;
+            }
+        }
         let target = self.pointer_target();
         if !matches!(target, Some((Target::Chrome, _))) {
             self.chrome.tree.pointer_left();
@@ -2173,6 +2303,28 @@ impl BrowserView {
                 && !matches!(self.hit_test(point), Some((Target::WebView(tab), _)) if tab == popup_tab)
             {
                 self.close_popup(PopupMenuResult::Canceled { by_press: true });
+            }
+        }
+        // The paste menu takes every button that goes down on it, and its up.
+        // One that goes down anywhere else closes it, and goes on.
+        if let Some(menu) = &mut self.paste_menu {
+            if pressed && menu.contains(self.pointer) {
+                if button == MouseButton::Left {
+                    menu.mouse_down(Instant::now(), self.pointer);
+                    self.popup_dirty = true;
+                }
+                self.pressed_in_popup = true;
+                self.update();
+                return;
+            }
+            if pressed {
+                self.close_paste_menu(false);
+            } else if std::mem::take(&mut self.pressed_in_popup) {
+                if button == MouseButton::Left && menu.mouse_up(self.pointer) {
+                    self.close_paste_menu(true);
+                }
+                self.update();
+                return;
             }
         }
         if pressed && self.popup_bubble.is_some() && !self.point_in_popup_bubble(self.pointer) {
@@ -2461,6 +2613,13 @@ impl BrowserView {
             self.close_popup(PopupMenuResult::Canceled { by_press: false });
             self.update();
         }
+        if let Some(menu) = &self.paste_menu {
+            if menu.contains(self.pointer) {
+                return;
+            }
+            self.close_paste_menu(false);
+            self.update();
+        }
         // Over the UI, to what scrolls there.
         if let Some((Target::Chrome, p)) = self.hit_test(self.pointer) {
             let modifiers = self.ui_modifiers();
@@ -2505,6 +2664,18 @@ impl BrowserView {
             match popup.key(&event.key, self.modifiers.alt_key()) {
                 KeyOutcome::Open => self.popup_dirty = true,
                 KeyOutcome::Closed(result) => self.close_popup(result),
+            }
+            self.update();
+            return;
+        }
+        if input.pressed
+            && let Some(menu) = &mut self.paste_menu
+        {
+            let event = keyboard::keyboard_event(input, self.modifiers);
+            match menu.key(&event.key, Instant::now()) {
+                PasteMenuKey::Open => self.popup_dirty = true,
+                PasteMenuKey::Picked => self.close_paste_menu(true),
+                PasteMenuKey::Closed => self.close_paste_menu(false),
             }
             self.update();
             return;
@@ -2974,8 +3145,36 @@ impl BrowserView {
                 }
                 Vec::new()
             }
-            ContentsEvent::WriteClipboard { text } => {
-                self.chrome.write_clipboard(&text);
+            ContentsEvent::WriteClipboard { text, origin } => {
+                self.write_clipboard_from(tab, origin.as_ref(), &text);
+                Vec::new()
+            }
+            ContentsEvent::WriteClipboardText {
+                request,
+                origin,
+                text,
+            } => {
+                let written = self.write_clipboard_from(tab, Some(&origin), &text);
+                if let Some(contents) = tab.and_then(|tab| self.contents(tab)) {
+                    contents.clipboard_text_written(request, written);
+                }
+                Vec::new()
+            }
+            ContentsEvent::ReadClipboardText(read) => {
+                if let Some(tab) = tab {
+                    self.read_clipboard_for(tab, &read);
+                }
+                Vec::new()
+            }
+            ContentsEvent::ClipboardReadDismissed => {
+                if self
+                    .paste_menu
+                    .as_ref()
+                    .is_some_and(|menu| Some(menu.tab()) == tab)
+                {
+                    self.close_paste_menu(false);
+                    self.update();
+                }
                 Vec::new()
             }
             ContentsEvent::TextInputStateChanged(_) => Vec::new(),
@@ -3209,6 +3408,7 @@ impl BrowserView {
             if let (Some(web_view), Some(anchor)) =
                 (web_view, anchor.filter(|_| tab == self.tabs.active().tab()))
             {
+                self.close_paste_menu(false);
                 self.close_popup_bubble();
                 self.dismiss_storage_access_bubble();
                 self.popup = Some(PopupMenu::new(
@@ -3418,8 +3618,9 @@ impl BrowserView {
     }
 
     /// When the event loop is to wake next, if it is to: an `ASK`'s or a
-    /// paste's timeout, the fullscreen exit hint bubble, a cross-site swap
-    /// fallback surface timeout, or a renderer's deadline.
+    /// paste's timeout, the fullscreen exit hint bubble, the paste menu's
+    /// item that can be picked, a cross-site swap fallback surface timeout, or
+    /// a renderer's deadline.
     pub fn next_deadline(&self) -> Option<Instant> {
         let hangs = self
             .tabs
@@ -3434,17 +3635,24 @@ impl BrowserView {
         self.next_ask_deadline()
             .into_iter()
             .chain(self.fullscreen_bubble_until)
+            .chain(self.paste_menu.as_ref().and_then(PasteMenu::enabled_at))
             .chain(hangs)
             .chain(fallbacks)
             .min()
     }
 
-    /// What is due at `now`: the fullscreen exit hint bubble, expired
-    /// cross-site swap fallback surfaces, an `ASK` or paste that timed out,
+    /// What is due at `now`: the fullscreen exit hint bubble, the paste menu,
+    /// expired cross-site swap fallback surfaces, an `ASK` or paste that timed out,
     /// and the renderers that haven't answered in time. Whether why a renderer
     /// isn't responding changed, for automation to tell.
     pub fn tick(&mut self, now: Instant) -> bool {
         self.tick_fullscreen_bubble(now);
+        if let Some(menu) = &mut self.paste_menu
+            && menu.tick(now, self.pointer)
+        {
+            self.popup_dirty = true;
+            self.update();
+        }
         let mut fallback_cleared = false;
         for contents in self.tabs.iter_mut().chain(self.others.iter_mut()) {
             fallback_cleared |= contents.tick_fallback_sink(now);
@@ -3781,13 +3989,19 @@ impl BrowserView {
             // The popup blocker bubble and its scrolled list, above web views
             // and any floating sidebar.
             layers.extend(bubble_layers);
-            // The dropdown, over the web views and floating sidebar too.
-            if let Some(popup) = &mut self.popup {
-                let at = popup.rect();
+            // The dropdown or the paste menu, over the web views and floating
+            // sidebar too.
+            let text = self.chrome.tree.text();
+            let dropdown = match (&mut self.popup, &mut self.paste_menu) {
+                (Some(popup), _) => Some((popup.rect(), popup.paint(text))),
+                (None, Some(menu)) => Some((menu.rect(), menu.paint(text))),
+                (None, None) => None,
+            };
+            if let Some((at, display_list)) = dropdown {
                 layers.push(Layer::Picture(PictureLayer {
                     id: LayerId(50),
                     bounds: at.size(),
-                    display_list: Arc::new(popup.paint(self.chrome.tree.text())),
+                    display_list: Arc::new(display_list),
                     contents_opaque: true,
                     background_color: Color::WHITE,
                     invalidation: None,

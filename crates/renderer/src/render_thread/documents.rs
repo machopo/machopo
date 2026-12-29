@@ -3746,6 +3746,36 @@ impl ActiveRoot<'_> {
         self.send_harness_results();
     }
 
+    /// Applies `RendererMsg::ClipboardTextWritten` from the browser.
+    pub(super) fn handle_clipboard_text_written(
+        &mut self,
+        request_id: u64,
+        frame: LocalFrameToken,
+        written: bool,
+    ) {
+        let (Some(engine), Some(root)) = (self.engine.as_mut(), self.root.root_frame) else {
+            return;
+        };
+        engine.handle_clipboard_text_written(root, request_id, frame, written);
+        self.request_next_frame_if_dom_changed();
+        self.send_harness_results();
+    }
+
+    /// Applies `RendererMsg::ClipboardText` from the browser.
+    pub(super) fn handle_clipboard_text(
+        &mut self,
+        request_id: u64,
+        frame: LocalFrameToken,
+        result: protocol::renderer::ClipboardReadResult,
+    ) {
+        let (Some(engine), Some(root)) = (self.engine.as_mut(), self.root.root_frame) else {
+            return;
+        };
+        engine.handle_clipboard_text(root, request_id, frame, result);
+        self.request_next_frame_if_dom_changed();
+        self.send_harness_results();
+    }
+
     /// Applies `RendererMsg::PermissionChanged` from the browser.
     pub(super) fn handle_permission_changed(
         &mut self,
@@ -6882,6 +6912,52 @@ impl dom_api::FrameClient for RendererFrameClient {
             .is_err()
         {
             tracing::debug!("browser channel closed before QueryPermission");
+            return false;
+        }
+        true
+    }
+
+    fn write_clipboard_text(
+        &mut self,
+        request_id: u64,
+        frame: LocalFrameToken,
+        has_user_activation: bool,
+        payload: protocol::renderer::ClipboardPayload,
+    ) -> bool {
+        if self
+            .to_browser
+            .send(RendererHostMsg::WriteClipboardText {
+                request_id,
+                frame,
+                has_user_activation,
+                payload,
+            })
+            .is_err()
+        {
+            tracing::debug!("WriteClipboardText not sent");
+            return false;
+        }
+        true
+    }
+
+    fn read_clipboard_text(
+        &mut self,
+        request_id: u64,
+        frame: LocalFrameToken,
+        has_user_activation: bool,
+        focused: Option<gfx::RectF>,
+    ) -> bool {
+        if self
+            .to_browser
+            .send(RendererHostMsg::ReadClipboardText {
+                request_id,
+                frame,
+                has_user_activation,
+                focused: focused.map(protocol::Unverified::new),
+            })
+            .is_err()
+        {
+            tracing::debug!("browser channel closed before ReadClipboardText");
             return false;
         }
         true

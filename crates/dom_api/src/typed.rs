@@ -3925,6 +3925,12 @@ pub trait ScriptHost {
         let _ = (promise, value);
     }
 
+    /// Resolves pending promise `promise` with the string `value`.
+    fn resolve_promise_string(&mut self, promise: u64, value: &str) {
+        let _ = (promise, value);
+        unreachable!("a host settling a promise with a string resolves it")
+    }
+
     /// HTML's upgrade's construction: `definition`'s constructor
     /// constructed (`element` on its construction stack, which
     /// `HTMLElement`'s constructor gives), and checked to have given
@@ -10742,6 +10748,27 @@ impl RetType for PendingPromiseOfUndefined {
     }
 }
 
+/// WebIDL's `Promise<DOMString>` of a pending promise, settled later
+/// (`ScriptHost::resolve_promise_string`).
+pub struct PendingPromiseOfString;
+
+impl RetType for PendingPromiseOfString {
+    const DESC: TypeDesc = TypeDesc::Promise("DOMString");
+    type Ret<'gc> = u64;
+    no_prepared!();
+    type Pending<F: FrontTypes> = u64;
+
+    #[inline(always)]
+    fn give<'gc, O: OpFront>(_: &mut O, _: &ApiCx<'_, 'gc>, promise: u64) -> u64 {
+        promise
+    }
+
+    #[inline(always)]
+    fn finish<F: Front>(front: &mut F, promise: u64) {
+        front.finish_pending_promise(promise, false);
+    }
+}
+
 /// Outcome of a `Promise<boolean>` method that may settle immediately
 /// (`Resolved`) or asynchronously later via `ScriptHost::resolve_promise_bool`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -11111,6 +11138,9 @@ pub fn interface_of<'gc>(cx: &ApiCx<'_, 'gc>, object: ObjectRef<'gc>) -> usize {
         }
         ObjectRef::EventTarget(target) if cx.is_network_information(target) => {
             const { crate::declare::interface_index("NetworkInformation") }
+        }
+        ObjectRef::EventTarget(target) if cx.is_clipboard(target) => {
+            const { crate::declare::interface_index("Clipboard") }
         }
         ObjectRef::EventTarget(target) if cx.is_screen_orientation(target) => {
             const { crate::declare::interface_index("ScreenOrientation") }
@@ -13496,6 +13526,8 @@ marked_objects! {
     PermissionStatusObject: dom::EventTargetImpl, is_permission_status, "a permission status", EventTarget;
     /// A navigator's `connection`: an event target of its window's.
     NetworkInformationObject: dom::EventTargetImpl, is_network_information, "a network information", EventTarget;
+    /// A navigator's `clipboard`: an event target of its window's.
+    ClipboardObject: dom::EventTargetImpl, is_clipboard, "a clipboard", EventTarget;
     /// A screen's `orientation`: an event target of its window's.
     ScreenOrientationObject: dom::EventTargetImpl, is_screen_orientation, "a screen orientation", EventTarget;
     /// A window's `visualViewport`: an event target of its window's.
@@ -13535,6 +13567,10 @@ fn is_permission_status<'gc>(cx: &ApiCx<'_, 'gc>, target: Gc<'gc, dom::EventTarg
 
 fn is_network_information<'gc>(cx: &ApiCx<'_, 'gc>, target: Gc<'gc, dom::EventTargetImpl>) -> bool {
     cx.is_network_information(target)
+}
+
+fn is_clipboard<'gc>(cx: &ApiCx<'_, 'gc>, target: Gc<'gc, dom::EventTargetImpl>) -> bool {
+    cx.is_clipboard(target)
 }
 
 fn is_screen_orientation<'gc>(cx: &ApiCx<'_, 'gc>, target: Gc<'gc, dom::EventTargetImpl>) -> bool {

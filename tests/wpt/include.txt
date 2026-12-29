@@ -123,6 +123,16 @@ screen-wake-lock/
 # `change` set `geolocation`.
 permissions/
 
+# `navigator.clipboard`'s text, and `ClipboardEvent`. The rest needs `read()`,
+# `write()` and `ClipboardItem`, `document.execCommand()`, or files.
+clipboard-apis/async-navigator-clipboard-basics.https.html
+clipboard-apis/clipboard-events-synthetic.html
+clipboard-apis/detached-iframe/writeText-readText-on-detached-iframe.https.html
+clipboard-apis/idlharness.https.window.js
+clipboard-apis/permissions/
+clipboard-apis/permissions-policy/
+clipboard-apis/text-write-read/async-writeText-readText.https.html
+
 # `Notification`, which is never shown. The others need the permission
 # granted, a service worker, or someone to look.
 notifications/constructor-basic.https.html

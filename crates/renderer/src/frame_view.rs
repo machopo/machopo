@@ -5524,6 +5524,11 @@ impl dom_api::FrameLayout for Frame {
         self.selected().client_rects(node)
     }
 
+    fn rect_in_local_root(&self, rect: RectF) -> Option<RectF> {
+        self.view
+            .map_rect_from_descendant(self.selected().document_node, rect)
+    }
+
     fn scroll_size(&self, node: NodeId) -> Option<SizeF> {
         self.selected().scroll_size(node)
     }

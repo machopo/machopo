@@ -16,10 +16,11 @@ use protocol::network::{
 };
 use protocol::prescan::{PRESCAN_BYTES, ScriptEngineKind};
 use protocol::renderer::{
-    AdvanceFocusFrom, BeginNavigationKind, ClipboardPayload, CreateNewWindowReply, CursorType,
-    DevToolsSessionState, FocusedFrameTarget, FrameLoadType, FrameReplicationState,
-    FullscreenEnterTarget, HistoryEntryParams, NavigationLoad, RedirectSummary, RendererHostMsg,
-    RendererMsg, Routed, StorageKind, TextInputState, VisualProperties, WindowOpenDisposition,
+    AdvanceFocusFrom, BeginNavigationKind, ClipboardPayload, ClipboardReadResult,
+    CreateNewWindowReply, CursorType, DevToolsSessionState, FocusedFrameTarget, FrameLoadType,
+    FrameReplicationState, FullscreenEnterTarget, HistoryEntryParams, NavigationLoad,
+    RedirectSummary, RendererHostMsg, RendererMsg, Routed, StorageKind, TextInputState,
+    VisualProperties, WindowOpenDisposition,
 };
 use protocol::request::{RequestFailure, RequestOwner, RequestRoute, Responder};
 use protocol::viz::{
@@ -28,16 +29,21 @@ use protocol::viz::{
     VizSender,
 };
 use protocol::{
-    DevToolsFrameToken, FrameToken, LocalFrameToken, PageToken, RemoteFrameToken, TabId,
+    DevToolsFrameToken, FrameToken, LocalFrameToken, PageToken, RemoteFrameToken, TabId, Unverified,
 };
 use renderer::RendererSender;
 
 use net::StorageAccessPolicy;
 use net::cross_origin_opener_policy::CrossOriginOpenerPolicy;
 use protocol::sandbox::SandboxFlags;
+use site::permissions_policy::PermissionsPolicyFeature;
 use site::{PermissionName, PermissionState, Site};
 
 use crate::bad_message::BadMessageReason;
+use crate::clipboard::{
+    ClipboardRead, ClipboardReadAnswer, ClipboardReadId, ClipboardSource, ClipboardWriteRequest,
+    MAX_WAITING_CLIPBOARD_READS, PendingClipboardRead,
+};
 use crate::content_settings::{ContentSettings, StorageAccessDecision, StorageAccessEntry};
 use crate::cross_origin_opener_policy::{self, CrossOriginOpenerPolicyStatus};
 use crate::debug_urls::{DebugUrl, debug_url};
@@ -49,7 +55,7 @@ use crate::fullscreen::{FullscreenAction, FullscreenCoordinator, FullscreenTrans
 use crate::gpu_host::GpuHostEvent;
 use crate::hang_monitor::Overdue;
 use crate::host_frame_sinks::HostFrameSinks;
-use crate::input_router::{INTERACTIVE_ASK_TIMEOUT, InputHost, InputRouter};
+use crate::input_router::{INTERACTIVE_ASK_TIMEOUT, InputHost, InputRouter, InputSource};
 use crate::navigation_controller::{
     HistoryLoad, NavigationController, NavigationType, SavedHistoryState,
 };
@@ -246,8 +252,30 @@ pub enum ContentsEvent {
     /// [`WebContents::deliver_clipboard_paste`].
     ReadClipboard { token: ClipboardToken },
     /// A validated copy/cut shortcut (`WriteClipboard`) produced plain text
-    /// for the embedder's clipboard.
-    WriteClipboard { text: String },
+    /// for the embedder's clipboard, from a document of `origin` if it is
+    /// known which.
+    WriteClipboard {
+        text: String,
+        origin: Option<url::Origin>,
+    },
+    /// A document of `origin` puts `text` on the clipboard
+    /// (`navigator.clipboard.writeText()`), which the user has just done
+    /// something for; the embedder answers via
+    /// [`WebContents::clipboard_text_written`].
+    WriteClipboardText {
+        request: ClipboardWriteRequest,
+        origin: url::Origin,
+        text: String,
+    },
+    /// A document wants the clipboard's text
+    /// (`navigator.clipboard.readText()`): the embedder asks the user, unless
+    /// it is the document's own, and answers via
+    /// [`WebContents::answer_clipboard_read`]. One at a time.
+    ReadClipboardText(ClipboardRead),
+    /// Nobody waits any more for the answer to the last
+    /// [`Self::ReadClipboardText`]: the document is gone, or the user turned
+    /// elsewhere.
+    ClipboardReadDismissed,
     /// The focused local root's text input / IME state changed (in tab CSS px).
     TextInputStateChanged(TextInputState),
     /// The tab entered (`true`) or exited (`false`) DOM fullscreen
@@ -723,11 +751,24 @@ pub struct WebContents {
     storage_access_prompt_enabled: bool,
     /// Currently pending Storage Access prompt awaiting a user decision.
     pending_storage_access_prompt: Option<PendingStorageAccessPrompt>,
+    /// The clipboard read the embedder has been asked for.
+    clipboard_read: Option<PendingClipboardRead>,
+    clipboard_read_ids: SequenceNumber<u64>,
 }
 
 /// Maximum number of concurrent `requestStorageAccess()` calls coalesced onto
 /// one active tab prompt.
 const MAX_PENDING_STORAGE_ACCESS_PROMPTS: usize = 64;
+
+/// Whether a document's script may use the clipboard.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ClipboardAccess {
+    Denied,
+    /// The user has just done something in the page, with this.
+    Activated(InputSource),
+    /// Automation says so, whatever the user did.
+    Granted,
+}
 
 struct PendingStorageAccessPrompt {
     embedded_site: Site,
@@ -1832,6 +1873,8 @@ impl WebContents {
             fullscreen: FullscreenCoordinator::new(),
             storage_access_prompt_enabled: false,
             pending_storage_access_prompt: None,
+            clipboard_read: None,
+            clipboard_read_ids: SequenceNumber::starting_at(1),
         })
     }
 
@@ -2059,6 +2102,8 @@ impl WebContents {
             fullscreen: FullscreenCoordinator::new(),
             storage_access_prompt_enabled: false,
             pending_storage_access_prompt: None,
+            clipboard_read: None,
+            clipboard_read_ids: SequenceNumber::starting_at(1),
         };
         Some((contents, initial_loader))
     }
@@ -4287,6 +4332,7 @@ impl WebContents {
             self.post(ContentsEvent::FullscreenChanged(false));
         }
         self.dismiss_storage_access_prompt_without_ipc();
+        self.refuse_clipboard_read();
         // The replaced renderer, unloading, answers nothing more: what each
         // caller waits for is asked of the new one below, once its local
         // root is made. A frame drawn from now on shows what is on the
@@ -7397,6 +7443,9 @@ impl WebContents {
             | ContentsEvent::TakeFocus { .. }
             | ContentsEvent::ReadClipboard { .. }
             | ContentsEvent::WriteClipboard { .. }
+            | ContentsEvent::WriteClipboardText { .. }
+            | ContentsEvent::ReadClipboardText(_)
+            | ContentsEvent::ClipboardReadDismissed
             | ContentsEvent::TextInputStateChanged(_)
             | ContentsEvent::FullscreenChanged(_)
             | ContentsEvent::StorageAccessPrompt { .. }
@@ -9350,6 +9399,7 @@ impl WebContents {
     /// `WebContentsImpl::WasHidden`: another tab is shown instead.
     pub fn was_hidden(&mut self) {
         self.visible = false;
+        self.refuse_clipboard_read();
         self.exit_fullscreen();
         // Hidden tabs stop producing compositor frames, so clear any in-flight
         // resize backpressure and deliver the latest desired size immediately.
@@ -9397,6 +9447,9 @@ impl WebContents {
     pub fn set_focus(&mut self, focused: bool) {
         if self.focused != focused {
             self.focused = focused;
+            if !focused {
+                self.refuse_clipboard_read();
+            }
             for host in self.frame_tree.distinct_local_roots() {
                 if !host.crashed {
                     host.handle.send(RendererMsg::SetFocus(focused));
@@ -10725,6 +10778,13 @@ impl WebContents {
         let transition = self.fullscreen.frames_gone(gone);
         self.apply_fullscreen_transition(transition);
         self.dismiss_storage_access_prompt_for_frames(gone);
+        if self
+            .clipboard_read
+            .as_ref()
+            .is_some_and(|read| gone.contains(&read.node))
+        {
+            self.refuse_clipboard_read();
+        }
     }
 
     /// Enables or disables interactive [`ContentsEvent::StorageAccessPrompt`]
@@ -10895,16 +10955,25 @@ impl WebContents {
                     }
                 }
             }
-            PermissionName::ScreenWakeLock => self
-                .frame_tree
-                .origin(node)
-                .and_then(|origin| {
-                    self.partition
-                        .content_settings()
-                        .permission_override(name, origin)
-                })
+            PermissionName::ScreenWakeLock | PermissionName::ClipboardWrite => self
+                .permission_override(node, name)
                 .unwrap_or(PermissionState::Granted),
+            PermissionName::ClipboardRead => self
+                .permission_override(node, name)
+                .unwrap_or(PermissionState::Prompt),
         }
+    }
+
+    /// What automation says `node`'s document's permission `name` is, if it
+    /// does.
+    fn permission_override(
+        &self,
+        node: FrameTreeNodeId,
+        name: PermissionName,
+    ) -> Option<PermissionState> {
+        self.partition
+            .content_settings()
+            .permission_override(name, self.frame_tree.origin(node)?)
     }
 
     /// Answers `RendererHostMsg::QueryPermission`.
@@ -10936,6 +11005,259 @@ impl WebContents {
                 state,
             });
         }
+    }
+
+    /// Whether `node`'s script may use the clipboard, as far as the browser
+    /// itself can tell; the renderer has looked at the same first, and knows
+    /// better which of the page's documents `has_user_activation`.
+    fn clipboard_access(
+        &self,
+        node: FrameTreeNodeId,
+        name: PermissionName,
+        feature: PermissionsPolicyFeature,
+        has_user_activation: bool,
+    ) -> ClipboardAccess {
+        let focused = self.frame_tree.focused_frame();
+        let at_it = self.visible
+            && self.focused
+            && (focused == node || self.frame_tree.ancestors_top_down(focused).contains(&node));
+        let allowed = self
+            .frame_tree
+            .permissions_policy(node)
+            .is_some_and(|policy| policy.is_feature_enabled(feature));
+        let secure = self.frame_tree.policy_container(node).is_web_secure_context;
+        if !(at_it && allowed && secure) {
+            return ClipboardAccess::Denied;
+        }
+        match self.permission_override(node, name) {
+            Some(PermissionState::Granted) => return ClipboardAccess::Granted,
+            Some(PermissionState::Denied) => return ClipboardAccess::Denied,
+            Some(PermissionState::Prompt) | None => {}
+        }
+        match self.input_router.recent_activation(Instant::now()) {
+            Some(source) if has_user_activation => ClipboardAccess::Activated(source),
+            _ => ClipboardAccess::Denied,
+        }
+    }
+
+    /// Handles `RendererHostMsg::WriteClipboardText`
+    /// (`ClipboardHostImpl::WriteText`).
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the message's fields and where it came from"
+    )]
+    fn handle_write_clipboard_text(
+        &mut self,
+        hosts: &mut RenderProcessHosts,
+        renderer: RendererId,
+        local_root: Option<LocalFrameToken>,
+        request_id: u64,
+        frame: LocalFrameToken,
+        has_user_activation: bool,
+        payload: &ClipboardPayload,
+    ) {
+        let Some(node) = self.resolve_sender_frame(
+            hosts,
+            renderer,
+            local_root,
+            frame,
+            BadMessageReason::InvalidClipboardRequest,
+        ) else {
+            return;
+        };
+        let Ok(text) = payload.clone().into_utf8() else {
+            return self.received_bad_message_from(
+                hosts,
+                renderer,
+                BadMessageReason::InvalidClipboardRequest,
+            );
+        };
+        let request = ClipboardWriteRequest {
+            node,
+            frame,
+            request_id,
+        };
+        let access = self.clipboard_access(
+            node,
+            PermissionName::ClipboardWrite,
+            PermissionsPolicyFeature::ClipboardWrite,
+            has_user_activation,
+        );
+        match (access, self.frame_tree.origin(node)) {
+            (ClipboardAccess::Granted | ClipboardAccess::Activated(_), Some(origin)) => {
+                self.post(ContentsEvent::WriteClipboardText {
+                    request,
+                    origin: origin.clone(),
+                    text,
+                });
+            }
+            (ClipboardAccess::Denied, _) | (_, None) => {
+                self.clipboard_text_written(request, false);
+            }
+        }
+    }
+
+    /// Whether the text of a [`ContentsEvent::WriteClipboardText`] is on the
+    /// clipboard.
+    pub fn clipboard_text_written(&self, request: ClipboardWriteRequest, written: bool) {
+        self.answer_frame(
+            request.node,
+            request.frame,
+            RendererMsg::ClipboardTextWritten {
+                request_id: request.request_id,
+                frame: request.frame,
+                written,
+            },
+        );
+    }
+
+    /// Sends `answer` to the document of `node` that asked, if it is still
+    /// there.
+    fn answer_frame(&self, node: FrameTreeNodeId, frame: LocalFrameToken, answer: RendererMsg) {
+        if let Some(host) = self.frame_tree.host(node)
+            && !host.crashed
+            && host.local_token == frame
+        {
+            host.handle.send(answer);
+        }
+    }
+
+    /// Handles `RendererHostMsg::ReadClipboardText`
+    /// (`ClipboardHostImpl::ReadText`).
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the message's fields and where it came from"
+    )]
+    fn handle_read_clipboard_text(
+        &mut self,
+        hosts: &mut RenderProcessHosts,
+        renderer: RendererId,
+        local_root: Option<LocalFrameToken>,
+        request_id: u64,
+        frame: LocalFrameToken,
+        has_user_activation: bool,
+        focused: Option<Unverified<RectF>>,
+    ) {
+        let Some(node) = self.resolve_sender_frame(
+            hosts,
+            renderer,
+            local_root,
+            frame,
+            BadMessageReason::InvalidClipboardRequest,
+        ) else {
+            return;
+        };
+        let access = self.clipboard_access(
+            node,
+            PermissionName::ClipboardRead,
+            PermissionsPolicyFeature::ClipboardRead,
+            has_user_activation,
+        );
+        // One question at a time: the reads of the document that asked wait
+        // for the same answer, and another document's are refused, as in
+        // Firefox and WebKit.
+        let waits = match &mut self.clipboard_read {
+            _ if access == ClipboardAccess::Denied => false,
+            None => true,
+            Some(read)
+                if read.node == node
+                    && read.frame == frame
+                    && read.request_ids.len() < MAX_WAITING_CLIPBOARD_READS =>
+            {
+                read.request_ids.push(request_id);
+                return;
+            }
+            Some(_) => false,
+        };
+        let (true, Some(origin)) = (waits, self.frame_tree.origin(node).cloned()) else {
+            return self.answer_frame(
+                node,
+                frame,
+                RendererMsg::ClipboardText {
+                    request_id,
+                    frame,
+                    result: ClipboardReadResult::Denied,
+                },
+            );
+        };
+        let anchor = focused
+            .filter(|_| access == ClipboardAccess::Activated(InputSource::Keyboard))
+            .and_then(|focused| self.clipboard_anchor(node, focused));
+        let id = ClipboardReadId(self.clipboard_read_ids.get_next());
+        self.clipboard_read = Some(PendingClipboardRead {
+            id,
+            node,
+            frame,
+            request_ids: vec![request_id],
+        });
+        self.post(ContentsEvent::ReadClipboardText(ClipboardRead {
+            id,
+            origin,
+            granted: access == ClipboardAccess::Granted,
+            anchor,
+        }));
+    }
+
+    /// Where in the tab `focused` is, which `node`'s renderer says what has
+    /// the focus takes up in its local root.
+    fn clipboard_anchor(&self, node: FrameTreeNodeId, focused: Unverified<RectF>) -> Option<RectF> {
+        let local_root = self.frame_tree.host(node)?.local_root;
+        let host = WebContentsInputHost {
+            tab: self.tab,
+            frame_sink_client_id: self.frame_sink_client_id,
+            frame_tree: &self.frame_tree,
+            main_visual_properties: self.visual_properties,
+            on_event: &self.launch.on_event,
+        };
+        crate::renderer_claim::verify_clipboard_anchor(
+            focused,
+            self.local_root_viewport_css(local_root),
+            |bounds| {
+                self.input_router
+                    .local_root_rect_in_tab(&host, local_root, bounds)
+            },
+            visual_properties_viewport_css(self.visual_properties),
+        )
+    }
+
+    /// Answers the [`ContentsEvent::ReadClipboardText`] numbered `id`, unless
+    /// nobody waits for it any more.
+    pub fn answer_clipboard_read(&mut self, id: ClipboardReadId, answer: ClipboardReadAnswer) {
+        let Some(read) = self.clipboard_read.take_if(|read| read.id == id) else {
+            return;
+        };
+        let result = match answer {
+            ClipboardReadAnswer::Text(text) => {
+                ClipboardReadResult::Text(ClipboardPayload::from_utf8_capped(&text))
+            }
+            ClipboardReadAnswer::Denied => ClipboardReadResult::Denied,
+            ClipboardReadAnswer::DeniedBySystem => ClipboardReadResult::DeniedBySystem,
+        };
+        for request_id in read.request_ids {
+            self.answer_frame(
+                read.node,
+                read.frame,
+                RendererMsg::ClipboardText {
+                    request_id,
+                    frame: read.frame,
+                    result: result.clone(),
+                },
+            );
+        }
+    }
+
+    /// Refuses the clipboard read that waits for the user, if one does: they
+    /// turned elsewhere, or its document is going.
+    fn refuse_clipboard_read(&mut self) {
+        if let Some(id) = self.clipboard_read.as_ref().map(|read| read.id) {
+            self.answer_clipboard_read(id, ClipboardReadAnswer::Denied);
+            self.post(ContentsEvent::ClipboardReadDismissed);
+        }
+    }
+
+    /// Which of the profile's origins wrote what is on the clipboard.
+    pub fn clipboard_source(&self) -> &ClipboardSource {
+        self.partition.clipboard_source()
     }
 
     /// Tells every frame of this tab `change` is of what its permission is
@@ -12994,8 +13316,47 @@ impl WebContents {
                     .resolve_sender_local_root(renderer, local_root)
                     && self.input_router.consume_write_token(sender_root, *token)
                 {
-                    self.post(ContentsEvent::WriteClipboard { text });
+                    let focused = self.frame_tree.focused_frame();
+                    let origin = self
+                        .frame_tree
+                        .host(focused)
+                        .filter(|host| host.local_root == sender_root)
+                        .and_then(|_| self.frame_tree.origin(focused))
+                        .cloned();
+                    self.post(ContentsEvent::WriteClipboard { text, origin });
                 }
+            }
+            RendererHostMsg::WriteClipboardText {
+                request_id,
+                frame,
+                has_user_activation,
+                payload,
+            } => {
+                self.handle_write_clipboard_text(
+                    hosts,
+                    renderer,
+                    local_root,
+                    *request_id,
+                    *frame,
+                    *has_user_activation,
+                    payload,
+                );
+            }
+            RendererHostMsg::ReadClipboardText {
+                request_id,
+                frame,
+                has_user_activation,
+                focused,
+            } => {
+                self.handle_read_clipboard_text(
+                    hosts,
+                    renderer,
+                    local_root,
+                    *request_id,
+                    *frame,
+                    *has_user_activation,
+                    *focused,
+                );
             }
             RendererHostMsg::UpdateTextInputState(state) => {
                 if let Some(sender_root) = self
@@ -14073,6 +14434,7 @@ impl WebContents {
             self.post(ContentsEvent::FullscreenChanged(false));
         }
         self.dismiss_storage_access_prompt_without_ipc();
+        self.refuse_clipboard_read();
         if self
             .frame_tree
             .navigation(root)

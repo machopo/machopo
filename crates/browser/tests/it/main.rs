@@ -14,6 +14,7 @@ mod audio_output;
 mod authorization;
 mod autoplay;
 mod bad_messages;
+mod clipboard;
 mod compromised_renderer_fuzz;
 mod content_security_policy;
 mod cookies;

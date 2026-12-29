@@ -22,9 +22,9 @@ use protocol::indexed_db::{
 use protocol::input::{ClipboardToken, MAX_IME_TEXT_BYTES, bounded_ime_text};
 use protocol::prescan::ScriptEngineKind;
 use protocol::renderer::{
-    BoundedStorageAreaItems, ClipboardPayload, CompositorMsg, FrameReplicationState,
-    MAX_CLIPBOARD_INLINE_BYTES, MAX_CLIPBOARD_TOTAL_BYTES, OpenedStorageArea, RendererHostMsg,
-    RendererMsg, Routed, TextInputState,
+    BoundedStorageAreaItems, ClipboardPayload, ClipboardReadResult, CompositorMsg,
+    FrameReplicationState, MAX_CLIPBOARD_INLINE_BYTES, MAX_CLIPBOARD_TOTAL_BYTES,
+    OpenedStorageArea, RendererHostMsg, RendererMsg, Routed, TextInputState,
 };
 use protocol::video_decoder::{
     DecodedBy, DecodedPictureInfo, FromVideoDecoder, MAX_EXTRA_DATA_BYTES, MAX_PACKET_BYTES,
@@ -640,6 +640,8 @@ fn routed_and_to_sink_envelopes_fit_within_reserved_budget() {
         assert!(ClipboardToken::IS_FULLY_BOUNDED);
         assert!(ClipboardPayload::IS_FULLY_BOUNDED);
         assert!(ClipboardPayload::MAX_WIRE_LEN <= MAX_MESSAGE_WIRE_LEN);
+        assert!(ClipboardReadResult::IS_FULLY_BOUNDED);
+        assert!(ClipboardReadResult::MAX_WIRE_LEN <= MAX_MESSAGE_WIRE_LEN);
         assert!(TextInputState::IS_FULLY_BOUNDED);
         assert!(WebSocketHostRequest::IS_FULLY_BOUNDED);
         assert!(WebSocketClientEvent::IS_FULLY_BOUNDED);
@@ -672,6 +674,10 @@ fn clipboard_payload_splits_inline_and_large_and_caps_utf8() {
     let over = format!("{}é", "c".repeat(MAX_CLIPBOARD_TOTAL_BYTES - 1));
     let capped = ClipboardPayload::from_utf8_capped(&over);
     assert_eq!(capped.len(), MAX_CLIPBOARD_TOTAL_BYTES - 1);
+    assert_eq!(ClipboardPayload::try_from_utf8(&over), None);
+    let longest = "c".repeat(MAX_CLIPBOARD_TOTAL_BYTES);
+    let whole = ClipboardPayload::try_from_utf8(&longest).expect("it fits");
+    assert_eq!(whole.len(), MAX_CLIPBOARD_TOTAL_BYTES);
     assert_eq!(
         capped.into_utf8().unwrap().len(),
         MAX_CLIPBOARD_TOTAL_BYTES - 1

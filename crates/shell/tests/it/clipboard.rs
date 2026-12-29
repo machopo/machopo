@@ -25,28 +25,51 @@ use shell::browser_view::BrowserView;
 use ui::Clipboard;
 use viz::BeginFrameSource;
 
-const TIMEOUT: Duration = Duration::from_secs(30);
+pub(crate) const TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Default)]
 struct TrackedState {
     text: Option<String>,
     reads: usize,
     writes: usize,
+    /// How often it changed, for one that tells.
+    changes: Option<u64>,
+    denies_reading: bool,
+    refuses_writes: bool,
+}
+
+impl TrackedState {
+    fn put(&mut self, text: String) {
+        self.text = Some(text);
+        self.changes = self.changes.map(|changes| changes + 1);
+    }
 }
 
 #[derive(Clone, Default)]
-struct TrackedClipboard(Rc<RefCell<TrackedState>>);
+pub(crate) struct TrackedClipboard(Rc<RefCell<TrackedState>>);
 
 impl TrackedClipboard {
-    fn set(&self, text: impl Into<String>) {
-        self.0.borrow_mut().text = Some(text.into());
+    pub(crate) fn set(&self, text: impl Into<String>) {
+        self.0.borrow_mut().put(text.into());
     }
 
-    fn get(&self) -> Option<String> {
+    pub(crate) fn count_changes(&self) {
+        self.0.borrow_mut().changes = Some(1);
+    }
+
+    pub(crate) fn deny_reading(&self) {
+        self.0.borrow_mut().denies_reading = true;
+    }
+
+    pub(crate) fn refuse_writes(&self) {
+        self.0.borrow_mut().refuses_writes = true;
+    }
+
+    pub(crate) fn get(&self) -> Option<String> {
         self.0.borrow().text.clone()
     }
 
-    fn reads(&self) -> usize {
+    pub(crate) fn reads(&self) -> usize {
         self.0.borrow().reads
     }
 
@@ -62,20 +85,32 @@ impl Clipboard for TrackedClipboard {
         s.text.clone()
     }
 
-    fn write(&mut self, text: &str) {
+    fn write(&mut self, text: &str) -> bool {
         let mut s = self.0.borrow_mut();
         s.writes += 1;
-        s.text = Some(text.to_owned());
+        if s.refuses_writes {
+            return false;
+        }
+        s.put(text.to_owned());
+        true
+    }
+
+    fn change_count(&mut self) -> Option<u64> {
+        self.0.borrow().changes
+    }
+
+    fn denies_reading(&mut self) -> bool {
+        self.0.borrow().denies_reading
     }
 }
 
-struct ClipboardHarness {
-    view: BrowserView,
+pub(crate) struct ClipboardHarness {
+    pub(crate) view: BrowserView,
     host: Receiver<(Option<TabId>, ContentsEvent)>,
     viz: Receiver<VizMsg>,
     begin_frames: BeginFrameSource,
     clients: HashMap<FrameSinkId, FrameSinkClient>,
-    clipboard: TrackedClipboard,
+    pub(crate) clipboard: TrackedClipboard,
     next_wd_id: u64,
     frame_time: f64,
     mac: bool,
@@ -84,7 +119,7 @@ struct ClipboardHarness {
 }
 
 impl ClipboardHarness {
-    fn new(mac: bool) -> Self {
+    pub(crate) fn new(mac: bool) -> Self {
         let (viz_tx, viz) = unbounded::<VizMsg>();
         let (host_tx, host) = unbounded();
         let mut hosts = RenderProcessHosts::new();
@@ -142,7 +177,7 @@ impl ClipboardHarness {
         }
     }
 
-    fn pump_once(&mut self) -> Vec<(TabId, RendererHostMsg)> {
+    pub(crate) fn pump_once(&mut self) -> Vec<(TabId, RendererHostMsg)> {
         while let Ok(msg) = self.viz.try_recv() {
             match msg {
                 VizMsg::RegisterFrameSinkId(sink, _, observer) => {
@@ -186,11 +221,14 @@ impl ClipboardHarness {
         std::fs::write(&file, html).unwrap();
         let url = url::Url::from_file_path(&file).unwrap().to_string();
         self.pages.push(dir);
+        self.load(&url);
+    }
 
+    pub(crate) fn load(&mut self, url: &str) {
         let nav_id = self
             .view
             .update_contents(TabId(0), |contents, hosts| {
-                contents.navigate(hosts, &url);
+                contents.navigate(hosts, url);
                 contents.latest_navigation_id()
             })
             .unwrap();
@@ -207,7 +245,7 @@ impl ClipboardHarness {
         }
     }
 
-    fn eval_string(&mut self, script: &str) -> String {
+    pub(crate) fn eval_string(&mut self, script: &str) -> String {
         let id = self.next_wd_id;
         self.next_wd_id += 1;
         self.view
@@ -244,7 +282,7 @@ impl ClipboardHarness {
         }
     }
 
-    fn shortcut_mods(&self) -> Modifiers {
+    pub(crate) fn shortcut_mods(&self) -> Modifiers {
         if self.mac {
             Modifiers {
                 meta: true,
@@ -258,7 +296,7 @@ impl ClipboardHarness {
         }
     }
 
-    fn key_event(down: bool, key: &str, text: &str, modifiers: Modifiers) -> InputEvent {
+    pub(crate) fn key_event(down: bool, key: &str, text: &str, modifiers: Modifiers) -> InputEvent {
         InputEvent::Key(KeyboardEvent {
             down,
             key: key.to_owned(),
@@ -273,7 +311,7 @@ impl ClipboardHarness {
         })
     }
 
-    fn send_inputs_and_wait(&mut self, events: Vec<InputEvent>) {
+    pub(crate) fn send_inputs_and_wait(&mut self, events: Vec<InputEvent>) {
         let contents = self.view.contents_mut(TabId(0)).unwrap();
         for ev in events {
             contents.forward_input_event(ev);

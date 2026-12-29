@@ -1,0 +1,71 @@
+# navigator.clipboard: a page's button writes text, and the page reads what it
+# wrote back without asking. Another site's page that reads it has the user
+# asked, with a "Paste" menu that comes up at the pointer: picking its item
+# gives the page the text; Escape, a click elsewhere and another tab refuse it.
+# The user is asked again each time. An iframe of another site has it only if
+# the page around it says so.
+navigate-site a.localhost pages/clipboard.html
+wait-loaded
+click #write
+wait-text #result "wrote: from a.localhost"
+click #read
+wait-text #result "read: from a.localhost"
+wait-text #clicks "2 clicks"
+
+navigate-site b.localhost pages/clipboard.html
+wait-loaded
+# Nothing but the menu shows over the yellow bar below the button.
+capture before
+click #read
+expect-differs before #under
+screenshot menu
+wait-text #result "Asking."
+click #under
+wait-text #result "read: from a.localhost"
+# The page's button was clicked, and the menu's item isn't the page's.
+wait-text #clicks "1 clicks"
+
+capture before-escape
+click #read
+expect-differs before-escape #under
+key Escape
+wait-text #result "NotAllowedError: Read permission denied."
+
+capture before-elsewhere
+click #read
+expect-differs before-elsewhere #under
+click #clicks
+wait-text #clicks "4 clicks"
+wait-text #result "NotAllowedError: Read permission denied."
+
+# Another tab, from its button, clicked while the menu is open (whose the keys
+# are, shortcuts too), and closed again.
+click-at 266 20
+click-at 128 20
+wait-text #result "NotAllowedError: Read permission denied."
+capture before-tab
+click #read
+expect-differs before-tab #under
+click-at 368 20
+click-at 472 20
+wait-text #result "NotAllowedError: Read permission denied."
+
+# What this page writes is its own then.
+click #write
+wait-text #result "wrote: from b.localhost"
+click #read
+wait-text #result "read: from b.localhost"
+
+navigate-site a.localhost pages/clipboard-frames.html
+wait-loaded
+frame #plain
+click #write
+wait-text #result "NotAllowedError: The Clipboard API has been blocked because of a permissions policy applied to the current document."
+click #read
+wait-text #result "NotAllowedError: The Clipboard API has been blocked because of a permissions policy applied to the current document."
+frame top
+frame #allowed
+click #read
+wait-text #result "read: from b.localhost"
+click #write
+wait-text #result "wrote: from b.localhost"

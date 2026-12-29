@@ -549,8 +549,9 @@ mod tests {
         fn read(&mut self) -> Option<String> {
             self.0.clone()
         }
-        fn write(&mut self, text: &str) {
+        fn write(&mut self, text: &str) -> bool {
             self.0 = Some(text.to_owned());
+            true
         }
     }
 

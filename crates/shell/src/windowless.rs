@@ -464,17 +464,20 @@ fn give(browser: &mut BrowserWindow, input: Input, scale: f32) {
     }
 }
 
-/// A clipboard of the window's own, so tests don't touch the system's.
+/// A clipboard of the window's own, for one that a program drives: what the
+/// person at the machine copied stays theirs, unread and in place. It counts no
+/// changes, as Linux's doesn't.
 #[derive(Default)]
-pub(crate) struct MemoryClipboard(Option<String>);
+pub struct MemoryClipboard(Option<String>);
 
 impl Clipboard for MemoryClipboard {
     fn read(&mut self) -> Option<String> {
         self.0.clone()
     }
 
-    fn write(&mut self, text: &str) {
+    fn write(&mut self, text: &str) -> bool {
         self.0 = Some(text.to_owned());
+        true
     }
 }
 

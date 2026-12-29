@@ -30,6 +30,7 @@ pub mod headless;
 pub mod keyboard;
 pub mod mouse;
 pub mod omnibox;
+pub mod paste_menu;
 pub mod popup_bubble;
 pub mod popup_menu;
 pub mod renderer_sandbox;

@@ -4,7 +4,7 @@
 
 ## 鍵盤和滑鼠
 
-視窗模式的快捷鍵和滑鼠操作。改了 `crates/shell/src/browser_view.rs` 的 `command_for`、`BrowserView::key`、`BrowserView::mouse_input`，`crates/shell/src/toolbar.rs` 的 `NavButton::on_pointer`，`crates/shell/src/sidebar.rs` 的各個 `on_pointer`，`crates/shell/src/tab_strip.rs` 的 `TabStrip::mouse_down`、`TabStrip::mouse_up`，`crates/dom_api/src/hyperlink.rs` 的 `follow_hyperlink`，`crates/shell/src/omnibox.rs` 的 `Omnibox::key`，`crates/shell/src/keyboard.rs`（按鍵換成網頁的 `key`、`code`、`keyCode`）、`crates/shell/src/mouse.rs`（連點的次數），或 `crates/shell/src/window.rs` 裡滑鼠按鍵的對應時，這些表要跟著改。
+視窗模式的快捷鍵和滑鼠操作。改了 `crates/shell/src/browser_view.rs` 的 `command_for`、`BrowserView::key`、`BrowserView::mouse_input`，`crates/shell/src/toolbar.rs` 的 `NavButton::on_pointer`，`crates/shell/src/sidebar.rs` 的各個 `on_pointer`，`crates/shell/src/tab_strip.rs` 的 `TabStrip::mouse_down`、`TabStrip::mouse_up`，`crates/dom_api/src/hyperlink.rs` 的 `follow_hyperlink`，`crates/shell/src/omnibox.rs` 的 `Omnibox::key`，`crates/shell/src/keyboard.rs`（按鍵換成網頁的 `key`、`code`、`keyCode`）、`crates/shell/src/mouse.rs`（連點的次數）、`crates/shell/src/paste_menu.rs`，或 `crates/shell/src/window.rs` 裡滑鼠按鍵的對應時，這些表要跟著改。
 
 **導航**（網址列有沒有 focus 都可以用，例外見表）
 
@@ -31,6 +31,8 @@
 | 收合或展開側邊欄（側邊欄的版面） | Cmd+Shift+L | Ctrl+Shift+L |
 
 連結：中鍵、Cmd+點擊（macOS）或 Ctrl+點擊（Windows、Linux）在背景開新分頁，再加 Shift 在前景開；Shift+點擊與找不到同名關聯分頁的 `target="_blank"`／具名連結在前景開新分頁（預設隱含 `noopener`，加 `rel="opener"` 則與 `window.open` 一樣共用同站 renderer 並保留 `opener`）。從連結或 `window.open` 開的分頁放在原本的分頁右邊，關掉它時回到原本的分頁；script 呼叫 `window.close()` 關閉最後一個分頁時會一併關閉視窗。
+
+網頁要讀剪貼簿（`navigator.clipboard.readText()`）時，滑鼠旁邊出現「Paste」，用鍵盤觸發的在有焦點的元素下面。剛出現的一個連按間隔是灰色的，這時候按了沒有作用，並且重新計時。之後點它，或按 ↓、↑ 選到它再按 Enter 或 Space，網頁才拿得到內容。它開著時按鍵都歸它，快捷鍵也沒有作用，和 `<select>` 的清單一樣。Esc、點別的地方、捲動、切換分頁、視窗失去焦點或改變大小都算不給；點別的地方時，那一下網頁照樣收到。
 
 網頁上的連點：在系統的連按間隔之內（macOS 照「輔助使用」裡的設定，Windows、Linux 是 500 ms）、在同一處（各方向 2 px 之內）再按同一個鍵，算下一下，第二下有 `dblclick`。
 
@@ -156,7 +158,7 @@ UI 的深淺色跟著系統，系統切換時跟著換；`--ui-theme=light` 或 
 | `Machopo.captureWindow` | 下一個顯示了目前狀態的 frame（`now: true` 是下一個畫出來的），整個視窗：寬、高（physical px）和 base64 的 RGBA |
 | `Machopo.setBlockPopups` | 覆寫整個視窗（現有與之後開啟的分頁）是否封鎖無手勢彈出視窗（`enabled`），供自動化情境驗證 popup blocker |
 | `Machopo.setStorageAccessPrompts` | 覆寫整個視窗（現有與之後開啟的分頁）是否啟用互動式 Storage Access 權限氣泡（`enabled`；自動化模式預設關閉採 fail-closed），供情境驗證權限氣泡 |
-| `Machopo.setPermission` | 把權限 `name`（`site::PermissionName` 有的：`"storage-access"`、`"screen-wake-lock"`；其他是 `INVALID_PARAMS`）設成 `state`（`"granted"` / `"denied"` / `"prompt"`），每個分頁相符的 frame 都會收到 `PermissionStatus` 的 `change`。`storage-access` 可顯式給成對 `embeddedSite` + `topLevelSite` 或依 `frame` 自動推導（沒有 `frame` 是最上層，它一定有權限，沒有東西可設；同站的 iframe 也一定有，設了只改 `query()` 的回答），改為非 `"granted"` 時立即撤銷存活分頁授權；其他的是當前 session／`frame` 的 origin 的，只在記憶體裡。`reset: true` 全部恢復原狀，連同持久化與存活分頁的 Storage Access 授權 |
+| `Machopo.setPermission` | 把權限 `name`（`site::PermissionName` 有的：`"storage-access"`、`"screen-wake-lock"`、`"clipboard-read"`、`"clipboard-write"`；其他是 `INVALID_PARAMS`）設成 `state`（`"granted"` / `"denied"` / `"prompt"`），每個分頁相符的 frame 都會收到 `PermissionStatus` 的 `change`。`storage-access` 可顯式給成對 `embeddedSite` + `topLevelSite` 或依 `frame` 自動推導（沒有 `frame` 是最上層，它一定有權限，沒有東西可設；同站的 iframe 也一定有，設了只改 `query()` 的回答），改為非 `"granted"` 時立即撤銷存活分頁授權；其他的是當前 session／`frame` 的 origin 的，只在記憶體裡。`reset: true` 全部恢復原狀，連同持久化與存活分頁的 Storage Access 授權 |
 | `Machopo.executeScript` | session 的分頁的 top-level 文件（或 `frame` 的文件）裡，`script` 當成 async 函式的本體，用 `args`（WebDriver 的 JSON，參照換回元素和 window）呼叫；`async: true` 時最後多一個函式，第一次被呼叫時 settle。settle 之後回答 JSON clone 的值，reject 是 `javascript error` |
 | `Machopo.findElements` | `using`（`css selector`、`tag name`）和 `value` 找到的元素，從文件或 `element` 開始，照樹的順序；`querySelectorAll` 的 selector 錯了是 `invalid selector`，`link text`、`partial link text`、`xpath` 是 `unsupported operation`，不認得的方式是 `invalid argument` |
 | `Machopo.getElementRect`、`Machopo.getElementTagName` | 元素的 `getBoundingClientRect()` 加上捲動的位移（CSS px）；qualified name（不轉大寫） |

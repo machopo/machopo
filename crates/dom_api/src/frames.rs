@@ -149,6 +149,8 @@ pub struct Frames<E: FrameEngine> {
     pending_storage_access_requests: BTreeMap<u64, PendingStorageAccessRequest>,
     next_permission_query_id: SequenceNumber<u64>,
     pending_permission_queries: BTreeMap<u64, PendingPermissionQuery>,
+    next_clipboard_request_id: SequenceNumber<u64>,
+    pending_clipboard_requests: BTreeMap<u64, PendingClipboardRequest>,
 }
 
 /// Kind of in-flight Storage Access IPC request awaiting
@@ -185,6 +187,21 @@ pub(crate) struct PendingPermissionQuery {
     pub(crate) name: site::PermissionName,
     pub(crate) promise: u64,
     pub(crate) kind: PermissionQueryKind,
+}
+
+/// What `navigator.clipboard` asked the browser for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ClipboardRequest {
+    Write,
+    Read,
+}
+
+/// A clipboard request the browser hasn't answered yet
+/// (`RendererMsg::ClipboardTextWritten`, `ClipboardText`).
+pub(crate) struct PendingClipboardRequest {
+    pub(crate) frame: FrameId,
+    pub(crate) promise: u64,
+    pub(crate) request: ClipboardRequest,
 }
 
 /// An in-flight `Element.requestFullscreen()` awaiting browser authorization.
@@ -227,6 +244,8 @@ impl<E: FrameEngine> Frames<E> {
             pending_storage_access_requests: BTreeMap::new(),
             next_permission_query_id: SequenceNumber::starting_at(1),
             pending_permission_queries: BTreeMap::new(),
+            next_clipboard_request_id: SequenceNumber::starting_at(1),
+            pending_clipboard_requests: BTreeMap::new(),
         }
     }
 
@@ -1379,6 +1398,72 @@ impl<E: FrameEngine> Frames<E> {
             .retain(|_, query| query.frame != frame);
     }
 
+    /// Has `send` ask the browser, if a browser `FrameClient` is attached,
+    /// for the clipboard on `document`'s behalf, for the promise numbered
+    /// `promise`. `false` in standalone `dom_js` hosts.
+    pub(crate) fn ask_clipboard(
+        &mut self,
+        dom: &Dom,
+        document: &NodeRoot,
+        promise: u64,
+        request: ClipboardRequest,
+        send: impl FnOnce(&mut dyn crate::FrameClient, u64, LocalFrameToken) -> bool,
+    ) -> bool {
+        let doc_id = dom.read(|cx| cx.node_id(document.get(cx.gc)));
+        let Some((frame, local_root, token)) = self.of_document(dom, doc_id).and_then(|frame| {
+            Some((
+                frame.id,
+                self.local_root_of(dom, frame.id)?,
+                self.token(dom, frame.id)?,
+            ))
+        }) else {
+            return false;
+        };
+        let request_id = self.next_clipboard_request_id.get_next();
+        let handled = self
+            .local_root_data_mut(local_root)
+            .and_then(|data| data.client.as_mut())
+            .is_some_and(|client| send(client.as_mut(), request_id, token));
+        if handled {
+            self.pending_clipboard_requests.insert(
+                request_id,
+                PendingClipboardRequest {
+                    frame,
+                    promise,
+                    request,
+                },
+            );
+        }
+        handled
+    }
+
+    /// The `request` `request_id` of `frame`'s, in local root `root`,
+    /// answered: taken out.
+    pub(crate) fn take_pending_clipboard_request(
+        &mut self,
+        dom: &Dom,
+        root: FrameId,
+        frame: LocalFrameToken,
+        request_id: u64,
+        request: ClipboardRequest,
+    ) -> Option<PendingClipboardRequest> {
+        let frame_id = self.of_token(dom, frame)?;
+        let pending = self.pending_clipboard_requests.get(&request_id)?;
+        if self.local_root_of(dom, frame_id) != Some(root)
+            || pending.frame != frame_id
+            || pending.request != request
+        {
+            return None;
+        }
+        self.pending_clipboard_requests.remove(&request_id)
+    }
+
+    /// `frame`'s document went: what it asked is nobody's now.
+    fn clear_clipboard_requests_for_frame(&mut self, frame: FrameId) {
+        self.pending_clipboard_requests
+            .retain(|_, request| request.frame != frame);
+    }
+
     fn clear_storage_access_for_frame(&mut self, frame: FrameId) {
         self.pending_storage_access_requests
             .retain(|_, req| req.frame != frame);
@@ -1603,6 +1688,7 @@ impl<E: FrameEngine> Frames<E> {
         self.clear_fullscreen_for_frame(frame.id);
         self.clear_storage_access_for_frame(frame.id);
         self.clear_permission_queries_for_frame(frame.id);
+        self.clear_clipboard_requests_for_frame(frame.id);
         match self.frames.get_mut(&frame.id) {
             Some(old) => {
                 frame.navigation = old.navigation.take();
@@ -1669,6 +1755,7 @@ impl<E: FrameEngine> Frames<E> {
             self.clear_fullscreen_for_frame(id);
             self.clear_storage_access_for_frame(id);
             self.clear_permission_queries_for_frame(id);
+            self.clear_clipboard_requests_for_frame(id);
         }
         in_order(gone)
             .into_iter()

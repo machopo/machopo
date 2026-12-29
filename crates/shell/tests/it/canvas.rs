@@ -1108,7 +1108,9 @@ fn dedicated_worker_placeholder_flush_is_vsync_gated_coalesced_and_flushed_on_cl
         fn read(&mut self) -> Option<String> {
             None
         }
-        fn write(&mut self, _: &str) {}
+        fn write(&mut self, _: &str) -> bool {
+            false
+        }
     }
 
     struct Tabs {

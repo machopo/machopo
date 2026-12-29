@@ -2314,7 +2314,10 @@ impl AutomationSession {
             ContentsEvent::NavigationBodyReadable { .. }
             | ContentsEvent::SharedWorkerScriptFetched { .. }
             | ContentsEvent::SharedWorkerScriptEnded { .. }
-            | ContentsEvent::SharedWorkerScriptViolations { .. } => {}
+            | ContentsEvent::SharedWorkerScriptViolations { .. }
+            | ContentsEvent::WriteClipboardText { .. }
+            | ContentsEvent::ReadClipboardText(_)
+            | ContentsEvent::ClipboardReadDismissed => {}
         }
     }
 

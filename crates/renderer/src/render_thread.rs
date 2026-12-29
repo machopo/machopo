@@ -3901,6 +3901,24 @@ impl RenderThread {
                     active.handle_permission_status(request_id, frame, state);
                 }
             }
+            RendererMsg::ClipboardTextWritten {
+                request_id,
+                frame,
+                written,
+            } => {
+                if let Some(mut active) = local_root.and_then(|r| self.active_root(r)) {
+                    active.handle_clipboard_text_written(request_id, frame, written);
+                }
+            }
+            RendererMsg::ClipboardText {
+                request_id,
+                frame,
+                result,
+            } => {
+                if let Some(mut active) = local_root.and_then(|r| self.active_root(r)) {
+                    active.handle_clipboard_text(request_id, frame, result);
+                }
+            }
             RendererMsg::PermissionChanged { frame, name, state } => {
                 if let Some(mut active) = local_root.and_then(|r| self.active_root(r)) {
                     active.handle_permission_changed(frame, name, state);

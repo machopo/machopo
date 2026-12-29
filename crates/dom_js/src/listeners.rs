@@ -1006,6 +1006,12 @@ impl<'s> ScriptHost for Host<'_, '_, 's, '_> {
         });
     }
 
+    fn resolve_promise_string(&mut self, promise: u64, value: &str) {
+        in_script(self.scope, |scope| {
+            crate::front::resolve_promise_string(scope, promise, value)
+        });
+    }
+
     fn call_lifecycle_callback(
         &mut self,
         element: &Persistent<dom::Node>,

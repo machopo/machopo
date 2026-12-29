@@ -1001,7 +1001,9 @@ mod tests {
         fn read(&mut self) -> Option<String> {
             None
         }
-        fn write(&mut self, _: &str) {}
+        fn write(&mut self, _: &str) -> bool {
+            false
+        }
     }
 
     fn center(r: RectF) -> PointF {

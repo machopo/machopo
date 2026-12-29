@@ -39,6 +39,7 @@ use shell::keyboard::KeyInput;
 use shell::mouse::{ClickCounter, double_click_interval};
 use shell::omnibox::Clipboard;
 use shell::theme::{BrowserTheme, ColorMode};
+use shell::windowless::MemoryClipboard;
 use viz_platform::PlatformPresenter;
 #[cfg(not(target_os = "linux"))]
 use viz_platform::SurfacePresenter;
@@ -119,12 +120,34 @@ impl Clipboard for SystemClipboard {
         self.0.as_mut()?.get_text().ok()
     }
 
-    fn write(&mut self, text: &str) {
-        if let Some(clipboard) = &mut self.0
-            && let Err(err) = clipboard.set_text(text)
-        {
+    fn write(&mut self, text: &str) -> bool {
+        let Some(clipboard) = &mut self.0 else {
+            return false;
+        };
+        let written = clipboard.set_text(text);
+        if let Err(err) = &written {
             tracing::warn!(%err, "couldn't copy to the clipboard");
         }
+        written.is_ok()
+    }
+
+    #[cfg(windows)]
+    fn change_count(&mut self) -> Option<u64> {
+        clipboard_win::raw::seq_num().map(|count| u64::from(count.get()))
+    }
+
+    #[cfg(target_os = "macos")]
+    fn change_count(&mut self) -> Option<u64> {
+        let count = objc2_app_kit::NSPasteboard::generalPasteboard().changeCount();
+        u64::try_from(count).ok()
+    }
+
+    #[cfg(target_os = "macos")]
+    fn denies_reading(&mut self) -> bool {
+        // Older ones let every program read.
+        objc2::available!(macos = 15.4)
+            && objc2_app_kit::NSPasteboard::generalPasteboard().accessBehavior()
+                == objc2_app_kit::NSPasteboardAccessBehavior::AlwaysDeny
     }
 }
 
@@ -743,9 +766,15 @@ impl App {
 
         let proxy = self.proxy.clone();
         let ui_frame_sink = self.proxy.clone();
-        let clipboard = arboard::Clipboard::new()
-            .map_err(|err| tracing::warn!(%err, "no clipboard"))
-            .ok();
+        let clipboard: Box<dyn Clipboard> = if automation {
+            Box::new(MemoryClipboard::default())
+        } else {
+            Box::new(SystemClipboard(
+                arboard::Clipboard::new()
+                    .map_err(|err| tracing::warn!(%err, "no clipboard"))
+                    .ok(),
+            ))
+        };
         let mut browser = BrowserWindow::start(
             browser_window::Options {
                 test_fonts: self.test_fonts,
@@ -771,7 +800,7 @@ impl App {
             size,
             scale,
             gpu,
-            Box::new(SystemClipboard(clipboard)),
+            clipboard,
             Box::new(move |tab, msg| {
                 let _ = proxy.send_event(ShellEvent::FromContents(tab, Box::new(msg)));
             }),

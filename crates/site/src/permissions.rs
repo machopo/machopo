@@ -14,16 +14,28 @@ pub enum PermissionName {
     StorageAccess,
     /// Granted, unless automation says otherwise.
     ScreenWakeLock,
+    /// The user is asked each time, unless automation says otherwise.
+    ClipboardRead,
+    /// Granted to what the user has just done something in, unless
+    /// automation says otherwise.
+    ClipboardWrite,
 }
 
 impl PermissionName {
-    pub const ALL: &'static [Self] = &[Self::StorageAccess, Self::ScreenWakeLock];
+    pub const ALL: &'static [Self] = &[
+        Self::StorageAccess,
+        Self::ScreenWakeLock,
+        Self::ClipboardRead,
+        Self::ClipboardWrite,
+    ];
 
     /// The name script and WebDriver call it by.
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::StorageAccess => "storage-access",
             Self::ScreenWakeLock => "screen-wake-lock",
+            Self::ClipboardRead => "clipboard-read",
+            Self::ClipboardWrite => "clipboard-write",
         }
     }
 

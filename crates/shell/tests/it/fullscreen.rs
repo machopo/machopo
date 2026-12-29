@@ -51,7 +51,9 @@ impl Clipboard for NoClipboard {
     fn read(&mut self) -> Option<String> {
         None
     }
-    fn write(&mut self, _: &str) {}
+    fn write(&mut self, _: &str) -> bool {
+        false
+    }
 }
 
 fn in_process() -> RendererLauncher {

@@ -148,14 +148,17 @@ fn query_reads_the_name_then_the_members_of_its_own_descriptor() {
 #[test]
 fn the_states_a_document_finds() {
     const STATES: &str = "log.length = 0; for (const name of ['geolocation', 'notifications', 'camera', \
-        'clipboard-write', 'persistent-storage', 'storage-access', 'screen-wake-lock']) query(name, { name }); 0";
-    let refused = "geolocation denied,notifications denied,camera denied,clipboard-write denied,persistent-storage denied";
+        'persistent-storage', 'storage-access', 'screen-wake-lock', 'clipboard-read', 'clipboard-write']) query(name, { name }); 0";
+    let refused = "geolocation denied,notifications denied,camera denied,persistent-storage denied";
     let mut page = Page::new("https://a.test/");
     page.eval(HELPERS);
     page.eval(STATES);
     assert_eq!(
         page.eval("log.join()"),
-        format!("{refused},storage-access granted,screen-wake-lock granted")
+        format!(
+            "{refused},storage-access granted,screen-wake-lock granted,\
+             clipboard-read prompt,clipboard-write granted"
+        )
     );
     // An iframe's document has no access of its own.
     page.eval(
@@ -168,18 +171,55 @@ fn the_states_a_document_finds() {
     insecure.eval(STATES);
     assert_eq!(
         insecure.eval("log.join()"),
-        format!("{refused},storage-access prompt,screen-wake-lock denied")
+        format!(
+            "{refused},storage-access prompt,screen-wake-lock denied,\
+             clipboard-read denied,clipboard-write denied"
+        )
+    );
+}
+
+/// What machopo's clipboard never does isn't granted by granting the rest.
+#[test]
+fn a_clipboard_write_without_the_user_is_refused_unasked() {
+    let (mut page, asked) = asking_page("https://a.test/");
+    page.eval(HELPERS);
+    page.eval(
+        "for (const name of ['clipboard-write', 'clipboard-read']) \
+             for (const more of ['allowWithoutGesture', 'allowWithoutSanitization']) \
+                 for (const value of [true, false]) \
+                     query([name, more, value].join(' '), { name, [more]: value }); 0",
+    );
+    assert_eq!(
+        page.eval("log.join()"),
+        "clipboard-write allowWithoutGesture true denied,\
+         clipboard-write allowWithoutSanitization true denied"
+    );
+    let asked = asked.borrow();
+    let names: Vec<_> = asked.iter().map(|&(_, _, name)| name).collect();
+    assert_eq!(
+        names,
+        [
+            PermissionName::ClipboardWrite,
+            PermissionName::ClipboardWrite,
+            PermissionName::ClipboardRead,
+            PermissionName::ClipboardRead,
+            PermissionName::ClipboardRead,
+            PermissionName::ClipboardRead,
+        ]
     );
 }
 
 #[test]
-fn a_document_s_policy_refuses_the_screen_wake_lock_unasked() {
+fn a_document_s_policy_refuses_unasked() {
     let (mut page, asked) = asking_page("https://a.test/");
     let origin = url::Url::parse("https://a.test/").unwrap().origin();
     let policy = PermissionsPolicy::create_from_parent(
         None,
         &[],
-        parse_header_value("screen-wake-lock=()", &origin),
+        parse_header_value(
+            "screen-wake-lock=(), clipboard-read=(), clipboard-write=()",
+            &origin,
+        ),
         origin,
     );
     let document = page.engine.documents_in_tree_order()[0];
@@ -190,9 +230,13 @@ fn a_document_s_policy_refuses_the_screen_wake_lock_unasked() {
     page.eval(HELPERS);
     page.eval(
         "navigator.permissions.query({ name: 'screen-wake-lock' }).then(s => { globalThis.s = s; \
-             s.onchange = () => log.push('changed'); log.push(s.state); }); 0",
+             s.onchange = () => log.push('changed'); log.push(s.state); }); \
+         for (const name of ['clipboard-read', 'clipboard-write']) query(name, { name }); 0",
     );
-    assert_eq!(page.eval("log.join()"), "denied");
+    assert_eq!(
+        page.eval("log.splice(0).join()"),
+        "denied,clipboard-read denied,clipboard-write denied"
+    );
     assert_eq!(asked.borrow().len(), 0);
     // Nor is what the browser says of it this document's.
     page.eval("query('storage', { name: 'storage-access' }); 0");
@@ -202,7 +246,7 @@ fn a_document_s_policy_refuses_the_screen_wake_lock_unasked() {
         PermissionName::ScreenWakeLock,
         PermissionState::Granted,
     );
-    assert_eq!(page.eval("log.join() + s.state"), "denieddenied");
+    assert_eq!(page.eval("log.join() + s.state"), "denied");
 }
 
 #[test]

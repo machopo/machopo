@@ -63,6 +63,7 @@ mod modules;
 mod mouse;
 mod navigation_timing;
 mod navigator;
+mod navigator_clipboard;
 mod network;
 #[cfg(target_os = "linux")]
 mod open_files;

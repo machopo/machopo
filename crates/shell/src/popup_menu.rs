@@ -225,6 +225,21 @@ impl PopupMenu {
         }
     }
 
+    /// Nothing is highlighted. Whether it shows differently.
+    pub fn unhighlight(&mut self) -> bool {
+        self.highlighted.take().is_some()
+    }
+
+    /// Whether item `index`, an option, can be picked from now on.
+    pub fn set_enabled(&mut self, index: usize, enabled: bool) {
+        if let Some(item) = self.items.get_mut(index) {
+            item.enabled = enabled;
+        }
+        if !enabled && self.highlighted == Some(index) {
+            self.highlighted = None;
+        }
+    }
+
     /// The primary button went up at `point`: on an option that can be
     /// picked, it is.
     pub fn mouse_up(&mut self, point: PointF) -> Option<PopupMenuResult> {

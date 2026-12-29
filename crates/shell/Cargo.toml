@@ -87,7 +87,6 @@ net.workspace = true
 [target.'cfg(unix)'.dependencies]
 rustix = { workspace = true, features = ["process"] }
 
-# The system's double-click interval (`mouse`): a safe class method.
 # The renderer process's sandbox, and the system call numbers its policy
 # names.
 [target.'cfg(target_os = "linux")'.dependencies]
@@ -100,7 +99,14 @@ libc.workspace = true
 # The decoder of AAC that a renderer loads before it enters.
 media_platform.workspace = true
 sunaba.workspace = true
-objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSEvent"] }
+objc2.workspace = true
+# The system's double-click interval (`mouse`), and how often what is on the
+# pasteboard changed and who may read it (`window`).
+objc2-app-kit = { version = "0.3", default-features = false, features = [
+    "std",
+    "NSEvent",
+    "NSPasteboard",
+] }
 
 # The system colors (`system_colors`): the registry, through a safe API.
 [target.'cfg(windows)'.dependencies]
@@ -109,6 +115,9 @@ media_platform.workspace = true
 # The sandbox a renderer process is started in, and lowers itself in.
 sunaba.workspace = true
 windows-registry = "0.6"
+# How often what is on the clipboard changed (`window`): `arboard`, which
+# reads and writes it, is built on this and doesn't tell.
+clipboard-win = "5.4"
 
 [target.'cfg(target_os = "macos")'.dev-dependencies]
 libc.workspace = true

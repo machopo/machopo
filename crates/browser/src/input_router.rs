@@ -30,6 +30,12 @@ pub(crate) const INTERACTIVE_ASK_TIMEOUT: Duration = Duration::from_millis(200);
 /// preventing a stalled renderer from blocking trailing inputs indefinitely.
 const INTERACTIVE_PASTE_TIMEOUT: Duration = Duration::from_secs(2);
 
+/// How long after the user did something in a page it may still use the
+/// clipboard for it: HTML's transient activation duration, which the renderer
+/// goes by, and a second more, as what the renderer sends gets here later than
+/// it was sent.
+const CLIPBOARD_ACTIVATION_DURATION: Duration = Duration::from_secs(6);
+
 /// Maximum recursive `ASK` hops (`A -> B -> C -> ...`) for a single event,
 /// guarding against cyclic or self-referential tokens from a misbehaving
 /// renderer.
@@ -144,6 +150,13 @@ enum BubbleContext {
     },
 }
 
+/// What the user did something in a page with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum InputSource {
+    Mouse,
+    Keyboard,
+}
+
 /// A local root's input events sent and not yet acked, in order.
 #[derive(Debug)]
 struct InFlight {
@@ -172,6 +185,8 @@ struct InFlightEvent {
     /// canceled and `pending_paste` can release immediately without touching
     /// the clipboard.
     paste_keydown_token: Option<ClipboardToken>,
+    /// Set if it activates the page it is sent to ([`activates`]).
+    activates: Option<InputSource>,
 }
 
 #[derive(Debug)]
@@ -234,6 +249,9 @@ pub(crate) struct InputRouter {
     /// `DeliverClipboardPaste` -> `ClipboardPasteAck`, queuing subsequent
     /// inputs (`keyup`, `Enter`) so event order stays deterministic.
     pending_paste: Option<PendingPaste>,
+    /// The last event that activated the page, and when a renderer had dealt
+    /// with it.
+    last_activation: Option<(InputSource, Instant)>,
 }
 
 #[cfg_attr(
@@ -256,6 +274,7 @@ impl Default for InputRouter {
             mac: cfg!(target_os = "macos"),
             pending_write_tokens: HashMap::new(),
             pending_paste: None,
+            last_activation: None,
         }
     }
 }
@@ -294,6 +313,23 @@ impl InputRouter {
             (Some(a), Some(b)) => Some(a.min(b)),
             (a, b) => a.or(b),
         }
+    }
+
+    /// What the user has just done something in the tab's page with, if they
+    /// have: whatever a renderer says of its activation, there is none without
+    /// this. An event not yet acked counts however long that takes: a busy
+    /// page has only now seen it, and a renderer that keeps its acks back is
+    /// one that doesn't respond (`HangMonitor`).
+    pub(crate) fn recent_activation(&self, now: Instant) -> Option<InputSource> {
+        let in_flight = self
+            .in_flight
+            .values()
+            .flat_map(|queue| &queue.events)
+            .find_map(|event| event.activates);
+        in_flight.or_else(|| {
+            let (source, at) = self.last_activation?;
+            (now.saturating_duration_since(at) < CLIPBOARD_ACTIVATION_DURATION).then_some(source)
+        })
     }
 
     /// Validates and consumes a single-use `Copy`/`Cut` write token sent by
@@ -704,6 +740,9 @@ impl InputRouter {
             // Unsolicited ack from a renderer with nothing in flight: ignore.
             return;
         };
+        if let Some(source) = entry.activates {
+            self.last_activation = Some((source, Instant::now()));
+        }
         self.settle(
             host,
             sender_root,
@@ -937,6 +976,8 @@ impl InputRouter {
     /// Cleans up all routing state when the tab's main renderer crashes or is
     /// swapped out wholesale.
     pub(crate) fn on_all_local_roots_gone(&mut self, host: &mut impl InputHost) {
+        // The page that comes has seen none of it.
+        self.last_activation = None;
         self.mouse_capture = None;
         self.hovered_target = None;
         self.cursor.clear();
@@ -1065,6 +1106,7 @@ impl InputRouter {
             bubble,
             clipboard_write_token,
             paste_keydown_token,
+            activates: activates(&event),
         };
         if !host.send_input_event(target, event) {
             // No ack comes for it (its renderer has gone, or the channel
@@ -1418,6 +1460,23 @@ fn fallback_tab_to_child(
         combined
     } else {
         Transform::IDENTITY
+    }
+}
+
+/// Whether `event` is one of HTML's activation triggering input events, and
+/// which device's.
+fn activates(event: &InputEvent) -> Option<InputSource> {
+    match event {
+        InputEvent::MouseDown { .. } => Some(InputSource::Mouse),
+        InputEvent::Key(key) => (key.down && key.key != "Escape").then_some(InputSource::Keyboard),
+        InputEvent::MouseMove { .. }
+        | InputEvent::MouseUp { .. }
+        | InputEvent::MouseWheel { .. }
+        | InputEvent::BubbledScroll { .. }
+        | InputEvent::BubbledKeyScroll { .. }
+        | InputEvent::MouseLeave
+        | InputEvent::ImePreedit { .. }
+        | InputEvent::ImeCommit { .. } => None,
     }
 }
 
@@ -1777,6 +1836,66 @@ mod tests {
                 0,
             ),
         ])
+    }
+
+    /// HTML's activation triggering input events, from when each is sent till
+    /// a while after its renderer has dealt with it; whatever comes after them
+    /// that isn't one.
+    #[test]
+    fn what_the_user_does_in_the_page_counts_for_a_while() {
+        let key = |down: bool, key: &str| {
+            InputEvent::Key(protocol::input::KeyboardEvent {
+                down,
+                key: key.to_owned(),
+                code: key.to_owned(),
+                key_code: 0,
+                text: String::new(),
+                location: 0,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+                clipboard_token: None,
+                mac_shortcuts: false,
+            })
+        };
+        let down = InputEvent::mouse_down(5.0, 5.0, MouseButton::Left, Modifiers::NONE);
+        let up = InputEvent::mouse_up(5.0, 5.0, MouseButton::Left, Modifiers::NONE);
+        for (event, source) in [
+            (down, Some(InputSource::Mouse)),
+            (key(true, "a"), Some(InputSource::Keyboard)),
+            (key(true, "Escape"), None),
+            (key(false, "a"), None),
+            (up, None),
+            (InputEvent::mouse_move(5.0, 5.0), None),
+        ] {
+            let mut host = FakeHost::new();
+            let mut router = InputRouter::default();
+            assert_eq!(router.recent_activation(Instant::now()), None);
+            router.forward_input_event(&mut host, event.clone(), Instant::now());
+            assert_eq!(
+                router.recent_activation(Instant::now()),
+                source,
+                "{event:?}"
+            );
+            // A page that is busy hasn't seen it yet.
+            let later = Instant::now() + Duration::from_secs(3600);
+            assert_eq!(router.recent_activation(later), source, "{event:?}");
+
+            let before = Instant::now();
+            router.on_input_event_ack(&mut host, ROOT_A, None, None, None);
+            let after = Instant::now();
+            assert_eq!(router.input_in_flight(), 0);
+            // Another since, dealt with too: it takes none of that away.
+            router.forward_input_event(&mut host, InputEvent::mouse_move(6.0, 6.0), after);
+            router.on_input_event_ack(&mut host, ROOT_A, None, None, None);
+            let just_before = before + CLIPBOARD_ACTIVATION_DURATION - Duration::from_nanos(1);
+            assert_eq!(router.recent_activation(just_before), source, "{event:?}");
+            let at_the_end = after + CLIPBOARD_ACTIVATION_DURATION;
+            assert_eq!(router.recent_activation(at_the_end), None, "{event:?}");
+
+            // The page that takes its place has seen none of it.
+            router.on_all_local_roots_gone(&mut host);
+            assert_eq!(router.recent_activation(after), None, "{event:?}");
+        }
     }
 
     /// A frame that shows but isn't in Viz's hit test data yet (Viz has

@@ -8,9 +8,9 @@
 
 | 頂層 Enum | 方向 | 變體數 | 非預設標註數 | 含舊無界欄位 |
 | --- | --- | ---: | ---: | ---: |
-| `RendererMsg` | Browser -> Renderer | 90 | 58 | 20 |
+| `RendererMsg` | Browser -> Renderer | 92 | 60 | 20 |
 | `CompositorMsg` | Browser/Viz -> Compositor | 5 | 2 | 1 |
-| `RendererHostMsg` | Renderer -> Browser | 103 | 69 | 18 |
+| `RendererHostMsg` | Renderer -> Browser | 105 | 71 | 18 |
 | `CompositorFrameSinkMsg` | Compositor -> Viz | 8 | 4 | 0 |
 | `VizHostMsg` | Viz -> Browser | 11 | 4 | 0 |
 | `ToGpu` | Browser -> GPU process | 8 | 2 | 0 |
@@ -120,6 +120,8 @@
 | `ExitFullscreen` | `fixed` | none | — | browser->renderer |
 | `StorageAccessResult` | `fixed` | for RendererHostMsg::HasStorageAccess/RequestStorageAccess | — | browser->renderer |
 | `PermissionStatus` | `fixed` | for RendererHostMsg::QueryPermission | — | browser->renderer |
+| `ClipboardTextWritten` | `fixed` | for RendererHostMsg::WriteClipboardText | — | browser->renderer |
+| `ClipboardText` | `bounded` | for RendererHostMsg::ReadClipboardText | — | browser->renderer |
 | `PermissionChanged` | `fixed` | none | — | browser->renderer |
 | `DeliverReport` | `bounded(24KiB)` | RendererHostMsg::ReportDelivered | — | browser->renderer |
 | `Shutdown` | `fixed` | — | — | — |
@@ -234,6 +236,8 @@
 | `RequestClipboardPaste` | `fixed` | RendererMsg::DeliverClipboardPaste | — | clipboard-token |
 | `ClipboardPasteAck` | `fixed` | for RendererMsg::DeliverClipboardPaste | — | clipboard-token |
 | `WriteClipboard` | `bounded` | — | — | clipboard-token |
+| `WriteClipboardText` | `bounded` | RendererMsg::ClipboardTextWritten | none | renderer-frame |
+| `ReadClipboardText` | `fixed` | RendererMsg::ClipboardText | tab-clipboard-read | renderer-frame |
 | `UpdateTextInputState` | `fixed` | — | tab-input-state | renderer-scope |
 | `SelectionFocusClaimed` | `fixed` | — | tab-selection-owner | renderer-scope |
 | `IdleFrameReady` | `fixed` | for RendererMsg::RequestIdleFrame | — | renderer-scope |

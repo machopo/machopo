@@ -681,6 +681,7 @@ pub struct StoragePartition {
     /// messages.
     relays: crate::relay_contents::RelayContents,
     content_settings: ContentSettings,
+    clipboard_source: crate::ClipboardSource,
     /// What its renderers' sound comes out of: not the profile's, but the
     /// browser's, which each of its profiles has a handle to.
     audio: crate::AudioService,
@@ -738,6 +739,7 @@ impl StoragePartition {
             broadcast_channels,
             relays,
             content_settings,
+            clipboard_source: crate::ClipboardSource::default(),
             audio: crate::AudioService::silent(),
             _clear_site_data: clear_site_data,
         })
@@ -870,6 +872,11 @@ impl StoragePartition {
 
     pub fn content_settings(&self) -> &ContentSettings {
         &self.content_settings
+    }
+
+    /// Which of its origins wrote what is on the clipboard.
+    pub fn clipboard_source(&self) -> &crate::ClipboardSource {
+        &self.clipboard_source
     }
 
     /// Closes the profile's databases as machopo ends, whichever handles

@@ -38,6 +38,7 @@ mod audio_service;
 mod bad_message;
 mod broadcast_channel;
 mod child_process_launcher;
+mod clipboard;
 mod content_settings;
 mod cookie_crypto;
 mod cross_origin_opener_policy;
@@ -79,6 +80,9 @@ mod websocket;
 pub use audio_service::AudioService;
 pub use bad_message::{BadMessageGuard, BadMessageReason};
 pub use child_process_launcher::ChildProcess;
+pub use clipboard::{
+    ClipboardRead, ClipboardReadAnswer, ClipboardReadId, ClipboardSource, ClipboardWriteRequest,
+};
 pub use content_settings::{
     ContentSettings, STORAGE_ACCESS_EXPLICIT_LIFETIME, StorageAccessDecision, StorageAccessEntry,
 };

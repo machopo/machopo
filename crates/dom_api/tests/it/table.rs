@@ -86,6 +86,7 @@ fn interfaces_have_their_parents_and_kinds_parents_first() {
             "WakeLock",
             "WakeLockSentinel",
             "Permissions",
+            "Clipboard",
             "PermissionStatus",
             "StorageManager",
             "Notification",
@@ -494,6 +495,7 @@ fn interfaces_have_their_parents_and_kinds_parents_first() {
                 | "WakeLock"
                 | "WakeLockSentinel"
                 | "Permissions"
+                | "Clipboard"
                 | "PermissionStatus"
                 | "StorageManager"
                 | "Notification"

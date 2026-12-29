@@ -59,7 +59,9 @@ pub const MAX_CLIPBOARD_INLINE_BYTES: usize = 64 * 1024;
 pub const MAX_CLIPBOARD_TOTAL_BYTES: usize = 16 * 1024 * 1024;
 
 /// Bounded plain-text clipboard payload shared across Browser <-> Renderer IPC
-/// (`RendererMsg::DeliverClipboardPaste` and `RendererHostMsg::WriteClipboard`).
+/// (`RendererMsg::DeliverClipboardPaste` and `RendererHostMsg::WriteClipboard`,
+/// and `navigator.clipboard`'s `RendererMsg::ClipboardText` and
+/// `RendererHostMsg::WriteClipboardText`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, MaxWireLen)]
 pub enum ClipboardPayload {
     /// UTF-8 text of at most [`MAX_CLIPBOARD_INLINE_BYTES`] bytes carried
@@ -90,6 +92,12 @@ impl ClipboardPayload {
         Self::Inline(crate::BoundedString::new())
     }
 
+    /// All of `text`, or none if it is longer than
+    /// [`MAX_CLIPBOARD_TOTAL_BYTES`]: for script, which can be told.
+    pub fn try_from_utf8(text: &str) -> Option<Self> {
+        (text.len() <= MAX_CLIPBOARD_TOTAL_BYTES).then(|| Self::from_utf8_capped(text))
+    }
+
     /// Extracts the UTF-8 string, returning `Err` if a [`Self::Large`] payload
     /// from an untrusted peer contains invalid UTF-8.
     pub fn into_utf8(self) -> Result<String, std::string::FromUtf8Error> {
@@ -111,6 +119,18 @@ impl ClipboardPayload {
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
+}
+
+/// What became of a `RendererHostMsg::ReadClipboardText`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, MaxWireLen)]
+pub enum ClipboardReadResult {
+    /// The clipboard's text, empty if it has none; cut off at
+    /// [`MAX_CLIPBOARD_TOTAL_BYTES`], as a paste's is.
+    Text(ClipboardPayload),
+    /// The browser refused, or the user didn't give it.
+    Denied,
+    /// The operating system doesn't let the browser have it.
+    DeniedBySystem,
 }
 
 /// The longest `Server-Timing` a document's renderer is given.
@@ -2272,6 +2292,21 @@ pub enum RendererMsg {
         frame: crate::LocalFrameToken,
         state: site::PermissionState,
     },
+    /// Answer to `RendererHostMsg::WriteClipboardText` for `frame`: whether
+    /// the text is on the clipboard.
+    /// @boundary size=fixed; reply=for RendererHostMsg::WriteClipboardText; auth=browser->renderer
+    ClipboardTextWritten {
+        request_id: u64,
+        frame: crate::LocalFrameToken,
+        written: bool,
+    },
+    /// Answer to `RendererHostMsg::ReadClipboardText` for `frame`.
+    /// @boundary size=bounded; reply=for RendererHostMsg::ReadClipboardText; auth=browser->renderer
+    ClipboardText {
+        request_id: u64,
+        frame: crate::LocalFrameToken,
+        result: ClipboardReadResult,
+    },
     /// `frame`'s permission `name` may have changed, and is `state` now: what
     /// its document's `PermissionStatus`es of the name say, those that said
     /// another firing `change` (Chromium's `PermissionObserver`). Every frame
@@ -3511,6 +3546,31 @@ pub enum RendererHostMsg {
     WriteClipboard {
         token: ClipboardToken,
         payload: ClipboardPayload,
+    },
+    /// Puts plain text on the clipboard for `frame`'s script
+    /// (`navigator.clipboard.writeText()`), which no shortcut's token stands
+    /// behind: the browser looks for itself whether the user is at that
+    /// frame, and whether they have just done something there. Answered with
+    /// `RendererMsg::ClipboardTextWritten`.
+    /// @boundary size=bounded; reply=RendererMsg::ClipboardTextWritten; retain=none; auth=renderer-frame
+    WriteClipboardText {
+        request_id: u64,
+        frame: crate::LocalFrameToken,
+        has_user_activation: bool,
+        payload: ClipboardPayload,
+    },
+    /// Reads the clipboard's plain text for `frame`'s script
+    /// (`navigator.clipboard.readText()`): the browser looks as at
+    /// `WriteClipboardText`, and then asks the user. `focused` is the box of
+    /// what has the focus, in the local root's viewport's CSS px, for the
+    /// question to be beside if it was the keyboard that got here. Answered
+    /// with `RendererMsg::ClipboardText`.
+    /// @boundary size=fixed; reply=RendererMsg::ClipboardText; retain=tab-clipboard-read; auth=renderer-frame
+    ReadClipboardText {
+        request_id: u64,
+        frame: crate::LocalFrameToken,
+        has_user_activation: bool,
+        focused: Option<crate::Unverified<RectF>>,
     },
     /// Reports the local root's current focused text-control editability, IME
     /// availability, and caret rectangle (`WidgetHost::TextInputStateChanged`),

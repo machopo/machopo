@@ -56,8 +56,9 @@ impl Clipboard for SharedClipboard {
     fn read(&mut self) -> Option<String> {
         self.0.borrow().clone()
     }
-    fn write(&mut self, text: &str) {
+    fn write(&mut self, text: &str) -> bool {
         *self.0.borrow_mut() = Some(text.to_owned());
+        true
     }
 }
 

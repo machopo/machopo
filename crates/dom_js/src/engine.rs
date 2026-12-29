@@ -1621,6 +1621,58 @@ impl ScriptEngine for V8Engine {
         self.perform_microtask_checkpoint();
     }
 
+    fn handle_clipboard_text_written(
+        &mut self,
+        root: FrameId,
+        request_id: u64,
+        frame: dom_api::LocalFrameToken,
+        written: bool,
+    ) {
+        let Some(frame_id) = self.frame_of_token(frame) else {
+            return;
+        };
+        let Some((context, _)) = self.frame_context_and_document(frame_id) else {
+            return;
+        };
+        self.in_context(&context, |scope| {
+            let mut scope = state::scope(scope).expect("the engine's DOM");
+            dom_api::handle_browser_clipboard_text_written(
+                &mut Host { scope: &mut scope },
+                root,
+                request_id,
+                frame,
+                written,
+            );
+        });
+        self.perform_microtask_checkpoint();
+    }
+
+    fn handle_clipboard_text(
+        &mut self,
+        root: FrameId,
+        request_id: u64,
+        frame: dom_api::LocalFrameToken,
+        result: protocol::renderer::ClipboardReadResult,
+    ) {
+        let Some(frame_id) = self.frame_of_token(frame) else {
+            return;
+        };
+        let Some((context, _)) = self.frame_context_and_document(frame_id) else {
+            return;
+        };
+        self.in_context(&context, |scope| {
+            let mut scope = state::scope(scope).expect("the engine's DOM");
+            dom_api::handle_browser_clipboard_text(
+                &mut Host { scope: &mut scope },
+                root,
+                request_id,
+                frame,
+                result,
+            );
+        });
+        self.perform_microtask_checkpoint();
+    }
+
     fn handle_permission_changed(
         &mut self,
         frame: dom_api::LocalFrameToken,

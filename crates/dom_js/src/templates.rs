@@ -2472,6 +2472,7 @@ mod tests {
         assert_eq!(
             secure_ifaces,
             [
+                "Clipboard",
                 "CryptoKey",
                 "GeolocationCoordinates",
                 "GeolocationPosition",
@@ -2486,6 +2487,7 @@ mod tests {
             [
                 "Crypto.randomUUID",
                 "Crypto.subtle",
+                "Navigator.clipboard",
                 "Navigator.storage",
                 "Navigator.userAgentData",
                 "Navigator.wakeLock",

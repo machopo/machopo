@@ -81,6 +81,12 @@ pub enum PermissionsPolicyFeature {
     /// Media that plays before the user has acted on the frame, for what they
     /// did in one around it (`"autoplay"`, default allowlist `self`).
     Autoplay = 17,
+    /// `navigator.clipboard`'s reads (`"clipboard-read"`, default allowlist
+    /// `self`).
+    ClipboardRead = 18,
+    /// `navigator.clipboard`'s writes (`"clipboard-write"`, default allowlist
+    /// `self`).
+    ClipboardWrite = 19,
 }
 
 /// A feature's default allowlist when neither header nor container policy
@@ -114,10 +120,12 @@ impl PermissionsPolicyFeature {
         Self::ChUaHighEntropyValues,
         Self::Fullscreen,
         Self::Autoplay,
+        Self::ClipboardRead,
+        Self::ClipboardWrite,
     ];
 
     /// Bitmask with every registered feature enabled.
-    pub const ALL_BITS: u64 = 0x3_FFFF;
+    pub const ALL_BITS: u64 = 0xF_FFFF;
 
     /// Canonical lowercase feature token name.
     pub const fn name(self) -> &'static str {
@@ -140,6 +148,8 @@ impl PermissionsPolicyFeature {
             Self::ChUaHighEntropyValues => "ch-ua-high-entropy-values",
             Self::Fullscreen => "fullscreen",
             Self::Autoplay => "autoplay",
+            Self::ClipboardRead => "clipboard-read",
+            Self::ClipboardWrite => "clipboard-write",
         }
     }
 
@@ -164,6 +174,8 @@ impl PermissionsPolicyFeature {
             "ch-ua-high-entropy-values" => Some(Self::ChUaHighEntropyValues),
             "fullscreen" => Some(Self::Fullscreen),
             "autoplay" => Some(Self::Autoplay),
+            "clipboard-read" => Some(Self::ClipboardRead),
+            "clipboard-write" => Some(Self::ClipboardWrite),
             _ => None,
         }
     }
@@ -206,6 +218,10 @@ impl PermissionsPolicyFeature {
             Some(Self::Fullscreen)
         } else if name.eq_ignore_ascii_case("autoplay") {
             Some(Self::Autoplay)
+        } else if name.eq_ignore_ascii_case("clipboard-read") {
+            Some(Self::ClipboardRead)
+        } else if name.eq_ignore_ascii_case("clipboard-write") {
+            Some(Self::ClipboardWrite)
         } else {
             None
         }
@@ -232,6 +248,8 @@ impl PermissionsPolicyFeature {
             15 => Some(Self::ChUaHighEntropyValues),
             16 => Some(Self::Fullscreen),
             17 => Some(Self::Autoplay),
+            18 => Some(Self::ClipboardRead),
+            19 => Some(Self::ClipboardWrite),
             _ => None,
         }
     }
@@ -256,7 +274,9 @@ impl PermissionsPolicyFeature {
             | Self::ChUaWow64
             | Self::ChUaFormFactors
             | Self::Fullscreen
-            | Self::Autoplay => DefaultAllowlist::SelfOnly,
+            | Self::Autoplay
+            | Self::ClipboardRead
+            | Self::ClipboardWrite => DefaultAllowlist::SelfOnly,
             Self::SyncXhr
             | Self::ChUa
             | Self::ChUaMobile
@@ -1279,24 +1299,30 @@ mod tests {
         assert_eq!(bits, PermissionsPolicyFeature::ALL_BITS);
     }
 
-    /// A frame of another origin plays for what the user did around it only if
-    /// its iframe says so.
+    /// A frame of another origin plays for what the user did around it, or
+    /// uses the clipboard, only if its iframe says so.
     #[test]
-    fn autoplay_goes_to_another_origin_when_delegated() {
+    fn some_go_to_another_origin_only_when_delegated() {
         let (a, b) = (origin("https://a.test"), origin("https://b.test"));
         let root = PermissionsPolicy::create_from_parent(None, &[], Vec::new(), a.clone());
-        let child = |container: &[ParsedDeclaration], origin: &Origin| {
-            PermissionsPolicy::create_from_parent(
-                Some(&root),
-                container,
-                Vec::new(),
-                origin.clone(),
-            )
-            .is_feature_enabled(PermissionsPolicyFeature::Autoplay)
-        };
-        assert!(child(&[], &a) && !child(&[], &b));
-        let allow = parse_allow_attribute("autoplay", &a, Some(&b));
-        assert!(child(&allow, &b));
+        for feature in [
+            PermissionsPolicyFeature::Autoplay,
+            PermissionsPolicyFeature::ClipboardRead,
+            PermissionsPolicyFeature::ClipboardWrite,
+        ] {
+            let child = |container: &[ParsedDeclaration], origin: &Origin| {
+                PermissionsPolicy::create_from_parent(
+                    Some(&root),
+                    container,
+                    Vec::new(),
+                    origin.clone(),
+                )
+                .is_feature_enabled(feature)
+            };
+            assert!(child(&[], &a) && !child(&[], &b));
+            let allow = parse_allow_attribute(feature.name(), &a, Some(&b));
+            assert!(child(&allow, &b));
+        }
     }
 
     #[test]

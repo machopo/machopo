@@ -6,9 +6,9 @@
 //! that hang off it as they are first asked for: `geolocation`
 //! (`geolocation`), `wakeLock` (`wake_lock`), `scheduling` (Blink's
 //! `Scheduling`, whose `isInputPending()` asks the host), `permissions`
-//! (`permissions`), `storage` (`storage_manager`) and `connection` (Network
+//! (`permissions`), `storage` (`storage_manager`), `connection` (Network
 //! Information's, an event target of its own, `EventTargetImpl`'s
-//! `connection`).
+//! `connection`) and `clipboard` (another, its `clipboard`).
 
 use elise::{Gc, GcObject, JsEdge, Member};
 
@@ -20,8 +20,8 @@ pub struct Navigator {
     window: Member<Window>,
     worker: Member<WorkerGlobalScope>,
     /// Its `userActivation`, `geolocation`, `wakeLock`, `permissions`,
-    /// `storage`, `scheduling`, `connection`, `plugins`, and `mimeTypes`, once
-    /// asked for.
+    /// `storage`, `scheduling`, `connection`, `clipboard`, `plugins`, and
+    /// `mimeTypes`, once asked for.
     user_activation: Member<UserActivation>,
     user_agent_data: Member<NavigatorUAData>,
     plugins: Member<PluginArray>,
@@ -32,6 +32,7 @@ pub struct Navigator {
     pub(crate) storage: Member<crate::StorageManager>,
     scheduling: Member<Scheduling>,
     connection: Member<EventTargetImpl>,
+    clipboard: Member<EventTargetImpl>,
     wrapper: JsEdge,
 }
 
@@ -142,6 +143,7 @@ impl<'gc> Cx<'_, 'gc> {
                 storage: None,
                 scheduling: None,
                 connection: None,
+                clipboard: None,
                 wrapper: (),
             },
         );
@@ -169,6 +171,7 @@ impl<'gc> Cx<'_, 'gc> {
                 storage: None,
                 scheduling: None,
                 connection: None,
+                clipboard: None,
                 wrapper: (),
             },
         );
@@ -463,6 +466,32 @@ impl<'gc> Cx<'_, 'gc> {
             .connection
             .get(self.gc)
             .and_then(|navigator| navigator.window.get(self.gc))
+    }
+
+    /// `navigator`'s `clipboard`, the same each time: an event target of its
+    /// realm's.
+    pub fn navigator_clipboard(&self, navigator: Gc<'gc, Navigator>) -> Gc<'gc, EventTargetImpl> {
+        if let Some(clipboard) = navigator.clipboard.get(self.gc) {
+            return clipboard;
+        }
+        let clipboard = self.create_event_target();
+        self.set_event_target_context(clipboard, Some(self.navigator_context(navigator)));
+        clipboard.clipboard.set(self.gc, Some(navigator));
+        navigator.clipboard.set(self.gc, Some(clipboard));
+        clipboard
+    }
+
+    pub fn is_clipboard(&self, target: Gc<'gc, EventTargetImpl>) -> bool {
+        target.clipboard.get(self.gc).is_some()
+    }
+
+    /// The window whose navigator's `clipboard` `clipboard` is.
+    pub fn clipboard_window(&self, clipboard: Gc<'gc, EventTargetImpl>) -> Gc<'gc, Window> {
+        clipboard
+            .clipboard
+            .get(self.gc)
+            .and_then(|navigator| navigator.window.get(self.gc))
+            .expect("a window's navigator's")
     }
 
     pub(crate) fn navigator_wrapper_edge(&self, navigator: Gc<'gc, Navigator>) -> &'gc JsEdge {
