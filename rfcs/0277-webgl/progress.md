@@ -33,7 +33,13 @@
 | 4b worker 畫的圖到畫面上，main thread 讀得到 | 完成 | 2026-12-29 |
 | 4c Khronos 和 WPT 的 `OffscreenCanvas` 測試，沒過的修好或說明 | 完成 | 2026-12-29 |
 | 4d fuzz、文件，整段的檢查 | 完成 | 2026-12-29 |
-| 5 預設打開 | | |
+| 5a SVG 檔的 `<img>` 畫進 2D 和 WebGL 的 canvas | | |
+| 5b GPU 記憶體的上限 | | |
+| 5c 一直弄壞 GPU 的網站不給 WebGL | | |
+| 5d 影片在 GPU 上直接變成 texture | | |
+| 5e 量效能：看不到的 canvas 變慢、上傳少複製一次、啟動 | | |
+| 5f Windows 和解影片的共用 device；Khronos 的整套在 Windows 和 macOS 上 | | |
+| 5g 預設打開：WPT 的清單、情境、`about:demo`、文件，整段的檢查 | | |
 
 ## 驗收
 
