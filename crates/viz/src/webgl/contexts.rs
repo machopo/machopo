@@ -1315,9 +1315,14 @@ mod tests {
         process.send(ONE, WebGlMsg::Submit).unwrap();
         with(&webgl, |angle| {
             angle.presented.is_held.store(false, Ordering::Relaxed);
-            assert_eq!(angle.presented.submitted.len(), 1);
-            for its in angle.contexts.values_mut() {
-                its.context.as_mut().unwrap().finish(&mut angle.display);
+            // Not by having the context finish: Direct3D's fence may say it a little later.
+            let [(fence, _)] = &angle.presented.submitted[..] else {
+                panic!("{}", angle.presented.submitted.len())
+            };
+            let asked = Instant::now();
+            while !fence.is_done() {
+                assert!(asked.elapsed() < TIMEOUT);
+                std::thread::yield_now();
             }
         });
         let (tell, told) = bounded(1);
