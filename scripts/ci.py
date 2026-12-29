@@ -219,7 +219,7 @@ class Fork:
 
 FORKS = {
     "taffy": Fork("taffy", {"taffy": "."}),
-    "vello": Fork("vello_cpu", {"vello_cpu": "vello_cpu", "vello_common": "vello_common", "glifo": "glifo"}),
+    "vello": Fork("vello_cpu", {"vello_cpu": "vello_cpu", "vello_common": "vello_common", "vello_gpu": "vello_gpu", "glifo": "glifo"}),
     "wasmtime": Fork(
         "wasmtime",
         {"wasmtime": "crates/wasmtime", "wasmtime-wasi": "crates/wasi"},

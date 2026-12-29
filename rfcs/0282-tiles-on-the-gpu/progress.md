@@ -12,7 +12,7 @@
 | 1 原型（不合併） | ✅ | 2026-12-30 |
 | 2 形狀和文字 | 🚧 | |
 | 　2a fork：記錄和執行的兩半，執行的那一半檢查每一個編號和範圍；字的快取滿了騰位子 | ✅ | 2026-12-30 |
-| 　2b `raster`：同一份 `Player` 畫給 CPU 和 GPU | ⬜ | |
+| 　2b `raster`：同一份 `Player` 畫給 CPU 和 GPU | ✅ | 2026-12-30 |
 | 　2c `protocol` 和 `viz`：「畫這些 tile」的訊息、檢查、在背景編 shader | ⬜ | |
 | 　2d `compositor` 和 `shell`：字的快取、整頁切換、退路、`--gpu-raster` | ⬜ | |
 | 　2e 在真的兩個 process 上重量，第一個畫面不能比現在慢 | ⬜ | |
@@ -36,7 +36,7 @@
 
 2026-12-29，Linux（Framework 筆電，Ryzen AI 9 HX 370、Radeon 890M，Fedora 45）。
 
-**fork**：跟到上游的 `b14c41d4`（2026-12-21，那天最新的），從我們原本的起點（2026-11-10）過了 59 個 commit。上面有 5 個我們的改動：右邊界的 clip（原本就有）、顏色濾鏡（上游的 PR `#1765`，兩個 commit）、斜的字不用快取（PR `#2155`）、字在快取裡留多久可以設定。兩個 PR 那天都還開著。fork 自己的測試在 lavapipe 上跑：`vello_common` 104、`vello_cpu` 157、`glifo` 195、`vello_gpu` 37 個都過，`vello_tests` 7,157 個過、0 個失敗。
+**fork**：跟到上游的 `b14c41d4`（2026-12-21，那天最新的），從我們原本的起點（2026-11-10）過了 59 個 commit。上面有 5 個我們的改動：右邊界的 clip（原本就有）、顏色濾鏡（上游的 PR `#1765`，兩個 commit）、斜的字不用快取（PR `#2155`）、字在快取裡留多久可以設定。兩個 PR 那天都還開著。fork 自己的測試在 lavapipe 上跑：`glifo` 37、`vello_common` 195、`vello_cpu` 104、`vello_gpu` 157 個都過，`vello_tests` 7,157 個過、0 個失敗。
 
 **拿掉的補丁**：顏色濾鏡、好幾個濾鏡一個接一個、濾鏡只看得到 tile 裡的東西、清掉東西的 blend mode 不管 clip。模糊、陰影和濾鏡都不再畫到旁邊，直接是 Vello 的一個圖層；`Player` 因此不用先把圖層裡的指令切出來另外畫。量測裡「只有 CPU 畫得了」的項目也少了濾鏡和模糊兩種。
 
@@ -122,9 +122,31 @@
 
 檢查：
 
-- `vello_common` 104、`glifo` 195、`vello_cpu` 157、`vello_gpu` 40 個測試都過；`vello_tests` 用 CPU 的 6,417 個過，用 GPU 的 747 個經過兩半在 lavapipe 上過，都是 0 個失敗。`wgpu_remote` 的 6 個（不含弄壞資料的）在 Radeon 上也過。
+- `glifo` 40、`vello_common` 195、`vello_cpu` 104、`vello_gpu` 157 個測試都過；`vello_tests` 用 CPU 的 6,417 個過，用 GPU 的 747 個經過兩半在 lavapipe 上過，都是 0 個失敗。`wgpu_remote` 的 6 個（不含弄壞資料的）在 Radeon 上也過。
 - **弄壞的資料**：最終版 20,000 批（8 個 seed，lavapipe），沒有 panic，也沒有 wgpu 的驗證錯誤。弄壞的不在真的顯示卡上跑。
 - **mutation test**：58 條，抓到 56 條，剩下兩條弄壞了也沒有差別。第一輪漏掉的是圖層的寬度上限、texture 變大之後丟掉舊的綁定、收回場景、可變字型的字也要算進最舊的四分之一，都補了測試。
 - 改到的上游原有的程式：多 322 行、少 84 行，其中 180 行是快取滿了騰位子和它的測試。
+
+**2b，`raster`**（2026-12-30，同一台筆電）。`Player` 改成對一個 trait（`Context`）泛型，`TileRecorder` 把 tile 記錄成一批資料。還沒有接上，machopo 的 tile 仍然都由 CPU 畫。fork 還沒有 push，所以這一步的 commit 要在 `ci.py fork vello` 打開時才編得過。
+
+- **兩種畫法用同一份程式**，包括 CPU 的：好幾個形狀合起來的裁切以前用遮罩，現在兩邊都多疊一層。點陣的字和裁切因此不再是「只有 CPU 畫得了」，剩下圖片、圖案、直接用在形狀上的六種 blend mode。
+- **一批在上限的四分之一就收尾**，留地方給下一個 tile 的新字。自己一批還放不下的 tile 由 CPU 畫。
+- **壞掉的記錄器**：畫到一半 panic，或新的字沒有畫進快取，那一批就不能執行，兩半一起換新的。
+- 有圖片的 tile 在解碼之前就交給 CPU。
+
+拿真的字比的時候，在 fork 找到、修好的（都併進 2a 的 commit 或自成一個）：
+
+- **彩色 emoji 從快取貼時最多歪半個像素**：存進快取的是從外框的角開始畫的，而那個角不在整數上。外框改成整數，26 張參考圖跟著換（不用快取的差別很小）。
+- **差一點點到整數的位置**：垂直方向高一個像素，水平方向往左最多四分之一個。原型在 `raster` 給每個字加 1/64，反而讓沒進快取的字差 4 階；改成在 fork 裡，離整數不到 1/64 的當成那個整數。
+- **騰位子時清掉的格子沒有算進一批的上限**：一次最多約 2,600 格，超過時整批會被拒絕。改成先記著，下一個場景之前清，最多用掉一半。
+
+檢查：
+
+- `raster` 143 個測試，在 Radeon 和 lavapipe 上都過；`compositor` 279 個過。每一種 `PaintOp` 和 CPU 最多差 2，經過濾鏡的 4。
+- fork 在 lavapipe 上：`glifo` 41、`vello_common` 197、`vello_cpu` 113、`vello_gpu` 157、`vello_tests` 7,179 個都過。在 Radeon 上經過兩半的，745 個過，4 個濾鏡的不過（2 到 10 個像素，最多差 6）；沒改過的上游在這張顯示卡上是同樣的 4 個、同樣的像素。
+- **mutation test**：`raster` 41 條，第一次抓到 34 條；漏掉的是 canvas 中途寫像素的四種情況、裁切跟著座標走、圖片先被解碼、字沒畫進快取，補了 5 個測試後都抓到。fork 新的 19 條，第一次抓到 17 條，補了測試後都抓到。
+- WPT（`css/css-masking`、`css/filter-effects`、`svg`、`html/canvas/element`）：4 個和預期不同（1 個變成過、3 個失敗），改動前就一樣。`test.py reftest` 170 個都和預期一樣。
+- `sanity.py` 的八項、`cargo fmt --check`、clippy 都過。
+- **CPU 的畫法沒有變慢**：`bench.py raster` 改大小時一個 tile 的時間，改動前後交錯跑。Gutenberg 103 到 104 → 105 到 108 µs、NewsSite-Next 88 到 89 → 88 µs（各兩次）；文字最多的 SQLite 跑了 8 對，後者是前者的 0.975 倍（每對 0.95 到 1.02）。
 
 **沒有試的**：macOS 和 Windows。

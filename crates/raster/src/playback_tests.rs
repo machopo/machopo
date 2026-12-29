@@ -12,6 +12,8 @@ use gfx::{Affine, Color, FillRule, FontData, ImageData, PointF, RectF, Size, Vec
 
 use crate::{PlaybackParams, RasterCache};
 
+mod gpu;
+
 static AHEM: &[u8] = include_bytes!("../../../resources/test_fonts/Ahem.ttf");
 static LATO: &[u8] = include_bytes!("../../../resources/test_fonts/Lato-Medium.ttf");
 
@@ -1235,6 +1237,39 @@ fn a_clip_to_paths_keeps_their_union() {
     assert_eq!(bmp.pixel(15, 5), WHITE);
     assert_eq!(bmp.pixel(25, 5), WHITE);
     assert_eq!(fill(Vec::new()).pixel(5, 5), WHITE);
+}
+
+/// A clip to several paths stays where it was set, whatever the space is
+/// before and after.
+#[test]
+fn a_clip_to_several_paths_stays_where_it_was_set() {
+    let square = |x: f32| {
+        let p = PointF::new;
+        let corners = [p(x, 0.0), p(x + 4.0, 0.0), p(x + 4.0, 4.0), p(x, 4.0)];
+        gfx::Path::polygons([corners])
+    };
+    let bmp = play(
+        vec![
+            PaintOp::Translate { dx: 10.0, dy: 2.0 },
+            PaintOp::ClipPaths {
+                paths: vec![square(0.0), square(8.0)],
+                anti_alias: false,
+            },
+            PaintOp::Translate { dx: -7.0, dy: 0.0 },
+            filled(
+                RectF::new(-10.0, -10.0, 60.0, 60.0),
+                RED_COLOR,
+                BlendMode::SrcOver,
+            ),
+        ],
+        30.0,
+        10.0,
+    );
+    for x in 0..30 {
+        let inside = (10..14).contains(&x) || (18..22).contains(&x);
+        assert_eq!(bmp.pixel(x, 3) == [255, 0, 0, 255], inside, "{x}");
+        assert_eq!(bmp.pixel(x, 1), WHITE, "{x}");
+    }
 }
 
 #[test]
@@ -3436,11 +3471,70 @@ fn a_canvas_keeps_what_it_had_before_a_panic() {
             flags: PaintFlags::fill(Color::rgb(0, 255, 0)),
         },
     ]);
-    fail_on_op(&cache, 2);
+    fail_on_op(&cache, 1);
     crate::draw_into(&list, &cache, size, true, &mut pixels);
     assert_eq!(cache.take_failure().map(|failure| failure.count), Some(2));
     assert!(!crate::vello_backend::has_context());
     assert_eq!(pixels[..12], [255, 0, 0, 255, 0, 0, 0, 255, 255, 0, 0, 255]);
+}
+
+/// Pixels written to a canvas go over what was drawn before, and under what
+/// is drawn after, which blends with all there is.
+#[test]
+fn pixels_written_to_a_canvas_are_between_what_was_drawn() {
+    let half =
+        |x: f32, color: Color, blend_mode| filled(RectF::new(x, 0.0, 2.0, 1.0), color, blend_mode);
+    let write = |x: u32, pixel: [u8; 4]| PaintOp::WritePixels {
+        x,
+        y: 0,
+        size: Size::new(1, 1),
+        pixels: pixel.to_vec().into(),
+    };
+    let draw = |ops: Vec<PaintOp>| {
+        let mut pixels = [0, 0, 255, 255].repeat(6);
+        let size = Size::new(6, 1);
+        crate::draw_into(
+            &list_of(ops),
+            &RasterCache::default(),
+            size,
+            false,
+            &mut pixels,
+        );
+        pixels.as_chunks::<4>().0.to_vec()
+    };
+    let (blue, red) = ([0, 0, 255, 255], [255, 0, 0, 255]);
+    let (green, black, none) = ([0, 255, 0, 255], [0, 0, 0, 255], [0; 4]);
+    let drawn = draw(vec![
+        half(1.0, RED_COLOR, BlendMode::SrcOver),
+        write(2, green),
+        write(3, green),
+        half(3.0, RED_COLOR, BlendMode::Multiply),
+        half(5.0, RED_COLOR, BlendMode::DstOut),
+    ]);
+    assert_eq!(drawn, [blue, red, green, black, black, none]);
+
+    // Not where a layer is open: a page has no way to ask for that.
+    let within = |open: PaintOp| {
+        draw(vec![
+            open,
+            half(0.0, RED_COLOR, BlendMode::SrcOver),
+            write(1, green),
+            half(2.0, RED_COLOR, BlendMode::SrcOver),
+            PaintOp::Restore,
+        ])
+    };
+    let layer = PaintOp::SaveLayerAlpha {
+        bounds: None,
+        alpha: 1.0,
+    };
+    assert_eq!(within(layer), [red, red, red, red, blue, blue]);
+    let p = PointF::new;
+    let all = [p(0.0, 0.0), p(9.0, 0.0), p(9.0, 9.0), p(0.0, 9.0)];
+    let clip = PaintOp::ClipPaths {
+        paths: vec![gfx::Path::polygons([all])],
+        anti_alias: false,
+    };
+    assert_eq!(within(clip), [red, red, red, red, blue, blue]);
 }
 
 /// Where debug assertions are on, a playback's panic isn't caught: a test
@@ -3532,8 +3626,8 @@ fn cpu_only(ops: Vec<PaintOp>) -> crate::CpuOnly {
 }
 
 /// A playback tells what of it a renderer that fills on the GPU could not
-/// have drawn, each kind apart, by what was drawn: shapes, gradients and
-/// outlined text are none of them.
+/// have drawn, each kind apart, by what was drawn: shapes, gradients, text
+/// and a clip to several shapes are none of them.
 #[test]
 fn a_playback_tells_what_only_a_cpu_draws() {
     use crate::CpuOnly;
@@ -3596,6 +3690,53 @@ fn a_playback_tells_what_only_a_cpu_draws() {
     };
     assert_eq!(cpu_only(vec![shaded(pattern(2.0).into())]), patterns);
 
+    // A blend mode that takes away what is there: on a draw, not on a layer.
+    let blend_modes = CpuOnly {
+        blend_modes: true,
+        ..none
+    };
+    let color = |blend_mode| PaintOp::DrawColor {
+        color: RED_COLOR,
+        blend_mode,
+    };
+    let shadow = |blend_mode| PaintOp::DrawShadow {
+        shape: gfx::RRectF::from_rect(square),
+        hole: None,
+        clip: gfx::RRectF::from_rect(square),
+        inside: false,
+        flags: PaintFlags {
+            blend_mode,
+            ..PaintFlags::fill(RED_COLOR)
+        },
+    };
+    let with_mode = |blend_mode| PaintOp::SaveLayer {
+        bounds: None,
+        flags: LayerFlags {
+            blend_mode,
+            ..LayerFlags::default()
+        },
+    };
+    for op in [
+        PaintOp::ClearRect { rect: square },
+        color(BlendMode::Src),
+        filled(square, RED_COLOR, BlendMode::DstIn),
+        shadow(BlendMode::SrcIn),
+    ] {
+        assert_eq!(cpu_only(vec![red(), op]), blend_modes);
+    }
+    for op in [
+        color(BlendMode::Multiply),
+        filled(square, RED_COLOR, BlendMode::DstOut),
+        shadow(BlendMode::SrcOver),
+    ] {
+        assert_eq!(cpu_only(vec![red(), op]), none);
+    }
+    let kept_in = vec![with_mode(BlendMode::DstIn), red(), PaintOp::Restore];
+    assert_eq!(
+        cpu_only(layer(ImageFilter::Blur { sigma: 0.0 }, kept_in)),
+        none
+    );
+
     let p = PointF::new;
     let both = PaintOp::ClipPaths {
         paths: vec![
@@ -3604,13 +3745,9 @@ fn a_playback_tells_what_only_a_cpu_draws() {
         ],
         anti_alias: true,
     };
-    let masks = CpuOnly {
-        masks: true,
-        ..none
-    };
     assert_eq!(
         cpu_only(vec![PaintOp::Save, both, red(), PaintOp::Restore]),
-        masks
+        none
     );
 
     // Filters are none of them, but what is in the layer counts.
@@ -3640,36 +3777,6 @@ fn a_playback_tells_what_only_a_cpu_draws() {
     hidden.extend(layer(blur, vec![picture()]));
     hidden.push(PaintOp::Restore);
     assert_eq!(cpu_only(hidden), none);
-
-    // A font with bitmaps.
-    let emoji = std::fs::read(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../../third_party/wpt/fonts/noto/color-emoji/NotoColorEmoji-subset.ttf"
-    ))
-    .unwrap();
-    let glyph = PaintOp::DrawGlyphs {
-        font: FontData {
-            bytes: Arc::new(emoji),
-            index: 0,
-            id: 3,
-        },
-        size: 16.0,
-        glyphs: vec![2].into(),
-        positions: vec![PointF::new(4.0, 20.0)].into(),
-        rotations: Vec::new().into(),
-        flags: PaintFlags::fill(Color::BLACK),
-        embolden: false,
-        skew: 0.0,
-        variations: Arc::new([]),
-        bounds: RectF::new(-1000.0, -1000.0, 3000.0, 3000.0),
-    };
-    assert_eq!(
-        cpu_only(vec![glyph]),
-        CpuOnly {
-            bitmap_glyphs: true,
-            ..none
-        }
-    );
 }
 
 /// Encodes a valid `w x h` PNG whose encoded byte size exceeds `min_bytes`

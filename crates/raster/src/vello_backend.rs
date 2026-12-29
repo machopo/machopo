@@ -1,9 +1,10 @@
 //! The raster backend: tiles and canvases drawn by vello_cpu (Linebender's
 //! CPU renderer; our fork's, which follows upstream's main).
 //!
-//! Each `PaintOp` is drawn on a `RenderContext`, one per raster thread,
-//! then rendered into the pixels. What Vello has no call for is made up
-//! here from what it has: a clip to a union of paths (a mask), shadows and
+//! Each `PaintOp` is drawn on a [`Context`]: a `RenderContext`, one per
+//! raster thread, which is then rendered into the pixels, or a GPU's scene
+//! (`gpu`). What Vello has no call for is made up here from what it has: a
+//! clip to a union of paths (a layer drawn over the others), shadows and
 //! blurs of any shape (a layer with a blur), patterns of records or with
 //! gaps (drawn off to the side). Each such place has a comment that begins
 //! `vello:`, saying what Vello lacks or does wrong.
@@ -37,11 +38,12 @@ use vello_cpu::peniko::{
 };
 use vello_cpu::{
     BlurredRoundedRect, BlurredRoundedRectDraw, Clip, DrawShape, FillDraw, Image, ImageSource,
-    Layer, Mask, MaskRef, Paint, PaintRef, PixelMetadata, Pixmap, PixmapMut, RasterizerSettings,
-    RenderContext, ResetOptions, Resources, StrokeDraw, TargetInit,
+    Layer, Paint, PaintRef, PixelMetadata, Pixmap, PixmapMut, RasterizerSettings, RenderContext,
+    ResetOptions, Resources, StrokeDraw, TargetInit,
 };
 
 use crate::animation::AnimState;
+use crate::context::Context;
 use crate::{
     CpuOnly, ImageDecodeRequest, MAX_COLLECT_SCAN_OPS, MAX_COLLECTED_IMAGES, MipmapTarget,
     PlaybackOptions, PlaybackParams, should_decode_async,
@@ -82,8 +84,7 @@ impl Default for VelloCache {
 struct Tables {
     /// By font id and face index: Vello keys what it keeps for a font on
     /// the id of the blob it was handed, so each font is one blob.
-    /// Each with whether it has bitmap glyphs.
-    fonts: HashMap<(u64, u32), (peniko::FontData, bool)>,
+    fonts: HashMap<(u64, u32), peniko::FontData>,
     /// Decoded frames keyed by `(image_id, frame_index)`, each with a weak
     /// handle on what it is made of. Filled once outside the lock and bounded
     /// by `VelloCache::max_image_bytes`.
@@ -367,20 +368,13 @@ impl VelloCache {
             .map(|pixmap| (pixmap.width(), pixmap.height()))
     }
 
-    /// `font` as Vello takes it, and whether it has bitmap glyphs (color
-    /// emoji as pictures: CBDT, sbix).
-    fn font(&self, font: &FontData) -> (peniko::FontData, bool) {
+    /// `font` as Vello takes it.
+    fn font(&self, font: &FontData) -> peniko::FontData {
         self.tables()
             .fonts
             .entry((font.id, font.index))
             .or_insert_with(|| {
-                use skrifa::MetadataProvider;
-                let bitmaps = skrifa::FontRef::from_index((*font.bytes).as_ref(), font.index)
-                    .is_ok_and(|font| font.bitmap_strikes().format().is_some());
-                (
-                    peniko::FontData::new(peniko::Blob::new(font.bytes.clone()), font.index),
-                    bitmaps,
-                )
+                peniko::FontData::new(peniko::Blob::new(font.bytes.clone()), font.index)
             })
             .clone()
     }
@@ -997,23 +991,8 @@ pub(crate) fn playback(
             size: Some((width, height)),
             shrink: false,
         });
-        let scale = params.contents_scale;
-        let base = Affine::translate((
-            -f64::from(params.content_rect.x),
-            -f64::from(params.content_rect.y),
-        )) * Affine::scale_non_uniform(f64::from(scale.x), f64::from(scale.y));
-        // The two halves of a playback: the scene (paths flattened into
-        // strips of coverage), which a GPU renderer builds on the CPU too,
-        // and the render (pixels filled and blended), which it doesn't.
-        let scene = trace_event::trace_event!("raster::scene");
-        let mut player = Player::new(context, resources, cache, base);
-        player.skip_uncached_images = options.skip_uncached_images;
-        let all = list.ops();
-        player.play(ops.iter().map(|&op| &all[op]));
-        player.finish();
-        let cpu_only = player.cpu_only;
-        let skipped_images = player.skipped_images;
-        drop(scene);
+        let (cpu_only, skipped_images) =
+            build_scene(context, resources, list, ops, params, cache, options);
         let Some(target) = PixmapMut::new(width, height, pixels) else {
             return (cpu_only, skipped_images);
         };
@@ -1026,6 +1005,32 @@ pub(crate) fn playback(
         );
         (cpu_only, skipped_images)
     })
+}
+
+/// Plays `ops` of `list` on `context` (empty, of the size `params` say):
+/// the half of a playback that finds the shapes (paths flattened into
+/// strips of coverage), whoever fills them. Returns as [`playback`].
+pub(crate) fn build_scene<C: Context>(
+    context: &mut C,
+    resources: &mut C::Resources,
+    list: &DisplayItemList,
+    ops: &[usize],
+    params: &PlaybackParams,
+    cache: &VelloCache,
+    options: PlaybackOptions,
+) -> (CpuOnly, Vec<ImageDecodeRequest>) {
+    let _scene = trace_event::trace_event!("raster::scene");
+    let scale = params.contents_scale;
+    let base = Affine::translate((
+        -f64::from(params.content_rect.x),
+        -f64::from(params.content_rect.y),
+    )) * Affine::scale_non_uniform(f64::from(scale.x), f64::from(scale.y));
+    let mut player = Player::new(context, resources, cache, base);
+    player.skip_uncached_images = options.skip_uncached_images;
+    let all = list.ops();
+    player.play(ops.iter().map(|&op| &all[op]));
+    player.finish();
+    (player.cpu_only, player.skipped_images)
 }
 
 /// Plays `list` back onto a canvas's `pixels` (`size`), over what they
@@ -1043,11 +1048,16 @@ pub(crate) fn draw_into(list: &DisplayItemList, cache: &VelloCache, size: Size, 
             size: Some((width, height)),
             shrink: false,
         });
-        let mut player = Player::new(context, resources, cache, Affine::IDENTITY);
-        player.canvas = Some(pixels);
-        player.seed_canvas();
-        player.play(list.ops());
-        player.finish();
+        let mut canvas = Canvas {
+            player: Player::new(context, resources, cache, Affine::IDENTITY),
+            pixels,
+        };
+        canvas.seed();
+        for op in list.ops() {
+            canvas.draw(op);
+        }
+        canvas.player.finish();
+        canvas.render();
     });
 }
 
@@ -1118,6 +1128,13 @@ enum Pushed {
         anti_alias: bool,
     },
     Layer,
+    /// What was drawn stays only where one of the paths is, as they were in
+    /// the space that `transform` is.
+    ClippedToPaths {
+        paths: Vec<gfx::Path>,
+        transform: Affine,
+        anti_alias: bool,
+    },
 }
 
 /// What an op's flags draw with, as Vello takes it.
@@ -1147,9 +1164,9 @@ fn threshold(anti_alias: bool) -> Option<u8> {
     (!anti_alias).then_some(128)
 }
 
-struct Player<'a> {
-    context: &'a mut RenderContext,
-    resources: &'a mut Resources,
+struct Player<'a, C: Context = RenderContext> {
+    context: &'a mut C,
+    resources: &'a mut C::Resources,
     cache: &'a VelloCache,
     /// What `SetMatrix` is relative to.
     base: Affine,
@@ -1162,9 +1179,6 @@ struct Player<'a> {
     /// How many clips in force are wholly outside the context: while any
     /// is, nothing is drawn.
     hidden: usize,
-    /// A canvas's pixels, which what was drawn is rendered over at the
-    /// end, and where pixels are written into them.
-    canvas: Option<&'a mut [u8]>,
     /// What was drawn so far that only a CPU draws.
     cpu_only: CpuOnly,
     /// When `true`, skip drawing uncached async-eligible images and record them
@@ -1174,7 +1188,7 @@ struct Player<'a> {
     skipped_index: HashMap<(u64, u32), usize>,
 }
 
-fn color(c: Color) -> peniko::Color {
+pub(crate) fn color(c: Color) -> peniko::Color {
     peniko::Color::from_rgba8(c.r, c.g, c.b, c.a)
 }
 
@@ -1572,25 +1586,130 @@ fn flags_mut(op: &mut PaintOp) -> Option<&mut PaintFlags> {
     }
 }
 
-/// The blur an op's flags ask for (a mask blur), if any.
-fn mask_blur(op: &PaintOp) -> Option<f32> {
-    let flags = match op {
+/// The flags an op is drawn with, if it has any to blur it by.
+fn flags(op: &PaintOp) -> Option<&PaintFlags> {
+    match op {
         PaintOp::DrawRect { flags, .. }
         | PaintOp::DrawRRect { flags, .. }
         | PaintOp::DrawDRRect { flags, .. }
         | PaintOp::DrawLine { flags, .. }
         | PaintOp::DrawPath { flags, .. }
-        | PaintOp::DrawGlyphs { flags, .. } => flags,
-        PaintOp::DrawImage { flags, .. } => flags.as_ref()?,
-        _ => return None,
-    };
-    (flags.blur > 0.0).then_some(flags.blur)
+        | PaintOp::DrawGlyphs { flags, .. } => Some(flags),
+        PaintOp::DrawImage { flags, .. } => flags.as_ref(),
+        _ => None,
+    }
 }
 
-impl<'a> Player<'a> {
+/// The blur an op's flags ask for (a mask blur), if any.
+fn mask_blur(op: &PaintOp) -> Option<f32> {
+    let blur = flags(op)?.blur;
+    (blur > 0.0).then_some(blur)
+}
+
+/// Whether `op` draws with a blend mode that takes away what is there
+/// where it draws nothing itself.
+///
+/// vello: none of these on a GPU's draw, only on a layer. Pages have them
+/// on layers alone; a canvas, which a CPU draws, has them on any op.
+fn draws_destructively(op: &PaintOp) -> bool {
+    let mode = match op {
+        PaintOp::ClearRect { .. } => BlendMode::Clear,
+        PaintOp::DrawColor { blend_mode, .. } => *blend_mode,
+        PaintOp::DrawShadow { flags, .. } => flags.blend_mode,
+        _ => match flags(op) {
+            Some(flags) => flags.blend_mode,
+            None => return false,
+        },
+    };
+    blend_mode(mode).is_destructive()
+}
+
+/// A playback onto a canvas's pixels: what was drawn is rendered over them
+/// at the end, and where pixels are written into them.
+struct Canvas<'a> {
+    player: Player<'a>,
+    pixels: &'a mut [u8],
+}
+
+impl Canvas<'_> {
+    fn draw(&mut self, op: &PaintOp) {
+        if let PaintOp::WritePixels { x, y, size, pixels } = op {
+            self.write_pixels(*x, *y, *size, pixels);
+        } else {
+            self.player.draw(op);
+        }
+    }
+
+    /// vello: a scene's blend modes see what is in the scene, not what
+    /// the pixels it is rendered onto have.
+    ///
+    /// Draws the canvas's pixels as they are, first thing on the context:
+    /// what is drawn after blends with them inside the scene, as on
+    /// Skia's canvas over the bitmap (a blend mode that takes away, like
+    /// a clear, needs what it takes from to be there). A copy of them a
+    /// time; Skia draws on the bitmap in place.
+    fn seed(&mut self) {
+        let (width, height) = self.player.size();
+        let pixmap = premultiplied_pixmap(self.pixels.to_vec(), width, height);
+        let image = pixmap_paint(pixmap);
+        let draw = FillDraw::new(self.player.visible, &image);
+        self.player.context.fill(draw);
+    }
+
+    /// Renders what was drawn so far (the canvas's pixels first) as the
+    /// canvas's pixels. Nothing may be pushed on the context.
+    fn render(&mut self) {
+        let (width, height) = self.player.size();
+        let Some(target) = PixmapMut::new(width, height, self.pixels) else {
+            return;
+        };
+        self.player.context.flush();
+        self.player.context.render_with(
+            target,
+            self.player.resources,
+            settings(TargetInit::Clear(peniko::Color::TRANSPARENT)),
+        );
+    }
+
+    /// `pixels` (`size`, premultiplied RGBA8) written over the canvas's
+    /// at `(x, y)` as they are: what was drawn before is rendered first,
+    /// and the clips in force put back for what comes after.
+    fn write_pixels(&mut self, x: u32, y: u32, size: Size, pixels: &[u8]) {
+        let pushed = || self.player.saves.iter().flat_map(|save| &save.pushed);
+        if pushed().any(|p| matches!(p, Pushed::Layer | Pushed::ClippedToPaths { .. })) {
+            skipped("WritePixels: inside a layer");
+            return;
+        }
+        let clips = pushed()
+            .filter(|pushed| matches!(pushed, Pushed::Clip { .. }))
+            .count();
+        for _ in 0..clips {
+            self.player.context.pop_clip();
+        }
+        self.render();
+        let (width, height) = self.player.size();
+        let stride = usize::from(width) * 4;
+        let columns = (size.width as usize).min(usize::from(width).saturating_sub(x as usize));
+        for row in 0..size.height as usize {
+            let target_row = y as usize + row;
+            if target_row >= usize::from(height) || columns == 0 {
+                break;
+            }
+            let source = row * size.width as usize * 4;
+            let target = target_row * stride + x as usize * 4;
+            self.pixels[target..target + columns * 4]
+                .copy_from_slice(&pixels[source..source + columns * 4]);
+        }
+        self.player.context.reset();
+        self.seed();
+        self.player.push_clips_again();
+    }
+}
+
+impl<'a, C: Context> Player<'a, C> {
     fn new(
-        context: &'a mut RenderContext,
-        resources: &'a mut Resources,
+        context: &'a mut C,
+        resources: &'a mut C::Resources,
         cache: &'a VelloCache,
         transform: Affine,
     ) -> Self {
@@ -1613,7 +1732,6 @@ impl<'a> Player<'a> {
                 pushed: Vec::new(),
             }],
             hidden: 0,
-            canvas: None,
             cpu_only: CpuOnly::default(),
             skip_uncached_images: false,
             skipped_images: Vec::new(),
@@ -1662,6 +1780,23 @@ impl<'a> Player<'a> {
         self.context.push_clip(clip, transform);
     }
 
+    /// Pushes the clips in force on a context that was reset.
+    fn push_clips_again(&mut self) {
+        let saves = std::mem::take(&mut self.saves);
+        for pushed in saves.iter().flat_map(|save| &save.pushed) {
+            if let Pushed::Clip {
+                path,
+                transform,
+                fill,
+                anti_alias,
+            } = pushed
+            {
+                self.push_clip_now(path, *transform, *fill, *anti_alias);
+            }
+        }
+        self.saves = saves;
+    }
+
     /// Whether anything of `path`, in the current space, is seen. What
     /// isn't doesn't go to Vello: it shows nothing.
     fn shows(&self, path: &BezPath) -> bool {
@@ -1692,7 +1827,31 @@ impl<'a> Player<'a> {
             Pushed::Hidden => self.hidden = self.hidden.saturating_sub(1),
             Pushed::Clip { .. } => self.context.pop_clip(),
             Pushed::Layer => self.context.pop_layer(),
+            Pushed::ClippedToPaths {
+                paths,
+                transform,
+                anti_alias,
+            } => {
+                self.keep_in_paths(paths, *transform, *anti_alias);
+                self.context.pop_layer();
+            }
         }
+    }
+
+    /// Takes away what the layer has outside all of `paths`.
+    fn keep_in_paths(&mut self, paths: &[gfx::Path], transform: Affine, anti_alias: bool) {
+        let keep = peniko::BlendMode::new(Mix::Normal, Compose::DestIn);
+        let layer = Layer::default().with_blend_mode(keep);
+        self.context.push_layer(layer, Affine::IDENTITY);
+        for path in paths {
+            self.context.fill(FillDraw {
+                transform,
+                fill_rule: fill_rule(path),
+                aliasing_threshold: threshold(anti_alias),
+                ..FillDraw::new(&bez_path(path), peniko::Color::WHITE)
+            });
+        }
+        self.context.pop_layer();
     }
 
     fn save(&mut self) {
@@ -1717,111 +1876,13 @@ impl<'a> Player<'a> {
         self.visible = save.visible;
     }
 
-    /// Pops what is left, and for a canvas renders over its pixels.
+    /// Pops what is left.
     fn finish(&mut self) {
         while let Some(save) = self.saves.pop() {
             for pushed in save.pushed.iter().rev() {
                 self.pop(pushed);
             }
         }
-        self.render_canvas();
-    }
-
-    /// vello: a scene's blend modes see what is in the scene, not what
-    /// the pixels it is rendered onto have.
-    ///
-    /// Draws the canvas's pixels as they are, first thing on the context:
-    /// what is drawn after blends with them inside the scene, as on
-    /// Skia's canvas over the bitmap (a blend mode that takes away, like
-    /// a clear, needs what it takes from to be there). A copy of them a
-    /// time; Skia draws on the bitmap in place.
-    fn seed_canvas(&mut self) {
-        let (width, height) = self.size();
-        let Some(pixels) = self.canvas.as_deref() else {
-            return;
-        };
-        let pixmap = premultiplied_pixmap(pixels.to_vec(), width, height);
-        let image = pixmap_paint(pixmap);
-        self.context.fill(FillDraw::new(self.visible, &image));
-    }
-
-    /// Renders what was drawn so far (the canvas's pixels first) as the
-    /// canvas's pixels, if this draws on one. Nothing may be pushed on the
-    /// context.
-    fn render_canvas(&mut self) {
-        let (width, height) = self.size();
-        let Some(pixels) = self.canvas.as_deref_mut() else {
-            return;
-        };
-        let Some(target) = PixmapMut::new(width, height, pixels) else {
-            return;
-        };
-        self.context.flush();
-        self.context.render_with(
-            target,
-            self.resources,
-            settings(TargetInit::Clear(peniko::Color::TRANSPARENT)),
-        );
-    }
-
-    /// `pixels` (`size`, premultiplied RGBA8) written over the canvas's
-    /// at `(x, y)` as they are: what was drawn before is rendered first,
-    /// and the clips in force put back for what comes after.
-    fn write_pixels(&mut self, x: u32, y: u32, size: Size, pixels: &[u8]) {
-        if self.canvas.is_none() {
-            skipped("WritePixels: not on a canvas");
-            return;
-        }
-        if self
-            .saves
-            .iter()
-            .any(|save| save.pushed.iter().any(|p| matches!(p, Pushed::Layer)))
-        {
-            skipped("WritePixels: inside a layer");
-            return;
-        }
-        let clips: usize = self
-            .saves
-            .iter()
-            .flat_map(|save| &save.pushed)
-            .filter(|pushed| matches!(pushed, Pushed::Clip { .. }))
-            .count();
-        for _ in 0..clips {
-            self.context.pop_clip();
-        }
-        self.render_canvas();
-        let (width, height) = self.size();
-        if let Some(canvas) = self.canvas.as_deref_mut() {
-            let stride = usize::from(width) * 4;
-            let columns = (size.width as usize).min(usize::from(width).saturating_sub(x as usize));
-            for row in 0..size.height as usize {
-                let target_row = y as usize + row;
-                if target_row >= usize::from(height) || columns == 0 {
-                    break;
-                }
-                let source = row * size.width as usize * 4;
-                let target = target_row * stride + x as usize * 4;
-                canvas[target..target + columns * 4]
-                    .copy_from_slice(&pixels[source..source + columns * 4]);
-            }
-        }
-        self.context.reset();
-        self.seed_canvas();
-        let saves = std::mem::take(&mut self.saves);
-        for save in &saves {
-            for pushed in &save.pushed {
-                if let Pushed::Clip {
-                    path,
-                    transform,
-                    fill,
-                    anti_alias,
-                } = pushed
-                {
-                    self.push_clip_now(path, *transform, *fill, *anti_alias);
-                }
-            }
-        }
-        self.saves = saves;
     }
 
     /// What `flags` (but their blur, which `draw` sees to) draw with;
@@ -1879,6 +1940,12 @@ impl<'a> Player<'a> {
         let local = affine(&tiled.transform);
         let extend = |repeat| if repeat { Extend::Repeat } else { Extend::Pad };
         let gaps = tiled.spacing.width != 0.0 || tiled.spacing.height != 0.0;
+        let one = matches!(tiled.image, ShaderImage::Gradient(_))
+            && !(gaps || tiled.repeat_x || tiled.repeat_y);
+        if !C::ALL && !one {
+            self.cpu_only.patterns = true;
+            return None;
+        }
         let paint = match &tiled.image {
             ShaderImage::Image(data) if !gaps => {
                 let target =
@@ -1913,7 +1980,7 @@ impl<'a> Player<'a> {
                 })
                 .with_transform(local * tile * scale)
             }
-            ShaderImage::Gradient(shader) if !gaps && !tiled.repeat_x && !tiled.repeat_y => {
+            ShaderImage::Gradient(shader) if one => {
                 Paint::from(gradient(shader).multiply_alpha(alpha))
                     .with_transform(local * tile * affine(&shader.transform))
             }
@@ -2045,7 +2112,7 @@ impl<'a> Player<'a> {
     /// `draw`, cut to `clip` (in the current space) if there is one.
     fn within(&mut self, clip: Option<&BezPath>, draw: impl FnOnce(&mut Self)) {
         if let Some(clip) = clip {
-            self.context.push_clip(clip, self.transform);
+            self.context.push_clip(clip.into(), self.transform);
         }
         draw(self);
         if clip.is_some() {
@@ -2129,6 +2196,9 @@ impl<'a> Player<'a> {
         {
             panic!("a test asked this op to fail");
         }
+        if !C::ALL && self.cpu_only.any() {
+            return;
+        }
         let state = matches!(
             op,
             PaintOp::Save
@@ -2149,6 +2219,12 @@ impl<'a> Player<'a> {
         if let Some(sigma) = mask_blur(op) {
             self.draw_blurred(op, sigma);
             return;
+        }
+        if draws_destructively(op) {
+            self.cpu_only.blend_modes = true;
+            if !C::ALL {
+                return;
+            }
         }
         match op {
             PaintOp::Save => self.save(),
@@ -2177,31 +2253,17 @@ impl<'a> Player<'a> {
             PaintOp::ClipPath { path, anti_alias } => {
                 self.push_clip(bez_path(path), fill_rule(path), *anti_alias);
             }
-            // vello: no union of paths. Each is filled into a mask of what
-            // is seen, and what follows is drawn through it. None is an
-            // empty mask, which clips everything away.
+            // vello: no union of paths. What follows is drawn on a layer, and
+            // what of it is outside them all taken away at the end. With no
+            // path, that is everything.
             PaintOp::ClipPaths { paths, anti_alias } => {
-                self.cpu_only.masks = true;
-                let seen = self.visible;
-                let (width, height) = (clamp_ceil(seen.width()), clamp_ceil(seen.height()));
-                let transform = Affine::translate((-seen.x0, -seen.y0)) * self.transform;
-                let anti_alias = *anti_alias;
-                let mask = render_pixmap(self.cache, width, height, transform, |player| {
-                    for path in paths {
-                        player.context.fill(FillDraw {
-                            transform,
-                            fill_rule: fill_rule(path),
-                            aliasing_threshold: threshold(anti_alias),
-                            ..FillDraw::new(&bez_path(path), peniko::Color::WHITE)
-                        });
-                    }
-                });
-                let mask = Mask::new_alpha(&mask);
-                let mask =
-                    MaskRef::new(&mask).with_offset(clamp_round(seen.x0), clamp_round(seen.y0));
-                self.context
-                    .push_layer(Layer::default().with_mask(mask), Affine::IDENTITY);
-                self.top().pushed.push(Pushed::Layer);
+                self.context.push_layer(Layer::default(), Affine::IDENTITY);
+                let clip = Pushed::ClippedToPaths {
+                    paths: paths.clone(),
+                    transform: self.transform,
+                    anti_alias: *anti_alias,
+                };
+                self.top().pushed.push(clip);
             }
             PaintOp::SaveLayerAlpha { bounds, alpha } => {
                 self.save_layer(*bounds, *alpha, None);
@@ -2314,6 +2376,10 @@ impl<'a> Player<'a> {
                 filter,
                 flags,
             } => {
+                if !C::ALL {
+                    self.cpu_only.images = true;
+                    return;
+                }
                 let target = draw_image_mipmap_target(self.transform, *src, *dst, *filter);
                 if self.skip_uncached_images
                     && should_decode_async(image)
@@ -2396,9 +2462,8 @@ impl<'a> Player<'a> {
                 self.context
                     .fill(FillDraw::new(rect(*dst), paint).with_transform(self.transform));
             }
-            PaintOp::WritePixels { x, y, size, pixels } => {
-                self.write_pixels(*x, *y, *size, pixels);
-            }
+            // [`Canvas`] sees to those of its list.
+            PaintOp::WritePixels { .. } => skipped("WritePixels: not on a canvas"),
             // Its ops in its own space, mapped onto `dst` and cut to it;
             // its `SetMatrix`es are relative to that space.
             PaintOp::DrawRecord { record, size, dst } => {
@@ -2552,8 +2617,7 @@ impl<'a> Player<'a> {
             return;
         };
         let slant = gfx::slant(skew);
-        let (font, bitmaps) = self.cache.font(font);
-        self.cpu_only.bitmap_glyphs |= bitmaps;
+        let font = self.cache.font(font);
         let coords = normalized_coords(&font, variations);
         let stroked = matches!(flags.style, PaintStyle::Stroke { .. });
         // vello: draws a glyph exactly where it is put.
@@ -2635,10 +2699,10 @@ impl<'a> Player<'a> {
         embolden: bool,
         glyph_transform: Option<Affine>,
         ink: &'r Ink,
-    ) -> vello_cpu::GlyphRunBuilder<'r> {
+    ) -> glifo::GlyphRunBuilder<'r, C::Glyphs<'r>> {
         let mut run = self
             .context
-            .glyph_run(self.resources, font, &ink.paint, self.transform, None)
+            .glyph_run(self.resources, font, &ink.paint, self.transform)
             .font_size(size)
             .hint(false)
             .normalized_coords(coords);

@@ -447,6 +447,7 @@ STATICS_ALLOWED = {
     ("crates/media_ffmpeg/src/libva.rs", "LIBVA"):
         "where the system's libva has its functions, looked up once: the same in every process, and only the GPU "
         "process looks",
+    ("crates/raster/src/playback_tests/gpu.rs", "GPU"): "the unit tests' turns with the GPU, which they share",
     ("crates/renderer/src/frame_view.rs", "NEXT_DOCUMENT_ID"):
         "the renderer's next document id (thread-local: each renderer's thread its own)",
     ("crates/bindings/src/isolate_state.rs", "INFO_SCOPES"): "tests' counters (thread-local)",

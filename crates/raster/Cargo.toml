@@ -28,10 +28,15 @@ image.workspace = true
 heifer.workspace = true
 jpeg-encoder.workspace = true
 vello_cpu.workspace = true
+vello_gpu.workspace = true
 glifo.workspace = true
 skrifa.workspace = true
 
 [dev-dependencies]
 fdeflate.workspace = true
+# Tiles for the GPU, played on one and held to the CPU's.
+vello_gpu = { workspace = true, features = ["wgpu"] }
+wgpu.workspace = true
+pollster.workspace = true
 # Glyphs' ink as text measures it, checked against what is drawn.
 text.workspace = true

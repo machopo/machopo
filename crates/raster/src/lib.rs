@@ -25,7 +25,9 @@ use compositor_paint::DisplayItemList;
 use gfx::{Color, RectF, Size, Vector2dF};
 
 mod animation;
+mod context;
 mod encode;
+mod gpu;
 mod image_decode;
 mod vello_backend;
 
@@ -277,30 +279,35 @@ impl RasterCache {
 /// state, dropped for the next playback to make anew. What the cache
 /// keeps stays: fonts and images are whole once they are in it.
 fn guarded(cache: &RasterCache, origin: (f32, f32), size: Size, draw: impl FnOnce()) -> bool {
-    let failures = &cache.failures;
-    let draw = || {
-        failures.fail_if_asked();
-        draw();
-    };
-    if !failures.catch.load(Ordering::Relaxed) {
-        draw();
-        return true;
-    }
     // What `draw` can leave half done is the context, dropped below, and
     // the pixels, which the caller sees to.
-    let Err(panic) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(draw)) else {
+    let Err(message) = caught(cache, draw) else {
         return true;
     };
     vello_backend::forget_context();
-    let message = match panic.downcast::<String>() {
+    cache.failures.failed(message, origin, size);
+    false
+}
+
+/// `draw`, or the message it panicked with where panics are caught. What
+/// it left half done is the caller's to see to.
+fn caught<T>(cache: &RasterCache, draw: impl FnOnce() -> T) -> Result<T, String> {
+    let failures = &cache.failures;
+    let draw = || {
+        failures.fail_if_asked();
+        draw()
+    };
+    if !failures.catch.load(Ordering::Relaxed) {
+        return Ok(draw());
+    }
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(draw));
+    result.map_err(|panic| match panic.downcast::<String>() {
         Ok(message) => *message,
         Err(panic) => match panic.downcast::<&'static str>() {
             Ok(message) => (*message).to_owned(),
             Err(_) => "a panic with no message".to_owned(),
         },
-    };
-    failures.failed(message, origin, size);
-    false
+    })
 }
 
 impl std::fmt::Debug for RasterCache {
@@ -313,6 +320,7 @@ impl std::fmt::Debug for RasterCache {
 }
 pub use animation::{AnimationInfo, RepetitionCount, decode_frame_rgba8, image_animation_info};
 pub use encode::{encode_jpeg, encode_png, encode_webp};
+pub use gpu::{GpuRasterLimits, NotRecorded, TileRecorder};
 pub use image_decode::{ResizeFilter, decode_rgba8, image_size, resize_rgba8};
 
 /// A CPU bitmap, RGBA8 premultiplied, `stride == width * 4`.
@@ -372,27 +380,25 @@ pub struct PlaybackParams {
     pub clear_color: Color,
 }
 
-/// What of a playback only a CPU draws: what a renderer that fills on the
-/// GPU (Vello's, which takes no masks and no pictures but textures) could
-/// not have been given. Told by what was drawn, not by the ops: an image
-/// that isn't one, or one in a clip outside the tile, isn't counted.
+/// What of a playback only a CPU draws: images don't go to the GPU process
+/// yet. Told by what was drawn, not by the ops: an image that isn't one, or
+/// one in a clip outside the tile, isn't counted.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct CpuOnly {
     /// An image, or a pattern of one.
     pub images: bool,
-    /// A clip to several paths together.
-    pub masks: bool,
     /// A pattern of a record, or with gaps between its tiles: drawn into a
     /// picture first.
     pub patterns: bool,
-    /// Glyphs of a font that has bitmaps (not that these were).
-    pub bitmap_glyphs: bool,
+    /// A blend mode on a draw that takes away what is there where it draws
+    /// nothing.
+    pub blend_modes: bool,
 }
 
 impl CpuOnly {
     /// Whether anything is.
     pub fn any(&self) -> bool {
-        self.images || self.masks || self.patterns || self.bitmap_glyphs
+        self.images || self.patterns || self.blend_modes
     }
 }
 
