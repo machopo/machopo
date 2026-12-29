@@ -12,8 +12,9 @@ conformance/textures/misc/exif-orientation.html
 # A picture is decoded to 8 bits a color, whatever its file has.
 conformance2/textures/misc/tex-image-10bpc.html
 
-# ANGLE and the driver answer otherwise than the page expects, in Chrome too.
-conformance/extensions/angle-instanced-arrays-out-of-bounds.html
+# ANGLE and the driver answer otherwise than the page expects, in Chrome too. Where
+# ANGLE draws with Metal, the first of them passes in both.
+conformance/extensions/angle-instanced-arrays-out-of-bounds.html ?
 conformance/glsl/misc/shader-with-double-underscore.html
 conformance2/textures/misc/immutable-tex-render-feedback.html
 
