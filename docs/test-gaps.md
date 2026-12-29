@@ -862,6 +862,7 @@
 - `viz_platform` 的 `video_toolbox.rs` 先看系統說的號碼，再看有沒有畫面：不看號碼也看不出，報錯的那幾張系統都沒有給畫面，照樣是錯。
 - `dom` 的 `has_arguments.rs` 的 `has_arguments_in_tree_of` 在 shadow tree 裡改東西時，看 host 是不是已經要整棵重算，是就不問 `:has()`：改成看文件的根也看不出，只是剛加進來的元件在自己的 shadow tree 裡每加一個節點都多問一次。
 - `viz` 的 `webgl.rs` 的 `start` 在 `--webgl=off` 時先離開：不離開也看不出，Linux 上後面看驅動時一樣不收，只差一行 log（macOS 和 Windows 上看得出）。
+- `viz` 的 `webgl.rs` 的 `OnTheGpu` 在 device 不見之後就不再看 GPU 畫完了沒有：一直看也看不出，只是那條 thread 每 1 ms 醒來一次，到那個 device 放掉為止。
 - `dom` 的 `webgl.rs` 的 `remember_webgl` 順便丟掉網頁已經放掉的 context：留著也看不出，它們什麼都聽不到，只是那份清單越來越長。
 - `dom` 的 `webgl.rs` 的 `webgl_drew` 只在上次給頁面看之後第一次畫時記下那個 canvas：每次都記也看不出，記的地方本來就不會重複，只是每個指令多找一次。
 - `gl_angle` 在 Linux 上給記號之後的 `glFlush`：拿掉也看不出，ANGLE 建記號時已經送出了。留著是因為 EGL 的規格要呼叫的人自己送。

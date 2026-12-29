@@ -541,7 +541,7 @@ enum LayerImpl {
 /// `cc::TextureLayerImpl`.
 struct TextureLayerImpl {
     layer: TextureLayer,
-    /// What the frames name the layer's image by, if it has one.
+    /// What the frames name the layer's image by, if it shows one.
     resource: Option<TransferableResource>,
 }
 
@@ -895,13 +895,15 @@ impl LayerTreeHostImpl {
                                 .filter(|_| last.layer.texture == layer.texture),
                             _ => None,
                         };
-                        let resource = |texture: &Texture| TransferableResource {
-                            id: ResourceId(self.resource_ids.get_next()),
-                            size: texture.size,
-                            format: ResourceFormat::Rgba8Premul,
-                            shared_image: SharedImage::from_mailbox(texture.image.mailbox()),
-                        };
-                        let resource = last.or_else(|| layer.texture.as_ref().map(resource));
+                        let resource = last.or_else(|| match &layer.texture {
+                            Some(Texture::Image { image, size }) => Some(TransferableResource {
+                                id: ResourceId(self.resource_ids.get_next()),
+                                size: *size,
+                                format: ResourceFormat::Rgba8Premul,
+                                shared_image: SharedImage::from_mailbox(image.mailbox()),
+                            }),
+                            Some(Texture::Presented(_)) | None => None,
+                        });
                         LayerImpl::Texture(TextureLayerImpl { layer, resource })
                     }
                     Layer::Video(layer) => LayerImpl::Video(layer),
@@ -5187,26 +5189,36 @@ impl Drawing<'_> {
             // `TextureLayerImpl::AppendQuads`: one quad, of the part of the
             // picture that is in the layer's clips.
             LayerImpl::Texture(layer) => {
-                let resource = layer.resource.as_ref()?;
+                let texture = layer.layer.texture.as_ref()?;
                 let bounds = scale_rect(RectF::from_size(layer.layer.bounds), contents_scale);
                 let rect = cut_to(bounds);
                 if rect.intersect(&visible).is_empty() {
                     return None;
                 }
-                let texels = Vector2dF::new(
-                    resource.size.width as f32 / bounds.width,
-                    resource.size.height as f32 / bounds.height,
-                );
-                resources.push(resource.clone());
+                let material = match texture {
+                    Texture::Image { .. } => {
+                        let resource = layer.resource.as_ref()?;
+                        resources.push(resource.clone());
+                        let texels = Vector2dF::new(
+                            resource.size.width as f32 / bounds.width,
+                            resource.size.height as f32 / bounds.height,
+                        );
+                        Material::Texture {
+                            resource_id: resource.id,
+                            tex_coord_rect: scale_rect(rect, texels),
+                            nearest_neighbor: false,
+                        }
+                    }
+                    Texture::Presented(context) => Material::WebGl {
+                        context: *context,
+                        uv_rect: part_of(&bounds, &rect),
+                    },
+                };
                 out.states.push(state(bounds));
                 quads.push(DrawQuad {
                     rect,
                     shared_quad_state: index,
-                    material: Material::Texture {
-                        resource_id: resource.id,
-                        tex_coord_rect: scale_rect(rect, texels),
-                        nearest_neighbor: false,
-                    },
+                    material,
                 });
                 return Some((map_rect(&to_target, rect), clip_rect));
             }
@@ -5907,6 +5919,7 @@ mod tests {
     use compositor_paint::{DisplayItemList, PaintFlags, PaintOp};
     use gfx::{Color, RectF, Size, SizeF, VideoRotation};
     use protocol::viz::{CompositorFrame, LocalSurfaceId, Material};
+    use protocol::webgl::WebGlContextId;
 
     use crate::{
         ClipNode, ClipNodeId, ElementId, LayerId, LayerProperties, LayerTreeHost,
@@ -5959,6 +5972,7 @@ mod tests {
                     Material::Surface { .. } => panic!("no surface"),
                     Material::RenderPass { .. } => panic!("no render pass"),
                     Material::Video { .. } => panic!("no video"),
+                    Material::WebGl { .. } => panic!("no canvas"),
                 }
             }
             background.sort_by(|a, b| a.partial_cmp(b).unwrap());
@@ -8625,12 +8639,14 @@ mod tests {
 
     /// A picture of 30 by 80 that WebGL draws.
     fn webgl_picture(images: &Arc<crate::SharedImages>, number: u64) -> crate::Texture {
-        let context = protocol::webgl::WebGlContextId(3);
-        crate::Texture {
+        let context = WebGlContextId(3);
+        crate::Texture::Image {
             image: images.create_webgl(protocol::webgl::WebGlPictureId { context, number }),
-            size: Size::new(30, 80),
+            size: PICTURE,
         }
     }
+
+    const PICTURE: Size = Size::new(30, 80);
 
     /// Draws `layer` over `page`, at a scale of 2, with `texture` in it.
     fn draw_with_texture(
@@ -8650,12 +8666,15 @@ mod tests {
         host.composite();
     }
 
-    /// `frame`'s quads of `image`, its resource in the frame, where each is drawn, and
+    /// `frame`'s quads of `picture`, its resource in the frame, where each is drawn, and
     /// what part of the picture is there, in its pixels.
     fn textures_in(
         frame: &CompositorFrame,
-        image: &crate::ClientSharedImage,
+        picture: &crate::Texture,
     ) -> Vec<(protocol::viz::TransferableResource, RectF, RectF)> {
+        let crate::Texture::Image { image, .. } = picture else {
+            panic!("{picture:?}");
+        };
         let pass = frame.root_pass().unwrap();
         let mut resources = frame.resource_list.iter();
         let is_its = |resource: &&protocol::viz::TransferableResource| {
@@ -8695,10 +8714,10 @@ mod tests {
             Default::default(),
         );
         let frames = frames.lock().unwrap();
-        let [(resource, at, part)] = &textures_in(&frames[0], &picture.image)[..] else {
+        let [(resource, at, part)] = &textures_in(&frames[0], &picture)[..] else {
             panic!("{:?}", frames[0]);
         };
-        assert_eq!(resource.size, picture.size);
+        assert_eq!(resource.size, PICTURE);
         assert_eq!(*at, RectF::new(20.0, 40.0, 120.0, 80.0));
         assert_eq!(*part, RectF::new(0.0, 0.0, 30.0, 80.0));
         let quads = &frames[0].root_pass().unwrap().quad_list;
@@ -8718,15 +8737,14 @@ mod tests {
             let texture = has_picture.then_some(&picture);
             draw_with_texture(&mut host, &page, layer, texture, Default::default());
             let frames = frames.lock().unwrap();
-            assert!(textures_in(&frames[0], &picture.image).is_empty(), "{what}");
+            assert!(textures_in(&frames[0], &picture).is_empty(), "{what}");
             assert!(!frames[0].root_pass().unwrap().quad_list.is_empty());
         }
     }
 
-    /// Where a clip keeps the layer's axes but not the screen's.
-    #[test]
-    fn a_texture_layer_cut_by_a_clip_in_its_space_shows_that_part() {
-        let page = page_of_dots();
+    /// A texture layer that is turned, and a clip that is turned with it: a quarter to three of
+    /// its width, and the first of its height.
+    fn cut_by_a_clip_in_its_space() -> (crate::TextureLayer, PropertyTrees) {
         let mut trees = PropertyTrees::default();
         trees.transform.push(TransformNode {
             parent: Some(TransformNodeId(0)),
@@ -8743,16 +8761,72 @@ mod tests {
         let mut layer = texture_layer();
         layer.properties.transform = TransformNodeId(1);
         layer.properties.clip = ClipNodeId(1);
+        (layer, trees)
+    }
+
+    /// Where a clip keeps the layer's axes but not the screen's.
+    #[test]
+    fn a_texture_layer_cut_by_a_clip_in_its_space_shows_that_part() {
+        let page = page_of_dots();
+        let (layer, trees) = cut_by_a_clip_in_its_space();
         let images = LayerTreeSettings::default().shared_images;
         let picture = webgl_picture(&images, 1);
         let (mut host, frames) = host_with(images);
         draw_with_texture(&mut host, &page, layer, Some(&picture), trees);
         let frames = frames.lock().unwrap();
-        let [(_, _, part)] = &textures_in(&frames[0], &picture.image)[..] else {
+        let [(_, _, part)] = &textures_in(&frames[0], &picture)[..] else {
             panic!("{:?}", frames[0]);
         };
-        // A quarter to three of its width, and the first of its height.
         assert_eq!(*part, RectF::new(7.5, 0.0, 15.0, 20.0));
+    }
+
+    /// What a context presents is one quad that names it, which all of the picture fills,
+    /// whatever its size, and no resource of the frame's. Another context is damage where the
+    /// layer is, and the same is none.
+    #[test]
+    fn a_texture_layer_shows_what_a_context_presents() {
+        let page = page_of_dots();
+        let (mut host, frames) = host_with(LayerTreeSettings::default().shared_images);
+        let mut draw = |layer: crate::TextureLayer, context: Option<u64>, trees: PropertyTrees| {
+            let texture = context.map(|id| crate::Texture::Presented(WebGlContextId(id)));
+            draw_with_texture(&mut host, &page, layer, texture.as_ref(), trees);
+            let frames = frames.lock().unwrap();
+            let frame = frames.last().unwrap();
+            let pass = frame.root_pass().unwrap();
+            let quads = pass
+                .quad_list
+                .iter()
+                .filter_map(|quad| match quad.material {
+                    Material::WebGl { context, uv_rect } => {
+                        Some((context.0, drawn_at(pass, quad), uv_rect))
+                    }
+                    _ => None,
+                });
+            let quads: Vec<_> = quads.collect();
+            (quads, frame.resource_list.len(), pass.damage_rect)
+        };
+        let trees = PropertyTrees::default;
+        let there = RectF::new(20.0, 40.0, 120.0, 80.0);
+        let whole = RectF::new(0.0, 0.0, 1.0, 1.0);
+        let (none, tiles, _) = draw(texture_layer(), None, trees());
+        assert!(none.is_empty());
+        let drawn = |context| vec![(context, there, whole)];
+        assert_eq!(
+            draw(texture_layer(), Some(1), trees()),
+            (drawn(1), tiles, there)
+        );
+        let (same, _, damage) = draw(texture_layer(), Some(1), trees());
+        assert_eq!(same, drawn(1));
+        assert!(damage.is_empty());
+        let (other, _, damage) = draw(texture_layer(), Some(2), trees());
+        assert_eq!((other, damage), (drawn(2), there));
+
+        let (layer, trees) = cut_by_a_clip_in_its_space();
+        let (cut, ..) = draw(layer, Some(2), trees);
+        let [(2, _, part)] = cut[..] else {
+            panic!("{cut:?}");
+        };
+        assert_eq!(part, RectF::new(0.25, 0.0, 0.5, 0.25));
     }
 
     /// Another picture is damage where the layer is, though nothing else of it changed; the
@@ -8766,7 +8840,7 @@ mod tests {
         let last = |picture: &crate::Texture| {
             let frames = frames.lock().unwrap();
             let frame = frames.last().unwrap();
-            let [(resource, ..)] = &textures_in(frame, &picture.image)[..] else {
+            let [(resource, ..)] = &textures_in(frame, picture)[..] else {
                 panic!("{frame:?}");
             };
             (resource.id, frame.root_pass().unwrap().damage_rect)
@@ -8810,7 +8884,7 @@ mod tests {
         host.composite();
         let frames = frames.lock().unwrap();
         let frame = frames.last().unwrap();
-        assert!(textures_in(frame, &second.image).is_empty());
+        assert!(textures_in(frame, &second).is_empty());
         let damage = frame.root_pass().unwrap().damage_rect;
         assert_eq!(damage, RectF::new(20.0, 40.0, 120.0, 80.0));
     }

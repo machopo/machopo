@@ -672,6 +672,16 @@ pub enum Material {
         stream: VideoStreamId,
         uv_rect: RectF,
     },
+    /// What `context`, one of the client process's, has [presented] last as Viz draws the
+    /// frame, or nothing while there is none: a part of it as a video's is, for the same
+    /// reason. Viz's aggregator replaces it with a `Texture` of that picture, so a
+    /// `DirectRenderer` never sees one.
+    ///
+    /// [presented]: crate::webgl::WebGlMsg::Present
+    WebGl {
+        context: crate::webgl::WebGlContextId,
+        uv_rect: RectF,
+    },
 }
 
 /// `viz::DrawQuad`. `rect` is in its layer's content space, which its
@@ -1276,6 +1286,10 @@ impl CompositorFrame {
                             return Err(InvalidFrameSinkMsg::InvalidSurfaceRange);
                         }
                     }
+                    // One of a context that presented nothing, or that there isn't,
+                    // draws nothing. There may be more of them than contexts: those
+                    // of canvases whose contexts went.
+                    Material::WebGl { .. } => {}
                     // One of a stream Viz has no picture of draws nothing,
                     // as one whose player has sent none yet.
                     Material::Video { .. } => {

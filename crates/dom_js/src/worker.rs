@@ -8,6 +8,7 @@
 //! what runs its tasks are the worker's.
 
 use bindings::V8PerIsolateData;
+use dom::PlaceholderFlush;
 use dom_api::{ClassicScript, ConsoleMessage, EngineSettings, ScriptRunOutcome, WorkerEngine};
 use elise::Persistent;
 
@@ -1161,7 +1162,8 @@ impl WorkerEngine for V8WorkerEngine {
         let state = self.state();
         let layouts = &state.layouts;
         state.dom.mutate(|cx| {
-            dom_api::flush_dirty_placeholders(&dom_api::ApiCx::with_layouts(cx, layouts))
+            let cx = dom_api::ApiCx::with_layouts(cx, layouts);
+            dom_api::flush_dirty_placeholders(&cx, PlaceholderFlush::Frame);
         });
     }
 
@@ -1171,6 +1173,10 @@ impl WorkerEngine for V8WorkerEngine {
 
     fn webgl_news(&mut self) {
         self.state().dom.mutate(|cx| cx.webgl_news());
+    }
+
+    fn is_webgl_behind(&mut self) -> bool {
+        self.state().dom.mutate(|cx| cx.is_webgl_behind())
     }
 
     fn has_animation_frames(&mut self) -> bool {

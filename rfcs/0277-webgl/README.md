@@ -112,7 +112,8 @@ renderer 只記它本來就得記的，其他的問 GPU process（WebKit 的做�
 - **那一層說的是哪個 context，不是第幾張**。WebGL 的 thread 每畫好一張，就換掉那個 context 給人看的那一張，叫 Viz 重畫。
 - **main thread 只在大小或 context 換了時才要做事**，每一張它都不知道，忙著時動畫照樣走。
 - **不和頁面的 frame 對齊**：worker 和 main thread 本來就各跑各的，規範也沒有說要對齊。
-- **worker 跑得比 GPU 快時**，沒畫好的到了兩張就不叫它的 `requestAnimationFrame()`（Chromium 也是兩張）。
+- **worker 跑得比 GPU 快時**，沒畫好的到了兩張就不叫它的 `requestAnimationFrame()`（Chromium 也是兩張）。沒有頁面的 frame 擋著，所以一張要到 GPU 真的畫完才算好，不是指令做完就算。
+- **worker 結束之後，最後一張留在畫面上**：context 收掉，圖還在，直到 canvas 沒了。
 - **main thread 要像素時**（`drawImage(canvas)`、`toDataURL()`、列印），向 GPU process 要那個 context 最新給人看的那一張。
 
 ### context 會不見

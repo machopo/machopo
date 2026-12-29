@@ -152,6 +152,11 @@ impl Context {
         }
     }
 
+    /// What its canvas has, in pixels.
+    pub(super) fn size(&self) -> Size {
+        self.drawing_buffer.size()
+    }
+
     /// What the page drew till now, for Viz to show: none if Viz has lost what it was
     /// drawn on.
     pub(super) fn show(

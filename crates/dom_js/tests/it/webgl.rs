@@ -17,6 +17,7 @@ mod textures;
 mod volumes;
 mod webgl2;
 
+use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -32,17 +33,22 @@ use protocol::webgl::{
 use protocol::{BoundedBigBuffer, BoundedString, BoundedVec};
 use webgl::{
     Answer, Command, Compiled, Created, DrawingBufferAttributes, Gpu, Limits, Linked, Loss,
-    NoContext, Question, UniformKind, Wanted, WebGl2Limits, WebGlPictureId, WebGlVersion,
+    NoContext, Presented, PresentedRows, Question, UniformKind, Wanted, WebGl2Limits,
+    WebGlPictureId, WebGlVersion,
 };
 
 /// What the GPU process was told, and what it answers.
-#[derive(Default)]
+#[derive(Debug, Default)]
 struct Process {
     created: Vec<Wanted>,
     /// Why it makes none.
     refuses: Option<NoContext>,
     /// How many pictures it was to show.
     shown: u64,
+    /// Whether there are too many that it has yet to draw.
+    is_behind: bool,
+    /// What each read of what it presented gives.
+    presented: VecDeque<PresentedRows>,
     told: Vec<String>,
     /// The pixels of what went into textures, and the blocks.
     uploaded: Vec<Vec<u8>>,
@@ -82,8 +88,20 @@ fn unsigned(Data(bytes): Data<'_>) -> Vec<u32> {
     numbers.map(|one| u32::from_ne_bytes(*one)).collect()
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone, Debug, Default)]
 struct Fake(Arc<Mutex<Process>>);
+
+impl Presented for Fake {
+    fn context(&self) -> WebGlContextId {
+        WebGlContextId(1)
+    }
+
+    fn read(&self, from: u32) -> Option<PresentedRows> {
+        let mut process = self.0.lock().unwrap();
+        process.told.push(format!("reads from {from}"));
+        process.presented.pop_front()
+    }
+}
 
 impl Gpu for Fake {
     fn run(&self, batch: BoundedBigBuffer<MAX_BATCH_BYTES>) {
@@ -168,6 +186,20 @@ impl Gpu for Fake {
             context: WebGlContextId(1),
             number,
         })
+    }
+
+    fn present(&self) -> Option<()> {
+        let mut process = self.0.lock().unwrap();
+        process.told.push("presents".into());
+        process.loss.is_none().then_some(())
+    }
+
+    fn presented(&self) -> Arc<dyn Presented> {
+        Arc::new(self.clone())
+    }
+
+    fn is_behind(&self) -> bool {
+        self.0.lock().unwrap().is_behind
     }
 
     fn ask(&self, question: Question) -> Option<Answer> {

@@ -126,6 +126,10 @@ fn integer(gl: &mut Current<'_>, name: u32) -> i32 {
 }
 
 impl DrawingBuffer {
+    pub(super) fn size(&self) -> Size {
+        self.size
+    }
+
     /// For a canvas of `size`, in a context that is `gl`'s and new.
     pub(super) fn new(
         gl: &mut Current<'_>,

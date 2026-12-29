@@ -30,7 +30,7 @@
 | 3g Khronos 的 WebGL 2 測試，沒過的修好或說明 | 完成 | 2026-12-29 |
 | 3h fuzz、文件，整段的檢查 | 完成 | 2026-12-29 |
 | 4a `OffscreenCanvas` 的 context，在 main thread 和 worker 裡：畫、讀回來、`transferToImageBitmap()`、數量的上限、不見和回來 | 完成 | 2026-12-29 |
-| 4b worker 畫的圖到畫面上，main thread 讀得到 | | |
+| 4b worker 畫的圖到畫面上，main thread 讀得到 | 完成 | 2026-12-29 |
 | 4c Khronos 和 WPT 的 `OffscreenCanvas` 測試，沒過的修好或說明 | | |
 | 4d fuzz、文件，整段的檢查 | | |
 | 5 預設打開 | | |
@@ -46,7 +46,7 @@
 | 網頁呼叫的變成對的指令；參數照 WebIDL 轉換；別種的物件是 `TypeError`；綁著的物件 GC 收不走，放掉的會刪掉 | `cargo test -p dom_js --test it webgl::`；`cargo test -p webgl` |
 | 真的 machopo 裡，網頁編 shader、連結、畫三角形，錯誤聽得到；沒有打開時 `getContext` 是 `null`；GPU process 換掉時舊的 context 不見了，之後拿得到新的 | `cargo test -p shell --test it webgl::a_` |
 | 畫的圖在頁面上：不上下顛倒、位置和大小對、`alpha` 和 `premultipliedAlpha` 對、`preserveDrawingBuffer` 留得住、換大小；和 DOM 的改變在同一個 frame；GPU process 換掉之後那裡是空的 | `cargo test -p shell --test it webgl::`；`cargo test -p viz --lib webgl`；`cargo test -p browser --test it webgl::` |
-| 圖還沒畫好時，那個網頁的 frame 等，不叫它畫下一個；別的網頁和瀏覽器的介面照常；畫不出來了就不等 | `cargo test -p viz --lib a_page_waits_for_what_webgl_draws_and_no_other_does`，和 `surface_aggregator`、`begin_frame_source`、`promised_images` 的測試 |
+| 圖還沒畫好時，那個網頁的 frame 等，不叫它畫下一個；別的網頁和瀏覽器的介面照常；畫不出來了就不等 | `cargo test -p viz --lib a_page_waits_for_what_webgl_draws_and_no_other_does`，和 `surface_aggregator`、`begin_frame_source`、`webgl_images` 的測試 |
 | canvas 是自己一層，只有畫過才變，看不到時不送 | `cargo test -p compositor`；`cargo test -p paint --test it layerize::`；`cargo test -p renderer --lib webgl` |
 | 指令寫成位元組再讀回來一樣；不是指令的位元組之後都不讀 | `cargo test -p protocol webgl` |
 | 被接管的 renderer 送的 WebGL 訊息不會讓 GPU process panic；不該有的是壞訊息，建得起來的聽得到結果 | `cargo test -p browser --test it renderer_to_gpu_fuzz::`；`python3 scripts/test.py browser fuzz`（每天的 CI 也跑） |
@@ -54,6 +54,7 @@
 | texture 的像素照網頁的陣列怎麼排的到得了、讀得回來一樣，大的分幾次也是；畫到網頁自己的 framebuffer 時，canvas 照常顯示、換大小，兩邊互不影響；`alpha: false` 的 canvas 沒有 alpha 可以複製；讀到邊界外面的陣列不變 | `cargo test -p viz --lib webgl::textures`；`cargo test -p webgl`；`cargo test -p dom_js --test it webgl::textures`；`cargo test -p shell --test it webgl::a_page_reads` |
 | 網頁要了擴充才用得到它帶來的東西：函式、可以問的數字、texture 的格式、shader 的語法；這台沒有的不說有；畫很多次、一次畫好幾個、vertex array、畫到好幾張、壓縮的 texture 照規範 | `cargo test -p gl_angle --test it extensions::`；`cargo test -p viz --lib webgl::extensions`；`cargo test -p webgl`；`cargo test -p dom_js --test it webgl::extensions` |
 | context 不見時網頁聽得到，攔下來的話之後拿得到新的、自己畫回來：GPU process 換掉、Viz 換 device、同時畫的超過 16 個、網頁自己叫的；建不起來時當場聽到為什麼 | `cargo test -p webgl loss`；`cargo test -p dom_js --test it webgl::loss`；`cargo test -p renderer --lib webgl`；`cargo test -p viz --lib webgl::contexts`；`cargo test -p shell --test it webgl::a_page_draws_again` |
+| worker 用 WebGL 畫的在頁面的 `<canvas>` 上；main thread 忙著時照樣動；網頁讀得到；worker 結束、GPU process 換掉時各是該有的樣子；GPU 忙不過來時 worker 少畫 | `cargo test -p shell --test it webgl::`；`cargo test -p viz --lib webgl`，和 `webgl_images`、`surface_aggregator`、`display`、`thread` 的測試；`cargo test -p renderer --lib webgl`；`cargo test -p dom_js --test it webgl::offscreen` |
 | Khronos 的測試 | `python3 scripts/test.py webgl`；和 `scripts/webgl/expected.txt` 一樣 |
 | 網頁照任何順序、用任何數字呼叫，它的 context 不會不見，旁邊那一頁的圖不變、也沒有錯誤 | `cargo test -p viz --lib webgl::any_commands`；`MACHOPO_TEST_SEED=<頁>` 跑別的 60 頁 |
 
@@ -597,4 +598,45 @@
 
 **測試**：`dom_js`（全部 1,235 個）、`renderer`（479 個）、`dom`、`dom_api`、`webgl`、`viz`、`browser`、`shell` 有關的都過；`shell` 多一個真的跑起來的：網頁有 5 個 context，worker 用 WebGL 2 畫、讀、交出 `ImageBitmap`、再開 4 個把自己的第一個擠掉，網頁的都還在。WPT 的 `html/canvas/offscreen/manual`、`html/canvas/element/manual/imagebitmap`、`workers/semantics` 在清單裡的 53 個測試沒有不該有的結果。
 
-**mutation test**：48 條，都在 overlay 裡跑，47 條抓到，剩的 1 條只差記憶體，寫在 `docs/test-gaps.md`。第一輪沒抓到的補了測試：第二個 context 也要聽到消息、Console 的警告要算在自己的文件上，還有停掉 worker 時真的停掉它的 script（這條原本就沒有東西守著，script 自己等 5 秒結束，測試看不出來）。worker 裡的圖片那條要在 renderer 的 process 裡弄壞才看得到，另外 build 了一次。
+**mutation test**：49 條，都在 overlay 裡跑，48 條抓到，剩的 1 條只差記憶體，寫在 `docs/test-gaps.md`。第一輪沒抓到的補了測試：第二個 context 也要聽到消息、Console 的警告要算在自己的文件上，還有停掉 worker 時真的停掉它的 script（這條原本就沒有東西守著，script 自己等 5 秒結束，測試看不出來）。worker 裡的圖片那條要在 renderer 的 process 裡弄壞才看得到，另外 build 了一次。
+
+### 4b（2026-12-29，同一台）
+
+**做了什麼**：`transferControlToOffscreen()` 來的 canvas，WebGL 畫的圖直接到 Viz（「已決定的事項」第 13 條）。在 main thread 上畫的 `OffscreenCanvas` 也走同一條路。`drawImage()`、`toDataURL()` 讀那個 `<canvas>` 時，拿到 GPU process 裡最新的一張。
+
+**和原本想的不一樣的**：
+
+- **一張要到 GPU 畫完才算不在路上**。原本和頁面的 canvas 一樣，指令做完就算；但頁面的有 frame 擋著，worker 的沒有，GPU 慢的時候沒畫的會越積越多。代價是 GPU 還在畫的時候，`WebGL` 那條 thread 每 1 ms 看一次畫完了沒有。
+- **看得到、讀得到的那一張不跟著 worker 走**：worker 停掉之後 `<canvas>` 上還是最後一張，所以 context 收掉、圖留著，直到 `<canvas>` 沒了。留著的也算在 32 個裡，不夠時先收它們。
+- **停掉 worker 時，它的 context 不再算「不見了」**（4a 是這樣做的）：不見了的話，畫面上那一張也會沒有。改成 worker 自己不能再等、不能再畫，別人照樣讀得到。
+
+**查證**：4a 說 Chrome 沒有全部加起來的上限，那時沒有看原始碼。這次看了：Blink 的清單是每個 thread 一份（`webgl_rendering_context_base.cc` 的 `ActiveContexts()`），GPU process 建 context 時也不數有幾個（`gpu_channel.cc` 的 `CreateCommandBuffer`），所以沒有錯。
+
+**量**（release，800 × 600 的 canvas，每個 frame 畫滿一次，shader 一次比一次重；看抓下來的視窗上是多久以前畫的）：
+
+| shader 的迴圈 | 在哪裡畫 | 每秒幾次 `requestAnimationFrame` | 畫面上的是多久以前的（中位數，ms） | GPU process 用的 GPU 記憶體（MiB） |
+| --- | --- | --- | --- | --- |
+| 1 | worker | 59.8 | 16 | 585 |
+| 1 | 頁面 | 59.9 | 16 | 583 |
+| 12,000 | worker | 60.1 | 25 | 590 |
+| 12,000 | 頁面 | 60.0 | 25 | 595 |
+| 20,000 | worker | 47.1 | 48 | 605 |
+| 20,000 | 頁面 | 45.2 | 65 | 738 |
+| 40,000 | worker | 24.9 | 88 | 605 |
+| 40,000 | 頁面 | 22.4 | 125 | 735 |
+| 100,000 | worker | 10.3 | 205 | 605 |
+| 100,000 | 頁面 | 7.5 | 293 | 732 |
+
+GPU 忙得過來時一樣；忙不過來時，worker 的比頁面自己畫的還新、用的記憶體也少，所以不用再多一道控制（Viz 還沒畫上一張時也不叫 worker 畫）。
+
+**測試**：`viz`（436 個，WebGL 的也用 lavapipe）、`compositor`、`renderer`、`webgl`、`dom`、`dom_api`、`dom_js`、`protocol`、`canvas`、`gl_angle` 全部，`browser` 和 `shell` 有關 canvas、影片、GPU process 的都過。`shell` 多三個真的跑起來的：worker 畫的在頁面上、讀得到、停掉之後還在；網頁的 script 被一個同步的 request 卡住時照樣動；GPU process 換掉後 worker 拿得到新的 context、又畫得出來。WPT 的 `html/canvas/offscreen/manual`、`html/canvas/offscreen/canvas-host`、`html/canvas/element/manual/imagebitmap`、`workers/semantics` 在清單裡的 123 個測試沒有不該有的結果。
+
+**mutation test**：90 條，一次編進去，第一輪抓到 81 條。其他的：
+
+| 沒抓到的 | 怎麼處理 |
+| --- | --- |
+| 從上面數的圖，讀的時候上下顛倒、一直從第一列讀 | 測試本來就有，那一輪漏跑；補跑時都抓到 |
+| 讀回來的圖沒有說是 `display-p3` 的；worker 結束之後 context 沒有收掉；一個 context 只剩畫面上那一張時，等位置的沒有聽到 | 補了測試，都抓到了 |
+| 不見了的 context 還說它做完了多少；GPU 畫完了之後再看一次 | 多的檢查，拿掉 |
+| worker 的 frame 結束時不把圖交出去 | 要弄壞真的 renderer process 才看得到，另外 build 了一次：`shell` 的三個測試失敗 |
+| device 不見之後還一直看 GPU 畫完了沒有 | 等價，記在 `docs/test-gaps.md` |

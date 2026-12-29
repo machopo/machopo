@@ -159,14 +159,15 @@ const MAX_VIDEOS_WAITING_FOR_RENDERER: usize = 600;
 
 /// The most bytes that wait at the GPU process's end for a renderer: its
 /// messages are small, but for a picture's samples, which a renderer has one of on
-/// the way, and what a WebGL context answers, one for each at most; and a renderer
-/// that doesn't read them isn't the GPU process's to keep them for, as a channel's
-/// ends do by default ([`MAX_QUEUED_BYTES`]).
+/// the way, and what a WebGL context answers, one for each at most, and as
+/// many rows of what it presented; and a renderer that doesn't read them
+/// isn't the GPU process's to keep them for, as a channel's ends do by
+/// default ([`MAX_QUEUED_BYTES`]).
 pub const TO_RENDERER_QUEUE_LIMIT: usize = MAX_WAITING_FOR_RENDERER
     * (HEADER_LEN + TO_RENDERER_LEN)
     + MAX_VIDEOS_WAITING_FOR_RENDERER * (HEADER_LEN + ToClient::MAX_WIRE_LEN)
     + (HEADER_LEN + PictureSamples::MAX_WIRE_LEN)
-    + MAX_CONTEXTS * (HEADER_LEN + FromWebGl::MAX_WIRE_LEN);
+    + 2 * MAX_CONTEXTS * (HEADER_LEN + FromWebGl::MAX_WIRE_LEN);
 
 /// How the GPU process's end of a renderer's channel is made (`gpu`), and
 /// the renderer's, which writes the regions; what the GPU process sends a

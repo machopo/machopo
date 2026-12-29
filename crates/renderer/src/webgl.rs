@@ -16,8 +16,8 @@ use protocol::BoundedBigBuffer;
 use protocol::control_channel::SendError;
 use protocol::frame_sink_channel::VizChannel;
 use protocol::webgl::{
-    Answer, Created, FromWebGl, MAX_BATCH_BYTES, MAX_BYTES_ON_THE_WAY, MAX_CONTEXTS, Question,
-    SHOWN_ON_THE_WAY, ToWebGl, WebGlClientMsg, WebGlContextId, WebGlMsg, WebGlPictureId,
+    Answer, Created, FromWebGl, MAX_BATCH_BYTES, MAX_BYTES_ON_THE_WAY, MAX_CONTEXTS, PresentedRows,
+    Question, SHOWN_ON_THE_WAY, ToWebGl, WebGlClientMsg, WebGlContextId, WebGlMsg, WebGlPictureId,
     on_the_way,
 };
 pub use webgl::{Loss, NoContext, Wanted};
@@ -29,6 +29,10 @@ const MAX_ACTIVE: usize = 16;
 
 /// How many of a worker do (Blink's `kMaxGLActiveContextsOnWorker`, and WebKit's).
 const MAX_ACTIVE_IN_WORKER: usize = 4;
+
+/// So much is on the way at least while two pictures are that were presented: who draws skips a
+/// frame then, as Chromium's `CanvasResourceDispatcher` does (`kMaxPendingCompositorFrames`).
+const IS_BEHIND: usize = 2 * SHOWN_ON_THE_WAY;
 
 const _: () = assert!(
     MAX_ACTIVE + MAX_ACTIVE_IN_WORKER < MAX_CONTEXTS,
@@ -169,7 +173,7 @@ impl WebGlOfThread {
         match context.wait_for_answer(create) {
             Some(Answer::Created(created)) => Ok((context, *created)),
             other => {
-                tracing::warn!(context = ?context.context.id, ?other, "it wasn't made");
+                tracing::warn!(context = ?context.opened, ?other, "it wasn't made");
                 Err(NoContext::Failed)
             }
         }
@@ -191,7 +195,8 @@ pub struct Waits {
 }
 
 impl Waits {
-    /// The thread waits no more, as all its contexts are lost.
+    /// The thread waits no more, and its contexts do nothing more for it: as if they were
+    /// lost, though what they presented stays.
     pub fn end(&self) {
         let state = self.all.state();
         self.thread.is_ended.store(true, Ordering::Relaxed);
@@ -199,7 +204,8 @@ impl Waits {
         let contexts: Vec<_> = state.contexts.values().filter(its).cloned().collect();
         drop(state);
         for context in contexts {
-            context.lose(Loss::Gpu);
+            context.state().is_ended = true;
+            context.changed.notify_all();
         }
     }
 }
@@ -211,8 +217,8 @@ impl InProcess {
 
     /// Another one of `thread` at the other end of channel `channel`, which has yet to be
     /// told; if there may be one more there. It `may_take_place` of the thread's that wasn't
-    /// used for longest, which is lost at once. Else the thread has news once there may be
-    /// room.
+    /// used for longest, which is lost at once; or, if there are too many of all threads, of
+    /// one that nobody draws with any more. Else the thread has news once there may be room.
     fn add(
         self: &Arc<Self>,
         channel: u64,
@@ -226,21 +232,31 @@ impl InProcess {
         let there = |context: &&Arc<Context>| context.channel == channel;
         let of_channel = state.contexts.values().filter(there);
         let count = of_channel.clone().count();
-        let active: Vec<_> = of_channel
-            .filter(|context| Arc::ptr_eq(&context.thread, thread))
-            .filter(|context| context.state().loss.is_none())
-            .collect();
-        let gives_way = if active.len() < thread.most {
+        let (mut active, mut finished) = (Vec::new(), Vec::new());
+        for context in of_channel {
+            let State {
+                loss, is_finished, ..
+            } = *context.state();
+            if is_finished {
+                finished.push(context);
+            } else if loss.is_none() && Arc::ptr_eq(&context.thread, thread) {
+                active.push(context);
+            }
+        }
+        let are_too_many = active.len() >= thread.most;
+        let has_place = !are_too_many && count < MAX_CONTEXTS;
+        let gives_way = if has_place {
             None
         } else {
-            let used_at = |context: &&&Arc<Context>| context.used_at.load(Ordering::Relaxed);
-            active.iter().min_by_key(used_at).map(|last| last.id)
+            let could = if are_too_many { active } else { finished };
+            let used_at = |context: &&Arc<Context>| context.used_at.load(Ordering::Relaxed);
+            let last = could
+                .into_iter()
+                .filter(|_| may_take_place)
+                .min_by_key(used_at);
+            last.map(|last| last.id)
         };
-        let has_room = match gives_way {
-            Some(_) => may_take_place,
-            None => count < MAX_CONTEXTS,
-        };
-        if !has_room {
+        if !has_place && gives_way.is_none() {
             let is_it = |other: &Arc<Thread>| Arc::ptr_eq(other, thread);
             if !state.waiting.iter().any(is_it) {
                 state.waiting.push(Arc::clone(thread));
@@ -266,11 +282,20 @@ impl InProcess {
             // Before there is another in its place, as the GPU process counts them.
             context.close(&*self.channel);
         }
+        let all = Arc::clone(self);
         Some(WebGlContext {
-            all: Arc::clone(self),
-            context,
+            opened: Arc::new(Opened { all, context }),
             shown: AtomicSequenceNumber::default(),
         })
+    }
+
+    /// There may be room for one more: whoever there was none for hears.
+    fn has_room(&self, mut state: MutexGuard<'_, ProcessState>) {
+        let waiting = std::mem::take(&mut state.waiting);
+        drop(state);
+        for thread in waiting {
+            (thread.news)();
+        }
     }
 }
 
@@ -282,7 +307,8 @@ struct Context {
     /// When it was last sent something, or asked, by the process's `used`.
     used_at: AtomicU64,
     state: Mutex<State>,
-    /// There is more room, an answer, or it is lost.
+    /// There is more room, an answer, what it presented, or it is lost: whoever draws waits,
+    /// and whoever reads.
     changed: Condvar,
     /// Nothing is sent after that. Held while something is, so that there is nothing after
     /// that by another thread: by those that draw, never by the IO thread.
@@ -296,7 +322,12 @@ struct State {
     /// What was sent that the GPU process hasn't said it is done with.
     on_the_way: usize,
     asked: Asked,
+    read: Read,
     loss: Option<Loss>,
+    /// The thread that draws with it is to end, and waits no more.
+    is_ended: bool,
+    /// Nobody draws with it any more, but somebody has what it presented.
+    is_finished: bool,
 }
 
 #[derive(Default)]
@@ -306,6 +337,16 @@ enum Asked {
     /// Whoever draws waits for the answer.
     Waits,
     Answered(Answer),
+}
+
+/// As [`Asked`], of what it presented: the page's thread waits for that, which isn't always
+/// the one that draws.
+#[derive(Default)]
+enum Read {
+    #[default]
+    Nothing,
+    Waits,
+    Told(Option<PresentedRows>),
 }
 
 impl Context {
@@ -322,14 +363,14 @@ impl Context {
             }
             // One to nothing that was asked is forgotten with the next question.
             WebGlClientMsg::Answer(answer) => state.asked = Asked::Answered(answer),
+            WebGlClientMsg::Presented(rows) => state.read = Read::Told(rows),
             WebGlClientMsg::Lost => {
                 drop(state);
                 return self.lose(Loss::Gpu);
             }
         }
         drop(state);
-        // Only whoever draws waits: one thread.
-        self.changed.notify_one();
+        self.changed.notify_all();
     }
 
     /// It draws nothing any more, which whoever draws hears, whether it waits or not.
@@ -340,7 +381,7 @@ impl Context {
         }
         state.loss = Some(loss);
         drop(state);
-        self.changed.notify_one();
+        self.changed.notify_all();
         (self.thread.news)();
     }
 
@@ -368,21 +409,97 @@ impl Context {
         }
     }
 
-    /// Waits as long as `needs_more` says so of its state, or it is lost: none then.
+    /// Whoever draws waits as long as `needs_more` says so of its state, till it is lost or
+    /// the thread is to end: none then.
     fn wait(&self, needs_more: impl Fn(&State) -> bool) -> Option<MutexGuard<'_, State>> {
+        self.wait_unless(|state| state.is_lost(), needs_more)
+    }
+
+    /// Waits as long as `needs_more` says so of its state, or `is_over`: none then.
+    fn wait_unless(
+        &self,
+        is_over: impl Fn(&State) -> bool,
+        needs_more: impl Fn(&State) -> bool,
+    ) -> Option<MutexGuard<'_, State>> {
         let state = self.state();
-        let waits = |state: &mut State| state.loss.is_none() && needs_more(state);
+        let waits = |state: &mut State| !is_over(state) && needs_more(state);
         let waited = self.changed.wait_while(state, waits);
         let state = waited.unwrap_or_else(PoisonError::into_inner);
-        state.loss.is_none().then_some(state)
+        (!is_over(&state)).then_some(state)
+    }
+}
+
+impl State {
+    /// Whether it is for whoever draws.
+    fn is_lost(&self) -> bool {
+        self.loss.is_some() || self.is_ended
+    }
+}
+
+/// One that the GPU process has till this is dropped.
+struct Opened {
+    all: Arc<InProcess>,
+    context: Arc<Context>,
+}
+
+impl Opened {
+    fn tell(&self, msg: WebGlMsg) {
+        let time = self.all.used.get_next();
+        self.context.used_at.store(time, Ordering::Relaxed);
+        self.context.send(&*self.all.channel, msg);
+    }
+}
+
+impl std::fmt::Debug for Opened {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.context.id.fmt(f)
+    }
+}
+
+impl webgl::Presented for Opened {
+    fn context(&self) -> WebGlContextId {
+        self.context.id
+    }
+
+    fn read(&self, from: u32) -> Option<PresentedRows> {
+        let _span = trace_event::trace_event!("WebGl::ReadPresented");
+        let is_lost = |state: &State| state.loss.is_some();
+        {
+            let mut state = self.context.state();
+            if is_lost(&state) {
+                return None;
+            }
+            // Only the main thread has canvases that another draws on.
+            state.read = Read::Waits;
+        }
+        self.tell(WebGlMsg::ReadPresented { from });
+        let waits = |state: &State| matches!(state.read, Read::Waits);
+        let mut state = self.context.wait_unless(is_lost, waits)?;
+        match std::mem::take(&mut state.read) {
+            Read::Told(rows) => rows,
+            // It was waited for.
+            Read::Nothing | Read::Waits => None,
+        }
+    }
+}
+
+impl Drop for Opened {
+    fn drop(&mut self) {
+        // Before there may be another in its place.
+        self.context.close(&*self.all.channel);
+        let mut state = self.all.state();
+        // Another may have its place already.
+        if state.contexts.remove(&self.context.id).is_some() {
+            self.all.has_room(state);
+        }
     }
 }
 
 /// One of the contexts, for whoever draws with it. The GPU process has none any more once
-/// this is dropped.
+/// this is dropped, unless somebody has what it presented.
 pub struct WebGlContext {
-    all: Arc<InProcess>,
-    context: Arc<Context>,
+    // The page's thread has it as well once it is on a canvas there.
+    opened: Arc<Opened>,
     /// Its pictures' numbers.
     shown: AtomicSequenceNumber<u64>,
 }
@@ -390,14 +507,15 @@ pub struct WebGlContext {
 impl WebGlContext {
     /// Why it draws nothing any more, and never will, once that is so.
     pub fn loss(&self) -> Option<Loss> {
-        self.context.state().loss
+        let state = self.opened.context.state();
+        state.loss.or(state.is_ended.then_some(Loss::Gpu))
     }
 
     /// Has it do what `batch` says ([`protocol::webgl::push`] writes it), after what it
     /// was sent before. If too much is on the way, this waits till there is room.
     pub fn run(&self, batch: BoundedBigBuffer<MAX_BATCH_BYTES>) {
         if self.waits_for_room(on_the_way(batch.len())) {
-            self.tell(WebGlMsg::Commands(batch));
+            self.opened.tell(WebGlMsg::Commands(batch));
         }
     }
 
@@ -409,18 +527,31 @@ impl WebGlContext {
             return None;
         }
         let number = self.shown.get_next();
-        self.tell(WebGlMsg::Show(number));
+        self.opened.tell(WebGlMsg::Show(number));
         Some(WebGlPictureId {
-            context: self.context.id,
+            context: self.opened.context.id,
             number,
         })
+    }
+
+    /// Has it present what it drew till now, wherever its canvas is on the screen, once that
+    /// is drawn: it isn't waited for, but those before it may be, if the GPU has too many yet
+    /// to draw. None if the context is lost.
+    pub fn present(&self) -> Option<()> {
+        self.waits_for_room(SHOWN_ON_THE_WAY)
+            .then(|| self.opened.tell(WebGlMsg::Present))
+    }
+
+    /// Whether the GPU has yet to draw what two pictures count for, or more.
+    pub fn is_behind(&self) -> bool {
+        self.opened.context.state().on_the_way >= IS_BEHIND
     }
 
     /// Waits till `bytes` more may be on the way, and counts them. Not if it is lost.
     fn waits_for_room(&self, bytes: usize) -> bool {
         let has_no_room =
             |state: &State| state.on_the_way.saturating_add(bytes) > MAX_BYTES_ON_THE_WAY;
-        let Some(mut state) = self.context.wait(has_no_room) else {
+        let Some(mut state) = self.opened.context.wait(has_no_room) else {
             return false;
         };
         state.on_the_way = state.on_the_way.saturating_add(bytes);
@@ -433,21 +564,16 @@ impl WebGlContext {
     }
 
     fn wait_for_answer(&self, question: WebGlMsg) -> Option<Answer> {
-        self.context.state().asked = Asked::Waits;
-        self.tell(question);
+        let Opened { context, .. } = &*self.opened;
+        context.state().asked = Asked::Waits;
+        self.opened.tell(question);
         let waits = |state: &State| matches!(state.asked, Asked::Waits);
-        let mut state = self.context.wait(waits)?;
+        let mut state = context.wait(waits)?;
         match std::mem::take(&mut state.asked) {
             Asked::Answered(answer) => Some(answer),
             // It was waited for.
             Asked::Nothing | Asked::Waits => None,
         }
-    }
-
-    fn tell(&self, msg: WebGlMsg) {
-        let time = self.all.used.get_next();
-        self.context.used_at.store(time, Ordering::Relaxed);
-        self.context.send(&*self.all.channel, msg);
     }
 }
 
@@ -458,6 +584,18 @@ impl webgl::Gpu for WebGlContext {
 
     fn show(&self) -> Option<WebGlPictureId> {
         Self::show(self)
+    }
+
+    fn present(&self) -> Option<()> {
+        Self::present(self)
+    }
+
+    fn presented(&self) -> Arc<dyn webgl::Presented> {
+        Arc::clone(&self.opened) as Arc<dyn webgl::Presented>
+    }
+
+    fn is_behind(&self) -> bool {
+        Self::is_behind(self)
     }
 
     fn ask(&self, question: Question) -> Option<Answer> {
@@ -471,18 +609,14 @@ impl webgl::Gpu for WebGlContext {
 
 impl Drop for WebGlContext {
     fn drop(&mut self) {
-        // Before there may be another in its place.
-        self.context.close(&*self.all.channel);
-        let mut state = self.all.state();
-        if state.contexts.remove(&self.context.id).is_none() {
-            // Another has its place already.
+        if Arc::strong_count(&self.opened) == 1 {
+            // It goes: nobody has what it presented, and only this could give it.
             return;
         }
-        let waiting = std::mem::take(&mut state.waiting);
-        drop(state);
-        for thread in waiting {
-            (thread.news)();
-        }
+        let Opened { all, context } = &*self.opened;
+        self.opened.tell(WebGlMsg::Finish);
+        context.state().is_finished = true;
+        all.has_room(all.state());
     }
 }
 
@@ -642,7 +776,7 @@ mod tests {
     fn a_context_is_asked_and_hears_its_own_answer() {
         let gpu = Gpu::new();
         let (one, other) = (gpu.create(), gpu.create());
-        let [id, others] = [&one, &other].map(|context| context.context.id);
+        let [id, others] = [&one, &other].map(|context| context.opened.context.id);
         assert_ne!(id, others);
         // What wasn't asked for is no answer to what is asked next.
         gpu.answers(id, Answer::Error(1));
@@ -690,7 +824,7 @@ mod tests {
     fn who_sends_more_than_there_is_room_for_waits() {
         let gpu = Gpu::new();
         let context = gpu.create();
-        let id = context.context.id;
+        let id = context.opened.context.id;
         let half = MAX_BYTES_ON_THE_WAY / 2;
         let lengths = [half, half - 100, 100, 64];
         std::thread::scope(|scope| {
@@ -726,7 +860,7 @@ mod tests {
     fn pictures_are_shown_as_they_are_asked_for() {
         let gpu = Gpu::new();
         let context = gpu.create();
-        let id = context.context.id;
+        let id = context.opened.context.id;
         let shown = |number| {
             let picture = WebGlPictureId {
                 context: id,
@@ -760,6 +894,165 @@ mod tests {
         assert!(gpu.sent.try_recv().is_err());
     }
 
+    /// What is presented is on the way till the GPU has drawn it: who draws hears when it is
+    /// behind, and waits if it goes on all the same.
+    #[test]
+    fn who_presents_hears_that_the_gpu_is_behind() {
+        let gpu = Gpu::new();
+        let context = gpu.create();
+        let id = context.opened.context.id;
+        let of_one = SHOWN_ON_THE_WAY.try_into().unwrap();
+        let is_drawn = || gpu.says(id, WebGlClientMsg::Taken { bytes: of_one });
+        let mut was_behind = Vec::new();
+        for _ in 0..4 {
+            was_behind.push(context.is_behind());
+            assert_eq!(context.present(), Some(()));
+            assert_eq!(gpu.next().msg, WebGlMsg::Present);
+        }
+        assert_eq!(was_behind, [false, false, true, true]);
+        std::thread::scope(|scope| {
+            let presents = scope.spawn(|| context.present());
+            let none = gpu.sent.recv_timeout(Duration::from_millis(20));
+            assert!(none.is_err() && !presents.is_finished());
+            is_drawn();
+            assert_eq!(gpu.next().msg, WebGlMsg::Present);
+            assert_eq!(presents.join().unwrap(), Some(()));
+        });
+        is_drawn();
+        is_drawn();
+        assert!(context.is_behind());
+        is_drawn();
+        assert!(!context.is_behind());
+        gpu.says(id, WebGlClientMsg::Lost);
+        assert_eq!(context.present(), None);
+        assert!(gpu.sent.try_recv().is_err());
+    }
+
+    /// Whoever has the canvas reads what is on it, whatever the one that draws waits for: also
+    /// once that has ended, or nobody draws any more. It is there till both have let go.
+    #[test]
+    fn what_is_presented_is_there_for_who_has_the_canvas() {
+        let gpu = Gpu::new();
+        let worker = gpu.contexts.of_worker(no_news());
+        let context = gpu.create_of(&worker);
+        let id = context.opened.context.id;
+        let presented = webgl::Gpu::presented(&context);
+        assert_eq!(presented.context(), id);
+        let rows = |byte| PresentedRows {
+            size: SIZE,
+            is_premultiplied: true,
+            color_space: gfx::PredefinedColorSpace::Srgb,
+            bytes: BoundedBigBuffer::try_new(vec![byte; 16]).unwrap(),
+        };
+        let reads = |from, told: Option<PresentedRows>| {
+            let read = gpu.answering(
+                || presented.read(from),
+                |asked| {
+                    let msg = WebGlMsg::ReadPresented { from };
+                    assert_eq!((asked.context, asked.msg), (id, msg));
+                    gpu.says(id, WebGlClientMsg::Presented(told.clone()));
+                },
+            );
+            assert_eq!(read, told);
+        };
+        reads(0, Some(rows(1)));
+        reads(2, None);
+        // Each hears what it waits for.
+        std::thread::scope(|scope| {
+            let asks = scope.spawn(|| context.ask(Question::Error));
+            assert_eq!(gpu.next().msg, WebGlMsg::Ask(Question::Error));
+            reads(0, Some(rows(2)));
+            assert!(!asks.is_finished());
+            let read = scope.spawn(|| presented.read(1));
+            assert_eq!(gpu.next().msg, WebGlMsg::ReadPresented { from: 1 });
+            // The worker is to end: what it presented stays.
+            worker.waits().end();
+            assert_eq!(asks.join().unwrap(), None);
+            assert!(!read.is_finished());
+            gpu.says(id, WebGlClientMsg::Presented(Some(rows(3))));
+            assert_eq!(read.join().unwrap(), Some(rows(3)));
+        });
+        assert_eq!((context.loss(), context.present()), (Some(Loss::Gpu), None));
+        drop(context);
+        assert_eq!(gpu.next().msg, WebGlMsg::Finish);
+        reads(0, Some(rows(4)));
+        gpu.says(id, WebGlClientMsg::Lost);
+        assert_eq!(presented.read(0), None);
+        drop(presented);
+        assert_eq!(gpu.next().msg, WebGlMsg::Close);
+        assert!(gpu.contexts.0.state().contexts.is_empty());
+
+        // The other way round.
+        let context = gpu.create();
+        drop(webgl::Gpu::presented(&context));
+        assert!(gpu.sent.try_recv().is_err());
+        drop(context);
+        assert_eq!(gpu.next().msg, WebGlMsg::Close);
+        assert!(gpu.sent.try_recv().is_err());
+    }
+
+    /// One that nobody draws with counts for no thread, and gives way when there are too many
+    /// of all.
+    #[test]
+    fn what_was_left_on_a_canvas_gives_way() {
+        let gpu = Gpu::new();
+        let left = |_| {
+            let context = gpu.create();
+            let presented = webgl::Gpu::presented(&context);
+            drop(context);
+            assert_eq!(gpu.next().msg, WebGlMsg::Finish);
+            presented
+        };
+        let mut all: Vec<_> = (0..MAX_CONTEXTS - 1).map(left).collect();
+        let context = gpu.create();
+        // Whoever looks at one uses it.
+        let read = gpu.answering(
+            || all[0].read(0),
+            |asked| gpu.says(asked.context, WebGlClientMsg::Presented(None)),
+        );
+        assert_eq!(read, None);
+        let polite = Wanted {
+            may_take_place: false,
+            ..WANTED
+        };
+        assert_eq!(gpu.main.create(polite).err(), Some(NoContext::Failed));
+        assert!(gpu.sent.try_recv().is_err());
+        let another = gpu.create();
+        let is_there = |id| gpu.contexts.0.state().contexts.contains_key(&id);
+        let gone: Vec<_> = all.iter().map(|one| !is_there(one.context())).collect();
+        assert_eq!(gone.iter().position(|is_gone| *is_gone), Some(1));
+        assert_eq!(gone.iter().filter(|is_gone| **is_gone).count(), 1);
+        assert_eq!((context.loss(), another.loss()), (None, None));
+        assert_eq!(all[1].read(0), None);
+        all.remove(1);
+        assert!(gpu.sent.try_recv().is_err(), "it was closed");
+        assert!(is_there(another.opened.context.id), "in its place");
+    }
+
+    /// Nor does it take the place of one that draws.
+    #[test]
+    fn there_is_room_for_one_more_once_one_is_only_left_on_a_canvas() {
+        let gpu = Gpu::new();
+        let (news, heard) = unbounded();
+        let news = Arc::new(move || news.send(()).unwrap());
+        let worker = gpu.contexts.of_worker(news);
+        let mut all: Vec<_> = (0..MAX_ACTIVE_IN_WORKER)
+            .map(|_| gpu.create_of(&worker))
+            .collect();
+        let polite = Wanted {
+            may_take_place: false,
+            ..WANTED
+        };
+        assert_eq!(worker.create(polite).err(), Some(NoContext::Failed));
+        let _presented = webgl::Gpu::presented(&all[0]);
+        assert!(heard.try_recv().is_err());
+        all.remove(0);
+        heard.try_recv().unwrap();
+        assert_eq!(gpu.next().msg, WebGlMsg::Finish);
+        gpu.create_of(&worker);
+        assert!(all.iter().all(|context| context.loss().is_none()));
+    }
+
     #[test]
     fn contexts_go_with_their_gpu_process() {
         let gpu = Gpu::new();
@@ -782,7 +1075,7 @@ mod tests {
         assert_eq!(context.loss(), Some(Loss::Gpu));
         // Of the next one's, it is none.
         let context = gpu.contexts.0.add(2, true, &gpu.main.thread).unwrap();
-        gpu.says(context.context.id, WebGlClientMsg::Lost);
+        gpu.says(context.opened.context.id, WebGlClientMsg::Lost);
         assert_eq!(context.loss(), None);
         *gpu.channel.lock().unwrap() = None;
         let none = gpu.main.create(WANTED);
@@ -801,7 +1094,7 @@ mod tests {
         contexts[2].show();
         let ask = || contexts[1].ask(Question::Error);
         gpu.answering(ask, |_| {
-            gpu.says(contexts[1].context.id, WebGlClientMsg::Lost);
+            gpu.says(contexts[1].opened.context.id, WebGlClientMsg::Lost);
         });
         assert_eq!(gpu.sent.try_iter().count(), 2);
         // One that is lost has no place.
@@ -810,7 +1103,7 @@ mod tests {
         let made = gpu.answering(
             || gpu.main.create(WANTED).unwrap(),
             |closed| {
-                let id = contexts[3].context.id;
+                let id = contexts[3].opened.context.id;
                 assert_eq!((closed.context, closed.msg), (id, WebGlMsg::Close));
                 let asked = gpu.next();
                 assert!(matches!(asked.msg, WebGlMsg::Create { .. }));
@@ -827,8 +1120,7 @@ mod tests {
         // Nothing comes after that it is closed, nor that again.
         let lost = contexts.remove(3);
         lost.run(of_bytes(64));
-        lost.context
-            .send(&*gpu.contexts.0.channel, WebGlMsg::Show(0));
+        lost.opened.tell(WebGlMsg::Show(0));
         assert_eq!((lost.show(), lost.ask(Question::Error)), (None, None));
         drop(lost);
         assert!(gpu.sent.try_recv().is_err());
@@ -907,8 +1199,8 @@ mod tests {
         contexts.push(gpu.create_of(&main));
         assert_eq!(heard(), ["main"]);
         // What is lost is no room yet for who waits: its page may have another in its place.
-        gpu.says(of_worker[1].context.id, WebGlClientMsg::Lost);
-        gpu.says(of_worker[1].context.id, WebGlClientMsg::Lost);
+        gpu.says(of_worker[1].opened.context.id, WebGlClientMsg::Lost);
+        gpu.says(of_worker[1].opened.context.id, WebGlClientMsg::Lost);
         assert_eq!(heard(), ["worker"]);
         contexts.remove(0);
         assert!(heard().is_empty(), "another has its place");
@@ -925,7 +1217,7 @@ mod tests {
         let gpu = Gpu::new();
         let lost = |_| {
             let context = gpu.create();
-            gpu.says(context.context.id, WebGlClientMsg::Lost);
+            gpu.says(context.opened.context.id, WebGlClientMsg::Lost);
             context
         };
         let mut contexts: Vec<_> = (0..MAX_CONTEXTS).map(lost).collect();

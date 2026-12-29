@@ -243,6 +243,15 @@ fn a_uniforms_numbers_go_as_they_are() {
         fn show(&self) -> Option<WebGlPictureId> {
             None
         }
+        fn present(&self) -> Option<()> {
+            None
+        }
+        fn presented(&self) -> Arc<dyn Presented> {
+            unreachable!("nothing is")
+        }
+        fn is_behind(&self) -> bool {
+            false
+        }
         fn ask(&self, _: Question) -> Option<Answer> {
             let uniforms = vec![active(("a", gl::FLOAT, 1, 0))];
             Some(Answer::Linked(Linked {

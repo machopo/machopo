@@ -2,6 +2,7 @@
 
 use std::time::Duration;
 
+use dom::PlaceholderFlush;
 use dom_api::{ScriptEngine, WorkerEngine, WorkerGlobalHost};
 use dom_js::V8WorkerEngine;
 
@@ -331,6 +332,156 @@ fn an_offscreen_canvas_loses_its_context_and_has_it_back() {
     worker.gpu.0.lock().unwrap().refuses = None;
     worker.engine.webgl_news();
     assert_eq!(worker.hears_in(Duration::ZERO), hears[1]);
+}
+
+/// The canvas of an element that isn't in charge of it any more: its frames show whatever
+/// the context presents, which goes there with the next frame. The element only hears of
+/// another size, or context.
+#[test]
+fn what_is_drawn_offscreen_is_on_the_element() {
+    let mut page = Page::new(true);
+    page.eval(
+        "var c = canvas(); c.width = 3; c.height = 2;
+         var o = c.transferControlToOffscreen(); 0",
+    );
+    // What the GPU process was told, and whether the element heard of something.
+    let flush = |page: &mut Page, time| {
+        page.told();
+        page.engine.flush_dirty_placeholders(time);
+        let dom = page.engine.dom_mut();
+        let has_changed = dom.mutate(|cx| cx.apply_placeholder_frames());
+        (page.told(), has_changed)
+    };
+    // The one that changed, how large it is, and whether a context presents there.
+    let changed = |page: &mut Page| {
+        page.engine.dom_mut().read(|cx| {
+            let changed = cx.take_canvas_draws().into_iter();
+            let states = changed.map(|canvas| {
+                let canvas = cx.node_by_id(canvas).unwrap();
+                (cx.canvas_size(canvas), cx.canvas_presented(canvas))
+            });
+            states.collect::<Vec<_>>()
+        })
+    };
+    let frames = |page: &mut Page| {
+        let dom = page.engine.dom_mut();
+        dom.read(|cx| cx.canvas_draws_version())
+    };
+    let (nothing, presents) = (Vec::<String>::new(), vec!["presents".to_owned()]);
+    let presented = Some(WebGlContextId(1));
+
+    let before = frames(&mut page);
+    page.eval("var gl = o.getContext('webgl', { preserveDrawingBuffer: true }); 0");
+    assert_ne!(frames(&mut page), before, "there is to be a frame");
+    let (task, frame) = (PlaceholderFlush::Task, PlaceholderFlush::Frame);
+    assert_eq!(flush(&mut page, task), (nothing.clone(), false));
+    assert_eq!(flush(&mut page, frame), (presents.clone(), true));
+    assert_eq!(changed(&mut page), [((3, 2), presented)]);
+    assert_eq!(flush(&mut page, frame), (nothing.clone(), false));
+
+    let before = frames(&mut page);
+    page.eval("gl.clear(1)");
+    assert_ne!(frames(&mut page), before);
+    page.eval("gl.clear(1)");
+    assert_eq!(flush(&mut page, frame), (presents.clone(), false));
+    // What is there stays, however often that is asked for.
+    page.eval("o.width = 3");
+    assert_eq!(flush(&mut page, frame), (nothing.clone(), false));
+    assert_eq!(changed(&mut page), []);
+    page.eval("o.width = 5");
+    assert_eq!(flush(&mut page, frame), (presents.clone(), true));
+    assert_eq!(changed(&mut page), [((5, 2), presented)]);
+
+    page.gpu.0.lock().unwrap().loss = Some(Loss::TooMany);
+    page.engine.dom_mut().mutate(|cx| cx.webgl_news());
+    assert_eq!(flush(&mut page, frame), (nothing.clone(), true));
+    assert_eq!(changed(&mut page), [((5, 2), None)]);
+    let dom = page.engine.dom_mut();
+    assert!(!dom.read(|cx| cx.has_dirty_offscreen_placeholders()));
+}
+
+/// What a page reads of an element whose canvas another draws on is what was presented there
+/// last, whoever that is, from the GPU process.
+#[test]
+fn an_image_of_what_was_presented() {
+    let mut page = Page::new(true);
+    page.eval(
+        "var c = canvas(); c.width = 2; c.height = 2;
+         var o = c.transferControlToOffscreen(); o.getContext('webgl');
+         var png = () => atob(c.toDataURL().split(',')[1]); 0",
+    );
+    page.engine
+        .flush_dirty_placeholders(PlaceholderFlush::Frame);
+    let dom = page.engine.dom_mut();
+    assert!(dom.mutate(|cx| cx.apply_placeholder_frames()));
+    let rows = |bytes: Vec<u8>, is_premultiplied, color_space| PresentedRows {
+        size: gfx::Size::new(2, 2),
+        is_premultiplied,
+        color_space,
+        bytes: BoundedBigBuffer::try_new(bytes).unwrap(),
+    };
+    let of = |bytes: &[u8]| rows(bytes.repeat(2), true, PredefinedColorSpace::Srgb);
+    let gives = |page: &Page, pieces: Vec<PresentedRows>| {
+        page.gpu.0.lock().unwrap().presented = pieces.into();
+    };
+    let (upper, lower) = ([1, 2, 3, 4], [5, 6, 7, 8]);
+    let both = format!("{:?}", [upper, upper, lower, lower].concat());
+    let reads = ["reads from 0", "reads from 1"];
+
+    gives(&page, vec![of(&upper), of(&lower)]);
+    page.does("png()", &format!("Png (2, 2) Premultiplied {both}"), &reads);
+    let nothing = format!("Png (2, 2) Premultiplied {:?}", [0; 16]);
+    page.does("png()", &nothing, &reads[..1]);
+    // No more came than that: it isn't asked again and again.
+    gives(&page, vec![of(&upper), of(&[]), of(&lower)]);
+    page.does("png()", &nothing, &reads);
+    page.gpu.0.lock().unwrap().presented.clear();
+
+    let whole = |pixel: &[u8], is_premultiplied, color_space| {
+        vec![rows(pixel.repeat(4), is_premultiplied, color_space)]
+    };
+    let (srgb, p3) = (PredefinedColorSpace::Srgb, PredefinedColorSpace::DisplayP3);
+    let seen = |pixel: [u8; 4]| format!("Png (2, 2) Premultiplied {:?}", pixel.repeat(4));
+    gives(&page, whole(&[200, 100, 50, 128], false, srgb));
+    page.does("png()", &seen([100, 50, 25, 128]), &reads[..1]);
+    gives(&page, whole(&[50, 100, 50, 255], true, p3));
+    let mut of_srgb = vec![50, 100, 50, 255];
+    canvas::color::convert_colors(&mut of_srgb, true, p3, srgb);
+    assert_ne!(of_srgb, [50, 100, 50, 255]);
+    page.does("png()", &seen(of_srgb.try_into().unwrap()), &reads[..1]);
+
+    // Whatever else takes an image takes this.
+    gives(&page, vec![of(&upper), of(&lower)]);
+    page.does(
+        "var i = canvas().getContext('2d'); i.drawImage(c, 0, 0); 0",
+        "0",
+        &reads,
+    );
+    gives(&page, vec![of(&upper), of(&lower)]);
+    page.eval(
+        "var gl = canvas().getContext('webgl'); gl.bindTexture(gl.TEXTURE_2D, gl.createTexture()); 0",
+    );
+    page.told();
+    page.eval("gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, c)");
+    let told = page.told();
+    assert_eq!(told[..2], reads);
+    assert!(told[2].starts_with("Pixels {"), "{told:?}");
+}
+
+/// Whoever draws for a worker's canvases may have more to do than it can.
+#[test]
+fn a_worker_is_told_that_the_gpu_is_behind() {
+    let mut worker = Worker::new();
+    worker.eval(
+        "var canvases = [1, 2].map(width => new OffscreenCanvas(width, 1));
+         canvases.map(canvas => canvas.getContext('webgl')); 0",
+    );
+    assert!(!worker.engine.is_webgl_behind());
+    worker.gpu.0.lock().unwrap().is_behind = true;
+    assert!(worker.engine.is_webgl_behind());
+    let mut idle = Worker::new();
+    idle.gpu.0.lock().unwrap().is_behind = true;
+    assert!(!idle.engine.is_webgl_behind(), "it has no context");
 }
 
 /// Script hears why there is none before the call returns, and may have changed the canvas

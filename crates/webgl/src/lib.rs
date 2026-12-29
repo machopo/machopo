@@ -47,8 +47,8 @@ use protocol::BoundedBigBuffer;
 pub use protocol::plain_webgl_functions;
 pub use protocol::webgl::{
     ActiveInfo, Answer, ClearValues, Command, Compiled, Created, DrawingBufferAttributes,
-    Extension, Extensions, Limits, Linked, Plain, Question, UniformKind, WebGl2Limits,
-    WebGlPictureId, WebGlVersion,
+    Extension, Extensions, Limits, Linked, Plain, PresentedRows, Question, UniformKind,
+    WebGl2Limits, WebGlContextId, WebGlPictureId, WebGlVersion,
 };
 use protocol::webgl::{FramebufferId, MAX_BATCH_BYTES, RenderbufferId, push};
 
@@ -84,10 +84,31 @@ pub trait Gpu: Send {
     /// What it drew till now, for the page to show: it is drawn some time later. The
     /// context goes on with another picture.
     fn show(&self) -> Option<WebGlPictureId>;
+    /// What it drew till now is what it [presents](Presented) from now on, some time later:
+    /// for a canvas that no frame of the page's waits for. The context goes on with another
+    /// picture. None if it is lost.
+    fn present(&self) -> Option<()>;
+    /// For whoever has the canvas.
+    fn presented(&self) -> Arc<dyn Presented>;
+    /// Whether the GPU is so far behind with what is presented that whoever draws is to skip
+    /// a frame.
+    fn is_behind(&self) -> bool;
     /// What it answers, once all before is done.
     fn ask(&self, question: Question) -> Option<Answer>;
     /// Why it is lost, once it is.
     fn loss(&self) -> Option<Loss>;
+}
+
+/// What a context presents, for another thread than the one that draws: the page's, which has
+/// the canvas (Blink's `OffscreenCanvasPlaceholder` has the last frame's image). It is there
+/// for as long as anybody has this, though nobody draws with the context any more.
+pub trait Presented: std::fmt::Debug + Send + Sync {
+    /// The one that a frame names it by.
+    fn context(&self) -> WebGlContextId;
+    /// The rows of the last from this one on, as [`PresentedRows`] has them, once all is done
+    /// that the context was told till now: of the one that was read before if it isn't the
+    /// first row. Waits for them. None if there is nothing, or the context is lost.
+    fn read(&self, from: u32) -> Option<PresentedRows>;
 }
 
 /// What a page asked for as it got its context, as far as there is that
@@ -498,6 +519,20 @@ impl Context {
     /// and nobody else. None if the context is lost.
     pub fn show(&mut self) -> Option<WebGlPictureId> {
         self.wait(|gpu| gpu.show())
+    }
+
+    /// What was drawn till now is on the canvas from now on, if `is_new`, which is another
+    /// thread's: what that has of it. None if the context is lost.
+    pub fn present(&mut self, is_new: bool) -> Option<Arc<dyn Presented>> {
+        if is_new {
+            self.wait(|gpu| gpu.present())?;
+        }
+        self.gpu.as_ref().ok().map(|gpu| gpu.presented())
+    }
+
+    /// Whether whoever draws is to skip a frame, as the GPU is behind.
+    pub fn is_behind(&self) -> bool {
+        self.gpu.as_ref().is_ok_and(|gpu| gpu.is_behind())
     }
 
     /// The answer to `question`, of which `wanted` takes what it is. None if the context is

@@ -44,9 +44,9 @@ use protocol::webdriver::WebDriverCommand;
 use protocol::webgl::{
     ActiveInfo, Answer, Awaited, BytesOf, Command, Compiled, Created, DrawingBufferAttributes,
     Extension, FromWebGl, Limits, Linked, Log, MAX_BATCH_BYTES, Numbers, Pixels, PixelsOf,
-    ProgramId, QueryId, Question, ShaderId, SyncId, Text, TextOf, ToWebGl, UniformBlock,
-    UniformPlace, WebGl2Limits, WebGlClientMsg, WebGlContextId, WebGlMsg, WebGlPictureId,
-    WebGlVersion, commands, push,
+    PresentedRows, ProgramId, QueryId, Question, ShaderId, SyncId, Text, TextOf, ToWebGl,
+    UniformBlock, UniformPlace, WebGl2Limits, WebGlClientMsg, WebGlContextId, WebGlMsg,
+    WebGlPictureId, WebGlVersion, commands, push,
 };
 use protocol::websocket::{WebSocketClientEvent, WebSocketHostRequest};
 use protocol::{
@@ -234,6 +234,9 @@ fn what_a_webgl_context_is_sent_and_says_round_trips() {
         create(WebGlVersion::Two),
         WebGlMsg::Commands(batch),
         WebGlMsg::Show(9),
+        WebGlMsg::Present,
+        WebGlMsg::ReadPresented { from: u32::MAX },
+        WebGlMsg::Finish,
         WebGlMsg::Ask(Question::Error),
         WebGlMsg::Ask(Question::Integers(Numbers::OfContext { name: 0x0C10 })),
         WebGlMsg::Ask(Question::Integers(Numbers::OfBuffer {
@@ -401,6 +404,13 @@ fn what_a_webgl_context_is_sent_and_says_round_trips() {
             columns: 1,
             rows: u32::MAX,
             bytes: BoundedBigBuffer::try_new(vec![1, 2, 3]).unwrap(),
+        })),
+        WebGlClientMsg::Presented(None),
+        WebGlClientMsg::Presented(Some(PresentedRows {
+            size,
+            is_premultiplied: true,
+            color_space: gfx::PredefinedColorSpace::DisplayP3,
+            bytes: BoundedBigBuffer::try_new(vec![4, 5, 6]).unwrap(),
         })),
         WebGlClientMsg::Lost,
     ] {

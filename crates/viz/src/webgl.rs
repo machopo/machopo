@@ -24,8 +24,9 @@ mod volumes;
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, sync_channel};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
+use std::time::Duration;
 
 use base::SequenceNumber;
 use gl_angle::{Display, Gpu};
@@ -41,7 +42,7 @@ use crate::gpu_context::GpuContext;
 #[cfg(any(target_os = "linux", windows))]
 use crate::gpu_driver_bug_list::draws_webgl;
 use crate::gpu_watchdog::WatchedThread;
-use crate::promised_images::PromisedImages;
+use crate::webgl_images::{PromisedImage, WebGlImages};
 use crate::wgpu_renderer::GpuSharedImages;
 
 use context::Context;
@@ -59,6 +60,10 @@ const STACK_SIZE: usize = 4 * 1024 * 1024;
 /// How many contexts there may be in the process, and tasks that wait: Firefox has 1,000 in
 /// all. There is room in line for each, so that whoever lines up never waits.
 const PLACES: usize = 1024;
+
+/// How often it is seen whether the GPU has drawn what is presented, while there is nothing
+/// else to do. Viz looks as well, as it draws a frame.
+const LOOK_EVERY: Duration = Duration::from_millis(1);
 
 /// Something to be done with ANGLE, on its thread.
 type Task = Box<dyn FnOnce(&mut Display) + Send>;
@@ -149,15 +154,61 @@ fn lock(places: &Mutex<Places>) -> MutexGuard<'_, Places> {
 /// What only the thread touches.
 struct Angle {
     display: Display,
-    /// By the numbers of their places, each with whose turns are its.
-    contexts: HashMap<u64, (Context, Weak<Sequence>)>,
+    /// By the numbers of their places.
+    contexts: HashMap<u64, InAngle>,
+    presented: OnTheGpu,
+}
+
+/// What contexts presented and the GPU has yet to draw.
+#[derive(Default)]
+struct OnTheGpu {
+    /// The last that was given something.
+    gpu: Weak<GpuContext>,
+    /// Cloned for each.
+    counted: Arc<()>,
+}
+
+impl OnTheGpu {
+    /// Drops `held` once `gpu` has drawn all that it was given till now.
+    fn add(&mut self, gpu: &Arc<GpuContext>, held: impl Send + 'static) {
+        self.gpu = Arc::downgrade(gpu);
+        gpu.drop_once_read((held, Arc::clone(&self.counted)));
+    }
+
+    /// Whether there is still something: nobody else may see that the GPU has drawn it.
+    fn is_any(&self) -> bool {
+        let is_counted = || Arc::strong_count(&self.counted) > 1;
+        let gpu = is_counted().then(|| self.gpu.upgrade()).flatten();
+        gpu.is_some_and(|gpu| gpu.still_reads())
+    }
+
+    /// The next of `to_do`, once there is one.
+    fn wait_for(&self, to_do: &Receiver<Turn>) -> Option<Turn> {
+        while self.is_any() {
+            match to_do.recv_timeout(LOOK_EVERY) {
+                Err(RecvTimeoutError::Timeout) => {}
+                next => return next.ok(),
+            }
+        }
+        to_do.recv().ok()
+    }
+}
+
+/// What one of a renderer process's contexts has here.
+struct InAngle {
+    /// None once nobody draws with it any more.
+    context: Option<Context>,
+    /// Whose turns are its.
+    sequence: Weak<Sequence>,
+    /// The picture of its that is being read, of which more rows are to be told.
+    read: Option<Arc<PromisedImage>>,
 }
 
 /// WebGL in this process: nothing till it is [opened](Self::open), and only the thread
 /// touches ANGLE.
 pub struct WebGl {
     images: Arc<GpuSharedImages>,
-    promised: Arc<PromisedImages>,
+    to_viz: Arc<WebGlImages>,
     says_it_opens: Arc<dyn Fn(bool) + Send + Sync>,
     watched: WatchedThread,
     /// What may draw it, to be opened when there is something to draw.
@@ -168,19 +219,19 @@ pub struct WebGl {
 }
 
 impl WebGl {
-    /// To be drawn on the GPU that `images` are on, for the Viz that has what is
-    /// `promised`, by a thread that is in and out of its tasks as `watched` says. `says_it_opens` is told before the driver is opened, and
-    /// again once it is: whoever hears of the process that it has gone then knows what it
-    /// was doing.
+    /// To be drawn on the GPU that `images` are on, for the Viz that looks at what is given
+    /// `to_viz`, by a thread that is in and out of its tasks as `watched` says.
+    /// `says_it_opens` is told before the driver is opened, and again once it is: whoever
+    /// hears of the process that it has gone then knows what it was doing.
     pub fn new(
         images: Arc<GpuSharedImages>,
-        promised: Arc<PromisedImages>,
+        to_viz: Arc<WebGlImages>,
         watched: WatchedThread,
         says_it_opens: impl Fn(bool) + Send + Sync + 'static,
     ) -> Arc<Self> {
         let webgl = Arc::new(Self {
             images: Arc::clone(&images),
-            promised,
+            to_viz,
             says_it_opens: Arc::new(says_it_opens),
             watched,
             #[cfg(target_os = "macos")]
@@ -374,9 +425,14 @@ fn run(display: Display, to_do: &Receiver<Turn>, task: &crate::gpu_watchdog::Tas
     let mut angle = Angle {
         display,
         contexts: HashMap::new(),
+        presented: OnTheGpu::default(),
     };
     let mut in_line = VecDeque::new();
-    while let Some(next) = task.idle(|| in_line.pop_front().or_else(|| to_do.recv().ok())) {
+    let next = |in_line: &mut VecDeque<_>, presented: &OnTheGpu| {
+        let next = in_line.pop_front();
+        task.idle(|| next.or_else(|| presented.wait_for(to_do)))
+    };
+    while let Some(next) = next(&mut in_line, &angle.presented) {
         let again = match next {
             Turn::Context(turn) => turn.take(&mut angle).map(Turn::Context),
             Turn::Task(task, _place) => {
@@ -385,9 +441,9 @@ fn run(display: Display, to_do: &Receiver<Turn>, task: &crate::gpu_watchdog::Tas
             }
             Turn::LoseAll(is_in_line) => {
                 is_in_line.store(false, Ordering::Release);
-                for (context, sequence) in std::mem::take(&mut angle.contexts).into_values() {
-                    drop(context);
-                    if let Some(sequence) = sequence.upgrade() {
+                for its in std::mem::take(&mut angle.contexts).into_values() {
+                    drop(its.context);
+                    if let Some(sequence) = its.sequence.upgrade() {
                         sequence.lose();
                     }
                 }

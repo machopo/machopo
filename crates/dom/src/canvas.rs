@@ -36,6 +36,7 @@ use canvas::{
     PredefinedColorSpace, TextMetricsValues, parse_non_negative_integer,
 };
 use elise::{External, Gc, GcObject, HeapVector, JsEdge, Member, Persistent};
+use webgl::{Presented, WebGlContextId};
 
 use crate::{
     Blob, BlobData, Cx, EventTargetImpl, ExecutionContext, Node, NodeId, NodeRef,
@@ -65,6 +66,17 @@ impl OffscreenCanvasMode {
     }
 }
 
+/// When placeholder-linked `OffscreenCanvas` objects are brought to their
+/// `<canvas>` elements.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlaceholderFlush {
+    /// A task is over. What WebGL draws waits on: to show it takes it off the
+    /// `OffscreenCanvas`, and tasks may draw one picture together.
+    Task,
+    /// A frame is made.
+    Frame,
+}
+
 /// Snapshot committed from a placeholder-linked `OffscreenCanvas` to its
 /// owning `<canvas>` element (`blink::OffscreenCanvasPlaceholder`).
 #[derive(Debug, Clone)]
@@ -76,6 +88,18 @@ pub struct PlaceholderFrame {
     pub image: Option<(gfx::ImageData, bool)>,
     /// Whether the committed bitmap is origin-clean.
     pub origin_clean: bool,
+    /// What draws on it by WebGL, if anything does: whatever that presents is on the canvas,
+    /// with no other frame of these, and there is no bitmap.
+    pub presented: Option<Arc<dyn Presented>>,
+}
+
+impl PlaceholderFrame {
+    /// Whether it shows the page nothing that `other` doesn't.
+    fn is_as(&self, other: &Self) -> bool {
+        let context = |frame: &Self| frame.presented.as_ref().map(|by| by.context());
+        let its = context(self);
+        its.is_some() && its == context(other) && self.size == other.size
+    }
 }
 
 #[derive(Default)]
@@ -160,6 +184,9 @@ impl PlaceholderSink {
                 .state
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
+            if state.latest.as_ref().is_some_and(|last| last.is_as(&frame)) {
+                return;
+            }
             state.latest = Some(frame);
             state.version = state.version.wrapping_add(1);
         }
@@ -173,9 +200,7 @@ impl PlaceholderSink {
 }
 
 struct PlaceholderApplied {
-    size: (u32, u32),
-    frame: Option<(gfx::ImageData, bool)>,
-    origin_clean: bool,
+    frame: PlaceholderFrame,
     version: u64,
 }
 
@@ -669,6 +694,10 @@ impl<'gc> Cx<'_, 'gc> {
             return;
         }
         data.placeholder_dirty.set(true);
+        if OffscreenCanvasMode::from_code(data.mode.get()) == OffscreenCanvasMode::WebGl {
+            // It waits for the next frame, which there is to be.
+            self.canvases_drew();
+        }
         let slot = &self.changes.dirty_placeholders;
         let list = match slot.take() {
             Some(list) => list,
@@ -703,24 +732,35 @@ impl<'gc> Cx<'_, 'gc> {
     }
 
     /// Drains all dirty placeholder-linked `OffscreenCanvas` objects queued
-    /// since the last flush (clearing each object's dirty flag).
-    pub fn take_dirty_offscreen_placeholders(&self) -> Vec<Gc<'gc, EventTargetImpl>> {
+    /// since the last flush (clearing each object's dirty flag), but those
+    /// that wait for what `flush` isn't.
+    pub fn take_dirty_offscreen_placeholders(
+        &self,
+        flush: PlaceholderFlush,
+    ) -> Vec<Gc<'gc, EventTargetImpl>> {
         let Some(list) = self.changes.dirty_placeholders.take() else {
             return Vec::new();
         };
         let entries = list.get(self.gc);
         let mut out = Vec::with_capacity(entries.len());
+        let waiting = HeapVector::new(self.gc, 0);
         for index in 0..entries.len() {
             if let Some(canvas) = entries.get(self.gc, index) {
                 let data = self.offscreen_canvas_data(canvas);
+                let mode = OffscreenCanvasMode::from_code(data.mode.get());
+                if mode == OffscreenCanvasMode::WebGl && flush == PlaceholderFlush::Task {
+                    waiting.push(self.gc, canvas);
+                    continue;
+                }
                 data.placeholder_dirty.set(false);
-                if data.has_placeholder.get()
-                    && OffscreenCanvasMode::from_code(data.mode.get())
-                        != OffscreenCanvasMode::Detached
-                {
+                if data.has_placeholder.get() && mode != OffscreenCanvasMode::Detached {
                     out.push(canvas);
                 }
             }
+        }
+        if !waiting.is_empty() {
+            let waiting = Persistent::new(self.gc, waiting);
+            self.changes.dirty_placeholders.set(Some(waiting));
         }
         out
     }
@@ -942,17 +982,22 @@ impl<'gc> Cx<'_, 'gc> {
     /// Committed `(width, height)` of a placeholder `<canvas>`, or `None` if
     /// `canvas` is not a placeholder.
     pub fn canvas_placeholder_size(&self, canvas: NodeRef<'gc>) -> Option<(u32, u32)> {
-        self.with_canvas_placeholder_applied(canvas, |applied| applied.size)
+        self.with_canvas_placeholder_applied(canvas, |applied| applied.frame.size)
     }
 
     /// Latest applied [`PlaceholderFrame`] of a placeholder `<canvas>`, or
     /// `None` if `canvas` is not a placeholder.
     pub fn canvas_placeholder_snapshot(&self, canvas: NodeRef<'gc>) -> Option<PlaceholderFrame> {
-        self.with_canvas_placeholder_applied(canvas, |applied| PlaceholderFrame {
-            size: applied.size,
-            image: applied.frame.clone(),
-            origin_clean: applied.origin_clean,
+        self.with_canvas_placeholder_applied(canvas, |applied| applied.frame.clone())
+    }
+
+    /// The WebGL context that draws on a placeholder `<canvas>`, if one does.
+    pub fn canvas_presented(&self, canvas: NodeRef<'gc>) -> Option<WebGlContextId> {
+        self.with_canvas_placeholder_applied(canvas, |applied| {
+            let presented = applied.frame.presented.as_ref();
+            presented.map(|by| by.context())
         })
+        .flatten()
     }
 
     /// Transitions `canvas` (caller verified mode is `none`) into placeholder
@@ -974,9 +1019,12 @@ impl<'gc> Cx<'_, 'gc> {
             CanvasPlaceholderInit {
                 shared: External::new(Arc::clone(&shared)),
                 applied: External::new(Cell::new(Some(Box::new(PlaceholderApplied {
-                    size,
-                    frame: None,
-                    origin_clean: true,
+                    frame: PlaceholderFrame {
+                        size,
+                        image: None,
+                        origin_clean: true,
+                        presented: None,
+                    },
                     version: 0,
                 })))),
             },
@@ -1025,11 +1073,8 @@ impl<'gc> Cx<'_, 'gc> {
             let mut resized = false;
             let mut updated = false;
             if let Some((version, frame)) = incoming {
-                resized = frame.size != applied.size;
-                applied.size = frame.size;
-                applied.frame = frame.image;
-                applied.origin_clean = frame.origin_clean;
-                applied.version = version;
+                resized = frame.size != applied.frame.size;
+                *applied = PlaceholderApplied { frame, version };
                 updated = true;
             }
             cell.set(Some(applied));
@@ -1130,6 +1175,12 @@ impl<'gc> Cx<'_, 'gc> {
         if !draws.contains(&id) {
             draws.push(id);
         }
+        self.canvases_drew();
+    }
+
+    /// There is something of a canvas's to show: the renderer asks for a
+    /// frame.
+    fn canvases_drew(&self) {
         let version = &self.changes.canvas_draws_version;
         version.set(version.get().wrapping_add(1));
     }

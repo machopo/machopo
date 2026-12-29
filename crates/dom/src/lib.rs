@@ -180,7 +180,7 @@ pub use canvas::{
     CanvasHost, CanvasPattern, CanvasPlaceholder, CanvasRenderingContext2d, CanvasStyleObject,
     ImageBitmap, ImageBitmapJob, ImageBitmapRenderingContext, ImageData, MAX_CACHED_FONTS,
     OffscreenCanvasData, OffscreenCanvasMode, OffscreenCanvasRenderingContext2d, Path2d,
-    PlaceholderFrame, PlaceholderSink, TextMetrics, TransferredOffscreenCanvas,
+    PlaceholderFlush, PlaceholderFrame, PlaceholderSink, TextMetrics, TransferredOffscreenCanvas,
 };
 pub use clipboard::{ClipboardEventData, DataTransfer, DataTransferMode};
 pub use collection::HtmlCollection;

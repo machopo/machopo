@@ -26,7 +26,7 @@ use webgl::object::{
 };
 use webgl::{
     ActiveInfo, Attributes, Command, Created, Extension, Gpu, NoContext, Parameter, Plain,
-    PowerPreference, UniformKind, Wanted, WebGlVersion,
+    PowerPreference, Presented, UniformKind, Wanted, WebGlVersion,
 };
 
 use self::extension::OfContext;
@@ -1312,6 +1312,33 @@ pub(crate) fn canvas_image<'gc>(
     let is_premultiplied = alpha == AlphaType::Premultiplied;
     let to = PredefinedColorSpace::Srgb;
     convert_colors(&mut pixels, is_premultiplied, color_space, to);
+    Some((gfx::ImageData::decoded(size, pixels), alpha))
+}
+
+/// What `presented` has on its canvas, as [`canvas_image`]. None if there is nothing, or no
+/// memory for it.
+pub(crate) fn presented_image(presented: &dyn Presented) -> Option<(gfx::ImageData, AlphaType)> {
+    let mut rows = presented.read(0)?;
+    let (size, is_premultiplied) = (rows.size, rows.is_premultiplied);
+    let len = size.checked_byte_size()?;
+    let mut pixels = Vec::new();
+    pixels.try_reserve_exact(len).ok()?;
+    let row = usize::try_from(size.width).ok()?.checked_mul(4)?;
+    loop {
+        pixels.extend_from_slice(&rows.bytes);
+        if pixels.len() >= len {
+            break;
+        }
+        let from = u32::try_from(pixels.len().checked_div(row)?).ok()?;
+        rows = presented.read(from).filter(|rows| !rows.bytes.is_empty())?;
+    }
+    let to = PredefinedColorSpace::Srgb;
+    convert_colors(&mut pixels, is_premultiplied, rows.color_space, to);
+    let alpha = if is_premultiplied {
+        AlphaType::Premultiplied
+    } else {
+        AlphaType::Unpremultiplied
+    };
     Some((gfx::ImageData::decoded(size, pixels), alpha))
 }
 

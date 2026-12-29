@@ -65,7 +65,6 @@ pub mod hit_test;
 #[cfg(windows)]
 mod media_foundation_video_decoder;
 mod picture_reader;
-mod promised_images;
 mod rounded_corner;
 mod sink_auth;
 pub mod surface_aggregator;
@@ -85,6 +84,7 @@ mod viz_main;
 mod vp9_stream;
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 mod webgl;
+mod webgl_images;
 mod wgpu_renderer;
 
 pub use begin_frame_source::{BeginFrameClient, BeginFrameSource};
@@ -100,7 +100,6 @@ pub use gpu_watchdog::{
     Watchdog, WatchedThread,
 };
 pub use hit_test::{HitTestAggregator, HitTestQuery, HitTestTarget};
-pub use promised_images::PromisedImages;
 pub use sink_auth::{Checked, SinkGrants};
 pub use surface_aggregator::{
     ActivatedSurface, AggregatedFrame, MAX_ACTIVE_SURFACES_PER_SINK, OwnedAggregatedFrame, Surface,
@@ -123,6 +122,7 @@ pub use viz_main::{
 };
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub use webgl::{ClientWebGl, Picture as WebGlPicture, Pictures as WebGlPictures, WebGl};
+pub use webgl_images::WebGlImages;
 pub use wgpu_renderer::{GpuSharedImages, MakeSurface, WgpuRenderer};
 // What drives `VizCompositorThread`'s `BeginFrame`s, for whoever starts it.
 pub use viz_platform::{ForwardTicks, SoftwareVSyncSource, VSyncSource, VSyncTick};

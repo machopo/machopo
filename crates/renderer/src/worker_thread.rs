@@ -3356,12 +3356,17 @@ impl WorkerRuntime {
                     engine.crypto_ready(id, *outcome);
                 }
                 WorkerTask::BeginFrame { frame_time } => {
-                    engine.run_animation_frames(frame_time);
-                    if !shared.stopping() {
-                        // HTML dedicated-worker "update the rendering": raster and
-                        // commit dirty placeholder `OffscreenCanvas` frames once
-                        // per `BeginFrame`, right after animation frame callbacks.
-                        engine.flush_dirty_placeholders();
+                    // While the GPU is behind, what is drawn now would only wait: this
+                    // frame has nothing of the worker's, and what it has yet to do is
+                    // for the next (Blink's `CanvasResourceDispatcher`).
+                    if !engine.is_webgl_behind() {
+                        engine.run_animation_frames(frame_time);
+                        if !shared.stopping() {
+                            // HTML dedicated-worker "update the rendering": raster and
+                            // commit dirty placeholder `OffscreenCanvas` frames once
+                            // per `BeginFrame`, right after animation frame callbacks.
+                            engine.flush_dirty_placeholders();
+                        }
                     }
                     if !closing.get()
                         && !shared.stopping()
@@ -4445,6 +4450,17 @@ mod tests {
             Self::says("news");
             self.create();
         }
+
+        fn is_webgl_behind(&mut self) -> bool {
+            self.contexts.iter().any(|context| context.is_behind())
+        }
+
+        fn run_animation_frames(&mut self, _: std::time::Instant) {
+            Self::says("animates");
+            for context in &self.contexts {
+                context.present();
+            }
+        }
     }
 
     /// A GPU process that answers as its test does.
@@ -4498,6 +4514,22 @@ mod tests {
         }))));
         let next = || said.recv_timeout(LONG).unwrap();
         assert_eq!([next(), next()], ["made", "sends"]);
+        // A frame has nothing of a worker's while the GPU has two pictures yet to draw.
+        let tasks = Arc::clone(&workers.running[&SharedWorkerToken([7; 16])].tasks);
+        let animates = || {
+            let frame_time = std::time::Instant::now();
+            post_task(&tasks, WorkerTask::BeginFrame { frame_time });
+            let does = next();
+            assert!(does == "sends" || next() == "sends");
+            does == "animates"
+        };
+        assert_eq!([(); 4].map(|()| animates()), [true, true, false, false]);
+        let bytes = protocol::webgl::SHOWN_ON_THE_WAY.try_into().unwrap();
+        tell(WebGlClientMsg::Taken { bytes });
+        assert_eq!([(); 2].map(|()| animates()), [true, false]);
+        for _ in 0..3 {
+            assert_eq!(sent.recv_timeout(LONG).unwrap().msg, WebGlMsg::Present);
+        }
         tell(WebGlClientMsg::Lost);
         while next() != "news" {}
         // Another one, which nobody makes.

@@ -383,7 +383,16 @@ impl Browser {
 
     /// The window's next frame: its size, and its pixels.
     pub(crate) fn capture(&mut self) -> ((u64, u64), Vec<u8>) {
-        let frame = self.call(None, "Machopo.captureWindow", json!({})).unwrap();
+        self.capture_as(json!({}))
+    }
+
+    /// The window as it is drawn next, whatever its page has yet to do for that.
+    pub(crate) fn capture_now(&mut self) -> ((u64, u64), Vec<u8>) {
+        self.capture_as(json!({ "now": true }))
+    }
+
+    fn capture_as(&mut self, params: Value) -> ((u64, u64), Vec<u8>) {
+        let frame = self.call(None, "Machopo.captureWindow", params).unwrap();
         let pixels = base64::engine::general_purpose::STANDARD
             .decode(frame["data"].as_str().unwrap())
             .unwrap();

@@ -6,7 +6,7 @@ use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use net::test_server::Route;
+use net::test_server::{Gate, Route};
 #[cfg(not(windows))]
 use protocol::gpu_channel::WebGlDrivers;
 use serde_json::{Value, json};
@@ -579,6 +579,210 @@ fn a_page_changes_with_what_it_draws() {
         colors.insert(body);
     }
     assert!(colors.len() > 1, "it goes on");
+    assert!(browser.end().success());
+}
+
+/// A worker has the canvas `c` of [`CANVAS`]'s page, and draws on it as `runs`, a function of
+/// the canvas and its context, says.
+fn worker_draws(runs: &str) -> [(&str, Route); 2] {
+    let worker = format!(
+        "onmessage = ({{ data: canvas }}) => {{
+             const gl = canvas.getContext('webgl', {{ antialias: false }});
+             const fill = (...color) => {{ gl.clearColor(...color); gl.clear(gl.COLOR_BUFFER_BIT); }};
+             ({runs})(canvas, gl, fill);
+         }};"
+    );
+    [
+        ("/", Route::ok("text/html", CANVAS)),
+        ("/worker.js", Route::ok("text/javascript", worker)),
+    ]
+}
+
+/// Gives the canvas to a new worker, and waits till that has said something.
+const GIVES: &str = "return (async () => {
+    window.worker = new Worker('/worker.js');
+    window.says = () => new Promise(done => worker.onmessage = event => done(event.data));
+    const canvas = c.transferControlToOffscreen();
+    worker.postMessage(canvas, [canvas]);
+    return says();
+})()";
+
+/// Looks at `points` till they are as `wanted`: what a worker draws comes when it does.
+fn sees<const N: usize>(
+    browser: &mut Browser,
+    session: &str,
+    points: [(u32, u32); N],
+    wanted: [[u8; 3]; N],
+) {
+    let start = Instant::now();
+    loop {
+        let seen = seen(browser, session, points);
+        if seen == wanted {
+            return;
+        }
+        assert!(start.elapsed() < LONG, "{seen:?}, not {wanted:?}");
+    }
+}
+
+/// What a worker draws is where the canvas is, the right way up and as large as that is
+/// shown, which its page can read; and it is there though the worker has ended.
+#[test]
+fn what_a_worker_draws_is_on_the_page() {
+    // The lower half is green, then all of another size.
+    let runs = "(canvas, gl, fill) => {
+        fill(1, 0, 0, 1);
+        gl.enable(gl.SCISSOR_TEST);
+        gl.scissor(0, 0, 50, 15);
+        fill(0, 1, 0, 1);
+        postMessage(1);
+        onmessage = () => {
+            canvas.width = 20;
+            gl.disable(gl.SCISSOR_TEST);
+            fill(0, 1, 0, 1);
+            requestAnimationFrame(() => postMessage(2));
+        };
+    }";
+    let server = server(&worker_draws(runs));
+    let mut browser = Browser::start_with_args_and_env(&[GPU_PROCESS, "--webgl=any"], &[]);
+    let session = browser.attach();
+    browser.navigate(&session, &server.url("/"));
+    let run = |browser: &mut Browser, body| script(browser, &session, body, json!([])).unwrap();
+    let points = [(5, 27), (5, 33), (97, 57), (105, 5)];
+    assert_eq!(run(&mut browser, GIVES), json!(1));
+    sees(&mut browser, &session, points, [RED, GREEN, GREEN, BLUE]);
+    // What the page has of it is what is seen, with the uppermost row first.
+    const READS: &str = "
+        const to = Object.assign(document.createElement('canvas'), { width: 50, height: 30 });
+        const context = to.getContext('2d');
+        context.drawImage(c, 0, 0);
+        const at = y => [...context.getImageData(0, y, 1, 1).data];
+        return [c.width, c.height, at(0), at(14), at(15), at(29), c.toDataURL() === to.toDataURL()]";
+    let (red, green) = ([255, 0, 0, 255], [0, 255, 0, 255]);
+    let read = json!([50, 30, red, red, green, green, true]);
+    assert_eq!(run(&mut browser, READS), read);
+    let said = "const said = says(); worker.postMessage(0); return said";
+    assert_eq!(run(&mut browser, said), json!(2));
+    sees(&mut browser, &session, points, [GREEN, GREEN, GREEN, BLUE]);
+    run(
+        &mut browser,
+        "worker.terminate(); document.body.append('text')",
+    );
+    // Whatever a page's frame has of it goes with neither.
+    for _ in 0..3 {
+        let seen = seen(&mut browser, &session, points);
+        assert_eq!(seen, [GREEN, GREEN, GREEN, BLUE]);
+    }
+    let read = json!([20, 30, green, green, green, green, false]);
+    assert_eq!(run(&mut browser, READS), read);
+    assert!(browser.end().success());
+}
+
+/// What a worker draws goes on while its page's thread is busy.
+#[test]
+fn a_worker_draws_on_while_its_page_is_busy() {
+    let runs = "(canvas, gl, fill) => {
+        let frames = 0;
+        const next = () => {
+            fill(frames++ % 200 / 255, 0, 0, 1);
+            if (frames == 3) postMessage(1);
+            requestAnimationFrame(next);
+        };
+        next();
+    }";
+    let gate = Gate::new();
+    let mut routes = worker_draws(runs).to_vec();
+    routes.push(("/busy", Route::ok("text/plain", "").held(&gate)));
+    let server = server(&routes);
+    let mut browser = Browser::start_with_args_and_env(&[GPU_PROCESS, "--webgl=any"], &[]);
+    let session = browser.attach();
+    browser.navigate(&session, &server.url("/"));
+    assert_eq!(
+        script(&mut browser, &session, GIVES, json!([])).unwrap(),
+        json!(1)
+    );
+    // The page's frame has the canvas by then.
+    seen(&mut browser, &session, [(50, 30)]);
+    let busy = "setTimeout(() => {
+        const request = new XMLHttpRequest();
+        request.open('GET', '/busy', false);
+        request.send();
+    })";
+    script(&mut browser, &session, busy, json!([])).unwrap();
+    let start = Instant::now();
+    let is_busy = || server.requests().iter().any(|one| one.target == "/busy");
+    while !is_busy() {
+        assert!(start.elapsed() < LONG, "it isn't");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let mut colors = std::collections::HashSet::new();
+    while colors.len() < 5 {
+        assert!(start.elapsed() < LONG, "{colors:?}");
+        // The page is as wide as the window, and has its color there.
+        let ((width, height), pixels) = browser.capture_now();
+        let [width, height] = [width, height].map(|side| u32::try_from(side).unwrap());
+        let mut rows = 0..height;
+        let is_page = |y: &u32| pixel(&pixels, width, width - 1, *y) == BLUE;
+        let top = rows.find(is_page).expect("the page");
+        let [red, 0, 0] = pixel(&pixels, width, 50, top + 30) else {
+            panic!("not what the worker draws");
+        };
+        colors.insert(red);
+    }
+    gate.open();
+    assert!(browser.end().success());
+}
+
+/// There is nothing on a canvas once the context of who draws on it is lost, till it is
+/// back: also of one that draws on the page's own thread.
+#[test]
+fn what_is_drawn_offscreen_goes_with_the_gpu_process() {
+    let runs = "(canvas, gl, fill) => {
+        canvas.addEventListener('webglcontextlost', event => {
+            event.preventDefault();
+            postMessage('lost');
+        });
+        const told = new Promise(done => onmessage = done);
+        canvas.addEventListener('webglcontextrestored', async () => {
+            await told;
+            fill(1, 0, 0, 1);
+            requestAnimationFrame(() => postMessage('drawn'));
+        });
+        fill(1, 0, 0, 1);
+        requestAnimationFrame(() => postMessage('drawn'));
+    }";
+    let server = server(&worker_draws(runs));
+    let mut browser = Browser::start_with_args_and_env(&[GPU_PROCESS, "--webgl=any"], &[]);
+    let session = browser.attach();
+    browser.navigate(&session, &server.url("/"));
+    let run = |browser: &mut Browser, body| script(browser, &session, body, json!([])).unwrap();
+    assert_eq!(run(&mut browser, GIVES), json!("drawn"));
+    let own = "const own = document.createElement('canvas');
+        document.body.append(own);
+        const canvas = own.transferControlToOffscreen();
+        window.gl = canvas.getContext('webgl');
+        gl.clearColor(0, 1, 0, 1);
+        gl.clear(gl.COLOR_BUFFER_BIT)";
+    run(&mut browser, own);
+    let points = [(50, 30), (50, 90)];
+    sees(&mut browser, &session, points, [RED, GREEN]);
+    run(
+        &mut browser,
+        "gl.clearColor(0, 0, 0, 1); gl.clear(gl.COLOR_BUFFER_BIT)",
+    );
+    sees(&mut browser, &session, points, [RED, [0; 3]]);
+    run(
+        &mut browser,
+        "window.log = []; worker.onmessage = event => log.push(event.data)",
+    );
+    let crash = json!({ "url": "about:gpucrash" });
+    browser
+        .call(None, "Machopo.navigateFromAddressBar", crash)
+        .unwrap();
+    sees(&mut browser, &session, points, [BLUE, BLUE]);
+    run(&mut browser, "worker.postMessage(0)");
+    sees(&mut browser, &session, points, [RED, BLUE]);
+    let log = run(&mut browser, "return log");
+    assert_eq!(log, json!(["lost", "drawn"]));
     assert!(browser.end().success());
 }
 

@@ -25,7 +25,7 @@ use super::*;
 use crate::object::{Buffer, Program, Shader};
 
 /// What the GPU process was told, each command as text, and what it answers.
-#[derive(Default)]
+#[derive(Debug, Default)]
 struct Process {
     /// By the batch.
     told: Vec<Vec<String>>,
@@ -51,6 +51,7 @@ struct Process {
     /// How large what is drawn to is, if its pixels can be read.
     drawn: Option<[i32; 2]>,
     loss: Option<Loss>,
+    is_behind: bool,
 }
 
 /// Those that a command has as bytes.
@@ -176,8 +177,18 @@ fn active((name, kind, size, location): (&str, u32, i32, i32)) -> ActiveInfo {
     }
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone, Debug, Default)]
 struct Fake(Arc<Mutex<Process>>);
+
+impl Presented for Fake {
+    fn context(&self) -> WebGlContextId {
+        PICTURE.context
+    }
+
+    fn read(&self, _: u32) -> Option<PresentedRows> {
+        None
+    }
+}
 
 impl Fake {
     fn process(&self) -> MutexGuard<'_, Process> {
@@ -269,6 +280,20 @@ impl Gpu for Fake {
         let mut process = self.process();
         process.asked.push("show".into());
         process.loss.is_none().then_some(PICTURE)
+    }
+
+    fn present(&self) -> Option<()> {
+        let mut process = self.process();
+        process.asked.push("present".into());
+        process.loss.is_none().then_some(())
+    }
+
+    fn presented(&self) -> Arc<dyn Presented> {
+        Arc::new(self.clone())
+    }
+
+    fn is_behind(&self) -> bool {
+        self.process().is_behind
     }
 
     fn ask(&self, question: Question) -> Option<Answer> {
@@ -467,6 +492,33 @@ fn a_frame_shows_all_that_was_called_before() {
         assert_eq!(context.show(), None);
         assert!(context.is_lost());
         assert_eq!(gpu.process().asked, ["show"; 2]);
+    }
+}
+
+/// Another thread has the canvas: it hears of what is new there, and has what was there before.
+#[test]
+fn a_canvas_of_another_thread_has_all_that_was_called_before() {
+    let (mut context, gpu) = context();
+    context.run(&Command::Flush);
+    let presented = |context: &mut Context, is_new| {
+        let presented = context.present(is_new);
+        presented.map(|presented| presented.context())
+    };
+    assert_eq!(presented(&mut context, true), Some(PICTURE.context));
+    assert_eq!(gpu.told(), ["Flush"]);
+    assert_eq!(gpu.process().asked, ["present"]);
+    context.run(&Command::Flush);
+    assert_eq!(presented(&mut context, false), Some(PICTURE.context));
+    assert!(gpu.told().is_empty(), "the task goes on");
+    assert!(!context.is_behind());
+    gpu.process().is_behind = true;
+    assert!(context.is_behind());
+    context.send();
+    gpu.process().loss = Some(Loss::Gpu);
+    for is_new in [true, true, false] {
+        assert_eq!(presented(&mut context, is_new), None);
+        assert!(!context.is_behind());
+        assert_eq!(gpu.process().asked, ["present"; 2]);
     }
 }
 
@@ -733,6 +785,15 @@ fn an_answer_to_something_else_is_the_contexts_end() {
         fn run(&self, _: BoundedBigBuffer<MAX_BATCH_BYTES>) {}
         fn show(&self) -> Option<WebGlPictureId> {
             None
+        }
+        fn present(&self) -> Option<()> {
+            None
+        }
+        fn presented(&self) -> Arc<dyn Presented> {
+            unreachable!("nothing is")
+        }
+        fn is_behind(&self) -> bool {
+            false
         }
         fn ask(&self, _: Question) -> Option<Answer> {
             Some(Answer::Created(Box::new(created())))

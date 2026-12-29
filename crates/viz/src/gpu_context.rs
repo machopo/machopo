@@ -185,7 +185,7 @@ pub(crate) struct GpuContext {
     /// A video's quads' fragment shader and layout, made when one is first
     /// drawn: few pages have any.
     video_shader: OnceLock<(wgpu::ShaderModule, wgpu::PipelineLayout)>,
-    /// What a decoded picture is read back by, made when one first is.
+    /// What a picture is read back by, made when one first is.
     plane_pipelines: OnceLock<PlanePipelines>,
     /// The quads' pipeline for each output format drawn to.
     pipelines: Mutex<HashMap<PipelineKey, wgpu::RenderPipeline>>,
@@ -931,8 +931,9 @@ impl GpuContext {
     }
 
     pub(crate) fn plane_pipelines(&self) -> &PlanePipelines {
-        self.plane_pipelines
-            .get_or_init(|| PlanePipelines::new(&self.device, &self.video_layout))
+        self.plane_pipelines.get_or_init(|| {
+            PlanePipelines::new(&self.device, &self.video_layout, &self.bind_group_layout)
+        })
     }
 
     fn make_video_shader(&self) -> (wgpu::ShaderModule, wgpu::PipelineLayout) {

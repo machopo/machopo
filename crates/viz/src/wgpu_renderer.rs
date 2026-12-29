@@ -888,6 +888,16 @@ struct SharedImageBacking {
     whose: TextureOwner,
 }
 
+/// What `image`, which isn't a video's picture, is drawn by on `gpu`: `None` if it is on
+/// another device.
+pub(crate) fn uploaded<'a>(
+    gpu: &GpuContext,
+    image: &'a SharedImageHandle,
+) -> Option<&'a UploadedResource> {
+    let backing = image.downcast_ref::<SharedImageBacking>()?;
+    (backing.generation == gpu.generation).then_some(&backing.uploaded)
+}
+
 /// Who has a shared image's texture again when the image is let go.
 enum TextureOwner {
     /// Its device's pool, while there is that device.
@@ -2284,13 +2294,9 @@ impl WgpuRenderer {
             // What the frame holds of Viz's table, if its client made the
             // shared image. One made on a lost device isn't drawn: its
             // client is making it again on this one.
-            if let Some(backing) = frame
-                .images
-                .get(id)
-                .and_then(|image| image.downcast_ref::<SharedImageBacking>())
-                && backing.generation == self.context.generation
-            {
-                self.resources.insert(*id, backing.uploaded.clone());
+            let image = frame.images.get(id);
+            if let Some(uploaded) = image.and_then(|image| uploaded(&self.context, image)) {
+                self.resources.insert(*id, uploaded.clone());
             }
         }
         self.videos = frame
@@ -3229,8 +3235,9 @@ impl WgpuRenderer {
                         [sqs.opacity; 4],
                     )
                 }
-                // The aggregator has replaced it with the surface's quads.
-                Material::Surface { .. } => return None,
+                // The aggregator has replaced them: with the surface's quads,
+                // and with a `Texture`.
+                Material::Surface { .. } | Material::WebGl { .. } => return None,
             };
             Some(ResolvedQuad {
                 rect: quad.rect,
@@ -4236,6 +4243,31 @@ pub(crate) mod drawing_tests {
         let copy = draw(&mut display);
         assert_eq!(px(&copy, 0, 0), [0, 0, 255, 255]);
         assert_eq!(px(&copy, 1, 1), [0, 0, 255, 255]);
+    }
+
+    /// The uppermost row is the first, also of an image that has it first, and there are as
+    /// many at a time as there is room for.
+    #[test]
+    fn an_images_rows_are_read_in_pieces() {
+        let _gpu = self::gpu();
+        let images = GpuSharedImages::new();
+        let _renderer = WgpuRenderer::offscreen(Size::new(1, 1), images.clone()).unwrap();
+        let (size, row) = (Size::new(3, 5), 3 * 4);
+        let pixels: Vec<u8> = (0..size.height).flat_map(|y| [y as u8 + 1; 12]).collect();
+        let image = images.create_shared_image(size, &pixels).unwrap();
+        images.flush();
+        let gpu = images.gpu().unwrap();
+        let read = |from, limit| {
+            let rows = crate::picture_reader::read_rows(&gpu, &image, from, limit)?;
+            assert_eq!(rows.size, size);
+            Some((rows.bytes, rows.are_last))
+        };
+        let of = |rows: std::ops::Range<usize>| pixels[rows.start * row..rows.end * row].to_vec();
+        assert_eq!(read(0, 2 * row), Some((of(0..2), false)));
+        assert_eq!(read(2, 3 * row - 1), Some((of(2..4), false)));
+        assert_eq!(read(2, 3 * row), Some((of(2..5), true)));
+        assert_eq!(read(4, 1000), Some((of(4..5), true)));
+        assert_eq!(read(5, 1000), None);
     }
 
     /// A shared image made on a device since lost isn't drawn (its

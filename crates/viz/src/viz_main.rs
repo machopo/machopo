@@ -42,13 +42,13 @@ use protocol::webgl::ToWebGl;
 use serde::Serialize;
 
 use crate::gpu_watchdog::{GpuWatchdog, Watchdog, WatchedThread};
-use crate::promised_images::PromisedImages;
 use crate::thread::{FrameSinkManagerClient, VizThreadsWatched};
 use crate::video_decoders::{
     AllVideoDecoders, ClientVideoDecoders, PastRoom, PictureDecoderFactories,
 };
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 use crate::webgl::{ClientWebGl, WebGl};
+use crate::webgl_images::WebGlImages;
 use crate::{GpuSharedImages, SoftwareVSyncSource, VSyncSource, VSyncTick, WgpuRenderer};
 
 /// How many of the browser's display's ticks wait for Viz: as many as the
@@ -923,7 +923,7 @@ pub fn run_gpu_process(
         Watchdog::Off => WatchedThread::default(),
     };
     // What WebGL draws for Viz's thread.
-    let promised = Arc::<PromisedImages>::default();
+    let promised = Arc::<WebGlImages>::default();
     // It is here till the process ends, and ANGLE with it.
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     let (webgl, webgl_watched) = {

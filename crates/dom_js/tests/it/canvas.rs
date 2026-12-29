@@ -7,6 +7,7 @@ use std::rc::Rc;
 use std::time::Instant;
 
 use canvas::CanvasData;
+use dom::PlaceholderFlush;
 use dom_api::{ClassicScript, EngineSettings, ScriptEngine};
 
 /// A window whose document has `<html><body><canvas id=c>` and its 2D
@@ -2301,7 +2302,7 @@ fn transfer_control_to_offscreen_placeholder_lifecycle() {
     );
 
     // Flushing dirty placeholders commits asynchronously and applies sizes & frames.
-    page.engine.flush_dirty_placeholders();
+    page.engine.flush_dirty_placeholders(PlaceholderFlush::Task);
     assert!(
         page.engine
             .dom_mut()
@@ -2334,7 +2335,7 @@ fn transfer_control_to_offscreen_placeholder_lifecycle() {
         false,
     );
     page.run("tctx.drawImage(timg, 0, 0);");
-    page.engine.flush_dirty_placeholders();
+    page.engine.flush_dirty_placeholders(PlaceholderFlush::Task);
     assert!(
         page.engine
             .dom_mut()
@@ -2351,7 +2352,7 @@ fn transfer_control_to_offscreen_placeholder_lifecycle() {
          dumped.close();",
     );
     assert_eq!(page.log(), "0x25 / InvalidStateError / SecurityError");
-    page.engine.flush_dirty_placeholders();
+    page.engine.flush_dirty_placeholders(PlaceholderFlush::Task);
     assert!(
         page.engine
             .dom_mut()
@@ -2396,7 +2397,7 @@ fn has_dirty_offscreen_placeholders_tracks_live_and_drops_detached() {
             .dom_mut()
             .read(|cx| cx.has_dirty_offscreen_placeholders())
     );
-    page.engine.flush_dirty_placeholders();
+    page.engine.flush_dirty_placeholders(PlaceholderFlush::Task);
     assert!(
         !page
             .engine

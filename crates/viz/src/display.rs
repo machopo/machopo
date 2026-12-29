@@ -85,11 +85,11 @@ impl TellClient {
 pub type HitTestObserver = Arc<dyn Fn(Arc<[AggregatedHitTestRegion]>) + Send + Sync>;
 
 use crate::hit_test::HitTestAggregator;
-use crate::promised_images::{LetGo, PromisedImageLease, PromisedImages};
 use crate::surface_aggregator::{
     ActivatedSurface, AggregatedFrame, OwnedAggregatedFrame, SurfaceAggregator, SurfaceManager,
 };
 use crate::video_streams::{Picture, Refresh};
+use crate::webgl_images::{ContextOf, LetGo, PromisedImageLease, WebGlImages};
 
 /// `viz::DirectRenderer`: draws an aggregated frame to some output.
 pub trait DirectRenderer {
@@ -371,11 +371,9 @@ pub enum CopyFailure {
 /// [`DirectRenderer`] on `CrGpuMain`.
 pub(crate) struct DisplayCore {
     root_frame_sink: FrameSinkId,
-    /// The other clients that may submit (`FrameSinkManagerImpl`'s
-    /// registered sinks), with the process each is in: a frame from any
-    /// other sink is dropped, as one from a renderer that has been
-    /// replaced.
-    frame_sinks: HashMap<FrameSinkId, ChildProcessId>,
+    /// Of the clients that may submit (`FrameSinkManagerImpl`'s registered
+    /// sinks): a frame from any other sink is dropped, as one from a
+    /// renderer that has been replaced.
     pub(crate) surfaces: SurfaceManager,
     aggregator: SurfaceAggregator,
     /// The sinks the last frame drawn embedded: a new frame from one of
@@ -384,6 +382,13 @@ pub(crate) struct DisplayCore {
     /// The videos the last frame drawn has, each with the picture it shows
     /// there: another needs a new draw.
     videos: HashMap<(FrameSinkId, VideoStreamId), Option<Mailbox>>,
+    /// The same of the WebGL contexts whose pictures it has, by their
+    /// numbers.
+    webgl: HashMap<ContextOf, Option<u64>>,
+    /// What the clients' WebGL contexts draw, on their thread.
+    webgl_images: Arc<WebGlImages>,
+    /// What the last hold here on one of those goes by.
+    let_go: LetGo,
     /// The shared images each client made (`CreateSharedImage`) and hasn't
     /// destroyed, by the client's sink and its own number for each
     /// (Chromium's `SharedImageManager`, by mailbox): a client names its
@@ -412,14 +417,22 @@ pub(crate) struct DisplayCore {
 }
 
 impl DisplayCore {
-    pub(crate) fn new(root_frame_sink: FrameSinkId) -> Self {
+    /// The clients' WebGL contexts draw the `webgl_images`, and the last hold on one goes by
+    /// `let_go`.
+    pub(crate) fn new(
+        root_frame_sink: FrameSinkId,
+        webgl_images: Arc<WebGlImages>,
+        let_go: LetGo,
+    ) -> Self {
         Self {
             root_frame_sink,
-            frame_sinks: HashMap::new(),
             surfaces: SurfaceManager::default(),
             aggregator: SurfaceAggregator::default(),
             embedded: HashSet::new(),
             videos: HashMap::new(),
+            webgl: HashMap::new(),
+            webgl_images,
+            let_go,
             shared_images: HashMap::new(),
             usage: SharedImageUsage::default(),
             limits: SharedImageLimits::default(),
@@ -467,7 +480,7 @@ impl DisplayCore {
     }
 
     pub(crate) fn add_frame_sink(&mut self, sink: FrameSinkId, process: ChildProcessId) {
-        self.frame_sinks.insert(sink, process);
+        self.surfaces.processes.insert(sink, process);
     }
 
     /// The registered sinks of `sink`'s process, `sink` among them; none if
@@ -476,8 +489,9 @@ impl DisplayCore {
         &self,
         sink: FrameSinkId,
     ) -> impl Iterator<Item = FrameSinkId> + '_ {
-        let process = self.frame_sinks.get(&sink).copied();
-        self.frame_sinks
+        let process = self.surfaces.processes.get(&sink).copied();
+        self.surfaces
+            .processes
             .iter()
             .filter(move |&(_, &of)| Some(of) == process)
             .map(|(&sink, _)| sink)
@@ -534,7 +548,7 @@ impl DisplayCore {
         local_surface_id: LocalSurfaceId,
         frame: CompositorFrame,
     ) -> Vec<VizHostMsg> {
-        if sink != self.root_frame_sink && !self.frame_sinks.contains_key(&sink) {
+        if sink != self.root_frame_sink && !self.surfaces.processes.contains_key(&sink) {
             tracing::debug!(?sink, "viz: dropping a frame of a sink it doesn't know");
             return Vec::new();
         }
@@ -614,7 +628,7 @@ impl DisplayCore {
         video: bool,
     ) -> Result<SharedImageCharge, NotMade> {
         // The root's too: its images are counted with its process's.
-        let Some(&process) = self.frame_sinks.get(&sink) else {
+        let Some(&process) = self.surfaces.processes.get(&sink) else {
             tracing::debug!(?sink, "viz: no shared image for a sink it doesn't know");
             return Err(NotMade::Invalid);
         };
@@ -653,21 +667,18 @@ impl DisplayCore {
         }
     }
 
-    /// The client's `CreateWebGlImage`: `picture`, which its process was `promised`,
-    /// drawn or not yet, to be let go of by `let_go`. Its memory is its context's, as a
-    /// decoder's picture's is the decoder's.
+    /// The client's `CreateWebGlImage`: `picture`, which its process was promised, drawn or
+    /// not yet. Its memory is its context's, as a decoder's picture's is the decoder's.
     pub(crate) fn create_webgl_image(
         &mut self,
         sink: FrameSinkId,
         mailbox: Mailbox,
         picture: WebGlPictureId,
-        promised: &PromisedImages,
-        let_go: &LetGo,
     ) -> TellClient {
         // Whether it may have one or not, nobody asks for this picture again.
-        let process = self.frame_sinks.get(&sink);
-        let image = process.and_then(|&process| promised.take(process, picture));
-        let lease = image.map(|image| PromisedImageLease::new(image, Arc::clone(let_go)));
+        let process = self.surfaces.processes.get(&sink);
+        let image = process.and_then(|&process| self.webgl_images.take(process, picture));
+        let lease = image.map(|image| PromisedImageLease::new(image, Arc::clone(&self.let_go)));
         let charge = match self.room_for(sink, mailbox, 0, false) {
             Ok(charge) => charge,
             Err(not_made) => return self.refuse(not_made),
@@ -790,7 +801,7 @@ impl DisplayCore {
             self.usage.remove(charge);
             self.no_video_shows(sink, mailbox, charge);
         }
-        if let Some(&process) = self.frame_sinks.get(&sink) {
+        if let Some(&process) = self.surfaces.processes.get(&sink) {
             self.usage.destroyed(process);
         }
     }
@@ -813,7 +824,7 @@ impl DisplayCore {
         frames: &[VideoFrame],
         seen: TimeTicks,
     ) -> TellClient {
-        let Some(&process) = self.frame_sinks.get(&sink) else {
+        let Some(&process) = self.surfaces.processes.get(&sink) else {
             tracing::debug!(?sink, "viz: no video for a sink it doesn't know");
             return TellClient::Nothing;
         };
@@ -854,11 +865,12 @@ impl DisplayCore {
         self.surfaces.videos.remove(sink, stream);
     }
 
-    /// The display refreshes next at `seen`: whether a video on the screen
-    /// is to show another picture then than it does, or none.
-    pub(crate) fn pick_video_frames(&mut self, seen: TimeTicks) -> bool {
+    /// The display refreshes next at `seen`: whether a video on the screen,
+    /// or a canvas that is drawn past its page, is to show another picture
+    /// then than it does, or none.
+    pub(crate) fn pick_pictures(&mut self, seen: TimeTicks) -> bool {
         self.surfaces.videos.pick(seen);
-        self.videos_changed()
+        self.videos_changed() || self.webgl_changed()
     }
 
     /// Whether a video on the screen shows another picture than the last
@@ -869,14 +881,22 @@ impl DisplayCore {
             .any(|(&video, &drawn)| self.shown_in(video) != drawn)
     }
 
-    /// Whether a video on the screen has another picture to show as the
-    /// display refreshes, now or later: the display's ticks are wanted.
-    pub(crate) fn awaits_video_frame(&self) -> bool {
+    /// Whether a WebGL context whose picture is on the screen presented
+    /// another since, or has none any more.
+    fn webgl_changed(&self) -> bool {
+        !self.webgl_images.are_shown(&self.webgl)
+    }
+
+    /// Whether a video on the screen, or a canvas that is drawn past its
+    /// page, has another picture to show as the display refreshes, now or
+    /// later: the display's ticks are wanted.
+    pub(crate) fn awaits_picture(&self) -> bool {
         let videos = &self.surfaces.videos;
         self.videos
             .keys()
             .any(|&(sink, stream)| videos.has_next(sink, stream))
             || self.videos_changed()
+            || self.webgl_changed()
     }
 
     fn shown_in(&self, (sink, stream): (FrameSinkId, VideoStreamId)) -> Option<Mailbox> {
@@ -902,6 +922,10 @@ impl DisplayCore {
             }
         }
         self.videos = drawn;
+        let webgl = &self.surfaces.webgl;
+        let number_of = |context| webgl.get(context).map(|picture| picture.number);
+        let drawn = self.aggregator.webgl();
+        self.webgl = drawn.map(|context| (context, number_of(context))).collect();
         told.into_iter()
             .filter_map(|(sink, frames)| {
                 // No more than a client's streams with a picture are.
@@ -948,8 +972,12 @@ impl DisplayCore {
         self.first_activated.remove(&sink);
         // A process with no sinks left has ended, or is ending: what it was
         // told goes with it.
-        if let Some(process) = self.frame_sinks.remove(&sink)
-            && !self.frame_sinks.values().any(|other| *other == process)
+        if let Some(process) = self.surfaces.processes.remove(&sink)
+            && !self
+                .surfaces
+                .processes
+                .values()
+                .any(|other| *other == process)
         {
             self.usage.told.remove(&process);
         }
@@ -1001,14 +1029,24 @@ impl DisplayCore {
         }
         self.needs_draw = false;
         let _span = trace_event::trace_event!("Display::Aggregate");
-        self.surfaces.videos.pick(seen);
+        self.settle_pictures(seen);
         let frame = self
             .aggregator
             .aggregate(&self.surfaces, self.root_frame_sink);
         if frame.is_none() {
             self.videos.clear();
+            self.webgl.clear();
         }
         Some(frame?.into_owned())
+    }
+
+    /// Which pictures a frame has that is seen at `seen`: each video's, and
+    /// those that the WebGL contexts present.
+    fn settle_pictures(&mut self, seen: TimeTicks) {
+        self.surfaces.videos.pick(seen);
+        let mut ids = || self.aggregator.next_resource_id();
+        let webgl = &mut self.surfaces.webgl;
+        webgl.look(&self.webgl_images, &self.let_go, &mut ids);
     }
 
     /// The frame just made, to be seen at `seen`, goes to the screen: what
@@ -1079,7 +1117,8 @@ impl<R: DirectRenderer> Display<R> {
     /// which embeds the tab; in headless mode the tab itself.
     pub fn new(renderer: R, root_frame_sink: FrameSinkId) -> Self {
         Self {
-            core: DisplayCore::new(root_frame_sink),
+            // No WebGL is drawn in the process that this is in.
+            core: DisplayCore::new(root_frame_sink, Arc::default(), Arc::new(drop)),
             renderer,
             shared_images_made: false,
             copy_results: Vec::new(),
@@ -1266,7 +1305,7 @@ impl<R: DirectRenderer> Display<R> {
     pub fn next_video_tick(&self) -> Option<Duration> {
         let now = TimeTicks::now();
         self.core
-            .awaits_video_frame()
+            .awaits_picture()
             .then(|| self.refresh.after(now).saturating_since(now))
     }
 
@@ -1274,7 +1313,7 @@ impl<R: DirectRenderer> Display<R> {
     /// video in the last frame drawn shows another picture then.
     pub fn tick_videos(&mut self) {
         let seen = self.refresh.after(TimeTicks::now());
-        if self.core.pick_video_frames(seen) {
+        if self.core.pick_pictures(seen) {
             self.core.set_needs_draw();
         }
     }
@@ -1387,7 +1426,7 @@ impl<R: DirectRenderer> Display<R> {
         self.core.needs_draw = false;
         let _span = trace_event::trace_event!("Display::DrawAndSwap");
         let seen = self.refresh.after(TimeTicks::now());
-        self.core.surfaces.videos.pick(seen);
+        self.core.settle_pictures(seen);
         match self
             .core
             .aggregator
@@ -1415,6 +1454,7 @@ impl<R: DirectRenderer> Display<R> {
             }
             None => {
                 self.core.videos.clear();
+                self.core.webgl.clear();
                 false
             }
         }
@@ -1531,6 +1571,7 @@ mod tests {
         CompositorFrameMetadata, CompositorRenderPass, DrawQuad, MAX_TEXTURE_SIZE, Material,
         RenderPassId, SharedQuadState, SurfaceId, SurfaceRange,
     };
+    use protocol::webgl::WebGlContextId;
 
     #[derive(Default)]
     struct Renderer {
@@ -2450,9 +2491,9 @@ mod tests {
     /// only the last but one is more than a client may do. It is asked for once.
     #[test]
     fn a_picture_of_webgls_is_an_image_of_no_bytes() {
-        use protocol::webgl::WebGlContextId;
         let (ours, theirs) = (ChildProcessId(1), ChildProcessId(2));
-        let mut core = DisplayCore::new(ROOT);
+        let promised = Arc::<WebGlImages>::default();
+        let mut core = DisplayCore::new(ROOT, Arc::clone(&promised), Arc::new(drop));
         core.add_frame_sink(ROOT, ChildProcessId::BROWSER);
         core.add_frame_sink(TAB, ours);
         core.set_shared_image_limits(SharedImageLimits {
@@ -2461,21 +2502,13 @@ mod tests {
             images_per_client: 2,
             bytes: 0,
         });
-        let promised = PromisedImages::default();
         let picture = |number| WebGlPictureId {
             context: WebGlContextId(1),
             number,
         };
-        let let_go: LetGo = Arc::new(drop);
         let mut make = |sink, mailbox, number| {
-            core.create_webgl_image(sink, Mailbox(mailbox), picture(number), &promised, &let_go);
-            let told = core.create_webgl_image(
-                sink,
-                Mailbox(mailbox),
-                picture(number),
-                &promised,
-                &let_go,
-            );
+            core.create_webgl_image(sink, Mailbox(mailbox), picture(number));
+            let told = core.create_webgl_image(sink, Mailbox(mailbox), picture(number));
             (told, core.shared_image_count(TAB))
         };
         let nothing = TellClient::Nothing;
@@ -2491,7 +2524,7 @@ mod tests {
         assert_eq!(make(TAB, 2, 5), (nothing, 1), "another process's");
         assert_eq!(make(TAB, 2, 9), (nothing, 1), "nobody's");
         assert_eq!(make(TAB, 2, 3), (nothing, 2));
-        let told = core.create_webgl_image(TAB, Mailbox(3), picture(4), &promised, &let_go);
+        let told = core.create_webgl_image(TAB, Mailbox(3), picture(4));
         assert_eq!(told, TellClient::BadMessage(ours));
         assert_eq!(core.shared_image_count(TAB), 2);
         assert!(promised.take(ours, picture(4)).is_none());
@@ -2502,16 +2535,15 @@ mod tests {
     #[test]
     fn a_frame_that_waited_for_an_image_is_drawn() {
         use protocol::viz::{ResourceFormat, ResourceId, SharedImage, TransferableResource};
-        let mut core = DisplayCore::new(ROOT);
+        let promised = Arc::<WebGlImages>::default();
+        let mut core = DisplayCore::new(ROOT, Arc::clone(&promised), Arc::new(drop));
         core.add_frame_sink(ROOT, ChildProcessId::BROWSER);
-        let promised = PromisedImages::default();
         let picture = WebGlPictureId {
-            context: protocol::webgl::WebGlContextId(1),
+            context: WebGlContextId(1),
             number: 1,
         };
         let promise = promised.promise(ChildProcessId::BROWSER, picture).unwrap();
-        let let_go: LetGo = Arc::new(drop);
-        core.create_webgl_image(ROOT, Mailbox(1), picture, &promised, &let_go);
+        core.create_webgl_image(ROOT, Mailbox(1), picture);
         let mut frame = frame(Color::WHITE);
         frame.resource_list.push(TransferableResource {
             id: ResourceId(1),
@@ -2680,10 +2712,10 @@ mod tests {
         next(&mut display, 3, &[(5, 1)], at(1));
         assert_eq!(core(&mut display, at(1)), Some(vec![(1, 1), (2, 4)]));
         assert_eq!(core(&mut display, at(1)), None, "the same");
-        assert!(display.core.pick_video_frames(at(2)));
+        assert!(display.core.pick_pictures(at(2)));
         assert_eq!(core(&mut display, at(2)), Some(vec![(1, 2)]));
-        assert!(!display.core.pick_video_frames(at(3)));
-        assert!(display.core.awaits_video_frame(), "the third");
+        assert!(!display.core.pick_pictures(at(3)));
+        assert!(display.core.awaits_picture(), "the third");
         assert_eq!(core(&mut display, at(3)), None);
         // Off the screen, and back on it.
         submit(&mut display, &[1]);
@@ -2693,17 +2725,103 @@ mod tests {
             core(&mut display, at(4)),
             Some(vec![(1, 3), (2, 4), (3, 5)])
         );
-        assert!(!display.core.awaits_video_frame());
+        assert!(!display.core.awaits_picture());
         display.core.destroy_shared_image(ROOT, Mailbox(3));
-        assert!(display.core.pick_video_frames(at(5)));
+        assert!(display.core.pick_pictures(at(5)));
         assert_eq!(core(&mut display, at(5)), None, "shows nothing");
-        assert!(!display.core.pick_video_frames(at(6)));
+        assert!(!display.core.pick_pictures(at(6)));
         // No frame of the root's, and none of its videos.
         next(&mut display, 1, &[(1, 9)], at(6));
-        assert!(display.core.awaits_video_frame());
+        assert!(display.core.awaits_picture());
         display.core.remove_frame_sink(ROOT);
         assert!(display.core.aggregate_owned(at(6)).is_none());
-        assert!(!display.core.awaits_video_frame());
+        assert!(!display.core.awaits_picture());
+    }
+
+    /// The part `uv_rect` of what `context` presents, on all of the output.
+    fn frame_of_webgl(context: u64) -> CompositorFrame {
+        let mut drawn = frame(Color::WHITE);
+        let uv_rect = RectF::new(0.0, 0.0, 1.0, 1.0);
+        drawn.render_pass_list[0].quad_list = vec![DrawQuad {
+            rect: uv_rect,
+            shared_quad_state: 0,
+            material: Material::WebGl {
+                context: WebGlContextId(context),
+                uv_rect,
+            },
+        }];
+        drawn
+    }
+
+    /// A canvas that is drawn past its page is drawn again when its context presents another
+    /// picture, or none any more, if the frame drawn last has it, and not else: with what is
+    /// there as it is drawn. A picture is let go of once neither shows it.
+    #[test]
+    fn what_webgl_presents_is_drawn_with_no_new_frame() {
+        let process = ChildProcessId(1);
+        let presented = Arc::<WebGlImages>::default();
+        let (lets_go, let_go) = crossbeam_channel::bounded(8);
+        let mut core = DisplayCore::new(
+            ROOT,
+            Arc::clone(&presented),
+            Arc::new(move |image| lets_go.send(image).unwrap()),
+        );
+        core.add_frame_sink(ROOT, process);
+        let now = TimeTicks::now();
+        let present = |process, context, picture: Option<u32>| {
+            let picture = picture.map(|n| (Arc::new(n) as SharedImageHandle, Size::new(4, 4)));
+            presented.present((process, WebGlContextId(context)), picture);
+        };
+        // What the frame that is drawn now has of the canvas.
+        let drawn = |core: &mut DisplayCore| {
+            let made = core.aggregate_owned(now).unwrap();
+            core.finish_draw(made.embedded.clone(), now);
+            core.needs_draw = false;
+            assert!(!core.awaits_picture() && !core.pick_pictures(now));
+            assert_eq!(made.images.len(), made.resources.len());
+            let mut images = made.images.values().map(|image| {
+                let lease = image.downcast_ref::<PromisedImageLease>().unwrap();
+                *lease.image().unwrap().downcast_ref::<u32>().unwrap()
+            });
+            let image = images.next();
+            assert!(images.next().is_none());
+            image
+        };
+        let changed = |core: &mut DisplayCore| {
+            assert_eq!(core.awaits_picture(), core.pick_pictures(now));
+            core.awaits_picture()
+        };
+        present(process, 1, Some(1));
+        assert!(!changed(&mut core), "in no frame");
+        let id = LocalSurfaceId::default();
+        core.submit_compositor_frame(ROOT, id, frame_of_webgl(1));
+        assert_eq!(drawn(&mut core), Some(1));
+        // Another context's, and another process's.
+        present(process, 2, Some(20));
+        present(ChildProcessId(2), 1, Some(21));
+        assert!(!changed(&mut core));
+        present(process, 1, Some(2));
+        present(process, 1, Some(3));
+        assert!(changed(&mut core));
+        assert!(let_go.is_empty(), "1 is on the screen");
+        assert_eq!(drawn(&mut core), Some(3));
+        assert_eq!(let_go.len(), 1);
+        present(process, 1, None);
+        assert!(changed(&mut core));
+        assert_eq!(drawn(&mut core), None);
+        // Still, it is one of the frame's.
+        present(process, 1, Some(4));
+        assert!(changed(&mut core));
+        assert_eq!(drawn(&mut core), Some(4));
+        core.submit_compositor_frame(ROOT, id, frame_of_webgl(2));
+        assert_eq!(drawn(&mut core), Some(20));
+        present(process, 1, Some(5));
+        assert!(!changed(&mut core), "it is in the frame no more");
+        // Nor is anything, once there is no frame.
+        present(process, 2, Some(6));
+        core.remove_frame_sink(ROOT);
+        assert!(core.aggregate_owned(now).is_none());
+        assert!(!core.awaits_picture());
     }
 
     /// The display a test or headless drives says when it is to be ticked

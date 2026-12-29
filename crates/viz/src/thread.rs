@@ -40,9 +40,9 @@ use viz_platform::{DEFAULT_VSYNC_INTERVAL, SoftwareVSyncSource, VSyncSource, VSy
 
 use crate::display::{DisplayCore, Pixels, SharedImageFailure, SharedImageHandle};
 use crate::gpu_watchdog::WatchedThread;
-use crate::promised_images::{LetGo, PromisedImage, PromisedImageLease, PromisedImages};
 use crate::sink_auth::{Checked, SinkGrants};
 use crate::video_streams::Refresh;
+use crate::webgl_images::{LetGo, PromisedImage, PromisedImageLease, WebGlImages};
 use crate::{
     AggregatedFrame, BeginFrameSource, CopyFailure, DirectRenderer, DisplayScheduler,
     OwnedAggregatedFrame,
@@ -157,8 +157,9 @@ enum GpuToViz {
 enum WakeEvent {
     Viz(VizMsg),
     Gpu(GpuToViz),
-    /// Some images that were promised are drawn, or never will be.
-    ImagesSettled,
+    /// There is news of what WebGL draws: some that were promised are drawn, or never will
+    /// be, or others are presented.
+    WebGlImages,
     VSync(VSyncTick),
     VSyncDisconnected,
     Timeout,
@@ -182,14 +183,14 @@ fn frame_time_ms(now: Instant, start: Instant) -> f64 {
 fn wait_for_event(
     viz_rx: &Receiver<VizMsg>,
     gpu_rx: &Receiver<GpuToViz>,
-    settled_rx: &Receiver<()>,
+    images_rx: &Receiver<()>,
     vsync_rx: Option<&Receiver<VSyncTick>>,
     timeout: Option<Duration>,
 ) -> WakeEvent {
     let mut sel = Select::new();
     let viz_idx = sel.recv(viz_rx);
     let gpu_idx = sel.recv(gpu_rx);
-    let settled_idx = sel.recv(settled_rx);
+    let images_idx = sel.recv(images_rx);
     let vsync_idx = vsync_rx.map(|r| sel.recv(r));
 
     let oper = match timeout {
@@ -210,9 +211,9 @@ fn wait_for_event(
             Ok(msg) => WakeEvent::Gpu(msg),
             Err(_) => WakeEvent::Disconnected,
         }
-    } else if idx == settled_idx {
-        match oper.recv(settled_rx) {
-            Ok(()) => WakeEvent::ImagesSettled,
+    } else if idx == images_idx {
+        match oper.recv(images_rx) {
+            Ok(()) => WakeEvent::WebGlImages,
             // This thread has the other end, too.
             Err(_) => WakeEvent::Disconnected,
         }
@@ -243,14 +244,14 @@ const LOOK_INTERVAL: Duration = Duration::from_millis(1);
 fn wait_for_event_until(
     viz_rx: &Receiver<VizMsg>,
     gpu_rx: &Receiver<GpuToViz>,
-    settled_rx: &Receiver<()>,
+    images_rx: &Receiver<()>,
     vsync_rx: Option<&Receiver<VSyncTick>>,
     by: Instant,
 ) -> WakeEvent {
     loop {
         let left = by.saturating_duration_since(Instant::now());
         let wait = if cfg!(windows) { Duration::ZERO } else { left };
-        let event = wait_for_event(viz_rx, gpu_rx, settled_rx, vsync_rx, Some(wait));
+        let event = wait_for_event(viz_rx, gpu_rx, images_rx, vsync_rx, Some(wait));
         if left.is_zero() || !matches!(event, WakeEvent::Timeout) {
             return event;
         }
@@ -593,15 +594,14 @@ where
 /// main thread is from the watchdog's start to `OnInitComplete`, and
 /// `VizCompositorThread` but while it waits for what to do next.
 ///
-/// What is `promised` is what others in the process draw for the clients:
-/// WebGL's.
+/// Another thread of the process draws the `webgl_images` for the clients.
 pub fn spawn_viz_compositor_thread_watched<R, F>(
     rx: Receiver<VizMsg>,
     init: VizInit,
     host: FrameSinkManagerClient,
     mut vsync: Box<dyn VSyncSource>,
     watched: VizThreadsWatched,
-    promised: Arc<PromisedImages>,
+    webgl_images: Arc<WebGlImages>,
     make_renderer: F,
 ) -> std::io::Result<JoinHandle<()>>
 where
@@ -652,7 +652,15 @@ where
                 return;
             }
 
-            let mut core = DisplayCore::new(init.root_frame_sink);
+            let let_go: LetGo = {
+                let to_gpu = to_gpu.clone();
+                Arc::new(move |image| {
+                    // Once `CrGpuMain` is gone it goes here.
+                    drop(to_gpu.send(VizToGpu::ReleasePromisedImage(image)));
+                })
+            };
+            let mut core =
+                DisplayCore::new(init.root_frame_sink, Arc::clone(&webgl_images), let_go);
             core.set_shared_image_limits(init.shared_image_limits);
             let hit_test_host = Arc::clone(&host);
             core.set_hit_test_observer(Arc::new(move |regions| {
@@ -672,14 +680,6 @@ where
             // `BeginFrame`s: this thread's alone (`CrGpuMain` gets a copy of
             // one with each shared image it makes), so no lock.
             let mut clients: HashMap<FrameSinkId, FrameSinkClient> = HashMap::new();
-
-            let let_go: LetGo = {
-                let to_gpu = to_gpu.clone();
-                Arc::new(move |image| {
-                    // Once `CrGpuMain` is gone it goes here.
-                    drop(to_gpu.send(VizToGpu::ReleasePromisedImage(image)));
-                })
-            };
 
             let start = Instant::now();
             // A VSync tick that fired while all interested clients were still
@@ -751,7 +751,7 @@ where
                 let wants_vsync = scheduler.wants_vsync(
                     begin_frames.has_clients_needing_begin_frame(),
                     core.has_pending_surfaces(),
-                    core.awaits_video_frame(),
+                    core.awaits_picture(),
                 );
                 vsync.set_active(wants_vsync);
             };
@@ -772,7 +772,7 @@ where
                 if let Some(unanswered) = begin_frames.next_unanswered(UNANSWERED) {
                     cap(unanswered.saturating_duration_since(now));
                 }
-                if let Some(by) = scheduler.draw_videos_by() {
+                if let Some(by) = scheduler.draw_pictures_by() {
                     cap(by.saturating_duration_since(now));
                 }
 
@@ -782,19 +782,19 @@ where
 
                 // A video's picture waits for the clients' frames for part of
                 // an interval at most, so this does no more than that often.
-                let on_time = scheduler.draw_videos_by().and(wait);
+                let on_time = scheduler.draw_pictures_by().and(wait);
                 let event = task.idle(|| match on_time {
                     Some(wait) => wait_for_event_until(
                         &rx,
                         &from_gpu,
-                        &promised.any_settled,
+                        &webgl_images.any_news,
                         vsync.external_receiver(),
                         after(now, wait),
                     ),
                     None => wait_for_event(
                         &rx,
                         &from_gpu,
-                        &promised.any_settled,
+                        &webgl_images.any_news,
                         vsync.external_receiver(),
                         wait,
                     ),
@@ -802,7 +802,7 @@ where
                 match event {
                     WakeEvent::Viz(msg) => first_viz = take(&mut grants, msg, &host),
                     WakeEvent::Gpu(msg) => handle_gpu_msg(msg, &mut scheduler, &mut core, &clients),
-                    WakeEvent::ImagesSettled => {
+                    WakeEvent::WebGlImages => {
                         let told = core.images_settled();
                         notify_activated(&mut core, told);
                     }
@@ -964,7 +964,7 @@ where
                             CompositorFrameSinkMsg::CreateWebGlImage { mailbox, picture },
                         ) => {
                             let tell =
-                                core.create_webgl_image(sink, mailbox, picture, &promised, &let_go);
+                                core.create_webgl_image(sink, mailbox, picture);
                             let process = core.sinks_in_process_of(sink);
                             if let Some(msg) = tell.tell(process.filter_map(|s| clients.get(&s))) {
                                 host(msg);
@@ -1133,8 +1133,8 @@ where
                     }
                     let now_ticks = TimeTicks::now();
                     refresh = Refresh::of(tick, Instant::now(), now_ticks);
-                    let changed = core.pick_video_frames(refresh.after(now_ticks));
-                    scheduler.videos_changed(tick, changed, asked > 0);
+                    let changed = core.pick_pictures(refresh.after(now_ticks));
+                    scheduler.pictures_changed(tick, changed, asked > 0);
                 } else if scheduler
                     .should_issue_begin_frame(core.needs_draw(), core.has_pending_surfaces())
                     && begin_frames.wants_begin_frame()
@@ -1150,10 +1150,10 @@ where
 
                 let drawing = begin_frames.is_last_pending();
                 let draw = scheduler.should_draw(core.needs_draw())
-                    || scheduler.should_draw_videos(Instant::now(), drawing);
+                    || scheduler.should_draw_pictures(Instant::now(), drawing);
                 let seen = refresh.after(TimeTicks::now());
                 if draw {
-                    scheduler.did_draw_videos();
+                    scheduler.did_draw_pictures();
                 }
                 if draw && let Some(frame) = core.aggregate_owned(seen) {
                     let copy_requests = core.take_copy_requests();
@@ -2504,7 +2504,7 @@ mod tests {
             sink_id: 1,
         };
         let (page, other) = (sink(2), sink(3));
-        let promised = Arc::<PromisedImages>::default();
+        let promised = Arc::<WebGlImages>::default();
         let hearing = Hearing::default();
         let (tx, rx) = unbounded();
         let thread = spawn_viz_compositor_thread_watched(
@@ -3012,11 +3012,11 @@ mod tests {
     fn a_wait_to_a_moment_is_over_soon_after_it() {
         let (viz, viz_rx) = unbounded();
         let (_gpu, gpu_rx) = unbounded();
-        let (_settle, settled_rx) = bounded(1);
+        let (_settle, images_rx) = bounded(1);
         let wait = Duration::from_millis(3);
         let late = (0..50).map(|_| {
             let by = Instant::now() + wait;
-            let event = wait_for_event_until(&viz_rx, &gpu_rx, &settled_rx, None, by);
+            let event = wait_for_event_until(&viz_rx, &gpu_rx, &images_rx, None, by);
             assert!(matches!(event, WakeEvent::Timeout));
             let now = Instant::now();
             assert!(now >= by, "{:?} early", by - now);
@@ -3027,7 +3027,7 @@ mod tests {
 
         let by = Instant::now() + BUSY;
         viz.send(VizMsg::Display(DisplayMsg::ForceRedraw)).unwrap();
-        let event = wait_for_event_until(&viz_rx, &gpu_rx, &settled_rx, None, by);
+        let event = wait_for_event_until(&viz_rx, &gpu_rx, &images_rx, None, by);
         assert!(matches!(event, WakeEvent::Viz(_)));
         assert!(Instant::now() < by);
     }
@@ -3191,6 +3191,70 @@ mod tests {
                 FrameSinkBadMessage::SharedImagesPastLimit
             )
         );
+        tx.send(VizMsg::Display(DisplayMsg::Shutdown)).unwrap();
+        thread.join().unwrap();
+    }
+
+    /// What a client's context presents is drawn as it comes, with no new frame.
+    #[test]
+    fn what_a_context_presents_is_drawn_with_no_new_frame() {
+        use protocol::viz::{DrawQuad, Material};
+        use protocol::webgl::WebGlContextId;
+        const CONTEXT: WebGlContextId = WebGlContextId(3);
+
+        let renderer = RecordingImages::default();
+        let drawn = renderer.drawn.clone();
+        let presented = Arc::<WebGlImages>::default();
+        let (tx, rx) = unbounded();
+        let root = FrameSinkId {
+            client_id: 0,
+            sink_id: 1,
+        };
+        let thread = spawn_viz_compositor_thread_watched(
+            rx,
+            VizInit {
+                root_frame_sink: root,
+                shared_image_limits: Default::default(),
+            },
+            no_host(),
+            Box::new(SoftwareVSyncSource::default_60hz()),
+            VizThreadsWatched::default(),
+            Arc::clone(&presented),
+            move || Ok(renderer),
+        )
+        .unwrap();
+        let client = FrameSinkClient::new(|_| {});
+        tx.send(VizMsg::RegisterFrameSinkId(
+            root,
+            ChildProcessId::BROWSER,
+            client,
+        ))
+        .unwrap();
+        let mut frame = solid_frame(1, Color::WHITE);
+        let area = RectF::new(0.0, 0.0, 1.0, 1.0);
+        frame.render_pass_list[0].quad_list.push(DrawQuad {
+            rect: area,
+            shared_quad_state: 0,
+            material: Material::WebGl {
+                context: CONTEXT,
+                uv_rect: area,
+            },
+        });
+        let local_surface_id = LocalSurfaceId::default();
+        let submit = CompositorFrameSinkMsg::SubmitCompositorFrame {
+            local_surface_id,
+            frame,
+        };
+        tx.send(VizMsg::FrameSink(root, submit)).unwrap();
+        drawn_is(&drawn, &[]);
+        for picture in [Some(1), Some(2), None, Some(3)] {
+            let image = picture.map(|number: u32| {
+                let image = Arc::new(number) as SharedImageHandle;
+                (image, Size::new(1, 1))
+            });
+            presented.present((ChildProcessId::BROWSER, CONTEXT), image);
+            drawn_is(&drawn, picture.as_slice());
+        }
         tx.send(VizMsg::Display(DisplayMsg::Shutdown)).unwrap();
         thread.join().unwrap();
     }

@@ -5,6 +5,7 @@ use compositor_paint::DisplayItemList;
 
 use gfx::{Color, PointF, RectF, Size, SizeF, VideoRotation};
 use protocol::viz::{SurfaceRange, VideoStreamId};
+use protocol::webgl::WebGlContextId;
 
 use crate::{ClientSharedImage, ClipNodeId, EffectNodeId, TransformNodeId};
 
@@ -186,11 +187,17 @@ pub struct TextureLayer {
     pub properties: LayerProperties,
 }
 
-/// What a [`TextureLayer`] shows: the image goes with the last that has it.
+/// What a [`TextureLayer`] shows.
 #[derive(Debug, Clone, PartialEq)]
-pub struct Texture {
-    pub image: ClientSharedImage,
-    pub size: Size,
+pub enum Texture {
+    /// This picture. Its image goes with the last that has it.
+    Image {
+        image: ClientSharedImage,
+        size: Size,
+    },
+    /// Whatever this context of the process's presented last, as Viz draws: another picture
+    /// takes no commit and no frame, as a video's doesn't.
+    Presented(WebGlContextId),
 }
 
 /// A video's place on the page (cc's `VideoLayer`, before Chromium's videos

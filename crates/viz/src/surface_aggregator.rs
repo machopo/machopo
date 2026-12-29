@@ -18,14 +18,15 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use base::SequenceNumber;
 use gfx::{Color, RRectF, RectF, Size, Transform};
 use protocol::viz::{
-    BlendMode, CompositorFrame, CompositorRenderPass, DrawQuad, EmbedToken, FilterOperation,
-    FrameSinkId, LocalSurfaceId, Material, RenderPassId, ResourceId, SharedQuadState, SurfaceId,
-    SurfaceRange, TransferableResource, VideoStreamId,
+    BlendMode, ChildProcessId, CompositorFrame, CompositorRenderPass, DrawQuad, EmbedToken,
+    FilterOperation, FrameSinkId, LocalSurfaceId, Material, RenderPassId, ResourceId,
+    SharedQuadState, SurfaceId, SurfaceRange, TransferableResource, VideoStreamId,
 };
+use protocol::webgl::WebGlContextId;
 
 use crate::display::SharedImageHandle;
-use crate::promised_images::PromisedImageLease;
 use crate::video_streams::VideoStreams;
+use crate::webgl_images::{ContextOf, PromisedImageLease, ShownPicture, ShownPictures};
 
 /// Maximum number of activated `LocalSurfaceId` versions kept per
 /// [`FrameSinkId`] within a single [`EmbedToken`] allocation. Bounds GPU
@@ -130,8 +131,12 @@ pub struct SurfaceManager {
     /// Authorized `(parent -> children)` embedding edges
     /// (`FrameSinkManagerImpl::RegisterFrameSinkHierarchy`).
     hierarchy: HashMap<FrameSinkId, HashSet<FrameSinkId>>,
+    /// The registered sinks, with the process each is in.
+    pub(crate) processes: HashMap<FrameSinkId, ChildProcessId>,
     /// The pictures of the sinks' videos.
     pub(crate) videos: VideoStreams,
+    /// Those that the processes' WebGL contexts present.
+    pub(crate) webgl: ShownPictures,
 }
 
 impl SurfaceManager {
@@ -659,6 +664,8 @@ pub struct SurfaceAggregator {
     /// The videos the last frame made has, whether they had a picture or
     /// not: another picture of one of them needs a new draw.
     videos: HashSet<(FrameSinkId, VideoStreamId)>,
+    /// The WebGL contexts whose pictures it has, as the videos'.
+    webgl: HashSet<ContextOf>,
 }
 
 impl Default for SurfaceAggregator {
@@ -669,6 +676,7 @@ impl Default for SurfaceAggregator {
             pass_ids: HashMap::new(),
             pass_numbers: SequenceNumber::starting_at(1),
             videos: HashSet::new(),
+            webgl: HashSet::new(),
         }
     }
 }
@@ -684,6 +692,8 @@ struct Output<'a> {
     video_numbers: HashMap<(FrameSinkId, VideoStreamId), VideoStreamId>,
     /// Every video a quad drew, with a picture or not.
     videos_seen: HashSet<(FrameSinkId, VideoStreamId)>,
+    /// Every WebGL context a quad drew the picture of, as well.
+    webgl_seen: HashSet<ContextOf>,
     embedded: HashSet<FrameSinkId>,
     /// The ids used this time; the rest are dropped after.
     used_ids: HashMap<(SurfaceId, ResourceId), ResourceId>,
@@ -716,6 +726,24 @@ impl<'a> Output<'a> {
         self.videos.insert(number, picture);
         self.video_numbers.insert((sink, stream), number);
         Some(number)
+    }
+
+    /// What `context` of `sink`'s process shows, which is among the frame's resources from
+    /// now on; `None` while it shows nothing.
+    fn webgl(
+        &mut self,
+        manager: &'a SurfaceManager,
+        sink: FrameSinkId,
+        context: WebGlContextId,
+    ) -> Option<&'a TransferableResource> {
+        let context = (*manager.processes.get(&sink)?, context);
+        self.webgl_seen.insert(context);
+        let ShownPicture {
+            resource, image, ..
+        } = manager.webgl.get(context)?;
+        self.resources.insert(resource.id, resource);
+        self.images.insert(resource.id, image);
+        Some(resource)
     }
 
     /// Takes `area` from `sink`'s budget, if it has that much left.
@@ -863,6 +891,7 @@ impl SurfaceAggregator {
             videos: HashMap::new(),
             video_numbers: HashMap::new(),
             videos_seen: HashSet::new(),
+            webgl_seen: HashSet::new(),
             embedded: HashSet::new(),
             used_ids: HashMap::new(),
             used_pass_ids: HashMap::new(),
@@ -888,6 +917,7 @@ impl SurfaceAggregator {
         self.resource_ids = out.used_ids;
         self.pass_ids = out.used_pass_ids;
         self.videos = out.videos_seen;
+        self.webgl = out.webgl_seen;
         Some(AggregatedFrame {
             render_pass_list: out.passes,
             resources: out.resources,
@@ -902,6 +932,16 @@ impl SurfaceAggregator {
     /// The videos the last frame made has, with a picture or not.
     pub(crate) fn videos(&self) -> impl Iterator<Item = (FrameSinkId, VideoStreamId)> + '_ {
         self.videos.iter().copied()
+    }
+
+    /// The WebGL contexts whose pictures the last frame made has, those with none among them.
+    pub(crate) fn webgl(&self) -> impl Iterator<Item = ContextOf> + '_ {
+        self.webgl.iter().copied()
+    }
+
+    /// For a picture that comes with no client's frame.
+    pub(crate) fn next_resource_id(&mut self) -> ResourceId {
+        ResourceId(self.aggregated_ids.get_next())
     }
 
     /// Copies `surface`, from `sink`: its passes but the root as passes of
@@ -1227,6 +1267,23 @@ impl SurfaceAggregator {
                         },
                     });
                 }
+                Material::WebGl { context, uv_rect } => {
+                    let Some(picture) = out.webgl(manager, sink, context) else {
+                        continue;
+                    };
+                    let index = *states
+                        .entry(quad.shared_quad_state)
+                        .or_insert_with(|| push_state(into, quad_state));
+                    into.quads.push(DrawQuad {
+                        rect: quad.rect,
+                        shared_quad_state: index,
+                        material: Material::Texture {
+                            resource_id: picture.id,
+                            tex_coord_rect: in_texels(uv_rect, picture.size),
+                            nearest_neighbor: false,
+                        },
+                    });
+                }
                 Material::SolidColor { color } => {
                     let index = *states
                         .entry(quad.shared_quad_state)
@@ -1337,6 +1394,17 @@ impl SurfaceAggregator {
     }
 }
 
+/// `part` of a whole of `size`, whose sides are 1 there.
+fn in_texels(part: RectF, size: Size) -> RectF {
+    let (width, height) = (size.width as f32, size.height as f32);
+    RectF::new(
+        part.x * width,
+        part.y * height,
+        part.width * width,
+        part.height * height,
+    )
+}
+
 /// Appends the surface's backdrop (strictly inside `child_size`) and, when the
 /// embedding quad exceeds a fallback surface's size, up to two non-overlapping
 /// right/bottom gutter quads (`SurfaceAggregator::EmitGutterQuadsIfNecessary`).
@@ -1440,8 +1508,8 @@ mod tests {
     use protocol::viz::{CompositorFrameMetadata, ResourceFormat, SurfaceId};
 
     use super::*;
-    use crate::promised_images::{Promise, PromisedImages};
     use crate::video_streams::Picture;
+    use crate::webgl_images::{Promise, WebGlImages};
 
     const BROWSER: FrameSinkId = FrameSinkId {
         client_id: 0,
@@ -1637,6 +1705,97 @@ mod tests {
         assert_eq!(made.videos.len(), 1);
         assert!(!draws(&aggregator, TAB, 7) && !draws(&aggregator, TAB, 9));
         assert!(draws(&aggregator, BROWSER, 7));
+    }
+
+    /// What a page's process presents is drawn as any texture is, wherever the page has it: as
+    /// one of the frame's, with ids of its own, and in its own pixels. Nothing is of a process
+    /// or a context that presents nothing, nor of a page that isn't known, but the frame says
+    /// of which it would have some.
+    #[test]
+    fn what_a_pages_process_presents_is_a_texture_of_the_frames() {
+        let (one, other) = (ChildProcessId(1), ChildProcessId(2));
+        let canvas = |context, rect| DrawQuad {
+            rect,
+            shared_quad_state: 0,
+            material: Material::WebGl {
+                context: WebGlContextId(context),
+                uv_rect: RectF::new(0.25, 0.5, 0.5, 0.25),
+            },
+        };
+        let images = WebGlImages::default();
+        let present = |process, context, image: u32, size| {
+            let image = std::sync::Arc::new(image) as SharedImageHandle;
+            images.present((process, WebGlContextId(context)), Some((image, size)));
+        };
+        present(one, 1, 10, Size::new(8, 4));
+        present(other, 1, 20, Size::new(100, 200));
+        let mut aggregator = SurfaceAggregator::default();
+        let mut manager = manager_with_tab();
+        let let_go: crate::webgl_images::LetGo = std::sync::Arc::new(drop);
+        let look = |manager: &mut SurfaceManager, aggregator: &mut SurfaceAggregator| {
+            let mut ids = || aggregator.next_resource_id();
+            manager.webgl.look(&images, &let_go, &mut ids);
+        };
+        look(&mut manager, &mut aggregator);
+        manager.processes.insert(BROWSER, other);
+        let place = RectF::new(0.0, 0.0, 2.0, 2.0);
+        let embeds = surface(TAB, RectF::new(0.0, 0.0, 4.0, 4.0));
+        let page = frame(vec![canvas(1, place), embeds], vec![], Color::WHITE);
+        submit(&mut manager, BROWSER, page);
+        // Its own resources have ids that are others in the frame.
+        let quads_of_it = vec![
+            texture(1, place),
+            canvas(1, place),
+            canvas(1, place),
+            canvas(2, place),
+        ];
+        let page = frame(quads_of_it, vec![resource(1)], Color::WHITE);
+        submit(&mut manager, TAB, page);
+        // The image, and which of its pixels.
+        let shown = |made: &AggregatedFrame<'_>| -> Vec<(u32, RectF)> {
+            let ids: HashSet<_> = made.resources.keys().collect();
+            assert_eq!(ids.len(), made.resources.len());
+            let presented = quads(made).into_iter().filter_map(|(_, _, material)| {
+                let Material::Texture {
+                    resource_id,
+                    tex_coord_rect,
+                    nearest_neighbor,
+                } = material
+                else {
+                    return None;
+                };
+                let lease = made.images.get(&resource_id)?;
+                let lease = lease.downcast_ref::<PromisedImageLease>().unwrap();
+                let image = lease.image().unwrap().downcast_ref::<u32>().unwrap();
+                assert!(!nearest_neighbor);
+                Some((*image, tex_coord_rect))
+            });
+            presented.collect()
+        };
+        let of_browser = (20, RectF::new(25.0, 100.0, 50.0, 50.0));
+        let made = aggregator.aggregate(&manager, BROWSER).unwrap();
+        assert_eq!(shown(&made), [of_browser], "nobody knows whose the tab is");
+        let seen = |aggregator: &SurfaceAggregator| {
+            let mut seen: Vec<_> = aggregator.webgl().map(|(of, id)| (of.0, id.0)).collect();
+            seen.sort_unstable();
+            seen
+        };
+        assert_eq!(seen(&aggregator), [(2, 1)]);
+
+        manager.processes.insert(TAB, one);
+        let made = aggregator.aggregate(&manager, BROWSER).unwrap();
+        let of_tab = (10, RectF::new(2.0, 2.0, 4.0, 1.0));
+        assert_eq!(shown(&made), [of_browser, of_tab, of_tab]);
+        // The tile, and each picture once.
+        assert_eq!((made.resources.len(), made.images.len()), (3, 2));
+        assert_eq!(seen(&aggregator), [(1, 1), (1, 2), (2, 1)]);
+        // Of a frame, all is as of when it was looked at.
+        present(one, 1, 11, Size::new(8, 4));
+        let made = aggregator.aggregate(&manager, BROWSER).unwrap();
+        assert_eq!(shown(&made), [of_browser, of_tab, of_tab]);
+        look(&mut manager, &mut aggregator);
+        let made = aggregator.aggregate(&manager, BROWSER).unwrap();
+        assert_eq!(shown(&made)[1].0, 11);
     }
 
     /// The aggregated quads: where they are drawn (their rects mapped),
@@ -3016,7 +3175,7 @@ mod tests {
     }
 
     /// A picture of WebGL's that `TAB` was promised, and its image as the frames have it.
-    fn promised(images: &PromisedImages, number: u64) -> (Promise, SharedImageHandle) {
+    fn promised(images: &WebGlImages, number: u64) -> (Promise, SharedImageHandle) {
         let process = protocol::viz::ChildProcessId(1);
         let picture = protocol::webgl::WebGlPictureId {
             context: protocol::webgl::WebGlContextId(1),
@@ -3057,7 +3216,7 @@ mod tests {
     #[test]
     fn a_frame_waits_for_the_images_it_draws() {
         let mut manager = manager_with_tab();
-        let images = PromisedImages::default();
+        let images = WebGlImages::default();
         let (promise, image) = promised(&images, 1);
         assert_eq!(submit_drawing(&mut manager, 1, None, vec![], 0), [1]);
         assert!(submit_drawing(&mut manager, 2, Some(&image), vec![], 0).is_empty());
@@ -3107,7 +3266,7 @@ mod tests {
         };
         let mut manager = manager_with_tab();
         manager.register_hierarchy(TAB, CHILD);
-        let images = PromisedImages::default();
+        let images = WebGlImages::default();
         let mut numbers = 0..;
         let mut next = || {
             let number = numbers.next().unwrap();

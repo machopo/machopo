@@ -26,8 +26,8 @@ use dom::{
     CanvasContext2dRef, CanvasGradient, CanvasHost, CanvasPattern, CanvasRenderingContext2d,
     CanvasStyleObject, EventTargetImpl, ExecutionContext, ImageBitmap, ImageBitmapRenderingContext,
     ImageData, ImageForCanvas, NodeRef, NodeRoot, OffscreenCanvasMode,
-    OffscreenCanvasRenderingContext2d, Path2d, PlaceholderFrame, TargetRoot, Window,
-    WorkerGlobalScope, names,
+    OffscreenCanvasRenderingContext2d, Path2d, PlaceholderFlush, PlaceholderFrame, TargetRoot,
+    Window, WorkerGlobalScope, names,
 };
 use elise::{Gc, Persistent};
 use gfx::{AlphaType, Color, FillRule};
@@ -225,17 +225,35 @@ fn settings(
     })
 }
 
-/// HTML's "serialize as a file" of `canvas`'s bitmap as it is now
-/// (`canvas::export::export_bitmap`: what was recorded drawn first, or sent
-/// to the thread that has the bitmap, its snapshot asked for and not waited
-/// for): none if it has no pixels (a width or height of 0, or past what
-/// can have them). A `SecurityError` for one that isn't origin-clean.
 fn placeholder_frame_size(image: &gfx::ImageData, fallback: (u32, u32)) -> (u32, u32) {
     image
         .decoded
         .map_or(fallback, |decoded| (decoded.width, decoded.height))
 }
 
+/// The last frame that is on `canvas`, if another draws on it: with an image of what WebGL has
+/// presented there by now, once the GPU process has drawn it.
+fn placeholder_snapshot<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    canvas: NodeRef<'gc>,
+) -> Option<PlaceholderFrame> {
+    let mut frame = cx.canvas_placeholder_snapshot(canvas)?;
+    if let Some(presented) = frame.presented.take() {
+        let image = crate::webgl::presented_image(&*presented);
+        let image = image.and_then(|(image, alpha)| {
+            let mut bitmap = webgl_bitmap(image, alpha);
+            bitmap.premultiplied_for_draw()
+        });
+        frame.image = image.map(|image| (image, false));
+    }
+    Some(frame)
+}
+
+/// HTML's "serialize as a file" of `canvas`'s bitmap as it is now
+/// (`canvas::export::export_bitmap`: what was recorded drawn first, or sent
+/// to the thread that has the bitmap, its snapshot asked for and not waited
+/// for): none if it has no pixels (a width or height of 0, or past what
+/// can have them). A `SecurityError` for one that isn't origin-clean.
 fn bitmap_to_export<'gc>(
     cx: &ApiCx<'_, 'gc>,
     canvas: NodeRef<'gc>,
@@ -244,7 +262,8 @@ fn bitmap_to_export<'gc>(
         size,
         image: frame,
         origin_clean,
-    }) = cx.canvas_placeholder_snapshot(canvas)
+        ..
+    }) = placeholder_snapshot(cx, canvas)
     {
         if !origin_clean {
             return Err(ApiError::Dom(DomException {
@@ -937,7 +956,8 @@ pub(crate) fn snapshot_bitmap_source<'gc, O: OpFront>(
                 size,
                 image: frame,
                 origin_clean,
-            }) = cx.canvas_placeholder_snapshot(canvas)
+                ..
+            }) = placeholder_snapshot(cx, canvas)
             {
                 if let Some((data, _opaque)) = frame {
                     let frame_size = placeholder_frame_size(&data, size);
@@ -1334,9 +1354,9 @@ fn record_draw<'gc>(cx: &ApiCx<'_, 'gc>, this: CanvasContext2dRef<'gc>) {
 /// Flushes all dirty placeholder-linked `OffscreenCanvas` objects in the
 /// current DOM and commits their latest snapshot to each linked `<canvas>`
 /// (`after_task` / `begin_main_frame` on the main thread, and on `BeginFrame`
-/// or before closing on dedicated workers).
-pub fn flush_dirty_placeholders(cx: &ApiCx<'_, '_>) {
-    let dirty = cx.take_dirty_offscreen_placeholders();
+/// or before closing on dedicated workers), as far as is to be at `time`.
+pub fn flush_dirty_placeholders(cx: &ApiCx<'_, '_>, time: PlaceholderFlush) {
+    let dirty = cx.take_dirty_offscreen_placeholders(time);
     for canvas in dirty {
         let placeholder_size = cx.offscreen_canvas_placeholder_size(canvas);
         let bitmap_size = cx.offscreen_canvas_bitmap_size(canvas);
@@ -1346,6 +1366,7 @@ pub fn flush_dirty_placeholders(cx: &ApiCx<'_, '_>) {
                 size: placeholder_size,
                 image: None,
                 origin_clean: true,
+                presented: None,
             },
             OffscreenCanvasMode::Context2d => {
                 let Some(context) = cx.offscreen_canvas_context_2d(canvas) else {
@@ -1364,6 +1385,7 @@ pub fn flush_dirty_placeholders(cx: &ApiCx<'_, '_>) {
                     size: placeholder_size,
                     image,
                     origin_clean,
+                    presented: None,
                 }
             }
             OffscreenCanvasMode::BitmapRenderer => {
@@ -1378,12 +1400,14 @@ pub fn flush_dirty_placeholders(cx: &ApiCx<'_, '_>) {
                         size: placeholder_size,
                         image: img.map(|img| (img, false)),
                         origin_clean,
+                        presented: None,
                     }
                 } else {
                     PlaceholderFrame {
                         size: placeholder_size,
                         image: opaque_blank_frame(bitmap_size, alpha),
                         origin_clean: true,
+                        presented: None,
                     }
                 }
             }
@@ -1391,6 +1415,7 @@ pub fn flush_dirty_placeholders(cx: &ApiCx<'_, '_>) {
                 size: placeholder_size,
                 image: None,
                 origin_clean: true,
+                presented: cx.present_webgl(canvas),
             },
         };
         cx.commit_offscreen_placeholder(canvas, frame);
@@ -3246,7 +3271,8 @@ fn source_image<'gc>(
         size,
         image: frame,
         origin_clean,
-    }) = cx.canvas_placeholder_snapshot(source)
+        ..
+    }) = placeholder_snapshot(cx, source)
     {
         if let Some((data, _opaque)) = frame {
             let frame_size = placeholder_frame_size(&data, size);

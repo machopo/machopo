@@ -15,7 +15,7 @@ mod command;
 mod extension;
 mod limits;
 
-use gfx::Size;
+use gfx::{PredefinedColorSpace, Size};
 use serde::{Deserialize, Serialize};
 
 pub use command::{BadCommand, Blocks, ClearValues, Command, Commands, Data, NoRoom, Part};
@@ -182,9 +182,27 @@ pub enum WebGlMsg {
     /// [`SHOWN_ON_THE_WAY`] says.
     /// @boundary size=fixed; reply=WebGlClientMsg::Taken; retain=webgl-context; auth=none
     Show(u64),
+    /// What it drew till now is on its canvas from now on, wherever a page's frame has that
+    /// ([`Material::WebGl`](crate::viz::Material::WebGl)), till the next is: no frame of the
+    /// page's says so. For a canvas that another thread draws on than the page's. It goes
+    /// on with another picture. As much is on the way as with `Show`, till the GPU has drawn
+    /// it: no frame waits for it, and so nothing else holds back who draws.
+    /// @boundary size=fixed; reply=WebGlClientMsg::Taken; retain=webgl-context; auth=none
+    Present,
+    /// It is told the rows of what it [presented](Self::Present) last from this one on, the
+    /// uppermost first, once all before is done: as many as go into [`MAX_READ_BYTES`]. From
+    /// the first row on, that is the picture there is by then, and from another on, the one
+    /// whose rows were told before. Nothing else is read till it was told, whatever it is
+    /// asked meanwhile: another thread waits for this.
+    /// @boundary size=fixed; reply=WebGlClientMsg::Presented; retain=none; auth=none
+    ReadPresented { from: u32 },
     /// It is told once all before it is done. Nothing else is asked till it was.
     /// @boundary size=fixed; reply=WebGlClientMsg::Answer; retain=none; auth=none
     Ask(Question),
+    /// Nobody draws with it any more, but what it presented last is still to be seen, and to
+    /// be read: all else that it has can go. Nothing else is said but `ReadPresented` and
+    /// `Close`.
+    Finish,
     /// The renderer has no use for it any more, and hears nothing more of it. Said
     /// once of each, also if it is lost.
     Close,
@@ -336,10 +354,26 @@ pub enum WebGlClientMsg {
     /// To the one question that it was asked.
     /// @boundary size=bounded(44MiB); reply=none; retain=none; auth=none
     Answer(Answer),
+    /// What it was to read of what it presented last: none if there is nothing there, or
+    /// no memory for it.
+    /// @boundary size=bounded(8MiB); reply=none; retain=none; auth=none
+    Presented(Option<PresentedRows>),
     /// It draws nothing any more, or there never was one: a GPU was reset, or
     /// what it was sent can't be. It says nothing more, and a question that it was
     /// asked has no answer.
     Lost,
+}
+
+/// Some rows of what a context presented, RGBA of a byte each, with nothing between them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, MaxWireLen)]
+pub struct PresentedRows {
+    /// The whole picture's.
+    pub size: Size,
+    /// Whether the colors are multiplied by their alpha.
+    pub is_premultiplied: bool,
+    /// What they stand for.
+    pub color_space: PredefinedColorSpace,
+    pub bytes: BoundedBigBuffer<MAX_READ_BYTES>,
 }
 
 /// What a [`Question`] is answered, each by its own.

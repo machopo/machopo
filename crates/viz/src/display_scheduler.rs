@@ -1,6 +1,7 @@
 //! Minimal `viz::DisplayScheduler`: bounds in-flight GPU swaps, coordinates
 //! when `VizCompositorThread` activates its [`viz_platform::VSyncSource`], and
-//! when a video's next picture is drawn.
+//! when the next picture is drawn of a video, or of a canvas that is drawn
+//! past its page.
 
 use std::time::{Duration, Instant};
 
@@ -17,10 +18,11 @@ pub const DEFAULT_MAX_PENDING_SWAPS: usize = 1;
 pub struct DisplayScheduler {
     max_pending_swaps: usize,
     pending_swaps: usize,
-    /// A video on the screen has another picture to show, which waits till
+    /// A video on the screen, or a canvas that WebGL draws on past its page,
+    /// has another picture to show, which waits till
     /// then at the latest for the frames its clients are making
-    /// ([`Self::videos_changed`]).
-    videos_by: Option<Instant>,
+    /// ([`Self::pictures_changed`]).
+    pictures_by: Option<Instant>,
 }
 
 impl DisplayScheduler {
@@ -29,7 +31,7 @@ impl DisplayScheduler {
         Self {
             max_pending_swaps: DEFAULT_MAX_PENDING_SWAPS,
             pending_swaps: 0,
-            videos_by: None,
+            pictures_by: None,
         }
     }
 
@@ -39,7 +41,7 @@ impl DisplayScheduler {
         Self {
             max_pending_swaps: max_pending_swaps.max(1),
             pending_swaps: 0,
-            videos_by: None,
+            pictures_by: None,
         }
     }
 
@@ -63,7 +65,8 @@ impl DisplayScheduler {
         display_needs_draw && self.can_draw()
     }
 
-    /// At `tick`: whether a video on the screen shows another picture at
+    /// At `tick`: whether a video on the screen, or a canvas that is drawn
+    /// past its page, shows another picture at
     /// the refresh to come (`changed`), and whether clients were asked for
     /// a frame at it (`asked`). Theirs, if they make one in time, is drawn
     /// with the picture, once, not each on its own: two swaps for one
@@ -71,8 +74,8 @@ impl DisplayScheduler {
     /// display waits for its surfaces the same way, till a third of the
     /// interval is left to draw in
     /// (`BeginFrameArgs::DefaultEstimatedDisplayDrawTime`).
-    pub fn videos_changed(&mut self, tick: VSyncTick, changed: bool, asked: bool) {
-        self.videos_by = changed.then(|| {
+    pub fn pictures_changed(&mut self, tick: VSyncTick, changed: bool, asked: bool) {
+        self.pictures_by = changed.then(|| {
             let wait = if asked {
                 let draw = tick.interval.checked_div(3).unwrap_or(Duration::ZERO);
                 tick.interval.saturating_sub(draw)
@@ -81,26 +84,26 @@ impl DisplayScheduler {
             };
             let by = tick.timestamp.checked_add(wait).unwrap_or(tick.timestamp);
             // One that waited for a swap has waited enough.
-            self.videos_by.map_or(by, |before| before.min(by))
+            self.pictures_by.map_or(by, |before| before.min(by))
         });
     }
 
-    /// Whether to draw for the videos' pictures now: no client is still
+    /// Whether to draw for those pictures now: no client is still
     /// making the frame it was asked for (`drawing`), or it is time.
-    pub fn should_draw_videos(&self, now: Instant, drawing: bool) -> bool {
-        self.can_draw() && self.videos_by.is_some_and(|by| !drawing || now >= by)
+    pub fn should_draw_pictures(&self, now: Instant, drawing: bool) -> bool {
+        self.can_draw() && self.pictures_by.is_some_and(|by| !drawing || now >= by)
     }
 
-    /// When to draw for the videos' pictures at the latest, if there are any
+    /// When to draw for those pictures at the latest, if there are any
     /// and a draw can start.
-    pub fn draw_videos_by(&self) -> Option<Instant> {
-        self.videos_by.filter(|_| self.can_draw())
+    pub fn draw_pictures_by(&self) -> Option<Instant> {
+        self.pictures_by.filter(|_| self.can_draw())
     }
 
-    /// The display is drawn, or had nothing to draw: each video with the
+    /// The display is drawn, or had nothing to draw: each of them with the
     /// picture it has now.
-    pub fn did_draw_videos(&mut self) {
-        self.videos_by = None;
+    pub fn did_draw_pictures(&mut self) {
+        self.pictures_by = None;
     }
 
     /// Whether `VizCompositorThread` should issue a new `BeginFrame` on the
@@ -136,15 +139,15 @@ impl DisplayScheduler {
     /// Keeps hardware VSync running steadily whenever any client still has
     /// `SetNeedsBeginFrame(true)` (avoiding per-frame start/stop churn while a
     /// client renders), any surface is waiting on an activation deadline, or
-    /// a video on the screen has another picture to come, and disables it
+    /// something on the screen has another picture to come, and disables it
     /// completely when idle.
     pub const fn wants_vsync(
         &self,
         has_clients_needing_begin_frame: bool,
         has_pending_surfaces: bool,
-        awaits_video_frame: bool,
+        awaits_picture: bool,
     ) -> bool {
-        has_clients_needing_begin_frame || has_pending_surfaces || awaits_video_frame
+        has_clients_needing_begin_frame || has_pending_surfaces || awaits_picture
     }
 }
 
@@ -242,32 +245,32 @@ mod tests {
             ..VSyncTick::new(timestamp, Duration::from_millis(9))
         };
         let mut scheduler = DisplayScheduler::new();
-        assert!(!scheduler.should_draw_videos(start, false));
-        assert_eq!(scheduler.draw_videos_by(), None);
+        assert!(!scheduler.should_draw_pictures(start, false));
+        assert_eq!(scheduler.draw_pictures_by(), None);
 
         // Nobody asked, or none that is still making its frame.
-        scheduler.videos_changed(tick(start), true, false);
-        assert_eq!(scheduler.draw_videos_by(), Some(start));
-        assert!(scheduler.should_draw_videos(start, true));
-        scheduler.did_draw_videos();
-        assert!(!scheduler.should_draw_videos(start, false));
-        scheduler.videos_changed(tick(start), true, true);
-        assert!(!scheduler.should_draw_videos(start, true));
-        assert!(scheduler.should_draw_videos(start, false));
-        assert_eq!(scheduler.draw_videos_by(), Some(ms(6)));
-        assert!(!scheduler.should_draw_videos(ms(5), true));
-        assert!(scheduler.should_draw_videos(ms(6), true));
+        scheduler.pictures_changed(tick(start), true, false);
+        assert_eq!(scheduler.draw_pictures_by(), Some(start));
+        assert!(scheduler.should_draw_pictures(start, true));
+        scheduler.did_draw_pictures();
+        assert!(!scheduler.should_draw_pictures(start, false));
+        scheduler.pictures_changed(tick(start), true, true);
+        assert!(!scheduler.should_draw_pictures(start, true));
+        assert!(scheduler.should_draw_pictures(start, false));
+        assert_eq!(scheduler.draw_pictures_by(), Some(ms(6)));
+        assert!(!scheduler.should_draw_pictures(ms(5), true));
+        assert!(scheduler.should_draw_pictures(ms(6), true));
 
         // The swap before isn't done: nothing to wake for, till it is.
         scheduler.on_swap_submitted();
-        assert!(!scheduler.should_draw_videos(ms(6), false));
-        assert_eq!(scheduler.draw_videos_by(), None);
+        assert!(!scheduler.should_draw_pictures(ms(6), false));
+        assert_eq!(scheduler.draw_pictures_by(), None);
         // One waiting since the tick before waits for no other frame.
-        scheduler.videos_changed(tick(ms(9)), true, true);
+        scheduler.pictures_changed(tick(ms(9)), true, true);
         scheduler.on_swap_ack();
-        assert_eq!(scheduler.draw_videos_by(), Some(ms(6)));
+        assert_eq!(scheduler.draw_pictures_by(), Some(ms(6)));
         // None to draw after all.
-        scheduler.videos_changed(tick(ms(18)), false, true);
-        assert_eq!(scheduler.draw_videos_by(), None);
+        scheduler.pictures_changed(tick(ms(18)), false, true);
+        assert_eq!(scheduler.draw_pictures_by(), None);
     }
 }

@@ -9,7 +9,7 @@ use compositor::{
     CompositorHandle, CompositorReceiver, CompositorScrollDelta, DocumentId, InputDispatch,
     LayerTreeHost, LayerTreeSettings, SwapPromise, ToMainThread,
 };
-use dom::NavigationType;
+use dom::{NavigationType, PlaceholderFlush};
 use gfx::{PointF, RectF, SizeF};
 use protocol::content_security_policy::WireCspViolation;
 use protocol::control_channel::BrowserSender;
@@ -1592,7 +1592,7 @@ impl RenderThread {
         // `OffscreenCanvas::PushFrameIfNeeded` via `DidProcessTask`).
         if let Some(engine) = &mut self.engine {
             engine.flush_pending_validity_patterns();
-            engine.flush_dirty_placeholders();
+            engine.flush_dirty_placeholders(PlaceholderFlush::Task);
             engine.send_webgl_commands();
             let _ = engine.dom_mut().mutate(|cx| cx.apply_placeholder_frames());
         }
@@ -5043,7 +5043,7 @@ impl ActiveRoot<'_> {
             // during `rAF` callbacks so it paints in this frame.
             if let Some(engine) = self.engine.as_mut() {
                 engine.flush_pending_validity_patterns();
-                engine.flush_dirty_placeholders();
+                engine.flush_dirty_placeholders(PlaceholderFlush::Frame);
                 // The GPU draws it while the page is laid out.
                 engine.send_webgl_commands();
                 placeholder_updated |= engine.dom_mut().mutate(|cx| cx.apply_placeholder_frames());

@@ -5,18 +5,21 @@
 //! each).
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 
+use protocol::BoundedBigBuffer;
 use protocol::viz::ChildProcessId;
 use protocol::webgl::{
-    Answer, FromWebGl, MAX_BATCH_BYTES, MAX_BYTES_ON_THE_WAY, MAX_CONTEXTS, SHOWN_ON_THE_WAY,
-    ToWebGl, WebGlClientMsg, WebGlContextId, WebGlMsg, WebGlPictureId, on_the_way,
+    Answer, FromWebGl, MAX_BATCH_BYTES, MAX_BYTES_ON_THE_WAY, MAX_CONTEXTS, MAX_READ_BYTES,
+    PresentedRows, SHOWN_ON_THE_WAY, ToWebGl, WebGlClientMsg, WebGlContextId, WebGlMsg,
+    WebGlPictureId, on_the_way,
 };
 
 use super::context::{Context, Over};
-use super::{Angle, Place, WebGl};
-use crate::promised_images::{CantPromise, Promise};
+use super::{Angle, InAngle, Place, WebGl};
+use crate::picture_reader::read_rows;
 use crate::video_decoders::PastRoom;
+use crate::webgl_images::{CantPromise, ContextOf, Promise, PromisedImage};
 
 /// How much a context is done with before its client hears that there is room for it: not
 /// each time, as that wakes the client's process.
@@ -90,7 +93,7 @@ impl Drop for ClientWebGl {
             sequence.close();
         }
         if let Some(webgl) = &self.webgl {
-            webgl.promised.process_gone(self.client.process);
+            webgl.to_viz.process_gone(self.client.process);
         }
     }
 }
@@ -119,10 +122,57 @@ struct Line {
     taken: usize,
     /// There is a question that isn't answered: it was asked to begin with.
     is_asked: bool,
+    /// What it presented is to be read, or being read.
+    is_read: bool,
+    /// It was sent the last that there is to draw.
+    is_finished: bool,
     /// It has a [`Turn`].
     has_turn: bool,
     /// Its client closed it, or it is lost: it does nothing any more.
     is_over: bool,
+}
+
+impl Line {
+    /// Whether there is room for `msg` now, which is in line then.
+    fn takes(&mut self, msg: &WebGlMsg) -> Result<(), PastRoom> {
+        let is_one_already = match msg {
+            WebGlMsg::ReadPresented { .. } => std::mem::replace(&mut self.is_read, true),
+            _ if self.is_finished => true,
+            WebGlMsg::Finish => {
+                self.is_finished = true;
+                false
+            }
+            WebGlMsg::Create { .. } | WebGlMsg::Ask(_) => {
+                std::mem::replace(&mut self.is_asked, true)
+            }
+            _ => {
+                let sum = self.on_the_way.saturating_add(bytes_of(msg));
+                if sum > MAX_BYTES_ON_THE_WAY {
+                    return Err(PastRoom);
+                }
+                self.on_the_way = sum;
+                false
+            }
+        };
+        if is_one_already {
+            Err(PastRoom)
+        } else {
+            Ok(())
+        }
+    }
+}
+
+/// A picture that a context presented, till this is dropped, as the GPU has drawn it: so
+/// long it is on the way, for the client not to be ahead of the GPU by more than there is
+/// room for.
+struct ToBeDrawn(Weak<Sequence>);
+
+impl Drop for ToBeDrawn {
+    fn drop(&mut self) {
+        if let Some(sequence) = self.0.upgrade() {
+            sequence.took(SHOWN_ON_THE_WAY);
+        }
+    }
 }
 
 impl Sequence {
@@ -148,17 +198,7 @@ impl Sequence {
         };
         let to_do = ToDo(msg, promise);
         let mut line = self.line();
-        match bytes_of(&to_do.0) {
-            Some(bytes) => {
-                let sum = line.on_the_way.saturating_add(bytes);
-                if sum > MAX_BYTES_ON_THE_WAY {
-                    return Err(PastRoom);
-                }
-                line.on_the_way = sum;
-            }
-            None if line.is_asked => return Err(PastRoom),
-            None => line.is_asked = true,
-        }
+        line.takes(&to_do.0)?;
         if line.is_over {
             // It was sent before it was heard that the context is lost, and does nothing.
             drop(line);
@@ -180,7 +220,7 @@ impl Sequence {
             context: self.id,
             number,
         };
-        let promise = webgl.promised.promise(self.client.process, picture);
+        let promise = webgl.to_viz.promise(self.client.process, picture);
         promise.map(Some).map_err(|CantPromise| PastRoom)
     }
 
@@ -226,7 +266,19 @@ impl Sequence {
         line.is_over = true;
         drop(line);
         drop(given_up);
+        self.withdraw();
         self.tell(WebGlClientMsg::Lost);
+    }
+
+    fn context(&self) -> ContextOf {
+        (self.client.process, self.id)
+    }
+
+    /// Nothing that it presented is to be seen any more.
+    fn withdraw(&self) {
+        if let Some((webgl, _)) = &self.webgl {
+            webgl.to_viz.present(self.context(), None);
+        }
     }
 
     /// The context is done with so much of what was on the way.
@@ -257,8 +309,12 @@ impl Sequence {
         place: &Place,
         to_do: ToDo,
     ) -> Result<(), Over> {
-        let Angle { display, contexts } = angle;
-        let none = || Over::Lost("there is none".into());
+        let Angle {
+            display,
+            contexts,
+            presented,
+        } = angle;
+        let (webgl, _) = self.webgl.as_ref().ok_or_else(there_is_none)?;
         let ToDo(msg, promise) = to_do;
         let bytes = bytes_of(&msg);
         match msg {
@@ -267,44 +323,105 @@ impl Sequence {
                 size,
                 buffer,
             } => {
-                let (webgl, _) = self.webgl.as_ref().ok_or_else(none)?;
                 let images = Arc::clone(&webgl.images);
                 let (context, created) = Context::new(display, images, version, size, buffer)?;
-                contexts.insert(place.number, (context, Arc::downgrade(self)));
+                let its = InAngle {
+                    context: Some(context),
+                    sequence: Arc::downgrade(self),
+                    read: None,
+                };
+                contexts.insert(place.number, its);
                 self.answers(Answer::Created(Box::new(created)));
             }
             WebGlMsg::Commands(batch) => {
-                let (context, _) = contexts.get_mut(&place.number).ok_or_else(none)?;
-                context.run(display, &batch)?;
+                at(contexts, place)?.context()?.run(display, &batch)?;
+                self.took(bytes);
             }
             WebGlMsg::Show(_) => {
-                let (context, _) = contexts.get_mut(&place.number).ok_or_else(none)?;
-                let image = context.show(display)?;
+                let image = at(contexts, place)?.context()?.show(display)?;
                 if let Some(promise) = promise {
                     promise.keep(image);
                 }
+                self.took(bytes);
+            }
+            WebGlMsg::Present => {
+                let context = at(contexts, place)?.context()?;
+                let size = context.size();
+                let to_be_drawn = ToBeDrawn(Arc::downgrade(self));
+                let image = context.show(display)?;
+                // There is none for a device that is gone, and nothing to wait for.
+                if let Some(gpu) = webgl.images.gpu().filter(|_| image.is_some()) {
+                    presented.add(&gpu, to_be_drawn);
+                }
+                let image = image.map(|image| (image, size));
+                webgl.to_viz.present(self.context(), image);
+            }
+            WebGlMsg::ReadPresented { from } => {
+                let rows = self.read_presented(webgl, &mut at(contexts, place)?.read, from);
+                // As with an answer.
+                self.line().is_read = false;
+                self.tell(WebGlClientMsg::Presented(rows));
             }
             WebGlMsg::Ask(question) => {
-                let (context, _) = contexts.get_mut(&place.number).ok_or_else(none)?;
-                self.answers(context.answer(display, question)?);
+                self.answers(at(contexts, place)?.context()?.answer(display, question)?);
             }
+            WebGlMsg::Finish => at(contexts, place)?.context = None,
             // Never in line.
             WebGlMsg::Close => {}
         }
-        if let Some(bytes) = bytes {
-            self.took(bytes);
-        }
         Ok(())
+    }
+
+    /// The rows from this one on of what it presented last, or of the picture that is `read`
+    /// already, which is kept for as long as there are more of it.
+    fn read_presented(
+        &self,
+        webgl: &WebGl,
+        read: &mut Option<Arc<PromisedImage>>,
+        from: u32,
+    ) -> Option<PresentedRows> {
+        let picture = if from == 0 {
+            webgl.to_viz.shown_by(self.context())
+        } else {
+            read.take()
+        };
+        *read = None;
+        let picture = picture?;
+        let rows = read_rows(&webgl.images.gpu()?, picture.image()?, from, MAX_READ_BYTES)?;
+        if !rows.are_last {
+            *read = Some(picture);
+        }
+        Some(PresentedRows {
+            size: rows.size,
+            is_premultiplied: rows.is_premultiplied,
+            color_space: rows.color_space,
+            bytes: BoundedBigBuffer::try_new(rows.bytes).ok()?,
+        })
     }
 }
 
-/// How much `msg` is while it is on the way, or none if it is a question: of those there is
-/// one at most.
-fn bytes_of(msg: &WebGlMsg) -> Option<usize> {
+fn there_is_none() -> Over {
+    Over::Lost("there is none".into())
+}
+
+/// What is at `place` among the `contexts`.
+fn at<'a>(contexts: &'a mut HashMap<u64, InAngle>, place: &Place) -> Result<&'a mut InAngle, Over> {
+    contexts.get_mut(&place.number).ok_or_else(there_is_none)
+}
+
+impl InAngle {
+    /// The context, if there is still something drawn with it.
+    fn context(&mut self) -> Result<&mut Context, Over> {
+        self.context.as_mut().ok_or_else(there_is_none)
+    }
+}
+
+/// How much `msg` is while it is on the way.
+fn bytes_of(msg: &WebGlMsg) -> usize {
     match msg {
-        WebGlMsg::Commands(batch) => Some(on_the_way(batch.len())),
-        WebGlMsg::Show(_) => Some(SHOWN_ON_THE_WAY),
-        _ => None,
+        WebGlMsg::Commands(batch) => on_the_way(batch.len()),
+        WebGlMsg::Show(_) | WebGlMsg::Present => SHOWN_ON_THE_WAY,
+        _ => 0,
     }
 }
 
@@ -342,6 +459,7 @@ impl Turn {
         if line.is_over {
             drop(line);
             angle.contexts.remove(&place.number);
+            sequence.withdraw();
             return None;
         }
         line.has_turn = !line.waiting.is_empty();
@@ -362,14 +480,21 @@ mod tests {
     use gfx::Size;
     use gl_angle::gl;
     use protocol::BoundedBigBuffer;
-    use protocol::webgl::{Command, DrawingBufferAttributes, Question, WebGlVersion, push};
+    use protocol::webgl::{Command, DrawingBufferAttributes, Plain, Question, WebGlVersion, push};
+
+    #[cfg(target_os = "linux")]
+    use viz_platform::linux::test_decoder::HeldQueue;
+    #[cfg(target_os = "macos")]
+    use viz_platform::macos::test_decoder::HeldQueue;
+    #[cfg(windows)]
+    use viz_platform::windows::test_decoder::HeldQueue;
 
     use super::super::tests::{TIMEOUT, webgl_for};
     use super::super::{Line as ToThread, PLACES, lock};
     use super::*;
     use crate::display::DirectRenderer;
-    use crate::promised_images::PromisedImageLease;
     use crate::surface_aggregator::AggregatedFrame;
+    use crate::webgl_images::PromisedImageLease;
     use crate::wgpu_renderer::{GpuSharedImages, WgpuRenderer, drawing_tests};
 
     const ONE: WebGlContextId = WebGlContextId(1);
@@ -568,7 +693,7 @@ mod tests {
     /// Viz's thread finds what a process was promised, and that it is drawn, or isn't to be.
     fn promised(webgl: &WebGl, context: WebGlContextId, number: u64) -> PromisedImageLease {
         let picture = WebGlPictureId { context, number };
-        let image = webgl.promised.take(ChildProcessId(7), picture);
+        let image = webgl.to_viz.take(ChildProcessId(7), picture);
         PromisedImageLease::new(image.expect("it is promised"), Arc::new(drop))
     }
 
@@ -580,7 +705,7 @@ mod tests {
         let mut process = Process::new(Some(Arc::clone(&webgl)));
         let settled = |webgl: &WebGl, image: &PromisedImageLease| {
             while !image.is_settled() {
-                webgl.promised.any_settled.recv_timeout(TIMEOUT).unwrap();
+                webgl.to_viz.any_news.recv_timeout(TIMEOUT).unwrap();
             }
             image.image().is_some()
         };
@@ -619,7 +744,7 @@ mod tests {
             context: OTHER,
             number: 4,
         };
-        assert!(webgl.promised.take(ChildProcessId(7), picture).is_none());
+        assert!(webgl.to_viz.take(ChildProcessId(7), picture).is_none());
     }
 
     /// Each counts for so much of the room, as drawing them takes long, and none is promised
@@ -644,6 +769,218 @@ mod tests {
         assert_eq!(process.send(ONE, WebGlMsg::Show(5)), Err(PastRoom));
     }
 
+    fn cleared(red: f32, blue: f32) -> WebGlMsg {
+        batch(&[
+            Command::Plain(Plain::ClearColor {
+                red,
+                green: 0.0,
+                blue,
+                alpha: 1.0,
+            }),
+            Command::Clear {
+                mask: gl::GL_COLOR_BUFFER_BIT,
+            },
+        ])
+    }
+
+    const RED: [u8; 4] = [255, 0, 0, 255];
+    const BLUE: [u8; 4] = [0, 0, 255, 255];
+
+    /// Longer than any picture is drawn for that is held.
+    const A_WHILE: std::time::Duration = std::time::Duration::from_millis(50);
+
+    impl Process {
+        /// `context` is told next that a picture isn't on the way any more, and maybe what was
+        /// drawn to it.
+        fn is_drawn(&self, context: WebGlContextId) {
+            match self.next() {
+                (of, WebGlClientMsg::Taken { bytes }) if of == context => {
+                    assert!(bytes as usize >= SHOWN_ON_THE_WAY);
+                }
+                other => panic!("{other:?}"),
+            }
+        }
+
+        /// What `context` is told of what it presented, from a row on.
+        fn read(&mut self, context: WebGlContextId, from: u32) -> Option<PresentedRows> {
+            self.send(context, WebGlMsg::ReadPresented { from })
+                .unwrap();
+            match self.next() {
+                (of, WebGlClientMsg::Presented(rows)) if of == context => rows,
+                other => panic!("{other:?}"),
+            }
+        }
+
+        /// The one color that all of it has.
+        fn color(&mut self, context: WebGlContextId) -> Option<[u8; 4]> {
+            let rows = self.read(context, 0)?;
+            assert_eq!(rows.size, Size::new(8, 8));
+            assert!(rows.is_premultiplied);
+            let (pixels, []) = rows.bytes.as_chunks::<4>() else {
+                panic!("not pixels");
+            };
+            assert_eq!(pixels.len(), 64);
+            assert!(pixels.iter().all(|pixel| *pixel == pixels[0]));
+            Some(pixels[0])
+        }
+    }
+
+    /// Viz finds it, and it can be read, till another is presented, also once nobody draws any
+    /// more. It is gone with its context.
+    #[test]
+    fn what_is_presented_is_there_till_the_next_is() {
+        let (webgl, _device) = webgl();
+        let mut process = Process::new(Some(Arc::clone(&webgl)));
+        let is_shown = |webgl: &WebGl, context| {
+            let shown = webgl.to_viz.shown_by((ChildProcessId(7), context));
+            shown.is_some_and(|image| image.image().is_some())
+        };
+        process.create(ONE);
+        process.create(OTHER);
+        assert_eq!(process.color(ONE), None);
+        assert!(!is_shown(&webgl, ONE));
+        process.send(ONE, cleared(1.0, 0.0)).unwrap();
+        assert_eq!(process.color(ONE), None, "it isn't presented");
+        process.send(ONE, WebGlMsg::Present).unwrap();
+        process.is_drawn(ONE);
+        assert!(is_shown(&webgl, ONE) && !is_shown(&webgl, OTHER));
+        process.send(ONE, cleared(0.0, 1.0)).unwrap();
+        assert_eq!(process.color(ONE), Some(RED), "the next isn't yet");
+        assert_eq!(process.color(OTHER), None);
+        // What was sent before is done first.
+        process.send(ONE, WebGlMsg::Present).unwrap();
+        process
+            .send(ONE, WebGlMsg::ReadPresented { from: 0 })
+            .unwrap();
+        process.is_drawn(ONE);
+        let blue = |(of, msg)| match msg {
+            WebGlClientMsg::Presented(Some(rows)) => (of, rows.bytes[..4] == BLUE) == (ONE, true),
+            _ => false,
+        };
+        assert!(blue(process.next()));
+        // Nor does it go with what draws it.
+        let held = Arc::strong_count(&webgl.images);
+        process.send(ONE, WebGlMsg::Finish).unwrap();
+        assert_eq!(process.color(ONE), Some(BLUE));
+        assert_eq!(Arc::strong_count(&webgl.images), held - 1, "that is gone");
+        assert!(is_shown(&webgl, ONE));
+        process.send(ONE, WebGlMsg::Close).unwrap();
+        process.send(OTHER, WebGlMsg::Present).unwrap();
+        while !is_shown(&webgl, OTHER) {
+            webgl.to_viz.any_news.recv_timeout(TIMEOUT).unwrap();
+        }
+        assert!(!is_shown(&webgl, ONE), "it was closed before");
+        // Lost, and with its process.
+        process.send(OTHER, sent(vec![0x7F])).unwrap();
+        process.refused.recv_timeout(TIMEOUT).unwrap();
+        assert!(!is_shown(&webgl, OTHER));
+        // What that one was told.
+        process.said.try_iter().count();
+        process.create(ONE);
+        process.send(ONE, WebGlMsg::Present).unwrap();
+        drop(process.contexts);
+        none_is_left(&webgl);
+        assert!(!is_shown(&webgl, ONE));
+    }
+
+    /// Its client is no further ahead of the GPU than there is room for: it hears that there
+    /// is again once the GPU has drawn it, though nothing else is done meanwhile.
+    #[test]
+    fn what_is_presented_is_on_the_way_till_the_gpu_has_drawn_it() {
+        let (webgl, _device) = webgl();
+        let mut process = Process::new(Some(Arc::clone(&webgl)));
+        process.create(ONE);
+        let go_on = busy(&webgl);
+        for _ in 0..4 {
+            process.send(ONE, WebGlMsg::Present).unwrap();
+        }
+        assert_eq!(process.send(ONE, WebGlMsg::Present), Err(PastRoom));
+        drop(go_on);
+        for _ in 0..4 {
+            process.is_drawn(ONE);
+        }
+        process.send(ONE, WebGlMsg::Close).unwrap();
+        process.create(ONE);
+
+        let gpu = webgl.images.gpu().unwrap();
+        gpu.finish();
+        let held = HeldQueue::new(&gpu.queue).unwrap();
+        process.send(ONE, WebGlMsg::Present).unwrap();
+        // The thread is done with it.
+        process.send(ONE, WebGlMsg::Ask(Question::Error)).unwrap();
+        assert_eq!(process.next(), (ONE, error(gl::GL_NO_ERROR)));
+        assert!(process.said.recv_timeout(A_WHILE).is_err());
+        drop(held);
+        process.is_drawn(ONE);
+    }
+
+    /// The whole of a large one in some pieces, though others are presented meanwhile.
+    #[test]
+    fn a_large_picture_is_read_in_pieces() {
+        const SIZE: Size = Size::new(2048, 1500);
+        const FIT: u32 = (MAX_READ_BYTES / (SIZE.width as usize * 4)) as u32;
+        use gfx::PredefinedColorSpace::DisplayP3;
+        let (webgl, _device) = webgl();
+        let mut process = Process::new(Some(Arc::clone(&webgl)));
+        let create = WebGlMsg::Create {
+            version: WebGlVersion::One,
+            size: SIZE,
+            buffer: DrawingBufferAttributes {
+                premultiplied_alpha: false,
+                ..Default::default()
+            },
+        };
+        process.send(ONE, create).unwrap();
+        process.next();
+        // Its lowest row, and the one of the second piece that is the first.
+        let row = |y: u32| {
+            Command::Plain(Plain::Scissor {
+                x: 0,
+                y: (SIZE.height - 1 - y) as i32,
+                width: SIZE.width as i32,
+                height: 1,
+            })
+        };
+        let enable = Command::Plain(Plain::Enable {
+            capability: gl::GL_SCISSOR_TEST,
+        });
+        let color_space = Command::DrawingBufferColorSpace(DisplayP3);
+        process.send(ONE, batch(&[color_space])).unwrap();
+        process.send(ONE, cleared(1.0, 0.0)).unwrap();
+        process.send(ONE, batch(&[enable, row(FIT)])).unwrap();
+        process.send(ONE, cleared(0.0, 1.0)).unwrap();
+        process.send(ONE, batch(&[row(SIZE.height - 1)])).unwrap();
+        process.send(ONE, cleared(0.0, 1.0)).unwrap();
+        process.send(ONE, WebGlMsg::Present).unwrap();
+        process.is_drawn(ONE);
+        let colors = |rows: &PresentedRows| -> Vec<[u8; 4]> {
+            assert_eq!((rows.size, rows.color_space), (SIZE, DisplayP3));
+            assert!(!rows.is_premultiplied);
+            let rows = rows.bytes.chunks(SIZE.width as usize * 4);
+            let color = |row: &[u8]| {
+                let (pixels, _) = row.as_chunks::<4>();
+                assert_eq!(pixels.len(), SIZE.width as usize);
+                assert!(pixels.iter().all(|pixel| *pixel == pixels[0]));
+                pixels[0]
+            };
+            rows.map(color).collect()
+        };
+        let first = process.read(ONE, 0).unwrap();
+        assert_eq!(colors(&first), vec![RED; FIT as usize]);
+        process.send(ONE, WebGlMsg::Present).unwrap();
+        process.is_drawn(ONE);
+        let second = process.read(ONE, FIT).unwrap();
+        let mut expected = vec![RED; (SIZE.height - FIT) as usize];
+        expected[0] = BLUE;
+        *expected.last_mut().unwrap() = BLUE;
+        assert_eq!(colors(&second), expected);
+        // That was all of it.
+        assert_eq!(process.read(ONE, FIT), None);
+        // And of another there is no such row.
+        process.read(ONE, 0).unwrap();
+        assert_eq!(process.read(ONE, SIZE.height), None);
+    }
+
     #[test]
     fn what_no_renderer_sends() {
         let (webgl, _device) = webgl();
@@ -661,6 +998,21 @@ mod tests {
             process.send(ONE, WebGlMsg::Close).unwrap();
             assert_eq!(process.send(ONE, msg()), Err(PastRoom));
         }
+        // Once it said that nobody draws any more, all but to read what is there.
+        let mut process = Process::new(Some(Arc::clone(&webgl)));
+        process.create(ONE);
+        process.send(ONE, WebGlMsg::Finish).unwrap();
+        let drawn: [fn() -> WebGlMsg; 5] = [
+            || batch(&[]),
+            || WebGlMsg::Show(1),
+            || WebGlMsg::Present,
+            || WebGlMsg::Ask(Question::Error),
+            || WebGlMsg::Finish,
+        ];
+        for msg in drawn {
+            assert_eq!(process.send(ONE, msg()), Err(PastRoom));
+        }
+        assert_eq!(process.read(ONE, 0), None);
         let mut process = Process::new(Some(Arc::clone(&webgl)));
         process.create(ONE);
         assert_eq!(process.send(ONE, create()), Err(PastRoom), "it is there");
@@ -670,6 +1022,10 @@ mod tests {
         assert_eq!(process.send(ONE, ask()), Err(PastRoom));
         process.send(OTHER, create()).unwrap();
         assert_eq!(process.send(OTHER, ask()), Err(PastRoom));
+        // Of reading there is one, whatever it is asked.
+        let read = || WebGlMsg::ReadPresented { from: 0 };
+        process.send(ONE, read()).unwrap();
+        assert_eq!(process.send(ONE, read()), Err(PastRoom));
         drop(go_on);
 
         let mut process = Process::new(Some(Arc::clone(&webgl)));

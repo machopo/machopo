@@ -3105,7 +3105,8 @@ impl FrameView {
     /// What the canvases that WebGL draws on show, each with its layer, once a frame's
     /// layers are made. One that drew since the last frame shows that from this one on,
     /// which waits for it in Viz's process; one with no layer, as it isn't shown, keeps
-    /// what it drew. There is nothing on one whose context is lost.
+    /// what it drew. There is nothing on one whose context is lost. One that an
+    /// `OffscreenCanvas` draws on shows whatever that has presented, which no frame waits for.
     pub(crate) fn show_webgl(
         &mut self,
         dom: &Dom,
@@ -3114,13 +3115,18 @@ impl FrameView {
         let compositor = &self.compositor;
         self.webgl.iter_mut().filter_map(|(&canvas, shown)| {
             let layer = compositor.foreign_layer(canvas)?;
-            let drawn = dom.read(|cx| cx.show_webgl(cx.node_by_id(canvas)?));
-            if let Some(picture) = drawn {
-                *shown = picture.map(|(picture, size)| {
-                    let image = images.create_webgl(picture);
-                    Texture { image, size }
-                });
-            }
+            dom.read(|cx| {
+                let canvas = cx.node_by_id(canvas)?;
+                if cx.is_canvas_placeholder(canvas) {
+                    *shown = cx.canvas_presented(canvas).map(Texture::Presented);
+                } else if let Some(picture) = cx.show_webgl(canvas) {
+                    *shown = picture.map(|(picture, size)| {
+                        let image = images.create_webgl(picture);
+                        Texture::Image { image, size }
+                    });
+                }
+                Some(())
+            });
             Some((layer, shown.as_ref()))
         })
     }
@@ -4631,7 +4637,9 @@ impl Frame {
             let mut drawn = Vec::new();
             let is_webgl = |canvas| {
                 let canvas = cx.node_by_id(canvas);
-                canvas.is_some_and(|canvas| cx.webgl_context(canvas).is_some())
+                canvas.is_some_and(|canvas| {
+                    cx.webgl_context(canvas).is_some() || cx.canvas_presented(canvas).is_some()
+                })
             };
             for canvas in draws {
                 // In a document of the frame tree: the top-level view,
@@ -8450,6 +8458,15 @@ mod tests {
             let context = protocol::webgl::WebGlContextId(1);
             Some(webgl::WebGlPictureId { context, number })
         }
+        fn present(&self) -> Option<()> {
+            None
+        }
+        fn presented(&self) -> Arc<dyn webgl::Presented> {
+            unreachable!("the page's thread draws")
+        }
+        fn is_behind(&self) -> bool {
+            false
+        }
         fn ask(&self, _: webgl::Question) -> Option<webgl::Answer> {
             None
         }
@@ -8542,8 +8559,8 @@ mod tests {
         };
         assert_eq!(bounds, SizeF::new(120.0, 80.0));
         let first = shows(&mut page);
-        assert!(matches!(&first[..], [(its, texture)]
-            if *its == layer && texture.size == gfx::Size::new(20, 10)));
+        assert!(matches!(&first[..], [(its, Texture::Image { size, .. })]
+            if *its == layer && *size == gfx::Size::new(20, 10)));
         assert_eq!(shows(&mut page), first, "it drew nothing since");
 
         let draw = |page: &mut Page| {

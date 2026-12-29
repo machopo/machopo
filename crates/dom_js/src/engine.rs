@@ -8,7 +8,7 @@
 use std::time::Instant;
 
 use bindings::V8PerIsolateData;
-use dom::{Dom, NodeId, NodeRoot, Window};
+use dom::{Dom, NodeId, NodeRoot, PlaceholderFlush, Window};
 use dom_api::{
     ClassicScript, ConsoleMessage, DevToolsInterrupter, DevToolsQueue, DevToolsSend,
     DocumentReadiness, EngineSettings, FrameId, PageId, ScriptEngine,
@@ -2564,11 +2564,11 @@ impl ScriptEngine for V8Engine {
         }
     }
 
-    fn flush_dirty_placeholders(&mut self) {
+    fn flush_dirty_placeholders(&mut self, flush: PlaceholderFlush) {
         let state = self.state();
         let layouts = &state.layouts;
         state.dom.mutate(|cx| {
-            dom_api::flush_dirty_placeholders(&dom_api::ApiCx::with_layouts(cx, layouts));
+            dom_api::flush_dirty_placeholders(&dom_api::ApiCx::with_layouts(cx, layouts), flush);
         });
     }
 

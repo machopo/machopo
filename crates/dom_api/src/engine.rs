@@ -6,7 +6,7 @@
 
 use std::time::Instant;
 
-use dom::{Dom, NodeId, NodeRoot};
+use dom::{Dom, NodeId, NodeRoot, PlaceholderFlush};
 
 use crate::{
     DocumentReadiness, FrameLayout, KeyInput, MouseInput, ParserHost, WebDriverActionError,
@@ -2458,8 +2458,10 @@ pub trait ScriptEngine: ParserHost {
 
     /// Flushes dirty placeholder-linked `OffscreenCanvas` objects owned by the
     /// main thread into their shared placeholder state (`after_task` and
-    /// `begin_main_frame`).
-    fn flush_dirty_placeholders(&mut self) {}
+    /// `begin_main_frame`, as `flush` says).
+    fn flush_dirty_placeholders(&mut self, flush: PlaceholderFlush) {
+        let _ = flush;
+    }
 
     /// What script had its WebGL contexts do since they were sent something goes to the
     /// GPU process: at the end of a task (Blink's `DidProcessTask`), and of a frame.
@@ -3211,6 +3213,11 @@ pub trait WorkerEngine {
 
     /// There is news of its WebGL contexts (`Cx::webgl_news`).
     fn webgl_news(&mut self) {}
+
+    /// Whether it is to skip a frame, as the GPU is behind (`Cx::is_webgl_behind`).
+    fn is_webgl_behind(&mut self) -> bool {
+        false
+    }
 
     /// Whether this worker's global has queued `requestAnimationFrame`
     /// callbacks awaiting a `BeginFrame`.

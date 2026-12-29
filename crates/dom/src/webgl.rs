@@ -4,6 +4,7 @@
 //! of it, so the context keeps that.
 
 use std::cell::Cell;
+use std::sync::Arc;
 use std::time::Duration;
 
 use elise::{
@@ -15,7 +16,8 @@ use webgl::object::{
     TransformFeedback, UniformLocation, VertexArray,
 };
 use webgl::{
-    ActiveInfo, Created, Extension, Gpu, Loss, ShaderPrecision, WebGlPictureId, WebGlVersion,
+    ActiveInfo, Created, Extension, Gpu, Loss, Presented, ShaderPrecision, WebGlPictureId,
+    WebGlVersion,
 };
 
 use crate::{
@@ -368,19 +370,21 @@ impl<'gc> Cx<'_, 'gc> {
         self.webgl_drew(context);
     }
 
+    fn live_webgl_contexts(&self) -> Vec<Gc<'gc, WebGlRenderingContext>> {
+        let slot = &self.changes.webgl_contexts;
+        let Some(contexts) = slot.take() else {
+            return Vec::new();
+        };
+        let all = contexts.get(self.gc);
+        slot.set(Some(contexts));
+        let of = |index| all.get(self.gc, index)?.context.get(self.gc);
+        (0..all.len()).filter_map(of).collect()
+    }
+
     /// Whoever draws for the DOM's WebGL contexts has news of some: one may be lost, or there
     /// may be room for another in its place.
     pub fn webgl_news(&self) {
-        let Some(contexts) = self.changes.webgl_contexts.take() else {
-            return;
-        };
-        let all = contexts.get(self.gc);
-        self.changes.webgl_contexts.set(Some(contexts));
-        for index in 0..all.len() {
-            let one = all.get(self.gc, index);
-            let Some(context) = one.and_then(|one| one.context.get(self.gc)) else {
-                continue;
-            };
+        for context in self.live_webgl_contexts() {
             let time = self.with_webgl(context, |data| {
                 data.is_lost_now();
                 data.has_room()
@@ -452,6 +456,21 @@ impl<'gc> Cx<'_, 'gc> {
         let context = self.webgl_context(canvas)?;
         let has_drawn = context.has_drawn.replace(false);
         has_drawn.then(|| self.with_webgl(context, |data| Some((data.show()?, data.size()))))
+    }
+
+    /// What the `<canvas>` that `canvas` draws on shows of its context from now on: nothing
+    /// once it is lost.
+    pub fn present_webgl(&self, canvas: Gc<'gc, EventTargetImpl>) -> Option<Arc<dyn Presented>> {
+        let context = self.webgl_context(canvas)?;
+        let has_drawn = context.has_drawn.replace(false);
+        self.with_webgl(context, |data| data.present(has_drawn))
+    }
+
+    /// Whether the GPU has so much yet to draw for one of the DOM's contexts that who draws
+    /// is to skip a frame.
+    pub fn is_webgl_behind(&self) -> bool {
+        let mut contexts = self.live_webgl_contexts().into_iter();
+        contexts.any(|context| self.with_webgl(context, |data| data.is_behind()))
     }
 
     pub fn webgl_version(&self, context: Gc<'gc, WebGlRenderingContext>) -> WebGlVersion {
