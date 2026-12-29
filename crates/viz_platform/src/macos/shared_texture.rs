@@ -38,6 +38,14 @@ pub fn registry_id(device: &wgpu::Device) -> Option<u64> {
     Some(hal.raw_device().registryID())
 }
 
+/// How much memory `adapter`'s GPU can use well, in bytes, as the system has it. None if it
+/// isn't one of Metal's.
+pub fn gpu_memory(adapter: &wgpu::Adapter) -> Option<u64> {
+    // SAFETY: nothing is destroyed through it.
+    let hal = unsafe { adapter.as_hal::<Metal>() }?;
+    Some(hal.raw_device().recommendedMaxWorkingSetSize())
+}
+
 /// Makes them, all on one device.
 pub struct SharedTextures {
     device: wgpu::Device,

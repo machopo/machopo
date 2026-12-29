@@ -465,6 +465,7 @@
   - 從 `<canvas>` 用 `transferControlToOffscreen()` 拿來的 `OffscreenCanvas`，worker 改了它的大小時，圖馬上換，頁面的排版要等 main thread，中間那幾個 frame 圖是拉開或壓扁的（Chrome 也是各走各的）。worker 結束之後最後一張留在畫面上；一個 renderer 的 context 滿了 64 個、別的 canvas 要開新的時，這種留著的先收掉，那裡變成空的。
   - `OffscreenCanvas` 的 `transferToImageBitmap()` 把 WebGL 的圖從 GPU process 讀回來（`ImageBitmap` 的像素在 renderer 裡），所以要等 GPU 畫完；Chrome 留在 GPU 上，不用等。
   - 一個 renderer 的 context 全部加起來最多 64 個，main thread 和每個 worker 的都算在內（各自同時畫的上限是 16 個和 4 個）：很多個 worker 都開滿時，後面的 `getContext()` 拿不到（Chrome 沒有加起來的上限）。
+  - 一個 renderer process 的 WebGL 合計最多用 GPU 能用的記憶體的一半，超過的那一次配置是 `OUT_OF_MEMORY`（Chrome 和 Firefox 沒有上限）；canvas 自己變大、超過時是 context 不見。用了多少是估的：驅動另外多用的不算；網頁刪掉了、但還接在沒有綁著的 framebuffer 或 vertex array 上的也不算，OpenGL 還留著它，所以故意這樣做的網頁可以用得比上限多。
   - 圖片、canvas、影片當 texture 時，像素在 renderer 裡用 CPU 準備好再送給 GPU process：1080p 的影片每張約 10 ms，4K 約 22 ms，網頁的 script 等著（Chrome 在 GPU 上直接複製，不到 1 ms）；反過來 `drawImage`、`toDataURL` 這些讀 WebGL 的 canvas 時也要等 GPU 畫完、讀回來。`<img>` 顯示的是 SVG 檔時也是在 CPU 上畫好才送。
   - `display-p3` 的畫布（`drawingBufferColorSpace`）顯示和讀回來時換算成 sRGB，比 sRGB 鮮豔的顏色變成最接近的，因為視窗是 sRGB。`ImageBitmap` 裡面一律是 sRGB，所以 `display-p3` 的畫布或 `ImageData` 先變成 `ImageBitmap`、再變成 `display-p3` 的 texture 時，鮮豔的顏色也沒了（直接變成 texture 的不會）。沒有 `drawingBufferFormat` 和 `drawingBufferStorage()`：畫布一律是每個顏色 8 位元。`WebGLObject` 沒有 `label`：Khronos 的 IDL 有，Chrome、Firefox 和 WebKit 都還沒有。
   - Linux 上只在 AMD 的 Mesa 和 lavapipe 上跑過。驅動要 Vulkan 1.3 以上、說得出自己是誰（`driverId`），和 Chromium 用 ANGLE 的 Vulkan 後端時一樣；沒有顯示卡的電腦沒有 WebGL。

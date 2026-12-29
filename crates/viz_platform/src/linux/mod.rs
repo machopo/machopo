@@ -32,7 +32,9 @@ pub use dmabuf_host::{
 pub use nv12::{ImportedPlane, PlaneMemory, open_render_node};
 pub use shared_texture::{AcquiredTexture, SharedMemory, SharedTexture, SharedTextures};
 pub use vsync::WaylandVSyncSource;
-pub use vulkan::{DmabufPlane, VulkanDriver, request_device_exporting_sync_files, vulkan_driver};
+pub use vulkan::{
+    DmabufPlane, VulkanDriver, gpu_memory, request_device_exporting_sync_files, vulkan_driver,
+};
 pub use wayland::{
     WaylandSubsurfacePresenter, WaylandWindow, WaylandWindowExtent, create_wayland_window,
 };

@@ -16,6 +16,7 @@ mod feedback;
 mod framebuffers;
 #[cfg(test)]
 mod local_storage;
+mod memory;
 mod pictures;
 #[cfg(test)]
 mod textures;
@@ -31,12 +32,13 @@ use std::time::Duration;
 use base::SequenceNumber;
 use gl_angle::{Display, Gpu};
 use protocol::gpu_channel::WebGlDrivers;
+use protocol::viz::ChildProcessId;
 #[cfg(target_os = "linux")]
-use viz_platform::linux::{SharedTextures, VulkanDriver, vulkan_driver};
+use viz_platform::linux::{SharedTextures, VulkanDriver, gpu_memory, vulkan_driver};
 #[cfg(target_os = "macos")]
-use viz_platform::macos::registry_id;
+use viz_platform::macos::{gpu_memory, registry_id};
 #[cfg(windows)]
-use viz_platform::windows::open_d3d11_device;
+use viz_platform::windows::{gpu_memory, open_d3d11_device};
 
 use crate::gpu_context::GpuContext;
 #[cfg(any(target_os = "linux", windows))]
@@ -198,6 +200,8 @@ impl OnTheGpu {
 struct InAngle {
     /// None once nobody draws with it any more.
     context: Option<Context>,
+    /// Whose it is.
+    process: ChildProcessId,
     /// Whose turns are its.
     sequence: Weak<Sequence>,
     /// The picture of its that is being read, of which more rows are to be told.
@@ -211,6 +215,9 @@ pub struct WebGl {
     to_viz: Arc<WebGlImages>,
     says_it_opens: Arc<dyn Fn(bool) + Send + Sync>,
     watched: WatchedThread,
+    /// As much of the GPU's memory as a renderer process's contexts may have together, in
+    /// bytes, once it is being opened.
+    memory_limit: OnceLock<u64>,
     /// What may draw it, to be opened when there is something to draw.
     #[cfg(target_os = "macos")]
     drivers: OnceLock<WebGlDrivers>,
@@ -234,6 +241,7 @@ impl WebGl {
             to_viz,
             says_it_opens: Arc::new(says_it_opens),
             watched,
+            memory_limit: OnceLock::new(),
             #[cfg(target_os = "macos")]
             drivers: OnceLock::new(),
             line: OnceLock::new(),
@@ -294,6 +302,10 @@ impl WebGl {
         })
     }
 
+    fn memory_limit(&self) -> u64 {
+        self.memory_limit.get().copied().unwrap_or(u64::MAX)
+    }
+
     #[cfg(any(target_os = "linux", windows))]
     fn line(&self) -> Option<&Line> {
         self.line.get()?.as_ref()
@@ -316,8 +328,13 @@ impl WebGl {
         let gpu = self.images.gpu().ok_or("there is no GPU".to_owned());
         let started = gpu.and_then(|gpu| {
             let opening = Opening::begins(&self.says_it_opens);
-            let gpu = gpu_for_angle(&gpu, drivers)?;
-            start(gpu, self.watched.clone(), opening)
+            let on = gpu_for_angle(&gpu, drivers)?;
+            // Half of it, for the other pages and what draws the window: no one page may have
+            // it all. Of a GPU that doesn't say how much it has, as much as there is.
+            let limit = gpu_memory(&gpu.adapter).map_or(u64::MAX, |bytes| bytes / 2);
+            tracing::info!(limit, "viz: a process's WebGL may have so much memory");
+            self.memory_limit.get_or_init(|| limit);
+            start(on, self.watched.clone(), opening)
         });
         started.inspect_err(|why| there_is_none(why)).ok()
     }
@@ -536,6 +553,12 @@ pub(crate) mod tests {
             )
         };
         let opened = [(true, false), (false, true)];
+        let limit = || {
+            let gpu = GpuContext::shared(None, &DeviceNeeds::default()).unwrap();
+            let memory = gpu_memory(&gpu.adapter).unwrap();
+            assert!(((1 << 27)..(1 << 40)).contains(&memory), "{memory}");
+            memory / 2
+        };
         // Viz has no device yet.
         let webgl = new();
         assert!(!webgl.post(|_| panic!("done")));
@@ -556,8 +579,10 @@ pub(crate) mod tests {
             assert!(webgl.post(|_| {}));
             let wait = || said.recv_timeout(TIMEOUT).unwrap();
             assert_eq!([wait(), wait()], opened);
+            assert_eq!(webgl.memory_limit(), limit());
         } else {
             assert_eq!(said.try_iter().collect::<Vec<_>>(), opened);
+            assert_eq!(webgl.memory_limit(), limit());
         }
         let (done, was_done) = crossbeam_channel::unbounded();
         for n in 0..100 {

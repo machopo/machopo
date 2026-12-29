@@ -139,6 +139,7 @@ Renderer 可以是 Browser process 裡的 thread，也可以是自己的 process
 - 指令寫成 postcard 的位元組（`protocol::webgl::push`、`commands`），物件的號碼由 renderer 給。GPU process 要做到那一批時才解開，直接從收到的位元組讀，不另外存。
 - GPU process 那一側是 `viz` 的 `webgl/contexts.rs`（`ClientWebGl` 在 IO thread 上收，從不等）和 `webgl/context.rs`（在 `WebGL` thread 上做）。每個 context 自己排，輪到時做一則再到隊伍的最後，所以一個網頁送很多時別的網頁不用等它全部做完。
 - 上限：一批、在路上的位元組（`MAX_BATCH_BYTES`、`MAX_BYTES_ON_THE_WAY`；做完的超過四分之一時才告訴 renderer），一個 process 的 context 數（`MAX_CONTEXTS`，比同時畫的多，因為剛不見的還沒關掉），整個 GPU process 1,024 個。超過 process 自己的上限、不認得的 context、不是指令的位元組是壞訊息；不認得的物件、整個 GPU process 滿了，只有那個 context 沒了。
+- **GPU 的記憶體**：一個 renderer process 的 context 合計最多是 GPU 能用的一半（`viz_platform` 的 `gpu_memory`；GPU process 是所有網頁共用的，內顯用的又是電腦的記憶體）。`viz` 的 `webgl/memory.rs` 記每個緩衝區、renderbuffer、texture 的每一層和 canvas 各有多少，會配置的指令做之前先算好做完是多少，超過就不做，網頁聽到 `OUT_OF_MEMORY`；canvas 自己放不下時沒有地方可以說，所以是 context 不見。三家都沒有合計的上限。不用 ANGLE 的統計：它只說已經有的，壓縮的 texture 又多算 8 到 16 倍。
 
 **WebGL 畫的圖不經過 renderer，頁面的 frame 等它**：
 

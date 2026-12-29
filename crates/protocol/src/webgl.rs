@@ -11,6 +11,7 @@
 //! What waits there is bounded: a renderer sends no more than there is room for,
 //! and one that does is ended.
 
+mod blocks;
 mod command;
 mod extension;
 mod limits;
@@ -18,6 +19,7 @@ mod limits;
 use gfx::{PredefinedColorSpace, Size};
 use serde::{Deserialize, Serialize};
 
+pub use blocks::{BLOCK_FORMATS, Block, BlockFormats};
 pub use command::{BadCommand, Blocks, ClearValues, Command, Commands, Data, NoRoom, Part};
 pub use command::{BufferId, FramebufferId, ProgramId, QueryId, RenderbufferId, SamplerId};
 pub use command::{PixelStoreParams, Plain, Texels, TextureId, UniformKind, VertexArrayId};

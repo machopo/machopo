@@ -125,28 +125,61 @@ fn integer(gl: &mut Current<'_>, name: u32) -> i32 {
     integer
 }
 
+/// How much of the GPU's memory a canvas of `size` has whose page wants it as `attributes`
+/// say, with so many `samples` a pixel, if there are several. A color has 4 bytes, and so
+/// have a depth and a stencil together. There are three pictures while Viz shows one and is
+/// given the next as the page draws another.
+fn bytes(attributes: &DrawingBufferAttributes, samples: Option<i32>, size: Size) -> u64 {
+    const PICTURES: u64 = 3;
+    let samples = samples.map(|count| u64::from(count.unsigned_abs()));
+    let has_more = attributes.depth || attributes.stencil;
+    let behind = if has_more { samples.unwrap_or(1) } else { 0 };
+    let colors = PICTURES.saturating_add(samples.unwrap_or(0));
+    u64::from(size.width)
+        .saturating_mul(u64::from(size.height))
+        .saturating_mul(colors.saturating_add(behind))
+        .saturating_mul(4)
+}
+
+fn fits(bytes: u64, room: u64) -> Result<(), Over> {
+    if bytes > room {
+        return Err(lost(format!("its canvas has {bytes} bytes, of {room}")));
+    }
+    Ok(())
+}
+
 impl DrawingBuffer {
     pub(super) fn size(&self) -> Size {
         self.size
     }
 
-    /// For a canvas of `size`, in a context that is `gl`'s and new.
+    /// How much of the GPU's memory it has, in bytes.
+    pub(super) fn bytes(&self) -> u64 {
+        let samples = self.samples.map(|samples| samples.count);
+        bytes(&self.attributes, samples, self.size)
+    }
+
+    /// For a canvas of `size`, in a context that is `gl`'s and new, if `room` bytes are
+    /// enough for it.
     pub(super) fn new(
         gl: &mut Current<'_>,
         pictures: Pictures,
         attributes: DrawingBufferAttributes,
         limits: Limits,
         size: Size,
+        room: u64,
     ) -> Result<Self, Over> {
         let size = limits.drawing_buffer(size);
         gl.enable_drawing_buffers();
-        let picture = pictures.next(gl, size).map_err(lost)?;
         let count = if attributes.antialias {
             integer(gl, gl::GL_MAX_SAMPLES).min(SAMPLES)
         } else {
             0
         };
-        let samples = (count > 1).then(|| Samples {
+        let count = (count > 1).then_some(count);
+        fits(bytes(&attributes, count, size), room)?;
+        let picture = pictures.next(gl, size).map_err(lost)?;
+        let samples = count.map(|count| Samples {
             count,
             renderbuffer: gl.create_renderbuffer(),
             resolved: gl.create_framebuffer(),
@@ -330,12 +363,19 @@ impl DrawingBuffer {
         }
     }
 
-    /// The canvas is of `size` now, with nothing on it. The viewport stays as the page has
-    /// it.
-    pub(super) fn resize(&mut self, gl: &mut Current<'_>, size: Size) -> Result<(), Over> {
+    /// The canvas is of `size` now, with nothing on it, if `room` bytes are enough for that:
+    /// its page can't be told otherwise that they aren't than by its loss. The viewport stays
+    /// as the page has it.
+    pub(super) fn resize(
+        &mut self,
+        gl: &mut Current<'_>,
+        size: Size,
+        room: u64,
+    ) -> Result<(), Over> {
+        self.size = self.limits.drawing_buffer(size);
+        fits(self.bytes(), room)?;
         self.interrupt(gl);
         gl.bind_framebuffer(gl::GL_FRAMEBUFFER, self.framebuffer);
-        self.size = self.limits.drawing_buffer(size);
         let next = self.pictures.next(gl, self.size).map_err(lost)?;
         // Nobody has seen it.
         let last = replace(&mut self.picture, next);
@@ -356,7 +396,8 @@ impl DrawingBuffer {
         color_space: PredefinedColorSpace,
     ) -> Result<(), Over> {
         self.color_space = color_space;
-        self.resize(gl, self.size)
+        // It has as much as before.
+        self.resize(gl, self.size, u64::MAX)
     }
 
     /// What the page drew till now, for Viz to show, and it goes on with another picture.
@@ -762,7 +803,7 @@ pub(super) mod tests {
         size: Size,
         buffer: DrawingBufferAttributes,
     ) -> (Context, Created) {
-        let made = Context::new(display, Arc::clone(images), version, size, buffer);
+        let made = Context::new(display, Arc::clone(images), version, size, buffer, u64::MAX);
         made.map_err(|over| format!("{over:?}")).unwrap()
     }
 
@@ -1012,11 +1053,11 @@ pub(super) mod tests {
                 ..Limits::LEAST
             };
             let attributes = DrawingBufferAttributes::default();
-            let made = DrawingBuffer::new(&mut gl, pictures, attributes, limits, SIZE);
+            let made = DrawingBuffer::new(&mut gl, pictures, attributes, limits, SIZE, u64::MAX);
             let mut buffer = made.map_err(|over| format!("{over:?}")).unwrap();
             let sizes = (1..=20).map(|side| Size::new(side, side));
             let numbers = sizes.map(|size| {
-                buffer.resize(&mut gl, size).unwrap();
+                buffer.resize(&mut gl, size, u64::MAX).unwrap();
                 let resized = buffer.picture.texture();
                 buffer.show(&mut gl).unwrap().unwrap();
                 gpu.finish();

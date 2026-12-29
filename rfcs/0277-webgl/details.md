@@ -189,7 +189,7 @@ A 的兩個地方要小心：
 
 - 2026-12-29 在這台筆電（Radeon 890M，GPU 最多用約 31 GiB 的 RAM）上，一頁一直要 64 MiB 的 texture，machopo 和 Chrome 160 都在幾秒內給到 8 GiB，沒有擋。沒有試到用光，那可能卡住整個桌面。
 - 真的網頁載入後 14 秒內，GPU process 多用的（MiB）：three.js 的 keyframes 241、水族箱 169、deck.gl 106、three.js 的 shadowmap 61、Babylon.js 的 playground 43、MapLibre 的示範地圖 40、three.js 的 sprites 26。
-- ANGLE 的 `EGL_CONTEXT_MEMORY_USAGE_ANGLE` 三個平台都有，說的是一個 context 的緩衝區、renderbuffer 和 texture 合計（每次問都把物件數一遍）。
+- ANGLE 的 `EGL_CONTEXT_MEMORY_USAGE_ANGLE` 三個平台都有，說的是一個 context 的緩衝區、renderbuffer 和 texture 合計（每次問都把物件數一遍）。壓縮的 texture 算錯了：一塊有幾個位元組就當成每個像素有幾個（`ImageDesc::getMemorySize` 用 `pixelBytes`），多算 8 到 16 倍；三張 canvas 的圖這種從外面來的不算。所以不能拿來當上限，上限是自己記的。
 
 ## 顯示卡的型號
 

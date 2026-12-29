@@ -1575,7 +1575,8 @@ fn new_context(display: &mut Display, images: &Arc<GpuSharedImages>, page: u64) 
         premultiplied_alpha: !page.is_multiple_of(5),
         is_preserved: page.is_multiple_of(7),
     };
-    let made = Context::new(display, Arc::clone(images), version_of(page), SIZE, buffer);
+    let version = version_of(page);
+    let made = Context::new(display, Arc::clone(images), version, SIZE, buffer, u64::MAX);
     made.map_err(|over| format!("{over:?}")).unwrap().0
 }
 
@@ -1618,10 +1619,24 @@ fn a_page_calls_anything_and_only_it_hears_of_it() {
             // So that there is something for the others to be about.
             let error = context.answer(display, Question::Error);
             assert_eq!(error, Ok(Answer::Error(0)), "{:?}", calls.called);
+            // Some have little memory left, which they never have more than.
+            let is_short = page % 5 == 4;
+            let room = if is_short {
+                context.bytes() + 5000
+            } else {
+                u64::MAX
+            };
+            context.has_room(room);
             for _ in 0..24 {
                 let batch = calls.batch();
                 let ran = context.run(display, &batch);
-                ran.unwrap_or_else(|over| panic!("{}", story(page, &calls.called, &over)));
+                assert!(context.bytes() <= room, "{:?}", calls.called);
+                match ran {
+                    Err(Over::Lost(why)) if is_short && why.starts_with("its canvas has") => break,
+                    ran => {
+                        ran.unwrap_or_else(|over| panic!("{}", story(page, &calls.called, &over)))
+                    }
+                }
                 let question = calls.question();
                 let answer = context.answer(display, question);
                 let answer =

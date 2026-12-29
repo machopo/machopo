@@ -34,7 +34,7 @@
 | 4c Khronos 和 WPT 的 `OffscreenCanvas` 測試，沒過的修好或說明 | 完成 | 2026-12-29 |
 | 4d fuzz、文件，整段的檢查 | 完成 | 2026-12-29 |
 | 5a SVG 檔的 `<img>` 畫進 2D 和 WebGL 的 canvas | 完成 | 2026-12-29 |
-| 5b GPU 記憶體的上限 | | |
+| 5b GPU 記憶體的上限 | 完成 | 2026-12-29 |
 | 5c 一直弄壞 GPU 的網站不給 WebGL | | |
 | 5d 影片在 GPU 上直接變成 texture | | |
 | 5e 量效能：看不到的 canvas 變慢、上傳少複製一次、啟動 | | |
@@ -687,3 +687,27 @@ GPU 忙得過來時一樣；忙不過來時，worker 的比頁面自己畫的還
 **mutation test**：45 條，一次編進去，第一輪抓到 38 條。沒抓到的 7 條都補了測試，重跑都抓到：圖只畫下面那一部分時的位置和高度、高是 0 的圖、什麼都沒畫時不算用過別的來源的圖、別的來源的圖做的 `ImageBitmap`、自己給了大小的 `texImage2D`、`copy` 模式。最後一條原本以為是多的檢查，拿掉之後新的測試才看出來：有裁切時，`copy` 會把裁切外面的也清掉。
 
 **測試**：`gfx`、`canvas`、`dom`、`dom_api`、`dom_js`、`renderer`、`webgl` 全部過；WPT 的 `html/canvas` 清單上的 3,184 項都和預期一樣；整個 workspace 的 clippy、`cargo fmt --check`、八個 `sanity.py` 通過。
+
+### 5b（2026-12-29，同一台）
+
+**做了什麼**：一個 renderer process 的 WebGL 合計最多用 GPU 能用的記憶體的一半（這台是 10.5 GiB）。會配置的指令做之前先算做完是多少，超過就不做，網頁聽到 `OUT_OF_MEMORY`，之前有的都還在，可以繼續畫。
+
+- **自己記，不用 ANGLE 的統計**：它把壓縮的 texture 多算 8 到 16 倍，而且只說得出已經有的（`details.md` 的「GPU 記憶體的上限」）。
+- **比 GPU 收得下的還大的**照舊是 ANGLE 說的 `INVALID_VALUE`，和有沒有空間無關。
+- **canvas 自己放不下時是 context 不見**：網頁改 `width`、`height` 時沒有地方可以說錯誤，和驅動配置失敗時一樣。
+- 不算的有兩種，寫在 `docs/limitations.md`。
+- **花多少時間**（release，各 5,000 次，每次幾 µs，誤差約 0.05）：`bufferData` 到同一個緩衝區 0.18 → 0.26，到很多個 0.24–0.32 → 0.32–0.36；16×16 的 `texImage2D` 0.56–0.62 → 0.66–0.70。每次配置多約 0.1 µs，畫的指令不受影響。
+
+**寫的過程中找到的**：
+
+- **網頁同一種錯誤聽到兩次。** 要知道一次配置有沒有失敗，得先把 ANGLE 之前的錯誤收下來；網頁接著又錯一次同一種時，收下來的和 ANGLE 的各有一份，但 OpenGL 同一種只記一個。Khronos 的 `draw_elements` 和 `draw_elements_instanced` 因此不過。改成回答 `getError` 時兩邊合起來算。
+- **沒有做的也記了帳**：壓縮的 texture 說資料在緩衝區裡、但沒有綁著緩衝區時，什麼都不會做，也沒有錯誤。隨機指令的測試（留很少空間、檢查有沒有超過）換新的種子時，一半會碰到。
+- **可以躲過上限**：平面的 texture 說自己深度是 0 時算成 0 個位元組，ANGLE 根本不看那個數字。後面這兩種都只有惡意的 renderer 才會送。
+
+**Khronos 的整套**（Radeon）：WebGL 1 過 971 頁裡的 968 頁（42 秒），WebGL 2 過 2,865 頁裡的 2,860 頁（414 秒），和這一步之前一樣，沒過的都在清單上。
+
+**隨機指令**：顯示卡上 6,000 頁、lavapipe 上 3,600 頁，五頁裡一頁只留 5,000 個位元組，都過；最後的程式再用新的種子跑 2,400 頁和 1,800 頁，也都過。
+
+**mutation test**：70 條全部抓到。第一輪有 3 條沒抓到（canvas 有多少空間時沒有扣掉別的 context 的、負的大小當成很大的數、把之前的錯誤當成這次分配的），各補了測試。
+
+**測試**：`protocol`、`gl_angle`、`viz_platform`、`webgl`、`viz` 全部過，`renderer` 和 `dom_js` 的 WebGL 測試過；`viz` 的 WebGL 測試也用 lavapipe 跑過。整個 workspace 的 clippy、`cargo fmt --check`、八個 `sanity.py` 通過。`viz_platform` 問 GPU 有多少記憶體的三個平台都有寫，Windows 和 macOS 的只從這台檢查編得過，留到整份 RFC 做完時跑。

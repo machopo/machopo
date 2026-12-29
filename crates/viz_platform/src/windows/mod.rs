@@ -29,7 +29,7 @@ use windows::Win32::System::Threading::{
 };
 use windows::core::{GUID, HRESULT, Interface as _, PCWSTR, s, w};
 
-pub use adapters::gpu_listed;
+pub use adapters::{gpu_listed, gpu_memory};
 pub use d3d11::open_d3d11_device;
 pub use dcomp::WindowsDCompPresenter;
 pub use nv12::{d3d12_device, is_device_removed, nv12_texture};

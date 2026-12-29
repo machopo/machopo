@@ -261,6 +261,20 @@ pub fn vulkan_driver(adapter: &wgpu::Adapter) -> Option<VulkanDriver> {
     })
 }
 
+/// How much memory `adapter`'s GPU can use well, in bytes: its own, or what the driver takes
+/// for that where it has the computer's. None if it isn't Vulkan's.
+pub fn gpu_memory(adapter: &wgpu::Adapter) -> Option<u64> {
+    // SAFETY: only what the adapter is is asked, which it is alive for.
+    let hal = unsafe { adapter.as_hal::<wgpu::hal::api::Vulkan>() }?;
+    let instance = hal.shared_instance().raw_instance();
+    // SAFETY: the device is of the instance.
+    let memory =
+        unsafe { instance.get_physical_device_memory_properties(hal.raw_physical_device()) };
+    let heaps = memory.memory_heaps_as_slice().iter();
+    let its = heaps.filter(|heap| heap.flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL));
+    Some(its.map(|heap| heap.size).fold(0, u64::saturating_add))
+}
+
 /// What a shared image is for, here and elsewhere.
 pub(super) struct ImageKind {
     pub(super) label: &'static str,

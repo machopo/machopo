@@ -31,6 +31,18 @@ pub fn gpu_listed() -> Option<String> {
         })
 }
 
+/// How much memory `adapter`'s GPU can use well, in bytes: its own, and what the system lets
+/// it have of the computer's if that is as good to it. None if it isn't one of Direct3D's.
+pub fn gpu_memory(adapter: &wgpu::Adapter) -> Option<u64> {
+    // SAFETY: only what the adapter is is asked, which it is alive for.
+    let hal = unsafe { adapter.as_hal::<wgpu::hal::api::Dx12>() }?;
+    // SAFETY: `raw_adapter` is a valid `IDXGIAdapter` COM object.
+    let desc = unsafe { hal.raw_adapter().GetDesc() }.ok()?;
+    let is_apart = adapter.get_info().device_type == wgpu::DeviceType::DiscreteGpu;
+    let shared = if is_apart { 0 } else { desc.SharedSystemMemory };
+    u64::try_from(desc.DedicatedVideoMemory.saturating_add(shared)).ok()
+}
+
 fn is_a_gpu(desc: &DXGI_ADAPTER_DESC1) -> bool {
     #[expect(
         clippy::cast_possible_wrap,
@@ -85,6 +97,20 @@ mod tests {
         match gpu_listed() {
             Some(listed) => assert!(found.contains(&listed), "{listed:?}: {found:?}"),
             None => assert!(found.is_empty(), "{found:?}"),
+        }
+    }
+
+    /// WARP's is the computer's. No GPU has less than 128 MiB, and none a TiB.
+    #[test]
+    fn a_gpu_has_so_much_memory() {
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+            backends: wgpu::Backends::DX12,
+            ..wgpu::InstanceDescriptor::new_without_display_handle()
+        });
+        for adapter in pollster::block_on(instance.enumerate_adapters(wgpu::Backends::DX12)) {
+            let memory = gpu_memory(&adapter).unwrap();
+            let name = adapter.get_info().name;
+            assert!(((1 << 27)..(1 << 40)).contains(&memory), "{name}: {memory}");
         }
     }
 }

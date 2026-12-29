@@ -324,9 +324,12 @@ impl Sequence {
                 buffer,
             } => {
                 let images = Arc::clone(&webgl.images);
-                let (context, created) = Context::new(display, images, version, size, buffer)?;
+                let room = self.room(webgl, contexts, place);
+                let made = Context::new(display, images, version, size, buffer, room);
+                let (context, created) = made?;
                 let its = InAngle {
                     context: Some(context),
+                    process: self.client.process,
                     sequence: Arc::downgrade(self),
                     read: None,
                 };
@@ -334,7 +337,10 @@ impl Sequence {
                 self.answers(Answer::Created(Box::new(created)));
             }
             WebGlMsg::Commands(batch) => {
-                at(contexts, place)?.context()?.run(display, &batch)?;
+                let room = self.room(webgl, contexts, place);
+                let context = at(contexts, place)?.context()?;
+                context.has_room(room);
+                context.run(display, &batch)?;
                 self.took(bytes);
             }
             WebGlMsg::Show(_) => {
@@ -370,6 +376,18 @@ impl Sequence {
             WebGlMsg::Close => {}
         }
         Ok(())
+    }
+
+    /// How much of the GPU's memory the one at `place` may have: what the others of its
+    /// process leave of what they all may.
+    fn room(&self, webgl: &WebGl, contexts: &HashMap<u64, InAngle>, place: &Place) -> u64 {
+        let its = |(number, other): (&u64, &InAngle)| {
+            let is_another = *number != place.number && other.process == self.client.process;
+            let context = other.context.as_ref().filter(|_| is_another);
+            context.map_or(0, Context::bytes)
+        };
+        let others = contexts.iter().map(its).fold(0, u64::saturating_add);
+        webgl.memory_limit().saturating_sub(others)
     }
 
     /// The rows from this one on of what it presented last, or of the picture that is `read`
@@ -480,7 +498,9 @@ mod tests {
     use gfx::Size;
     use gl_angle::gl;
     use protocol::BoundedBigBuffer;
-    use protocol::webgl::{Command, DrawingBufferAttributes, Plain, Question, WebGlVersion, push};
+    use protocol::webgl::{
+        BufferId, Command, DrawingBufferAttributes, Plain, Question, WebGlVersion, push,
+    };
 
     #[cfg(target_os = "linux")]
     use viz_platform::linux::test_decoder::HeldQueue;
@@ -510,11 +530,15 @@ mod tests {
 
     impl Process {
         fn new(webgl: Option<Arc<WebGl>>) -> Self {
+            Self::of(ChildProcessId(7), webgl)
+        }
+
+        fn of(id: ChildProcessId, webgl: Option<Arc<WebGl>>) -> Self {
             let ((tell, said), (refuse, refused)) = (unbounded(), unbounded());
             // A test may be over before the thread, which is the others' as well, is done
             // with all that it was sent.
             let contexts = ClientWebGl::new(
-                ChildProcessId(7),
+                id,
                 webgl,
                 move |msg| {
                     tell.send(msg).ok();
@@ -691,6 +715,63 @@ mod tests {
     }
 
     /// Viz's thread finds what a process was promised, and that it is drawn, or isn't to be.
+    /// What one has there is no room for in the others of its process; another process has as
+    /// much for itself.
+    #[test]
+    fn the_contexts_of_a_process_share_so_much_memory() {
+        /// Three pictures, and of four samples a pixel a color and a depth.
+        const CANVAS: u64 = 8 * 8 * 4 * (3 + 4 + 4);
+        let (webgl, _device) = webgl();
+        webgl.memory_limit.set(2 * CANVAS + 1000).unwrap();
+        let mut process = Process::new(Some(Arc::clone(&webgl)));
+        let mut another = Process::of(ChildProcessId(8), Some(Arc::clone(&webgl)));
+        let array = gl::GL_ARRAY_BUFFER;
+        let (full, right) = (gl::GL_OUT_OF_MEMORY, gl::GL_NO_ERROR);
+        let has = |process: &mut Process, context, size, wrong| {
+            let data = Command::BufferData {
+                target: array,
+                size,
+                usage: gl::GL_STATIC_DRAW,
+            };
+            process.send(context, batch(&[data])).unwrap();
+            let ask = WebGlMsg::Ask(Question::Error);
+            process.send(context, ask).unwrap();
+            assert_eq!(process.next(), (context, error(wrong)), "{size}");
+        };
+        let create = |process: &mut Process, context| {
+            process.create(context);
+            let buffer = BufferId(1);
+            let bound = [
+                Command::CreateBuffer { buffer },
+                Command::BindBuffer {
+                    target: array,
+                    buffer: Some(buffer),
+                },
+            ];
+            process.send(context, batch(&bound)).unwrap();
+        };
+        create(&mut process, ONE);
+        create(&mut process, OTHER);
+        has(&mut process, ONE, 600, right);
+        has(&mut process, OTHER, 401, full);
+        has(&mut process, OTHER, 400, right);
+        has(&mut process, ONE, 601, full);
+        create(&mut another, ONE);
+        has(&mut another, ONE, (CANVAS + 1000).cast_signed(), right);
+
+        // There is none for a third, till another is closed.
+        let third = WebGlContextId(3);
+        process.send(third, self::create()).unwrap();
+        assert_eq!(process.next(), (third, WebGlClientMsg::Lost));
+        process.send(OTHER, WebGlMsg::Close).unwrap();
+        has(&mut process, ONE, (CANVAS + 1000).cast_signed(), right);
+        let fourth = WebGlContextId(4);
+        process.send(fourth, self::create()).unwrap();
+        assert_eq!(process.next(), (fourth, WebGlClientMsg::Lost));
+        has(&mut process, ONE, 1000, right);
+        create(&mut process, WebGlContextId(5));
+    }
+
     fn promised(webgl: &WebGl, context: WebGlContextId, number: u64) -> PromisedImageLease {
         let picture = WebGlPictureId { context, number };
         let image = webgl.to_viz.take(ChildProcessId(7), picture);

@@ -240,7 +240,9 @@ mod tests {
 
     use wgpu::hal::api::Vulkan;
 
-    use super::super::{VulkanDriver, request_device_exporting_sync_files, vulkan_driver};
+    use super::super::{
+        VulkanDriver, gpu_memory, request_device_exporting_sync_files, vulkan_driver,
+    };
     use super::*;
 
     const LINEAR: u64 = 0;
@@ -539,6 +541,16 @@ mod tests {
             let is_on_the_cpu = adapter.get_info().driver == "llvmpipe";
             let driver = vulkan_driver(&adapter).unwrap();
             assert_eq!(driver.id == MESAS_ON_THE_CPU, is_on_the_cpu);
+        }
+    }
+
+    /// No GPU that has Vulkan 1.3 has less than 256 MiB, and none a TiB.
+    #[test]
+    fn a_gpu_has_so_much_memory() {
+        for adapter in pollster::block_on(instance().enumerate_adapters(wgpu::Backends::VULKAN)) {
+            let memory = gpu_memory(&adapter).unwrap();
+            let name = adapter.get_info().name;
+            assert!(((1 << 28)..(1 << 40)).contains(&memory), "{name}: {memory}");
         }
     }
 }

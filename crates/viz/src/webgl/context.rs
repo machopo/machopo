@@ -9,7 +9,7 @@ use std::hash::Hash;
 use std::sync::Arc;
 
 use gfx::Size;
-use gl_angle::{Current, Display, gl};
+use gl_angle::{Current, Display, WebGl, gl};
 use protocol::BoundedBigBuffer;
 use protocol::bounded::{BoundedString, BoundedVec, truncate_utf8_bytes};
 use protocol::webgl::{
@@ -24,6 +24,7 @@ use protocol::webgl::{
 use super::Pictures;
 use super::drawing_buffer::DrawingBuffer;
 use super::extensions::Extensions;
+use super::memory::{Change, Memory, Texels as TexelsOf, bound};
 use crate::display::SharedImageHandle;
 use crate::wgpu_renderer::GpuSharedImages;
 
@@ -62,6 +63,8 @@ struct Made {
     textures: Names<TextureId>,
     transform_feedbacks: Names<TransformFeedbackId>,
     vertex_arrays: Names<VertexArrayId>,
+    /// How much all of that has, and the canvas.
+    memory: Memory,
     /// Errors that aren't OpenGL's to tell any more, or never were: each once, in the order
     /// they came.
     errors: Vec<u32>,
@@ -80,13 +83,14 @@ struct Made {
 
 impl Context {
     /// One with a canvas of `size`, in pixels, for the Viz that `images` are of to show;
-    /// and what its page is to know of it.
+    /// and what its page is to know of it. It may have `room` bytes of the GPU's memory.
     pub(super) fn new(
         display: &mut Display,
         images: Arc<GpuSharedImages>,
         version: WebGlVersion,
         size: Size,
         buffer: DrawingBufferAttributes,
+        room: u64,
     ) -> Result<(Self, Created), Over> {
         let webgl = match version {
             WebGlVersion::One => gl_angle::WebGl::One,
@@ -101,7 +105,7 @@ impl Context {
             WebGlVersion::Two => Some(WebGl2Limits::read(&mut OfContext(&mut gl))),
         };
         let extensions = Extensions::of(&mut gl, version);
-        let drawing_buffer = DrawingBuffer::new(&mut gl, pictures, buffer, limits, size)?;
+        let drawing_buffer = DrawingBuffer::new(&mut gl, pictures, buffer, limits, size, room)?;
         // How a page has its rows of pixels is its renderer's to know.
         gl.pixel_store_i(gl::GL_PACK_ALIGNMENT, 1);
         gl.pixel_store_i(gl::GL_UNPACK_ALIGNMENT, 1);
@@ -118,9 +122,13 @@ impl Context {
             has_coherent_planes: extensions.has_coherent_planes,
             is_antialiased: drawing_buffer.is_antialiased(),
         };
+        let mut memory = Memory::default();
+        memory.room = room;
+        memory.changed(Change::Canvas(drawing_buffer.bytes()));
         let context = Self {
             context,
             made: Made {
+                memory,
                 // A byte a pixel.
                 most_blocks: usize::try_from(limits.max_texture_size)
                     .unwrap_or(0)
@@ -131,6 +139,16 @@ impl Context {
             extensions,
         };
         Ok((context, created))
+    }
+
+    /// How much of the GPU's memory it has, in bytes.
+    pub(super) fn bytes(&self) -> u64 {
+        self.made.memory.bytes()
+    }
+
+    /// It may have as much of that from now on.
+    pub(super) fn has_room(&mut self, bytes: u64) {
+        self.made.memory.room = bytes;
     }
 
     /// Does what the commands of `batch` say, in order.
@@ -418,7 +436,12 @@ impl Made {
         command: Command<'_>,
     ) -> Result<(), Over> {
         match command {
-            Command::Plain(plain) => run_plain(gl, plain),
+            Command::Plain(plain) => match self.change_by(gl, &plain) {
+                None => run_plain(gl, plain),
+                Some(change) => {
+                    self.allocate(gl, change, |gl| run_plain(gl, plain));
+                }
+            },
             Command::EnableExtension(extension) => {
                 extensions.turn_on(gl, extension);
                 if extensions.supported.has(extension) {
@@ -491,7 +514,9 @@ impl Made {
                 draws,
             } => self.draw_many(gl, mode, kind, is_instanced, &draws),
             Command::Resize { width, height } => {
-                drawing_buffer.resize(gl, Size::new(width, height))?;
+                let room = self.memory.room_for_canvas();
+                drawing_buffer.resize(gl, Size::new(width, height), room)?;
+                self.memory.changed(Change::Canvas(drawing_buffer.bytes()));
             }
 
             Command::BindBuffer { target, buffer } => {
@@ -516,19 +541,28 @@ impl Made {
                 target,
                 size,
                 usage,
-            } => gl.buffer_data_of_zeros(target, size, usage),
+            } => self.allocate_buffer(gl, target, size, |gl| {
+                gl.buffer_data_of_zeros(target, size, usage);
+            }),
             Command::BufferDataFrom {
                 target,
                 data,
                 usage,
-            } => gl.buffer_data(target, &data, usage),
+            } => {
+                let size = i64::try_from(data.len()).unwrap_or(i64::MAX);
+                self.allocate_buffer(gl, target, size, |gl| gl.buffer_data(target, &data, usage));
+            }
             Command::BufferSubData {
                 target,
                 offset,
                 data,
             } => gl.buffer_sub_data(target, offset, &data),
             Command::CreateBuffer { buffer } => self.buffers.add(buffer, gl.create_buffer())?,
-            Command::DeleteBuffer { buffer } => gl.delete_buffer(self.buffers.remove(buffer)?),
+            Command::DeleteBuffer { buffer } => {
+                let buffer = self.buffers.remove(buffer)?;
+                gl.delete_buffer(buffer);
+                self.memory.buffer_deleted(buffer);
+            }
             Command::BindVertexArray { array } => {
                 gl.bind_vertex_array(self.vertex_arrays.name_or_none(array)?);
             }
@@ -671,29 +705,47 @@ impl Made {
                 size,
                 border,
                 blocks,
-            } => self.with_blocks(blocks, |blocks| {
-                if is_deep(target) {
-                    gl.compressed_tex_image_3d(
-                        target,
-                        level,
-                        internal_format,
-                        size,
-                        border,
-                        blocks,
-                    );
-                } else {
-                    let [width, height, _] = size;
-                    gl.compressed_tex_image_2d(
-                        target,
-                        level,
-                        internal_format,
-                        width,
-                        height,
-                        border,
-                        blocks,
-                    );
+            } => {
+                let before = std::mem::take(&mut self.blocks);
+                let is_there = match blocks {
+                    Blocks::Here(_) => true,
+                    Blocks::InBuffer { .. } => {
+                        let name = gl::GL_PIXEL_UNPACK_BUFFER_BINDING;
+                        gl.webgl() == WebGl::Two && bound(gl, name) != 0
+                    }
+                };
+                if !is_there {
+                    // Nothing would be done, and no error say so.
+                    return Ok(());
                 }
-            }),
+                let texels = TexelsOf::of(internal_format, 0);
+                let change = self.memory.level(gl, target, level, size, texels);
+                self.allocate(gl, change, |gl| {
+                    with_blocks(before, blocks, |blocks| {
+                        if is_deep(target) {
+                            gl.compressed_tex_image_3d(
+                                target,
+                                level,
+                                internal_format,
+                                size,
+                                border,
+                                blocks,
+                            );
+                        } else {
+                            let [width, height, _] = size;
+                            gl.compressed_tex_image_2d(
+                                target,
+                                level,
+                                internal_format,
+                                width,
+                                height,
+                                border,
+                                blocks,
+                            );
+                        }
+                    });
+                });
+            }
             Command::CompressedTexSubImage {
                 target,
                 level,
@@ -701,7 +753,7 @@ impl Made {
                 size,
                 format,
                 blocks,
-            } => self.with_blocks(blocks, |blocks| {
+            } => with_blocks(std::mem::take(&mut self.blocks), blocks, |blocks| {
                 if is_deep(target) {
                     gl.compressed_tex_sub_image_3d(target, level, at, size, format, blocks);
                 } else {
@@ -725,17 +777,22 @@ impl Made {
                     self.fail(gl::GL_INVALID_OPERATION);
                     return Ok(());
                 }
-                drawing_buffer.read(gl, |gl| {
-                    gl.copy_tex_image_2d(
-                        target,
-                        level,
-                        internal_format,
-                        x,
-                        y,
-                        width,
-                        height,
-                        border,
-                    );
+                let texels = TexelsOf::of(internal_format, gl::GL_UNSIGNED_BYTE);
+                let size = [width, height, 1];
+                let change = self.memory.level(gl, target, level, size, texels);
+                self.allocate(gl, change, |gl| {
+                    drawing_buffer.read(gl, |gl| {
+                        gl.copy_tex_image_2d(
+                            target,
+                            level,
+                            internal_format,
+                            x,
+                            y,
+                            width,
+                            height,
+                            border,
+                        );
+                    });
                 });
             }
             Command::CopyTexSubImage {
@@ -786,13 +843,17 @@ impl Made {
                 drawing_buffer.framebuffer_deleted(gl, framebuffer);
             }
             Command::DeleteRenderbuffer { renderbuffer } => {
-                gl.delete_renderbuffer(self.renderbuffers.remove(renderbuffer)?);
+                let renderbuffer = self.renderbuffers.remove(renderbuffer)?;
+                gl.delete_renderbuffer(renderbuffer);
+                self.memory.renderbuffer_deleted(renderbuffer);
             }
             Command::DeleteSampler { sampler } => {
                 gl.delete_sampler(self.samplers.remove(sampler)?);
             }
             Command::DeleteTexture { texture } => {
-                gl.delete_texture(self.textures.remove(texture)?);
+                let texture = self.textures.remove(texture)?;
+                gl.delete_texture(texture);
+                self.memory.texture_deleted(texture);
             }
             Command::FramebufferRenderbuffer {
                 target,
@@ -916,36 +977,43 @@ impl Made {
                 format,
                 kind,
                 pixels,
-            } => self.run_part(gl, part, |gl| {
+            } => {
                 let internal_format = extensions.internal_format(internal_format, kind);
-                with_texels(gl, pixels, |gl, pixels| {
-                    if is_deep(target) {
-                        gl.tex_image_3d(
-                            target,
-                            level,
-                            internal_format,
-                            size,
-                            border,
-                            format,
-                            kind,
-                            pixels,
-                        );
-                    } else {
-                        let [width, height, _] = size;
-                        gl.tex_image_2d(
-                            target,
-                            level,
-                            internal_format,
-                            width,
-                            height,
-                            border,
-                            format,
-                            kind,
-                            pixels,
-                        );
-                    }
+                let texels = TexelsOf::of(internal_format.cast_unsigned(), kind);
+                let change = self.memory.level(gl, target, level, size, texels);
+                let is_made = self.allocate(gl, change, |gl| {
+                    with_texels(gl, pixels, |gl, pixels| {
+                        if is_deep(target) {
+                            gl.tex_image_3d(
+                                target,
+                                level,
+                                internal_format,
+                                size,
+                                border,
+                                format,
+                                kind,
+                                pixels,
+                            );
+                        } else {
+                            let [width, height, _] = size;
+                            gl.tex_image_2d(
+                                target,
+                                level,
+                                internal_format,
+                                width,
+                                height,
+                                border,
+                                format,
+                                kind,
+                                pixels,
+                            );
+                        }
+                    });
                 });
-            }),
+                if part == Part::First {
+                    self.goes_on = is_made;
+                }
+            }
             Command::TexSubImage {
                 part,
                 target,
@@ -971,19 +1039,83 @@ impl Made {
         Ok(())
     }
 
-    /// Has `run` have the blocks that came before, too, which are done with then.
-    fn with_blocks(&mut self, blocks: Blocks<'_>, run: impl FnOnce(gl_angle::Blocks<'_>)) {
-        let before = std::mem::take(&mut self.blocks);
-        match blocks {
-            Blocks::InBuffer { offset, size } => run(gl_angle::Blocks::Buffer {
-                offset: offset_of(offset),
-                size,
-            }),
-            Blocks::Here(last) if before.is_empty() => run(gl_angle::Blocks::Memory(&last)),
-            Blocks::Here(last) => {
-                let mut all = before;
-                all.extend_from_slice(&last);
-                run(gl_angle::Blocks::Memory(&all));
+    /// What there is once `plain` is done, if that takes memory.
+    fn change_by(&self, gl: &mut Current<'_>, plain: &Plain) -> Option<Change> {
+        Some(match *plain {
+            Plain::GenerateMipmap { target } => self.memory.mipmap(gl, target),
+            Plain::RenderbufferStorage {
+                internal_format,
+                width,
+                height,
+                ..
+            } => Change::of_renderbuffer(gl, 0, internal_format, [width, height]),
+            Plain::RenderbufferStorageMultisample {
+                samples,
+                internal_format,
+                width,
+                height,
+                ..
+            } => Change::of_renderbuffer(gl, samples, internal_format, [width, height]),
+            Plain::TexStorage2D {
+                target,
+                levels,
+                internal_format,
+                width,
+                height,
+            } => {
+                let texels = TexelsOf::of(internal_format, 0);
+                Memory::storage(gl, target, levels, [width, height, 1], texels)
+            }
+            Plain::TexStorage3D {
+                target,
+                levels,
+                internal_format,
+                width,
+                height,
+                depth,
+            } => {
+                let texels = TexelsOf::of(internal_format, 0);
+                Memory::storage(gl, target, levels, [width, height, depth], texels)
+            }
+            _ => return None,
+        })
+    }
+
+    /// Does `make`, after which there is `change`, if there is room for that. Whether it is
+    /// done.
+    fn allocate(
+        &mut self,
+        gl: &mut Current<'_>,
+        change: Change,
+        make: impl FnOnce(&mut Current<'_>),
+    ) -> bool {
+        // What can't be isn't, whether there is room or not.
+        if !self.memory.has_room_for(&change) && !change.is_impossible(gl) {
+            self.fail(gl::GL_OUT_OF_MEMORY);
+            return false;
+        }
+        self.take_errors(gl);
+        make(gl);
+        let is_made = !self.take_errors(gl);
+        if is_made {
+            self.memory.changed(change);
+        }
+        is_made
+    }
+
+    /// The same of the buffer that is bound to `target`, which is to have `size` bytes.
+    fn allocate_buffer(
+        &mut self,
+        gl: &mut Current<'_>,
+        target: u32,
+        size: i64,
+        make: impl FnOnce(&mut Current<'_>),
+    ) {
+        match Change::of_buffer(gl, target, size) {
+            // That is an error.
+            None => make(gl),
+            Some(change) => {
+                self.allocate(gl, change, make);
             }
         }
     }
@@ -1069,8 +1201,10 @@ impl Made {
 
     /// One of the errors that the page hasn't heard of, or `GL_NO_ERROR`.
     fn take_error(&mut self, gl: &mut Current<'_>) -> u32 {
+        // The same one that both have is one: OpenGL has one of a kind till it is heard of.
+        self.take_errors(gl);
         if self.errors.is_empty() {
-            gl.get_error()
+            gl::GL_NO_ERROR
         } else {
             self.errors.remove(0)
         }
@@ -1279,8 +1413,24 @@ fn has_alpha(internal_format: u32) -> bool {
 }
 
 /// Whether what is bound to `target` has layers: OpenGL's functions of those are others.
-fn is_deep(target: u32) -> bool {
+pub(super) fn is_deep(target: u32) -> bool {
     matches!(target, gl::GL_TEXTURE_3D | gl::GL_TEXTURE_2D_ARRAY)
+}
+
+/// Has `run` have `blocks` after those that came `before`.
+fn with_blocks(before: Vec<u8>, blocks: Blocks<'_>, run: impl FnOnce(gl_angle::Blocks<'_>)) {
+    match blocks {
+        Blocks::InBuffer { offset, size } => run(gl_angle::Blocks::Buffer {
+            offset: offset_of(offset),
+            size,
+        }),
+        Blocks::Here(last) if before.is_empty() => run(gl_angle::Blocks::Memory(&last)),
+        Blocks::Here(last) => {
+            let mut all = before;
+            all.extend_from_slice(&last);
+            run(gl_angle::Blocks::Memory(&all));
+        }
+    }
 }
 
 /// Has `run` have `pixels`. Those of a buffer are where their own command says, and else
@@ -1450,7 +1600,7 @@ pub(super) mod tests {
                 antialias: false,
                 ..Default::default()
             };
-            let made = Context::new(display, images, version, SIZE, buffer);
+            let made = Context::new(display, images, version, SIZE, buffer, u64::MAX);
             let (mut context, created) = made.map_err(|over| format!("{over:?}")).unwrap();
             assert!(!created.is_antialiased);
             task(display, &mut context, created.limits)
@@ -2590,7 +2740,7 @@ pub(super) mod tests {
                 let images = GpuSharedImages::new();
                 let _renderer = WgpuRenderer::offscreen(SIZE, Arc::clone(&images)).unwrap();
                 let buffer = DrawingBufferAttributes::default();
-                let made = Context::new(display, images, version, SIZE, buffer);
+                let made = Context::new(display, images, version, SIZE, buffer, u64::MAX);
                 let (_, created) = made.map_err(|over| format!("{over:?}")).unwrap();
                 created.webgl_2
             })
@@ -2611,7 +2761,8 @@ pub(super) mod tests {
         let _gpu = drawing_tests::gpu();
         let made = with_angle(|display| {
             let (images, buffer) = (GpuSharedImages::new(), DrawingBufferAttributes::default());
-            Context::new(display, images, WebGlVersion::One, SIZE, buffer).map(|_| ())
+            let version = WebGlVersion::One;
+            Context::new(display, images, version, SIZE, buffer, u64::MAX).map(|_| ())
         });
         assert!(matches!(made, Err(Over::Lost(_))), "{made:?}");
     }
