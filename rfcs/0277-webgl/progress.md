@@ -38,7 +38,7 @@
 | 5c 一直弄壞 GPU 的網站不給 WebGL | 完成 | 2026-12-29 |
 | 5d 影片在 GPU 上直接變成 texture | 完成 | 2026-12-29 |
 | 5e 量效能：看不到的 canvas 變慢、上傳少複製一次、啟動 | 完成 | 2026-12-29 |
-| 5f Windows 和解影片的共用 device；Khronos 的整套在 Windows 和 macOS 上 | 完成（平常不跑的顯示卡解碼測試還沒有在 Windows 上跑，見下面） | 2026-12-29 |
+| 5f Windows 和解影片的共用 device；Khronos 的整套在 Windows 和 macOS 上 | 完成 | 2026-12-29 |
 | 5g 預設打開：WPT 的清單、情境、`about:demo`、文件，整段的檢查 | 完成（Linux） | 2026-12-29 |
 
 ## 驗收
@@ -1015,4 +1015,6 @@ release、headless，輪流各 12 次的中位數，第一個畫面：
 
 **同一頁的 frame 會晚**：所有網頁的 WebGL 在同一條 thread 上，別的網站編 220 行的 shader 時，把影片變成 texture 的那一頁 14 秒裡有 128 個 frame 超過 25 ms，最久 121 ms（CPU 解時量的）；它的 `<video>` 沒有因此多停。寫進 `docs/limitations.md`。
 
-**還沒有做的**：`viz` 平常不跑的 `by_the_gpu`、`shell` 的 `accelerated_video`，要用顯示卡解碼。
+**平常不跑的、用顯示卡解碼的測試**：`shell` 的 `accelerated_video` 和 `viz` 的 `by_the_gpu` 裡的五個，一個一個跑，都過：在共用的 device 上解的 H.264（和 D3D12 的 VP9），每個 pixel 都和 CPU 解的一樣，中途換大小、從中間開始也是。
+
+**沒有跑的**：`by_the_gpu` 的 `as_many_decoders_as_there_may_be_decode_at_once`，它同時開到能開的上限（VP9 是 32 個）。
