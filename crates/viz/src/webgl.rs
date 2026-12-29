@@ -196,6 +196,15 @@ impl OnTheGpu {
     /// Drops `held` once `gpu` has drawn all that it was given till now.
     fn add(&mut self, gpu: &Arc<GpuContext>, held: impl Send + 'static) {
         self.gpu = Arc::downgrade(gpu);
+        // What was shown last has Viz's queue wait for ANGLE. But on Linux that isn't
+        // submitted through wgpu, which would say that all is done: it is asked of something
+        // that comes after.
+        #[cfg(not(target_os = "linux"))]
+        {
+            let submitting = gpu.submit_lock.lock();
+            let _submitting = submitting.unwrap_or_else(PoisonError::into_inner);
+            gpu.queue.submit([]);
+        }
         gpu.drop_once_read((held, Arc::clone(&self.counted)));
     }
 
