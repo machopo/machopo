@@ -56,6 +56,14 @@
 
 WebKit 的 `geolocation` 走的是 B 的一半：使用者拒絕過、但這份文件還沒要過時說 `prompt`，免得頁面知道使用者以前拒絕過。那是為了隱私；machopo 的 `denied` 對每個使用者都一樣，沒有東西可以洩漏。
 
+### `storage-access` 的 `change` 怎麼送
+
+| | 誰會收到 | 什麼時候 |
+| --- | --- | --- |
+| Chromium | 每個 `PermissionStatus` 向 Browser 登記（`AddPermissionObserver`） | 允許和收回 |
+| Firefox | 主 process 走過 frame，origin 相符的直接送（`SaveStorageAccessPermissionGranted`、`NotifyPermissionChange`） | 允許和收回 |
+| WebKit | 有 `change` 的 listener 才登記（`SubscribeToStorageAccessPermissionChanges`） | 頁面第一次得到允許時；收回的那條路沒有看到通知 |
+
 ## `Notification`
 
 | | Chrome 159 | Firefox | WebKit |

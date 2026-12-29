@@ -23,7 +23,7 @@ use dom_js::V8WorkerEngine;
 
 /// What the worker sent its host, and what it fetched of it.
 #[derive(Default)]
-struct Sent {
+pub(crate) struct Sent {
     messages: Vec<dom::SerializedMessage>,
     closed: bool,
     errors: Vec<dom_api::WorkerError>,
@@ -141,7 +141,7 @@ fn worker() -> (V8WorkerEngine, Rc<RefCell<Sent>>) {
 
 /// A worker's engine, its global of `url`, named `fib`, its time origin
 /// `time_origin`, and what it sends.
-fn worker_of(url: &str, time_origin: Instant) -> (V8WorkerEngine, Rc<RefCell<Sent>>) {
+pub(crate) fn worker_of(url: &str, time_origin: Instant) -> (V8WorkerEngine, Rc<RefCell<Sent>>) {
     worker_of_kind(url, time_origin, false)
 }
 
@@ -227,7 +227,7 @@ fn worker_with(
     (engine, sent)
 }
 
-fn run(engine: &mut V8WorkerEngine, source: &str) {
+pub(crate) fn run(engine: &mut V8WorkerEngine, source: &str) {
     engine.run_classic_script(&ClassicScript {
         source,
         url: "https://example.test/w.js",
@@ -241,7 +241,7 @@ fn run(engine: &mut V8WorkerEngine, source: &str) {
     });
 }
 
-fn result(engine: &mut V8WorkerEngine, source: &str) -> String {
+pub(crate) fn result(engine: &mut V8WorkerEngine, source: &str) -> String {
     // What it throws reported instead.
     run(
         engine,
@@ -283,7 +283,7 @@ fn run_tasks_until(engine: &mut V8WorkerEngine, mut done: impl FnMut(&mut V8Work
 
 /// Its tasks run till none runs for a while (10 ms): none is left to run
 /// but those a while off.
-fn run_tasks_till_idle(engine: &mut V8WorkerEngine) {
+pub(crate) fn run_tasks_till_idle(engine: &mut V8WorkerEngine) {
     let until = Instant::now() + Duration::from_secs(1);
     let mut quiet = 0;
     while quiet < 10 {

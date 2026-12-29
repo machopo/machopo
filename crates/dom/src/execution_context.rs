@@ -86,6 +86,11 @@ pub struct ExecutionContext {
     /// Strong keep-alive list of `BroadcastChannel`s owned by this context
     /// that are open and have `message` or `messageerror` listeners (HTML §9.5).
     pub(crate) kept_broadcast_channels: Member<HeapVector<crate::EventTargetImpl>>,
+    /// Its `PermissionStatus`es that may change (`permissions`).
+    pub(crate) permission_statuses: Member<crate::permissions::PermissionStatuses>,
+    /// Its `Notification.requestPermission()` calls not answered yet
+    /// (`notification`).
+    pub(crate) notification_requests: Member<HeapVector<crate::NotificationPermissionRequest>>,
     /// Its media elements that have a player, or something to come of them
     /// (`media`): weak but for those.
     pub(crate) media: Member<HeapVector<crate::media::MediaRef>>,
@@ -158,6 +163,8 @@ impl<'gc> Cx<'_, 'gc> {
                 event_sources: None,
                 broadcast_channels: None,
                 kept_broadcast_channels: None,
+                permission_statuses: None,
+                notification_requests: None,
                 media: None,
                 media_source_urls: None,
                 indexed_db: None,

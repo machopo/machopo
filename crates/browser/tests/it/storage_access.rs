@@ -15,8 +15,8 @@
 //!   harmless retired tokens, plus browser-side sandbox re-verification.
 
 use browser::{
-    BadMessageReason, HostMappingRules, NetworkContextParams, Profile, StorageAccessDecision,
-    StorageAccessPromptResponse, StoragePartition,
+    BadMessageReason, HostMappingRules, NetworkContextParams, PermissionChange, Profile,
+    StorageAccessDecision, StorageAccessPromptResponse, StoragePartition,
 };
 use net::test_server::{Route, TestServer};
 use protocol::LocalFrameToken;
@@ -268,8 +268,11 @@ window.addEventListener('message', (e) => {
             "http://a.localhost".to_owned()
         )
     );
-    tab.contents
-        .respond_storage_access_prompt(&tab.hosts, StorageAccessPromptResponse::Dismiss);
+    assert_eq!(
+        tab.contents
+            .respond_storage_access_prompt(&tab.hosts, StorageAccessPromptResponse::Dismiss),
+        None
+    );
     tab.wait_for(|tab| tab.contents.title().starts_with("reply:"));
     assert_eq!(
         tab.eval_main("window.__reply").as_str(),
@@ -291,8 +294,14 @@ window.addEventListener('message', (e) => {
         tab.contents.forward_input_event(ev);
     }
     tab.wait_for(|tab| tab.storage_access_prompts.len() == 2);
-    tab.contents
-        .respond_storage_access_prompt(&tab.hosts, StorageAccessPromptResponse::Allow);
+    assert_eq!(
+        tab.contents
+            .respond_storage_access_prompt(&tab.hosts, StorageAccessPromptResponse::Allow),
+        Some(PermissionChange::StorageAccess {
+            embedded_site: b_site.clone(),
+            top_level_site: a_site.clone(),
+        })
+    );
     tab.wait_for(|tab| tab.contents.title().starts_with("reply:"));
     assert_eq!(tab.eval_main("window.__reply").as_str(), Some("gesture-ok"));
     reset_idle(&mut tab);

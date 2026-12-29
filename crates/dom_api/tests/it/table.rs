@@ -85,6 +85,9 @@ fn interfaces_have_their_parents_and_kinds_parents_first() {
             "GeolocationPositionError",
             "WakeLock",
             "WakeLockSentinel",
+            "Permissions",
+            "PermissionStatus",
+            "Notification",
             "Performance",
             "PerformanceEntry",
             "PerformanceMark",
@@ -489,6 +492,9 @@ fn interfaces_have_their_parents_and_kinds_parents_first() {
                 | "GeolocationPositionError"
                 | "WakeLock"
                 | "WakeLockSentinel"
+                | "Permissions"
+                | "PermissionStatus"
+                | "Notification"
                 | "Performance"
                 | "PerformanceEntry"
                 | "PerformanceMark"
@@ -678,6 +684,7 @@ fn interfaces_are_exposed_in_their_globals() {
             "MessagePort",
             "NavigatorUAData",
             "NetworkInformation",
+            "Notification",
             "OffscreenCanvas",
             "OffscreenCanvasRenderingContext2D",
             "Path2D",
@@ -689,6 +696,8 @@ fn interfaces_are_exposed_in_their_globals() {
             "PerformanceObserverEntryList",
             "PerformanceResourceTiming",
             "PerformanceServerTiming",
+            "PermissionStatus",
+            "Permissions",
             "ProgressEvent",
             "PromiseRejectionEvent",
             "Report",
@@ -787,6 +796,7 @@ fn members_are_exposed_in_their_interface_s_globals_or_fewer() {
     assert_eq!(
         fewer,
         [
+            "Notification.requestPermission",
             "Performance.timing",
             "Performance.navigation",
             "XMLHttpRequest.responseXML",

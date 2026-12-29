@@ -2257,6 +2257,23 @@ pub enum RendererMsg {
         granted: bool,
         consume_activation: bool,
     },
+    /// Answer to `RendererHostMsg::QueryPermission` for `frame`.
+    /// @boundary size=fixed; reply=for RendererHostMsg::QueryPermission; auth=browser->renderer
+    PermissionStatus {
+        request_id: u64,
+        frame: crate::LocalFrameToken,
+        state: site::PermissionState,
+    },
+    /// `frame`'s permission `name` may have changed, and is `state` now: what
+    /// its document's `PermissionStatus`es of the name say, those that said
+    /// another firing `change` (Chromium's `PermissionObserver`). Every frame
+    /// a change is of hears it, whether or not its document ever asked.
+    /// @boundary size=fixed; reply=none; auth=browser->renderer
+    PermissionChanged {
+        frame: crate::LocalFrameToken,
+        name: site::PermissionName,
+        state: site::PermissionState,
+    },
     /// Delivers a browser-originated report (such as WebDriver's
     /// `generate_test_report`, or browser-side security reports) to a frame's
     /// or worker's `ReportingObserver`s (Chromium's
@@ -3115,6 +3132,15 @@ pub enum RendererHostMsg {
         request_id: u64,
         frame: crate::LocalFrameToken,
         has_user_activation: bool,
+    },
+    /// Asks for the state of `frame`'s permission `name`
+    /// (`navigator.permissions.query()`, and what a feature that needs it
+    /// asks first). Answered with `RendererMsg::PermissionStatus`.
+    /// @boundary size=fixed; reply=RendererMsg::PermissionStatus; retain=none; auth=renderer-frame
+    QueryPermission {
+        request_id: u64,
+        frame: crate::LocalFrameToken,
+        name: site::PermissionName,
     },
     /// @boundary size=bounded(12KiB); retain=frame-tree; auth=renderer-scope
     UpdateTitle(crate::BoundedTitle),

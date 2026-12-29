@@ -103,19 +103,24 @@ el.ariaExpanded = "true";                  // 等於 setAttribute("aria-expanded
 
 | 名字 | 回答 | 誰知道 |
 | --- | --- | --- |
-| `screen-wake-lock`、`clipboard-write` | `granted` | renderer |
+| `screen-wake-lock` | `granted` | Browser（自動化可能改過） |
+| `clipboard-write` | `granted` | renderer |
 | `clipboard-write` 帶 `allowWithoutGesture: true` 或 `allowWithoutSanitization: true` | `denied` | renderer |
 | `clipboard-read` | `prompt` | renderer |
 | `storage-access` | 最上層是 `granted`；iframe 是 `granted` 或 `prompt`，使用者拒絕過的照規範也說 `prompt`，不讓網站知道 | Browser |
 | Chrome 收的其他名字，都是 machopo 沒有的功能（`geolocation`、`notifications`、`camera`、`microphone`、`persistent-storage`……） | `denied` | renderer |
 
-表是 `dom_api` 的一個 `match`：之後做了某個功能就改那一行，不必動別的地方。只有 `storage-access` 要問 Browser，用一則新的訊息。`PermissionStatus.name` 照規範是問的那個名字（Chrome 回的是內部的名字，例如 `camera` 變成 `video_capture`）。`change` 只有 `storage-access` 會發生。
+三種 `clipboard-*` 等第 4 段有了功能才照這張表，在那之前是 `denied`。
+
+表是 `dom_api` 的一個 `match`：之後做了某個功能就改那一行，不必動別的地方。問 Browser 用一則新的訊息；worker 沒有 frame 可以問，`storage-access` 照 Chrome 是 `prompt`，`screen-wake-lock` 是 `granted`。`PermissionStatus.name` 照規範是問的那個名字（Chrome 回的是內部的名字，例如 `camera` 變成 `video_capture`）。
+
+`change` 只有 Browser 知道的兩個會發生：使用者允許或收回 `storage-access`，或自動化設定其中一個。Browser 走過每個分頁，給相符的每個 frame 送一則新的訊息，不必先登記：`storage-access` 看網站和最上層網站，`screen-wake-lock` 看 origin。renderer 更新還在的 `PermissionStatus`，`state` 真的不同才發 `change`；沒問過的忽略。拒絕也說成 `prompt`，和 `query()` 一樣。允許滿 30 天到期時不通知，下次 `query()` 才是對的。
 
 `Notification`（window 和 worker）：`permission` 是 `"denied"`，`requestPermission()` resolve `"denied"` 並叫舊的 callback，不問使用者；`new Notification()` 給出物件，再發 `error`，和 Chrome 被拒絕時一樣。
 
 **`Notification.permission` 和 `query({name: "notifications"})` 一定要一致**：舊的 headless Chrome 一個說 `denied`、一個說 `prompt`，防機器人的 script 專門抓這個矛盾【照記憶】。
 
-自動化：`Machopo.setStorageAccessPermission` 換成通用的 `Machopo.setPermission`，WebDriver 的 Set Permission 收 `clipboard-read`、`clipboard-write`、`storage-access`，WPT 的 `clipboard-apis/` 要用。設定了就蓋過上表。
+自動化：`Machopo.setStorageAccessPermission` 換成通用的 `Machopo.setPermission`，WebDriver 的 Set Permission 收 `storage-access`、`screen-wake-lock`、`clipboard-read`、`clipboard-write`，都是背後真的有功能的；其他名字是 `invalid argument`。設定了就蓋過上表，功能也跟著：`screen-wake-lock` 設成 `denied` 時 `wakeLock.request()` 以 `NotAllowedError` 拒絕。`clipboard-*` 等第 4 段有了功能才收。
 
 ### 3. `navigator.storage`
 
@@ -191,6 +196,8 @@ Chromium、Firefox、WebKit 的 `main`（2026-12-29 讀的原始碼）和 Chrome
 3. **使用者 5 秒內沒有按過就不能寫剪貼簿**：照 Firefox 和 Safari，沒有 transient activation 時 `writeText()` 以 `NotAllowedError` 拒絕；有的直接寫、不問，三家都一樣。`query()` 的 `clipboard-write` 帶 `allowWithoutGesture: true` 或 `allowWithoutSanitization: true` 時因此答 `denied`。理由：頁面不能在使用者沒有動作時換掉剪貼簿裡的東西，也不會自己跳出選單。不選「問使用者」（Chromium）：第 2 條不記住答案，每次都要問。不選「照樣寫」：三家都不這樣。代價是按下去之後等超過 5 秒才複製的頁面會失敗，而常見的備案 `document.execCommand("copy")` machopo 沒有。
 4. **`estimate()` 的 `usage` 照實說，`quota` 是 `usage` 加 10 GiB；磁碟不到 10 GiB 時改加磁碟大小**：和 Chromium 一樣，磁碟大小往上取到整數 GiB。理由：10 GiB 以上的磁碟加的都一樣，看不出大小；更小的磁碟不會報一個遠超過整顆磁碟的數字。代價是更小的磁碟看得出是幾 GiB。不選「一律 10 GiB」：小磁碟上差太多。不選「照磁碟的比例」（Firefox 是 10%，最多 10 GiB；WebKit 的預設是 60%）：看得出磁碟大小，而 machopo 沒有真的上限，數字一樣不準。不選「`usage` 加雜訊」：雜訊防的是用大小猜跨源的回應，machopo 沒有 Cache API，猜不了。
 5. **ARIA 的元素版先不做**：這份只做 `role` 和 43 個字串的；`ariaLabelledByElements` 等 8 個等 `ElementInternals`（R8）或無障礙樹。理由：字串版會改到屬性，網站的 CSS 看得到；元素版是給螢幕報讀軟體的，machopo 沒有無障礙樹，現在做了沒有看得到的效果，而 `ElementInternals` 有同樣的 8 個。不選「在第 1 段一起做」。代價是 `html/dom/aria-element-reflection*.html` 先不會過。
+6. **`storage-access` 改變時，Browser 直接通知每個相符的 iframe，不必登記**：照 Firefox。理由：會變的只有這一種權限，改變又很少發生；只要一則新的訊息，Browser 不必記誰在聽，也沒有一份由 renderer 控制、要設上限的清單。收回時本來就要走過每個分頁。不選「有人在聽才登記」（Chromium、WebKit）：要三則訊息，還要處理換頁和 renderer 當掉時的清理，省下的只是幾則很少送的訊息。不選「先不發 `change`」：使用者收回之後，頁面還以為有權限。代價是沒在聽的 iframe 也會收到一則；之後有常常改變的權限時要再看一次。
+7. **自動化的 Set Permission 只收背後真的有功能的權限**：`storage-access`、`screen-wake-lock`、`clipboard-read`、`clipboard-write`，其他回錯誤。理由：設得成功就代表功能真的照著動；Chromium 和 Firefox 也只收自己認得的名字，那些背後都有功能。`screen-wake-lock` machopo 本來就有，它的 WPT 有 30 項卡在這裡。不選「`query()` 認得的都收」：定位設成 `granted` 之後 `query()` 說可以、真的去要還是被拒絕，測試會以為 machopo 有這個功能。不選「只收 `storage-access` 和剪貼簿」：wake lock 的測試繼續不過。代價是 `permissions/` 裡 9 項借 `geolocation` 測 `change` 的跑不了，同樣的行為用 `storage-access` 自己寫測試。
 
 ## 待決定
 

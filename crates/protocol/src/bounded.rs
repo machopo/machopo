@@ -241,6 +241,8 @@ impl_fixed_wire_len! {
     gfx::ScrollAlignment => 1,
     gfx::ScrollBehaviorOption => 1,
     gfx::ScrollIntoViewParams => 4,
+    site::PermissionName => 1,
+    site::PermissionState => 1,
     site::ReferrerPolicy => 1,
     site::mixed_content::InsecureRequestPolicy => 1,
     site::sandbox::SandboxFlags => 5,
@@ -1262,6 +1264,10 @@ mod tests {
                 behavior: gfx::ScrollBehaviorOption::Smooth,
             },
         );
+        for name in site::PermissionName::ALL {
+            assert_tight_bound("site::PermissionName", name);
+        }
+        assert_tight_bound("site::PermissionState", &site::PermissionState::Prompt);
         assert_tight_bound("site::ReferrerPolicy", &site::ReferrerPolicy::UnsafeUrl);
         assert_tight_bound(
             "site::mixed_content::InsecureRequestPolicy",

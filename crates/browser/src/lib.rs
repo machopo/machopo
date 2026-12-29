@@ -111,13 +111,13 @@ pub use renderer::{
     RendererFlags, ScriptEngineFactory, run_child_process,
 };
 pub use renderer_budget::{BudgetItem, BudgetReading, RendererBudgetReading};
-pub use site::Site;
+pub use site::{PermissionName, PermissionState, Site};
 pub use site_instance::{BrowsingInstanceId, RenderProcessHosts, Route, SiteInstance};
 pub use storage_partition::StoragePartition;
 pub use user_agent::{UserAgentMetadata, user_agent, user_agent_metadata};
 pub use web_contents::{
     BlockedPopup, ContentsEvent, ContentsEventCallback, FrameTarget, InitiatedElsewhere,
     InitiatorState, MAX_BLOCKED_POPUPS, MAX_RESIZE_BACKPRESSURE_FRAMES, MAX_TITLE_CHARS,
-    NavigationStarted, NewWindowParams, OpenUrlParams, Peers, StorageAccessPromptResponse,
-    WebContents, viz_host_event,
+    NavigationStarted, NewWindowParams, OpenUrlParams, Peers, PermissionChange,
+    StorageAccessPromptResponse, WebContents, viz_host_event,
 };

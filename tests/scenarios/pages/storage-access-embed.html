@@ -26,6 +26,7 @@
 <button id="request-btn" type="button">Request Storage Access</button>
 <button id="check-btn" type="button">Check Status</button>
 <p id="status">loading</p>
+<p id="permission"></p>
 <script>
   const statusEl = document.getElementById("status");
   async function updateStatus() {
@@ -45,4 +46,12 @@
     updateStatus();
   });
   updateStatus();
+  // What the permission was, and each state it changed to.
+  navigator.permissions.query({ name: "storage-access" }).then((permission) => {
+    const permissionEl = document.getElementById("permission");
+    permissionEl.textContent = permission.state;
+    permission.onchange = () => {
+      permissionEl.textContent += "," + permission.state;
+    };
+  });
 </script>

@@ -11,6 +11,11 @@ use crate::focus::FocusCaller;
 use crate::frame::WindowOpenUrl;
 use crate::history::{HistoryState, SerializedState};
 use crate::message::{PortMessage, WindowMessage};
+use crate::notification::{
+    Direction, EpochTimeStamp, NotificationDataValue, NullableBool, NullableBoolean,
+    PromiseOfNotificationPermission, VibratePattern,
+};
+use crate::permissions::{PromiseOfPermissionStatus, QueriedPermission};
 use crate::typed::{
     AbortReason, AbortSignalObject, AbortSignals, AllCollectionObject, AllowSharedBufferSource,
     AllowSharedUint8Array, AlwaysNull, AnimationEventObject, AnimationObject, AnimationOptions,
@@ -47,35 +52,36 @@ use crate::typed::{
     MessageEventSource, MessagePortObject, MessagePorts, MouseEventObject, MutationCallback, Names,
     NamespaceObject, NavigationTimingObject, NetworkInformationObject, NewElement, NewFloat32Array,
     NewFloat64Array, NewFrozenArray, NewHtmlElement, NewImageData, NewNodeLikeThis, NewObject,
-    NewUint8Array, NoObject, NoPositionObject, NodesOrStrings, NullableBody, NullableElementOrLong,
-    NullableImageBitmap, NullableNumber, NullableU32, NullableXhrBody, NumberIfNumber, Numbers,
-    ObservableArray, OffscreenCanvasObject, OffscreenContextOptions, OffscreenRenderingContext,
+    NewUint8Array, NoObject, NoPositionObject, NodesOrStrings, NotificationObject,
+    NotificationPermissionCallback, NullableBody, NullableElementOrLong, NullableImageBitmap,
+    NullableNumber, NullableU32, NullableXhrBody, NumberIfNumber, Numbers, ObservableArray,
+    OffscreenCanvasObject, OffscreenContextOptions, OffscreenRenderingContext,
     OffscreenRenderingContextId, OptionOrOptGroup, OptionalClampedI64, OptionalClampedU16,
     OptionalInterface, OptionalNullableU32, OptionalPath2dOrString, OptionalString,
     OptionalTimingArg, OptionalUnrestrictedDouble, OptionsCollectionObject, PendingCryptoPromise,
     PendingOrResolvedUndefined, PendingPromise, PendingPromiseOfBool, PendingPromiseOfUndefined,
     PerformanceEntryObject, PerformanceMarkObject, PerformanceMeasureObject,
     PerformanceNavigationObject, PerformanceObject, PerformanceObserverCallback,
-    PerformanceTimingObject, PointerEventListArg, PointerEventObject, PointerEventSequence,
-    PopStateEventObject, PopoverSourceObject, PositionCallback, PositionErrorCallback,
-    PresentString, ProgressEventObject, Promise, PromiseEdge, PromiseOfAnimation, PromiseOfAny,
-    PromiseOfFontFace, PromiseOfFontFaceSet, PromiseOfFontFaces, PromiseOfUndefined,
-    PromiseRejectionEventObject, QuadJson, RadioNodeListObject, RadioNodeListOrElement,
-    ReaderError, ReaderResult, Records, RelatedTarget, RenderingContext, ReportingObserverCallback,
-    RequestInfo, ResizeObserverCallback, ResourceTimingObject, Rest, RoundRectRadii,
-    ScreenOrientationObject, SecurityPolicyViolationEventObject, Sequence, Serialized,
-    ShadowRootListArg, SharedWorkerObject, SharedWorkerOptionsArg, ShowPopoverOptionsArg,
-    SignalMember, SignalObject, Slottables, SourceBufferListObject, SourceBufferObject,
-    StaticRangeInitArg, StaticRangeListArg, StorageAreaObject, StorageEventObject, StringOrNumber,
-    StringPairs, StringSequence, Strings, SubmitEventObject, SubmitterObject, TargetObject,
-    TestReportBodyObject, TextEventObject, TextTrackListObject, TextTrackObject, TimelineArg,
-    TimerHandler, ToggleEventObject, TogglePopoverOptionsArg, ToggleSourceObject, TrackEventObject,
-    TrackObject, TransitionEventObject, U16Default302, UaBrands, UaDataValuesPromise,
-    UaLowEntropyJson, UiEventObject, Uint8ClampedArray, UnrestrictedDouble,
-    VideoFrameRequestCallback, ViewObject, VisualViewportObject, WakeLockSentinelObject,
-    WebIdlFloat, WebSocketObject, WebSocketProtocolsArg, WebSocketSendData, WhatToShow,
-    WheelEventObject, WindowProxy, WorkerObject, XhrEventTargetObject, XhrObject, XhrResponse,
-    XhrUploadObject,
+    PerformanceTimingObject, PermissionStatusObject, PointerEventListArg, PointerEventObject,
+    PointerEventSequence, PopStateEventObject, PopoverSourceObject, PositionCallback,
+    PositionErrorCallback, PresentString, ProgressEventObject, Promise, PromiseEdge,
+    PromiseOfAnimation, PromiseOfAny, PromiseOfFontFace, PromiseOfFontFaceSet, PromiseOfFontFaces,
+    PromiseOfUndefined, PromiseRejectionEventObject, QuadJson, RadioNodeListObject,
+    RadioNodeListOrElement, ReaderError, ReaderResult, Records, RelatedTarget, RenderingContext,
+    ReportingObserverCallback, RequestInfo, ResizeObserverCallback, ResourceTimingObject, Rest,
+    RoundRectRadii, ScreenOrientationObject, SecurityPolicyViolationEventObject, Sequence,
+    Serialized, ShadowRootListArg, SharedWorkerObject, SharedWorkerOptionsArg,
+    ShowPopoverOptionsArg, SignalMember, SignalObject, Slottables, SourceBufferListObject,
+    SourceBufferObject, StaticRangeInitArg, StaticRangeListArg, StorageAreaObject,
+    StorageEventObject, StringOrNumber, StringPairs, StringSequence, Strings, SubmitEventObject,
+    SubmitterObject, TargetObject, TestReportBodyObject, TextEventObject, TextTrackListObject,
+    TextTrackObject, TimelineArg, TimerHandler, ToggleEventObject, TogglePopoverOptionsArg,
+    ToggleSourceObject, TrackEventObject, TrackObject, TransitionEventObject, U16Default302,
+    UaBrands, UaDataValuesPromise, UaLowEntropyJson, UiEventObject, Uint8ClampedArray,
+    UnrestrictedDouble, VideoFrameRequestCallback, ViewObject, VisualViewportObject,
+    WakeLockSentinelObject, WebIdlFloat, WebSocketObject, WebSocketProtocolsArg, WebSocketSendData,
+    WhatToShow, WheelEventObject, WindowProxy, WorkerObject, XhrEventTargetObject, XhrObject,
+    XhrResponse, XhrUploadObject,
 };
 use crate::window::NavigationUrl;
 use crate::{
@@ -87,11 +93,11 @@ use crate::{
     frame, frame_ops, fullscreen, geolocation, geometry, geometry_interfaces, handlers, headers,
     history, html, hyperlink, idle, image, indexed_db, inner_text, intersection_observer, location,
     markup, media_element, media_query_list, media_source, menu_list, message, mutation_observer,
-    navigator, node, parent_node, performance, permissions_policy, popover, query, range, reflect,
-    reporting, request, resize_observer, response, screen, script, scroll, select, selection,
-    shadow_root, slot, storage, storage_access, svg, svg_geometry, table, text_control,
-    text_encoding, text_track, timer, token_list, traversal, ui_event, url, validity, wake_lock,
-    websocket, window, window_or_worker_global_scope, worker, xhr,
+    navigator, node, notification, parent_node, performance, permissions, permissions_policy,
+    popover, query, range, reflect, reporting, request, resize_observer, response, screen, script,
+    scroll, select, selection, shadow_root, slot, storage, storage_access, svg, svg_geometry,
+    table, text_control, text_encoding, text_track, timer, token_list, traversal, ui_event, url,
+    validity, wake_lock, websocket, window, window_or_worker_global_scope, worker, xhr,
 };
 
 crate::declare! {
@@ -430,6 +436,7 @@ crate::declare! {
         attribute onLine: bool, get = navigator::on_line;
         attribute hardwareConcurrency: u32, get = navigator::hardware_concurrency;
         attribute connection: NetworkInformation, get = navigator::connection;
+        attribute permissions: Permissions, get = permissions::navigator_permissions;
         #[secure_context]
         attribute userAgentData: NavigatorUAData, get = navigator::navigator_user_agent_data;
     }
@@ -1588,10 +1595,12 @@ crate::declare! {
         // HTML's `NavigatorUserActivation`; `[SameObject]`.
         attribute userActivation: UserActivation, get = navigator::user_activation;
         // The other specs' partials Chrome has on the desktop, each
-        // `[SameObject]`: Network Information's, Geolocation's, Screen Wake
-        // Lock's, and `scheduling` (`isInputPending`'s).
+        // `[SameObject]`: Network Information's, Geolocation's,
+        // Permissions', Screen Wake Lock's, and `scheduling`
+        // (`isInputPending`'s).
         attribute connection: NetworkInformation, get = navigator::connection;
         attribute geolocation: Geolocation, get = geolocation::navigator_geolocation;
+        attribute permissions: Permissions, get = permissions::navigator_permissions;
         #[secure_context]
         attribute wakeLock: WakeLock, get = wake_lock::navigator_wake_lock;
         #[secure_context]
@@ -2017,6 +2026,119 @@ crate::declare! {
         attribute r#type: DomString, get = wake_lock::sentinel_type;
         #[calls_script]
         method release() -> PromiseOfUndefined = wake_lock::release;
+    }
+
+    // A navigator's `permissions`, a window's or a worker's.
+    #[exposed(Window, Worker)]
+    interface Permissions [type = dom::Permissions] {
+        #[calls_script]
+        method query(permissionDesc: QueriedPermission) -> PromiseOfPermissionStatus = permissions::query;
+    }
+
+    // Its members in Chrome's order.
+    #[exposed(Window, Worker)]
+    interface PermissionStatus : EventTarget [type = PermissionStatusObject] {
+        attribute name: DomString, get = permissions::status_name;
+        // WebIDL's `PermissionState`, as a string.
+        attribute state: DomString, get = permissions::status_state;
+        #[front]
+        attribute onchange: EventHandler, get = handlers::port_handler::<{ event_type::CHANGE }>, set = handlers::set_port_handler::<_, { event_type::CHANGE }>;
+    }
+
+    // Notifications', none of which is shown. Its members in Chrome's order.
+    #[exposed(Window, Worker)]
+    interface Notification : EventTarget [type = NotificationObject] {
+        #[front]
+        constructor(title: DomString, options?: NotificationOptions) = notification::construct;
+        // WebIDL's `NotificationPermission`, as a string.
+        #[static_method]
+        attribute permission: DomString, get = notification::permission;
+        #[static_method]
+        attribute maxActions: u32, get = notification::max_actions;
+        #[static_method]
+        #[front]
+        #[exposed(Window)]
+        method requestPermission(deprecatedCallback?: NotificationPermissionCallback) -> PromiseOfNotificationPermission =
+            notification::request_permission;
+        #[front]
+        attribute onclick: EventHandler, get = handlers::port_handler::<{ event_type::CLICK }>, set = handlers::set_port_handler::<_, { event_type::CLICK }>;
+        #[front]
+        attribute onshow: EventHandler, get = handlers::port_handler::<{ event_type::SHOW }>, set = handlers::set_port_handler::<_, { event_type::SHOW }>;
+        #[front]
+        attribute onerror: EventHandler, get = handlers::port_handler::<{ event_type::ERROR }>, set = handlers::set_port_handler::<_, { event_type::ERROR }>;
+        #[front]
+        attribute onclose: EventHandler, get = handlers::port_handler::<{ event_type::CLOSE }>, set = handlers::set_port_handler::<_, { event_type::CLOSE }>;
+        attribute title: DomString, get = notification::title;
+        // WebIDL's `NotificationDirection`, as a string.
+        attribute dir: DomString, get = notification::dir;
+        attribute lang: DomString, get = notification::lang;
+        attribute body: DomString, get = notification::body;
+        attribute tag: DomString, get = notification::tag;
+        attribute icon: DomString, get = notification::icon;
+        attribute badge: DomString, get = notification::badge;
+        attribute vibrate: Numbers, get = notification::vibrate;
+        attribute timestamp: f64, get = notification::timestamp;
+        attribute renotify: bool, get = notification::renotify;
+        attribute silent: NullableBoolean, get = notification::silent;
+        attribute requireInteraction: bool, get = notification::require_interaction;
+        // `any`: structured-serialized, each read the same object.
+        attribute data: NotificationDataValue, get = notification::data;
+        // WebIDL's `FrozenArray<NotificationAction>`, always empty.
+        attribute actions: FrozenStrings, get = notification::actions;
+        method close() = notification::close;
+        attribute image: DomString, get = notification::image;
+    }
+
+    #[expect(non_snake_case, reason = "WebIDL's member names")]
+    dictionary NotificationOptions {
+        actions: Option<Vec<String>> = None,
+        badge: Option<PresentString> = None,
+        body: String = String::new(),
+        data: Option<Serialized> = None,
+        dir: Direction = Direction::AUTO,
+        icon: Option<PresentString> = None,
+        image: Option<PresentString> = None,
+        lang: String = String::new(),
+        renotify: bool = false,
+        requireInteraction: bool = false,
+        silent: NullableBool = NullableBool(None),
+        tag: String = String::new(),
+        timestamp: Option<EpochTimeStamp> = None,
+        vibrate: Option<VibratePattern> = None,
+    }
+
+    // What `query()`'s argument is converted to: its name (WebIDL's
+    // required member, which `QueriedPermission` asks for), then, of the
+    // names that have more, their own descriptor, which inherits the name.
+    dictionary PermissionDescriptor {
+        name: Option<PresentString> = None,
+    }
+
+    // Those of its own alone: a dictionary's members are read in one order
+    // here, and an inherited one goes first (`permissions::read_descriptor`).
+    #[expect(non_snake_case, reason = "WebIDL's member names")]
+    dictionary PushPermissionDescriptor {
+        userVisibleOnly: bool = false,
+    }
+
+    #[expect(non_snake_case, reason = "WebIDL's member names")]
+    dictionary FullscreenPermissionDescriptor {
+        allowWithoutGesture: bool = false,
+    }
+
+    dictionary MidiPermissionDescriptor {
+        sysex: bool = false,
+    }
+
+    #[expect(non_snake_case, reason = "WebIDL's member names")]
+    dictionary CameraDevicePermissionDescriptor {
+        panTiltZoom: bool = false,
+    }
+
+    #[expect(non_snake_case, reason = "WebIDL's member names")]
+    dictionary ClipboardPermissionDescriptor {
+        allowWithoutGesture: bool = false,
+        allowWithoutSanitization: bool = false,
     }
 
     // HR-Time's, a window's or a worker's: an event target of its own, on

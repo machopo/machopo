@@ -95,11 +95,28 @@ clear-site-data/set-cookie-before-clear-cookies.https.html
 workers/
 
 # The navigator's Network Information, Geolocation and Screen Wake Lock.
-# Most of the last two's tests set the permission first through
-# testdriver's `set_permission`, which machopodriver doesn't have.
+# Most of Geolocation's tests set its permission first through testdriver's
+# `set_permission`, which takes only the permissions with something behind
+# them.
 netinfo/
 geolocation/
 screen-wake-lock/
+
+# The Permissions API: `query()` and `PermissionStatus`. The tests of its
+# `change` set `geolocation`.
+permissions/
+
+# `Notification`, which is never shown. The others need the permission
+# granted, a service worker, or someone to look.
+notifications/constructor-basic.https.html
+notifications/constructor-invalid.https.html
+notifications/constructor-non-secure.html
+notifications/global-teardown-crash.html
+notifications/historical.any.js
+notifications/icon-url-encoding-euc-kr.https.html
+notifications/idlharness.https.any.js
+notifications/permission.html
+notifications/permissions-non-secure.html
 
 # Read-only `ScreenOrientation` surface (`idlharness`, argument validation, and
 # the tests that exercise non-locking behavior; the remaining files in
@@ -8300,7 +8317,6 @@ fullscreen/
 # `requestStorageAccess()`) and Storage Access HTTP Headers
 # (`Sec-Fetch-Storage-Access` / `Activate-Storage-Access`). Excludes Storage
 # Access Beyond Cookies (`storage-access-beyond-cookies.*`),
-# `storage-access-permission` (requires `navigator.permissions`),
 # `storageAccess.testdriver` (`test_driver.set_storage_access`), and the four
 # cross-site iframe `test_driver.bless()` tests that race OOPIF initial
 # viewport geometry before the parent's first paint (covered in browser
@@ -8324,6 +8340,7 @@ storage-access-api/requestStorageAccess-same-site-iframe.sub.https.window.js
 storage-access-api/requestStorageAccess-sandboxed-iframe-no-storage-access.sub.https.window.js
 storage-access-api/requestStorageAccess-web-socket.sub.https.window.js
 storage-access-api/storage-access-headers.tentative.https.sub.window.js
+storage-access-api/storage-access-permission.sub.https.window.js
 
 # Input Events Level 2 (`InputEvent.dataTransfer`, `InputEvent.getTargetRanges()`
 # including Shadow DOM non-leakage, `contenteditable` & `<textarea>` paste

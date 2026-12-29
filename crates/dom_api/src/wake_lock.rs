@@ -1,20 +1,25 @@
 //! `WakeLock` and `WakeLockSentinel` (https://w3c.github.io/screen-wake-lock/,
 //! Blink's `modules/wake_lock`): a navigator's `wakeLock`. machopo asks the
 //! operating system for nothing: a lock is granted (as Chrome's desktop
-//! grants the permission) and released as Chrome's is, on `release()` or
-//! when the page is hidden, but the screen may still dim. The permission's
-//! answer comes back a task later than the request (Chrome's round trip to
-//! the browser), as geolocation's does; both are tasks of the window's (its
-//! element task queue's).
+//! grants the permission, unless automation refuses it) and released as
+//! Chrome's is, on `release()` or when the page is hidden, but the screen may
+//! still dim. The browser is asked for the permission in a task of the
+//! window's (its element task queue's); where no browser is, the answer is
+//! another.
 
 use dom::{EventTargetImpl, Navigator, ObjectRef, WakeLock, Window};
 use elise::{Gc, Persistent};
+use site::{PermissionName, PermissionState};
 
+use crate::frames::PermissionQueryKind;
 use crate::typed::{DomStr, ScriptHost};
 use crate::{ApiCx, ApiError, DomException, ExceptionName};
 
 /// Blink's message for a hidden page's request.
 const NOT_VISIBLE: &str = "The requesting page is not visible";
+
+/// Blink's message for a request the permission refuses.
+const DENIED: &str = "Wake Lock permission request denied";
 
 fn not_allowed(message: &str) -> ApiError {
     ApiError::Dom(DomException {
@@ -67,23 +72,53 @@ pub(crate) fn request<'gc>(
 }
 
 /// The permission of `window`'s wake lock for the request whose promise
-/// `promise` names: on its way (the way there queues the answer), or
-/// `answered`, which grants it (Blink's `DidReceivePermissionResponse`):
-/// the lock, unless the page was hidden meanwhile. Where a real
-/// permission's answer would come in.
+/// `promise` names: asked of the browser, or (with none, which queues the
+/// answer) `answered`: granted.
 pub(crate) fn run_task<H: ScriptHost>(
     host: &mut H,
     window: &Persistent<Window>,
     promise: u64,
     answered: bool,
 ) {
+    if answered {
+        permission_answered(host, window, promise, PermissionState::Granted);
+        return;
+    }
+    let document = host.read(|cx| cx.root(cx.window_document(window.get(cx.gc))));
+    let asked = host.with_frames(|frames, dom| {
+        frames.query_permission(
+            dom,
+            &document,
+            PermissionName::ScreenWakeLock,
+            promise,
+            PermissionQueryKind::WakeLock,
+        )
+    });
+    if !asked {
+        host.mutate(|cx| {
+            if let Some(wake_lock) = cx.window_wake_lock(window.get(cx.gc)) {
+                cx.queue_wake_lock_task(wake_lock, promise, true);
+            }
+        });
+    }
+}
+
+/// The permission for the request whose promise `promise` names is `state`
+/// (Blink's `WakeLock::DidReceivePermissionResponse`): the lock, unless the
+/// page was hidden meanwhile.
+pub(crate) fn permission_answered<H: ScriptHost>(
+    host: &mut H,
+    window: &Persistent<Window>,
+    promise: u64,
+    state: PermissionState,
+) {
+    if state != PermissionState::Granted {
+        host.settle_promises(&[promise], Some(not_allowed(DENIED)));
+        return;
+    }
     let granted = host.mutate(|cx| {
         let window = window.get(cx.gc);
         let wake_lock = cx.window_wake_lock(window)?;
-        if !answered {
-            cx.queue_wake_lock_task(wake_lock, promise, true);
-            return None;
-        }
         Some(
             (!cx.page_hidden(window))
                 .then(|| cx.root_object(ObjectRef::EventTarget(cx.acquire_wake_lock(wake_lock)))),

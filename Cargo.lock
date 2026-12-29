@@ -1686,6 +1686,7 @@ dependencies = [
  "ipc",
  "protocol",
  "serde_json",
+ "site",
  "tokio",
  "tracing",
  "tracing-subscriber",

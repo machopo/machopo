@@ -10,7 +10,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crossbeam_channel::{Receiver, Sender};
-use site::Site;
+use site::{PermissionName, PermissionState, Site};
 use sql::Database;
 use sql::rusqlite::params;
 
@@ -119,6 +119,10 @@ struct Shared {
     /// Persisted Storage Access grants keyed by
     /// `(embedded_site.serialize(), top_level_site.serialize())`.
     storage_access: RwLock<HashMap<(String, String), StoredGrant>>,
+    /// What automation says a permission is for an origin (serialized),
+    /// whatever it is of itself: in memory alone, as it is a session's
+    /// (Chromium's `PermissionControllerImpl`'s overrides).
+    overrides: RwLock<HashMap<(PermissionName, String), PermissionState>>,
     /// Disk writer thread, present only for disk-backed profiles whose database
     /// opened successfully.
     writer: Option<Writer>,
@@ -187,6 +191,7 @@ impl ContentSettings {
                 shared: Arc::new(Shared {
                     allowed_popups: RwLock::new(HashSet::new()),
                     storage_access: RwLock::new(HashMap::new()),
+                    overrides: RwLock::new(HashMap::new()),
                     writer: None,
                 }),
             });
@@ -204,6 +209,7 @@ impl ContentSettings {
                     shared: Arc::new(Shared {
                         allowed_popups: RwLock::new(HashSet::new()),
                         storage_access: RwLock::new(HashMap::new()),
+                        overrides: RwLock::new(HashMap::new()),
                         writer: None,
                     }),
                 });
@@ -225,6 +231,7 @@ impl ContentSettings {
             shared: Arc::new(Shared {
                 allowed_popups: RwLock::new(allowed_popups),
                 storage_access: RwLock::new(storage_access),
+                overrides: RwLock::new(HashMap::new()),
                 writer: Some(Writer {
                     to_thread: Some(to_thread),
                     thread: Some(thread),
@@ -396,6 +403,55 @@ impl ContentSettings {
             tracing::warn!(%error, "couldn't enqueue storage access setting update");
         }
         true
+    }
+
+    /// What automation says `origin`'s permission `name` is, if it did.
+    pub fn permission_override(
+        &self,
+        name: PermissionName,
+        origin: &url::Origin,
+    ) -> Option<PermissionState> {
+        let overrides = self
+            .shared
+            .overrides
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        if overrides.is_empty() {
+            return None;
+        }
+        overrides
+            .get(&(name, origin.ascii_serialization()))
+            .copied()
+    }
+
+    /// `origin`'s permission `name` is `state` from now on, until
+    /// [`clear_permission_overrides`](Self::clear_permission_overrides).
+    ///
+    /// Returns `false` without mutating state if `origin` is opaque.
+    pub fn override_permission(
+        &self,
+        name: PermissionName,
+        origin: &url::Origin,
+        state: PermissionState,
+    ) -> bool {
+        if !origin.is_tuple() {
+            return false;
+        }
+        self.shared
+            .overrides
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert((name, origin.ascii_serialization()), state);
+        true
+    }
+
+    /// Every permission is what it is of itself again.
+    pub fn clear_permission_overrides(&self) {
+        self.shared
+            .overrides
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
     }
 
     /// Removes every stored Storage Access grant and denial (both in memory and
@@ -697,6 +753,42 @@ mod tests {
     }
 
     #[test]
+    fn overrides_are_an_origin_s_and_of_this_run_alone() {
+        let temp = scratch("overrides");
+        let profile = Profile::open(temp.path()).unwrap();
+        let settings = ContentSettings::new(&profile).unwrap();
+        let a = origin("https://a.example/page");
+        let lock = PermissionName::ScreenWakeLock;
+        assert_eq!(settings.permission_override(lock, &a), None);
+        assert!(settings.override_permission(lock, &a, PermissionState::Denied));
+        assert_eq!(
+            settings.permission_override(lock, &a),
+            Some(PermissionState::Denied)
+        );
+        for other in [
+            "https://b.example/",
+            "http://a.example/",
+            "https://a.example:1/",
+        ] {
+            assert_eq!(settings.permission_override(lock, &origin(other)), None);
+        }
+        assert_eq!(
+            settings.permission_override(PermissionName::StorageAccess, &a),
+            None
+        );
+        let opaque = url::Origin::new_opaque();
+        assert!(!settings.override_permission(lock, &opaque, PermissionState::Denied));
+        assert_eq!(settings.permission_override(lock, &opaque), None);
+        drop(settings);
+
+        let settings = ContentSettings::new(&profile).unwrap();
+        assert_eq!(settings.permission_override(lock, &a), None);
+        assert!(settings.override_permission(lock, &a, PermissionState::Prompt));
+        settings.clear_permission_overrides();
+        assert_eq!(settings.permission_override(lock, &a), None);
+    }
+
+    #[test]
     fn disk_profile_persists_allow_and_revoke_across_reopen() {
         let temp = scratch("persist");
         let dir = temp.path();
@@ -775,6 +867,7 @@ mod tests {
             shared: Arc::new(Shared {
                 allowed_popups: RwLock::new(HashSet::new()),
                 storage_access: RwLock::new(HashMap::new()),
+                overrides: RwLock::new(HashMap::new()),
                 writer: Some(Writer {
                     to_thread: Some(to_thread),
                     thread: Some(thread),

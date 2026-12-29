@@ -33,6 +33,7 @@ mod message_generator;
 mod multi_local_root;
 mod navigation;
 mod origin_agent_cluster;
+mod permissions;
 mod popup_blocker;
 mod process_swap;
 mod profile;

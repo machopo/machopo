@@ -140,6 +140,10 @@ pub struct EventTargetImpl {
     pub(crate) performance: Member<crate::PerformanceData>,
     /// A `WakeLockSentinel`'s data (`wake_lock`).
     pub(crate) wake_lock: Member<crate::WakeLockSentinelData>,
+    /// A `PermissionStatus`'s data (`permissions`).
+    pub(crate) permission_status: Member<crate::PermissionStatusData>,
+    /// A `Notification`'s data (`notification`).
+    pub(crate) notification: Member<crate::NotificationData>,
     /// A navigator's `connection`'s navigator (`navigator`).
     pub(crate) connection: Member<crate::Navigator>,
     /// A screen's `orientation`'s screen (`screen`).
@@ -174,8 +178,9 @@ pub struct EventTargetImpl {
     /// A `TextTrack`'s and a `TextTrackList`'s data (`text_track`).
     pub(crate) text_track: Member<crate::text_track::TextTrackData>,
     pub(crate) text_track_list: Member<crate::text_track::TextTrackListData>,
-    /// `new EventTarget()`'s: the execution context of the realm whose
-    /// script made it, its relevant global's.
+    /// `new EventTarget()`'s, a `PermissionStatus`'s and a `Notification`'s:
+    /// the execution context of the realm whose script made it, its relevant
+    /// global's.
     context: Member<crate::ExecutionContext>,
     wrapper: JsEdge,
 }
@@ -363,6 +368,7 @@ pub enum ObjectRef<'gc> {
     Geolocation(Gc<'gc, crate::Geolocation>),
     GeolocationPositionError(Gc<'gc, crate::GeolocationPositionError>),
     WakeLock(Gc<'gc, crate::WakeLock>),
+    Permissions(Gc<'gc, crate::Permissions>),
     Scheduling(Gc<'gc, crate::Scheduling>),
     NavigatorUAData(Gc<'gc, crate::NavigatorUAData>),
     PluginArray(Gc<'gc, crate::PluginArray>),
@@ -475,6 +481,7 @@ impl<'gc> ObjectRef<'gc> {
             Self::Geolocation(object) => object.erase(),
             Self::GeolocationPositionError(object) => object.erase(),
             Self::WakeLock(object) => object.erase(),
+            Self::Permissions(object) => object.erase(),
             Self::Scheduling(object) => object.erase(),
             Self::NavigatorUAData(object) => object.erase(),
             Self::PluginArray(object) => object.erase(),
@@ -731,6 +738,12 @@ impl<'gc> From<Gc<'gc, crate::GeolocationPositionError>> for ObjectRef<'gc> {
 impl<'gc> From<Gc<'gc, crate::WakeLock>> for ObjectRef<'gc> {
     fn from(object: Gc<'gc, crate::WakeLock>) -> Self {
         Self::WakeLock(object)
+    }
+}
+
+impl<'gc> From<Gc<'gc, crate::Permissions>> for ObjectRef<'gc> {
+    fn from(object: Gc<'gc, crate::Permissions>) -> Self {
+        Self::Permissions(object)
     }
 }
 
@@ -1226,6 +1239,7 @@ pub enum ObjectRoot {
     Geolocation(Persistent<crate::Geolocation>),
     GeolocationPositionError(Persistent<crate::GeolocationPositionError>),
     WakeLock(Persistent<crate::WakeLock>),
+    Permissions(Persistent<crate::Permissions>),
     Scheduling(Persistent<crate::Scheduling>),
     NavigatorUAData(Persistent<crate::NavigatorUAData>),
     PluginArray(Persistent<crate::PluginArray>),
@@ -1339,6 +1353,7 @@ impl ObjectRoot {
                 ObjectRef::GeolocationPositionError(root.get(cx))
             }
             Self::WakeLock(root) => ObjectRef::WakeLock(root.get(cx)),
+            Self::Permissions(root) => ObjectRef::Permissions(root.get(cx)),
             Self::Scheduling(root) => ObjectRef::Scheduling(root.get(cx)),
             Self::NavigatorUAData(root) => ObjectRef::NavigatorUAData(root.get(cx)),
             Self::PluginArray(root) => ObjectRef::PluginArray(root.get(cx)),
@@ -2026,6 +2041,8 @@ impl<'gc> Cx<'_, 'gc> {
                 file_reader: None,
                 performance: None,
                 wake_lock: None,
+                permission_status: None,
+                notification: None,
                 connection: None,
                 screen_orientation: None,
                 visual_viewport: None,
@@ -2253,6 +2270,7 @@ impl<'gc> Cx<'_, 'gc> {
         self.ensure_listeners(target).push(self.gc, listener);
         self.abort_listeners_changed(target, event_type);
         self.broadcast_channel_listeners_changed(target, event_type);
+        self.permission_status_listeners_changed(target, event_type);
         if event_type == crate::names::event::STORAGE
             && let TargetRef::Window(window) = target
         {
@@ -2502,6 +2520,7 @@ impl<'gc> Cx<'_, 'gc> {
             }
             self.abort_listeners_changed(target, bits & LISTENER_TYPE);
             self.broadcast_channel_listeners_changed(target, bits & LISTENER_TYPE);
+            self.permission_status_listeners_changed(target, bits & LISTENER_TYPE);
         }
     }
 
@@ -2799,6 +2818,7 @@ impl<'gc> Cx<'_, 'gc> {
                 self.geolocation_position_error_wrapper_edge(error)
             }
             ObjectRef::WakeLock(wake_lock) => self.wake_lock_wrapper_edge(wake_lock),
+            ObjectRef::Permissions(permissions) => self.permissions_wrapper_edge(permissions),
             ObjectRef::Scheduling(scheduling) => self.scheduling_wrapper_edge(scheduling),
             ObjectRef::NavigatorUAData(data) => self.user_agent_data_wrapper_edge(data),
             ObjectRef::PluginArray(array) => self.plugin_array_wrapper_edge(array),
@@ -2954,6 +2974,9 @@ impl<'gc> Cx<'_, 'gc> {
             }
             ObjectRef::WakeLock(wake_lock) => {
                 ObjectRoot::WakeLock(Persistent::new(self.gc, wake_lock))
+            }
+            ObjectRef::Permissions(permissions) => {
+                ObjectRoot::Permissions(Persistent::new(self.gc, permissions))
             }
             ObjectRef::Scheduling(scheduling) => {
                 ObjectRoot::Scheduling(Persistent::new(self.gc, scheduling))

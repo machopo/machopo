@@ -60,7 +60,7 @@ use std::sync::Arc;
 use base::SequenceNumber;
 use base::numerics::{clamp_round, f32_from_f64};
 use base64::Engine;
-use browser::{ContentsEvent, WebContents};
+use browser::{ContentsEvent, PermissionChange, PermissionName, PermissionState, WebContents};
 use crossbeam_channel::Sender;
 use gfx::{PointF, RectF};
 use ipc::TimeTicks;
@@ -3740,7 +3740,7 @@ impl AutomationSession {
                     .set_storage_access_prompts_override(Some(params.enabled));
                 Dispatched::Now(Ok(json!({})))
             }
-            Method::MachopoSetStorageAccessPermission(params) => {
+            Method::MachopoSetPermission(params) => {
                 let target_tab = match &command.session_id {
                     Some(session) => {
                         let Some(attached) = self.session_of(client, session) else {
@@ -3752,23 +3752,53 @@ impl AutomationSession {
                 };
                 if params.reset {
                     if let Some(target_contents) = browser.view().contents(target_tab) {
-                        target_contents
-                            .content_settings()
-                            .clear_storage_access_grants();
+                        let settings = target_contents.content_settings();
+                        settings.clear_storage_access_grants();
+                        settings.clear_permission_overrides();
                     }
                     browser.view_mut().clear_all_storage_access();
+                    browser.view().permission_changed(&PermissionChange::All);
                     return Dispatched::Now(Ok(json!({})));
                 }
-                let decision = match params.state.as_deref() {
-                    Some("granted") => browser::StorageAccessDecision::Allow,
-                    Some("denied") => browser::StorageAccessDecision::Deny,
-                    Some("prompt") => browser::StorageAccessDecision::Prompt,
-                    _ => {
-                        return Dispatched::Now(Err(Error::new(
-                            INVALID_PARAMS,
-                            "state must be \"granted\", \"denied\", or \"prompt\"",
-                        )));
+                let Some(name) = params.name.as_deref().and_then(PermissionName::parse) else {
+                    return Dispatched::Now(Err(Error::new(
+                        INVALID_PARAMS,
+                        format!(
+                            "no permission {:?} to set",
+                            params.name.as_deref().unwrap_or_default()
+                        ),
+                    )));
+                };
+                let Some(state) = params.state.as_deref().and_then(PermissionState::parse) else {
+                    return Dispatched::Now(Err(Error::new(
+                        INVALID_PARAMS,
+                        "state must be \"granted\", \"denied\", or \"prompt\"",
+                    )));
+                };
+                if name != PermissionName::StorageAccess {
+                    let Some(target_contents) = browser.view().contents(target_tab) else {
+                        return Dispatched::Now(Err(no_target()));
+                    };
+                    match target_contents.frame_origin_for_webdriver(params.frame.as_deref()) {
+                        Ok(Some(origin)) => {
+                            if target_contents
+                                .content_settings()
+                                .override_permission(name, &origin, state)
+                            {
+                                browser
+                                    .view()
+                                    .permission_changed(&PermissionChange::Origin(name, origin));
+                            }
+                        }
+                        Ok(None) => {}
+                        Err(error) => return Dispatched::Now(Err(error.into())),
                     }
+                    return Dispatched::Now(Ok(json!({})));
+                }
+                let decision = match state {
+                    PermissionState::Granted => browser::StorageAccessDecision::Allow,
+                    PermissionState::Denied => browser::StorageAccessDecision::Deny,
+                    PermissionState::Prompt => browser::StorageAccessDecision::Prompt,
                 };
                 let pair = match (&params.embedded_site, &params.top_level_site) {
                     (Some(embedded_raw), Some(top_raw)) => {
@@ -3807,7 +3837,10 @@ impl AutomationSession {
                         match (frame_origin, target_contents.top_level_site()) {
                             (Some(origin), Some(top_site)) => {
                                 let embedded = browser::Site::of(&origin);
-                                if embedded.is_opaque() || embedded == top_site {
+                                // The top frame's is always granted. An
+                                // iframe's of its site too, whatever is said
+                                // here, but `query()` says what is.
+                                if embedded.is_opaque() || params.frame.is_none() {
                                     None
                                 } else {
                                     Some((embedded, top_site))
@@ -3834,6 +3867,12 @@ impl AutomationSession {
                             .view_mut()
                             .revoke_storage_access_for_site(&embedded, &top_site);
                     }
+                    browser
+                        .view()
+                        .permission_changed(&PermissionChange::StorageAccess {
+                            embedded_site: embedded,
+                            top_level_site: top_site,
+                        });
                 }
                 Dispatched::Now(Ok(json!({})))
             }

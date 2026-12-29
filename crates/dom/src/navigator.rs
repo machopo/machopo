@@ -5,9 +5,9 @@
 //! (its last activation) or the host's. It keeps the objects of the specs
 //! that hang off it as they are first asked for: `geolocation`
 //! (`geolocation`), `wakeLock` (`wake_lock`), `scheduling` (Blink's
-//! `Scheduling`, whose `isInputPending()` asks the host) and `connection`
-//! (Network Information's, an event target of its own,
-//! `EventTargetImpl`'s `connection`).
+//! `Scheduling`, whose `isInputPending()` asks the host), `permissions`
+//! (`permissions`) and `connection` (Network Information's, an event target
+//! of its own, `EventTargetImpl`'s `connection`).
 
 use elise::{Gc, GcObject, JsEdge, Member};
 
@@ -18,14 +18,15 @@ pub struct Navigator {
     /// Its window; none for a worker's global's (`worker`).
     window: Member<Window>,
     worker: Member<WorkerGlobalScope>,
-    /// Its `userActivation`, `geolocation`, `wakeLock`, `scheduling`,
-    /// `connection`, `plugins`, and `mimeTypes`, once asked for.
+    /// Its `userActivation`, `geolocation`, `wakeLock`, `permissions`,
+    /// `scheduling`, `connection`, `plugins`, and `mimeTypes`, once asked for.
     user_activation: Member<UserActivation>,
     user_agent_data: Member<NavigatorUAData>,
     plugins: Member<PluginArray>,
     mime_types: Member<MimeTypeArray>,
     pub(crate) geolocation: Member<crate::Geolocation>,
     pub(crate) wake_lock: Member<crate::WakeLock>,
+    pub(crate) permissions: Member<crate::Permissions>,
     scheduling: Member<Scheduling>,
     connection: Member<EventTargetImpl>,
     wrapper: JsEdge,
@@ -134,6 +135,7 @@ impl<'gc> Cx<'_, 'gc> {
                 mime_types: None,
                 geolocation: None,
                 wake_lock: None,
+                permissions: None,
                 scheduling: None,
                 connection: None,
                 wrapper: (),
@@ -159,6 +161,7 @@ impl<'gc> Cx<'_, 'gc> {
                 mime_types: None,
                 geolocation: None,
                 wake_lock: None,
+                permissions: None,
                 scheduling: None,
                 connection: None,
                 wrapper: (),
@@ -174,7 +177,10 @@ impl<'gc> Cx<'_, 'gc> {
     }
 
     /// The execution context of the realm `navigator` is of.
-    fn navigator_context(&self, navigator: Gc<'gc, Navigator>) -> Gc<'gc, crate::ExecutionContext> {
+    pub(crate) fn navigator_context(
+        &self,
+        navigator: Gc<'gc, Navigator>,
+    ) -> Gc<'gc, crate::ExecutionContext> {
         match (navigator.window.get(self.gc), navigator.worker.get(self.gc)) {
             (Some(window), _) => self.window_context(window),
             (None, Some(global)) => self.worker_global_context(global),

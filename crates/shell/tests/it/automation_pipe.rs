@@ -5200,7 +5200,7 @@ fn set_block_popups_applies_to_existing_and_new_tabs() {
     assert!(browser.end().success());
 }
 
-/// `Machopo.setStorageAccessPermission` grants, revokes, and resets Storage
+/// `Machopo.setPermission` grants, revokes, and resets Storage
 /// Access for cross-site iframes (both frame-derived and explicit site pairs),
 /// and rejects invalid states or mismatched site arguments.
 #[test]
@@ -5295,8 +5295,8 @@ document.getElementById('f').src = 'http://b.localhost:' + location.port + '/emb
     let bad_state = browser
         .call(
             Some(&session),
-            "Machopo.setStorageAccessPermission",
-            json!({ "frame": child_frame, "state": "invalid" }),
+            "Machopo.setPermission",
+            json!({ "name": "storage-access", "frame": child_frame, "state": "invalid" }),
         )
         .unwrap_err();
     assert_eq!(bad_state.code, protocol::automation::INVALID_PARAMS);
@@ -5304,8 +5304,8 @@ document.getElementById('f').src = 'http://b.localhost:' + location.port + '/emb
     let half_pair = browser
         .call(
             Some(&session),
-            "Machopo.setStorageAccessPermission",
-            json!({ "embeddedSite": "http://b.localhost", "state": "granted" }),
+            "Machopo.setPermission",
+            json!({ "name": "storage-access", "embeddedSite": "http://b.localhost", "state": "granted" }),
         )
         .unwrap_err();
     assert_eq!(half_pair.code, protocol::automation::INVALID_PARAMS);
@@ -5319,12 +5319,12 @@ document.getElementById('f').src = 'http://b.localhost:' + location.port + '/emb
         "err:NotAllowedError"
     );
 
-    // Grant via frame-derived Machopo.setStorageAccessPermission -> gestureless resolve + cookie!
+    // Grant via frame-derived Machopo.setPermission -> gestureless resolve + cookie!
     browser
         .call(
             Some(&session),
-            "Machopo.setStorageAccessPermission",
-            json!({ "frame": child_frame, "state": "granted" }),
+            "Machopo.setPermission",
+            json!({ "name": "storage-access", "frame": child_frame, "state": "granted" }),
         )
         .unwrap();
     assert_eq!(
@@ -5339,8 +5339,9 @@ document.getElementById('f').src = 'http://b.localhost:' + location.port + '/emb
     browser
         .call(
             Some(&session),
-            "Machopo.setStorageAccessPermission",
+            "Machopo.setPermission",
             json!({
+                "name": "storage-access",
                 "embeddedSite": "http://b.localhost",
                 "topLevelSite": "http://a.localhost",
                 "state": "denied"
@@ -5360,8 +5361,8 @@ document.getElementById('f').src = 'http://b.localhost:' + location.port + '/emb
     browser
         .call(
             Some(&session),
-            "Machopo.setStorageAccessPermission",
-            json!({ "frame": child_frame, "state": "granted" }),
+            "Machopo.setPermission",
+            json!({ "name": "storage-access", "frame": child_frame, "state": "granted" }),
         )
         .unwrap();
     assert_eq!(
@@ -5381,7 +5382,7 @@ document.getElementById('f').src = 'http://b.localhost:' + location.port + '/emb
     browser
         .call(
             Some(&session),
-            "Machopo.setStorageAccessPermission",
+            "Machopo.setPermission",
             json!({ "reset": true }),
         )
         .unwrap();
@@ -5405,8 +5406,8 @@ document.getElementById('f').src = 'http://b.localhost:' + location.port + '/emb
     browser
         .call(
             Some(&session),
-            "Machopo.setStorageAccessPermission",
-            json!({ "frame": child_frame, "state": "granted" }),
+            "Machopo.setPermission",
+            json!({ "name": "storage-access", "frame": child_frame, "state": "granted" }),
         )
         .unwrap();
     assert_eq!(
@@ -5417,6 +5418,165 @@ document.getElementById('f').src = 'http://b.localhost:' + location.port + '/emb
         "false|"
     );
 
+    assert!(browser.end().success());
+}
+
+/// `Machopo.setPermission` of a permission of an origin's: every tab's
+/// documents hear of it, and of its reset; storage access's too. A name with
+/// nothing behind it is refused.
+/// An iframe of the page's own site has access whatever its permission is,
+/// which `query()` says all the same. The top frame has none to set.
+#[test]
+fn set_permission_of_an_iframe_of_the_page_s_site() {
+    let srv = server(&[
+        (
+            "/page",
+            Route::ok("text/html", "<!DOCTYPE html><iframe src=embed></iframe>"),
+        ),
+        ("/embed", Route::ok("text/html", "<!DOCTYPE html>")),
+    ]);
+    let mut browser = Browser::start_with(&["--host-resolver-rules=MAP *.localhost 127.0.0.1"]);
+    let session = browser.attach();
+    browser.navigate(&session, &srv.url_for_host("a.localhost", "/page"));
+    let child = browser
+        .call(
+            Some(&session),
+            "Machopo.switchToFrame",
+            json!({ "index": 0 }),
+        )
+        .unwrap()["value"]
+        .clone();
+    let mut set = |frame: &serde_json::Value, state: &str| {
+        browser
+            .call(
+                Some(&session),
+                "Machopo.setPermission",
+                json!({ "name": "storage-access", "frame": frame, "state": state }),
+            )
+            .unwrap();
+        [frame, &child].map(|frame| {
+            browser
+                .call(
+                    Some(&session),
+                    "Machopo.executeScript",
+                    json!({
+                        "frame": frame,
+                        "script": "return navigator.permissions.query({ name: 'storage-access' }).then(status => status.state);",
+                        "args": [],
+                        "async": false,
+                    }),
+                )
+                .unwrap()["value"]
+                .clone()
+        })
+    };
+    let top = serde_json::Value::Null;
+    assert_eq!(set(&top, "denied"), ["granted", "prompt"]);
+    assert_eq!(set(&child, "granted"), ["granted", "granted"]);
+    assert_eq!(set(&top, "prompt"), ["granted", "granted"]);
+    assert_eq!(set(&child, "denied"), ["prompt", "prompt"]);
+}
+
+#[test]
+fn set_permission_reaches_every_tab_till_it_is_reset() {
+    let page = r#"<!DOCTYPE html><iframe></iframe><script>
+var log = [];
+const watch = (who, navigator, name) => navigator.permissions.query({ name }).then(status => {
+  log.push(`${who} ${status.state}`);
+  status.onchange = () => log.push(`${who} became ${status.state}`);
+});
+onmessage = e => log.push(e.data);
+watch('lock', navigator, 'screen-wake-lock');
+document.querySelector('iframe').src = `http://b.localhost:${location.port}/embed`;
+</script>"#;
+    let embed = r#"<!DOCTYPE html><script>
+const say = what => parent.postMessage('access ' + what, '*');
+navigator.permissions.query({ name: 'storage-access' }).then(status => {
+  say(status.state);
+  status.onchange = () => say('became ' + status.state);
+});
+</script>"#;
+    let srv = server(&[
+        ("/page", Route::ok("text/html", page)),
+        ("/embed", Route::ok("text/html", embed)),
+    ]);
+    let mut browser = Browser::start_with(&["--host-resolver-rules=MAP *.localhost 127.0.0.1"]);
+    browser
+        .call(None, "Target.createTarget", json!({ "url": "about:blank" }))
+        .unwrap();
+    let sessions: Vec<_> = browser
+        .targets()
+        .iter()
+        .map(|target| browser.attach_to(target))
+        .collect();
+    assert_eq!(sessions.len(), 2);
+    for session in &sessions {
+        browser.navigate(session, &srv.url_for_host("a.localhost", "/page"));
+    }
+
+    // The next two things each tab says, sorted: of two processes.
+    let said = |browser: &mut Browser, expected: [&str; 2]| {
+        for session in &sessions {
+            let deadline = Instant::now() + TIMEOUT;
+            loop {
+                let said = browser
+                    .call(
+                        Some(session),
+                        "Machopo.executeScript",
+                        json!({
+                            "script": "return log.length < 2 ? null : log.splice(0).sort();",
+                            "args": [],
+                            "async": false,
+                        }),
+                    )
+                    .unwrap()["value"]
+                    .clone();
+                if !said.is_null() {
+                    assert_eq!(said, json!(expected));
+                    break;
+                }
+                assert!(Instant::now() < deadline, "nothing said");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+    };
+    let set = |browser: &mut Browser, params: serde_json::Value| {
+        browser.call(Some(&sessions[0]), "Machopo.setPermission", params)
+    };
+    let access = |state: &str| {
+        json!({
+            "name": "storage-access",
+            "embeddedSite": "http://b.localhost",
+            "topLevelSite": "http://a.localhost",
+            "state": state,
+        })
+    };
+    said(&mut browser, ["access prompt", "lock granted"]);
+    set(
+        &mut browser,
+        json!({ "name": "screen-wake-lock", "state": "denied" }),
+    )
+    .unwrap();
+    set(&mut browser, access("granted")).unwrap();
+    said(
+        &mut browser,
+        ["access became granted", "lock became denied"],
+    );
+    set(&mut browser, json!({ "reset": true })).unwrap();
+    said(
+        &mut browser,
+        ["access became prompt", "lock became granted"],
+    );
+
+    for params in [
+        json!({ "name": "geolocation", "state": "granted" }),
+        json!({ "state": "granted" }),
+        json!({ "name": "screen-wake-lock", "state": "on" }),
+        json!({ "name": "screen-wake-lock" }),
+    ] {
+        let error = set(&mut browser, params.clone()).unwrap_err();
+        assert_eq!(error.code, protocol::automation::INVALID_PARAMS, "{params}");
+    }
     assert!(browser.end().success());
 }
 

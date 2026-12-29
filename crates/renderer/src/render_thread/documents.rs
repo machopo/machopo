@@ -3731,6 +3731,36 @@ impl ActiveRoot<'_> {
         self.send_harness_results();
     }
 
+    /// Applies `RendererMsg::PermissionStatus` from the browser.
+    pub(super) fn handle_permission_status(
+        &mut self,
+        request_id: u64,
+        frame: LocalFrameToken,
+        state: site::PermissionState,
+    ) {
+        let (Some(engine), Some(root)) = (self.engine.as_mut(), self.root.root_frame) else {
+            return;
+        };
+        engine.handle_permission_status(root, request_id, frame, state);
+        self.request_next_frame_if_dom_changed();
+        self.send_harness_results();
+    }
+
+    /// Applies `RendererMsg::PermissionChanged` from the browser.
+    pub(super) fn handle_permission_changed(
+        &mut self,
+        frame: LocalFrameToken,
+        name: site::PermissionName,
+        state: site::PermissionState,
+    ) {
+        let Some(engine) = self.engine.as_mut() else {
+            return;
+        };
+        engine.handle_permission_changed(frame, name, state);
+        self.request_next_frame_if_dom_changed();
+        self.send_harness_results();
+    }
+
     /// Applies `RendererMsg::ExitFullscreen` from the browser.
     pub(super) fn handle_exit_fullscreen(
         &mut self,
@@ -6831,6 +6861,27 @@ impl dom_api::FrameClient for RendererFrameClient {
             .is_err()
         {
             tracing::debug!("browser channel closed before RequestStorageAccess");
+            return false;
+        }
+        true
+    }
+
+    fn query_permission(
+        &mut self,
+        request_id: u64,
+        frame: LocalFrameToken,
+        name: site::PermissionName,
+    ) -> bool {
+        if self
+            .to_browser
+            .send(RendererHostMsg::QueryPermission {
+                request_id,
+                frame,
+                name,
+            })
+            .is_err()
+        {
+            tracing::debug!("browser channel closed before QueryPermission");
             return false;
         }
         true

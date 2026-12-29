@@ -401,6 +401,19 @@ pub trait FrameClient {
         false
     }
 
+    /// Asks the browser for the state of `frame`'s permission `name`
+    /// (`RendererHostMsg::QueryPermission`). Returns `true` when a browser
+    /// will answer.
+    fn query_permission(
+        &mut self,
+        request_id: u64,
+        frame: crate::LocalFrameToken,
+        name: site::PermissionName,
+    ) -> bool {
+        let _ = (request_id, frame, name);
+        false
+    }
+
     /// Parent focused remote child `target` (`FocusRemoteFrame`). Nothing by
     /// default.
     fn focus_remote_frame(&mut self, target: crate::RemoteFrameToken) {
@@ -2024,6 +2037,30 @@ pub trait ScriptEngine: ParserHost {
         consume_activation: bool,
     ) {
         let _ = (root, request_id, frame, granted, consume_activation);
+    }
+
+    /// Applies `RendererMsg::PermissionStatus`, the answer to `frame`'s
+    /// `query_permission` inside `root`, then performs a microtask
+    /// checkpoint.
+    fn handle_permission_status(
+        &mut self,
+        root: crate::FrameId,
+        request_id: u64,
+        frame: crate::LocalFrameToken,
+        state: site::PermissionState,
+    ) {
+        let _ = (root, request_id, frame, state);
+    }
+
+    /// Applies `RendererMsg::PermissionChanged`: `frame`'s permission `name`
+    /// is `state` now.
+    fn handle_permission_changed(
+        &mut self,
+        frame: crate::LocalFrameToken,
+        name: site::PermissionName,
+        state: site::PermissionState,
+    ) {
+        let _ = (frame, name, state);
     }
 
     /// Whether any frame inside local root `root` has queued `fullscreenchange`

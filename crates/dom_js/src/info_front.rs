@@ -1247,6 +1247,22 @@ impl<'s, K: InfoKind<'s>> DictFront for InfoFront<'s, K> {
         self.with_scoped(|scoped| scoped.dict_number(dict, member))
     }
 
+    fn dict_nullable_bool(
+        &mut self,
+        dict: &v8::Local<'s, v8::Object>,
+        member: dom_api::typed::MemberName,
+    ) -> Option<Option<Option<bool>>> {
+        self.with_scoped(|scoped| scoped.dict_nullable_bool(dict, member))
+    }
+
+    fn dict_numbers(
+        &mut self,
+        dict: &v8::Local<'s, v8::Object>,
+        member: dom_api::typed::MemberName,
+    ) -> Option<Option<Vec<f64>>> {
+        self.with_scoped(|scoped| scoped.dict_numbers(dict, member))
+    }
+
     fn dict_nullable_number(
         &mut self,
         dict: &v8::Local<'s, v8::Object>,
@@ -1814,6 +1830,10 @@ impl<'s, K: InfoKind<'s>> Front for InfoFront<'s, K> {
 
     fn finish_entry_detail(&mut self, entry: Persistent<dom::PerformanceEntry>) {
         self.with_scoped(|scoped| scoped.finish_entry_detail(entry));
+    }
+
+    fn finish_notification_data(&mut self, notification: Persistent<dom::EventTargetImpl>) {
+        self.with_scoped(|scoped| scoped.finish_notification_data(notification));
     }
 
     fn finish_reader_error(&mut self, reader: Persistent<dom::EventTargetImpl>) {

@@ -47,10 +47,11 @@ use protocol::automation::{
     DispatchMouseEvent, ElementClickPointParams, ElementParams, EventKind, ExecuteScript,
     FindElements, FrameParams, GenerateTestReportParams, GetTargetInfo, Method, NamedElementParams,
     Navigate, NavigateToHistoryEntry, Reload, SendKeysParams, SetDiscoverTargets,
-    SetLifecycleEventsEnabled, SetStorageAccessPermission, SetWindowBounds, SwitchToFrame,
-    TargetParams, WindowState,
+    SetLifecycleEventsEnabled, SetPermission, SetWindowBounds, SwitchToFrame, TargetParams,
+    WindowState,
 };
 use serde_json::{Map, Value, json};
+use site::{PermissionName, PermissionState};
 use webdriver::capabilities::{BrowserCapabilities, Capabilities, CapabilitiesMatching};
 use webdriver::command::{
     ActionsParameters, AddCookieParameters, JavascriptCommandParameters, LocatorParameters,
@@ -354,7 +355,7 @@ impl Dispatcher {
                 Ok(WebDriverResponse::Void)
             }
             WebDriverCommand::Extension(MachopoCommand::ResetPermissions) => {
-                session.reset_storage_access_permissions()?;
+                session.reset_permissions()?;
                 Ok(WebDriverResponse::Void)
             }
             WebDriverCommand::Extension(MachopoCommand::GenerateTestReport { message, group }) => {
@@ -369,8 +370,8 @@ impl Dispatcher {
                 Ok(WebDriverResponse::Void)
             }
             WebDriverCommand::SetPermission(params) => {
-                let state = storage_access_permission_state(&params)?;
-                session.set_storage_access_permission(state)?;
+                let (name, state) = permission_and_state(&params)?;
+                session.set_permission(name, state)?;
                 Ok(WebDriverResponse::Void)
             }
             WebDriverCommand::GetElementProperty(element, name) => {
@@ -1106,26 +1107,25 @@ impl Session {
             .expect("no deadline to pass"))
     }
 
-    /// Sets the `storage-access` permission for the current browsing context
+    /// Sets the permission `name` for the current browsing context
     /// (`POST /session/{sessionId}/permissions`).
-    fn set_storage_access_permission(&mut self, state: &str) -> Result<()> {
-        let method = Method::MachopoSetStorageAccessPermission(SetStorageAccessPermission {
+    fn set_permission(&mut self, name: PermissionName, state: PermissionState) -> Result<()> {
+        let method = Method::MachopoSetPermission(SetPermission {
+            name: Some(name.as_str().to_owned()),
             frame: self.frame(),
-            embedded_site: None,
-            top_level_site: None,
-            state: Some(state.to_owned()),
-            reset: false,
+            state: Some(state.as_str().to_owned()),
+            ..SetPermission::default()
         });
         let _ = self.webdriver_until(method, None)?;
         Ok(())
     }
 
-    /// Resets all stored Storage Access permissions and active grants across
+    /// Resets every permission, and the active Storage Access grants, across
     /// the session's browser (`POST /session/{sessionId}/machopo/permissions/reset`).
-    fn reset_storage_access_permissions(&mut self) -> Result<()> {
-        let method = Method::MachopoSetStorageAccessPermission(SetStorageAccessPermission {
+    fn reset_permissions(&mut self) -> Result<()> {
+        let method = Method::MachopoSetPermission(SetPermission {
             reset: true,
-            ..SetStorageAccessPermission::default()
+            ..SetPermission::default()
         });
         let _ = self.webdriver_until(method, None)?;
         Ok(())
@@ -1575,20 +1575,24 @@ fn webdriver_cookie(cookie: &Value) -> Cookie {
     }
 }
 
-/// Validates a W3C WebDriver `Set Permission` payload, accepting only
-/// `"storage-access"` and returning the wire state string.
-fn storage_access_permission_state(params: &SetPermissionParameters) -> Result<&'static str> {
-    if params.descriptor.name != "storage-access" {
-        return Err(Failure::new(
+/// Validates a W3C WebDriver `Set Permission` payload: the permissions with
+/// something behind them alone, as saying another was granted would let a
+/// test go on to a feature that isn't there.
+fn permission_and_state(
+    params: &SetPermissionParameters,
+) -> Result<(PermissionName, PermissionState)> {
+    let name = PermissionName::parse(&params.descriptor.name).ok_or_else(|| {
+        Failure::new(
             ErrorStatus::InvalidArgument,
             format!("unsupported permission name: {:?}", params.descriptor.name),
-        ));
-    }
-    Ok(match params.state {
-        SetPermissionState::Granted => "granted",
-        SetPermissionState::Denied => "denied",
-        SetPermissionState::Prompt => "prompt",
-    })
+        )
+    })?;
+    let state = match params.state {
+        SetPermissionState::Granted => PermissionState::Granted,
+        SetPermissionState::Denied => PermissionState::Denied,
+        SetPermissionState::Prompt => PermissionState::Prompt,
+    };
+    Ok((name, state))
 }
 
 #[cfg(test)]
@@ -1607,19 +1611,25 @@ mod tests {
     }
 
     #[test]
-    fn set_permission_accepts_storage_access_and_rejects_other_names() {
+    fn set_permission_accepts_the_names_with_a_feature_and_rejects_others() {
         for (state, expected) in [
-            (SetPermissionState::Granted, "granted"),
-            (SetPermissionState::Denied, "denied"),
-            (SetPermissionState::Prompt, "prompt"),
+            (SetPermissionState::Granted, PermissionState::Granted),
+            (SetPermissionState::Denied, PermissionState::Denied),
+            (SetPermissionState::Prompt, PermissionState::Prompt),
         ] {
-            let params = SetPermissionParameters {
-                descriptor: SetPermissionDescriptor {
-                    name: "storage-access".into(),
-                },
-                state,
-            };
-            assert_eq!(storage_access_permission_state(&params).unwrap(), expected);
+            for (name, expected_name) in [
+                ("storage-access", PermissionName::StorageAccess),
+                ("screen-wake-lock", PermissionName::ScreenWakeLock),
+            ] {
+                let params = SetPermissionParameters {
+                    descriptor: SetPermissionDescriptor { name: name.into() },
+                    state: state.clone(),
+                };
+                assert_eq!(
+                    permission_and_state(&params).unwrap(),
+                    (expected_name, expected)
+                );
+            }
         }
         let unsupported = SetPermissionParameters {
             descriptor: SetPermissionDescriptor {
@@ -1627,7 +1637,7 @@ mod tests {
             },
             state: SetPermissionState::Granted,
         };
-        let err = storage_access_permission_state(&unsupported).unwrap_err();
+        let err = permission_and_state(&unsupported).unwrap_err();
         assert_eq!(err.error.as_ref(), "invalid argument");
     }
 

@@ -8,9 +8,9 @@
 
 | 頂層 Enum | 方向 | 變體數 | 非預設標註數 | 含舊無界欄位 |
 | --- | --- | ---: | ---: | ---: |
-| `RendererMsg` | Browser -> Renderer | 87 | 55 | 20 |
+| `RendererMsg` | Browser -> Renderer | 89 | 57 | 20 |
 | `CompositorMsg` | Browser/Viz -> Compositor | 5 | 2 | 1 |
-| `RendererHostMsg` | Renderer -> Browser | 101 | 67 | 18 |
+| `RendererHostMsg` | Renderer -> Browser | 102 | 68 | 18 |
 | `CompositorFrameSinkMsg` | Compositor -> Viz | 8 | 4 | 0 |
 | `VizHostMsg` | Viz -> Browser | 11 | 4 | 0 |
 | `ToGpu` | Browser -> GPU process | 8 | 2 | 0 |
@@ -118,6 +118,8 @@
 | `FullscreenRejected` | `fixed` | none | — | browser->renderer |
 | `ExitFullscreen` | `fixed` | none | — | browser->renderer |
 | `StorageAccessResult` | `fixed` | for RendererHostMsg::HasStorageAccess/RequestStorageAccess | — | browser->renderer |
+| `PermissionStatus` | `fixed` | for RendererHostMsg::QueryPermission | — | browser->renderer |
+| `PermissionChanged` | `fixed` | none | — | browser->renderer |
 | `DeliverReport` | `bounded(24KiB)` | RendererHostMsg::ReportDelivered | — | browser->renderer |
 | `Shutdown` | `fixed` | — | — | — |
 | `Unload` | `fixed` | — | — | — |
@@ -192,6 +194,7 @@
 | `DidExitFullscreenLocal` | `fixed` | none | frame-tree | renderer-frame |
 | `HasStorageAccess` | `fixed` | RendererMsg::StorageAccessResult | frame-tree | renderer-frame |
 | `RequestStorageAccess` | `fixed` | RendererMsg::StorageAccessResult | frame-tree | renderer-frame |
+| `QueryPermission` | `fixed` | RendererMsg::PermissionStatus | none | renderer-frame |
 | `UpdateTitle` | `bounded(12KiB)` | — | frame-tree | renderer-scope |
 | `FetchResource` | `legacy-unbounded` | RendererMsg::ResourceResponse/ResourceResponseHead | loader-table | loader-origin |
 | `CancelResource` | `fixed` | none | — | renderer-scope |

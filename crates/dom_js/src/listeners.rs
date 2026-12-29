@@ -790,6 +790,16 @@ impl<'s> ScriptHost for Host<'_, '_, 's, '_> {
         });
     }
 
+    fn call_notification_permission_callback(
+        &mut self,
+        request: &Persistent<dom::NotificationPermissionRequest>,
+        permission: &str,
+    ) {
+        run_callback(self.scope, |scope| {
+            call_notification_permission_callback(scope, request, permission)
+        });
+    }
+
     fn resolve_promise_with(&mut self, promise: u64, object: &ObjectRoot) {
         in_script(self.scope, |scope| {
             resolve_promise_with(scope, promise, object)
@@ -1786,6 +1796,38 @@ fn call_geolocation_error(
         })
     };
     call_with_object(scope, function, error);
+}
+
+/// A `Notification.requestPermission()`'s callback, if it has one, with
+/// `permission`, `this` undefined; what it throws reported.
+fn call_notification_permission_callback(
+    scope: &mut Scope<'_, '_, '_>,
+    request: &Persistent<dom::NotificationPermissionRequest>,
+    permission: &str,
+) {
+    let function = {
+        let (state, mut no_gc) = scope.state();
+        // Allocates nothing: a read.
+        state.dom.read(|cx| {
+            no_gc.strong_value(cx.notification_permission_callback_edge(request.get(cx.gc)))
+        })
+    };
+    let Some(function) = function.and_then(|value| v8::Local::<v8::Function>::try_from(value).ok())
+    else {
+        return;
+    };
+    in_realm_of(scope, function.into(), |scope| {
+        let scope = scope.scope();
+        let permission = crate::templates::string(scope, permission);
+        let this = v8::undefined(scope);
+        v8::tc_scope!(let scope, scope);
+        if function
+            .call(scope, this.into(), &[permission.into()])
+            .is_none()
+        {
+            report_caught(scope, ReportAt::RealmOf(function.into()));
+        }
+    });
 }
 
 /// `function`, if it is one, called with `object`'s wrapper, `this`

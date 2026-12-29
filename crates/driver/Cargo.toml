@@ -30,6 +30,7 @@ tokio = { workspace = true, features = ["net"] }
 crossbeam-channel.workspace = true
 icu_segmenter.workspace = true
 serde_json.workspace = true
+site.workspace = true
 url.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true

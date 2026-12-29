@@ -240,6 +240,28 @@ pub trait DictFront: FrontTypes {
         unreachable!("a front end binding a member with a dictionary of numbers reads them")
     }
 
+    /// `dict`'s member `member` as a `boolean?`: `Some(None)` if it is
+    /// undefined (missing), `Some(Some(None))` if it is null; `None` if
+    /// reading it threw.
+    fn dict_nullable_bool(
+        &mut self,
+        dict: &Self::Dict,
+        member: MemberName,
+    ) -> Option<Option<Option<bool>>> {
+        const { assert!(Self::STUBS, "a front end with no stubs reaches one") };
+        let _ = (dict, member);
+        unreachable!("a front end binding notifications reads theirs")
+    }
+
+    /// `dict`'s member `member` as a number or a sequence of them, each
+    /// `ToNumber`ed (which may run script): `Some(None)` if it is undefined
+    /// (missing); `None` if reading or converting it threw.
+    fn dict_numbers(&mut self, dict: &Self::Dict, member: MemberName) -> Option<Option<Vec<f64>>> {
+        const { assert!(Self::STUBS, "a front end with no stubs reaches one") };
+        let _ = (dict, member);
+        unreachable!("a front end binding notifications reads theirs")
+    }
+
     /// `dict`'s member `member` as a nullable number (`ToNumber`, which may run
     /// script): `Some(None)` if it is undefined (missing), `Some(Some(None))`
     /// if it is null; `None` if reading or converting it threw.
@@ -1696,6 +1718,12 @@ pub trait Front: DictFront {
         const { assert!(Self::STUBS, "a front end with no stubs reaches one") };
         let _ = entry;
         unreachable!("a front end binding User Timing gives its detail")
+    }
+    /// A `Notification`'s `data`, as `finish_entry_detail`.
+    fn finish_notification_data(&mut self, notification: Persistent<EventTargetImpl>) {
+        const { assert!(Self::STUBS, "a front end with no stubs reaches one") };
+        let _ = notification;
+        unreachable!("a front end binding notifications gives their data")
     }
     /// A `FileReader`'s `error`: cached `NotReadableError` `DOMException` when
     /// the last read failed, or `null`.
@@ -3642,6 +3670,17 @@ pub trait ScriptHost {
         unreachable!("a host running geolocation's tasks calls its callbacks")
     }
 
+    /// Calls a `Notification.requestPermission()`'s callback, if it has one,
+    /// with `permission`, `this` undefined, reporting what it throws.
+    fn call_notification_permission_callback(
+        &mut self,
+        request: &Persistent<dom::NotificationPermissionRequest>,
+        permission: &str,
+    ) {
+        let _ = (request, permission);
+        unreachable!("a host running notifications' tasks calls their callbacks")
+    }
+
     /// The DOM's pending promise numbered `promise` (its resolver the
     /// engine's) resolved with `object`'s wrapper.
     fn resolve_promise_with(&mut self, promise: u64, object: &ObjectRoot) {
@@ -5434,6 +5473,30 @@ impl ArgType for PositionErrorCallback {
     }
 }
 
+/// Notifications' `NotificationPermissionCallback`, optional, as
+/// `PositionErrorCallback`.
+pub struct NotificationPermissionCallback;
+
+impl ArgType for NotificationPermissionCallback {
+    const DESC: TypeDesc = TypeDesc::Function("NotificationPermissionCallback");
+    const UNDEFINED_IS_DEFAULT: bool = true;
+    type Taken<T: FrontTypes> = Option<Callback<T::Callback>>;
+    type Param<'a, 'gc, T: FrontTypes + 'a> = Option<Callback<T::Callback>>;
+
+    fn take<F: Front>(front: &mut F, index: usize) -> Option<Option<Callback<F::Callback>>> {
+        front.nullable_function_arg(index, "NotificationPermissionCallback")
+    }
+
+    fn param<'a, 'gc, O: OpFront + 'a>(
+        _: &mut O,
+        _: &ApiCx<'_, 'gc>,
+        taken: &'a Option<Callback<O::Callback>>,
+        _: usize,
+    ) -> Result<Option<Callback<O::Callback>>, ApiError> {
+        Ok(*taken)
+    }
+}
+
 /// An abort reason (`abort(reason)`'s `any`): the value, or a new
 /// `AbortError` `DOMException` for undefined (`Front::abort_reason_arg`).
 pub struct AbortReason;
@@ -6822,7 +6885,7 @@ impl DictMember for WebIdlFloat {
 /// WebIDL's conversion of a number to an integer type of `bits` bits
 /// (`ToInt32` and its kin): NaN and the infinities 0, else truncated and
 /// taken modulo 2^`bits`, `signed` from -2^(`bits` - 1).
-fn webidl_integer(value: f64, bits: i32, signed: bool) -> f64 {
+pub(crate) fn webidl_integer(value: f64, bits: i32, signed: bool) -> f64 {
     if !value.is_finite() {
         return 0.0;
     }
@@ -6833,6 +6896,11 @@ fn webidl_integer(value: f64, bits: i32, signed: bool) -> f64 {
     } else {
         unsigned
     }
+}
+
+/// `value` as a WebIDL `unsigned long`, converted modulo its size.
+pub(crate) fn to_u32(value: f64) -> u32 {
+    saturated_cast(webidl_integer(value, 32, false))
 }
 
 macro_rules! integer_members {
@@ -10844,6 +10912,9 @@ pub fn realm_document<'gc>(cx: &dom::Cx<'_, 'gc>, object: ObjectRef<'gc>) -> Opt
         ObjectRef::Storage(storage) => Some(cx.storage_window(storage)),
         ObjectRef::Geolocation(geolocation) => Some(cx.geolocation_window(geolocation)),
         ObjectRef::WakeLock(wake_lock) => Some(cx.wake_lock_window(wake_lock)),
+        ObjectRef::Permissions(permissions) => {
+            cx.context_window(cx.permissions_context(permissions))
+        }
         ObjectRef::PerformanceTiming(timing) => Some(cx.performance_timing_window(timing)),
         ObjectRef::PerformanceServerTiming(timing) => cx.server_timing_window(timing),
         ObjectRef::PerformanceEntry(entry) => cx.performance_entry_window(entry),
@@ -11009,6 +11080,12 @@ pub fn interface_of<'gc>(cx: &ApiCx<'_, 'gc>, object: ObjectRef<'gc>) -> usize {
         ObjectRef::EventTarget(target) if cx.is_wake_lock_sentinel(target) => {
             const { crate::declare::interface_index("WakeLockSentinel") }
         }
+        ObjectRef::EventTarget(target) if cx.is_notification(target) => {
+            const { crate::declare::interface_index("Notification") }
+        }
+        ObjectRef::EventTarget(target) if cx.is_permission_status(target) => {
+            const { crate::declare::interface_index("PermissionStatus") }
+        }
         ObjectRef::EventTarget(target) if cx.is_network_information(target) => {
             const { crate::declare::interface_index("NetworkInformation") }
         }
@@ -11118,6 +11195,7 @@ pub fn interface_of<'gc>(cx: &ApiCx<'_, 'gc>, object: ObjectRef<'gc>) -> usize {
             const { crate::declare::interface_index("GeolocationPositionError") }
         }
         ObjectRef::WakeLock(_) => const { crate::declare::interface_index("WakeLock") },
+        ObjectRef::Permissions(_) => const { crate::declare::interface_index("Permissions") },
         ObjectRef::Scheduling(_) => const { crate::declare::interface_index("Scheduling") },
         ObjectRef::NavigatorUAData(_) => {
             const { crate::declare::interface_index("NavigatorUAData") }
@@ -13388,6 +13466,10 @@ marked_objects! {
     AbortSignalObject: dom::EventTargetImpl, is_abort_signal, "an abort signal", EventTarget;
     /// A wake lock's sentinel: an event target with its data.
     WakeLockSentinelObject: dom::EventTargetImpl, is_wake_lock_sentinel, "a wake lock sentinel", EventTarget;
+    /// A `Notification`: an event target with its data.
+    NotificationObject: dom::EventTargetImpl, is_notification, "a notification", EventTarget;
+    /// A `PermissionStatus`: an event target with its data.
+    PermissionStatusObject: dom::EventTargetImpl, is_permission_status, "a permission status", EventTarget;
     /// A navigator's `connection`: an event target of its window's.
     NetworkInformationObject: dom::EventTargetImpl, is_network_information, "a network information", EventTarget;
     /// A screen's `orientation`: an event target of its window's.
@@ -13417,6 +13499,14 @@ fn is_abort_signal<'gc>(cx: &ApiCx<'_, 'gc>, target: Gc<'gc, dom::EventTargetImp
 
 fn is_wake_lock_sentinel<'gc>(cx: &ApiCx<'_, 'gc>, target: Gc<'gc, dom::EventTargetImpl>) -> bool {
     cx.is_wake_lock_sentinel(target)
+}
+
+fn is_notification<'gc>(cx: &ApiCx<'_, 'gc>, target: Gc<'gc, dom::EventTargetImpl>) -> bool {
+    cx.is_notification(target)
+}
+
+fn is_permission_status<'gc>(cx: &ApiCx<'_, 'gc>, target: Gc<'gc, dom::EventTargetImpl>) -> bool {
+    cx.is_permission_status(target)
 }
 
 fn is_network_information<'gc>(cx: &ApiCx<'_, 'gc>, target: Gc<'gc, dom::EventTargetImpl>) -> bool {
@@ -13544,6 +13634,20 @@ impl ObjectType for dom::WakeLock {
 
     fn object<'gc>(object: Self::Ref<'gc>) -> ObjectRef<'gc> {
         ObjectRef::WakeLock(object)
+    }
+}
+
+impl ObjectType for dom::Permissions {
+    type Ref<'gc> = Gc<'gc, dom::Permissions>;
+
+    #[inline]
+    fn this<'gc, O: OpFront>(op: &mut O, cx: &ApiCx<'_, 'gc>, _: usize) -> Self::Ref<'gc> {
+        op.this_as::<dom::Permissions>(cx)
+            .expect("the front end's checks: `this` is a permissions")
+    }
+
+    fn object<'gc>(object: Self::Ref<'gc>) -> ObjectRef<'gc> {
+        ObjectRef::Permissions(object)
     }
 }
 

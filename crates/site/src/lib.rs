@@ -21,6 +21,7 @@ pub mod hsts;
 pub mod image_mime;
 pub mod mime;
 pub mod mixed_content;
+pub mod permissions;
 pub mod permissions_policy;
 mod referrer_policy;
 pub mod reporting;
@@ -31,6 +32,7 @@ pub mod structured_headers;
 pub mod timing_allow_origin;
 pub mod user_agent;
 
+pub use permissions::{PermissionName, PermissionState};
 pub use permissions_policy::{PermissionsPolicy, PermissionsPolicyFeature};
 pub use referrer_policy::ReferrerPolicy;
 

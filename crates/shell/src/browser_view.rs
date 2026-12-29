@@ -20,8 +20,7 @@ use std::time::Instant;
 use base::SequenceNumber;
 use browser::{
     BadMessageReason, ContentsEvent, InitiatedElsewhere, NewWindowParams, OpenUrlParams, Peers,
-    RenderProcessHosts, RendererId, Route, StorageAccessDecision, StorageAccessPromptResponse,
-    WebContents,
+    PermissionChange, RenderProcessHosts, RendererId, Route, StorageAccessDecision, WebContents,
 };
 use compositor::mojo_embedder::ChannelLayerTreeFrameSink;
 use compositor::{
@@ -833,7 +832,7 @@ impl BrowserView {
         if self.tabs.active().pending_storage_access_prompt().is_some() {
             self.tabs
                 .active_mut()
-                .respond_storage_access_prompt(&self.hosts, StorageAccessPromptResponse::Dismiss);
+                .dismiss_storage_access_prompt(&self.hosts);
         }
     }
 
@@ -893,6 +892,30 @@ impl BrowserView {
         }
     }
 
+    /// What the user decided in the bubble about `embedded_site`, a site's
+    /// serialization, under the site the active tab shows.
+    fn decide_storage_access(&mut self, embedded_site: &str, decision: StorageAccessDecision) {
+        let Some(top_level_site) = self.tabs.active().top_level_site() else {
+            return;
+        };
+        let Ok(embedded_site) = url::Url::parse(embedded_site) else {
+            return;
+        };
+        let embedded_site = browser::Site::of_url(&embedded_site);
+        let _ = self.tabs.active().content_settings().set_storage_access(
+            &embedded_site,
+            &top_level_site,
+            decision,
+        );
+        if decision != StorageAccessDecision::Allow {
+            self.revoke_storage_access_for_site(&embedded_site, &top_level_site);
+        }
+        self.permission_changed(&PermissionChange::StorageAccess {
+            embedded_site,
+            top_level_site,
+        });
+    }
+
     /// Clears active Storage Access across every tab in this window.
     pub fn clear_all_storage_access(&mut self) {
         let hosts = &self.hosts;
@@ -900,6 +923,13 @@ impl BrowserView {
             contents.clear_all_storage_access_in_tab(hosts);
         }
         self.storage_access_bubble = None;
+    }
+
+    /// Tells every tab in this window of `change` to a permission.
+    pub fn permission_changed(&self, change: &browser::PermissionChange) {
+        for contents in self.tabs.iter().chain(&self.others) {
+            contents.permission_changed(change);
+        }
     }
 
     /// Closes the dropdown, if one is shown, and tells its renderer how
@@ -1121,10 +1151,7 @@ impl BrowserView {
         }
         if let Some(hidden) = self.tabs.iter_mut().nth(before) {
             if hidden.pending_storage_access_prompt().is_some() {
-                hidden.respond_storage_access_prompt(
-                    &self.hosts,
-                    StorageAccessPromptResponse::Dismiss,
-                );
+                hidden.dismiss_storage_access_prompt(&self.hosts);
             }
             hidden.was_hidden();
         }
@@ -2369,47 +2396,29 @@ impl BrowserView {
                 UiMessage::CloseStorageAccessBubble => self.dismiss_storage_access_bubble(),
                 UiMessage::RespondStorageAccess(response) => {
                     self.storage_access_bubble = None;
-                    self.tabs
+                    if let Some(change) = self
+                        .tabs
                         .active_mut()
-                        .respond_storage_access_prompt(&self.hosts, response);
+                        .respond_storage_access_prompt(&self.hosts, response)
+                    {
+                        self.permission_changed(&change);
+                    }
                 }
                 UiMessage::SetStorageAccessAllowed {
                     embedded_site,
                     allowed,
                 } => {
-                    if let Some(top_site) = self.tabs.active().top_level_site()
-                        && let Ok(parsed) = url::Url::parse(&embedded_site)
-                    {
-                        let embedded = browser::Site::of_url(&parsed);
-                        let decision = if allowed {
-                            StorageAccessDecision::Allow
-                        } else {
-                            StorageAccessDecision::Deny
-                        };
-                        let _ = self
-                            .tabs
-                            .active()
-                            .content_settings()
-                            .set_storage_access(&embedded, &top_site, decision);
-                        if !allowed {
-                            self.revoke_storage_access_for_site(&embedded, &top_site);
-                        }
-                    }
+                    let decision = if allowed {
+                        StorageAccessDecision::Allow
+                    } else {
+                        StorageAccessDecision::Deny
+                    };
+                    self.decide_storage_access(&embedded_site, decision);
                 }
                 UiMessage::ClearStorageAccessEntry(embedded_site) => {
-                    if let Some(top_site) = self.tabs.active().top_level_site()
-                        && let Ok(parsed) = url::Url::parse(&embedded_site)
-                    {
-                        let embedded = browser::Site::of_url(&parsed);
-                        let _ = self.tabs.active().content_settings().set_storage_access(
-                            &embedded,
-                            &top_site,
-                            StorageAccessDecision::Prompt,
-                        );
-                        self.revoke_storage_access_for_site(&embedded, &top_site);
-                        if self.storage_access_indicator() == StorageAccessIndicator::Hidden {
-                            self.storage_access_bubble = None;
-                        }
+                    self.decide_storage_access(&embedded_site, StorageAccessDecision::Prompt);
+                    if self.storage_access_indicator() == StorageAccessIndicator::Hidden {
+                        self.storage_access_bubble = None;
                     }
                 }
             }

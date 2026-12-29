@@ -35,7 +35,7 @@ use renderer::RendererSender;
 use net::StorageAccessPolicy;
 use net::cross_origin_opener_policy::CrossOriginOpenerPolicy;
 use protocol::sandbox::SandboxFlags;
-use site::Site;
+use site::{PermissionName, PermissionState, Site};
 
 use crate::bad_message::BadMessageReason;
 use crate::content_settings::{ContentSettings, StorageAccessDecision, StorageAccessEntry};
@@ -264,6 +264,20 @@ pub enum ContentsEvent {
     /// Any previously emitted [`Self::StorageAccessPrompt`] was resolved or
     /// cancelled (navigation, frame detach, crash, or revocation).
     StorageAccessPromptDismissed,
+}
+
+/// What a permission changed for ([`WebContents::permission_changed`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PermissionChange {
+    /// `embedded_site`'s `storage-access` under `top_level_site`.
+    StorageAccess {
+        embedded_site: Site,
+        top_level_site: Site,
+    },
+    /// Another permission, for the origin.
+    Origin(PermissionName, url::Origin),
+    /// Every one, for all.
+    All,
 }
 
 /// User decision answering a pending [`ContentsEvent::StorageAccessPrompt`].
@@ -10775,15 +10789,15 @@ impl WebContents {
     /// Answers the tab's pending [`ContentsEvent::StorageAccessPrompt`], if
     /// any: persists `Allow` (30 days) or `Deny` (permanent) into
     /// [`ContentSettings`], updates live frame/loader state on `Allow`, and
-    /// replies to every coalesced waiting renderer.
+    /// replies to every coalesced waiting renderer. What changed, if
+    /// anything did, for every tab of the profile to hear of.
+    #[must_use = "every tab of the profile hears of the change"]
     pub fn respond_storage_access_prompt(
         &mut self,
         hosts: &RenderProcessHosts,
         response: StorageAccessPromptResponse,
-    ) {
-        let Some(pending) = self.pending_storage_access_prompt.take() else {
-            return;
-        };
+    ) -> Option<PermissionChange> {
+        let pending = self.pending_storage_access_prompt.take()?;
         let granted = match response {
             StorageAccessPromptResponse::Allow => {
                 let _ = self.partition.content_settings().set_storage_access(
@@ -10840,6 +10854,130 @@ impl WebContents {
             }
         }
         self.post(ContentsEvent::StorageAccessPromptDismissed);
+        // What was asked was in `Prompt`, which `Deny` looks like to script.
+        granted.then_some(PermissionChange::StorageAccess {
+            embedded_site: pending.embedded_site,
+            top_level_site: pending.top_level_site,
+        })
+    }
+
+    /// Rejects what waits for the tab's prompt, if one is shown, without an
+    /// answer to keep.
+    pub fn dismiss_storage_access_prompt(&mut self, hosts: &RenderProcessHosts) {
+        // Nothing the user decided: nothing changed.
+        let change =
+            self.respond_storage_access_prompt(hosts, StorageAccessPromptResponse::Dismiss);
+        debug_assert_eq!(change, None);
+    }
+
+    /// What `node`'s document is told its permission `name` is.
+    fn permission_state(&self, node: FrameTreeNodeId, name: PermissionName) -> PermissionState {
+        match name {
+            PermissionName::StorageAccess => {
+                if node == self.frame_tree.root() {
+                    return PermissionState::Granted;
+                }
+                let (Some(origin), Some(top_site)) =
+                    (self.frame_tree.origin(node), self.top_level_site())
+                else {
+                    return PermissionState::Prompt;
+                };
+                match self
+                    .partition
+                    .content_settings()
+                    .storage_access_decision(&Site::of(origin), &top_site)
+                {
+                    StorageAccessDecision::Allow => PermissionState::Granted,
+                    // The user's refusal isn't the site's to know (W3C
+                    // Storage Access API's permission query algorithm).
+                    StorageAccessDecision::Deny | StorageAccessDecision::Prompt => {
+                        PermissionState::Prompt
+                    }
+                }
+            }
+            PermissionName::ScreenWakeLock => self
+                .frame_tree
+                .origin(node)
+                .and_then(|origin| {
+                    self.partition
+                        .content_settings()
+                        .permission_override(name, origin)
+                })
+                .unwrap_or(PermissionState::Granted),
+        }
+    }
+
+    /// Answers `RendererHostMsg::QueryPermission`.
+    fn handle_query_permission(
+        &mut self,
+        hosts: &mut RenderProcessHosts,
+        renderer: RendererId,
+        local_root: Option<LocalFrameToken>,
+        request_id: u64,
+        frame: LocalFrameToken,
+        name: PermissionName,
+    ) {
+        let Some(node) = self.resolve_sender_frame(
+            hosts,
+            renderer,
+            local_root,
+            frame,
+            BadMessageReason::InvalidPermissionQuery,
+        ) else {
+            return;
+        };
+        let state = self.permission_state(node, name);
+        if let Some(host) = self.frame_tree.host(node)
+            && !host.crashed
+        {
+            host.handle.send(RendererMsg::PermissionStatus {
+                request_id,
+                frame,
+                state,
+            });
+        }
+    }
+
+    /// Tells every frame of this tab `change` is of what its permission is
+    /// now. (Firefox's `PermissionDelegateHandler` tells them so too; Chromium
+    /// keeps a list of who asked.) A document that came meanwhile has asked
+    /// nothing yet, or asks after this.
+    pub fn permission_changed(&self, change: &PermissionChange) {
+        let names: &[PermissionName] = match change {
+            PermissionChange::StorageAccess { .. } => &[PermissionName::StorageAccess],
+            PermissionChange::Origin(name, _) => std::slice::from_ref(name),
+            PermissionChange::All => PermissionName::ALL,
+        };
+        if let PermissionChange::StorageAccess { top_level_site, .. } = change
+            && self.top_level_site().as_ref() != Some(top_level_site)
+        {
+            return;
+        }
+        for node in self.frame_tree.frames() {
+            let of_node = match change {
+                PermissionChange::StorageAccess { embedded_site, .. } => self
+                    .frame_tree
+                    .origin(node)
+                    .is_some_and(|origin| Site::of(origin) == *embedded_site),
+                PermissionChange::Origin(_, changed) => {
+                    self.frame_tree.origin(node) == Some(changed)
+                }
+                PermissionChange::All => true,
+            };
+            let Some(host) = self.frame_tree.host(node) else {
+                continue;
+            };
+            if !of_node || host.crashed {
+                continue;
+            }
+            for &name in names {
+                host.handle.send(RendererMsg::PermissionChanged {
+                    frame: host.local_token,
+                    name,
+                    state: self.permission_state(node, name),
+                });
+            }
+        }
     }
 
     /// Revokes active per-document Storage Access on every child frame in this
@@ -10866,7 +11004,7 @@ impl WebContents {
                 p.embedded_site == *embedded_site && p.top_level_site == *top_level_site
             })
         {
-            self.respond_storage_access_prompt(hosts, StorageAccessPromptResponse::Dismiss);
+            self.dismiss_storage_access_prompt(hosts);
         }
     }
 
@@ -10879,7 +11017,7 @@ impl WebContents {
             }
         }
         if self.pending_storage_access_prompt.is_some() {
-            self.respond_storage_access_prompt(hosts, StorageAccessPromptResponse::Dismiss);
+            self.dismiss_storage_access_prompt(hosts);
         }
     }
 
@@ -12108,6 +12246,20 @@ impl WebContents {
                     *request_id,
                     *frame,
                     *has_user_activation,
+                );
+            }
+            RendererHostMsg::QueryPermission {
+                request_id,
+                frame,
+                name,
+            } => {
+                self.handle_query_permission(
+                    hosts,
+                    renderer,
+                    local_root,
+                    *request_id,
+                    *frame,
+                    *name,
                 );
             }
             RendererHostMsg::UpdateTitle(title) => {

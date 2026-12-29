@@ -210,9 +210,9 @@ pub enum Method {
     /// Storage Access permission prompts are enabled in this window (even in
     /// automation mode, for scenario testing).
     MachopoSetStorageAccessPrompts(SetStorageAccessPrompts),
-    /// `Machopo.setStorageAccessPermission`: sets or resets Storage Access
-    /// grants in `ContentSettings` and synchronizes live tab state.
-    MachopoSetStorageAccessPermission(SetStorageAccessPermission),
+    /// `Machopo.setPermission`: sets a permission in `ContentSettings`, or
+    /// resets them all, and synchronizes live tab state.
+    MachopoSetPermission(SetPermission),
     /// `Machopo.executeScript`: WebDriver's Execute (Async) Script in the
     /// session's tab; `{value}` once the script settles.
     MachopoExecuteScript(ExecuteScript),
@@ -305,7 +305,7 @@ impl Method {
             Method::MachopoCaptureWindow(_) => "Machopo.captureWindow",
             Method::MachopoSetBlockPopups(_) => "Machopo.setBlockPopups",
             Method::MachopoSetStorageAccessPrompts(_) => "Machopo.setStorageAccessPrompts",
-            Method::MachopoSetStorageAccessPermission(_) => "Machopo.setStorageAccessPermission",
+            Method::MachopoSetPermission(_) => "Machopo.setPermission",
             Method::MachopoExecuteScript(_) => "Machopo.executeScript",
             Method::MachopoFindElements(_) => "Machopo.findElements",
             Method::MachopoGetElementRect(_) => "Machopo.getElementRect",
@@ -355,7 +355,7 @@ impl Method {
             Method::MachopoCaptureWindow(p) => serde_json::to_value(p),
             Method::MachopoSetBlockPopups(p) => serde_json::to_value(p),
             Method::MachopoSetStorageAccessPrompts(p) => serde_json::to_value(p),
-            Method::MachopoSetStorageAccessPermission(p) => serde_json::to_value(p),
+            Method::MachopoSetPermission(p) => serde_json::to_value(p),
             Method::MachopoExecuteScript(p) => serde_json::to_value(p),
             Method::MachopoFindElements(p) => serde_json::to_value(p),
             Method::MachopoGetElementRect(p)
@@ -434,9 +434,7 @@ impl Method {
             "Machopo.setStorageAccessPrompts" => {
                 Method::MachopoSetStorageAccessPrompts(typed(params)?)
             }
-            "Machopo.setStorageAccessPermission" => {
-                Method::MachopoSetStorageAccessPermission(typed(params)?)
-            }
+            "Machopo.setPermission" => Method::MachopoSetPermission(typed(params)?),
             "Machopo.executeScript" => Method::MachopoExecuteScript(typed(params)?),
             "Machopo.findElements" => Method::MachopoFindElements(typed(params)?),
             "Machopo.getElementRect" => Method::MachopoGetElementRect(typed(params)?),
@@ -747,13 +745,17 @@ pub struct SetStorageAccessPrompts {
     pub enabled: bool,
 }
 
-/// `Machopo.setStorageAccessPermission`'s: sets a Storage Access decision for
-/// an `(embedded_site, top_level_site)` pair (either explicit or derived from
-/// the current browsing context `frame`), or clears all stored grants when
-/// `reset` is `true`.
+/// `Machopo.setPermission`'s: sets the permission `name` (one of
+/// `site::PermissionName`) to `state`, or, when `reset` is `true`, every one
+/// back to what it is of itself. `storage-access`'s is a decision for an
+/// `(embedded_site, top_level_site)` pair, either explicit or derived from
+/// the current browsing context `frame`; another's is for that context's
+/// origin.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct SetStorageAccessPermission {
+pub struct SetPermission {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub frame: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -180,6 +180,7 @@ pub(crate) const MEDIA: u8 = 33;
 pub(crate) const SOURCE_BUFFER: u8 = 34;
 const TEXT_TRACK: u8 = 35;
 pub(crate) const RESOURCE_TIMING_BUFFER_FULL: u8 = 36;
+pub(crate) const NOTIFICATION_PERMISSION: u8 = 37;
 
 /// What an element task does (`Cx::take_element_task_numbered`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -245,6 +246,10 @@ pub enum ElementTaskKind {
         promise: u64,
         answered: bool,
     },
+    /// The answer to the `Notification.requestPermission()` call whose
+    /// promise the number names
+    /// (`Cx::take_notification_permission_request`).
+    NotificationPermission(u64),
     /// The document's parser parses on, as it posted when it let other work
     /// run (Blink's `HTMLDocumentParser::SchedulePumpTokenizer`): `dom_api`'s
     /// `document_loader` takes it by its number (`Cx::queue_parse_on`).
@@ -1085,6 +1090,7 @@ impl<'gc> Cx<'_, 'gc> {
                 promise: data >> 1,
                 answered: data & 1 == 1,
             },
+            NOTIFICATION_PERMISSION => ElementTaskKind::NotificationPermission(data),
             WINDOW_LOAD => ElementTaskKind::WindowLoad,
             JAVASCRIPT_URLS => ElementTaskKind::JavaScriptUrls,
             PARSE_ON => ElementTaskKind::ParseOn,

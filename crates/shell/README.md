@@ -156,7 +156,7 @@ UI 的深淺色跟著系統，系統切換時跟著換；`--ui-theme=light` 或 
 | `Machopo.captureWindow` | 下一個顯示了目前狀態的 frame（`now: true` 是下一個畫出來的），整個視窗：寬、高（physical px）和 base64 的 RGBA |
 | `Machopo.setBlockPopups` | 覆寫整個視窗（現有與之後開啟的分頁）是否封鎖無手勢彈出視窗（`enabled`），供自動化情境驗證 popup blocker |
 | `Machopo.setStorageAccessPrompts` | 覆寫整個視窗（現有與之後開啟的分頁）是否啟用互動式 Storage Access 權限氣泡（`enabled`；自動化模式預設關閉採 fail-closed），供情境驗證權限氣泡 |
-| `Machopo.setStorageAccessPermission` | 設定或重置 Storage Access 權限（`reset: true` 清除全部持久化與存活分頁授權；否則接受 `state` 為 `"granted"` / `"denied"` / `"prompt"`，可顯式給成對 `embeddedSite` + `topLevelSite` 或依當前 session／`frame` 自動推導，改為非 `"granted"` 時立即撤銷存活分頁授權） |
+| `Machopo.setPermission` | 把權限 `name`（`site::PermissionName` 有的：`"storage-access"`、`"screen-wake-lock"`；其他是 `INVALID_PARAMS`）設成 `state`（`"granted"` / `"denied"` / `"prompt"`），每個分頁相符的 frame 都會收到 `PermissionStatus` 的 `change`。`storage-access` 可顯式給成對 `embeddedSite` + `topLevelSite` 或依 `frame` 自動推導（沒有 `frame` 是最上層，它一定有權限，沒有東西可設；同站的 iframe 也一定有，設了只改 `query()` 的回答），改為非 `"granted"` 時立即撤銷存活分頁授權；其他的是當前 session／`frame` 的 origin 的，只在記憶體裡。`reset: true` 全部恢復原狀，連同持久化與存活分頁的 Storage Access 授權 |
 | `Machopo.executeScript` | session 的分頁的 top-level 文件（或 `frame` 的文件）裡，`script` 當成 async 函式的本體，用 `args`（WebDriver 的 JSON，參照換回元素和 window）呼叫；`async: true` 時最後多一個函式，第一次被呼叫時 settle。settle 之後回答 JSON clone 的值，reject 是 `javascript error` |
 | `Machopo.findElements` | `using`（`css selector`、`tag name`）和 `value` 找到的元素，從文件或 `element` 開始，照樹的順序；`querySelectorAll` 的 selector 錯了是 `invalid selector`，`link text`、`partial link text`、`xpath` 是 `unsupported operation`，不認得的方式是 `invalid argument` |
 | `Machopo.getElementRect`、`Machopo.getElementTagName` | 元素的 `getBoundingClientRect()` 加上捲動的位移（CSS px）；qualified name（不轉大寫） |

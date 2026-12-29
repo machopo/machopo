@@ -52,8 +52,8 @@ pub enum MachopoCommand {
     /// (`WebTestControlHost::ResetBrowserAfterWebTest`). WebDriver's Delete
     /// All Cookies deletes the current document's alone.
     ClearCookies,
-    /// Resets all stored Storage Access permissions and active per-document
-    /// grants across the session's browser between WPT tests.
+    /// Resets every permission, and active per-document grants, across the
+    /// session's browser between WPT tests.
     ResetPermissions,
     /// W3C Reporting API §6 `generate_test_report`.
     GenerateTestReport {

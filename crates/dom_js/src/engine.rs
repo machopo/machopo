@@ -1575,6 +1575,56 @@ impl ScriptEngine for V8Engine {
         self.perform_microtask_checkpoint();
     }
 
+    fn handle_permission_status(
+        &mut self,
+        root: FrameId,
+        request_id: u64,
+        frame: dom_api::LocalFrameToken,
+        state: site::PermissionState,
+    ) {
+        let Some(frame_id) = self.frame_of_token(frame) else {
+            return;
+        };
+        let Some((context, _)) = self.frame_context_and_document(frame_id) else {
+            return;
+        };
+        self.in_context(&context, |scope| {
+            let mut scope = state::scope(scope).expect("the engine's DOM");
+            dom_api::handle_browser_permission_status(
+                &mut Host { scope: &mut scope },
+                root,
+                request_id,
+                frame,
+                state,
+            );
+        });
+        self.perform_microtask_checkpoint();
+    }
+
+    fn handle_permission_changed(
+        &mut self,
+        frame: dom_api::LocalFrameToken,
+        name: site::PermissionName,
+        state: site::PermissionState,
+    ) {
+        let Some(frame_id) = self.frame_of_token(frame) else {
+            return;
+        };
+        let Some((context, document)) = self.frame_context_and_document(frame_id) else {
+            return;
+        };
+        self.in_context(&context, |scope| {
+            let mut scope = state::scope(scope).expect("the engine's DOM");
+            dom_api::handle_browser_permission_changed(
+                &mut Host { scope: &mut scope },
+                &document,
+                name,
+                state,
+            );
+        });
+        self.perform_microtask_checkpoint();
+    }
+
     fn handle_exit_fullscreen(
         &mut self,
         root: FrameId,

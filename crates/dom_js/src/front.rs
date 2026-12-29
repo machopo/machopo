@@ -414,6 +414,46 @@ impl<'a, 's, 'i, 'r, A: CallArgs<'s>> Scoped<'a, 's, 'i, 'r, A> {
     }
 
     #[cold]
+    pub(crate) fn dict_nullable_bool(
+        &mut self,
+        dict: &v8::Local<'s, v8::Object>,
+        member: dom_api::typed::MemberName,
+    ) -> Option<Option<Option<bool>>> {
+        let key = member_key(&mut self.scope, member);
+        let scope = self.scope.scope();
+        let value = dict.get(scope, key.into())?;
+        if value.is_undefined() {
+            return Some(None);
+        }
+        Some(Some((!value.is_null()).then(|| value.boolean_value(scope))))
+    }
+
+    pub(crate) fn dict_numbers(
+        &mut self,
+        dict: &v8::Local<'s, v8::Object>,
+        member: dom_api::typed::MemberName,
+    ) -> Option<Option<Vec<f64>>> {
+        let key = member_key(&mut self.scope, member);
+        let scope = self.scope.scope();
+        let value = dict.get(scope, key.into())?;
+        if value.is_undefined() {
+            return Some(None);
+        }
+        // WebIDL's union: a sequence for an object that is iterable.
+        if let Ok(object) = v8::Local::<v8::Object>::try_from(value) {
+            let iterator = v8::Symbol::get_iterator(scope);
+            if !object.get(scope, iterator.into())?.is_null_or_undefined() {
+                let mut numbers = Vec::new();
+                crate::observable_array::for_each_item(scope, value, |scope, item| {
+                    numbers.push(item.number_value(scope)?);
+                    Some(())
+                })?;
+                return Some(Some(numbers));
+            }
+        }
+        Some(Some(vec![value.number_value(scope)?]))
+    }
+
     pub(crate) fn dict_nullable_number(
         &mut self,
         dict: &v8::Local<'s, v8::Object>,
@@ -2297,6 +2337,14 @@ impl<'a, 's, 'i, 'r, A: CallArgs<'s>> Scoped<'a, 's, 'i, 'r, A> {
         self.rv().set(detail);
     }
 
+    pub(crate) fn finish_notification_data(
+        &mut self,
+        notification: Persistent<dom::EventTargetImpl>,
+    ) {
+        let data = notification_data(&mut self.scope, &notification);
+        self.rv().set(data);
+    }
+
     pub(crate) fn finish_reader_error(&mut self, reader: Persistent<dom::EventTargetImpl>) {
         let error = reader_error(&mut self.scope, &reader);
         self.rv().set(error);
@@ -3385,14 +3433,10 @@ fn entry_detail<'s>(
             }
         })
     };
-    let serialized = match kept {
-        Ok(Some(value)) => return value,
-        Ok(None) => return v8::null(scope.scope()).into(),
-        Err(serialized) => serialized,
+    let value = match kept {
+        Ok(value) => return value.unwrap_or_else(|| v8::null(scope.scope()).into()),
+        Err(serialized) => deserialized_or_null(scope, serialized),
     };
-    let value = serialized
-        .and_then(|stored| crate::serialize::deserialize_stored(scope.scope(), stored))
-        .unwrap_or_else(|| v8::null(scope.scope()).into());
     let (state, mut no_gc) = scope.state();
     state.dom.read(|cx| {
         let entry = entry.get(cx.gc);
@@ -3400,6 +3444,47 @@ fn entry_detail<'s>(
         cx.set_performance_entry_detail_fresh(entry);
     });
     value
+}
+
+/// `notification`'s `data`, as `entry_detail`.
+fn notification_data<'s>(
+    scope: &mut Scope<'_, 's, '_>,
+    notification: &Persistent<dom::EventTargetImpl>,
+) -> v8::Local<'s, v8::Value> {
+    let kept = {
+        let (state, mut no_gc) = scope.state();
+        state.dom.read(|cx| {
+            let notification = notification.get(cx.gc);
+            let (edge, fresh) = cx.notification_data_edge(notification);
+            if fresh {
+                Ok(no_gc.strong_value(edge))
+            } else {
+                Err(cx.notification_values(notification).data.clone())
+            }
+        })
+    };
+    let value = match kept {
+        Ok(value) => return value.unwrap_or_else(|| v8::null(scope.scope()).into()),
+        Err(serialized) => deserialized_or_null(scope, serialized),
+    };
+    let (state, mut no_gc) = scope.state();
+    state.dom.read(|cx| {
+        let notification = notification.get(cx.gc);
+        no_gc.set_strong_value(cx.notification_data_edge(notification).0, value);
+        cx.set_notification_data_fresh(notification);
+    });
+    value
+}
+
+/// `serialized` deserialized in the current context; `null` for none, or
+/// one that can't be.
+fn deserialized_or_null<'s>(
+    scope: &mut Scope<'_, 's, '_>,
+    serialized: Option<dom::StoredSerializedValue>,
+) -> v8::Local<'s, v8::Value> {
+    serialized
+        .and_then(|stored| crate::serialize::deserialize_stored(scope.scope(), stored))
+        .unwrap_or_else(|| v8::null(scope.scope()).into())
 }
 
 /// `reader`'s `ArrayBuffer` result: the buffer its edge keeps, or, if it
@@ -4305,6 +4390,7 @@ pub(crate) fn wrap_new_object<'gc, 's, N: WrapsNew<'s>>(
         ObjectRef::Geolocation(geolocation) => no_gc.wrap(cx.gc, wrapper, geolocation),
         ObjectRef::GeolocationPositionError(error) => no_gc.wrap(cx.gc, wrapper, error),
         ObjectRef::WakeLock(wake_lock) => no_gc.wrap(cx.gc, wrapper, wake_lock),
+        ObjectRef::Permissions(permissions) => no_gc.wrap(cx.gc, wrapper, permissions),
         ObjectRef::Scheduling(scheduling) => no_gc.wrap(cx.gc, wrapper, scheduling),
         ObjectRef::NavigatorUAData(data) => no_gc.wrap(cx.gc, wrapper, data),
         ObjectRef::PluginArray(array) => no_gc.wrap(cx.gc, wrapper, array),
@@ -4552,6 +4638,22 @@ impl<'a, 's, 'i, 'r, A: CallArgs<'s>> DictFront for Scoped<'a, 's, 'i, 'r, A> {
     }
 
     #[cold]
+    fn dict_nullable_bool(
+        &mut self,
+        dict: &v8::Local<'s, v8::Object>,
+        member: dom_api::typed::MemberName,
+    ) -> Option<Option<Option<bool>>> {
+        Scoped::dict_nullable_bool(self, dict, member)
+    }
+
+    fn dict_numbers(
+        &mut self,
+        dict: &v8::Local<'s, v8::Object>,
+        member: dom_api::typed::MemberName,
+    ) -> Option<Option<Vec<f64>>> {
+        Scoped::dict_numbers(self, dict, member)
+    }
+
     fn dict_nullable_number(
         &mut self,
         dict: &v8::Local<'s, v8::Object>,
@@ -4732,7 +4834,7 @@ const FROZEN_ARRAYS: u32 = 8;
 /// changed (Blink's attributes keep their `FrozenArray`); a
 /// new one frozen otherwise, kept with the wrapper's others (the last
 /// `FROZEN_ARRAYS`). An attribute's values are its own (the thresholds, an
-/// entry's sizes), so another's never match.
+/// entry's sizes), so another's never match, but for two that are empty.
 fn frozen_array<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     holder: v8::Local<'s, v8::Object>,

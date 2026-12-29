@@ -225,6 +225,9 @@ pub enum BadMessageReason {
     /// naming a `LocalFrameToken` that is unknown, speculative, or routed
     /// through the wrong local root.
     InvalidStorageAccessRequest,
+    /// A `QueryPermission` naming a `LocalFrameToken` that is unknown,
+    /// speculative, or routed through the wrong local root.
+    InvalidPermissionQuery,
     /// An `UpdateTitle` message whose UTF-16 code-unit length exceeds
     /// `protocol::MAX_TITLE_UTF16_UNITS` (Chromium's `kMaxTitleChars`).
     InvalidTitle,
@@ -523,6 +526,10 @@ impl BadMessageReason {
                 check: "dom_api::Frames looks up the committed local frame token and its owning local root before calling FrameClient storage access methods",
                 test: "crates/browser/tests/it/storage_access.rs",
             },
+            Self::InvalidPermissionQuery => BadMessageGuard::SenderChecked {
+                check: "dom_api::Frames looks up the committed local frame token and its owning local root before calling FrameClient::query_permission",
+                test: "crates/browser/tests/it/permissions.rs",
+            },
             Self::InvalidTitle => BadMessageGuard::SenderChecked {
                 check: "dom_api::document_loader::tell_title and RendererFrameClient::title_changed truncate titles to protocol::MAX_TITLE_UTF16_UNITS before sending UpdateTitle",
                 test: "crates/browser/tests/it/bad_messages.rs; crates/browser/tests/it/navigation.rs",
@@ -603,6 +610,7 @@ impl BadMessageReason {
             Self::InvalidFullscreenRequest => "InvalidFullscreenRequest",
             Self::UserActivationOfUnknownFrame => "UserActivationOfUnknownFrame",
             Self::InvalidStorageAccessRequest => "InvalidStorageAccessRequest",
+            Self::InvalidPermissionQuery => "InvalidPermissionQuery",
             Self::InvalidTitle => "InvalidTitle",
             Self::InvalidSrcdoc => "InvalidSrcdoc",
             Self::Channel => "Channel",
@@ -679,6 +687,7 @@ mod tests {
         BadMessageReason::InvalidFullscreenRequest,
         BadMessageReason::UserActivationOfUnknownFrame,
         BadMessageReason::InvalidStorageAccessRequest,
+        BadMessageReason::InvalidPermissionQuery,
         BadMessageReason::InvalidTitle,
         BadMessageReason::InvalidSrcdoc,
         BadMessageReason::Channel,

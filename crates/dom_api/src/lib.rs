@@ -131,9 +131,11 @@ pub mod module;
 mod mutation_observer;
 mod navigator;
 mod node;
+mod notification;
 mod page_selection;
 mod parent_node;
 mod performance;
+mod permissions;
 mod permissions_policy;
 mod query;
 mod range;
@@ -300,6 +302,7 @@ pub use navigator::{InputMonitor, PendingInput};
 pub use performance::{
     RANDOMIZED_TRIGGER_RATE, add_ended_load, add_ended_load_in, add_resource_timing,
 };
+pub use permissions::{handle_browser_permission_changed, handle_browser_permission_status};
 /// What a DevTools session has on, as an engine is given it with its attach
 /// (`DevToolsQueued::Attach`).
 /// A keyboard scrolling key shared with `protocol` and `compositor`.

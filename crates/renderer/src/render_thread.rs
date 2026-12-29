@@ -3868,6 +3868,20 @@ impl RenderThread {
                     );
                 }
             }
+            RendererMsg::PermissionStatus {
+                request_id,
+                frame,
+                state,
+            } => {
+                if let Some(mut active) = local_root.and_then(|r| self.active_root(r)) {
+                    active.handle_permission_status(request_id, frame, state);
+                }
+            }
+            RendererMsg::PermissionChanged { frame, name, state } => {
+                if let Some(mut active) = local_root.and_then(|r| self.active_root(r)) {
+                    active.handle_permission_changed(frame, name, state);
+                }
+            }
             // A request of the main thread's failed, which isn't a call:
             // the request's own table says what it was, and its failure is
             // what the browser would have sent for it.

@@ -255,7 +255,8 @@ pub(crate) fn set_range_text<'gc>(
 /// and `decode()` promises (`image`); a media element's events and `play()`
 /// promises (`media_element`); a `<canvas>`'s `toBlob` callback
 /// (`canvas`); and the tasks of no element's (a `FileReader`'s read, the
-/// performance timeline's, geolocation's and the wake lock's permissions);
+/// performance timeline's, geolocation's, the wake lock's and
+/// notifications' permissions);
 /// the window's `load`. Whether it ran.
 pub(crate) fn run_element_task<H: ScriptHost>(
     host: &mut H,
@@ -368,6 +369,9 @@ pub(crate) fn run_element_task<H: ScriptHost>(
                 if let GlobalRoot::Window(window) = global {
                     crate::geolocation::run_task(host, window, step);
                 }
+            }
+            (ElementTaskKind::NotificationPermission(promise), _) => {
+                crate::notification::run_permission_task(host, global, promise);
             }
             (ElementTaskKind::WakeLockPermission { promise, answered }, _) => {
                 if let GlobalRoot::Window(window) = global {

@@ -103,9 +103,11 @@ mod message_pipe;
 mod mutation;
 pub mod names;
 mod navigator;
+mod notification;
 mod numbers;
 mod page;
 mod performance;
+mod permissions;
 mod permissions_policy;
 mod probe;
 mod range;
@@ -294,6 +296,7 @@ pub use navigator::{
     MimeType, MimeTypeArray, Navigator, NavigatorUAData, Plugin, PluginArray, Scheduling,
     UserActivation,
 };
+pub use notification::{NotificationData, NotificationPermissionRequest, NotificationValues};
 pub use numbers::{number_to_string, parse_float, parse_non_negative};
 pub use page::Page;
 pub use performance::{
@@ -302,6 +305,7 @@ pub use performance::{
     PerformanceObserverMode, PerformanceServerTiming, PerformanceTiming, PerformanceTimingKind,
     ResourceDelivery, ResourceInitiator, ResourceTiming,
 };
+pub use permissions::{PermissionStatusData, Permissions};
 pub use permissions_policy::PermissionsPolicy;
 pub use range::{BoundaryPoint, Range};
 pub use reactions::{Callback, CallbackArgs, CeReactionsScope, Reaction, ReactionRef};
