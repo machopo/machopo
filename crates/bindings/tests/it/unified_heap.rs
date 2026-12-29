@@ -369,13 +369,15 @@ fn unwrap_reads_its_types_wrappers_only() {
         let node_wrapper = env.new_wrapper(scope);
         let _node = env.wrap_node(scope, node_wrapper, 3, None, false);
         let other_wrapper = env.new_wrapper(scope);
+        // Made before the heap is borrowed: V8 may GC as it allocates, and
+        // its marking borrows the heap (`Bridge`).
+        let plain = v8::Object::new(scope);
+        let number = v8::Integer::new(scope, 1);
         let unwrapped = {
             let heap = env.heap.borrow();
             heap.read(|cx| {
                 let other = cx.alloc(OtherInit { wrapper: () });
                 bindings::wrap(scope, cx, other_wrapper, other);
-                let plain = v8::Object::new(scope);
-                let number = v8::Integer::new(scope, 1);
                 (
                     bindings::unwrap::<Node>(scope, cx, node_wrapper.into()).map(|n| n.value.get()),
                     bindings::unwrap::<Node>(scope, cx, other_wrapper.into()).is_some(),
@@ -388,7 +390,6 @@ fn unwrap_reads_its_types_wrappers_only() {
         assert_eq!(unwrapped, (Some(3), false, true, false, false));
         assert!(bindings::is_wrapper::<Node>(scope, node_wrapper.into()));
         assert!(!bindings::is_wrapper::<Node>(scope, other_wrapper.into()));
-        let number = v8::Integer::new(scope, 1);
         assert!(!bindings::is_wrapper::<Node>(scope, number.into()));
     });
 }
