@@ -190,6 +190,23 @@ Suits 要 SVG 的 `createSVGTransform()`，machopo 還沒有，所以沒有完�
 
 `Renderer::new`（編 shader、建 pipeline）：關掉 Mesa 的快取時 62.7 ms、多 8.9 MiB；有快取時約 16 ms、1.6 MiB。同一個 device 再建一個約 7 ms。
 
+2026-12-30 只量執行的一半要的 pipeline，不用 Mesa 的快取：三次是 139、53、48 ms（第一次為什麼慢沒有查）；有快取時 7 ms；lavapipe 45 ms。GPU process 在 sandbox 裡，讀不到也寫不了 Mesa 存在硬碟上的快取，所以每次啟動都要重編。
+
+同一天，`perf` 的 build 開一個真的視窗、載入本機一個只有文字的檔案三次，從啟動程式算起：
+
+| | 1 | 2 | 3 |
+| --- | --- | --- | --- |
+| GPU 的 device 建好 | 108 ms | 98 ms | 101 ms |
+| GPU process 進 sandbox | 132 ms | 121 ms | 124 ms |
+| 網頁的第一批 tile 畫好 | 170 ms | 160 ms | 229 ms |
+
+device 建好就在背景開始編的話，算起來約 150 ms 編好，剛好在第一批 tile 之前（還沒有真的這樣跑過）。從網路載入的網頁更晚才有東西要畫。macOS 和 Windows 還沒量。
+
+別家怎麼等：
+
+- Chromium 第一次用到時才編，那一次畫就等它；編好的存進硬碟，下次啟動直接拿。Graphite 可以在啟動 1 秒後先在背景編，程式裡預設關著（`kSkiaGraphitePrecompilation`）。
+- Firefox 啟動後在 `RenderThread` 上先編好開頭幾個 frame 常用的（`gfx.webrender.shader-warmup`，預設開著），還沒編到就要用的當場編、等它。
+
 ## `vello_gpu` 畫得了什麼
 
 2026-12-29，同樣的東西由 `vello_cpu` 和 `vello_gpu` 各畫在 256×256 上比。上游是 `b14c41d4e`。
