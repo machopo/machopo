@@ -148,7 +148,7 @@ Renderer 可以是 Browser process 裡的 thread，也可以是自己的 process
 - 圖最後一個用完的地方可能在 `VizCompositorThread`，放掉它要叫驅動做事，所以交給 `CrGpuMain` 去放。
 - **別的 thread 畫的 `<canvas>` 不走上面這條**（`transferControlToOffscreen()`；Firefox 的 `ImageBridge`、WebKit 的 `AsyncContentsDisplayDelegate` 也這樣；Chromium 每個這種 canvas 自己一個 frame sink）。畫的那一邊每個 frame 結束時送一則 `WebGlMsg::Present`，頁面的 frame 只說那裡是哪個 context 的圖（`Material::WebGl`），Viz 畫的時候用它最新的一張，和影片一樣：換一張不用頁面交新的 frame，main thread 忙著時照走，也沒有 frame 等它。main thread 只在換了 context 或大小時聽到。在 main thread 上畫的 `OffscreenCanvas` 也走這條，一個 frame 交一次，不是每個 task。
 - `Present` 要到 GPU 畫完那一張才算不在路上（`Show` 是做完就不算，因為有頁面的 frame 擋著）：不然沒有東西擋得住一直畫的 worker。有兩張還沒畫完時，那個 frame 不叫 worker 的 `requestAnimationFrame()`（`is_webgl_behind`，Chromium 的 `kMaxPendingCompositorFrames`）。
-- main thread 要那個 canvas 的像素時（`drawImage`、`toDataURL`）拿著的是 context 的把手（`webgl::Presented`），向 GPU process 要最新的那一張（`WebGlMsg::ReadPresented`，一次最多 8 MiB，分幾次時都是同一張）。worker 結束了，把手還在，最後一張就留在畫面上：context 收掉（`Finish`），圖留到把手也沒了（`Close`）。這種留著的也算在一個 process 的 32 個裡，不夠時先收掉它們。
+- main thread 要那個 canvas 的像素時（`drawImage`、`toDataURL`）拿著的是 context 的把手（`webgl::Presented`），向 GPU process 要最新的那一張（`WebGlMsg::ReadPresented`，一次最多 8 MiB，分幾次時都是同一張）。worker 結束了，把手還在，最後一張就留在畫面上：context 收掉（`Finish`），圖留到把手也沒了（`Close`）。這種留著的也算在一個 process 的 64 個裡，不夠時先收掉它們。
 
 **大的訊息內容不經過 Browser 的記憶體**（Chromium 的 renderer 之間直接有 pipe；這裡 Browser 在中間，所以靠共用記憶體）：訊息的內容是 `protocol::RelayBuffer`，Browser 解碼時拿到的是 renderer 寫的那塊共用記憶體本身，不複製出來。兩個 renderer 之間有一條「通道」（`ipc` 的 lane：Browser 建的共用記憶體，一個 renderer 可寫、另一個唯讀，從建立起就只屬於這一對）時，Browser 轉送只換編號；沒有時（port 的另一端在路上、內容寫在給別的 renderer 的通道裡、window 的 `postMessage`、renderer 是 Browser 的 process 裡的 thread）Browser 從一塊共用記憶體複製到另一塊，一次（收的一方的沒有空的時見下一段）。
 

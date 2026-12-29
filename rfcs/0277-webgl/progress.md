@@ -31,7 +31,7 @@
 | 3h fuzz、文件，整段的檢查 | 完成 | 2026-12-29 |
 | 4a `OffscreenCanvas` 的 context，在 main thread 和 worker 裡：畫、讀回來、`transferToImageBitmap()`、數量的上限、不見和回來 | 完成 | 2026-12-29 |
 | 4b worker 畫的圖到畫面上，main thread 讀得到 | 完成 | 2026-12-29 |
-| 4c Khronos 和 WPT 的 `OffscreenCanvas` 測試，沒過的修好或說明 | | |
+| 4c Khronos 和 WPT 的 `OffscreenCanvas` 測試，沒過的修好或說明 | 完成 | 2026-12-29 |
 | 4d fuzz、文件，整段的檢查 | | |
 | 5 預設打開 | | |
 
@@ -640,3 +640,11 @@ GPU 忙得過來時一樣；忙不過來時，worker 的比頁面自己畫的還
 | 不見了的 context 還說它做完了多少；GPU 畫完了之後再看一次 | 多的檢查，拿掉 |
 | worker 的 frame 結束時不把圖交出去 | 要弄壞真的 renderer process 才看得到，另外 build 了一次：`shell` 的三個測試失敗 |
 | device 不見之後還一直看 GPU 畫完了沒有 | 等價，記在 `docs/test-gaps.md` |
+
+### 4c（2026-12-29，同一台）
+
+**Khronos 的測試**：`offscreencanvas/`、`textures/webgl_canvas/` 和兩頁 `origin-clean-conformance-offscreencanvas`，WebGL 1 的 21 頁、WebGL 2 的 98 頁，Radeon 和 lavapipe 上都全過，所以從 `scripts/webgl/expected.txt` 拿掉了。`methods-worker` Chrome 160 不過（worker 裡少了函式），我們過。
+
+**找到的問題**：`offscreencanvas-transfer-image-bitmap` 第一次沒過。它在頁面上開 16 個 context，再開 16 個 worker 各一個，再開 16 個 worker 裡的 worker 各一個，一共 48 個，超過一個 process 的 32 個；Chrome 沒有這個上限。改成 64 個（頁面的 16 個加上 12 個 worker 各 4 個）。不拿掉：惡意的網頁可以用它佔 GPU process 的記憶體。
+
+**WPT**：`html/canvas/offscreen/manual`、`imagebitmap` 裡用到 WebGL 的（`offscreencanvas.getcontext`、`transfer.to.imagebitmap`、`resize`、`transferrable`，頁面和 worker 的都有；`imageBitmapRendering-transferFromImageBitmap-webgl`）和 `css/css-transforms/animation/canvas-webgl-translate-in-animation`，加上 `--webgl=any` 時全過。清單上的測試不帶這個開關，所以到第 5 段預設打開時才加進 `tests/wpt/include.txt`。同一次跑的別的測試沒過的，都和 WebGL 無關（SVG 的圖片、影片的顏色、worker 裡的字型、2D context 的 `toneMapping`）。

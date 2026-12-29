@@ -58,8 +58,9 @@ pub const fn on_the_way(batch: usize) -> usize {
 /// GPU process, however little it takes to say what is in them.
 pub const SHOWN_ON_THE_WAY: usize = MAX_BYTES_ON_THE_WAY / 4;
 
-/// The most contexts that a renderer process has at a time.
-pub const MAX_CONTEXTS: usize = 32;
+/// The most contexts that a renderer process has at a time: a page's, and those of a dozen
+/// workers. Chromium has no such limit, but for how much each thread draws with.
+pub const MAX_CONTEXTS: usize = 64;
 
 /// The most of what compiling or linking said that a page hears.
 const MAX_LOG_BYTES: usize = 64 << 10;

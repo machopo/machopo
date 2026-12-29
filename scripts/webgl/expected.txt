@@ -5,14 +5,6 @@
 # if it isn't both, and `?` if some GPUs' drivers do pass it:
 # `conformance/a/b.html 1 ?`.
 
-# An `OffscreenCanvas` has no WebGL yet.
-conformance/offscreencanvas/
-conformance/textures/misc/origin-clean-conformance-offscreencanvas.html
-conformance/textures/webgl_canvas/
-conformance2/offscreencanvas/
-conformance2/textures/misc/origin-clean-conformance-offscreencanvas.html
-conformance2/textures/webgl_canvas/
-
 # An `<img>` of an SVG file has no pixels to give: a canvas doesn't draw it
 # either.
 conformance/textures/misc/tex-image-svg-image-no-natural-width-and-height.html

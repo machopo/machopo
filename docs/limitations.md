@@ -462,9 +462,9 @@
   - 頁面的 `<canvas>` 有 WebGL 1 和 2 的 context（`webgl`、`experimental-webgl`、`webgl2`），規範裡的函式和核准的擴充都有，少了的列在下面；有哪些擴充看顯示卡和驅動。
   - 沒有的擴充：`EXT_disjoint_timer_query`、`EXT_disjoint_timer_query_webgl2` 不給網頁（讓網頁很準地量 GPU 畫了多久，可以推出別的網頁在做什麼；Firefox 和 WebKit 也不給，Chrome 給）。`OVR_multiview2` 只有 VR 用得到，和兩個還是草案的（`WEBGL_draw_instanced_base_vertex_base_instance`、`WEBGL_multi_draw_instanced_base_vertex_base_instance`）都沒有做。
   - 圖片一律先解成每個顏色 8 位元，當 `RGB10_A2`、`RGBA16F` 的 texture 時也是：10 或 16 位元的 PNG 少掉多的那些（Chrome 留著）。
-  - 從 `<canvas>` 用 `transferControlToOffscreen()` 拿來的 `OffscreenCanvas`，worker 改了它的大小時，圖馬上換，頁面的排版要等 main thread，中間那幾個 frame 圖是拉開或壓扁的（Chrome 也是各走各的）。worker 結束之後最後一張留在畫面上；一個 renderer 的 context 滿了 32 個、別的 canvas 要開新的時，這種留著的先收掉，那裡變成空的。
+  - 從 `<canvas>` 用 `transferControlToOffscreen()` 拿來的 `OffscreenCanvas`，worker 改了它的大小時，圖馬上換，頁面的排版要等 main thread，中間那幾個 frame 圖是拉開或壓扁的（Chrome 也是各走各的）。worker 結束之後最後一張留在畫面上；一個 renderer 的 context 滿了 64 個、別的 canvas 要開新的時，這種留著的先收掉，那裡變成空的。
   - `OffscreenCanvas` 的 `transferToImageBitmap()` 把 WebGL 的圖從 GPU process 讀回來（`ImageBitmap` 的像素在 renderer 裡），所以要等 GPU 畫完；Chrome 留在 GPU 上，不用等。
-  - 一個 renderer 的 context 全部加起來最多 32 個，main thread 和每個 worker 的都算在內（各自同時畫的上限是 16 個和 4 個）：很多個 worker 都開滿時，後面的 `getContext()` 拿不到（Chrome 沒有加起來的上限）。
+  - 一個 renderer 的 context 全部加起來最多 64 個，main thread 和每個 worker 的都算在內（各自同時畫的上限是 16 個和 4 個）：很多個 worker 都開滿時，後面的 `getContext()` 拿不到（Chrome 沒有加起來的上限）。
   - 圖片、canvas、影片當 texture 時，像素在 renderer 裡用 CPU 準備好再送給 GPU process：1080p 的影片每張約 10 ms，4K 約 22 ms，網頁的 script 等著（Chrome 在 GPU 上直接複製，不到 1 ms）；反過來 `drawImage`、`toDataURL` 這些讀 WebGL 的 canvas 時也要等 GPU 畫完、讀回來。`<img>` 顯示的是 SVG 檔時不收，是 `INVALID_VALUE`（和 `drawImage` 一樣當成沒有圖）。
   - `display-p3` 的畫布（`drawingBufferColorSpace`）顯示和讀回來時換算成 sRGB，比 sRGB 鮮豔的顏色變成最接近的，因為視窗是 sRGB。`ImageBitmap` 裡面一律是 sRGB，所以 `display-p3` 的畫布或 `ImageData` 先變成 `ImageBitmap`、再變成 `display-p3` 的 texture 時，鮮豔的顏色也沒了（直接變成 texture 的不會）。沒有 `drawingBufferFormat` 和 `drawingBufferStorage()`：畫布一律是每個顏色 8 位元。`WebGLObject` 沒有 `label`：Khronos 的 IDL 有，Chrome、Firefox 和 WebKit 都還沒有。
   - Linux 上只在 AMD 的 Mesa 和 lavapipe 上跑過。驅動要 Vulkan 1.3 以上、說得出自己是誰（`driverId`），和 Chromium 用 ANGLE 的 Vulkan 後端時一樣；沒有顯示卡的電腦沒有 WebGL。
