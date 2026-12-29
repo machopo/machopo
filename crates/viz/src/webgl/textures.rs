@@ -453,7 +453,7 @@ fn a_row_begins_where_the_one_before_ends() {
             assert_eq!(error(display, context), gl::GL_NO_ERROR);
             let wanted = [[9, 8, 7, 255], [6, 5, 4, 255]];
             assert_eq!(read_all(display, context, size), wanted);
-            // Of two bytes a pixel, which are read as they are kept.
+            // Of two bytes a pixel, which are read as they are kept: some GPUs have them as four.
             let pixels = &[1, 2, 3, 4];
             let kind = 0x8363; // `UNSIGNED_SHORT_5_6_5`
             let mut image = tex_image(Part::All, gl::GL_RGB, size, Some(pixels));
@@ -461,6 +461,13 @@ fn a_row_begins_where_the_one_before_ends() {
                 *of = kind;
             }
             run(display, context, &[image]);
+            // `IMPLEMENTATION_COLOR_READ_FORMAT` and `IMPLEMENTATION_COLOR_READ_TYPE`.
+            let kept_as = [0x8B9B, 0x8B9A].map(|name| integers(display, context, name)[0]);
+            if kept_as != [gl::GL_RGB, kind].map(u32::cast_signed) {
+                let four = [gl::GL_RGBA, gl::GL_UNSIGNED_BYTE].map(u32::cast_signed);
+                assert_eq!(kept_as, four);
+                continue;
+            }
             let which = PixelsOf {
                 x: 0,
                 y: 0,
