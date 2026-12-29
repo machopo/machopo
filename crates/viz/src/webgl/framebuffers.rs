@@ -898,16 +898,20 @@ fn pixels_are_read_to_a_buffer() {
                 ..PACKED
             };
             run(display, context, &[read(4, params)]);
+            let all = bytes(display, context, 4 * 13);
+            // Where a pixel has several samples, what is cleared goes half a pixel too far to
+            // the left on the lavapipe of Mesa 25.2 (not on 26.3's): what is there, then.
+            let red = canvas_pixel(display, context);
+            assert!(red == RED || buffer.antialias && red[0] > 100, "{red:?}");
             // A row begins at each 16 bytes.
             let mut wanted = vec![[9; 4]; 13];
-            for (at, color) in [(6, RED), (7, GREEN), (10, RED), (11, GREEN)] {
+            for (at, color) in [(6, red), (7, GREEN), (10, red), (11, GREEN)] {
                 wanted[at] = color;
             }
-            let all = bytes(display, context, 4 * 13);
             assert_eq!(all.as_chunks().0, wanted, "{buffer:?}");
             // The next are one after another again.
             run(display, context, &[read(36, PACKED)]);
-            for (at, color) in (9..).zip([RED, GREEN, RED, GREEN]) {
+            for (at, color) in (9..).zip([red, GREEN, red, GREEN]) {
                 wanted[at] = color;
             }
             let all = bytes(display, context, 4 * 13);

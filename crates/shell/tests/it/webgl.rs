@@ -1023,14 +1023,15 @@ fn a_page_draws_again_once_its_context_is_back() {
 /// A page that has the GPU at work for very long has the GPU process's watchdog end it, which
 /// says that it is WebGL's thread that is stuck. Another draws the page, and the page draws
 /// again. On the CPU, whatever GPU there is, as the driver of one may take the rest of the
-/// screen down with it; and on one core of it, for the tests that run meanwhile.
+/// screen down with it; and on one core of it, for the tests that run meanwhile. Linux may
+/// have no more than 64 MiB for a picture there, which 4096 pixels a side are too much for.
 #[cfg(target_os = "linux")]
 #[test]
 fn a_page_that_keeps_the_gpu_busy_is_ended_by_the_watchdog() {
     const BUSY: &str = "
         const gl = begin(document.createElement('canvas'));
-        gl.canvas.width = gl.canvas.height = 4096;
-        gl.viewport(0, 0, 4096, 4096);
+        gl.canvas.width = gl.canvas.height = 2048;
+        gl.viewport(0, 0, 2048, 2048);
         const pixel = () =>
             gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array(4));
         pixel();
