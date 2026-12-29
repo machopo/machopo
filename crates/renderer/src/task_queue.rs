@@ -2571,6 +2571,7 @@ mod tests {
                 sequence: 1,
                 frame_time: 0.0,
                 interval_ms: protocol::viz::DEFAULT_BEGIN_FRAME_INTERVAL_MS,
+                seen_at: ipc::TimeTicks::now(),
             },
             scroll: None,
         }

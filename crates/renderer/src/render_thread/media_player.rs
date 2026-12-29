@@ -92,11 +92,26 @@ pub(crate) enum MediaEvent {
 struct SeenAt(TimeTicks, Instant);
 
 impl SeenAt {
-    fn after(interval: Duration) -> Self {
-        let (ticks, instant) = (TimeTicks::now(), Instant::now());
+    fn now() -> Self {
+        Self(TimeTicks::now(), Instant::now())
+    }
+
+    /// Of a frame that is made now, of those for a display that refreshes `at`
+    /// that time and each `interval` from there: at the first of its refreshes
+    /// still to come.
+    fn refresh(at: TimeTicks, interval: Duration) -> Self {
+        let Self(now, instant) = Self::now();
+        let late = now.saturating_since(at);
+        let ahead = if late.is_zero() {
+            at.saturating_since(now)
+        } else {
+            let since_last = late.as_nanos().checked_rem(interval.as_nanos());
+            let since_last = since_last.and_then(|nanos| u64::try_from(nanos).ok());
+            interval.saturating_sub(Duration::from_nanos(since_last.unwrap_or_default()))
+        };
         Self(
-            ticks.checked_add(interval).unwrap_or(ticks),
-            instant.checked_add(interval).unwrap_or(instant),
+            now.checked_add(ahead).unwrap_or(now),
+            instant.checked_add(ahead).unwrap_or(instant),
         )
     }
 }
@@ -263,11 +278,17 @@ impl MediaPlayers {
         .collect()
     }
 
-    /// A frame is made from now on, which will be on the screen in `interval`: until
+    /// A frame is made from now on, which will be on the screen `seen_at` that time,
+    /// or by as many `interval`s later as this thread is late: until
     /// [`frame_made`](Self::frame_made) script has the pictures that are seen then,
     /// each time the same.
-    pub(super) fn make_frame(&self, interval: Duration) {
-        self.0.frame.set(Some(SeenAt::after(interval)));
+    ///
+    /// Not an interval from now, which is a little sooner or later each time: of a
+    /// video with as many pictures as there are frames, some would come twice, and
+    /// as many never.
+    pub(super) fn make_frame(&self, seen_at: TimeTicks, interval: Duration) {
+        let seen = SeenAt::refresh(seen_at, interval);
+        self.0.frame.set(Some(seen));
     }
 
     pub(super) fn frame_made(&self) {
@@ -923,7 +944,7 @@ impl dom::MediaPlayer for Handle {
             return Some(picture.clone());
         }
         let frame = self.players.0.frame.get();
-        let SeenAt(now, instant) = SeenAt::after(Duration::ZERO);
+        let SeenAt(now, instant) = SeenAt::now();
         let SeenAt(at, seen_at) = frame.unwrap_or(SeenAt(now, instant));
         let started = playback.started.borrow();
         let seen = started.as_ref()?.picture(at)?;
@@ -1540,7 +1561,8 @@ pub(super) mod tests {
         let (before, after, picture) = loop {
             let now = asks();
             let before = Instant::now();
-            main.players.make_frame(interval);
+            let seen_at = TimeTicks::now().checked_add(interval).unwrap();
+            main.players.make_frame(seen_at, interval / 5);
             let after = Instant::now();
             let picture = asks();
             // Unless this thread had to wait, or the decoder.
@@ -1552,6 +1574,8 @@ pub(super) mod tests {
             assert!(Instant::now() < give_up, "{picture:?}");
         };
         let seen_from = picture.seen_from.expect("it is known");
+        // Of two clocks, whose readings are each rounded.
+        let before = before - Duration::from_millis(1);
         assert!((before + interval..=after + interval).contains(&seen_from));
         // Until others are long there.
         std::thread::sleep(2 * interval);
@@ -1560,6 +1584,33 @@ pub(super) mod tests {
         // From then on it is the one of now, each time.
         let next = until(&|one| one.number > picture.number);
         until(&|one| one.number > next.number);
+    }
+
+    /// The moment is the display's, whenever this thread gets to the frame.
+    #[test]
+    fn a_frame_is_seen_when_the_display_refreshes() {
+        const INTERVAL: Duration = Duration::from_secs(100);
+        let seen = |at| {
+            let SeenAt(ticks, instant) = SeenAt::refresh(at, INTERVAL);
+            let ahead = ticks.saturating_since(TimeTicks::now());
+            let by_instant = instant.saturating_duration_since(Instant::now());
+            assert!(ahead.abs_diff(by_instant) < INTERVAL / 10);
+            ticks
+        };
+        let now = TimeTicks::now();
+        let next = now.checked_add(INTERVAL / 2).unwrap();
+        assert_eq!(seen(next), next);
+        // This thread comes to it late: by less than an interval, and by more.
+        for passed in [1, 3] {
+            let at = next.checked_sub(INTERVAL * passed);
+            // A machine that hasn't been on for as long has no such time.
+            if let Some(at) = at {
+                assert_eq!(seen(at), next);
+            }
+        }
+        // Without an interval there is no other refresh to go by.
+        let SeenAt(at, _) = SeenAt::refresh(now, Duration::ZERO);
+        assert!((now..=TimeTicks::now()).contains(&at));
     }
 
     #[test]

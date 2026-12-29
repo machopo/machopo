@@ -1553,6 +1553,11 @@ pub struct BeginFrameArgs {
     /// schedulers scale their commit deadline from this so high-refresh
     /// displays never burn an entire frame waiting on a slow main thread.
     pub interval_ms: f64,
+    /// When what is drawn for it is seen: the display's next refresh, on the
+    /// clock all processes share. From one frame to the next it goes on as
+    /// evenly as the display refreshes, as the moments at which a client
+    /// comes to them don't, and a page's script has a video's picture by it.
+    pub seen_at: ipc::TimeTicks,
 }
 
 /// Browser -> Viz (`viz.mojom.DisplayPrivate`).

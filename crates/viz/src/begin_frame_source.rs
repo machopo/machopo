@@ -6,9 +6,11 @@ use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use base::SequenceNumber;
+use ipc::TimeTicks;
 use protocol::viz::{
     BeginFrameArgs, CompositorFrameSinkMsg, DEFAULT_BEGIN_FRAME_INTERVAL_MS, FrameSinkId,
 };
+use viz_platform::DEFAULT_VSYNC_INTERVAL;
 
 /// Delivers a `BeginFrame` to one client: Viz wires it to the client's end
 /// (`FrameSinkClient`, `OnBeginFrame`), which the browser made for the
@@ -173,20 +175,29 @@ impl BeginFrameSource {
     }
 
     /// Sends a `BeginFrame` for `frame_time` (ms) at the default 60 Hz
-    /// interval to every client that wants one and has answered the last.
-    /// Returns how many got it.
+    /// interval, which is seen that long from now, to every client that
+    /// wants one and has answered the last. Returns how many got it.
     pub fn issue(&mut self, frame_time: f64) -> usize {
-        self.issue_with_interval(frame_time, DEFAULT_BEGIN_FRAME_INTERVAL_MS)
+        let now = TimeTicks::now();
+        let seen_at = now.checked_add(DEFAULT_VSYNC_INTERVAL).unwrap_or(now);
+        self.issue_seen_at(frame_time, DEFAULT_BEGIN_FRAME_INTERVAL_MS, seen_at)
     }
 
     /// Sends a `BeginFrame` for `frame_time` (ms) carrying the display's
-    /// nominal `interval_ms` to every client that wants one and has answered
-    /// the last. Returns how many got it.
-    pub fn issue_with_interval(&mut self, frame_time: f64, interval_ms: f64) -> usize {
+    /// nominal `interval_ms`, and its refresh at which the frame is seen, to
+    /// every client that wants one and has answered the last. Returns how
+    /// many got it.
+    pub fn issue_seen_at(
+        &mut self,
+        frame_time: f64,
+        interval_ms: f64,
+        seen_at: TimeTicks,
+    ) -> usize {
         let args = BeginFrameArgs {
             sequence: self.sequence.peek(),
             frame_time,
             interval_ms,
+            seen_at,
         };
         let now = Instant::now();
         let mut sent: usize = 0;
@@ -233,19 +244,25 @@ mod tests {
 
         source.did_receive(sink(1), &CompositorFrameSinkMsg::SetNeedsBeginFrame(true));
         assert!(source.wants_begin_frame());
+        let interval_on = || TimeTicks::now().checked_add(DEFAULT_VSYNC_INTERVAL);
+        let before = interval_on().unwrap();
         assert_eq!(source.issue(0.0), 1);
-        assert_eq!(rx.try_recv().unwrap().sequence, 0);
+        let first = rx.try_recv().unwrap();
+        assert_eq!(first.sequence, 0);
+        assert!((before..=interval_on().unwrap()).contains(&first.seen_at));
         assert!(!source.wants_begin_frame(), "the first is unanswered");
         assert_eq!(source.issue(16.0), 0);
 
         source.did_receive(sink(1), &CompositorFrameSinkMsg::DidNotProduceFrame);
-        assert_eq!(source.issue(16.0), 1);
+        let seen_at = before;
+        assert_eq!(source.issue_seen_at(16.0, 8.0, seen_at), 1);
         assert_eq!(
             rx.try_recv().unwrap(),
             BeginFrameArgs {
                 sequence: 1,
                 frame_time: 16.0,
-                interval_ms: DEFAULT_BEGIN_FRAME_INTERVAL_MS,
+                interval_ms: 8.0,
+                seen_at,
             }
         );
 

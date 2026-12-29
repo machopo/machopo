@@ -1145,6 +1145,7 @@ mod tests {
             sequence: 0,
             frame_time: 0.0,
             interval_ms: DEFAULT_BEGIN_FRAME_INTERVAL_MS,
+            seen_at: ipc::TimeTicks::now(),
         };
         viz_sender
             .send(Some(root), CompositorMsg::BeginFrame(args))
@@ -1202,6 +1203,7 @@ mod tests {
                     sequence: 1,
                     frame_time: 16.0,
                     interval_ms: DEFAULT_BEGIN_FRAME_INTERVAL_MS,
+                    seen_at: ipc::TimeTicks::now(),
                 }),
             )
             .unwrap();
@@ -1321,11 +1323,13 @@ mod tests {
             sequence: 1,
             frame_time: 16.0,
             interval_ms: DEFAULT_BEGIN_FRAME_INTERVAL_MS,
+            seen_at: ipc::TimeTicks::now(),
         };
         let args_b = BeginFrameArgs {
             sequence: 2,
             frame_time: 32.0,
             interval_ms: DEFAULT_BEGIN_FRAME_INTERVAL_MS,
+            seen_at: ipc::TimeTicks::now(),
         };
         viz_sender
             .send(Some(root_b), CompositorMsg::BeginFrame(args_b))
@@ -1393,6 +1397,7 @@ mod tests {
                     sequence: 3,
                     frame_time: 40.0,
                     interval_ms: DEFAULT_BEGIN_FRAME_INTERVAL_MS,
+                    seen_at: ipc::TimeTicks::now(),
                 }),
             )
             .unwrap();
@@ -1436,6 +1441,7 @@ mod tests {
                     sequence: 3,
                     frame_time: 48.0,
                     interval_ms: DEFAULT_BEGIN_FRAME_INTERVAL_MS,
+                    seen_at: ipc::TimeTicks::now(),
                 }),
             )
             .unwrap();
@@ -1572,6 +1578,7 @@ mod tests {
                     sequence: 1,
                     frame_time: 0.0,
                     interval_ms: DEFAULT_BEGIN_FRAME_INTERVAL_MS,
+                    seen_at: ipc::TimeTicks::now(),
                 }),
             )
             .unwrap();
@@ -1601,6 +1608,7 @@ mod tests {
                     sequence: 2,
                     frame_time: 16.0,
                     interval_ms: DEFAULT_BEGIN_FRAME_INTERVAL_MS,
+                    seen_at: ipc::TimeTicks::now(),
                 }),
             )
             .unwrap();
@@ -1667,6 +1675,7 @@ mod tests {
                     sequence: 1,
                     frame_time: 0.0,
                     interval_ms: 100.0,
+                    seen_at: ipc::TimeTicks::now(),
                 }),
             )
             .unwrap();
@@ -1696,6 +1705,7 @@ mod tests {
                     sequence: 2,
                     frame_time: 16.0,
                     interval_ms: 100.0,
+                    seen_at: ipc::TimeTicks::now(),
                 }),
             )
             .unwrap();
@@ -1754,6 +1764,7 @@ mod tests {
                     sequence: 1,
                     frame_time: 0.0,
                     interval_ms: 200.0,
+                    seen_at: ipc::TimeTicks::now(),
                 }),
             )
             .unwrap();
@@ -1857,6 +1868,7 @@ mod tests {
                         sequence: 1,
                         frame_time: 0.0,
                         interval_ms: 200.0,
+                        seen_at: ipc::TimeTicks::now(),
                     }),
                 )
                 .unwrap();
@@ -1939,6 +1951,7 @@ mod tests {
                         sequence,
                         frame_time: 0.0,
                         interval_ms: 1000.0 * TIMEOUT.as_secs_f64(),
+                        seen_at: ipc::TimeTicks::now(),
                     }),
                 )
                 .unwrap();
@@ -2016,6 +2029,7 @@ mod tests {
                         sequence,
                         frame_time: sequence as f64 * 16.0,
                         interval_ms: 16.0,
+                        seen_at: ipc::TimeTicks::now(),
                     }),
                 )
                 .unwrap();
@@ -2135,6 +2149,7 @@ mod tests {
                     sequence: 5,
                     frame_time: 16.0,
                     interval_ms: 16.667,
+                    seen_at: ipc::TimeTicks::now(),
                 }),
             )
             .unwrap();
@@ -2293,6 +2308,7 @@ mod tests {
                                     sequence: *seq,
                                     frame_time: (*seq as f64) * 16.0,
                                     interval_ms: DEFAULT_BEGIN_FRAME_INTERVAL_MS,
+                                    seen_at: ipc::TimeTicks::now(),
                                 }),
                             )
                             .unwrap();
@@ -2308,6 +2324,7 @@ mod tests {
                                     sequence: *seq,
                                     frame_time: (*seq as f64) * 16.0,
                                     interval_ms: DEFAULT_BEGIN_FRAME_INTERVAL_MS,
+                                    seen_at: ipc::TimeTicks::now(),
                                 }),
                             )
                             .unwrap();
@@ -2333,6 +2350,7 @@ mod tests {
                 sequence: seq,
                 frame_time: 16.0,
                 interval_ms: DEFAULT_BEGIN_FRAME_INTERVAL_MS,
+                seen_at: ipc::TimeTicks::now(),
             }),
         )
         .unwrap();
@@ -2389,6 +2407,7 @@ mod tests {
                 sequence: seq,
                 frame_time: (seq as f64) * 16.0,
                 interval_ms: DEFAULT_BEGIN_FRAME_INTERVAL_MS,
+                seen_at: ipc::TimeTicks::now(),
             }),
         )
         .unwrap();

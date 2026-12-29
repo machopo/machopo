@@ -1119,6 +1119,9 @@ where
                 let now = Instant::now();
                 let due_tick = external_tick.or_else(|| vsync.poll_tick(now));
                 if let Some(tick) = due_tick {
+                    let now_ticks = TimeTicks::now();
+                    refresh = Refresh::of(tick, Instant::now(), now_ticks);
+                    let seen = refresh.after(now_ticks);
                     if had_pending_surfaces && core.has_pending_surfaces() {
                         let told = core.tick_deadlines();
                         notify_activated(&mut core, told);
@@ -1127,15 +1130,16 @@ where
                         .should_issue_begin_frame(core.needs_draw(), core.has_pending_surfaces());
                     let mut asked = 0;
                     if allow_begin_frame && begin_frames.wants_begin_frame() {
-                        asked = begin_frames
-                            .issue_with_interval(frame_time_ms(now, start), tick.interval_ms());
+                        asked = begin_frames.issue_seen_at(
+                            frame_time_ms(now, start),
+                            tick.interval_ms(),
+                            seen,
+                        );
                         missed_vsync = None;
                     } else if begin_frames.has_clients_needing_begin_frame() {
                         missed_vsync = Some(tick);
                     }
-                    let now_ticks = TimeTicks::now();
-                    refresh = Refresh::of(tick, Instant::now(), now_ticks);
-                    let changed = core.pick_pictures(refresh.after(now_ticks));
+                    let changed = core.pick_pictures(seen);
                     scheduler.pictures_changed(tick, changed, asked > 0);
                 } else if scheduler
                     .should_issue_begin_frame(core.needs_draw(), core.has_pending_surfaces())
@@ -1143,8 +1147,11 @@ where
                     && let Some(missed) = missed_vsync.take()
                     && now < after(missed.timestamp, missed.interval)
                 {
-                    begin_frames
-                        .issue_with_interval(frame_time_ms(now, start), missed.interval_ms());
+                    begin_frames.issue_seen_at(
+                        frame_time_ms(now, start),
+                        missed.interval_ms(),
+                        refresh.after(TimeTicks::now()),
+                    );
                 }
                 if !begin_frames.has_clients_needing_begin_frame() {
                     missed_vsync = None;
@@ -3777,6 +3784,44 @@ mod tests {
             .recv_timeout(Duration::from_secs(10))
             .expect("BeginFrame issued on VSync tick");
         assert!((args.interval_ms - 8.333).abs() < 0.001);
+
+        // Ones that come long after the display's refresh: what is drawn for them is
+        // seen at the next, not an interval from when they came. (Far apart: it may
+        // be a while till this thread is on.)
+        let late_tick = || {
+            let now = Instant::now();
+            vsync_tx
+                .send(VSyncTick {
+                    timestamp: now,
+                    refresh: now - Duration::from_secs(40),
+                    interval: Duration::from_secs(100),
+                })
+                .unwrap();
+        };
+        let answer = || {
+            let msg = CompositorFrameSinkMsg::DidNotProduceFrame;
+            tx.send(VizMsg::FrameSink(tab, msg)).unwrap();
+        };
+        let assert_seen_at_the_next = || {
+            let args = bf_rx
+                .recv_timeout(Duration::from_secs(10))
+                .expect("BeginFrame issued on VSync tick");
+            let ahead = args.seen_at.saturating_since(TimeTicks::now());
+            assert!((45..=60).contains(&ahead.as_secs()), "{ahead:?}");
+        };
+        answer();
+        late_tick();
+        assert_seen_at_the_next();
+        // This one comes while the client is still at the last, and is for it once
+        // it has answered.
+        late_tick();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !vsync_tx.is_empty() {
+            assert!(Instant::now() < deadline, "VSync tick never taken");
+            std::thread::yield_now();
+        }
+        answer();
+        assert_seen_at_the_next();
 
         // Client answers and stops needing frames -> VSync turns inactive.
         tx.send(VizMsg::FrameSink(

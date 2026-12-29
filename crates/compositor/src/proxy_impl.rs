@@ -1327,10 +1327,15 @@ mod tests {
     use protocol::viz::DEFAULT_BEGIN_FRAME_INTERVAL_MS;
 
     fn args(sequence: u64) -> BeginFrameArgs {
+        thread_local! {
+            // The same each time: what comes of them is compared with them.
+            static SEEN_AT: ipc::TimeTicks = ipc::TimeTicks::now();
+        }
         BeginFrameArgs {
             sequence,
             frame_time: sequence as f64 * 16.0,
             interval_ms: DEFAULT_BEGIN_FRAME_INTERVAL_MS,
+            seen_at: SEEN_AT.with(|seen_at| *seen_at),
         }
     }
 
@@ -3584,6 +3589,7 @@ mod tests {
                 sequence: 1,
                 frame_time: 0.0,
                 interval_ms: 1000.0 / 120.0,
+                seen_at: ipc::TimeTicks::now(),
             },
             t0,
         );

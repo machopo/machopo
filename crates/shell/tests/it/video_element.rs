@@ -4,9 +4,16 @@
 use std::io::{Read as _, Write as _};
 use std::net::TcpListener;
 use std::path::Path;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
+use browser::{NetworkContextParams, RenderProcessHosts, RendererFlags, WebContents};
+use crossbeam_channel::unbounded;
+use protocol::TabId;
+use protocol::viz::{DEFAULT_BEGIN_FRAME_INTERVAL_MS, VizMsg};
+use shell::browser_view::BrowserView;
 use shell::headless::{self, Frame};
+
+use crate::site_per_process::begin_frames_to;
 
 const SIZE: gfx::Size = gfx::Size::new(200, 100);
 
@@ -316,6 +323,108 @@ fn script_is_told_of_the_pictures_of_a_video() {
     // another, while a picture is waited for.
     let told = headless::run_testharness(&page, Duration::from_secs(30), Default::default());
     assert_eq!(told.unwrap(), "true,true,4,true,true");
+}
+
+struct NoClipboard;
+
+impl ui::Clipboard for NoClipboard {
+    fn read(&mut self) -> Option<String> {
+        None
+    }
+
+    fn write(&mut self, _text: &str) -> bool {
+        false
+    }
+}
+
+/// By what the frame's `BeginFrame` says, not by when the renderer comes to it.
+#[test]
+fn script_has_the_picture_that_is_seen_when_viz_says() {
+    /// Far longer than any machine takes to come to a frame.
+    const AHEAD: Duration = Duration::from_secs(60);
+    let video = Path::new(env!("CARGO_MANIFEST_DIR")).join("../media/tests/data/pictures.webm");
+    let video = net::file_url(&video.canonicalize().unwrap()).unwrap();
+    let page = page(
+        "ahead",
+        &format!(
+            "<script>
+               const video = document.createElement('video');
+               video.requestVideoFrameCallback(function each(now, metadata) {{
+                 if (metadata.expectedDisplayTime > now + 30000) document.title = 'ahead';
+                 video.requestVideoFrameCallback(each);
+               }});
+               video.muted = video.loop = true;
+               video.src = '{video}';
+               video.play();
+             </script>"
+        ),
+    );
+
+    let (to_viz, viz) = unbounded::<VizMsg>();
+    let (to_view, events) = unbounded();
+    let mut hosts = RenderProcessHosts::new();
+    let user_agent = browser::user_agent();
+    let contents = WebContents::new(
+        TabId(0),
+        &mut hosts,
+        RendererFlags {
+            test_fonts: true,
+            web_tests: true,
+            hide_scrollbars: true,
+            autoplay_without_gesture: false,
+            wait_for_all_pipeline_stages_before_draw: true,
+            automation: false,
+            user_agent: user_agent.clone(),
+            system_colors: gfx::SystemColors::DEFAULT,
+            num_raster_threads: Some(1),
+            num_style_threads: None,
+            num_image_decode_threads: None,
+            tile_memory_limit: None,
+            caret_blink_interval: None,
+            parser_budget: Default::default(),
+            new_content_rendering_delay: Duration::ZERO,
+        },
+        browser::RendererLauncher::InProcess(shell::SCRIPT_ENGINES),
+        to_viz.clone(),
+        browser::StoragePartition::new(
+            &browser::Profile::in_memory(),
+            NetworkContextParams {
+                user_agent,
+                ..Default::default()
+            },
+        )
+        .unwrap(),
+        Box::new(move |tab, event| {
+            let _ = to_view.send((tab, event));
+        }),
+    )
+    .unwrap();
+    let mut view = BrowserView::new(contents, hosts, to_viz, true, Box::new(NoClipboard));
+    view.resize(SIZE, 1.0);
+    view.navigate(&page);
+
+    let mut begin_frames = viz::BeginFrameSource::new();
+    let give_up = Instant::now() + Duration::from_secs(30);
+    while view.web_contents().title() != "ahead" {
+        assert!(Instant::now() < give_up, "{}", view.web_contents().title());
+        for msg in viz.try_iter() {
+            match msg {
+                VizMsg::RegisterFrameSinkId(sink, _, client) => {
+                    begin_frames.add_client(sink, begin_frames_to(client));
+                }
+                VizMsg::FrameSink(sink, msg) => begin_frames.did_receive(sink, &msg),
+                _ => {}
+            }
+        }
+        if begin_frames.wants_begin_frame() {
+            let seen_at = ipc::TimeTicks::now().checked_add(AHEAD).unwrap();
+            begin_frames.issue_seen_at(0.0, DEFAULT_BEGIN_FRAME_INTERVAL_MS, seen_at);
+        }
+        if let Ok((tab, event)) = events.recv_timeout(Duration::from_millis(5)) {
+            view.on_contents_event(tab, event);
+        }
+    }
+    view.shutdown();
 }
 
 /// There are more of them than the screen has frames, and Viz says which it has shown.

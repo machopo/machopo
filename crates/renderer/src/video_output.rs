@@ -544,6 +544,7 @@ pub(crate) mod tests {
             sequence: 1,
             frame_time: 0.0,
             interval_ms: 16.0,
+            seen_at: ipc::TimeTicks::now(),
         };
         to_compositor
             .send(Some(LOCAL_ROOT), CompositorMsg::BeginFrame(args))

@@ -467,6 +467,7 @@ fn what_viz_tells_the_client_and_the_browser_round_trips() {
             sequence: 9,
             frame_time: 16.5,
             interval_ms: 8.25,
+            seen_at: ipc::TimeTicks::now(),
         }),
         CompositorFrameSinkClientMsg::SharedImagePixelsReturned(Mailbox(11)),
         CompositorFrameSinkClientMsg::ContextLost,

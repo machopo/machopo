@@ -5013,7 +5013,7 @@ impl ActiveRoot<'_> {
         let interval = Duration::try_from_secs_f64(args.interval_ms / 1000.0);
         self.thread
             .media_players
-            .make_frame(interval.unwrap_or_default());
+            .make_frame(args.seen_at, interval.unwrap_or_default());
         self.root.resize_loop_error = false;
         {
             let _span = trace_event::trace_event!("WebFrameWidgetImpl::BeginMainFrame");

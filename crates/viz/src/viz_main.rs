@@ -1157,6 +1157,7 @@ pub fn run_gpu_process(
 
 #[cfg(test)]
 mod tests {
+    use std::sync::LazyLock;
     use std::time::Duration;
 
     use crossbeam_channel::{Receiver, unbounded};
@@ -1377,10 +1378,13 @@ mod tests {
     }
 
     fn begin_frame(sequence: u64) -> CompositorFrameSinkClientMsg {
+        // The same each time: what comes of them is compared with them.
+        static SEEN_AT: LazyLock<ipc::TimeTicks> = LazyLock::new(ipc::TimeTicks::now);
         CompositorFrameSinkClientMsg::OnBeginFrame(BeginFrameArgs {
             sequence,
             frame_time: 0.0,
             interval_ms: 16.0,
+            seen_at: *SEEN_AT,
         })
     }
 
