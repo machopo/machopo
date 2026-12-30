@@ -10,8 +10,8 @@ use vello_gpu::{RenderSettings, TextureBindings, TextureId};
 
 use super::*;
 use crate::{
-    GpuRasterLimits, ImageChanges, ImageDecodeRequest, MipmapTarget, NewImage, NotRecorded,
-    PlaybackOptions, TilePixels, TileRecorder,
+    DrawnImage, GpuRasterLimits, ImageChanges, ImageDecodeRequest, MipmapTarget, NewImage,
+    NotRecorded, PlaybackOptions, TilePixels, TileRecorder,
 };
 
 const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
@@ -26,6 +26,7 @@ const LIMITS: GpuRasterLimits = GpuRasterLimits {
     batch_bytes: 16 << 20,
     image_bytes: 4 << 20,
     images: 64,
+    batch_images: 8,
 };
 
 /// The device, which the tests share, and take one after the other: what
@@ -62,6 +63,7 @@ impl Gpu {
         }
     }
 
+    /// To draw in, and to copy from or, an image of a batch's own, draw with.
     fn target(&self, size: Size) -> wgpu::Texture {
         self.device.create_texture(&wgpu::TextureDescriptor {
             label: None,
@@ -74,7 +76,9 @@ impl Gpu {
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
             format: FORMAT,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                | wgpu::TextureUsages::COPY_SRC
+                | wgpu::TextureUsages::TEXTURE_BINDING,
             view_formats: &[],
         })
     }
@@ -148,6 +152,8 @@ struct Halves {
     player: Player,
     images: HashMap<u64, wgpu::Texture>,
     cache: RasterCache,
+    /// What the last batch drew itself.
+    drawn: Vec<DrawnImage>,
 }
 
 impl Halves {
@@ -162,6 +168,7 @@ impl Halves {
             player: Player::new(&gpu.programs, settings, batch),
             images: HashMap::new(),
             cache: RasterCache::default(),
+            drawn: Vec::new(),
         }
     }
 
@@ -191,7 +198,7 @@ impl Halves {
     /// Plays what was recorded, onto tiles of `sizes`.
     fn finish(&mut self, gpu: &Gpu, sizes: &[Size]) -> Vec<Vec<u8>> {
         let mut words = Vec::new();
-        let ImageChanges { gone, new } = self.recorder.finish(&mut words);
+        let ImageChanges { gone, new, drawn } = self.recorder.finish(&mut words);
         for id in &gone {
             assert!(self.images.remove(id).is_some());
         }
@@ -201,7 +208,14 @@ impl Halves {
             let before = self.images.insert(image.id(), gpu.upload(image));
             assert!(before.is_none());
         }
-        let targets: Vec<_> = sizes.iter().map(|size| gpu.target(*size)).collect();
+        let tiles: Vec<_> = sizes.iter().map(|size| gpu.target(*size)).collect();
+        let mut targets = tiles.clone();
+        for (before, image) in drawn.iter().enumerate() {
+            let target = gpu.target(image.size);
+            targets.insert(before + image.after as usize, target.clone());
+            assert!(self.images.insert(image.id, target).is_none());
+        }
+        self.drawn = drawn;
         let views: Vec<_> = targets
             .iter()
             .map(|target| target.create_view(&Default::default()))
@@ -215,7 +229,7 @@ impl Halves {
             .play(&gpu.programs, &mut encoder, &words, &views, &bindings)
             .unwrap();
         gpu.queue.submit([encoder.finish()]);
-        targets.iter().map(|target| gpu.pixels(target)).collect()
+        tiles.iter().map(|tile| gpu.pixels(tile)).collect()
     }
 
     /// `list` as `params` say, a batch of its own.
@@ -295,7 +309,7 @@ fn a_gpu_draws_what_a_cpu_draws() {
             let ops = crate::ops_for(&list, &params);
             let played = crate::playback_into(&list, &ops, &params, &halves.cache, &mut pixels);
             let recorded = halves.record(0, &list, &params);
-            if played.cpu_only.any() {
+            if played.cpu_only {
                 assert_eq!(recorded, Err(NotRecorded::CpuOnly), "{name}");
                 by_cpu += 1;
                 continue;
@@ -307,7 +321,7 @@ fn a_gpu_draws_what_a_cpu_draws() {
             by_gpu += 1;
         }
     }
-    assert!(by_gpu > 200 && by_cpu > 20, "{by_gpu}, {by_cpu}");
+    assert!(by_gpu > 200 && by_cpu > 10, "{by_gpu}, {by_cpu}");
 }
 
 /// 40 by 24 pixels, each its own color, some of them translucent.
@@ -504,16 +518,6 @@ fn a_gpu_draws_text_from_its_cache_as_a_cpu_draws_it() {
     );
 }
 
-/// What only a CPU draws.
-fn pattern_with_gaps(rect: RectF) -> PaintOp {
-    let tile = RectF::new(rect.x, rect.y, 4.0, 4.0);
-    let pattern = image_shader(tile, gfx::SizeF::new(2.0, 2.0), true);
-    PaintOp::DrawRect {
-        rect,
-        flags: PaintFlags::shader(PaintShader::from(pattern)),
-    }
-}
-
 /// Several tiles are one batch, each drawn as if alone, with one the CPU
 /// has to draw left out between them.
 #[test]
@@ -521,8 +525,10 @@ fn a_batch_has_several_tiles() {
     let gpu = gpu();
     let mut halves = Halves::new(&gpu, &LIMITS);
     let mut ops = page_of_text().ops().to_vec();
-    let gaps = pattern_with_gaps(RectF::new(140.0, 10.0, 20.0, 10.0));
-    ops.extend([square_at(205.0, 5.0), gaps, square_at(70.0, 90.0)]);
+    let cleared = PaintOp::ClearRect {
+        rect: RectF::new(140.0, 10.0, 20.0, 10.0),
+    };
+    ops.extend([square_at(205.0, 5.0), cleared, square_at(70.0, 90.0)]);
     let list = list_of(ops);
     let all = [
         params(0.0, 0.0, 64.0, 1.0),
@@ -652,7 +658,7 @@ fn a_tile_of_the_cpus_has_no_image_decoded_for_the_gpu() {
     let square = RectF::new(4.0, 4.0, 16.0, 16.0);
     let green_blue = ImageData::new(GREEN_BLUE);
     let list = list_of(vec![
-        pattern_with_gaps(square),
+        PaintOp::ClearRect { rect: square },
         picture(&green_blue, None, square, FilterQuality::Medium),
     ]);
     let params = params(0.0, 0.0, 32.0, 1.0);
@@ -660,7 +666,299 @@ fn a_tile_of_the_cpus_has_no_image_decoded_for_the_gpu() {
     assert_eq!(recorded, Err(NotRecorded::CpuOnly));
     assert_eq!(halves.cache.vello.image_count(), 0);
     crate::playback(&list, &params, &halves.cache);
-    assert_eq!(halves.cache.vello.image_count(), 2);
+    assert_eq!(halves.cache.vello.image_count(), 1);
+}
+
+/// `image`, `tile` large, with `gap` after each, all over a tile.
+fn patterned(image: ShaderImage, tile: gfx::SizeF, gap: f32) -> PaintOp {
+    let at = RectF::new(3.0, 5.0, tile.width, tile.height);
+    PaintOp::DrawRect {
+        rect: RectF::new(2.0, 2.0, 60.0, 60.0),
+        flags: PaintFlags::shader(TiledShader {
+            image,
+            ..image_shader(at, gfx::SizeF::new(gap, gap), true)
+        }),
+    }
+}
+
+fn recorded(ops: Vec<PaintOp>, side: f32) -> ShaderImage {
+    let mut record = DisplayItemList::record();
+    for op in ops {
+        record.push(op, None);
+    }
+    record.finalize();
+    ShaderImage::Record {
+        record: Arc::new(record),
+        size: gfx::SizeF::new(side, side),
+    }
+}
+
+/// The batch's own images, as how wide each is and how many tiles come before.
+fn cells(halves: &Halves) -> Vec<(u32, u32)> {
+    let cell = |image: &DrawnImage| (image.size.width, image.after);
+    halves.drawn.iter().map(cell).collect()
+}
+
+/// A pattern's tile is drawn once, by the GPU, for all that draw with it, in a
+/// batch or a later one, for as long as there is what it is of; for each size it
+/// is seen at.
+#[test]
+fn a_patterns_tile_is_drawn_once() {
+    let gpu = gpu();
+    let square = gfx::SizeF::new(7.0, 7.0);
+    let ramp = || {
+        let kind = GradientShaderKind::Linear {
+            start: PointF::new(0.0, 0.0),
+            end: PointF::new(7.0, 0.0),
+        };
+        red_to_blue(kind, false)
+    };
+    for (image, gap) in [
+        (two_squares(), 0.0),
+        (two_squares(), 2.0),
+        (ramp(), 0.0),
+        (ShaderImage::Image(mosaic()), 2.0),
+    ] {
+        let name = format!("{image:?} {gap}");
+        let mut halves = Halves::new(&gpu, &LIMITS);
+        // Each with a paint of its own, as if painted anew.
+        let list = || list_of(vec![patterned(image.clone(), square, gap)]);
+        let cell = square.width + gap;
+        let near = params(0.0, 0.0, 64.0, 1.0);
+        let far = params(31.0, 0.0, 64.0, 1.0);
+        let large = params(0.0, 0.0, 64.0, 2.0);
+        let mut check = |list: &DisplayItemList, all: &[PlaybackParams], drawn: &[(f32, u32)]| {
+            for (target, params) in (0..).zip(all) {
+                halves.record(target, list, params).unwrap();
+            }
+            let sizes: Vec<_> = all.iter().map(crate::playback_size).collect();
+            for (params, tile) in all.iter().zip(halves.finish(&gpu, &sizes)) {
+                let cpu = crate::playback(list, params, &halves.cache).pixels;
+                let off = farthest(&tile, &cpu);
+                assert!(off <= 3, "{off} off: {name} at {params:?}");
+                assert!(cpu.iter().any(|&c| c != 255));
+            }
+            let drawn: Vec<_> = drawn.iter().map(|&(w, after)| (w as u32, after)).collect();
+            assert_eq!(cells(&halves), drawn, "{name}");
+            halves.images.len()
+        };
+        let first = list();
+        let images = check(&first, &[near, far], &[(cell, 0)]);
+        assert_eq!(check(&first, &[far], &[]), images);
+        let second = list();
+        drop(first);
+        assert_eq!(check(&second, &[near], &[]), images);
+        assert_eq!(check(&second, &[far], &[]), images);
+        let larger = check(&second, &[near, large, large], &[(cell * 2.0, 1)]);
+        // An image is drawn from another level.
+        let levels = usize::from(matches!(image, ShaderImage::Image(_)));
+        assert_eq!(larger, images + 1 + levels);
+        assert_eq!(check(&second, &[near, large], &[]), larger);
+    }
+}
+
+/// With no one left who has what it is of, it goes.
+#[test]
+fn a_pattern_nobody_has_goes() {
+    let gpu = gpu();
+    let mut halves = Halves::new(&gpu, &LIMITS);
+    let params = params(0.0, 0.0, 64.0, 1.0);
+    let draw = |halves: &mut Halves, side: f32| {
+        let square = gfx::SizeF::new(side, side);
+        let kind = GradientShaderKind::Linear {
+            start: PointF::new(0.0, 0.0),
+            end: PointF::new(side, 0.0),
+        };
+        let pictures = [red_to_blue(kind, false), two_squares()];
+        let ops = pictures.map(|image| patterned(image, square, 0.0));
+        halves.draw(&gpu, &list_of(ops.into()), &params);
+        assert_eq!(halves.drawn.len(), 2);
+    };
+    // Those of the batch before go as the next is drawn.
+    for side in [5.0, 6.0, 7.0] {
+        draw(&mut halves, side);
+        assert_eq!(halves.images.len(), 2, "{side}");
+    }
+}
+
+/// What a pattern's tile has is drawn as it is anywhere: patterns, text, images
+/// and layers, whichever comes first.
+#[test]
+fn a_patterns_tile_has_all_there_is() {
+    let gpu = gpu();
+    let mut halves = Halves::new(&gpu, &LIMITS);
+    let text = |at: PointF, text| {
+        let flags = PaintFlags::fill(Color::rgb(0, 90, 0));
+        text_run((LATO, 2), text, 9.0, at, 6.0, flags)
+    };
+    let inner = patterned(two_squares(), gfx::SizeF::new(4.0, 4.0), 0.0);
+    let dst = RectF::new(1.0, 1.0, 9.0, 9.0);
+    let mut ops = vec![
+        inner.clone(),
+        text(PointF::new(1.0, 9.0), "gb"),
+        picture(&mosaic(), None, dst, FilterQuality::Medium),
+    ];
+    ops.extend(layer(
+        ImageFilter::Blur { sigma: 1.0 },
+        vec![square_at(12.0, 12.0)],
+    ));
+    let outer = patterned(recorded(ops, 24.0), gfx::SizeF::new(24.0, 24.0), 1.0);
+    let list = list_of(vec![
+        text(PointF::new(3.0, 20.0), "agb"),
+        outer,
+        inner,
+        text(PointF::new(3.0, 50.0), "gbc"),
+    ]);
+    for (at, drawn) in [(0.0, vec![(4, 0), (25, 0)]), (5.0, vec![])] {
+        let params = params(at, 0.0, 64.0, 1.0);
+        let tile = halves.draw(&gpu, &list, &params);
+        let cpu = crate::playback(&list, &params, &halves.cache).pixels;
+        let off = farthest(&tile, &cpu);
+        assert!(off <= 4, "{off} off at {at}");
+        assert_eq!(cells(&halves), drawn);
+    }
+}
+
+/// One whose image has yet to be decoded is told of by each tile that has it,
+/// and drawn anew once there is one.
+#[test]
+fn a_pattern_without_its_image_is_drawn_again() {
+    let gpu = gpu();
+    let image = ImageData::new(big_valid_png(180, 180, 9, 90, 200));
+    let dst = RectF::new(0.0, 0.0, 8.0, 8.0);
+    let of_image = picture(&image, None, dst, FilterQuality::Medium);
+    let square = gfx::SizeF::new(8.0, 8.0);
+    let options = PlaybackOptions {
+        skip_uncached_images: true,
+    };
+    let params = params(0.0, 0.0, 64.0, 1.0);
+    for pattern in [
+        patterned(recorded(vec![of_image], 8.0), square, 0.0),
+        patterned(ShaderImage::Image(image.clone()), square, 1.0),
+    ] {
+        let mut halves = Halves::new(&gpu, &LIMITS);
+        let list = list_of(vec![pattern]);
+        for _ in 0..2 {
+            for target in 0..2 {
+                let left_out = halves.record_with(target, &list, &params, options).unwrap();
+                assert_eq!(left_out.len(), 1);
+                assert_eq!(left_out[0].image.id, image.id);
+            }
+            let tiles = halves.finish(&gpu, &[Size::new(64, 64); 2]);
+            assert_eq!(halves.drawn.len(), 2);
+            assert!(tiles.iter().flatten().all(|&c| c == 255));
+        }
+        let cpu = crate::playback(&list, &params, &halves.cache).pixels;
+        for drawn in [1, 0] {
+            let left_out = halves.record_with(0, &list, &params, options);
+            assert_eq!(left_out.map(|left_out| left_out.len()), Ok(0));
+            let tile = halves.finish(&gpu, &[Size::new(64, 64)]).remove(0);
+            assert!(farthest(&tile, &cpu) <= 2);
+            assert_eq!(halves.drawn.len(), drawn);
+        }
+        // The image and what is drawn with it.
+        assert_eq!(halves.images.len(), 2);
+    }
+}
+
+/// What a tile's patterns are drawn as is there for the next batch, if the tile
+/// has no room in this one: so it comes to one that it has room in.
+#[test]
+fn a_tile_without_room_leaves_its_patterns() {
+    let gpu = gpu();
+    let params = params(0.0, 0.0, 64.0, 1.0);
+    let size = [Size::new(64, 64)];
+    let pattern = |side: usize| {
+        let ops = vec![picture(
+            &mosaic(),
+            None,
+            RectF::new(0.0, 0.0, 9.0, 9.0),
+            FilterQuality::Medium,
+        )];
+        let side = side as f32;
+        patterned(recorded(ops, side), gfx::SizeF::new(side, side), 0.0)
+    };
+    // More patterns than a batch draws images.
+    let list = list_of((4..15).map(pattern).collect());
+    let cpu = crate::playback(&list, &params, &RasterCache::default()).pixels;
+    let mut halves = Halves::new(&gpu, &LIMITS);
+    let many = halves.record(0, &list, &params);
+    assert_eq!(many, Err(NotRecorded::BatchFull));
+    assert_eq!(halves.finish(&gpu, &[]), Vec::<Vec<u8>>::new());
+    // All of their images are there already.
+    assert_eq!((halves.drawn.len(), halves.images.len()), (8, 19));
+    let tile = halves.draw(&gpu, &list, &params);
+    assert!(farthest(&tile, &cpu) <= 3);
+    assert_eq!((halves.drawn.len(), halves.images.len()), (3, 22));
+
+    // Room for the pattern, and none for the tile, after another tile.
+    let mut ops = vec![square_at(30.0, 30.0)];
+    for _ in 0..12 {
+        ops = layer(ImageFilter::Blur { sigma: 1.0 }, ops);
+    }
+    ops.push(pattern(9));
+    let one = list_of(ops);
+    let blank = list_of(vec![square_at(5.0, 5.0)]);
+    let commands_of = |lists: &[&DisplayItemList]| {
+        let mut halves = Halves::new(&gpu, &LIMITS);
+        for (target, list) in (0..).zip(lists) {
+            halves.record(target, list, &params).unwrap();
+        }
+        halves.recorder.commands()
+    };
+    let batch_commands = commands_of(&[&blank, &one]) - 1;
+    let mut halves = Halves::new(
+        &gpu,
+        &GpuRasterLimits {
+            batch_commands,
+            ..LIMITS
+        },
+    );
+    halves.record(0, &blank, &params).unwrap();
+    let full = halves.record(1, &one, &params);
+    assert_eq!(full, Err(NotRecorded::BatchFull));
+    let tile = halves.finish(&gpu, &size).remove(0);
+    assert!(tile == crate::playback(&blank, &params, &halves.cache).pixels);
+    assert_eq!((cells(&halves), halves.images.len()), (vec![(9, 1)], 2));
+    let tile = halves.draw(&gpu, &one, &params);
+    let cpu = crate::playback(&one, &params, &halves.cache).pixels;
+    // Blurred so often, each rounds its own way.
+    assert!(farthest(&tile, &cpu) <= 12);
+    assert_eq!((halves.drawn.len(), halves.images.len()), (0, 2));
+}
+
+/// One with a pattern that there is no room for at all is the CPU's, and so is
+/// one with a pattern that is; nothing of either is left.
+#[test]
+fn a_pattern_without_room_is_the_cpus() {
+    let gpu = gpu();
+    let limits = GpuRasterLimits {
+        image_bytes: 20 * 20 * 4,
+        ..LIMITS
+    };
+    let mut halves = Halves::new(&gpu, &limits);
+    let params = params(0.0, 0.0, 64.0, 1.0);
+    let of = |op: PaintOp, side: f32| {
+        let small = patterned(two_squares(), gfx::SizeF::new(4.0, 4.0), 0.0);
+        let square = gfx::SizeF::new(side, side);
+        list_of(vec![
+            small,
+            patterned(recorded(vec![op], side), square, 0.0),
+        ])
+    };
+    let cleared = PaintOp::ClearRect {
+        rect: RectF::new(0.0, 0.0, 3.0, 3.0),
+    };
+    for list in [of(square_at(0.0, 0.0), 21.0), of(cleared, 9.0)] {
+        assert_eq!(halves.record(0, &list, &params), Err(NotRecorded::CpuOnly));
+        assert_eq!(halves.finish(&gpu, &[]), Vec::<Vec<u8>>::new());
+        assert_eq!((halves.drawn.len(), halves.images.len()), (0, 0));
+    }
+    let list = of(square_at(0.0, 0.0), 19.0);
+    let tile = halves.draw(&gpu, &list, &params);
+    let cpu = crate::playback(&list, &params, &halves.cache).pixels;
+    assert!(farthest(&tile, &cpu) <= 2);
+    assert_eq!((halves.drawn.len(), halves.images.len()), (2, 2));
 }
 
 /// What an image was sent as is drawn from again by later batches, which

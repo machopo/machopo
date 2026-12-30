@@ -5,15 +5,17 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use bytes::Bytes;
-use compositor_paint::{DisplayItemList, FilterQuality, PaintFlags, PaintOp};
-use gfx::{Color, FontData, ImageData, PointF, RectF, Size, Vector2dF};
+use compositor_paint::{
+    DisplayItemList, FilterQuality, PaintFlags, PaintOp, ShaderImage, TiledShader,
+};
+use gfx::{Affine, Color, FontData, ImageData, PointF, RectF, Size, SizeF, Vector2dF};
 use protocol::SharedBuffer;
 use protocol::frame_sink_channel::TILE_REGION_LEN;
-use protocol::gpu_raster::{IMAGE_MEMORY_PER_CLIENT, MAX_IMAGES};
+use protocol::gpu_raster::{IMAGE_MEMORY_PER_CLIENT, MAX_BATCH_IMAGES, MAX_IMAGES};
 use protocol::viz::MAX_TEXTURE_SIZE;
 use raster::{
-    GpuRasterLimits, ImageChanges, NewImage, PlaybackOptions, PlaybackParams, RasterCache,
-    TileRecorder,
+    DrawnImage, GpuRasterLimits, ImageChanges, NewImage, PlaybackOptions, PlaybackParams,
+    RasterCache, TileRecorder,
 };
 
 use super::*;
@@ -41,6 +43,7 @@ fn limits() -> GpuRasterLimits {
         batch_bytes: MAX_BATCH_BYTES,
         image_bytes: IMAGE_MEMORY_PER_CLIENT.try_into().unwrap(),
         images: MAX_IMAGES,
+        batch_images: MAX_BATCH_IMAGES,
     }
 }
 
@@ -95,7 +98,8 @@ impl Process {
             assert!(renderer.before_tiles(self.id, BeforeTiles::Begin));
         }
         self.send(renderer, &images);
-        draw_words(renderer, self.id, &sizes, &words)
+        let drawn = draw_images(renderer, self.id, &sizes, &its_own(&images), &words)?;
+        Ok(drawn.into_iter().map(Option::unwrap).collect())
     }
 
     /// Has `renderer` do what `images` says, a region at a time.
@@ -112,6 +116,16 @@ impl Process {
     fn on_cpu(&self, list: &DisplayItemList, params: &PlaybackParams) -> Vec<u8> {
         raster::playback(list, params, &self.cache).pixels
     }
+}
+
+/// Those of `images` that the batch draws itself.
+fn its_own(images: &ImageChanges) -> Vec<BatchImage> {
+    let image = |image: &DrawnImage| BatchImage {
+        image: image.id,
+        size: image.size,
+        after: image.after,
+    };
+    images.drawn.iter().map(image).collect()
 }
 
 /// The images' rows in regions, each with as many as it has room for.
@@ -172,6 +186,24 @@ fn draw_words(
     Ok(drawn.into_iter().map(Option::unwrap).collect())
 }
 
+/// As [`draw_words`], with `images` drawn among the tiles.
+fn draw_images(
+    renderer: &mut WgpuRenderer,
+    process: ChildProcessId,
+    sizes: &[Size],
+    images: &[BatchImage],
+    words: &[u32],
+) -> Result<Vec<Option<SharedImageHandle>>, TilesNotDrawn> {
+    let whole = |&size: &Size| TileToDraw { size, part: None };
+    renderer.draw_tiles(Tiles {
+        process,
+        tiles: &sizes.iter().map(whole).collect::<Vec<_>>(),
+        images,
+        words: words.len().try_into().unwrap(),
+        commands: regions(words),
+    })
+}
+
 /// As [`draw_words`], of `tiles` that may have been there before.
 fn draw_parts(
     renderer: &mut WgpuRenderer,
@@ -182,6 +214,7 @@ fn draw_parts(
     renderer.draw_tiles(Tiles {
         process,
         tiles,
+        images: &[],
         words: words.len().try_into().unwrap(),
         commands: regions(words),
     })
@@ -459,6 +492,119 @@ fn tiles_of_images_that_arent_there_are_refused() {
     }
 }
 
+/// A record of `side`, a square of which is of `color`, all over a tile.
+fn pattern(side: f32, color: Color) -> PaintOp {
+    let mut record = DisplayItemList::record();
+    record.push(square(color), None);
+    record.finalize();
+    let shader = TiledShader {
+        image: ShaderImage::Record {
+            record: Arc::new(record),
+            size: SizeF::new(40.0, 40.0),
+        },
+        tile: RectF::new(1.0, 2.0, side, side),
+        spacing: SizeF::new(0.0, 0.0),
+        repeat_x: true,
+        repeat_y: true,
+        transform: Affine::IDENTITY,
+        filter: FilterQuality::Medium,
+        decal: false,
+    };
+    PaintOp::DrawRect {
+        rect: RectF::new(0.0, 0.0, 128.0, 128.0),
+        flags: PaintFlags::shader(shader),
+    }
+}
+
+/// What a pattern repeats is drawn by the batch that first has it, among its tiles,
+/// and is there for those after it, till it is let go of.
+#[test]
+fn a_batch_draws_images_for_its_tiles() {
+    let _gpu = drawing_tests::gpu();
+    let images = GpuSharedImages::new();
+    let mut renderer = renderer(&images);
+    let mut process = Process::new(ONE);
+    let red = list(vec![pattern(20.0, Color::rgb(255, 0, 0))]);
+    let blue = |side| list(vec![pattern(side, Color::rgb(0, 0, 255))]);
+    let (one, other) = (blue(17.0), blue(16.0));
+    let plain = page(Color::BLACK);
+    let at = |x| params(x, 0.0, 64.0, 64.0);
+    // The images that a batch draws, each after how many tiles.
+    for (tiles, drawn) in [
+        (
+            vec![
+                (&plain, at(0.0)),
+                (&red, at(0.0)),
+                (&red, at(9.0)),
+                (&one, at(0.0)),
+            ],
+            vec![1, 3],
+        ),
+        (vec![(&red, at(0.0)), (&plain, at(64.0))], vec![]),
+        (vec![(&one, at(3.0)), (&other, at(0.0))], vec![1]),
+    ] {
+        let (words, changes) = process.batch(&tiles);
+        let own = its_own(&changes);
+        let after: Vec<_> = own.iter().map(|image| image.after).collect();
+        assert_eq!(after, drawn);
+        if std::mem::take(&mut process.first) {
+            assert!(renderer.before_tiles(ONE, BeforeTiles::Begin));
+        }
+        process.send(&mut renderer, &changes);
+        let sizes = vec![Size::new(64, 64); tiles.len()];
+        let made = draw_images(&mut renderer, ONE, &sizes, &own, &words).unwrap();
+        for ((list, params), made) in tiles.iter().zip(made) {
+            assert_is(&images, &made.unwrap(), &process.on_cpu(list, params));
+        }
+    }
+    drop((red, one, other));
+    let (_, changes) = process.batch(&[(&plain, at(0.0))]);
+    assert_eq!(changes.gone.len(), 3);
+}
+
+/// Images that aren't where the commands have them, or that they draw with as they
+/// draw them, or that the GPU doesn't make, are their process's fault, or its last.
+#[test]
+fn images_that_a_batch_draws_wrong_are_refused() {
+    let _gpu = drawing_tests::gpu();
+    let images = GpuSharedImages::new();
+    let mut renderer = renderer(&images);
+    let red = list(vec![pattern(20.0, Color::rgb(255, 0, 0))]);
+    // As large as what the pattern repeats.
+    let tiles = [(&red, params(0.0, 0.0, 20.0, 20.0))];
+    let size = [Size::new(20, 20)];
+    let (words, changes) = Process::new(ONE).batch(&tiles);
+    let own = its_own(&changes)[0];
+    let changed = |change: fn(&mut BatchImage)| {
+        let mut image = own;
+        change(&mut image);
+        vec![image]
+    };
+    let too_many = vec![own, BatchImage { image: 77, ..own }];
+    let (invalid, failed) = (TilesNotDrawn::Invalid, TilesNotDrawn::Failed);
+    for (n, (drawn, why)) in (10..).zip([
+        (vec![own], None),
+        (vec![], Some(invalid)),
+        (too_many, Some(invalid)),
+        (changed(|own| own.image += 1), Some(invalid)),
+        (changed(|own| own.size.width += 1), Some(invalid)),
+        // The tile's commands draw on it, and with it.
+        (changed(|own| own.after = 1), Some(failed)),
+        // No texture is as large.
+        (changed(|own| own.size.width = 1 << 20), Some(failed)),
+    ]) {
+        let process = ChildProcessId(n);
+        assert!(renderer.before_tiles(process, BeforeTiles::Begin));
+        crate::gpu_context::TOLERATE_VALIDATION.store(why == Some(failed), Ordering::Release);
+        let made = draw_images(&mut renderer, process, &size, &drawn, &words);
+        crate::gpu_context::TOLERATE_VALIDATION.store(false, Ordering::Release);
+        assert_eq!(made.err(), why, "{drawn:?}");
+    }
+    let mut other = Process::new(OTHER);
+    let drawn = other.draw(&mut renderer, &tiles).unwrap();
+    assert_is(&images, &drawn[0], &other.on_cpu(&red, &tiles[0].1));
+}
+
 /// Images that the GPU doesn't make are the last of their process's, as is what it
 /// is refused for: nothing of it is drawn, begun anew or not, till its channel is
 /// over. Another's are.
@@ -637,6 +783,7 @@ fn words_of_no_recorder_are_refused() {
     let drawn = renderer.draw_tiles(Tiles {
         process,
         tiles: &[TileToDraw { size, part: None }],
+        images: &[],
         words: words.len().try_into().unwrap(),
         commands: Vec::new(),
     });

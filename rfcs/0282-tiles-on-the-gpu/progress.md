@@ -24,7 +24,7 @@
 | 4 大的 tile，和剩下的畫法 | 🚧 | |
 | 　4a 用 GPU 畫時 tile 是 2048×512 | ✅ | 2026-12-30 |
 | 　4b 只重畫 tile 裡有變的部分 | ✅ | 2026-12-30 |
-| 　4c 剩下的畫法：重複貼的漸層和 SVG 背景、有空隙的圖案；確認點陣的字（2b 起就由 GPU 畫） | ⬜ | |
+| 　4c 剩下的畫法：重複貼的漸層和 SVG 背景、有空隙的圖案；確認點陣的字（2b 起就由 GPU 畫） | ✅ | 2026-12-30 |
 | 　4d 重量和整段驗收 | ⬜ | |
 | 5 三個平台 | ⬜ | |
 
@@ -279,7 +279,7 @@
 - **只有 CPU 會畫的 tile 也是大的**：CPU 畫好整塊，當成一張只有它用的圖片送過去，GPU process 原樣貼上去。沒有加新的訊息。不這樣做的話，一頁裡會有兩種大小的 tile。連圖片都送不出去時（一塊比圖片的上限還大），整頁換回 CPU，同一個 frame 就重切、重畫。
 - 疊圖層用的 texture 上限從 2048×2048 改成 4096×2048：模糊的圖層比它的 tile 大。用到多大才長到多大。錄下來的 9 頁裡，4096×2048、4096×1024、2048×1024 都沒有一塊因為這個上限留給 CPU；高度留 2048，是為了 tile 變高之後，模糊能從 tile 外面拿到的距離和以前差不多（768 px，以前 896）。
 - 閒的時候一次先畫 2 塊：中位數 0.8 到 1.4 ms、最長 1.7 ms，和 CPU 一批的 1 到 2 ms 一樣。1 塊是 0.2 到 1.1 ms，4 塊最長到 2.5 ms。
-- 留給 CPU 的都是圖案（4c）。2026-12-30 重數，換過去之後的 tile 裡：Hacker News 85%（318 塊裡 273 塊）、CNN 31%（278）、Wikipedia 28%（212），Stripe 6 塊、MDN 3 塊，其他三個沒有。**幾乎全部是只出現一次的 SVG 背景**（小圖示，畫的時候也先畫成一張圖），真的重複的只有 Stripe 的一個 20×20 的圖案，一塊 tile 裡重複兩千多次。這裡原本寫「其他沒有」，是錯的。
+- 這時留給 CPU 的都是圖案（4c 做完就沒有了）。換過去之後的 tile 裡：Hacker News 85%（318 塊裡 273 塊）、CNN 31%（278）、Wikipedia 28%（212），Stripe 6 塊、MDN 3 塊，其他三個沒有。**幾乎全部是只出現一次的 SVG 背景**（小圖示，畫的時候也先畫成一張圖），真的重複的只有 Stripe 的一個 20×20 的圖案，一塊 tile 裡重複兩千多次。這裡原本寫「其他沒有」，是錯的。
 - tile 的記憶體沒有超過上限的時候。
 
 順便修掉一個以前就有的錯（單獨一個 commit）：字剛好在兩個可以畫的位置中間時，跨過 tile 左邊或上邊的那個字，左右兩半會差 1/4 像素，上下會差一整個像素。CPU 畫的也一樣。是這次截圖比對時，MDN 有兩個字不一樣才發現的；只重畫一小塊時（4b）會更常碰到。
@@ -311,5 +311,25 @@
 - 錄下來的 8 個網站各用兩種畫法截圖比：和 4a 時一樣。
 - `test.py browser fuzz`：五個各 4 分鐘，沒有找到問題。
 - `sanity.py` 的八項、`protocol_overview.py --check`、`cargo fmt --check`、clippy 都過。
+
+**4c，剩下的畫法**（2026-12-30，同一台筆電）。分成兩個 commit，都不用改 fork。
+
+- **只出現一次的 SVG 背景直接畫它的形狀**，不先畫成一張圖。兩種畫法都改了，CPU 的那條路也少畫一次。
+- **重複的圖案，一小塊由 GPU 畫一次，留著重複貼**（「已決定的事項」第 10 條）。一批的訊息多了「自己要畫哪幾張」，和送來的圖片同一本帳；之後的 tile 是同一塊就直接用。
+- 每個漸層背景在每次 paint 都是新的物件，所以漸層照內容比；SVG 照是不是同一份 display list；圖片照編號。
+- 裡面有還沒解碼的圖片的那一塊，只給那個 tile 用，不留著：不然缺圖的那張會一直被貼。
+- **順便補上一個洞**：renderer 送的圖片不合規定時，Viz 告訴了 Browser，但沒有叫 GPU 那一側停手，所以那個 renderer 被結束之前還可以繼續畫。以前沒有害處（沒算進帳的圖片不會做出來），現在一批會自己做 texture，就要先停。
+- 點陣的字（彩色 emoji）確認過由 GPU 畫：`a_gpu_draws_text_from_its_cache_as_a_cpu_draws_it` 有一種這樣的字型。
+
+**換過去之後，8 個錄下來的網站沒有一塊 tile 留給 CPU**（載入、捲動、改大小，共 4,426 塊）。4c 之前是 Hacker News 85%、CNN 31%、Wikipedia 28%。還會由 CPU 畫的只剩：shader 編好之前的畫面，和自己就超過一批上限的 tile，那 8 個網站都沒碰到。
+
+檢查：
+
+- `raster` 177 個、`protocol` 190 個、`compositor` 316 個、`viz` 504 個測試過；`raster` 和 `viz` 的 GPU 測試在 lavapipe 上也過。`shell` 的 `gpu_raster` 的網頁多了重複的 SVG 和漸層，也確認那一頁沒有 tile 留給 CPU。
+- reftest `backgrounds svg images paint effects` 65 個過。WPT 的 `css/css-backgrounds`、`svg/embedded`、`css/css-images` 9,852 個檢查，只有 8 個和預期不同：`object-fit`、`object-position` 的 PNG 那幾個本來預期會失敗，現在過了；改之前的程式也一樣。
+- **mutation test**：第一部分 18 條漏 1 條，第二部分 78 條漏 9 條。補了測試、拿掉一個多餘的清除之後，剩下三條弄壞了也沒有差別（`docs/test-gaps.md`）。
+- 錄下來的 8 個網站各用兩種畫法截圖比：和 4b 時一樣。MDN 左邊的目錄有時會差一點位置，是網頁自己捲過去的先後，用 CPU 畫的五次裡也有一次；和那一次的比，最多差 2 階。
+- `test.py browser fuzz`：五個各 4 分鐘，沒有找到問題。
+- `raster_test.py`、`sanity.py` 的八項、`protocol_overview.py --check`、`cargo fmt --check`、clippy 都過。
 
 **第 5 段在 Windows 上要看的**：shader 的 thread 沒有第一條 thread 的 token，而且 GPU process 進 sandbox 時它正在編。Linux 上沒有問題（seccomp 一次套到所有的 thread），2d 在真的 GPU process 裡確認過。

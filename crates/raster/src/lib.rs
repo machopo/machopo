@@ -322,7 +322,7 @@ impl std::fmt::Debug for RasterCache {
 pub use animation::{AnimationInfo, RepetitionCount, decode_frame_rgba8, image_animation_info};
 pub use encode::{encode_jpeg, encode_png, encode_webp};
 pub use gpu::{GpuRasterLimits, NotRecorded, TilePixels, TileRecorder};
-pub use gpu_images::{ImageChanges, NewImage};
+pub use gpu_images::{DrawnImage, ImageChanges, NewImage};
 pub use image_decode::{ResizeFilter, decode_rgba8, image_size, resize_rgba8};
 
 /// A CPU bitmap, RGBA8 premultiplied, `stride == width * 4`.
@@ -382,32 +382,15 @@ pub struct PlaybackParams {
     pub clear_color: Color,
 }
 
-/// What of a playback only a CPU draws. Told by what was drawn, not by the
-/// ops: a pattern in a clip outside the tile isn't counted.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct CpuOnly {
-    /// A pattern of a record, or with gaps between its tiles: drawn into a
-    /// picture first.
-    pub patterns: bool,
-    /// A blend mode on a draw that takes away what is there where it draws
-    /// nothing.
-    pub blend_modes: bool,
-}
-
-impl CpuOnly {
-    /// Whether anything is.
-    pub fn any(&self) -> bool {
-        self.patterns || self.blend_modes
-    }
-}
-
 /// What [`playback_into`] did.
 #[derive(Debug, Clone)]
 pub struct Played {
     /// The size of the pixels.
     pub size: Size,
-    /// None of it, where the playback panicked.
-    pub cpu_only: CpuOnly,
+    /// Whether something in it only a CPU draws: a blend mode on a draw that
+    /// takes away what is there where it draws nothing. Told by what was drawn,
+    /// not by the ops: one in a clip outside the tile isn't counted.
+    pub cpu_only: bool,
     /// Async-eligible uncached images skipped when
     /// [`PlaybackOptions::skip_uncached_images`] was set.
     pub skipped_images: Vec<ImageDecodeRequest>,
@@ -552,7 +535,7 @@ pub fn playback_into_slice_with_options(
         ops = ops.len(),
         of = list.ops().len()
     );
-    let mut cpu_only = CpuOnly::default();
+    let mut cpu_only = false;
     let mut skipped_images = Vec::new();
     if size.is_empty() {
         return Played {

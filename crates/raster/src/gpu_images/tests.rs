@@ -1,3 +1,8 @@
+use compositor_paint::{
+    ColorInterpolation, GradientShaderKind, GradientStop, PaintFlags, PaintOp, TileMode,
+};
+use gfx::{Affine, Color, PointF, RectF};
+
 use super::*;
 
 /// Room for ten images of 16 by 16, or five of any size.
@@ -11,6 +16,7 @@ const LIMITS: GpuRasterLimits = GpuRasterLimits {
     batch_bytes: 1,
     image_bytes: 10 * 16 * 16 * 4,
     images: 5,
+    batch_images: 3,
 };
 
 fn image(side: u32) -> ImageData {
@@ -49,7 +55,7 @@ impl Table {
 
     /// The ids of those let go of, and of the new ones.
     fn end_batch(&mut self) -> (Vec<u64>, Vec<u64>) {
-        let ImageChanges { gone, new } = self.0.end_batch();
+        let ImageChanges { gone, new, .. } = self.0.end_batch();
         (gone, new.iter().map(NewImage::id).collect())
     }
 
@@ -78,7 +84,8 @@ fn an_image_is_sent_once() {
     assert_eq!(table.0.size(half), None);
     table.0.end_tile(true);
     assert_eq!(table.0.new_bytes(), (256 + 64 + 256) * 4);
-    let ImageChanges { gone, new } = table.0.end_batch();
+    let ImageChanges { gone, new, drawn } = table.0.end_batch();
+    assert_eq!(drawn, []);
     assert_eq!(gone, []);
     let sizes: Vec<_> = new.iter().map(|i| (i.id(), i.size().width)).collect();
     assert_eq!(sizes, [(whole.0, 16), (half.0, 8), (other.0, 16)]);
@@ -264,4 +271,223 @@ fn images_nobody_has_go() {
     drop(dropped);
     assert!(table.tile(&[&image(46)]));
     assert!(table.has(&kept));
+}
+
+fn tiled(image: ShaderImage) -> TiledShader {
+    TiledShader {
+        image,
+        tile: RectF::new(3.0, 4.0, 10.0, 12.0),
+        spacing: SizeF::new(1.0, 2.0),
+        repeat_x: true,
+        repeat_y: true,
+        transform: Affine::IDENTITY,
+        filter: FilterQuality::Low,
+        decal: false,
+    }
+}
+
+fn gradient(end: f32) -> ShaderImage {
+    let stop = |offset, color| GradientStop { offset, color };
+    ShaderImage::Gradient(GradientShader {
+        kind: GradientShaderKind::Linear {
+            start: PointF::new(0.0, 0.0),
+            end: PointF::new(end, 0.0),
+        },
+        stops: vec![stop(0.0, Color::BLACK), stop(1.0, Color::WHITE)],
+        tile_mode: TileMode::Clamp,
+        transform: Affine::IDENTITY,
+        interpolation: ColorInterpolation::Premultiplied,
+    })
+}
+
+fn record() -> ShaderImage {
+    let mut record = DisplayItemList::record();
+    let rect = RectF::new(0.0, 0.0, 1.0, 1.0);
+    let flags = PaintFlags::fill(Color::BLACK);
+    record.push(PaintOp::DrawRect { rect, flags }, None);
+    record.finalize();
+    ShaderImage::Record {
+        record: Arc::new(record),
+        size: SizeF::new(5.0, 5.0),
+    }
+}
+
+/// The texture of `tiled`, `size` large, and whether it is a new one.
+fn draw_cell(images: &mut GpuImages, tiled: &TiledShader, size: (u16, u16)) -> (TextureId, bool) {
+    let shader = Arc::new(PaintShader::Tiled(tiled.clone()));
+    let cell = CellOf {
+        shader: &shader,
+        tiled,
+        size,
+    };
+    images.cell(&cell).map_or_else(
+        || {
+            let id = images.add_cell(&cell, true).unwrap();
+            images.drew_cell(id, 0);
+            (id, true)
+        },
+        |id| (id, false),
+    )
+}
+
+/// A pattern's cell is another's if it is of the same, as large and drawn alike:
+/// where it is, and what is seen of it, is no matter.
+#[test]
+fn a_cell_is_told_by_what_it_is_of() {
+    let picture = image(16);
+    let size = (11, 14);
+    let [one, other] = [record(), record()];
+    let ShaderImage::Record { record, .. } = &one else {
+        unreachable!("a record");
+    };
+    let larger = ShaderImage::Record {
+        record: Arc::clone(record),
+        size: SizeF::new(5.0, 6.0),
+    };
+    let of_image = |image: &ImageData| ShaderImage::Image(image.clone());
+    for (first, others) in [
+        (one.clone(), vec![other, larger, gradient(5.0)]),
+        (gradient(5.0), vec![gradient(6.0), of_image(&picture)]),
+        (
+            of_image(&picture),
+            vec![
+                of_image(&image(16)),
+                of_image(&picture.with_frame_index(1)),
+                one,
+            ],
+        ),
+    ] {
+        let name = format!("{first:?}");
+        let mut images = GpuImages::new(&GpuRasterLimits {
+            images: 64,
+            ..LIMITS
+        });
+        images.begin_tile();
+        let first = tiled(first);
+        let (id, is_new) = draw_cell(&mut images, &first, size);
+        assert!(is_new);
+        let elsewhere = TiledShader {
+            tile: RectF::new(30.0, 40.0, 10.0, 12.0),
+            repeat_x: false,
+            transform: Affine::translate(3.0, 3.0),
+            decal: true,
+            ..first.clone()
+        };
+        assert_eq!(
+            draw_cell(&mut images, &elsewhere, size),
+            (id, false),
+            "{name}"
+        );
+        let mut unlike: Vec<_> = others.into_iter().map(tiled).collect();
+        unlike.extend([
+            TiledShader {
+                tile: RectF::new(3.0, 4.0, 10.0, 13.0),
+                ..first.clone()
+            },
+            TiledShader {
+                spacing: SizeF::new(1.0, 1.0),
+                ..first.clone()
+            },
+            TiledShader {
+                filter: FilterQuality::High,
+                ..first.clone()
+            },
+        ]);
+        for tiled in &unlike {
+            assert!(draw_cell(&mut images, tiled, size).1, "{name}: {tiled:?}");
+        }
+        assert!(draw_cell(&mut images, &first, (11, 15)).1, "{name}");
+        assert_eq!(draw_cell(&mut images, &first, size), (id, false));
+        // It is no image's level.
+        assert_eq!(images.whole(&picture), None);
+    }
+}
+
+/// One goes with the last who has what it is of: a gradient, which each paint has
+/// one of its own of, with the last paint that drew with it.
+#[test]
+fn a_cell_nobody_has_goes() {
+    let size = (4, 4);
+    let picture = image(16);
+    for kept in [record(), ShaderImage::Image(picture)] {
+        let mut images = GpuImages::new(&LIMITS);
+        let kept = tiled(kept);
+        images.begin_tile();
+        let (id, _) = draw_cell(&mut images, &kept, size);
+        images.end_tile(true);
+        for _ in 0..2 {
+            assert_eq!(images.end_batch().gone, []);
+        }
+        drop(kept);
+        assert_eq!(images.end_batch().gone, [id.0]);
+    }
+
+    let mut images = GpuImages::new(&LIMITS);
+    let [first, second] = [(); 2].map(|()| Arc::new(PaintShader::Tiled(tiled(gradient(5.0)))));
+    let draw = |images: &mut GpuImages, shader: &Arc<PaintShader>| {
+        let PaintShader::Tiled(tiled) = &**shader else {
+            unreachable!("a pattern");
+        };
+        let cell = CellOf {
+            shader,
+            tiled,
+            size,
+        };
+        images.begin_tile();
+        let id = images.cell(&cell).or_else(|| images.add_cell(&cell, true));
+        images.end_tile(true);
+        id.unwrap()
+    };
+    let id = draw(&mut images, &first);
+    assert_eq!(draw(&mut images, &second), id);
+    images.end_batch();
+    drop(first);
+    assert_eq!(images.end_batch().gone, []);
+    drop(second);
+    assert_eq!(images.end_batch().gone, [id.0]);
+}
+
+/// Those drawn the longest ago make room for others, as images do.
+#[test]
+fn cells_make_room_as_images_do() {
+    let mut images = GpuImages::new(&LIMITS);
+    let all: Vec<_> = (0..6).map(|_| tiled(record())).collect();
+    let mut draw = |at: usize| {
+        images.begin_tile();
+        let (id, is_new) = draw_cell(&mut images, &all[at], (4, 4));
+        images.end_tile(true);
+        (id.0, is_new, images.end_batch().gone)
+    };
+    let ids: Vec<_> = (0..5).map(|at| draw(at).0).collect();
+    assert_eq!(draw(0), (ids[0], false, vec![]));
+    let (_, is_new, gone) = draw(5);
+    assert_eq!((is_new, gone), (true, vec![ids[1]]));
+    assert_eq!(draw(0), (ids[0], false, vec![]));
+    assert!(draw(1).1);
+}
+
+/// A tile that isn't in the batch leaves no image there, if none of its cells is
+/// either: that another tile's is changes nothing.
+#[test]
+fn what_a_tile_that_failed_drew_goes() {
+    for (has_cell, stays) in [(false, false), (true, true)] {
+        let mut images = GpuImages::new(&LIMITS);
+        let [first, second] = [tiled(record()), tiled(record())];
+        images.begin_tile();
+        draw_cell(&mut images, &first, (4, 4));
+        images.end_tile(true);
+
+        images.begin_tile();
+        if has_cell {
+            draw_cell(&mut images, &second, (4, 4));
+        }
+        let picture = image(16);
+        let pixels = || Some(Arc::new(Pixmap::new(16, 16)));
+        images.texture(&picture, (16, 16), 0, pixels).unwrap();
+        images.end_tile(false);
+        assert_eq!(images.whole(&picture).is_some(), stays);
+        let batch = images.end_batch();
+        assert_eq!(batch.new.len(), usize::from(stays));
+        assert_eq!(batch.drawn.len(), 1 + usize::from(has_cell));
+    }
 }

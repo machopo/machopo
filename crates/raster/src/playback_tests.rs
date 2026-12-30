@@ -1500,6 +1500,71 @@ fn a_decal_shader_draws_nothing_past_its_tile() {
     }
 }
 
+/// A pattern that repeats along one axis stays its edges' color along the other, and
+/// is as opaque as its paint; and a gradient in it is where its own matrix has it.
+#[test]
+fn a_pattern_repeats_as_its_paint_says() {
+    let linear = GradientShaderKind::Linear {
+        start: gfx::PointF::new(0.0, 0.0),
+        end: gfx::PointF::new(20.0, 0.0),
+    };
+    let drawn = |moved: f64, alpha: u8| {
+        let ShaderImage::Gradient(mut gradient) = red_to_blue(linear, false) else {
+            unreachable!("a gradient");
+        };
+        gradient.transform = Affine::translate(moved as f32, 0.0);
+        let shader = TiledShader {
+            image: ShaderImage::Gradient(gradient),
+            tile: RectF::new(10.0, 5.0, 20.0, 10.0),
+            spacing: gfx::SizeF::new(0.0, 0.0),
+            repeat_x: false,
+            repeat_y: true,
+            transform: Affine::IDENTITY,
+            filter: FilterQuality::Medium,
+            decal: false,
+        };
+        let flags = PaintFlags {
+            color: Color::rgba(0, 0, 0, alpha),
+            ..PaintFlags::shader(shader)
+        };
+        let rect = RectF::new(0.0, 0.0, 50.0, 40.0);
+        let bmp = play(vec![PaintOp::DrawRect { rect, flags }], 50.0, 40.0);
+        [5, 20, 45].map(|x| {
+            assert_eq!(bmp.pixel(x, 2), bmp.pixel(x, 33));
+            bmp.pixel(x, 10)
+        })
+    };
+    for (moved, alpha, colors) in [
+        (
+            0.0,
+            255,
+            [[249, 0, 6, 255], [121, 0, 134, 255], [6, 0, 249, 255]],
+        ),
+        (
+            10.0,
+            255,
+            [[255, 0, 0, 255], [249, 0, 6, 255], [134, 0, 121, 255]],
+        ),
+        (
+            0.0,
+            51,
+            [
+                [254, 204, 205, 255],
+                [228, 204, 231, 255],
+                [205, 204, 254, 255],
+            ],
+        ),
+    ] {
+        let drawn = drawn(moved, alpha);
+        for (drawn, color) in drawn.into_iter().zip(colors) {
+            assert!(
+                close(drawn, color),
+                "{drawn:?} is not {color:?}: {moved} {alpha}"
+            );
+        }
+    }
+}
+
 fn red_to_blue(kind: GradientShaderKind, repeating: bool) -> ShaderImage {
     ShaderImage::Gradient(GradientShader {
         kind,
@@ -3908,8 +3973,8 @@ fn a_clearing_layer_clears_only_in_its_clip() {
     }
 }
 
-/// What playing `ops` back says only a CPU draws.
-fn cpu_only(ops: Vec<PaintOp>) -> crate::CpuOnly {
+/// Whether playing `ops` back says that only a CPU draws them.
+fn cpu_only(ops: Vec<PaintOp>) -> bool {
     let list = list_of(ops);
     let all: Vec<usize> = (0..list.ops().len()).collect();
     let params = PlaybackParams {
@@ -3921,13 +3986,11 @@ fn cpu_only(ops: Vec<PaintOp>) -> crate::CpuOnly {
     crate::playback_into(&list, &all, &params, &RasterCache::default(), &mut pixels).cpu_only
 }
 
-/// A playback tells what of it a renderer that fills on the GPU could not
-/// have drawn, each kind apart, by what was drawn: shapes, gradients, text
-/// and a clip to several shapes are none of them.
+/// A playback tells whether a renderer that fills on the GPU could not have
+/// drawn it, by what was drawn: shapes, gradients, patterns, text and a clip to
+/// several shapes it could.
 #[test]
 fn a_playback_tells_what_only_a_cpu_draws() {
-    use crate::CpuOnly;
-    let none = CpuOnly::default();
     let square = RectF::new(4.0, 4.0, 16.0, 16.0);
     let red = || filled(square, RED_COLOR, BlendMode::SrcOver);
     let text = |font: (&[u8], u64)| {
@@ -3957,43 +4020,32 @@ fn a_playback_tells_what_only_a_cpu_draws() {
         ),
         ..image_shader(tile, gfx::SizeF::new(0.0, 0.0), false)
     };
-    assert_eq!(
-        cpu_only(vec![
-            red(),
-            text((AHEM, 1)),
-            text((LATO, 2)),
-            shaded(gradient.into())
-        ]),
-        none
-    );
-    assert_eq!(cpu_only(vec![red(), picture()]), none);
+    assert!(!cpu_only(vec![
+        red(),
+        text((AHEM, 1)),
+        text((LATO, 2)),
+        shaded(gradient.into())
+    ]));
+    assert!(!cpu_only(vec![red(), picture()]));
     let pattern = |gap: f32| image_shader(tile, gfx::SizeF::new(gap, gap), true);
-    assert_eq!(cpu_only(vec![shaded(pattern(0.0).into())]), none);
+    assert!(!cpu_only(vec![shaded(pattern(0.0).into())]));
     let record = |repeat| TiledShader {
         image: two_squares(),
         ..image_shader(tile, gfx::SizeF::new(0.0, 0.0), repeat)
     };
-    assert_eq!(cpu_only(vec![shaded(record(false).into())]), none);
+    assert!(!cpu_only(vec![shaded(record(false).into())]));
 
-    let patterns = CpuOnly {
-        patterns: true,
-        ..none
-    };
-    assert_eq!(cpu_only(vec![shaded(pattern(2.0).into())]), patterns);
+    assert!(!cpu_only(vec![shaded(pattern(2.0).into())]));
     for (repeat_x, repeat_y) in [(true, true), (true, false), (false, true)] {
         let repeated = TiledShader {
             repeat_x,
             repeat_y,
             ..record(false)
         };
-        assert_eq!(cpu_only(vec![shaded(repeated.into())]), patterns);
+        assert!(!cpu_only(vec![shaded(repeated.into())]));
     }
 
     // A blend mode that takes away what is there: on a draw, not on a layer.
-    let blend_modes = CpuOnly {
-        blend_modes: true,
-        ..none
-    };
     let color = |blend_mode| PaintOp::DrawColor {
         color: RED_COLOR,
         blend_mode,
@@ -4021,20 +4073,29 @@ fn a_playback_tells_what_only_a_cpu_draws() {
         filled(square, RED_COLOR, BlendMode::DstIn),
         shadow(BlendMode::SrcIn),
     ] {
-        assert_eq!(cpu_only(vec![red(), op]), blend_modes);
+        // In a pattern too.
+        let mut record = DisplayItemList::record();
+        record.push(op.clone(), None);
+        record.finalize();
+        let pattern = TiledShader {
+            image: ShaderImage::Record {
+                record: Arc::new(record),
+                size: tile.size(),
+            },
+            ..image_shader(tile, gfx::SizeF::new(0.0, 0.0), true)
+        };
+        assert!(cpu_only(vec![shaded(pattern.into())]));
+        assert!(cpu_only(vec![red(), op]));
     }
     for op in [
         color(BlendMode::Multiply),
         filled(square, RED_COLOR, BlendMode::DstOut),
         shadow(BlendMode::SrcOver),
     ] {
-        assert_eq!(cpu_only(vec![red(), op]), none);
+        assert!(!cpu_only(vec![red(), op]));
     }
     let kept_in = vec![with_mode(BlendMode::DstIn), red(), PaintOp::Restore];
-    assert_eq!(
-        cpu_only(layer(ImageFilter::Blur { sigma: 0.0 }, kept_in)),
-        none
-    );
+    assert!(!cpu_only(layer(ImageFilter::Blur { sigma: 0.0 }, kept_in)));
 
     let p = PointF::new;
     let both = PaintOp::ClipPaths {
@@ -4044,10 +4105,12 @@ fn a_playback_tells_what_only_a_cpu_draws() {
         ],
         anti_alias: true,
     };
-    assert_eq!(
-        cpu_only(vec![PaintOp::Save, both, red(), PaintOp::Restore]),
-        none
-    );
+    assert!(!cpu_only(vec![
+        PaintOp::Save,
+        both,
+        red(),
+        PaintOp::Restore
+    ]));
 
     // Filters are none of them, but what is in the layer counts.
     let blur = ImageFilter::Blur { sigma: 2.0 };
@@ -4065,8 +4128,8 @@ fn a_playback_tells_what_only_a_cpu_draws() {
         ]
         .into(),
     );
-    assert_eq!(cpu_only(layer(filters, vec![red()])), none);
-    assert_eq!(cpu_only(layer(blur.clone(), vec![picture()])), none);
+    assert!(!cpu_only(layer(filters, vec![red()])));
+    assert!(!cpu_only(layer(blur.clone(), vec![picture()])));
     // A layer in a clip outside the tile isn't drawn.
     let outside = PaintOp::ClipRect {
         rect: RectF::new(100.0, 100.0, 10.0, 10.0),
@@ -4075,7 +4138,7 @@ fn a_playback_tells_what_only_a_cpu_draws() {
     let mut hidden = vec![PaintOp::Save, outside];
     hidden.extend(layer(blur, vec![picture()]));
     hidden.push(PaintOp::Restore);
-    assert_eq!(cpu_only(hidden), none);
+    assert!(!cpu_only(hidden));
 }
 
 /// Encodes a valid `w x h` PNG whose encoded byte size exceeds `min_bytes`

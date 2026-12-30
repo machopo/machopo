@@ -313,8 +313,6 @@ pub(crate) struct TilesPrepared {
     /// Of those rastered, what a renderer that fills on the GPU could have
     /// drawn.
     pub(crate) gpu: usize,
-    /// Those with a pattern that only a CPU draws.
-    pub(crate) patterns: usize,
     /// Of those rastered, those that the GPU process draws.
     pub(crate) on_gpu: usize,
     /// Of those rastered, those that only a part is drawn of.
@@ -322,14 +320,10 @@ pub(crate) struct TilesPrepared {
 }
 
 impl TilesPrepared {
-    fn count(&mut self, cpu_only: raster::CpuOnly) {
-        let one = |counter: &mut usize, is: bool| {
-            if is {
-                *counter = counter.saturating_add(1);
-            }
-        };
-        one(&mut self.gpu, !cpu_only.any());
-        one(&mut self.patterns, cpu_only.patterns);
+    fn count(&mut self, cpu_only: bool) {
+        if !cpu_only {
+            self.gpu = self.gpu.saturating_add(1);
+        }
     }
 }
 
@@ -847,13 +841,13 @@ pub(crate) struct PartOfTile {
 pub(crate) enum Rastered {
     Solid {
         color: Color,
-        cpu_only: raster::CpuOnly,
+        cpu_only: bool,
         skipped: Vec<raster::ImageDecodeRequest>,
     },
     Pixels {
         size: Size,
         image: crate::ClientSharedImage,
-        cpu_only: raster::CpuOnly,
+        cpu_only: bool,
         skipped: Vec<raster::ImageDecodeRequest>,
     },
     /// Not rastered: the channel to Viz is over (the renderer is ending),
@@ -866,7 +860,7 @@ pub(crate) struct DrawnHere {
     pub(crate) pixels: raster::TilePixels,
     /// As the job's.
     pub(crate) part: Option<PartOfTile>,
-    pub(crate) cpu_only: raster::CpuOnly,
+    pub(crate) cpu_only: bool,
     pub(crate) skipped: Vec<raster::ImageDecodeRequest>,
 }
 
@@ -1048,7 +1042,7 @@ impl TileRasterer<'_> {
         job: &RasterJob,
         options: raster::PlaybackOptions,
         pixels: &mut [u8],
-    ) -> (raster::CpuOnly, Vec<raster::ImageDecodeRequest>) {
+    ) -> (bool, Vec<raster::ImageDecodeRequest>) {
         let RasterJob {
             list, ops, params, ..
         } = job;
@@ -3708,7 +3702,6 @@ impl LayerTreeHostImpl {
                 kept = prepared.kept,
                 over_budget = prepared.over_budget,
                 gpu = prepared.gpu,
-                patterns = prepared.patterns,
                 on_gpu = prepared.on_gpu,
                 parts = prepared.parts,
                 "prepared tiles"
@@ -6960,13 +6953,14 @@ mod tests {
     }
 
     /// The tiles rastered are counted by whether a renderer that fills on
-    /// the GPU could have drawn them, and by what kept the others from it.
+    /// the GPU could have drawn them.
     #[test]
     fn tiles_are_counted_by_what_only_a_cpu_draws() {
         let (mut host, _frames) = host();
         host.set_viewport_rect_and_scale(Size::new(128, 128), 1.0, LocalSurfaceId::default());
         // Four tiles of 64: a small rect in each, so none is one color; an
-        // image in the second, a pattern in the third, both in the fourth.
+        // image in the second, what only a CPU clears in the third, both in the
+        // fourth.
         let mut list = DisplayItemList::new();
         let image = |x: f32, y: f32| PaintOp::DrawImage {
             image: gfx::ImageData::decoded(Size::new(1, 1), vec![255, 0, 0, 255]),
@@ -6975,24 +6969,8 @@ mod tests {
             filter: compositor_paint::FilterQuality::Low,
             flags: None,
         };
-        let pattern = |x: f32, y: f32| {
-            let shader = compositor_paint::TiledShader {
-                image: compositor_paint::ShaderImage::Image(gfx::ImageData::decoded(
-                    Size::new(1, 1),
-                    vec![255, 0, 0, 255],
-                )),
-                tile: RectF::new(x, y, 2.0, 2.0),
-                spacing: SizeF::new(2.0, 2.0),
-                repeat_x: true,
-                repeat_y: true,
-                transform: gfx::Affine::IDENTITY,
-                filter: compositor_paint::FilterQuality::Low,
-                decal: false,
-            };
-            PaintOp::DrawRect {
-                rect: RectF::new(x, y, 12.0, 4.0),
-                flags: PaintFlags::shader(compositor_paint::PaintShader::from(shader)),
-            }
+        let cleared = |x: f32, y: f32| PaintOp::ClearRect {
+            rect: RectF::new(x, y, 12.0, 4.0),
         };
         for (x, y) in [(10.0, 10.0), (74.0, 10.0), (10.0, 74.0), (74.0, 74.0)] {
             list.push_op(PaintOp::DrawRect {
@@ -7002,8 +6980,8 @@ mod tests {
         }
         list.push_op(image(84.0, 10.0));
         list.push_op(image(84.0, 84.0));
-        list.push_op(pattern(20.0, 84.0));
-        list.push_op(pattern(84.0, 94.0));
+        list.push_op(cleared(20.0, 84.0));
+        list.push_op(cleared(84.0, 94.0));
         list.finalize();
         draw(
             &mut host,
@@ -7019,7 +6997,7 @@ mod tests {
         );
         let prepared = host.host_impl().tiles_prepared();
         assert_eq!((prepared.rastered, prepared.solid), (4, 0));
-        assert_eq!((prepared.gpu, prepared.patterns), (2, 2));
+        assert_eq!(prepared.gpu, 2);
     }
 
     /// A tile whose ops tell its color isn't rastered: one no op draws in

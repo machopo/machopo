@@ -1696,6 +1696,7 @@ mod tests {
         GpuRasterMsg::Draw(protocol::gpu_raster::TileBatch {
             sink: SINK,
             tiles: protocol::BoundedVec::try_new(vec![tile]).unwrap(),
+            images: Default::default(),
             words: 0,
             commands: Default::default(),
         })

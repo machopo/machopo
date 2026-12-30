@@ -424,6 +424,10 @@ pub(crate) const DRAWN_ON: wgpu::TextureUsages = wgpu::TextureUsages::TEXTURE_BI
     .union(wgpu::TextureUsages::COPY_SRC)
     .union(wgpu::TextureUsages::COPY_DST);
 
+/// Those that a client's batches draw images on, for its tiles to be drawn with.
+const DRAWN_IMAGE: wgpu::TextureUsages =
+    wgpu::TextureUsages::TEXTURE_BINDING.union(wgpu::TextureUsages::RENDER_ATTACHMENT);
+
 /// How much the pool keeps: about a screen's worth of tiles twice over at
 /// a device scale factor of 2 (cc's pool keeps what its tile manager's
 /// memory limit leaves).
@@ -1062,6 +1066,12 @@ impl GpuContext {
             let texture = texture(&self.device, size, RENDER_PASS_FORMAT, DRAWN_ON);
             self.sampled(size, texture)
         })
+    }
+
+    /// A texture that an image of a client's is drawn on, for its tiles to be
+    /// drawn with. Not one of the pool's: it stays for long, and is of any size.
+    pub(crate) fn drawn_image(&self, size: Size) -> wgpu::Texture {
+        texture(&self.device, size, RENDER_PASS_FORMAT, DRAWN_IMAGE)
     }
 
     /// `texture`, of `size`, to draw.

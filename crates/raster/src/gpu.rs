@@ -11,25 +11,37 @@ use gfx::{Color, Size};
 use vello_cpu::kurbo::{Affine, Rect, Shape};
 use vello_cpu::peniko::FontData;
 use vello_cpu::{
-    BlurredRoundedRectDraw, Clip, FillDraw, Layer, Paint, Pixmap, ResetOptions, StrokeDraw,
+    BlurredRoundedRectDraw, Clip, FillDraw, ImageSource, Layer, Paint, Pixmap, ResetOptions,
+    StrokeDraw,
 };
 use vello_gpu::remote::{BatchLimits, Recorder};
 use vello_gpu::{
     GlyphCacheConfig, MemorySettings, RenderError, RenderSettings, RenderSize, Resources, Scene,
-    SizeU16,
+    SizeU16, TextureId, TextureRegion,
 };
 
 use crate::context::Context;
-use crate::gpu_images::{GpuImages, ImageChanges, NoRoom};
-use crate::{
-    CpuOnly, ImageDecodeRequest, PlaybackOptions, PlaybackParams, RasterCache, vello_backend,
-};
+use crate::gpu_images::{CellOf, GpuImages, ImageChanges, NoRoom};
+use crate::{ImageDecodeRequest, PlaybackOptions, PlaybackParams, RasterCache, vello_backend};
 
 /// What the GPU process has of a renderer process's from one batch to the
 /// next: glyphs, and images.
 pub(crate) struct OnGpu {
     glyphs: Resources,
     images: GpuImages,
+    /// The patterns' cells that the tile draws with and that have to be drawn
+    /// before it, one that another draws with before that.
+    cells: Vec<(TextureId, Scene)>,
+}
+
+impl OnGpu {
+    /// The tile is in the batch, or isn't: then the cells left aren't either.
+    fn end_tile(&mut self, recorded: bool) {
+        for (id, _) in self.cells.drain(..) {
+            self.images.drop_cell(id);
+        }
+        self.images.end_tile(recorded);
+    }
 }
 
 impl Context for Scene {
@@ -39,6 +51,25 @@ impl Context for Scene {
 
     fn textures(on_gpu: &mut OnGpu) -> Option<&mut GpuImages> {
         Some(&mut on_gpu.images)
+    }
+
+    fn cell(
+        on_gpu: &mut OnGpu,
+        cell: &CellOf<'_>,
+        draw: impl FnOnce(&mut Self, &mut OnGpu) -> bool,
+    ) -> Option<ImageSource> {
+        let id = if let Some(id) = on_gpu.images.cell(cell) {
+            id
+        } else {
+            let (width, height) = cell.size;
+            let mut scene = Self::new(width, height);
+            let is_whole = draw(&mut scene, on_gpu);
+            let id = on_gpu.images.add_cell(cell, is_whole)?;
+            on_gpu.cells.push((id, scene));
+            id
+        };
+        let whole = TextureRegion::Full;
+        Some(ImageSource::external_texture(id, whole, true))
     }
 
     fn width(&self) -> u16 {
@@ -109,6 +140,8 @@ pub struct GpuRasterLimits {
     /// How much a batch may be: commands, and bytes.
     pub batch_commands: u32,
     pub batch_bytes: usize,
+    /// How many images it may draw itself.
+    pub batch_images: usize,
 }
 
 impl GpuRasterLimits {
@@ -209,6 +242,7 @@ impl TileRecorder {
             on_gpu: OnGpu {
                 glyphs,
                 images: GpuImages::new(limits),
+                cells: Vec::new(),
             },
             max_texture_side: limits.max_texture_side,
             soft: BatchLimits {
@@ -237,9 +271,9 @@ impl TileRecorder {
     }
 
     /// Records `ops` of `list` as `params` say, as the batch's `target`th
-    /// tile, and returns the images left out of it under `options`. What was
-    /// recorded of a tile that isn't in the batch in the end (glyphs) is of
-    /// use to those after it.
+    /// tile, which are recorded in order, and returns the images left out of
+    /// it under `options`. What was recorded of a tile that isn't in the batch
+    /// in the end (glyphs, patterns) is of use to those after it.
     pub fn record(
         &mut self,
         target: u32,
@@ -286,7 +320,7 @@ impl TileRecorder {
                 options,
             );
             let recorded = self.record_scene(target, params.clear_color, cpu_only);
-            self.on_gpu.images.end_tile(recorded.is_ok());
+            self.on_gpu.end_tile(recorded.is_ok());
             recorded.map(|()| skipped)
         });
         match result {
@@ -328,21 +362,21 @@ impl TileRecorder {
             let all = Rect::new(0.0, 0.0, width.into(), height.into());
             self.scene.fill(FillDraw::new(&all.to_path(0.1), &paint));
         }
-        let recorded = self.record_scene(target, Color::TRANSPARENT, CpuOnly::default());
-        self.on_gpu.images.end_tile(recorded.is_ok());
+        let recorded = self.record_scene(target, Color::TRANSPARENT, false);
+        self.on_gpu.end_tile(recorded.is_ok());
         recorded
     }
 
-    /// Records the tile's scene over `clear_color`, unless `cpu_only` or its
-    /// images tell it can't be drawn.
+    /// Records the tile's scene over `clear_color`, after the patterns' cells
+    /// that it needs, unless `cpu_only` or its images tell it can't be drawn.
     fn record_scene(
         &mut self,
         target: u32,
         clear_color: Color,
-        cpu_only: CpuOnly,
+        cpu_only: bool,
     ) -> Result<(), NotRecorded> {
         let first = self.recorder.commands() == 0;
-        if cpu_only.any() {
+        if cpu_only {
             // What it drew before that may have put glyphs into the cache
             // that are yet to be drawn there: they are, with the next tile.
             return Err(NotRecorded::CpuOnly);
@@ -353,29 +387,52 @@ impl TileRecorder {
             None => {}
         }
         let _record = trace_event::trace_event!("raster::batch");
-        let recorded = self.recorder.record(
-            &self.scene,
-            &mut self.on_gpu.glyphs,
-            target,
-            RenderSize {
-                width: self.scene.width(),
-                height: self.scene.height(),
-            },
-            vello_backend::color(clear_color),
-            |id| self.on_gpu.images.size(id),
-        );
-        recorded.map_err(|error| match error {
+        let not_recorded = |error: RenderError| match error {
             RenderError::BatchTooLarge if !first => NotRecorded::BatchFull,
             RenderError::GlyphsNotDrawn(_) => {
                 tracing::error!(%error, "raster: the glyph cache is broken");
-                self.broken = true;
                 NotRecorded::Broken
             }
             _ => {
                 tracing::debug!(%error, "raster: a tile only the CPU draws");
                 NotRecorded::CpuOnly
             }
-        })
+        };
+        let OnGpu {
+            glyphs,
+            images,
+            cells,
+        } = &mut self.on_gpu;
+        let mut record = |scene: &Scene, clear: Color, images: &GpuImages| {
+            // The commands count the cells as well.
+            let cells = u32::try_from(images.cells_drawn()).unwrap_or(u32::MAX);
+            let size = RenderSize {
+                width: scene.width(),
+                height: scene.height(),
+            };
+            let (target, clear) = (target.saturating_add(cells), vello_backend::color(clear));
+            let texture_size = |id| images.size(id);
+            self.recorder
+                .record(scene, glyphs, target, size, clear, texture_size)
+                .map_err(not_recorded)
+        };
+        let mut recorded = Ok(());
+        for (id, scene) in cells.drain(..) {
+            recorded = recorded.and_then(|()| {
+                if !images.has_room_for_cell() {
+                    // The next has those that this one draws.
+                    return Err(NotRecorded::BatchFull);
+                }
+                record(&scene, Color::TRANSPARENT, images)
+            });
+            match recorded {
+                Ok(()) => images.drew_cell(id, target),
+                Err(_) => images.drop_cell(id),
+            }
+        }
+        let recorded = recorded.and_then(|()| record(&self.scene, clear_color, images));
+        self.broken |= recorded == Err(NotRecorded::Broken);
+        recorded
     }
 
     /// Ends the batch, its words after what `words` has: what the GPU

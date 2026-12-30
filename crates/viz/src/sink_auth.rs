@@ -1106,6 +1106,7 @@ mod tests {
             GpuRasterMsg::Draw(protocol::gpu_raster::TileBatch {
                 sink,
                 tiles: Default::default(),
+                images: Default::default(),
                 words: 0,
                 commands: Default::default(),
             })

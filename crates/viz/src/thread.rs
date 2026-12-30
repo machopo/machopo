@@ -29,7 +29,8 @@ use gfx::Size;
 use ipc::TimeTicks;
 use protocol::SharedBuffer;
 use protocol::gpu_raster::{
-    BatchTile, GpuRasterClient, GpuRasterClientMsg, GpuRasterMsg, ImagePixels, TileBatch,
+    BatchImage, BatchTile, GpuRasterClient, GpuRasterClientMsg, GpuRasterMsg, ImagePixels,
+    TileBatch,
 };
 use protocol::message_name::Named;
 use protocol::viz::{
@@ -188,6 +189,7 @@ enum VizToGpu {
         process: ChildProcessId,
         sink: FrameSinkId,
         tiles: Vec<TileToMake>,
+        images: Vec<BatchImage>,
         words: u32,
         commands: Vec<SharedBuffer>,
     },
@@ -531,6 +533,7 @@ fn run_gpu_main<R: DirectRenderer>(
                 process,
                 sink,
                 tiles,
+                images,
                 words,
                 commands,
             } => {
@@ -544,15 +547,16 @@ fn run_gpu_main<R: DirectRenderer>(
                 let drawn = renderer.draw_tiles(Tiles {
                     process,
                     tiles: &tiles.iter().map(to_draw).collect::<Vec<_>>(),
+                    images: &images,
                     words,
                     commands,
                 });
-                let (images, why) = match drawn {
+                let (made, why) = match drawn {
                     Ok(images) => (images, None),
                     Err(why) => (tiles.iter().map(|_| None).collect(), Some(why)),
                 };
                 let mut told = Vec::new();
-                for (TileToMake { tile, id, .. }, image) in tiles.into_iter().zip(images) {
+                for (TileToMake { tile, id, .. }, image) in tiles.into_iter().zip(made) {
                     match (id, image) {
                         (None, _) => {}
                         (Some(id), Some(image)) => {
@@ -926,6 +930,25 @@ where
                 }
             };
 
+            // `process`'s images weren't let in: the GPU is to be told to draw
+            // nothing for it from now on.
+            let images_refused = |process: ChildProcessId,
+                                  why: ImagesRefused,
+                                  core: &mut DisplayCore,
+                                  gpu_raster: &mut GpuRasterClients,
+                                  clients: &HashMap<FrameSinkId, FrameSinkClient>| {
+                match why {
+                    ImagesRefused::Invalid(_) => {
+                        if core.tell_bad_message(process) {
+                            let bad = FrameSinkBadMessage::GpuRaster;
+                            host(VizHostMsg::BadMessage(process, bad));
+                        }
+                    }
+                    ImagesRefused::NoMemory => raster_failed(process, core, gpu_raster, clients),
+                }
+                VizToGpu::BeforeTiles(process, BeforeTiles::Refuse)
+            };
+
             let handle_gpu_msg = |msg: GpuToViz,
                                   scheduler: &mut DisplayScheduler,
                                   core: &mut DisplayCore,
@@ -1202,10 +1225,23 @@ where
                                 let TileBatch {
                                     sink,
                                     tiles,
+                                    images,
                                     words,
                                     commands,
                                 } = batch;
-                                let mut images = Vec::with_capacity(tiles.len());
+                                if let Err(why) = core.draw_raster_images(process, &images) {
+                                    let refuse = images_refused(
+                                        process,
+                                        why,
+                                        &mut core,
+                                        &mut gpu_raster,
+                                        &clients,
+                                    );
+                                    if to_gpu.send(refuse).is_err() {
+                                        break 'run;
+                                    }
+                                }
+                                let mut to_make = Vec::with_capacity(tiles.len());
                                 for tile in tiles {
                                     let format = SharedImageFormat::Rgba8Premul;
                                     let bytes = tile.size.checked_byte_size().unwrap_or(usize::MAX);
@@ -1233,12 +1269,13 @@ where
                                             None
                                         }
                                     };
-                                    images.push(TileToMake { tile, id, was });
+                                    to_make.push(TileToMake { tile, id, was });
                                 }
                                 let draw = VizToGpu::DrawTiles {
                                     process,
                                     sink,
-                                    tiles: images,
+                                    tiles: to_make,
+                                    images: images.into_inner(),
                                     words,
                                     commands: commands.into_iter().map(Into::into).collect(),
                                 };
@@ -1247,24 +1284,18 @@ where
                                 }
                             }
                             Ok(what) => {
-                                let taken = match core.before_tiles(process, &what) {
-                                    Ok(is_for_gpu) => is_for_gpu.then_some(what),
-                                    Err(ImagesRefused::Invalid(_)) => {
-                                        let bad = FrameSinkBadMessage::GpuRaster;
-                                        host(VizHostMsg::BadMessage(process, bad));
-                                        None
+                                let command = match core.before_tiles(process, &what) {
+                                    Ok(is_for_gpu) => {
+                                        is_for_gpu.then_some(VizToGpu::BeforeTiles(process, what))
                                     }
-                                    Err(ImagesRefused::NoMemory) => {
-                                        raster_failed(
-                                            process,
-                                            &mut core,
-                                            &mut gpu_raster,
-                                            &clients,
-                                        );
-                                        Some(BeforeTiles::Refuse)
-                                    }
+                                    Err(why) => Some(images_refused(
+                                        process,
+                                        why,
+                                        &mut core,
+                                        &mut gpu_raster,
+                                        &clients,
+                                    )),
                                 };
-                                let command = taken.map(|what| VizToGpu::BeforeTiles(process, what));
                                 if command.is_some_and(|command| to_gpu.send(command).is_err()) {
                                     break 'run;
                                 }

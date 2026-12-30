@@ -46,10 +46,10 @@ use vello_gpu::{RectU16, TextureId, TextureRegion};
 
 use crate::animation::AnimState;
 use crate::context::Context;
-use crate::gpu_images::GpuImages;
+use crate::gpu_images::{CellOf, GpuImages};
 use crate::{
-    CpuOnly, ImageDecodeRequest, MAX_COLLECT_SCAN_OPS, MAX_COLLECTED_IMAGES, MipmapTarget,
-    PlaybackOptions, PlaybackParams, should_decode_async,
+    ImageDecodeRequest, MAX_COLLECT_SCAN_OPS, MAX_COLLECTED_IMAGES, MipmapTarget, PlaybackOptions,
+    PlaybackParams, should_decode_async,
 };
 
 /// Default decoded image + mipmap cache budget per compositor (128 MiB,
@@ -978,7 +978,7 @@ fn collect_uncached_images_impl(
 }
 
 /// Plays `ops` of `list` back into `pixels` (`size`, RGBA8 premultiplied),
-/// cleared first, as `params` says. Returns what of it only a CPU draws and
+/// cleared first, as `params` says. Returns whether only a CPU draws it and
 /// any uncached async-eligible images skipped under `options`.
 pub(crate) fn playback(
     list: &DisplayItemList,
@@ -988,11 +988,11 @@ pub(crate) fn playback(
     size: Size,
     pixels: &mut [u8],
     options: PlaybackOptions,
-) -> (CpuOnly, Vec<ImageDecodeRequest>) {
+) -> (bool, Vec<ImageDecodeRequest>) {
     // A context's side is a `u16`.
     let (Ok(width), Ok(height)) = (u16::try_from(size.width), u16::try_from(size.height)) else {
         skipped("pixels with a side over 65535");
-        return (CpuOnly::default(), Vec::new());
+        return (false, Vec::new());
     };
     CONTEXT.with_borrow_mut(|slot| {
         let (context, resources) =
@@ -1028,7 +1028,7 @@ pub(crate) fn build_scene<C: Context>(
     params: &PlaybackParams,
     cache: &VelloCache,
     options: PlaybackOptions,
-) -> (CpuOnly, Vec<ImageDecodeRequest>) {
+) -> (bool, Vec<ImageDecodeRequest>) {
     let _scene = trace_event::trace_event!("raster::scene");
     let scale = params.contents_scale;
     let base = Affine::translate((
@@ -1082,35 +1082,10 @@ pub(crate) fn has_context() -> bool {
     CONTEXT.with_borrow(Option::is_some)
 }
 
-/// `draw` drawn on a context of its own of `width` × `height`, starting
-/// with `transform` (what its `SetMatrix`es are relative to), and rendered
-/// over transparent black.
-fn render_pixmap(
-    cache: &VelloCache,
-    width: u16,
-    height: u16,
-    transform: Affine,
-    draw: impl FnOnce(&mut Player<'_>),
-) -> Pixmap {
-    let mut context = RenderContext::new(width, height);
-    let mut resources = Resources::new();
-    let mut player = Player::new(&mut context, &mut resources, cache, transform);
-    draw(&mut player);
-    player.finish();
-    let mut pixmap = Pixmap::new(width, height);
-    context.flush();
-    context.render_with(
-        &mut pixmap,
-        &mut resources,
-        settings(TargetInit::Clear(peniko::Color::TRANSPARENT)),
-    );
-    pixmap
-}
-
 /// How a context is rendered: over `target_init`, with Vello's u8
 /// pipeline (its f32 one made five of WPT's reftests pass that are off by
 /// a level in a gradient or a blur, and took 1.3 to 2 times as long).
-fn settings(target_init: TargetInit) -> RasterizerSettings {
+pub(crate) fn settings(target_init: TargetInit) -> RasterizerSettings {
     RasterizerSettings {
         target_init,
         ..RasterizerSettings::default()
@@ -1190,7 +1165,7 @@ struct Player<'a, C: Context = RenderContext> {
     /// is, nothing is drawn.
     hidden: usize,
     /// What was drawn so far that only a CPU draws.
-    cpu_only: CpuOnly,
+    cpu_only: bool,
     /// When `true`, skip drawing uncached async-eligible images and record them
     /// in `skipped_images` (`CheckerImaging`).
     skip_uncached_images: bool,
@@ -1807,7 +1782,7 @@ impl<'a, C: Context> Player<'a, C> {
                 pushed: Vec::new(),
             }],
             hidden: 0,
-            cpu_only: CpuOnly::default(),
+            cpu_only: false,
             skip_uncached_images: false,
             skipped_images: Vec::new(),
             skipped_index: HashMap::new(),
@@ -2011,14 +1986,15 @@ impl<'a, C: Context> Player<'a, C> {
         // A shader takes the color's place, but not its alpha's (a
         // canvas's `globalAlpha` over a gradient or a pattern).
         let alpha = f32::from(flags.color.a) / 255.0;
-        let mut ink = match flags.shader.as_deref() {
+        let shader = flags.shader.as_ref();
+        let mut ink = match shader.map(|shader| &**shader) {
             None => Ink::new(color(flags.color).into()),
             Some(PaintShader::Empty) => return None,
             Some(PaintShader::Gradient(shader)) => Ink::new(
                 Paint::from(gradient(shader).multiply_alpha(alpha))
                     .with_transform(affine(&shader.transform)),
             ),
-            Some(PaintShader::Tiled(tiled)) => self.tiled(tiled, alpha)?,
+            Some(PaintShader::Tiled(tiled)) => self.tiled(shader?, tiled, alpha)?,
         };
         if let PaintStyle::Stroke { width } = flags.style {
             ink.stroke = Stroke::new(f64::from(width))
@@ -2050,22 +2026,18 @@ impl<'a, C: Context> Player<'a, C> {
 
     /// A pattern as the paint. An image, or a gradient that isn't seen to
     /// repeat, is Vello's own; a record, a gradient that repeats and tiles
-    /// with gaps are drawn into a pixmap of one tile (and its gap) at the
-    /// size it is seen at, which is then the image.
+    /// with gaps are drawn as an image of one tile (and its gap) at the
+    /// size it is seen at first.
     ///
     /// vello: no pattern of a recording, none with gaps between its tiles
     /// or that stops after one tile along an axis.
-    fn tiled(&mut self, tiled: &TiledShader, alpha: f32) -> Option<Ink> {
+    fn tiled(&mut self, shader: &Arc<PaintShader>, tiled: &TiledShader, alpha: f32) -> Option<Ink> {
         let tile = Affine::translate((f64::from(tiled.tile.x), f64::from(tiled.tile.y)));
         let local = affine(&tiled.transform);
         let extend = |repeat| if repeat { Extend::Repeat } else { Extend::Pad };
         let gaps = tiled.spacing.width != 0.0 || tiled.spacing.height != 0.0;
         let one = matches!(tiled.image, ShaderImage::Gradient(_))
             && !(gaps || tiled.repeat_x || tiled.repeat_y);
-        if !C::ALL && !one && (gaps || !matches!(tiled.image, ShaderImage::Image(_))) {
-            self.cpu_only.patterns = true;
-            return None;
-        }
         let paint = match &tiled.image {
             ShaderImage::Image(data) if !gaps => {
                 let target =
@@ -2095,14 +2067,7 @@ impl<'a, C: Context> Player<'a, C> {
                 Paint::from(gradient(shader).multiply_alpha(alpha))
                     .with_transform(local * tile * affine(&shader.transform))
             }
-            image => {
-                if let ShaderImage::Image(data) = image {
-                    let target =
-                        tiled_image_mipmap_target(self.transform, local, tiled.tile, tiled.filter);
-                    if self.skips_image(data, target) {
-                        return None;
-                    }
-                }
+            _ => {
                 let cell = (
                     f64::from(tiled.tile.width) + f64::from(tiled.spacing.width),
                     f64::from(tiled.tile.height) + f64::from(tiled.spacing.height),
@@ -2115,49 +2080,28 @@ impl<'a, C: Context> Player<'a, C> {
                 let side = |length: f64| clamp_ceil::<u16>(length).clamp(1, 4096);
                 let (width, height) = (side(cell.0 * seen.0), side(cell.1 * seen.1));
                 let scale = (f64::from(width) / cell.0, f64::from(height) / cell.1);
-                let content = RectF::new(0.0, 0.0, tiled.tile.width, tiled.tile.height);
-                let filter = tiled.filter;
-                self.cpu_only.patterns = true;
-                let skip_uncached = self.skip_uncached_images;
-                let mut pattern_skipped = Vec::new();
-                let pixmap = render_pixmap(
-                    self.cache,
-                    width,
-                    height,
-                    Affine::scale_non_uniform(scale.0, scale.1),
-                    |player| {
-                        player.skip_uncached_images = skip_uncached;
-                        match image {
-                            ShaderImage::Image(data) => player.draw(&PaintOp::DrawImage {
-                                image: data.clone(),
-                                src: None,
-                                dst: content,
-                                filter,
-                                flags: None,
-                            }),
-                            ShaderImage::Gradient(shader) => {
-                                let gradient = gradient(shader);
-                                let paint = PaintRef::from(&gradient)
-                                    .with_transform(affine(&shader.transform));
-                                player.context.fill(
-                                    FillDraw::new(rect(content), paint)
-                                        .with_transform(player.transform),
-                                );
-                            }
-                            ShaderImage::Record { record, size } => {
-                                player.draw(&PaintOp::DrawRecord {
-                                    record: record.clone(),
-                                    size: *size,
-                                    dst: content,
-                                });
-                            }
-                        }
-                        pattern_skipped = std::mem::take(&mut player.skipped_images);
-                    },
-                );
-                self.merge_skipped_images(pattern_skipped);
+                let target =
+                    tiled_image_mipmap_target(self.transform, local, tiled.tile, tiled.filter);
+                let (cache, skip_uncached_images) = (self.cache, self.skip_uncached_images);
+                let (mut cpu_only, mut skipped) = (false, Vec::new());
+                let cell = CellOf {
+                    shader,
+                    tiled,
+                    size: (width, height),
+                };
+                let image = C::cell(self.resources, &cell, |context, resources| {
+                    let transform = Affine::scale_non_uniform(scale.0, scale.1);
+                    let mut player = Player::new(context, resources, cache, transform);
+                    player.skip_uncached_images = skip_uncached_images;
+                    player.draw_cell(tiled, target);
+                    player.finish();
+                    (cpu_only, skipped) = (player.cpu_only, player.skipped_images);
+                    skipped.is_empty()
+                });
+                self.cpu_only |= cpu_only;
+                self.merge_skipped_images(skipped);
                 Paint::from(Image {
-                    image: ImageSource::Pixmap(Arc::new(pixmap)),
+                    image: image?,
                     sampler: ImageSampler {
                         x_extend: extend(tiled.repeat_x),
                         y_extend: extend(tiled.repeat_y),
@@ -2173,6 +2117,36 @@ impl<'a, C: Context> Player<'a, C> {
         let mut ink = Ink::new(paint);
         ink.decal = decal(tiled);
         Some(ink)
+    }
+
+    /// The first tile of `tiled`, at the origin: the gap after it stays as it
+    /// is. An image that has yet to be decoded for `target` may be left out.
+    fn draw_cell(&mut self, tiled: &TiledShader, target: MipmapTarget) {
+        let tile = RectF::from_size(tiled.tile.size());
+        match &tiled.image {
+            ShaderImage::Image(data) => {
+                if !self.skips_image(data, target) {
+                    self.draw(&PaintOp::DrawImage {
+                        image: data.clone(),
+                        src: None,
+                        dst: tile,
+                        filter: tiled.filter,
+                        flags: None,
+                    });
+                }
+            }
+            ShaderImage::Gradient(shader) => {
+                let gradient = gradient(shader);
+                let paint = PaintRef::from(&gradient).with_transform(affine(&shader.transform));
+                let fill = FillDraw::new(rect(tile), paint);
+                self.context.fill(fill.with_transform(self.transform));
+            }
+            ShaderImage::Record { record, size } => self.draw(&PaintOp::DrawRecord {
+                record: Arc::clone(record),
+                size: *size,
+                dst: tile,
+            }),
+        }
     }
 
     /// `shape` filled or stroked as `flags` say.
@@ -2337,7 +2311,7 @@ impl<'a, C: Context> Player<'a, C> {
             panic!("a test asked this op to fail");
         }
         if let Some(textures) = C::textures(self.resources)
-            && (textures.no_room().is_some() || self.cpu_only.any())
+            && (textures.no_room().is_some() || self.cpu_only)
         {
             return;
         }
@@ -2363,7 +2337,7 @@ impl<'a, C: Context> Player<'a, C> {
             return;
         }
         if draws_destructively(op) {
-            self.cpu_only.blend_modes = true;
+            self.cpu_only = true;
             if !C::ALL {
                 return;
             }

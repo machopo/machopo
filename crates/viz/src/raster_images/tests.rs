@@ -36,7 +36,7 @@ fn images_take_room_from_their_first_row_till_they_are_let_go_of() {
     assert!(is_invalid(images.let_go(&[9])), "not all of it has come");
 }
 
-/// No renderer calls an image as it called one before, sends one before all of the
+/// No renderer calls an image as another that there is, sends one before all of the
 /// last, or more of it than there is.
 #[test]
 fn images_come_one_after_another() {
@@ -50,16 +50,56 @@ fn images_come_one_after_another() {
         images.take(&[coming], ANY, ANY).unwrap();
         assert!(is_invalid(images.take(&[wrong], ANY, ANY)), "{why}");
     }
-    for (image, is_taken) in [(4, false), (5, false), (6, true)] {
-        let mut images = RasterImages::default();
-        images.take(&[part(5, (1, 1), 1)], ANY, ANY).unwrap();
-        images.let_go(&[5]).unwrap();
-        let taken = images.take(&[part(image, (1, 1), 1)], ANY, ANY);
-        assert_eq!(!is_invalid(taken), is_taken, "{image}");
-    }
-    // The first may be called anything.
     let mut images = RasterImages::default();
-    images.take(&[part(0, (1, 1), 1)], ANY, ANY).unwrap();
+    images.take(&[part(5, (1, 1), 1)], ANY, ANY).unwrap();
+    assert!(is_invalid(images.take(&[part(5, (1, 1), 1)], ANY, ANY)));
+    images.take(&[part(4, (1, 1), 1)], ANY, ANY).unwrap();
+    images.let_go(&[5]).unwrap();
+    images.take(&[part(5, (1, 1), 1)], ANY, ANY).unwrap();
+}
+
+/// Those that a batch draws are the process's as the others are: called as none of
+/// them, within the same limits, and let go of; and none come before all of the last.
+#[test]
+fn images_that_are_drawn_count_as_others() {
+    let drawn = |image, (width, height)| BatchImage {
+        image,
+        size: Size::new(width, height),
+        after: 0,
+    };
+    let mut images = RasterImages::default();
+    images.draw(&[], 0, 0).unwrap();
+    images.take(&[part(2, (1, 1), 1)], 40, 4).unwrap();
+    images
+        .draw(&[drawn(1, (2, 3)), drawn(3, (1, 2))], 36, 32)
+        .unwrap();
+    assert_eq!(images.bytes(), 4 + 24 + 8);
+    for taken in [1, 2, 3] {
+        assert!(is_invalid(images.draw(&[drawn(taken, (1, 1))], ANY, ANY)));
+        assert!(is_invalid(images.take(&[part(taken, (1, 1), 1)], ANY, ANY)));
+    }
+    assert!(
+        is_invalid(images.draw(&[drawn(4, (1, 1))], 36, ANY)),
+        "past"
+    );
+    let no_room = images.draw(&[drawn(4, (1, 1))], ANY, 3);
+    assert_eq!(no_room, Err(ImagesRefused::NoMemory));
+    images.let_go(&[1, 2, 3]).unwrap();
+    assert_eq!(images.bytes(), 0);
+
+    let mut images = RasterImages::default();
+    images.take(&[part(1, (1, 2), 1)], ANY, ANY).unwrap();
+    images.draw(&[], ANY, ANY).unwrap();
+    assert!(is_invalid(images.draw(&[drawn(2, (1, 1))], ANY, ANY)));
+
+    let mut images = RasterImages::default();
+    for image in 0..MAX_IMAGES as u64 {
+        images.draw(&[drawn(image, (1, 1))], ANY, ANY).unwrap();
+    }
+    assert!(
+        is_invalid(images.draw(&[drawn(ANY, (1, 1))], ANY, ANY)),
+        "too many"
+    );
 }
 
 /// They may be as many bytes, and as many, as the process was told, and as there is

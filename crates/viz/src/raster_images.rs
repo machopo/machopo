@@ -9,7 +9,7 @@
 use std::collections::HashMap;
 
 use gfx::Size;
-use protocol::gpu_raster::{ImagePart, MAX_IMAGES};
+use protocol::gpu_raster::{BatchImage, ImagePart, MAX_IMAGES};
 
 #[cfg(test)]
 mod tests;
@@ -31,8 +31,6 @@ pub(crate) struct RasterImages {
     coming: Option<Coming>,
     /// What they are together, all of the one that is coming.
     bytes: u64,
-    /// What the last to begin is called: any after it is called higher.
-    last: Option<u64>,
 }
 
 #[derive(Debug)]
@@ -69,16 +67,7 @@ impl RasterImages {
                 Some(coming) if (coming.image, coming.size) == (image, size) => coming,
                 Some(_) => return Err(ImagesRefused::Invalid("another before all of the last")),
                 None => {
-                    let bytes = bytes_of(size);
-                    if self.last.is_some_and(|last| image <= last) {
-                        return Err(ImagesRefused::Invalid("an image called as one before"));
-                    }
-                    if self.whole.len() >= MAX_IMAGES || self.bytes.saturating_add(bytes) > most {
-                        return Err(ImagesRefused::Invalid("images past the client's limit"));
-                    }
-                    room = room.checked_sub(bytes).ok_or(ImagesRefused::NoMemory)?;
-                    self.last = Some(image);
-                    self.bytes = self.bytes.saturating_add(bytes);
+                    self.begin(image, size, most, &mut room)?;
                     let rows_left = size.height;
                     Coming {
                         image,
@@ -95,6 +84,44 @@ impl RasterImages {
                 self.coming = Some(coming);
             }
         }
+        Ok(())
+    }
+
+    /// Lets `images` in, which the process's tiles have the GPU draw, as
+    /// [`take`](Self::take) does those that come with their pixels.
+    pub(crate) fn draw(
+        &mut self,
+        images: &[BatchImage],
+        most: u64,
+        mut room: u64,
+    ) -> Result<(), ImagesRefused> {
+        if self.coming.is_some() && !images.is_empty() {
+            return Err(ImagesRefused::Invalid("another before all of the last"));
+        }
+        for &BatchImage { image, size, .. } in images {
+            self.begin(image, size, most, &mut room)?;
+            self.whole.insert(image, bytes_of(size));
+        }
+        Ok(())
+    }
+
+    /// `image` takes its room.
+    fn begin(
+        &mut self,
+        image: u64,
+        size: Size,
+        most: u64,
+        room: &mut u64,
+    ) -> Result<(), ImagesRefused> {
+        let bytes = bytes_of(size);
+        if self.whole.contains_key(&image) {
+            return Err(ImagesRefused::Invalid("an image called as another is"));
+        }
+        if self.whole.len() >= MAX_IMAGES || self.bytes.saturating_add(bytes) > most {
+            return Err(ImagesRefused::Invalid("images past the client's limit"));
+        }
+        *room = room.checked_sub(bytes).ok_or(ImagesRefused::NoMemory)?;
+        self.bytes = self.bytes.saturating_add(bytes);
         Ok(())
     }
 }

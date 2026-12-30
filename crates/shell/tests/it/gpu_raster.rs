@@ -13,7 +13,8 @@ use crate::automation_pipe::{Browser, GPU_PROCESS, gpu_pid, server};
 /// Longer than the shaders take to compile on a machine as busy as it gets.
 const LONG: Duration = Duration::from_secs(60);
 
-/// Shapes, text, layers and a shadow, in many tiles.
+/// Shapes, text, layers, a shadow, and patterns of a picture and of a gradient, in many
+/// tiles.
 const PAGE: &str = "<!DOCTYPE html><meta charset=utf-8><style>\
     body { margin: 8px; font: 15px/1.4 Lato; }\
     p { margin: 4px 0; }\
@@ -21,6 +22,11 @@ const PAGE: &str = "<!DOCTYPE html><meta charset=utf-8><style>\
     i { opacity: 0.6; color: #a30; }\
     div { height: 60px; margin: 12px; border-radius: 14px;\
           background: linear-gradient(90deg, #fd4, #4df); box-shadow: 0 3px 9px #0006; }\
+    div::before { content: ''; display: block; height: 25px; background:\
+          url('data:image/svg+xml,<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"14\" \
+              height=\"11\"><circle cx=\"6\" cy=\"5\" r=\"4\" fill=\"%23c37\"/></svg>') space; }\
+    div::after { content: ''; display: block; height: 30px;\
+          background: radial-gradient(#074, #0000) 3px 2px / 9.5px 8px; }\
     </style><body><script>\
     for (let i = 0; i < 24; i++)\
         document.body.insertAdjacentHTML('beforeend', `<p>${i} Sphinx of <b>black quartz</b>, \
@@ -82,6 +88,20 @@ impl Machopo {
         }
         self.browser.capture().1
     }
+
+    /// The GPU process draws all that there is on the tiles that it is given.
+    fn left_nothing_to_the_cpu(&self) {
+        let log = std::fs::read_to_string(&self.log).unwrap();
+        for line in log.lines() {
+            let count = |name: &str| {
+                let (_, count) = line.split_once(name)?;
+                count.split(' ').next()?.parse::<usize>().ok()
+            };
+            if count(" on_gpu=").is_some_and(|on_gpu| on_gpu > 0) {
+                assert_eq!(count(" gpu="), count(" rastered="), "{line}");
+            }
+        }
+    }
 }
 
 /// The most that a channel of `a` is off `b`'s.
@@ -136,5 +156,6 @@ fn the_gpu_process_draws_pages_as_their_own_do() {
     let again = gpu.capture_after(before);
     let off = farthest(&again, by_cpu.last().unwrap());
     assert!(off <= 4, "{off}");
+    gpu.left_nothing_to_the_cpu();
     assert!(gpu.browser.end().success());
 }

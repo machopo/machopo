@@ -6,7 +6,9 @@ use std::collections::{BTreeMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use compositor_paint::{DisplayItemList, FilterQuality, PaintFlags, PaintOp};
+use compositor_paint::{
+    DisplayItemList, FilterQuality, PaintFlags, PaintOp, ShaderImage, TiledShader,
+};
 use crossbeam_channel::{Receiver, Sender};
 use gfx::{Color, ImageData, RRectF, RectF, SizeF, Vector2dF};
 use ipc::core::channel::Gone;
@@ -309,7 +311,8 @@ fn image(width: u32, height: u32) -> ImageData {
 struct Kept {
     images: BTreeMap<u64, (Size, Vec<u8>)>,
     coming: Option<ImagePart>,
-    last: Option<u64>,
+    /// Those that the batches drew themselves.
+    drawn: Vec<BatchImage>,
     /// The most bytes there were at once.
     most: usize,
 }
@@ -337,9 +340,16 @@ impl Kept {
                         self.take_part(part, pixels.as_buffer(), &mut at);
                     }
                 }
-                GpuRasterMsg::Draw(_) => {
+                GpuRasterMsg::Draw(batch) => {
                     assert!(self.coming.is_none());
                     batches += 1;
+                    for image in batch.images {
+                        let pixels = vec![0; image.size.checked_byte_size().unwrap()];
+                        let last = self.images.insert(image.image, (image.size, pixels));
+                        assert!(last.is_none());
+                        self.drawn.push(image);
+                    }
+                    self.count();
                 }
             }
         }
@@ -355,9 +365,8 @@ impl Kept {
                 coming.rows
             }
             None => {
-                assert!(self.last < Some(image));
-                self.last = Some(image);
-                self.images.insert(image, (size, Vec::new()));
+                let last = self.images.insert(image, (size, Vec::new()));
+                assert!(last.is_none());
                 size.height
             }
         };
@@ -367,6 +376,10 @@ impl Kept {
         assert!(pixels.copy_to(*at, &mut row));
         *at += row.len();
         self.images.get_mut(&image).unwrap().1.extend(row);
+        self.count();
+    }
+
+    fn count(&mut self) {
         let bytes = self.images.values().map(|(_, pixels)| pixels.len()).sum();
         self.most = self.most.max(bytes);
     }
@@ -566,10 +579,7 @@ fn drawn_here(side: u32, first: u8) -> DrawnHere {
     DrawnHere {
         pixels,
         part: None,
-        cpu_only: CpuOnly {
-            patterns: true,
-            ..CpuOnly::default()
-        },
+        cpu_only: true,
         skipped: Vec::new(),
     }
 }
@@ -589,14 +599,13 @@ fn what_the_cpu_drew_goes_as_images() {
     let images = &page.viz.images;
     page.gpu
         .raster_pixels(Some(SINK), images, drawn, &mut rastered);
-    let is_whole = |cpu_only: &CpuOnly| cpu_only.patterns;
     let Some(Rastered::Solid {
         color, cpu_only, ..
     }) = &rastered[0]
     else {
         panic!("of one color");
     };
-    assert!(*color == Color::WHITE && is_whole(cpu_only));
+    assert!(*color == Color::WHITE && *cpu_only);
     assert!(rastered[1].is_none());
     let tiles: Vec<_> = rastered[2..]
         .iter()
@@ -604,9 +613,9 @@ fn what_the_cpu_drew_goes_as_images() {
             Some(Rastered::Pixels {
                 size,
                 image,
-                cpu_only,
+                cpu_only: true,
                 ..
-            }) if is_whole(cpu_only) => BatchTile {
+            }) => BatchTile {
                 mailbox: image.mailbox(),
                 size: *size,
                 part: None,
@@ -849,6 +858,71 @@ fn images_stay_within_what_the_gpu_process_keeps() {
     assert_eq!(is_drawn, [true, true, true, false]);
     kept.take(page.sent.take());
     assert_eq!(kept.most, most);
+}
+
+/// A tile with patterns, each so wide.
+fn patterned(sides: impl IntoIterator<Item = usize>) -> RasterJob {
+    let pattern = |side: usize| {
+        let mut record = DisplayItemList::record();
+        let flags = PaintFlags::fill(Color::BLACK);
+        let rect = RectF::new(0.0, 0.0, 2.0, 2.0);
+        record.push(PaintOp::DrawRect { rect, flags }, None);
+        record.finalize();
+        let size = SizeF::new(side as f32, side as f32);
+        let shader = TiledShader {
+            image: ShaderImage::Record {
+                record: Arc::new(record),
+                size,
+            },
+            tile: RectF::from_size(size),
+            spacing: SizeF::new(0.0, 0.0),
+            repeat_x: true,
+            repeat_y: true,
+            transform: gfx::Affine::IDENTITY,
+            filter: FilterQuality::Low,
+            decal: false,
+        };
+        PaintOp::DrawRect {
+            rect: RectF::new(0.0, 0.0, 64.0, 64.0),
+            flags: PaintFlags::shader(shader),
+        }
+    };
+    job(sides.into_iter().map(pattern).collect())
+}
+
+/// What a tile's patterns repeat, its batch draws, and says where among its tiles;
+/// more of them than a batch draws go in the one before it, which has no tile.
+#[test]
+fn a_batch_draws_what_its_patterns_repeat() {
+    let mut page = Compositor::with_images(1 << 20);
+    let mut kept = Kept::default();
+    let jobs = [square(0), patterned([8, 9]), square(1), patterned([10])];
+    assert!(page.drawn(&jobs).iter().all(Option::is_some));
+    assert_eq!(kept.take(page.sent.take()), (0, 1));
+    let drawn = std::mem::take(&mut kept.drawn);
+    let drawn = drawn.iter().map(|image| (image.size.width, image.after));
+    assert_eq!(drawn.collect::<Vec<_>>(), [(8, 1), (9, 1), (10, 3)]);
+    assert!(page.drawn(&jobs).iter().all(Option::is_some));
+    assert_eq!(kept.take(page.sent.take()), (0, 1));
+    assert!(kept.drawn.is_empty());
+
+    let many = patterned(1..=MAX_BATCH_IMAGES + 1);
+    assert!(page.drawn(&[square(0), many])[1].is_some());
+    let sent = page.sent.take();
+    let batches = sent.iter().filter_map(|msg| match msg {
+        GpuRasterMsg::Draw(batch) => Some((batch.tiles.len(), batch.images.len())),
+        _ => None,
+    });
+    let batches: Vec<_> = batches.collect();
+    assert_eq!(batches, [(1, MAX_BATCH_IMAGES), (1, 1)]);
+    kept.take(sent);
+
+    // Those that only the CPU has room for leave nothing behind but what is drawn.
+    let far_too_many = patterned(1..=2 * MAX_BATCH_IMAGES + 1);
+    assert!(page.drawn(&[far_too_many])[0].is_none());
+    kept.take(page.sent.take());
+    assert!(page.drawn(&[square(0)])[0].is_some());
+    kept.take(page.sent.take());
 }
 
 /// An image that is yet to be decoded is left out of its tile, which says so.

@@ -6,7 +6,7 @@ use std::convert::Infallible;
 
 use gfx::Rect;
 use protocol::BoundedVec;
-use protocol::gpu_raster::{ImagePart, TilePart};
+use protocol::gpu_raster::{BatchImage, ImagePart, TilePart};
 use protocol::viz::{SharedImageLimits, SinkGrant};
 
 use super::*;
@@ -38,6 +38,8 @@ enum Did {
         /// Of those a part of which is drawn, how wide what they were was, if
         /// it was there.
         parts: Vec<Option<u32>>,
+        /// Those it draws itself.
+        images: Vec<BatchImage>,
         words: u32,
         commands: Vec<Vec<u8>>,
     },
@@ -106,6 +108,7 @@ impl DirectRenderer for Tiling {
             process: tiles.process,
             widths: tiles.tiles.iter().map(|tile| tile.size.width).collect(),
             parts: parts.map(was).collect(),
+            images: tiles.images.to_vec(),
             words: tiles.words,
             commands: tiles.commands.iter().map(bytes_of).collect(),
         };
@@ -255,6 +258,27 @@ impl Viz {
 
     /// Tiles, of which some have a part drawn of what was this one before.
     fn parts(&self, process: ChildProcessId, sink: FrameSinkId, tiles: &[(u64, u32, Option<u64>)]) {
+        self.batch(process, sink, tiles, &[]);
+    }
+
+    /// One tile this wide, after an image each called so and so wide.
+    fn with_images(
+        &self,
+        process: ChildProcessId,
+        sink: FrameSinkId,
+        tile: (u64, u32),
+        images: &[(u64, u32)],
+    ) {
+        self.batch(process, sink, &[(tile.0, tile.1, None)], &drawn(images));
+    }
+
+    fn batch(
+        &self,
+        process: ChildProcessId,
+        sink: FrameSinkId,
+        tiles: &[(u64, u32, Option<u64>)],
+        images: &[BatchImage],
+    ) {
         let tile = |&(mailbox, width, of): &(_, _, Option<_>)| BatchTile {
             mailbox: Mailbox(mailbox),
             size: Size::new(width, 1),
@@ -267,6 +291,7 @@ impl Viz {
         let batch = TileBatch {
             sink,
             tiles: BoundedVec::try_new(tiles.iter().map(tile).collect()).unwrap(),
+            images: BoundedVec::try_new(images.to_vec()).unwrap(),
             words: 3,
             commands: BoundedVec::try_new(vec![region(&[1; 8]), region(&[2; 4])]).unwrap(),
         };
@@ -280,10 +305,26 @@ impl Viz {
 
     /// Some of which are parts of what was this wide, if it was there.
     fn drew_parts(&self, process: ChildProcessId, widths: &[u32], parts: &[Option<u32>]) {
+        self.drew_batch(process, widths, parts, &[]);
+    }
+
+    /// A tile, after images.
+    fn drew_images(&self, process: ChildProcessId, width: u32, images: &[(u64, u32)]) {
+        self.drew_batch(process, &[width], &[], images);
+    }
+
+    fn drew_batch(
+        &self,
+        process: ChildProcessId,
+        widths: &[u32],
+        parts: &[Option<u32>],
+        images: &[(u64, u32)],
+    ) {
         let batch = Did::Draw {
             process,
             widths: widths.to_vec(),
             parts: parts.to_vec(),
+            images: drawn(images),
             words: 3,
             commands: vec![vec![1; 8], vec![2; 4]],
         };
@@ -349,6 +390,16 @@ impl Viz {
         self.thread.join().unwrap();
         assert_eq!(self.told.try_iter().collect::<Vec<_>>(), []);
     }
+}
+
+/// Images that a batch draws, each this wide.
+fn drawn(images: &[(u64, u32)]) -> Vec<BatchImage> {
+    let image = |&(image, width)| BatchImage {
+        image,
+        size: Size::new(width, 1),
+        after: 0,
+    };
+    images.iter().map(image).collect()
 }
 
 fn pixels(images: &[(u64, u32, u32)]) -> ImagePixels {
@@ -568,6 +619,7 @@ fn images_past_a_processs_limit_are_its_bad_message() {
         for _ in 0..2 {
             viz.begins(ONE);
             viz.sends(ONE, wrong);
+            viz.did(Did::Refuse(ONE));
             viz.lets_go(ONE, &[7]);
         }
         viz.begins(OTHER);
@@ -579,9 +631,54 @@ fn images_past_a_processs_limit_are_its_bad_message() {
     }
 }
 
+/// The images that a process's batches draw themselves count as those that it sends:
+/// they are let go of as those are, and past its limit, or called as another that
+/// it has, they are its bad message. The GPU is to draw nothing for it from then on,
+/// which it hears before it has them.
+#[test]
+fn images_that_batches_draw_are_their_processs_too() {
+    let limits = SharedImageLimits {
+        images_per_client: 2,
+        raster_image_bytes_per_client: 16,
+        ..SharedImageLimits::default()
+    };
+    for (wrong, is_told) in [(&[(9, 3)][..], true), (&[(7, 1)], true), (&[(9, 3)], false)] {
+        let mut viz = Viz::new(true, limits, []);
+        viz.connect(ONE);
+        viz.compile();
+        let on = GpuRasterClientMsg::On { image_bytes: 16 };
+        viz.told(Told::GpuRaster(ONE, on));
+        viz.begins(ONE);
+        viz.sends(ONE, &[(7, 1, 1)]);
+        viz.made(ONE, &[(7, 1, 1)]);
+        viz.with_images(ONE, TAB, (1, 10), &[(8, 2), (3, 1)]);
+        viz.drew_images(ONE, 10, &[(8, 2), (3, 1)]);
+        viz.lets_go(ONE, &[8]);
+        viz.did(Did::LetGoOfImages(ONE, vec![8]));
+        viz.with_images(ONE, SUBFRAME, (1, 20), &[(8, 1)]);
+        viz.drew_images(ONE, 20, &[(8, 1)]);
+        let bad = |why| Told::BadMessage(ONE, why);
+        if !is_told {
+            // The browser is ending it already.
+            viz.tiles(ONE, TAB, &[(77, 5)]);
+            viz.drew(ONE, &[5]);
+            viz.did(Did::Drop(5));
+            viz.told(bad(FrameSinkBadMessage::SharedImagesPastLimit));
+        }
+        viz.with_images(ONE, TAB, (2, 30), wrong);
+        viz.did(Did::Refuse(ONE));
+        viz.drew_images(ONE, 30, wrong);
+        if is_told {
+            viz.told(bad(FrameSinkBadMessage::GpuRaster));
+        }
+        viz.end();
+    }
+}
+
 /// Images that there is no room for, with everyone's tiles and images, or that the
-/// GPU doesn't make, are no bad message: the process draws its tiles itself from
-/// then on, and hears that those it had are gone. Their room is others' again.
+/// GPU doesn't make, are no bad message, as those that a batch draws aren't: the
+/// process draws its tiles itself from then on, and hears that those it had are gone.
+/// Their room is others' again.
 #[test]
 fn a_process_whose_images_have_no_room_draws_its_tiles_itself() {
     let limits = SharedImageLimits {
@@ -589,8 +686,14 @@ fn a_process_whose_images_have_no_room_draws_its_tiles_itself() {
         ..SharedImageLimits::default()
     };
     let not_made = (3, NOT_MADE, 1);
-    for (images, is_past) in [([(3, 5, 4)], true), ([not_made], false)] {
-        let mut viz = Viz::new(true, limits, []);
+    for (images, is_past, is_batchs) in [
+        ([(3, 5, 4)], true, false),
+        ([not_made], false, false),
+        ([(3, 20, 1)], true, true),
+    ] {
+        let dropped = is_batchs.then_some(Err(TilesNotDrawn::Dropped));
+        let results: Vec<_> = [Ok(()), Ok(())].into_iter().chain(dropped).collect();
+        let mut viz = Viz::new(true, limits, results);
         for process in [ONE, OTHER] {
             viz.connect(process);
         }
@@ -606,11 +709,18 @@ fn a_process_whose_images_have_no_room_draws_its_tiles_itself() {
         }
         viz.sends(ONE, &[(2, 5, 2)]);
         viz.made(ONE, &[(2, 5, 2)]);
-        viz.sends(ONE, &images);
-        if is_past {
+        if is_batchs {
+            let images = images.map(|(image, width, _)| (image, width));
+            viz.with_images(ONE, TAB, (2, 1), &images);
             viz.did(Did::Refuse(ONE));
+            viz.drew_images(ONE, 1, &images);
         } else {
-            viz.made(ONE, &images);
+            viz.sends(ONE, &images);
+            if is_past {
+                viz.did(Did::Refuse(ONE));
+            } else {
+                viz.made(ONE, &images);
+            }
         }
         viz.told(Told::GpuRaster(ONE, OFF));
         viz.told_of_lost([TAB, SUBFRAME]);

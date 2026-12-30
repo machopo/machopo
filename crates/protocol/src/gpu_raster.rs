@@ -59,6 +59,10 @@ pub const LAYER_SIZE: (u16, u16) = (4096, 2048);
 /// a texture (Chromium's `kNormalMaxItemsInCacheForGpu`, about as many).
 pub const MAX_IMAGES: usize = 2048;
 
+/// The most images that a batch draws itself: some times the most different
+/// patterns that a page's tile had. A tile that needs more waits for the next.
+pub const MAX_BATCH_IMAGES: usize = 64;
+
 /// How many bytes they are at most, on a machine with memory enough
 /// (`SharedImageLimits::raster_image_bytes_per_client`): apart from the tiles, as
 /// Chromium counts them (`ImageDecodeCacheUtils::GetWorkingSetBytesForImageDecode`).
@@ -103,8 +107,7 @@ pub struct ImagePixels {
 /// Rows of an image.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, MaxWireLen)]
 pub struct ImagePart {
-    /// What the batches call it: higher than any image was called before, since
-    /// the [`Begin`](GpuRasterMsg::Begin).
+    /// What the batches call it, as none that there is is called.
     pub image: u64,
     /// The whole image's.
     pub size: gfx::Size,
@@ -116,11 +119,28 @@ impl ImagePart {
     /// How many bytes its rows are, if there can be such an image, with so many.
     pub fn bytes(&self) -> Option<usize> {
         let gfx::Size { width, height } = self.size;
-        let sides = 1..=MAX_TEXTURE_SIZE;
-        let can_be = sides.contains(&width) && sides.contains(&height);
-        (can_be && (1..=height).contains(&self.rows))
+        (is_texture(self.size) && (1..=height).contains(&self.rows))
             .then(|| gfx::Size::new(width, self.rows).checked_byte_size())?
     }
+}
+
+/// Whether an image can be so large.
+fn is_texture(size: gfx::Size) -> bool {
+    let sides = 1..=MAX_TEXTURE_SIZE;
+    sides.contains(&size.width) && sides.contains(&size.height)
+}
+
+/// An image that a [`TileBatch`] draws itself, for its tiles and those of the
+/// batches after to draw with: what a pattern repeats. It is let go of as
+/// others are.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, MaxWireLen)]
+pub struct BatchImage {
+    /// As [`ImagePart::image`].
+    pub image: u64,
+    pub size: gfx::Size,
+    /// How many of the batch's tiles it comes after, where the commands count
+    /// what they draw.
+    pub after: u32,
 }
 
 /// Tiles to draw, each as a shared image, which a frame sent after shows by
@@ -130,8 +150,10 @@ impl ImagePart {
 pub struct TileBatch {
     /// Whose tiles they are.
     pub sink: FrameSinkId,
-    /// In the order the commands count them.
+    /// In the order the commands count them, with the images between.
     pub tiles: BoundedVec<BatchTile, MAX_BATCH_TILES>,
+    /// In that order too.
+    pub images: BoundedVec<BatchImage, MAX_BATCH_IMAGES>,
     /// How many words the commands are, one after another in the regions:
     /// what the last region has after them is nothing.
     pub words: u32,
@@ -208,15 +230,22 @@ impl ImagePixels {
 
 impl TileBatch {
     /// Whether every tile is one that Viz can make, no larger than any is
-    /// ([`MAX_TILE_SIZE`]), and the commands are all in the regions. What they
-    /// say is the GPU process's to check, once it has copied them.
+    /// ([`MAX_TILE_SIZE`]), the images have a place among them, and the commands
+    /// are all in the regions. What they say is the GPU process's to check, once
+    /// it has copied them.
     fn check(&self) -> Result<(), InvalidGpuRasterMsg> {
         let lens = || self.commands.iter().map(RegionBuffer::len);
         let len = lens().fold(0, usize::saturating_add);
         let words = usize::try_from(self.words).unwrap_or(usize::MAX);
+        let images = &self.images;
+        let after = |image: &BatchImage| usize::try_from(image.after).unwrap_or(usize::MAX);
+        let last = images.iter().next_back();
         if words.saturating_mul(size_of::<u32>()) <= len
             && lens().all(|len| len <= TILE_REGION_LEN)
             && self.tiles.iter().all(BatchTile::check)
+            && images.iter().all(|image| is_texture(image.size))
+            && images.iter().is_sorted_by_key(|image| image.after)
+            && last.is_none_or(|image| after(image) <= self.tiles.len())
         {
             Ok(())
         } else {
@@ -293,6 +322,7 @@ mod tests {
                 sink_id: 1,
             },
             tiles: BoundedVec::try_new((0..).zip(tiles).map(tile).collect()).unwrap(),
+            images: BoundedVec::new(),
             words,
             commands: BoundedVec::try_new(commands.iter().map(buffer).collect()).unwrap(),
         })
@@ -377,6 +407,45 @@ mod tests {
                 Err(InvalidGpuRasterMsg),
                 "{x}, {y}: {width} by {height}"
             );
+        }
+    }
+
+    /// The images that a batch draws are as large as any, each at a place among its
+    /// tiles, in order.
+    #[test]
+    fn a_batch_s_images_are_drawn_among_its_tiles() {
+        let images = |tiles: usize, images: &[(u32, u32, u32)]| {
+            let mut msg = batch(&vec![Size::new(1, 1); tiles], &[], 0);
+            let GpuRasterMsg::Draw(batch) = &mut msg else {
+                unreachable!("a batch");
+            };
+            let image = |&(width, height, after)| BatchImage {
+                image: 0,
+                size: Size::new(width, height),
+                after,
+            };
+            batch.images = BoundedVec::try_new(images.iter().map(image).collect()).unwrap();
+            msg.check()
+        };
+        let most = MAX_TEXTURE_SIZE;
+        for (tiles, right) in [
+            (0, &[(1, 1, 0), (most, most, 0)][..]),
+            (2, &[(1, 1, 0), (1, 1, 1), (1, 1, 1), (1, 1, 2)]),
+            (2, &[(1, 1, 1)]),
+        ] {
+            assert_eq!(images(tiles, right), Ok(()), "{right:?}");
+        }
+        for (tiles, wrong) in [
+            (0, &[(1, 1, 1)][..]),
+            (2, &[(1, 1, 1), (1, 1, 0)]),
+            (2, &[(1, 1, 0), (1, 1, 3)]),
+            (2, &[(1, 1, u32::MAX)]),
+            (1, &[(0, 1, 0)]),
+            (1, &[(1, 0, 0)]),
+            (1, &[(1, 1, 0), (most + 1, 1, 0)]),
+            (1, &[(1, most + 1, 0), (1, 1, 0)]),
+        ] {
+            assert_eq!(images(tiles, wrong), Err(InvalidGpuRasterMsg), "{wrong:?}");
         }
     }
 

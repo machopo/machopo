@@ -1006,6 +1006,7 @@ mod tests {
             GpuRasterMsg::Draw(crate::gpu_raster::TileBatch {
                 sink: SINK,
                 tiles: Default::default(),
+                images: Default::default(),
                 words: 0,
                 commands: crate::BoundedVec::try_new(vec![region.into()]).unwrap(),
             })

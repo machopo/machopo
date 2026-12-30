@@ -8,7 +8,7 @@ use base::SequenceNumber;
 use crossbeam_channel::Receiver;
 use gfx::{Rect, Size};
 use ipc::TimeTicks;
-use protocol::gpu_raster::ImagePart;
+use protocol::gpu_raster::{BatchImage, ImagePart};
 use protocol::viz::{
     AggregatedHitTestRegion, ChildProcessId, CompositorFrame, CompositorFrameSinkClientMsg,
     CopyOutputRequestId, CopyOutputResult, DecodedPictureId, FrameSinkBadMessage, FrameSinkClient,
@@ -67,6 +67,9 @@ pub enum BeforeTiles {
 pub struct Tiles<'a> {
     pub process: ChildProcessId,
     pub tiles: &'a [TileToDraw<'a>],
+    /// What the commands draw between them, for these and later ones to be
+    /// drawn with: [`BeforeTiles::LetGoOfImages`] lets go of them too.
+    pub images: &'a [BatchImage],
     /// How many words the commands are, in the buffers one after another.
     pub words: u32,
     pub commands: Vec<SharedBuffer>,
@@ -823,7 +826,8 @@ impl DisplayCore {
 
     /// Counts what `what` does to the images that `process`'s tiles are drawn
     /// with: whether it is for the GPU to do. It isn't where it builds on
-    /// something that isn't there any more.
+    /// something that isn't there any more. Once refused, there are none, and
+    /// the GPU is to draw nothing for it.
     pub(crate) fn before_tiles(
         &mut self,
         process: ChildProcessId,
@@ -834,26 +838,43 @@ impl DisplayCore {
                 self.lose_raster_images(process);
                 let none = RasterImages::default();
                 self.usage.raster_images.insert(process, none);
-                return Ok(true);
+                Ok(true)
             }
             BeforeTiles::LetGo | BeforeTiles::Refuse | BeforeTiles::Remove => {
                 self.lose_raster_images(process);
-                return Ok(true);
+                Ok(true)
             }
-            BeforeTiles::LetGoOfImages(_) | BeforeTiles::Images { .. } => {}
+            BeforeTiles::LetGoOfImages(gone) => {
+                self.count_raster_images(process, |images, _, _| images.let_go(gone))
+            }
+            BeforeTiles::Images { parts, .. } => self
+                .count_raster_images(process, |images, most, room| images.take(parts, most, room)),
         }
+    }
+
+    /// As [`before_tiles`](Self::before_tiles), of `images` that a batch of its
+    /// tiles draws itself.
+    pub(crate) fn draw_raster_images(
+        &mut self,
+        process: ChildProcessId,
+        images: &[BatchImage],
+    ) -> Result<bool, ImagesRefused> {
+        self.count_raster_images(process, |all, most, room| all.draw(images, most, room))
+    }
+
+    /// Has `count` count, with how many bytes the process's may be and how many
+    /// there is room for.
+    fn count_raster_images(
+        &mut self,
+        process: ChildProcessId,
+        count: impl FnOnce(&mut RasterImages, u64, u64) -> Result<(), ImagesRefused>,
+    ) -> Result<bool, ImagesRefused> {
         let room = self.limits.bytes.saturating_sub(self.usage.bytes);
         let Some(images) = self.usage.raster_images.get_mut(&process) else {
             return Ok(false);
         };
         let had = images.bytes();
-        let done = match what {
-            BeforeTiles::LetGoOfImages(gone) => images.let_go(gone),
-            BeforeTiles::Images { parts, .. } => {
-                images.take(parts, self.limits.raster_image_bytes_per_client, room)
-            }
-            _ => Ok(()),
-        };
+        let done = count(images, self.limits.raster_image_bytes_per_client, room);
         let others = self.usage.bytes.saturating_sub(had);
         self.usage.bytes = others.saturating_add(images.bytes());
         let Err(refused) = done else {
@@ -875,13 +896,15 @@ impl DisplayCore {
                     why,
                     "viz: a process's tiles' images: a bad message"
                 );
-                // Told already, the browser is ending it.
-                if !self.usage.tell_bad_message(process) {
-                    return Ok(false);
-                }
             }
         }
         Err(refused)
+    }
+
+    /// Whether the browser is to be told of a bad message of `process`'s: told
+    /// already, it is ending it.
+    pub(crate) fn tell_bad_message(&mut self, process: ChildProcessId) -> bool {
+        self.usage.tell_bad_message(process)
     }
 
     /// The images that `process`'s tiles are drawn with are gone, and none

@@ -50,7 +50,7 @@ class ReadingTests(unittest.TestCase):
             "\x1b[2m2026-10-18T10:00:00.500000Z\x1b[0m \x1b[34mDEBUG\x1b[0m Compositor compositor::layer_tree_host_impl: "
             "prepared tiles rastered=180 solid=171 skipped=3 kept=2985",
             "2026-10-18T10:00:01.000000Z DEBUG Compositor compositor::layer_tree_host_impl: "
-            "prepared tiles rastered=20 solid=5 skipped=40 kept=10 gpu=12 patterns=2",
+            "prepared tiles rastered=20 solid=5 skipped=40 kept=10 gpu=12",
             "2026-10-18T10:00:01.000000Z  INFO main browser: something else",
             "2026-10-18T10:00:03.000000Z DEBUG Compositor compositor::layer_tree_host_impl: "
             "prepared tiles rastered=7 solid=7 kept=0",
@@ -60,7 +60,7 @@ class ReadingTests(unittest.TestCase):
         none = dict.fromkeys(raster.COUNTS, 0)
         # What the log didn't say yet is 0.
         self.assertEqual(raster.tiles_in_log(log, (start, start + 2)),
-                         {**none, "rastered": 200, "solid": 176, "skipped": 43, "gpu": 12, "patterns": 2})
+                         {**none, "rastered": 200, "solid": 176, "skipped": 43, "gpu": 12})
         self.assertEqual(raster.tiles_in_log(log, (start + 2.5, start + 4)), {**none, "rastered": 7, "solid": 7})
 
     def test_the_logs_frames_on_their_way_to_the_screen(self):
@@ -220,7 +220,7 @@ class ReadingTests(unittest.TestCase):
                        "frames": {"to_viz": {"count": 4, "median_ms": 0.05, "p95_ms": 0.2, "max_ms": 0.2},
                                   "to_screen": {"count": 4, "median_ms": 1.2, "p95_ms": 2.5, "max_ms": 2.5}},
                        "cpu_ms": {"Compositor": 5.5, "CrGpuMain": 2.25, "renderer": 7.0, "gpu": 3.0},
-                       "tiles": {"rastered": 8, "solid": 6, "skipped": 12, "gpu": 4, "patterns": 1, "on_gpu": 3}},
+                       "tiles": {"rastered": 8, "solid": 6, "skipped": 12, "gpu": 4, "on_gpu": 3}},
             "resize": {"prepare_tiles": {"count": 0, "total_ms": 0, "max_ms": 0},
                        "raster": {"count": 0, "total_ms": 0, "max_ms": 0},
                        "main_frames": {"count": 0, "total_ms": 0, "max_ms": 0},
@@ -272,10 +272,10 @@ class ReadingTests(unittest.TestCase):
         self.assertIn("| page | resize | 0.0 |  | 0 | 0 | 0.0 | 0.0 | 0.0 | 0.0 |", text)
         self.assertNotIn("CPU time in the phase", untold)
         # The parts of the raster, of `PrepareTiles`; the tiles, of those rastered.
-        self.assertIn("| page | scroll | 5.0 (50%) | 2.0 (20%) | 0.5 (5%) | 1.0 (10%) (0.6, 0.3) | 4 (50%) | 1 (12%) |",
+        self.assertIn("| page | scroll | 5.0 (50%) | 2.0 (20%) | 0.5 (5%) | 1.0 (10%) (0.6, 0.3) | 4 (50%) |",
                       text)
         # A run from before the parts were told has none.
-        self.assertIn("| page | resize | 0 | 0 | 0 | 0 (0, 0) | 0 | 0 |", text)
+        self.assertIn("| page | resize | 0 | 0 | 0 | 0 (0, 0) | 0 |", text)
 
     def test_several_runs_as_one(self):
         def run(total, count, solid):

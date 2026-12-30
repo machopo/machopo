@@ -517,6 +517,8 @@ renderer 那一側三種螢幕都是 0.14 到 0.17，和 tile 多大無關。GPU
 
 漸層的背景很多，但在這 8 個網站上都只出現一次，那種本來就直接畫。
 
+CPU 畫一塊要多久：20×20 的 4 到 14 µs，1200×680 的 829 µs。
+
 ## 參考資料
 
 - [Chromium 的 OOP-R 設計簡報](https://docs.google.com/presentation/d/1eOjb7CIbXAj3AXGjgWC_RnEY-qUe5ZMc8jfFXE-WPoE/htmlpresent)

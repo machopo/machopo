@@ -17,14 +17,14 @@ use gfx::Size;
 use protocol::control_channel::SendError;
 use protocol::frame_sink_channel::TILE_REGION_LEN;
 use protocol::gpu_raster::{
-    BatchTile, GLYPH_PAGE_SIDE, GLYPH_PAGES, GpuRasterClientMsg, GpuRasterMsg, ImagePart,
-    ImagePixels, LAYER_SIZE, LAYER_TEXTURES, MAX_BATCH_BYTES, MAX_BATCH_COMMANDS,
-    MAX_BATCH_REGIONS, MAX_BATCH_TILES, MAX_IMAGE_PARTS, MAX_IMAGES, TileBatch,
+    BatchImage, BatchTile, GLYPH_PAGE_SIDE, GLYPH_PAGES, GpuRasterClientMsg, GpuRasterMsg,
+    ImagePart, ImagePixels, LAYER_SIZE, LAYER_TEXTURES, MAX_BATCH_BYTES, MAX_BATCH_COMMANDS,
+    MAX_BATCH_IMAGES, MAX_BATCH_REGIONS, MAX_BATCH_TILES, MAX_IMAGE_PARTS, MAX_IMAGES, TileBatch,
 };
 use protocol::viz::{FrameSinkId, MAX_TEXTURE_SIZE, NoRegion};
 use protocol::{BoundedVec, RegionBuffer, SharedBufferWriter};
 use raster::{
-    CpuOnly, GpuRasterLimits, ImageChanges, ImageDecodeRequest, NewImage, NotRecorded,
+    DrawnImage, GpuRasterLimits, ImageChanges, ImageDecodeRequest, NewImage, NotRecorded,
     PlaybackOptions, RasterCache, TileRecorder,
 };
 
@@ -57,6 +57,7 @@ fn limits(image_bytes: usize) -> GpuRasterLimits {
         batch_bytes: MAX_BATCH_BYTES,
         image_bytes,
         images: MAX_IMAGES,
+        batch_images: MAX_BATCH_IMAGES,
     }
 }
 
@@ -144,8 +145,8 @@ struct RecordedTile {
     /// Which of the jobs it is.
     index: usize,
     tile: BatchTile,
-    /// What of it only the CPU draws, and the images left out of it.
-    cpu_only: CpuOnly,
+    /// Whether only the CPU draws it, and the images left out of it.
+    cpu_only: bool,
     skipped: Vec<ImageDecodeRequest>,
 }
 
@@ -306,7 +307,7 @@ impl GpuRaster {
                 Ok(skipped) => recorded.push(RecordedTile {
                     index,
                     tile: batch_tile(images, raster::playback_size(&job.params), job.part),
-                    cpu_only: CpuOnly::default(),
+                    cpu_only: false,
                     skipped,
                 }),
                 // One that no batch has room for is the CPU's too.
@@ -458,7 +459,7 @@ impl GpuRaster {
             return Ok(());
         };
         self.words.clear();
-        let ImageChanges { gone, new } = recording.recorder.finish(&mut self.words);
+        let ImageChanges { gone, new, drawn } = recording.recorder.finish(&mut self.words);
         if !std::mem::replace(&mut recording.begun, true) {
             self.send(GpuRasterMsg::Begin)?;
         }
@@ -470,9 +471,16 @@ impl GpuRaster {
         let link = self.link.as_ref().ok_or(NotSent::Gone)?;
         let commands = link.regions(&self.words)?;
         let words = u32::try_from(self.words.len());
+        let image = |&DrawnImage { id, size, after }: &_| BatchImage {
+            image: id,
+            size,
+            after,
+        };
+        let drawn = drawn.iter().map(image).collect();
         self.send(GpuRasterMsg::Draw(TileBatch {
             sink,
             tiles: BoundedVec::try_new(tiles).expect("no more than a batch has"),
+            images: BoundedVec::try_new(drawn).expect("no more than a batch draws"),
             words: words.expect("a recorder's batch is no longer than its limit"),
             commands,
         }))

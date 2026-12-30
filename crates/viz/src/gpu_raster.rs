@@ -19,8 +19,8 @@ use crossbeam_channel::Receiver;
 use protocol::SharedBuffer;
 use protocol::gpu_channel::GpuRasterDrivers;
 use protocol::gpu_raster::{
-    GLYPH_PAGE_SIDE, GLYPH_PAGES, ImagePart, LAYER_SIZE, LAYER_TEXTURES, MAX_BATCH_BYTES,
-    MAX_BATCH_COMMANDS,
+    BatchImage, GLYPH_PAGE_SIDE, GLYPH_PAGES, ImagePart, LAYER_SIZE, LAYER_TEXTURES,
+    MAX_BATCH_BYTES, MAX_BATCH_COMMANDS,
 };
 use protocol::viz::ChildProcessId;
 use vello_gpu::remote::{BatchLimits, PlayError, Player, PlayerPrograms};
@@ -243,6 +243,7 @@ impl GpuRaster {
         let Tiles {
             process,
             tiles,
+            images,
             words,
             commands,
         } = tiles;
@@ -260,7 +261,7 @@ impl GpuRaster {
         // The renderer writes its next into them.
         drop(commands);
         let drawn = if copied {
-            client.draw(gpu, programs, &self.words, tiles)
+            client.draw(gpu, programs, &self.words, tiles, images)
         } else {
             Err(TilesNotDrawn::Invalid)
         };
@@ -387,13 +388,43 @@ impl Drawn {
         }
     }
 
-    /// Has the GPU draw what `words` say as `tiles`.
+    /// What the commands draw on, as they count it: `tiles` and, each before the
+    /// tile that comes after it, `images`. These are there to draw with from now
+    /// on, which is no matter to what comes before them: no pass draws with what
+    /// it draws on, by wgpu's checks, and one that has yet to be drawn is empty.
+    fn views(
+        &mut self,
+        gpu: &GpuContext,
+        tiles: &[UploadedResource],
+        images: &[BatchImage],
+    ) -> Vec<wgpu::TextureView> {
+        let mut views = Vec::with_capacity(tiles.len().saturating_add(images.len()));
+        let mut images = images.iter().peekable();
+        let mut add_until = |views: &mut Vec<_>, tile: u32| {
+            while let Some(image) = images.next_if(|image| image.after <= tile) {
+                let texture = gpu.drawn_image(image.size);
+                let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+                self.images.insert(TextureId(image.image), view.clone());
+                views.push(view);
+            }
+        };
+        for (tile, drawn) in (0..).zip(tiles) {
+            add_until(&mut views, tile);
+            views.push(drawn.view.clone());
+        }
+        add_until(&mut views, u32::MAX);
+        views
+    }
+
+    /// Has the GPU draw what `words` say as `tiles`, and as `images`, which Viz
+    /// has let in.
     fn draw(
         &mut self,
         gpu: &GpuContext,
         programs: &PlayerPrograms,
         words: &[u32],
         tiles: &[TileToDraw<'_>],
+        images: &[BatchImage],
     ) -> Result<Vec<Option<SharedImageHandle>>, TilesNotDrawn> {
         if !tiles.iter().all(|tile| is_of_a_tile(gpu, tile)) {
             tracing::warn!("viz: a part of what isn't such a tile");
@@ -408,7 +439,7 @@ impl Drawn {
                 )
             };
             let drawn: Vec<_> = tiles.iter().map(drawn_on).collect();
-            let views: Vec<_> = drawn.iter().map(|drawn| drawn.view.clone()).collect();
+            let views = self.views(gpu, &drawn, images);
             let mut encoder = gpu
                 .device
                 .create_command_encoder(&wgpu::CommandEncoderDescriptor {

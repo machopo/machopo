@@ -14,7 +14,8 @@ use protocol::bounded::{MAX_MESSAGE_WIRE_LEN, ROUTED_ENVELOPE_MAX_LEN, WireBudge
 use protocol::broadcast_channel::{BroadcastChannelEvent, BroadcastChannelHostRequest};
 use protocol::gpu_channel::{GpuInit, ToClient, ToGpu, VSyncTick};
 use protocol::gpu_raster::{
-    BatchTile, GpuRasterClientMsg, GpuRasterMsg, MAX_BATCH_TILES, MAX_IMAGES, TileBatch, TilePart,
+    BatchImage, BatchTile, GpuRasterClientMsg, GpuRasterMsg, MAX_BATCH_IMAGES, MAX_BATCH_TILES,
+    MAX_IMAGES, TileBatch, TilePart,
 };
 use protocol::indexed_db::{
     BoundedIdbDatabases, BoundedIdbMetadata, BoundedIdbName, BoundedIdbOp, BoundedIdbOpResult,
@@ -479,6 +480,12 @@ fn what_a_renderers_tiles_are_drawn_with_round_trips() {
             },
         ])
         .unwrap(),
+        images: BoundedVec::try_new(vec![BatchImage {
+            image: u64::MAX,
+            size: gfx::Size::new(5, 9),
+            after: 1,
+        }])
+        .unwrap(),
         words: 7,
         // Those go in regions, which only a channel has.
         commands: Default::default(),
@@ -488,6 +495,7 @@ fn what_a_renderers_tiles_are_drawn_with_round_trips() {
     };
     assert_eq!((came.sink, came.words), (batch.sink, batch.words));
     assert_eq!(came.tiles, batch.tiles);
+    assert_eq!(came.images, batch.images);
     let gone = BoundedVec::try_new(vec![3, u64::MAX]).unwrap();
     let GpuRasterMsg::LetGoOfImages(came) = round_trip(&GpuRasterMsg::LetGoOfImages(gone.clone()))
     else {
@@ -520,12 +528,22 @@ fn what_a_renderers_tiles_are_drawn_with_round_trips() {
         LetGoOfImages(Vec<u64>),
         #[expect(dead_code, reason = "so that the next has its number")]
         Images,
-        Draw((FrameSinkId, Vec<BatchTile>, u32, Vec<Vec<u8>>)),
+        Draw(
+            (
+                FrameSinkId,
+                Vec<BatchTile>,
+                Vec<BatchImage>,
+                u32,
+                Vec<Vec<u8>>,
+            ),
+        ),
     }
     for (extra, is_taken) in [(0, true), (1, false)] {
         let tiles = vec![batch.tiles[0]; MAX_BATCH_TILES + extra];
+        let images = vec![batch.images[0]; MAX_BATCH_IMAGES + extra];
         for msg in [
-            Unchecked::Draw((batch.sink, tiles, 0, Vec::new())),
+            Unchecked::Draw((batch.sink, tiles, Vec::new(), 0, Vec::new())),
+            Unchecked::Draw((batch.sink, Vec::new(), images, 0, Vec::new())),
             Unchecked::LetGoOfImages(vec![7; MAX_IMAGES + extra]),
         ] {
             let taken = decode::<GpuRasterMsg>(&encode(&msg));
