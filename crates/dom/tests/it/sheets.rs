@@ -9,7 +9,7 @@
 
 use std::sync::Arc;
 
-use css::{ImportedSheet, StyleSheetContents};
+use css::{ImportPlace, ImportedSheet, StyleSheetContents};
 use dom::{
     CssStyleSheet, Cx, Dom, NodeRef, QualName, RuleParent, Rules, ShadowRootInit, ShadowRootMode,
     SlotAssignmentMode, StyleFlags,
@@ -299,7 +299,7 @@ fn loaded(css: &str) -> ImportedSheet {
 fn import<'gc>(cx: &Cx<'_, 'gc>, sheet: Gc<'gc, CssStyleSheet>, index: usize, css: &str) -> bool {
     let rules = cx.style_sheet_contents(sheet).rules();
     let prelude = rules[index].as_import().unwrap().prelude.clone();
-    cx.set_imported_sheet(sheet, &prelude, &loaded(css))
+    cx.set_imported_sheet(sheet, &ImportPlace::new(&[prelude]), &loaded(css))
 }
 
 /// The rules of the sheet an `@import` of `sheet`'s imported, as style sees
@@ -359,7 +359,8 @@ fn an_imported_sheet_is_in_the_contents_of_the_one_that_imports_it() {
         let edited = cx.style_sheet_contents(imported).delete_rule(0).unwrap();
         cx.css_rule_deleted(RuleParent::Sheet(imported), Rules::Sheet(edited), 0);
         assert!(!changed(cx));
-        assert!(!cx.set_imported_sheet(sheet, &prelude, &loaded("")));
+        let place = ImportPlace::new(&[prelude]);
+        assert!(!cx.set_imported_sheet(sheet, &place, &loaded("")));
         assert_eq!(cx.css_rule(rule).as_import().unwrap().rules().len(), 2);
     }
     let mut dom = Dom::new();
@@ -378,9 +379,11 @@ fn a_font_face_rule_is_replaced_in_an_imported_sheet() {
         let object = |index| cx.rule_at(RuleParent::Sheet(sheet), index).unwrap();
         let outer = cx.imported_sheet(object(0)).unwrap();
         let nested = cx.rule_at(RuleParent::Sheet(outer), 0).unwrap();
-        let prelude = cx.css_rule(nested).as_import().unwrap().prelude.clone();
+        let place = ImportPlace::new(
+            &[object(0), nested].map(|rule| cx.css_rule(rule).as_import().unwrap().prelude.clone()),
+        );
         let css = ".b {} @media all { @font-face { font-family: f; src: url(f.ttf) } }";
-        assert!(cx.set_imported_sheet(sheet, &prelude, &loaded(css)));
+        assert!(cx.set_imported_sheet(sheet, &place, &loaded(css)));
 
         let inner = cx.imported_sheet(nested).unwrap();
         let media = cx.rule_at(RuleParent::Sheet(inner), 1).unwrap();

@@ -1029,6 +1029,14 @@ pub struct ResponseHead {
     pub encoded_headers_length: u64,
     /// Whether the HTTP cache answered it, and how.
     pub cache_state: CacheState,
+    /// Until when who has it may use it again without asking its server, in
+    /// microseconds since the Unix epoch: long past for one to ask about
+    /// each time; none for one not to be kept (`Cache-Control: no-store`)
+    /// or that a server never gave. Told rather than left to who has it,
+    /// as Chromium's renderer finds it out of the headers again: one place
+    /// knows the rules, and `headers` may have been filtered (a CORS
+    /// response's has no `Age` or `Vary`).
+    pub fresh_until: Option<i64>,
     /// Whether every server on its way let the initiator's origin know its
     /// times and sizes (Fetch's "TAO check"; `URLResponseHead::
     /// timing_allow_passed`): who gives them to a page hides them unless it

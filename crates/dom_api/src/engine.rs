@@ -222,6 +222,15 @@ pub trait LoadSink {
         let _ = (frame, document, url, cors, request_origin, origin);
         None
     }
+
+    /// Whether DevTools has the cache disabled: a sheet its document loaded
+    /// is asked for again then (Blink's `InspectorNetworkAgent::
+    /// PrepareRequest`), but for one of the document's initial load. Not by
+    /// default.
+    fn cache_disabled(&self) -> bool {
+        false
+    }
+
     /// `url` made a blob URL for `data` in `frame`'s realm
     /// (`URL.createObjectURL`), whose document's loader is `loader`
     /// (`Cx::document_loader`): the browser takes the URL through it.
@@ -2604,9 +2613,10 @@ pub trait ScriptEngine: ParserHost {
         let _ = (area, key, value, acked_pending);
     }
 
-    /// Evicts loaded entries in the DOM's list of available images for `origin`
-    /// (invoked on `Clear-Site-Data: "cache"` / `"*"`).
-    fn clear_loaded_images_for_origin(&mut self, origin: &url::Origin) {
+    /// Evicts loaded entries in the DOM's list of available images for `origin`,
+    /// and the sheets of it that documents keep (invoked on
+    /// `Clear-Site-Data: "cache"` / `"*"`).
+    fn clear_loaded_for_origin(&mut self, origin: &url::Origin) {
         let _ = origin;
     }
 

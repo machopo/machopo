@@ -640,6 +640,7 @@ impl Transaction<'_> {
             remote_address: response.remote_address,
             encoded_headers_length: response.encoded_headers_length,
             cache_state: CacheState::NotCached,
+            fresh_until: None,
             ..from_cache(
                 head,
                 HttpBody::stored(url.clone(), StoredBody::from([]), None),
@@ -828,6 +829,12 @@ fn answer_head(entry: &Entry) -> StoredResponse {
 fn from_cache(head: StoredResponse, body: HttpBody) -> RawResponse {
     let body_length = body.wire_length().unwrap_or(0);
     RawResponse {
+        fresh_until: headers::fresh_until(
+            head.status,
+            &head.headers,
+            head.request_time,
+            head.response_time,
+        ),
         status: head.status,
         status_text: head.status_text,
         body,
@@ -863,6 +870,7 @@ mod tests {
             protocol: "http/1.1",
             encoded_headers_length: 0,
             cache_state: CacheState::NotCached,
+            fresh_until: None,
         };
         Received {
             response,

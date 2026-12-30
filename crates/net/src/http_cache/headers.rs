@@ -347,6 +347,34 @@ pub(crate) fn requires_validation(
     Validation::Synchronous
 }
 
+/// Until when who has the response may use it again without asking its
+/// server, asked for at `request_time` and received at `response_time`
+/// (`ResponseHead::fresh_until`; Blink's `Resource::FreshnessLifetime` and
+/// `MustReloadDueToVaryHeader`, which find it out of the headers again):
+/// long past if it is stale as it came or is never the same (`Vary: *`);
+/// `None` if it isn't to be kept at all.
+pub(crate) fn fresh_until(
+    status: u16,
+    headers: &[(String, String)],
+    request_time: Time,
+    response_time: Time,
+) -> Option<Time> {
+    if !is_storable(headers) {
+        return None;
+    }
+    let freshness = freshness_lifetimes(status, headers, response_time).freshness;
+    let left = freshness.saturating_sub(current_age(
+        headers,
+        request_time,
+        response_time,
+        response_time,
+    ));
+    if left <= 0 || has_value(headers, "vary", "*") {
+        return Some(Time::MIN);
+    }
+    Some(response_time.saturating_add_micros(left))
+}
+
 /// Whether the response may be stored at all
 /// (`UpdateAndReportCacheability`): anything but `Cache-Control:
 /// no-store`. Whether it can be used again is then up to its freshness.
@@ -514,6 +542,32 @@ mod tests {
     fn names_match_ignoring_case() {
         let h = headers(&[("pragma", "No-Cache")]);
         assert!(has_value(&h, "Pragma", "no-cache"));
+    }
+
+    #[test]
+    fn a_response_says_until_when_it_may_be_used_again() {
+        let now = at("Tue, 24 Nov 2026 00:00:00 GMT");
+        let of = |lines: &[(&str, &str)]| {
+            let asked = now.saturating_add_seconds(-5);
+            fresh_until(200, &headers(lines), asked, now)
+        };
+        let max_age = ("cache-control", "max-age=60");
+        // As old as its answer took to come, and as whoever kept it says.
+        assert_eq!(of(&[max_age]), Some(now.saturating_add_seconds(55)));
+        assert_eq!(
+            of(&[max_age, ("age", "20")]),
+            Some(now.saturating_add_seconds(35))
+        );
+        for stale in [
+            &[max_age, ("age", "55")][..],
+            &[("cache-control", "max-age=60, no-cache")],
+            &[max_age, ("vary", "Accept, *")],
+            &[],
+        ] {
+            assert_eq!(of(stale), Some(Time::MIN), "{stale:?}");
+        }
+        assert!(of(&[max_age, ("vary", "Accept")]) > Some(now));
+        assert_eq!(of(&[("cache-control", "max-age=60, no-store")]), None);
     }
 
     #[test]

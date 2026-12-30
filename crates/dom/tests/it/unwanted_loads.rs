@@ -318,6 +318,7 @@ fn sheet<'gc>(cx: &Cx<'_, 'gc>, body: NodeRef<'gc>, request_id: u64) -> NodeRef<
             blocks_scripts: true,
             metadata: Default::default(),
             integrity: String::new(),
+            request: None,
         },
     );
     link
@@ -403,4 +404,45 @@ fn the_sheets_and_scripts_of_a_discarded_document_are_unwanted() {
     assert!(dom.sent_script(2).is_none());
     assert_eq!(dom.scripts_fetching_for_testing(), 0, "no response comes");
     assert_eq!(dom.sent_sheets_of(id), 0);
+}
+
+/// A request that several sheets wait for goes on while one wants it: one
+/// taken out blocks nothing any more, asks again if put back, and gets
+/// nothing as the response comes. With none left it is cancelled.
+#[test]
+fn a_sheets_request_goes_on_while_another_waits_for_it() {
+    let mut dom = Dom::new();
+    dom.mutate(|cx| {
+        let body = page(cx);
+        let document = cx.document_of(body);
+        let (first, second) = (sheet(cx, body, 1), sheet(cx, body, 1));
+        assert!(unwanted(cx).is_empty());
+        cx.remove(first);
+        let taken = UnwantedLoads {
+            requests: vec![],
+            scripts_unblocked: true,
+        };
+        assert_eq!(cx.take_unwanted_loads(|_| true), taken);
+        assert!(!cx.sheet_requested(first), "asks again if put back");
+        assert!(cx.sheet_requested(second));
+        assert!(cx.has_load_requests(document));
+        assert!(cx.sheets_block_scripts(document), "the second does");
+
+        // One of another's that waits is left as it is.
+        cx.remove(second);
+        assert!(cx.take_unwanted_loads(|_| false).requests.is_empty());
+        assert!(cx.sheet_requested(second));
+        cx.append_child(body, second).unwrap();
+        let waiting = cx.take_sent_sheets(1);
+        assert_eq!(waiting.len(), 1);
+        assert_eq!(waiting[0].0.owner, cx.node_id(second));
+
+        let both = [sheet(cx, body, 2), sheet(cx, body, 2)];
+        for link in both {
+            cx.remove(link);
+        }
+        assert_eq!(unwanted(cx), [2]);
+        assert!(!cx.has_load_requests(document));
+        assert!(!cx.render_blocking_sheet_loading(document));
+    });
 }

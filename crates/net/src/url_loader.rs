@@ -1097,6 +1097,7 @@ fn synthetic_hsts_redirect(original: &Url, upgraded: &Url) -> RawResponse {
         protocol: "",
         encoded_headers_length: 0,
         cache_state: CacheState::NotCached,
+        fresh_until: None,
     }
 }
 
@@ -1613,6 +1614,15 @@ fn split(
         protocol: raw.protocol.to_owned(),
         encoded_headers_length: raw.encoded_headers_length,
         cache_state: raw.cache_state,
+        // Each redirect's would have to be fresh too: asked for again, it is
+        // the HTTP cache that knows.
+        fresh_until: raw.fresh_until.map(|until| {
+            if redirected {
+                i64::MIN
+            } else {
+                until.unix_micros()
+            }
+        }),
         // By CORS, for a request with an initiator (`Cors::apply_tainting`).
         timing_allow_passed: false,
         effective_referrer,
@@ -1638,6 +1648,7 @@ mod tests {
             protocol: "http/1.1",
             encoded_headers_length: 0,
             cache_state: CacheState::NotCached,
+            fresh_until: None,
         }
     }
 

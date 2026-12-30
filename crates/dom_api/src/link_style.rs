@@ -11,7 +11,9 @@
 //! imports others comes (`document_loader`'s `sheet_fetched`).
 
 use css::media::MediaQueryList;
-use dom::{Cx, Dom, NodeId, NodeRef, NodeRoot, ScriptCors, SentImport, SentSheet, SheetOwner};
+use dom::{
+    Cx, Dom, NodeId, NodeRef, NodeRoot, ScriptCors, SentImport, SentSheet, SheetOwner, SheetRequest,
+};
 
 use crate::{DevToolsFrameToken, FrameId, FrameLayout, LoadSink};
 
@@ -55,8 +57,11 @@ struct LinkSource {
 /// media, as nothing on screen is its (Blink's `critical_style`): pages load
 /// sheets late by `media=print` and an `onload` that changes it. Each delays
 /// its `load`. An `href` that
-/// doesn't parse sends nothing: the DOM notes it failed. An element with
-/// nothing to wait for after all has its `load` or `error` queued.
+/// doesn't parse sends nothing: the DOM notes it failed. Nor does one that
+/// the document has loaded, if that does for it (`Cx::loaded_sheet`): the
+/// element has it at once, and what that imports is asked for too. An
+/// element with nothing to wait for after all has its `load` or `error`
+/// queued.
 pub fn send_sheet_fetches(
     dom: &mut Dom,
     layout: Option<&mut dyn FrameLayout>,
@@ -69,35 +74,40 @@ pub fn send_sheet_fetches(
     if !dom.read(|cx| cx.has_sheets_to_load(document.get(cx.gc))) {
         return;
     }
-    let (owners, sheets, document_id) = dom.mutate(|cx| {
-        let document = document.get(cx.gc);
-        let owners = cx.take_sheets_to_load(document);
-        let mut sheets = Vec::new();
-        for owner in &owners {
-            sheets_of(cx, document, *owner, &mut sheets);
-        }
-        let owners: Vec<NodeRoot> = owners
-            .into_iter()
-            .map(|owner| cx.root(owner.node))
-            .collect();
-        (owners, sheets, cx.node_id(document))
-    });
+    let document_id = dom.read(|cx| cx.node_id(document.get(cx.gc)));
     let environment = layout.and_then(|layout| layout.media_environment(document_id));
-    for sheet in sheets {
-        let critical = !sheet.blocks_nothing
-            && environment.as_ref().is_none_or(|environment| {
-                sheet.media.iter().all(|media| media.matches(environment))
-            });
-        send(
-            dom,
-            sink,
-            frame,
-            token,
-            document,
-            document_id,
-            sheet,
-            critical,
-        );
+    let mut owners: Vec<NodeRoot> = Vec::new();
+    // Those that have one loaded already may have what that imports to ask
+    // for, `css::MAX_IMPORT_DEPTH` deep at most.
+    loop {
+        let sheets = dom.mutate(|cx| {
+            let document = document.get(cx.gc);
+            let mut sheets = Vec::new();
+            for owner in cx.take_sheets_to_load(document) {
+                sheets_of(cx, document, owner, &mut sheets);
+                owners.push(cx.root(owner.node));
+            }
+            sheets
+        });
+        if sheets.is_empty() {
+            break;
+        }
+        for sheet in sheets {
+            let critical = !sheet.blocks_nothing
+                && environment.as_ref().is_none_or(|environment| {
+                    sheet.media.iter().all(|media| media.matches(environment))
+                });
+            send(
+                dom,
+                sink,
+                frame,
+                token,
+                document,
+                document_id,
+                sheet,
+                critical,
+            );
+        }
     }
     dom.mutate(|cx| {
         for owner in &owners {
@@ -164,7 +174,9 @@ fn sheets_of<'gc>(
 }
 
 /// Asks for `sheet`, of `document` (`document_id`), and has the DOM note its
-/// request, or that it failed. One not `critical` blocks nothing.
+/// request, or that it failed: one still on its way that does for it too, if
+/// there is one. Or gives it the one that the document loaded before, if
+/// that does. One not `critical` blocks nothing.
 #[expect(
     clippy::too_many_arguments,
     reason = "`send_sheet_fetches`'s body for one sheet"
@@ -252,7 +264,7 @@ fn send(
         Source::Link(link) => (link.cors, link.nonce, link.integrity, None),
         Source::Import(import) => {
             let import = SentImport {
-                prelude: import.prelude,
+                place: import.place,
                 charset: import.context.and_then(|context| context.charset),
             };
             (None, String::new(), String::new(), Some(import))
@@ -287,41 +299,90 @@ fn send(
         };
         (prepared.url, refusal)
     });
-    let sent = match refusal {
-        None => sink.start_sheet_fetch(
-            frame,
-            document_id,
-            &effective_url,
-            cors,
-            request_origin.as_deref(),
-            &origin,
-        ),
-        Some(reason) => {
-            sink.refuse_subresource(frame, document_id, &effective_url, reason, &origin)
-        }
+    let request = refusal.is_none().then(|| SheetRequest {
+        cors,
+        encoding: import
+            .as_ref()
+            .and_then(|import: &SentImport| import.charset)
+            .unwrap_or_else(|| {
+                dom.read(|cx| cx.document_encoding(document.get(cx.gc)))
+                    .name()
+            }),
+        upgrade_if_insecure: origin.upgrade_if_insecure,
+        timed: origin.resource_initiator.is_some(),
+    });
+    let sent = SentSheet {
+        owner: sheet.id,
+        import,
+        document: document_id,
+        url: effective_url,
+        blocks_render,
+        blocks_scripts,
+        metadata,
+        integrity,
+        request,
+    };
+    // After its policies were asked: what the document may have had once it
+    // may have no more.
+    let loaded = dom.mutate(|cx| {
+        // With DevTools' cache disabled none is fresh.
+        let now = if sink.cache_disabled() {
+            i64::MAX
+        } else {
+            unix_micros(std::time::SystemTime::now())
+        };
+        cx.loaded_sheet(document.get(cx.gc), &sent, now)
+    });
+    if let Some(contents) = loaded {
+        dom.mutate(|cx| {
+            let owner = sheet.owner.get(cx.gc);
+            if let Some(import) = &sent.import {
+                let imported = css::ImportedSheet::Loaded(contents);
+                cx.import_came(owner, &import.place, &imported);
+            } else {
+                let origin_clean = contents
+                    .url_context()
+                    .is_none_or(|context| context.origin_clean);
+                cx.set_link_sheet(owner, contents, &sent.url, origin_clean);
+                // Its `load` once what it imports, if anything, has come.
+                cx.set_imports_loading(owner, true);
+            }
+            if sent.blocks_render {
+                cx.imports_block_render(owner);
+            }
+        });
+        return;
+    }
+    let request_id = match refusal {
+        None => dom.read(|cx| cx.sheet_on_its_way(&sent)).or_else(|| {
+            sink.start_sheet_fetch(
+                frame,
+                document_id,
+                &sent.url,
+                cors,
+                request_origin.as_deref(),
+                &origin,
+            )
+        }),
+        Some(reason) => sink.refuse_subresource(frame, document_id, &sent.url, reason, &origin),
     };
     dom.mutate(|cx| {
         let owner = sheet.owner.get(cx.gc);
-        let Some(request_id) = sent else {
-            cx.note_load_failed(document.get(cx.gc), effective_url);
-            if let Some(import) = &import {
-                cx.import_came(owner, &import.prelude, &css::ImportedSheet::failed());
+        let Some(request_id) = request_id else {
+            if let Some(import) = &sent.import {
+                cx.import_came(owner, &import.place, &css::ImportedSheet::failed());
             }
+            cx.note_load_failed(document.get(cx.gc), sent.url);
             return;
         };
-        cx.sheet_sent(
-            owner,
-            request_id,
-            SentSheet {
-                owner: sheet.id,
-                import,
-                document: document_id,
-                url: effective_url,
-                blocks_render,
-                blocks_scripts,
-                metadata,
-                integrity,
-            },
-        );
+        cx.sheet_sent(owner, request_id, sent);
     });
+}
+
+/// `time` in microseconds since the Unix epoch, before which none is.
+fn unix_micros(time: std::time::SystemTime) -> i64 {
+    time.duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| {
+            i64::try_from(since.as_micros()).unwrap_or(i64::MAX)
+        })
 }

@@ -34,6 +34,8 @@ pub(crate) fn load(url: &Url) -> LoadResult {
             protocol: "data".to_owned(),
             encoded_headers_length: 0,
             cache_state: protocol::network::CacheState::NotCached,
+            // It is what its URL says.
+            fresh_until: Some(i64::MAX),
             timing_allow_passed: false,
             effective_referrer: None,
             permanent_redirect_url: None,
@@ -68,6 +70,7 @@ mod tests {
     fn defaults_and_errors() {
         let response = load("data:,hello#fragment").unwrap();
         assert_eq!(response.head.mime_type, "text/plain");
+        assert_eq!(response.head.fresh_until, Some(i64::MAX));
         assert_eq!(response.head.charset.as_deref(), Some("US-ASCII"));
         assert_eq!(response.body, &b"hello"[..]);
         // No comma; base64 that doesn't decode.

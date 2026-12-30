@@ -4010,7 +4010,7 @@ impl RenderThread {
                     let origin = url.origin();
                     if origin.is_tuple() {
                         if let Some(engine) = self.engine.as_mut() {
-                            engine.clear_loaded_images_for_origin(&origin);
+                            engine.clear_loaded_for_origin(&origin);
                         }
                         self.thread
                             .web_fonts

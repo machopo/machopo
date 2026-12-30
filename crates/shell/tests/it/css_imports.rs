@@ -304,23 +304,33 @@ onload = () => {
 }
 
 /// An element whose sheet imports what is never fetched (itself) has loaded
-/// as the scripts it blocked run, as one that imports nothing has.
+/// as the scripts it blocked run, as one that imports nothing has; so has
+/// each that waited for the same sheet. One given a sheet the page loaded
+/// before blocks nothing, and has its `load` by the page's.
 #[test]
 fn an_element_has_loaded_as_what_it_blocked_runs() {
     let page = r#"<!DOCTYPE html>
 <script>window.log = [];</script>
 <style onload="log.push('style')">@import '/self.css';</style>
+<style onload="log.push('another')">@import '/self.css';</style>
 <script>log.push('after style');</script>
-<link rel="stylesheet" href="/self.css" onload="log.push('link')">
+<link rel="stylesheet" href="/link.css" onload="log.push('link')">
+<script>log.push('after link');</script>
+<link rel="stylesheet" href="/self.css" onload="log.push('again')">
+<style onload="log.push('again')">@import '/self.css';</style>
 <script>
-log.push('after link');
 onload = () => testRunner.reportHarnessResults(log.join(', '));
 </script>"#;
-    let server = server(&[("/", html(page)), ("/self.css", css("@import 'self.css';"))]);
+    let server = server(&[
+        ("/", html(page)),
+        ("/self.css", css("@import 'self.css';")),
+        ("/link.css", css("@import 'link.css';")),
+    ]);
     assert_eq!(
         report(&server.url("/")),
-        "style, after style, link, after link"
+        "style, another, after style, link, after link, again, again"
     );
+    assert_eq!(asked(&server), ["/self.css", "/link.css"]);
 }
 
 /// Script's part: a listener added after the `<style>` is in hears its
@@ -460,6 +470,170 @@ onload = async () => {
             "/last.css"
         ]
     );
+}
+
+/// The same sheet of many elements, here of shadow trees', is fetched once
+/// while it is on its way, though its server would have each request ask it,
+/// and what it imports is too. Each element has the sheet, its own as far as
+/// script sees, and its `load`, by when all have it; one taken out meanwhile
+/// takes it from no other. The page is told of one load.
+#[test]
+fn a_sheet_many_elements_have_is_fetched_once() {
+    let page = r#"<!DOCTYPE html><body><script>
+const log = [];
+const roots = [];
+const width = root => getComputedStyle(root.lastChild).width;
+const add = html => {
+  const host = document.createElement('div');
+  const root = host.attachShadow({ mode: 'open' });
+  root.innerHTML = `${html}<p></p>`;
+  const owner = root.firstChild;
+  owner.onload = owner.onerror = event => {
+    log.push(`${event.type} ${roots.filter(root => width(root) === '7px').length}`);
+  };
+  roots.push(root);
+  document.body.append(host);
+};
+const style = '<style>@import "/a.css"; p { height: 1px }</style>';
+const link = '<link rel="stylesheet" href="/a.css">';
+for (const html of [style, link, style, style, link, link])
+  add(html);
+(async () => {
+  // Asked for once this task is over.
+  await new Promise(resolve => setTimeout(resolve));
+  const [gone] = roots.splice(0, 1);
+  gone.host.remove();
+  add(style);
+  await fetch('/go');
+  await new Promise(resolve => { onload = resolve; });
+  const [first, ...others] = roots.map(root => root.firstChild.sheet);
+  first.insertRule('p { width: 9px }', first.cssRules.length);
+  roots[1].firstChild.sheet.cssRules[0].styleSheet.deleteRule(1);
+  log.push(roots.map(width).join(' '));
+  log.push(performance.getEntriesByType('resource')
+      .filter(entry => entry.name.endsWith('.css')).length);
+  testRunner.reportHarnessResults(log.join(' / '));
+})();
+</script>"#;
+    let held = Gate::new();
+    let uncached = |text: &str| css(text).with_header("Cache-Control", "no-store");
+    let server = server(&[
+        ("/", html(page)),
+        (
+            "/a.css",
+            uncached("@import 'b.css'; p { width: 7px }").held(&held),
+        ),
+        ("/b.css", uncached("p { width: 1px }")),
+        ("/go", Route::ok("text/plain", "")),
+    ]);
+    let url = server.url("/");
+    let report = std::thread::scope(|scope| {
+        let report = scope.spawn(|| report(&url));
+        // The element taken out is, and what script asks for after it came.
+        while !asked(&server).iter().any(|path| path == "/go") {
+            assert!(!report.is_finished(), "{:?}", report.join());
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        held.open();
+        report.join().unwrap()
+    });
+    let loads = ["load 6"; 6].join(" / ");
+    assert_eq!(report, format!("{loads} / 9px 1px 7px 7px 7px 7px / 2"));
+    assert_eq!(asked(&server), ["/a.css", "/go", "/b.css"]);
+}
+
+/// One that waits for a sheet asked for before blocks as it would by
+/// itself: the parser's `<link>` holds the scripts after it, and the page's
+/// first frame, till that sheet and what it imports are there, though script
+/// asked first, whose `<link>` holds nothing.
+#[test]
+fn a_sheet_asked_for_before_blocks_as_the_later_element_does() {
+    let page = r#"<!DOCTYPE html>
+<style>
+html, body { margin: 0 }
+img { display: none }
+div { width: 20px; height: 20px; background: red }
+</style>
+<script>
+const link = document.createElement('link');
+link.rel = 'stylesheet';
+link.href = '/a.css';
+document.head.append(link);
+</script>
+<link rel="stylesheet" href="/a.css">
+<img src="/seen">
+<div id="t"></div>
+"#;
+    let script = "<script>
+const { width, height } = getComputedStyle(document.getElementById('t'));
+testRunner.reportHarnessResults(`${width} ${height}`);
+</script>";
+    let run = |page: &str, show: &dyn Fn(&str)| {
+        let held = Gate::new();
+        let green = "div { background: green !important; height: 40px !important }";
+        let server = server(&[
+            ("/", html(page)),
+            (
+                "/a.css",
+                css("@import 'b.css'; div { width: 40px !important }").held(&held),
+            ),
+            ("/b.css", css(green).with_delay(Duration::from_millis(300))),
+            ("/seen", Route::ok("image/png", "")),
+        ]);
+        std::thread::scope(|scope| {
+            // Once the parser put the second in; or, if that never is asked
+            // for, in the end.
+            scope.spawn(|| {
+                let deadline = Instant::now() + Duration::from_secs(10);
+                while !asked(&server).iter().any(|target| target == "/seen")
+                    && Instant::now() < deadline
+                {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                held.open();
+            });
+            show(&server.url("/"));
+        });
+        let asked = asked(&server);
+        let sheets = asked.iter().filter(|target| target.ends_with(".css"));
+        assert_eq!(sheets.count(), 2, "{asked:?}");
+    };
+    run(&format!("{page}{script}"), &|url| {
+        assert_eq!(report(url), "40px 40px");
+    });
+    // All of it parsed before any sheet comes.
+    run(page, &|url| {
+        let frame = headless::render(url, Size::new(50, 50), 1.0, true).unwrap();
+        let at = ((10 * frame.size.width + 10) * 4) as usize;
+        assert_eq!(frame.first_pixels[at..at + 4], [0, 128, 0, 255]);
+    });
+}
+
+/// A listener of the first element's `load` that has their document go keeps
+/// the others from hearing of theirs, as it would if each had a request.
+#[test]
+fn a_document_that_goes_at_the_first_load_hears_no_other() {
+    let page = r#"<!DOCTYPE html><body><script>
+const log = [];
+// This document's listener, which goes on hearing.
+window.watch = inner => inner.addEventListener('load', event => {
+  log.push(event.target.id);
+  frame.remove();
+  setTimeout(() => testRunner.reportHarnessResults(log.join(' ')), 50);
+}, true);
+const frame = document.createElement('iframe');
+frame.src = '/frame';
+document.body.append(frame);
+</script>"#;
+    let frame = r#"<!DOCTYPE html><script>parent.watch(document);</script>
+<link id="1" rel="stylesheet" href="/a.css"><link id="2" rel="stylesheet" href="/a.css">"#;
+    let server = server(&[
+        ("/", html(page)),
+        ("/frame", html(frame)),
+        ("/a.css", css("p {}")),
+    ]);
+    assert_eq!(report(&server.url("/")), "1");
+    assert_eq!(asked(&server), ["/frame", "/a.css"]);
 }
 
 /// Each request's referrer is the sheet it is asked by, by that sheet's
@@ -663,4 +837,152 @@ document.body.append(frame);
         ("/b.css", css("#t { height: 20px }")),
     ]);
     assert_eq!(report(&server.url("/")), "10px 20px");
+}
+
+/// A page of `head` that runs `script`, for which `add(name)` puts in a
+/// shadow tree that imports `/<name>.css` and one that links it, and waits
+/// for both: `name`, with what they came to if not `load` and `width: 7px`;
+/// `told()` is how many loads of sheets the page was told of, `loaded` its
+/// `load`.
+fn adding(head: &str, script: &str) -> Route {
+    html(&format!(
+        r#"<!DOCTYPE html>{head}<body><script>
+const loaded = new Promise(resolve => {{ onload = resolve; }});
+const add = async name => {{
+  const owners = [`<style>@import '/${{name}}.css';</style>`,
+                  `<link rel="stylesheet" href="/${{name}}.css">`];
+  const heard = await Promise.all(owners.map(html => new Promise(resolve => {{
+    const host = document.createElement('div');
+    const root = host.attachShadow({{ mode: 'open' }});
+    root.innerHTML = `${{html}}<p></p>`;
+    root.firstChild.onload = root.firstChild.onerror = event =>
+      resolve(`${{event.type}} ${{getComputedStyle(root.lastChild).width}}`);
+    document.body.append(host);
+  }})));
+  return heard.every(one => one === 'load 7px') ? name : `${{name}} ${{heard}}`;
+}};
+const told = () => performance.getEntriesByType('resource')
+    .filter(entry => entry.name.endsWith('.css')).length;
+{script}
+</script>"#
+    ))
+}
+
+/// A sheet its page loaded is not asked for again while the page loads,
+/// though its server would have it asked about each time; after that, only
+/// while it is fresh. One not to be kept is each time. The page is told of
+/// no load where there was none, and what a sheet imports is as the sheet.
+#[test]
+fn a_sheet_its_page_loaded_is_used_again() {
+    let links = ["stale", "fresh", "never"]
+        .map(|name| format!(r#"<link rel="stylesheet" href="/{name}.css">"#))
+        .concat();
+    let page = adding(
+        &links,
+        r#"(async () => {
+  const log = [];
+  for (const name of ['stale', 'fresh', 'never']) log.push(await add(name));
+  log.push(told());
+  await loaded;
+  await fetch('/loaded');
+  for (const name of ['stale', 'fresh', 'never']) log.push(await add(name));
+  log.push(told());
+  testRunner.reportHarnessResults(log.join(' / '));
+})();"#,
+    );
+    let sheet = |cache: &str| {
+        css("@import 'part.css'; p { height: 1px }").with_header("Cache-Control", cache)
+    };
+    let server = server(&[
+        ("/", page),
+        ("/stale.css", sheet("max-age=0")),
+        ("/fresh.css", sheet("max-age=3600")),
+        ("/never.css", sheet("no-store")),
+        (
+            "/part.css",
+            css("p { width: 7px }").with_header("Cache-Control", "max-age=3600"),
+        ),
+        ("/loaded", Route::ok("text/plain", "")),
+    ]);
+    assert_eq!(
+        report(&server.url("/")),
+        "stale / fresh / never / 5 / stale / fresh / never / 7"
+    );
+    let asked = asked(&server);
+    let (before, after) = asked.split_at(asked.iter().position(|path| path == "/loaded").unwrap());
+    let mut before = before.to_vec();
+    before.sort();
+    let once = [
+        "/fresh.css",
+        "/never.css",
+        "/never.css",
+        "/part.css",
+        "/stale.css",
+    ];
+    assert_eq!(before, once);
+    assert_eq!(after, ["/loaded", "/stale.css", "/never.css"]);
+}
+
+/// A `data:` sheet is what its URL says, always; one of a blob URL is asked
+/// for each time, as that may have been revoked.
+#[test]
+fn a_local_sheet_is_used_again_unless_its_url_may_go() {
+    let page = r#"<!DOCTYPE html><body><p></p><script>
+const loaded = new Promise(resolve => { onload = resolve; });
+const add = href => new Promise(resolve => {
+  const link = document.createElement('link');
+  link.rel = 'stylesheet';
+  link.href = href;
+  link.onload = link.onerror = event => {
+    resolve(`${event.type} ${getComputedStyle(document.querySelector('p')).width}`);
+    link.remove();
+  };
+  document.body.append(link);
+});
+(async () => {
+  await loaded;
+  const log = [];
+  for (let n = 0; n < 2; n++) log.push(await add('data:text/css,p { width: 7px }'));
+  const url = URL.createObjectURL(new Blob(['p { width: 8px }'], { type: 'text/css' }));
+  for (let n = 0; n < 2; n++) log.push(await add(url));
+  URL.revokeObjectURL(url);
+  // The browser has heard of it by then.
+  await fetch('/heard');
+  log.push((await add(url)).split(' ')[0]);
+  testRunner.reportHarnessResults(log.join(' / '));
+})();
+</script>"#;
+    let server = server(&[("/", html(page)), ("/heard", Route::ok("text/plain", ""))]);
+    assert_eq!(
+        report(&server.url("/")),
+        "load 7px / load 7px / load 8px / load 8px / error"
+    );
+}
+
+/// Its origin's cache cleared, what a page keeps of it is too.
+#[test]
+fn a_cleared_cache_has_a_sheet_asked_for_again() {
+    let page = adding(
+        r#"<link rel="stylesheet" href="/fresh.css">"#,
+        r#"(async () => {
+  await loaded;
+  const log = [await add('fresh')];
+  await fetch('/clear');
+  log.push(await add('fresh'), await add('fresh'));
+  testRunner.reportHarnessResults(log.join(' / '));
+})();"#,
+    );
+    let server = server(&[
+        ("/", page),
+        (
+            "/fresh.css",
+            css("p { width: 7px }").with_header("Cache-Control", "max-age=3600"),
+        ),
+        (
+            "/clear",
+            Route::ok("text/plain", "").with_header("Clear-Site-Data", "\"cache\""),
+        ),
+    ]);
+    assert_eq!(report(&server.url("/")), "fresh / fresh / fresh");
+    assert_eq!(asked(&server), ["/fresh.css", "/clear", "/fresh.css"]);
 }

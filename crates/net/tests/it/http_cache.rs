@@ -103,6 +103,57 @@ fn a_fresh_response_answers_without_the_network() {
     assert_eq!(hits(&server, "/i"), 1);
 }
 
+/// A response says until when who has it may use it again: as long after it
+/// was made, whether it comes from its server or the HTTP cache; no longer
+/// once redirected, as that is up to the redirect too; never one that isn't
+/// to be kept.
+#[test]
+fn a_response_tells_how_long_it_is_fresh() {
+    // Made at a set time, so that how long the loads take says nothing.
+    let made = 1_767_225_600_000_000;
+    let until = Some(made + 1_000_000_000_000_000);
+    let route = |body: &str, cache: &str| {
+        Route::ok("image/png", body)
+            .with_header("Date", "Thu, 01 Jan 2026 00:00:00 GMT")
+            .with_header("Cache-Control", cache)
+    };
+    let long = "max-age=1000000000";
+    let server = server(&[
+        ("/i", route("a", long)),
+        ("/moved", Route::redirect(302, "/i")),
+        (
+            "/validated",
+            route("b", "max-age=0")
+                .with_header("ETag", "\"v1\"")
+                .revalidated()
+                .with_304_header("Cache-Control", long),
+        ),
+        ("/never", route("c", "no-store")),
+        // As old as it took to come.
+        (
+            "/slow",
+            Route::ok("image/png", "d")
+                .with_header("Cache-Control", "max-age=1")
+                .with_delay(Duration::from_millis(1200)),
+        ),
+    ]);
+    let network = network();
+    let told = |path: &str| {
+        let response = load(&network, image(&server.url(path))).expect("it loads");
+        (
+            response.head.cache_state.is_cached(),
+            response.head.fresh_until,
+        )
+    };
+    assert_eq!(told("/i"), (false, until));
+    assert_eq!(told("/i"), (true, until));
+    assert_eq!(told("/moved").1, Some(i64::MIN));
+    assert_eq!(told("/validated"), (false, Some(i64::MIN)));
+    assert_eq!(told("/validated"), (true, until), "as its 304 says");
+    assert_eq!(told("/never"), (false, None));
+    assert_eq!(told("/slow"), (false, Some(i64::MIN)));
+}
+
 #[test]
 fn heuristic_freshness_from_last_modified() {
     let server = server(&[(

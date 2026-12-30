@@ -256,6 +256,7 @@ impl ParsedPage {
             nosniff: false,
             body,
             referrer_policy: None,
+            fresh_until: None,
         });
         let run = ParseRun {
             budget: &|_| Duration::from_secs(60),

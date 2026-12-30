@@ -1332,6 +1332,64 @@ fn devtools_sees_the_http_cache_and_can_go_past_it_or_clear_it() {
     }
 }
 
+/// A sheet the page loaded is used again without a request, but while its
+/// session has the cache disabled: then it is fetched anew each time.
+#[test]
+fn a_loaded_sheet_is_fetched_again_with_the_cache_disabled() {
+    let server = server(&[
+        (
+            "/",
+            Route::ok(
+                "text/html",
+                "<!DOCTYPE html><link rel=stylesheet href=/s.css>page",
+            ),
+        ),
+        (
+            "/s.css",
+            Route::ok("text/css", "p {}").with_header("Cache-Control", "max-age=3600"),
+        ),
+    ]);
+    let machopo = Machopo::start();
+    let (mut page, _) = page(&machopo);
+    load(&mut page, &server.url("/"));
+    // How many times the sheet has reached the server, one more `<link>` in.
+    let add = |page: &mut Client| {
+        let answer = page.call(
+            None,
+            "Runtime.evaluate",
+            json!({
+                "expression": "new Promise(resolve => {
+                    const link = document.createElement('link');
+                    link.rel = 'stylesheet';
+                    link.href = '/s.css';
+                    link.onload = () => resolve('load');
+                    link.onerror = () => resolve('error');
+                    document.body.append(link);
+                })",
+                "awaitPromise": true,
+            }),
+        );
+        assert_eq!(answer["result"]["result"]["value"], "load", "{answer}");
+        server
+            .requests()
+            .iter()
+            .filter(|request| request.target == "/s.css")
+            .count()
+    };
+    assert_eq!(add(&mut page), 1);
+    page.call(None, "Network.enable", json!({}));
+    let disable = |page: &mut Client, disabled: bool| {
+        let params = json!({ "cacheDisabled": disabled });
+        let answer = page.call(None, "Network.setCacheDisabled", params);
+        assert!(answer.get("result").is_some(), "{answer}");
+    };
+    disable(&mut page, true);
+    assert_eq!(add(&mut page), 2);
+    assert_eq!(add(&mut page), 3);
+    disable(&mut page, false);
+    assert_eq!(add(&mut page), 3);
+}
+
 /// A navigation of the main frame is a request too: the browser tells of
 /// it as it starts, redirects and its response comes, the renderer of its
 /// body as its document commits; then the document's `DOMContentLoaded`

@@ -589,6 +589,7 @@ mod tests {
             protocol: "h2".to_owned(),
             encoded_headers_length: 0,
             cache_state: CacheState::NotCached,
+            fresh_until: None,
             timing_allow_passed: true,
             effective_referrer: None,
             permanent_redirect_url: None,

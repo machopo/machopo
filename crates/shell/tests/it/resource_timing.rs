@@ -641,7 +641,10 @@ document.body.insertAdjacentHTML('beforeend', font('/a.ttf'));
 await until(() => of('/a.ttf').length);
 log.push('own: ' + told('/a.png') + ' / ' + told('/a.ttf'));
 await document.fonts.ready;
-const html = images.map(src => `<img src="${src}">`).join('') +
+// Asked for once its clock has moved: at 0, as coarse as it is, the times
+// would look hidden.
+const html = '<script>while (performance.now() < 1) {}<\/script>' +
+  images.map(src => `<img src="${src}">`).join('') +
   '<input type=image src=/a.png><p style="background: url(/a.png)">' + font('/a.ttf');
 const other = await frame(html);
 await until(() => of('/a.png', other).length && of('/a.ttf', other).length);

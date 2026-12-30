@@ -2950,10 +2950,12 @@ impl ScriptEngine for V8Engine {
             .mutate(|cx| cx.storage_change_failed(area, key, value, acked_pending));
     }
 
-    fn clear_loaded_images_for_origin(&mut self, origin: &url::Origin) {
-        self.state()
+    fn clear_loaded_for_origin(&mut self, origin: &url::Origin) {
+        let state = self.state();
+        state
             .dom
             .mutate(|cx| cx.clear_loaded_images_for_origin(origin));
+        state.frames.forget_loaded_sheets(&mut state.dom, origin);
     }
 
     fn run_platform_tasks(&mut self, priority: dom_api::PlatformTaskPriority) -> bool {

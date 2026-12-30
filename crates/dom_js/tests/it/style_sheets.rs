@@ -253,20 +253,18 @@ impl Page {
                 .element_by_id(document.get(cx.gc), id)
                 .expect("the owner");
             let sheet = cx.owner_sheet(owner).expect("its sheet");
-            let (last, outer) = path.split_last().expect("an @import's path");
             let mut rules = cx.style_sheet_contents(sheet).rules();
-            for &index in outer {
-                rules = rules[index].as_import().expect("an @import").rules();
+            let mut way = Vec::new();
+            for &index in path {
+                let import = rules[index].as_import().expect("an @import");
+                way.push(import.prelude.clone());
+                rules = import.rules();
             }
-            let prelude = rules[*last]
-                .as_import()
-                .expect("an @import")
-                .prelude
-                .clone();
+            let place = css::ImportPlace::new(&way);
             let context =
                 css::UrlContext::new(url.parse().unwrap(), url).with_origin_clean(origin_clean);
             let contents = std::sync::Arc::new(css::StyleSheetContents::parse(css, Some(context)));
-            assert!(cx.set_imported_sheet(sheet, &prelude, &css::ImportedSheet::Loaded(contents)));
+            assert!(cx.set_imported_sheet(sheet, &place, &css::ImportedSheet::Loaded(contents)));
         });
     }
 }

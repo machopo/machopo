@@ -77,6 +77,8 @@ pub(crate) async fn load(url: Url, range: Option<ByteRange>) -> Result<Response,
             protocol: "file".to_owned(),
             encoded_headers_length: 0,
             cache_state: protocol::network::CacheState::NotCached,
+            // The file may change at any time.
+            fresh_until: Some(i64::MIN),
             timing_allow_passed: false,
             effective_referrer: None,
             permanent_redirect_url: None,

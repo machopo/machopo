@@ -81,7 +81,7 @@
 - **C1**：做完了，選了什麼在 [RFC 0280](../0280-css-paint-gaps/README.md) 的「已決定的事項」：漸層字在 raster 裡用字當遮罩，`skip-ink` 的斷開在 paint 算。
 - **C2**：`zoom` 影響每一個長度，在 computed style 套還是 layout 套；`env()` 的值固定是 0 和它的 fallback（桌面沒有 safe area），還是留給之後的平台。
 - **C3**：遮罩畫在哪裡：和 `clip-path` 一樣用一層 `DstIn` 的 mask layer；`mix-blend-mode` 在 Viz 畫，還是同一層裡的直接在 raster 畫。`crates/protocol` 的 `BlendMode` 現在只有兩種。
-- **C8**：誰擁有匯入的 sheet 定好了，在 [RFC 0283](../0283-css-import/README.md) 的「已決定的事項」；其他的在它的「待決定」。
+- **C8**：誰擁有匯入的 sheet 定好了，在 [RFC 0283](../0283-css-import/README.md) 的「已決定的事項」。
 - **H1**：`<details>` 用 UA 的 shadow tree（Chrome、HTML 的規範）；`<fieldset>` 的 `<legend>` 落在邊框上，要在 layout 開一種特別的盒子還是在 paint 挖洞。
 - **C4**：`::-webkit-scrollbar` 做到哪裡：只認寬度和顏色，還是整套 pseudo-element 都能放樣式；和 `scrollbar-width` 同時寫時誰贏（Chrome 是標準的贏【照記憶】）。
 - **H2**：

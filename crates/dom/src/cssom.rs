@@ -1158,37 +1158,49 @@ impl<'gc> Cx<'_, 'gc> {
         }
     }
 
-    /// The sheet of the `@import` of `prelude` is `imported` now: it came, or
+    /// The sheet of the `@import` at `place` is `imported` now: it came, or
     /// won't. `sheet` is the outermost one, an element's; the `@import` is
     /// one of its rules or, at any depth, of a sheet it imported. Whether it
     /// was still there. Objects made for the rules on the way take their new
-    /// ones.
+    /// ones. Sheets of the same contents, whenever each gets it, are of the
+    /// same after it (`css::ImportedSheets`).
     pub fn set_imported_sheet(
         &self,
         sheet: Gc<'gc, CssStyleSheet>,
-        prelude: &Arc<css::ImportPrelude>,
+        place: &css::ImportPlace,
         imported: &css::ImportedSheet,
     ) -> bool {
-        let old = self.style_sheet_contents(sheet);
-        let new = old.with_import(prelude, imported).map(Arc::new);
         // What a new sheet of a `<link>` starts from has it too, whatever
         // script made of the rules: put back, it needn't be fetched again.
-        if let Some(loaded) = self.sheet_loaded_contents(sheet) {
-            let loaded = if Arc::ptr_eq(loaded, old) {
-                new.clone()
-            } else {
-                loaded.with_import(prelude, imported).map(Arc::new)
-            };
-            if let Some(loaded) = loaded {
-                self.set_sheet_loaded_contents(sheet, loaded);
-            }
+        let document = self.style_sheet_document(sheet);
+        let put = |contents| {
+            self.with_imported_sheets(document, |sheets| sheets.put(contents, place, imported))
+        };
+        if let Some(loaded) = self.sheet_loaded_contents(sheet)
+            && let Some(loaded) = put(loaded)
+        {
+            self.set_sheet_loaded_contents(sheet, loaded);
         }
-        let Some(new) = new else {
+        let Some(new) = put(self.style_sheet_contents(sheet)) else {
             return false;
         };
         self.sync_rule_objects(sheet.rules.get(self.gc), new.rules());
         self.style_sheet_contents_changed(sheet, new);
         true
+    }
+
+    /// `f` of what `document`'s sheets became as what they import came.
+    pub(crate) fn with_imported_sheets<R>(
+        &self,
+        document: NodeRef<'gc>,
+        f: impl FnOnce(&mut css::ImportedSheets) -> R,
+    ) -> R {
+        let data = self.ensure_document_data(document);
+        let kept = data.imported_sheets.get();
+        let mut sheets = kept.take().unwrap_or_default();
+        let result = f(&mut sheets);
+        kept.set(Some(sheets));
+        result
     }
 
     /// The objects of a parent's rules, if made, take `rules`, those of them

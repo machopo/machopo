@@ -3,9 +3,7 @@
 //! styles again what its rules match and no more (each change checked
 //! against styling everything again).
 
-use std::sync::Arc;
-
-use css::{ImportPrelude, StyleSheetContents};
+use css::{ImportPlace, StyleSheetContents};
 use dom::{Cx, NodeRef, RuleParent, Rules};
 use gfx::{Color, SizeF};
 
@@ -17,25 +15,24 @@ const BLUE: Color = Color::rgb(0, 0, 255);
 
 /// The `@import` at `path` from the rules of `contents`: an index in each
 /// sheet on the way.
-fn prelude_at(contents: &StyleSheetContents, path: &[usize]) -> Arc<ImportPrelude> {
-    let (first, rest) = path.split_first().expect("an @import's path");
-    let import = contents.rules()[*first].as_import().expect("an @import");
-    match import.contents() {
-        Some(contents) if !rest.is_empty() => prelude_at(contents, rest),
-        _ => {
-            assert!(rest.is_empty(), "its sheet came");
-            import.prelude.clone()
-        }
+fn place_at(contents: &StyleSheetContents, path: &[usize]) -> ImportPlace {
+    let mut rules = contents.rules();
+    let mut way = Vec::new();
+    for &index in path {
+        let import = rules[index].as_import().expect("an @import");
+        way.push(import.prelude.clone());
+        rules = import.rules();
     }
+    ImportPlace::new(&way)
 }
 
 /// `css` as the sheet of the `@import` at `path` of `#s`'s, a `<style>`.
 fn come<'gc>(cx: &Cx<'_, 'gc>, document: NodeRef<'gc>, path: &[usize], css: &str) {
     let sheet = cx.owner_sheet(by_id(cx, document, "s").unwrap()).unwrap();
-    let prelude = prelude_at(cx.style_sheet_contents(sheet), path);
+    let place = place_at(cx.style_sheet_contents(sheet), path);
     assert!(cx.set_imported_sheet(
         sheet,
-        &prelude,
+        &place,
         &css::ImportedSheet::Loaded(crate::sheet(css))
     ));
 }

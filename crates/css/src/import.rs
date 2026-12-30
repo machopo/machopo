@@ -8,7 +8,8 @@
 //! `layer()` or a `scope()` that doesn't parse is taken for a media query,
 //! which matches nothing; a `supports()` that doesn't, drops the rule.
 
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Weak};
 
 use cssparser::{ParseError, Parser};
 use selectors::SelectorList;
@@ -88,6 +89,14 @@ impl ImportedSheet {
     /// One that didn't load.
     pub fn failed() -> Self {
         Self::Failed(Arc::new(StyleSheetContents::parse("", None)))
+    }
+
+    /// Its contents, if there is a sheet.
+    pub fn contents(&self) -> Option<&Arc<StyleSheetContents>> {
+        match self {
+            Self::Failed(contents) | Self::Loaded(contents) => Some(contents),
+            Self::Refused | Self::Pending | Self::Skipped => None,
+        }
     }
 }
 
@@ -291,11 +300,159 @@ pub fn may_have_imports(text: &str) -> bool {
     })
 }
 
+/// Which `@import` of a sheet, or at any depth of those it imported, one is:
+/// the preludes of those on the way to it, the sheet's own first, its last.
+/// Its own alone doesn't tell: what a sheet imported twice, which may be of
+/// the same contents ([`ImportedSheets`]), itself imports is at both places,
+/// and may be fetched for one and not the other
+/// ([`PendingImport::skipped`]).
+#[derive(Clone)]
+pub struct ImportPlace(Arc<[Arc<ImportPrelude>]>);
+
+impl ImportPlace {
+    /// The one at `way`, which isn't empty.
+    pub fn new(way: &[Arc<ImportPrelude>]) -> Self {
+        assert!(!way.is_empty(), "an @import's place");
+        Self(way.into())
+    }
+
+    /// What the `@import` there was written with.
+    pub fn prelude(&self) -> &Arc<ImportPrelude> {
+        self.0.last().expect("a place isn't empty")
+    }
+
+    fn addresses(&self) -> impl Iterator<Item = *const ImportPrelude> {
+        self.0.iter().map(Arc::as_ptr)
+    }
+}
+
+/// Which `@import`s they are counts, not what those say.
+impl PartialEq for ImportPlace {
+    fn eq(&self, other: &Self) -> bool {
+        self.addresses().eq(other.addresses())
+    }
+}
+
+impl Eq for ImportPlace {}
+
+impl std::hash::Hash for ImportPlace {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        for address in self.addresses() {
+            address.hash(state);
+        }
+    }
+}
+
+impl std::fmt::Debug for ImportPlace {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_list()
+            .entries(self.0.iter().map(|prelude| &prelude.href))
+            .finish()
+    }
+}
+
+/// What a document's sheets became as the sheets they import were put in
+/// them: those of the same contents, the outermost ones or those on the way
+/// to an `@import`, are of the same contents after it too, however long
+/// after each other the same sheet is put in them, so that what they say is
+/// kept, and indexed ([`RuleSet`](crate::rule_set::RuleSet)), once.
+#[derive(Default)]
+pub struct ImportedSheets {
+    made: HashMap<Put, MadeContents>,
+    /// The count past which those that are gone are let go of.
+    prune_at: usize,
+    /// What the `@import`s that failed with nothing fetched have.
+    unfetched: Option<ImportedSheet>,
+}
+
+/// A sheet put in contents: the address of those, the `@import`'s place in
+/// them, and which sheet: of what kind, and its contents' address.
+#[derive(PartialEq, Eq, Hash)]
+struct Put {
+    before: usize,
+    place: ImportPlace,
+    kind: std::mem::Discriminant<ImportedSheet>,
+    sheet: usize,
+}
+
+/// What contents became as a sheet was [`Put`] in them.
+struct MadeContents {
+    /// Those before: kept, so that no others come to be at their address,
+    /// and so that whoever has them to give (a text's) still does.
+    _before: Arc<StyleSheetContents>,
+    /// Weakly: while they are there, so is the sheet put in them, at its
+    /// address.
+    after: Weak<StyleSheetContents>,
+}
+
+impl ImportedSheets {
+    /// `contents` with `sheet` as that of the `@import` at `place`
+    /// ([`StyleSheetContents::with_import`]).
+    pub fn put(
+        &mut self,
+        contents: &Arc<StyleSheetContents>,
+        place: &ImportPlace,
+        sheet: &ImportedSheet,
+    ) -> Option<Arc<StyleSheetContents>> {
+        let put = Put {
+            before: Arc::as_ptr(contents).addr(),
+            place: place.clone(),
+            kind: std::mem::discriminant(sheet),
+            sheet: sheet
+                .contents()
+                .map_or(0, |contents| Arc::as_ptr(contents).addr()),
+        };
+        if let Some(after) = self.made.get(&put).and_then(|made| made.after.upgrade()) {
+            return Some(after);
+        }
+        let after = Arc::new(self.contents_with(contents, &place.0, sheet)?);
+        if self.made.len() >= self.prune_at {
+            self.made.retain(|_, made| made.after.strong_count() > 0);
+            self.prune_at = self.made.len().saturating_mul(2).max(16);
+        }
+        let made = MadeContents {
+            _before: contents.clone(),
+            after: Arc::downgrade(&after),
+        };
+        self.made.insert(put, made);
+        Some(after)
+    }
+
+    /// It recurses no deeper than `place` is long: `MAX_IMPORT_DEPTH`.
+    fn contents_with(
+        &mut self,
+        contents: &StyleSheetContents,
+        place: &[Arc<ImportPrelude>],
+        sheet: &ImportedSheet,
+    ) -> Option<StyleSheetContents> {
+        let (first, rest) = place.split_first()?;
+        let (index, import) =
+            imports_of(contents.rules()).find(|(_, import)| Arc::ptr_eq(&import.prelude, first))?;
+        let import = if !rest.is_empty() {
+            let imported = self.put(import.contents()?, &ImportPlace::new(rest), sheet)?;
+            import.with_contents(imported)
+        } else if matches!(import.sheet, ImportedSheet::Refused) {
+            return None;
+        } else {
+            import.with_sheet(sheet.clone())
+        };
+        Some(contents.with_import_rule(index, import))
+    }
+
+    /// The sheet of an `@import` that failed with nothing fetched, the same
+    /// for all of them.
+    pub fn unfetched(&mut self) -> ImportedSheet {
+        self.unfetched
+            .get_or_insert_with(ImportedSheet::failed)
+            .clone()
+    }
+}
+
 /// An `@import` whose sheet is still to come, as
 /// [`StyleSheetContents::pending_imports`] finds it.
 pub struct PendingImport {
     /// Which it is.
-    pub prelude: Arc<ImportPrelude>,
+    pub place: ImportPlace,
     /// Its URL, resolved against its sheet's; `None` if it doesn't resolve.
     pub url: Option<url::Url>,
     /// What its sheet was parsed against.
@@ -335,8 +492,14 @@ impl StyleSheetContents {
             contents: self,
             asked,
         }];
-        find_pending(&mut within, &mut Vec::new(), &mut found);
+        find_pending(&mut within, &mut Vec::new(), &mut Vec::new(), &mut found);
         found
+    }
+
+    /// These contents with `sheet` as the sheet of the `@import` at `place`;
+    /// `None` if it isn't there any more, or its `supports()` doesn't hold.
+    pub fn with_import(&self, place: &ImportPlace, sheet: &ImportedSheet) -> Option<Self> {
+        ImportedSheets::default().contents_with(self, &place.0, sheet)
     }
 
     /// Whether the sheet of an `@import` of its, at any depth, is still to
@@ -359,25 +522,29 @@ impl StyleSheetContents {
         })
     }
 
-    /// Whether the `@import` of `prelude` is one of its, or at any depth of
-    /// a sheet it imported, and its sheet still to come.
-    pub fn is_import_pending(&self, prelude: &Arc<ImportPrelude>) -> bool {
-        imports_of(self.rules()).any(|(_, import)| {
-            if Arc::ptr_eq(&import.prelude, prelude) {
-                matches!(import.sheet, ImportedSheet::Pending)
-            } else {
-                import
-                    .contents()
-                    .is_some_and(|contents| contents.is_import_pending(prelude))
-            }
-        })
+    /// Whether the `@import` at `place` is there and its sheet still to come.
+    pub fn is_import_pending(&self, place: &ImportPlace) -> bool {
+        let mut rules = self.rules();
+        let mut sheet = None;
+        for prelude in &*place.0 {
+            let import =
+                imports_of(rules).find(|(_, import)| Arc::ptr_eq(&import.prelude, prelude));
+            let Some((_, import)) = import else {
+                return false;
+            };
+            rules = import.rules();
+            sheet = Some(&import.sheet);
+        }
+        matches!(sheet, Some(ImportedSheet::Pending))
     }
 }
 
 /// `pending_imports`, of the last sheet of `within`, the `@import`s it came
-/// by having `media`. It recurses no deeper than `MAX_IMPORT_DEPTH`.
+/// by being at `way` and having `media`. It recurses no deeper than
+/// `MAX_IMPORT_DEPTH`.
 fn find_pending<'a>(
     within: &mut Vec<ImportingSheet<'a>>,
+    way: &mut Vec<Arc<ImportPrelude>>,
     media: &mut Vec<Arc<MediaQueryList>>,
     found: &mut Vec<PendingImport>,
 ) {
@@ -398,15 +565,17 @@ fn find_pending<'a>(
                     || url
                         .as_ref()
                         .is_some_and(|url| within.iter().any(|sheet| sheet.is_at(url)));
-                let mut media = media.clone();
+                way.push(import.prelude.clone());
                 media.push(import.media.clone());
                 found.push(PendingImport {
-                    prelude: import.prelude.clone(),
+                    place: ImportPlace::new(way),
                     url,
                     context: sheet.url_context().cloned(),
-                    media,
+                    media: media.clone(),
                     skipped,
                 });
+                media.pop();
+                way.pop();
             }
             ImportedSheet::Loaded(contents) | ImportedSheet::Failed(contents) => {
                 if within.len() > MAX_IMPORT_DEPTH {
@@ -416,9 +585,11 @@ fn find_pending<'a>(
                     contents,
                     asked: url(),
                 });
+                way.push(import.prelude.clone());
                 media.push(import.media.clone());
-                find_pending(within, media, found);
+                find_pending(within, way, media, found);
                 media.pop();
+                way.pop();
                 within.pop();
             }
         }
@@ -471,6 +642,10 @@ mod tests {
         contents.rules().iter().map(CssRule::css_text).collect()
     }
 
+    fn place<const N: usize>(way: [&Arc<ImportPrelude>; N]) -> ImportPlace {
+        ImportPlace::new(&way.map(Arc::clone))
+    }
+
     /// The one rule of `css`, an `@import`.
     fn import(css: &str) -> Arc<ImportRule> {
         let contents = sheet(css);
@@ -487,7 +662,7 @@ mod tests {
         assert_eq!(preludes.len(), N, "{css}");
         for (prelude, imported) in preludes.iter().zip(imported) {
             contents = contents
-                .with_imported(prelude, &Arc::new(imported))
+                .with_import(&place([prelude]), &loaded(imported))
                 .expect("the @import is there");
         }
         contents
@@ -506,7 +681,7 @@ mod tests {
             .collect();
         for (prelude, imported) in preludes.iter().zip(imported) {
             contents = contents
-                .with_import(prelude, &imported)
+                .with_import(&place([prelude]), &imported)
                 .expect("the @import is there");
         }
         contents
@@ -577,16 +752,23 @@ mod tests {
             (strings(&["(width > 1px)"]), "https://a.test/dir/a.css")
         );
         assert!(outer.has_pending_imports() && !outer.import_failed());
-        assert!(outer.is_import_pending(&imports[0].prelude), "nested");
-        assert!(outer.is_import_pending(&imports[4].prelude));
+        assert!(outer.is_import_pending(&imports[0].place), "nested");
+        assert!(outer.is_import_pending(&imports[4].place));
+        let nested = imports[0].place.prelude();
+        assert_eq!(&*nested.href, "c.css");
+        assert!(!outer.is_import_pending(&place([nested])), "not its own");
+        let under = place([imports[4].place.prelude(), nested]);
+        assert!(!outer.is_import_pending(&under), "nothing there yet");
+        let first = outer.rules()[0].as_import().unwrap();
+        assert!(!outer.is_import_pending(&place([&first.prelude])), "came");
 
         // Settled, each its way: none is to come, and what failed is told
         // from what was never asked for.
         let settle = |sheets: [ImportedSheet; 2]| {
             let mut contents = at("https://a.test/", "@import 'a'; @import 'b';", []);
             for (import, sheet) in contents.pending_imports(None).iter().zip(sheets) {
-                contents = contents.with_import(&import.prelude, &sheet).unwrap();
-                assert!(!contents.is_import_pending(&import.prelude));
+                contents = contents.with_import(&import.place, &sheet).unwrap();
+                assert!(!contents.is_import_pending(&import.place));
             }
             contents
         };
@@ -937,7 +1119,7 @@ mod tests {
         let prelude = &refused.rules()[0].as_import().unwrap().prelude;
         assert!(
             refused
-                .with_imported(prelude, &Arc::new(sheet("p {}")))
+                .with_import(&place([prelude]), &loaded(sheet("p {}")))
                 .is_none()
         );
     }
@@ -1095,7 +1277,9 @@ mod tests {
         assert!(!Arc::ptr_eq(parsed.source(), sheet(css).source()));
         let imported = Arc::new(sheet("q {}"));
         let prelude = &parsed.rules()[0].as_import().unwrap().prelude;
-        let came = parsed.with_imported(prelude, &imported).unwrap();
+        let came = parsed
+            .with_import(&place([prelude]), &ImportedSheet::Loaded(imported.clone()))
+            .unwrap();
         assert!(Arc::ptr_eq(came.source(), parsed.source()));
         assert!(!Arc::ptr_eq(came.source(), imported.source()));
         let edited = came.insert_rule("r {}", 1).unwrap();
@@ -1117,7 +1301,10 @@ mod tests {
         assert!(nested.contents().is_none());
 
         let came = Arc::new(sheet("s {}"));
-        let new = outer.with_imported(&nested.prelude, &came).unwrap();
+        let at = place([&inner.prelude, &nested.prelude]);
+        let new = outer
+            .with_import(&at, &ImportedSheet::Loaded(came.clone()))
+            .unwrap();
         let new_inner = new.rules()[0].as_import().unwrap();
         let new_nested = new_inner.rules()[0].as_import().unwrap();
         assert!(Arc::ptr_eq(new_nested.contents().unwrap(), &came));
@@ -1133,10 +1320,17 @@ mod tests {
         let after = load("@layer z; @import 'a';", [sheet("p {}")]);
         assert_eq!(after.rules()[1].as_import().unwrap().rules().len(), 1);
         // One that isn't there (any more).
-        assert!(
-            new.with_imported(&import("@import 'c';").prelude, &came)
-                .is_none()
-        );
+        let other = import("@import 'c';").prelude.clone();
+        for at in [
+            place([&other]),
+            place([&inner.prelude, &other]),
+            place([&nested.prelude]),
+            place([&nested.prelude, &inner.prelude]),
+            place([&inner.prelude, &nested.prelude, &other]),
+        ] {
+            let sheet = ImportedSheet::Loaded(came.clone());
+            assert!(new.with_import(&at, &sheet).is_none(), "{at:?}");
+        }
 
         // Its media are another rule's with the same sheet.
         let print = new.rules()[0].with_media(MediaQueryList::parse("print"));
@@ -1147,6 +1341,89 @@ mod tests {
             print.contents().unwrap(),
             new_inner.contents().unwrap()
         ));
+    }
+
+    /// What sheets of the same contents import comes to all of them alike:
+    /// they, and those on the way in sheets of others', are of the same
+    /// contents still. What a sheet imports is at each place it is itself
+    /// imported at, settled for each.
+    #[test]
+    fn sheets_of_the_same_contents_stay_so() {
+        let a = Arc::new(sheet("@import 'c'; a {}"));
+        let with_a = |css: &str| {
+            let mut contents = sheet(css);
+            for import in contents.pending_imports(None) {
+                let a = ImportedSheet::Loaded(a.clone());
+                contents = contents.with_import(&import.place, &a).unwrap();
+            }
+            Arc::new(contents)
+        };
+        let twice = with_a("@import 'a'; @import 'a' print; p {}");
+        let once = with_a("@import 'a'; q {}");
+        let of = |contents: &StyleSheetContents, index: usize| {
+            let import = contents.rules()[index].as_import().unwrap();
+            import.contents().unwrap().clone()
+        };
+        let places: Vec<ImportPlace> = twice
+            .pending_imports(None)
+            .into_iter()
+            .map(|import| import.place)
+            .collect();
+        assert_eq!(places.len(), 2);
+        assert!(Arc::ptr_eq(places[0].prelude(), places[1].prelude()));
+        assert_ne!(places[0], places[1]);
+
+        let mut sheets = ImportedSheets::default();
+        let c = loaded(sheet("c {}"));
+        let first = sheets.put(&twice, &places[0], &c).unwrap();
+        assert!(Arc::ptr_eq(
+            &first,
+            &sheets.put(&twice, &places[0], &c).unwrap()
+        ));
+        let other = sheets
+            .put(&twice, &places[0], &loaded(sheet("c {}")))
+            .unwrap();
+        assert!(!Arc::ptr_eq(&first, &other), "another sheet");
+        let c_failed = ImportedSheet::Failed(c.contents().unwrap().clone());
+        let failed = sheets.put(&twice, &places[0], &c_failed).unwrap();
+        assert!(!Arc::ptr_eq(&first, &failed) && failed.import_failed());
+        assert!(!first.is_import_pending(&places[0]));
+        assert!(first.is_import_pending(&places[1]), "each its own");
+        assert!(Arc::ptr_eq(&of(&first, 1), &a));
+        let both = sheets.put(&first, &places[1], &c).unwrap();
+        assert!(!both.has_pending_imports());
+        assert!(Arc::ptr_eq(&of(&both, 0), &of(&both, 1)));
+
+        let place = once.pending_imports(None).remove(0).place;
+        let once = sheets.put(&once, &place, &c).unwrap();
+        assert!(Arc::ptr_eq(&of(&once, 0), &of(&both, 0)));
+        assert_eq!(
+            of(&once, 0).rules()[0].as_import().unwrap().rules().len(),
+            1
+        );
+        assert!(sheets.put(&once, &places[0], &c).is_none(), "another's");
+    }
+
+    #[test]
+    fn sheets_that_are_gone_are_let_go_of() {
+        let mut sheets = ImportedSheets::default();
+        let c = loaded(sheet("c {}"));
+        let imports = Arc::new(sheet("@import 'c'"));
+        let place = imports.pending_imports(None).remove(0).place;
+        let kept = sheets.put(&imports, &place, &c).unwrap();
+        for _ in 0..1000 {
+            let imports = Arc::new(sheet("@import 'c'"));
+            let place = imports.pending_imports(None).remove(0).place;
+            let gone = Arc::downgrade(&sheets.put(&imports, &place, &c).unwrap());
+            assert!(gone.upgrade().is_none(), "what they became isn't kept");
+        }
+        assert!(sheets.made.len() <= 16, "{}", sheets.made.len());
+        let again = sheets.put(&imports, &place, &c).unwrap();
+        assert!(Arc::ptr_eq(&kept, &again));
+        // Those before are, while that is there.
+        let before = Arc::downgrade(&imports);
+        drop(imports);
+        assert!(before.upgrade().is_some());
     }
 
     fn selectors(set: &RuleSet) -> Vec<String> {

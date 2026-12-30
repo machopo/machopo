@@ -822,6 +822,7 @@ mod tests {
                 protocol: "http/1.1".into(),
                 encoded_headers_length: 10,
                 cache_state: protocol::network::CacheState::NotCached,
+                fresh_until: None,
                 timing_allow_passed: false,
                 effective_referrer: None,
                 permanent_redirect_url: None,

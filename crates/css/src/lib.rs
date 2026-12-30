@@ -97,8 +97,8 @@ pub use crate::font_face::{
     font_face_dashed_descriptor, font_face_dashed_descriptors,
 };
 pub use crate::import::{
-    ImportLayer, ImportPrelude, ImportRule, ImportScope, ImportSupports, ImportedSheet,
-    MAX_IMPORT_DEPTH, PendingImport, imports_of, may_have_imports,
+    ImportLayer, ImportPlace, ImportPrelude, ImportRule, ImportScope, ImportSupports,
+    ImportedSheet, ImportedSheets, MAX_IMPORT_DEPTH, PendingImport, imports_of, may_have_imports,
 };
 pub use crate::property_registry::{
     PropertyRegistration, PropertyRegistrationError, PropertyRegistry, PropertyRule,

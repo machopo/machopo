@@ -1493,6 +1493,15 @@ impl<E: FrameEngine> Frames<E> {
         self.frames.values()
     }
 
+    /// `Cx::forget_loaded_sheets` of `origin` in every frame's document.
+    pub fn forget_loaded_sheets(&self, dom: &mut Dom, origin: &url::Origin) {
+        dom.mutate(|cx| {
+            for frame in self.iter() {
+                cx.forget_loaded_sheets(frame.document.get(cx.gc), origin);
+            }
+        });
+    }
+
     /// The frames belonging to local root `root`, in creation order.
     pub fn iter_in(&self, dom: &Dom, root: FrameId) -> impl Iterator<Item = &LocalFrame<E>> {
         self.ids_in(dom, root)

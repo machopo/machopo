@@ -215,6 +215,7 @@ impl XmlPage {
             opaque: false,
             referrer_policy: None,
             body: js.as_bytes(),
+            fresh_until: None,
         });
         let engine = self.engine.take().expect("engine");
         let (handled, engine) = script_fetched(
@@ -246,6 +247,7 @@ impl XmlPage {
             opaque: false,
             referrer_policy: None,
             body: css.as_bytes(),
+            fresh_until: None,
         });
         let engine = self.engine.take().expect("engine");
         let (handled, _, engine) = sheet_fetched(

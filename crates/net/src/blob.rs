@@ -568,6 +568,8 @@ pub(crate) fn respond(
             protocol: "blob".to_owned(),
             encoded_headers_length: 0,
             cache_state: protocol::network::CacheState::NotCached,
+            // Its URL may be revoked.
+            fresh_until: None,
             timing_allow_passed: false,
             effective_referrer,
             permanent_redirect_url: None,

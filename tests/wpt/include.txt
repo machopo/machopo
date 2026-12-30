@@ -531,6 +531,17 @@ html/semantics/scripting-1/the-script-element/script-text-modifications-csp.html
 html/semantics/scripting-1/the-script-element/script-text-modifications.html
 html/semantics/scripting-1/the-script-element/moving-between-documents/
 
+# Scripts wait for the sheets before them, and for what those import.
+html/semantics/scripting-1/the-script-element/execution-timing/106-defer-import.html
+html/semantics/scripting-1/the-script-element/execution-timing/106-external-import.html
+html/semantics/scripting-1/the-script-element/execution-timing/106-external-module-import.html
+html/semantics/scripting-1/the-script-element/execution-timing/106-import-xhtml.xhtml
+html/semantics/scripting-1/the-script-element/execution-timing/106-import.html
+html/semantics/scripting-1/the-script-element/execution-timing/106-module-import.html
+html/semantics/scripting-1/the-script-element/execution-timing/107-import.html
+html/semantics/scripting-1/the-script-element/execution-timing/150-import-xhtml.xhtml
+html/semantics/scripting-1/the-script-element/execution-timing/150-import.html
+
 # `HTMLLinkElement`'s `relList` and `as`, `<style>` and `<link>` sheets
 # (`LinkStyle`), their `type`, `media` and `disabled`, what loads for them,
 # what that blocks, and their `load` and `error`. The rest of
@@ -3238,6 +3249,13 @@ css/CSS2/syntax/import-001.xht
 css/CSS2/syntax/uri-001.xht
 css/CSS2/syntax/uri-002.xht
 css/CSS2/syntax/uri-018.xht
+
+# `@import` by a string and by `url()`, for one medium and for several, and in
+# an SVG document's `<style>`.
+css/CSS2/css1/c11-import-000.xht
+css/CSS2/css1/c64-uri-000.xht
+css/CSS2/media/
+svg/styling/style-sheet-interfaces.svg
 
 # css/CSS2/selectors: every test but those of `::first-letter` and
 # `::first-line` (and their case-insensitive names, `pseudo-002`, `-006`),

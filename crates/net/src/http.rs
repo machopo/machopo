@@ -19,9 +19,11 @@ use url::Url;
 use crate::NetworkContextParams;
 use crate::blocked_loopback::BlockedLoopbackPorts;
 use crate::content_encoding;
+use crate::cookies::Time;
 use crate::host_mapping::{HostMapping, HostMappingRules};
 use crate::http_cache;
 use crate::http_cache::body::{ReadFailure, StoredBody};
+use crate::http_cache::headers;
 use crate::http_cache::partial::PartialBody;
 use crate::request_groups::{GroupKey, MAX_REQUESTS_PER_GROUP, RequestGroups, RequestSlot};
 
@@ -53,6 +55,9 @@ pub(crate) struct RawResponse {
     /// Whether the HTTP cache answered it from a stored response, not the
     /// network, and how (`HttpResponseInfo::was_cached`).
     pub(crate) cache_state: CacheState,
+    /// Until when it may be used again without asking its server
+    /// (`ResponseHead::fresh_until`); none if it isn't to be kept.
+    pub(crate) fresh_until: Option<Time>,
 }
 
 impl RawResponse {
@@ -406,6 +411,11 @@ impl HttpTransport {
             receive_headers_end,
             response_end: receive_headers_end,
         };
+        let response_time = Time::now();
+        let took = receive_headers_end.saturating_since(request_start);
+        let took = i64::try_from(took.as_micros()).unwrap_or(i64::MAX);
+        let request_time = response_time.saturating_add_micros(took.saturating_neg());
+        let fresh_until = headers::fresh_until(status, &headers, request_time, response_time);
         Ok(RawResponse {
             status,
             status_text,
@@ -416,6 +426,7 @@ impl HttpTransport {
             protocol,
             encoded_headers_length,
             cache_state: CacheState::NotCached,
+            fresh_until,
         })
     }
 }

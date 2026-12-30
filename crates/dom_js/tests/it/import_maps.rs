@@ -296,6 +296,7 @@ impl ParsedPage {
             opaque: false,
             referrer_policy: None,
             body,
+            fresh_until: None,
         });
         let engine = self.engine.take().expect("engine");
         let (handled, engine) = script_fetched(

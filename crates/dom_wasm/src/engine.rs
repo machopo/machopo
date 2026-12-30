@@ -2092,9 +2092,10 @@ impl ScriptEngine for WasmEngine {
             objects: NoObjects,
         })
     }
-    fn clear_loaded_images_for_origin(&mut self, origin: &dom_api::Origin) {
+    fn clear_loaded_for_origin(&mut self, origin: &dom_api::Origin) {
         if let Some(dom) = self.dom.as_mut() {
             dom.mutate(|cx| cx.clear_loaded_images_for_origin(origin));
+            self.frames.forget_loaded_sheets(dom, origin);
         }
     }
 }

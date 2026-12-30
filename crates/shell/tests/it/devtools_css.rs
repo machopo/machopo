@@ -1106,6 +1106,54 @@ fn imported_sheets_are_told_with_their_rules() {
     assert_eq!(range(&keyframes["animationName"]["range"]), (3, 11, 3, 12));
 }
 
+/// A sheet imported at several places, whose rules are the same ones there,
+/// is a sheet at each: a rule an element matches is told as each one's where
+/// it applies, in turn.
+#[test]
+fn a_sheet_imported_twice_is_two() {
+    let (_machopo, mut page, document, server) = css_site(&[
+        (
+            "/",
+            Route::ok(
+                "text/html",
+                "<!DOCTYPE html><style>@import 'a.css'; @import 'a.css' print; \
+                 @import 'a.css';</style><p>p</p>",
+            ),
+        ),
+        ("/a.css", Route::ok("text/css", "@import 'c.css';")),
+        (
+            "/c.css",
+            Route::ok("text/css", "p { left: 1px; & { top: 1px } right: 1px }"),
+        ),
+    ]);
+    let headers = added(&mut page);
+    let all = [
+        "/", "/a.css", "/c.css", "/a.css", "/c.css", "/a.css", "/c.css",
+    ];
+    assert_eq!(paths(&headers), all);
+    assert_eq!(asked(&server, "/c.css"), 1);
+    for at in [2, 4, 6] {
+        let text = sheet_text(&mut page, &headers[at]["styleSheetId"]);
+        assert!(text.starts_with("p { left"), "{text}");
+    }
+    let (rules, _) = author_rules(&mut page, &document, "p");
+    let sheets = |property: &str| -> Vec<usize> {
+        rules
+            .iter()
+            .filter(|rule| rule["style"]["cssProperties"][0]["name"] == property)
+            .map(|rule| {
+                headers
+                    .iter()
+                    .position(|header| header["styleSheetId"] == rule["styleSheetId"])
+                    .unwrap()
+            })
+            .collect()
+    };
+    for property in ["left", "top", "right"] {
+        assert_eq!(sheets(property), [2, 6], "{property}");
+    }
+}
+
 /// An imported sheet is told come as it loads, which isn't a change of the
 /// one that imports it (its text is the same); script's edit of it is one
 /// of it alone; gone with its `@import`. One that `insertRule` puts in is

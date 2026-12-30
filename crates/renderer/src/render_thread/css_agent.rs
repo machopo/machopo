@@ -478,7 +478,13 @@ impl CssAgent {
 
     /// A rule an element matches, as DevTools' `CSS.CSSRule`: with where it
     /// is in its sheet (one of `sheets`), and the group rules it is in.
-    fn rule_json(&self, matched: &style::ExplainedRule, sheets: &[SheetInfo]) -> Value {
+    /// `environment` is what its document's media queries see.
+    fn rule_json(
+        &self,
+        matched: &style::ExplainedRule,
+        sheets: &[SheetInfo],
+        environment: Option<&css::media::MediaEnvironment>,
+    ) -> Value {
         let selectors: Vec<Value> = matched.rule.as_deref().map_or_else(
             || vec![json!({ "text": ":where(:scope)", "specificity": { "a": 0, "b": 0, "c": 0 } })],
             |style| {
@@ -510,7 +516,16 @@ impl CssAgent {
         let Some(outermost) = matched.sheet else {
             return rule;
         };
-        let place = find_in(sheets, outermost, &|rules| rule_path(rules, matched));
+        let applies = |media: &css::media::MediaQueryList| {
+            environment.is_none_or(|environment| media.matches(environment))
+        };
+        let place = find_in(
+            sheets,
+            outermost,
+            &applies,
+            &|rules| rule_path(rules, matched),
+            &mut matched.before.clone(),
+        );
         let id = self.sheet_id(place.as_ref().map_or(outermost, |place| place.sheet.id));
         rule["styleSheetId"] = id.clone().into();
         rule["style"]["styleSheetId"] = id.clone().into();
@@ -1089,12 +1104,15 @@ impl CssAgent {
                 };
                 let explained = explain(page, node);
                 let sheets = self.list_sheets(page.dom());
+                let environment = with_layout(page, node, |_, frame, _, document| {
+                    frame.media_environment(document)
+                });
                 let matches = |rules: &[style::ExplainedRule]| -> Vec<Value> {
                     rules
                         .iter()
                         .map(|matched| {
                             json!({
-                                "rule": self.rule_json(matched, &sheets),
+                                "rule": self.rule_json(matched, &sheets, environment.as_ref()),
                                 "matchingSelectors": matched.matching_selectors,
                             })
                         })
@@ -1608,14 +1626,22 @@ struct RulePlace<'a> {
 }
 
 /// The place of the rule that `path` finds, in the sheet of `sheets` whose id
-/// is `id` or one that it imports, at any depth.
+/// is `id` or one that it imports, at any depth, by `@import`s whose media
+/// `applies` says match. Not the first `before` places: imported twice, a
+/// sheet is of the same rules.
 fn find_in<'a>(
     sheets: &'a [SheetInfo],
     id: u64,
+    applies: &dyn Fn(&css::media::MediaQueryList) -> bool,
     path: &dyn Fn(&[CssRule]) -> Option<Vec<usize>>,
+    before: &mut usize,
 ) -> Option<RulePlace<'a>> {
     let sheet = sheets.iter().find(|sheet| sheet.id == id)?;
     if let Some(path) = path(sheet.contents.rules()) {
+        if let Some(less) = before.checked_sub(1) {
+            *before = less;
+            return None;
+        }
         return Some(RulePlace {
             within: Vec::new(),
             sheet,
@@ -1623,7 +1649,11 @@ fn find_in<'a>(
         });
     }
     sheet.imports.iter().find_map(|&(at, imported)| {
-        let mut place = find_in(sheets, imported, path)?;
+        let import = sheet.contents.rules().get(at)?.as_import()?;
+        if !applies(&import.media) {
+            return None;
+        }
+        let mut place = find_in(sheets, imported, applies, path, before)?;
         place.within.insert(0, (sheet, at));
         Some(place)
     })

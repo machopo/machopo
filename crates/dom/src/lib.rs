@@ -94,6 +94,7 @@ mod intersection;
 mod language;
 mod link_sheet;
 mod lists;
+mod loaded_sheets;
 mod media;
 mod media_controls;
 mod media_query;
@@ -273,7 +274,7 @@ pub use intersection::{
     IntersectionObserverEntry, IntersectionObserverOptions, IntersectionObserverPurpose,
     IntersectionObserverRoot,
 };
-pub use link_sheet::{SentImport, SentSheet, SheetOwner};
+pub use link_sheet::{SentImport, SentSheet, SheetOwner, SheetRequest};
 pub use lists::{
     CaretPosition, CssStyleDeclaration, DeclarationOwner, DomImplementation, DomMatrix, DomPoint,
     DomQuad, DomRect, DomRectList, DomStringMap, DomTokenList, NodeList, StyleTarget,
@@ -953,6 +954,11 @@ pub struct DocumentData {
     pub(crate) kept_media_query_lists: Member<HeapVector<EventTargetImpl>>,
     pub(crate) media_environment: External<Cell<Option<css::media::MediaEnvironment>>>,
     pub(crate) sheet_texts: External<Cell<Option<Box<cssom::SheetTextCache>>>>,
+    /// The sheets it loaded (`loaded_sheets`), and what its sheets became as
+    /// what they import came (`cssom`'s `set_imported_sheet`); taken and put back,
+    /// none until the first.
+    pub(crate) loaded_sheets: External<Cell<Option<Box<loaded_sheets::LoadedSheets>>>>,
+    pub(crate) imported_sheets: External<Cell<Option<Box<css::ImportedSheets>>>>,
     /// Its timeline's time (milliseconds, as of its last frame), the
     /// elements with animations (kept: one that left it has them canceled
     /// at the next frame), and the events its animations queued for the
@@ -1525,13 +1531,14 @@ struct Changes {
     /// The queued scripts' requests the host sent, by request, until their
     /// responses come (`Dom::note_script_sent`): as `sent_fetches`.
     sent_scripts: std::cell::RefCell<std::collections::HashMap<u64, fetch::SentScript>>,
-    /// The requests of `<link>`s' sheets and of `@import`s' the host sent, by
-    /// request, until their responses come (`Cx::sheet_sent`): as
-    /// `sent_fetches`.
-    sent_sheets: std::cell::RefCell<std::collections::HashMap<u64, link_sheet::SentSheet>>,
-    /// The owner of the sheet whose response is being handled, whose `load`
-    /// or `error` is its handler's to fire (`Cx::set_answered_sheet`).
-    answered_sheet: Cell<Option<NodeId>>,
+    /// The sheets of `<link>`s and `@import`s that wait for each request the
+    /// host sent for them, until its response comes (`Cx::sheet_sent`), one
+    /// at least: as `sent_fetches`.
+    sent_sheets: std::cell::RefCell<std::collections::HashMap<u64, Vec<link_sheet::SentSheet>>>,
+    /// The owners of the sheets whose response is being handled, whose
+    /// `load` or `error` is its handler's to fire
+    /// (`Cx::set_answered_sheets`).
+    answered_sheets: std::cell::RefCell<std::collections::HashSet<NodeId>>,
     /// The images an element's request stopped waiting for, or that a
     /// document that shut down used, since the last
     /// `Cx::take_unwanted_loads`, which looks at them: no one may want

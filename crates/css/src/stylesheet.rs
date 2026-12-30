@@ -23,9 +23,7 @@ use crate::animation::{animation_name_to_css, is_reserved};
 use crate::container::ContainerQueryList;
 use crate::css_url_data::UrlContext;
 use crate::font_face::FontFaceRule;
-use crate::import::{
-    ImportPrelude, ImportRule, ImportedSheet, can_insert, imports_of, parse_import_prelude,
-};
+use crate::import::{ImportPrelude, ImportRule, can_insert, parse_import_prelude};
 use crate::inspector::{Recorder, SourceRule, SourceRuleKind};
 use crate::media::{MediaEnvironment, MediaQueryList};
 use crate::properties::{DeclarationError, LonghandId, Shorthand};
@@ -1068,33 +1066,12 @@ impl StyleSheetContents {
         Some(self.with_rules(rules, Some(index)))
     }
 
-    /// These contents with `sheet` as the sheet of the `@import` of
-    /// `prelude`, one of these or, at any depth, of a sheet they imported;
-    /// `None` if it isn't there any more, or its `supports()` doesn't hold.
-    pub fn with_import(&self, prelude: &Arc<ImportPrelude>, sheet: &ImportedSheet) -> Option<Self> {
-        let (index, import) = imports_of(&self.rules).find_map(|(index, import)| {
-            let import = if Arc::ptr_eq(&import.prelude, prelude) {
-                if matches!(import.sheet, ImportedSheet::Refused) {
-                    return None;
-                }
-                import.with_sheet(sheet.clone())
-            } else {
-                import.with_contents(Arc::new(import.contents()?.with_import(prelude, sheet)?))
-            };
-            Some((index, import))
-        })?;
+    /// These contents with `import` as their rule at `index`, an `@import`
+    /// whose sheet came.
+    pub(crate) fn with_import_rule(&self, index: usize, import: ImportRule) -> Self {
         let mut rules = self.rules.clone();
         rules[index] = CssRule::Import(Arc::new(import));
-        Some(self.with_rules(rules, None))
-    }
-
-    /// [`Self::with_import`] of a sheet that loaded.
-    pub fn with_imported(
-        &self,
-        prelude: &Arc<ImportPrelude>,
-        contents: &Arc<StyleSheetContents>,
-    ) -> Option<Self> {
-        self.with_import(prelude, &ImportedSheet::Loaded(contents.clone()))
+        self.with_rules(rules, None)
     }
 
     /// Contents of `rules`, the `url()`s of the one at `changed` (just put

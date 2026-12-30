@@ -170,6 +170,9 @@ pub struct ExplainedRule {
     /// The id of the sheet it is of (`dom::Cx::style_sheet_id`); none for
     /// the UA's.
     pub sheet: Option<u64>,
+    /// How many times the sheet has the same rule before: sheets it imports
+    /// from one URL, by different `@import`s, are of the same rules.
+    pub before: usize,
     /// The indexes of its selectors the element matches.
     pub matching_selectors: Vec<usize>,
 }
@@ -2295,6 +2298,13 @@ impl StyleEngine {
                         }
                     };
                     let sheet = self.sheet_of(from);
+                    let set = &from.index.set;
+                    let before = (0..from.rule)
+                        .filter(|&earlier| {
+                            set.rules()[earlier].sheet == set.rules()[from.rule].sheet
+                                && set.rule_origin(earlier).is_same(set.rule_origin(from.rule))
+                        })
+                        .count();
                     let mut matching_selectors: Vec<usize> = matched
                         .iter()
                         .filter(|(matched_index, matched_rule, _, of)| {
@@ -2311,6 +2321,7 @@ impl StyleEngine {
                         nested_declarations,
                         origin,
                         sheet,
+                        before,
                         matching_selectors,
                     })
                 })

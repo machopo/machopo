@@ -338,6 +338,7 @@ mod tests {
             protocol: "h2",
             encoded_headers_length: 0,
             cache_state: protocol::network::CacheState::NotCached,
+            fresh_until: None,
         }
     }
 

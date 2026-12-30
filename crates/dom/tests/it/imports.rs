@@ -84,7 +84,7 @@ fn send<'gc>(cx: &Cx<'_, 'gc>, owner: NodeRef<'gc>, request_id: u64, import: &Pe
         SentSheet {
             owner: cx.node_id(owner),
             import: Some(SentImport {
-                prelude: import.prelude.clone(),
+                place: import.place.clone(),
                 charset: None,
             }),
             document: cx.node_id(cx.document_of(owner)),
@@ -93,6 +93,7 @@ fn send<'gc>(cx: &Cx<'_, 'gc>, owner: NodeRef<'gc>, request_id: u64, import: &Pe
             blocks_scripts: true,
             metadata: Default::default(),
             integrity: String::new(),
+            request: None,
         },
     );
 }
@@ -111,8 +112,8 @@ fn ask<'gc>(cx: &Cx<'_, 'gc>, owner: NodeRef<'gc>, first: u64) -> Vec<String> {
 
 /// The response of the request numbered `request_id`: `sheet`.
 fn come(cx: &Cx<'_, '_>, request_id: u64, sheet: &ImportedSheet) {
-    let (sent, owner) = cx.take_sent_sheet(request_id).expect("sent");
-    cx.import_came(owner.unwrap(), &sent.import.unwrap().prelude, sheet);
+    let (sent, owner) = cx.take_sent_sheets(request_id).pop().expect("sent");
+    cx.import_came(owner.unwrap(), &sent.import.unwrap().place, sheet);
 }
 
 /// The events queued at elements, taken, and how many tasks of `<style>`s'
@@ -363,10 +364,10 @@ fn what_is_never_fetched_is_settled_at_once() {
         let document = cx.document_of(body);
         let itself = style(cx, body, "@import ''; @import 'https://example.test/#a';");
         assert!(ask(cx, itself, 1).is_empty());
-        cx.set_answered_sheet(Some(cx.node_id(itself)));
+        cx.set_answered_sheets([cx.node_id(itself)].into());
         cx.queue_imports_event(itself);
         assert_eq!(queued(cx, body), (vec![], 0));
-        cx.set_answered_sheet(None);
+        cx.set_answered_sheets(Default::default());
         cx.queue_imports_event(itself);
         assert_eq!(queued(cx, body), (vec![LOAD], 0));
         assert!(cx.take_failed_loads(document).is_empty());
@@ -614,7 +615,7 @@ fn an_import_blocks_scripts_while_its_element_is_in_the_document() {
         assert!(!cx.sheets_block_scripts(document), "no stylesheet");
         cx.remove_attribute(style, "type");
         assert!(cx.sheets_block_scripts(document));
-        cx.take_sent_sheet(1).unwrap();
+        cx.take_sent_sheets(1).pop().unwrap();
         assert!(!cx.sheets_block_scripts(document));
         assert!(!cx.render_blocking_sheet_loading(document));
     });
@@ -640,5 +641,126 @@ fn styles_of_one_text_each_have_their_imports() {
         assert!(unwanted(cx).is_empty(), "the other's still comes");
         come(cx, 2, &ImportedSheet::failed());
         assert_eq!(cx.take_imports_event(other), Some(ERROR));
+    });
+}
+
+/// Of what `owner`'s sheet is now.
+fn contents_of<'gc>(cx: &Cx<'_, 'gc>, owner: NodeRef<'gc>) -> Arc<StyleSheetContents> {
+    cx.style_sheet_contents(cx.owner_sheet(owner).unwrap())
+        .clone()
+}
+
+/// `<style>`s that wait for the same response share their contents after it
+/// too, for style to index their rules once: at each of their `@import`s,
+/// two of one URL among them, at what those import, and at what is never
+/// fetched. One of another text, or edited by script, is of its own, with
+/// the same imported sheet, before and after what that imports comes.
+#[test]
+fn sheets_that_wait_for_one_response_stay_of_one_contents() {
+    let mut dom = Dom::new();
+    dom.mutate(|cx| {
+        let body = page(cx);
+        let text = "@import 'a.css'; @import ''; @import 'a.css'; @import 'http://['; p {}";
+        let (one, other) = (style(cx, body, text), style(cx, body, text));
+        let edited = style(cx, body, text);
+        let another = style(cx, body, "@import 'a.css'; b {}");
+        insert(cx, cx.owner_sheet(edited).unwrap(), "i {}", 4);
+        let all = [one, other, edited, another];
+        let same = |[a, b]: [_; 2]| Arc::ptr_eq(&contents_of(cx, a), &contents_of(cx, b));
+        assert!(same([one, other]) && !same([one, edited]));
+
+        let ask = |request_id: u64, imports: usize| {
+            for owner in all {
+                for import in cx.take_imports_to_load(owner) {
+                    send(cx, owner, request_id, &import);
+                }
+            }
+            let waiting = cx.take_sent_sheets(request_id);
+            assert_eq!(waiting.len(), imports);
+            waiting
+                .into_iter()
+                .map(|(sent, owner)| (owner.unwrap(), sent.import.unwrap().place))
+                .collect::<Vec<_>>()
+        };
+        let came = |waiting: Vec<(_, css::ImportPlace)>, sheet: &Arc<StyleSheetContents>| {
+            for (owner, place) in waiting {
+                cx.import_came(owner, &place, &ImportedSheet::Loaded(sheet.clone()));
+            }
+        };
+        let waiting = ask(1, 7);
+        assert!(same([one, other]), "as what isn't fetched is settled");
+        let a = contents("https://example.test/a.css", "@import 'c.css'; u {}");
+        came(waiting, &a);
+        assert!(same([one, other]) && !same([one, edited]) && !same([one, another]));
+        assert_eq!(contents_of(cx, one).rules().len(), 5);
+        assert_eq!(contents_of(cx, edited).rules().len(), 6);
+        let imported = |owner, at: usize| {
+            let contents = contents_of(cx, owner);
+            contents.rules()[at]
+                .as_import()
+                .unwrap()
+                .contents()
+                .cloned()
+        };
+        for owner in all {
+            assert!(imported(owner, 0).is_some_and(|sheet| Arc::ptr_eq(&sheet, &a)));
+        }
+        assert!(imported(one, 2).is_some_and(|sheet| Arc::ptr_eq(&sheet, &a)));
+        // Each is to be looked at for what that imports.
+        assert!(listed(cx, body, &all));
+
+        // At each of an owner's two places too, both then of the same.
+        let waiting = ask(2, 7);
+        let c = contents("https://example.test/c.css", "s {}");
+        came(waiting, &c);
+        assert!(same([one, other]));
+        let a = imported(one, 0).unwrap();
+        assert_eq!(a.rules()[0].as_import().unwrap().rules().len(), 1);
+        assert!(imported(one, 2).is_some_and(|sheet| Arc::ptr_eq(&sheet, &a)));
+        for owner in all {
+            assert!(imported(owner, 0).is_some_and(|sheet| Arc::ptr_eq(&sheet, &a)));
+            // All but `another` have one whose URL doesn't parse.
+            let event = if Gc::ptr_eq(owner, another) {
+                LOAD
+            } else {
+                ERROR
+            };
+            assert_eq!(cx.take_imports_event(owner), Some(event));
+        }
+    });
+}
+
+/// `<style>`s of the same text put in one after another, each once the one
+/// before has all it imports, are of the same contents as it then: style
+/// indexes their rules once.
+#[test]
+fn sheets_given_the_same_one_after_another_are_of_one_contents() {
+    let mut dom = Dom::new();
+    dom.mutate(|cx| {
+        let body = page(cx);
+        let a = contents("https://example.test/a.css", "@import 'b.css'; u {}");
+        let b = contents("https://example.test/b.css", "s {}");
+        let add = |text: &str| {
+            let style = style(cx, body, text);
+            for sheet in [&a, &b] {
+                for import in cx.take_imports_to_load(style) {
+                    cx.import_came(style, &import.place, &ImportedSheet::Loaded(sheet.clone()));
+                }
+            }
+            contents_of(cx, style)
+        };
+        let text = "@import 'a.css'; @import 'http://['; p {}";
+        let first = add(text);
+        assert!(!first.has_pending_imports());
+        for _ in 0..3 {
+            assert!(Arc::ptr_eq(&first, &add(text)));
+        }
+        let other = add("@import 'a.css'; b {}");
+        let imported = |contents: &StyleSheetContents| {
+            let import = contents.rules()[0].as_import().unwrap();
+            import.contents().unwrap().clone()
+        };
+        assert!(!Arc::ptr_eq(&first, &other));
+        assert!(Arc::ptr_eq(&imported(&first), &imported(&other)));
     });
 }

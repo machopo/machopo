@@ -8225,6 +8225,10 @@ impl dom_api::LoadSink for RendererLoadSink {
         Some(request_id)
     }
 
+    fn cache_disabled(&self) -> bool {
+        self.network_agent.cache_disabled()
+    }
+
     fn register_blob_url(&self, frame: FrameId, loader: u64, url: &str, data: &dom::BlobData) {
         self.blob_urls.register(url, frame, loader, data);
     }

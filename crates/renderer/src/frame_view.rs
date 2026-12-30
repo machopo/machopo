@@ -8026,10 +8026,11 @@ mod tests {
                             blocks_scripts: false,
                             metadata: Default::default(),
                             integrity: String::new(),
+                            request: None,
                         },
                     );
                 } else {
-                    cx.take_sent_sheet(1);
+                    cx.take_sent_sheets(1);
                 }
             });
         };

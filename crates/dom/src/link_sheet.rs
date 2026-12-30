@@ -16,11 +16,18 @@
 //! script let go of it, or once all that its sheet imports has come. One
 //! whose owner is taken out of its document or made no stylesheet by the
 //! end of the task, whose `@import` is gone, or whose document is, is
-//! wanted no more: its host cancels it, and it blocks nothing and fires
-//! nothing (Blink's `LinkStyle` letting go of its resource, whose loader
-//! cancels with no client left).
+//! wanted no more: it blocks nothing and fires nothing.
+//!
+//! One asked for as another still on its way was waits for that one's
+//! response (`Cx::sheet_on_its_way`; Blink's `ResourceFetcher` giving both
+//! one resource): each of a component's shadow trees has the same, and a
+//! server that wants each request to ask it again would be asked by them one
+//! after another. The host cancels a request once no sheet waits for it. All
+//! are of the same contents then, and stay so as what those import comes
+//! (`Cx::set_imported_sheet`), so that style indexes their rules once. One
+//! asked for once that came may do with what came (`loaded_sheets`).
 
-use std::sync::Arc;
+use std::collections::HashSet;
 
 use elise::{Gc, HeapVector, Member};
 
@@ -41,10 +48,10 @@ const SHEET_REQUESTED: u32 = ALREADY_STARTED;
 /// which `<link>` otherwise never uses.
 const LINK_EXPLICITLY_ENABLED: u32 = NON_BLOCKING;
 
-/// A `<link>`'s sheet, or an `@import`'s, whose request the host sent
-/// (`Cx::sheet_sent`): the element whose sheet it is or is imported by, its
-/// document, the URL asked for, and whether it blocks its document's
-/// rendering and its parser's scripts.
+/// A `<link>`'s sheet, or an `@import`'s, that waits for a request the host
+/// sent (`Cx::sheet_sent`), others perhaps waiting for the same: the element
+/// whose sheet it is or is imported by, its document, the URL asked for, and
+/// whether it blocks its document's rendering and its parser's scripts.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SentSheet {
     pub owner: NodeId,
@@ -60,33 +67,45 @@ pub struct SentSheet {
     /// Snapshotted Subresource Integrity metadata (`<link integrity>`):
     /// verified once the body arrives.
     pub integrity: String,
+    /// What else there is to its request; none for one that no other sheet
+    /// is to wait for: its document's policy refused it.
+    pub request: Option<SheetRequest>,
 }
 
-/// The `@import` a sheet was asked for by: which it is, and the name of the
-/// encoding of the sheet it is in, if that is told, which is its sheet's if
-/// that declares none.
-#[derive(Clone)]
+/// What a sheet's request is besides its URL and what `SentSheet` says of
+/// it, as far as its response, or who is told of it, depends on it. Not its
+/// referrer, which each sheet that imports another has its own of: nor does
+/// Blink's `Resource::CanReuse` or Gecko's `SheetLoadDataHashKey` look at it,
+/// and an HTTP cache answers whatever it is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SheetRequest {
+    pub cors: Option<crate::ScriptCors>,
+    /// The name of the encoding its sheet is of if it declares none.
+    pub encoding: &'static str,
+    pub upgrade_if_insecure: bool,
+    /// Whether its document's `performance` has an entry of it.
+    pub timed: bool,
+}
+
+impl SentSheet {
+    /// Whether one request does for both.
+    pub(crate) fn asks_as(&self, other: &Self) -> bool {
+        self.request.is_some()
+            && self.request == other.request
+            && self.document == other.document
+            && self.url == other.url
+            && self.metadata == other.metadata
+            && self.integrity == other.integrity
+    }
+}
+
+/// The `@import` a sheet was asked for by: which of its owner's sheet's it
+/// is, and the name of the encoding of the sheet it is in, if that is told,
+/// which is its sheet's if that declares none.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SentImport {
-    pub prelude: Arc<css::ImportPrelude>,
+    pub place: css::ImportPlace,
     pub charset: Option<&'static str>,
-}
-
-/// Which `@import` it is counts, not what it says: two may say the same.
-impl PartialEq for SentImport {
-    fn eq(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.prelude, &other.prelude) && self.charset == other.charset
-    }
-}
-
-impl Eq for SentImport {}
-
-impl std::fmt::Debug for SentImport {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("SentImport")
-            .field("href", &self.prelude.href)
-            .field("charset", &self.charset)
-            .finish()
-    }
 }
 
 /// An element or a processing instruction that may have a sheet to ask for
@@ -99,9 +118,11 @@ pub struct SheetOwner<'gc> {
 }
 
 impl Dom {
-    /// The sheet whose request is `request_id`, if one is.
+    /// The first of the sheets that wait for request `request_id`, if one
+    /// does: what it says of the request, they all do.
     pub fn sent_sheet(&self, request_id: u64) -> Option<SentSheet> {
-        self.changes.sent_sheets.borrow().get(&request_id).cloned()
+        let sent = self.changes.sent_sheets.borrow();
+        sent.get(&request_id)?.first().cloned()
     }
 
     /// How many of the sheets' requests sent are `document`'s.
@@ -110,7 +131,7 @@ impl Dom {
             .sent_sheets
             .borrow()
             .values()
-            .filter(|sent| sent.document == document)
+            .filter(|sheets| sheets.first().is_some_and(|sent| sent.document == document))
             .count()
     }
 
@@ -121,6 +142,7 @@ impl Dom {
             .sent_sheets
             .borrow()
             .values()
+            .flatten()
             .any(|sent| sent.document == document && sent.blocks_render)
     }
 
@@ -132,6 +154,7 @@ impl Dom {
             .sent_sheets
             .borrow()
             .values()
+            .flatten()
             .any(|sent| sent.document == document && sent.blocks_scripts)
     }
 }
@@ -325,24 +348,28 @@ impl<'gc> Cx<'_, 'gc> {
         }
         self.set_imports_loading(owner, true);
         let id = self.node_id(owner);
-        let sent: std::collections::HashSet<*const css::ImportPrelude> = self
+        let sent: HashSet<css::ImportPlace> = self
             .changes
             .sent_sheets
             .borrow()
             .values()
+            .flatten()
             .filter(|sent| sent.owner == id)
-            .filter_map(|sent| Some(Arc::as_ptr(&sent.import.as_ref()?.prelude)))
+            .filter_map(|sent| Some(sent.import.as_ref()?.place.clone()))
             .collect();
         imports.retain(|import| {
-            let settled = if import.skipped {
+            let sheet_of_it = if import.skipped {
                 css::ImportedSheet::Skipped
             } else if import.url.is_none() {
-                self.note_load_failed(self.document_of(owner), import.prelude.href.to_string());
-                css::ImportedSheet::failed()
+                self.note_load_failed(
+                    self.document_of(owner),
+                    import.place.prelude().href.to_string(),
+                );
+                self.with_imported_sheets(self.document_of(owner), |sheets| sheets.unfetched())
             } else {
-                return !sent.contains(&Arc::as_ptr(&import.prelude));
+                return !sent.contains(&import.place);
             };
-            self.set_imported_sheet(sheet, &import.prelude, &settled);
+            self.set_imported_sheet(sheet, &import.place, &sheet_of_it);
             false
         });
         imports
@@ -360,19 +387,17 @@ impl<'gc> Cx<'_, 'gc> {
         }
     }
 
-    /// The sheet of the `@import` of `prelude`, one of those `owner`'s sheet
-    /// has at any depth, is `imported` now, if it is still there; what that
-    /// imports is to be asked for.
+    /// The sheet of the `@import` at `place` in `owner`'s sheet is
+    /// `imported` now, if it is still there; what that imports is to be
+    /// asked for.
     pub fn import_came(
         &self,
         owner: NodeRef<'gc>,
-        prelude: &Arc<css::ImportPrelude>,
+        place: &css::ImportPlace,
         imported: &css::ImportedSheet,
     ) {
-        let Some(sheet) = self.owner_sheet(owner) else {
-            return;
-        };
-        if self.set_imported_sheet(sheet, prelude, imported)
+        if let Some(sheet) = self.owner_sheet(owner)
+            && self.set_imported_sheet(sheet, place, imported)
             && let css::ImportedSheet::Loaded(contents) = imported
             && contents.has_pending_imports()
         {
@@ -382,7 +407,7 @@ impl<'gc> Cx<'_, 'gc> {
 
     /// `owner`, whose sheet has `@import`s to load, or may, fires its event
     /// once they have, or (not `loading`) doesn't.
-    pub(crate) fn set_imports_loading(&self, owner: NodeRef<'gc>, loading: bool) {
+    pub fn set_imports_loading(&self, owner: NodeRef<'gc>, loading: bool) {
         // A processing instruction has no events.
         if self.kind(owner) != crate::NodeKind::Element {
             return;
@@ -421,9 +446,14 @@ impl<'gc> Cx<'_, 'gc> {
 
     /// `take_imports_event`'s event queued at `owner`, unless a response to
     /// one of its sheets' requests is being handled, which fires it then
-    /// and there (`set_answered_sheet`).
+    /// and there (`set_answered_sheets`).
     pub fn queue_imports_event(&self, owner: NodeRef<'gc>) {
-        if self.changes.answered_sheet.get() == Some(self.node_id(owner)) {
+        if self
+            .changes
+            .answered_sheets
+            .borrow()
+            .contains(&self.node_id(owner))
+        {
             return;
         }
         if let Some(event) = self.take_imports_event(owner) {
@@ -431,15 +461,26 @@ impl<'gc> Cx<'_, 'gc> {
         }
     }
 
-    /// A response to a request of a sheet of `owner` is being handled (none:
+    /// A response to a request of sheets of `owners` is being handled (none:
     /// it was).
-    pub fn set_answered_sheet(&self, owner: Option<NodeId>) {
-        self.changes.answered_sheet.set(owner);
+    pub fn set_answered_sheets(&self, owners: HashSet<NodeId>) {
+        self.changes.answered_sheets.replace(owners);
     }
 
-    /// The host sent `sent`'s request as `request_id`, for `owner` of its
-    /// document: kept till its response comes, which the document's `load`
-    /// waits for.
+    /// The request on its way that does for `sheet` too, about to be asked
+    /// for, if there is one: it is to wait for that (`sheet_sent`).
+    pub fn sheet_on_its_way(&self, sheet: &SentSheet) -> Option<u64> {
+        self.changes
+            .sent_sheets
+            .borrow()
+            .iter()
+            .find(|(_, sheets)| sheets.first().is_some_and(|sent| sent.asks_as(sheet)))
+            .map(|(&request_id, _)| request_id)
+    }
+
+    /// The host sent `sent`'s request as `request_id`, or had
+    /// (`sheet_on_its_way`), for `owner` of its document: kept till its
+    /// response comes, which the document's `load` waits for.
     pub fn sheet_sent(&self, owner: NodeRef<'gc>, request_id: u64, sent: SentSheet) {
         let Some(document) = self.node_by_id(sent.document) else {
             return;
@@ -458,66 +499,99 @@ impl<'gc> Cx<'_, 'gc> {
         self.changes
             .sent_sheets
             .borrow_mut()
-            .insert(request_id, sent);
+            .entry(request_id)
+            .or_default()
+            .push(sent);
     }
 
-    /// The sheet whose request is `request_id`, its response come: no
-    /// longer kept, and its document's `load` no longer waits for it. Its
-    /// owner too, unless it is gone.
-    pub fn take_sent_sheet(&self, request_id: u64) -> Option<(SentSheet, Option<NodeRef<'gc>>)> {
-        let sent = self.changes.sent_sheets.borrow_mut().remove(&request_id)?;
-        let owner = self.node_by_id(sent.owner);
-        if let Some(document) = self.node_by_id(sent.document) {
+    /// The sheets that wait for request `request_id`, its response come, in
+    /// the order they asked: no longer kept, and their document's `load` no
+    /// longer waits for it. Each with its owner, unless that is gone.
+    pub fn take_sent_sheets(&self, request_id: u64) -> Vec<(SentSheet, Option<NodeRef<'gc>>)> {
+        let sheets = self.changes.sent_sheets.borrow_mut().remove(&request_id);
+        if let Some(document) = sheets
+            .as_ref()
+            .and_then(|sheets| self.node_by_id(sheets.first()?.document))
+        {
             self.remove_load_request(document, request_id);
-            if let Some(list) = self
-                .document_data(document)
-                .and_then(|data| data.pending_sheet_owners.get(self.gc))
-                && let Some(owner) = owner
-                && let Some(at) = (0..list.len()).find(|&at| {
-                    list.get(self.gc, at)
-                        .is_some_and(|kept| Gc::ptr_eq(kept, owner))
-                })
-            {
-                list.remove(self.gc, at);
-            }
         }
-        Some((sent, owner))
+        sheets
+            .into_iter()
+            .flatten()
+            .map(|sent| {
+                let owner = self.sheet_waits_no_more(&sent);
+                (sent, owner)
+            })
+            .collect()
     }
 
-    /// The sheets loading that no one wants any more (`sheet_wanted`). Each
-    /// that `ours` says is its caller's is taken as its response would be
-    /// (`take_sent_sheet`: its document's `load` and parser's scripts wait
-    /// for it no more), no event fired, and its owner asks again if it is
-    /// put back. An element still there whose sheet waits for no `@import`
-    /// now, the last that did gone, has its event queued. Every sheet
-    /// loading is looked at: a page has few at a time. And whether one taken
-    /// blocked scripts.
+    /// `sent`'s owner, unless it is gone: no longer kept for it.
+    fn sheet_waits_no_more(&self, sent: &SentSheet) -> Option<NodeRef<'gc>> {
+        let owner = self.node_by_id(sent.owner)?;
+        if let Some(list) = self
+            .node_by_id(sent.document)
+            .and_then(|document| self.document_data(document))
+            .and_then(|data| data.pending_sheet_owners.get(self.gc))
+            && let Some(at) = (0..list.len()).find(|&at| {
+                list.get(self.gc, at)
+                    .is_some_and(|kept| Gc::ptr_eq(kept, owner))
+            })
+        {
+            list.remove(self.gc, at);
+        }
+        Some(owner)
+    }
+
+    /// The requests of sheets that no one wants any more (`sheet_wanted`),
+    /// for the host to cancel. A sheet not wanted of a request that `ours`
+    /// says is its caller's waits for it no more, nor does what it blocked,
+    /// no event fired, and its owner asks again if it is put back; the
+    /// request is taken once none waits for it (its document's `load` no
+    /// longer does). An element still there whose sheet waits for no
+    /// `@import` now, the last that did gone, has its event queued. Every
+    /// sheet loading is looked at: a page has few at a time. And whether one
+    /// not wanted blocked scripts.
     pub(crate) fn take_unwanted_sheets(
         &self,
         mut ours: impl FnMut(u64) -> bool,
     ) -> (Vec<u64>, bool) {
-        let sent: Vec<(u64, SentSheet)> = self
-            .changes
-            .sent_sheets
-            .borrow()
-            .iter()
-            .map(|(&request_id, sent)| (request_id, sent.clone()))
-            .collect();
+        let mut requests: Vec<u64> = self.changes.sent_sheets.borrow().keys().copied().collect();
+        requests.retain(|&request_id| ours(request_id));
         let mut taken = Vec::new();
         let mut blocked_scripts = false;
-        for (request_id, sent) in sent {
-            if self.sheet_wanted(&sent) || !ours(request_id) {
-                continue;
+        for request_id in requests {
+            // Out of the record as each is looked at, which may have a sheet
+            // made.
+            let sheets = self.changes.sent_sheets.borrow_mut().remove(&request_id);
+            let (wanted, unwanted): (Vec<_>, Vec<_>) = sheets
+                .into_iter()
+                .flatten()
+                .partition(|sent| self.sheet_wanted(sent));
+            if wanted.is_empty() {
+                if let Some(document) = unwanted
+                    .first()
+                    .and_then(|sent| self.node_by_id(sent.document))
+                {
+                    self.remove_load_request(document, request_id);
+                }
+                taken.push(request_id);
+            } else {
+                self.changes
+                    .sent_sheets
+                    .borrow_mut()
+                    .insert(request_id, wanted);
             }
-            if let Some((sent, Some(owner))) = self.take_sent_sheet(request_id) {
+            for sent in unwanted {
+                blocked_scripts |= sent.blocks_scripts;
+                let Some(owner) = self.sheet_waits_no_more(&sent) else {
+                    continue;
+                };
                 if sent.import.is_none() {
                     self.set_flag(owner, SHEET_REQUESTED, false);
                 } else {
                     self.queue_imports_event(owner);
                 }
             }
-            blocked_scripts |= sent.blocks_scripts;
-            taken.push(request_id);
         }
         (taken, blocked_scripts)
     }
@@ -539,7 +613,7 @@ impl<'gc> Cx<'_, 'gc> {
                 && sent.import.as_ref().is_none_or(|import| {
                     self.owner_sheet(owner).is_some_and(|sheet| {
                         self.style_sheet_contents(sheet)
-                            .is_import_pending(&import.prelude)
+                            .is_import_pending(&import.place)
                     })
                 })
         })
@@ -553,6 +627,7 @@ impl<'gc> Cx<'_, 'gc> {
             .sent_sheets
             .borrow()
             .values()
+            .flatten()
             .any(|sent| sent.document == id && sent.blocks_render)
     }
 
@@ -568,6 +643,7 @@ impl<'gc> Cx<'_, 'gc> {
             .sent_sheets
             .borrow()
             .values()
+            .flatten()
             .filter(|sent| sent.document == id && sent.blocks_scripts)
             .cloned()
             .collect();

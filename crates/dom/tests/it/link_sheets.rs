@@ -2,10 +2,11 @@
 //! in its document; the requests sent kept by number till their responses
 //! come, each blocking its document's rendering, its parser's scripts and
 //! its `load` as it was sent; a `<link>` taken away blocks scripts no
-//! more, and is kept till its response comes.
+//! more, and is kept till its response comes. One asked for as another on
+//! its way was waits for that one's.
 
 use dom::{Cx, Dom, NodeRef, QualName, ScriptFlags, SentSheet, ShadowRootInit, ShadowRootMode};
-use dom::{NodeRoot, SlotAssignmentMode};
+use dom::{NodeRoot, ScriptCors, SheetRequest, SlotAssignmentMode};
 
 /// A document at `https://example.test/` with a window and a `<body>`:
 /// the `<body>`.
@@ -58,6 +59,7 @@ fn send<'gc>(
             blocks_scripts,
             metadata: Default::default(),
             integrity: String::new(),
+            request: None,
         },
     );
 }
@@ -85,14 +87,14 @@ fn a_sent_sheet_blocks_till_its_response_comes() {
         let document = document.get(cx.gc);
         assert!(cx.sheets_block_scripts(document));
         assert!(cx.has_load_requests(document));
-        let (sent, link) = cx.take_sent_sheet(7).expect("sent");
+        let (sent, link) = cx.take_sent_sheets(7).pop().expect("sent");
         assert!(sent.blocks_scripts && sent.blocks_render);
         assert!(link.is_some_and(|link| cx.node_id(link) == sent.owner));
-        assert!(cx.take_sent_sheet(7).is_none(), "taken once");
+        assert!(cx.take_sent_sheets(7).is_empty(), "taken once");
         assert!(!cx.sheets_block_scripts(document));
         // The alternate one still delays `load`, blocking nothing.
         assert!(cx.has_load_requests(document));
-        cx.take_sent_sheet(8).expect("sent");
+        cx.take_sent_sheets(8).pop().expect("sent");
         assert!(!cx.has_load_requests(document));
     });
     assert!(!dom.sheets_block_render(id));
@@ -183,7 +185,7 @@ fn a_sent_sheets_link_is_kept_till_its_response_comes() {
     });
     dom.collect();
     dom.mutate(|cx| {
-        let (sent, link) = cx.take_sent_sheet(3).expect("sent");
+        let (sent, link) = cx.take_sent_sheets(3).pop().expect("sent");
         let link = link.expect("kept");
         assert_eq!(cx.node_id(link), sent.owner);
         assert!(!cx.has_load_requests(document.get(cx.gc)));
@@ -200,5 +202,88 @@ fn the_hrefs_that_asked_for_nothing_are_taken_once() {
         cx.note_load_failed(document, "b.css".to_owned());
         assert_eq!(cx.take_failed_loads(document), ["http://[", "b.css"]);
         assert!(cx.take_failed_loads(document).is_empty());
+    });
+}
+
+/// A sheet finds the request on its way that does for it: one of the same
+/// document, asked for in the same way. Never one its document's policy
+/// refused. The sheets that wait for one are taken with its response, in the
+/// order they asked, and it counts once.
+#[test]
+fn a_sheet_waits_for_the_request_on_its_way_that_does_for_it() {
+    let mut dom = Dom::new();
+    let id = dom.mutate(|cx| {
+        let body = page(cx);
+        let document = cx.document_of(body);
+        let (first, second) = (link(cx, body, true), link(cx, body, false));
+        let asked = SentSheet {
+            owner: cx.node_id(first),
+            import: None,
+            document: cx.node_id(document),
+            url: "https://example.test/a.css".to_owned(),
+            blocks_render: false,
+            blocks_scripts: false,
+            metadata: Default::default(),
+            integrity: String::new(),
+            request: Some(SheetRequest {
+                cors: None,
+                encoding: "UTF-8",
+                upgrade_if_insecure: false,
+                timed: true,
+            }),
+        };
+        let with = |change: &dyn Fn(&mut SentSheet)| {
+            let mut sheet = asked.clone();
+            change(&mut sheet);
+            sheet
+        };
+        let alone = |change: &dyn Fn(&mut SheetRequest)| {
+            with(&|sheet| change(sheet.request.as_mut().unwrap()))
+        };
+        assert_eq!(cx.sheet_on_its_way(&asked), None, "none is");
+        cx.sheet_sent(first, 3, asked.clone());
+        // Whoever asks, and whatever waits for it.
+        let other = with(&|sheet| {
+            sheet.owner = cx.node_id(second);
+            sheet.blocks_render = true;
+            sheet.blocks_scripts = true;
+        });
+        assert_eq!(cx.sheet_on_its_way(&other), Some(3));
+        let elsewhere = page(cx);
+        for own in [
+            with(&|sheet| sheet.url.push_str("?1")),
+            with(&|sheet| sheet.document = cx.node_id(cx.document_of(elsewhere))),
+            with(&|sheet| sheet.metadata.nonce.push('a')),
+            with(&|sheet| sheet.integrity.push_str("sha256-a")),
+            alone(&|request| request.cors = Some(ScriptCors::Anonymous)),
+            alone(&|request| request.encoding = "Big5"),
+            alone(&|request| request.upgrade_if_insecure = true),
+            alone(&|request| request.timed = false),
+        ] {
+            assert_eq!(cx.sheet_on_its_way(&own), None, "{own:?}");
+        }
+        cx.sheet_sent(second, 3, other);
+        let refused = with(&|sheet| {
+            sheet.url = "https://example.test/refused.css".to_owned();
+            sheet.request = None;
+        });
+        cx.sheet_sent(first, 4, refused.clone());
+        assert_eq!(cx.sheet_on_its_way(&refused), None);
+        cx.take_sent_sheets(4);
+        cx.node_id(document)
+    });
+    assert_eq!(dom.sent_sheets_of(id), 1);
+    assert!(dom.sheets_block_render(id) && dom.sheets_pending_for_scripts(id));
+    dom.mutate(|cx| {
+        let document = cx.node_by_id(id).unwrap();
+        assert!(cx.sheets_block_scripts(document));
+        assert!(cx.render_blocking_sheet_loading(document));
+        let taken = cx.take_sent_sheets(3);
+        let blocking: Vec<bool> = taken.iter().map(|(sent, _)| sent.blocks_render).collect();
+        assert_eq!(blocking, [false, true]);
+        for (sent, owner) in taken {
+            assert_eq!(cx.node_id(owner.unwrap()), sent.owner);
+        }
+        assert!(!cx.has_load_requests(document));
     });
 }

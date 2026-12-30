@@ -861,8 +861,8 @@ pub(crate) fn changed_rules<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use css::StyleSheetContents;
     use css::stylesheet::{Origin, ParseLog, Stylesheet};
+    use css::{ImportPlace, StyleSheetContents};
 
     /// `super::changed_rules` in a window 800 px wide.
     fn changed_rules<'a>(
@@ -969,12 +969,17 @@ mod tests {
     #[test]
     fn changed_rules_look_in_an_import_both_have() {
         fn load(contents: &StyleSheetContents, path: &[usize], css: &str) -> StyleSheetContents {
-            let mut import = contents.rules()[path[0]].as_import().unwrap();
-            for &index in &path[1..] {
-                import = import.rules()[index].as_import().unwrap();
+            let mut rules = contents.rules();
+            let mut way = Vec::new();
+            for &index in path {
+                let import = rules[index].as_import().unwrap();
+                way.push(import.prelude.clone());
+                rules = import.rules();
             }
             let came = Arc::new(StyleSheetContents::parse(css, None));
-            contents.with_imported(&import.prelude, &came).unwrap()
+            contents
+                .with_import(&ImportPlace::new(&way), &ImportedSheet::Loaded(came))
+                .unwrap()
         }
         let texts = |old: &[ScopeSheetRules<'_>], new: &[ScopeSheetRules<'_>]| {
             changed_rules(old, new).map(|found| {
@@ -1008,7 +1013,10 @@ mod tests {
                 .insert_rule(".new {}", 1)
                 .unwrap(),
         );
-        let edited = nested.with_imported(&import.prelude, &edited).unwrap();
+        let place = ImportPlace::new(std::slice::from_ref(&import.prelude));
+        let edited = nested
+            .with_import(&place, &ImportedSheet::Loaded(edited))
+            .unwrap();
         assert_eq!(between(&nested, &edited), some(&[".new { }"]));
 
         // Its media others that match too: nothing came or went.
@@ -1070,8 +1078,10 @@ mod tests {
             Arc::new(contents)
         };
         let swapped = [ab[1].clone(), ab[0].clone()];
-        let prelude = &pending.rules()[0].as_import().unwrap().prelude;
-        let with = |rules: &[CssRule]| pending.with_imported(prelude, &of(rules)).unwrap();
+        let with = |rules: &[CssRule]| {
+            let of = ImportedSheet::Loaded(of(rules));
+            pending.with_import(&place, &of).unwrap()
+        };
         assert_eq!(between(&with(&ab), &with(&swapped)), None);
         assert!(between(&with(&ab), &with(&ba)).is_some());
     }

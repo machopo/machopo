@@ -646,6 +646,7 @@ pub(crate) fn subresource<'a>(
         nosniff: site::mime::is_nosniff(&response.head.headers),
         body: &response.body,
         referrer_policy: protocol::network::ReferrerPolicy::parse_header(&response.head.headers),
+        fresh_until: response.head.fresh_until,
     })
 }
 

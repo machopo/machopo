@@ -28,6 +28,7 @@ struct Sink {
     refused: Option<String>,
     refused_by_policy: Vec<String>,
     origins: Vec<FetchOrigin>,
+    cache_disabled: bool,
     next: u64,
 }
 
@@ -68,6 +69,10 @@ impl LoadSink for Sink {
         self.refused_by_policy.push(url.to_owned());
         self.next += 1;
         Some(self.next)
+    }
+
+    fn cache_disabled(&self) -> bool {
+        self.cache_disabled
     }
 
     fn register_blob_url(&self, _: FrameId, _: u64, _: &str, _: &dom::BlobData) {}
@@ -458,6 +463,10 @@ fn a_sheet_its_documents_policy_refuses_is_handed_over_refused() {
     // Refused, it is kept as sent, blocking as it would, till it fails.
     assert_eq!(blocks(&dom, 2), (true, true));
     assert_eq!(dom.sent_sheet(2).unwrap().url, "https://other.test/b.css");
+    assert!(
+        dom.sent_sheet(2).unwrap().request.is_none(),
+        "none to share"
+    );
     assert_eq!(dom.sent_sheet(3).unwrap().metadata.nonce, "abc");
     let told: Vec<String> = dom
         .take_console_notes()
@@ -555,11 +564,11 @@ fn send(dom: &mut Dom, sink: &mut Sink, document: &NodeRoot) {
 fn come(dom: &mut Dom, request_id: u64, context: css::UrlContext, css: &str) {
     let contents = Arc::new(css::StyleSheetContents::parse(css, Some(context)));
     dom.mutate(|cx| {
-        let (sent, owner) = cx.take_sent_sheet(request_id).expect("sent");
+        let (sent, owner) = cx.take_sent_sheets(request_id).pop().expect("sent");
         let import = sent.import.expect("an @import's");
         cx.import_came(
             owner.unwrap(),
-            &import.prelude,
+            &import.place,
             &css::ImportedSheet::Loaded(contents),
         );
     });
@@ -592,7 +601,10 @@ fn an_import_is_asked_for_as_its_sheet_says() {
     assert_eq!(own.stylesheet.as_deref(), Some("https://example.test/dir/"));
     assert!(own.render_blocking);
     let import = dom.sent_sheet(1).unwrap().import.unwrap();
-    assert_eq!((&*import.prelude.href, import.charset), ("a.css", None));
+    assert_eq!(
+        (&*import.place.prelude().href, import.charset),
+        ("a.css", None)
+    );
 
     let context = |url: &str| css::UrlContext::new(url.parse().unwrap(), url);
     come(
@@ -643,7 +655,7 @@ fn a_link_is_asked_for_once_whatever_its_sheet_imports() {
     send(&mut dom, &mut sink, &document);
     let url = "https://example.test/dir/a.css";
     dom.mutate(|cx| {
-        cx.take_sent_sheet(1).expect("sent");
+        cx.take_sent_sheets(1).pop().expect("sent");
         let context = css::UrlContext::new(url.parse().unwrap(), url);
         let contents = css::StyleSheetContents::parse("@import 'b.css';", Some(context));
         cx.set_link_sheet(owner.get(cx.gc), Arc::new(contents), url, true);
@@ -830,4 +842,305 @@ fn an_import_that_goes_nowhere_failed() {
     send(&mut dom, &mut sink, &document);
     assert_eq!(sink.refused_by_policy, ["https://other.test/a"]);
     assert_eq!(blocks(&dom, 1), (true, true), "till it fails");
+}
+
+/// Elements that ask for the same sheet in the same way while it is on its
+/// way have one request: `<link>`s and `@import`s alike, whatever sheet an
+/// `@import` is in, each still blocking as it would. By CORS, with a nonce
+/// or integrity metadata, in another encoding or hidden from the page, it is
+/// another. Each one a policy refuses is told of. Once it came, and wasn't
+/// kept, it is asked for anew.
+#[test]
+fn one_request_does_for_all_that_ask_alike() {
+    let mut dom = Dom::new();
+    let document = page(&mut dom);
+    let plain = [("rel", "stylesheet"), ("href", "a.css")];
+    dom.mutate(|cx| {
+        let head = head(cx, &document);
+        link(cx, head, &plain, false);
+        link(cx, head, &plain, true);
+        style(cx, head, "@import 'a.css'; @import 'other.css';", false);
+        link(cx, head, &[plain[0], plain[1], ("crossorigin", "")], false);
+        link(cx, head, &[plain[0], plain[1], ("nonce", "a")], false);
+        link(cx, head, &[plain[0], plain[1], ("integrity", "b")], false);
+    });
+    let mut sink = Sink::default();
+    send(&mut dom, &mut sink, &document);
+    let sent = |sink: &Sink, from: usize| -> Vec<String> {
+        sink.sheets[from..]
+            .iter()
+            .map(|(url, ..)| url.replace("https://example.test/dir/", ""))
+            .collect()
+    };
+    assert_eq!(
+        sent(&sink, 0),
+        ["a.css", "other.css", "a.css", "a.css", "a.css"]
+    );
+    let id = dom.read(|cx| cx.node_id(document.get(cx.gc)));
+    assert!(dom.sheets_block_render(id), "the parser's does");
+    assert!(dom.sheets_pending_for_scripts(id));
+
+    // What `other.css` imports, in its encoding; then what one the page may
+    // not read does.
+    let context = |encoding: &'static str, readable| {
+        css::UrlContext::new(
+            "https://example.test/dir/other.css".parse().unwrap(),
+            "https://example.test/dir/other.css",
+        )
+        .with_charset(encoding)
+        .with_origin_clean(readable)
+    };
+    let importing = "@import 'a.css'; @import 'more.css';";
+    come(&mut dom, 2, context("UTF-8", true), importing);
+    send(&mut dom, &mut sink, &document);
+    assert_eq!(sent(&sink, 5), ["more.css"], "a.css is on its way");
+    come(&mut dom, 6, context("Big5", true), "@import 'a.css';");
+    send(&mut dom, &mut sink, &document);
+    assert_eq!(sent(&sink, 6), ["a.css"], "in another encoding");
+    dom.mutate(|cx| {
+        style(cx, head(cx, &document), "@import 'more.css';", false);
+    });
+    send(&mut dom, &mut sink, &document);
+    come(&mut dom, 8, context("UTF-8", false), "@import 'a.css';");
+    send(&mut dom, &mut sink, &document);
+    assert_eq!(sent(&sink, 7), ["more.css", "a.css"], "not told of");
+
+    dom.mutate(|cx| {
+        let waiting = cx.take_sent_sheets(1);
+        let import = |sheet: &dom::SentSheet| sheet.import.is_some();
+        let kinds: Vec<bool> = waiting.iter().map(|(sheet, _)| import(sheet)).collect();
+        assert_eq!(kinds, [false, false, true, true]);
+        link(cx, head(cx, &document), &plain, false);
+    });
+    send(&mut dom, &mut sink, &document);
+    assert_eq!(sent(&sink, 9), ["a.css"], "it came");
+
+    dom.mutate(|cx| {
+        let policy = site::csp::Policy::parse(
+            "style-src 'none'",
+            site::csp::Disposition::Enforce,
+            site::csp::Delivery::Header,
+            &site::csp::SelfSource::new("https", "example.test", Some(443)),
+        );
+        cx.set_document_content_security_policies(document.get(cx.gc), [policy].into());
+        let head = head(cx, &document);
+        link(cx, head, &plain, false);
+        link(cx, head, &plain, false);
+    });
+    send(&mut dom, &mut sink, &document);
+    assert_eq!(sink.sheets.len(), 10);
+    assert_eq!(sink.refused_by_policy.len(), 2);
+}
+
+/// The sheet of the request numbered `request_id` came, `css`, for all that
+/// wait for it, fresh until `fresh_until`: its contents.
+fn load(
+    dom: &mut Dom,
+    document: &NodeRoot,
+    request_id: u64,
+    css: &str,
+    fresh_until: Option<i64>,
+) -> Arc<css::StyleSheetContents> {
+    dom.mutate(|cx| {
+        let sheets = cx.take_sent_sheets(request_id);
+        let sent = sheets.first().expect("sent").0.clone();
+        let context = css::UrlContext::new(sent.url.parse().unwrap(), &sent.url);
+        let contents = cx.sheet_loaded(document.get(cx.gc), &sent, css, context, fresh_until);
+        for (sent, owner) in sheets {
+            let owner = owner.unwrap();
+            match &sent.import {
+                Some(import) => {
+                    let sheet = css::ImportedSheet::Loaded(contents.clone());
+                    cx.import_came(owner, &import.place, &sheet);
+                }
+                None => cx.set_link_sheet(owner, contents.clone(), &sent.url, true),
+            }
+        }
+        contents
+    })
+}
+
+/// The events to fire at elements of `document`, by their tag, taken.
+fn events(
+    dom: &mut Dom,
+    tokens: &dom::TaskTokens,
+    document: &NodeRoot,
+) -> Vec<(String, dom::NameId)> {
+    let due = tokens.take_due();
+    dom.mutate(|cx| {
+        let window = cx.window_of(document.get(cx.gc)).unwrap();
+        due.into_iter()
+            .filter_map(|number| {
+                let (element, kind, _) =
+                    cx.take_element_task_numbered(cx.window_context(window), number)?;
+                match kind {
+                    dom::ElementTaskKind::Fire(event) => {
+                        Some((cx.node_name(element?).to_string(), event))
+                    }
+                    _ => None,
+                }
+            })
+            .collect()
+    })
+}
+
+/// What its document loaded does for whoever asks for it later: elements of
+/// `<link>`s and `@import`s alike have it, and what it imports, as they are
+/// looked at, with no request, holding nothing, their `load` to fire. After
+/// the document's `load` only while it is fresh, and never then with the
+/// cache disabled; one asked for again that comes the same is of the same
+/// contents. A policy is asked all the same.
+#[test]
+fn a_sheet_its_document_loaded_does_for_those_that_ask_later() {
+    let tokens = dom::TaskTokens::new();
+    let mut dom = Dom::new();
+    dom.set_task_waker(tokens.waker());
+    let document = page(&mut dom);
+    let id = dom.read(|cx| cx.node_id(document.get(cx.gc)));
+    let mut sink = Sink::default();
+    let add_link_to = |dom: &mut Dom, href| {
+        dom.mutate(|cx| {
+            let head = head(cx, &document);
+            let attributes = [("rel", "stylesheet"), ("href", href)];
+            cx.root(link(cx, head, &attributes, true))
+        })
+    };
+    let add_link = |dom: &mut Dom| add_link_to(dom, "a.css");
+    let add_style = |dom: &mut Dom| {
+        dom.mutate(|cx| {
+            let head = head(cx, &document);
+            cx.root(style(cx, head, "@import 'a.css'; p {}", true))
+        })
+    };
+    let contents = |dom: &Dom, owner: &NodeRoot| {
+        dom.read(|cx| {
+            let sheet = cx.owner_sheet(owner.get(cx.gc))?;
+            Some(cx.style_sheet_contents(sheet).clone())
+        })
+    };
+    let loaded = |tag: &str| (tag.to_uppercase(), dom::names::event::LOAD);
+
+    let first = add_link(&mut dom);
+    send(&mut dom, &mut sink, &document);
+    load(&mut dom, &document, 1, "@import 'b.css'; a {}", Some(0));
+    send(&mut dom, &mut sink, &document);
+    load(&mut dom, &document, 2, "b {}", Some(0));
+    assert_eq!(sink.sheets.len(), 2);
+    dom.mutate(|cx| cx.queue_imports_event(first.get(cx.gc)));
+    assert_eq!(events(&mut dom, &tokens, &document), [loaded("link")]);
+
+    // Though it is stale, and the cache disabled: the document is loading.
+    sink.cache_disabled = true;
+    let later = add_link(&mut dom);
+    let plain = add_link_to(&mut dom, "b.css");
+    let importing = [add_style(&mut dom), add_style(&mut dom)];
+    send(&mut dom, &mut sink, &document);
+    assert_eq!(sink.sheets.len(), 2, "{:?}", sink.sheets);
+    assert!(!dom.sheets_block_render(id) && !dom.sheets_pending_for_scripts(id));
+    let whole = contents(&dom, &first).unwrap();
+    assert!(!whole.has_pending_imports());
+    assert!(Arc::ptr_eq(&whole, &contents(&dom, &later).unwrap()));
+    assert!(contents(&dom, &plain).is_some());
+    let [one, other] = importing.map(|style| contents(&dom, &style).unwrap());
+    assert!(Arc::ptr_eq(&one, &other) && !one.has_pending_imports());
+    let imported = one.rules()[0].as_import().unwrap().contents();
+    assert!(Arc::ptr_eq(imported.unwrap(), &whole));
+    dom.mutate(|cx| {
+        let sheet = cx.owner_sheet(later.get(cx.gc)).unwrap();
+        assert_eq!(
+            cx.style_sheet_href(sheet),
+            Some("https://example.test/dir/a.css")
+        );
+        cx.set_completely_loaded(document.get(cx.gc));
+    });
+    let loads = ["link", "link", "style", "style"].map(loaded);
+    assert_eq!(events(&mut dom, &tokens, &document), loads);
+
+    // Stale: asked for again, and kept as it comes. What it imports is too.
+    let later = add_link(&mut dom);
+    sink.cache_disabled = false;
+    send(&mut dom, &mut sink, &document);
+    assert!(contents(&dom, &later).is_none());
+    assert_eq!(sink.sheets.len(), 3);
+    load(
+        &mut dom,
+        &document,
+        3,
+        "@import 'b.css'; a {}",
+        Some(i64::MAX),
+    );
+    send(&mut dom, &mut sink, &document);
+    load(&mut dom, &document, 4, "b {}", Some(i64::MAX));
+    assert!(Arc::ptr_eq(&whole, &contents(&dom, &later).unwrap()));
+    let later = add_link(&mut dom);
+    send(&mut dom, &mut sink, &document);
+    assert_eq!(sink.sheets.len(), 4, "fresh now");
+    assert!(Arc::ptr_eq(&whole, &contents(&dom, &later).unwrap()));
+
+    sink.cache_disabled = true;
+    add_link(&mut dom);
+    send(&mut dom, &mut sink, &document);
+    assert_eq!(sink.sheets.len(), 5, "asked for with the cache disabled");
+    sink.cache_disabled = false;
+
+    dom.mutate(|cx| {
+        let policy = site::csp::Policy::parse(
+            "style-src 'none'",
+            site::csp::Disposition::Enforce,
+            site::csp::Delivery::Header,
+            &site::csp::SelfSource::new("https", "example.test", Some(443)),
+        );
+        cx.set_document_content_security_policies(document.get(cx.gc), [policy].into());
+    });
+    let refused = add_link(&mut dom);
+    send(&mut dom, &mut sink, &document);
+    assert!(contents(&dom, &refused).is_none());
+    assert_eq!(sink.refused_by_policy, ["https://example.test/dir/a.css"]);
+}
+
+/// One given a sheet that the document loaded still waits for what that
+/// imports, if it is to be asked for, and holds what the sheet itself would.
+#[test]
+fn what_a_loaded_sheet_imports_blocks_as_it_would() {
+    let mut dom = Dom::new();
+    let document = page(&mut dom);
+    let id = dom.read(|cx| cx.node_id(document.get(cx.gc)));
+    let mut sink = Sink::default();
+    let add = |dom: &mut Dom, parser_inserted| {
+        dom.mutate(|cx| {
+            let head = head(cx, &document);
+            let attributes = [("rel", "stylesheet"), ("href", "a.css")];
+            cx.root(link(cx, head, &attributes, parser_inserted))
+        })
+    };
+    add(&mut dom, false);
+    send(&mut dom, &mut sink, &document);
+    load(&mut dom, &document, 1, "@import 'never.css';", Some(0));
+    send(&mut dom, &mut sink, &document);
+    load(&mut dom, &document, 2, "", None);
+
+    let scripts = add(&mut dom, false);
+    send(&mut dom, &mut sink, &document);
+    assert_eq!(sink.sheets.len(), 3);
+    assert!(
+        sink.sheets[2].0.ends_with("/never.css"),
+        "{:?}",
+        sink.sheets
+    );
+    assert!(!dom.sheets_block_render(id) && !dom.sheets_pending_for_scripts(id));
+    // The parser's, asked for once it is done.
+    let parsers = add(&mut dom, true);
+    dom.mutate(|cx| {
+        cx.set_ready_state(document.get(cx.gc), dom::DocumentReadyState::Interactive);
+    });
+    send(&mut dom, &mut sink, &document);
+    assert_eq!(sink.sheets.len(), 3, "on its way");
+    assert!(dom.sheets_block_render(id) && dom.sheets_pending_for_scripts(id));
+    load(&mut dom, &document, 3, "", None);
+    dom.mutate(|cx| {
+        for link in [scripts, parsers] {
+            let event = cx.take_imports_event(link.get(cx.gc));
+            assert_eq!(event, Some(dom::names::event::LOAD));
+        }
+    });
 }

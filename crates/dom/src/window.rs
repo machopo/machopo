@@ -2566,6 +2566,8 @@ pub(crate) fn new_document_data<'gc>() -> DocumentDataInit<'gc> {
         failed_loads: elise::External::new(Cell::new(Vec::new())),
         style_sheets: None,
         sheet_texts: elise::External::new(Cell::new(None)),
+        loaded_sheets: elise::External::new(Cell::new(None)),
+        imported_sheets: elise::External::new(Cell::new(None)),
         media_query_lists: None,
         kept_media_query_lists: None,
         media_environment: elise::External::new(Cell::new(None)),

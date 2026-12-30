@@ -808,6 +808,7 @@ fn a_sent_requests_redirects_are_asked_by_what_it_is_for() {
                     integrity: Vec::new(),
                 },
                 integrity: String::new(),
+                request: None,
             },
         );
     });

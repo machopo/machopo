@@ -13,7 +13,8 @@
 | 2b 載入：請求、擋住 render 和 script、循環、CSP、referrer、`load` 和 `error` | ✅ | 2026-12-30 |
 | 3 改匯入的 sheet、`insertRule('@import')`、DevTools | ✅ | 2026-12-30 |
 | 3b script 加的樣式表不擋畫面 | ✅ | 2026-12-30 |
-| 4 重複的匯入和收尾 | | |
+| 4a 同一份樣式表正在下載時，等同一個回應、共用內容 | ✅ | 2026-12-30 |
+| 4b 文件已經載入過的再用一次，和收尾 | ✅ | 2026-12-30 |
 
 ## 驗收
 
@@ -36,6 +37,14 @@
 | | 文字換了、`@import` 刪了、元素拿走時取消下載 | `cargo test -p shell --test it unwanted_loads::imports` |
 | | Resource Timing 的 `initiatorType` 是 `css`，巢狀的也是；別的 origin 的 sheet 匯入的不列 | `cargo test -p dom_api --test it link_style::`，`test.py wpt resource-timing` |
 | | 在視窗裡：匯入的主題、換主題、從 HTTP 載入的頁面 | `test.py scenarios css-imports` |
+| | 正在下載的同一份只送一次：很多個 shadow root 的 `<link>` 和 `@import` 一起等，各自有 `load`、各自改各自的；拿掉一個不影響別的，全部拿掉才取消；script 先要、parser 的後來加入時，照 parser 的擋 script 和畫面 | `cargo test -p dom --test it link_sheets::`，`cargo test -p dom --test it unwanted_loads::`，`cargo test -p shell --test it css_imports::a_sheet`，`cargo test -p shell --test it css_imports::a_document_that_goes` |
+| | 不合併的：CORS、nonce、`integrity`、編碼的 fallback、升級 `https`、頁面能不能從 Resource Timing 看到不同的，和 CSP 擋掉的 | `cargo test -p dom --test it link_sheets::`，`cargo test -p dom_api --test it link_style::one_request` |
+| | 原本同一份內容的，匯入的來了之後還是同一份，中間的每一層也是；同一條 `@import` 在兩個位置時各自是各自的 | `cargo test -p css import::`，`cargo test -p dom --test it imports::sheets_that_wait` |
+| | 文件載入過的再用：`load` 之前一律用、之後看新鮮不新鮮，`no-store` 和 `blob:` 每次重抓；直接用的不送請求、`load` 是之後的 task；它匯入的照樣擋 script 和畫面 | `cargo test -p dom --test it loaded_sheets::`，`cargo test -p dom_api --test it link_style::`，`cargo test -p shell --test it css_imports::a_` |
+| | 要法不同的（CORS、nonce、`integrity`……）和 CSP 擋掉的不用；轉址來的在文件多了 CSP 之後重抓 | `cargo test -p dom --test it loaded_sheets::` |
+| | 過期的回頭問，內容一樣時還是同一份；沒有元素在用的只留 2 MiB 文字 | `cargo test -p dom --test it loaded_sheets::` |
+| | 新鮮到什麼時候：`net` 照 cache 的標頭算，從 cache 來的也一樣，轉址來的不算新鮮 | `cargo test -p net http_cache::` |
+| | `Clear-Site-Data: "cache"` 和 DevTools 關掉 cache 之後重抓 | `cargo test -p shell --test it css_imports::a_cleared_cache`，`cargo test -p shell --test it devtools_network::a_loaded` |
 | CSSOM | `CSSImportRule` 的成員、`insertRule` 和 `deleteRule` 的位置 | `cargo test -p dom_js --test it style_sheets::import`，`test.py wpt css/cssom` |
 | | 匯入的 `CSSStyleSheet`：每次同一個、`ownerRule`、`parentStyleSheet`、`href`、`media` 是同一個物件、別的 origin 的讀不到、經過 GC 還在 | `cargo test -p dom_js --test it style_sheets::imported` |
 | | 改匯入的 sheet 一路換到最外面，但不算改了最外面的原文；`FontFace` 改 descriptor 找得到匯入的 `@font-face` | `cargo test -p dom --test it sheets::` |
@@ -43,6 +52,7 @@
 | | 匯入的 sheet 的 `disabled` 讀得回來、沒有效果；最外面的關掉就全部關掉 | `cargo test -p shell --test it css_imports::an_import_script` |
 | DevTools | 每份 sheet 後面跟著它匯入的，載入失敗的也列；原文是載入的回應；規則和 `@keyframes` 標在自己的 sheet 和位置上；`@import` 的 media | `cargo test -p shell --test it devtools_css::imported_sheets_are_told_with` |
 | | 匯入的來了、改了、刪了時告知，匯入它的那份不算改了；`insertRule` 加的也列 | `cargo test -p shell --test it devtools_css::imported_sheets_coming` |
+| | 同一份匯入兩次時是兩份 sheet，元素配到的規則各自標在自己那一份，media 不符的跳過 | `cargo test -p shell --test it devtools_css::a_sheet_imported_twice` |
 | | DevTools 打開之前就載入的，原文再抓一次：不用 CORS，編碼照原來的 | `cargo test -p shell --test it devtools_css::imported_sheets_loaded` |
 
 ## 做過的檢查
@@ -165,3 +175,53 @@
 
 - 第一次失敗 5 個。2 個是上面 `browser` 的那兩個，改好了。`ipc` 的 `inherited_pipe::children_started_at_once_…` 單獨跑 40 次失敗 1 次，以前就記過（[RFC 0178](../0178-dedicated-worker-begin-frame-raf/progress.md)），`ipc` 也不依賴這次改的 crate。`shell` 的 `video_decoders::whatever_a_renderer_does_…`（每次用新的 seed）單獨跑 12 次都過，沒有查原因。最後一個見下一項。
 - 第二次 11109 個通過、13 個略過、失敗 1 個：`renderer` 的 `resource_timing::tests::a_loads_times`，整個 binary 一起跑時 6 次都失敗。測試拿兩個不同的時鐘比，前後各讀一次，差約 1 µs，卻一點誤差都不容許。改成容許 5 ms，之後整個 `renderer` 的 binary 跑 10 次都過；沒有再跑一次整個 workspace。
+
+### 第 4a 段（2026-12-30，macOS，Apple M4）
+
+**量到的**：300 個 shadow root 匯入同一份 200 條規則的，從 322 ms、228 MiB 變成 34 ms、29 MiB；100 個、伺服器每次都要回頭問的，從 5.8 秒變成 63 ms（`details.md` 的「同一個 URL 匯入很多次」）。
+
+**寫的時候改掉的設計**：
+
+- 請求原本用 `prelude` 認是哪一條 `@import`。內容共用之後，匯入兩次的 sheet 裡面的 `@import` 是同一個 `prelude`：第二個位置永遠拿不到內容，請求一直重送。新的測試抓到的，改成用位置認。
+- DevTools 原本找到第一個有這條規則的 sheet 就算數。`a.css` 和 `b.css` 都匯入 `tokens.css` 時會把後面那份的規則標成前面那份的，改了看起來沒有效果。
+
+**新的測試**：`css` 的 `import.rs` 1 個，`dom` 的 `imports.rs`、`link_sheets.rs`、`unwanted_loads.rs` 各 1 個，`dom_api` 的 `link_style.rs` 1 個，`shell` 的 `css_imports.rs` 3 個、`devtools_css.rs` 1 個。
+
+**WPT**：5,691 個測試沒有退步：`css/cssom`、`css/css-cascade`、`css/CSS2`、`css/css-conditional`、`css/mediaqueries`、`css/css-nesting`、`css/css-font-loading`、`css/css-fonts`、`css/css-shadow`、`css/css-text/letter-spacing`、`html/semantics/document-metadata`、`html/links/stylesheet`、`content-security-policy`、`referrer-policy/css-integration`、`shadow-dom`、`resource-timing`、`subresource-integrity`、`mixed-content`、`upgrade-insecure-requests`、`encoding`。和預期不同的 13 個：11 個現在會過、預期還寫著失敗，沒有動；失敗的 2 個是 `float-nowrap-8`、`-9`，`main` 上就不過（第 2 段記過）。之後又小改了程式，和樣式表最有關的 775 個再跑一次，也沒有退步。
+
+**Mutation test**：`mutants-4.toml`，第一輪 28 條，沒抓到 4 條：
+
+| 弄壞什麼 | 處理 |
+| --- | --- |
+| 位置的中途還沒載入時，說它在等 | 補檢查（`what_is_still_to_come_is_found_at_any_depth`） |
+| 被 CSP 擋掉的也給別的 sheet 合併 | 補檢查（`a_sheet_its_documents_policy_refuses_is_handed_over_refused`） |
+| 只看第一個在等的，決定它匯入的擋不擋畫面 | 測試的頁面改成 parser 已經跑完 |
+| 文件被拿掉之後，還對其他元素觸發 `load` | 等價：engine 本來就不對拿掉的文件送事件。拿掉多餘的檢查和這一條 |
+
+剩下的 27 條全部抓到。
+
+**跑過的檢查**：`cargo test --workspace` 11119 個通過、13 個略過、沒有失敗；`cargo clippy --workspace --all-targets -- -D warnings`、`cargo fmt --check`、`sanity.py` 的 8 項、`test.py scenarios css-imports subresource-integrity` 都通過。時間和記憶體是在最後的小改（DevTools 的位置、`ImportedInto` 的型別）之前量的，沒有重量。
+
+### 第 4b 段（2026-12-30，macOS，Apple M4）
+
+**量到的**：100 個元素陸續匯入同一份 200 條規則的，從 142 ms、90 MiB 變成 25 ms、23 MiB，和同樣文字的 `<style>` 一樣；文件的 `load` 之前、伺服器每次都要回頭問的，從 5.9 秒變成 82 ms。`load` 之後要回頭問的還是一個一個問，照 Chromium（`details.md` 的「同一個 URL 匯入很多次」）。
+
+**和草稿不同**：草稿只在還有元素在用時留著（弱參照）。讀原始碼發現桌面版 Chromium 預設留著沒有元素在用的（`MemoryCache` 的強參照，合計 200 MiB），改成一樣，但只留 2 MiB 文字。
+
+**新的測試**：`css` 的 `import.rs` 1 個，`dom` 的 `loaded_sheets.rs` 5 個、`imports.rs` 1 個，`dom_api` 的 `link_style.rs` 2 個，`net` 的 `headers.rs` 和 `http_cache.rs` 各 1 個，`shell` 的 `css_imports.rs` 3 個、`devtools_network.rs` 1 個。`dom_wasm` 的 `clear_loaded_for_origin` 沒有測試，`dom_js` 的有。
+
+**WPT**：5,716 個測試沒有退步，目錄和第 4a 段一樣，加上 `clear-site-data` 和 `FileAPI/url`。和預期不同的是第 4a 段那 13 個。新加進清單的：`css/CSS2/media` 整個目錄、`css/CSS2/css1` 用到 `@import` 的 2 份、`svg/styling/style-sheet-interfaces.svg`，和 `the-script-element/execution-timing` 裡等匯入的 9 份，都通過；`the-script-element/css-module` 也通過。
+
+**Mutation test**：`mutants-4.toml` 加到 60 條，沒抓到 2 條，都是直接用留著的那份時：沒有 `@import` 的 `<link>` 少了 `load`，和 parser 跑完之後它匯入的不擋畫面。各補一個檢查，之後 60 條都抓到。
+
+**跑過的檢查**：`cargo clippy --workspace --all-targets -- -D warnings`、`cargo fmt --check`、`sanity.py` 的 8 項、`protocol_overview.py --check`、`test.py scenarios css-imports subresource-integrity` 都通過。`Bodies.tla` 重讀過：`body_collector.rs` 只多了測試資料的一個欄位，模型不用改。
+
+`test.py boundary`：84 個情境，83 個符合預期；`filtered-elements` 預期太慢，現在 2 秒就過，頁面沒有要下載的樣式表，和這次無關，預期沒有動。`--explore 20` 的 20 個新 seed 都過。
+
+`cargo test --workspace` 11131 個通過、13 個略過、3 個失敗，都沒有經過這次改的程式：
+
+- `browser` 的 `video_decoder::a_renderers_video_is_decoded_in_the_gpu_process`：`target/debug/deps` 累積到 37 萬個檔案，GPU process 起得慢（同一個 binary 在那裡跑要 4 秒，複製到空的目錄 0.24 秒；[RFC 0250](../0250-gpu-process/progress.md) 記過），整套一起跑時超過 renderer 等的 10 秒。單獨跑 60 次都過。
+- `shell` 的 `resource_timing::what_another_document_loaded_is_told_of_once`：iframe 在自己的第 0.1 ms 之內就要圖片時，取整後的時間是 0，測試會當成被隱藏的。這是推出來的：再跑 160 次都過，其中 40 次印出開始時間，是 0.2 到 4.5 ms，沒有碰到 0。測試改成先等到第 1 ms。
+- `shell` 的 `automation_pipe::waits_end_with_the_frame_that_shows_them`：capture 是點擊之前的顏色，和 [RFC 0246](../0246-channels-between-children/progress.md) 記的一樣，原因沒有查。單獨跑 5 次都過。
+
+之後 `browser` 和 `shell` 的整合測試整個再跑一次，都通過。

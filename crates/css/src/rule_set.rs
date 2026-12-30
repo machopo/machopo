@@ -342,6 +342,19 @@ pub enum ActiveRuleOrigin {
 }
 
 impl ActiveRuleOrigin {
+    /// Whether `other` is the same rule, not one that says the same.
+    pub fn is_same(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Style(rule), Self::Style(other)) => Arc::ptr_eq(rule, other),
+            (
+                Self::NestedDeclarations { rule, .. } | Self::ScopedDeclarations { rule },
+                Self::NestedDeclarations { rule: other, .. }
+                | Self::ScopedDeclarations { rule: other },
+            ) => Arc::ptr_eq(rule, other),
+            _ => false,
+        }
+    }
+
     /// The style rule providing the selector list, or `None` for bare
     /// declarations directly inside `@scope` (which match `:where(:scope)`).
     pub fn style_rule(&self) -> Option<&Arc<StyleRule>> {

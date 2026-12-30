@@ -141,6 +141,69 @@ Chromium（讀的程式）和 machopo 不同的地方：
 - 規則的 `media` 從最裡面往外排：它那份 sheet 裡的 `@media`，再來是每一層 `@import` 的 media（`source` 是 `importRule`，位置在匯入它的那份裡），最後是元素的。沒有 media 的 `@import` 不列。
 - 匯入的 sheet 來了不算改了匯入它的那份，不送 `styleSheetChanged`。
 
+## 同一個 URL 匯入很多次
+
+2026-12-30，macOS（Apple M4），`perf` profile，三次的中位數，臨時的腳本。script 一次加 N 個 shadow root，每個裡面的 `<style>` 都是 `@import '/c.css'`，和同樣文字直接寫在 `<style>` 裡的比（這種現在就共用內容和索引）。時間從加進去之前算到畫出來；記憶體是 renderer 的峰值。
+
+伺服器在同一台機器上、`max-age=3600`（只有第一個真的送到伺服器）：
+
+| N × 規則數 | 直接寫：時間 | 匯入：時間 | 直接寫：記憶體 | 匯入：記憶體 |
+| --- | --- | --- | --- | --- |
+| 100 × 20 | 10 ms | 33 ms | 22 MiB | 31 MiB |
+| 1000 × 20 | 34 ms | 178 ms | 52 MiB | 129 MiB |
+| 300 × 200 | 40 ms | 322 ms | 38 MiB | 228 MiB |
+| 1000 × 200 | 84 ms | 1030 ms | 73 MiB | 704 MiB |
+| 100 × 2000 | 87 ms | 981 ms | 63 MiB | 699 MiB |
+
+- `<link>` 在 shadow root 裡一樣：1000 × 20 是 194 ms、300 × 200 是 323 ms。
+- 從這些數字推的（沒有取樣）：每一份約 0.08 ms 的載入、每條規則 3.8 µs 的解析和 0.75 µs 的索引，記憶體每條規則約 3.2 KiB。規則多的時候幾乎都是解析。
+- 之後全部重算 style 一次，兩種差不多（1000 × 200 是 2.9 和 3.4 ms）。
+
+伺服器每次多等 50 ms，20 條規則：
+
+| | 1 個 | 10 個 | 100 個 |
+| --- | --- | --- | --- |
+| `max-age=3600` | | | 88 ms |
+| `max-age=0, must-revalidate`（有 ETag，回 304） | 62 ms | 565 ms | 5764 ms |
+
+要回頭問伺服器的，一個一個排隊：HTTP cache 同一個 URL 一次只讓一個請求進行（Chromium 的 `HttpCache` 也是，靠上層先合併）。`no-store` 和 `<link>` 也一樣。
+
+| | Chromium | WebKit | Firefox |
+| --- | --- | --- | --- |
+| 正在下載的 | 合併（`ResourceFetcher` 的 `DetermineRevalidationPolicy`） | 【沒確認】 | 合併（`SharedStyleSheetCache`） |
+| `<link>` 解析好的內容 | 共用（`CreateParsedStyleSheetFromCache`） | 共用（`restoreParsedStyleSheet`） | 共用（`Clone` 共用 `mInner`） |
+| `@import` 解析好的內容 | 每條各自解析（`StyleRuleImport::NotifyFinished`） | 每條各自解析（`setCSSStyleSheet`） | 共用，和 `<link>` 走同一個 `CreateSheet` |
+| 已經載入過的，後來又要 | 文件的 `load` 之前直接用；之後照 cache 的標頭；`no-store` 重抓。直接用的當場就有 | 【沒確認】 | 還在 cache 裡就當場有 |
+
+合併下載、共用內容之後（同一天、同一台機器、同樣的量法；「直接寫」重新量過，差在 5% 以內）：
+
+| N × 規則數 | 匯入：時間 | `<link>`：時間 | 匯入：記憶體 |
+| --- | --- | --- | --- |
+| 100 × 20 | 23 ms | | 23 MiB |
+| 1000 × 20 | 34 ms | 35 ms | 45 MiB |
+| 300 × 200 | 34 ms | 37 ms | 29 MiB |
+| 1000 × 200 | 71 ms | | 52 MiB |
+| 100 × 2000 | 76 ms | | 36 MiB |
+
+- 記憶體比直接寫的還少：文字只有一份。
+- 每個 `<style>` 的文字都不同、匯入同一份的（300 × 200）：之前 322 ms、228 MiB，之後 95 ms、88 MiB。解析只有一次，但索引是照最外面那份 sheet 建的，每個 `<style>` 還是各建一次（Chromium 也是）。
+- 要回頭問伺服器的（多等 50 ms）：100 個從 5764 ms 變成 63 ms。`no-store` 的 300 個從 17.3 秒變成 64 ms，只有一個請求。
+
+**一個一個陸續加進來**，前一個載入完才加下一個，合併幫不上忙。文件留著載入過的（已決定的事項第 7 條）之前和之後（100 個，時間是全部加完並畫出來）：
+
+| | 之前 | 之後 |
+| --- | --- | --- |
+| 直接寫在 `<style>` 裡，200 條 | 23 ms，25 MiB | 23 ms，25 MiB |
+| 匯入，200 條，`max-age=3600` | 142 ms，90 MiB | 25 ms，23 MiB |
+| `<link>`，200 條，`max-age=3600` | 128 ms，87 MiB | 25 ms，23 MiB |
+| 匯入，20 條，`max-age=3600` | 39 ms，29 MiB | 26 ms，22 MiB |
+| 匯入，20 條，要回頭問伺服器（多等 50 ms），文件的 `load` 之前 | 5912 ms，100 個請求 | 82 ms，1 個請求 |
+| 同上，`load` 之後 | 5928 ms，100 個請求 | 5872 ms，100 個請求（照 Chromium） |
+
+**沒有元素在用的留多少**：解析好的內容是文字的 8 到 16 倍（計數的 allocator 量的：產生的 80 KB 文字 1265 KB，Bootstrap 的 118 KB 文字 1395 KB、100 KB 文字 839 KB），所以 2 MiB 文字的上限是最多 16 到 32 MiB。陸續加 24 份、60 份不同的 `<link>` 再全部拿掉，renderer 的 footprint 留著的（`max-age`）和不留的（`no-store`）沒有差別：70.8 和 70.3 MiB、121.4 和 121.8 MiB；一份都沒加是 33.7 MiB。拿掉之後 footprint 沒有降回去，跟留不留無關，原因沒有查。
+
+一份正在路上時，什麼算「一樣的請求」，兩個瀏覽器比對的欄位（讀的原始碼）：Chromium 的 `Resource::CanReuse` 看 credentials mode、request mode、origin、method、keepalive、site for cookies；Firefox 的 `SheetLoadDataHashKey` 看 URL、cascade origin、partition、CORS、quirks mode、編碼的 fallback、preload 的 SRI。兩個都不看 referrer 和 referrer policy。
+
 ## 還沒確認的
 
 - 真的 Chrome 上：巢狀的 `scope()`、匯入的 sheet 的 `disabled`、media 不符時擋不擋 render。這台機器沒有 Chrome；要先下載 Chrome for Testing（`scripts/bench/common.py` 會抓），要用時再問。

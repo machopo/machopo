@@ -1,7 +1,7 @@
 # RFC 0283：`@import`
 
 - 開始日期：2026-12-30
-- 狀態：🚧 已排程：2026-12-30（已決定的事項第 1 到 5 條；第 1 到 3 段做完）
+- 狀態：🚧 已排程：2026-12-30（已決定的事項第 1 到 7 條；四段都做完，還沒 merge）
 - 細節：`details.md`；進度和驗收：`progress.md`
 
 [RFC 0278](../0278-html-css-dom-roadmap/README.md) 路線圖的 C8。
@@ -79,7 +79,7 @@
 
 `StyleSheetContents` 維持不可變的純資料：匯入的載入完，或被改了，就做一條新的 `ImportRule`、一份新的 `StyleSheetContents`，一路換到最外面的 sheet。這條路是現在改 `@media` 裡的規則時走的（`dom` 的 `set_css_rule`）。沒變的規則共用同一個 `Arc`。
 
-`prelude` 的 `Arc` 在換新版本時不變，當成這條規則的身分：請求記著「哪個 `<link>` 或 `<style>`、哪個 `prelude`」，回應到了再從那個元素現在的內容裡找。找不到（規則刪了、元素換了內容）就丟掉。
+`prelude` 的 `Arc` 在換新版本時不變，當成這條規則的身分。請求記著「哪個 `<link>` 或 `<style>`、哪個位置」，位置（`ImportPlace`）是從那個元素的 sheet 一路到這條 `@import` 的每一個 `prelude`；回應到了再從那個元素現在的內容裡找。找不到（規則刪了、元素換了內容）就丟掉。只記最後一個 `prelude` 不夠：匯入兩次的 sheet 共用內容（第 3 節），它裡面的 `@import` 就在兩個位置，而且可能一個要抓、另一個是循環。
 
 ### 2. Cascade：建 `RuleSet` 時展開
 
@@ -89,7 +89,7 @@
 
 - **失效**：匯入的 sheet 載入完或被改了，換掉的是一整條 `Import`。`changed_rules` 用 `prelude` 認出兩邊是同一條，兩邊的 media 都符合時往裡面比，只算真的來去的規則。media 不符的不往裡面比：它的規則沒有套用，來了也不用重算。
 - **`is_large_rule_list`**：算規則數時把匯入的算進去。
-- **DevTools 的「哪一份 sheet」**：`RuleSet` 的規則記的是最外面的 sheet 的編號。DevTools 問的時候，從那一份開始，往它匯入的裡面找到規則為止；不在 `RuleSet` 裡加對照（原本的打算），沒開 DevTools 的頁面就不用付記憶體。
+- **DevTools 的「哪一份 sheet」**：`RuleSet` 的規則記的是最外面的 sheet 的編號。DevTools 問的時候，從那一份開始，往它匯入的裡面找到規則為止；不在 `RuleSet` 裡加對照（原本的打算），沒開 DevTools 的頁面就不用付記憶體。匯入兩次的 sheet 是同一條規則，所以 style 另外說它是第幾次出現，DevTools 找 media 符合的第幾個位置。
 - **`@scope` 沒有寫 root 時**：是最外面那個 `<style>` 或 `<link>` 的 parent（規範的寫法）。
 - **巢狀的 `scope()`**：外面的 `@import … scope()` 和裡面的都要成立。
 
@@ -108,6 +108,22 @@
 | 循環 | 往上走，每一層的 URL（不看 fragment）相同就不送，不算失敗 |
 | 太深 | 超過 128 層就不送，不算失敗（已決定的事項第 3 條） |
 | Resource Timing | `initiatorType` 是 `css` |
+
+**很多個一起等**（已決定的事項第 6 條）：一個請求對到一串在等的 `<link>` 和 `@import`。每一個送出之前還是各自檢查 CSP 和 mixed content，被擋的不合併；在等的拿掉一個，只有它不再等，一個都不剩才取消。回應到了解析一次，先全部放好，再送它匯入的，最後一個一個觸發 `load` 或 `error`。原本內容相同的 sheet（同樣文字的 `<style>`、同一個回應的 `<link>`）放好之後還是同一份：文件的 `ImportedSheets` 記著「哪一份內容的哪個位置放進哪一份之後是哪一份」，從最外面到 `@import` 中間的每一層都是，所以 style 只建一次索引，元素先後加進來的也一樣。
+
+**已經載入過的**（已決定的事項第 7 條）：文件留著載入成功的樣式表（要的方法、解析好的內容、文字的長度和雜湊、新鮮到什麼時候）。元素要一份時，先照樣檢查 CSP 和 mixed content，再找留著的：
+
+| 留著的那份 | 文件的 `load` 之前 | 之後 |
+| --- | --- | --- |
+| 還新鮮（`max-age`、`Expires`、`Last-Modified` 推的） | 直接用 | 直接用；DevTools 關掉 cache 時重抓 |
+| 過期、`no-cache`、`Vary: *`、轉址來的、`file:` | 直接用 | 送請求，由 HTTP cache 或伺服器回答；內容一樣就沿用解析好的 |
+| `no-store`、`blob:` | 重抓 | 重抓 |
+| 轉址來的，而文件後來多了 CSP | 重抓 | 重抓 |
+
+- 直接用的不送請求，Resource Timing 也不多一筆；它匯入的在同一輪裡一起找，都有就一次放好，`load` 排成 task。
+- 載入失敗的不留，下次再抓。
+- `Clear-Site-Data: "cache"` 把那個 origin 的都丟掉，每一份文件的都是。
+- 和 Chromium 不同：到 task 結束才套用，因為請求本來就在那時才送；畫面看不出來，只有同一個 task 裡接著量的 script 會看到還沒有樣式。
 
 全部完成（包括巢狀的）才在元素上觸發 `load` 或 `error`；SVG 的 `<style>` 只有 `error`（照 Blink）。`<style>` 沒有 `@import` 時也要觸發 `load`，照 HTML 排一個 task。不能在插入時看有沒有 listener 來省：script 常常先插入 `<style>` 才設 `onload`（WPT 的 `style-load-after-mutate.html` 就是）。同一輪插入的合成一個 task，輪到時才看 listener，不讓大量插入 `<style>` 的頁面變慢。
 
@@ -132,7 +148,7 @@
 1. **解析、cascade、`CSSImportRule`**：內容由測試直接塞，還不載入。
 2. **載入**：請求、擋住 render 和 script、循環、CSP、referrer、`load` 和 `error`、Resource Timing。做完這段，網頁就看得到效果。
 3. **CSSOM 的修改和 DevTools**：改匯入的 sheet、`insertRule('@import')`、DevTools 的清單和規則的來源。
-4. **重複的匯入和收尾**：待決定第 1 條選的做法、WPT 的清單、`about:demo`、文件。
+4. **重複的匯入和收尾**：4a 是正在下載的（已決定的事項第 6 條）；4b 是已經載入過的（第 7 條）、WPT 的清單、文件。
 
 ## 缺點
 
@@ -171,12 +187,22 @@
 4. **匯入的 sheet 設 `disabled = true` 沒有效果**：讀回來是 `true`，規則照樣套用；最外面的 sheet 設了才全部不套用。理由：Firefox 162 跑起來是這樣，Chromium 和 WebKit 的程式讀起來也是（`details.md` 的「匯入的 sheet 的 `disabled`」），沒有在真的 Chrome 上跑過。不選「照規範的意思，只關掉那一份」：沒有瀏覽器這樣做，頁面在 machopo 上會和別的瀏覽器不一樣。
 5. **script 加的樣式表不擋畫面，`<link>` 一起改成這樣**：只有 parser 做的元素，而且是 parser 還在跑時放進來的，才擋住 render；它們匯入的跟著它們，來得再晚也擋。理由：原本頁面畫出來之後，script 加一個 `<link>` 或用 `insertRule` 加一條 `@import`，整頁就停在原樣等它，Chromium 不會。不選「維持」：慢的樣式表會讓已經看得到的頁面看起來像當掉。
    - 和 Chromium 剩下的不同：Chromium 只擋到 `<body>` 出現之前，之後 parser 做的改成讓 parser 停下來等。machopo 的 parser 不會為了樣式表停，所以 `<body>` 裡的在 parse 期間照樣擋畫面；不擋的話，它後面的內容會先閃出沒有樣式的樣子。
+6. **同一份文件裡，同一個 URL 正在下載時又有人要，就等同一個回應，也共用解析好的內容；`<link>` 和 `@import` 一起**（2026-12-30）：Firefox 這樣做；Chromium 合併兩種的下載，內容只共用 `<link>` 的。理由：每個元件都有自己的 shadow root、各自匯入同一份樣式的頁面，每一個都要重新解析一次（300 × 200 條規則是 322 ms、228 MiB，文字直接寫在 `<style>` 裡是 40 ms、38 MiB），伺服器要求每次都回頭問時還會一個一個排隊（來回 57 ms 時 100 個要 5.8 秒）。
+   - 不選「只合併下載」：解決得了排隊，但時間和記憶體幾乎都花在解析，每一個還是各做一次。
+   - 不選「維持現狀」：上面兩個問題都在。
+   - 一樣才合併的條件：URL、CORS、`integrity`、nonce、編碼的 fallback、要不要升級成 `https`、頁面能不能從 Resource Timing 看到。**referrer 和 referrer policy 不算**：原本列在條件裡，實作前讀到 Chromium（`Resource::CanReuse`）和 Firefox（`SheetLoadDataHashKey`）都不看，HTTP cache 也不看；算進去的話，很多份元件的樣式各自匯入同一份 `tokens.css` 時就都不合併。代價是伺服器只看到第一個的 `Referer`。
+7. **已經載入過的，後來又有元素要，照 Chromium 直接用**（2026-12-30）：文件的 `load` 之前一律直接用；之後看 cache 標頭，還新鮮的直接用，過期的回頭問。`no-store` 的每次都重抓。理由：元件一個一個陸續加進來時，合併下載幫不上忙：100 個、200 條規則要 142 ms、90 MiB（文字直接寫在 `<style>` 裡是 23 ms、25 MiB），伺服器要求回頭問、來回 57 ms 時每一個元素都先有 59 ms 沒有樣式（`details.md` 的「同一個 URL 匯入很多次」）。
+   - 不選「只共用解析好的內容」：每次照送請求、內容一樣才用原來那份，省下解析和記憶體，但每個元素還是要等。
+   - 不選「維持現狀」：上面兩個問題都在。
+   - 代價：頁面載入期間伺服器改了檔案會看不到，和 Chrome 一樣。
+   - **留著它的是強的參照**：原本打算用弱的，沒有元素用就放掉。實作前讀到 Chromium 桌面版會留住（`MemoryCache::SaveStrongReference`）；用弱的話，對話框關掉再打開，每次都會先閃一下沒有樣式的樣子。留著的跟著文件走，沒有元素在用的合計超過 2 MiB 文字時從最久沒用的放掉。
+   - **新鮮到什麼時候由 `net` 算好，放在回應裡**，不照 Blink 在 renderer 自己再算一次：規則只有一份，而且 renderer 拿到的標頭可能過濾過，CORS 的回應沒有 `Age` 和 `Vary`。
+   - 過期的回頭問，回來的內容一樣時沿用解析好的那份（Blink 收到 `304` 時也是）。
+   - 範圍是一份文件；Blink 的 `MemoryCache` 同一個 process 裡的文件都共用。
 
 ## 待決定
 
-一次問一條，在用到它的那一段開始之前。
-
-1. **同一個 URL 匯入很多次**（第 4 段）：照 `<link>` 現在的做法各抓各的，靠 HTTP cache；或同一份 document 裡合併正在抓的，並共用解析好的內容。Blink 只合併下載，每次都重新解析。常見的情況是幾百個 shadow root 的 `<style>` 都匯入同一份。先量再決定。
+目前沒有。
 
 ## 之後的可能
 

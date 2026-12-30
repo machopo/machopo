@@ -24,6 +24,8 @@ pub struct SubresourceResponse<'a> {
     pub body: &'a [u8],
     /// Parsed `Referrer-Policy` HTTP response header, if present and valid.
     pub referrer_policy: Option<protocol::network::ReferrerPolicy>,
+    /// `protocol::network::ResponseHead::fresh_until`.
+    pub fresh_until: Option<i64>,
 }
 
 /// A response, or a load that failed, named (`Err`) by the URL asked for,
@@ -223,6 +225,7 @@ mod tests {
             nosniff,
             body: b"body{}",
             referrer_policy: None,
+            fresh_until: None,
         })
     }
 

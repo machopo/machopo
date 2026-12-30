@@ -1462,6 +1462,7 @@ fn a_sheet_blocks_a_script_written_from_outside_the_parser() {
                 blocks_scripts: true,
                 metadata: Default::default(),
                 integrity: String::new(),
+                request: None,
             },
         );
     });
@@ -1476,7 +1477,7 @@ fn a_sheet_blocks_a_script_written_from_outside_the_parser() {
     assert_eq!(page.eval("document.getElementById('after')"), "null");
     assert_eq!(page.parse(), ParseOutcome::WaitsForScript);
     page.engine().dom_mut().mutate(|cx| {
-        cx.take_sent_sheet(7).expect("sent");
+        cx.take_sent_sheets(7).pop().expect("sent");
     });
     assert_eq!(page.parse(), ParseOutcome::WaitsForBody);
     assert_eq!(page.eval("log.join()"), "returned,outer,inner,outer end");
@@ -1510,7 +1511,7 @@ fn a_sheet_written_blocks_the_script_written_with_it() {
     assert_eq!(page.eval("document.getElementById('after')"), "null");
     assert_eq!(page.parse(), ParseOutcome::WaitsForScript);
     page.engine().dom_mut().mutate(|cx| {
-        cx.take_sent_sheet(1).expect("sent");
+        cx.take_sent_sheets(1).pop().expect("sent");
     });
     assert_eq!(page.parse(), ParseOutcome::WaitsForBody);
     assert_eq!(page.eval("log.join()"), "returned,ran");
