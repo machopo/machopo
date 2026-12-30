@@ -15619,6 +15619,7 @@ mod tests {
             wait_for_all_pipeline_stages_before_draw: false,
             automation: false,
             user_agent: crate::user_agent(),
+            accept_languages: Default::default(),
             system_colors: gfx::SystemColors::DEFAULT,
             num_raster_threads: None,
             num_style_threads: None,

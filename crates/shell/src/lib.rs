@@ -75,6 +75,7 @@ pub const SCRIPT_ENGINES: browser::ScriptEngineFactory = browser::ScriptEngineFa
     wasm_engine: Some(dom_wasm::WasmEngine::boxed),
     worker_engine: Some(dom_js::V8WorkerEngine::boxed),
     message_codec: Some(dom_js::message_codec),
+    set_default_locale: Some(dom_js::set_default_locale),
 };
 
 /// What tells the executable which kind of child process it is to be

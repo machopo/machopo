@@ -10,18 +10,27 @@ strings.new_tab();             // 新分頁
 strings.cookies_duration(30);  // 允許後 30 天內有效。
 strings.open_application_allowed(l10n::OpenApplicationAllowed { origin, scheme });
 strings.fullscreen_exit("Esc"); // [Text("按 "), Key("Esc"), Text(" 即可結束全螢幕")]
+
+// 告訴網頁的，和瀏覽器放進網頁裡的字。
+let told = l10n::AcceptLanguages::of(["da".parse()?, "zh-HK".parse()?]);
+told.languages();              // ["da-DK", "da", "en-US", "en"]
+told.strings().submit();       // Submit：那一串裡第一個有翻譯的
 ```
 
 - **一句一個函式**，由 build script 從 `locales/en-US/` 產生，說明裡是英文的原文。有兩個以上變數的收一個有欄位名稱的 struct。
 - **一份 `UiStrings` 一種語言**，由畫 UI 的那一方擁有、借給各個元件。排一句話要 `&mut`：它記著這個語言的數字怎麼寫。各種語言的資料是唯讀的，整個 process 一份。
 - **排不出來時照樣有字**：log 記一筆錯誤，缺的變數寫成 `{$site}`。建置時都檢查過，不應該發生。
-- **網站的名稱前後有看不見的方向隔離字元**（U+2068、U+2069），免得由右到左的網址打亂整句。拿到的字串可能有它們，比對時要記得。
+- **網站的名稱前後有看不見的方向隔離字元**（U+2068、U+2069），免得由右到左的網址打亂整句。拿到的字串可能有它們，比對時要記得。`page` 的句子沒有：網頁讀得到（`validationMessage`），要和 Chrome 的一樣。
+
+## 告訴網頁的語言
+
+`AcceptLanguages`（`src/accept_languages.rs`）是 Chrome 的表裡的一列，每種語言一串固定的，沒有翻譯的語言也有：讀同一種語言的人告訴網頁的都一樣，認不出是誰。`navigator.languages`、`Accept-Language`、`Intl`、SVG 的 `systemLanguage` 和 `page` 的句子都照它。表是從 Chrome 安裝的 `.pak` 檔抄的（`IDS_ACCEPT_LANGUAGES`），不要自己加列或改順序。
 
 ## 加一句
 
-1. 寫進 `locales/en-US/` 的檔案，照用在哪裡分：`browser`（分頁、選單、對話框）、`permissions`（網站能做什麼）、`errors`（顯示不了的網頁）。名字是小寫的字用 `-` 連起來。變數是什麼、句子放在哪裡，看英文看不出來的，用註解告訴翻譯的人。
+1. 寫進 `locales/en-US/` 的檔案，照用在哪裡分：`browser`（分頁、選單、對話框）、`permissions`（網站能做什麼）、`page`（瀏覽器放進網頁的字：按鈕、表單的提示、影音控制列）、`errors`（顯示不了的網頁）。名字是小寫的字用 `-` 連起來。變數是什麼、句子放在哪裡，看英文看不出來的，用註解告訴翻譯的人。
 2. 其他語言的同一個檔案也加上。還沒翻的先空著：顯示英文，建置時有警告。
-3. 變數是數字的（不是文字），名字要在 `build/compile.rs` 的 `NUMBERS` 裡，句子裡用 `{$count :integer}`：照那個語言加千分位（`useGrouping=never` 不加）。單複數用 `.match`，見 `permissions.toml` 的 `cookies-duration`。
+3. 變數是數字的（不是文字），名字要在 `build/compile.rs` 的 `NUMBERS` 裡，句子裡用 `{$count :integer}`：照那個語言加千分位（`useGrouping=never` 不加，`page` 的都不加：Chrome 沒有加）。單複數用 `.match`，見 `permissions.toml` 的 `cookies-duration`。
 
 意思變了就換一個新的名字，舊的翻譯才不會繼續用在新的意思上；只改錯字不用換。
 
@@ -37,4 +46,4 @@ strings.fullscreen_exit("Esc"); // [Text("按 "), Key("Esc"), Text(" 即可結�
 
 ## 測試
 
-`cargo test -p l10n`：每種語言的每一句用各種值排一次；找最近的語言；數字和單複數；`tests/it/checks.rs` 給 build script 每一種寫錯的檔案。
+`cargo test -p l10n`：每種語言的每一句用各種值排一次；找最近的語言；數字和單複數；告訴網頁的語言和 Chrome 量到的一樣；`tests/it/checks.rs` 給 build script 每一種寫錯的檔案。

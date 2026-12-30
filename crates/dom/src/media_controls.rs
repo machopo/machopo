@@ -13,6 +13,8 @@
 //! room for is hidden, a `<video>`'s button in the menu then. What the user
 //! does with the parts is `dom_api`'s.
 
+use l10n::UiStrings;
+
 use crate::{Cx, MediaNetworkState, MediaReadyState, NodeRef, QualName, names};
 
 /// The shadow pseudo ids, in the tree's order.
@@ -52,16 +54,7 @@ const EXIT_FULLSCREEN_ICON: &str =
     "M8 5h2v5H5V8h3zM14 5h2v3h3v2h-5zM5 14h5v5H8v-3H5zM14 14h5v2h-3v3h-2z";
 
 /// The speeds to choose from, as Chrome has them.
-const SPEEDS: [(f64, &str); 8] = [
-    (0.25, "0.25"),
-    (0.5, "0.5"),
-    (0.75, "0.75"),
-    (1.0, "Normal"),
-    (1.25, "1.25"),
-    (1.5, "1.5"),
-    (1.75, "1.75"),
-    (2.0, "2"),
-];
+const SPEEDS: [f64; 8] = [0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0];
 
 /// The values of the menu's options that are buttons.
 const FULLSCREEN_VALUE: &str = "fullscreen";
@@ -650,22 +643,26 @@ impl<'gc> Cx<'_, 'gc> {
             &format!("0 100%, {volume}% 100%"),
         );
 
-        let fullscreen = if is_fullscreen {
-            "Exit fullscreen"
-        } else {
-            "Fullscreen"
+        let fullscreen = || {
+            self.ua_text(if is_fullscreen {
+                UiStrings::media_exit_fullscreen
+            } else {
+                UiStrings::media_fullscreen
+            })
         };
-        let mute = if shown.volume == 0.0 {
-            "Unmute"
-        } else {
-            "Mute"
+        let mute = || {
+            self.ua_text(if shown.volume == 0.0 {
+                UiStrings::media_unmute
+            } else {
+                UiStrings::media_mute
+            })
         };
         let has_mute = parts.over_video.is_some() && shown.has_sound && !fits.mute;
         let buttons = [
-            (may_fill_screen && !fits.fullscreen).then_some((FULLSCREEN_VALUE, fullscreen)),
-            has_mute.then_some((MUTE_VALUE, mute)),
+            (may_fill_screen && !fits.fullscreen).then(|| (FULLSCREEN_VALUE, fullscreen())),
+            has_mute.then(|| (MUTE_VALUE, mute())),
         ];
-        self.sync_media_menu(parts.menu, buttons, speed, shown.playback_rate);
+        self.sync_media_menu(parts.menu, &buttons, speed, shown.playback_rate);
     }
 
     /// Whether the `<video>` `element` has something to fill the screen with, and
@@ -720,7 +717,7 @@ impl<'gc> Cx<'_, 'gc> {
     fn sync_media_menu(
         &self,
         menu: NodeRef<'gc>,
-        buttons: [Option<(&str, &str)>; 2],
+        buttons: &[Option<(&str, String)>; 2],
         speed: bool,
         rate: f64,
     ) {
@@ -732,11 +729,11 @@ impl<'gc> Cx<'_, 'gc> {
                     .is_some_and(|is| &*is.borrow().to_str() == value)
             })
         };
-        let buttons = || buttons.into_iter().flatten();
+        let buttons = || buttons.iter().flatten();
         // What it is made of, but for the labels of those that have two.
         let is_so = [FULLSCREEN_VALUE, MUTE_VALUE]
             .iter()
-            .all(|value| item_of(value).is_some() == buttons().any(|(button, _)| button == *value));
+            .all(|value| item_of(value).is_some() == buttons().any(|(button, _)| button == value));
         let has_speed = self
             .last_child(menu)
             .and_then(|last| self.media_menu_item(last))
@@ -762,8 +759,14 @@ impl<'gc> Cx<'_, 'gc> {
                 if self.first_child(menu).is_some() {
                     add("hr", None, "");
                 }
-                for (rate, label) in SPEEDS {
-                    add("option", Some(&rate.to_string()), label);
+                for rate in SPEEDS {
+                    let value = rate.to_string();
+                    let label = if rate == 1.0 {
+                        self.ua_text(UiStrings::media_normal_speed)
+                    } else {
+                        value.clone()
+                    };
+                    add("option", Some(&value), &label);
                 }
             }
         }

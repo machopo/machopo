@@ -1,0 +1,29 @@
+<!DOCTYPE html>
+<meta charset="utf-8">
+<title>Languages</title>
+<style>
+body { font: 16px sans-serif; margin: 20px; }
+pre { font: 14px monospace; }
+</style>
+<form>
+<input id="field" required>
+<input type="submit">
+<input type="reset">
+</form>
+<svg width="20" height="20"><switch>
+<rect id="ja" systemLanguage="ja" width="20" height="20" fill="crimson" />
+<rect id="ko" systemLanguage="ko" width="20" height="20" fill="royalblue" />
+<rect id="zh" systemLanguage="zh" width="20" height="20" fill="seagreen" />
+<rect id="other" width="20" height="20" fill="gray" />
+</switch></svg>
+<pre id="told"></pre>
+<pre id="message"></pre>
+<script>
+const rects = [...document.querySelectorAll('rect')];
+told.textContent = [
+  navigator.languages.join(),
+  Intl.DateTimeFormat().resolvedOptions().locale,
+  rects.find(rect => rect.getBoundingClientRect().width).id,
+].join(' ');
+message.textContent = field.validationMessage;
+</script>

@@ -2087,6 +2087,7 @@ mod tests {
             wasm_engine: None,
             worker_engine: None,
             message_codec: None,
+            set_default_locale: None,
         };
         crate::render_thread::install_port_bridge(scheduler, to_browser.clone().into(), engine);
         crate::render_thread::install_audio_output(scheduler, to_browser.into());

@@ -75,7 +75,7 @@ pub use module_record::{
     finish_dynamic_import, reject_dynamic_import,
 };
 pub use oom::OUT_OF_MEMORY_EXIT;
-pub use platform::{initialize, initialize_with_flags, platform, v8_version};
+pub use platform::{initialize, initialize_with_flags, platform, set_default_locale, v8_version};
 pub use platform_tasks::{PlatformTaskPriority, PlatformTaskWaker};
 
 // For `initialize_v8_before_main!`: its users need not depend on `ctor`.

@@ -23,19 +23,25 @@ const LOOKED_UP_AS: [(&str, &str); 3] = [("en-US", "en"), ("zh-CN", "zh"), ("zh-
 
 /// What sentences may call and enclose. Without this, one that isn't there
 /// would be found only as the sentence is shown.
-const FUNCTIONS: &str = "
+const FUNCTIONS: &str = r#"
 [functions.integer]
 format = true
 select = true
+[functions.integer.options.useGrouping]
+value = "literal"
 [functions.key]
 format = true
-";
+"#;
 
 /// What a sentence may enclose: what is drawn as a key ([`key`]).
 const KEY: [&str; 2] = ["{#key}", "{/key}"];
 
 /// The variables that are numbers; the others are text.
-const NUMBERS: [&str; 2] = ["count", "days"];
+const NUMBERS: [&str; 4] = ["count", "days", "length", "limit"];
+
+/// The file of what the browser puts into web pages, whose functions give the
+/// words alone (`UiStrings::plain`).
+const PAGE: &str = "page";
 
 /// A language's files, by name.
 pub type Files = BTreeMap<String, String>;
@@ -269,7 +275,7 @@ fn code(
     let mut structs = String::new();
     let mut functions = String::new();
     let mut every = String::new();
-    for ((_, id), sentence) in english {
+    for ((group, id), sentence) in english {
         let name = &names[id.as_str()];
         let variables = &sentence.variables;
         let (parameter, field) = match variables.as_slice() {
@@ -294,6 +300,8 @@ fn code(
         };
         let (result, call) = if sentence.key {
             ("Vec<Part>", "parts")
+        } else if group == PAGE {
+            ("String", "plain")
         } else {
             ("String", "text")
         };

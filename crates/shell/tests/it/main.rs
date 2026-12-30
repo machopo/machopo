@@ -59,6 +59,7 @@ mod intersection_observers;
 mod javascript_dialogs;
 mod keepalive;
 mod keys;
+mod languages;
 mod lazy_images;
 mod limits;
 mod messaging;

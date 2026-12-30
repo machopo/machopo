@@ -453,9 +453,9 @@ pub struct NetworkContextParams {
     /// potentially trustworthy HTTP requests (Chromium's
     /// `blink::UserAgentMetadata`). `None` disables `Sec-CH-UA*` attachment.
     pub user_agent_metadata: Option<site::user_agent::UserAgentMetadata>,
-    /// Default `Accept-Language` header attached to non-preflight HTTP requests
-    /// that did not specify one (Chromium's `NetworkContextParams::accept_language`).
-    /// Empty disables default attachment.
+    /// `Accept-Language` of the non-preflight HTTP requests that did not specify one
+    /// (Chromium's `NetworkContextParams::accept_language`): the browser's, the
+    /// languages `navigator.languages` answers too. Empty: none.
     pub accept_language: String,
     /// Which hosts resolve to a fixed address, or not at all, instead of
     /// asking the system (`--host-resolver-rules`).
@@ -535,7 +535,7 @@ impl Default for NetworkContextParams {
         Self {
             user_agent: String::new(),
             user_agent_metadata: Some(site::user_agent::UserAgentMetadata::default_for_platform()),
-            accept_language: site::user_agent::default_accept_language(),
+            accept_language: String::new(),
             host_resolver_rules: HostMappingRules::default(),
             additional_trust_anchors: Vec::new(),
             data_directory: None,

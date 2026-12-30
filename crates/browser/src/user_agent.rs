@@ -9,3 +9,9 @@ pub use site::user_agent::{UserAgentMetadata, user_agent};
 pub fn user_agent_metadata() -> UserAgentMetadata {
     UserAgentMetadata::default_for_platform()
 }
+
+/// `Accept-Language` as the browser's requests say it, for `languages`, which
+/// `navigator.languages` gives.
+pub fn accept_language(languages: renderer::AcceptLanguages) -> String {
+    site::user_agent::format_accept_language(languages.languages())
+}

@@ -2060,11 +2060,13 @@ impl dom_api::WorkerGlobalHost for GlobalHost {
     }
 }
 
-/// The browser's user agent string and whether automation controls it
-/// (WebDriver's webdriver-active flag): what a worker's `navigator` says.
+/// The browser's user agent string, the languages its user reads, and whether
+/// automation controls it (WebDriver's webdriver-active flag): what a worker's
+/// `navigator` says.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct Agent {
     pub(crate) user_agent: String,
+    pub(crate) accept_languages: dom::AcceptLanguages,
     pub(crate) webdriver: bool,
 }
 
@@ -2329,6 +2331,7 @@ fn run(thread: WorkerThread) {
             name: start.name.clone(),
             time_origin,
             user_agent: agent.user_agent.clone(),
+            accept_languages: agent.accept_languages,
             webdriver: agent.webdriver,
             module: start.module.is_some(),
             cross_origin_isolated: start.owner_cross_origin_isolated && url.scheme() != "data",
@@ -2571,6 +2574,7 @@ fn run_shared(thread: SharedWorkerThread) {
             name: init.name,
             time_origin,
             user_agent: agent.user_agent.clone(),
+            accept_languages: agent.accept_languages,
             webdriver: agent.webdriver,
             module: init.module,
             cross_origin_isolated: init.cross_origin_isolated,

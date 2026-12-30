@@ -53,6 +53,7 @@ fn eval_in_worker(script: &str) -> String {
             name: "geo-worker".to_owned(),
             time_origin: Instant::now(),
             user_agent: "Machopo/1".to_owned(),
+            accept_languages: Default::default(),
             webdriver: false,
             module: false,
             cross_origin_isolated: false,

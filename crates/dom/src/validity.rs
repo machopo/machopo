@@ -9,6 +9,7 @@
 //! mark the flag dirty (stopping immediately once dirty).
 
 use elise::{Gc, GcObject, JsEdge, LocalExternal, Member};
+use l10n::{InvalidStepNearTwo, InvalidTooLong, InvalidTooShort, UiStrings};
 use url::Url;
 
 use crate::form::{DATALISTS_SEEN, FIELDSET, FIELDSETS_SEEN, FORM, LISTED, PATTERNS_SEEN};
@@ -844,8 +845,8 @@ impl<'gc> Cx<'_, 'gc> {
         invalid
     }
 
-    /// HTML's `validationMessage`, using Chrome's English wording when no
-    /// custom validation message is active.
+    /// HTML's `validationMessage`, in the user's language (`Cx::ua_text`) when
+    /// no custom validation message is active: in English, Chrome's wording.
     pub fn validation_message(&self, element: NodeRef<'gc>) -> String {
         if !self.will_validate(element) || self.validity_valid(element) {
             return String::new();
@@ -856,71 +857,62 @@ impl<'gc> Cx<'_, 'gc> {
                 .custom_validity(element)
                 .map_or_else(String::new, |msg| msg.to_str().into_owned());
         }
+        self.ua_text(|strings| self.localized_validation_message(element, &detail, strings))
+    }
+
+    fn localized_validation_message(
+        &self,
+        element: NodeRef<'gc>,
+        detail: &DetailedValidity,
+        strings: &mut UiStrings,
+    ) -> String {
         if detail.flags.bad_input {
-            return "Please enter a number.".to_owned();
+            return strings.invalid_number();
         }
         if detail.flags.value_missing {
             return match self.input_kind(element) {
-                Some(InputKind::Checkbox) => "Please check this box if you want to proceed.",
-                Some(InputKind::Radio) => "Please select one of these options.",
-                Some(InputKind::File) => "Please select a file.",
-                None if self.is_select(element) => "Please select an item in the list.",
-                _ => "Please fill out this field.",
-            }
-            .to_owned();
+                Some(InputKind::Checkbox) => strings.invalid_missing_checkbox(),
+                Some(InputKind::Radio) => strings.invalid_missing_radio(),
+                Some(InputKind::File) => strings.invalid_missing_file(),
+                None if self.is_select(element) => strings.invalid_missing_item(),
+                _ => strings.invalid_missing(),
+            };
         }
         if detail.flags.type_mismatch {
             return match self.input_kind(element) {
-                Some(InputKind::Email) => "Please enter an email address.",
-                Some(InputKind::Url) => "Please enter a URL.",
-                _ => "",
-            }
-            .to_owned();
-        }
-        if detail.flags.pattern_mismatch {
-            return "Please match the requested format.".to_owned();
-        }
-        if let Some((max, len)) = detail.too_long {
-            let unit = if max == 1 { "character" } else { "characters" };
-            let current_unit = if len == 1 { "character" } else { "characters" };
-            return format!(
-                "Please shorten this text to {max} {unit} or less (you are currently using {len} {current_unit})."
-            );
-        }
-        if let Some((min, len)) = detail.too_short {
-            let unit = if min == 1 { "character" } else { "characters" };
-            let current_unit = if len == 1 { "character" } else { "characters" };
-            return format!(
-                "Please lengthen this text to {min} {unit} or more (you are currently using {len} {current_unit})."
-            );
-        }
-        if let Some(min) = detail.range_underflow {
-            return format!(
-                "Value must be greater than or equal to {}.",
-                number_to_string(min)
-            );
-        }
-        if let Some(max) = detail.range_overflow {
-            return format!(
-                "Value must be less than or equal to {}.",
-                number_to_string(max)
-            );
-        }
-        if let Some(nearest) = detail.step_nearest {
-            return match nearest {
-                (Some(low), Some(high)) => format!(
-                    "Please enter a valid value. The two nearest valid values are {} and {}.",
-                    number_to_string(low),
-                    number_to_string(high)
-                ),
-                (Some(only), None) | (None, Some(only)) => format!(
-                    "Please select a valid value. The nearest valid value is {}.",
-                    number_to_string(only)
-                ),
-                (None, None) => "Please enter a valid value.".to_owned(),
+                Some(InputKind::Email) => strings.invalid_email(),
+                Some(InputKind::Url) => strings.invalid_url(),
+                _ => String::new(),
             };
         }
-        String::new()
+        if detail.flags.pattern_mismatch {
+            return strings.invalid_pattern();
+        }
+        if let Some((limit, length)) = detail.too_long {
+            return strings.invalid_too_long(InvalidTooLong { length, limit });
+        }
+        if let Some((limit, length)) = detail.too_short {
+            return strings.invalid_too_short(InvalidTooShort { length, limit });
+        }
+        // As the page has them, not as the language writes numbers: what it
+        // takes in the field.
+        if let Some(min) = detail.range_underflow {
+            return strings.invalid_too_low(&number_to_string(min));
+        }
+        if let Some(max) = detail.range_overflow {
+            return strings.invalid_too_high(&number_to_string(max));
+        }
+        match detail.step_nearest {
+            Some((Some(low), Some(high))) => strings.invalid_step_near_two(InvalidStepNearTwo {
+                low: &number_to_string(low),
+                high: &number_to_string(high),
+            }),
+            Some((Some(only), None) | (None, Some(only))) => {
+                strings.invalid_step_near_one(&number_to_string(only))
+            }
+            Some((None, None)) => strings.invalid_step(),
+            None => String::new(),
+        }
     }
 
     fn detailed_validity(&self, element: NodeRef<'gc>) -> DetailedValidity {

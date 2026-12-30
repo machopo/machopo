@@ -63,6 +63,8 @@ pub struct Options {
     pub scale: f32,
     /// The UI's language (`--lang`); by default English.
     pub application_locale: l10n::Locale,
+    /// The languages pages are told the user reads (`--lang`); by default English.
+    pub accept_languages: l10n::AcceptLanguages,
     /// `RendererFlags::test_fonts`.
     pub test_fonts: bool,
     /// The network service's (WPT's domains, its root certificate).
@@ -103,6 +105,7 @@ impl Default for Options {
             height: 600.0,
             scale: 1.0,
             application_locale: l10n::ENGLISH,
+            accept_languages: l10n::AcceptLanguages::ENGLISH,
             test_fonts: false,
             network: NetworkContextParams::default(),
             num_raster_threads: None,
@@ -259,6 +262,7 @@ pub fn run(pipe: Pipe, options: Options) -> Result<(), String> {
         browser_window::Options {
             test_fonts: options.test_fonts,
             automation: true,
+            accept_languages: options.accept_languages,
             network: options.network,
             num_raster_threads: options.num_raster_threads,
             num_style_threads: options.num_style_threads,

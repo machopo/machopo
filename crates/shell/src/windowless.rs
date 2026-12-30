@@ -163,6 +163,7 @@ fn browser_options(
         test_fonts: true,
         automation: true,
         caret_blink_interval: window.caret_blink,
+        accept_languages: l10n::AcceptLanguages::of(window.lang.clone()),
         // `navigate-site`'s names, as `--window`'s machopo has them.
         network: browser::NetworkContextParams {
             host_resolver_rules: browser::HostMappingRules::parse(

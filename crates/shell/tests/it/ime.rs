@@ -70,6 +70,7 @@ impl ImeHarness {
                 wait_for_all_pipeline_stages_before_draw: true,
                 automation: true,
                 user_agent: browser::user_agent(),
+                accept_languages: Default::default(),
                 system_colors: gfx::SystemColors::DEFAULT,
                 num_raster_threads: Some(1),
                 num_style_threads: None,

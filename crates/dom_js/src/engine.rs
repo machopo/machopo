@@ -826,6 +826,7 @@ impl ScriptEngine for V8Engine {
             port_bridge,
             placeholder_waker,
             user_agent,
+            accept_languages,
             webdriver,
         } = hosts;
         if let Some(waker) = common.platform_task_waker {
@@ -886,6 +887,9 @@ impl ScriptEngine for V8Engine {
             let ua = user_agent.unwrap_or_default();
             let wd = webdriver.unwrap_or(false);
             state.dom.set_agent(&ua, wd);
+        }
+        if let Some(languages) = accept_languages {
+            state.dom.set_accept_languages(languages);
         }
     }
 

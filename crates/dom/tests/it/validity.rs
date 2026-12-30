@@ -1391,3 +1391,116 @@ fn number_input_bad_input_editing_value_and_reset() {
         assert!(!cx.can_undo(num));
     });
 }
+
+/// Each reason there is, as `validationMessage` tells it of a control made so.
+fn every_message(dom: &mut Dom, doc: &elise::Persistent<dom::Node>) -> Vec<String> {
+    dom.mutate(|cx| {
+        let doc = doc.get(cx.gc);
+        let mut out = Vec::new();
+        let mut say = |control| out.push(cx.validation_message(control));
+        for ty in ["text", "checkbox", "radio", "file"] {
+            let control = input_of(cx, doc, ty);
+            cx.set_attribute(control, "name", "n");
+            cx.set_attribute(control, "required", "");
+            say(control);
+        }
+        let select = el(cx, doc, "select");
+        cx.set_attribute(select, "required", "");
+        say(select);
+        for ty in ["email", "url"] {
+            let control = input_of(cx, doc, ty);
+            cx.set_input_value(control, "nope").unwrap();
+            say(control);
+        }
+        let pattern = input_of(cx, doc, "text");
+        cx.set_attribute(pattern, "pattern", "a");
+        cx.set_input_value(pattern, "b").unwrap();
+        cx.set_pattern_result(pattern, true);
+        say(pattern);
+
+        for (name, limit, text) in [
+            ("maxlength", "1", "ab"),
+            ("maxlength", "2000", "x".repeat(2001).as_str()),
+            ("minlength", "1500", "a"),
+        ] {
+            let control = el(cx, doc, "textarea");
+            cx.replace_by_user(control, 0, 0, text);
+            cx.set_attribute(control, name, limit);
+            say(control);
+        }
+
+        let number = input_of(cx, doc, "number");
+        cx.replace_by_user(number, 0, 0, "-");
+        say(number);
+        let number = input_of(cx, doc, "number");
+        for (name, value) in [("min", "0.5"), ("max", "20000"), ("step", "6")] {
+            cx.set_attribute(number, name, value);
+        }
+        for value in ["0", "20001", "7", "19999"] {
+            cx.set_input_value(number, value).unwrap();
+            say(number);
+        }
+        out
+    })
+}
+
+#[test]
+fn every_message_in_english() {
+    let (mut dom, doc, _) = new_doc();
+    assert_eq!(
+        every_message(&mut dom, &doc),
+        [
+            "Please fill out this field.",
+            "Please check this box if you want to proceed.",
+            "Please select one of these options.",
+            "Please select a file.",
+            "Please select an item in the list.",
+            "Please enter an email address.",
+            "Please enter a URL.",
+            "Please match the requested format.",
+            "Please shorten this text to 1 character or less (you are currently using 2 characters).",
+            "Please shorten this text to 2000 characters or less (you are currently using 2001 characters).",
+            "Please lengthen this text to 1500 characters or more (you are currently using 1 character).",
+            "Please enter a number.",
+            "Value must be greater than or equal to 0.5.",
+            "Value must be less than or equal to 20000.",
+            "Please enter a valid value. The two nearest valid values are 6.5 and 12.5.",
+            "Please select a valid value. The nearest valid value is 19998.5.",
+        ]
+    );
+}
+
+#[test]
+fn every_message_in_the_users_language() {
+    let (mut dom, doc, _) = new_doc();
+    crate::user_reads(&mut dom, "zh-TW");
+    let messages = every_message(&mut dom, &doc);
+    assert_eq!(
+        messages,
+        [
+            "請填寫這個欄位。",
+            "如要繼續，請勾選這個方塊。",
+            "請選取其中一個選項。",
+            "請選取檔案。",
+            "請在清單中選取一個項目。",
+            "請輸入電子郵件地址。",
+            "請輸入網址。",
+            "請依照要求的格式填寫。",
+            "請將這段文字縮短到 1 個字元以內（目前有 2 個）。",
+            "請將這段文字縮短到 2000 個字元以內（目前有 2001 個）。",
+            "請將這段文字加長到至少 1500 個字元（目前有 1 個）。",
+            "請輸入數字。",
+            // Without what keeps a value's direction: the page reads these.
+            "值必須大於或等於 0.5。",
+            "值必須小於或等於 20000。",
+            "請輸入有效的值。最接近的兩個有效值是 6.5 和 12.5。",
+            "請選取有效的值。最接近的有效值是 19998.5。",
+        ]
+    );
+    // What the page said itself stays as it is.
+    dom.mutate(|cx| {
+        let control = input_of(cx, doc.get(cx.gc), "text");
+        cx.set_custom_validity(control, "Taken");
+        assert_eq!(cx.validation_message(control), "Taken");
+    });
+}

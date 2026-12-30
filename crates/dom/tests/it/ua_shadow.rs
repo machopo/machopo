@@ -639,3 +639,96 @@ fn an_options_and_an_optgroups_labels() {
         assert_eq!(first_text(cx, group_label), "Group");
     });
 }
+
+#[test]
+fn a_buttons_label_is_in_the_users_language() {
+    for (language, submit_label, reset_label) in [
+        ("en-GB", "Submit", "Reset"),
+        ("zh-TW", "提交", "重設"),
+        ("ja-JP", "送信", "リセット"),
+        // Of what the page is told, not of the browser's UI: `fr-FR, fr, en-US,
+        // en`, and there is no French.
+        ("fr", "Submit", "Reset"),
+        // `zh-CN, zh`.
+        ("zh-SG", "提交", "重置"),
+    ] {
+        let mut dom = Dom::new();
+        // A page before it was told.
+        dom.mutate(|cx| {
+            let body = page(cx, true);
+            let submit = input(cx, body, "submit");
+            cx.append_child(body, submit).unwrap();
+            cx.create_scheduled_shadow_trees();
+            let root = cx.user_agent_shadow_root(submit).unwrap();
+            assert_eq!(first_text(cx, root), "Submit");
+        });
+        crate::user_reads(&mut dom, language);
+        dom.mutate(|cx| {
+            let body = page(cx, true);
+            let labels = ["submit", "reset", "button"].map(|ty| {
+                let button = input(cx, body, ty);
+                cx.append_child(body, button).unwrap();
+                cx.create_scheduled_shadow_trees();
+                first_text(cx, cx.user_agent_shadow_root(button).unwrap())
+            });
+            assert_eq!(
+                labels,
+                [submit_label, reset_label, "\u{200B}"],
+                "{language}"
+            );
+        });
+    }
+}
+
+/// Of every control: none has a word that isn't `l10n`'s.
+#[test]
+fn a_controls_tree_has_no_english_of_its_own() {
+    let mut dom = Dom::new();
+    crate::user_reads(&mut dom, "zh-TW");
+    dom.mutate(|cx| {
+        fn words<'gc>(cx: &Cx<'_, 'gc>, node: NodeRef<'gc>, out: &mut Vec<String>) {
+            let text = cx.data(node).map(|data| data.to_str().into_owned());
+            let shown = [
+                "alt",
+                "aria-label",
+                "label",
+                "placeholder",
+                "title",
+                "value",
+            ];
+            let shown = shown.iter().filter_map(|name| {
+                let value = cx.attribute_value(node, name)?;
+                Some(value.borrow().to_str().into_owned())
+            });
+            out.extend(text.into_iter().chain(shown));
+            let mut child = cx.first_child(node);
+            while let Some(at) = child {
+                words(cx, at, out);
+                child = cx.next_sibling(at);
+            }
+        }
+        let body = page(cx, true);
+        let types = "button checkbox color date datetime-local email file hidden image month \
+                     number password radio range reset search submit tel text time url week";
+        let inputs = types.split(' ').map(|ty| (ty, input(cx, body, ty)));
+        let others = ["details", "meter", "progress", "select", "textarea"].map(|name| {
+            let document = cx.document_of(body);
+            (name, cx.create_element(document, QualName::html(name)))
+        });
+        let mut trees = 0;
+        for (name, control) in inputs.chain(others) {
+            cx.append_child(body, control).unwrap();
+            cx.create_scheduled_shadow_trees();
+            let Some(root) = cx.user_agent_shadow_root(control) else {
+                continue;
+            };
+            trees += 1;
+            let mut out = Vec::new();
+            words(cx, root, &mut out);
+            for text in &out {
+                assert!(crate::english_in(text).is_empty(), "{name}: {text}");
+            }
+        }
+        assert!(trees >= 10, "{trees}");
+    });
+}

@@ -1971,6 +1971,7 @@ impl ScriptEngine for WasmEngine {
         let dom_api::MainThreadHostBundle {
             common,
             user_agent,
+            accept_languages,
             webdriver,
             ..
         } = hosts;
@@ -1985,6 +1986,9 @@ impl ScriptEngine for WasmEngine {
                 let ua = user_agent.unwrap_or_default();
                 let wd = webdriver.unwrap_or(false);
                 dom.set_agent(&ua, wd);
+            }
+            if let Some(languages) = accept_languages {
+                dom.set_accept_languages(languages);
             }
         }
     }

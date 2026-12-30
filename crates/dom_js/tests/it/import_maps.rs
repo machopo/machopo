@@ -1127,6 +1127,7 @@ fn worker_import_meta_resolve_keeps_url_like_and_spec_properties() {
                 name: String::new(),
                 time_origin: Instant::now(),
                 user_agent: "Machopo/1".to_owned(),
+                accept_languages: Default::default(),
                 webdriver: false,
                 module: true,
                 cross_origin_isolated: false,

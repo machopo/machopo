@@ -116,7 +116,7 @@ WASMTIME_DEPENDENCIES = {"wasmtime", "wasmtime-wasi"}
 MESSAGE_FORMAT_CRATES = {"l10n"}
 MESSAGE_FORMAT_DEPENDENCIES = {"message-format", "message-format-resource-toml"}
 # `l10n` is for the browser and the renderers both, so it has nothing of either's.
-L10N_DEPENDENCIES = {"message-format", "tracing"}
+L10N_DEPENDENCIES = {"message-format", "serde", "tracing"}
 # `ui`, machopo's own UI framework, knows nothing of the browser, so that it
 # can be used on its own: its [dependencies] are only these. Another one is
 # a decision of its own, with why, where the crate's design is recorded.

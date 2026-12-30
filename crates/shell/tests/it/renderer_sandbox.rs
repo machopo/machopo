@@ -542,8 +542,9 @@ pub(crate) fn environment_of(pid: u64) -> Vec<(String, String)> {
 
 /// A renderer process, in its sandbox or out of it, is given only the
 /// listed part of its browser's environment: not a secret the browser
-/// has, but machopo's switches, the locale and the time zone, which the
-/// page then sees as a renderer on the browser's thread does.
+/// has, nor the locale (the page is told the browser's languages, English
+/// here), but machopo's switches and the time zone, which the page then sees
+/// as a renderer on the browser's thread does.
 #[test]
 fn a_renderer_process_has_only_the_listed_part_of_its_browsers_environment() {
     let secret = std::ffi::OsStr::new("not for a renderer");
@@ -575,7 +576,7 @@ fn a_renderer_process_has_only_the_listed_part_of_its_browsers_environment() {
     };
     let (on_a_thread, none, _) = seen(&["--single-process"]);
     assert!(none.is_empty(), "{none:?}");
-    assert_eq!(on_a_thread, serde_json::json!(["ja-JP", zone, offset]));
+    assert_eq!(on_a_thread, serde_json::json!(["en-US", zone, offset]));
     for args in [
         &["--process-per-tab"][..],
         &["--process-per-tab", "--no-sandbox"],
@@ -600,7 +601,7 @@ fn a_renderer_process_has_only_the_listed_part_of_its_browsers_environment() {
         assert_eq!(value("SOME_API_TOKEN"), None, "{args:?}");
         assert_eq!(value("HOME"), None, "{args:?}");
         assert_eq!(value("MACHOPO_TEST_SWITCH"), Some("given"), "{args:?}");
-        assert_eq!(value("LANG"), Some("ja_JP.UTF-8"), "{args:?}");
+        assert_eq!(value("LANG"), None, "{args:?}");
         assert_eq!(value("TZ"), Some(zone), "{args:?}");
         // Set after the environment is limited: the channel's.
         assert!(value("MACHOPO_IPC_FD").is_some(), "{args:?}: {names:?}");

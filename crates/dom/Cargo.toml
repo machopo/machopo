@@ -23,6 +23,9 @@ base.workspace = true
 # `encoding_override` (`encoding.rs`, `base.rs`).
 encoding_rs.workspace = true
 elise.workspace = true
+# The languages the user reads, and the words that are the browser's in a page
+# (`Submit` on a button) in one of them (`navigator`, `ua_text`).
+l10n.workspace = true
 # Per-process jitter secret for `TimeClamper` (`time_clamper`).
 getrandom.workspace = true
 # The navigation timing's milestones in machopo's trace, as Chrome's

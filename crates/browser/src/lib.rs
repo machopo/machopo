@@ -128,7 +128,7 @@ pub use renderer_budget::{BudgetItem, BudgetReading, RendererBudgetReading};
 pub use site::{PermissionName, PermissionState, Site};
 pub use site_instance::{BrowsingInstanceId, RenderProcessHosts, Route, SiteInstance};
 pub use storage_partition::StoragePartition;
-pub use user_agent::{UserAgentMetadata, user_agent, user_agent_metadata};
+pub use user_agent::{UserAgentMetadata, accept_language, user_agent, user_agent_metadata};
 pub use web_contents::{
     BlockedPopup, ContentsEvent, ContentsEventCallback, FrameTarget, InitiatedElsewhere,
     InitiatorState, MAX_BLOCKED_POPUPS, MAX_RESIZE_BACKPRESSURE_FRAMES, MAX_TITLE_CHARS,

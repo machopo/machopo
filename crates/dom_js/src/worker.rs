@@ -487,6 +487,9 @@ impl WorkerEngine for V8WorkerEngine {
         self.state()
             .dom
             .set_agent(&params.user_agent, params.webdriver);
+        self.state()
+            .dom
+            .set_accept_languages(params.accept_languages);
         let web_tests = self.settings.web_tests;
         let kind = self.kind;
         let (context, global) = {
@@ -1280,6 +1283,7 @@ mod tests {
                     name: String::new(),
                     time_origin: std::time::Instant::now(),
                     user_agent: "Machopo/1".to_owned(),
+                    accept_languages: Default::default(),
                     webdriver: false,
                     module: false,
                     cross_origin_isolated: false,

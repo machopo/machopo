@@ -52,8 +52,12 @@ pub struct Options {
     pub hide_scrollbars: bool,
     /// `RendererFlags::autoplay_without_gesture`.
     pub autoplay_without_gesture: bool,
-    /// The network service's: the user agent is the browser's whatever it
-    /// says; web tests map WPT's domains and trust its root certificate.
+    /// The languages pages are told the user reads (`--lang`, or the
+    /// system's); by default English.
+    pub accept_languages: l10n::AcceptLanguages,
+    /// The network service's: the user agent and `Accept-Language` are the
+    /// browser's whatever it says; web tests map WPT's domains and trust its
+    /// root certificate.
     pub network: NetworkContextParams,
     /// Where what the window's tabs keep is; by default in memory.
     pub profile: browser::Profile,
@@ -97,10 +101,12 @@ impl BrowserWindow {
         on_message: ContentsEventCallback,
         on_ui_frame_sink: Box<dyn Fn(UiFrameSinkEvent) + Send + Sync>,
     ) -> Result<Self, String> {
-        // The one user agent: requests send it, and pages read it.
+        // The one user agent, and the one list of languages: requests send
+        // them, and pages read them.
         let user_agent = browser::user_agent();
         let network = NetworkContextParams {
             user_agent: user_agent.clone(),
+            accept_language: browser::accept_language(options.accept_languages),
             ..options.network
         };
         let partition = StoragePartition::new(&options.profile, network)
@@ -156,6 +162,7 @@ impl BrowserWindow {
                     .wait_for_all_pipeline_stages_before_draw,
                 automation: options.automation,
                 user_agent,
+                accept_languages: options.accept_languages,
                 system_colors: crate::system_colors::for_window(options.test_fonts),
                 num_raster_threads: options.num_raster_threads,
                 num_style_threads: options.num_style_threads,
@@ -607,6 +614,7 @@ mod tests {
                 wait_for_all_pipeline_stages_before_draw: false,
                 automation,
                 user_agent: browser::user_agent(),
+                accept_languages: Default::default(),
                 system_colors: gfx::SystemColors::DEFAULT,
                 num_raster_threads: None,
                 num_style_threads: None,

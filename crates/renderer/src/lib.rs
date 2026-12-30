@@ -81,6 +81,7 @@ pub use child_process::{
     ChildExit, ChildInit, NewVizChannel, QUEUE_FULL_EXIT, run_child_process, serve_viz_channel,
 };
 pub use compositor::CompositorSender;
+pub use dom::AcceptLanguages;
 pub use dom_api::DevToolsQueued;
 pub use render_thread::{
     MainThreadTerminator, NEW_CONTENT_RENDERING_DELAY, ParserBudget, RendererEndpoints,

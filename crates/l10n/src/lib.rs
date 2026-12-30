@@ -28,8 +28,11 @@
     )
 )]
 
+mod accept_languages;
+
 use std::sync::LazyLock;
 
+pub use accept_languages::AcceptLanguages;
 pub use message_format::Locale;
 use message_format::parts::{FormatOption, FormatSink};
 use message_format::{
@@ -96,6 +99,14 @@ impl UiStrings {
         text
     }
 
+    /// Without the characters that keep a value's direction from the
+    /// sentence's: a page would find them in what it reads.
+    fn plain(&mut self, id: &str, values: &[(&str, Value<'_>)]) -> String {
+        let mut text = Plain::default();
+        self.write(id, values, &mut text);
+        text.0
+    }
+
     fn parts(&mut self, id: &str, values: &[(&str, Value<'_>)]) -> Vec<Part> {
         let mut parts = Parts::default();
         self.write(id, values, &mut parts);
@@ -114,6 +125,27 @@ impl UiStrings {
             tracing::error!("the UI's sentence `{id}`: {error}");
         }
     }
+}
+
+/// A sentence's text, with nothing added to it.
+#[derive(Default)]
+struct Plain(String);
+
+impl FormatSink for Plain {
+    fn literal(&mut self, text: &str) {
+        self.0.push_str(text);
+    }
+
+    fn expression(&mut self, text: &str) {
+        self.0.push_str(text);
+    }
+
+    fn bidi_isolation(&mut self, _character: &str) {}
+
+    // A page has no way to draw a part of a sentence apart.
+    fn markup_open(&mut self, _name: &str, _options: &[FormatOption<'_>]) {}
+
+    fn markup_close(&mut self, _name: &str, _options: &[FormatOption<'_>]) {}
 }
 
 /// A run of a sentence that isn't all drawn alike.

@@ -381,6 +381,7 @@ pub use xhr::{XhrData, XhrReadyState, XhrResponseType, XhrState, XhrUploadData};
 pub use elise::LocalToken;
 pub use gfx::{NodeId, NodeIdHashMap, NodeIdHashSet};
 pub use has_arguments::{HasArguments, HasAround, HasAttribute, HasCompound, HasPlace, HasValue};
+pub use l10n::AcceptLanguages;
 pub use names::{NameId, QualifiedName};
 pub use probe::{DomChange, ForcedPseudoClasses};
 pub use string::{DomString, find_value, intern_value};
@@ -1551,6 +1552,13 @@ struct Changes {
     /// host's (`Dom::set_agent`, `navigator`).
     user_agent: std::cell::RefCell<String>,
     webdriver: Cell<bool>,
+    /// The languages pages are told the user reads, its host's too
+    /// (`Dom::set_accept_languages`, `navigator`).
+    accept_languages: Cell<AcceptLanguages>,
+    /// The browser's own words in pages, in one of those languages, once a
+    /// page has any (`Cx::ua_text`). Formatting one is `&mut`, where the DOM
+    /// is only read: borrowed in that call alone.
+    ua_strings: std::cell::RefCell<Option<l10n::UiStrings>>,
     /// The `localStorage` areas' items and their changes for the host
     /// (`storage`).
     storage: storage::StorageAreas,

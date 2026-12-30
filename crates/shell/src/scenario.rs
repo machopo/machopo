@@ -48,8 +48,8 @@ pub struct WindowSettings {
     /// Whether the window's own UI is animated (`ui-animations=on|off`);
     /// `None` keeps automation's default (it isn't).
     pub ui_animations: Option<bool>,
-    /// The language of the browser's own UI (`lang=<tag>`); English without
-    /// it, whatever the system's.
+    /// The user's language (`lang=<tag>`), the browser's own UI's and what
+    /// pages are told; English without it, whatever the system's.
     pub lang: Option<l10n::Locale>,
     /// Viz where machopo has it by default (`gpu=default`), not where the
     /// run says: a GPU process, falling back to threads of the browser's

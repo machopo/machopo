@@ -54,6 +54,10 @@ pub use front::names_by_identity_for_testing;
 pub use info_front::size_report_scopes_for_testing;
 pub use worker::V8WorkerEngine;
 
+/// What the engines format for where script names no language: whoever starts
+/// them says so before any is made (`Intl` keeps what there was then).
+pub use bindings::set_default_locale;
+
 /// The engine's cross-process message codec (`dom_api::MessageCodec`): needs
 /// no V8 isolate, so a renderer's port bridge can install it before any
 /// page engine exists (for example, in a worker-only process).

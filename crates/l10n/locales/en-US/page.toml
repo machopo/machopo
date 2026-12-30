@@ -1,0 +1,52 @@
+# What the browser itself puts into a web page. The page can read all of it.
+[messages]
+# On a form's buttons that the page gives no words of its own: it sends the
+# form, or puts it back as it was.
+submit = "Submit"
+reset = "Reset"
+
+# The menu of a video's or an audio's controls. The normal speed is among
+# others that are numbers: 0.5, 1.25.
+media-fullscreen = "Fullscreen"
+media-exit-fullscreen = "Exit fullscreen"
+media-mute = "Mute"
+media-unmute = "Unmute"
+media-normal-speed = "Normal"
+
+# Why a form isn't sent, of one of its fields.
+invalid-missing = "Please fill out this field."
+invalid-missing-checkbox = "Please check this box if you want to proceed."
+invalid-missing-radio = "Please select one of these options."
+invalid-missing-file = "Please select a file."
+invalid-missing-item = "Please select an item in the list."
+invalid-number = "Please enter a number."
+invalid-email = "Please enter an email address."
+invalid-url = "Please enter a URL."
+invalid-pattern = "Please match the requested format."
+# $limit is the most characters it takes, and $length how many it has.
+invalid-too-long = '''
+.input {$limit :integer useGrouping=never}
+.input {$length :integer useGrouping=never}
+.match $limit $length
+one one {{Please shorten this text to {$limit} character or less (you are currently using {$length} character).}}
+one *   {{Please shorten this text to {$limit} character or less (you are currently using {$length} characters).}}
+*   one {{Please shorten this text to {$limit} characters or less (you are currently using {$length} character).}}
+*   *   {{Please shorten this text to {$limit} characters or less (you are currently using {$length} characters).}}
+'''
+# $limit is the fewest.
+invalid-too-short = '''
+.input {$limit :integer useGrouping=never}
+.input {$length :integer useGrouping=never}
+.match $limit $length
+one one {{Please lengthen this text to {$limit} character or more (you are currently using {$length} character).}}
+one *   {{Please lengthen this text to {$limit} character or more (you are currently using {$length} characters).}}
+*   one {{Please lengthen this text to {$limit} characters or more (you are currently using {$length} character).}}
+*   *   {{Please lengthen this text to {$limit} characters or more (you are currently using {$length} characters).}}
+'''
+# These are numbers, as the page has them: 0.5.
+invalid-too-low = "Value must be greater than or equal to {$min}."
+invalid-too-high = "Value must be less than or equal to {$max}."
+# Where only every fifth number will do, say.
+invalid-step = "Please enter a valid value."
+invalid-step-near-one = "Please select a valid value. The nearest valid value is {$nearest}."
+invalid-step-near-two = "Please enter a valid value. The two nearest valid values are {$low} and {$high}."

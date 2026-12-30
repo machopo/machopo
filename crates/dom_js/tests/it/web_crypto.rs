@@ -166,6 +166,7 @@ fn secure_context_gates_subtle_interfaces_and_digest_in_workers() {
                     name: String::new(),
                     time_origin: Instant::now(),
                     user_agent: "Machopo/1".to_owned(),
+                    accept_languages: Default::default(),
                     webdriver: false,
                     module: false,
                     cross_origin_isolated: false,

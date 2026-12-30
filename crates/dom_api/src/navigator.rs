@@ -1,10 +1,10 @@
 //! `Navigator` (https://html.spec.whatwg.org/#the-navigator-object): what a
 //! page learns of the browser, with Chrome's values: its user agent, the
-//! browser's (the frame's, `FrameLayout::user_agent`), and the constants
-//! Blink's `NavigatorID` and its kin answer. machopo has no language setting,
-//! network state or cookies: those are fixed. And its `userActivation`
-//! (HTML's `UserActivation`): the window's user activation, read live; its
-//! `scheduling` (https://wicg.github.io/is-input-pending/, Blink's
+//! browser's (the frame's, `FrameLayout::user_agent`), the languages the
+//! browser says the user reads, and the constants Blink's `NavigatorID` and its
+//! kin answer. And its `userActivation` (HTML's `UserActivation`): the
+//! window's user activation, read live; its `scheduling`
+//! (https://wicg.github.io/is-input-pending/, Blink's
 //! `core/frame/scheduling.cc`), whose `isInputPending()` asks the host what
 //! the input waiting for the main thread is for (`InputMonitor`); and its
 //! `connection` (https://wicg.github.io/netinfo/, Blink's
@@ -137,30 +137,24 @@ pub(crate) fn vendor_sub<'gc>(
     string("")
 }
 
-/// machopo has no language setting: single-source default shared with HTTP
-/// `Accept-Language`.
+/// The first of [`languages`].
 pub(crate) fn language<'gc>(
-    _: &ApiCx<'_, 'gc>,
+    cx: &ApiCx<'_, 'gc>,
     _: Gc<'gc, Navigator>,
 ) -> Result<DomStr<'gc>, ApiError> {
-    string(
-        site::user_agent::DEFAULT_LANGUAGES
-            .first()
-            .copied()
-            .unwrap_or("en-US"),
-    )
+    let languages = cx.accept_languages().languages();
+    string(languages.first().copied().unwrap_or_default())
 }
 
-/// A new array each time (Chrome's is too), from the same single-source
-/// default language list as HTTP `Accept-Language`.
+/// The user's languages, the DOM's (`Dom::set_accept_languages`): those the
+/// browser's requests say in `Accept-Language`. A new array each time (Chrome's
+/// is too).
 pub(crate) fn languages<'gc>(
-    _: &ApiCx<'_, 'gc>,
+    cx: &ApiCx<'_, 'gc>,
     _: Gc<'gc, Navigator>,
 ) -> Result<Vec<DomString>, ApiError> {
-    Ok(site::user_agent::DEFAULT_LANGUAGES
-        .iter()
-        .map(|lang| DomString::new(lang))
-        .collect())
+    let languages = cx.accept_languages().languages();
+    Ok(languages.iter().map(|lang| DomString::new(lang)).collect())
 }
 
 /// machopo isn't told of the network going away.

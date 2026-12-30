@@ -19,6 +19,7 @@ mod devtools_context_groups;
 mod devtools_session;
 mod gc_platform;
 mod heap_snapshot;
+mod intl;
 mod isolate_state;
 mod modules;
 mod out_of_memory;

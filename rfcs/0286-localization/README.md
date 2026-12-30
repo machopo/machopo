@@ -112,11 +112,11 @@ strings.popups_always_allow(origin)
 從這份清單算出兩樣東西，分開算：
 
 - **介面的語言**：第一個有翻譯的，都沒有時用英文。
-- **告訴網頁的語言**：一張固定的表，一種語言一列，照 Chrome 的 52 種抄。例如 `zh-TW` 是 `zh-TW, zh, en-US, en`，`ja` 是 `ja, en-US, en`。用系統的清單裡第一個在表上的，都沒有時用 `en-US, en`；系統的清單本身不告訴網頁。`navigator.languages`、`Accept-Language` 和 SVG 的 `systemLanguage` 用那一列的清單，`Intl` 用那一列的名稱（德文的清單是 `de-DE, de, …`，`Intl` 是 `de`，和 Chrome 一樣）。
+- **告訴網頁的語言**：一張固定的表，一種語言一列，照 Chrome 的抄（55 列）。例如 `zh-TW` 是 `zh-TW, zh, en-US, en`，`ja` 是 `ja, en-US, en`。用系統的清單裡第一個在表上的，都沒有時用 `en-US, en`；系統的清單本身不告訴網頁。`navigator.languages`、`Accept-Language` 和 SVG 的 `systemLanguage` 用那一列的清單，`Intl` 用那一列的名稱（德文的清單是 `de-DE, de, …`，`Intl` 是 `de`，和 Chrome 一樣）。
 
 所以系統是日文、machopo 還沒有日文時，介面是英文，網頁還是知道使用者讀日文。
 
-兩樣都由 Browser 算好，在第一則訊息裡交給 renderer，renderer 不自己問系統。V8 的 `Intl` 在 V8 啟動時照它設（`v8::icu::set_default_locale`），Linux 的 sandbox 就不必再放行語系的環境變數。
+兩樣都由 Browser 算好，在第一則訊息裡交給 renderer，renderer 不自己問系統。`Intl` 在 renderer 一開始、還沒有引擎時照它設（`v8::icu::set_default_locale`）：V8 的 isolate 建好時就記住了預設的語言，之後再設沒有用。Linux 的 sandbox 就不必再放行語系的環境變數。
 
 `site::user_agent` 的 `DEFAULT_LANGUAGES`、`layout` 的 SVG `systemLanguage` 自己的一份，都改成讀這一份。
 
@@ -201,6 +201,8 @@ machopo.org 是另一個 repo，用 Astro 建置，放在 GitHub Pages（沒有�
 5. **先把 RFC 0276 做完的部分 merge 進 `main`，第 1 段再開始**（2026-12-30）。那份在 macOS 和 Windows 上做完了，Linux 開外部程式的一步要 Linux 的實機，之後再做；在那之前 Linux 當成沒有程式認得，寫在 `docs/limitations.md`。同一天 merge 了。不等 Linux 做完：第 1 段會跟著等，隔得越久越難合。也不從 `main` 直接開始：兩個氣泡會改兩次，那份的十幾句要另外再翻一輪。
 6. **網站是每種語言一頁**（2026-12-30），各有網址，右上角選語言，不照瀏覽器的語言自動跳轉。搜尋引擎找得到每一種，沒有 JS 也能看，分享出去的網址大家看到的都一樣。firefox.com 也是每種語言一個網址，由伺服器轉過去；GitHub Pages 沒有伺服器可以做，用 script 跳會先閃一下英文，還要記住使用者選過英文，先不做，之後要加也不用改網址。不選一頁帶所有語言、用 script 切換：搜尋引擎多半只看得到英文，每一頁都要帶五種語言的字。
 7. **先做瀏覽器，再做網站**（2026-12-30）：網站等第 1 段做完。瀏覽器約 280 個英文字，網站的首頁和下載頁約 1500 字，先用短的把用詞定好，網站照著翻，要審的字也少一輪。不先做網站（原本的建議，當時第 1 段還要等 RFC 0276）：下載頁有日文，裝起來卻是英文。不兩邊同時做：用詞要一直互相對。
+8. **`--lang` 連告訴網頁的語言一起換**（2026-12-30），和 Chrome 一樣：一個選項換掉介面、`navigator.languages`、`Accept-Language` 和 `Intl`。用 `--lang=en-US` 把介面換回英文時，網站也是英文；在這之前網站本來就一律當成使用者讀英文，不會更差。之後有設定頁再分開選。不多加一個只換網頁的 `--accept-lang`：會用到的只有想要英文介面、又要中文網站的人，多一個選項要維護（Chrome 的那個也只換清單，`Intl` 照舊，`details.md` 的「語言，量到的」）。不選只換介面：想用日文試網站的人就得改系統的設定。
+9. **machopo 放進網頁的字照告訴網頁的語言**（2026-12-30），不照介面的。大多數的人兩者一樣；系統的第一個語言還沒有翻譯時才不同，例如法文、繁體中文：介面是繁體中文，網頁知道的是 `fr-FR, fr, en-US, en`，送出按鈕是那串清單裡第一個有翻譯的，也就是英文。網頁看得到的都說一樣的話，不會從 `validationMessage` 或按鈕的寬度看出沒有告訴它的語言。代價是這樣的人看得懂中文，按鈕卻是英文；每多翻一種語言就少一些。不照介面的（Chrome 的做法）：Chrome 的 52 種語言都有翻譯，幾乎碰不到這種情形。
 
 ## 待決定
 

@@ -141,6 +141,10 @@ pub struct RendererFlags {
     /// The browser's user agent string, which `navigator.userAgent` gives
     /// (Chromium's `mojom::Renderer::SetUserAgent`).
     pub user_agent: String,
+    /// The languages the user reads, which requests' `Accept-Language` says:
+    /// what `navigator.languages` gives, `Intl` formats for, and the browser's
+    /// own words in a page are in (`RendererPreferences::accept_languages`).
+    pub accept_languages: dom::AcceptLanguages,
     /// The platform's system colors, which the browser reads (Chromium's
     /// `ColorProvider`, which it sends every renderer); Blink's defaults
     /// in headless runs and web tests.
@@ -264,6 +268,10 @@ pub struct ScriptEngineFactory {
     /// on the renderer's `PortBridge` before any page engine is created so a
     /// worker-only process can exchange port messages immediately.
     pub message_codec: Option<fn() -> Arc<dyn dom_api::MessageCodec>>,
+    /// Tells the engines the language to format for where script names none
+    /// ([`RendererFlags::accept_languages`]'s), the whole process's: called
+    /// before any engine is made, as each keeps what there was then.
+    pub set_default_locale: Option<fn(&str)>,
 }
 
 /// Installs the renderer's `PortBridge` on `scheduler` if it does not already
@@ -691,6 +699,7 @@ struct ThreadState {
     /// `RendererFlags::autoplay_without_gesture`.
     autoplay_without_gesture: bool,
     user_agent: Rc<str>,
+    accept_languages: dom::AcceptLanguages,
     system_colors: gfx::SystemColors,
     clock: Clock,
     script_engine: ScriptEngineFactory,
@@ -1081,6 +1090,9 @@ impl RenderThread {
         system_fonts: SystemFontSource,
     ) -> Self {
         let _span = trace_event::info_event!("RenderThread::new");
+        if let Some(set_default_locale) = script_engine.set_default_locale {
+            set_default_locale(flags.accept_languages.locale());
+        }
         let id_prefix = webdriver::new_id_prefix();
         let blob_urls = BlobUrls::new(to_browser.clone());
         let test_fonts = flags.test_fonts;
@@ -1122,6 +1134,7 @@ impl RenderThread {
         };
         let worker_agent = crate::worker_thread::Agent {
             user_agent: flags.user_agent.clone(),
+            accept_languages: flags.accept_languages,
             webdriver: flags.automation,
         };
         let worker_fonts = crate::worker_thread::WorkerFonts::new(test_fonts, shared_fonts);
@@ -1306,6 +1319,7 @@ impl RenderThread {
                 automation: flags.automation,
                 autoplay_without_gesture: flags.autoplay_without_gesture,
                 user_agent: Rc::from(flags.user_agent.as_str()),
+                accept_languages: flags.accept_languages,
                 system_colors: flags.system_colors,
                 clock,
                 script_engine,
@@ -5258,6 +5272,7 @@ mod tests {
                 wasm_engine: None,
                 worker_engine: None,
                 message_codec: None,
+                set_default_locale: None,
             }
         }
 
@@ -5976,6 +5991,7 @@ mod tests {
             wait_for_all_pipeline_stages_before_draw: false,
             automation: false,
             user_agent: String::new(),
+            accept_languages: Default::default(),
             system_colors: gfx::SystemColors::default(),
             num_raster_threads: Some(1),
             num_style_threads: Some(1),

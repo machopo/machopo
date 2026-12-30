@@ -440,6 +440,7 @@ fn worker_has_no_send_beacon_and_enforces_keepalive_quota() {
                 name: String::new(),
                 time_origin: Instant::now(),
                 user_agent: site::user_agent::user_agent(),
+                accept_languages: Default::default(),
                 webdriver: false,
                 module: false,
                 cross_origin_isolated: false,

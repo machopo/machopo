@@ -89,6 +89,8 @@ pub fn initialize_with_flags(flags: &str) {
         v8::cppgc::initialize_process(platform.clone());
         v8::V8::initialize();
         crate::sandbox_allocator::install();
+        // Until `set_default_locale` says another.
+        v8::icu::set_default_locale("en-US");
         tracing::info!(
             version = v8::V8::get_version(),
             flags = flags.trim(),
@@ -97,6 +99,20 @@ pub fn initialize_with_flags(flags: &str) {
         );
         platform
     });
+}
+
+/// The language `Intl`, `toLocaleString()` and the like format for where script
+/// names none (Chromium's `base::i18n::SetICUDefaultLocale`): `locale`, a
+/// language's tag, for the whole process, whose engines have the one user. An
+/// isolate keeps what there was as it was made, so before any is.
+///
+/// Set rather than left to ICU, which would ask the system: a renderer's sandbox
+/// may not, and the page would be told two languages. English until this is
+/// called, so a test says the same on every machine.
+pub fn set_default_locale(locale: &str) {
+    // V8's start sets one too: not after this.
+    initialize();
+    v8::icu::set_default_locale(locale);
 }
 
 /// V8's random numbers' seeds (Chromium's `gin::GenerateEntropy`): the

@@ -38,6 +38,19 @@ cookie 的氣泡把網站和 `wants to use cookies on …` 分兩行畫，等於
 - Chrome 的清單不是系統的：系統的第二個是 `ja`，Chrome 沒有放。每種介面語言配一串固定的（下一節）。
 - Chrome 把 `zh-HK` 當成 `zh-TW`。
 
+同一天另外量了把介面和網頁分開的時候（headless，全新的設定檔）：
+
+| 啟動 | `navigator.languages` | `Intl` | 必填欄位的提示 |
+| --- | --- | --- | --- |
+| Chrome `--lang=en-US` | `en-US`、`en` | `en-US` | 英文 |
+| Chrome `--accept-lang=ja` | `ja` | `zh-TW` | 請填寫這個欄位。 |
+| Chrome `--lang=en-US --accept-lang=zh-TW,zh` | `zh-TW`、`zh` | `en-US` | 英文 |
+
+- `--lang` 一次換掉介面和告訴網頁的語言。
+- `--accept-lang` 只換清單，`Intl` 和提示照介面的語言，所以 Chrome 分開設時也會各說各話。
+
+machopo 不畫表單的提示：送出時欄位不合格，只把焦點移過去、捲進畫面。那 16 句現在只有讀 `validationMessage` 的網頁看得到。
+
 ## 三家告訴網頁的語言
 
 | | 介面是繁體中文時 | 怎麼來的 |
@@ -58,7 +71,25 @@ Chrome 的表（2026-12-30 的 `main`，52 種，不算 `en-US` 和測試用的�
 - 英文用 `en-GB` 的有阿姆哈拉文、斯洛維尼亞文、斯瓦希里文。
 - 馬來文（`ms`）的檔案是空的，用 `.grd` 裡的預設 `en-US, en`。
 
-machopo 整張照抄，包括還沒有翻譯的語言。兩家不同時照 Chrome：簡體中文 Chrome 是 `zh-CN, zh`，Firefox 是 `zh-CN, zh, zh-TW, zh-HK`；法文 Chrome 是 `fr-FR` 在前，Firefox 是 `fr` 在前。
+machopo 整張照抄，包括還沒有翻譯的語言。抄的是這台機器上 Chrome 159 安裝的 `.pak` 檔（資源編號 104），有 55 份：上面的 52 種、`en-US`，和 `af`、`ur`（跟 `ms` 一樣用預設的 `en-US, en`）。
+
+**接近的語言用哪一列**，同一天用 `--lang` 量的（headless，全新的設定檔）：
+
+| `--lang` | 用哪一列 |
+| --- | --- |
+| `en`、`en-PH`、`en-JP` | `en-US` |
+| `en-AU`、`en-IN`、`en-HK`、`en-CA`、`en-001` | `en-GB` |
+| `es-ES`、`es-PH` | `es` |
+| `es-MX`、`es-AR`、`es-US` | `es-419` |
+| `pt`、`pt-US` | `pt-BR` |
+| `pt-AO`、`pt-MO` | `pt-PT` |
+| `zh`、`zh-SG`、`zh-Hans-TW` | `zh-CN` |
+| `zh-Hant`、`zh-MO`、`zh-Hant-CN` | `zh-TW` |
+| `no`、`nn`、`tl`、`iw`、`in` | `nb`、`nb`、`fil`、`he`、`id` |
+| `de-AT`、`fr-CA`、`ja-JP` | `de`、`fr`、`ja` |
+| `gsw`、`sr-Latn`、`und`、`xx` | 沒有，看系統的清單的下一個 |
+
+照 CLDR 往上一層找（`message-format` 的 `locale_fallback_candidates`）得到的都一樣，只有 `en-CA` 不同：CLDR 到 `en`，Chrome 用 `en-GB`，照 Chrome。菲律賓文（`fil`）Chrome 的 `navigator.languages` 是 `fil, fil-PH, fil`，表上的第三個是 `tl`；machopo 照表。兩家不同時照 Chrome：簡體中文 Chrome 是 `zh-CN, zh`，Firefox 是 `zh-CN, zh, zh-TW, zh-HK`；法文 Chrome 是 `fr-FR` 在前，Firefox 是 `fr` 在前。
 
 ## 誰來翻
 
@@ -192,6 +223,8 @@ Fluent 的文件自己寫的比較（和 ICU MessageFormat 1 比，2019 年）�
 - **日文的漢字和假名是兩種字型**：`fontique` 只有漢字看語言，假名不看。所以不靠備用字型，而是把問到的漢字字型放進介面的字型清單，假名也就用它。
 - **問的先後會改變答案**：`zh-CN` 是漢字的預設，和「沒說」共用一格快取。先問「沒說」再問 `zh-CN`，得到的是 JhengHei；反過來，「沒說」得到的是 YaHei。原本打算讓介面第一件事就問，做的時候發現排任何一段字（英文也是）都會先替漢字問一次「沒說」。改用 `zh-SG` 問簡體中文：答案一樣是 YaHei（2026-12-30，Windows 11），不和「沒說」共用。
 - 系統是日文時「沒說」大概就會得到日文的字型，但是 `--lang` 和系統不同時一定要說。macOS 和 Linux 沒有問過，要在那兩個平台上各看一次。
+
+**網頁的漢字**（2026-12-30，同一台，「直骨。」不指定字型）：machopo 不管 `lang` 寫什麼，都是繁體的寫法。Chrome 照 `lang`；沒有寫時照告訴網頁的語言：`--lang=ja` 和寫了 `lang=ja` 的截圖一模一樣，`zh-CN`、`zh-TW` 也是，`en-US` 用簡體。這是原本就有的差別，不在這份裡，記在 `docs/limitations.md`。
 
 ## machopo.org
 

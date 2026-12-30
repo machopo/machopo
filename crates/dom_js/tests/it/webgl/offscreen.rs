@@ -67,6 +67,7 @@ impl Worker {
                 name: String::new(),
                 time_origin: Instant::now(),
                 user_agent: "Machopo/1".to_owned(),
+                accept_languages: Default::default(),
                 webdriver: false,
                 module: false,
                 cross_origin_isolated: false,

@@ -1430,6 +1430,7 @@ mod tests {
             wasm_engine: None,
             worker_engine: None,
             message_codec: Some(|| Arc::new(Bytes)),
+            set_default_locale: None,
         };
         crate::render_thread::install_port_bridge(&from_browser.scheduler, to_browser, factory);
         let bridge = from_browser

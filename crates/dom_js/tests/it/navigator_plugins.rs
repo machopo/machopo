@@ -48,6 +48,7 @@ fn worker_eval(kind: dom::WorkerKind, url: &str, expr: &str) -> String {
             name: String::new(),
             time_origin: Instant::now(),
             user_agent: site::user_agent::user_agent(),
+            accept_languages: Default::default(),
             webdriver: false,
             module: false,
             cross_origin_isolated: false,

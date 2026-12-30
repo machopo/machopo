@@ -12,7 +12,7 @@
 
 use elise::{Gc, GcObject, JsEdge, Member};
 
-use crate::{Cx, EventTargetImpl, Window, WorkerGlobalScope, sites};
+use crate::{AcceptLanguages, Cx, EventTargetImpl, Window, WorkerGlobalScope, sites};
 
 #[derive(GcObject)]
 pub struct Navigator {
@@ -110,12 +110,32 @@ impl crate::Dom {
         user_agent.clone_into(&mut self.changes.user_agent.borrow_mut());
         self.changes.webdriver.set(webdriver);
     }
+
+    /// The languages pages are told the user reads, which its requests'
+    /// `Accept-Language` says too: the host's, as the user agent is; English
+    /// until told (Blink's `ChromeClient::AcceptLanguages`).
+    pub fn set_accept_languages(&mut self, languages: AcceptLanguages) {
+        self.changes.accept_languages.set(languages);
+        *self.changes.ua_strings.borrow_mut() = None;
+    }
 }
 
 impl<'gc> Cx<'_, 'gc> {
     /// The browser's user agent (`Dom::set_agent`); empty if none was set.
     pub fn user_agent(&self) -> String {
         self.changes.user_agent.borrow().clone()
+    }
+
+    /// The languages the user reads, for a page (`Dom::set_accept_languages`).
+    pub fn accept_languages(&self) -> AcceptLanguages {
+        self.changes.accept_languages.get()
+    }
+
+    /// What `text` gives of the browser's own words, for a page to show or
+    /// read: `Submit` on a button (Blink's `Locale::QueryString`).
+    pub(crate) fn ua_text(&self, text: impl FnOnce(&mut l10n::UiStrings) -> String) -> String {
+        let mut strings = self.changes.ua_strings.borrow_mut();
+        text(strings.get_or_insert_with(|| self.accept_languages().strings()))
     }
 
     /// Whether automation controls the browser (`Dom::set_agent`).

@@ -735,6 +735,7 @@ fn make_engine(thread: &ThreadState) -> Box<dyn ScriptEngine> {
             ..Default::default()
         },
         user_agent: Some(thread.user_agent.to_string()),
+        accept_languages: Some(thread.accept_languages),
         webdriver: Some(thread.automation),
         ..Default::default()
     };

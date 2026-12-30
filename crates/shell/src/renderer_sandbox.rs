@@ -119,11 +119,10 @@ const RENDERER_VARIABLES: &[&str] = &[
     "RUST_BACKTRACE",
     "RUST_LIB_BACKTRACE",
     "RUST_MIN_STACK",
-    // ICU's (V8's): the default locale and time zone `Intl` has, and where
-    // its data is when it isn't built in. On Windows ICU takes the locale
-    // and the zone from the system's settings, not these: they are given
-    // there all the same, as one list.
-    "LANG",
+    // ICU's (V8's): the time zone `Intl` has, and where its data is when it
+    // isn't built in. On Windows ICU takes the zone from the system's
+    // settings, not this: it is given there all the same, as one list. Not
+    // the locale: a renderer is told its languages by the browser.
     "TZ",
     "ICU_DATA",
     "ICU_TIMEZONE_FILES_DIR",
@@ -167,9 +166,8 @@ const RENDERER_VARIABLES: &[&str] = &[
 
 /// The variables a renderer process is given by what their names start
 /// with: machopo's own switches (a new one reaches the renderer without
-/// being listed), mimalloc's options (it reads them itself), and the
-/// locale's categories.
-const RENDERER_PREFIXES: &[&str] = &["MACHOPO_", "MIMALLOC_", "LC_"];
+/// being listed) and mimalloc's options (it reads them itself).
+const RENDERER_PREFIXES: &[&str] = &["MACHOPO_", "MIMALLOC_"];
 
 /// Whether the variable `name` of the browser's environment is given to
 /// a renderer process.
@@ -1326,15 +1324,12 @@ mod tests {
             "RUST_BACKTRACE",
             "RUST_MIN_STACK",
             "NO_COLOR",
-            "LANG",
             "TZ",
             "ICU_DATA",
             // By what they start with.
             "MACHOPO_V8_FLAGS",
             "MACHOPO_SOMETHING_NEW",
             "MIMALLOC_PURGE_DELAY",
-            "LC_ALL",
-            "LC_TIME",
         ] {
             assert!(passes_to_renderer(listed.as_ref()), "{listed}");
         }
@@ -1345,6 +1340,9 @@ mod tests {
             "DBUS_SESSION_BUS_ADDRESS",
             "XAUTHORITY",
             "SOME_API_TOKEN",
+            // The browser tells it the languages.
+            "LANG",
+            "LC_ALL",
             // Not by a part of their name.
             "RUST_LOG_STYLE",
             "XMACHOPO_V8_FLAGS",
@@ -1355,12 +1353,7 @@ mod tests {
             assert!(!passes_to_renderer(other.as_ref()), "{other}");
         }
         // Whatever their case, where the system's names are (Windows).
-        for cased in [
-            "rust_log",
-            "Lang",
-            "Machopo_V8_Flags",
-            "mimalloc_purge_delay",
-        ] {
+        for cased in ["rust_log", "Tz", "Machopo_V8_Flags", "mimalloc_purge_delay"] {
             assert_eq!(passes_to_renderer(cased.as_ref()), cfg!(windows), "{cased}");
         }
         for windows in ["SystemRoot", "SYSTEMDRIVE"] {
@@ -1433,7 +1426,6 @@ mod tests {
         assert_eq!(
             renderer_environment(browsers),
             [
-                pair("LANG", "ja_JP.UTF-8"),
                 pair("MACHOPO_V8_FLAGS", "--trace-gc"),
                 pair("TZ", "Asia/Tokyo"),
             ]

@@ -92,6 +92,14 @@ screenshot paste
 click #under
 wait-text #result "read: from a.localhost"
 
+# What a page is told, and the browser's own words in it: two buttons and the
+# message of a field that has to be filled in.
+navigate pages/languages.html
+wait-loaded
+wait-text #told "zh-CN,zh zh-CN zh"
+wait-text #message "请填写此字段。"
+screenshot in-a-page
+
 # A tab whose renderer has gone.
 navigate about:crash
 screenshot sad-tab now

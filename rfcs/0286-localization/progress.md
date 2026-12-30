@@ -10,7 +10,7 @@
 | 1b. `l10n`：build script、檢查、有型別的函式、`en-XA` | ✅ | 2026-12-30 |
 | 1c. 語言從哪裡來：`--lang`、系統的清單 | ✅ | 2026-12-30 |
 | 1d. 介面的字換成 `l10n` 的，四種翻譯，寬度、字型、全螢幕的提示 | ✅ | 2026-12-30 |
-| 2. 網頁看到的：四個地方的語言，表單的提示、按鈕、影音控制列 | | |
+| 2. 網頁看到的：四個地方的語言，表單的提示、按鈕、影音控制列 | ✅ | 2026-12-30 |
 | 3. 錯誤頁 | | |
 | 4. machopo.org（等第 1 段） | | |
 
@@ -29,6 +29,10 @@
 | 介面的漢字用那種語言的字型；名稱前後看不見的字元不佔位置、不畫東西 | `cargo test -p ui --lib text::` |
 | 開著的對話框和當掉的分頁也跟著換語言 | `cargo test -p shell --test it browser_view::what_is_shown_is_said_again_in_another_language` |
 | 四種語言各開一次每一種氣泡、對話框、選單和當掉的分頁，留下截圖 | `python3 scripts/test.py scenarios ui-language` |
+| 告訴網頁的語言和 Chrome 的 `--lang` 量到的一樣，接近的語言用同一列 | `cargo test -p l10n --lib accept_languages` |
+| `navigator`、`Accept-Language`、`Intl`、`systemLanguage` 和表單的提示說同一種語言：頁面、兩種 worker、跨網站的 iframe；`zh-TW`、`ja`、`de`，沒有 `--lang` 時是英文 | `cargo test -p shell --test it languages::` |
+| 瀏覽器放進網頁的字沒有寫死的英文：每種控制項、影音控制列的選單、每一種表單的提示 | `cargo test -p dom --test it -- users_language no_english_of_its_own` |
+| 英文的提示和 Chrome 的一字不差，網頁讀不到看不見的字元 | `cargo test -p dom --test it every_message_in_english` |
 | 其他 crate 不直接用 `message-format`；`l10n` 不依賴 Browser 或 renderer 的 crate | `python3 scripts/sanity.py deps` |
 
 ## 做過的檢查
@@ -112,3 +116,27 @@
 **測試守不住的**：翻譯的意思，和 macOS、Linux 選到的字型（`docs/test-gaps.md`）。
 
 **檢查**（第 1 段做完，全部跑一次）：`cargo test --workspace` 12,022 項過。第一次有 6 項失敗，都是 `shell` 的測試還寫著舊的字和位置（名稱前後現在有看不見的字元、`--help` 多列三種語言、氣泡裡的列往下移），改好後 `shell` 整套重跑過了。`cargo fmt --check`、clippy、`sanity.py` 的 8 項、`protocol_overview.py --check` 都過。情境：`ui-language` 四種語言、`popup-blocker`、`external-protocol*`、`storage-access`、`javascript-dialogs`、`sad-tab`、`fullscreen`、`clipboard`、`sidebar*`，沒有視窗的和真的視窗的都過。沒有在 macOS 和 Linux 上跑：系統的語言清單和字型要在那兩個平台上各看一次。
+
+### 2. 網頁看到的（2026-12-30，Windows 11）
+
+`navigator.languages`、`Accept-Language`、`Intl` 和 SVG 的 `systemLanguage` 都讀 `l10n::AcceptLanguages`，是 Chrome 的表裡的一列。`shell` 照 `--lang` 和系統的清單選好，字串給 `net`，那一列放進 `RendererFlags`。送出和重設按鈕、影音控制列的選單、16 種表單的提示放在 `page.toml`，五種語言各 23 句，照告訴網頁的語言（「已決定的事項」第 9 條）。
+
+**做的時候才定的**：
+
+- **表從 Chrome 159 安裝的 `.pak` 檔抄**，55 列；接近的語言用哪一列也照量到的（`details.md` 的「三家告訴網頁的語言」）。
+- **給網頁的句子沒有方向隔離字元，數字不加千分位**：網頁讀得到 `validationMessage`，要和 Chrome 的一字不差。
+- **`Intl` 的語言在 renderer 一開始就設**：原本和 `navigator.languages` 一起、引擎建好之後才設，頁面和 shared worker 的 `Intl` 還是英文，因為 V8 的 isolate 建好時就記住了預設的語言。整合測試抓到的。現在由 `ScriptEngineFactory::set_default_locale` 在建任何引擎之前設。它先啟動 V8 再設，因為 V8 啟動時會設成英文（V8 原本在 renderer 開始後不到 1 毫秒就啟動，只是提早一點）。
+- **renderer 和 GPU process 不再拿到 `LANG`、`LC_*`**：唯一會看的是 ICU，現在由 Browser 告訴它。
+- 沒有說的時候 `Intl` 是英文，不問系統，測試在每台機器上結果一樣。
+
+**量到、沒有做的**：網頁的漢字不照 `lang` 也不照使用者的語言選字型，`--lang=ja` 的「送信」用的是系統的繁體字型（`details.md` 的「漢字的字形」）。
+
+**手動確認**（四種語言的真視窗截圖）：按鈕、提示和 `systemLanguage` 選到的顏色都對，按鈕照字的寬度。
+
+**Mutation test**：30 條，全部抓到（其中一條第一次寫的改法編不過，換一種寫法再跑）。`Intl` 的設法之後又改過一次，相關的 3 條重跑，也都抓到。
+
+**測試守不住的**：直接開的視窗讀了系統的清單之後有沒有交給網頁（`docs/test-gaps.md`，和介面的語言同一列）。
+
+**檢查**（第 2 段做完，全部跑一次）：`cargo test --workspace` 全過（整合和單元測試 11,990 項，巨集的 31 項，文件裡的範例）。`cargo fmt --check`、clippy、`sanity.py` 的 8 項、`protocol_overview.py --check` 都過。情境 `ui-language` 四種語言和 `ua-client-hints`，沒有視窗的和真的視窗的都過。WPT 的 `the-navigator-object`、`forms/constraints`、`svg/struct`、`workers/interfaces/WorkerUtils/navigator` 沒有非預期的結果，清單多收了 `svg/struct/systemLanguage-matching.html`（14 項全過；`systemLanguage-parsing.html` 要的 `SVGStringList` 還沒有做）。`test.py boundary` 84 個情境都照預期，`--explore 20` 的新種子也都過。量測工具的五組測試都過（renderer 啟動時多做一件事）。
+
+**還沒做的**：沒有在 macOS 和 Linux 上跑。兩個平台的 `renderer_sandbox` 測試改了預期（`LANG` 不再傳、`Intl` 是 `en-US`），也還沒有跑過。

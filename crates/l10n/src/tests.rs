@@ -163,3 +163,18 @@ fn the_pseudo_language_is_english_with_other_letters() {
     let says = pseudo.dialog_page_says("example.com");
     assert_eq!(plain(&says), "example.com šáýš~~");
 }
+
+#[test]
+fn what_a_page_reads_has_the_words_alone() {
+    let mut english = strings("en-US");
+    let low = english.invalid_too_low("0.5");
+    assert_eq!(low, "Value must be greater than or equal to 0.5.");
+    let values = InvalidTooLong {
+        length: 2_001,
+        limit: 2_000,
+    };
+    assert_eq!(
+        strings("ja").invalid_too_long(values),
+        "このテキストを 2000 文字以下にしてください（現在は 2001 文字です）。"
+    );
+}

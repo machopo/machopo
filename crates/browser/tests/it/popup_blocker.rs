@@ -35,6 +35,7 @@ fn flags(automation: bool) -> RendererFlags {
         wait_for_all_pipeline_stages_before_draw: true,
         automation,
         user_agent: browser::user_agent(),
+        accept_languages: Default::default(),
         system_colors: gfx::SystemColors::DEFAULT,
         num_raster_threads: None,
         num_style_threads: None,

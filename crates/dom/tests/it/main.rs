@@ -90,3 +90,16 @@ pub fn children_backwards<'gc>(cx: &Cx<'_, 'gc>, node: NodeRef<'gc>) -> Vec<Stri
     names.reverse();
     names
 }
+
+/// Has pages told that the user reads `language`, as they begin.
+fn user_reads(dom: &mut dom::Dom, language: &str) {
+    let languages = dom::AcceptLanguages::of([language.parse().unwrap()]);
+    dom.set_accept_languages(languages);
+}
+
+/// The English words in `text`, which is said in another language: a word the
+/// browser puts into a page without asking `l10n` for it.
+fn english_in(text: &str) -> Vec<&str> {
+    let words = text.split(|c: char| !c.is_ascii_alphabetic());
+    words.filter(|word| !word.is_empty()).collect()
+}

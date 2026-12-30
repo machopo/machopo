@@ -2401,6 +2401,9 @@ svg/types/scripted/SVGPoint.html
 svg/types/scripted/SVGRect-negative-dimensions.html
 svg/types/scripted/SVGRect.html
 
+# SVG's `systemLanguage`, which is asked of `navigator.languages`.
+svg/struct/systemLanguage-matching.html
+
 # SVG's geometry: `getBBox()`, `getCTM()`, `getScreenCTM()` and SVG
 # elements' client rects, rendered or not. Where these follow a later
 # SVG 2 resolution (all 0 for a shape with no area, for what is in

@@ -127,19 +127,22 @@ fn a_fetch_goes_to_the_load_sink_as_it_is_called() {
     assert_eq!(sent, [(7, "https://example.test/data".to_owned())]);
 }
 
-/// The user agent and the webdriver flag are the DOM's: a new iframe's
-/// `about:blank` answers them too, before its host has heard of its frame.
+/// The user agent, the webdriver flag and the languages are the DOM's: a new
+/// iframe's `about:blank` answers them too, before its host has heard of its
+/// frame.
 #[test]
 fn every_frames_navigator_answers_the_doms_user_agent() {
     let mut page = Page::new("https://example.test/");
-    page.engine.dom_mut().set_agent("Machopo/1", true);
+    let dom = page.engine.dom_mut();
+    dom.set_agent("Machopo/1", true);
+    dom.set_accept_languages(dom::AcceptLanguages::of(["zh-TW".parse().unwrap()]));
     assert_eq!(
         page.eval(
             "var f = document.createElement('iframe');
              document.documentElement.append(f);
-             [navigator.userAgent, navigator.webdriver,
-              f.contentWindow.navigator.userAgent, f.contentWindow.navigator.webdriver].join()"
+             [navigator, f.contentWindow.navigator].map(n =>
+               [n.userAgent, n.webdriver, n.language, n.languages.join('+')].join()).join(' ')"
         ),
-        "Machopo/1,true,Machopo/1,true"
+        "Machopo/1,true,zh-TW,zh-TW+zh+en-US+en Machopo/1,true,zh-TW,zh-TW+zh+en-US+en"
     );
 }

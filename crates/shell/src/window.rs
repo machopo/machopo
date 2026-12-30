@@ -356,6 +356,7 @@ struct App {
     /// changes.
     ui_theme: Option<ColorMode>,
     application_locale: l10n::Locale,
+    accept_languages: l10n::AcceptLanguages,
     test_fonts: bool,
     num_raster_threads: Option<usize>,
     num_style_threads: Option<usize>,
@@ -793,6 +794,7 @@ impl App {
             browser_window::Options {
                 test_fonts: self.test_fonts,
                 automation,
+                accept_languages: self.accept_languages,
                 network,
                 num_raster_threads: self.num_raster_threads,
                 num_style_threads: self.num_style_threads,
@@ -1530,6 +1532,8 @@ pub struct Options {
     pub ui_theme: Option<ColorMode>,
     /// The UI's language (`--lang`, or the system's).
     pub application_locale: l10n::Locale,
+    /// The languages pages are told the user reads, of the same.
+    pub accept_languages: l10n::AcceptLanguages,
     pub test_fonts: bool,
     pub num_raster_threads: Option<usize>,
     pub num_style_threads: Option<usize>,
@@ -1962,6 +1966,7 @@ pub fn run(options: Options) -> Result<(), String> {
         ui_layout,
         ui_theme,
         application_locale,
+        accept_languages,
         test_fonts,
         num_raster_threads,
         num_style_threads,
@@ -1988,6 +1993,7 @@ pub fn run(options: Options) -> Result<(), String> {
         ui_layout,
         ui_theme,
         application_locale,
+        accept_languages,
         test_fonts,
         num_raster_threads,
         num_style_threads,

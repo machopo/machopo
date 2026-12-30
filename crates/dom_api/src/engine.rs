@@ -700,6 +700,8 @@ pub struct MainThreadHostBundle {
     pub port_bridge: Option<std::sync::Arc<dyn PortBridge>>,
     pub placeholder_waker: Option<dom::PortWaker>,
     pub user_agent: Option<String>,
+    /// `Dom::set_accept_languages`.
+    pub accept_languages: Option<dom::AcceptLanguages>,
     pub webdriver: Option<bool>,
 }
 
@@ -2855,6 +2857,8 @@ pub struct WorkerGlobalParams {
     /// (its `navigator`'s, as a window's are the host's: `Dom::set_agent`).
     pub user_agent: String,
     pub webdriver: bool,
+    /// The languages the user reads: its `navigator`'s, as a window's.
+    pub accept_languages: dom::AcceptLanguages,
     /// A module worker's (`type: "module"`): `importScripts()` throws.
     pub module: bool,
     /// Its realm has the cross-origin isolated capability: its owner's (a

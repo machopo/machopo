@@ -375,6 +375,7 @@ fn script_has_the_picture_that_is_seen_when_viz_says() {
             wait_for_all_pipeline_stages_before_draw: true,
             automation: false,
             user_agent: user_agent.clone(),
+            accept_languages: Default::default(),
             system_colors: gfx::SystemColors::DEFAULT,
             num_raster_threads: Some(1),
             num_style_threads: None,

@@ -17,6 +17,7 @@ workspace = true
 
 [dependencies]
 message-format = { workspace = true, features = ["icu"] }
+serde.workspace = true
 tracing.workspace = true
 
 [build-dependencies]

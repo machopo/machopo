@@ -73,6 +73,13 @@ impl Page {
         Self::styled(parse(html, true), text)
     }
 
+    /// [`build`](Self::build), for a user who reads `language`.
+    pub fn build_for(html: &str, language: &str) -> Self {
+        let (mut dom, document) = parse(html, true);
+        dom.set_accept_languages(dom::AcceptLanguages::of([language.parse().unwrap()]));
+        Self::styled((dom, document), TextContext::new(true))
+    }
+
     /// [`build`](Self::build), with the document changed by `prepare`
     /// before it is styled.
     pub fn build_with(

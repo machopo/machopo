@@ -16,7 +16,7 @@ use protocol::network::{
     CredentialsMode, LoadResult, RequestDestination, RequestMode, ResourceRequest, TrustedParams,
 };
 use site::permissions_policy::{PermissionsPolicy, parse_allow_attribute, parse_header_value};
-use site::user_agent::{ClientHint, UserAgentMetadata, default_accept_language};
+use site::user_agent::{ClientHint, UserAgentMetadata};
 use url::Url;
 
 fn server(routes: &[(&str, Route)]) -> TestServer {
@@ -29,12 +29,16 @@ fn server(routes: &[(&str, Route)]) -> TestServer {
     .expect("test server starts")
 }
 
+/// What the network's requests say of the user's languages.
+const ACCEPT_LANGUAGE: &str = "ja,en-US;q=0.9,en;q=0.8";
+
 fn network() -> NetworkContext {
     let params = NetworkContextParams {
         host_resolver_rules: HostMappingRules::parse(
             "MAP *.test 127.0.0.1, MAP *.localhost 127.0.0.1",
         )
         .expect("valid host mapping rules"),
+        accept_language: ACCEPT_LANGUAGE.to_owned(),
         ..NetworkContextParams::default()
     };
     NetworkContext::start(params).expect("network service starts")
@@ -84,7 +88,6 @@ fn trustworthy_gets_low_entropy_hints_and_accept_language_on_both() {
     let server = server(&[("/ok", Route::ok("text/plain", "ok"))]);
     let network = network();
     let meta = UserAgentMetadata::default_for_platform();
-    let default_lang = default_accept_language();
 
     // Trustworthy `http://a.localhost`: low-entropy Sec-CH-UA* + default Accept-Language.
     let res = fetch_with(
@@ -107,7 +110,7 @@ fn trustworthy_gets_low_entropy_hints_and_accept_language_on_both() {
         Some(meta.format_header(ClientHint::UaPlatform).as_str())
     );
     assert_eq!(req.header("sec-ch-ua-arch"), None);
-    assert_eq!(req.header("accept-language"), Some(default_lang.as_str()));
+    assert_eq!(req.header("accept-language"), Some(ACCEPT_LANGUAGE));
 
     // Untrustworthy `http://a.test`: no Sec-CH-UA*, but still sends Accept-Language.
     let res = fetch_with(
@@ -120,7 +123,7 @@ fn trustworthy_gets_low_entropy_hints_and_accept_language_on_both() {
     assert_eq!(req.header("sec-ch-ua"), None);
     assert_eq!(req.header("sec-ch-ua-mobile"), None);
     assert_eq!(req.header("sec-ch-ua-platform"), None);
-    assert_eq!(req.header("accept-language"), Some(default_lang.as_str()));
+    assert_eq!(req.header("accept-language"), Some(ACCEPT_LANGUAGE));
 }
 
 #[test]

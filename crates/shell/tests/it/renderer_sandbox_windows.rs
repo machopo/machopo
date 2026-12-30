@@ -235,11 +235,10 @@ fn a_sandboxed_renderer_runs_a_wasm_document_as_one_outside_does() {
 
 /// A renderer process, in its sandbox or out of it, is given only the
 /// listed part of its browser's environment: not a secret the browser
-/// has, nor the user's own directories, but machopo's switches (whatever
-/// their names' case) and where Windows is. The locale and the time zone
-/// are passed on too, though on Windows the page has them from the
-/// system's settings: it sees what a renderer on the browser's thread
-/// does.
+/// has, nor the user's own directories or the locale, but machopo's switches
+/// (whatever their names' case) and where Windows is. The time zone is passed
+/// on too, though on Windows the page has it from the system's settings: it
+/// sees what a renderer on the browser's thread does.
 #[test]
 fn a_renderer_process_has_only_the_listed_part_of_its_browsers_environment() {
     let secret = std::ffi::OsStr::new("not for a renderer");
@@ -270,6 +269,8 @@ fn a_renderer_process_has_only_the_listed_part_of_its_browsers_environment() {
     };
     let (on_a_thread, none) = seen(&["--single-process"]);
     assert!(none.is_empty(), "{none:?}");
+    // The browser's language, neither the variable's nor this machine's.
+    assert_eq!(on_a_thread[0], "en-US");
     let system = |name: &str| std::env::var_os(name).expect(name);
     for args in [
         &["--process-per-tab"][..],
@@ -299,12 +300,12 @@ fn a_renderer_process_has_only_the_listed_part_of_its_browsers_environment() {
             "PATH",
             "TEMP",
             "LOCALAPPDATA",
+            "LANG",
         ] {
             assert_eq!(value(absent), None, "{args:?}: {absent}");
         }
         assert_eq!(value("MACHOPO_TEST_SWITCH"), Some(switch), "{args:?}");
         assert_eq!(value("MACHOPO_TEST_CASED"), Some(cased), "{args:?}");
-        assert_eq!(value("LANG"), Some(lang), "{args:?}");
         assert_eq!(value("TZ"), Some(tz), "{args:?}");
         for windows in ["SystemRoot", "SystemDrive"] {
             assert_eq!(

@@ -39,10 +39,6 @@ pub const PRODUCT_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// is.
 pub const CHROME_MAJOR: u32 = 160;
 
-/// Default language preference list shared by `navigator.language`,
-/// `navigator.languages`, and HTTP `Accept-Language`.
-pub const DEFAULT_LANGUAGES: &[&str] = &["en-US", "en"];
-
 /// Hybrid reduced `User-Agent` string for this build target (Chromium's
 /// `embedder_support::GetUserAgent`).
 ///
@@ -98,12 +94,6 @@ pub fn format_accept_language(languages: &[&str]) -> String {
         written = written.saturating_add(1);
     }
     out
-}
-
-/// Default `Accept-Language` header value (`"en-US,en;q=0.9"`).
-#[must_use]
-pub fn default_accept_language() -> String {
-    format_accept_language(DEFAULT_LANGUAGES)
 }
 
 /// One `(brand, version)` pair in `Sec-CH-UA` / `Sec-CH-UA-Full-Version-List`
@@ -673,7 +663,7 @@ mod tests {
 
     #[test]
     fn format_accept_language_q_values() {
-        assert_eq!(default_accept_language(), "en-US,en;q=0.9");
+        assert_eq!(format_accept_language(&["en-US", "en"]), "en-US,en;q=0.9");
         assert_eq!(format_accept_language(&[]), "");
         assert_eq!(format_accept_language(&["en-US"]), "en-US");
         assert_eq!(

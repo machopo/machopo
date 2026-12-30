@@ -17,7 +17,11 @@ struct Laid {
 }
 
 fn lay_out(html: &str) -> Laid {
-    let laid = crate::page::lay_out(html);
+    lay_out_page(Page::build(html))
+}
+
+fn lay_out_page(mut page: Page) -> Laid {
+    let laid = page.lay_out();
     Laid {
         view: laid.view,
         ids: laid.ids,
@@ -683,6 +687,31 @@ fn a_switch_draws_its_first_child_whose_conditions_hold() {
         ids(&laid.svg("s").children),
         ["sw", "first", "english", "html", "feature"]
     );
+}
+
+/// `systemLanguage` is asked of the user's languages, all of them.
+#[test]
+fn a_switch_draws_what_is_in_the_users_language() {
+    let html = format!(
+        "{RESET}<svg id=s width=200 height=100>\
+         <rect id=german systemLanguage=de width=1 height=1 />\
+         <rect id=japanese systemLanguage=ja width=1 height=1 />\
+         <rect id=taiwan systemLanguage=zh-tw width=1 height=1 />\
+         <rect id=chinese systemLanguage=zh width=1 height=1 />\
+         <rect id=english systemLanguage=en width=1 height=1 />\
+         </svg>"
+    );
+    for (language, drawn) in [
+        ("zh-TW", &["taiwan", "chinese", "english"][..]),
+        ("ja", &["japanese", "english"]),
+        ("de-DE", &["german", "english"]),
+        ("en-US", &["english"]),
+    ] {
+        let laid = lay_out_page(Page::build_for(&html, language));
+        let ids = &laid.svg("s").children;
+        let ids: Vec<_> = ids.iter().map(|node| &laid.ids[&node.node]).collect();
+        assert_eq!(ids, drawn, "{language}");
+    }
 }
 
 /// A `<use>` in a copy draws its own copy, drawn as the outer `<use>`.

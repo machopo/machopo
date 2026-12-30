@@ -106,11 +106,13 @@ Options:
   --ui-theme THEME    In a window (not with --remote-debugging-pipe): light or
                       dark, the UI's colors (not the pages'). By default the
                       system's, changing as it does.
-  --lang LANGUAGE     The UI's language, as Chrome's switch: {languages}.
-                      Without it, or if there is no translation to it, the
-                      first of the system's languages that has one, or else
-                      English. With --remote-debugging-pipe the system isn't
-                      asked.
+  --lang LANGUAGE     The UI's language and the one pages are told the user
+                      reads, as Chrome's switch. The UI has {languages}.
+                      Without it, or if there is no translation to it, the UI
+                      is in the first of the system's languages that has one,
+                      or else in English. Pages are told of more languages
+                      than those. With --remote-debugging-pipe the system
+                      isn't asked.
   --scale F           The device scale factor, as Chromium's
                       --force-device-scale-factor. With --headless it is 1
                       by default, and the pipe's screenshots are the viewport times F, in
@@ -297,7 +299,7 @@ Options:
 
 Environment (a renderer in a process of its own is given these, the other
 MACHOPO_ and MIMALLOC_ ones, RUST_BACKTRACE, RUST_MIN_STACK, NO_COLOR, the
-locale's and the time zone's, LD_PRELOAD and LD_LIBRARY_PATH on Linux,
+time zone's, LD_PRELOAD and LD_LIBRARY_PATH on Linux,
 DYLD_INSERT_LIBRARIES, DYLD_LIBRARY_PATH, __CF_USER_TEXT_ENCODING and
 SAMPLY_BOOTSTRAP_SERVER_NAME on macOS, SystemRoot and SystemDrive on
 Windows, where names are in any case, and nothing else of the
@@ -799,15 +801,15 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Command, String>
     })))
 }
 
-/// The UI's language: `lang` (`--lang`'s), or else the first of the `system`'s
-/// there is a translation to, as Chrome's. What drives machopo through a pipe
-/// sees English unless it says otherwise, so that its screenshots don't change
-/// with the machine.
-fn application_locale(
+/// The languages the user reads, best first: `lang` (`--lang`'s), and then the
+/// `system`'s, as Chrome's. What drives machopo through a pipe sees English
+/// unless it says otherwise, so that its screenshots don't change with the
+/// machine.
+fn user_languages(
     lang: Option<l10n::Locale>,
     pipe: bool,
     system: impl FnOnce() -> Vec<String>,
-) -> l10n::Locale {
+) -> Vec<l10n::Locale> {
     let system = if pipe { Vec::new() } else { system() };
     let system = system.iter().filter_map(|language| {
         // On Linux, the locale that translates nothing.
@@ -817,7 +819,7 @@ fn application_locale(
         };
         language.parse().ok()
     });
-    l10n::application_locale(lang.into_iter().chain(system))
+    lang.into_iter().chain(system).collect()
 }
 
 /// The cookie encryption delegate for `profile`: disk profiles encrypt with the
@@ -1238,15 +1240,20 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    let application_locale = application_locale(args.lang, args.pipe.is_some(), || {
+    let languages = user_languages(args.lang, args.pipe.is_some(), || {
         sys_locale::get_locales().collect()
     });
+    // One for the UI, of the languages there are translations to, and one for
+    // pages, which may have others.
+    let accept_languages = l10n::AcceptLanguages::of(languages.iter().cloned());
+    let application_locale = l10n::application_locale(languages);
     let result = match (&args.pipe, pipe) {
         (Some(args_pipe), Some(pipe)) if !args_pipe.headless => window::run(window::Options {
             url: args.url,
             ui_layout: UiLayout::Horizontal,
             ui_theme: Some(ColorMode::Light),
             application_locale,
+            accept_languages,
             test_fonts: args.test_fonts,
             num_raster_threads: args.num_raster_threads,
             num_style_threads: args.num_style_threads,
@@ -1266,6 +1273,7 @@ fn main() -> ExitCode {
             devtools_pipe_handler::Options {
                 scale: args_pipe.scale,
                 application_locale,
+                accept_languages,
                 test_fonts: args.test_fonts,
                 network,
                 num_raster_threads: args.num_raster_threads,
@@ -1291,6 +1299,7 @@ fn main() -> ExitCode {
             ui_layout: args.ui_layout,
             ui_theme: args.ui_theme,
             application_locale,
+            accept_languages,
             test_fonts: args.test_fonts,
             num_raster_threads: args.num_raster_threads,
             num_style_threads: args.num_style_threads,
@@ -1987,38 +1996,46 @@ mod tests {
             assert!(error.contains("as en-US or zh-TW"), "{wrong}: {error}");
         }
         let help = help();
-        let (_, languages) = help.split_once("as Chrome's switch: en-US").unwrap();
+        let (_, languages) = help.split_once("The UI has en-US").unwrap();
         let (languages, _) = languages.split_once('.').unwrap();
         for language in ["zh-TW", "zh-CN", "ja", "ko"] {
             assert!(languages.contains(language), "{language}: {languages}");
         }
     }
 
+    /// The UI's language, and what pages are told first.
     #[test]
-    fn the_language_of_the_ui() {
-        let locale = |lang: Option<&str>, pipe, system: &[&str]| {
+    fn the_languages_of_the_ui_and_of_pages() {
+        let languages = |lang: Option<&str>, pipe, system: &[&str]| {
             let system = system.iter().map(|&language| language.to_owned());
             let lang = lang.map(|lang| lang.parse().unwrap());
-            application_locale(lang, pipe, || system.collect()).to_string()
+            let languages = user_languages(lang, pipe, || system.collect());
+            let told = l10n::AcceptLanguages::of(languages.iter().cloned());
+            let ui = l10n::application_locale(languages).to_string();
+            (ui, told.locale())
         };
+        let same = |locale: &'static str| (locale.to_owned(), locale);
         // The one asked for, whatever the system's.
-        assert_eq!(locale(Some("zh-TW"), false, &["en-US"]), "zh-TW");
-        assert_eq!(locale(Some("en-US"), false, &["zh-TW"]), "en-US");
+        assert_eq!(languages(Some("zh-TW"), false, &["en-US"]), same("zh-TW"));
+        assert_eq!(languages(Some("en-US"), false, &["zh-TW"]), same("en-US"));
         // Else the system's, as for one that isn't there.
-        assert_eq!(locale(None, false, &["zh-TW", "en-US"]), "zh-TW");
-        assert_eq!(locale(Some("da"), false, &["zh-HK"]), "zh-HK");
-        assert_eq!(locale(None, false, &["da-DK", "zh-TW"]), "zh-TW");
-        assert_eq!(locale(None, false, &["da-DK"]), "en-US");
-        assert_eq!(locale(None, false, &[]), "en-US");
+        assert_eq!(languages(None, false, &["zh-TW", "en-US"]), same("zh-TW"));
+        assert_eq!(languages(None, false, &[]), same("en-US"));
+        assert_eq!(languages(Some("xx"), false, &["ja-JP"]).1, "ja");
+        // Pages are told of a language the UI doesn't have.
+        let danish = |ui: &str| (ui.to_owned(), "da");
+        assert_eq!(languages(Some("da"), false, &["zh-HK"]), danish("zh-HK"));
+        assert_eq!(languages(None, false, &["da-DK", "zh-TW"]), danish("zh-TW"));
+        assert_eq!(languages(None, false, &["da-DK"]), danish("en-US"));
         // What isn't a language's tag is passed over.
-        assert_eq!(locale(None, false, &["", "?", "zh-TW"]), "zh-TW");
+        assert_eq!(languages(None, false, &["", "?", "zh-TW"]), same("zh-TW"));
         // `LC_ALL=C machopo`, on a Linux in Chinese.
-        assert_eq!(locale(None, false, &["C", "zh-TW"]), "en-US");
-        assert_eq!(locale(None, false, &["POSIX", "zh-TW"]), "en-US");
+        assert_eq!(languages(None, false, &["C", "zh-TW"]), same("en-US"));
+        assert_eq!(languages(None, false, &["POSIX", "zh-TW"]), same("en-US"));
         // What drives the pipe sees English, or what it asks for.
-        assert_eq!(locale(None, true, &["zh-TW"]), "en-US");
-        assert_eq!(locale(Some("zh-TW"), true, &[]), "zh-TW");
-        assert_eq!(locale(Some("da"), true, &["zh-TW"]), "en-US");
+        assert_eq!(languages(None, true, &["zh-TW"]), same("en-US"));
+        assert_eq!(languages(Some("zh-TW"), true, &[]), same("zh-TW"));
+        assert_eq!(languages(Some("da"), true, &["zh-TW"]), danish("en-US"));
     }
 
     #[test]

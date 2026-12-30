@@ -591,18 +591,17 @@ impl<'gc> Cx<'_, 'gc> {
     }
 
     /// A button's label: its `value`, else its type's default (Blink's
-    /// `ValueOrDefaultLabel`; English, as Chrome's in `en-US`). An empty
+    /// `ValueOrDefaultLabel`), in the user's language. An empty
     /// one is a zero-width space: the button keeps a line, as Chrome's (an
     /// empty `<button>` has none).
     fn sync_label(&self, element: NodeRef<'gc>, root: NodeRef<'gc>) {
         let mut label = match self.attribute_value_by_id(element, names::local::VALUE) {
             Some(value) => value.borrow().to_str().into_owned(),
             None => match self.input_kind(element) {
-                Some(InputKind::Submit) => "Submit",
-                Some(InputKind::Reset) => "Reset",
-                _ => "",
-            }
-            .to_owned(),
+                Some(InputKind::Submit) => self.ua_text(l10n::UiStrings::submit),
+                Some(InputKind::Reset) => self.ua_text(l10n::UiStrings::reset),
+                _ => String::new(),
+            },
         };
         if label.is_empty() {
             label.push('\u{200B}');

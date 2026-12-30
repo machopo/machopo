@@ -1536,6 +1536,7 @@ fn bind_hosts_drops_js_only_hosts_and_keeps_wasm_hosts() {
             _drop: DropCounter(Rc::clone(&dropped)),
         })),
         user_agent: Some("WasmTest/1".to_owned()),
+        accept_languages: Some(dom::AcceptLanguages::of(["zh-TW".parse().unwrap()])),
         webdriver: Some(true),
         ..Default::default()
     });
@@ -1564,7 +1565,12 @@ fn bind_hosts_drops_js_only_hosts_and_keeps_wasm_hosts() {
         2,
         "JS-only InputMonitor dropped immediately on local_root_bind_hosts"
     );
-    // Wasm-used fields (`load_sink`, `user_agent`, `webdriver`) remain active.
+    // Wasm-used fields (`load_sink`, `user_agent`, `accept_languages`,
+    // `webdriver`) remain active.
+    let told = engine
+        .dom_mut()
+        .read(|cx| cx.accept_languages().languages());
+    assert_eq!(told, ["zh-TW", "zh", "en-US", "en"]);
     let doc = engine
         .create_window(root, "https://a.test/", Instant::now())
         .unwrap();

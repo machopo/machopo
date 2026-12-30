@@ -1513,3 +1513,19 @@ fn what_is_above_a_videos_pictures() {
     let mut page = shown(&[]);
     page.on(|cx, element| assert!(cx.video_below(part(cx, element, CONTROLS)).is_none()));
 }
+
+#[test]
+fn the_menu_is_in_the_users_language() {
+    let (mut page, _) = loaded_video(true);
+    crate::user_reads(&mut page.dom, "zh-TW");
+    // Built again, and with all it can have.
+    resize(&mut page, 140.0, 200.0);
+    let speeds = SPEEDS.replace("Normal", "一般");
+    assert_eq!(menu(&mut page), format!("全螢幕 靜音 | {speeds}"));
+    page.on(|cx, element| cx.set_media_muted(element, true));
+    assert_eq!(menu(&mut page), format!("全螢幕 取消靜音 | {speeds}"));
+    fill_screen(&mut page, true);
+    let menu = menu(&mut page);
+    assert_eq!(menu, format!("結束全螢幕 取消靜音 | {speeds}"));
+    assert!(crate::english_in(&menu).is_empty());
+}

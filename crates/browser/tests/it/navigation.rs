@@ -276,6 +276,7 @@ pub(crate) fn in_memory() -> StoragePartition {
         &Profile::in_memory(),
         NetworkContextParams {
             user_agent: browser::user_agent(),
+            accept_language: browser::accept_language(Default::default()),
             ..Default::default()
         },
     )
@@ -335,6 +336,7 @@ pub(crate) fn tab_with_launcher(
             wait_for_all_pipeline_stages_before_draw: wait,
             automation,
             user_agent: browser::user_agent(),
+            accept_languages: Default::default(),
             system_colors,
             num_raster_threads: None,
             num_style_threads: None,
@@ -530,6 +532,7 @@ fn a_renderer_that_ends_on_its_own_is_reported_gone() {
             wait_for_all_pipeline_stages_before_draw: true,
             automation: false,
             user_agent: browser::user_agent(),
+            accept_languages: Default::default(),
             system_colors: gfx::SystemColors::DEFAULT,
             num_raster_threads: None,
             num_style_threads: None,
@@ -544,6 +547,7 @@ fn a_renderer_that_ends_on_its_own_is_reported_gone() {
             wasm_engine: None,
             worker_engine: None,
             message_codec: None,
+            set_default_locale: None,
         }),
         viz_tx,
         in_memory(),
@@ -610,6 +614,7 @@ pub(crate) const SCRIPT_ENGINES: browser::ScriptEngineFactory = browser::ScriptE
     wasm_engine: None,
     worker_engine: Some(dom_js::V8WorkerEngine::boxed),
     message_codec: Some(dom_js::message_codec),
+    set_default_locale: Some(dom_js::set_default_locale),
 };
 
 /// A renderer as threads of the test's process.

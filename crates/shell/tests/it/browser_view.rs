@@ -649,6 +649,7 @@ fn test_flags() -> browser::RendererFlags {
         // To read what pages write (`Window::until_text`).
         automation: true,
         user_agent: browser::user_agent(),
+        accept_languages: Default::default(),
         system_colors: gfx::SystemColors::DEFAULT,
         num_raster_threads: None,
         num_style_threads: None,

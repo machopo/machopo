@@ -362,9 +362,10 @@ fn a_renderer_opens_no_iokit_user_client() {
 
 /// A renderer process, in its sandbox or out of it, is given only the
 /// listed part of its browser's environment: not a secret the browser
-/// has, but machopo's switches, the locale, the time zone and the user's
-/// text encoding, which the page then sees as a renderer on the
-/// browser's thread does.
+/// has, nor the locale (the page is told the browser's languages, English
+/// here), but machopo's switches, the time zone and the user's text
+/// encoding, which the page then sees as a renderer on the browser's thread
+/// does.
 #[test]
 fn a_renderer_process_has_only_the_listed_part_of_its_browsers_environment() {
     let secret = std::ffi::OsStr::new("not for a renderer");
@@ -396,7 +397,7 @@ fn a_renderer_process_has_only_the_listed_part_of_its_browsers_environment() {
     assert!(none.is_empty(), "{none:?}");
     assert_eq!(
         on_a_thread,
-        serde_json::json!(["ja-JP", "Asia/Tokyo", -540])
+        serde_json::json!(["en-US", "Asia/Tokyo", -540])
     );
     for args in [
         &["--process-per-tab"][..],
@@ -423,7 +424,7 @@ fn a_renderer_process_has_only_the_listed_part_of_its_browsers_environment() {
         assert_eq!(value("SOME_API_TOKEN"), None, "{args:?}");
         assert_eq!(value("HOME"), None, "{args:?}");
         assert_eq!(value("MACHOPO_TEST_SWITCH"), Some(switch), "{args:?}");
-        assert_eq!(value("LANG"), Some(lang), "{args:?}");
+        assert_eq!(value("LANG"), None, "{args:?}");
         assert_eq!(value("TZ"), Some(tz), "{args:?}");
         assert_eq!(value("__CF_USER_TEXT_ENCODING"), Some(encoding), "{args:?}");
     }

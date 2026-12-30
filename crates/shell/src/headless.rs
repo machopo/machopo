@@ -461,8 +461,11 @@ fn drive_with_partition(
     // queued, as from Viz's own thread.
     let viz_host = events_tx.clone();
     let user_agent = browser::user_agent();
+    // The same on every machine.
+    let accept_languages = l10n::AcceptLanguages::ENGLISH;
     let network = NetworkContextParams {
         user_agent: user_agent.clone(),
+        accept_language: browser::accept_language(accept_languages),
         ..network
     };
     let launcher = launcher.unwrap_or(browser::RendererLauncher::InProcess(script_engine));
@@ -484,6 +487,7 @@ fn drive_with_partition(
             wait_for_all_pipeline_stages_before_draw: true,
             automation: false,
             user_agent,
+            accept_languages,
             // A web test's (content_shell's): the same on every platform.
             system_colors: gfx::SystemColors::DEFAULT,
             num_raster_threads,

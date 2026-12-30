@@ -290,9 +290,6 @@ fn capture_node<'d, 'gc>(
     })
 }
 
-/// The languages machopo prefers: `navigator.languages`' (fixed).
-const LANGUAGES: [&str; 2] = ["en-US", "en"];
-
 /// The extensions `requiredExtensions` may name that Chrome has: HTML and
 /// MathML in `foreignObject`.
 const EXTENSIONS: [&str; 2] = [
@@ -301,16 +298,17 @@ const EXTENSIONS: [&str; 2] = [
 ];
 
 /// SVG's conditional processing attributes: `systemLanguage` holds when
-/// one of its languages is one machopo prefers, or one of those followed by
-/// `-` and more; `requiredExtensions` when it names only extensions machopo
-/// has (empty, it doesn't). `requiredFeatures` is SVG 1.1's, ignored as
-/// Chrome does.
+/// one of its languages is one the user reads (`navigator.languages`'), or one
+/// of those followed by `-` and more; `requiredExtensions` when it names only
+/// extensions machopo has (empty, it doesn't). `requiredFeatures` is SVG
+/// 1.1's, ignored as Chrome does.
 pub(crate) fn conditions_hold(element: SvgElement<'_, '_>) -> bool {
+    let read = element.dom.dom.accept_languages().languages();
     let languages = element
         .attribute(SvgAttr::SystemLanguage)
         .is_none_or(|value| {
             value.split(',').map(str::trim).any(|language| {
-                LANGUAGES.iter().any(|preferred| {
+                read.iter().any(|preferred| {
                     language.eq_ignore_ascii_case(preferred)
                         || language.as_bytes().get(preferred.len()) == Some(&b'-')
                             && language

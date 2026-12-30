@@ -243,6 +243,7 @@ fn reporting_observer_works_in_dedicated_worker() {
             site::mixed_content::InsecureRequestPolicy::LEAVE_INSECURE_REQUESTS_ALONE,
         agent_cluster: dom::AgentCluster::origin_keyed(0, origin),
         user_agent: String::new(),
+        accept_languages: Default::default(),
         webdriver: false,
         referrer_policy: dom::ReferrerPolicy::Default,
         content_security_policies: std::sync::Arc::default(),

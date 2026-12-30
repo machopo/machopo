@@ -1092,7 +1092,7 @@ mod tests {
             "CA_DEBUG_TRANSACTIONS",
             "RUST_LOG",
             "MACHOPO_TRACE",
-            "LANG",
+            "TZ",
         ] {
             assert!(passes_to_gpu(OsStr::new(name)), "{name}");
         }
@@ -1141,7 +1141,7 @@ mod tests {
             "XDG_CONFIG_HOME",
             "RUST_LOG",
             "MACHOPO_TRACE",
-            "LANG",
+            "TZ",
         ] {
             assert!(passes_to_gpu(OsStr::new(name)), "{name}");
         }
