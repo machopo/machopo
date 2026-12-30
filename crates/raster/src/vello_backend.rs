@@ -45,6 +45,7 @@ use vello_gpu::{RectU16, TextureId, TextureRegion};
 
 use crate::animation::AnimState;
 use crate::context::Context;
+use crate::gpu_images::GpuImages;
 use crate::{
     CpuOnly, ImageDecodeRequest, MAX_COLLECT_SCAN_OPS, MAX_COLLECTED_IMAGES, MipmapTarget,
     PlaybackOptions, PlaybackParams, should_decode_async,
@@ -724,8 +725,22 @@ fn skipped(what: &'static str) {
 /// `ShaderImage::Record` scans in [`collect_uncached_images`].
 const MAX_COLLECT_DEPTH: usize = 32;
 
+/// Whether `image` is worth decoding ahead, and isn't yet for `target`, nor
+/// is that on the GPU.
+fn is_uncached(
+    image: &ImageData,
+    target: MipmapTarget,
+    cache: &VelloCache,
+    on_gpu: Option<&GpuImages>,
+) -> bool {
+    should_decode_async(image)
+        && !cache.is_image_ready(image, target)
+        && !on_gpu.is_some_and(|images| images.has(image, target))
+}
+
 struct ImageCollector<'a> {
     cache: &'a VelloCache,
+    on_gpu: Option<&'a GpuImages>,
     frame_overrides: Option<&'a [(u64, u32)]>,
     base: Affine,
     transform: Affine,
@@ -736,9 +751,15 @@ struct ImageCollector<'a> {
 }
 
 impl<'a> ImageCollector<'a> {
-    fn new(cache: &'a VelloCache, base: Affine, frame_overrides: Option<&'a [(u64, u32)]>) -> Self {
+    fn new(
+        cache: &'a VelloCache,
+        on_gpu: Option<&'a GpuImages>,
+        base: Affine,
+        frame_overrides: Option<&'a [(u64, u32)]>,
+    ) -> Self {
         Self {
             cache,
+            on_gpu,
             frame_overrides,
             base,
             transform: base,
@@ -758,12 +779,12 @@ impl<'a> ImageCollector<'a> {
                 return;
             }
             let next = image.with_frame_index(next_frame);
-            if should_decode_async(&next) && !self.cache.is_image_ready(&next, target) {
+            if is_uncached(&next, target, self.cache, self.on_gpu) {
                 push_decode_request(&mut self.requests, &mut self.index_by_key, &next, target);
             }
             return;
         }
-        if should_decode_async(image) && !self.cache.is_image_ready(image, target) {
+        if is_uncached(image, target, self.cache, self.on_gpu) {
             push_decode_request(&mut self.requests, &mut self.index_by_key, image, target);
         }
     }
@@ -902,8 +923,9 @@ pub(crate) fn collect_uncached_images(
     ops: &[usize],
     params: &PlaybackParams,
     cache: &VelloCache,
+    on_gpu: Option<&GpuImages>,
 ) -> Vec<ImageDecodeRequest> {
-    collect_uncached_images_impl(list, ops, params, cache, None)
+    collect_uncached_images_impl(list, ops, params, cache, on_gpu, None)
 }
 
 /// Scans `ops` of `list` under `params` for images matching `frame_overrides`
@@ -914,12 +936,13 @@ pub(crate) fn collect_uncached_images_for_frames(
     ops: &[usize],
     params: &PlaybackParams,
     cache: &VelloCache,
+    on_gpu: Option<&GpuImages>,
     frame_overrides: &[(u64, u32)],
 ) -> Vec<ImageDecodeRequest> {
     if frame_overrides.is_empty() {
         return Vec::new();
     }
-    collect_uncached_images_impl(list, ops, params, cache, Some(frame_overrides))
+    collect_uncached_images_impl(list, ops, params, cache, on_gpu, Some(frame_overrides))
 }
 
 fn collect_uncached_images_impl(
@@ -927,6 +950,7 @@ fn collect_uncached_images_impl(
     ops: &[usize],
     params: &PlaybackParams,
     cache: &VelloCache,
+    on_gpu: Option<&GpuImages>,
     frame_overrides: Option<&[(u64, u32)]>,
 ) -> Vec<ImageDecodeRequest> {
     if ops.is_empty() {
@@ -937,7 +961,7 @@ fn collect_uncached_images_impl(
         -f64::from(params.content_rect.x),
         -f64::from(params.content_rect.y),
     )) * Affine::scale_non_uniform(f64::from(scale.x), f64::from(scale.y));
-    let mut collector = ImageCollector::new(cache, base, frame_overrides);
+    let mut collector = ImageCollector::new(cache, on_gpu, base, frame_overrides);
     let all = list.ops();
     for &op_idx in ops {
         if collector.scanned_ops >= MAX_COLLECT_SCAN_OPS
@@ -1776,9 +1800,12 @@ impl<'a, C: Context> Player<'a, C> {
     /// GPU: it is told of, and not drawn.
     fn skips_image(&mut self, image: &ImageData, target: MipmapTarget) -> bool {
         let skips = self.skip_uncached_images
-            && should_decode_async(image)
-            && !self.cache.is_image_ready(image, target)
-            && !C::textures(self.resources).is_some_and(|textures| textures.has(image, target));
+            && is_uncached(
+                image,
+                target,
+                self.cache,
+                C::textures(self.resources).as_deref(),
+            );
         if skips {
             self.record_skipped_image(image, target);
         }

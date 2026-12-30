@@ -18,8 +18,8 @@
 | 　2e 在真的兩個 process 上重量，第一個畫面不能比現在慢 | ✅ | 2026-12-30 |
 | 3 圖片 | ⬜ | |
 | 　3a `raster`：圖片當成 GPU 上的 texture 畫，記著哪些已經送過、滿了丟哪些 | ✅ | 2026-12-30 |
-| 　3b `protocol` 和 `viz`：送圖片的訊息、上限和帳、把一塊一塊的像素拼成一張 | ✅ | 2026-12-30 |
-| 　3c `compositor` 和 `browser`：先送圖片再送 tile、已經在 GPU 上的不再解碼、照機器決定上限 | ⬜ | |
+| 　3b `protocol`、`viz` 和 `browser`：送圖片的訊息、照機器決定的上限和帳、把一塊一塊的像素拼成一張 | ✅ | 2026-12-30 |
+| 　3c `compositor`：先送圖片再送 tile、已經在 GPU 上的不再解碼 | ✅ | 2026-12-30 |
 | 　3d 在真的兩個 process 上重量，整段驗收 | ⬜ | |
 | 4 大的 tile，和剩下的畫法 | ⬜ | |
 | 5 三個平台 | ⬜ | |
@@ -235,5 +235,19 @@
 - `test.py browser fuzz`：五個各 4 分鐘，沒有找到問題。
 - **mutation test**：65 條，漏 3 條。「重新開始」沒有還掉上一輪的帳：補了測試。沒有東西時不做 staging buffer：改成一塊空的 region 就是壞訊息，那個判斷拿掉。「重新開始」沒送成、那一批照樣送：3c 補測試。
 - `sanity.py` 的八項、`cargo fmt --check`、clippy 都過。
+
+**3c，`compositor`**（2026-12-30，同一台筆電）。`--gpu-raster=gpu` 時，有圖片的 tile 也由 GPU process 上色了。
+
+- 新的圖片裝進 region（小的一起、大的分開）送出去，一塊送走才等下一塊，然後才送用到它們的 tile。
+- 三個「先解碼」的地方都先問 GPU 上有沒有：等圖片的 commit、離屏的 tile、動圖的下一格。一個 process 的幾個網頁共用，另一頁送過的也算。
+- 快速捲動時，還沒解碼的圖片照樣先跳過，GPU 畫的 tile 也是，解碼好了再畫一次。
+- `bench.py raster` 把 GPU process 收圖片的時間（`GpuRaster::Images`）算進畫 tile 的時間裡。
+
+檢查：
+
+- `compositor` 299 個、`raster` 158 個測試過；`raster` 的 `gpu` 在 lavapipe 上也過。
+- 錄下來的 8 個網站各用兩種畫法截圖比：YouTube 最多差 5 階，其他除了會動的內容最多差 2 階。Apple、GitHub、MDN、Stripe、YouTube 換過去之後幾乎全部的 tile 都由 GPU 畫；Wikipedia 和 Hacker News 剩下的是重複貼的 SVG 背景（第 4 段）。
+- **mutation test**：`compositor` 25 條、`raster` 4 條。第一次漏 2 條（圖片切成一列一列送、快速捲動時跳過的圖片沒有傳下去），補了測試之後都抓到；一條弄壞之後會卡住，也算抓到。3b 留下的「重新開始」沒送成的那條，這裡的測試也抓到。
+- `raster_test.py`、`sanity.py` 的八項、`cargo fmt --check`、clippy 都過。
 
 **第 5 段在 Windows 上要看的**：shader 的 thread 沒有第一條 thread 的 token，而且 GPU process 進 sandbox 時它正在編。Linux 上沒有問題（seccomp 一次套到所有的 thread），2d 在真的 GPU process 裡確認過。

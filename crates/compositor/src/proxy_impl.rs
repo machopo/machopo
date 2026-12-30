@@ -834,7 +834,7 @@ impl ProxyImpl {
             && self.visible
             && self.decode_scheduler.is_async()
         {
-            let uncached = self.host_impl.collect_uncached_visible_images(&state);
+            let uncached = self.host_impl.collect_uncached_visible_images(&state, gpu);
             if !uncached.is_empty() {
                 let generation = self.next_decode_generation.get_next();
                 let notify = Arc::clone(&self.notify_decode_done);
@@ -892,7 +892,7 @@ impl ProxyImpl {
         {
             let prefetch = self
                 .host_impl
-                .collect_animated_prefetch_images(&animated_next_frames);
+                .collect_animated_prefetch_images(&animated_next_frames, gpu);
             if !prefetch.is_empty() {
                 let generation = self.next_decode_generation.get_next();
                 let notify = Arc::clone(&self.notify_decode_done);
@@ -1172,7 +1172,7 @@ impl Drop for ProxyImpl {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     //! Step by step, as cc's `LayerTreeTest` does: each test plays the main
     //! thread and Viz, calling the methods the compositor thread's tasks
     //! would, and checks what reached Viz and the main thread.
@@ -1182,9 +1182,11 @@ mod tests {
 
     use compositor_paint::{DisplayItemList, PaintFlags, PaintOp};
     use gfx::{Color, RectF, Size, SizeF};
-    use protocol::viz::{CompositorFrame, LocalSurfaceId};
+    use protocol::gpu_raster::GpuRasterClientMsg;
+    use protocol::viz::{CompositorFrame, FrameSinkId, LocalSurfaceId};
 
     use super::*;
+    use crate::gpu_raster::tests::Gpu;
     use crate::{
         ClipNode, ClipNodeId, LayerId, LayerProperties, LayerTreeHost, PictureLayer, PropertyTrees,
         ScrollNode, ScrollOffsets, ScrollTreeNode, SwapPromise, TransformNode, TransformNodeId,
@@ -1269,10 +1271,17 @@ mod tests {
         fn did_not_produce_frame(&mut self) {
             self.0.lock().unwrap().push(ToViz::DidNotProduceFrame);
         }
+
+        fn frame_sink_id(&self) -> Option<FrameSinkId> {
+            Some(FrameSinkId {
+                client_id: 1,
+                sink_id: 1,
+            })
+        }
     }
 
-    /// The impl side with what `CompositorRunner` lends it, which here draws
-    /// none of its tiles.
+    /// The impl side with what `CompositorRunner` lends it, which draws none of
+    /// its tiles till it is replaced.
     struct Proxy {
         proxy: ProxyImpl,
         gpu: GpuRaster,
@@ -3919,7 +3928,7 @@ mod tests {
         }
     }
 
-    fn large_test_png(seed: u8) -> gfx::ImageData {
+    pub(crate) fn large_test_png(seed: u8) -> gfx::ImageData {
         let mut pixels = Vec::with_capacity(64 * 64 * 4);
         let mut s = 0x9E37_79B9u32 ^ u32::from(seed);
         for _ in 0..(64 * 64) {
@@ -3941,6 +3950,13 @@ mod tests {
         image: gfx::ImageData,
         dst: RectF,
     ) -> Arc<DisplayItemList> {
+        display_list_with_images(color, vec![(image, dst)])
+    }
+
+    fn display_list_with_images(
+        color: Color,
+        images: Vec<(gfx::ImageData, RectF)>,
+    ) -> Arc<DisplayItemList> {
         let mut list = DisplayItemList::new();
         list.push_op(PaintOp::DrawRect {
             rect: RectF::new(0.0, 0.0, 100.0, 300.0),
@@ -3954,13 +3970,15 @@ mod tests {
                 });
             }
         }
-        list.push_op(PaintOp::DrawImage {
-            image,
-            src: None,
-            dst,
-            filter: compositor_paint::FilterQuality::Medium,
-            flags: None,
-        });
+        for (image, dst) in images {
+            list.push_op(PaintOp::DrawImage {
+                image,
+                src: None,
+                dst,
+                filter: compositor_paint::FilterQuality::Medium,
+                flags: None,
+            });
+        }
         list.finalize();
         Arc::new(list)
     }
@@ -4950,6 +4968,92 @@ mod tests {
         s.proxy.set_visible(false);
         assert!(scheduler.token_cancelled(prefetch3_token_idx));
         assert!(s.proxy.pending_animated_prefetch.is_none());
+    }
+
+    /// What the GPU process has of an image, whichever page drew it, isn't
+    /// decoded again: for the frame that shows it, for the tiles that are yet to
+    /// be seen, or ahead of an animation, which comes round to it.
+    #[test]
+    fn an_image_on_the_gpu_is_decoded_for_no_page() {
+        let sent = Gpu::new();
+        let mut gpu = GpuRaster::new(Some(sent.link()));
+        let image_bytes = 1 << 20;
+        assert!(gpu.told(GpuRasterClientMsg::On { image_bytes }));
+        let (seen, below) = (large_test_png(61), large_test_png(62));
+        let (visible, ahead) = (DecodePriority::Visible, DecodePriority::Prepaint);
+        for expected in [vec![visible, ahead], vec![]] {
+            let deadline = Some(Duration::from_millis(8));
+            let (mut s, scheduler, notified) = setup_async_decode(false, deadline);
+            s.proxy.gpu = gpu;
+            let now = Instant::now();
+            let at = |y| RectF::new(0.0, y, 64.0, 64.0);
+            let images = vec![(seen.clone(), at(0.0)), (below.clone(), at(140.0))];
+            let list = display_list_with_images(Color::WHITE, images);
+            s.host.set_root_layer(layer(list));
+            s.host.set_animated_next_frames(vec![(seen.id, 0)]);
+            s.proxy.set_needs_begin_main_frame(true);
+            s.proxy.begin_frame_at(args(1), now);
+            s.proxy.set_needs_begin_main_frame(false);
+            s.proxy.commit_at(commit(&mut s.host, Vec::new()), now);
+            let mut decodes = Vec::new();
+            loop {
+                decodes.extend(scheduler.pending_priorities());
+                while scheduler.complete_next(true) {}
+                for (kind, generation) in std::mem::take(&mut *notified.lock().unwrap()) {
+                    s.proxy.on_image_decode_finished_at(kind, generation, now);
+                }
+                if !s.proxy.host_impl.needs_prepaint() {
+                    break;
+                }
+                s.proxy.prepaint_tiles_chunk();
+            }
+            assert_eq!(decodes, expected);
+            gpu = std::mem::take(&mut s.proxy.gpu);
+        }
+    }
+
+    /// In a fast scroll the GPU process draws the tiles without the images that
+    /// are yet to be decoded, and again with them; those that it has are seen
+    /// at once.
+    #[test]
+    fn a_fast_scroll_waits_for_no_image_the_gpu_process_draws() {
+        let sent = Gpu::new();
+        let mut gpu = GpuRaster::new(Some(sent.link()));
+        let image_bytes = 1 << 20;
+        assert!(gpu.told(GpuRasterClientMsg::On { image_bytes }));
+        let image = large_test_png(63);
+        for left_out in [true, false] {
+            let deadline = Some(Duration::from_millis(8));
+            let (mut s, scheduler, notified) = setup_async_decode(false, deadline);
+            s.proxy.gpu = gpu;
+            let start = Instant::now();
+            let frame_at = |s: &mut Setup, n: u64| {
+                let now = start + Duration::from_millis(16 * n);
+                s.proxy.begin_frame_at(args(n), now);
+            };
+            let at = RectF::new(0.0, 200.0, 64.0, 64.0);
+            let list = display_list_with_image(Color::WHITE, image.clone(), at);
+            s.host.set_viewport_scroll_node(Some(viewport_node()));
+            s.host.set_root_layer(layer(list));
+            s.proxy.set_needs_begin_main_frame(true);
+            frame_at(&mut s, 1);
+            s.proxy.set_needs_begin_main_frame(false);
+            s.proxy.commit_at(commit(&mut s.host, Vec::new()), start);
+            assert!(s.proxy.scroll_viewport(down(180.0)));
+            frame_at(&mut s, 2);
+            assert_eq!(s.proxy.host_impl.incomplete_tile_count() > 0, left_out);
+            assert_eq!(scheduler.pending_count(), usize::from(left_out));
+            if left_out {
+                s.proxy.begin_main_frame_aborted();
+                assert!(scheduler.complete_next(true));
+                let (kind, generation) = notified.lock().unwrap().remove(0);
+                s.proxy.on_image_decode_finished_at(kind, generation, start);
+                frame_at(&mut s, 3);
+                assert_eq!(s.proxy.host_impl.incomplete_tile_count(), 0);
+                assert_eq!(scheduler.pending_count(), 0);
+            }
+            gpu = std::mem::take(&mut s.proxy.gpu);
+        }
     }
 
     fn drawn_with_settings(settings: LayerTreeSettings, content_height: f32) -> Setup {

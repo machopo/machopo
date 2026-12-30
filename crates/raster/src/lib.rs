@@ -414,25 +414,30 @@ pub struct Played {
 }
 
 /// Scans `ops` of `list` under `params` without constructing a raster context
-/// and returns deduplicated async-eligible images not yet ready in `cache`.
+/// and returns deduplicated async-eligible images not yet ready in `cache`,
+/// nor on the GPU of whoever records tiles with `on_gpu`.
 pub fn collect_uncached_images(
     list: &DisplayItemList,
     ops: &[usize],
     params: &PlaybackParams,
     cache: &RasterCache,
+    on_gpu: Option<&TileRecorder>,
 ) -> Vec<ImageDecodeRequest> {
-    vello_backend::collect_uncached_images(list, ops, params, &cache.vello)
+    let on_gpu = on_gpu.map(TileRecorder::images);
+    vello_backend::collect_uncached_images(list, ops, params, &cache.vello, on_gpu)
 }
 
 /// Scans `ops` of `list` under `params` for animated images named in
 /// `frame_overrides` (`(image_id, next_frame_index)`), returning deduplicated
 /// uncached [`ImageDecodeRequest`]s with the exact mipmap targets required for
-/// low-priority next-frame prefetching.
+/// low-priority next-frame prefetching. Those on the GPU are left out as
+/// [`collect_uncached_images`] leaves them.
 pub fn collect_uncached_images_for_frames(
     list: &DisplayItemList,
     ops: &[usize],
     params: &PlaybackParams,
     cache: &RasterCache,
+    on_gpu: Option<&TileRecorder>,
     frame_overrides: &[(u64, u32)],
 ) -> Vec<ImageDecodeRequest> {
     vello_backend::collect_uncached_images_for_frames(
@@ -440,6 +445,7 @@ pub fn collect_uncached_images_for_frames(
         ops,
         params,
         &cache.vello,
+        on_gpu.map(TileRecorder::images),
         frame_overrides,
     )
 }

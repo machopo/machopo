@@ -3998,7 +3998,7 @@ fn collect_uncached_images_handles_transforms_tiled_records_and_dedup() {
         clear_color: Color::WHITE,
     };
 
-    let reqs = crate::collect_uncached_images(&list, &all, &params, &cache);
+    let reqs = crate::collect_uncached_images(&list, &all, &params, &cache, None);
     assert_eq!(reqs.len(), 4);
     assert_eq!(reqs[0].image.id, img_a.id);
     assert_eq!(
@@ -4161,7 +4161,8 @@ fn collect_uncached_images_for_frames_overrides_frame_and_preserves_mipmap_targe
 
     // Empty override list returns empty immediately.
     assert!(
-        crate::collect_uncached_images_for_frames(&list, &all, &params, &cache, &[]).is_empty()
+        crate::collect_uncached_images_for_frames(&list, &all, &params, &cache, None, &[])
+            .is_empty()
     );
 
     // Asking for img_a frame 1 (plus decoded snap) collects only img_a@1 with TargetPixels(16, 16).
@@ -4170,6 +4171,7 @@ fn collect_uncached_images_for_frames_overrides_frame_and_preserves_mipmap_targe
         &all,
         &params,
         &cache,
+        None,
         &[(img_a.id, 1), (snap.id, 1)],
     );
     assert_eq!(reqs.len(), 1);
@@ -4180,8 +4182,15 @@ fn collect_uncached_images_for_frames_overrides_frame_and_preserves_mipmap_targe
     // Once frame 1 is predecoded at the required mipmap target, prefetch returns empty.
     cache.predecode_image(&reqs[0].image, &reqs[0].targets);
     assert!(
-        crate::collect_uncached_images_for_frames(&list, &all, &params, &cache, &[(img_a.id, 1)],)
-            .is_empty()
+        crate::collect_uncached_images_for_frames(
+            &list,
+            &all,
+            &params,
+            &cache,
+            None,
+            &[(img_a.id, 1)],
+        )
+        .is_empty()
     );
 }
 

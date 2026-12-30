@@ -154,7 +154,7 @@ BROWSER_PARTS = {
     GPU_MAIN_THREAD: ("SharedImage::Write", "SharedImage::WriteTexture", "SharedImage::StageTexture",
                       "SharedImage::StageBuffer", "SharedImage::StageCopy", "SharedImage::StageUnmap",
                       "SharedImage::StageEncode", "SharedImage::CreateTexture", "SharedImage::BindGroups",
-                      "SharedImage::Submit", "GpuRaster::Draw", "CrGpuMain::DrawFrame"),
+                      "SharedImage::Submit", "GpuRaster::Images", "GpuRaster::Draw", "CrGpuMain::DrawFrame"),
 }
 
 
@@ -178,8 +178,8 @@ CPU_OF = (COMPOSITOR_THREAD, GPU_MAIN_THREAD, "renderer", "gpu")
 
 
 # What `CrGpuMain` does for tiles: puts those drawn on a CPU on the GPU, and
-# draws the others.
-TILES_ON_GPU_MAIN = ("SharedImage::Write", "SharedImage::Submit", "GpuRaster::Draw")
+# the images of the others, which it draws.
+TILES_ON_GPU_MAIN = ("SharedImage::Write", "SharedImage::Submit", "GpuRaster::Images", "GpuRaster::Draw")
 
 
 def process_clock(pid: int) -> int:
@@ -600,8 +600,9 @@ def write_report(results: dict[str, dict], env: dict, window: bool, scale: float
         lines += [
             "",
             "What drawing the tiles took both processes (`PrepareTiles`, and of the GPU process's `CrGpuMain` the "
-            "uploads and what it draws itself, `GpuRaster::Draw`), ms and a tile's µs, and how many of the tiles the GPU "
-            "process drew; and the CPU time in the phase (ms) of the threads that draw, and of all of the renderer's and "
+            "uploads, the images it draws with, `GpuRaster::Images`, and what it draws, `GpuRaster::Draw`), ms and a "
+            "tile's µs, and how many of the tiles the GPU process drew; and the CPU time in the phase (ms) of the "
+            "threads that draw, and of all of the renderer's and "
             "the GPU process's:",
             "",
             "| Page | Phase | Tiles, ms | A tile, µs | `GpuRaster::Draw`, ms | On the GPU | `Compositor` | `CrGpuMain` "

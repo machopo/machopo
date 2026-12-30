@@ -2,27 +2,29 @@
 //! there: what it draws of that is Viz's to test. The batches are held to
 //! those of a recorder that is given the same tiles.
 
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use compositor_paint::{DisplayItemList, FilterQuality, PaintFlags, PaintOp};
 use crossbeam_channel::{Receiver, Sender};
-use gfx::{Color, RRectF, RectF, Size, SizeF, Vector2dF};
+use gfx::{Color, ImageData, RRectF, RectF, SizeF, Vector2dF};
 use ipc::core::channel::Gone;
 use ipc::core::frame::BadMessage;
 use ipc::endpoint::{Handler, IoLoop, Received};
 use ipc::local::{self, Local};
-use protocol::LocalFrameToken;
 use protocol::frame_sink_channel::{self, VizChannel, to_gpu};
 use protocol::renderer::CompositorMsg;
 use protocol::viz::{
     BeginFrameArgs, CompositorFrame, CompositorFrameSinkClientMsg, CompositorFrameSinkMsg,
     DEFAULT_BEGIN_FRAME_INTERVAL_MS, LocalSurfaceId, Mailbox, ToSink,
 };
+use protocol::{LocalFrameToken, SharedBuffer};
 use raster::PlaybackParams;
 
 use super::*;
 use crate::fake_gpu::FakeGpu;
+use crate::proxy_impl::tests::large_test_png;
 use crate::{
     ClientSharedImage, CompositorHandle, CompositorSender, LayerId, LayerTreeFrameSink,
     LayerTreeHost, LayerTreeSettings, PictureLayer, ProxyMain,
@@ -74,6 +76,8 @@ pub(crate) struct Gpu {
     /// The next messages aren't sent: the GPU process has gone, as far as the
     /// renderer knows.
     refused: Arc<AtomicUsize>,
+    /// But for this many, which come before them.
+    before_refused: Arc<AtomicUsize>,
     /// The channel is over: there are no regions.
     over: Arc<AtomicBool>,
 }
@@ -103,6 +107,7 @@ impl Gpu {
             viz,
             received,
             refused: Arc::default(),
+            before_refused: Arc::default(),
             over: Arc::default(),
         }
     }
@@ -113,10 +118,11 @@ impl Gpu {
             move |msg| {
                 let gone = |left: usize| left.checked_sub(1);
                 let relaxed = Ordering::Relaxed;
-                match to.refused.try_update(relaxed, relaxed, gone) {
-                    Ok(_) => Err(SendError::Gone),
-                    Err(_) => to.viz.send_gpu_raster(msg),
+                let is_before = to.before_refused.try_update(relaxed, relaxed, gone);
+                if is_before.is_err() && to.refused.try_update(relaxed, relaxed, gone).is_ok() {
+                    return Err(SendError::Gone);
                 }
+                to.viz.send_gpu_raster(msg)
             },
             move |len| {
                 if from.over.load(Ordering::Relaxed) {
@@ -128,6 +134,12 @@ impl Gpu {
                 Ok(region)
             },
         )
+    }
+
+    /// The message after the next `count` isn't sent.
+    fn sent_before_refused(&self, count: usize) {
+        self.before_refused.store(count, Ordering::Relaxed);
+        self.refused.store(1, Ordering::Relaxed);
     }
 
     /// What was sent since last asked.
@@ -202,9 +214,25 @@ impl Compositor {
         }
     }
 
+    /// With one that keeps `image_bytes` of images as well.
+    fn with_images(image_bytes: usize) -> Self {
+        let mut page = Self::new();
+        let image_bytes = image_bytes as u64;
+        page.gpu.told(GpuRasterClientMsg::On { image_bytes });
+        page
+    }
+
     fn raster(&mut self, jobs: &[RasterJob]) -> Vec<Option<Rastered>> {
-        self.gpu
-            .raster(Some(SINK), &self.viz.images, &self.cache, jobs)
+        self.raster_for(Some(SINK), jobs)
+    }
+
+    fn raster_for(
+        &mut self,
+        sink: Option<FrameSinkId>,
+        jobs: &[RasterJob],
+    ) -> Vec<Option<Rastered>> {
+        let (images, options) = (&self.viz.images, PlaybackOptions::default());
+        self.gpu.raster(sink, images, &self.cache, jobs, options)
     }
 
     /// Of `jobs`, the images of those that the GPU process draws.
@@ -249,13 +277,107 @@ fn square(at: usize) -> RasterJob {
 }
 
 fn picture() -> RasterJob {
-    job(vec![PaintOp::DrawImage {
-        image: gfx::ImageData::decoded(Size::new(1, 1), vec![255, 0, 0, 255]),
-        src: None,
-        dst: RectF::new(3.0, 3.0, 20.0, 20.0),
-        filter: FilterQuality::Low,
-        flags: None,
-    }])
+    pictures(&[image(1, 1)])
+}
+
+/// A tile that draws each of `images` as large as it is.
+fn pictures(images: &[ImageData]) -> RasterJob {
+    let draw = |image: &ImageData| {
+        let size = image.decoded.unwrap_or(Size::new(64, 64));
+        PaintOp::DrawImage {
+            image: image.clone(),
+            src: None,
+            dst: RectF::from_size(size.to_f32()),
+            filter: FilterQuality::Low,
+            flags: None,
+        }
+    };
+    job(images.iter().map(draw).collect())
+}
+
+/// An image no pixel of which is as the one before.
+fn image(width: u32, height: u32) -> ImageData {
+    let pixels = (0..width * height).flat_map(|at| [at as u8, (at >> 8) as u8, 7, 255]);
+    ImageData::decoded(Size::new(width, height), pixels.collect())
+}
+
+/// What the GPU process has of the images it is sent, held to what it takes.
+#[derive(Default)]
+struct Kept {
+    images: BTreeMap<u64, (Size, Vec<u8>)>,
+    coming: Option<ImagePart>,
+    last: Option<u64>,
+    /// The most bytes there were at once.
+    most: usize,
+}
+
+impl Kept {
+    /// Does as `messages` say: how many regions of images came, and how many
+    /// batches.
+    fn take(&mut self, messages: Vec<GpuRasterMsg>) -> (usize, usize) {
+        let (mut regions, mut batches) = (0, 0);
+        for msg in messages {
+            assert_eq!(msg.check(), Ok(()));
+            match msg {
+                GpuRasterMsg::Begin | GpuRasterMsg::LetGo => *self = Self::default(),
+                GpuRasterMsg::LetGoOfImages(gone) => {
+                    assert!(!gone.is_empty());
+                    for image in gone {
+                        self.images.remove(&image).expect("one that is there");
+                    }
+                }
+                GpuRasterMsg::Images(ImagePixels { parts, pixels }) => {
+                    regions += 1;
+                    assert_eq!(pixels.len(), TILE_REGION_LEN);
+                    let mut at = 0;
+                    for part in parts {
+                        self.take_part(part, pixels.as_buffer(), &mut at);
+                    }
+                }
+                GpuRasterMsg::Draw(_) => {
+                    assert!(self.coming.is_none());
+                    batches += 1;
+                }
+            }
+        }
+        (regions, batches)
+    }
+
+    fn take_part(&mut self, part: ImagePart, pixels: &SharedBuffer, at: &mut usize) {
+        let ImagePart { image, size, rows } = part;
+        let left = match self.coming.take() {
+            Some(coming) => {
+                assert_eq!((coming.image, coming.size), (image, size));
+                assert_eq!(*at, 0, "it goes on in the next region");
+                coming.rows
+            }
+            None => {
+                assert!(self.last < Some(image));
+                self.last = Some(image);
+                self.images.insert(image, (size, Vec::new()));
+                size.height
+            }
+        };
+        let left = left.checked_sub(rows).expect("no more than it has");
+        self.coming = (left > 0).then_some(ImagePart { rows: left, ..part });
+        let mut row = vec![0; part.bytes().unwrap()];
+        assert!(pixels.copy_to(*at, &mut row));
+        *at += row.len();
+        self.images.get_mut(&image).unwrap().1.extend(row);
+        let bytes = self.images.values().map(|(_, pixels)| pixels.len()).sum();
+        self.most = self.most.max(bytes);
+    }
+
+    /// Its images are these, as they were decoded.
+    fn is(&self, images: &[&ImageData]) -> bool {
+        let decoded = |image: &&ImageData| (image.decoded.unwrap(), image.as_bytes().to_vec());
+        let mut left: Vec<_> = images.iter().map(decoded).collect();
+        let all = self.images.values().all(|image| {
+            let at = left.iter().position(|one| one == image);
+            at.map(|at| left.swap_remove(at)).is_some()
+        });
+        all && left.is_empty()
+    }
 }
 
 /// One that takes about a tenth of what a batch is ended at.
@@ -331,16 +453,12 @@ fn tiles_are_the_gpu_processs_while_it_says_so() {
     assert!(page.drawn(&[square(0)])[0].is_some());
     assert_eq!(page.sent.batches().len(), 1);
 
-    let unnamed = page
-        .gpu
-        .raster(None, &page.viz.images, &page.cache, &[square(0)]);
-    assert!(unnamed[0].is_none());
+    assert!(page.raster_for(None, &[square(0)])[0].is_none());
     assert!(page.sent.take().is_empty());
 
-    let mut browsers = GpuRaster::default();
-    assert!(!browsers.told(ON));
-    let its = browsers.raster(Some(SINK), &page.viz.images, &page.cache, &[square(0)]);
-    assert!(its[0].is_none());
+    page.gpu = GpuRaster::default();
+    assert!(!page.gpu.told(ON));
+    assert!(page.raster(&[square(0)])[0].is_none());
 }
 
 /// A batch has the tiles in their order, under the numbers of the images that
@@ -349,7 +467,7 @@ fn tiles_are_the_gpu_processs_while_it_says_so() {
 #[test]
 fn a_batch_is_what_its_tiles_are_recorded_as() {
     let mut page = Compositor::new();
-    let mut recorder = TileRecorder::new(&LIMITS);
+    let mut recorder = TileRecorder::new(&limits(0));
     let mut one = job(vec![PaintOp::DrawRect {
         rect: RectF::new(1.0, 2.0, 30.0, 40.0),
         flags: PaintFlags::fill(Color::BLACK),
@@ -395,7 +513,7 @@ fn what_only_the_cpu_draws_is_left_to_it() {
     assert_eq!(is_drawn, [true, false, false, true]);
     let batches = page.sent.batches();
     assert_eq!(batches.len(), 1);
-    let mut recorder = TileRecorder::new(&LIMITS);
+    let mut recorder = TileRecorder::new(&limits(0));
     let theirs = recorded(&mut recorder, &[&jobs[0], &jobs[3]]);
     assert_eq!(words(&batches[0]), theirs);
 
@@ -498,7 +616,7 @@ fn a_page_that_breaks_its_recorders_is_the_cpus() {
         assert_eq!(is_drawn, [false, false, true]);
         let batches = page.sent.batches();
         assert!(batches.len() == 1 && batches[0].first);
-        let theirs = recorded(&mut TileRecorder::new(&LIMITS), &[&jobs[2]]);
+        let theirs = recorded(&mut TileRecorder::new(&limits(0)), &[&jobs[2]]);
         assert_eq!(words(&batches[0]), theirs);
         page.gpu.let_go();
         assert!(page.sent.lets_go());
@@ -525,7 +643,131 @@ fn with_the_channel_over_nothing_is_drawn() {
         [Some(Rastered::Gone), None, Some(Rastered::Gone)]
     ));
     assert!(page.raster(&[square(0)])[0].is_none());
-    assert!(page.sent.take().is_empty() && page.viz.take_sent().is_empty());
+    assert!(page.sent.batches().is_empty() && page.viz.take_sent().is_empty());
+}
+
+/// The images that a batch's tiles draw go before it, whole, in as many regions
+/// as they fill; and only once, till nobody has them.
+#[test]
+fn images_go_before_the_tiles_that_draw_them() {
+    let mut page = Compositor::with_images(16 << 20);
+    let mut kept = Kept::default();
+    // Over a region, a few rows, and as many as one region has no names for.
+    let large = image(300, 400);
+    let small = image(20, 30);
+    let tiny: Vec<_> = (0..MAX_IMAGE_PARTS as u32).map(|_| image(1, 1)).collect();
+    let jobs = [
+        pictures(&[large.clone(), small.clone()]),
+        square(0),
+        pictures(&tiny),
+    ];
+    assert!(page.drawn(&jobs).iter().all(Option::is_some));
+    assert_eq!(kept.take(page.sent.take()), (3, 1));
+    let mut all: Vec<_> = tiny.iter().chain([&large, &small]).collect();
+    assert!(kept.is(&all));
+
+    assert!(page.drawn(&jobs).iter().all(Option::is_some));
+    assert_eq!(kept.take(page.sent.take()), (0, 1));
+
+    all.pop();
+    drop((jobs, all));
+    drop(tiny);
+    page.drawn(&[square(1), pictures(std::slice::from_ref(&small))]);
+    assert_eq!(kept.take(page.sent.take()), (0, 1));
+    assert!(kept.is(&[&large, &small]));
+
+    // Anew, it has none.
+    page.gpu.let_go();
+    page.drawn(&[pictures(std::slice::from_ref(&small))]);
+    assert_eq!(kept.take(page.sent.take()), (1, 1));
+    assert!(kept.is(&[&small]));
+}
+
+/// The images stay within what the GPU process said that it keeps: others go
+/// before those that take their place come, and a tile whose own don't fit is
+/// the CPU's.
+#[test]
+fn images_stay_within_what_the_gpu_process_keeps() {
+    let most = 2 * 100 * 100 * 4;
+    let mut page = Compositor::with_images(most);
+    let mut kept = Kept::default();
+    let images: Vec<_> = (0..3).map(|_| image(100, 100)).collect();
+    let picture = |at: usize| pictures(&images[at..=at]);
+    assert!(page.drawn(&[picture(0), picture(1)])[1].is_some());
+    kept.take(page.sent.take());
+    assert!(kept.is(&[&images[0], &images[1]]));
+
+    page.drawn(&[picture(1)]);
+    page.drawn(&[picture(2)]);
+    let sent = page.sent.take();
+    assert!(matches!(
+        sent[..],
+        [
+            GpuRasterMsg::Draw(_),
+            GpuRasterMsg::LetGoOfImages(_),
+            GpuRasterMsg::Images(_),
+            GpuRasterMsg::Draw(_),
+        ]
+    ));
+    kept.take(sent);
+    assert!(kept.is(&[&images[1], &images[2]]));
+
+    // No tile draws all three.
+    let drawn = page.drawn(&[picture(0), picture(1), picture(2), pictures(&images)]);
+    let is_drawn: Vec<_> = drawn.iter().map(Option::is_some).collect();
+    assert_eq!(is_drawn, [true, true, true, false]);
+    kept.take(page.sent.take());
+    assert_eq!(kept.most, most);
+}
+
+/// An image that is yet to be decoded is left out of its tile, which says so.
+#[test]
+fn an_image_left_out_of_a_tile_is_told_of() {
+    let mut page = Compositor::with_images(1 << 20);
+    let coming = large_test_png(1);
+    let jobs = [square(0), pictures(&[image(9, 9), coming.clone()])];
+    let options = PlaybackOptions {
+        skip_uncached_images: true,
+    };
+    let (images, cache) = (&page.viz.images, &page.cache);
+    let rastered = page.gpu.raster(Some(SINK), images, cache, &jobs, options);
+    let left_out = rastered.iter().map(|rastered| match rastered {
+        Some(Rastered::Pixels { skipped, .. }) => {
+            skipped.iter().map(|request| request.image.id).collect()
+        }
+        _ => panic!("drawn there"),
+    });
+    let left_out: Vec<Vec<_>> = left_out.collect();
+    assert_eq!(left_out, [vec![], vec![coming.id]]);
+    assert_eq!(Kept::default().take(page.sent.take()), (1, 1));
+
+    assert!(page.drawn(&jobs[1..])[0].is_some());
+    assert!(matches!(
+        page.sent.take()[..],
+        [GpuRasterMsg::Images(_), GpuRasterMsg::Draw(_)]
+    ));
+}
+
+/// Once something isn't sent, as the GPU process has gone, nothing is that
+/// builds on it, and the next batch begins anew.
+#[test]
+fn nothing_follows_what_the_gpu_process_wasnt_sent() {
+    let mut page = Compositor::with_images(100 * 100 * 4);
+    let picture = || pictures(&[image(100, 100)]);
+    // What begins, what lets go of the image before, an image, a batch.
+    for sent_before in 0..4 {
+        page.gpu.let_go();
+        if sent_before > 0 {
+            page.drawn(&[picture()]);
+        }
+        page.sent.take();
+        page.sent.sent_before_refused(sent_before.max(1) - 1);
+        assert!(page.drawn(&[picture()])[0].is_some(), "nowhere, but drawn");
+        assert_eq!(page.sent.take().len(), sent_before.max(1) - 1);
+        assert_eq!(page.sent.refused.load(Ordering::Relaxed), 0);
+        page.drawn(&[square(0)]);
+        assert!(page.sent.batches()[0].first);
+    }
 }
 
 /// Where a local root's frames go: the images each shows, or whether it asks for

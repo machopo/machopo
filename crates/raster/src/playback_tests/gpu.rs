@@ -715,7 +715,7 @@ fn an_image_that_isnt_one_is_left_out() {
 }
 
 /// While images may not be decoded, one that is on the GPU is drawn and
-/// another left out, and told of.
+/// another left out, and told of; and only that is to be decoded ahead.
 #[test]
 fn an_image_not_on_the_gpu_is_left_for_later() {
     let gpu = gpu();
@@ -745,7 +745,7 @@ fn an_image_not_on_the_gpu_is_left_for_later() {
             (request.image.id, &request.targets[..]),
             (image.id, &[target][..])
         );
-        assert!(!halves.recorder.has_image(&image, target));
+        assert!(!halves.recorder.images().has(&image, target));
         assert_eq!(halves.finish(&gpu, &[Size::new(32, 32)])[0], play_square());
 
         // Decoded, it is drawn; and then without being so.
@@ -754,12 +754,24 @@ fn an_image_not_on_the_gpu_is_left_for_later() {
         for _ in 0..2 {
             let skipped = halves.record_with(0, &list, &params, skip).unwrap();
             assert!(skipped.is_empty());
-            assert!(halves.recorder.has_image(&image, target));
+            assert!(halves.recorder.images().has(&image, target));
             drawn.push(halves.finish(&gpu, &[Size::new(32, 32)]).remove(0));
             halves.cache = RasterCache::default();
         }
         assert!(drawn[0] == drawn[1] && drawn[0] != play_square());
         assert_eq!(halves.cache.vello.image_count(), 0);
+
+        let (ops, cache) = (crate::ops_for(&list, &params), &halves.cache);
+        let all = |on_gpu| crate::collect_uncached_images(&list, &ops, &params, cache, on_gpu);
+        assert_eq!(all(None).len(), 1);
+        assert!(all(Some(&halves.recorder)).is_empty());
+        let frame = |frame, on_gpu| {
+            let wanted = [(image.id, frame)];
+            crate::collect_uncached_images_for_frames(&list, &ops, &params, cache, on_gpu, &wanted)
+        };
+        assert_eq!(frame(0, None).len(), 1);
+        assert!(frame(0, Some(&halves.recorder)).is_empty());
+        assert_eq!(frame(1, Some(&halves.recorder)).len(), 1);
     }
 }
 

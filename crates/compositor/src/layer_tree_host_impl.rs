@@ -2547,7 +2547,7 @@ impl LayerTreeHostImpl {
 
     /// Scans the visible viewport region of `state` without mutating
     /// `active_tree` or scroll offsets and returns deduplicated async-eligible
-    /// images not yet ready in `self.raster_cache`.
+    /// images not yet ready in `self.raster_cache`, nor in the GPU process.
     ///
     /// Layers whose display list and raster parameters match the existing tree
     /// and whose visible tiles are already resident reuse all visible tiles and
@@ -2556,6 +2556,7 @@ impl LayerTreeHostImpl {
     pub(crate) fn collect_uncached_visible_images(
         &self,
         state: &CommitState,
+        gpu: &GpuRaster,
     ) -> Vec<raster::ImageDecodeRequest> {
         if !state
             .layers
@@ -2701,6 +2702,7 @@ impl LayerTreeHostImpl {
                 &ops,
                 &params,
                 &self.raster_cache,
+                gpu.recorder(),
             );
             merge_decode_requests(&mut collected, &mut index_by_key, found);
             if collected.len() >= raster::MAX_COLLECTED_IMAGES {
@@ -2717,6 +2719,7 @@ impl LayerTreeHostImpl {
     pub(crate) fn collect_animated_prefetch_images(
         &self,
         wanted: &[(u64, u32)],
+        gpu: &GpuRaster,
     ) -> Vec<raster::ImageDecodeRequest> {
         if wanted.is_empty() {
             return Vec::new();
@@ -2793,6 +2796,7 @@ impl LayerTreeHostImpl {
                 &ops,
                 &params,
                 &self.raster_cache,
+                gpu.recorder(),
                 wanted,
             );
             merge_decode_requests(&mut collected, &mut index_by_key, found);
@@ -3265,6 +3269,7 @@ impl LayerTreeHostImpl {
                     &job.ops,
                     &job.params,
                     &self.raster_cache,
+                    gpu.recorder(),
                 )
                 .into_iter()
                 .filter(|req| !attempted.contains(&(req.image.id, req.image.frame_index)));
@@ -3340,7 +3345,10 @@ impl LayerTreeHostImpl {
         };
         // What the GPU process draws of them, and here what is left.
         let sink = self.frame_sink.frame_sink_id();
-        let drawn = gpu.raster(sink, images, cache, &jobs);
+        let options = raster::PlaybackOptions {
+            skip_uncached_images,
+        };
+        let drawn = gpu.raster(sink, images, cache, &jobs, options);
         let left = drawn.iter().filter(|drawn| drawn.is_none()).count();
         prepared.on_gpu = drawn.len().saturating_sub(left);
         let raster = |(job, drawn): (&RasterJob, Option<Rastered>)| {

@@ -17,8 +17,7 @@ use vello_gpu::{
 use crate::context::Context;
 use crate::gpu_images::{GpuImages, ImageChanges, NoRoom};
 use crate::{
-    CpuOnly, ImageDecodeRequest, MipmapTarget, PlaybackOptions, PlaybackParams, RasterCache,
-    vello_backend,
+    CpuOnly, ImageDecodeRequest, PlaybackOptions, PlaybackParams, RasterCache, vello_backend,
 };
 
 /// What the GPU process has of a renderer process's from one batch to the
@@ -199,10 +198,10 @@ impl TileRecorder {
         self.recorder.size()
     }
 
-    /// Whether the GPU process has, or is to be sent with this batch, what
-    /// `target` takes of `image`: it isn't decoded to be drawn.
-    pub fn has_image(&self, image: &gfx::ImageData, target: MipmapTarget) -> bool {
-        self.on_gpu.images.has(image, target)
+    /// The images that the GPU process has, or is to be sent with this batch:
+    /// they aren't decoded to be drawn.
+    pub(crate) fn images(&self) -> &GpuImages {
+        &self.on_gpu.images
     }
 
     /// Records `ops` of `list` as `params` say, as the batch's `target`th

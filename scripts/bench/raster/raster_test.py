@@ -214,6 +214,7 @@ class ReadingTests(unittest.TestCase):
                                    "SharedImage::Write": {"count": 2, "total_ms": 0.6, "max_ms": 0.4},
                                    "SharedImage::StageTexture": {"count": 1, "total_ms": 0.1, "max_ms": 0.1},
                                    "SharedImage::Submit": {"count": 2, "total_ms": 0.4, "max_ms": 0.3},
+                                   "GpuRaster::Images": {"count": 1, "total_ms": 0.4, "max_ms": 0.4},
                                    "GpuRaster::Draw": {"count": 2, "total_ms": 1.6, "max_ms": 0.9},
                                    "CrGpuMain::DrawFrame": {"count": 4, "total_ms": 3.0, "max_ms": 1.0}},
                        "frames": {"to_viz": {"count": 4, "median_ms": 0.05, "p95_ms": 0.2, "max_ms": 0.2},
@@ -265,8 +266,9 @@ class ReadingTests(unittest.TestCase):
         self.assertNotIn("From recordings", text)
         self.assertIn("the default raster threads, --gpu-raster=any;", on_gpu)
         # Where the CPU time is told.
-        # `PrepareTiles` (10.0), the uploads (0.6 and 0.4) and what is drawn there (1.6).
-        self.assertIn("| page | scroll | 12.6 | 1575 | 1.6 | 3 | 5.5 | 2.25 | 7.0 | 3.0 |", text)
+        # `PrepareTiles` (10.0), the uploads (0.6 and 0.4), and there the images (0.4)
+        # and what is drawn with them (1.6).
+        self.assertIn("| page | scroll | 13.0 | 1625 | 1.6 | 3 | 5.5 | 2.25 | 7.0 | 3.0 |", text)
         self.assertIn("| page | resize | 0.0 |  | 0 | 0 | 0.0 | 0.0 | 0.0 | 0.0 |", text)
         self.assertNotIn("CPU time in the phase", untold)
         # The parts of the raster, of `PrepareTiles`; the tiles, of those rastered.
