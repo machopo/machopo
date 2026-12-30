@@ -26,7 +26,11 @@
 | 　4b 只重畫 tile 裡有變的部分 | ✅ | 2026-12-30 |
 | 　4c 剩下的畫法：重複貼的漸層和 SVG 背景、有空隙的圖案；確認點陣的字（2b 起就由 GPU 畫） | ✅ | 2026-12-30 |
 | 　4d 重量和整段驗收 | ✅ | 2026-12-30 |
-| 5 三個平台 | ⬜ | |
+| 5 三個平台 | 🚧 | |
+| 　5a Linux：GPU 的記憶體、耗電 | ⬜ | |
+| 　5b macOS：照「第 5 段」的清單 | ⬜ | |
+| 　5c Windows：照「第 5 段」的清單 | ⬜ | |
+| 　5d 預設打開，整份驗收 | ⬜ | |
 
 ## 驗收
 
@@ -342,9 +346,31 @@
 整個第 4 段的檢查：
 
 - `cargo test --workspace` 11,805 個過。第一次有一個失敗：`browser` 的 `made_messages_have_tiles_drawn` 用亂數湊訊息，4c 的訊息多了圖片的欄位，1,000 次湊不出「合格、但 sink 不是它的」那一種；改成 10,000 次。4c 時只跑了 fuzz，沒跑到這個測試。
-- `test.py reftest` 170 個都過。暫時把 GPU raster 打開再跑一次，166 個過：第 3 段的那 3 個，加上 `f1-iframe-box` 的 14 個像素差 1，都是最後一位的四捨五入。預設打開時（第 5 段）要處理這 4 個的容許範圍。
+- `test.py reftest` 170 個都過。暫時把 GPU raster 打開再跑一次，166 個過：第 3 段的那 3 個，加上 `f1-iframe-box` 的 14 個像素差 1，都是最後一位的四捨五入。這 4 個不是每次都差：之後重複跑 8 次，每次是其中的 2 到 4 個。為什麼有時候過還沒有查，要拿 reftest 用 GPU 的路跑之前（第 5 段待決定的那一條）先查清楚。
 - `test.py scenarios --window` 用預設的和打開 GPU raster 的各跑一次，都是 130 個裡過 128 個，沒過的是第 2 段就查過、和這份無關的那 2 個。
 - `test.py boundary` 整套 84 個情境都和預期的一樣，`--explore 20` 的 20 個新 seed 都過。
 - clippy、`cargo fmt --check`、`sanity.py` 的八項、`protocol_overview.py --check` 都過。
 
-**第 5 段在 Windows 上要看的**：shader 的 thread 沒有第一條 thread 的 token，而且 GPU process 進 sandbox 時它正在編。Linux 上沒有問題（seccomp 一次套到所有的 thread），2d 在真的 GPU process 裡確認過。
+### 第 5 段：三個平台
+
+2026-12-30 把 branch 接到 `main` 的 `53f5667ba`，讓 macOS 和 Windows 可以開始。接上之後在 Linux 上重跑了整套：`cargo test --workspace` 12,152 個過；reftest 170 個、headless 的情境 184 個都過；打開 GPU raster 的視窗情境 135 個裡過 134 個（沒過的是原本就有問題的 `backgrounds`）；`raster`、`viz`、`shell` 的 GPU 測試在 lavapipe 上都過；`test.py boundary` 84 個和 `--explore 20` 都和預期一樣；`browser fuzz` 五個各 2 分鐘沒有找到東西；clippy 和靜態檢查都過。`bench.py raster` 的第四張表原本只有 Linux 印得出來，改成每個平台都有，讀不到的 CPU 時間留空。
+
+在另外兩台上做下面這些，結果寫在這一節，各平台一段。
+
+**怎麼打開**：`machopo --gpu-raster=gpu`。log 有一行 `viz: the shaders that draw tiles are compiled` 就是可以用了；`viz: no tiles are drawn on the GPU` 是沒有能用的 GPU。測試的工具沒有這個開關，要跑「打開的」時，暫時把 `crates/shell/src/main.rs` 的預設值和 `crates/shell/src/lib.rs` 的 `gpu_raster: GpuRasterDrivers::Off` 改成 `GpuRasterDrivers::Gpu`，跑完改回來，不要 commit。
+
+1. **畫得對不對**
+   - 在真的顯示卡上：`cargo test -p raster gpu`、`cargo test -p viz -- gpu_raster tiles::`、`cargo test -p shell --test it gpu_raster`。`raster` 的那一個把每一種畫法都和 CPU 的比。
+   - `test.py reftest` 和 `test.py scenarios --window`，預設的和打開的各一次。Linux 上打開時，reftest 有 2 到 4 個只差四捨五入，每次不一樣（第 4 段的檢查）；別的平台不一樣的話，把是哪幾個、差多少寫下來。
+   - 打開之後用手看：捲動、拖著邊改視窗大小、縮放、換分頁、最小化再打開、睡眠再醒來；字清不清楚，有沒有閃或留著舊的內容。
+2. **有沒有變快**，插著電、機器空著時量：
+   - 先跑 `python3 scripts/bench/raster/raster_test.py`，工具自己要過。
+   - 真實網站的錄檔不在 repo 裡：從 Linux 的那台複製 `../third_party/recorded_pages/`，或用 `bench.py raster --record` 自己錄一份。數字只和同一台、同一份錄檔的比。
+   - `python3 scripts/bench.py raster --runs 2 --gpu-raster off --name 5-off-1`，再換成 `gpu`、`5-gpu-1`，然後兩種各再一輪。比第四張表的「Tiles, ms」：兩個 process 合計的。CPU 時間那幾欄只有 Linux 有。
+   - **tile 的大小**：把 `protocol::gpu_raster::MAX_TILE_SIZE` 改成 1024×512 和 4096×512 各量一次（`details.md` 的「tile 的大小」有 Linux 的）。要差到比兩輪之間的差距大，才值得提。
+3. **啟動**：真的視窗載入本機一頁文字，`off` 和 `gpu` 交錯各開 40 次，從啟動程式到第一個畫面畫完（`details.md` 的「啟動」）。
+4. **GPU 的記憶體**：開錄下來的 Stripe 和 CNN，捲到底，`off` 和 `gpu` 各看一次 GPU process 用了多少。
+5. **耗電**（只有 MacBook）：用電池，同一頁一直慢慢捲 5 分鐘，兩種各一次，比平均的瓦數。
+6. **Windows 另外要看的**：編 shader 的 thread 沒有第一條 thread 的 token，而且 GPU process 進 sandbox 時它正在編。看 shader 有沒有每次都編好，第一個畫面有沒有卡住。Linux 上沒有問題（seccomp 一次套到所有的 thread），第 2 段在真的 GPU process 裡確認過。
+
+找到的錯和修法也寫在這一節，一件事分開一個改動；要改 Vello 的 fork、或作法有得選的，先列選項問過再做。
