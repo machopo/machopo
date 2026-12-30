@@ -2622,6 +2622,54 @@
         });
       })();
     </script>
+    <style>
+      #details-demo details, #demo-until-found {
+        margin: 4px 0;
+        padding: 4px 8px;
+        border: 1px solid #dadce0;
+        border-radius: 4px;
+      }
+      #demo-slide::details-content {
+        height: 0;
+        overflow: hidden;
+        transition: height 200ms, content-visibility 200ms allow-discrete;
+      }
+      #demo-slide[open]::details-content {
+        height: 40px;
+      }
+    </style>
+    <div class="script form-demo" id="details-demo">
+      <p>Disclosure: a click on a <code>&lt;summary&gt;</code>, or Enter or Space on it, opens
+         and closes its <code>&lt;details&gt;</code>. The first two have the same
+         <code>name</code>: opening one closes the other. The third slides open (its
+         <code>::details-content</code>'s height transitions). Following a link to something
+         in one that is closed opens it first, and shows what is
+         <code>hidden="until-found"</code>, which keeps an empty box till then.</p>
+      <details id="demo-first" name="demo-faq" open><summary>First</summary>One answer.</details>
+      <details id="demo-second" name="demo-faq"><summary>Second</summary>Another answer,
+        with <span id="demo-inside">something to go to</span>.</details>
+      <details id="demo-slide"><summary>Slides</summary>It takes 200 ms.</details>
+      <div id="demo-until-found" hidden="until-found">This was hidden until found.</div>
+      <p><a id="demo-to-inside" href="#demo-inside">Go into the second</a>
+         <a id="demo-to-hidden" href="#demo-until-found">Go to what is hidden</a>
+         <span id="details-note">Open: First.</span></p>
+    </div>
+    <script>
+      (() => {
+        const demo = document.getElementById("details-demo");
+        const hidden = document.getElementById("demo-until-found");
+        const note = document.getElementById("details-note");
+        const update = () => {
+          const open = [...demo.querySelectorAll("details[open] > summary")];
+          const names = open.map((summary) => summary.textContent).join(", ") || "none";
+          note.textContent = `Open: ${names}.` + (hidden.hidden ? "" : " Found what was hidden.");
+        };
+        // `toggle` doesn't bubble.
+        demo.addEventListener("toggle", update, true);
+        // Before it is shown.
+        hidden.addEventListener("beforematch", () => setTimeout(update));
+      })();
+    </script>
     <div class="script form-demo" id="text-editing-demo">
       <p>Text control editing: <code>&lt;input type="email"&gt;</code> and
          <code>&lt;input type="number"&gt;</code> (including <code>validity.badInput</code>

@@ -1354,7 +1354,6 @@ css/CSS2/normal-flow/video-controls-hit-test-order.html
 css/CSS2/normal-flow/video-controls-paint-order.html
 css/CSS2/normal-flow/video-paint-order.html
 css/css-break/table/repeated-section/special-elements-crash.html
-css/css-contain/content-visibility/content-visibility-video.html
 css/css-flexbox/fixedpos-video-in-abspos-quirk-crash.html
 css/css-flexbox/flexbox-basic-video-horiz-001.xhtml
 css/css-flexbox/flexbox-basic-video-vert-001.xhtml
@@ -2968,8 +2967,6 @@ css/selectors/selector-required-type-change-002.html
 
 # `:target`: the element a navigation to a fragment names, kept when it is
 # taken out or adopted and back.
-html/browsers/browsing-the-web/scroll-to-fragid/target-pseudo-after-adoption.html
-html/browsers/browsing-the-web/scroll-to-fragid/target-pseudo-after-reinsertion.html
 
 # The `console` namespace (its output is stderr's, which no test reads).
 console/
@@ -3504,7 +3501,6 @@ css/css-color-hdr/interpolation.html
 css/css-color/animation/color-composition.html
 css/css-color/animation/color-interpolation.html
 css/css-color/animation/opacity-interpolation.html
-css/css-contain/content-visibility/content-visibility-interpolation.html
 css/css-display/animations/display-interpolation-none.html
 css/css-display/animations/display-interpolation.html
 css/css-flexbox/animation/discrete-no-interpolation.html
@@ -7068,7 +7064,6 @@ css/css-backgrounds/background-clip/clip-text-text-emphasis.html
 css/css-backgrounds/background-clip/clip-text-transform.html
 css/css-backgrounds/background-gradient-interpolation-002.html
 css/css-backgrounds/background-gradient-interpolation-003.html
-css/css-contain/content-visibility/content-visibility-background-clip-crash.html
 css/css-tables/crashtests/webkit-background-clip-on-row-crash.html
 css/css-text-decor/text-decoration-color.html
 css/css-text/text-stroke-width-subpixel.html
@@ -9681,7 +9676,6 @@ css/css-multicol/file-control-crash.html
 css/css-multicol/multicol-dynamic-add-003.html
 css/css-position/position-absolute-with-negative-sized-imcb.html
 css/css-pseudo/first-letter-bidi-pre-crash.html
-html/rendering/the-details-element/details-display-type-001.html
 html/semantics/forms/the-input-element/range-intrinsic-size.html
 pointerevents/compat/pointerevent_touch-action-verification.html
 pointerevents/inheritance.html
@@ -9692,3 +9686,10 @@ pointerevents/pointerevent_touch-action-illegal.html
 pointerevents/pointerevent_touch-action-keyboard.html
 pointerevents/pointerevent_touch-action-mouse.html
 pointerevents/pointerevent_touch-action-verification.html
+css/css-contain/content-visibility/
+html/browsers/browsing-the-web/scroll-to-fragid/
+html/editing/the-hidden-attribute/
+html/rendering/non-replaced-elements/hidden-elements.html
+html/rendering/the-details-element/
+html/semantics/interactive-elements/the-details-element/
+html/semantics/interactive-elements/the-summary-element/

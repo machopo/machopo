@@ -205,7 +205,7 @@
   - marker 的圖和內容之間隔 7 CSS px；Chrome 的 7 不乘 device scale factor，2x 時是 3.5 CSS px，兩邊的圖差半個間隔。
   - outside marker 的圖比第一行高時，把第一行往下推；第一行旁邊的 float 不跟著動，內容是 block、flex 這類盒子而不是行的 list item 也不推（Chrome 兩種都推）。
   - 讀回的 `list-style` 省略初始值（Chrome 三個都列出）。
-  - disc、circle、square 畫成 `• `、`◦ `、`▪ ` 這幾個字（從 fallback 的字型）；Chrome 畫成照字型大小算的圖形（Blink 的 `ListMarkerPainter::PaintSymbol`），大小和位置差一點。
+  - disc、circle、square、disclosure-open、disclosure-closed 畫成 `• `、`◦ `、`▪ `、`▾ `、`▸ ` 這幾個字（從 fallback 的字型，那一行可能跟著變高）；Chrome 畫成照字型大小算的圖形（Blink 的 `TextFragmentPainter::PaintSymbol`）。圓點和方塊的大小和位置差一點；`<summary>` 的三角形小很多，`direction: rtl` 時收合的還是朝右（Chrome 朝左）。
   - outside marker 放在 list item 第一行的開頭之前（照 float 移，不照 `text-align`）；list item 沒有行時放在 content box 的開頭，旁邊有 float 時 Chrome 放在 float 之後。
   - `::before`、`::after` 是 `display: list-item` 時沒有自己的 marker（`::before::marker`），也不算 `list-item` 的 increment。
   - `::marker` 只套用 css-pseudo 4 列的 property（字型、`color`、`content`、`white-space`、文字的 property），counter 的 property 不套用；沒有 `unicode-bidi`（UA stylesheet 的那一條）。內側的 marker 自己佔一行時（空的 `<li>`），結尾的空白不收掉，底線因此多畫一個空白寬（Chrome 收掉；WPT 的 `css-pseudo/marker-text-decoration-skip-ink.html`，預期失敗）。

@@ -9,7 +9,7 @@
 | 1a. `<details>` 和 `<summary>`：元素、開關、`name`、`::details-content` | ✅ | 2026-12-31 |
 | 1b. `content-visibility: hidden`，收合的內容藏起來 | ✅ | 2026-12-31 |
 | 1c. `hidden=until-found`、`beforematch`，跳到收合的內容 | ✅ | 2026-12-31 |
-| 1d. WPT 的清單、情境、`about:demo`，整段的檢查 | ⬜ | |
+| 1d. WPT 的清單、情境、`about:demo`，整段的檢查 | ✅ | 2026-12-31 |
 | 2. `<fieldset>` 和 `<legend>` | ⬜ | |
 | 3. `<progress>` 和 `<meter>` | ⬜ | |
 | 4. 載入失敗的圖片 | ⬜ | |
@@ -30,6 +30,8 @@
 | 1c：打開的順序、`beforematch`、中途被 script 改掉、shadow tree、回到同一份文件的項目 | `cargo test -p dom_js --test it reveal::` |
 | 1c：網址帶 fragment 打開、點連結、iframe、`popstate` 和捲動的先後、`hidden` 的樣式 | `cargo test -p shell --test it`（`details::`、`documents::`） |
 | 1c：上一頁回到別的文件，照原本的位置，不打開 | `cargo test -p shell --test it history::` |
+| 1d：在 `about:demo` 開關、同名的、鍵盤、滑開、點連結打開 | `python3 scripts/test.py scenarios details` |
+| 1d：WPT 的六個目錄和 `hidden-elements.html` | `python3 scripts/test.py wpt css/css-contain/content-visibility html/browsers/browsing-the-web/scroll-to-fragid html/editing/the-hidden-attribute html/rendering/non-replaced-elements/hidden-elements.html html/rendering/the-details-element html/semantics/interactive-elements/the-details-element html/semantics/interactive-elements/the-summary-element` |
 
 ## 做過的檢查
 
@@ -104,3 +106,11 @@
 一個地方刻意和 Chrome 不同：上一頁回到**同一份文件**裡、有存捲動位置的項目時，machopo 只捲回原位，不打開收合的內容。Chrome 第一次會打開，之後不會：它的捲動是等下一次排版才還原，那時還不知道有位置可以還原。規範寫的是還原了位置就不處理 fragment。
 
 **mutation test**（`mutants-1c.toml`）：第一輪 34 條抓到 30 條。漏掉的 4 條都是測試不夠，補上了：打開的路上有一個本來就開著的 `<details>`；上一頁回到別的文件時不打開，也還有 `:target`；回到同一份文件裡沒有存位置的項目時捲到 fragment。補完之後 34 條都抓到。
+
+### 1d（2026-12-31，同一台）
+
+- **WPT 的清單**：加上六個目錄和 `hidden-elements.html`，共 349 個測試，都符合預期。其中 9 個不跑（等的是 machopo 沒有的東西，會等到逾時），沒過的逐個在 `.ini` 寫了原因。原本單獨列的 6 個檔案併進目錄。
+- **情境**：新的 `details`，兩種快捷鍵都過，真的視窗（`--window`，GNOME Wayland）也過。
+- **整段的檢查**：`cargo test --workspace` 通過（12074 個，13 個 ignored），`cargo fmt --check`、clippy（`--workspace --all-targets`）、八項 `sanity.py`、`protocol_overview.py --check` 通過。
+
+**看截圖時發現的**：`<summary>` 的三角形是從 fallback 的字型拿的字，比 Chrome 的小很多，`rtl` 時方向也不對。做法列在 README 的「待決定」。

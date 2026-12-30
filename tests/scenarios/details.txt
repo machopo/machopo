@@ -1,0 +1,33 @@
+# about:demo's `<details>`: a click on a summary opens one and closes the
+# other of its name, Space and Enter on the focused summary close and open
+# it, one whose content's height transitions slides open, and following a
+# link into a closed one, or to what is `hidden="until-found"`, opens it (the
+# screenshots show the triangles, and the empty box of what is hidden).
+window size=800x600
+navigate about:demo
+wait-loaded
+scroll-to #details-demo
+capture first
+screenshot first
+click #demo-second summary
+wait-text #details-note "Open: Second."
+expect-differs first #demo-first
+expect-differs first #demo-second
+key Space
+wait-text #details-note "Open: none."
+screenshot closed
+key Enter
+wait-text #details-note "Open: Second."
+click #demo-first summary
+wait-text #details-note "Open: First."
+capture before-slide
+click #demo-slide summary
+wait-text #details-note "Open: First, Slides."
+expect-differs before-slide #demo-slide
+capture before-link
+click #demo-to-inside
+wait-text #details-note "Open: Second, Slides."
+click #demo-to-hidden
+wait-text #details-note "Open: Second, Slides. Found what was hidden."
+expect-differs before-link #demo-until-found
+screenshot found
