@@ -14,6 +14,7 @@ mod background_attachment;
 mod border_image;
 mod child_frames;
 mod cull;
+mod fieldset;
 mod generated_images;
 mod geometry;
 mod hit_test;

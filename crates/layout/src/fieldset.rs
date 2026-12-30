@@ -16,7 +16,7 @@
 use std::sync::Arc;
 
 use computed_style::{ComputedStyle, Contain, Display, LengthPercentageOrAuto, Sides};
-use gfx::{PointF, SizeF};
+use gfx::{PointF, RectF, SizeF};
 use taffy::{
     AlignItemsKeyword, AvailableSpace, LayoutInput, LayoutOutput, OofCandidates,
     OofPositioningArea, RequestedAxis, ResolveOrZero, RunMode, SizingMode, compute_leaf_layout,
@@ -27,8 +27,9 @@ use crate::logical::{
     BoxStrut, LogicalOffset, LogicalSize, PhysicalSide, WritingModeConverter, start_sides,
 };
 use crate::{
-    BoxRole, BoxTree, Child, ContentContext, LayoutBox, LayoutDriver, applied_containment,
-    content_box_inset, definite_height, physical_sides, physical_size, table, taffy_direction,
+    BoxRole, BoxTree, Child, ContentContext, LayoutBox, LayoutDriver, LegendOnBorder,
+    applied_containment, content_box_inset, definite_height, physical_sides, physical_size, table,
+    taffy_direction,
 };
 
 /// The style a fieldset's box goes by: whatever its `display`, a flow root or
@@ -168,6 +169,9 @@ struct LegendBlockPlace {
     /// How far its margin box goes past the fieldset's border, which is how
     /// far down the rest of the contents start.
     past_border: f32,
+    /// How far down the border is painted: where the legend is over its
+    /// middle, within the room the legend takes.
+    border_start: f32,
 }
 
 /// Where a legend whose border box is `size` high goes over a fieldset's
@@ -178,11 +182,13 @@ struct LegendBlockPlace {
 /// start.
 fn place_legend_block(border: f32, size: f32, margin: BoxStrut) -> LegendBlockPlace {
     let centred = (border - size) / 2.0;
+    let past_border = (margin.block_start + size + margin.block_end - border).max(0.0);
     LegendBlockPlace {
         offset: centred
             .min(border - margin.block_end - size)
             .max(margin.block_start),
-        past_border: (margin.block_start + size + margin.block_end - border).max(0.0),
+        past_border,
+        border_start: (margin.block_start - centred).min(past_border).max(0.0),
     }
 }
 
@@ -211,6 +217,8 @@ pub(crate) struct PlacedLegend {
     relative: PointF,
     /// [`LegendBlockPlace::past_border`].
     past_border: f32,
+    /// [`LegendBlockPlace::border_start`].
+    border_start: f32,
 }
 
 /// Fieldsets' layout, for each way the tree is laid out.
@@ -452,6 +460,7 @@ pub(crate) trait FieldsetCompute: LayoutDriver + Sized {
             edge,
             relative: relative_offset(&b.style, fieldset.width, fieldset.height),
             past_border: place.past_border,
+            border_start: place.border_start,
         }
     }
 }
@@ -485,6 +494,15 @@ impl BoxTree {
         self.place(parts.legend, legend_at, size, &legend.edge);
 
         let border = fieldset.border;
+        self.boxes[index].legend_on_border = Some(Arc::new(LegendOnBorder {
+            border_start: legend.border_start,
+            cutout: RectF::new(
+                at.x,
+                0.0,
+                legend.size.width,
+                border.top + legend.past_border,
+            ),
+        }));
         let start = BoxStrut::from_physical(physical_sides(border), writing_direction);
         let at = converter.to_physical_offset(
             LogicalOffset::new(start.inline_start, start.block_start + legend.past_border),

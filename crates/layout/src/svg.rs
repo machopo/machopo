@@ -525,6 +525,7 @@ pub fn svg_image_fragment(
         border_collapsed: false,
         background_inside_border: false,
         collapsed_borders: None,
+        legend_on_border: None,
         control_state: None,
         is_inner_editor: false,
     };
@@ -574,6 +575,7 @@ pub fn svg_image_fragment(
         border_collapsed: false,
         background_inside_border: false,
         collapsed_borders: None,
+        legend_on_border: None,
         control_state: None,
         is_inner_editor: false,
     };

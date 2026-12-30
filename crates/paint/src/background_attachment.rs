@@ -128,7 +128,8 @@ pub(crate) fn canvas_source(layout_view: &BoxFragment) -> Option<(&BoxFragment, 
 }
 
 /// The box `fragment`'s own background, border and shadows go around, its
-/// border box at `offset`: a table's around its grid, not its captions.
+/// border box at `offset`: a table's around its grid, not its captions, and a
+/// fieldset's from where its legend is over the middle of its border.
 pub(crate) fn own_geometry(fragment: &BoxFragment, offset: PointF) -> BoxGeometry {
     let mut rect = RectF::new(
         offset.x,
@@ -140,14 +141,19 @@ pub(crate) fn own_geometry(fragment: &BoxFragment, offset: PointF) -> BoxGeometr
         let grid = table_grid(fragment);
         rect = RectF::new(rect.x + grid.x, rect.y + grid.y, grid.width, grid.height);
     }
+    if let Some(legend) = &fragment.legend_on_border {
+        rect.y += legend.border_start;
+        rect.height -= legend.border_start;
+    }
     BoxGeometry {
         border_box: rect,
         border: fragment.border,
         padding: fragment.padding,
         radii: border_radii(&fragment.style, rect.size()),
         // Collapsed, its table draws its border, and where another's
-        // wins, not as its style says.
-        has_own_border: !fragment.border_collapsed,
+        // wins, not as its style says; and a legend leaves a gap in it, where
+        // the background shows.
+        has_own_border: !fragment.border_collapsed && fragment.legend_on_border.is_none(),
     }
 }
 

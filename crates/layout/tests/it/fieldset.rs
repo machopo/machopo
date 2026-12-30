@@ -635,6 +635,45 @@ fn a_change_reaches_the_box_with_the_contents() {
 }
 
 #[test]
+fn the_border_goes_by_the_legend_it_has() {
+    let mut page = page("<fieldset id=f><p></p><legend id=l></legend></fieldset>");
+    let on_border = |laid: &Laid| {
+        let legend = laid.fragment("f").legend_on_border.as_deref();
+        legend.map(|legend| (legend.border_start, legend.cutout))
+    };
+    let usual = Some((8.0, r(14.0, 0.0, 60.0, 20.0)));
+    assert_eq!(on_border(&page.lay_out()), usual);
+    let laid = set(&mut page, "l", "style", "margin: 3px 5px 1px");
+    assert_eq!(on_border(&laid), Some((11.0, r(19.0, 0.0, 60.0, 24.0))));
+    // Its middle is the border's as far as its margins let it.
+    let laid = set(&mut page, "l", "style", "margin-top: -15px; height: 40px");
+    assert_eq!(on_border(&laid), Some((3.0, r(14.0, 0.0, 60.0, 25.0))));
+    let laid = set(&mut page, "l", "style", "margin-top: -30px");
+    assert_eq!(on_border(&laid), Some((0.0, r(14.0, 0.0, 60.0, 4.0))));
+    let laid = set(
+        &mut page,
+        "l",
+        "style",
+        "position: relative; left: 5px; top: 5px",
+    );
+    assert_eq!(on_border(&laid), usual);
+    assert_eq!(
+        on_border(&set(&mut page, "l", "style", "float: left")),
+        None
+    );
+    assert_eq!(on_border(&set(&mut page, "l", "style", "")), usual);
+    // One the border has room for, below its middle, doesn't move it.
+    set(&mut page, "l", "style", "margin-top: 15px; height: 10px");
+    let laid = set(&mut page, "f", "style", "border-top-width: 30px");
+    assert_eq!(on_border(&laid), Some((0.0, r(14.0, 0.0, 60.0, 30.0))));
+    set(&mut page, "l", "style", "");
+    // One that is skipped isn't on it.
+    let laid = set(&mut page, "f", "style", "content-visibility: hidden");
+    assert_eq!(on_border(&laid), None);
+    assert_eq!(on_border(&set(&mut page, "f", "style", "")), usual);
+}
+
+#[test]
 fn a_fieldset_becomes_inline_and_a_block_again() {
     let mut page = page(
         "<div>x<fieldset id=f style='display: block'><legend></legend><p></p></fieldset>y</div>",

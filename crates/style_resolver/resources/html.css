@@ -13,7 +13,6 @@
  * - `th`'s and `caption`'s `text-align` is `center`: Chrome's
  *   `-internal-center` and `-webkit-center` also center block children.
  * - No quirks-mode rules (a table's font and `white-space` not inherited).
- * - `fieldset` gets no border: its `legend` isn't laid out on it.
  * - Form controls: Chrome's `light-dark()` colors are their light ones;
  *   no `text-shadow` or `writing-mode`; an `<input>` has no
  *   `overflow: clip` (machopo computes it to `hidden`, a scroll container).
@@ -423,6 +422,7 @@ fieldset {
   margin-inline-start: 2px;
   margin-inline-end: 2px;
   padding: 0.35em 0.75em 0.625em;
+  border: groove 2px ThreeDFace;
   min-inline-size: min-content;
 }
 

@@ -3340,7 +3340,15 @@ impl Painter<'_> {
                     border: fragment.border,
                     sides: Sides::all(true),
                 };
+                let start = self.artifact.items.len();
                 self.border(node, style, &area, geometry.radii, state);
+                if let Some(legend) = &fragment.legend_on_border {
+                    let cutout = legend
+                        .cutout
+                        .offset(properties.offset.x, properties.offset.y);
+                    let cutout = snap(cutout, self.pre.device_scale_factor);
+                    cut_from_top(&mut self.artifact.items[start..], cutout);
+                }
             }
             // What of a native look is drawn over them.
             for op in theme::decorations(fragment, rect, self.pre.device_scale_factor)
@@ -6589,6 +6597,39 @@ fn caret_place(fragment: &BoxFragment, at: CaretPosition) -> Option<(f32, f32, f
                 color.unwrap_or_else(|| resolve_color(style)),
             ))
         }
+    }
+}
+
+/// Has `items`, a fieldset's border, drawn outside `cutout`, where its legend
+/// is, and what is above it (Blink's `FieldsetPainter`, which clips it out).
+fn cut_from_top(items: &mut [DisplayItem], cutout: RectF) {
+    if cutout.is_empty() {
+        return;
+    }
+    for item in items {
+        // Past what it draws on each side, for that to end where it does.
+        let around = item.visual_rect.union(&cutout).inset(-1.0);
+        let (left, top, right, bottom) = (around.x, around.y, around.right(), around.bottom());
+        let op = std::mem::replace(
+            &mut item.op,
+            PaintOp::DrawRect {
+                rect: RectF::default(),
+                flags: PaintFlags::fill(Color::TRANSPARENT),
+            },
+        );
+        item.op = PaintOp::DrawClipped {
+            polygon: Arc::from([
+                PointF::new(left, top),
+                PointF::new(cutout.x, top),
+                PointF::new(cutout.x, cutout.bottom()),
+                PointF::new(cutout.right(), cutout.bottom()),
+                PointF::new(cutout.right(), top),
+                PointF::new(right, top),
+                PointF::new(right, bottom),
+                PointF::new(left, bottom),
+            ]),
+            op: Box::new(op),
+        };
     }
 }
 

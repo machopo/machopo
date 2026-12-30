@@ -1,0 +1,144 @@
+# 第 2b 步：`<fieldset>` 的邊框和標題的缺口。
+timeout = 600
+
+[[mutant]]
+name = "the border starts at the top"
+file = "crates/layout/src/fieldset.rs"
+from = '''            border_start: place.border_start,'''
+to = '''            border_start: 0.0,'''
+test = ["cargo", "test", "-q", "-p", "layout", "--test", "it", "--", "fieldset::"]
+
+[[mutant]]
+name = "the border starts lower than there is room for"
+file = "crates/layout/src/fieldset.rs"
+from = '''        border_start: (margin.block_start - centred).min(past_border).max(0.0),'''
+to = '''        border_start: (margin.block_start - centred).max(0.0),'''
+test = ["cargo", "test", "-q", "-p", "layout", "--test", "it", "--", "fieldset::"]
+
+[[mutant]]
+name = "the border starts above the box"
+file = "crates/layout/src/fieldset.rs"
+from = '''        border_start: (margin.block_start - centred).min(past_border).max(0.0),'''
+to = '''        border_start: (margin.block_start - centred).min(past_border),'''
+test = ["cargo", "test", "-q", "-p", "layout", "--test", "it", "--", "fieldset::"]
+
+[[mutant]]
+name = "the border doesn't count the legend's margin"
+file = "crates/layout/src/fieldset.rs"
+from = '''        border_start: (margin.block_start - centred).min(past_border).max(0.0),'''
+to = '''        border_start: (-centred).min(past_border).max(0.0),'''
+test = ["cargo", "test", "-q", "-p", "layout", "--test", "it", "--", "fieldset::"]
+
+[[mutant]]
+name = "the gap goes where a relative legend does"
+file = "crates/layout/src/fieldset.rs"
+from = '''            cutout: RectF::new(
+                at.x,'''
+to = '''            cutout: RectF::new(
+                legend_at.x,'''
+test = ["cargo", "test", "-q", "-p", "layout", "--test", "it", "--", "fieldset::"]
+
+[[mutant]]
+name = "the gap ends with the border"
+file = "crates/layout/src/fieldset.rs"
+from = '''border.top + legend.past_border'''
+to = '''border.top'''
+test = ["cargo", "test", "-q", "-p", "layout", "--test", "it", "--", "fieldset::"]
+
+[[mutant]]
+name = "a legend gone leaves its gap"
+file = "crates/layout/src/lib.rs"
+from = '''            .fieldset_parts(usize::from(id))
+            .filter(|_| !self.boxes[usize::from(id)].style.skips_contents())
+            .and_then(|_| '''
+to = '''            .fieldset_parts(usize::from(id))
+            .filter(|_| !self.boxes[usize::from(id)].style.skips_contents()).map_or(Some(()), |_| Some(()))
+            .and_then(|_| '''
+test = ["cargo", "test", "-q", "-p", "layout", "--test", "it", "--", "fieldset::"]
+
+[[mutant]]
+name = "a skipped legend has a gap"
+file = "crates/layout/src/lib.rs"
+from = '''            .filter(|_| !self.boxes[usize::from(id)].style.skips_contents())
+            .and_then('''
+to = '''            .and_then('''
+test = ["cargo", "test", "-q", "-p", "layout", "--test", "it", "--", "fieldset::"]
+
+[[mutant]]
+name = "the decoration starts at the top of the box"
+file = "crates/paint/src/background_attachment.rs"
+from = '''        rect.y += legend.border_start;
+        rect.height -= legend.border_start;
+'''
+to = '''        let _ = legend;
+'''
+test = ["cargo", "test", "-q", "-p", "paint", "--test", "it", "--", "fieldset::"]
+
+[[mutant]]
+name = "the decoration is as high as the box"
+file = "crates/paint/src/background_attachment.rs"
+from = '''        rect.height -= legend.border_start;
+'''
+to = ''''''
+test = ["cargo", "test", "-q", "-p", "paint", "--test", "it", "--", "fieldset::"]
+
+[[mutant]]
+name = "the border hides the background in the gap"
+file = "crates/paint/src/background_attachment.rs"
+from = '''        has_own_border: !fragment.border_collapsed && fragment.legend_on_border.is_none(),'''
+to = '''        has_own_border: !fragment.border_collapsed,'''
+test = ["cargo", "test", "-q", "-p", "paint", "--test", "it", "--", "fieldset::"]
+
+[[mutant]]
+name = "nothing is cut"
+file = "crates/paint/src/lib.rs"
+from = '''                    cut_from_top(&mut self.artifact.items[start..], cutout);'''
+to = '''                    let _ = (start, cutout);'''
+test = ["cargo", "test", "-q", "-p", "paint", "--test", "it", "--", "fieldset::"]
+
+[[mutant]]
+name = "only the last item is cut"
+file = "crates/paint/src/lib.rs"
+from = '''                    cut_from_top(&mut self.artifact.items[start..], cutout);'''
+to = '''                    let last = self.artifact.items.len() - 1;
+                    cut_from_top(&mut self.artifact.items[last.max(start)..], cutout);'''
+test = ["cargo", "test", "-q", "-p", "paint", "--test", "it", "--", "fieldset::"]
+
+[[mutant]]
+name = "all of the box's items are cut"
+file = "crates/paint/src/lib.rs"
+from = '''                    cut_from_top(&mut self.artifact.items[start..], cutout);'''
+to = '''                    cut_from_top(&mut self.artifact.items[start.min(0)..], cutout);'''
+test = ["cargo", "test", "-q", "-p", "paint", "--test", "it", "--", "fieldset::"]
+
+[[mutant]]
+name = "the gap isn't on device pixels"
+file = "crates/paint/src/lib.rs"
+from = '''                    let cutout = snap(cutout, self.pre.device_scale_factor);
+                    cut_from_top'''
+to = '''                    cut_from_top'''
+test = ["cargo", "test", "-q", "-p", "paint", "--test", "it", "--", "fieldset::"]
+
+[[mutant]]
+name = "an empty gap cuts"
+file = "crates/paint/src/lib.rs"
+from = '''    if cutout.is_empty() {
+        return;
+    }
+    for item in items {'''
+to = '''    for item in items {'''
+test = ["cargo", "test", "-q", "-p", "paint", "--test", "it", "--", "fieldset::"]
+
+[[mutant]]
+name = "what is drawn beside the gap ends at the box"
+file = "crates/paint/src/lib.rs"
+from = '''        let around = item.visual_rect.union(&cutout).inset(-1.0);'''
+to = '''        let around = item.visual_rect.union(&cutout);'''
+test = ["cargo", "test", "-q", "-p", "paint", "--test", "it", "--", "fieldset::"]
+
+[[mutant]]
+name = "what is drawn is cut to the gap's height"
+file = "crates/paint/src/lib.rs"
+from = '''        let around = item.visual_rect.union(&cutout).inset(-1.0);'''
+to = '''        let around = item.visual_rect.inset(-1.0);'''
+test = ["cargo", "test", "-q", "-p", "paint", "--test", "it", "--", "fieldset::"]

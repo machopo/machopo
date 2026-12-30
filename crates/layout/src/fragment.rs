@@ -177,6 +177,8 @@ pub struct BoxFragment {
     /// A table's collapsed borders, which it paints after its cells'
     /// backgrounds.
     pub collapsed_borders: Option<Arc<CollapsedBorders>>,
+    /// Where a fieldset's rendered legend is on its border.
+    pub legend_on_border: Option<Arc<LegendOnBorder>>,
     /// For a box with a native look, the states it shows.
     pub control_state: Option<ControlState>,
     /// Whether this fragment is a text control's UA shadow inner editor, which
@@ -184,6 +186,19 @@ pub struct BoxFragment {
     /// trailing caret remains visible when scrolled to the end (Blink's
     /// `kCaretWidth`).
     pub is_inner_editor: bool,
+}
+
+/// What a rendered legend makes of its fieldset's decoration (HTML, "The
+/// fieldset and legend elements"; Blink's `FieldsetPaintInfo`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LegendOnBorder {
+    /// How far down the fieldset's border box its border, background and
+    /// shadows start: the legend reaches over them.
+    pub border_start: f32,
+    /// Where the border isn't painted, from the border box's corner: as wide
+    /// as the legend is where it was laid out, and as far down as it takes
+    /// room. Nor is it above that.
+    pub cutout: RectF,
 }
 
 /// The states a box's native look shows, as its element has them (Blink's

@@ -12,7 +12,7 @@
 | 1d. WPT 的清單、情境、`about:demo`，整段的檢查 | ✅ | 2026-12-31 |
 | 1e. 三角形和清單的符號畫成圖形 | ✅ | 2026-12-31 |
 | 2a. `<fieldset>` 和 `<legend>` 的盒子和排版 | ✅ | 2026-12-31 |
-| 2b. `<fieldset>` 的邊框：UA 樣式、斷開的地方、背景 | ⬜ | |
+| 2b. `<fieldset>` 的邊框：UA 樣式、斷開的地方、背景 | ✅ | 2026-12-31 |
 | 2c. `<fieldset>` 的捲動：內容盒子捲，legend 不動 | ⬜ | |
 | 2d. WPT 的清單、情境、`about:demo`、文件，整段的檢查 | ⬜ | |
 | 3. `<progress>` 和 `<meter>` | ⬜ | |
@@ -39,6 +39,7 @@
 | 1e：符號的大小和位置、改樣式之後、`counter()` 的三角形、比第一行高的標記 | `cargo test -p layout --test it`（`symbols::`、`images::`）；`cargo test -p layout --lib counters::` |
 | 1e：畫成什麼形狀、對齊 device pixel、顏色、`rtl` 的方向 | `cargo test -p paint --test it symbols::` |
 | 2a：哪個是 legend、放在哪裡、內容從哪裡開始、寬高、flex 和 grid、絕對定位、baseline、改了之後 | `cargo test -p layout --test it fieldset::` |
+| 2b：邊框、背景和陰影從哪裡開始，邊框在哪裡斷開 | `cargo test -p paint --test it fieldset::`、`cargo test -p layout --test it fieldset::the_border` |
 | 2a：`legend.align` | `cargo test -p dom_js --test it html_elements::` |
 | 1e：WPT 的清單和標記 | `python3 scripts/test.py wpt css/css-lists/ css/CSS2/lists/ css/CSS2/generated-content/ css/css-pseudo/ html/rendering/non-replaced-elements/lists/ html/rendering/the-details-element/` |
 
@@ -168,3 +169,17 @@
 - 3 條弄壞的是多餘的程式，拿掉了；其中一條拿錯了，就是上面的 `contain: size`。
 
 補完、加上新的之後，整份重跑一次，75 條都抓到。
+
+### 2b（2026-12-31，同一台）
+
+**和 Chrome 160 逐像素比對**：15 種邊框（`groove`、`dashed`、`dotted`、`double`、`ridge`、圓角、四邊不同色、`border-image`、沒有上邊框、比 legend 厚的）加上背景、陰影、`outline`。`<fieldset>` 造成的差別只有一處，改掉了：不透明的圓角邊框底下，背景原本只畫到一半，缺口裡就少一條。剩下的差別一般的盒子也有（圓角和斜接邊緣的反鋸齒、點的位置、奇數寬的 `ridge` 哪一半多 1px）。
+
+**WPT**（檔名有 `fieldset` 或 `legend` 的）：96/122 變成 109/126 個檔案，297/345 個子測試（多的 4 個檔案是 `css-sizing` 的）。沒過的 17 個：
+
+- 10 個要 machopo 沒有的（2a 那一節），1 個是 Chrome 自己的做法。
+- 4 個要捲動：`fieldset-overflow`、`-overflow-hidden`、`-overflow-cssomview`、`legend-position-relative-2`（2c）。
+- `fieldset-painting-order.html`、`legend-tall.html`：畫面和 Chrome 160 一樣，Chrome 也過不了。前一個要 legend 整個先畫完再畫其他內容，後一個要固定高度的 `<fieldset>` 不必包住 legend。
+
+清單裡原本有的測試（16 個目錄，4625 個）沒有退步；machopo 的 reftest 170 個都過。途中有一個退步，修好了：`content-visibility-fieldset-size.html`，內容藏著時 legend 也藏著，邊框不該有缺口。
+
+**mutation test**（`mutants-2b.toml`）：第一輪 18 條抓到 17 條，漏掉的一條是測試不夠（邊框比 legend 厚、legend 在中線下面時，邊框不動），補上之後抓到。

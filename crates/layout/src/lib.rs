@@ -121,9 +121,9 @@ pub use clip_path::ClipPaths;
 pub use control::empty_caret_metrics;
 pub use fragment::{
     AtomicInline, BoxFragment, BoxRole, CollapsedBorder, CollapsedBorders, ControlState, FontRun,
-    FragmentLink, InlineBoxFragment, InlineContents, InlineLines, LineEnd, LineEndKind,
-    LineFragment, OutOfFlowPlace, RunFont, TEXT_STROKE_MITER_LIMIT, TableColumn, TextCluster,
-    TextFragment,
+    FragmentLink, InlineBoxFragment, InlineContents, InlineLines, LegendOnBorder, LineEnd,
+    LineEndKind, LineFragment, OutOfFlowPlace, RunFont, TEXT_STROKE_MITER_LIMIT, TableColumn,
+    TextCluster, TextFragment,
 };
 pub use geometry::{
     BoxQuads, Geometry, Quad, ScrollOffsets, border_quads, bounding_rect, box_perspective,
@@ -499,6 +499,9 @@ struct LayoutBox {
     collapsed_border: Option<Sides<f32>>,
     /// A table's collapsed borders where its last layout put them.
     collapsed_borders: Option<Arc<CollapsedBorders>>,
+    /// Where a fieldset's rendered legend is on its border, as its last layout
+    /// with one put it.
+    legend_on_border: Option<Arc<LegendOnBorder>>,
     /// For a box with a native look, the states it shows, as the DOM last
     /// had them.
     control_state: Option<ControlState>,
@@ -624,6 +627,7 @@ impl LayoutBox {
             webkit_box_item: false,
             collapsed_border: None,
             collapsed_borders: None,
+            legend_on_border: None,
             control_state: None,
             slider_ratio: None,
             background_inside_border: false,
@@ -2188,6 +2192,12 @@ impl BoxTree {
         } else {
             Vec::new()
         };
+        // One laid out with a legend it no longer has, or shows, keeps what it
+        // says.
+        let legend_on_border = self
+            .fieldset_parts(usize::from(id))
+            .filter(|_| !self.boxes[usize::from(id)].style.skips_contents())
+            .and_then(|_| self.boxes[usize::from(id)].legend_on_border.clone());
         let b = &mut self.boxes[usize::from(id)];
         let size = SizeF::new(b.layout.size.width, b.layout.size.height);
         let mut fragment = BoxFragment {
@@ -2251,6 +2261,7 @@ impl BoxTree {
             border_collapsed: b.collapsed_border.is_some(),
             background_inside_border: b.background_inside_border,
             collapsed_borders: b.collapsed_borders.clone(),
+            legend_on_border,
             control_state: b.control_state,
             is_inner_editor: b.is_inner_editor,
             style: b.style.clone(),
@@ -6678,6 +6689,7 @@ mod reach_tests {
             border_collapsed: false,
             background_inside_border: false,
             collapsed_borders: None,
+            legend_on_border: None,
             control_state: None,
             is_inner_editor: false,
         })
