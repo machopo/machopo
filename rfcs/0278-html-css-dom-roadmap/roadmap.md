@@ -2,11 +2,11 @@
 
 這份放「還缺的功能要切成哪些 RFC、順序、相依和規模」。為什麼這樣切、路線圖層級的選項在 `README.md`；每一項的使用率、現況和 WPT 的檔數在 `details.md`，這裡不重複。
 
-**狀態**：2026-12-28 確認（`README.md` 的已決定的事項第 1 到 4 條）。
+**狀態**：2026-12-28 確認（`README.md` 的已決定的事項第 1 到 4 條），2026-12-30 把 C2 拆成 C2、C9、C10（第 3 條）。
 
 ## 要開的 RFC
 
-代號只在這份 RFC 裡用，編號建立時再取：C 是 CSS，H 是 HTML 元素，G 是 SVG，D 是 DOM 和載入，B 是大的排版和動畫，R 是少見的。規模以 renderer 拆 process 那份（RFC 0004）為 1：S 是 0.25 以下，S–M 約 0.4，M 約 0.5，M–L 約 0.75，L 約 1。合計約 23：M1 約 3.7，M2 約 5.9，M3 約 7.2，M4 約 6.1。
+代號只在這份 RFC 裡用，編號建立時再取：C 是 CSS，H 是 HTML 元素，G 是 SVG，D 是 DOM 和載入，B 是大的排版和動畫，R 是少見的。規模以 renderer 拆 process 那份（RFC 0004）為 1：S 是 0.25 以下，S–M 約 0.4，M 約 0.5，M–L 約 0.75，L 約 1。合計約 24：M1 約 4.1，M2 約 6.4，M3 約 7.2，M4 約 6.1。
 
 每一段裡照先後排（`README.md` 已決定的事項第 2 條）。
 
@@ -17,11 +17,12 @@
 | D1：[RFC 0279](../0279-resource-timing/README.md)，做完 2026-12-29 | Resource Timing | 子資源的 `PerformanceResourceTiming`（window 和 worker）、`clearResourceTimings()`、`setResourceTimingBufferSize()` 和 buffer 滿的事件、`Timing-Allow-Origin`、`Server-Timing`、`PerformanceObserver` 的 `resource` | M | — | `net`、`protocol`、`renderer`、`dom_api` |
 | D2：[RFC 0281](../0281-permissions-clipboard-and-small-apis/README.md)，做完 2026-12-29 | 權限、剪貼簿和常被直接呼叫的小 API | `navigator.permissions.query()`、`Notification.permission`（一律拒絕，不顯示通知）、`navigator.clipboard` 的文字、`navigator.storage.estimate()`、`checkVisibility()`、`caretPositionFromPoint()`、ARIA 屬性的 reflection | S–M | — | `dom_api`、`browser`、`protocol` |
 | C1：[RFC 0280](../0280-css-paint-gaps/README.md)，做完 2026-12-29 | 繪圖的小件 | `background-clip: text` 和它的 `-webkit-` 別名、`conic-gradient()`、`border-image` 畫出來、`list-style-image`、`content: url()` 和替代文字、`image-rendering`、`text-decoration-skip-ink`、`-webkit-text-stroke`、`background-attachment: fixed` | M | — | `css`、`computed_style`、`paint`、`raster` |
-| C2 | 值和文字的小件 | `env()`、`zoom`、`will-change`（containing block、stacking context 和 `@supports`）、`quotes` 和 `open-quote`、`text-wrap-style`、`text-align-last`、`line-break`、`grid` shorthand、`safe`／`unsafe`、`float: inline-start`、`field-sizing`、`accent-color`、字型的 `size-adjust` 和度量的 override、只要收下的（`touch-action`、`print-color-adjust`） | M | — | `css`、`computed_style`、`style_resolver`、`layout`、`text` |
+| C2 | 值的小件 | `env()`、`will-change`（containing block、stacking context 和 `@supports`）、`grid` shorthand、`safe`／`unsafe`、`float: inline-start`、只要收下的（`touch-action`、`print-color-adjust`） | S–M | — | `css`、`computed_style`、`style_resolver`、`layout` |
 | C8：[RFC 0283](../0283-css-import/README.md)，做完 2026-12-30 | `@import` | 載入（擋住 render、循環、重複的只抓一次）、`layer()`、`supports()`、media 條件、`scope()`、`CSSImportRule`；CSP 和 CORS 照 `<link>` 的 | S–M | — | `css`、`style`、`dom`、`dom_api`、`renderer` |
 | C3 | `mask` 和混色 | `mask` 的全部 longhand（圖片、漸層、`mask-composite`、`mask-mode`）、`mask-border` 不做；`mix-blend-mode`、`background-blend-mode`、和 `isolation` 接起來 | M | —（等的 RFC 0277 在 2026-12-30 做完了） | `css`、`paint`、`compositor`、`viz`、`raster`、`protocol` |
 | H1 | 只有名字的 HTML 元素 | `<details>` 和 `<summary>`（`HTMLDetailsElement`、`name` 的互斥、`toggle`、`::details-content`）、`<fieldset>` 和 `<legend>` 的排版、`<progress>` 和 `<meter>` 的外觀、圖片的 `alt` 和破圖的圖示、`hidden=until-found` | M | — | `dom`、`dom_api`、`style`、`layout`、`paint` |
 | C4 | 捲軸和捲動的邊界 | `scrollbar-width`、`scrollbar-color`、`scrollbar-gutter`、`::-webkit-scrollbar`、`overscroll-behavior`、`scroll-margin`、`scroll-padding`、`overflow-clip-margin` | S–M | — | `css`、`layout`、`paint`、`compositor` |
+| C9 | 文字和控制項的小件 | `text-wrap-style`、`text-align-last`、`text-align: match-parent`、`line-break`、`quotes` 和 `open-quote`、`field-sizing`、`accent-color`、字型的 `size-adjust` 和度量的 override | M | — | `css`、`computed_style`、`style_resolver`、`layout`、`text`、`paint` |
 
 ### M2：表單、捲動、SVG 和載入補完
 
@@ -35,6 +36,7 @@
 | G2 | SVG 的 `mask` 和 `<filter>` | `<mask>`、`<filter>` 和常用的 primitive，CSS 的 `mask: url()`、`filter: url()` | M | C3 | `paint`、`raster`、`viz`、`protocol` |
 | C6 | 有盒子的 inline 元素 | 非 atomic 的 inline 元素的 `opacity`、`filter`、`backdrop-filter`、`mix-blend-mode`、`clip-path`、`z-index`、當絕對定位的 containing block、`box-decoration-break` | M | C3 | `layout`、`paint`、`compositor` |
 | C7 | 進場、退場和動畫的補完 | `@starting-style`、`display` 和 `overlay` 的離散過渡、`animation-composition` 和 `composite`、`interpolate-size`、`calc-size()` | M | — | `css`、`animation`、`style_resolver`、`dom` |
+| C10 | `zoom` | `zoom` 和 `Element.currentCSSZoom`，每一個長度，和 script 讀寫的尺寸（`getBoundingClientRect()`、`offsetWidth`……） | M | — | `css`、`computed_style`、`style_resolver`、`layout`、`dom_api` |
 | D3 | 提早載入 | `rel=preload`、`preconnect`、`dns-prefetch`、`prefetch`，`Link` header，`fetchpriority`，preload scanner | M | — | `dom`、`dom_api`、`renderer`、`net`、`protocol` |
 | D4 | 頁面速度的量測 | paint timing、LCP、Event Timing 和 `interactionId`、layout-shift、long task、element timing | M | D1 的 timeline | `renderer`、`compositor`、`paint`、`dom_api` |
 | H3 | 日期、時間、顏色和 `<datalist>` | value sanitization、`valueAsDate`、欄位的分段編輯、日期和顏色的選單、`<datalist>` 的建議、range 的刻度 | M–L | — | `dom`、`dom_api`、`browser`、`shell`、`ui`、`paint` |
@@ -79,7 +81,9 @@
 - **D1**：定好了，在 [RFC 0279](../0279-resource-timing/README.md) 的「已決定的事項」。
 - **D2**：定好了，在 [RFC 0281](../0281-permissions-clipboard-and-small-apis/README.md) 的「已決定的事項」。
 - **C1**：做完了，選了什麼在 [RFC 0280](../0280-css-paint-gaps/README.md) 的「已決定的事項」：漸層字在 raster 裡用字當遮罩，`skip-ink` 的斷開在 paint 算。
-- **C2**：`zoom` 影響每一個長度，在 computed style 套還是 layout 套；`env()` 的值固定是 0 和它的 fallback（桌面沒有 safe area），還是留給之後的平台。
+- **C2**：`env()` 的值固定是 0 和它的 fallback（桌面沒有 safe area），還是留給之後的平台。
+- **C9**：斷行由 parley 做，`text-wrap-style` 的 `balance` 和 `pretty` 在它外面試幾種寬度，還是改它；`accent-color` 用在哪些控制項。
+- **C10**：`zoom` 影響每一個長度，在 computed style 套還是 layout 套；script 讀到的尺寸是放大之前還是之後的。
 - **C3**：遮罩畫在哪裡：和 `clip-path` 一樣用一層 `DstIn` 的 mask layer；`mix-blend-mode` 在 Viz 畫，還是同一層裡的直接在 raster 畫。`crates/protocol` 的 `BlendMode` 現在只有兩種。
 - **C8**：做完了，誰擁有匯入的 sheet 在 [RFC 0283](../0283-css-import/README.md) 的「已決定的事項」。
 - **H1**：`<details>` 用 UA 的 shadow tree（Chrome、HTML 的規範）；`<fieldset>` 的 `<legend>` 落在邊框上，要在 layout 開一種特別的盒子還是在 paint 挖洞。
@@ -114,8 +118,8 @@
 
 | 里程碑 | 做完之後 | 要的 RFC | 達成 |
 | --- | --- | --- | --- |
-| M1 | 常見的網站不會因為少一個 API 就停住，漸層的字、遮罩、混色、捲軸的樣式、收合的區塊看起來是對的 | D1、D2、C1、C2、C3、C4、C8、H1 | — |
-| M2 | 網頁的表單都填得完（檔案、日期），輪播會停在定位，SVG 的圖示和插圖完整，載入會照頁面的提示提早 | H2、H3、H4、C5、C6、C7、G1、G2、D3、D4、D5、D6 | — |
+| M1 | 常見的網站不會因為少一個 API 就停住，漸層的字、遮罩、混色、捲軸的樣式、收合的區塊看起來是對的 | D1、D2、C1、C2、C3、C4、C8、C9、H1 | — |
+| M2 | 網頁的表單都填得完（檔案、日期），輪播會停在定位，SVG 的圖示和插圖完整，載入會照頁面的提示提早 | H2、H3、H4、C5、C6、C7、C10、G1、G2、D3、D4、D5、D6 | — |
 | M3 | 直排、多欄、過場、貼著元素的浮層、跟著捲動的動畫都照作者寫的顯示 | B1 到 B10 | — |
 | M4 | 沒有達成的條件，做一份算一份 | R1 到 R12 | — |
 
@@ -124,7 +128,7 @@
 M1 和 M2 分三條線，箭頭是建議的先後，不是每一個都互相依賴：
 
 ```
-CSS 線   C1 ─► C2 ─► C8 ─► C3 ─► C4 ─► C5 ─► C6 ─► C7
+CSS 線   C1 ─► C2 ─► C8 ─► C3 ─► C4 ─► C9 ─► C5 ─► C6 ─► C7 ─► C10
 HTML 線  H1 ─► H2 ─► G1 ─► G2 ─► H3 ─► H4
 DOM 線   D1 ─► D2 ─► D6 ─► D5 ─► D3 ─► D4
 ```
@@ -152,6 +156,6 @@ B10
 
 寫給之後更新 `docs/limitations.md` 的人：
 
-- **M1 之後**：選不了檔案、日期欄位沒有選單；scroll snap 還沒有；inline 元素上的 `opacity` 等還是沒有作用；SVG 的 `<image>`、`foreignObject`、`<filter>` 還不畫。
+- **M1 之後**：選不了檔案、日期欄位沒有選單；scroll snap 和 `zoom` 還沒有；inline 元素上的 `opacity` 等還是沒有作用；SVG 的 `<image>`、`foreignObject`、`<filter>` 還不畫。
 - **M2 之後**：沒有直排、多欄、View Transitions、anchor positioning、捲動驅動的動畫、`content-visibility`、subgrid。
 - **M3 之後**：M4 的那 12 項；分段做了但沒有列印。

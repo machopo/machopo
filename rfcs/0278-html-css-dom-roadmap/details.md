@@ -47,11 +47,7 @@ JavaScript 語言和 `Intl` 沒有盤點：它們跟著 V8（16.0，Chrome 160 �
 | C1 | `conic-gradient()` | 沒有單獨的數字 | canvas 的有，CSS 的沒有；繪圖那一層已經有 sweep gradient | — |
 | C2 | `touch-action` | 48 | 桌面的滑鼠用不到，收下就好 | — |
 | C2 | `will-change` | 43 | | — |
-| C2 | `zoom` | 29（不等於 1 的 2.9） | | 144（`css-viewport/`） |
-| C2 | `text-wrap` | 26（`pretty` 6） | 只有 `wrap`、`nowrap` | — |
 | C2 | `env()` | 21 | 整條宣告無效，連寫了 fallback 的也是 | 11 |
-| C2 | `field-sizing`、`quotes`、`line-break` | 9、8.5、7 | | — |
-| C2 | `accent-color`、`text-align-last`、`size-adjust` 等 descriptor | 6、4、4 | | — |
 | C2 | `grid` shorthand | 1.9 | | — |
 | C3 | `mask-image`、`mask` | 32、25 | | 568（`css-masking/`，含 `clip-path`） |
 | C3 | `mask-composite` | 15 | | 同上 |
@@ -60,6 +56,9 @@ JavaScript 語言和 `Intl` 沒有盤點：它們跟著 V8（16.0，Chrome 160 �
 | C4 | `overscroll-behavior` | 26 | | 12 |
 | C4 | `::-webkit-scrollbar` | 12 | 規則收下，但配不到東西 | — |
 | C4 | `scroll-padding`、`scroll-margin`、`overflow-clip-margin` | 10、8、5 | | — |
+| C9 | `text-wrap` | 26（`pretty` 6） | 只有 `wrap`、`nowrap` | — |
+| C9 | `field-sizing`、`quotes`、`line-break` | 9、8.5、7 | | — |
+| C9 | `accent-color`、`text-align-last`、`size-adjust` 等 descriptor | 6、4、4 | | — |
 | C8 | `@import` | 12 | 整條丟掉 | — |
 | H1 | `<details>` | 6.5 | 是 `HTMLElement`，內容一直顯示 | 19 |
 | H1 | `<progress>`、`<meter>` | 1.8、0.2 | 沒有大小和外觀 | — |
@@ -82,6 +81,7 @@ JavaScript 語言和 `Intl` 沒有盤點：它們跟著 V8（16.0，Chrome 160 �
 | C6 | inline 元素的 `opacity`、`filter` 等 | 沒有數字 | 收了但沒有作用 | — |
 | C7 | `@starting-style` | 15 | | — |
 | C7 | `interpolate-size`、`animation-composition` | 9、1.5 | | — |
+| C10 | `zoom` | 29（不等於 1 的 2.9） | | 144（`css-viewport/`） |
 | D3 | `preconnect`、`preload`、`dns-prefetch`、`prefetch` | 56、53、28、8 | `relList.supports()` 只對 `stylesheet`、`modulepreload` 回答有 | 72 |
 | D3 | `Link` header 的 `preconnect`、`preload` | 29、9 | 不看 | 同上 |
 | D3 | `fetchpriority` | 50 | 只有 reflection | — |
@@ -191,7 +191,7 @@ machopo 收的 property，和使用率到某個門檻的比：
 
 ## 和 2026-12-28 口頭估的差別
 
-盤點之前估的是 36 到 47 份。逐條看過之後是 42 份，內容有三個差別：
+盤點之前估的是 36 到 47 份。逐條看過之後是 42 份（2026-12-30 拆了 C2，變成 44 份），內容有三個差別：
 
 - **加了** C6（inline 元素的效果）、D2（權限、剪貼簿和小 API）和 C2 的 `env()`：這三樣原本沒有算到。
 - **拿掉** declarative shadow DOM：已經有了。
