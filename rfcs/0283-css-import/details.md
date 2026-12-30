@@ -6,22 +6,22 @@ Chromium、WebKit、Firefox（含 Stylo）的說法都是 2026-12-30 從它們�
 
 ## 匯入的 sheet 放在哪裡：完整的比較
 
-現在的 style 怎麼看 sheet：一份 document（或 shadow root）有一串 `Sheet`，小的合成一份 `RuleSet`，512 條以上的各自一份；每份帶著自己的規則、layer 樹、scope 和失效的特徵。`StyleSheetContents` 是不可變的，沒變就是同一個 `Arc`。
+style 怎麼看 sheet：一份 document（或 shadow root）有一串 `Sheet`，小的合成一份 `RuleSet`，512 條以上的各自一份；每份帶著自己的規則、layer 樹、scope 和失效的特徵。`StyleSheetContents` 是不可變的，沒變就是同一個 `Arc`。
 
 | | A. 掛在規則上，展開（選這個） | B. 獨立的 `Sheet`，帶著條件 |
 | --- | --- | --- |
 | Cascade 的順序 | 遞迴的順序就是對的 | 要把一份 sheet 切成「它匯入的、它自己的」，再排進清單 |
-| 具名的 layer | 照舊 | 跨索引用名字合併，現在就會 |
-| 匿名的 layer | 照舊：一條 `@import … layer` 是一個 layer | 現在跨索引的匿名 layer 一律不合併；巢狀匯入要共用同一個，得另外給它身分 |
+| 具名的 layer | 照舊 | 跨索引用名字合併，原本就會 |
+| 匿名的 layer | 照舊：一條 `@import … layer` 是一個 layer | 跨索引的匿名 layer 一律不合併；巢狀匯入要共用同一個，得另外給它身分 |
 | 巢狀的 `scope()` | `ScopeNode` 的 parent | 每份索引都要帶外面那幾層 scope |
-| media 變了 | 重建最外面那份，和現在的 `@media` 一樣 | 只加減那一份 |
+| media 變了 | 重建最外面那份，和 `@media` 一樣 | 只加減那一份 |
 | 一份匯入到了或改了 | 重建最外面那份：每條規則約 0.15 到 0.2 µs（[RFC 0080](../0080-style-sheets-and-small-apis/README.md) 量的） | 只建那一份 |
 | 全部重算時 | 索引的數目不變 | 每多一份，每個元素多約 30 ns（同上） |
 | Shadow tree 共用索引 | 照內容的位址共用，照舊 | 鍵要加上條件 |
 | 規則的來源（DevTools） | 問的時候往匯入的裡面找 | 直接就是那份 sheet |
 | 主要動到 | `css` 的展開、`style` 的 `changed_rules` | `style` 的清單、分組、layer、scope、失效 |
 
-算幾個例子（A，照上面的單價推的，還沒量）：
+算幾個例子（A，照上面的單價推的，沒有量）：
 
 - 最外面 10 條、匯入 5 份各 200 條：每到一份重建一次，最多 1010 條，約 0.2 ms。通常同時到的合成一次，而且擋著 render。
 - 最外面 5000 條、匯入一份 50 條，script 每個 frame 改那一份：每次約 1 ms。B 是約 0.01 ms。要遇到這種頁面才需要 B；真的遇到時，可以只把「大的 sheet」拆開，不必整個換成 B。
@@ -59,9 +59,9 @@ Chromium 的其他細節：
 - constructed sheet 裡的 `@import` 解析時丟掉。
 - css-cascade-6 現在的草稿讓 `layer`、`supports()`、`scope` 的順序隨意，也收單獨的 `scope` 和沒有括號的 `scope(.card)`。Chromium 只收 `layer`、`supports()`、`scope()` 這個順序，單獨的 `scope` 和 `scope(.card)` 都當成認不得的 media query。machopo 照 Chromium（2026-12-30 讀的程式）：頁面是照瀏覽器寫的，釘住的 WPT 也只測這種寫法。
 
-## machopo 現在的樣子
+## 動到哪裡
 
-| 部分 | 位置 | 要改的 |
+| 部分 | 位置 | 改了什麼 |
 | --- | --- | --- |
 | 規則和內容 | `crates/css/src/stylesheet.rs` 的 `CssRule`、`StyleSheetContents` | 加 `Import`、`insert_rule` 的位置規則 |
 | 展開 | `crates/css/src/rule_set.rs` 的 `add_rules_in_layer` | 加一支 |
@@ -72,7 +72,7 @@ Chromium 的其他細節：
 | 送出和回應 | `crates/renderer/src/render_thread/documents.rs` | initiator 是樣式表 |
 | DevTools | `crates/renderer/src/render_thread/css_agent.rs` | 清單和規則的來源 |
 
-開始前就知道的一個限制，第 2 段一起解決了：在 `<iframe>` 的 `load` 事件裡加進文件的 `<link>`，請求要等到之後別的 task 才送。原因是請求從 style 的標記去找，改成文件的清單之後就沒有了。
+在 `<iframe>` 的 `load` 事件裡加進文件的 `<link>`，請求原本要等到之後別的 task 才送，也跟著好了：請求從 style 的標記去找，改成了文件的清單。
 
 ## 匯入很多層
 
@@ -93,9 +93,9 @@ DOM 的物件、`changed_rules` 和 DevTools 也會往裡面走，沒有量。
 
 ## WPT
 
-2026-12-30，用釘住的 WPT（`0f195499f`，2026-09-04）數的：有 `@import` 或 `CSSImportRule` 的測試檔 592 個，現在的清單裡有 69 個，其中 42 個有 `.ini`（不一定都是因為 `@import`）。
+2026-12-30，用釘住的 WPT（`0f195499f`，2026-09-04）數的：有 `@import` 或 `CSSImportRule` 的測試檔 592 個，做之前的清單裡有 69 個，其中 42 個有 `.ini`（不一定都是因為 `@import`）。
 
-| 目錄 | 檔 | 現在有跑 | 說明 |
+| 目錄 | 檔 | 原本有跑 | 說明 |
 | --- | --- | --- | --- |
 | `css/WOFF2` | 299 | 0 | 用 `@import` 載入測試的字型；字型格式的測試，過不過還要看別的 |
 | `css/CSS2/syntax` | 68 | 0 | `@charset`、`@import` 和 at-rule 的語法 |
@@ -108,7 +108,7 @@ DOM 的物件、`changed_rules` 和 DevTools 也會往裡面走，沒有量。
 | `css/css-text/letter-spacing` | 9 | 9 | 載入 Ahem |
 | `css/css-values/urls` | 8 | 0 | request modifier，不在範圍內 |
 
-第 2 段加進清單的：`css/css-cascade` 的上面那些、`css/CSS2/cascade-import`、`css/CSS2/syntax` 裡用到 `@import` 又過得了的、`the-style-element/` 和 `the-link-element/` 裡過得了的（`load`、`error`）、`interactions-of-styling-and-scripting/` 不用 `blocking` 屬性的、`referrer-policy/css-integration` 裡過得了的、`html/links/stylesheet/` 的兩份 quirks、`css/css-conditional/js/conditional-CSSGroupingRule.html`。`content-security-policy/style-src` 本來就整個目錄在跑。
+加進清單的：`css/css-cascade` 的上面那些和 `parsing/` 的 `layer-import-parsing.html`、`supports-import-parsing.html`、`css/CSS2/cascade-import`、`css/CSS2/syntax` 裡用到 `@import` 又過得了的、`the-style-element/` 和 `the-link-element/` 裡過得了的（`load`、`error`）、`interactions-of-styling-and-scripting/` 不用 `blocking` 屬性的、`referrer-policy/css-integration` 裡過得了的、`html/links/stylesheet/` 的兩份 quirks、`css/css-conditional/js/conditional-CSSGroupingRule.html`、`css/CSS2/media` 整個目錄、`css/CSS2/css1` 用到 `@import` 的 2 份、`svg/styling/style-sheet-interfaces.svg`、`the-script-element/execution-timing` 裡等匯入的 9 份。`content-security-policy/style-src` 本來就整個目錄在跑。
 
 不加的：要 `blocking` 屬性的（`html/dom/render-blocking`、`resource-timing/render-blocking-status-link.html`）、`loading/preloader-css-import*`（preload scanner）、`the-style-element/no-browsing-context-import.html`（沒有 window 的文件也載入匯入）。
 
@@ -143,7 +143,7 @@ Chromium（讀的程式）和 machopo 不同的地方：
 
 ## 同一個 URL 匯入很多次
 
-2026-12-30，macOS（Apple M4），`perf` profile，三次的中位數，臨時的腳本。script 一次加 N 個 shadow root，每個裡面的 `<style>` 都是 `@import '/c.css'`，和同樣文字直接寫在 `<style>` 裡的比（這種現在就共用內容和索引）。時間從加進去之前算到畫出來；記憶體是 renderer 的峰值。
+2026-12-30，macOS（Apple M4），`perf` profile，三次的中位數，臨時的腳本。script 一次加 N 個 shadow root，每個裡面的 `<style>` 都是 `@import '/c.css'`，和同樣文字直接寫在 `<style>` 裡的比（這種原本就共用內容和索引）。時間從加進去之前算到畫出來；記憶體是 renderer 的峰值。
 
 伺服器在同一台機器上、`max-age=3600`（只有第一個真的送到伺服器）：
 
@@ -204,7 +204,7 @@ Chromium（讀的程式）和 machopo 不同的地方：
 
 一份正在路上時，什麼算「一樣的請求」，兩個瀏覽器比對的欄位（讀的原始碼）：Chromium 的 `Resource::CanReuse` 看 credentials mode、request mode、origin、method、keepalive、site for cookies；Firefox 的 `SheetLoadDataHashKey` 看 URL、cascade origin、partition、CORS、quirks mode、編碼的 fallback、preload 的 SRI。兩個都不看 referrer 和 referrer policy。
 
-## 還沒確認的
+## 沒有確認的
 
 - 真的 Chrome 上：巢狀的 `scope()`、匯入的 sheet 的 `disabled`、media 不符時擋不擋 render。這台機器沒有 Chrome；要先下載 Chrome for Testing（`scripts/bench/common.py` 會抓），要用時再問。
 

@@ -1,7 +1,7 @@
 # RFC 0283：`@import`
 
 - 開始日期：2026-12-30
-- 狀態：🚧 已排程：2026-12-30（已決定的事項第 1 到 7 條；四段都做完，還沒 merge）
+- 狀態：✅ 已完成：2026-12-30
 - 細節：`details.md`；進度和驗收：`progress.md`
 
 [RFC 0278](../0278-html-css-dom-roadmap/README.md) 路線圖的 C8。
@@ -12,12 +12,12 @@
 
 ## 動機
 
-現在 parser 遇到 `@import` 就丟掉整條，匯入的那份樣式表不會下載。Chrome 載入的頁面裡，約 12% 的樣式表用到 `@import`（chromestatus 的公開統計，2026-12-27 的資料，按頁面算）。最常見的兩種：
+做之前，parser 遇到 `@import` 就丟掉整條，匯入的那份樣式表不會下載。Chrome 載入的頁面裡，約 12% 的樣式表用到 `@import`（chromestatus 的公開統計，2026-12-27 的資料，按頁面算）。最常見的兩種：
 
 - 主題或字型：`@import url("https://fonts.example/css?family=…")`。少了它，頁面用的是 fallback 的字型。
 - 一份進入點把整個網站的樣式接起來：`@import "reset.css"; @import "layout.css"; …`。少了它，頁面幾乎沒有樣式。
 
-另外，`<style>` 現在沒有 `load` 事件，等它的 script 會一直等下去。
+另外，`<style>` 原本沒有 `load` 事件，等它的 script 會一直等下去。
 
 目標：
 
@@ -25,18 +25,22 @@
 2. `CSSImportRule` 和匯入的 `CSSStyleSheet` 在 CSSOM 和 DevTools 裡看得到、改得到。
 3. 沒有 `@import` 的頁面不變慢。
 
+前兩個做到了；第三個用 Speedometer 和做之前比，和驗收的結果一起在 `progress.md`。和 Chrome 不同的地方寫在 `docs/limitations.md`。
+
 **不在範圍內**：
 
 - `@namespace`：另一件事，也很少見。它在 `insertRule` 裡和 `@import` 的先後，等它做的時候再補。
 - `@import` 的 `url()` 的 request modifier（`cross-origin()`、`integrity()`、`referrer-policy()`）：圖片和字型的 `url()` 也還沒有，之後一起做。
 - 提早掃描 HTML 就開始抓 `@import`（preload scanner）：路線圖的 D3。
 - `blocking=render` 屬性。
-- `new CSSStyleSheet()`、`replace()`、`replaceSync()` 和 CSS module script 裡的 `@import`：規範說要丟掉，現在就是這樣，不改。
+- `new CSSStyleSheet()`、`replace()`、`replaceSync()` 和 CSS module script 裡的 `@import`：規範說要丟掉，原本就是這樣，沒有改。
 
-要解決的 `docs/limitations.md` 裡的限制：
+解決的 `docs/limitations.md` 裡的限制：
 
 - 「Style」：「沒有 `@import`（…）與 `@namespace` 這些 at-rule」裡 `@import` 的部分。
 - 「Bindings 和 DOM API」：stylesheet 的 CSSOM 那一條裡的「沒有 `@import`：`parentStyleSheet`、`ownerRule` 都是 `null`」。
+- 「Script」：在 `<iframe>` 的 `load` 事件裡加進文件的 `<link rel=stylesheet>` 一直不送請求。
+- `<link rel="stylesheet">` 不分派 `load`、`error` 的那一句（早就會了，文件沒有跟上）。
 
 ## 設計概要
 
@@ -77,13 +81,13 @@
 | `media` | 可以由 `CSSImportRule.media` 改 |
 | `sheet` | `Refused`（`supports()` 不成立，不抓）、`Pending`、`Loaded(Arc<StyleSheetContents>)`、`Failed(Arc<StyleSheetContents>)`（沒抓到：一份空的，script 照樣可以加規則，元素得到 `error`）、`Skipped`（循環或太深，不抓，也不算失敗） |
 
-`StyleSheetContents` 維持不可變的純資料：匯入的載入完，或被改了，就做一條新的 `ImportRule`、一份新的 `StyleSheetContents`，一路換到最外面的 sheet。這條路是現在改 `@media` 裡的規則時走的（`dom` 的 `set_css_rule`）。沒變的規則共用同一個 `Arc`。
+`StyleSheetContents` 維持不可變的純資料：匯入的載入完，或被改了，就做一條新的 `ImportRule`、一份新的 `StyleSheetContents`，一路換到最外面的 sheet。這條路和改 `@media` 裡的規則時一樣（`dom` 的 `set_css_rule`）。沒變的規則共用同一個 `Arc`。
 
 `prelude` 的 `Arc` 在換新版本時不變，當成這條規則的身分。請求記著「哪個 `<link>` 或 `<style>`、哪個位置」，位置（`ImportPlace`）是從那個元素的 sheet 一路到這條 `@import` 的每一個 `prelude`；回應到了再從那個元素現在的內容裡找。找不到（規則刪了、元素換了內容）就丟掉。只記最後一個 `prelude` 不夠：匯入兩次的 sheet 共用內容（第 3 節），它裡面的 `@import` 就在兩個位置，而且可能一個要抓、另一個是循環。
 
 ### 2. Cascade：建 `RuleSet` 時展開
 
-`RuleSet::add_rules_in_layer` 遇到 `Import` 時照順序：`supports` 不成立就跳過；media 不符就跳過，記下來等環境變了再算；有 `layer` 就先登記（還沒載入或失敗也登記，照規範）；有 `scope()` 就推一層 `ScopeNode`；最後遞迴加匯入的規則。這和現在的 `@media`、`@layer`、`@scope` 走同一個函式。
+`RuleSet::add_rules_in_layer` 遇到 `Import` 時照順序：`supports` 不成立就跳過；media 不符就跳過，記下來等環境變了再算；有 `layer` 就先登記（還沒載入或失敗也登記，照規範）；有 `scope()` 就推一層 `ScopeNode`；最後遞迴加匯入的規則。這和 `@media`、`@layer`、`@scope` 走同一個函式。
 
 要另外處理的：
 
@@ -137,22 +141,23 @@
 
 ### 測試
 
-- **單元測試**：parser（每一種條件的組合、無效的寫法、位置）、展開的順序、`changed_rules`。
-- **WPT**：`css/css-cascade` 的 `import-*`、`layer-import`、`scope-import-*`，`css/CSS2` 的 `cascade-import`、`syntax`，`html/semantics/document-metadata` 的 `<style>` 和 `<link>` 事件，`content-security-policy/style-src` 和 `referrer-policy/css-integration` 裡用到的。清單在 `details.md` 的「WPT」。
-- **`dom_js` 的整合測試**：載入的先後、途中刪掉或換掉規則、循環、GC（匯入的 sheet 物件比規則活得久）。
-- **情境**：一份進入點接好幾份樣式的頁面，第一次畫就是對的；慢的匯入擋住第一個畫面。
-- **DevTools**：由使用者手動看。
+測了什麼、怎麼跑，在 `progress.md` 的「驗收」；用到的 WPT 在 `details.md` 的「WPT」。兩個做法：
+
+- **先後用伺服器控制**：頁面的測試由伺服器決定哪一份先回，不靠時間差，所以「哪一份先到都一樣」「`load` 在全部之後」每次都測得到。
+- **「畫出來了」用 `ResizeObserver` 看**：被擋住的頁面照樣執行 `requestAnimationFrame` 的 callback，拿它當證據時弄壞了也不會失敗。
 
 ### 分階段
 
 1. **解析、cascade、`CSSImportRule`**：內容由測試直接塞，還不載入。
-2. **載入**：請求、擋住 render 和 script、循環、CSP、referrer、`load` 和 `error`、Resource Timing。做完這段，網頁就看得到效果。
-3. **CSSOM 的修改和 DevTools**：改匯入的 sheet、`insertRule('@import')`、DevTools 的清單和規則的來源。
-4. **重複的匯入和收尾**：4a 是正在下載的（已決定的事項第 6 條）；4b 是已經載入過的（第 7 條）、WPT 的清單、文件。
+2. **載入**：請求、擋住 render 和 script、循環、CSP、referrer、`load` 和 `error`、Resource Timing。
+3. **CSSOM 的修改和 DevTools**：改匯入的 sheet、`insertRule('@import')`、DevTools 的清單和規則的來源。接著 3b：script 加的樣式表不擋畫面（已決定的事項第 5 條）。
+4. **重複的匯入**：4a 是正在下載的（第 6 條）；4b 是已經載入過的（第 7 條）。
+
+全部做完才 merge，中間沒有分段進 `main`。
 
 ## 缺點
 
-- `CssRule` 多一種，每個把它列完的 `match` 都要加一支；忘了往匯入的 sheet 裡面走的地方不會編譯失敗，只會漏掉它的規則（例如 `@font-face`、`@property` 的收集）。第 1 段要把每個走訪規則的地方列出來檢查。
+- `CssRule` 多一種，每個把它列完的 `match` 都要加一支；忘了往匯入的 sheet 裡面走的地方不會編譯失敗，只會漏掉它的規則（例如 `@font-face`、`@property` 的收集）。這次把每個走訪規則的地方列出來檢查過，之後加新的時要注意的寫進 `docs/architecture.md`。
 - 一份匯入載入完或被改了，最外面那份 sheet 的 `RuleSet` 要重建：每條規則約 0.15 到 0.2 µs，5000 條約 1 ms。第一次載入時擋著 render，看不到。
 - `<style>` 多了 `load`、`error` 事件，之前沒觸發的頁面會開始執行那些 listener（和 Chrome 一樣）。
 
@@ -202,7 +207,7 @@
 
 ## 待決定
 
-目前沒有。
+無。
 
 ## 之後的可能
 
