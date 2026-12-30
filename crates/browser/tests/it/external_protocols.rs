@@ -629,6 +629,8 @@ fn a_site_that_always_may_isnt_asked_about() {
         r.external_protocol_permissions,
         std::slice::from_ref(&slack)
     );
+    // Each is opened on a thread of its own: the next could be there first.
+    assert_eq!(system.wait_till_opened(&mut r, 1), ["slack:a"]);
     go_unasked(&mut r, &page, &system, "slack:b", 2);
     assert_eq!(console(&r), [(page.frame, Info, LAUNCHED); 2]);
     // It still takes the user's doing something.
