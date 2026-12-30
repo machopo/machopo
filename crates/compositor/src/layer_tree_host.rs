@@ -21,6 +21,10 @@ pub const DEFAULT_BEGIN_IMPL_FRAME_DEADLINE: Duration = Duration::from_millis(8)
 pub struct LayerTreeSettings {
     /// Square tile edge in physical pixels (Chromium's default is 256).
     pub default_tile_size: u32,
+    /// The size in physical pixels of a tile that the GPU process draws (cc's
+    /// `max_gpu_raster_tile_size`), which has no need to be sent its pixels:
+    /// one costs some time however small it is.
+    pub gpu_tile_size: Size,
     /// A threaded host draws a `BeginFrame` only once the main frame it
     /// started has committed, so each frame has the main thread's update
     /// (headless and web tests, whose output must come out the same every
@@ -87,10 +91,22 @@ pub struct LayerTreeSettings {
     pub overlay_scrollbars: bool,
 }
 
+impl LayerTreeSettings {
+    /// The size of a tile, which the GPU process draws or the CPU does.
+    pub(crate) fn tile_size(&self, on_gpu: bool) -> Size {
+        if on_gpu {
+            self.gpu_tile_size
+        } else {
+            Size::new(self.default_tile_size, self.default_tile_size)
+        }
+    }
+}
+
 impl std::fmt::Debug for LayerTreeSettings {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("LayerTreeSettings")
             .field("default_tile_size", &self.default_tile_size)
+            .field("gpu_tile_size", &self.gpu_tile_size)
             .field(
                 "wait_for_all_pipeline_stages_before_draw",
                 &self.wait_for_all_pipeline_stages_before_draw,
@@ -112,6 +128,7 @@ impl Default for LayerTreeSettings {
     fn default() -> Self {
         Self {
             default_tile_size: 256,
+            gpu_tile_size: protocol::gpu_raster::MAX_TILE_SIZE,
             wait_for_all_pipeline_stages_before_draw: true,
             begin_impl_frame_deadline: None,
             shared_images: crate::SharedImages::new(|_| Ok(())),

@@ -36,7 +36,7 @@ fn limits() -> GpuRasterLimits {
         glyph_pages: GLYPH_PAGES,
         glyph_page_side: GLYPH_PAGE_SIDE,
         layer_textures: LAYER_TEXTURES,
-        layer_side: LAYER_SIDE,
+        layer_size: LAYER_SIZE,
         batch_commands: MAX_BATCH_COMMANDS,
         batch_bytes: MAX_BATCH_BYTES,
         image_bytes: IMAGE_MEMORY_PER_CLIENT.try_into().unwrap(),
@@ -496,7 +496,7 @@ fn a_batch_begun_anew_takes_the_place_of_those_before_it() {
     let images = GpuSharedImages::new();
     let mut renderer = renderer(&images);
     let layer = layer();
-    let large = [(&layer, params(0.0, 0.0, 600.0, 600.0))];
+    let large = [(&layer, params(0.0, 0.0, 2100.0, 600.0))];
     let page = page(Color::BLACK);
     let small = [(&page, params(0.0, 0.0, 64.0, 64.0))];
     for tiles in [large, small] {
@@ -508,7 +508,7 @@ fn a_batch_begun_anew_takes_the_place_of_those_before_it() {
     }
 }
 
-/// A layer as large as the tile.
+/// A layer as large as its tile, however wide that is.
 fn layer() -> DisplayItemList {
     list(vec![
         PaintOp::SaveLayerAlpha {
@@ -516,7 +516,7 @@ fn layer() -> DisplayItemList {
             alpha: 0.9,
         },
         PaintOp::DrawRect {
-            rect: RectF::new(0.0, 0.0, 2100.0, 600.0),
+            rect: RectF::new(0.0, 0.0, 4200.0, 600.0),
             flags: PaintFlags::fill(Color::rgba(0, 0, 200, 100)),
         },
         PaintOp::Restore,
@@ -540,10 +540,10 @@ fn a_batch_past_what_was_agreed_on_is_refused() {
     for (n, (limits, tiles)) in (10..).zip([
         (
             GpuRasterLimits {
-                layer_side: agreed.layer_side * 2,
+                layer_size: (agreed.layer_size.0 * 2, agreed.layer_size.1 * 2),
                 ..agreed
             },
-            (&layer, params(0.0, 0.0, 2100.0, 8.0)),
+            (&layer, params(0.0, 0.0, 4100.0, 8.0)),
         ),
         (
             GpuRasterLimits {

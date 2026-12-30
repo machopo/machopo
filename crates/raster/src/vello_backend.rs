@@ -1524,8 +1524,17 @@ fn cut_out(pixmap: &Pixmap, part: RectU16) -> Pixmap {
 
 /// `pixmap` as a paint, each pixel where it is (not smoothed, not repeated).
 fn pixmap_paint(pixmap: Pixmap) -> Image {
+    paint_in_place(ImageSource::Pixmap(Arc::new(pixmap)))
+}
+
+/// So is the texture `id`.
+pub(crate) fn texture_paint(id: TextureId) -> Paint {
+    paint_in_place(ImageSource::external_texture(id, TextureRegion::Full, true)).into()
+}
+
+fn paint_in_place(image: ImageSource) -> Image {
     Image {
-        image: ImageSource::Pixmap(Arc::new(pixmap)),
+        image,
         sampler: ImageSampler {
             x_extend: Extend::Pad,
             y_extend: Extend::Pad,

@@ -11,7 +11,7 @@ use vello_gpu::{RenderSettings, TextureBindings, TextureId};
 use super::*;
 use crate::{
     GpuRasterLimits, ImageChanges, ImageDecodeRequest, MipmapTarget, NewImage, NotRecorded,
-    PlaybackOptions, TileRecorder,
+    PlaybackOptions, TilePixels, TileRecorder,
 };
 
 const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
@@ -21,7 +21,7 @@ const LIMITS: GpuRasterLimits = GpuRasterLimits {
     glyph_pages: 4,
     glyph_page_side: 1024,
     layer_textures: 8,
-    layer_side: 2048,
+    layer_size: (2048, 2048),
     batch_commands: 4096,
     batch_bytes: 16 << 20,
     image_bytes: 4 << 20,
@@ -695,6 +695,79 @@ fn an_image_on_the_gpu_is_decoded_no_more() {
     assert_eq!(halves.images.len(), 0);
 }
 
+/// A tile that the CPU drew comes out as it is, transparent pixels and all,
+/// beside one that is recorded; and what it was sent as is no other's: it goes
+/// with the next batch.
+#[test]
+fn a_tile_of_the_cpus_is_drawn_as_it_is() {
+    let gpu = gpu();
+    let mut halves = Halves::new(&gpu, &LIMITS);
+    let size = Size::new(48, 24);
+    let mut pixels = TilePixels::new(size).unwrap();
+    assert_eq!(pixels.size(), size);
+    assert!(pixels.bytes().iter().all(|byte| *byte == 0));
+    for (at, pixel) in pixels
+        .bytes_mut()
+        .as_chunks_mut::<4>()
+        .0
+        .iter_mut()
+        .enumerate()
+    {
+        let alpha = (at % 256) as u8;
+        *pixel = [alpha / 3, alpha, alpha / 2, alpha];
+    }
+    let square = list_of(vec![square_at(5.0, 5.0)]);
+    let params = params(0.0, 0.0, 32.0, 1.0);
+    halves.record(0, &square, &params).unwrap();
+    halves.recorder.record_pixels(1, &pixels).unwrap();
+    let drawn = halves.finish(&gpu, &[Size::new(32, 32), size]);
+    assert_eq!(drawn[0], play_square());
+    assert_eq!(drawn[1], pixels.bytes());
+    assert_eq!(halves.images.len(), 1);
+    halves.draw(&gpu, &square, &params);
+    assert!(halves.images.is_empty());
+
+    assert!(TilePixels::new(Size::new(1, 65536)).is_none());
+}
+
+/// There is no more room for those than for images, in a batch or at all.
+#[test]
+fn tiles_of_the_cpus_stay_within_the_images() {
+    let limits = GpuRasterLimits {
+        image_bytes: 32 * 32 * 4,
+        ..LIMITS
+    };
+    let mut recorder = TileRecorder::new(&limits);
+    let tile = |side| TilePixels::new(Size::new(side, side)).unwrap();
+    recorder.record_pixels(0, &tile(32)).unwrap();
+    let full = Err(NotRecorded::BatchFull);
+    assert_eq!(recorder.record_pixels(1, &tile(32)), full);
+    recorder.finish(&mut Vec::new());
+    recorder.record_pixels(0, &tile(32)).unwrap();
+    let changes = recorder.finish(&mut Vec::new());
+    assert_eq!((changes.gone.len(), changes.new.len()), (1, 1));
+    let too_large = Err(NotRecorded::CpuOnly);
+    assert_eq!(recorder.record_pixels(0, &tile(33)), too_large);
+
+    // A batch is sent before that, once it has a sixteenth.
+    let mut recorder = TileRecorder::new(&GpuRasterLimits {
+        image_bytes: 32 * limits.image_bytes,
+        ..limits
+    });
+    for target in 0..3 {
+        recorder.record_pixels(target, &tile(32)).unwrap();
+    }
+    assert_eq!(recorder.record_pixels(3, &tile(32)), full);
+
+    // One that isn't drawn isn't sent either.
+    let mut recorder = TileRecorder::new(&GpuRasterLimits {
+        batch_commands: 1,
+        ..limits
+    });
+    assert_eq!(recorder.record_pixels(0, &tile(32)), too_large);
+    assert!(recorder.finish(&mut Vec::new()).new.is_empty());
+}
+
 /// An image that isn't one, or has no pixels, is not drawn, and the rest of
 /// its tile is.
 #[test]
@@ -922,7 +995,7 @@ fn layers_past_their_textures_are_the_cpus() {
         ..LIMITS
     };
     let small = GpuRasterLimits {
-        layer_side: 32,
+        layer_size: (32, 32),
         ..LIMITS
     };
     let mut drawn = Vec::new();
@@ -1002,6 +1075,9 @@ fn a_recorder_that_panicked_is_broken() {
         let recorded = halves.record(1, &list, &params);
         assert_eq!(recorded, Err(NotRecorded::Broken));
     }
+    let pixels = TilePixels::new(Size::new(1, 1)).unwrap();
+    let recorded = halves.recorder.record_pixels(1, &pixels);
+    assert_eq!(recorded, Err(NotRecorded::Broken));
     assert!(format!("{:?}", halves.recorder).contains("broken: true"));
     let mut halves = Halves::new(&gpu, &LIMITS);
     assert_eq!(halves.draw(&gpu, &list, &params), play_square());

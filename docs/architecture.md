@@ -161,7 +161,8 @@ Renderer 可以是 Browser process 裡的 thread，也可以是自己的 process
 **網頁的 tile 可以由 GPU process 上色**（`--gpu-raster off|gpu|any`，預設 `off`；`protocol::gpu_raster`）。Chromium 把整份繪圖指令交給 GPU process（OOP-R），這裡 renderer 自己算好形狀，GPU process 只檢查、上色：
 
 - renderer 這一側是 `compositor` 的 `GpuRaster`，每個 process 一個，由 compositor thread 的迴圈（`CompositorRunner`）擁有，借給正在畫 tile 的那個 local root，所以不用鎖。一次要畫的 tile 用 `raster` 的 `TileRecorder` 記成一批（`TileBatch`），命令放在通道的 region 裡，在用到它們的 frame 之前送；每個 tile 一送出去就是一張 shared image，之後和 CPU 畫的一樣。
-- 只有 CPU 會畫的（重複貼的漸層和 SVG 圖片、有空隙的圖案、點陣字）和一批放不下的 tile，照原來的路由 CPU 畫。
+- **tile 的大小看誰畫**：GPU process 畫的最大 2048×512（`protocol::gpu_raster::MAX_TILE_SIZE`，切到內容的邊緣為止），不看螢幕多大：每個 tile 有固定的開銷，太小不划算，太大的話捲動時一次更新要做的事變多。CPU 畫的是 256×256，要送的像素剛好一塊 region。換人畫時，`prepare_tiles` 把每個 layer 重切（`PictureLayerTiling::cut_into`），一頁的 tile 不會有兩種大小。
+- 只有 CPU 會畫的（重複貼的漸層和 SVG 圖片、有空隙的圖案、點陣字）和一批放不下的 tile，由 CPU 照同樣的大小畫好，當成一張只有它用的圖片跟著下一批送（`TileRecorder::record_pixels`），GPU process 原樣貼上去。連這樣都送不了時，整頁換回 CPU，同一個 frame 就重切、重畫。
 - GPU process 這一側是 `viz` 的 `gpu_raster`：每個 renderer process 一份字的快取、中間的 texture 和圖片，在 `CrGpuMain` 上檢查、畫。
 - **圖片在 GPU process 裡是一張一張的 texture，在用到它們的那一批之前送**（`GpuRasterMsg::Images`）：解碼和縮小照舊在 renderer 做，選好的那一層送一次，之後的 tile 只說是哪一張。已經在 GPU 上的不再解碼：等圖片解碼才換上的 commit、離屏的 tile、快速捲動時先跳過的圖片、動圖的下一格，都先問 `TileRecorder` 有沒有，不管是哪一個 local root 送的。一則是一塊 region，裝得下好幾張小的，大的分成好幾則，全部的列都到了才畫得了。`VizCompositorThread` 算帳（`raster_images`）：一個 process 最多 256 MiB（記憶體不到 4 GiB 的機器 128 MiB，由 Browser 照機器決定，和「可以」一起告訴 renderer），超過是壞訊息；放不下時 renderer 先請它放掉最久沒用的（`LetGoOfImages`），沒有人要了的（畫過的 canvas）下一批就放掉；也算進全部 shared image 的上限，那個滿了，這個 process 之後的 tile 由 CPU 畫。圖片的像素和用到它們的 tile 一起交給驅動，所以出錯時知道是哪個 process 的。
 - **整頁一次換過去**：shader 編好、通道開好之後，GPU process 說「可以」（`GpuRasterClientMsg::On`），renderer 放掉所有的 tile，下一個 frame 看得到的部分全部重畫、一起換上；之前都用 CPU 畫，所以第一個畫面不等 shader。

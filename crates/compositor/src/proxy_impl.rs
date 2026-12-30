@@ -1031,7 +1031,7 @@ impl ProxyImpl {
             return;
         }
         self.prepaint_not_before = None;
-        let max_jobs = self.host_impl.prepaint_chunk_size();
+        let max_jobs = self.host_impl.prepaint_chunk_size(gpu);
         let skip_attempted = (self.decode_scheduler.is_async()
             && self.prepaint_attempted.len() < MAX_PREPAINT_ATTEMPTED)
             .then_some(&self.prepaint_attempted);
@@ -1182,7 +1182,7 @@ pub(crate) mod tests {
 
     use compositor_paint::{DisplayItemList, PaintFlags, PaintOp};
     use gfx::{Color, RectF, Size, SizeF};
-    use protocol::gpu_raster::GpuRasterClientMsg;
+    use protocol::gpu_raster::{GpuRasterClientMsg, GpuRasterMsg};
     use protocol::viz::{CompositorFrame, FrameSinkId, LocalSurfaceId};
 
     use super::*;
@@ -3991,6 +3991,7 @@ pub(crate) mod tests {
     ) -> (Setup, Arc<FakeImageDecodeScheduler>, DecodeNotifications) {
         let mut s = setup_with_settings(LayerTreeSettings {
             default_tile_size: 64,
+            gpu_tile_size: Size::new(64, 64),
             wait_for_all_pipeline_stages_before_draw: wait,
             begin_impl_frame_deadline: deadline,
             ..LayerTreeSettings::default()
@@ -5013,16 +5014,21 @@ pub(crate) mod tests {
     }
 
     /// In a fast scroll the GPU process draws the tiles without the images that
-    /// are yet to be decoded, and again with them; those that it has are seen
-    /// at once.
+    /// are yet to be decoded, and again with them, though they were let go of
+    /// since; those that it has are seen at once.
     #[test]
     fn a_fast_scroll_waits_for_no_image_the_gpu_process_draws() {
         let sent = Gpu::new();
         let mut gpu = GpuRaster::new(Some(sent.link()));
         let image_bytes = 1 << 20;
         assert!(gpu.told(GpuRasterClientMsg::On { image_bytes }));
-        let image = large_test_png(63);
-        for left_out in [true, false] {
+        let (image, let_go) = (large_test_png(63), large_test_png(64));
+        for (image, left_out, is_kept) in [
+            (&image, true, true),
+            (&image, false, true),
+            (&let_go, true, false),
+            (&let_go, false, false),
+        ] {
             let deadline = Some(Duration::from_millis(8));
             let (mut s, scheduler, notified) = setup_async_decode(false, deadline);
             s.proxy.gpu = gpu;
@@ -5045,15 +5051,76 @@ pub(crate) mod tests {
             assert_eq!(scheduler.pending_count(), usize::from(left_out));
             if left_out {
                 s.proxy.begin_main_frame_aborted();
-                assert!(scheduler.complete_next(true));
+                assert!(scheduler.complete_next(is_kept));
                 let (kind, generation) = notified.lock().unwrap().remove(0);
                 s.proxy.on_image_decode_finished_at(kind, generation, start);
+                sent.take();
                 frame_at(&mut s, 3);
+                let sent = sent.take();
+                assert!(matches!(
+                    sent[..],
+                    [.., GpuRasterMsg::Images(_), GpuRasterMsg::Draw(_)]
+                ));
+                assert!(s.proxy.host_impl.tiles_prepared().on_gpu > 0);
+                let Some(GpuRasterMsg::Draw(whole)) = sent.last() else {
+                    panic!("a batch");
+                };
+                let frame = s.viz.2.lock().unwrap();
+                let shown = &frame.as_ref().unwrap().resource_list;
+                assert!(whole.tiles.iter().all(|tile| {
+                    let mut shown = shown.iter();
+                    shown.any(|one| one.shared_image.mailbox == tile.mailbox)
+                }));
                 assert_eq!(s.proxy.host_impl.incomplete_tile_count(), 0);
                 assert_eq!(scheduler.pending_count(), 0);
             }
             gpu = std::mem::take(&mut s.proxy.gpu);
         }
+    }
+
+    /// Where the GPU process draws, the tiles are of another size, a few of
+    /// which are prepainted at a time. Once it draws no more, what is seen is
+    /// there for the next frame all the same, though the tiles that aren't were
+    /// to be drawn first.
+    #[test]
+    fn the_gpu_processs_tiles_are_of_a_size_of_their_own() {
+        let sent = Gpu::new();
+        let mut s = setup_with_settings(LayerTreeSettings {
+            default_tile_size: 40,
+            gpu_tile_size: Size::new(100, 36),
+            wait_for_all_pipeline_stages_before_draw: false,
+            num_raster_threads: 3,
+            ..LayerTreeSettings::default()
+        });
+        s.proxy.gpu = GpuRaster::new(Some(sent.link()));
+        assert!(s.proxy.gpu.told(GpuRasterClientMsg::On { image_bytes: 0 }));
+        s.proxy.set_needs_begin_main_frame(true);
+        s.proxy.begin_frame(args(1));
+        s.proxy.commit(commit(&mut s.host, Vec::new()));
+        s.proxy.set_needs_begin_main_frame(false);
+        s.proxy.begin_frame(args(2));
+        let frames = |s: &Setup| -> Vec<usize> {
+            let sent = s.viz.take().into_iter();
+            sent.filter_map(|to_viz| match to_viz {
+                ToViz::Frame { resources, .. } => Some(resources.len()),
+                _ => None,
+            })
+            .collect()
+        };
+        // From 0, 35 and 69.
+        assert_eq!(frames(&s), [3]);
+        assert_eq!(s.proxy.host_impl.resident_tiles(), 3);
+        s.proxy.prepaint_tiles_chunk();
+        assert_eq!(s.proxy.host_impl.resident_tiles(), 5);
+        assert_eq!(s.proxy.host_impl.tiles_prepared().on_gpu, 2);
+
+        s.proxy.gpu.told(GpuRasterClientMsg::Off);
+        s.proxy.prepaint_tiles_chunk();
+        assert_eq!(s.proxy.host_impl.resident_tiles(), 4);
+        assert_eq!(s.proxy.host_impl.tiles_prepared().on_gpu, 0);
+        s.proxy.needs_redraw = true;
+        s.proxy.begin_frame(args(3));
+        assert_eq!(frames(&s), [9]);
     }
 
     fn drawn_with_settings(settings: LayerTreeSettings, content_height: f32) -> Setup {

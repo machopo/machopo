@@ -16,14 +16,19 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 
 use crate::frame_sink_channel::TILE_REGION_LEN;
-use crate::viz::{FrameSinkId, MAX_TEXTURE_SIZE, Mailbox, SharedImageFormat, check_shared_image};
+use crate::viz::{FrameSinkId, MAX_TEXTURE_SIZE, Mailbox};
 use crate::{BoundedVec, MaxWireLen, RegionBuffer};
+
+/// The largest tile there is, whatever the screen's size. Each costs the GPU
+/// some time however small it is, so smaller ones take longer together; with
+/// larger ones, what is new at a scroll takes longer at once.
+pub const MAX_TILE_SIZE: gfx::Size = gfx::Size::new(2048, 512);
 
 /// The most tiles a batch has.
 pub const MAX_BATCH_TILES: usize = 256;
 
-/// The most regions a batch's commands are in. Each is as long as a tile's
-/// pixels are, so that the two take turns with the same regions: with
+/// The most regions a batch's commands are in. Each is as long as the pixels
+/// of a tile that the CPU drew are, so that the two take turns with the same regions: with
 /// others as long as each batch happens to be, whoever comes first could
 /// leave the other waiting for a region that is never made.
 pub const MAX_BATCH_REGIONS: usize = 64;
@@ -43,10 +48,12 @@ pub const GLYPH_PAGES: u8 = 4;
 pub const GLYPH_PAGE_SIDE: u16 = 1024;
 
 /// What the layers of a process's tiles are drawn into before they are drawn
-/// into the tiles: how many textures at most, and the largest side of one, in
-/// pixels (of four bytes). A tile with layers past them is drawn on the CPU.
+/// into the tiles: how many textures at most, and how wide and high one may be,
+/// in pixels (of four bytes); each is as large as a layer has needed. One that
+/// is blurred is larger than its tile by what is blurred into it. A tile with
+/// layers past them is drawn on the CPU.
 pub const LAYER_TEXTURES: u8 = 8;
-pub const LAYER_SIDE: u16 = 2048;
+pub const LAYER_SIZE: (u16, u16) = (4096, 2048);
 
 /// How many images the GPU process keeps for a renderer process at most, each
 /// a texture (Chromium's `kNormalMaxItemsInCacheForGpu`, about as many).
@@ -169,16 +176,16 @@ impl ImagePixels {
 }
 
 impl TileBatch {
-    /// Whether every tile is one that Viz can make, no larger than those that
-    /// come with pixels, and the commands are all in the regions. What they
+    /// Whether every tile is one that Viz can make, no larger than any is
+    /// ([`MAX_TILE_SIZE`]), and the commands are all in the regions. What they
     /// say is the GPU process's to check, once it has copied them.
     fn check(&self) -> Result<(), InvalidGpuRasterMsg> {
         let lens = || self.commands.iter().map(RegionBuffer::len);
         let len = lens().fold(0, usize::saturating_add);
         let words = usize::try_from(self.words).unwrap_or(usize::MAX);
         let can_be = |tile: &BatchTile| {
-            let bytes = tile.size.checked_byte_size().unwrap_or(usize::MAX);
-            check_shared_image(tile.size, SharedImageFormat::Rgba8Premul, bytes).is_ok()
+            (1..=MAX_TILE_SIZE.width).contains(&tile.size.width)
+                && (1..=MAX_TILE_SIZE.height).contains(&tile.size.height)
         };
         if words.saturating_mul(size_of::<u32>()) <= len
             && lens().all(|len| len <= TILE_REGION_LEN)
@@ -263,12 +270,11 @@ mod tests {
         })
     }
 
-    /// A tile is as large as one that comes with its pixels, and what a
-    /// batch's commands are in has them all, each no longer than such a one's
-    /// pixels.
+    /// A tile is no larger than the largest, and what a batch's commands are in
+    /// has them all, each no longer than a region is.
     #[test]
     fn a_batch_is_checked_as_it_is_read() {
-        let tile = Size::new(256, 256);
+        let tile = MAX_TILE_SIZE;
         for msg in [
             GpuRasterMsg::Begin,
             GpuRasterMsg::LetGoOfImages(BoundedVec::try_new(vec![7]).unwrap()),
@@ -283,8 +289,10 @@ mod tests {
             assert_eq!(right.check(), Ok(()), "{words}");
         }
         for size in [
-            Size::new(0, 256),
-            Size::new(256, 257),
+            Size::new(0, 512),
+            Size::new(256, 0),
+            Size::new(2049, 1),
+            Size::new(1, 513),
             Size::new(u32::MAX, u32::MAX),
         ] {
             let wrong = batch(&[tile, size], &[4], 1);

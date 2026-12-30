@@ -453,6 +453,7 @@ fn tiles_are_the_gpu_processs_while_it_says_so() {
     assert!(page.drawn(&[square(0)])[0].is_some());
     assert_eq!(page.sent.batches().len(), 1);
 
+    assert!(page.gpu.draws_for(Some(SINK)) && !page.gpu.draws_for(None));
     assert!(page.raster_for(None, &[square(0)])[0].is_none());
     assert!(page.sent.take().is_empty());
 
@@ -551,6 +552,97 @@ fn what_a_batch_has_no_room_for_goes_in_the_next() {
             assert_eq!(GpuRasterMsg::Draw(batch.batch).check(), Ok(()));
         }
     }
+}
+
+/// What the CPU drew of a batch's tiles.
+fn drawn_here(side: u32, first: u8) -> DrawnHere {
+    let mut pixels = raster::TilePixels::new(Size::new(side, side)).unwrap();
+    pixels.bytes_mut().fill(255);
+    pixels.bytes_mut()[0] = first;
+    DrawnHere {
+        pixels,
+        cpu_only: CpuOnly {
+            patterns: true,
+            ..CpuOnly::default()
+        },
+        skipped: Vec::new(),
+    }
+}
+
+/// What the CPU drew goes as images that are drawn as the tiles they are, in as
+/// many batches as there is room for them in; but for a tile of one color, which
+/// isn't sent.
+#[test]
+fn what_the_cpu_drew_goes_as_images() {
+    let mut page = Compositor::with_images(64 * 64 * 4);
+    let drawn = vec![
+        (2, drawn_here(64, 1)),
+        (0, drawn_here(64, 255)),
+        (3, drawn_here(60, 2)),
+    ];
+    let mut rastered: Vec<_> = (0..4).map(|_| None).collect();
+    let images = &page.viz.images;
+    page.gpu
+        .raster_pixels(Some(SINK), images, drawn, &mut rastered);
+    let is_whole = |cpu_only: &CpuOnly| cpu_only.patterns;
+    let Some(Rastered::Solid {
+        color, cpu_only, ..
+    }) = &rastered[0]
+    else {
+        panic!("of one color");
+    };
+    assert!(*color == Color::WHITE && is_whole(cpu_only));
+    assert!(rastered[1].is_none());
+    let tiles: Vec<_> = rastered[2..]
+        .iter()
+        .map(|rastered| match rastered {
+            Some(Rastered::Pixels {
+                size,
+                image,
+                cpu_only,
+                ..
+            }) if is_whole(cpu_only) => BatchTile {
+                mailbox: image.mailbox(),
+                size: *size,
+            },
+            _ => panic!("drawn there"),
+        })
+        .collect();
+    let sizes: Vec<_> = tiles.iter().map(|tile| tile.size.width).collect();
+    assert_eq!(sizes, [64, 60]);
+    assert!(page.viz.take_sent().is_empty());
+
+    let mut kept = Kept::default();
+    let mut batches = Vec::new();
+    for msg in page.sent.take() {
+        if let GpuRasterMsg::Draw(batch) = &msg {
+            let (size, pixels) = kept.images.values().next().unwrap();
+            let first = batches.len() as u8 + 1;
+            assert_eq!(batch.tiles[..], [tiles[batches.len()]]);
+            assert_eq!((*size, pixels[0]), (batch.tiles[0].size, first));
+            assert!(pixels[1..].iter().all(|byte| *byte == 255));
+            assert_eq!(kept.images.len(), 1);
+            batches.push(words(batch));
+        }
+        kept.take(vec![msg]);
+    }
+    assert_eq!(batches.len(), 2);
+}
+
+/// If they can't be sent, the GPU process draws no more tiles.
+#[test]
+fn a_tile_that_cant_be_sent_ends_it() {
+    let mut page = Compositor::with_images(64 * 64 * 4);
+    page.drawn(&[square(0)]);
+    page.sent.take();
+    let drawn = vec![(0, drawn_here(65, 1)), (1, drawn_here(64, 1))];
+    let mut rastered = vec![None, None];
+    let images = &page.viz.images;
+    page.gpu
+        .raster_pixels(Some(SINK), images, drawn, &mut rastered);
+    assert!(rastered.iter().all(Option::is_none));
+    assert!(!page.gpu.draws_for(Some(SINK)));
+    assert!(page.sent.lets_go());
 }
 
 /// The next batch is the first of another recorder's once what was before may
@@ -813,8 +905,10 @@ struct Page {
     to_viz: Receiver<ToViz>,
 }
 
-/// How many tiles of a page are seen.
+/// How many tiles of a page are seen, of those that the CPU draws and of the
+/// GPU process's.
 const TILES: usize = 4;
+const GPU_TILES: usize = 3;
 
 /// A page that is as tall as is seen, or `height`.
 fn page(height: f32) -> PictureLayer {
@@ -869,6 +963,7 @@ impl Process {
             LocalFrameToken([number; 16]),
             LayerTreeSettings {
                 default_tile_size: 64,
+                gpu_tile_size: Size::new(120, 40),
                 shared_images: viz.images.clone(),
                 wait_for_all_pipeline_stages_before_draw: waits_for_all,
                 ..LayerTreeSettings::default()
@@ -967,6 +1062,10 @@ fn a_page_is_drawn_again_at_once_as_the_gpu_process_begins_to() {
     assert!(batches.len() == 1 && batches[0].first);
     assert_eq!(batches[0].sink, process.pages[0].sink);
     assert_eq!(mailboxes(&batches), by_gpu);
+    // As wide as the page, and one row of each beside the next's.
+    let sizes: Vec<_> = batches[0].tiles.iter().map(|tile| tile.size).collect();
+    let sizes_are = [40, 40, 24].map(|height| Size::new(100, height));
+    assert_eq!(sizes, sizes_are);
     assert_eq!(process.pages[0].viz.made(), TILES, "none by the CPU");
     assert_eq!(process.pages[0].viz.destroyed(), by_cpu);
 
@@ -995,17 +1094,77 @@ fn what_isnt_seen_yet_is_drawn_by_the_gpu_process_too() {
     let mut process = Process::new();
     process.says(ON);
     let shown = process.open_with(page(200.0), false);
-    assert_eq!(shown.len(), TILES);
+    assert_eq!(shown.len(), GPU_TILES);
     let mut drawn = Vec::new();
     let start = Instant::now();
-    // Rows of 64, two tiles wide.
-    while drawn.len() < 8 {
+    // Rows of 40.
+    while drawn.len() < 6 {
         assert!(start.elapsed() < TIMEOUT, "{drawn:?}");
         process.settle();
         drawn.extend(mailboxes(&process.gpu.batches()));
     }
-    assert_eq!(drawn[..TILES], shown);
+    assert_eq!(drawn[..GPU_TILES], shown);
     assert_eq!(process.pages[0].viz.made(), 0);
+}
+
+/// A page with a picture in its first two tiles that is larger than all that
+/// the GPU process keeps, though a tile isn't.
+fn page_of_a_large_picture() -> (PictureLayer, GpuRasterClientMsg) {
+    let mut layer = page(100.0);
+    let mut list = DisplayItemList::new();
+    list.push_op(PaintOp::DrawImage {
+        image: image(100, 100),
+        src: None,
+        dst: RectF::new(0.0, 0.0, 100.0, 60.0),
+        filter: FilterQuality::Low,
+        flags: None,
+    });
+    for op in layer.display_list.ops() {
+        list.push_op(op.clone());
+    }
+    list.finalize();
+    layer.display_list = Arc::new(list);
+    let image_bytes = 100 * 100 * 4 - 1;
+    (layer, GpuRasterClientMsg::On { image_bytes })
+}
+
+/// Tiles that only the CPU draws are drawn by it, and shown as the others are.
+#[test]
+fn tiles_of_the_cpus_are_the_gpu_processs_to_show() {
+    let mut process = Process::new();
+    let (layer, on) = page_of_a_large_picture();
+    process.says(on);
+    let shown = process.open_with(layer, true);
+    let sent = process.gpu.take();
+    let mut drawn = Vec::new();
+    let mut kept = Kept::default();
+    for msg in sent {
+        if let GpuRasterMsg::Draw(batch) = &msg {
+            drawn.push((batch.tiles.len(), kept.images.len()));
+        }
+        kept.take(vec![msg]);
+    }
+    // As many at a time as there are threads to draw them on.
+    assert_eq!(drawn, [(1, 0), (1, 1), (1, 1)]);
+    assert_eq!(kept.images.values().next().unwrap().0, Size::new(100, 40));
+    assert_eq!(shown.len(), GPU_TILES);
+    assert_eq!(process.pages[0].viz.made(), 0);
+}
+
+/// Where not even that can be, all of the page is drawn by the CPU, in tiles of
+/// its size: in the frame that was to show the others.
+#[test]
+fn a_page_is_the_cpus_at_once_when_the_gpu_process_draws_no_more() {
+    let mut process = Process::new();
+    process.says(ON);
+    let (layer, _) = page_of_a_large_picture();
+    let shown = process.open_with(layer, true);
+    assert_eq!((shown.len(), process.pages[0].viz.made()), (TILES, TILES));
+    let made: Vec<_> = process.pages[0].viz.created();
+    assert!(made.iter().map(|(mailbox, _)| *mailbox).eq(shown));
+    // What was drawn before that is let go of.
+    let sent = process.gpu.take();
+    assert!(matches!(sent.last(), Some(GpuRasterMsg::LetGo)));
 }
 
 /// Nothing is drawn again of a page that has no tiles but of one color.

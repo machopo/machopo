@@ -4,10 +4,15 @@
 //! (`cc::GpuRasterBufferProvider` with Chromium's `RasterInterface`, which
 //! writes paint ops: there the GPU process works out the shapes too).
 
+use std::sync::Arc;
+
 use compositor_paint::DisplayItemList;
-use vello_cpu::kurbo::Affine;
+use gfx::{Color, Size};
+use vello_cpu::kurbo::{Affine, Rect, Shape};
 use vello_cpu::peniko::FontData;
-use vello_cpu::{BlurredRoundedRectDraw, Clip, FillDraw, Layer, Paint, ResetOptions, StrokeDraw};
+use vello_cpu::{
+    BlurredRoundedRectDraw, Clip, FillDraw, Layer, Paint, Pixmap, ResetOptions, StrokeDraw,
+};
 use vello_gpu::remote::{BatchLimits, Recorder};
 use vello_gpu::{
     GlyphCacheConfig, MemorySettings, RenderError, RenderSettings, RenderSize, Resources, Scene,
@@ -94,10 +99,10 @@ pub struct GpuRasterLimits {
     /// pixels.
     pub glyph_pages: u8,
     pub glyph_page_side: u16,
-    /// What layers are drawn into: how many textures at most, and the largest
-    /// side of one, in pixels.
+    /// What layers are drawn into: how many textures at most, and how wide
+    /// and how high one may be, in pixels.
     pub layer_textures: u8,
-    pub layer_side: u16,
+    pub layer_size: (u16, u16),
     /// The images it keeps: their pixels in bytes, and how many.
     pub image_bytes: usize,
     pub images: usize,
@@ -112,7 +117,8 @@ impl GpuRasterLimits {
         memory.glyph_atlas_config.max_atlases = self.glyph_pages.into();
         memory.glyph_atlas_config.atlas_size = (self.glyph_page_side, self.glyph_page_side);
         memory.layers_config.max_textures = Some(self.layer_textures.into());
-        memory.layers_config.max_texture_size = SizeU16::new(self.layer_side);
+        let (width, height) = self.layer_size;
+        memory.layers_config.max_texture_size = SizeU16::from_wh(width, height);
         memory
     }
 }
@@ -127,6 +133,32 @@ pub enum NotRecorded {
     /// The recorder is broken, and so is its batch: the GPU process's half
     /// has to be replaced with it.
     Broken,
+}
+
+/// The pixels of a tile that the CPU draws for the GPU process to have:
+/// premultiplied RGBA8, rows tightly packed.
+#[derive(Debug, Clone)]
+pub struct TilePixels(Arc<Pixmap>);
+
+impl TilePixels {
+    /// Of `size`, transparent: `None` if no texture is as large.
+    pub fn new(size: Size) -> Option<Self> {
+        let (width, height) = (size.width.try_into().ok()?, size.height.try_into().ok()?);
+        Some(Self(Arc::new(Pixmap::new(width, height))))
+    }
+
+    pub fn size(&self) -> Size {
+        Size::new(self.0.width().into(), self.0.height().into())
+    }
+
+    pub fn bytes(&self) -> &[u8] {
+        self.0.data_as_u8_slice()
+    }
+
+    /// To draw in: once recorded they are the batch's too, and are copied.
+    pub fn bytes_mut(&mut self) -> &mut [u8] {
+        Arc::make_mut(&mut self.0).data_as_u8_slice_mut()
+    }
 }
 
 /// Records tiles for one renderer process, with the glyphs it had drawn
@@ -235,10 +267,7 @@ impl TileRecorder {
             ops = ops.len(),
             of = list.ops().len()
         );
-        if self.recorder.commands() > self.soft.commands
-            || self.recorder.size() > self.soft.bytes
-            || self.on_gpu.images.new_bytes() > self.soft_images
-        {
+        if self.is_batch_full() {
             return Err(NotRecorded::BatchFull);
         }
         let result = crate::caught(cache, || {
@@ -256,7 +285,7 @@ impl TileRecorder {
                 &cache.vello,
                 options,
             );
-            let recorded = self.record_scene(target, params, cpu_only);
+            let recorded = self.record_scene(target, params.clear_color, cpu_only);
             self.on_gpu.images.end_tile(recorded.is_ok());
             recorded.map(|()| skipped)
         });
@@ -270,12 +299,46 @@ impl TileRecorder {
         }
     }
 
-    /// Records the tile's scene, unless `cpu_only` or its images tell it
-    /// can't be drawn.
+    /// Whether the next tile is for another batch.
+    fn is_batch_full(&self) -> bool {
+        self.recorder.commands() > self.soft.commands
+            || self.recorder.size() > self.soft.bytes
+            || self.on_gpu.images.new_bytes() > self.soft_images
+    }
+
+    /// Records `pixels`, drawn here, as the batch's `target`th tile: one that
+    /// [`record`](Self::record) left to the CPU. They go as an image that no
+    /// other tile draws.
+    pub fn record_pixels(&mut self, target: u32, pixels: &TilePixels) -> Result<(), NotRecorded> {
+        if self.broken {
+            return Err(NotRecorded::Broken);
+        }
+        if self.is_batch_full() {
+            return Err(NotRecorded::BatchFull);
+        }
+        let TilePixels(pixels) = pixels;
+        let (width, height) = (pixels.width(), pixels.height());
+        self.on_gpu.images.begin_tile();
+        self.scene.reset_with(ResetOptions {
+            size: Some((width, height)),
+            shrink: false,
+        });
+        if let Some(id) = self.on_gpu.images.texture_once(pixels) {
+            let paint = vello_backend::texture_paint(id);
+            let all = Rect::new(0.0, 0.0, width.into(), height.into());
+            self.scene.fill(FillDraw::new(&all.to_path(0.1), &paint));
+        }
+        let recorded = self.record_scene(target, Color::TRANSPARENT, CpuOnly::default());
+        self.on_gpu.images.end_tile(recorded.is_ok());
+        recorded
+    }
+
+    /// Records the tile's scene over `clear_color`, unless `cpu_only` or its
+    /// images tell it can't be drawn.
     fn record_scene(
         &mut self,
         target: u32,
-        params: &PlaybackParams,
+        clear_color: Color,
         cpu_only: CpuOnly,
     ) -> Result<(), NotRecorded> {
         let first = self.recorder.commands() == 0;
@@ -298,7 +361,7 @@ impl TileRecorder {
                 width: self.scene.width(),
                 height: self.scene.height(),
             },
-            vello_backend::color(params.clear_color),
+            vello_backend::color(clear_color),
             |id| self.on_gpu.images.size(id),
         );
         recorded.map_err(|error| match error {

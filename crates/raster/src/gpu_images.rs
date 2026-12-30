@@ -190,6 +190,15 @@ impl GpuImages {
         Some((id, size))
     }
 
+    /// A texture of `pixels` for this tile alone: gone with the batch after.
+    /// `None` if there is [no room](Self::no_room).
+    pub(crate) fn texture_once(&mut self, pixels: &Arc<Pixmap>) -> Option<TextureId> {
+        let nobodys = ImageData::new(Vec::new());
+        let size = (pixels.width(), pixels.height());
+        let texture = self.texture(&nobodys, size, 0, || Some(Arc::clone(pixels)));
+        texture.map(|(id, _)| id)
+    }
+
     /// Lets go of what was drawn the longest ago, those nobody has any more
     /// first, until there is room for one more of `bytes`: of none, if there
     /// isn't even then.

@@ -478,6 +478,8 @@ Chrome 新的 Graphite 也在處理 A 的問題。Google 說 GPU process 的 mai
 | Stripe 最久的一次，2560×1600 | | 34 | 31 | 32 | 62 |
 | YouTube 最久的一次，4K | | 13 | 4 | 5 | 16 |
 
+量的時候有一個核心（24 個裡的一個）一直被另一個程式佔著，每一種大小都一樣；做完之後會重量（`progress.md` 的 4d）。
+
 CNN 最久的那次多半是當場解碼圖片，一個 tile 越大碰到的圖片越多。GPU 的記憶體有的頁面變多、有的變少，看不出規律。試做的版本把還不能用 GPU 畫的 tile 留白，CNN 有好幾百個，所以 CNN 的倍數會偏好看。
 
 machopo 用 CPU 畫時的 `MAX_SHARED_IMAGE_BYTES` 和給 renderer 的 region 都照 256×256 定。

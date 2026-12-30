@@ -9,6 +9,7 @@
 //! root whose tiles are drawn, one at a time. A batch builds on those before
 //! it, whichever local root they were for.
 
+use std::borrow::Borrow;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 
@@ -17,7 +18,7 @@ use protocol::control_channel::SendError;
 use protocol::frame_sink_channel::TILE_REGION_LEN;
 use protocol::gpu_raster::{
     BatchTile, GLYPH_PAGE_SIDE, GLYPH_PAGES, GpuRasterClientMsg, GpuRasterMsg, ImagePart,
-    ImagePixels, LAYER_SIDE, LAYER_TEXTURES, MAX_BATCH_BYTES, MAX_BATCH_COMMANDS,
+    ImagePixels, LAYER_SIZE, LAYER_TEXTURES, MAX_BATCH_BYTES, MAX_BATCH_COMMANDS,
     MAX_BATCH_REGIONS, MAX_BATCH_TILES, MAX_IMAGE_PARTS, MAX_IMAGES, TileBatch,
 };
 use protocol::viz::{FrameSinkId, MAX_TEXTURE_SIZE, NoRegion};
@@ -28,7 +29,7 @@ use raster::{
 };
 
 use crate::SharedImages;
-use crate::layer_tree_host_impl::{RasterJob, Rastered};
+use crate::layer_tree_host_impl::{DrawnHere, RasterJob, Rastered, scan};
 
 #[cfg(test)]
 pub(crate) mod tests;
@@ -51,7 +52,7 @@ fn limits(image_bytes: usize) -> GpuRasterLimits {
         glyph_pages: GLYPH_PAGES,
         glyph_page_side: GLYPH_PAGE_SIDE,
         layer_textures: LAYER_TEXTURES,
-        layer_side: LAYER_SIDE,
+        layer_size: LAYER_SIZE,
         batch_commands: MAX_BATCH_COMMANDS,
         batch_bytes: MAX_BATCH_BYTES,
         image_bytes,
@@ -136,9 +137,17 @@ struct Recording {
     begun: bool,
 }
 
-/// The tiles recorded since the last batch: which of the jobs each is, what it
-/// will be, and the images left out of it.
-type Recorded = Vec<(usize, BatchTile, Vec<ImageDecodeRequest>)>;
+/// The tiles recorded since the last batch.
+type Recorded = Vec<RecordedTile>;
+
+struct RecordedTile {
+    /// Which of the jobs it is.
+    index: usize,
+    tile: BatchTile,
+    /// What of it only the CPU draws, and the images left out of it.
+    cpu_only: CpuOnly,
+    skipped: Vec<ImageDecodeRequest>,
+}
 
 /// Why the GPU process isn't sent something.
 enum NotSent {
@@ -231,6 +240,12 @@ impl GpuRaster {
         self.recording.as_ref().map(|recording| &recording.recorder)
     }
 
+    /// Whether it draws the tiles of the local root whose sink is `sink`: those
+    /// are of a size of their own.
+    pub(crate) fn draws_for(&self, sink: Option<FrameSinkId>) -> bool {
+        self.on && sink.is_some()
+    }
+
     /// Whether there is a glyph cache to let go of.
     pub(crate) fn has_glyphs(&self) -> bool {
         self.recording.is_some()
@@ -251,13 +266,14 @@ impl GpuRaster {
 
     /// Has the GPU process draw what it can of `jobs`, tiles of the local root
     /// whose sink is `sink`, as shared images of `images`, as `options` say:
-    /// what each came out as, or `None` for one to be drawn here.
+    /// what each came out as, or `None` for one that the CPU has to draw, whose
+    /// pixels it draws then ([`raster_pixels`](Self::raster_pixels)).
     pub(crate) fn raster(
         &mut self,
         sink: Option<FrameSinkId>,
         images: &Arc<SharedImages>,
         cache: &RasterCache,
-        jobs: &[RasterJob],
+        jobs: &[impl Borrow<RasterJob>],
         options: PlaybackOptions,
     ) -> Vec<Option<Rastered>> {
         let mut rastered = Vec::new();
@@ -268,25 +284,25 @@ impl GpuRaster {
         let _span = trace_event::trace_event!("GpuRaster::Record", tiles = jobs.len());
         let mut recorded = Recorded::new();
         for (index, job) in jobs.iter().enumerate() {
+            let job = job.borrow();
             // One a debug build draws to check its color, which takes its
             // pixels.
             if job.expect.is_some() {
                 continue;
             }
-            if recorded.len() == MAX_BATCH_TILES {
-                self.send_batch(sink, images, &mut recorded, &mut rastered);
-            }
-            let mut result = self.record(job, recorded.len(), cache, options);
-            if matches!(result, Err(NotRecorded::BatchFull)) {
-                self.send_batch(sink, images, &mut recorded, &mut rastered);
-                result = self.record(job, recorded.len(), cache, options);
-            }
-            match result {
-                Ok(skipped) => {
-                    let mailbox = images.next_mailbox();
-                    let size = raster::playback_size(&job.params);
-                    recorded.push((index, BatchTile { mailbox, size }, skipped));
-                }
+            let record = |recorder: &mut TileRecorder, target| {
+                recorder.record(target, &job.list, &job.ops, &job.params, cache, options)
+            };
+            match self.record(sink, images, &mut recorded, &mut rastered, record) {
+                Ok(skipped) => recorded.push(RecordedTile {
+                    index,
+                    tile: BatchTile {
+                        mailbox: images.next_mailbox(),
+                        size: raster::playback_size(&job.params),
+                    },
+                    cpu_only: CpuOnly::default(),
+                    skipped,
+                }),
                 // One that no batch has room for is the CPU's too.
                 Err(NotRecorded::CpuOnly | NotRecorded::BatchFull) => {}
                 Err(NotRecorded::Broken) => {
@@ -305,21 +321,90 @@ impl GpuRaster {
         rastered
     }
 
-    fn record(
+    /// Has the GPU process draw `drawn`, which the CPU drew: each of the jobs
+    /// that [`raster`](Self::raster) left to it, and which that is. What one
+    /// came out as is put into `rastered`. It draws no tiles any more if one
+    /// can't be sent.
+    pub(crate) fn raster_pixels(
         &mut self,
-        job: &RasterJob,
-        target: usize,
-        cache: &RasterCache,
-        options: PlaybackOptions,
-    ) -> Result<Vec<ImageDecodeRequest>, NotRecorded> {
-        let target = u32::try_from(target).map_err(|_| NotRecorded::BatchFull)?;
-        let recording = self.recording.get_or_insert_with(|| Recording {
-            recorder: TileRecorder::new(&limits(self.image_bytes)),
-            begun: false,
-        });
-        recording
-            .recorder
-            .record(target, &job.list, &job.ops, &job.params, cache, options)
+        sink: Option<FrameSinkId>,
+        images: &Arc<SharedImages>,
+        drawn: Vec<(usize, DrawnHere)>,
+        rastered: &mut [Option<Rastered>],
+    ) {
+        let Some(sink) = sink.filter(|_| self.on) else {
+            return;
+        };
+        let _span = trace_event::trace_event!("GpuRaster::RecordPixels", tiles = drawn.len());
+        let mut recorded = Recorded::new();
+        for (index, drawn) in drawn {
+            let DrawnHere {
+                pixels,
+                cpu_only,
+                skipped,
+            } = drawn;
+            if let Some(color) = scan(pixels.bytes()) {
+                rastered[index] = Some(Rastered::Solid {
+                    color,
+                    cpu_only,
+                    skipped,
+                });
+                continue;
+            }
+            let record =
+                |recorder: &mut TileRecorder, target| recorder.record_pixels(target, &pixels);
+            if let Err(why) = self.record(sink, images, &mut recorded, rastered, record) {
+                tracing::error!(?why, "the tiles are drawn on the CPU from now on");
+                self.on = false;
+                self.let_go();
+            }
+            if !self.on {
+                return;
+            }
+            recorded.push(RecordedTile {
+                index,
+                tile: BatchTile {
+                    mailbox: images.next_mailbox(),
+                    size: pixels.size(),
+                },
+                cpu_only,
+                skipped,
+            });
+        }
+        if !recorded.is_empty() {
+            self.send_batch(sink, images, &mut recorded, rastered);
+        }
+    }
+
+    /// Does `record` as the next tile's, after those of `recorded`: these go
+    /// first, if the batch has no room for one more.
+    fn record<T>(
+        &mut self,
+        sink: FrameSinkId,
+        images: &Arc<SharedImages>,
+        recorded: &mut Recorded,
+        rastered: &mut [Option<Rastered>],
+        record: impl Fn(&mut TileRecorder, u32) -> Result<T, NotRecorded>,
+    ) -> Result<T, NotRecorded> {
+        if recorded.len() == MAX_BATCH_TILES {
+            self.send_batch(sink, images, recorded, rastered);
+        }
+        let image_bytes = self.image_bytes;
+        let once = |recording: &mut Option<Recording>, target: usize| {
+            let target = u32::try_from(target).map_err(|_| NotRecorded::BatchFull)?;
+            let recording = recording.get_or_insert_with(|| Recording {
+                recorder: TileRecorder::new(&limits(image_bytes)),
+                begun: false,
+            });
+            record(&mut recording.recorder, target)
+        };
+        match once(&mut self.recording, recorded.len()) {
+            Err(NotRecorded::BatchFull) => {
+                self.send_batch(sink, images, recorded, rastered);
+                once(&mut self.recording, recorded.len())
+            }
+            result => result,
+        }
     }
 
     /// Sends what was recorded since the last batch: `recorded`'s tiles are
@@ -331,23 +416,29 @@ impl GpuRaster {
         recorded: &mut Recorded,
         rastered: &mut [Option<Rastered>],
     ) {
-        let tiles = recorded.iter().map(|&(_, tile, _)| tile).collect();
+        let tiles = recorded.iter().map(|recorded| recorded.tile).collect();
         if let Err(NotSent::NoRegion) = self.send_tiles(sink, tiles) {
             // They go nowhere, as those drawn here don't. Another GPU process
             // says itself that it draws tiles, once the local roots lost what
             // the one before had.
             self.on = false;
             self.recording = None;
-            for (index, ..) in recorded.drain(..) {
+            for RecordedTile { index, .. } in recorded.drain(..) {
                 rastered[index] = Some(Rastered::Gone);
             }
             return;
         }
-        for (index, BatchTile { mailbox, size }, skipped) in recorded.drain(..) {
+        for recorded in recorded.drain(..) {
+            let RecordedTile {
+                index,
+                tile: BatchTile { mailbox, size },
+                cpu_only,
+                skipped,
+            } = recorded;
             rastered[index] = Some(Rastered::Pixels {
                 size,
                 image: images.drawn_in_viz(mailbox),
-                cpu_only: CpuOnly::default(),
+                cpu_only,
                 skipped,
             });
         }

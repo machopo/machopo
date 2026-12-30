@@ -22,7 +22,7 @@
 | 　3c `compositor`：先送圖片再送 tile、已經在 GPU 上的不再解碼 | ✅ | 2026-12-30 |
 | 　3d 在真的兩個 process 上重量，整段驗收 | ✅ | 2026-12-30 |
 | 4 大的 tile，和剩下的畫法 | 🚧 | |
-| 　4a 用 GPU 畫時 tile 是 2048×512 | 🚧 | |
+| 　4a 用 GPU 畫時 tile 是 2048×512 | ✅ | 2026-12-30 |
 | 　4b 只重畫 tile 裡有變的部分 | ⬜ | |
 | 　4c 剩下的畫法：重複貼的 SVG 背景、有空隙的圖案、點陣的字 | ⬜ | |
 | 　4d 重量和整段驗收 | ⬜ | |
@@ -270,5 +270,26 @@
 - `test.py scenarios --window`：130 個裡過 128 個，沒過的是第 2 段就查過、和這份無關的那 2 個。
 - `test.py boundary` 整套 84 個情境都和預期的一樣，`--explore 20` 的 20 個新 seed 都過。
 - `test.py browser fuzz` 在 3b 跑過，之後沒有再動 `protocol` 和 Browser 這一側。
+
+### 第 4 段：大的 tile，和剩下的畫法
+
+**4a，2048×512 的 tile**（2026-12-30，同一台筆電）。GPU process 說「可以」之後整頁重切成大的 tile，說「不行」就切回 256×256。不用改 fork。
+
+- 換人畫時，準備 tile 的那一步把每個 layer 重切。正在閒的時候先畫離屏 tile 時換掉的話，看得到的部分在下一個 frame 之前補好。
+- **只有 CPU 會畫的 tile 也是大的**：CPU 畫好整塊，當成一張只有它用的圖片送過去，GPU process 原樣貼上去。沒有加新的訊息。不這樣做的話，一頁裡會有兩種大小的 tile。連圖片都送不出去時（一塊比圖片的上限還大），整頁換回 CPU，同一個 frame 就重切、重畫。
+- 疊圖層用的 texture 上限從 2048×2048 改成 4096×2048：模糊的圖層比它的 tile 大。用到多大才長到多大。錄下來的 9 頁裡，4096×2048、4096×1024、2048×1024 都沒有一塊因為這個上限留給 CPU；高度留 2048，是為了 tile 變高之後，模糊能從 tile 外面拿到的距離和以前差不多（768 px，以前 896）。
+- 閒的時候一次先畫 2 塊：中位數 0.8 到 1.4 ms、最長 1.7 ms，和 CPU 一批的 1 到 2 ms 一樣。1 塊是 0.2 到 1.1 ms，4 塊最長到 2.5 ms。
+- 留給 CPU 的都是圖案：CNN 一輪約 290 次，Stripe 和 MDN 各不到 10 次，其他沒有（4c）。
+- tile 的記憶體沒有超過上限的時候。
+
+順便修掉一個以前就有的錯（單獨一個 commit）：字剛好在兩個可以畫的位置中間時，跨過 tile 左邊或上邊的那個字，左右兩半會差 1/4 像素，上下會差一整個像素。CPU 畫的也一樣。是這次截圖比對時，MDN 有兩個字不一樣才發現的；只重畫一小塊時（4b）會更常碰到。
+
+檢查：
+
+- `compositor` 304 個、`raster` 161 個、`protocol` 188 個、`viz` 497 個測試過；`raster` 和 `viz` 的 GPU 測試在 lavapipe 上也過；`shell` 的 `gpu_raster` 過。和字、變形有關的 reftest 8 個過。
+- **mutation test**：46 條。第一次漏 9 條、有一條沒編成功，補了測試、拿掉一個多餘的判斷之後，剩下一條弄壞了也沒有差別（`docs/test-gaps.md`）。
+- `test.py browser fuzz`：五個各 4 分鐘，沒有找到問題。
+- 錄下來的 8 個網站各用兩種畫法截圖比：YouTube 最多差 5 階，其他除了會動的內容最多差 2 階，和 256×256 時一樣。
+- `sanity.py` 的八項、`protocol_overview.py --check`、`cargo fmt --check`、clippy 都過。
 
 **第 5 段在 Windows 上要看的**：shader 的 thread 沒有第一條 thread 的 token，而且 GPU process 進 sandbox 時它正在編。Linux 上沒有問題（seccomp 一次套到所有的 thread），2d 在真的 GPU process 裡確認過。

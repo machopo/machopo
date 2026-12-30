@@ -1,3 +1,4 @@
+use std::borrow::Borrow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, OnceLock};
 use std::time::Instant;
@@ -299,6 +300,9 @@ impl TileDrawInfo {
 /// scaled meet without a seam.
 const BORDER_TEXELS: f64 = 1.0;
 
+/// How many tiles are prepainted at once where the GPU process draws them.
+const GPU_PREPAINT_TILES: usize = 2;
+
 /// `rect` scaled by `scale` along each axis.
 fn scale_rect(rect: RectF, scale: Vector2dF) -> RectF {
     RectF::new(
@@ -321,8 +325,8 @@ fn map_rect(t: &Transform, rect: RectF) -> RectF {
 /// `cc::PictureLayerTiling` at a single scale, over `cc::TilingData`: the
 /// layer's content cut into a grid of tiles, of which only those near the
 /// viewport exist (`prepare_tiles` makes them, and drops the others), so a
-/// layer of any size costs only what is near. Each tile's texture is
-/// `tile_size` on a side, its bounds and [`BORDER_TEXELS`] on each side
+/// layer of any size costs only what is near. Each tile's texture is of
+/// `tile_size`, its bounds and [`BORDER_TEXELS`] on each side
 /// within the content (a layer as small as a tile has one tile, of no
 /// border). The grid is worked out in whole numbers: a content size past
 /// f32's integers, where adding a tile's width no longer moves on, still
@@ -333,13 +337,14 @@ struct PictureLayerTiling {
     contents_scale: Vector2dF,
     /// The content's size, physical pixels, rounded up.
     content_size: (f64, f64),
-    tile_size: u32,
+    /// Whoever draws the tiles tells it ([`cut_into`](Self::cut_into)).
+    tile_size: Size,
     /// The tiles there are, by row and column: in row order, as drawn.
     tiles: BTreeMap<(u64, u64), Tile>,
 }
 
 impl PictureLayerTiling {
-    fn new(content_size: SizeF, contents_scale: Vector2dF, tile_size: u32) -> Self {
+    fn new(content_size: SizeF, contents_scale: Vector2dF, tile_size: Size) -> Self {
         let size = |v: f32| f64::from(v).ceil().max(0.0);
         Self {
             contents_scale,
@@ -349,27 +354,39 @@ impl PictureLayerTiling {
         }
     }
 
-    /// How far apart the tiles start: a texture less its two borders
-    /// (`TilingData`'s inner size), a texel at least.
-    fn inner(&self) -> f64 {
-        (f64::from(self.tile_size) - 2.0 * BORDER_TEXELS).max(1.0)
+    /// Its tiles are of `tile_size` from now on: whether some of another size
+    /// went.
+    fn cut_into(&mut self, tile_size: Size) -> bool {
+        if self.tile_size == tile_size {
+            return false;
+        }
+        self.tile_size = tile_size;
+        !std::mem::take(&mut self.tiles).is_empty()
     }
 
-    /// How many tiles there are along an axis of `size`
+    /// How far apart the tiles start along an axis they are `side` long on: a
+    /// texture less its two borders (`TilingData`'s inner size), a texel at
+    /// least.
+    fn inner(side: u32) -> f64 {
+        (f64::from(side) - 2.0 * BORDER_TEXELS).max(1.0)
+    }
+
+    /// How many tiles, `side` long, there are along an axis of `size`
     /// (`TilingData::ComputeNumTiles`): those past the first take the
     /// texels the first's texture doesn't, an inner size each.
-    fn tile_count(&self, size: f64) -> f64 {
+    fn tile_count(side: u32, size: f64) -> f64 {
         if size <= 0.0 {
             return 0.0;
         }
-        (1.0 + ((size - 1.0 - 2.0 * BORDER_TEXELS) / self.inner()).floor()).max(1.0)
+        (1.0 + ((size - 1.0 - 2.0 * BORDER_TEXELS) / Self::inner(side)).floor()).max(1.0)
     }
 
-    /// Where tile `index` of `count` starts and ends along an axis of
+    /// Where tile `index`, `side` long, starts and ends along an axis of
     /// `size`, without its borders (`TilingData::TileBounds`): the first
     /// from 0, the last to the end.
-    fn bounds(&self, index: f64, count: f64, size: f64) -> (f64, f64) {
-        let inner = self.inner();
+    fn bounds(side: u32, index: f64, size: f64) -> (f64, f64) {
+        let inner = Self::inner(side);
+        let count = Self::tile_count(side, size);
         let start = if index == 0.0 {
             0.0
         } else {
@@ -396,8 +413,8 @@ impl PictureLayerTiling {
     )]
     fn tile_rects(&self, (row, column): (u64, u64)) -> (RectF, RectF) {
         let (width, height) = self.content_size;
-        let (x0, x1) = self.bounds(column as f64, self.tile_count(width), width);
-        let (y0, y1) = self.bounds(row as f64, self.tile_count(height), height);
+        let (x0, x1) = Self::bounds(self.tile_size.width, column as f64, width);
+        let (y0, y1) = Self::bounds(self.tile_size.height, row as f64, height);
         let rect = |x0: f64, y0: f64, x1: f64, y1: f64| {
             RectF::new(x0 as f32, y0 as f32, (x1 - x0) as f32, (y1 - y0) as f32)
         };
@@ -417,15 +434,15 @@ impl PictureLayerTiling {
     /// content space) touches, half-open
     /// (`TilingData::TileXIndexFromSrcCoord`).
     fn tiles_in(&self, rect: RectF) -> (std::ops::Range<u64>, std::ops::Range<u64>) {
-        let inner = self.inner();
         let (width, height) = self.content_size;
-        let span = |start: f32, length: f32, size: f64| {
+        let span = |side: u32, start: f32, length: f32, size: f64| {
+            let inner = Self::inner(side);
             let (start, end) = (f64::from(start), f64::from(start) + f64::from(length));
             let (start, end) = (start.max(0.0), end.min(size));
             if end <= start {
                 return 0..0;
             }
-            let last = (self.tile_count(size) - 1.0).max(0.0);
+            let last = (Self::tile_count(side, size) - 1.0).max(0.0);
             // The tile `start` is in, and the last that starts before
             // `end`.
             let first = ((start - BORDER_TEXELS) / inner).floor().clamp(0.0, last);
@@ -435,8 +452,8 @@ impl PictureLayerTiling {
             clamp_floor::<u64>(first)..clamp_floor::<u64>(past)
         };
         (
-            span(rect.y, rect.height, height),
-            span(rect.x, rect.width, width),
+            span(self.tile_size.height, rect.y, rect.height, height),
+            span(self.tile_size.width, rect.x, rect.width, width),
         )
     }
 
@@ -446,16 +463,13 @@ impl PictureLayerTiling {
     /// layer's space, CSS px) doesn't touch (cc's `PictureLayerTiling`
     /// taking over the active tree's tiles but the invalidated ones). A
     /// tile at the edge that grew or shrank is rastered again.
-    fn keeping(&self, content_size: SizeF, tile_size: u32, invalidation: &[RectF]) -> Self {
+    fn keeping(&self, content_size: SizeF, invalidation: &[RectF]) -> Self {
         let scale = self.contents_scale;
         let invalidated: Vec<RectF> = invalidation
             .iter()
             .map(|rect| scale_rect(*rect, scale))
             .collect();
-        let mut tiling = Self::new(content_size, scale, tile_size);
-        if tile_size != self.tile_size {
-            return tiling;
-        }
+        let mut tiling = Self::new(content_size, scale, self.tile_size);
         for (&index, tile) in &self.tiles {
             let (rect, raster_rect) = tiling.tile_rects(index);
             let kept = tile.content_rect == rect
@@ -755,6 +769,207 @@ pub(crate) enum Rastered {
     Gone,
 }
 
+/// A tile that the CPU drew for the GPU process to have.
+pub(crate) struct DrawnHere {
+    pub(crate) pixels: raster::TilePixels,
+    pub(crate) cpu_only: raster::CpuOnly,
+    pub(crate) skipped: Vec<raster::ImageDecodeRequest>,
+}
+
+/// Images of frames that were asked for: a tile that has yet to have one asks
+/// no more.
+type AskedFor = std::collections::HashSet<(u64, u32)>;
+
+/// What each of some tiles came out as and whether it has yet to have some of
+/// its images, and those of all of them.
+type RasteredOrAsked = (Vec<(Rastered, bool)>, Vec<raster::ImageDecodeRequest>);
+
+/// Draws a local root's tiles (`cc::RasterBufferProvider`): the GPU process
+/// what it can of them, if it does, and else the CPU.
+struct TileRasterer<'a> {
+    sink: Option<protocol::viz::FrameSinkId>,
+    images: &'a Arc<crate::SharedImages>,
+    cache: &'a raster::RasterCache,
+    pool: &'a RasterPool,
+    /// Counts those that the GPU process draws.
+    tiles: &'a mut usize,
+}
+
+impl TileRasterer<'_> {
+    /// `jobs` drawn as `options` say. An image that is missing is asked for
+    /// once: a tile whose missing ones were all in `asked` before is drawn with
+    /// them now (the cache may have let go of them since). `None` as
+    /// [`raster`](Self::raster).
+    fn raster_or_ask(
+        mut self,
+        gpu: &mut GpuRaster,
+        jobs: &[RasterJob],
+        options: raster::PlaybackOptions,
+        asked: Option<&AskedFor>,
+    ) -> Option<RasteredOrAsked> {
+        let rastered = self.raster(gpu, jobs, options)?;
+        let mut rastered: Vec<_> = rastered.into_iter().map(|one| (one, false)).collect();
+        let mut requests: Vec<raster::ImageDecodeRequest> = Vec::new();
+        let Some(asked) = asked else {
+            return Some((rastered, requests));
+        };
+        let mut index_by_key: HashMap<(u64, u32), usize> = HashMap::new();
+        let mut again = Vec::new();
+        for (index, (result, incomplete)) in rastered.iter_mut().enumerate() {
+            let skipped = match result {
+                Rastered::Solid { skipped, .. } | Rastered::Pixels { skipped, .. } => skipped,
+                Rastered::Gone => continue,
+            };
+            if skipped.is_empty() {
+                continue;
+            }
+            let is_new = |request: &&raster::ImageDecodeRequest| {
+                !asked.contains(&(request.image.id, request.image.frame_index))
+            };
+            let new: Vec<_> = skipped.iter().filter(is_new).cloned().collect();
+            if new.is_empty() {
+                again.push(index);
+            } else {
+                *incomplete = true;
+                merge_decode_requests(&mut requests, &mut index_by_key, new);
+            }
+        }
+        if !again.is_empty() {
+            let jobs: Vec<_> = again.iter().map(|&index| &jobs[index]).collect();
+            // They are counted already.
+            let mut counted = 0;
+            let mut rasterer = TileRasterer {
+                tiles: &mut counted,
+                ..self
+            };
+            let whole = rasterer.raster(gpu, &jobs, raster::PlaybackOptions::default())?;
+            for (index, one) in again.into_iter().zip(whole) {
+                rastered[index].0 = one;
+            }
+        }
+        Some((rastered, requests))
+    }
+
+    /// What each of `jobs` came out as. `None` once the GPU process, which
+    /// drew them, draws no more: they aren't of the size that the CPU's are.
+    fn raster<J: Borrow<RasterJob> + Sync>(
+        &mut self,
+        gpu: &mut GpuRaster,
+        jobs: &[J],
+        options: raster::PlaybackOptions,
+    ) -> Option<Vec<Rastered>> {
+        if !gpu.draws_for(self.sink) {
+            // Done with each where it was rastered: its pixels go to the GPU
+            // right away, not all of a frame's at once on this thread.
+            return Some(self.on_pool(jobs, |job| self.raster_here(job.borrow(), options)));
+        }
+        let mut rastered = gpu.raster(self.sink, self.images, self.cache, jobs, options);
+        let is_left = |(index, one): (usize, &Option<Rastered>)| one.is_none().then_some(index);
+        let left: Vec<usize> = rastered.iter().enumerate().filter_map(is_left).collect();
+        *self.tiles = jobs.len().saturating_sub(left.len());
+        // The CPU's pixels are the GPU process's to draw too: as many are kept
+        // here as are drawn at once.
+        for left in left.chunks(self.pool.num_threads().max(1)) {
+            let drawn = self.on_pool(left, |&index| self.draw_here(jobs[index].borrow(), options));
+            let drawn = left.iter().copied().zip(drawn).collect();
+            gpu.raster_pixels(self.sink, self.images, drawn, &mut rastered);
+        }
+        if !gpu.draws_for(self.sink) {
+            return None;
+        }
+        let all = rastered.into_iter();
+        Some(
+            all.map(|one| one.expect("drawn there or here, while it draws"))
+                .collect(),
+        )
+    }
+
+    /// Does `work` for each of `items`: on the pool's threads, if there are
+    /// some for more than one.
+    fn on_pool<T: Sync, R: Send>(
+        &self,
+        items: &[T],
+        work: impl Fn(&T) -> R + Send + Sync,
+    ) -> Vec<R> {
+        match (items.len() > 1).then(|| self.pool.get_or_init()).flatten() {
+            Some(pool) => {
+                use rayon::prelude::*;
+                pool.install(|| items.par_iter().map(work).collect())
+            }
+            None => items.iter().map(work).collect(),
+        }
+    }
+
+    /// Into a buffer of the pool, which goes to Viz as it is: the pixels aren't
+    /// copied here.
+    fn raster_here(&self, job: &RasterJob, options: raster::PlaybackOptions) -> Rastered {
+        let size = raster::playback_size(&job.params);
+        let len = size
+            .checked_byte_size()
+            .expect("a tile's pixels fit a usize");
+        debug_assert!(
+            len <= protocol::viz::MAX_SHARED_IMAGE_BYTES,
+            "a tile Viz takes from a renderer process"
+        );
+        // From a process apart from Viz's, waits for a region while none is
+        // free.
+        let Some(mut buffer) = self.images.take_buffer(len) else {
+            return Rastered::Gone;
+        };
+        let (cpu_only, skipped) = self.play(job, options, buffer.pixels_mut());
+        if let Some(color) = scan(buffer.pixels()) {
+            self.images.recycle(buffer);
+            return Rastered::Solid {
+                color,
+                cpu_only,
+                skipped,
+            };
+        }
+        let _upload = trace_event::trace_event!("TileManager::UploadTile");
+        let image = self.images.create(size, buffer);
+        Rastered::Pixels {
+            size,
+            image,
+            cpu_only,
+            skipped,
+        }
+    }
+
+    /// For the GPU process to be sent with its next batch.
+    fn draw_here(&self, job: &RasterJob, options: raster::PlaybackOptions) -> DrawnHere {
+        let size = raster::playback_size(&job.params);
+        let pixels = raster::TilePixels::new(size);
+        let mut pixels = pixels.expect("a tile is no larger than a texture may be");
+        let (cpu_only, skipped) = self.play(job, options, pixels.bytes_mut());
+        DrawnHere {
+            pixels,
+            cpu_only,
+            skipped,
+        }
+    }
+
+    fn play(
+        &self,
+        job: &RasterJob,
+        options: raster::PlaybackOptions,
+        pixels: &mut [u8],
+    ) -> (raster::CpuOnly, Vec<raster::ImageDecodeRequest>) {
+        let RasterJob {
+            list, ops, params, ..
+        } = job;
+        let played = raster::playback_into_slice_with_options(
+            list, ops, params, self.cache, pixels, options,
+        );
+        (played.cpu_only, played.skipped_images)
+    }
+}
+
+/// The one color that `pixels` are, if they are.
+pub(crate) fn scan(pixels: &[u8]) -> Option<Color> {
+    let _scan = trace_event::trace_event!("TileManager::ScanTile");
+    TileDrawInfo::solid_color(pixels)
+}
+
 impl LayerTreeHostImpl {
     pub(crate) fn new(
         settings: LayerTreeSettings,
@@ -828,7 +1043,8 @@ impl LayerTreeHostImpl {
         let previous = self.pending_tree.as_ref().or(self.active_tree.as_ref());
         let previous_document = previous.map(|tree| tree.document_id);
         let same_document = previous_document == Some(state.document_id);
-        let tile_size = self.settings.default_tile_size;
+        // As the CPU draws them, till they are prepared: there are none.
+        let tile_size = self.settings.tile_size(false);
         let mut dropped_incomplete = false;
         let layers: Vec<LayerImpl> = std::mem::take(&mut state.layers)
             .into_iter()
@@ -868,7 +1084,7 @@ impl LayerTreeHostImpl {
                                 if last.tiling.tiles.values().any(|t| t.incomplete_images) {
                                     dropped_incomplete = true;
                                 }
-                                last.tiling.keeping(size, tile_size, invalidation)
+                                last.tiling.keeping(size, invalidation)
                             }
                             _ => PictureLayerTiling::new(size, contents_scale, tile_size),
                         };
@@ -2945,9 +3161,15 @@ impl LayerTreeHostImpl {
 
     /// Default tile batch per idle prepaint slice: one parallel wave across
     /// the raster pool (at least 4 tiles, ~1-2 ms) before yielding back to
-    /// `CompositorRunner`'s message queue.
-    pub(crate) fn prepaint_chunk_size(&self) -> usize {
-        self.raster_pool.num_threads().max(4)
+    /// `CompositorRunner`'s message queue; of the larger ones that the GPU
+    /// process draws, which are recorded one after another,
+    /// [`GPU_PREPAINT_TILES`].
+    pub(crate) fn prepaint_chunk_size(&mut self, gpu: &GpuRaster) -> usize {
+        if gpu.draws_for(self.frame_sink.frame_sink_id()) {
+            GPU_PREPAINT_TILES
+        } else {
+            self.raster_pool.num_threads().max(4)
+        }
     }
 
     /// Whether offscreen prepaint tiles remain inside the active tree's
@@ -3016,6 +3238,8 @@ impl LayerTreeHostImpl {
             ),
         };
         let limits = self.tile_memory_limits();
+        let sink = self.frame_sink.frame_sink_id();
+        let tile_size = self.settings.tile_size(gpu.draws_for(sink));
         let Some(tree) = (match mode {
             PrepareTilesMode::PrepaintChunk(_) => self.active_tree.as_mut(),
             PrepareTilesMode::FullInterest | PrepareTilesMode::VisibleOnly => {
@@ -3092,6 +3316,13 @@ impl LayerTreeHostImpl {
                 LayerImpl::Picture(layer) => layer,
                 LayerImpl::Surface(_) | LayerImpl::Texture(_) | LayerImpl::Video(_) => continue,
             };
+            if layer.tiling.cut_into(tile_size)
+                && matches!(mode, PrepareTilesMode::PrepaintChunk(_))
+            {
+                // The visible ones went too: they are prepared before the next
+                // frame is drawn.
+                self.tiles_prepared_for = None;
+            }
             // Always retain already-rastered tiles across the full interest
             // rect so a visible-only pass (e.g. during window shrink) does not
             // discard valid offscreen tiles.
@@ -3285,121 +3516,29 @@ impl LayerTreeHostImpl {
             }
         }
 
-        // Raster, on the shared pool's threads if there are tiles for more than
-        // one; reading each tile's pixels for one color there too.
-        let cache = self.raster_cache.as_ref();
-        // Done with each tile where it was rastered: its pixels go to the
-        // GPU, or into what is kept, right away, not all of a frame's at
-        // once on this thread.
-        let images = &self.settings.shared_images;
-        let skip_uncached_images = checker_skip_attempted.is_some();
-        let raster_one = |job: &RasterJob, skip_uncached: bool| {
-            // Into a buffer of the pool, which goes to Viz as it is: the
-            // pixels aren't copied here.
-            let size = raster::playback_size(&job.params);
-            let len = size
-                .checked_byte_size()
-                .expect("a tile's pixels fit a usize");
-            debug_assert!(
-                len <= protocol::viz::MAX_SHARED_IMAGE_BYTES,
-                "a tile Viz takes from a renderer process"
-            );
-            // From a process apart from Viz's, waits for a region while
-            // none is free.
-            let Some(mut buffer) = images.take_buffer(len) else {
-                return Rastered::Gone;
-            };
-            let raster::Played {
-                cpu_only,
-                skipped_images,
-                ..
-            } = raster::playback_into_slice_with_options(
-                &job.list,
-                &job.ops,
-                &job.params,
-                cache,
-                buffer.pixels_mut(),
-                raster::PlaybackOptions {
-                    skip_uncached_images: skip_uncached,
-                },
-            );
-            let scan = trace_event::trace_event!("TileManager::ScanTile");
-            let solid = TileDrawInfo::solid_color(buffer.pixels());
-            drop(scan);
-            if let Some(color) = solid {
-                images.recycle(buffer);
-                return Rastered::Solid {
-                    color,
-                    cpu_only,
-                    skipped: skipped_images,
-                };
-            }
-            let _upload = trace_event::trace_event!("TileManager::UploadTile");
-            let image = images.create(size, buffer);
-            Rastered::Pixels {
-                size,
-                image,
-                cpu_only,
-                skipped: skipped_images,
-            }
+        let rasterer = TileRasterer {
+            sink,
+            images: &self.settings.shared_images,
+            cache: self.raster_cache.as_ref(),
+            pool: self.raster_pool.as_ref(),
+            tiles: &mut prepared.on_gpu,
         };
-        // What the GPU process draws of them, and here what is left.
-        let sink = self.frame_sink.frame_sink_id();
         let options = raster::PlaybackOptions {
-            skip_uncached_images,
+            skip_uncached_images: checker_skip_attempted.is_some(),
         };
-        let drawn = gpu.raster(sink, images, cache, &jobs, options);
-        let left = drawn.iter().filter(|drawn| drawn.is_none()).count();
-        prepared.on_gpu = drawn.len().saturating_sub(left);
-        let raster = |(job, drawn): (&RasterJob, Option<Rastered>)| {
-            drawn.unwrap_or_else(|| raster_one(job, skip_uncached_images))
+        let Some((rastered, checker_requests)) =
+            rasterer.raster_or_ask(gpu, &jobs, options, checker_skip_attempted)
+        else {
+            // The GPU process draws no more, and the CPU's tiles are of another
+            // size.
+            return self.prepare_tiles_with_mode(
+                mode,
+                prepaint_skip_attempted,
+                checker_skip_attempted,
+                retry_incomplete_visible,
+                gpu,
+            );
         };
-        let rastered: Vec<Rastered> =
-            match (left > 1).then(|| self.raster_pool.get_or_init()).flatten() {
-                Some(pool) => {
-                    use rayon::prelude::*;
-                    pool.install(|| jobs.par_iter().zip(drawn).map(raster).collect())
-                }
-                None => jobs.iter().zip(drawn).map(raster).collect(),
-            };
-
-        // If every skipped image in a tile was already attempted once on this
-        // active tree (e.g. evicted from the 128 MiB RasterCache under memory
-        // pressure), synchronously re-raster just that tile so CheckerImaging
-        // is guaranteed to terminate in one round.
-        let mut checker_requests: Vec<raster::ImageDecodeRequest> = Vec::new();
-        let mut checker_index: HashMap<(u64, u32), usize> = HashMap::new();
-        let mut resolved: Vec<(RasterJob, Rastered, bool)> = Vec::with_capacity(jobs.len());
-        for (job, result) in jobs.into_iter().zip(rastered) {
-            let skipped = match &result {
-                Rastered::Solid { skipped, .. } | Rastered::Pixels { skipped, .. } => {
-                    skipped.as_slice()
-                }
-                Rastered::Gone => &[],
-            };
-            if let Some(attempted) = checker_skip_attempted
-                && !skipped.is_empty()
-            {
-                let mut new_for_tile: Vec<raster::ImageDecodeRequest> = skipped
-                    .iter()
-                    .filter(|req| !attempted.contains(&(req.image.id, req.image.frame_index)))
-                    .cloned()
-                    .collect();
-                if new_for_tile.is_empty() {
-                    let sync_result = raster_one(&job, false);
-                    resolved.push((job, sync_result, false));
-                } else {
-                    merge_decode_requests(
-                        &mut checker_requests,
-                        &mut checker_index,
-                        new_for_tile.drain(..),
-                    );
-                    resolved.push((job, result, true));
-                }
-            } else {
-                resolved.push((job, result, false));
-            }
-        }
 
         let Some(tree) = (match mode {
             PrepareTilesMode::PrepaintChunk(_) => self.active_tree.as_mut(),
@@ -3410,7 +3549,7 @@ impl LayerTreeHostImpl {
             self.needs_prepaint = false;
             return Vec::new();
         };
-        for (job, result, incomplete_images) in resolved {
+        for (job, (result, incomplete_images)) in jobs.into_iter().zip(rastered) {
             if matches!(result, Rastered::Gone) {
                 continue;
             }
@@ -8002,7 +8141,8 @@ mod tests {
             6
         );
         let one = gfx::Vector2dF::new(1.0, 1.0);
-        let tiling = super::PictureLayerTiling::new(SizeF::new(4.0e9, 4.0e9), one, 256);
+        let tiling =
+            super::PictureLayerTiling::new(SizeF::new(4.0e9, 4.0e9), one, Size::new(256, 256));
         let end = 4.0e9_f32;
         let (rows, columns) = tiling.tiles_in(RectF::new(end - 300.0, end - 300.0, 1000.0, 1000.0));
         // 254 texels apart (256 less the two borders): the first 255 wide,
@@ -8012,11 +8152,37 @@ mod tests {
         assert_eq!(last.x + last.width, end);
         // A rect up to a tile's end touches it alone; one from its last
         // pixel, it alone too.
-        let small = super::PictureLayerTiling::new(SizeF::new(300.0, 100.0), one, 256);
+        let small =
+            super::PictureLayerTiling::new(SizeF::new(300.0, 100.0), one, Size::new(256, 256));
         assert_eq!(small.tiles_in(RectF::new(0.0, 0.0, 255.0, 1.0)).1, 0..1);
         assert_eq!(small.tiles_in(RectF::new(254.5, 0.0, 0.5, 1.0)).1, 0..1);
         assert_eq!(small.tiles_in(RectF::new(254.5, 0.0, 1.0, 1.0)).1, 0..2);
         assert_eq!(small.tiles_in(RectF::new(255.0, 0.0, 1.0, 1.0)).1, 1..2);
+        // As wide as they are told to be, and as high; none is as it was
+        // once that is another.
+        let wide = Size::new(200, 60);
+        let mut wide = super::PictureLayerTiling::new(SizeF::new(300.0, 100.0), one, wide);
+        assert_eq!(
+            wide.tiles_in(RectF::new(0.0, 0.0, 1000.0, 1000.0)),
+            (0..2, 0..2)
+        );
+        assert_eq!(
+            wide.tiles_in(RectF::new(199.0, 0.0, 1.0, 59.0)),
+            (0..1, 1..2)
+        );
+        assert_eq!(
+            wide.tile_rects((1, 0)),
+            (
+                RectF::new(0.0, 59.0, 199.0, 41.0),
+                RectF::new(0.0, 58.0, 200.0, 42.0)
+            )
+        );
+        assert!(!wide.cut_into(Size::new(200, 60)));
+        assert!(!wide.cut_into(Size::new(60, 200)), "there were none");
+        assert_eq!(
+            wide.tiles_in(RectF::new(0.0, 0.0, 1000.0, 1000.0)),
+            (0..1, 0..6)
+        );
         // A last tile cut at the content's edge, its border too.
         assert_eq!(
             small.tile_rects((0, 0)),

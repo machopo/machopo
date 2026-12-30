@@ -6,7 +6,7 @@ const LIMITS: GpuRasterLimits = GpuRasterLimits {
     glyph_pages: 1,
     glyph_page_side: 64,
     layer_textures: 1,
-    layer_side: 64,
+    layer_size: (64, 64),
     batch_commands: 1,
     batch_bytes: 1,
     image_bytes: 10 * 16 * 16 * 4,

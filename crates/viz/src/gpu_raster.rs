@@ -19,7 +19,7 @@ use crossbeam_channel::Receiver;
 use protocol::SharedBuffer;
 use protocol::gpu_channel::GpuRasterDrivers;
 use protocol::gpu_raster::{
-    GLYPH_PAGE_SIDE, GLYPH_PAGES, ImagePart, LAYER_SIDE, LAYER_TEXTURES, MAX_BATCH_BYTES,
+    GLYPH_PAGE_SIDE, GLYPH_PAGES, ImagePart, LAYER_SIZE, LAYER_TEXTURES, MAX_BATCH_BYTES,
     MAX_BATCH_COMMANDS,
 };
 use protocol::viz::ChildProcessId;
@@ -319,7 +319,8 @@ fn settings() -> RenderSettings {
     memory.glyph_atlas_config.max_atlases = GLYPH_PAGES.into();
     memory.glyph_atlas_config.atlas_size = (GLYPH_PAGE_SIDE, GLYPH_PAGE_SIDE);
     memory.layers_config.max_textures = Some(LAYER_TEXTURES.into());
-    memory.layers_config.max_texture_size = SizeU16::new(LAYER_SIDE);
+    let (width, height) = LAYER_SIZE;
+    memory.layers_config.max_texture_size = SizeU16::from_wh(width, height);
     RenderSettings::default().with_memory_settings(memory)
 }
 
