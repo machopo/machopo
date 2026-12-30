@@ -1,0 +1,211 @@
+# RFC 0286：介面的翻譯，和告訴網頁的語言
+
+- 開始日期：2026-12-30
+- 狀態：👍 已接受：2026-12-30
+- 細節：`details.md`
+
+## 摘要
+
+machopo 的介面可以有很多語言，預設跟著系統；第一批是繁體中文、簡體中文、日文和韓文。翻譯放在 TOML 檔，句子用 MessageFormat 2（Unicode 的標準）寫，一種語言一個資料夾，建置時檢查、編進執行檔。網頁看到的語言（`navigator.languages`、`Accept-Language`、`Intl`）也由同一個地方決定，不再各說各話。machopo.org 用同一種格式，在建置時產生每種語言的頁面。
+
+## 動機
+
+現況（2026-12-30，在系統是繁體中文的 Windows 11 上，`main` 的 `39c07877d`）：
+
+| | machopo | Chrome |
+| --- | --- | --- |
+| 介面 | 英文，寫死在程式裡 | 繁體中文 |
+| `navigator.languages`、`Accept-Language` | `en-US`、`en`，寫死 | `zh-TW`、`zh`、`en-US`、`en` |
+| `Intl` 的預設語言 | `zh-TW` | `zh-TW` |
+| 沒填必填欄位的提示 | `Please fill out this field.` | 「請填寫這個欄位。」 |
+
+三個問題：
+
+- **介面只有英文**，而且句子用程式拼：全螢幕的提示是 `Press`、`Esc`、`to exit full screen` 三段接起來，日文的按鍵在最前面，照這樣翻不出來。
+- **告訴網頁的語言自相矛盾**：網站以為使用者讀英文，日期和數字卻照系統的語言排。會看語言的網站一律給英文版。
+- **之後會越來越多字**：下載、右鍵選單、設定都還沒做。現在 57 句（不含錯誤頁），先把規矩定好，之後新的字一開始就能翻。
+
+目標：
+
+1. 介面和 machopo 自己放進網頁的字（表單的提示、沒有文字的送出按鈕、影音控制列）都能翻，加一種語言只要加檔案。
+2. 語言預設跟著系統，`--lang` 可以指定。
+3. 網頁問到的語言，四個地方說的一樣。
+4. 少翻一句時顯示英文，不會空白、不會結束程式；翻譯寫錯時編不過，漏翻時建置會說。
+5. 自動化和測試一律是 `en-US`，不看機器的設定。
+6. machopo.org 的首頁和下載頁有同樣的語言。
+
+**不在範圍內**：
+
+- **由右到左的版面**（阿拉伯文、希伯來文的介面左右相反）：要改 `ui` 的排版，等有人要翻這些語言時再做。
+- **在介面上選語言**：machopo 還沒有設定頁。有了之後，選的結果蓋過系統的。
+- **網頁照 `lang` 選漢字的字形**：同一個「直」字，Chrome 在 `lang=ja` 用日本的字形，machopo 不分（`details.md` 的「漢字的字形」）。這是網頁選字型的事，要另一份 RFC；machopo 自己的介面在這份裡就照語言選。
+- **`--help`、log、DevTools 的 console 訊息、`about:demo`、JavaScript 例外的訊息**：照舊是英文，是給開發者看的。
+- **翻譯網頁的內容**。
+
+要解決的 `docs/limitations.md` 裡的限制：
+
+- 「網路」的 `Accept-Language` 那一條：不讀系統的語言、沒有 `--lang`（留下 `Emulation.setUserAgentOverride`）。
+
+## 設計概要
+
+**使用 machopo 的人**：系統是繁體中文，打開就是繁體中文。`machopo --lang=ja` 用日文開一次。系統的語言沒有翻譯時是英文。改了系統的語言，重開 machopo 才會換（Chrome 也是）。
+
+**翻譯的人**：每種語言一個資料夾，裡面是純文字：
+
+```toml
+# crates/l10n/locales/en-US/permissions.toml
+[messages]
+# $origin 是網站，例如 https://example.com
+popups-always-allow = "Always allow pop-ups from {$origin}"
+cookies-duration = '''
+.input {$days :integer}
+.match $days
+one {{Allowed access lasts {$days} day.}}
+*   {{Allowed access lasts {$days} days.}}
+'''
+
+# crates/l10n/locales/zh-TW/permissions.toml
+[messages]
+popups-always-allow = "一律允許 {$origin} 的彈出式視窗"
+cookies-duration = "允許後 {$days :integer} 天內有效。"
+```
+
+英文分單數和複數，中文不分：每種語言自己決定要不要分，程式不用管。
+
+**寫程式的人**：在 `en-US` 加一句，之後像函式一樣用；變數少給一個就編不過：
+
+```rust
+strings.popups_always_allow(origin)
+```
+
+意思變了就換一個新的名字，舊的翻譯才不會繼續用在新的意思上（Firefox 的規矩）；只改錯字不用換。
+
+## 詳細設計
+
+### 架構
+
+新的 crate `l10n`（對應 Chromium 的 `ui/base/l10n` 和 `ui/strings`），建在 [`message-format`](https://github.com/forest-rs/message-format) 上，其他 crate 都不直接用它：
+
+- `locales/<語言>/*.toml`，照用在哪裡分檔：`browser`（分頁、選單）、`permissions`（彈出視窗、cookie）、`page`（表單、影音控制列）、`errors`（當掉的分頁、錯誤頁）。
+- **build script** 讀每種語言，檢查之後編成二進位，放進執行檔：renderer 在 sandbox 裡讀不了檔案，下載的 machopo 也照樣只有一個執行檔。執行時不讀 MessageFormat 2 的語法。
+- **檢查**：語法、`en-US` 沒有的句子、沒有的變數、沒有的函式（`:integer` 打錯）是建置失敗，說出是哪一個檔案的哪一句。少翻的句子、少用的變數是警告。
+- **函式**由同一個 build script 從 `en-US` 產生，一句一個。有兩個以上的變數的，收一個有欄位名稱的 struct：`too_long(TooLong { max, length })`，不會把兩個數字寫反。函式回傳 `String`，不回 `Result`：排不出來時記一筆 log，改用帶佔位符的結果，UI 不用每一處都處理。
+- **備用**：一句一句找，選定的語言沒有就用 `en-US` 的，單複數也照英文的規則。
+
+資料夾是 `zh-TW`、`zh-CN`、`ja`、`ko`，和 `--lang`、告訴網頁的語言、網站的網址用同一套名字。`message-format` 找不到一樣的語言時，照 CLDR 往上一層找（`zh-HK` 找 `zh-Hant`，`zh-SG` 找 `zh`），不會找旁邊的 `zh-TW`，所以 build script 有一張兩行的對照表，把 `zh-TW` 登記成 `zh-Hant`、`zh-CN` 登記成 `zh`。這樣香港、澳門看到繁體，新加坡看到簡體；之後有香港的翻譯時加一個 `zh-HK` 就好。繁體少翻一句時用英文，不拿簡體代替，反過來也一樣。
+
+誰拿著它：
+
+- **Browser**：UI thread 上一份，`Chrome`（畫 UI 的那一層）借給各個元件。排一句話要 `&mut`（裡面記著用過的句子和數字的格式），所以是一路傳下去的可變借用，不用 `RefCell`。
+- **renderer**：main thread 第一次要用時才建。大多數的網頁用不到，不讓開分頁變慢。
+- 編好的資料是唯讀的，一個 process 一份；**選了哪個語言**跟著每一份走，不是全域變數，測試才能在同一個 process 裡開不同語言的瀏覽器。
+
+### 語言從哪裡來
+
+啟動時決定一次：
+
+1. `--lang`。
+2. 自動化的 pipe、headless 和測試：`en-US`。
+3. 系統的語言清單，照順序。三個平台用 `sys-locale` 這個 crate 讀：Windows 是使用者的顯示語言，macOS 是「偏好的語言」，Linux 是 `LANGUAGE`、`LC_ALL`、`LC_MESSAGES`、`LANG`。
+4. 都沒有就是 `en-US`。
+
+從這份清單算出兩樣東西，分開算：
+
+- **介面的語言**：第一個有翻譯的，都沒有時用英文。
+- **告訴網頁的語言**：一張固定的表，一種語言一列，照 Chrome 的 52 種抄。例如 `zh-TW` 是 `zh-TW, zh, en-US, en`，`ja` 是 `ja, en-US, en`。用系統的清單裡第一個在表上的，都沒有時用 `en-US, en`；系統的清單本身不告訴網頁。`navigator.languages`、`Accept-Language` 和 SVG 的 `systemLanguage` 用那一列的清單，`Intl` 用那一列的名稱（德文的清單是 `de-DE, de, …`，`Intl` 是 `de`，和 Chrome 一樣）。
+
+所以系統是日文、machopo 還沒有日文時，介面是英文，網頁還是知道使用者讀日文。
+
+兩樣都由 Browser 算好，在第一則訊息裡交給 renderer，renderer 不自己問系統。V8 的 `Intl` 在 V8 啟動時照它設（`v8::icu::set_default_locale`），Linux 的 sandbox 就不必再放行語系的環境變數。
+
+`site::user_agent` 的 `DEFAULT_LANGUAGES`、`layout` 的 SVG `systemLanguage` 自己的一份，都改成讀這一份。
+
+### 介面的排版
+
+英文的寬度寫死在程式裡的有兩處：cookie 氣泡的按鈕（76 px）和「Allowed」／「Blocked」（72 px），改成照文字量。全螢幕的提示改成一句 `Press {#key}{$key}{/key} to exit full screen`：`{#key}` 是 MessageFormat 2 的標記，排的時候分成幾段交出來，標記裡的那一段畫成按鍵。
+
+**字型**：漢字的字形中日韓不同，介面的字型要照介面的語言選。`ui` 的字型清單現在是 `system-ui`、`sans-serif`，後面加一個那種語言的字型（Windows 上是微軟正黑體、微軟雅黑體、Yu Gothic、Malgun Gothic 的 UI 版）；英文字母還是用前面的。字型的名稱問系統，不寫死，而且要在介面畫第一個字之前問：`fontique` 把「沒說語言」和 `zh-CN` 當成同一格快取，先問的算數（`details.md` 的「漢字的字形」）。
+
+網站的名稱照舊由 Browser 填進句子，翻譯只決定它放哪裡。MessageFormat 2 預設在變數前後加看不見的方向隔離字元，免得由右到左的網址打亂整句。介面留著它，`ui` 的文字要認得、不畫成方框；網頁讀得到的字（`page` 那一份的 `validationMessage`）在編的時候關掉，不讓網頁拿到多出來的字元。
+
+### 網站
+
+machopo.org 是另一個 repo，用 Astro 建置，放在 GitHub Pages（沒有伺服器可以照 `Accept-Language` 選）。所以建置時產生每種語言的頁面（「已決定的事項」第 6 條）：
+
+- 語言和瀏覽器一樣。英文留在現在的網址，其他語言多一層：`/zh-tw/download/`、`/zh-cn/`、`/ja/`、`/ko/`。用 Astro 內建的 i18n。
+- 翻譯是同一種 TOML，Astro 本來就會讀；建置時用 npm 的 `messageformat` 排成句子、寫進 HTML，瀏覽器端不多載入函式庫。
+- 右上角選語言；`<link rel="alternate" hreflang>` 告訴搜尋引擎。不照瀏覽器的語言自動轉址：分享出去的網址，每個人看到的都一樣。
+- 先翻首頁和下載頁。消息是 Markdown，一種語言一個檔，沒翻的顯示英文。WPT 和 Benchmarks 是給開發者看的，字多半在 script 裡（六個檔約 90 句），先留英文。
+- 翻譯檔放在網站自己的 repo：和瀏覽器沒有共用的句子，共用的只有一份用詞表（「分頁」「彈出式視窗」）。
+
+### 測試
+
+- **每種語言**：寫錯的由 build script 擋下（「架構」的檢查）。測試再把每一句都排一次，給各種變數（0、1、很大的數字，由右到左的網站），沒有錯誤；檢查本身也有測試：每一種寫錯的檔案各一份，建置要失敗。
+- **沒有寫死的字**：假語言 `en-XA`（Chromium 也有）由 build script 從 `en-US` 產生，把英文換成帶重音、加長三分之一的字；只在測試的建置裡有。用它開每一種氣泡和當掉的分頁：畫面上還有普通的英文就是漏了，字被切掉就是寬度寫死了。
+- **語言的選法**：`--lang`、系統的清單、`zh-HK`、`zh-CN`、`zh-SG`、`ja-JP`、沒有翻譯的、不認得的、亂寫的，三個平台的讀法換成測試給的清單。
+- **四個地方一致**：同一個瀏覽器裡 `navigator.languages`、`Accept-Language`、`Intl`、SVG 的 `systemLanguage` 都照表上的同一列，worker 和跨網站的 iframe 也是；`zh-TW`、`ja`、`de` 和 Chrome 量到的一樣。
+- **字型**：四種語言各問一次「直」和「あ」「한」用哪個字型，日文的漢字和假名要是同一個；先問過「沒說語言」的也要對。
+- **情境**：四種語言的瀏覽器各開一次每一種氣泡，截圖給人看。
+- 翻得好不好只能靠人看，記進 `docs/test-gaps.md`；還沒有人審過的語言記進 `docs/limitations.md`。
+
+### 分階段
+
+1. **`l10n` 和介面**：先把 ICU4X 整組（`icu_normalizer`、`icu_properties`、`icu_segmenter`、`icu_calendar`）從 2.3 升到 2.4，自己一個 commit，跑過用到它的 crate（`text`、`layout`、`dom`、`dom_api`、`driver`）的測試、文字的 WPT 和 `Temporal`（V8 的 `Temporal` 用 `icu_calendar`）再往下；然後是 crate、`--lang`、讀系統的語言，介面現有的字改成 `en-US` 和第一批的四種翻譯，寬度、字型和全螢幕的提示，`en-XA`。
+2. **網頁看到的**：四個地方的語言，表單的提示、送出和重設按鈕、影音控制列。
+3. **錯誤頁**：現在只有 `ERR_NAME_NOT_RESOLVED` 這種代碼和技術的說明，改成看得懂的一句，代碼留在下面。
+4. **網站**：machopo.org 的首頁和下載頁。等第 1 段做完，用它定好的用詞；不等第 2、3 段。
+
+[RFC 0276](../0276-js-dialogs-and-external-protocols/README.md)（對話框）改到和第 1 段同樣的兩個氣泡，又多了十幾句要翻的字，做完的部分已經在 `main` 上（「已決定的事項」第 5 條），第 1 段不用再等。
+
+## 缺點
+
+- **`message-format` 很新**：0.2.0 在 2026-12-17 才發佈，幾乎只有一個人維護，還沒有別人的 crate 用它，之後的版本多半還會改 API。守法是只有 `l10n` 碰得到它，版本用 `=` 釘住；句子是標準的語法，不行時換別的實作，翻譯不用重寫。
+- **多 8 個第三方 crate**（`message-format`，其餘是 ICU4X 的），加上 `sys-locale`，和只在建置時用的 `message-format-resource-toml`。執行檔大約多 0.7 到 0.8 MB（168 MB 的 0.5%），每種語言再多 4 KB（`details.md` 的「原型」）。
+- **ICU4X 要整組一起升**：它的 crate 互相釘住版本，不能只升一部分，斷行和雙向文字的資料也跟著換。
+- **沒有現成的翻譯網站**：Pontoon 的清單上沒有 MessageFormat 2。現在由人直接改檔案。
+- **每一種語言都要有人看**：機器翻的可以當草稿，翻得對不對還是要靠讀那種語言的人。第一批就有四種，之後每加或改一句，四種都要再看一次。
+- **網頁多知道使用者讀哪種語言**：現在每個 machopo 都說 `en-US`。知道的只有是哪一種，不是系統的整份清單（「語言從哪裡來」），和 Chrome 一樣多。
+- **在介面上換不回英文**：還沒有設定頁，翻得不好時只能用 `--lang=en-US` 開。
+
+## 理由和其他做法
+
+- **Fluent**（Firefox 用的）：`fluent-bundle` 成熟，Pontoon 也支援。但它在執行時才讀語法，檢查和函式都要自己寫；帶進 9 個 crate，其中語言和複數的部分和已經有的 ICU4X 重複；最後一版是 2025-05-22。兩種格式的能力差不多，選的是標準和建置時的檢查，代價是用一個很新的 crate。
+- **等 ICU4X 自己的 MessageFormat 2**：最自然，但 2026-12 還只有內部的 parser，不知道什麼時候能用。做好之後可以換過去。
+- **gettext 的 `.po`**：工具最多，但句子的名稱就是英文原文，改錯字所有翻譯都要重對；複數的規則寫在檔頭，一句裡兩個數字（「請縮短到 $max 個字，現在有 $len 個」）做不到。
+- **自己寫一張表**（每種語言一個 Rust 檔）：不加依賴，現在的 57 句也夠用。但是翻譯的人要會改 Rust，複數的規則要自己寫，網站也不能用同一種檔案。
+- **照 Chromium 用 GRIT**（`.grd`、`.xtb`）：綁著 Google 自己的翻譯流程，是 XML，給人直接編輯很難寫。
+- **執行時從執行檔旁邊讀檔案**：翻譯的人不用重編就看得到，但是下載檔要多帶資料夾，renderer 也要 Browser 幫它讀。開發時要用的話，之後加一個只在 debug 有的開關。
+
+完整的比較在 `details.md`。
+
+## 先例
+
+| | 格式 | 語言怎麼選 | 少翻一句 |
+| --- | --- | --- | --- |
+| Chromium | `.grd` 加 `.xtb`，複數用 ICU MessageFormat；每種語言一個資料檔 | `--lang` 或設定，再來是系統的 | 英文 |
+| Firefox | Fluent；舊的還有 `.properties` | 下載的那個語言版，可以加語言包 | 備用的語言 |
+| WebKit | Apple 的 `.strings` | 沒有查到 | 沒有查到 |
+
+照做：Firefox 的「意思變了換名字」，Chromium 的 `--lang`、`en-XA` 和建置時編好的資料。不照做：Firefox 的 Fluent、語言包和 L10nRegistry（要能在執行時加語言，machopo 不用），Chromium 的 GRIT。查到的三家都沒有用 MessageFormat 2 放自己的介面。
+
+## 已決定的事項
+
+1. **格式是 MessageFormat 2**（2026-12-30），用 `message-format`，句子放在 TOML，瀏覽器和網站一樣。先做了原型：現有的和 RFC 0276 的 57 句都寫得出來（`details.md` 的「原型」）。不選 Fluent（原本的建議）和自己的 Rust 表，理由在「理由和其他做法」。ICU4X 升到 2.4 在第 1 段開頭做，不先單獨試。
+2. **告訴網頁的語言是每種語言一串固定的**（2026-12-30），和 Chrome、Firefox 一樣：繁體中文是 `zh-TW, zh, en-US, en`。網站會給對的語言，沒有中文時知道可以給英文；說同一種語言的人都一樣，不會因為系統裡加了哪些語言而認出個別的人。不選只說第一個（Safari 的 `navigator.languages`）：少透露的是「也讀英文」，代價是沒有中文的網站不知道該給什麼。不選維持 `en-US`：會看語言的網站一律給英文版。兩家的清單不同時照 Chrome（簡體中文 Chrome 是 `zh-CN, zh`，Firefox 多了 `zh-TW, zh-HK`）：網站多半先在 Chrome 上試，machopo 也拿 Chrome 對照。
+3. **第一批是中日韓**（2026-12-30）：繁體中文、簡體中文、日文和韓文一次放進去。這四種都不分單複數，難的是漢字的字形，一起做，介面照語言選字型就在第 1 段做完，不必等第二種語言才發現。中文的資料夾叫 `zh-TW` 和 `zh-CN`，不叫程式庫要的 `zh-Hant` 和 `zh`：整個專案一套名字，`zh` 也看不出是簡體；代價是兩行的對照表。原本的建議是先只有繁體中文，因為只有它確定有人審；怎麼審見下一條。
+4. **四種一開始就照系統自動選**（2026-12-30），不等每一種都有人審過。機器起草，用詞拿 Chrome 公開的翻譯對照，有人說翻錯再改；繁體由維護的人審。大家馬上看得到自己的語言，代價是權限的對話框可能有沒人看過的句子，所以那幾句起草時多對一次意思（「允許」和「封鎖」、給誰、多久），`docs/limitations.md` 寫明哪幾種還沒有人審過，`--lang=en-US` 可以換回英文。不選沒審過的只能用 `--lang` 開（原本的建議，讀那種語言的人大多不會知道有）和全部審完才放（要等最慢的一種）。
+5. **先把 RFC 0276 做完的部分 merge 進 `main`，第 1 段再開始**（2026-12-30）。那份在 macOS 和 Windows 上做完了，Linux 開外部程式的一步要 Linux 的實機，之後再做；在那之前 Linux 當成沒有程式認得，寫在 `docs/limitations.md`。同一天 merge 了。不等 Linux 做完：第 1 段會跟著等，隔得越久越難合。也不從 `main` 直接開始：兩個氣泡會改兩次，那份的十幾句要另外再翻一輪。
+6. **網站是每種語言一頁**（2026-12-30），各有網址，右上角選語言，不照瀏覽器的語言自動跳轉。搜尋引擎找得到每一種，沒有 JS 也能看，分享出去的網址大家看到的都一樣。firefox.com 也是每種語言一個網址，由伺服器轉過去；GitHub Pages 沒有伺服器可以做，用 script 跳會先閃一下英文，還要記住使用者選過英文，先不做，之後要加也不用改網址。不選一頁帶所有語言、用 script 切換：搜尋引擎多半只看得到英文，每一頁都要帶五種語言的字。
+7. **先做瀏覽器，再做網站**（2026-12-30）：網站等第 1 段做完。瀏覽器約 280 個英文字，網站的首頁和下載頁約 1500 字，先用短的把用詞定好，網站照著翻，要審的字也少一輪。不先做網站（原本的建議，當時第 1 段還要等 RFC 0276）：下載頁有日文，裝起來卻是英文。不兩邊同時做：用詞要一直互相對。
+
+## 待決定
+
+第 3 段開始前決定：錯誤頁有 43 種代碼，要分成幾類、各寫什麼。
+
+## 之後的可能
+
+- 設定頁選語言。
+- 由右到左的版面。
+- 用翻譯網站收翻譯：等有支援 MessageFormat 2 的。
+- 換成 ICU4X 自己的 MessageFormat 2。
+- 其他語言。
