@@ -11,7 +11,10 @@
 | 1c. `hidden=until-found`、`beforematch`，跳到收合的內容 | ✅ | 2026-12-31 |
 | 1d. WPT 的清單、情境、`about:demo`，整段的檢查 | ✅ | 2026-12-31 |
 | 1e. 三角形和清單的符號畫成圖形 | ✅ | 2026-12-31 |
-| 2. `<fieldset>` 和 `<legend>` | ⬜ | |
+| 2a. `<fieldset>` 和 `<legend>` 的盒子和排版 | ✅ | 2026-12-31 |
+| 2b. `<fieldset>` 的邊框：UA 樣式、斷開的地方、背景 | ⬜ | |
+| 2c. `<fieldset>` 的捲動：內容盒子捲，legend 不動 | ⬜ | |
+| 2d. WPT 的清單、情境、`about:demo`、文件，整段的檢查 | ⬜ | |
 | 3. `<progress>` 和 `<meter>` | ⬜ | |
 | 4. 載入失敗的圖片 | ⬜ | |
 
@@ -35,6 +38,8 @@
 | 1d：WPT 的六個目錄和 `hidden-elements.html` | `python3 scripts/test.py wpt css/css-contain/content-visibility html/browsers/browsing-the-web/scroll-to-fragid html/editing/the-hidden-attribute html/rendering/non-replaced-elements/hidden-elements.html html/rendering/the-details-element html/semantics/interactive-elements/the-details-element html/semantics/interactive-elements/the-summary-element` |
 | 1e：符號的大小和位置、改樣式之後、`counter()` 的三角形、比第一行高的標記 | `cargo test -p layout --test it`（`symbols::`、`images::`）；`cargo test -p layout --lib counters::` |
 | 1e：畫成什麼形狀、對齊 device pixel、顏色、`rtl` 的方向 | `cargo test -p paint --test it symbols::` |
+| 2a：哪個是 legend、放在哪裡、內容從哪裡開始、寬高、flex 和 grid、絕對定位、baseline、改了之後 | `cargo test -p layout --test it fieldset::` |
+| 2a：`legend.align` | `cargo test -p dom_js --test it html_elements::` |
 | 1e：WPT 的清單和標記 | `python3 scripts/test.py wpt css/css-lists/ css/CSS2/lists/ css/CSS2/generated-content/ css/css-pseudo/ html/rendering/non-replaced-elements/lists/ html/rendering/the-details-element/` |
 
 ## 做過的檢查
@@ -139,3 +144,27 @@
 **整段的檢查**（1e 之後再跑一次）：`cargo test --workspace` 通過（12086 個，13 個 ignored），`cargo fmt --check`、clippy（`--workspace --all-targets`）、八項 `sanity.py`、`protocol_overview.py --check` 通過。
 
 **順便看到的**（原本就有，2026-12-31 決定不改）：UA stylesheet 給每個標記 `white-space: pre`，Chrome 只給外側的，所以內側的標記不能斷行。規範和 Firefox 都是每個標記都給；照 Chrome 改會多過 1 個 WPT 測試，少過 4 個子測試。
+
+### 2a（2026-12-31，同一台）
+
+**拿 Chrome 160 比對**：42 種 legend 的大小、對齊、margin 和邊框的組合，加上寬高、baseline、絕對定位、`contain`、`aspect-ratio`。除了刻意不同的（`details.md` 的「`<fieldset>` 的排版」），數字都一樣。
+
+**WPT**（檔名有 `fieldset` 或 `legend` 的，2b 之前）：96/122 個檔案、286/345 個子測試。沒過的 26 個：
+
+- 15 個要邊框、斷開的地方或捲動（2b、2c）。
+- 10 個要 machopo 沒有的：`writing-mode`（4 個）、`display: ruby`（4 個）、multicol、`last baseline`。
+- `fieldset-as-container-justify-center.tentative.html` 是 Chrome 自己的做法，不照做（`details.md`）。
+
+清單裡原本有的測試（`html/rendering`、`html/dom`、`html/semantics/forms`、`css/css-contain`、`css-display`、`css-flexbox`、`css-grid`、`css-sizing`、`css-tables` 等 14 個目錄，3854 個）：`legend.align` 的 38 個子測試和 `display-contents-dynamic-fieldset-legend-001.html` 變好，已更新預期。第一輪有三個從通過變成失敗，都修好了：
+
+- `contain-size-fieldset-002.html`：`contain: size` 時不該替 legend 留高度。這個判斷因為 mutation test 沒抓到、以為多餘而拿掉過，放回去並補了測試。
+- `contain-size-fieldset-003.html`：原本就有的錯，`contain: size` 的盒子有自己的 `width` 時，`min-width: min-content` 仍用內容的寬。UA 樣式給每個 `<fieldset>` 這個最小寬度之後才碰得到，另外一個 commit 修了。
+- `aspect-ratio/fieldset-element-001.html`：照規範，不能比內容矮。
+
+**mutation test**（`mutants-2a.toml`）：第一輪 73 條抓到 56 條，一條編不過。漏掉的 16 條：
+
+- 11 條是測試不夠，補上了（內容的 `align-content`、欄、換行和 `row-gap`；空的 `<fieldset>` 的 baseline；legend 的 `display` 改了；legend 裡的絕對定位元素等）。
+- 2 條弄壞的是錯的程式，照 Chrome 量的改了：`max-height` 放不下時，內容的百分比照剩下的高度算；`inline-flex` 的 baseline 是第一行。
+- 3 條弄壞的是多餘的程式，拿掉了；其中一條拿錯了，就是上面的 `contain: size`。
+
+補完、加上新的之後，整份重跑一次，75 條都抓到。

@@ -362,6 +362,21 @@ impl<'gc> ElementKeys<'gc> {
     }
 }
 
+/// Whether the UA style sheet has rules that ask about an element's attribute
+/// `local`: others needn't be hashed for it.
+#[inline(always)]
+pub(crate) fn is_ua_subject_attribute(local: NameId) -> bool {
+    matches!(
+        local,
+        names::local::HIDDEN
+            | names::local::ALIGN
+            | names::local::DIR
+            | names::local::TYPE
+            | names::local::POPOVER
+            | names::local::PSEUDO
+    )
+}
+
 #[inline(always)]
 fn bloom_bits(hash: u32, salt: u32) -> u64 {
     let mixed = hash.wrapping_add(salt).wrapping_mul(0x9E37_79B1);
@@ -2295,19 +2310,11 @@ mod tests {
         // `svg|*:not(svg|svg)` is a single-selector rule (`multi == false`).
         assert!(ua.other.iter().any(|h| !ua.cold(*h).is_multi_selector()));
 
-        // Verify `collect_rule_blocks`'s UA-only attribute fast filter: every
-        // subject attribute in `html.css` must be in {HIDDEN, DIR, TYPE, POPOVER,
-        // PSEUDO}.
-        let allowed = [
-            names::local::HIDDEN,
-            names::local::DIR,
-            names::local::TYPE,
-            names::local::POPOVER,
-            names::local::PSEUDO,
-        ];
+        // Verify `collect_rule_blocks`'s UA-only attribute fast filter: it has
+        // every subject attribute in `html.css`.
         for &attr_key in ua.attrs.keys() {
             assert!(
-                allowed.contains(&attr_key),
+                is_ua_subject_attribute(attr_key),
                 "unexpected UA subject attr bucket {attr_key:?}"
             );
         }
@@ -2339,7 +2346,7 @@ mod tests {
                     };
                     if let Some(local) = local {
                         assert!(
-                            allowed.contains(&local),
+                            is_ua_subject_attribute(local),
                             "unexpected UA subject attr {local:?} in selector {sel:?}"
                         );
                     }

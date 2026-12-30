@@ -43,10 +43,27 @@ WPT 的 `closed-details-layout-apis.tentative.html` 要求量得到。
 
 規範要內容盒子從 `<fieldset>` 拿的 property：`align-content`、`align-items`、`border-radius`、`flex-direction`、`flex-wrap`、`gap`、`grid-auto-*`、`grid-template-*`、`justify-content`、`justify-items`、`overflow`、`padding-*`、`text-overflow`、`unicode-bidi`，和分欄、欄線的（machopo 沒有）。
 
-邊框斷開的矩形，兩家的不同在 legend 有 block 方向的 margin 時：
+**和 Chrome 不同的兩處，照規範**（2026-12-31 看過三家的程式、wpt.fyi 的結果，也用 Chrome 160 和 Firefox 量過；Firefox 和 WPT 都照規範，Chrome 沒過那幾個測試）：
 
-- 規範用 legend 的 margin box 的上下；Blink 用 0 到 legend 和邊框中比較高的那個；Firefox 用 border box。照 Blink。
-- `position: relative` 移動 legend 時，斷開的地方不跟著動（規範的「static position」，兩家都是）。
+| | 規範、Firefox、machopo | Chrome |
+| --- | --- | --- |
+| legend 的 `margin-top` | 算：legend 往下移，邊框跟著它的中線走 | 不算 |
+| legend 的水平位置 | 照自己的 `margin` 和 `justify-self`；`align` 屬性是 `justify-self` | 照 `text-align`，繼承來的也算；`align` 屬性兩個都設 |
+
+沒有 legend 時不做內容盒子，看得出來的只有一種情形：`display: flex` 或 `grid`、有 `min-height`、內容比它矮時，`justify-content: center` 這類在 Chrome 沒有作用（`min-height` 不會撐高它的內容盒子），machopo 和一般的 flex 一樣置中。Firefox 和 Safari 也是置中；WPT 的 `fieldset-as-container-justify-center.tentative.html` 照 Chrome，所以過不了。
+
+legend 的 margin box 比邊框高時，內容從 margin box 之後開始；比邊框矮時，legend 的 border box 在邊框正中央，margin 放不下才往旁邊讓（Firefox 的 `nsFieldSetFrame::Reflow`）。
+
+**照 Chrome 量的**：
+
+- `aspect-ratio` 定的高度例外，不照 Chrome：規範說不能比內容矮（除非有 `min-height` 或會捲動），Chrome 的 `<fieldset>` 沒有做到。
+- 有 `height` 時，legend 超出邊框的部分從內容的高度裡扣；至少留 legend 和邊框、padding 的高度。`min-height` 不會撐高內容盒子（Firefox 會）；`max-height` 放不下時，內容照剩下的高度再排一次，百分比也照它算。
+- legend 裡的絕對定位元素照 `<fieldset>` 的 padding box 放；其他內容的照內容盒子放，`top: 0` 在 legend 下面。
+- baseline 是內容的，不是 legend 的：`inline-block` 是最後一行，`inline-flex`、`inline-grid` 是第一行，內容沒有字時是下緣。
+
+**邊框斷開的矩形**：左右是 legend 的 border box，上下從邊框的外緣到 legend 的 margin box 的下緣和邊框內緣中比較低的（規範）。`position: relative` 移動 legend 時，斷開的地方不跟著動（規範的「static position」，兩家都是）。
+
+**點擊**：邊框外面、標題旁邊那一條也點得到 `<fieldset>`，圓角照整個盒子算（Chrome；Firefox 只算邊框以內）。
 
 ## `<progress>` 和 `<meter>`
 

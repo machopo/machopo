@@ -2557,10 +2557,10 @@ trait TableGridLayout: LayoutDriver + Sized {
 impl<D: LayoutDriver> TableGridLayout for D {}
 
 impl BoxTree {
-    /// Gives table part `index` its place and size, and `edge`'s padding
-    /// and border (no margins but a caption's): its fragment is made
+    /// Gives table or fieldset part `index` its place and size, and `edge`'s
+    /// padding, border and margins (a caption's or a legend's): its fragment is made
     /// again if they changed.
-    fn place(
+    pub(crate) fn place(
         &mut self,
         index: usize,
         location: taffy::Point<f32>,

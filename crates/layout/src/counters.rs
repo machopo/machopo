@@ -26,7 +26,7 @@ use std::sync::Arc;
 use computed_style::{
     ComputedStyle, Contain, Content, ContentItem, CounterSymbol, Display, ListStyleType, PseudoId,
 };
-use dom::NodeRef;
+use dom::{NodeRef, names};
 
 use crate::tree_builder::Reader;
 use crate::{NodeId, NodeIdHashMap};
@@ -839,7 +839,12 @@ impl<'gc> Pass<'gc> {
         if crate::tree_builder::is_replaced(dom.dom, element, &style) {
             return Some(set);
         }
-        if list_item && let Some(marker) = dom.pseudo_style(element, PseudoId::Marker) {
+        // A fieldset is an item to the counter, but has no marker, as its box
+        // is none's.
+        if list_item
+            && !crate::tree_builder::is_html(dom.dom, element, names::local::FIELDSET)
+            && let Some(marker) = dom.pseudo_style(element, PseudoId::Marker)
+        {
             let pieces = match &marker.rare.content {
                 Content::None => None,
                 Content::Items { items, .. } => {

@@ -4895,6 +4895,8 @@ crate::declare! {
     }
 
     interface HTMLLegendElement : HTMLElement [element html legend] {
+        #[ce_reactions]
+        attribute align: DomString, get = reflect::string::<{ local::ALIGN }>, set = reflect::set_string::<{ local::ALIGN }>;
         attribute form: Option<HTMLFormElement>, get = forms::legend_form;
     }
 

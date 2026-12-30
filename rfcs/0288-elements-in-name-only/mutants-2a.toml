@@ -1,0 +1,572 @@
+# 第 2a 步：`<fieldset>` 和 `<legend>` 的盒子和排版。
+timeout = 600
+
+[[mutant]]
+name = "an inline fieldset is block-level"
+file = "crates/layout/src/fieldset.rs"
+from = '''        | Display::InlineTable => Display::InlineBlock,'''
+to = '''        | Display::InlineTable => Display::FlowRoot,'''
+test = ["cargo", "test", "-q", "-p", "layout", "--test", "it", "--", "fieldset::"]
+
+[[mutant]]
+name = "a flex fieldset with a legend is flex itself"
+file = "crates/layout/src/fieldset.rs"
+from = '''            if lays_out_contents =>'''
+to = '''            if true =>'''
+test = ["cargo", "test", "-q", "-p", "layout", "--test", "it", "--", "fieldset::"]
+
+[[mutant]]
+name = "a flex fieldset without a legend isn't flex"
+file = "crates/layout/src/fieldset.rs"
+from = '''            if lays_out_contents =>'''
+to = '''            if false =>'''
+test = ["cargo", "test", "-q", "-p", "layout", "--test", "it", "--", "fieldset::"]
+
+[[mutant]]
+name = "a legend's display isn't blockified"
+file = "crates/layout/src/fieldset.rs"
+from = '''    let display = style.display.blockified();'''
+to = '''    let display = style.display;'''
+test = ["cargo", "test", "-q", "-p", "layout", "--test", "it", "--", "fieldset::"]
+
+[[mutant]]
+name = "a flex fieldset's contents aren't flex"
+file = "crates/layout/src/fieldset.rs"
+from = '''        Display::Flex | Display::InlineFlex => Display::Flex,'''
+to = '''        Display::Flex => Display::Flex,'''
+test = ["cargo", "test", "-q", "-p", "layout", "--test", "it", "--", "fieldset::"]
+
+[[mutant]]
+name = "a grid fieldset's contents aren't grid"
+file = "crates/layout/src/fieldset.rs"
+from = '''        Display::Grid | Display::InlineGrid => Display::Grid,'''
+to = '''        Display::InlineGrid => Display::Grid,'''
+test = ["cargo", "test", "-q", "-p", "layout", "--test", "it", "--", "fieldset::"]
+
+[[mutant]]
+name = "the contents have no padding"
+file = "crates/layout/src/fieldset.rs"
+from = '''    content.surround_mut().padding = style.surround.padding.clone();
+'''
+to = ''''''
+test = ["cargo", "test", "-q", "-p", "layout", "--test", "it", "--", "fieldset::"]
+
+[[mutant]]
+name = "the contents have no align-content"
+file = "crates/layout/src/fieldset.rs"
+from = '''    flex.align_content = style.flex.align_content;
+'''
+to = ''''''
+test = ["cargo", "test", "-q", "-p", "layout", "--test", "it", "--", "fieldset::"]
+
+[[mutant]]
+name = "the contents have no align-items"
+file = "crates/layout/src/fieldset.rs"
+from = '''    flex.align_items = style.flex.align_items;
+'''
+to = ''''''
+test = ["cargo", "test", "-q", "-p", "layout", "--test", "it", "--", "fieldset::"]
+
+[[mutant]]
+name = "the contents have no justify-content"
+file = "crates/layout/src/fieldset.rs"
+from = '''    flex.justify_content = style.flex.justify_content;
+'''
+to = ''''''
+test = ["cargo", "test", "-q", "-p", "layout", "--test", "it", "--", "fieldset::"]
+
+[[mutant]]
+name = "the contents have no justify-items"
+file = "crates/layout/src/fieldset.rs"
+from = '''    flex.justify_items = style.flex.justify_items;
+'''
+to = ''''''
+test = ["cargo", "test", "-q", "-p", "layout", "--test", "it", "--", "fieldset::"]
+
+[[mutant]]
+name = "the contents have no flex-direction"
+file = "crates/layout/src/fieldset.rs"
+from = '''    flex.flex_direction = style.flex.flex_direction;
+'''
+to = ''''''
+test = ["cargo", "test", "-q", "-p", "layout", "--test", "it", "--", "fieldset::"]
+
+[[mutant]]
+name = "the contents have no flex-wrap"
+file = "crates/layout/src/fieldset.rs"
+from = '''    flex.flex_wrap = style.flex.flex_wrap;
+'''
+to = ''''''
+test = ["cargo", "test", "-q", "-p", "layout", "--test", "it", "--", "fieldset::"]
+
+[[mutant]]
+name = "the contents have no row-gap"
+file = "crates/layout/src/fieldset.rs"
+from = '''    flex.row_gap = style.flex.row_gap.clone();
+'''
+to = ''''''
+test = ["cargo", "test", "-q", "-p", "layout", "--test", "it", "--", "fieldset::"]
+
+[[mutant]]
+name = "the contents have no column-gap"
+file = "crates/layout/src/fieldset.rs"
+from = '''    flex.column_gap = style.flex.column_gap.clone();
+'''
+to = ''''''
+test = ["cargo", "test", "-q", "-p", "layout", "--test", "it", "--", "fieldset::"]
+
+[[mutant]]
+name = "the contents have no columns"
+file = "crates/layout/src/fieldset.rs"
+from = '''        rare.grid_template_columns = style.rare.grid_template_columns.clone();
+'''
+to = ''''''
+test = ["cargo", "test", "-q", "-p", "layout", "--test", "it", "--", "fieldset::"]
+
+[[mutant]]
+name = "the contents have no rows"
+file = "crates/layout/src/fieldset.rs"
+from = '''        rare.grid_template_rows = style.rare.grid_template_rows.clone();
+'''
+to = ''''''
+test = ["cargo", "test", "-q", "-p", "layout", "--test", "it", "--", "fieldset::"]
+
+[[mutant]]
+name = "the contents have no areas"
+file = "crates/layout/src/fieldset.rs"
+from = '''        rare.grid_template_areas = style.rare.grid_template_areas.clone();
+'''
+to = ''''''
+test = ["cargo", "test", "-q", "-p", "layout", "--test", "it", "--", "fieldset::"]
+
+[[mutant]]
+name = "the contents have no auto columns"
+file = "crates/layout/src/fieldset.rs"
+from = '''        rare.grid_auto_columns = style.rare.grid_auto_columns.clone();
+'''
+to = ''''''
+test = ["cargo", "test", "-q", "-p", "layout", "--test", "it", "--", "fieldset::"]
+
+[[mutant]]
+name = "the contents have no auto rows"
+file = "crates/layout/src/fieldset.rs"
+from = '''        rare.grid_auto_rows = style.rare.grid_auto_rows.clone();
+'''
+to = ''''''
+test = ["cargo", "test", "-q", "-p", "layout", "--test", "it", "--", "fieldset::"]
+
+[[mutant]]
+name = "the contents have no auto flow"
+file = "crates/layout/src/fieldset.rs"
+from = '''        rare.grid_auto_flow = style.rare.grid_auto_flow;
+'''
+to = ''''''
+test = ["cargo", "test", "-q", "-p", "layout", "--test", "it", "--", "fieldset::"]
+
+[[mutant]]
+name = "a legend's end margin doesn't move it"
+file = "crates/layout/src/fieldset.rs"
+from = '''            .min(border - margin.block_end - size)
+'''
+to = ''''''
+test = ["cargo", "test", "-q", "-p", "layout", "--test", "it", "--", "fieldset::"]
+
+[[mutant]]
+name = "a legend's start margin doesn't move it"
+file = "crates/layout/src/fieldset.rs"
+from = '''            .max(margin.block_start),'''
+to = '''            .max(0.0),'''
+test = ["cargo", "test", "-q", "-p", "layout", "--test", "it", "--", "fieldset::"]
+
+[[mutant]]
+name = "a legend shorter than the border takes room off it"
+file = "crates/layout/src/fieldset.rs"
+from = '''(margin.block_start + size + margin.block_end - border).max(0.0)'''
+to = '''margin.block_start + size + margin.block_end - border'''
+test = ["cargo", "test", "-q", "-p", "layout", "--test", "it", "--", "fieldset::"]
+
+[[mutant]]
+name = "the contents start by the legend's border box"
+file = "crates/layout/src/fieldset.rs"
+from = '''(margin.block_start + size + margin.block_end - border)'''
+to = '''(size - border)'''
+test = ["cargo", "test", "-q", "-p", "layout", "--test", "it", "--", "fieldset::"]
+
+[[mutant]]
+name = "a fieldset is as narrow as it can be"
+file = "crates/layout/src/fieldset.rs"
+from = '''AvailableSpace::Definite(room) => room.min(max).max(min),'''
+to = '''AvailableSpace::Definite(_) => min,'''
+test = ["cargo", "test", "-q", "-p", "layout", "--test", "it", "--", "fieldset::"]
+
+[[mutant]]
+name = "a fieldset is as wide as its widest"
+file = "crates/layout/src/fieldset.rs"
+from = '''AvailableSpace::Definite(room) => room.min(max).max(min),'''
+to = '''AvailableSpace::Definite(_) => max,'''
+test = ["cargo", "test", "-q", "-p", "layout", "--test", "it", "--", "fieldset::"]
+
+[[mutant]]
+name = "min-content is max-content"
+file = "crates/layout/src/fieldset.rs"
+from = '''AvailableSpace::MinContent => min,'''
+to = '''AvailableSpace::MinContent => max,'''
+test = ["cargo", "test", "-q", "-p", "layout", "--test", "it", "--", "fieldset::"]
+
+[[mutant]]
+name = "the legend takes nothing from the fieldset's height"
+file = "crates/layout/src/fieldset.rs"
+from = '''height - legend.past_border);'''
+to = '''height);'''
+test = ["cargo", "test", "-q", "-p", "layout", "--test", "it", "--", "fieldset::"]
+
+[[mutant]]
+name = "the contents' padding is of the fieldset's"
+file = "crates/layout/src/fieldset.rs"
+from = '''                width: base,
+                height: None,'''
+to = '''                width: Some(content_width),
+                height: None,'''
+test = ["cargo", "test", "-q", "-p", "layout", "--test", "it", "--", "fieldset::"]
+
+[[mutant]]
+name = "a fieldset may have no room for its legend"
+file = "crates/layout/src/fieldset.rs"
+from = '''            .max(inset.top + inset.bottom + legend.past_border);'''
+to = '''            .max(0.0);'''
+test = ["cargo", "test", "-q", "-p", "layout", "--test", "it", "--", "fieldset::"]
+
+[[mutant]]
+name = "the contents aren't laid out in a max-height"
+file = "crates/layout/src/fieldset.rs"
+from = '''        if fieldset.height.is_none() && measured.height - legend.past_border > room {'''
+to = '''        if false {'''
+test = ["cargo", "test", "-q", "-p", "layout", "--test", "it", "--", "fieldset::"]
+
+[[mutant]]
+name = "a fieldset with layout containment has a baseline"
+file = "crates/layout/src/fieldset.rs"
+from = '''        if contain.contains(Contain::LAYOUT) {'''
+to = '''        if false {'''
+test = ["cargo", "test", "-q", "-p", "layout", "--test", "it", "--", "fieldset::"]
+
+[[mutant]]
+name = "the legend doesn't widen a fieldset"
+file = "crates/layout/src/fieldset.rs"
+from = '''        legend.max(content - inset.left - inset.right)'''
+to = '''        content - inset.left - inset.right'''
+test = ["cargo", "test", "-q", "-p", "layout", "--test", "it", "--", "fieldset::"]
+
+[[mutant]]
+name = "the contents don't widen a fieldset"
+file = "crates/layout/src/fieldset.rs"
+from = '''        legend.max(content - inset.left - inset.right)'''
+to = '''        legend'''
+test = ["cargo", "test", "-q", "-p", "layout", "--test", "it", "--", "fieldset::"]
+
+[[mutant]]
+name = "the contents' padding counts twice"
+file = "crates/layout/src/fieldset.rs"
+from = '''        legend.max(content - inset.left - inset.right)'''
+to = '''        legend.max(content)'''
+test = ["cargo", "test", "-q", "-p", "layout", "--test", "it", "--", "fieldset::"]
+
+[[mutant]]
+name = "the legend's percentages have no height"
+file = "crates/layout/src/fieldset.rs"
+from = '''            fieldset.height,
+            run_mode,'''
+to = '''            None,
+            run_mode,'''
+test = ["cargo", "test", "-q", "-p", "layout", "--test", "it", "--", "fieldset::"]
+
+[[mutant]]
+name = "a legend that has no room is left over less"
+file = "crates/layout/src/fieldset.rs"
+from = '''        let left_over = (fieldset.width - margin_box.inline_size).max(0.0);'''
+to = '''        let left_over = fieldset.width - margin_box.inline_size;'''
+test = ["cargo", "test", "-q", "-p", "layout", "--test", "it", "--", "fieldset::"]
+
+[[mutant]]
+name = "both auto margins go to the start"
+file = "crates/layout/src/fieldset.rs"
+from = '''                margin.inline_start = left_over / 2.0;
+                margin.inline_end = left_over / 2.0;'''
+to = '''                margin.inline_start = left_over;'''
+test = ["cargo", "test", "-q", "-p", "layout", "--test", "it", "--", "fieldset::"]
+
+[[mutant]]
+name = "an auto start margin does nothing"
+file = "crates/layout/src/fieldset.rs"
+from = '''            (true, false) => margin.inline_start = left_over,'''
+to = '''            (true, false) => {}'''
+test = ["cargo", "test", "-q", "-p", "layout", "--test", "it", "--", "fieldset::"]
+
+[[mutant]]
+name = "an auto end margin leaves it to justify-self"
+file = "crates/layout/src/fieldset.rs"
+from = '''        match (is_auto(start), is_auto(start.opposite())) {'''
+to = '''        match (is_auto(start), is_auto(start) && is_auto(start.opposite())) {'''
+test = ["cargo", "test", "-q", "-p", "layout", "--test", "it", "--", "fieldset::"]
+
+[[mutant]]
+name = "justify-self goes by the legend's direction"
+file = "crates/layout/src/fieldset.rs"
+from = '''                        taffy_direction(container),'''
+to = '''                        taffy_direction(&b.style),'''
+test = ["cargo", "test", "-q", "-p", "layout", "--test", "it", "--", "fieldset::"]
+
+[[mutant]]
+name = "self-start goes by the fieldset's direction"
+file = "crates/layout/src/fieldset.rs"
+from = '''                        taffy_direction(&b.style),
+                        taffy_direction(container),'''
+to = '''                        taffy_direction(container),
+                        taffy_direction(container),'''
+test = ["cargo", "test", "-q", "-p", "layout", "--test", "it", "--", "fieldset::"]
+
+[[mutant]]
+name = "a centred legend isn't"
+file = "crates/layout/src/fieldset.rs"
+from = '''                    AlignItemsKeyword::Center => left_over / 2.0,
+'''
+to = ''''''
+test = ["cargo", "test", "-q", "-p", "layout", "--test", "it", "--", "fieldset::"]
+
+[[mutant]]
+name = "a relative legend stays"
+file = "crates/layout/src/fieldset.rs"
+from = '''            relative: relative_offset(&b.style, fieldset.width, fieldset.height),'''
+to = '''            relative: PointF::new(0.0, 0.0),'''
+test = ["cargo", "test", "-q", "-p", "layout", "--test", "it", "--", "fieldset::"]
+
+[[mutant]]
+name = "the contents start at the border"
+file = "crates/layout/src/fieldset.rs"
+from = '''start.block_start + legend.past_border),'''
+to = '''start.block_start),'''
+test = ["cargo", "test", "-q", "-p", "layout", "--test", "it", "--", "fieldset::"]
+
+[[mutant]]
+name = "the legend's out-of-flow boxes are dropped"
+file = "crates/layout/src/fieldset.rs"
+from = '''            (legends, legend_at),
+'''
+to = ''''''
+test = ["cargo", "test", "-q", "-p", "layout", "--test", "it", "--", "fieldset::"]
+
+[[mutant]]
+name = "the legend's out-of-flow boxes aren't moved with it"
+file = "crates/layout/src/fieldset.rs"
+from = '''            (legends, legend_at),'''
+to = '''            (legends, taffy::Point { x: 0.0, y: 0.0 }),'''
+test = ["cargo", "test", "-q", "-p", "layout", "--test", "it", "--", "fieldset::"]
+
+[[mutant]]
+name = "the contents' out-of-flow boxes aren't moved with them"
+file = "crates/layout/src/fieldset.rs"
+from = '''            (content.oof_candidates.take(), content_at),'''
+to = '''            (content.oof_candidates.take(), taffy::Point { x: 0.0, y: 0.0 }),'''
+test = ["cargo", "test", "-q", "-p", "layout", "--test", "it", "--", "fieldset::"]
+
+[[mutant]]
+name = "the out-of-flow boxes go in the border box"
+file = "crates/layout/src/fieldset.rs"
+from = '''            offset: taffy::Point {
+                x: border.left,
+                y: border.top,
+            },'''
+to = '''            offset: taffy::Point { x: 0.0, y: 0.0 },'''
+test = ["cargo", "test", "-q", "-p", "layout", "--test", "it", "--", "fieldset::"]
+
+[[mutant]]
+name = "a fieldset's baseline is by its contents' box"
+file = "crates/layout/src/fieldset.rs"
+from = '''            .map(|baseline| content_at.y + baseline);'''
+to = '''            .map(|baseline| baseline);'''
+test = ["cargo", "test", "-q", "-p", "layout", "--test", "it", "--", "fieldset::"]
+
+[[mutant]]
+name = "a fieldset isn't atomic when inline"
+file = "crates/layout/src/tree_builder.rs"
+from = '''        local::FIELDSET,
+        local::IMG,'''
+to = '''        local::IMG,'''
+test = ["cargo", "test", "-q", "-p", "layout", "--test", "it", "--", "fieldset::"]
+
+[[mutant]]
+name = "a floated legend is one"
+file = "crates/layout/src/tree_builder.rs"
+from = '''        && style.float == Float::None
+}'''
+to = '''}'''
+test = ["cargo", "test", "-q", "-p", "layout", "--test", "it", "--", "fieldset::"]
+
+[[mutant]]
+name = "an out-of-flow legend is one"
+file = "crates/layout/src/tree_builder.rs"
+from = '''        && !style.is_out_of_flow()
+        && style.float'''
+to = '''        && style.float'''
+test = ["cargo", "test", "-q", "-p", "layout", "--test", "it", "--", "fieldset::"]
+
+[[mutant]]
+name = "a legend in an inline element is one"
+file = "crates/layout/src/tree_builder.rs"
+from = '''                                    std::mem::replace(&mut cx.legend, LegendSearch::NotFieldset);'''
+to = '''                                    cx.legend;'''
+test = ["cargo", "test", "-q", "-p", "layout", "--test", "it", "--", "fieldset::"]
+
+[[mutant]]
+name = "a legend's own legend is the fieldset's"
+file = "crates/layout/src/tree_builder.rs"
+from = '''        let mut search = LegendSearch::NotFieldset;'''
+to = '''        let mut search = cx.legend;'''
+test = ["cargo", "test", "-q", "-p", "layout", "--test", "it", "--", "fieldset::"]
+
+[[mutant]]
+name = "a table-column fieldset has no box"
+file = "crates/layout/src/tree_builder.rs"
+from = '''                        Display::Table(_) if is_html(dom.dom, child, names::local::FIELDSET) => {'''
+to = '''                        Display::Table(TableDisplay::Table) if is_html(dom.dom, child, names::local::FIELDSET) => {'''
+test = ["cargo", "test", "-q", "-p", "layout", "--test", "it", "--", "fieldset::"]
+
+[[mutant]]
+name = "a legend stays one once built"
+file = "crates/layout/src/tree_builder.rs"
+from = '''is_legend(self.boxes[index].role) == is_legend(role) =>'''
+to = '''is_legend(self.boxes[index].role) == is_legend(role) || true =>'''
+test = ["cargo", "test", "-q", "-p", "layout", "--test", "it", "--", "fieldset::"]
+
+[[mutant]]
+name = "a legend restyled is any box"
+file = "crates/layout/src/tree_builder.rs"
+from = '''        let mut style = if self.boxes[index].role == BoxRole::RenderedLegend {'''
+to = '''        let mut style = if false {'''
+test = ["cargo", "test", "-q", "-p", "layout", "--test", "it", "--", "fieldset::"]
+
+[[mutant]]
+name = "a fieldset with a legend restyled is flex"
+file = "crates/layout/src/tree_builder.rs"
+from = '''        } else if parts.is_some() {
+            fieldset::fieldset_style(style, false)
+'''
+to = ''''''
+test = ["cargo", "test", "-q", "-p", "layout", "--test", "it", "--", "fieldset::"]
+
+[[mutant]]
+name = "the contents' box keeps its colour"
+file = "crates/layout/src/tree_builder.rs"
+from = '''                    self.boxes[parts.content].style = fieldset::content_style(&computed);
+'''
+to = ''''''
+test = ["cargo", "test", "-q", "-p", "layout", "--test", "it", "--", "fieldset::"]
+
+[[mutant]]
+name = "the contents' text has the fieldset's box's style"
+file = "crates/layout/src/tree_builder.rs"
+from = '''                    texts = fieldset::fieldset_style(computed, true);
+'''
+to = ''''''
+test = ["cargo", "test", "-q", "-p", "layout", "--test", "it", "--", "fieldset::"]
+
+[[mutant]]
+name = "a fieldset whose legend comes stays flex"
+file = "crates/layout/src/tree_builder.rs"
+from = '''        if style.display != self.boxes[index].style.display {'''
+to = '''        if false {'''
+test = ["cargo", "test", "-q", "-p", "layout", "--test", "it", "--", "fieldset::"]
+
+[[mutant]]
+name = "the contents contain what they would themselves"
+file = "crates/layout/src/lib.rs"
+from = '''                    Some(fieldset) if b.role == BoxRole::FieldsetContent => &boxes[fieldset],
+'''
+to = ''''''
+test = ["cargo", "test", "-q", "-p", "layout", "--test", "it", "--", "fieldset::"]
+
+[[mutant]]
+name = "a legend has the fieldset's baseline"
+file = "crates/layout/src/lib.rs"
+from = '''                || child.role == BoxRole::RenderedLegend
+'''
+to = ''''''
+test = ["cargo", "test", "-q", "-p", "layout", "--test", "it", "--", "fieldset::"]
+
+[[mutant]]
+name = "a list-item fieldset has a marker"
+file = "crates/layout/src/counters.rs"
+from = '''            && !crate::tree_builder::is_html(dom.dom, element, names::local::FIELDSET)
+'''
+to = ''''''
+test = ["cargo", "test", "-q", "-p", "layout", "--test", "it", "--", "fieldset::"]
+
+[[mutant]]
+name = "the UA style sheet asks about no align"
+file = "crates/style/src/rule_index.rs"
+from = '''            | names::local::ALIGN
+'''
+to = ''''''
+test = ["cargo", "test", "-q", "-p", "style", "--lib", "rule_index::"]
+
+[[mutant]]
+name = "legend's align isn't reflected"
+file = "crates/dom_api/src/interfaces.rs"
+from = '''    interface HTMLLegendElement : HTMLElement [element html legend] {
+        #[ce_reactions]
+        attribute align: DomString, get = reflect::string::<{ local::ALIGN }>'''
+to = '''    interface HTMLLegendElement : HTMLElement [element html legend] {
+        #[ce_reactions]
+        attribute align: DomString, get = reflect::string::<{ local::NAME }>'''
+test = ["cargo", "test", "-q", "-p", "dom_js", "--test", "it", "--", "html_elements::"]
+
+[[mutant]]
+name = "an inline flex fieldset's baseline is its last line's"
+file = "crates/layout/src/lib.rs"
+from = '''                let holder = self.tree().content_holder(index);'''
+to = '''                let holder = index;'''
+test = ["cargo", "test", "-q", "-p", "layout", "--test", "it", "--", "fieldset::"]
+
+[[mutant]]
+name = "size containment leaves room for the legend"
+file = "crates/layout/src/fieldset.rs"
+from = '''        if !contain.contains(Contain::SIZE) {'''
+to = '''        if true {'''
+test = ["cargo", "test", "-q", "-p", "layout", "--test", "it", "--", "fieldset::"]
+
+[[mutant]]
+name = "a fieldset by its ratio may be less than its contents"
+file = "crates/layout/src/fieldset.rs"
+from = '''        let is_at_least_contents = style.aspect_ratio.is_some()'''
+to = '''        let is_at_least_contents = false && style.aspect_ratio.is_some()'''
+test = ["cargo", "test", "-q", "-p", "layout", "--test", "it", "--", "fieldset::"]
+
+[[mutant]]
+name = "a min-height leaves a fieldset at least its contents"
+file = "crates/layout/src/fieldset.rs"
+from = '''            && style.min_size.height.is_auto()
+'''
+to = ''''''
+test = ["cargo", "test", "-q", "-p", "layout", "--test", "it", "--", "fieldset::"]
+
+[[mutant]]
+name = "a scrolling fieldset is at least its contents"
+file = "crates/layout/src/fieldset.rs"
+from = '''            && !style.overflow.y.is_scroll_container();'''
+to = ''';'''
+test = ["cargo", "test", "-q", "-p", "layout", "--test", "it", "--", "fieldset::"]
+
+[[mutant]]
+name = "a fieldset with a height is at least its contents"
+file = "crates/layout/src/fieldset.rs"
+from = '''            && style.size.height.is_auto()
+'''
+to = ''''''
+test = ["cargo", "test", "-q", "-p", "layout", "--test", "it", "--", "fieldset::"]
+
+[[mutant]]
+name = "the contents count the padding twice"
+file = "crates/layout/src/fieldset.rs"
+from = '''            own_height = Some(height.max(contents - padding.top - padding.bottom));'''
+to = '''            own_height = Some(height.max(contents));'''
+test = ["cargo", "test", "-q", "-p", "layout", "--test", "it", "--", "fieldset::"]

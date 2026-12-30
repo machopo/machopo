@@ -496,7 +496,8 @@ fn a_box_narrower_than_its_padding_has_no_room_for_lines() {
 fn lists_squeezed_beside_a_float_are_laid_out() {
     let html = |style: &str| {
         format!(
-            "<!doctype html><html id=html {style}><body><ul><ul><fieldset>\
+            "<!doctype html><html id=html {style}><body><ul><ul>\
+             <fieldset style='min-width:0'>\
              <div style='float:left'>x</div><ol id=ol>x"
         )
     };

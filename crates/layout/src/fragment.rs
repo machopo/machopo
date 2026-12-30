@@ -1354,6 +1354,12 @@ pub enum BoxRole {
     /// content missing one (css-tables 3, "Fixup"; Blink's anonymous
     /// `LayoutTable` and its parts): its style's `display` says which.
     AnonymousTable,
+    /// A fieldset's rendered legend, laid out on its border (Blink's
+    /// `LayoutObject::IsRenderedLegend`).
+    RenderedLegend,
+    /// The box with the rest of the contents of a fieldset that has a rendered
+    /// legend (HTML's "anonymous fieldset content box").
+    FieldsetContent,
     RootElement,
     /// "The HTML `body` element": the root is an HTML `html` element and
     /// this is its first `body` child.
@@ -1478,6 +1484,7 @@ impl BoxFragment {
             (Some(id), _) => format!("box #{}", id.get()),
             (None, BoxRole::AnonymousBlock) => "anonymous block".to_owned(),
             (None, BoxRole::AnonymousTable) => "anonymous table box".to_owned(),
+            (None, BoxRole::FieldsetContent) => "fieldset content box".to_owned(),
             (None, _) => "LayoutView".to_owned(),
         };
         let _ = writeln!(

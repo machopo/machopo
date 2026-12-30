@@ -14,6 +14,7 @@ mod calc;
 mod caret;
 mod contain;
 mod direction;
+mod fieldset;
 mod flex;
 mod float;
 mod font_features;

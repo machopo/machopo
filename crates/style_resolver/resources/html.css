@@ -391,7 +391,7 @@ hr {
 }
 
 /* The fieldset and legend elements; the details and summary elements */
-fieldset, details, summary {
+fieldset, legend, details, summary {
   display: block;
 }
 
@@ -423,11 +423,24 @@ fieldset {
   margin-inline-start: 2px;
   margin-inline-end: 2px;
   padding: 0.35em 0.75em 0.625em;
+  min-inline-size: min-content;
 }
 
 legend {
   padding-inline-start: 2px;
   padding-inline-end: 2px;
+}
+
+legend[align="left" i] {
+  justify-self: left;
+}
+
+legend[align="center" i] {
+  justify-self: center;
+}
+
+legend[align="right" i] {
+  justify-self: right;
 }
 
 /* Form controls (Chrome's rules). Their native looks are `appearance`'s;

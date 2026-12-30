@@ -7232,20 +7232,9 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
         let mut attr_bloom = 0u64;
         let mut attr_bits = 0u64;
         self.cx.for_each_attribute_local(element, |local| {
-            // UA `html.css` only has subject attribute selectors on `hidden`,
-            // `dir`, `type`, `popover`, and `pseudo`; skip hashing dynamic
-            // `data-*`/`aria-*`/etc. attributes when no author/shadow index
-            // has subject attribute rules.
-            if any_author_attr
-                || matches!(
-                    local,
-                    names::local::HIDDEN
-                        | names::local::DIR
-                        | names::local::TYPE
-                        | names::local::POPOVER
-                        | names::local::PSEUDO
-                )
-            {
+            // Skip hashing dynamic `data-*`/`aria-*`/etc. attributes when no
+            // author/shadow index has subject attribute rules.
+            if any_author_attr || rule_index::is_ua_subject_attribute(local) {
                 let hash = names::lower_hash(local);
                 attr_bloom |= attr_bloom_bits(hash);
                 attr_bits |= attr_key_bit(hash);

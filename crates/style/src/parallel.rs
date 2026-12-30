@@ -1715,16 +1715,7 @@ fn push_node_record<'gc>(
             let attr_ns = attr_ids.namespace;
             let attr_local = attr_ids.local;
 
-            if info.any_author_attr
-                || matches!(
-                    attr_local,
-                    names::local::HIDDEN
-                        | names::local::DIR
-                        | names::local::TYPE
-                        | names::local::POPOVER
-                        | names::local::PSEUDO
-                )
-            {
+            if info.any_author_attr || crate::rule_index::is_ua_subject_attribute(attr_local) {
                 let hash = names::lower_hash(attr_local);
                 attr_bloom |= attr_bloom_bits(hash);
                 attr_bits |= attr_key_bit(hash);

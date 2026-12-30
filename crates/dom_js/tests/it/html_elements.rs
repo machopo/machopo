@@ -82,6 +82,20 @@ fn an_iframes_obsolete_members_reflect() {
     }
 }
 
+/// A `<legend>`'s obsolete `align`, which the UA style sheet goes by: as
+/// written.
+#[test]
+fn a_legends_align_reflects() {
+    let mut page = Page::new("https://example.test/");
+    assert_eq!(
+        page.eval(
+            "var l = document.createElement('legend'); var r = [l.align]; l.align = 'cEnTeR'; \
+             r.push(l.getAttribute('align'), l.align); l.setAttribute('align', 'x'); r.push(l.align); r.join()"
+        ),
+        ",cEnTeR,cEnTeR,x"
+    );
+}
+
 /// `ARIAMixin`'s strings: null without the attribute, else the attribute as
 /// written, whatever it is; null and `undefined` remove it. Each name by its
 /// attribute, so a wrong pair shows.

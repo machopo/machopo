@@ -24,7 +24,7 @@ use gfx::NodeId;
 use gfx::{PointF, SizeF};
 use std::collections::VecDeque;
 use std::sync::Arc;
-use taffy::AvailableSpace;
+use taffy::{AvailableSpace, RunMode};
 use text::{AnalysisOptions, BaseDirection, LineBreakRule, ShapeInput};
 
 /// A value for each character of a text, kept as one value while every
@@ -137,6 +137,18 @@ pub(crate) trait AtomicInlines {
         id: taffy::NodeId,
         space: AvailableSpace,
         height: Option<f32>,
+    ) -> AtomicLayout {
+        self.lay_out_in(id, space, height, RunMode::PerformLayout)
+    }
+
+    /// [`Self::lay_out`], or with `RunMode::ComputeSize` only how large it
+    /// would be: the box keeps the layout it has.
+    fn lay_out_in(
+        &mut self,
+        id: taffy::NodeId,
+        space: AvailableSpace,
+        height: Option<f32>,
+        run_mode: RunMode,
     ) -> AtomicLayout;
 
     /// Atomic inline `id`'s min-content or max-content contribution: its

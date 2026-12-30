@@ -32,6 +32,7 @@ use dom::{Cx, LayoutTreeFlags, LocalToken, NameId, NodeKind, NodeRef, QualifiedN
 
 use crate::control::{self, ControlElement};
 use crate::counters::Part;
+use crate::fieldset;
 use crate::fragment::ControlState;
 
 use crate::inline::{InlineItem, Owner, TextLine};
@@ -77,8 +78,8 @@ fn control_state<'gc>(
 }
 
 /// Whether `element` is atomic even when its `display` is `inline`: a form
-/// control or an `<audio>`, whose content is its own, or an `<img>`, `<canvas>`,
-/// `<video>` or `<iframe>`, replaced elements.
+/// control or an `<audio>`, whose content is its own, a `<fieldset>`, or an
+/// `<img>`, `<canvas>`, `<video>` or `<iframe>`, replaced elements.
 fn is_atomic_when_inline<'gc>(dom: &Cx<'_, 'gc>, element: NodeRef<'gc>) -> bool {
     use names::local;
     if dom.is_svg_root(element) {
@@ -89,6 +90,7 @@ fn is_atomic_when_inline<'gc>(dom: &Cx<'_, 'gc>, element: NodeRef<'gc>) -> bool 
         local::SELECT,
         local::TEXTAREA,
         local::BUTTON,
+        local::FIELDSET,
         local::IMG,
         local::CANVAS,
         local::IFRAME,
@@ -97,6 +99,31 @@ fn is_atomic_when_inline<'gc>(dom: &Cx<'_, 'gc>, element: NodeRef<'gc>) -> bool 
     ]
     .into_iter()
     .any(|name| is_html(dom, element, name))
+}
+
+/// The style `element`'s box goes by, if it isn't a rendered legend's.
+fn element_box_style<'gc>(
+    dom: &Cx<'_, 'gc>,
+    element: NodeRef<'gc>,
+    style: Arc<ComputedStyle>,
+) -> Arc<ComputedStyle> {
+    if is_html(dom, element, names::local::FIELDSET) {
+        return fieldset::fieldset_style(style, true);
+    }
+    box_style(control(dom, element), style)
+}
+
+/// Whether `element`, a fieldset's child in `style`, can be its rendered
+/// legend, which the first that can is.
+fn can_be_rendered_legend<'gc>(
+    dom: &Cx<'_, 'gc>,
+    element: NodeRef<'gc>,
+    style: &ComputedStyle,
+) -> bool {
+    is_html(dom, element, names::local::LEGEND)
+        && !matches!(style.display, Display::None | Display::Contents)
+        && !style.is_out_of_flow()
+        && style.float == Float::None
 }
 
 /// An image an element shows (`Cx::image_state`): an SVG image is the
@@ -282,6 +309,15 @@ impl<'gc> Reader<'_, 'gc> {
     }
 }
 
+/// Whether the content collected is a fieldset's, whose rendered legend, the
+/// first there is among its own, is kept from the rest.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LegendSearch {
+    NotFieldset,
+    NoneYet,
+    Found(taffy::NodeId),
+}
+
 /// What building boxes from the DOM needs besides the tree.
 struct BuildContext<'c, 'gc> {
     dom: Reader<'c, 'gc>,
@@ -295,6 +331,7 @@ struct BuildContext<'c, 'gc> {
     /// Currently collecting descendants of a `display: inline` element (not
     /// direct DOM children of the enclosing block container).
     inside_inline: bool,
+    legend: LegendSearch,
     content: ContentContext<'c>,
 }
 
@@ -328,6 +365,7 @@ impl<'c, 'gc> BuildContext<'c, 'gc> {
             rebuild,
             fresh: false,
             inside_inline: false,
+            legend: LegendSearch::NotFieldset,
             content: ContentContext {
                 text,
                 in_line_clamp: false,
@@ -419,7 +457,7 @@ fn root_element<'gc>(dom: &Cx<'_, 'gc>, document: NodeRef<'gc>) -> Option<NodeRe
     children(dom, document).find(|&child| dom.kind(child) == NodeKind::Element)
 }
 
-fn is_html<'gc>(dom: &Cx<'_, 'gc>, element: NodeRef<'gc>, local: NameId) -> bool {
+pub(crate) fn is_html<'gc>(dom: &Cx<'_, 'gc>, element: NodeRef<'gc>, local: NameId) -> bool {
     dom.qualified_name(element) == Some(QualifiedName::html(local))
 }
 
@@ -1595,11 +1633,18 @@ impl BoxTree {
             }
             return true;
         };
-        let style = if self.document.propagated == Some(id) {
-            visible_overflow(&style)
+        let computed = style.clone();
+        let parts = self.fieldset_parts(index);
+        let mut style = if self.boxes[index].role == BoxRole::RenderedLegend {
+            fieldset::legend_style(style)
+        } else if parts.is_some() {
+            fieldset::fieldset_style(style, false)
         } else {
-            style
+            element_box_style(dom.dom, element, style)
         };
+        if self.document.propagated == Some(id) {
+            style = visible_overflow(&style);
+        }
         if !list_items::same_part(&self.boxes[index].style, &style) {
             walk.lists_changed.push(element);
         }
@@ -1613,7 +1658,7 @@ impl BoxTree {
         }
         let difference = match StyleDifference::between(&self.boxes[index].style, &style) {
             // The anonymous table boxes in it inherit from it: made again.
-            StyleDifference::Paint if self.has_anonymous_table_box(index) => {
+            StyleDifference::Paint if self.has_anonymous_table_box(self.content_holder(index)) => {
                 StyleDifference::Layout
             }
             // A column has no fragment: its table's carries its style; so
@@ -1646,37 +1691,7 @@ impl BoxTree {
                 return false;
             }
             StyleDifference::Layout => {
-                let container = self.boxes[index]
-                    .parent
-                    .map(|parent| self.boxes[parent].style.clone())
-                    .filter(|parent| parent.display.is_flexible_or_grid());
-                let calcs = &self.calcs;
-                let b = &mut self.boxes[index];
-                // A replaced box is sized from its content, not stretched
-                // to its containing block as other blocks are.
-                b.taffy_style = match &b.replaced {
-                    Some(replaced) => crate::replaced_taffy_style(
-                        &style,
-                        b.role,
-                        replaced,
-                        container.as_deref(),
-                        calcs,
-                    ),
-                    None => role_taffy_style(&style, b.role, calcs),
-                };
-                b.sizes_itself =
-                    b.replaced.is_some() && crate::sizes_itself(&style, container.as_deref());
-                if b.webkit_box_item
-                    && let Some(container) = &container
-                {
-                    webkit_box_item(&style, container, &mut b.taffy_style);
-                }
-                b.block_item_style = block_item_style(&style, &b.taffy_style);
-                // Its table sets its collapsed borders again.
-                b.collapsed_border = None;
-                b.style = style;
-                self.resolve_in_container(index);
-                self.mark_needs_layout(index);
+                self.set_laid_out_style(index, style);
                 // Its text and anonymous blocks inherit from it: they are
                 // made, and shaped, again. Even with none, as `white-space`
                 // may now keep text that collapsed away.
@@ -1685,17 +1700,26 @@ impl BoxTree {
             }
             StyleDifference::Paint => {
                 let anonymous = Arc::new(ComputedStyle::anonymous_block(&style));
+                let mut texts = style.clone();
+                if let Some(parts) = parts {
+                    self.boxes[parts.content].style = fieldset::content_style(&computed);
+                    self.mark_needs_fragment(parts.content);
+                    // As `set_element_content` has it.
+                    texts = fieldset::fieldset_style(computed, true);
+                }
                 for i in self.contents(index).collect::<Vec<_>>() {
                     self.mark_needs_fragment(i);
                     let b = &mut self.boxes[i];
-                    let container = if b.role == BoxRole::AnonymousBlock {
-                        b.style = anonymous.clone();
-                        &anonymous
-                    } else {
-                        &style
+                    let container = match b.role {
+                        BoxRole::AnonymousBlock => {
+                            b.style = anonymous.clone();
+                            &anonymous
+                        }
+                        BoxRole::FieldsetContent => &b.style,
+                        _ => &style,
                     };
                     if let Some(inline) = &mut b.inline {
-                        inline.set_style(id, &style);
+                        inline.set_style(id, &texts);
                         inline.set_container_style(container);
                     }
                 }
@@ -1714,12 +1738,42 @@ impl BoxTree {
                 self.boxes[index].style = style;
                 self.mark_needs_fragment(index);
                 if contains_changed && self.has_out_of_flow_below(index) {
-                    self.mark_needs_layout(index);
+                    self.mark_needs_layout(self.content_holder(index));
                 }
                 walk.restyled = walk.restyled.wrapping_add(1);
             }
         }
         true
+    }
+
+    /// Gives box `index` a `style` that lays it out otherwise.
+    fn set_laid_out_style(&mut self, index: usize, style: Arc<ComputedStyle>) {
+        let container = self.boxes[index]
+            .parent
+            .map(|parent| self.boxes[parent].style.clone())
+            .filter(|parent| parent.display.is_flexible_or_grid());
+        let calcs = &self.calcs;
+        let b = &mut self.boxes[index];
+        // A replaced box is sized from its content, not stretched
+        // to its containing block as other blocks are.
+        b.taffy_style = match &b.replaced {
+            Some(replaced) => {
+                crate::replaced_taffy_style(&style, b.role, replaced, container.as_deref(), calcs)
+            }
+            None => role_taffy_style(&style, b.role, calcs),
+        };
+        b.sizes_itself = b.replaced.is_some() && crate::sizes_itself(&style, container.as_deref());
+        if b.webkit_box_item
+            && let Some(container) = &container
+        {
+            webkit_box_item(&style, container, &mut b.taffy_style);
+        }
+        b.block_item_style = block_item_style(&style, &b.taffy_style);
+        // Its table sets its collapsed borders again.
+        b.collapsed_border = None;
+        b.style = style;
+        self.resolve_in_container(index);
+        self.mark_needs_layout(index);
     }
 
     /// `id`'s box draws with what `lookups` found (none: with nothing an
@@ -1870,7 +1924,6 @@ impl BoxTree {
         let old = std::mem::take(&mut self.boxes[index].children);
         self.forget_texts(index);
         self.boxes[index].inline = None;
-        let style = self.boxes[index].style.clone();
         // In a line clamp container if it or a box around it is one.
         let in_line_clamp = cx.in_line_clamp;
         let mut next = Some(index);
@@ -1881,9 +1934,7 @@ impl BoxTree {
         if self.boxes[index].replaced.is_some() {
             self.set_controls(cx, element, index);
         } else {
-            let mut content = Vec::new();
-            self.collect(cx, element, &style, &mut content);
-            self.set_content(cx, index, content);
+            self.set_element_content(cx, element, index);
         }
         cx.in_line_clamp = in_line_clamp;
         if self.boxes[index].replaced.is_none() {
@@ -1908,8 +1959,13 @@ impl BoxTree {
         element: NodeRef<'gc>,
         role: BoxRole,
     ) -> Option<taffy::NodeId> {
-        let mut style = cx.dom.style(element)?;
         let dom = cx.dom.dom;
+        let mut style = cx.dom.style(element)?;
+        style = if role == BoxRole::RenderedLegend {
+            fieldset::legend_style(style)
+        } else {
+            element_box_style(dom, element, style)
+        };
         let image = replacing_image(dom, element, &style).cloned();
         let atomic = style.display.is_atomic_inline()
             || (style.display == Display::Inline
@@ -1920,8 +1976,6 @@ impl BoxTree {
         let id = cx.dom.id(element);
         if cx.propagated == Some(id) {
             style = visible_overflow(&style);
-        } else {
-            style = box_style(control(dom, element), style);
         }
         if image.is_some() {
             style = replaced_box_style(style);
@@ -2014,16 +2068,60 @@ impl BoxTree {
         cx.inside_inline = false;
         let in_line_clamp = cx.in_line_clamp;
         cx.in_line_clamp |= style.line_clamp().is_some();
-        let mut content = Vec::new();
-        if !ignores_children {
-            self.collect(cx, element, &style, &mut content);
+        if ignores_children {
+            self.set_content(cx, index, Vec::new());
+        } else {
+            self.set_element_content(cx, element, index);
         }
         cx.fresh = fresh;
         cx.inside_inline = saved_inside_inline;
-        self.set_content(cx, index, content);
         cx.in_line_clamp = in_line_clamp;
         self.set_marker(cx, element, index);
         Some(index.into())
+    }
+
+    /// Collects `element`'s content and gives it to its box, `index`; of a
+    /// fieldset with a rendered legend, that and a box with the rest.
+    fn set_element_content<'gc>(
+        &mut self,
+        cx: &mut BuildContext<'_, 'gc>,
+        element: NodeRef<'gc>,
+        index: usize,
+    ) {
+        let mut style = self.boxes[index].style.clone();
+        let mut search = LegendSearch::NotFieldset;
+        let mut fieldset = None;
+        if is_html(cx.dom.dom, element, names::local::FIELDSET) {
+            search = LegendSearch::NoneYet;
+            fieldset = cx.dom.style(element);
+            // Its text's, whether its box had a legend or not till now.
+            style = fieldset
+                .clone()
+                .map_or(style, |computed| fieldset::fieldset_style(computed, true));
+        }
+        let outer = std::mem::replace(&mut cx.legend, search);
+        let mut content = Vec::new();
+        self.collect(cx, element, &style, &mut content);
+        let legend = match std::mem::replace(&mut cx.legend, outer) {
+            LegendSearch::Found(legend) => Some(legend),
+            LegendSearch::NotFieldset | LegendSearch::NoneYet => None,
+        };
+        let Some(computed) = fieldset else {
+            self.set_content(cx, index, content);
+            return;
+        };
+        // A flex or grid one's contents are laid out by the box they are in.
+        let style = fieldset::fieldset_style(computed.clone(), legend.is_none());
+        if style.display != self.boxes[index].style.display {
+            self.set_laid_out_style(index, style);
+        }
+        match legend {
+            Some(legend) => {
+                let style = fieldset::content_style(&computed);
+                self.set_fieldset_content(cx, index, legend, style, content);
+            }
+            None => self.set_content(cx, index, content),
+        }
     }
 
     /// Video `element`'s box `index` holds the box of its controls, while they
@@ -2121,10 +2219,25 @@ impl BoxTree {
                     if dom.is_svg(child) && !dom.dom.is_svg_root(child) {
                         continue;
                     }
+                    if cx.legend == LegendSearch::NoneYet
+                        && can_be_rendered_legend(dom.dom, child, &style)
+                    {
+                        if let Some(id) = self.kept_or_built_as(cx, child, BoxRole::RenderedLegend)
+                        {
+                            cx.legend = LegendSearch::Found(id);
+                        }
+                        continue;
+                    }
                     let is_atomic_when_inline = is_atomic_when_inline(dom.dom, child)
                         || replacing_image(dom.dom, child, &style).is_some();
                     match style.display {
                         Display::None => {}
+                        // Whatever part of a table it says, none of one.
+                        Display::Table(_) if is_html(dom.dom, child, names::local::FIELDSET) => {
+                            if let Some(id) = self.kept_or_built(cx, child) {
+                                out.push(Child::Block(id));
+                            }
+                        }
                         // A table's columns and column groups have boxes
                         // there, and nowhere else.
                         Display::Table(TableDisplay::Column | TableDisplay::ColumnGroup)
@@ -2197,11 +2310,15 @@ impl BoxTree {
                                 )));
                                 let fresh = cx.fresh;
                                 let saved_inside_inline = cx.inside_inline;
+                                // A legend in it isn't the fieldset's child.
+                                let legend =
+                                    std::mem::replace(&mut cx.legend, LegendSearch::NotFieldset);
                                 cx.fresh |= cx.rebuild.contains(&id);
                                 cx.inside_inline = true;
                                 self.collect(cx, child, &style, out);
                                 cx.fresh = fresh;
                                 cx.inside_inline = saved_inside_inline;
+                                cx.legend = legend;
                                 out.push(Child::Inline(InlineItem::Close(
                                     Owner::element(id),
                                     style,
@@ -2531,23 +2648,37 @@ impl BoxTree {
         cx: &mut BuildContext<'_, 'gc>,
         element: NodeRef<'gc>,
     ) -> Option<taffy::NodeId> {
+        let role = if Some(cx.dom.id(element)) == cx.body {
+            BoxRole::Body
+        } else {
+            BoxRole::Other
+        };
+        self.kept_or_built_as(cx, element, role)
+    }
+
+    /// [`Self::kept_or_built`], in `role`: one that was a rendered legend's
+    /// and isn't now, or the other way round, is built again.
+    fn kept_or_built_as<'gc>(
+        &mut self,
+        cx: &mut BuildContext<'_, 'gc>,
+        element: NodeRef<'gc>,
+        role: BoxRole,
+    ) -> Option<taffy::NodeId> {
         let id = cx.dom.id(element);
+        let is_legend = |role| role == BoxRole::RenderedLegend;
         match self.elements.get(&id) {
-            Some(&index) if !cx.fresh && !cx.rebuild.contains(&id) => {
+            Some(&index)
+                if !cx.fresh
+                    && !cx.rebuild.contains(&id)
+                    && is_legend(self.boxes[index].role) == is_legend(role) =>
+            {
                 if self.boxes[index].inside_inline != cx.inside_inline {
                     self.boxes[index].inside_inline = cx.inside_inline;
                     self.mark_needs_fragment(index);
                 }
                 Some(index.into())
             }
-            _ => {
-                let role = if Some(id) == cx.body {
-                    BoxRole::Body
-                } else {
-                    BoxRole::Other
-                };
-                self.build_block(cx, element, role)
-            }
+            _ => self.build_block(cx, element, role),
         }
     }
 }

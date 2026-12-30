@@ -58,6 +58,7 @@ mod caret;
 mod clip_path;
 mod control;
 mod counters;
+mod fieldset;
 mod font_features;
 mod fragment;
 mod geometry;
@@ -1531,8 +1532,10 @@ impl BoxTree {
     }
 
     /// The boxes holding box `index`'s inline content: itself, if it is an
-    /// inline formatting context, or its anonymous blocks.
+    /// inline formatting context, or its anonymous blocks; of the box that
+    /// has a fieldset's contents ([`Self::content_holder`]).
     fn contents(&self, index: usize) -> impl Iterator<Item = usize> + '_ {
+        let index = self.content_holder(index);
         let b = &self.boxes[index];
         b.inline.is_some().then_some(index).into_iter().chain(
             b.children
@@ -2429,6 +2432,7 @@ impl BoxTree {
     }
 }
 
+use crate::fieldset::FieldsetCompute as _;
 use crate::table::TableCompute as _;
 
 trait LayoutOps: LayoutDriver + Sized {
@@ -2836,6 +2840,8 @@ trait LayoutOps: LayoutDriver + Sized {
             self.compute_table(index, inputs)
         } else if self.tree().boxes[index].inline.is_some() {
             self.compute_inline(index, inputs, block_ctx)
+        } else if let Some(parts) = self.tree().fieldset_parts(index) {
+            self.compute_fieldset(index, parts, inputs)
         } else {
             self.compute_content(id, inputs, block_ctx, marker_height)
         };
@@ -3783,8 +3789,10 @@ impl BoxTree {
         }
         self.layout_children(index).iter().rev().find_map(|&id| {
             let child = &self.boxes[usize::from(id)];
-            // Nor has one with layout containment a baseline to give.
+            // Nor has one with layout containment a baseline to give, or a
+            // fieldset's legend.
             if child.style.is_out_of_flow()
+                || child.role == BoxRole::RenderedLegend
                 || applied_containment(&child.style).contains(computed_style::Contain::LAYOUT)
             {
                 return None;
@@ -5661,13 +5669,14 @@ impl<D: LayoutDriver> AtomicInlines for InlineChildren<'_, '_, '_, D> {
         self.tree.count_line_broken_again();
     }
 
-    fn lay_out(
+    fn lay_out_in(
         &mut self,
         id: taffy::NodeId,
         space: AvailableSpace,
         height: Option<f32>,
+        run_mode: RunMode,
     ) -> AtomicLayout {
-        self.tree.lay_out(id, space, height)
+        self.tree.lay_out_in(id, space, height, run_mode)
     }
 
     fn width(&mut self, id: taffy::NodeId, space: AvailableSpace, height: Option<f32>) -> f32 {
@@ -5887,12 +5896,14 @@ macro_rules! impl_layout_driver_traits {
                 measured_width + margins
             }
 
-            fn lay_out(
+            fn lay_out_in(
                 &mut self,
                 id: taffy::NodeId,
                 space: AvailableSpace,
                 height: Option<f32>,
+                run_mode: RunMode,
             ) -> AtomicLayout {
+                let perform = run_mode == RunMode::PerformLayout;
                 let index = usize::from(id);
                 let width = match space {
                     AvailableSpace::Definite(width) => Some(width),
@@ -5907,7 +5918,9 @@ macro_rules! impl_layout_driver_traits {
                         border_box.height + m.top + m.bottom,
                     )
                 };
-                self.tree_mut().boxes[index].oof_candidates = OofCandidates::NONE;
+                if perform {
+                    self.tree_mut().boxes[index].oof_candidates = OofCandidates::NONE;
+                }
                 if let Some(replaced) = &self.tree().boxes[index].replaced {
                     let content = if replaced.fills_block() {
                         SizeF::new(width.unwrap_or(0.0), height.unwrap_or(0.0))
@@ -5916,8 +5929,10 @@ macro_rules! impl_layout_driver_traits {
                     };
                     let baseline = replaced.baseline();
                     let border_box = edge.outset(content, false);
-                    self.tree_mut().set_atomic_layout(index, border_box, &edge);
-                    if !self.tree().boxes[index].children.is_empty() {
+                    if perform {
+                        self.tree_mut().set_atomic_layout(index, border_box, &edge);
+                    }
+                    if perform && !self.tree().boxes[index].children.is_empty() {
                         let size = taffy::Size {
                             width: border_box.width,
                             height: border_box.height,
@@ -6025,19 +6040,27 @@ macro_rules! impl_layout_driver_traits {
                 };
                 let mut output = self.compute_child_layout(
                     id,
-                    input(
-                        Some(final_width),
-                        RunMode::PerformLayout,
-                        RequestedAxis::Both,
-                    ),
+                    input(Some(final_width), run_mode, RequestedAxis::Both),
                 );
-                self.tree_mut().boxes[index].oof_candidates = output.oof_candidates.take();
                 let border_box = SizeF::new(output.size.width, output.size.height);
+                if !perform {
+                    return AtomicLayout {
+                        margin_box: with_margin(border_box),
+                        baseline: None,
+                    };
+                }
+                self.tree_mut().boxes[index].oof_candidates = output.oof_candidates.take();
                 self.tree_mut().set_atomic_layout(index, border_box, &edge);
                 let button = self.tree().boxes[index].button;
+                // A fieldset's, by how its contents are laid out.
+                let holder = self.tree().content_holder(index);
+                let flexible = self.tree().boxes[holder]
+                    .style
+                    .display
+                    .is_flexible_or_grid();
                 let baseline = if let Some(control) = &self.tree().boxes[index].control {
                     control.baseline(border_box, &edge)
-                } else if style.display.is_flexible_or_grid()
+                } else if flexible
                     || table::TablePart::of(style.display) == Some(table::TablePart::Table)
                 {
                     output.baselines.first
@@ -6093,12 +6116,19 @@ macro_rules! impl_layout_driver_traits {
 
             #[inline]
             fn get_core_container_style(&self, id: taffy::NodeId) -> ContainerStyle<'_> {
-                let b = &self.tree().boxes[usize::from(id)];
-                let root = b.role == BoxRole::RootElement;
+                let boxes = &self.tree().boxes;
+                let b = &boxes[usize::from(id)];
+                // A fieldset's contents are contained in their own box, with
+                // which they scroll, if the fieldset is what contains them.
+                let container = match b.parent {
+                    Some(fieldset) if b.role == BoxRole::FieldsetContent => &boxes[fieldset],
+                    _ => b,
+                };
+                let root = container.role == BoxRole::RootElement;
                 ContainerStyle {
                     style: &b.taffy_style,
-                    contains_out_of_flow: contains_out_of_flow(&b.style, root),
-                    contains_absolute: contains_absolute(&b.style, root),
+                    contains_out_of_flow: contains_out_of_flow(&container.style, root),
+                    contains_absolute: contains_absolute(&container.style, root),
                 }
             }
 
