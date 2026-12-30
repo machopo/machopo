@@ -110,10 +110,7 @@ fn alternate(name: &str, platform: Platform) -> Option<&'static str> {
 pub fn font_stack(families: &[FontFamily], platform: Platform) -> Vec<FamilyName> {
     let mut stack = Stack::default();
     for family in families {
-        match family {
-            FontFamily::Named(name) => stack.named(name, platform),
-            FontFamily::Generic(generic) => stack.generic(*generic, platform),
-        }
+        stack.family(family, platform);
     }
     // The UA's standard font when none of the listed ones is available,
     // then fontique's `serif` should that be missing too.
@@ -145,12 +142,23 @@ impl FamilyLookup for Collection {
     }
 }
 
+/// Adds those of `ids` that `out` doesn't have.
+pub(crate) fn push_new(out: &mut Vec<FamilyId>, ids: &[FamilyId]) {
+    for id in ids {
+        if !out.contains(id) {
+            out.push(*id);
+        }
+    }
+}
+
 /// What each `font-family` value came to in the font collection (Blink's
 /// `FontFallbackMap`): a value's names are looked up once; text in it
 /// afterwards gives the shaper the families themselves.
 #[derive(Default)]
 pub struct FontFallbackMap {
     lists: FxHashMap<Box<[FontFamily]>, Box<[FamilyId]>>,
+    /// One entry of a value, on its own ([`Self::resolve_entry`]).
+    entries: FxHashMap<FontFamily, Box<[FamilyId]>>,
     /// Names looked up since [`Self::take_looked_up`].
     looked_up: usize,
 }
@@ -162,19 +170,48 @@ impl FontFallbackMap {
         if self.lists.contains_key(families) {
             return;
         }
+        let ids = self.look_up(fonts, font_stack(families, Platform::CURRENT));
+        self.lists.insert(families.into(), ids);
+    }
+
+    /// The families of one entry of a list: `family`'s own and what Chrome
+    /// takes for it, without the standard font a whole list ends in. None
+    /// of them there, the list's next entry is the one to try. Looked up
+    /// unless it has been.
+    pub fn resolve_entry(
+        &mut self,
+        fonts: &mut impl FamilyLookup,
+        family: &FontFamily,
+    ) -> &[FamilyId] {
+        if !self.entries.contains_key(family) {
+            let mut stack = Stack::default();
+            stack.family(family, Platform::CURRENT);
+            let ids = self.look_up(fonts, stack.out);
+            self.entries.insert(family.clone(), ids);
+        }
+        &self.entries[family]
+    }
+
+    /// The families of `families` that are there, each once: a second time
+    /// gives the shaper nothing the first didn't.
+    fn look_up(
+        &mut self,
+        fonts: &mut impl FamilyLookup,
+        families: Vec<FamilyName>,
+    ) -> Box<[FamilyId]> {
         let mut ids = Vec::new();
-        for family in font_stack(families, Platform::CURRENT) {
+        for family in families {
             match family {
                 FamilyName::Named(name) => {
                     self.looked_up = self.looked_up.wrapping_add(1);
-                    ids.extend(fonts.named(&name));
+                    push_new(&mut ids, fonts.named(&name).as_slice());
                 }
                 FamilyName::Generic(generic) => {
-                    ids.extend(fonts.generic(generic));
+                    push_new(&mut ids, &fonts.generic(generic));
                 }
             }
         }
-        self.lists.insert(families.into(), ids.into());
+        ids.into()
     }
 
     /// Looks `families` up directly without web CSS alias expansion or a
@@ -203,6 +240,7 @@ impl FontFallbackMap {
     /// family stands for other families.
     pub fn clear(&mut self) {
         self.lists.clear();
+        self.entries.clear();
     }
 
     /// The names looked up since the last call.
@@ -217,6 +255,14 @@ struct Stack {
 }
 
 impl Stack {
+    /// One entry of a list, and what Chrome takes for it.
+    fn family(&mut self, family: &FontFamily, platform: Platform) {
+        match family {
+            FontFamily::Named(name) => self.named(name, platform),
+            FontFamily::Generic(generic) => self.generic(*generic, platform),
+        }
+    }
+
     /// `name` and what Chrome takes for it, each name once.
     fn named(&mut self, name: &str, platform: Platform) {
         self.push_with_metric_compatible(name, platform);
@@ -411,5 +457,18 @@ mod tests {
         assert_eq!(map.take_looked_up(), 0);
         map.resolve(&mut collection, &value[..1]);
         assert_eq!(map.ids(&value[..1]), [ahem]);
+
+        // An entry on its own doesn't end in the standard font, and is
+        // looked up once too, till the collection has other fonts.
+        map.take_looked_up();
+        assert!(map.resolve_entry(&mut collection, &value[0]).is_empty());
+        assert_eq!(map.resolve_entry(&mut collection, &value[1]), [lato]);
+        assert_eq!(map.take_looked_up(), 2);
+        map.resolve_entry(&mut collection, &value[0]);
+        map.resolve_entry(&mut collection, &value[1]);
+        assert_eq!(map.take_looked_up(), 0);
+        map.clear();
+        map.resolve_entry(&mut collection, &value[1]);
+        assert_eq!(map.take_looked_up(), 1);
     }
 }

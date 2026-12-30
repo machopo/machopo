@@ -17,7 +17,7 @@ use skrifa::MetadataProvider;
 use smallvec::SmallVec;
 
 use crate::document_fonts::{AuthorClusterMatch, DocumentFontSet};
-use crate::font_families::{FontFallbackMap, FontFamily};
+use crate::font_families::{FontFallbackMap, FontFamily, push_new};
 use crate::font_service::{
     FONT_UNIQUE_NAME_MAX_BYTES, FontDataService, FontNames, ServedFonts, extract_unique_font_names,
     fold,
@@ -403,6 +403,27 @@ impl FontContext {
         }
     }
 
+    /// Adds what `family` alone comes to (`FontFallbackMap::resolve_entry`)
+    /// to `out`, each once.
+    fn push_family_entry(&mut self, family: &FontFamily, out: &mut Vec<FamilyId>) {
+        if let Some(served) = &mut self.served {
+            let before = served.loaded_counts();
+            push_new(
+                out,
+                self.families
+                    .resolve_entry(&mut served.lookup(&mut self.collection), family),
+            );
+            if served.loaded_counts() != before {
+                self.bump_generation();
+            }
+        } else {
+            push_new(
+                out,
+                self.families.resolve_entry(&mut self.collection, family),
+            );
+        }
+    }
+
     /// Looks up `families` directly without web CSS aliases (for UI text).
     pub fn resolve_families_direct(&mut self, families: &[FontFamily]) -> Vec<FamilyId> {
         if let Some(served) = &mut self.served {
@@ -529,7 +550,10 @@ impl FontContext {
     /// Resolves `families` in CSS declaration order, substituting the bound
     /// [`DocumentFontSet`]'s synthetic `FamilyId` whenever an author
     /// `@font-face` family matches a named entry (shadowing any system family
-    /// with the same ASCII case-insensitive name per CSS Fonts 4 § 5.2).
+    /// with the same ASCII case-insensitive name per CSS Fonts 4 § 5.2). The
+    /// standard font comes once, after the whole list (Blink's
+    /// `FontFallbackList`): an entry that isn't there leaves its turn to the
+    /// next one.
     pub fn resolve_family_stack(&mut self, families: &[FontFamily]) -> Vec<FamilyId> {
         let Some(doc_fonts) = self.document_fonts.clone() else {
             self.resolve_families(families);
@@ -540,13 +564,14 @@ impl FontContext {
             if let FontFamily::Named(name) = family
                 && let Some(author_id) = doc_fonts.family_id(name.as_ref())
             {
-                out.push(author_id);
+                push_new(&mut out, &[author_id]);
                 continue;
             }
-            let single = std::slice::from_ref(family);
-            self.resolve_families(single);
-            out.extend_from_slice(self.resolved_families(single));
+            self.push_family_entry(family, &mut out);
         }
+        // An empty list is the standard font alone.
+        self.resolve_families(&[]);
+        push_new(&mut out, self.resolved_families(&[]));
         out
     }
 

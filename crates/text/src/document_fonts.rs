@@ -1084,12 +1084,18 @@ mod tests {
         let set = font_set(9, vec![unloaded, no_digits, fallback_digits]);
         let mut fonts = FontContext::new_test_fonts();
         fonts.with_document_fonts(Some(set), |fonts| {
+            // Not loaded yet, the standard font is the one measured with, as
+            // for a system family that isn't there.
             let lazy = fonts.resolve_family_stack(&[FontFamily::Named("LazyMetric".into())]);
-            assert!(
-                fonts
-                    .first_available_font_for_metrics(&lazy, Attributes::default())
-                    .is_none()
-            );
+            let missing = fonts.resolve_family_stack(&[FontFamily::Named("Missing".into())]);
+            let standard = fonts
+                .first_available_font_for_metrics(&missing, Attributes::default())
+                .expect("the standard font");
+            assert!(fonts.take_pending_web_fonts().is_empty());
+            let metrics = fonts
+                .first_available_font_for_metrics(&lazy, Attributes::default())
+                .expect("the standard font");
+            assert_eq!(metrics.family, standard.family);
             assert_eq!(fonts.take_pending_web_fonts(), vec![10]);
 
             let stack = fonts.resolve_family_stack(&[
@@ -1111,6 +1117,64 @@ mod tests {
                 fonts
                     .font_for_char_in_families(&stack, Attributes::default(), '\u{6C34}')
                     .is_none()
+            );
+        });
+    }
+
+    /// A document with an `@font-face`, used or not, finds the fonts of a
+    /// list as one without does: a family that isn't there leaves its turn
+    /// to the next one, not to the standard font, which comes once, last
+    /// (Blink's `FontFallbackList`).
+    #[test]
+    fn a_missing_family_leaves_its_turn_to_the_next_beside_author_fonts() {
+        let named = |name: &str| FontFamily::Named(name.into());
+        let mut fonts = FontContext::new_test_fonts();
+        let lists = [
+            vec![named("Missing"), named("Ahem")],
+            vec![named("Missing"), named("Missing too"), named("Ahem")],
+            vec![named("Ahem"), named("Missing")],
+            vec![
+                named("Missing"),
+                FontFamily::Generic(GenericFamily::SansSerif),
+                named("Ahem"),
+            ],
+            vec![named("Missing")],
+        ];
+        let without: Vec<_> = lists
+            .iter()
+            .map(|list| fonts.resolve_family_stack(list))
+            .collect();
+        let ahem = fonts.resolve_families_direct(&[named("Ahem")])[0];
+        let standard = without[4][0];
+        assert_ne!(ahem, standard);
+        assert_eq!(without[0], [ahem, standard]);
+
+        let set = font_set(
+            13,
+            vec![face(
+                20,
+                "Brand",
+                AuthorFontState::Loaded {
+                    blob: blob_of(LATO),
+                    index: 0,
+                },
+            )],
+        );
+        let brand = set.family_id("brand").expect("the set's own family");
+        fonts.with_document_fonts(Some(set), |fonts| {
+            for (list, without) in lists.iter().zip(&without) {
+                assert_eq!(&fonts.resolve_family_stack(list), without, "{list:?}");
+            }
+            // The author's, in its place in the list, each family once.
+            assert_eq!(
+                fonts.resolve_family_stack(&[
+                    named("Missing"),
+                    named("BRAND"),
+                    named("Ahem"),
+                    named("brand"),
+                    named("Ahem"),
+                ]),
+                [brand, ahem, standard]
             );
         });
     }

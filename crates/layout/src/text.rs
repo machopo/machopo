@@ -228,10 +228,10 @@ impl TextContext {
         let (metrics, zero_advance, ideograph_advance) = if let Some(m) = first {
             (Some(m), zero, ideo)
         } else {
-            // When none of the declared families has an available face (for
-            // instance, an unloaded `@font-face` without a generic fallback),
-            // match inline shaping's default `sans-serif` fallback face so
-            // `lh` / `ch` / `ex` stay consistent with laid-out text.
+            // When neither a declared family nor the standard font after
+            // them has an available face, match inline shaping's default
+            // `sans-serif` fallback face so `lh` / `ch` / `ex` stay
+            // consistent with laid-out text.
             let fallback_families = [computed_style::FontFamily::Generic(
                 computed_style::GenericFamily::SansSerif,
             )];
