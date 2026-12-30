@@ -21,11 +21,11 @@
 | 　3b `protocol`、`viz` 和 `browser`：送圖片的訊息、照機器決定的上限和帳、把一塊一塊的像素拼成一張 | ✅ | 2026-12-30 |
 | 　3c `compositor`：先送圖片再送 tile、已經在 GPU 上的不再解碼 | ✅ | 2026-12-30 |
 | 　3d 在真的兩個 process 上重量，整段驗收 | ✅ | 2026-12-30 |
-| 4 大的 tile，和剩下的畫法 | 🚧 | |
+| 4 大的 tile，和剩下的畫法 | ✅ | 2026-12-30 |
 | 　4a 用 GPU 畫時 tile 是 2048×512 | ✅ | 2026-12-30 |
 | 　4b 只重畫 tile 裡有變的部分 | ✅ | 2026-12-30 |
 | 　4c 剩下的畫法：重複貼的漸層和 SVG 背景、有空隙的圖案；確認點陣的字（2b 起就由 GPU 畫） | ✅ | 2026-12-30 |
-| 　4d 重量和整段驗收 | ⬜ | |
+| 　4d 重量和整段驗收 | ✅ | 2026-12-30 |
 | 5 三個平台 | ⬜ | |
 
 ## 驗收
@@ -331,5 +331,20 @@
 - 錄下來的 8 個網站各用兩種畫法截圖比：和 4b 時一樣。MDN 左邊的目錄有時會差一點位置，是網頁自己捲過去的先後，用 CPU 畫的五次裡也有一次；和那一次的比，最多差 2 階。
 - `test.py browser fuzz`：五個各 4 分鐘，沒有找到問題。
 - `raster_test.py`、`sanity.py` 的八項、`protocol_overview.py --check`、`cargo fmt --check`、clippy 都過。
+
+**4d，重量和驗收**（2026-12-30，同一台筆電）。數字在 `details.md` 的「第 4 段：大的 tile，只重畫有變的，圖案也搬過去」和「tile 的大小」。
+
+- 畫 tile 的時間，11 頁的中位數從 0.59 倍（第 3 段）降到 **0.39**；兩個 process 全部的 CPU 時間，捲動 0.90、改大小 0.69。
+- 最長的一次更新，中位數從約 12 ms 降到 2 到 3 ms。
+- tile 的大小在空著的機器上重量，三種螢幕、四種大小：2048×512 照舊。
+- 還沒省到的：當場解碼圖片，兩種畫法都一樣，CNN 一次最久約 90 ms。
+
+整個第 4 段的檢查：
+
+- `cargo test --workspace` 11,805 個過。第一次有一個失敗：`browser` 的 `made_messages_have_tiles_drawn` 用亂數湊訊息，4c 的訊息多了圖片的欄位，1,000 次湊不出「合格、但 sink 不是它的」那一種；改成 10,000 次。4c 時只跑了 fuzz，沒跑到這個測試。
+- `test.py reftest` 170 個都過。暫時把 GPU raster 打開再跑一次，166 個過：第 3 段的那 3 個，加上 `f1-iframe-box` 的 14 個像素差 1，都是最後一位的四捨五入。預設打開時（第 5 段）要處理這 4 個的容許範圍。
+- `test.py scenarios --window` 用預設的和打開 GPU raster 的各跑一次，都是 130 個裡過 128 個，沒過的是第 2 段就查過、和這份無關的那 2 個。
+- `test.py boundary` 整套 84 個情境都和預期的一樣，`--explore 20` 的 20 個新 seed 都過。
+- clippy、`cargo fmt --check`、`sanity.py` 的八項、`protocol_overview.py --check` 都過。
 
 **第 5 段在 Windows 上要看的**：shader 的 thread 沒有第一條 thread 的 token，而且 GPU process 進 sandbox 時它正在編。Linux 上沒有問題（seccomp 一次套到所有的 thread），2d 在真的 GPU process 裡確認過。
