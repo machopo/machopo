@@ -750,7 +750,7 @@ fn block_has_var(block: &CssPropertyValueSet) -> bool {
     block.has_unparsed()
         || block
             .custom_declarations(false)
-            .any(|(_, value)| css::variables::has_var(value))
+            .any(|(_, value)| css::variables::has_substitution(value))
 }
 
 fn extract_custom_keyframe_values(

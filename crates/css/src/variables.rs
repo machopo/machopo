@@ -1,13 +1,15 @@
-//! Custom properties and `var()` (css-variables-1): checking values that
-//! hold `var()` (Blink's `CSSVariableParser`), substituting it, and
-//! computing an element's custom properties with their cycles (the
-//! substitution in Blink's `StyleCascade`, with `CascadeResolver`'s cycle
-//! detection).
+//! Custom properties, `var()` (css-variables-1) and `env()` (css-env-1):
+//! checking values that hold either (Blink's `CSSVariableParser`),
+//! substituting them, and computing an element's custom properties with
+//! their cycles (the substitution in Blink's `StyleCascade`, with
+//! `CascadeResolver`'s cycle detection).
 //!
-//! A declaration whose value has a `var()` is kept unparsed
+//! A declaration whose value has a `var()` or an `env()` is kept unparsed
 //! ([`UnparsedValue`]); the cascade substitutes it for the element and
 //! only then parses it as its property, so whether it is valid is known
 //! only then ("invalid at computed-value time": the property is `unset`).
+//! That goes for `env()` too, though its values are the same everywhere:
+//! CSSOM reads it as written, and its fallback may have a `var()`.
 //! A shorthand's longhands all share the shorthand's unparsed value
 //! (Blink's `CSSPendingSubstitutionValue`).
 
@@ -18,6 +20,7 @@ use computed_style::StyleVariables;
 use cssparser::{ParseError, Parser, ParserInput, Token};
 
 use crate::css_url_data::UrlContext;
+use crate::environment_variables::environment_variable;
 use crate::properties::{CssWideKeyword, Declaration, LonghandId, Shorthand, parse_longhands};
 use crate::property_set::is_css_white_space;
 
@@ -25,7 +28,7 @@ use crate::property_set::is_css_white_space;
 /// `--b: var(--a) var(--a)` and so on doubles at each step.
 const MAX_SUBSTITUTION_BYTES: usize = 2 * 1024 * 1024;
 
-/// A value with `var()` in it, as written.
+/// A value with `var()` or `env()` in it, as written.
 #[derive(Debug, Clone, PartialEq)]
 pub struct UnparsedValue {
     pub(crate) css: Box<str>,
@@ -46,16 +49,16 @@ impl UnparsedValue {
         })
     }
 
-    /// Whether this `var()` declaration originated from the `all` shorthand.
+    /// Whether this declaration originated from the `all` shorthand.
     #[inline]
     pub fn is_all_shorthand(&self) -> bool {
         self.shorthand == Some(Shorthand::All)
     }
 
     /// The longhands it stands for (`id` alone, if it isn't a
-    /// shorthand's), with `var()` substituted from `variables` and the
-    /// result parsed; `None` if that fails (invalid at computed-value
-    /// time).
+    /// shorthand's), with `var()` substituted from `variables`, `env()` from
+    /// the environment, and the result parsed; `None` if that fails (invalid
+    /// at computed-value time).
     pub fn resolve(&self, id: LonghandId, variables: &StyleVariables) -> Option<Vec<Declaration>> {
         self.resolve_with_lookup(id, &mut |name| match variables.get(name) {
             Some(value) => VarLookup::Value(Arc::clone(value)),
@@ -63,7 +66,7 @@ impl UnparsedValue {
         })
     }
 
-    /// Resolves this `var()`-bearing value using a custom lookup closure (used
+    /// [`Self::resolve`] with a custom lookup closure for `var()` (used
     /// when a non-empty [`crate::PropertyRegistry`] requires on-demand custom
     /// property resolution and unit-cycle detection).
     pub fn resolve_with_lookup(
@@ -89,13 +92,13 @@ impl UnparsedValue {
 
 /// Checks a `<declaration-value>` (any tokens but bad strings and URLs and
 /// unmatched closing brackets; at the top level, no `;` or `!`), and each
-/// `var()` in it: `var( <custom-property-name> [, <declaration-value>? ]? )`.
-/// Returns whether it has a `var()`.
+/// `var()` and `env()` in it ([`check_var`], [`check_env`]). Returns whether
+/// it has either.
 pub(crate) fn check_declaration_value<'i, E>(
     input: &mut Parser<'i, '_>,
     top_level: bool,
 ) -> Result<bool, ParseError<'i, E>> {
-    let mut has_var = false;
+    let mut has_substitution = false;
     while let Ok(token) = input.next_including_whitespace_and_comments() {
         let token = token.clone();
         match token {
@@ -109,27 +112,67 @@ pub(crate) fn check_declaration_value<'i, E>(
             }
             Token::Function(ref name) if name.eq_ignore_ascii_case("var") => {
                 input.parse_nested_block(check_var)?;
-                has_var = true;
+                has_substitution = true;
+            }
+            Token::Function(ref name) if name.eq_ignore_ascii_case("env") => {
+                input.parse_nested_block(check_env)?;
+                has_substitution = true;
             }
             Token::Function(_)
             | Token::ParenthesisBlock
             | Token::SquareBracketBlock
             | Token::CurlyBracketBlock => {
-                has_var |=
+                has_substitution |=
                     input.parse_nested_block(|input| check_declaration_value(input, false))?;
             }
             _ => {}
         }
     }
-    Ok(has_var)
+    Ok(has_substitution)
 }
 
-/// The arguments of a `var()`.
+/// The arguments of a `var()`:
+/// `<custom-property-name> [, <declaration-value>? ]?`.
 pub(crate) fn check_var<'i, E>(input: &mut Parser<'i, '_>) -> Result<(), ParseError<'i, E>> {
     let name = input.expect_ident()?.clone();
     if !crate::property_set::is_custom_property_name(&name) {
         return Err(input.new_unexpected_token_error(Token::Ident(name)));
     }
+    check_fallback(input)
+}
+
+/// The arguments of an `env()`:
+/// `<custom-ident> <integer [0,∞]>* [, <declaration-value>? ]?`. Any name
+/// will do, known or not (Blink's `ConsumeEnvVariableReference`).
+pub(crate) fn check_env<'i, E>(input: &mut Parser<'i, '_>) -> Result<(), ParseError<'i, E>> {
+    input.expect_ident()?;
+    skip_indices(input);
+    check_fallback(input)
+}
+
+/// Goes past an `env()`'s indices, which name one of its values where it
+/// has several (the segments of a folded screen); returns whether there
+/// were any.
+fn skip_indices(input: &mut Parser<'_, '_>) -> bool {
+    let mut any = false;
+    while input
+        .try_parse(|input| match input.next() {
+            Ok(Token::Number {
+                int_value: Some(0..),
+                ..
+            }) => Ok(()),
+            _ => Err(()),
+        })
+        .is_ok()
+    {
+        any = true;
+    }
+    any
+}
+
+/// What follows the name in a `var()` or `env()`: nothing, or a comma and
+/// a fallback, which may be empty.
+fn check_fallback<'i, E>(input: &mut Parser<'i, '_>) -> Result<(), ParseError<'i, E>> {
     if input.is_exhausted() {
         return Ok(());
     }
@@ -140,7 +183,7 @@ pub(crate) fn check_var<'i, E>(input: &mut Parser<'i, '_>) -> Result<(), ParseEr
 }
 
 /// `css` without the white space and comments around it: what a value
-/// with `var()` keeps (Chrome's `cssText` drops them too).
+/// with `var()` or `env()` keeps (Chrome's `cssText` drops them too).
 pub(crate) fn trim_value(css: &str) -> &str {
     let mut input = ParserInput::new(css);
     let mut parser = Parser::new(&mut input);
@@ -186,8 +229,9 @@ pub enum VarLookup {
 }
 
 /// `css` with each `var()` replaced by what `lookup` gives for its name,
-/// or else its fallback; `None` if one has neither, hits a cycle, or if the
-/// result is too long. White space around the result is trimmed.
+/// and each `env()` by the environment's value for its, or else its
+/// fallback; `None` if one has neither, hits a cycle, or if the result is
+/// too long. White space around the result is trimmed.
 pub fn substitute_var_lookup(
     css: &str,
     lookup: &mut dyn FnMut(&str) -> VarLookup,
@@ -202,9 +246,8 @@ pub fn substitute_var_lookup(
     Some(out.text.trim_matches(is_css_white_space).to_owned())
 }
 
-/// `css` with each `var()` replaced by what `lookup` gives for its name,
-/// or else its fallback; `None` if one has neither, or if the result is
-/// too long. White space around the result is trimmed.
+/// [`substitute_var_lookup`] for a `lookup` that never finds a cycle: a
+/// name has a value or not.
 pub(crate) fn substitute(
     css: &str,
     lookup: &mut dyn FnMut(&str) -> Option<Arc<str>>,
@@ -225,9 +268,9 @@ struct Output {
     text: String,
     /// Where the last substituted value ends, if nothing follows it yet.
     after_value: Option<usize>,
-    /// A `var()` had neither a value nor a fallback. The rest is still
-    /// substituted: the custom properties it refers to may be in a cycle
-    /// with the one being computed, which makes them all invalid.
+    /// A `var()` or `env()` had neither a value nor a fallback. The rest is
+    /// still substituted: the custom properties it refers to may be in a
+    /// cycle with the one being computed, which makes them all invalid.
     failed: bool,
 }
 
@@ -277,7 +320,7 @@ impl Output {
 }
 
 /// Copies the tokens of `input` into `out` as written, substituting each
-/// `var()`.
+/// `var()` and `env()`.
 fn substitute_into<'i>(
     input: &mut Parser<'i, '_>,
     out: &mut Output,
@@ -293,6 +336,12 @@ fn substitute_into<'i>(
             Token::Function(name) if name.eq_ignore_ascii_case("var") => {
                 out.push_raw(input.slice(start..before));
                 input.parse_nested_block(|input| substitute_var(input, out, lookup))?;
+                start = input.position();
+                continue;
+            }
+            Token::Function(name) if name.eq_ignore_ascii_case("env") => {
+                out.push_raw(input.slice(start..before));
+                input.parse_nested_block(|input| substitute_env(input, out, lookup))?;
                 start = input.position();
                 continue;
             }
@@ -337,23 +386,66 @@ fn substitute_var<'i>(
             while input.next_including_whitespace_and_comments().is_ok() {}
             out.failed = true;
         }
-        VarLookup::Invalid if input.is_exhausted() => out.failed = true,
-        // Already invalid: a fallback isn't used, so what it refers to
-        // isn't a reference (it makes no cycle).
-        VarLookup::Invalid if out.failed => {
-            while input.next_including_whitespace_and_comments().is_ok() {}
-        }
-        VarLookup::Invalid => {
-            input.expect_comma()?;
-            let mut fallback = Output::default();
-            substitute_into(input, &mut fallback, lookup)?;
-            out.failed |= fallback.failed;
-            out.push_value(fallback.text.trim_matches(is_css_white_space));
-        }
+        VarLookup::Invalid => substitute_fallback(input, out, lookup)?,
     }
     if out.too_long() {
         return Err(input.new_custom_error(()));
     }
+    Ok(())
+}
+
+/// One `env()`'s arguments: its value, or its fallback substituted (Blink's
+/// `StyleCascade::ResolveEnvInto`).
+fn substitute_env<'i>(
+    input: &mut Parser<'i, '_>,
+    out: &mut Output,
+    lookup: &mut dyn FnMut(&str) -> VarLookup,
+) -> Result<(), ParseError<'i, ()>> {
+    let name = input.expect_ident()?.clone();
+    // None of the names with a value has it by index: those are others.
+    let indexed = skip_indices(input);
+    match environment_variable(&name).filter(|_| !indexed) {
+        Some(value) => {
+            // The fallback isn't used: skip it.
+            while input.next_including_whitespace_and_comments().is_ok() {}
+            out.push_value(value);
+        }
+        None => substitute_fallback(input, out, lookup)?,
+    }
+    if out.too_long() {
+        return Err(input.new_custom_error(()));
+    }
+    Ok(())
+}
+
+/// The fallback of a `var()` or `env()` without a value, substituted; the
+/// whole fails if there is none.
+fn substitute_fallback<'i>(
+    input: &mut Parser<'i, '_>,
+    out: &mut Output,
+    lookup: &mut dyn FnMut(&str) -> VarLookup,
+) -> Result<(), ParseError<'i, ()>> {
+    if input.is_exhausted() {
+        out.failed = true;
+        return Ok(());
+    }
+    // Already invalid: a fallback isn't used, so what it refers to isn't a
+    // reference (it makes no cycle).
+    if out.failed {
+        while input.next_including_whitespace_and_comments().is_ok() {}
+        return Ok(());
+    }
+    input.expect_comma()?;
+    let mut fallback = Output::default();
+    substitute_into(input, &mut fallback, lookup)?;
+    out.failed |= fallback.failed;
+    // The white space and comments around a fallback aren't of its value.
+    let text = fallback.text.trim_matches(is_css_white_space);
+    out.push_value(if text.contains("/*") {
+        trim_value(text)
+    } else {
+        text
+    });
     Ok(())
 }
 
@@ -397,12 +489,13 @@ impl<'a> CustomDeclared<'a> {
     }
 
     /// Whether evaluating this declaration might roll back to a lower-priority
-    /// candidate (`revert`, `revert-layer`, or a value containing `var()`).
+    /// candidate (`revert`, `revert-layer`, or a value containing `var()` or
+    /// `env()`).
     #[inline]
     pub fn may_revert(self) -> bool {
         match self {
             Self::Revert | Self::RevertLayer => true,
-            Self::Value(value) => has_var(value),
+            Self::Value(value) => has_substitution(value),
             Self::Initial | Self::Inherit | Self::Unset => false,
         }
     }
@@ -570,7 +663,7 @@ impl<'a, 'd> Resolver<'a, 'd> {
             self.cycle_end = self.stack.len();
             return ResolvedCustom::Invalid;
         }
-        let computed = if has_var(value) {
+        let computed = if has_substitution(value) {
             // Where it goes on the stack.
             let depth = self.stack.len();
             self.stack.push(name);
@@ -667,7 +760,7 @@ where
                         CssWideKeyword::RevertLayer,
                     ));
                 }
-                CustomDeclared::Value(value) if !has_var(value) => {
+                CustomDeclared::Value(value) if !has_substitution(value) => {
                     break ResolvedCustom::Value(value.clone());
                 }
                 CustomDeclared::Value(value) => {
@@ -717,9 +810,10 @@ where
     }
 }
 
-/// Whether `css` may have a `var()`: a quick check before tokenizing.
-pub fn has_var(css: &str) -> bool {
-    css.as_bytes()
-        .windows(4)
-        .any(|w| w[3] == b'(' && w[..3].eq_ignore_ascii_case(b"var"))
+/// Whether `css` may have a `var()` or an `env()`: a quick check before
+/// tokenizing.
+pub fn has_substitution(css: &str) -> bool {
+    css.as_bytes().windows(4).any(|w| {
+        w[3] == b'(' && (w[..3].eq_ignore_ascii_case(b"var") || w[..3].eq_ignore_ascii_case(b"env"))
+    })
 }

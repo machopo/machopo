@@ -25,7 +25,8 @@ use crate::values::{
     ComputeContext, Length, LengthUnit, ParseResult, parse_number_at_least, write_number,
 };
 use crate::variables::{
-    VarLookup, check_declaration_value, check_var, has_var, substitute_var_lookup,
+    VarLookup, check_declaration_value, check_env, check_var, has_substitution,
+    substitute_var_lookup,
 };
 
 fn invalid<'i, T>(input: &Parser<'i, '_>) -> ParseResult<'i, T> {
@@ -1191,12 +1192,14 @@ fn contains_font_metric_hint(text: &str) -> bool {
 }
 
 /// Scans a math function's argument block for CSS substitution functions
-/// (`var()`, `attr()`, `env()`), rejecting invalid token structures.
+/// (`var()`, `env()`, `attr()`), rejecting invalid token structures.
+/// Returns whether it has a `var()` or `env()`, and whether an `attr()`,
+/// which isn't substituted.
 fn scan_math_substitutions<'i>(
     input: &mut Parser<'i, '_>,
     top_level: bool,
 ) -> ParseResult<'i, (bool, bool)> {
-    let mut has_var_fn = false;
+    let mut has_substitution = false;
     let mut has_unsupported = false;
     while let Ok(token) = input.next_including_whitespace_and_comments() {
         let token = token.clone();
@@ -1209,11 +1212,13 @@ fn scan_math_substitutions<'i>(
             Token::Semicolon | Token::Delim('!') if top_level => return invalid(input),
             Token::Function(ref name) if name.eq_ignore_ascii_case("var") => {
                 input.parse_nested_block(check_var)?;
-                has_var_fn = true;
+                has_substitution = true;
             }
-            Token::Function(ref name)
-                if name.eq_ignore_ascii_case("attr") || name.eq_ignore_ascii_case("env") =>
-            {
+            Token::Function(ref name) if name.eq_ignore_ascii_case("env") => {
+                input.parse_nested_block(check_env)?;
+                has_substitution = true;
+            }
+            Token::Function(ref name) if name.eq_ignore_ascii_case("attr") => {
                 input.parse_nested_block(|nested| {
                     nested.skip_whitespace();
                     if nested.is_exhausted() {
@@ -1227,15 +1232,15 @@ fn scan_math_substitutions<'i>(
             | Token::ParenthesisBlock
             | Token::SquareBracketBlock
             | Token::CurlyBracketBlock => {
-                let (v, u) =
+                let (s, u) =
                     input.parse_nested_block(|nested| scan_math_substitutions(nested, false))?;
-                has_var_fn |= v;
+                has_substitution |= s;
                 has_unsupported |= u;
             }
             _ => {}
         }
     }
-    Ok((has_var_fn, has_unsupported))
+    Ok((has_substitution, has_unsupported))
 }
 
 /// A `<style-query>` boolean expression tree inside `style(...)`.
@@ -1449,7 +1454,7 @@ pub enum StyleFeatureValue {
     /// (preserving internal whitespace and original spelling).
     Raw {
         text: Arc<str>,
-        has_var: bool,
+        has_substitution: bool,
         url_context: Option<UrlContext>,
     },
 }
@@ -1462,10 +1467,10 @@ impl StyleFeatureValue {
         if let Some(kw) = parse_single_css_wide_keyword(&raw) {
             return Self::CssWide(kw);
         }
-        let has_var_fn = has_var(&raw);
+        let has_substitution = has_substitution(&raw);
         Self::Raw {
             text: Arc::from(raw),
-            has_var: has_var_fn,
+            has_substitution,
             url_context: None,
         }
     }
@@ -1487,14 +1492,22 @@ impl StyleFeatureValue {
 
     fn uses_font_metrics(&self) -> bool {
         match self {
-            Self::Raw { text, has_var, .. } => *has_var || contains_font_metric_hint(text),
+            Self::Raw {
+                text,
+                has_substitution,
+                ..
+            } => *has_substitution || contains_font_metric_hint(text),
             Self::Empty | Self::CssWide(_) => false,
         }
     }
 
     fn uses_container_units(&self) -> bool {
         match self {
-            Self::Raw { text, has_var, .. } => *has_var || contains_ascii_ignore_case(text, "cq"),
+            Self::Raw {
+                text,
+                has_substitution,
+                ..
+            } => *has_substitution || contains_ascii_ignore_case(text, "cq"),
             Self::Empty | Self::CssWide(_) => false,
         }
     }
@@ -1503,9 +1516,12 @@ impl StyleFeatureValue {
         match self {
             Self::Raw {
                 text,
-                has_var,
+                has_substitution,
                 url_context,
-            } => url_context.is_none() && (*has_var || contains_ascii_ignore_case(text, "url(")),
+            } => {
+                url_context.is_none()
+                    && (*has_substitution || contains_ascii_ignore_case(text, "url("))
+            }
             Self::Empty | Self::CssWide(_) => false,
         }
     }
@@ -1679,12 +1695,12 @@ pub enum StyleRangeOperand {
     CustomProperty(Arc<str>),
     CssWide(CssWideKeyword),
     Typed(StyleRangeValue),
-    /// A `var(...)` or math function containing `var(...)`, substituted against
-    /// the queried container before scalar parsing at evaluation time.
+    /// A `var(...)`, `env(...)` or math function containing either, substituted
+    /// against the queried container before scalar parsing at evaluation time.
     Dynamic(Arc<str>),
-    /// Structurally valid `attr(...)` / `env(...)` (or math function containing
-    /// them): accepted as a known `<style-range>` at parse time and evaluates
-    /// to `false` until CSS Values 5 `attr()` / `env()` are implemented.
+    /// Structurally valid `attr(...)` (or math function containing it): accepted
+    /// as a known `<style-range>` at parse time and evaluates to `false` until
+    /// CSS Values 5 `attr()` is implemented.
     UnsupportedSubstitution(Arc<str>),
 }
 
@@ -1733,9 +1749,11 @@ impl StyleRangeOperand {
                 input.parse_nested_block(check_var)?;
                 Ok(Self::Dynamic(Arc::from(input.slice_from(start).trim())))
             }
-            Token::Function(name)
-                if name.eq_ignore_ascii_case("attr") || name.eq_ignore_ascii_case("env") =>
-            {
+            Token::Function(name) if name.eq_ignore_ascii_case("env") => {
+                input.parse_nested_block(check_env)?;
+                Ok(Self::Dynamic(Arc::from(input.slice_from(start).trim())))
+            }
+            Token::Function(name) if name.eq_ignore_ascii_case("attr") => {
                 input.parse_nested_block(|nested| {
                     nested.skip_whitespace();
                     if nested.is_exhausted() {
@@ -1749,13 +1767,13 @@ impl StyleRangeOperand {
             }
             Token::Function(name) if calc::is_math_function(&name) => {
                 let body_state = input.state();
-                let (has_var_fn, has_unsupported) =
+                let (has_substitution, has_unsupported) =
                     input.parse_nested_block(|nested| scan_math_substitutions(nested, true))?;
                 if has_unsupported {
                     Ok(Self::UnsupportedSubstitution(Arc::from(
                         input.slice_from(start).trim(),
                     )))
-                } else if has_var_fn {
+                } else if has_substitution {
                     Ok(Self::Dynamic(Arc::from(input.slice_from(start).trim())))
                 } else {
                     input.reset(&body_state);
@@ -2058,10 +2076,10 @@ impl StyleFeature {
                     }
                     StyleFeatureValue::Raw {
                         text,
-                        has_var,
+                        has_substitution,
                         url_context,
                     } => {
-                        let substituted: Option<Cow<'_, str>> = if *has_var {
+                        let substituted: Option<Cow<'_, str>> = if *has_substitution {
                             substitute_var_lookup(text, &mut |var_name| {
                                 lookup_var_on_container(
                                     var_name,
@@ -2764,6 +2782,7 @@ mod tests {
             "style(attr(data-foo type(<number>)) < var(--p) < var(--q))",
             "style(--foo < initial)",
             "style(10px <= env(safe-area-inset-top) < 20px)",
+            "style(10px <= calc(env(viewport-segment-width 0 1, 5px) * 2))",
         ] {
             let parsed = ContainerQueryList::parse(known)
                 .unwrap_or_else(|| panic!("expected valid style query: {known}"));
@@ -2792,6 +2811,9 @@ mod tests {
             "style(10px ! < 10em)",
             "style(--foo: bar !baz)",
             "style(10px = 10em = 10px)",
+            // An `env()`'s own syntax is checked, as a `var()`'s is.
+            "style(env(1px) > 1px)",
+            "style(calc(1px + env(a, !)) > 1px)",
         ] {
             let parsed = ContainerQueryList::parse(unknown)
                 .unwrap_or_else(|| panic!("expected valid unknown rule: {unknown}"));
@@ -3268,11 +3290,25 @@ mod tests {
             ("style(--angle < 1turn)", true),
             ("style(--time <= 3000ms)", true),
             ("style(3dppx > --resolution)", true),
-            // Unsupported `attr()` / `env()` are known and evaluate to `false` (so `not` is `true`).
+            // `env()`, alone, in math and with a fallback.
+            ("style(0px <= env(safe-area-inset-top))", true),
+            ("style(0px < env(safe-area-inset-top))", false),
+            ("style(calc(env(safe-area-inset-top) + 2px) = 2px)", true),
+            ("style(env(unknown, 20px) > 10px)", true),
+            ("style(env(unknown, var(--px)) = 11px)", true),
+            ("style(env(unknown) >= 0px)", false),
+            ("not style(env(unknown) >= 0px)", true),
+            // As a declaration's value.
+            ("style(--length: env(safe-area-inset-top))", false),
+            ("style(--length: env(unknown, 5px))", true),
+            ("style(--x: env(unknown, 5))", true),
+            // Unsupported `attr()` is known and evaluates to `false` (so `not` is `true`).
             ("style(1px < attr(xyzzy type(<length>)) < 10px)", false),
             ("not style(1px < attr(xyzzy type(<length>)) < 10px)", true),
-            ("style(0px <= env(safe-area-inset-top))", false),
-            ("not style(0px <= env(safe-area-inset-top))", true),
+            (
+                "style(calc(attr(xyzzy type(<length>)) + env(safe-area-inset-top)) >= 0px)",
+                false,
+            ),
         ] {
             assert_eq!(
                 eval_style(q, no_size, &cx, &style, None, &registry),

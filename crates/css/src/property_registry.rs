@@ -836,8 +836,8 @@ fn parse_data_type_atom<'i>(
 
 /// Validates a universal (`*`) `initial-value` token sequence (CSS Properties
 /// and Values 1 § 2.3 & CSS Syntax 3 `<declaration-value>`): rejects
-/// CSS-wide keywords, `var()` substitution functions, bad string/url tokens,
-/// mismatched brackets, and top-level `;` or `!`.
+/// CSS-wide keywords, `var()` and `env()` substitution functions, bad
+/// string/url tokens, mismatched brackets, and top-level `;` or `!`.
 pub fn is_valid_universal_initial_value(raw: &str) -> bool {
     let mut input = ParserInput::new(raw);
     let mut parser = Parser::new(&mut input);
@@ -865,7 +865,11 @@ fn validate_declaration_tokens(parser: &mut Parser<'_, '_>, top_level: bool) -> 
             | Token::CloseSquareBracket
             | Token::CloseCurlyBracket => return false,
             Token::Semicolon | Token::Delim('!') if top_level => return false,
-            Token::Function(name) if name.eq_ignore_ascii_case("var") => return false,
+            Token::Function(name)
+                if name.eq_ignore_ascii_case("var") || name.eq_ignore_ascii_case("env") =>
+            {
+                return false;
+            }
             Token::Function(_)
             | Token::ParenthesisBlock
             | Token::SquareBracketBlock
@@ -1746,6 +1750,8 @@ mod tests {
             "whee!",
             "semi;colon",
             "var(--foo)",
+            "env(safe-area-inset-top)",
+            "[a ENV(unknown, 1px)]",
             "\"\n",
             "url(moo '')",
         ] {

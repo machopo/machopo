@@ -1,5 +1,6 @@
-//! Custom properties and `var()`: computing them, substituting them into
-//! other properties, and how CSSOM reads declarations that use them.
+//! Custom properties, `var()` and `env()`: computing them, substituting
+//! them into other properties, and how CSSOM reads declarations that use
+//! them.
 
 use std::collections::BTreeMap;
 
@@ -459,4 +460,141 @@ fn the_cascade_reads_the_inline_style_cssom_left() {
     let lp = |v| LengthPercentageOrAuto::LengthPercentage(LengthPercentage::Px(v));
     assert_eq!(style.surround.margin.top, lp(10.0));
     assert_eq!(style.surround.margin.left, lp(4.0));
+}
+
+#[test]
+fn env_substitutes_what_a_desktop_has() {
+    let s = styles(
+        "<style>
+           div { width: 3px }
+           #a { width: env(safe-area-inset-top) }
+           #b { width: calc(env(safe-area-max-inset-left, 9px) + 4px) }
+           #c { width: ENV( keyboard-inset-height , 9px) }
+           #d { width: calc(env(preferred-text-scale) * 5px) }
+           #e { padding: env(safe-area-inset-top, 9px) 1px env(keyboard-inset-width) 2px }
+         </style>
+         <div id=a></div><div id=b></div><div id=c></div><div id=d></div><div id=e></div>",
+    );
+    assert_eq!(s["a"].box_data.width, px(0.0));
+    assert_eq!(s["b"].box_data.width, px(4.0));
+    assert_eq!(s["c"].box_data.width, px(0.0));
+    assert_eq!(s["d"].box_data.width, px(5.0));
+    let side = LengthPercentage::Px;
+    assert_eq!(
+        s["e"].surround.padding,
+        Sides {
+            top: side(0.0),
+            right: side(1.0),
+            bottom: side(0.0),
+            left: side(2.0),
+        }
+    );
+}
+
+/// Every name with a value, and its value.
+#[test]
+fn env_has_these_names() {
+    let sides = ["top", "right", "bottom", "left"];
+    let mut names: Vec<(String, &str)> = vec![
+        ("keyboard-inset-width".into(), "0px"),
+        ("keyboard-inset-height".into(), "0px"),
+        ("preferred-text-scale".into(), "1"),
+        // Known to Chrome, which has no value for them on a desktop.
+        ("titlebar-area-x".into(), "none"),
+        ("titlebar-area-width".into(), "none"),
+        ("viewport-segment-width 0 0".into(), "none"),
+        // A name is case-sensitive, and one with an index is another.
+        ("SAFE-AREA-INSET-TOP".into(), "none"),
+        ("safe-area-inset-top 0".into(), "none"),
+    ];
+    for side in sides {
+        for set in ["safe-area-inset", "safe-area-max-inset", "keyboard-inset"] {
+            names.push((format!("{set}-{side}"), "0px"));
+        }
+    }
+    for (name, value) in names {
+        let s = styles(&format!(
+            "<style>#a {{ --v: env({name}, none) }}</style><p id=a>"
+        ));
+        assert_eq!(var(&s, "a", "--v"), value, "{name}");
+    }
+}
+
+#[test]
+fn an_unknown_env_takes_its_fallback() {
+    let s = styles(
+        "<style>
+           body { color: rgb(9, 9, 9) }
+           p { width: 3px; color: rgb(1, 1, 1); --w: 6px }
+           #a { width: env(unknown, 5px) }
+           #b { width: env(unknown, env(also-unknown, var(--w))) }
+           #c { width: var(--missing, env(unknown 1 2, 7px)) }
+           #d { width: env(unknown); color: env(unknown) }
+           #e { width: env(unknown,) }
+           #f { --x: env(unknown); --y: [ENV(unknown,)]; width: var(--x, 8px) }
+           #g { --x: env(unknown, var(--y)); --y: var(--x); width: var(--x, 9px) }
+           #h { --x: env(safe-area-inset-top, var(--y)); --y: var(--x) }
+           #i { --x: env(unknown, /* a */ 1px /* b */ 2px /* c */);
+                --y: var(--missing,/* a */ 1px /* b */ 2px/* c */ ) }
+         </style>
+         <body><p id=a><p id=b><p id=c><p id=d><p id=e><p id=f><p id=g><p id=h><p id=i></body>",
+    );
+    assert_eq!(s["a"].box_data.width, px(5.0));
+    assert_eq!(s["b"].box_data.width, px(6.0));
+    assert_eq!(s["c"].box_data.width, px(7.0));
+    // Neither a value nor a fallback: `unset`, not the earlier rule's.
+    assert_eq!(s["d"].box_data.width, Size::Auto);
+    assert_eq!(s["d"].color, rgb(9, 9, 9));
+    // An empty fallback is one, but isn't a width.
+    assert_eq!(s["e"].box_data.width, Size::Auto);
+    assert_eq!(var(&s, "f", "--x"), "");
+    assert_eq!(var(&s, "f", "--y"), "[]");
+    assert_eq!(s["f"].box_data.width, px(8.0));
+    // What a fallback refers to can make a cycle, if the fallback is used.
+    assert_eq!(s["g"].box_data.width, px(9.0));
+    assert_eq!(var(&s, "h", "--y"), "0px");
+    // The comments around a fallback aren't of its value, `var()`'s either.
+    assert_eq!(var(&s, "i", "--x"), "1px /* b */ 2px");
+    assert_eq!(var(&s, "i", "--y"), "1px /* b */ 2px");
+}
+
+#[test]
+fn declarations_with_env_keep_their_text() {
+    let mut block = CssPropertyValueSet::parse(
+        "color: env(c, red); margin: ENV(safe-area-inset-top 0 1,) 0 !important",
+    );
+    assert_eq!(block.property_value("color"), "env(c, red)");
+    assert_eq!(
+        block.property_value("margin"),
+        "ENV(safe-area-inset-top 0 1,) 0"
+    );
+    assert_eq!(block.property_value("margin-top"), "");
+    for value in [
+        "env()",
+        "env(1px)",
+        "env(1)",
+        "env(, 1px)",
+        "env(env(a))",
+        "env(a b)",
+        "env(a 1 b)",
+        "env(a 1.0)",
+        "env(a -1)",
+        "env(a (1))",
+        "env(a, !)",
+        "env(a, b;c)",
+        "env(a;)",
+    ] {
+        assert!(!block.set_property("height", value, ""), "{value}");
+        assert!(!supports_declaration("--x", value), "--x: {value}");
+    }
+    for value in [
+        "env(a)",
+        "env(--a)",
+        "env(-a 0 +7 12)",
+        "env( a /**/ , {b; !})",
+        "calc(1px + env(a, 1px",
+    ] {
+        assert!(block.set_property("height", value, ""), "{value}");
+        assert!(supports_declaration("--x", value), "--x: {value}");
+    }
 }

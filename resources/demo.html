@@ -2923,7 +2923,9 @@
          <code>width: clamp(180px, 65%, 280px)</code> inside a resizable track, while the
          typography card sizes its width in <code>ch</code>, its height in <code>2lh</code>, and
          its gap in <code>1rlh</code> (alongside <code>ex</code>, <code>cap</code>, and
-         <code>ic</code>).</p>
+         <code>ic</code>). The orange bar reads the environment: its left padding adds
+         <code>env(safe-area-inset-left)</code>, which is 0 on a desktop, and its width is the
+         fallback of an <code>env()</code> no browser knows, a <code>var()</code>.</p>
       <style>
         #cv-track { width: 400px; padding: 8px; border: 1px solid #cbd5e1; border-radius: 6px;
                     background: #f8fafc; box-sizing: content-box; }
@@ -2933,7 +2935,12 @@
                   box-sizing: border-box; }
         #cv-clamp { width: clamp(180px, 65%, 280px); height: 22px; line-height: 22px;
                     background: #188038; color: #fff; font-size: 12px; padding-left: 6px;
-                    box-sizing: border-box; }
+                    box-sizing: border-box; margin-bottom: 6px; }
+        #cv-env { width: env(demo-unknown-width, var(--cv-env-width, 200px)); height: 22px;
+                  line-height: 22px; background: #b45309; color: #fff; font-size: 12px;
+                  padding-left: calc(6px + env(safe-area-inset-left, 60px));
+                  box-sizing: border-box; }
+        #cv-track.narrow #cv-env { --cv-env-width: 120px; }
         #cv-font-box { display: flex; align-items: flex-start; gap: 1rlh; margin-top: 8px;
                        font-family: monospace; font-size: 16px; line-height: 24px; }
         #cv-font-box.large { font-size: 24px; line-height: 36px; }
@@ -2945,6 +2952,7 @@
       <div id="cv-track">
         <div id="cv-min">min(100%, 300px)</div>
         <div id="cv-clamp">clamp(180px, 65%, 280px)</div>
+        <div id="cv-env">env()</div>
       </div>
       <div id="cv-font-box">
         <div id="cv-ch">0123456789</div>
@@ -2961,6 +2969,7 @@
         const fontBox = document.getElementById("cv-font-box");
         const minBar = document.getElementById("cv-min");
         const clampBar = document.getElementById("cv-clamp");
+        const envBar = document.getElementById("cv-env");
         const chBox = document.getElementById("cv-ch");
         const metricsBox = document.getElementById("cv-metrics");
         const note = document.getElementById("cv-note");
@@ -2970,6 +2979,8 @@
         const measure = (toggled) => {
           const minW = Math.round(minBar.getBoundingClientRect().width);
           const clampW = Math.round(clampBar.getBoundingClientRect().width);
+          const envW = Math.round(envBar.getBoundingClientRect().width);
+          const envPad = getComputedStyle(envBar).paddingLeft;
           const chRect = chBox.getBoundingClientRect();
           const mRect = metricsBox.getBoundingClientRect();
           const lhH = Math.round(parseFloat(getComputedStyle(chBox).height));
@@ -2984,7 +2995,7 @@
             const grew = chRect.width > baseCh && mRect.width > baseMetrics && rlhH === baseRlh;
             unitState = grew ? "grown" : "bad";
           }
-          note.textContent = `min=${minW}px, clamp=${clampW}px, 2lh=${lhH}px, units=${unitState}.`;
+          note.textContent = `min=${minW}px, clamp=${clampW}px, env=${envW}px+${envPad}, 2lh=${lhH}px, units=${unitState}.`;
         };
         document.getElementById("cv-toggle").addEventListener("click", () => {
           const active = track.classList.toggle("narrow");

@@ -3576,8 +3576,9 @@ pub enum Value {
     /// `animation-range-start` or `-end`.
     AnimationRangeBoundaries(Arc<[computed_style::AnimationRangeBoundary]>),
     CssWide(CssWideKeyword),
-    /// A value with `var()` in it, parsed only once substituted for an
-    /// element (the cascade does it); a shorthand's longhands share it.
+    /// A value with `var()` or `env()` in it, parsed only once substituted
+    /// for an element (the cascade does it); a shorthand's longhands share
+    /// it.
     Unparsed(Arc<UnparsedValue>),
 }
 
@@ -4849,13 +4850,13 @@ pub(crate) fn parse_longhands(
         return Ok(expand(Value::CssWide(keyword)));
     }
 
-    // A value with `var()` is kept as written, for each longhand.
+    // A value with `var()` or `env()` is kept as written, for each longhand.
     let start = input.position();
-    let with_var = input.try_parse(|i| match check_declaration_value::<()>(i, true) {
+    let to_substitute = input.try_parse(|i| match check_declaration_value::<()>(i, true) {
         Ok(true) => Ok(i.slice_from(start)),
         _ => Err(i.new_custom_error::<_, ()>(())),
     });
-    if let Ok(css) = with_var {
+    if let Ok(css) = to_substitute {
         return Ok(expand(Value::Unparsed(UnparsedValue::new(
             trim_value(css),
             shorthand,

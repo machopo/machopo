@@ -50,7 +50,7 @@ cargo test -p style
 
 `tests/it/`（`page.rs` 是共用的 harness：parse 進 `dom`、`StyleEngine` 算 style、照 id 找元素（含 shadow tree 和 template 的內容）、用 token 讀 computed style、`check` 用新的 engine 整份重算比對）：
 
-- `calc.rs`、`computed.rs`、`variables.rs`、`logical.rs`：math function（含混合長度／百分比 `CalcExpression`）、10 個字型相對單位（`ex`/`cap`/`ch`/`ic`/`lh` 與根變體 `r*`、高優先級 cascade、root 變更／字型世代失效、MPC 與多核並行委派）、`getComputedStyle` 讀到的值、custom property 和 `var()`、logical property（cascade 對到 physical 的、照宣告的順序比）。
+- `calc.rs`、`computed.rs`、`variables.rs`、`logical.rs`：math function（含混合長度／百分比 `CalcExpression`）、10 個字型相對單位（`ex`/`cap`/`ch`/`ic`/`lh` 與根變體 `r*`、高優先級 cascade、root 變更／字型世代失效、MPC 與多核並行委派）、`getComputedStyle` 讀到的值、custom property、`var()` 和 `env()`、logical property（cascade 對到 physical 的、照宣告的順序比）。
 - `animation_properties.rs`、`transitions.rs`、`fonts.rs`、`tables.rs`、`svg.rs`、`legacy_hints.rs`、`form_controls.rs`：各組 property 讀回的宣告值和 computed value（Chrome 152 的）、table 和 legacy 的 presentational hint、SVG 的 presentation 屬性（和它的快取，`presentation_attributes_for_testing`）、表單控制項的 UA 規則和 native look。
 - `css_animations.rs`、`keyframes.rs`、`interpolation.rs`：CSS animation 在 recalc 裡開始、更新、取消，keyframe 在元素上算；`@keyframes` 照 tree scope 找；每個 longhand 的 interpolation。
 - `svg_use.rs`：`<use>` 的 copy 的 style（從 `<use>` 繼承、copy 裡的規則），參照的或參照改了時重算。

@@ -1,8 +1,8 @@
 # RFC 0285：CSS 值的小件：`env()`、`will-change`、`grid`、`safe` 和其他三樣
 
 - 開始日期：2026-12-30
-- 狀態：📝 草稿
-- 細節：`details.md`
+- 狀態：🚧 已排程：2026-12-30
+- 細節：`details.md`；進度和驗收：`progress.md`
 
 [RFC 0278](../0278-html-css-dom-roadmap/README.md) 路線圖的 C2。
 
@@ -81,10 +81,10 @@
 和 `var()` 走同一條路：解析時只檢查寫法，原文留著（`cssText` 讀回來是原樣），cascade 時換成值再解析。所以 shorthand、keyframes、`calc()`、自訂 property 裡的 `env()` 都不用另外做。
 
 - **寫法**：`env( <名字> <非負整數>* [, <備用值>? ]? )`。寫錯的整條宣告無效；名字分大小寫，函式名不分。
-- **換值**：有這個名字就用它的值，沒有就用備用值（裡面還可以有 `var()` 和 `env()`），再沒有就是 invalid at computed-value time，和 `var()` 一樣變成 `unset`。
+- **換值**：有這個名字就用它的值，沒有就用備用值（裡面還可以有 `var()` 和 `env()`；前後的空白和註解不算在裡面，`var()` 的備用值也跟著這樣，和 Chrome 一樣），再沒有就是 invalid at computed-value time，和 `var()` 一樣變成 `unset`。
 - **值是 `css` 裡一張固定的表**，照 Chrome 桌面版（`details.md` 的「`env()` 的值」）。值不會變，所以不用記誰用了它，matched properties cache 也照舊能用。
-- **快速檢查**：自訂 property 的值要不要替換，現在靠 `has_var` 先看有沒有 `var(`；改成連 `env(` 也看，並改名。
-- **container 的 `style()` 查詢**：現在收下 `env()` 但一律不成立，改成真的換值。
+- **快速檢查**：自訂 property 的值要不要替換，先看有沒有 `var(` 或 `env(`（`has_substitution`），沒有就不用再拆成 token。
+- **container 的 `style()` 查詢**裡的 `env()` 也真的換值。
 - **`@property` 的 `initial-value`** 裡有 `env()` 時無效，和 `var()` 一樣。
 
 ### `will-change`

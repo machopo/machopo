@@ -614,7 +614,8 @@ impl CssPropertyValueSet {
         self.flags & FLAG_USES_RARE_UNIT != 0
     }
 
-    /// Whether any longhand in the block contains `var()` (`Value::Unparsed`).
+    /// Whether any longhand in the block contains `var()` or `env()`
+    /// (`Value::Unparsed`).
     #[inline]
     pub fn has_unparsed(&self) -> bool {
         debug_assert_eq!(self.flags, Self::compute_flags(&self.values));
@@ -634,7 +635,7 @@ impl CssPropertyValueSet {
     }
 
     /// Whether the block has any non-inherited longhand declaration containing
-    /// `var()` (`Value::Unparsed`).
+    /// `var()` or `env()` (`Value::Unparsed`).
     #[inline]
     pub fn has_non_inherited_var(&self) -> bool {
         debug_assert_eq!(self.flags, Self::compute_flags(&self.values));

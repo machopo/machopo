@@ -1725,12 +1725,15 @@ css/cssom-view/
 # what is `disabled`.
 css/css-variables/
 
+# env(): the whole of `css/css-env/`. What fails waits for `revert-rule`.
+css/css-env/
+
 # CSS Properties and Values API Level 1 (`@property`, `CSS.registerProperty()`,
 # `CSSPropertyRule`, typed custom properties, transitions, and animations):
 # the whole of `css/css-properties-values-api/`. Remaining failures wait for
 # out-of-scope features: Web Animations `composite: "add"` and
 # `iterationComposite: "accumulate"`, CSS Typed OM (`computedStyleMap()`),
-# CSS Values 5 / Color 5 / Images 5 (`sibling-index()`, `ident()`, `env()`,
+# CSS Values 5 / Color 5 / Images 5 (`sibling-index()`, `ident()`,
 # `contrast-color()`, `light-dark()` `<image>`, dimensional `calc()` division),
 # tentative `mix()` box-size transform transitions, tentative font-property
 # unit-cycle resolution, 2D 180-degree matrix decomposition sign, and the
@@ -8830,7 +8833,7 @@ gif/reset-no-gce-1.html
 # `css/css-conditional/container-queries/` that pass whole (plus four
 # high-coverage `style()` integration tests with minimal `.ini` entries for
 # out-of-scope features; `no-layout-containment-scroll.html` is already listed
-# above). Excludes `scroll-state()` queries, typed `attr()`/`env()` in
+# above). Excludes `scroll-state()` queries, typed `attr()` in
 # `style()`, vertical `writing-mode`, multi-column fragmentation,
 # `::first-line` / `::first-letter` / `::highlight()` / `::part()` / `::cue`,
 # Typed OM, `<canvas>` fallback content, and SVG `<foreignObject>`.

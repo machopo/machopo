@@ -50,6 +50,7 @@ pub mod css_namespace;
 pub mod css_url_data;
 pub mod cursor;
 pub mod effects;
+mod environment_variables;
 pub mod filter;
 pub mod font;
 pub mod font_face;

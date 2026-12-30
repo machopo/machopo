@@ -41,7 +41,7 @@ Chromium 的說法是 2026-12-30 從它的 `main` 讀的原始碼，沒有在真
 
 | 部分 | 位置 | 改什麼 |
 | --- | --- | --- |
-| `env()` | `crates/css/src/variables.rs` 的 `check_declaration_value`、`substitute_into`、`has_var` | 多認得一個函式；查表 |
+| `env()` | `crates/css/src/variables.rs` 的 `check_declaration_value`、`substitute_into`、`has_substitution`；`environment_variables.rs` | 多認得一個函式；查表 |
 | `style()` 查詢 | `crates/css/src/container.rs` 的 `scan_math_substitutions`、`StyleRangeOperand` | `env()` 從「不支援」改成要替換 |
 | 新的 property | `crates/css/src/properties.rs`、`serialize.rs`、`computed.rs`、`interpolate.rs` | `will-change`、`touch-action`、`print-color-adjust`、`grid` |
 | 值的型別 | `crates/computed_style/src/lib.rs` 的 `ContentAlignment`、`ItemAlignment`、`Float`、`Clear` | 對齊加上 `safe`／`unsafe`；邏輯的 float |

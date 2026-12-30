@@ -20,7 +20,9 @@ use css::UrlContext;
 use css::properties::{self, CssWideKeyword, Declaration, LonghandId, Value};
 use css::property_registry::{PropertyRegistration, PropertyRegistry, SpecifiedCustomValue};
 use css::values::{ComputeContext, ContainerUnitAxes, RareComputeContext, RootFontMetrics};
-use css::variables::{CustomDeclared, UnparsedValue, VarLookup, has_var, substitute_var_lookup};
+use css::variables::{
+    CustomDeclared, UnparsedValue, VarLookup, has_substitution, substitute_var_lookup,
+};
 use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
 
@@ -1315,7 +1317,7 @@ impl<'a, 'b> RegisteredCascade<'a, 'b> {
                         ResolvedCustomProp::InitialDefault
                     };
                 }
-                CustomDeclared::Value(raw) if !has_var(raw) => Arc::clone(raw),
+                CustomDeclared::Value(raw) if !has_substitution(raw) => Arc::clone(raw),
                 CustomDeclared::Value(raw) => {
                     let substituted = substitute_var_lookup(raw, &mut |ref_name| {
                         self.lookup_var_for_substitution(ref_name)

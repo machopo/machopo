@@ -470,6 +470,18 @@ fn keyframes_are_computed_on_the_element() {
 }
 
 #[test]
+fn env_in_keyframes_is_substituted() {
+    let mut page = Page::timed(
+        "<style>@keyframes k { from { width: env(safe-area-inset-top); margin: env(m, 20px) 0 }
+                               to { width: env(w, var(--w)); margin: 40px 0 } }
+         #t { --w: 40px; animation: k 1s linear }</style><div id=t></div>",
+    );
+    page.frame(500.0);
+    assert_eq!(page.value("t", "width"), "20px");
+    assert_eq!(page.value("t", "margin-top"), "30px");
+}
+
+#[test]
 fn keyframes_follow_the_root_font_size_and_the_viewport() {
     let mut page = Page::timed(
         "<html id=r><style>@keyframes k { to { width: 4rem; height: 10vw } }

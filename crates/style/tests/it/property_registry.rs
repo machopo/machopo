@@ -19,6 +19,26 @@ fn px(v: f32) -> Size {
 }
 
 #[test]
+fn env_in_a_registered_property_is_substituted_and_computed() {
+    let mut page = Page::new(
+        "<style>
+           @property --x { syntax: '<length>'; inherits: false; initial-value: 20px; }
+           @property --bad { syntax: '<length>'; inherits: false; initial-value: env(a, 1px); }
+           div { font-size: 10px; width: var(--x) }
+           #a { --x: env(safe-area-inset-top, 9px) }
+           #b { --x: env(unknown, 3em) }
+           #c { --x: env(unknown) }
+         </style>
+         <div id=a></div><div id=b></div><div id=c></div>",
+    );
+    assert_eq!(page.style("a").box_data.width, px(0.0));
+    assert_eq!(page.style("b").box_data.width, px(30.0));
+    // Invalid at computed-value time: its initial value.
+    assert_eq!(page.style("c").box_data.width, px(20.0));
+    assert!(page.engine.property_registry().get("--bad").is_none());
+}
+
+#[test]
 fn at_property_layers_js_override_and_dynamic_removal() {
     let mut page = Page::new(
         "<style id=s1>

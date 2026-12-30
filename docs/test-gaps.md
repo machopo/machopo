@@ -620,6 +620,7 @@
 
 - DOM 的 heap 的一步（`dom` 的 `Dom::advance_marking`、`dom_js` 的 `State` 的 `EmbedderHeapState::advance`，一路到 `bindings` 的 `StateHeap`、`Marking::advance`、V8 的 patch 的 `CppHeap::AdvanceMarking`）一律回報做完：V8 的三個呼叫的地方（增量的步驟、停頓裡的閉包、minor GC）都不看 `AdvanceMarking` 的回傳值，能不能收尾只問 `IsMarkingDone`，也就是 heap 的 marker 清空了沒有（`is_done`，有自己的測試）。回傳值之後被 V8 用到時要補測試。
 
+- 每換完一個 `var()` 或 `env()` 就看一次結果是不是太長（`css` 的 `variables.rs` 的 `substitute_var`、`substitute_env`）：拿掉時 `substitute_into` 讀完還是會查，一樣是無效，只差在中間可以先長到多長。照程式推論的，沒有跑過。
 - `--remote-debugging-pipe` 的 reader 一次最多讀一則訊息的上限加一個 byte（`devtools_pipe_handler` 的 `take(limit)`）：拿掉它照樣讀到 NUL 或輸入結束，照樣因為超過上限而關掉 pipe，只差在太長的訊息先整則讀進記憶體。
 - `layout` 的 `InlineContent::new` 不為 `hyphens: none` 的 run shape 連字號（它的 `SoftHyphens` 是 `NoBreak`，連字號用不到）。
 - style 的 flag 往上標時停在已經標過的祖先（不停只是多走幾步）。
