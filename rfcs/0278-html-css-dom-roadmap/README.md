@@ -7,7 +7,7 @@
 
 ## 摘要
 
-JavaScript 語言本身跟著 V8，已經是完整的；HTML、CSS 和 DOM API 還缺一批網站常用的功能。這份是路線圖，不直接實作：把盤點到的缺口切成 44 份 RFC、排先後、估規模，每一份開始時再各自決定設計。分四個里程碑：(1) 常見的網站不會壞、第一眼是對的（9 份）；(2) 表單、捲動、SVG 和載入補完（13 份）；(3) 大的排版和動畫：直排、多欄和分段、View Transitions、anchor positioning 這些（10 份）；(4) 少見的，碰到需要的網站才做，不算路線圖完成的條件（12 份，已決定的事項第 1 條）。規模以 renderer 拆 process 那份為 1：要做完的前三個里程碑 32 份、約 18，第四個約 6。
+JavaScript 語言本身跟著 V8，已經是完整的；HTML、CSS 和 DOM API 還缺一批網站常用的功能。這份是路線圖，不直接實作：把盤點到的缺口切成 45 份 RFC、排先後、估規模，每一份開始時再各自決定設計。分四個里程碑：(1) 常見的網站不會壞、第一眼是對的（9 份）；(2) 表單、捲動、SVG 和載入補完（13 份）；(3) 大的排版和動畫：直排、多欄和分段、View Transitions、anchor positioning 這些（10 份）；(4) 少見的，碰到需要的網站才做，不算路線圖完成的條件（12 份，已決定的事項第 1 條）。規模以 renderer 拆 process 那份為 1：要做完的前三個里程碑 32 份、約 18，第四個約 6。
 
 先後照三件事排：會讓網站壞掉的先做，再來是用得多又看得出來的，最後才是要改排版底座的。第一份是 Resource Timing：GitHub 因為少了 `performance.clearResourceTimings`，點資料夾不會動。
 
@@ -51,6 +51,7 @@ WPT 的全量量測（2026-12-27）是 38,106／69,208 個檔（55.1%），`css/
   - `text-wrap-style`、`text-align` 的 `match-parent`：C9。沒有 writing mode 的那幾條：B1、B2。`content-visibility`：B9。`@counter-style`：R12。ruby：R4。
 - 「圖片」：破圖的圖示和 `alt`：H1；image map：R6。
 - 「Paint 和 raster」：`text-decoration-skip-ink`、`-webkit-text-stroke`：C1；`text-emphasis`：R4。
+- 「Compositor、layer 和 input」：`will-change` 和動畫不讓元素成為 layer、不合併不重疊的 layer、縮放時每個畫面重新 raster：B11。
 - 「Parser 和載入」：沒有 Trusted Types：D5；沒有 preload scanner：D3。
 - 「Bindings 和 DOM API」：「沒有的 API」那一條裡，`Notification`、`checkVisibility()`、`caretPositionFromPoint()`、ARIA 的 reflection 是 D2，Web Locks 和 `scheduler` 是 D6，`startViewTransition()` 是 B5，XPath 是 R10，其他的不在這份裡；沒有 Resource Timing：D1；`<details>`、`<object>`、`<embed>`、`<marquee>` 是 `HTMLElement`：H1、R6；`<input>` 的檔案、日期、顏色：H2、H3；`relList` 只認得兩種：D3；沒有 `ElementInternals`：R8；`::part()`：R1；`execCommand`、`designMode`：R9。
 - 「事件」：`beforeunload` 從來不分派：H4；沒有拖放：R7。「捲動」的文字編輯那一條：沒有非同步的 `navigator.clipboard` 是 D2。「網路」的 cookie 那一條：沒有通用的 `navigator.permissions` 是 D2。
@@ -147,10 +148,11 @@ WPT 的全量量測（2026-12-27）是 38,106／69,208 個檔（55.1%），`css/
 
 1. **少見的那 12 份（M4）碰到才做**：留在路線圖裡，不排順序，也不算路線圖完成的條件；遇到需要的網站時才開那一份。理由：盤點已經做了，留著以後不用重查；它們的使用率大多在 4% 以下，不該擋著路線圖收尾。不選整段拿掉：之後碰到時要重新盤點。不選和前面三段一樣排進去做完：多約 6 的規模，換到的網站很少。
 2. **順序：會壞的 → 用得多又看得出來的 → 大的排版**，就是 `roadmap.md` 現在的順序，第一份是 D1（Resource Timing）。理由：最快讓常見的網站能用；直排和多欄的使用率是 6% 到 7%，前兩個里程碑的功能影響的網站多得多。代價是 C5、C6、H1 先照橫排寫，B1 做直排時要再碰一次；`layout` 已經有邏輯座標的型別，新寫的直接用，回頭改的範圍有限。不選先做大的排版：約 3.3 的規模做完之前，常見的網站照樣壞。不選照 WPT 的失敗數：失敗最多的目錄不是網站最常用的。
-3. **切法：`roadmap.md` 的 44 份；「不在範圍內」照「動機」列的那幾類**（2026-12-28 定的是 42 份，2026-12-30 把 C2 拆成三份）。理由：每一份大多是 S–M 到 M，審得完，也不用再改相依。
+3. **切法：`roadmap.md` 的 45 份；「不在範圍內」照「動機」列的那幾類**（2026-12-28 定的是 42 份，2026-12-30 把 C2 拆成三份，又加了 B11）。理由：每一份大多是 S–M 到 M，審得完，也不用再改相依。
    - **C2 拆成 C2（值）、C9（文字和控制項）、C10（`zoom`）**：原本一份裝了十幾樣，2026-12-28 比過拆成「值」和「文字和大小」兩份，沒有拆。重看之後，`zoom` 和其他的不是同一種工作：它影響每一個長度和 script 讀的尺寸，要先決定在哪裡套；其他的大多各自獨立，放在一起就要等它的設計。`zoom` 也不急，值不等於 1 的只有 2.9%，所以排到 M2 的 CSS 線最後。代價是多兩份 RFC。不選只把 `zoom` 拿出來：剩下的還是十幾樣一起審。
+   - **加了 B11（會動的元素自己一層）**：寫 C2 的草稿時發現 `will-change` 有兩半，對排版和疊放的影響是規範要求的，留在 C2；自己一層只是加速，工作也大得多，2026-12-30 決定另開一份（[RFC 0285](../0285-css-value-gaps/README.md) 的「已決定的事項」第 2 條）。
    - 不選把相近的併起來（C1 和 C2、D2 和 D6、B3 和 B4、G1 和 G2，少 4 份）：併完的每一份更大。
-4. **和 WebGL（[RFC 0277](../0277-webgl/README.md)）同時做**：會碰同一批檔案（`compositor`、`viz`、`protocol`）的 C3、G2、B5 等它進 `main` 之後再開，其他的先開始。理由：M1 的 8 份裡只有 C3 和它改同一塊，其他的不用等。等的時候 CSS 線先做 C4、C5；WebGL 拖得久的話，C6 也要等，因為它用 C3 的 `mix-blend-mode`。不選 WebGL 整份先做完：會讓網站壞掉的那幾份要一直等。不選這份的 M1 先做完：用到 WebGL 的頁面要多等 8 份。
+4. **和 WebGL（[RFC 0277](../0277-webgl/README.md)）同時做**：會碰同一批檔案（`compositor`、`viz`、`protocol`）的 C3、G2、B5 等它進 `main` 之後再開，其他的先開始。理由：M1 的 8 份裡只有 C3 和它改同一塊，其他的不用等。等的時候 CSS 線先做 C4、C5；WebGL 拖得久的話，C6 也要等，因為它用 C3 的 `mix-blend-mode`。不選 WebGL 整份先做完：會讓網站壞掉的那幾份要一直等。不選這份的 M1 先做完：用到 WebGL 的頁面要多等 8 份。WebGL 在 2026-12-30 進了 `main`；同一天使用者決定 C3 改等 [RFC 0282](../0282-tiles-on-the-gpu/README.md)，理由在 `roadmap.md` 的「相依和可以同時做的」。
 
 ## 待決定
 

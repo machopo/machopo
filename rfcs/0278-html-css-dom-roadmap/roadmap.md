@@ -17,9 +17,9 @@
 | D1：[RFC 0279](../0279-resource-timing/README.md)，做完 2026-12-29 | Resource Timing | 子資源的 `PerformanceResourceTiming`（window 和 worker）、`clearResourceTimings()`、`setResourceTimingBufferSize()` 和 buffer 滿的事件、`Timing-Allow-Origin`、`Server-Timing`、`PerformanceObserver` 的 `resource` | M | — | `net`、`protocol`、`renderer`、`dom_api` |
 | D2：[RFC 0281](../0281-permissions-clipboard-and-small-apis/README.md)，做完 2026-12-29 | 權限、剪貼簿和常被直接呼叫的小 API | `navigator.permissions.query()`、`Notification.permission`（一律拒絕，不顯示通知）、`navigator.clipboard` 的文字、`navigator.storage.estimate()`、`checkVisibility()`、`caretPositionFromPoint()`、ARIA 屬性的 reflection | S–M | — | `dom_api`、`browser`、`protocol` |
 | C1：[RFC 0280](../0280-css-paint-gaps/README.md)，做完 2026-12-29 | 繪圖的小件 | `background-clip: text` 和它的 `-webkit-` 別名、`conic-gradient()`、`border-image` 畫出來、`list-style-image`、`content: url()` 和替代文字、`image-rendering`、`text-decoration-skip-ink`、`-webkit-text-stroke`、`background-attachment: fixed` | M | — | `css`、`computed_style`、`paint`、`raster` |
-| C2 | 值的小件 | `env()`、`will-change`（containing block、stacking context 和 `@supports`）、`grid` shorthand、`safe`／`unsafe`、`float: inline-start`、只要收下的（`touch-action`、`print-color-adjust`） | S–M | — | `css`、`computed_style`、`style_resolver`、`layout` |
+| C2：[RFC 0285](../0285-css-value-gaps/README.md)，草稿 | 值的小件 | `env()`、`will-change`（containing block、stacking context 和 `@supports`）、`grid` shorthand、`safe`／`unsafe`、`float: inline-start`、只要收下的（`touch-action`、`print-color-adjust`） | S–M | — | `css`、`computed_style`、`style_resolver`、`layout` |
 | C8：[RFC 0283](../0283-css-import/README.md)，做完 2026-12-30 | `@import` | 載入（擋住 render、循環、重複的只抓一次）、`layer()`、`supports()`、media 條件、`scope()`、`CSSImportRule`；CSP 和 CORS 照 `<link>` 的 | S–M | — | `css`、`style`、`dom`、`dom_api`、`renderer` |
-| C3：[RFC 0284](../0284-css-masking-and-blending/README.md)，草稿 | `mask` 和混色 | `mask` 的全部 longhand（圖片、漸層、`mask-composite`、`mask-mode`）、`mask-border` 不做；`mix-blend-mode`、`background-blend-mode`、和 `isolation` 接起來 | M | —（等的 RFC 0277 在 2026-12-30 做完了） | `css`、`paint`、`compositor`、`viz`、`raster`、`protocol` |
+| C3：[RFC 0284](../0284-css-masking-and-blending/README.md)，草稿 | `mask` 和混色 | `mask` 的全部 longhand（圖片、漸層、`mask-composite`、`mask-mode`）、`mask-border` 不做；`mix-blend-mode`、`background-blend-mode`、和 `isolation` 接起來 | M | 等 [RFC 0282](../0282-tiles-on-the-gpu/README.md) 進 `main` | `css`、`paint`、`compositor`、`viz`、`raster`、`protocol` |
 | H1 | 只有名字的 HTML 元素 | `<details>` 和 `<summary>`（`HTMLDetailsElement`、`name` 的互斥、`toggle`、`::details-content`）、`<fieldset>` 和 `<legend>` 的排版、`<progress>` 和 `<meter>` 的外觀、圖片的 `alt` 和破圖的圖示、`hidden=until-found` | M | — | `dom`、`dom_api`、`style`、`layout`、`paint` |
 | C4 | 捲軸和捲動的邊界 | `scrollbar-width`、`scrollbar-color`、`scrollbar-gutter`、`::-webkit-scrollbar`、`overscroll-behavior`、`scroll-margin`、`scroll-padding`、`overflow-clip-margin` | S–M | — | `css`、`layout`、`paint`、`compositor` |
 | C9 | 文字和控制項的小件 | `text-wrap-style`、`text-align-last`、`text-align: match-parent`、`line-break`、`quotes` 和 `open-quote`、`field-sizing`、`accent-color`、字型的 `size-adjust` 和度量的 override | M | — | `css`、`computed_style`、`style_resolver`、`layout`、`text`、`paint` |
@@ -56,6 +56,7 @@
 | B3 | 分段和多欄 | layout 的 break token、`columns`、`column-*`、`column-fill`、`column-span`、欄線 | L | B1（同一批檔案） | `layout`、`paint`、`css` |
 | B4 | 分段的控制 | `break-before`、`-after`、`-inside`、`orphans`、`widows`、舊的 `page-break-*`，flex、grid、table 裡的分段，`box-decoration-break` 在分段上的 | M | B3 | `layout`、`paint` |
 | B10 | subgrid | `grid-template-columns` 和 `-rows` 的 `subgrid`、線的名稱、gap 的差 | M | — | taffy 的 fork、`layout`、`css` |
+| B11 | 會動的元素自己一層 | 寫了 `will-change` 的、正在跑 `transform` 和 `opacity` 動畫的元素先畫好放在一旁，移動時不用重畫；合併不重疊的 layer；縮放時沿用畫好的內容 | M–L【看法，還沒細看】 | C2（`will-change` 的值），等 [RFC 0282](../0282-tiles-on-the-gpu/README.md) 進 `main` | `paint`、`renderer`、`compositor` |
 
 ### M4：少見的，碰到需要的網站才開
 
@@ -81,7 +82,7 @@
 - **D1**：定好了，在 [RFC 0279](../0279-resource-timing/README.md) 的「已決定的事項」。
 - **D2**：定好了，在 [RFC 0281](../0281-permissions-clipboard-and-small-apis/README.md) 的「已決定的事項」。
 - **C1**：做完了，選了什麼在 [RFC 0280](../0280-css-paint-gaps/README.md) 的「已決定的事項」：漸層字在 raster 裡用字當遮罩，`skip-ink` 的斷開在 paint 算。
-- **C2**：`env()` 的值固定是 0 和它的 fallback（桌面沒有 safe area），還是留給之後的平台。
+- **C2**：定好了，在 [RFC 0285](../0285-css-value-gaps/README.md) 的「已決定的事項」。
 - **C9**：斷行由 parley 做，`text-wrap-style` 的 `balance` 和 `pretty` 在它外面試幾種寬度，還是改它；`accent-color` 用在哪些控制項。
 - **C10**：`zoom` 影響每一個長度，在 computed style 套還是 layout 套；script 讀到的尺寸是放大之前還是之後的。
 - **C3**：選項和看法在 [RFC 0284](../0284-css-masking-and-blending/README.md) 的「待決定」。
@@ -113,6 +114,7 @@
 - **B3**：現在只有行有斷點的記號，block 沒有：每種 layout 都要能「從這裡接著排」。Blink 是整個 layout 重寫（LayoutNG）才做到的，machopo 要先做 block 和 inline 的原型。之後的列印也用它。
 - **B4**：flex、grid 由 taffy 排，在裡面分段要改 fork 還是整個 item 不分。
 - **B10**：taffy 沒有 subgrid，要在 fork 裡加還是等上游；fork 要盡量小。
+- **B11**：RFC 0282 做完「只重畫 tile 裡有變的部分」之後，先量移動時重畫要花多少，再決定值不值得做；動畫要不要也在 compositor 上跑（現在 JS 一忙就停住，Chrome 的 `transform` 和 `opacity` 不會）；很多元素寫了 `will-change` 時，記憶體怎麼限制。
 
 ## 里程碑
 
@@ -120,7 +122,7 @@
 | --- | --- | --- | --- |
 | M1 | 常見的網站不會因為少一個 API 就停住，漸層的字、遮罩、混色、捲軸的樣式、收合的區塊看起來是對的 | D1、D2、C1、C2、C3、C4、C8、C9、H1 | — |
 | M2 | 網頁的表單都填得完（檔案、日期），輪播會停在定位，SVG 的圖示和插圖完整，載入會照頁面的提示提早 | H2、H3、H4、C5、C6、C7、C10、G1、G2、D3、D4、D5、D6 | — |
-| M3 | 直排、多欄、過場、貼著元素的浮層、跟著捲動的動畫都照作者寫的顯示 | B1 到 B10 | — |
+| M3 | 直排、多欄、過場、貼著元素的浮層、跟著捲動的動畫都照作者寫的顯示，會動的元素移動時不用重畫 | B1 到 B11 | — |
 | M4 | 沒有達成的條件，做一份算一份 | R1 到 R12 | — |
 
 ## 相依和可以同時做的
@@ -140,22 +142,24 @@ B9 ─► B7 ─► B8
 B5 ─► B6
 B1 ─► B2 ─► B3 ─► B4
 B10
+B11
 ```
 
 - **三條線可以同時做**，也可以交給不同的機器：CSS 線動 `css`、`computed_style`、`style_resolver`、`paint`；HTML 線動 `dom`、`dom_api` 的元素和 `layout` 的 SVG；DOM 線動 `net`、`protocol`、`dom_api` 的 API。
 - **一條線裡一次一份**：CSS 線的每一份都改同樣的幾個檔案。
 - **真的相依的**：
-  - C3 最多人等：G2 用它的遮罩，C6 和 B5 用它的 `mix-blend-mode`。它和 G2、B5 等的 WebGL（RFC 0277）在 2026-12-30 做完了，可以開始。
+  - C3 最多人等：G2 用它的遮罩，C6 和 B5 用它的 `mix-blend-mode`。它和 G2、B5 等的 WebGL（RFC 0277）在 2026-12-30 做完了，但等 [RFC 0282](../0282-tiles-on-the-gpu/README.md) 進 `main` 才開始（使用者 2026-12-30 決定）：兩份都改 `raster`、`compositor`、`viz` 和 `protocol`，那一份還要換掉 tile 的畫法。
   - C5 用 C4 的 `scroll-margin`、`scroll-padding`；B8 用 C7 的 `animation-composition`；D4 接 D1 的 timeline。
   - H4 等對話框（RFC 0276）。
   - B1 和 B3 都改每一種 layout，不能同時做。先 B1：分段的斷點記在 block 方向上，先有邏輯座標就不用寫兩次。
   - C6 在 B1 之前：兩份都改 inline layout，C6 決定 inline 元素有沒有盒子，B1 要照它寫。
 - B10 不等別人，但和 B2、B4 都可能改 taffy 的 fork，要錯開。
+- B11 等 RFC 0282 進 `main`（兩份都改 `compositor` 留 tile 的那一段，layer 對齊的格子也跟著 tile 的大小），不用等 M3 的其他幾份。
 
 ## 每個里程碑之後還沒有的
 
 寫給之後更新 `docs/limitations.md` 的人：
 
 - **M1 之後**：選不了檔案、日期欄位沒有選單；scroll snap 和 `zoom` 還沒有；inline 元素上的 `opacity` 等還是沒有作用；SVG 的 `<image>`、`foreignObject`、`<filter>` 還不畫。
-- **M2 之後**：沒有直排、多欄、View Transitions、anchor positioning、捲動驅動的動畫、`content-visibility`、subgrid。
+- **M2 之後**：沒有直排、多欄、View Transitions、anchor positioning、捲動驅動的動畫、`content-visibility`、subgrid；會動的元素每個畫面重畫。
 - **M3 之後**：M4 的那 12 項；分段做了但沒有列印。

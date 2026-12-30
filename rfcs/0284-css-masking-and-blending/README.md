@@ -150,6 +150,8 @@ Vello 的混色看不到 tile 的底色（`TargetInit::Clear`），剛好等於�
 
 遮罩先做，因為用的人多，沒有它時畫面也錯得比較多。
 
+**第 1 段等 [RFC 0282](../0282-tiles-on-the-gpu/README.md) 進 `main` 才開始**（使用者 2026-12-30 決定）：兩份都改 `raster`、`compositor`、`viz` 和 `protocol`，那一份還要把 tile 改成用 GPU 畫，先做的話遮罩和混色要寫兩次。開始前照它最後的畫法，把「詳細設計」和 `details.md` 重看一次。
+
 ## 缺點
 
 - **同一件事有兩套畫法**，結果可能差一點，要靠測試守住。`opacity`、`filter` 和 `clip-path` 現在就是這樣。
