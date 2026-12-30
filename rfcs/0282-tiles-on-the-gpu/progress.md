@@ -13,7 +13,7 @@
 | 2 形狀和文字 | 🚧 | |
 | 　2a fork：記錄和執行的兩半，執行的那一半檢查每一個編號和範圍；字的快取滿了騰位子 | ✅ | 2026-12-30 |
 | 　2b `raster`：同一份 `Player` 畫給 CPU 和 GPU | ✅ | 2026-12-30 |
-| 　2c `protocol` 和 `viz`：「畫這些 tile」的訊息、檢查、在背景編 shader | ⬜ | |
+| 　2c `protocol` 和 `viz`：「畫這些 tile」的訊息、檢查、在背景編 shader | ✅ | 2026-12-30 |
 | 　2d `compositor` 和 `shell`：字的快取、整頁切換、退路、`--gpu-raster` | ⬜ | |
 | 　2e 在真的兩個 process 上重量，第一個畫面不能比現在慢 | ⬜ | |
 | 3 圖片 | ⬜ | |
@@ -26,6 +26,8 @@
 | --- | --- | --- |
 | Vello 的 fork | 我們加的每一項都有 fork 自己的測試 | fork 的 `README.machopo.md` 的「Tests」 |
 | | 分成兩半畫出來的和原本的一樣；弄壞的資料不會讓執行的一半 panic 或做出 wgpu 不接受的事 | fork 的 `wgpu_remote` 的測試，和 `VELLO_REMOTE=1` 的 `vello_tests` |
+| GPU process | renderer 記錄的 tile 畫出來和 CPU 的一樣；資料不對、GPU 畫不出來、換了裝置，都只影響該影響的 process | `cargo test -p viz gpu_raster`、`cargo test -p viz tiles::`，有顯示卡和 `MACHOPO_GPU_ADAPTER=cpu` 各一次 |
+| | renderer 亂送也不會讓 GPU process 出事 | `python3 scripts/test.py browser fuzz` 的 `renderer_to_gpu` |
 | CPU 的畫法 | 濾鏡、模糊、陰影切成 tile 畫和整塊畫一樣，tile 外面的東西照樣模糊進來 | `cargo test -p raster tiles_have_the_pixels_of_the_whole` |
 | | 頁面要多大的濾鏡都不會讓 Vello panic | `cargo test -p raster filters_reach_only_so_far` |
 | | 沒有變慢 | `python3 scripts/bench.py raster`，前後的 build 各一次（`--binary`） |
@@ -150,3 +152,20 @@
 - **CPU 的畫法沒有變慢**：`bench.py raster` 改大小時一個 tile 的時間，改動前後交錯跑。Gutenberg 103 到 104 → 105 到 108 µs、NewsSite-Next 88 到 89 → 88 µs（各兩次）；文字最多的 SQLite 跑了 8 對，後者是前者的 0.975 倍（每對 0.95 到 1.02）。
 
 **沒有試的**：macOS 和 Windows。
+
+**2c，`protocol` 和 `viz`**（2026-12-30，同一台筆電）。GPU process 收得下一批 tile、檢查、畫成 shared image，shader 在自己的 thread（`GpuRasterCompile`）上編。預設關著（`GpuPreferences.gpu_raster`），renderer 也還不會送。和原本寫的設計不同的地方直接改在 `README.md` 的「一批資料怎麼過去」和「GPU process 怎麼檢查」。
+
+測試找到、修好的：
+
+- **剛好用完圖層 texture 的網頁會被當成壞訊息**：執行的一半總是多算一張暫存用的 texture，記錄的一半只有用到才算。改成兩邊用同一個算法（fork）。
+- **一批的最後一塊 region 不會剛好寫滿**，所以訊息要另外說命令有幾個字；原本把整塊都當成命令。
+
+檢查：
+
+- `viz` 整套 487 個測試，在 Radeon 和 lavapipe 上都過；這一步新的在機器很忙的時候又跑了 24 次，都過。`raster` 144 個也在兩張卡上過。`protocol` 151 和 28 個、`compositor` 279 個、`renderer` 512 個、`browser` 408 和 543 個都過。
+- **mutation test**：`viz` 63 條、`protocol` 5 條、`raster` 2 條、fork 6 條。第一次漏 8 條：兩條只有在 lavapipe 上分得出來；一條是多餘的程式，拿掉了；一條改的寫法本來就看不出差別，換一種弄壞的方式；另外四條（字的快取的頁數、裝置換掉時沒在畫的 process、命令不在 region 裡、超過 shared image 上限的 tile）補了測試。之後都抓到，只剩 fork 的一條：它防的是 32 位元電腦上的溢位。
+- `test.py browser fuzz` 的五個目標同時各跑 5 分鐘，沒有找到問題（`renderer_to_gpu` 24 萬次）。
+- fork 在 lavapipe 上：`vello_gpu` 157、`vello_tests` 7,180 個都過；經過兩半的 751 個過、0 個失敗；弄壞的資料 20,000 批（8 個 seed）沒有 panic，也沒有 wgpu 的驗證錯誤。
+- `sanity.py` 的八項、`protocol_overview.py --check`、`cargo fmt --check`、clippy 都過。
+
+**第 5 段在 Windows 上要看的**：shader 的 thread 沒有第一條 thread 的 token，而且 GPU process 進 sandbox 時它正在編。Linux 上照程式看沒有問題（seccomp 一次套到所有的 thread），2d 接上之後在真的 GPU process 裡確認。

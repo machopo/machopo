@@ -1,9 +1,11 @@
 use std::any::Any;
 use std::collections::{HashMap, HashSet};
+use std::convert::Infallible;
 use std::sync::Arc;
 use std::time::Duration;
 
 use base::SequenceNumber;
+use crossbeam_channel::Receiver;
 use gfx::Size;
 use ipc::TimeTicks;
 use protocol::viz::{
@@ -37,6 +39,32 @@ pub enum SharedImageFailure {
     /// or its decoder has gone. The client isn't told: it was the one to let
     /// the decoder go, or hears of it by the decoder's own way.
     NoPicture,
+}
+
+/// Tiles that a renderer process recorded for the GPU to draw
+/// (`protocol::gpu_raster::TileBatch`).
+pub struct Tiles<'a> {
+    pub process: ChildProcessId,
+    /// Nothing came before.
+    pub first: bool,
+    /// Each tile's.
+    pub sizes: &'a [Size],
+    /// How many words the commands are, in the buffers one after another.
+    pub words: u32,
+    pub commands: Vec<SharedBuffer>,
+}
+
+/// Why none of a batch's tiles are drawn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TilesNotDrawn {
+    /// It came too late: of a device that is lost, or after another that isn't
+    /// drawn, which its process is told of.
+    Dropped,
+    /// No recorder wrote it: the process's bad message.
+    Invalid,
+    /// The GPU has no memory for it, or something is broken: the process is to
+    /// draw its tiles itself.
+    Failed,
 }
 
 /// What a client is told of a shared image Viz didn't make for it.
@@ -129,6 +157,24 @@ pub trait DirectRenderer {
         _color_space: YuvColorSpace,
     ) -> Result<SharedImageHandle, SharedImageFailure> {
         Err(SharedImageFailure::NoPicture)
+    }
+    /// Draws `tiles`, and gives each one's shared image, or says why not.
+    fn draw_tiles(&mut self, _tiles: Tiles<'_>) -> Result<Vec<SharedImageHandle>, TilesNotDrawn> {
+        Err(TilesNotDrawn::Dropped)
+    }
+    /// `process` keeps nothing of the glyphs that its tiles were drawn with.
+    fn let_go_of_glyphs(&mut self, _process: ChildProcessId) {}
+    /// `process`'s channel is over: what is kept for its tiles goes.
+    fn remove_client(&mut self, _process: ChildProcessId) {}
+    /// What hangs up once the shaders that draw tiles are compiled, or can't
+    /// be: [`compiled`](Self::compiled) then says which. None while none are
+    /// being compiled.
+    fn compiling(&self) -> Option<&Receiver<Infallible>> {
+        None
+    }
+    /// Whether it draws tiles from now on.
+    fn compiled(&mut self) -> bool {
+        false
     }
     /// Sends the GPU what the shared images made since the last call were
     /// made from: after a batch of them, not each.
@@ -489,7 +535,14 @@ impl DisplayCore {
         &self,
         sink: FrameSinkId,
     ) -> impl Iterator<Item = FrameSinkId> + '_ {
-        let process = self.surfaces.processes.get(&sink).copied();
+        self.sinks_of(self.surfaces.processes.get(&sink).copied())
+    }
+
+    /// Those of `process`, if any.
+    pub(crate) fn sinks_of(
+        &self,
+        process: Option<ChildProcessId>,
+    ) -> impl Iterator<Item = FrameSinkId> + '_ {
         self.surfaces
             .processes
             .iter()
@@ -724,6 +777,12 @@ impl DisplayCore {
                 }
             }
         }
+    }
+
+    /// What `process` is told once some of its images aren't as it left them:
+    /// that they are all gone, unless it has yet to answer that.
+    pub(crate) fn lose_images_of(&mut self, process: ChildProcessId) -> TellClient {
+        self.refuse(NotMade::NoMemory(process))
     }
 
     pub(crate) fn insert_shared_image(

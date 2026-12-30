@@ -43,6 +43,7 @@ use ipc::endpoint::{self, Handler, IoLoop, Link, LoopHandle, Received};
 use ipc::local::{self, Local};
 use protocol::frame_sink_channel::{self, to_renderer};
 use protocol::gpu_channel::{self, RendererChannel, ToGpu, to_browser, to_gpu};
+use protocol::gpu_raster::GpuRasterMsg;
 use protocol::video_decoder::{
     DecodedBy::Hardware, FromVideoDecoder, PictureSamples, ToVideoDecoder, VideoDecoderClientMsg,
     VideoDecoderConfig, VideoDecoderMsg,
@@ -74,6 +75,8 @@ const WAIT: Duration = Duration::from_secs(30);
 pub struct Outcome {
     /// How many of the first renderer's messages Viz took, as its sinks'.
     pub taken: usize,
+    /// How many of its messages of tiles for the GPU to draw Viz took.
+    pub tiles_taken: usize,
     /// What the first renderer was reported for, in order: by the GPU
     /// process's IO thread, which ends its channel, or by Viz.
     pub refused: Vec<FrameSinkBadMessage>,
@@ -308,11 +311,16 @@ impl Gpu {
         }
     }
 
-    /// The next message the IO thread posted Viz.
+    /// The next message the IO thread posted Viz, but for who hears whether the
+    /// GPU draws tiles, which comes as a channel does and as it goes.
     fn next_for_viz(&self) -> VizMsg {
-        self.viz
-            .recv_timeout(WAIT)
-            .expect("the GPU process's IO thread posts Viz what it read")
+        loop {
+            let msg = self.viz.recv_timeout(WAIT);
+            match msg.expect("the GPU process's IO thread posts Viz what it read") {
+                VizMsg::GpuRasterClient(..) => {}
+                msg => return msg,
+            }
+        }
     }
 
     /// Viz takes `msg`, checked as its thread checks it.
@@ -324,6 +332,17 @@ impl Gpu {
                     "Viz took a message for a sink the renderer was never given: {sink:?} {msg:?}"
                 );
                 self.outcome.taken += 1;
+            }
+            Checked::Take(VizMsg::GpuRasterFrom(process, msg)) => {
+                assert_eq!(process, TAKEN_OVER, "another's: {msg:?}");
+                assert_eq!(msg.check(), Ok(()), "Viz took {msg:?}");
+                if let GpuRasterMsg::Draw(batch) = &msg {
+                    assert!(
+                        self.owned_ever.contains(&batch.sink),
+                        "Viz took tiles for a sink the renderer was never given: {batch:?}"
+                    );
+                }
+                self.outcome.tiles_taken += 1;
             }
             Checked::Take(msg) => panic!("Viz took what no renderer's message is: {msg:?}"),
             Checked::Drop => {}
@@ -417,7 +436,9 @@ impl Gpu {
                 self.reported(told);
                 self.taken_over = None;
             }
-            msg @ (VizMsg::FrameSinkFrom(process, ..) | VizMsg::RetiredAckFrom(process, _)) => {
+            msg @ (VizMsg::FrameSinkFrom(process, ..)
+            | VizMsg::RetiredAckFrom(process, _)
+            | VizMsg::GpuRasterFrom(process, _)) => {
                 assert_eq!(process, TAKEN_OVER, "posted Viz as another's: {msg:?}");
                 self.viz_takes(msg);
             }
@@ -540,7 +561,7 @@ pub fn run(data: &[u8]) -> Outcome {
         let len = usize::from(u16::from_le_bytes([*low, *high])).min(after.len());
         let (bytes, after) = after.split_at(len);
         rest = after;
-        match op % 12 {
+        match op % 13 {
             // A grant, made: of the first's sinks, or naming what either
             // was given, as the browser grants a renderer (never another's
             // sink to own or embed into, never the ends of its grants,
@@ -641,13 +662,29 @@ pub fn run(data: &[u8]) -> Outcome {
                 }
             }
             // The first has one of its WebGL contexts do what it likes, made.
-            _ => {
+            11 => {
                 let context = Context {
                     given: &gpu.given,
                     page: None,
                 };
                 if let Some(msg) = generate::<ToWebGl>(bytes, &context) {
                     gpu.send_webgl(&msg);
+                }
+            }
+            // The first has the GPU draw what it likes, made: what can't be is
+            // reported.
+            _ => {
+                let context = Context {
+                    given: &gpu.given,
+                    page: None,
+                };
+                if let Some(msg) = generate::<GpuRasterMsg>(bytes, &context) {
+                    let wrong = msg.check().is_err();
+                    let sent = gpu.send(frame_sink_channel::to_gpu::GPU_RASTER, &msg);
+                    if sent && wrong {
+                        let why = gpu.outcome.refused.last();
+                        assert_eq!(why, Some(&FrameSinkBadMessage::GpuRaster), "{msg:?}");
+                    }
                 }
             }
         }
@@ -809,6 +846,27 @@ fn made_messages_have_webgl_contexts_made() {
         refused += outcome.refused.len();
     }
     assert!(lost > 0 && refused > 0, "{lost}, {refused}");
+}
+
+/// Some are taken, some are what no renderer sends, or for a sink it wasn't given.
+#[test]
+fn made_messages_have_tiles_drawn() {
+    let mut taken = 0;
+    let mut refused = HashSet::new();
+    for seed in 0..100 {
+        let mut input = step(2, &[]);
+        input.extend(step(3, &[]));
+        for n in 0..4 {
+            input.extend(step(12, &crate::message_generator::bytes(seed * 4 + n, 64)));
+        }
+        let outcome = run(&input);
+        taken += outcome.tiles_taken;
+        refused.extend(outcome.refused.iter().map(|bad| format!("{bad:?}")));
+    }
+    let mut refused: Vec<_> = refused.into_iter().collect();
+    refused.sort();
+    assert!(taken > 0, "{taken}");
+    assert_eq!(refused, ["GpuRaster", "UnknownFrameSink"]);
 }
 
 #[test]

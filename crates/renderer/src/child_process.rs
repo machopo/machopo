@@ -18,6 +18,7 @@ use ipc::platform::Channel;
 use protocol::control_channel::{self, BrowserSender, to_renderer};
 use protocol::frame_sink_channel::{self, FromBrowser, VizChannel};
 use protocol::gpu_channel::ToClient;
+use protocol::gpu_raster::GpuRasterClientMsg;
 use protocol::message_name::Named;
 use protocol::renderer::{CompositorMsg, RendererMsg, Routed};
 use protocol::video_decoder::{FromVideoDecoder, PictureSamples};
@@ -278,6 +279,10 @@ impl<P: Platform> Handler<P> for FromGpu<P> {
             frame_sink_channel::to_renderer::WEBGL => {
                 self.webgl
                     .received(self.channel, message.decode::<FromWebGl>()?);
+            }
+            frame_sink_channel::to_renderer::GPU_RASTER => {
+                // Its tiles are drawn here all the same.
+                message.decode::<GpuRasterClientMsg>()?;
             }
             _ => return Err(BadMessage::Rejected),
         }

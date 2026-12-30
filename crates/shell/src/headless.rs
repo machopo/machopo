@@ -924,6 +924,8 @@ fn drive_with_partition(
                 VizMsg::FrameSinkFrom(..)
                 | VizMsg::RetiredAckFrom(..)
                 | VizMsg::Grant(..)
+                | VizMsg::GpuRasterClient(..)
+                | VizMsg::GpuRasterFrom(..)
                 | VizMsg::AnswersWebGl(..),
             )) => {}
             Ok(Event::Navigation(event)) => web_contents.on_navigation_event(&mut hosts, *event),

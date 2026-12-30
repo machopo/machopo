@@ -17,6 +17,8 @@
 | `FromBrowser` | Browser -> Renderer (Viz's way) | 3 | 1 | 0 |
 | `VideoDecoderMsg` | Renderer -> GPU process (video) | 7 | 3 | 0 |
 | `VideoDecoderClientMsg` | GPU process -> Renderer (video) | 4 | 0 | 0 |
+| `GpuRasterMsg` | Renderer -> GPU process (tiles) | 2 | 1 | 0 |
+| `GpuRasterClientMsg` | GPU process -> Renderer (tiles) | 2 | 0 | 0 |
 | `WebGlMsg` | Renderer -> GPU process (WebGL) | 10 | 8 | 0 |
 | `WebGlClientMsg` | GPU process -> Renderer (WebGL) | 5 | 2 | 0 |
 | `IdbHostRequest` | Renderer -> Browser (IndexedDB) | 11 | 8 | 0 |
@@ -343,6 +345,24 @@
 | `Picture` | `fixed` | — | — | — |
 | `Finished` | `fixed` | — | — | — |
 | `Lost` | `fixed` | — | — | — |
+
+## `GpuRasterMsg`（Renderer -> GPU process (tiles)）
+
+定義於 `crates/protocol/src/gpu_raster.rs`。
+
+| 訊息 | 大小 | 回答配對 | 留存狀態 | 授權來源 |
+| --- | --- | --- | --- | --- |
+| `Draw` | `region(16MiB)` | — | viz-surface | sink-grants |
+| `LetGo` | `fixed` | — | — | — |
+
+## `GpuRasterClientMsg`（GPU process -> Renderer (tiles)）
+
+定義於 `crates/protocol/src/gpu_raster.rs`。
+
+| 訊息 | 大小 | 回答配對 | 留存狀態 | 授權來源 |
+| --- | --- | --- | --- | --- |
+| `On` | `fixed` | — | — | — |
+| `Off` | `fixed` | — | — | — |
 
 ## `WebGlMsg`（Renderer -> GPU process (WebGL)）
 

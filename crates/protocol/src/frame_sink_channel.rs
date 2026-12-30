@@ -52,6 +52,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::MaxWireLen;
 use crate::control_channel::{ChannelLink, SendError, send_over, to_browser, told};
+use crate::gpu_raster::GpuRasterMsg;
 use crate::video_decoder::ToVideoDecoder;
 use crate::viz::{MAX_SHARED_IMAGE_BYTES, MAX_VIDEO_IMAGE_BYTES, ToSink};
 use crate::webgl::ToWebGl;
@@ -71,8 +72,12 @@ pub mod to_gpu {
     /// [`crate::webgl::ToWebGl`]: what the renderer has one of its WebGL
     /// contexts there do.
     pub const WEBGL: u32 = 3;
+    /// [`crate::gpu_raster::GpuRasterMsg`]: tiles for the GPU to draw. The
+    /// process's, whichever of its sinks they are for, as they are drawn with
+    /// one glyph cache, each batch after the one before it.
+    pub const GPU_RASTER: u32 = 4;
     /// How many there are.
-    pub const COUNT: u32 = 4;
+    pub const COUNT: u32 = 5;
 }
 
 /// The destinations at a renderer's end: what the GPU process's messages
@@ -91,8 +96,11 @@ pub mod to_renderer {
     pub const PICTURE_SAMPLES: u32 = 3;
     /// [`crate::webgl::FromWebGl`]: what a WebGL context there says.
     pub const WEBGL: u32 = 4;
+    /// [`crate::gpu_raster::GpuRasterClientMsg`]: whether the GPU process
+    /// draws the process's tiles.
+    pub const GPU_RASTER: u32 = 5;
     /// How many there are.
-    pub const COUNT: u32 = 5;
+    pub const COUNT: u32 = 6;
 }
 
 /// The most bytes of shared memory a renderer's tiles are drawn into for
@@ -284,6 +292,7 @@ enum Way<P: Platform> {
 /// What waits to be sent, as it will be.
 enum Waiting {
     Sink(ToSink),
+    GpuRaster(GpuRasterMsg),
     AckRetired(u64),
 }
 
@@ -323,6 +332,14 @@ impl<P: Platform> VizChannel<P> {
     /// is dropped, and so told if it went at once.
     pub fn send_sink(&self, to_sink: ToSink) -> Result<(), SendError> {
         self.send(Waiting::Sink(to_sink))
+    }
+
+    /// Sends the GPU process tiles to draw, in order with what is sent the
+    /// sinks (the frames that show them come after), or keeps them as that is
+    /// kept. Fails once there is no GPU process, too: with Viz in the browser's
+    /// nothing else draws them.
+    pub fn send_gpu_raster(&self, msg: GpuRasterMsg) -> Result<(), SendError> {
+        self.send(Waiting::GpuRaster(msg))
     }
 
     /// Sends `AckFrameLifecycleEpoch` again, for Viz, after what was sent
@@ -574,6 +591,9 @@ impl Waiting {
             Self::Sink(to_sink) => {
                 told::<ToSink>(link.send(to_gpu::FRAME_SINK, to_sink), to_gpu::FRAME_SINK)
             }
+            Self::GpuRaster(msg) => {
+                told::<GpuRasterMsg>(link.send(to_gpu::GPU_RASTER, msg), to_gpu::GPU_RASTER)
+            }
             Self::AckRetired(epoch) => {
                 told::<u64>(link.send(to_gpu::ACK_RETIRED, epoch), to_gpu::ACK_RETIRED)
             }
@@ -587,6 +607,9 @@ impl Waiting {
                 link.send(to_browser::FRAME_SINK, to_sink),
                 to_browser::FRAME_SINK,
             ),
+            // The renderer is told that no GPU process draws its tiles, but
+            // may not have heard it yet.
+            Self::GpuRaster(_) => Err(SendError::Gone),
             Self::AckRetired(epoch) => told::<u64>(
                 link.send(to_browser::ACK_RETIRED, epoch),
                 to_browser::ACK_RETIRED,
@@ -641,6 +664,8 @@ mod tests {
         AckRetired(u64),
         VideoDecoder(VideoDecoderId),
         WebGl(WebGlContextId),
+        /// The first bytes of a batch's commands, or none that it lets go.
+        GpuRaster(Option<[u8; 2]>),
     }
 
     struct GpuEnd(mpsc::Sender<Read>);
@@ -657,6 +682,14 @@ mod tests {
                     Read::VideoDecoder(message.decode::<ToVideoDecoder>()?.decoder)
                 }
                 to_gpu::WEBGL => Read::WebGl(message.decode::<ToWebGl>()?.context),
+                to_gpu::GPU_RASTER => Read::GpuRaster(match message.decode()? {
+                    GpuRasterMsg::Draw(batch) => {
+                        let mut first = [0; 2];
+                        assert!(batch.commands[0].as_buffer().copy_to(0, &mut first));
+                        Some(first)
+                    }
+                    GpuRasterMsg::LetGo => None,
+                }),
                 _ => return Err(BadMessage::Rejected),
             };
             drop(self.0.send(read));
@@ -957,6 +990,45 @@ mod tests {
         assert_eq!(next(&read), Read::Sink(false));
         assert_eq!(next(&read), Read::AckRetired(3));
         assert_eq!(next(&read), Read::Sink(true));
+    }
+
+    /// Tiles for the GPU to draw go in order with what the sinks are sent, their
+    /// commands in regions that the browser made, once the GPU process has the
+    /// grants that the renderer knows of. The browser takes none.
+    #[test]
+    fn tiles_for_the_gpu_go_in_order_with_what_the_sinks_are_sent() {
+        let (viz, link, read, _browser) = channel();
+        let channel = viz.connect(link, 0, true);
+        let batch = |first: [u8; 2]| {
+            let mut region = viz.wait_region(TILE_REGION_LEN).unwrap();
+            region.bytes_mut()[..2].copy_from_slice(&first);
+            GpuRasterMsg::Draw(crate::gpu_raster::TileBatch {
+                sink: SINK,
+                first: true,
+                tiles: Default::default(),
+                words: 0,
+                commands: crate::BoundedVec::try_new(vec![region.into()]).unwrap(),
+            })
+        };
+        viz.grants_up_to(1);
+        viz.send_gpu_raster(batch([1, 2])).unwrap();
+        viz.send_sink(sink(true)).unwrap();
+        viz.send_gpu_raster(GpuRasterMsg::LetGo).unwrap();
+        assert_eq!(viz.waiting(), 3);
+        viz.granted(channel, 1);
+        viz.send_gpu_raster(batch([3, 4])).unwrap();
+        assert_eq!(viz.waiting(), 0);
+        assert_eq!(next(&read), Read::GpuRaster(Some([1, 2])));
+        assert_eq!(next(&read), Read::Sink(true));
+        assert_eq!(next(&read), Read::GpuRaster(None));
+        assert_eq!(next(&read), Read::GpuRaster(Some([3, 4])));
+
+        let (to_browser, read, _browser) = browser_ends();
+        viz.via_browser(to_browser);
+        let sent = viz.send_gpu_raster(GpuRasterMsg::LetGo);
+        assert_eq!(sent, Err(SendError::Gone));
+        viz.send_sink(sink(false)).unwrap();
+        assert_eq!(next(&read), Read::Sink(false));
     }
 
     /// Before any channel to a GPU process has come, the browser saying

@@ -61,7 +61,7 @@ pub mod windowless;
 
 use std::sync::Mutex;
 
-use protocol::gpu_channel::{GpuPreferences, WebGlDrivers};
+use protocol::gpu_channel::{GpuPreferences, GpuRasterDrivers, WebGlDrivers};
 
 /// The renderer's script engines (its `ScriptEngineFactory`): V8, and
 /// wasmtime for a document that declares its scripts wasm; V8 for a
@@ -202,6 +202,7 @@ pub fn parse_webgl(value: &str) -> Result<WebGlDrivers, String> {
 static GPU_PREFERENCES: Mutex<GpuPreferences> = Mutex::new(GpuPreferences {
     decodes_videos: false,
     webgl: WebGlDrivers::Off,
+    gpu_raster: GpuRasterDrivers::Off,
 });
 
 /// What drivers may do in the GPU processes that are started from now on: said by
@@ -394,6 +395,7 @@ mod tests {
         let both = GpuPreferences {
             decodes_videos: true,
             webgl: WebGlDrivers::Gpu,
+            gpu_raster: GpuRasterDrivers::Gpu,
         };
         set_gpu_preferences(both);
         assert_eq!(told(), both);

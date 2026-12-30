@@ -10,10 +10,11 @@
 //! `get_current_texture()`, or `present()`.
 //!
 //! `CrGpuMain` exclusively owns the [`DirectRenderer`], uploads
-//! `CreateSharedImage` pixel buffers in strict FIFO order ahead of
-//! `DrawFrame`, drops each pixel buffer before telling its client its
-//! pixels are returned, executes draws / copy readbacks / `LoseContext` /
-//! `Shutdown`, and sends `SwapAck` back to `VizCompositorThread`. What it
+//! `CreateSharedImage` pixel buffers and draws the clients' tiles
+//! (`GpuRasterMsg::Draw`) in strict FIFO order ahead of `DrawFrame`, drops
+//! each pixel buffer before telling its client its pixels are returned,
+//! executes draws / copy readbacks / `LoseContext` / `Shutdown`, and sends
+//! `SwapAck` back to `VizCompositorThread`. What it
 //! has for the browser (a copy, the GPU it draws with, that it can't draw)
 //! goes by Viz's way to the browser itself.
 
@@ -23,22 +24,25 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use base::SequenceNumber;
-use crossbeam_channel::{
-    Receiver, RecvTimeoutError, Select, SelectTimeoutError, Sender, TryRecvError, unbounded,
-};
+use crossbeam_channel::{Receiver, Select, SelectTimeoutError, Sender, TryRecvError, unbounded};
 use gfx::Size;
 use ipc::TimeTicks;
 use protocol::SharedBuffer;
+use protocol::gpu_raster::{
+    BatchTile, GpuRasterClient, GpuRasterClientMsg, GpuRasterMsg, TileBatch,
+};
 use protocol::message_name::Named;
 use protocol::viz::{
     AggregatedHitTestRegions, ChildProcessId, CompositorFrameSinkClientMsg, CompositorFrameSinkMsg,
-    CopyOutputRequestId, DecodedPictureId, DisplayMsg, FrameSinkClient, FrameSinkId, Mailbox,
-    ResourceId, SharedImageFormat, TransferableResource, VideoStreamId, VizHostMsg, VizInit,
-    VizMsg, YuvColorSpace, gpu_text,
+    CopyOutputRequestId, DecodedPictureId, DisplayMsg, FrameSinkBadMessage, FrameSinkClient,
+    FrameSinkId, Mailbox, ResourceId, SharedImageFormat, TransferableResource, VideoStreamId,
+    VizHostMsg, VizInit, VizMsg, YuvColorSpace, gpu_text,
 };
 use viz_platform::{DEFAULT_VSYNC_INTERVAL, SoftwareVSyncSource, VSyncSource, VSyncTick};
 
-use crate::display::{DisplayCore, Pixels, SharedImageFailure, SharedImageHandle};
+use crate::display::{
+    DisplayCore, Pixels, SharedImageFailure, SharedImageHandle, Tiles, TilesNotDrawn,
+};
 use crate::gpu_watchdog::WatchedThread;
 use crate::sink_auth::{Checked, SinkGrants};
 use crate::video_streams::Refresh;
@@ -73,6 +77,59 @@ struct SharedImageLease {
     release_tx: Sender<VizToGpu>,
 }
 
+/// The renderer processes whose tiles the GPU may draw, by their ends, and
+/// whether it does.
+struct GpuRasterClients {
+    clients: HashMap<ChildProcessId, GpuRasterClient>,
+    now: GpuRasterClientMsg,
+}
+
+impl Default for GpuRasterClients {
+    /// None, and it doesn't yet.
+    fn default() -> Self {
+        Self {
+            clients: HashMap::new(),
+            now: GpuRasterClientMsg::Off,
+        }
+    }
+}
+
+impl GpuRasterClients {
+    /// `process`'s end, which hears if the GPU draws tiles already; or none
+    /// once its channel is over.
+    fn set(&mut self, process: ChildProcessId, client: Option<GpuRasterClient>) {
+        match client {
+            Some(client) => {
+                if self.now == GpuRasterClientMsg::On {
+                    client.send(self.now);
+                }
+                self.clients.insert(process, client);
+            }
+            None => {
+                self.clients.remove(&process);
+            }
+        }
+    }
+
+    /// Whether it does is `now` this, which each hears if it is new.
+    fn tell(&mut self, now: GpuRasterClientMsg) {
+        if self.now == now {
+            return;
+        }
+        self.now = now;
+        for client in self.clients.values() {
+            client.send(now);
+        }
+    }
+
+    /// It draws `process`'s no more, whatever it does for the others.
+    fn fail(&mut self, process: ChildProcessId) {
+        if let Some(client) = self.clients.remove(&process) {
+            client.send(GpuRasterClientMsg::Off);
+        }
+    }
+}
+
 impl Drop for SharedImageLease {
     fn drop(&mut self) {
         #[expect(
@@ -105,6 +162,24 @@ enum VizToGpu {
         picture: DecodedPictureId,
         color_space: YuvColorSpace,
     },
+    /// Tiles of `process`'s for the GPU to draw, each with what it is an image
+    /// as, if it is one: one of a sink that is gone is drawn for the glyphs
+    /// that are drawn with it, which later ones have.
+    DrawTiles {
+        process: ChildProcessId,
+        sink: FrameSinkId,
+        first: bool,
+        tiles: Vec<(BatchTile, Option<SharedImageId>)>,
+        words: u32,
+        commands: Vec<SharedBuffer>,
+    },
+    /// The shaders that draw them are compiled, or can't be. No one's command:
+    /// `CrGpuMain` finds it so as it waits for one.
+    Compiled,
+    /// `DirectRenderer::let_go_of_glyphs`.
+    LetGoOfGlyphs(ChildProcessId),
+    /// `DirectRenderer::remove_client`.
+    RemoveClient(ChildProcessId),
     FlushSharedImages,
     ReleaseSharedImage(SharedImageId),
     /// Nobody draws one of WebGL's any more.
@@ -152,6 +227,12 @@ enum GpuToViz {
     /// The renderer moved to a new GPU device: every client is told, by
     /// its end, which `VizCompositorThread` holds.
     NewDevice,
+    /// Whether tiles are drawn on the GPU has changed: every renderer process
+    /// is told.
+    GpuRaster(GpuRasterClientMsg),
+    /// This process's aren't any more, and what it sent lately isn't: it is
+    /// told so, and draws them all again.
+    GpuRasterFailed(ChildProcessId),
 }
 
 enum WakeEvent {
@@ -310,13 +391,25 @@ fn next_command(
     rx: &Receiver<VizToGpu>,
     task: &crate::gpu_watchdog::Task<'_>,
 ) -> Option<VizToGpu> {
-    while renderer.still_reads() {
-        match task.idle(|| rx.recv_timeout(READ_INTERVAL)) {
-            Err(RecvTimeoutError::Timeout) => {}
-            next => return next.ok(),
+    let never = crossbeam_channel::never();
+    let compiling = renderer.compiling().unwrap_or(&never);
+    loop {
+        let look = if renderer.still_reads() {
+            crossbeam_channel::after(READ_INTERVAL)
+        } else {
+            crossbeam_channel::never()
+        };
+        let next = task.idle(|| {
+            crossbeam_channel::select! {
+                recv(rx) -> command => Some(command.ok()),
+                recv(compiling) -> _ => Some(Some(VizToGpu::Compiled)),
+                recv(look) -> _ => None,
+            }
+        });
+        if let Some(next) = next {
+            return next;
         }
     }
-    task.idle(|| rx.recv()).ok()
 }
 
 /// Runs on the dedicated `CrGpuMain` thread, owning `renderer` and the live
@@ -402,6 +495,65 @@ fn run_gpu_main<R: DirectRenderer>(
                     }
                 }
             },
+            VizToGpu::DrawTiles {
+                process,
+                sink,
+                first,
+                tiles,
+                words,
+                commands,
+            } => {
+                let sizes: Vec<Size> = tiles.iter().map(|(tile, _)| tile.size).collect();
+                let drawn = renderer.draw_tiles(Tiles {
+                    process,
+                    first,
+                    sizes: &sizes,
+                    words,
+                    commands,
+                });
+                let why = match drawn {
+                    Ok(images) => {
+                        for ((_, id), image) in tiles.into_iter().zip(images) {
+                            if let Some(id) = id {
+                                gpu_images.insert(id, image);
+                            }
+                        }
+                        continue;
+                    }
+                    Err(why) => why,
+                };
+                let mut told: Vec<_> = tiles
+                    .into_iter()
+                    .filter_map(|(tile, id)| {
+                        Some(GpuToViz::SharedImageFailed {
+                            sink,
+                            mailbox: tile.mailbox,
+                            id: id?,
+                            // What the process is told of it comes with why.
+                            failure: SharedImageFailure::NoGpu,
+                        })
+                    })
+                    .collect();
+                match why {
+                    TilesNotDrawn::Dropped => {}
+                    TilesNotDrawn::Invalid => {
+                        let bad = FrameSinkBadMessage::GpuRaster;
+                        host(VizHostMsg::BadMessage(process, bad));
+                    }
+                    TilesNotDrawn::Failed => told.push(GpuToViz::GpuRasterFailed(process)),
+                }
+                if told.into_iter().any(|told| tx.send(told).is_err()) {
+                    break;
+                }
+            }
+            VizToGpu::Compiled => {
+                let on = GpuToViz::GpuRaster(GpuRasterClientMsg::On);
+                if renderer.compiled() && tx.send(on).is_err() {
+                    break;
+                }
+            }
+            VizToGpu::LetGoOfGlyphs(process) => renderer.let_go_of_glyphs(process),
+            VizToGpu::RemoveClient(process) => renderer.remove_client(process),
             VizToGpu::FlushSharedImages => {
                 // Coalesce back-to-back flushes while more commands (e.g. more
                 // `CreateSharedImage` uploads or a `DrawFrame`) are already
@@ -503,7 +655,10 @@ fn run_gpu_main<R: DirectRenderer>(
                     if let Some(info) = renderer.gpu_info() {
                         host(VizHostMsg::GpuInfo(info));
                     }
-                    if tx.send(GpuToViz::NewDevice).is_err() {
+                    // Not on this one, till the shaders are compiled for it:
+                    // heard before the clients draw what they lost again.
+                    let off = GpuToViz::GpuRaster(GpuRasterClientMsg::Off);
+                    if tx.send(off).is_err() || tx.send(GpuToViz::NewDevice).is_err() {
                         break;
                     }
                 }
@@ -672,6 +827,15 @@ where
             let mut scheduler = DisplayScheduler::new();
             let mut begin_frames = BeginFrameSource::new();
             let mut next_shared_image_id: SequenceNumber<u64> = SequenceNumber::starting_at(1);
+            let releases = to_gpu.clone();
+            // Another image that `CrGpuMain` is to make, which it lets go once
+            // the lease is dropped.
+            let mut new_shared_image = move || {
+                let id = SharedImageId(next_shared_image_id.get_next());
+                let release_tx = releases.clone();
+                let lease: SharedImageHandle = Arc::new(SharedImageLease { id, release_tx });
+                (id, lease)
+            };
             // What renderer processes may send their sinks: this thread's
             // alone, as the messages it checks are.
             let mut grants = SinkGrants::default();
@@ -680,6 +844,9 @@ where
             // `BeginFrame`s: this thread's alone (`CrGpuMain` gets a copy of
             // one with each shared image it makes), so no lock.
             let mut clients: HashMap<FrameSinkId, FrameSinkClient> = HashMap::new();
+            // The renderer processes' whose tiles the GPU may draw, and whether
+            // it does now.
+            let mut gpu_raster = GpuRasterClients::default();
 
             let start = Instant::now();
             // A VSync tick that fired while all interested clients were still
@@ -708,6 +875,7 @@ where
             let handle_gpu_msg = |msg: GpuToViz,
                                   scheduler: &mut DisplayScheduler,
                                   core: &mut DisplayCore,
+                                  gpu_raster: &mut GpuRasterClients,
                                   clients: &HashMap<FrameSinkId, FrameSinkClient>| match msg {
                 GpuToViz::Ready => {}
                 GpuToViz::SwapAck {
@@ -740,6 +908,15 @@ where
                 GpuToViz::NewDevice => {
                     for client in clients.values() {
                         client.send(CompositorFrameSinkClientMsg::ContextLost);
+                    }
+                }
+                GpuToViz::GpuRaster(now) => gpu_raster.tell(now),
+                GpuToViz::GpuRasterFailed(process) => {
+                    gpu_raster.fail(process);
+                    let tell = core.lose_images_of(process);
+                    let sinks = core.sinks_of(Some(process));
+                    if let Some(msg) = tell.tell(sinks.filter_map(|s| clients.get(&s))) {
+                        host(msg);
                     }
                 }
             };
@@ -801,7 +978,9 @@ where
                 });
                 match event {
                     WakeEvent::Viz(msg) => first_viz = take(&mut grants, msg, &host),
-                    WakeEvent::Gpu(msg) => handle_gpu_msg(msg, &mut scheduler, &mut core, &clients),
+                    WakeEvent::Gpu(msg) => {
+                        handle_gpu_msg(msg, &mut scheduler, &mut core, &mut gpu_raster, &clients);
+                    }
                     WakeEvent::WebGlImages => {
                         let told = core.images_settled();
                         notify_activated(&mut core, told);
@@ -821,7 +1000,13 @@ where
                 // before we decide whether to draw this batch.
                 loop {
                     match from_gpu.try_recv() {
-                        Ok(msg) => handle_gpu_msg(msg, &mut scheduler, &mut core, &clients),
+                        Ok(msg) => handle_gpu_msg(
+                            msg,
+                            &mut scheduler,
+                            &mut core,
+                            &mut gpu_raster,
+                            &clients,
+                        ),
                         Err(TryRecvError::Empty) => break,
                         Err(TryRecvError::Disconnected) => break 'run,
                     }
@@ -880,11 +1065,7 @@ where
                                 pixels.len(),
                             ) {
                                 Ok(charge) => {
-                                let id = SharedImageId(next_shared_image_id.get_next());
-                                let lease: SharedImageHandle = Arc::new(SharedImageLease {
-                                    id,
-                                    release_tx: to_gpu.clone(),
-                                });
+                                let (id, lease) = new_shared_image();
                                 core.insert_shared_image(sink, mailbox, lease, charge);
                                 if to_gpu
                                     .send(VizToGpu::CreateSharedImage {
@@ -931,11 +1112,7 @@ where
                             },
                         ) => match core.validate_decoded_image(sink, mailbox) {
                             Ok(charge) => {
-                                let id = SharedImageId(next_shared_image_id.get_next());
-                                let lease: SharedImageHandle = Arc::new(SharedImageLease {
-                                    id,
-                                    release_tx: to_gpu.clone(),
-                                });
+                                let (id, lease) = new_shared_image();
                                 core.insert_shared_image(sink, mailbox, lease, charge);
                                 let create = VizToGpu::CreateDecodedImage {
                                     sink,
@@ -959,6 +1136,63 @@ where
                                 }
                             }
                         },
+                        VizMsg::GpuRasterClient(process, client) => {
+                            let gone = client.is_none();
+                            gpu_raster.set(process, client);
+                            if gone && to_gpu.send(VizToGpu::RemoveClient(process)).is_err() {
+                                break 'run;
+                            }
+                        }
+                        VizMsg::GpuRasterFrom(process, GpuRasterMsg::LetGo) => {
+                            if to_gpu.send(VizToGpu::LetGoOfGlyphs(process)).is_err() {
+                                break 'run;
+                            }
+                        }
+                        VizMsg::GpuRasterFrom(process, GpuRasterMsg::Draw(batch)) => {
+                            let TileBatch {
+                                sink,
+                                first,
+                                tiles,
+                                words,
+                                commands,
+                            } = batch;
+                            let mut images = Vec::with_capacity(tiles.len());
+                            for tile in tiles {
+                                let format = SharedImageFormat::Rgba8Premul;
+                                let bytes = tile.size.checked_byte_size().unwrap_or(usize::MAX);
+                                let BatchTile { mailbox, size } = tile;
+                                let id = match core
+                                    .validate_shared_image(sink, mailbox, size, format, bytes)
+                                {
+                                    Ok(charge) => {
+                                        let (id, lease) = new_shared_image();
+                                        core.insert_shared_image(sink, mailbox, lease, charge);
+                                        Some(id)
+                                    }
+                                    Err(not_made) => {
+                                        let tell = core.refuse(not_made);
+                                        let sinks = core.sinks_of(Some(process));
+                                        let sinks = sinks.filter_map(|s| clients.get(&s));
+                                        if let Some(msg) = tell.tell(sinks) {
+                                            host(msg);
+                                        }
+                                        None
+                                    }
+                                };
+                                images.push((tile, id));
+                            }
+                            let draw = VizToGpu::DrawTiles {
+                                process,
+                                sink,
+                                first,
+                                tiles: images,
+                                words,
+                                commands: commands.into_iter().map(Into::into).collect(),
+                            };
+                            if to_gpu.send(draw).is_err() {
+                                break 'run;
+                            }
+                        }
                         VizMsg::FrameSink(
                             sink,
                             CompositorFrameSinkMsg::CreateWebGlImage { mailbox, picture },
@@ -1081,7 +1315,13 @@ where
                 // Drain any GPU acks that arrived while processing VizMsgs.
                 loop {
                     match from_gpu.try_recv() {
-                        Ok(msg) => handle_gpu_msg(msg, &mut scheduler, &mut core, &clients),
+                        Ok(msg) => handle_gpu_msg(
+                            msg,
+                            &mut scheduler,
+                            &mut core,
+                            &mut gpu_raster,
+                            &clients,
+                        ),
                         Err(TryRecvError::Empty) => break,
                         Err(TryRecvError::Disconnected) => break 'run,
                     }
@@ -1226,6 +1466,8 @@ mod tests {
     use super::*;
     use crate::AggregatedFrame;
     use crate::gpu_watchdog::GpuWatchdog;
+
+    mod tiles;
 
     /// Longer than anything here takes on a machine as busy as it gets.
     const BUSY: Duration = Duration::from_secs(30);

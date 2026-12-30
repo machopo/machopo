@@ -29,6 +29,7 @@ use protocol::gpu_channel::{
     self, BufferId, BufferReleased, GpuDebug, GpuInit, GpuOutput, RendererChannel, ToClient, ToGpu,
     to_browser, to_gpu,
 };
+use protocol::gpu_raster::{GpuRasterClient, GpuRasterMsg, InvalidTileBatch};
 use protocol::message_name::Named;
 use protocol::video_decoder::ToVideoDecoder;
 #[cfg(target_os = "macos")]
@@ -332,6 +333,16 @@ impl<P: Platform> GpuChannel<P> {
                 move || tell_bad(&to_browser, process, FrameSinkBadMessage::WebGl),
             )
         };
+        let to_raster_client = link.clone();
+        let raster_client = GpuRasterClient::new(move |msg| {
+            send_on(
+                &to_raster_client,
+                frame_sink_channel::to_renderer::GPU_RASTER,
+                &msg,
+                "whether a renderer's tiles are drawn on the GPU after its channel",
+            );
+        });
+        self.to_viz(VizMsg::GpuRasterClient(process, Some(raster_client)));
         self.renderer_channels.serve(
             endpoint,
             FromRenderer {
@@ -473,6 +484,14 @@ impl<P: Platform> Handler<P> for FromRenderer<P> {
             frame_sink_channel::to_gpu::ACK_RETIRED => {
                 VizMsg::RetiredAckFrom(self.process, message.decode::<u64>()?)
             }
+            frame_sink_channel::to_gpu::GPU_RASTER => {
+                let msg = message.decode::<GpuRasterMsg>()?;
+                if let Err(InvalidTileBatch) = msg.check() {
+                    self.refused = Some(FrameSinkBadMessage::GpuRaster);
+                    return Err(BadMessage::Rejected);
+                }
+                VizMsg::GpuRasterFrom(self.process, msg)
+            }
             // Past Viz, whose threads have no part in it.
             frame_sink_channel::to_gpu::VIDEO_DECODER => {
                 let msg = message.decode::<ToVideoDecoder>()?;
@@ -501,12 +520,14 @@ impl<P: Platform> Handler<P> for FromRenderer<P> {
     fn gone(&mut self, gone: Gone) {
         tracing::debug!(?gone, process = ?self.process, "a renderer's channel is over");
         // After the last of its messages, on the same way.
-        if self
-            .viz
-            .send(VizMsg::Grant(self.process, SinkGrant::ChannelGone))
-            .is_err()
-        {
-            tracing::debug!("a renderer's channel over after Viz ended");
+        let over = [
+            VizMsg::GpuRasterClient(self.process, None),
+            VizMsg::Grant(self.process, SinkGrant::ChannelGone),
+        ];
+        for msg in over {
+            if self.viz.send(msg).is_err() {
+                tracing::debug!("a renderer's channel over after Viz ended");
+            }
         }
         let bad = match gone {
             Gone::BadMessage(_) => {
@@ -1024,6 +1045,8 @@ pub fn run_gpu_process(
             let make_renderer = move |make: Make| {
                 let once_made = before_device();
                 let mut renderer = make()?;
+                // At once, for the shaders to be there as the first page is.
+                renderer.open_gpu_raster(preferences.gpu_raster);
                 if let Some(video_decoders) = &video_decoders {
                     video_decoders.open_driver();
                 }
@@ -1163,6 +1186,7 @@ mod tests {
     use crossbeam_channel::{Receiver, unbounded};
     use ipc::core::channel::{MAX_QUEUED_BYTES, waiting_len};
     use ipc::local::{self, Local};
+    use protocol::gpu_raster::GpuRasterClientMsg;
     use protocol::video_decoder::{
         DecodedBy, FromVideoDecoder, VideoCodec, VideoDecoderClientMsg, VideoDecoderConfig,
         VideoDecoderMsg,
@@ -1200,6 +1224,7 @@ mod tests {
         Granted(u64),
         VideoDecoder(FromVideoDecoder),
         WebGl(FromWebGl),
+        GpuRaster(GpuRasterClientMsg),
     }
 
     struct Hears {
@@ -1221,6 +1246,9 @@ mod tests {
                     Heard::VideoDecoder(message.decode()?)
                 }
                 (true, frame_sink_channel::to_renderer::WEBGL) => Heard::WebGl(message.decode()?),
+                (true, frame_sink_channel::to_renderer::GPU_RASTER) => {
+                    Heard::GpuRaster(message.decode()?)
+                }
                 _ => return Err(BadMessage::Rejected),
             };
             drop(self.told.send(heard));
@@ -1335,10 +1363,15 @@ mod tests {
             self.browser.send(to_gpu::VIZ, &msg).unwrap();
         }
 
+        /// The next but for who hears whether the GPU draws tiles, which
+        /// comes with a renderer's channel, and as it is over.
         fn next_for_viz(&self) -> VizMsg {
-            self.viz
-                .recv_timeout(TIMEOUT)
-                .expect("Viz is given it in time")
+            loop {
+                match next(&self.viz) {
+                    VizMsg::GpuRasterClient(..) => {}
+                    msg => return msg,
+                }
+            }
         }
 
         /// The next sink registered, its client.
@@ -1653,6 +1686,59 @@ mod tests {
         assert!(heard.try_recv().is_err(), "the last grant not counted");
     }
 
+    /// A batch of one tile, of no commands.
+    fn tiles(size: gfx::Size) -> GpuRasterMsg {
+        let tile = protocol::gpu_raster::BatchTile {
+            mailbox: protocol::viz::Mailbox(1),
+            size,
+        };
+        GpuRasterMsg::Draw(protocol::gpu_raster::TileBatch {
+            sink: SINK,
+            first: true,
+            tiles: protocol::BoundedVec::try_new(vec![tile]).unwrap(),
+            words: 0,
+            commands: Default::default(),
+        })
+    }
+
+    /// A renderer process's tiles go to Viz as its, and it hears whether the
+    /// GPU draws them by its channel, which Viz has before anything that comes
+    /// by that; and lets go of before it is told that nothing more does.
+    #[test]
+    fn a_renderer_s_tiles_go_to_viz_by_its_channel() {
+        let gpu = Gpu::new();
+        let (renderer, heard) = gpu.renderer(PROCESS, true, None);
+        for msg in [tiles(gfx::Size::new(256, 256)), GpuRasterMsg::LetGo] {
+            renderer
+                .send(frame_sink_channel::to_gpu::GPU_RASTER, &msg)
+                .unwrap();
+        }
+        let VizMsg::GpuRasterClient(PROCESS, Some(client)) = next(&gpu.viz) else {
+            panic!("not the process's end");
+        };
+        for told in [GpuRasterClientMsg::On, GpuRasterClientMsg::Off] {
+            client.send(told);
+            assert_eq!(next(&heard), Heard::GpuRaster(told));
+        }
+        let VizMsg::GpuRasterFrom(PROCESS, GpuRasterMsg::Draw(batch)) = next(&gpu.viz) else {
+            panic!("not the tiles");
+        };
+        assert_eq!((batch.sink, batch.tiles.len()), (SINK, 1));
+        assert!(matches!(
+            next(&gpu.viz),
+            VizMsg::GpuRasterFrom(PROCESS, GpuRasterMsg::LetGo)
+        ));
+        renderer.close();
+        assert!(matches!(
+            next(&gpu.viz),
+            VizMsg::GpuRasterClient(PROCESS, None)
+        ));
+        assert!(matches!(
+            next(&gpu.viz),
+            VizMsg::Grant(PROCESS, SinkGrant::ChannelGone)
+        ));
+    }
+
     /// What Viz tells a renderer process's sink's client goes by its
     /// channel; a client of a process with none, by the browser's.
     #[test]
@@ -1700,7 +1786,7 @@ mod tests {
             },
         };
         type Send = fn(&Link<Local>, &ToSink);
-        let cases: [(Send, FrameSinkBadMessage); 5] = [
+        let cases: [(Send, FrameSinkBadMessage); 7] = [
             (
                 |link, _| {
                     link.send(frame_sink_channel::to_gpu::FRAME_SINK, "no sink's message")
@@ -1728,6 +1814,21 @@ mod tests {
                         .unwrap();
                 },
                 FrameSinkBadMessage::Channel,
+            ),
+            (
+                |link, _| {
+                    link.send(frame_sink_channel::to_gpu::GPU_RASTER, "no tiles")
+                        .unwrap();
+                },
+                FrameSinkBadMessage::Channel,
+            ),
+            (
+                |link, _| {
+                    let tiles = tiles(gfx::Size::new(0, 1));
+                    link.send(frame_sink_channel::to_gpu::GPU_RASTER, &tiles)
+                        .unwrap();
+                },
+                FrameSinkBadMessage::GpuRaster,
             ),
             (
                 |link, no_pass| {

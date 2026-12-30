@@ -56,6 +56,7 @@ mod draw_polygon;
 mod filters;
 pub mod gpu_context;
 pub mod gpu_driver_bug_list;
+mod gpu_raster;
 mod gpu_watchdog;
 #[cfg(any(windows, target_os = "linux"))]
 mod h264_pictures;
@@ -94,6 +95,7 @@ pub use d3d_video_decoders::D3dVideoDecoders;
 pub use decoded_pictures::{DecodedPicture, DecodedPlanes, DecodingDevice};
 pub use display::{
     CopyFailure, DirectRenderer, Display, HitTestObserver, Pixels, SharedImageFailure, TellClient,
+    Tiles, TilesNotDrawn,
 };
 pub use display_scheduler::{DEFAULT_MAX_PENDING_SWAPS, DisplayScheduler};
 pub use gpu_watchdog::{

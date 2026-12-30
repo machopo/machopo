@@ -13,6 +13,9 @@ use protocol::blob::{BlobClientEvent, BlobHostRequest};
 use protocol::bounded::{MAX_MESSAGE_WIRE_LEN, ROUTED_ENVELOPE_MAX_LEN, WireBudgetError};
 use protocol::broadcast_channel::{BroadcastChannelEvent, BroadcastChannelHostRequest};
 use protocol::gpu_channel::{GpuInit, ToClient, ToGpu, VSyncTick};
+use protocol::gpu_raster::{
+    BatchTile, GpuRasterClientMsg, GpuRasterMsg, MAX_BATCH_TILES, TileBatch,
+};
 use protocol::indexed_db::{
     BoundedIdbDatabases, BoundedIdbMetadata, BoundedIdbName, BoundedIdbOp, BoundedIdbOpResult,
     BoundedIdbScope, IdbClientEvent, IdbHostRequest, IdbKeyPath, IdbKeyRange, IdbString,
@@ -97,6 +100,9 @@ fn the_messages_across_the_boundary_can_be_serialized() {
     // Renderer <-> its WebGL contexts in the GPU process.
     crosses_wire::<ToWebGl>();
     crosses_wire::<FromWebGl>();
+    // Renderer <-> what draws its tiles in the GPU process.
+    crosses_wire::<GpuRasterMsg>();
+    crosses_wire::<GpuRasterClientMsg>();
     // Viz -> browser.
     crosses_wire::<VizHostMsg>();
     crosses_wire::<CopyOutputRequestId>();
@@ -448,6 +454,57 @@ fn what_a_webgl_context_is_sent_and_says_round_trips() {
     }
 }
 
+/// Tiles that a renderer has the GPU draw come as they were sent, and so does
+/// whether it does; more of them than a batch has don't.
+#[test]
+fn what_a_renderers_tiles_are_drawn_with_round_trips() {
+    let batch = TileBatch {
+        sink: FrameSinkId {
+            client_id: 4,
+            sink_id: 2,
+        },
+        first: true,
+        tiles: BoundedVec::try_new(vec![
+            BatchTile {
+                mailbox: Mailbox(7),
+                size: gfx::Size::new(256, 128),
+            },
+            BatchTile {
+                mailbox: Mailbox(u64::MAX),
+                size: gfx::Size::new(1, 2),
+            },
+        ])
+        .unwrap(),
+        words: 7,
+        // Those go in regions, which only a channel has.
+        commands: Default::default(),
+    };
+    let GpuRasterMsg::Draw(came) = round_trip(&GpuRasterMsg::Draw(batch.clone())) else {
+        panic!("not what was sent");
+    };
+    assert_eq!((came.sink, came.first), (batch.sink, batch.first));
+    assert_eq!(came.words, batch.words);
+    assert_eq!(came.tiles, batch.tiles);
+    assert!(matches!(
+        round_trip(&GpuRasterMsg::LetGo),
+        GpuRasterMsg::LetGo
+    ));
+    for told in [GpuRasterClientMsg::On, GpuRasterClientMsg::Off] {
+        assert_eq!(round_trip(&told), told);
+    }
+
+    /// `GpuRasterMsg` as it is on the wire, without its limits.
+    #[derive(Serialize)]
+    enum Unchecked {
+        Draw((FrameSinkId, bool, Vec<BatchTile>, u32, Vec<Vec<u8>>)),
+    }
+    for (extra, is_taken) in [(0, true), (1, false)] {
+        let tiles = vec![batch.tiles[0]; MAX_BATCH_TILES + extra];
+        let wire = encode(&Unchecked::Draw((batch.sink, true, tiles, 0, Vec::new())));
+        assert_eq!(decode::<GpuRasterMsg>(&wire).is_ok(), is_taken);
+    }
+}
+
 /// `value`, encoded as a message is and decoded again.
 fn round_trip<T: Serialize + DeserializeOwned>(value: &T) -> T {
     let mut wire = Vec::new();
@@ -518,6 +575,10 @@ fn what_viz_tells_the_client_and_the_browser_round_trips() {
         VizHostMsg::BadMessage(
             protocol::viz::ChildProcessId(4),
             protocol::viz::FrameSinkBadMessage::WebGl,
+        ),
+        VizHostMsg::BadMessage(
+            protocol::viz::ChildProcessId(4),
+            protocol::viz::FrameSinkBadMessage::GpuRaster,
         ),
         VizHostMsg::DecodesVideos(true),
         VizHostMsg::OpensWebGl(true),
@@ -746,6 +807,8 @@ fn what_the_browser_tells_a_gpu_process_is_its_message() {
             CompositorFrameSinkMsg::SetNeedsBeginFrame(true),
         ),
         VizMsg::RetiredAckFrom(process, 3),
+        VizMsg::GpuRasterFrom(process, GpuRasterMsg::LetGo),
+        VizMsg::GpuRasterClient(process, None),
     ] {
         let before = format!("{msg:?}");
         assert!(ToGpu::from_viz_msg(msg).is_none(), "{before}");

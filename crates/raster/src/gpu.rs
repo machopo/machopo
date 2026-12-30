@@ -11,6 +11,7 @@ use vello_cpu::{BlurredRoundedRectDraw, Clip, FillDraw, Layer, Paint, ResetOptio
 use vello_gpu::remote::{BatchLimits, Recorder};
 use vello_gpu::{
     GlyphCacheConfig, MemorySettings, RenderError, RenderSettings, RenderSize, Resources, Scene,
+    SizeU16,
 };
 
 use crate::context::Context;
@@ -79,9 +80,24 @@ pub struct GpuRasterLimits {
     /// pixels.
     pub glyph_pages: u8,
     pub glyph_page_side: u16,
+    /// What layers are drawn into: how many textures at most, and the largest
+    /// side of one, in pixels.
+    pub layer_textures: u8,
+    pub layer_side: u16,
     /// How much a batch may be: commands, and bytes.
     pub batch_commands: u32,
     pub batch_bytes: usize,
+}
+
+impl GpuRasterLimits {
+    pub(crate) fn memory_settings(&self) -> MemorySettings {
+        let mut memory = MemorySettings::default();
+        memory.glyph_atlas_config.max_atlases = self.glyph_pages.into();
+        memory.glyph_atlas_config.atlas_size = (self.glyph_page_side, self.glyph_page_side);
+        memory.layers_config.max_textures = Some(self.layer_textures.into());
+        memory.layers_config.max_texture_size = SizeU16::new(self.layer_side);
+        memory
+    }
 }
 
 /// Why a tile isn't in the batch.
@@ -122,11 +138,8 @@ impl std::fmt::Debug for TileRecorder {
 
 impl TileRecorder {
     pub fn new(limits: &GpuRasterLimits) -> Self {
-        let mut memory = MemorySettings::default();
-        memory.glyph_atlas_config.max_atlases = limits.glyph_pages.into();
-        memory.glyph_atlas_config.atlas_size = (limits.glyph_page_side, limits.glyph_page_side);
         let settings = RenderSettings::default()
-            .with_memory_settings(memory)
+            .with_memory_settings(limits.memory_settings())
             // Glyphs stay until there is no room for another.
             .with_glyph_cache_config(GlyphCacheConfig {
                 max_entry_age: u64::MAX,

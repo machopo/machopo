@@ -15,11 +15,14 @@
 //! do, what was on the old device isn't drawn.
 
 use std::collections::HashMap;
+use std::convert::Infallible;
 use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 use std::time::Duration;
 
 use base::numerics::{f32_from_f64, saturated_cast};
+use crossbeam_channel::Receiver;
 use gfx::{PointF, PredefinedColorSpace, RRectF, RectF, Size, Transform};
+use protocol::gpu_channel::GpuRasterDrivers;
 use protocol::viz::{
     BlendMode, ChildProcessId, CompositorRenderPass, CopyOutputResult, DecodedPictureId, DrawQuad,
     FilterOperation, GpuInfo, MAX_COPY_OUTPUT_BYTES, MAX_TEXTURE_SIZE, Material, RenderPassId,
@@ -33,13 +36,17 @@ use viz_platform::{DeviceNeeds, FrameTarget, PlatformPresenter, SurfacePresenter
 
 use crate::bsp_tree::BspTree;
 use crate::decoded_pictures::DecodedPictures;
-use crate::display::{CopyFailure, DirectRenderer, Pixels, SharedImageFailure, SharedImageHandle};
+use crate::display::{
+    CopyFailure, DirectRenderer, Pixels, SharedImageFailure, SharedImageHandle, Tiles,
+    TilesNotDrawn,
+};
 use crate::draw_polygon::{DrawPolygon, NEAR_W_EPS};
 use crate::filters::{
     BackdropUniform, BackdropVertex, EdgeMode, FilterPipelines, FilterTextures, QuadMatrices,
     filter_outset, quad_matrices_at,
 };
-use crate::gpu_context::{GpuContext, GpuError, QUAD_UNIFORM_SIZE, RENDER_PASS_FORMAT};
+use crate::gpu_context::{GpuContext, GpuError, QUAD_UNIFORM_SIZE, RENDER_PASS_FORMAT, UPLOADED};
+use crate::gpu_raster::GpuRaster;
 use crate::surface_aggregator::AggregatedFrame;
 use crate::video::{PlaneConfig, UploadedVideo, VideoPicture};
 
@@ -898,6 +905,15 @@ pub(crate) fn uploaded<'a>(
     (backing.generation == gpu.generation).then_some(&backing.uploaded)
 }
 
+/// `tile`, drawn on `gpu`, as a shared image.
+pub(crate) fn shared_image_of_tile(gpu: &GpuContext, tile: UploadedResource) -> SharedImageHandle {
+    Arc::new(SharedImageBacking {
+        generation: gpu.generation,
+        uploaded: tile,
+        whose: TextureOwner::Pool(Arc::downgrade(&gpu.pool)),
+    })
+}
+
 /// Who has a shared image's texture again when the image is let go.
 enum TextureOwner {
     /// Its device's pool, while there is that device.
@@ -1094,14 +1110,15 @@ impl GpuSharedImages {
         let pool = Arc::downgrade(&gpu.pool);
         let (made, error): (SharedImageHandle, _) = match pixels.format() {
             SharedImageFormat::Rgba8Premul => {
-                let (uploaded, error) =
-                    gpu.scoped("a shared image's upload", || match gpu.pool.take(size) {
+                let (uploaded, error) = gpu.scoped("a shared image's upload", || {
+                    match gpu.pool.take(size, UPLOADED) {
                         Some(texture) => {
                             gpu.write(&texture, pixels);
                             texture
                         }
                         None => gpu.upload(size, pixels),
-                    });
+                    }
+                });
                 let backing = SharedImageBacking {
                     generation,
                     uploaded,
@@ -2073,6 +2090,8 @@ pub struct WgpuRenderer {
     /// A lost device is made again here: not in a process that can no
     /// longer read the driver's files ([`Self::make_no_device_again`]).
     makes_devices_again: bool,
+    /// What draws the clients' tiles.
+    gpu_raster: GpuRaster,
 }
 
 impl WgpuRenderer {
@@ -2146,6 +2165,7 @@ impl WgpuRenderer {
             failed: false,
             new_device: false,
             makes_devices_again: true,
+            gpu_raster: GpuRaster::default(),
         };
         renderer.share_device();
         renderer
@@ -2159,6 +2179,12 @@ impl WgpuRenderer {
     /// browser starts another process.
     pub fn make_no_device_again(&mut self) {
         self.makes_devices_again = false;
+    }
+
+    /// Has clients' tiles drawn here if the device is one of `drivers`, once
+    /// the shaders for it are compiled ([`DirectRenderer::compiling`]).
+    pub fn open_gpu_raster(&mut self, drivers: GpuRasterDrivers) {
+        self.gpu_raster.open(&self.context, drivers);
     }
 
     /// Whether it draws on the CPU because no GPU was found, not because
@@ -2213,6 +2239,7 @@ impl WgpuRenderer {
             return Err("the GPU device was lost, and none is made again in this process".into());
         }
         self.shared_images.set_gpu(None);
+        self.gpu_raster.lose_device();
         self.resources.clear();
         self.render_passes.clear();
         self.filtered.clear();
@@ -2268,6 +2295,7 @@ impl WgpuRenderer {
                         "viz: moved to a new GPU device"
                     );
                     self.share_device();
+                    self.gpu_raster.take_new_device(&self.context);
                     self.new_device = true;
                     return Ok(());
                 }
@@ -2379,6 +2407,26 @@ impl DirectRenderer for WgpuRenderer {
         self.shared_images
             .take_decoded_picture(process, picture, color_space)
             .ok_or(SharedImageFailure::NoPicture)
+    }
+
+    fn draw_tiles(&mut self, tiles: Tiles<'_>) -> Result<Vec<SharedImageHandle>, TilesNotDrawn> {
+        self.gpu_raster.draw(&self.context, tiles)
+    }
+
+    fn let_go_of_glyphs(&mut self, process: ChildProcessId) {
+        self.gpu_raster.let_go(process);
+    }
+
+    fn remove_client(&mut self, process: ChildProcessId) {
+        self.gpu_raster.remove(process);
+    }
+
+    fn compiling(&self) -> Option<&Receiver<Infallible>> {
+        self.gpu_raster.compiling()
+    }
+
+    fn compiled(&mut self) -> bool {
+        self.gpu_raster.compiled()
     }
 
     fn flush_shared_images(&mut self) {
@@ -5220,9 +5268,9 @@ pub(crate) mod drawing_tests {
         assert_eq!(sizes[0], Size::new(1, 3));
         assert_eq!(sizes.last(), Some(&Size::new(1, count + 2)));
         // Taken: the one put last of that size, and no other.
-        assert!(pool.take(Size::new(1, 1)).is_none());
-        assert!(pool.take(Size::new(1, 3)).is_some());
-        assert!(pool.take(Size::new(1, 3)).is_none());
+        assert!(pool.take(Size::new(1, 1), UPLOADED).is_none());
+        assert!(pool.take(Size::new(1, 3), UPLOADED).is_some());
+        assert!(pool.take(Size::new(1, 3), UPLOADED).is_none());
         assert_eq!(pool.sizes().len(), POOL_TEXTURES - 1);
 
         // So many bytes: three textures of over a third of them, the first
@@ -5238,7 +5286,7 @@ pub(crate) mod drawing_tests {
         assert_eq!(pool.sizes().len(), 3);
         pool.put(texture(third));
         assert_eq!(pool.sizes(), [third, third]);
-        assert!(pool.take(third).is_some());
+        assert!(pool.take(third, UPLOADED).is_some());
         pool.put(texture(Size::new(1, 1)));
         pool.put(texture(third));
         assert_eq!(pool.sizes(), [third, Size::new(1, 1), third]);
@@ -5250,7 +5298,7 @@ pub(crate) mod drawing_tests {
         assert_eq!(pool.sizes(), [third, Size::new(1, 1), third]);
         // Of two of a size, the one put last is taken: the other, unused
         // the longest, is the next to go.
-        assert!(pool.take(third).is_some());
+        assert!(pool.take(third, UPLOADED).is_some());
         assert_eq!(pool.sizes(), [third, Size::new(1, 1)]);
     }
 

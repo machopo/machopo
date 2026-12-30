@@ -82,9 +82,12 @@ Vello 裡面本來就有這條線。`vello_gpu` 把一個場景排成一連串�
 
 ### 一批資料怎麼過去
 
-`CompositorFrameSinkMsg` 多一種訊息「畫這些 tile」，和現在送像素的 `CreateSharedImage` 走同一條通道、同樣在用到它們的 frame 之前送，所以不用另外對時：
+多一種訊息「畫這些 tile」（`protocol::gpu_raster` 的 `TileBatch`），和現在送像素的 `CreateSharedImage` 走同一條通道、同樣在用到它們的 frame 之前送，所以不用另外對時：
 
-- 內容放在共用記憶體的 region 裡：每個 tile 的編號、大小和 pass，要加進快取的字，用到哪些圖片。
+- **它是整個 renderer process 的，不是 `CompositorFrameSinkMsg` 的一種**：字的快取整個 process 一份，每一批都接著上一批，不管 tile 是哪個 sink 的。sink 已經不在的那些也照樣畫，後面的批次會用到它帶來的字。
+- 每個 tile 的編號和大小在訊息裡，其他的（pass、要加進快取的字、用到哪些圖片）放在共用記憶體的 region，一塊 256 KiB，一批最多 64 塊。大小和放像素的一樣，兩種才能輪流用同一批 region；長度不同的話，先來的會把額度用完，另一種永遠等不到。
+- **一批會說自己是不是第一批**。是的話 GPU process 換一個新的執行的一半；不是、前一批又沒畫成，就不畫。
+- **上限是兩邊共用的常數**，不用由 GPU process 告訴 renderer，它們本來就是同一個 build。GPU process 只說「現在可以用 GPU 畫」和「現在不行」。
 - **整批的形狀、覆蓋率、顏色各合成一份，GPU process 只上傳一次**，每個 tile 的 pass 只說用哪一段。每個 tile 各上傳各的時，一個 pass 要兩倍以上的 CPU 時間（`details.md` 的「第 1 段的原型：真的網頁」）。
 - GPU process 一批只 submit 一次。不和它自己要畫的 frame 併成同一次：試過，省不了什麼。
 - 沒有空的 region 時 renderer 等，和現在一樣，所以不會無限堆積。
@@ -99,7 +102,11 @@ renderer 可能被攻破，所以資料一律當成不可信的（`viz` 的規�
 - **每個 renderer 的字、圖片和中間的 texture 各自一份**，編號只在自己的裡面找，指不到別人的。
 - **數量有上限**：一批的位元組和命令（pass、換貼圖、改快取）各有一個，中間的 texture 有張數和邊長的。記錄的一半照同一份上限先擋：放不下的 tile 整個收回來，等下一批；自己一批還放不下的由 CPU 畫。所以正常的 renderer 不會送出被拒絕的東西。GPU 的工作還是可能太多，那時和現在一樣靠 watchdog。
 - **一批要畫到它拿到的每一塊 tile，而且都先清掉**：少畫一塊，那塊記憶體以前的內容就會被看到。
-- 用 `test.py browser fuzz` 加一個目標，拿改壞的資料餵它。
+- **沒畫成分三種**，都只影響那一個 renderer：
+  - 來得太晚（GPU 的裝置剛換掉、前一批沒畫成）：不畫，不算誰的錯。
+  - 資料不對：壞訊息。
+  - GPU 的記憶體不夠、驅動出錯、Vello panic：告訴它「現在不行」，再告訴它的 sink 圖都不在了（和裝置換掉時一樣），之後它都用 CPU 畫。
+- 訊息本身由 `test.py browser fuzz` 測（「renderer 到 GPU process」的那個目標），裡面的命令由 fork 的測試拿改壞的資料餵它。
 
 ### 整頁用同一種畫法
 
@@ -113,6 +120,7 @@ renderer 可能被攻破，所以資料一律當成不可信的（`viz` 的規�
 用 CPU 的時候：
 
 - 顯示卡是 CPU 模擬的，或 `--gpu-raster=off`；
+- shader 還沒編好，或 GPU process 畫這個 renderer 的 tile 失敗過；
 - Viz 退回 Browser 的 process（GPU process 短時間內當掉太多次）：那裡沒有 sandbox，也可能就是 GPU raster 弄壞的；
 - 自動測試，除非特別要求。
 

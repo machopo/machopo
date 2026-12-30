@@ -5,7 +5,7 @@
 use std::sync::{Mutex, MutexGuard, OnceLock};
 
 use vello_gpu::remote::{BatchLimits, Player, PlayerPrograms};
-use vello_gpu::{MemorySettings, RenderSettings, TextureBindings};
+use vello_gpu::{RenderSettings, TextureBindings};
 
 use super::*;
 use crate::{GpuRasterLimits, NotRecorded, TileRecorder};
@@ -16,6 +16,8 @@ const LIMITS: GpuRasterLimits = GpuRasterLimits {
     max_texture_side: 2048,
     glyph_pages: 4,
     glyph_page_side: 1024,
+    layer_textures: 8,
+    layer_side: 2048,
     batch_commands: 4096,
     batch_bytes: 16 << 20,
 };
@@ -114,14 +116,11 @@ struct Halves {
 
 impl Halves {
     fn new(gpu: &Gpu, limits: &GpuRasterLimits) -> Self {
-        let mut memory = MemorySettings::default();
-        memory.glyph_atlas_config.max_atlases = limits.glyph_pages.into();
-        memory.glyph_atlas_config.atlas_size = (limits.glyph_page_side, limits.glyph_page_side);
         let batch = BatchLimits {
             commands: limits.batch_commands,
             bytes: limits.batch_bytes,
         };
-        let settings = RenderSettings::default().with_memory_settings(memory);
+        let settings = RenderSettings::default().with_memory_settings(limits.memory_settings());
         Self {
             recorder: TileRecorder::new(limits),
             player: Player::new(&gpu.programs, settings, batch),
@@ -574,6 +573,58 @@ fn a_tile_larger_than_a_texture_is_the_cpus() {
         assert_eq!(record(width, height), Err(NotRecorded::CpuOnly));
     }
     assert_eq!(record(2048.0, 2048.0), Ok(()));
+}
+
+/// Layers in layers are drawn as long as there are textures for them, and are the
+/// CPU's past that; the recorder goes on. What a texture has no room for is too.
+#[test]
+fn layers_past_their_textures_are_the_cpus() {
+    let gpu = gpu();
+    let nested = |depth: usize| {
+        let layer = PaintOp::SaveLayerAlpha {
+            bounds: None,
+            alpha: 0.9,
+        };
+        let mut ops = Vec::new();
+        for n in 0..depth {
+            ops.push(layer.clone());
+            ops.push(square_at(3.0 * n as f32, 5.0));
+        }
+        ops.extend(std::iter::repeat_n(PaintOp::Restore, depth));
+        list_of(ops)
+    };
+    let params = params(0.0, 0.0, 64.0, 1.0);
+    let textures = |layer_textures| GpuRasterLimits {
+        layer_textures,
+        ..LIMITS
+    };
+    let small = GpuRasterLimits {
+        layer_side: 32,
+        ..LIMITS
+    };
+    let mut drawn = Vec::new();
+    for limits in [LIMITS, textures(2), textures(1), small] {
+        let mut halves = Halves::new(&gpu, &limits);
+        let mut deepest = 0;
+        for depth in 1..=12 {
+            let list = nested(depth);
+            match halves.record(0, &list, &params) {
+                Ok(()) => {
+                    let drawn = halves.finish(&gpu, &[Size::new(64, 64)]).remove(0);
+                    let cpu = crate::playback(&list, &params, &halves.cache);
+                    assert!(farthest(&drawn, &cpu.pixels) <= 4, "{depth}");
+                    deepest = depth;
+                }
+                not => assert_eq!(not, Err(NotRecorded::CpuOnly), "{depth}"),
+            }
+        }
+        let square = halves.draw(&gpu, &list_of(vec![square_at(5.0, 5.0)]), &params);
+        assert_eq!(square[(5 * 64 + 5) * 4..][..4], [255, 0, 0, 255]);
+        drawn.push(deepest);
+    }
+    // A layer and the one it is drawn into are in two textures, one deeper in the
+    // first again. The fifth's squares are the last that 32 pixels have room for.
+    assert_eq!(drawn, [12, 12, 1, 5]);
 }
 
 /// More glyphs than the cache has room for: those unused for longest go, and

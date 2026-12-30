@@ -44,6 +44,7 @@ use protocol::BoundedBigBuffer;
 use protocol::control_channel::{self, SendError};
 use protocol::frame_sink_channel::{self, TILE_REGION_LEN, VizChannel, to_gpu, to_renderer};
 use protocol::gpu_channel::ToClient;
+use protocol::gpu_raster::GpuRasterClientMsg;
 use protocol::video_decoder::{
     DecodedBy, DecodedPictureInfo, FromVideoDecoder, MAX_PACKETS_ON_THE_WAY, PictureSamples,
     ToVideoDecoder, VideoCodec, VideoDecoderClientMsg, VideoDecoderMsg,
@@ -510,6 +511,9 @@ impl Renderer {
                 codec::decode::<PictureSamples>(&payload, &mut NoRegions).is_ok()
             }
             to_renderer::WEBGL => codec::decode::<FromWebGl>(&payload, &mut NoRegions).is_ok(),
+            to_renderer::GPU_RASTER => {
+                codec::decode::<GpuRasterClientMsg>(&payload, &mut NoRegions).is_ok()
+            }
             _ => false,
         };
         // Its own end refuses one too long.

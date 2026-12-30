@@ -135,6 +135,23 @@ pub struct GpuPreferences {
     pub decodes_videos: bool,
     /// By what it may draw WebGL.
     pub webgl: WebGlDrivers,
+    /// By what it may draw the renderers' tiles.
+    pub gpu_raster: GpuRasterDrivers,
+}
+
+/// The drivers that pages' tiles may be drawn by ([`crate::gpu_raster`];
+/// Chromium's `--disable-gpu-rasterization` and
+/// `--enable-gpu-rasterization`). By none, the renderers draw them on the CPU,
+/// as they do till the GPU process says that it does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash, Serialize, Deserialize, MaxWireLen)]
+pub enum GpuRasterDrivers {
+    #[default]
+    Off,
+    /// A GPU's.
+    Gpu,
+    /// Also one that draws on the CPU, which is slower at it than the renderers
+    /// are: for tests.
+    Any,
 }
 
 /// The drivers that WebGL may be drawn by, where they are good enough for it
@@ -422,8 +439,8 @@ pub enum ToGpu {
 impl ToGpu {
     /// `msg` as it crosses, and the client's end it brings with the sink,
     /// which stays; `None` for what doesn't cross: a renderer process's
-    /// message (`VizMsg::FrameSinkFrom`, `RetiredAckFrom`), which goes by
-    /// its own channel, and a shared image whose pixels are more than a
+    /// message (`VizMsg::FrameSinkFrom`, `RetiredAckFrom`, `GpuRasterFrom`),
+    /// which goes by its own channel, and a shared image whose pixels are more than a
     /// video's picture's, which no compositor makes.
     pub fn from_viz_msg(msg: VizMsg) -> Option<(Self, Option<(FrameSinkId, FrameSinkClient)>)> {
         Some(match msg {
@@ -446,7 +463,10 @@ impl ToGpu {
                 None,
             ),
             VizMsg::FrameSink(sink, msg) => (Self::FrameSink(sink, msg), None),
-            VizMsg::FrameSinkFrom(..) | VizMsg::RetiredAckFrom(..) => return None,
+            VizMsg::FrameSinkFrom(..)
+            | VizMsg::RetiredAckFrom(..)
+            | VizMsg::GpuRasterClient(..)
+            | VizMsg::GpuRasterFrom(..) => return None,
             VizMsg::Grant(process, grant) => (Self::Grant(process, grant), None),
             VizMsg::AnswersWebGl(ask, may) => (Self::AnswersWebGl(ask, may), None),
             VizMsg::Display(msg) => (Self::Display(msg), None),

@@ -186,6 +186,9 @@ pub enum BadMessageReason {
     /// contexts than it may have, or two of one number, or named one that there never
     /// was: the GPU process, which has them, tells.
     WebGl,
+    /// It sent the GPU process tiles to draw whose commands are none that a recorder
+    /// writes: the GPU process, which checks them, tells.
+    GpuRaster,
     /// The channel for its sound asked for twice.
     SecondAudioChannel,
     /// What it asked of its sound makes no sense, or it sent sound that it
@@ -297,6 +300,7 @@ impl BadMessageReason {
             FrameSinkBadMessage::NotReading => Self::NotReadingViz,
             FrameSinkBadMessage::VideoDecoder => Self::VideoDecoder,
             FrameSinkBadMessage::WebGl => Self::WebGl,
+            FrameSinkBadMessage::GpuRaster => Self::GpuRaster,
         }
     }
 
@@ -494,6 +498,10 @@ impl BadMessageReason {
                 check: "renderer::webgl makes each context under a number of its own, no more than MAX_CONTEXTS, and closes each once; it counts what is on the way to it till it is told that it is taken, waits for each answer, and sends only commands that protocol::webgl::push wrote",
                 test: "crates/renderer/src/webgl.rs; crates/viz/src/webgl/contexts.rs",
             },
+            Self::GpuRaster => BadMessageGuard::SenderChecked {
+                check: "raster::TileRecorder writes the commands, within the limits of protocol::gpu_raster, and ends a batch long before it is past them; what a broken one wrote isn't sent, and the next batch is the first of another's",
+                test: "crates/raster/src/playback_tests/gpu.rs; crates/viz/src/gpu_raster/tests.rs",
+            },
             Self::SecondAudioChannel => BadMessageGuard::SenderChecked {
                 check: "renderer::audio_output::AudioOutput has the way to ask by only until it asked",
                 test: "crates/renderer/src/audio_output.rs; crates/browser/tests/it/audio_output.rs",
@@ -626,6 +634,7 @@ impl BadMessageReason {
             Self::NotReadingViz => "NotReadingViz",
             Self::VideoDecoder => "VideoDecoder",
             Self::WebGl => "WebGl",
+            Self::GpuRaster => "GpuRaster",
             Self::SecondAudioChannel => "SecondAudioChannel",
             Self::AudioRequest(_) => "AudioRequest",
             Self::NotReadingAudio => "NotReadingAudio",
@@ -706,6 +715,7 @@ mod tests {
         BadMessageReason::NotReadingViz,
         BadMessageReason::VideoDecoder,
         BadMessageReason::WebGl,
+        BadMessageReason::GpuRaster,
         BadMessageReason::SecondAudioChannel,
         BadMessageReason::AudioRequest(audio::BadAudioRequest::NoStream),
         BadMessageReason::NotReadingAudio,

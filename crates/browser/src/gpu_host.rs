@@ -1988,6 +1988,7 @@ mod tests {
         let both = GpuPreferences {
             decodes_videos: true,
             webgl: WebGlDrivers::Gpu,
+            ..Default::default()
         };
         let (mut host, told, _viz) = launched_detached();
         host.again.as_mut().unwrap().preferences = both;

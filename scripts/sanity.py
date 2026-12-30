@@ -332,6 +332,14 @@ PROTOCOL_ALLOWED = {
         "pub fn new(send: impl Fn(CompositorFrameSinkClientMsg) + Send + Sync + 'static) -> Self {":
             "the client's end within the process Viz is in",
     },
+    "crates/protocol/src/gpu_raster.rs": {
+        # As a sink's client's end is, a renderer process's.
+        "#[serde(skip)]": "the renderer process's end, `GpuRasterClient`",
+        "send: Option<Arc<dyn Fn(GpuRasterClientMsg) + Send + Sync>>,":
+            "the renderer process's end within the process Viz is in",
+        "pub fn new(send: impl Fn(GpuRasterClientMsg) + Send + Sync + 'static) -> Self {":
+            "the renderer process's end within the process Viz is in",
+    },
     "crates/protocol/src/gpu_channel.rs": {
         "client: impl FnOnce(FrameSinkId, ChildProcessId) -> FrameSinkClient,":
             "the GPU process makes a registered sink's client's end as it reads the message, by "
@@ -523,6 +531,9 @@ PROTOCOL_WIRE_LEN_SKIP_FILES = (
 # a process boundary (in-process browser <-> Viz only) and therefore omit
 # `MaxWireLen`. Shrink-only: stale entries fail.
 PROTOCOL_NO_MAX_WIRE_LEN_ALLOWED = {
+    "crates/protocol/src/gpu_raster.rs": {
+        "GpuRasterClient": "a renderer process's end within the process Viz is in, handed to Viz",
+    },
     "crates/protocol/src/viz.rs": {
         "FrameSinkClient": "a client's end within the process Viz is in, handed to Viz",
         "VizMsg": "browser -> Viz within a process; `gpu_channel::ToGpu` crosses to a GPU process",
@@ -580,6 +591,7 @@ PROTOCOL_ROOT_MESSAGE_LIMIT = {
     "crates/protocol/src/indexed_db.rs": ("IdbHostRequest", "IdbClientEvent"),
     "crates/protocol/src/renderer.rs": ("RendererMsg", "CompositorMsg", "RendererHostMsg"),
     "crates/protocol/src/gpu_channel.rs": ("ToGpu", "ToClient"),
+    "crates/protocol/src/gpu_raster.rs": ("GpuRasterMsg", "GpuRasterClientMsg"),
     "crates/protocol/src/viz.rs": ("CompositorFrameSinkMsg", "VizHostMsg"),
     "crates/protocol/src/webdriver.rs": ("WebDriverCommand",),
     "crates/protocol/src/webgl.rs": ("WebGlMsg", "WebGlClientMsg"),
@@ -1207,6 +1219,8 @@ PROTOCOL_ROOT_MESSAGE_ENUMS = (
     ("crates/protocol/src/frame_sink_channel.rs", "FromBrowser", "Browser -> Renderer (Viz's way)"),
     ("crates/protocol/src/video_decoder.rs", "VideoDecoderMsg", "Renderer -> GPU process (video)"),
     ("crates/protocol/src/video_decoder.rs", "VideoDecoderClientMsg", "GPU process -> Renderer (video)"),
+    ("crates/protocol/src/gpu_raster.rs", "GpuRasterMsg", "Renderer -> GPU process (tiles)"),
+    ("crates/protocol/src/gpu_raster.rs", "GpuRasterClientMsg", "GPU process -> Renderer (tiles)"),
     ("crates/protocol/src/webgl.rs", "WebGlMsg", "Renderer -> GPU process (WebGL)"),
     ("crates/protocol/src/webgl.rs", "WebGlClientMsg", "GPU process -> Renderer (WebGL)"),
     ("crates/protocol/src/indexed_db.rs", "IdbHostRequest", "Renderer -> Browser (IndexedDB)"),

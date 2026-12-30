@@ -10,6 +10,7 @@ use std::sync::Arc;
 use crate::bounded::{checked_add, checked_mul, varint_max_len};
 use crate::control_channel::{ChannelLink, SendError, send_over, to_browser};
 use crate::frame_sink_channel::VizChannel;
+use crate::gpu_raster::{GpuRasterClient, GpuRasterMsg};
 use crate::message_name::Named;
 use crate::webgl::WebGlAsk;
 use crate::{BigBuffer, LocalFrameToken, MaxWireLen};
@@ -1861,6 +1862,9 @@ pub enum FrameSinkBadMessage {
     /// it may have, or two of one number, or named one that there never was
     /// ([`crate::webgl::WebGlMsg`]).
     WebGl,
+    /// It sent tiles to draw ([`crate::gpu_raster::TileBatch`]) that can't be, or
+    /// whose commands are none that a recorder writes.
+    GpuRaster,
 }
 
 /// `viz::CopyOutputResult`: the output as drawn, in physical pixels.
@@ -1990,6 +1994,15 @@ pub enum VizMsg {
     /// sent its sinks, by the same way: its local roots gone up to that
     /// epoch send nothing more, and their sinks are let go.
     RetiredAckFrom(ChildProcessId, u64),
+    /// A renderer process has a channel to the GPU process, and is told by its
+    /// end whether its tiles are drawn there, now and as that changes; or its
+    /// channel is over, and what was kept for its tiles goes.
+    GpuRasterClient(ChildProcessId, Option<GpuRasterClient>),
+    /// A renderer process's tiles to draw, checked can be right
+    /// ([`GpuRasterMsg::check`]) as it was read: Viz takes them as their sink's
+    /// if the browser let the process have it. Those of a sink that is gone are
+    /// drawn for no one: the next batch builds on what glyphs they left.
+    GpuRasterFrom(ChildProcessId, GpuRasterMsg),
     /// What the browser lets a renderer process do, or no longer.
     Grant(ChildProcessId, SinkGrant),
     /// Whether there may be the WebGL context that the GPU process asked for
@@ -2222,8 +2235,13 @@ impl VizSender {
                     VizMsg::InvalidateFrameSinkId(sink) => Some(*sink),
                     _ => None,
                 };
-                let renderers =
-                    matches!(msg, VizMsg::FrameSinkFrom(..) | VizMsg::RetiredAckFrom(..));
+                let renderers = matches!(
+                    msg,
+                    VizMsg::FrameSinkFrom(..)
+                        | VizMsg::RetiredAckFrom(..)
+                        | VizMsg::GpuRasterClient(..)
+                        | VizMsg::GpuRasterFrom(..)
+                );
                 let Some((wire, client)) = crate::gpu_channel::ToGpu::from_viz_msg(msg) else {
                     if renderers {
                         tracing::error!(

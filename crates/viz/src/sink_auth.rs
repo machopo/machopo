@@ -11,6 +11,7 @@
 
 use std::collections::{HashMap, HashSet};
 
+use protocol::gpu_raster::GpuRasterMsg;
 use protocol::retirement::RetiredSet;
 use protocol::viz::{
     ChildProcessId, CompositorFrameSinkMsg, EmbedToken, FrameSinkBadMessage, FrameSinkId,
@@ -228,22 +229,26 @@ impl SinkAuth {
         entry.restored = entry.restored.max(epoch);
     }
 
+    /// Whether what the process sends for `sink` may be for one of its: it is,
+    /// or was when that was sent.
+    fn had(&self, sink: FrameSinkId) -> bool {
+        !self.retired_owned_overflowed
+            && (self.owned.contains(&sink)
+                || self.retired_owned.contains(&sink)
+                || self.retired_for_good.contains(&sink))
+    }
+
     fn validate_message(
         &mut self,
         frame_sink_id: FrameSinkId,
         msg: &CompositorFrameSinkMsg,
     ) -> Result<SinkDecision, FrameSinkBadMessage> {
         let embeds_surface = FrameSinkBadMessage::Invalid(InvalidFrameSinkMsg::EmbedsSurface);
-        if self.retired_owned_overflowed {
+        if !self.had(frame_sink_id) {
             return Err(FrameSinkBadMessage::UnknownFrameSink);
         }
         if !self.owned.contains(&frame_sink_id) {
-            if self.retired_owned.contains(&frame_sink_id)
-                || self.retired_for_good.contains(&frame_sink_id)
-            {
-                return Ok(SinkDecision::DropRetired);
-            }
-            return Err(FrameSinkBadMessage::UnknownFrameSink);
+            return Ok(SinkDecision::DropRetired);
         }
         if let CompositorFrameSinkMsg::SubmitCompositorFrame { frame, .. } = msg {
             let embed_epoch = frame.metadata.embed_epoch;
@@ -344,6 +349,20 @@ impl SinkGrants {
                         Checked::Drop
                     }
                     Err(bad) => refuse(auth, process, bad),
+                }
+            }
+            VizMsg::GpuRasterFrom(process, msg) => {
+                let auth = self.processes.entry(process).or_default();
+                if auth.refused {
+                    return Checked::Drop;
+                }
+                match &msg {
+                    // For a sink that is gone too: the tiles after are drawn
+                    // with the glyphs that it brings.
+                    GpuRasterMsg::Draw(batch) if !auth.had(batch.sink) => {
+                        refuse(auth, process, FrameSinkBadMessage::UnknownFrameSink)
+                    }
+                    _ => Checked::Take(VizMsg::GpuRasterFrom(process, msg)),
                 }
             }
             msg => Checked::Take(msg),
@@ -1074,6 +1093,68 @@ mod tests {
                 frame(Some((child(0), A)), Names::Quad, 2)
             ),
             Done::Taken
+        );
+    }
+
+    /// Tiles for the GPU to draw go on as the process's if they are for a sink
+    /// that it was let have, or had: later ones build on them. For any other
+    /// they are its bad message, and nothing more of it is taken. That it lets
+    /// go of what it keeps names no sink.
+    #[test]
+    fn a_process_s_tiles_are_drawn_for_a_sink_it_had() {
+        let tiles = |sink| {
+            GpuRasterMsg::Draw(protocol::gpu_raster::TileBatch {
+                sink,
+                first: true,
+                tiles: Default::default(),
+                words: 0,
+                commands: Default::default(),
+            })
+        };
+        let send = |grants: &mut SinkGrants, process, msg| match grants
+            .check(VizMsg::GpuRasterFrom(process, msg))
+        {
+            Checked::Take(VizMsg::GpuRasterFrom(of, _)) if of == process => Done::Taken,
+            Checked::Take(msg) => panic!("taken as another's: {msg:?}"),
+            Checked::Drop => Done::Dropped,
+            Checked::Refuse(VizHostMsg::BadMessage(process, bad)) => Done::Refused(process, bad),
+            Checked::Refuse(msg) => panic!("told the browser {msg:?}"),
+        };
+        let mut grants = SinkGrants::default();
+        for sink in [PARENT, CHILD, OTHER_CHILD] {
+            grant(&mut grants, PROCESS, SinkGrant::Own(sink));
+        }
+        let retire = |sink, epoch| SinkGrant::Retire { sink, epoch };
+        grant(&mut grants, PROCESS, retire(CHILD, Some(1)));
+        grant(&mut grants, PROCESS, retire(OTHER_CHILD, None));
+        for sink in [PARENT, CHILD, OTHER_CHILD] {
+            assert_eq!(send(&mut grants, PROCESS, tiles(sink)), Done::Taken);
+        }
+        assert_eq!(send(&mut grants, PROCESS, GpuRasterMsg::LetGo), Done::Taken);
+        // It said that it heard: nothing more is on its way for it.
+        ack(&mut grants, PROCESS, 1);
+        assert_eq!(
+            send(&mut grants, PROCESS, tiles(CHILD)),
+            Done::Refused(PROCESS, FrameSinkBadMessage::UnknownFrameSink)
+        );
+        for msg in [tiles(PARENT), GpuRasterMsg::LetGo] {
+            assert_eq!(send(&mut grants, PROCESS, msg), Done::Dropped);
+        }
+
+        // Another's, and one past what is kept of those that are gone.
+        let process = ChildProcessId(5);
+        assert_eq!(
+            send(&mut grants, process, tiles(PARENT)),
+            Done::Refused(process, FrameSinkBadMessage::UnknownFrameSink)
+        );
+        let process = ChildProcessId(6);
+        for sink in [PARENT, CHILD] {
+            grant(&mut grants, process, SinkGrant::Own(sink));
+        }
+        grant(&mut grants, process, retire(CHILD, Some(0)));
+        assert_eq!(
+            send(&mut grants, process, tiles(PARENT)),
+            Done::Refused(process, FrameSinkBadMessage::UnknownFrameSink)
         );
     }
 }

@@ -117,6 +117,7 @@ fn main() -> ExitCode {
     shell::set_gpu_preferences(GpuPreferences {
         decodes_videos: false,
         webgl: WebGlDrivers::Any,
+        ..Default::default()
     });
     let mut runs = Vec::new();
     for path in &scenarios {

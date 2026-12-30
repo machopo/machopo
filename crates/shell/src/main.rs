@@ -464,6 +464,7 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Command, String>
     let mut gpu_preferences = GpuPreferences {
         decodes_videos: true,
         webgl: WebGlDrivers::Gpu,
+        ..Default::default()
     };
     let mut allow_third_party_modules = false;
     let mut remote_debugging_port = None;

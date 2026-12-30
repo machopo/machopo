@@ -65,6 +65,7 @@ pub mod devtools_network;
 pub mod font;
 pub mod frame_sink_channel;
 pub mod gpu_channel;
+pub mod gpu_raster;
 pub mod header_list;
 pub mod indexed_db;
 pub mod input;
