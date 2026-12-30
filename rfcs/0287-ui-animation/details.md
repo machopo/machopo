@@ -41,7 +41,7 @@ v(t) = (v₀ − ω·(v₀ + ω·x₀)·t) · e^(−ω·t)
 | `1.5 d` | 0.1% |
 
 - 換目標：`x₀`、`v₀` 用當下的，兩者都連續。
-- 停下來：離目標不到 0.25 physical px（顏色和透明度是 1/255 以下）、速度也夠小時，直接放到目標。移動 260 CSS px 的側邊欄大約在 `1.5 d` 停。
+- 停下來：離目標不到 0.1 CSS px（透明度是 1/255 以下）、速度也夠小時，直接放到目標。0.1 CSS px 在 4 倍的螢幕上也不到半個 physical px，所以 `ui` 不用知道螢幕的比例。移動 260 CSS px 的側邊欄大約在 `1.5 d` 停。
 - `v₀` 朝著目標很快時還是會衝過頭一點點。寬度和透明度畫的時候夾在範圍裡，不改彈簧的狀態。
 
 `ω = 2π / d` 是 Apple 的 [Animate with springs](https://developer.apple.com/videos/play/wwdc2023/10158/) 給的剛性（質量 1，`(2π / d)²`），所以同一個 `d` 和 SwiftUI 不彈的彈簧是同一條線。它的阻尼係數的公式有人在 [Apple 的論壇](https://developer.apple.com/forums/thread/739811)說寫錯了；這裡不用它，臨界阻尼的係數是 `2ω`，由上面的式子定。
@@ -82,6 +82,17 @@ UI thread 上會擋住動畫的主要是它自己畫和合成的時間，所以�
 | `kClipAndSingleReflow`：照最後的大小排一次，中間裁切 | Windows、Linux 和其他 |
 
 減少動態效果（`gfx::Animation::ShouldRenderRichAnimation`）：關掉時 `RichAnimationDuration` 是零，分頁的 hover 也不淡入。來源是 macOS 的 `accessibilityDisplayShouldReduceMotion`、Windows 的 `SPI_GETCLIENTAREAANIMATION`（沒有這個設定時看是不是遠端桌面）、Linux 的 portal 和 GTK 的設定。
+
+## Linux 的減少動態效果
+
+2026-12-31 查的：
+
+- 桌面的 portal（[`org.freedesktop.portal.Settings`](https://raw.githubusercontent.com/flatpak/xdg-desktop-portal/main/data/org.freedesktop.portal.Settings.xml)）有 `org.freedesktop.appearance` 的 `reduced-motion`：`u`，0 是沒有偏好、1 是減少，其他的值當成 0。[2026 年 1 月的 1.21](https://phoronix.com/news/XDG-Desktop-Portal-1.21) 才加的，舊的桌面沒有。
+- GNOME 本來就有的 `org.gnome.desktop.interface` 的 `enable-animations` 也問得到，是布林值。
+- [Chromium](https://raw.githubusercontent.com/chromium/chromium/main/ui/gfx/animation/animation_linux.cc) 兩邊都看：portal 說減少，或 GTK 的 `gtk-enable-animations` 關掉，就沒有動畫。
+- 照做，但 GTK 的那個改問 `enable-animations`，因為 machopo 不連結 GTK。兩個都問不到時當成沒有設。
+- 用 `Read`，不用 `ReadOne`：後者是介面的第 2 版才有。`Read` 的值多包一層 variant，讀的時候往裡拆。
+- 用 `zbus` 問：它已經由 `keyring` 帶進依賴樹。沒有一定裝著的指令可以問 portal，不像開別的程式有 `xdg-utils`。
 
 ## Safari 的數字
 

@@ -10,7 +10,9 @@
 //! [`ScrollView`]'s children, which scrolling only moves) with what changed
 //! since the last frame. Events go to the view under the pointer (or the one that has
 //! captured it, or the focused one for keys), then up its ancestors until
-//! one handles them; views send what they mean as the app's messages.
+//! one handles them; views send what they mean as the app's messages. What
+//! moves or fades goes on a frame at a time, by the time whoever drives the
+//! tree gives it ([`ViewTree::animation_frame`]).
 //!
 //! In the place of Chromium's `//ui/views`, but designed for machopo's own
 //! goals rather than after Views: Views is one reference among others
@@ -27,6 +29,7 @@
     )
 )]
 
+mod animation;
 mod controls;
 mod element;
 pub mod event;
@@ -39,6 +42,7 @@ mod theme;
 mod tree;
 mod view;
 
+pub use animation::{Animated, AnimationMode, AnimationStep, Motion};
 pub use controls::{
     Button, ButtonProps, Checkbox, CheckboxProps, CloseButton, CloseButtonProps, ControlColor,
     ControlTheme, Paragraph, ParagraphProps, Separator, TextField, TextFieldProps, Title,

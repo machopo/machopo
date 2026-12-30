@@ -1,0 +1,28 @@
+# The window's own UI animated, as a person has it (the other scenarios
+# don't): what it comes to, and that it does as it is told on the way. The
+# sidebar's rows: the first's middle at (100, 144), the second's at
+# (100, 182), and their close buttons' at x 234.
+window ui-animations=on
+navigate pages/tab-one.html
+wait-loaded
+wait-text #name "one"
+key primary+t
+navigate pages/tab-two.html
+wait-loaded
+wait-text #name "two"
+key primary+shift+,
+hover-at 500 300
+capture resting
+# The first row's close button shows under the pointer.
+hover-at 100 144
+expect-differs resting
+# Off the row it fades out. The pointer on it again before it has, it is
+# there to press: the first tab closes, and the first row is the second's.
+hover-at 500 300
+click-at 234 144
+click-at 100 144
+wait-text #name "two"
+# For a person to look at: one row, and its close button, as it is the tab
+# shown.
+hover-at 500 300
+screenshot ui-animations

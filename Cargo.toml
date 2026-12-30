@@ -428,6 +428,9 @@ zeroize = { version = "1", default-features = false, features = ["alloc"] }
 # OS keyring access (`os_crypt`: macOS Keychain via existing `security-framework`,
 # Windows Credential Manager, Linux pure-Rust Secret Service via `zbus`).
 keyring = { version = "3", default-features = false }
+# D-Bus (in the tree already, through `keyring`): what the desktop says of its
+# user's settings on Linux (`shell`).
+zbus = "4"
 # machopodriver: WebDriver's commands, types and capabilities
 # without its server (warp): the driver serves HTTP with hyper, which
 # reqwest already brings.

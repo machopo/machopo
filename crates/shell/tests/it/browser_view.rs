@@ -21,8 +21,8 @@ use protocol::input::{MouseButton, ScrollDelta};
 use protocol::renderer::{CursorType, RendererHostMsg};
 use protocol::viz::VizHostMsg;
 use protocol::viz::{
-    CompositorFrameSinkClientMsg, CompositorFrameSinkMsg, CopyOutputRequestId, CopyOutputResult,
-    FrameSinkId, VizMsg,
+    BeginFrameArgs, CompositorFrameSinkClientMsg, CompositorFrameSinkMsg, CopyOutputRequestId,
+    CopyOutputResult, DEFAULT_BEGIN_FRAME_INTERVAL_MS, FrameSinkId, VizMsg,
 };
 use shell::browser_view::{BROWSER_FRAME_SINK, BrowserView, TabFactory, UiFrameSinkEvent};
 use shell::browser_view_layout::{tab_strip_height, toolbar_height};
@@ -86,9 +86,8 @@ struct Window {
     /// The clients whose first frame has come, as Viz tells each once.
     /// How many shared images the browser's own compositor made.
     toolbar_images: usize,
-    /// Receives one signal each time Viz issues a `BeginFrame` for
-    /// `BROWSER_FRAME_SINK`.
-    ui_begin_frames: Receiver<()>,
+    /// Receives each `BeginFrame` Viz issues for `BROWSER_FRAME_SINK`.
+    ui_begin_frames: Receiver<BeginFrameArgs>,
     /// Receives one signal each time Viz tells `BROWSER_FRAME_SINK` its
     /// shared images are gone.
     ui_context_lost: Receiver<()>,
@@ -116,8 +115,8 @@ impl Window {
             Box::new(clipboard.clone()),
             Box::new(move |event| {
                 let _ = match event {
-                    UiFrameSinkEvent::BeginFrame => ui_bf_tx.send(()),
-                    UiFrameSinkEvent::ContextLost => ui_lost_tx.send(()),
+                    UiFrameSinkEvent::BeginFrame(args) => ui_bf_tx.send(args).is_ok(),
+                    UiFrameSinkEvent::ContextLost => ui_lost_tx.send(()).is_ok(),
                 };
             }),
         );
@@ -349,6 +348,15 @@ impl Window {
             self.begin_frames.issue(self.frame_time);
             self.frame_time += 1000.0 / 60.0;
         }
+    }
+
+    /// The `BeginFrame` the UI asked for, once Viz has heard all it was
+    /// told; `None` if it asked for none.
+    fn next_ui_begin_frame(&mut self) -> Option<BeginFrameArgs> {
+        while let Ok(msg) = self.viz.try_recv() {
+            self.viz_message(msg);
+        }
+        self.ui_begin_frames.try_recv().ok()
     }
 
     /// Until Viz hears `wanted` from a renderer, handling what comes before.
@@ -760,6 +768,16 @@ fn pixel_in(bounds: Rect, scale: f32, x: f32, y: f32) -> (u32, u32) {
         (bounds.x as f32 + x * scale) as u32,
         (bounds.y as f32 + y * scale) as u32,
     )
+}
+
+/// A `BeginFrame` for `frame_time`, ms, on a display of 60 Hz.
+fn ui_begin_frame(frame_time: f64) -> BeginFrameArgs {
+    BeginFrameArgs {
+        sequence: 1,
+        frame_time,
+        interval_ms: DEFAULT_BEGIN_FRAME_INTERVAL_MS,
+        seen_at: ipc::TimeTicks::now(),
+    }
 }
 
 fn server(routes: &[(&str, &str)]) -> TestServer {
@@ -2491,6 +2509,54 @@ fn the_sidebar_comes_and_goes_with_its_shortcut_and_the_page_moves() {
     window.close();
 }
 
+/// By the times of Viz's `BeginFrame`s, which the UI asks for only until it
+/// is gone; each of them only draws the UI.
+#[test]
+fn a_close_button_in_the_sidebar_fades_out_frame_by_frame() {
+    let server = server(&[("/", GREEN_PAGE)]);
+    let mut window = Window::open(Size::new(800, 600), 1.0);
+    window.load(&server.url("/"));
+    window.shortcut("t");
+    window.load(&server.url("/"));
+    window.toggle_sidebar();
+    window.until_pixel(280, 20, GREEN);
+    assert_eq!(window.view.animation_mode(), ui::AnimationMode::Off);
+    window.view.set_animation_mode(ui::AnimationMode::Full);
+    // The middle of the first row's, 10 from its end.
+    let cross = (8 + 244 - 18, 126 + 18);
+    assert_eq!(window.pixel(cross.0, cross.1), SIDEBAR);
+    window.view.pointer_moved(PointF::new(100.0, 144.0));
+    let shown = window.pixel(cross.0, cross.1);
+    assert!(shown[0] < 128, "{shown:?}");
+    assert!(window.next_ui_begin_frame().is_none());
+    window.view.pointer_moved(PointF::new(500.0, 300.0));
+    let updates = window.view.ui_updates_for_testing();
+    let mut seen = vec![shown[0]];
+    while let Some(args) = window.next_ui_begin_frame() {
+        assert_eq!(window.view.on_ui_begin_frame(args), None);
+        seen.push(window.pixel(cross.0, cross.1)[0]);
+    }
+    assert!(seen.is_sorted(), "{seen:?}");
+    // 200 ms at 60 Hz, and the spring's slow end.
+    assert!((12..=20).contains(&seen.len()), "{seen:?}");
+    assert_eq!(window.pixel(cross.0, cross.1), SIDEBAR);
+    assert_eq!(window.view.ui_updates_for_testing(), updates);
+    // The sidebar's edge dragged meanwhile, it is gone at once, from where
+    // the row's end is now.
+    window.view.pointer_moved(PointF::new(100.0, 144.0));
+    window.view.pointer_moved(PointF::new(264.0, 300.0));
+    let leaving = window.pixel(cross.0, cross.1);
+    assert_eq!(leaving, shown);
+    window.view.mouse_input(MouseButton::Left, true);
+    window.view.pointer_moved(PointF::new(304.0, 300.0));
+    let args = window.next_ui_begin_frame().expect("the edge moves");
+    window.view.on_ui_begin_frame(args);
+    // Shown with the page at its new size; no other frame of the UI comes.
+    window.until_pixel(cross.0 + 40, cross.1, SIDEBAR);
+    window.view.mouse_input(MouseButton::Left, false);
+    window.close();
+}
+
 #[test]
 fn a_row_in_the_sidebar_shows_its_tab() {
     let server = server(&[("/green", GREEN_PAGE), ("/blue", BLUE_PAGE)]);
@@ -3353,7 +3419,7 @@ fn interactive_resize_coalesces_until_begin_frame_and_backpressures_tab() {
         "Viz must deliver BeginFrame to BROWSER_FRAME_SINK"
     );
     assert_eq!(
-        window.view.on_ui_begin_frame(),
+        window.view.on_ui_begin_frame(ui_begin_frame(0.0)),
         Some(Size::new(600, 450)),
         "first BeginFrame flushes the coalesced final (size, scale)"
     );
@@ -3402,7 +3468,10 @@ fn interactive_resize_coalesces_until_begin_frame_and_backpressures_tab() {
     window.view.schedule_resize(Size::new(680, 480), 2.0);
     window.send_begin_frames();
     assert!(window.ui_begin_frames.try_recv().is_ok());
-    assert_eq!(window.view.on_ui_begin_frame(), Some(Size::new(680, 480)));
+    assert_eq!(
+        window.view.on_ui_begin_frame(ui_begin_frame(0.0)),
+        Some(Size::new(680, 480))
+    );
     assert_eq!(
         window
             .view
@@ -3474,7 +3543,7 @@ fn interactive_resize_coalesces_until_begin_frame_and_backpressures_tab() {
     //    answer Viz with `DidNotProduceFrame` so BeginFrameSource does not stall.
     window.send_begin_frames();
     assert!(window.ui_begin_frames.try_recv().is_ok());
-    assert_eq!(window.view.on_ui_begin_frame(), None);
+    assert_eq!(window.view.on_ui_begin_frame(ui_begin_frame(0.0)), None);
     let mut saw_dnpf = false;
     while let Ok(msg) = window.viz.try_recv() {
         if matches!(
@@ -3593,7 +3662,7 @@ fn interactive_resize_coalesces_until_begin_frame_and_backpressures_tab() {
             window.view.on_contents_event(tab, event);
         }
         if window.ui_begin_frames.try_recv().is_ok() {
-            window.view.on_ui_begin_frame();
+            window.view.on_ui_begin_frame(ui_begin_frame(0.0));
         }
         std::thread::sleep(Duration::from_millis(2));
     }
@@ -3612,7 +3681,10 @@ fn interactive_resize_coalesces_until_begin_frame_and_backpressures_tab() {
     window.view.schedule_resize(Size::new(720, 500), 2.0);
     window.send_begin_frames();
     let _ = window.ui_begin_frames.try_recv();
-    assert_eq!(window.view.on_ui_begin_frame(), Some(Size::new(720, 500)));
+    assert_eq!(
+        window.view.on_ui_begin_frame(ui_begin_frame(0.0)),
+        Some(Size::new(720, 500))
+    );
     assert_eq!(
         window
             .view
@@ -3625,7 +3697,10 @@ fn interactive_resize_coalesces_until_begin_frame_and_backpressures_tab() {
     window.view.schedule_resize(Size::new(760, 520), 2.0);
     window.send_begin_frames();
     let _ = window.ui_begin_frames.try_recv();
-    assert_eq!(window.view.on_ui_begin_frame(), Some(Size::new(760, 520)));
+    assert_eq!(
+        window.view.on_ui_begin_frame(ui_begin_frame(0.0)),
+        Some(Size::new(760, 520))
+    );
     assert_eq!(
         window
             .view
@@ -3639,7 +3714,7 @@ fn interactive_resize_coalesces_until_begin_frame_and_backpressures_tab() {
     for _ in 0..5 {
         window.send_begin_frames();
         let _ = window.ui_begin_frames.try_recv();
-        assert_eq!(window.view.on_ui_begin_frame(), None);
+        assert_eq!(window.view.on_ui_begin_frame(ui_begin_frame(0.0)), None);
     }
     assert_eq!(
         window
@@ -3711,7 +3786,7 @@ fn sidebar_drag_coalesces_until_begin_frame_and_flushes_on_mouse_up() {
     // One UI BeginFrame flushes the coalesced final dragged width once.
     window.send_begin_frames();
     assert!(window.ui_begin_frames.try_recv().is_ok());
-    assert_eq!(window.view.on_ui_begin_frame(), None);
+    assert_eq!(window.view.on_ui_begin_frame(ui_begin_frame(0.0)), None);
     assert_eq!(page_x(&window), 368.0);
     let mut submitted = 0usize;
     while let Ok(msg) = window.viz.try_recv() {

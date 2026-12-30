@@ -13,6 +13,7 @@
     )
 )]
 
+pub mod animation_settings;
 pub mod automation;
 mod automation_cookies;
 pub mod automation_session;

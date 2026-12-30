@@ -20,6 +20,7 @@ use taffy::{
     compute_oof_layout_for_area,
 };
 
+use crate::animation::{AnimationMode, AnimationStep};
 use crate::element::{AnyProps, Element, ElementKey};
 use crate::event::{
     Clipboard, Cursor, Handled, ImeEvent, Key, KeyEvent, Modifiers, NamedKey, PointerButton,
@@ -178,6 +179,10 @@ pub struct ViewTree<A: App> {
     /// the pointer until it comes up.
     captured: Option<(AnyViewId, PointerButton)>,
     focused: Option<AnyViewId>,
+    /// The views with a value on its way, which hear of the next frame.
+    animating: Vec<AnyViewId>,
+    /// When the last frame they heard of was for; `None` while none is.
+    last_frame_ms: Option<f64>,
     /// Every paint checks that no view's kept recording is stale (debug
     /// builds; see [`ViewTree::set_check_recordings`]).
     check_recordings: bool,
@@ -203,6 +208,7 @@ impl<A: App> ViewTree<A> {
                 text,
                 clipboard: None,
                 messages: Vec::new(),
+                animation_mode: AnimationMode::default(),
             },
             size: SizeF::new(0.0, 0.0),
             needs_layout: true,
@@ -212,6 +218,8 @@ impl<A: App> ViewTree<A> {
             hovered: Vec::new(),
             captured: None,
             focused: None,
+            animating: Vec::new(),
+            last_frame_ms: None,
             check_recordings: cfg!(debug_assertions),
             described: Vec::new(),
             described_root_style: None,
@@ -235,6 +243,7 @@ impl<A: App> ViewTree<A> {
             self.size = size;
             self.needs_layout = true;
             self.needs_full_paint = true;
+            self.finish_animations();
         }
     }
 
@@ -491,6 +500,12 @@ impl<A: App> ViewTree<A> {
         // The focus, the capture and the views hovered may still name a
         // removed view: what reads them asks whether it is still there,
         // and its id finds nothing (not even a later view in its slot).
+        // Not so what was on its way: no frame is wanted for it.
+        if !self.animating.is_empty() {
+            let mut animating = std::mem::take(&mut self.animating);
+            animating.retain(|&id| self.contains(id));
+            self.set_animating(animating);
+        }
     }
 
     pub fn style(&self, id: impl Into<AnyViewId>) -> Option<&Style> {
@@ -640,6 +655,65 @@ impl<A: App> ViewTree<A> {
             Some(false) if self.focused == Some(id) => self.set_focus(None),
             _ => {}
         }
+        if requests.animation_frame && !self.animating.contains(&id) {
+            self.animating.push(id);
+        }
+    }
+
+    // --- Animation ----------------------------------------------------------
+
+    /// What is animated from now on: nothing, unless this says otherwise.
+    /// What is on its way and shouldn't be is there at the next frame.
+    pub fn set_animation_mode(&mut self, mode: AnimationMode) {
+        self.shared.animation_mode = mode;
+    }
+
+    pub fn animation_mode(&self) -> AnimationMode {
+        self.shared.animation_mode
+    }
+
+    /// Whether a view has something on its way: whoever drives the tree
+    /// calls [`ViewTree::animation_frame`] at the display's next frame, then
+    /// paints. While nothing has, no frame is needed.
+    pub fn wants_animation_frame(&self) -> bool {
+        !self.animating.is_empty()
+    }
+
+    /// A frame for `time_ms`, on any clock that goes on from one to the
+    /// next, on a display that has one each `interval_ms`: what is on its
+    /// way goes on by the time since the frame before. The first goes on by
+    /// one interval, so that it already shows a change.
+    pub fn animation_frame(&mut self, time_ms: f64, interval_ms: f64) {
+        let elapsed_ms = match self.last_frame_ms.replace(time_ms) {
+            Some(last) => time_ms - last,
+            None => interval_ms,
+        };
+        self.step_animations(AnimationStep::new(elapsed_ms, self.shared.animation_mode));
+    }
+
+    /// What is on its way is there at once: while the user drags an edge,
+    /// what it moves stays with the pointer. (A new size of the tree does
+    /// so by itself.)
+    pub fn finish_animations(&mut self) {
+        self.step_animations(AnimationStep::new(0.0, AnimationMode::Off));
+    }
+
+    fn step_animations(&mut self, step: AnimationStep) {
+        for id in std::mem::take(&mut self.animating) {
+            // Those not there yet ask for the next.
+            self.call(id, |view, ctx| view.on_animation_frame(ctx, step));
+        }
+        let still_animating = std::mem::take(&mut self.animating);
+        self.set_animating(still_animating);
+    }
+
+    fn set_animating(&mut self, animating: Vec<AnyViewId>) {
+        if animating.is_empty() {
+            // The next to start does so at its own first frame, however long
+            // after this one.
+            self.last_frame_ms = None;
+        }
+        self.animating = animating;
     }
 
     // --- Description --------------------------------------------------------

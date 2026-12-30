@@ -1588,6 +1588,7 @@ mod web_view_tests {
 
 #[cfg(test)]
 mod sidebar_tests {
+    use compositor_paint::PaintOp;
     use gfx::RectF;
     use ui::{Modifiers, PointerButton, PointerEvent};
 
@@ -1784,6 +1785,81 @@ mod sidebar_tests {
         assert!(chrome.tree.paint().is_some());
         chrome.tree.pointer_left();
         assert!(chrome.tree.paint().is_some());
+    }
+
+    /// How opaque the rows' close buttons are painted, from the top, and
+    /// where the first row's title is cut off.
+    fn painted(chrome: &mut Chrome) -> (Vec<u8>, f32) {
+        let list = chrome.tab_list.unwrap().any();
+        let frame = chrome.tree.paint().expect("something changed");
+        let layer = frame.layers.iter().find(|layer| layer.owner == Some(list));
+        let ops = layer.expect("the rows scroll").display_list.ops();
+        let crosses = ops.iter().filter_map(|op| match op {
+            PaintOp::DrawPath { flags, .. } => Some(flags.color.a),
+            _ => None,
+        });
+        // The first clip is the first row's title's.
+        let title = ops.iter().find_map(|op| match op {
+            PaintOp::ClipRect { rect, .. } => Some(rect.right()),
+            _ => None,
+        });
+        (crosses.collect(), title.unwrap())
+    }
+
+    fn hover(chrome: &mut Chrome, at: PointF) {
+        chrome.tree.pointer(PointerEvent::Move {
+            position: at,
+            modifiers: Modifiers::NONE,
+        });
+    }
+
+    #[test]
+    fn a_row_s_close_button_shows_at_once_and_fades_out() {
+        let mut chrome = chrome(state());
+        chrome.tree.set_animation_mode(ui::AnimationMode::Full);
+        let first = center(rect(&chrome, rows(&chrome)[0]));
+        // The title's room beside a close button and without one.
+        let (beside, alone) = (244.0 - 10.0 - 16.0 - 4.0, 244.0 - 12.0);
+        hover(&mut chrome, first);
+        assert_eq!(painted(&mut chrome), (vec![255, 255], beside));
+        assert!(!chrome.tree.wants_animation_frame());
+        // Half of a fade's 200 ms leaves 18 %.
+        chrome.tree.pointer_left();
+        assert_eq!(painted(&mut chrome), (vec![255, 255], beside));
+        chrome.tree.animation_frame(0.0, 100.0);
+        assert_eq!(painted(&mut chrome), (vec![46, 255], beside));
+        // The pointer back on it, it shows as at first; and off again.
+        hover(&mut chrome, first);
+        assert_eq!(painted(&mut chrome), (vec![255, 255], beside));
+        chrome.tree.pointer_left();
+        chrome.tree.animation_frame(100.0, 10.0);
+        assert_eq!(painted(&mut chrome), (vec![46, 255], beside));
+        // Gone, the title has its room.
+        chrome.tree.animation_frame(1000.0, 10.0);
+        assert_eq!(painted(&mut chrome), (vec![255], alone));
+        assert!(!chrome.tree.wants_animation_frame());
+    }
+
+    #[test]
+    fn the_close_button_of_a_tab_no_more_active_fades_out() {
+        let mut chrome = chrome(state());
+        chrome.tree.set_animation_mode(ui::AnimationMode::Full);
+        chrome.update(UiState {
+            active: 0,
+            ..state()
+        });
+        assert_eq!(painted(&mut chrome).0, [255, 255]);
+        chrome.tree.animation_frame(0.0, 100.0);
+        assert_eq!(painted(&mut chrome).0, [255, 46]);
+        // A new title meanwhile leaves it on its way.
+        chrome.update(UiState {
+            active: 0,
+            titles: vec!["one".into(), "2".into(), "three".into()],
+            ..state()
+        });
+        assert_eq!(painted(&mut chrome).0, [255, 46]);
+        chrome.tree.animation_frame(1000.0, 100.0);
+        assert_eq!(painted(&mut chrome).0, [255]);
     }
 
     #[test]

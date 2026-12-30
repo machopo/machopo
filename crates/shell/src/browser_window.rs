@@ -16,7 +16,9 @@ use browser::{
 use gfx::{Color, Size};
 use protocol::TabId;
 use protocol::renderer::RendererHostMsg;
-use protocol::viz::{CaContextId, CopyOutputResult, GpuInfo, VizInit, VizMsg, VizSender};
+use protocol::viz::{
+    BeginFrameArgs, CaContextId, CopyOutputResult, GpuInfo, VizInit, VizMsg, VizSender,
+};
 
 use crate::browser_view::{BROWSER_FRAME_SINK, BrowserView, TabFactory, UiFrameSinkEvent};
 use crate::external_protocols::SystemApplications;
@@ -321,8 +323,8 @@ impl BrowserWindow {
     /// Handles a Viz `BeginFrame` for `BROWSER_FRAME_SINK`, sending
     /// `DisplayMsg::Resize` on the same FIFO Viz channel immediately after a
     /// resized root frame is submitted.
-    pub fn on_ui_begin_frame(&mut self) {
-        let resized = self.view.on_ui_begin_frame();
+    pub fn on_ui_begin_frame(&mut self, args: BeginFrameArgs) {
+        let resized = self.view.on_ui_begin_frame(args);
         // A window's scale changes with its size but for one whose size in
         // points changed too, just so: the same pixels, shown at another.
         let rescaled = self.output_scale != self.output_scale_sent;

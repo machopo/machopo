@@ -26,7 +26,7 @@ use protocol::automation::{Message, WindowState};
 use protocol::gpu_channel::GpuOutput;
 use protocol::input::{MouseButton, ScrollDelta, WheelPhase};
 use protocol::renderer::CursorType;
-use protocol::viz::{DisplayMsg, VizMsg};
+use protocol::viz::{BeginFrameArgs, DisplayMsg, VizMsg};
 use shell::automation_session::{AutomationSession, ClientEvent, Input, Reply};
 use shell::browser_view::{Command, UiFrameSinkEvent};
 use shell::browser_window::{
@@ -60,8 +60,12 @@ enum ShellEvent {
     /// response is much bigger than the other events.
     FromContents(Option<TabId>, Box<ContentsEvent>),
     /// Viz issued a `BeginFrame` for `BROWSER_FRAME_SINK`: flush coalesced
-    /// interactive window/sidebar resizes and tick resize backpressure.
-    UiBeginFrame,
+    /// interactive window/sidebar resizes, tick resize backpressure and move
+    /// the UI's animations on.
+    UiBeginFrame(BeginFrameArgs),
+    /// The system's setting, read when the window opened or got the focus,
+    /// says what of the UI is animated.
+    AnimationMode(ui::AnimationMode),
     /// The toolbar's shared images are gone (Viz took a new GPU device, or
     /// had no memory for one of them): its tiles go on again.
     ContextLost,
@@ -92,6 +96,15 @@ struct Automating {
     injecting: bool,
     /// The pipe's input has ended, or `Browser.close` was answered.
     done: bool,
+}
+
+/// Has the window hear from the system what of its UI to animate.
+fn read_animation_mode(proxy: &EventLoopProxy<ShellEvent>) {
+    let proxy = proxy.clone();
+    shell::animation_settings::read(move |mode| {
+        // Gone, there is no window to tell.
+        let _ = proxy.send_event(ShellEvent::AnimationMode(mode));
+    });
 }
 
 /// The platform's input, which the window ignores while the pipe drives
@@ -806,7 +819,7 @@ impl App {
             }),
             Box::new(move |event| {
                 let _ = ui_frame_sink.send_event(match event {
-                    UiFrameSinkEvent::BeginFrame => ShellEvent::UiBeginFrame,
+                    UiFrameSinkEvent::BeginFrame(args) => ShellEvent::UiBeginFrame(args),
                     UiFrameSinkEvent::ContextLost => ShellEvent::ContextLost,
                 });
             }),
@@ -825,6 +838,7 @@ impl App {
             // system: the screenshots don't change with the machine.
             browser.view_mut().set_color_mode(initial_mode);
             browser.view_mut().navigate(&self.initial_url);
+            read_animation_mode(&self.proxy);
         }
         let mut running = Running {
             window,
@@ -1253,6 +1267,11 @@ impl ApplicationHandler<ShellEvent> for App {
             WindowEvent::Focused(focused) => {
                 running.redraw_gate.on_focused(focused);
                 view.set_window_focused(focused);
+                // The user may have been to the system's settings. (Driven
+                // through the pipe, the window has the driver's.)
+                if focused && self.automating.is_none() {
+                    read_animation_mode(&self.proxy);
+                }
             }
             WindowEvent::CursorLeft { .. } => view.pointer_left_window(),
             // The system's changed: the UI follows, unless `--ui-theme`
@@ -1387,9 +1406,13 @@ impl ApplicationHandler<ShellEvent> for App {
                 }
                 messages
             }
-            ShellEvent::UiBeginFrame => {
-                running.browser.on_ui_begin_frame();
+            ShellEvent::UiBeginFrame(args) => {
+                running.browser.on_ui_begin_frame(args);
                 running.apply();
+                return;
+            }
+            ShellEvent::AnimationMode(mode) => {
+                running.browser.view_mut().set_animation_mode(mode);
                 return;
             }
             ShellEvent::ContextLost => {

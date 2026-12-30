@@ -7,8 +7,8 @@ use protocol::automation::{
     ExecuteScript, GetTargetInfo, HandleJavaScriptDialog, INVALID_PARAMS, INVALID_REQUEST,
     METHOD_NOT_FOUND, Message, Method, Navigate, NavigateToHistoryEntry, RegisterApplication,
     Reload, Response, SetBlockPopups, SetDiscoverTargets, SetJavaScriptDialogs,
-    SetLifecycleEventsEnabled, SetWindowBounds, SwitchToFrame, TargetInfo, TargetParams,
-    WindowState,
+    SetLifecycleEventsEnabled, SetUiAnimations, SetWindowBounds, SwitchToFrame, TargetInfo,
+    TargetParams, WindowState,
 };
 use serde_json::{Value, json};
 
@@ -94,6 +94,8 @@ fn every_method() -> Vec<Method> {
         Method::MachopoSetBlockPopups(SetBlockPopups { enabled: false }),
         Method::MachopoSetJavaScriptDialogs(SetJavaScriptDialogs { enabled: true }),
         Method::MachopoSetJavaScriptDialogs(SetJavaScriptDialogs { enabled: false }),
+        Method::MachopoSetUiAnimations(SetUiAnimations { enabled: true }),
+        Method::MachopoSetUiAnimations(SetUiAnimations { enabled: false }),
         Method::MachopoGetDialog,
         Method::MachopoRegisterApplication(RegisterApplication {
             scheme: "slack".into(),
@@ -438,7 +440,11 @@ fn wrong_commands_get_cdps_errors() {
         code(r#"{"id": 1, "method": "Page.enable", "params": {"x": 1}}"#),
         (Some(1), INVALID_PARAMS)
     );
-    for method in ["Machopo.setBlockPopups", "Machopo.setJavaScriptDialogs"] {
+    for method in [
+        "Machopo.setBlockPopups",
+        "Machopo.setJavaScriptDialogs",
+        "Machopo.setUiAnimations",
+    ] {
         for params in [
             r#"{}"#,
             r#"{"enabled": "on"}"#,

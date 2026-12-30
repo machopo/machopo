@@ -92,6 +92,8 @@ rustix = { workspace = true, features = ["process"] }
 [target.'cfg(target_os = "linux")'.dependencies]
 sunaba.workspace = true
 libc.workspace = true
+# The desktop's settings (`animation_settings`), over D-Bus.
+zbus.workspace = true
 
 # The renderer process's sandbox: its profile is text, and the tests name
 # the error a refusal is.
@@ -101,10 +103,12 @@ media_platform.workspace = true
 sunaba.workspace = true
 objc2.workspace = true
 # The system's double-click interval (`mouse`), how often what is on the
-# pasteboard changed and who may read it (`window`), and the programs that
-# open other programs' URLs (`external_protocols`).
+# pasteboard changed and who may read it (`window`), the programs that open
+# other programs' URLs (`external_protocols`), and whether the user wants
+# less motion (`animation_settings`).
 objc2-app-kit = { version = "0.3", default-features = false, features = [
     "std",
+    "NSAccessibility",
     "NSEvent",
     "NSPasteboard",
     "NSRunningApplication",

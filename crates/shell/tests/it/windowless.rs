@@ -13,10 +13,10 @@ use gfx::{PointF, Size};
 use protocol::TabId;
 use protocol::automation::{
     AttachToTarget, Bounds, CaptureWindow, Command, DispatchMouseEvent, GetTargetInfo, Message,
-    Method, Navigate, QueryElement, SetWindowBounds,
+    Method, Navigate, QueryElement, SetUiAnimations, SetWindowBounds,
 };
 use protocol::renderer::RendererHostMsg;
-use protocol::viz::{DisplayMsg, VizMsg};
+use protocol::viz::{BeginFrameArgs, DEFAULT_BEGIN_FRAME_INTERVAL_MS, DisplayMsg, VizMsg};
 use shell::automation::{Context, Failure};
 use shell::automation_session::{AutomationSession, ClientEvent, ClientId, Input, Outbox};
 use shell::browser_view::{self, UiFrameSinkEvent};
@@ -68,6 +68,7 @@ fn run_with_options(
         block_popups: None,
         storage_access_prompts: None,
         javascript_dialogs: None,
+        ui_animations: None,
     };
     windowless::run(&scenario, &context, options)
 }
@@ -376,6 +377,24 @@ fn a_gpu_process_by_default_that_cant_run_falls_back_to_viz_in_the_browser() {
     drop((host_rx, ui_frame_sink));
 }
 
+/// The window's own UI is animated only if its driver says so.
+#[test]
+fn a_driver_says_whether_the_ui_is_animated() {
+    let (mut window, _host_rx, _ui_frame_sink) = browser_with(1.0, None);
+    let (outbox, _messages) = unbounded();
+    let mut session = AutomationSession::new(&window, outbox);
+    assert_eq!(window.view().animation_mode(), ui::AnimationMode::Off);
+    for (enabled, mode) in [
+        (true, ui::AnimationMode::Full),
+        (false, ui::AnimationMode::Off),
+    ] {
+        let set = Method::MachopoSetUiAnimations(SetUiAnimations { enabled });
+        session.command(command(1, set), &mut window);
+        assert_eq!(window.view().animation_mode(), mode);
+    }
+    window.shutdown();
+}
+
 /// Runs the window's loop until what it is given says, naming what it
 /// waits for.
 type Pump<'a> = dyn FnMut(&mut BrowserWindow, &str, &dyn Fn(&BrowserWindow) -> bool) + 'a;
@@ -443,11 +462,20 @@ fn pumped_until(
                 }
             }
             recv(ui_frame_sink) -> event => match event.expect("the UI's sink is there") {
-                UiFrameSinkEvent::BeginFrame => window.on_ui_begin_frame(),
+                UiFrameSinkEvent::BeginFrame(args) => window.on_ui_begin_frame(args),
                 UiFrameSinkEvent::ContextLost => window.view_mut().did_lose_context(),
             },
             recv(crossbeam_channel::at(deadline)) -> _ => panic!("timed out waiting for {what}"),
         }
+    }
+}
+
+fn begin_frame() -> BeginFrameArgs {
+    BeginFrameArgs {
+        sequence: 1,
+        frame_time: 0.0,
+        interval_ms: DEFAULT_BEGIN_FRAME_INTERVAL_MS,
+        seen_at: ipc::TimeTicks::now(),
     }
 }
 
@@ -489,12 +517,12 @@ fn viz_is_told_the_windows_own_scale_with_the_outputs_size() {
     window.set_output_scale(2.0);
     window.resize(Size::new(800, 600), 1.0);
     assert_eq!(resizes(), [(Size::new(800, 600), 2.0)]);
-    window.on_ui_begin_frame();
+    window.on_ui_begin_frame(begin_frame());
     assert_eq!(resizes(), []);
     window.set_output_scale(1.0);
-    window.on_ui_begin_frame();
+    window.on_ui_begin_frame(begin_frame());
     assert_eq!(resizes(), [(Size::new(800, 600), 1.0)]);
-    window.on_ui_begin_frame();
+    window.on_ui_begin_frame(begin_frame());
     assert_eq!(resizes(), []);
     window.shutdown();
 }

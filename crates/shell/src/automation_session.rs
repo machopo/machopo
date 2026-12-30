@@ -3883,6 +3883,14 @@ impl AutomationSession {
                     .set_javascript_dialogs_override(Some(params.enabled));
                 Dispatched::Now(Ok(json!({})))
             }
+            Method::MachopoSetUiAnimations(params) => {
+                browser.view_mut().set_animation_mode(if params.enabled {
+                    ui::AnimationMode::Full
+                } else {
+                    ui::AnimationMode::Off
+                });
+                Dispatched::Now(Ok(json!({})))
+            }
             Method::MachopoRegisterApplication(params) => {
                 let applications = self.applications.get_or_insert_with(|| {
                     let applications = PretendApplications::default();

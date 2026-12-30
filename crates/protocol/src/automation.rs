@@ -230,6 +230,10 @@ pub enum Method {
     /// as a person does. In automation mode they don't, and each is canceled
     /// at once.
     MachopoSetJavaScriptDialogs(SetJavaScriptDialogs),
+    /// `Machopo.setUiAnimations`: whether the window's own UI is animated,
+    /// for a scenario about that. In automation mode it isn't, so that no
+    /// frame depends on when it is taken.
+    MachopoSetUiAnimations(SetUiAnimations),
     /// `Machopo.setPermission`: sets a permission in `ContentSettings`, or
     /// resets them all, and synchronizes live tab state.
     MachopoSetPermission(SetPermission),
@@ -330,6 +334,7 @@ impl Method {
             Method::MachopoSetBlockPopups(_) => "Machopo.setBlockPopups",
             Method::MachopoSetStorageAccessPrompts(_) => "Machopo.setStorageAccessPrompts",
             Method::MachopoSetJavaScriptDialogs(_) => "Machopo.setJavaScriptDialogs",
+            Method::MachopoSetUiAnimations(_) => "Machopo.setUiAnimations",
             Method::MachopoSetPermission(_) => "Machopo.setPermission",
             Method::MachopoExecuteScript(_) => "Machopo.executeScript",
             Method::MachopoFindElements(_) => "Machopo.findElements",
@@ -382,6 +387,7 @@ impl Method {
             Method::MachopoSetBlockPopups(p) => serde_json::to_value(p),
             Method::MachopoSetStorageAccessPrompts(p) => serde_json::to_value(p),
             Method::MachopoSetJavaScriptDialogs(p) => serde_json::to_value(p),
+            Method::MachopoSetUiAnimations(p) => serde_json::to_value(p),
             Method::MachopoRegisterApplication(p) => serde_json::to_value(p),
             Method::MachopoSetPermission(p) => serde_json::to_value(p),
             Method::MachopoExecuteScript(p) => serde_json::to_value(p),
@@ -469,6 +475,7 @@ impl Method {
                 Method::MachopoSetStorageAccessPrompts(typed(params)?)
             }
             "Machopo.setJavaScriptDialogs" => Method::MachopoSetJavaScriptDialogs(typed(params)?),
+            "Machopo.setUiAnimations" => Method::MachopoSetUiAnimations(typed(params)?),
             "Machopo.setPermission" => Method::MachopoSetPermission(typed(params)?),
             "Machopo.executeScript" => Method::MachopoExecuteScript(typed(params)?),
             "Machopo.findElements" => Method::MachopoFindElements(typed(params)?),
@@ -796,6 +803,13 @@ pub struct SetStorageAccessPrompts {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SetJavaScriptDialogs {
+    pub enabled: bool,
+}
+
+/// `Machopo.setUiAnimations`'s: whether this window's own UI is animated.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SetUiAnimations {
     pub enabled: bool,
 }
 

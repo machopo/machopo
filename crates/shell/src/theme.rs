@@ -290,6 +290,15 @@ impl BrowserTheme {
     }
 }
 
+/// How long what moves and fades in the browser's UI takes, measured from
+/// Safari's.
+pub mod motion {
+    use ui::Motion;
+
+    /// What shows or hides where it is.
+    pub const FADE: Motion = Motion::fades(200.0);
+}
+
 impl ui::ControlTheme for BrowserTheme {
     fn control_color(&self, color: ui::ControlColor) -> Color {
         self.color(match color {

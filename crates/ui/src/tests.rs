@@ -6,8 +6,9 @@ use taffy::prelude::{auto, length};
 use taffy::{AlignItems, AvailableSpace, FlexDirection, Size, Style};
 
 use crate::{
-    AnyViewId, App, Cursor, EventCtx, Handled, Key, KeyEvent, MeasureCtx, Modifiers, NamedKey,
-    PaintCtx, PointerButton, PointerEvent, ScrollView, TextContexts, View, ViewId, ViewTree,
+    Animated, AnimationMode, AnimationStep, AnyViewId, App, Cursor, EventCtx, Handled, Key,
+    KeyEvent, MeasureCtx, Modifiers, Motion, NamedKey, PaintCtx, PointerButton, PointerEvent,
+    ScrollView, TextContexts, View, ViewId, ViewTree,
 };
 
 struct TestApp;
@@ -2051,4 +2052,196 @@ fn position_absolute_layered_bubble_with_scroll_view_moves_and_hides_cleanly() {
         Some(bg.any())
     );
     assert_fresh(&mut tree);
+}
+
+// --- Animation --------------------------------------------------------------
+
+const MOVE: Motion = Motion::moves(200.0);
+const FADE: Motion = Motion::fades(200.0);
+
+/// A view with a value that moves and one that fades, and how many frames it
+/// heard of.
+#[derive(Default)]
+struct Mover {
+    at: Option<Animated>,
+    shown: Option<Animated>,
+    frames: u32,
+    paints: u32,
+}
+
+impl View<TestApp> for Mover {
+    fn measure(
+        &mut self,
+        _: &mut MeasureCtx<'_, TestApp>,
+        _: Size<Option<f32>>,
+        _: Size<AvailableSpace>,
+    ) -> SizeF {
+        SizeF::new(20.0, 20.0)
+    }
+
+    fn paint(&mut self, _: &mut PaintCtx<'_, TestApp>, _: &mut DisplayItemList) {
+        self.paints += 1;
+    }
+
+    fn on_animation_frame(&mut self, ctx: &mut EventCtx<'_, TestApp>, step: AnimationStep) {
+        self.frames += 1;
+        for value in [&mut self.at, &mut self.shown].into_iter().flatten() {
+            if ctx.advance(value, step) {
+                ctx.request_paint();
+            }
+        }
+    }
+}
+
+/// A tree that animates everything, with `count` movers in it.
+fn movers(count: usize) -> (ViewTree<TestApp>, Vec<ViewId<Mover>>) {
+    let mut tree = tree();
+    tree.set_animation_mode(AnimationMode::Full);
+    tree.set_style(tree.root(), row());
+    let ids = (0..count)
+        .map(|_| {
+            let id = tree.insert(Mover::default());
+            tree.append_child(tree.root(), id);
+            id
+        })
+        .collect();
+    tree.paint();
+    (tree, ids)
+}
+
+/// Sends the view's value that moves from 0 to 100.
+fn start_moving(tree: &mut ViewTree<TestApp>, id: ViewId<Mover>) {
+    tree.update(id, |mover, ctx| {
+        let at = mover.at.insert(Animated::new(0.0));
+        ctx.animate(at, 100.0, MOVE);
+        ctx.request_paint();
+    });
+}
+
+fn at(tree: &ViewTree<TestApp>, id: ViewId<Mover>) -> f32 {
+    tree.get(id).unwrap().at.unwrap().value()
+}
+
+/// Where `start_moving`'s value is after `steps`, ms each.
+fn moved_by(steps: &[f64]) -> f32 {
+    let mut value = Animated::new(0.0);
+    value.set_target(100.0, MOVE);
+    for &ms in steps {
+        value.advance(AnimationStep::new(ms, AnimationMode::Full));
+    }
+    value.value()
+}
+
+#[test]
+fn a_value_goes_on_by_the_time_between_frames_until_it_is_there() {
+    let (mut tree, ids) = movers(2);
+    assert!(!tree.wants_animation_frame());
+    start_moving(&mut tree, ids[0]);
+    assert!(tree.wants_animation_frame());
+    assert_eq!(at(&tree, ids[0]), 0.0);
+    // The first by the display's interval: when it started isn't known.
+    tree.animation_frame(5000.0, 10.0);
+    assert_eq!(at(&tree, ids[0]), moved_by(&[10.0]));
+    tree.animation_frame(5030.0, 10.0);
+    assert_eq!(at(&tree, ids[0]), moved_by(&[10.0, 30.0]));
+    // Each paints the view that changed again, and no other.
+    let paints = |tree: &ViewTree<TestApp>, id| tree.get::<Mover>(id).unwrap().paints;
+    let before = (paints(&tree, ids[0]), paints(&tree, ids[1]));
+    assert!(tree.paint().is_some());
+    assert_eq!(
+        (paints(&tree, ids[0]), paints(&tree, ids[1])),
+        (before.0 + 1, before.1)
+    );
+    tree.animation_frame(6000.0, 10.0);
+    assert_eq!(at(&tree, ids[0]), 100.0);
+    assert!(!tree.wants_animation_frame());
+    assert!(tree.paint().is_some());
+    // None is heard of after that, nor by a view that asked for none.
+    tree.animation_frame(6010.0, 10.0);
+    assert_eq!(tree.get(ids[0]).unwrap().frames, 3);
+    assert_eq!(tree.get(ids[1]).unwrap().frames, 0);
+    assert!(tree.paint().is_none());
+}
+
+#[test]
+fn one_that_starts_long_after_the_last_ended_starts_at_its_start() {
+    let (mut tree, ids) = movers(2);
+    start_moving(&mut tree, ids[0]);
+    tree.animation_frame(0.0, 10.0);
+    tree.animation_frame(1000.0, 10.0);
+    assert!(!tree.wants_animation_frame());
+    start_moving(&mut tree, ids[1]);
+    tree.animation_frame(9000.0, 10.0);
+    assert_eq!(at(&tree, ids[1]), moved_by(&[10.0]));
+    // Nor is one whose view is removed on the way the last to have ended.
+    tree.remove(ids[1]);
+    assert!(!tree.wants_animation_frame());
+    start_moving(&mut tree, ids[0]);
+    tree.animation_frame(20_000.0, 10.0);
+    assert_eq!(at(&tree, ids[0]), moved_by(&[10.0]));
+}
+
+#[test]
+fn values_on_their_way_together_each_go_on_once_a_frame() {
+    let (mut tree, ids) = movers(2);
+    start_moving(&mut tree, ids[0]);
+    tree.update(ids[0], |mover, ctx| {
+        ctx.animate(mover.shown.insert(Animated::new(1.0)), 0.0, FADE);
+    });
+    tree.animation_frame(0.0, 10.0);
+    start_moving(&mut tree, ids[1]);
+    tree.animation_frame(20.0, 10.0);
+    assert_eq!(tree.get(ids[0]).unwrap().frames, 2);
+    assert_eq!(at(&tree, ids[0]), moved_by(&[10.0, 20.0]));
+    assert_eq!(at(&tree, ids[1]), moved_by(&[20.0]));
+    // One removed on its way, the other goes on.
+    tree.remove(ids[0]);
+    assert!(tree.wants_animation_frame());
+    tree.animation_frame(30.0, 10.0);
+    assert_eq!(at(&tree, ids[1]), moved_by(&[20.0, 10.0]));
+}
+
+#[test]
+fn what_the_mode_doesn_t_animate_is_there_at_once() {
+    for (mode, moves, fades) in [
+        (AnimationMode::Off, false, false),
+        (AnimationMode::Reduced, false, true),
+        (AnimationMode::Full, true, true),
+    ] {
+        let (mut tree, ids) = movers(1);
+        tree.set_animation_mode(mode);
+        assert_eq!(tree.animation_mode(), mode);
+        start_moving(&mut tree, ids[0]);
+        assert_eq!(at(&tree, ids[0]) == 100.0, !moves, "{mode:?}");
+        assert_eq!(tree.wants_animation_frame(), moves, "{mode:?}");
+        tree.animation_frame(0.0, 1000.0);
+        tree.update(ids[0], |mover, ctx| {
+            let shown = mover.shown.insert(Animated::new(1.0));
+            ctx.animate(shown, 0.0, FADE);
+            assert_eq!(shown.value() == 0.0, !fades, "{mode:?}");
+        });
+        assert_eq!(tree.wants_animation_frame(), fades, "{mode:?}");
+    }
+    // As a tree is made, nothing is animated.
+    assert_eq!(tree().animation_mode(), AnimationMode::Off);
+}
+
+#[test]
+fn a_new_size_or_the_app_ends_what_is_on_its_way() {
+    let ends: [fn(&mut ViewTree<TestApp>); 2] = [
+        |tree| tree.set_size(SizeF::new(300.0, 100.0)),
+        |tree| tree.finish_animations(),
+    ];
+    for end in ends {
+        let (mut tree, ids) = movers(1);
+        start_moving(&mut tree, ids[0]);
+        tree.animation_frame(0.0, 10.0);
+        // The same size is no new one.
+        tree.set_size(SizeF::new(200.0, 100.0));
+        assert!(tree.wants_animation_frame());
+        end(&mut tree);
+        assert_eq!(at(&tree, ids[0]), 100.0);
+        assert!(!tree.wants_animation_frame());
+        assert!(tree.paint().is_some());
+    }
 }

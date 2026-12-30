@@ -7,6 +7,7 @@ use compositor_paint::DisplayItemList;
 use gfx::{PointF, SizeF};
 use taffy::{AvailableSpace, Size};
 
+use crate::animation::{Animated, AnimationMode, AnimationStep, Motion};
 use crate::event::{Clipboard, Cursor, Handled, ImeEvent, KeyEvent, PointerEvent};
 use crate::text::TextContexts;
 
@@ -135,6 +136,14 @@ pub trait View<A: App>: Any {
     fn on_layout(&mut self, ctx: &mut EventCtx<'_, A>) {
         let _ = ctx;
     }
+
+    /// A frame, while a value the view sent somewhere
+    /// ([`EventCtx::animate`]) is on its way: the view moves each of its
+    /// values on ([`EventCtx::advance`]) and asks to be painted again if one
+    /// changed. One it leaves out stays where it is.
+    fn on_animation_frame(&mut self, ctx: &mut EventCtx<'_, A>, step: AnimationStep) {
+        let _ = (ctx, step);
+    }
 }
 
 /// A view that only holds others: it draws nothing and isn't hit itself,
@@ -154,6 +163,7 @@ pub(crate) struct Shared<A: App> {
     pub text: TextContexts,
     pub clipboard: Option<Box<dyn Clipboard>>,
     pub messages: Vec<A::Message>,
+    pub animation_mode: AnimationMode,
 }
 
 /// While a view is made from an element's props.
@@ -227,6 +237,8 @@ pub(crate) struct Requests {
     pub layout: bool,
     /// `Some(true)`: take the focus; `Some(false)`: give it up.
     pub focus: Option<bool>,
+    /// A value of the view's is on its way.
+    pub animation_frame: bool,
 }
 
 /// While a view handles an event, or is changed from outside the tree
@@ -302,5 +314,27 @@ impl<A: App> EventCtx<'_, A> {
     /// Gives the keys up, if the view has them.
     pub fn resign_focus(&mut self) {
         self.requests.focus = Some(false);
+    }
+
+    /// Sends `value`, one of the view's, to `target`, from where it is and
+    /// as fast as it goes now: the view hears of every frame on the way
+    /// ([`View::on_animation_frame`]). It is there at once where the tree
+    /// doesn't animate such a motion ([`AnimationMode`]), so ask to be
+    /// painted again as for any other change.
+    pub fn animate(&mut self, value: &mut Animated, target: f32, motion: Motion) {
+        if self.shared.animation_mode.allows(motion) {
+            value.set_target(target, motion);
+            self.requests.animation_frame |= value.is_running();
+        } else {
+            value.snap_to(target);
+        }
+    }
+
+    /// Moves `value` on by a frame, and asks for the next if it isn't there
+    /// yet. Whether it changed.
+    pub fn advance(&mut self, value: &mut Animated, step: AnimationStep) -> bool {
+        let changed = value.advance(step);
+        self.requests.animation_frame |= value.is_running();
+        changed
     }
 }

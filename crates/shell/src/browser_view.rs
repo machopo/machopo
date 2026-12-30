@@ -37,7 +37,7 @@ use protocol::renderer::{
     CursorType, JavaScriptDialogReply, PopupMenuResult, RendererHostMsg, WindowOpenDisposition,
 };
 use protocol::viz::{
-    AggregatedHitTestRegion, ChildProcessId, CompositorFrameSinkClientMsg,
+    AggregatedHitTestRegion, BeginFrameArgs, ChildProcessId, CompositorFrameSinkClientMsg,
     CompositorFrameSinkSender, DEFAULT_ACTIVATION_DEADLINE_IN_FRAMES, FrameSinkClient, FrameSinkId,
     ParentLocalSurfaceIdAllocator, SurfaceRange, VizMsg, VizSender,
 };
@@ -274,10 +274,10 @@ pub trait TabFactory {
 /// [`BrowserView::did_lose_context`].
 ///
 /// [`BrowserWindow::on_ui_begin_frame`]: crate::browser_window::BrowserWindow::on_ui_begin_frame
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub enum UiFrameSinkEvent {
     /// A `BeginFrame` for `BROWSER_FRAME_SINK`.
-    BeginFrame,
+    BeginFrame(BeginFrameArgs),
     /// The toolbar's shared images are gone: Viz took a new GPU device, or
     /// had no memory for one of them. Its tiles go on again.
     ContextLost,
@@ -498,8 +498,8 @@ impl BrowserView {
         let returned = Arc::downgrade(&shared_images);
         let pool = returned.clone();
         let client = FrameSinkClient::new(move |msg| match msg {
-            CompositorFrameSinkClientMsg::OnBeginFrame(_) => {
-                on_ui_frame_sink(UiFrameSinkEvent::BeginFrame);
+            CompositorFrameSinkClientMsg::OnBeginFrame(args) => {
+                on_ui_frame_sink(UiFrameSinkEvent::BeginFrame(args));
             }
             CompositorFrameSinkClientMsg::SharedImagePixelsReturned(mailbox) => {
                 if let Some(images) = returned.upgrade() {
@@ -1793,6 +1793,16 @@ impl BrowserView {
         self.chrome_invalidation.as_deref()
     }
 
+    /// What of the UI is animated from now on: nothing, unless this says
+    /// otherwise.
+    pub fn set_animation_mode(&mut self, mode: ui::AnimationMode) {
+        self.chrome.tree.set_animation_mode(mode);
+    }
+
+    pub fn animation_mode(&self) -> ui::AnimationMode {
+        self.chrome.tree.animation_mode()
+    }
+
     /// How many times the UI has been brought up to date, all told.
     pub fn ui_updates_for_testing(&self) -> u64 {
         self.ui_updates
@@ -1966,14 +1976,14 @@ impl BrowserView {
 
     /// Handles a Viz `BeginFrame` for `BROWSER_FRAME_SINK`: ticks interactive
     /// resize backpressure deadlines, flushes coalesced window/sidebar resizes
-    /// (and any deferred per-tab resize whose backpressure cleared), and always
-    /// answers Viz with either a submitted `CompositorFrame` or
-    /// `DidNotProduceFrame`.
+    /// (and any deferred per-tab resize whose backpressure cleared), moves the
+    /// UI's animations on, and always answers Viz with either a submitted
+    /// `CompositorFrame` or `DidNotProduceFrame`.
     ///
     /// Returns `Some(new_size)` if the window output size changed on this
     /// frame so the caller can send `DisplayMsg::Resize(new_size)` on the same
     /// FIFO Viz channel immediately after the root frame.
-    pub fn on_ui_begin_frame(&mut self) -> Option<Size> {
+    pub fn on_ui_begin_frame(&mut self, args: BeginFrameArgs) -> Option<Size> {
         for contents in self.tabs.iter_mut().chain(self.others.iter_mut()) {
             contents.tick_resize_backpressure();
         }
@@ -2022,7 +2032,22 @@ impl BrowserView {
             needs_update = true;
         }
 
-        let submitted = if needs_update { self.update() } else { false };
+        let animates = self.chrome.tree.wants_animation_frame();
+        if animates {
+            self.chrome
+                .tree
+                .animation_frame(args.frame_time, args.interval_ms);
+        }
+
+        let submitted = if needs_update {
+            self.update()
+        } else if animates {
+            // What the UI shows of the tabs is as it was: only its tree
+            // moved on.
+            self.draw()
+        } else {
+            false
+        };
         if !submitted {
             // Viz's `BeginFrameSource` marks this sink `pending` until it sees
             // either a submitted frame or `DidNotProduceFrame`.
@@ -2035,6 +2060,7 @@ impl BrowserView {
     fn wants_ui_begin_frame(&self) -> bool {
         self.pending_resize.is_some()
             || self.pending_sidebar_width.is_some()
+            || self.chrome.tree.wants_animation_frame()
             || self
                 .tabs
                 .iter()
@@ -2561,6 +2587,8 @@ impl BrowserView {
     /// window (`sidebar_width_in_window`), to flush on the next Viz
     /// `BeginFrame` (or immediately on mouse-up).
     fn resize_sidebar(&mut self, width: f32) {
+        // What moves with the edge stays with the pointer.
+        self.chrome.tree.finish_animations();
         let width = self.sidebar_width_in_window(width);
         if width == self.sidebar_width {
             self.pending_sidebar_width = None;
@@ -3962,15 +3990,20 @@ impl BrowserView {
             .find(|contents| contents.frame_sink_id() == sink)
     }
 
-    /// Composites a frame if anything changed since the last one: the page
-    /// or the toolbar, the window's size, or a web view's surface. Returns
-    /// `true` if a `CompositorFrame` was submitted to Viz.
+    /// Brings the UI up to date with the tabs, and draws it.
     fn update(&mut self) -> bool {
         // One a call: never near `u64::MAX`.
         self.ui_updates = self.ui_updates.saturating_add(1);
         self.sync_ui();
         self.place_web_views(true);
         self.sync_focus();
+        self.draw()
+    }
+
+    /// Composites a frame if anything changed since the last one: the page
+    /// or the toolbar, the window's size, or a web view's surface. Returns
+    /// `true` if a `CompositorFrame` was submitted to Viz.
+    fn draw(&mut self) -> bool {
         if self.size.is_empty() {
             self.update_ui_needs_begin_frame();
             return false;

@@ -81,6 +81,7 @@ pub fn run_file(
         block_popups: None,
         storage_access_prompts: None,
         javascript_dialogs: None,
+        ui_animations: None,
     };
     run(&scenario, &context, options)
 }
@@ -213,6 +214,7 @@ pub fn run(scenario: &Scenario, context: &Context, options: &Options) -> Result<
         javascript_dialogs: context
             .javascript_dialogs
             .or(scenario.window.javascript_dialogs),
+        ui_animations: context.ui_animations.or(scenario.window.ui_animations),
         ..context.clone()
     };
     let ended = std::thread::scope(|scope| {
@@ -296,7 +298,7 @@ pub fn drive<T>(
                 }
             }
             recv(ui_frame_sink) -> event => match event {
-                Ok(UiFrameSinkEvent::BeginFrame) => browser.on_ui_begin_frame(),
+                Ok(UiFrameSinkEvent::BeginFrame(args)) => browser.on_ui_begin_frame(args),
                 Ok(UiFrameSinkEvent::ContextLost) => browser.view_mut().did_lose_context(),
                 Err(_) => ui_frame_sink = crossbeam_channel::never(),
             },

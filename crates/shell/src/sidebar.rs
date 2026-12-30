@@ -3,18 +3,19 @@
 //! the edge dragged to make it wider or narrower. The toolbar's buttons and
 //! the address field are the same views as in the horizontal layout.
 
+use base::numerics::clamp_round;
 use compositor_paint::{DisplayItemList, PaintFlags, PaintOp};
-use gfx::{Color, PointF, RRectF, RectF, SizeF};
+use gfx::{Color, Path, PointF, RRectF, RectF, SizeF};
 use protocol::TabId;
 use ui::taffy::{AvailableSpace, Size};
 use ui::{
-    Component, CreateCtx, Cursor, EventCtx, Handled, MeasureCtx, PaintCtx, PointerButton,
-    PointerEvent, TextContexts, View,
+    Animated, AnimationStep, Component, CreateCtx, Cursor, EventCtx, Handled, MeasureCtx, PaintCtx,
+    PointerButton, PointerEvent, TextContexts, View,
 };
 
 use crate::browser_view::Command;
 use crate::chrome::{BrowserUi, UiMessage};
-use crate::theme::{BrowserTheme, ColorToken, SizeToken};
+use crate::theme::{BrowserTheme, ColorToken, SizeToken, motion};
 
 /// How wide the band in the middle of the edge's gap that drags is.
 const EDGE_BAND: f32 = 4.0;
@@ -118,11 +119,14 @@ enum Part {
 }
 
 /// A tab's row: its title, and a close button while the pointer is over it
-/// or it is the tab shown. The primary button down on it shows it; its close
-/// button closes it on the up on it; the middle button closes it.
+/// or it is the tab shown, which fades out as it goes (Safari's). The
+/// primary button down on it shows it; its close button closes it on the up
+/// on it; the middle button closes it.
 pub struct SidebarTab {
     props: SidebarTabProps,
     hovered: bool,
+    /// How much of the close button shows: 1 while there is one to press.
+    close_opacity: Animated,
     /// The pointer is over the close button.
     over_close: bool,
     /// What a button went down on, and which.
@@ -132,6 +136,16 @@ pub struct SidebarTab {
 impl SidebarTab {
     fn has_close(&self) -> bool {
         self.hovered || self.props.active
+    }
+
+    /// Whether there is a close button may have changed: one shows at once,
+    /// and fades out where it was.
+    fn show_close(&mut self, ctx: &mut EventCtx<'_, BrowserUi>) {
+        if self.has_close() {
+            self.close_opacity.snap_to(1.0);
+        } else {
+            ctx.animate(&mut self.close_opacity, 0.0, motion::FADE);
+        }
     }
 
     /// The close button, in a row `size`.
@@ -163,6 +177,7 @@ impl Component<BrowserUi> for SidebarTab {
         Self {
             props: props.clone(),
             hovered: false,
+            close_opacity: Animated::new(if props.active { 1.0 } else { 0.0 }),
             over_close: false,
             pressed: None,
         }
@@ -171,6 +186,7 @@ impl Component<BrowserUi> for SidebarTab {
     fn set_props(&mut self, props: &SidebarTabProps, ctx: &mut EventCtx<'_, BrowserUi>) {
         if *props != self.props {
             self.props = props.clone();
+            self.show_close(ctx);
             ctx.request_paint();
         }
     }
@@ -207,7 +223,9 @@ impl View<BrowserUi> for SidebarTab {
                 Some(row),
             );
         }
-        let right = if self.has_close() {
+        let close_opacity = self.close_opacity.value();
+        // The title keeps off a close button for as long as it is seen.
+        let right = if close_opacity > 0.0 {
             Self::close_rect(size).x - 4.0
         } else {
             size.width - TEXT_X
@@ -221,7 +239,7 @@ impl View<BrowserUi> for SidebarTab {
             area,
             background.unwrap_or(theme.color(ColorToken::SidebarBackground)),
         );
-        if self.has_close() {
+        if close_opacity > 0.0 {
             let button = Self::close_rect(size);
             if self.over_close {
                 list.push(
@@ -234,13 +252,28 @@ impl View<BrowserUi> for SidebarTab {
             }
             let c = PointF::new(button.x + CLOSE / 2.0, button.y + CLOSE / 2.0);
             let d = 4.0;
+            // One path, so that where its lines cross is no darker than the
+            // rest as it fades.
+            let mut cross = Path::new();
             for (from, to) in [((-d, -d), (d, d)), ((-d, d), (d, -d))] {
-                list.push_op(PaintOp::DrawLine {
-                    p0: PointF::new(c.x + from.0, c.y + from.1),
-                    p1: PointF::new(c.x + to.0, c.y + to.1),
-                    flags: PaintFlags::stroke(theme.color(ColorToken::Icon), 1.5),
-                });
+                cross.move_to(PointF::new(c.x + from.0, c.y + from.1));
+                cross.line_to(PointF::new(c.x + to.0, c.y + to.1));
             }
+            let icon = theme.color(ColorToken::Icon);
+            let alpha = clamp_round(f32::from(icon.a) * close_opacity);
+            list.push(
+                PaintOp::DrawPath {
+                    path: cross,
+                    flags: PaintFlags::stroke(icon.with_alpha(alpha), 1.5),
+                },
+                Some(button),
+            );
+        }
+    }
+
+    fn on_animation_frame(&mut self, ctx: &mut EventCtx<'_, BrowserUi>, step: AnimationStep) {
+        if ctx.advance(&mut self.close_opacity, step) {
+            ctx.request_paint();
         }
     }
 
@@ -248,6 +281,7 @@ impl View<BrowserUi> for SidebarTab {
         if self.hovered != hovered {
             self.hovered = hovered;
             self.over_close &= hovered;
+            self.show_close(ctx);
             ctx.request_paint();
         }
     }

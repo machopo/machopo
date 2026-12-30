@@ -168,6 +168,7 @@ UI 的深淺色跟著系統，系統切換時跟著換；`--ui-theme=light` 或 
 | `Machopo.setBlockPopups` | 覆寫整個視窗（現有與之後開啟的分頁）是否封鎖無手勢彈出視窗（`enabled`），供自動化情境驗證 popup blocker |
 | `Machopo.setStorageAccessPrompts` | 覆寫整個視窗（現有與之後開啟的分頁）是否啟用互動式 Storage Access 權限氣泡（`enabled`；自動化模式預設關閉採 fail-closed），供情境驗證權限氣泡 |
 | `Machopo.setJavaScriptDialogs` | 覆寫整個視窗（現有與之後開啟的分頁）是否顯示網頁的 `alert()`、`confirm()`、`prompt()`（`enabled`；自動化模式預設不顯示，只有開了 `Page` 的 session 回答得了），供情境照使用者的方式回答：對話框開著時網頁停住，問網頁的方法都要等它關掉 |
+| `Machopo.setUiAnimations` | 視窗自己的 UI 有沒有動畫（`enabled`）：自動化模式預設沒有，每個改變一格到位，截圖才不會看時機；供測動畫的情境打開 |
 | `Machopo.registerApplication` | 有一個叫 `name` 的程式認得 `scheme`（小寫）的網址。只是假裝有：之後整個視窗的分頁都不問系統，要它開的網址只記下來。沒有登記時，自動化的分頁當成沒有程式認得任何 scheme |
 | `Machopo.getLaunchedUrl` | 登記的程式最後一次要開的網址（`url`，沒有是 `null`） |
 | `Machopo.setPermission` | 把權限 `name`（`site::PermissionName` 有的：`"storage-access"`、`"screen-wake-lock"`、`"clipboard-read"`、`"clipboard-write"`；其他是 `INVALID_PARAMS`）設成 `state`（`"granted"` / `"denied"` / `"prompt"`），每個分頁相符的 frame 都會收到 `PermissionStatus` 的 `change`。`storage-access` 可顯式給成對 `embeddedSite` + `topLevelSite` 或依 `frame` 自動推導（沒有 `frame` 是最上層，它一定有權限，沒有東西可設；同站的 iframe 也一定有，設了只改 `query()` 的回答），改為非 `"granted"` 時立即撤銷存活分頁授權；其他的是當前 session／`frame` 的 origin 的，只在記憶體裡。`reset: true` 全部恢復原狀，連同持久化與存活分頁的 Storage Access 授權 |

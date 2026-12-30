@@ -1,8 +1,8 @@
 # RFC 0287：介面的動畫
 
 - 開始日期：2026-12-30
-- 狀態：📝 草稿
-- 細節：`details.md`
+- 狀態：🚧 已排程：2026-12-31（第 1 段做完）
+- 細節：`details.md`；進度：`progress.md`
 
 ## 摘要
 
@@ -53,7 +53,7 @@
 ```rust
 pub struct SidebarTab {
     /// How much of the close button shows: 1 while it can be pressed.
-    close_opacity: Animated<f32>,
+    close_opacity: Animated,
     // …
 }
 
@@ -62,13 +62,13 @@ fn on_hover(&mut self, ctx: &mut EventCtx<'_, BrowserUi>, hovered: bool) {
     if self.has_close() {
         self.close_opacity.snap_to(1.0);
     } else {
-        ctx.animate(&mut self.close_opacity, 0.0, Motion::FADE);
+        ctx.animate(&mut self.close_opacity, 0.0, motion::FADE);
     }
     ctx.request_paint();
 }
 
 fn on_animation_frame(&mut self, ctx: &mut EventCtx<'_, BrowserUi>, step: AnimationStep) {
-    if self.close_opacity.advance(step) {
+    if ctx.advance(&mut self.close_opacity, step) {
         ctx.request_paint();
     }
 }
@@ -80,27 +80,27 @@ fn on_animation_frame(&mut self, ctx: &mut EventCtx<'_, BrowserUi>, step: Animat
 
 `ui` 多一個模組 `animation`：
 
-- `Animated<T>`（`f32`、`PointF`）：現在的值、目標、速度、用哪一種動作。
-- `set_target` 只換目標，值和速度留著，所以中途改變主意不會跳。`snap_to` 直接到位。
-- `advance(step)` 往前走一格，回傳有沒有變；到了就停在目標上。
+- `Animated`：一個數字的現在的值、目標、速度、用哪一種動作。兩個方向都會動的用兩個，因為彈簧的每個方向本來就各算各的。
+- `ctx.animate(值, 目標, 動作)` 只換目標，值和速度留著，所以中途改變主意不會跳。`snap_to` 直接到位。
+- `ctx.advance(值, step)` 往前走一格，回傳有沒有變；到了就停在目標上。兩者都經過 `EventCtx`，樹才知道還有誰在動、要不要下一格。
 - 走法是**臨界阻尼的彈簧**（「已決定的事項」第 1 條），只有一個參數：時間長度；公式在 `details.md` 的「彈簧」。它直接算出某個時刻的位置，不是一格一格累加，所以 60 和 120 Hz 走的路一樣，掉了一格也不會走偏。
 
-動作的名字和時間是 app 的，放在 `shell` 的主題旁邊，`ui` 不知道分頁是什麼：
+動作分兩種：`Motion::moves`（位置和大小）和 `Motion::fades`（透明度），「減少動態效果」只留後者。名字和時間是 app 的，放在 `shell` 的主題旁邊（`theme::motion`），`ui` 不知道分頁是什麼；用到的那一段才加進去：
 
 | 動作 | 時間長度 | 用在哪裡 |
 | --- | --- | --- |
-| `Motion::TAB` | 210 ms | 分頁的位置和寬度、側邊欄裡列的位置 |
-| `Motion::SIDEBAR` | 350 ms | 側邊欄浮出、收回、收合、展開 |
-| `Motion::FADE` | 200 ms | 氣泡淡入淡出、側邊欄新的列淡入、`×` 淡出 |
+| `motion::TAB` | 210 ms | 分頁的位置和寬度、側邊欄裡列的位置 |
+| `motion::SIDEBAR` | 350 ms | 側邊欄浮出、收回、收合、展開 |
+| `motion::FADE` | 200 ms | 氣泡淡入淡出、側邊欄新的列淡入、`×` 淡出 |
 
 數字是從 Safari 的錄影量的，這三種都不彈（`details.md` 的「Safari 的數字」）。
 
 ### 時鐘：跟著 Viz 的 `BeginFrame`
 
-UI 現在就收得到 `BeginFrame`（`BROWSER_FRAME_SINK`，拉視窗時用），只差兩件事：
+UI 收得到 `BeginFrame`（`BROWSER_FRAME_SINK`，拉視窗時也用它）：
 
-- **時間**：`BrowserView` 收到時把 `BeginFrameArgs` 丟掉了，只留下「有一格」。`UiFrameSinkEvent::BeginFrame` 要帶著它。一格走多少用前後兩個 `frame_time` 相減；第一格用 `interval_ms`，所以當下就開始動。
-- **要不要**：`wants_ui_begin_frame` 多看一項：樹裡有沒有動畫在跑。沒有就不要，回到 0% CPU。
+- **時間**：`UiFrameSinkEvent::BeginFrame` 帶著 `BeginFrameArgs`。一格走多少用前後兩個 `frame_time` 相減；第一格用 `interval_ms`，所以當下就開始動。
+- **要不要**：`wants_ui_begin_frame` 也看樹裡有沒有動畫在跑。沒有就不要，回到 0% CPU。
 
 `frame_time` 倒退時（GPU process 重開，時鐘換了）當成走了零。隔了很久才來一格時（視窗被遮住）直接走到那個時刻，多半就是結尾。
 
@@ -169,9 +169,9 @@ UI 現在就收得到 `BeginFrame`（`BROWSER_FRAME_SINK`，拉視窗時用）�
 | 減少 | 系統設定了「減少動態效果」 | 不移動、不改大小，只留淡入淡出 |
 | 沒有 | 自動化的 pipe、headless、情境、測試 | 一格到位，和現在一樣 |
 
-系統的設定在開視窗和視窗拿到焦點時讀：macOS 是 `NSWorkspace` 的 `accessibilityDisplayShouldReduceMotion`，Windows 是 `SPI_GETCLIENTAREAANIMATION`（要 `unsafe`，放 `viz_platform`），Linux 是桌面的設定（怎麼讀第 1 段時查）。Chromium 在這個設定下連淡入淡出都拿掉。
+系統的設定在開視窗和視窗拿到焦點時讀：macOS 是 `NSWorkspace` 的 `accessibilityDisplayShouldReduceMotion`，Windows 是 `SPI_GETCLIENTAREAANIMATION`（要 `unsafe`，放 `viz_platform`），Linux 是問桌面的 portal（D-Bus，`details.md` 的「Linux 的減少動態效果」），在另一條 thread 上問，因為桌面可能很久才回答。Chromium 在這個設定下連淡入淡出都拿掉。
 
-自動化一律沒有動畫，所以現有的情境、WPT 和截圖都不變。情境的視窗設定多一個選項打開它，給測動畫的那幾份用。
+自動化一律沒有動畫，所以現有的情境、WPT 和截圖都不變。情境的視窗設定 `ui-animations=on`（pipe 的 `Machopo.setUiAnimations`）打開它，給測動畫的那幾份用。
 
 ### 測試
 
@@ -236,8 +236,6 @@ UI 現在就收得到 `BeginFrame`（`BROWSER_FRAME_SINK`，拉視窗時用）�
 3. **滑鼠移上去時底色馬上變，只有側邊欄分頁的 `×` 淡出**（2026-12-30）：照 Safari，錄影裡按鈕和分頁都是一格就亮、一格就暗。反應最快，要改的也只有一個 view。不選淡入淡出（Chromium，200 到 250 ms）：不像 Safari，滑鼠掃過一排按鈕時會拖著殘影。不選馬上亮、慢慢暗：Safari 和 Chromium 都不是這樣。
 
 ## 待決定
-
-第 1 段沒有要決定的事了。
 
 第 2 段開始前：
 

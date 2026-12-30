@@ -30,8 +30,8 @@ use gfx::{PointF, RectF, Size};
 use protocol::automation::{
     self, Bounds, CaptureResult, CaptureWindow, Command as AutomationCommand, DialogResult, Error,
     FindElements, Message, Method, Navigate, QueryElement, QueryResult, RegisterApplication,
-    SetBlockPopups, SetJavaScriptDialogs, SetStorageAccessPrompts, SetWindowBounds, ShownDialog,
-    SwitchToFrame, WindowInput,
+    SetBlockPopups, SetJavaScriptDialogs, SetStorageAccessPrompts, SetUiAnimations,
+    SetWindowBounds, ShownDialog, SwitchToFrame, WindowInput,
 };
 use protocol::viz::CopyOutputResult;
 use protocol::webdriver::ELEMENT_KEY;
@@ -180,6 +180,9 @@ pub struct Context {
     /// (`Machopo.setJavaScriptDialogs`), set before stepping (`None` leaves
     /// automation's default: each is canceled at once).
     pub javascript_dialogs: Option<bool>,
+    /// Whether the window's own UI is animated (`Machopo.setUiAnimations`),
+    /// set before stepping (`None` leaves automation's default: it isn't).
+    pub ui_animations: Option<bool>,
 }
 
 /// The scenario's half: runs `steps`, through `client`. Blocks until done.
@@ -215,6 +218,14 @@ pub fn run(steps: &[Step], context: &Context, client: &Client) -> Result<(), Fai
             .call(
                 Method::MachopoSetJavaScriptDialogs(SetJavaScriptDialogs { enabled }),
                 "the window didn't apply javascript-dialogs",
+            )
+            .map_err(|message| Failure { line: 0, message })?;
+    }
+    if let Some(enabled) = context.ui_animations {
+        runner
+            .call(
+                Method::MachopoSetUiAnimations(SetUiAnimations { enabled }),
+                "the window didn't apply ui-animations",
             )
             .map_err(|message| Failure { line: 0, message })?;
     }
@@ -1547,7 +1558,8 @@ mod tests {
                     let result = match command.method {
                         Method::MachopoSetBlockPopups(_)
                         | Method::MachopoSetStorageAccessPrompts(_)
-                        | Method::MachopoSetJavaScriptDialogs(_) => Ok(json!({})),
+                        | Method::MachopoSetJavaScriptDialogs(_)
+                        | Method::MachopoSetUiAnimations(_) => Ok(json!({})),
                         Method::MachopoGetTitle => Ok(json!({ "title": "done" })),
                         other => panic!("unexpected method: {other:?}"),
                     };
@@ -1597,6 +1609,16 @@ mod tests {
                 }),
                 [
                     Method::MachopoSetJavaScriptDialogs(SetJavaScriptDialogs { enabled }),
+                    Method::MachopoGetTitle,
+                ]
+            );
+            assert_eq!(
+                run_in(Context {
+                    ui_animations: Some(enabled),
+                    ..Context::default()
+                }),
+                [
+                    Method::MachopoSetUiAnimations(SetUiAnimations { enabled }),
                     Method::MachopoGetTitle,
                 ]
             );
