@@ -1,0 +1,173 @@
+# The programs that open other URLs on Linux (step 4b). Only on Linux, with
+# xdg-utils installed: without them the test that asks has none to ask.
+test = ["cargo", "test", "-q", "-p", "shell", "--lib", "--", "desktop_entry", "external_protocols"]
+timeout = 300
+
+[[mutant]]
+name = "an id is a path"
+file = "crates/shell/src/desktop_entry.rs"
+from = '''        if Path::new(id).file_name()? != id {
+            return None;
+        }
+'''
+to = ''
+
+[[mutant]]
+name = "an id's folder isn't looked in"
+file = "crates/shell/src/desktop_entry.rs"
+from = '''read(id).or_else(|| read(&in_folder))'''
+to = '''read(id).or_else(|| in_folder.is_empty().then(Vec::new))'''
+
+[[mutant]]
+name = "every dash of an id is a folder's"
+file = "crates/shell/src/desktop_entry.rs"
+from = '''id.replacen('-', "/", 1)'''
+to = '''id.replace('-', "/")'''
+
+[[mutant]]
+name = "a program its user took away is there"
+file = "crates/shell/src/desktop_entry.rs"
+from = '''(entry.value("Hidden").as_deref() != Some("true")).then_some(entry)'''
+to = '''Some(entry)'''
+
+[[mutant]]
+name = "a name is the untranslated one"
+file = "crates/shell/src/desktop_entry.rs"
+from = '''self.value(&format!("Name[{language}]"))'''
+to = '''self.value(&format!("Name[{language}"))'''
+
+[[mutant]]
+name = "a name may be empty"
+file = "crates/shell/src/desktop_entry.rs"
+from = '''
+            .filter(|name| !name.is_empty())'''
+to = ''
+
+[[mutant]]
+name = "another group's name is the program's"
+file = "crates/shell/src/desktop_entry.rs"
+from = '''        lines.find(|line| *line == "[Desktop Entry]")?;
+'''
+to = ''
+
+[[mutant]]
+name = "what else a program does has its name"
+file = "crates/shell/src/desktop_entry.rs"
+from = '''.take_while(|line| !line.starts_with('['))'''
+to = '''.take_while(|_| true)'''
+
+[[mutant]]
+name = "spaces are of a key"
+file = "crates/shell/src/desktop_entry.rs"
+from = '''of.trim_end() == key'''
+to = '''*of == key'''
+
+[[mutant]]
+name = "spaces are of a value"
+file = "crates/shell/src/desktop_entry.rs"
+from = '''unescaped(value.trim_start())'''
+to = '''unescaped(value)'''
+
+[[mutant]]
+name = "an escaped space is an s"
+file = "crates/shell/src/desktop_entry.rs"
+from = '''                Some('s') => ' ',
+'''
+to = ''
+
+[[mutant]]
+name = "a last backslash is gone"
+file = "crates/shell/src/desktop_entry.rs"
+from = '''                None => char,
+'''
+to = '''                None => continue,
+'''
+
+[[mutant]]
+name = "a variable that is empty is set"
+file = "crates/shell/src/desktop_entry.rs"
+from = '''var(name).filter(|value| !value.is_empty())'''
+to = '''var(name)'''
+
+[[mutant]]
+name = "the system's programs come before the user's"
+file = "crates/shell/src/desktop_entry.rs"
+from = '''home.into_iter().chain(system)'''
+to = '''system.into_iter().chain(home)'''
+
+[[mutant]]
+name = "a folder may be relative"
+file = "crates/shell/src/desktop_entry.rs"
+from = '''dirs.filter(|dir| dir.is_absolute()).collect()'''
+to = '''dirs.collect()'''
+
+[[mutant]]
+name = "LANG counts before LC_ALL"
+file = "crates/shell/src/desktop_entry.rs"
+from = '''["LC_ALL", "LC_MESSAGES", "LANG"]'''
+to = '''["LANG", "LC_MESSAGES", "LC_ALL"]'''
+
+[[mutant]]
+name = "a locale that is empty is set"
+file = "crates/shell/src/desktop_entry.rs"
+from = '''        .find(|locale| !locale.is_empty())
+'''
+to = '''        .next()
+'''
+
+[[mutant]]
+name = "C is a language"
+file = "crates/shell/src/desktop_entry.rs"
+from = '''"" | "C" | "POSIX"'''
+to = '''"" | "POSIX"'''
+
+[[mutant]]
+name = "a language's modifier is not looked for"
+file = "crates/shell/src/desktop_entry.rs"
+from = '''        languages.extend(modifier.map(|modifier| format!("{of}@{modifier}")));
+'''
+to = '''        let _ = modifier;
+'''
+
+[[mutant]]
+name = "a language is twice in the list"
+file = "crates/shell/src/desktop_entry.rs"
+from = '''    languages.dedup();
+'''
+to = ''
+
+[[mutant]]
+name = "a program is looked for by the whole URL"
+file = "crates/shell/src/external_protocols.rs"
+from = '''    let (scheme, _) = url.split_once(':')?;
+    let of'''
+to = '''    let scheme = url;
+    let of'''
+
+[[mutant]]
+name = "what xdg-mime says has its line's end"
+file = "crates/shell/src/external_protocols.rs"
+from = '''std::str::from_utf8(&said).ok()?.trim(),'''
+to = '''std::str::from_utf8(&said).ok()?,'''
+
+[[mutant]]
+name = "a program without a name is none"
+file = "crates/shell/src/external_protocols.rs"
+from = '''    Some(name.unwrap_or_else(|| scheme.to_owned()))'''
+to = '''    name'''
+
+[[mutant]]
+name = "a program that isn't there anymore is one"
+file = "crates/shell/src/external_protocols.rs"
+from = '''        &desktop_entry::data_dirs(&var),
+    )?;
+    let name = entry.name(&desktop_entry::languages(&var));'''
+to = '''        &desktop_entry::data_dirs(&var),
+    );
+    let name = entry.and_then(|entry| entry.name(&desktop_entry::languages(&var)));'''
+
+[[mutant]]
+name = "a name is in no language"
+file = "crates/shell/src/external_protocols.rs"
+from = '''entry.name(&desktop_entry::languages(&var))'''
+to = '''entry.name(&[])'''

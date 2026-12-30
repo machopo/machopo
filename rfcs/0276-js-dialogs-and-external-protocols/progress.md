@@ -16,17 +16,7 @@
 | 3b. 記住和收回 | ✅ | 2026-12-28 |
 | 3c. 開新視窗和轉址 | ✅ | 2026-12-28 |
 | 4a. 外部網址的 Windows | ✅ | 2026-12-28 |
-| 4b. 外部網址的 Linux | | |
-
-## 4b 怎麼接手（Linux 的實機）
-
-macOS 和 Windows 都做完了。Linux 現在當成沒有程式認得，只寫 console。
-
-- **要寫的只有一處**：`crates/shell/src/external_protocols.rs` 的 `SystemApplications`，不是 macOS 也不是 Windows 的那一份（`application_name` 查名稱，`open` 開程式）。兩個都在自己的 thread 上呼叫，可以等別的程式。檢查、卡片、記住和收回、新分頁、轉址都和平台無關。
-- **開程式的方法已經決定**（決定 7）：跑 `xdg-open`。
-- **先做決定 9，再寫程式**：在實機上試怎麼查程式的名稱，列出選項和建議，確認之後記進 `README.md`。Chromium 的做法在 `details.md` 的「交給系統的比較」。
-- **測試不會真的開程式**，所以最後要手動試，步驟照「做過的檢查」最後兩節的表。`about:demo` 的 `facetime:` 和 `ms-settings:` 在 Linux 沒有程式，要用那台機器上有的 scheme。
-- **做完要跟著改的**：`docs/limitations.md` 說 Linux 不會開程式的那一條、`docs/architecture.md` 和 `crates/shell/README.md` 說 Linux 還沒有的地方、`docs/test-gaps.md` 裡 `SystemApplications::open` 那一列、`about:demo` 說 Linux 還不找程式的那一句。
+| 4b. 外部網址的 Linux | 寫好了，剩手動試 | |
 
 ## 驗收
 
@@ -54,7 +44,7 @@ macOS 和 Windows 都做完了。Linux 現在當成沒有程式認得，只寫 c
 | 情境的 `wait-dialog`、`click-dialog`（按鈕和勾選框） | `cargo test -p shell --lib -- automation:: scenario::`；`cargo test -p shell --test it javascript_dialogs::the_dialog_shown` |
 | 外部網址的檢查：擋單、CSP、sandbox、防洪、有沒有程式、一次一張卡片，和 console 的文字 | `cargo test -p browser --lib external_protocol`；`cargo test -p browser --test it external_protocols` |
 | 詢問的卡片：寫什麼、預設是 Cancel、剛出現時不收點擊、和網頁自己的對話框誰在上面、每個分頁各自的 | `cargo test -p shell --lib -- dialog input_event`；`cargo test -p shell --test it browser_view::` |
-| macOS 查得到程式的名稱；自動化的分頁不會碰到系統 | `cargo test -p shell --lib -- external_protocols browser_window` |
+| 三個平台查得到程式的名稱（只問不開）；自動化的分頁不會碰到系統 | `cargo test -p shell --lib -- external_protocols desktop_entry browser_window` |
 | 使用者看到的整條路：連結、`mailto:`、連續好幾個、別的網站的 iframe、切分頁、換頁、側邊欄、本機的檔案 | `python3 scripts/test.py scenarios external-protocols`；加 `--window` 是真的視窗 |
 | 記住和收回：誰能記、只有按了開啟才記、寫進磁碟再讀回來、這一頁列出哪些 | `cargo test -p browser --lib external_protocol`；`cargo test -p browser --test it external_protocols` |
 | 三個氣泡共用的外框、位置、圖示按鈕；外部程式的圖示和氣泡 | `cargo test -p shell --lib bubble`；`cargo test -p shell --test it browser_view::` |
@@ -268,6 +258,14 @@ macOS 和 Windows 都做完了。Linux 現在當成沒有程式認得，只寫 c
 - **WPT**：上一節的七個目錄加上 `css/css-cascade/`、`css/cssom/`，7,605 項，只有 `redirect-keepalive` 那一項不同（多過的）。wdspec 的四個目錄都過。
 - **`test.py boundary`**：84 個都和預期一樣，`--explore 20` 的 20 個新 seed 都過。
 - **沒有做的**：還是沒有在 macOS 上編過；CI 只跑 Linux。mutation test 沒有重跑，程式和上一次一樣。
+
+### 4b（2026-12-31，Fedora 45，GNOME）
+
+- **接上了**：查名稱（決定 9）和開程式（決定 7）在 `shell` 的 `external_protocols.rs`，讀 `.desktop` 檔的在新的 `desktop_entry.rs`。`about:demo` 多一個 Linux 有的 `help:` 連結。
+- **測試用自己做的程式和設定**：放在暫時的資料夾，讓 `xdg-mime` 只看那裡，不受那台電腦裝了什麼影響，也只問不開。沒有裝 xdg-utils 的電腦上只測「當成沒有程式」。
+- **和這台電腦真的有的比**：52 種 scheme，中文和英文各查一遍，和檔案裡寫的都一樣（比對用的測試沒有留下來）。
+- **弄壞程式**（`mutants-4b.toml`）：25 條都抓到。
+- **測試數字**：整個 workspace 12,030 個過，0 個失敗。clippy、`cargo fmt --check`、`sanity.py` 的八項、`protocol_overview.py --check` 過。
 
 ### 手動試：macOS 上真的把程式開起來（2026-12-28，Apple M4）
 

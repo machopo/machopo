@@ -239,6 +239,24 @@ Chromium 的勾選框原本不分網站，77 拿掉，之後改成照網站記�
 - **為什麼要先看 `URL Protocol`**：檔案的類別和 scheme 登記在同一個地方，`AssocQueryString` 不分。那台機器上有 753 個不是 scheme 的類別也查得到名稱，例如 `regfile` 是「登錄編輯程式」。Chromium 的 `IsValidCustomScheme` 擋的就是這個。
 - **`shlwapi.dll` 延遲載入**（`crates/shell/build.rs`）：只有 Browser 會叫它，renderer 不用帶著它。
 
+### Linux 上查名稱
+
+2026-12-31 在一台 Fedora 45（GNOME，xdg-utils 1.2.1）上，把設定檔裡提到的 50 種 scheme 加上 `slack` 和一個編的，共 52 種全部查過一遍，只查不開：
+
+| 方法 | 每次 | 誰這樣做 |
+| --- | --- | --- |
+| `xdg-mime query default x-scheme-handler/<scheme>` | 44 ms | Chromium，`xdg-settings` 不行時 |
+| `xdg-settings get default-url-scheme-handler <scheme>` | 48 ms | Chromium 先用這個 |
+| GIO（用 `gio mime` 指令試的） | 4 ms | Firefox，經過函式庫 |
+| 自己讀 `mimeapps.list` 和 `mimeinfo.cache` | 0.3 ms | 沒有找到 |
+
+- **問到的程式**：四種方法 52 種 scheme 的答案都一樣，43 種有程式。`mailto` 和 `tel` 在設定檔裡有提到，但沒有裝能開的程式。
+- **為什麼不先問 `xdg-settings`**：它在有的桌面上沒有做這一項（Chromium 的 `shell_integration_linux.cc` 舉 Xfce 和 Deepin），所以 Chromium 後面還要接 `xdg-mime`。只問 `xdg-mime` 就夠了。
+- **`xdg-mime` 只說 `.desktop` 檔的名字**，名稱要自己找到那個檔案來讀：先看使用者的資料夾再看系統的，照 `LC_ALL`、`LC_MESSAGES`、`LANG` 挑語言。寫完之後用中文和英文各查一遍，和檔案裡寫的都一樣。
+- **檔案不在了就當成沒有程式**，和 Windows 查不到名稱時一樣。Chromium 這時用「xdg-open」當名稱照樣問。
+- **`MM_NOTTTY=1`**：開程式時照 Chromium 設，告訴 `xdg-open` 後面沒有終端機。
+- **不能指定開起來的視窗跳到最前面**：Wayland 上要交一張憑證，說明使用者剛才在哪個視窗按了什麼，Chromium 有交。`winit` 0.30 拿到的憑證沒有附上那一次按下，GNOME 的合成器 Mutter 不認（`meta-wayland-activation.c` 的 `token_can_activate`），所以不做。
+
 ## 自動化
 
 Chromium 看兩件事：最上層的 target 有沒有開了 `Page` 的連線（`DevToolsJavaScriptDialogManager::HasEnabledPageHandlers`），和瀏覽器自己會不會顯示（`WebContentsDelegate::GetJavaScriptDialogManager`）。

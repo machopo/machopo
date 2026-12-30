@@ -378,13 +378,12 @@
          the clock stops, the address field and the other tabs work.</span></p>
       <p><a href="mailto:someone@example.com?subject=Hello from machopo">A mailto: link</a>
          starts a letter in the system's mail program; <a href="facetime:">a facetime:
-         one</a> (<a href="ms-settings:">an ms-settings: one</a> on Windows), as any other
-         program's, asks first, and <span class="button"
-         onclick="window.open(navigator.userAgent.includes('Windows') ? 'ms-settings:' : 'facetime:')">in a new tab</span> on that tab, which is gone
-         with the answer. The card of a site (this page is of none) has a checkbox to be
-         asked no more, which an icon in the address field takes back. Where no program
-         opens it, or machopo doesn't look for one yet (on Linux), only the
-         console says so.</p>
+         one</a> (<a href="ms-settings:">an ms-settings: one</a> on Windows, <a
+         href="help:">a help: one</a> on Linux), as any other program's, asks first, and
+         <span class="button" onclick="openElsewhere()">in a new tab</span> on that tab,
+         which is gone with the answer. The card of a site (this page is of none) has a
+         checkbox to be asked no more, which an icon in the address field takes back. Where
+         no program opens it, only the console says so.</p>
       <p>Type <code>about:gpulost</code> in the address field to lose the GPU device, as a
          driver reset would: the page and the toolbar are drawn again on a new one. With
          <code>--gpu-process</code>, <code>about:gpucrash</code> crashes the GPU process,
@@ -3534,6 +3533,12 @@
   function ask(question) {
     document.getElementById("ask-note").textContent =
       `Answered: ${JSON.stringify(question()) ?? "nothing to say"}.`;
+  }
+  // A URL that another program of this system opens, in a tab of its own.
+  function openElsewhere() {
+    const system = navigator.userAgent;
+    window.open(system.includes("Windows") ? "ms-settings:"
+      : system.includes("Linux") ? "help:" : "facetime:");
   }
   function busyWorker() {
     const note = document.getElementById("worker-note");

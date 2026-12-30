@@ -22,6 +22,8 @@ pub mod browser_window;
 pub mod bubble;
 mod card;
 pub mod chrome;
+#[cfg(not(any(target_os = "macos", windows)))]
+mod desktop_entry;
 pub mod devtools_http_handler;
 pub mod devtools_pipe_handler;
 pub mod dialog;
