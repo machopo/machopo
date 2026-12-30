@@ -69,6 +69,35 @@ fn red_blue(src: Option<RectF>, dst: RectF, filter: FilterQuality, alpha: u8) ->
     )
 }
 
+/// Part of an image is what its source rect covers, both ways, and where in
+/// a pixel it begins.
+#[test]
+fn part_of_an_image_begins_where_its_source_rect_does() {
+    let gray = |v: u8| [v, v, v, 255];
+    let pixels = (0..16).flat_map(|n| gray(n * 16)).collect();
+    let image = ImageData::decoded(Size::new(4, 4), pixels);
+    let list = list_of(vec![PaintOp::DrawImage {
+        image,
+        src: Some(RectF::new(1.25, 2.25, 2.0, 1.5)),
+        dst: RectF::new(0.0, 0.0, 8.0, 6.0),
+        filter: FilterQuality::None,
+        flags: None,
+    }]);
+    let params = PlaybackParams {
+        content_rect: RectF::new(0.0, 0.0, 8.0, 6.0),
+        contents_scale: Vector2dF::new(1.0, 1.0),
+        clear_color: Color::WHITE,
+    };
+    let drawn = crate::playback(&list, &params, &RasterCache::default());
+    for y in 0..6u32 {
+        for x in 0..8u32 {
+            let from = |at: u32, first: f32| (first + (at as f32 + 0.5) / 4.0) as u8;
+            let expected = gray((from(y, 2.25) * 4 + from(x, 1.25)) * 16);
+            assert_eq!(drawn.pixel(x, y), expected, "{x}, {y}");
+        }
+    }
+}
+
 /// A canvas's `drawImage`: its source rect never sampled past
 /// (strictly), its alpha, and each filter: the nearest pixel,
 /// bilinear, and cubic scaling up.
@@ -3670,19 +3699,9 @@ fn a_playback_tells_what_only_a_cpu_draws() {
         ]),
         none
     );
-
-    let images = CpuOnly {
-        images: true,
-        ..none
-    };
-    assert_eq!(cpu_only(vec![red(), picture()]), images);
+    assert_eq!(cpu_only(vec![red(), picture()]), none);
     let pattern = |gap: f32| image_shader(tile, gfx::SizeF::new(gap, gap), true);
-    assert_eq!(cpu_only(vec![shaded(pattern(0.0).into())]), images);
-    // Not an image: nothing is drawn.
-    assert_eq!(
-        cpu_only(vec![image(ImageData::new(&b"not an image"[..]))]),
-        none
-    );
+    assert_eq!(cpu_only(vec![shaded(pattern(0.0).into())]), none);
 
     let patterns = CpuOnly {
         patterns: true,
@@ -3767,7 +3786,7 @@ fn a_playback_tells_what_only_a_cpu_draws() {
         .into(),
     );
     assert_eq!(cpu_only(layer(filters, vec![red()])), none);
-    assert_eq!(cpu_only(layer(blur.clone(), vec![picture()])), images);
+    assert_eq!(cpu_only(layer(blur.clone(), vec![picture()])), none);
     // A layer in a clip outside the tile isn't drawn.
     let outside = PaintOp::ClipRect {
         rect: RectF::new(100.0, 100.0, 10.0, 10.0),

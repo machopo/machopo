@@ -20,7 +20,7 @@ use protocol::gpu_raster::{
 };
 use protocol::viz::{FrameSinkId, MAX_TEXTURE_SIZE, NoRegion};
 use protocol::{BoundedVec, RegionBuffer, SharedBufferWriter};
-use raster::{CpuOnly, GpuRasterLimits, NotRecorded, RasterCache, TileRecorder};
+use raster::{CpuOnly, GpuRasterLimits, NotRecorded, PlaybackOptions, RasterCache, TileRecorder};
 
 use crate::SharedImages;
 use crate::layer_tree_host_impl::{RasterJob, Rastered};
@@ -47,6 +47,9 @@ const LIMITS: GpuRasterLimits = GpuRasterLimits {
     layer_side: LAYER_SIDE,
     batch_commands: MAX_BATCH_COMMANDS,
     batch_bytes: MAX_BATCH_BYTES,
+    // It keeps none: the tiles that have some are drawn here.
+    image_bytes: 0,
+    images: 0,
 };
 
 /// A renderer process's way to the GPU process that draws its tiles.
@@ -217,9 +220,12 @@ impl GpuRaster {
             recorder: TileRecorder::new(&LIMITS),
             first: true,
         });
-        recording
-            .recorder
-            .record(target, &job.list, &job.ops, &job.params, cache)
+        let options = PlaybackOptions::default();
+        let recorded =
+            recording
+                .recorder
+                .record(target, &job.list, &job.ops, &job.params, cache, options);
+        recorded.map(|_| ())
     }
 
     /// Sends what was recorded since the last batch: `recorded`'s tiles are

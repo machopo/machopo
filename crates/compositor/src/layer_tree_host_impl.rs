@@ -228,11 +228,9 @@ pub(crate) struct TilesPrepared {
     /// Left out for the tile memory: let go, or not rastered.
     pub(crate) over_budget: usize,
     /// Of those rastered, what a renderer that fills on the GPU could have
-    /// drawn, and what kept the others from it (a tile can have several).
+    /// drawn.
     pub(crate) gpu: usize,
-    /// Those only their images kept from it.
-    pub(crate) gpu_but_images: usize,
-    pub(crate) images: usize,
+    /// Those with a pattern that only a CPU draws.
     pub(crate) patterns: usize,
     /// Of those rastered, those that the GPU process draws.
     pub(crate) on_gpu: usize,
@@ -246,15 +244,6 @@ impl TilesPrepared {
             }
         };
         one(&mut self.gpu, !cpu_only.any());
-        let but_images = raster::CpuOnly {
-            images: false,
-            ..cpu_only
-        };
-        one(
-            &mut self.gpu_but_images,
-            cpu_only.images && !but_images.any(),
-        );
-        one(&mut self.images, cpu_only.images);
         one(&mut self.patterns, cpu_only.patterns);
     }
 }
@@ -3480,8 +3469,6 @@ impl LayerTreeHostImpl {
                 kept = prepared.kept,
                 over_budget = prepared.over_budget,
                 gpu = prepared.gpu,
-                gpu_but_images = prepared.gpu_but_images,
-                images = prepared.images,
                 patterns = prepared.patterns,
                 on_gpu = prepared.on_gpu,
                 "prepared tiles"
@@ -6745,8 +6732,7 @@ mod tests {
         );
         let prepared = host.host_impl().tiles_prepared();
         assert_eq!((prepared.rastered, prepared.solid), (4, 0));
-        assert_eq!((prepared.gpu, prepared.gpu_but_images), (1, 1));
-        assert_eq!((prepared.images, prepared.patterns), (2, 2));
+        assert_eq!((prepared.gpu, prepared.patterns), (2, 2));
     }
 
     /// A tile whose ops tell its color isn't rastered: one no op draws in

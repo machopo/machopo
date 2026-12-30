@@ -28,6 +28,7 @@ mod animation;
 mod context;
 mod encode;
 mod gpu;
+mod gpu_images;
 mod image_decode;
 mod vello_backend;
 
@@ -321,6 +322,7 @@ impl std::fmt::Debug for RasterCache {
 pub use animation::{AnimationInfo, RepetitionCount, decode_frame_rgba8, image_animation_info};
 pub use encode::{encode_jpeg, encode_png, encode_webp};
 pub use gpu::{GpuRasterLimits, NotRecorded, TileRecorder};
+pub use gpu_images::{ImageChanges, NewImage};
 pub use image_decode::{ResizeFilter, decode_rgba8, image_size, resize_rgba8};
 
 /// A CPU bitmap, RGBA8 premultiplied, `stride == width * 4`.
@@ -380,13 +382,10 @@ pub struct PlaybackParams {
     pub clear_color: Color,
 }
 
-/// What of a playback only a CPU draws: images don't go to the GPU process
-/// yet. Told by what was drawn, not by the ops: an image that isn't one, or
-/// one in a clip outside the tile, isn't counted.
+/// What of a playback only a CPU draws. Told by what was drawn, not by the
+/// ops: a pattern in a clip outside the tile isn't counted.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct CpuOnly {
-    /// An image, or a pattern of one.
-    pub images: bool,
     /// A pattern of a record, or with gaps between its tiles: drawn into a
     /// picture first.
     pub patterns: bool,
@@ -398,7 +397,7 @@ pub struct CpuOnly {
 impl CpuOnly {
     /// Whether anything is.
     pub fn any(&self) -> bool {
-        self.images || self.patterns || self.blend_modes
+        self.patterns || self.blend_modes
     }
 }
 

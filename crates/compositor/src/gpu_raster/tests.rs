@@ -268,7 +268,14 @@ fn recorded(recorder: &mut TileRecorder, jobs: &[&RasterJob]) -> Vec<u32> {
     let cache = RasterCache::default();
     for (target, job) in (0..).zip(jobs) {
         recorder
-            .record(target, &job.list, &job.ops, &job.params, &cache)
+            .record(
+                target,
+                &job.list,
+                &job.ops,
+                &job.params,
+                &cache,
+                PlaybackOptions::default(),
+            )
             .unwrap();
     }
     let mut words = Vec::new();

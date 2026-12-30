@@ -1,6 +1,6 @@
 # raster 的函式庫缺什麼
 
-`raster` 用 vello_cpu（我們的 fork，https://github.com/wusyong/vello 的 `machopo` 分支，緊跟上游的 main）把 display list 畫成像素；同一份 playback 也能把它算成給 GPU 的形狀（同一個 fork 的 `vello_gpu`，`gpu.rs` 的 `TileRecorder`；還沒有接上，tile 都由 CPU 畫）。這份列出 Vello（和它底下的 kurbo、glifo）沒有、做得不一樣或做錯，而 machopo 的 display list 用得到的每一項：補在 playback 裡、使用者看不出來的也列。只放**目前仍然成立**的：上游補上、machopo 拿掉補的程式時，刪掉那一列。使用者看得到的結果在 `docs/limitations.md` 的「Paint 和 raster」各有一句，指回這裡。
+`raster` 用 vello_cpu（我們的 fork，https://github.com/wusyong/vello 的 `machopo` 分支，緊跟上游的 main）把 display list 畫成像素；同一份 playback 也能把它算成給 GPU 的形狀（同一個 fork 的 `vello_gpu`，`gpu.rs` 的 `TileRecorder`；預設不用，tile 都由 CPU 畫）。這份列出 Vello（和它底下的 kurbo、glifo）沒有、做得不一樣或做錯，而 machopo 的 display list 用得到的每一項：補在 playback 裡、使用者看不出來的也列。只放**目前仍然成立**的：上游補上、machopo 拿掉補的程式時，刪掉那一列。使用者看得到的結果在 `docs/limitations.md` 的「Paint 和 raster」各有一句，指回這裡。
 
 規則：
 

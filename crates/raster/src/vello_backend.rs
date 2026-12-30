@@ -41,6 +41,7 @@ use vello_cpu::{
     Layer, Paint, PaintRef, PixelMetadata, Pixmap, PixmapMut, RasterizerSettings, RenderContext,
     ResetOptions, Resources, StrokeDraw, TargetInit,
 };
+use vello_gpu::{RectU16, TextureId, TextureRegion};
 
 use crate::animation::AnimState;
 use crate::context::Context;
@@ -128,7 +129,7 @@ struct Decoded {
 
 /// A side of `side` pixels at `level`: halved that many times, rounded
 /// up (cc's `MipMapUtil::GetSizeForLevel`).
-fn level_side(side: u16, level: u32) -> u16 {
+pub(crate) fn level_side(side: u16, level: u32) -> u16 {
     let rounding = 1u32
         .checked_shl(level)
         .map_or(u32::MAX, |one| one.saturating_sub(1));
@@ -137,6 +138,13 @@ fn level_side(side: u16, level: u32) -> u16 {
         .checked_shr(level)
         .unwrap_or(0);
     saturated_cast::<u16, _>(side.max(1))
+}
+
+/// What an image of `size` takes, four bytes a pixel.
+pub(crate) fn image_bytes(size: (u16, u16)) -> usize {
+    usize::from(size.0)
+        .saturating_mul(usize::from(size.1))
+        .saturating_mul(4)
 }
 
 /// The level an image of `size` is drawn from to be `target` pixels: the
@@ -182,7 +190,7 @@ fn coverage(from: u16, to: u16) -> Vec<(usize, Vec<f32>)> {
 
 /// Resolves a [`MipmapTarget`] against an image's decoded `(width, height)`
 /// into the mipmap level (`0` = base image).
-fn level_for_target(size: (u16, u16), target: MipmapTarget) -> u32 {
+pub(crate) fn level_for_target(size: (u16, u16), target: MipmapTarget) -> u32 {
     match target {
         MipmapTarget::BaseOnly => 0,
         MipmapTarget::TargetPixels(tw, th) => level_for(size, (tw.max(1), th.max(1))),
@@ -194,7 +202,11 @@ fn level_for_target(size: (u16, u16), target: MipmapTarget) -> u32 {
     }
 }
 
-/// Computes the [`MipmapTarget`] for a `PaintOp::DrawImage` under `transform`.
+/// Computes the [`MipmapTarget`] for a `PaintOp::DrawImage` under `transform`:
+/// the image, or what of it is the level that size takes if `filter` has one
+/// (cc's decode cache scales an image to its level and draws that with
+/// `kLow`). A canvas's images (`Low`) are sampled as they are, and so is one
+/// whose pixels are to show (`None`).
 fn draw_image_mipmap_target(
     transform: Affine,
     src: Option<RectF>,
@@ -386,20 +398,20 @@ impl VelloCache {
         slot: &ImageSlot,
         image: &Arc<Pixmap>,
         level: u32,
-    ) -> Option<(Arc<Pixmap>, (f64, f64))> {
-        let size = (image.width(), image.height());
+    ) -> Option<Arc<Pixmap>> {
         let made = level
             .checked_sub(1)
             .and_then(|index| slot.levels.get(usize::try_from(index).ok()?))?;
-        let (width, height) = (level_side(size.0, level), level_side(size.1, level));
+        let (width, height) = (
+            level_side(image.width(), level),
+            level_side(image.height(), level),
+        );
         let mut newly_allocated = false;
         let small = made
             .get_or_init(|| {
                 newly_allocated = true;
                 let pixmap = Arc::new(shrunk(image, width, height));
-                let level_bytes = usize::from(width)
-                    .saturating_mul(usize::from(height))
-                    .saturating_mul(4);
+                let level_bytes = image_bytes((width, height));
                 #[expect(
                     clippy::disallowed_methods,
                     reason = "per-slot mipmap byte total: a single image's mipmaps stay well below usize::MAX"
@@ -411,11 +423,7 @@ impl VelloCache {
         if newly_allocated {
             self.sync_charge_and_evict(key, slot);
         }
-        let ratio = (
-            f64::from(width) / f64::from(size.0),
-            f64::from(height) / f64::from(size.1),
-        );
-        Some((small, ratio))
+        Some(small)
     }
 
     /// Returns `true` if `data` and any mipmap level required by `target` are
@@ -465,36 +473,15 @@ impl VelloCache {
         }
     }
 
-    /// `data`'s pixels to draw it from with `filter`, `scale` device
-    /// pixels to each of its own: the image, or what of it is the level
-    /// that size takes if `filter` has one (cc's decode cache scales an
-    /// image to its level and draws that with `kLow`); and how many of
-    /// its pixels are one of the image's, each way.
-    fn image_at(
-        &self,
-        data: &ImageData,
-        filter: FilterQuality,
-        scale: (f64, f64),
-    ) -> Option<(Arc<Pixmap>, (f64, f64))> {
+    /// `data`'s pixels at `level`.
+    fn image_at(&self, data: &ImageData, level: u32) -> Option<Arc<Pixmap>> {
         let (slot, image) = self.decoded(data)?;
-        let size = (image.width(), image.height());
-        // A canvas's images (`Low`) are sampled as they are, and so is
-        // one whose pixels are to show (`None`).
-        let level = match filter {
-            FilterQuality::None | FilterQuality::Low => 0,
-            FilterQuality::Medium | FilterQuality::High => {
-                let target = |side: u16, scale: f64| {
-                    clamp_round::<u16>(f64::from(side) * scale.abs()).max(1)
-                };
-                level_for(size, (target(size.0, scale.0), target(size.1, scale.1)))
-            }
-        };
         if level == 0 {
-            return Some((image, (1.0, 1.0)));
+            return Some(image);
         }
         Some(
             self.ensure_level((data.id, data.frame_index), &slot, &image, level)
-                .unwrap_or((image, (1.0, 1.0))),
+                .unwrap_or(image),
         )
     }
 
@@ -683,9 +670,7 @@ impl VelloCache {
                 let width = u16::try_from(size.width).ok()?;
                 let height = u16::try_from(size.height).ok()?;
                 let pixmap = Arc::new(premultiplied_pixmap(pixels, width, height));
-                let pixmap_bytes = usize::from(width)
-                    .saturating_mul(usize::from(height))
-                    .saturating_mul(4);
+                let pixmap_bytes = image_bytes((width, height));
                 #[expect(
                     clippy::disallowed_methods,
                     reason = "per-slot byte total initialized once: stays well below usize::MAX"
@@ -1438,40 +1423,79 @@ fn quality(filter: FilterQuality) -> ImageQuality {
     match filter {
         FilterQuality::None => ImageQuality::Low,
         // `Medium` is drawn from a smaller level of the image
-        // (`VelloCache::image_at`), and so is `High` made smaller.
+        // (`draw_image_mipmap_target`), and so is `High` made smaller.
         FilterQuality::Low | FilterQuality::Medium => ImageQuality::Medium,
         FilterQuality::High => ImageQuality::High,
     }
 }
 
-/// The pixels of `pixmap` that `src` covers (whole ones) as a pixmap of
-/// their own, and `src` in it; `None` if it covers none.
-fn cropped(pixmap: &Arc<Pixmap>, src: RectF) -> Option<(Arc<Pixmap>, RectF)> {
-    let (width, height) = (u32::from(pixmap.width()), u32::from(pixmap.height()));
-    let x0 = base::numerics::clamp_floor::<u32>(src.x).min(width);
-    let y0 = base::numerics::clamp_floor::<u32>(src.y).min(height);
-    let x1 = clamp_ceil::<u32>(src.x + src.width).min(width);
-    let y1 = clamp_ceil::<u32>(src.y + src.height).min(height);
-    if x0 >= x1 || y0 >= y1 {
-        return None;
+/// What an image is drawn from: one of its levels, here or on the GPU.
+enum Level {
+    Here(Arc<Pixmap>),
+    OnGpu(TextureId, (u16, u16)),
+}
+
+impl Level {
+    fn size(&self) -> (u16, u16) {
+        match self {
+            Self::Here(pixmap) => (pixmap.width(), pixmap.height()),
+            Self::OnGpu(_, size) => *size,
+        }
     }
-    if (x0, y0, x1, y1) == (0, 0, width, height) {
-        return Some((pixmap.clone(), src));
+
+    fn whole(self) -> ImageSource {
+        match self {
+            Self::Here(pixmap) => ImageSource::Pixmap(pixmap),
+            Self::OnGpu(id, _) => ImageSource::external_texture(id, TextureRegion::Full, true),
+        }
     }
-    let data = pixmap.data_as_u8_slice();
-    let stride = width as usize * 4;
-    let mut out = Vec::with_capacity((x1 - x0) as usize * (y1 - y0) as usize * 4);
-    for y in y0..y1 {
-        let row = y as usize * stride;
-        out.extend_from_slice(&data[row + x0 as usize * 4..row + x1 as usize * 4]);
+
+    /// Those of its pixels that `src` covers (whole ones) as an image of
+    /// their own, and `src` in it; `None` if it covers none.
+    fn part(self, src: RectF) -> Option<(ImageSource, RectF)> {
+        let (width, height) = self.size();
+        let part = RectU16::new(
+            clamp_floor::<u16>(src.x).min(width),
+            clamp_floor::<u16>(src.y).min(height),
+            clamp_ceil::<u16>(src.x + src.width).min(width),
+            clamp_ceil::<u16>(src.y + src.height).min(height),
+        );
+        if part.is_empty() {
+            return None;
+        }
+        if part == RectU16::new(0, 0, width, height) {
+            return Some((self.whole(), src));
+        }
+        let within = RectF::new(
+            src.x - f32::from(part.x0),
+            src.y - f32::from(part.y0),
+            src.width,
+            src.height,
+        );
+        let source = match self {
+            Self::Here(pixmap) => ImageSource::Pixmap(Arc::new(cut_out(&pixmap, part))),
+            Self::OnGpu(id, _) => {
+                ImageSource::external_texture(id, TextureRegion::Rect(part), true)
+            }
+        };
+        Some((source, within))
     }
-    let cut = premultiplied_pixmap(
-        out,
-        saturated_cast::<u16, _>(x1 - x0),
-        saturated_cast::<u16, _>(y1 - y0),
-    );
-    let within = RectF::new(src.x - x0 as f32, src.y - y0 as f32, src.width, src.height);
-    Some((Arc::new(cut), within))
+}
+
+/// `part` of `pixmap`, which it is within.
+fn cut_out(pixmap: &Pixmap, part: RectU16) -> Pixmap {
+    let bytes = |pixels: u16| usize::from(pixels) * 4;
+    let (left, right) = (bytes(part.x0), bytes(part.x1));
+    let rows = pixmap
+        .data_as_u8_slice()
+        .chunks_exact(bytes(pixmap.width()))
+        .take(part.y1.into())
+        .skip(part.y0.into());
+    let mut out = Vec::with_capacity(image_bytes((part.width(), part.height())));
+    for row in rows {
+        out.extend_from_slice(&row[left..right]);
+    }
+    premultiplied_pixmap(out, part.width(), part.height())
 }
 
 /// `pixmap` as a paint, each pixel where it is (not smoothed, not repeated).
@@ -1748,6 +1772,48 @@ impl<'a, C: Context> Player<'a, C> {
         );
     }
 
+    /// Whether an image is left for later, being neither decoded nor on the
+    /// GPU: it is told of, and not drawn.
+    fn skips_image(&mut self, image: &ImageData, target: MipmapTarget) -> bool {
+        let skips = self.skip_uncached_images
+            && should_decode_async(image)
+            && !self.cache.is_image_ready(image, target)
+            && !C::textures(self.resources).is_some_and(|textures| textures.has(image, target));
+        if skips {
+            self.record_skipped_image(image, target);
+        }
+        skips
+    }
+
+    /// The size of `image`, decoded for it if it has to be; `None` if it
+    /// isn't one, or has no pixels.
+    fn image_size(&mut self, image: &ImageData) -> Option<(u16, u16)> {
+        let on_gpu = C::textures(self.resources).and_then(|textures| textures.whole(image));
+        let size = on_gpu.or_else(|| {
+            let whole = self.cache.image(image)?;
+            Some((whole.width(), whole.height()))
+        })?;
+        (size.0 > 0 && size.1 > 0).then_some(size)
+    }
+
+    /// The level of `image` (which is of `whole`) that `target` takes.
+    /// `None` if there is none; or no room for it on the GPU, and then the
+    /// playback stops.
+    fn image_level(
+        &mut self,
+        image: &ImageData,
+        whole: (u16, u16),
+        target: MipmapTarget,
+    ) -> Option<Level> {
+        let level = level_for_target(whole, target);
+        let pixels = || self.cache.image_at(image, level);
+        let Some(textures) = C::textures(self.resources) else {
+            return pixels().map(Level::Here);
+        };
+        let (id, size) = textures.texture(image, whole, level, pixels)?;
+        Some(Level::OnGpu(id, size))
+    }
+
     fn merge_skipped_images(&mut self, skipped: Vec<ImageDecodeRequest>) {
         for req in skipped {
             for target in req.targets {
@@ -1942,7 +2008,7 @@ impl<'a, C: Context> Player<'a, C> {
         let gaps = tiled.spacing.width != 0.0 || tiled.spacing.height != 0.0;
         let one = matches!(tiled.image, ShaderImage::Gradient(_))
             && !(gaps || tiled.repeat_x || tiled.repeat_y);
-        if !C::ALL && !one {
+        if !C::ALL && !one && (gaps || !matches!(tiled.image, ShaderImage::Image(_))) {
             self.cpu_only.patterns = true;
             return None;
         }
@@ -1950,27 +2016,18 @@ impl<'a, C: Context> Player<'a, C> {
             ShaderImage::Image(data) if !gaps => {
                 let target =
                     tiled_image_mipmap_target(self.transform, local, tiled.tile, tiled.filter);
-                if self.skip_uncached_images
-                    && should_decode_async(data)
-                    && !self.cache.is_image_ready(data, target)
-                {
-                    self.record_skipped_image(data, target);
+                if self.skips_image(data, target) {
                     return None;
                 }
-                let whole = self.cache.image(data)?;
-                self.cpu_only.images = true;
-                let seen = axis_scales(self.transform * local);
-                let seen = (
-                    seen.0 * f64::from(tiled.tile.width) / f64::from(whole.width()),
-                    seen.1 * f64::from(tiled.tile.height) / f64::from(whole.height()),
-                );
-                let (pixmap, _) = self.cache.image_at(data, tiled.filter, seen)?;
+                let whole = self.image_size(data)?;
+                let level = self.image_level(data, whole, target)?;
+                let (width, height) = level.size();
                 let scale = Affine::scale_non_uniform(
-                    f64::from(tiled.tile.width) / f64::from(pixmap.width()),
-                    f64::from(tiled.tile.height) / f64::from(pixmap.height()),
+                    f64::from(tiled.tile.width) / f64::from(width),
+                    f64::from(tiled.tile.height) / f64::from(height),
                 );
                 Paint::from(Image {
-                    image: ImageSource::Pixmap(pixmap),
+                    image: level.whole(),
                     sampler: ImageSampler {
                         x_extend: extend(tiled.repeat_x),
                         y_extend: extend(tiled.repeat_y),
@@ -1988,11 +2045,7 @@ impl<'a, C: Context> Player<'a, C> {
                 if let ShaderImage::Image(data) = image {
                     let target =
                         tiled_image_mipmap_target(self.transform, local, tiled.tile, tiled.filter);
-                    if self.skip_uncached_images
-                        && should_decode_async(data)
-                        && !self.cache.is_image_ready(data, target)
-                    {
-                        self.record_skipped_image(data, target);
+                    if self.skips_image(data, target) {
                         return None;
                     }
                 }
@@ -2196,7 +2249,9 @@ impl<'a, C: Context> Player<'a, C> {
         {
             panic!("a test asked this op to fail");
         }
-        if !C::ALL && self.cpu_only.any() {
+        if let Some(textures) = C::textures(self.resources)
+            && (textures.no_room().is_some() || self.cpu_only.any())
+        {
             return;
         }
         let state = matches!(
@@ -2376,60 +2431,36 @@ impl<'a, C: Context> Player<'a, C> {
                 filter,
                 flags,
             } => {
-                if !C::ALL {
-                    self.cpu_only.images = true;
-                    return;
-                }
                 let target = draw_image_mipmap_target(self.transform, *src, *dst, *filter);
-                if self.skip_uncached_images
-                    && should_decode_async(image)
-                    && !self.cache.is_image_ready(image, target)
-                {
-                    self.record_skipped_image(image, target);
+                if self.skips_image(image, target) {
                     return;
                 }
-                let Some(whole) = self.cache.image(image) else {
+                let Some(whole) = self.image_size(image) else {
                     return;
                 };
-                self.cpu_only.images = true;
-                let drawn = src.map_or(
-                    (f32::from(whole.width()), f32::from(whole.height())),
-                    |src| (src.width, src.height),
-                );
-                if drawn.0 <= 0.0 || drawn.1 <= 0.0 {
-                    return;
-                }
-                let seen = axis_scales(self.transform);
-                let seen = (
-                    seen.0 * f64::from(dst.width) / f64::from(drawn.0),
-                    seen.1 * f64::from(dst.height) / f64::from(drawn.1),
-                );
-                let Some((pixmap, ratio)) = self.cache.image_at(image, *filter, seen) else {
+                let Some(level) = self.image_level(image, whole, target) else {
                     return;
                 };
-                // `src` is in the image's pixels: in the level's, it is
-                // as much smaller as the level is.
-                let src = src.map(|src| {
-                    let (x, y) = (f32_from_f64(ratio.0), f32_from_f64(ratio.1));
-                    RectF::new(src.x * x, src.y * y, src.width * x, src.height * y)
-                });
-                let src = &src;
-                // A part of the image is cut out, so that smoothing takes
-                // no pixel from outside it (Skia's strict constraint): the
-                // whole pixels it covers, and `src` within those.
-                let (pixmap, src) = match src {
-                    Some(src) => match cropped(&pixmap, *src) {
-                        Some(cut) => cut,
-                        None => return,
-                    },
+                let size = level.size();
+                // A part of the image is drawn as one of its own, so that
+                // smoothing takes no pixel from outside it (Skia's strict
+                // constraint): the whole pixels it covers, and `src` within
+                // those.
+                let (source, src) = match src {
+                    Some(src) => {
+                        // It is in the image's pixels: in the level's, it is
+                        // as much smaller as the level is.
+                        let x = f32_from_f64(f64::from(size.0) / f64::from(whole.0));
+                        let y = f32_from_f64(f64::from(size.1) / f64::from(whole.1));
+                        let src = RectF::new(src.x * x, src.y * y, src.width * x, src.height * y);
+                        match level.part(src) {
+                            Some(part) => part,
+                            None => return,
+                        }
+                    }
                     None => {
-                        let whole = RectF::new(
-                            0.0,
-                            0.0,
-                            f32::from(pixmap.width()),
-                            f32::from(pixmap.height()),
-                        );
-                        (pixmap, whole)
+                        let whole = RectF::new(0.0, 0.0, size.0.into(), size.1.into());
+                        (level.whole(), whole)
                     }
                 };
                 if src.width <= 0.0 || src.height <= 0.0 {
@@ -2440,7 +2471,7 @@ impl<'a, C: Context> Player<'a, C> {
                     f64::from(dst.height) / f64::from(src.height),
                 );
                 let image = Image {
-                    image: ImageSource::Pixmap(pixmap),
+                    image: source,
                     sampler: ImageSampler {
                         x_extend: Extend::Pad,
                         y_extend: Extend::Pad,
@@ -2899,34 +2930,28 @@ mod tests {
                 .map(|level| level.get().map(|pixmap| pixmap.width()))
                 .collect::<Vec<_>>()
         };
-        let (whole, ratio) = cache
-            .image_at(&data, FilterQuality::Medium, (1.0, 1.0))
-            .unwrap();
-        assert_eq!((whole.width(), ratio), (16, (1.0, 1.0)));
+        let drawn = |filter, scale: (f32, f32)| {
+            let dst = RectF::new(0.0, 0.0, 16.0 * scale.0, 16.0 * scale.1);
+            let target = draw_image_mipmap_target(Affine::IDENTITY, None, dst, filter);
+            let level = level_for_target((16, 16), target);
+            cache.image_at(&data, level).unwrap()
+        };
+        let whole = drawn(FilterQuality::Medium, (1.0, 1.0));
+        assert_eq!(whole.width(), 16);
         assert!(made(&cache).iter().all(Option::is_none));
         for filter in [FilterQuality::None, FilterQuality::Low] {
-            let (image, _) = cache.image_at(&data, filter, (0.1, 0.1)).unwrap();
-            assert!(Arc::ptr_eq(&image, &whole));
+            assert!(Arc::ptr_eq(&drawn(filter, (0.1, 0.1)), &whole));
         }
         assert!(made(&cache).iter().all(Option::is_none));
         // A quarter the size: level 2, and not level 1.
-        let (quarter, ratio) = cache
-            .image_at(&data, FilterQuality::Medium, (0.25, 0.25))
-            .unwrap();
-        assert_eq!(
-            (quarter.width(), quarter.height(), ratio),
-            (4, 4, (0.25, 0.25))
-        );
-        let (again, _) = cache
-            .image_at(&data, FilterQuality::High, (0.2, 0.25))
-            .unwrap();
+        let quarter = drawn(FilterQuality::Medium, (0.25, 0.25));
+        assert_eq!((quarter.width(), quarter.height()), (4, 4));
+        let again = drawn(FilterQuality::High, (0.2, 0.25));
         assert!(Arc::ptr_eq(&again, &quarter));
         let levels = made(&cache);
         assert_eq!(&levels[..3], [None, Some(4), None]);
         // Turned over (a negative scale) is as small.
-        let (half, _) = cache
-            .image_at(&data, FilterQuality::Medium, (-0.5, 0.5))
-            .unwrap();
+        let half = drawn(FilterQuality::Medium, (-0.5, 0.5));
         assert_eq!(half.width(), 8);
         // With the image go its levels.
         drop(data);

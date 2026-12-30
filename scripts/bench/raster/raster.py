@@ -122,7 +122,7 @@ def trace_now() -> int:
 PREPARED = re.compile(r"^(?P<time>\d{4}-\d\d-\d\dT[\d:.]+Z)\s.*prepared tiles (?P<counts>.*)$")
 COUNT = re.compile(r"(\w+)=(\d+)")
 # What the log counts of the tiles a `PrepareTiles` rastered.
-COUNTS = ("rastered", "solid", "skipped", "gpu", "gpu_but_images", "images", "patterns", "on_gpu")
+COUNTS = ("rastered", "solid", "skipped", "gpu", "patterns", "on_gpu")
 # The parts of a tile's raster, each a span on the thread that rasters it:
 # the playback (the scene built, then rendered), its pixels read for one
 # color, and put on the GPU (Viz's write and submit, in the upload).
@@ -549,11 +549,10 @@ def write_report(results: dict[str, dict], env: dict, window: bool, scale: float
     lines += [
         "",
         "Where the raster's time goes (ms, and of `PrepareTiles`), and the tiles a renderer that fills on the GPU "
-        "could have drawn (of those rastered; `+ images`: those only their images kept from it):",
+        "could have drawn, and those with a pattern that only the CPU draws (of those rastered):",
         "",
-        "| Page | Phase | Scene | Render | Read for one color | Upload (write, submit) | GPU could | + images "
-        "| Patterns |",
-        "| --- | --- | --- | --- | --- | --- | --- | --- | --- |",
+        "| Page | Phase | Scene | Render | Read for one color | Upload (write, submit) | GPU could | Patterns |",
+        "| --- | --- | --- | --- | --- | --- | --- | --- |",
     ]
     for page, phases in results.items():
         for phase, r in phases.items():
@@ -571,7 +570,7 @@ def write_report(results: dict[str, dict], env: dict, window: bool, scale: float
             submit = parts.get("SharedImage::Submit", {}).get("total_ms", 0)
             lines.append(f"| {page} | {phase} | {part('raster::scene')} | {part('raster::render')} | "
                          f"{part('TileManager::ScanTile')} | {part('TileManager::UploadTile')} ({write}, {submit}) | "
-                         f"{share('gpu')} | {share('gpu_but_images')} | {share('patterns')} |")
+                         f"{share('gpu')} | {share('patterns')} |")
     lines += [
         "",
         "The browser's side and the GPU process's (ms: count, total, longest), and each frame's time from the "

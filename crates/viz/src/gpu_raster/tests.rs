@@ -10,7 +10,7 @@ use gfx::{Color, FontData, PointF, RectF, Size, Vector2dF};
 use protocol::SharedBuffer;
 use protocol::frame_sink_channel::TILE_REGION_LEN;
 use protocol::viz::MAX_TEXTURE_SIZE;
-use raster::{GpuRasterLimits, PlaybackParams, RasterCache, TileRecorder};
+use raster::{GpuRasterLimits, PlaybackOptions, PlaybackParams, RasterCache, TileRecorder};
 
 use super::*;
 use crate::display::DirectRenderer;
@@ -35,6 +35,8 @@ fn limits() -> GpuRasterLimits {
         layer_side: LAYER_SIDE,
         batch_commands: MAX_BATCH_COMMANDS,
         batch_bytes: MAX_BATCH_BYTES,
+        image_bytes: 0,
+        images: 0,
     }
 }
 
@@ -62,10 +64,11 @@ impl Process {
 
     /// The words of a batch of `tiles`.
     fn batch(&mut self, tiles: &[(&DisplayItemList, PlaybackParams)]) -> Vec<u32> {
+        let options = PlaybackOptions::default();
         for (target, (list, params)) in (0..).zip(tiles) {
             let ops = raster::ops_for(list, params);
             self.recorder
-                .record(target, list, &ops, params, &self.cache)
+                .record(target, list, &ops, params, &self.cache, options)
                 .unwrap();
         }
         let mut words = Vec::new();

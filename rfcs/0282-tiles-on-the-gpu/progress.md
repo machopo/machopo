@@ -17,7 +17,7 @@
 | 　2d `compositor` 和 `shell`：字的快取、整頁切換、退路、`--gpu-raster` | ✅ | 2026-12-30 |
 | 　2e 在真的兩個 process 上重量，第一個畫面不能比現在慢 | ✅ | 2026-12-30 |
 | 3 圖片 | ⬜ | |
-| 　3a `raster`：圖片當成 GPU 上的 texture 畫，記著哪些已經送過、滿了丟哪些 | ⬜ | |
+| 　3a `raster`：圖片當成 GPU 上的 texture 畫，記著哪些已經送過、滿了丟哪些 | ✅ | 2026-12-30 |
 | 　3b `protocol` 和 `viz`：送圖片的訊息、上限和帳、把一塊一塊的像素拼成一張 | ⬜ | |
 | 　3c `compositor` 和 `browser`：先送圖片再送 tile、已經在 GPU 上的不再解碼、照機器決定上限 | ⬜ | |
 | 　3d 在真的兩個 process 上重量，整段驗收 | ⬜ | |
@@ -204,5 +204,21 @@
 - 錄下來的 8 個網站各用兩種畫法截圖比：除了會動的內容（CNN 的廣告、Stripe 跳動的數字、Wikipedia 縮放的圓點），最多差 8 階，差超過 2 階的不到 0.02%。
 - `test.py scenarios --window`：130 個裡過 128 個。另外 2 個是測試本身在 `main` 上就有的問題，和這份無關，沒有在這裡改：`demo-script` 的按鈕清單少了後來加的 5 個；`backgrounds` 按的那顆按鈕在這台的視窗裡只露出一點，按下去頁面會捲走，要比的圓餅圖就不在畫面上（截圖看過，圖有照樣變）。
 - `test.py boundary` 整套：84 個情境裡 83 個和預期的一樣。`filtered-elements`（1,500 個有 `blur()` 和 `opacity` 的小元素畫五個畫面）原本預期 10 秒內畫不完，現在 2 秒就過，再跑 3 次也都過：第 0 段升級 Vello 之後，一個小元素的模糊從 4.1 ms 變成 0.43 ms。預期改成要過。`--explore 20` 的 20 個新 seed 都過。
+
+### 第 3 段：圖片
+
+**3a，`raster`**（2026-12-30，同一台筆電）。`TileRecorder` 把圖片畫成 GPU 上的 texture，記著哪些送過了、這一批要先送哪些、放掉哪些（`gpu_images.rs`）。不用改 fork：兩半本來就畫得了外面給的 texture。`compositor` 給的圖片上限先是 0，所以有圖片的 tile 還是由 CPU 畫，行為不變。
+
+- 沒有空隙的背景圖案（一張圖片重複貼）也一起能用 GPU 畫了，本來排在第 4 段：它就是同一張 texture，取樣時重複。
+- 已經在 GPU 上的圖片畫的時候不解碼；要看它是不是準備好了，也先問 GPU 上有沒有。
+- 一張圖片用哪一層（縮小幾次）以前算兩次，畫的時候一次、看準備好了沒一次。現在只有一個算法，不會說好了卻用另一層。
+- 新圖片累積到上限的十六分之一（16 MiB）就收尾這一批：送出去之前它們的像素要留在 renderer。
+- 「差圖片」的計數從 log 和 `bench.py raster` 拿掉，圖片不再是 CPU 才畫得了的。
+
+檢查：
+
+- `raster` 158 個測試，在 Radeon 和 lavapipe 上都過；`compositor` 293 個、`viz` 的 `gpu_raster` 12 個過。整張、一部分、放大、縮小、轉斜、半透明、重複的圖片，四種取樣方式，GPU 和 CPU 最多差 3；不平滑的取樣，剛好落在兩個像素正中間的點會各選一邊。
+- **mutation test**：54 條，第一次漏 8 條。拿掉一行多餘的程式，補了四個地方的測試（部分圖片的垂直位置以前就沒有測到），剩下 3 條弄壞了也沒有差別（`docs/test-gaps.md`）。
+- `sanity.py` 的八項、`cargo fmt --check`、clippy 都過。
 
 **第 5 段在 Windows 上要看的**：shader 的 thread 沒有第一條 thread 的 token，而且 GPU process 進 sandbox 時它正在編。Linux 上沒有問題（seccomp 一次套到所有的 thread），2d 在真的 GPU process 裡確認過。

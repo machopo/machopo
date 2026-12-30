@@ -9,6 +9,8 @@ use vello_cpu::{
     BlurredRoundedRectDraw, Clip, FillDraw, Layer, Paint, RenderContext, Resources, StrokeDraw,
 };
 
+use crate::gpu_images::GpuImages;
+
 pub(crate) trait Context {
     /// Whether it draws all there is. Where it doesn't, a playback stops at
     /// the first thing that is [`CpuOnly`](crate::CpuOnly): the CPU has to
@@ -20,6 +22,9 @@ pub(crate) trait Context {
     where
         Self: 'r;
 
+    /// The images it draws as a GPU's textures; `None` if it draws them from
+    /// their pixels.
+    fn textures(resources: &mut Self::Resources) -> Option<&mut GpuImages>;
     fn width(&self) -> u16;
     fn height(&self) -> u16;
     fn push_clip(&mut self, clip: Clip<'_>, transform: Affine);
@@ -42,6 +47,10 @@ impl Context for RenderContext {
     const ALL: bool = true;
     type Resources = Resources;
     type Glyphs<'r> = vello_cpu::CpuGlyphRunBackend<'r>;
+
+    fn textures(_: &mut Resources) -> Option<&mut GpuImages> {
+        None
+    }
 
     fn width(&self) -> u16 {
         self.width()

@@ -477,6 +477,11 @@
 
 弄壞之後行為完全一樣，記在這裡免得重複追查。
 
+**GPU 上的圖片（`raster` 的 `gpu_images.rs` 和 `vello_backend.rs` 的 `Level`）**
+
+- `whole` 找到同一張圖片別的 frame 的大小時看不出：一張圖片的每個 frame 一樣大。
+- 說圖片一定不透明時看不出：Vello 只在有 depth 的 pass 用到它，經過兩半的畫法沒有。
+
 **系統的 AAC 解碼器回報的錯（`media_platform` 的 `macos/decoder.rs` 的 `send`）**
 
 - 不看 `ProduceOutputPackets` 的回傳值時看不出：出錯時它不寫 `status`，留著的 0 一樣當成壞封包，只是多重設一次，而它出錯時本來就會重設自己。
