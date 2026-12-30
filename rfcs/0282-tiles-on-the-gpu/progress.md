@@ -81,7 +81,7 @@
 - `--gpu-raster=any` 時 GPU process 等 shader 編好才開始第一個畫面，網頁的第一批 tile 就由它畫。給使用者的 `gpu` 照舊不等。先由 CPU 畫再換過去的那條路，`shell` 的測試在換掉 GPU process 之後照樣走到。
 - `r4-rounded-sides` 容許的像素數改成 600，每個像素最多差多少不變（90）；顏色畫錯的話會差更多。
 - `test.py reftest --gpu-raster` 跑完看 log，沒有由 GPU 畫就算失敗：退回 CPU 時每個測試照樣過。之前一次開很多個瀏覽器時就是這樣，macOS 上只有兩成真的測到。
-- 改完在 Windows 上跑：真的顯示卡（一次 4 個）和 WARP（一次 8 個）都是 170 個過，各約半分鐘。**還沒有在 lavapipe 上跑過**，第一次是 `main` 上每天的 CI。
+- 改完在 Windows 上跑：真的顯示卡（一次 4 個）和 WARP（一次 8 個）都是 170 個過，各約半分鐘。merge 之後在 CI 的 lavapipe 上手動跑了一次（2026-12-31，`7cfe51969`，一次一個），也是 170 個過，39 秒；由 CPU 畫的那一輪 93 秒。
 - mutation test 10 條都抓到。
 
 **不穩定的測試**，都和這份無關：
