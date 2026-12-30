@@ -31,6 +31,7 @@ Chromium 的說法是 2026-12-30 從它的 `main` 讀的原始碼，沒有在真
 | 固定的背景 | `box_background_paint_context.cc` 的 `HasBackgroundFixedToViewport` | 祖先的 `will-change` 有 transform 類的就不固定 |
 | 自己一層 | `compositing_reason_finder.cc` 的 `CompositingReasonsForWillChange` | transform 類、`opacity`、`filter`、`backdrop-filter`、`clip-path`、`mask-image`、`mix-blend-mode`，和 `top`、`left` 這類；自己或祖先有 `contents` 時都不算 |
 | 正在跑的動畫 | `AnimationImpliesWillChange`（`stable`） | 當成寫了那個 property 的 `will-change` |
+| block 容器的 `align-content` | `block_layout_algorithm_utils.cc` 的 `ComputeContentAlignment` | 沒寫 `safe`／`unsafe` 的當成 `safe`，不管能不能捲動 |
 | `float` 的邏輯值 | `computed_style.h` 的 `Floating(cb_style)`、`Clear(cb_style)` | 用的時候照 containing block 的方向換 |
 | `flow-start`、`flow-end` | `CSSFlowStartAndEnd`、`CSSFlowStartAndEndSerialization`（都是 `stable`） | `getComputedStyle()` 把 `flex-start` 寫成 `flow-start`；從哪一版開始【沒查】 |
 | `grid` | `shorthands_custom.cc` 的 `Grid::ParseShorthand`、`style_property_serializer.cc` 的 `GetShorthandValueForGrid` | 先試 `grid-template` 的寫法而且要到底，再試另外兩種 |
@@ -39,39 +40,34 @@ Chromium 的說法是 2026-12-30 從它的 `main` 讀的原始碼，沒有在真
 
 ## 動到哪裡
 
-| 部分 | 位置 | 改什麼 |
+| 部分 | 位置 | 做什麼 |
 | --- | --- | --- |
-| `env()` | `crates/css/src/variables.rs` 的 `check_declaration_value`、`substitute_into`、`has_substitution`；`environment_variables.rs` | 多認得一個函式；查表 |
-| `style()` 查詢 | `crates/css/src/container.rs` 的 `scan_math_substitutions`、`StyleRangeOperand` | `env()` 從「不支援」改成要替換 |
-| 新的 property | `crates/css/src/properties.rs`、`serialize.rs`、`computed.rs`、`interpolate.rs` | `will-change`、`touch-action`、`print-color-adjust`、`grid` |
-| 值的型別 | `crates/computed_style/src/lib.rs` 的 `ContentAlignment`、`ItemAlignment`、`Float`、`Clear` | 對齊加上 `safe`／`unsafe`；邏輯的 float |
+| `env()` | `crates/css` 的 `variables.rs`（`check_env`、`has_substitution`、`substitute_env`）和 `environment_variables.rs` | 檢查寫法、換值、查表 |
+| `style()` 查詢 | `crates/css/src/container.rs` 的 `scan_math_substitutions`、`StyleRangeOperand` | `env()` 和 `var()` 一樣先替換再比 |
+| 新的 property | `crates/css` 的 `properties.rs`、`serialize.rs`、`computed.rs`、`interpolate.rs`、`will_change.rs` | `will-change`、`touch-action`、`print-color-adjust`、`grid` |
+| 值的型別 | `crates/computed_style/src/lib.rs` 的 `ContentAlignment`、`ItemAlignment`、`Float`、`Clear` | 對齊帶著 `safe`／`unsafe`；邏輯的 float |
 | `will-change` 的影響 | 同上的 `is_stacking_context`、`contains_fixed_position_objects`、`forces_flat_transform_style` | 看旗標 |
-| 排版 | `crates/layout/src/lib.rs` 的 taffy style 轉換、`is_containing_block`、`rare_layout_equal` | 對齊和 float 照容器的方向；旗標變了才重新排版 |
-| 繪圖 | `crates/paint/src/lib.rs` 的 `is_backdrop_root`、`background_attachment.rs` 的 `fixed_backgrounds_of` | 看旗標 |
-| `IntersectionObserver` | `crates/paint` 的 `intersection::Mapper::distorted` | Backdrop Root 多出來的 effect node 不是真的效果，不能算扭曲 |
+| 排版 | `crates/layout/src/lib.rs` 的 taffy style 轉換、`BoxTree::resolve_in_container`、`is_containing_block`、`rare_layout_equal`、`compute_box` | 對齊和 float 照容器的方向；旗標變了才重新排版；空的 grid 容器照格線撐開 |
+| 繪圖 | `crates/paint/src/lib.rs` 的 `is_backdrop_root` 和傳給子孫的 `transformed` | Backdrop Root；固定的背景 |
+| `IntersectionObserver` | `crates/paint` 的 `intersection::Mapper::distorted` | Backdrop Root 多出來的 effect node 不是真的效果，不算扭曲 |
 
-不動 `raster`、`compositor`、`viz` 和 `protocol`。
+沒有動 `raster`、`compositor`、`viz` 和 `protocol`。
 
 ## WPT 的基準
 
-2026-12-30，macOS（Apple M4），release，`5bbeb6b0b`：
+2026-12-30，macOS（Apple M4），release，`5bbeb6b0b`（做之前）：
 
 ```sh
 python3 scripts/test.py wpt --all --profile release css/css-env css/css-will-change css/css-grid/parsing css/css-align css/css-logical
 python3 scripts/test.py wpt --all --profile release pointerevents/parsing css/css-box/parsing css/css-flexbox/abspos css/css-color-adjust/parsing
 ```
 
-| 目錄 | 整份過的檔 | 子測試 | 相關的 |
-| --- | --- | --- | --- |
-| `css-env` | 0／11 | 13／53 | 全部 |
-| `css-will-change` | 13／53 | 127／173 | 全部；過的多半是「寫錯的要無效」和本來就沒有影響的 |
-| `css-grid/parsing` | 36／61 | 1,026／1,598 | `grid-shorthand*` 三份（204 個子測試沒過）；其他的是 track list 的 computed value，不在這份裡 |
-| `css-align` | 90／297 | 2,687／5,311 | `parsing/`、`safe-*`、`self-align-safe-unsafe-*`、`parse-*`；`*vrl*`、`*vlr*` 要直排，`align-content-block-*` 要 block 容器的 `align-content` |
-| `css-logical` | 65／92 | 990／1,366 | `logical-values-float-clear*` 六份 |
-| `css-box/parsing` | — | — | `float-*`、`clear-*` 四份各 2 個子測試沒過 |
-| `pointerevents/parsing` | 1／3 | 3／15 | 全部 |
+做之前和做完的數字都在 `progress.md` 的「WPT」。和這份有關的是哪些：
 
-做完之後 `css-env` 和 `css-will-change` 還會不過的，先記著：
-
-- `css-env/env-revert-rule.html` 要 `revert-rule` 這個關鍵字，machopo 沒有。
-- `css-will-change` 的 `will-change-fixedpos-cb-002.html`（`filter`）、`will-change-fixedpos-cb-005.html`（`backdrop-filter`）和 `will-change-stacking-context-opacity-2.html`（`opacity`）：都寫在 `<span>` 上，非 atomic 的 inline 元素沒有盒子，要路線圖的 C6。
+| 目錄 | 相關的 |
+| --- | --- |
+| `css-env`、`css-will-change`、`pointerevents/parsing` | 全部 |
+| `css-grid/parsing` | `grid-shorthand*` 三份；其他沒過的是 track list 的 computed value |
+| `css-align` | `parsing/`、`safe-*`、`self-align-safe-unsafe-*`、`parse-*`；`*vrl*`、`*vlr*` 要直排 |
+| `css-logical` | `logical-values-float-clear*` 六份 |
+| `css-box/parsing` | `float-*`、`clear-*` 四份 |
