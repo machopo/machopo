@@ -317,12 +317,12 @@ jpeg-encoder = "0.7.1"
 # API is the next release's and whose skrifa is ours, plus our changes, each a
 # patch in `patches/vello/`); see the fork's README.machopo.md
 # (github.com/wusyong/vello).
-vello_cpu = { git = "https://github.com/wusyong/vello", rev = "b18c1ad3ce7b56217dc9190eaae5a5f068c930e9", default-features = false, features = ["std", "text", "png", "u8_pipeline"] }
+vello_cpu = { git = "https://github.com/wusyong/vello", rev = "cf63c046bfc0da29e9d0a3f5671006ac8d81447f", default-features = false, features = ["std", "text", "png", "u8_pipeline"] }
 # vello_cpu's own, for Viz to plan its blur as raster's is planned.
-vello_common = { git = "https://github.com/wusyong/vello", rev = "b18c1ad3ce7b56217dc9190eaae5a5f068c930e9", default-features = false, features = ["std"] }
+vello_common = { git = "https://github.com/wusyong/vello", rev = "cf63c046bfc0da29e9d0a3f5671006ac8d81447f", default-features = false, features = ["std"] }
 # Without `wgpu`: only what draws with it (the GPU process) turns that on.
-vello_gpu = { git = "https://github.com/wusyong/vello", rev = "b18c1ad3ce7b56217dc9190eaae5a5f068c930e9", default-features = false, features = ["text", "all_shader_features"] }
-glifo = { git = "https://github.com/wusyong/vello", rev = "b18c1ad3ce7b56217dc9190eaae5a5f068c930e9", default-features = false, features = ["std"] }
+vello_gpu = { git = "https://github.com/wusyong/vello", rev = "cf63c046bfc0da29e9d0a3f5671006ac8d81447f", default-features = false, features = ["text", "all_shader_features"] }
+glifo = { git = "https://github.com/wusyong/vello", rev = "cf63c046bfc0da29e9d0a3f5671006ac8d81447f", default-features = false, features = ["std"] }
 # Font metrics and variable-font axis coordinates (`text` and Vello).
 skrifa = "0.50"
 # PNG's deflate, to read back what `png` wrote (raster's tests).

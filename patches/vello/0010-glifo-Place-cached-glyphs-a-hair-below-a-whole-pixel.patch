@@ -1,0 +1,185 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Wu <yuweiwu@pm.me>
+Date: Wed, 30 Dec 2026 07:33:19 +0900
+Subject: [PATCH] glifo: Place cached glyphs a hair below a whole pixel at it
+
+A position that is laid out at a whole pixel may come out of a transform
+as a hair less. The glyph was then drawn from the pixel above, and from
+the last quarter of the pixel to the left.
+---
+ glifo/CHANGELOG.md                            |  1 +
+ glifo/src/atlas/key.rs                        | 23 +++++++++++++++++++
+ glifo/src/glyph.rs                            |  4 ++--
+ glifo/src/renderer.rs                         |  6 ++---
+ .../glyphs_a_hair_above_a_whole_pixel.png     |  3 +++
+ ...yphs_a_hair_above_a_whole_pixel_cached.png |  3 +++
+ ...glyphs_decoration_offset_values_cached.png |  4 ++--
+ .../glyphs_decoration_size_values_cached.png  |  4 ++--
+ vello_tests/tests/glyph.rs                    | 15 ++++++++++++
+ 9 files changed, 54 insertions(+), 9 deletions(-)
+ create mode 100644 vello_tests/snapshots/glyphs_a_hair_above_a_whole_pixel.png
+ create mode 100644 vello_tests/snapshots/glyphs_a_hair_above_a_whole_pixel_cached.png
+
+diff --git a/glifo/CHANGELOG.md b/glifo/CHANGELOG.md
+index c639df877c740d453d0de96d5b867c680c6c939c..c0280014aa30bf8dcaca4483329f077d7dc02263 100644
+--- a/glifo/CHANGELOG.md
++++ b/glifo/CHANGELOG.md
+@@ -29,6 +29,7 @@ This release has an [MSRV][] of 1.89.
+ - PNG bitmap glyphs being decoded on every draw, even when they were already in the glyph atlas.
+ - Skip-ink decorations ignoring each glyph's `y` position, so they cut gaps for glyphs raised above the line and drew through glyphs lowered into it.
+ - Glyphs that find the glyph atlas full being drawn as paths until other glyphs have been unused for long enough. `GlyphAtlas::maintain` now evicts the quarter of the glyphs that were unused for longest when a glyph found no space.
++- Cached outline glyphs a hair below a whole pixel being placed a pixel too high, and up to a quarter of one too far left.
+ - Cached COLR glyphs at a fraction of a pixel having fainter edges than in the atlas, and at half a pixel depending on the GPU's rounding. They are now placed at whole pixels.
+ - Rotated, skewed and stretched text drawn upright or at the wrong size, and color glyphs drawn cropped, when the glyph atlas held the same glyphs from a differently transformed run. ([#2155][] by [@AdrianEddy][])
+ 
+diff --git a/glifo/src/atlas/key.rs b/glifo/src/atlas/key.rs
+index efabfb51a598db6818259c5a0a8d3be331483ba2..b5843015faf951a6e1d69fb322595a65b91c61d2 100644
+--- a/glifo/src/atlas/key.rs
++++ b/glifo/src/atlas/key.rs
+@@ -203,6 +203,19 @@ fn quantize_subpixel(frac: f32) -> u8 {
+     ((normalized * SUBPIXEL_BUCKETS as f32).round() as u8).min(SUBPIXEL_BUCKETS - 1)
+ }
+ 
++/// Split a glyph's position along an axis into the whole pixel its atlas entry is placed from and
++/// the fraction of a pixel it is past that.
++///
++/// A position a hair below a whole pixel is at that pixel: what is laid out at one may come out of
++/// a transform like that.
++// machopo: such a glyph was a pixel too high, and up to a quarter of one too far left.
++#[inline]
++pub(crate) fn split_position(position: f64) -> (f64, f64) {
++    const HAIR: f64 = 1.0 / 64.0;
++    let whole = (position + HAIR).floor();
++    (whole, (position - whole).max(0.0))
++}
++
+ /// Convert a quantized bucket index back to the fractional pixel offset it represents.
+ #[inline]
+ pub fn subpixel_offset(quantized: u8) -> f32 {
+@@ -215,6 +228,16 @@ mod tests {
+ 
+     use super::*;
+ 
++    #[test]
++    fn positions_a_hair_below_a_whole_pixel_are_at_it() {
++        assert_eq!(split_position(7.0), (7.0, 0.0));
++        assert_eq!(split_position(7.25), (7.0, 0.25));
++        assert_eq!(split_position(7.96875), (7.0, 0.96875));
++        assert_eq!(split_position(6.999_99), (7.0, 0.0));
++        assert_eq!(split_position(-0.000_01), (0.0, 0.0));
++        assert_eq!(split_position(-0.25), (-1.0, 0.75));
++    }
++
+     #[test]
+     fn test_quantize_subpixel() {
+         // Test bucket boundaries
+diff --git a/glifo/src/glyph.rs b/glifo/src/glyph.rs
+index 3ca1f2333fa59c30771fa992cf1e12828abb1dd5..63c0556077af3c7526300b7cfe9a076c274b71d8 100644
+--- a/glifo/src/glyph.rs
++++ b/glifo/src/glyph.rs
+@@ -12,7 +12,7 @@ only break in edge cases, and some of them are also only related to conversions
+ use crate::Pixmap;
+ use crate::atlas::AtlasSlot;
+ use crate::atlas::GlyphCacheKey;
+-use crate::atlas::key::{SUBPIXEL_BITMAP, SUBPIXEL_COLR, pack_color};
++use crate::atlas::key::{SUBPIXEL_BITMAP, SUBPIXEL_COLR, pack_color, split_position};
+ use crate::atlas::{GlyphAtlas, ImageCache};
+ use crate::color::PremulRgba8;
+ use crate::color::palette::css::BLACK;
+@@ -630,7 +630,7 @@ impl<'a, 'b, Glyphs: Iterator<Item = Glyph> + Clone> GlyphRunRenderer<'a, 'b, Gl
+             // Therefore, we can calculate the relative paint transform for
+             // the glyph by pre-concatenating it with the inverted outline transform.
+             let outline_cache_key = outline_cache_enabled.then(|| {
+-                let fractional_x = outline_transform.translation().x.fract() as f32;
++                let fractional_x = split_position(outline_transform.translation().x).1 as f32;
+                 GlyphCacheKey::new(
+                     font_info.id,
+                     font_info.index,
+diff --git a/glifo/src/renderer.rs b/glifo/src/renderer.rs
+index 34b90ac99cd6cda20feee4eb710dda7bddbcd263..5d4ea77d539182c77fa5924fdd7573ea2e0e1114 100644
+--- a/glifo/src/renderer.rs
++++ b/glifo/src/renderer.rs
+@@ -4,7 +4,7 @@
+ //! Shared glyph rendering logic for rendering backends.
+ 
+ use crate::atlas::commands::{AtlasCommand, AtlasCommandRecorder};
+-use crate::atlas::key::subpixel_offset;
++use crate::atlas::key::{split_position, subpixel_offset};
+ use crate::atlas::{AtlasSlot, GlyphAtlas, GlyphCacheKey, ImageCache, RasterMetrics};
+ use crate::colr::ColrPainter;
+ use crate::glyph::{
+@@ -520,8 +520,8 @@ fn render_outline_glyph_from_atlas(
+ ) {
+     let [_, _, _, _, tx, ty] = outline_transform.as_coeffs();
+     let rect_transform = Affine::translate((
+-        tx.floor() + atlas_slot.bearing_x as f64,
+-        ty.floor() + atlas_slot.bearing_y as f64,
++        split_position(tx).0 + atlas_slot.bearing_x as f64,
++        split_position(ty).0 + atlas_slot.bearing_y as f64,
+     ));
+     let area = Rect::new(0.0, 0.0, atlas_slot.width as f64, atlas_slot.height as f64);
+     render_from_atlas(
+diff --git a/vello_tests/snapshots/glyphs_a_hair_above_a_whole_pixel.png b/vello_tests/snapshots/glyphs_a_hair_above_a_whole_pixel.png
+new file mode 100644
+index 0000000000000000000000000000000000000000..310dc4ca128dbcb9e1ab4c288095d125e2d4c2bc
+--- /dev/null
++++ b/vello_tests/snapshots/glyphs_a_hair_above_a_whole_pixel.png
+@@ -0,0 +1,3 @@
++version https://git-lfs.github.com/spec/v1
++oid sha256:3c76445cb52ea11397695cd0b1b367a69a8556157a2044fa875d07a0aed86153
++size 883
+diff --git a/vello_tests/snapshots/glyphs_a_hair_above_a_whole_pixel_cached.png b/vello_tests/snapshots/glyphs_a_hair_above_a_whole_pixel_cached.png
+new file mode 100644
+index 0000000000000000000000000000000000000000..2841c33561322d30a25ec9c9216b2237d8d0340a
+--- /dev/null
++++ b/vello_tests/snapshots/glyphs_a_hair_above_a_whole_pixel_cached.png
+@@ -0,0 +1,3 @@
++version https://git-lfs.github.com/spec/v1
++oid sha256:6c2f2f787fd5202f5bac055d58c14837fdebc61875ed5d9efb57e87189e6980c
++size 898
+diff --git a/vello_tests/snapshots/glyphs_decoration_offset_values_cached.png b/vello_tests/snapshots/glyphs_decoration_offset_values_cached.png
+index bcd15480117a5719734929a9298a291c00e67069..01e4cdaa824c9bdc8c963d170246509a1e732c65 100644
+--- a/vello_tests/snapshots/glyphs_decoration_offset_values_cached.png
++++ b/vello_tests/snapshots/glyphs_decoration_offset_values_cached.png
+@@ -1,3 +1,3 @@
+ version https://git-lfs.github.com/spec/v1
+-oid sha256:9879eaeebb70f70b3987b52e880ec6022189395426809f561753a49d81ec683b
+-size 2785
++oid sha256:769c57aaa131824a2f1f93e843f32e0fbbbefe0975f6f1db8c3794eb7df47811
++size 2773
+diff --git a/vello_tests/snapshots/glyphs_decoration_size_values_cached.png b/vello_tests/snapshots/glyphs_decoration_size_values_cached.png
+index eae2830ccc37de95052b5420ddd5ee2ffdc25ea4..8b5143e71d1014ead2bc57b7db2ccbbbc8993f57 100644
+--- a/vello_tests/snapshots/glyphs_decoration_size_values_cached.png
++++ b/vello_tests/snapshots/glyphs_decoration_size_values_cached.png
+@@ -1,3 +1,3 @@
+ version https://git-lfs.github.com/spec/v1
+-oid sha256:89b5da2341a74d70b107d76c140d6b500c5f4955a6f62e31c33e697f75ca9860
+-size 2199
++oid sha256:8795e3b7de72ff259390308d547fa9dd2ba5955b2f96e096bdfe6bbbfac8ae18
++size 2191
+diff --git a/vello_tests/tests/glyph.rs b/vello_tests/tests/glyph.rs
+index 4d2043ec4b9dd8749e2b8fa68f83a84f47723e8e..79ec6c3507cde3ea531c99dabcf13219693326eb 100644
+--- a/vello_tests/tests/glyph.rs
++++ b/vello_tests/tests/glyph.rs
+@@ -125,6 +125,21 @@ fn glyphs_filled(ctx: &mut impl Renderer, enable_caching: bool) {
+         .unwrap();
+ }
+ 
++/// The two lines look the same: what a transform makes of a whole pixel may be a hair less.
++#[vello_test(width = 90, height = 60, glyph)]
++fn glyphs_a_hair_above_a_whole_pixel(ctx: &mut impl Renderer, enable_caching: bool) {
++    let font_size: f32 = 20_f32;
++    for y in [20.0, 50.0 - 1e-5] {
++        let (font, glyphs) = layout_glyphs_roboto("Hairline", font_size);
++        ctx.glyph_run(&font, REBECCA_PURPLE, Affine::translate((4.0 - 1e-5, y)))
++            .font_size(font_size)
++            .atlas_cache(enable_caching)
++            .hint(false)
++            .fill_glyphs(glyphs.into_iter())
++            .unwrap();
++    }
++}
++
+ #[vello_test(width = 300, height = 70, glyph)]
+ fn glyphs_filled_unhinted(ctx: &mut impl Renderer, enable_caching: bool) {
+     let font_size: f32 = 50_f32;

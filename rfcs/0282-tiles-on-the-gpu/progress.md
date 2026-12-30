@@ -116,7 +116,7 @@
 
 ### 第 2 段：形狀和文字
 
-**2a，fork 的兩半**（2026-12-30，Linux，同一台筆電；還沒有 push，只在這台電腦的 `machopo-next`）。比原型多的：
+**2a，fork 的兩半**（2026-12-30，Linux，同一台筆電；同一天第 2 段做完之後 push 到 fork 的 `machopo`，舊的頂端是 tag `machopo-2026-12-30`）。比原型多的：
 
 - 兩半用同一份上限（`BatchLimits`：命令和位元組）。原型沒有上限；只有執行的一半有也不夠：一個太複雜的 tile 會讓整批被拒絕，重畫再被拒絕一次，沒完沒了。所以記錄的一半自己先擋，把那個場景整個收回來（`RenderError::BatchTooLarge`）。
 - 沒有畫到的 tile、檢查的程式裡會 panic 的寫法（clippy 的 lint）、換掉的中間 texture 都管到了。
@@ -130,7 +130,7 @@
 - **mutation test**：58 條，抓到 56 條，剩下兩條弄壞了也沒有差別。第一輪漏掉的是圖層的寬度上限、texture 變大之後丟掉舊的綁定、收回場景、可變字型的字也要算進最舊的四分之一，都補了測試。
 - 改到的上游原有的程式：多 322 行、少 84 行，其中 180 行是快取滿了騰位子和它的測試。
 
-**2b，`raster`**（2026-12-30，同一台筆電）。`Player` 改成對一個 trait（`Context`）泛型，`TileRecorder` 把 tile 記錄成一批資料。還沒有接上，machopo 的 tile 仍然都由 CPU 畫。fork 還沒有 push，所以這一步的 commit 要在 `ci.py fork vello` 打開時才編得過。
+**2b，`raster`**（2026-12-30，同一台筆電）。`Player` 改成對一個 trait（`Context`）泛型，`TileRecorder` 把 tile 記錄成一批資料。還沒有接上，machopo 的 tile 仍然都由 CPU 畫。從這一步到第 2 段做完的 commit，都要在 `ci.py fork vello` 打開、fork 停在 `cf63c046` 時才編得過：machopo 釘住它是在那之後。
 
 - **兩種畫法用同一份程式**，包括 CPU 的：好幾個形狀合起來的裁切以前用遮罩，現在兩邊都多疊一層。點陣的字和裁切因此不再是「只有 CPU 畫得了」，剩下圖片、圖案、直接用在形狀上的六種 blend mode。
 - **一批在上限的四分之一就收尾**，留地方給下一個 tile 的新字。自己一批還放不下的 tile 由 CPU 畫。

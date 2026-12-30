@@ -1,0 +1,373 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Wu <yuweiwu@pm.me>
+Date: Wed, 30 Dec 2026 06:41:08 +0900
+Subject: [PATCH] glifo: Place cached COLR glyphs at whole pixels
+
+At a fraction of a pixel, the glyph's edges were drawn fainter than they
+are in the atlas. At half a pixel, two of the atlas's pixels were as
+close, and which was taken depended on the GPU.
+
+The atlas has the glyph from the corner of its bounding box, which is
+now a whole number of pixels from its origin too. Otherwise, the cached
+glyph would be up to half a pixel off from where it is drawn without the
+atlas.
+---
+ glifo/CHANGELOG.md                               |  1 +
+ glifo/src/glyph.rs                               |  4 ++++
+ glifo/src/renderer.rs                            | 16 +++++-----------
+ vello_tests/snapshots/glyphs_colr_blend_mode.png |  4 ++--
+ .../snapshots/glyphs_colr_blend_mode_cached.png  |  4 ++--
+ vello_tests/snapshots/glyphs_colr_noto.png       |  4 ++--
+ .../snapshots/glyphs_colr_noto_cached.png        |  4 ++--
+ .../snapshots/glyphs_colr_noto_rotated.png       |  4 ++--
+ .../glyphs_colr_noto_rotated_cached.png          |  4 ++--
+ .../glyphs_colr_noto_rotated_scaled.png          |  4 ++--
+ .../glyphs_colr_noto_rotated_scaled_cached.png   |  4 ++--
+ ...yphs_colr_noto_rotated_scaled_non_uniform.png |  4 ++--
+ ...lr_noto_rotated_scaled_non_uniform_cached.png |  4 ++--
+ .../snapshots/glyphs_colr_noto_scaled_2x.png     |  4 ++--
+ .../glyphs_colr_noto_scaled_2x_cached.png        |  4 ++--
+ .../snapshots/glyphs_colr_noto_scaled_half.png   |  4 ++--
+ .../glyphs_colr_noto_scaled_half_cached.png      |  4 ++--
+ .../glyphs_colr_noto_scaled_non_uniform.png      |  4 ++--
+ ...lyphs_colr_noto_scaled_non_uniform_cached.png |  4 ++--
+ .../snapshots/glyphs_colr_noto_stroked.png       |  4 ++--
+ .../glyphs_colr_noto_stroked_cached.png          |  4 ++--
+ .../snapshots/glyphs_colr_test_glyphs_cached.png |  4 ++--
+ .../glyphs_colr_twemoji_edge_aliasing_cached.png |  4 ++--
+ .../glyphs_colr_upright_then_transformed.png     |  4 ++--
+ ...yphs_colr_upright_then_transformed_cached.png |  4 ++--
+ .../glyphs_transform_composition_rows_colr.png   |  4 ++--
+ ...hs_transform_composition_rows_colr_cached.png |  4 ++--
+ ...hs_transform_composition_rows_colr_hinted.png |  4 ++--
+ ...sform_composition_rows_colr_hinted_cached.png |  4 ++--
+ 29 files changed, 62 insertions(+), 63 deletions(-)
+
+diff --git a/glifo/CHANGELOG.md b/glifo/CHANGELOG.md
+index 0617aa706a480e4e48ea6d18cba6c0a66a6029e2..c639df877c740d453d0de96d5b867c680c6c939c 100644
+--- a/glifo/CHANGELOG.md
++++ b/glifo/CHANGELOG.md
+@@ -29,6 +29,7 @@ This release has an [MSRV][] of 1.89.
+ - PNG bitmap glyphs being decoded on every draw, even when they were already in the glyph atlas.
+ - Skip-ink decorations ignoring each glyph's `y` position, so they cut gaps for glyphs raised above the line and drew through glyphs lowered into it.
+ - Glyphs that find the glyph atlas full being drawn as paths until other glyphs have been unused for long enough. `GlyphAtlas::maintain` now evicts the quarter of the glyphs that were unused for longest when a glyph found no space.
++- Cached COLR glyphs at a fraction of a pixel having fainter edges than in the atlas, and at half a pixel depending on the GPU's rounding. They are now placed at whole pixels.
+ - Rotated, skewed and stretched text drawn upright or at the wrong size, and color glyphs drawn cropped, when the glyph atlas held the same glyphs from a differently transformed run. ([#2155][] by [@AdrianEddy][])
+ 
+ ## [0.6.0][] - 2026-12-07
+diff --git a/glifo/src/glyph.rs b/glifo/src/glyph.rs
+index f82867670bc0f222e4cf74a1ff48fa2738fdb7a8..3ca1f2333fa59c30771fa992cf1e12828abb1dd5 100644
+--- a/glifo/src/glyph.rs
++++ b/glifo/src/glyph.rs
+@@ -1653,6 +1653,10 @@ fn calculate_colr_metrics<'a>(
+     if !has_clip_box && colr_info.bbox.is_some() {
+         scaled_bbox = scaled_bbox.inflate(2.0, 2.0);
+     }
++    // Whole pixels away from the glyph's origin, what is kept in the atlas has the same pixels as the
++    // glyph has where it is drawn.
++    // machopo: the atlas had the glyph up to half a pixel off.
++    let scaled_bbox = scaled_bbox.expand();
+ 
+     ColrMetrics {
+         transform,
+diff --git a/glifo/src/renderer.rs b/glifo/src/renderer.rs
+index e28852f0992264b2c0b60bcdc98d8222f405b081..34b90ac99cd6cda20feee4eb710dda7bddbcd263 100644
+--- a/glifo/src/renderer.rs
++++ b/glifo/src/renderer.rs
+@@ -506,15 +506,7 @@ fn insert_and_render_colr(
+ 
+     render_colr_to_atlas(glyph, context_color, recorder, atlas_slot, outline_cache);
+ 
+-    render_from_atlas(
+-        renderer,
+-        paint,
+-        atlas_slot,
+-        outline_transform,
+-        area,
+-        quality_for_skew(&outline_transform),
+-        None,
+-    );
++    render_colr_glyph_from_atlas(renderer, paint, atlas_slot, outline_transform, area);
+     CacheResult::CachedAndRendered
+ }
+ 
+@@ -568,8 +560,8 @@ fn render_bitmap_glyph_from_atlas(
+ 
+ /// Render a COLR glyph from the atlas cache.
+ ///
+-/// This version accepts a pre-calculated fractional area to preserve
+-/// sub-pixel accuracy during rendering, avoiding scaling artifacts.
++/// It is placed at the closest whole pixel, where each pixel shows one of the atlas.
++// machopo: at half a pixel, two of the atlas's are as close, and which is taken depends on the GPU.
+ #[inline]
+ fn render_colr_glyph_from_atlas(
+     renderer: &mut impl GlyphRenderer,
+@@ -578,6 +570,8 @@ fn render_colr_glyph_from_atlas(
+     transform: Affine,
+     area: Rect,
+ ) {
++    let [a, b, c, d, tx, ty] = transform.as_coeffs();
++    let transform = Affine::new([a, b, c, d, tx.round(), ty.round()]);
+     render_from_atlas(
+         renderer,
+         paint,
+diff --git a/vello_tests/snapshots/glyphs_colr_blend_mode.png b/vello_tests/snapshots/glyphs_colr_blend_mode.png
+index 7d7b2e4bfe76ef5a1758f546a39f4e922eafecf0..83b9dd7a91a6f9e8a0d7a628a2e3b7149c9280ba 100644
+--- a/vello_tests/snapshots/glyphs_colr_blend_mode.png
++++ b/vello_tests/snapshots/glyphs_colr_blend_mode.png
+@@ -1,3 +1,3 @@
+ version https://git-lfs.github.com/spec/v1
+-oid sha256:14142a5eab7d262863ee555e0235c97e870a0c09bfed1fb307c9900e9d2d0eec
+-size 21898
++oid sha256:b72da137d823542ba6963b946c0c77a9b27e923812200306ad7640fda9ec8e63
++size 21906
+diff --git a/vello_tests/snapshots/glyphs_colr_blend_mode_cached.png b/vello_tests/snapshots/glyphs_colr_blend_mode_cached.png
+index fef218e1ea3afd92cf86da1fcaf99b0e58fd1878..a98f82ed4a171e0b20bdbba8d6b6f16d56722477 100644
+--- a/vello_tests/snapshots/glyphs_colr_blend_mode_cached.png
++++ b/vello_tests/snapshots/glyphs_colr_blend_mode_cached.png
+@@ -1,3 +1,3 @@
+ version https://git-lfs.github.com/spec/v1
+-oid sha256:b5be161ad6c2d152815b87312f2c2752a49320cae65ab205c429fa1bb4ab6ccb
+-size 21925
++oid sha256:362c4511ad10b0f9351137551ebad23f3deaf69656df5fd78a64d0993629c38e
++size 21834
+diff --git a/vello_tests/snapshots/glyphs_colr_noto.png b/vello_tests/snapshots/glyphs_colr_noto.png
+index c0fc52ee55b8ee1701890fbcf2b932697fc6542f..06a75c40deed5830e9ba8464b35b7208992d5fa6 100644
+--- a/vello_tests/snapshots/glyphs_colr_noto.png
++++ b/vello_tests/snapshots/glyphs_colr_noto.png
+@@ -1,3 +1,3 @@
+ version https://git-lfs.github.com/spec/v1
+-oid sha256:6688ea074679e4de4ae03cc8bd2066393f126893a7a4944b1cfccf3d601d59a7
+-size 9934
++oid sha256:2f9e56bfcddd14436060f468ce8f1ff7cd87a1e2cb40338a7eeed60cb70064bd
++size 9932
+diff --git a/vello_tests/snapshots/glyphs_colr_noto_cached.png b/vello_tests/snapshots/glyphs_colr_noto_cached.png
+index 1e4dafda4966a2e8bf113c3b557749dc0cc8f3b5..2d96e61809651c2bf1eed75f5bb4917dad32117e 100644
+--- a/vello_tests/snapshots/glyphs_colr_noto_cached.png
++++ b/vello_tests/snapshots/glyphs_colr_noto_cached.png
+@@ -1,3 +1,3 @@
+ version https://git-lfs.github.com/spec/v1
+-oid sha256:edaa0c60a1eab301d1475073fbb1e4578c9b6baef59e42c0208918227195b2eb
+-size 9926
++oid sha256:4d55d219309359215679096a340f3341f51b732d2e24076c5789faa3ffe5480e
++size 9856
+diff --git a/vello_tests/snapshots/glyphs_colr_noto_rotated.png b/vello_tests/snapshots/glyphs_colr_noto_rotated.png
+index 671c6682253da5df697f4f9587e65c239cf927b3..8d94b40a5a12fc23a78a0dad3b61d39111b9ab29 100644
+--- a/vello_tests/snapshots/glyphs_colr_noto_rotated.png
++++ b/vello_tests/snapshots/glyphs_colr_noto_rotated.png
+@@ -1,3 +1,3 @@
+ version https://git-lfs.github.com/spec/v1
+-oid sha256:daac228a4f34fb7d7462435f149c4cfc5e68372a959299e62c8386741f19caec
+-size 10668
++oid sha256:0f7f280f577ad8176a35b7a7264cb66b9edac85e6b07ab61803e684d19a3a016
++size 10629
+diff --git a/vello_tests/snapshots/glyphs_colr_noto_rotated_cached.png b/vello_tests/snapshots/glyphs_colr_noto_rotated_cached.png
+index 671c6682253da5df697f4f9587e65c239cf927b3..8d94b40a5a12fc23a78a0dad3b61d39111b9ab29 100644
+--- a/vello_tests/snapshots/glyphs_colr_noto_rotated_cached.png
++++ b/vello_tests/snapshots/glyphs_colr_noto_rotated_cached.png
+@@ -1,3 +1,3 @@
+ version https://git-lfs.github.com/spec/v1
+-oid sha256:daac228a4f34fb7d7462435f149c4cfc5e68372a959299e62c8386741f19caec
+-size 10668
++oid sha256:0f7f280f577ad8176a35b7a7264cb66b9edac85e6b07ab61803e684d19a3a016
++size 10629
+diff --git a/vello_tests/snapshots/glyphs_colr_noto_rotated_scaled.png b/vello_tests/snapshots/glyphs_colr_noto_rotated_scaled.png
+index e3162212fe751ad9235b527dfb10e40ee17890db..f8a39fd522e820a7370865328b072fa4d4f629e0 100644
+--- a/vello_tests/snapshots/glyphs_colr_noto_rotated_scaled.png
++++ b/vello_tests/snapshots/glyphs_colr_noto_rotated_scaled.png
+@@ -1,3 +1,3 @@
+ version https://git-lfs.github.com/spec/v1
+-oid sha256:6b2364eb3921c2327ee41623f0093ad0ff4c6acd761eb85573ddd18988cc622d
+-size 18193
++oid sha256:d01fa2182825268234883f3e089567e0702b4fc740b59ba6545d444567149a95
++size 18104
+diff --git a/vello_tests/snapshots/glyphs_colr_noto_rotated_scaled_cached.png b/vello_tests/snapshots/glyphs_colr_noto_rotated_scaled_cached.png
+index e3162212fe751ad9235b527dfb10e40ee17890db..f8a39fd522e820a7370865328b072fa4d4f629e0 100644
+--- a/vello_tests/snapshots/glyphs_colr_noto_rotated_scaled_cached.png
++++ b/vello_tests/snapshots/glyphs_colr_noto_rotated_scaled_cached.png
+@@ -1,3 +1,3 @@
+ version https://git-lfs.github.com/spec/v1
+-oid sha256:6b2364eb3921c2327ee41623f0093ad0ff4c6acd761eb85573ddd18988cc622d
+-size 18193
++oid sha256:d01fa2182825268234883f3e089567e0702b4fc740b59ba6545d444567149a95
++size 18104
+diff --git a/vello_tests/snapshots/glyphs_colr_noto_rotated_scaled_non_uniform.png b/vello_tests/snapshots/glyphs_colr_noto_rotated_scaled_non_uniform.png
+index 0fd1b79f659c901601c565aa15491488620fdd5d..ddd8ee458b89edbb4f27094eac6b39edb9d39ea5 100644
+--- a/vello_tests/snapshots/glyphs_colr_noto_rotated_scaled_non_uniform.png
++++ b/vello_tests/snapshots/glyphs_colr_noto_rotated_scaled_non_uniform.png
+@@ -1,3 +1,3 @@
+ version https://git-lfs.github.com/spec/v1
+-oid sha256:fc3554e8cdbad549527fadf7bcdefcbf495943b0f7f5697766c1c982654e7586
+-size 10818
++oid sha256:fc529e52b4542f593a74a8c0d7526256146e3c3d036151899ec7bc6d7055a359
++size 10822
+diff --git a/vello_tests/snapshots/glyphs_colr_noto_rotated_scaled_non_uniform_cached.png b/vello_tests/snapshots/glyphs_colr_noto_rotated_scaled_non_uniform_cached.png
+index 0fd1b79f659c901601c565aa15491488620fdd5d..ddd8ee458b89edbb4f27094eac6b39edb9d39ea5 100644
+--- a/vello_tests/snapshots/glyphs_colr_noto_rotated_scaled_non_uniform_cached.png
++++ b/vello_tests/snapshots/glyphs_colr_noto_rotated_scaled_non_uniform_cached.png
+@@ -1,3 +1,3 @@
+ version https://git-lfs.github.com/spec/v1
+-oid sha256:fc3554e8cdbad549527fadf7bcdefcbf495943b0f7f5697766c1c982654e7586
+-size 10818
++oid sha256:fc529e52b4542f593a74a8c0d7526256146e3c3d036151899ec7bc6d7055a359
++size 10822
+diff --git a/vello_tests/snapshots/glyphs_colr_noto_scaled_2x.png b/vello_tests/snapshots/glyphs_colr_noto_scaled_2x.png
+index 60b5fdb7e5f2b4b3822ae6ba4e5a25953abe61f8..8f5b90c5b7ed0a6a75939951b61756eb9df3cb2c 100644
+--- a/vello_tests/snapshots/glyphs_colr_noto_scaled_2x.png
++++ b/vello_tests/snapshots/glyphs_colr_noto_scaled_2x.png
+@@ -1,3 +1,3 @@
+ version https://git-lfs.github.com/spec/v1
+-oid sha256:1a95de0a2033c3abe89e063d23eefec21107dbb18cdaf3d59326556438b8bccf
+-size 21444
++oid sha256:00af8387ea9997af3afdf34c509c4fc2801012fbbe80adb7a0d0a92dad830093
++size 21442
+diff --git a/vello_tests/snapshots/glyphs_colr_noto_scaled_2x_cached.png b/vello_tests/snapshots/glyphs_colr_noto_scaled_2x_cached.png
+index 5aa4f7b9bec6a23d5d828410d8979395d37eab8b..76dde7f0bcd5ebc85f2b422b7c1b1139548a0594 100644
+--- a/vello_tests/snapshots/glyphs_colr_noto_scaled_2x_cached.png
++++ b/vello_tests/snapshots/glyphs_colr_noto_scaled_2x_cached.png
+@@ -1,3 +1,3 @@
+ version https://git-lfs.github.com/spec/v1
+-oid sha256:17add464523b3269fd8f366026525bda69e306d05a980a5a0dc8e0279d4ec09e
+-size 21582
++oid sha256:19b1c9a4385afddda709044cb58ee7bb098c373a689d125c53d65e314bad5b1d
++size 21413
+diff --git a/vello_tests/snapshots/glyphs_colr_noto_scaled_half.png b/vello_tests/snapshots/glyphs_colr_noto_scaled_half.png
+index a9030478178d2dd3c2cd0f18853d99695f176053..4d5980aec273a89e5f1705041cfc5522ba462408 100644
+--- a/vello_tests/snapshots/glyphs_colr_noto_scaled_half.png
++++ b/vello_tests/snapshots/glyphs_colr_noto_scaled_half.png
+@@ -1,3 +1,3 @@
+ version https://git-lfs.github.com/spec/v1
+-oid sha256:70a7957d8d1213a7d1d936055b1602270fa63331b24245a194e1942802dd0b5b
+-size 4268
++oid sha256:c5cb9dc09c70894d5c5d5abe33a637d24c4c68ce02f3f69da73b4486f70df3f3
++size 4271
+diff --git a/vello_tests/snapshots/glyphs_colr_noto_scaled_half_cached.png b/vello_tests/snapshots/glyphs_colr_noto_scaled_half_cached.png
+index 8f332e6af8dcb8d0c34db73a54dec7d30491214a..40fcfbcb32c00a90edf0acbf83c7913dede21dbc 100644
+--- a/vello_tests/snapshots/glyphs_colr_noto_scaled_half_cached.png
++++ b/vello_tests/snapshots/glyphs_colr_noto_scaled_half_cached.png
+@@ -1,3 +1,3 @@
+ version https://git-lfs.github.com/spec/v1
+-oid sha256:fa63f5845a6249832b9cd37801e54d79d37ba29f4d8d5b0eeed0af7049f8d344
+-size 4325
++oid sha256:5f9cad11768d1aee56343c0fcebe0602880a1c2cdfd4d5489b6705595f96670e
++size 4226
+diff --git a/vello_tests/snapshots/glyphs_colr_noto_scaled_non_uniform.png b/vello_tests/snapshots/glyphs_colr_noto_scaled_non_uniform.png
+index 155ad7012c7c4d2c07459ddb44c731cd79d0f6a0..a73cac4722b5718bf65e964841f8ad47319a4bd4 100644
+--- a/vello_tests/snapshots/glyphs_colr_noto_scaled_non_uniform.png
++++ b/vello_tests/snapshots/glyphs_colr_noto_scaled_non_uniform.png
+@@ -1,3 +1,3 @@
+ version https://git-lfs.github.com/spec/v1
+-oid sha256:723e5c0656ab8c5ef030e4149046aef24629e05d089fb386ea0d5d21fb10913b
+-size 11479
++oid sha256:c5c5ec42db18394efa807dc46fb99178597a739ff79eef7b93a8353b1ee85b74
++size 11491
+diff --git a/vello_tests/snapshots/glyphs_colr_noto_scaled_non_uniform_cached.png b/vello_tests/snapshots/glyphs_colr_noto_scaled_non_uniform_cached.png
+index 155ad7012c7c4d2c07459ddb44c731cd79d0f6a0..a73cac4722b5718bf65e964841f8ad47319a4bd4 100644
+--- a/vello_tests/snapshots/glyphs_colr_noto_scaled_non_uniform_cached.png
++++ b/vello_tests/snapshots/glyphs_colr_noto_scaled_non_uniform_cached.png
+@@ -1,3 +1,3 @@
+ version https://git-lfs.github.com/spec/v1
+-oid sha256:723e5c0656ab8c5ef030e4149046aef24629e05d089fb386ea0d5d21fb10913b
+-size 11479
++oid sha256:c5c5ec42db18394efa807dc46fb99178597a739ff79eef7b93a8353b1ee85b74
++size 11491
+diff --git a/vello_tests/snapshots/glyphs_colr_noto_stroked.png b/vello_tests/snapshots/glyphs_colr_noto_stroked.png
+index c0fc52ee55b8ee1701890fbcf2b932697fc6542f..06a75c40deed5830e9ba8464b35b7208992d5fa6 100644
+--- a/vello_tests/snapshots/glyphs_colr_noto_stroked.png
++++ b/vello_tests/snapshots/glyphs_colr_noto_stroked.png
+@@ -1,3 +1,3 @@
+ version https://git-lfs.github.com/spec/v1
+-oid sha256:6688ea074679e4de4ae03cc8bd2066393f126893a7a4944b1cfccf3d601d59a7
+-size 9934
++oid sha256:2f9e56bfcddd14436060f468ce8f1ff7cd87a1e2cb40338a7eeed60cb70064bd
++size 9932
+diff --git a/vello_tests/snapshots/glyphs_colr_noto_stroked_cached.png b/vello_tests/snapshots/glyphs_colr_noto_stroked_cached.png
+index 1e4dafda4966a2e8bf113c3b557749dc0cc8f3b5..2d96e61809651c2bf1eed75f5bb4917dad32117e 100644
+--- a/vello_tests/snapshots/glyphs_colr_noto_stroked_cached.png
++++ b/vello_tests/snapshots/glyphs_colr_noto_stroked_cached.png
+@@ -1,3 +1,3 @@
+ version https://git-lfs.github.com/spec/v1
+-oid sha256:edaa0c60a1eab301d1475073fbb1e4578c9b6baef59e42c0208918227195b2eb
+-size 9926
++oid sha256:4d55d219309359215679096a340f3341f51b732d2e24076c5789faa3ffe5480e
++size 9856
+diff --git a/vello_tests/snapshots/glyphs_colr_test_glyphs_cached.png b/vello_tests/snapshots/glyphs_colr_test_glyphs_cached.png
+index cd9000c0fe2efee4fa49d5d47b15a1acf4029ea4..873a8fb19994483dfb8acc7bce5e9c104aee588c 100644
+--- a/vello_tests/snapshots/glyphs_colr_test_glyphs_cached.png
++++ b/vello_tests/snapshots/glyphs_colr_test_glyphs_cached.png
+@@ -1,3 +1,3 @@
+ version https://git-lfs.github.com/spec/v1
+-oid sha256:15dbdfb438462c9b595cf26cdbfad687ecd7dcca88b065a7bf6fc17e74b063a5
+-size 124215
++oid sha256:fc7b297a977af5c2164b6ec52fac8375a4bca2899c49f0810e645c0a66bd94ff
++size 122982
+diff --git a/vello_tests/snapshots/glyphs_colr_twemoji_edge_aliasing_cached.png b/vello_tests/snapshots/glyphs_colr_twemoji_edge_aliasing_cached.png
+index ff19588006fc39b30f233a7b944300a3f89cc0c8..16ad1600ad522aca2566afebd25749c89779f1f6 100644
+--- a/vello_tests/snapshots/glyphs_colr_twemoji_edge_aliasing_cached.png
++++ b/vello_tests/snapshots/glyphs_colr_twemoji_edge_aliasing_cached.png
+@@ -1,3 +1,3 @@
+ version https://git-lfs.github.com/spec/v1
+-oid sha256:44709cc7e62e523693ca19bb096d5f2dafcf029b77460bcad05ef1debbc45658
+-size 1197
++oid sha256:b5119faa2a9e2ae7cd9a9b0761c1c6f2f6c38c8ada668ddfad069167fa58d8aa
++size 1154
+diff --git a/vello_tests/snapshots/glyphs_colr_upright_then_transformed.png b/vello_tests/snapshots/glyphs_colr_upright_then_transformed.png
+index b4f7418c157d9dec96cc7f209b9fe7f9db3a8473..4016df825043c1cee4b3392fa01901e68b7140e5 100644
+--- a/vello_tests/snapshots/glyphs_colr_upright_then_transformed.png
++++ b/vello_tests/snapshots/glyphs_colr_upright_then_transformed.png
+@@ -1,3 +1,3 @@
+ version https://git-lfs.github.com/spec/v1
+-oid sha256:e81a3119dc1efb11a91946ad61d17f4c094692d91dfadd788967925ee43a204b
+-size 19937
++oid sha256:46de060e122217dfa6d432c0778d8f9ccbf04c942fa6565f9afe60cb11bfbdc4
++size 19950
+diff --git a/vello_tests/snapshots/glyphs_colr_upright_then_transformed_cached.png b/vello_tests/snapshots/glyphs_colr_upright_then_transformed_cached.png
+index b52027990d3ee693307093f90a5c199cf659eaaa..ea6b1333e9851e4002cc96ef01e31e29842146c7 100644
+--- a/vello_tests/snapshots/glyphs_colr_upright_then_transformed_cached.png
++++ b/vello_tests/snapshots/glyphs_colr_upright_then_transformed_cached.png
+@@ -1,3 +1,3 @@
+ version https://git-lfs.github.com/spec/v1
+-oid sha256:8f33d828492ad1cd12879ce65fde6f6b7cc7977906a42d388a7194be456e9377
+-size 19946
++oid sha256:abf7e9523bc2d111455193a7798f0ad6b83ee7af24a6d61a80562341b73a5d0e
++size 19920
+diff --git a/vello_tests/snapshots/glyphs_transform_composition_rows_colr.png b/vello_tests/snapshots/glyphs_transform_composition_rows_colr.png
+index 6e3e87b7b2f1597f9feb6be855f0df1cc403c786..13e7a4dde0e7e94c536060bf714aa72946ad0bfe 100644
+--- a/vello_tests/snapshots/glyphs_transform_composition_rows_colr.png
++++ b/vello_tests/snapshots/glyphs_transform_composition_rows_colr.png
+@@ -1,3 +1,3 @@
+ version https://git-lfs.github.com/spec/v1
+-oid sha256:55751c684d2314779d456701e39b218ff72f6cf41ebdc349abe193e39900dcd1
+-size 29930
++oid sha256:4ae3179a56f6949657000023746ca1c5741c3c641ea5a3bcdb8f5737bd6831c7
++size 29939
+diff --git a/vello_tests/snapshots/glyphs_transform_composition_rows_colr_cached.png b/vello_tests/snapshots/glyphs_transform_composition_rows_colr_cached.png
+index 0028274c68aa29c373b24c091cc3d3c6c152386c..7b24b8c303aad1c4de5d6125b117e0e84284d977 100644
+--- a/vello_tests/snapshots/glyphs_transform_composition_rows_colr_cached.png
++++ b/vello_tests/snapshots/glyphs_transform_composition_rows_colr_cached.png
+@@ -1,3 +1,3 @@
+ version https://git-lfs.github.com/spec/v1
+-oid sha256:5fbb2bed6193363f96039a1991ec5d6bc80b225cf3dcf704ec866ec73b8c8a78
+-size 25132
++oid sha256:427aeac27f16d22995defb19882ada1e98f103cbab9a930bb2ff42a6031ddbf6
++size 25119
+diff --git a/vello_tests/snapshots/glyphs_transform_composition_rows_colr_hinted.png b/vello_tests/snapshots/glyphs_transform_composition_rows_colr_hinted.png
+index 6e3e87b7b2f1597f9feb6be855f0df1cc403c786..13e7a4dde0e7e94c536060bf714aa72946ad0bfe 100644
+--- a/vello_tests/snapshots/glyphs_transform_composition_rows_colr_hinted.png
++++ b/vello_tests/snapshots/glyphs_transform_composition_rows_colr_hinted.png
+@@ -1,3 +1,3 @@
+ version https://git-lfs.github.com/spec/v1
+-oid sha256:55751c684d2314779d456701e39b218ff72f6cf41ebdc349abe193e39900dcd1
+-size 29930
++oid sha256:4ae3179a56f6949657000023746ca1c5741c3c641ea5a3bcdb8f5737bd6831c7
++size 29939
+diff --git a/vello_tests/snapshots/glyphs_transform_composition_rows_colr_hinted_cached.png b/vello_tests/snapshots/glyphs_transform_composition_rows_colr_hinted_cached.png
+index 0028274c68aa29c373b24c091cc3d3c6c152386c..7b24b8c303aad1c4de5d6125b117e0e84284d977 100644
+--- a/vello_tests/snapshots/glyphs_transform_composition_rows_colr_hinted_cached.png
++++ b/vello_tests/snapshots/glyphs_transform_composition_rows_colr_hinted_cached.png
+@@ -1,3 +1,3 @@
+ version https://git-lfs.github.com/spec/v1
+-oid sha256:5fbb2bed6193363f96039a1991ec5d6bc80b225cf3dcf704ec866ec73b8c8a78
+-size 25132
++oid sha256:427aeac27f16d22995defb19882ada1e98f103cbab9a930bb2ff42a6031ddbf6
++size 25119

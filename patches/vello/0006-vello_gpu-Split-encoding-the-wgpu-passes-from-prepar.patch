@@ -1,0 +1,303 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Wu <yuweiwu@pm.me>
+Date: Wed, 30 Dec 2026 06:34:16 +0900
+Subject: [PATCH] vello_gpu: Split encoding the wgpu passes from preparing them
+
+Each pass has a function that takes its instances, or where they are in
+the strips' arena, and only encodes. No change in what is rendered.
+---
+ vello_gpu/src/blend.rs                     | 22 +++++-
+ vello_gpu/src/render/wgpu/mod.rs           |  7 +-
+ vello_gpu/src/render/wgpu/passes/blend.rs  | 28 +++-----
+ vello_gpu/src/render/wgpu/passes/filter.rs | 79 ++++++++++++++--------
+ vello_gpu/src/render/wgpu/passes/strip.rs  | 31 +++++++--
+ vello_gpu/src/render/wgpu/resources.rs     |  5 +-
+ 6 files changed, 112 insertions(+), 60 deletions(-)
+
+diff --git a/vello_gpu/src/blend.rs b/vello_gpu/src/blend.rs
+index 36141844368aa255db33e3c11277045751199695..4e382d585e8847f6d8556b73320395db9005bd69 100644
+--- a/vello_gpu/src/blend.rs
++++ b/vello_gpu/src/blend.rs
+@@ -6,7 +6,7 @@
+ use crate::copy::GpuCopyInstance;
+ use crate::schedule::round::BlendOp;
+ use crate::target::TextureParity;
+-use crate::util::{pack_opacity, pack_u16_pair};
++use crate::util::{RangedSlice, pack_opacity, pack_u16_pair};
+ use bytemuck::{Pod, Zeroable};
+ use vello_common::geometry::{RectU16, SizeU16};
+ use vello_common::peniko::{Compose, Mix};
+@@ -82,6 +82,26 @@ impl GpuBlendInstance {
+         }
+     }
+ 
++    /// Call `push` with the instances of a blend pass.
++    pub(crate) fn for_each(
++        blends: RangedSlice<'_, BlendOp>,
++        blend_strips: &[BlendStrip],
++        texture_size: SizeU16,
++        mut push: impl FnMut(Self),
++    ) {
++        for blend in blends.iter() {
++            if let Some(range) = &blend.clip_strips {
++                for strip in &blend_strips
++                    [usize::try_from(range.start).unwrap()..usize::try_from(range.end).unwrap()]
++                {
++                    push(Self::new(blend, Some(*strip), texture_size));
++                }
++            } else {
++                push(Self::new(blend, None, texture_size));
++            }
++        }
++    }
++
+     pub(crate) fn copy_from_scratch(self) -> GpuCopyInstance {
+         GpuCopyInstance {
+             // Remember that for blending, the scratch texture
+diff --git a/vello_gpu/src/render/wgpu/mod.rs b/vello_gpu/src/render/wgpu/mod.rs
+index be0619464a8d02e028e528b9b2c729b4fb0f220f..6333e0e2b00a610c26537e3ba1ea15ed639c3569 100644
+--- a/vello_gpu/src/render/wgpu/mod.rs
++++ b/vello_gpu/src/render/wgpu/mod.rs
+@@ -442,8 +442,11 @@ impl Renderer {
+             current_allocations,
+             |id, image, region| texture_bindings.encode_paint(id, image, region, view.texture()),
+         )?;
+-        self.resources
+-            .prepare_intermediate_textures(&self.device, &self.programs, &schedule);
++        self.resources.prepare_intermediate_textures(
++            &self.device,
++            &self.programs,
++            schedule.intermediate_texture_requirements(),
++        );
+         // TODO: For the time being, we upload the entire alpha buffer as one big chunk. As a future
+         // refinement, we could have a bounded alpha buffer, and break draws when the alpha
+         // buffer fills.
+diff --git a/vello_gpu/src/render/wgpu/passes/blend.rs b/vello_gpu/src/render/wgpu/passes/blend.rs
+index 2f78f545b789754b2220ea20dc527de76d34b235..8ed7e017644937498a7885dcb8540adf568222ef 100644
+--- a/vello_gpu/src/render/wgpu/passes/blend.rs
++++ b/vello_gpu/src/render/wgpu/passes/blend.rs
+@@ -140,6 +140,16 @@ impl RendererContext<'_> {
+         bindings: BlendPassBindings,
+     ) {
+         let texture_size = self.texture_size();
++        let instances = &mut self.scratch_buffers.blend_instances;
++        instances.clear();
++        GpuBlendInstance::for_each(blends, blend_strips, texture_size, |instance| {
++            instances.push(instance);
++        });
++        self.encode_blend_pass(bindings);
++    }
++
++    /// Encode the pass of the instances in `scratch_buffers.blend_instances`.
++    pub(crate) fn encode_blend_pass(&mut self, bindings: BlendPassBindings) {
+         if !self
+             .resources
+             .blend_layer_bind_groups
+@@ -165,24 +175,6 @@ impl RendererContext<'_> {
+         }
+         let blend_layer_bind_group = &self.resources.blend_layer_bind_groups[&bindings];
+ 
+-        self.scratch_buffers.blend_instances.clear();
+-
+-        for blend in blends.iter() {
+-            if let Some(range) = &blend.clip_strips {
+-                self.scratch_buffers.blend_instances.extend(
+-                    blend_strips[usize::try_from(range.start).unwrap()
+-                        ..usize::try_from(range.end).unwrap()]
+-                        .iter()
+-                        .copied()
+-                        .map(|strip| GpuBlendInstance::new(blend, Some(strip), texture_size)),
+-                );
+-            } else {
+-                self.scratch_buffers
+-                    .blend_instances
+-                    .push(GpuBlendInstance::new(blend, None, texture_size));
+-            }
+-        }
+-
+         let instance_count = u32::try_from(self.scratch_buffers.blend_instances.len()).unwrap();
+         let instance_buffer = self
+             .device
+diff --git a/vello_gpu/src/render/wgpu/passes/filter.rs b/vello_gpu/src/render/wgpu/passes/filter.rs
+index 4862818675a3c0f58a25be6efac02d536f871354..ae9789be7d999758aa8277ee21ed3260c277d430 100644
+--- a/vello_gpu/src/render/wgpu/passes/filter.rs
++++ b/vello_gpu/src/render/wgpu/passes/filter.rs
+@@ -4,6 +4,7 @@
+ //! The filter pass.
+ 
+ use crate::RenderError;
++use crate::copy::GpuCopyInstance;
+ use crate::render::wgpu::passes::copy::encode_copy_pass;
+ use crate::render::wgpu::passes::{Programs, RendererContext};
+ use crate::render::wgpu::resources::GpuResources;
+@@ -200,6 +201,19 @@ impl RendererContext<'_> {
+         plan: &FilterPassPlan,
+         bindings: FilterPassBindings,
+     ) {
++        self.ensure_filter_bind_groups(bindings);
++        for phase in plan.phases() {
++            if let Some(copy_pass) = phase.copy_pass() {
++                self.encode_filter_copy(bindings, copy_pass);
++            }
++
++            for (step_index, instances) in phase.steps().enumerate() {
++                self.encode_filter_step(bindings, step_index, instances);
++            }
++        }
++    }
++
++    pub(crate) fn ensure_filter_bind_groups(&mut self, bindings: FilterPassBindings) {
+         if !self
+             .resources
+             .filter_pair_bind_groups
+@@ -233,37 +247,44 @@ impl RendererContext<'_> {
+                 },
+             );
+         }
+-        let resources = &*self.resources;
+-        let filter_pair_bind_groups = &resources.filter_pair_bind_groups[&bindings];
++    }
+ 
+-        for phase in plan.phases() {
+-            if let Some(copy_pass) = phase.copy_pass() {
+-                encode_copy_pass(
+-                    self.device,
+-                    self.encoder,
+-                    &self.programs.copy.pipeline,
+-                    copy_pass,
+-                    &filter_pair_bind_groups.copy_source,
+-                    resources.scratch_view(),
+-                    "Filter Copy Pass",
+-                );
+-            }
++    /// Encode the copies that begin a phase, with the bind groups there already.
++    pub(crate) fn encode_filter_copy(
++        &mut self,
++        bindings: FilterPassBindings,
++        copies: &[GpuCopyInstance],
++    ) {
++        encode_copy_pass(
++            self.device,
++            self.encoder,
++            &self.programs.copy.pipeline,
++            copies,
++            &self.resources.filter_pair_bind_groups[&bindings].copy_source,
++            self.resources.scratch_view(),
++            "Filter Copy Pass",
++        );
++    }
+ 
+-            for (step_index, instances) in phase.steps().enumerate() {
+-                let input = bindings.input(step_index);
+-                let output = bindings.output(step_index);
+-                encode_filter_pass(
+-                    self.device,
+-                    self.encoder,
+-                    resources,
+-                    &self.programs.filter.pipeline,
+-                    instances,
+-                    &filter_pair_bind_groups.inputs[input.texture_parity.get_parity()],
+-                    &resources.filter_original_bind_group,
+-                    output,
+-                );
+-            }
+-        }
++    /// Encode a step of a phase, with the bind groups there already.
++    pub(crate) fn encode_filter_step(
++        &mut self,
++        bindings: FilterPassBindings,
++        step: usize,
++        instances: &[FilterInstanceData],
++    ) {
++        let resources = &*self.resources;
++        let input = bindings.input(step);
++        encode_filter_pass(
++            self.device,
++            self.encoder,
++            resources,
++            &self.programs.filter.pipeline,
++            instances,
++            &resources.filter_pair_bind_groups[&bindings].inputs[input.texture_parity.get_parity()],
++            &resources.filter_original_bind_group,
++            bindings.output(step),
++        );
+     }
+ }
+ 
+diff --git a/vello_gpu/src/render/wgpu/passes/strip.rs b/vello_gpu/src/render/wgpu/passes/strip.rs
+index 188f2aa9df7d5097ec44fbbbf9a966cabe8bb113..017064c7bf8faf027a03fb0c9a6bdec035cf85de 100644
+--- a/vello_gpu/src/render/wgpu/passes/strip.rs
++++ b/vello_gpu/src/render/wgpu/passes/strip.rs
+@@ -447,17 +447,29 @@ impl RendererContext<'_> {
+         if opaque_count == 0 && alpha_count == 0 {
+             return;
+         }
+-        // Create bind groups for all external textures used by this pass.
+-        for run in external_texture_runs {
+-            self.external_texture_bind_group_for_textures(run.bindings);
+-        }
+-
+         let strips_range =
+             self.resources
+                 .upload_strip_pair(self.encoder, opaque_strips, alpha_strips);
+-        let opaque_count = opaque_count as u32;
+-        let alpha_count = alpha_count as u32;
++        self.encode_strip_pass(
++            strips_range,
++            opaque_count as u32,
++            alpha_count as u32,
++            external_texture_runs,
++            target,
++            child_layer_texture,
++        );
++    }
+ 
++    /// Render the strips that are in `strips_range` of the arena already.
++    pub(crate) fn encode_strip_pass(
++        &mut self,
++        strips_range: Range<u64>,
++        opaque_count: u32,
++        alpha_count: u32,
++        external_texture_runs: &[ExternalTextureRun],
++        target: DrawPassTarget,
++        child_layer_texture: Option<LayerTextureId>,
++    ) {
+         let color_load_op = if matches!(target, DrawPassTarget::Root(_)) {
+             self.take_root_load_op()
+         } else {
+@@ -522,6 +534,11 @@ impl RendererContext<'_> {
+                 .insert(bind_group_key, bind_group);
+         }
+ 
++        // Create bind groups for all external textures used by this pass.
++        for run in external_texture_runs {
++            self.external_texture_bind_group_for_textures(run.bindings);
++        }
++
+         let resources = &*self.resources;
+         let view = match target {
+             DrawPassTarget::Root(_) => self.view,
+diff --git a/vello_gpu/src/render/wgpu/resources.rs b/vello_gpu/src/render/wgpu/resources.rs
+index 498769cb0d6f77ad81851748500d4f5e19515e2d..dd6e940baeb74cf94ed4d10543c33f778168ff19 100644
+--- a/vello_gpu/src/render/wgpu/resources.rs
++++ b/vello_gpu/src/render/wgpu/resources.rs
+@@ -18,7 +18,7 @@ use crate::{
+         Config,
+         common::{DataTexture, DataTextureFormat, GpuEncodedPaint, ScratchTexture},
+     },
+-    schedule::Schedule,
++    schedule::IntermediateTextureRequirements,
+     target::{BlendPassBindings, FilterPassBindings, LayerTextureId},
+ };
+ use crate::{RenderError, ResourceTexture};
+@@ -470,9 +470,8 @@ impl GpuResources {
+         &mut self,
+         device: &Device,
+         programs: &Programs,
+-        schedule: &Schedule,
++        requirements: IntermediateTextureRequirements,
+     ) {
+-        let requirements = schedule.intermediate_texture_requirements();
+         let texture_size = requirements.size;
+         let current_size = self.texture_size;
+         let allocations = requirements.allocations;

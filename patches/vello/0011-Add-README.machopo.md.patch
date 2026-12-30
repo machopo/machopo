@@ -1,19 +1,19 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Wu <yuweiwu@pm.me>
-Date: Tue, 29 Dec 2026 21:49:57 +0900
+Date: Wed, 30 Dec 2026 06:53:53 +0900
 Subject: [PATCH] Add README.machopo.md
 
 ---
- README.machopo.md | 71 +++++++++++++++++++++++++++++++++++++++++++++++
- 1 file changed, 71 insertions(+)
+ README.machopo.md | 82 +++++++++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 82 insertions(+)
  create mode 100644 README.machopo.md
 
 diff --git a/README.machopo.md b/README.machopo.md
 new file mode 100644
-index 0000000000000000000000000000000000000000..8a7d5fa02b46be3b14be215c4c616ab359b74263
+index 0000000000000000000000000000000000000000..8b8c2ffec44c9e4344ddc4c5b95c4714e8336baf
 --- /dev/null
 +++ b/README.machopo.md
-@@ -0,0 +1,71 @@
+@@ -0,0 +1,82 @@
 +# vello (machopo's fork)
 +
 +| | |
@@ -23,7 +23,7 @@ index 0000000000000000000000000000000000000000..8a7d5fa02b46be3b14be215c4c616ab3
 +| Branch | `machopo`, from upstream's `main` at `b14c41d435` (2026-12-21); the fork's `main` is upstream's, untouched |
 +| Version | 0.5.0 in `Cargo.toml` (`vello_cpu`, `vello_common`, `vello_gpu`; `glifo` 0.6.0): the unreleased changes since those |
 +| License | Apache-2.0 OR MIT (`LICENSE-APACHE`, `LICENSE-MIT`) |
-+| Used by | machopo's `crates/raster` (`vello_cpu` and `glifo`: tiles and canvases drawn from machopo's display lists) and `crates/viz` (`vello_common`: how a blur is planned), as git dependencies pinned by `rev` |
++| Used by | machopo's `crates/raster` (`vello_cpu` and `glifo`: tiles and canvases drawn from machopo's display lists; `vello_gpu`: the same tiles for the GPU) and `crates/viz` (`vello_common`: how a blur is planned; `vello_gpu`: playing the tiles a renderer recorded), as git dependencies pinned by `rev` |
 +
 +## Why a fork
 +
@@ -47,6 +47,11 @@ index 0000000000000000000000000000000000000000..8a7d5fa02b46be3b14be215c4c616ab3
 +| sparse_strips: Add `ColorMatrix` filter | CSS's `grayscale()`, `invert()` and the like, in `vello_cpu` and `vello_gpu`. | Pull request 1765's second commit |
 +| glifo: Skip the glyph atlas for rotated, skewed and stretched runs | Such a run drew the upright glyphs the atlas had. | Pull request 2155, open; its two commits as one, with three reference images made again on the newer main |
 +| vello_gpu: Let callers configure how long glyphs stay in the atlas | `RenderSettings::with_glyph_cache_config`: with a render a tile, the 64 renders a glyph stays by default pass within a frame. | To be sent |
++| vello_gpu: Split encoding the wgpu passes from preparing them | Moves code only, for the next commit. | Fork only, with the next commit |
++| vello_gpu: Render in two processes | The `remote` module: a renderer process prepares tiles without a GPU, and the GPU process, which doesn't trust it, checks and draws them. | Fork only: only a browser has these two processes. To be offered once machopo has used it for some time |
++| glifo: Make room in the glyph atlas when it is full | A page with more glyphs than the atlas has room for (long Chinese and Japanese ones) drew the others as paths each time. | To be sent |
++| glifo: Place cached COLR glyphs at whole pixels | At half a pixel, which of two texels is drawn depended on the GPU; and the atlas had the glyph up to half a pixel off. 26 reference images made again. | To be sent |
++| glifo: Place cached glyphs a hair below a whole pixel at it | 99.99999, which a transform makes of 100, was drawn a pixel too high. Two reference images made again. | To be sent |
 +| Add README.machopo.md | This file. Always the last commit, and the only one that changes it, so that the others can go upstream as they are. | Fork only |
 +
 +A commit taken from a pull request keeps its author. When upstream merges
@@ -68,7 +73,13 @@ index 0000000000000000000000000000000000000000..8a7d5fa02b46be3b14be215c4c616ab3
 +LFS: they need `git lfs pull` first. They draw with the GPU too: compare
 +with what plain upstream gives on the same one, as some fail on some GPUs
 +(with Mesa's lavapipe, `VK_DRIVER_FILES` set to its file, those we know of
-+pass).
++pass). With `VELLO_REMOTE=1` they draw through `remote`'s two halves instead,
++which must give the same images: run them that way after changing `vello_gpu`,
++and after each update from upstream.
++
++`wgpu_remote`'s tests damage batches at random. After changing what the player
++reads, run more of them, with other numbers: `VELLO_REMOTE_ROUNDS=2500
++VELLO_REMOTE_SEED=<n>`.
 +
 +Then, in machopo, `cargo test -p raster` and the reftests and WPT of what
 +the change touches.

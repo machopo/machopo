@@ -1,0 +1,273 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Wu <yuweiwu@pm.me>
+Date: Wed, 30 Dec 2026 06:38:03 +0900
+Subject: [PATCH] glifo: Make room in the glyph atlas when it is full
+
+Entries only went when they weren't used for long enough. Until then,
+glyphs that found the atlas full were drawn as paths, each time.
+---
+ glifo/CHANGELOG.md       |   1 +
+ glifo/src/atlas/cache.rs | 179 +++++++++++++++++++++++++++++++++++++--
+ 2 files changed, 174 insertions(+), 6 deletions(-)
+
+diff --git a/glifo/CHANGELOG.md b/glifo/CHANGELOG.md
+index 9103f06ffcb7b248c8ec582090520e345714eea2..0617aa706a480e4e48ea6d18cba6c0a66a6029e2 100644
+--- a/glifo/CHANGELOG.md
++++ b/glifo/CHANGELOG.md
+@@ -28,6 +28,7 @@ This release has an [MSRV][] of 1.89.
+ 
+ - PNG bitmap glyphs being decoded on every draw, even when they were already in the glyph atlas.
+ - Skip-ink decorations ignoring each glyph's `y` position, so they cut gaps for glyphs raised above the line and drew through glyphs lowered into it.
++- Glyphs that find the glyph atlas full being drawn as paths until other glyphs have been unused for long enough. `GlyphAtlas::maintain` now evicts the quarter of the glyphs that were unused for longest when a glyph found no space.
+ - Rotated, skewed and stretched text drawn upright or at the wrong size, and color glyphs drawn cropped, when the glyph atlas held the same glyphs from a differently transformed run. ([#2155][] by [@AdrianEddy][])
+ 
+ ## [0.6.0][] - 2026-12-07
+diff --git a/glifo/src/atlas/cache.rs b/glifo/src/atlas/cache.rs
+index 717ea2b215ac93df13383736ea011f9a98abcfe9..225406577fb9d567c865c6dc196f4dc32a1c7068 100644
+--- a/glifo/src/atlas/cache.rs
++++ b/glifo/src/atlas/cache.rs
+@@ -18,6 +18,7 @@ use hashbrown::hash_map::RawEntryMut;
+ use smallvec::SmallVec;
+ pub use vello_common::image_cache::ImageCache;
+ pub use vello_common::multi_atlas::AtlasConfig;
++use vello_common::multi_atlas::AtlasError;
+ use vello_common::paint::ImageId;
+ 
+ /// Deterministic hash map type alias.
+@@ -129,6 +130,8 @@ pub struct GlyphAtlas {
+     last_eviction_serial: u64,
+     /// Total cached glyph count (across all maps).
+     entry_count: usize,
++    /// Whether a glyph found no space since the last `maintain`.
++    full: bool,
+     /// Bitmap glyphs awaiting GPU upload.
+     pending_uploads: Vec<PendingBitmapUpload>,
+     /// Atlas regions that must be cleared to transparent before compositing.
+@@ -158,6 +161,7 @@ impl GlyphAtlas {
+             serial: 0,
+             last_eviction_serial: 0,
+             entry_count: 0,
++            full: false,
+             pending_uploads: Vec::new(),
+             pending_clear_rects: Vec::new(),
+             pending_atlas_commands: SmallVec::new(),
+@@ -220,7 +224,14 @@ impl GlyphAtlas {
+         let padded_w = raster_metrics.width.checked_add(padding)?;
+         let padded_h = raster_metrics.height.checked_add(padding)?;
+ 
+-        let image_id = image_cache.allocate(padded_w, padded_h, 0).ok()?;
++        let image_id = match image_cache.allocate(padded_w, padded_h, 0) {
++            Ok(image_id) => image_id,
++            Err(error) => {
++                // A glyph too large for a page finds no space in an empty one either.
++                self.full |= !matches!(error, AtlasError::TextureTooLarge { .. });
++                return None;
++            }
++        };
+         let resource = image_cache.get(image_id)?;
+         let page_index = resource.atlas_id.as_u32() as usize;
+ 
+@@ -340,8 +351,14 @@ impl GlyphAtlas {
+     }
+ 
+     /// Advance the frame counter and potentially evict old entries.
++    ///
++    /// If a glyph found no space since the last call, the quarter of the entries that weren't used
++    /// for longest make room, however old they are. Those used since the last call stay.
+     pub fn maintain(&mut self, image_cache: &mut ImageCache) {
+         self.tick();
++        if core::mem::take(&mut self.full) {
++            self.evict_least_recently_used(image_cache);
++        }
+         let frames_since_eviction = self.serial - self.last_eviction_serial;
+         if frames_since_eviction < self.eviction_config.eviction_frequency {
+             return;
+@@ -356,22 +373,52 @@ impl GlyphAtlas {
+         self.serial += 1;
+     }
+ 
++    /// Evict the quarter of the entries that weren't used for longest, and those as old as them,
++    /// but none used in the frame that just ended: a scene that isn't rendered yet may have them.
++    // machopo: glyphs that found the atlas full were drawn as paths each time, until others were
++    // too old.
++    fn evict_least_recently_used(&mut self, image_cache: &mut ImageCache) {
++        let mut serials: Vec<u64> = self
++            .static_entries
++            .values()
++            .chain(self.variable_entries.values().flat_map(HashMap::values))
++            .map(|entry| entry.serial)
++            .collect();
++        if serials.is_empty() {
++            return;
++        }
++        let quarter = serials.len() / 4;
++        let (_, &mut newest, _) = serials.select_nth_unstable(quarter);
++        let last_frame = self.serial - 1;
++        self.evict_if(image_cache, |entry| {
++            entry.serial <= newest && entry.serial < last_frame
++        });
++    }
++
+     /// Evict entries that haven't been used recently.
++    fn evict_old_entries(&mut self, image_cache: &mut ImageCache) {
++        let serial = self.serial;
++        let max_entry_age = self.eviction_config.max_entry_age;
++        self.evict_if(image_cache, |entry| serial - entry.serial > max_entry_age);
++    }
++
++    /// Evict the entries that `is_evicted` says.
+     ///
+     /// For each evicted entry, queues a [`PendingClearRect`] covering the full
+     /// padded atlas region. The application must drain these via
+     /// [`drain_pending_clear_rects`](GlyphAtlas::drain_pending_clear_rects) and
+     /// zero each region so that stale pixel data doesn't bleed through when
+     /// the slot is later reused and composited with `SrcOver`.
+-    fn evict_old_entries(&mut self, image_cache: &mut ImageCache) {
+-        let serial = self.serial;
+-        let max_entry_age = self.eviction_config.max_entry_age;
++    fn evict_if(
++        &mut self,
++        image_cache: &mut ImageCache,
++        is_evicted: impl Fn(&GlyphCacheEntry) -> bool,
++    ) {
+         let entry_count = &mut self.entry_count;
+         let pending_clear_rects = &mut self.pending_clear_rects;
+ 
+         let mut should_retain = |entry: &GlyphCacheEntry| -> bool {
+-            let age = serial - entry.serial;
+-            if age > max_entry_age {
++            if is_evicted(entry) {
+                 image_cache.deallocate(entry.atlas_slot.image_id);
+                 *entry_count = entry_count.saturating_sub(1);
+                 push_clear_rect_for_slot(pending_clear_rects, &entry.atlas_slot);
+@@ -396,6 +443,7 @@ impl GlyphAtlas {
+         self.serial = 0;
+         self.last_eviction_serial = 0;
+         self.entry_count = 0;
++        self.full = false;
+         self.pending_uploads.clear();
+         self.pending_clear_rects.clear();
+         self.pending_atlas_commands.clear();
+@@ -643,3 +691,122 @@ impl From<VarLookupKey<'_>> for VarKey {
+         Self::from_slice(key.0)
+     }
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use crate::FontEmbolden;
++    use crate::color::palette::css::BLACK;
++
++    /// An atlas of one page with space for 16 glyphs that [`insert`] adds.
++    fn full_after_16() -> (GlyphAtlas, ImageCache) {
++        let image_cache = ImageCache::new_with_config(AtlasConfig {
++            max_atlases: 1,
++            atlas_size: (64, 64),
++            ..AtlasConfig::default()
++        });
++        (GlyphAtlas::new(), image_cache)
++    }
++
++    fn key(glyph_id: u32, var_coords: &[i16]) -> GlyphCacheKey {
++        let var_coords: Vec<_> = var_coords
++            .iter()
++            .map(|&coord| skrifa::instance::NormalizedCoord::from_bits(coord))
++            .collect();
++        GlyphCacheKey::new(
++            0,
++            0,
++            glyph_id,
++            16.0,
++            false,
++            0.0,
++            BLACK,
++            0,
++            FontEmbolden::default(),
++            &var_coords,
++        )
++    }
++
++    fn insert_sized(
++        atlas: &mut GlyphAtlas,
++        images: &mut ImageCache,
++        key: GlyphCacheKey,
++        size: u16,
++    ) -> bool {
++        let metrics = RasterMetrics {
++            width: size,
++            height: size,
++            bearing_x: 0,
++            bearing_y: 0,
++        };
++        atlas.insert_entry(images, key, metrics).is_some()
++    }
++
++    /// The coordinates of the first ten glyphs' variable font, whose glyphs are kept apart from
++    /// those of the others.
++    fn var_coords(glyph_id: u32) -> &'static [i16] {
++        if glyph_id < 10 { &[1] } else { &[] }
++    }
++
++    fn insert(atlas: &mut GlyphAtlas, images: &mut ImageCache, glyph_id: u32) -> bool {
++        let key = key(glyph_id, var_coords(glyph_id));
++        insert_sized(atlas, images, key, 16 - 2 * GLYPH_PADDING)
++    }
++
++    fn has(atlas: &mut GlyphAtlas, glyph_id: u32) -> bool {
++        atlas.get(&key(glyph_id, var_coords(glyph_id))).is_some()
++    }
++
++    #[test]
++    fn full_atlas_makes_room_for_new_glyphs() {
++        let (mut atlas, mut images) = full_after_16();
++        for glyph in 0..16 {
++            assert!(insert(&mut atlas, &mut images, glyph));
++            atlas.maintain(&mut images);
++        }
++        // Used again, so others are older.
++        assert!(has(&mut atlas, 0));
++        assert!(has(&mut atlas, 1));
++        atlas.maintain(&mut images);
++        assert_eq!(atlas.len(), 16, "nothing goes while there is space");
++
++        assert!(!insert(&mut atlas, &mut images, 16));
++        atlas.maintain(&mut images);
++        let kept: Vec<u32> = (0..16).filter(|&glyph| has(&mut atlas, glyph)).collect();
++        assert_eq!(kept, [0, 1, 7, 8, 9, 10, 11, 12, 13, 14, 15]);
++        assert_eq!(atlas.drain_pending_clear_rects().count(), 5);
++        assert!(insert(&mut atlas, &mut images, 16));
++
++        for _ in 0..2 {
++            atlas.maintain(&mut images);
++        }
++        assert_eq!(atlas.len(), 12, "room is made once");
++    }
++
++    #[test]
++    fn full_atlas_keeps_the_glyphs_of_the_last_frame() {
++        let (mut atlas, mut images) = full_after_16();
++        for glyph in 0..16 {
++            assert!(insert(&mut atlas, &mut images, glyph));
++        }
++        assert!(!insert(&mut atlas, &mut images, 16));
++        atlas.maintain(&mut images);
++        assert_eq!(atlas.len(), 16);
++
++        assert!(has(&mut atlas, 3));
++        assert!(!insert(&mut atlas, &mut images, 16));
++        atlas.maintain(&mut images);
++        assert_eq!(atlas.len(), 1);
++        assert!(has(&mut atlas, 3));
++    }
++
++    #[test]
++    fn glyph_too_large_for_the_atlas_evicts_nothing() {
++        let (mut atlas, mut images) = full_after_16();
++        assert!(insert(&mut atlas, &mut images, 0));
++        atlas.maintain(&mut images);
++        assert!(!insert_sized(&mut atlas, &mut images, key(1, &[]), 100));
++        atlas.maintain(&mut images);
++        assert_eq!(atlas.len(), 1);
++    }
++}

@@ -1,0 +1,3205 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Wu <yuweiwu@pm.me>
+Date: Wed, 30 Dec 2026 06:36:44 +0900
+Subject: [PATCH] vello_gpu: Render in two processes
+
+A `Recorder` prepares scenes without a GPU and writes their passes as
+words. A `Player` with a GPU reads the words and executes the passes. It
+trusts none of them: every index and range is checked, what a batch may
+have is limited, and a batch must draw every target.
+
+A batch's strips, coverage, paints and filters are together, so that the
+player uploads them once however many scenes it has.
+
+With `VELLO_REMOTE` set, the snapshot tests render through both halves.
+---
+ vello_gpu/CHANGELOG.md                        |    1 +
+ vello_gpu/src/draw.rs                         |    7 +
+ vello_gpu/src/gradient_cache.rs               |    1 -
+ vello_gpu/src/lib.rs                          |    8 +
+ vello_gpu/src/remote/mod.rs                   |   29 +
+ vello_gpu/src/remote/player.rs                |  820 +++++++++++
+ vello_gpu/src/remote/recorder.rs              |  593 ++++++++
+ vello_gpu/src/remote/wire.rs                  |   77 ++
+ vello_gpu/src/render/mod.rs                   |    2 +-
+ vello_gpu/src/render/wgpu/mod.rs              |    4 +-
+ vello_gpu/src/render/wgpu/passes/strip.rs     |    2 +-
+ vello_gpu/src/render/wgpu/resources.rs        |    4 +-
+ vello_gpu/src/render/wgpu/resources/remote.rs |  129 ++
+ vello_gpu/src/util.rs                         |   13 +
+ vello_tests/src/renderer.rs                   |   76 ++
+ vello_tests/tests/mod.rs                      |    2 +
+ vello_tests/tests/wgpu_remote.rs              | 1196 +++++++++++++++++
+ 17 files changed, 2958 insertions(+), 6 deletions(-)
+ create mode 100644 vello_gpu/src/remote/mod.rs
+ create mode 100644 vello_gpu/src/remote/player.rs
+ create mode 100644 vello_gpu/src/remote/recorder.rs
+ create mode 100644 vello_gpu/src/remote/wire.rs
+ create mode 100644 vello_gpu/src/render/wgpu/resources/remote.rs
+ create mode 100644 vello_tests/tests/wgpu_remote.rs
+
+diff --git a/vello_gpu/CHANGELOG.md b/vello_gpu/CHANGELOG.md
+index d83b180b35c976a549529b1b4f67666082d8e787..617b02bbbaed0b1a2a4ca692963e3aefe7400292 100644
+--- a/vello_gpu/CHANGELOG.md
++++ b/vello_gpu/CHANGELOG.md
+@@ -19,6 +19,7 @@ This release has an [MSRV][] of 1.89.
+ - The WebGL renderer can draw to an `OffscreenCanvas`, including in Web Workers. `WebGlRenderer::new`, `new_with`, `begin` and `begin_with` accept any `WebGlCanvas`, which is implemented for `HtmlCanvasElement` and `OffscreenCanvas`, and `WebGlRenderer::begin_with_precompiled` accepts shaders that `compileVelloShaders` compiled on either canvas.
+ - Support for `FilterPrimitive::ColorMatrix`, behind the `filter_color_matrix` feature (enabled by default through `all_shader_features`). ([#1765][] by [@AdrianEddy][], [@waywardmonkeys][])
+ - `RenderSettings::with_glyph_cache_config` and a re-export of `GlyphCacheConfig`, which set how many renders an unused glyph stays in the glyph atlas, and how large a cached glyph can be.
++- The `remote` module, which renders in two processes: a `Recorder` prepares scenes without a GPU and writes their passes as words, and a `Player` with a GPU checks the words and executes the passes.
+ 
+ ### Changed
+ 
+diff --git a/vello_gpu/src/draw.rs b/vello_gpu/src/draw.rs
+index 6704f89c3143b1542738d7153d6c5b8cb0e5e335..dd35aaef4290529fc7ac89d47f18910e38b9b551 100644
+--- a/vello_gpu/src/draw.rs
++++ b/vello_gpu/src/draw.rs
+@@ -460,6 +460,13 @@ impl ExternalTextureBindings {
+         texture_sources: [None; EXTERNAL_TEXTURE_SLOT_COUNT],
+     };
+ 
++    #[cfg(feature = "wgpu")]
++    pub(crate) fn new(
++        texture_sources: [Option<TextureSourceId>; EXTERNAL_TEXTURE_SLOT_COUNT],
++    ) -> Self {
++        Self { texture_sources }
++    }
++
+     /// Return the existing slot for `texture_source`, or insert it into the first empty slot.
+     /// Returns `None` when the slot is occupied by another texture.
+     #[inline]
+diff --git a/vello_gpu/src/gradient_cache.rs b/vello_gpu/src/gradient_cache.rs
+index d21f4197a0ef440ceb49d9dd1d38cbf6df2bba49..30241939f72c8b1ce6a610429b46603d0c36bae3 100644
+--- a/vello_gpu/src/gradient_cache.rs
++++ b/vello_gpu/src/gradient_cache.rs
+@@ -113,7 +113,6 @@ impl GradientRampCache {
+     }
+ 
+     /// Get the packed luts.
+-    #[cfg(feature = "wgpu")]
+     pub(crate) fn luts(&self) -> &[u8] {
+         &self.luts
+     }
+diff --git a/vello_gpu/src/lib.rs b/vello_gpu/src/lib.rs
+index f7b48585acb62ff7ebb47de3a526ecf77ad7d5c4..3fefcb5b481ad73f99da143369a267609291eae0 100644
+--- a/vello_gpu/src/lib.rs
++++ b/vello_gpu/src/lib.rs
+@@ -115,6 +115,7 @@ pub(crate) mod filter;
+ mod gradient_cache;
+ mod paint;
+ mod rect;
++pub mod remote;
+ mod render;
+ mod resources;
+ mod scene;
+@@ -185,6 +186,13 @@ pub enum RenderError {
+     /// A pixmap drawn by the scene doesn't fit into the image atlas.
+     #[error("Pixmap doesn't fit into the image atlas: {0}")]
+     PixmapAtlasAllocation(AtlasError),
++    /// With the scene, the [batch](remote::Recorder) would have more than its limits allow.
++    #[error("The scene doesn't fit into the batch")]
++    BatchTooLarge,
++    /// A [recorder](remote::Recorder) couldn't draw new glyphs into the atlas, which has blanks where
++    /// they should be.
++    #[error("Glyphs couldn't be drawn into the atlas: {0}")]
++    GlyphsNotDrawn(alloc::boxed::Box<Self>),
+     /// An intermediate texture allocation failed.
+     #[error(transparent)]
+     IntermediateTexture(#[from] IntermediateTextureError),
+diff --git a/vello_gpu/src/remote/mod.rs b/vello_gpu/src/remote/mod.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..8dce525a16e3ce66a86abf17db9d8a2fa2bc4dd3
+--- /dev/null
++++ b/vello_gpu/src/remote/mod.rs
+@@ -0,0 +1,29 @@
++// Copyright 2026 the Vello Authors
++// SPDX-License-Identifier: Apache-2.0 OR MIT
++
++//! Rendering in two processes: a [`Recorder`] prepares scenes without a GPU and writes the passes
++//! that render them as plain words, and a [`Player`] with a GPU reads the words, checks them, and
++//! executes the passes.
++//!
++//! The player doesn't trust the words. Whatever they are, playing them neither panics nor reads or
++//! writes anything but the player's own textures, the bound textures and the given targets.
++
++#[cfg(feature = "wgpu")]
++mod player;
++mod recorder;
++mod wire;
++
++/// What a batch may have. A [`Recorder`] refuses scenes that would take a batch past it, and a
++/// [`Player`] refuses batches that are.
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub struct BatchLimits {
++    /// Operations, render passes and changes of the passes' textures: what encoding a batch takes
++    /// time for.
++    pub commands: u32,
++    /// The batch's size in bytes, which is about what a player uploads for it.
++    pub bytes: usize,
++}
++
++#[cfg(feature = "wgpu")]
++pub use player::{PlayError, Player, PlayerPrograms};
++pub use recorder::Recorder;
+diff --git a/vello_gpu/src/remote/player.rs b/vello_gpu/src/remote/player.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..b0c19c30856b69166a797f5adc432495adcec850
+--- /dev/null
++++ b/vello_gpu/src/remote/player.rs
+@@ -0,0 +1,820 @@
++// Copyright 2026 the Vello Authors
++// SPDX-License-Identifier: Apache-2.0 OR MIT
++
++//! The half with a GPU: reads a recorder's words, checks them, and executes the passes.
++
++#![warn(
++    clippy::expect_used,
++    clippy::indexing_slicing,
++    clippy::panic,
++    clippy::unreachable,
++    clippy::unwrap_used,
++    reason = "the words come from a process that isn't trusted"
++)]
++
++use super::BatchLimits;
++use super::wire::{HEADER, MAX_LAYER_TEXTURES, NO_CHILD, Op, Pass, ROOT, has_coverage, has_paint};
++use crate::blend::GpuBlendInstance;
++use crate::copy::GpuCopyInstance;
++use crate::draw::{ExternalTextureBindings, ExternalTextureRun};
++use crate::filter::FilterInstanceData;
++use crate::paint::{ExternalSampler, SamplerAddress, SamplerFilter, TextureSourceId};
++use crate::render::common::{DataTextureTooLarge, DeviceLimits, ScratchBuffers};
++use crate::render::wgpu::passes::strip::StripTargetKind;
++use crate::render::wgpu::passes::{Programs, RendererContext};
++use crate::render::wgpu::resources::GpuResources;
++use crate::schedule::{IntermediateTextureAllocations, IntermediateTextureRequirements};
++use crate::target::{
++    BlendPassBindings, DrawPassTarget, FilterPassBindings, LayerTextureId, RootTarget,
++    TextureParity,
++};
++use crate::util::Ranges;
++use crate::{
++    ClearSettings, GpuStrip, RenderSettings, RenderSize, RenderTargetConfig, TargetInit,
++    TextureBindings,
++};
++use alloc::vec::Vec;
++use bytemuck::Pod;
++use hashbrown::HashMap;
++use thiserror::Error;
++use vello_common::TextureId;
++use vello_common::geometry::{RectU16, SizeU16};
++use vello_common::image_cache::ImageCache;
++use vello_common::multi_atlas::{AtlasConfig, AtlasId};
++use wgpu::{CommandEncoder, Device, Texture, TextureView};
++
++/// Why a batch isn't one that a recorder wrote for this player. What came before the operation
++/// that is wrong was encoded.
++#[derive(Error, Debug, Clone, Copy, PartialEq, Eq)]
++#[non_exhaustive]
++pub enum PlayError {
++    /// The batch ends in the middle of an operation.
++    #[error("the batch ends in the middle of an operation")]
++    Truncated,
++    /// There is no such operation, pass or kind.
++    #[error("unknown {0}")]
++    Unknown(&'static str),
++    /// An index or a size is outside of what it is in.
++    #[error("{0} out of bounds")]
++    OutOfBounds(&'static str),
++    /// A pass would sample the texture that it draws into.
++    #[error("a pass samples its own target")]
++    FeedbackLoop,
++    /// The batch has more than the player's limits allow.
++    #[error("the batch is too large")]
++    TooLarge,
++    /// The batch draws nothing into one of the targets, whose texture would keep what it had.
++    #[error("target {0} isn't drawn")]
++    TargetNotDrawn(usize),
++}
++
++impl From<DataTextureTooLarge> for PlayError {
++    fn from(_: DataTextureTooLarge) -> Self {
++        Self::OutOfBounds("a data texture")
++    }
++}
++
++/// The pipelines that every player of a device shares.
++#[derive(Debug)]
++pub struct PlayerPrograms {
++    device: Device,
++    programs: Programs,
++}
++
++impl PlayerPrograms {
++    /// Create the pipelines, for targets of `target_format`.
++    pub fn new(
++        device: &Device,
++        target_format: wgpu::TextureFormat,
++        pipeline_cache: Option<&wgpu::PipelineCache>,
++    ) -> Self {
++        let config = RenderTargetConfig {
++            format: target_format,
++            width: 1,
++            height: 1,
++        };
++        Self {
++            device: device.clone(),
++            programs: Programs::new(device, &config, pipeline_cache),
++        }
++    }
++}
++
++/// Plays the batches of one [`Recorder`](super::Recorder), created with the same settings.
++#[derive(Debug)]
++pub struct Player {
++    resources: GpuResources,
++    scratch_buffers: ScratchBuffers,
++    runs: Vec<ExternalTextureRun>,
++    /// For each size of a target, its uniforms and the bind groups with them.
++    views: HashMap<(u16, u16), (wgpu::Buffer, StripBindGroups)>,
++    texture_bind_groups: HashMap<ExternalTextureBindings, wgpu::BindGroup>,
++    limits: Limits,
++    /// How many commands the batch being played may still have.
++    commands_left: u32,
++    /// Whether each target of the batch being played was drawn.
++    drawn: Vec<bool>,
++}
++
++type StripBindGroups = HashMap<(StripTargetKind, Option<LayerTextureId>), wgpu::BindGroup>;
++
++#[derive(Debug, Clone, Copy)]
++struct Limits {
++    atlas: AtlasConfig,
++    texture_size: SizeU16,
++    textures: usize,
++    target_dimension: u16,
++    batch: BatchLimits,
++}
++
++/// How many sizes of targets a player keeps the uniforms of: a caller has few, and what isn't
++/// trusted must not make them grow without end.
++const MAX_VIEWS: usize = 16;
++
++impl Player {
++    /// Create a player and its textures, for batches within `limits`.
++    pub fn new(
++        programs: &PlayerPrograms,
++        mut settings: RenderSettings,
++        limits: BatchLimits,
++    ) -> Self {
++        let device = &programs.device;
++        let device_limits = DeviceLimits {
++            max_texture_dimension_2d: u16::try_from(device.limits().max_texture_dimension_2d)
++                .unwrap_or(u16::MAX),
++        };
++        settings.memory_settings.normalize(&device_limits);
++        let atlas = settings.memory_settings.glyph_atlas_config;
++        let layers = settings.memory_settings.layers_config;
++        let resources = GpuResources::new(
++            device,
++            &programs.programs,
++            &ImageCache::new_with_config(atlas),
++            RenderSize {
++                width: 1,
++                height: 1,
++            },
++            layers,
++            device_limits.resource_texture_dimension_2d(),
++        );
++        Self {
++            resources,
++            scratch_buffers: ScratchBuffers::default(),
++            runs: Vec::new(),
++            views: HashMap::new(),
++            texture_bind_groups: HashMap::new(),
++            limits: Limits {
++                atlas,
++                texture_size: layers.max_texture_size,
++                textures: layers.max_textures.unwrap_or(MAX_LAYER_TEXTURES),
++                target_dimension: device_limits.max_texture_dimension_2d,
++                batch: limits,
++            },
++            commands_left: 0,
++            drawn: Vec::new(),
++        }
++    }
++
++    /// Let go of `textures`, which no later batch draws.
++    pub fn forget(&mut self, textures: &[TextureId]) {
++        self.texture_bind_groups.retain(|bindings, _| {
++            !bindings.as_array().iter().any(|source| {
++                matches!(source, Some(TextureSourceId::External(id, _)) if textures.contains(id))
++            })
++        });
++    }
++
++    /// Check `words` and encode what they say into `encoder`, which must be submitted.
++    ///
++    /// Operations name `targets` by their index. Each must be a view of mip level 0 of a texture
++    /// of the programs' format, and not one of `texture_bindings`. The batch must draw them all,
++    /// each cleared first, so none keeps what its texture had before.
++    ///
++    /// After an error, the recorder and the player no longer agree on what the player has: use
++    /// neither again, and none of the `targets`.
++    pub fn play(
++        &mut self,
++        programs: &PlayerPrograms,
++        encoder: &mut CommandEncoder,
++        words: &[u32],
++        targets: &[TextureView],
++        texture_bindings: &TextureBindings,
++    ) -> Result<(), PlayError> {
++        if size_of_val(words) > self.limits.batch.bytes {
++            return Err(PlayError::TooLarge);
++        }
++        self.commands_left = self.limits.batch.commands;
++        self.drawn.clear();
++        self.drawn.resize(targets.len(), false);
++        self.resources.staging_belt.prepare(&programs.device);
++        let mut reader = Reader { words };
++        let data = self.data(programs, encoder, &mut reader);
++        let mut result = data.map(|_| ());
++        if let Ok(data) = data {
++            while result.is_ok() && !reader.words.is_empty() {
++                result = self.operation(
++                    programs,
++                    encoder,
++                    &mut reader,
++                    targets,
++                    texture_bindings,
++                    &data,
++                );
++            }
++        }
++        self.resources
++            .staging_belt
++            .belt
++            .finish_and_recall_on_submit(encoder);
++        result?;
++        match self.drawn.iter().position(|drawn| !drawn) {
++            Some(target) => Err(PlayError::TargetNotDrawn(target)),
++            None => Ok(()),
++        }
++    }
++
++    /// Check and upload the data of the batch's scenes.
++    fn data(
++        &mut self,
++        programs: &PlayerPrograms,
++        encoder: &mut CommandEncoder,
++        reader: &mut Reader<'_>,
++    ) -> Result<Data, PlayError> {
++        let [strips, alphas, paints, filters, gradients] = reader.array::<u32, HEADER>()?;
++        let strips: &[GpuStrip] = reader.instances(strips)?;
++        let alphas = reader.bytes(alphas)?;
++        let paints = reader.take(paints as usize)?;
++        let filters = reader.take(filters as usize)?;
++        let gradients = reader.bytes(gradients)?;
++
++        let columns = alphas.len() as u64 / 4;
++        let texels = paints.len() / 4;
++        // Together, so that the loop has no way out: one that finds nothing wrong is all there is.
++        let mut wrong = false;
++        for strip in strips {
++            let end =
++                u64::from(strip.col_idx_or_rect_frac) + u64::from(strip.dense_width_or_rect_height);
++            wrong |= has_coverage(strip) & (end > columns);
++            let paint = (strip.paint_and_rect_flag & 0x00ff_ffff) as usize;
++            wrong |= has_paint(strip) & (paint >= texels);
++        }
++        if wrong {
++            return Err(PlayError::OutOfBounds("a strip's data"));
++        }
++
++        let device = &programs.device;
++        let size = size_of_val(strips) as u64;
++        if size > device.limits().max_buffer_size {
++            return Err(PlayError::OutOfBounds("the strips"));
++        }
++        let alphas_resized = self.resources.prepare_data(
++            device,
++            &programs.programs,
++            encoder,
++            alphas,
++            bytemuck::cast_slice(paints),
++            bytemuck::cast_slice(filters),
++            gradients,
++        )?;
++        if alphas_resized {
++            self.views.clear();
++        }
++        self.resources.strips_arena.begin_frame(device, size);
++        let ranges = Ranges::whole(strips.len());
++        let start = if strips.is_empty() {
++            0
++        } else {
++            self.resources
++                .upload_strip_pair(encoder, &[], ranges.of(strips))
++                .start
++        };
++        Ok(Data {
++            strips: strips.len(),
++            start,
++        })
++    }
++
++    fn operation(
++        &mut self,
++        programs: &PlayerPrograms,
++        encoder: &mut CommandEncoder,
++        reader: &mut Reader<'_>,
++        targets: &[TextureView],
++        texture_bindings: &TextureBindings,
++        data: &Data,
++    ) -> Result<(), PlayError> {
++        spend(&mut self.commands_left, 1)?;
++        let op = reader.word()?;
++        if op == Op::AtlasClear as u32 {
++            let page = reader.word()?;
++            let region = self.region(reader)?;
++            let texture = self.atlas(page)?.clone();
++            self.resources
++                .staging_belt
++                .upload_texture_region(encoder, &texture, region, None);
++        } else if op == Op::AtlasWrite as u32 {
++            let pages = reader.word()?;
++            self.atlas_pages(programs, pages)?;
++            let page = reader.word()?;
++            let region = self.region(reader)?;
++            let texture = self.atlas(page)?.clone();
++            let pixels = reader.take(usize::from(region.width()) * usize::from(region.height()))?;
++            self.resources.staging_belt.upload_texture_region(
++                encoder,
++                &texture,
++                region,
++                Some(bytemuck::cast_slice(pixels)),
++            );
++        } else if op == Op::AtlasScene as u32 {
++            let pages = reader.word()?;
++            self.atlas_pages(programs, pages)?;
++            let page = reader.word()?;
++            let view = self
++                .resources
++                .atlas_texture_views
++                .get(page as usize)
++                .ok_or(PlayError::OutOfBounds("an atlas page"))?
++                .clone();
++            let (width, height) = self.limits.atlas.atlas_size;
++            self.scene(
++                programs,
++                encoder,
++                reader,
++                &view,
++                RenderSize { width, height },
++                Some(AtlasId::new(page)),
++                TargetInit::SrcOver,
++                texture_bindings,
++                data,
++            )?;
++        } else if op == Op::TargetScene as u32 {
++            let index = reader.word()? as usize;
++            let (Some(target), Some(drawn)) = (targets.get(index), self.drawn.get_mut(index))
++            else {
++                return Err(PlayError::OutOfBounds("a target"));
++            };
++            *drawn = true;
++            let [r, g, b, a] = reader.array::<f32, 4>()?.map(|c| {
++                if c.is_finite() {
++                    c.clamp(0.0, 1.0)
++                } else {
++                    0.0
++                }
++            });
++            let clear = wgpu::Color {
++                r: r.into(),
++                g: g.into(),
++                b: b.into(),
++                a: a.into(),
++            };
++            let texture = target.texture();
++            let size = |side: u32| {
++                u16::try_from(side)
++                    .ok()
++                    .filter(|&side| side <= self.limits.target_dimension)
++                    .ok_or(PlayError::OutOfBounds("a target's size"))
++            };
++            let size = RenderSize {
++                width: size(texture.width())?,
++                height: size(texture.height())?,
++            };
++            self.scene_cleared(
++                programs,
++                encoder,
++                reader,
++                target,
++                size,
++                clear,
++                texture_bindings,
++                data,
++            )?;
++        } else {
++            return Err(PlayError::Unknown("operation"));
++        }
++        Ok(())
++    }
++
++    fn atlas(&self, page: u32) -> Result<&Texture, PlayError> {
++        self.resources
++            .atlas_textures
++            .get(page as usize)
++            .ok_or(PlayError::OutOfBounds("an atlas page"))
++    }
++
++    fn atlas_pages(&mut self, programs: &PlayerPrograms, pages: u32) -> Result<(), PlayError> {
++        if pages as usize > self.limits.atlas.max_atlases {
++            return Err(PlayError::OutOfBounds("the atlas"));
++        }
++        self.resources
++            .maybe_create_atlas_textures(&programs.device, pages);
++        Ok(())
++    }
++
++    /// A region of an atlas page.
++    fn region(&self, reader: &mut Reader<'_>) -> Result<RectU16, PlayError> {
++        let [x, y, width, height] = reader.array::<u16, 4>()?;
++        let end = |start: u16, length: u16, side: u16| {
++            start
++                .checked_add(length)
++                .filter(|&end| length > 0 && end <= side)
++                .ok_or(PlayError::OutOfBounds("an atlas region"))
++        };
++        let (atlas_width, atlas_height) = self.limits.atlas.atlas_size;
++        Ok(RectU16::new(
++            x,
++            y,
++            end(x, width, atlas_width)?,
++            end(y, height, atlas_height)?,
++        ))
++    }
++
++    fn scene_cleared(
++        &mut self,
++        programs: &PlayerPrograms,
++        encoder: &mut CommandEncoder,
++        reader: &mut Reader<'_>,
++        view: &TextureView,
++        size: RenderSize,
++        clear: wgpu::Color,
++        texture_bindings: &TextureBindings,
++        data: &Data,
++    ) -> Result<(), PlayError> {
++        #[expect(clippy::cast_possible_truncation, reason = "it was made of f32s")]
++        let [r, g, b, a] = [clear.r, clear.g, clear.b, clear.a].map(|c| c as f32);
++        let color = vello_common::color::PremulColor::new([r, g, b, a]).un_premultiply();
++        self.scene(
++            programs,
++            encoder,
++            reader,
++            view,
++            size,
++            None,
++            TargetInit::Clear(ClearSettings::Viewport { color }),
++            texture_bindings,
++            data,
++        )
++    }
++
++    /// Check and encode a scene that is drawn into `view`, a target or the `atlas` page.
++    fn scene(
++        &mut self,
++        programs: &PlayerPrograms,
++        encoder: &mut CommandEncoder,
++        reader: &mut Reader<'_>,
++        view: &TextureView,
++        view_size: RenderSize,
++        atlas: Option<AtlasId>,
++        target_init: TargetInit<'_>,
++        texture_bindings: &TextureBindings,
++        data: &Data,
++    ) -> Result<(), PlayError> {
++        let PlayerPrograms { device, programs } = programs;
++        let [width, height, layer_width, layer_height] = reader.array::<u16, 4>()?;
++        let size = RenderSize { width, height };
++        if size != view_size {
++            return Err(PlayError::OutOfBounds("a scene's size"));
++        }
++
++        let layer_size = SizeU16::from_wh(layer_width, layer_height);
++        let [even, odd, scratch] = reader.array::<u32, 3>()?;
++        let layer_pages = [even as usize, odd as usize];
++        let requirements = IntermediateTextureRequirements {
++            size: layer_size,
++            allocations: IntermediateTextureAllocations {
++                layer_pages,
++                scratch: scratch != 0,
++            },
++        };
++        let current = self.resources.texture_size;
++        let existing = IntermediateTextureAllocations {
++            layer_pages: self.resources.layer_textures.each_ref().map(Vec::len),
++            scratch: self.resources.scratch_texture.is_some(),
++        };
++        let max = self.limits.textures;
++        // The textures only grow, and are all of one size.
++        if layer_width < current.width()
++            || layer_height < current.height()
++            || layer_width > self.limits.texture_size.width()
++            || layer_height > self.limits.texture_size.height()
++            // Each is checked first so that their sum can't overflow.
++            || layer_pages.iter().any(|&pages| pages > max)
++            || requirements.validate(existing, Some(max)).is_err()
++        {
++            return Err(PlayError::OutOfBounds("the layer textures"));
++        }
++        if layer_size != current {
++            self.views.clear();
++        }
++        self.resources
++            .prepare_intermediate_textures(device, programs, requirements);
++
++        let dimension = self.resources.resource_texture_dimension_2d;
++        let mut target_view = self.views.remove(&(width, height)).unwrap_or_else(|| {
++            let buffer =
++                GpuResources::create_config_buffer(device, width.into(), height.into(), dimension);
++            (buffer, HashMap::new())
++        });
++        self.swap_view(&mut target_view);
++
++        let root = if atlas.is_some() {
++            RootTarget::AtlasLayer
++        } else {
++            RootTarget::UserSurface
++        };
++        let mut context = RendererContext {
++            programs,
++            resources: &mut self.resources,
++            device,
++            encoder,
++            view,
++            depth_view: None,
++            texture_bindings,
++            external_texture_bind_groups: core::mem::take(&mut self.texture_bind_groups),
++            scratch_buffers: &mut self.scratch_buffers,
++            root_load_op: wgpu::LoadOp::Load,
++        };
++        context.init_root_clear(target_init, root);
++        let result = loop {
++            let commands_left = &mut self.commands_left;
++            match pass(
++                &mut context,
++                &mut self.runs,
++                commands_left,
++                reader,
++                root,
++                atlas,
++                data,
++            ) {
++                Ok(true) => {}
++                Ok(false) => break Ok(()),
++                Err(error) => break Err(error),
++            }
++        };
++        context.finish_root_clear();
++        self.texture_bind_groups = context.external_texture_bind_groups;
++        self.swap_view(&mut target_view);
++        if self.views.len() >= MAX_VIEWS {
++            self.views.clear();
++        }
++        self.views.insert((width, height), target_view);
++        result
++    }
++
++    fn swap_view(&mut self, view: &mut (wgpu::Buffer, StripBindGroups)) {
++        core::mem::swap(&mut self.resources.view_config_buffer, &mut view.0);
++        core::mem::swap(&mut self.resources.strip_layer_bind_groups, &mut view.1);
++    }
++}
++
++/// The data of a batch that was uploaded.
++#[derive(Debug, Clone, Copy)]
++struct Data {
++    strips: usize,
++    /// Where the strips begin in the arena, in bytes.
++    start: u64,
++}
++
++/// Take `count` off the commands that are left.
++fn spend(commands_left: &mut u32, count: u32) -> Result<(), PlayError> {
++    *commands_left = commands_left
++        .checked_sub(count)
++        .ok_or(PlayError::TooLarge)?;
++    Ok(())
++}
++
++/// Check and encode a pass; `false` after the last.
++fn pass(
++    context: &mut RendererContext<'_>,
++    runs: &mut Vec<ExternalTextureRun>,
++    commands_left: &mut u32,
++    reader: &mut Reader<'_>,
++    root: RootTarget,
++    atlas: Option<AtlasId>,
++    data: &Data,
++) -> Result<bool, PlayError> {
++    let layer = |context: &RendererContext<'_>, id: u32| {
++        let parity = match id >> 16 {
++            0 => TextureParity::Even,
++            1 => TextureParity::Odd,
++            _ => return Err(PlayError::OutOfBounds("a layer texture")),
++        };
++        let page = id & 0xffff;
++        context
++            .resources
++            .layer_textures
++            .get(parity.get_parity())
++            .and_then(|textures| textures.get(page as usize))
++            .ok_or(PlayError::OutOfBounds("a layer texture"))?;
++        Ok(LayerTextureId::new(parity, page as u16))
++    };
++    let kind = reader.word()?;
++    if kind == Pass::End as u32 {
++        return Ok(false);
++    } else if kind == Pass::Draw as u32 {
++        let [target, child, run_count, first_strip, strip_count] = reader.array::<u32, 5>()?;
++        spend(commands_left, run_count.saturating_add(1))?;
++        if (first_strip as usize).saturating_add(strip_count as usize) > data.strips {
++            return Err(PlayError::OutOfBounds("a pass's strips"));
++        }
++        let target = if target == ROOT {
++            DrawPassTarget::Root(root)
++        } else {
++            DrawPassTarget::Layer(layer(context, target)?)
++        };
++        let child = if child == NO_CHILD {
++            None
++        } else {
++            let child = layer(context, child)?;
++            if target == DrawPassTarget::Layer(child) {
++                return Err(PlayError::FeedbackLoop);
++            }
++            Some(child)
++        };
++        runs.clear();
++        for _ in 0..run_count {
++            let run = external_texture_run(context, reader, atlas)?;
++            // Runs are in order and the first begins with the first strip.
++            let previous = runs.last().map(|run| run.strips_start);
++            if previous.map_or(run.strips_start != 0, |previous| {
++                run.strips_start < previous
++            }) || run.strips_start > strip_count as usize
++            {
++                return Err(PlayError::OutOfBounds("a run of strips"));
++            }
++            runs.push(run);
++        }
++        if strip_count > 0 {
++            let size = size_of::<GpuStrip>() as u64;
++            let start = data.start + u64::from(first_strip) * size;
++            let range = start..start + u64::from(strip_count) * size;
++            context.encode_strip_pass(range, 0, strip_count, runs, target, child);
++        }
++    } else if kind == Pass::Clear as u32 {
++        spend(commands_left, 1)?;
++        let [target, count] = reader.array::<u32, 2>()?;
++        let target = layer(context, target)?;
++        let rects: &[[u16; 4]] = reader.instances(count)?;
++        let rects: Vec<RectU16> = rects
++            .iter()
++            .filter(|[x0, y0, x1, y1]| x0 < x1 && y0 < y1)
++            .map(|&[x0, y0, x1, y1]| RectU16::new(x0, y0, x1, y1))
++            .collect();
++        context.clear_pass_inner(
++            DrawPassTarget::Layer(target),
++            ClearSettings::Rects {
++                color: vello_common::color::AlphaColor::TRANSPARENT,
++                rects: &rects,
++            },
++        );
++    } else if kind == Pass::Blend as u32 {
++        spend(commands_left, 1)?;
++        let [target, child, count] = reader.array::<u32, 3>()?;
++        let target = layer(context, target)?;
++        let child = layer(context, child)?;
++        if target.texture_parity == child.texture_parity {
++            return Err(PlayError::FeedbackLoop);
++        }
++        if context.resources.scratch_texture.is_none() {
++            return Err(PlayError::OutOfBounds("the scratch texture"));
++        }
++        let instances: &[GpuBlendInstance] = reader.instances(count)?;
++        if !instances.is_empty() {
++            context.scratch_buffers.blend_instances.clear();
++            context
++                .scratch_buffers
++                .blend_instances
++                .extend_from_slice(instances);
++            context.encode_blend_pass(BlendPassBindings::new(target, child));
++        }
++    } else if kind == Pass::Filter as u32 {
++        let [target, temporary, phases] = reader.array::<u32, 3>()?;
++        let target = layer(context, target)?;
++        let temporary = layer(context, temporary)?;
++        if target.texture_parity == temporary.texture_parity {
++            return Err(PlayError::FeedbackLoop);
++        }
++        let bindings = FilterPassBindings::new(target, temporary);
++        context.ensure_filter_bind_groups(bindings);
++        for _ in 0..phases {
++            let [copies, steps] = reader.array::<u32, 2>()?;
++            spend(commands_left, steps.saturating_add(1))?;
++            let copies: &[GpuCopyInstance] = reader.instances(copies)?;
++            if !copies.is_empty() {
++                // Only the filters that need the original have one.
++                if context.resources.scratch_texture.is_none() {
++                    return Err(PlayError::OutOfBounds("the scratch texture"));
++                }
++                context.encode_filter_copy(bindings, copies);
++            }
++            for step in 0..steps {
++                let count = reader.word()?;
++                let instances: &[FilterInstanceData] = reader.instances(count)?;
++                if !instances.is_empty() {
++                    context.encode_filter_step(bindings, step as usize, instances);
++                }
++            }
++        }
++    } else {
++        return Err(PlayError::Unknown("pass"));
++    }
++    Ok(true)
++}
++
++fn external_texture_run(
++    context: &RendererContext<'_>,
++    reader: &mut Reader<'_>,
++    atlas: Option<AtlasId>,
++) -> Result<ExternalTextureRun, PlayError> {
++    let [strips_start, kind, low, high] = reader.array::<u32, 4>()?;
++    let source = match kind & 0xff {
++        0 => None,
++        1 => {
++            let page = AtlasId::new(low);
++            if low as usize >= context.resources.atlas_texture_views.len() {
++                return Err(PlayError::OutOfBounds("an atlas page"));
++            }
++            if atlas == Some(page) {
++                return Err(PlayError::FeedbackLoop);
++            }
++            Some(TextureSourceId::Atlas(page))
++        }
++        2 => {
++            let id = TextureId(u64::from(low) | u64::from(high) << 32);
++            if !context.texture_bindings.contains(id) {
++                return Err(PlayError::OutOfBounds("a texture"));
++            }
++            let address = |address| match address {
++                0 => Ok(SamplerAddress::Pad),
++                1 => Ok(SamplerAddress::Repeat),
++                2 => Ok(SamplerAddress::Reflect),
++                _ => Err(PlayError::Unknown("sampler")),
++            };
++            Some(TextureSourceId::External(
++                id,
++                ExternalSampler {
++                    filter: match (kind >> 8) & 0xff {
++                        0 => SamplerFilter::Nearest,
++                        1 => SamplerFilter::Linear,
++                        _ => return Err(PlayError::Unknown("sampler")),
++                    },
++                    address_x: address((kind >> 16) & 0xff)?,
++                    address_y: address(kind >> 24)?,
++                },
++            ))
++        }
++        _ => return Err(PlayError::Unknown("texture")),
++    };
++    Ok(ExternalTextureRun {
++        bindings: ExternalTextureBindings::new([source]),
++        strips_start: strips_start as usize,
++    })
++}
++
++/// Reads words from the front.
++struct Reader<'a> {
++    words: &'a [u32],
++}
++
++impl<'a> Reader<'a> {
++    fn take(&mut self, count: usize) -> Result<&'a [u32], PlayError> {
++        let (taken, rest) = self
++            .words
++            .split_at_checked(count)
++            .ok_or(PlayError::Truncated)?;
++        self.words = rest;
++        Ok(taken)
++    }
++
++    fn word(&mut self) -> Result<u32, PlayError> {
++        let [word] = self.array()?;
++        Ok(word)
++    }
++
++    fn array<T: Pod, const N: usize>(&mut self) -> Result<[T; N], PlayError> {
++        const { assert!((size_of::<T>() * N).is_multiple_of(4), "whole words") };
++        let words = self.take(size_of::<T>() * N / 4)?;
++        let values: &[T] = bytemuck::cast_slice(words);
++        values.try_into().map_err(|_error| PlayError::Truncated)
++    }
++
++    fn instances<T: Pod>(&mut self, count: u32) -> Result<&'a [T], PlayError> {
++        const {
++            assert!(
++                size_of::<T>().is_multiple_of(4) && align_of::<T>() <= 4,
++                "whole words"
++            );
++        };
++        let words = (count as usize)
++            .checked_mul(size_of::<T>() / 4)
++            .ok_or(PlayError::Truncated)?;
++        Ok(bytemuck::cast_slice(self.take(words)?))
++    }
++
++    /// `len` bytes padded to whole words.
++    fn bytes(&mut self, len: u32) -> Result<&'a [u8], PlayError> {
++        let len = len as usize;
++        let words = self.take(len.div_ceil(4))?;
++        let bytes: &[u8] = bytemuck::cast_slice(words);
++        bytes.get(..len).ok_or(PlayError::Truncated)
++    }
++}
+diff --git a/vello_gpu/src/remote/recorder.rs b/vello_gpu/src/remote/recorder.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..5b69991285078a33ad934c5502d794774f1a202f
+--- /dev/null
++++ b/vello_gpu/src/remote/recorder.rs
+@@ -0,0 +1,593 @@
++// Copyright 2026 the Vello Authors
++// SPDX-License-Identifier: Apache-2.0 OR MIT
++
++//! The half without a GPU: prepares scenes and writes their passes.
++
++use super::BatchLimits;
++use super::wire::{
++    HEADER, MAX_LAYER_TEXTURES, NO_CHILD, Op, Pass, ROOT, has_coverage, has_paint, len, put,
++    put_bytes,
++};
++use crate::blend::{BlendStrip, GpuBlendInstance};
++use crate::draw::ExternalTextureRun;
++use crate::filter::FilterPassPlan;
++use crate::paint::{SamplerAddress, SamplerFilter, TextureSourceId};
++use crate::render::common::{
++    DeviceLimits, GpuEncodedPaint, ScenePreparer, encode_external_texture_paint,
++};
++use crate::resources::PixmapImages;
++use crate::schedule::round::BlendOp;
++use crate::schedule::{Backend, IntermediateTextureAllocations};
++use crate::target::{
++    BlendPassBindings, DrawPassBindings, DrawPassTarget, FilterPassBindings, LayerTextureId,
++    RootTarget,
++};
++use crate::util::RangedSlice;
++use crate::{GpuStrip, RenderError, RenderSettings, RenderSize, Resources, Scene};
++use alloc::boxed::Box;
++use alloc::vec::Vec;
++use core::convert::Infallible;
++#[cfg(feature = "text")]
++use glifo::atlas::PendingClearRect;
++use vello_common::TextureId;
++use vello_common::color::{AlphaColor, Srgb};
++use vello_common::geometry::{RectU16, SizeU16};
++use vello_common::image_cache::ImageCache;
++use vello_common::pixmap::Pixmap;
++
++/// Prepares scenes without a GPU, for a [`Player`](super::Player) created with the same settings.
++///
++/// The recorder keeps track of the textures that the player has: every batch must be played, in
++/// the order they were recorded. If one is not, both must be replaced with new ones, and so must
++/// the [`Resources`].
++#[derive(Debug)]
++pub struct Recorder {
++    scene_preparer: ScenePreparer,
++    /// The size of the player's intermediate textures.
++    texture_size: SizeU16,
++    /// The intermediate textures that the player has.
++    allocations: IntermediateTextureAllocations,
++    limits: BatchLimits,
++    batch: Batch,
++    /// Where evicted glyphs were in the atlas, to be cleared before new ones are drawn there: a full
++    /// atlas loses thousands at once, which may not all fit into the batch.
++    #[cfg(feature = "text")]
++    clears: Vec<PendingClearRect>,
++}
++
++/// What was recorded since the last batch was finished: the data of all its scenes together, so
++/// that a player uploads it at once, and the operations.
++#[derive(Debug, Default)]
++struct Batch {
++    strips: Vec<GpuStrip>,
++    alphas: Vec<u8>,
++    paints: Vec<u32>,
++    filters: Vec<u32>,
++    operations: Vec<u32>,
++    /// How many commands they are ([`BatchLimits::commands`]).
++    commands: u32,
++}
++
++/// Where a batch was before a scene.
++#[derive(Debug, Default, Clone, Copy)]
++struct Mark {
++    strips: usize,
++    alphas: usize,
++    paints: usize,
++    filters: usize,
++    operations: usize,
++    commands: u32,
++}
++
++impl Batch {
++    fn mark(&self) -> Mark {
++        Mark {
++            strips: self.strips.len(),
++            alphas: self.alphas.len(),
++            paints: self.paints.len(),
++            filters: self.filters.len(),
++            operations: self.operations.len(),
++            commands: self.commands,
++        }
++    }
++
++    /// Take back what was recorded after `mark`.
++    fn truncate(&mut self, mark: Mark) {
++        self.strips.truncate(mark.strips);
++        self.alphas.truncate(mark.alphas);
++        self.paints.truncate(mark.paints);
++        self.filters.truncate(mark.filters);
++        self.operations.truncate(mark.operations);
++        self.commands = mark.commands;
++    }
++}
++
++impl Recorder {
++    /// Create a recorder and its persistent resources, for a player with the same `limits` whose
++    /// device's textures are at most `max_texture_dimension_2d` texels wide and high.
++    pub fn new(
++        mut settings: RenderSettings,
++        limits: BatchLimits,
++        max_texture_dimension_2d: u16,
++    ) -> (Self, Resources) {
++        let device_limits = DeviceLimits {
++            max_texture_dimension_2d,
++        };
++        let layers = &mut settings.memory_settings.layers_config;
++        layers.max_textures.get_or_insert(MAX_LAYER_TEXTURES);
++        let (scene_preparer, resources) = ScenePreparer::new(&mut settings, &device_limits);
++        let recorder = Self {
++            texture_size: scene_preparer.layers_config.min_texture_size,
++            scene_preparer,
++            allocations: IntermediateTextureAllocations::default(),
++            limits,
++            batch: Batch::default(),
++            #[cfg(feature = "text")]
++            clears: Vec::new(),
++        };
++
++        (recorder, resources)
++    }
++
++    /// The [commands](BatchLimits::commands) recorded since the last batch.
++    pub fn commands(&self) -> u32 {
++        self.batch.commands
++    }
++
++    /// How large in bytes the batch would be that has what was recorded since the last one.
++    pub fn size(&self) -> usize {
++        let Batch {
++            strips,
++            alphas,
++            paints,
++            filters,
++            operations,
++            commands: _,
++        } = &self.batch;
++        HEADER * size_of::<u32>()
++            + size_of_val(&strips[..])
++            + alphas.len()
++            + size_of_val(&paints[..])
++            + size_of_val(&filters[..])
++            + size_of_val(&operations[..])
++            + self.ramps().len()
++    }
++
++    /// The gradients' ramps, if the player doesn't have them yet. They are texels, thus words.
++    fn ramps(&self) -> &[u8] {
++        let gradients = &self.scene_preparer.gradient_cache;
++        if gradients.has_changed() {
++            gradients.luts()
++        } else {
++            &[]
++        }
++    }
++
++    /// Append the batch to `words`: what was recorded since the last one.
++    pub fn finish(&mut self, words: &mut Vec<u32>) {
++        let ramps = self.ramps();
++        let Batch {
++            strips,
++            alphas,
++            paints,
++            filters,
++            operations,
++            commands: _,
++        } = &self.batch;
++        words.extend([
++            len(strips.len()),
++            len(alphas.len()),
++            len(paints.len()),
++            len(filters.len()),
++            len(ramps.len()),
++        ]);
++        put(words, strips);
++        put_bytes(words, alphas);
++        words.extend_from_slice(paints);
++        words.extend_from_slice(filters);
++        put_bytes(words, ramps);
++        words.extend_from_slice(operations);
++        let gradients = &mut self.scene_preparer.gradient_cache;
++        if !gradients.is_empty() {
++            gradients.mark_synced();
++        }
++        self.batch.truncate(Mark::default());
++    }
++
++    /// Record the operations that clear the `target`th target, `size` texels large, to `clear`
++    /// and render `scene` into it.
++    ///
++    /// `texture_size` returns the size of a texture that the player will have a binding for.
++    ///
++    /// After an error the target isn't drawn, and the player must have it drawn by another scene of
++    /// the batch, or not be given it. What else was recorded still has to be played, the scene's
++    /// new glyphs included. After [`RenderError::BatchTooLarge`], the scene may fit into the next
++    /// batch; if this one has no other, it never will.
++    ///
++    /// [`RenderError::GlyphsNotDrawn`] is not like the others: the batch can't be played, and all is
++    /// to be replaced as if it hadn't been. New glyphs being too much for the batch is one of them, so
++    /// it is better finished long before it is full.
++    pub fn record(
++        &mut self,
++        scene: &Scene,
++        resources: &mut Resources,
++        target: u32,
++        size: RenderSize,
++        clear: AlphaColor<Srgb>,
++        texture_size: impl Fn(TextureId) -> Option<(u16, u16)>,
++    ) -> Result<(), RenderError> {
++        if self.batch.operations.is_empty() {
++            // Later, it would move the ramps of the scenes recorded already.
++            self.scene_preparer.gradient_cache.maintain();
++        }
++        // Half of the batch at most, so that there is room for the glyphs that go there.
++        #[cfg(feature = "text")]
++        let half = BatchLimits {
++            commands: self.limits.commands / 2,
++            bytes: self.limits.bytes / 2,
++        };
++        #[cfg(feature = "text")]
++        while let Some(rect) = self.clears.last().copied() {
++            let mark = self.batch.mark();
++            self.atlas_clear(rect.page_index, [rect.x, rect.y], rect.width, rect.height);
++            if self.is_past(half) {
++                self.batch.truncate(mark);
++                return Err(RenderError::BatchTooLarge);
++            }
++            self.clears.pop();
++        }
++        let mut recording = self;
++        #[cfg(feature = "text")]
++        resources.before_render(
++            &mut recording,
++            |recording, scene, atlas_count, atlas_config, atlas_id| {
++                let (width, height) = atlas_config.atlas_size;
++                recording.batch.commands += 1;
++                recording.batch.operations.extend([
++                    Op::AtlasScene as u32,
++                    atlas_count,
++                    atlas_id.as_u32(),
++                ]);
++                let dummy = recording
++                    .scene_preparer
++                    .dummy_image_cache
++                    .take()
++                    .expect("dummy image cache must exist");
++                let result = recording.scene(
++                    scene,
++                    RenderSize { width, height },
++                    &dummy,
++                    None,
++                    RootTarget::AtlasLayer,
++                    &texture_size,
++                );
++                recording.scene_preparer.dummy_image_cache = Some(dummy);
++                result.map_err(|error| RenderError::GlyphsNotDrawn(Box::new(error)))
++            },
++            |recording, image_cache, upload, x, y| {
++                recording.atlas_write(image_cache, upload.image_id, &upload.pixmap, [x, y]);
++                Ok(())
++            },
++        )?;
++        resources.upload_pixmaps(
++            &mut recording,
++            &scene.encoded_paints,
++            |recording, atlas_id, offset, width, height| {
++                recording.atlas_clear(atlas_id.as_u32(), offset, width, height);
++                Ok::<(), RenderError>(())
++            },
++            |recording, image_cache, image_id, pixmap| {
++                let offset = image_cache.get(image_id).unwrap().offset;
++                recording.atlas_write(image_cache, image_id, pixmap, offset);
++                Ok(())
++            },
++        )?;
++
++        if recording.is_past(recording.limits) {
++            let error = Box::new(RenderError::BatchTooLarge);
++            return Err(RenderError::GlyphsNotDrawn(error));
++        }
++
++        let mark = recording.batch.mark();
++        let textures = (recording.texture_size, recording.allocations);
++        recording.batch.commands += 1;
++        recording
++            .batch
++            .operations
++            .extend([Op::TargetScene as u32, target]);
++        put(
++            &mut recording.batch.operations,
++            &clear.premultiply().components,
++        );
++        let mut result = recording.scene(
++            scene,
++            size,
++            &resources.image_cache,
++            Some(&resources.pixmap_images),
++            RootTarget::UserSurface,
++            &texture_size,
++        );
++        if recording.is_past(recording.limits) {
++            result = Err(RenderError::BatchTooLarge);
++        }
++        if result.is_err() {
++            // Nothing of this scene: what came before it is in the atlas now.
++            recording.batch.truncate(mark);
++            (recording.texture_size, recording.allocations) = textures;
++        }
++
++        #[cfg(feature = "text")]
++        resources.after_render(&mut recording, |recording, rect| {
++            recording.clears.push(*rect);
++            Ok::<(), RenderError>(())
++        })?;
++        result
++    }
++
++    fn is_past(&self, limits: BatchLimits) -> bool {
++        self.commands() > limits.commands || self.size() > limits.bytes
++    }
++
++    fn atlas_clear(&mut self, atlas: u32, [x, y]: [u16; 2], width: u16, height: u16) {
++        self.batch.commands += 1;
++        let words = &mut self.batch.operations;
++        words.extend([Op::AtlasClear as u32, atlas]);
++        put(words, &[x, y, width, height]);
++    }
++
++    fn atlas_write(
++        &mut self,
++        image_cache: &ImageCache,
++        image_id: vello_common::paint::ImageId,
++        pixmap: &Pixmap,
++        [x, y]: [u16; 2],
++    ) {
++        let resource = image_cache.get(image_id).expect("Image resource not found");
++        self.batch.commands += 1;
++        let words = &mut self.batch.operations;
++        words.extend([
++            Op::AtlasWrite as u32,
++            len(image_cache.atlas_count()),
++            resource.atlas_id.as_u32(),
++        ]);
++        put(words, &[x, y, pixmap.width(), pixmap.height()]);
++        put_bytes(words, pixmap.data_as_u8_slice());
++    }
++
++    /// Record what a scene operation has after its target: the sizes and the passes.
++    fn scene(
++        &mut self,
++        scene: &Scene,
++        size: RenderSize,
++        image_cache: &ImageCache,
++        pixmap_images: Option<&PixmapImages>,
++        root: RootTarget,
++        texture_size: &impl Fn(TextureId) -> Option<(u16, u16)>,
++    ) -> Result<(), RenderError> {
++        let recorder = self;
++        let schedule = recorder.scene_preparer.prepare(
++            scene,
++            image_cache,
++            pixmap_images,
++            root,
++            RectU16::visible_scene_bounds(
++                scene.recorder.scene_size,
++                SizeU16::from_wh(size.width, size.height),
++                (0, 0),
++            ),
++            false,
++            recorder.texture_size,
++            recorder.allocations,
++            |id, image, region| {
++                let (width, height) =
++                    texture_size(id).ok_or(RenderError::MissingTextureBinding(id))?;
++                Ok(encode_external_texture_paint(image, region, width, height))
++            },
++        )?;
++        let intermediate = schedule.intermediate_texture_requirements();
++        recorder.texture_size = intermediate.size;
++        recorder.allocations = intermediate.allocations.combine(recorder.allocations);
++
++        let preparer = &mut recorder.scene_preparer;
++        let batch = &mut recorder.batch;
++        put(
++            &mut batch.operations,
++            &[
++                size.width,
++                size.height,
++                intermediate.size.width(),
++                intermediate.size.height(),
++            ],
++        );
++        let [even, odd] = intermediate.allocations.layer_pages.map(len);
++        batch
++            .operations
++            .extend([even, odd, u32::from(intermediate.allocations.scratch)]);
++
++        // Where this scene's data begins in the batch's: in columns of four values of coverage, and
++        // in texels of four words.
++        let bases = Bases {
++            alphas: len(batch.alphas.len() / 4),
++            paints: len(batch.paints.len() / 4),
++            filters: len(batch.filters.len() / 4),
++        };
++        let storage = scene.strip_storage.borrow();
++        batch.alphas.extend_from_slice(&storage.alphas);
++        batch
++            .alphas
++            .resize(batch.alphas.len().next_multiple_of(4), 0);
++        for paint in &preparer.encoded_paints {
++            put_bytes(&mut batch.paints, GpuEncodedPaint::as_bytes(paint));
++        }
++        put_bytes(
++            &mut batch.filters,
++            preparer.schedule_storage.filter_context.as_bytes(),
++        );
++
++        crate::schedule::execute(
++            &mut PassWriter {
++                words: &mut batch.operations,
++                strips: &mut batch.strips,
++                bases,
++                texture_size: intermediate.size,
++                commands: &mut batch.commands,
++            },
++            &mut preparer.schedule_storage,
++            schedule,
++            root,
++        )
++        .unwrap_or_else(|error| match error {});
++        batch.operations.push(Pass::End as u32);
++
++        Ok(())
++    }
++}
++
++#[derive(Debug, Clone, Copy)]
++struct Bases {
++    alphas: u32,
++    paints: u32,
++    filters: u32,
++}
++
++/// Writes each pass where a renderer would encode it.
++struct PassWriter<'a> {
++    words: &'a mut Vec<u32>,
++    strips: &'a mut Vec<GpuStrip>,
++    bases: Bases,
++    texture_size: SizeU16,
++    commands: &'a mut u32,
++}
++
++fn layer(id: LayerTextureId) -> u32 {
++    u32::from(id.texture_parity) << 16 | u32::from(id.page_index)
++}
++
++impl Backend for PassWriter<'_> {
++    type Error = Infallible;
++
++    fn opaque_draw_pass(
++        &mut self,
++        _strips: &[GpuStrip],
++        _external_texture_runs: &[ExternalTextureRun],
++    ) -> Result<(), Self::Error> {
++        unreachable!("scenes are prepared without a depth buffer")
++    }
++
++    fn draw_pass(
++        &mut self,
++        strips: RangedSlice<'_, GpuStrip>,
++        external_texture_runs: &[ExternalTextureRun],
++        bindings: DrawPassBindings,
++    ) -> Result<(), Self::Error> {
++        self.words.extend([
++            Pass::Draw as u32,
++            match bindings.target {
++                DrawPassTarget::Root(_) => ROOT,
++                DrawPassTarget::Layer(id) => layer(id),
++            },
++            bindings.child.map_or(NO_CHILD, layer),
++            len(external_texture_runs.len()),
++            len(self.strips.len()),
++            len(strips.len()),
++        ]);
++        for run in external_texture_runs {
++            let [source] = run.bindings.as_array();
++            let (kind, low, high) = match source {
++                None => (0, 0, 0),
++                Some(TextureSourceId::Atlas(id)) => (1, id.as_u32(), 0),
++                Some(TextureSourceId::External(TextureId(id), sampler)) => {
++                    let address = |address| match address {
++                        SamplerAddress::Pad => 0,
++                        SamplerAddress::Repeat => 1,
++                        SamplerAddress::Reflect => 2,
++                    };
++                    let kind = 2
++                        | u32::from(sampler.filter == SamplerFilter::Linear) << 8
++                        | address(sampler.address_x) << 16
++                        | address(sampler.address_y) << 24;
++                    #[expect(clippy::cast_possible_truncation, reason = "the two halves")]
++                    (kind, id as u32, (id >> 32) as u32)
++                }
++            };
++            self.words.extend([len(run.strips_start), kind, low, high]);
++        }
++        let Bases { alphas, paints, .. } = self.bases;
++        for strips in strips.slices() {
++            self.strips.extend(strips.iter().map(|strip| {
++                let mut strip = *strip;
++                if has_coverage(&strip) {
++                    strip.col_idx_or_rect_frac += alphas;
++                }
++                if has_paint(&strip) {
++                    strip.paint_and_rect_flag += paints;
++                }
++                strip
++            }));
++        }
++        *self.commands += 1 + len(external_texture_runs.len());
++        Ok(())
++    }
++
++    fn clear_pass(&mut self, target: LayerTextureId, rects: &[RectU16]) -> Result<(), Self::Error> {
++        self.words
++            .extend([Pass::Clear as u32, layer(target), len(rects.len())]);
++        for rect in rects {
++            put(self.words, &[rect.x0, rect.y0, rect.x1, rect.y1]);
++        }
++        *self.commands += 1;
++        Ok(())
++    }
++
++    fn blend_pass(
++        &mut self,
++        blends: RangedSlice<'_, BlendOp>,
++        blend_strips: &[BlendStrip],
++        bindings: BlendPassBindings,
++    ) -> Result<(), Self::Error> {
++        let target = bindings.target();
++        let child = bindings.layer_id(target.texture_parity.opposite());
++        self.words
++            .extend([Pass::Blend as u32, layer(target), layer(child), 0]);
++        let count = self.words.len() - 1;
++        let mut instances = 0;
++        GpuBlendInstance::for_each(blends, blend_strips, self.texture_size, |mut instance| {
++            instance.geometry_alpha_col_idx += self.bases.alphas;
++            put(self.words, &[instance]);
++            instances += 1;
++        });
++        self.words[count] = instances;
++        *self.commands += 1;
++        Ok(())
++    }
++
++    fn filter_pass(
++        &mut self,
++        plan: &FilterPassPlan,
++        bindings: FilterPassBindings,
++    ) -> Result<(), Self::Error> {
++        self.words.extend([
++            Pass::Filter as u32,
++            layer(bindings.target()),
++            layer(bindings.temporary()),
++            len(plan.phases().len()),
++        ]);
++        for phase in plan.phases() {
++            let copies = phase.copy_pass().unwrap_or(&[]);
++            self.words
++                .extend([len(copies.len()), len(phase.steps().count())]);
++            put(self.words, copies);
++            *self.commands += 1;
++            for step in phase.steps() {
++                self.words.push(len(step.len()));
++                *self.commands += 1;
++                for instance in step {
++                    let mut instance = *instance;
++                    instance.filter_data_offset += self.bases.filters;
++                    put(self.words, &[instance]);
++                }
++            }
++        }
++        Ok(())
++    }
++}
+diff --git a/vello_gpu/src/remote/wire.rs b/vello_gpu/src/remote/wire.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..4fedefcb96bf82ba1679ea0445a17139e696d204
+--- /dev/null
++++ b/vello_gpu/src/remote/wire.rs
+@@ -0,0 +1,77 @@
++// Copyright 2026 the Vello Authors
++// SPDX-License-Identifier: Apache-2.0 OR MIT
++
++//! The words a recorder writes and a player reads.
++//!
++//! A batch begins with the lengths of its data and the data of all its scenes: strips, coverage,
++//! paints, filters, and the gradients' ramps where they changed. Then come its operations, each
++//! beginning with an [`Op`], which point into the data. Everything is a multiple of four bytes, so
++//! that a batch copied into a `Vec<u32>` is aligned for the instances within it.
++
++use crate::GpuStrip;
++use alloc::vec::Vec;
++use bytemuck::Pod;
++
++/// The words before a batch's data: how much of each kind there is.
++pub(crate) const HEADER: usize = 5;
++
++/// What an operation does.
++#[repr(u32)]
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub(crate) enum Op {
++    /// Clears a region of an atlas page.
++    AtlasClear = 1,
++    /// Writes pixels into a region of an atlas page.
++    AtlasWrite = 2,
++    /// Renders a scene over an atlas page.
++    AtlasScene = 3,
++    /// Clears a target and renders a scene into it.
++    TargetScene = 4,
++}
++
++/// The passes of a scene.
++#[repr(u32)]
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub(crate) enum Pass {
++    End = 0,
++    Draw = 1,
++    Clear = 2,
++    Blend = 3,
++    Filter = 4,
++}
++
++/// How many intermediate textures there are at most, where the settings don't say: a recorder's
++/// scenes must stay below what the player makes.
++pub(crate) const MAX_LAYER_TEXTURES: usize = 32;
++
++/// What a draw pass renders into, where it isn't a layer texture.
++pub(crate) const ROOT: u32 = u32::MAX;
++/// A draw pass that samples no layer texture.
++pub(crate) const NO_CHILD: u32 = u32::MAX;
++
++/// Append `values`, whose size must be a multiple of four bytes.
++pub(crate) fn put<T: Pod>(words: &mut Vec<u32>, values: &[T]) {
++    put_bytes(words, bytemuck::cast_slice(values));
++}
++
++/// Append `bytes`, padded to whole words.
++pub(crate) fn put_bytes(words: &mut Vec<u32>, bytes: &[u8]) {
++    let start = words.len();
++    words.resize(start + bytes.len().div_ceil(4), 0);
++    bytemuck::cast_slice_mut(&mut words[start..])[..bytes.len()].copy_from_slice(bytes);
++}
++
++/// A length that a recorder writes: the recorder's vectors are far smaller than `u32::MAX`.
++pub(crate) fn len(len: usize) -> u32 {
++    u32::try_from(len).expect("recorded data fits into u32")
++}
++
++/// Whether `strip` points at coverage.
++pub(crate) fn has_coverage(strip: &GpuStrip) -> bool {
++    strip.paint_and_rect_flag >> 31 == 0 && strip.dense_width_or_rect_height != 0
++}
++
++/// Whether `strip` points at an encoded paint: it isn't drawn from a layer, nor of one color.
++pub(crate) fn has_paint(strip: &GpuStrip) -> bool {
++    (strip.paint_and_rect_flag >> 29) & 0b11 == 0 && (strip.paint_and_rect_flag >> 26) & 0b111 != 0
++}
+diff --git a/vello_gpu/src/render/mod.rs b/vello_gpu/src/render/mod.rs
+index 04e6416dad59c8f8f26bbe06708a48a142f943bf..132d6f9b875ab7466b161af14b4861c02327edcf 100644
+--- a/vello_gpu/src/render/mod.rs
++++ b/vello_gpu/src/render/mod.rs
+@@ -12,7 +12,7 @@ pub(crate) mod common;
+ #[cfg(feature = "webgl")]
+ mod webgl;
+ #[cfg(feature = "wgpu")]
+-mod wgpu;
++pub(crate) mod wgpu;
+ 
+ pub use common::{ClearSettings, Config, GpuStrip, RenderSize, TargetInit};
+ 
+diff --git a/vello_gpu/src/render/wgpu/mod.rs b/vello_gpu/src/render/wgpu/mod.rs
+index 6333e0e2b00a610c26537e3ba1ea15ed639c3569..28ea284fb55a530160c0268d42207923d562055c 100644
+--- a/vello_gpu/src/render/wgpu/mod.rs
++++ b/vello_gpu/src/render/wgpu/mod.rs
+@@ -11,10 +11,10 @@ only break in edge cases, and some of them are also only related to conversions
+ 
+ mod atlas;
+ mod bindings;
+-mod passes;
++pub(crate) mod passes;
+ #[cfg(feature = "probe")]
+ mod probe;
+-mod resources;
++pub(crate) mod resources;
+ 
+ pub use bindings::{TextureBinding, TextureBindings};
+ #[cfg(feature = "probe")]
+diff --git a/vello_gpu/src/render/wgpu/passes/strip.rs b/vello_gpu/src/render/wgpu/passes/strip.rs
+index 017064c7bf8faf027a03fb0c9a6bdec035cf85de..c6f2fda9b6f577ea483b8da75ca4763b9513bcbc 100644
+--- a/vello_gpu/src/render/wgpu/passes/strip.rs
++++ b/vello_gpu/src/render/wgpu/passes/strip.rs
+@@ -354,7 +354,7 @@ impl Programs {
+ impl GpuResources {
+     /// Uploads two strip slices (opaque then alpha) into the frame arena and
+     /// returns the byte range of the uploaded data.
+-    fn upload_strip_pair(
++    pub(crate) fn upload_strip_pair(
+         &mut self,
+         encoder: &mut CommandEncoder,
+         opaque_strips: &[GpuStrip],
+diff --git a/vello_gpu/src/render/wgpu/resources.rs b/vello_gpu/src/render/wgpu/resources.rs
+index dd6e940baeb74cf94ed4d10543c33f778168ff19..73f99cf5f062a7300c0fa224149af0224de88ea4 100644
+--- a/vello_gpu/src/render/wgpu/resources.rs
++++ b/vello_gpu/src/render/wgpu/resources.rs
+@@ -3,6 +3,8 @@
+ 
+ //! Creation and growth of the renderer's GPU resources.
+ 
++mod remote;
++
+ use crate::draw::EXTERNAL_TEXTURE_SLOT_COUNT;
+ use crate::render::wgpu::passes::Programs;
+ use crate::render::wgpu::passes::filter::{
+@@ -57,7 +59,7 @@ impl UploadStagingBelt {
+         }
+     }
+ 
+-    fn prepare(&mut self, device: &Device) {
++    pub(crate) fn prepare(&mut self, device: &Device) {
+         let max_buffer_size = device.limits().max_buffer_size;
+         if self.frame_allocated > self.capacity && self.capacity < max_buffer_size {
+             self.capacity = (self.frame_allocated * 2).min(max_buffer_size);
+diff --git a/vello_gpu/src/render/wgpu/resources/remote.rs b/vello_gpu/src/render/wgpu/resources/remote.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..0da87af0b076db7e90d8c095b02501de99944005
+--- /dev/null
++++ b/vello_gpu/src/render/wgpu/resources/remote.rs
+@@ -0,0 +1,129 @@
++// Copyright 2026 the Vello Authors
++// SPDX-License-Identifier: Apache-2.0 OR MIT
++
++//! What a player of recorded batches uploads.
++
++use super::{GpuResources, UploadStagingBelt};
++use crate::render::common::DataTextureTooLarge;
++use crate::render::wgpu::passes::Programs;
++use core::num::NonZeroU64;
++use vello_common::geometry::RectU16;
++use wgpu::{CommandEncoder, Device, Extent3d, Texture};
++
++impl UploadStagingBelt {
++    /// Write `pixels`, or transparent ones, into `region` of an RGBA8 texture, in the order of the
++    /// encoder's other commands.
++    pub(crate) fn upload_texture_region(
++        &mut self,
++        encoder: &mut CommandEncoder,
++        texture: &Texture,
++        region: RectU16,
++        pixels: Option<&[u8]>,
++    ) {
++        let row = usize::from(region.width()) * 4;
++        let bytes_per_row = (row as u32).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
++        let size = u64::from(bytes_per_row) * u64::from(region.height());
++        let Some(size) = NonZeroU64::new(size) else {
++            return;
++        };
++        self.frame_allocated += size.get();
++        let slice = self.belt.allocate(size, NonZeroU64::new(4).unwrap());
++        {
++            let mut view = slice
++                .get_mapped_range_mut()
++                .expect("staging buffer must be mapped");
++            for y in 0..usize::from(region.height()) {
++                let start = y * bytes_per_row as usize;
++                let mut target = view.slice(start..start + row);
++                match pixels {
++                    Some(pixels) => target.copy_from_slice(&pixels[y * row..][..row]),
++                    None => target.fill(0),
++                }
++            }
++        }
++        encoder.copy_buffer_to_texture(
++            wgpu::TexelCopyBufferInfo {
++                buffer: slice.buffer(),
++                layout: wgpu::TexelCopyBufferLayout {
++                    offset: slice.offset(),
++                    bytes_per_row: Some(bytes_per_row),
++                    rows_per_image: None,
++                },
++            },
++            wgpu::TexelCopyTextureInfo {
++                texture,
++                mip_level: 0,
++                origin: wgpu::Origin3d {
++                    x: u32::from(region.x0),
++                    y: u32::from(region.y0),
++                    z: 0,
++                },
++                aspect: wgpu::TextureAspect::All,
++            },
++            Extent3d {
++                width: u32::from(region.width()),
++                height: u32::from(region.height()),
++                depth_or_array_layers: 1,
++            },
++        );
++    }
++}
++
++impl GpuResources {
++    /// The data part of [`prepare`](Self::prepare) for scenes that were encoded elsewhere, whose
++    /// `gradients` are empty if they haven't changed. Returns whether the coverage has a new
++    /// texture. The staging belt must be prepared already.
++    pub(crate) fn prepare_data(
++        &mut self,
++        device: &Device,
++        programs: &Programs,
++        encoder: &mut CommandEncoder,
++        alphas: &[u8],
++        paints: &[u8],
++        filters: &[u8],
++        gradients: &[u8],
++    ) -> Result<bool, DataTextureTooLarge> {
++        let bound = |label, layout| {
++            move |format, width, height| {
++                Ok::<_, DataTextureTooLarge>(Self::create_bound_data_texture(
++                    device, label, layout, format, width, height,
++                ))
++            }
++        };
++        let resized = self
++            .alphas_texture
++            .ensure_bytes(alphas.len(), |format, width, height| {
++                Ok::<_, DataTextureTooLarge>(Self::create_data_texture(
++                    device,
++                    "Alpha Texture",
++                    format,
++                    width,
++                    height,
++                ))
++            })?;
++        if resized {
++            self.strip_layer_bind_groups.clear();
++            self.blend_layer_bind_groups.clear();
++        }
++        self.encoded_paints_texture.ensure_bytes(
++            paints.len(),
++            bound("Encoded Paints", &programs.encoded_paints_bind_group_layout),
++        )?;
++        self.filter_data_texture.ensure_bytes(
++            filters.len(),
++            bound("Filter Data", &programs.filter.bind_group_layout),
++        )?;
++        self.gradient_texture.ensure_bytes(
++            gradients.len(),
++            bound("Gradient", &programs.gradient_bind_group_layout),
++        )?;
++
++        let belt = &mut self.staging_belt;
++        self.alphas_texture.upload(belt, encoder, alphas);
++        self.encoded_paints_texture.upload(belt, encoder, paints);
++        self.filter_data_texture.upload(belt, encoder, filters);
++        self.gradient_texture.upload(belt, encoder, gradients);
++
++        Ok(resized)
++    }
++}
+diff --git a/vello_gpu/src/util.rs b/vello_gpu/src/util.rs
+index 396fd38581131a6ac3b1b72f12c384635532b64a..eea652e84091413631caacad9f7db2143978f332 100644
+--- a/vello_gpu/src/util.rs
++++ b/vello_gpu/src/util.rs
+@@ -132,6 +132,19 @@ impl Ranges {
+     pub(crate) fn len(&self) -> usize {
+         self.len
+     }
++
++    /// All of `len` values.
++    #[cfg(feature = "wgpu")]
++    pub(crate) fn whole(len: usize) -> Self {
++        let mut ranges = Self::default();
++        ranges.push(0..len);
++        ranges
++    }
++
++    #[cfg(feature = "wgpu")]
++    pub(crate) fn of<'a, T>(&'a self, buffer: &'a [T]) -> RangedSlice<'a, T> {
++        RangedSlice::new(buffer, self)
++    }
+ }
+ 
+ impl Clear for Ranges {
+diff --git a/vello_tests/src/renderer.rs b/vello_tests/src/renderer.rs
+index f02c1bae783dbfdca93771fec0dcada40b281b86..d7bfd5e20cda79175e5206a82898180e88817793 100644
+--- a/vello_tests/src/renderer.rs
++++ b/vello_tests/src/renderer.rs
+@@ -376,6 +376,30 @@ pub struct GpuRenderer {
+     target_init: GpuTargetInit<'static>,
+     offset: (i32, i32),
+     gpu_test_guard: Option<std::sync::MutexGuard<'static, ()>>,
++    /// With `VELLO_REMOTE` set, what records and plays instead of `renderer`, for the renders it
++    /// can do.
++    remote: Option<(
++        vello_gpu::remote::Recorder,
++        vello_gpu::remote::PlayerPrograms,
++        vello_gpu::remote::Player,
++    )>,
++    remote_settings: GpuRenderSettings,
++}
++
++#[cfg(not(all(target_arch = "wasm32", feature = "webgl")))]
++fn remote_halves(
++    device: &wgpu::Device,
++    programs: &vello_gpu::remote::PlayerPrograms,
++    settings: &GpuRenderSettings,
++) -> (vello_gpu::remote::Recorder, vello_gpu::remote::Player) {
++    let side = u16::try_from(device.limits().max_texture_dimension_2d).unwrap_or(u16::MAX);
++    let limits = vello_gpu::remote::BatchLimits {
++        commands: u32::MAX,
++        bytes: usize::MAX,
++    };
++    let player = vello_gpu::remote::Player::new(programs, settings.clone(), limits);
++    let (recorder, _) = vello_gpu::remote::Recorder::new(settings.clone(), limits, side);
++    (recorder, player)
+ }
+ 
+ #[cfg(not(all(target_arch = "wasm32", feature = "webgl")))]
+@@ -414,6 +438,12 @@ impl GpuRenderer {
+         #[cfg(not(all(target_arch = "wasm32", feature = "webgl")))]
+         let texture_view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+ 
++        let remote = std::env::var_os("VELLO_REMOTE").map(|_| {
++            let programs = vello_gpu::remote::PlayerPrograms::new(&device, texture.format(), None);
++            let (recorder, player) = remote_halves(&device, &programs, &settings);
++            (recorder, programs, player)
++        });
++        let remote_settings = settings.clone();
+         // Create renderer and render the scene to the texture
+         let (renderer, resources) = vello_gpu::Renderer::new_with(
+             &device,
+@@ -444,6 +474,8 @@ impl GpuRenderer {
+             target_init: GpuTargetInit::Clear(ClearSettings::default()),
+             offset: (0, 0),
+             gpu_test_guard: None,
++            remote,
++            remote_settings,
+         }
+     }
+ 
+@@ -560,6 +592,9 @@ impl Renderer for GpuRenderer {
+             ..Default::default()
+         });
+         self.renderer.reset_and_shrink(&mut self.resources);
++        if let Some((recorder, programs, player)) = &mut self.remote {
++            (*recorder, *player) = remote_halves(&self.device, programs, &self.remote_settings);
++        }
+     }
+ 
+     fn set_target_init(&mut self, target_init: GpuTargetInit<'static>) {
+@@ -595,6 +630,47 @@ impl Renderer for GpuRenderer {
+             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                 label: Some("Vello Render"),
+             });
++        let clear = match self.target_init {
++            GpuTargetInit::Clear(ClearSettings::Viewport { color }) => Some(color),
++            _ => None,
++        };
++        if self.offset != (0, 0) || clear.is_none() || !self.wgpu_external_textures.is_empty() {
++            self.remote = None;
++        }
++        if let (Some((recorder, programs, player)), Some(clear)) = (&mut self.remote, clear) {
++            let mut words = Vec::new();
++            recorder
++                .record(
++                    &self.scene,
++                    &mut self.resources,
++                    0,
++                    vello_gpu::RenderSize {
++                        width: self.scene.width(),
++                        height: self.scene.height(),
++                    },
++                    clear,
++                    |id| {
++                        let texture = self.external_textures.get(&id)?.texture();
++                        Some((
++                            texture.width().try_into().ok()?,
++                            texture.height().try_into().ok()?,
++                        ))
++                    },
++                )
++                .unwrap();
++            recorder.finish(&mut words);
++            player
++                .play(
++                    programs,
++                    &mut encoder,
++                    &words,
++                    std::slice::from_ref(&self.texture_view),
++                    &texture_bindings,
++                )
++                .unwrap();
++            self.queue.submit([encoder.finish()]);
++            return;
++        }
+         let mut options = vello_gpu::RenderOptions::default();
+         options.target_init = self.target_init;
+         options.offset = self.offset;
+diff --git a/vello_tests/tests/mod.rs b/vello_tests/tests/mod.rs
+index 6d6639edb4f5791b3b0e93be1b920aa8dcbc4879..efb8f9a82d8505e3b01e4d91ff3f1c944b2850ca 100644
+--- a/vello_tests/tests/mod.rs
++++ b/vello_tests/tests/mod.rs
+@@ -64,6 +64,8 @@ mod wgpu_external_texture;
+ #[cfg(not(target_arch = "wasm32"))]
+ mod wgpu_probe;
+ #[cfg(not(target_arch = "wasm32"))]
++mod wgpu_remote;
++#[cfg(not(target_arch = "wasm32"))]
+ mod wgpu_resource_texture;
+ #[cfg(not(target_arch = "wasm32"))]
+ mod wgpu_texture_target;
+diff --git a/vello_tests/tests/wgpu_remote.rs b/vello_tests/tests/wgpu_remote.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..5fe68e8dff0113da76fd63417ff34a30ef384a91
+--- /dev/null
++++ b/vello_tests/tests/wgpu_remote.rs
+@@ -0,0 +1,1196 @@
++// Copyright 2026 the Vello Authors
++// SPDX-License-Identifier: Apache-2.0 OR MIT
++
++//! Tests for rendering in two halves, with batches that a recorder didn't write as they are too.
++
++use crate::renderer::{lock_wgpu_tests, shared_wgpu_device_queue};
++use crate::util::{filter_chain, layout_glyphs_noto_colr, layout_glyphs_roboto};
++use glifo::Glyph;
++use std::sync::Arc;
++use vello_common::TextureId;
++use vello_common::color::palette::css::{BLUE, GOLD, REBECCA_PURPLE, TOMATO, TRANSPARENT, WHITE};
++use vello_common::draw::{FillDraw, Layer};
++use vello_common::filter_effects::{EdgeMode, FilterPrimitive};
++use vello_common::geometry::SizeU16;
++use vello_common::kurbo::{Affine, Circle, Rect, Shape};
++use vello_common::multi_atlas::AtlasConfig;
++use vello_common::paint::{Image, ImageSource, Paint, TextureRegion};
++use vello_common::peniko::{
++    BlendMode, Blob, Compose, FontData, Gradient, ImageQuality, ImageSampler, Mix,
++};
++use vello_gpu::remote::{BatchLimits, PlayError, Player, PlayerPrograms, Recorder};
++use vello_gpu::{
++    LayersConfig, MemorySettings, RenderError, RenderOptions, RenderSettings, RenderSize,
++    RenderTarget, RenderTargetConfig, Renderer, Resources, Scene, TextureBindings,
++};
++
++const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
++const SIZE: u16 = 100;
++const TEXTURE: TextureId = TextureId(7);
++const TEXTURE_SIZE: u16 = 16;
++const LIMITS: BatchLimits = BatchLimits {
++    commands: 1000,
++    bytes: 16 << 20,
++};
++
++struct Gpu {
++    device: wgpu::Device,
++    queue: wgpu::Queue,
++    programs: PlayerPrograms,
++    bindings: TextureBindings,
++    _guard: std::sync::MutexGuard<'static, ()>,
++}
++
++impl Gpu {
++    fn new() -> Self {
++        let guard = lock_wgpu_tests();
++        let (device, queue) = shared_wgpu_device_queue();
++        let texture = texture(&device, TEXTURE_SIZE, TEXTURE_SIZE);
++        let pixels: Vec<u8> = (0..u32::from(TEXTURE_SIZE) * u32::from(TEXTURE_SIZE))
++            .flat_map(|i| [(i * 7) as u8, (i * 3) as u8, 90, 255])
++            .collect();
++        queue.write_texture(
++            texture.as_image_copy(),
++            &pixels,
++            wgpu::TexelCopyBufferLayout {
++                offset: 0,
++                bytes_per_row: Some(u32::from(TEXTURE_SIZE) * 4),
++                rows_per_image: None,
++            },
++            texture.size(),
++        );
++        let mut bindings = TextureBindings::new();
++        bindings.insert(TEXTURE, view(&texture));
++        Self {
++            programs: PlayerPrograms::new(&device, FORMAT, None),
++            device,
++            queue,
++            bindings,
++            _guard: guard,
++        }
++    }
++
++    fn halves(&self) -> (Recorder, Resources, Player) {
++        let settings = RenderSettings::default();
++        let (recorder, resources) = Recorder::new(settings.clone(), LIMITS, self.max_side());
++        let player = Player::new(&self.programs, settings, LIMITS);
++        (recorder, resources, player)
++    }
++
++    fn max_side(&self) -> u16 {
++        u16::try_from(self.device.limits().max_texture_dimension_2d).unwrap()
++    }
++
++    fn targets(&self, count: usize) -> Vec<wgpu::Texture> {
++        (0..count)
++            .map(|_| texture(&self.device, SIZE, SIZE))
++            .collect()
++    }
++
++    fn play(
++        &self,
++        player: &mut Player,
++        words: &[u32],
++        targets: &[wgpu::Texture],
++    ) -> Result<(), PlayError> {
++        let views: Vec<_> = targets.iter().map(view).collect();
++        let mut encoder = self
++            .device
++            .create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
++        let result = player.play(&self.programs, &mut encoder, words, &views, &self.bindings);
++        self.queue.submit([encoder.finish()]);
++        result
++    }
++
++    fn pixels(&self, texture: &wgpu::Texture) -> Vec<u8> {
++        let row = (texture.width() * 4).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
++        let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
++            label: None,
++            size: u64::from(row) * u64::from(texture.height()),
++            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
++            mapped_at_creation: false,
++        });
++        let mut encoder = self
++            .device
++            .create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
++        encoder.copy_texture_to_buffer(
++            texture.as_image_copy(),
++            wgpu::TexelCopyBufferInfo {
++                buffer: &buffer,
++                layout: wgpu::TexelCopyBufferLayout {
++                    offset: 0,
++                    bytes_per_row: Some(row),
++                    rows_per_image: None,
++                },
++            },
++            texture.size(),
++        );
++        self.queue.submit([encoder.finish()]);
++        buffer
++            .slice(..)
++            .map_async(wgpu::MapMode::Read, |result| result.unwrap());
++        self.device
++            .poll(wgpu::PollType::wait_indefinitely())
++            .unwrap();
++        let mapped = buffer.slice(..).get_mapped_range().unwrap();
++        mapped
++            .chunks(row as usize)
++            .flat_map(|line| &line[..texture.width() as usize * 4])
++            .copied()
++            .collect()
++    }
++}
++
++fn texture(device: &wgpu::Device, width: u16, height: u16) -> wgpu::Texture {
++    device.create_texture(&wgpu::TextureDescriptor {
++        label: None,
++        size: wgpu::Extent3d {
++            width: width.into(),
++            height: height.into(),
++            depth_or_array_layers: 1,
++        },
++        mip_level_count: 1,
++        sample_count: 1,
++        dimension: wgpu::TextureDimension::D2,
++        format: FORMAT,
++        usage: wgpu::TextureUsages::RENDER_ATTACHMENT
++            | wgpu::TextureUsages::TEXTURE_BINDING
++            | wgpu::TextureUsages::COPY_SRC
++            | wgpu::TextureUsages::COPY_DST,
++        view_formats: &[],
++    })
++}
++
++fn view(texture: &wgpu::Texture) -> wgpu::TextureView {
++    texture.create_view(&wgpu::TextureViewDescriptor::default())
++}
++
++/// How many kinds of scenes there are.
++const SCENES: usize = 6;
++
++/// The `kind`th scene, which between them have every kind of pass and paint.
++fn scene(kind: usize, resources: &mut Resources) -> Scene {
++    let mut scene = Scene::new(SIZE, SIZE);
++    let all = Rect::new(0.0, 0.0, 100.0, 100.0);
++    let circle = Circle::new((50.0, 50.0), 35.0).to_path(0.1);
++    match kind {
++        0 => {
++            let gradient = Gradient::new_linear((10.0, 0.0), (90.0, 60.0))
++                .with_stops(&[TOMATO, GOLD, BLUE][..]);
++            scene.fill(FillDraw::new(all, WHITE));
++            scene.fill(FillDraw::new(&circle, &gradient));
++        }
++        1 => {
++            let (font, glyphs) = layout_glyphs_roboto("Two halves", 20.0);
++            scene
++                .glyph_run(resources, &font, BLUE, Affine::translate((2.0, 40.0)))
++                .font_size(20.0)
++                .atlas_cache(true)
++                .fill_glyphs(glyphs.into_iter())
++                .unwrap();
++        }
++        2 => {
++            let blur = filter_chain([FilterPrimitive::GaussianBlur {
++                std_deviation_x: 6.0,
++                std_deviation_y: 3.0,
++                edge_mode: EdgeMode::None,
++            }]);
++            scene.push_layer(Layer::default().with_filter(blur), Affine::IDENTITY);
++            scene.fill(FillDraw::new(&circle, REBECCA_PURPLE));
++            scene.pop_layer();
++            let shadow = filter_chain([FilterPrimitive::DropShadow {
++                dx: 4.0,
++                dy: 6.0,
++                std_deviation: 2.0,
++                color: BLUE,
++                edge_mode: EdgeMode::None,
++            }]);
++            scene.push_layer(Layer::default().with_filter(shadow), Affine::IDENTITY);
++            scene.fill(FillDraw::new(Rect::new(30.0, 30.0, 60.0, 50.0), GOLD));
++            scene.pop_layer();
++            fill_texture(&mut scene, ImageQuality::Low, 52.0);
++        }
++        3 => {
++            scene.fill(FillDraw::new(all, GOLD));
++            for i in 0..3 {
++                let blend = BlendMode::new(Mix::Multiply, Compose::SrcOver);
++                let layer = Layer::default().with_blend_mode(blend).with_opacity(0.8);
++                scene.push_layer(layer, Affine::IDENTITY);
++                scene.fill(FillDraw::new(
++                    &Circle::new((30.0 + 15.0 * f64::from(i), 50.0), 25.0).to_path(0.1),
++                    TOMATO,
++                ));
++            }
++            for _ in 0..3 {
++                scene.pop_layer();
++            }
++        }
++        4 => {
++            for (quality, x) in [(ImageQuality::Low, 5.0), (ImageQuality::Medium, 52.0)] {
++                fill_texture(&mut scene, quality, x);
++            }
++        }
++        _ => {
++            let (font, glyphs) = layout_glyphs_noto_colr("✅👀", 30.0);
++            scene
++                .glyph_run(resources, &font, BLUE, Affine::translate((8.0, 60.0)))
++                .font_size(30.0)
++                .atlas_cache(true)
++                .fill_glyphs(glyphs.into_iter())
++                .unwrap();
++        }
++    }
++    scene
++}
++
++fn fill_texture(scene: &mut Scene, quality: ImageQuality, x: f64) {
++    let paint = Paint::from(Image {
++        image: ImageSource::external_texture(TEXTURE, TextureRegion::Full, false),
++        sampler: ImageSampler {
++            quality,
++            ..Default::default()
++        },
++    })
++    .with_transform(Affine::translate((x, 20.0)) * Affine::scale(2.7));
++    scene.fill(FillDraw::new(Rect::new(x, 20.0, x + 43.0, 63.0), &paint));
++}
++
++/// The size of a scene that has the player's textures grow.
++const LARGE: u16 = 1200;
++
++/// A scene of `size` with a layer as large.
++fn one_layer(size: u16) -> Scene {
++    let side = f64::from(size);
++    let mut scene = Scene::new(size, size);
++    let half = Layer::default().with_opacity(0.5);
++    scene.push_layer(half, Affine::IDENTITY);
++    scene.fill(FillDraw::new(Rect::new(0.0, 0.0, side, side), GOLD));
++    scene.fill(FillDraw::new(Rect::new(0.0, 0.0, side, 9.0), BLUE));
++    scene.pop_layer();
++    scene
++}
++
++/// A scene with much coverage.
++fn many_edges() -> Scene {
++    let center = f64::from(LARGE) / 2.0;
++    let mut scene = Scene::new(LARGE, LARGE);
++    for i in 0..400 {
++        let circle = Circle::new((center, center), 200.0 + f64::from(i));
++        scene.fill(FillDraw::new(&circle.to_path(0.1), GOLD));
++    }
++    scene
++}
++
++fn record_scene(
++    recorder: &mut Recorder,
++    resources: &mut Resources,
++    target: u32,
++    scene: &Scene,
++) -> Result<(), RenderError> {
++    let size = RenderSize {
++        width: scene.width(),
++        height: scene.height(),
++    };
++    recorder.record(scene, resources, target, size, TRANSPARENT, |id| {
++        (id == TEXTURE).then_some((TEXTURE_SIZE, TEXTURE_SIZE))
++    })
++}
++
++fn record_one(
++    recorder: &mut Recorder,
++    resources: &mut Resources,
++    target: u32,
++    kind: usize,
++) -> Result<(), RenderError> {
++    let scene = scene(kind, resources);
++    record_scene(recorder, resources, target, &scene)
++}
++
++/// Records a batch with one of each of `kinds`.
++fn record(recorder: &mut Recorder, resources: &mut Resources, kinds: &[usize]) -> Vec<u32> {
++    for (target, &kind) in kinds.iter().enumerate() {
++        let target = u32::try_from(target).unwrap();
++        record_one(recorder, resources, target, kind).unwrap();
++    }
++    let mut words = Vec::new();
++    recorder.finish(&mut words);
++    words
++}
++
++/// What a renderer draws for the `kind`th scene must be in `played`.
++fn assert_rendered(gpu: &Gpu, kind: usize, played: &wgpu::Texture) {
++    let config = RenderTargetConfig {
++        format: FORMAT,
++        width: SIZE,
++        height: SIZE,
++    };
++    let (mut renderer, mut resources) = Renderer::new(&gpu.device, &gpu.queue, &config);
++    let scene = scene(kind, &mut resources);
++    let target = texture(&gpu.device, SIZE, SIZE);
++    let mut encoder = gpu
++        .device
++        .create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
++    renderer
++        .render(
++            &scene,
++            &mut resources,
++            &mut encoder,
++            RenderTarget {
++                view: &view(&target),
++                depth_view: None,
++            },
++            &gpu.bindings,
++            RenderOptions::default(),
++        )
++        .unwrap();
++    gpu.queue.submit([encoder.finish()]);
++    let (played, rendered) = (gpu.pixels(played), gpu.pixels(&target));
++    assert!(
++        rendered.iter().any(|&byte| byte != 0),
++        "scene {kind} is empty"
++    );
++    let differences = played.iter().zip(&rendered).map(|(a, b)| a.abs_diff(*b));
++    assert!(differences.max().unwrap() <= 1, "scene {kind} differs");
++}
++
++#[test]
++fn remote_batches_draw_what_a_renderer_draws() {
++    let gpu = Gpu::new();
++    let (mut recorder, mut resources, mut player) = gpu.halves();
++    // Twice, the glyphs in the atlas the second time.
++    for kinds in [[0, 1, 2, 3, 4, 5], [5, 1, 3, 0, 2, 4]] {
++        let words = record(&mut recorder, &mut resources, &kinds);
++        let targets = gpu.targets(SCENES);
++        gpu.play(&mut player, &words, &targets).unwrap();
++        for (&kind, played) in kinds.iter().zip(&targets) {
++            assert_rendered(&gpu, kind, played);
++        }
++    }
++}
++
++#[test]
++fn remote_player_draws_on_when_its_textures_grow() {
++    /// The scenes with layers, between which the textures grow.
++    const LAYERS: [usize; 2] = [3, 2];
++    for large in [one_layer(LARGE), many_edges()] {
++        let gpu = Gpu::new();
++        let (mut recorder, mut resources, mut player) = gpu.halves();
++        let words = record(&mut recorder, &mut resources, &LAYERS[..1]);
++        gpu.play(&mut player, &words, &gpu.targets(1)).unwrap();
++
++        record_scene(&mut recorder, &mut resources, 0, &large).unwrap();
++        let mut words = Vec::new();
++        recorder.finish(&mut words);
++        let target = texture(&gpu.device, LARGE, LARGE);
++        gpu.play(&mut player, &words, &[target]).unwrap();
++
++        let words = record(&mut recorder, &mut resources, &LAYERS[1..]);
++        let targets = gpu.targets(1);
++        gpu.play(&mut player, &words, &targets).unwrap();
++        assert_rendered(&gpu, LAYERS[1], &targets[0]);
++    }
++}
++
++#[test]
++fn remote_player_wants_every_target_drawn() {
++    let gpu = Gpu::new();
++    let (mut recorder, mut resources, mut player) = gpu.halves();
++    let words = record(&mut recorder, &mut resources, &[0, 0]);
++    let result = gpu.play(&mut player, &words, &gpu.targets(3));
++    assert_eq!(result, Err(PlayError::TargetNotDrawn(2)));
++}
++
++#[test]
++fn remote_halves_agree_on_how_large_a_batch_is() {
++    let gpu = Gpu::new();
++    let (mut recorder, mut resources, _) = gpu.halves();
++    for kind in 0..SCENES {
++        let target = u32::try_from(kind).unwrap();
++        record_one(&mut recorder, &mut resources, target, kind).unwrap();
++    }
++    let limits = BatchLimits {
++        commands: recorder.commands(),
++        bytes: recorder.size(),
++    };
++    let mut words = Vec::new();
++    recorder.finish(&mut words);
++    assert_eq!(limits.bytes, size_of_val(&words[..]));
++    assert_eq!(recorder.commands(), 0);
++
++    let play = |commands, bytes| {
++        let limits = BatchLimits { commands, bytes };
++        let mut player = Player::new(&gpu.programs, RenderSettings::default(), limits);
++        gpu.play(&mut player, &words, &gpu.targets(SCENES))
++    };
++    let BatchLimits { commands, bytes } = limits;
++    assert_eq!(play(commands, bytes), Ok(()));
++    assert_eq!(play(commands - 1, bytes), Err(PlayError::TooLarge));
++    assert_eq!(play(commands, bytes - 1), Err(PlayError::TooLarge));
++}
++
++#[test]
++fn remote_recorder_takes_back_a_scene_that_is_too_much() {
++    /// The scene with the most kinds of data and passes.
++    const FILTERS: usize = 2;
++    let gpu = Gpu::new();
++    let (large, small) = (one_layer(LARGE), one_layer(SIZE));
++    for large in [None, Some(&large)] {
++        let record_both = |limits| {
++            let settings = RenderSettings::default();
++            let (mut recorder, mut resources) = Recorder::new(settings, limits, gpu.max_side());
++            record_one(&mut recorder, &mut resources, 0, 0).unwrap();
++            let one = (recorder.commands(), recorder.size());
++            let second = match large {
++                Some(scene) => record_scene(&mut recorder, &mut resources, 1, scene),
++                None => record_one(&mut recorder, &mut resources, 1, FILTERS),
++            };
++            (recorder, resources, one, second)
++        };
++        let (recorder, _, one, second) = record_both(LIMITS);
++        second.unwrap();
++        let (commands, bytes) = (recorder.commands(), recorder.size());
++        assert!(one.0 < commands && one.1 < bytes);
++        record_both(BatchLimits { commands, bytes }).3.unwrap();
++
++        for (commands, bytes) in [(commands - 1, bytes), (commands, bytes - 1)] {
++            let limits = BatchLimits { commands, bytes };
++            let (mut recorder, mut resources, one, second) = record_both(limits);
++            assert!(matches!(second, Err(RenderError::BatchTooLarge)));
++            assert_eq!((recorder.commands(), recorder.size()), one);
++
++            // As if there had only been the first scene, in the next batch too.
++            let (mut other, mut other_resources, mut player) = gpu.halves();
++            let mut words = Vec::new();
++            recorder.finish(&mut words);
++            assert_eq!(words, record(&mut other, &mut other_resources, &[0]));
++            gpu.play(&mut player, &words, &gpu.targets(1)).unwrap();
++            let [words, others] = [
++                (&mut recorder, &mut resources),
++                (&mut other, &mut other_resources),
++            ]
++            .map(|(recorder, resources)| {
++                record_scene(recorder, resources, 0, &small).unwrap();
++                let mut words = Vec::new();
++                recorder.finish(&mut words);
++                words
++            });
++            assert_eq!(words, others);
++            gpu.play(&mut player, &words, &gpu.targets(1)).unwrap();
++        }
++    }
++}
++
++/// `text`, each of its glyphs kept in the atlas.
++fn text(text: &str, resources: &mut Resources) -> Scene {
++    let (font, glyphs) = layout_glyphs_roboto(text, 12.0);
++    let mut scene = Scene::new(SIZE, SIZE);
++    scene
++        .glyph_run(resources, &font, BLUE, Affine::translate((4.0, 60.0)))
++        .font_size(12.0)
++        .atlas_cache(true)
++        .fill_glyphs(glyphs.into_iter())
++        .unwrap();
++    scene
++}
++
++/// An atlas that is full loses many glyphs at once. Clearing where they were takes commands too,
++/// which must not have a batch refused, nor new glyphs drawn over the old.
++#[test]
++fn remote_batches_with_evicted_glyphs_keep_to_their_limits() {
++    const TEXTS: [&str; 5] = [
++        "abcdefghijkl",
++        "mnopqrstuvwx",
++        "yzABCDEFGHIJ",
++        "KLMNOPQRSTUV",
++        "WXYZ01234567",
++    ];
++    let gpu = Gpu::new();
++    let memory_settings = MemorySettings {
++        glyph_atlas_config: AtlasConfig {
++            max_atlases: 1,
++            atlas_size: (64, 64),
++            ..AtlasConfig::default()
++        },
++        ..MemorySettings::default()
++    };
++    let settings = RenderSettings::default().with_memory_settings(memory_settings);
++    let text_commands = |limits| {
++        let (mut recorder, mut resources) = Recorder::new(settings.clone(), limits, gpu.max_side());
++        let scene = text(TEXTS[0], &mut resources);
++        let recorded = record_scene(&mut recorder, &mut resources, 0, &scene);
++        (recorded, recorder.commands())
++    };
++    let (recorded, commands) = text_commands(LIMITS);
++    recorded.unwrap();
++    // The new glyphs alone are too much: there is no going on without them.
++    let one = BatchLimits {
++        commands: 1,
++        ..LIMITS
++    };
++    let (recorded, _) = text_commands(one);
++    assert!(matches!(recorded, Err(RenderError::GlyphsNotDrawn(_))));
++
++    // Room for a text and its glyphs, and for some of the glyphs that made room for them.
++    let limits = BatchLimits {
++        commands: commands * 2,
++        ..LIMITS
++    };
++    let (mut recorder, mut resources) = Recorder::new(settings.clone(), limits, gpu.max_side());
++    let mut player = Player::new(&gpu.programs, settings, limits);
++    let (mut other, mut other_resources, mut other_player) = gpu.halves();
++    let mut full = 0;
++    for round in 0..3 {
++        for string in TEXTS {
++            let targets = gpu.targets(1);
++            // A scene for each try, as glyphs are only drawn once it is recorded.
++            for tries in 0.. {
++                assert!(tries < 8, "{string} never fits");
++                let scene = text(string, &mut resources);
++                let recorded = record_scene(&mut recorder, &mut resources, 0, &scene);
++                assert!(matches!(recorded, Ok(()) | Err(RenderError::BatchTooLarge)));
++                if recorded.is_err() {
++                    assert!(
++                        recorder.commands() <= limits.commands / 2,
++                        "the clears' share"
++                    );
++                }
++                let mut words = Vec::new();
++                recorder.finish(&mut words);
++                let targets = if recorded.is_ok() { &targets[..] } else { &[] };
++                gpu.play(&mut player, &words, targets).unwrap();
++                match recorded {
++                    Ok(()) => break,
++                    Err(_) => full += 1,
++                }
++            }
++            let expected = gpu.targets(1);
++            let scene = text(string, &mut other_resources);
++            record_scene(&mut other, &mut other_resources, 0, &scene).unwrap();
++            let mut words = Vec::new();
++            other.finish(&mut words);
++            gpu.play(&mut other_player, &words, &expected).unwrap();
++            let (drawn, expected) = (gpu.pixels(&targets[0]), gpu.pixels(&expected[0]));
++            assert!(expected.iter().any(|&byte| byte != 0));
++            let most = drawn.iter().zip(&expected).map(|(a, b)| a.abs_diff(*b));
++            // Glyphs without room in the atlas are drawn as paths, at their own place in a pixel.
++            assert!(most.max().unwrap() <= 64, "{string} in round {round}");
++        }
++    }
++    assert!(full > 0);
++}
++
++/// Glyphs that are kept in the atlas but weren't drawn into it would be missing from later scenes
++/// too, so they aren't an error like a scene's own.
++#[test]
++fn remote_recorder_tells_glyphs_that_failed_from_a_scene_that_did() {
++    const FONT: &[u8] = include_bytes!("../../assets/colr_test_glyphs/test_glyphs-glyf_colr_1.ttf");
++    let gpu = Gpu::new();
++    let mut memory_settings = MemorySettings::default();
++    memory_settings.layers_config.max_textures = Some(0);
++    let settings = RenderSettings::default().with_memory_settings(memory_settings);
++    let (mut recorder, mut resources) = Recorder::new(settings, LIMITS, gpu.max_side());
++    let layers = record_scene(&mut recorder, &mut resources, 0, &one_layer(SIZE));
++    assert!(matches!(layers, Err(RenderError::IntermediateTexture(_))));
++    // The font's glyphs that composite.
++    let glyphs = (8..161).map(|id| Glyph { id, x: 0.0, y: 0.0 });
++    let mut scene = Scene::new(SIZE, SIZE);
++    scene
++        .glyph_run(
++            &mut resources,
++            &FontData::new(Blob::new(Arc::new(FONT)), 0),
++            BLUE,
++            Affine::translate((8.0, 60.0)),
++        )
++        .font_size(30.0)
++        .atlas_cache(true)
++        .fill_glyphs(glyphs)
++        .unwrap();
++    let glyphs = record_scene(&mut recorder, &mut resources, 0, &scene);
++    assert!(matches!(glyphs, Err(RenderError::GlyphsNotDrawn(_))));
++}
++
++/// The parts of a batch, as a recorder writes them.
++#[derive(Default)]
++struct Batch {
++    strips: Vec<[u32; 6]>,
++    alphas: [u32; 1],
++    paints: Vec<u32>,
++    operations: Vec<u32>,
++}
++
++const ATLAS_CLEAR: u32 = 1;
++const ATLAS_WRITE: u32 = 2;
++const ATLAS_SCENE: u32 = 3;
++const TARGET_SCENE: u32 = 4;
++const END: u32 = 0;
++const DRAW: u32 = 1;
++const CLEAR: u32 = 2;
++const BLEND: u32 = 3;
++const FILTER: u32 = 4;
++/// The target of a draw pass that isn't a layer texture; as a child, none.
++const NONE: u32 = u32::MAX;
++/// The first layer textures of both parities.
++const EVEN: u32 = 0;
++const ODD: u32 = 1 << 16;
++
++const ATLAS_SIDE: u16 = 64;
++const LAYER_SIDE: u16 = 512;
++
++fn pair(low: u16, high: u16) -> u32 {
++    u32::from(low) | u32::from(high) << 16
++}
++
++impl Batch {
++    fn words(&self) -> Vec<u32> {
++        let mut words = vec![self.strips.len() as u32, 4, self.paints.len() as u32, 0, 0];
++        words.extend(self.strips.iter().flatten());
++        words.extend(self.alphas);
++        words.extend(&self.paints);
++        words.extend(&self.operations);
++        words
++    }
++
++    /// Two strips of one color.
++    fn strips(mut self) -> Self {
++        let strip = [0, pair(8, 0), 0, 0xff00_00ff, 0, 0];
++        self.strips.extend([strip; 2]);
++        self
++    }
++
++    fn operation(mut self, words: &[u32]) -> Self {
++        self.operations.extend(words);
++        self
++    }
++
++    /// A scene for the first target, with one layer texture of each parity.
++    fn scene(self, passes: &[u32]) -> Self {
++        let layers = [pair(LAYER_SIDE, LAYER_SIDE), 1, 1, 0];
++        self.scene_with(0, pair(SIZE, SIZE), layers, passes)
++    }
++
++    fn scene_with(self, target: u32, size: u32, layers: [u32; 4], passes: &[u32]) -> Self {
++        self.operation(&[TARGET_SCENE, target, 0, 0, 0, 0, size])
++            .operation(&layers)
++            .operation(passes)
++            .operation(&[END])
++    }
++}
++
++#[test]
++fn remote_player_refuses_what_is_wrong() {
++    use PlayError::{FeedbackLoop, OutOfBounds, Truncated, Unknown};
++
++    let gpu = Gpu::new();
++    let batch = || Batch::default().strips();
++    // A draw of both strips with one run of them.
++    let run = |run: [u32; 4]| {
++        let mut words = vec![DRAW, NONE, NONE, 1, 0, 2];
++        words.extend(run);
++        words
++    };
++    let atlas_scene = |pages, page, passes: &[u32]| {
++        let side = pair(ATLAS_SIDE, ATLAS_SIDE);
++        let layer = pair(LAYER_SIDE, LAYER_SIDE);
++        batch()
++            .operation(&[ATLAS_SCENE, pages, page, side, layer, 0, 0, 0])
++            .operation(passes)
++            .operation(&[END])
++            .scene(&[])
++    };
++    let write = |pages, page, region: [u16; 4], texels: usize| {
++        let [x, y, width, height] = region;
++        batch()
++            .operation(&[ATLAS_WRITE, pages, page, pair(x, y), pair(width, height)])
++            .operation(&vec![0; texels])
++    };
++    let strip = |strip: [u32; 6]| Batch {
++        strips: vec![strip],
++        paints: vec![0; 4],
++        ..Batch::default()
++    };
++    let texture = TEXTURE.0 as u32;
++    let filter_copy = {
++        let mut words = vec![FILTER, EVEN, ODD, 1, 1, 0];
++        words.extend([0; 32]);
++        words
++    };
++
++    let wrong = |what| Err(OutOfBounds(what));
++    let cases = [
++        // What is right, for the wrong ones that follow.
++        ("nothing drawn", batch().scene(&[]), Ok(())),
++        (
++            "all of the strips",
++            batch().scene(&[DRAW, NONE, NONE, 0, 0, 2]),
++            Ok(()),
++        ),
++        ("a texture", batch().scene(&run([0, 2, texture, 0])), Ok(())),
++        (
++            "an atlas page",
++            atlas_scene(2, 1, &run([0, 1, 0, 0])),
++            Ok(()),
++        ),
++        (
++            "all of an atlas page",
++            write(1, 0, [0, 0, 64, 64], 64 * 64).scene(&run([0, 1, 0, 0])),
++            Ok(()),
++        ),
++        (
++            "all of the coverage",
++            strip([0, pair(4, 1), 0, 0, 0, 0]).scene(&[]),
++            Ok(()),
++        ),
++        (
++            "the last paint",
++            strip([0, pair(4, 0), 0, 0, 1 << 26, 0]).scene(&[]),
++            Ok(()),
++        ),
++        (
++            "all layer textures",
++            batch().scene_with(
++                0,
++                pair(SIZE, SIZE),
++                [pair(LAYER_SIDE, LAYER_SIDE), 2, 1, 1],
++                &[],
++            ),
++            Ok(()),
++        ),
++        (
++            "all layer textures, without the scratch one",
++            batch().scene_with(
++                0,
++                pair(SIZE, SIZE),
++                [pair(LAYER_SIDE, LAYER_SIDE), 2, 2, 0],
++                &[],
++            ),
++            Ok(()),
++        ),
++        // The data.
++        (
++            "coverage past the end",
++            strip([0, pair(4, 1), 1, 0, 0, 0]).scene(&[]),
++            wrong("a strip's data"),
++        ),
++        (
++            "coverage past all numbers",
++            strip([0, pair(4, 1), u32::MAX, 0, 0, 0]).scene(&[]),
++            wrong("a strip's data"),
++        ),
++        (
++            "a paint past the end",
++            strip([0, pair(4, 0), 0, 0, 1 << 26 | 1, 0]).scene(&[]),
++            wrong("a strip's data"),
++        ),
++        // Operations.
++        (
++            "operation",
++            batch().operation(&[9]),
++            Err(Unknown("operation")),
++        ),
++        (
++            "no operation",
++            batch().operation(&[0]),
++            Err(Unknown("operation")),
++        ),
++        (
++            "an atlas page that isn't there",
++            batch().operation(&[ATLAS_CLEAR, 0, 0, pair(1, 1)]),
++            wrong("an atlas page"),
++        ),
++        (
++            "too many atlas pages",
++            write(3, 0, [0, 0, 1, 1], 1),
++            wrong("the atlas"),
++        ),
++        (
++            "a write to an atlas page that isn't there",
++            write(1, 1, [0, 0, 1, 1], 1),
++            wrong("an atlas page"),
++        ),
++        (
++            "too wide a write",
++            write(1, 0, [1, 0, 64, 1], 64),
++            wrong("an atlas region"),
++        ),
++        (
++            "too high a write",
++            write(1, 0, [0, 1, 1, 64], 64),
++            wrong("an atlas region"),
++        ),
++        (
++            "a write past all numbers",
++            write(1, 0, [u16::MAX, 0, 2, 1], 2),
++            wrong("an atlas region"),
++        ),
++        (
++            "a write of nothing",
++            write(1, 0, [0, 0, 0, 1], 0),
++            wrong("an atlas region"),
++        ),
++        (
++            "a write without all its pixels",
++            write(1, 0, [0, 0, 8, 8], 63),
++            Err(Truncated),
++        ),
++        (
++            "too many atlas pages for a scene",
++            atlas_scene(3, 0, &[]),
++            wrong("the atlas"),
++        ),
++        (
++            "a scene for an atlas page that isn't there",
++            atlas_scene(1, 1, &[]),
++            wrong("an atlas page"),
++        ),
++        (
++            "an atlas page drawn into itself",
++            atlas_scene(1, 0, &run([0, 1, 0, 0])),
++            Err(FeedbackLoop),
++        ),
++        // Scenes.
++        (
++            "a target that isn't there",
++            batch().scene_with(
++                1,
++                pair(SIZE, SIZE),
++                [pair(LAYER_SIDE, LAYER_SIDE), 0, 0, 0],
++                &[],
++            ),
++            wrong("a target"),
++        ),
++        (
++            "a scene larger than its target",
++            batch().scene_with(
++                0,
++                pair(SIZE, SIZE + 1),
++                [pair(LAYER_SIDE, LAYER_SIDE), 0, 0, 0],
++                &[],
++            ),
++            wrong("a scene's size"),
++        ),
++        (
++            "too many layer textures",
++            batch().scene_with(
++                0,
++                pair(SIZE, SIZE),
++                [pair(LAYER_SIDE, LAYER_SIDE), 2, 3, 0],
++                &[],
++            ),
++            wrong("the layer textures"),
++        ),
++        (
++            "too many layer textures, with the scratch one",
++            batch().scene_with(
++                0,
++                pair(SIZE, SIZE),
++                [pair(LAYER_SIDE, LAYER_SIDE), 2, 2, 1],
++                &[],
++            ),
++            wrong("the layer textures"),
++        ),
++        (
++            "too many layer textures, with those there are",
++            batch()
++                .scene_with(
++                    0,
++                    pair(SIZE, SIZE),
++                    [pair(LAYER_SIDE, LAYER_SIDE), 0, 3, 1],
++                    &[],
++                )
++                .scene_with(
++                    0,
++                    pair(SIZE, SIZE),
++                    [pair(LAYER_SIDE, LAYER_SIDE), 1, 0, 0],
++                    &[],
++                ),
++            wrong("the layer textures"),
++        ),
++        (
++            "more layer textures than can be counted",
++            batch().scene_with(
++                0,
++                pair(SIZE, SIZE),
++                [pair(LAYER_SIDE, LAYER_SIDE), u32::MAX, u32::MAX, 1],
++                &[],
++            ),
++            wrong("the layer textures"),
++        ),
++        (
++            "too high layer textures",
++            batch().scene_with(
++                0,
++                pair(SIZE, SIZE),
++                [pair(LAYER_SIDE, LAYER_SIDE + 1), 1, 1, 0],
++                &[],
++            ),
++            wrong("the layer textures"),
++        ),
++        (
++            "too wide layer textures",
++            batch().scene_with(
++                0,
++                pair(SIZE, SIZE),
++                [pair(LAYER_SIDE + 1, LAYER_SIDE), 1, 1, 0],
++                &[],
++            ),
++            wrong("the layer textures"),
++        ),
++        (
++            "smaller layer textures than before",
++            batch().scene_with(
++                0,
++                pair(SIZE, SIZE),
++                [pair(LAYER_SIDE - 1, LAYER_SIDE), 1, 1, 0],
++                &[],
++            ),
++            wrong("the layer textures"),
++        ),
++        // Passes.
++        ("pass", batch().scene(&[5]), Err(Unknown("pass"))),
++        (
++            "too many strips",
++            batch().scene(&[DRAW, NONE, NONE, 0, 1, 2]),
++            wrong("a pass's strips"),
++        ),
++        (
++            "strips past all numbers",
++            batch().scene(&[DRAW, NONE, NONE, 0, u32::MAX, u32::MAX]),
++            wrong("a pass's strips"),
++        ),
++        (
++            "a layer that isn't there",
++            batch().scene(&[DRAW, EVEN + 1, NONE, 0, 0, 2]),
++            wrong("a layer texture"),
++        ),
++        (
++            "a child that isn't there",
++            batch().scene(&[DRAW, NONE, ODD + 1, 0, 0, 2]),
++            wrong("a layer texture"),
++        ),
++        (
++            "a layer of no parity",
++            batch().scene(&[DRAW, 2 << 16, NONE, 0, 0, 2]),
++            wrong("a layer texture"),
++        ),
++        (
++            "a layer drawn into itself",
++            batch().scene(&[DRAW, ODD, ODD, 0, 0, 2]),
++            Err(FeedbackLoop),
++        ),
++        (
++            "strips without a run",
++            batch().scene(&run([1, 0, 0, 0])),
++            wrong("a run of strips"),
++        ),
++        (
++            "runs out of order",
++            batch().scene(&[
++                DRAW, NONE, NONE, 3, 0, 2, 0, 0, 0, 0, 2, 0, 0, 0, 1, 0, 0, 0,
++            ]),
++            wrong("a run of strips"),
++        ),
++        (
++            "a run past the strips",
++            batch().scene(&[DRAW, NONE, NONE, 2, 0, 2, 0, 0, 0, 0, 3, 0, 0, 0]),
++            wrong("a run of strips"),
++        ),
++        (
++            "a kind of texture",
++            batch().scene(&run([0, 3, 0, 0])),
++            Err(Unknown("texture")),
++        ),
++        (
++            "a filter of a texture",
++            batch().scene(&run([0, 2 | 2 << 8, texture, 0])),
++            Err(Unknown("sampler")),
++        ),
++        (
++            "what is left of a texture",
++            batch().scene(&run([0, 2 | 3 << 16, texture, 0])),
++            Err(Unknown("sampler")),
++        ),
++        (
++            "what is above a texture",
++            batch().scene(&run([0, 2 | 3 << 24, texture, 0])),
++            Err(Unknown("sampler")),
++        ),
++        (
++            "a texture that isn't there",
++            batch().scene(&run([0, 2, texture, 1])),
++            wrong("a texture"),
++        ),
++        (
++            "an atlas page to draw that isn't there",
++            batch().scene(&run([0, 1, 0, 0])),
++            wrong("an atlas page"),
++        ),
++        (
++            "a layer to clear that isn't there",
++            batch().scene(&[CLEAR, EVEN + 1, 0]),
++            wrong("a layer texture"),
++        ),
++        (
++            "a blend of layers of one parity",
++            batch().scene(&[BLEND, EVEN, EVEN, 0]),
++            Err(FeedbackLoop),
++        ),
++        (
++            "a blend without the scratch texture",
++            batch().scene(&[BLEND, EVEN, ODD, 0]),
++            wrong("the scratch texture"),
++        ),
++        (
++            "a filter of layers of one parity",
++            batch().scene(&[FILTER, ODD, ODD, 0]),
++            Err(FeedbackLoop),
++        ),
++        (
++            "a filter without the scratch texture",
++            batch().scene(&filter_copy),
++            wrong("the scratch texture"),
++        ),
++    ];
++
++    let side = SizeU16::new(LAYER_SIDE);
++    let settings = RenderSettings::default().with_memory_settings(MemorySettings {
++        glyph_atlas_config: AtlasConfig {
++            max_atlases: 2,
++            atlas_size: (ATLAS_SIDE, ATLAS_SIDE),
++            ..AtlasConfig::default()
++        },
++        layers_config: LayersConfig {
++            max_textures: Some(4),
++            min_texture_size: side,
++            max_texture_size: side,
++        },
++    });
++    let targets = gpu.targets(1);
++    for (name, batch, expected) in cases {
++        let mut player = Player::new(&gpu.programs, settings.clone(), LIMITS);
++        let scope = gpu.device.push_error_scope(wgpu::ErrorFilter::Validation);
++        let result = gpu.play(&mut player, &batch.words(), &targets);
++        assert_eq!(result, expected, "{name}");
++        let error = pollster::block_on(scope.pop());
++        assert!(error.is_none(), "{name}: {error:?}");
++    }
++
++    // Each word that is missing is noticed.
++    let words = batch().scene(&run([0, 2, texture, 0])).words();
++    for end in 0..words.len() {
++        let mut player = Player::new(&gpu.programs, settings.clone(), LIMITS);
++        let result = gpu.play(&mut player, &words[..end], &targets);
++        let operations = words.len() - Batch::default().scene(&run([0; 4])).operations.len();
++        let expected = if end == operations {
++            PlayError::TargetNotDrawn(0)
++        } else {
++            Truncated
++        };
++        assert_eq!(result, Err(expected), "{end} words");
++    }
++}
++
++/// Numbers that look random, the same each run.
++struct Numbers(u64);
++
++impl Numbers {
++    fn next(&mut self) -> u64 {
++        self.0 ^= self.0 << 13;
++        self.0 ^= self.0 >> 7;
++        self.0 ^= self.0 << 17;
++        self.0
++    }
++
++    fn below(&mut self, end: usize) -> usize {
++        usize::try_from(self.next() % end as u64).unwrap()
++    }
++}
++
++/// Changes a few of `words` as something that isn't a recorder might.
++fn damage(words: &mut Vec<u32>, operations: usize, numbers: &mut Numbers) {
++    for _ in 0..=numbers.below(3) {
++        // Mostly the operations, which are few among the data.
++        let from = match numbers.below(8) {
++            0 => 0,
++            1 => {
++                // The lengths at the start.
++                let i = numbers.below(5);
++                words[i] = words[i]
++                    .wrapping_add(numbers.below(9) as u32)
++                    .wrapping_sub(4);
++                continue;
++            }
++            _ => operations.min(words.len() - 1),
++        };
++        let at = from + numbers.below(words.len() - from);
++        match numbers.below(7) {
++            0 => words[at] = numbers.next() as u32,
++            1 => words[at] = u32::MAX,
++            2 => words[at] = 0,
++            3 => {
++                words[at] = words[at]
++                    .wrapping_add(numbers.below(5) as u32)
++                    .wrapping_sub(2);
++            }
++            4 => words[at] ^= 1 << numbers.below(32),
++            5 => {
++                let other = from + numbers.below(words.len() - from);
++                words.swap(at, other);
++            }
++            _ => words.truncate(at.max(5)),
++        }
++    }
++}
++
++/// Where the operations of a batch begin, after its data.
++fn operations(words: &[u32]) -> usize {
++    let [strips, alphas, paints, filters, gradients] = words[..5].try_into().unwrap();
++    let strip = size_of::<vello_gpu::GpuStrip>() / 4;
++    let bytes = |len: u32| (len as usize).div_ceil(4);
++    5 + strips as usize * strip
++        + bytes(alphas)
++        + paints as usize
++        + filters as usize
++        + bytes(gradients)
++}
++
++#[test]
++fn remote_player_survives_any_words() {
++    let rounds = std::env::var("VELLO_REMOTE_ROUNDS").map_or(400, |n| n.parse().unwrap());
++    let seed = std::env::var("VELLO_REMOTE_SEED").map_or(1, |n| n.parse().unwrap());
++    let gpu = Gpu::new();
++    let mut numbers = Numbers(seed);
++    let (mut taken, mut refused) = (0, 0);
++    let targets = gpu.targets(3);
++    for round in 0..rounds {
++        let (mut recorder, mut resources, mut player) = gpu.halves();
++        let mut kinds = || [(); 3].map(|()| numbers.below(SCENES));
++        let batches = [kinds(), kinds()].map(|kinds| record(&mut recorder, &mut resources, &kinds));
++        let damaged = numbers.below(2);
++        let scopes = [
++            wgpu::ErrorFilter::Validation,
++            wgpu::ErrorFilter::OutOfMemory,
++            wgpu::ErrorFilter::Internal,
++        ]
++        .map(|filter| gpu.device.push_error_scope(filter));
++        for (i, mut words) in batches.into_iter().enumerate() {
++            if i == damaged {
++                let operations = operations(&words);
++                damage(&mut words, operations, &mut numbers);
++            }
++            match gpu.play(&mut player, &words, &targets) {
++                Ok(()) => taken += 1,
++                Err(_) => {
++                    refused += 1;
++                    break;
++                }
++            }
++        }
++        for scope in scopes.into_iter().rev() {
++            let error = pollster::block_on(scope.pop());
++            assert!(error.is_none(), "round {round}: {error:?}");
++        }
++        gpu.device.poll(wgpu::PollType::Poll).unwrap();
++    }
++    // Neither all of it noticed, nor nothing.
++    assert!(taken > rounds / 10 && refused > rounds / 10);
++}
