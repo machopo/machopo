@@ -37,7 +37,7 @@ use viz_platform::{DeviceNeeds, FrameTarget, PlatformPresenter, SurfacePresenter
 use crate::bsp_tree::BspTree;
 use crate::decoded_pictures::DecodedPictures;
 use crate::display::{
-    CopyFailure, DirectRenderer, Pixels, SharedImageFailure, SharedImageHandle, Tiles,
+    BeforeTiles, CopyFailure, DirectRenderer, Pixels, SharedImageFailure, SharedImageHandle, Tiles,
     TilesNotDrawn,
 };
 use crate::draw_polygon::{DrawPolygon, NEAR_W_EPS};
@@ -2413,12 +2413,8 @@ impl DirectRenderer for WgpuRenderer {
         self.gpu_raster.draw(&self.context, tiles)
     }
 
-    fn let_go_of_glyphs(&mut self, process: ChildProcessId) {
-        self.gpu_raster.let_go(process);
-    }
-
-    fn remove_client(&mut self, process: ChildProcessId) {
-        self.gpu_raster.remove(process);
+    fn before_tiles(&mut self, process: ChildProcessId, what: BeforeTiles) -> bool {
+        self.gpu_raster.before_tiles(&self.context, process, what)
     }
 
     fn compiling(&self) -> Option<&Receiver<Infallible>> {

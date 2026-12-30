@@ -162,11 +162,12 @@ Renderer 可以是 Browser process 裡的 thread，也可以是自己的 process
 
 - renderer 這一側是 `compositor` 的 `GpuRaster`，每個 process 一個，由 compositor thread 的迴圈（`CompositorRunner`）擁有，借給正在畫 tile 的那個 local root，所以不用鎖。一次要畫的 tile 用 `raster` 的 `TileRecorder` 記成一批（`TileBatch`），命令放在通道的 region 裡，在用到它們的 frame 之前送；每個 tile 一送出去就是一張 shared image，之後和 CPU 畫的一樣。
 - 只有 CPU 會畫的（有圖片、圖案的）和一批放不下的 tile，照原來的路由 CPU 畫。
-- GPU process 這一側是 `viz` 的 `gpu_raster`：每個 renderer process 一份字的快取和中間的 texture，在 `CrGpuMain` 上檢查、畫。
+- GPU process 這一側是 `viz` 的 `gpu_raster`：每個 renderer process 一份字的快取、中間的 texture 和圖片，在 `CrGpuMain` 上檢查、畫。
+- **圖片在用到它們的那一批之前送**（`GpuRasterMsg::Images`；`compositor` 還沒有送）：一則是一塊 region，裝得下好幾張小的，大的分成好幾則，全部的列都到了才畫得了。`VizCompositorThread` 算帳（`raster_images`）：一個 process 最多 256 MiB（記憶體不到 4 GiB 的機器 128 MiB，由 Browser 照機器決定，和「可以」一起告訴 renderer），超過是壞訊息；也算進全部 shared image 的上限，那個滿了，這個 process 之後的 tile 由 CPU 畫。圖片的像素和用到它們的 tile 一起交給驅動，所以出錯時知道是哪個 process 的。
 - **整頁一次換過去**：shader 編好、通道開好之後，GPU process 說「可以」（`GpuRasterClientMsg::On`），renderer 放掉所有的 tile，下一個 frame 看得到的部分全部重畫、一起換上；之前都用 CPU 畫，所以第一個畫面不等 shader。
 - **換回 CPU**：GPU process 說「不行」（那個 process 的 tile 畫失敗，或 device 沒了），或通道換了一條（新的 GPU process 編好之後會再說）。Viz 在 Browser 的 process 裡時一直是 CPU。算形狀時 Vello panic 三次，那個 process 之後都用 CPU。
-- 一批接著上一批，所以前一批沒畫成，後面的也不畫：那些 tile 的 sink 聽到 context lost，compositor 換一個新的 `TileRecorder`，下一批是新的第一批。
-- 字的快取一頁 4 MiB、最多 4 頁；process 裡沒有一個 local root 看得到時，兩邊一起放掉（`GpuRasterMsg::LetGo`）。
+- 一批接著上一批，所以前一批沒畫成，後面的也不畫：那些 tile 的 sink 聽到 context lost，compositor 換一個新的 `TileRecorder`，下一批之前先說「重新開始」（`GpuRasterMsg::Begin`）：之後的都不靠之前的。沒聽到它之前，GPU process 不理會圖片，也不畫 tile。
+- 字的快取一頁 4 MiB、最多 4 頁；process 裡沒有一個 local root 看得到時，兩邊一起放掉，圖片也是（`GpuRasterMsg::LetGo`）；記錄到一半結束（換回 CPU、context lost）時也送它，GPU process 馬上放掉。
 
 **大的訊息內容不經過 Browser 的記憶體**（Chromium 的 renderer 之間直接有 pipe；這裡 Browser 在中間，所以靠共用記憶體）：訊息的內容是 `protocol::RelayBuffer`，Browser 解碼時拿到的是 renderer 寫的那塊共用記憶體本身，不複製出來。兩個 renderer 之間有一條「通道」（`ipc` 的 lane：Browser 建的共用記憶體，一個 renderer 可寫、另一個唯讀，從建立起就只屬於這一對）時，Browser 轉送只換編號；沒有時（port 的另一端在路上、內容寫在給別的 renderer 的通道裡、window 的 `postMessage`、renderer 是 Browser 的 process 裡的 thread）Browser 從一塊共用記憶體複製到另一塊，一次（收的一方的沒有空的時見下一段）。
 

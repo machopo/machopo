@@ -66,6 +66,7 @@ pub mod hit_test;
 #[cfg(windows)]
 mod media_foundation_video_decoder;
 mod picture_reader;
+mod raster_images;
 mod rounded_corner;
 mod sink_auth;
 pub mod surface_aggregator;
@@ -94,8 +95,8 @@ pub use begin_frame_source::{BeginFrameClient, BeginFrameSource};
 pub use d3d_video_decoders::D3dVideoDecoders;
 pub use decoded_pictures::{DecodedPicture, DecodedPlanes, DecodingDevice};
 pub use display::{
-    CopyFailure, DirectRenderer, Display, HitTestObserver, Pixels, SharedImageFailure, TellClient,
-    Tiles, TilesNotDrawn,
+    BeforeTiles, CopyFailure, DirectRenderer, Display, HitTestObserver, Pixels, SharedImageFailure,
+    TellClient, Tiles, TilesNotDrawn,
 };
 pub use display_scheduler::{DEFAULT_MAX_PENDING_SWAPS, DisplayScheduler};
 pub use gpu_watchdog::{

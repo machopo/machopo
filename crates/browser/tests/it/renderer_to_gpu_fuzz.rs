@@ -341,8 +341,8 @@ impl Gpu {
                         self.owned_ever.contains(&batch.sink),
                         "Viz took tiles for a sink the renderer was never given: {batch:?}"
                     );
+                    self.outcome.tiles_taken += 1;
                 }
-                self.outcome.tiles_taken += 1;
             }
             Checked::Take(msg) => panic!("Viz took what no renderer's message is: {msg:?}"),
             Checked::Drop => {}
@@ -853,7 +853,7 @@ fn made_messages_have_webgl_contexts_made() {
 fn made_messages_have_tiles_drawn() {
     let mut taken = 0;
     let mut refused = HashSet::new();
-    for seed in 0..100 {
+    for seed in 0..1000 {
         let mut input = step(2, &[]);
         input.extend(step(3, &[]));
         for n in 0..4 {

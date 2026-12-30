@@ -14,7 +14,7 @@ use protocol::bounded::{MAX_MESSAGE_WIRE_LEN, ROUTED_ENVELOPE_MAX_LEN, WireBudge
 use protocol::broadcast_channel::{BroadcastChannelEvent, BroadcastChannelHostRequest};
 use protocol::gpu_channel::{GpuInit, ToClient, ToGpu, VSyncTick};
 use protocol::gpu_raster::{
-    BatchTile, GpuRasterClientMsg, GpuRasterMsg, MAX_BATCH_TILES, TileBatch,
+    BatchTile, GpuRasterClientMsg, GpuRasterMsg, MAX_BATCH_TILES, MAX_IMAGES, TileBatch,
 };
 use protocol::indexed_db::{
     BoundedIdbDatabases, BoundedIdbMetadata, BoundedIdbName, BoundedIdbOp, BoundedIdbOpResult,
@@ -463,7 +463,6 @@ fn what_a_renderers_tiles_are_drawn_with_round_trips() {
             client_id: 4,
             sink_id: 2,
         },
-        first: true,
         tiles: BoundedVec::try_new(vec![
             BatchTile {
                 mailbox: Mailbox(7),
@@ -482,26 +481,51 @@ fn what_a_renderers_tiles_are_drawn_with_round_trips() {
     let GpuRasterMsg::Draw(came) = round_trip(&GpuRasterMsg::Draw(batch.clone())) else {
         panic!("not what was sent");
     };
-    assert_eq!((came.sink, came.first), (batch.sink, batch.first));
-    assert_eq!(came.words, batch.words);
+    assert_eq!((came.sink, came.words), (batch.sink, batch.words));
     assert_eq!(came.tiles, batch.tiles);
-    assert!(matches!(
-        round_trip(&GpuRasterMsg::LetGo),
-        GpuRasterMsg::LetGo
-    ));
-    for told in [GpuRasterClientMsg::On, GpuRasterClientMsg::Off] {
+    let gone = BoundedVec::try_new(vec![3, u64::MAX]).unwrap();
+    let GpuRasterMsg::LetGoOfImages(came) = round_trip(&GpuRasterMsg::LetGoOfImages(gone.clone()))
+    else {
+        panic!("not what was sent");
+    };
+    assert_eq!(came, gone);
+    for (msg, is_it) in [
+        (
+            GpuRasterMsg::Begin,
+            (|msg| matches!(msg, GpuRasterMsg::Begin)) as fn(_) -> _,
+        ),
+        (GpuRasterMsg::LetGo, |msg| {
+            matches!(msg, GpuRasterMsg::LetGo)
+        }),
+    ] {
+        assert!(is_it(round_trip(&msg)), "{msg:?}");
+    }
+    let on = GpuRasterClientMsg::On {
+        image_bytes: 1 << 28,
+    };
+    for told in [on, GpuRasterClientMsg::Off] {
         assert_eq!(round_trip(&told), told);
     }
 
     /// `GpuRasterMsg` as it is on the wire, without its limits.
     #[derive(Serialize)]
     enum Unchecked {
-        Draw((FrameSinkId, bool, Vec<BatchTile>, u32, Vec<Vec<u8>>)),
+        #[expect(dead_code, reason = "so that the next has its number")]
+        Begin,
+        LetGoOfImages(Vec<u64>),
+        #[expect(dead_code, reason = "so that the next has its number")]
+        Images,
+        Draw((FrameSinkId, Vec<BatchTile>, u32, Vec<Vec<u8>>)),
     }
     for (extra, is_taken) in [(0, true), (1, false)] {
         let tiles = vec![batch.tiles[0]; MAX_BATCH_TILES + extra];
-        let wire = encode(&Unchecked::Draw((batch.sink, true, tiles, 0, Vec::new())));
-        assert_eq!(decode::<GpuRasterMsg>(&wire).is_ok(), is_taken);
+        for msg in [
+            Unchecked::Draw((batch.sink, tiles, 0, Vec::new())),
+            Unchecked::LetGoOfImages(vec![7; MAX_IMAGES + extra]),
+        ] {
+            let taken = decode::<GpuRasterMsg>(&encode(&msg));
+            assert_eq!(taken.is_ok(), is_taken);
+        }
     }
 }
 
@@ -937,6 +961,7 @@ fn what_viz_starts_with_round_trips() {
             bytes_per_client: 1 << 30,
             video_bytes_per_client: 1 << 29,
             images_per_client: 512,
+            raster_image_bytes_per_client: 1 << 28,
             bytes: u64::MAX,
         },
     };

@@ -1105,7 +1105,6 @@ mod tests {
         let tiles = |sink| {
             GpuRasterMsg::Draw(protocol::gpu_raster::TileBatch {
                 sink,
-                first: true,
                 tiles: Default::default(),
                 words: 0,
                 commands: Default::default(),
@@ -1130,7 +1129,9 @@ mod tests {
         for sink in [PARENT, CHILD, OTHER_CHILD] {
             assert_eq!(send(&mut grants, PROCESS, tiles(sink)), Done::Taken);
         }
-        assert_eq!(send(&mut grants, PROCESS, GpuRasterMsg::LetGo), Done::Taken);
+        for msg in [GpuRasterMsg::Begin, GpuRasterMsg::LetGo] {
+            assert_eq!(send(&mut grants, PROCESS, msg), Done::Taken);
+        }
         // It said that it heard: nothing more is on its way for it.
         ack(&mut grants, PROCESS, 1);
         assert_eq!(

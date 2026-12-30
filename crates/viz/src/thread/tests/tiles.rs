@@ -5,6 +5,7 @@ use std::collections::VecDeque;
 use std::convert::Infallible;
 
 use protocol::BoundedVec;
+use protocol::gpu_raster::ImagePart;
 use protocol::viz::{SharedImageLimits, SinkGrant};
 
 use super::*;
@@ -31,13 +32,16 @@ struct Tiling {
 enum Did {
     Draw {
         process: ChildProcessId,
-        first: bool,
         /// Each tile's.
         widths: Vec<u32>,
         words: u32,
         commands: Vec<Vec<u8>>,
     },
+    Begin(ChildProcessId),
+    LetGoOfImages(ChildProcessId, Vec<u64>),
+    Images(ChildProcessId, Vec<ImagePart>, Vec<u8>),
     LetGo(ChildProcessId),
+    Refuse(ChildProcessId),
     Remove(ChildProcessId),
     /// It was asked whether its shaders are compiled.
     Compiled,
@@ -45,6 +49,15 @@ enum Did {
     Drop(u32),
     /// An image that came with its pixels.
     Make,
+}
+
+/// Images this wide it can't make.
+const NOT_MADE: u32 = 13;
+
+fn bytes_of(region: &SharedBuffer) -> Vec<u8> {
+    let mut bytes = vec![0; region.len()];
+    assert!(region.copy_to(0, &mut bytes));
+    bytes
 }
 
 struct Tile(u32, Sender<Did>);
@@ -81,17 +94,11 @@ impl DirectRenderer for Tiling {
     }
     fn draw_tiles(&mut self, tiles: Tiles<'_>) -> Result<Vec<SharedImageHandle>, TilesNotDrawn> {
         let widths: Vec<u32> = tiles.sizes.iter().map(|size| size.width).collect();
-        let bytes = |region: &SharedBuffer| {
-            let mut bytes = vec![0; region.len()];
-            assert!(region.copy_to(0, &mut bytes));
-            bytes
-        };
         let did = Did::Draw {
             process: tiles.process,
-            first: tiles.first,
             widths: widths.clone(),
             words: tiles.words,
-            commands: tiles.commands.iter().map(bytes).collect(),
+            commands: tiles.commands.iter().map(bytes_of).collect(),
         };
         self.did.send(did).unwrap();
         self.results.pop_front().unwrap_or(Ok(())).map(|()| {
@@ -99,11 +106,21 @@ impl DirectRenderer for Tiling {
             widths.into_iter().map(tile).collect()
         })
     }
-    fn let_go_of_glyphs(&mut self, process: ChildProcessId) {
-        self.did.send(Did::LetGo(process)).unwrap();
-    }
-    fn remove_client(&mut self, process: ChildProcessId) {
-        self.did.send(Did::Remove(process)).unwrap();
+    fn before_tiles(&mut self, process: ChildProcessId, what: BeforeTiles) -> bool {
+        let mut is_made = true;
+        let did = match what {
+            BeforeTiles::Begin => Did::Begin(process),
+            BeforeTiles::LetGoOfImages(images) => Did::LetGoOfImages(process, images),
+            BeforeTiles::Images { parts, pixels } => {
+                is_made = parts.iter().all(|part| part.size.width != NOT_MADE);
+                Did::Images(process, parts, bytes_of(&pixels))
+            }
+            BeforeTiles::LetGo => Did::LetGo(process),
+            BeforeTiles::Refuse => Did::Refuse(process),
+            BeforeTiles::Remove => Did::Remove(process),
+        };
+        self.did.send(did).unwrap();
+        is_made
     }
     fn compiling(&self) -> Option<&Receiver<Infallible>> {
         self.shaders.front().filter(|_| self.compiling)
@@ -223,7 +240,6 @@ impl Viz {
         let region = |bytes: &'static [u8]| bytes::Bytes::from_static(bytes).into();
         let batch = TileBatch {
             sink,
-            first: tiles.len() > 1,
             tiles: BoundedVec::try_new(tiles.iter().map(tile).collect()).unwrap(),
             words: 3,
             commands: BoundedVec::try_new(vec![region(&[1; 8]), region(&[2; 4])]).unwrap(),
@@ -235,12 +251,40 @@ impl Viz {
     fn drew(&self, process: ChildProcessId, widths: &[u32]) {
         let batch = Did::Draw {
             process,
-            first: widths.len() > 1,
             widths: widths.to_vec(),
             words: 3,
             commands: vec![vec![1; 8], vec![2; 4]],
         };
         assert_eq!(self.did.recv_timeout(BUSY), Ok(batch));
+    }
+
+    /// `process` says `msg` before its tiles.
+    fn says(&self, process: ChildProcessId, msg: GpuRasterMsg) {
+        self.send(VizMsg::GpuRasterFrom(process, msg));
+    }
+
+    /// `process` begins anew, and its renderer with it.
+    fn begins(&self, process: ChildProcessId) {
+        self.says(process, GpuRasterMsg::Begin);
+        self.did(Did::Begin(process));
+    }
+
+    /// It lets go of these images.
+    fn lets_go(&self, process: ChildProcessId, images: &[u64]) {
+        let images = BoundedVec::try_new(images.to_vec()).unwrap();
+        self.says(process, GpuRasterMsg::LetGoOfImages(images));
+    }
+
+    /// It sends whole images, each as it is called, and as wide and as high.
+    fn sends(&self, process: ChildProcessId, images: &[(u64, u32, u32)]) {
+        self.says(process, GpuRasterMsg::Images(pixels(images)));
+    }
+
+    /// The renderer's next is to make them.
+    fn made(&self, process: ChildProcessId, images: &[(u64, u32, u32)]) {
+        let ImagePixels { parts, pixels } = pixels(images);
+        let pixels = bytes_of(&pixels.into());
+        self.did(Did::Images(process, parts.into_iter().collect(), pixels));
     }
 
     /// The shaders of the device that it is on are compiled.
@@ -275,7 +319,22 @@ impl Viz {
     }
 }
 
-const ON: GpuRasterClientMsg = GpuRasterClientMsg::On;
+fn pixels(images: &[(u64, u32, u32)]) -> ImagePixels {
+    let part = |&(image, width, rows)| ImagePart {
+        image,
+        size: Size::new(width, rows),
+        rows,
+    };
+    ImagePixels {
+        parts: BoundedVec::try_new(images.iter().map(part).collect()).unwrap(),
+        pixels: bytes::Bytes::from_static(&[3; 64]).into(),
+    }
+}
+
+/// How many bytes of images each may have, by default.
+const ON: GpuRasterClientMsg = GpuRasterClientMsg::On {
+    image_bytes: 256 << 20,
+};
 const OFF: GpuRasterClientMsg = GpuRasterClientMsg::Off;
 
 /// Processes hear that the GPU draws tiles once the shaders are compiled, or as
@@ -362,6 +421,123 @@ fn tiles_past_the_limits_are_told() {
     }
 }
 
+/// What a process says of its images goes to the renderer once it has begun, in
+/// order, till it lets go of them all, or its channel is over.
+#[test]
+fn a_processs_images_are_made_once_it_has_begun() {
+    let limits = SharedImageLimits {
+        raster_image_bytes_per_client: 16,
+        bytes: 16,
+        ..SharedImageLimits::default()
+    };
+    let viz = Viz::new(true, limits, []);
+    viz.connect(ONE);
+    let images = [(4, 1, 2), (5, 1, 1)];
+    let build = || {
+        viz.sends(ONE, &images);
+        viz.lets_go(ONE, &[4]);
+        viz.sends(ONE, &[(6, 1, 3)]);
+    };
+    let built = || {
+        viz.made(ONE, &images);
+        viz.did(Did::LetGoOfImages(ONE, vec![4]));
+        viz.made(ONE, &[(6, 1, 3)]);
+    };
+    // It builds on what isn't there.
+    build();
+    // Each time there is all the room, and they may be called as before.
+    for _ in 0..2 {
+        viz.begins(ONE);
+        build();
+        built();
+    }
+    viz.says(ONE, GpuRasterMsg::LetGo);
+    viz.did(Did::LetGo(ONE));
+    build();
+    viz.begins(ONE);
+    viz.send(VizMsg::GpuRasterClient(ONE, None));
+    viz.did(Did::Remove(ONE));
+    build();
+    viz.begins(OTHER);
+    viz.end();
+}
+
+/// Images that no renderer sends, or past its limit, are the process's bad message,
+/// once, and aren't made.
+#[test]
+fn images_past_a_processs_limit_are_its_bad_message() {
+    let limits = SharedImageLimits {
+        raster_image_bytes_per_client: 16,
+        ..SharedImageLimits::default()
+    };
+    for wrong in [&[(7, 1, 3), (8, 1, 2)][..], &[(7, 1, 1), (7, 1, 1)]] {
+        let mut viz = Viz::new(true, limits, []);
+        viz.connect(ONE);
+        viz.compile();
+        let on = GpuRasterClientMsg::On { image_bytes: 16 };
+        viz.told(Told::GpuRaster(ONE, on));
+        for _ in 0..2 {
+            viz.begins(ONE);
+            viz.sends(ONE, wrong);
+            viz.lets_go(ONE, &[7]);
+        }
+        viz.begins(OTHER);
+        viz.told(Told::BadMessage(ONE, FrameSinkBadMessage::GpuRaster));
+        // The other's limit is its own.
+        viz.sends(OTHER, &[(1, 1, 4)]);
+        viz.made(OTHER, &[(1, 1, 4)]);
+        viz.end();
+    }
+}
+
+/// Images that there is no room for, with everyone's tiles and images, or that the
+/// GPU doesn't make, are no bad message: the process draws its tiles itself from
+/// then on, and hears that those it had are gone. Their room is others' again.
+#[test]
+fn a_process_whose_images_have_no_room_draws_its_tiles_itself() {
+    let limits = SharedImageLimits {
+        bytes: 40 + 40 + 100,
+        ..SharedImageLimits::default()
+    };
+    let not_made = (3, NOT_MADE, 1);
+    for (images, is_past) in [([(3, 5, 4)], true), ([not_made], false)] {
+        let mut viz = Viz::new(true, limits, []);
+        for process in [ONE, OTHER] {
+            viz.connect(process);
+        }
+        viz.compile();
+        let mut on = [(); 2].map(|()| viz.told.recv_timeout(BUSY).unwrap());
+        on.sort_by_key(|told| matches!(told, Told::GpuRaster(OTHER, _)));
+        assert_eq!(on, [ONE, OTHER].map(|process| Told::GpuRaster(process, ON)));
+
+        for (process, sink) in [(ONE, TAB), (OTHER, OTHERS)] {
+            viz.begins(process);
+            viz.tiles(process, sink, &[(1, 10)]);
+            viz.drew(process, &[10]);
+        }
+        viz.sends(ONE, &[(2, 5, 2)]);
+        viz.made(ONE, &[(2, 5, 2)]);
+        viz.sends(ONE, &images);
+        if is_past {
+            viz.did(Did::Refuse(ONE));
+        } else {
+            viz.made(ONE, &images);
+        }
+        viz.told(Told::GpuRaster(ONE, OFF));
+        viz.told_of_lost([TAB, SUBFRAME]);
+        // Nothing builds on them, and the other has all the room but the tiles'.
+        viz.sends(ONE, &[(4, 1, 1)]);
+        viz.sends(OTHER, &[(1, 5, 5)]);
+        viz.made(OTHER, &[(1, 5, 5)]);
+        // Nor is there any for tiles then.
+        viz.tiles(OTHER, OTHERS, &[(2, 1)]);
+        viz.drew(OTHER, &[1]);
+        viz.did(Did::Drop(1));
+        viz.told_of_lost([OTHERS]);
+        viz.end();
+    }
+}
+
 /// Has the renderer draw a frame.
 fn draw(viz: &Viz) {
     viz.send(VizMsg::FrameSink(
@@ -416,7 +592,7 @@ fn a_new_devices_shaders_are_waited_for_again() {
         }
         viz.compile();
         let mut told = [(); 2].map(|()| match viz.told.recv_timeout(BUSY) {
-            Ok(Told::GpuRaster(process, ON)) => process.0,
+            Ok(Told::GpuRaster(process, msg)) if msg == ON => process.0,
             told => panic!("{told:?}"),
         });
         told.sort_unstable();

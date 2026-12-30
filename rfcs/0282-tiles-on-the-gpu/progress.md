@@ -18,7 +18,7 @@
 | 　2e 在真的兩個 process 上重量，第一個畫面不能比現在慢 | ✅ | 2026-12-30 |
 | 3 圖片 | ⬜ | |
 | 　3a `raster`：圖片當成 GPU 上的 texture 畫，記著哪些已經送過、滿了丟哪些 | ✅ | 2026-12-30 |
-| 　3b `protocol` 和 `viz`：送圖片的訊息、上限和帳、把一塊一塊的像素拼成一張 | ⬜ | |
+| 　3b `protocol` 和 `viz`：送圖片的訊息、上限和帳、把一塊一塊的像素拼成一張 | ✅ | 2026-12-30 |
 | 　3c `compositor` 和 `browser`：先送圖片再送 tile、已經在 GPU 上的不再解碼、照機器決定上限 | ⬜ | |
 | 　3d 在真的兩個 process 上重量，整段驗收 | ⬜ | |
 | 4 大的 tile，和剩下的畫法 | ⬜ | |
@@ -219,6 +219,21 @@
 
 - `raster` 158 個測試，在 Radeon 和 lavapipe 上都過；`compositor` 293 個、`viz` 的 `gpu_raster` 12 個過。整張、一部分、放大、縮小、轉斜、半透明、重複的圖片，四種取樣方式，GPU 和 CPU 最多差 3；不平滑的取樣，剛好落在兩個像素正中間的點會各選一邊。
 - **mutation test**：54 條，第一次漏 8 條。拿掉一行多餘的程式，補了四個地方的測試（部分圖片的垂直位置以前就沒有測到），剩下 3 條弄壞了也沒有差別（`docs/test-gaps.md`）。
+- `sanity.py` 的八項、`cargo fmt --check`、clippy 都過。
+
+**3b，`protocol`、`viz` 和 `browser`**（2026-12-30，同一台筆電）。GPU process 收得下圖片了：送來的列拼成一張 texture，全部到齊才畫得了。`compositor` 還沒有送，行為不變。
+
+- 訊息的順序是「重新開始」、「這幾張不用了」、圖片、tile。原本 tile 那一批裡「這是第一批」的記號拿掉，換成「重新開始」這一則：圖片在 tile 之前就要送，記號不能只在 tile 上。
+- 帳在 `VizCompositorThread` 上算，texture 在 `CrGpuMain` 上。新的 GPU process 可能收到寫給舊的那一個的訊息，沒聽到「重新開始」的都不理會。
+- 圖片的像素跟著下一批 tile 一起交給驅動，出錯時算得出是誰的；等著的超過 8 MiB 就先交，renderer 堆不高。
+- 上限由 Browser 照機器的記憶體決定（256 或 128 MiB），和「可以」一起告訴 renderer，所以兩邊一定一樣。
+- `compositor` 多做一件：記錄到一半結束時（換回 CPU、context lost）馬上請 GPU process 放掉，不等下一次「重新開始」。
+
+檢查：
+
+- `protocol`、`viz` 整個 crate 的測試和 `compositor` 293 個過；`viz` 畫 tile 的測試在 Radeon 和 lavapipe 上都過。
+- `test.py browser fuzz`：五個各 4 分鐘，沒有找到問題。
+- **mutation test**：65 條，漏 3 條。「重新開始」沒有還掉上一輪的帳：補了測試。沒有東西時不做 staging buffer：改成一塊空的 region 就是壞訊息，那個判斷拿掉。「重新開始」沒送成、那一批照樣送：3c 補測試。
 - `sanity.py` 的八項、`cargo fmt --check`、clippy 都過。
 
 **第 5 段在 Windows 上要看的**：shader 的 thread 沒有第一條 thread 的 token，而且 GPU process 進 sandbox 時它正在編。Linux 上沒有問題（seccomp 一次套到所有的 thread），2d 在真的 GPU process 裡確認過。

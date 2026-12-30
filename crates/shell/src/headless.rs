@@ -1427,6 +1427,7 @@ mod tests {
             bytes_per_client: 100,
             video_bytes_per_client: 0,
             images_per_client: 1,
+            raster_image_bytes_per_client: 0,
             bytes: 4,
         });
         let told = Arc::new(Mutex::new(Vec::new()));

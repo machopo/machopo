@@ -1035,19 +1035,20 @@ impl GpuContext {
         let [of_y, of_u, of_v] = layout.planes(video.size);
         let plane = |texture, (plane, size): (protocol::viz::PlaneLayout, Size)| PlaneCopy {
             texture,
+            y: 0,
             size,
             row: size.width,
             offset: plane.offset,
             stride: plane.stride,
         };
-        self.stage([plane(y, of_y), plane(u, of_u), plane(v, of_v)], pixels);
+        self.stage(&[plane(y, of_y), plane(u, of_u), plane(v, of_v)], pixels);
     }
 
     /// `pixels` (premultiplied RGBA, `size`) as a texture to draw.
     pub(crate) fn upload<'a>(&self, size: Size, pixels: impl Into<Pixels<'a>>) -> UploadedResource {
         let format = wgpu::TextureFormat::Rgba8Unorm;
         let texture = texture(&self.device, size, format, UPLOADED);
-        self.stage([PlaneCopy::packed(&texture, size)], pixels.into());
+        self.stage(&[PlaneCopy::packed(&texture, size)], pixels.into());
         self.sampled(size, texture)
     }
 
@@ -1099,7 +1100,7 @@ impl GpuContext {
     /// `pixels` over what `resource`, of their size, had.
     pub(crate) fn write<'a>(&self, resource: &UploadedResource, pixels: impl Into<Pixels<'a>>) {
         self.stage(
-            [PlaneCopy::packed(&resource.texture, resource.size)],
+            &[PlaneCopy::packed(&resource.texture, resource.size)],
             pixels.into(),
         );
     }
@@ -1114,7 +1115,63 @@ impl GpuContext {
     /// is written out of order. A shared image let go puts its texture in
     /// the pool at once, its copy perhaps still waiting: the next image of
     /// its size written by the queue would have that copy land over it.
-    fn stage<const N: usize>(&self, planes: [PlaneCopy<'_>; N], pixels: Pixels<'_>) {
+    fn stage(&self, planes: &[PlaneCopy<'_>], pixels: Pixels<'_>) {
+        let Some(buffer) = self.staging_buffer(planes, pixels) else {
+            return;
+        };
+        let _encoding = trace_event::trace_event!("SharedImage::StageEncode");
+        let mut staged = self.staged.lock().unwrap_or_else(|e| e.into_inner());
+        let encoder = staged.get_or_insert_with(|| {
+            self.device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("viz shared pixels"),
+                })
+        });
+        copy_from(encoder, &buffer, planes);
+    }
+
+    /// The texture of an image that a client's tiles are drawn with, with nothing
+    /// in it yet. Not one of the pool's, whose sizes are the tiles'.
+    pub(crate) fn raster_image(&self, size: Size) -> wgpu::Texture {
+        texture(
+            &self.device,
+            size,
+            wgpu::TextureFormat::Rgba8Unorm,
+            UPLOADED,
+        )
+    }
+
+    /// `rows` of images, which are in `pixels` one after another, on their way
+    /// to the images' textures, as [`Self::stage`] has them: by `encoder`, for
+    /// who draws them to submit first.
+    pub(crate) fn stage_rows(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        rows: &[ImageRows],
+        pixels: &SharedBuffer,
+    ) {
+        let mut offset = 0_u32;
+        let copies: Vec<_> = rows
+            .iter()
+            .map(|rows| {
+                let packed = PlaneCopy::packed(&rows.texture, rows.size);
+                let copy = PlaneCopy {
+                    y: rows.y,
+                    offset,
+                    ..packed
+                };
+                offset = offset.saturating_add(packed.row.saturating_mul(rows.size.height));
+                copy
+            })
+            .collect();
+        if let Some(buffer) = self.staging_buffer(&copies, pixels.into()) {
+            copy_from(encoder, &buffer, &copies);
+        }
+    }
+
+    /// A buffer of the GPU's with what `pixels` has of `planes`, one after
+    /// another. `None` if it hasn't all of them, or the device is lost.
+    fn staging_buffer(&self, planes: &[PlaneCopy<'_>], pixels: Pixels<'_>) -> Option<wgpu::Buffer> {
         let bytes = pixels.bytes();
         // Named for where the pixels come from, as the trace's readers
         // tell them apart (`scripts/bench/raster`).
@@ -1138,7 +1195,7 @@ impl GpuContext {
         // makes its images again on the next.
         let Ok(mut mapped) = buffer.get_mapped_range_mut(..) else {
             tracing::debug!("viz: no buffer for shared pixels: the device is lost");
-            return;
+            return None;
         };
         let copying = trace_event::trace_event!("SharedImage::StageCopy");
         let mut into = mapped.slice(..);
@@ -1154,44 +1211,9 @@ impl GpuContext {
         drop(mapped);
         buffer.unmap();
         drop(unmapping);
-        if !copied {
-            // Not all there (the caller checked they were): the texture
-            // keeps what it had.
-            return;
-        }
-        let _encoding = trace_event::trace_event!("SharedImage::StageEncode");
-        let mut staged = self.staged.lock().unwrap_or_else(|e| e.into_inner());
-        let encoder = staged.get_or_insert_with(|| {
-            self.device
-                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                    label: Some("viz shared pixels"),
-                })
-        });
-        let mut offset = 0_u64;
-        for plane in &planes {
-            encoder.copy_buffer_to_texture(
-                wgpu::TexelCopyBufferInfo {
-                    buffer: &buffer,
-                    layout: wgpu::TexelCopyBufferLayout {
-                        offset,
-                        bytes_per_row: Some(plane.padded_row()),
-                        rows_per_image: Some(plane.size.height),
-                    },
-                },
-                wgpu::TexelCopyTextureInfo {
-                    texture: plane.texture,
-                    mip_level: 0,
-                    origin: wgpu::Origin3d::ZERO,
-                    aspect: wgpu::TextureAspect::All,
-                },
-                wgpu::Extent3d {
-                    width: plane.size.width,
-                    height: plane.size.height,
-                    depth_or_array_layers: 1,
-                },
-            );
-            offset = offset.saturating_add(plane.staged_bytes());
-        }
+        // Not all there (the caller checked they were): the texture keeps
+        // what it had.
+        copied.then_some(buffer)
     }
 
     /// The copies staged since the last call, for whoever submits next
@@ -1215,11 +1237,55 @@ impl GpuContext {
     }
 }
 
-/// Rows of pixels on their way to a texture: a tile's, or one plane of a
-/// video's picture.
+/// Has `encoder` copy `planes` to their textures out of `buffer`, one after
+/// another there.
+fn copy_from(encoder: &mut wgpu::CommandEncoder, buffer: &wgpu::Buffer, planes: &[PlaneCopy<'_>]) {
+    let mut offset = 0_u64;
+    for plane in planes {
+        encoder.copy_buffer_to_texture(
+            wgpu::TexelCopyBufferInfo {
+                buffer,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset,
+                    bytes_per_row: Some(plane.padded_row()),
+                    rows_per_image: Some(plane.size.height),
+                },
+            },
+            wgpu::TexelCopyTextureInfo {
+                texture: plane.texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d {
+                    y: plane.y,
+                    ..wgpu::Origin3d::ZERO
+                },
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::Extent3d {
+                width: plane.size.width,
+                height: plane.size.height,
+                depth_or_array_layers: 1,
+            },
+        );
+        offset = offset.saturating_add(plane.staged_bytes());
+    }
+}
+
+/// Some rows of an image that a client's tiles are drawn with, of its texture's
+/// width.
+pub(crate) struct ImageRows {
+    pub(crate) texture: wgpu::Texture,
+    /// The first of them.
+    pub(crate) y: u32,
+    pub(crate) size: Size,
+}
+
+/// Rows of pixels on their way to a texture: a tile's, one plane of a video's
+/// picture, or some of an image's.
 #[derive(Clone, Copy)]
 struct PlaneCopy<'a> {
     texture: &'a wgpu::Texture,
+    /// Where in it they go.
+    y: u32,
     size: Size,
     /// The bytes of a row, and where the rows are among the pixels: the
     /// first `offset` bytes in, each `stride` bytes after the one before.
@@ -1234,6 +1300,7 @@ impl<'a> PlaneCopy<'a> {
         let row = size.width.saturating_mul(4);
         Self {
             texture,
+            y: 0,
             size,
             row,
             offset: 0,

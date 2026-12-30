@@ -33,6 +33,8 @@ const SINK: FrameSinkId = FrameSinkId {
     sink_id: 1,
 };
 
+const ON: GpuRasterClientMsg = GpuRasterClientMsg::On { image_bytes: 0 };
+
 /// Longer than anything here takes on a machine as busy as it gets.
 const TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -140,12 +142,41 @@ impl Gpu {
     }
 
     /// The batches sent since last asked, and nothing else was.
-    pub(crate) fn batches(&self) -> Vec<TileBatch> {
+    pub(crate) fn batches(&self) -> Vec<Batch> {
+        let mut first = false;
         let batch = |msg| match msg {
-            GpuRasterMsg::Draw(batch) => batch,
-            GpuRasterMsg::LetGo => panic!("the glyph cache is let go of"),
+            GpuRasterMsg::Begin => {
+                assert!(!std::mem::replace(&mut first, true), "begun twice");
+                None
+            }
+            GpuRasterMsg::Draw(batch) => Some(Batch {
+                first: std::mem::take(&mut first),
+                batch,
+            }),
+            msg => panic!("{msg:?}"),
         };
-        self.take().into_iter().map(batch).collect()
+        self.take().into_iter().filter_map(batch).collect()
+    }
+
+    /// Since last asked, all it was told is that what it has is let go of.
+    fn lets_go(&self) -> bool {
+        matches!(self.take()[..], [GpuRasterMsg::LetGo])
+    }
+}
+
+/// A batch as it was sent.
+#[derive(Debug)]
+pub(crate) struct Batch {
+    /// It begins anew.
+    pub(crate) first: bool,
+    batch: TileBatch,
+}
+
+impl std::ops::Deref for Batch {
+    type Target = TileBatch;
+
+    fn deref(&self) -> &TileBatch {
+        &self.batch
     }
 }
 
@@ -162,7 +193,7 @@ impl Compositor {
     fn new() -> Self {
         let sent = Gpu::new();
         let mut gpu = GpuRaster::new(Some(sent.link()));
-        assert!(gpu.told(GpuRasterClientMsg::On));
+        assert!(gpu.told(ON));
         Self {
             gpu,
             sent,
@@ -292,10 +323,11 @@ fn tiles_are_the_gpu_processs_while_it_says_so() {
     assert!(page.drawn(&[square(0)])[0].is_some());
     assert_eq!(page.sent.batches().len(), 1);
 
-    assert!(!page.gpu.told(GpuRasterClientMsg::On), "it did already");
+    assert!(!page.gpu.told(ON), "it did already");
     assert!(!page.gpu.told(GpuRasterClientMsg::Off));
+    assert!(page.sent.lets_go());
     assert!(page.drawn(&[square(0)])[0].is_none());
-    assert!(page.gpu.told(GpuRasterClientMsg::On));
+    assert!(page.gpu.told(ON));
     assert!(page.drawn(&[square(0)])[0].is_some());
     assert_eq!(page.sent.batches().len(), 1);
 
@@ -306,7 +338,7 @@ fn tiles_are_the_gpu_processs_while_it_says_so() {
     assert!(page.sent.take().is_empty());
 
     let mut browsers = GpuRaster::default();
-    assert!(!browsers.told(GpuRasterClientMsg::On));
+    assert!(!browsers.told(ON));
     let its = browsers.raster(Some(SINK), &page.viz.images, &page.cache, &[square(0)]);
     assert!(its[0].is_none());
 }
@@ -398,7 +430,7 @@ fn what_a_batch_has_no_room_for_goes_in_the_next() {
         assert_eq!(batches[0].commands.len() > 1, more);
         for batch in batches {
             words(&batch);
-            assert_eq!(GpuRasterMsg::Draw(batch).check(), Ok(()));
+            assert_eq!(GpuRasterMsg::Draw(batch.batch).check(), Ok(()));
         }
     }
 }
@@ -408,19 +440,22 @@ fn what_a_batch_has_no_room_for_goes_in_the_next() {
 #[test]
 fn a_batch_after_one_that_may_be_lost_is_the_first_of_another() {
     let mut page = Compositor::new();
-    let mut firsts = |then: &dyn Fn(&mut GpuRaster)| {
+    let lost: [fn(&mut GpuRaster); 3] = [
+        |_| {},
+        GpuRaster::lost_context,
+        |gpu| {
+            gpu.told(GpuRasterClientMsg::Off);
+            gpu.told(ON);
+        },
+    ];
+    for (n, then) in lost.into_iter().enumerate() {
         page.drawn(&[square(0)]);
         page.sent.take();
         then(&mut page.gpu);
+        assert_eq!(page.sent.lets_go(), n > 0);
         page.drawn(&[square(0)]);
-        page.sent.batches()[0].first
-    };
-    assert!(!firsts(&|_| {}));
-    assert!(firsts(&GpuRaster::lost_context));
-    assert!(firsts(&|gpu| {
-        gpu.told(GpuRasterClientMsg::Off);
-        gpu.told(GpuRasterClientMsg::On);
-    }));
+        assert_eq!(page.sent.batches()[0].first, n > 0);
+    }
     // Nothing went: the GPU process has gone, and its context with it.
     page.sent.refused.store(1, Ordering::Relaxed);
     page.drawn(&[square(0)]);
@@ -443,7 +478,7 @@ fn the_glyphs_are_let_go_of_once() {
     page.gpu.let_go();
     assert!(!page.gpu.has_glyphs());
     page.gpu.let_go();
-    assert!(matches!(page.sent.take()[..], [GpuRasterMsg::LetGo]));
+    assert!(page.sent.lets_go());
     page.drawn(&[square(0)]);
     assert!(page.sent.batches()[0].first);
 }
@@ -465,11 +500,15 @@ fn a_page_that_breaks_its_recorders_is_the_cpus() {
         assert!(batches.len() == 1 && batches[0].first);
         let theirs = recorded(&mut TileRecorder::new(&LIMITS), &[&jobs[2]]);
         assert_eq!(words(&batches[0]), theirs);
+        page.gpu.let_go();
+        assert!(page.sent.lets_go());
     }
+    page.drawn(&[square(0)]);
+    page.sent.take();
     let drawn = page.drawn(&[square(0), breaking(), square(1)]);
     assert!(drawn.iter().all(Option::is_none));
-    assert!(matches!(page.sent.take()[..], [GpuRasterMsg::LetGo]));
-    assert!(!page.gpu.told(GpuRasterClientMsg::On), "for good");
+    assert!(page.sent.lets_go());
+    assert!(!page.gpu.told(ON), "for good");
     assert!(page.drawn(&[square(0)])[0].is_none());
     assert!(!page.gpu.has_glyphs() && page.sent.take().is_empty());
 }
@@ -664,7 +703,7 @@ impl Page {
     }
 }
 
-fn mailboxes(batches: &[TileBatch]) -> Vec<Mailbox> {
+fn mailboxes(batches: &[Batch]) -> Vec<Mailbox> {
     let tiles = batches.iter().flat_map(|batch| batch.tiles.iter());
     tiles.map(|tile| tile.mailbox).collect()
 }
@@ -680,7 +719,7 @@ fn a_page_is_drawn_again_at_once_as_the_gpu_process_begins_to() {
     assert_eq!((by_cpu.len(), process.pages[0].viz.made()), (TILES, TILES));
     assert!(process.gpu.take().is_empty());
 
-    process.says(GpuRasterClientMsg::On);
+    process.says(ON);
     let by_gpu = process.draws_again(0);
     let batches = process.gpu.batches();
     assert!(batches.len() == 1 && batches[0].first);
@@ -693,9 +732,9 @@ fn a_page_is_drawn_again_at_once_as_the_gpu_process_begins_to() {
     process.to_compositor.deliver(None, lost).unwrap();
     process.draws_again(0);
     assert_eq!(process.pages[0].viz.made(), 2 * TILES);
-    assert!(process.gpu.take().is_empty());
+    assert!(process.gpu.lets_go());
 
-    process.says(GpuRasterClientMsg::On);
+    process.says(ON);
     let by_gpu = process.draws_again(0);
     let batches = process.gpu.batches();
     assert!(batches[0].first);
@@ -712,7 +751,7 @@ fn a_page_is_drawn_again_at_once_as_the_gpu_process_begins_to() {
 #[test]
 fn what_isnt_seen_yet_is_drawn_by_the_gpu_process_too() {
     let mut process = Process::new();
-    process.says(GpuRasterClientMsg::On);
+    process.says(ON);
     let shown = process.open_with(page(200.0), false);
     assert_eq!(shown.len(), TILES);
     let mut drawn = Vec::new();
@@ -734,7 +773,7 @@ fn a_page_of_one_color_stays_as_it_is() {
     let mut plain = page(100.0);
     plain.display_list = Arc::default();
     assert!(process.open_with(plain, true).is_empty());
-    process.says(GpuRasterClientMsg::On);
+    process.says(ON);
     process.settle();
     assert!(process.pages[0].to_viz.is_empty());
     assert!(process.gpu.take().is_empty());
@@ -745,7 +784,7 @@ fn a_page_of_one_color_stays_as_it_is() {
 #[test]
 fn the_first_frame_is_the_gpu_processs_if_it_draws_already() {
     let mut process = Process::new();
-    process.says(GpuRasterClientMsg::On);
+    process.says(ON);
     let shown = process.open();
     assert_eq!(mailboxes(&process.gpu.batches()), shown);
     assert_eq!(process.pages[0].viz.made(), 0);
@@ -757,7 +796,7 @@ fn the_first_frame_is_the_gpu_processs_if_it_draws_already() {
 #[test]
 fn the_pages_of_a_process_share_its_glyph_cache_while_one_is_shown() {
     let mut process = Process::new();
-    process.says(GpuRasterClientMsg::On);
+    process.says(ON);
     process.open();
     process.open();
     let batches = process.gpu.batches();
@@ -773,6 +812,8 @@ fn the_pages_of_a_process_share_its_glyph_cache_while_one_is_shown() {
         .to_compositor
         .deliver_to_sink(sinks[1], lost)
         .unwrap();
+    process.settle();
+    assert!(process.gpu.lets_go());
     process.draws_again(1);
     assert!(process.gpu.batches()[0].first);
 
@@ -781,12 +822,12 @@ fn the_pages_of_a_process_share_its_glyph_cache_while_one_is_shown() {
     assert!(process.gpu.take().is_empty(), "the other is shown");
     process.pages[1].host.set_visible(false);
     process.settle();
-    assert!(matches!(process.gpu.take()[..], [GpuRasterMsg::LetGo]));
+    assert!(process.gpu.lets_go());
 
     process.pages[0].host.set_visible(true);
     process.draws_again(0);
     assert!(process.gpu.batches()[0].first);
     process.pages.clear();
     process.settle();
-    assert!(matches!(process.gpu.take()[..], [GpuRasterMsg::LetGo]));
+    assert!(process.gpu.lets_go());
 }

@@ -689,6 +689,7 @@ mod tests {
                         Some(first)
                     }
                     GpuRasterMsg::LetGo => None,
+                    _ => return Err(BadMessage::Rejected),
                 }),
                 _ => return Err(BadMessage::Rejected),
             };
@@ -1004,7 +1005,6 @@ mod tests {
             region.bytes_mut()[..2].copy_from_slice(&first);
             GpuRasterMsg::Draw(crate::gpu_raster::TileBatch {
                 sink: SINK,
-                first: true,
                 tiles: Default::default(),
                 words: 0,
                 commands: crate::BoundedVec::try_new(vec![region.into()]).unwrap(),

@@ -8,6 +8,7 @@ use base::SequenceNumber;
 use crossbeam_channel::Receiver;
 use gfx::Size;
 use ipc::TimeTicks;
+use protocol::gpu_raster::ImagePart;
 use protocol::viz::{
     AggregatedHitTestRegion, ChildProcessId, CompositorFrame, CompositorFrameSinkClientMsg,
     CopyOutputRequestId, CopyOutputResult, DecodedPictureId, FrameSinkBadMessage, FrameSinkClient,
@@ -41,12 +42,30 @@ pub enum SharedImageFailure {
     NoPicture,
 }
 
+/// What is done for a renderer process before its next tiles are drawn, if any
+/// are (`protocol::gpu_raster::GpuRasterMsg`).
+#[derive(Debug)]
+pub enum BeforeTiles {
+    /// What comes builds on nothing that came before.
+    Begin,
+    LetGoOfImages(Vec<u64>),
+    /// Rows of images, one part after another in `pixels`.
+    Images {
+        parts: Vec<ImagePart>,
+        pixels: SharedBuffer,
+    },
+    /// The process keeps nothing of what its tiles were drawn with.
+    LetGo,
+    /// None are drawn any more, begun anew or not.
+    Refuse,
+    /// Its channel is over.
+    Remove,
+}
+
 /// Tiles that a renderer process recorded for the GPU to draw
 /// (`protocol::gpu_raster::TileBatch`).
 pub struct Tiles<'a> {
     pub process: ChildProcessId,
-    /// Nothing came before.
-    pub first: bool,
     /// Each tile's.
     pub sizes: &'a [Size],
     /// How many words the commands are, in the buffers one after another.
@@ -113,6 +132,7 @@ impl TellClient {
 pub type HitTestObserver = Arc<dyn Fn(Arc<[AggregatedHitTestRegion]>) + Send + Sync>;
 
 use crate::hit_test::HitTestAggregator;
+use crate::raster_images::{ImagesRefused, RasterImages};
 use crate::surface_aggregator::{
     ActivatedSurface, AggregatedFrame, OwnedAggregatedFrame, SurfaceAggregator, SurfaceManager,
 };
@@ -158,14 +178,15 @@ pub trait DirectRenderer {
     ) -> Result<SharedImageHandle, SharedImageFailure> {
         Err(SharedImageFailure::NoPicture)
     }
+    /// Does `what` before the next of `process`'s tiles are drawn: false, if
+    /// the GPU couldn't, and no more of them are.
+    fn before_tiles(&mut self, _process: ChildProcessId, _what: BeforeTiles) -> bool {
+        true
+    }
     /// Draws `tiles`, and gives each one's shared image, or says why not.
     fn draw_tiles(&mut self, _tiles: Tiles<'_>) -> Result<Vec<SharedImageHandle>, TilesNotDrawn> {
         Err(TilesNotDrawn::Dropped)
     }
-    /// `process` keeps nothing of the glyphs that its tiles were drawn with.
-    fn let_go_of_glyphs(&mut self, _process: ChildProcessId) {}
-    /// `process`'s channel is over: what is kept for its tiles goes.
-    fn remove_client(&mut self, _process: ChildProcessId) {}
     /// What hangs up once the shaders that draw tiles are compiled, or can't
     /// be: [`compiled`](Self::compiled) then says which. None while none are
     /// being compiled.
@@ -217,6 +238,10 @@ pub trait DirectRenderer {
 #[derive(Default)]
 struct SharedImageUsage {
     by_process: HashMap<ChildProcessId, ProcessImages>,
+    /// The images that each process's tiles are drawn with, of those that have
+    /// begun to have some there.
+    raster_images: HashMap<ChildProcessId, RasterImages>,
+    /// All of these together.
     bytes: u64,
     /// The most each process's have taken, for the log.
     most: HashMap<ChildProcessId, u64>,
@@ -776,6 +801,77 @@ impl DisplayCore {
                     TellClient::Nothing
                 }
             }
+        }
+    }
+
+    /// Counts what `what` does to the images that `process`'s tiles are drawn
+    /// with: whether it is for the GPU to do. It isn't where it builds on
+    /// something that isn't there any more.
+    pub(crate) fn before_tiles(
+        &mut self,
+        process: ChildProcessId,
+        what: &BeforeTiles,
+    ) -> Result<bool, ImagesRefused> {
+        match what {
+            BeforeTiles::Begin => {
+                self.lose_raster_images(process);
+                let none = RasterImages::default();
+                self.usage.raster_images.insert(process, none);
+                return Ok(true);
+            }
+            BeforeTiles::LetGo | BeforeTiles::Refuse | BeforeTiles::Remove => {
+                self.lose_raster_images(process);
+                return Ok(true);
+            }
+            BeforeTiles::LetGoOfImages(_) | BeforeTiles::Images { .. } => {}
+        }
+        let room = self.limits.bytes.saturating_sub(self.usage.bytes);
+        let Some(images) = self.usage.raster_images.get_mut(&process) else {
+            return Ok(false);
+        };
+        let had = images.bytes();
+        let done = match what {
+            BeforeTiles::LetGoOfImages(gone) => images.let_go(gone),
+            BeforeTiles::Images { parts, .. } => {
+                images.take(parts, self.limits.raster_image_bytes_per_client, room)
+            }
+            _ => Ok(()),
+        };
+        let others = self.usage.bytes.saturating_sub(had);
+        self.usage.bytes = others.saturating_add(images.bytes());
+        let Err(refused) = done else {
+            return Ok(true);
+        };
+        self.lose_raster_images(process);
+        match refused {
+            ImagesRefused::NoMemory => {
+                let all = self.usage.bytes;
+                tracing::warn!(
+                    ?process,
+                    all,
+                    "viz: no memory for a process's tiles' images"
+                );
+            }
+            ImagesRefused::Invalid(why) => {
+                tracing::error!(
+                    ?process,
+                    why,
+                    "viz: a process's tiles' images: a bad message"
+                );
+                // Told already, the browser is ending it.
+                if !self.usage.tell_bad_message(process) {
+                    return Ok(false);
+                }
+            }
+        }
+        Err(refused)
+    }
+
+    /// The images that `process`'s tiles are drawn with are gone, and none
+    /// builds on them.
+    pub(crate) fn lose_raster_images(&mut self, process: ChildProcessId) {
+        if let Some(images) = self.usage.raster_images.remove(&process) {
+            self.usage.bytes = self.usage.bytes.saturating_sub(images.bytes());
         }
     }
 
@@ -2196,6 +2292,7 @@ mod tests {
             bytes_per_client: 40,
             video_bytes_per_client: 0,
             images_per_client: 3,
+            raster_image_bytes_per_client: 0,
             bytes: 56,
         });
         // The client's bytes: two of 16, not a third (48 > 40).
@@ -2241,6 +2338,7 @@ mod tests {
             bytes_per_client: 40,
             video_bytes_per_client: 0,
             images_per_client: 3,
+            raster_image_bytes_per_client: 0,
             bytes: 1000,
         });
         // The tab's 32 and the subframe's 16 would be its process's 48.
@@ -2296,6 +2394,7 @@ mod tests {
             bytes_per_client: 40,
             video_bytes_per_client: 0,
             images_per_client: 2,
+            raster_image_bytes_per_client: 0,
             bytes: 1000,
         });
         let made = |display: &mut Display<Images>, sink, n, size: Size, len| {
@@ -2399,6 +2498,7 @@ mod tests {
             bytes_per_client: 20,
             video_bytes_per_client: 12,
             images_per_client: 100,
+            raster_image_bytes_per_client: 0,
             bytes: 1000,
         };
         let tile = |display: &mut Display<Images>, sink, mailbox| {
@@ -2494,6 +2594,7 @@ mod tests {
             bytes_per_client: 16,
             video_bytes_per_client: 6,
             images_per_client: 4,
+            raster_image_bytes_per_client: 0,
             bytes: 22,
         });
         display.create_shared_image(TAB, Mailbox(1), SMALL, &[0; 16]);
@@ -2559,6 +2660,7 @@ mod tests {
             bytes_per_client: 0,
             video_bytes_per_client: 0,
             images_per_client: 2,
+            raster_image_bytes_per_client: 0,
             bytes: 0,
         });
         let picture = |number| WebGlPictureId {
@@ -3029,6 +3131,7 @@ mod tests {
             bytes_per_client: 1000,
             video_bytes_per_client: 0,
             images_per_client: 100,
+            raster_image_bytes_per_client: 0,
             bytes: 48,
         });
         let made = |display: &mut Display<Images>, sink, n| {
@@ -3067,6 +3170,7 @@ mod tests {
             bytes_per_client: 1000,
             video_bytes_per_client: 0,
             images_per_client: 100,
+            raster_image_bytes_per_client: 0,
             bytes,
         });
         assert_eq!(made(&mut display, TAB, 8), TellClient::Nothing);
@@ -3113,6 +3217,7 @@ mod tests {
             bytes_per_client: 16,
             video_bytes_per_client: 0,
             images_per_client: 1,
+            raster_image_bytes_per_client: 0,
             bytes: 32,
         });
         assert_eq!(made(&mut display, TAB, 1), TellClient::ContextLost);

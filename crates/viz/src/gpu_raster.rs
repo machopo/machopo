@@ -1,10 +1,12 @@
 //! Clients' tiles drawn on Viz's device (`protocol::gpu_raster`; Chromium's
 //! `RasterDecoder`): what a renderer process's recorder wrote is checked and
 //! encoded by its player (`vello_gpu::remote`), which has the glyphs drawn for
-//! the batches before.
+//! the batches before, beside the images that were sent for them
+//! (`ServiceTransferCache`).
 //!
 //! A batch is untrusted: whatever its words are, it draws nothing but its own
-//! tiles, its glyph cache and its layers. What goes wrong in drawing one is no
+//! tiles, its glyph cache and its layers, with nothing but its process's
+//! images, all of whose pixels have come. What goes wrong in drawing one is no
 //! one's but that process's: it draws its tiles itself from then on.
 
 use std::collections::HashMap;
@@ -14,16 +16,18 @@ use std::sync::Arc;
 use std::thread::JoinHandle;
 
 use crossbeam_channel::Receiver;
+use protocol::SharedBuffer;
 use protocol::gpu_channel::GpuRasterDrivers;
 use protocol::gpu_raster::{
-    GLYPH_PAGE_SIDE, GLYPH_PAGES, LAYER_SIDE, LAYER_TEXTURES, MAX_BATCH_BYTES, MAX_BATCH_COMMANDS,
+    GLYPH_PAGE_SIDE, GLYPH_PAGES, ImagePart, LAYER_SIDE, LAYER_TEXTURES, MAX_BATCH_BYTES,
+    MAX_BATCH_COMMANDS,
 };
 use protocol::viz::ChildProcessId;
 use vello_gpu::remote::{BatchLimits, PlayError, Player, PlayerPrograms};
-use vello_gpu::{MemorySettings, RenderSettings, SizeU16, TextureBindings};
+use vello_gpu::{MemorySettings, RenderSettings, SizeU16, TextureBindings, TextureId};
 
-use crate::display::{SharedImageHandle, Tiles, TilesNotDrawn};
-use crate::gpu_context::{GpuContext, GpuError, RENDER_PASS_FORMAT};
+use crate::display::{BeforeTiles, SharedImageHandle, Tiles, TilesNotDrawn};
+use crate::gpu_context::{GpuContext, GpuError, ImageRows, RENDER_PASS_FORMAT};
 use crate::wgpu_renderer::shared_image_of_tile;
 
 #[cfg(test)]
@@ -31,6 +35,10 @@ mod tests;
 
 /// How much of the memory a batch is copied into is kept for the next.
 const KEPT_WORDS: usize = 1 << 18;
+
+/// How many bytes of images wait for the batch that draws them, in buffers of
+/// the GPU's: past it they are copied out of those without it.
+const MAX_WAITING_BYTES: usize = 8 << 20;
 
 /// What draws the tiles of each renderer process, on one device.
 #[derive(Default)]
@@ -63,9 +71,21 @@ struct Compiling {
 
 /// A renderer process whose tiles are drawn here.
 enum Client {
-    Player(Box<Player>),
+    Drawn(Box<Drawn>),
     /// It draws them itself, for as long as it has its channel.
     Refused,
+}
+
+/// What a process's next tiles build on.
+struct Drawn {
+    player: Player,
+    /// Its images, by what it calls them.
+    images: TextureBindings,
+    /// The image whose rows are coming, and how many have.
+    coming: Option<(wgpu::Texture, u32)>,
+    /// Has the images' pixels copied to them before the next batch, and how
+    /// many bytes.
+    copies: Option<(wgpu::CommandEncoder, usize)>,
 }
 
 impl GpuRaster {
@@ -144,16 +164,71 @@ impl GpuRaster {
         self.open(gpu, self.drivers);
     }
 
-    /// `process` keeps nothing of its glyph cache.
-    pub(crate) fn let_go(&mut self, process: ChildProcessId) {
-        if let Some(Client::Player(_)) = self.clients.get(&process) {
-            self.clients.remove(&process);
+    /// Does `what` for `process`: false, if the GPU couldn't, and it draws its
+    /// tiles itself from now on.
+    pub(crate) fn before_tiles(
+        &mut self,
+        gpu: &GpuContext,
+        process: ChildProcessId,
+        what: BeforeTiles,
+    ) -> bool {
+        match what {
+            BeforeTiles::Remove => {
+                self.clients.remove(&process);
+                return true;
+            }
+            BeforeTiles::Refuse => {
+                self.clients.insert(process, Client::Refused);
+                return true;
+            }
+            _ => {}
         }
-    }
-
-    /// `process`'s channel is over.
-    pub(crate) fn remove(&mut self, process: ChildProcessId) {
-        self.clients.remove(&process);
+        // Whoever was refused still is, and what builds on something that is
+        // gone does nothing.
+        let mut drawn = match (self.clients.remove(&process), &what) {
+            (Some(Client::Refused), _) => {
+                self.clients.insert(process, Client::Refused);
+                return true;
+            }
+            (last, BeforeTiles::Begin) => {
+                // Its textures go before others are made.
+                drop(last);
+                let Programs::Compiled(programs) = &self.programs else {
+                    return true;
+                };
+                Box::new(Drawn {
+                    player: Player::new(programs, settings(), LIMITS),
+                    images: TextureBindings::new(),
+                    coming: None,
+                    copies: None,
+                })
+            }
+            (_, BeforeTiles::LetGo) | (None, _) => return true,
+            (Some(Client::Drawn(drawn)), _) => drawn,
+        };
+        match what {
+            BeforeTiles::LetGoOfImages(images) => drawn.let_go_of(&images),
+            BeforeTiles::Images { parts, pixels } => {
+                let _images = trace_event::trace_event!("GpuRaster::Images", parts = parts.len());
+                let ((), error) = gpu.scoped("images of tiles", || {
+                    drawn.add_images(gpu, &parts, &pixels);
+                });
+                if gpu.is_lost() {
+                    return true;
+                }
+                if error.is_some() {
+                    tracing::error!(
+                        ?process,
+                        "viz: a process's tiles aren't drawn on the GPU any more: no images"
+                    );
+                    self.clients.insert(process, Client::Refused);
+                    return false;
+                }
+            }
+            _ => {}
+        }
+        self.clients.insert(process, Client::Drawn(drawn));
+        true
     }
 
     /// Draws `tiles`, each on a texture of its own.
@@ -167,31 +242,25 @@ impl GpuRaster {
         };
         let Tiles {
             process,
-            first,
             sizes,
             words,
             commands,
         } = tiles;
-        let mut player = match self.clients.remove(&process) {
+        let mut client = match self.clients.remove(&process) {
+            Some(Client::Drawn(client)) => client,
             Some(Client::Refused) => {
                 self.clients.insert(process, Client::Refused);
                 return Err(TilesNotDrawn::Dropped);
             }
-            Some(Client::Player(player)) if !first => player,
-            // What it builds on was dropped.
-            None if !first => return Err(TilesNotDrawn::Dropped),
-            // The last one's textures go before others are made.
-            last => {
-                drop(last);
-                Box::new(Player::new(programs, settings(), LIMITS))
-            }
+            // What it builds on is gone.
+            None => return Err(TilesNotDrawn::Dropped),
         };
         let _draw = trace_event::trace_event!("GpuRaster::Draw", tiles = sizes.len());
         let copied = copy(&commands, words, &mut self.words);
         // The renderer writes its next into them.
         drop(commands);
         let drawn = if copied {
-            draw(gpu, programs, &mut player, &self.words, sizes)
+            client.draw(gpu, programs, &self.words, sizes)
         } else {
             Err(TilesNotDrawn::Invalid)
         };
@@ -199,7 +268,7 @@ impl GpuRaster {
         self.words.shrink_to(KEPT_WORDS);
         match &drawn {
             Ok(_) => {
-                self.clients.insert(process, Client::Player(player));
+                self.clients.insert(process, Client::Drawn(client));
             }
             // The player goes: it isn't as its recorder has it any more.
             Err(TilesNotDrawn::Dropped) => {}
@@ -243,7 +312,7 @@ const LIMITS: BatchLimits = BatchLimits {
     bytes: MAX_BATCH_BYTES,
 };
 
-/// What a process's textures are made as: what its recorder is made with
+/// What a process's glyphs and layers are kept in: what its recorder is made with
 /// (`raster::GpuRasterLimits`).
 fn settings() -> RenderSettings {
     let mut memory = MemorySettings::default();
@@ -256,9 +325,9 @@ fn settings() -> RenderSettings {
 
 /// The `count` words that are in `regions`, one after another, in `words`: false,
 /// if there are fewer, or they can't be read.
-fn copy(regions: &[protocol::SharedBuffer], count: u32, words: &mut Vec<u32>) -> bool {
+fn copy(regions: &[SharedBuffer], count: u32, words: &mut Vec<u32>) -> bool {
     let count = usize::try_from(count).unwrap_or(usize::MAX);
-    let len = regions.iter().map(protocol::SharedBuffer::len);
+    let len = regions.iter().map(SharedBuffer::len);
     if count.saturating_mul(size_of::<u32>()) > len.fold(0, usize::saturating_add) {
         return false;
     }
@@ -273,45 +342,92 @@ fn copy(regions: &[protocol::SharedBuffer], count: u32, words: &mut Vec<u32>) ->
     })
 }
 
-/// Has the GPU draw what `words` say on textures of `sizes`.
-fn draw(
-    gpu: &GpuContext,
-    programs: &PlayerPrograms,
-    player: &mut Player,
-    words: &[u32],
-    sizes: &[gfx::Size],
-) -> Result<Vec<SharedImageHandle>, TilesNotDrawn> {
-    let (played, error) = gpu.scoped("a batch of tiles", || {
-        let tiles: Vec<_> = sizes.iter().map(|&size| gpu.tile(size)).collect();
-        let views: Vec<_> = tiles.iter().map(|tile| tile.view.clone()).collect();
-        let mut encoder = gpu
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("viz tiles"),
-            });
-        // Vello checks the words, and isn't to panic at any. If it does, it is
-        // this process's tiles that aren't drawn, not everyone's.
-        let played = catch_unwind(AssertUnwindSafe(|| {
-            let none = TextureBindings::new();
-            player.play(programs, &mut encoder, words, &views, &none)
-        }));
-        if let Ok(Ok(())) = played {
+impl Drawn {
+    fn let_go_of(&mut self, images: &[u64]) {
+        let images: Vec<_> = images.iter().copied().map(TextureId).collect();
+        self.player.forget(&images);
+        for &image in &images {
+            self.images.remove(image);
+        }
+    }
+
+    /// Adds `parts` of images, which Viz has let in, out of `pixels`: an image
+    /// is there to draw with once all of its rows are.
+    fn add_images(&mut self, gpu: &GpuContext, parts: &[ImagePart], pixels: &SharedBuffer) {
+        let mut rows = Vec::with_capacity(parts.len());
+        for part in parts {
+            let (texture, y) = self
+                .coming
+                .take()
+                .unwrap_or_else(|| (gpu.raster_image(part.size), 0));
+            let come = y.saturating_add(part.rows);
+            if come < part.size.height {
+                self.coming = Some((texture.clone(), come));
+            } else {
+                let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+                self.images.insert(TextureId(part.image), view);
+            }
+            let size = gfx::Size::new(part.size.width, part.rows);
+            rows.push(ImageRows { texture, y, size });
+        }
+        let (mut encoder, waiting) = self.copies.take().unwrap_or_else(|| {
+            let descriptor = wgpu::CommandEncoderDescriptor {
+                label: Some("viz images of tiles"),
+            };
+            (gpu.device.create_command_encoder(&descriptor), 0)
+        });
+        gpu.stage_rows(&mut encoder, &rows, pixels);
+        let waiting = waiting.saturating_add(pixels.len());
+        if waiting > MAX_WAITING_BYTES {
             let _submitting = gpu.submit_lock.lock().unwrap_or_else(|e| e.into_inner());
             gpu.queue.submit([encoder.finish()]);
+        } else {
+            self.copies = Some((encoder, waiting));
         }
-        played.map(|played| played.map(|()| tiles))
-    });
-    if gpu.is_lost() {
-        return Err(TilesNotDrawn::Dropped);
     }
-    match (played, error) {
-        (Ok(Ok(tiles)), None) => {
-            let image = |tile| shared_image_of_tile(gpu, tile);
-            Ok(tiles.into_iter().map(image).collect())
+
+    /// Has the GPU draw what `words` say on textures of `sizes`.
+    fn draw(
+        &mut self,
+        gpu: &GpuContext,
+        programs: &PlayerPrograms,
+        words: &[u32],
+        sizes: &[gfx::Size],
+    ) -> Result<Vec<SharedImageHandle>, TilesNotDrawn> {
+        let (played, error) = gpu.scoped("a batch of tiles", || {
+            let tiles: Vec<_> = sizes.iter().map(|&size| gpu.tile(size)).collect();
+            let views: Vec<_> = tiles.iter().map(|tile| tile.view.clone()).collect();
+            let mut encoder = gpu
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("viz tiles"),
+                });
+            // Vello checks the words, and isn't to panic at any. If it does, it is
+            // this process's tiles that aren't drawn, not everyone's.
+            let played = catch_unwind(AssertUnwindSafe(|| {
+                self.player
+                    .play(programs, &mut encoder, words, &views, &self.images)
+            }));
+            if let Ok(Ok(())) = played {
+                let copies = self.copies.take().map(|(copies, _)| copies);
+                let commands = copies.into_iter().chain([encoder]);
+                let _submitting = gpu.submit_lock.lock().unwrap_or_else(|e| e.into_inner());
+                gpu.queue.submit(commands.map(wgpu::CommandEncoder::finish));
+            }
+            played.map(|played| played.map(|()| tiles))
+        });
+        if gpu.is_lost() {
+            return Err(TilesNotDrawn::Dropped);
         }
-        (Ok(Err(error)), None) => Err(invalid(error)),
-        (_, Some(GpuError::Validation | GpuError::OutOfMemory | GpuError::Internal))
-        | (Err(_), None) => Err(TilesNotDrawn::Failed),
+        match (played, error) {
+            (Ok(Ok(tiles)), None) => {
+                let image = |tile| shared_image_of_tile(gpu, tile);
+                Ok(tiles.into_iter().map(image).collect())
+            }
+            (Ok(Err(error)), None) => Err(invalid(error)),
+            (_, Some(GpuError::Validation | GpuError::OutOfMemory | GpuError::Internal))
+            | (Err(_), None) => Err(TilesNotDrawn::Failed),
+        }
     }
 }
 

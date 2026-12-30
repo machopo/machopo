@@ -5,16 +5,18 @@
 //! paint ops: there the GPU process works out the shapes too).
 //!
 //! Both ends keep to one renderer process's glyph cache, the renderer where
-//! each glyph is in it and the GPU process the pixels, so each batch builds
-//! on those before it: they come in order, by the one channel, whichever of
-//! the process's sinks their tiles are for.
+//! each glyph is in it and the GPU process the pixels, and to the images that
+//! its tiles draw, each sent once, before the first batch that does
+//! (Chromium's transfer cache). So each batch builds on those before it: they
+//! come in order, by the one channel, whichever of the process's sinks their
+//! tiles are for.
 
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
 use crate::frame_sink_channel::TILE_REGION_LEN;
-use crate::viz::{FrameSinkId, Mailbox, SharedImageFormat, check_shared_image};
+use crate::viz::{FrameSinkId, MAX_TEXTURE_SIZE, Mailbox, SharedImageFormat, check_shared_image};
 use crate::{BoundedVec, MaxWireLen, RegionBuffer};
 
 /// The most tiles a batch has.
@@ -46,17 +48,72 @@ pub const GLYPH_PAGE_SIDE: u16 = 1024;
 pub const LAYER_TEXTURES: u8 = 8;
 pub const LAYER_SIDE: u16 = 2048;
 
+/// How many images the GPU process keeps for a renderer process at most, each
+/// a texture (Chromium's `kNormalMaxItemsInCacheForGpu`, about as many).
+pub const MAX_IMAGES: usize = 2048;
+
+/// How many bytes they are at most, on a machine with memory enough
+/// (`SharedImageLimits::raster_image_bytes_per_client`): apart from the tiles, as
+/// Chromium counts them (`ImageDecodeCacheUtils::GetWorkingSetBytesForImageDecode`).
+pub const IMAGE_MEMORY_PER_CLIENT: u64 = 256 << 20;
+
+/// The most parts of images that come in one region.
+pub const MAX_IMAGE_PARTS: usize = 256;
+
 /// Renderer -> GPU process
 /// ([`to_gpu::GPU_RASTER`](crate::frame_sink_channel::to_gpu::GPU_RASTER)).
 #[derive(Debug, Clone, Serialize, Deserialize, MaxWireLen)]
 #[wire_len(check_message_limit)]
 pub enum GpuRasterMsg {
+    /// What comes after builds on nothing that came before: the glyph cache is
+    /// empty and there are no images, and what the GPU process had of the last
+    /// goes. Without it, what builds on something that isn't there (it was on
+    /// a device that is lost, or in a GPU process that has gone) isn't drawn.
+    Begin,
+    /// No batch from now on draws these images: there is room for others.
+    /// @boundary size=bounded(20KiB); retain=none; auth=renderer->gpu
+    LetGoOfImages(BoundedVec<u64, MAX_IMAGES>),
+    /// @boundary size=region(256KiB); retain=raster-images; auth=renderer->gpu
+    Images(ImagePixels),
     /// @boundary size=region(16MiB); retain=viz-surface; auth=sink-grants
     Draw(TileBatch),
-    /// The renderer keeps nothing of the glyph cache any more (none of its
-    /// pages is on a screen), and what the GPU process has of it may go. The
-    /// next batch is the first of another.
+    /// The renderer keeps nothing of the glyph cache or of the images any more
+    /// (none of its pages is on a screen, or what they were on is lost), and
+    /// what the GPU process has of them may go.
     LetGo,
+}
+
+/// Pixels of images that the next batches draw, premultiplied RGBA8: whole
+/// ones, as many as there is room for, or some rows of a larger one, the rest
+/// of which come next. None is drawn before all of it has come.
+#[derive(Debug, Clone, Serialize, Deserialize, MaxWireLen)]
+pub struct ImagePixels {
+    /// One after another in the region, each row right after the one before.
+    pub parts: BoundedVec<ImagePart, MAX_IMAGE_PARTS>,
+    pub pixels: RegionBuffer,
+}
+
+/// Rows of an image.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, MaxWireLen)]
+pub struct ImagePart {
+    /// What the batches call it: higher than any image was called before, since
+    /// the [`Begin`](GpuRasterMsg::Begin).
+    pub image: u64,
+    /// The whole image's.
+    pub size: gfx::Size,
+    /// How many rows, after those that have come.
+    pub rows: u32,
+}
+
+impl ImagePart {
+    /// How many bytes its rows are, if there can be such an image, with so many.
+    pub fn bytes(&self) -> Option<usize> {
+        let gfx::Size { width, height } = self.size;
+        let sides = 1..=MAX_TEXTURE_SIZE;
+        let can_be = sides.contains(&width) && sides.contains(&height);
+        (can_be && (1..=height).contains(&self.rows))
+            .then(|| gfx::Size::new(width, self.rows).checked_byte_size())?
+    }
 }
 
 /// Tiles to draw, each as a shared image, which a frame sent after shows by
@@ -66,10 +123,6 @@ pub enum GpuRasterMsg {
 pub struct TileBatch {
     /// Whose tiles they are.
     pub sink: FrameSinkId,
-    /// Nothing came before: the glyph cache is empty, and what the GPU
-    /// process had of the last goes. Any other builds on the one before it,
-    /// and isn't drawn if that wasn't.
-    pub first: bool,
     /// In the order the commands count them.
     pub tiles: BoundedVec<BatchTile, MAX_BATCH_TILES>,
     /// How many words the commands are, one after another in the regions:
@@ -85,33 +138,55 @@ pub struct BatchTile {
     pub size: gfx::Size,
 }
 
-/// A batch that no renderer makes.
+/// A message that no renderer makes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct InvalidTileBatch;
+pub struct InvalidGpuRasterMsg;
 
 impl GpuRasterMsg {
-    /// Whether the message can be right: every tile is one that Viz can make,
-    /// no larger than those that come with pixels, and the commands are all in
-    /// the regions. What they say is the GPU process's to check, once it has
-    /// copied them.
-    pub fn check(&self) -> Result<(), InvalidTileBatch> {
-        let Self::Draw(batch) = self else {
-            return Ok(());
-        };
-        let lens = || batch.commands.iter().map(RegionBuffer::len);
+    /// Whether the message can be right, whatever came before it.
+    pub fn check(&self) -> Result<(), InvalidGpuRasterMsg> {
+        match self {
+            Self::Begin | Self::LetGoOfImages(_) | Self::LetGo => Ok(()),
+            Self::Images(images) => images.check(),
+            Self::Draw(batch) => batch.check(),
+        }
+    }
+}
+
+impl ImagePixels {
+    /// Whether there are rows, all in the region, and of no image larger than
+    /// a texture.
+    fn check(&self) -> Result<(), InvalidGpuRasterMsg> {
+        let mut parts = self.parts.iter();
+        let bytes = parts.try_fold(0usize, |sum, part| sum.checked_add(part.bytes()?));
+        let len = self.pixels.len();
+        if len <= TILE_REGION_LEN && bytes.is_some_and(|bytes| (1..=len).contains(&bytes)) {
+            Ok(())
+        } else {
+            Err(InvalidGpuRasterMsg)
+        }
+    }
+}
+
+impl TileBatch {
+    /// Whether every tile is one that Viz can make, no larger than those that
+    /// come with pixels, and the commands are all in the regions. What they
+    /// say is the GPU process's to check, once it has copied them.
+    fn check(&self) -> Result<(), InvalidGpuRasterMsg> {
+        let lens = || self.commands.iter().map(RegionBuffer::len);
         let len = lens().fold(0, usize::saturating_add);
-        let words = usize::try_from(batch.words).unwrap_or(usize::MAX);
+        let words = usize::try_from(self.words).unwrap_or(usize::MAX);
         let can_be = |tile: &BatchTile| {
             let bytes = tile.size.checked_byte_size().unwrap_or(usize::MAX);
             check_shared_image(tile.size, SharedImageFormat::Rgba8Premul, bytes).is_ok()
         };
         if words.saturating_mul(size_of::<u32>()) <= len
             && lens().all(|len| len <= TILE_REGION_LEN)
-            && batch.tiles.iter().all(can_be)
+            && self.tiles.iter().all(can_be)
         {
             Ok(())
         } else {
-            Err(InvalidTileBatch)
+            Err(InvalidGpuRasterMsg)
         }
     }
 }
@@ -123,7 +198,11 @@ impl GpuRasterMsg {
 pub enum GpuRasterClientMsg {
     /// It draws tiles from now on. Till it says so (its shaders take a while
     /// to compile), and where it never does, the renderer draws them itself.
-    On,
+    On {
+        /// How many bytes the images that it keeps for the process may be
+        /// together, by their sizes: more is a bad message.
+        image_bytes: u64,
+    },
     /// It draws none any more, or none till it says so again. What was sent
     /// it and isn't drawn yet won't be; the tiles that go with that are said
     /// to be gone as every shared image is
@@ -178,7 +257,6 @@ mod tests {
                 client_id: 1,
                 sink_id: 1,
             },
-            first: true,
             tiles: BoundedVec::try_new((0..).zip(tiles).map(tile).collect()).unwrap(),
             words,
             commands: BoundedVec::try_new(commands.iter().map(buffer).collect()).unwrap(),
@@ -191,7 +269,13 @@ mod tests {
     #[test]
     fn a_batch_is_checked_as_it_is_read() {
         let tile = Size::new(256, 256);
-        assert_eq!(GpuRasterMsg::LetGo.check(), Ok(()));
+        for msg in [
+            GpuRasterMsg::Begin,
+            GpuRasterMsg::LetGoOfImages(BoundedVec::try_new(vec![7]).unwrap()),
+            GpuRasterMsg::LetGo,
+        ] {
+            assert_eq!(msg.check(), Ok(()));
+        }
         let region = u32::try_from(TILE_REGION_LEN / 4).unwrap();
         let sizes = [tile, Size::new(1, 1)];
         for words in [0, 1, region + 1] {
@@ -204,7 +288,7 @@ mod tests {
             Size::new(u32::MAX, u32::MAX),
         ] {
             let wrong = batch(&[tile, size], &[4], 1);
-            assert_eq!(wrong.check(), Err(InvalidTileBatch), "{size:?}");
+            assert_eq!(wrong.check(), Err(InvalidGpuRasterMsg), "{size:?}");
         }
         for (commands, words) in [
             (&[TILE_REGION_LEN + 4][..], 1),
@@ -215,8 +299,53 @@ mod tests {
             let wrong = batch(&[tile], commands, words);
             assert_eq!(
                 wrong.check(),
-                Err(InvalidTileBatch),
+                Err(InvalidGpuRasterMsg),
                 "{commands:?}, {words}"
+            );
+        }
+    }
+
+    /// An image is as large as a texture may be, and what comes of it is in the
+    /// region, no longer than any other.
+    #[test]
+    fn images_are_checked_as_they_are_read() {
+        let images = |parts: &[(u32, u32, u32)], len| {
+            let part = |&(width, height, rows)| ImagePart {
+                image: 0,
+                size: Size::new(width, height),
+                rows,
+            };
+            let images = ImagePixels {
+                parts: BoundedVec::try_new(parts.iter().map(part).collect()).unwrap(),
+                pixels: ipc::local::writer(len).unwrap().into(),
+            };
+            GpuRasterMsg::Images(images).check()
+        };
+        let row = 4 * MAX_TEXTURE_SIZE as usize;
+        for (parts, len) in [
+            (&[(3, 2, 2)][..], 24),
+            (&[(3, 2, 1), (1, 1, 1)], 16),
+            (&[(MAX_TEXTURE_SIZE, MAX_TEXTURE_SIZE, 1)], row),
+            (&[(256, 256, 256)], TILE_REGION_LEN),
+        ] {
+            assert_eq!(images(parts, len), Ok(()), "{parts:?} in {len}");
+        }
+        for (parts, len) in [
+            (&[][..], 4),
+            (&[(3, 2, 2)], 20),
+            (&[(3, 2, 1), (1, 1, 1)], 12),
+            (&[(3, 2, 0)], 24),
+            (&[(3, 2, 3)], 64),
+            (&[(0, 2, 1)], 24),
+            (&[(3, 0, 0)], 24),
+            (&[(MAX_TEXTURE_SIZE + 1, 1, 1)], TILE_REGION_LEN),
+            (&[(1, MAX_TEXTURE_SIZE + 1, 1)], 24),
+            (&[(1, 1, 1)], TILE_REGION_LEN + 4),
+        ] {
+            assert_eq!(
+                images(parts, len),
+                Err(InvalidGpuRasterMsg),
+                "{parts:?} in {len}"
             );
         }
     }

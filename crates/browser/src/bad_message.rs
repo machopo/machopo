@@ -499,8 +499,8 @@ impl BadMessageReason {
                 test: "crates/renderer/src/webgl.rs; crates/viz/src/webgl/contexts.rs",
             },
             Self::GpuRaster => BadMessageGuard::SenderChecked {
-                check: "raster::TileRecorder writes the commands, within the limits of protocol::gpu_raster, and ends a batch long before it is past them; what a broken one wrote isn't sent, and the next batch is the first of another's",
-                test: "crates/raster/src/playback_tests/gpu.rs; crates/viz/src/gpu_raster/tests.rs",
+                check: "raster::TileRecorder writes the commands, within the limits of protocol::gpu_raster, and ends a batch long before it is past them; what a broken one wrote isn't sent, and the next batch begins anew; it numbers each image once, counts its bytes as Viz does and lets go of others before it is past the limit that it was told",
+                test: "crates/raster/src/playback_tests/gpu.rs; crates/raster/src/gpu_images/tests.rs; crates/viz/src/gpu_raster/tests.rs; crates/viz/src/raster_images/tests.rs",
             },
             Self::SecondAudioChannel => BadMessageGuard::SenderChecked {
                 check: "renderer::audio_output::AudioOutput has the way to ask by only until it asked",

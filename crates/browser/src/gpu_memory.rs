@@ -4,6 +4,7 @@
 //! sandbox) doesn't.
 
 use gfx::Size;
+use protocol::gpu_raster::IMAGE_MEMORY_PER_CLIENT;
 use protocol::viz::{
     DEFAULT_TILE_MEMORY_LIMIT, SHARED_IMAGES_PER_CLIENT, SharedImageLimits, VIDEO_MEMORY_PER_CLIENT,
 };
@@ -42,8 +43,9 @@ pub fn tile_memory_limit(screen: Size, physical_memory: Option<u64>) -> u64 {
 /// visible tiles come before another lets its prepainted ones go),
 /// [`VIDEO_MEMORY_PER_CLIENT`] of its videos' pictures besides, whatever
 /// the screen (a picture is as large as its video),
-/// [`SHARED_IMAGES_PER_CLIENT`] images a client process, and half the
-/// machine's `physical_memory` together (none when it isn't known).
+/// [`SHARED_IMAGES_PER_CLIENT`] images a client process, what
+/// [`raster_image_memory_limit`] gives those its tiles are drawn with, and half
+/// the machine's `physical_memory` together (none when it isn't known).
 pub fn shared_image_limits(
     tile_memory_limit: u64,
     physical_memory: Option<u64>,
@@ -52,7 +54,18 @@ pub fn shared_image_limits(
         bytes_per_client: tile_memory_limit.saturating_mul(2),
         video_bytes_per_client: VIDEO_MEMORY_PER_CLIENT,
         images_per_client: SHARED_IMAGES_PER_CLIENT,
+        raster_image_bytes_per_client: raster_image_memory_limit(physical_memory),
         bytes: physical_memory.map_or(u64::MAX, |bytes| bytes / 2),
+    }
+}
+
+/// How much the images that a renderer process's tiles are drawn with may take on
+/// the GPU (Chromium's `ImageDecodeCacheUtils::GetWorkingSetBytesForImageDecode`,
+/// a renderer's): half as much on a machine with less than 4 GB of memory.
+fn raster_image_memory_limit(physical_memory: Option<u64>) -> u64 {
+    match physical_memory {
+        Some(bytes) if bytes < 4 << 30 => IMAGE_MEMORY_PER_CLIENT / 2,
+        _ => IMAGE_MEMORY_PER_CLIENT,
     }
 }
 
@@ -111,9 +124,18 @@ mod tests {
                 bytes_per_client: GIB,
                 video_bytes_per_client: 512 * MIB,
                 images_per_client: SHARED_IMAGES_PER_CLIENT,
+                raster_image_bytes_per_client: 256 * MIB,
                 bytes: 32 * GIB,
             }
         );
+        for (memory, limit) in [
+            (None, 256 * MIB),
+            (Some(4 * GIB), 256 * MIB),
+            (Some(4 * GIB - 1), 128 * MIB),
+        ] {
+            let limits = shared_image_limits(512 * MIB, memory);
+            assert_eq!(limits.raster_image_bytes_per_client, limit, "{memory:?}");
+        }
         assert_eq!(shared_image_limits(512 * MIB, None).bytes, u64::MAX);
         assert_eq!(
             shared_image_limits(u64::MAX, None).bytes_per_client,

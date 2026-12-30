@@ -10,7 +10,7 @@ use std::sync::Arc;
 use crate::bounded::{checked_add, checked_mul, varint_max_len};
 use crate::control_channel::{ChannelLink, SendError, send_over, to_browser};
 use crate::frame_sink_channel::VizChannel;
-use crate::gpu_raster::{GpuRasterClient, GpuRasterMsg};
+use crate::gpu_raster::{GpuRasterClient, GpuRasterMsg, IMAGE_MEMORY_PER_CLIENT};
 use crate::message_name::Named;
 use crate::webgl::WebGlAsk;
 use crate::{BigBuffer, LocalFrameToken, MaxWireLen};
@@ -1076,7 +1076,10 @@ pub struct SharedImageLimits {
     pub video_bytes_per_client: u64,
     /// How many a client process has, videos' among them.
     pub images_per_client: usize,
-    /// The bytes of every client's together.
+    /// The bytes of the images that its tiles are drawn with, where the GPU
+    /// draws them ([`crate::gpu_raster`]): apart from the rest too.
+    pub raster_image_bytes_per_client: u64,
+    /// The bytes of every client's together, those among them.
     pub bytes: u64,
 }
 
@@ -1088,6 +1091,7 @@ impl Default for SharedImageLimits {
             bytes_per_client: DEFAULT_TILE_MEMORY_LIMIT.saturating_mul(2),
             video_bytes_per_client: VIDEO_MEMORY_PER_CLIENT,
             images_per_client: SHARED_IMAGES_PER_CLIENT,
+            raster_image_bytes_per_client: IMAGE_MEMORY_PER_CLIENT,
             bytes: u64::MAX,
         }
     }

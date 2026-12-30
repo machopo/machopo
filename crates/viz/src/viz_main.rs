@@ -29,7 +29,7 @@ use protocol::gpu_channel::{
     self, BufferId, BufferReleased, GpuDebug, GpuInit, GpuOutput, RendererChannel, ToClient, ToGpu,
     to_browser, to_gpu,
 };
-use protocol::gpu_raster::{GpuRasterClient, GpuRasterMsg, InvalidTileBatch};
+use protocol::gpu_raster::{GpuRasterClient, GpuRasterMsg, InvalidGpuRasterMsg};
 use protocol::message_name::Named;
 use protocol::video_decoder::ToVideoDecoder;
 #[cfg(target_os = "macos")]
@@ -486,7 +486,7 @@ impl<P: Platform> Handler<P> for FromRenderer<P> {
             }
             frame_sink_channel::to_gpu::GPU_RASTER => {
                 let msg = message.decode::<GpuRasterMsg>()?;
-                if let Err(InvalidTileBatch) = msg.check() {
+                if let Err(InvalidGpuRasterMsg) = msg.check() {
                     self.refused = Some(FrameSinkBadMessage::GpuRaster);
                     return Err(BadMessage::Rejected);
                 }
@@ -1694,7 +1694,6 @@ mod tests {
         };
         GpuRasterMsg::Draw(protocol::gpu_raster::TileBatch {
             sink: SINK,
-            first: true,
             tiles: protocol::BoundedVec::try_new(vec![tile]).unwrap(),
             words: 0,
             commands: Default::default(),
@@ -1716,7 +1715,10 @@ mod tests {
         let VizMsg::GpuRasterClient(PROCESS, Some(client)) = next(&gpu.viz) else {
             panic!("not the process's end");
         };
-        for told in [GpuRasterClientMsg::On, GpuRasterClientMsg::Off] {
+        for told in [
+            GpuRasterClientMsg::On { image_bytes: 7 },
+            GpuRasterClientMsg::Off,
+        ] {
             client.send(told);
             assert_eq!(next(&heard), Heard::GpuRaster(told));
         }
