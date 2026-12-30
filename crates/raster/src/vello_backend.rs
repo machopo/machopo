@@ -28,7 +28,8 @@ use compositor_paint::{
     PaintShader, PaintStyle, ShaderImage, TileMode, TiledShader,
 };
 use gfx::{
-    Color, FillRule, FontData, ImageData, PathElement, PointF, RRectF, RectF, Size, WeakImageData,
+    Color, FillRule, FontData, ImageData, PathElement, PointF, RRectF, RectF, Size, SizeF,
+    WeakImageData,
 };
 use vello_cpu::filter_effects::{EdgeMode, Filter, FilterGraph, FilterPrimitive};
 use vello_cpu::kurbo::{self, Affine, BezPath, Cap, Join, Point, Rect, Shape, Stroke};
@@ -1230,6 +1231,23 @@ fn scale_of(transform: Affine) -> f64 {
     (a * a + b * b).sqrt().max((c * c + d * d).sqrt())
 }
 
+/// What of `tiled` is seen if it draws nothing past its tile on an axis it
+/// doesn't repeat on, in the space it is in.
+fn decal(tiled: &TiledShader) -> Option<BezPath> {
+    if !tiled.decal || (tiled.repeat_x && tiled.repeat_y) {
+        return None;
+    }
+    const FAR: f64 = 1e7;
+    let t = rect(tiled.tile);
+    let seen = Rect::new(
+        if tiled.repeat_x { -FAR } else { t.x0 },
+        if tiled.repeat_y { -FAR } else { t.y0 },
+        if tiled.repeat_x { FAR } else { t.x1 },
+        if tiled.repeat_y { FAR } else { t.y1 },
+    );
+    Some(affine(&tiled.transform) * seen.to_path(0.1))
+}
+
 fn polygon_path(polygon: &[PointF]) -> BezPath {
     let mut path = BezPath::new();
     if let Some(first) = polygon.first() {
@@ -2153,18 +2171,7 @@ impl<'a, C: Context> Player<'a, C> {
             }
         };
         let mut ink = Ink::new(paint);
-        // Nothing past the tile on an axis it doesn't repeat on.
-        if tiled.decal && (!tiled.repeat_x || !tiled.repeat_y) {
-            const FAR: f64 = 1e7;
-            let t = rect(tiled.tile);
-            let seen = Rect::new(
-                if tiled.repeat_x { -FAR } else { t.x0 },
-                if tiled.repeat_y { -FAR } else { t.y0 },
-                if tiled.repeat_x { FAR } else { t.x1 },
-                if tiled.repeat_y { FAR } else { t.y1 },
-            );
-            ink.decal = Some(local * seen.to_path(0.1));
-        }
+        ink.decal = decal(tiled);
         Some(ink)
     }
 
@@ -2175,6 +2182,19 @@ impl<'a, C: Context> Player<'a, C> {
         fill_rule: Fill,
         flags: &PaintFlags,
     ) {
+        if let Some(PaintShader::Tiled(tiled)) = flags.shader.as_deref()
+            && let ShaderImage::Record { record, size } = &tiled.image
+            && !(tiled.repeat_x || tiled.repeat_y)
+            && matches!(flags.style, PaintStyle::Fill)
+        {
+            let clip = Clip {
+                shape: shape.into(),
+                fill_rule,
+                aliasing_threshold: threshold(flags.anti_alias),
+            };
+            self.draw_record_once(clip, tiled, record, *size, flags);
+            return;
+        }
         let Some(ink) = self.ink(flags) else {
             return;
         };
@@ -2196,6 +2216,37 @@ impl<'a, C: Context> Player<'a, C> {
                 mask: None,
             }),
         });
+    }
+
+    /// `record`, the image of `tiled`, which doesn't repeat, as it is seen in
+    /// `clip`: its shapes, with no picture made of it first (Blink's
+    /// `OptimizeToSingleTileDraw`, then `SVGImage::Draw`). It is most of the
+    /// SVG backgrounds there are.
+    fn draw_record_once(
+        &mut self,
+        clip: Clip<'_>,
+        tiled: &TiledShader,
+        record: &DisplayItemList,
+        size: SizeF,
+        flags: &PaintFlags,
+    ) {
+        if size.width <= 0.0 || size.height <= 0.0 {
+            return;
+        }
+        self.context.push_clip(clip, self.transform);
+        self.within(decal(tiled).as_ref(), |player| {
+            let alpha = f32::from(flags.color.a) / 255.0;
+            let blend = blend_mode(flags.blend_mode);
+            if alpha < 1.0 || blend != peniko::BlendMode::default() {
+                player.save_layer(None, alpha, Some(blend));
+            } else {
+                player.save();
+            }
+            player.transform *= affine(&tiled.transform);
+            player.play_record(record, size, tiled.tile);
+            player.restore();
+        });
+        self.context.pop_clip();
     }
 
     /// `draw`, cut to `clip` (in the current space) if there is one.
@@ -2539,22 +2590,28 @@ impl<'a, C: Context> Player<'a, C> {
                 }
                 self.save();
                 self.push_clip(rect(*dst).to_path(0.1), Fill::NonZero, true);
-                self.transform = self.transform
-                    * Affine::translate((f64::from(dst.x), f64::from(dst.y)))
-                    * Affine::scale_non_uniform(
-                        f64::from(dst.width) / f64::from(size.width),
-                        f64::from(dst.height) / f64::from(size.height),
-                    );
-                let base = std::mem::replace(&mut self.base, self.transform);
-                let depth = self.saves.len();
-                self.play(record.ops());
-                while self.saves.len() > depth {
-                    self.restore();
-                }
-                self.base = base;
+                self.play_record(record, *size, *dst);
                 self.restore();
             }
         }
+    }
+
+    /// Plays `record`, whose space is `size` large, scaled into `dst`. The
+    /// matrix is left as it was in it.
+    fn play_record(&mut self, record: &DisplayItemList, size: SizeF, dst: RectF) {
+        self.transform = self.transform
+            * Affine::translate((f64::from(dst.x), f64::from(dst.y)))
+            * Affine::scale_non_uniform(
+                f64::from(dst.width) / f64::from(size.width),
+                f64::from(dst.height) / f64::from(size.height),
+            );
+        let base = std::mem::replace(&mut self.base, self.transform);
+        let depth = self.saves.len();
+        self.play(record.ops());
+        while self.saves.len() > depth {
+            self.restore();
+        }
+        self.base = base;
     }
 
     fn save_layer(&mut self, bounds: Option<RectF>, alpha: f32, blend: Option<peniko::BlendMode>) {

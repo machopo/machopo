@@ -483,6 +483,10 @@
 - `texture_paint` 說 CPU 畫好的 tile 不透明：底是透明的，蓋上去和直接複製一樣。
 - 說圖片一定不透明時看不出：Vello 只在有 depth 的 pass 用到它，經過兩半的畫法沒有。
 
+**只出現一次的 SVG 背景（`raster` 的 `draw_record_once`）**
+
+- 不看圖片的大小是不是 0 看不出：縮放變成無限大，Vello 什麼都不畫。留著是不想把無限大的數字交給它。
+
 **只重畫 tile 有變的部分（`compositor` 的 `prepare_tiles`）**
 
 - tile 看指令就知道是單色時，不放掉變之前的那張（把 `Tile::is_now` 換成只設 `draw_info`）看不出：分記憶體的那一步（`assign_tile_memory`）已經放掉了，不是只畫一部分的都不留。

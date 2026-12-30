@@ -494,6 +494,29 @@ machopo 用 CPU 畫時的 `MAX_SHARED_IMAGE_BYTES` 和給 renderer 的 region �
 
 renderer 那一側三種螢幕都是 0.14 到 0.17，和 tile 多大無關。GPU process 那一側每次差很多（0.13 到 0.41），2560×1600 四次的合計是 0.27、0.57、0.28、0.48。CPU 那一欄比上面的表高，是同一天裡機器的狀態不同；三欄是交錯跑的，可以互相比。
 
+## 重複的圖案
+
+2026-12-30 讀各家現在的原始碼：
+
+| | 只出現一次的 SVG 背景 | 重複的 |
+| --- | --- | --- |
+| Chromium | 直接畫（`OptimizeToSingleTileDraw` 之後的 `DrawImage`） | 錄成一段 `PaintRecord` 的 shader。Skia 的 Ganesh 把一塊畫在 GPU 的 texture 上，照內容和大小留著；Graphite 也畫在 texture 上，每次用到都重畫，沒有留 |
+| WebKit | 直接畫（`SVGImage::drawImage`） | 畫進一張 `ImageBuffer`，那一頁用 GPU 畫時它也在 GPU 上。漸層的留著，SVG 的每次重畫 |
+| Firefox | CPU 畫好整張，留在 `SurfaceCache` | SVG 同左，GPU 只管貼。漸層重複超過 16 次而且一塊不大時，在 GPU 上畫一塊再貼；不然重複幾次就畫幾次（`prepare_repeatable_quad`） |
+
+錄下來的 8 個網站（2560×1600，換成 GPU 畫之後的 tile）裡，因為圖案留給 CPU 的：
+
+| | tile | 留給 CPU 的 | 是什麼 |
+| --- | --- | --- | --- |
+| Hacker News | 318 | 273（85%） | 20×20 的 SVG，只出現一次 |
+| CNN | 887 | 278（31%） | 672×378、64×64、32×32 的 SVG，只出現一次 |
+| Wikipedia | 739 | 212（28%） | 20×20 到 42×18 的 SVG，只出現一次 |
+| Stripe | 926 | 6 | 20×20 的 SVG，一塊 tile 裡重複兩千多次 |
+| MDN | 763 | 3 | 79×44 的 SVG，只出現一次 |
+| GitHub、Apple、YouTube | 1,389 | 0 | |
+
+漸層的背景很多，但在這 8 個網站上都只出現一次，那種本來就直接畫。
+
 ## 參考資料
 
 - [Chromium 的 OOP-R 設計簡報](https://docs.google.com/presentation/d/1eOjb7CIbXAj3AXGjgWC_RnEY-qUe5ZMc8jfFXE-WPoE/htmlpresent)

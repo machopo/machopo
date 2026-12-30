@@ -1811,6 +1811,234 @@ fn a_part_of_an_image_tiles() {
     }
 }
 
+/// An SVG background's image, 10 by 10: a square and one over a part of it,
+/// which goes on past the image's edge.
+fn two_squares() -> ShaderImage {
+    let square = |x, y, w, color| filled(RectF::new(x, y, w, w), color, BlendMode::SrcOver);
+    let mut record = DisplayItemList::record();
+    for op in [
+        square(1.0, 1.0, 5.0, Color::rgb(255, 0, 0)),
+        square(3.0, 3.0, 12.0, Color::rgb(0, 0, 255)),
+    ] {
+        record.push(op, None);
+    }
+    record.finalize();
+    ShaderImage::Record {
+        record: Arc::new(record),
+        size: gfx::SizeF::new(10.0, 10.0),
+    }
+}
+
+/// What draws `tiled`'s image once into its tile, without a shader.
+fn as_a_record(tiled: &TiledShader) -> PaintOp {
+    let ShaderImage::Record { record, size } = &tiled.image else {
+        panic!("not a record");
+    };
+    PaintOp::DrawRecord {
+        record: record.clone(),
+        size: *size,
+        dst: tiled.tile,
+    }
+}
+
+/// A record that doesn't repeat is drawn as it is without a shader, to the
+/// pixel, wherever its tile is: no picture of it is made first, which would
+/// blur what isn't at whole pixels.
+#[test]
+fn a_record_that_shows_once_is_drawn_as_its_shapes() {
+    let tiled = TiledShader {
+        image: two_squares(),
+        ..image_shader(
+            RectF::new(3.3, 2.6, 21.0, 17.0),
+            gfx::SizeF::new(0.0, 0.0),
+            false,
+        )
+    };
+    let moved = TiledShader {
+        transform: Affine::translate(4.0, 3.0),
+        ..tiled.clone()
+    };
+    let record = as_a_record(&tiled);
+    let draw = |shader: TiledShader| PaintOp::DrawRect {
+        // Larger than its tile, which cuts it.
+        rect: RectF::new(0.0, 0.0, 40.0, 40.0),
+        flags: PaintFlags::shader(TiledShader {
+            decal: true,
+            ..shader
+        }),
+    };
+    let once = play(vec![draw(tiled)], 40.0, 40.0);
+    assert_eq!(once.pixels, play(vec![record.clone()], 40.0, 40.0).pixels);
+    let there = PaintOp::Translate { dx: 4.0, dy: 3.0 };
+    let there = play(vec![there, record], 40.0, 40.0);
+    assert_eq!(play(vec![draw(moved)], 40.0, 40.0).pixels, there.pixels);
+}
+
+/// Such a record is cut to the shape that is filled, and to its tile if that
+/// is a decal; its shapes are put on what is there together, by the fill's
+/// alpha and blend mode.
+#[test]
+fn a_record_that_shows_once_is_filled_as_a_shader_is() {
+    let (white, red, blue) = ([255; 4], [255, 0, 0, 255], [0, 0, 255, 255]);
+    let tile = RectF::new(10.0, 10.0, 20.0, 20.0);
+    let tiled = |decal| TiledShader {
+        image: two_squares(),
+        decal,
+        ..image_shader(tile, gfx::SizeF::new(0.0, 0.0), false)
+    };
+    let fill = |flags: PaintFlags| PaintOp::DrawRRect {
+        rrect: gfx::RRectF::uniform(RectF::new(12.0, 12.0, 26.0, 26.0), 6.0),
+        flags,
+    };
+    let bmp = play(vec![fill(PaintFlags::shader(tiled(true)))], 40.0, 40.0);
+    for ((x, y), color) in [
+        // Off the rounded corner, in the squares, and past the tile, which
+        // the blue one goes on past.
+        ((12, 12), white),
+        ((18, 14), red),
+        ((20, 20), blue),
+        ((29, 29), blue),
+        ((31, 25), white),
+        ((25, 31), white),
+    ] {
+        assert_eq!(bmp.pixel(x, y), color, "{x}, {y}");
+    }
+
+    let with = |alpha, blend_mode| {
+        let flags = PaintFlags {
+            color: Color::rgba(0, 0, 0, alpha),
+            blend_mode,
+            ..PaintFlags::shader(tiled(true))
+        };
+        let below = filled(
+            RectF::new(0.0, 0.0, 40.0, 40.0),
+            Color::rgb(0, 255, 255),
+            BlendMode::SrcOver,
+        );
+        play(vec![below, fill(flags)], 40.0, 40.0)
+    };
+    // Half of the blue square alone, though the red one is below it.
+    let half = with(128, BlendMode::SrcOver);
+    assert!(
+        close(half.pixel(20, 20), [0, 127, 255, 255]),
+        "{:?}",
+        half.pixel(20, 20)
+    );
+    assert!(
+        close(half.pixel(18, 14), [128, 127, 127, 255]),
+        "{:?}",
+        half.pixel(18, 14)
+    );
+    let multiplied = with(255, BlendMode::Multiply);
+    assert!(close(multiplied.pixel(18, 14), [0, 0, 0, 255]));
+    assert!(close(multiplied.pixel(20, 20), [0, 0, 255, 255]));
+    assert!(close(multiplied.pixel(35, 35), [0, 255, 255, 255]));
+}
+
+/// What a record does to the matrix and the clip stays in it, however it is
+/// drawn, and a matrix it sets is of its own space.
+#[test]
+fn a_records_state_stays_in_it() {
+    let square = |color| filled(RectF::new(0.0, 0.0, 4.0, 4.0), color, BlendMode::SrcOver);
+    let mut record = DisplayItemList::record();
+    for op in [
+        PaintOp::Translate { dx: 1.0, dy: 1.0 },
+        // Neither of these is restored.
+        PaintOp::Save,
+        PaintOp::ClipRect {
+            rect: RectF::new(0.0, 0.0, 6.0, 6.0),
+            anti_alias: false,
+        },
+        PaintOp::SetMatrix {
+            transform: Affine::translate(2.0, 2.0),
+        },
+        square(Color::rgb(255, 0, 0)),
+    ] {
+        record.push(op, None);
+    }
+    record.finalize();
+    let tiled = TiledShader {
+        image: ShaderImage::Record {
+            record: Arc::new(record),
+            size: gfx::SizeF::new(10.0, 10.0),
+        },
+        ..image_shader(
+            RectF::new(10.0, 10.0, 20.0, 20.0),
+            gfx::SizeF::new(0.0, 0.0),
+            false,
+        )
+    };
+    let shaded = PaintOp::DrawRect {
+        rect: tiled.tile,
+        flags: PaintFlags::shader(tiled.clone()),
+    };
+    for drawn in [as_a_record(&tiled), shaded] {
+        // In a matrix of the page's own, which `SetMatrix` sets as well.
+        let after = PaintOp::SetMatrix {
+            transform: Affine::translate(30.0, 0.0),
+        };
+        let blue = Color::rgb(0, 0, 255);
+        let ops = vec![drawn, square(blue), after, square(blue)];
+        let bmp = play(ops, 40.0, 40.0);
+        let (red, blue) = ([255, 0, 0, 255], [0, 0, 255, 255]);
+        for ((x, y), color) in [
+            // Twice as large: from 2 to 6 of the record's 10, after its tile's
+            // corner.
+            ((14, 14), red),
+            ((21, 21), red),
+            ((13, 13), [255; 4]),
+            ((22, 22), [255; 4]),
+            ((0, 0), blue),
+            ((3, 3), blue),
+            ((4, 4), [255; 4]),
+            ((30, 0), blue),
+            ((33, 3), blue),
+        ] {
+            assert_eq!(bmp.pixel(x, y), color, "{x}, {y}");
+        }
+    }
+}
+
+/// A line drawn with a record is a line of it, not all that is in it.
+#[test]
+fn a_record_that_shows_once_is_stroked_too() {
+    let tile = RectF::new(0.0, 0.0, 40.0, 40.0);
+    let tiled = TiledShader {
+        image: two_squares(),
+        ..image_shader(tile, gfx::SizeF::new(0.0, 0.0), false)
+    };
+    let stroke = PaintOp::DrawRect {
+        rect: RectF::new(8.0, 8.0, 24.0, 24.0),
+        flags: PaintFlags {
+            style: compositor_paint::PaintStyle::Stroke { width: 4.0 },
+            ..PaintFlags::shader(tiled)
+        },
+    };
+    let bmp = play(vec![stroke], 40.0, 40.0);
+    assert_eq!(bmp.pixel(8, 8), [255, 0, 0, 255]);
+    assert_eq!(bmp.pixel(31, 31), [0, 0, 255, 255]);
+    assert_eq!(bmp.pixel(20, 20), [255; 4]);
+}
+
+/// An empty image draws nothing.
+#[test]
+fn a_record_of_no_size_shows_nothing() {
+    let ShaderImage::Record { record, .. } = two_squares() else {
+        panic!("a record");
+    };
+    let image = ShaderImage::Record {
+        record,
+        size: gfx::SizeF::new(0.0, 10.0),
+    };
+    let tile = RectF::new(0.0, 0.0, 10.0, 10.0);
+    let tiled = TiledShader {
+        image,
+        ..image_shader(tile, gfx::SizeF::new(0.0, 0.0), false)
+    };
+    let bmp = fill_with(tiled, tile, Size::new(10, 10));
+    assert!(bmp.pixels.iter().all(|&byte| byte == 255));
+}
+
 #[test]
 fn a_gradient_covers_the_plane_through_its_transform() {
     let linear = GradientShaderKind::Linear {
@@ -2200,6 +2428,14 @@ fn one_of_everything() -> Vec<PaintOp> {
             },
             false,
         )
+        .into(),
+    );
+
+    shaders.push(
+        TiledShader {
+            repeat_x: false,
+            ..tiled(two_squares(), true)
+        }
         .into(),
     );
 
@@ -3733,12 +3969,25 @@ fn a_playback_tells_what_only_a_cpu_draws() {
     assert_eq!(cpu_only(vec![red(), picture()]), none);
     let pattern = |gap: f32| image_shader(tile, gfx::SizeF::new(gap, gap), true);
     assert_eq!(cpu_only(vec![shaded(pattern(0.0).into())]), none);
+    let record = |repeat| TiledShader {
+        image: two_squares(),
+        ..image_shader(tile, gfx::SizeF::new(0.0, 0.0), repeat)
+    };
+    assert_eq!(cpu_only(vec![shaded(record(false).into())]), none);
 
     let patterns = CpuOnly {
         patterns: true,
         ..none
     };
     assert_eq!(cpu_only(vec![shaded(pattern(2.0).into())]), patterns);
+    for (repeat_x, repeat_y) in [(true, true), (true, false), (false, true)] {
+        let repeated = TiledShader {
+            repeat_x,
+            repeat_y,
+            ..record(false)
+        };
+        assert_eq!(cpu_only(vec![shaded(repeated.into())]), patterns);
+    }
 
     // A blend mode that takes away what is there: on a draw, not on a layer.
     let blend_modes = CpuOnly {
