@@ -125,7 +125,8 @@ fn what_is_bound_is_told() {
     );
     page.does("[gl.getError(), gl.getError()].join()", "1282,1280", &[]);
     page.does(
-        "[gl.isTexture(t), gl.isTexture(gl.createTexture()), gl.isTexture(null), gl.isFramebuffer(f),
+        "var unbound = gl.createTexture();
+         [gl.isTexture(t), gl.isTexture(unbound), gl.isTexture(null), gl.isFramebuffer(f),
           gl.isFramebuffer(null), gl.isRenderbuffer(r), gl.isRenderbuffer(null)].join()",
         "true,false,false,true,false,true,false",
         &["CreateTexture { texture: TextureId(6) }"],

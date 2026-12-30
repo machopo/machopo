@@ -583,7 +583,8 @@ impl Page {
         (shown, self.told())
     }
 
-    /// `source`'s value, and what it has the GPU process do.
+    /// `source`'s value, and what it has the GPU process do. That is also to delete what a GC
+    /// finds, whenever one runs: the page is to keep, in a `var`, all that it made before.
     #[track_caller]
     fn does(&mut self, source: &str, value: &str, told: &[&str]) {
         self.told();
@@ -1051,7 +1052,7 @@ fn a_frame_shows_what_was_drawn_since_the_last() {
         assert_eq!(page.frame(), nothing, "{source}");
     }
     for source in [
-        "gl.clearColor(1, 1, 1, 1); gl.viewport(0, 0, 1, 1); gl.createBuffer(); gl.flush()",
+        "gl.clearColor(1, 1, 1, 1); gl.viewport(0, 0, 1, 1); var b = gl.createBuffer(); gl.flush()",
         "c.height = 151",
     ] {
         page.eval(source);

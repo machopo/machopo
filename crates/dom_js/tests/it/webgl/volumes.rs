@@ -19,7 +19,9 @@ fn page() -> Page {
          });
          var off = new OffscreenCanvas(1, 2); off.getContext('2d');
          var bitmap = off.transferToImageBitmap();
-         var unpack = buffer => gl.bindBuffer(gl.PIXEL_UNPACK_BUFFER, buffer);
+         var were = [], unpack = buffer => {
+             were.push(buffer); gl.bindBuffer(gl.PIXEL_UNPACK_BUFFER, buffer);
+         };
          var gone = () => {
              const its = bytes.slice(); structuredClone(its, { transfer: [its.buffer] }); return its;
          };

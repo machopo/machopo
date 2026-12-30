@@ -9,7 +9,9 @@ window size=800x1000
 navigate about:demo
 wait-loaded
 scroll-to #spinner
-wait-text #spin-note "Turned 2 times."
+# Two turns: it has turned some number of times by the time the page is loaded.
+wait-change #spin-note
+wait-change #spin-note
 screenshot spinner
 click #spin-pause
 wait-text #spin-hold "Held still while paused."

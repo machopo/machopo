@@ -379,7 +379,7 @@ fn vertex_arrays() {
         "true,true",
         &["BindVertexArray { array: Some(VertexArrayId(1)) }"],
     );
-    let said = page.eval("x.bindVertexArrayOES(gl.createBuffer())");
+    let said = page.eval("var b = gl.createBuffer(); x.bindVertexArrayOES(b)");
     assert!(
         said.contains("is not of type 'WebGLVertexArrayObjectOES'"),
         "{said}"

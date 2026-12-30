@@ -327,7 +327,10 @@ fn the_buffers_that_uniforms_are_read_from() {
         "true",
         &[],
     );
-    page.eval("gl.bindBufferBase(gl.UNIFORM_BUFFER, 0, other); gl.deleteBuffer(other)");
+    page.eval(
+        "var was = gl.getIndexedParameter(gl.UNIFORM_BUFFER_BINDING, 0);
+         gl.bindBufferBase(gl.UNIFORM_BUFFER, 0, other); gl.deleteBuffer(other)",
+    );
     page.does("bound()", ",,one,", &[]);
 }
 

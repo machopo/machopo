@@ -539,7 +539,10 @@ for (const html of [style, link, style, style, link, link])
     });
     let loads = ["load 6"; 6].join(" / ");
     assert_eq!(report, format!("{loads} / 9px 1px 7px 7px 7px 7px / 2"));
-    assert_eq!(asked(&server), ["/a.css", "/go", "/b.css"]);
+    // The first two are on connections of their own: either may come first.
+    let mut asked = asked(&server);
+    asked[..2].sort();
+    assert_eq!(asked, ["/a.css", "/go", "/b.css"]);
 }
 
 /// One that waits for a sheet asked for before blocks as it would by

@@ -15,7 +15,7 @@ use super::Page;
 fn page() -> Page {
     let mut page = Page::with_context();
     page.eval(
-        "gl.bindTexture(gl.TEXTURE_2D, gl.createTexture());
+        "var t = gl.createTexture(); gl.bindTexture(gl.TEXTURE_2D, t);
          var image = source => {
              gl.texImage2D(gl.TEXTURE_2D, 1, gl.RGB, gl.RGBA, gl.UNSIGNED_BYTE, source);
              return gl.getError();
