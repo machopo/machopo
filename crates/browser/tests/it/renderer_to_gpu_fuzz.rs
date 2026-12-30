@@ -853,7 +853,8 @@ fn made_messages_have_webgl_contexts_made() {
 fn made_messages_have_tiles_drawn() {
     let mut taken = 0;
     let mut refused = HashSet::new();
-    for seed in 0..1000 {
+    // Few of so many parts are all right.
+    for seed in 0..10_000 {
         let mut input = step(2, &[]);
         input.extend(step(3, &[]));
         for n in 0..4 {
