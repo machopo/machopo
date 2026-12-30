@@ -46,6 +46,29 @@ fn size_containment() {
     assert_eq!(laid.rect("l").size(), SizeF::new(30.0, 20.0));
 }
 
+/// What `min-content` and the like are of a contained box: nothing, or its
+/// `contain-intrinsic-size`, whatever size of its own it has.
+#[test]
+fn size_containments_content_sizes() {
+    let laid = lay_out(&format!(
+        "{AHEM}<style>div {{ min-width: min-content; min-height: min-content; width: 5px; height: 1px }}</style>
+         <div id=a style='contain: size'>XX XX</div>
+         <div id=b style='contain: inline-size'>XX XX</div>
+         <div id=c style='contain: size; contain-intrinsic-size: 30px 40px'>XX XX</div>
+         <div id=d style='contain: size; display: grid; contain-intrinsic-size: 30px 40px'>XX XX</div>
+         <div id=e style='contain: size; display: grid; grid: 15px / 25px'>XX XX</div>
+         <div id=f>XX XX</div>
+         <div id=g style='contain: size'><p style='width: 40px; height: 20px'></p></div>"
+    ));
+    assert_eq!(laid.rect("a").size(), SizeF::new(5.0, 1.0));
+    assert_eq!(laid.rect("b").size(), SizeF::new(5.0, 40.0));
+    assert_eq!(laid.rect("c").size(), SizeF::new(30.0, 40.0));
+    assert_eq!(laid.rect("d").size(), SizeF::new(30.0, 40.0));
+    assert_eq!(laid.rect("e").size(), SizeF::new(25.0, 15.0));
+    assert_eq!(laid.rect("f").size(), SizeF::new(40.0, 40.0));
+    assert_eq!(laid.rect("g").size(), SizeF::new(5.0, 1.0));
+}
+
 /// Layout containment: the box has no baseline, so an inline-block's is
 /// its bottom margin edge, and one around it takes its baseline from the
 /// line before; it holds its floats (an independent formatting context).

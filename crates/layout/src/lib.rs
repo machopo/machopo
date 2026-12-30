@@ -2879,7 +2879,9 @@ trait LayoutOps: LayoutDriver + Sized {
                 )
             };
             let calc = |handle, basis| self.resolve_calc_value(handle, basis);
-            if size_h.maybe_resolve(parent, calc).is_none() {
+            if inputs.sizing_mode == SizingMode::ContentSize
+                || size_h.maybe_resolve(parent, calc).is_none()
+            {
                 let (min_h, max_h) = if inputs.sizing_mode == SizingMode::InherentSize {
                     (
                         min_h.maybe_resolve(parent, calc),
@@ -2957,7 +2959,11 @@ trait LayoutOps: LayoutDriver + Sized {
                 )
             };
             let calc = |handle, basis| self.resolve_calc_value(handle, basis);
-            if size_w.maybe_resolve(parent, calc).is_none() {
+            // Measured for its content's sake (`min-width: min-content`, a flex
+            // item's least width), its own sizes don't count.
+            if inputs.sizing_mode == SizingMode::ContentSize
+                || size_w.maybe_resolve(parent, calc).is_none()
+            {
                 let (min_w, max_w) = if inputs.sizing_mode == SizingMode::InherentSize {
                     (
                         min_w.maybe_resolve(parent, calc),
