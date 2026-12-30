@@ -165,9 +165,10 @@ Options:
   --gpu-raster off|gpu|any
                       What the GPU process draws of the pages: only the
                       window, from what the pages' own processes drew on
-                      the CPU, which is the default; the shapes and text
-                      in them too, on a GPU; or also on a driver that
-                      draws on the CPU, for tests.
+                      the CPU; what is in them too, on a GPU, which is the
+                      default (where there is none, the CPU draws them);
+                      or also on a driver that draws on the CPU, for
+                      tests.
   --no-sandbox        A renderer process isn't put in the operating
                       system's sandbox, nor the GPU process, as
                       Chromium's switch: a page that takes over its
@@ -472,7 +473,7 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Command, String>
     let mut gpu_preferences = GpuPreferences {
         decodes_videos: true,
         webgl: WebGlDrivers::Gpu,
-        gpu_raster: GpuRasterDrivers::Off,
+        gpu_raster: GpuRasterDrivers::Gpu,
     };
     let mut allow_third_party_modules = false;
     let mut remote_debugging_port = None;
@@ -1641,8 +1642,8 @@ mod tests {
     }
 
     #[test]
-    fn a_gpu_draws_the_pages_tiles_if_told_to() {
-        assert_eq!(run(&[]).gpu_preferences.gpu_raster, GpuRasterDrivers::Off);
+    fn a_gpu_draws_the_pages_tiles_unless_told_not_to() {
+        assert_eq!(run(&[]).gpu_preferences.gpu_raster, GpuRasterDrivers::Gpu);
         for (value, drivers) in [
             ("off", GpuRasterDrivers::Off),
             ("gpu", GpuRasterDrivers::Gpu),
@@ -1654,6 +1655,15 @@ mod tests {
             assert_eq!(piped.gpu_preferences.gpu_raster, drivers);
             assert_eq!(piped.gpu_preferences.webgl, WebGlDrivers::Gpu);
         }
+        // As the tests that look at what is drawn say it, and one of them that has the
+        // GPU draw after all.
+        let told_not_to = run(&[shell::NO_GPU_RASTER]);
+        assert_eq!(
+            told_not_to.gpu_preferences.gpu_raster,
+            GpuRasterDrivers::Off
+        );
+        let after_all = run(&[shell::NO_GPU_RASTER, "--gpu-raster=any"]);
+        assert_eq!(after_all.gpu_preferences.gpu_raster, GpuRasterDrivers::Any);
         assert!(parse(&["--gpu-raster", "on"]).is_err());
         assert!(parse(&["--gpu-raster"]).is_err());
         assert!(help().contains("--gpu-raster off|gpu|any"));

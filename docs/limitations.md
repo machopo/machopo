@@ -374,7 +374,7 @@
 - 選取：文字控制項與一般頁面（含跨 Shadow Boundary 與 `contenteditable`）皆支援滑鼠點擊定位、拖曳選取、Shift+點延伸、雙擊選詞（跨相鄰 inline）與三擊選行／選段，並支援 50 ms 拖曳自動捲動與同分頁跨行程單一活躍選取。顏色沒有 `::selection` 規則時，Linux 和 macOS 都用 Chrome 152 在 Linux 上的（`rgba(0, 65, 198, 0.8)` 和白色，page 沒有 focus 時灰底）：macOS 的 Chrome 照系統的強調色，Windows 的 machopo 讀系統的 `Highlight`，沒有 focus 時的灰色三個平台都一樣（Windows 的 Chrome 照系統的）。SVG 的文字不畫成被選到；選到的圖片不疊上選取的顏色（Chrome 疊上半透明的選取底色）；highlight 的 `fill`、`stroke`、`stroke-width` 不用。字照 glyph 的位置裁開，連字跨過選取的邊界時從中間切開（Chrome 一樣）。
 - 游標：畫在有 focus 的文字欄位（text、search、url、tel、password、email、number 和 `<textarea>`；日期時間那幾種打不進字，也沒有游標，Chrome 有）和 editing host 裡收合的選取上（同行程子 `<iframe>` 內亦照常收集繪製），只在 page 有 focus、它的 frame 是 focused frame 時（顯示 placeholder 時照樣在開頭以欄位的 `caret-color` 繪製游標）。閃爍的間隔 Windows 讀系統的（`CursorBlinkRate`），Linux 和 macOS 一律 500 ms：Chrome 在 Linux 上讀 GTK 的 `gtk-cursor-blink-time`（預設 1200 ms 一個週期，所以亮暗各 600 ms，關掉時不閃），macOS 讀 NSUserDefaults 的 `NSTextInsertionPointBlinkPeriodOn`、`Off` 和輔助使用的「不閃爍的插入點」，之後照它們讀。游標的位置照 DOM 的位置，Chrome 會先調整到看得見、能放游標的位置（canonical position）：例如落在 `visibility: hidden` 的文字裡的游標，Chrome 畫在它前面，machopo 畫在那個 offset。空的 block editing host 具單行最小高度（對應 Blink 的 `HasLineIfEmpty`），但 editing host 內部的空子區塊（無 `<br>` 的 `<p></p>`／`<div></div>`）不額外撐高。沒有 `caret-shape`、`caret-animation` 和 `caret` shorthand（Chrome 152 有前兩個）。
 - 合成粗體：測試字型的 Lato 只放了 Medium，`bold` 由 raster 合成（把外框線往外推，glifo 的做法），和真正的 Bold 字重不同、也和 Skia 合成的粗細略有不同。合成的條件是 `font-synthesis-weight` 是 `auto`、要求的字重到 600、字型不到 600、沒有 `wght` 軸（`text` 的 `needs_synthetic_bold`），和 Blink 的 fallback 字型、Firefox 一樣；Blink 在 Linux 和 Windows 上的一般路徑（fontique 也是）要求的字重要比字型重 200 以上，所以在那裡 Medium 字型的 `bold` 不加粗，machopo 會加粗；Blink 在 macOS 上從 501 起就合成，machopo 的 501 到 599 不合成。
-- raster 用 vello_cpu，它缺的和 Skia 不同的地方每一項列在 `docs/render-gaps.md`；看得到、讀得到的：
+- raster 用 Vello，它缺的和 Skia 不同的地方每一項列在 `docs/render-gaps.md`；看得到、讀得到的：
   - 文字比 Chrome 細、淡（沒有 gamma 和對比的調整），深色背景上的淺色字最明顯；大面積、顏色相近的漸層可能有色帶（沒有 dithering）。
   - `drop-shadow()` 和 canvas 的陰影（`shadowOffsetX`、`shadowOffsetY`）離原來的東西超過 2,048 個 device pixel 時不畫。
   - 線寬遠大於線段長度的 bevel 接合，內側多畫一塊。
@@ -385,11 +385,12 @@
 - script 每個 frame 捲使用者捲不動的容器時，容器所在的 stacking context 每次重走，盒子照舊從上次拿 item（Blink 也重畫它）；裡面整個看得到的 stacking context 也重走，Blink 沿用整個畫完的（`kFullyPainted`）。
 - 比 1 個 device pixel 還薄的背景（例如 `height: 0.25px`）對齊之後可能變成 0，整個不見；Chrome 至少畫 1 個 device pixel。
 - border 寬度只在 paint 時取整到 device pixel，layout 照舊用沒取整的寬度（Blink 在 style 時就取整）：border 和裡面的東西之間可能差不到 1 個 device px（layout 不知道 device scale factor）。
-- tile 的 raster 是同步的，預設在 compositor thread 上一個一個畫：raster 慢的頁面（tile 多的，改大小時）frame 變長（Chrome 先畫已經好的 tile，沒好的畫 checkerboard）。`--num-raster-threads N` 讓它平行，但每條 thread 畫一個 tile 的時間比一條時長（節能核心、和其他 thread 搶核心），頁面跑的時候多用 CPU 和記憶體，所以預設不開；開了之後每個分頁一組 thread。上傳到 GPU 也在畫 tile 的那條 thread 上一個一個做（每個 tile 把像素複製進一張 texture，有同樣大小、沒人用的就重用；一輪的 tile 都上傳完才送一次 queue），headless 和視窗都一樣。
-- `--gpu-raster`（GPU process 幫網頁的 tile 上色）預設關著，還沒做完：
+- tile 的 raster 是同步的，在 compositor thread 上一個一個畫（Chrome 先畫已經好的 tile，沒好的畫 checkerboard）。有顯示卡時這裡只算形狀，平常很短，但還是有會讓 frame 變長的：很複雜的畫面，和網頁更新時看得到的 tile 裡還沒解碼完的圖片（tile 要等它；捲動本身不等，先跳過）。沒有顯示卡、整個由 CPU 畫時，tile 多的頁面改大小時也會。那時 `--num-raster-threads N` 讓它平行，但每條 thread 畫一個 tile 的時間比一條時長（節能核心、和其他 thread 搶核心），頁面跑的時候多用 CPU 和記憶體，所以預設不開；開了之後每個分頁一組 thread。
+- 網頁的 tile 由 GPU process 上色時（`--gpu-raster`，有顯示卡時的預設）：
   - 自己就超過一批上限的 tile（命令、圖片的記憶體，或不同的圖案有一百多種）由 CPU 畫，再當成圖片送過去，所以一頁裡兩種畫法可能混在一起，模糊和漸層的顏色差一點（最多 3 階）。
   - 剛解碼好的圖片換上時，那個 tile 整塊重畫，不是只畫圖片的那一塊（Chromium 把它當成那裡變了）。
-  - 只在 Linux 上跑過（AMD 的 Mesa 和 lavapipe）。
+  - GPU 的記憶體用得比 CPU 畫時多：圖片留在上面，tile 也比較大。
+  - Windows 上每次啟動都要編約半秒的 shader，編好之前由 CPU 畫：wgpu 沒有 `dxcompiler.dll` 時用系統內建的 FXC，編得慢，GPU process 在 sandbox 裡也用不到驅動存在硬碟上的快取（Linux 也用不到，但只要約 50 ms；macOS 的快取用得到）。
   - GPU process 裡每個 renderer 的字的快取（最多 16 MiB）和疊圖層用的 texture（一張最大 4096×2048，最多 8 張，用到多大就長到多大，不縮，到整份放掉為止）不算進 shared image 的上限。
 
 ## Compositor、layer 和 input

@@ -22,6 +22,7 @@ fn driver_with(args: &[&str]) -> SocketAddr {
     let mut binary_args = vec![
         "--test-fonts".to_owned(),
         shell::DISABLE_ACCELERATED_VIDEO_DECODE_SWITCH.to_owned(),
+        shell::NO_GPU_RASTER.to_owned(),
     ];
     binary_args
         .extend(crate::automation_pipe::gpu_process_unless_said(true, args).map(str::to_owned));

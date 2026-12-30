@@ -40,11 +40,14 @@ def machopo_args(ca_cert_path):
     user has acted on the page, as in Chrome's runs: tests play it with none.
     Videos are decoded on the CPU, whatever GPU the machine has: a run has many
     at once, and a driver that fails may take other programs down with it.
-    WebGL is there without a GPU, too, drawn on the CPU."""
+    WebGL is there without a GPU, too, drawn on the CPU. The pages are drawn on
+    the CPU, too: no two GPUs draw quite the same, and a screenshot may be taken
+    before the GPU has taken over from the CPU."""
     args = [
         "--test-fonts",
         "--hide-scrollbars",
         "--disable-accelerated-video-decode",
+        "--gpu-raster=off",
         "--webgl=any",
         "--autoplay-policy=no-user-gesture-required",
         "--host-resolver-rules",

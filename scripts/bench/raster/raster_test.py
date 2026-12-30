@@ -428,7 +428,8 @@ class RunTests(unittest.TestCase):
                 mock.patch.object(raster, "SCROLL_STEPS", 4), mock.patch.object(raster, "RESIZE_STEPS", 2):
             path = Path(folder) / "tall.html"
             path.write_text(page, encoding="utf-8")
-            run = raster.run_page(self.binary, path.as_uri(), Path(folder), "tall", False, 2.0)
+            # Its tiles drawn here, or no pixels would go to the GPU process.
+            run = raster.run_page(self.binary, path.as_uri(), Path(folder), "tall", False, 2.0, gpu_raster="off")
             # Its threads are in a trace of its own, as the GPU process's,
             # read with the browser's.
             self.assertEqual(len(raster.child_traces(run["trace"])), 2)

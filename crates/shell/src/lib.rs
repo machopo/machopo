@@ -201,6 +201,11 @@ pub fn parse_webgl(value: &str) -> Result<WebGlDrivers, String> {
 /// By what the pages' tiles are drawn, [`parse_gpu_raster`]'s to read.
 pub const GPU_RASTER_SWITCH: &str = "--gpu-raster";
 
+/// [`GPU_RASTER_SWITCH`] as tests that look at what is drawn give it: no two GPUs
+/// draw quite the same, nor does one as the CPU does, and the CPU draws the pages
+/// till the GPU's shaders are compiled.
+pub const NO_GPU_RASTER: &str = "--gpu-raster=off";
+
 /// The drivers that `value`, [`GPU_RASTER_SWITCH`]'s, says may draw the pages'
 /// tiles.
 pub fn parse_gpu_raster(value: &str) -> Result<GpuRasterDrivers, String> {

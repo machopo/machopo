@@ -1,6 +1,6 @@
 # raster 的函式庫缺什麼
 
-`raster` 用 vello_cpu（我們的 fork，https://github.com/wusyong/vello 的 `machopo` 分支，緊跟上游的 main）把 display list 畫成像素；同一份 playback 也能把它算成給 GPU 的形狀（同一個 fork 的 `vello_gpu`，`gpu.rs` 的 `TileRecorder`；預設不用，tile 都由 CPU 畫）。這份列出 Vello（和它底下的 kurbo、glifo）沒有、做得不一樣或做錯，而 machopo 的 display list 用得到的每一項：補在 playback 裡、使用者看不出來的也列。只放**目前仍然成立**的：上游補上、machopo 拿掉補的程式時，刪掉那一列。使用者看得到的結果在 `docs/limitations.md` 的「Paint 和 raster」各有一句，指回這裡。
+`raster` 用 vello_cpu（我們的 fork，https://github.com/wusyong/vello 的 `machopo` 分支，緊跟上游的 main）把 display list 畫成像素；同一份 playback 也能把它算成給 GPU 的形狀（同一個 fork 的 `vello_gpu`，`gpu.rs` 的 `TileRecorder`；有顯示卡時網頁的 tile 這樣畫）。這份列出 Vello（和它底下的 kurbo、glifo）沒有、做得不一樣或做錯，而 machopo 的 display list 用得到的每一項：補在 playback 裡、使用者看不出來的也列。只放**目前仍然成立**的：上游補上、machopo 拿掉補的程式時，刪掉那一列。使用者看得到的結果在 `docs/limitations.md` 的「Paint 和 raster」各有一句，指回這裡。
 
 規則：
 
@@ -47,6 +47,6 @@
 
 ## 只在速度上看得出來的
 
-- **沒有 glyph 的快取**：每個 glyph 每次都從外框線畫。Vello 的 atlas 快取（上游標成實驗性）試過、沒有開：改視窗大小時每個 tile 快一成半到兩成半、捲動時快不到一成，但同一個 glyph 畫進 atlas 的不同位置，邊緣的像素可以差 1，而每個 raster thread 有自己的 atlas，測試頁和參考頁的同一段文字就對不上（WPT 的 reftest 隨機失敗）。要再試的話：上游的預設（頁面 4096、保留 64 次 render）在一個 tile render 一次時比不開還慢；頁面大小可以設（`RenderSettings` 的 `glyph_atlas_config`），保留多久還不行（我們的 fork 只在 `vello_gpu` 加了設定）。
+- **CPU 畫的沒有 glyph 的快取**（GPU 畫的有）：每個 glyph 每次都從外框線畫。Vello 的 atlas 快取（上游標成實驗性）試過、沒有開：改視窗大小時每個 tile 快一成半到兩成半、捲動時快不到一成，但同一個 glyph 畫進 atlas 的不同位置，邊緣的像素可以差 1，而每個 raster thread 有自己的 atlas，測試頁和參考頁的同一段文字就對不上（WPT 的 reftest 隨機失敗）。要再試的話：上游的預設（頁面 4096、保留 64 次 render）在一個 tile render 一次時比不開還慢；頁面大小可以設（`RenderSettings` 的 `glyph_atlas_config`），保留多久還不行（我們的 fork 只在 `vello_gpu` 加了設定）。
 - **x86 的速度**：上游說 x86 還有改進的空間。
 - **畫到旁邊的**（上面第一張表裡的圖塊）每個 tile 都配置新的 context 和 pixmap。

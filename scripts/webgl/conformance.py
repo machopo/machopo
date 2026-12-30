@@ -245,8 +245,8 @@ class Browser:
     def start(self) -> common.CdpPipe:
         if self.binary is not None:
             # Videos are textures too, and are never the GPU's to decode in a
-            # test.
-            switches = ("--webgl=any", "--disable-accelerated-video-decode")
+            # test. Nor is the page around the canvas its to draw.
+            switches = ("--webgl=any", "--disable-accelerated-video-decode", "--gpu-raster=off")
             return common.MachopoPipe(self.binary, self.log, arguments=switches)
         self.profile = tempfile.TemporaryDirectory(prefix="machopo-webgl-", ignore_cleanup_errors=True)
         # By itself it has no GPU without a window on Linux.

@@ -80,7 +80,7 @@ class Browser:
             command = [*processes.limit_wrapper(HARD_LIMIT_MIB), str(binary), "--remote-debugging-pipe",
                        "--headless", "--user-data-dir", str(profile), "--use-mock-keychain",
                        "--host-resolver-rules", HOST_RESOLVER_RULES, "--disable-accelerated-video-decode",
-                       *GPU_PROCESS_SWITCHES.get(os.environ.get("MACHOPO_GPU_PROCESS", ""), [])]
+                       "--gpu-raster=off", *GPU_PROCESS_SWITCHES.get(os.environ.get("MACHOPO_GPU_PROCESS", ""), [])]
         else:
             command = [*processes.limit_wrapper(HARD_LIMIT_MIB), str(common.chrome_binary()),
                        "--remote-debugging-pipe", "--headless=new", "--no-first-run", "--no-default-browser-check",

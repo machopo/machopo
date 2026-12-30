@@ -244,7 +244,8 @@ class Window:
         import common
 
         process, to_browser, from_browser = common.start_with_pipe(
-            [str(binary), "--remote-debugging-pipe", "--disable-accelerated-video-decode", *switches],
+            [str(binary), "--remote-debugging-pipe", "--disable-accelerated-video-decode", "--gpu-raster=off",
+             *switches],
             stdin=subprocess.DEVNULL, stdout=log, stderr=log,
             env={**os.environ, "RUST_LOG": "info", "NO_COLOR": "1", **env})
         self.pipe = common.CdpPipe(process, to_browser, from_browser)

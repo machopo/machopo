@@ -157,6 +157,8 @@ impl Browser {
             .arg("--remote-debugging-pipe")
             // What the GPU makes of a video isn't tested with others going on.
             .arg(shell::DISABLE_ACCELERATED_VIDEO_DECODE_SWITCH)
+            // A test that has the GPU draw the tiles says so after it, in `args`.
+            .arg(shell::NO_GPU_RASTER)
             .args(test_fonts.then_some("--test-fonts"))
             .args(headless.then_some("--headless"))
             .args(single_process)

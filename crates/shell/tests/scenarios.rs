@@ -324,8 +324,9 @@ fn run_in_window(scenario: &scenario::Scenario, path: &Path, out: &Path) -> Resu
         .arg("--remote-debugging-pipe")
         .arg(format!("--scale={}", scenario.window.scale.unwrap_or(1.0)))
         // As the windowless runner's browser: a scenario isn't about what a GPU
-        // makes of a video.
+        // makes of a video, or of the page.
         .arg(shell::DISABLE_ACCELERATED_VIDEO_DECODE_SWITCH)
+        .arg(shell::NO_GPU_RASTER)
         // `navigate-site`'s names, as the windowless runner's browser has
         // them.
         .arg(format!(

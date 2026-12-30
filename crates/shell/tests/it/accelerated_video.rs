@@ -158,6 +158,7 @@ fn visits(server: &TestServer, file: &str, by_gpu: bool) -> (Value, Window, Stri
     let mut command = Command::new(env!("CARGO_BIN_EXE_machopo"));
     command
         .args(["--remote-debugging-pipe", "--headless", GPU_PROCESS])
+        .arg(shell::NO_GPU_RASTER)
         .args((!by_gpu).then_some(shell::DISABLE_ACCELERATED_VIDEO_DECODE_SWITCH))
         .env("RUST_LOG", "viz=info,renderer=info")
         .stdout(Stdio::null())
