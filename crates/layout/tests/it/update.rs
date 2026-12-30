@@ -1353,6 +1353,263 @@ fn text_in_a_flex_container_is_an_anonymous_item() {
     assert_eq!(child_ids(&page, "c"), ["a", "b", "d"]);
 }
 
+/// Only the containing block's height changes: what is a percentage of it
+/// is measured and laid out again, among blocks, on a line and in an
+/// anonymous block, and so is what is as wide as it.
+#[test]
+fn percentages_of_a_height_that_changes() {
+    let fits = |id: &str, content: &str| {
+        format!("<div id={id} style='float: left; height: 60px'>{content}</div>")
+    };
+    let canvas = |id: &str, style: &str| {
+        format!("<canvas id={id} width=200 height=100 style='height: 100%; {style}'></canvas>")
+    };
+    let mut page = Page::new(&format!(
+        "<body style='margin: 0; font-size: 0'>{}{}{}<div id=positioned style='position: relative;
+           height: 60px; clear: both'>{}</div>",
+        fits("block", &canvas("in-block", "display: block")),
+        fits("line", &canvas("in-line", "")),
+        fits(
+            "anonymous",
+            &format!("<p style='margin: 0'></p>{}", canvas("in-anonymous", ""))
+        ),
+        canvas("absolute", "position: absolute"),
+    ));
+    let sizes = |page: &Page| {
+        let view = page.view();
+        let laid = fragments(&view, page);
+        [
+            "block",
+            "in-block",
+            "line",
+            "in-line",
+            "anonymous",
+            "in-anonymous",
+            "absolute",
+        ]
+        .map(|id| laid[id].size)
+    };
+    assert_eq!(sizes(&page), [SizeF::new(120.0, 60.0); 7]);
+    for (height, size) in [
+        ("30px", SizeF::new(60.0, 30.0)),
+        ("90px", SizeF::new(180.0, 90.0)),
+    ] {
+        for id in ["block", "line", "anonymous"] {
+            set_style(&mut page, id, &format!("float: left; height: {height}"));
+        }
+        set_style(
+            &mut page,
+            "positioned",
+            &format!("position: relative; clear: both; height: {height}"),
+        );
+        page.check();
+        assert_eq!(sizes(&page), [size; 7], "{height}");
+    }
+    // Not definite any more.
+    for id in ["block", "line", "anonymous"] {
+        set_style(&mut page, id, "float: left");
+    }
+    page.check();
+    assert_eq!(sizes(&page)[..6], [SizeF::new(200.0, 100.0); 6]);
+}
+
+/// What is as wide as its content, by any means, and as tall as its
+/// containing block follows that one's height: taffy's cache alone would
+/// give it the width it was measured at in another height.
+#[test]
+fn a_width_follows_a_percentage_height() {
+    let canvas =
+        |style: &str| format!("<canvas width=60 height=60 style='height: 100%; {style}'></canvas>");
+    let boxes = [
+        ("float: left", canvas("")),
+        ("float: left", canvas("display: block")),
+        ("float: left", canvas("float: left")),
+        (
+            "float: left",
+            format!("<p style='margin: 0'></p>{}", canvas("")),
+        ),
+        (
+            "float: left",
+            format!("<div style='height: 100%'>{}</div>", canvas("")),
+        ),
+        (
+            "float: left",
+            format!(
+                "<span style='display: inline-block; height: 100%'>{}</span>",
+                canvas("")
+            ),
+        ),
+        (
+            "float: left",
+            format!(
+                "<span style='display: inline-block; height: 100%; width: 0; min-width: min-content'
+                   >{}</span>",
+                canvas("")
+            ),
+        ),
+        (
+            "float: left",
+            format!(
+                "<span style='display: inline-block; height: 100%; width: 500px;
+                   max-width: min-content'>{}</span>",
+                canvas("")
+            ),
+        ),
+        ("width: min-content", canvas("")),
+        ("width: min-content", canvas("display: block")),
+        ("width: fit-content", canvas("display: block")),
+        ("width: 0; min-width: min-content", canvas("")),
+        ("display: inline-block", canvas("")),
+        ("display: inline-block", canvas("display: block")),
+        ("display: inline-block", canvas("float: left")),
+        (
+            "display: inline-block; width: 0; min-width: max-content",
+            canvas(""),
+        ),
+        ("display: inline-flex", canvas("")),
+    ];
+    let mut html = String::from("<body style='margin: 0; width: 600px; font-size: 0'>");
+    for (i, (style, content)) in boxes.iter().enumerate() {
+        html += &format!(
+            "<div style='display: flow-root'><div id=outer{i} style='position: relative'>
+               <div id=box{i} style='{style}; height: 100%'>{content}</div></div></div>"
+        );
+    }
+    let mut page = Page::new(&html);
+    for (height, side) in [
+        ("200px", 200.0),
+        ("100px", 100.0),
+        ("auto", 60.0),
+        ("80px", 80.0),
+        ("120px", 120.0),
+    ] {
+        for i in 0..boxes.len() {
+            set_style(
+                &mut page,
+                &format!("outer{i}"),
+                &format!("position: relative; height: {height}"),
+            );
+        }
+        page.check();
+        let view = page.view();
+        let laid = fragments(&view, &page);
+        for (i, (style, content)) in boxes.iter().enumerate() {
+            assert_eq!(
+                laid[format!("box{i}").as_str()].size,
+                SizeF::new(side, side),
+                "{style} with {content} in {height}"
+            );
+        }
+    }
+}
+
+/// The height that percentages were of doesn't outlast the blocks in the
+/// box: with lines in it since, and no height, they are `auto`.
+#[test]
+fn a_percentage_height_after_its_block_has_lines() {
+    let mut page = Page::new(
+        "<body style='margin: 0'><div id=box style='height: 60px'><canvas id=beside width=5 height=5
+           style='position: absolute'></canvas><canvas id=c width=20 height=10
+           style='float: left; height: 100%'></canvas></div>",
+    );
+    let size = |page: &Page| fragments(&page.view(), page)["c"].size;
+    assert_eq!(size(&page), SizeF::new(120.0, 60.0));
+    set_style(&mut page, "beside", "");
+    set_style(&mut page, "box", "");
+    page.check();
+    assert_eq!(size(&page), SizeF::new(20.0, 10.0));
+}
+
+/// What was measured in a definite height goes with what it was of: as wide
+/// as its content is now, in the same height.
+#[test]
+fn a_width_in_a_percentage_height_follows_its_content() {
+    for (around, canvas) in [
+        ("float: left", ""),
+        ("float: left", "display: block"),
+        ("width: min-content", "display: block"),
+        ("display: inline-block", "display: block"),
+    ] {
+        let mut page = Page::new(&format!(
+            "<body style='margin: 0; font-size: 0'><div style='height: 90px'><div id=box
+               style='{around}; height: 100%'><canvas id=c width=60 height=60
+               style='{canvas}; height: 100%'></canvas></div></div>"
+        ));
+        let width = |page: &Page| fragments(&page.view(), page)["box"].size.width;
+        assert_eq!(width(&page), 90.0, "{around}, {canvas}");
+        set(&mut page, "c", "width", "120");
+        page.check();
+        assert_eq!(width(&page), 180.0, "{around}, {canvas}");
+    }
+}
+
+/// A box only measured again, for a width that changed around it, keeps
+/// what its last layout made of it: an atomic inline's size in the height
+/// it was laid out in, and the floats beside what follows it.
+#[test]
+fn a_box_measured_again_keeps_its_layout() {
+    let mut page = Page::new(
+        "<body style='margin: 0; width: 600px; font: 16px Ahem'>
+         <div id=around style='height: 100px'><div style='display: inline-flex'><div id=item><canvas
+           id=half width=60 height=30 style='height: 50%; vertical-align: top'></canvas><canvas
+           width=10 height=10 style='position: absolute'></canvas></div></div></div>
+         <div style='position: relative; height: 60px'><div id=above style='height: 10px'></div>
+           <div style='height: 100%; max-width: min-content'><canvas width=60 height=80
+             style='float: left'></canvas></div><canvas id=after width=20 height=20></canvas></div>",
+    );
+    let sizes = |page: &Page| {
+        let view = page.view();
+        let laid = fragments(&view, page);
+        ["item", "half"].map(|id| laid[id].size)
+    };
+    let before = sizes(&page);
+    assert_eq!(before[0].height, 30.0, "as tall as the canvas naturally is");
+    assert_eq!(before[1], SizeF::new(30.0, 15.0), "half of the item");
+    // Its out-of-flow box is another's: its lines are made again, too.
+    set_style(&mut page, "around", "position: relative; width: 100px");
+    page.check();
+    assert_eq!(sizes(&page), before);
+    set_style(&mut page, "above", "height: 10px; width: 50px");
+    page.check();
+}
+
+/// An element takes and leaves a percentage height in place: its own layout
+/// sizes it, then taffy with its style.
+#[test]
+fn a_percentage_height_comes_and_goes() {
+    let mut page = Page::new(
+        "<body style='margin: 0'><div style='height: 60px'><canvas id=c width=200 height=100
+           style='display: block'></canvas></div><div style='height: 60px'><textarea id=t
+           style='display: block; width: 50px'></textarea></div>",
+    );
+    let size = |page: &Page, id: &str| {
+        let view = page.view();
+        fragments(&view, page)[id].size
+    };
+    for (style, expected) in [
+        ("display: block; height: 100%", SizeF::new(120.0, 60.0)),
+        ("display: block; height: 20px", SizeF::new(40.0, 20.0)),
+        ("display: block; max-height: 50%", SizeF::new(60.0, 30.0)),
+        ("display: block; width: 50%", SizeF::new(400.0, 200.0)),
+    ] {
+        set_style(&mut page, "c", style);
+        page.check();
+        assert_eq!(size(&page, "c"), expected, "{style}");
+    }
+    let mut control = |style: &str| {
+        let style = format!("display: block; width: 50px; box-sizing: border-box; {style}");
+        set_style(&mut page, "t", &style);
+        page.check();
+        size(&page, "t")
+    };
+    let auto = control("");
+    assert_eq!(control("height: 100%"), SizeF::new(50.0, 60.0));
+    assert_eq!(control("height: 20px"), SizeF::new(50.0, 20.0));
+    assert_eq!(control("min-height: 50%"), auto);
+    assert_eq!(control("max-height: 25%"), SizeF::new(50.0, 15.0));
+    assert_eq!(control(""), auto);
+}
+
 #[test]
 fn an_image_flex_item_is_sized_by_taffy() {
     let mut page = Page::new(
@@ -1393,8 +1650,8 @@ fn an_image_flex_item_is_sized_by_taffy() {
     assert_eq!(size("padded"), SizeF::new(35.0, 60.0));
     // No narrower than its natural width at that height.
     assert_eq!(size("shrunk"), SizeF::new(15.0, 30.0));
-    // Outside a flex container, a percentage height is still `auto`.
-    assert_eq!(size("block"), SizeF::new(20.0, 40.0));
+    // Outside a flex container, a percentage of a definite height too.
+    assert_eq!(size("block"), SizeF::new(50.0, 100.0));
     // The ratio is the content box's there too.
     assert_eq!(size("padded-block"), SizeF::new(50.0, 90.0));
     // A grid item with a natural size isn't stretched: it keeps it.
@@ -1416,7 +1673,7 @@ fn an_image_flex_item_is_sized_by_taffy() {
     let view = page.view();
     assert_eq!(
         fragments(&view, &page)["block"].size,
-        SizeF::new(20.0, 40.0)
+        SizeF::new(50.0, 100.0)
     );
     assert_eq!(fragments(&view, &page)["item"].size, SizeF::new(30.0, 60.0));
 }

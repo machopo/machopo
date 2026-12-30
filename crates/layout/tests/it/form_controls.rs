@@ -519,6 +519,26 @@ fn a_text_controls_value_is_laid_out_in_its_size() {
     assert_ne!(r["password/0/line"].width, r["plain/0/line"].width);
 }
 
+/// Stretched between its insets, a control with a percentage of their
+/// height lays its value out in the size they give it.
+#[test]
+fn a_stretched_controls_value_is_laid_out_in_its_size() {
+    // On a line and among blocks.
+    for beside in ["", "<p style='margin: 0'></p>"] {
+        let r = lay_out(&format!(
+            "<div style='position: relative; width: 600px; height: 100px'>{beside}
+             <textarea id=wide style='position: absolute; inset: 0; height: 50%;
+               justify-self: stretch'>x</textarea>
+             <input id=tall value=x style='position: absolute; inset: 0; min-height: 50%;
+               align-self: stretch; width: 92px'></div>",
+        ));
+        assert_size(&r, "wide", 600.0, 56.0);
+        assert_eq!(r["wide/0"].width, 594.0);
+        assert_size(&r, "tall", 100.0, 100.0);
+        assert_eq!(r["tall/0"].y - r["tall"].y, 42.0);
+    }
+}
+
 /// A flex container aligns a text field by its text's baseline.
 #[test]
 fn a_flex_container_aligns_a_text_field_by_its_baseline() {

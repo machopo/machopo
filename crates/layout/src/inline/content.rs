@@ -140,12 +140,18 @@ pub(crate) trait AtomicInlines {
     ) -> AtomicLayout;
 
     /// Atomic inline `id`'s min-content or max-content contribution: its
-    /// margin box's width, only measured.
-    fn width(&mut self, id: taffy::NodeId, space: AvailableSpace) -> f32;
+    /// margin box's width, only measured; `height` as in `lay_out`.
+    fn width(&mut self, id: taffy::NodeId, space: AvailableSpace, height: Option<f32>) -> f32;
 
     /// What `floats` add to the content's min-content or max-content
-    /// width: the widest, or those beside each other side by side.
-    fn float_widths(&mut self, floats: &[taffy::NodeId], space: AvailableSpace) -> f32;
+    /// width: the widest, or those beside each other side by side;
+    /// `height` as in `lay_out`.
+    fn float_widths(
+        &mut self,
+        floats: &[taffy::NodeId],
+        space: AvailableSpace,
+        height: Option<f32>,
+    ) -> f32;
 
     /// Whether the floats are placed as the lines are broken: there is a
     /// block formatting context to place them in. Otherwise they stay
@@ -283,11 +289,12 @@ pub(crate) struct InlineContent {
     /// size they took: breaking beside them again changes nothing while the
     /// boxes keep their sizes.
     pub(super) broken: Option<(Option<f32>, FloatBands, SizeF)>,
-    /// The width the lines were broken at and the floats beside them when
-    /// they were last laid out for real: their fragments are made from
-    /// lines broken there, again only if something has been measured
-    /// since (taffy's block formatting context is gone by then).
-    laid_out: (Option<f32>, FloatBands),
+    /// The width the lines were broken at, the floats beside them and
+    /// [`Self::height`] when they were last laid out for real: their
+    /// fragments are made from lines broken there, again only if something
+    /// has been measured since (taffy's block formatting context is gone by
+    /// then).
+    laid_out: (Option<f32>, FloatBands, Option<f32>),
     /// The narrowest and widest the content can be, once asked: flex and
     /// the intrinsic size keywords ask often. Only an atomic inline
     /// changes it in place (a new style in place is only one that changes
@@ -890,7 +897,7 @@ impl InlineContent {
             sized_for: None,
             height: None,
             broken: None,
-            laid_out: (None, FloatBands::default()),
+            laid_out: (None, FloatBands::default(), None),
             content_widths: None,
             ellipsis,
             hyphens,
@@ -1033,10 +1040,15 @@ impl InlineContent {
             self.height = height;
             // Only they are sized of it: text alone is as wide, and its
             // lines the same, in a box of any height.
-            if !(self.atomics.is_empty() && self.floats.is_empty()) {
+            if self.holds_boxes() {
                 self.atomics_changed();
             }
         }
+    }
+
+    /// Whether atomic inlines or floats are among the content.
+    pub(crate) fn holds_boxes(&self) -> bool {
+        !(self.atomics.is_empty() && self.floats.is_empty())
     }
 
     /// A list item's outside marker reaches `ascent` above its baseline,
@@ -1177,6 +1189,7 @@ impl InlineContent {
         self.sized_for = None;
         self.broken = None;
         self.percent_base = 0.0;
+        let height = self.height;
         for item in self.layout.items_mut() {
             match item {
                 PreparedItem::OpenTag {
@@ -1198,7 +1211,7 @@ impl InlineContent {
                     width,
                     ..
                 } => {
-                    *width = atomics.width(self.atomics[*atomic_index], space);
+                    *width = atomics.width(self.atomics[*atomic_index], space, height);
                 }
                 PreparedItem::Text { .. }
                 | PreparedItem::OutOfFlow { .. }
@@ -1212,14 +1225,15 @@ impl InlineContent {
     /// same floats, its own floats among them where they were placed.
     pub(crate) fn keep_laid_out(&mut self) {
         if let Some((width, beside, _)) = &self.broken {
-            self.laid_out = (*width, beside.clone());
+            self.laid_out = (*width, beside.clone(), self.height);
         }
     }
 
-    /// The width the lines were broken at (`None` for no limit) and the
-    /// floats beside them when they were last laid out for real.
-    pub(crate) fn laid_out(&self) -> (Option<f32>, &FloatBands) {
-        (self.laid_out.0, &self.laid_out.1)
+    /// The width the lines were broken at (`None` for no limit), the floats
+    /// beside them and the block's height, if definite, when they were last
+    /// laid out for real.
+    pub(crate) fn laid_out(&self) -> (Option<f32>, &FloatBands, Option<f32>) {
+        (self.laid_out.0, &self.laid_out.1, self.laid_out.2)
     }
 
     /// Breaks lines at `width` (content-box px; `None` for no limit),
@@ -1474,8 +1488,8 @@ impl InlineContent {
         }
         if !self.floats.is_empty() {
             let floats: Vec<taffy::NodeId> = self.floats.iter().map(|f| f.id).collect();
-            min = min.max(atomics.float_widths(&floats, AvailableSpace::MinContent));
-            max += atomics.float_widths(&floats, AvailableSpace::MaxContent);
+            min = min.max(atomics.float_widths(&floats, AvailableSpace::MinContent, self.height));
+            max += atomics.float_widths(&floats, AvailableSpace::MaxContent, self.height);
         }
         let widths = (min, max);
         self.content_widths = Some(widths);

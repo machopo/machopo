@@ -437,6 +437,15 @@ struct LayoutBox {
     /// Set for a replaced element (`<img>`), block-level or an atomic
     /// inline; it has no children.
     replaced: Option<Replaced>,
+    /// Among blocks (or out of flow), a replaced element or control that
+    /// takes its containing block's height (`sizes_itself`): its own
+    /// layout sizes it, not taffy's with its style.
+    sizes_itself: bool,
+    /// What the percentage heights in a block container are of, if definite,
+    /// as it was last measured or laid out: its content height. taffy
+    /// doesn't say where it only measures how wide the content is (part of
+    /// Blink's `ConstraintSpace::PercentageResolutionBlockSize`).
+    percentage_height: Option<f32>,
     /// Set for a form control with a size or a baseline of its own.
     control: Option<control::Control>,
     /// A button's (HTML's button layout, `control::is_button`).
@@ -497,7 +506,13 @@ struct LayoutBox {
     slider_ratio: Option<f32>,
     /// See [`BoxFragment::background_inside_border`].
     background_inside_border: bool,
+    /// What it came to for what its parent gave it, but for `measured`.
     cache: Cache,
+    /// The sizes it was measured at where its containing block's height was
+    /// definite and may have made them (`BoxTree::height_it_takes`), and that
+    /// height. taffy's cache has them for any other height too: apart, one
+    /// that isn't definite doesn't evict them, nor they its.
+    measured: Option<Box<(f32, Cache)>>,
     layout: Layout,
     /// The box this one is a child of; `None` for the `LayoutView`.
     parent: Option<usize>,
@@ -538,6 +553,28 @@ impl LayoutBox {
         Self::with_taffy_style(node, role, style, taffy_style, block_item_style)
     }
 
+    /// It is measured and laid out again, whatever for.
+    fn clear_cache(&mut self) {
+        self.cache.clear();
+        if let Some(measured) = &mut self.measured {
+            measured.1.clear();
+        }
+    }
+
+    /// The width that percentages of a replaced element or control are of in
+    /// `space`, its containing block's being `known`: none where how narrow
+    /// it can be is asked, so that it takes as little room as they let it
+    /// (css-sizing-3 § 5.2.2). A control does by its `width` alone, whatever
+    /// its `max-width`, as in Blink.
+    fn percent_base(&self, space: AvailableSpace, known: Option<f32>) -> Option<f32> {
+        match space {
+            AvailableSpace::MinContent => {
+                (self.replaced.is_some() || self.style.box_data.width.has_percent()).then_some(0.0)
+            }
+            _ => known,
+        }
+    }
+
     /// What an index no longer in the tree holds until a new box takes it:
     /// nothing of the box that was there. Nothing lays it out, so its
     /// style is not made taffy's; `style` is the tree's own for these
@@ -568,6 +605,8 @@ impl LayoutBox {
             grid_info: DetailedLayoutInfo::None,
             inline: None,
             replaced: None,
+            sizes_itself: false,
+            percentage_height: None,
             control: None,
             button: false,
             list_box_row: false,
@@ -588,6 +627,7 @@ impl LayoutBox {
             slider_ratio: None,
             background_inside_border: false,
             cache: Cache::new(),
+            measured: None,
             layout: Layout::new(),
             parent: None,
             needs_layout: false,
@@ -1154,6 +1194,9 @@ fn visible_overflow(style: &ComputedStyle) -> Arc<ComputedStyle> {
 /// (and `box-sizing` is then not taken into account), with an `auto`
 /// height following it through taffy's `aspect_ratio` if there is a
 /// natural ratio. Only then: taffy applies the ratio to the border box.
+///
+/// One that takes its containing block's height ([`sizes_itself`]) has no
+/// size there: `BoxTree`'s layout of it works it out.
 fn replaced_taffy_style(
     style: &ComputedStyle,
     role: BoxRole,
@@ -1177,6 +1220,26 @@ fn replaced_taffy_style(
     }
     let mut taffy_style = taffy_style(style, calcs);
     taffy_style.aspect_ratio = None;
+    if sizes_itself(style, container) {
+        // `stretch` is of the room between its insets, which taffy knows.
+        if style.box_data.width != Size::Stretch {
+            taffy_style.size.width = Dimension::auto();
+        }
+        taffy_style.size.height = Dimension::auto();
+        taffy_style.min_size = taffy::Size::auto();
+        taffy_style.max_size = taffy::Size::auto();
+        // An `auto` size isn't stretched, then, nor between insets, unless
+        // it is the style's and its alignment says so.
+        taffy_style.item_is_replaced = true;
+        let stretches = |align: &mut taffy::AlignSelf| *align == taffy::AlignSelf::STRETCH;
+        if style.box_data.width != Size::Auto {
+            taffy_style.justify_self.take_if(stretches);
+        }
+        if style.box_data.height != Size::Auto {
+            taffy_style.align_self.take_if(stretches);
+        }
+        return taffy_style;
+    }
     let border_box_ratio = uses_box_sizing && style.box_data.box_sizing == BoxSizing::BorderBox;
     if !border_box_ratio {
         taffy_style.box_sizing = taffy::BoxSizing::ContentBox;
@@ -1184,7 +1247,7 @@ fn replaced_taffy_style(
     // Only a ratio: its margin box the containing block's width (CSS 2 §
     // 10.3.3's `auto` width, as a block's), the height through the ratio
     // (`Replaced::fills_width`).
-    if replaced.fills_width(style) {
+    if replaced.fills_width(style, None) {
         let (mut px, mut percent) = (0.0, 100.0);
         let mut expr_subtractions: Vec<computed_style::CalcExprNode> = Vec::new();
         let mut leave = |value: &LengthPercentage| match value {
@@ -1231,7 +1294,7 @@ fn replaced_taffy_style(
     // the natural ones, before `min-*` and `max-*`, which taffy applies
     // with percentages of the containing block it knows (a `max-width:
     // 100%` resolved against no width here would be 0).
-    let known = replaced.unclamped_content_size(style, Some(0.0));
+    let known = replaced.unclamped_content_size(style, Some(0.0), None);
     let ratio = effective_ratio;
     let pad_border_x = style.border.width.left
         + style.border.width.right
@@ -1281,6 +1344,16 @@ fn replaced_taffy_style(
             }
         };
     taffy_style
+}
+
+/// Whether a replaced element or control's own layout sizes it: among
+/// blocks or out of flow (not in `container`, a flex or grid container)
+/// with a percentage of its containing block's height. taffy's block
+/// layout neither gives it a width through its ratio from such a height,
+/// nor its natural size where the containing block's height isn't
+/// definite.
+fn sizes_itself(style: &ComputedStyle, container: Option<&ComputedStyle>) -> bool {
+    container.is_none() && Replaced::needs_containing_height(style)
 }
 
 /// A block container's content, in order, with inline elements flattened.
@@ -1402,7 +1475,7 @@ impl BoxTree {
             let b = &mut self.boxes[idx];
             b.needs_layout = true;
             b.needs_fragment = true;
-            b.cache.clear();
+            b.clear_cache();
             if let Some(inline) = &mut b.inline {
                 inline.atomics_changed();
             }
@@ -1425,7 +1498,7 @@ impl BoxTree {
             // Laid out again with its cache gone, it makes its fragment
             // again too.
             b.needs_layout = true;
-            b.cache.clear();
+            b.clear_cache();
             // An atomic inline in it may take other room.
             if let Some(inline) = &mut b.inline {
                 inline.atomics_changed();
@@ -1696,6 +1769,7 @@ impl BoxTree {
                 .replaced
                 .as_ref()
                 .or(b.control.as_ref().and_then(|c| c.sizing.as_ref()));
+            b.sizes_itself = sizing.is_some() && sizes_itself(&b.style, container.as_deref());
             if let Some(sizing) = sizing {
                 b.taffy_style = replaced_taffy_style(
                     &b.style,
@@ -2250,8 +2324,9 @@ impl BoxTree {
     /// Inline formatting context `index`'s lines, as they were broken when
     /// it was laid out for real (Blink's fragment items are its inline
     /// layout's own result), and its atomic inlines, laid out there,
-    /// placed. They are broken again only if taffy has measured it since,
-    /// or if its box didn't end up as wide as they were broken at.
+    /// placed. They are broken again only if taffy has measured it since
+    /// (its atomic inlines sized again in the height it was laid out in), or
+    /// if its box didn't end up as wide as they were broken at.
     fn inline_fragments(&mut self, index: usize) -> Vec<LineFragment> {
         let mut inline = self.boxes[index]
             .inline
@@ -2265,8 +2340,9 @@ impl BoxTree {
         } = self.boxes[index].layout;
         let width = size.width - padding.left - padding.right - border.left - border.right;
         let width = width.max(0.0);
-        let (laid_out_at, beside) = inline.laid_out();
+        let (laid_out_at, beside, height) = inline.laid_out();
         let beside = beside.clone();
+        inline.set_height(height);
         // The width they were broken at itself, not the border box's less
         // its padding and border, which is that width with float noise
         // and so would never be the one they were last broken at.
@@ -2354,7 +2430,7 @@ trait LayoutOps: LayoutDriver + Sized {
         // border box (measuring), and the content box's available space:
         // what it measures is the content box.
         let inset = content_box_inset(&style, inputs.parent_size.width);
-        inline.set_height(definite_height(&style, &inputs, inset));
+        inline.set_height(self.tree().boxes[index].percentage_height);
         let bands = block_ctx
             .as_deref()
             .map_or_else(FloatBands::default, |ctx| float_bands(ctx, inset));
@@ -2489,7 +2565,7 @@ trait LayoutOps: LayoutDriver + Sized {
                 || (!contain.contains(computed_style::Contain::SIZE)
                     && inputs.axis != RequestedAxis::Horizontal);
             if needs_children {
-                self.tree_mut().boxes[index].cache.clear();
+                self.tree_mut().boxes[index].clear_cache();
             }
         }
         let floats = block_ctx.as_ref().is_some_and(|ctx| {
@@ -2504,8 +2580,12 @@ trait LayoutOps: LayoutDriver + Sized {
                 tree.lay_out_box(id, inputs, block_ctx.as_deref_mut())
             })
         };
-        self.tree_mut().boxes[index].places_floats = block_ctx
+        let places_floats = block_ctx
             .is_some_and(|ctx| ctx.floated_content_height_contribution() > f32::NEG_INFINITY);
+        // Only measured since, it still has the layout that placed them.
+        if places_floats || inputs.run_mode == RunMode::PerformLayout {
+            self.tree_mut().boxes[index].places_floats = places_floats;
+        }
         output
     }
 
@@ -2696,6 +2776,7 @@ trait LayoutOps: LayoutDriver + Sized {
         } else if let Some(inline) = &mut self.tree_mut().boxes[index].inline {
             inline.set_marker_ascent(None);
         }
+        self.keep_percentage_height(index, &inputs);
         let mut output = if table::TablePart::of(self.tree().boxes[index].style.display)
             == Some(table::TablePart::Table)
         {
@@ -3157,6 +3238,10 @@ trait LayoutOps: LayoutDriver + Sized {
             };
             return compute_block_layout(self, id, sized, rerun_ctx);
         }
+        let mut inputs = inputs;
+        if self.tree().boxes[index].sizes_itself {
+            inputs.known_dimensions = self.tree().own_size(index, &inputs).map(Some);
+        }
         let LayoutBox {
             taffy_style,
             children,
@@ -3268,6 +3353,27 @@ trait LayoutOps: LayoutDriver + Sized {
         }
     }
 
+    /// Keeps box `index`'s [`LayoutBox::percentage_height`], laid out with
+    /// `inputs`: none but a block container's that holds something.
+    fn keep_percentage_height(&mut self, index: usize, inputs: &LayoutInput) {
+        let b = &self.tree().boxes[index];
+        let height = if b.taffy_style.display != taffy::Display::Block
+            || b.children.is_empty() && b.inline.is_none()
+        {
+            None
+        } else if b.role == BoxRole::AnonymousBlock {
+            // Its height is nothing's containing block's: the percentages
+            // in it are of its parent's (CSS 2 § 9.2.1.1).
+            self.tree().containing_height(index, inputs)
+        } else {
+            let inset = content_box_inset(&b.taffy_style, inputs.parent_size.width);
+            definite_height(&b.taffy_style, inputs, inset, |handle, basis| {
+                self.resolve_calc_value(handle, basis)
+            })
+        };
+        self.tree_mut().boxes[index].percentage_height = height;
+    }
+
     /// A flex or grid container's width, when it isn't known, in a
     /// definite room: shrink-to-fit.
     fn fit_content_width(
@@ -3336,6 +3442,96 @@ trait LayoutOps: LayoutDriver + Sized {
 impl<D: LayoutDriver> LayoutOps for D {}
 
 impl BoxTree {
+    /// The content height of box `index`'s containing block, if definite,
+    /// or of the area an out-of-flow box is laid out in (which `inputs`
+    /// always has).
+    fn containing_height(&self, index: usize, inputs: &LayoutInput) -> Option<f32> {
+        inputs
+            .parent_size
+            .height
+            .or_else(|| self.boxes[self.boxes[index].parent?].percentage_height)
+    }
+
+    /// The containing block's height, if definite, where box `index`'s size
+    /// may be of it: a percentage of it may be its own height, which its
+    /// width follows (its own ratio's, or that of what is in it), or, for an
+    /// anonymous block, the height of an atomic inline or a float in it.
+    fn height_it_takes(&self, index: usize, inputs: &LayoutInput) -> Option<f32> {
+        let b = &self.boxes[index];
+        let holds_boxes = || b.inline.as_ref().is_some_and(InlineContent::holds_boxes);
+        if b.sizes_itself || b.role == BoxRole::AnonymousBlock && holds_boxes() {
+            self.containing_height(index, inputs)
+        } else if Replaced::needs_containing_height(&b.style) {
+            inputs.parent_size.height
+        } else {
+            None
+        }
+    }
+
+    /// The size or layout of box `index` for `inputs`, if it has one
+    /// already.
+    fn cached(&self, index: usize, inputs: &LayoutInput) -> Option<LayoutOutput> {
+        let b = &self.boxes[index];
+        let height = self.height_it_takes(index, inputs);
+        let cache = match (inputs.run_mode, height) {
+            (RunMode::ComputeSize, Some(height)) => {
+                &b.measured.as_deref().filter(|(at, _)| *at == height)?.1
+            }
+            _ => {
+                // Laid out for real, `inputs` has the height, which taffy's
+                // cache tells layouts apart by.
+                debug_assert!(
+                    inputs.run_mode != RunMode::PerformLayout
+                        || height.is_none()
+                        || height == inputs.parent_size.height,
+                    "laid out in a height its parent doesn't say"
+                );
+                &b.cache
+            }
+        };
+        cache.get(inputs)
+    }
+
+    /// Keeps `output` as what [`Self::cached`] gives box `index` for
+    /// `inputs`.
+    fn cache(&mut self, index: usize, inputs: &LayoutInput, output: LayoutOutput) {
+        let height = self.height_it_takes(index, inputs);
+        let b = &mut self.boxes[index];
+        let cache = match (inputs.run_mode, height) {
+            (RunMode::ComputeSize, Some(height)) => {
+                let measured = b
+                    .measured
+                    .get_or_insert_with(|| Box::new((height, Cache::new())));
+                if measured.0 != height {
+                    measured.0 = height;
+                    measured.1.clear();
+                }
+                &mut measured.1
+            }
+            _ => &mut b.cache,
+        };
+        cache.store(inputs, output);
+    }
+
+    /// The border box of box `index`, which [`LayoutBox::sizes_itself`],
+    /// but for what `inputs` gives of it.
+    fn own_size(&self, index: usize, inputs: &LayoutInput) -> taffy::Size<f32> {
+        let b = &self.boxes[index];
+        let sizing = b
+            .replaced
+            .as_ref()
+            .or(b.control.as_ref().and_then(|c| c.sizing.as_ref()))
+            .expect("a replaced element or a control with a size");
+        let base = b.percent_base(inputs.available_space.width, inputs.parent_size.width);
+        let content = sizing.content_size(&b.style, base, self.containing_height(index, inputs));
+        let size = Edge::of(&b.style, base.unwrap_or(0.0)).outset(content, false);
+        let known = inputs.known_dimensions;
+        taffy::Size {
+            width: known.width.unwrap_or(size.width),
+            height: known.height.unwrap_or(size.height),
+        }
+    }
+
     /// Puts the floats of box `index`'s `inline`, laid out for real, where
     /// its lines placed them: from its border box, `size` big, its content
     /// box `inset` into it (the lines place them from the content box's top
@@ -4064,39 +4260,66 @@ fn float_bands(ctx: &BlockContext<'_>, inset: taffy::Rect<f32>) -> FloatBands {
 }
 
 /// The content box's height of a box laid out with `inputs`, if definite:
-/// the height it is given, or its style's, between its minimum and maximum.
+/// the height it is given, or its style's, between its minimum and
+/// maximum, or its width's through its `aspect-ratio` (as taffy's block
+/// layout has it for the box's children).
 fn definite_height(
     style: &taffy::Style,
     inputs: &LayoutInput,
     inset: taffy::Rect<f32>,
+    calc: impl Fn(taffy::CalcHandle, f32) -> f32,
 ) -> Option<f32> {
-    // Sized by its content (a table cell's first layout), its own sizes
-    // don't count.
-    if inputs.sizing_mode == SizingMode::ContentSize {
-        return inputs
-            .known_dimensions
-            .height
-            .map(|height| (height - inset.top - inset.bottom).max(0.0));
-    }
-    let parent = inputs.parent_size.height;
+    let known = inputs.known_dimensions;
+    // One its content made isn't definite: an out-of-flow box's that is
+    // `auto`, or `fit-content`, which taffy measures its width with, as if
+    // it were.
+    let by_content = style.position.is_out_of_flow()
+        && style.size.height.is_sizing_keyword()
+        && !style.size.height.is_stretch();
+    let given = known
+        .height
+        .filter(|_| inputs.known_dimensions_are_definite.height && !by_content);
+    let edges = taffy::Size {
+        width: inset.left + inset.right,
+        height: inset.top + inset.bottom,
+    };
     let content_box = style.box_sizing == taffy::BoxSizing::ContentBox;
     let extra = if content_box {
-        inset.top + inset.bottom
+        edges
     } else {
-        0.0
+        taffy::Size::ZERO
     };
-    let calc = |_, _| 0.0;
-    let size = style.size.height.maybe_resolve(parent, calc);
-    let min = style.min_size.height.maybe_resolve(parent, calc);
-    let max = style.max_size.height.maybe_resolve(parent, calc);
-    inputs
-        .known_dimensions
-        .height
+    let resolve = |size: taffy::Dimension, base, extra| {
+        // Sized by its content (a table cell's first layout), its own
+        // sizes don't count, but for how wide the content is.
+        if inputs.sizing_mode == SizingMode::ContentSize && inputs.axis != RequestedAxis::Horizontal
+        {
+            return None;
+        }
+        let size: Option<f32> = size.maybe_resolve(base, &calc);
+        size.map(|size| size + extra)
+    };
+    let height = |size| resolve(size, inputs.parent_size.height, extra.height);
+    let through_ratio = || {
+        let width = match known.height {
+            None => known.width,
+            Some(_) => None,
+        }
+        .or_else(|| resolve(style.size.width, inputs.parent_size.width, extra.width))?;
+        let edges = if style.aspect_ratio_uses_content_box {
+            edges
+        } else {
+            extra
+        };
+        Some((width - edges.width).max(0.0) / style.aspect_ratio? + edges.height)
+    };
+    given
         .or_else(|| {
-            size.map(|h| h + extra)
-                .maybe_clamp(min.map(|h| h + extra), max.map(|h| h + extra))
+            height(style.size.height)
+                .or_else(through_ratio)
+                .maybe_clamp(height(style.min_size.height), height(style.max_size.height))
         })
-        .map(|height| (height - inset.top - inset.bottom).max(0.0))
+        .map(|height| (height - edges.height).max(0.0))
 }
 
 /// The content box's sizes known of `border_box`'s, inside `inset`.
@@ -5308,12 +5531,17 @@ impl<D: LayoutDriver> AtomicInlines for InlineChildren<'_, '_, '_, D> {
         self.tree.lay_out(id, space, height)
     }
 
-    fn width(&mut self, id: taffy::NodeId, space: AvailableSpace) -> f32 {
-        self.tree.width(id, space)
+    fn width(&mut self, id: taffy::NodeId, space: AvailableSpace, height: Option<f32>) -> f32 {
+        self.tree.width(id, space, height)
     }
 
-    fn float_widths(&mut self, floats: &[taffy::NodeId], space: AvailableSpace) -> f32 {
-        self.tree.float_widths(floats, space)
+    fn float_widths(
+        &mut self,
+        floats: &[taffy::NodeId],
+        space: AvailableSpace,
+        height: Option<f32>,
+    ) -> f32 {
+        self.tree.float_widths(floats, space, height)
     }
 
     fn places_floats(&self) -> bool {
@@ -5430,10 +5658,15 @@ macro_rules! impl_layout_driver_traits {
                     update.lines_broken_again_beside_floats.wrapping_add(1);
             }
 
-            fn float_widths(&mut self, floats: &[taffy::NodeId], space: AvailableSpace) -> f32 {
+            fn float_widths(
+                &mut self,
+                floats: &[taffy::NodeId],
+                space: AvailableSpace,
+                height: Option<f32>,
+            ) -> f32 {
                 let mut widths = FloatIntrinsicWidthCalculator::new(space);
                 for &float in floats {
-                    let width = self.width(float, space);
+                    let width = self.width(float, space, height);
                     let style = &self.tree().boxes[usize::from(float)].taffy_style;
                     if let Some(direction) = style.float.float_direction() {
                         widths.add_float(width, direction, style.clear);
@@ -5442,7 +5675,12 @@ macro_rules! impl_layout_driver_traits {
                 widths.result()
             }
 
-            fn width(&mut self, id: taffy::NodeId, space: AvailableSpace) -> f32 {
+            fn width(
+                &mut self,
+                id: taffy::NodeId,
+                space: AvailableSpace,
+                height: Option<f32>,
+            ) -> f32 {
                 let index = usize::from(id);
                 let style = self.tree().boxes[index].style.clone();
                 let edge = Edge::of(&style, 0.0);
@@ -5453,9 +5691,9 @@ macro_rules! impl_layout_driver_traits {
                     .as_ref()
                     .or(b.control.as_ref().and_then(|c| c.sizing.as_ref()));
                 if let Some(replaced) = sizing {
-                    let percent_base = (space == AvailableSpace::MinContent).then_some(0.0);
+                    let percent_base = b.percent_base(space, None);
                     return edge
-                        .outset(replaced.content_size(&style, percent_base), true)
+                        .outset(replaced.content_size(&style, percent_base, height), true)
                         .width;
                 }
                 let output = self.compute_child_layout(
@@ -5466,7 +5704,10 @@ macro_rules! impl_layout_driver_traits {
                             width: true,
                             height: true,
                         },
-                        parent_size: taffy::Size::NONE,
+                        parent_size: taffy::Size {
+                            width: None,
+                            height,
+                        },
                         available_space: taffy::Size {
                             width: keyword_space(&style, space),
                             height: AvailableSpace::MaxContent,
@@ -5490,13 +5731,13 @@ macro_rules! impl_layout_driver_traits {
                     } else {
                         0.0
                     };
-                    let min_w = atomic_keyword_width_bound(self, id, taffy_min, None, None, None)
+                    let min_w = atomic_keyword_width_bound(self, id, taffy_min, None, None, height)
                         .or_else(|| {
                             taffy_min
                                 .maybe_resolve(None, |h, b| self.resolve_calc_value(h, b))
                                 .map(|w| w + adj)
                         });
-                    let max_w = atomic_keyword_width_bound(self, id, taffy_max, None, None, None)
+                    let max_w = atomic_keyword_width_bound(self, id, taffy_max, None, None, height)
                         .or_else(|| {
                             taffy_max
                                 .maybe_resolve(None, |h, b| self.resolve_calc_value(h, b))
@@ -5532,7 +5773,7 @@ macro_rules! impl_layout_driver_traits {
                     let content = if replaced.fills_block() {
                         SizeF::new(width.unwrap_or(0.0), height.unwrap_or(0.0))
                     } else {
-                        replaced.content_size(&style, width)
+                        replaced.content_size(&style, width, height)
                     };
                     let border_box = edge.outset(content, false);
                     self.tree_mut().set_atomic_layout(index, border_box, &edge);
@@ -5744,7 +5985,7 @@ macro_rules! impl_layout_driver_traits {
         impl CacheTree for $ty {
             #[inline]
             fn cache_get(&self, id: taffy::NodeId, input: &LayoutInput) -> Option<LayoutOutput> {
-                self.tree().boxes[usize::from(id)].cache.get(input)
+                self.tree().cached(usize::from(id), input)
             }
 
             #[inline]
@@ -5754,14 +5995,12 @@ macro_rules! impl_layout_driver_traits {
                 input: &LayoutInput,
                 output: LayoutOutput,
             ) {
-                self.tree_mut().boxes[usize::from(id)]
-                    .cache
-                    .store(input, output);
+                self.tree_mut().cache(usize::from(id), input, output);
             }
 
             #[inline]
             fn cache_clear(&mut self, id: taffy::NodeId) {
-                self.tree_mut().boxes[usize::from(id)].cache.clear();
+                self.tree_mut().boxes[usize::from(id)].clear_cache();
             }
         }
 

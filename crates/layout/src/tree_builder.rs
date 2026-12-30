@@ -1682,6 +1682,8 @@ impl BoxTree {
                     ),
                     None => role_taffy_style(&style, b.role, calcs),
                 };
+                b.sizes_itself =
+                    b.replaced.is_some() && crate::sizes_itself(&style, container.as_deref());
                 if b.webkit_box_item
                     && let Some(container) = &container
                 {
@@ -1972,6 +1974,7 @@ impl BoxTree {
             // As a flex item, its parent's `set_content` makes it again.
             layout_box.taffy_style =
                 crate::replaced_taffy_style(&style, role, &replaced, None, &self.calcs);
+            layout_box.sizes_itself = crate::sizes_itself(&style, None);
             layout_box.replaced = Some(replaced);
             let index = self.allocate(layout_box);
             self.elements.insert(id, index);

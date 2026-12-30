@@ -1523,7 +1523,8 @@ pub(crate) trait TableCompute: LayoutDriver + Sized {
         // `ComputeCaptionMinMax`).
         let mut caption_min = 0.0f32;
         for &caption in &grid.captions {
-            caption_min = caption_min.max(self.width(caption.into(), AvailableSpace::MinContent));
+            caption_min =
+                caption_min.max(self.width(caption.into(), AvailableSpace::MinContent, None));
         }
         let table_min = (grid_min + spacing_x + inset_x).max(caption_min);
         let table_max = (grid_max + spacing_x + inset_x).max(table_min);
@@ -3094,7 +3095,7 @@ impl BoxTree {
         }
         b.collapsed_border = border;
         b.taffy_style.border = border_rect(border.unwrap_or(b.style.border.width));
-        b.cache.clear();
+        b.clear_cache();
     }
 
     /// Cell `index`'s edges at `width` (what its percentages are of), its

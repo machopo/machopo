@@ -548,6 +548,28 @@ fn boxes_beside_floats_are_laid_out_without_the_cache() {
     );
 }
 
+/// One whose float has gone has the cache again.
+#[test]
+fn a_box_without_its_float_is_laid_out_with_the_cache() {
+    let mut page = Page::build(&format!(
+        "{AHEM}<div style='width: 200px'><div><b id=float style='float: left'>X</b>XX</div>
+           <p id=after>XX</p></div>"
+    ));
+    page.lay_out();
+    let mut again = |float: &str, after: &str| {
+        for (id, style) in [("float", float), ("after", after)] {
+            page.change(|cx, document| {
+                cx.set_attribute(find(cx, document, id), "style", style);
+            });
+            page.lay_out();
+        }
+        page.layout.laid_out_beside_floats
+    };
+    // Its block, and those around that share its formatting context.
+    assert_eq!(again("float: left; color: red", "width: 100px"), 3);
+    assert_eq!(again("", "width: 50px"), 0);
+}
+
 /// A line beside floats is broken again from its start: lower down, where
 /// a band has room for its content; in less room once it turns out taller
 /// than its band; without a float that turned out on the next line; and

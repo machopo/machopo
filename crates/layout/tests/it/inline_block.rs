@@ -320,6 +320,380 @@ fn canvases_are_replaced_elements_as_big_as_their_bitmaps() {
     assert!(laid.fragments["fallback"].lines.is_empty());
 }
 
+/// A percentage of its containing block's height sizes a replaced element,
+/// on a line, among blocks, floated or out of flow, and its width follows
+/// through its ratio (CSS 2 § 10.5; Chrome 152's sizes).
+#[test]
+fn replaced_elements_take_percentages_of_a_definite_height() {
+    let canvas = "canvas width=200 height=100";
+    let iframe = "iframe frameborder=0";
+    let mut cases = vec![];
+    for at in [
+        "",
+        "display: block",
+        "float: left",
+        "position: absolute; left: 0; top: 0",
+    ] {
+        let positioned = at.contains("absolute");
+        for (container, element, style, expected) in [
+            ("height: 300px", canvas, "height: 100%", (600.0, 300.0)),
+            (
+                "height: 300px",
+                canvas,
+                "height: 50%; width: 40px",
+                (40.0, 150.0),
+            ),
+            (
+                "height: 300px",
+                canvas,
+                "height: 50%; width: 400px; max-width: 50px",
+                (50.0, 150.0),
+            ),
+            // Its minimum and maximum height aren't its width's.
+            (
+                "height: 300px",
+                canvas,
+                "min-height: 50%; width: 40px",
+                (40.0, 150.0),
+            ),
+            (
+                "height: 300px",
+                canvas,
+                "max-height: 10%; width: 400px",
+                (400.0, 30.0),
+            ),
+            (
+                "height: 300px",
+                canvas,
+                "height: calc(100% - 20px)",
+                (560.0, 280.0),
+            ),
+            ("height: 300px", canvas, "min-height: 100%", (600.0, 300.0)),
+            ("height: 60px", canvas, "max-height: 100%", (120.0, 60.0)),
+            (
+                "height: 60px",
+                canvas,
+                "height: 80px; max-height: 50%",
+                (60.0, 30.0),
+            ),
+            (
+                "height: 300px",
+                canvas,
+                "height: 100%; max-width: 50px",
+                (50.0, 300.0),
+            ),
+            // The ratio is the content box's, whatever `box-sizing`.
+            (
+                "height: 300px",
+                canvas,
+                "height: 100%; padding: 10px; border: 1px solid; box-sizing: border-box",
+                (578.0, 300.0),
+            ),
+            (
+                "height: 300px",
+                canvas,
+                "height: 100%; padding: 10px",
+                (620.0, 320.0),
+            ),
+            // The height its ratio gives the containing block.
+            (
+                "aspect-ratio: 2; width: 200px",
+                canvas,
+                "height: 50%",
+                (100.0, 50.0),
+            ),
+            ("aspect-ratio: 10", canvas, "height: 100%", (120.0, 60.0)),
+            (
+                "aspect-ratio: 10; box-sizing: border-box; padding: 10px",
+                canvas,
+                "height: 100%",
+                if positioned {
+                    (120.0, 60.0)
+                } else {
+                    (80.0, 40.0)
+                },
+            ),
+            // With `auto`, the content box's.
+            (
+                "aspect-ratio: auto 10; box-sizing: border-box; padding: 10px",
+                canvas,
+                "height: 100%",
+                if positioned {
+                    (156.0, 78.0)
+                } else {
+                    (116.0, 58.0)
+                },
+            ),
+            (
+                "aspect-ratio: 2; width: 200px; box-sizing: border-box; padding: 20px;
+                 border: 5px solid",
+                canvas,
+                "height: 50%; width: 10px",
+                // Out of flow, of the padding box.
+                (10.0, if positioned { 45.0 } else { 25.0 }),
+            ),
+            // One without a ratio keeps its width.
+            ("height: 60px", iframe, "height: 100%", (300.0, 60.0)),
+            (
+                "height: 60px",
+                iframe,
+                "height: 100%; width: 100%",
+                (600.0, 60.0),
+            ),
+            // A control's is of the same height.
+            (
+                "height: 60px",
+                "textarea",
+                "height: 100%; width: 50px; box-sizing: border-box",
+                (50.0, 60.0),
+            ),
+        ] {
+            cases.push((container, element, format!("{at}; {style}"), expected));
+        }
+    }
+    let mut html = String::from("<body style='margin: 0; width: 600px'>");
+    for (i, (container, element, style, _)) in cases.iter().enumerate() {
+        let name = element.split(' ').next().unwrap_or(element);
+        html += &format!(
+            "<div style='display: flow-root'><div style='position: relative; {container}'>
+               <{element} id=e{i} style='{style}'></{name}></div></div>"
+        );
+    }
+    let laid = lay_out(&html);
+    for (i, (container, element, style, (width, height))) in cases.iter().enumerate() {
+        assert_eq!(
+            laid.rect(&format!("e{i}")).size(),
+            SizeF::new(*width, *height),
+            "{element}, {style} in {container}"
+        );
+    }
+}
+
+/// Whatever makes the containing block's height definite: a `calc()`, its
+/// line in a flex container, its track; and where a percentage of it goes
+/// between insets and margins.
+#[test]
+fn percentage_heights_in_flex_items_grid_items_and_between_insets() {
+    let canvas = |id: &str, style: &str| {
+        format!("<canvas id={id} width=200 height=100 style='height: 100%; {style}'></canvas>")
+    };
+    let iframe = |id: &str, style: &str| {
+        format!(
+            "<iframe id={id} frameborder=0 style='position: absolute; inset: 0; height: 50%;
+               {style}'></iframe>"
+        )
+    };
+    let laid = lay_out(&format!(
+        "<body style='margin: 0; width: 600px; font-size: 0'>
+         <div style='height: 200px'><div style='height: calc(50% + 10px)'>{}</div></div>
+         <div style='height: 200px'><div style='height: calc(50% + 10px); float: left'>{}</div></div>
+         <div style='display: flex; height: 60px'><div>{}</div></div>
+         <div style='display: flex; flex-direction: column; height: 60px'>
+           <div style='flex: 1; min-height: 0'>{}</div></div>
+         <div style='display: flex; flex-direction: column; height: 60px'>
+           <div style='flex: 1; min-height: 0; height: fit-content'>{}</div></div>
+         <div style='position: relative; height: 60px'>
+           <div style='position: absolute; height: stretch'>{}</div></div>
+         <div style='display: grid; grid-template-rows: 60px'><div>{}</div></div>
+         <div style='display: flex; flex-direction: column; height: 100px; align-items: start'>{}
+           <div id=beside style='flex: 0 1 100px'></div></div>
+         <div style='width: 300px; height: 60px'>{}{}</div>
+         <div style='height: 60px'><div id=shrunk style='float: left; height: 100%'>{}</div></div>
+         <div id=narrow style='width: min-content; height: 60px'>{}</div>
+         <div style='position: relative; height: 60px'>{}{}{}{}{}{}{}{}</div>",
+        canvas("calc", ""),
+        canvas("float-calc", "display: block"),
+        canvas("item", "display: block"),
+        canvas("column-item", "display: block"),
+        canvas("flexed", ""),
+        canvas("stretched", ""),
+        canvas("cell", "display: block"),
+        canvas("kept", "min-height: 70%"),
+        canvas("centered", "display: block; margin: 0 auto"),
+        canvas("justified", "display: block; justify-self: stretch"),
+        canvas("wider", "display: block; min-width: 150%"),
+        canvas("compressed", "display: block; max-width: 100%"),
+        iframe("inset", ""),
+        iframe("tall", "align-self: stretch"),
+        iframe("wide", "justify-self: stretch"),
+        iframe(
+            "stretch",
+            "left: 10px; right: 10px; width: stretch; justify-self: center"
+        ),
+        iframe("end", "justify-self: end; align-self: end"),
+        iframe("wide-given", "width: 100px; justify-self: stretch"),
+        iframe("end-given", "width: 100px; justify-self: end"),
+        iframe(
+            "tall-auto",
+            "height: auto; min-height: 50%; align-self: stretch"
+        ),
+    ));
+    for id in ["calc", "float-calc"] {
+        assert_eq!(laid.rect(id).size(), SizeF::new(220.0, 110.0), "{id}");
+    }
+    for id in [
+        "item",
+        "column-item",
+        "flexed",
+        "stretched",
+        "cell",
+        "centered",
+    ] {
+        assert_eq!(laid.rect(id).size(), SizeF::new(120.0, 60.0), "{id}");
+    }
+    assert_eq!(laid.rect("centered").x, 90.0);
+    assert_eq!(laid.rect("justified").size(), SizeF::new(300.0, 60.0));
+    // Its percentage `min-width` is of the width it gives its container.
+    assert_eq!(laid.rect("shrunk").width, 120.0);
+    assert_eq!(laid.rect("wider").size(), SizeF::new(180.0, 60.0));
+    // An item is a flex container's to size: shrunk down to its minimum.
+    assert_eq!(laid.rect("kept").size(), SizeF::new(140.0, 70.0));
+    assert_eq!(laid.rect("beside").height, 30.0);
+    // A percentage `max-width` takes no room in a min-content width.
+    assert_eq!(laid.rect("narrow").width, 0.0);
+    assert_eq!(laid.rect("compressed").width, 0.0);
+    // A percentage isn't `auto`, which alone stretches.
+    let top = laid.rect("inset").y;
+    let at = |id| {
+        let rect = laid.rect(id);
+        (rect.x, rect.y - top, rect.width, rect.height)
+    };
+    assert_eq!(at("inset"), (0.0, 0.0, 300.0, 30.0));
+    assert_eq!(at("tall"), (0.0, 0.0, 300.0, 30.0));
+    assert_eq!(at("wide"), (0.0, 0.0, 600.0, 30.0));
+    assert_eq!(at("stretch"), (10.0, 0.0, 580.0, 30.0));
+    assert_eq!(at("end"), (300.0, 30.0, 300.0, 30.0));
+    assert_eq!(at("wide-given"), (0.0, 0.0, 100.0, 30.0));
+    assert_eq!(at("end-given"), (500.0, 0.0, 100.0, 30.0));
+    assert_eq!(at("tall-auto"), (0.0, 0.0, 300.0, 60.0));
+}
+
+/// How narrow a percentage lets an element be: a replaced element by its
+/// `width` or `max-width`, a control by its `width` alone (Chrome 152).
+#[test]
+fn percentages_that_narrow_a_replaced_element_or_control() {
+    for at in ["", "display: block; height: 50%"] {
+        let narrowest = |element: &str, style: &str| {
+            let laid = lay_out(&format!(
+                "<body style='margin: 0; font-size: 0'><div style='height: 90px'><div id=around
+                   style='height: 100%; width: min-content'><{element}
+                   style='border: 0; padding: 0; {at}; {style}'></{element}></div></div>"
+            ));
+            laid.rect("around").width
+        };
+        for element in ["canvas", "iframe"] {
+            assert!(narrowest(element, "") > 0.0);
+            assert_eq!(narrowest(element, "width: 50%"), 0.0, "{element} {at}");
+            assert_eq!(narrowest(element, "max-width: 50%"), 0.0, "{element} {at}");
+        }
+        for element in ["textarea", "select"] {
+            let auto = narrowest(element, "width: 70px");
+            assert_eq!(auto, 70.0);
+            assert_eq!(narrowest(element, "width: 50%"), 0.0, "{element} {at}");
+            let limited = narrowest(element, "width: 70px; max-width: 50%");
+            assert_eq!(limited, 70.0, "{element} {at}");
+        }
+    }
+}
+
+/// With no definite height to be of, a percentage height is `auto` and a
+/// percentage `min-height` or `max-height` none.
+#[test]
+fn percentage_heights_of_no_definite_height_are_auto() {
+    let containers = [
+        "",
+        "min-height: 300px",
+        "max-height: 60px",
+        "position: absolute",
+        "position: absolute; height: fit-content",
+        "height: fit-content",
+        "float: left; height: min-content",
+        "float: left",
+        "display: inline-block",
+    ];
+    let cases: Vec<(&str, &str)> = ["", "display: block", "float: left"]
+        .into_iter()
+        .flat_map(|at| containers.map(|container| (at, container)))
+        .collect();
+    let mut html = String::from("<body style='margin: 0; width: 600px; font-size: 0'>");
+    for (i, (at, container)) in cases.iter().enumerate() {
+        html += &format!(
+            "<div style='display: flow-root'><div id=c{i} style='{container}'><canvas id=half{i}
+               width=200 height=100 style='{at}; height: 50%'></canvas></div></div>
+             <div style='display: flow-root'><div style='{container}'><canvas id=clamped{i}
+               width=200 height=100 style='{at}; min-height: 200%; max-height: 10%'></canvas></div>
+             </div>"
+        );
+    }
+    let laid = lay_out(&html);
+    for (i, (at, container)) in cases.iter().enumerate() {
+        let natural = SizeF::new(200.0, 100.0);
+        let what = format!("{at} in {container}");
+        assert_eq!(laid.rect(&format!("half{i}")).size(), natural, "{what}");
+        assert_eq!(laid.rect(&format!("clamped{i}")).size(), natural, "{what}");
+        // Nor does it make the container wider or narrower.
+        if container.contains("absolute") || container.contains("float") {
+            assert_eq!(laid.rect(&format!("c{i}")).width, 200.0, "{what}");
+        }
+    }
+    // With only a ratio, it is as wide as the containing block then.
+    let laid = lay_out(
+        "<body style='margin: 0'>
+           <div style='width: 100px'><svg id=block viewBox='0 0 2 1'
+             style='display: block; height: 100%'></svg></div>
+           <div style='width: 100px'><svg id=inline viewBox='0 0 2 1' style='height: 100%'></svg></div>
+           <div style='width: 100px; height: 30px'><svg id=definite viewBox='0 0 2 1'
+             style='height: 100%'></svg></div>",
+    );
+    assert_eq!(laid.rect("block").size(), SizeF::new(100.0, 50.0));
+    assert_eq!(laid.rect("inline").size(), SizeF::new(100.0, 50.0));
+    assert_eq!(laid.rect("definite").size(), SizeF::new(60.0, 30.0));
+}
+
+/// Beside a block, what is on a line is in an anonymous block: percentage
+/// heights there are of the block's around it (CSS 2 § 9.2.1.1), as wide
+/// as its content where it is shrunk to fit.
+#[test]
+fn percentage_heights_in_an_anonymous_block_are_of_its_parents() {
+    let laid = lay_out(
+        "<body style='margin: 0; font-size: 0'>
+         <div style='height: 300px'><p style='margin: 0; height: 10px'></p>
+           <canvas id=inline width=200 height=100 style='height: 100%'></canvas>
+           <b id=atomic style='display: inline-block; height: 50%; width: 5px'></b>
+           <canvas id=float width=20 height=10 style='float: left; height: 100%'></canvas></div>
+         <div style='overflow: hidden'>
+         <div id=fits style='float: left; height: 60px'><p style='margin: 0'></p>
+           <canvas id=in-fits width=200 height=100 style='height: 100%'></canvas></div>
+         <div id=fits-block style='float: left; height: 60px'>
+           <canvas id=block width=200 height=100 style='display: block; height: 100%'></canvas></div>
+         <div id=fits-line style='float: left; height: 60px'>
+           <canvas width=200 height=100 style='height: 100%'></canvas></div>
+         <div id=fits-floats style='float: left; height: 60px'>.
+           <canvas width=200 height=100 style='height: 100%; float: left'></canvas></div>
+         <div style='height: 80px'><div id=fits-calc style='float: left; height: calc(50% + 20px)'>
+           <p style='margin: 0'></p><canvas width=200 height=100 style='height: 100%'></canvas>
+         </div></div>
+         <div id=fits-padded style='float: left; height: 60px; padding: 10px'>
+           <canvas width=200 height=100 style='height: 100%'></canvas></div></div>",
+    );
+    assert_eq!(laid.rect("inline").size(), SizeF::new(600.0, 300.0));
+    assert_eq!(laid.rect("atomic").height, 150.0);
+    assert_eq!(laid.rect("float").size(), SizeF::new(600.0, 300.0));
+    let fitted = SizeF::new(120.0, 60.0);
+    assert_eq!(laid.rect("in-fits").size(), fitted);
+    assert_eq!(laid.rect("block").size(), fitted);
+    for id in [
+        "fits",
+        "fits-block",
+        "fits-line",
+        "fits-floats",
+        "fits-calc",
+    ] {
+        assert_eq!(laid.rect(id).size(), fitted, "{id}");
+    }
+    assert_eq!(laid.rect("fits-padded").size(), SizeF::new(140.0, 80.0));
+}
+
 /// Atomic inline-blocks and replaced canvases honor `fit-content(<lp>)`,
 /// `stretch` / `-webkit-fill-available`, and keyword `min-width` / `max-width`.
 #[test]

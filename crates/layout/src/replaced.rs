@@ -403,7 +403,13 @@ impl Replaced {
     /// given, it fills the containing block's width, its height through the ratio
     /// (CSS 2 § 10.3.2; Blink's `ComputeReplacedSize`). Not an image that isn't
     /// there, which has no size, nor a form control, which isn't a replaced element.
-    pub(crate) fn fills_width(&self, style: &ComputedStyle) -> bool {
+    /// `containing_height` is the containing block's, if definite: a
+    /// percentage height is `auto` without one.
+    pub(crate) fn fills_width(
+        &self,
+        style: &ComputedStyle,
+        containing_height: Option<f32>,
+    ) -> bool {
         use computed_style::Contain;
         let contain = crate::applied_containment(style);
         let takes_given_ratio =
@@ -413,7 +419,15 @@ impl Replaced {
             && (self.ratio().is_some() || takes_given_ratio)
             && self.effective_ratio(style).0.is_some()
             && !style.box_data.width.is_length_percentage()
-            && !style.box_data.height.is_length_percentage()
+            && specified_size(&style.box_data.height, containing_height).is_none()
+    }
+
+    /// Whether its size takes its containing block's height: a percentage
+    /// in its `height`, `min-height` or `max-height`.
+    pub(crate) fn needs_containing_height(style: &ComputedStyle) -> bool {
+        style.box_data.height.has_percent()
+            || style.box_data.min_height.has_percent()
+            || style.box_data.max_height.has_percent()
     }
 
     /// The natural size after applying `size` or `inline-size` containment and
@@ -486,12 +500,14 @@ impl Replaced {
     }
 
     /// The used content-box size (CSS 2 § 10.3.2 and § 10.6.2), with
-    /// percentages of `percent_base`, the containing block's width (a
-    /// percentage height counts as `auto`, the containing block's height
-    /// not being known here). With no definite width (`None`, a max-content
-    /// size), a percentage width counts as `auto`, and percentages in the
-    /// padding as 0 (css-sizing 3, "cyclic percentage"). A size given on one axis gives the other
-    /// through the natural aspect ratio; with neither, the natural size.
+    /// percentages of `percent_base`, the containing block's width, and of
+    /// `containing_height`, its height. With no definite width (`None`, a
+    /// max-content size), a percentage width counts as `auto`, and
+    /// percentages in the padding as 0 (css-sizing 3, "cyclic percentage");
+    /// with no definite height, a percentage height counts as `auto` (CSS 2
+    /// § 10.5), and a percentage `min-height` or `max-height` as none. A
+    /// size given on one axis gives the other through the natural aspect
+    /// ratio; with neither, the natural size.
     /// Without an image (loading, failed, no `src`) the natural size is
     /// 0×0, so only what the style gives takes room. With a natural ratio,
     /// `min-*` and `max-*` keep it (CSS 2 § 10.4): an `auto` axis follows
@@ -502,8 +518,13 @@ impl Replaced {
     /// ratio; with inline-size containment, no natural width (css-contain
     /// 2, "size containment"; Blink's `LayoutReplaced` with
     /// `ShouldApplySizeContainment`).
-    pub(crate) fn content_size(&self, style: &ComputedStyle, percent_base: Option<f32>) -> SizeF {
-        let size = self.unclamped_content_size(style, percent_base);
+    pub(crate) fn content_size(
+        &self,
+        style: &ComputedStyle,
+        percent_base: Option<f32>,
+        containing_height: Option<f32>,
+    ) -> SizeF {
+        let size = self.unclamped_content_size(style, percent_base, containing_height);
         let extra = Extra::of(style, percent_base.unwrap_or(0.0));
         let stretch_content_width = percent_base.map(|base| {
             let margin = |side: &LengthPercentageOrAuto| match side {
@@ -519,7 +540,7 @@ impl Replaced {
         let width_auto = !(matches!(style.box_data.width, computed_style::Size::Stretch)
             && percent_base.is_some())
             && specified_size(&style.box_data.width, percent_base).is_none();
-        let height_auto = specified_size(&style.box_data.height, None).is_none();
+        let height_auto = specified_size(&style.box_data.height, containing_height).is_none();
         let natural = self.sizing_size();
         // In the content box, as the sizes are (`box-sizing`).
         let bounds = |min: &computed_style::Size,
@@ -575,7 +596,7 @@ impl Replaced {
         let (min_h, max_h) = bounds(
             &style.box_data.min_height,
             &style.box_data.max_height,
-            None,
+            containing_height,
             None,
             intrinsic_h,
             &|h| extra.to_content_height(h),
@@ -672,6 +693,7 @@ impl Replaced {
         &self,
         style: &ComputedStyle,
         percent_base: Option<f32>,
+        containing_height: Option<f32>,
     ) -> SizeF {
         let extra = Extra::of(style, percent_base.unwrap_or(0.0));
         let width = match &style.box_data.width {
@@ -688,8 +710,8 @@ impl Replaced {
             }),
             other => specified_size(other, percent_base).map(|w| extra.to_content_width(w)),
         };
-        let height =
-            specified_size(&style.box_data.height, None).map(|h| extra.to_content_height(h));
+        let height = specified_size(&style.box_data.height, containing_height)
+            .map(|h| extra.to_content_height(h));
         let natural = self.contained_natural_size(style);
         let (ratio, uses_box_sizing) = self.effective_ratio(style);
         let border_box_ratio = uses_box_sizing && style.box_data.box_sizing == BoxSizing::BorderBox;
@@ -725,7 +747,7 @@ impl Replaced {
                     .unwrap_or(0.0),
                 h,
             ),
-            (None, None) => match ratio.filter(|_| self.fills_width(style)) {
+            (None, None) => match ratio.filter(|_| self.fills_width(style, containing_height)) {
                 // With no containing block width (a max-content size), the
                 // default object size's width.
                 Some(ratio) => {
@@ -935,7 +957,7 @@ mod tests {
     /// width.
     #[test]
     fn svg_images_size_by_what_they_have() {
-        let size = |image: &Replaced, w, h| image.content_size(&with(w, h), Some(400.0));
+        let size = |image: &Replaced, w, h| image.content_size(&with(w, h), Some(400.0), None);
         let both = svg_image(Some(20.0), Some(10.0), Some(2.0));
         assert_eq!(size(&both, AUTO, AUTO), SizeF::new(20.0, 10.0));
         let width_and_ratio = svg_image(Some(40.0), None, Some(2.0));
@@ -964,7 +986,7 @@ mod tests {
     #[test]
     fn sizes_follow_the_natural_ratio() {
         let image = loaded(40, 30);
-        let size = |w, h| image.content_size(&with(w, h), Some(200.0));
+        let size = |w, h| image.content_size(&with(w, h), Some(200.0), None);
         assert_eq!(size(AUTO, AUTO), SizeF::new(40.0, 30.0));
         assert_eq!(size(px(80.0), AUTO), SizeF::new(80.0, 60.0));
         assert_eq!(size(AUTO, px(15.0)), SizeF::new(20.0, 15.0));
@@ -976,7 +998,7 @@ mod tests {
         assert_eq!(size(AUTO, half()), SizeF::new(40.0, 30.0));
         // With no definite width, a percentage width is `auto` too.
         assert_eq!(
-            image.content_size(&with(half(), AUTO), None),
+            image.content_size(&with(half(), AUTO), None, None),
             SizeF::new(40.0, 30.0)
         );
     }
@@ -1017,7 +1039,7 @@ mod tests {
     #[test]
     fn without_an_image_only_the_style_takes_room() {
         let image = missing();
-        let size = |w, h| image.content_size(&with(w, h), Some(200.0));
+        let size = |w, h| image.content_size(&with(w, h), Some(200.0), None);
         assert_eq!(size(AUTO, AUTO), SizeF::new(0.0, 0.0));
         assert_eq!(size(px(30.0), px(20.0)), SizeF::new(30.0, 20.0));
         assert_eq!(size(px(30.0), AUTO), SizeF::new(30.0, 0.0));
@@ -1036,13 +1058,13 @@ mod tests {
         let style = Arc::new(style);
         // 60px border box, 20px of padding: 40px content, 30px high.
         assert_eq!(
-            image.content_size(&style, Some(200.0)),
+            image.content_size(&style, Some(200.0), None),
             SizeF::new(40.0, 30.0)
         );
         let mut style = ComputedStyle::initial();
         style.box_data_mut().max_width = MaxSize::Px(20.0);
         let style = Arc::new(style);
-        assert_eq!(image.content_size(&style, Some(200.0)).width, 20.0);
+        assert_eq!(image.content_size(&style, Some(200.0), None).width, 20.0);
     }
 
     /// `min-*` and `max-*` keep an image's ratio (CSS 2 § 10.4), as
@@ -1062,7 +1084,7 @@ mod tests {
             box_data.min_height = min_px(min[1]);
             box_data.max_width = max_w;
             box_data.max_height = max_h;
-            let size = image.content_size(&style, Some(500.0));
+            let size = image.content_size(&style, Some(500.0), None);
             (size.width, size.height)
         };
         let cases = [
@@ -1131,7 +1153,7 @@ mod tests {
         box_data.max_width = MaxSize::Px(60.0);
         box_data.min_height = computed_style::Size::Px(40.0);
         style.surround_mut().padding = computed_style::Sides::all_cloned(five);
-        let size = image.content_size(&style, Some(500.0));
+        let size = image.content_size(&style, Some(500.0), None);
         assert_eq!((size.width, size.height), (50.0, 30.0));
     }
 }
