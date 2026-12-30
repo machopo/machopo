@@ -32,7 +32,7 @@ use std::process::ExitCode;
 
 use browser::{HostMappingRules, NetworkContextParams};
 use ipc::platform::InheritError;
-use protocol::gpu_channel::{GpuPreferences, WebGlDrivers};
+use protocol::gpu_channel::{GpuPreferences, GpuRasterDrivers, WebGlDrivers};
 use shell::chrome::UiLayout;
 use shell::devtools_http_handler::{self, AllowedOrigins};
 use shell::theme::ColorMode;
@@ -63,6 +63,7 @@ usage: machopo [--ui-layout LAYOUT] [--ui-theme THEME] [--scale F] [--test-fonts
            [--gpu-process | --in-process-gpu]
            [--gpu-watchdog-timeout-seconds N | --disable-gpu-watchdog]
            [--disable-accelerated-video-decode] [--webgl off|gpu|any]
+           [--gpu-raster off|gpu|any]
            [--remote-debugging-port PORT [--remote-allow-origins ORIGINS]]
            [URL|PATH]
        machopo --remote-debugging-pipe [--headless [--hang-timeout MS]
@@ -76,6 +77,7 @@ usage: machopo [--ui-layout LAYOUT] [--ui-theme THEME] [--scale F] [--test-fonts
            [--gpu-process | --in-process-gpu]
            [--gpu-watchdog-timeout-seconds N | --disable-gpu-watchdog]
            [--disable-accelerated-video-decode] [--webgl off|gpu|any]
+           [--gpu-raster off|gpu|any]
            [--remote-debugging-port PORT [--remote-allow-origins ORIGINS]]
 
 Options that take a value take it as --name VALUE or --name=VALUE.";
@@ -160,6 +162,12 @@ Options:
                       WebGL; a GPU's (or Windows' own that draws on the
                       CPU, where there is no GPU), which is the default;
                       or also one that draws on the CPU, for tests.
+  --gpu-raster off|gpu|any
+                      What the GPU process draws of the pages: only the
+                      window, from what the pages' own processes drew on
+                      the CPU, which is the default; the shapes and text
+                      in them too, on a GPU; or also on a driver that
+                      draws on the CPU, for tests.
   --no-sandbox        A renderer process isn't put in the operating
                       system's sandbox, nor the GPU process, as
                       Chromium's switch: a page that takes over its
@@ -375,8 +383,8 @@ struct Args {
     no_sandbox: bool,
     /// `--gpu-watchdog-timeout-seconds` or `--disable-gpu-watchdog`.
     gpu_watchdog: viz::Watchdog,
-    /// `--disable-accelerated-video-decode` and `--webgl`: what drivers may do besides
-    /// draw the window.
+    /// `--disable-accelerated-video-decode`, `--webgl` and `--gpu-raster`: what drivers
+    /// may do besides draw the window.
     gpu_preferences: GpuPreferences,
     /// `--allow-third-party-modules`: a renderer process and the GPU
     /// process may load DLLs that Microsoft didn't sign.
@@ -464,7 +472,7 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Command, String>
     let mut gpu_preferences = GpuPreferences {
         decodes_videos: true,
         webgl: WebGlDrivers::Gpu,
-        ..Default::default()
+        gpu_raster: GpuRasterDrivers::Off,
     };
     let mut allow_third_party_modules = false;
     let mut remote_debugging_port = None;
@@ -554,6 +562,10 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Command, String>
             }
             shell::WEBGL_SWITCH => {
                 gpu_preferences.webgl = shell::parse_webgl(&value(shell::WEBGL_SWITCH)?)?;
+            }
+            shell::GPU_RASTER_SWITCH => {
+                let drivers = value(shell::GPU_RASTER_SWITCH)?;
+                gpu_preferences.gpu_raster = shell::parse_gpu_raster(&drivers)?;
             }
             "--no-sandbox" => no_sandbox = true,
             "--disable-audio-output" => disable_audio_output = true,
@@ -1626,6 +1638,25 @@ mod tests {
         assert!(parse(&["--webgl", "on"]).is_err());
         assert!(parse(&["--webgl"]).is_err());
         assert!(help().contains("--webgl off|gpu|any"));
+    }
+
+    #[test]
+    fn a_gpu_draws_the_pages_tiles_if_told_to() {
+        assert_eq!(run(&[]).gpu_preferences.gpu_raster, GpuRasterDrivers::Off);
+        for (value, drivers) in [
+            ("off", GpuRasterDrivers::Off),
+            ("gpu", GpuRasterDrivers::Gpu),
+            ("any", GpuRasterDrivers::Any),
+        ] {
+            let window = run(&["--gpu-raster", value]);
+            assert_eq!(window.gpu_preferences.gpu_raster, drivers);
+            let piped = run(&["--remote-debugging-pipe", &format!("--gpu-raster={value}")]);
+            assert_eq!(piped.gpu_preferences.gpu_raster, drivers);
+            assert_eq!(piped.gpu_preferences.webgl, WebGlDrivers::Gpu);
+        }
+        assert!(parse(&["--gpu-raster", "on"]).is_err());
+        assert!(parse(&["--gpu-raster"]).is_err());
+        assert!(help().contains("--gpu-raster off|gpu|any"));
     }
 
     /// Pages wait for the user to act on them before they play, as Chrome's do,

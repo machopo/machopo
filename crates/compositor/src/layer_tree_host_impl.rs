@@ -17,6 +17,7 @@ use protocol::viz::{
 use raster::PlaybackParams;
 
 use crate::DocumentId;
+use crate::gpu_raster::GpuRaster;
 use crate::input_handler::{EventDisposition, InputOutcome};
 use crate::overlay_scrollbar::{
     AxisGeometry, OverlayScrollbarController, SCROLLBAR_PAGE_RATIO,
@@ -233,6 +234,8 @@ pub(crate) struct TilesPrepared {
     pub(crate) gpu_but_images: usize,
     pub(crate) images: usize,
     pub(crate) patterns: usize,
+    /// Of those rastered, those that the GPU process draws.
+    pub(crate) on_gpu: usize,
 }
 
 impl TilesPrepared {
@@ -735,18 +738,18 @@ pub struct LayerTreeHostImpl {
 /// A tile to raster: which, how, and with which of its list's ops. With
 /// `expect`, it is of one color already, as its ops told; a debug build
 /// rasters it to check.
-struct RasterJob {
-    layer: usize,
-    tile: (u64, u64),
-    list: Arc<compositor_paint::DisplayItemList>,
-    params: PlaybackParams,
-    ops: Vec<usize>,
-    expect: Option<Color>,
+pub(crate) struct RasterJob {
+    pub(crate) layer: usize,
+    pub(crate) tile: (u64, u64),
+    pub(crate) list: Arc<compositor_paint::DisplayItemList>,
+    pub(crate) params: PlaybackParams,
+    pub(crate) ops: Vec<usize>,
+    pub(crate) expect: Option<Color>,
 }
 
 /// What a tile came out as: of one color, or its pixels, made a shared
-/// image (and not kept) by the thread that rastered it.
-enum Rastered {
+/// image (and not kept) by the thread that rastered it, or by the GPU process.
+pub(crate) enum Rastered {
     Solid {
         color: Color,
         cpu_only: raster::CpuOnly,
@@ -1170,8 +1173,10 @@ impl LayerTreeHostImpl {
 
     /// `ReleaseTileResources`: every tile with a resource goes (its shared
     /// image with it), to be rastered again at the next `prepare_tiles`;
-    /// those of one color stay, and all of the next frame is damaged.
-    fn release_tile_resources(&mut self) {
+    /// those of one color stay, and all of the next frame is damaged. Whether
+    /// any did.
+    pub(crate) fn release_tile_resources(&mut self) -> bool {
+        let mut released = false;
         for tree in [&mut self.pending_tree, &mut self.active_tree]
             .into_iter()
             .flatten()
@@ -1179,10 +1184,12 @@ impl LayerTreeHostImpl {
             for layer in &mut tree.layers {
                 match layer {
                     LayerImpl::Picture(layer) => {
+                        let before = layer.tiling.tiles.len();
                         layer.tiling.tiles.retain(|_, tile| {
                             !tile.incomplete_images
                                 && !matches!(tile.draw_info, Some(TileDrawInfo::Resource(..)))
                         });
+                        released |= layer.tiling.tiles.len() != before;
                     }
                     LayerImpl::Surface(_) | LayerImpl::Texture(_) | LayerImpl::Video(_) => {}
                 }
@@ -1192,6 +1199,7 @@ impl LayerTreeHostImpl {
         self.needs_prepaint = false;
         self.drawn_at = None;
         self.tile_memory = TileMemory::default();
+        released
     }
 
     /// `SetVisible`: hidden, it lets go of its tiles at once (it draws no
@@ -2812,8 +2820,9 @@ impl LayerTreeHostImpl {
     /// side, so a scroll finds its tiles ready. The pending tree's, if
     /// there is one, so it can be activated; else the active tree's. Runs
     /// inline, on whichever thread the impl side is on.
-    pub(crate) fn prepare_tiles(&mut self) {
-        let _ = self.prepare_tiles_with_mode(PrepareTilesMode::FullInterest, None, None, false);
+    pub(crate) fn prepare_tiles(&mut self, gpu: &mut GpuRaster) {
+        let _ =
+            self.prepare_tiles_with_mode(PrepareTilesMode::FullInterest, None, None, false, gpu);
     }
 
     /// Visible-only (`cc::TilePriorityBin::NOW`) tile preparation: rasters
@@ -2821,8 +2830,8 @@ impl LayerTreeHostImpl {
     /// activation and frame submission are never blocked by offscreen prepaint,
     /// while retaining already-rastered tiles across the full interest rect
     /// and marking `needs_prepaint` if offscreen tiles remain to fill when idle.
-    pub(crate) fn prepare_tiles_visible(&mut self) {
-        let _ = self.prepare_tiles_with_mode(PrepareTilesMode::VisibleOnly, None, None, false);
+    pub(crate) fn prepare_tiles_visible(&mut self, gpu: &mut GpuRaster) {
+        let _ = self.prepare_tiles_with_mode(PrepareTilesMode::VisibleOnly, None, None, false, gpu);
     }
 
     /// Incremental background prepaint (`cc::TilePriorityBin::SOON`): rasters
@@ -2836,6 +2845,7 @@ impl LayerTreeHostImpl {
             None,
             None,
             false,
+            &mut GpuRaster::default(),
         );
     }
 
@@ -2848,12 +2858,14 @@ impl LayerTreeHostImpl {
         &mut self,
         max_jobs: usize,
         async_skip_attempted: Option<&std::collections::HashSet<(u64, u32)>>,
+        gpu: &mut GpuRaster,
     ) -> Vec<raster::ImageDecodeRequest> {
         self.prepare_tiles_with_mode(
             PrepareTilesMode::PrepaintChunk(max_jobs.max(1)),
             async_skip_attempted,
             None,
             false,
+            gpu,
         )
     }
 
@@ -2969,6 +2981,7 @@ impl LayerTreeHostImpl {
         prepaint_skip_attempted: Option<&std::collections::HashSet<(u64, u32)>>,
         checker_skip_attempted: Option<&std::collections::HashSet<(u64, u32)>>,
         retry_incomplete_visible: bool,
+        gpu: &mut GpuRaster,
     ) -> Vec<raster::ImageDecodeRequest> {
         let Some(tree) = (match mode {
             PrepareTilesMode::PrepaintChunk(_) => {
@@ -3336,17 +3349,22 @@ impl LayerTreeHostImpl {
                 skipped: skipped_images,
             }
         };
-        let raster = |job: &RasterJob| raster_one(job, skip_uncached_images);
-        let rastered: Vec<Rastered> = match (jobs.len() > 1)
-            .then(|| self.raster_pool.get_or_init())
-            .flatten()
-        {
-            Some(pool) => {
-                use rayon::prelude::*;
-                pool.install(|| jobs.par_iter().map(raster).collect())
-            }
-            None => jobs.iter().map(raster).collect(),
+        // What the GPU process draws of them, and here what is left.
+        let sink = self.frame_sink.frame_sink_id();
+        let drawn = gpu.raster(sink, images, cache, &jobs);
+        let left = drawn.iter().filter(|drawn| drawn.is_none()).count();
+        prepared.on_gpu = drawn.len().saturating_sub(left);
+        let raster = |(job, drawn): (&RasterJob, Option<Rastered>)| {
+            drawn.unwrap_or_else(|| raster_one(job, skip_uncached_images))
         };
+        let rastered: Vec<Rastered> =
+            match (left > 1).then(|| self.raster_pool.get_or_init()).flatten() {
+                Some(pool) => {
+                    use rayon::prelude::*;
+                    pool.install(|| jobs.par_iter().zip(drawn).map(raster).collect())
+                }
+                None => jobs.iter().zip(drawn).map(raster).collect(),
+            };
 
         // If every skipped image in a tile was already attempted once on this
         // active tree (e.g. evicted from the 128 MiB RasterCache under memory
@@ -3465,6 +3483,7 @@ impl LayerTreeHostImpl {
                 gpu_but_images = prepared.gpu_but_images,
                 images = prepared.images,
                 patterns = prepared.patterns,
+                on_gpu = prepared.on_gpu,
                 "prepared tiles"
             );
         }
@@ -3495,19 +3514,19 @@ impl LayerTreeHostImpl {
         self.raster_cache.fail_next_for_testing(times);
     }
 
-    pub(crate) fn prepare_tiles_if_scrolled(&mut self) {
+    pub(crate) fn prepare_tiles_if_scrolled(&mut self, gpu: &mut GpuRaster) {
         let Some(tree) = &self.active_tree else {
             return;
         };
         let now = (self.scroll_offset_in_pixels(tree), self.scroll_offsets());
         if self.tiles_prepared_for.as_ref() != Some(&now) {
-            self.prepare_tiles();
+            self.prepare_tiles(gpu);
         }
     }
 
     #[cfg(test)]
     pub(crate) fn prepare_tiles_visible_if_scrolled(&mut self) -> bool {
-        self.prepare_tiles_visible_if_scrolled_with_checker(None, false)
+        self.prepare_tiles_visible_if_scrolled_with_checker(None, false, &mut GpuRaster::default())
             .0
     }
 
@@ -3521,6 +3540,7 @@ impl LayerTreeHostImpl {
         &mut self,
         checker_skip_attempted: Option<&std::collections::HashSet<(u64, u32)>>,
         retry_incomplete_visible: bool,
+        gpu: &mut GpuRaster,
     ) -> (bool, Vec<raster::ImageDecodeRequest>) {
         let Some(tree) = &self.active_tree else {
             return (false, Vec::new());
@@ -3532,6 +3552,7 @@ impl LayerTreeHostImpl {
                 None,
                 checker_skip_attempted,
                 retry_incomplete_visible,
+                gpu,
             );
             return (true, skipped);
         }
@@ -5923,6 +5944,7 @@ mod tests {
 
     use super::{LayerImpl, TileDrawInfo};
     use crate::fake_gpu::FakeGpu;
+    use crate::gpu_raster::GpuRaster;
 
     /// Past the tile memory, the tiles nearest the viewport are kept: the
     /// visible ones first, and of those, those that fit; the visible ones
@@ -11261,7 +11283,7 @@ mod tests {
         // 1. VisibleOnly pass rasters only the 4 visible tiles (rows 0 and 1,
         //    2 columns each) and marks offscreen prepaint work pending.
         host_impl.commit(host.take_commit_state().unwrap());
-        host_impl.prepare_tiles_visible();
+        host_impl.prepare_tiles_visible(&mut GpuRaster::default());
         host_impl.activate();
         assert_eq!(host_impl.tiles_prepared().rastered, 4);
         assert_eq!(host_impl.resident_tiles(), 4);
@@ -11312,7 +11334,7 @@ mod tests {
         //    without re-rastering anything.
         host.set_viewport_rect_and_scale(Size::new(100, 64), 1.0, LocalSurfaceId::default());
         host_impl.commit(host.take_commit_state().unwrap());
-        host_impl.prepare_tiles_visible();
+        host_impl.prepare_tiles_visible(&mut GpuRaster::default());
         host_impl.activate();
         assert_eq!(host_impl.tiles_prepared().rastered, 0);
         assert_eq!(host_impl.resident_tiles(), 6);
@@ -11352,7 +11374,7 @@ mod tests {
         );
 
         host_impl.commit(host.take_commit_state().unwrap());
-        host_impl.prepare_tiles_visible();
+        host_impl.prepare_tiles_visible(&mut GpuRaster::default());
         host_impl.activate();
         assert_eq!(host_impl.resident_tiles(), 4);
         assert!(host_impl.needs_prepaint());

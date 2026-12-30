@@ -1,5 +1,6 @@
 //! `cc::SingleThreadProxy`: the impl side on the main thread itself.
 
+use crate::gpu_raster::GpuRaster;
 use crate::layer_tree_host_impl::LayerTreeHostImpl;
 use crate::{LayerTreeFrameSink, LayerTreeHost, LayerTreeSettings};
 
@@ -81,7 +82,8 @@ impl LayerTreeHost<SingleThreadProxy> {
         let offset = self.root_scroll_offset;
         let host_impl = &mut self.proxy.host_impl;
         host_impl.reset_scroll_offset(offset);
-        host_impl.prepare_tiles();
+        // The browser's own compositor: it draws its tiles itself.
+        host_impl.prepare_tiles(&mut GpuRaster::default());
         host_impl.activate();
         host_impl.draw_and_submit()
     }

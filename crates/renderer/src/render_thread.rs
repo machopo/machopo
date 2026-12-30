@@ -2334,6 +2334,13 @@ impl RenderThread {
                 .compositor_flags
                 .num_image_decode_threads
                 .unwrap_or_else(compositor::default_image_decode_threads);
+            // The GPU process says whether it draws the tiles, once there is
+            // one.
+            let (to_gpu, regions) = (self.thread.viz.clone(), self.thread.viz.clone());
+            let compositor = compositor.draw_tiles_by(compositor::GpuRasterLink::new(
+                move |msg| to_gpu.send_gpu_raster(msg),
+                move |len| regions.wait_region(len),
+            ));
             match CompositorHandle::spawn(compositor, num_raster_threads, num_image_decode_threads)
             {
                 Ok(handle) => {

@@ -14,7 +14,7 @@
 | 　2a fork：記錄和執行的兩半，執行的那一半檢查每一個編號和範圍；字的快取滿了騰位子 | ✅ | 2026-12-30 |
 | 　2b `raster`：同一份 `Player` 畫給 CPU 和 GPU | ✅ | 2026-12-30 |
 | 　2c `protocol` 和 `viz`：「畫這些 tile」的訊息、檢查、在背景編 shader | ✅ | 2026-12-30 |
-| 　2d `compositor` 和 `shell`：字的快取、整頁切換、退路、`--gpu-raster` | ⬜ | |
+| 　2d `compositor` 和 `shell`：字的快取、整頁切換、退路、`--gpu-raster` | ✅ | 2026-12-30 |
 | 　2e 在真的兩個 process 上重量，第一個畫面不能比現在慢 | ⬜ | |
 | 3 圖片 | ⬜ | |
 | 4 大的 tile，和剩下的畫法 | ⬜ | |
@@ -27,6 +27,7 @@
 | Vello 的 fork | 我們加的每一項都有 fork 自己的測試 | fork 的 `README.machopo.md` 的「Tests」 |
 | | 分成兩半畫出來的和原本的一樣；弄壞的資料不會讓執行的一半 panic 或做出 wgpu 不接受的事 | fork 的 `wgpu_remote` 的測試，和 `VELLO_REMOTE=1` 的 `vello_tests` |
 | GPU process | renderer 記錄的 tile 畫出來和 CPU 的一樣；資料不對、GPU 畫不出來、換了裝置，都只影響該影響的 process | `cargo test -p viz gpu_raster`、`cargo test -p viz tiles::`，有顯示卡和 `MACHOPO_GPU_ADAPTER=cpu` 各一次 |
+| 整個瀏覽器 | GPU process 畫的網頁和 CPU 畫的一樣；shader 編好之後整頁換過去；換了 GPU process 之後又換回來 | `cargo test -p shell gpu_raster`、`cargo test -p compositor gpu_raster` |
 | | renderer 亂送也不會讓 GPU process 出事 | `python3 scripts/test.py browser fuzz` 的 `renderer_to_gpu` |
 | CPU 的畫法 | 濾鏡、模糊、陰影切成 tile 畫和整塊畫一樣，tile 外面的東西照樣模糊進來 | `cargo test -p raster tiles_have_the_pixels_of_the_whole` |
 | | 頁面要多大的濾鏡都不會讓 Vello panic | `cargo test -p raster filters_reach_only_so_far` |
@@ -168,4 +169,20 @@
 - fork 在 lavapipe 上：`vello_gpu` 157、`vello_tests` 7,180 個都過；經過兩半的 751 個過、0 個失敗；弄壞的資料 20,000 批（8 個 seed）沒有 panic，也沒有 wgpu 的驗證錯誤。
 - `sanity.py` 的八項、`protocol_overview.py --check`、`cargo fmt --check`、clippy 都過。
 
-**第 5 段在 Windows 上要看的**：shader 的 thread 沒有第一條 thread 的 token，而且 GPU process 進 sandbox 時它正在編。Linux 上照程式看沒有問題（seccomp 一次套到所有的 thread），2d 接上之後在真的 GPU process 裡確認。
+**2d，`compositor` 和 `shell`**（2026-12-30，同一台筆電）。`machopo --gpu-raster=gpu` 時，網頁的形狀和文字由 GPU process 上色；預設還是 `off`，自動測試也是。有圖片和圖案的 tile 要到第 3 段，現在照樣由 CPU 畫。
+
+- 在真的 GPU process 裡（有 sandbox、dev 的 build）：shader 52 到 86 ms 編好，之後 5 到 12 ms 整頁就換成 GPU 畫的，16 個 tile 都是。GPU process 當掉、換一個新的之後，先用 CPU 畫，新的編好又換過去。
+- 字、圓角、半透明、漸層、陰影混在一起的一頁，GPU 和 CPU 畫的最多差 4 階（`shell` 的 `gpu_raster`）。
+- 原本打算檢查「可以」是不是已經換掉的那條通道說的，後來拿掉：`ipc` 關掉通道之後就不再交出它的訊息，走不到。
+
+檢查：
+
+- `compositor` 293 個測試（新的 14 個；其中經過真的 thread 和通道的，40 個 process 同時跑 200 輪都過）、`protocol` 151 和 28、`renderer` 512、`browser` 408 和 543、`shell` 152、23 和 1,245 個都過。
+- `shell` 的整合測試跑了 5 次，有兩個和這份無關的測試各失敗過 1 次，都是測試自己在機器很忙時站不住的假設，`main` 上也一樣，沒有在這裡改：
+  - `devtools::what_a_task_leaves_for_the_browser_goes_as_it_ends` 假設走網路的 `/doc` 比不用網路的 blob 先到；把 `/doc` 延遲 100 ms 就每次都失敗。
+  - `script::a_timer_set_in_a_microtask_is_not_nested` 假設兩個 `setTimeout` 之間不會停 3 ms 以上。
+- **mutation test**：`compositor` 46 條、`shell` 和 `renderer` 5 條。第一次漏 4 條，都是少測了一種情況（還沒看到的 tile、只有一種顏色的網頁、視窗模式的第一個畫面、背景解碼），補了 3 個測試之後都抓到。
+- `test.py browser fuzz` 的五個目標同時各跑 5 分鐘，沒有找到問題（`gpu_to_renderer` 15 萬次、`renderer_to_gpu` 28 萬次）。
+- `sanity.py` 的八項、`protocol_overview.py --check`、`cargo fmt --check`、clippy 都過。
+
+**第 5 段在 Windows 上要看的**：shader 的 thread 沒有第一條 thread 的 token，而且 GPU process 進 sandbox 時它正在編。Linux 上沒有問題（seccomp 一次套到所有的 thread），2d 在真的 GPU process 裡確認過。

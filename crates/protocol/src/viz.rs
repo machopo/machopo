@@ -2456,6 +2456,18 @@ impl CompositorFrameSinkSender {
         }
     }
 
+    /// Sends the GPU process tiles to draw, or what else there is about them, in
+    /// order with what is sent by this sender and those of the process's other
+    /// sinks; it needn't be bound to one. Fails where there is no GPU process
+    /// apart, and once it has gone.
+    pub fn send_gpu_raster(&self, msg: GpuRasterMsg) -> Result<(), SendError> {
+        let _span = trace_event::trace_event!("Send", message = %Named(&msg));
+        match &self.0 {
+            Way::Local { .. } | Way::Channel(..) => Err(SendError::Gone),
+            Way::Direct(channel, _) => channel.send_gpu_raster(msg),
+        }
+    }
+
     /// Sends `msg` to Viz, from this sink. Fails once Viz has gone, or the
     /// way to it (or before [`for_sink`](Self::for_sink) binds a sink), or
     /// if the channel refuses the message; it is dropped.
@@ -3475,6 +3487,9 @@ mod tests {
                 (sink, "SetNeedsBeginFrame(true)".to_owned())
             ]
         );
+        // Within a process, there is no other to draw its tiles.
+        let to_gpu = sender.send_gpu_raster(GpuRasterMsg::LetGo);
+        assert_eq!(to_gpu, Err(SendError::Gone));
         drop(rx);
         assert_eq!(
             sender.send(CompositorFrameSinkMsg::DidNotProduceFrame),

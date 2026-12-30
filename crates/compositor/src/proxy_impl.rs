@@ -15,6 +15,7 @@ use protocol::renderer::RendererHostMsg;
 
 use crate::DocumentId;
 use crate::begin_frame_observers::{BeginFrameObservers, ObserverOp};
+use crate::gpu_raster::GpuRaster;
 use crate::image_decode_pool::{DecodeCancelToken, DecodePriority, ImageDecodeScheduler};
 use crate::input_handler::{self, EventDisposition};
 use crate::layer_tree_host_impl::{CommitState, LayerTreeHostImpl};
@@ -366,11 +367,7 @@ impl ProxyImpl {
     /// every local root a context lost goes to has let its tiles go, and
     /// each is told what those drawn before it took, before it rasters.
     pub(crate) fn did_lose_layer_tree_frame_sink(&mut self) {
-        self.cancel_pending_prepaint();
-        self.prepaint_attempted.clear();
-        self.cancel_pending_checker();
-        self.checker_attempted.clear();
-        self.cancel_pending_animated_prefetch();
+        self.cancel_decodes_for_tiles();
         // Keep `pending_commit` alive: `RasterCache` is CPU memory unaffected
         // by GPU context loss, and activating after decode restores tiles cleanly.
         self.host_impl.did_lose_layer_tree_frame_sink();
@@ -390,6 +387,33 @@ impl ProxyImpl {
         let needs = self.wants_begin_frame();
         self.needs_begin_frame = needs;
         self.host_impl.frame_sink().set_needs_begin_frame(needs);
+    }
+
+    /// The GPU process draws the process's tiles from now on: those there are
+    /// are drawn again by it for the next frame, which shows them all at once.
+    /// The last frame, of the ones before, is shown till then.
+    pub(crate) fn draw_tiles_again(&mut self) {
+        if !self.host_impl.release_tile_resources() {
+            return;
+        }
+        self.cancel_decodes_for_tiles();
+        self.needs_redraw = true;
+        self.update_needs_begin_frame();
+    }
+
+    /// The tiles that wait for images are gone: those drawn in their place ask
+    /// for what they need, as if none had been asked for.
+    fn cancel_decodes_for_tiles(&mut self) {
+        self.cancel_pending_prepaint();
+        self.prepaint_attempted.clear();
+        self.cancel_pending_checker();
+        self.checker_attempted.clear();
+        self.cancel_pending_animated_prefetch();
+    }
+
+    /// Whether the local root is shown.
+    pub(crate) fn is_visible(&self) -> bool {
+        self.visible
     }
 
     /// The sink in Viz its frames go to, if Viz's messages for it come
@@ -427,7 +451,7 @@ impl ProxyImpl {
     /// `Scheduler::SetVisible`: hidden, it asks for no `BeginFrame`s, and
     /// the input acks waiting for a frame are answered without one; shown
     /// again, it draws what it has at the next one.
-    pub(crate) fn set_visible(&mut self, visible: bool) {
+    pub(crate) fn set_visible(&mut self, visible: bool, gpu: &mut GpuRaster) {
         if visible == self.visible {
             return;
         }
@@ -436,11 +460,7 @@ impl ProxyImpl {
         if visible {
             self.needs_redraw = true;
         } else {
-            self.cancel_pending_prepaint();
-            self.prepaint_attempted.clear();
-            self.cancel_pending_checker();
-            self.checker_attempted.clear();
-            self.cancel_pending_animated_prefetch();
+            self.cancel_decodes_for_tiles();
             if let Some(pending) = self.pending_commit.take() {
                 pending.cancel.cancel();
                 // Commit and activate without rastering tiles (tile memory
@@ -450,7 +470,7 @@ impl ProxyImpl {
                 self.host_impl.activate();
             }
             if self.commit_deadline.take().is_some() {
-                self.finish_begin_frame();
+                self.finish_begin_frame(gpu);
             }
         }
         self.break_input_acks_if_hidden();
@@ -503,13 +523,18 @@ impl ProxyImpl {
     /// - Otherwise (including when `needs_redraw` is already set, e.g. from a
     ///   compositor scroll or previously activated commit), uses `IMMEDIATE`
     ///   mode and answers Viz now.
-    pub(crate) fn begin_frame(&mut self, args: BeginFrameArgs) {
-        self.begin_frame_at(args, Instant::now());
+    pub(crate) fn begin_frame(&mut self, args: BeginFrameArgs, gpu: &mut GpuRaster) {
+        self.begin_frame_at(args, Instant::now(), gpu);
     }
 
     /// Deterministic counterpart to [`Self::begin_frame`] taking an explicit
     /// `now` timestamp so tests can drive deadlines without sleeping.
-    pub(crate) fn begin_frame_at(&mut self, args: BeginFrameArgs, now: Instant) {
+    pub(crate) fn begin_frame_at(
+        &mut self,
+        args: BeginFrameArgs,
+        now: Instant,
+        gpu: &mut GpuRaster,
+    ) {
         debug_assert!(
             !self.begin_frame_pending,
             "Viz sends no BeginFrame before the last is answered"
@@ -541,10 +566,10 @@ impl ProxyImpl {
             self.begin_frame_pending = true;
             self.commit_deadline = now.checked_add(deadline);
             if self.commit_deadline.is_none() {
-                self.finish_begin_frame();
+                self.finish_begin_frame(gpu);
             }
         } else {
-            self.draw_or_answer();
+            self.draw_or_answer(gpu);
         }
         self.update_needs_begin_frame();
     }
@@ -609,9 +634,9 @@ impl ProxyImpl {
     /// before the in-flight main frame committed or aborted. Answers Viz now
     /// while leaving `main_frame_in_flight == true` so subsequent `BeginFrame`s
     /// do not re-enter the deadline wait while the main thread stays busy.
-    pub(crate) fn on_begin_frame_deadline(&mut self) {
+    pub(crate) fn on_begin_frame_deadline(&mut self, gpu: &mut GpuRaster) {
         if self.commit_deadline.take().is_some() {
-            self.finish_begin_frame();
+            self.finish_begin_frame(gpu);
             self.update_needs_begin_frame();
         }
     }
@@ -632,14 +657,19 @@ impl ProxyImpl {
     /// (the main thread drops one aimed at a document it no longer shows),
     /// taking along what was scrolled here, so the main thread hit tests
     /// where the user sees things; a commit will have to confirm that.
-    pub(crate) fn handle_input_event(&mut self, event: InputEvent) {
-        self.handle_input_event_at(event, Instant::now());
+    pub(crate) fn handle_input_event(&mut self, event: InputEvent, gpu: &mut GpuRaster) {
+        self.handle_input_event_at(event, Instant::now(), gpu);
     }
 
     /// Deterministic counterpart to [`Self::handle_input_event`] taking an
     /// explicit `now` timestamp for testing smooth wheel animations and
     /// `scrollend` gesture timeouts without sleeping.
-    pub(crate) fn handle_input_event_at(&mut self, event: InputEvent, now: Instant) {
+    pub(crate) fn handle_input_event_at(
+        &mut self,
+        event: InputEvent,
+        now: Instant,
+        gpu: &mut GpuRaster,
+    ) {
         // A wheel while the main thread shows a document not drawn yet
         // isn't handled with the layers here, the document's before (they
         // would scroll it, or drop the wheel for want of its listeners, as
@@ -691,7 +721,7 @@ impl ProxyImpl {
                         });
                     }));
                 self.break_input_acks_if_hidden();
-                self.did_scroll();
+                self.did_scroll(gpu);
             }
             EventDisposition::DropEvent { wheel_outcome } => {
                 #[expect(
@@ -744,7 +774,7 @@ impl ProxyImpl {
     /// The impl side scrolled the viewport: drawn at the next `BeginFrame` (or
     /// right away by preempting an active `REGULAR` commit deadline), and
     /// handed to the main thread with the next main frame or forwarded input.
-    fn did_scroll(&mut self) {
+    fn did_scroll(&mut self, gpu: &mut GpuRaster) {
         // Offscreen prepaint targets the pre-scroll interest rect; cancel it
         // while keeping any `pending_commit` alive (`SyncedScrollOffset` merges
         // accumulated scroll deltas when the commit activates).
@@ -752,7 +782,7 @@ impl ProxyImpl {
         self.prepaint_attempted.clear();
         self.needs_redraw = true;
         if self.commit_deadline.take().is_some() {
-            self.finish_begin_frame();
+            self.finish_begin_frame(gpu);
         }
         self.update_needs_begin_frame();
     }
@@ -764,7 +794,7 @@ impl ProxyImpl {
         if !self.host_impl.scroll_viewport(delta) {
             return false;
         }
-        self.did_scroll();
+        self.did_scroll(&mut GpuRaster::default());
         true
     }
 
@@ -779,20 +809,20 @@ impl ProxyImpl {
         if !self.host_impl.scroll_from(Some(node), delta).moved {
             return false;
         }
-        self.did_scroll();
+        self.did_scroll(&mut GpuRaster::default());
         true
     }
 
     /// A main frame's commit: built into the pending tree, rastered and
     /// activated right away, then drawn for the `BeginFrame` it was for. A
     /// commit no `BeginFrame` waits for is drawn at the next.
-    pub(crate) fn commit(&mut self, state: CommitState) {
-        self.commit_at(state, Instant::now());
+    pub(crate) fn commit(&mut self, state: CommitState, gpu: &mut GpuRaster) {
+        self.commit_at(state, Instant::now(), gpu);
     }
 
     /// Deterministic counterpart to [`Self::commit`] taking an explicit `now`
     /// timestamp for testing post-resize prepaint deferral without sleeping.
-    pub(crate) fn commit_at(&mut self, state: CommitState, now: Instant) {
+    pub(crate) fn commit_at(&mut self, state: CommitState, now: Instant, gpu: &mut GpuRaster) {
         // What it confirms of the scrolling handed over relies on this.
         debug_assert!(self.main_frame_in_flight, "a commit ends a main frame");
         debug_assert!(
@@ -818,11 +848,7 @@ impl ProxyImpl {
                 // Visible batch so any shared in-flight image (including a
                 // prefetched next animation frame) is promoted or retained
                 // rather than dropped.
-                self.cancel_pending_prepaint();
-                self.prepaint_attempted.clear();
-                self.cancel_pending_checker();
-                self.checker_attempted.clear();
-                self.cancel_pending_animated_prefetch();
+                self.cancel_decodes_for_tiles();
                 self.pending_commit = Some(PendingCommit {
                     state: Box::new(state),
                     generation,
@@ -832,28 +858,24 @@ impl ProxyImpl {
                 return;
             }
         }
-        self.cancel_pending_prepaint();
-        self.prepaint_attempted.clear();
-        self.cancel_pending_checker();
-        self.checker_attempted.clear();
-        self.cancel_pending_animated_prefetch();
-        self.finish_commit_at(state, now);
+        self.cancel_decodes_for_tiles();
+        self.finish_commit_at(state, now, gpu);
     }
 
-    fn finish_commit_at(&mut self, mut state: CommitState, now: Instant) {
+    fn finish_commit_at(&mut self, mut state: CommitState, now: Instant, gpu: &mut GpuRaster) {
         let animated_next_frames = std::mem::take(&mut state.animated_next_frames);
         self.host_impl.commit_at(state, now);
         // A main frame that started before the tab was hidden.
         self.break_input_acks_if_hidden();
         if self.wait_for_all_pipeline_stages_before_draw {
-            self.host_impl.prepare_tiles();
+            self.host_impl.prepare_tiles(gpu);
             self.prepaint_not_before = None;
         } else {
             let resized = self.host_impl.is_pending_viewport_resize();
             // Windowed mode activates as soon as visible (`NOW`) tiles finish;
             // offscreen prepaint (`SOON`) runs incrementally in idle slices on
             // `CompositorRunner` so resizes and animations stay within budget.
-            self.host_impl.prepare_tiles_visible();
+            self.host_impl.prepare_tiles_visible(gpu);
             self.prepaint_not_before = resized
                 .then(|| now.checked_add(PREPAINT_AFTER_RESIZE_DELAY))
                 .flatten();
@@ -861,7 +883,7 @@ impl ProxyImpl {
         self.host_impl.activate();
         self.sync_scrollbar_cursor();
         self.needs_redraw = true;
-        self.finish_begin_frame();
+        self.finish_begin_frame(gpu);
         self.update_needs_begin_frame();
         if !self.wait_for_all_pipeline_stages_before_draw
             && self.visible
@@ -887,8 +909,13 @@ impl ProxyImpl {
     }
 
     /// Handles completion of an off-compositor image decode batch.
-    pub(crate) fn on_image_decode_finished(&mut self, kind: DecodeKind, generation: u64) {
-        self.on_image_decode_finished_at(kind, generation, Instant::now());
+    pub(crate) fn on_image_decode_finished(
+        &mut self,
+        kind: DecodeKind,
+        generation: u64,
+        gpu: &mut GpuRaster,
+    ) {
+        self.on_image_decode_finished_at(kind, generation, Instant::now(), gpu);
     }
 
     /// Deterministic counterpart to [`Self::on_image_decode_finished`] taking
@@ -898,6 +925,7 @@ impl ProxyImpl {
         kind: DecodeKind,
         generation: u64,
         now: Instant,
+        gpu: &mut GpuRaster,
     ) {
         match kind {
             DecodeKind::PendingCommit => {
@@ -918,7 +946,7 @@ impl ProxyImpl {
                     self.update_needs_begin_frame();
                     return;
                 }
-                self.finish_commit_at(*pending.state, now);
+                self.finish_commit_at(*pending.state, now, gpu);
             }
             DecodeKind::Prepaint => {
                 if self
@@ -998,7 +1026,7 @@ impl ProxyImpl {
     /// raster failure to the main thread. When async image decoding is enabled
     /// and the planned chunk contains uncached async-eligible images, defers
     /// rastering and schedules a low-priority `Prepaint` decode batch instead.
-    pub(crate) fn prepaint_tiles_chunk(&mut self) {
+    pub(crate) fn prepaint_tiles_chunk(&mut self, gpu: &mut GpuRaster) {
         if !self.can_prepaint() {
             return;
         }
@@ -1007,9 +1035,9 @@ impl ProxyImpl {
         let skip_attempted = (self.decode_scheduler.is_async()
             && self.prepaint_attempted.len() < MAX_PREPAINT_ATTEMPTED)
             .then_some(&self.prepaint_attempted);
-        let uncached = self
-            .host_impl
-            .prepare_prepaint_chunk_or_collect_images(max_jobs, skip_attempted);
+        let uncached =
+            self.host_impl
+                .prepare_prepaint_chunk_or_collect_images(max_jobs, skip_attempted, gpu);
         if !uncached.is_empty() {
             for req in &uncached {
                 self.prepaint_attempted
@@ -1030,10 +1058,10 @@ impl ProxyImpl {
     }
 
     /// `BeginMainFrameAborted`: the main frame had nothing to commit.
-    pub(crate) fn begin_main_frame_aborted(&mut self) {
+    pub(crate) fn begin_main_frame_aborted(&mut self, gpu: &mut GpuRaster) {
         debug_assert!(self.main_frame_in_flight, "an abort ends a main frame");
         self.main_frame_in_flight = false;
-        self.finish_begin_frame();
+        self.finish_begin_frame(gpu);
         self.update_needs_begin_frame();
     }
 
@@ -1048,19 +1076,19 @@ impl ProxyImpl {
     }
 
     /// Answers the `BeginFrame` the main frame was for, if it waits.
-    fn finish_begin_frame(&mut self) {
+    fn finish_begin_frame(&mut self, gpu: &mut GpuRaster) {
         self.commit_deadline = None;
         if std::mem::take(&mut self.begin_frame_pending) {
-            self.draw_or_answer();
+            self.draw_or_answer(gpu);
         }
     }
 
     /// Answers a `BeginFrame`: with a frame if something new was activated
     /// and there is anything to draw, else `DidNotProduceFrame`.
-    fn draw_or_answer(&mut self) {
+    fn draw_or_answer(&mut self, gpu: &mut GpuRaster) {
         if std::mem::take(&mut self.needs_redraw) {
             if self.wait_for_all_pipeline_stages_before_draw {
-                self.host_impl.prepare_tiles_if_scrolled();
+                self.host_impl.prepare_tiles_if_scrolled(gpu);
             } else {
                 let checker_attempted = (self.decode_scheduler.is_async()
                     && self.checker_attempted.len() < MAX_CHECKER_ATTEMPTED)
@@ -1071,6 +1099,7 @@ impl ProxyImpl {
                     .prepare_tiles_visible_if_scrolled_with_checker(
                         checker_attempted,
                         retry_incomplete_visible,
+                        gpu,
                     );
                 if scrolled {
                     // Scrolling benefits immediately from prepainting upcoming rows
@@ -1242,11 +1271,79 @@ mod tests {
         }
     }
 
+    /// The impl side with what `CompositorRunner` lends it, which here draws
+    /// none of its tiles.
+    struct Proxy {
+        proxy: ProxyImpl,
+        gpu: GpuRaster,
+    }
+
+    impl std::ops::Deref for Proxy {
+        type Target = ProxyImpl;
+
+        fn deref(&self) -> &ProxyImpl {
+            &self.proxy
+        }
+    }
+
+    impl std::ops::DerefMut for Proxy {
+        fn deref_mut(&mut self) -> &mut ProxyImpl {
+            &mut self.proxy
+        }
+    }
+
+    impl Proxy {
+        fn set_visible(&mut self, visible: bool) {
+            self.proxy.set_visible(visible, &mut self.gpu);
+        }
+
+        fn begin_frame(&mut self, args: BeginFrameArgs) {
+            self.proxy.begin_frame(args, &mut self.gpu);
+        }
+
+        fn begin_frame_at(&mut self, args: BeginFrameArgs, now: Instant) {
+            self.proxy.begin_frame_at(args, now, &mut self.gpu);
+        }
+
+        fn on_begin_frame_deadline(&mut self) {
+            self.proxy.on_begin_frame_deadline(&mut self.gpu);
+        }
+
+        fn handle_input_event(&mut self, event: InputEvent) {
+            self.proxy.handle_input_event(event, &mut self.gpu);
+        }
+
+        fn handle_input_event_at(&mut self, event: InputEvent, now: Instant) {
+            self.proxy.handle_input_event_at(event, now, &mut self.gpu);
+        }
+
+        fn commit(&mut self, state: CommitState) {
+            self.proxy.commit(state, &mut self.gpu);
+        }
+
+        fn commit_at(&mut self, state: CommitState, now: Instant) {
+            self.proxy.commit_at(state, now, &mut self.gpu);
+        }
+
+        fn begin_main_frame_aborted(&mut self) {
+            self.proxy.begin_main_frame_aborted(&mut self.gpu);
+        }
+
+        fn on_image_decode_finished_at(&mut self, kind: DecodeKind, generation: u64, now: Instant) {
+            self.proxy
+                .on_image_decode_finished_at(kind, generation, now, &mut self.gpu);
+        }
+
+        fn prepaint_tiles_chunk(&mut self) {
+            self.proxy.prepaint_tiles_chunk(&mut self.gpu);
+        }
+    }
+
     /// The impl side, Viz's view of it, what it posted to the main thread,
     /// and a main-thread host whose commits feed it: a 100x100 viewport
     /// over a 100x300 layer of 64px tiles.
     struct Setup {
-        proxy: ProxyImpl,
+        proxy: Proxy,
         viz: Viz,
         to_main: Arc<Mutex<Vec<ToMainThread>>>,
         /// What the impl side told the browser: its own acks.
@@ -1284,7 +1381,10 @@ mod tests {
         host.set_viewport_rect_and_scale(Size::new(100, 100), 1.0, LocalSurfaceId::default());
         host.set_root_layer(layer(display_list(Color::rgb(255, 0, 0))));
         Setup {
-            proxy,
+            proxy: Proxy {
+                proxy,
+                gpu: GpuRaster::default(),
+            },
             viz,
             to_main,
             to_browser,
@@ -4387,6 +4487,33 @@ mod tests {
         );
         assert!(s.proxy.pending_prepaint.is_none());
         assert!(s.proxy.prepaint_attempted.is_empty());
+    }
+
+    /// Drawn again as the GPU process begins to, the tiles ask for their images
+    /// anew: a decode for those there were is of no use.
+    #[test]
+    fn drawing_the_tiles_again_cancels_their_decodes() {
+        let deadline = Some(Duration::from_millis(8));
+        let (mut s, scheduler, _notified) = setup_async_decode(false, deadline);
+        let now = Instant::now();
+        s.host.set_viewport_scroll_node(Some(viewport_node()));
+        s.host.set_root_layer(layer(display_list_with_image(
+            Color::WHITE,
+            large_test_png(9),
+            RectF::new(0.0, 140.0, 64.0, 64.0),
+        )));
+        s.proxy.set_needs_begin_main_frame(true);
+        s.proxy.begin_frame_at(args(1), now);
+        s.proxy.set_needs_begin_main_frame(false);
+        s.proxy.commit_at(commit(&mut s.host, Vec::new()), now);
+        s.proxy.prepaint_tiles_chunk();
+        assert_eq!(scheduler.pending_priorities(), [DecodePriority::Prepaint]);
+        assert!(!s.proxy.prepaint_attempted.is_empty());
+
+        s.proxy.draw_tiles_again();
+        assert!(scheduler.token_cancelled(0));
+        assert!(s.proxy.prepaint_attempted.is_empty());
+        assert_eq!(s.proxy.host_impl.resident_tiles(), 0);
     }
 
     #[test]

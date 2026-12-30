@@ -242,9 +242,10 @@ pub fn serve_viz_channel<P: Platform>(
 
 /// The IO thread's side of the channel to the GPU process: what Viz tells
 /// a sink's client goes to the compositor thread, which finds the local
-/// root whose sink it is, and the GPU process saying how many of the
-/// browser's grants Viz has lets what waits for them go. What a decoder or a
-/// WebGL context says is noted, for whoever plays its video or draws with it.
+/// root whose sink it is, as does whether the GPU process draws tiles, which
+/// is for all of them; and the GPU process saying how many of the browser's
+/// grants Viz has lets what waits for them go. What a decoder or a WebGL
+/// context says is noted, for whoever plays its video or draws with it.
 struct FromGpu<P: Platform> {
     viz: VizChannel<P>,
     video_decoders: GpuVideoDecoders,
@@ -281,8 +282,14 @@ impl<P: Platform> Handler<P> for FromGpu<P> {
                     .received(self.channel, message.decode::<FromWebGl>()?);
             }
             frame_sink_channel::to_renderer::GPU_RASTER => {
-                // Its tiles are drawn here all the same.
-                message.decode::<GpuRasterClientMsg>()?;
+                let msg = message.decode::<GpuRasterClientMsg>()?;
+                let _span = trace_event::trace_event!("Receive", message = %Named(&msg));
+                // Never of a GPU process that another took the place of: its
+                // channel was closed as the other's came, and what a closed
+                // one still brings is dropped.
+                if let Err(error) = self.to_compositor.deliver_gpu_raster(msg) {
+                    tracing::debug!(?error, "Viz's message after the compositor thread");
+                }
             }
             _ => return Err(BadMessage::Rejected),
         }

@@ -11,15 +11,18 @@ use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, TryRecvError};
 use gfx::PointF;
 use protocol::LocalFrameToken;
 use protocol::control_channel::{BrowserSender, ChannelLink, SendError, send_over, to_renderer};
+use protocol::gpu_raster::GpuRasterClientMsg;
 use protocol::message_name::Named;
 use protocol::renderer::{CompositorMsg, Routed};
 use protocol::viz::{CompositorFrameSinkClientMsg, FrameSinkId, VideoFramesShown};
 
 use crate::begin_frame_observers::{BeginFrameRegistrar, ObserverOp};
+use crate::gpu_raster::GpuRaster;
 use crate::layer_tree_host_impl::{CommitState, TileMemory};
 use crate::proxy_impl::{DecodeKind, NotifyDecodeDone, ProxyImpl, ToMainThread};
 use crate::{
-    LayerTreeFrameSink, LayerTreeHost, LayerTreeSettings, RasterPool, SharedImages, SwapPromise,
+    GpuRasterLink, LayerTreeFrameSink, LayerTreeHost, LayerTreeSettings, RasterPool, SharedImages,
+    SwapPromise,
 };
 
 /// One task for the compositor thread. Everything it does arrives here, in
@@ -30,6 +33,8 @@ pub(crate) enum CompositorTask {
     /// From Viz in a GPU process, by the renderer's channel there: for the
     /// local root whose frames go to the sink.
     FromViz(FrameSinkId, CompositorFrameSinkClientMsg),
+    /// From Viz in a GPU process: whether it draws the process's tiles.
+    GpuRaster(GpuRasterClientMsg),
     /// `ProxyImpl::InitializeImplOnImpl`: a local root's impl side, made on
     /// the main thread with its frame sink and handed over.
     Initialize(LocalFrameToken, Box<ProxyImpl>),
@@ -72,7 +77,12 @@ pub fn channel() -> (CompositorSender, CompositorReceiver) {
     let videos = Arc::new(VideoRoutes::default());
     (
         CompositorSender(Way::Local(tx.clone(), videos.clone())),
-        CompositorReceiver { rx, tx, videos },
+        CompositorReceiver {
+            rx,
+            tx,
+            videos,
+            gpu_raster: None,
+        },
     )
 }
 
@@ -193,6 +203,20 @@ impl CompositorSender {
             (Way::Channel(_), _) => Err(SendError::Refused),
         }
     }
+
+    /// For the renderer's IO thread: whether Viz in a GPU process draws the
+    /// process's tiles ([`CompositorReceiver::draw_tiles_by`]), to the
+    /// compositor thread. What it said last holds till the process's context is
+    /// lost with the GPU process (`CompositorMsg::ContextLost` for no local
+    /// root).
+    pub fn deliver_gpu_raster(&self, msg: GpuRasterClientMsg) -> Result<(), SendError> {
+        match &self.0 {
+            Way::Local(queue, _) => queue
+                .send(CompositorTask::GpuRaster(msg))
+                .map_err(|_| SendError::Gone),
+            Way::Channel(_) => Err(SendError::Refused),
+        }
+    }
 }
 
 /// The compositor thread's end of its queue, handed to the renderer main
@@ -204,9 +228,20 @@ pub struct CompositorReceiver {
     tx: Sender<CompositorTask>,
     /// For the `ProxyMain`s too.
     videos: Arc<VideoRoutes>,
+    gpu_raster: Option<GpuRasterLink>,
 }
 
 impl CompositorReceiver {
+    /// Has the GPU process that `link` goes to draw the tiles of the process's
+    /// local roots, whenever it says that it does.
+    #[must_use]
+    pub fn draw_tiles_by(self, link: GpuRasterLink) -> Self {
+        Self {
+            gpu_raster: Some(link),
+            ..self
+        }
+    }
+
     /// Splits the receiver into the main-thread [`CompositorHandle`] (with
     /// the process-wide lazy [`RasterPool`] and [`crate::ImageDecodePool`])
     /// and the [`CompositorRunner`] that runs on the compositor thread.
@@ -215,7 +250,12 @@ impl CompositorReceiver {
         num_raster_threads: usize,
         num_image_decode_threads: usize,
     ) -> (CompositorHandle, CompositorRunner) {
-        let CompositorReceiver { rx, tx, videos } = self;
+        let CompositorReceiver {
+            rx,
+            tx,
+            videos,
+            gpu_raster,
+        } = self;
         (
             CompositorHandle {
                 tx,
@@ -225,7 +265,10 @@ impl CompositorReceiver {
                 next_observer_id: Arc::new(base::AtomicSequenceNumber::<u64>::starting_at(1)),
                 thread: None,
             },
-            CompositorRunner { rx },
+            CompositorRunner {
+                rx,
+                gpu: GpuRaster::new(gpu_raster),
+            },
         )
     }
 }
@@ -321,6 +364,9 @@ impl Drop for CompositorHandle {
 /// by [`LocalFrameToken`].
 pub struct CompositorRunner {
     rx: Receiver<CompositorTask>,
+    /// The process's half of what draws its tiles in the GPU process, lent to
+    /// the local root whose tiles are drawn.
+    gpu: GpuRaster,
 }
 
 /// Tells each local root what the others hold of their process's tile
@@ -339,7 +385,11 @@ fn share_tile_memory(proxies: &mut HashMap<LocalFrameToken, ProxyImpl>) {
 /// Fires the commit deadlines due by `now`, each local root told what the
 /// others hold first: one drawing at its deadline may raster tiles, and
 /// several may come due at once.
-fn fire_commit_deadlines(proxies: &mut HashMap<LocalFrameToken, ProxyImpl>, now: Instant) {
+fn fire_commit_deadlines(
+    proxies: &mut HashMap<LocalFrameToken, ProxyImpl>,
+    now: Instant,
+    gpu: &mut GpuRaster,
+) {
     let due: Vec<LocalFrameToken> = proxies
         .iter()
         .filter(|(_, proxy)| proxy.commit_deadline().is_some_and(|d| d <= now))
@@ -348,7 +398,7 @@ fn fire_commit_deadlines(proxies: &mut HashMap<LocalFrameToken, ProxyImpl>, now:
     for token in due {
         share_tile_memory(proxies);
         if let Some(proxy) = proxies.get_mut(&token) {
-            proxy.on_begin_frame_deadline();
+            proxy.on_begin_frame_deadline(gpu);
         }
     }
 }
@@ -376,6 +426,7 @@ impl CompositorRunner {
     /// [`CompositorTask::Exit`] (or all senders drop). Viz may still hold a
     /// sender then; what it sends after is dropped.
     pub fn run(self) {
+        let Self { rx, mut gpu } = self;
         let mut proxies: HashMap<LocalFrameToken, ProxyImpl> = HashMap::new();
         // External messages for a local root can arrive before the main
         // thread posts `Initialize(token, ...)`; keep them in order per local
@@ -396,6 +447,10 @@ impl CompositorRunner {
             // What the last task left each local root's tiles holding: the
             // tile memory limit is the process's.
             share_tile_memory(&mut proxies);
+            // None is shown, and the tiles are gone: so are the glyphs.
+            if gpu.has_glyphs() && !proxies.values().any(ProxyImpl::is_visible) {
+                gpu.let_go();
+            }
             // Fire any commit, wheel-scrollend, or overlay-scrollbar fade
             // deadline that already elapsed (e.g. while draining a burst of
             // tasks for another local root).
@@ -405,13 +460,13 @@ impl CompositorRunner {
                     || p.scrollbar_deadline().is_some()
             }) {
                 let now = Instant::now();
-                fire_commit_deadlines(&mut proxies, now);
+                fire_commit_deadlines(&mut proxies, now, &mut gpu);
                 fire_scrollend_deadlines(&mut proxies, now);
                 fire_scrollbar_deadlines(&mut proxies, now);
             }
             // Always prioritize queued tasks (BeginFrame, Commit, Input, etc.)
             // over idle background prepaint.
-            let task = match self.rx.try_recv() {
+            let task = match rx.try_recv() {
                 Ok(task) => task,
                 Err(TryRecvError::Disconnected) => break,
                 Err(TryRecvError::Empty) => {
@@ -422,7 +477,7 @@ impl CompositorRunner {
                     if next_commit.is_none() {
                         let now = Instant::now();
                         if let Some(proxy) = proxies.values_mut().find(|p| p.can_prepaint_at(now)) {
-                            proxy.prepaint_tiles_chunk();
+                            proxy.prepaint_tiles_chunk(&mut gpu);
                             continue;
                         }
                     }
@@ -447,18 +502,18 @@ impl CompositorRunner {
                         .flatten()
                         .min();
                     match wake_at {
-                        Some(deadline) => match self.rx.recv_deadline(deadline) {
+                        Some(deadline) => match rx.recv_deadline(deadline) {
                             Ok(task) => task,
                             Err(RecvTimeoutError::Timeout) => {
                                 let now = Instant::now().max(deadline);
-                                fire_commit_deadlines(&mut proxies, now);
+                                fire_commit_deadlines(&mut proxies, now, &mut gpu);
                                 fire_scrollend_deadlines(&mut proxies, now);
                                 fire_scrollbar_deadlines(&mut proxies, now);
                                 continue;
                             }
                             Err(RecvTimeoutError::Disconnected) => break,
                         },
-                        None => match self.rx.recv() {
+                        None => match rx.recv() {
                             Ok(task) => task,
                             Err(_) => break,
                         },
@@ -471,6 +526,9 @@ impl CompositorRunner {
                     trace_event::trace_event!("Receive", message = %Named(&routed.msg))
                 }
                 CompositorTask::FromViz(_, msg) => {
+                    trace_event::trace_event!("Receive", message = %Named(msg))
+                }
+                CompositorTask::GpuRaster(msg) => {
                     trace_event::trace_event!("Receive", message = %Named(msg))
                 }
                 _ => None,
@@ -492,7 +550,7 @@ impl CompositorRunner {
                     }
                     if let Some(pending) = early.remove(&token) {
                         for msg in pending {
-                            dispatch_external(proxy, msg);
+                            dispatch_external(proxy, msg, &mut gpu);
                         }
                     }
                 }
@@ -516,6 +574,8 @@ impl CompositorRunner {
                     local_root: None,
                     msg: CompositorMsg::ContextLost,
                 }) => {
+                    // Nor does the new one draw tiles till it says so.
+                    gpu.told(GpuRasterClientMsg::Off);
                     for proxy in proxies.values_mut() {
                         proxy.did_lose_layer_tree_frame_sink();
                     }
@@ -533,25 +593,32 @@ impl CompositorRunner {
                     msg,
                 }) => {
                     if let Some(proxy) = proxies.get_mut(&token) {
-                        dispatch_external(proxy, msg);
+                        dispatch_external(proxy, msg, &mut gpu);
                     } else if !retired.contains(&token) {
                         early.entry(token).or_default().push(msg);
                     }
                 }
                 CompositorTask::FromViz(sink, msg) => {
                     match sinks.get(&sink).and_then(|token| proxies.get_mut(token)) {
-                        Some(proxy) => dispatch_external(proxy, CompositorMsg::from(msg)),
+                        Some(proxy) => dispatch_external(proxy, CompositorMsg::from(msg), &mut gpu),
                         None => tracing::debug!(?sink, "Viz's message for no local root's sink"),
+                    }
+                }
+                CompositorTask::GpuRaster(msg) => {
+                    if gpu.told(msg) {
+                        for proxy in proxies.values_mut() {
+                            proxy.draw_tiles_again();
+                        }
                     }
                 }
                 CompositorTask::Commit(token, state) => {
                     if let Some(proxy) = proxies.get_mut(&token) {
-                        proxy.commit(*state);
+                        proxy.commit(*state, &mut gpu);
                     }
                 }
                 CompositorTask::BeginMainFrameAborted(token) => {
                     if let Some(proxy) = proxies.get_mut(&token) {
-                        proxy.begin_main_frame_aborted();
+                        proxy.begin_main_frame_aborted(&mut gpu);
                     }
                 }
                 CompositorTask::SetNeedsBeginMainFrame(token, needs) => {
@@ -561,7 +628,7 @@ impl CompositorRunner {
                 }
                 CompositorTask::SetVisible(token, visible) => {
                     if let Some(proxy) = proxies.get_mut(&token) {
-                        proxy.set_visible(visible);
+                        proxy.set_visible(visible, &mut gpu);
                     }
                 }
                 CompositorTask::DocumentCommitted(token, from_commit) => {
@@ -582,7 +649,7 @@ impl CompositorRunner {
                     generation,
                 } => {
                     if let Some(proxy) = proxies.get_mut(&local_root) {
-                        proxy.on_image_decode_finished(kind, generation);
+                        proxy.on_image_decode_finished(kind, generation, &mut gpu);
                     }
                 }
             }
@@ -591,11 +658,14 @@ impl CompositorRunner {
     }
 }
 
-fn dispatch_external(proxy: &mut ProxyImpl, msg: CompositorMsg) {
+fn dispatch_external(proxy: &mut ProxyImpl, msg: CompositorMsg, gpu: &mut GpuRaster) {
     match msg {
-        CompositorMsg::BeginFrame(args) => proxy.begin_frame(args),
-        CompositorMsg::HandleInputEvent(event) => proxy.handle_input_event(event),
-        CompositorMsg::ContextLost => proxy.did_lose_layer_tree_frame_sink(),
+        CompositorMsg::BeginFrame(args) => proxy.begin_frame(args, gpu),
+        CompositorMsg::HandleInputEvent(event) => proxy.handle_input_event(event, gpu),
+        CompositorMsg::ContextLost => {
+            gpu.lost_context();
+            proxy.did_lose_layer_tree_frame_sink();
+        }
         CompositorMsg::SharedImagePixelsReturned { mailbox } => {
             proxy.shared_image_pixels_returned(mailbox)
         }
@@ -876,6 +946,7 @@ mod tests {
             .map(|task| match task {
                 CompositorTask::External(_) => "External",
                 CompositorTask::FromViz(_, _) => "FromViz",
+                CompositorTask::GpuRaster(_) => "GpuRaster",
                 CompositorTask::Initialize(_, _) => "Initialize",
                 CompositorTask::Commit(_, _) => "Commit",
                 CompositorTask::BeginMainFrameAborted(_) => "BeginMainFrameAborted",

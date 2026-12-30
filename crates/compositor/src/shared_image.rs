@@ -338,6 +338,18 @@ impl SharedImages {
         self.made(mailbox, charge, None)
     }
 
+    /// The number of an image that isn't there yet, for the GPU process to draw
+    /// it as.
+    pub(crate) fn next_mailbox(&self) -> Mailbox {
+        Mailbox(self.mailboxes.get_next())
+    }
+
+    /// The image that Viz has as `mailbox` once the GPU process, which was told
+    /// to, has drawn it (`protocol::gpu_raster::TileBatch`).
+    pub(crate) fn drawn_in_viz(self: &Arc<Self>, mailbox: Mailbox) -> ClientSharedImage {
+        self.made(mailbox, None, None)
+    }
+
     /// The image Viz was told of as `mailbox`.
     fn made(
         self: &Arc<Self>,

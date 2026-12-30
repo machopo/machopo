@@ -16,6 +16,7 @@ workspace = true
 
 [dependencies]
 base.workspace = true
+bytemuck.workspace = true
 bytes.workspace = true
 gfx.workspace = true
 compositor_paint.workspace = true

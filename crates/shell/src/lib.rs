@@ -198,6 +198,22 @@ pub fn parse_webgl(value: &str) -> Result<WebGlDrivers, String> {
     }
 }
 
+/// By what the pages' tiles are drawn, [`parse_gpu_raster`]'s to read.
+pub const GPU_RASTER_SWITCH: &str = "--gpu-raster";
+
+/// The drivers that `value`, [`GPU_RASTER_SWITCH`]'s, says may draw the pages'
+/// tiles.
+pub fn parse_gpu_raster(value: &str) -> Result<GpuRasterDrivers, String> {
+    match value {
+        "off" => Ok(GpuRasterDrivers::Off),
+        "gpu" => Ok(GpuRasterDrivers::Gpu),
+        "any" => Ok(GpuRasterDrivers::Any),
+        other => Err(format!(
+            "{GPU_RASTER_SWITCH} wants off, gpu or any, not {other:?}"
+        )),
+    }
+}
+
 /// What the GPU processes are told ([`set_gpu_preferences`]).
 static GPU_PREFERENCES: Mutex<GpuPreferences> = Mutex::new(GpuPreferences {
     decodes_videos: false,

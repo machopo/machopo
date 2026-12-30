@@ -121,6 +121,7 @@ renderer 可能被攻破，所以資料一律當成不可信的（`viz` 的規�
 
 - 顯示卡是 CPU 模擬的，或 `--gpu-raster=off`；
 - shader 還沒編好，或 GPU process 畫這個 renderer 的 tile 失敗過；
+- renderer 算形狀時 Vello panic 三次：弄壞它的東西還在網頁上，再試也一樣。前兩次只換一個新的記錄的一半，那一批還沒送的 tile 由 CPU 畫；
 - Viz 退回 Browser 的 process（GPU process 短時間內當掉太多次）：那裡沒有 sandbox，也可能就是 GPU raster 弄壞的；
 - 自動測試，除非特別要求。
 
@@ -147,7 +148,7 @@ machopo 用得到的畫法，2026-12-29 各畫一次、和 CPU 的結果比過�
 
 ### 字的快取
 
-一個 renderer process 一份，它的分頁和 iframe 共用，由 compositor thread 擁有（「已決定的事項」第 6 條）。一頁 1024×1024（4 MiB），不夠才加，最多 4 頁；滿了丟最久沒用的。process 裡的分頁都不在畫面上時整份放掉，和 tile 一樣。
+一個 renderer process 一份，它的分頁和 iframe 共用，由 compositor thread 擁有，借給正在畫 tile 的那個 local root，所以沒有鎖（「已決定的事項」第 6 條）。一頁 1024×1024（4 MiB），不夠才加，最多 4 頁；滿了丟最久沒用的。process 裡的分頁都不在畫面上時整份放掉，和 tile 一樣。
 
 ### 同一份 playback 給兩種畫法
 
@@ -167,7 +168,7 @@ machopo 用得到的畫法，2026-12-29 各畫一次、和 CPU 的結果比過�
 
 ### 啟動
 
-編 `vello_gpu` 的 shader 約 50 ms（這台 Linux；GPU process 在 sandbox 裡，用不到驅動存在硬碟上的快取）。所以 GPU process 啟動時先在背景編好，不等第一個網頁。還沒編好之前整頁由 CPU 畫，好了才告訴 renderer 可以用 GPU，下一個 frame 整頁重畫、一次換過去（「已決定的事項」第 7 條）。
+編 `vello_gpu` 的 shader 約 50 ms（這台 Linux；GPU process 在 sandbox 裡，用不到驅動存在硬碟上的快取）。所以 GPU process 啟動時先在背景編好，不等第一個網頁。還沒編好之前整頁由 CPU 畫，好了才告訴 renderer 可以用 GPU，下一個 frame 整頁重畫、一次換過去（「已決定的事項」第 7 條）。換了一個 GPU process 時，renderer 先當成不行，等新的那個自己說可以。
 
 ### 測試
 

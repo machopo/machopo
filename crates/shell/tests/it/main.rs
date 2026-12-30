@@ -40,6 +40,7 @@ mod focus;
 mod forms;
 mod fullscreen;
 mod geometry;
+mod gpu_raster;
 #[cfg(any(target_os = "linux", windows))]
 mod gpu_sandbox;
 #[cfg(target_os = "linux")]

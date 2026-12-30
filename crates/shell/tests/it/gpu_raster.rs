@@ -1,0 +1,106 @@
+//! Pages whose tiles the GPU process draws, in a whole machopo: they look as those the
+//! CPU draws do.
+
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::time::{Duration, Instant};
+
+use net::test_server::Route;
+use serde_json::json;
+
+use crate::automation_pipe::{Browser, GPU_PROCESS, gpu_pid, server};
+
+/// Longer than the shaders take to compile on a machine as busy as it gets.
+const LONG: Duration = Duration::from_secs(60);
+
+/// Shapes, text, layers and a shadow, in many tiles.
+const PAGE: &str = "<!DOCTYPE html><meta charset=utf-8><style>\
+    body { margin: 8px; font: 15px/1.4 Lato; }\
+    p { margin: 4px 0; }\
+    b { border: 1px solid #07c; border-radius: 6px; padding: 1px 5px; background: #def; }\
+    i { opacity: 0.6; color: #a30; }\
+    div { height: 60px; margin: 12px; border-radius: 14px;\
+          background: linear-gradient(90deg, #fd4, #4df); box-shadow: 0 3px 9px #0006; }\
+    </style><body><script>\
+    for (let i = 0; i < 24; i++)\
+        document.body.insertAdjacentHTML('beforeend', `<p>${i} Sphinx of <b>black quartz</b>, \
+            <i>judge my vow</i>; pack my box with <b>five dozen</b> liquor jugs.</p>` +\
+            (i % 6 ? '' : '<div></div>'));\
+    </script>";
+
+/// A machopo that logs what its renderers' tiles are drawn by.
+struct Machopo {
+    browser: Browser,
+    log: PathBuf,
+}
+
+impl Machopo {
+    fn start(name: &str, switch: &str) -> Self {
+        let log = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("shell-raster-{name}.log"));
+        let stderr = Stdio::from(std::fs::File::create(&log).unwrap());
+        let said = "viz=info,compositor=debug";
+        let env = [("RUST_LOG", said.as_ref()), ("NO_COLOR", "1".as_ref())];
+        let args = [GPU_PROCESS, "--test-fonts", switch];
+        let browser = Browser::start_in(&args, &env, stderr);
+        Self { browser, log }
+    }
+
+    /// How many times tiles were given the GPU process to draw.
+    fn drawn_by_gpu(&self) -> usize {
+        let log = std::fs::read_to_string(&self.log).unwrap();
+        log.lines()
+            .filter(|line| line.contains("on_gpu=") && !line.contains("on_gpu=0"))
+            .count()
+    }
+
+    /// The window, once tiles were given the GPU process more than `before` times.
+    fn capture_after(&mut self, before: usize) -> Vec<u8> {
+        let start = Instant::now();
+        while self.drawn_by_gpu() <= before {
+            assert!(start.elapsed() < LONG, "none after {before}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        self.browser.capture().1
+    }
+}
+
+/// The most that a channel of `a` is off `b`'s.
+fn farthest(a: &[u8], b: &[u8]) -> u8 {
+    assert_eq!(a.len(), b.len());
+    a.iter().zip(b).map(|(a, b)| a.abs_diff(*b)).max().unwrap()
+}
+
+/// The GPU process draws what the page's own process does: the page there is as it begins
+/// to, those that come after, and each again once another GPU process has taken its place.
+#[test]
+fn the_gpu_process_draws_pages_as_their_own_do() {
+    let server = server(&[("/", Route::ok("text/html", PAGE))]);
+    let url = server.url("/");
+    let mut cpu = Machopo::start("off", "--gpu-raster=off");
+    let session = cpu.browser.attach();
+    cpu.browser.navigate(&session, &url);
+    let by_cpu = cpu.browser.capture().1;
+    assert_eq!(cpu.drawn_by_gpu(), 0);
+    assert!(cpu.browser.end().success());
+
+    let mut gpu = Machopo::start("any", "--gpu-raster=any");
+    let session = gpu.browser.attach();
+    gpu.browser.navigate(&session, &url);
+    let by_gpu = gpu.capture_after(0);
+    let off = farthest(&by_gpu, &by_cpu);
+    assert!(off <= 4, "{off}");
+
+    let (process, before) = (gpu_pid(&mut gpu.browser), gpu.drawn_by_gpu());
+    let crash = json!({ "url": "about:gpucrash" });
+    let from_the_address_bar = "Machopo.navigateFromAddressBar";
+    gpu.browser.call(None, from_the_address_bar, crash).unwrap();
+    let start = Instant::now();
+    while gpu_pid(&mut gpu.browser) == process {
+        assert!(start.elapsed() < LONG, "no other in place of {process}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let again = gpu.capture_after(before);
+    let off = farthest(&again, &by_cpu);
+    assert!(off <= 4, "{off}");
+    assert!(gpu.browser.end().success());
+}
