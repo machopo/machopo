@@ -1849,8 +1849,7 @@ pub enum FrameSinkBadMessage {
     /// that channel's: one that doesn't decode, or for no destination.
     Channel,
     /// It doesn't read what Viz tells it: more than its channel to the
-    /// GPU process keeps for it waits
-    /// (`crate::frame_sink_channel::TO_RENDERER_QUEUE_LIMIT`).
+    /// GPU process keeps for it waits (`ipc::core::channel::MAX_QUEUED_BYTES`).
     NotReading,
     /// It sent one of its videos' decoders more than that has room for, or a
     /// packet after the last, or it made two of one number, or asked for a

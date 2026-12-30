@@ -45,21 +45,16 @@ use std::collections::VecDeque;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 
 use ipc::core::channel::MAX_QUEUED_BYTES;
-use ipc::core::frame::HEADER_LEN;
 use ipc::core::region::MIN_REGION_LEN;
 use ipc::endpoint::{DirectChannel, DirectConfig, DirectEnd, LargeRegions, Limits, Link, Platform};
 use ipc::platform::Channel;
 use serde::{Deserialize, Serialize};
 
 use crate::MaxWireLen;
-use crate::bounded::const_max;
 use crate::control_channel::{ChannelLink, SendError, send_over, to_browser, told};
-use crate::gpu_channel::ToClient;
-use crate::video_decoder::{FromVideoDecoder, PictureSamples, ToVideoDecoder};
-use crate::viz::{
-    BeginFrameArgs, FrameSinkId, MAX_SHARED_IMAGE_BYTES, MAX_VIDEO_IMAGE_BYTES, ToSink,
-};
-use crate::webgl::{FromWebGl, MAX_CONTEXTS, ToWebGl};
+use crate::video_decoder::ToVideoDecoder;
+use crate::viz::{MAX_SHARED_IMAGE_BYTES, MAX_VIDEO_IMAGE_BYTES, ToSink};
+use crate::webgl::ToWebGl;
 
 /// The destinations at the GPU process's end: what a renderer's messages
 /// are for.
@@ -137,41 +132,13 @@ const _: () = assert!(
     "a length regions are made at"
 );
 
-/// The most of the GPU process's messages that wait for a renderer to read
-/// them: past it, the renderer isn't reading, and is ended. A renderer's IO
-/// thread reads them as they come whatever its other threads do, so only
-/// one that has stopped falls this far behind; Viz sends a sink 60
-/// `BeginFrame`s a second, so this is a quarter of an hour of one sink's.
-const MAX_WAITING_FOR_RENDERER: usize = 1 << 16;
-
-/// As long as the GPU process's messages to a renderer are, but those that
-/// name its videos, and what it asked for: a `BeginFrame`, or that there is a
-/// decoded picture. What a WebGL context says unasked is shorter.
-const TO_RENDERER_LEN: usize = const_max(
-    FrameSinkId::MAX_WIRE_LEN + u32::MAX_WIRE_LEN + BeginFrameArgs::MAX_WIRE_LEN,
-    FromVideoDecoder::MAX_WIRE_LEN,
-);
-
-/// The most of those that name its videos, a frame's each, that wait beside
-/// the rest were each to name as many as there may be: ten seconds of them
-/// at 60 a second. One that names one video is as short as a `BeginFrame`.
-const MAX_VIDEOS_WAITING_FOR_RENDERER: usize = 600;
-
-/// The most bytes that wait at the GPU process's end for a renderer: its
-/// messages are small, but for a picture's samples, which a renderer has one of on
-/// the way, and what a WebGL context answers, one for each at most, and as
-/// many rows of what it presented; and a renderer that doesn't read them
-/// isn't the GPU process's to keep them for, as a channel's ends do by
-/// default ([`MAX_QUEUED_BYTES`]).
-pub const TO_RENDERER_QUEUE_LIMIT: usize = MAX_WAITING_FOR_RENDERER
-    * (HEADER_LEN + TO_RENDERER_LEN)
-    + MAX_VIDEOS_WAITING_FOR_RENDERER * (HEADER_LEN + ToClient::MAX_WIRE_LEN)
-    + (HEADER_LEN + PictureSamples::MAX_WIRE_LEN)
-    + 2 * MAX_CONTEXTS * (HEADER_LEN + FromWebGl::MAX_WIRE_LEN);
-
 /// How the GPU process's end of a renderer's channel is made (`gpu`), and
 /// the renderer's, which writes the regions; what the GPU process sends a
-/// renderer goes in the message.
+/// renderer goes in the message. What waits for a renderer is the GPU
+/// process's memory, which every tab's frames need: no more of it than of any
+/// channel's, whatever a renderer may ask for at a time. One that reads has far
+/// less waiting, as its IO thread takes each message as it comes, whatever its
+/// other threads do.
 pub const fn config(gpu: bool) -> DirectConfig {
     DirectConfig {
         destinations: if gpu {
@@ -180,11 +147,7 @@ pub const fn config(gpu: bool) -> DirectConfig {
             to_renderer::COUNT
         },
         regions: REGIONS,
-        queue_limit: if gpu {
-            TO_RENDERER_QUEUE_LIMIT
-        } else {
-            MAX_QUEUED_BYTES
-        },
+        queue_limit: MAX_QUEUED_BYTES,
     }
 }
 
@@ -1057,18 +1020,6 @@ mod tests {
         let answered = asked_for_a_region(&viz);
         viz.connect(link, 0, true);
         assert!(answer(&answered), "a region of the channel that came");
-    }
-
-    #[test]
-    fn what_names_a_renderers_videos_takes_no_room_of_the_rest() {
-        let longest = HEADER_LEN + ToClient::MAX_WIRE_LEN;
-        let begin_frame = HEADER_LEN + TO_RENDERER_LEN;
-        assert!(longest > 100 * begin_frame, "{longest}, {begin_frame}");
-        let limit = config(true).queue_limit;
-        let ten_seconds = 10 * 60 * longest;
-        // The samples of a picture as large as any, which it asked for.
-        let samples = HEADER_LEN + MAX_VIDEO_IMAGE_BYTES;
-        assert!(limit >= MAX_WAITING_FOR_RENDERER * begin_frame + ten_seconds + samples);
     }
 
     /// The regions a renderer's tiles are drawn into and those its videos'

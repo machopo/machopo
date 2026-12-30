@@ -468,8 +468,8 @@ impl BadMessageReason {
                 test: "crates/protocol/src/frame_sink_channel.rs; crates/viz/src/viz_main.rs",
             },
             Self::NotReadingViz => BadMessageGuard::SenderChecked {
-                check: "the renderer's IO thread reads its channel to the GPU process as it does its channel to the browser, whatever its other threads do, and posts each message on; TO_RENDERER_QUEUE_LIMIT holds 65536 BeginFrames, eighteen minutes of one sink's at 60 Hz, and ten seconds of the longest that name its videos",
-                test: "crates/viz/src/viz_main.rs; crates/protocol/src/frame_sink_channel.rs",
+                check: "the renderer's IO thread reads its channel to the GPU process as it does its channel to the browser, whatever its other threads do, and posts each message on; what waits may take 256 MiB, more than a million BeginFrames",
+                test: "crates/viz/src/viz_main.rs",
             },
             Self::VideoDecoder => BadMessageGuard::SenderChecked {
                 check: "renderer::video_decoder makes each decoder under a number of its own, counts the packets on their way to it, and their bytes, till it is told that they are taken, takes none from the player after the last till a reset, and reads no picture while the GPU process has yet to answer for another",

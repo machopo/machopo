@@ -1161,9 +1161,8 @@ mod tests {
     use std::time::Duration;
 
     use crossbeam_channel::{Receiver, unbounded};
-    use ipc::core::frame::HEADER_LEN;
+    use ipc::core::channel::{MAX_QUEUED_BYTES, waiting_len};
     use ipc::local::{self, Local};
-    use protocol::frame_sink_channel::TO_RENDERER_QUEUE_LIMIT;
     use protocol::video_decoder::{
         DecodedBy, FromVideoDecoder, VideoCodec, VideoDecoderClientMsg, VideoDecoderConfig,
         VideoDecoderMsg,
@@ -2107,8 +2106,8 @@ mod tests {
         let gpu = Gpu::new();
         let (_renderer, _heard) = gpu.renderer(PROCESS, false, Some(1024));
         let client = gpu.registered(SINK, PROCESS);
-        // Past the limit even at the least a message may be.
-        let past = TO_RENDERER_QUEUE_LIMIT / HEADER_LEN + 1;
+        // Past the limit even at the least that one counts for.
+        let past = MAX_QUEUED_BYTES / waiting_len(0) + 1;
         for sequence in 0..past {
             client.send(begin_frame(sequence as u64));
         }
