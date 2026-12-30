@@ -167,8 +167,9 @@ Options:
                       window, from what the pages' own processes drew on
                       the CPU; what is in them too, on a GPU, which is the
                       default (where there is none, the CPU draws them);
-                      or also on a driver that draws on the CPU, for
-                      tests.
+                      or also on a driver that draws on the CPU, and
+                      nothing is drawn till the GPU process can draw
+                      that too, for tests.
   --no-sandbox        A renderer process isn't put in the operating
                       system's sandbox, nor the GPU process, as
                       Chromium's switch: a page that takes over its

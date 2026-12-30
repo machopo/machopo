@@ -89,6 +89,20 @@ impl Machopo {
         self.browser.capture().1
     }
 
+    /// The shaders were compiled before a page had any tiles to draw: no picture of one
+    /// is of what its own process drew till they were.
+    fn compiled_before_the_first_tiles(&self) {
+        let log = std::fs::read_to_string(&self.log).unwrap();
+        let first = |said: &[&str]| {
+            let line = log.lines().position(|l| said.iter().all(|s| l.contains(s)));
+            line.unwrap_or_else(|| panic!("no {said:?}"))
+        };
+        let compiled = first(&["the shaders that draw tiles are compiled"]);
+        // By the thread that a page's process does it on, not the window's own.
+        let drawn = first(&["Compositor", "prepared tiles"]);
+        assert!(compiled < drawn, "{compiled}, {drawn}");
+    }
+
     /// The GPU process draws all that there is on the tiles that it is given.
     fn left_nothing_to_the_cpu(&self) {
         let log = std::fs::read_to_string(&self.log).unwrap();
@@ -136,6 +150,7 @@ fn the_gpu_process_draws_pages_as_their_own_do() {
     let off = farthest(&by_gpu, &by_cpu[0]);
     assert!(off <= 4, "{off}");
     assert_eq!(gpu.logged("parts="), 0);
+    gpu.compiled_before_the_first_tiles();
     for (change, by_cpu) in CHANGES.iter().zip(&by_cpu[1..]) {
         let before = gpu.logged("parts=");
         gpu.change(&session, change);

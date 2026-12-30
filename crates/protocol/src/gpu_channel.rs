@@ -150,7 +150,8 @@ pub enum GpuRasterDrivers {
     /// A GPU's.
     Gpu,
     /// Also one that draws on the CPU, which is slower at it than the renderers
-    /// are: for tests.
+    /// are: for tests. They look at what is drawn, so the GPU process draws
+    /// nothing till it can draw tiles, too.
     Any,
 }
 

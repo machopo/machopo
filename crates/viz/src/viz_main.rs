@@ -26,8 +26,8 @@ use ipc::endpoint::{self, Endpoint, Handler, IoLoop, Link, LoopHandle, Platform,
 use ipc::platform::Channel;
 use protocol::frame_sink_channel;
 use protocol::gpu_channel::{
-    self, BufferId, BufferReleased, GpuDebug, GpuInit, GpuOutput, RendererChannel, ToClient, ToGpu,
-    to_browser, to_gpu,
+    self, BufferId, BufferReleased, GpuDebug, GpuInit, GpuOutput, GpuRasterDrivers,
+    RendererChannel, ToClient, ToGpu, to_browser, to_gpu,
 };
 use protocol::gpu_raster::{GpuRasterClient, GpuRasterMsg, InvalidGpuRasterMsg};
 use protocol::message_name::Named;
@@ -50,7 +50,9 @@ use crate::video_decoders::{
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 use crate::webgl::{ClientWebGl, WebGl};
 use crate::webgl_images::WebGlImages;
-use crate::{GpuSharedImages, SoftwareVSyncSource, VSyncSource, VSyncTick, WgpuRenderer};
+use crate::{
+    DirectRenderer, GpuSharedImages, SoftwareVSyncSource, VSyncSource, VSyncTick, WgpuRenderer,
+};
 
 /// How many of the browser's display's ticks wait for Viz: as many as the
 /// display link keeps for Viz in the browser's process. Viz takes only
@@ -1057,6 +1059,13 @@ pub fn run_gpu_process(
                 };
                 if !once_made(&made)? {
                     renderer.make_no_device_again();
+                }
+                // A test's, which looks at what is drawn: no frame is begun before
+                // this is over, so the first page's tiles are drawn here, too.
+                if preferences.gpu_raster == GpuRasterDrivers::Any
+                    && let Some(compiling) = renderer.compiling()
+                {
+                    let Err(_over) = compiling.recv();
                 }
                 Ok(renderer)
             };

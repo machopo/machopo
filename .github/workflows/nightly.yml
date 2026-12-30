@@ -19,9 +19,11 @@
 # (machopo --single-process), and those and the scenarios with Viz threads
 # of machopo's own process (--in-process-gpu: the fallback has it); the
 # daily run has each renderer in a process of its own, machopo's default,
-# and Viz in a GPU process of its own, as test.py says by default. The
-# scenarios' browsers here are in the test's own process either way, their
-# renderers in processes of their own.
+# and Viz in a GPU process of its own, as test.py says by default, and has
+# the reftests twice: their pages drawn by the renderers, as every other
+# suite's are, and by the GPU process. The scenarios' browsers here are in
+# the test's own process either way, their renderers in processes of their
+# own.
 #
 # The runners as ci.yml's: 4 CPUs, no GPU (wgpu draws with lavapipe), the
 # same Ubuntu release. The scenarios are a `cargo test` of the debug build,
@@ -120,6 +122,11 @@ jobs:
           path: target/ci
       - run: chmod +x target/ci/machopo target/ci/machopodriver
       - run: python3 scripts/test.py reftest --profile ci --no-build $SINGLE_PROCESS $IN_PROCESS_GPU
+      # And with the pages drawn as they are for whoever has a GPU, by the GPU
+      # process, here on lavapipe; whatever came of the first run, but not
+      # where there is no such process.
+      - if: ${{ !cancelled() && !inputs.single_process && !inputs.in_process_gpu }}
+        run: python3 scripts/test.py reftest --gpu-raster --profile ci --no-build
       - if: always()
         uses: actions/upload-artifact@v4
         with:
@@ -128,6 +135,9 @@ jobs:
             target/reftest-results/raw.log
             target/reftest-results/wptreport.json
             target/reftest-results/screenshots/
+            target/reftest-gpu-raster-results/raw.log
+            target/reftest-gpu-raster-results/wptreport.json
+            target/reftest-gpu-raster-results/screenshots/
 
   wdspec:
     if: contains(fromJSON('["all", "wdspec"]'), inputs.run || 'all')

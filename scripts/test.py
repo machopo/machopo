@@ -11,7 +11,7 @@
     python scripts/test.py wpt [TEST ...] [--processes N] [--profile NAME] [--no-build]
                                        # WPT's testharness.js tests, reftests and crashtests, against
                                        # machopodriver and machopo (wptrunner)
-    python scripts/test.py reftest [TEST ...] [--processes N] [--profile NAME] [--no-build]
+    python scripts/test.py reftest [TEST ...] [--gpu-raster] [--processes N] [--profile NAME] [--no-build]
                                        # our own reftests (wptrunner)
     python scripts/test.py wdspec [TEST ...] [--profile NAME] [--no-build]
                                        # WPT's WebDriver tests, against machopodriver and machopo (wptrunner)
@@ -1252,6 +1252,11 @@ GPU_PROCESS_AND_SINGLE_PROCESS = ("--gpu-process and --single-process say opposi
                                   "Viz is threads of machopo's own process")
 
 
+# What a run whose pages the GPU process is to draw is told when it has none.
+GPU_RASTER_WITHOUT_GPU_PROCESS = ("--gpu-raster has the GPU process draw the pages, and there is none with "
+                                  "--single-process or --in-process-gpu")
+
+
 def gpu_process_with_single_process(args: argparse.Namespace) -> bool:
     """Whether `args` ask for a GPU process and `--single-process` both,
     which machopo refuses: said, if so."""
@@ -1275,6 +1280,9 @@ class Build:
     # Viz a process of its own (`True`), threads of machopo's (`False`), or
     # `None`: a process of its own but with `single_process`.
     gpu_process: bool | None = None
+    # The pages' tiles are drawn by the GPU process, on the CPU where there is no
+    # GPU, not by the renderers.
+    gpu_raster: bool = False
 
     def binaries(self) -> Path:
         # Cargo's directory for a profile is its name, but `dev`'s.
@@ -1282,7 +1290,8 @@ class Build:
 
     @staticmethod
     def of(args: argparse.Namespace) -> Build:
-        return Build(args.profile, not args.no_build, args.single_process, args.gpu_process)
+        gpu_raster = getattr(args, "gpu_raster", False)
+        return Build(args.profile, not args.no_build, args.single_process, args.gpu_process, gpu_raster)
 
 
 def run_wptrunner(
@@ -1309,9 +1318,13 @@ def run_wptrunner(
     line or an expectation names a test that isn't there, or an `.ini`
     lists known intermittent statuses without a comment; and after a run
     of the include list, if a line brought no test or an expectation's test
-    didn't run. Names the tests that took a known intermittent status."""
+    didn't run; or if the GPU process was to draw the pages and didn't. Names the
+    tests that took a known intermittent status."""
     if build.single_process and build.gpu_process:
         print(GPU_PROCESS_AND_SINGLE_PROCESS)
+        return 2
+    if build.gpu_raster and (build.single_process or build.gpu_process is False):
+        print(GPU_RASTER_WITHOUT_GPU_PROCESS)
         return 2
     if stale := stale_wpt_entries(include or [], root):
         print(f"these no longer fit {root.tests} (see tests/wpt/README.md, Updating):")
@@ -1367,6 +1380,9 @@ def run_wptrunner(
             newline="\n",
         )
         cmd += ["--include-file", str(include_file)]
+    if build.gpu_raster:
+        # After the product's own `--gpu-raster=off`, which it takes the place of.
+        cmd.append("--machopo-arg=--gpu-raster=any")
     # The tests first: `--test-types` takes a list.
     cmd += ["--test-types", *test_types]
     if os.environ.get("MACHOPO_UPDATE_EXPECTATIONS"):
@@ -1375,6 +1391,8 @@ def run_wptrunner(
         cmd += ["--timeout-multiplier", multiplier]
     env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1"}
     env.setdefault("RUST_LOG", "warn")
+    if build.gpu_raster:
+        env["RUST_LOG"] += f",{GPU_RASTER_LOG}"
     if build.single_process:
         env[SINGLE_PROCESS_ENV] = "1"
     env.update(gpu_process_env(build.gpu_process, not build.single_process))
@@ -1385,7 +1403,36 @@ def run_wptrunner(
     print_intermittent_results(raw_logs)
     if include is not None and not tests and include_list_unmet(include, raw_logs, root):
         return 1
+    if build.gpu_raster and (why := gpu_raster_unused(raw_logs)):
+        print("the GPU process didn't draw all of the pages:")
+        for line in why:
+            print(f"  {line}")
+        return 1
     return status
+
+
+# What has `gpu_raster_unused` hear whether the GPU process draws the pages.
+GPU_RASTER_LOG = "viz::gpu_raster=info"
+
+
+def gpu_raster_unused(raw_logs: list[Path]) -> list[str]:
+    """What the browsers of a run whose pages the GPU process was to draw
+    logged (its raw log) of its not doing so: the renderers draw them then, no
+    test fails for it, and the run says nothing of what it was for."""
+    drawn = 0
+    why = []
+    for raw_log in raw_logs:
+        with open(raw_log, encoding="utf-8") as log:
+            for line in log:
+                entry = json.loads(line)
+                if entry["action"] != "process_output":
+                    continue
+                said = str(entry["data"])
+                if "viz: the shaders that draw tiles are compiled" in said:
+                    drawn += 1
+                elif "drawn on the GPU" in said:
+                    why.append(said.strip())
+    return why if drawn else [*why, "no GPU process said that it draws them"]
 
 
 def print_intermittent_results(raw_logs: list[Path]) -> None:
@@ -1484,14 +1531,16 @@ def cmd_reftest(args: argparse.Namespace) -> int:
     `tests/reftests/subsuites.json`, at their scale. A failing one's
     screenshots go to `target/reftest-results/screenshots/`. WPT's reftests
     run with `wpt`; not at the same time (wptserve's ports are fixed). Set
-    `MACHOPO_UPDATE_EXPECTATIONS=1` to write the results as the expected ones."""
+    `MACHOPO_UPDATE_EXPECTATIONS=1` to write the results as the expected ones.
+    With `--gpu-raster` the GPU process draws the pages, and what it logs and its
+    screenshots go to `target/reftest-gpu-raster-results/`; the run fails, too,
+    if the renderers drew them after all."""
     extra = ["--processes", str(args.processes)] if args.processes else []
     extra += ["--subsuite-file", str(MACHOPO_REFTESTS.tests / "subsuites.json")]
     for path in REFTEST_EXCLUDES:
         extra += ["--exclude", wptrunner_include(path, MACHOPO_REFTESTS)]
-    return run_wptrunner(
-        "reftest-results", ["reftest"], [""], args.tests, extra, Build.of(args), root=MACHOPO_REFTESTS
-    )
+    out = "reftest-gpu-raster-results" if args.gpu_raster else "reftest-results"
+    return run_wptrunner(out, ["reftest"], [""], args.tests, extra, Build.of(args), root=MACHOPO_REFTESTS)
 
 
 def cmd_wdspec(args: argparse.Namespace) -> int:
@@ -2468,6 +2517,11 @@ def main() -> int:
         type=int,
         metavar="N",
         help="tests at a time (default: 4 per CPU, at most 32)",
+    )
+    reftest.add_argument(
+        "--gpu-raster",
+        action="store_true",
+        help="the GPU process draws the pages (machopo's --gpu-raster=any), not the renderers; fails if it didn't",
     )
     build_arguments(reftest)
 

@@ -5,6 +5,7 @@ Our own reftests, in WPT's format, run by upstream's wptrunner as WPT's are: at 
 ```sh
 python3 scripts/test.py reftest           # all of them
 python3 scripts/test.py reftest scroll/   # those under scroll/
+python3 scripts/test.py reftest --gpu-raster --processes 4   # the pages drawn by the GPU process
 ```
 
 WPT's reftests run with the rest of WPT (`python3 scripts/test.py wpt`, see `tests/wpt/README.md`); the two can't run at the same time (wptserve's ports are fixed). Those in `wasm/` run in `cargo test` instead (below).
