@@ -105,7 +105,7 @@ Chrome 連排版也跳過，等 script 問起才做；machopo 現在每次都會
 
 ### `<fieldset>` 和 `<legend>`
 
-排版的做法還沒決定（「待決定」的「`<fieldset>` 的排版」）；這裡照看法 A 寫。
+三家的做法在 `details.md` 的「`<fieldset>` 的排版」。
 
 - **盒子**：有 rendered legend（第一個沒有浮動、不是絕對定位的 `<legend>` 子元素）時，`<fieldset>` 的盒子有兩個子盒子：legend，和一個匿名的內容盒子，裝其他全部。內容盒子拿走 `padding`、`display` 的內部種類（flex、grid）、對齊、`gap` 和 `overflow`；要帶的 property 照規範的清單。沒有 rendered legend 時不多做盒子，就是一般的 block formatting context，加上 `min-inline-size: min-content`。重設樣式把 `legend` 設成 `float: left` 的網頁（Bootstrap）走這條路。
 - **排版**：新的 `layout` 的 `fieldset.rs`，照 `table.rs` 的做法：對 taffy 是一個葉子，裡面自己排。先排 legend（寬度是 fit-content，除非有指定），上方保留的空間是上邊框和 legend 的 margin box 中比較高的，內容盒子從那之後開始。legend 的 border box 對齊邊框的中線；水平位置照 `justify-self`、`align` 屬性、`margin`。全部用 `logical.rs` 的邏輯座標，之後有直排時不用重寫。
@@ -176,18 +176,15 @@ Chrome 連排版也跳過，等 script 問起才做；machopo 現在每次都會
 1. **一份 RFC，分成「分階段」的四段**（2026-12-31）。不把 `<fieldset>` 拆成另一份：四段互不相依，拆開只多一份文件，其他平台也要多驗證一輪。
 2. **收合的內容用 `content-visibility: hidden` 藏**（2026-12-31），三家現在都這樣。不用 `display: none`：script 量到的都是 0，網頁寫的收合動畫不會動，`hidden=until-found` 做不了，之後還要拆掉重做（Chrome 90 是這樣，後來換掉了）。不先做整個 B9：那是一份 M3 的 RFC，`<details>` 要等它。和三家的差別是這份不跳過收合內容的排版，B9 在上面加。
 3. **`<summary>` 的三角形，和清單的圓點、圓圈、方塊，都畫成圖形**（2026-12-31），大小和位置照字型的大小算（Blink）。原本是從 fallback 的字型拿的字：三角形比 Chrome 小很多，那一行會變高，`rtl` 時方向也不對。五種一起換，因為它們走同一條路。不附一個只有這幾個符號的小字型（Firefox）：多一個字型檔要做、要維護，方向還是得另外處理。不維持現在的字：每一個 `<details>` 看起來都和 Chrome 不一樣。
+4. **`<fieldset>` 有標題時，標題以外的內容裝進一個匿名的內容盒子**（2026-12-31），照規範，Blink 和 Firefox 一樣。內容是 flex、grid 時不必特別處理，內容捲動時標題留在邊框上，也不用改 taffy 的 fork。不在 block、flex、grid 的排版裡各自把標題挑出來（WebKit）：三種排版都要改，標題會跟著內容捲走（WebKitGTK 上試過）。沒有標題時不做這個盒子，和 Blink 不同：它跟一般的區塊沒有差別。
 
 ## 待決定
 
-照要決定的先後。每一題都寫了 2026-12-31 的看法，還沒確認。
-
-第 2 段之前：
-
-1. **`<fieldset>` 的排版**：A. 規範的匿名內容盒子，有 legend 時才做；B. 不做盒子，在一般的 block 排版裡特別處理 legend。看法：A，比較在 `details.md` 的「`<fieldset>` 的排版」。
+寫了 2026-12-31 的看法，還沒確認。
 
 第 4 段之前：
 
-2. **失敗的圖片怎麼顯示 `alt`**：A. shadow tree；B. 像 `::before` 那樣生成的內容；C. 圖片的盒子自己畫字。看法：A，比較在 `details.md` 的「失敗的圖片」。
+1. **失敗的圖片怎麼顯示 `alt`**：A. shadow tree；B. 像 `::before` 那樣生成的內容；C. 圖片的盒子自己畫字。看法：A，比較在 `details.md` 的「失敗的圖片」。
 
 ## 之後的可能
 
