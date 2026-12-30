@@ -5322,6 +5322,14 @@ fn taffy_style(style: &ComputedStyle, calcs: &CalcValues) -> taffy::Style {
         };
         position.with_safety(safety(v.overflow))
     };
+    // In a block container what overflows starts at the start, unless
+    // `unsafe` (css-align 3 § 5.1.1; Blink's `ComputeContentAlignment`),
+    // where a flex or grid container's goes both ways, as taffy has it.
+    let mut align_content = style.flex.align_content;
+    if !style.display.is_flexible_or_grid() && align_content.overflow == OverflowAlignment::Default
+    {
+        align_content.overflow = OverflowAlignment::Safe;
+    }
     // `left` and `right` are the start and end of the box whose style this
     // is, in its direction: the container's own for its `justify-items`,
     // the item's (`self-start`, `self-end`) for a `justify-self`, as its
@@ -5441,7 +5449,7 @@ fn taffy_style(style: &ComputedStyle, calcs: &CalcValues) -> taffy::Style {
             FlexBasis::Size(size) => sized(size),
         },
         justify_content: content_alignment(style.flex.justify_content),
-        align_content: content_alignment(style.flex.align_content),
+        align_content: content_alignment(align_content),
         align_items: items_alignment(style.flex.align_items),
         align_self: style.flex.align_self.map(self_alignment),
         gap: taffy::Size {

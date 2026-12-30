@@ -9346,6 +9346,7 @@ html/rendering/replaced-elements/embedded-content-rendering-rules/canvas-update-
 # vertical writing, which isn't there yet, or that pass by chance in the
 # directories of what isn't either (subgrid, `grid-lanes`).
 css/css-align/abspos/align-self-static-position-006.html
+css/css-align/blocks/align-content-block-overflow-000.html
 css/css-align/blocks/align-content-table-cell-002.html
 css/css-align/blocks/align-content-table-cell-003.html
 css/css-align/blocks/justify-items-anonymous.html

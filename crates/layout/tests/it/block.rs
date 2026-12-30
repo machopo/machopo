@@ -793,3 +793,42 @@ fn justify_items_follows_an_element_between_slots() {
     assert_eq!(x("in"), 0.0);
     assert_eq!(x("out"), 150.0);
 }
+
+/// A block container's content that overflows it starts at its start unless
+/// `unsafe` says otherwise, where a flex or grid container's goes both ways
+/// (css-align 3 § 4.4.1.3 and § 5.1.1).
+#[test]
+fn a_blocks_content_is_aligned_safely() {
+    let at = |container: &str, height: f32| {
+        let laid = lay_out(&format!(
+            "{RESET}<div style='width: 100px; height: 100px; {container}'>
+               <p id=i style='margin: 0; height: {height}px'></p></div>"
+        ));
+        laid.rect("i").y
+    };
+    for (container, overflowing, fitting) in [
+        ("align-content: center", 0.0, 30.0),
+        ("align-content: end", 0.0, 60.0),
+        ("align-content: flex-end", 0.0, 60.0),
+        ("align-content: safe center", 0.0, 30.0),
+        ("align-content: unsafe center", -20.0, 30.0),
+        ("align-content: unsafe end", -40.0, 60.0),
+        ("align-content: center; overflow: hidden", 0.0, 30.0),
+        ("align-content: center; display: flow-root", 0.0, 30.0),
+        ("align-content: center; display: inline-block", 0.0, 30.0),
+        ("align-content: center; display: list-item", 0.0, 30.0),
+        (
+            "align-content: center; display: grid; grid-template-rows: max-content",
+            -20.0,
+            30.0,
+        ),
+        (
+            "align-content: center; display: flex; flex-wrap: wrap",
+            -20.0,
+            30.0,
+        ),
+    ] {
+        assert_eq!(at(container, 140.0), overflowing, "{container}");
+        assert_eq!(at(container, 40.0), fitting, "{container}");
+    }
+}
