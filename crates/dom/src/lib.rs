@@ -273,7 +273,7 @@ pub use intersection::{
     IntersectionObserverEntry, IntersectionObserverOptions, IntersectionObserverPurpose,
     IntersectionObserverRoot,
 };
-pub use link_sheet::SentSheet;
+pub use link_sheet::{SentImport, SentSheet};
 pub use lists::{
     CaretPosition, CssStyleDeclaration, DeclarationOwner, DomImplementation, DomMatrix, DomPoint,
     DomQuad, DomRect, DomRectList, DomStringMap, DomTokenList, NodeList, StyleTarget,
@@ -922,9 +922,17 @@ pub struct DocumentData {
     /// Its list of scripts that will execute in order as soon as possible
     /// (their elements; `script`), once it has had one.
     pub(crate) in_order_scripts: Member<HeapVector<Node>>,
-    /// Its `<link>`s whose sheets load, kept till their responses come
-    /// (`link_sheet`), once it has had one.
-    pub(crate) pending_sheet_links: Member<HeapVector<Node>>,
+    /// The elements whose sheets, or whose sheets' `@import`s', load, kept
+    /// till their responses come, one for each request (`link_sheet`), once
+    /// it has had one.
+    pub(crate) pending_sheet_owners: Member<HeapVector<Node>>,
+    /// Its elements and processing instructions that may have a sheet to
+    /// ask for since its host last looked, in the order they came or
+    /// changed (`link_sheet`'s `sheet_may_load`), once it has had one.
+    pub(crate) sheets_to_load: Member<HeapVector<Node>>,
+    /// Its `<style>`s whose `load` is to fire, in one task (`cssom`'s
+    /// `take_loaded_styles`), once it has had one.
+    pub(crate) loaded_styles: Member<HeapVector<Node>>,
     /// Sheets owned by top-level `<?xml-stylesheet?>` processing instructions
     /// (`cssom`), lazily allocated only when an XML document loads one.
     pub(crate) pi_sheets: Member<HeapVector<CssStyleSheet>>,
@@ -1514,9 +1522,13 @@ struct Changes {
     /// The queued scripts' requests the host sent, by request, until their
     /// responses come (`Dom::note_script_sent`): as `sent_fetches`.
     sent_scripts: std::cell::RefCell<std::collections::HashMap<u64, fetch::SentScript>>,
-    /// The `<link>`s' sheets' requests the host sent, by request, until
-    /// their responses come (`Cx::sheet_sent`): as `sent_fetches`.
+    /// The requests of `<link>`s' sheets and of `@import`s' the host sent, by
+    /// request, until their responses come (`Cx::sheet_sent`): as
+    /// `sent_fetches`.
     sent_sheets: std::cell::RefCell<std::collections::HashMap<u64, link_sheet::SentSheet>>,
+    /// The owner of the sheet whose response is being handled, whose `load`
+    /// or `error` is its handler's to fire (`Cx::set_answered_sheet`).
+    answered_sheet: Cell<Option<NodeId>>,
     /// The images an element's request stopped waiting for, or that a
     /// document that shut down used, since the last
     /// `Cx::take_unwanted_loads`, which looks at them: no one may want

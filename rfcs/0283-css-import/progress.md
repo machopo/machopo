@@ -9,8 +9,9 @@
 | 步驟 | 狀態 | 完成日期 |
 | --- | --- | --- |
 | 1 解析、cascade、`CSSImportRule`（內容由測試塞，還不載入） | ✅ | 2026-12-30 |
-| 2 載入：請求、擋住 render 和 script、循環、CSP、referrer、`load` 和 `error` | | |
-| 3 改匯入的 sheet、`insertRule('@import')`、DevTools、Resource Timing | | |
+| 2a `<link media>` 不符時不擋 render | ✅ | 2026-12-30 |
+| 2b 載入：請求、擋住 render 和 script、循環、CSP、referrer、`load` 和 `error` | ✅ | 2026-12-30 |
+| 3 改匯入的 sheet、`insertRule('@import')`、DevTools | | |
 | 4 重複的匯入和收尾 | | |
 
 ## 驗收
@@ -24,6 +25,15 @@
 | | layer（還沒載入時就登記）、`scope()`（巢狀的兩層都要成立） | 同上 |
 | | `@keyframes`、`@font-face`、`@property` 也算 | 同上 |
 | 失效 | 一份匯入來了或改了，只重算它的規則配得到的；media 不符的不重算 | `cargo test -p style --test it imports::`，`cargo test -p style --lib rule_set_invalidation` |
+| 載入 | media 不符的 `<link>` 照樣下載，但不擋 render 和 script；`onload` 改了 `media` 就套用 | `cargo test -p dom_api --test it link_style::`，`cargo test -p shell --test it network::a_sheet_of_other_media` |
+| | 匯入的規則照 `@import` 的先後，不管哪一份先到；網址對自己那份 sheet 解析；巢狀的 | `cargo test -p shell --test it css_imports::rules_apply` |
+| | 擋住 render 和 parser 的 script，跟最外面的元素一樣；一路上任何一層的 media 不符就不擋；文件的 `load` 等每一份 | `cargo test -p dom_api --test it link_style::`，`cargo test -p shell --test it css_imports::` |
+| | 循環（照要的網址和轉址後的網址，不看 fragment）和第 128 層以下的不送，不算失敗 | `cargo test -p css import::`，`cargo test -p shell --test it css_imports::imports_are_fetched_so_deep` |
+| | referrer、referrer policy、CSP（含轉址之後）、編碼照匯入它的 sheet；別的 origin 的讀不到 | `cargo test -p shell --test it css_imports::`，`test.py wpt referrer-policy/css-integration content-security-policy/style-src` |
+| | `<style>` 和 `<link>` 的 `load`、`error`：全部來了才一次；`<style>` 每次改了文字都有 | `cargo test -p dom --test it imports::`，`cargo test -p shell --test it css_imports::`，`test.py wpt html/semantics/document-metadata` |
+| | 文字換了、`@import` 刪了、元素拿走時取消下載 | `cargo test -p shell --test it unwanted_loads::imports` |
+| | Resource Timing 的 `initiatorType` 是 `css`，巢狀的也是；別的 origin 的 sheet 匯入的不列 | `cargo test -p dom_api --test it link_style::`，`test.py wpt resource-timing` |
+| | 在視窗裡：匯入的主題、換主題、從 HTTP 載入的頁面 | `test.py scenarios css-imports` |
 | CSSOM | `CSSImportRule` 的成員、`insertRule` 和 `deleteRule` 的位置 | `cargo test -p dom_js --test it style_sheets::import`，`test.py wpt css/cssom` |
 | | 匯入的 `CSSStyleSheet`：每次同一個、`ownerRule`、`parentStyleSheet`、`href`、`media` 是同一個物件、別的 origin 的讀不到、經過 GC 還在 | `cargo test -p dom_js --test it style_sheets::imported` |
 | | 改匯入的 sheet 一路換到最外面，但不算改了最外面的原文；`FontFace` 改 descriptor 找得到匯入的 `@font-face` | `cargo test -p dom --test it sheets::` |
@@ -57,3 +67,41 @@
 **不穩定的測試**：失敗的是 `bindings` 的 `cpu_profiles::idle_and_busy_out_of_script`，和這一段無關（`bindings` 用到的 crate 都沒有改）。它要每段 100 ms 至少有 30 個取樣；和同一個執行檔的其他測試一起跑時，第一段只有 26 到 29 個，狀態的順序是對的。單獨跑 40 次都過，整個執行檔跑 20 次失敗 5 次，`--test-threads=1` 跑 6 次都過。還沒修。
 
 **沒做的**：這一段在網頁上看不出差別（還不下載），所以沒有加情境和 `about:demo`，等第 2 段。
+
+### 第 2a 段（2026-12-30，macOS，Apple M4）
+
+**改了什麼**：`send_sheet_fetches` 在 `<link>` 的 media 不符時，`blocks_render` 也是 false；原本只有 `blocks_scripts` 看 media。
+
+**新的測試**：`shell` 的 `network::a_sheet_of_other_media_doesnt_block_rendering`；`dom_api` 的 `link_style` 兩個測試改了期待。
+
+**Mutation test**：`mutants-2.toml` 的 4 條。第一輪漏掉 1 條：頁面的測試用 `requestAnimationFrame` 當成「畫出來了」，但被擋住的頁面照樣執行它的 callback。改用 `ResizeObserver` 之後抓到。
+
+**跑過的檢查**：`dom`、`dom_api` 全部的測試；`shell` 的 `documents`、`geometry`、`resource_timing`、`network`、`unwanted_loads` 219 個；三個 crate 的 clippy；WPT 的 `css/mediaqueries` 和 `the-link-element` 54 項，沒有退步（非預期的只有第 1 段記的那份過時的預期）。
+
+**找到、沒有動的**：一份 CSS 裡的 `@media` 巢狀 4000 層會用完 8 MiB 的 stack（3000 層沒事），和 `@import` 無關，還沒處理。直接呼叫 `css` 量的，沒有在真的頁面上試。
+
+### 第 2b 段（2026-12-30，macOS，Apple M4）
+
+**新的測試**：`css` 的 `import.rs` 5 個，`dom` 的 `imports.rs` 8 個，`dom_api` 的 `link_style.rs` 4 個，`html` 的 `sink.rs` 2 個，`shell` 的 `css_imports.rs` 11 個、`network.rs` 和 `unwanted_loads.rs` 各 1 個，情境 `css-imports`。
+
+**WPT**：清單裡用到 `@import` 的，和 `css/cssom`、`css/css-cascade`、`css/CSS2/cascade`、`css/css-conditional`、`css/mediaqueries`、`css/css-shadow`、`html/semantics/document-metadata`、`content-security-policy/style-src`、`resource-timing`，一共 1388 個測試，沒有退步，39 項從失敗變成通過。`CSSImportRule-layer-media.html` 和 `CSSImportRule-layer-false-positive.html` 不再停用，都過。清單新加 136 個測試（`details.md` 的「WPT」），只有兩個檔案有過不了的：`import-conditions.html` 6 項（`supports()` 的 `font-tech()`、`font-format()`、`at-rule()` 還沒有），`style-element-media-match-block-script.html`（下面的 `Content-Type`）。
+
+**Mutation test**：`mutants-2.toml` 的 71 條（4 條是第 2a 段的）。第一輪漏掉 6 條，補了測試之後都抓到：
+
+- 兩個文字一樣的 `<style>` 共用解析好的內容，把一個的請求算到另一個頭上：沒有測試有兩個一樣的。
+- 只有巢狀那一層還沒來時，也算還沒載入完。
+- 一次讀完的文件，結尾還開著的 SVG `<style>`。
+- XML parser 做的 `<style>` 也要記成 parser 做的（才會擋 script）。
+- `<link>` 的 sheet 來了、再看它匯入什麼時，不再要一次 `<link>` 自己的。
+- 匯入的 sheet 循環時，元素的 `load` 要在被它擋住的 script 之前。
+
+**順手修的**：
+
+- `<link>` 插入之後，同一個 task 裡 script 讓頁面排版過（例如讀 `getComputedStyle`），它的請求一直不送；在 `<iframe>` 的 `load` 事件裡加進文件的 `<link>` 也是。請求改從文件的清單找之後都好了。
+- 有 CSP 的文件裡，HTML 裡直接寫的 SVG `<style>` 一直沒有 sheet：它要等 parser 讀完它的文字，但 html5ever 對 SVG 的元素不說讀完了。現在 parser 自己看。
+
+**找到、沒有動的**：回應沒有 `Content-Type` 的 stylesheet 當成不是 CSS，Chrome 和 Firefox 照樣套用。`<link>` 本來就這樣，寫進 `docs/limitations.md` 了。
+
+**跑過的檢查**：`cargo test --workspace` 11100 個通過、13 個略過、沒有失敗（第 1 段的不穩定測試這次也過了，還沒修）；`cargo clippy --workspace --all-targets -- -D warnings`、`cargo fmt --check`、`sanity.py` 的 `deps`、`spans`、`boundary`、`tla`、`unsafe`、`tests`、`numerics`、`docs` 都通過；`test.py scenarios css-imports` 通過；上面列的 WPT 目錄（1367 個測試）照新的預期再跑一次，沒有退步；和預期不同的只有 5 個本來就過時、和 `@import` 無關的（現在會過，預期還寫著失敗：`document-without-browsing-context.html`，`css/css-shadow` 的 `host-is-002`、`-005`、`-006`、`host-multiple-003`），沒有動。
+
+**留到第 3 段的**：`insertRule('@import …')` 加進去的還不下載。DevTools 的 stylesheet 清單沒有匯入的 sheet；`<link>` 匯入的到了之後，留給 DevTools 的原文會丟掉，看的時候再抓一次。

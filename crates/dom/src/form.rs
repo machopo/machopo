@@ -145,6 +145,11 @@ pub(crate) const MEDIA_SEEN: u32 = 1 << 24;
 /// A document's style has a `:has()`: what is inserted, removed and changed
 /// is looked at for what its argument asks (`has_arguments`).
 pub(crate) const HAS_ARGUMENTS_SEEN: u32 = 1 << 25;
+/// A listener was added that a `<style>`'s `load` may reach: one at a
+/// `<style>`, or a capturing one at any node (Blink's
+/// `kLoadListenerAtCapturePhaseOrAtStyleElement`). Most pages have none,
+/// and may put in thousands of `<style>`s.
+pub(crate) const STYLE_LOAD_LISTENERS_SEEN: u32 = 1 << 26;
 
 /// Bits in `FormState::seen` that require walking inserted/removed subtrees
 /// for form ownership, fieldset disabled state, datalist ancestry, radio

@@ -160,13 +160,15 @@ fn xml_declaration_encoding(body: &[u8]) -> Option<&'static Encoding> {
     Encoding::for_label(&value[..end])
 }
 
-/// A stylesheet's text (css-syntax "decode bytes"): a BOM, the transport's
-/// `charset`, `@charset`, then the document's encoding.
+/// A stylesheet's text (css-syntax "decode bytes") and the encoding it was
+/// in: a BOM's, the transport's `charset`, `@charset`'s, then its
+/// environment's: its document's, or of one another sheet imports, that
+/// sheet's.
 pub fn decode_stylesheet(
     charset: Option<&str>,
     body: &[u8],
-    document_encoding: &'static Encoding,
-) -> String {
+    environment_encoding: &'static Encoding,
+) -> (String, &'static Encoding) {
     let (encoding, bom_len) = Encoding::for_bom(body)
         .or_else(|| {
             charset
@@ -174,9 +176,9 @@ pub fn decode_stylesheet(
                 .map(|e| (e, 0))
         })
         .or_else(|| at_charset(body).map(|e| (e, 0)))
-        .unwrap_or((document_encoding, 0));
+        .unwrap_or((environment_encoding, 0));
     let (text, _) = encoding.decode_without_bom_handling(&body[bom_len..]);
-    text.into_owned()
+    (text.into_owned(), encoding)
 }
 
 /// A classic script's text (HTML "fetch a classic script"): a BOM, the
@@ -509,23 +511,29 @@ mod tests {
     fn stylesheets() {
         let big5 = "p{content:'中'}";
         let (bytes, _, _) = BIG5.encode(big5);
-        assert_eq!(decode_stylesheet(Some("big5"), &bytes, UTF_8), big5);
+        assert_eq!(
+            decode_stylesheet(Some("big5"), &bytes, UTF_8),
+            (big5.to_owned(), BIG5)
+        );
         let with_rule = [&b"@charset \"big5\";"[..], &bytes].concat();
         assert_eq!(
             decode_stylesheet(None, &with_rule, UTF_8),
-            format!("@charset \"big5\";{big5}")
+            (format!("@charset \"big5\";{big5}"), BIG5)
         );
-        // Falls back to the document's encoding.
-        assert_eq!(decode_stylesheet(None, &bytes, BIG5), big5);
+        // Falls back to its environment's encoding.
+        assert_eq!(
+            decode_stylesheet(None, &bytes, BIG5),
+            (big5.to_owned(), BIG5)
+        );
         // `@charset "utf-16"` is read as UTF-8.
         assert_eq!(
             decode_stylesheet(None, "@charset \"utf-16\";é".as_bytes(), WINDOWS_1252),
-            "@charset \"utf-16\";é"
+            ("@charset \"utf-16\";é".to_owned(), UTF_8)
         );
         // The BOM wins over everything.
         assert_eq!(
             decode_stylesheet(Some("big5"), b"\xEF\xBB\xBFp{}", BIG5),
-            "p{}"
+            ("p{}".to_owned(), UTF_8)
         );
     }
 

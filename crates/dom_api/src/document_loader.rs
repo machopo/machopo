@@ -756,17 +756,19 @@ pub fn script_fetched(
     (true, engine)
 }
 
-/// The response of the `<link>`'s sheet whose request is `request_id`
-/// (`dom::SentSheet`), `at` the frame showing its document and that
-/// document's encoding (none: no frame shows it any more, and nothing
-/// waits): its document's `load` waits for it no more; decoded as a sheet
-/// (`stylesheet_text`), one of no use noted as failed; parsed against
-/// where it came from and set as the `<link>`'s sheet, origin-clean if the
-/// document's origin or CORS allowed it (for a network error, if it asked
-/// its own origin or a `data:` URL); then its `load` or `error`; the
-/// parser's scripts it blocked may run on, the document's load may finish,
-/// a frame is asked for. Whether it was one, and its text with what it was
-/// parsed into if `keep_text` (DevTools', Chrome's from its cache).
+/// The response of the sheet whose request is `request_id`
+/// (`dom::SentSheet`: a `<link>`'s, or an `@import`'s), `at` the frame
+/// showing its document and that document's encoding (none: no frame shows
+/// it any more, and nothing waits): its document's `load` waits for it no
+/// more; decoded as a sheet (`stylesheet_text`), one of no use noted as
+/// failed; parsed against where it came from and set as the `<link>`'s
+/// sheet, or put under its `@import`, origin-clean if the document's origin
+/// or CORS allowed it (for a network error, if it asked its own origin or a
+/// `data:` URL); what it imports asked for; then its element's `load` or
+/// `error`, if nothing its sheet imports is still to come; the parser's
+/// scripts it blocked may run on, the document's load may finish, a frame is
+/// asked for. Whether it was one, and its text with what it was parsed into
+/// if `keep_text` (DevTools', Chrome's from its cache).
 pub fn sheet_fetched(
     mut engine: Box<dyn ScriptEngine>,
     request_id: u64,
@@ -778,12 +780,12 @@ pub fn sheet_fetched(
     use crate::subresource;
     let taken = engine.dom_mut().mutate(|cx| {
         cx.take_sent_sheet(request_id)
-            .map(|(sent, link)| (sent, link.map(|link| cx.root(link))))
+            .map(|(sent, owner)| (sent, owner.map(|owner| cx.root(owner))))
     });
-    let Some((sent, link)) = taken else {
+    let Some((sent, owner)) = taken else {
         return (false, None, engine);
     };
-    let (Some((frame, encoding)), Some(link), Ok(url)) = (at, link, url::Url::parse(&sent.url))
+    let (Some((frame, encoding)), Some(owner), Ok(url)) = (at, owner, url::Url::parse(&sent.url))
     else {
         return (true, None, engine);
     };
@@ -805,12 +807,19 @@ pub fn sheet_fetched(
                 || document_url.is_some_and(|document| url.origin() == document.origin())
         }
     };
-    let css = unwrap_loaded(
+    // Its environment's encoding: an imported one's, the importing sheet's.
+    let encoding = sent
+        .import
+        .as_ref()
+        .and_then(|import| encoding_rs::Encoding::for_label(import.charset?.as_bytes()))
+        .unwrap_or(encoding);
+    let (css, encoding) = unwrap_loaded(
         engine.as_mut(),
         sent.document,
         result,
         subresource::stylesheet_text(result, quirks, encoding, &sent.integrity),
-    );
+    )
+    .map_or((None, encoding), |(css, encoding)| (Some(css), encoding));
     if css.is_none() {
         note_load_failed(
             engine.dom_mut(),
@@ -833,8 +842,17 @@ pub fn sheet_fetched(
         Some(
             css::UrlContext::new(url, &referrer)
                 .with_referrer_policy(policy)
-                .with_origin_clean(origin_clean),
+                .with_origin_clean(origin_clean)
+                .with_charset(encoding.name()),
         )
+    });
+    // One that didn't load is of no rules, but of its URL all the same:
+    // whether script may read it is asked of that.
+    let base = base.or_else(|| {
+        sent.import.is_some().then(|| {
+            let referrer = url.to_string();
+            css::UrlContext::new(url.clone(), &referrer).with_origin_clean(origin_clean)
+        })
     });
     let contents = std::sync::Arc::new(css::StyleSheetContents::parse(
         css.as_deref().unwrap_or_default(),
@@ -844,17 +862,42 @@ pub fn sheet_fetched(
         .as_ref()
         .filter(|_| keep_text)
         .map(|css| (contents.clone(), css.clone()));
+    let imports = contents.has_pending_imports();
     engine.dom_mut().mutate(|cx| {
-        cx.set_link_sheet(link.get(cx.gc), contents, url.as_str(), origin_clean);
+        let owner = owner.get(cx.gc);
+        let Some(import) = &sent.import else {
+            cx.set_link_sheet(owner, contents, url.as_str(), origin_clean);
+            return;
+        };
+        let imported = if css.is_some() {
+            css::ImportedSheet::Loaded(contents)
+        } else {
+            css::ImportedSheet::Failed(contents)
+        };
+        cx.import_came(owner, &import.prelude, &imported);
     });
-    engine.fire_event(
-        &link,
-        if css.is_some() {
+    // What it imports, before anything it blocked goes on.
+    if imports && let Some(root) = engine.local_root_of(frame) {
+        engine
+            .dom_mut()
+            .mutate(|cx| cx.set_answered_sheet(Some(sent.owner)));
+        engine.local_root_send_sheet_fetches(root);
+        engine.dom_mut().mutate(|cx| cx.set_answered_sheet(None));
+    }
+    let event = if sent.import.is_none() && !imports {
+        Some(if css.is_some() {
             dom::names::event::LOAD
         } else {
             dom::names::event::ERROR
-        },
-    );
+        })
+    } else {
+        engine
+            .dom_mut()
+            .mutate(|cx| cx.take_imports_event(owner.get(cx.gc)))
+    };
+    if let Some(event) = event {
+        engine.fire_event(&owner, event);
+    }
     // The parser's scripts it blocked may run now.
     if sent.blocks_scripts {
         let (_, lent) = parse(engine, frame, run);

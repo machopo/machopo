@@ -182,6 +182,7 @@ const TEXT_TRACK: u8 = 35;
 pub(crate) const RESOURCE_TIMING_BUFFER_FULL: u8 = 36;
 pub(crate) const NOTIFICATION_PERMISSION: u8 = 37;
 const WEBGL_LOST: u8 = 38;
+pub(crate) const STYLE_LOADS: u8 = 39;
 
 /// What an element task does (`Cx::take_element_task_numbered`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -253,6 +254,9 @@ pub enum ElementTaskKind {
     /// promise the number names
     /// (`Cx::take_notification_permission_request`).
     NotificationPermission(u64),
+    /// `load` fired at each `<style>` of the document, the task's element,
+    /// that has one coming (`Cx::take_loaded_styles`).
+    StyleLoads,
     /// The document's parser parses on, as it posted when it let other work
     /// run (Blink's `HTMLDocumentParser::SchedulePumpTokenizer`): `dom_api`'s
     /// `document_loader` takes it by its number (`Cx::queue_parse_on`).
@@ -1119,6 +1123,7 @@ impl<'gc> Cx<'_, 'gc> {
             WINDOW_LOAD => ElementTaskKind::WindowLoad,
             JAVASCRIPT_URLS => ElementTaskKind::JavaScriptUrls,
             PARSE_ON => ElementTaskKind::ParseOn,
+            STYLE_LOADS => ElementTaskKind::StyleLoads,
             DOCUMENT_END => ElementTaskKind::DocumentEnd,
             FORM_NAVIGATION => ElementTaskKind::FormNavigation(data),
             TOGGLE_EVENT => ElementTaskKind::Toggle(data),
@@ -1371,8 +1376,8 @@ impl<'gc> Cx<'_, 'gc> {
 
     /// Whether `document` isn't to be rendered yet (Blink's
     /// `Document::ShouldScheduleLayout` and `HaveRenderBlockingResourcesLoaded`):
-    /// its parser is at work and hasn't made its body, or a `<link>`'s
-    /// sheet that blocks its rendering is loading. Asked as it is to be
+    /// its parser is at work and hasn't made its body, or a `<link>`'s or an
+    /// `@import`'s sheet that blocks its rendering is loading. Asked as it is to be
     /// rendered: nothing pushes it.
     pub fn render_blocked(&self, document: NodeRef<'gc>) -> bool {
         (self.load_progress(document) == crate::LoadProgress::Loading
@@ -2553,7 +2558,9 @@ pub(crate) fn new_document_data<'gc>() -> DocumentDataInit<'gc> {
         node_iterators: None,
         selection: None,
         in_order_scripts: None,
-        pending_sheet_links: None,
+        pending_sheet_owners: None,
+        sheets_to_load: None,
+        loaded_styles: None,
         pi_sheets: None,
         failed_loads: elise::External::new(Cell::new(Vec::new())),
         style_sheets: None,

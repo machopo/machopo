@@ -20,6 +20,7 @@ mod canvas;
 mod clear_site_data;
 mod clipboard;
 mod css_animations;
+mod css_imports;
 mod devtools;
 mod devtools_cookies;
 mod devtools_css;

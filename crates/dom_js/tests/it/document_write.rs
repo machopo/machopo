@@ -1454,7 +1454,8 @@ fn a_sheet_blocks_a_script_written_from_outside_the_parser() {
             link,
             7,
             dom::SentSheet {
-                link: cx.node_id(link),
+                owner: cx.node_id(link),
+                import: None,
                 document: cx.node_id(document),
                 url: "https://example.test/a/a.css".to_owned(),
                 blocks_render: true,

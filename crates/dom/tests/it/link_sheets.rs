@@ -50,7 +50,8 @@ fn send<'gc>(
         link,
         request_id,
         SentSheet {
-            link: cx.node_id(link),
+            owner: cx.node_id(link),
+            import: None,
             document: cx.node_id(cx.document_of(link)),
             url: "https://example.test/a.css".to_owned(),
             blocks_render,
@@ -86,7 +87,7 @@ fn a_sent_sheet_blocks_till_its_response_comes() {
         assert!(cx.has_load_requests(document));
         let (sent, link) = cx.take_sent_sheet(7).expect("sent");
         assert!(sent.blocks_scripts && sent.blocks_render);
-        assert!(link.is_some_and(|link| cx.node_id(link) == sent.link));
+        assert!(link.is_some_and(|link| cx.node_id(link) == sent.owner));
         assert!(cx.take_sent_sheet(7).is_none(), "taken once");
         assert!(!cx.sheets_block_scripts(document));
         // The alternate one still delays `load`, blocking nothing.
@@ -184,7 +185,7 @@ fn a_sent_sheets_link_is_kept_till_its_response_comes() {
     dom.mutate(|cx| {
         let (sent, link) = cx.take_sent_sheet(3).expect("sent");
         let link = link.expect("kept");
-        assert_eq!(cx.node_id(link), sent.link);
+        assert_eq!(cx.node_id(link), sent.owner);
         assert!(!cx.has_load_requests(document.get(cx.gc)));
     });
 }

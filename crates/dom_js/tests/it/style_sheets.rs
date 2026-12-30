@@ -265,8 +265,8 @@ impl Page {
                 .clone();
             let context =
                 css::UrlContext::new(url.parse().unwrap(), url).with_origin_clean(origin_clean);
-            let contents = css::StyleSheetContents::parse(css, Some(context));
-            assert!(cx.set_imported_contents(sheet, &prelude, &std::sync::Arc::new(contents)));
+            let contents = std::sync::Arc::new(css::StyleSheetContents::parse(css, Some(context)));
+            assert!(cx.set_imported_sheet(sheet, &prelude, &css::ImportedSheet::Loaded(contents)));
         });
     }
 }

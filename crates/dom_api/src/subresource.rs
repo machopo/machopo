@@ -175,8 +175,8 @@ pub fn module_loaded(
     }))
 }
 
-/// A sheet's text, decoded (a BOM, the response's charset, the document's
-/// encoding): `Ok(None)` for a failed load, an error status, or a MIME type
+/// A sheet's text and the encoding it was in (`decode_stylesheet`, that of
+/// its environment `environment_encoding`): `Ok(None)` for a failed load, an error status, or a MIME type
 /// that isn't `text/css` unless the document is in quirks mode and the
 /// response is CORS-same-origin (`!opaque`) without
 /// `X-Content-Type-Options: nosniff` (HTML "link type `stylesheet`" and
@@ -184,9 +184,9 @@ pub fn module_loaded(
 pub fn stylesheet_text(
     result: &SubresourceResult<'_>,
     quirks: bool,
-    document_encoding: &'static encoding_rs::Encoding,
+    environment_encoding: &'static encoding_rs::Encoding,
     integrity: &str,
-) -> Result<Option<String>, String> {
+) -> Result<Option<(String, &'static encoding_rs::Encoding)>, String> {
     let Ok(response) = result.as_ref() else {
         return Ok(None);
     };
@@ -200,7 +200,7 @@ pub fn stylesheet_text(
     Ok(Some(crate::encoding::decode_stylesheet(
         response.charset,
         response.body,
-        document_encoding,
+        environment_encoding,
     )))
 }
 

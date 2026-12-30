@@ -1,0 +1,507 @@
+//! Sheets that `<style>`s and `<link>`s import (`@import`), loaded over
+//! HTTP from a local test server: where their rules apply, what they block
+//! while they load, their elements' `load` and `error`, what their requests
+//! say, and which are never sent.
+
+use std::collections::HashMap;
+use std::time::Duration;
+
+use gfx::Size;
+use net::test_server::{Gate, Route, TestServer};
+use shell::headless;
+
+fn server(routes: &[(&str, Route)]) -> TestServer {
+    TestServer::start(
+        routes
+            .iter()
+            .map(|(path, route)| (path.to_string(), route.clone()))
+            .collect::<HashMap<_, _>>(),
+    )
+    .expect("test server starts")
+}
+
+fn css(css: &str) -> Route {
+    Route::ok("text/css", css)
+}
+
+fn html(html: &str) -> Route {
+    Route::ok("text/html; charset=utf-8", html)
+}
+
+/// What the page at `url` reports.
+fn report(url: &str) -> String {
+    headless::run_testharness(url, Duration::from_secs(30), Default::default())
+        .expect("the page reports")
+}
+
+/// The paths asked of `server`, but for `/` and the icon, in order.
+fn asked(server: &TestServer) -> Vec<String> {
+    server
+        .requests()
+        .iter()
+        .map(|request| request.target.clone())
+        .filter(|target| target != "/" && target != "/favicon.ico")
+        .collect()
+}
+
+/// Their rules are where their `@import`s are, whichever comes first; each
+/// URL is against its own sheet's.
+#[test]
+fn rules_apply_in_the_order_of_their_imports() {
+    let page = r#"<!DOCTYPE html>
+<link rel="stylesheet" href="/css/main.css">
+<style>
+@import url(/css/style.css) layer(low);
+#e { width: 5px }
+</style>
+<style>
+@layer low { #f { width: 6px } }
+</style>
+<body><div id="a"></div><div id="b"></div><div id="c"></div><div id="d"></div>
+<div id="e"></div><div id="f"></div>
+<script>
+onload = () => {
+  const widths = [...document.querySelectorAll('div')].map(at => getComputedStyle(at).width);
+  const main = document.styleSheets[0];
+  const parts = main.cssRules[0].styleSheet;
+  const base = parts.cssRules[0].styleSheet;
+  const path = sheet => new URL(sheet.href).pathname;
+  testRunner.reportHarnessResults([...widths, path(parts), path(base), base.cssRules.length,
+      base.ownerRule.parentStyleSheet === parts, document.styleSheets.length].join(' '));
+};
+</script>"#;
+    let server = server(&[
+        ("/", html(page)),
+        (
+            "/css/main.css",
+            css("@import 'parts/all.css'; @import 'late.css'; #a { width: 1px }"),
+        ),
+        (
+            "/css/parts/all.css",
+            css("@import '../base.css'; #a, #b { width: 20px }"),
+        ),
+        // The last to come, the first in order.
+        (
+            "/css/base.css",
+            css("#a, #b, #c, #d { width: 4px } #c { width: 30px }")
+                .with_delay(Duration::from_millis(500)),
+        ),
+        ("/css/late.css", css("#c { width: 3px }")),
+        ("/css/style.css", css("#e, #f { width: 60px !important }")),
+    ]);
+    assert_eq!(
+        report(&server.url("/")),
+        "1px 20px 3px 4px 60px 60px /css/parts/all.css /css/base.css 2 true 3"
+    );
+}
+
+/// What blocks: an `@import`, however deep, what its element's sheet would:
+/// its page's rendering, and the scripts after it if the parser made the
+/// element; nothing if the media of any `@import` it is under don't match.
+/// Its page's `load` waits for each.
+#[test]
+fn an_import_blocks_what_its_elements_sheet_would() {
+    let page = r#"<!DOCTYPE html>
+<style>div { width: 1px }</style>
+<script>
+window.log = [];
+window.w = id => getComputedStyle(document.getElementById(id)).width;
+</script>
+<style>@import '/slow.css'; @import '/print.css' print; @import '/narrow.css';</style>
+<body><div id="a"></div><div id="b"></div><div id="c"></div>
+<script>log.push(`style ${w('a')} ${w('b')}`);</script>
+<link rel="stylesheet" href="/link.css">
+<script>
+log.push(`link ${w('b')}`);
+const style = document.createElement('style');
+style.textContent = "@import '/script.css';";
+document.head.append(style);
+</script>
+<script>
+log.push(`script ${w('c')}`);
+onload = () => testRunner.reportHarnessResults([...log, `load ${w('c')}`].join(' / '));
+</script>"#;
+    let slow = |text: &str, seconds| css(text).with_delay(Duration::from_secs(seconds));
+    let server = server(&[
+        ("/", html(page)),
+        ("/slow.css", slow("@import 'slower.css';", 1)),
+        ("/slower.css", slow("#a { width: 10px }", 1)),
+        ("/print.css", slow("#a { width: 99px }", 4)),
+        ("/narrow.css", css("@import 'never.css' (max-width: 1px);")),
+        ("/never.css", slow("#a { width: 98px }", 4)),
+        ("/link.css", css("@import 'imported.css';")),
+        ("/imported.css", slow("#b { width: 20px }", 1)),
+        ("/script.css", slow("#c { width: 30px }", 4)),
+    ]);
+    assert_eq!(
+        report(&server.url("/")),
+        "style 10px 1px / link 20px / script 1px / load 30px"
+    );
+}
+
+/// The first frame drawn has what the page's `<style>` imports.
+#[test]
+fn a_page_is_drawn_with_what_it_imports() {
+    let page = "<!DOCTYPE html><style>@import '/a.css'; html, body { margin: 0 }</style>
+        <div style='width: 20px; height: 20px; background: red'></div>";
+    let server = server(&[
+        ("/", html(page)),
+        (
+            "/a.css",
+            css("@import 'b.css';").with_delay(Duration::from_millis(300)),
+        ),
+        (
+            "/b.css",
+            css("div { background: green !important }").with_delay(Duration::from_millis(300)),
+        ),
+    ]);
+    let frame = headless::render(&server.url("/"), Size::new(50, 50), 1.0, true).unwrap();
+    let at = ((10 * frame.size.width + 10) * 4) as usize;
+    assert_eq!(frame.first_pixels[at..at + 4], [0, 128, 0, 255]);
+}
+
+/// `load` at the element once all its sheet imports has come, `error` if any
+/// of it, however deep, didn't; what is never asked for, as it would import
+/// itself, is no failure. All before the window's `load`.
+#[test]
+fn an_element_loads_once_all_it_imports_has() {
+    let page = r#"<!DOCTYPE html>
+<script>
+window.log = {};
+window.note = event => (log[event.target.id] ??= []).push(event.type);
+for (const type of ['load', 'error'])
+  document.addEventListener(type, note, true);
+</script>
+<style id="plain">p {}</style>
+<style id="empty"></style>
+<style id="text" type="text/plain">p {}</style>
+<style id="good">@import '/nested.css';</style>
+<style id="missing">@import '/good.css'; @import '/missing.css';</style>
+<style id="deep">@import '/deep.css';</style>
+<style id="plaintext">@import '/plain.txt';</style>
+<style id="broken">@import 'http://[';</style>
+<style id="self">@import ''; @import '#x';</style>
+<style id="cycle">@import '/cycle-a.css';</style>
+<link id="link" rel="stylesheet" href="/nested.css">
+<link id="linkmissing" rel="stylesheet" href="/deep.css">
+<link id="linkself" rel="stylesheet" href="/self.css">
+<svg><style id="svg">p {}</style><style id="svgmissing">@import '/missing.css';</style></svg>
+<script>
+const made = document.createElement('style');
+made.id = 'made';
+document.head.append(made);
+made.textContent = "@import '/good.css';";
+onload = () => {
+  const seen = Object.entries(log).map(([id, events]) => `${id} ${events.join('+')}`);
+  testRunner.reportHarnessResults(seen.sort().join('\n'));
+};
+</script>"#;
+    let server = server(&[
+        ("/", html(page)),
+        ("/good.css", css("p {}")),
+        (
+            "/nested.css",
+            css("@import 'good.css'; @import 'good.css';"),
+        ),
+        ("/deep.css", css("@import 'deeper.css'; p {}")),
+        ("/deeper.css", css("@import 'missing.css';")),
+        ("/plain.txt", Route::ok("text/plain", "p {}")),
+        ("/cycle-a.css", css("@import 'cycle-b.css';")),
+        ("/cycle-b.css", css("@import 'cycle-a.css#again'; p {}")),
+        ("/self.css", css("@import 'self.css';")),
+    ]);
+    assert_eq!(
+        report(&server.url("/")),
+        "broken error\ncycle load\ndeep error\nempty load\ngood load\nlink load\nlinkmissing error\n\
+         linkself load\nmade load+load\nmissing error\nplain load\nplaintext error\nself load\n\
+         svgmissing error"
+    );
+    let asked = asked(&server);
+    let times = |path: &str| asked.iter().filter(|target| *target == path).count();
+    assert_eq!(times("/self.css"), 1);
+    assert_eq!(times("/cycle-a.css"), 1);
+}
+
+/// An element whose sheet imports what is never fetched (itself) has loaded
+/// as the scripts it blocked run, as one that imports nothing has.
+#[test]
+fn an_element_has_loaded_as_what_it_blocked_runs() {
+    let page = r#"<!DOCTYPE html>
+<script>window.log = [];</script>
+<style onload="log.push('style')">@import '/self.css';</style>
+<script>log.push('after style');</script>
+<link rel="stylesheet" href="/self.css" onload="log.push('link')">
+<script>
+log.push('after link');
+onload = () => testRunner.reportHarnessResults(log.join(', '));
+</script>"#;
+    let server = server(&[("/", html(page)), ("/self.css", css("@import 'self.css';"))]);
+    assert_eq!(
+        report(&server.url("/")),
+        "style, after style, link, after link"
+    );
+}
+
+/// Script's part: a listener added after the `<style>` is in hears its
+/// `load`, which never fires in the task that put it in; each later text's
+/// too. A sheet that comes is read by script then.
+#[test]
+fn a_style_script_puts_in_loads_later() {
+    let page = r#"<!DOCTYPE html><div id="t"></div>
+<script>
+onload = async () => {
+  const log = [];
+  const width = () => getComputedStyle(document.getElementById('t')).width;
+  const loaded = style => new Promise(resolve => {
+    style.onload = style.onerror = event => resolve(event.type);
+  });
+  const style = document.createElement('style');
+  document.head.append(style);
+  style.append('#t { width: 1px }');
+  const set = css => { style.firstChild.data = css; };
+  let sync = true;
+  const first = loaded(style).then(type => log.push(`${type} ${sync} ${width()}`));
+  sync = false;
+  await first;
+  set("@import '/a.css';");
+  log.push(`${style.sheet.cssRules[0].styleSheet} ${width()}`);
+  log.push(`${await loaded(style)} ${width()}`);
+  log.push(style.sheet.cssRules[0].styleSheet.cssRules.length);
+  // Another text while that of before loads: only its own `load`.
+  set("@import '/never.css';");
+  await new Promise(resolve => setTimeout(resolve));
+  set("@import '/b.css';");
+  log.push(`${await loaded(style)} ${width()}`);
+  // The last rule that was loading is deleted.
+  set("@import '/never.css'; #t { width: 4px }");
+  const last = loaded(style);
+  await new Promise(resolve => setTimeout(resolve));
+  style.sheet.deleteRule(0);
+  log.push(`${await last} ${width()}`);
+  // In a shadow tree.
+  const host = document.createElement('p');
+  document.body.append(host);
+  host.attachShadow({ mode: 'open' }).innerHTML =
+      '<style>@import "/shadow.css";</style><b id=b></b>';
+  log.push(await loaded(host.shadowRoot.firstChild));
+  log.push(getComputedStyle(host.shadowRoot.getElementById('b')).height);
+  testRunner.reportHarnessResults(log.join(' / '));
+};
+</script>"#;
+    let never = Gate::new();
+    let server = server(&[
+        ("/", html(page)),
+        ("/a.css", css("#t { width: 2px } p {}")),
+        ("/b.css", css("#t { width: 3px }")),
+        ("/never.css", css("#t { width: 99px }").held(&never)),
+        ("/shadow.css", css("#b { display: block; height: 7px }")),
+    ]);
+    assert_eq!(
+        report(&server.url("/")),
+        "load false 1px / null 784px / load 2px / 2 / load 3px / load 4px / load / 7px"
+    );
+    never.open();
+}
+
+/// Each request's referrer is the sheet it is asked by, by that sheet's
+/// policy (its own `Referrer-Policy`; a `<style>`'s, its document's), for a
+/// sheet, by no CORS.
+#[test]
+fn an_imports_request_is_its_sheets() {
+    let page = r#"<!DOCTYPE html>
+<style>@import '/of-style.css';</style>
+<link rel="stylesheet" href="/dir/link.css">
+<link rel="stylesheet" href="/dir/no-referrer.css">
+<script>onload = () => testRunner.reportHarnessResults('done');</script>"#;
+    let server = server(&[
+        ("/", html(page).with_header("Referrer-Policy", "origin")),
+        ("/of-style.css", css("@import 'nested.css';")),
+        ("/nested.css", css("")),
+        ("/dir/link.css", css("@import 'of-link.css';")),
+        ("/dir/of-link.css", css("")),
+        (
+            "/dir/no-referrer.css",
+            css("@import 'none.css';").with_header("Referrer-Policy", "no-referrer"),
+        ),
+        ("/dir/none.css", css("")),
+    ]);
+    report(&server.url("/"));
+    let requests = server.requests();
+    let referrer = |path: &str| {
+        let request = requests
+            .iter()
+            .find(|request| request.target == path)
+            .unwrap_or_else(|| panic!("{path} is asked for"));
+        assert_eq!(request.header("sec-fetch-dest"), Some("style"), "{path}");
+        assert_eq!(request.header("sec-fetch-mode"), Some("no-cors"), "{path}");
+        request.header("referer").map(str::to_owned)
+    };
+    assert_eq!(referrer("/of-style.css"), Some(server.url("/")), "origin");
+    assert_eq!(referrer("/nested.css"), Some(server.url("/of-style.css")));
+    assert_eq!(
+        referrer("/dir/of-link.css"),
+        Some(server.url("/dir/link.css"))
+    );
+    assert_eq!(referrer("/dir/none.css"), None);
+}
+
+/// A sheet that declares no encoding is read in that of the sheet it is
+/// imported by, not its document's.
+#[test]
+fn an_imported_sheet_is_read_in_its_importers_encoding() {
+    // "中" in Big5.
+    let text = |id: &str| [id.as_bytes(), b" { font-family: '\xA4\xA4' }"].concat();
+    let page = r#"<!DOCTYPE html>
+<link rel="stylesheet" href="/big5.css">
+<div id="a"></div><div id="b"></div><div id="c"></div>
+<script>
+onload = () => testRunner.reportHarnessResults([...document.querySelectorAll('div')]
+    .map(at => getComputedStyle(at).fontFamily).join(' '));
+</script>"#;
+    let server = server(&[
+        ("/", html(page)),
+        (
+            "/big5.css",
+            Route::ok(
+                "text/css; charset=big5",
+                [
+                    &b"@import 'plain.css'; @import 'utf-8.css'; "[..],
+                    &text("#a"),
+                ]
+                .concat(),
+            ),
+        ),
+        ("/plain.css", Route::ok("text/css", text("#b"))),
+        (
+            "/utf-8.css",
+            Route::ok("text/css; charset=utf-8", "#c { font-family: '文' }"),
+        ),
+    ]);
+    assert_eq!(report(&server.url("/")), "中 中 文");
+}
+
+/// The document's `style-src` is asked of each, and of what it redirects to;
+/// refused, it fails. Another origin's sheet applies, but script can't read
+/// it.
+#[test]
+fn an_import_is_asked_of_the_documents_policy() {
+    let other = server(&[
+        ("/allowed.css", css("#a { width: 10px }")),
+        ("/dir/refused.css", css("#b { width: 20px }")),
+    ]);
+    let third = server(&[("/third.css", css("#b { width: 30px }"))]);
+    let page = r#"<!DOCTYPE html>
+<script nonce="n">
+window.log = [];
+document.addEventListener('securitypolicyviolation', event => {
+  log.push(`${event.effectiveDirective} ${new URL(event.blockedURI).pathname}`);
+});
+const note = event => log.push(`${event.target.id} ${event.type}`);
+for (const type of ['load', 'error'])
+  document.addEventListener(type, note, true);
+</script>
+<style nonce="n">div { width: 1px }</style>
+<style nonce="n" id="allowed">@import 'OTHER/allowed.css';</style>
+<style nonce="n" id="refused">@import 'OTHER/dir/refused.css';</style>
+<style nonce="n" id="redirected">@import '/redirect.css';</style>
+<div id="a"></div><div id="b"></div>
+<script nonce="n">
+onload = () => {
+  const width = id => getComputedStyle(document.getElementById(id)).width;
+  let read;
+  try {
+    read = document.getElementById('allowed').sheet.cssRules[0].styleSheet.cssRules.length;
+  } catch (error) {
+    read = error.name;
+  }
+  testRunner.reportHarnessResults(
+      [...log.filter(entry => !entry.startsWith(' ')).sort(), width('a'), width('b'), read]
+          .join(' / '));
+};
+</script>"#
+        .replace("OTHER", other.url("").trim_end_matches('/'));
+    let policy = format!(
+        "style-src 'nonce-n' 'self' {}; script-src 'nonce-n'",
+        other.url("/allowed.css")
+    );
+    let server = server(&[
+        (
+            "/",
+            html(&page).with_header("Content-Security-Policy", &policy),
+        ),
+        (
+            "/redirect.css",
+            Route::redirect(302, &third.url("/third.css")),
+        ),
+    ]);
+    let result = report(&server.url("/"));
+    assert_eq!(
+        result,
+        "allowed load / redirected error / refused error / style-src-elem /dir/refused.css / \
+         style-src-elem /redirect.css / 10px / 1px / SecurityError"
+    );
+    assert_eq!(asked(&other), ["/allowed.css"]);
+    assert!(asked(&third).is_empty());
+}
+
+/// Sheets that import one another without end are fetched so deep, and
+/// their element loads.
+#[test]
+fn imports_are_fetched_so_deep() {
+    let page = r#"<!DOCTYPE html><script>let seen = 'none';</script>
+<style onload="seen = event.type" onerror="seen = event.type">@import '/1.css';</style><div></div>
+<script>
+onload = () => {
+  const { width, height } = getComputedStyle(document.querySelector('div'));
+  testRunner.reportHarnessResults(`${seen} ${width} ${height}`);
+};
+</script>"#;
+    let mut routes = vec![("/".to_owned(), html(page))];
+    for level in 1..=140 {
+        let own = match level {
+            128 => "div { width: 128px }",
+            129 => "div { height: 129px }",
+            _ => "",
+        };
+        let next = level + 1;
+        routes.push((
+            format!("/{level}.css"),
+            css(&format!("@import '{next}.css'; {own}")),
+        ));
+    }
+    let server = TestServer::start(routes.into_iter().collect()).expect("test server starts");
+    assert_eq!(report(&server.url("/")), "load 128px 0px");
+    assert_eq!(asked(&server).len(), 128);
+}
+
+/// A sheet put in as an `<iframe>` loads is asked for then, though nothing
+/// else happens on the page: a `<link>`'s, and an `@import`'s.
+#[test]
+fn a_sheet_put_in_as_a_frame_loads_is_asked_for() {
+    let page = r#"<!DOCTYPE html><div id="t"></div>
+<script>
+const frame = document.createElement('iframe');
+frame.src = '/frame';
+frame.onload = () => {
+  const link = document.createElement('link');
+  link.rel = 'stylesheet';
+  link.href = '/a.css';
+  const style = document.createElement('style');
+  style.textContent = "@import '/b.css';";
+  const loaded = at => new Promise(resolve => { at.onload = resolve; });
+  Promise.all([loaded(link), loaded(style)]).then(() => {
+    const { width, height } = getComputedStyle(document.getElementById('t'));
+    testRunner.reportHarnessResults(`${width} ${height}`);
+  });
+  document.head.append(link, style);
+};
+document.body.append(frame);
+</script>"#;
+    let server = server(&[
+        ("/", html(page)),
+        ("/frame", html("frame")),
+        ("/a.css", css("#t { width: 10px }")),
+        ("/b.css", css("#t { height: 20px }")),
+    ]);
+    assert_eq!(report(&server.url("/")), "10px 20px");
+}

@@ -4,10 +4,10 @@
 //! scripts.
 
 use std::collections::HashMap;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gfx::Size;
-use net::test_server::{Route, TestServer};
+use net::test_server::{Gate, Route, TestServer};
 use shell::headless::{self, Frame};
 
 fn server(routes: &[(&str, Route)]) -> TestServer {
@@ -268,6 +268,96 @@ fn a_stylesheet_blocks_rendering_until_it_loads() {
     assert_eq!(pixel(&frame, 10, 10), GREEN);
     // Nothing was drawn before the sheet arrived.
     assert_eq!(first_pixel(&frame, 10, 10), GREEN);
+}
+
+/// A `<link>` of media that don't match blocks no rendering: the page is
+/// laid out while its sheet is still held, and once it comes, its `load` can
+/// make it one of all media, as pages load a sheet late.
+#[test]
+fn a_sheet_of_other_media_doesnt_block_rendering() {
+    let page = r#"<!DOCTYPE html>
+<style>#t { width: 20px }</style>
+<link rel="stylesheet" href="/late.css" media="print"
+      onload="log.push(`loaded ${width()}`); this.media = 'all'; log.push(`all ${width()}`)">
+<div id="t"></div>
+<script>
+const log = [];
+const width = () => getComputedStyle(document.getElementById('t')).width;
+// Not `requestAnimationFrame`: its callbacks run in a page whose rendering is
+// blocked too.
+const observer = new ResizeObserver(() => {
+  observer.disconnect();
+  log.push('laid out');
+  fetch('/laid-out');
+});
+observer.observe(document.getElementById('t'));
+onload = () => requestAnimationFrame(
+    () => testRunner.reportHarnessResults(log.join(' / ')));
+</script>"#;
+    let held = Gate::new();
+    let server = server(&[
+        ("/", Route::ok("text/html", page)),
+        (
+            "/late.css",
+            Route::ok("text/css", "#t { width: 40px }").held(&held),
+        ),
+        ("/laid-out", Route::ok("text/plain", "")),
+    ]);
+    let result = std::thread::scope(|scope| {
+        // Once the page says it was laid out; or, if that waits for the
+        // sheet, in the end.
+        scope.spawn(|| {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            let laid_out = || server.requests().iter().any(|r| r.target == "/laid-out");
+            while !laid_out() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            held.open();
+        });
+        headless::run_testharness(
+            &server.url("/"),
+            Duration::from_secs(30),
+            Default::default(),
+        )
+    })
+    .expect("the page reports");
+    assert_eq!(result, "laid out / loaded 20px / all 40px");
+}
+
+/// A `<link>` whose style was asked for in the task that put it in (which
+/// takes note that the sheets changed) has its sheet asked for all the same.
+#[test]
+fn a_link_loads_though_script_had_the_page_laid_out() {
+    let page = r#"<!DOCTYPE html>
+<div id="t">t</div>
+<script>
+onload = () => setTimeout(() => {
+  const link = document.createElement('link');
+  link.rel = 'stylesheet';
+  link.href = '/late.css';
+  const width = () => getComputedStyle(document.getElementById('t')).width;
+  const report = result => testRunner.reportHarnessResults(result);
+  link.onload = () => report(`loaded ${width()}`);
+  document.head.append(link);
+  width();
+  setTimeout(() => fetch('/end').then(() => report('not asked for')), 0);
+});
+</script>"#;
+    let server = server(&[
+        ("/", Route::ok("text/html", page)),
+        ("/late.css", Route::ok("text/css", "#t { width: 40px }")),
+        (
+            "/end",
+            Route::ok("text/plain", "").with_delay(Duration::from_secs(3)),
+        ),
+    ]);
+    let result = headless::run_testharness(
+        &server.url("/"),
+        Duration::from_secs(30),
+        Default::default(),
+    )
+    .expect("the page reports");
+    assert_eq!(result, "loaded 40px");
 }
 
 /// A child frame's document is render-blocked by a sheet script asked for

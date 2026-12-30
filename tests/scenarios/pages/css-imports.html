@@ -1,0 +1,14 @@
+<!DOCTYPE html>
+<title>CSS imports</title>
+<style>@import "css-imports-theme.css";</style>
+<div id="box">Styled by an imported sheet</div>
+<p id="result"></p>
+<script>
+  // The scripts after a sheet wait for what it imports.
+  const path = sheet => new URL(sheet.href).pathname;
+  const theme = document.styleSheets[0].cssRules[0].styleSheet;
+  const shape = theme.cssRules[0].styleSheet;
+  const { backgroundColor, borderRadius } = getComputedStyle(document.getElementById("box"));
+  document.getElementById("result").textContent =
+    `${path(theme)} ${path(shape)} ${backgroundColor} ${borderRadius}`;
+</script>

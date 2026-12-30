@@ -173,6 +173,10 @@ pub struct Sink<H: ?Sized + ParserHost = dyn ParserHost> {
     /// (`Cx::style_parsing_started`): while any does, each element it is
     /// done with is looked at for one.
     parsing_styles: Cell<u32>,
+    /// The SVG ones among them: html5ever tells of no element of foreign
+    /// content that it is done with (but at the document's end), so
+    /// [`ForeignContentIntercept`] looks for those itself.
+    parsing_svg_styles: std::cell::RefCell<Vec<SinkHandle>>,
     /// The line the tokenizer last told, which counts what script wrote
     /// too (`Parser::write`), and whether it is reading that now: a line
     /// of written text moves `current_line` nowhere, so the document's
@@ -182,7 +186,7 @@ pub struct Sink<H: ?Sized + ParserHost = dyn ParserHost> {
     /// token at a time: a token cut between written text and the
     /// document's counts its lines as where it ends.
     /// The most recently created SVG `<script>` element during the current
-    /// token, captured by [`SvgScriptIntercept`] for self-closing `<script/>`
+    /// token, captured by [`ForeignContentIntercept`] for self-closing `<script/>`
     /// in HTML foreign content (where html5ever does not push onto
     /// `open_elems`).
     last_svg_script: std::cell::RefCell<Option<SinkHandle>>,
@@ -207,6 +211,7 @@ impl<H: ?Sized + ParserHost> Sink<H> {
             current_line: Cell::new(1),
             script_line: Cell::new(1),
             parsing_styles: Cell::new(0),
+            parsing_svg_styles: std::cell::RefCell::new(Vec::new()),
             last_svg_script: std::cell::RefCell::new(None),
             tokenizer_line: Cell::new(1),
             written: Cell::new(false),
@@ -360,9 +365,14 @@ fn create_element_in<'gc>(
 ) -> NodeRef<'gc> {
     let html = &*name.ns == HTML;
     let is_script = (html || &*name.ns == SVG) && &*name.local == "script";
-    // A document's own parser's `<link>`: its stylesheet blocks the
-    // parser's scripts while it loads.
-    let is_parsers_link = making.document_parser && html && &*name.local == "link";
+    // A document's own parser's `<link>` or `<style>`: its stylesheet, or
+    // what that imports, blocks the parser's scripts while it loads.
+    let is_parsers_sheet = making.document_parser
+        && match &*name.local {
+            "link" => html,
+            "style" => html || &*name.ns == SVG,
+            _ => false,
+        };
     let element = cx.create_element_by_parser(document, qual_name(name));
     for attr in attrs {
         cx.set_attribute_ns(element, qual_name(&attr.name), &attr.value);
@@ -378,7 +388,7 @@ fn create_element_in<'gc>(
                 non_blocking: false,
             },
         );
-    } else if is_parsers_link {
+    } else if is_parsers_sheet {
         cx.set_script_flags(
             element,
             ScriptFlags {
@@ -539,6 +549,10 @@ impl<H: ?Sized + ParserHost> TreeSink for Sink<H> {
 
     fn finish(self) -> SinkHandle {
         tracing::debug!(errors = self.errors.get(), "parsed document");
+        // Those no `ForeignContentIntercept` looked for (`parse_document`).
+        for style in self.parsing_svg_styles.take() {
+            self.pop(&style);
+        }
         self.document
     }
 
@@ -579,6 +593,7 @@ impl<H: ?Sized + ParserHost> TreeSink for Sink<H> {
         let loads = (&*name.ns == HTML
             && matches!(&*name.local, "link" | "img" | "script" | "iframe"))
             || is_svg_script;
+        let is_svg_style = &*name.ns == SVG && &*name.local == "style";
         let defined = self.is_defined(&name);
         let making = Making {
             scripts_never_run: self.scripts_never_run,
@@ -602,8 +617,7 @@ impl<H: ?Sized + ParserHost> TreeSink for Sink<H> {
             if (&*name.ns == HTML && matches!(&*name.local, "style" | "script")) || is_svg_script {
                 cx.set_text_parser_line(element, line);
             }
-            // A `<style>` asked of the document's policies once all its
-            // text is in.
+            // A `<style>` is of a sheet once all its text is in.
             if &*name.local == "style" && cx.style_parsing_started(element) {
                 self.parsing_styles
                     .set(self.parsing_styles.get().saturating_add(1));
@@ -612,6 +626,9 @@ impl<H: ?Sized + ParserHost> TreeSink for Sink<H> {
         });
         if is_svg_script {
             *self.last_svg_script.borrow_mut() = Some(handle.clone());
+        }
+        if is_svg_style {
+            self.parsing_svg_styles.borrow_mut().push(handle.clone());
         }
         if defined {
             self.to_construct
@@ -1486,8 +1503,10 @@ fn dump_node<'gc>(cx: &Cx<'_, 'gc>, out: &mut String, node: NodeRef<'gc>, depth:
 /// the HTML document parser on SVG `<script>` elements in foreign content
 /// (`<svg><script>...</script></svg>` and self-closing `<svg><script .../></svg>`),
 /// matching HTML §13.2.6.5 and Blink's `HTMLTreeBuilder` (working around
-/// html5ever's unimplemented `#118` without forking html5ever).
-struct SvgScriptIntercept<H: ?Sized + ParserHost> {
+/// html5ever's unimplemented `#118` without forking html5ever); and that
+/// tells of the SVG `<style>`s it is done with, which html5ever pops without
+/// telling its `TreeSink`.
+struct ForeignContentIntercept<H: ?Sized + ParserHost> {
     inner: html5ever::tree_builder::TreeBuilder<SinkHandle, Sink<H>>,
 }
 
@@ -1503,7 +1522,7 @@ impl html5ever::interface::Tracer for HandleCollector {
     }
 }
 
-impl<H: ?Sized + ParserHost> SvgScriptIntercept<H> {
+impl<H: ?Sized + ParserHost> ForeignContentIntercept<H> {
     fn trace_all(&self) -> Vec<SinkHandle> {
         let collector = HandleCollector {
             handles: std::cell::RefCell::new(Vec::new()),
@@ -1511,17 +1530,41 @@ impl<H: ?Sized + ParserHost> SvgScriptIntercept<H> {
         self.inner.trace_handles(&collector);
         collector.handles.into_inner()
     }
-}
 
-impl<H: ?Sized + ParserHost> html5ever::tokenizer::TokenSink for SvgScriptIntercept<H> {
-    type Handle = SinkHandle;
+    /// The SVG `<style>`s that wait for their text and are open no more: all
+    /// of it is in. Looked for after each tag while one waits, which is
+    /// rarely more than its own end tag.
+    fn finish_svg_styles(&self) {
+        let sink = &self.inner.sink;
+        if sink.parsing_svg_styles.borrow().is_empty() {
+            return;
+        }
+        let open = self.trace_all();
+        let mut done = Vec::new();
+        sink.with(|cx| {
+            sink.parsing_svg_styles.borrow_mut().retain(|style| {
+                let waits = open
+                    .iter()
+                    .any(|at| elise::Gc::ptr_eq(at.get(cx), style.get(cx)));
+                if !waits {
+                    done.push(style.clone());
+                }
+                waits
+            });
+        });
+        for style in done {
+            html5ever::tree_builder::TreeSink::pop(sink, &style);
+        }
+    }
 
-    fn process_token(
+    /// The token handed to the tree builder; an SVG `<script>` it ends is to
+    /// run.
+    fn process(
         &self,
         token: html5ever::tokenizer::Token,
         line_number: u64,
     ) -> html5ever::tokenizer::TokenSinkResult<SinkHandle> {
-        use html5ever::tokenizer::{Tag, TagKind, Token, TokenSinkResult};
+        use html5ever::tokenizer::{Tag, TagKind, Token, TokenSink, TokenSinkResult};
 
         let foreign_script_kind = match &token {
             Token::TagToken(Tag {
@@ -1597,6 +1640,23 @@ impl<H: ?Sized + ParserHost> html5ever::tokenizer::TokenSink for SvgScriptInterc
             }
         }
     }
+}
+
+impl<H: ?Sized + ParserHost> html5ever::tokenizer::TokenSink for ForeignContentIntercept<H> {
+    type Handle = SinkHandle;
+
+    fn process_token(
+        &self,
+        token: html5ever::tokenizer::Token,
+        line_number: u64,
+    ) -> html5ever::tokenizer::TokenSinkResult<SinkHandle> {
+        let is_tag = matches!(token, html5ever::tokenizer::Token::TagToken(_));
+        let result = self.process(token, line_number);
+        if is_tag {
+            self.finish_svg_styles();
+        }
+        result
+    }
 
     fn end(&self) {
         self.inner.sink.last_svg_script.borrow_mut().take();
@@ -1622,7 +1682,7 @@ impl<H: ?Sized + ParserHost> html5ever::tokenizer::TokenSink for SvgScriptInterc
 /// insertion point is where the tokenizer is, before both. Blink's is one
 /// `SegmentedString` with an `InsertionPointRecord` on the stack.
 pub struct Parser<H: ?Sized + ParserHost = dyn ParserHost> {
-    tokenizer: html5ever::tokenizer::Tokenizer<SvgScriptIntercept<H>>,
+    tokenizer: html5ever::tokenizer::Tokenizer<ForeignContentIntercept<H>>,
     input: html5ever::tokenizer::BufferQueue,
     /// What `document.write()` gave while the parser couldn't go on (a
     /// script it wrote is still to come), read before `input`.
@@ -1690,7 +1750,7 @@ impl<H: ?Sized + ParserHost> Parser<H> {
         );
         Self {
             tokenizer: html5ever::tokenizer::Tokenizer::new(
-                SvgScriptIntercept {
+                ForeignContentIntercept {
                     inner: tree_builder,
                 },
                 parse_opts.tokenizer,
@@ -1747,7 +1807,7 @@ impl<H: ?Sized + ParserHost> Parser<H> {
     /// lines aren't the document's) till it stops at a script's end tag
     /// or has read it all.
     fn feed(
-        tokenizer: &html5ever::tokenizer::Tokenizer<SvgScriptIntercept<H>>,
+        tokenizer: &html5ever::tokenizer::Tokenizer<ForeignContentIntercept<H>>,
         queue: &html5ever::tokenizer::BufferQueue,
         written: bool,
     ) -> ParserState {

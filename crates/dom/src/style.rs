@@ -565,6 +565,12 @@ pub struct ElementData {
     /// What matching selectors found it depends on (`selectors`'
     /// `ElementSelectorFlags`, as bits), only ever added to.
     selector_flags: Cell<u16>,
+    /// A `<style>`'s: it is among those whose `load` is to fire
+    /// (`DocumentData::loaded_styles`).
+    pub(crate) load_due: Cell<bool>,
+    /// Its sheet had `@import`s to load, and it gets its `load` or `error`
+    /// once they have (`link_sheet`'s `take_imports_event`).
+    pub(crate) imports_loading: Cell<bool>,
     /// The states (`AttributeChanges`' bits) matching looked at of it,
     /// only ever added to: a change of another doesn't change what its
     /// own rules match.
@@ -633,6 +639,8 @@ impl<'gc> Cx<'_, 'gc> {
                 attribute_map: None,
                 inline_style: External::new(Cell::new(None)),
                 selector_flags: Cell::new(0),
+                load_due: Cell::new(false),
+                imports_loading: Cell::new(false),
                 state_dependencies: Cell::new(0),
                 parser_line: Cell::new(0),
                 load_line: Cell::new(0),
@@ -1479,8 +1487,7 @@ impl<'gc> Cx<'_, 'gc> {
     }
 
     /// `document`'s shadow roots whose sheets may have changed since style
-    /// last took them, left for it (the renderer's: their `<link>`s to
-    /// load).
+    /// last took them, left for it.
     pub fn sheet_changed_roots(&self, document: NodeRef<'gc>) -> Vec<NodeRef<'gc>> {
         self.listed_sheet_changed_roots(document, false)
     }
@@ -1531,11 +1538,11 @@ impl<'gc> Cx<'_, 'gc> {
         if removed {
             self.sheet_owner_removed(at);
         } else if self.kind(at) == NodeKind::ProcessingInstruction {
-            // Prolog `<?xml-stylesheet?>`: document sheets changed so
-            // `send_sheet_fetches` discovers it.
+            self.sheet_may_load(at);
         } else if at.qualified_name() == LINK_ELEMENT {
             // Script that connected a `<link>` asked for its sheet.
             self.element_asked_for_load(at, false);
+            self.sheet_may_load(at);
         } else {
             self.style_block_updated(at);
         }
@@ -2399,6 +2406,7 @@ impl<'gc> Cx<'_, 'gc> {
             }
             if element.qualified_name() == LINK_ELEMENT {
                 self.element_asked_for_load(element, false);
+                self.sheet_may_load(element);
             }
             self.style_sheets_changed(element);
         }
@@ -2622,6 +2630,9 @@ impl<'gc> Cx<'_, 'gc> {
             self.clear_sheet_requested(node);
             self.sheet_owner_removed(node);
             self.style_sheets_changed(node);
+            if self.is_connected(node) {
+                self.sheet_may_load(node);
+            }
         }
         let Some(parent) = self.parent(node) else {
             return;

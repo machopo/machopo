@@ -1,0 +1,5 @@
+@import url("css-imports-shape.css") screen;
+#box {
+  background-color: rgb(37, 99, 235);
+  color: rgb(255, 255, 255);
+}

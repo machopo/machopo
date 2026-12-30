@@ -6407,7 +6407,8 @@ impl ActiveRoot<'_> {
             "",
         )
         .ok()
-        .flatten();
+        .flatten()
+        .map(|(text, _)| text);
         let base = result
             .as_ref()
             .ok()

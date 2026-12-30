@@ -9,7 +9,7 @@
 
 use std::sync::Arc;
 
-use css::StyleSheetContents;
+use css::{ImportedSheet, StyleSheetContents};
 use dom::{
     CssStyleSheet, Cx, Dom, NodeRef, QualName, RuleParent, Rules, ShadowRootInit, ShadowRootMode,
     SlotAssignmentMode, StyleFlags,
@@ -290,11 +290,16 @@ fn edits_mark_the_sheets<'gc>(cx: &Cx<'_, 'gc>) {
     }
 }
 
+/// A sheet of `css` that an `@import` loaded.
+fn loaded(css: &str) -> ImportedSheet {
+    ImportedSheet::Loaded(contents(css))
+}
+
 /// `css` as the sheet of the `@import` at `index` of `sheet`'s rules.
 fn import<'gc>(cx: &Cx<'_, 'gc>, sheet: Gc<'gc, CssStyleSheet>, index: usize, css: &str) -> bool {
     let rules = cx.style_sheet_contents(sheet).rules();
     let prelude = rules[index].as_import().unwrap().prelude.clone();
-    cx.set_imported_contents(sheet, &prelude, &contents(css))
+    cx.set_imported_sheet(sheet, &prelude, &loaded(css))
 }
 
 /// The rules of the sheet an `@import` of `sheet`'s imported, as style sees
@@ -354,7 +359,7 @@ fn an_imported_sheet_is_in_the_contents_of_the_one_that_imports_it() {
         let edited = cx.style_sheet_contents(imported).delete_rule(0).unwrap();
         cx.css_rule_deleted(RuleParent::Sheet(imported), Rules::Sheet(edited), 0);
         assert!(!changed(cx));
-        assert!(!cx.set_imported_contents(sheet, &prelude, &contents("")));
+        assert!(!cx.set_imported_sheet(sheet, &prelude, &loaded("")));
         assert_eq!(cx.css_rule(rule).as_import().unwrap().rules().len(), 2);
     }
     let mut dom = Dom::new();
@@ -375,7 +380,7 @@ fn a_font_face_rule_is_replaced_in_an_imported_sheet() {
         let nested = cx.rule_at(RuleParent::Sheet(outer), 0).unwrap();
         let prelude = cx.css_rule(nested).as_import().unwrap().prelude.clone();
         let css = ".b {} @media all { @font-face { font-family: f; src: url(f.ttf) } }";
-        assert!(cx.set_imported_contents(sheet, &prelude, &contents(css)));
+        assert!(cx.set_imported_sheet(sheet, &prelude, &loaded(css)));
 
         let inner = cx.imported_sheet(nested).unwrap();
         let media = cx.rule_at(RuleParent::Sheet(inner), 1).unwrap();

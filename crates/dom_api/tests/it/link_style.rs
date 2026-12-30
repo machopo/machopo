@@ -1,10 +1,11 @@
 //! The `<link>`s' sheets asked for (`send_sheet_fetches`): each of a
 //! frame's document's tree and its shadow trees once, through the load
 //! sink, its URL against the document's; what each blocks as the DOM keeps
-//! it (the parser's of media that match blocks its scripts, one not
-//! alternate and not a shadow tree's its rendering); an `href` that
-//! doesn't parse, or a request that went nowhere, noted as failed; one
-//! the document's `style-src-elem` refuses handed to the host refused.
+//! it (one of media that match, not alternate and not a shadow tree's,
+//! blocks its rendering, and its scripts if the parser made it); an
+//! `href` that doesn't parse, or a request that went nowhere, noted as
+//! failed; one the document's `style-src-elem` refuses handed to the host
+//! refused. And the sheets that those of `<style>`s and `<link>`s import.
 
 use std::any::Any;
 use std::sync::Arc;
@@ -26,6 +27,7 @@ struct Sink {
     sheets: Vec<(String, Option<ScriptCors>, Option<String>)>,
     refused: Option<String>,
     refused_by_policy: Vec<String>,
+    origins: Vec<FetchOrigin>,
     next: u64,
 }
 
@@ -43,13 +45,14 @@ impl LoadSink for Sink {
         url: &str,
         cors: Option<ScriptCors>,
         request_origin: Option<&str>,
-        _: &FetchOrigin,
+        origin: &FetchOrigin,
     ) -> Option<u64> {
         if self.refused.as_deref() == Some(url) {
             return None;
         }
         self.sheets
             .push((url.to_owned(), cors, request_origin.map(String::from)));
+        self.origins.push(origin.clone());
         self.next += 1;
         Some(self.next)
     }
@@ -275,11 +278,12 @@ fn each_links_sheet_is_asked_for_once_blocking_as_it_is() {
             ),
         ]
     );
-    // The parser's of media that match blocks its scripts; an alternate
-    // one and a shadow tree's block nothing.
+    // One of media that match blocks rendering, and the parser's its
+    // scripts too; one of others, an alternate one and a shadow tree's
+    // block nothing.
     assert_eq!(blocks(&dom, 1), (true, true));
     assert_eq!(blocks(&dom, 2), (false, false));
-    assert_eq!(blocks(&dom, 3), (true, false), "print doesn't match");
+    assert_eq!(blocks(&dom, 3), (false, false), "print doesn't match");
     assert_eq!(blocks(&dom, 4), (true, false), "script's");
     assert_eq!(blocks(&dom, 5), (false, false), "a shadow tree's");
     assert_eq!(dom.sent_sheets_of(id), 5);
@@ -330,7 +334,7 @@ fn media_match_as_the_frame_sees_them() {
         None,
         &document,
     );
-    assert_eq!(blocks(&dom, 1), (true, false), "too narrow");
+    assert_eq!(blocks(&dom, 1), (false, false), "too narrow");
     dom.mutate(|cx| {
         let head = head(cx, &document);
         let wide = [
@@ -515,4 +519,252 @@ fn mixed_content_refuses_insecure_stylesheet() {
     assert_eq!(notes[0].level, dom::ConsoleLevel::Error);
     assert!(notes[0].text.contains("http://insecure.test/bad.css"));
     assert!(notes[0].text.contains("stylesheet"));
+}
+
+/// A `<style>` of `css` in `parent`, the parser's if `parser_inserted`.
+fn style<'gc>(
+    cx: &Cx<'_, 'gc>,
+    parent: NodeRef<'gc>,
+    css: &str,
+    parser_inserted: bool,
+) -> NodeRef<'gc> {
+    let document = cx.document_of(parent);
+    let style = cx.create_element(document, QualName::html("style"));
+    cx.append_child(style, cx.create_text(document, css))
+        .unwrap();
+    cx.set_script_flags(
+        style,
+        ScriptFlags {
+            parser_inserted,
+            ..ScriptFlags::default()
+        },
+    );
+    cx.append_child(parent, style).unwrap();
+    style
+}
+
+/// `send_sheet_fetches` of `document`, in a layout 800 wide.
+fn send(dom: &mut Dom, sink: &mut Sink, document: &NodeRoot) {
+    let mut layout = Layout { width: 800.0 };
+    dom_api::send_sheet_fetches(dom, Some(&mut layout), sink, FrameId(1), None, document);
+}
+
+/// The sheet of the request numbered `request_id`, an `@import`'s, came:
+/// `css`, from `url`.
+fn come(dom: &mut Dom, request_id: u64, context: css::UrlContext, css: &str) {
+    let contents = Arc::new(css::StyleSheetContents::parse(css, Some(context)));
+    dom.mutate(|cx| {
+        let (sent, owner) = cx.take_sent_sheet(request_id).expect("sent");
+        let import = sent.import.expect("an @import's");
+        cx.import_came(
+            owner.unwrap(),
+            &import.prelude,
+            &css::ImportedSheet::Loaded(contents),
+        );
+    });
+}
+
+/// What a `<style>` imports is asked for against the sheet it is in, by no
+/// CORS: its referrer that sheet's URL and policy, the document's for the
+/// `<style>`'s own; the page not told of what another origin's sheet asks
+/// for. What a sheet that came imports is asked for next.
+#[test]
+fn an_import_is_asked_for_as_its_sheet_says() {
+    let mut dom = Dom::new();
+    let document = page(&mut dom);
+    dom.mutate(|cx| {
+        cx.set_document_referrer_policy(document.get(cx.gc), dom::ReferrerPolicy::Origin);
+        let css = "@import 'a.css'; @import 'https://other.test/b.css'; p {}";
+        style(cx, head(cx, &document), css, true);
+    });
+    let mut sink = Sink::default();
+    send(&mut dom, &mut sink, &document);
+    let url = |sink: &Sink, at: usize| sink.sheets[at].0.clone();
+    assert_eq!(url(&sink, 0), "https://example.test/dir/a.css");
+    assert_eq!(url(&sink, 1), "https://other.test/b.css");
+    assert_eq!(sink.sheets[0].1, None, "no CORS");
+    assert_eq!(sink.sheets[0].2.as_deref(), Some("https://example.test"));
+    let own = &sink.origins[0];
+    assert_eq!(own.referrer.as_deref(), Some("https://example.test/dir/"));
+    assert_eq!(own.referrer_policy, dom::ReferrerPolicy::Origin);
+    assert_eq!(own.resource_initiator, Some(dom::ResourceInitiator::Css));
+    assert_eq!(own.stylesheet.as_deref(), Some("https://example.test/dir/"));
+    assert!(own.render_blocking);
+    let import = dom.sent_sheet(1).unwrap().import.unwrap();
+    assert_eq!((&*import.prelude.href, import.charset), ("a.css", None));
+
+    let context = |url: &str| css::UrlContext::new(url.parse().unwrap(), url);
+    come(
+        &mut dom,
+        1,
+        context("https://example.test/sheets/a.css")
+            .with_referrer_policy(dom::ReferrerPolicy::NoReferrer)
+            .with_charset("Big5"),
+        "@import 'c.css';",
+    );
+    come(
+        &mut dom,
+        2,
+        context("https://other.test/b.css").with_origin_clean(false),
+        "@import 'd.css';",
+    );
+    send(&mut dom, &mut sink, &document);
+    assert_eq!(sink.sheets.len(), 4);
+    assert_eq!(url(&sink, 2), "https://example.test/sheets/c.css");
+    let nested = &sink.origins[2];
+    assert_eq!(
+        nested.referrer.as_deref(),
+        Some("https://example.test/sheets/a.css")
+    );
+    assert_eq!(nested.referrer_policy, dom::ReferrerPolicy::NoReferrer);
+    assert_eq!(nested.resource_initiator, Some(dom::ResourceInitiator::Css));
+    let import = dom.sent_sheet(3).unwrap().import.unwrap();
+    assert_eq!(import.charset, Some("Big5"));
+    assert_eq!(url(&sink, 3), "https://other.test/d.css");
+    let untold = &sink.origins[3];
+    assert_eq!(untold.resource_initiator, None);
+    assert_eq!(untold.referrer.as_deref(), Some("https://other.test/b.css"));
+    // One of no policy of its own (a `data:` sheet's), its document's.
+    assert_eq!(untold.referrer_policy, dom::ReferrerPolicy::Origin);
+}
+
+/// A `<link>` whose sheet came is looked at again for what that imports: its
+/// own isn't asked for again, nor as its attributes change.
+#[test]
+fn a_link_is_asked_for_once_whatever_its_sheet_imports() {
+    let mut dom = Dom::new();
+    let document = page(&mut dom);
+    let owner = dom.mutate(|cx| {
+        let attributes = [("rel", "stylesheet"), ("href", "a.css")];
+        cx.root(link(cx, head(cx, &document), &attributes, true))
+    });
+    let mut sink = Sink::default();
+    send(&mut dom, &mut sink, &document);
+    let url = "https://example.test/dir/a.css";
+    dom.mutate(|cx| {
+        cx.take_sent_sheet(1).expect("sent");
+        let context = css::UrlContext::new(url.parse().unwrap(), url);
+        let contents = css::StyleSheetContents::parse("@import 'b.css';", Some(context));
+        cx.set_link_sheet(owner.get(cx.gc), Arc::new(contents), url, true);
+    });
+    send(&mut dom, &mut sink, &document);
+    dom.mutate(|cx| cx.set_attribute(owner.get(cx.gc), "rel", "stylesheet author"));
+    send(&mut dom, &mut sink, &document);
+    let urls: Vec<&str> = sink.sheets.iter().map(|(url, ..)| &**url).collect();
+    assert_eq!(urls, [url, "https://example.test/dir/b.css"]);
+}
+
+/// It blocks what its element's own sheet would: rendering if every media
+/// it is under match, the element's and each `@import`'s; scripts too if
+/// the parser made the element; neither in a shadow tree or an alternate
+/// `<link>`'s.
+#[test]
+fn an_import_blocks_as_its_elements_sheet_would() {
+    let mut dom = Dom::new();
+    let document = page(&mut dom);
+    dom.mutate(|cx| {
+        let head = head(cx, &document);
+        style(cx, head, "@import '1'; @import '2' print;", true);
+        style(cx, head, "@import '3' (min-width: 1px);", false);
+        let print = cx.create_element(cx.document_of(head), QualName::html("style"));
+        cx.set_attribute(print, "media", "print");
+        cx.append_child(print, cx.create_text(cx.document_of(head), "@import '4';"))
+            .unwrap();
+        cx.append_child(head, print).unwrap();
+        let host = cx.create_element(cx.document_of(head), QualName::html("div"));
+        cx.append_child(head, host).unwrap();
+        let shadow = cx.attach_shadow(
+            host,
+            ShadowRootInit {
+                mode: ShadowRootMode::Open,
+                delegates_focus: false,
+                slot_assignment: SlotAssignmentMode::Named,
+                clonable: false,
+                serializable: false,
+            },
+        );
+        style(cx, shadow, "@import '5';", true);
+        let alternate = link(
+            cx,
+            head,
+            &[("rel", "alternate stylesheet"), ("href", "a.css")],
+            true,
+        );
+        cx.set_sheet_requested(alternate);
+        let url = "https://example.test/dir/a.css";
+        let context = css::UrlContext::new(url.parse().unwrap(), url);
+        let contents = css::StyleSheetContents::parse("@import '6';", Some(context));
+        cx.set_link_sheet(alternate, Arc::new(contents), url, true);
+    });
+    let mut sink = Sink::default();
+    send(&mut dom, &mut sink, &document);
+    let blocked = |dom: &Dom| -> Vec<(bool, bool)> {
+        (1..=6).map(|request_id| blocks(dom, request_id)).collect()
+    };
+    let none = (false, false);
+    assert_eq!(
+        blocked(&dom),
+        [(true, true), none, (true, false), none, none, none]
+    );
+    // Under one of media that match, one of media that don't, and the
+    // other way round.
+    let context = |url: &str| css::UrlContext::new(url.parse().unwrap(), url);
+    let nested = "@import '7' print; @import '8';";
+    come(&mut dom, 1, context("https://example.test/1"), nested);
+    come(
+        &mut dom,
+        2,
+        context("https://example.test/2"),
+        "@import '9';",
+    );
+    send(&mut dom, &mut sink, &document);
+    assert_eq!(blocks(&dom, 7), none);
+    assert_eq!(blocks(&dom, 8), (true, true));
+    assert_eq!(blocks(&dom, 9), none);
+}
+
+/// One whose request goes nowhere has failed, as one its document's policy
+/// refuses will as its response comes; the first has its element's event
+/// queued then and there.
+#[test]
+fn an_import_that_goes_nowhere_failed() {
+    let mut dom = Dom::new();
+    let document = page(&mut dom);
+    let owner = dom.mutate(|cx| {
+        let style = style(cx, head(cx, &document), "@import 'gone.css';", true);
+        cx.root(style)
+    });
+    let mut sink = Sink {
+        refused: Some("https://example.test/dir/gone.css".to_owned()),
+        ..Sink::default()
+    };
+    send(&mut dom, &mut sink, &document);
+    dom.mutate(|cx| {
+        let sheet = cx.owner_sheet(owner.get(cx.gc)).unwrap();
+        let contents = cx.style_sheet_contents(sheet);
+        assert!(contents.import_failed() && !contents.has_pending_imports());
+        assert_eq!(
+            cx.take_failed_loads(document.get(cx.gc)),
+            ["https://example.test/dir/gone.css"]
+        );
+        assert_eq!(cx.take_imports_event(owner.get(cx.gc)), None, "queued");
+
+        let own = site::csp::SelfSource::new("https", "example.test", Some(443));
+        let policy = site::csp::Policy::parse(
+            "style-src-elem 'self' 'unsafe-inline'",
+            site::csp::Disposition::Enforce,
+            site::csp::Delivery::Header,
+            &own,
+        );
+        cx.set_document_content_security_policies(document.get(cx.gc), [policy].into());
+        style(
+            cx,
+            head(cx, &document),
+            "@import 'https://other.test/a';",
+            true,
+        );
+    });
+    send(&mut dom, &mut sink, &document);
+    assert_eq!(sink.refused_by_policy, ["https://other.test/a"]);
+    assert_eq!(blocks(&dom, 1), (true, true), "till it fails");
 }

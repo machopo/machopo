@@ -1058,28 +1058,33 @@ impl StyleSheetContents {
         Some(self.with_rules(rules, Some(index)))
     }
 
-    /// These contents with `contents` as the sheet of the `@import` of
+    /// These contents with `sheet` as the sheet of the `@import` of
     /// `prelude`, one of these or, at any depth, of a sheet they imported;
     /// `None` if it isn't there any more, or its `supports()` doesn't hold.
+    pub fn with_import(&self, prelude: &Arc<ImportPrelude>, sheet: &ImportedSheet) -> Option<Self> {
+        let (index, import) = imports_of(&self.rules).find_map(|(index, import)| {
+            let import = if Arc::ptr_eq(&import.prelude, prelude) {
+                if matches!(import.sheet, ImportedSheet::Refused) {
+                    return None;
+                }
+                import.with_sheet(sheet.clone())
+            } else {
+                import.with_contents(Arc::new(import.contents()?.with_import(prelude, sheet)?))
+            };
+            Some((index, import))
+        })?;
+        let mut rules = self.rules.clone();
+        rules[index] = CssRule::Import(Arc::new(import));
+        Some(self.with_rules(rules, None))
+    }
+
+    /// [`Self::with_import`] of a sheet that loaded.
     pub fn with_imported(
         &self,
         prelude: &Arc<ImportPrelude>,
         contents: &Arc<StyleSheetContents>,
     ) -> Option<Self> {
-        let (index, import) = imports_of(&self.rules).find_map(|(index, import)| {
-            let sheet = if Arc::ptr_eq(&import.prelude, prelude) {
-                if matches!(import.sheet, ImportedSheet::Refused) {
-                    return None;
-                }
-                contents.clone()
-            } else {
-                Arc::new(import.contents()?.with_imported(prelude, contents)?)
-            };
-            Some((index, import.with_contents(sheet)))
-        })?;
-        let mut rules = self.rules.clone();
-        rules[index] = CssRule::Import(Arc::new(import));
-        Some(self.with_rules(rules, None))
+        self.with_import(prelude, &ImportedSheet::Loaded(contents.clone()))
     }
 
     /// Contents of `rules`, the `url()`s of the one at `changed` (just put

@@ -2351,6 +2351,12 @@ impl<'gc> Cx<'_, 'gc> {
         {
             self.storage_listened(window);
         }
+        if event_type == crate::names::event::LOAD
+            && let TargetRef::Node(node) = target
+            && (type_and_flags & CAPTURE != 0 || self.is_style_element(node))
+        {
+            self.see(crate::form::STYLE_LOAD_LISTENERS_SEEN);
+        }
         if let TargetRef::EventTarget(target) = target {
             self.media_query_list_listened(target);
         }

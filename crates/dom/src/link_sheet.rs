@@ -1,21 +1,28 @@
-//! The sheets of `<link>`s as their host fetches them (Blink's
-//! `LinkStyle`'s resource, and `StyleEngine`'s pending sheets): which
-//! `<link>`s asked already, the requests the host sent by number, and
-//! what each blocks while it loads: its document's rendering (one not
+//! The sheets of `<link>`s, and those that elements' sheets import
+//! (`@import`), as their host fetches them (Blink's `LinkStyle`'s and
+//! `StyleRuleImport`'s resources, and `StyleEngine`'s pending sheets):
+//! which elements may have one to ask for (`Cx::take_sheets_to_load`), the
+//! requests the host sent by number, and what each blocks while it loads:
+//! its document's rendering (one of media that matched as it started, not
 //! alternate and not in a shadow tree), its document's parser's scripts
-//! (one the parser made, of media that matched as it started: HTML's "a
-//! style sheet that is blocking scripts"), and its document's `load`
-//! (`Cx::add_load_request`). The `<link>`s whose sheets load are kept, in
-//! their document's list, till their responses come: each gets its
-//! `load` or `error` then, though script let go of it. One whose `<link>`
-//! is taken out of its document or made no stylesheet by the end of the
-//! task, or whose document is gone, is wanted no more: its host cancels
-//! it, and it blocks nothing and fires nothing (Blink's `LinkStyle`
-//! letting go of its resource, whose loader cancels with no client left).
+//! (one of those that the parser made: HTML's "a style sheet that is
+//! blocking scripts"), and its document's `load` (`Cx::add_load_request`).
+//! An `@import`'s blocks what the sheet of its element, its owner here,
+//! would. The owners whose sheets load are kept, in their document's list,
+//! till their responses come: each gets its `load` or `error` then, though
+//! script let go of it, or once all that its sheet imports has come. One
+//! whose owner is taken out of its document or made no stylesheet by the
+//! end of the task, whose `@import` is gone, or whose document is, is
+//! wanted no more: its host cancels it, and it blocks nothing and fires
+//! nothing (Blink's `LinkStyle` letting go of its resource, whose loader
+//! cancels with no client left).
+
+use std::sync::Arc;
 
 use elise::{Gc, HeapVector};
 
-use crate::{ALREADY_STARTED, Cx, Dom, NON_BLOCKING, NodeId, NodeRef};
+use crate::names::{self, NameId};
+use crate::{ALREADY_STARTED, Cx, Dom, NON_BLOCKING, NodeId, NodeRef, QualifiedName};
 
 /// A `<link>`'s: its sheet was asked for in its document (the bit a
 /// script's "already started" takes: a `<link>` is no script). Its
@@ -29,17 +36,20 @@ const SHEET_REQUESTED: u32 = ALREADY_STARTED;
 /// which `<link>` otherwise never uses.
 const LINK_EXPLICITLY_ENABLED: u32 = NON_BLOCKING;
 
-/// A `<link>`'s sheet whose request the host sent (`Cx::sheet_sent`):
-/// its element, its document, the URL asked for, and whether it blocks its
-/// document's rendering and its parser's scripts.
+/// A `<link>`'s sheet, or an `@import`'s, whose request the host sent
+/// (`Cx::sheet_sent`): the element whose sheet it is or is imported by, its
+/// document, the URL asked for, and whether it blocks its document's
+/// rendering and its parser's scripts.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SentSheet {
-    pub link: NodeId,
+    pub owner: NodeId,
+    /// The `@import` it is of; none for the `<link>`'s own.
+    pub import: Option<SentImport>,
     pub document: NodeId,
     pub url: String,
     pub blocks_render: bool,
     pub blocks_scripts: bool,
-    /// What its document's policies were asked of besides its URL (its
+    /// What its document's policies were asked of besides its URL (a
     /// `<link>`'s nonce), asked again at each redirect.
     pub metadata: site::csp::FetchMetadata,
     /// Snapshotted Subresource Integrity metadata (`<link integrity>`):
@@ -47,13 +57,40 @@ pub struct SentSheet {
     pub integrity: String,
 }
 
+/// The `@import` a sheet was asked for by: which it is, and the name of the
+/// encoding of the sheet it is in, if that is told, which is its sheet's if
+/// that declares none.
+#[derive(Clone)]
+pub struct SentImport {
+    pub prelude: Arc<css::ImportPrelude>,
+    pub charset: Option<&'static str>,
+}
+
+/// Which `@import` it is counts, not what it says: two may say the same.
+impl PartialEq for SentImport {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.prelude, &other.prelude) && self.charset == other.charset
+    }
+}
+
+impl Eq for SentImport {}
+
+impl std::fmt::Debug for SentImport {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SentImport")
+            .field("href", &self.prelude.href)
+            .field("charset", &self.charset)
+            .finish()
+    }
+}
+
 impl Dom {
-    /// The `<link>`'s sheet whose request is `request_id`, if one is.
+    /// The sheet whose request is `request_id`, if one is.
     pub fn sent_sheet(&self, request_id: u64) -> Option<SentSheet> {
         self.changes.sent_sheets.borrow().get(&request_id).cloned()
     }
 
-    /// How many of the `<link>`s' requests sent are `document`'s.
+    /// How many of the sheets' requests sent are `document`'s.
     pub fn sent_sheets_of(&self, document: NodeId) -> usize {
         self.changes
             .sent_sheets
@@ -63,8 +100,8 @@ impl Dom {
             .count()
     }
 
-    /// Whether a `<link>`'s sheet that blocks `document`'s rendering is
-    /// loading (Blink's `StyleEngine::HaveRenderBlockingStylesheetsLoaded`).
+    /// Whether a sheet that blocks `document`'s rendering is loading
+    /// (Blink's `StyleEngine::HaveRenderBlockingStylesheetsLoaded`).
     pub fn sheets_block_render(&self, document: NodeId) -> bool {
         self.changes
             .sent_sheets
@@ -73,9 +110,9 @@ impl Dom {
             .any(|sent| sent.document == document && sent.blocks_render)
     }
 
-    /// Whether a `<link>`'s sheet that blocks `document`'s parser's scripts
-    /// was asked for and is loading: though script may have taken its
-    /// `<link>` away meanwhile (`Cx::sheets_block_scripts`).
+    /// Whether a sheet that blocks `document`'s parser's scripts was asked
+    /// for and is loading: though script may have taken its owner away
+    /// meanwhile (`Cx::sheets_block_scripts`).
     pub fn sheets_pending_for_scripts(&self, document: NodeId) -> bool {
         self.changes
             .sent_sheets
@@ -132,23 +169,215 @@ impl<'gc> Cx<'_, 'gc> {
         }
     }
 
-    /// The host sent `sent`'s request as `request_id`, for `link` of
-    /// `document`: kept till its response comes, which `document`'s `load`
+    /// `owner`, connected, may have a sheet to ask for now, its own or one
+    /// its sheet imports: listed for its document's host, which looks once
+    /// the task is over, or before the parser runs a script
+    /// (`take_sheets_to_load`). Not found by style's marks instead: script
+    /// that has the page laid out in the same task has style take those. A
+    /// document no window shows loads no sheets.
+    pub(crate) fn sheet_may_load(&self, owner: NodeRef<'gc>) {
+        if self.is_external_stylesheet_owner(owner) && self.stylesheet_link_href(owner).is_none() {
+            // No sheet of it: what makes it one lists it.
+            return;
+        }
+        let document = self.document_of(owner);
+        if self.window_of(document).is_none() {
+            return;
+        }
+        let data = self.ensure_document_data(document);
+        let list = match data.sheets_to_load.get(self.gc) {
+            Some(list) => list,
+            None => {
+                let list = HeapVector::new(self.gc, 1);
+                data.sheets_to_load.set(self.gc, Some(list));
+                list
+            }
+        };
+        // Often listed again and again in a row: a `<style>` whose text
+        // script puts in piece by piece.
+        let last = list.len().checked_sub(1);
+        if last
+            .and_then(|last| list.get(self.gc, last))
+            .is_some_and(|last| Gc::ptr_eq(last, owner))
+        {
+            return;
+        }
+        list.push(self.gc, owner);
+    }
+
+    /// Whether any is listed (`take_sheets_to_load`).
+    pub fn has_sheets_to_load(&self, document: NodeRef<'gc>) -> bool {
+        self.document_data(document)
+            .and_then(|data| data.sheets_to_load.get(self.gc))
+            .is_some_and(|list| !list.is_empty())
+    }
+
+    /// The elements and processing instructions in `document` that may have
+    /// a sheet to ask for since this was last asked, each once, in the
+    /// order they came or changed.
+    pub fn take_sheets_to_load(&self, document: NodeRef<'gc>) -> Vec<NodeRef<'gc>> {
+        let Some(list) = self
+            .document_data(document)
+            .and_then(|data| data.sheets_to_load.get(self.gc))
+            .filter(|list| !list.is_empty())
+        else {
+            return Vec::new();
+        };
+        let mut seen = std::collections::HashSet::new();
+        let owners = (0..list.len())
+            .filter_map(|index| list.get(self.gc, index))
+            .filter(|&owner| {
+                self.is_connected(owner)
+                    && Gc::ptr_eq(self.document_of(owner), document)
+                    && seen.insert(self.node_id(owner))
+            })
+            .collect();
+        list.clear(self.gc);
+        owners
+    }
+
+    /// The `@import`s of `owner`'s sheet, at any depth, to ask for now:
+    /// those whose sheets are still to come and weren't asked for. What is
+    /// never to be fetched is settled here instead: one whose sheet is
+    /// itself among those it is in, or too deep, has none; one whose URL
+    /// doesn't parse failed. A `<style>` with none at all has loaded.
+    pub fn take_imports_to_load(&self, owner: NodeRef<'gc>) -> Vec<css::PendingImport> {
+        if self.style_waits_with_no_import(owner) {
+            self.style_loaded(owner);
+            return Vec::new();
+        }
+        let Some(sheet) = self.owner_sheet(owner) else {
+            return Vec::new();
+        };
+        let asked = self
+            .style_sheet_href(sheet)
+            .and_then(|href| url::Url::parse(href).ok());
+        let mut imports = self.style_sheet_contents(sheet).pending_imports(asked);
+        if imports.is_empty() {
+            if self.is_style_element(owner) {
+                self.style_loaded(owner);
+            }
+            return imports;
+        }
+        self.set_imports_loading(owner, true);
+        let id = self.node_id(owner);
+        let sent: std::collections::HashSet<*const css::ImportPrelude> = self
+            .changes
+            .sent_sheets
+            .borrow()
+            .values()
+            .filter(|sent| sent.owner == id)
+            .filter_map(|sent| Some(Arc::as_ptr(&sent.import.as_ref()?.prelude)))
+            .collect();
+        imports.retain(|import| {
+            let settled = if import.skipped {
+                css::ImportedSheet::Skipped
+            } else if import.url.is_none() {
+                self.note_load_failed(self.document_of(owner), import.prelude.href.to_string());
+                css::ImportedSheet::failed()
+            } else {
+                return !sent.contains(&Arc::as_ptr(&import.prelude));
+            };
+            self.set_imported_sheet(sheet, &import.prelude, &settled);
+            false
+        });
+        imports
+    }
+
+    /// The sheet of the `@import` of `prelude`, one of those `owner`'s sheet
+    /// has at any depth, is `imported` now, if it is still there; what that
+    /// imports is to be asked for.
+    pub fn import_came(
+        &self,
+        owner: NodeRef<'gc>,
+        prelude: &Arc<css::ImportPrelude>,
+        imported: &css::ImportedSheet,
+    ) {
+        let Some(sheet) = self.owner_sheet(owner) else {
+            return;
+        };
+        if self.set_imported_sheet(sheet, prelude, imported)
+            && let css::ImportedSheet::Loaded(contents) = imported
+            && contents.has_pending_imports()
+        {
+            self.sheet_may_load(owner);
+        }
+    }
+
+    /// `owner`, whose sheet had `@import`s to load, fires its event once
+    /// they have, or (not `loading`) doesn't.
+    pub(crate) fn set_imports_loading(&self, owner: NodeRef<'gc>, loading: bool) {
+        // A processing instruction has no events.
+        if self.kind(owner) != crate::NodeKind::Element {
+            return;
+        }
+        if loading {
+            self.element_data(owner).imports_loading.set(true);
+        } else if let Some(data) = self.existing_element_data(owner) {
+            data.imports_loading.set(false);
+        }
+    }
+
+    /// The event `owner` is to get if all that its sheet imports has come,
+    /// or won't, since it was last asked: `load`, or `error` if any of it
+    /// failed. None while some is to come, and of an SVG `<style>`'s only
+    /// `error` (as in Blink).
+    pub fn take_imports_event(&self, owner: NodeRef<'gc>) -> Option<NameId> {
+        if !self
+            .existing_element_data(owner)
+            .is_some_and(|data| data.imports_loading.get())
+        {
+            return None;
+        }
+        let sheet = self.owner_sheet(owner)?;
+        let contents = self.style_sheet_contents(sheet);
+        if contents.has_pending_imports() {
+            return None;
+        }
+        self.set_imports_loading(owner, false);
+        if contents.import_failed() {
+            return Some(names::event::ERROR);
+        }
+        let svg = self.is_style_element(owner)
+            && self.qualified_name(owner) != Some(QualifiedName::html(names::local::STYLE));
+        (!svg).then_some(names::event::LOAD)
+    }
+
+    /// `take_imports_event`'s event queued at `owner`, unless a response to
+    /// one of its sheets' requests is being handled, which fires it then
+    /// and there (`set_answered_sheet`).
+    pub fn queue_imports_event(&self, owner: NodeRef<'gc>) {
+        if self.changes.answered_sheet.get() == Some(self.node_id(owner)) {
+            return;
+        }
+        if let Some(event) = self.take_imports_event(owner) {
+            self.queue_element_task(owner, event);
+        }
+    }
+
+    /// A response to a request of a sheet of `owner` is being handled (none:
+    /// it was).
+    pub fn set_answered_sheet(&self, owner: Option<NodeId>) {
+        self.changes.answered_sheet.set(owner);
+    }
+
+    /// The host sent `sent`'s request as `request_id`, for `owner` of its
+    /// document: kept till its response comes, which the document's `load`
     /// waits for.
-    pub fn sheet_sent(&self, link: NodeRef<'gc>, request_id: u64, sent: SentSheet) {
+    pub fn sheet_sent(&self, owner: NodeRef<'gc>, request_id: u64, sent: SentSheet) {
         let Some(document) = self.node_by_id(sent.document) else {
             return;
         };
         let data = self.ensure_document_data(document);
-        let list = match data.pending_sheet_links.get(self.gc) {
+        let list = match data.pending_sheet_owners.get(self.gc) {
             Some(list) => list,
             None => {
                 let list = HeapVector::new(self.gc, 1);
-                data.pending_sheet_links.set(self.gc, Some(list));
+                data.pending_sheet_owners.set(self.gc, Some(list));
                 list
             }
         };
-        list.push(self.gc, link);
+        list.push(self.gc, owner);
         self.add_load_request(document, request_id);
         self.changes
             .sent_sheets
@@ -156,37 +385,37 @@ impl<'gc> Cx<'_, 'gc> {
             .insert(request_id, sent);
     }
 
-    /// The `<link>`'s sheet whose request is `request_id`, its response
-    /// come: no longer kept, and its document's `load` no longer waits
-    /// for it. Its `<link>` too, unless it is gone.
+    /// The sheet whose request is `request_id`, its response come: no
+    /// longer kept, and its document's `load` no longer waits for it. Its
+    /// owner too, unless it is gone.
     pub fn take_sent_sheet(&self, request_id: u64) -> Option<(SentSheet, Option<NodeRef<'gc>>)> {
         let sent = self.changes.sent_sheets.borrow_mut().remove(&request_id)?;
-        let link = self.node_by_id(sent.link);
+        let owner = self.node_by_id(sent.owner);
         if let Some(document) = self.node_by_id(sent.document) {
             self.remove_load_request(document, request_id);
             if let Some(list) = self
                 .document_data(document)
-                .and_then(|data| data.pending_sheet_links.get(self.gc))
-                && let Some(link) = link
+                .and_then(|data| data.pending_sheet_owners.get(self.gc))
+                && let Some(owner) = owner
                 && let Some(at) = (0..list.len()).find(|&at| {
                     list.get(self.gc, at)
-                        .is_some_and(|kept| Gc::ptr_eq(kept, link))
+                        .is_some_and(|kept| Gc::ptr_eq(kept, owner))
                 })
             {
                 list.remove(self.gc, at);
             }
         }
-        Some((sent, link))
+        Some((sent, owner))
     }
 
-    /// The `<link>`s' sheets loading that no one wants any more: of a
-    /// document gone or discarded, or whose `<link>` is gone, out of that
-    /// document, or no stylesheet now. Each that `ours` says is its
-    /// caller's is taken as its response would be (`take_sent_sheet`: its
-    /// document's `load` and parser's scripts wait for it no more), no
-    /// event fired, and its `<link>` asks again if it is put back. Every
-    /// sheet loading is looked at: a page has few at a time. And whether
-    /// one taken blocked scripts.
+    /// The sheets loading that no one wants any more (`sheet_wanted`). Each
+    /// that `ours` says is its caller's is taken as its response would be
+    /// (`take_sent_sheet`: its document's `load` and parser's scripts wait
+    /// for it no more), no event fired, and its owner asks again if it is
+    /// put back. An element still there whose sheet waits for no `@import`
+    /// now, the last that did gone, has its event queued. Every sheet
+    /// loading is looked at: a page has few at a time. And whether one taken
+    /// blocked scripts.
     pub(crate) fn take_unwanted_sheets(
         &self,
         mut ours: impl FnMut(u64) -> bool,
@@ -204,8 +433,12 @@ impl<'gc> Cx<'_, 'gc> {
             if self.sheet_wanted(&sent) || !ours(request_id) {
                 continue;
             }
-            if let Some((_, Some(link))) = self.take_sent_sheet(request_id) {
-                self.set_flag(link, SHEET_REQUESTED, false);
+            if let Some((sent, Some(owner))) = self.take_sent_sheet(request_id) {
+                if sent.import.is_none() {
+                    self.set_flag(owner, SHEET_REQUESTED, false);
+                } else {
+                    self.queue_imports_event(owner);
+                }
             }
             blocked_scripts |= sent.blocks_scripts;
             taken.push(request_id);
@@ -213,24 +446,31 @@ impl<'gc> Cx<'_, 'gc> {
         (taken, blocked_scripts)
     }
 
-    /// Whether `sent`'s `<link>` still wants its sheet: its document is
-    /// there and not discarded, and it is a stylesheet `<link>` in it.
-    fn sheet_wanted(&self, sent: &SentSheet) -> bool {
+    /// Whether `sent`'s owner still wants it: its document is there and not
+    /// discarded, and its owner, in it, of a stylesheet; an `@import`'s also
+    /// that the `@import` is still one of its sheet's, waiting.
+    pub fn sheet_wanted(&self, sent: &SentSheet) -> bool {
         let Some(document) = self
             .node_by_id(sent.document)
             .filter(|&document| !self.is_discarded(document))
         else {
             return false;
         };
-        self.node_by_id(sent.link).is_some_and(|link| {
-            self.is_connected(link)
-                && Gc::ptr_eq(self.document_of(link), document)
-                && self.stylesheet_link_href(link).is_some()
+        self.node_by_id(sent.owner).is_some_and(|owner| {
+            self.is_connected(owner)
+                && Gc::ptr_eq(self.document_of(owner), document)
+                && self.owns_sheet(owner)
+                && sent.import.as_ref().is_none_or(|import| {
+                    self.owner_sheet(owner).is_some_and(|sheet| {
+                        self.style_sheet_contents(sheet)
+                            .is_import_pending(&import.prelude)
+                    })
+                })
         })
     }
 
-    /// Whether a `<link>`'s sheet that blocks `document`'s rendering is
-    /// loading (`Dom::sheets_block_render`, in an operation).
+    /// Whether a sheet that blocks `document`'s rendering is loading
+    /// (`Dom::sheets_block_render`, in an operation).
     pub fn render_blocking_sheet_loading(&self, document: NodeRef<'gc>) -> bool {
         let id = self.node_id(document);
         self.changes
@@ -240,28 +480,26 @@ impl<'gc> Cx<'_, 'gc> {
             .any(|sent| sent.document == id && sent.blocks_render)
     }
 
-    /// Whether a `<link>`'s sheet that blocks `document`'s parser's scripts
-    /// is loading (HTML's "has a style sheet that is blocking scripts"): one
-    /// stops blocking them once script took its `<link>` away from the
-    /// document or made it no stylesheet, though it still loads (Blink's
+    /// Whether a sheet that blocks `document`'s parser's scripts is loading
+    /// (HTML's "has a style sheet that is blocking scripts"): one stops
+    /// blocking them once script took its owner away from the document or
+    /// made it of no stylesheet, though it still loads (Blink's
     /// `StyleEngine::RemovePendingBlockingSheet`, as the link goes).
     pub fn sheets_block_scripts(&self, document: NodeRef<'gc>) -> bool {
         let id = self.node_id(document);
-        let links: Vec<NodeId> = self
+        let blocking: Vec<SentSheet> = self
             .changes
             .sent_sheets
             .borrow()
             .values()
             .filter(|sent| sent.document == id && sent.blocks_scripts)
-            .map(|sent| sent.link)
+            .cloned()
             .collect();
-        links.into_iter().any(|link| {
-            self.node_by_id(link).is_some_and(|link| {
-                self.is_connected(link)
-                    && self.containing_shadow_root(link).is_none()
-                    && self.node_id(self.document_of(link)) == id
-                    && self.stylesheet_link_href(link).is_some()
-            })
+        blocking.iter().any(|sent| {
+            self.sheet_wanted(sent)
+                && self
+                    .node_by_id(sent.owner)
+                    .is_some_and(|owner| self.containing_shadow_root(owner).is_none())
         })
     }
 }

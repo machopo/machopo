@@ -1,0 +1,21 @@
+# about:demo's CSS imports section: a `<style>`'s sheet imported into a
+# layer from a sheet that imports another, the `load` that says they are in,
+# an import for other media loaded and not applied, and another theme's sheets
+# in place of the first's. Then a page served over HTTP, whose script reads
+# what its `<style>` imports, and what that imports against its own URL.
+navigate about:demo
+wait-loaded
+scroll-to #css-import-demo
+wait-text #im-note "load 1: background=rgb(24, 128, 56), color=rgb(255, 255, 255), padding=12px, cssom=ok."
+screenshot css-imports-first
+capture first
+click #im-toggle
+wait-text #im-note "load 2: background=rgb(147, 52, 230), color=rgb(255, 255, 255), padding=12px, cssom=ok."
+expect-differs first #im-swatch
+screenshot css-imports-second
+click #im-toggle
+wait-text #im-note "load 3: background=rgb(24, 128, 56), color=rgb(255, 255, 255), padding=12px, cssom=ok."
+navigate-site a.test pages/css-imports.html
+wait-loaded
+wait-text #result "/css-imports-theme.css /css-imports-shape.css rgb(37, 99, 235) 8px"
+screenshot css-imports-site

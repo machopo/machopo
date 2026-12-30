@@ -254,7 +254,8 @@ pub(crate) fn set_range_text<'gc>(
 /// text control (bubbling at the control); an `<img>`'s `load` or `error`
 /// and `decode()` promises (`image`); a media element's events and `play()`
 /// promises (`media_element`); a `<canvas>`'s `toBlob` callback
-/// (`canvas`); and the tasks of no element's (a `FileReader`'s read, the
+/// (`canvas`); the `load`s of a document's `<style>`s; and the tasks of no
+/// element's (a `FileReader`'s read, the
 /// performance timeline's, geolocation's, the wake lock's and
 /// notifications' permissions);
 /// the window's `load`. Whether it ran.
@@ -429,6 +430,9 @@ pub(crate) fn run_element_task<H: ScriptHost>(
             // A parser's, which `document_loader::run_dom_task` runs
             // before it comes here (none does, but a parser's that parsed
             // on meanwhile).
+            (ElementTaskKind::StyleLoads, Some(document)) => {
+                run_style_loads_task(host, &document);
+            }
             (ElementTaskKind::ParseOn, _) => {}
             (ElementTaskKind::DocumentEnd, Some(document)) => {
                 crate::document_loader::end_closed_document(host, &document);
@@ -473,6 +477,7 @@ pub(crate) fn run_element_task<H: ScriptHost>(
                 | ElementTaskKind::HashChange(..)
                 | ElementTaskKind::Storage(_)
                 | ElementTaskKind::WindowLoad
+                | ElementTaskKind::StyleLoads
                 | ElementTaskKind::DocumentEnd
                 | ElementTaskKind::JavaScriptUrls
                 | ElementTaskKind::IntersectionObservers
@@ -486,5 +491,22 @@ pub(crate) fn run_element_task<H: ScriptHost>(
         }
         host.perform_microtask_checkpoint();
         true
+    }
+}
+
+/// `load` fired at each `<style>` of `document` that has one coming
+/// (`Cx::take_loaded_styles`), a microtask checkpoint after each, as after a
+/// task of its own.
+fn run_style_loads_task<H: ScriptHost>(host: &mut H, document: &dom::NodeRoot) {
+    let styles: Vec<dom::NodeRoot> = host.mutate(|cx| {
+        cx.take_loaded_styles(document.get(cx.gc))
+            .into_iter()
+            .map(|style| cx.root(style))
+            .collect()
+    });
+    for style in styles {
+        let target = TargetRoot::Node(style);
+        fire_event(host, &target, names::event::LOAD, false, false);
+        host.perform_microtask_checkpoint();
     }
 }

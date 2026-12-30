@@ -619,11 +619,10 @@ fn sheets<'gc>(cx: &dom::Cx<'_, 'gc>, document: dom::NodeRef<'gc>, ids: &[&str])
         .join(" ")
 }
 
-/// In a document with a policy, a `<style>` the parser makes has no sheet
-/// till the parser is done with its text (what it put in so far isn't all
-/// of it), then its text is asked of the policy: a nonce or a hash of all
-/// of it lets it be, nothing else. Without a policy, a `<style>` has its
-/// sheet of the text so far, as before.
+/// A `<style>` the parser makes has no sheet till the parser is done with
+/// its text (what it put in so far isn't all of it); then, in a document
+/// with a policy, its text is asked of that: a nonce or a hash of all of it
+/// lets it be, nothing else.
 #[test]
 fn a_parsers_style_is_asked_of_its_documents_policy_once_its_text_is_in() {
     let seen = parse_in_runs(
@@ -649,7 +648,101 @@ fn a_parsers_style_is_asked_of_its_documents_policy_once_its_text_is_in() {
         &["<!DOCTYPE html><style id=a>p {", "}</style>"],
         |cx, document| sheets(cx, document, &["a"]),
     );
-    assert_eq!(seen, ["sheet", "sheet", "sheet"]);
+    assert_eq!(seen, ["none", "sheet", "sheet"]);
+}
+
+/// The parser is done with an SVG `<style>` too: as its end tag comes, or
+/// one around it, or as a tag breaks out of the SVG, or with no text at all,
+/// or at the document's end.
+#[test]
+fn a_parsers_svg_style_has_a_sheet_once_its_text_is_in() {
+    let seen = parse_in_runs(
+        &[
+            "<!DOCTYPE html><svg><style id=a>p {",
+            "}</style><style id=b />",
+            "<g><style id=c>q {",
+            "}</g>",
+            "<style id=d>q {}<title>",
+            "</title><p>",
+            "<svg><style id=e>q {}",
+        ],
+        |cx, document| sheets(cx, document, &["a", "b", "c", "d", "e"]),
+    );
+    assert_eq!(
+        seen,
+        [
+            "none - - - -",
+            "sheet sheet - - -",
+            "sheet sheet none - -",
+            "sheet sheet sheet - -",
+            "sheet sheet sheet none -",
+            "sheet sheet sheet sheet -",
+            "sheet sheet sheet sheet none",
+            "sheet sheet sheet sheet sheet",
+        ]
+    );
+
+    // Parsed in one go, with none to look after each tag.
+    let mut dom = Dom::new();
+    let document = html::parser::parse_document(
+        &mut dom,
+        "<!DOCTYPE html><svg><style id=a>p {}</style><style id=b>q {}",
+        true,
+    );
+    let seen = dom.read(|cx| sheets(cx, document.root().get(cx.gc), &["a", "b"]));
+    assert_eq!(seen, "sheet sheet");
+}
+
+/// The elements under `document` its parser made, of those it says so of.
+fn parser_inserted<'gc>(cx: &dom::Cx<'_, 'gc>, document: dom::NodeRef<'gc>) -> Vec<String> {
+    let mut made = Vec::new();
+    let mut at = cx.first_child(document);
+    while let Some(node) = at {
+        if cx.script_flags(node).parser_inserted {
+            made.push(cx.node_name(node).to_string());
+        }
+        at = cx.first_child(node).or_else(|| {
+            let mut up = Some(node);
+            while let Some(here) = up {
+                if let Some(next) = cx.next_sibling(here) {
+                    return Some(next);
+                }
+                up = cx.parent(here);
+            }
+            None
+        });
+    }
+    made
+}
+
+/// The parser made it: what it imports blocks the scripts after it. XML's
+/// parser too.
+#[test]
+fn a_parsers_sheets_owners_are_the_parsers() {
+    let mut dom = Dom::new();
+    let document = html::parser::parse_document(
+        &mut dom,
+        "<!DOCTYPE html><style></style><link><p><svg><style></style><link></svg>",
+        true,
+    );
+    let made = dom.read(|cx| parser_inserted(cx, document.root().get(cx.gc)));
+    assert_eq!(made, ["STYLE", "LINK", "style"]);
+    drop(document);
+
+    let document = dom.mutate(|cx| cx.root(cx.create_document(false)));
+    let mut parser = html::parser::XmlParser::<TestHost>::new(&dom, &document);
+    parser.push(
+        "<html xmlns='http://www.w3.org/1999/xhtml'><style/><link/>\
+         <svg xmlns='http://www.w3.org/2000/svg'><style/><link/></svg>\
+         <a xmlns='urn:other'><style/><link/></a></html>",
+    );
+    let (_, host) = parser.finish(Box::new(TestHost {
+        dom,
+        constructed: Vec::new(),
+    }));
+    let made = host.dom.read(|cx| parser_inserted(cx, document.get(cx.gc)));
+    assert_eq!(made, ["style", "link", "style"]);
+    drop((parser, document));
 }
 
 /// The nonce of an element whose start tag had an attribute twice, or, a

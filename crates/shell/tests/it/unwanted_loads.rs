@@ -3,7 +3,8 @@
 //! browser closes its connection; `Request::abandoned`), before the page
 //! ends (which closes every connection it has). A document left
 //! takes its images, scripts and sheets with it; an `<img>` that asks for
-//! another image, and a `<link>` taken out, take theirs. An `<img>` taken
+//! another image, a `<link>` taken out, and a `<style>` whose `@import`s go,
+//! take theirs. An `<img>` taken
 //! out loads on and fires `load`, and an image another document waits for
 //! loads on.
 
@@ -183,6 +184,67 @@ fn an_img_given_another_src_and_a_link_taken_out_cancel_theirs() {
             .requests()
             .iter()
             .any(|request| request.target == "/b" && !request.abandoned)
+    );
+    held.open();
+}
+
+/// What a sheet imports is cancelled once its `<style>` has another text,
+/// its `@import` is deleted, or its `<link>` or `<style>` is taken out; the
+/// rest of that sheet loads on (Blink's `StyleRuleImport` letting go of its
+/// resource as it goes).
+#[test]
+fn imports_that_go_cancel_their_sheets() {
+    let (held, asked, later, gone) = (Gate::new(), Gate::new(), Gate::new(), Gate::new());
+    let server = server(&[
+        (
+            "/",
+            Route::ok(
+                "text/html",
+                page(
+                    "const [text, rule, out] = [['/a'], ['/b', '/c'], ['/d']].map(urls => {
+                       const style = document.createElement('style');
+                       style.append(urls.map(url => `@import '${url}';`).join(''));
+                       document.documentElement.append(style);
+                       return style;
+                     });
+                     const link = document.createElement('link');
+                     link.rel = 'stylesheet'; link.href = '/link';
+                     document.documentElement.append(link);
+                     await fetch('/asked');
+                     const events = [];
+                     for (const at of [out, link])
+                       at.onload = at.onerror = event => events.push(event.type);
+                     text.firstChild.data = 'p {}';
+                     rule.sheet.deleteRule(0);
+                     out.remove();
+                     link.remove();
+                     const event = await new Promise(resolve => { rule.onload = rule.onerror = resolve; });
+                     await fetch('/given-up');
+                     log.push(event.type, ...events);",
+                ),
+            ),
+        ),
+        ("/a", Route::ok("text/css", "").held(&held)),
+        ("/b", Route::ok("text/css", "").held(&held)),
+        ("/c", Route::ok("text/css", "").held(&later)),
+        ("/d", Route::ok("text/css", "").held(&held)),
+        ("/link", Route::ok("text/css", "@import '/e';")),
+        ("/e", Route::ok("text/css", "").held(&held)),
+        ("/asked", Route::ok("text/plain", "").held(&asked)),
+        ("/given-up", Route::ok("text/plain", "").held(&gone)),
+    ]);
+    let cancelled = ["/a", "/b", "/d", "/e"];
+    let steps = [
+        (&asked, Seen::Asked(&["/a", "/b", "/c", "/d", "/e"])),
+        (&later, Seen::GivenUp(&cancelled)),
+        (&gone, Seen::GivenUp(&cancelled)),
+    ];
+    assert_eq!(report(&server, "/", &steps), ("load".to_owned(), true));
+    assert!(
+        server
+            .requests()
+            .iter()
+            .any(|request| request.target == "/c" && !request.abandoned)
     );
     held.open();
 }

@@ -44,6 +44,10 @@ pub struct CssStyleSheet {
     edited: Cell<bool>,
     wrapper: JsEdge,
     pub(crate) source: External<crate::cssom::SheetSource>,
+    /// A `<link>`'s: what it loaded as, with what its `@import`s have
+    /// brought since, but none of script's edits. A new sheet of it starts
+    /// from these. `None` for any other.
+    pub(crate) loaded: Member<SheetContents>,
     pub(crate) owner: Member<Node>,
     pub(crate) owner_rule: Member<crate::cssom::CssRule>,
     pub(crate) href: External<Option<Box<str>>>,
@@ -107,6 +111,7 @@ impl<'gc> Cx<'_, 'gc> {
             .expect("fewer than 2^64 sheets");
         self.changes.sheets_made.set(id);
         let contents = self.sheet_contents_object(contents);
+        let loaded = matches!(source, crate::cssom::SheetSource::Loaded).then_some(contents);
         let media = self.sheet_media_object(media, Arc::new(MediaQueryList::parse(media)));
         self.gc.alloc_in(
             &sites::OTHER,
@@ -120,6 +125,7 @@ impl<'gc> Cx<'_, 'gc> {
                 edited: Cell::new(false),
                 wrapper: (),
                 source: External::new(source),
+                loaded,
                 owner: None,
                 owner_rule: None,
                 href: External::new(href.map(Into::into)),
@@ -261,6 +267,25 @@ impl<'gc> Cx<'_, 'gc> {
         } else {
             self.sheet_changed(sheet);
         }
+    }
+
+    /// What `sheet`, a `<link>`'s, loaded as (`CssStyleSheet::loaded`).
+    pub(crate) fn sheet_loaded_contents(
+        &self,
+        sheet: Gc<'gc, CssStyleSheet>,
+    ) -> Option<&'gc Arc<StyleSheetContents>> {
+        let loaded = sheet.into_ref().loaded.get(self.gc)?;
+        Some(loaded.into_ref().contents.get())
+    }
+
+    /// `sheet`, a `<link>`'s, loaded as `contents`: a sheet it imports came.
+    pub(crate) fn set_sheet_loaded_contents(
+        &self,
+        sheet: Gc<'gc, CssStyleSheet>,
+        contents: Arc<StyleSheetContents>,
+    ) {
+        let contents = self.sheet_contents_object(contents);
+        sheet.loaded.set(self.gc, Some(contents));
     }
 
     /// `contents` in `sheet`'s object alone.

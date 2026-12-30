@@ -8018,7 +8018,8 @@ mod tests {
                         link,
                         1,
                         dom::SentSheet {
-                            link: cx.node_id(link),
+                            owner: cx.node_id(link),
+                            import: None,
                             document: cx.node_id(document),
                             url: "https://example.test/a.css".to_owned(),
                             blocks_render: true,

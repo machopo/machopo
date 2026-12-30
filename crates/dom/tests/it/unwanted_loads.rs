@@ -310,7 +310,8 @@ fn sheet<'gc>(cx: &Cx<'_, 'gc>, body: NodeRef<'gc>, request_id: u64) -> NodeRef<
         link,
         request_id,
         SentSheet {
-            link: cx.node_id(link),
+            owner: cx.node_id(link),
+            import: None,
             document: cx.node_id(document),
             url: "https://example.test/a.css".to_owned(),
             blocks_render: true,

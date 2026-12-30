@@ -1,7 +1,7 @@
 # RFC 0283：`@import`
 
 - 開始日期：2026-12-30
-- 狀態：🚧 已排程：2026-12-30（已決定的事項第 1 條；第 1 段做完）
+- 狀態：🚧 已排程：2026-12-30（已決定的事項第 1 到 3 條；第 1、2 段做完）
 - 細節：`details.md`；進度和驗收：`progress.md`
 
 [RFC 0278](../0278-html-css-dom-roadmap/README.md) 路線圖的 C8。
@@ -75,7 +75,7 @@
 | --- | --- |
 | `prelude: Arc<ImportPrelude>` | 不會變的部分：`href`（照寫的）、`layer`、`scope`、`supports` 的原文和結果 |
 | `media` | 可以由 `CSSImportRule.media` 改 |
-| `sheet` | `Refused`（`supports()` 不成立，不抓）、`Pending`、`Loaded(Arc<StyleSheetContents>)`；載入失敗的 `Failed` 等第 2 段用到時才加 |
+| `sheet` | `Refused`（`supports()` 不成立，不抓）、`Pending`、`Loaded(Arc<StyleSheetContents>)`、`Failed(Arc<StyleSheetContents>)`（沒抓到：一份空的，script 照樣可以加規則，元素得到 `error`）、`Skipped`（循環或太深，不抓，也不算失敗） |
 
 `StyleSheetContents` 維持不可變的純資料：匯入的載入完，或被改了，就做一條新的 `ImportRule`、一份新的 `StyleSheetContents`，一路換到最外面的 sheet。這條路是現在改 `@media` 裡的規則時走的（`dom` 的 `set_css_rule`）。沒變的規則共用同一個 `Arc`。
 
@@ -95,7 +95,7 @@
 
 ### 3. 載入
 
-內容掛上 `<link>` 或 `<style>` 時，走一遍它的 `Import`，把 `Pending` 而且還沒送過的送出去；每一份回來之後再走它自己的。請求沿用 `<link>` 的那一套（`SentSheet`、`start_sheet_fetch`、`sheet_fetched`），不同的地方：
+可能有東西要抓的元素（連上文件、屬性或文字改了、匯入的 sheet 自己又有 `@import`）先列進文件的清單，task 結束後、parser 停下時再走一遍它的 `Import`，把 `Pending` 而且還沒送過的送出去；每一份回來之後再走它自己的。`<link>` 自己的請求原本是從 style 的「sheet 變了」標記去找，但同一個 task 裡 script 讓頁面排版過，標記就被拿走、請求一直不送，所以改成一起用這份清單。`<style>` 只有文字裡可能有 `@import` 時才為了載入去解析它。請求沿用 `<link>` 的那一套（`SentSheet`、`start_sheet_fetch`、`sheet_fetched`），不同的地方：
 
 | 項目 | `@import` |
 | --- | --- |
@@ -104,11 +104,12 @@
 | CORS | 不用 CORS；別的 origin 的照樣套用，script 讀不到（`SecurityError`） |
 | 編碼的 fallback | 匯入它的那份 sheet 的 |
 | MIME type | `text/css`；quirks mode 的同源例外照 `<link>` |
-| 擋住 render、script | 跟最外面的那個元素一樣；`@import` 自己的 media 不符時見待決定第 2 條 |
+| 擋住 render、script | 跟最外面的那個元素一樣；中間任何一層 `@import` 的 media 不符就都不擋（已決定的事項第 2 條） |
 | 循環 | 往上走，每一層的 URL（不看 fragment）相同就不送，不算失敗 |
+| 太深 | 超過 128 層就不送，不算失敗（已決定的事項第 3 條） |
 | Resource Timing | `initiatorType` 是 `css` |
 
-全部完成（包括巢狀的）才在元素上觸發 `load` 或 `error`。`<style>` 沒有 `@import` 時也要觸發 `load`，照 HTML 排一個 task。不能在插入時看有沒有 listener 來省：script 常常先插入 `<style>` 才設 `onload`（WPT 的 `style-load-after-mutate.html` 就是）。同一輪插入的合成一個 task，輪到時才看 listener，不讓大量插入 `<style>` 的頁面變慢。
+全部完成（包括巢狀的）才在元素上觸發 `load` 或 `error`；SVG 的 `<style>` 只有 `error`（照 Blink）。`<style>` 沒有 `@import` 時也要觸發 `load`，照 HTML 排一個 task。不能在插入時看有沒有 listener 來省：script 常常先插入 `<style>` 才設 `onload`（WPT 的 `style-load-after-mutate.html` 就是）。同一輪插入的合成一個 task，輪到時才看 listener，不讓大量插入 `<style>` 的頁面變慢。
 
 ### 4. CSSOM
 
@@ -129,8 +130,8 @@
 ### 分階段
 
 1. **解析、cascade、`CSSImportRule`**：內容由測試直接塞，還不載入。
-2. **載入**：請求、擋住 render 和 script、循環、CSP、referrer、`load` 和 `error`。做完這段，網頁就看得到效果。
-3. **CSSOM 的修改和 DevTools**：改匯入的 sheet、`insertRule('@import')`、DevTools 的清單和規則的來源、Resource Timing。
+2. **載入**：請求、擋住 render 和 script、循環、CSP、referrer、`load` 和 `error`、Resource Timing。做完這段，網頁就看得到效果。
+3. **CSSOM 的修改和 DevTools**：改匯入的 sheet、`insertRule('@import')`、DevTools 的清單和規則的來源。
 4. **重複的匯入和收尾**：待決定第 1 條選的做法、WPT 的清單、`about:demo`、文件。
 
 ## 缺點
@@ -162,15 +163,18 @@
 2026-12-30，使用者決定。
 
 1. **匯入的 sheet 掛在匯入它的規則上，建 `RuleSet` 時就地展開**：和 Blink 一樣，WebKit 和 Firefox 也這樣排進 cascade。理由：layer、scope、失效、shadow tree 共用索引的程式大多照舊，遞迴的順序就是 cascade 的順序。不選「每份匯入都是獨立的 sheet，帶著它的條件」：匿名的 layer 和巢狀的 scope 要跨索引對起來，改動大很多，只有很大的 sheet 匯入一份常常被改的小 sheet 才划算。代價是一份匯入到了或改了，要重建最外面那份的索引。
+2. **media 不符的 `@import` 照抓，但不擋 render 和 script；`<link media>` 一起改成這樣**：之後視窗大小變了、列印、或 script 改了 `media` 時馬上能用，而現在的畫面不必等一份用不到的檔案。media 在送出請求時看一次。元素的 `load` 和文件的 `load` 照樣等它。
+   - 不選「照抓也照擋」：照讀到的程式，Chromium 的 `@import` 是這樣（只看最外面那個元素），但畫面會等一份用不到的檔案，WPT 有一個 tentative 的測試要求不擋（`css/mediaqueries/mq-non-matching-lazy-load.tentative.html`）。
+   - 不選「符合時才抓」：規範允許，也最省流量，但條件變成符合的那一刻會先閃出沒有樣式的畫面，還要在 media 重新判斷時觸發下載。
+   - `<link media>` 不符時原本不擋 script，但照樣擋 render，和 Chromium 不同；`<link media="print" onload="this.media='all'">` 這種延後載入的寫法因此沒有用。
+3. **匯入最多 128 層**：最外面的 sheet 是第 0 層，第 128 層的 sheet 裡的 `@import` 不送請求，也不算失敗，和循環一樣。伺服器可以讓每一份都再匯入一個新的 URL，永遠不停，而走訪匯入的程式是遞迴的：量到 1 萬層沒事、3 萬層用完 stack（`details.md` 的「匯入很多層」）。不選「不設上限」：讀過的 Chromium、WebKit 和 Firefox 的程式都沒有看到上限，但正常的網站不會到這個深度，設了只有好處。128 是 WebKit 對一份 sheet 裡巢狀規則的上限。
 
 ## 待決定
 
 一次問一條，在用到它的那一段開始之前。
 
 1. **同一個 URL 匯入很多次**（第 4 段）：照 `<link>` 現在的做法各抓各的，靠 HTTP cache；或同一份 document 裡合併正在抓的，並共用解析好的內容。Blink 只合併下載，每次都重新解析。常見的情況是幾百個 shadow root 的 `<style>` 都匯入同一份。先量再決定。
-2. **media 不符的 `@import` 要不要抓**（第 2 段）：可以不抓；抓但不擋 render（`<link media>` 現在的做法，之後列印或改 `media` 時馬上能用）；或照抓也照擋。照讀到的程式，Chromium 是最後一種：只看最外面那個元素，不看 `@import` 自己的 media。規範允許不抓，WPT 有一個 tentative 的測試要求不擋（`css/mediaqueries/mq-non-matching-lazy-load.tentative.html`）。建議抓但不擋。
-3. **匯入的層數要不要有上限**（第 2 段）：伺服器可以讓每一份都再匯入一個新的 URL，永遠不停；展開是遞迴的，太深會用完 stack。讀過的 Chromium 和 Firefox 的程式裡沒有看到上限。
-4. **匯入的 sheet 的 `disabled = true`**（第 3 段）：照讀到的程式，Blink 建索引時不看它，所以沒有效果；規範的意思是每一份各自獨立。先在 Chrome 上確認。
+2. **匯入的 sheet 的 `disabled = true`**（第 3 段）：照讀到的程式，Blink 建索引時不看它，所以沒有效果；規範的意思是每一份各自獨立。先在 Chrome 上確認。
 
 ## 之後的可能
 

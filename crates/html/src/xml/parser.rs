@@ -1509,7 +1509,12 @@ fn build_element_in<'gc>(
     line: u32,
 ) -> NodeRef<'gc> {
     let html = tag.namespace.as_deref() == Some(HTML_NS);
-    let is_parsers_link = document_parser && html && tag.local == "link";
+    let is_parsers_sheet = document_parser
+        && match tag.local.as_str() {
+            "link" => html,
+            "style" => html || tag.namespace.as_deref() == Some(SVG_NS),
+            _ => false,
+        };
     let qual = QualName {
         namespace: tag.namespace.as_deref(),
         prefix: tag.prefix.as_deref(),
@@ -1539,7 +1544,7 @@ fn build_element_in<'gc>(
                 non_blocking: false,
             },
         );
-    } else if is_parsers_link {
+    } else if is_parsers_sheet {
         cx.set_script_flags(
             element,
             ScriptFlags {

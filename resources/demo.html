@@ -3321,6 +3321,58 @@
         applyState();
       })();
     </script>
+    <div class="script" id="css-import-demo">
+      <p>CSS imports (<code>@import</code> &amp; <code>CSSImportRule</code>):
+         the swatch's sheet is imported, into <code>layer(im-theme)</code>, from a sheet
+         that itself imports its shape; the page's own rules, in no layer, win over it.
+         Another theme is another text of the <code>&lt;style&gt;</code>, whose
+         <code>load</code> says its sheets are in. The last <code>@import</code> is for
+         <code>print</code>: loaded, not applied.</p>
+      <style>.im-swatch { font-weight: 700; padding: 12px; }</style>
+      <div class="im-swatch" id="im-swatch">Imported theme</div>
+      <p>
+        <button id="im-toggle" type="button">Import the other theme</button>
+        <span id="im-note">Loading...</span>
+      </p>
+    </div>
+    <script>
+      (() => {
+        // This page's own URL has nothing a relative one could resolve to.
+        const sheet = (css) => `"data:text/css,${encodeURIComponent(css)}"`;
+        const shape = ".im-swatch { padding: 99px; border-radius: 6px; color: #fff; }";
+        const themes = ["rgb(24, 128, 56)", "rgb(147, 52, 230)"].map((color) =>
+          `@import ${sheet(shape)}; .im-swatch { background: ${color}; }`);
+        // An empty `<style>` in the page would fire a `load` of its own.
+        const style = document.createElement("style");
+        const text = style.appendChild(new Text());
+        const swatch = document.getElementById("im-swatch");
+        const note = document.getElementById("im-note");
+        let theme = 0;
+        let loads = 0;
+        const show = () => {
+          // Not `textContent`: that empties it first, another `load`.
+          text.data = `@import ${sheet(themes[theme])} layer(im-theme);
+            @import ${sheet(".im-swatch { background: red !important; }")} print;`;
+        };
+        style.addEventListener("load", () => {
+          loads += 1;
+          const { backgroundColor, color, paddingLeft } = getComputedStyle(swatch);
+          const [rule, print] = style.sheet.cssRules;
+          const nested = rule.styleSheet.cssRules[0];
+          const cssom = rule instanceof CSSImportRule && rule.layerName === "im-theme" &&
+            nested.styleSheet.ownerRule === nested && print.media.mediaText === "print" &&
+            print.styleSheet.cssRules.length === 1;
+          note.textContent = `load ${loads}: background=${backgroundColor}, color=${color}, ` +
+            `padding=${paddingLeft}, cssom=${cssom ? "ok" : "bad"}.`;
+        });
+        document.getElementById("im-toggle").addEventListener("click", () => {
+          theme = 1 - theme;
+          show();
+        });
+        show();
+        document.getElementById("css-import-demo").prepend(style);
+      })();
+    </script>
   </div>
   <div class="footer"></div>
 <!-- A module script: it runs once the page is parsed, and imports from a

@@ -28,6 +28,10 @@ pub struct UrlContext {
     /// IsOriginClean`): not one of another origin that CORS didn't allow,
     /// whose requests the page isn't told of.
     pub origin_clean: bool,
+    /// The name of the encoding the sheet was decoded in, which the sheets
+    /// it imports are if they declare none (`CSSParserContext::Charset`);
+    /// `None` for its document's.
+    pub charset: Option<&'static str>,
 }
 
 impl UrlContext {
@@ -39,6 +43,7 @@ impl UrlContext {
             referrer: referrer.into(),
             referrer_policy: ReferrerPolicy::Default,
             origin_clean: true,
+            charset: None,
         }
     }
 
@@ -51,6 +56,12 @@ impl UrlContext {
     /// Says whether script may read the sheet.
     pub fn with_origin_clean(mut self, origin_clean: bool) -> Self {
         self.origin_clean = origin_clean;
+        self
+    }
+
+    /// Says which encoding the sheet was decoded in.
+    pub fn with_charset(mut self, charset: &'static str) -> Self {
+        self.charset = Some(charset);
         self
     }
 

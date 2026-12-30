@@ -532,38 +532,72 @@ html/semantics/scripting-1/the-script-element/script-text-modifications.html
 html/semantics/scripting-1/the-script-element/moving-between-documents/
 
 # `HTMLLinkElement`'s `relList` and `as`, `<style>` and `<link>` sheets
-# (`LinkStyle`), their `type`, `media` and `disabled`. The rest of
-# `the-link-element/` and `the-style-element/` tests stylesheets' `load`
-# and `error` events, `@import`, CSP, XML and declarative CSS modules;
+# (`LinkStyle`), their `type`, `media` and `disabled`, what loads for them,
+# what that blocks, and their `load` and `error`. The rest of
+# `the-link-element/` and `the-style-element/` changes a `<link>`'s `href` or
+# `rel` once its sheet loaded, or tests a sheet with no `Content-Type` and
+# declarative CSS modules (`no-browsing-context-import.html`: a sheet's
+# imports in a document of no window, which Blink doesn't load either);
 # `rellist-feature-detection.html` wants the link types Chromium supports
 # (machopo's `supports()` answers only the ones it processes) and `relList` on
 # `<a>`, `<area>`, `<form>`.
 html/semantics/document-metadata/styling/LinkStyle.html
 html/semantics/document-metadata/the-link-element/document-without-browsing-context.html
+html/semantics/document-metadata/the-link-element/link-error-fired-before-scripting-unblocked.html
+html/semantics/document-metadata/the-link-element/link-error-handler-triggers-abort-crash.html
+html/semantics/document-metadata/the-link-element/link-href-attribute-crash.html
+html/semantics/document-metadata/the-link-element/link-load-error-events.html
+html/semantics/document-metadata/the-link-element/link-load-error-events.https.html
+html/semantics/document-metadata/the-link-element/link-load-event-alt-001.html
+html/semantics/document-metadata/the-link-element/link-load-event-alt-002.html
+html/semantics/document-metadata/the-link-element/link-load-event.html
+html/semantics/document-metadata/the-link-element/link-load-fired-before-scripting-unblocked.html
 html/semantics/document-metadata/the-link-element/link-rel-attribute-ascii-case-insensitive.html
 html/semantics/document-metadata/the-link-element/link-rellist.html
+html/semantics/document-metadata/the-link-element/link-stylesheet-error-status-fires-error.html
+html/semantics/document-metadata/the-link-element/link-type-attribute-crash.html
 html/semantics/document-metadata/the-link-element/link-type-attribute.html
 html/semantics/document-metadata/the-link-element/no-browsing-context.html
+html/semantics/document-metadata/the-link-element/stylesheet-bad-mime-type.html
 html/semantics/document-metadata/the-link-element/stylesheet-empty-href.html
+html/semantics/document-metadata/the-link-element/stylesheet-media-change-no-fetch.html
 html/semantics/document-metadata/the-link-element/stylesheet-media.html
+html/semantics/document-metadata/the-link-element/stylesheet-non-OK-status.html
 html/semantics/document-metadata/the-link-element/stylesheet-not-removed-until-next-stylesheet-loads.html
+html/semantics/document-metadata/the-link-element/stylesheet-remove-href.html
 html/semantics/document-metadata/the-link-element/stylesheet-with-base.html
+html/semantics/document-metadata/the-style-element/crashtests/style-with-title-mutations-while-parsing.xhtml
 html/semantics/document-metadata/the-style-element/historical.html
+html/semantics/document-metadata/the-style-element/html_style_in_comment.xhtml
 html/semantics/document-metadata/the-style-element/mutations.window.js
 html/semantics/document-metadata/the-style-element/no-browsing-context.html
 html/semantics/document-metadata/the-style-element/non-parser-created-doc.html
 html/semantics/document-metadata/the-style-element/non-parser-style.html
 html/semantics/document-metadata/the-style-element/sheet-with-disconnected-style.html
 html/semantics/document-metadata/the-style-element/sheet-with-empty-style.html
+html/semantics/document-metadata/the-style-element/style-error-01.html
+html/semantics/document-metadata/the-style-element/style-load-after-mutate.html
+html/semantics/document-metadata/the-style-element/style-load-mutate-while-parsing.xhtml
 html/semantics/document-metadata/the-style-element/style-multibyte-text.html
 html/semantics/document-metadata/the-style-element/style_disabled.html
+html/semantics/document-metadata/the-style-element/style_events.html
+html/semantics/document-metadata/the-style-element/style_load_async.html
+html/semantics/document-metadata/the-style-element/style_load_event.html
 html/semantics/document-metadata/the-style-element/style_media.html
 html/semantics/document-metadata/the-style-element/style_media_change.html
 html/semantics/document-metadata/the-style-element/style_non_matching_media.html
 html/semantics/document-metadata/the-style-element/style_type_change.html
 html/semantics/document-metadata/the-style-element/style_type_html.html
+html/semantics/document-metadata/the-style-element/style_type_svg.svg
 html/semantics/document-metadata/the-style-element/update-style-block-ascii-case-insensitive.html
 html/semantics/document-metadata/the-style-element/with-spaces.html
+html/semantics/document-metadata/interactions-of-styling-and-scripting/link-stylesheet-with-non-match-media-does-not-block-render.tentative.html
+html/semantics/document-metadata/interactions-of-styling-and-scripting/script-created-link-stylesheet-does-not-block-script.html
+html/semantics/document-metadata/interactions-of-styling-and-scripting/script-created-style-element-does-not-block-script.html
+html/semantics/document-metadata/interactions-of-styling-and-scripting/style-element-media-match-block-script.html
+html/semantics/document-metadata/interactions-of-styling-and-scripting/style-element-media-not-match-does-not-block-script.html
+html/links/stylesheet/quirk-origin-check-positive.html
+html/links/stylesheet/quirk-origin-check-recursive-import.html
 preload/reflected-as-value.html
 
 # `<base>`: `HTMLBaseElement`'s `href` and `target`, and what it does to
@@ -1008,6 +1042,7 @@ css/css-conditional/js/CSS-supports-CSSStyleDeclaration.html
 css/css-conditional/js/CSS-supports-L3.html
 css/css-conditional/js/CSS-supports-L4.html
 css/css-conditional/js/CSS-supports-L5.html
+css/css-conditional/js/conditional-CSSGroupingRule.html
 
 # Geometry Interfaces Level 1 (`DOMPoint*`, `DOMRect*`, `DOMQuad`,
 # `DOMMatrix*`, `WebKitCSSMatrix`): the whole `css/geometry/` directory.
@@ -2518,9 +2553,9 @@ uievents/order-of-events/focus-events/focus-automated-blink-webkit.html
 # CSSOM: inline style, `getComputedStyle`, constructed stylesheets and
 # `adoptedStyleSheets`, `document.styleSheets` and `<style>`'s and
 # `<link>`'s `sheet`, the rules' interfaces. Those that need an at-rule
-# machopo drops (`@namespace`, `@page`) or the sheet of an `@import`, which
-# machopo doesn't load, a `<style>`'s `load` event or XML fail, or are
-# disabled where they wait out the timeout. (`css/*/parsing/`'s
+# machopo drops (`@namespace`, `@page`) or the sheet of an `@import` script
+# inserts, which machopo doesn't load, or XML fail, or are disabled where
+# they wait out the timeout. (`css/*/parsing/`'s
 # `-computed` files aren't listed: every one of their subtests needs
 # `CSS.supports`, so none would compare a computed value.)
 css/cssom/
@@ -3132,6 +3167,77 @@ css/CSS2/floats-clear/
 # css/CSS2/cascade: the cascade's order, specificity and `!important`
 # (whole)
 css/CSS2/cascade/
+
+# css/CSS2/cascade-import: where an imported sheet's rules are among those of
+# the others, as `@import`s and rules come and go (whole). And those of
+# css/CSS2/syntax with an `@import`: what of a sheet is one, and what isn't.
+css/CSS2/cascade-import/
+css/CSS2/syntax/at-charset-001.xht
+css/CSS2/syntax/at-charset-002.xht
+css/CSS2/syntax/at-charset-004.xht
+css/CSS2/syntax/at-charset-005.xht
+css/CSS2/syntax/at-charset-006.xht
+css/CSS2/syntax/at-charset-008.xht
+css/CSS2/syntax/at-charset-009.xht
+css/CSS2/syntax/at-charset-012.xht
+css/CSS2/syntax/at-charset-014.xht
+css/CSS2/syntax/at-charset-015.xht
+css/CSS2/syntax/at-charset-016.xht
+css/CSS2/syntax/at-charset-019.xht
+css/CSS2/syntax/at-charset-020.xht
+css/CSS2/syntax/at-charset-021.xht
+css/CSS2/syntax/at-charset-024.xht
+css/CSS2/syntax/at-charset-025.xht
+css/CSS2/syntax/at-charset-026.xht
+css/CSS2/syntax/at-charset-027.xht
+css/CSS2/syntax/at-charset-028.xht
+css/CSS2/syntax/at-charset-029.xht
+css/CSS2/syntax/at-charset-030.xht
+css/CSS2/syntax/at-charset-033.xht
+css/CSS2/syntax/at-charset-034.xht
+css/CSS2/syntax/at-charset-035.xht
+css/CSS2/syntax/at-charset-036.xht
+css/CSS2/syntax/at-charset-037.xht
+css/CSS2/syntax/at-charset-038.xht
+css/CSS2/syntax/at-charset-039.xht
+css/CSS2/syntax/at-charset-040.xht
+css/CSS2/syntax/at-charset-041.xht
+css/CSS2/syntax/at-charset-042.xht
+css/CSS2/syntax/at-charset-043.xht
+css/CSS2/syntax/at-charset-044.xht
+css/CSS2/syntax/at-charset-045.xht
+css/CSS2/syntax/at-charset-046.xht
+css/CSS2/syntax/at-charset-047.xht
+css/CSS2/syntax/at-charset-048.xht
+css/CSS2/syntax/at-charset-049.xht
+css/CSS2/syntax/at-charset-050.xht
+css/CSS2/syntax/at-charset-051.xht
+css/CSS2/syntax/at-charset-052.xht
+css/CSS2/syntax/at-charset-053.xht
+css/CSS2/syntax/at-charset-054.xht
+css/CSS2/syntax/at-charset-055.xht
+css/CSS2/syntax/at-charset-056.xht
+css/CSS2/syntax/at-charset-057.xht
+css/CSS2/syntax/at-charset-058.xht
+css/CSS2/syntax/at-charset-059.xht
+css/CSS2/syntax/at-charset-060.xht
+css/CSS2/syntax/at-keywords-000.xht
+css/CSS2/syntax/at-rule-004.xht
+css/CSS2/syntax/at-rule-005.xht
+css/CSS2/syntax/at-rule-006.xht
+css/CSS2/syntax/at-rule-007.xht
+css/CSS2/syntax/at-rule-008.xht
+css/CSS2/syntax/at-rule-009.xht
+css/CSS2/syntax/at-rule-010.xht
+css/CSS2/syntax/at-rule-013.xht
+css/CSS2/syntax/core-syntax-009.xht
+css/CSS2/syntax/eof-005.xht
+css/CSS2/syntax/eof-006.xht
+css/CSS2/syntax/import-000.xht
+css/CSS2/syntax/import-001.xht
+css/CSS2/syntax/uri-001.xht
+css/CSS2/syntax/uri-002.xht
+css/CSS2/syntax/uri-018.xht
 
 # css/CSS2/selectors: every test but those of `::first-letter` and
 # `::first-line` (and their case-insensitive names, `pseudo-002`, `-006`),
@@ -7543,12 +7649,10 @@ fetch/http-cache/
 fetch/range/cache-revalidate-construct-range-response.html
 
 # CSS Cascade (`@layer`, `@scope`, `revert`, `revert-layer`, presentational
-# hints, and the `all` shorthand). Tests depending on the sheet of an
-# `@import`, which machopo doesn't load (including
-# `scope-import-*` and `scope-implicit-external.html`), `@counter-style`,
-# `revert-rule`, Declarative Shadow DOM (`scope-shadow.html`), `::part()`,
-# `@starting-style`, `:visited` paint history, or paged/print media are omitted
-# until those features exist.
+# hints, the `all` shorthand, and `@import`). Tests depending on
+# `@counter-style`, `revert-rule`, Declarative Shadow DOM
+# (`scope-shadow.html`), `::part()`, `@starting-style`, `:visited` paint
+# history, or paged/print media are omitted until those features exist.
 css/css-cascade/all-prop-001.html
 css/css-cascade/all-prop-002.html
 css/css-cascade/all-prop-inherit-color.html
@@ -7561,8 +7665,14 @@ css/css-cascade/all-prop-unset-color.html
 css/css-cascade/at-scope-parsing.html
 css/css-cascade/at-scope-relative-syntax.html
 css/css-cascade/idlharness.html
+css/css-cascade/import-conditional-001.html
+css/css-cascade/import-conditional-002.html
+css/css-cascade/import-conditions.html
+css/css-cascade/import-mime-type-quirks.html
+css/css-cascade/import-removal.html
 css/css-cascade/layer-basic.html
 css/css-cascade/layer-cssom-order-reverse.html
+css/css-cascade/layer-import.html
 css/css-cascade/layer-important.html
 css/css-cascade/layer-keyframes-override.html
 css/css-cascade/layer-media-toggle.html
@@ -7570,6 +7680,7 @@ css/css-cascade/layer-namespace-sandwich-crash.html
 css/css-cascade/layer-replaceSync-clears-stale.html
 css/css-cascade/layer-rule-invalid-name.html
 css/css-cascade/layer-slotted-rule.html
+css/css-cascade/layer-statement-before-import.html
 css/css-cascade/layer-statement-copy-crash.html
 css/css-cascade/layer-stylesheet-multi-adoption.html
 css/css-cascade/layer-stylesheet-sharing-important.html
@@ -7618,8 +7729,16 @@ css/css-cascade/scope-featureless.html
 css/css-cascade/scope-focus.html
 css/css-cascade/scope-has-crash.html
 css/css-cascade/scope-hover.html
+css/css-cascade/scope-implicit-external.html
 css/css-cascade/scope-implicit-remove-sheet.html
 css/css-cascade/scope-implicit.html
+css/css-cascade/scope-import-implicit.html
+css/css-cascade/scope-import-inner-scope.html
+css/css-cascade/scope-import-multiple.html
+css/css-cascade/scope-import-parent-pseudo.html
+css/css-cascade/scope-import-scope-end.html
+css/css-cascade/scope-import-scope-pseudo.html
+css/css-cascade/scope-import-scope-start.html
 css/css-cascade/scope-inner-pseudo-scope-crash.html
 css/css-cascade/scope-invalidation.html
 css/css-cascade/scope-layer.html
@@ -7735,11 +7854,29 @@ encoding/utf-32.html
 # change during click activation).
 # `XMLHttpRequest` (async and sync across window and workers, including
 # `xhr/formdata/`), and `Referrer-Policy` 4 KiB header length boundary suites
-# (including `xhr` and `img-tag` crossorigin subresource cases).
+# (including `xhr` and `img-tag` crossorigin subresource cases), and the
+# referrers of what sheets ask for (`css-integration/`: not `svg/`'s, whose
+# `url()`s of other documents machopo doesn't load, nor
+# `processing-instruction.html`: `<?xml-stylesheet?>` is of XML documents only).
 xhr/
 referrer-policy/4K/
 referrer-policy/4K-1/
 referrer-policy/4K+1/
+referrer-policy/css-integration/child-css/external-import-stylesheet.html
+referrer-policy/css-integration/child-css/internal-import-stylesheet-with-differentorigin-base-url-from-preload.tentative.html
+referrer-policy/css-integration/child-css/internal-import-stylesheet-with-differentorigin-base-url.tentative.html
+referrer-policy/css-integration/child-css/internal-import-stylesheet.html
+referrer-policy/css-integration/font-face/external-import-stylesheet.html
+referrer-policy/css-integration/font-face/external-stylesheet.html
+referrer-policy/css-integration/font-face/internal-import-stylesheet.html
+referrer-policy/css-integration/font-face/internal-stylesheet.html
+referrer-policy/css-integration/image/external-import-stylesheet.html
+referrer-policy/css-integration/image/external-stylesheet.html
+referrer-policy/css-integration/image/inline-style-with-differentorigin-base-tag.tentative.html
+referrer-policy/css-integration/image/inline-style.html
+referrer-policy/css-integration/image/internal-import-stylesheet.html
+referrer-policy/css-integration/image/internal-stylesheet.html
+referrer-policy/css-integration/image/presentation-attribute.html
 fetch/origin/
 html/semantics/forms/form-submission-0/FormDataEvent.window.js
 html/semantics/forms/form-submission-0/SubmitEvent.window.js

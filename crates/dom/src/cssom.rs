@@ -50,13 +50,13 @@ use crate::{
 };
 
 /// Where a sheet came from: constructed by script; an `@import`; an
-/// element's, a `<style>`'s child text or a `<link>`'s loaded contents (what
-/// a new one of it starts from).
+/// element's, a `<style>`'s child text or a `<link>`'s loaded contents
+/// (`CssStyleSheet::loaded`).
 pub(crate) enum SheetSource {
     Constructed,
     Imported,
     Inline,
-    Loaded(Arc<StyleSheetContents>),
+    Loaded,
 }
 
 /// The contents of a document's `<style>`s by their text, weakly (a text
@@ -152,7 +152,7 @@ pub enum MediaOwner<'gc> {
 /// "non-blocking" take: a `<style>` is no script): its document's policies
 /// refused its text (`style_block_updated`); its document's parser isn't
 /// done with its text (`style_parsing_started`). Either way it has no
-/// sheet.
+/// sheet, and no `load`.
 const STYLE_BLOCKED: u32 = crate::ALREADY_STARTED;
 const STYLE_PARSING: u32 = crate::NON_BLOCKING;
 
@@ -337,7 +337,7 @@ impl<'gc> Cx<'_, 'gc> {
     /// `link`'s sheet loaded: `contents`, asked for at `href`, origin-clean
     /// or not (another origin's, not by CORS, isn't: script can't read its
     /// rules). The sheet it had before is no longer its; its tree scope's
-    /// sheets are collected again.
+    /// sheets are collected again, and what it imports is to be asked for.
     pub fn set_link_sheet(
         &self,
         link: NodeRef<'gc>,
@@ -345,13 +345,14 @@ impl<'gc> Cx<'_, 'gc> {
         href: &str,
         origin_clean: bool,
     ) {
+        let imports = contents.has_pending_imports();
         if self.kind(link) == NodeKind::ProcessingInstruction {
             self.detach_pi_sheet(link);
             let sheet = self.new_style_sheet(
                 self.document_of(link),
-                contents.clone(),
+                contents,
                 &self.owner_media(link),
-                SheetSource::Loaded(contents),
+                SheetSource::Loaded,
                 Some(href),
                 origin_clean,
             );
@@ -368,6 +369,9 @@ impl<'gc> Cx<'_, 'gc> {
             };
             list.push(self.gc, sheet);
             self.owner_sheet_changed(link);
+            if imports {
+                self.sheet_may_load(link);
+            }
             return;
         }
         let data = self.element_data(link);
@@ -376,14 +380,18 @@ impl<'gc> Cx<'_, 'gc> {
         }
         let sheet = self.new_style_sheet(
             self.document_of(link),
-            contents.clone(),
+            contents,
             &self.owner_media(link),
-            SheetSource::Loaded(contents),
+            SheetSource::Loaded,
             Some(href),
             origin_clean,
         );
         self.own_sheet(link, sheet);
         self.owner_sheet_changed(link);
+        self.set_imports_loading(link, false);
+        if imports {
+            self.sheet_may_load(link);
+        }
     }
 
     fn pi_sheet(&self, pi: NodeRef<'gc>) -> Option<Gc<'gc, CssStyleSheet>> {
@@ -457,14 +465,14 @@ impl<'gc> Cx<'_, 'gc> {
             if current.owner.get(self.gc).is_some() {
                 return Some(current);
             }
-            let SheetSource::Loaded(contents) = current.into_ref().source.get() else {
-                unreachable!("a <link>'s sheet is loaded");
-            };
+            let loaded = self
+                .sheet_loaded_contents(current)
+                .expect("a <link>'s sheet is loaded");
             let sheet = self.new_style_sheet(
                 self.document_of(owner),
-                contents.clone(),
+                loaded.clone(),
                 &self.owner_media(owner),
-                SheetSource::Loaded(contents.clone()),
+                SheetSource::Loaded,
                 self.style_sheet_href(current),
                 current.origin_clean.get(),
             );
@@ -484,15 +492,13 @@ impl<'gc> Cx<'_, 'gc> {
 
     // --- A `<style>`'s text and its document's policies.
 
-    /// `style`, a `<style>` its document's parser just made: if the
-    /// document has policies, neither asked of them nor given a sheet till
-    /// the parser is done with its text (`style_parsed`), as what it put in
-    /// so far isn't all of it (Blink's `StyleElement::created_by_parser_`).
-    /// Whether it waits.
+    /// `style`, a `<style>` its document's parser just made: it has no
+    /// sheet, its document's policies aren't asked of it and nothing it
+    /// imports is fetched till the parser is done with its text
+    /// (`style_parsed`), as what it put in so far isn't all of it (Blink's
+    /// `StyleElement::created_by_parser_`). Whether it waits.
     pub fn style_parsing_started(&self, style: NodeRef<'gc>) -> bool {
-        if !self.is_style_element(style)
-            || !self.has_content_security_policies(self.document_of(style))
-        {
+        if !self.is_style_element(style) {
             return false;
         }
         self.set_flag(style, STYLE_PARSING, true);
@@ -516,15 +522,16 @@ impl<'gc> Cx<'_, 'gc> {
         true
     }
 
-    /// HTML's "update a style block", its policies' step, for `style`: a
-    /// `<style>` connected, its text or `type` changed while it is, or its
-    /// parser done with it. Its text of CSS's type is asked of its
-    /// document's policies (`csp_allows_inline`); refused, it has no sheet
-    /// and an `error` event is queued at it (Blink's
-    /// `StyleElement::CreateSheet`, then
+    /// HTML's "update a style block" for `style`: a `<style>` connected, its
+    /// text or `type` changed while it is, or its parser done with it. Its
+    /// text of CSS's type is asked of its document's policies
+    /// (`csp_allows_inline`); refused, it has no sheet and an `error` event
+    /// is queued at it (Blink's `StyleElement::CreateSheet`, then
     /// `NotifyLoadedSheetAndAllCriticalSubresources`; HTML has no event on
     /// this path, WPT's tests and Chrome do), each time. Before the text is
     /// shared with another `<style>`'s: what the policies refuse is never
+    /// parsed. One with no `@import` has loaded; one that may have some is
+    /// looked at as its host sends its sheets' requests, which is when it is
     /// parsed.
     #[cold]
     pub(crate) fn style_block_updated(&self, style: NodeRef<'gc>) {
@@ -540,9 +547,110 @@ impl<'gc> Cx<'_, 'gc> {
                 false,
             );
         self.set_flag(style, STYLE_BLOCKED, blocked);
+        self.set_imports_loading(style, false);
         if blocked {
             self.queue_element_task(style, names::event::ERROR);
+        } else if !self.is_css_type(style) || self.window_of(self.document_of(style)).is_none() {
+            // Nothing to load, and no event.
+        } else if self.element_data(style).load_due.get() || self.child_text_may_import(style) {
+            self.sheet_may_load(style);
+        } else {
+            self.style_loaded(style);
         }
+    }
+
+    /// Whether `style`'s child text may have an `@import`
+    /// (`css::may_have_imports`), its text nodes looked at in place. Asked at
+    /// the first change of a `<style>`; at those after it, till its `load`
+    /// fires, its host looks once for all of them: text that script puts in
+    /// piece by piece would be read all over again at each.
+    fn child_text_may_import(&self, style: NodeRef<'gc>) -> bool {
+        let mut child = self.first_child(style);
+        while let Some(at) = child {
+            if self.kind(at) == NodeKind::Text
+                && let Some(data) = self.text_data(at)
+                && css::may_have_imports(&data.borrow().to_str())
+            {
+                return true;
+            }
+            child = self.next_sibling(at);
+        }
+        false
+    }
+
+    /// Whether `owner` is a `<style>` whose sheet, not made yet, will have
+    /// no `@import`: it needn't be made, its text parsed, before style is to
+    /// be computed, by when it may have changed again.
+    pub(crate) fn style_waits_with_no_import(&self, owner: NodeRef<'gc>) -> bool {
+        self.is_style_element(owner)
+            && self.is_css_type(owner)
+            && owner.flags.get() & (STYLE_BLOCKED | STYLE_PARSING) == 0
+            && self
+                .existing_element_data(owner)
+                .and_then(|data| data.sheet.get(self.gc))
+                .is_none_or(|sheet| sheet.owner.get(self.gc).is_none())
+            && !self.child_text_may_import(owner)
+    }
+
+    /// `style`, a `<style>`, has its sheet with nothing more to load: its
+    /// `load` is to fire, in one task with those of the other `<style>`s of
+    /// its document that came since that was queued, once for each however
+    /// often its text changed meanwhile (Blink posts a task for each). Not
+    /// looked at here whether anyone listens: script often adds its listener
+    /// once the `<style>` is in.
+    pub(crate) fn style_loaded(&self, style: NodeRef<'gc>) {
+        let document = self.document_of(style);
+        let Some(window) = self.window_of(document) else {
+            return;
+        };
+        if self.element_data(style).load_due.replace(true) {
+            return;
+        }
+        let data = self.ensure_document_data(document);
+        let list = match data.loaded_styles.get(self.gc) {
+            Some(list) => list,
+            None => {
+                let list = HeapVector::new(self.gc, 1);
+                data.loaded_styles.set(self.gc, Some(list));
+                list
+            }
+        };
+        if list.is_empty() {
+            self.push_element_task(
+                window,
+                document,
+                names::event::LOAD,
+                crate::window::STYLE_LOADS,
+                0,
+            );
+        }
+        list.push(self.gc, style);
+    }
+
+    /// The `<style>`s of `document` whose `load` is to fire
+    /// (`ElementTaskKind::StyleLoads`), taken: none if no listener was ever
+    /// added that could hear one. SVG's get none (as in Blink).
+    pub fn take_loaded_styles(&self, document: NodeRef<'gc>) -> Vec<NodeRef<'gc>> {
+        let Some(list) = self
+            .document_data(document)
+            .and_then(|data| data.loaded_styles.get(self.gc))
+        else {
+            return Vec::new();
+        };
+        let mut styles: Vec<NodeRef<'gc>> = (0..list.len())
+            .filter_map(|index| list.get(self.gc, index))
+            .collect();
+        list.clear(self.gc);
+        for style in &styles {
+            self.element_data(*style).load_due.set(false);
+        }
+        if !self.has_seen(crate::form::STYLE_LOAD_LISTENERS_SEEN) {
+            return Vec::new();
+        }
+        styles.retain(|style| {
+            self.qualified_name(*style) == Some(QualifiedName::html(names::local::STYLE))
+        });
+        styles
     }
 
     /// A `<style>`'s sheet of its child text: its first, or one after its
@@ -1027,24 +1135,36 @@ impl<'gc> Cx<'_, 'gc> {
         }
     }
 
-    /// The sheet of the `@import` of `prelude` came: `contents`. `sheet` is
-    /// the outermost one, an element's; the `@import` is one of its rules
-    /// or, at any depth, of a sheet it imported. Whether it was still
-    /// there. Objects made for the rules on the way take their new ones.
-    pub fn set_imported_contents(
+    /// The sheet of the `@import` of `prelude` is `imported` now: it came, or
+    /// won't. `sheet` is the outermost one, an element's; the `@import` is
+    /// one of its rules or, at any depth, of a sheet it imported. Whether it
+    /// was still there. Objects made for the rules on the way take their new
+    /// ones.
+    pub fn set_imported_sheet(
         &self,
         sheet: Gc<'gc, CssStyleSheet>,
         prelude: &Arc<css::ImportPrelude>,
-        contents: &Arc<StyleSheetContents>,
+        imported: &css::ImportedSheet,
     ) -> bool {
-        let Some(new) = self
-            .style_sheet_contents(sheet)
-            .with_imported(prelude, contents)
-        else {
+        let old = self.style_sheet_contents(sheet);
+        let new = old.with_import(prelude, imported).map(Arc::new);
+        // What a new sheet of a `<link>` starts from has it too, whatever
+        // script made of the rules: put back, it needn't be fetched again.
+        if let Some(loaded) = self.sheet_loaded_contents(sheet) {
+            let loaded = if Arc::ptr_eq(loaded, old) {
+                new.clone()
+            } else {
+                loaded.with_import(prelude, imported).map(Arc::new)
+            };
+            if let Some(loaded) = loaded {
+                self.set_sheet_loaded_contents(sheet, loaded);
+            }
+        }
+        let Some(new) = new else {
             return false;
         };
         self.sync_rule_objects(sheet.rules.get(self.gc), new.rules());
-        self.style_sheet_contents_changed(sheet, Arc::new(new));
+        self.style_sheet_contents_changed(sheet, new);
         true
     }
 

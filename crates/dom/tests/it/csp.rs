@@ -796,7 +796,8 @@ fn a_sent_requests_redirects_are_asked_by_what_it_is_for() {
             link.get(cx.gc),
             3,
             dom::SentSheet {
-                link: cx.node_id(link.get(cx.gc)),
+                owner: cx.node_id(link.get(cx.gc)),
+                import: None,
                 document,
                 url: "https://a.test/s.css".into(),
                 blocks_render: false,

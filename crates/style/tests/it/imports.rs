@@ -33,7 +33,11 @@ fn prelude_at(contents: &StyleSheetContents, path: &[usize]) -> Arc<ImportPrelud
 fn come<'gc>(cx: &Cx<'_, 'gc>, document: NodeRef<'gc>, path: &[usize], css: &str) {
     let sheet = cx.owner_sheet(by_id(cx, document, "s").unwrap()).unwrap();
     let prelude = prelude_at(cx.style_sheet_contents(sheet), path);
-    assert!(cx.set_imported_contents(sheet, &prelude, &crate::sheet(css)));
+    assert!(cx.set_imported_sheet(
+        sheet,
+        &prelude,
+        &css::ImportedSheet::Loaded(crate::sheet(css))
+    ));
 }
 
 /// [`come`], and what it styled again.

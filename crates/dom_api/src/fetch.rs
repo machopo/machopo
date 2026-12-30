@@ -412,6 +412,25 @@ pub(crate) fn document_referrer_url<'gc>(
     matches!(parsed.scheme(), "http" | "https").then_some(raw)
 }
 
+/// The referrer source URL of what a sheet of `document`'s at `sheet_url`
+/// asks for (a `url()`, an `@import`): its own if it is of HTTP(S), its
+/// document's for a `<style>`'s in an `about:srcdoc` one, else none.
+pub(crate) fn stylesheet_referrer_url<'gc>(
+    cx: &dom::Cx<'_, 'gc>,
+    document: dom::NodeRef<'gc>,
+    sheet_url: &str,
+) -> Option<String> {
+    if let Ok(parsed) = url::Url::parse(sheet_url)
+        && matches!(parsed.scheme(), "http" | "https")
+    {
+        Some(parsed.into())
+    } else if sheet_url.is_empty() || sheet_url.eq_ignore_ascii_case("about:srcdoc") {
+        document_referrer_url(cx, document)
+    } else {
+        None
+    }
+}
+
 /// Resolves Fetch's `"client"` referrer source URL (W3C Referrer Policy §8.3):
 /// for a window, its document's URL walking up past any `about:srcdoc`
 /// ancestor; for a worker, its global's final response URL after redirects.

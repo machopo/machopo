@@ -13,6 +13,7 @@ use std::sync::Arc;
 use cssparser::{ParseError, Parser};
 use selectors::SelectorList;
 
+use crate::UrlContext;
 use crate::media::MediaQueryList;
 use crate::selector::Impl;
 use crate::stylesheet::{
@@ -73,8 +74,27 @@ pub enum ImportedSheet {
     Refused,
     /// None yet.
     Pending,
+    /// None, and none to come, though nothing failed: it would import a sheet
+    /// it is itself in, or is [`MAX_IMPORT_DEPTH`] deep already. Its layer
+    /// is there all the same.
+    Skipped,
+    /// It didn't load: a sheet with no rules, which script may put some in
+    /// (as Blink has it).
+    Failed(Arc<StyleSheetContents>),
     Loaded(Arc<StyleSheetContents>),
 }
+
+impl ImportedSheet {
+    /// One that didn't load.
+    pub fn failed() -> Self {
+        Self::Failed(Arc::new(StyleSheetContents::parse("", None)))
+    }
+}
+
+/// How many `@import`s deep a sheet may be: those of one this deep aren't
+/// fetched. A server can have each sheet import another for as long as it
+/// likes, and what walks them recurses.
+pub const MAX_IMPORT_DEPTH: usize = 128;
 
 impl ImportRule {
     /// One just parsed: no sheet yet.
@@ -97,8 +117,8 @@ impl ImportRule {
     /// The sheet it imported; `None` until it came, or if none will.
     pub fn contents(&self) -> Option<&Arc<StyleSheetContents>> {
         match &self.sheet {
-            ImportedSheet::Loaded(contents) => Some(contents),
-            ImportedSheet::Refused | ImportedSheet::Pending => None,
+            ImportedSheet::Loaded(contents) | ImportedSheet::Failed(contents) => Some(contents),
+            ImportedSheet::Refused | ImportedSheet::Pending | ImportedSheet::Skipped => None,
         }
     }
 
@@ -108,13 +128,22 @@ impl ImportRule {
         self.contents().map_or(&[], |contents| contents.rules())
     }
 
-    /// It with `contents` as its sheet: they came, or changed.
-    pub fn with_contents(&self, contents: Arc<StyleSheetContents>) -> Self {
+    /// It with `sheet` as its sheet.
+    pub(crate) fn with_sheet(&self, sheet: ImportedSheet) -> Self {
         Self {
             prelude: self.prelude.clone(),
             media: self.media.clone(),
-            sheet: ImportedSheet::Loaded(contents),
+            sheet,
         }
+    }
+
+    /// It with `contents` as those of the sheet it has: script changed them,
+    /// or a sheet that one imports came.
+    pub fn with_contents(&self, contents: Arc<StyleSheetContents>) -> Self {
+        self.with_sheet(match self.sheet {
+            ImportedSheet::Failed(_) => ImportedSheet::Failed(contents),
+            _ => ImportedSheet::Loaded(contents),
+        })
     }
 
     /// `CSSImportRule.layerName`: `""` for an anonymous layer, `None`
@@ -244,6 +273,158 @@ pub fn imports_of(rules: &[CssRule]) -> impl Iterator<Item = (usize, &Arc<Import
         .filter_map(|(at, rule)| Some((at, rule.as_import()?)))
 }
 
+/// Whether a `<style>`'s `text` may have an `@import`: one with none for
+/// sure needn't be parsed to know that nothing is to be fetched for it.
+pub fn may_have_imports(text: &str) -> bool {
+    text.match_indices('@').any(|(at, _)| {
+        let mut name = text[at..].bytes().skip(1);
+        for letter in *b"import" {
+            match name.next() {
+                // An escape may stand for the letter; or the text goes on in
+                // another node.
+                Some(b'\\') | None => return true,
+                Some(byte) if byte.eq_ignore_ascii_case(&letter) => {}
+                Some(_) => return false,
+            }
+        }
+        true
+    })
+}
+
+/// An `@import` whose sheet is still to come, as
+/// [`StyleSheetContents::pending_imports`] finds it.
+pub struct PendingImport {
+    /// Which it is.
+    pub prelude: Arc<ImportPrelude>,
+    /// Its URL, resolved against its sheet's; `None` if it doesn't resolve.
+    pub url: Option<url::Url>,
+    /// What its sheet was parsed against.
+    pub context: Option<UrlContext>,
+    /// Its media, and those of the `@import`s its sheet came by: it applies
+    /// only where all of them match.
+    pub media: Vec<Arc<MediaQueryList>>,
+    /// Whether it is never to be fetched ([`ImportedSheet::Skipped`]).
+    pub skipped: bool,
+}
+
+/// A sheet the walk of `pending_imports` is in: its contents, and the URL
+/// it was asked for at, which a redirect may have taken elsewhere.
+struct ImportingSheet<'a> {
+    contents: &'a StyleSheetContents,
+    asked: Option<url::Url>,
+}
+
+impl ImportingSheet<'_> {
+    /// Whether it is the sheet at `url`, by where it was asked for or where
+    /// it was in the end (Blink's `StyleRuleImport::RequestStyleSheet`).
+    fn is_at(&self, url: &url::Url) -> bool {
+        use url::Position::AfterQuery;
+        let same = |other: &url::Url| other[..AfterQuery] == url[..AfterQuery];
+        self.asked.as_ref().is_some_and(same) || self.contents.base_url().is_some_and(same)
+    }
+}
+
+impl StyleSheetContents {
+    /// Its `@import`s whose sheets are still to come, and those of the
+    /// sheets it imported, at any depth. `asked` is the URL it was asked for
+    /// at itself; none for a `<style>`'s, which is at its document's base
+    /// URL.
+    pub fn pending_imports(&self, asked: Option<url::Url>) -> Vec<PendingImport> {
+        let mut found = Vec::new();
+        let mut within = vec![ImportingSheet {
+            contents: self,
+            asked,
+        }];
+        find_pending(&mut within, &mut Vec::new(), &mut found);
+        found
+    }
+
+    /// Whether the sheet of an `@import` of its, at any depth, is still to
+    /// come.
+    pub fn has_pending_imports(&self) -> bool {
+        imports_of(self.rules()).any(|(_, import)| match &import.sheet {
+            ImportedSheet::Pending => true,
+            _ => import
+                .contents()
+                .is_some_and(|contents| contents.has_pending_imports()),
+        })
+    }
+
+    /// Whether a sheet it imports, at any depth, didn't load.
+    pub fn import_failed(&self) -> bool {
+        imports_of(self.rules()).any(|(_, import)| match &import.sheet {
+            ImportedSheet::Failed(_) => true,
+            ImportedSheet::Loaded(contents) => contents.import_failed(),
+            ImportedSheet::Refused | ImportedSheet::Pending | ImportedSheet::Skipped => false,
+        })
+    }
+
+    /// Whether the `@import` of `prelude` is one of its, or at any depth of
+    /// a sheet it imported, and its sheet still to come.
+    pub fn is_import_pending(&self, prelude: &Arc<ImportPrelude>) -> bool {
+        imports_of(self.rules()).any(|(_, import)| {
+            if Arc::ptr_eq(&import.prelude, prelude) {
+                matches!(import.sheet, ImportedSheet::Pending)
+            } else {
+                import
+                    .contents()
+                    .is_some_and(|contents| contents.is_import_pending(prelude))
+            }
+        })
+    }
+}
+
+/// `pending_imports`, of the last sheet of `within`, the `@import`s it came
+/// by having `media`. It recurses no deeper than `MAX_IMPORT_DEPTH`.
+fn find_pending<'a>(
+    within: &mut Vec<ImportingSheet<'a>>,
+    media: &mut Vec<Arc<MediaQueryList>>,
+    found: &mut Vec<PendingImport>,
+) {
+    let Some(sheet) = within.last().map(|sheet| sheet.contents) else {
+        return;
+    };
+    for (_, import) in imports_of(sheet.rules()) {
+        let url = || {
+            sheet
+                .base_url()
+                .and_then(|base| base.join(&import.prelude.href).ok())
+        };
+        match &import.sheet {
+            ImportedSheet::Refused | ImportedSheet::Skipped => {}
+            ImportedSheet::Pending => {
+                let url = url();
+                let skipped = within.len() > MAX_IMPORT_DEPTH
+                    || url
+                        .as_ref()
+                        .is_some_and(|url| within.iter().any(|sheet| sheet.is_at(url)));
+                let mut media = media.clone();
+                media.push(import.media.clone());
+                found.push(PendingImport {
+                    prelude: import.prelude.clone(),
+                    url,
+                    context: sheet.url_context().cloned(),
+                    media,
+                    skipped,
+                });
+            }
+            ImportedSheet::Loaded(contents) | ImportedSheet::Failed(contents) => {
+                if within.len() > MAX_IMPORT_DEPTH {
+                    continue;
+                }
+                within.push(ImportingSheet {
+                    contents,
+                    asked: url(),
+                });
+                media.push(import.media.clone());
+                find_pending(within, media, found);
+                media.pop();
+                within.pop();
+            }
+        }
+    }
+}
+
 /// Whether a sheet of `rules` may take `rule` at `index` (no more than
 /// their count), as Blink's `StyleSheetContents::WrapperInsertRule` has it:
 /// the `@import`s stay together, with nothing but `@layer` statements
@@ -310,6 +491,223 @@ mod tests {
                 .expect("the @import is there");
         }
         contents
+    }
+
+    /// The sheet of `css` at `url`, those of `imported` as its `@import`s'.
+    fn at<const N: usize>(
+        url: &str,
+        css: &str,
+        imported: [ImportedSheet; N],
+    ) -> StyleSheetContents {
+        let context = UrlContext::new(url.parse().unwrap(), url);
+        let mut contents = StyleSheetContents::parse(css, Some(context));
+        let preludes: Vec<_> = imports_of(contents.rules())
+            .map(|(_, import)| import.prelude.clone())
+            .collect();
+        for (prelude, imported) in preludes.iter().zip(imported) {
+            contents = contents
+                .with_import(prelude, &imported)
+                .expect("the @import is there");
+        }
+        contents
+    }
+
+    fn loaded(contents: StyleSheetContents) -> ImportedSheet {
+        ImportedSheet::Loaded(Arc::new(contents))
+    }
+
+    /// Those of `contents` still to come: each one's URL, `skipped` for one
+    /// never to be fetched.
+    fn pending(contents: &StyleSheetContents, asked: Option<&str>) -> Vec<String> {
+        contents
+            .pending_imports(asked.map(|asked| asked.parse().unwrap()))
+            .into_iter()
+            .map(|import| match (import.skipped, import.url) {
+                (true, _) => "skipped".to_owned(),
+                (false, None) => "no URL".to_owned(),
+                (false, Some(url)) => url.to_string(),
+            })
+            .collect()
+    }
+
+    /// What is still to come at any depth, each `@import`'s URL against its
+    /// own sheet's, with that sheet's context and the media of every
+    /// `@import` it is under.
+    #[test]
+    fn what_is_still_to_come_is_found_at_any_depth() {
+        let inner = at(
+            "https://b.test/x/",
+            "@import 'c.css' print; @import 'd.css';",
+            [],
+        );
+        let outer = at(
+            "https://a.test/dir/a.css",
+            "@import '../b.css' screen; @import 'http://['; @import 'no.css' supports(no: no);
+             @import 'e.css' (width > 1px); @import 'f.css';",
+            [loaded(inner)],
+        );
+        assert_eq!(
+            pending(&outer, None),
+            [
+                "https://b.test/x/c.css",
+                "https://b.test/x/d.css",
+                "no URL",
+                "https://a.test/dir/e.css",
+                "https://a.test/dir/f.css",
+            ]
+        );
+        let imports = outer.pending_imports(None);
+        let told: Vec<(Vec<String>, &str)> = imports
+            .iter()
+            .map(|import| {
+                (
+                    import.media.iter().map(|media| media.to_css()).collect(),
+                    &*import.context.as_ref().unwrap().referrer,
+                )
+            })
+            .collect();
+        let strings = |media: &[&str]| media.iter().map(|&media| media.into()).collect();
+        assert_eq!(
+            told[0],
+            (strings(&["screen", "print"]), "https://b.test/x/")
+        );
+        assert_eq!(told[1], (strings(&["screen", ""]), "https://b.test/x/"));
+        assert_eq!(
+            told[3],
+            (strings(&["(width > 1px)"]), "https://a.test/dir/a.css")
+        );
+        assert!(outer.has_pending_imports() && !outer.import_failed());
+        assert!(outer.is_import_pending(&imports[0].prelude), "nested");
+        assert!(outer.is_import_pending(&imports[4].prelude));
+
+        // Settled, each its way: none is to come, and what failed is told
+        // from what was never asked for.
+        let settle = |sheets: [ImportedSheet; 2]| {
+            let mut contents = at("https://a.test/", "@import 'a'; @import 'b';", []);
+            for (import, sheet) in contents.pending_imports(None).iter().zip(sheets) {
+                contents = contents.with_import(&import.prelude, &sheet).unwrap();
+                assert!(!contents.is_import_pending(&import.prelude));
+            }
+            contents
+        };
+        let skipped = settle([loaded(sheet("")), ImportedSheet::Skipped]);
+        assert!(!skipped.has_pending_imports() && !skipped.import_failed());
+        let failed = settle([ImportedSheet::failed(), loaded(sheet(""))]);
+        assert!(!failed.has_pending_imports() && failed.import_failed());
+        let around = at("https://a.test/", "@import 'c';", [loaded(failed)]);
+        assert!(!around.has_pending_imports() && around.import_failed());
+        let nested = at("https://a.test/a", "@import 'b';", []);
+        let around = at("https://a.test/", "@import 'a';", [loaded(nested)]);
+        assert!(around.has_pending_imports(), "only the nested one's");
+    }
+
+    /// One that would import a sheet it is itself in isn't fetched: by the
+    /// URL that was asked for, or the one it was at after a redirect, its
+    /// fragment aside. A sheet twice on the way to different ones is.
+    #[test]
+    fn a_sheet_isnt_imported_into_itself() {
+        // Asked for at `b.css`, it came from `moved.css`.
+        let inner = at(
+            "https://a.test/moved.css",
+            "@import 'moved.css'; @import 'b.css#x'; @import 'a.css'; @import 'a.css?1';
+             @import 'c.css'; @import '';",
+            [],
+        );
+        let outer = at(
+            "https://a.test/",
+            "@import 'b.css'; @import 'c.css'; @import ''; @import 'a.css';",
+            [loaded(inner)],
+        );
+        assert_eq!(
+            pending(&outer, Some("https://a.test/a.css")),
+            [
+                "skipped",
+                "skipped",
+                "skipped",
+                "https://a.test/a.css?1",
+                "https://a.test/c.css",
+                "skipped",
+                "https://a.test/c.css",
+                "skipped",
+                "skipped",
+            ]
+        );
+        // Not in it any more: `b.css` is only beside this one.
+        let beside = at(
+            "https://a.test/a.css",
+            "@import 'b.css'; @import 'c.css';",
+            [
+                loaded(at("https://a.test/b.css", "", [])),
+                loaded(at("https://a.test/c.css", "@import 'b.css';", [])),
+            ],
+        );
+        assert_eq!(pending(&beside, None), ["https://a.test/b.css"]);
+    }
+
+    /// The `@import`s of a sheet as deep as one may be aren't fetched.
+    #[test]
+    fn a_sheet_may_be_so_deep() {
+        let nested = |depth: usize| {
+            let mut contents = at("https://a.test/last.css", "@import 'more.css';", []);
+            for level in 0..depth {
+                let url = format!("https://a.test/{level}.css");
+                contents = at(&url, "@import 'x.css';", [loaded(contents)]);
+            }
+            contents
+        };
+        assert_eq!(
+            pending(&nested(MAX_IMPORT_DEPTH - 1), None),
+            ["https://a.test/more.css"]
+        );
+        assert_eq!(pending(&nested(MAX_IMPORT_DEPTH), None), ["skipped"]);
+    }
+
+    /// One that failed has a sheet of no rules, which still failed once
+    /// script put one in; one never fetched has none, but is there.
+    #[test]
+    fn what_didnt_load_has_no_rules() {
+        let css = "@import 'a.css' layer(a); @layer b; p { color: red }";
+        let contents = at("https://a.test/", css, [ImportedSheet::failed()]);
+        let import = contents.rules()[0].as_import().unwrap();
+        assert_eq!(import.contents().unwrap().rules().len(), 0);
+        let edited = import.with_contents(Arc::new(sheet("p {}")));
+        assert_eq!(edited.rules().len(), 1);
+        assert!(matches!(edited.sheet, ImportedSheet::Failed(_)));
+
+        let contents = at("https://a.test/", css, [ImportedSheet::Skipped]);
+        assert!(
+            contents.rules()[0]
+                .as_import()
+                .unwrap()
+                .contents()
+                .is_none()
+        );
+        assert_eq!(texts(&contents).len(), 3);
+    }
+
+    #[test]
+    fn a_text_with_no_import_is_told_from_one_that_may_have_some() {
+        for text in [
+            "@import 'a.css';",
+            "p {} @IMPORT url(a)",
+            "@\\69mport 'a.css';",
+            "@im\\70ort 'a.css';",
+            "a@b @media {} @imp",
+            "@",
+            "/* @import */",
+        ] {
+            assert!(may_have_imports(text), "{text}");
+        }
+        for text in [
+            "",
+            "p { color: red }",
+            "import 'a.css'; @media print {}",
+            "@imp ort",
+            "@ import",
+            "@\u{e9}import",
+        ] {
+            assert!(!may_have_imports(text), "{text}");
+        }
     }
 
     /// Each condition, alone and together, as CSSOM gives it; written out

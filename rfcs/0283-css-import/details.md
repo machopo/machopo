@@ -72,7 +72,24 @@ Chromium 的其他細節：
 | 送出和回應 | `crates/renderer/src/render_thread/documents.rs` | initiator 是樣式表 |
 | DevTools | `crates/renderer/src/render_thread/css_agent.rs` | 清單和規則的來源 |
 
-已知和這份有關、但不在這裡修的：在 `<iframe>` 的 `load` 事件裡加進文件的 `<link>`，請求要等到之後別的 task 才送（`docs/limitations.md` 的「Parser 和載入」）。`@import` 走同一條路，第 2 段看能不能一起解決。
+開始前就知道的一個限制，第 2 段一起解決了：在 `<iframe>` 的 `load` 事件裡加進文件的 `<link>`，請求要等到之後別的 task 才送。原因是請求從 style 的標記去找，改成文件的清單之後就沒有了。
+
+## 匯入很多層
+
+2026-12-30，macOS（Apple M4），8 MiB 的 stack（renderer 的 main thread 和 style 的 thread 都是這個大小）。每一份只有一條 `@import` 和一條規則，用臨時的程式直接呼叫 `css`：
+
+| 層數 | 換掉最裡面那份（`with_imported`） | 建 `RuleSet` | 丟掉整串 |
+| --- | --- | --- | --- |
+| 1,000 | 0.1 ms | 0.3 ms | 0.5 ms |
+| 10,000 | 1.2 ms | 1.0 ms | 2.1 ms |
+| 30,000 | stack 用完 | 3.4 ms | 5.9 ms |
+| 100,000 | stack 用完 | stack 用完 | stack 用完 |
+
+DOM 的物件、`changed_rules` 和 DevTools 也會往裡面走，沒有量。
+
+每一層要等上一層回來才知道網址，所以伺服器得一份一份送：每份 10 ms 的話，10,000 層要 100 秒，這段時間裡畫面和 `load` 都在等。
+
+其他瀏覽器（2026-12-30 讀的程式）：Chromium 的 `style_rule_import.cc`、WebKit 的 `StyleRuleImport.cpp`、Firefox 的 `Loader.cpp` 都只查循環，沒有層數的上限。WebKit 對一份 sheet 裡的巢狀規則有上限 128（`CSSParser.cpp` 的 `maximumRuleListNestingLevel`）。
 
 ## WPT
 
@@ -91,14 +108,13 @@ Chromium 的其他細節：
 | `css/css-text/letter-spacing` | 9 | 9 | 載入 Ahem |
 | `css/css-values/urls` | 8 | 0 | request modifier，不在範圍內 |
 
-加進清單的：`css/css-cascade` 的上面那些、`css/CSS2/cascade-import`、`css/CSS2/syntax` 裡過得了的、`the-style-element/` 的 `style_events.html`、`style-error-01.html`、`style-load-after-mutate.html`、`style_load_event.html`、`interactions-of-styling-and-scripting/` 不用 `blocking` 屬性的、`content-security-policy/style-src` 的 `import-style-*` 和 `style-src-imported-style-*`、`referrer-policy/css-integration` 的 `internal-import-stylesheet*`、`html/links/stylesheet/quirk-origin-check-recursive-import.html`。
+第 2 段加進清單的：`css/css-cascade` 的上面那些、`css/CSS2/cascade-import`、`css/CSS2/syntax` 裡用到 `@import` 又過得了的、`the-style-element/` 和 `the-link-element/` 裡過得了的（`load`、`error`）、`interactions-of-styling-and-scripting/` 不用 `blocking` 屬性的、`referrer-policy/css-integration` 裡過得了的、`html/links/stylesheet/` 的兩份 quirks、`css/css-conditional/js/conditional-CSSGroupingRule.html`。`content-security-policy/style-src` 本來就整個目錄在跑。
 
-不加的：要 `blocking` 屬性的（`html/dom/render-blocking`、`resource-timing/render-blocking-status-link.html`）、`loading/preloader-css-import*`（preload scanner）。
+不加的：要 `blocking` 屬性的（`html/dom/render-blocking`、`resource-timing/render-blocking-status-link.html`）、`loading/preloader-css-import*`（preload scanner）、`the-style-element/no-browsing-context-import.html`（沒有 window 的文件也載入匯入）。
 
 ## 還沒確認的
 
 - 真的 Chrome 上：巢狀的 `scope()`、匯入的 sheet 的 `disabled`、media 不符時擋不擋 render。這台機器沒有 Chrome；要先下載 Chrome for Testing（`scripts/bench/common.py` 會抓），做到那一段時再問。
-- Resource Timing 的 `initiatorType`：巢狀的匯入在 Chrome 是不是也是 `css`。WPT 的 `resource-timing/` 有測試可以對。
 
 ## 參考資料
 
