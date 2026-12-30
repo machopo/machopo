@@ -32,6 +32,7 @@ ipc = { path = "crates/ipc" }
 site = { path = "crates/site" }
 sql = { path = "crates/sql" }
 os_crypt = { path = "crates/os_crypt" }
+l10n = { path = "crates/l10n" }
 audio = { path = "crates/audio" }
 media = { path = "crates/media" }
 media_base = { path = "crates/media_base" }
@@ -345,6 +346,10 @@ icu_segmenter = { version = "2.4", features = ["compiled_data"] }
 icu_properties = { version = "2.4", features = ["compiled_data"] }
 # Unicode normalization for OpenType shaping (`text`).
 icu_normalizer = { version = "2.4", features = ["compiled_data"] }
+# The UI's sentences, in MessageFormat 2. New, and its API still moves: only
+# `l10n` uses it, and takes a new version on purpose.
+message-format = { version = "=0.2.0", default-features = false, features = ["std"] }
+message-format-resource-toml = "=0.2.0"
 # System font enumeration and matching (`text`, unmodified crates.io release).
 fontique = "0.14"
 # OpenType shaping (`text`, pure Rust HarfBuzz port on `read-fonts`).

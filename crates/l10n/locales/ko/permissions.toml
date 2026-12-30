@@ -1,0 +1,27 @@
+[messages]
+allow = "허용"
+block = "차단"
+allowed = "허용됨"
+blocked = "차단됨"
+remove = "삭제"
+
+popups-allowed = "팝업 허용됨"
+popups-blocked = "팝업 차단됨"
+popups-always-allow = "{$origin}의 팝업을 항상 허용"
+popups-continue-blocking = "{$origin}의 팝업을 계속 차단"
+popups-more-blocked = "{$count :integer}개 더 차단됨"
+popups-now-allowed = "이제 {$origin}의 팝업이 허용됩니다."
+
+cookies-ask = "서드 파티 쿠키를 허용하시겠습니까?"
+cookies-title = "서드 파티 쿠키"
+cookies-wants-to-use = "{$site}에서 쿠키를 사용하려고 합니다"
+cookies-duration = "허용하면 {$days :integer}일 동안 유지됩니다."
+cookies-sites-on = "{$site}의 사이트"
+
+open-application-ask = "{$application}을(를) 여시겠습니까?"
+open-application-wanted-by = "{$origin}에서 이 애플리케이션을 열려고 합니다."
+open-application-wanted-by-unknown = "웹사이트에서 이 애플리케이션을 열려고 합니다."
+open-application = "{$application} 열기"
+open-application-always = "{$origin}에서 이 유형의 링크를 연결된 앱으로 여는 것을 항상 허용"
+open-application-title = "묻지 않고 다른 앱으로 여는 링크"
+open-application-allowed = "{$origin}에서 {$scheme}: 링크를 열 수 있음"

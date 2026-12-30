@@ -1,0 +1,12 @@
+[messages]
+new-tab = "新标签页"
+paste = "粘贴"
+ok = "确定"
+cancel = "取消"
+
+fullscreen-exit = "按 {#key}{$key}{/key} 即可退出全屏模式"
+
+dialog-page-says = "{$site} 显示"
+dialog-this-page-says = "此网页显示"
+dialog-embedded-page-says = "来自 {$site} 的嵌入式网页显示"
+dialog-embedded-page-here-says = "此网页上的嵌入式网页显示"

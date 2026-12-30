@@ -1,0 +1,12 @@
+# In place of a page that can't be shown.
+[messages]
+reload = "Reload"
+
+crashed-title = "This page crashed"
+crashed-text = "Something went wrong while showing this page."
+not-shown-title = "This page can't be shown"
+no-sandbox-text = "Its renderer couldn't enter the system's sandbox: see the log."
+# --allow-third-party-modules is typed as it is.
+not-loaded-text = "Its renderer didn't start. If other software loads into every program, try --allow-third-party-modules."
+out-of-memory-title = "This page ran out of memory"
+out-of-memory-text = "It needed more memory than a page is given, and was ended."

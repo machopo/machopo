@@ -1,0 +1,40 @@
+# What a site may do, and the questions about it. $origin and $site are sites,
+# as https://example.com.
+[messages]
+allow = "Allow"
+block = "Block"
+allowed = "Allowed"
+blocked = "Blocked"
+remove = "Remove"
+
+popups-allowed = "Pop-ups allowed"
+popups-blocked = "Pop-ups blocked"
+popups-always-allow = "Always allow pop-ups from {$origin}"
+popups-continue-blocking = "Continue blocking pop-ups from {$origin}"
+# Below a list of those blocked, for the rest.
+popups-more-blocked = "+{$count :integer} more blocked"
+popups-now-allowed = "Pop-ups from {$origin} are now allowed."
+
+cookies-ask = "Allow third-party cookies?"
+cookies-title = "Third-party cookies"
+# A line of its own, below the site that wants to.
+cookies-wants-to-use = "wants to use cookies on {$site}"
+cookies-duration = '''
+.input {$days :integer}
+.match $days
+one {{Allowed access lasts {$days} day.}}
+*   {{Allowed access lasts {$days} days.}}
+'''
+# Above a list of sites, those embedded in $site's pages.
+cookies-sites-on = "Sites on {$site}"
+
+# Another program, as Slack, for a link that isn't the web's. $application
+# is its name.
+open-application-ask = "Open {$application}?"
+open-application-wanted-by = "{$origin} wants to open this application."
+open-application-wanted-by-unknown = "A website wants to open this application."
+open-application = "Open {$application}"
+open-application-always = "Always allow {$origin} to open links of this type in the associated app"
+open-application-title = "Opened in other apps without asking"
+# $scheme is what those links begin with: slack.
+open-application-allowed = "{$origin} can open {$scheme}: links"

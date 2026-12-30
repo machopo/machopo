@@ -1,0 +1,29 @@
+[package]
+name = "l10n"
+description = "What the browser says to the user, in the languages it is translated to (Chromium's ui/base/l10n and its .grd files)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+build = "build/main.rs"
+
+# No doc examples: skip rustdoc's pass in `cargo test`.
+[lib]
+doctest = false
+
+[lints]
+workspace = true
+
+[dependencies]
+message-format = { workspace = true, features = ["icu"] }
+tracing.workspace = true
+
+[build-dependencies]
+message-format = { workspace = true, features = ["compile"] }
+message-format-resource-toml.workspace = true
+
+# The build script's checks are tested too.
+[dev-dependencies]
+message-format = { workspace = true, features = ["compile"] }
+message-format-resource-toml.workspace = true

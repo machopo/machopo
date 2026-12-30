@@ -1,0 +1,10 @@
+[messages]
+reload = "重新加载"
+
+crashed-title = "此网页崩溃了"
+crashed-text = "显示此网页时出了点问题。"
+not-shown-title = "无法显示此网页"
+no-sandbox-text = "它的渲染进程无法进入系统的沙盒：请查看日志。"
+not-loaded-text = "它的渲染进程没有启动。如果有其他软件会加载到每个程序中，请尝试使用 --allow-third-party-modules。"
+out-of-memory-title = "此网页耗尽了内存"
+out-of-memory-text = "它需要的内存超过了单个网页的上限，因此已被终止。"

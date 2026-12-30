@@ -1,0 +1,10 @@
+[messages]
+reload = "重新載入"
+
+crashed-title = "這個網頁當掉了"
+crashed-text = "顯示這個網頁時發生問題。"
+not-shown-title = "無法顯示這個網頁"
+no-sandbox-text = "它的 renderer 無法進入系統的沙箱：請看記錄檔。"
+not-loaded-text = "它的 renderer 沒有啟動。如果有其他軟體會載入到每個程式裡，請試試 --allow-third-party-modules。"
+out-of-memory-title = "這個網頁的記憶體用完了"
+out-of-memory-text = "它需要的記憶體超過一個網頁能用的量，所以被結束了。"

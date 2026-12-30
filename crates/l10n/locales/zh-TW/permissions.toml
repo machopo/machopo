@@ -1,0 +1,27 @@
+[messages]
+allow = "允許"
+block = "封鎖"
+allowed = "已允許"
+blocked = "已封鎖"
+remove = "移除"
+
+popups-allowed = "已允許彈出式視窗"
+popups-blocked = "已封鎖彈出式視窗"
+popups-always-allow = "一律允許 {$origin} 的彈出式視窗"
+popups-continue-blocking = "繼續封鎖 {$origin} 的彈出式視窗"
+popups-more-blocked = "還有 {$count :integer} 個被封鎖"
+popups-now-allowed = "現在允許 {$origin} 的彈出式視窗。"
+
+cookies-ask = "要允許第三方 Cookie 嗎？"
+cookies-title = "第三方 Cookie"
+cookies-wants-to-use = "想在 {$site} 使用 Cookie"
+cookies-duration = "允許後 {$days :integer} 天內有效。"
+cookies-sites-on = "{$site} 上的網站"
+
+open-application-ask = "要開啟「{$application}」嗎？"
+open-application-wanted-by = "{$origin} 想開啟這個應用程式。"
+open-application-wanted-by-unknown = "有網站想開啟這個應用程式。"
+open-application = "開啟「{$application}」"
+open-application-always = "一律允許 {$origin} 用相關聯的應用程式開啟這類連結"
+open-application-title = "不詢問就用其他應用程式開啟"
+open-application-allowed = "{$origin} 可以開啟 {$scheme}: 連結"

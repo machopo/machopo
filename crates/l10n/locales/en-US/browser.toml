@@ -1,0 +1,15 @@
+# The window: tabs, menus, full screen and the dialogs pages open.
+[messages]
+new-tab = "New Tab"
+paste = "Paste"
+ok = "OK"
+cancel = "Cancel"
+
+# $key is what is on the key: Esc. What {#key} encloses is drawn as a key.
+fullscreen-exit = "Press {#key}{$key}{/key} to exit full screen"
+
+# Above what the page says. $site: example.com.
+dialog-page-says = "{$site} says"
+dialog-this-page-says = "This page says"
+dialog-embedded-page-says = "An embedded page at {$site} says"
+dialog-embedded-page-here-says = "An embedded page on this page says"

@@ -1,0 +1,12 @@
+[messages]
+new-tab = "新しいタブ"
+paste = "貼り付け"
+ok = "OK"
+cancel = "キャンセル"
+
+fullscreen-exit = "全画面表示を終了するには {#key}{$key}{/key} を押します"
+
+dialog-page-says = "{$site} からのメッセージ"
+dialog-this-page-says = "このページからのメッセージ"
+dialog-embedded-page-says = "埋め込みページ（{$site}）からのメッセージ"
+dialog-embedded-page-here-says = "このページに埋め込まれたページからのメッセージ"

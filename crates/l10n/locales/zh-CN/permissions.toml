@@ -1,0 +1,27 @@
+[messages]
+allow = "允许"
+block = "屏蔽"
+allowed = "已允许"
+blocked = "已屏蔽"
+remove = "移除"
+
+popups-allowed = "已允许弹出式窗口"
+popups-blocked = "已拦截弹出式窗口"
+popups-always-allow = "始终允许 {$origin} 的弹出式窗口"
+popups-continue-blocking = "继续拦截 {$origin} 的弹出式窗口"
+popups-more-blocked = "还拦截了 {$count :integer} 个"
+popups-now-allowed = "现在允许 {$origin} 的弹出式窗口。"
+
+cookies-ask = "要允许第三方 Cookie 吗？"
+cookies-title = "第三方 Cookie"
+cookies-wants-to-use = "想在 {$site} 上使用 Cookie"
+cookies-duration = "允许后 {$days :integer} 天内有效。"
+cookies-sites-on = "{$site} 上的网站"
+
+open-application-ask = "要打开“{$application}”吗？"
+open-application-wanted-by = "{$origin} 想打开此应用。"
+open-application-wanted-by-unknown = "有网站想打开此应用。"
+open-application = "打开“{$application}”"
+open-application-always = "始终允许 {$origin} 在关联的应用中打开此类链接"
+open-application-title = "不询问就用其他应用打开"
+open-application-allowed = "{$origin} 可以打开 {$scheme}: 链接"

@@ -1,0 +1,12 @@
+[messages]
+new-tab = "新分頁"
+paste = "貼上"
+ok = "確定"
+cancel = "取消"
+
+fullscreen-exit = "按 {#key}{$key}{/key} 即可結束全螢幕"
+
+dialog-page-says = "{$site} 顯示"
+dialog-this-page-says = "這個網頁顯示"
+dialog-embedded-page-says = "來自 {$site} 的內嵌網頁顯示"
+dialog-embedded-page-here-says = "這個網頁上的內嵌網頁顯示"

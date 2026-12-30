@@ -1,0 +1,10 @@
+[messages]
+reload = "새로고침"
+
+crashed-title = "이 페이지가 비정상 종료되었습니다"
+crashed-text = "이 페이지를 표시하는 중에 문제가 발생했습니다."
+not-shown-title = "이 페이지를 표시할 수 없습니다"
+no-sandbox-text = "렌더러가 시스템의 샌드박스에 들어가지 못했습니다. 로그를 확인하세요."
+not-loaded-text = "렌더러가 시작되지 않았습니다. 모든 프로그램에 로드되는 다른 소프트웨어가 있다면 --allow-third-party-modules 옵션을 사용해 보세요."
+out-of-memory-title = "이 페이지의 메모리가 부족합니다"
+out-of-memory-text = "페이지 하나가 쓸 수 있는 것보다 많은 메모리가 필요해서 종료되었습니다."

@@ -1,0 +1,27 @@
+[messages]
+allow = "許可する"
+block = "ブロックする"
+allowed = "許可中"
+blocked = "ブロック中"
+remove = "削除"
+
+popups-allowed = "ポップアップを許可しています"
+popups-blocked = "ポップアップをブロックしました"
+popups-always-allow = "{$origin} のポップアップを常に許可する"
+popups-continue-blocking = "{$origin} のポップアップを引き続きブロックする"
+popups-more-blocked = "他に {$count :integer} 件をブロックしました"
+popups-now-allowed = "{$origin} のポップアップを許可しました。"
+
+cookies-ask = "サードパーティ Cookie を許可しますか？"
+cookies-title = "サードパーティ Cookie"
+cookies-wants-to-use = "{$site} での Cookie の使用を求めています"
+cookies-duration = "許可すると {$days :integer} 日間有効です。"
+cookies-sites-on = "{$site} 上のサイト"
+
+open-application-ask = "「{$application}」を開きますか？"
+open-application-wanted-by = "{$origin} がこのアプリケーションを開こうとしています。"
+open-application-wanted-by-unknown = "ウェブサイトがこのアプリケーションを開こうとしています。"
+open-application = "「{$application}」を開く"
+open-application-always = "{$origin} がこの種類のリンクを関連付けられたアプリで開くことを常に許可する"
+open-application-title = "確認せずに他のアプリで開くリンク"
+open-application-allowed = "{$origin} は {$scheme}: のリンクを開けます"

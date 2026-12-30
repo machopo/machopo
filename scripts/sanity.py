@@ -111,6 +111,12 @@ V8_DEPENDENCIES = {"v8", "bindings", "dom_js"}
 # wasmtime stays in the DOM's wasm side (`dom_wasm`).
 WASMTIME_CRATES = {"dom_wasm"}
 WASMTIME_DEPENDENCIES = {"wasmtime", "wasmtime-wasi"}
+# The UI's sentences are formatted in `l10n`: the others call its functions.
+# The formatter is new, and its API still moves.
+MESSAGE_FORMAT_CRATES = {"l10n"}
+MESSAGE_FORMAT_DEPENDENCIES = {"message-format", "message-format-resource-toml"}
+# `l10n` is for the browser and the renderers both, so it has nothing of either's.
+L10N_DEPENDENCIES = {"message-format", "tracing"}
 # `ui`, machopo's own UI framework, knows nothing of the browser, so that it
 # can be used on its own: its [dependencies] are only these. Another one is
 # a decision of its own, with why, where the crate's design is recorded.
@@ -128,6 +134,7 @@ MEDIA_PLATFORM_DEPENDENCIES = {"libc", "objc2-audio-toolbox", "objc2-core-audio-
 GL_ANGLE_DEPENDENCIES = {"objc2", "objc2-metal", "windows"}
 # The crates whose [dependencies] are only these.
 ONLY_DEPENDENCIES = {
+    "l10n": L10N_DEPENDENCIES,
     "ui": UI_DEPENDENCIES,
     "media_ffmpeg": MEDIA_FFMPEG_DEPENDENCIES,
     "media_platform": MEDIA_PLATFORM_DEPENDENCIES,
@@ -184,11 +191,12 @@ def ipc_core_problems(root: Path = IPC_CORE) -> list[str]:
 
 def cmd_deps(args: argparse.Namespace) -> int:
     """V8 stays in `bindings` and `dom_js` (and `gc_bench`): other
-    crates don't depend on V8. wasmtime likewise stays in `dom_wasm`.
+    crates don't depend on V8. wasmtime likewise stays in `dom_wasm`, and
+    `message-format` in `l10n`.
     `dom_js` has one front end (`front_problems`).
     The crates that pick an engine may depend on `dom_js`
     (`ENGINE_PICKERS` in this script). `ui` depends only on
-    `UI_DEPENDENCIES`, `media_ffmpeg` on `MEDIA_FFMPEG_DEPENDENCIES`,
+    `UI_DEPENDENCIES`, `l10n` on `L10N_DEPENDENCIES`, `media_ffmpeg` on `MEDIA_FFMPEG_DEPENDENCIES`,
     `media_platform` on `MEDIA_PLATFORM_DEPENDENCIES`, `gl_angle` on
     `GL_ANGLE_DEPENDENCIES`. `ipc`'s core names nothing that makes a system
     call or tells platforms apart (`IPC_CORE_FORBIDDEN`)."""
@@ -203,6 +211,10 @@ def cmd_deps(args: argparse.Namespace) -> int:
             for name, section in sorted(set(dependencies(manifest))):
                 if name in VIZ_PLATFORM_FORBIDDEN:
                     problems.append(f"crates/viz_platform/Cargo.toml: `{name}` in [{section}], but viz_platform must not depend on winit or higher browser/renderer crates")
+        if crate not in MESSAGE_FORMAT_CRATES:
+            for name, section in sorted(set(dependencies(manifest))):
+                if name in MESSAGE_FORMAT_DEPENDENCIES:
+                    problems.append(f"crates/{crate}/Cargo.toml: `{name}` in [{section}], but message-format stays in {', '.join(sorted(MESSAGE_FORMAT_CRATES))}")
         if crate in V8_CRATES:
             continue
         picks = ENGINE_PICKERS.get(crate, set())
@@ -219,7 +231,7 @@ def cmd_deps(args: argparse.Namespace) -> int:
         print(problem)
     if problems:
         return 1
-    print("V8 is confined to bindings, dom_js and gc_bench; dom_js has one front end; ui, media_ffmpeg, media_platform and gl_angle depend on no browser crate; ipc's core makes no system call")
+    print("V8 is confined to bindings, dom_js and gc_bench; dom_js has one front end; ui, l10n, media_ffmpeg, media_platform and gl_angle depend on no browser crate; ipc's core makes no system call")
     return 0
 
 

@@ -1,0 +1,10 @@
+[messages]
+reload = "再読み込み"
+
+crashed-title = "このページはクラッシュしました"
+crashed-text = "このページの表示中に問題が発生しました。"
+not-shown-title = "このページを表示できません"
+no-sandbox-text = "レンダラーがシステムのサンドボックスに入れませんでした。ログを確認してください。"
+not-loaded-text = "レンダラーが起動しませんでした。すべてのプログラムに読み込まれるソフトウェアがある場合は、--allow-third-party-modules を試してください。"
+out-of-memory-title = "このページのメモリが不足しました"
+out-of-memory-text = "1 つのページが使えるメモリの上限を超えたため、終了しました。"
