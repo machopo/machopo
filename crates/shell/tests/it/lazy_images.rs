@@ -117,6 +117,34 @@ onload = () => setTimeout(() => { if (!loaded) testRunner.reportHarnessResults('
     assert_eq!(report(&server, &[wheel]), "loaded 500");
 }
 
+/// A lazy image in contents that are skipped, a closed `<details>`', loads
+/// once they show, not with one beside it.
+#[test]
+fn a_lazy_image_in_skipped_contents_waits() {
+    let server = server(
+        r#"<!DOCTYPE html>
+<details id="d"><summary>s</summary><img loading="lazy" id="a" src="a.png"></details>
+<img loading="lazy" id="b" src="b.png">
+<script>
+const log = [];
+const $ = id => document.getElementById(id);
+const frames = async n => { while (n--) await new Promise(requestAnimationFrame); };
+$('a').onload = () => { log.push('a'); testRunner.reportHarnessResults(log.join(' ')); };
+$('b').onload = async () => {
+  log.push('b');
+  await frames(3);
+  // Time for the other to load, were it asked for.
+  await fetch('c.png');
+  log.push('open');
+  $('d').open = true;
+};
+</script>"#,
+        &["/a.png", "/b.png", "/c.png"],
+        &[],
+    );
+    assert_eq!(report(&server, &[]), "b open a");
+}
+
 /// `sizes="auto"` of a lazy image is its width as laid out (10px: the
 /// 100w candidate, a density of 10); laid out wider, it selects again
 /// (500px: the 800w one, 1.6), no script asking.

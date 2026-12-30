@@ -129,6 +129,9 @@ pub(crate) fn value_to_css(value: &Value, dest: &mut String) {
         Value::Contain(crate::properties::SpecifiedContain::Each(v)) => {
             crate::properties::contain_to_css(*v, false, dest)
         }
+        Value::ContentVisibility(v) => {
+            keyword(dest, crate::properties::content_visibility_name(*v))
+        }
         Value::ContainerType(v) => keyword(dest, crate::properties::container_type_name(*v)),
         Value::ContainerName(v) => crate::properties::container_name_to_css(v, dest),
         Value::ContainIntrinsicNone(false) => keyword(dest, "none"),

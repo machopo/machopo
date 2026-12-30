@@ -22,7 +22,7 @@ use std::num::NonZeroU64;
 use std::ops::BitOr;
 use std::sync::Arc;
 
-use computed_style::{ComputedStyle, PseudoStyles};
+use computed_style::{ComputedStyle, Display, PseudoStyles};
 use css::CssPropertyValueSet;
 use elise::{External, Gc, GcObject, HeapVector, LocalToken, Member, TokenCell};
 use gfx::NodeId;
@@ -1067,6 +1067,17 @@ impl<'gc> Cx<'_, 'gc> {
                 .get()
                 .get(token),
         )
+    }
+
+    /// Whether the box of `element`, in `style`, skips its contents
+    /// (`ComputedStyle::skips_contents`). An `inline` one has a box of its own
+    /// only if it is replaced, and of those only these have anything in them
+    /// in the flat tree that shows: a non-atomic inline box skips nothing.
+    pub fn skips_contents(&self, element: NodeRef<'gc>, style: &ComputedStyle) -> bool {
+        style.skips_contents()
+            && (style.display != Display::Inline
+                || self.is_video(element)
+                || self.is_svg_root(element))
     }
 
     /// `element`'s computed style, read while `token` is.

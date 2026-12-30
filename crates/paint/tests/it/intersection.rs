@@ -494,6 +494,66 @@ fn a_child_frame() {
     assert_eq!(grown.intersection, rect(7.0, 50.0, 50.0, 20.0));
 }
 
+/// What is in contents that are skipped has its rect but never intersects,
+/// even with a root in them too; the box that skips them does. An `<svg>`'s
+/// shapes, an inline element, and what is in an iframe are such contents.
+#[test]
+fn skipped_contents_never_intersect() {
+    let page = Page::new(
+        "<style>body { margin: 0; font: 20px/1 Ahem } .s { content-visibility: hidden; height: 50px }</style>\
+         <div id=s class=s><div id=root style='height: 40px; overflow: hidden'>\
+         <p id=p style='margin: 0; height: 10px'></p><span id=inline>X</span></div></div>\
+         <svg id=svg class=s width=100 height=50 style='display: block'>\
+         <rect id=shape x=10 y=10 width=30 height=30 /></svg><p id=after>X</p>",
+        PointF::new(0.0, 0.0),
+        &[],
+    );
+    for (id, intersects) in [
+        ("s", true),
+        ("root", false),
+        ("p", false),
+        ("inline", false),
+        ("svg", true),
+        ("shape", false),
+        ("after", true),
+    ] {
+        let found = page.implicit(id);
+        assert!(found.target.is_some(), "{id}");
+        assert_eq!(found.intersection.is_some(), intersects, "{id}");
+    }
+    let root = IntersectionRoot::Element(page.id("root"));
+    let in_root = page.geometry(&[request(page.id("p"), root)])[0];
+    assert_eq!(in_root.root, rect(0.0, 0.0, 400.0, 40.0));
+    assert_eq!(in_root.target, rect(0.0, 0.0, 400.0, 10.0));
+    assert_eq!(in_root.intersection, None);
+
+    for (visibility, intersects) in [("visible", true), ("hidden", false)] {
+        let mut frames = Frames::new();
+        let page = frames.lay_out(
+            &format!(
+                "<iframe id=f style='width: 100px; height: 60px; content-visibility: {visibility}'>\
+                 </iframe>"
+            ),
+            VIEWPORT,
+        );
+        let child = frames.lay_out("<p id=in>X</p>", SizeF::new(100.0, 60.0));
+        let child_frame = frames.child_frame(&child, PointF::new(0.0, 0.0));
+        let pre = paint::pre_paint_frame_tree(
+            &page,
+            &Default::default(),
+            &Default::default(),
+            &ChildFrames::from_iter([(frames.id("f"), child_frame)]),
+            1.0,
+            PointF::new(0.0, 0.0),
+            None,
+        );
+        let requests = ["f", "in"].map(|id| request(frames.id(id), IntersectionRoot::Implicit));
+        let found = frames.intersections(&page, &pre, &requests);
+        assert!(found[0].intersection.is_some(), "{visibility}");
+        assert_eq!(found[1].intersection.is_some(), intersects, "{visibility}");
+    }
+}
+
 /// An SVG element: a shape by its bounds with its stroke, a group by what
 /// is in it; cut to the `<svg>`'s viewport.
 #[test]

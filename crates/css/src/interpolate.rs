@@ -419,6 +419,7 @@ pub const fn style_group(id: LonghandId) -> StyleGroupMask {
         | Perspective
         | PerspectiveOrigin
         | AspectRatio
+        | ContentVisibility
         | ContainIntrinsicWidth
         | ContainIntrinsicHeight
         | Clip
@@ -2749,6 +2750,29 @@ fn visit(id: LonghandId, from: &ComputedStyle, to: &ComputedStyle, op: Op<'_>) -
                         false
                     }
                 },
+            }
+        }
+        // Steps, but its contents show all the way between (css-contain 2,
+        // "Animating and Interpolating content-visibility").
+        ContentVisibility => {
+            use computed_style::ContentVisibility::Visible;
+            let (a, b) = (from.rare.content_visibility, to.rare.content_visibility);
+            match op {
+                Op::Same => a == b,
+                Op::Interpolable => false,
+                Op::Write(progress, out) => {
+                    let value = if a == b || progress <= 0.0 {
+                        a
+                    } else if progress >= 1.0 {
+                        b
+                    } else {
+                        Visible
+                    };
+                    if out.rare.content_visibility != value {
+                        out.rare_mut().content_visibility = value;
+                    }
+                    false
+                }
             }
         }
         PerspectiveOrigin => field!(rare.perspective_origin),

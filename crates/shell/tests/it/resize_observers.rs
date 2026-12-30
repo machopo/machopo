@@ -484,3 +484,42 @@ onload = () => setTimeout(() => testRunner.reportHarnessResults(log.join(' / '))
         "first a:10 / second a:40,b:10 / error / first a:40"
     );
 }
+
+/// A target in contents that are skipped is told of its size, and of a
+/// change of it, once they show; the box that skips them is as ever.
+#[test]
+fn skipped_contents_wait() {
+    let url = page(
+        "skipped.html",
+        r#"<!DOCTYPE html>
+<style>div { width: 10px; height: 10px } .s { content-visibility: hidden }</style>
+<div id="a"><div id="in"></div></div><div id="b" class="s"><div id="late"></div></div>
+<script>
+const log = [];
+const el = id => document.getElementById(id);
+const observer = new ResizeObserver(entries => {
+  log.push(entries.map(e => `${e.target.id}:${e.contentRect.width}`).join(','));
+});
+for (const id of ['a', 'in', 'b', 'late']) observer.observe(el(id));
+const steps = [
+  () => { el('a').className = 's'; el('a').style.width = el('in').style.width = '20px'; },
+  () => log.push('still'),
+  () => { el('a').className = el('b').className = ''; },
+  () => {},
+];
+const next = () => requestAnimationFrame(() => {
+  if (steps.length) {
+    steps.shift()();
+    next();
+  } else {
+    testRunner.reportHarnessResults(log.join(' / '));
+  }
+});
+requestAnimationFrame(next);
+</script>"#,
+    );
+    assert_eq!(
+        report(&url),
+        "a:10,in:10,b:10 / a:20 / still / in:20,late:10"
+    );
+}

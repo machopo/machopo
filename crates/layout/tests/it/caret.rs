@@ -522,3 +522,62 @@ fn non_empty_editing_host_lays_out_once_and_restyles_incrementally() {
         "padding-bottom change on editing host should take the incremental restyle path"
     );
 }
+
+/// No caret goes into contents that are skipped: not by a point over them,
+/// not as a host's first place, and they have no line to move to.
+#[test]
+fn no_caret_in_skipped_contents() {
+    let mut page = Page::build(
+        "<style>html, body { margin: 0; font: 20px/1 Ahem } .s { content-visibility: hidden }</style>\
+         <div id=host contenteditable><div id=s class=s style='height: 20px'>ab<p id=in>cd</p></div>\
+         <p id=p>ef</p></div><div id=skips contenteditable class=s style='height: 20px'>gh</div>",
+    );
+    let view = page.lay_out().view;
+    let scroll = layout::ScrollOffsets::default();
+    let sticky = layout::StickyOffsets::default();
+    let geom = page
+        .tree
+        .geometry(&view, gfx::PointF::new(0.0, 0.0), &scroll, &sticky);
+    page.read(|cx, document| {
+        let text = |id| cx.node_id(cx.first_child(find(cx, document, id)).unwrap());
+        let host = find(cx, document, "host");
+        let (node, offset) = layout::first_caret_position(cx, &page.tree, &view, host);
+        // In the box itself, as in one that is empty, not in its text (as
+        // in Chrome).
+        let skipping = cx.node_id(find(cx, document, "s"));
+        assert_eq!((cx.node_id(node), offset), (skipping, 0));
+
+        let hit = geom.closest_position_for_point(
+            gfx::PointF::new(5.0, 5.0),
+            cx.node_id(host),
+            None,
+            &|_| false,
+        );
+        assert!(
+            matches!(hit, layout::CaretHit::Text { node, .. } if node == text("p")),
+            "{hit:?}"
+        );
+
+        let lines = |id: &str| {
+            geom.visual_lines(
+                Some(cx.node_id(find(cx, document, id))),
+                &layout::VisualLineQuery {
+                    include_node: &|_| true,
+                    is_atomic: &|_| false,
+                    atomic_ancestor: &|_| None,
+                    is_empty_caret_block: &|_| true,
+                },
+            )
+        };
+        let nodes: Vec<_> = lines("host")
+            .into_iter()
+            .flat_map(|line| line.items)
+            .filter_map(|item| match item {
+                layout::VisualLineItem::Text { node, .. } => Some(node),
+                layout::VisualLineItem::Atomic { .. } => None,
+            })
+            .collect();
+        assert_eq!(nodes, [text("p")]);
+        assert_eq!(lines("skips"), []);
+    });
+}

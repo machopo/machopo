@@ -131,7 +131,8 @@ fn has_focus_listeners<'gc>(cx: &ApiCx<'_, 'gc>, element: NodeRef<'gc>) -> bool 
 }
 
 /// Whether `element` is being rendered for focus: has a layout box (or SVG
-/// client rect) and isn't `visibility: hidden` (Blink's `IsFocusableStyle`).
+/// client rect), isn't `visibility: hidden` (Blink's `IsFocusableStyle`) and
+/// isn't in contents that are skipped.
 pub(crate) fn is_rendered_for_focus<'gc>(cx: &ApiCx<'_, 'gc>, element: NodeRef<'gc>) -> bool {
     let svg = cx
         .qualified_name(element)
@@ -142,6 +143,7 @@ pub(crate) fn is_rendered_for_focus<'gc>(cx: &ApiCx<'_, 'gc>, element: NodeRef<'
             && layout
                 .computed_style(cx, element)
                 .is_none_or(|style| style.is_visible())
+            && !crate::geometry::is_in_skipped_contents(cx, layout, element)
     })
     .unwrap_or(false)
 }

@@ -4,7 +4,7 @@
 
 use gfx::{PointF, RectF, SizeF};
 
-use crate::page::{Page, find, lay_out};
+use crate::page::{Page, find, has_fragment, lay_out};
 
 const AHEM: &str = "<style>body { margin: 0; font: 20px/1 Ahem }</style>";
 
@@ -656,4 +656,81 @@ fn container_query_top_layer_dialog_inside_container() {
             .all(|f| f.pseudo != Some(computed_style::PseudoId::Backdrop)),
         "`::backdrop` box must be removed when `@container` stops matching"
     );
+}
+
+/// `content-visibility: hidden`: the box is contained in every way, as if it
+/// had nothing in it, but what is in it is laid out, where it would show; an
+/// inline box and a table's cell don't take it. A table is contained in the
+/// ways one can be: what is in it, placed too.
+#[test]
+fn skipped_contents() {
+    let mut page = Page::build(&format!(
+        "{AHEM}<style>.s {{ content-visibility: hidden }}</style>\
+         <div id=a>XX<p id=in style='margin: 0'>XX</p>\
+         <div id=f style='position: fixed; top: 5px; width: 10px; height: 10px'></div></div>\
+         <div id=b class=s style='contain-intrinsic-size: 30px 40px'>XX</div>\
+         <div id=line>X<span id=c class=s style='display: inline-block; width: 10px; height: 30px'>X</span></div>\
+         <div>X<span class=s>X<b id=e>XX</b></span></div>\
+         <div style='display: table'><div id=d class=s style='display: table-cell'>XX</div></div>\
+         <div id=t class=s style='display: table; width: 60px; height: 50px'>XX\
+         <div id=g style='position: absolute; top: 1px; left: 2px; right: 3px'>X</div></div>"
+    ));
+    let laid = page.lay_out();
+    assert_eq!(laid.rect("a"), RectF::new(0.0, 0.0, 800.0, 40.0));
+    assert_eq!(laid.origin("f"), PointF::new(0.0, 5.0));
+    assert_eq!(laid.rect("b").size(), SizeF::new(800.0, 40.0));
+    // Without a baseline, its bottom edge is on the line's.
+    assert_eq!(laid.rect("c").height, 30.0);
+    assert_eq!(laid.rect("line").height, 34.0);
+    assert_eq!(laid.rect("d").size(), SizeF::new(40.0, 20.0));
+    let table = laid.rect("t");
+    assert_eq!(table.size(), SizeF::new(60.0, 50.0));
+    assert_eq!(laid.rect("g"), RectF::new(2.0, table.y + 1.0, 55.0, 20.0));
+
+    page.change(|cx, document| {
+        cx.set_attribute(find(cx, document, "a"), "class", "s");
+    });
+    let laid = page.lay_out();
+    assert_eq!(laid.rect("a").size(), SizeF::new(800.0, 0.0));
+    assert_eq!(laid.rect("in"), RectF::new(0.0, 20.0, 800.0, 20.0));
+    assert_eq!(laid.rect("b").y, 0.0);
+    page.change(|cx, document| {
+        cx.remove_attribute(find(cx, document, "a"), "class");
+    });
+    assert_eq!(page.lay_out().rect("a").height, 40.0);
+    // Without a box out of the flow in it, too.
+    page.change(|cx, document| {
+        cx.remove_attribute(find(cx, document, "b"), "class");
+    });
+    assert_eq!(page.lay_out().rect("b").height, 20.0);
+}
+
+/// An element in the top layer has no box while what it is in skips its
+/// contents, as if it were `display: none`: the page changes back and forth.
+#[test]
+fn the_top_layer_from_skipped_contents() {
+    let mut page = Page::build_with(
+        "<style>dialog { width: 100px; height: 40px }</style>\
+         <div id=a><p><dialog id=d open></dialog></p></div>\
+         <div id=b style='content-visibility: hidden'><dialog id=e open></dialog></div>\
+         <dialog id=f open style='content-visibility: hidden'></dialog>",
+        |cx, document| {
+            for id in ["d", "e", "f"] {
+                cx.add_to_top_layer(document, find(cx, document, id));
+            }
+        },
+    );
+    let shown = |page: &Page| {
+        let view = page.view();
+        ["d", "e", "f"].map(|id| has_fragment(&view, page.id(id)))
+    };
+    page.check();
+    assert_eq!(shown(&page), [true, false, true]);
+    for (a, d) in [("hidden", false), ("visible", true)] {
+        page.change(|cx, document| {
+            let style = format!("content-visibility: {a}");
+            cx.set_attribute(find(cx, document, "a"), "style", &style);
+        });
+        assert_eq!(shown(&page), [d, false, true], "{a}");
+    }
 }

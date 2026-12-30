@@ -963,6 +963,7 @@ fn rare_layout_equal(
         box_ordinal_group,
         line_clamp,
         contain,
+        content_visibility,
         container_type,
         container_name,
         specified_display_webkit_box,
@@ -1021,6 +1022,7 @@ fn rare_layout_equal(
         && *box_ordinal_group == new.box_ordinal_group
         && *line_clamp == new.line_clamp
         && *contain == new.contain
+        && *content_visibility == new.content_visibility
         && *container_type == new.container_type
         && *container_name == new.container_name
         && *specified_display_webkit_box == new.specified_display_webkit_box

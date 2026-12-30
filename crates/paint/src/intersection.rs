@@ -107,6 +107,9 @@ struct Found {
     boxes: Vec<(RectF, PropertyTreeState)>,
     /// The iframe whose child frame it is in; `None` in the main frame.
     frame: Option<NodeId>,
+    /// Whether it is in contents that are skipped (css-contain 2), the
+    /// iframe's too: it never intersects then, whatever the root.
+    skipped: bool,
     /// The roots asked for that are around it in the fragment tree.
     inside: Vec<NodeId>,
     /// As a root, from its first box: its rect (the padding box if it
@@ -148,6 +151,7 @@ pub fn intersections(
         roots: &roots,
         found: NodeIdHashMap::default(),
         around: Vec::new(),
+        skipped: false,
     };
     walk.fragment(layout_view, None);
     let mut mapper = Mapper::new(pre, document, viewport);
@@ -171,6 +175,8 @@ struct Walk<'a> {
     found: NodeIdHashMap<Found>,
     /// The roots asked for around the fragment being walked.
     around: Vec<NodeId>,
+    /// Whether that fragment is in contents that are skipped.
+    skipped: bool,
 }
 
 impl Walk<'_> {
@@ -178,9 +184,10 @@ impl Walk<'_> {
     /// it are those around that box (not itself: a root goes on `around`
     /// only after its own box is found).
     fn found(&mut self, node: NodeId, frame: Option<NodeId>) -> &mut Found {
-        let inside = &self.around;
+        let (inside, skipped) = (&self.around, self.skipped);
         self.found.entry(node).or_insert_with(|| Found {
             frame,
+            skipped,
             inside: inside.clone(),
             ..Found::default()
         })
@@ -216,6 +223,8 @@ impl Walk<'_> {
                 found.as_root = as_root;
             }
         }
+        let around_skipped = self.skipped;
+        self.skipped |= fragment.style.skips_contents();
         // An inline element's boxes, on its block's lines.
         for line in &fragment.lines {
             for b in &line.boxes {
@@ -251,6 +260,7 @@ impl Walk<'_> {
         if is_root {
             self.around.pop();
         }
+        self.skipped = around_skipped;
     }
 
     /// An SVG element in an `<svg>`'s content: a shape by its bounding box
@@ -471,7 +481,7 @@ impl<'a> Mapper<'a> {
         };
         let (target_rect, state) = self.target_rect(target);
         let target_in_viewport = self.to_viewport(target_rect, state.transform);
-        let intersection = root.and_then(|root| {
+        let intersection = root.filter(|_| !target.skipped).and_then(|root| {
             let clipped = self.clip(target_rect, state, &outside, &request.scroll_margin)?;
             inclusive_intersect(clipped, root)
         });
@@ -651,7 +661,8 @@ pub struct RemoteFrameGeometry {
     /// (empty when offscreen, clipped out, hidden, or unboxed).
     pub viewport_intersection: RectF,
     /// Whether the `<iframe>` has a non-empty layout box and
-    /// `visibility: visible`.
+    /// `visibility: visible`, and isn't in contents that are skipped nor
+    /// skips its own.
     pub visible: bool,
 }
 
@@ -675,7 +686,7 @@ pub fn remote_frame_geometries(
     };
     let wanted: NodeIdHashSet = owners.iter().copied().collect();
     let mut found: NodeIdHashMap<(RectF, PropertyTreeState, bool)> = NodeIdHashMap::default();
-    collect_remote_frame_boxes(layout_view, pre, &wanted, &mut found);
+    collect_remote_frame_boxes(layout_view, pre, &wanted, false, &mut found);
     let mapper = Mapper::new(pre, first, viewport);
     let root_clip = match parent_viewport_intersection {
         Some(parent_visible) => RectF::from_size(viewport).intersect(&parent_visible),
@@ -726,17 +737,22 @@ pub fn remote_frame_geometries(
 pub fn remote_frame_box(layout_view: &BoxFragment, pre: &PrePaint, owner: NodeId) -> Option<RectF> {
     let wanted: NodeIdHashSet = std::iter::once(owner).collect();
     let mut found: NodeIdHashMap<(RectF, PropertyTreeState, bool)> = NodeIdHashMap::default();
-    collect_remote_frame_boxes(layout_view, pre, &wanted, &mut found);
+    collect_remote_frame_boxes(layout_view, pre, &wanted, false, &mut found);
     let &(content_box, state, _) = found.get(&owner)?;
     Some(pre.trees.to_root()[state.transform.0].map_rect(content_box))
 }
 
+/// Where each of `wanted` has its content box in `fragment`, and whether it
+/// shows there: not in contents that are skipped (all in `fragment` are, if
+/// `skipped`), which the document an iframe shows is of the iframe.
 fn collect_remote_frame_boxes(
     fragment: &BoxFragment,
     pre: &PrePaint,
     wanted: &NodeIdHashSet,
+    skipped: bool,
     found: &mut NodeIdHashMap<(RectF, PropertyTreeState, bool)>,
 ) {
+    let skipped = skipped || fragment.style.skips_contents();
     if fragment.pseudo.is_none()
         && let Some(node) = fragment.node
         && wanted.contains(&node)
@@ -751,15 +767,15 @@ fn collect_remote_frame_boxes(
             (fragment.size.width - b.left - b.right - p.left - p.right).max(0.0),
             (fragment.size.height - b.top - b.bottom - p.top - p.bottom).max(0.0),
         );
-        let style_visible = fragment.style.visibility == Visibility::Visible;
+        let style_visible = fragment.style.visibility == Visibility::Visible && !skipped;
         found
             .entry(node)
             .or_insert((content_box, properties.contents, style_visible));
     }
     for child in &fragment.children {
-        collect_remote_frame_boxes(&child.fragment, pre, wanted, found);
+        collect_remote_frame_boxes(&child.fragment, pre, wanted, skipped, found);
     }
     if let Some(child) = pre.child_frame(fragment) {
-        collect_remote_frame_boxes(&child.layout_view, pre, wanted, found);
+        collect_remote_frame_boxes(&child.layout_view, pre, wanted, skipped, found);
     }
 }

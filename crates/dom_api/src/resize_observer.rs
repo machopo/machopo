@@ -147,7 +147,8 @@ pub struct ResizeObserverRound {
 /// date: each observer with an observation whose observed box's size
 /// isn't what it last reported, and deeper than `depth`, is called back
 /// with an entry for each, in its observations' order, the observers in
-/// the order they were made. As Blink's `ResizeObserver::
+/// the order they were made. One in contents that are skipped waits until
+/// they are shown (css-contain 2). As Blink's `ResizeObserver::
 /// DeliverObservations`: an observer's entries, and the sizes they
 /// report, are read from the layout as it is called (a callback before it
 /// that laid the document out changes them; none lays it out again).
@@ -167,6 +168,12 @@ pub fn gather_and_broadcast<H: ScriptHost>(
                     observation.observed_box,
                 );
                 if observation.last_reported == Some(size) {
+                    continue;
+                }
+                let skipped = cx.peek_layout(observation.target, |layout| {
+                    crate::geometry::is_in_skipped_contents(cx, layout, observation.target)
+                });
+                if skipped == Some(true) {
                     continue;
                 }
                 let target_depth = depth_of(cx, observation.target);

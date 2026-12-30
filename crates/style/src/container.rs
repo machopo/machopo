@@ -223,6 +223,7 @@ pub(crate) fn layout_affecting_diff(old: &ComputedStyle, new: &ComputedStyle) ->
         || old.rare.container_type != new.rare.container_type
         || old.rare.container_name != new.rare.container_name
         || old.rare.contain != new.rare.contain
+        || old.rare.content_visibility != new.rare.content_visibility
         || old.rare.contain_intrinsic_width != new.rare.contain_intrinsic_width
         || old.rare.contain_intrinsic_height != new.rare.contain_intrinsic_height
         || old.rare.aspect_ratio != new.rare.aspect_ratio

@@ -106,6 +106,18 @@ impl<'gc> Cx<'_, 'gc> {
         Some(host)
     }
 
+    /// Whether `element` is an outermost `<svg>`, a replaced element: one
+    /// whose parent isn't an SVG element, nor the root of a `<use>`'s copy.
+    pub fn is_svg_root(&self, element: NodeRef<'gc>) -> bool {
+        self.qualified_name(element)
+            .is_some_and(|name| name.is(names::SVG_NAMESPACE, names::local::SVG))
+            && !self
+                .parent(element)
+                .and_then(|parent| self.qualified_name(parent))
+                .is_some_and(|name| name.namespace() == names::SVG_NAMESPACE)
+            && self.use_tree_host(element).is_none()
+    }
+
     /// The root of `user`'s copy (a `<use>`'s), if it has one.
     pub fn use_copy(&self, user: NodeRef<'gc>) -> Option<NodeRef<'gc>> {
         let root = self.user_agent_shadow_root(user)?;

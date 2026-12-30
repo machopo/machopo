@@ -1978,7 +1978,8 @@ onload = () => testRunner.reportHarnessResults(run());
     assert_eq!(report(&url), expected.join(" / "), "the DOM");
 }
 
-/// `checkVisibility()`: each row is what Chrome 159 answers with no options,
+/// `checkVisibility()`: each row is what Chrome 159 (160 for the contents
+/// that are skipped) answers with no options,
 /// `checkOpacity`, `opacityProperty`, `checkVisibilityCSS`,
 /// `visibilityProperty` and `contentVisibilityAuto`.
 #[test]
@@ -2002,6 +2003,9 @@ fn check_visibility() {
 <svg><g id="group"></g></svg>
 <table><col id="col"><tr><td>x</td></tr></table>
 <input id="hidden-input" type="hidden">
+<div id="skips" style="content-visibility: hidden"><p id="skipped">x</p></div>
+<span id="inline" style="content-visibility: hidden"><b id="in-inline">x</b></span>
+<svg id="svg" style="content-visibility: hidden"><g id="in-svg"></g></svg>
 <script>
 onload = () => {
   const $ = id => document.getElementById(id);
@@ -2054,6 +2058,12 @@ onload = () => {
          group 111111\n\
          col 111111\n\
          hidden-input 000000\n\
+         skips 111111\n\
+         skipped 000000\n\
+         inline 111111\n\
+         in-inline 111111\n\
+         svg 111111\n\
+         in-svg 000000\n\
          in-iframe 000000\n\
          html 111111\n\
          head 000000\n\

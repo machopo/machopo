@@ -886,7 +886,8 @@ impl ScrollState {
     /// target's content box to show instead of its border box (a child
     /// frame's part of an iframe). Scripts' and fragments' scrolling isn't
     /// limited to what the user may scroll: `overflow: hidden` moves too.
-    /// Where the target then is in the viewport; `None` if it has no box.
+    /// Where the target then is in the viewport; `None` if it has no box, or
+    /// one in contents that are skipped.
     pub(crate) fn scroll_into_view(
         &mut self,
         view: &BoxFragment,
@@ -984,6 +985,10 @@ impl ScrollState {
                     ));
                 }
             }
+        } else if fragment.style.skips_contents() {
+            // Blink's `ShouldIgnoreNodeDueToDisplayLock`: nothing scrolls to
+            // what doesn't show.
+            return None;
         } else if let Some(rect) = in_lines(fragment, target) {
             rect
         } else {
@@ -1554,6 +1559,37 @@ mod tests {
             state.scroll_into_view(&view, ids["none"], None, center),
             None
         );
+    }
+
+    /// Nothing scrolls to what is in contents that are skipped, a block or
+    /// on a line, nor the scroll container that skips them; to the box that
+    /// skips them, the viewport does.
+    #[test]
+    fn skipped_contents_do_not_scroll_into_view() {
+        let (view, ids, size, _) = lay_out(
+            "<style>html, body { margin: 0 }</style><div style='height: 1000px'></div>
+             <div id=s style='content-visibility: hidden; overflow: auto; height: 50px'>
+               <div style='height: 200px'></div><div id=block>X<span id=inline>X</span></div>
+             </div><div style='height: 3000px'></div>",
+        );
+        let start = ScrollIntoViewParams {
+            block: ScrollAlignment::Start,
+            inline: ScrollAlignment::Nearest,
+            nearest_only: false,
+            behavior: ScrollBehaviorOption::Instant,
+        };
+        let mut state = laid_out(size, Default::default());
+        for id in ["block", "inline"] {
+            assert_eq!(state.scroll_into_view(&view, ids[id], None, start), None);
+        }
+        assert_eq!(state.viewport, PointF::new(0.0, 0.0));
+        assert_eq!(state.containers.get(&ids["s"]), None);
+        assert!(
+            state
+                .scroll_into_view(&view, ids["s"], None, start)
+                .is_some()
+        );
+        assert_eq!(state.viewport, PointF::new(0.0, 1000.0));
     }
 
     /// Inside a fixed box, the viewport doesn't scroll (the box moves with

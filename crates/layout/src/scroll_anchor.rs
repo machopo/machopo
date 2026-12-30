@@ -657,7 +657,10 @@ impl Search<'_> {
                     }
                     Examined::Constrain => {
                         self.found = Some((ScrollAnchorNode::Box(node), rect));
-                        self.content(child, place.offset, &place.contents);
+                        // Contents that are skipped don't show: the box itself.
+                        if !style.skips_contents() {
+                            self.content(child, place.offset, &place.contents);
+                        }
                         Some(true)
                     }
                 }

@@ -2232,7 +2232,13 @@ impl<V: WalkVisitor> Walker<'_, V> {
                 return Some(hit);
             }
         }
-        let children = stacking_children(root, around);
+        // Nothing in it is found if its contents are skipped: its border box.
+        let skips_contents = root.style.skips_contents();
+        let children = if skips_contents {
+            Vec::new()
+        } else {
+            stacking_children(root, around)
+        };
         let negative = children.partition_point(|&(level, ..)| level < 0);
         let node = root.node.or(around);
         for &(_, child, around) in children[negative..].iter().rev() {
@@ -2243,6 +2249,7 @@ impl<V: WalkVisitor> Walker<'_, V> {
         }
         let shows = !self.culled(root);
         if shows
+            && !skips_contents
             && let Some(hit) = self
                 .lines(root, true, around)
                 .or_else(|| self.floats(root, node))
@@ -2280,6 +2287,10 @@ impl<V: WalkVisitor> Walker<'_, V> {
     ) -> Option<HitTestResult> {
         // A stacked child isn't walked into, below.
         if !is_root && (fragment.floating || self.culled(fragment)) {
+            return None;
+        }
+        // An inline replaced element's, which is no stacking context.
+        if fragment.style.skips_contents() {
             return None;
         }
         let node = fragment.node.or(around);

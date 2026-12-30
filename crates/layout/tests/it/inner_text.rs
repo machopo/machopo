@@ -651,3 +651,48 @@ fn rendered_text_in_range_across_shadow_dom_and_slots() {
         assert_eq!(single_cell, "X");
     });
 }
+
+/// What is in contents that are skipped has no rendered text, nor has the
+/// element that skips them, which makes no line of its own either (Blink's);
+/// in a slot of a shadow tree too, for its host's children. An inline box
+/// skips nothing.
+#[test]
+fn skipped_contents_have_no_text() {
+    const SKIPS: &str = "style='content-visibility: hidden'";
+    let html = format!(
+        "<div id=t>a<div id=s {SKIPS}>b<p id=in>c</p></div>d<span {SKIPS}>e</span></div>\
+         <div id=v>a<svg {SKIPS}><text>b</text></svg>c</div>"
+    );
+    for (id, text) in [("t", "ade"), ("s", ""), ("in", ""), ("v", "ac")] {
+        assert_eq!(rendered_of(&html, id).as_deref(), Some(text), "{id}");
+    }
+    for (open, text) in [("", "abc"), ("open", "abc\n123\n4")] {
+        let html = format!("<div id=t><details {open}><summary>abc</summary>123<p>4</p></details>");
+        let text = text.replace("123\n4", "123\n\n4");
+        assert_eq!(rendered_of(&html, "t").as_deref(), Some(&*text), "{open}");
+        let details = html.replace("<div id=t><details", "<div><details id=t");
+        assert_eq!(rendered_of(&details, "t").as_deref(), Some(&*text));
+    }
+
+    let page = Page::new(&format!(
+        "<p id=a>one</p><div {SKIPS}><p id=b>two</p></div><p {SKIPS}>x</p>\
+         <svg {SKIPS}><text>y</text></svg><p id=c>three</p>"
+    ));
+    page.dom.read(|cx| {
+        let document = page.document.get(cx.gc);
+        let [a, b, c] = ["a", "b", "c"].map(|id| {
+            cx.first_child(find_by_id(cx, document, id).unwrap())
+                .unwrap()
+        });
+        for (start, end, text) in [
+            ((a, 1), (c, 2), "ne\n\nth"),
+            ((b, 0), (b, 3), ""),
+            ((b, 1), (c, 5), "three"),
+        ] {
+            let got = page
+                .tree
+                .rendered_text_in_range(cx, &page.token, start, end, true);
+            assert_eq!(got, text);
+        }
+    });
+}

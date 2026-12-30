@@ -209,6 +209,10 @@ fn a_boxs_text_is_all_the_text_in_it() {
             vec![r(20.0, 0.0, 20.0, 20.0)],
         ),
         (
+            "<p style='content-visibility: hidden; height: 20px'>X</p><p>X</p>",
+            vec![r(0.0, 20.0, 20.0, 20.0)],
+        ),
+        (
             "<p>X</p><p style='margin-left: 300px'>X</p>",
             vec![r(0.0, 0.0, 20.0, 20.0)],
         ),

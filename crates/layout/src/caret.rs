@@ -67,6 +67,9 @@ impl LaidOut {
             );
             element.keeps_newlines |= keeps_newlines(&fragment.style);
         }
+        if fragment.style.skips_contents() {
+            return;
+        }
         for line in &fragment.lines {
             for inline in &line.boxes {
                 if wanted.contains(&inline.node) && inline.pseudo.is_none() {
@@ -729,6 +732,9 @@ fn search_subtree(
             }
         }
         // Never descend into UA shadow children of form controls / replaced elements.
+        return;
+    }
+    if fragment.style.skips_contents() {
         return;
     }
 

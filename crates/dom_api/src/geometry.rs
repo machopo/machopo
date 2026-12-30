@@ -763,10 +763,11 @@ pub(crate) fn hit_at<'gc>(
 
 /// `checkVisibility(options)`: whether `this` has a box (Blink's
 /// `Element::checkVisibility`), its style up to date first but nothing laid
-/// out; what the options add is its own `visibility` and the `opacity` of
-/// everything it is in. The first name each has is from before the
-/// specification renamed it. Nothing skips its contents, so
-/// `contentVisibilityAuto` finds nothing.
+/// out, and isn't in contents that `content-visibility: hidden` skips; what
+/// the options add is its own `visibility` and the `opacity` of everything it
+/// is in. The first name each has is from before the specification renamed
+/// it. There is no `content-visibility: auto` for `contentVisibilityAuto`
+/// to find.
 pub(crate) fn check_visibility<'gc>(
     cx: &ApiCx<'_, 'gc>,
     this: NodeRef<'gc>,
@@ -786,7 +787,7 @@ pub(crate) fn check_visibility<'gc>(
                     || (own && style.display == Display::Contents)
                     || (own && needs_visible && !style.is_visible())
                     || (needs_opaque && style.opacity == 0.0)
-                    || (!own && hides_children(cx, at))
+                    || (!own && (hides_children(cx, at) || cx.skips_contents(at, &style)))
                 {
                     return false;
                 }
@@ -799,6 +800,21 @@ pub(crate) fn check_visibility<'gc>(
             }
         })
         .unwrap_or(false))
+}
+
+/// Whether `node` is in contents that are skipped (css-contain 2), by the
+/// styles `layout` has: not whether it skips its own (Blink's
+/// `DisplayLockUtilities::LockedAncestorPreventingPaint`).
+pub(crate) fn is_in_skipped_contents<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    layout: &dyn FrameLayout,
+    node: NodeRef<'gc>,
+) -> bool {
+    std::iter::successors(cx.flat_tree_parent(node), |at| cx.flat_tree_parent(*at)).any(|at| {
+        layout
+            .computed_style(cx, at)
+            .is_some_and(|style| cx.skips_contents(at, &style))
+    })
 }
 
 /// Whether `element` shows something else in place of its children, which

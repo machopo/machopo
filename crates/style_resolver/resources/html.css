@@ -401,6 +401,11 @@ details[open]::-internal-details-default-summary {
 /* The slot of the rest (HTML's rules; an inline style in Blink). */
 details::details-content {
   display: block;
+  content-visibility: hidden;
+}
+
+details[open]::details-content {
+  content-visibility: visible;
 }
 
 fieldset {

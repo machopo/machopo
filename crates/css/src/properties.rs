@@ -149,6 +149,7 @@ pub enum LonghandId {
     WebkitBoxOrdinalGroup,
     WebkitLineClamp,
     Contain,
+    ContentVisibility,
     ContainIntrinsicWidth,
     ContainIntrinsicHeight,
     ContainerType,
@@ -561,7 +562,7 @@ impl LonghandId {
     }
 
     /// Every longhand, in declaration order.
-    pub const ALL: [Self; 275] = [
+    pub const ALL: [Self; 276] = [
         Display,
         BoxSizing,
         Position,
@@ -657,6 +658,7 @@ impl LonghandId {
         WebkitBoxOrdinalGroup,
         WebkitLineClamp,
         Contain,
+        ContentVisibility,
         ContainIntrinsicWidth,
         ContainIntrinsicHeight,
         ContainerType,
@@ -958,6 +960,7 @@ impl LonghandId {
             "-webkit-box-ordinal-group" => WebkitBoxOrdinalGroup,
             "-webkit-line-clamp" => WebkitLineClamp,
             "contain" => Contain,
+            "content-visibility" => ContentVisibility,
             "contain-intrinsic-width" => ContainIntrinsicWidth,
             "contain-intrinsic-height" => ContainIntrinsicHeight,
             "container-type" => ContainerType,
@@ -1242,6 +1245,7 @@ impl LonghandId {
             WebkitBoxOrdinalGroup => "-webkit-box-ordinal-group",
             WebkitLineClamp => "-webkit-line-clamp",
             Contain => "contain",
+            ContentVisibility => "content-visibility",
             ContainIntrinsicWidth => "contain-intrinsic-width",
             ContainIntrinsicHeight => "contain-intrinsic-height",
             ContainerType => "container-type",
@@ -2140,6 +2144,13 @@ impl LonghandId {
             WebkitBoxFlex => Value::Number(parse_number(input)?),
             WebkitBoxOrdinalGroup => Value::Integer(parse_positive_integer(input)?),
             Contain => Value::Contain(parse_contain(input)?),
+            ContentVisibility => Value::ContentVisibility(parse_keyword(input, |k| {
+                Some(match_ignore_ascii_case! { k,
+                    "visible" => computed_style::ContentVisibility::Visible,
+                    "hidden" => computed_style::ContentVisibility::Hidden,
+                    _ => return None,
+                })
+            })?),
             ContainIntrinsicWidth | ContainIntrinsicHeight => parse_contain_intrinsic_size(input)?,
             ContainerType => Value::ContainerType(parse_container_type(input)?),
             ContainerName => Value::ContainerName(parse_container_name(input)?),
@@ -3105,6 +3116,13 @@ fn parse_container_name<'i>(
     Ok(computed_style::ContainerName::Names(names.into()))
 }
 
+pub(crate) fn content_visibility_name(value: computed_style::ContentVisibility) -> &'static str {
+    match value {
+        computed_style::ContentVisibility::Visible => "visible",
+        computed_style::ContentVisibility::Hidden => "hidden",
+    }
+}
+
 pub(crate) fn container_type_name(kind: computed_style::ContainerType) -> &'static str {
     match kind {
         computed_style::ContainerType::Normal => "normal",
@@ -3567,6 +3585,7 @@ pub enum Value {
     /// `-webkit-line-clamp`: `None` is `none`.
     LineClamp(Option<i32>),
     Contain(SpecifiedContain),
+    ContentVisibility(computed_style::ContentVisibility),
     ContainerType(computed_style::ContainerType),
     ContainerName(computed_style::ContainerName),
     /// `contain-intrinsic-*`: `false` is `none`, `true` is `auto none`.
@@ -3798,6 +3817,7 @@ impl Value {
             | Self::TextUnderlinePosition(_)
             | Self::TextDecorationSkipInk(_)
             | Self::Isolation(_)
+            | Self::ContentVisibility(_)
             | Self::Opacity(_)
             | Self::Overflow(_)
             | Self::Scale(_)
@@ -5961,6 +5981,11 @@ pub fn apply(
             style.rare_mut().line_clamp = v.map(i32::unsigned_abs)
         }
         (Contain, Value::Contain(v)) => style.rare_mut().contain = v.compute(),
+        (ContentVisibility, Value::ContentVisibility(v)) => {
+            if style.rare.content_visibility != v {
+                style.rare_mut().content_visibility = v;
+            }
+        }
         (ContainerType, Value::ContainerType(v)) => {
             if style.rare.container_type != v {
                 style.rare_mut().container_type = v;
@@ -6640,6 +6665,11 @@ fn copy(id: LonghandId, from: &ComputedStyle, to: &mut ComputedStyle) {
         WebkitBoxOrdinalGroup => to.rare_mut().box_ordinal_group = from.rare.box_ordinal_group,
         WebkitLineClamp => to.rare_mut().line_clamp = from.rare.line_clamp,
         Contain => to.rare_mut().contain = from.rare.contain,
+        ContentVisibility => {
+            if to.rare.content_visibility != from.rare.content_visibility {
+                to.rare_mut().content_visibility = from.rare.content_visibility;
+            }
+        }
         ContainerType => {
             if to.rare.container_type != from.rare.container_type {
                 to.rare_mut().container_type = from.rare.container_type;

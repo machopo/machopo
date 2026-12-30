@@ -126,7 +126,7 @@ impl Painter<'_> {
     /// far as it is in `area`: its lines', and its children's, stacked or
     /// not (Blink walks its fragments, not its paint layers). A box with
     /// lines leaves out the out-of-flow boxes laid out against it, which
-    /// aren't on them.
+    /// aren't on them; one that skips its contents, all.
     fn mask_box(
         &mut self,
         fragment: &BoxFragment,
@@ -134,7 +134,7 @@ impl Painter<'_> {
         area: RectF,
         mask: &mut Vec<(PaintOp, RectF)>,
     ) {
-        if fragment.hidden {
+        if fragment.hidden || fragment.style.skips_contents() {
             return;
         }
         for line in fragment.lines.iter().filter(|line| !line.hidden) {

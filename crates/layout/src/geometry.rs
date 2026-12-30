@@ -1574,6 +1574,10 @@ impl<'a> Geometry<'a> {
             return;
         }
 
+        if fragment.style.skips_contents() {
+            return;
+        }
+
         let before_len = out.len();
         let mut handled_atomics = Vec::new();
         let mut first_line_in_block = true;

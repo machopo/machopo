@@ -868,6 +868,9 @@ fn longhand_to_css(style: &ComputedStyle, id: LonghandId, dest: &mut String) {
         WebkitBoxFlex => write_number(dest, style.rare.box_flex.into()),
         WebkitBoxOrdinalGroup => dest.push_str(&style.rare.box_ordinal_group.to_string()),
         Contain => crate::properties::contain_to_css(style.rare.contain, true, dest),
+        ContentVisibility => dest.push_str(crate::properties::content_visibility_name(
+            style.rare.content_visibility,
+        )),
         ContainerType => dest.push_str(crate::properties::container_type_name(
             style.rare.container_type,
         )),

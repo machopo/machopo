@@ -27,6 +27,7 @@ fn animation_types() {
         ("-webkit-box-flex", AnimationType::Discrete),
         ("-webkit-line-clamp", AnimationType::Discrete),
         ("contain", AnimationType::NotAnimatable),
+        ("content-visibility", AnimationType::Discrete),
         ("clip", AnimationType::ByComputedValue),
         ("clip-path", AnimationType::ByComputedValue),
         ("clip-rule", AnimationType::Discrete),

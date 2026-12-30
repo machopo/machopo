@@ -2816,6 +2816,14 @@ impl Painter<'_> {
     /// isn't culled, and of the stacking contexts and positioned boxes in
     /// it, each judged on its own.
     fn stacking_context_items(&mut self, root: &Arc<BoxFragment>) {
+        // Its own background, border and outline, and none of its contents
+        // (Blink's `ChildPaintBlockedByDisplayLock`).
+        if root.style.skips_contents() {
+            self.background(root);
+            self.text(root, true);
+            self.outlines(root, true);
+            return;
+        }
         let children = stacking_children(root, None);
         let negative = children.partition_point(|&(level, ..)| level < 0);
         let shows = self.background(root);
@@ -3513,6 +3521,11 @@ impl Painter<'_> {
             painted.text = relative(start.items, end.items, from.items);
             painted.text_hits = relative(start.hits, end.hits, from.hits);
             painted.line_ends = line_ends;
+            if fragment.style.skips_contents() {
+                #[cfg(debug_assertions)]
+                self.ink_check.restore(outer);
+                return;
+            }
             // The caret after it all, painted anew each time: taking the
             // box's items from the last paint leaves it out.
             self.scope = ItemScope::of(fragment);
@@ -3550,7 +3563,8 @@ impl Painter<'_> {
     /// A box's own line-phase items: a replaced element's image, in tree
     /// order with the lines (Appendix E step 7.1), then the lines `lines`
     /// paints, those it painted last time as `before` says taken from then
-    /// (`Self::lines`). Where each line ended, if it skipped any.
+    /// (`Self::lines`). Where each line ended, if it skipped any. Nothing of
+    /// a box that skips its contents, which a replaced element's are too.
     fn contents(
         &mut self,
         fragment: &BoxFragment,
@@ -3558,6 +3572,9 @@ impl Painter<'_> {
         lines: LineCull,
         before: Option<&LinesBefore>,
     ) -> Option<Box<LineEnds>> {
+        if fragment.style.skips_contents() {
+            return None;
+        }
         let start = self.start();
         self.scope = ItemScope::of(fragment);
         let visible = fragment.style.is_visible();
@@ -4017,6 +4034,7 @@ impl Painter<'_> {
         if !is_root && (fragment.stacked || fragment.floating) {
             return;
         }
+        let skips_contents = fragment.style.skips_contents();
         if fragment.role != BoxRole::LayoutView {
             let painted = &self.cache.boxes[&Arc::as_ptr(fragment)];
             if painted.culled {
@@ -4042,7 +4060,7 @@ impl Painter<'_> {
             );
             let (origin, state) = (properties.offset, properties.contents);
             let painted = fragment.lines.iter().enumerate();
-            for (index, line) in painted.filter(|(_, line)| lines.paints(line)) {
+            for (index, line) in painted.filter(|(_, line)| !skips_contents && lines.paints(line)) {
                 #[cfg(debug_assertions)]
                 let outer_line = self.ink_check.own_line(self.pre, &properties, line);
                 for (at, part) in line_parts(line).into_iter().enumerate() {
@@ -4060,7 +4078,7 @@ impl Painter<'_> {
             #[cfg(debug_assertions)]
             self.ink_check.restore(outer);
         }
-        if children_on_lines(fragment) || paints_children_whole(fragment) {
+        if skips_contents || children_on_lines(fragment) || paints_children_whole(fragment) {
             return;
         }
         for child in &fragment.children {

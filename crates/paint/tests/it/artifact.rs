@@ -1109,6 +1109,131 @@ fn text(id: &str) -> (DisplayItemKind, String) {
     (DisplayItemKind::Text, id.into())
 }
 
+fn outline(id: &str) -> (DisplayItemKind, String) {
+    (DisplayItemKind::Outline, id.into())
+}
+
+/// A box that skips its contents shows its background and its outline, and
+/// nothing in it: no box, text or outline, no float, no stacking context
+/// under it or over it, no inline box.
+#[test]
+fn skipped_contents_are_not_painted() {
+    const STYLE: &str = "<style>div, p, span { background-color: red; outline: 1px solid }</style>";
+    let html = |visibility: &str| {
+        format!(
+            "{STYLE}<div id=a style='height: 100px; content-visibility: {visibility}'>\
+             <p id=block>X</p><p id=float style='float: left'>X</p>\
+             <p id=over style='position: relative; z-index: 1'>X</p>\
+             <p id=under style='position: relative; z-index: -1'>X</p>\
+             <div style='display: flex'><p id=item>X</p></div></div>\
+             <div id=b style='height: 20px; content-visibility: {visibility}'>\
+             X<span id=inline>X</span><span id=atomic style='display: inline-block'>X</span></div>"
+        )
+    };
+    let mut shown = painted(&html("visible"));
+    shown.retain(|(_, id)| !["a", "b"].contains(&id.as_str()));
+    let mut ids: Vec<&str> = shown.iter().map(|(_, id)| id.as_str()).collect();
+    ids.sort_unstable();
+    ids.dedup();
+    assert_eq!(
+        ids,
+        [
+            "atomic", "block", "float", "inline", "item", "over", "under"
+        ]
+    );
+    assert_eq!(
+        painted(&html("hidden")),
+        [background("a"), outline("a"), background("b"), outline("b")]
+    );
+}
+
+/// What a replaced element that skips its contents shows is among them: its
+/// image, its drawing, a video's controls. Its background shows, though an
+/// inline one is no stacking context.
+#[test]
+fn a_replaced_elements_skipped_contents_are_not_painted() {
+    let loaded = image(2, 2);
+    for (html, kind) in [
+        ("<img id=a src='a.png'>", DisplayItemKind::Image),
+        (
+            "<svg id=a><rect id=r width='10' height='10'/></svg>",
+            DisplayItemKind::SvgShape,
+        ),
+        ("<video id=a controls></video>", DisplayItemKind::Text),
+    ] {
+        for display in ["inline", "block"] {
+            for (visibility, shows) in [("visible", true), ("hidden", false)] {
+                let html = format!(
+                    "<style>#a {{ display: {display}; width: 300px; height: 150px;
+                     background-color: red; content-visibility: {visibility} }}</style>{html}"
+                );
+                let mut page = Page::with_images(&html, &loaded);
+                page.change(crate::page::ensure_shadow_trees);
+                let view = page.lay_out(VIEWPORT);
+                let artifact = paint::paint(
+                    &view,
+                    &paint::pre_paint(&view, &Default::default(), 1.0),
+                    layout::document_size(&view),
+                    &(),
+                    &mut Default::default(),
+                );
+                let kinds: Vec<_> = artifact.items.iter().map(|item| item.kind).collect();
+                let what = format!("{html}: {kinds:?}");
+                assert!(
+                    kinds.contains(&DisplayItemKind::BoxDecorationBackground),
+                    "{what}"
+                );
+                if shows {
+                    assert!(kinds.contains(&kind), "{what}");
+                } else {
+                    assert_eq!(kinds.len(), 1, "{what}");
+                }
+            }
+        }
+    }
+}
+
+/// Nor is the caret of an editable element whose contents are skipped.
+#[test]
+fn a_caret_in_skipped_contents_is_not_painted() {
+    struct Caret(paint::Caret);
+    impl paint::PaintImages for Caret {
+        fn caret(&self) -> Option<paint::Caret> {
+            Some(self.0)
+        }
+    }
+    for (visibility, carets) in [("visible", 1), ("hidden", 0)] {
+        let mut page = Page::new(&format!(
+            "<div id=e contenteditable style='height: 20px; content-visibility: {visibility}'></div>"
+        ));
+        let view = page.lay_out(VIEWPORT);
+        let e = page.id("e");
+        let caret = Caret(paint::Caret {
+            at: paint::CaretPosition::Empty {
+                element: e,
+                ascent: 16.0,
+                descent: 4.0,
+                line_height: 20.0,
+                color: None,
+                allow_lines: false,
+            },
+            block: e,
+        });
+        let artifact = paint::paint(
+            &view,
+            &paint::pre_paint(&view, &Default::default(), 1.0),
+            layout::document_size(&view),
+            &caret,
+            &mut Default::default(),
+        );
+        let painted = artifact
+            .items
+            .iter()
+            .filter(|item| item.kind == DisplayItemKind::Caret);
+        assert_eq!(painted.count(), carets, "{visibility}");
+    }
+}
+
 /// A video's controls paint in its place in the line phase, after its own
 /// background and before what comes after it.
 #[test]

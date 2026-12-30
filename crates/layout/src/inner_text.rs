@@ -14,7 +14,7 @@ use dom::names::{self, NameId, QualifiedName, local};
 use dom::{Cx, FlatBoundary, LocalToken, NodeKind, NodeRef};
 
 use crate::inline::{InlineItem, collapsed_visible_text};
-use crate::tree_builder::{contents_is_none, is_svg_root};
+use crate::tree_builder::contents_is_none;
 use crate::{BoxTree, NodeIdHashSet};
 
 /// An item produced by HTML § 3.2.6.1's rendered text collection steps.
@@ -42,7 +42,9 @@ impl BoxTree {
         if !is_being_rendered(cx, token, element) {
             return None;
         }
-        if is_non_traversing_replaced_html(cx, element) {
+        if is_non_traversing_replaced_html(cx, element)
+            || shows_no_contents(cx, token, element, None)
+        {
             return Some(String::new());
         }
         let mut items = Vec::new();
@@ -56,11 +58,7 @@ impl BoxTree {
         {
             collect_unboxed_children(cx, token, element, &mut items);
         } else {
-            let mut child = cx.first_child(element);
-            while let Some(node) = child {
-                self.collect_node(cx, token, node, &mut items);
-                child = cx.next_sibling(node);
-            }
+            self.collect_children(cx, token, element, &mut items);
         }
         Some(finalize_items(items))
     }
@@ -249,9 +247,10 @@ impl BoxTree {
         if is_svg_element(cx, element) {
             if !in_hidden
                 && state.started
-                && is_svg_root(cx, element)
+                && cx.is_svg_root(element)
                 && !cx.is_inert(element)
                 && let Some(style) = cx.computed_style(element, token)
+                && !cx.skips_contents(element, style)
                 && (!state.skip_user_select_none
                     || cx.editing_host_of(element).is_some()
                     || style.rare_inherited.user_select != UserSelect::None)
@@ -283,7 +282,9 @@ impl BoxTree {
             return;
         }
 
-        let child_hidden = hidden_here || is_non_traversing_replaced_html(cx, element);
+        let child_hidden = hidden_here
+            || is_non_traversing_replaced_html(cx, element)
+            || style.is_some_and(|s| cx.skips_contents(element, s));
         let mut child_items = Vec::new();
         self.collect_children_in_range(cx, token, element, child_hidden, state, &mut child_items);
 
@@ -343,6 +344,29 @@ impl BoxTree {
         }
     }
 
+    /// [`Self::collect_node`] of `element`'s children, but those that go to a
+    /// slot whose contents are skipped (a closed `<details>`').
+    fn collect_children<'gc>(
+        &self,
+        cx: &Cx<'_, 'gc>,
+        token: &LocalToken,
+        element: NodeRef<'gc>,
+        out: &mut Vec<Item>,
+    ) {
+        let host = cx.is_shadow_host(element);
+        let mut child = cx.first_child(element);
+        while let Some(node) = child {
+            if !(host
+                && cx
+                    .flat_tree_parent(node)
+                    .is_some_and(|slot| shows_no_contents(cx, token, slot, Some(element))))
+            {
+                self.collect_node(cx, token, node, out);
+            }
+            child = cx.next_sibling(node);
+        }
+    }
+
     /// Runs HTML § 3.2.6.1's rendered text collection steps for `node` and
     /// appends the resulting items to `out`.
     fn collect_node<'gc>(
@@ -381,11 +405,20 @@ impl BoxTree {
         element: NodeRef<'gc>,
         out: &mut Vec<Item>,
     ) {
+        // One whose contents are skipped counts for nothing, not even for the
+        // line breaks around it (Blink's `ProcessNode`).
+        if cx
+            .computed_style(element, token)
+            .is_some_and(|style| cx.skips_contents(element, style))
+        {
+            return;
+        }
+
         // Outermost `<svg>`: rendered text comes from captured `SvgSource`
         // `<text>` elements rather than raw light-DOM text inside `<defs>` or
         // non-rendered elements such as `<stop>`.
         if is_svg_element(cx, element) {
-            if is_svg_root(cx, element) {
+            if cx.is_svg_root(element) {
                 self.collect_svg_root(cx, token, element, out);
             }
             return;
@@ -424,11 +457,7 @@ impl BoxTree {
         if is_html(cx, element, local::SELECT) {
             self.collect_select_descendants(cx, token, element, false, &mut child_items);
         } else if !is_non_traversing_replaced_html(cx, element) {
-            let mut child = cx.first_child(element);
-            while let Some(node) = child {
-                self.collect_node(cx, token, node, &mut child_items);
-                child = cx.next_sibling(node);
-            }
+            self.collect_children(cx, token, element, &mut child_items);
         }
 
         // Step 2: if computed `visibility` is not `visible`, return child items
@@ -784,6 +813,23 @@ fn finalize_items(items: Vec<Item>) -> String {
     out
 }
 
+/// Whether the contents of `element`, being rendered, aren't shown: they are
+/// skipped (css-contain 2), its own or those of what it is in below `within`
+/// (of anything it is in: none).
+fn shows_no_contents<'gc>(
+    cx: &Cx<'_, 'gc>,
+    token: &LocalToken,
+    element: NodeRef<'gc>,
+    within: Option<NodeRef<'gc>>,
+) -> bool {
+    std::iter::successors(Some(element), |node| cx.flat_tree_parent(*node))
+        .take_while(|node| within.is_none_or(|within| !NodeRef::ptr_eq(*node, within)))
+        .any(|node| {
+            cx.computed_style(node, token)
+                .is_some_and(|style| cx.skips_contents(node, style))
+        })
+}
+
 /// Whether `element` is "being rendered" per HTML § 3.2.6.1 (step 1).
 fn is_being_rendered<'gc>(cx: &Cx<'_, 'gc>, token: &LocalToken, element: NodeRef<'gc>) -> bool {
     if !cx.is_connected(element) {
@@ -927,7 +973,10 @@ fn ancestors_rendered_for_selection<'gc>(
                 if is_display_none(cx, cur, style) {
                     return false;
                 }
-                if is_non_traversing_replaced_html(cx, cur) || is_svg_element(cx, cur) {
+                if is_non_traversing_replaced_html(cx, cur)
+                    || is_svg_element(cx, cur)
+                    || cx.skips_contents(cur, style)
+                {
                     return false;
                 }
                 cur = match cx.flat_tree_parent(cur) {

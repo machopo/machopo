@@ -634,9 +634,9 @@ impl ContainIntrinsicSize {
     }
 
     /// The fallback explicit intrinsic inner size in pixels, or `None`.
-    /// Because machopo does not implement `content-visibility` (elements never
-    /// skip their contents), CSS Sizing 4 §5.2 always resolves `auto <length>`
-    /// and `auto none` to this fallback.
+    /// machopo remembers no last size of a box that skips its contents, so
+    /// `auto <length>` and `auto none` (CSS Sizing 4 §5.2) are always this
+    /// fallback.
     pub fn length(self) -> Option<f32> {
         match self {
             Self::None | Self::AutoNone => None,
@@ -1882,6 +1882,16 @@ impl Contain {
     pub const fn union(self, other: Self) -> Self {
         Self(self.0 | other.0)
     }
+}
+
+/// `content-visibility` (css-contain 2; Blink's `EContentVisibility`): whether
+/// a box's contents show. `auto` isn't parsed: nothing finds out what is
+/// relevant to the user.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ContentVisibility {
+    #[default]
+    Visible,
+    Hidden,
 }
 
 /// `container-type` (css-conditional 5; Blink's `EContainerType`): whether an
@@ -4018,6 +4028,7 @@ pub struct RareNonInherited {
     /// `-webkit-line-clamp`: `None` is `none`, else at least 1.
     pub line_clamp: Option<u32>,
     pub contain: Contain,
+    pub content_visibility: ContentVisibility,
     /// `container-type` (css-conditional 5).
     pub container_type: ContainerType,
     /// `container-name` (css-conditional 5).
@@ -4711,6 +4722,7 @@ impl ComputedStyle {
                 box_ordinal_group: 1,
                 line_clamp: None,
                 contain: Contain::NONE,
+                content_visibility: ContentVisibility::Visible,
                 container_type: ContainerType::Normal,
                 container_name: ContainerName::None,
                 clip: None,
@@ -5001,6 +5013,7 @@ impl ComputedStyle {
                         box_ordinal_group: 1,
                         line_clamp: None,
                         contain: Contain::NONE,
+                        content_visibility: ContentVisibility::Visible,
                         container_type: ContainerType::Normal,
                         container_name: ContainerName::None,
                         clip: None,
@@ -5230,13 +5243,54 @@ impl ComputedStyle {
     }
 
     /// Effective containment combining the `contain` property with any
-    /// implicit containment required by `container-type` (Blink's
-    /// `EffectiveContainment`). Does not alter the computed `contain` value.
+    /// implicit containment required by `container-type` and
+    /// `content-visibility` (Blink's `EffectiveContainment`). Does not alter
+    /// the computed `contain` value.
     #[inline]
     pub fn effective_contain(&self) -> Contain {
-        self.rare
+        let contain = self
+            .rare
             .contain
-            .union(self.rare.container_type.implied_contain())
+            .union(self.rare.container_type.implied_contain());
+        match (self.rare.content_visibility, self.display) {
+            (ContentVisibility::Visible, _) => contain,
+            // Style containment would be a non-atomic inline box's too, which
+            // skips nothing; the others need a box of its own.
+            (ContentVisibility::Hidden, Display::Inline) => contain
+                .union(Contain::SIZE)
+                .union(Contain::LAYOUT)
+                .union(Contain::PAINT),
+            // A table's as well, though it skips nothing (as in Blink): what
+            // containment can apply to it, does.
+            (ContentVisibility::Hidden, _) => contain.union(Contain::STRICT),
+        }
+    }
+
+    /// Whether a box in this style skips its contents (css-contain 2; Blink's
+    /// `DisplayLockContext`): laid out in it but not painted, hit, focused or
+    /// selected. `content-visibility: hidden` does on what size containment
+    /// can apply to: no table, nor a part of one but its caption. An
+    /// `inline` one does if it has a box of its own, a replaced element's; a
+    /// non-atomic inline box, which the style can't tell from it, doesn't.
+    #[inline]
+    pub fn skips_contents(&self) -> bool {
+        self.rare.content_visibility == ContentVisibility::Hidden
+            && !matches!(
+                self.display,
+                Display::None
+                    | Display::Contents
+                    | Display::InlineTable
+                    | Display::Table(
+                        TableDisplay::Table
+                            | TableDisplay::Row
+                            | TableDisplay::RowGroup
+                            | TableDisplay::HeaderGroup
+                            | TableDisplay::FooterGroup
+                            | TableDisplay::Column
+                            | TableDisplay::ColumnGroup
+                            | TableDisplay::Cell
+                    )
+            )
     }
 
     /// Whether layout or paint containment applies to its box, if it has
@@ -5777,6 +5831,66 @@ impl Default for ComputedStyle {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `content-visibility: hidden` skips the contents of a box that size
+    /// containment can apply to. It contains any in every way, but for the
+    /// style of an `inline` one, which would need no box of its own.
+    #[test]
+    fn what_skips_its_contents() {
+        let hidden = |display| {
+            let mut style = ComputedStyle::initial();
+            style.display = display;
+            style.rare_mut().content_visibility = ContentVisibility::Hidden;
+            style
+        };
+        for display in [
+            Display::Block,
+            Display::FlowRoot,
+            Display::ListItem,
+            Display::Flex,
+            Display::Grid,
+            Display::InlineBlock,
+            Display::Table(TableDisplay::Caption),
+        ] {
+            let style = hidden(display);
+            assert!(style.skips_contents(), "{display:?}");
+            assert_eq!(style.effective_contain(), Contain::STRICT, "{display:?}");
+            assert!(style.is_stacking_context(), "{display:?}");
+        }
+        for display in [
+            Display::None,
+            Display::Contents,
+            Display::InlineTable,
+            Display::Table(TableDisplay::Table),
+            Display::Table(TableDisplay::RowGroup),
+            Display::Table(TableDisplay::HeaderGroup),
+            Display::Table(TableDisplay::FooterGroup),
+            Display::Table(TableDisplay::Row),
+            Display::Table(TableDisplay::Cell),
+            Display::Table(TableDisplay::ColumnGroup),
+            Display::Table(TableDisplay::Column),
+        ] {
+            let style = hidden(display);
+            assert!(!style.skips_contents(), "{display:?}");
+            assert_eq!(style.effective_contain(), Contain::STRICT, "{display:?}");
+        }
+        let inline = hidden(Display::Inline);
+        assert!(inline.skips_contents());
+        for (contain, contains) in [
+            (Contain::SIZE, true),
+            (Contain::LAYOUT, true),
+            (Contain::PAINT, true),
+            (Contain::STYLE, false),
+        ] {
+            assert_eq!(inline.effective_contain().contains(contain), contains);
+        }
+        assert!(!inline.is_stacking_context());
+        let mut contained = hidden(Display::Block);
+        contained.rare_mut().content_visibility = ContentVisibility::Visible;
+        contained.rare_mut().contain = Contain::PAINT;
+        assert!(!contained.skips_contents());
+        assert_eq!(contained.effective_contain(), Contain::PAINT);
+    }
 
     /// A length-percentage resolved is in the range a computed length is:
     /// a percentage of a big basis, or a big sum, saturates.

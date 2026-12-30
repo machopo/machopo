@@ -1340,6 +1340,8 @@ fn other_values_read_back_in_canonical_form() {
         ("clip-path", "url(#c)", "url(\"#c\")"),
         ("clip-rule", "EVENODD", "evenodd"),
         ("contain", "Strict", "strict"),
+        ("content-visibility", "HIDDEN", "hidden"),
+        ("content-visibility", "visible", "visible"),
         ("contain", "content", "content"),
         ("contain", "paint size", "size paint"),
         ("contain", "paint layout style", "layout style paint"),
@@ -1498,6 +1500,8 @@ fn invalid_values_are_not_set() {
         ("-webkit-box-ordinal-group", "1.5"),
         ("-webkit-line-clamp", "0"),
         ("contain", "size inline-size"),
+        // Nothing finds out what is relevant to the user yet.
+        ("content-visibility", "auto"),
         ("clip", "rect(1px, 2px 3px, 4px)"),
         ("clip", "rect(10%, auto, auto, auto)"),
         ("clip", "rect(1px, 2px, 3px)"),

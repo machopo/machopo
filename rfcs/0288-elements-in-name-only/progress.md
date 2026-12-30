@@ -7,7 +7,7 @@
 | 步驟 | 狀態 | 完成日期 |
 | --- | --- | --- |
 | 1a. `<details>` 和 `<summary>`：元素、開關、`name`、`::details-content` | ✅ | 2026-12-31 |
-| 1b. `content-visibility: hidden`，收合的內容藏起來 | ⬜ | |
+| 1b. `content-visibility: hidden`，收合的內容藏起來 | ✅ | 2026-12-31 |
 | 1c. `hidden=until-found`、`beforematch`，跳到收合的內容 | ⬜ | |
 | 1d. WPT 的清單、情境、`about:demo`，整段的檢查 | ⬜ | |
 | 2. `<fieldset>` 和 `<legend>` | ⬜ | |
@@ -22,6 +22,11 @@
 | 1a：`open`、`name`、`toggle`、點擊、鍵盤、focus | `cargo test -p dom_js --test it details::` |
 | 1a：summary 的標記、`::details-content` 的規則 | `cargo test -p style --test it parts::`；`cargo test -p style_resolver --test it details` |
 | 1a：`getComputedStyle(x, "::details-content")` | `cargo test -p dom_api --test it computed_style::`；`cargo test -p shell --test it details::` |
+| 1b：哪些盒子藏內容、有哪些 containment，值和動畫 | `cargo test -p computed_style what_skips`；`cargo test -p dom --test it style::`；`cargo test -p style_resolver --test it`；`cargo test -p animation --test it transitions::` |
+| 1b：大小、top layer、`innerText`、游標、scroll anchor | `cargo test -p layout --test it` |
+| 1b：不畫、點不到、不相交 | `cargo test -p paint --test it` |
+| 1b：收合的 `<details>` 裡 focus、選取、`checkVisibility()`、`ResizeObserver`、延遲載入的圖 | `cargo test -p shell --test it`（`details::`、`geometry::`、`resize_observers::`、`lazy_images::`） |
+| 1b：捲不到藏著的元素 | `cargo test -p renderer --lib scroll::` |
 
 ## 做過的檢查
 
@@ -52,3 +57,27 @@
 改完之後 43 條都抓到。
 
 **找到的 bug**：`<details open>` 在沒有 window 的 document 裡（`DOMParser`、`createHTMLDocument`、`<template>`）不發 `toggle`；parser 建那些 document 時還不知道它們的 window。改成 parse 之前就設好。
+
+### 1b（2026-12-31，同一台）
+
+**WPT**（和 1a 比）：
+
+| 目錄 | 1a | 1b |
+| --- | --- | --- |
+| `css/css-contain/content-visibility` | 130/239 | 196/239 |
+| `html/semantics/interactive-elements/the-details-element` 和 `html/rendering/the-details-element` | 45/53 | 46/53 |
+| `html/semantics/interactive-elements/the-summary-element` | 6/7 | 6/7 |
+
+- `content-visibility` 剩的 43 個：大多要 `auto`（B9）或 anchor positioning。其他的是 multicol（`-003`）、`scrollWidth` 不算裡面的 margin（`-090`）、`caretRangeFromPoint()` 在 `<html>` 上（`-080`）、SVG 的 `checkIntersection()` 那一組、`<input type=image>`，和藏著的內容裡的動畫要停住（`animation-display-lock`；`docs/limitations.md`）。
+- 1a 列的 `details-focus-steps.html`、`details-add-summary.html` 過了。`details-toggle-source.html` 反而少一項：它點的是 `<details>` 的正中央再往上半個高度，測試的字型讓那一行高 19px，中心取整數之後剛好落在它上面半個 px。1a 時內容還露著，高度是兩行才點得到。Chrome 的字型是 18px，沒有這個零頭。
+- 清單裡原本有的測試（和樣式、排版、focus、選取、observer 有關的 3563 個）：6 個變好，已更新預期；其他和預期不同的，拿 1a 的版本跑了同樣的檔案，結果一模一樣。
+- 幾個規範沒寫清楚的，用 Chrome 160 問過再照做：`checkVisibility()` 對 inline、表格的 caption 和 cell、SVG；`<table>` 不藏內容但仍有 layout 和 paint containment；雙擊選字跨過藏著的 `inline-block`；可編輯區塊的第一個游標位置。
+
+**mutation test**（`mutants-1b.toml`）：第一輪 50 條抓到 47 條。漏掉的 3 條：
+
+- 兩條是測試不夠，補上了：改這個 property 時沒有別的理由重排的盒子；`inline` 的 `<video>`。
+- 一條弄壞的是多餘的檢查（畫藏著內容的盒子之前先看它是不是在畫面外，後面每一步自己會看），拿掉了。
+
+改完之後 49 條都抓到。
+
+**順便看到的**（原本就有，沒有改）：雙擊選字時，外層區塊直接的子區塊沒有斷開（`one<div>x</div>two` 雙擊「one」會連「two」一起選）。

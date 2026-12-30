@@ -80,7 +80,7 @@ fn control_state<'gc>(
 /// `<video>` or `<iframe>`, replaced elements.
 fn is_atomic_when_inline<'gc>(dom: &Cx<'_, 'gc>, element: NodeRef<'gc>) -> bool {
     use names::local;
-    if is_svg_root(dom, element) {
+    if dom.is_svg_root(element) {
         return true;
     }
     [
@@ -127,7 +127,7 @@ pub(crate) fn replacing_image<'s, 'gc>(
     let image = style.rare.content.only_image()?;
     let keeps_its_own = style.display.generates_no_box()
         || style.display == Display::Contents
-        || is_svg_root(dom, element)
+        || dom.is_svg_root(element)
         || [
             local::AREA,
             local::AUDIO,
@@ -172,7 +172,7 @@ pub(crate) fn is_replaced<'gc>(
         || dom.is_canvas(element)
         || dom.is_video(element)
         || dom.is_iframe(element)
-        || is_svg_root(dom, element)
+        || dom.is_svg_root(element)
         || replacing_image(dom, element, style).is_some()
 }
 
@@ -207,19 +207,6 @@ const MARKER_PADDING: f32 = 7.0;
 /// over its pictures (Blink's `LayoutMedia` takes these children alone).
 fn has_controls<'gc>(dom: &Cx<'_, 'gc>, element: NodeRef<'gc>) -> bool {
     dom.is_video(element) && dom.user_agent_shadow_root(element).is_some()
-}
-
-/// Whether `element` is an outermost `<svg>`, a replaced element: one
-/// whose parent isn't an SVG element, nor the root of a `<use>`'s copy.
-pub(crate) fn is_svg_root<'gc>(dom: &Cx<'_, 'gc>, element: NodeRef<'gc>) -> bool {
-    let is_svg = |node: NodeRef<'gc>| {
-        dom.qualified_name(node)
-            .is_some_and(|name| name.namespace() == names::SVG_NAMESPACE)
-    };
-    dom.qualified_name(element)
-        .is_some_and(|name| name.is(names::SVG_NAMESPACE, names::local::SVG))
-        && !dom.parent(element).is_some_and(is_svg)
-        && dom.use_tree_host(element).is_none()
 }
 
 /// An outermost `<svg>`'s replaced content: its descendants captured
@@ -304,7 +291,7 @@ impl<'gc> Reader<'_, 'gc> {
     pub(crate) fn has_boxes(&self, element: NodeRef<'gc>, style: &ComputedStyle) -> bool {
         !(style.display.generates_no_box()
             || (style.display == Display::Contents && contents_is_none(self.dom, element))
-            || (self.is_svg(element) && !is_svg_root(self.dom, element)))
+            || (self.is_svg(element) && !self.dom.is_svg_root(element)))
     }
 }
 
@@ -536,8 +523,9 @@ fn document_boxes<'gc>(dom: Reader<'_, 'gc>, document: NodeRef<'gc>) -> Document
 }
 
 /// Whether `element` (in its document's top layer) generates a box: neither it
-/// nor any flat-tree ancestor has `display: none`, and it lies in the flat tree
-/// rooted at its `Document`.
+/// nor any flat-tree ancestor has `display: none`, none skips its contents
+/// (what is in it isn't shown, in the top layer either), and it lies in the
+/// flat tree rooted at its `Document`.
 fn is_top_layer_visible<'gc>(dom: Reader<'_, 'gc>, element: NodeRef<'gc>) -> bool {
     let mut cur = Some(element);
     while let Some(node) = cur {
@@ -555,7 +543,8 @@ fn is_top_layer_visible<'gc>(dom: Reader<'_, 'gc>, element: NodeRef<'gc>) -> boo
                 // even when promoted to the top layer. `<svg>` is excluded
                 // because `<svg><foreignObject><dialog>` still renders.
                 if dom.id(node) != dom.id(element)
-                    && (dom.dom.is_img(node)
+                    && (dom.dom.skips_contents(node, &style)
+                        || dom.dom.is_img(node)
                         || dom.dom.is_canvas(node)
                         || dom.dom.is_video(node)
                         || dom.dom.is_iframe(node)
@@ -1383,7 +1372,7 @@ impl BoxTree {
         let dom = walk.dom;
         // What is in an `<svg>` is its content, captured whole: a change to
         // any of it captures it again (`collect_again`).
-        if dom.is_svg(element) && !is_svg_root(dom.dom, element) {
+        if dom.is_svg(element) && !dom.dom.is_svg_root(element) {
             let changed = [
                 LayoutTreeFlags::NEEDS_REATTACH,
                 LayoutTreeFlags::CHILDREN_CHANGED,
@@ -1629,6 +1618,12 @@ impl BoxTree {
         }
         let old = self.boxes[index].style.clone();
         self.note_scroll_anchoring_changes(dom, element, &old, &style);
+        // What is in it and in the top layer has a box, the layout view's, only
+        // while its contents aren't skipped.
+        if old.skips_contents() != style.skips_contents() && has_top_layer_descendant(dom, element)
+        {
+            walk.full = true;
+        }
         let difference = match StyleDifference::between(&self.boxes[index].style, &style) {
             // The anonymous table boxes in it inherit from it: made again.
             StyleDifference::Paint if self.has_anonymous_table_box(index) => {
@@ -2136,7 +2131,7 @@ impl BoxTree {
                         continue;
                     };
                     // What is in an `<svg>` is its content, not boxes.
-                    if dom.is_svg(child) && !is_svg_root(dom.dom, child) {
+                    if dom.is_svg(child) && !dom.dom.is_svg_root(child) {
                         continue;
                     }
                     let is_atomic_when_inline = is_atomic_when_inline(dom.dom, child)

@@ -1240,3 +1240,39 @@ fn for_each_attribute_raw_skips_dirty_style_unless_requested() {
         );
     });
 }
+
+/// Which elements skip their contents with `content-visibility: hidden`: any
+/// in a block's style, and of the `inline` ones those with a box of their own
+/// and something in it, a `<video>` and an outermost `<svg>`; none in another
+/// style.
+#[test]
+fn whose_contents_are_skipped() {
+    use computed_style::{ContentVisibility, Display};
+    let mut dom = Dom::new();
+    dom.mutate(|cx| {
+        let document = cx.create_document(true);
+        let made = |name| cx.create_element(document, name);
+        let svg = QualName {
+            namespace: Some("http://www.w3.org/2000/svg"),
+            prefix: None,
+            local: "svg",
+        };
+        let (span, video) = (made(QualName::html("span")), made(QualName::html("video")));
+        let (outer, inner) = (made(svg), made(svg));
+        cx.append_child(outer, inner).unwrap();
+        let style = |display, visibility| {
+            let mut style = ComputedStyle::initial();
+            style.display = display;
+            style.rare_mut().content_visibility = visibility;
+            style
+        };
+        let block = style(Display::Block, ContentVisibility::Hidden);
+        let inline = style(Display::Inline, ContentVisibility::Hidden);
+        let shown = style(Display::Block, ContentVisibility::Visible);
+        for (element, skips) in [(span, false), (video, true), (outer, true), (inner, false)] {
+            assert_eq!(cx.skips_contents(element, &inline), skips);
+        }
+        assert!(cx.skips_contents(span, &block));
+        assert!(!cx.skips_contents(span, &shown));
+    });
+}

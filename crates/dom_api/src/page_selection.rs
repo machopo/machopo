@@ -835,6 +835,10 @@ impl<'gc> InlineRunCollector<'gc> {
                         || (!is_root && is_block_boundary(cx, node))
                     {
                         self.break_run();
+                    } else if computed_style_of(cx, node)
+                        .is_some_and(|style| cx.skips_contents(node, &style))
+                    {
+                        // Nor does an atomic inline that skips its contents (as in Chrome).
                     } else if is_effective_user_select_none(cx, node) {
                         // A `user-select: none` inline element splits adjacent words,
                         // while still allowing nested `user-select: text` spans inside it

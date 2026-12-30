@@ -6,8 +6,8 @@ use std::sync::Arc;
 
 use animation::{AnimationEvent, ElementAnimations, Owner, TransitionEventKind};
 use computed_style::{
-    ComputedStyle, EasingFunction, LengthPercentage, Position, Size, TransitionBehavior,
-    TransitionProperty, Transitions,
+    ComputedStyle, ContentVisibility, EasingFunction, LengthPercentage, Position, Size,
+    TransitionBehavior, TransitionProperty, Transitions,
 };
 use css::properties::LonghandId;
 
@@ -232,6 +232,34 @@ fn allow_discrete() {
     assert_eq!(e.style.box_data.width, Size::Auto);
     e.tick(600.0);
     assert_eq!(width(&e.style), 100.0);
+}
+
+/// `content-visibility` transitions with `allow-discrete` only too, but
+/// shows for all of it, to `hidden` and from it (css-contain 2, 4.1).
+#[test]
+fn content_visibility_shows_while_it_transitions() {
+    use ContentVisibility::{Hidden, Visible};
+    let styled = |visibility, behavior| {
+        let mut style = ComputedStyle::initial();
+        style.rare_mut().content_visibility = visibility;
+        style.transitions = transitions(&["content-visibility"], 1.0, 0.0);
+        style.transitions_mut().behavior = Arc::new([behavior]);
+        Arc::new(style)
+    };
+    for (from, to) in [(Hidden, Visible), (Visible, Hidden)] {
+        let mut e = Element::new(styled(from, TransitionBehavior::Normal));
+        e.change(styled(to, TransitionBehavior::Normal), 0.0);
+        assert!(!e.animations.is_running());
+        let mut e = Element::new(styled(from, TransitionBehavior::AllowDiscrete));
+        e.change(styled(to, TransitionBehavior::AllowDiscrete), 0.0);
+        for ms in [100.0, 600.0, 900.0] {
+            e.tick(ms);
+            assert_eq!(e.style.rare.content_visibility, Visible, "{to:?} {ms}");
+        }
+        e.tick(1100.0);
+        assert_eq!(e.style.rare.content_visibility, to);
+        assert!(!e.animations.is_running());
+    }
 }
 
 /// A new transition is pending until a frame shows it: at its start

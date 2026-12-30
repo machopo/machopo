@@ -477,6 +477,56 @@ fn inline_bounds_in_a_scroll_container_scroll() {
     );
 }
 
+/// A box that skips its contents is found everywhere in its border box, and
+/// nothing in it anywhere: no line, block, float, flex item or stacking
+/// context, nor a replaced element's shapes and controls.
+#[test]
+fn skipped_contents_are_not_hit() {
+    let html = |visibility: &str| {
+        format!(
+            "{RESET}<style>.s {{ content-visibility: {visibility}; height: 50px; font: 20px/1 Ahem }}
+             p {{ margin: 0; width: 50px; height: 20px }}</style><body id=body>
+             <div id=lines class=s>XX<span id=span>XX</span></div>
+             <div id=blocks class=s><p id=block></p></div>
+             <div id=floats class=s><p id=float style='float: left'></p></div>
+             <div id=over class=s><p id=above style='position: relative; z-index: 1'></p></div>
+             <div id=under class=s style='isolation: isolate'><p id=below style='position: relative; z-index: -1'></p></div>
+             <div id=flex class=s style='display: flex'><p id=item></p></div>
+             <div style='height: 50px'><svg id=svg class=s width=100 height=50>\
+             <rect id=shape width=100 height=50 /></svg></div>
+             <video id=video controls class=s style='width: 100px; height: 100px'></video>"
+        )
+    };
+    for (visibility, found) in [
+        (
+            "visible",
+            [
+                "span", "block", "float", "above", "below", "item", "shape", "(no id)",
+            ],
+        ),
+        (
+            "hidden",
+            [
+                "lines", "blocks", "floats", "over", "under", "flex", "svg", "video",
+            ],
+        ),
+    ] {
+        let mut page = page::Page::with(&html(visibility), page::ensure_shadow_trees);
+        let page = Page {
+            view: page.lay_out(VIEWPORT),
+            ids: page.ids(),
+            layers: None,
+        };
+        for (row, name) in found.into_iter().enumerate() {
+            let x = if name == "span" { 45.0 } else { 10.0 };
+            // The button that plays, near the video's bottom.
+            let down = if row == 7 { 70.0 } else { 10.0 };
+            let y = 50.0 * row as f32 + down;
+            assert_eq!(page.at(x, y), Some(name), "{visibility} {row}");
+        }
+    }
+}
+
 #[test]
 fn what_paints_on_top_is_hit() {
     let page = lay_out(&format!(

@@ -1633,10 +1633,20 @@ fn remote_frame_geometries_computes_content_box_clips_and_nested_parent_intersec
          <iframe id='partial' style='position: absolute; left: 0; top: 250px; width: 100px; height: 100px; border: 0'></iframe>
          <iframe id='offscreen' style='position: absolute; left: 0; top: 800px; width: 100px; height: 100px; border: 0'></iframe>
          <iframe id='hidden' style='visibility: hidden; width: 100px; height: 80px; border: 0'></iframe>
-         <iframe id='none' style='display: none; width: 100px; height: 80px; border: 0'></iframe>",
+         <iframe id='none' style='display: none; width: 100px; height: 80px; border: 0'></iframe>
+         <iframe id='skips' style='content-visibility: hidden; position: absolute; top: 0; width: 100px; height: 80px; border: 0'></iframe>
+         <div style='content-visibility: hidden; position: absolute; top: 0; width: 100px; height: 80px'>
+         <iframe id='skipped' style='width: 100px; height: 80px; border: 0'></iframe></div>",
         viewport,
     );
     let pre = paint::pre_paint(&view, &Default::default(), 1.0);
+    // In contents that are skipped, or its own: laid out, but not visible.
+    let skipped = [ids["skips"], ids["skipped"]];
+    for geometry in paint::remote_frame_geometries(&view, &pre, viewport, None, &skipped) {
+        assert_eq!(geometry.size, SizeF::new(100.0, 80.0));
+        assert!(!geometry.visible);
+        assert!(geometry.viewport_intersection.is_empty());
+    }
     let owners = [
         ids["visible"],
         ids["partial"],

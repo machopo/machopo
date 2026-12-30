@@ -90,7 +90,11 @@
 - 不畫、點不到、不能 focus、選不到，對 `IntersectionObserver` 是不相交，`checkVisibility()` 回 `false`。
 - `loading=lazy` 的圖不下載。
 
-「內容不畫」是盒子的一個狀態，建 fragment 時由上往下帶，paint、hit test 和 focus 讀它；不是每次往上找祖先。Chrome 連排版也跳過，等 script 問起才做；machopo 現在每次都會排那些內容，這份不變快也不變慢。跳過排版是 B9 的事，那時候 `auto` 也需要它。
+「內容不畫」不另外記狀態，看的是那個盒子自己的 style（`ComputedStyle::skips_contents()`）。paint、hit test、游標、`IntersectionObserver` 從上往下走 fragment，走到這樣的盒子就不進去，裡面的東西不用知道自己藏著；從一個元素問起的（focus、`checkVisibility()`、`ResizeObserver`）才往上找一次祖先，照 flat tree。草稿原本寫的是建 fragment 時由上往下帶一個標記，做的時候改掉：那樣每開關一次 `<details>`，裡面每個盒子的 fragment 都要重建，現在只有外面那個盒子變。
+
+Chrome 連排版也跳過，等 script 問起才做；machopo 現在每次都會排那些內容，這份不變快也不變慢。跳過排版是 B9 的事，那時候 `auto` 也需要它。
+
+捲到藏著的元素（`scrollIntoView()`、`#id`）不會動，照 Chrome；`<details>` 和 `hidden=until-found` 是先打開才捲（下一節）。
 
 動畫照規範：在 `hidden` 和 `visible` 之間變化時，中途都算 `visible`。
 

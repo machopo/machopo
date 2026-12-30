@@ -143,6 +143,17 @@ fn what_is_all_in_view_in_a_box_partly_in_view() {
     assert_eq!(laid.viewport_anchor(200.0), some("a", -200.0));
 }
 
+/// What is in contents that are skipped isn't one: the box itself is.
+#[test]
+fn what_is_in_skipped_contents_is_no_anchor() {
+    let laid = lay_out(
+        "<div id=a style='content-visibility: hidden; height: 300px'>\
+         <div id=a1 style='height: 120px'></div><div id=a2 style='height: 50px'></div></div>\
+         <div id=b></div><div style='height: 2000px'></div>",
+    );
+    assert_eq!(laid.viewport_anchor(130.0), some("a", -130.0));
+}
+
 /// `overflow-anchor: none`, fixed and sticky boxes, and boxes with no
 /// height aren't anchors, nor is what is in them.
 #[test]
