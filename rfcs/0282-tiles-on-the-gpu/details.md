@@ -565,6 +565,37 @@ renderer 那一側三種螢幕都是 0.14 到 0.17，和 tile 多大無關。GPU
 
 CPU 畫一塊要多久：20×20 的 4 到 14 µs，1200×680 的 829 µs。
 
+## GPU 的記憶體
+
+2026-12-30，同一台筆電，`perf` 的 build，headless、scale 2。每頁載入後等 2 秒，捲 60 次、每次 400 px，再等 1.5 秒，從 `/proc/<GPU process>/fdinfo` 讀驅動給這個 process 的記憶體，MiB：
+
+| 頁面 | CPU 畫，原本的設定 | CPU 畫，`MemoryUsage` | GPU 畫，原本的設定 | GPU 畫，`MemoryUsage` |
+| --- | --- | --- | --- | --- |
+| Wikipedia | 226 | 164、172 | 482 | 225、234 |
+| MDN | 254 | 246、254 | 486 | 294、296 |
+| YouTube | 269 | 212、220 | 576 | 455、480 |
+| CNN | 495 | 234、244 | 558 | 555、573 |
+| Stripe | 561 | 450、501 | 810 | 614、670 |
+
+**一大半是配置器抓著沒用的。** `wgpu` 預設的 `MemoryHints::Performance` 一次跟驅動要 128 到 256 MiB 的一塊，再切給 texture。所以 device 剛建好、幾乎什麼都沒放就佔 192 MiB，CPU 畫的時候也一樣。改成 `MemoryUsage`（一次 8 到 64 MiB）。
+
+| 頁面，GPU 畫，`MemoryUsage` | 真的用到 | 跟驅動要的 | tile、圖片 | 疊圖層的 texture | 字的快取 |
+| --- | --- | --- | --- | --- | --- |
+| Wikipedia | 109 | 192 | 78 | 2 | 4 |
+| MDN | 170 | 256 | 141 | 1 | 4 |
+| Stripe | 192 | 328 | 146 | 8 | 8 |
+| YouTube | 259 | 344 | 220 | 8 | 4 |
+| CNN | 337 | 456 | 297 | 15 | 4 |
+
+（配置器自己的報告，`Device::generate_allocator_report`，最後一次畫 tile 的時候；視窗那一張約 16 MiB 沒有列。）疊圖層的 texture 上限是 256 MiB，但真的網頁只用到 15 MiB 以內。
+
+- **沒有變慢**：兩個 build 只差這個設定，交錯跑，兩個 process 畫一個 tile 的時間的中位數（µs，「原本的設定」和 `MemoryUsage`）：Gutenberg 用 GPU 畫六輪，捲動 410 和 417，改大小 152 和 155；用 CPU 畫四輪，236 和 230、166 和 171；Wikipedia 用 GPU 畫四輪，1,562 和 1,549、220 和 222。差 3% 以內，各輪之間差得更多。CNN 和 Stripe 只跑了兩輪，也看不出差別。
+- **不選更小的**：固定 4 MiB 時跟驅動要的再少一到三成，但 CNN 捲動慢 17%、改大小慢 46%；8 到 16 MiB 和 `MemoryUsage` 差不多。
+- **別家**：Firefox 也用 `wgpu`，選的就是 `MemoryUsage`（`gfx/wgpu_bindings/src/server.rs`）。Chromium 的 Vulkan 一次只要 64 KiB（`vulkan_device_queue.cc` 的 `GetPreferredVMALargeHeapBlockSize`）：註解說線上實驗過，大小幾乎不影響速度，大的只是浪費。
+- 這是 Vulkan 和 Direct3D 12 的配置器；Metal 沒有這一層，macOS 不受影響。
+
+**改完之後，GPU 畫還是比 CPU 畫多 50 到 320 MiB**：多的是留在 GPU 上的圖片（「已決定的事項」第 8 條，一個 renderer process 最多 256 MiB）。
+
 ## 參考資料
 
 - [Chromium 的 OOP-R 設計簡報](https://docs.google.com/presentation/d/1eOjb7CIbXAj3AXGjgWC_RnEY-qUe5ZMc8jfFXE-WPoE/htmlpresent)

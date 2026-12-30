@@ -699,6 +699,10 @@ impl GpuContext {
             label: Some("viz"),
             required_features: features(&adapter),
             required_limits: wgpu::Limits::downlevel_defaults().using_resolution(adapter.limits()),
+            // Small blocks of the driver's memory: by default wgpu asks for 128 MiB
+            // at a time, most of which nothing was in, and drew no faster for it.
+            // Firefox does the same; Chromium asks for 64 KiB at a time.
+            memory_hints: wgpu::MemoryHints::MemoryUsage,
             ..Default::default()
         };
         // Another driver's pictures need it to, if there are any: no window does without
@@ -1600,6 +1604,37 @@ mod tests {
         );
         for gpu in [None, Some(""), Some("gpu"), Some("CPU"), Some("warp")] {
             assert_eq!(AdapterPreference::parse(gpu), AdapterPreference::Gpu);
+        }
+    }
+
+    /// What the driver is asked for beside what is in it is the whole
+    /// machine's: a device with next to nothing takes little.
+    #[test]
+    fn a_device_takes_no_more_of_the_drivers_memory_than_it_may_soon_use() {
+        // One is made at a time, as in `shared`: two that look for EGL's
+        // adapters at once are in each other's way.
+        let making = SHARED.lock().unwrap_or_else(|e| e.into_inner());
+        let gpu = GpuContext::new(None, &DeviceNeeds::default(), 0).unwrap();
+        drop(making);
+        let _texture = gpu.device.create_texture(&wgpu::TextureDescriptor {
+            label: None,
+            size: wgpu::Extent3d {
+                width: 256,
+                height: 256,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        // Metal has none: it takes no blocks of its own.
+        if let Some(report) = gpu.device.generate_allocator_report() {
+            let reserved = report.total_reserved_bytes;
+            assert!(reserved > 0);
+            assert!(reserved <= 32 << 20, "{reserved}");
         }
     }
 }
