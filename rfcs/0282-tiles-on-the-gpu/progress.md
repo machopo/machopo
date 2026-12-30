@@ -27,7 +27,7 @@
 | 　4c 剩下的畫法：重複貼的漸層和 SVG 背景、有空隙的圖案；確認點陣的字（2b 起就由 GPU 畫） | ✅ | 2026-12-30 |
 | 　4d 重量和整段驗收 | ✅ | 2026-12-30 |
 | 5 三個平台 | 🚧 | |
-| 　5a Linux：GPU 的記憶體、耗電 | ⬜ | |
+| 　5a Linux：GPU 的記憶體、耗電 | ✅ | 2026-12-30 |
 | 　5b macOS：照「第 5 段」的清單 | ⬜ | |
 | 　5c Windows：照「第 5 段」的清單 | ⬜ | |
 | 　5d 預設打開，整份驗收 | ⬜ | |
@@ -370,7 +370,7 @@
    - **tile 的大小**：把 `protocol::gpu_raster::MAX_TILE_SIZE` 改成 1024×512 和 4096×512 各量一次（`details.md` 的「tile 的大小」有 Linux 的）。要差到比兩輪之間的差距大，才值得提。
 3. **啟動**：真的視窗載入本機一頁文字，`off` 和 `gpu` 交錯各開 40 次，從啟動程式到第一個畫面畫完（`details.md` 的「啟動」）。
 4. **GPU 的記憶體**：開錄下來的 Stripe 和 CNN，捲到底，`off` 和 `gpu` 各看一次 GPU process 用了多少（Linux 的在 `details.md` 的「GPU 的記憶體」）。Windows 要用換過配置器設定（`MemoryHints::MemoryUsage`）的版本量。
-5. **耗電**（只有 MacBook）：用電池，同一頁一直慢慢捲 5 分鐘，兩種各一次，比平均的瓦數。
+5. **耗電**（只有 MacBook）：用電池，同一頁一直慢慢捲 5 分鐘，兩種各一次，比平均的瓦數。先關掉自動亮度，剛拔電源的頭一兩分鐘不要算（Linux 的在 `details.md` 的「耗電」，這兩件事都讓數字錯過一次）。
 6. **Windows 另外要看的**：編 shader 的 thread 沒有第一條 thread 的 token，而且 GPU process 進 sandbox 時它正在編。看 shader 有沒有每次都編好，第一個畫面有沒有卡住。Linux 上沒有問題（seccomp 一次套到所有的 thread），第 2 段在真的 GPU process 裡確認過。
 
 找到的錯和修法也寫在這一節，一件事分開一個改動；要改 Vello 的 fork、或作法有得選的，先列選項問過再做。
@@ -380,3 +380,4 @@
 - **打開時 2 到 4 個 reftest 有時候過、有時候差最後一位，不是畫錯。** 把那 8 頁（測試和對照各 4 頁）分別用 CPU 和 GPU 畫、比每個像素：`t1-border-styles`、`hr-legacy`、`f1-iframe-box` 的測試和對照，兩張都由 GPU 畫時一模一樣，都由 CPU 畫時也是。只有一張由 CPU、一張由 GPU 畫時才不同：renderer 聽到「可以」之前的第一個畫面由 CPU 畫（「已決定的事項」第 7 條），截圖有時候就截到它。`r4-rounded-sides` 兩張都由 GPU 畫時也超過它容許的像素數（458，容許 260），只有它要放寬。所以要拿 reftest 用 GPU 的路跑的話，得先等 renderer 換過去再截圖。
 - **GPU 的記憶體**：`wgpu` 預設一次跟驅動要 128 MiB 以上，大半沒用到，CPU 畫也一樣。改成省記憶體的設定，時間沒有變；捲到底時，GPU 畫的 Wikipedia 從 482 MiB 降到約 230 MiB。數字、還多出多少在 `details.md` 的「GPU 的記憶體」。`viz` 全部的測試在顯示卡和 lavapipe 上各跑五次都過；把設定改回去，新的測試會失敗。
 - **圖片送上 GPU 之後，CPU 那一份丟掉**：圖多的四頁，renderer 少用 99 到 138 MiB，時間沒有變（`details.md` 的「圖片在 CPU 的那一份」）。`raster` 179 個、`compositor` 317 個測試都過，`raster` 和 `shell` 的 GPU 測試在 lavapipe 上也過。弄壞 10 處，9 處有測試失敗；另一處（送失敗時不丟）和原本的一樣，因為送失敗時整份記錄已經不在了。
+- **耗電**：用電池，慢慢捲或停著時 GPU 畫沒有比較耗電，晶片少 1% 到 2%（`details.md` 的「耗電」）。
