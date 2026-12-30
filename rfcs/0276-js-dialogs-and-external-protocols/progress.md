@@ -258,6 +258,17 @@ macOS 和 Windows 都做完了。Linux 現在當成沒有程式認得，只寫 c
 - **`test.py boundary`**：84 個裡 83 個和預期一樣，`--explore 20` 的 20 個新 seed 都過。`filtered-elements` 預期不過、現在會過（3 秒，連跑三次都是）：`main` 的 `6d40951c4` 升級 Vello 之後，小的 filter 快了幾十倍，和這份無關。預期改成過。
 - **沒有做的**：移過來之後沒有在 macOS 上編過或跑過；`crates/shell/Cargo.toml` 的 macOS 依賴是兩邊合起來的，要在那裡確認。
 
+### merge 做完的部分之前（2026-12-30，Windows 11，RX 7900 XTX）
+
+10 個 commit 再移到 `549663911`（中間 15 個 commit：CSS 的 `@import`、有內容的元素的百分比高度、Viz 佇列的上限），沒有衝突，程式沒有改。
+
+- **第 4 階段還差 4b 就 merge**，是流程的例外（只有整個階段做完才 merge），使用者決定的：4b 要 Linux 的實機，不知道什麼時候有；介面的翻譯要改同樣的兩個氣泡，等它會讓兩邊都停下來。`main` 上的行為和文件是一致的：Linux 當成沒有程式認得，`docs/limitations.md` 寫了。
+- **測試**：整個 workspace 11,980 個過，0 個失敗。clippy、`cargo fmt --check`、`sanity.py` 的八項、`protocol_overview.py --check` 過。
+- **情境**：上一節的那些加上 `css-imports` 和名稱有 `iframe` 的，30 輪都過；`external-protocol` 到 `clipboard` 的加 `--window`，7 輪都過，截圖看過兩張。
+- **WPT**：上一節的七個目錄加上 `css/css-cascade/`、`css/cssom/`，7,605 項，只有 `redirect-keepalive` 那一項不同（多過的）。wdspec 的四個目錄都過。
+- **`test.py boundary`**：84 個都和預期一樣，`--explore 20` 的 20 個新 seed 都過。
+- **沒有做的**：還是沒有在 macOS 上編過；CI 只跑 Linux。mutation test 沒有重跑，程式和上一次一樣。
+
 ### 手動試：macOS 上真的把程式開起來（2026-12-28，Apple M4）
 
 使用者在真的視窗裡試，五步都和預期一樣，沒有改程式。用的是另外一份 profile（`--user-data-dir`）。前三步在 `about:demo#ask-alert`；後兩步要有網站，用本機一個小 server 的頁面（`http://localhost:8276/`）。
