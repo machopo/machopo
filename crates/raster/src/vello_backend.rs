@@ -2688,6 +2688,10 @@ impl<'a, C: Context> Player<'a, C> {
         // an edge. (A sixty-fourth did worse: the more places, the likelier
         // a hair's difference straddles two.)
         const SNAP: f64 = 4.0;
+        // One halfway goes up on either side of zero, unlike `round`'s: a
+        // glyph that begins left of a tile, or above it, is where the tile
+        // that it begins in has it.
+        let nearest = |at: f64| (at + 0.5).floor();
         let [a, b, c, d, e, f] = to_device.as_coeffs();
         let aligned = b == 0.0 && c == 0.0 && a > 0.0 && d > 0.0;
         #[expect(
@@ -2699,8 +2703,8 @@ impl<'a, C: Context> Player<'a, C> {
             if aligned {
                 let device_x = f64::from(x) * a + e;
                 let device_y = f64::from(y) * d + f;
-                x = (((device_x * SNAP).round() / SNAP - e) / a) as f32;
-                y = ((device_y.round() - f) / d) as f32;
+                x = ((nearest(device_x * SNAP) / SNAP - e) / a) as f32;
+                y = ((nearest(device_y) - f) / d) as f32;
             }
             vello_cpu::Glyph {
                 id: u32::from(id),

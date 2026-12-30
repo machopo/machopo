@@ -2495,6 +2495,37 @@ fn seam(ops: Vec<PaintOp>, side: u32, tile: u32, scale: f32) -> (u8, (u32, u32))
     worst
 }
 
+/// A glyph halfway between two of the places it may be drawn at is at the same
+/// one in the tile that it begins in and in those to the right of it and below.
+#[test]
+fn a_glyph_is_at_one_place_in_all_of_its_tiles() {
+    let list = |x: f32, y: f32| {
+        let black = PaintFlags::fill(Color::BLACK);
+        let at = PointF::new(x, y);
+        list_of(vec![text_run((AHEM, 1), "X", 20.0, at, 0.0, black)])
+    };
+    let whole = (0.0, 0.0, 64.0);
+    for (at, tile) in [((9.125, 30.0), (10, 0)), ((10.0, 29.5), (0, 30))] {
+        let list = list(at.0, at.1);
+        let draw = |(x, y, side)| {
+            let params = PlaybackParams {
+                content_rect: RectF::new(x, y, side, side),
+                contents_scale: Vector2dF::new(1.0, 1.0),
+                clear_color: Color::WHITE,
+            };
+            crate::playback(&list, &params, &RasterCache::default())
+        };
+        let whole = draw(whole);
+        let part = draw((tile.0 as f32, tile.1 as f32, 32.0));
+        let is_drawn = |x, y| part.pixel(x, y) != WHITE;
+        assert!((0..32).any(|at| is_drawn(at, 0) || is_drawn(0, at)));
+        for (x, y) in (0..32).flat_map(|y| (0..32).map(move |x| (x, y))) {
+            let there = whole.pixel(x + tile.0, y + tile.1);
+            assert_eq!(part.pixel(x, y), there, "{x}, {y} of {tile:?}");
+        }
+    }
+}
+
 /// A tile is the pixels of that part of the layer drawn whole: what
 /// reaches in from outside it (a blur, a shadow, a glyph whose origin is
 /// in the next tile) is drawn. Exactly the same where shapes and text are
