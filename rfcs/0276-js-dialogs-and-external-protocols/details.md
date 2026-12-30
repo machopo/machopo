@@ -255,7 +255,7 @@ Chromium 的勾選框原本不分網站，77 拿掉，之後改成照網站記�
 - **`xdg-mime` 只說 `.desktop` 檔的名字**，名稱要自己找到那個檔案來讀：先看使用者的資料夾再看系統的，照 `LC_ALL`、`LC_MESSAGES`、`LANG` 挑語言。寫完之後用中文和英文各查一遍，和檔案裡寫的都一樣。
 - **檔案不在了就當成沒有程式**，和 Windows 查不到名稱時一樣。Chromium 這時用「xdg-open」當名稱照樣問。
 - **`MM_NOTTTY=1`**：開程式時照 Chromium 設，告訴 `xdg-open` 後面沒有終端機。
-- **不能指定開起來的視窗跳到最前面**：Wayland 上要交一張憑證，說明使用者剛才在哪個視窗按了什麼，Chromium 有交。`winit` 0.30 拿到的憑證沒有附上那一次按下，GNOME 的合成器 Mutter 不認（`meta-wayland-activation.c` 的 `token_can_activate`），所以不做。
+- **沒有交 Wayland 的憑證**：Chromium 會交一張，說明使用者剛才在哪個視窗按了什麼，讓開起來的視窗可以跳到最前面。`winit` 0.30 拿到的憑證沒有附上那一次按下，GNOME 的合成器 Mutter 不認（`meta-wayland-activation.c` 的 `token_can_activate`），所以不做。手動試時，新開起來的視窗沒有憑證也跳到最前面；程式本來就開著時沒有試。
 
 ## 自動化
 

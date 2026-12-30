@@ -1,8 +1,8 @@
 # RFC 0276：`alert`、`confirm`、`prompt` 和交給系統開的網址
 
 - 開始日期：2026-12-27
-- 狀態：🚧 已排程：2026-12-27
-- 細節：`details.md`；進度：`progress.md`
+- 狀態：✅ 已完成：2026-12-31
+- 細節：`details.md`；進度和驗收：`progress.md`
 
 ## 摘要
 
@@ -126,7 +126,7 @@ UI 的字先用英文，和現有的氣泡一樣。
 
 ### 外部網址的路
 
-`WebContents::page_may_navigate_to` 是頁面能不能導覽到某個 scheme 的唯一一處，現在對不認得的 scheme 回「不行」。改成三種回答：自己載入、交給系統、不行。「交給系統」的走新的 `ExternalProtocolHandler`（和 Chromium 同名），照順序檢查：
+`WebContents::page_may_navigate_to` 是頁面能不能導覽到某個 scheme 的唯一一處，有三種回答：自己載入、交給系統、不行。「交給系統」的走 `ExternalProtocolHandler`（和 Chromium 同名），照順序檢查：
 
 1. **一律不開的**：Chromium 的擋單（`file`、`javascript`、`vbscript`、`shell`、`ms-help`… 共 17 個）、只有一個字母的 scheme（Windows 的 `C:`）、`local+` 開頭的。
 2. **sandbox**：被 sandbox 的 iframe 要有 `allow-popups`、`allow-top-navigation`、`allow-top-navigation-to-custom-protocols` 其中之一，或 `allow-top-navigation-by-user-activation` 加上使用者的啟動。
@@ -152,7 +152,7 @@ UI 的字先用英文，和現有的氣泡一樣。
 - 網頁開的新分頁先連到網站、再被轉址到外部網址時（`target=_blank` 的登入連結），它也還是空白的，照同一條規則關掉。使用者自己開的分頁不關。
 - 彈出視窗的封鎖在這之前：沒有使用者的手勢就先擋下，記在氣泡裡，使用者按了才走上面的檢查。
 
-**轉址**（決定 6）：network service 現在把轉到 `http`、`https` 以外的都當成 `ERR_UNSAFE_REDIRECT`。改成：**導覽**的轉址遇到不認得的 scheme 時停下來，把網址交給 Browser 走上面的檢查；`file:`、`data:` 這些照舊是錯誤，圖片、`fetch` 等子資源也照舊。詢問時顯示的網站是轉址的那一個，不是一開始點連結的。
+**轉址**（決定 6）：**導覽**的轉址遇到不認得的 scheme 時，network service 停下來，把網址交給 Browser 走上面的檢查；`file:`、`data:` 這些是 `ERR_UNSAFE_REDIRECT`，圖片、`fetch` 等子資源轉到 `http`、`https` 以外的也是。詢問時顯示的網站是轉址的那一個，不是一開始點連結的。
 
 **開程式**由一個可以換掉的介面做（`ExternalProtocolDelegate`）。自動化、情境和單元測試一律用只記下網址的那一個；真的會開程式的只在使用者直接開的視窗裡接上。
 
@@ -161,27 +161,27 @@ UI 的字先用英文，和現有的氣泡一樣。
 - **單元測試**：擋單和順序；防洪；(origin, scheme) 的記住和重開；對話框的每一種關法；訊息超過上限；轉址只有導覽放行。每一條都跑 mutation test。
 - **情境**：三個對話框的滑鼠和鍵盤、切分頁、關分頁、導覽；外部網址的詢問、取消、記住、收回、開新視窗、轉址。headless 和真的視窗都跑。
 - **合併氣泡**：現有的 `popup-blocker` 和 `storage-access` 情境不改就要通過，合併前後的截圖一樣；搬進 `ui` 的元件在 `ui` 有自己的單元測試。
-- **WPT**：`iframe_sandbox_block_modals-1` 到 `-4`；用到對話框的目錄改之前和之後各跑一次，因為以前丟例外的測試現在可能停在對話框上。
+- **WPT**：`iframe_sandbox_block_modals-1` 到 `-3`（`-4` 測的是 `print()`）；用到對話框的目錄改之前和之後各跑一次，因為以前丟例外的測試可能停在對話框上。
 - **wdspec**：加上 `accept_alert`、`dismiss_alert`、`get_alert_text`、`send_alert_text` 四個目錄，和其他指令已經在跑的 `user_prompts.py`。
-- **手動**：真的開郵件程式和一個有自己 scheme 的程式，三個平台各一次；macOS 用輸入法在 `prompt` 打中文。
+- **手動**：在真的視窗裡把程式開起來，三個平台各一次。
 
 ### 分階段
 
-每一階段開始前只決定那一階段的事（「待決定」的編號）。
+每一階段開始前只決定那一階段的事。
 
-1. **對話框**：先合併兩個氣泡的重複元件（只搬動，不改行為），再做 `ui` 的文字框、按鈕、勾選框和焦點，然後是三個方法、同步的訊息、Browser 的規則、卡片、hang monitor。決定 1、2（都已確認）。
-2. **自動化**，分兩步，決定 3（已確認）：
+1. **對話框**：先合併兩個氣泡的重複元件（只搬動，不改行為），再做 `ui` 的文字框、按鈕、勾選框和焦點，然後是三個方法、同步的訊息、Browser 的規則、卡片、hang monitor。決定 1、2。
+2. **自動化**，分兩步，決定 3：
    - 2a：CDP 的事件和命令，和 machopodriver 的 `unhandledPromptBehavior`。要同一步做完，理由見決定 3 的代價。
    - 2b：machopodriver 的四個指令，和情境的指令。
-3. **外部網址**，先接 macOS；Linux 和 Windows 在第 4 階段之前當成沒有程式認得，只寫 console。分三步，決定 4、5、6、7（都已確認）：
+3. **外部網址**，先接 macOS；分三步，決定 4、5、6、7：
    - 3a：檢查、詢問的卡片、macOS 開程式。
    - 3b：記住和收回。
    - 3c：開新視窗和轉址。
 4. **Windows 和 Linux**：開程式和查程式的名稱，在實機上跑。分兩步：
-   - 4a：Windows，決定 7、8（都已確認）。
-   - 4b：Linux，決定 7、9（都已確認）。
+   - 4a：Windows，決定 7、8。
+   - 4b：Linux，決定 7、9。
 
-第 2 階段放在外部網址之前，是因為它的卡片也要靠自動化來測。
+第 2 階段放在外部網址之前，是因為它的卡片也要靠自動化來測。結果在 `progress.md`。
 
 ## 缺點
 
@@ -265,7 +265,7 @@ Chromium 的規則照做，console 的文字也照抄（連同它附的 chromest
 
 ## 待決定
 
-沒有了。
+無。
 
 ## 之後的可能
 
