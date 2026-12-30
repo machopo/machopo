@@ -596,6 +596,24 @@ CPU 畫一塊要多久：20×20 的 4 到 14 µs，1200×680 的 829 µs。
 
 **改完之後，GPU 畫還是比 CPU 畫多 50 到 320 MiB**：多的是留在 GPU 上的圖片（「已決定的事項」第 8 條，一個 renderer process 最多 256 MiB）。
 
+### 圖片在 CPU 的那一份
+
+圖片送上 GPU 之後，renderer 解好的像素還留在 CPU 的快取裡，最多 128 MiB。Chromium 送完就丟，註解說之後在 CPU 上再用到它的機會太低，不值得留（`gpu_image_decode_cache.cc` 的 `OwnershipChanged`）。照著做，量法和上面一樣，捲到底之後 renderer 的記憶體（Pss，MiB，兩次的中位數）：
+
+| 頁面 | 留著 | 丟掉 |
+| --- | --- | --- |
+| CNN | 1,985 | 1,848 |
+| Apple | 932 | 794 |
+| YouTube | 711 | 600 |
+| Stripe | 607 | 508 |
+| MDN、Wikipedia | 263、166 | 263、165 |
+
+代價是同一張圖要另一種大小時得重新解碼。改視窗大小時最容易碰到，所以兩個 build 交錯比：
+
+- CNN 各八輪，兩個 process 畫 tile 的時間，捲動的中位數 993 和 1,010 ms，改大小 136 和 135 ms。
+- Apple、Stripe、YouTube 各三輪，差別都在各輪之間的差距裡。
+- 改大小時最長的一次更新，「丟掉」的 17 次裡有一次是 21 ms（CNN，另外七次不到 2 ms），沒有查是不是重新解碼造成的；其他三頁和「留著」的一樣。
+
 ## 參考資料
 
 - [Chromium 的 OOP-R 設計簡報](https://docs.google.com/presentation/d/1eOjb7CIbXAj3AXGjgWC_RnEY-qUe5ZMc8jfFXE-WPoE/htmlpresent)

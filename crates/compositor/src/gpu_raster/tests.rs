@@ -823,6 +823,26 @@ fn images_go_before_the_tiles_that_draw_them() {
     assert!(kept.is(&[&small]));
 }
 
+/// The pixels of an image go once the tiles that draw it did, in however many
+/// batches; and stay where they weren't sent, for the CPU to draw.
+#[test]
+fn the_pixels_of_an_image_go_once_it_is_sent() {
+    let mut page = Compositor::with_images(16 << 20);
+    let picture = image(20, 30);
+    let mut jobs: Vec<_> = (0..MAX_BATCH_TILES).map(square).collect();
+    jobs.push(pictures(std::slice::from_ref(&picture)));
+    jobs.insert(0, pictures(&[image(9, 9)]));
+    assert!(page.drawn(&jobs).iter().all(Option::is_some));
+    assert_eq!(Kept::default().take(page.sent.take()), (2, 2));
+    assert_eq!(page.cache.image_cache_bytes(), 0);
+
+    page.gpu.let_go();
+    page.sent.take();
+    page.sent.sent_before_refused(1);
+    page.drawn(&[pictures(&[picture])]);
+    assert_eq!(page.cache.image_cache_bytes(), 20 * 30 * 4);
+}
+
 /// The images stay within what the GPU process said that it keeps: others go
 /// before those that take their place come, and a tile whose own don't fit is
 /// the CPU's.

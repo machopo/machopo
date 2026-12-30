@@ -993,6 +993,41 @@ fn an_image_on_the_gpu_is_decoded_no_more() {
     assert_eq!(halves.images.len(), 0);
 }
 
+/// The pixels of what was sent are let go of here, and only those: an image
+/// that is yet to go stays, and what an animation's next frame is made from.
+#[test]
+fn what_was_sent_is_kept_there_alone() {
+    let gpu = gpu();
+    let mut halves = Halves::new(&gpu, &LIMITS);
+    let image = ImageData::new(GREEN_BLUE);
+    let moving = ImageData::new(crate::animation::tests::ANIM_WEBP_RED_BLUE);
+    let waiting = ImageData::new(GREEN_BLUE);
+    let dst = RectF::new(3.0, 3.0, 20.0, 20.0);
+    let list = |image: &ImageData| list_of(vec![picture(image, None, dst, FilterQuality::Medium)]);
+    let params = params(0.0, 0.0, 32.0, 1.0);
+    let targets = [MipmapTarget::BaseOnly];
+    halves.cache.predecode_image(&waiting, &targets);
+    let kept = halves.cache.image_cache_bytes();
+
+    let drawn = halves.draw(&gpu, &list(&image), &params);
+    halves.draw(&gpu, &list(&moving), &params);
+    assert!(halves.cache.image_cache_bytes() > kept);
+    halves.recorder.let_go_of_sent(&halves.cache);
+    assert_eq!(halves.cache.image_cache_bytes(), kept);
+    assert!(halves.cache.is_image_ready(&waiting, targets[0]));
+    assert!(!halves.cache.vello.has_image(image.id));
+    assert!(!halves.cache.vello.has_image(moving.id));
+    assert!(halves.cache.vello.has_animation_state(moving.id));
+
+    let decodes = halves.cache.vello.decodes();
+    assert!(halves.draw(&gpu, &list(&image), &params) == drawn);
+    assert_eq!(halves.cache.vello.decodes(), decodes);
+    // It was sent long ago: what is decoded of it since is somebody else's.
+    halves.cache.predecode_image(&image, &targets);
+    halves.recorder.let_go_of_sent(&halves.cache);
+    assert!(halves.cache.is_image_ready(&image, targets[0]));
+}
+
 /// A tile that the CPU drew comes out as it is, transparent pixels and all,
 /// beside one that is recorded; and what it was sent as is no other's: it goes
 /// with the next batch.

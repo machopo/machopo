@@ -101,6 +101,31 @@ fn an_image_is_sent_once() {
     assert_eq!(table.end_batch(), (vec![], vec![]));
 }
 
+/// The images that went with batches are told of once, by which frame each is:
+/// not one of a tile that isn't in the batch, nor pixels that are no image's.
+#[test]
+fn it_tells_what_was_sent() {
+    let mut table = Table::new();
+    let picture = image(16);
+    let frame = picture.with_frame_index(1);
+    table.0.begin_tile();
+    table.draw(&picture, 1).unwrap();
+    table.0.texture_once(&Arc::new(Pixmap::new(4, 4))).unwrap();
+    table.0.end_tile(true);
+    table.0.begin_tile();
+    table.draw(&image(8), 0).unwrap();
+    table.0.end_tile(false);
+    assert_eq!(table.0.take_sent(), []);
+    table.end_batch();
+    assert!(table.tile(&[&picture, &frame]));
+    table.end_batch();
+    let id = picture.id;
+    assert_eq!(table.0.take_sent(), [(id, 0), (id, 0), (id, 1)]);
+    assert!(table.tile(&[&picture]));
+    table.end_batch();
+    assert_eq!(table.0.take_sent(), []);
+}
+
 /// It is known by the level it is to be drawn from: another is none.
 #[test]
 fn it_tells_the_levels_it_has() {

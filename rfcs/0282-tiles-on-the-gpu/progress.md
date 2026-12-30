@@ -379,3 +379,4 @@
 
 - **打開時 2 到 4 個 reftest 有時候過、有時候差最後一位，不是畫錯。** 把那 8 頁（測試和對照各 4 頁）分別用 CPU 和 GPU 畫、比每個像素：`t1-border-styles`、`hr-legacy`、`f1-iframe-box` 的測試和對照，兩張都由 GPU 畫時一模一樣，都由 CPU 畫時也是。只有一張由 CPU、一張由 GPU 畫時才不同：renderer 聽到「可以」之前的第一個畫面由 CPU 畫（「已決定的事項」第 7 條），截圖有時候就截到它。`r4-rounded-sides` 兩張都由 GPU 畫時也超過它容許的像素數（458，容許 260），只有它要放寬。所以要拿 reftest 用 GPU 的路跑的話，得先等 renderer 換過去再截圖。
 - **GPU 的記憶體**：`wgpu` 預設一次跟驅動要 128 MiB 以上，大半沒用到，CPU 畫也一樣。改成省記憶體的設定，時間沒有變；捲到底時，GPU 畫的 Wikipedia 從 482 MiB 降到約 230 MiB。數字、還多出多少在 `details.md` 的「GPU 的記憶體」。`viz` 全部的測試在顯示卡和 lavapipe 上各跑五次都過；把設定改回去，新的測試會失敗。
+- **圖片送上 GPU 之後，CPU 那一份丟掉**：圖多的四頁，renderer 少用 99 到 138 MiB，時間沒有變（`details.md` 的「圖片在 CPU 的那一份」）。`raster` 179 個、`compositor` 317 個測試都過，`raster` 和 `shell` 的 GPU 測試在 lavapipe 上也過。弄壞 10 處，9 處有測試失敗；另一處（送失敗時不丟）和原本的一樣，因為送失敗時整份記錄已經不在了。

@@ -325,6 +325,9 @@ impl GpuRaster {
         if !recorded.is_empty() {
             self.send_batch(sink, images, &mut recorded, &mut rastered);
         }
+        if let Some(recording) = &mut self.recording {
+            recording.recorder.let_go_of_sent(cache);
+        }
         rastered
     }
 

@@ -491,6 +491,23 @@ impl VelloCache {
         self.decoded(data).map(|(_, image)| image)
     }
 
+    /// Lets go of the pixels of `images`. An animation's decoder stays, for its
+    /// next frame.
+    pub(crate) fn let_go(&self, images: &[ImageKey]) {
+        let mut gone = Vec::new();
+        {
+            let mut tables = self.tables();
+            for key in images {
+                if let Some(entry) = tables.images.remove(key) {
+                    tables.image_bytes = tables.image_bytes.saturating_sub(entry.charged_bytes);
+                    gone.push(entry.slot);
+                }
+            }
+        }
+        // Freed with no other thread waiting for the tables.
+        drop(gone);
+    }
+
     /// Removes cache entries whose image nobody has any more,
     /// pushing evicted handles into `evicted_*` so they drop outside `tables`.
     fn reap_dead(

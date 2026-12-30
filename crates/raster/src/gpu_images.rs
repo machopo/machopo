@@ -34,6 +34,8 @@ enum Key {
 pub struct NewImage {
     id: TextureId,
     pixels: Arc<Pixmap>,
+    /// The image it is of, and which frame; `None` for pixels of no image.
+    of: Option<(u64, u32)>,
 }
 
 impl NewImage {
@@ -245,6 +247,9 @@ pub(crate) struct GpuImages {
     /// before this one.
     new: Vec<NewImage>,
     new_before: usize,
+    /// The images (and which frame) that batches were ended with, since
+    /// [`take_sent`](Self::take_sent).
+    sent: Vec<(u64, u32)>,
     /// Those the batch draws, and how many it did before this tile.
     batch_draws: Vec<DrawnImage>,
     drew_before: usize,
@@ -267,6 +272,7 @@ impl GpuImages {
             no_room: None,
             new: Vec::new(),
             new_before: 0,
+            sent: Vec::new(),
             batch_draws: Vec::new(),
             drew_before: 0,
             gone: Vec::new(),
@@ -322,7 +328,8 @@ impl GpuImages {
         debug_assert_eq!((pixels.width(), pixels.height()), size);
         let image = data.downgrade();
         let id = self.add(size, Of::Image { image, whole }, |_| key);
-        self.new.push(NewImage { id, pixels });
+        let of = Some((data.id, data.frame_index));
+        self.new.push(NewImage { id, pixels, of });
         Some((id, size))
     }
 
@@ -333,7 +340,8 @@ impl GpuImages {
         self.room_for(size)?;
         let id = self.add(size, Of::Nobody, |id| Key::Other(id.0));
         let pixels = Arc::clone(pixels);
-        self.new.push(NewImage { id, pixels });
+        let of = None;
+        self.new.push(NewImage { id, pixels, of });
         Some(id)
     }
 
@@ -520,11 +528,19 @@ impl GpuImages {
             }
             stays
         });
+        self.sent
+            .extend(self.new.iter().filter_map(|image| image.of));
         ImageChanges {
             gone: std::mem::take(&mut self.gone),
             new: std::mem::take(&mut self.new),
             drawn: std::mem::take(&mut self.batch_draws),
         }
+    }
+
+    /// The images (and which frame) that the batches ended since the last time
+    /// had textures made of.
+    pub(crate) fn take_sent(&mut self) -> Vec<(u64, u32)> {
+        std::mem::take(&mut self.sent)
     }
 }
 

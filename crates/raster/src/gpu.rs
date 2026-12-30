@@ -442,4 +442,14 @@ impl TileRecorder {
         self.recorder.finish(words);
         self.on_gpu.images.end_batch()
     }
+
+    /// Lets go of the pixels that `cache` has of the images sent with the
+    /// batches finished since the last time. The tiles draw the GPU process's
+    /// from then on, and what is seldom needed again is as large as those:
+    /// `cc::GpuImageDecodeCache` keeps none either. After the last batch of a
+    /// frame, as more than one of them may draw an image, each at a size of its
+    /// own.
+    pub fn let_go_of_sent(&mut self, cache: &RasterCache) {
+        cache.vello.let_go(&self.on_gpu.images.take_sent());
+    }
 }
