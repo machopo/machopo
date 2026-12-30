@@ -985,6 +985,9 @@ fn rare_layout_equal(
         outline_offset: _,
         perspective: _,
         perspective_origin: _,
+        // Only which out-of-flow boxes it contains, as `perspective` does:
+        // `BoxTree::restyle` looks at that.
+        will_change: _,
     } = old;
     *animations == new.animations
         && *grid_template_columns == new.grid_template_columns
@@ -4416,6 +4419,13 @@ pub(crate) fn contains_out_of_flow(style: &ComputedStyle, root: bool) -> bool {
     style.contains_fixed_position_objects(root)
 }
 
+/// Whether a box in `style` is the containing block of the absolute boxes
+/// inside it: a positioned one, one that contains the fixed ones too, or
+/// one with `will-change: position` (Blink's `ComputeIsAbsoluteContainer`).
+pub(crate) fn contains_absolute(style: &ComputedStyle, root: bool) -> bool {
+    style.contains_absolute_position_objects(root)
+}
+
 /// What taffy reads of a box as a container: its taffy style, and which
 /// out-of-flow boxes inside it it is the containing block of, which taffy
 /// leaves to this (`CoreStyle::is_containing_block`: by default `position`
@@ -4425,6 +4435,8 @@ pub struct ContainerStyle<'a> {
     style: &'a taffy::Style,
     /// [`contains_out_of_flow`].
     contains_out_of_flow: bool,
+    /// [`contains_absolute`].
+    contains_absolute: bool,
 }
 
 impl taffy::CoreStyle for ContainerStyle<'_> {
@@ -4462,7 +4474,7 @@ impl taffy::CoreStyle for ContainerStyle<'_> {
     }
     fn is_containing_block(&self) -> taffy::ContainingBlockClaims {
         taffy::ContainingBlockClaims {
-            absolute: self.style.position().is_positioned() || self.contains_out_of_flow,
+            absolute: self.contains_absolute,
             fixed: self.contains_out_of_flow,
         }
     }
@@ -5953,12 +5965,11 @@ macro_rules! impl_layout_driver_traits {
             #[inline]
             fn get_core_container_style(&self, id: taffy::NodeId) -> ContainerStyle<'_> {
                 let b = &self.tree().boxes[usize::from(id)];
+                let root = b.role == BoxRole::RootElement;
                 ContainerStyle {
                     style: &b.taffy_style,
-                    contains_out_of_flow: contains_out_of_flow(
-                        &b.style,
-                        b.role == BoxRole::RootElement,
-                    ),
+                    contains_out_of_flow: contains_out_of_flow(&b.style, root),
+                    contains_absolute: contains_absolute(&b.style, root),
                 }
             }
 

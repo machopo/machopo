@@ -74,4 +74,4 @@ python3 scripts/test.py wpt --all --profile release pointerevents/parsing css/cs
 做完之後 `css-env` 和 `css-will-change` 還會不過的，先記著：
 
 - `css-env/env-revert-rule.html` 要 `revert-rule` 這個關鍵字，machopo 沒有。
-- `css-will-change/will-change-fixedpos-cb-005.html`：`<span>` 的 `will-change: backdrop-filter`，要路線圖的 C6。
+- `css-will-change` 的 `will-change-fixedpos-cb-002.html`（`filter`）、`will-change-fixedpos-cb-005.html`（`backdrop-filter`）和 `will-change-stacking-context-opacity-2.html`（`opacity`）：都寫在 `<span>` 上，非 atomic 的 inline 元素沒有盒子，要路線圖的 C6。

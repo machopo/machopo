@@ -224,6 +224,7 @@ pub(crate) fn value_to_css(value: &Value, dest: &mut String) {
         Value::Resize(v) => keyword(dest, resize_name(*v)),
         Value::ScrollBehavior(v) => keyword(dest, scroll_behavior_name(*v)),
         Value::OverflowAnchor(v) => keyword(dest, overflow_anchor_name(*v)),
+        Value::WillChange(v) => crate::will_change::to_css(v.as_deref(), dest),
         Value::Cursor(v) => v.to_css(dest),
         Value::BorderImageSource(v) => v.to_css(dest),
         Value::BorderImageSlice(v) => crate::border_image::slice_to_css(v, dest),

@@ -882,6 +882,22 @@ fn offsets_are_from_the_offset_parent() {
         offsets(&mut dom, &fixed_under_grouped),
         (Some(p3d_id), 5.0, 6.0)
     );
+
+    // `will-change: position` contains the absolute one, not the fixed.
+    fake(&dom, |fake| {
+        let mut style = ComputedStyle::initial();
+        style.display = computed_style::Display::Block;
+        style.rare_mut().will_change = Some(Arc::new(computed_style::WillChange {
+            names: Arc::new([]),
+            effects: computed_style::WillChangeEffects::POSITION,
+        }));
+        fake.style_overrides.insert(p3d_id, style);
+    });
+    assert_eq!(
+        offsets(&mut dom, &abs_under_grouped),
+        (Some(p3d_id), 3.0, 3.0)
+    );
+    assert_eq!(offsets(&mut dom, &fixed_under_grouped), (None, 27.0, 38.0));
 }
 
 pub(crate) fn append(dom: &mut TestDom, parent: &Rc<NodeRoot>, local: &str) -> Rc<NodeRoot> {

@@ -3920,6 +3920,37 @@ fn containing_blocks_follow_transforms_and_containment() {
     assert!(page.laid_out().0 > 0);
 }
 
+/// A `will-change` that makes a box the containing block of the out-of-flow
+/// boxes in it lays them out again as it comes and goes, as scripts do
+/// around an animation; one that doesn't lays out nothing, nor does one in
+/// a box with none of them in it.
+#[test]
+fn containing_blocks_follow_will_change() {
+    let mut page = Page::new(
+        "<div id=c><div><div style='position: absolute; top: 0'>X</div><div style='position: fixed; top: 0'>X</div></div></div>
+         <div id=none><p>X</p></div>",
+    );
+    for (value, lays_out) in [
+        ("color", false),
+        ("opacity", false),
+        ("transform", true),
+        // Contains the same.
+        ("transform, color", false),
+        ("filter", false),
+        // The absolute one only.
+        ("position", true),
+        ("position, top", false),
+        ("auto", true),
+        ("contain", true),
+        ("scroll-position", true),
+    ] {
+        set_style(&mut page, "c", &format!("will-change: {value}"));
+        assert_eq!(page.laid_out().0 > 0, lays_out, "{value}");
+        set_style(&mut page, "none", &format!("will-change: {value}"));
+        assert_eq!(page.laid_out().0, 0, "{value}, with nothing to contain");
+    }
+}
+
 /// What clips to a `<clipPath>` follows it (each step checked against the
 /// page built anew): a shape's attribute, a shape coming, the
 /// `<clipPath>`'s own `transform`, an id given later, another `url()`,

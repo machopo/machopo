@@ -2925,7 +2925,9 @@
          its gap in <code>1rlh</code> (alongside <code>ex</code>, <code>cap</code>, and
          <code>ic</code>). The orange bar reads the environment: its left padding adds
          <code>env(safe-area-inset-left)</code>, which is 0 on a desktop, and its width is the
-         fallback of an <code>env()</code> no browser knows, a <code>var()</code>.</p>
+         fallback of an <code>env()</code> no browser knows, a <code>var()</code>. The violet
+         card has <code>will-change: transform</code>, so the <code>position: fixed</code> tag in
+         it is placed against the card, not the window, and scrolls with the page.</p>
       <style>
         #cv-track { width: 400px; padding: 8px; border: 1px solid #cbd5e1; border-radius: 6px;
                     background: #f8fafc; box-sizing: content-box; }
@@ -2941,6 +2943,11 @@
                   padding-left: calc(6px + env(safe-area-inset-left, 60px));
                   box-sizing: border-box; }
         #cv-track.narrow #cv-env { --cv-env-width: 120px; }
+        #cv-card { will-change: transform; height: 34px; line-height: 34px; margin-top: 6px;
+                   padding-left: 6px; background: #ede9fe; color: #5b21b6; font-size: 12px; }
+        #cv-pin { position: fixed; top: 7px; right: 7px; width: 60px; height: 20px;
+                  line-height: 20px; text-align: center; border-radius: 10px;
+                  background: #7c3aed; color: #fff; }
         #cv-font-box { display: flex; align-items: flex-start; gap: 1rlh; margin-top: 8px;
                        font-family: monospace; font-size: 16px; line-height: 24px; }
         #cv-font-box.large { font-size: 24px; line-height: 36px; }
@@ -2953,6 +2960,7 @@
         <div id="cv-min">min(100%, 300px)</div>
         <div id="cv-clamp">clamp(180px, 65%, 280px)</div>
         <div id="cv-env">env()</div>
+        <div id="cv-card">will-change: transform<span id="cv-pin">fixed</span></div>
       </div>
       <div id="cv-font-box">
         <div id="cv-ch">0123456789</div>
@@ -2970,6 +2978,8 @@
         const minBar = document.getElementById("cv-min");
         const clampBar = document.getElementById("cv-clamp");
         const envBar = document.getElementById("cv-env");
+        const card = document.getElementById("cv-card");
+        const pin = document.getElementById("cv-pin");
         const chBox = document.getElementById("cv-ch");
         const metricsBox = document.getElementById("cv-metrics");
         const note = document.getElementById("cv-note");
@@ -2981,6 +2991,10 @@
           const clampW = Math.round(clampBar.getBoundingClientRect().width);
           const envW = Math.round(envBar.getBoundingClientRect().width);
           const envPad = getComputedStyle(envBar).paddingLeft;
+          const cardRect = card.getBoundingClientRect();
+          const pinRect = pin.getBoundingClientRect();
+          const pinned = Math.round(cardRect.right - pinRect.right) === 7
+            && Math.round(pinRect.top - cardRect.top) === 7 ? "in the card" : "elsewhere";
           const chRect = chBox.getBoundingClientRect();
           const mRect = metricsBox.getBoundingClientRect();
           const lhH = Math.round(parseFloat(getComputedStyle(chBox).height));
@@ -2995,7 +3009,7 @@
             const grew = chRect.width > baseCh && mRect.width > baseMetrics && rlhH === baseRlh;
             unitState = grew ? "grown" : "bad";
           }
-          note.textContent = `min=${minW}px, clamp=${clampW}px, env=${envW}px+${envPad}, 2lh=${lhH}px, units=${unitState}.`;
+          note.textContent = `min=${minW}px, clamp=${clampW}px, env=${envW}px+${envPad}, fixed=${pinned}, 2lh=${lhH}px, units=${unitState}.`;
         };
         document.getElementById("cv-toggle").addEventListener("click", () => {
           const active = track.classList.toggle("narrow");

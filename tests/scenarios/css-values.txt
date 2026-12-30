@@ -1,19 +1,20 @@
 # about:demo's CSS Values 4 section: mixed length-percentage math functions
 # (`min(100%, 300px)` and `clamp(180px, 65%, 280px)`), font-relative units
 # (`10ch`, `2lh`, `1ex + 1cap + 1ic`, and root-relative `1rlh`) and `env()`
-# (a name with a value, and one without, whose fallback is a `var()`).
-# Toggling narrows the track, changes the `var()` and enlarges the local
-# font/line-height so local units grow while `1rlh` stays tied to the root
-# element.
+# (a name with a value, and one without, whose fallback is a `var()`), and a
+# `position: fixed` tag in a card with `will-change: transform`, which is
+# placed against the card. Toggling narrows the track (the tag stays at the
+# card's edge), changes the `var()` and enlarges the local font/line-height
+# so local units grow while `1rlh` stays tied to the root element.
 navigate about:demo
 wait-loaded
 scroll-to #css-values-demo
-wait-text #cv-note "min=300px, clamp=260px, env=200px+6px, 2lh=48px, units=ok."
+wait-text #cv-note "min=300px, clamp=260px, env=200px+6px, fixed=in the card, 2lh=48px, units=ok."
 screenshot css-values-initial
 capture initial
 click #cv-toggle
-wait-text #cv-note "min=240px, clamp=180px, env=120px+6px, 2lh=72px, units=grown."
+wait-text #cv-note "min=240px, clamp=180px, env=120px+6px, fixed=in the card, 2lh=72px, units=grown."
 expect-differs initial #css-values-demo
 screenshot css-values-toggled
 click #cv-toggle
-wait-text #cv-note "min=300px, clamp=260px, env=200px+6px, 2lh=48px, units=ok."
+wait-text #cv-note "min=300px, clamp=260px, env=200px+6px, fixed=in the card, 2lh=48px, units=ok."

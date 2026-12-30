@@ -1,0 +1,326 @@
+# The mutants of stage 2 (`will-change`), run by `python3 scripts/test.py mutate`.
+# Each is tested with the tests of the crate that notices it first.
+test = ["cargo", "test", "-q", "-p", "computed_style"]
+timeout = 600
+
+[[mutant]]
+name = "parse: auto is a name"
+file = "crates/css/src/will_change.rs"
+test = ["cargo", "test", "-q", "-p", "css", "-p", "style_resolver", "--lib", "--test", "it", "--", "will_change"]
+from = '''    if input.try_parse(|i| i.expect_ident_matching("auto")).is_ok() {
+        return Ok(None);
+    }
+'''
+to = ''
+
+[[mutant]]
+name = "parse: auto is taken in a list"
+file = "crates/css/src/will_change.rs"
+test = ["cargo", "test", "-q", "-p", "css", "-p", "style_resolver", "--lib", "--test", "it", "--", "will_change"]
+from = '''            "auto" | "none" | "all" | "will-change"'''
+to = '''            "none" | "all" | "will-change"'''
+
+[[mutant]]
+name = "parse: none is taken"
+file = "crates/css/src/will_change.rs"
+test = ["cargo", "test", "-q", "-p", "css", "-p", "style_resolver", "--lib", "--test", "it", "--", "will_change"]
+from = '''            "auto" | "none" | "all" | "will-change"'''
+to = '''            "auto" | "all" | "will-change"'''
+
+[[mutant]]
+name = "parse: all is taken"
+file = "crates/css/src/will_change.rs"
+test = ["cargo", "test", "-q", "-p", "css", "-p", "style_resolver", "--lib", "--test", "it", "--", "will_change"]
+from = '''            "auto" | "none" | "all" | "will-change"'''
+to = '''            "auto" | "none" | "will-change"'''
+
+[[mutant]]
+name = "parse: will-change is taken"
+file = "crates/css/src/will_change.rs"
+test = ["cargo", "test", "-q", "-p", "css", "-p", "style_resolver", "--lib", "--test", "it", "--", "will_change"]
+from = '''            "auto" | "none" | "all" | "will-change"'''
+to = '''            "auto" | "none" | "all"'''
+
+[[mutant]]
+name = "parse: a CSS-wide keyword is taken in a list"
+file = "crates/css/src/will_change.rs"
+test = ["cargo", "test", "-q", "-p", "css", "-p", "style_resolver", "--lib", "--test", "it", "--", "will_change"]
+from = '''            | "initial" | "inherit" | "unset" | "revert" | "revert-layer" | "revert-rule"
+'''
+to = ''
+
+[[mutant]]
+name = "parse: default is taken"
+file = "crates/css/src/will_change.rs"
+test = ["cargo", "test", "-q", "-p", "css", "-p", "style_resolver", "--lib", "--test", "it", "--", "will_change"]
+from = '''"revert-rule"
+            | "default" =>'''
+to = '''"revert-rule" =>'''
+
+[[mutant]]
+name = "parse: contents keeps its case"
+file = "crates/css/src/will_change.rs"
+test = ["cargo", "test", "-q", "-p", "css", "-p", "style_resolver", "--lib", "--test", "it", "--", "will_change"]
+from = '''            "contents" => Arc::from("contents"),
+'''
+to = ''
+
+[[mutant]]
+name = "parse: scroll-position keeps its case"
+file = "crates/css/src/will_change.rs"
+test = ["cargo", "test", "-q", "-p", "css", "-p", "style_resolver", "--lib", "--test", "it", "--", "will_change"]
+from = '''            "scroll-position" => Arc::from("scroll-position"),
+'''
+to = ''
+
+[[mutant]]
+name = "parse: a name is in lower case"
+file = "crates/css/src/will_change.rs"
+test = ["cargo", "test", "-q", "-p", "css", "-p", "style_resolver", "--lib", "--test", "it", "--", "will_change"]
+from = '''            _ => Arc::from(name.as_ref()),'''
+to = '''            _ => Arc::from(name.to_ascii_lowercase()),'''
+
+[[mutant]]
+name = "parse: only the last name counts"
+file = "crates/css/src/will_change.rs"
+test = ["cargo", "test", "-q", "-p", "css", "-p", "style_resolver", "--lib", "--test", "it", "--", "will_change"]
+from = '''            all.union(effects_of(name))'''
+to = '''            { let _ = all; effects_of(name) }'''
+
+[[mutant]]
+name = "table: a transform isn't one"
+file = "crates/css/src/will_change.rs"
+test = ["cargo", "test", "-q", "-p", "css", "-p", "style_resolver", "--lib", "--test", "it", "--", "will_change"]
+from = '''"offset-position" => stacks.union(Effects::TRANSFORM),'''
+to = '''"offset-position" => stacks,'''
+
+[[mutant]]
+name = "table: the shorthand offset does nothing"
+file = "crates/css/src/will_change.rs"
+test = ["cargo", "test", "-q", "-p", "css", "-p", "style_resolver", "--lib", "--test", "it", "--", "will_change"]
+from = '''        | "offset" | "offset-path"'''
+to = '''        | "offset-path"'''
+
+[[mutant]]
+name = "table: a filter doesn't flatten"
+file = "crates/css/src/will_change.rs"
+test = ["cargo", "test", "-q", "-p", "css", "-p", "style_resolver", "--lib", "--test", "it", "--", "will_change"]
+from = '''            .union(Effects::FILTER)
+            .union(Effects::FLATTENS)'''
+to = '''            .union(Effects::FILTER)'''
+
+[[mutant]]
+name = "table: opacity flattens nothing"
+file = "crates/css/src/will_change.rs"
+test = ["cargo", "test", "-q", "-p", "css", "-p", "style_resolver", "--lib", "--test", "it", "--", "will_change"]
+from = '''        "opacity" | "-webkit-opacity" => stacks
+            .union(Effects::FLATTENS)'''
+to = '''        "opacity" | "-webkit-opacity" => stacks'''
+
+[[mutant]]
+name = "table: clip-path flattens"
+file = "crates/css/src/will_change.rs"
+test = ["cargo", "test", "-q", "-p", "css", "-p", "style_resolver", "--lib", "--test", "it", "--", "will_change"]
+from = '''        | "mix-blend-mode" => stacks.union(Effects::BACKDROP_ROOT),'''
+to = '''        | "mix-blend-mode" => stacks.union(Effects::BACKDROP_ROOT).union(Effects::FLATTENS),'''
+
+[[mutant]]
+name = "table: z-index stacks whatever the box"
+file = "crates/css/src/will_change.rs"
+test = ["cargo", "test", "-q", "-p", "css", "-p", "style_resolver", "--lib", "--test", "it", "--", "will_change"]
+from = '''        "z-index" => Effects::Z_INDEX,'''
+to = '''        "z-index" => stacks,'''
+
+[[mutant]]
+name = "computed value: always auto"
+file = "crates/css/src/computed.rs"
+test = ["cargo", "test", "-q", "-p", "style", "--test", "it", "--", "will_change"]
+from = '''        WillChange => crate::will_change::to_css(style.rare.will_change.as_deref(), dest),'''
+to = '''        WillChange => crate::will_change::to_css(None, dest),'''
+
+[[mutant]]
+name = "inherit copies nothing"
+file = "crates/css/src/properties.rs"
+test = ["cargo", "test", "-q", "-p", "style", "--test", "it", "--", "will_change"]
+from = '''            if to.rare.will_change != from.rare.will_change {'''
+to = '''            if false {'''
+
+[[mutant]]
+name = "style: no stacking context"
+file = "crates/computed_style/src/lib.rs"
+test = ["cargo", "test", "-q", "-p", "computed_style", "--lib", "--", "will_change", "transform_style"]
+from = '''
+            || self.will_change(WillChangeEffects::STACKING_CONTEXT)'''
+to = ''
+
+[[mutant]]
+name = "style: some of the effects are enough"
+file = "crates/computed_style/src/lib.rs"
+test = ["cargo", "test", "-q", "-p", "computed_style", "--lib", "--", "will_change", "transform_style"]
+from = '''.is_some_and(|will_change| will_change.effects.contains(effects))'''
+to = '''.is_some_and(|will_change| will_change.effects.0 & effects.0 != 0)'''
+
+[[mutant]]
+name = "style: nothing flattens"
+file = "crates/computed_style/src/lib.rs"
+test = ["cargo", "test", "-q", "-p", "computed_style", "--lib", "--", "will_change", "transform_style"]
+from = '''
+            || self.will_change(WillChangeEffects::FLATTENS)'''
+to = ''
+
+[[mutant]]
+name = "style: a transform contains nothing"
+file = "crates/computed_style/src/lib.rs"
+test = ["cargo", "test", "-q", "-p", "computed_style", "--lib", "--", "will_change", "transform_style"]
+from = '''
+                || self.will_change(WillChangeEffects::TRANSFORM)))'''
+to = '''))'''
+
+[[mutant]]
+name = "style: a filter contains nothing"
+file = "crates/computed_style/src/lib.rs"
+test = ["cargo", "test", "-q", "-p", "computed_style", "--lib", "--", "will_change", "transform_style"]
+from = '''
+                    || self.will_change(WillChangeEffects::FILTER)))'''
+to = '''))'''
+
+[[mutant]]
+name = "style: the root's filter contains"
+file = "crates/computed_style/src/lib.rs"
+test = ["cargo", "test", "-q", "-p", "computed_style", "--lib", "--", "will_change", "transform_style"]
+from = '''            || (!is_root
+                && (!self.rare.filter.is_empty()'''
+to = '''            || ((!is_root || self.rare.will_change.is_some())
+                && (!self.rare.filter.is_empty()'''
+
+[[mutant]]
+name = "style: contain contains nothing"
+file = "crates/computed_style/src/lib.rs"
+test = ["cargo", "test", "-q", "-p", "computed_style", "--lib", "--", "will_change", "transform_style"]
+from = '''
+            || (self.will_change(WillChangeEffects::CONTAIN) && self.containment_applies_to_box())'''
+to = ''
+
+[[mutant]]
+name = "style: contain applies to any box"
+file = "crates/computed_style/src/lib.rs"
+test = ["cargo", "test", "-q", "-p", "computed_style", "--lib", "--", "will_change", "transform_style"]
+from = '''(self.will_change(WillChangeEffects::CONTAIN) && self.containment_applies_to_box())'''
+to = '''self.will_change(WillChangeEffects::CONTAIN)'''
+
+[[mutant]]
+name = "style: position contains nothing"
+file = "crates/computed_style/src/lib.rs"
+test = ["cargo", "test", "-q", "-p", "computed_style", "--lib", "--", "will_change", "transform_style"]
+from = '''
+            || self.will_change(WillChangeEffects::POSITION)'''
+to = ''
+
+[[mutant]]
+name = "z-index: not where it applies"
+file = "crates/style_resolver/src/cascade.rs"
+test = ["cargo", "test", "-q", "-p", "style", "--test", "it", "--", "will_change"]
+from = '''        style.box_data.z_index.or_else(|| {
+            style
+                .will_change(computed_style::WillChangeEffects::Z_INDEX)
+                .then_some(0)
+        })'''
+to = '''        style.box_data.z_index'''
+
+[[mutant]]
+name = "z-index: 0 instead of its own"
+file = "crates/style_resolver/src/cascade.rs"
+test = ["cargo", "test", "-q", "-p", "style", "--test", "it", "--", "will_change"]
+from = '''        style.box_data.z_index.or_else(|| {
+            style
+                .will_change(computed_style::WillChangeEffects::Z_INDEX)
+                .then_some(0)
+        })'''
+to = '''        style
+            .will_change(computed_style::WillChangeEffects::Z_INDEX)
+            .then_some(0)
+            .or(style.box_data.z_index)'''
+
+[[mutant]]
+name = "z-index: without will-change too"
+file = "crates/style_resolver/src/cascade.rs"
+test = ["cargo", "test", "-q", "-p", "style", "--test", "it", "--", "will_change"]
+from = '''                .then_some(0)
+        })'''
+to = '''                .then_some(0)
+                .or(Some(0))
+        })'''
+
+[[mutant]]
+name = "layout: absolute boxes go past"
+file = "crates/layout/src/lib.rs"
+test = ["cargo", "test", "-q", "-p", "layout", "--test", "it", "--", "will_change", "containing_"]
+from = '''                    contains_absolute: contains_absolute(&b.style, root),'''
+to = '''                    contains_absolute: b.style.is_positioned()
+                        || contains_out_of_flow(&b.style, root),'''
+
+[[mutant]]
+name = "layout: a cell's are placed against its content"
+file = "crates/layout/src/table.rs"
+test = ["cargo", "test", "-q", "-p", "layout", "--test", "it", "--", "will_change", "containing_"]
+from = '''crate::contains_absolute(&style, false)'''
+to = '''style.is_positioned() || crate::contains_out_of_flow(&style, false)'''
+
+[[mutant]]
+name = "layout: an absolute box stays as will-change comes"
+file = "crates/layout/src/tree_builder.rs"
+test = ["cargo", "test", "-q", "-p", "layout", "--test", "it", "--", "will_change", "containing_"]
+from = '''                        contains_absolute(style, root),
+                        contains_out_of_flow(style, root),'''
+to = '''                        style.is_positioned(),
+                        contains_out_of_flow(style, root),'''
+
+[[mutant]]
+name = "layout: any will-change lays out again"
+file = "crates/layout/src/tree_builder.rs"
+test = ["cargo", "test", "-q", "-p", "layout", "--test", "it", "--", "will_change", "containing_"]
+from = '''let contains_changed = contains(&self.boxes[index].style) != contains(&style);'''
+to = '''let contains_changed = contains(&self.boxes[index].style) != contains(&style) || self.boxes[index].style.rare.will_change != style.rare.will_change;'''
+
+[[mutant]]
+name = "paint: a fixed background stays fixed"
+file = "crates/paint/src/lib.rs"
+test = ["cargo", "test", "-q", "-p", "paint", "--test", "it", "--", "fixed_background", "backdrop_root", "distorts"]
+from = '''
+            || style.will_change(WillChangeEffects::TRANSFORM);'''
+to = ''';'''
+
+[[mutant]]
+name = "paint: no Backdrop Root"
+file = "crates/paint/src/lib.rs"
+test = ["cargo", "test", "-q", "-p", "paint", "--test", "it", "--", "fixed_background", "backdrop_root", "distorts"]
+from = '''
+            || style.will_change(WillChangeEffects::BACKDROP_ROOT);'''
+to = ''';'''
+
+[[mutant]]
+name = "paint: a stacking context is a Backdrop Root"
+file = "crates/paint/src/lib.rs"
+test = ["cargo", "test", "-q", "-p", "paint", "--test", "it", "--", "fixed_background", "backdrop_root", "distorts"]
+from = '''
+            || style.will_change(WillChangeEffects::BACKDROP_ROOT);'''
+to = '''
+            || style.will_change(WillChangeEffects::STACKING_CONTEXT);'''
+
+[[mutant]]
+name = "intersection: only the nearest effect"
+file = "crates/paint/src/intersection.rs"
+test = ["cargo", "test", "-q", "-p", "paint", "--test", "it", "--", "distorts"]
+from = '''            effect = node.parent;
+        }
+        let m = '''
+to = '''            effect = None;
+        }
+        let m = '''
+
+[[mutant]]
+name = "offsetParent: goes past it"
+file = "crates/dom_api/src/geometry.rs"
+test = ["cargo", "test", "-q", "-p", "dom_api", "--test", "it", "--", "offsets_are"]
+from = '''style.is_positioned() || style.will_change(WillChangeEffects::POSITION)'''
+to = '''style.is_positioned()'''

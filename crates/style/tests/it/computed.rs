@@ -1000,6 +1000,32 @@ fn the_properties_parsed_only() {
     assert_eq!(v("auto", "resize"), "both");
 }
 
+/// `will-change`: not inherited, but by `inherit`; computed as written.
+#[test]
+fn will_change_is_computed_as_written() {
+    let styles = styles(
+        "<style>#p { will-change: Transform, CONTENTS, --x }</style>
+         <div id=initial></div>
+         <div id=p><b id=child></b><b id=inherit style='will-change: inherit'></b>
+           <b id=auto class=p style='will-change: auto'></b></div>",
+    );
+    for (id, value) in [
+        ("initial", "auto"),
+        ("p", "Transform, contents, --x"),
+        ("child", "auto"),
+        ("inherit", "Transform, contents, --x"),
+        ("auto", "auto"),
+    ] {
+        assert_eq!(
+            computed_value(&styles[id], "will-change").as_deref(),
+            Some(value),
+            "{id}"
+        );
+    }
+    assert!(styles["inherit"].is_stacking_context());
+    assert!(styles["auto"].rare.will_change.is_none());
+}
+
 /// `image-rendering`: inherited; the prefixed value reads back as it is.
 #[test]
 fn image_rendering_is_inherited() {

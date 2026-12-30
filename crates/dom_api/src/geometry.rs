@@ -11,7 +11,7 @@
 //! `LayoutUnit::Round` (half away from zero); scroll offsets aren't.
 
 use base::numerics::{clamp_round, f32_from_f64, saturated_cast};
-use computed_style::{ComputedStyle, Display};
+use computed_style::{ComputedStyle, Display, WillChangeEffects};
 use dom::names::{self, NameId, local};
 use dom::{DomRect, DomRectList, NodeKind, NodeRef, QuirksMode, Window};
 use elise::Gc;
@@ -419,8 +419,9 @@ fn offset_parent_of<'gc>(
     }
     std::iter::successors(flat_parent(element), |&node| flat_parent(node)).find(|&node| {
         elise::Gc::ptr_eq(cx.retarget(node, Some(element)), node)
-            && (style_says(cx, layout, node, ComputedStyle::is_positioned)
-                || is_fixed_cb(node)
+            && (style_says(cx, layout, node, |style| {
+                style.is_positioned() || style.will_change(WillChangeEffects::POSITION)
+            }) || is_fixed_cb(node)
                 || is_html(cx, node, &[local::BODY, local::TABLE, local::TD, local::TH]))
     })
 }

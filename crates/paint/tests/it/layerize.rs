@@ -2056,7 +2056,7 @@ fn backdrop_root_promotes_only_nearest_ancestor_with_backdrop_descendant() {
            <div style='height: 40px; overflow: auto'><div style='height: 120px; background: blue'></div></div>
          </div>
          <div style='opacity: 0.5; width: 40px; height: 40px; background: green'></div>
-         <div style='isolation: isolate'>
+         <div style='isolation: isolate; will-change: isolation, transform, contain'>
            <div style='width: 40px; height: 40px; backdrop-filter: blur(4px)'></div>
          </div>",
     );
@@ -2086,7 +2086,12 @@ fn backdrop_root_promotes_only_nearest_ancestor_with_backdrop_descendant() {
     );
 
     // Each non-filter Backdrop Root trigger promotes when wrapping a backdrop-filter.
-    for trigger in ["opacity: 0.5", "clip-path: inset(4px)"] {
+    for trigger in [
+        "opacity: 0.5",
+        "clip-path: inset(4px)",
+        "will-change: opacity",
+        "will-change: mix-blend-mode",
+    ] {
         let p = paint_html(&format!(
             "<style>html, body {{ margin: 0 }}</style>
              <div style='{trigger}'>

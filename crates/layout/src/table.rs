@@ -2268,7 +2268,7 @@ trait TableGridLayout: LayoutDriver + Sized {
         // One that is the containing block of the out-of-flow boxes in it
         // (positioned, or a transform or containment makes it one) lays
         // them out against its final height.
-        if (style.is_positioned() || crate::contains_out_of_flow(&style, false) || percent_children)
+        if (crate::contains_absolute(&style, false) || percent_children)
             && height != laid.content_height
         {
             output = Some(self.compute_child_layout(

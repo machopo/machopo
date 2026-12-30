@@ -1728,6 +1728,60 @@ css/css-variables/
 # env(): the whole of `css/css-env/`. What fails waits for `revert-rule`.
 css/css-env/
 
+# will-change: the whole of `css/css-will-change/`. What fails is on non-atomic
+# inline elements, which have no box. Then the tests elsewhere that use it and
+# pass whole: not those of what machopo hasn't (blending, masks, multi-column
+# and fragmentation, `<foreignObject>`).
+css/css-will-change/
+css/CSS2/stacking-context/composite-change-after-scroll-preserves-stacking-order.html
+css/CSS2/stacking-context/opacity-change-parent-stacking-context.html
+css/css-backgrounds/animations/background-color-animation-half-opaque.html
+css/css-backgrounds/animations/background-color-animation-will-change-contents.html
+css/css-backgrounds/background-margin-will-change-root.html
+css/css-box/parsing/padding-computed.html
+css/css-color/body-opacity-0-to-1-stacking-context.html
+css/css-color/clip-opacity-out-of-flow.html
+css/css-color/composited-filters-under-opacity.html
+css/css-color/filters-under-will-change-opacity.html
+css/css-contain/contain-paint-stacking-context-001b.html
+css/css-images/image-orientation/image-orientation-from-image-composited-dynamic1.html
+css/css-images/image-orientation/image-orientation-from-image-composited.html
+css/css-inline/too-big-line-height-crash.html
+css/css-masking/clip-path/clip-path-filter-radius-clips.html
+css/css-overflow/hit-test-stacking-context-parent-border-radius.html
+css/css-overflow/incremental-scroll.html
+css/css-overflow/outline-with-opacity-crash.html
+css/css-overflow/overflow-scroll-resize-visibility-hidden.html
+css/css-overflow/scrollbar-gutter-003.html
+css/css-overflow/scroller-covered-by-empty-svg.html
+css/css-position/crashtests/nested-scroll-in-activating-scroll-container.html
+css/css-position/crashtests/sticky-in-activating-scroll-container.html
+css/css-position/crashtests/sticky-in-transform-in-activating-scroll-container.html
+css/css-position/invalidate-opacity-negative-z-index.html
+css/css-position/position-absolute-dynamic-containing-block.html
+css/css-position/position-absolute-large-negative-inset.html
+css/css-position/sticky/position-sticky-scroll-reposition.html
+css/css-text-decor/invalidation/selection-pseudo-with-decoration-invalidation-001.html
+css/css-text-decor/invalidation/selection-pseudo-with-decoration-invalidation-002.html
+css/css-transforms/animation/rotate-animation-with-will-change-transform-001.html
+css/css-transforms/animation/transform-box-will-change-transform-layer.html
+css/css-transforms/transform-important.html
+css/css-ui/outline-negative-offset-composited-scroll.html
+css/css-ui/resize-child-will-change-transform.html
+css/css-ui/translucent-outline.html
+css/filter-effects/backdrop-filter-backdrop-root-backdrop-filter.html
+css/filter-effects/backdrop-filter-backdrop-root-clip-path.html
+css/filter-effects/backdrop-filter-backdrop-root-filter.html
+css/filter-effects/backdrop-filter-backdrop-root-opacity.html
+css/filter-effects/backdrop-filter-plus-will-change-opacity.html
+css/filter-effects/filter-region-transformed-composited-child-001.html
+html/rendering/non-replaced-elements/tables/tr-transform-and-will-change.html
+pointerevents/pointer-events-none-skip-scroll-will-change-in-iframe.html
+pointerevents/pointer-events-none-skip-scroll-will-change-scrollbar.html
+pointerevents/pointer-events-none-skip-scroll-will-change.html
+svg/painting/subpixel-clip-path-transform.html
+svg/painting/svg-child-will-change-transform-invalidation.html
+
 # CSS Properties and Values API Level 1 (`@property`, `CSS.registerProperty()`,
 # `CSSPropertyRule`, typed custom properties, transitions, and animations):
 # the whole of `css/css-properties-values-api/`. Remaining failures wait for
@@ -5639,7 +5693,7 @@ css/css-text-decor/text-underline-position-horizontal.html
 # are what machopo hasn't (`url()` and SVG's filters, `calc()` written back as
 # written, `sign()`, `add` and `accumulate`). Not those of what machopo hasn't
 # (SVG's `<filter>` and its primitives, `backdrop-filter` on SVG elements or
-# non-atomic inline boxes, `mix-blend-mode`, `will-change`, `zoom`,
+# non-atomic inline boxes, `mix-blend-mode`, `zoom`,
 # `corner-shape`, `view-transition-name`, `popover`, 3D, a filter on an inline
 # element or on the root element's background, `filter()` images), not
 # `backdrop-filter` tests isolated by a synthetic rounded-corner render

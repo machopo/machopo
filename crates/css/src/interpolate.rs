@@ -65,6 +65,8 @@ impl LonghandId {
             | Contain
             | ContainerType
             | ContainerName
+            // css-will-change 1: not animatable.
+            | WillChange
             // css-writing-modes 4: not animatable.
             | Direction
             | UnicodeBidi => AnimationType::NotAnimatable,
@@ -321,6 +323,7 @@ pub const fn style_group(id: LonghandId) -> StyleGroupMask {
         | Contain
         | ContainerType
         | ContainerName
+        | WillChange
         | TransitionProperty
         | TransitionDuration
         | TransitionTimingFunction
@@ -920,6 +923,7 @@ discrete!(
     computed_style::Resize,
     computed_style::ScrollBehavior,
     computed_style::OverflowAnchor,
+    Option<Arc<computed_style::WillChange>>,
     computed_style::FontVariantLigatures,
     computed_style::FontVariantNumeric,
     computed_style::FontVariantEastAsian,
@@ -2875,6 +2879,7 @@ fn visit(id: LonghandId, from: &ComputedStyle, to: &ComputedStyle, op: Op<'_>) -
         Resize => field!(rare.resize),
         ScrollBehavior => field!(rare.scroll_behavior),
         OverflowAnchor => field!(rare.overflow_anchor),
+        WillChange => field!(rare.will_change),
         Cursor => field!(rare_inherited.cursor),
         BorderImageSource => field!(rare.border_image.source),
         BorderImageSlice => field!(rare.border_image.slice),

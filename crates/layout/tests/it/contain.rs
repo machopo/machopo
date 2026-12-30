@@ -135,6 +135,46 @@ fn backdrop_filter_contains_out_of_flow_except_root() {
     assert_eq!(root.rect("f").y, 10.0);
 }
 
+/// `will-change` contains the out-of-flow boxes that the property it names
+/// would (css-will-change 1): `position` the absolute ones only.
+#[test]
+fn will_change_contains_what_its_property_would() {
+    for (value, absolute, fixed) in [
+        ("transform", true, true),
+        ("perspective", true, true),
+        ("offset-path", true, true),
+        ("backdrop-filter", true, true),
+        ("contain", true, true),
+        ("color, position", true, false),
+        ("opacity", false, false),
+        ("top, z-index", false, false),
+        ("contents", false, false),
+    ] {
+        let laid = lay_out(&format!(
+            "{AHEM}<div style='margin-top: 50px; height: 10px; will-change: {value}'><div>
+              <div id=a style='position: absolute; top: 0'>X</div>
+              <div id=f style='position: fixed; top: 0'>X</div>
+             </div></div>"
+        ));
+        let y = |contained| if contained { 50.0 } else { 0.0 };
+        assert_eq!(laid.rect("a").y, y(absolute), "{value}");
+        assert_eq!(laid.rect("f").y, y(fixed), "{value}");
+        assert_eq!(laid.fragment("f").fixed_to_viewport, !fixed, "{value}");
+    }
+    // The root element's filter contains none; its transform does.
+    for (value, fixed_to_viewport) in [("filter", true), ("transform", false)] {
+        let laid = lay_out(&format!(
+            "<html style='will-change: {value}'><body style='margin: 0'>
+             <div style='height: 50px'></div><div id=f style='position: fixed; top: 10px'>X</div>"
+        ));
+        assert_eq!(
+            laid.fragment("f").fixed_to_viewport,
+            fixed_to_viewport,
+            "{value}"
+        );
+    }
+}
+
 /// What paint containment clips, and a fixed box fixed to the viewport,
 /// reach nowhere in the document's size; a fixed box a box around
 /// contains does, there and in a scroll container's overflow; and that
@@ -314,13 +354,15 @@ fn containment_keeps_the_bodys_overflow_to_itself() {
 /// against its height in the row, not its content's.
 #[test]
 fn a_containing_cell_lays_out_against_the_rows_height() {
-    let laid = lay_out(
-        "<table style='border-spacing: 0'><tr><td style='height: 100px; padding: 0'></td>
-           <td id=cell style='contain: layout; padding: 0'><div id=x style='position: absolute; bottom: 0; width: 10px; height: 10px'></div></td></tr></table>",
-    );
-    let (cell, x) = (laid.rect("cell"), laid.rect("x"));
-    assert_eq!(cell.height, 100.0);
-    assert_eq!(x.y + x.height, cell.y + cell.height);
+    for containing in ["contain: layout", "will-change: position"] {
+        let laid = lay_out(&format!(
+            "<table style='border-spacing: 0'><tr><td style='height: 100px; padding: 0'></td>
+               <td id=cell style='{containing}; padding: 0'><div id=x style='position: absolute; bottom: 0; width: 10px; height: 10px'></div></td></tr></table>",
+        ));
+        let (cell, x) = (laid.rect("cell"), laid.rect("x"));
+        assert_eq!(cell.height, 100.0);
+        assert_eq!(x.y + x.height, cell.y + cell.height, "{containing}");
+    }
 }
 
 /// Individual transform properties (`translate`, `scale`, `rotate`) and

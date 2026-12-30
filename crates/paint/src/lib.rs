@@ -60,7 +60,7 @@ use compositor_paint::{Dash, DisplayItemList, FilterQuality, LineCap, PaintFlags
 use computed_style::{
     AppliedTextDecoration, BackgroundAttachment, BackgroundBox, BackgroundClip, BackgroundImage,
     BorderStyle, BoxShadow, CaptionSide, ComputedStyle, EmptyCells, OutlineStyle, Overflow, Sides,
-    TableDisplay,
+    TableDisplay, WillChangeEffects,
 };
 use gfx::{
     Affine, Color, ImageData, NodeId, NodeIdHashMap, NodeIdHashSet, Path, PointF, RRectF, RectF,
@@ -1448,7 +1448,8 @@ impl PrePaint {
     /// `fragment` (held by `arc`, unless the root is walked without one),
     /// at `offset` in `parent`'s space, in place of `old`, the fragment of
     /// the last pre-paint it is (the same one, or its box's last one);
-    /// `transformed` if it is in a box of its frame with a transform.
+    /// `transformed` if it is in a box of its frame with a transform, or a
+    /// `will-change` that names one.
     /// Returns what in it depends on what is outside it.
     #[allow(clippy::too_many_arguments)]
     fn walk(
@@ -1608,7 +1609,10 @@ impl PrePaint {
         // `sorting_context_id` (CSS Transforms 2 §6.1).
         let starts_3d_context = preserves_3d && (sorting_context_id == 0 || !extends_3d_context);
         let own_transform = layout::box_transform(fragment);
-        let transformed = transformed || own_transform.is_some() || preserves_3d;
+        let transformed = transformed
+            || own_transform.is_some()
+            || preserves_3d
+            || style.will_change(WillChangeEffects::TRANSFORM);
         let backface_hidden = style.backface_hidden();
         // Per CSS Transforms 2 §5, `backface-visibility: hidden` on a
         // `preserve-3d` container hides only its own plane, not its
@@ -1727,7 +1731,8 @@ impl PrePaint {
         let is_backdrop_root = style.opacity < 1.0
             || filter.is_some()
             || has_backdrop_filter
-            || fragment.clip_path.is_some();
+            || fragment.clip_path.is_some()
+            || style.will_change(WillChangeEffects::BACKDROP_ROOT);
         if is_backdrop_root {
             let bounds = backdrop_filter
                 .is_some()

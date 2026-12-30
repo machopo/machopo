@@ -1687,6 +1687,57 @@ pub enum ClipPath {
     Url(Arc<str>),
 }
 
+/// What `will-change` announces, where it isn't `auto` (css-will-change 1;
+/// Blink's `StyleWillChangeData`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WillChange {
+    /// As written, in order: what `getComputedStyle()` gives.
+    pub names: Arc<[Arc<str>]>,
+    /// What those that name a property do to the box now.
+    pub effects: WillChangeEffects,
+}
+
+/// What the properties `will-change` names do to a box before they change:
+/// what any value of theirs but the initial one would (css-will-change 1:
+/// "If any non-initial value of a property would cause the element to
+/// create a stacking context, specifying that property in will-change must
+/// cause the element to create a stacking context", and so for containing
+/// blocks).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct WillChangeEffects(u8);
+
+impl WillChangeEffects {
+    pub const NONE: Self = Self(0);
+    /// A stacking context, whatever the box.
+    pub const STACKING_CONTEXT: Self = Self(1);
+    /// `z-index`: a stacking context where `z-index` applies.
+    pub const Z_INDEX: Self = Self(2);
+    /// `transform` and the properties like it: a box contains the absolute
+    /// and the fixed boxes in it, and the fixed backgrounds in it scroll.
+    pub const TRANSFORM: Self = Self(4);
+    /// `filter` and `backdrop-filter`: any but the root element contains
+    /// the absolute and the fixed boxes in it.
+    pub const FILTER: Self = Self(8);
+    /// `contain`: so does a box that containment applies to.
+    pub const CONTAIN: Self = Self(16);
+    /// `position`: it contains the absolute boxes in it, not the fixed.
+    pub const POSITION: Self = Self(32);
+    /// `opacity` and the filters: a `preserve-3d` box is flat.
+    pub const FLATTENS: Self = Self(64);
+    /// A Backdrop Root (Filter Effects 2 § 4.1).
+    pub const BACKDROP_ROOT: Self = Self(128);
+
+    /// Whether it has all of `other`.
+    pub const fn contains(self, other: Self) -> bool {
+        self.0 & other.0 == other.0
+    }
+
+    /// It and `other`.
+    pub const fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+}
+
 /// `contain` (css-contain 2): the containment a box asks for (Blink's
 /// `kContains*` bits). Which of it applies depends on the box: none to a
 /// non-atomic inline box, nor size containment to a table or a cell, nor
@@ -3537,7 +3588,8 @@ pub struct BoxData {
     pub z_index: Option<i32>,
     /// `z_index` where it applies, `None` elsewhere (Blink's
     /// `EffectiveZIndex`): on positioned boxes, and on flex and grid
-    /// items. Style sets it, knowing the parent.
+    /// items. `auto` is 0 there with `will-change: z-index`, which makes
+    /// the box a stacking context. Style sets it, knowing the parent.
     pub effective_z_index: Option<i32>,
 }
 
@@ -3834,6 +3886,8 @@ pub struct RareNonInherited {
     pub perspective: Option<f32>,
     /// `perspective-origin`, initial `50% 50%` (Blink's rare-non-inherited).
     pub perspective_origin: Position2D,
+    /// `will-change`: `None` for `auto`, as nearly every style has it.
+    pub will_change: Option<Arc<WillChange>>,
 }
 
 /// `ComputedStyle`'s font properties, in an `Arc` it shares with its parent
@@ -4507,6 +4561,7 @@ impl ComputedStyle {
                 outline_offset: 0.0,
                 perspective: None,
                 perspective_origin: Position2D::CENTER,
+                will_change: None,
             }),
         }
     }
@@ -4795,6 +4850,7 @@ impl ComputedStyle {
                         outline_offset: 0.0,
                         perspective: None,
                         perspective_origin: Position2D::CENTER,
+                        will_change: None,
                     }
                 })
             });
@@ -4970,8 +5026,8 @@ impl ComputedStyle {
     /// and 2, compositing 1),
     /// a `z-index` that applies, or layout or paint containment (css-contain
     /// 2; on a box it applies to: not a non-atomic inline one, nor a table
-    /// row, row group or column). The root element's is the root stacking
-    /// context.
+    /// row, row group or column), or a `will-change` that names a property
+    /// of these. The root element's is the root stacking context.
     pub fn is_stacking_context(&self) -> bool {
         self.opacity < 1.0
             || self.has_transform()
@@ -4986,6 +5042,16 @@ impl ComputedStyle {
             || self.position == Position::Sticky
             || self.box_data.effective_z_index.is_some()
             || self.contains_layout_or_paint()
+            || self.will_change(WillChangeEffects::STACKING_CONTEXT)
+    }
+
+    /// Whether its `will-change` does all of `effects` to its box.
+    #[inline]
+    pub fn will_change(&self, effects: WillChangeEffects) -> bool {
+        self.rare
+            .will_change
+            .as_ref()
+            .is_some_and(|will_change| will_change.effects.contains(effects))
     }
 
     /// Effective containment combining the `contain` property with any
@@ -5305,6 +5371,7 @@ impl ComputedStyle {
             || (self.rare.clip.is_some() && self.is_out_of_flow())
             || self.rare.isolation == Isolation::Isolate
             || self.contains_paint()
+            || self.will_change(WillChangeEffects::FLATTENS)
     }
 
     /// Whether this element establishes a containing block for all descendants
@@ -5313,10 +5380,25 @@ impl ComputedStyle {
     pub fn contains_fixed_position_objects(&self, is_root: bool) -> bool {
         let transformable = self.display != Display::Inline;
         (transformable
-            && (self.has_transform() || self.has_perspective() || self.has_preserve_3d()))
-            || (!self.rare.filter.is_empty() && !is_root)
-            || (!self.rare.backdrop_filter.is_empty() && !is_root)
+            && (self.has_transform()
+                || self.has_perspective()
+                || self.has_preserve_3d()
+                || self.will_change(WillChangeEffects::TRANSFORM)))
+            || (!is_root
+                && (!self.rare.filter.is_empty()
+                    || !self.rare.backdrop_filter.is_empty()
+                    || self.will_change(WillChangeEffects::FILTER)))
             || self.contains_layout_or_paint()
+            || (self.will_change(WillChangeEffects::CONTAIN) && self.containment_applies_to_box())
+    }
+
+    /// Whether this element establishes a containing block for its
+    /// `position: absolute` descendants, matching Blink's
+    /// `ComputedStyle::CanContainAbsolutePositionObjects`.
+    pub fn contains_absolute_position_objects(&self, is_root: bool) -> bool {
+        self.is_positioned()
+            || self.will_change(WillChangeEffects::POSITION)
+            || self.contains_fixed_position_objects(is_root)
     }
 
     /// Whether the **used** value of `transform-style` is `preserve-3d`
@@ -6175,6 +6257,18 @@ mod tests {
             );
         }
 
+        // So does a `will-change` that names one of these, but not what only
+        // makes a stacking context.
+        for (effects, flat) in [
+            (WillChangeEffects::FLATTENS, true),
+            (WillChangeEffects::STACKING_CONTEXT, false),
+        ] {
+            let mut s = p3d.clone();
+            s.rare_mut().will_change = will_change(effects);
+            assert_eq!(s.forces_flat_transform_style(), flat, "{effects:?}");
+            assert_eq!(s.preserves_3d(), !flat, "{effects:?}");
+        }
+
         // `clip` on non-out-of-flow elements does NOT flatten `preserve-3d`.
         let mut static_clip = p3d.clone();
         static_clip.rare_mut().clip = Some([Some(0.0), Some(10.0), Some(10.0), Some(0.0)]);
@@ -6186,5 +6280,69 @@ mod tests {
         row_paint.display = Display::Table(TableDisplay::Row);
         row_paint.rare_mut().contain = Contain::PAINT;
         assert!(row_paint.preserves_3d());
+    }
+
+    fn will_change(effects: WillChangeEffects) -> Option<Arc<WillChange>> {
+        Some(Arc::new(WillChange {
+            names: Arc::new([]),
+            effects,
+        }))
+    }
+
+    /// What each effect of `will-change` does, and nothing more: a stacking
+    /// context, the containing block of the absolute boxes in it, and of
+    /// the fixed ones; to a block, the root element's, a table row's and a
+    /// non-atomic inline box.
+    #[test]
+    fn will_change_does_what_its_effects_say() {
+        use WillChangeEffects as Effects;
+        let block = Display::Block;
+        let row = Display::Table(TableDisplay::Row);
+        let inline = Display::Inline;
+        let (root, not_root) = (true, false);
+        let none = (false, false, false);
+        for (effects, display, is_root, expected) in [
+            (Effects::NONE, block, not_root, none),
+            (
+                Effects::STACKING_CONTEXT,
+                block,
+                not_root,
+                (true, false, false),
+            ),
+            (Effects::TRANSFORM, block, not_root, (false, true, true)),
+            (Effects::TRANSFORM, block, root, (false, true, true)),
+            (Effects::TRANSFORM, row, not_root, (false, true, true)),
+            (Effects::TRANSFORM, inline, not_root, none),
+            (Effects::FILTER, block, not_root, (false, true, true)),
+            (Effects::FILTER, block, root, none),
+            (Effects::FILTER, inline, not_root, (false, true, true)),
+            (Effects::CONTAIN, block, not_root, (false, true, true)),
+            (Effects::CONTAIN, block, root, (false, true, true)),
+            (Effects::CONTAIN, row, not_root, none),
+            (Effects::CONTAIN, inline, not_root, none),
+            (Effects::POSITION, block, not_root, (false, true, false)),
+            (Effects::POSITION, inline, not_root, (false, true, false)),
+            (Effects::Z_INDEX, block, not_root, none),
+            (Effects::FLATTENS, block, not_root, none),
+            (Effects::BACKDROP_ROOT, block, not_root, none),
+        ] {
+            let mut s = ComputedStyle::initial();
+            s.display = display;
+            s.rare_mut().will_change = will_change(effects);
+            assert_eq!(
+                (
+                    s.is_stacking_context(),
+                    s.contains_absolute_position_objects(is_root),
+                    s.contains_fixed_position_objects(is_root)
+                ),
+                expected,
+                "{effects:?} of {display:?}, root: {is_root}"
+            );
+        }
+        // All of what is asked for, not some.
+        let mut s = ComputedStyle::initial();
+        s.rare_mut().will_change = will_change(Effects::FILTER);
+        assert!(s.will_change(Effects::FILTER));
+        assert!(!s.will_change(Effects::FILTER.union(Effects::CONTAIN)));
     }
 }

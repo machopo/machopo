@@ -554,7 +554,8 @@ fn a_scrolled_element_root() {
 
 /// Whether a target is visible, when asked (Blink's
 /// `HasDistortingVisualEffects`): not under an opacity below 1 or a
-/// filter, its own or an ancestor's; nor transformed but by a translation
+/// filter, its own or an ancestor's, also with an effect between that shows
+/// nothing (`will-change: opacity`'s); nor transformed but by a translation
 /// and the same scale up on both axes (a rotation or a skew distorts, also
 /// with such a scale). Not asked, or not meeting the root, it isn't.
 #[test]
@@ -567,6 +568,8 @@ fn what_distorts_a_target() {
         <div><div id=plain></div></div>\
         <div style='opacity: 0.5'><div id=faded></div></div>\
         <div style='opacity: 1'><div id=opaque></div></div>\
+        <div style='will-change: opacity, filter'><div id=announced></div></div>\
+        <div style='opacity: 0.5'><div id=faded-around style='will-change: opacity'></div></div>\
         <div><div id=blurred style='filter: blur(1px)'></div></div>\
         <div style='transform: translate(5px, 5px)'><div id=moved></div></div>\
         <div style='transform: scale(2)'><div id=bigger></div></div>\
@@ -588,6 +591,8 @@ fn what_distorts_a_target() {
         "plain",
         "faded",
         "opaque",
+        "announced",
+        "faded-around",
         "blurred",
         "moved",
         "bigger",
@@ -601,7 +606,7 @@ fn what_distorts_a_target() {
     .into_iter()
     .filter(|id| visible(id, true))
     .collect();
-    assert_eq!(all, ["plain", "opaque", "moved", "bigger"]);
+    assert_eq!(all, ["plain", "opaque", "announced", "moved", "bigger"]);
     assert!(!visible("plain", false), "not asked");
 }
 

@@ -267,6 +267,7 @@ pub enum LonghandId {
     Resize,
     ScrollBehavior,
     OverflowAnchor,
+    WillChange,
     Cursor,
     BorderImageSource,
     BorderImageSlice,
@@ -556,7 +557,7 @@ impl LonghandId {
     }
 
     /// Every longhand, in declaration order.
-    pub const ALL: [Self; 271] = [
+    pub const ALL: [Self; 272] = [
         Display,
         BoxSizing,
         Position,
@@ -770,6 +771,7 @@ impl LonghandId {
         Resize,
         ScrollBehavior,
         OverflowAnchor,
+        WillChange,
         Cursor,
         BorderImageSource,
         BorderImageSlice,
@@ -1069,6 +1071,7 @@ impl LonghandId {
             "resize" => Resize,
             "scroll-behavior" => ScrollBehavior,
             "overflow-anchor" => OverflowAnchor,
+            "will-change" => WillChange,
             "cursor" => Cursor,
             "border-image-source" => BorderImageSource,
             "border-image-slice" => BorderImageSlice,
@@ -1347,6 +1350,7 @@ impl LonghandId {
             Resize => "resize",
             ScrollBehavior => "scroll-behavior",
             OverflowAnchor => "overflow-anchor",
+            WillChange => "will-change",
             Cursor => "cursor",
             BorderImageSource => "border-image-source",
             BorderImageSlice => "border-image-slice",
@@ -2589,6 +2593,7 @@ impl LonghandId {
                     _ => return Option::None,
                 })
             })?),
+            WillChange => Value::WillChange(crate::will_change::parse(input)?),
             Cursor => Value::Cursor(Box::new(crate::cursor::parse(input)?)),
             TransitionProperty => Value::TransitionProperties(parse_transition_property(input)?),
             TransitionDuration => Value::Times(parse_list(input, |i| parse_time(i, true))?),
@@ -3547,6 +3552,8 @@ pub enum Value {
     Resize(computed_style::Resize),
     ScrollBehavior(computed_style::ScrollBehavior),
     OverflowAnchor(computed_style::OverflowAnchor),
+    /// `will-change`: `None` is `auto`.
+    WillChange(Option<Arc<computed_style::WillChange>>),
     Cursor(Box<crate::cursor::SpecifiedCursor>),
     BorderImageSource(Box<SpecifiedImage>),
     BorderImageSlice(Box<computed_style::BorderImageSlice>),
@@ -3758,6 +3765,7 @@ impl Value {
             | Self::Resize(_)
             | Self::ScrollBehavior(_)
             | Self::OverflowAnchor(_)
+            | Self::WillChange(_)
             | Self::Cursor(_)
             | Self::BorderImageSlice(_)
             | Self::BorderImageRepeat(..)
@@ -6070,6 +6078,11 @@ pub fn apply(
         (Resize, Value::Resize(v)) => style.rare_mut().resize = v,
         (ScrollBehavior, Value::ScrollBehavior(v)) => style.rare_mut().scroll_behavior = v,
         (OverflowAnchor, Value::OverflowAnchor(v)) => style.rare_mut().overflow_anchor = v,
+        (WillChange, Value::WillChange(v)) => {
+            if style.rare.will_change != v {
+                style.rare_mut().will_change = v;
+            }
+        }
         (Cursor, Value::Cursor(v)) => {
             let cursor = v.compute();
             if style.rare_inherited.cursor != cursor {
@@ -6588,6 +6601,11 @@ fn copy(id: LonghandId, from: &ComputedStyle, to: &mut ComputedStyle) {
         Resize => to.rare_mut().resize = from.rare.resize,
         ScrollBehavior => to.rare_mut().scroll_behavior = from.rare.scroll_behavior,
         OverflowAnchor => to.rare_mut().overflow_anchor = from.rare.overflow_anchor,
+        WillChange => {
+            if to.rare.will_change != from.rare.will_change {
+                to.rare_mut().will_change = from.rare.will_change.clone();
+            }
+        }
         Cursor => {
             if to.rare_inherited.cursor != from.rare_inherited.cursor {
                 to.rare_inherited_mut().cursor = from.rare_inherited.cursor.clone();

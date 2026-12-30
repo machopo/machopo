@@ -2171,6 +2171,36 @@ fn z_index_applies_to_flex_items() {
     assert_eq!(style_of(&s, "block").stack_level(), 0);
 }
 
+/// `will-change: z-index` makes a stacking context of a box that `z-index`
+/// applies to, at level 0 while it is `auto`; of no other box.
+#[test]
+fn will_change_z_index_where_z_index_applies() {
+    let s = styles(
+        "<style>.w { will-change: color, z-index }</style>
+         <p id=static class=w></p>
+         <p id=relative class=w style='position: relative'></p>
+         <p id=level class=w style='position: relative; z-index: -2'></p>
+         <p id=unnamed style='position: relative; will-change: top'></p>
+         <div style='display: flex'><p id=item class=w><b id=in-item class=w></b></p></div>
+         <div style='display: grid'><p id=cell class=w></p></div>",
+    );
+    for (id, stacking_context, level) in [
+        ("static", false, 0),
+        ("relative", true, 0),
+        ("level", true, -2),
+        ("unnamed", false, 0),
+        ("item", true, 0),
+        ("in-item", false, 0),
+        ("cell", true, 0),
+    ] {
+        let style = style_of(&s, id);
+        assert_eq!(style.is_stacking_context(), stacking_context, "{id}");
+        assert_eq!(style.stack_level(), level, "{id}");
+    }
+    // Its own value is as it was.
+    assert_eq!(style_of(&s, "relative").box_data.z_index, None);
+}
+
 #[test]
 fn position_insets_and_z_index_on_positioned_boxes() {
     use computed_style::{LengthPercentageOrAuto, Position};

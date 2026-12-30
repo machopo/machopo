@@ -1082,6 +1082,7 @@ fn longhand_to_css(style: &ComputedStyle, id: LonghandId, dest: &mut String) {
         }),
         ScrollBehavior => dest.push_str(scroll_behavior_name(style.rare.scroll_behavior)),
         OverflowAnchor => dest.push_str(overflow_anchor_name(style.rare.overflow_anchor)),
+        WillChange => crate::will_change::to_css(style.rare.will_change.as_deref(), dest),
         Cursor => crate::cursor::to_css(&style.rare_inherited.cursor, dest),
         BorderImageSource => crate::border_image::source_to_css(style, dest),
         BorderImageSlice => crate::border_image::slice_to_css(&style.rare.border_image.slice, dest),

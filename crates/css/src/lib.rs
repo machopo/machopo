@@ -73,6 +73,7 @@ pub mod svg;
 pub mod text_decor;
 pub mod values;
 pub mod variables;
+mod will_change;
 
 pub use crate::canvas::{
     CanvasColor, CanvasSpacing, SpecifiedCanvasFont, canvas_current_color, canvas_font_parent,

@@ -101,11 +101,12 @@
 | `clip-path`、`mask-image`、`mix-blend-mode`、`isolation`、`view-transition-name`、`-webkit-box-reflect` | 是 | — | — | — |
 | `z-index` | 只有 `z-index` 對它有作用時 | — | — | — |
 
-- shorthand 和別名先展開，所以 `mask` 和 `-webkit-transform` 也算。
+- shorthand 和別名和它們的 longhand 一樣，所以 `mask` 和 `-webkit-transform` 也算（都列在同一張照名字的表裡：`css` 的 `will_change::effects_of`）。
 - 表裡有 machopo 還沒有的 property（`offset-path`、`mask-image`……）：只認名字，不等它們做完。Chrome 認得，頁面的疊放就要一樣。
 - 接的地方都已經有單一的函式：`is_stacking_context`、`contains_fixed_position_objects`、`forces_flat_transform_style`、taffy 的 `is_containing_block`、固定的背景。
-- `opacity`、`filter` 這幾個也讓元素成為 `backdrop-filter` 取樣的界線（Backdrop Root）。
-- **旗標變了才重新排版**；只有名字不同（`will-change: color` 換成 `auto`）什麼都不用做。script 常在動畫前後開關它，這一點要有測試。
+- `opacity`、`filter`、`backdrop-filter`、`clip-path`、`mask-image` 和 `mix-blend-mode` 也讓元素成為 `backdrop-filter` 取樣的界線（Backdrop Root）。
+- `z-index` 對元素有沒有作用只有 style 知道（要看 parent），所以在算 `effective_z_index` 時處理：有作用而且是 `auto` 的當成 0，就是一個在第 0 層的 stacking context，不必多存東西。
+- **裡面的絕對定位或 `fixed` 換了 containing block 才重新排版**，和 `transform` 出現或消失時一樣；裡面沒有這種盒子，或只有名字不同（`will-change: color` 換成 `auto`），就不排版。script 常在動畫前後開關它，這一點要有測試。
 
 非 atomic 的 inline 元素（`<span>`）沒有盒子，`will-change` 在上面沒有作用，和 `opacity` 現在一樣，等路線圖的 C6。
 

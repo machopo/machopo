@@ -40,8 +40,8 @@ use crate::svg_gradient::Lookups;
 use crate::{
     BoxRole, BoxTree, BoxTreeUpdate, Child, ContentContext, DocumentBoxes, LAYOUT_VIEW, LayoutBox,
     NodeId, NodeIdHashSet, StyleDifference, TextContext, applies_any_containment, block_item_style,
-    box_style, contains_out_of_flow, counters, list_items, role_taffy_style, table,
-    visible_overflow, webkit_box_item,
+    box_style, contains_absolute, contains_out_of_flow, counters, list_items, role_taffy_style,
+    table, visible_overflow, webkit_box_item,
 };
 
 fn control<'a, 'gc>(dom: &'a Cx<'a, 'gc>, node: NodeRef<'gc>) -> ControlElement<'a, 'gc> {
@@ -1716,13 +1716,18 @@ impl BoxTree {
                         inline.set_container_style(container);
                     }
                 }
-                // A transform, `perspective`, `filter`, or `backdrop-filter`
-                // makes the box the containing block of the out-of-flow boxes
-                // in it: one coming or going lays it out again if there are
-                // any.
+                // A transform, `perspective`, `filter`, `backdrop-filter` or
+                // a `will-change` that names one makes the box the containing
+                // block of the out-of-flow boxes in it: one coming or going
+                // lays it out again if there are any.
                 let root = self.boxes[index].role == BoxRole::RootElement;
-                let contains_changed = contains_out_of_flow(&self.boxes[index].style, root)
-                    != contains_out_of_flow(&style, root);
+                let contains = |style: &ComputedStyle| {
+                    (
+                        contains_absolute(style, root),
+                        contains_out_of_flow(style, root),
+                    )
+                };
+                let contains_changed = contains(&self.boxes[index].style) != contains(&style);
                 self.boxes[index].style = style;
                 self.mark_needs_fragment(index);
                 if contains_changed && self.has_out_of_flow_below(index) {

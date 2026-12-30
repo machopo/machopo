@@ -326,6 +326,60 @@ fn filters() {
     assert_eq!(read_back("isolation", "none"), None);
 }
 
+/// `will-change`: names as the author wrote them, its own keywords in
+/// lower case.
+#[test]
+fn will_change() {
+    assert_values(&[
+        ("will-change", "AUTO", "auto"),
+        ("will-change", "CONTENTS", "contents"),
+        (
+            "will-change",
+            "Scroll-Position,transform",
+            "scroll-position, transform",
+        ),
+        ("will-change", "TRANSFORM", "TRANSFORM"),
+        (
+            "will-change",
+            "transform , Not-A-Property, --Var, transform",
+            "transform, Not-A-Property, --Var, transform",
+        ),
+        // An identifier is escaped where it has to be.
+        ("will-change", r"\31 st", r"\31 st"),
+    ]);
+    for value in [
+        "",
+        "auto, transform",
+        "transform, auto",
+        "transform opacity",
+        "transform,",
+        ", transform",
+        "'transform'",
+        "1px",
+        "none",
+        "all",
+        "ALL",
+        "will-change",
+        "default",
+        "transform, none",
+        "transform, all",
+        "transform, will-change",
+        "transform, default",
+        "transform, initial",
+        "transform, inherit",
+        "transform, unset",
+        "transform, revert",
+        "transform, revert-layer",
+        "transform, revert-rule",
+    ] {
+        assert_eq!(
+            read_back("will-change", value),
+            None,
+            "will-change: {value}"
+        );
+    }
+}
+
 /// `backdrop-filter` and its legacy alias `-webkit-backdrop-filter` share
 /// `filter`'s grammar and canonicalize to `backdrop-filter` (filter-effects 2).
 #[test]

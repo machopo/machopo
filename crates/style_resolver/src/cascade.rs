@@ -2290,9 +2290,15 @@ fn adjust_with_flags(
     }
     // `z-index` applies to positioned boxes and to flex and grid items, a
     // `-webkit-box`'s items too: Blink's `StyleAdjuster` sets its
-    // effective value.
+    // effective value. Where it applies, `will-change: z-index` makes a
+    // stacking context of the box before it has one: at level 0, where a
+    // box with `auto` is painted.
     let effective_z_index = if style.is_positioned() || in_flex_or_grid || in_webkit_box {
-        style.box_data.z_index
+        style.box_data.z_index.or_else(|| {
+            style
+                .will_change(computed_style::WillChangeEffects::Z_INDEX)
+                .then_some(0)
+        })
     } else {
         None
     };

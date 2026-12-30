@@ -275,13 +275,19 @@ fn a_fixed_background_under_a_transform_scrolls() {
         "rotate: 10deg",
         "perspective: 100px",
         "transform-style: preserve-3d",
+        "will-change: transform",
+        "will-change: color, offset-path",
     ] {
         let p = paint_html(&format!(
             "<div style='{style}'><div class=b style='background: {G} fixed'></div></div>"
         ));
         assert_eq!(p.fills(), [image(at)], "in a box of {style}");
     }
-    for style in ["transform: translate(0)", "transform-style: preserve-3d"] {
+    for style in [
+        "transform: translate(0)",
+        "transform-style: preserve-3d",
+        "will-change: perspective",
+    ] {
         let p = paint_html(&format!(
             "<div class=b style='{style}; background: {G} fixed'></div>"
         ));
@@ -290,7 +296,7 @@ fn a_fixed_background_under_a_transform_scrolls() {
     // Not after such a box, nor with what isn't a transform.
     let p = paint_html(&format!(
         "<div style='transform: translate(0)'></div>
-         <div style='filter: invert(1); opacity: 0.5'>
+         <div style='filter: invert(1); opacity: 0.5; will-change: filter, position'>
          <div class=b style='background: {G} fixed'></div></div>"
     ));
     assert_eq!(p.fills(), [fixed(ALL, at)]);
