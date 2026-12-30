@@ -85,9 +85,9 @@ Vello 裡面本來就有這條線。`vello_gpu` 把一個場景排成一連串�
 多一種訊息「畫這些 tile」（`protocol::gpu_raster` 的 `TileBatch`），和現在送像素的 `CreateSharedImage` 走同一條通道、同樣在用到它們的 frame 之前送，所以不用另外對時：
 
 - **它是整個 renderer process 的，不是 `CompositorFrameSinkMsg` 的一種**：字的快取整個 process 一份，每一批都接著上一批，不管 tile 是哪個 sink 的。sink 已經不在的那些也照樣畫，後面的批次會用到它帶來的字。
-- 每個 tile 的編號和大小在訊息裡，其他的（pass、要加進快取的字、用到哪些圖片）放在共用記憶體的 region，一塊 256 KiB，一批最多 64 塊。大小和放像素的一樣，兩種才能輪流用同一批 region；長度不同的話，先來的會把額度用完，另一種永遠等不到。
-- **一批會說自己是不是第一批**。是的話 GPU process 換一個新的執行的一半；不是、前一批又沒畫成，就不畫。
-- **上限是兩邊共用的常數**，不用由 GPU process 告訴 renderer，它們本來就是同一個 build。GPU process 只說「現在可以用 GPU 畫」和「現在不行」。
+- 每個 tile 的編號和大小在訊息裡，其他的（pass、要加進快取的字、用到第幾張圖片）放在共用記憶體的 region，一塊 256 KiB，一批最多 64 塊。大小和放像素的一樣，兩種才能輪流用同一批 region；長度不同的話，先來的會把額度用完，另一種永遠等不到。
+- **重新開始時先說一聲**（`GpuRasterMsg::Begin`）：之後的都不靠之前的，GPU process 換一個新的執行的一半，圖片也從頭。沒說、前一批又沒畫成，就不畫。
+- **上限是兩邊共用的常數**，不用由 GPU process 告訴 renderer，它們本來就是同一個 build。只有圖片的例外（下面的「圖片」）。GPU process 只說「現在可以用 GPU 畫」和「現在不行」。
 - **整批的形狀、覆蓋率、顏色各合成一份，GPU process 只上傳一次**，每個 tile 的 pass 只說用哪一段。每個 tile 各上傳各的時，一個 pass 要兩倍以上的 CPU 時間（`details.md` 的「第 1 段的原型：真的網頁」）。
 - GPU process 一批只 submit 一次。不和它自己要畫的 frame 併成同一次：試過，省不了什麼。
 - 沒有空的 region 時 renderer 等，和現在一樣，所以不會無限堆積。
@@ -102,6 +102,7 @@ renderer 可能被攻破，所以資料一律當成不可信的（`viz` 的規�
 - **每個 renderer 的字、圖片和中間的 texture 各自一份**，編號只在自己的裡面找，指不到別人的。
 - **數量有上限**：一批的位元組和命令（pass、換貼圖、改快取）各有一個，中間的 texture 有張數和邊長的。記錄的一半照同一份上限先擋：放不下的 tile 整個收回來，等下一批；自己一批還放不下的由 CPU 畫。所以正常的 renderer 不會送出被拒絕的東西。GPU 的工作還是可能太多，那時和現在一樣靠 watchdog。
 - **一批要畫到它拿到的每一塊 tile，而且都先清掉**：少畫一塊，那塊記憶體以前的內容就會被看到。
+- **圖片的記憶體算在 process 的帳上**，超過就是壞訊息；和別的 shared image 一起算進全部的上限，那個滿了只當成 GPU 的記憶體不夠。沒到齊的圖片不能畫，texture 不會露出別人以前的內容。
 - **沒畫成分三種**，都只影響那一個 renderer：
   - 來得太晚（GPU 的裝置剛換掉、前一批沒畫成）：不畫，不算誰的錯。
   - 資料不對：壞訊息。
@@ -158,9 +159,13 @@ machopo 用得到的畫法，2026-12-29 各畫一次、和 CPU 的結果比過�
 
 ### 圖片
 
-- 解碼和縮小照舊在 renderer 做；選好的那一層第一次用到時送過去一次，GPU process 留著。
-- renderer 決定留哪些、放掉哪些（和 tile 一樣），GPU process 只守上限。Chromium 也是 renderer 的 `GpuImageDecodeCache` 決定。
-- canvas 每畫一次就是新的圖片，整張送一次。
+- 解碼和縮小照舊在 renderer 做；選好的那一層第一次用到時送過去一次，GPU process 留著，一張圖片一張 texture。Chromium、Firefox 也是在 CPU 上解碼（`details.md` 的「圖片」）。
+- **renderer 決定留哪些、放掉哪些**（和 tile 一樣），GPU process 只守上限。Chromium 也是 renderer 的 `GpuImageDecodeCache` 決定。上限（「已決定的事項」第 8 條）要看機器有多少記憶體，sandbox 裡的 renderer 不知道，所以由 Browser 告訴 GPU process，GPU process 說「可以用 GPU 畫」時一起告訴 renderer。
+- **和字的快取一樣是整個 process 一份、和 tile 走同一條通道**：先送「這幾張不用了」，再送新圖片的像素，再送用到它們的那一批 tile。兩邊照同樣的順序加減，算出來的量永遠一樣，所以 GPU process 的上限就是 renderer 的上限，不用多留。
+- 圖片的像素裝進和 tile 一樣大的 region，一塊裡可以有好幾張小的；大的分成好幾塊，全部到齊才畫得了。
+- 圖片已經在 GPU 上時不必再解碼：CPU 那份快取丟掉了也沒關係。
+- 一批 tile 用到的圖片在那一批送出去之前不丟。放不下時先送出這一批，再騰位子；一個 tile 自己就放不下，或圖片比 texture 的上限（8,192）大時，那個 tile 由 CPU 畫。
+- canvas 每畫一次就是新的圖片，整張送一次；舊的那張沒有人要了，下一批就放掉。
 
 ### tile 的大小
 
@@ -257,14 +262,17 @@ machopo 用得到的畫法，2026-12-29 各畫一次、和 CPU 的結果比過�
 7. **shader 還沒編好之前先用 CPU 畫，編好之後整頁換成 GPU**。第一個畫面因此不會比現在晚，驅動編得很慢或編不出來時網頁照樣看得到。換過去時看得到的部分重畫一次，全部好了才換上去；走的是 GPU process 換掉時就有的那條路。沒有查到別的瀏覽器這樣做。
    - 不選等編好再畫（Chromium、Firefox）：編多久，第一個畫面就晚多久，我們的 GPU process 又用不到驅動存在硬碟上的快取。它只在 shader 晚一點點時比較好：錄下來的 11 個網站算起來，最多早約 10 ms。
    - 做完時在真的視窗量第一個畫面，不能比現在慢（2026-12-30 在 Linux 上量過，沒有變慢：`details.md` 的「啟動」）。
+8. **圖片在 GPU 上和 tile 分開算，一個 renderer process 最多 256 MiB**，記憶體不到 4 GB 的機器 128 MiB，和 Chromium 的 renderer 一樣。量過的 11 頁最多的是 Stripe，195 MiB，所以往回捲也不用再傳；一次更新最多用到 53 MiB，4K 的視窗也放得下（`details.md` 的「圖片」）。它是上限，多數網頁只用到幾 MiB；滿了丟最久沒用的，process 裡的分頁都不在畫面上時全放。
+   - 不選一律 128 MiB：Stripe 和 Apple 往回捲要再傳一部分，4K 的視窗可能剛好不夠。
+   - 不選和 tile 合算：圖片多時會擠掉 tile，還要另外決定先丟哪一種。沒有查到別人這樣做。
+   - 不選「不設上限，一陣子沒用到就丟」（Firefox）：我們的 tile 畫好就不再用圖片，還在畫面上的也會被當成沒人用。
 
 ## 待決定
 
 括號裡是哪一段開始前要決定，寫的看法都還沒有確認。
 
-1. **（第 3 段）圖片在 GPU 上最多佔多少**，和 tile 的記憶體合算還是分開。
-2. **（第 4 段）tile 的大小**：照 Chromium，還是自己量出來的。
-3. **（第 5 段）CI 上要不要拿一部分 reftest 用 GPU 的路在 lavapipe 上再跑一次**。
+1. **（第 4 段）tile 的大小**：照 Chromium，還是自己量出來的。
+2. **（第 5 段）CI 上要不要拿一部分 reftest 用 GPU 的路在 lavapipe 上再跑一次**。
 
 ## 之後的可能
 

@@ -352,9 +352,9 @@ device 建好就在背景開始編的話，算起來約 150 ms 編好，剛好�
 - 只往下捲，沒有捲回去。上限 128 時，Stripe 和 Apple 捲回去要再傳丟掉的那些；256 時這 11 頁都不用。
 - 視窗越大，一次更新用到的越多。4K 全螢幕的像素是這裡的兩倍，沒有量。
 
-別家的上限：
+別家怎麼做、上限多少（解碼都在 CPU 上，GPU 只負責縮放、貼上、混色；JPEG、PNG 的壓縮資料要從頭依序解，不適合 GPU）：
 
-- **Chromium**：兩層。renderer 一次 raster 最多用 256 MiB（記憶體不到 4 GB 的機器 128 MiB，低階的 32 MiB；`image_decode_cache_utils.cc`），最多留 2,000 張，分頁隱藏時全放；GPU process 替所有 renderer 合起來留 256 MiB（不到 4 GB 的 192 MiB；`service_transfer_cache.cc`），滿了丟最久沒用的。和 tile 的分開算。
+- **Chromium**：照片多半以 YUV 傳過去，由 GPU 換成 RGB（`jpeg_image_decoder.cc` 的 `CanDecodeToYUV`），一個像素 1.5 到 3 bytes；我們一律 RGBA，4 bytes。上限有兩層。renderer 一次 raster 最多用 256 MiB（記憶體不到 4 GB 的機器 128 MiB，低階的 32 MiB；`image_decode_cache_utils.cc`），最多留 2,000 張，分頁隱藏時全放；GPU process 替所有 renderer 合起來留 256 MiB（不到 4 GB 的 192 MiB；`service_transfer_cache.cc`），滿了丟最久沒用的。和 tile 的分開算。
 - **WebKit 的 Linux 版**：Skia 在 GPU 上的東西合起來 256 MiB（不到 4 GB 的 80 MiB，不到 2 GB 的 48 MiB；`PlatformDisplaySkia.cpp`）。
 - **Firefox**：沒有固定的上限。自己一張 texture 的大圖合起來超過 8 MiB，就開始丟一陣子沒用到的，超過越多、等得越短；最近一個畫面用到的不丟（`texture_cache.rs`）。它每個畫面都重新用圖片拼，所以畫面上的一直算「剛用過」；我們的 tile 畫好就不再用圖片。
 
