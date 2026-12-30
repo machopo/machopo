@@ -124,7 +124,7 @@
 
 這是同一天重量過的。第一次量時大的 tile 算成整個畫面一塊，「和 A 比」因此量成 0.39 和 0.38，決定第 5 條時看的是那兩個數字（`details.md`）。
 
-- **MotionMark 現在的數字**：前七項合起來 1,063，第八項（Suits）跑不了，machopo 沒有它要的 SVG 介面。各項在 `details.md` 的「MotionMark」。
+- **MotionMark 那時的數字**：前七項合起來 1,063，後來發現不能拿來比，原因在 `details.md` 的「MotionMark」。第八項（Suits）跑不了，machopo 沒有它要的 SVG 介面。
 - **彩色 emoji 畫錯的原因**：找到了，`details.md` 的「`vello_gpu` 畫得了什麼」。
 - **檢查**：上游的 GPU 畫面測試經過兩半跑，740 個過、0 個失敗（lavapipe，沒有在 Radeon 上跑）；11 頁的每一塊 tile 和 CPU 的像素比過。原型沒有寫自己的測試，也沒有跑 mutation test、`sanity.py` 和 clippy。
 
@@ -357,15 +357,17 @@
 
 在另外兩台上做下面這些，結果寫在這一節，各平台一段。
 
-**怎麼打開**：`machopo --gpu-raster=gpu`。log 有一行 `viz: the shaders that draw tiles are compiled` 就是可以用了；`viz: no tiles are drawn on the GPU` 是沒有能用的 GPU。測試的工具沒有這個開關，要跑「打開的」時，暫時把 `crates/shell/src/main.rs` 的預設值和 `crates/shell/src/lib.rs` 的 `gpu_raster: GpuRasterDrivers::Off` 改成 `GpuRasterDrivers::Gpu`，跑完改回來，不要 commit。
+**怎麼打開**：`machopo --gpu-raster=gpu`。log 有一行 `viz: the shaders that draw tiles are compiled` 就是可以用了；`viz: no tiles are drawn on the GPU` 是沒有能用的 GPU。測試的工具沒有這個開關，要跑「打開的」時，暫時改下面兩處，跑完改回來，不要 commit。改了之後先確認真的有用 GPU 畫（log 有第一行），不然測的還是 CPU 畫的：
+   - `crates/shell/src/main.rs` 的預設值 `gpu_raster: GpuRasterDrivers::Off` 改成 `GpuRasterDrivers::Gpu`：reftest、WPT 和 `test.py scenarios --window` 用的。
+   - `crates/shell/tests/scenarios.rs` 的 `set_gpu_preferences` 加上 `gpu_raster: GpuRasterDrivers::Gpu`：不帶 `--window` 的 `test.py scenarios` 用的，它不看上面那個預設值。
 
 1. **畫得對不對**
    - 在真的顯示卡上：`cargo test -p raster gpu`、`cargo test -p viz -- gpu_raster tiles::`、`cargo test -p shell --test it gpu_raster`。`raster` 的那一個把每一種畫法都和 CPU 的比。
-   - `test.py reftest` 和 `test.py scenarios --window`，預設的和打開的各一次。Linux 上打開時，reftest 有 2 到 4 個只差四捨五入，每次不一樣（第 4 段的檢查）；別的平台不一樣的話，把是哪幾個、差多少寫下來。
+   - `test.py reftest` 和 `test.py scenarios --window`，預設的和打開的各一次。Linux 上打開時，reftest 有 2 到 4 個只差四捨五入，每次不一樣（原因在下面「Linux」的第一條）；別的平台不一樣的話，把是哪幾個、差多少寫下來。
    - 打開之後用手看：捲動、拖著邊改視窗大小、縮放、換分頁、最小化再打開、睡眠再醒來；字清不清楚，有沒有閃或留著舊的內容。
 2. **有沒有變快**，插著電、機器空著時量：
    - 先跑 `python3 scripts/bench/raster/raster_test.py`，工具自己要過。
-   - 真實網站的錄檔不在 repo 裡：從 Linux 的那台複製 `../third_party/recorded_pages/`，或用 `bench.py raster --record` 自己錄一份。數字只和同一台、同一份錄檔的比。
+   - 真實網站的錄檔不在 repo 裡：從 Linux 的那台複製 `../third_party/recorded_pages/`（8 個 zip，63 MB），或用 `bench.py raster --record` 自己錄一份。數字只和同一台、同一份錄檔的比。
    - `python3 scripts/bench.py raster --runs 2 --gpu-raster off --name 5-off-1`，再換成 `gpu`、`5-gpu-1`，然後兩種各再一輪。比第四張表的「Tiles, ms」：兩個 process 合計的。CPU 時間那幾欄只有 Linux 有。
    - **tile 的大小**：把 `protocol::gpu_raster::MAX_TILE_SIZE` 改成 1024×512 和 4096×512 各量一次（`details.md` 的「tile 的大小」有 Linux 的）。要差到比兩輪之間的差距大，才值得提。
 3. **啟動**：真的視窗載入本機一頁文字，`off` 和 `gpu` 交錯各開 40 次，從啟動程式到第一個畫面畫完（`details.md` 的「啟動」）。
@@ -381,3 +383,19 @@
 - **GPU 的記憶體**：`wgpu` 預設一次跟驅動要 128 MiB 以上，大半沒用到，CPU 畫也一樣。改成省記憶體的設定，時間沒有變；捲到底時，GPU 畫的 Wikipedia 從 482 MiB 降到約 230 MiB。數字、還多出多少在 `details.md` 的「GPU 的記憶體」。`viz` 全部的測試在顯示卡和 lavapipe 上各跑五次都過；把設定改回去，新的測試會失敗。
 - **圖片送上 GPU 之後，CPU 那一份丟掉**：圖多的四頁，renderer 少用 99 到 138 MiB，時間沒有變（`details.md` 的「圖片在 CPU 的那一份」）。`raster` 179 個、`compositor` 317 個測試都過，`raster` 和 `shell` 的 GPU 測試在 lavapipe 上也過。弄壞 10 處，9 處有測試失敗；另一處（送失敗時不丟）和原本的一樣，因為送失敗時整份記錄已經不在了。
 - **耗電**：用電池，慢慢捲或停著時 GPU 畫沒有比較耗電，晶片少 1% 到 2%（`details.md` 的「耗電」）。
+- **MotionMark**：GPU 畫的七項合起來是 CPU 畫的 1.43 倍，只有 Multiply 慢 6%（`details.md` 的「MotionMark」）。
+- **情境在最後的程式上重跑**，改的是上面「怎麼打開」的兩處，也數了 GPU process 畫的次數：不用視窗的 184 個都過，視窗的 135 個裡過 134 個（沒過的照舊是 `backgrounds`）。
+
+**預設打開，和收尾**（5d；macOS 和 Windows 都過了才做，哪一台做都可以）
+
+1. **先決定** CI 上要不要拿一部分 reftest 用 GPU 的路在 lavapipe 上再跑一次（`README.md` 的「待決定」）：列選項問過再做。要跑的話，截圖得等 renderer 換到 GPU 之後，`r4-rounded-sides` 容許的像素數要放寬（上面「Linux」的第一條）。另外兩台量出別的 tile 大小明顯比較好時，也在這時候問。
+2. **把 branch 接到最新的 `main`**。接完要 force push，推之前先問。
+3. **改預設值**：`crates/shell/src/main.rs` 的 `gpu_raster` 改成 `GpuRasterDrivers::Gpu`，連同那個檔案的 `--help`、測試 `a_gpu_draws_the_pages_tiles_if_told_to`。`crates/shell/src/lib.rs` 的留在 `Off`：那是測試裡的瀏覽器用的。
+4. **自動測試照舊用 CPU 畫**（`README.md` 的「測試」），所以啟動 `machopo` 執行檔的地方要加 `--gpu-raster=off`：
+   - `tests/wpt/wptrunner_machopo` 的 `__init__.py`（WPT、reftest、wdspec）、`scripts/boundary/run.py`、`scripts/window_pixels.py`、`scripts/webgl/conformance.py`。
+   - `crates/shell/tests/it/` 裡會起執行檔、又比畫面或數 GPU process 的工作的那幾個，一個一個看。
+   - `crates/shell/tests/scenarios.rs`：`--window` 時起執行檔，要加；不帶時自己設 `GpuPreferences`，已經是關著的。
+   - `bench.py` 不加：量的就是使用者拿到的樣子。
+5. **文件**：`docs/limitations.md` 說 `--gpu-raster` 還沒做完的那一條，只在 Linux 上跑過的那一點拿掉；`docs/architecture.md`、`crates/shell/README.md` 裡說預設是 `off` 的地方；`docs/testing.md` 寫自動測試為什麼關著。
+6. **整份再驗收一次**：`cargo test --workspace`、fmt、clippy、八個 `sanity.py`、`protocol_overview.py --check`、`ci.py patches --check`、reftest、`test.py scenarios` 和 `--window`、`test.py boundary` 和 `--explore 20`、`browser fuzz`。視窗的情境裡 `backgrounds` 在有的視窗大小會失敗，`main` 也一樣（第 4 段的檢查），不是這份造成的。
+7. **合併**：使用者 2026-12-30 決定整份做完才合併，合併前先問，只用 fast-forward。照 `docs/README.md` 的「一份 RFC 做完時」收尾。RFC 0284 的第 1 段在等這份進 `main`。

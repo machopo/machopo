@@ -187,7 +187,7 @@ machopo 用得到的畫法，2026-12-29 各畫一次、和 CPU 的結果比過�
 - **出錯的路**：GPU process 換掉之後，字、圖片和 tile 都回得來；排不下的 tile 由 CPU 畫。
 - **`raster` 自己的測試用這台電腦的 GPU**，沒有就用 CPU 模擬的（CI 的 lavapipe）；`MACHOPO_GPU_ADAPTER=cpu` 指定用後者。
 - **reftest、WPT、情境照舊用 CPU 畫**：GPU 畫的會跟著字在快取裡的位置差 1（RFC 0007 量過），每台機器的顯示卡也不同，不能拿來比。
-- **量測**：`bench.py raster` 兩種畫法都報；加上 MotionMark（現在的數字在 `details.md`），前後各量一次。
+- **量測**：`bench.py raster` 兩種畫法都報；加上 MotionMark，在同一個版本上比兩種畫法（`details.md` 的「MotionMark」）。
 - **只能手動看的**：真的顯示卡上捲動和改大小順不順、字清不清楚、耗電。
 
 ### 分階段

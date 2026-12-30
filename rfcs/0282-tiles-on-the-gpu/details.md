@@ -272,20 +272,23 @@ tile 大小不同，不能再比每個 tile，改比整段捲動和改大小（9
 
 ### MotionMark
 
-2026-12-30，[MotionMark](https://github.com/WebKit/MotionMark) 的 `cb20f44c`（2026-12-17），`perf` 的 build（原型那一份，沒有打開 GPU），headless，1280×800、scale 2，每項 30 秒，一次。目標是 60 fps，分數是撐得住多少東西，越高越好。
+[MotionMark](https://github.com/WebKit/MotionMark) 的 `cb20f44c`（2026-12-17），`perf` 的 build，headless，1280×800、scale 2，目標 60 fps。分數是撐得住多少東西，越高越好。2026-12-31 在第 5 段的程式上比兩種畫法，交錯各三輪（第一輪每項 30 秒，後兩輪 10 秒），中位數：
 
-| 項目 | 分數 |
-| --- | --- |
-| Multiply | 824 |
-| Canvas Arcs | 844 |
-| Leaves | 576 |
-| Paths | 8,120 |
-| Canvas Lines | 13,622 |
-| Images | 549 |
-| Design | 63 |
-| Suits | 跑不了 |
+| 項目 | CPU 畫 | GPU 畫 | 幾倍 |
+| --- | --- | --- | --- |
+| Multiply | 985 | 922 | 0.94 |
+| Canvas Arcs | 572 | 832 | 1.45 |
+| Leaves | 495 | 684 | 1.38 |
+| Paths | 5,415 | 7,834 | 1.45 |
+| Canvas Lines | 6,744 | 9,641 | 1.43 |
+| Images | 169 | 212 | 1.26 |
+| Design | 31 | 77 | 2.51 |
+| 七項合起來 | 660 | 943 | 1.43 |
 
-Suits 要 SVG 的 `createSVGTransform()`，machopo 還沒有，所以沒有完整的總分；前七項合起來是 1,063。只跑一次，看不出誤差有多大。名字有 Canvas 的和 Paths、Images 畫的是 2D 的 canvas，這份 RFC 不會改到它們。
+- 每一項的三輪都不重疊，所以 Multiply 慢 6% 是真的；沒有查為什麼。
+- 名字有 Canvas 的和 Paths、Images 畫的是 2D 的 canvas，它自己照舊由 CPU 畫，快的是把 canvas 貼到 tile 上的那一步。
+- Suits 要 SVG 的 `createSVGTransform()`，machopo 還沒有，所以沒有完整的總分。
+- **原型那時（2026-12-30）量的總分 1,063 不能拿來比**，那時的 machopo 少做很多事：測試的 `<iframe>` 高度是百分比，還排不對，成了 900×150，該是 900×600；Images 把 SVG 檔畫到 canvas 上，還畫不出來，抽查的 40 張都是空的。這兩件後來在 `main` 上做了。框一樣大時，Canvas Arcs、Paths、Canvas Lines 前後的分數一樣。
 
 ### 像素差多少
 
