@@ -19,10 +19,10 @@ const S: u8 = 2;
 // Printed by `tables_are_up_to_date` when they aren't.
 
 /// How many classes there are, with 0 for those the table doesn't decide.
-const CLASS_COUNT: usize = 23;
+const CLASS_COUNT: usize = 24;
 
 /// [`ENTRIES`]'s previous class at the text's start.
-const SOT: u8 = 23;
+const SOT: u8 = 24;
 
 /// The class of each character up to U+017F.
 #[rustfmt::skip]
@@ -37,8 +37,8 @@ const CLASSES: [u8; 0x180] = [
      4,  4,  4,  4,  4,  4,  4,  4,  4,  4,  4,  7,  1, 13,  4,  0,
      0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,
      0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,
-    14,  7,  6,  5,  5,  5,  4, 15, 15,  4, 15, 16,  4,  1,  4,  4,
-     6,  5, 15, 15, 17,  4, 15, 15, 15, 15, 15, 18, 15, 15, 15,  7,
+    14,  7,  6,  5,  5,  5,  4, 15, 15,  4, 15, 16,  4, 17,  4,  4,
+     6,  5, 15, 15, 18,  4, 15, 19, 15, 15, 15, 20, 15, 15, 15,  7,
      4,  4,  4,  4,  4,  4,  4,  4,  4,  4,  4,  4,  4,  4,  4,  4,
      4,  4,  4,  4,  4,  4,  4, 15,  4,  4,  4,  4,  4,  4,  4,  4,
      4,  4,  4,  4,  4,  4,  4,  4,  4,  4,  4,  4,  4,  4,  4,  4,
@@ -57,9 +57,9 @@ const CLASSES: [u8; 0x180] = [
 #[rustfmt::skip]
 const PUNCTUATION_CLASSES: [u8; 0x40] = [
      1,  1,  1,  1,  1,  1,  1, 14,  1,  1,  1,  0,  0,  0,  0,  0,
-    19, 14, 19, 19, 20, 15, 15,  4, 16, 18,  7, 16, 16, 18,  7, 16,
-    15, 15,  4,  4, 21, 21, 21,  1,  0,  0,  0,  0,  0,  0,  0, 14,
-     6,  6,  6,  6,  6,  6,  6,  6,  4, 16, 18, 15, 22, 22,  4,  4,
+    17, 14,  1,  1, 21, 15, 15,  4, 16, 20,  7, 16, 16, 20,  7, 16,
+    15, 15,  4,  4, 22, 22, 22,  1,  0,  0,  0,  0,  0,  0,  0, 14,
+     6,  6,  6,  6,  6,  6,  6,  6,  4, 16, 20, 15, 23, 23,  4,  4,
 ];
 
 /// Whether there is an opportunity before a character, by the class of the
@@ -69,123 +69,128 @@ const PUNCTUATION_CLASSES: [u8; 0x40] = [
 const ENTRIES: [[[u8; CLASS_COUNT]; 2]; CLASS_COUNT + 1] = [
     // 0
     [
-        [S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S],
-        [S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S],
+        [S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S],
+        [S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S],
     ],
     // 1: BA
     [
-        [S, N, N, N, B, B, B, B, N, N, N, N, B, N, B, B, N, B, N, N, B, N, N],
-        [S, B, N, B, B, B, B, B, N, N, B, N, B, N, B, B, B, B, S, B, B, B, B],
+        [S, N, N, N, B, B, B, B, N, N, N, N, B, N, B, B, N, N, B, B, N, B, N, N],
+        [S, B, N, B, B, B, B, B, N, N, B, N, B, N, B, B, B, B, B, B, S, B, B, B],
     ],
     // 2: EX
     [
-        [S, N, N, N, B, B, B, B, N, N, N, N, B, N, N, B, N, B, N, N, B, N, N],
-        [S, B, N, B, B, B, B, B, N, N, B, N, B, N, B, B, B, B, S, B, B, B, B],
+        [S, N, N, N, B, B, B, B, N, N, N, N, B, N, N, B, N, N, B, B, N, B, N, N],
+        [S, B, N, B, B, B, B, B, N, N, B, N, B, N, B, B, B, B, B, B, S, B, B, B],
     ],
     // 3: QU
     [
-        [S, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N],
-        [S, B, N, B, B, B, B, B, N, N, B, N, B, N, B, B, B, B, S, B, B, B, B],
+        [S, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N],
+        [S, B, N, B, B, B, B, B, N, N, B, N, B, N, B, B, B, B, B, B, S, B, B, B],
     ],
     // 4: AL
     [
-        [S, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, B, N, N, B, N, N],
-        [S, B, N, B, B, B, B, B, N, N, B, N, B, N, B, B, B, B, S, B, B, B, B],
+        [S, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, B, N, N, B, N, N],
+        [S, B, N, B, B, B, B, B, N, N, B, N, B, N, B, B, B, B, B, B, S, B, B, B],
     ],
     // 5: PR
     [
-        [S, N, N, N, N, B, B, N, N, N, N, N, N, N, N, N, N, B, N, N, B, N, N],
-        [S, B, N, B, B, B, B, B, N, N, B, N, B, N, B, B, B, B, S, B, B, B, B],
+        [S, N, N, N, N, B, B, N, N, N, N, N, N, N, N, N, N, N, B, N, N, B, N, N],
+        [S, B, N, B, B, B, B, B, N, N, B, N, B, N, B, B, B, B, B, B, S, B, B, B],
     ],
     // 6: PO
     [
-        [S, N, N, N, N, B, B, N, N, N, N, N, N, N, N, N, N, B, N, N, B, N, N],
-        [S, B, N, B, B, B, B, B, N, N, B, N, B, N, B, B, B, B, S, B, B, B, B],
+        [S, N, N, N, N, B, B, N, N, N, N, N, N, N, N, N, N, N, B, N, N, B, N, N],
+        [S, B, N, B, B, B, B, B, N, N, B, N, B, N, B, B, B, B, B, B, S, B, B, B],
     ],
     // 7: OP
     [
-        [S, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N],
-        [S, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N],
+        [S, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N],
+        [S, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N],
     ],
     // 8: CP
     [
-        [S, N, N, N, N, N, N, B, N, N, N, N, N, N, N, N, N, B, N, N, B, N, N],
-        [S, B, N, B, B, B, B, B, N, N, B, N, B, N, B, B, B, B, S, B, B, B, N],
+        [S, N, N, N, N, N, N, B, N, N, N, N, N, N, N, N, N, N, B, N, N, B, N, N],
+        [S, B, N, B, B, B, B, B, N, N, B, N, B, N, B, B, B, B, B, B, S, B, B, N],
     ],
     // 9: IS
     [
-        [S, N, N, N, N, B, B, B, N, N, N, N, N, N, N, N, N, B, N, N, B, N, N],
-        [S, B, N, B, B, B, B, B, N, N, B, N, B, N, B, B, B, B, S, B, B, B, B],
+        [S, N, N, N, N, B, B, B, N, N, N, N, N, N, N, N, N, N, B, N, N, B, N, N],
+        [S, B, N, B, B, B, B, B, N, N, B, N, B, N, B, B, B, B, B, B, S, B, B, B],
     ],
     // 10: HY
     [
-        [S, N, N, N, B, B, B, B, N, N, N, N, N, N, B, B, N, B, N, N, B, N, N],
-        [S, B, N, B, B, B, B, B, N, N, B, N, B, N, B, B, B, B, S, B, B, B, B],
+        [S, N, N, N, B, B, B, B, N, N, N, N, N, N, B, B, N, N, B, B, N, B, N, N],
+        [S, B, N, B, B, B, B, B, N, N, B, N, B, N, B, B, B, B, B, B, S, B, B, B],
     ],
     // 11: SY
     [
-        [S, N, N, N, B, B, B, B, N, N, N, N, N, N, N, B, N, B, N, N, B, N, N],
-        [S, B, N, B, B, B, B, B, N, N, B, N, B, N, B, B, B, B, S, B, B, B, B],
+        [S, N, N, N, B, B, B, B, N, N, N, N, N, N, N, B, N, N, B, B, N, B, N, N],
+        [S, B, N, B, B, B, B, B, N, N, B, N, B, N, B, B, B, B, B, B, S, B, B, B],
     ],
     // 12: NU
     [
-        [S, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, B, N, N, B, N, N],
-        [S, B, N, B, B, B, B, B, N, N, B, N, B, N, B, B, B, B, S, B, B, B, B],
+        [S, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, B, N, N, B, N, N],
+        [S, B, N, B, B, B, B, B, N, N, B, N, B, N, B, B, B, B, B, B, S, B, B, B],
     ],
     // 13: CL
     [
-        [S, N, N, N, B, N, N, B, N, N, N, N, B, N, N, B, N, B, N, N, B, N, N],
-        [S, B, N, B, B, B, B, B, N, N, B, N, B, N, B, B, B, B, S, B, B, B, N],
+        [S, N, N, N, B, N, N, B, N, N, N, N, B, N, N, B, N, N, B, B, N, B, N, N],
+        [S, B, N, B, B, B, B, B, N, N, B, N, B, N, B, B, B, B, B, B, S, B, B, N],
     ],
     // 14: GL
     [
-        [S, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N],
-        [S, B, N, B, B, B, B, B, N, N, B, N, B, N, B, B, B, B, S, B, B, B, B],
+        [S, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N],
+        [S, B, N, B, B, B, B, B, N, N, B, N, B, N, B, B, B, B, B, B, S, B, B, B],
     ],
     // 15: AI
     [
-        [S, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, B, N, N, B, N, N],
-        [S, B, N, B, B, B, B, B, N, N, B, N, B, N, B, B, B, B, S, B, B, B, B],
+        [S, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, B, N, N, B, N, N],
+        [S, B, N, B, B, B, B, B, N, N, B, N, B, N, B, B, B, B, B, B, S, B, B, B],
     ],
     // 16: QU Pi
     [
-        [S, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N],
-        [S, S, N, S, S, S, S, S, N, N, S, N, S, N, S, S, S, S, S, S, S, S, S],
+        [S, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N],
+        [S, S, N, S, S, S, S, S, N, N, S, N, S, N, S, S, S, S, S, S, S, S, S, S],
     ],
-    // 17: BB
+    // 17: HH
     [
-        [S, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N],
-        [S, B, N, B, B, B, B, B, N, N, B, N, B, N, B, B, B, B, S, B, B, B, B],
+        [S, N, N, N, B, B, B, B, N, N, N, N, B, N, B, B, N, N, B, B, N, B, N, N],
+        [S, B, N, B, B, B, B, B, N, N, B, N, B, N, B, B, B, B, B, B, S, B, B, B],
     ],
-    // 18: QU Pf
+    // 18: BB
     [
-        [S, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N],
-        [S, B, N, B, B, B, B, B, N, N, B, N, B, N, B, B, B, B, S, B, B, B, B],
+        [S, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N],
+        [S, B, N, B, B, B, B, B, N, N, B, N, B, N, B, B, B, B, B, B, S, B, B, B],
     ],
-    // 19: HH
+    // 19: IS, as '·'
     [
-        [S, N, N, N, B, B, B, B, N, N, N, N, B, N, B, B, N, B, N, N, B, N, N],
-        [S, B, N, B, B, B, B, B, N, N, B, N, B, N, B, B, B, B, S, B, B, B, B],
+        [S, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, B, N, N, B, N, N],
+        [S, B, N, B, B, B, B, B, N, N, B, N, B, N, B, B, B, B, B, B, S, B, B, B],
     ],
-    // 20: B2
+    // 20: QU Pf
     [
-        [S, N, N, N, B, B, B, B, N, N, N, N, B, N, N, B, N, B, N, N, N, N, N],
-        [S, B, N, B, B, B, B, B, N, N, B, N, B, N, B, B, B, B, S, B, N, B, B],
+        [S, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N],
+        [S, B, N, B, B, B, B, B, N, N, B, N, B, N, B, B, B, B, B, B, S, B, B, B],
     ],
-    // 21: IN
+    // 21: B2
     [
-        [S, N, N, N, B, B, B, B, N, N, N, N, B, N, N, B, N, B, N, N, B, N, N],
-        [S, B, N, B, B, B, B, B, N, N, B, N, B, N, B, B, B, B, S, B, B, B, B],
+        [S, N, N, N, B, B, B, B, N, N, N, N, B, N, N, B, N, N, B, B, N, N, N, N],
+        [S, B, N, B, B, B, B, B, N, N, B, N, B, N, B, B, B, B, B, B, S, N, B, B],
     ],
-    // 22: NS
+    // 22: IN
     [
-        [S, N, N, N, B, B, B, B, N, N, N, N, B, N, N, B, N, B, N, N, B, N, N],
-        [S, B, N, B, B, B, B, B, N, N, B, N, B, N, B, B, B, B, S, B, B, B, B],
+        [S, N, N, N, B, B, B, B, N, N, N, N, B, N, N, B, N, N, B, B, N, B, N, N],
+        [S, B, N, B, B, B, B, B, N, N, B, N, B, N, B, B, B, B, B, B, S, B, B, B],
+    ],
+    // 23: NS
+    [
+        [S, N, N, N, B, B, B, B, N, N, N, N, B, N, N, B, N, N, B, B, N, B, N, N],
+        [S, B, N, B, B, B, B, B, N, N, B, N, B, N, B, B, B, B, B, B, S, B, B, B],
     ],
     // the text's start
     [
-        [N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N],
-        [S, B, N, B, B, B, B, B, N, N, B, N, B, N, B, B, B, B, S, B, B, B, B],
+        [N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N],
+        [S, B, N, B, B, B, B, B, N, N, B, N, B, N, B, B, B, B, B, B, S, B, B, B],
     ],
 ];
 // GENERATED END
@@ -300,6 +305,7 @@ pub(crate) fn line_breaks(
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
+    use std::fmt::Write as _;
 
     use icu_properties::props::{GeneralCategory, LineBreak};
     use icu_properties::{CodePointMapData, PropertyNamesShort};
@@ -372,26 +378,61 @@ mod tests {
         contexts
     }
 
+    fn characters() -> impl Iterator<Item = char> {
+        ('\0'..'\u{180}').chain('\u{2000}'..'\u{2040}')
+    }
+
+    /// Whether ICU4X breaks before and after `c` between each two contexts,
+    /// with and without spaces.
+    fn behavior(c: char, contexts: &[String]) -> Vec<[bool; 2]> {
+        let mut behavior = Vec::new();
+        for before in contexts {
+            for after in contexts {
+                for (left, right) in [("", ""), (" ", ""), ("", " "), (" ", " ")] {
+                    let start = before.len() + left.len();
+                    let end = start + c.len_utf8() + right.len();
+                    let breaks = icu(&format!("{before}{left}{c}{right}{after}"));
+                    behavior.push([breaks.contains(&start), breaks.contains(&end)]);
+                }
+            }
+        }
+        behavior
+    }
+
+    /// The tables, with a class for each line break class. The segmenter's data
+    /// is of an older Unicode than `icu_properties`' (15.1 and 18 in ICU4X
+    /// 2.4), so a character may break otherwise than others of its class do
+    /// (U+00B7): it gets a class of its own.
     fn generate() -> Tables {
+        let mut samples = vec!['\0'];
+        for c in characters().filter(|&c| key(c).is_some()) {
+            if !samples.iter().any(|&sample| key(sample) == key(c)) {
+                samples.push(c);
+            }
+        }
+        let samples = contexts(&samples);
+
         let mut keys = Vec::new();
         let mut representatives = vec!['\0'];
         let mut classes = Vec::new();
         let mut punctuation = Vec::new();
-        for code in (0..0x180).chain(0x2000..0x2040) {
-            let c = char::from_u32(code).unwrap();
+        for c in characters() {
             let class = match key(c) {
                 None => 0,
-                Some(key) => match keys.iter().position(|&known| known == key) {
-                    Some(index) => index + 1,
-                    None => {
-                        keys.push(key);
-                        representatives.push(c);
-                        keys.len()
+                Some(key) => {
+                    let key = (key, behavior(c, &samples));
+                    match keys.iter().position(|known| *known == key) {
+                        Some(index) => index + 1,
+                        None => {
+                            keys.push(key);
+                            representatives.push(c);
+                            keys.len()
+                        }
                     }
-                },
+                }
             };
             let class = u8::try_from(class).unwrap();
-            if code < 0x180 {
+            if c < '\u{180}' {
                 classes.push(class);
             } else {
                 punctuation.push(class);
@@ -448,6 +489,73 @@ mod tests {
         }
     }
 
+    /// The source between `GENERATED START` and `GENERATED END`.
+    fn print(tables: &Tables) -> String {
+        let count = tables.representatives.len();
+        let classes = |classes: &[u8]| {
+            let mut out = String::new();
+            for row in classes.chunks(16) {
+                let row: Vec<String> = row.iter().map(|class| format!("{class:2}")).collect();
+                writeln!(out, "    {},", row.join(", ")).unwrap();
+            }
+            out
+        };
+        let mut out = format!(
+            "// Printed by `tables_are_up_to_date` when they aren't.\n\n\
+             /// How many classes there are, with 0 for those the table doesn't decide.\n\
+             const CLASS_COUNT: usize = {count};\n\n\
+             /// [`ENTRIES`]'s previous class at the text's start.\n\
+             const SOT: u8 = {count};\n\n\
+             /// The class of each character up to U+017F.\n\
+             #[rustfmt::skip]\n\
+             const CLASSES: [u8; 0x180] = [\n{}];\n\n\
+             /// The class of each character from U+2000 to U+203F.\n\
+             #[rustfmt::skip]\n\
+             const PUNCTUATION_CLASSES: [u8; 0x40] = [\n{}];\n\n\
+             /// Whether there is an opportunity before a character, by the class of the\n\
+             /// last character before it that isn't a space (or [`SOT`]), whether there\n\
+             /// are spaces between them, and its class.\n\
+             #[rustfmt::skip]\n\
+             const ENTRIES: [[[u8; CLASS_COUNT]; 2]; CLASS_COUNT + 1] = [\n",
+            classes(&tables.classes),
+            classes(&tables.punctuation)
+        );
+        for (prev, rows) in tables.entries.iter().enumerate() {
+            let name = match tables.representatives.get(prev) {
+                None => String::from("the text's start"),
+                Some('\0') => String::from("0"),
+                Some(&c) => {
+                    let (class, category) = key(c).unwrap();
+                    let name = PropertyNamesShort::<LineBreak>::new().get(class).unwrap();
+                    let earlier = &tables.representatives[1..prev];
+                    match category {
+                        None if earlier.iter().any(|&c| key(c).unwrap().0 == class) => {
+                            format!("{prev}: {name}, as {c:?}")
+                        }
+                        None => format!("{prev}: {name}"),
+                        Some(GeneralCategory::InitialPunctuation) => format!("{prev}: {name} Pi"),
+                        Some(_) => format!("{prev}: {name} Pf"),
+                    }
+                }
+            };
+            writeln!(out, "    // {name}\n    [").unwrap();
+            for row in rows {
+                let row: Vec<&str> = row
+                    .iter()
+                    .map(|&entry| match entry {
+                        N => "N",
+                        B => "B",
+                        _ => "S",
+                    })
+                    .collect();
+                writeln!(out, "        [{}],", row.join(", ")).unwrap();
+            }
+            out.push_str("    ],\n");
+        }
+        out.push_str("];\n");
+        out
+    }
+
     #[test]
     fn tables_are_up_to_date() {
         let tables = generate();
@@ -460,9 +568,12 @@ mod tests {
             && tables.classes == CLASSES
             && tables.punctuation == PUNCTUATION_CLASSES
             && tables.entries == entries;
-        assert!(current, "the line break tables are out of date with ICU4X");
-        // Keep PropertyNamesShort referenced for regeneration parity.
-        let _ = PropertyNamesShort::<LineBreak>::new();
+        assert!(
+            current,
+            "the line break tables are out of date with ICU4X: put this between GENERATED START \
+             and GENERATED END\n{}",
+            print(&tables)
+        );
     }
 
     #[test]

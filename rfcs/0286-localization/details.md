@@ -157,7 +157,7 @@ Fluent 的文件自己寫的比較（和 ICU MessageFormat 1 比，2019 年）�
 - **數字不加千分位**：`:integer` 會寫成 5,000，表單的提示現在是 5000，要加 `useGrouping=never`。`min` 和 `max` 照網頁寫的樣子，當成字傳進去。
 - 標記裡的那一段帶著方向隔離字元（按鍵是 `⁨Esc⁩`），畫的時候要另外收。
 
-**還沒測的：ICU4X 2.4**。`message-format` 要 2.4，machopo 是 2.3。它的 crate 用 `~2.3.0` 互相釘住（`icu_segmenter` 2.3 要 `icu_locale_fallback` 2.3），兩個版本不能並存，要整組一起升。`icu_calendar` 是 V8 的 `Temporal`（`temporal_rs` 0.2.6）帶進來的，它只要求 2.2.1 以上，不會擋。升了之後斷行、雙向文字、正規化和 `Temporal` 的結果有沒有變，第 1 段開頭看。
+**原型沒測的：ICU4X 2.4**。`message-format` 要 2.4，machopo 當時是 2.3。它的 crate 用 `~2.3.0` 互相釘住（`icu_segmenter` 2.3 要 `icu_locale_fallback` 2.3），兩個版本不能並存，要整組一起升。`icu_calendar` 是 V8 的 `Temporal`（`temporal_rs` 0.2.6）帶進來的，它只要求 2.2.1 以上，不會擋。升了之後斷行、雙向文字、正規化和 `Temporal` 的結果有沒有變，寫在 `progress.md` 的「做過的檢查」。
 
 依賴：`Cargo.lock` 裡新的是 `message-format`、`fixed_decimal`、`icu_decimal`、`icu_decimal_data`、`icu_locale`、`icu_locale_data`、`icu_plurals`、`icu_plurals_data`，只在建置時用的 `message-format-resource-toml`，和讀系統語言的 `sys-locale`。
 

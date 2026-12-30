@@ -340,11 +340,11 @@ cssparser = "0.37"
 selectors = "0.40"
 precomputed-hash = "0.1"
 # UAX #14 line breaking and UAX #29 grapheme/word segmentation (`text`, editing).
-icu_segmenter = { version = "2.3", features = ["compiled_data"] }
+icu_segmenter = { version = "2.4", features = ["compiled_data"] }
 # Unicode properties for bidi, script, emoji, and HTML's `dir="auto"`.
-icu_properties = { version = "2.3", features = ["compiled_data"] }
+icu_properties = { version = "2.4", features = ["compiled_data"] }
 # Unicode normalization for OpenType shaping (`text`).
-icu_normalizer = { version = "2.3", features = ["compiled_data"] }
+icu_normalizer = { version = "2.4", features = ["compiled_data"] }
 # System font enumeration and matching (`text`, unmodified crates.io release).
 fontique = "0.14"
 # OpenType shaping (`text`, pure Rust HarfBuzz port on `read-fonts`).
