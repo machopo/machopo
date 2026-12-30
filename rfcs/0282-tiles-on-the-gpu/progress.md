@@ -16,11 +16,11 @@
 | 　2c `protocol` 和 `viz`：「畫這些 tile」的訊息、檢查、在背景編 shader | ✅ | 2026-12-30 |
 | 　2d `compositor` 和 `shell`：字的快取、整頁切換、退路、`--gpu-raster` | ✅ | 2026-12-30 |
 | 　2e 在真的兩個 process 上重量，第一個畫面不能比現在慢 | ✅ | 2026-12-30 |
-| 3 圖片 | ⬜ | |
+| 3 圖片 | ✅ | 2026-12-30 |
 | 　3a `raster`：圖片當成 GPU 上的 texture 畫，記著哪些已經送過、滿了丟哪些 | ✅ | 2026-12-30 |
 | 　3b `protocol`、`viz` 和 `browser`：送圖片的訊息、照機器決定的上限和帳、把一塊一塊的像素拼成一張 | ✅ | 2026-12-30 |
 | 　3c `compositor`：先送圖片再送 tile、已經在 GPU 上的不再解碼 | ✅ | 2026-12-30 |
-| 　3d 在真的兩個 process 上重量，整段驗收 | ⬜ | |
+| 　3d 在真的兩個 process 上重量，整段驗收 | ✅ | 2026-12-30 |
 | 4 大的 tile，和剩下的畫法 | ⬜ | |
 | 5 三個平台 | ⬜ | |
 
@@ -249,5 +249,20 @@
 - 錄下來的 8 個網站各用兩種畫法截圖比：YouTube 最多差 5 階，其他除了會動的內容最多差 2 階。Apple、GitHub、MDN、Stripe、YouTube 換過去之後幾乎全部的 tile 都由 GPU 畫；Wikipedia 和 Hacker News 剩下的是重複貼的 SVG 背景（第 4 段）。
 - **mutation test**：`compositor` 25 條、`raster` 4 條。第一次漏 2 條（圖片切成一列一列送、快速捲動時跳過的圖片沒有傳下去），補了測試之後都抓到；一條弄壞之後會卡住，也算抓到。3b 留下的「重新開始」沒送成的那條，這裡的測試也抓到。
 - `raster_test.py`、`sanity.py` 的八項、`cargo fmt --check`、clippy 都過。
+
+**3d，重量和驗收**（2026-12-30，同一台筆電）。數字在 `details.md` 的「第 3 段：圖片也搬過去」。
+
+- 畫 tile 的時間，11 頁的中位數從現在的 0.67 倍（第 2 段）降到 0.59。圖片多的省得最多：YouTube 0.92 到 0.59，Stripe 0.90 到 0.59。
+- 還沒省到的：重複貼的 SVG 背景還是 CPU 畫，和一個 tile 好幾個 pass（都是第 4 段）；當場解碼圖片，兩種畫法都一樣。
+- Apple 捲動時最長的一次更新看起來變長（四次平均 12 到 24 ms），查了不是 GPU 的關係：第一次捲動時圖片還沒先解碼好，就當場解碼，看先後順序，用 CPU 畫的四次裡也有一次。
+
+整個第 3 段的檢查：
+
+- `cargo test --workspace` 11,759 個都過；clippy、`cargo fmt --check`、`sanity.py` 的八項、`protocol_overview.py --check`、`raster_test.py` 都過。
+- `raster`、`viz` 的 GPU 測試在 lavapipe 上也都過。
+- `test.py reftest` 170 個都過。暫時把 GPU raster 打開再跑一次，167 個過：第 2 段的那 2 個，加上 `hr-legacy` 的一個像素差 1（180 和 181），都是最後一位的四捨五入。
+- `test.py scenarios --window`：130 個裡過 128 個，沒過的是第 2 段就查過、和這份無關的那 2 個。
+- `test.py boundary` 整套 84 個情境都和預期的一樣，`--explore 20` 的 20 個新 seed 都過。
+- `test.py browser fuzz` 在 3b 跑過，之後沒有再動 `protocol` 和 Browser 這一側。
 
 **第 5 段在 Windows 上要看的**：shader 的 thread 沒有第一條 thread 的 token，而且 GPU process 進 sandbox 時它正在編。Linux 上沒有問題（seccomp 一次套到所有的 thread），2d 在真的 GPU process 裡確認過。
