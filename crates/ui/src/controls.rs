@@ -1,7 +1,6 @@
 //! The small views any app's UI is made of, whatever it is about: a
-//! [`Title`], a [`Paragraph`], a [`CloseButton`], a [`Separator`], a
-//! [`Button`], a [`Checkbox`], a [`TextField`] (as Chromium's
-//! `//ui/views/controls`).
+//! [`Paragraph`], a [`CloseButton`], a [`Separator`], a [`Button`], a
+//! [`Checkbox`], a [`TextField`] (as Chromium's `//ui/views/controls`).
 //! They don't know the app: what they send is in their props, and their
 //! colors are what its theme says they are ([`ControlTheme`]).
 
@@ -10,7 +9,6 @@ use gfx::{Color, PointF, RRectF, RectF, SizeF};
 
 use crate::element::Component;
 use crate::event::{Handled, PointerButton, PointerEvent};
-use crate::text::LabelStyle;
 use crate::view::{App, CreateCtx, EventCtx, PaintCtx, View};
 
 mod button;
@@ -26,9 +24,11 @@ pub use text_field::{TextField, TextFieldProps};
 /// What a control paints that has a color.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ControlColor {
-    /// Text: a [`Title`]'s, a [`Paragraph`]'s, a [`Button`]'s, a
-    /// [`Checkbox`]'s, what is in a [`TextField`].
+    /// Text: a [`Paragraph`]'s, a [`Button`]'s, a [`Checkbox`]'s, what is in
+    /// a [`TextField`].
     Text,
+    /// A [`Paragraph`]'s that says less than what is around it.
+    MutedText,
     /// A [`Separator`]'s line.
     Separator,
     /// The `×` of a [`CloseButton`].
@@ -109,63 +109,6 @@ fn paint_focus_ring(list: &mut DisplayItemList, rect: RectF, radius: f32, color:
         },
         Some(rect.inset(-(gap + FOCUS_RING_WIDTH))),
     );
-}
-
-/// A [`Title`]'s font size, CSS px.
-const TITLE_FONT_SIZE: f32 = 13.5;
-
-/// A line of bold text at the top of a card, in the middle of its height
-/// and cut off where it is too long. It isn't hit.
-#[derive(Debug)]
-pub struct Title {
-    text: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TitleProps {
-    pub text: String,
-}
-
-impl<A: App<Theme: ControlTheme>> Component<A> for Title {
-    type Props = TitleProps;
-
-    fn create(props: &TitleProps, _: &mut CreateCtx<'_, A>) -> Self {
-        Self {
-            text: props.text.clone(),
-        }
-    }
-
-    fn set_props(&mut self, props: &TitleProps, ctx: &mut EventCtx<'_, A>) {
-        if self.text != props.text {
-            self.text.clone_from(&props.text);
-            ctx.request_paint();
-        }
-    }
-}
-
-impl<A: App<Theme: ControlTheme>> View<A> for Title {
-    fn hit_test(&self, _: PointF) -> bool {
-        false
-    }
-
-    fn paint(&mut self, ctx: &mut PaintCtx<'_, A>, list: &mut DisplayItemList) {
-        let area = RectF::from_size(ctx.size());
-        let (text, theme) = ctx.text_and_theme();
-        let layout = text.label_styled(&self.text, LabelStyle::new(TITLE_FONT_SIZE).bold(true));
-        let top = area.y + ((area.height - layout.height()) / 2.0).round();
-        list.push_op(PaintOp::Save);
-        list.push_op(PaintOp::ClipRect {
-            rect: area,
-            anti_alias: false,
-        });
-        crate::text::paint_glyphs(
-            list,
-            &layout,
-            PointF::new(area.x, top),
-            theme.control_color(ControlColor::Text),
-        );
-        list.push_op(PaintOp::Restore);
-    }
 }
 
 /// How far the strokes of a [`CloseButton`]'s `×` reach from its middle,
@@ -319,6 +262,7 @@ mod tests {
                 ControlColor::Field => 10,
                 ControlColor::Selection => 11,
                 ControlColor::FocusRing => 12,
+                ControlColor::MutedText => 13,
             };
             Color::rgb(self.base, which, 0)
         }
@@ -335,9 +279,9 @@ mod tests {
         }
     }
 
-    /// A title 100 × 24, a close button 20 × 20 at (0, 24) and a separator
+    /// A line of text 100 × 24, a close button 20 × 20 at (0, 24) and a separator
     /// 100 × 1 at (0, 44), one under the other.
-    fn card(title: &str, on_press: &'static str) -> Element<TestApp> {
+    fn card(on_press: &'static str) -> Element<TestApp> {
         Element::container()
             .style(Style {
                 flex_direction: FlexDirection::Column,
@@ -348,10 +292,13 @@ mod tests {
                 ..Style::default()
             })
             .child(
-                Element::new::<Title>(TitleProps {
-                    text: title.to_owned(),
+                Element::new::<Paragraph>(ParagraphProps {
+                    text: "Pop-ups".to_owned(),
+                    font_size: 13.0,
+                    bold: false,
+                    color: ControlColor::Text,
                 })
-                .name("title")
+                .name("text")
                 .style(sized(100.0, 24.0)),
             )
             .child(
@@ -369,7 +316,7 @@ mod tests {
     fn tree() -> ViewTree<TestApp> {
         let mut tree = ViewTree::new(Shades { base: 10 }, TextContexts::new(true));
         tree.set_size(SizeF::new(100.0, 100.0));
-        tree.describe(card("Pop-ups", "closed"));
+        tree.describe(card("closed"));
         tree
     }
 
@@ -538,55 +485,6 @@ mod tests {
     }
 
     #[test]
-    fn a_title_is_bold_in_the_middle_of_its_height_and_cut_off_at_its_width() {
-        let mut tree = tree();
-        let line = tree
-            .text()
-            .label_styled("Pop-ups", LabelStyle::new(TITLE_FONT_SIZE).bold(true));
-        let mut expected = DisplayItemList::default();
-        let top = ((24.0 - line.height()) / 2.0).round();
-        assert!(top > 0.0, "the test's title is taller than its text");
-        crate::text::paint_glyphs(
-            &mut expected,
-            &line,
-            PointF::new(0.0, top),
-            Color::rgb(10, 1, 0),
-        );
-        let ops = ops(&mut tree);
-        let at = ops.iter().position(|op| glyphs(op).is_some()).unwrap();
-        assert_eq!(ops[at], expected.ops()[0]);
-        assert_eq!(
-            ops[at - 1],
-            PaintOp::ClipRect {
-                rect: RectF::new(0.0, 0.0, 100.0, 24.0),
-                anti_alias: false,
-            }
-        );
-        // The same letters not bold are another op.
-        let plain = tree.text().label("Pop-ups", TITLE_FONT_SIZE);
-        let mut not_bold = DisplayItemList::default();
-        crate::text::paint_glyphs(
-            &mut not_bold,
-            &plain,
-            PointF::new(0.0, top),
-            Color::rgb(10, 1, 0),
-        );
-        assert_ne!(expected.ops(), not_bold.ops());
-    }
-
-    #[test]
-    fn a_title_paints_again_only_for_another_text() {
-        let mut tree = tree();
-        let before = ops(&mut tree);
-        tree.describe(card("Pop-ups", "closed"));
-        assert!(tree.paint().is_none());
-        tree.describe(card("Cookies", "closed"));
-        let after = ops(&mut tree);
-        assert_ne!(before, after);
-        assert_eq!(tree.stale_views(), []);
-    }
-
-    #[test]
     fn a_click_on_the_close_button_sends_what_its_props_say_now() {
         let mut tree = tree();
         tree.layout();
@@ -599,7 +497,7 @@ mod tests {
         tree.pointer(up(10.0, 34.0, PointerButton::Primary));
         assert_eq!(tree.take_messages(), ["closed"]);
 
-        tree.describe(card("Pop-ups", "closed another"));
+        tree.describe(card("closed another"));
         tree.pointer(down(10.0, 34.0, PointerButton::Primary));
         tree.pointer(up(10.0, 34.0, PointerButton::Primary));
         assert_eq!(tree.take_messages(), ["closed another"]);
@@ -641,7 +539,7 @@ mod tests {
         let hit =
             |tree: &ViewTree<TestApp>, y| tree.hit_test(PointF::new(10.0, y)).map(|(id, _)| id);
         assert_eq!(hit(&tree, 34.0), Some(close.any()));
-        for (name, y) in [("title", 12.0), ("separator", 44.5)] {
+        for (name, y) in [("text", 9.0), ("separator", 44.5)] {
             assert_eq!(hit(&tree, y), None, "{name}");
         }
     }

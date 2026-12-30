@@ -16,9 +16,9 @@ use ui::taffy::{
     AlignItems, FlexDirection, JustifyContent, Overflow, Point, Position, Rect, Size, Style,
 };
 use ui::{
-    Button, ButtonProps, Checkbox, CheckboxProps, Component, CreateCtx, Element, EventCtx, Handled,
-    Key, KeyEvent, Modifiers, NamedKey, PaintCtx, Paragraph, ParagraphProps, PointerButton,
-    PointerEvent, ScrollView, TextField, TextFieldProps, View,
+    Button, ButtonProps, Checkbox, CheckboxProps, Component, ControlColor, CreateCtx, Element,
+    EventCtx, Handled, Key, KeyEvent, Modifiers, NamedKey, PaintCtx, Paragraph, ParagraphProps,
+    PointerButton, PointerEvent, ScrollView, TextField, TextFieldProps, View,
 };
 
 use crate::card::{SHADOW_MARGIN, card_rect, paint_card};
@@ -106,6 +106,7 @@ pub fn describe_dialog(dialog: &DialogState, mac: bool) -> Element<BrowserUi> {
             text: text.to_owned(),
             font_size,
             bold,
+            color: ControlColor::Text,
         })
         .style(fixed())
     };

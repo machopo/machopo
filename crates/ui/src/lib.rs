@@ -46,8 +46,7 @@ mod view;
 pub use animation::{Animated, AnimationMode, AnimationStep, Motion};
 pub use controls::{
     Button, ButtonProps, Checkbox, CheckboxProps, CloseButton, CloseButtonProps, ControlColor,
-    ControlTheme, Paragraph, ParagraphProps, Separator, TextField, TextFieldProps, Title,
-    TitleProps,
+    ControlTheme, Paragraph, ParagraphProps, Separator, TextField, TextFieldProps,
 };
 pub use element::{Component, Element, ElementKey};
 pub use event::{

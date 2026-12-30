@@ -67,10 +67,10 @@ wait-dialog none
 wait-title "Tabs"
 
 # A popup that was blocked is listed by its URL, and the user has it opened
-# from where the page is. Its icon is at (778, 54), its row at (550, 199).
+# from where the page is. Its icon is at (778, 54), its row at (550, 226).
 click-at 778 54
 screenshot blocked now
-click-at 550 199
+click-at 550 226
 click-dialog ok
 wait-launched "slack://blocked"
 wait-dialog none

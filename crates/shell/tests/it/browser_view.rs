@@ -14,7 +14,7 @@ use browser::{
     ContentsEvent, ExternalProtocolHandler, NetworkContextParams, RenderProcessHosts, WebContents,
 };
 use crossbeam_channel::{Receiver, Sender, unbounded};
-use gfx::{Color, PointF, Rect, RectF, Size, SizeF};
+use gfx::{Color, PointF, Rect, RectF, Size};
 use net::test_server::{Route, TestServer};
 use protocol::TabId;
 use protocol::input::{MouseButton, ScrollDelta};
@@ -31,7 +31,6 @@ use shell::dialog::DialogId;
 use shell::external_protocols::PretendApplications;
 use shell::omnibox::Clipboard;
 use shell::popup_bubble::PopupIndicator;
-use shell::sad_tab::SadTab;
 use shell::tab_strip::TabStrip;
 use shell::theme::ColorMode;
 use shell::{tab_strip, toolbar};
@@ -708,7 +707,7 @@ fn window_size(scale: f32) -> Size {
 fn side_by_side_layout(overlap: bool) -> CustomLayout {
     use ui::taffy::prelude::length;
     use ui::taffy::{FlexDirection, Rect as Edges, Size as Dims, Style};
-    Box::new(move |state: &UiState, theme| {
+    Box::new(move |state: &UiState, theme, strings| {
         let scale = state.scale;
         let width = (state.width * scale).round() as u32;
         let half = width / 2;
@@ -754,6 +753,7 @@ fn side_by_side_layout(overlap: bool) -> CustomLayout {
                 ..state.clone()
             },
             theme,
+            strings,
         )
         .child(
             ui::Element::container()
@@ -1814,8 +1814,8 @@ fn a_tab_whose_renderer_has_gone_shows_its_sad_tab() {
     assert!(!window.view.close_requested());
     assert_eq!(window.view.title(), "green");
     // Its button: the page again, in a new renderer.
-    let page_size = SizeF::new(400.0, 300.0 - TOP);
-    let button = SadTab::reload_rect(page_size);
+    let layout = window.view.sad_tab_layout(TabId(0));
+    let button = layout.expect("its tab is sad").reload_rect();
     window.click(
         button.x + button.width / 2.0,
         TOP + button.y + button.height / 2.0,
@@ -3270,6 +3270,34 @@ fn the_ui_turns_dark_and_light_again_and_the_page_stays_as_it_is() {
 }
 
 #[test]
+fn the_ui_changes_its_language_and_back() {
+    let server = server(&[("/", GREEN_PAGE)]);
+    let mut window = Window::open(Size::new(800, 600), 1.0);
+    window.load(&server.url("/"));
+    window.toggle_sidebar();
+    window.until_pixel(280, 20, GREEN);
+    // The row that opens a tab, under the field.
+    let row = |window: &mut Window| {
+        window.draw();
+        let copy = window.read_back();
+        let stride = copy.size.width as usize * 4;
+        let lines = copy.pixels.chunks_exact(stride).skip(82).take(36);
+        lines
+            .flat_map(|line| line[8 * 4..252 * 4].to_vec())
+            .collect::<Vec<u8>>()
+    };
+    let english = row(&mut window);
+    window
+        .view
+        .set_application_locale(&"zh-TW".parse().unwrap());
+    let chinese = row(&mut window);
+    assert_ne!(chinese, english);
+    window.view.set_application_locale(&l10n::ENGLISH);
+    assert_eq!(row(&mut window), english);
+    window.close();
+}
+
+#[test]
 fn the_sidebar_s_rows_scroll_cut_to_their_list() {
     let server = server(&[("/", GREEN_PAGE)]);
     let mut window = Window::open(Size::new(800, 300), 1.0);
@@ -3504,6 +3532,15 @@ fn shift_reload_goes_past_the_http_cache() {
     window.close();
 }
 
+/// The middle of the first of the `count` URLs the popup blocker's bubble
+/// lists, from the card's bottom: what is above them may take more lines.
+fn first_blocked_url(card: RectF, count: u8) -> PointF {
+    let (padding, row, gap) = (12.0, 28.0, 2.0);
+    let count = f32::from(count);
+    let list = count * row + (count - 1.0) * gap;
+    PointF::new(card.x + 80.0, card.bottom() - padding - list + row / 2.0)
+}
+
 /// End-to-end popup blocker indicator & floating bubble inside `BrowserView`:
 /// unprompted popups show the trailing omnibox badge without focusing the
 /// address field, the bubble composites over the green web page in Light and
@@ -3590,9 +3627,8 @@ fn popup_blocker_indicator_bubble_reopen_permission_and_pixels() {
     window.click(btn_center.x, btn_center.y);
     assert!(window.view.is_popup_bubble_open());
     let card = window.view.popup_bubble_rect().unwrap();
-    // Geometry inside card: padding 12 + header 24 + gap 8 + radios (26+2+26=54) + gap 8 + sep 1 + gap 8 = 115,
-    // first row center is at card.y + 115 + 14 = card.y + 129.
-    window.click(card.x + 80.0, card.y + 129.0);
+    let first = first_blocked_url(card, 2);
+    window.click(first.x, first.y);
     assert!(!window.view.is_popup_bubble_open());
     assert_eq!(window.view.tab_count(), 2);
     window.until(|msg| matches!(msg, RendererHostMsg::UpdateTitle(t) if t == "popup-one"));
@@ -3632,8 +3668,9 @@ fn popup_blocker_indicator_bubble_reopen_permission_and_pixels() {
     window.view.activate(tab0);
     window.click(btn_center.x, btn_center.y);
     let card = window.view.popup_bubble_rect().unwrap();
-    // Block radio center: card.y + 12 + 24 + 8 + 26 + 2 + 13 = card.y + 85.
-    window.click(card.x + 80.0, card.y + 85.0);
+    // Block radio: over the first URL, the separator (1) and a gap (8) on each side of it.
+    let first = first_blocked_url(card, 1);
+    window.click(first.x, first.y - 14.0 - 17.0 - 13.0);
     assert!(!window.view.web_contents().is_popup_allowed_for_top_origin());
     assert_eq!(window.view.popup_indicator(), PopupIndicator::Blocked);
 
@@ -4903,6 +4940,48 @@ fn a_dialog_is_over_the_page_and_the_toolbar() {
     window.close();
 }
 
+/// As the system's language changes, say, while they are shown.
+#[test]
+fn what_is_shown_is_said_again_in_another_language() {
+    let server = server(&[("/", DIALOGS)]);
+    let mut window = Window::with_dialogs(&server.url("/"));
+    window.open_dialog(CONFIRM);
+    let said = |window: &Window| {
+        let dialog = window.view.dialog().unwrap();
+        let cancel = dialog.cancel.clone().unwrap();
+        (dialog.title.clone(), dialog.message.clone(), cancel)
+    };
+    let (english, message, cancel) = said(&window);
+    assert!(english.ends_with(" says"), "{english}");
+    assert_eq!((&message[..], &cancel[..]), ("Sure?", "Cancel"));
+    window.view.set_application_locale(&"ja".parse().unwrap());
+    let (japanese, message, cancel) = said(&window);
+    assert!(japanese.ends_with("からのメッセージ"), "{japanese}");
+    // The page's own words are as they were.
+    assert_eq!((&message[..], &cancel[..]), ("Sure?", "キャンセル"));
+    window.click_dialog(shell::dialog::OK);
+    window.until_out(TabId(0), "confirm true");
+
+    // A tab whose renderer has gone, whose words are no view's.
+    window
+        .view
+        .on_renderer_message(TabId(0), &RendererHostMsg::RendererGone);
+    let words = |window: &mut Window| {
+        window.draw();
+        let copy = window.read_back();
+        let stride = copy.size.width as usize * 4;
+        let below = copy.pixels.chunks_exact(stride).skip(TOP as usize);
+        below.flatten().copied().collect::<Vec<u8>>()
+    };
+    let japanese = words(&mut window);
+    window.view.set_application_locale(&l10n::ENGLISH);
+    let english = words(&mut window);
+    assert_ne!(english, japanese);
+    window.view.set_application_locale(&"ja".parse().unwrap());
+    assert_eq!(words(&mut window), japanese);
+    window.close();
+}
+
 #[test]
 fn a_dialog_has_the_keys_and_then_the_page_has_them() {
     let server = server(&[("/", DIALOGS)]);
@@ -5152,17 +5231,20 @@ impl Window {
     }
 }
 
+/// The program's name is in marks that keep its direction to itself.
+const OPEN_SLACK: &str = "Open \u{2068}Slack\u{2069}?";
+
 #[test]
 fn another_program_starts_once_the_user_says_so() {
     let (mut window, applications, server) = Window::with_slack(Duration::ZERO);
     window.open_dialog(ONE);
     let site = url::Url::parse(&server.url("/")).unwrap().origin();
     let asks = format!(
-        "{} wants to open this application.",
+        "\u{2068}{}\u{2069} wants to open this application.",
         site.ascii_serialization()
     );
     assert_eq!(window.message(), asks);
-    assert_eq!(window.view.dialog().unwrap().title, "Open Slack?");
+    assert_eq!(window.view.dialog().unwrap().title, OPEN_SLACK);
     // Enter is no, as Escape is, and they aren't the page's.
     for key in [NamedKey::Enter, NamedKey::Escape] {
         window.key(key);
@@ -5492,8 +5574,8 @@ fn a_blocked_popup_of_another_program_opens_no_tab() {
     let icon = window.view.popup_indicator_rect().expect("an icon");
     window.click(icon.x + 12.0, icon.y + 12.0);
     let card = window.view.popup_bubble_rect().expect("a card");
-    // Its only row, under the two choices.
-    window.click(card.x + 80.0, card.y + 129.0);
+    let only = first_blocked_url(card, 1);
+    window.click(only.x, only.y);
     window.until_dialog(true);
     assert_eq!(window.view.tab_count(), 1);
     window.click_dialog(shell::dialog::OK);
@@ -5587,7 +5669,7 @@ fn the_pages_own_dialog_is_over_the_question_about_a_program() {
     window.until_view("the alert closes", |view| {
         message(view).as_deref() != Some("Hi")
     });
-    assert_eq!(window.view.dialog().unwrap().title, "Open Slack?");
+    assert_eq!(window.view.dialog().unwrap().title, OPEN_SLACK);
     assert_eq!(applications.last_opened(), None);
     window.click_dialog(shell::dialog::OK);
     window.until_opened(&applications, "slack:two");

@@ -5,20 +5,27 @@
 
 use compositor_paint::{DisplayItemList, PaintFlags, PaintOp};
 use gfx::{Color, PointF, RRectF, RectF, SizeF};
+use l10n::UiStrings;
 use ui::taffy::prelude::{auto, length};
-use ui::taffy::{FlexDirection, Overflow, Point, Size, Style};
+use ui::taffy::{AlignItems, FlexDirection, Overflow, Point, Rect, Size, Style};
 use ui::{
-    Component, CreateCtx, Element, EventCtx, Handled, PaintCtx, PointerButton, PointerEvent,
-    ScrollView, Separator, TextContexts, View,
+    Component, ControlColor, CreateCtx, Element, EventCtx, Handled, PaintCtx, PointerButton,
+    PointerEvent, ScrollView, Separator, TextContexts, View,
 };
 
 use crate::bubble::{self, CardPlace, Indicator, fixed_row_style};
 use crate::chrome::{BrowserUi, UiMessage};
 use crate::theme::{BrowserTheme, ColorToken};
 
+/// Of a row with one line.
 const RADIO_HEIGHT: f32 = 26.0;
+/// Around its label but for the left, where the circle is.
+const RADIO_PADDING: f32 = 4.0;
+const RADIO_LABEL_LEFT: f32 = 24.0;
 const ITEM_HEIGHT: f32 = 28.0;
-const NOTE_HEIGHT: f32 = 20.0;
+const ROW_GAP: f32 = 2.0;
+const FONT_SIZE: f32 = 12.5;
+const NOTE_FONT_SIZE: f32 = 12.0;
 const ROW_RADIUS: f32 = 4.0;
 const FADE_WIDTH: f32 = 20.0;
 const FADE_STEPS: u8 = 8;
@@ -105,11 +112,11 @@ impl Indicator for PopupIndicator {
 
 /// Builds the floating `Position::Absolute` popup blocker bubble element to
 /// mount as a child of `Chrome`'s root container.
-pub fn describe_bubble(state: &PopupBubbleState) -> Element<BrowserUi> {
+pub fn describe_bubble(state: &PopupBubbleState, strings: &mut UiStrings) -> Element<BrowserUi> {
     let title_text = if state.allowed {
-        "Pop-ups allowed"
+        strings.popups_allowed()
     } else {
-        "Pop-ups blocked"
+        strings.popups_blocked()
     };
     let mut content = bubble::content(
         title_text,
@@ -118,35 +125,21 @@ pub fn describe_bubble(state: &PopupBubbleState) -> Element<BrowserUi> {
     );
 
     if let Some(origin) = &state.origin {
-        let radios = Element::container()
-            .style(Style {
-                flex_direction: FlexDirection::Column,
-                flex_shrink: 0.0,
-                gap: Size {
-                    width: length(0.0),
-                    height: length(2.0),
-                },
-                ..Style::default()
-            })
-            .child(
-                Element::new::<BubbleRadioRow>(BubbleRadioProps {
-                    label: format!("Always allow pop-ups from {origin}"),
-                    selected: state.allowed,
-                    allow: true,
-                })
-                .name("popup-allow-radio")
-                .style(fixed_row_style(RADIO_HEIGHT)),
-            )
-            .child(
-                Element::new::<BubbleRadioRow>(BubbleRadioProps {
-                    label: format!("Continue blocking pop-ups from {origin}"),
-                    selected: !state.allowed,
-                    allow: false,
-                })
-                .name("popup-block-radio")
-                .style(fixed_row_style(RADIO_HEIGHT)),
-            );
-        content = content.child(radios);
+        let mut choices = bubble::words_of_a_site("popup-bubble-choices", ROW_GAP)
+            .child(radio_row(
+                strings.popups_always_allow(origin),
+                state.allowed,
+                true,
+            ))
+            .child(radio_row(
+                strings.popups_continue_blocking(origin),
+                !state.allowed,
+                false,
+            ));
+        if state.allowed && state.urls.is_empty() {
+            choices = choices.child(note(strings.popups_now_allowed(origin)));
+        }
+        content = content.child(choices);
     }
 
     if !state.urls.is_empty() {
@@ -170,10 +163,11 @@ pub fn describe_bubble(state: &PopupBubbleState) -> Element<BrowserUi> {
             .name("popup-bubble-list")
             .style(Style {
                 flex_direction: FlexDirection::Column,
-                flex_shrink: 1.0,
+                flex_shrink: bubble::LIST_SHRINK,
                 min_size: Size {
                     width: length(0.0),
-                    height: length(0.0),
+                    // However long the site's name is, one of them is seen.
+                    height: length(ITEM_HEIGHT),
                 },
                 overflow: Point {
                     x: Overflow::Visible,
@@ -181,7 +175,7 @@ pub fn describe_bubble(state: &PopupBubbleState) -> Element<BrowserUi> {
                 },
                 gap: Size {
                     width: length(0.0),
-                    height: length(2.0),
+                    height: length(ROW_GAP),
                 },
                 ..Style::default()
             })
@@ -189,35 +183,55 @@ pub fn describe_bubble(state: &PopupBubbleState) -> Element<BrowserUi> {
         content = content.child(list);
 
         if state.extra_blocked > 0 {
-            content = content.child(
-                Element::new::<BubbleNote>(BubbleNoteProps {
-                    text: format!("+{} more blocked", state.extra_blocked),
-                })
-                .style(fixed_row_style(NOTE_HEIGHT)),
-            );
+            let more = strings.popups_more_blocked(u64::from(state.extra_blocked));
+            content = content.child(note(more));
         }
-    } else if state.allowed
-        && let Some(origin) = &state.origin
-    {
-        content = content.child(
-            Element::new::<BubbleNote>(BubbleNoteProps {
-                text: format!("Pop-ups from {origin} are now allowed."),
-            })
-            .style(fixed_row_style(NOTE_HEIGHT)),
-        );
     }
 
     bubble::describe("popup-bubble", state.place, content)
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// What to do with the site's pop-ups from now on, `allow` or block them:
+/// chosen now if `selected`.
+fn radio_row(label: String, selected: bool, allow: bool) -> Element<BrowserUi> {
+    let name = if allow {
+        "popup-allow-radio"
+    } else {
+        "popup-block-radio"
+    };
+    Element::new::<BubbleRadioRow>(BubbleRadioProps { selected, allow })
+        .name(name)
+        .style(Style {
+            flex_direction: FlexDirection::Row,
+            flex_shrink: 0.0,
+            align_items: AlignItems::CENTER,
+            min_size: Size {
+                width: length(0.0),
+                height: length(RADIO_HEIGHT),
+            },
+            padding: Rect {
+                left: length(RADIO_LABEL_LEFT),
+                right: length(RADIO_PADDING),
+                top: length(RADIO_PADDING),
+                bottom: length(RADIO_PADDING),
+            },
+            ..Style::default()
+        })
+        .child(bubble::text(label, FONT_SIZE, ControlColor::Text).style(bubble::rest_of_row()))
+}
+
+fn note(text: String) -> Element<BrowserUi> {
+    bubble::text(text, NOTE_FONT_SIZE, ControlColor::MutedText)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BubbleRadioProps {
-    pub label: String,
     pub selected: bool,
     pub allow: bool,
 }
 
-/// One radio choice row ("Always allow pop-ups from ..." / "Continue blocking ...").
+/// What is behind and beside the label of a [`radio_row`], and what a click
+/// on it does.
 pub struct BubbleRadioRow {
     props: BubbleRadioProps,
     hovered: bool,
@@ -229,7 +243,7 @@ impl Component<BrowserUi> for BubbleRadioRow {
 
     fn create(props: &BubbleRadioProps, _: &mut CreateCtx<'_, BrowserUi>) -> Self {
         Self {
-            props: props.clone(),
+            props: *props,
             hovered: false,
             pressed: false,
         }
@@ -237,7 +251,7 @@ impl Component<BrowserUi> for BubbleRadioRow {
 
     fn set_props(&mut self, props: &BubbleRadioProps, ctx: &mut EventCtx<'_, BrowserUi>) {
         if self.props != *props {
-            self.props = props.clone();
+            self.props = *props;
             ctx.request_paint();
         }
     }
@@ -245,24 +259,20 @@ impl Component<BrowserUi> for BubbleRadioRow {
 
 impl View<BrowserUi> for BubbleRadioRow {
     fn paint(&mut self, ctx: &mut PaintCtx<'_, BrowserUi>, list: &mut DisplayItemList) {
-        let size = ctx.size();
-        let row = RectF::from_size(size);
-        let (text, theme) = ctx.text_and_theme();
-        let bg = if self.hovered {
-            let color = theme.color(ColorToken::BubbleRowHover);
+        let row = RectF::from_size(ctx.size());
+        let theme = ctx.theme();
+        if self.hovered {
             list.push(
                 PaintOp::DrawRRect {
                     rrect: RRectF::uniform(row, ROW_RADIUS),
-                    flags: PaintFlags::fill(color),
+                    flags: PaintFlags::fill(theme.color(ColorToken::BubbleRowHover)),
                 },
                 Some(row),
             );
-            color
-        } else {
-            theme.color(ColorToken::BubbleBackground)
-        };
+        }
         let cx = 10.0;
-        let cy = size.height / 2.0;
+        // Beside the label's first line.
+        let cy = RADIO_HEIGHT / 2.0;
         let r = 6.0;
         let ring = RectF::new(cx - r, cy - r, r * 2.0, r * 2.0);
         let ring_color = if self.props.selected {
@@ -288,16 +298,6 @@ impl View<BrowserUi> for BubbleRadioRow {
                 Some(dot),
             );
         }
-        let text_area = RectF::new(24.0, 0.0, (size.width - 28.0).max(0.0), size.height);
-        paint_faded_label(
-            text,
-            list,
-            &self.props.label,
-            12.5,
-            theme.color(ColorToken::BubbleText),
-            text_area,
-            bg,
-        );
     }
 
     fn on_pointer(&mut self, ctx: &mut EventCtx<'_, BrowserUi>, event: &PointerEvent) -> Handled {
@@ -387,7 +387,7 @@ impl View<BrowserUi> for BubblePopupRow {
             text,
             list,
             &self.props.url,
-            12.5,
+            FONT_SIZE,
             theme.color(ColorToken::BubbleLink),
             text_area,
             bg,
@@ -424,52 +424,6 @@ impl View<BrowserUi> for BubblePopupRow {
             self.hovered = hovered;
             ctx.request_paint();
         }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct BubbleNoteProps {
-    text: String,
-}
-
-struct BubbleNote {
-    text: String,
-}
-
-impl Component<BrowserUi> for BubbleNote {
-    type Props = BubbleNoteProps;
-
-    fn create(props: &BubbleNoteProps, _: &mut CreateCtx<'_, BrowserUi>) -> Self {
-        Self {
-            text: props.text.clone(),
-        }
-    }
-
-    fn set_props(&mut self, props: &BubbleNoteProps, ctx: &mut EventCtx<'_, BrowserUi>) {
-        if self.text != props.text {
-            self.text = props.text.clone();
-            ctx.request_paint();
-        }
-    }
-}
-
-impl View<BrowserUi> for BubbleNote {
-    fn hit_test(&self, _: PointF) -> bool {
-        false
-    }
-
-    fn paint(&mut self, ctx: &mut PaintCtx<'_, BrowserUi>, list: &mut DisplayItemList) {
-        let area = RectF::from_size(ctx.size());
-        let (text, theme) = ctx.text_and_theme();
-        paint_faded_label(
-            text,
-            list,
-            &self.text,
-            12.0,
-            theme.color(ColorToken::BubbleMutedText),
-            area,
-            theme.color(ColorToken::BubbleBackground),
-        );
     }
 }
 
@@ -652,10 +606,20 @@ mod tests {
             .find::<ScrollView>("popup-bubble-list")
             .expect("scroll list mounted");
         assert!(chrome.tree.is_within(list_id, bubble_id));
-        // Root layer + bubble layer + scroll list layer.
-        assert_eq!(frame.layers.len(), 3);
-        assert_eq!(frame.layers[1].owner, Some(bubble_id.any()));
-        assert_eq!(frame.layers[2].owner, Some(list_id.any()));
+        let choices = chrome
+            .tree
+            .find::<ScrollView>("popup-bubble-choices")
+            .expect("choices mounted");
+        // The root's, the bubble's, and one for each of what scrolls.
+        let owners: Vec<_> = frame.layers.iter().map(|layer| layer.owner).collect();
+        let scroll = [Some(choices.any()), Some(list_id.any())];
+        assert_eq!(owners, [None, Some(bubble_id.any()), scroll[0], scroll[1]]);
+        // The list alone is cut short for the others.
+        let bounds = |id: ui::AnyViewId| chrome.tree.absolute_bounds(id).unwrap();
+        let last_choice = *chrome.tree.children(choices).last().unwrap();
+        assert!((bounds(last_choice).bottom() - bounds(choices.any()).bottom()).abs() < 0.5);
+        let last_url = *chrome.tree.children(list_id).last().unwrap();
+        assert!(bounds(last_url).bottom() > bounds(list_id.any()).bottom() + 100.0);
 
         let card = chrome.popup_bubble_card_rect().unwrap();
         assert_eq!(card.x, 470.0);
@@ -799,6 +763,43 @@ mod tests {
                 _ => None,
             });
             assert_eq!(behind_cross, Some(theme.color(ColorToken::ButtonHover)));
+        }
+    }
+
+    /// Its name has all of the card but for what it would hide.
+    #[test]
+    fn a_site_with_a_very_long_name_leaves_room_for_the_urls() {
+        for urls in [1, 4] {
+            let mut chrome = Chrome::new(true, Box::new(NoClipboard));
+            chrome.update(UiState {
+                width: 800.0,
+                height: 600.0,
+                popup_indicator: PopupIndicator::Blocked,
+                popup_bubble: Some(PopupBubbleState {
+                    origin: Some(format!("https://{}example", "wwwwwwwww.".repeat(24))),
+                    allowed: false,
+                    urls: vec!["https://pop.example/".to_owned(); urls],
+                    extra_blocked: 0,
+                    place: CardPlace {
+                        origin: PointF::new(470.0, 70.0),
+                        max_height: 300.0,
+                        grows_from: PointF::new(700.0, 64.0),
+                    },
+                }),
+                ..UiState::default()
+            });
+            chrome.tree.layout();
+            let bounds = |name| {
+                let list = chrome.tree.find::<ScrollView>(name).unwrap();
+                chrome.tree.absolute_bounds(list).unwrap()
+            };
+            let list = bounds("popup-bubble-list");
+            assert_eq!(list.height, ITEM_HEIGHT);
+            let card = chrome.popup_bubble_card_rect().unwrap();
+            assert_eq!(card.height, 300.0);
+            assert_eq!(list.bottom(), card.bottom() - 12.0);
+            // What of the name isn't seen can be scrolled to.
+            assert!(bounds("popup-bubble-choices").height > 100.0);
         }
     }
 }

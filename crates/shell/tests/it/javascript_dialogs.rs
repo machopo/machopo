@@ -477,7 +477,8 @@ fn the_dialog_shown_is_read_and_clicked() {
         let asked = run(&mut browser, &session, "return confirm('two\\nlines')");
         opening(&mut browser);
         let dialog = shows(&mut browser);
-        assert_eq!(dialog.title, format!("{host} says"));
+        // In marks that keep its direction to itself.
+        assert_eq!(dialog.title, format!("\u{2068}{host}\u{2069} says"));
         assert_eq!(dialog.message, "two\nlines");
         let cancel = dialog.cancel.expect("a confirm() has two buttons");
         // Side by side.

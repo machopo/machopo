@@ -32,13 +32,13 @@ machopo 自己的 UI 框架：瀏覽器的分頁列、工具列、網址列是�
 - **點到的是畫在那裡的**：換位置和進退場的途中，hit test 和事件的座標照現在畫的位置算；`absolute_bounds` 是排版的位置。東西可能自己移到不動的指標底下（`is_moving`），使用的一方要再送一次指標的位置，hover 才會跟上。
 - **主題**：app 用 `tokens!` 宣告 token 的 enum，`TokenTable` 是每份主題的值（用 `match` 建，少一個 token 編不過）。
 - **通用元件**（`controls.rs`）：
-  - `Paragraph`：寬度多少就換成幾行的文字，`\n` 也換行。在字和字之間斷，一個字就比一行長時在字裡面斷。每一段照開頭的字決定從左邊還是右邊開始。
-  - `Title`（一行粗體字）、`Separator`（分隔線）、`CloseButton`（`×`，點了送 Props 裡的訊息）。
+  - `Paragraph`：寬度多少就換成幾行的文字，`\n` 也換行。在字和字之間斷，一個字就比一行長時在字裡面斷，所以標題和說明都用它：翻譯過的句子長短不一，切掉的可能正是要緊的那幾個字。顏色是一般的或次要的（`color`）。每一段照開頭的字決定從左邊還是右邊開始。
+  - `Separator`（分隔線）、`CloseButton`（`×`，點了送 Props 裡的訊息）。
   - `Button`：一行字，一般的有邊框，`prominent` 的填滿強調色。點它、或有焦點時按空白鍵，就送 Props 裡的訊息；`Enter` 在 macOS 上留給外面（對話框的預設動作），其他平台上也算按它（`mac`）。按住不放只算一次。點它不會拿走焦點。
   - `Checkbox`：方框和文字，放不下就換行，方框對齊第一行。點哪裡都算，有焦點時按空白鍵也是。勾了沒有是它自己的狀態，要用的時候問 `is_checked`。
   - `TextField`：一行文字的輸入框。內容是它自己的狀態，要用的時候問 `text`。拿到焦點時全選，用滑鼠點進來的則把游標放在點的地方；`Enter`、`Esc`、上下鍵、`Tab` 留給外面。
 - **元件的顏色**：元件不認得 app 的 token，畫的時候用 `ControlTheme` 問主題每一種顏色（`ControlColor`），所以用到它們的 app 的主題要實作它。顏色不放在 Props：換主題只重畫，不重新描述。和瀏覽器無關的元件放這裡，瀏覽器自己的放 `shell`。
-- **文字**：樹擁有一份 `TextContexts`（`text` 的字型和 shaping 快取），view 在量測、畫、處理事件時借；樹外面要畫字的也可以借（`ViewTree::text`）。建一份 `FontContext` 就重新掃一次系統字型，所以不要每個 view 各建一份。`TextContexts::lines` 把文字斷成行：每一行都從頭試，給人讀的長度夠用，不要拿來排整頁的文字。單行純文字編輯狀態在 `text_editor::SingleLineEditor`（游標、選取、視覺 Bidi 方向鍵與 IME preedit）。把鍵盤、滑鼠、剪貼簿和輸入法接到它上面、捲動和畫出來的是 `TextInput`：`TextField` 用它，外觀不一樣的輸入框（網址列）也用它，自己只決定外框和 `Enter`、`Esc` 這些鍵。
+- **文字**：樹擁有一份 `TextContexts`（`text` 的字型和 shaping 快取），view 在量測、畫、處理事件時借；樹外面要畫字的也可以借（`ViewTree::text`）。建一份 `FontContext` 就重新掃一次系統字型，所以不要每個 view 各建一份。`TextContexts::lines` 把文字斷成行：每一行都從頭試，給人讀的長度夠用，不要拿來排整頁的文字。單行純文字編輯狀態在 `text_editor::SingleLineEditor`（游標、選取、視覺 Bidi 方向鍵與 IME preedit）。把鍵盤、滑鼠、剪貼簿和輸入法接到它上面、捲動和畫出來的是 `TextInput`：`TextField` 用它，外觀不一樣的輸入框（網址列）也用它，自己只決定外框和 `Enter`、`Esc` 這些鍵。 漢字的字形照語言不同：`ViewTree::set_language` 換語言，用系統給那種語言的字型，全部重新量、重新畫；view 自己留著的行到文字變了才換字型，所以最好在畫任何東西之前就設好。
 
 ## 用法
 

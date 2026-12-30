@@ -333,6 +333,7 @@ fn run_in_window(scenario: &scenario::Scenario, path: &Path, out: &Path) -> Resu
             "--host-resolver-rules={}",
             automation::SITE_HOST_RULES
         ))
+        .args((scenario.window.lang.iter()).map(|lang| format!("--lang={lang}")))
         // Each tab's renderer in machopo's own process, when the run asks
         // (`test.py scenarios --window --single-process`); by default it
         // is a process of its own.

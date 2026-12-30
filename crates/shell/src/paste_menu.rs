@@ -48,11 +48,17 @@ pub struct PasteMenu {
 }
 
 impl PasteMenu {
-    /// Asks for `tab`'s page's `read`, beside `anchor` and within `bounds`
-    /// (the tab's web view), both CSS px of the window.
+    /// Asks for `tab`'s page's `read` with an item that says `label`, beside
+    /// `anchor` and within `bounds` (the tab's web view), both CSS px of the
+    /// window.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "each is asked of something else by the one place that makes it"
+    )]
     pub fn new(
         tab: TabId,
         read: ClipboardReadId,
+        label: String,
         anchor: RectF,
         bounds: RectF,
         interval: Duration,
@@ -64,7 +70,7 @@ impl PasteMenu {
             font_size: FONT_SIZE,
             color: Color::BLACK,
             items: vec![MenuItem {
-                label: "Paste".to_owned(),
+                label,
                 kind: MenuItemKind::Option,
                 enabled: false,
                 rtl: false,
@@ -211,6 +217,7 @@ mod tests {
         PasteMenu::new(
             TabId(1),
             ClipboardReadId::for_testing(7),
+            "Paste".to_owned(),
             anchor,
             WEB_VIEW,
             interval,

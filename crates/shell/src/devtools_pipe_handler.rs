@@ -61,6 +61,8 @@ pub struct Options {
     pub width: f32,
     pub height: f32,
     pub scale: f32,
+    /// The UI's language (`--lang`); by default English.
+    pub application_locale: l10n::Locale,
     /// `RendererFlags::test_fonts`.
     pub test_fonts: bool,
     /// The network service's (WPT's domains, its root certificate).
@@ -100,6 +102,7 @@ impl Default for Options {
             width: 800.0,
             height: 600.0,
             scale: 1.0,
+            application_locale: l10n::ENGLISH,
             test_fonts: false,
             network: NetworkContextParams::default(),
             num_raster_threads: None,
@@ -282,8 +285,10 @@ pub fn run(pipe: Pipe, options: Options) -> Result<(), String> {
             let _ = host_tx.send((tab, msg));
         }),
     )?;
+    let view = browser.view_mut();
+    view.set_application_locale(&options.application_locale);
     if let Some(timeouts) = options.hang_timeouts {
-        browser.view_mut().set_hang_timeouts(timeouts);
+        view.set_hang_timeouts(timeouts);
     }
     start_blank(&mut browser);
 

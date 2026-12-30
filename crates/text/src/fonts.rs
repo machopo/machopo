@@ -5,8 +5,8 @@ use std::sync::Arc;
 
 use fontique::{
     Attributes, Blob, Collection, CollectionOptions, FallbackKey, FamilyId, FontInfo,
-    FontInfoOverride, GenericFamily as FontiqueGenericFamily, Query, QueryFamily, QueryFont,
-    QueryStatus, Script, SourceCache, SourceKind, Synthesis,
+    FontInfoOverride, GenericFamily as FontiqueGenericFamily, Language, Query, QueryFamily,
+    QueryFont, QueryStatus, Script, SourceCache, SourceKind, Synthesis,
 };
 use icu_properties::CodePointSetData;
 use icu_properties::props::DefaultIgnorableCodePoint;
@@ -386,6 +386,27 @@ impl FontContext {
         self.collection.set_generic_families(generic, families);
         self.families.clear();
         self.bump_generation();
+    }
+
+    /// The system's font for Chinese characters as `language` (a BCP 47 tag)
+    /// writes them: the same character is drawn differently in Chinese,
+    /// Japanese and Korean. `None`: the system has none, or the language isn't
+    /// written with them.
+    pub fn system_han_font(&mut self, language: &str) -> Option<FamilyId> {
+        let han = Script::from_bytes(*b"Hani");
+        let language = Language::parse(language).ok()?;
+        let mut key = FallbackKey::new(han, Some(&language));
+        if !key.is_tracked() {
+            return None;
+        }
+        if key.is_default() {
+            // `zh-CN` is what text in no language is taken for, whose font is
+            // the system's language's once any text was shaped. Singapore
+            // writes the same characters, and has a place of its own.
+            let singapore = Language::parse("zh-SG").ok()?;
+            key = FallbackKey::new(han, Some(&singapore));
+        }
+        self.collection.fallback_families(key).next()
     }
 
     /// Resolves `families` through Chrome's alias stack and caches the

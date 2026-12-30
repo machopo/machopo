@@ -366,21 +366,27 @@ impl View<BrowserUi> for SidebarTab {
 
 /// The row that opens a new tab, as its button: down and up on it.
 pub struct NewTabRow {
+    /// "New Tab", in the UI's language.
+    label: String,
     hovered: bool,
     pressed: bool,
 }
 
 impl Component<BrowserUi> for NewTabRow {
-    type Props = ();
+    type Props = String;
 
-    fn create(_: &(), _: &mut CreateCtx<'_, BrowserUi>) -> Self {
+    fn create(label: &String, _: &mut CreateCtx<'_, BrowserUi>) -> Self {
         Self {
+            label: label.clone(),
             hovered: false,
             pressed: false,
         }
     }
 
-    fn set_props(&mut self, _: &(), _: &mut EventCtx<'_, BrowserUi>) {}
+    fn set_props(&mut self, label: &String, ctx: &mut EventCtx<'_, BrowserUi>) {
+        self.label.clone_from(label);
+        ctx.request_paint();
+    }
 }
 
 impl View<BrowserUi> for NewTabRow {
@@ -427,7 +433,7 @@ impl View<BrowserUi> for NewTabRow {
         }
         let x = TEXT_X + 24.0;
         let area = RectF::new(x, 0.0, (size.width - x - TEXT_X).max(0.0), size.height);
-        paint_label(text, theme, list, "New Tab", area, background);
+        paint_label(text, theme, list, &self.label, area, background);
     }
 
     fn on_hover(&mut self, ctx: &mut EventCtx<'_, BrowserUi>, hovered: bool) {

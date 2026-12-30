@@ -27,9 +27,9 @@ expect-differs sidebar-before-bubble
 screenshot bubble-sidebar
 key primary+shift+,
 # Open the bubble again in the horizontal layout and click the first blocked
-# link row at (550, 199) to reopen it in a foreground tab.
+# link row at (550, 208) to reopen it in a foreground tab.
 click-at 778 54
-click-at 550 199
+click-at 550 208
 wait-title "Popup Target"
 wait-text #out "?from=first"
 # Close the reopened tab to return to the host tab, open the bubble, and pick

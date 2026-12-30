@@ -25,7 +25,7 @@ pub struct Scenario {
 
 /// What `window` lines ask of the window; `None` leaves it as the runner
 /// has it.
-#[derive(Debug, Clone, Copy, PartialEq, Default)]
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct WindowSettings {
     /// Device pixels per CSS px.
     pub scale: Option<f32>,
@@ -48,6 +48,9 @@ pub struct WindowSettings {
     /// Whether the window's own UI is animated (`ui-animations=on|off`);
     /// `None` keeps automation's default (it isn't).
     pub ui_animations: Option<bool>,
+    /// The language of the browser's own UI (`lang=<tag>`); English without
+    /// it, whatever the system's.
+    pub lang: Option<l10n::Locale>,
     /// Viz where machopo has it by default (`gpu=default`), not where the
     /// run says: a GPU process, falling back to threads of the browser's
     /// once none can run, as it does for a person; for the scenarios about
@@ -239,7 +242,8 @@ pub fn parse(text: &str) -> Result<Scenario, ParseError> {
 
 /// `window` settings: `scale=<n>`, `size=<w>x<h>`, `caret-blink=<ms>`,
 /// `block-popups=on|off`, `storage-access-prompts=on|off`,
-/// `javascript-dialogs=on|off`, `ui-animations=on|off`, `gpu=default`.
+/// `javascript-dialogs=on|off`, `ui-animations=on|off`, `lang=<tag>`,
+/// `gpu=default`.
 fn window(rest: &str, settings: &mut WindowSettings) -> Result<(), String> {
     if rest.is_empty() {
         return Err("`window` needs settings, like `scale=2`".into());
@@ -298,6 +302,12 @@ fn window(rest: &str, settings: &mut WindowSettings) -> Result<(), String> {
                     return Err(format!("`ui-animations` is `on` or `off`, not {value:?}"));
                 }
             },
+            "lang" => {
+                let lang = value
+                    .parse()
+                    .map_err(|_| format!("`lang` is a language's tag, like `ja`, not {value:?}"))?;
+                settings.lang = Some(lang);
+            }
             "gpu" => match value {
                 "default" => settings.gpu_by_default = true,
                 _ => {
@@ -309,7 +319,7 @@ fn window(rest: &str, settings: &mut WindowSettings) -> Result<(), String> {
             _ => {
                 return Err(format!(
                     "unknown setting `{name}`: scale, size, caret-blink, block-popups, \
-                     storage-access-prompts, javascript-dialogs, ui-animations or gpu"
+                     storage-access-prompts, javascript-dialogs, ui-animations, lang or gpu"
                 ));
             }
         }
@@ -1175,7 +1185,7 @@ mod tests {
     fn window_settings() {
         let scenario = parse(
             "# first\nwindow scale=2\nwindow size=640x480.5 caret-blink=250 block-popups=on\n\
-             window gpu=default\nwait-loaded",
+             window gpu=default lang=zh-TW\nwait-loaded",
         )
         .unwrap();
         assert_eq!(
@@ -1188,6 +1198,7 @@ mod tests {
                 storage_access_prompts: None,
                 javascript_dialogs: None,
                 ui_animations: None,
+                lang: Some("zh-TW".parse().unwrap()),
                 gpu_by_default: true,
             }
         );
@@ -1228,6 +1239,9 @@ mod tests {
             "window ui-animations=yes",
             "window block-popups",
             "window block-popups=yes",
+            "window lang",
+            "window lang=",
+            "window lang=zh_TW",
             "window gpu",
             "window gpu=process",
             "window colour=red",

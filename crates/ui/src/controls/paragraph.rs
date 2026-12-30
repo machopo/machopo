@@ -64,6 +64,8 @@ pub struct ParagraphProps {
     /// CSS px.
     pub font_size: f32,
     pub bold: bool,
+    /// [`ControlColor::Text`] or [`ControlColor::MutedText`].
+    pub color: ControlColor,
 }
 
 impl Paragraph {
@@ -123,7 +125,7 @@ impl<A: App<Theme: ControlTheme>> View<A> for Paragraph {
     fn paint(&mut self, ctx: &mut PaintCtx<'_, A>, list: &mut DisplayItemList) {
         let width = ctx.size().width;
         let (text, theme) = ctx.text_and_theme();
-        let color = theme.control_color(ControlColor::Text);
+        let color = theme.control_color(self.props.color);
         let font_size = self.props.font_size;
         let mut top = 0.0;
         for line in self.lines(text, width) {
@@ -157,6 +159,7 @@ mod tests {
             text: text.to_owned(),
             font_size: SIZE,
             bold: false,
+            color: ControlColor::Text,
         }
     }
 
@@ -290,6 +293,10 @@ mod tests {
             },
             ParagraphProps {
                 font_size: 20.0,
+                ..props(text)
+            },
+            ParagraphProps {
+                color: ControlColor::MutedText,
                 ..props(text)
             },
         ] {

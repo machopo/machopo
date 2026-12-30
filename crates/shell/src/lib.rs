@@ -39,6 +39,8 @@ pub mod headless;
 pub mod input_event_activation_protector;
 pub mod javascript_dialog;
 pub mod keyboard;
+#[cfg(test)]
+mod language_tests;
 pub mod mouse;
 pub mod omnibox;
 pub mod paste_menu;

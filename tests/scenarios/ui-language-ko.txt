@@ -1,0 +1,97 @@
+# What the browser itself says, in Korean: each bubble, dialog
+# and menu once, for a person who reads it to look at (in a real window: the
+# test fonts have no such letters). Checked are only that a click finds the
+# same buttons, and one sentence; that nothing is cut off, a unit test does.
+# (The hint how to leave full screen doesn't show in a window that is driven.)
+window size=800x600 lang=ko block-popups=on
+window storage-access-prompts=on javascript-dialogs=on
+register-application slack "Slack"
+
+# Pop-ups: blocked, and then allowed.
+navigate-site a.test pages/popup-blocker.html
+wait-loaded
+wait-text #status "blocked"
+capture page
+click-at 778 54
+expect-differs page
+screenshot popups-blocked
+capture blocked
+click-at 550 127
+expect-differs blocked
+screenshot popups-allowed
+click-at 100 500
+
+# Another site's cookies: asked for, and then the site's own list.
+navigate-site b.localhost pages/storage-access-seed.html
+wait-loaded
+wait-text #status "seeded:sa_token=demo42"
+navigate-site a.localhost pages/storage-access-host.html
+wait-loaded
+frame #idp
+wait-text #status "has=false|cookie="
+capture page
+click #request-btn
+expect-differs page
+screenshot cookies-asked-for
+click-at 740 196
+wait-text #status "has=true|cookie=sa_token=demo42"
+capture page
+click-at 778 54
+expect-differs page
+screenshot cookies
+click-at 100 500
+frame top
+
+# Another program: asked for, and then what may be opened. (On a site the
+# address field has no other icon for.)
+navigate-site b.localhost pages/external-protocols.html
+wait-loaded
+capture page
+click #slack
+expect-differs page
+click-dialog checkbox
+screenshot application-asked-for now
+click-dialog ok
+wait-launched "slack://open?team=a%20b"
+wait-dialog none
+capture page
+click-at 778 54
+expect-differs page
+screenshot applications
+click-at 100 500
+
+# For a page of no site: without a name, what is said is the same each time.
+navigate pages/external-protocols.html
+wait-loaded
+click #slack
+wait-dialog "웹사이트에서 이 애플리케이션을 열려고 합니다."
+click-dialog cancel
+wait-dialog none
+
+# A page's own question, whose words stay as they are.
+navigate-site a.localhost pages/javascript-dialogs.html
+wait-loaded
+capture page
+click #confirm
+expect-differs page
+screenshot confirm now
+click-dialog cancel
+wait-dialog none
+
+# "Paste": what this site wrote, read by another.
+navigate-site a.localhost pages/clipboard.html
+wait-loaded
+click #write
+wait-text #result "wrote: from a.localhost"
+navigate-site b.localhost pages/clipboard.html
+wait-loaded
+capture page
+click #read
+expect-differs page #under
+screenshot paste
+click #under
+wait-text #result "read: from a.localhost"
+
+# A tab whose renderer has gone.
+navigate about:crash
+screenshot sad-tab now

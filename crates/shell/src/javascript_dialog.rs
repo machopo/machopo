@@ -2,6 +2,7 @@
 //! ([`crate::dialog`]; Chromium's `JavaScriptTabModalDialogViewViews`).
 
 use browser::JavaScriptDialog;
+use l10n::UiStrings;
 use protocol::TabId;
 use protocol::renderer::JavaScriptDialogType;
 
@@ -14,11 +15,11 @@ const MAX_ROWS: usize = 24;
 const MAX_COLUMNS: usize = 80;
 
 /// `dialog`, which `tab`'s page has open.
-pub fn dialog_state(tab: TabId, dialog: &JavaScriptDialog) -> DialogState {
+pub fn dialog_state(tab: TabId, dialog: &JavaScriptDialog, strings: &mut UiStrings) -> DialogState {
     DialogState {
         tab,
         id: DialogId::JavaScript(dialog.id),
-        title: title(&dialog.origin, dialog.same_origin_as_main_frame),
+        title: title(&dialog.origin, dialog.same_origin_as_main_frame, strings),
         message: shown_message(&dialog.message),
         field: match &dialog.kind {
             JavaScriptDialogType::Prompt { default_value } => {
@@ -27,8 +28,8 @@ pub fn dialog_state(tab: TabId, dialog: &JavaScriptDialog) -> DialogState {
             JavaScriptDialogType::Alert | JavaScriptDialogType::Confirm => None,
         },
         checkbox: None,
-        ok: "OK".to_owned(),
-        cancel: (dialog.kind != JavaScriptDialogType::Alert).then(|| "Cancel".to_owned()),
+        ok: strings.ok(),
+        cancel: (dialog.kind != JavaScriptDialogType::Alert).then(|| strings.cancel()),
         default_button: DialogButton::Ok,
     }
 }
@@ -38,14 +39,13 @@ pub fn dialog_state(tab: TabId, dialog: &JavaScriptDialog) -> DialogState {
 /// of another script that look like these are told apart. All of it, however
 /// long, on as many lines as that takes: cut off, it could be another
 /// site's.
-fn title(origin: &url::Origin, same_origin_as_main_frame: bool) -> String {
+fn title(origin: &url::Origin, same_origin_as_main_frame: bool, strings: &mut UiStrings) -> String {
     if !origin.is_tuple() {
-        let page = if same_origin_as_main_frame {
-            "This page"
+        return if same_origin_as_main_frame {
+            strings.dialog_this_page_says()
         } else {
-            "An embedded page on this page"
+            strings.dialog_embedded_page_here_says()
         };
-        return format!("{page} says");
     }
     let origin = origin.ascii_serialization();
     let site = ["https://", "http://"]
@@ -53,9 +53,9 @@ fn title(origin: &url::Origin, same_origin_as_main_frame: bool) -> String {
         .find_map(|scheme| origin.strip_prefix(scheme))
         .unwrap_or(&origin);
     if same_origin_as_main_frame {
-        format!("{site} says")
+        strings.dialog_page_says(site)
     } else {
-        format!("An embedded page at {site} says")
+        strings.dialog_embedded_page_says(site)
     }
 }
 
@@ -85,16 +85,25 @@ mod tests {
 
     #[test]
     fn the_title_says_who_speaks() {
-        let title_of = |url: &str, same| title(&url::Url::parse(url).unwrap().origin(), same);
-        assert_eq!(title_of("https://example.com/a", true), "example.com says");
-        assert_eq!(title_of("http://example.com/a", true), "example.com says");
+        let title_of = |url: &str, same| {
+            let origin = url::Url::parse(url).unwrap().origin();
+            title(&origin, same, &mut UiStrings::new(&l10n::ENGLISH))
+        };
+        assert_eq!(
+            title_of("https://example.com/a", true),
+            "\u{2068}example.com\u{2069} says"
+        );
+        assert_eq!(
+            title_of("http://example.com/a", true),
+            "\u{2068}example.com\u{2069} says"
+        );
         assert_eq!(
             title_of("https://example.com:8443/a", true),
-            "example.com:8443 says"
+            "\u{2068}example.com:8443\u{2069} says"
         );
         assert_eq!(
             title_of("https://ad.example/a", false),
-            "An embedded page at ad.example says"
+            "An embedded page at \u{2068}ad.example\u{2069} says"
         );
         assert_eq!(title_of("data:text/html,a", true), "This page says");
         assert_eq!(
@@ -104,12 +113,12 @@ mod tests {
         // Its Cyrillic "а" is told from "a".
         assert_eq!(
             title_of("https://аpple.example/", true),
-            "xn--pple-43d.example says"
+            "\u{2068}xn--pple-43d.example\u{2069} says"
         );
         let long = format!("{}example.com", "a.".repeat(100));
         assert_eq!(
             title_of(&format!("https://{long}/"), true),
-            format!("{long} says")
+            format!("\u{2068}{long}\u{2069} says")
         );
     }
 
@@ -126,12 +135,13 @@ mod tests {
                     origin: origin.clone(),
                     same_origin_as_main_frame: false,
                 },
+                &mut UiStrings::new(&l10n::ENGLISH),
             )
         };
         let confirm = DialogState {
             tab: TabId(3),
             id: DialogId::JavaScript(9),
-            title: "An embedded page at a.example says".to_owned(),
+            title: "An embedded page at \u{2068}a.example\u{2069} says".to_owned(),
             message: format!("{}a…", "a\n".repeat(23)),
             field: None,
             checkbox: None,

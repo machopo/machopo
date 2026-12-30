@@ -123,16 +123,20 @@ impl TextContexts {
         } else {
             FontContext::new_system()
         };
-        let ui_families = fonts.resolve_families_direct(&[
-            FontFamily::Generic(GenericFamily::SystemUi),
-            FontFamily::Generic(GenericFamily::SansSerif),
-        ]);
+        let ui_families = ui_families(&mut fonts, None);
         Self {
             fonts,
             shaper: ShapeContext::new(),
             analyzer: Analyzer::new(),
             ui_families,
         }
+    }
+
+    /// Text is read in `language` (a BCP 47 tag) from now on: Chinese
+    /// characters are drawn as that language writes them, in the system's font
+    /// for it, which has its other letters too.
+    pub fn set_language(&mut self, language: &str) {
+        self.ui_families = ui_families(&mut self.fonts, Some(language));
     }
 
     /// `text` on one line, `size` CSS px.
@@ -255,6 +259,28 @@ impl TextContexts {
     }
 }
 
+/// The fonts of UI text in `language`, the first that has a letter to draw it.
+/// The UI's own is the first in each language, so that Latin letters look
+/// alike; the language's is before `sans-serif`, which has Chinese characters
+/// on some systems, in one language's shapes.
+fn ui_families(fonts: &mut FontContext, language: Option<&str>) -> Vec<FamilyId> {
+    let generic = |family| FontFamily::Generic(family);
+    let mut families = fonts.resolve_families_direct(&[generic(GenericFamily::SystemUi)]);
+    let sans_serif = fonts.resolve_families_direct(&[generic(GenericFamily::SansSerif)]);
+    if families.is_empty() {
+        families.clone_from(&sans_serif);
+    }
+    families.extend(language.and_then(|language| fonts.system_han_font(language)));
+    families.extend(sans_serif);
+    let mut seen = Vec::new();
+    families.retain(|family| {
+        let new = !seen.contains(family);
+        seen.push(*family);
+        new
+    });
+    families
+}
+
 /// Draws `line`'s glyphs with its top left at `origin`, in `color`.
 pub fn paint_glyphs(list: &mut DisplayItemList, line: &TextLine, origin: PointF, color: Color) {
     let baseline = origin.y + line.baseline();
@@ -294,6 +320,104 @@ pub fn paint_glyphs(list: &mut DisplayItemList, line: &TextLine, origin: PointF,
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Each run of `line`: its font and its glyphs.
+    fn drawn(line: &TextLine) -> Vec<(gfx::FontData, Vec<u32>)> {
+        let mut list = DisplayItemList::new();
+        paint_glyphs(&mut list, line, PointF::default(), Color::BLACK);
+        list.ops()
+            .iter()
+            .filter_map(|op| match op {
+                PaintOp::DrawGlyphs { font, glyphs, .. } => {
+                    Some((font.clone(), glyphs.iter().map(|&id| id.into()).collect()))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// They keep a site's name from changing which way its sentence is read,
+    /// and are in every sentence with one.
+    #[test]
+    fn the_marks_around_a_name_take_no_room_and_draw_nothing() {
+        for test_fonts in [true, false] {
+            let mut ctx = TextContexts::new(test_fonts);
+            let blank = drawn(&ctx.label(" ", 14.0)).swap_remove(0).1;
+            let plain = ctx.label("a.example", 14.0);
+            let marked = ctx.label("\u{2068}a.example\u{2069}", 14.0);
+            assert_eq!(marked.width(), plain.width());
+            assert_eq!(marked.height(), plain.height());
+            let seen = |line: &TextLine| {
+                let glyphs = drawn(line).into_iter().flat_map(|(_, glyphs)| glyphs);
+                glyphs.filter(|id| *id != blank[0]).collect::<Vec<_>>()
+            };
+            assert_eq!(seen(&marked), seen(&plain), "test fonts: {test_fonts}");
+        }
+    }
+
+    /// In the system's fonts for each, where it has them. (Linux's fonts for
+    /// any text may have Chinese characters too.)
+    #[cfg(any(windows, target_os = "macos"))]
+    #[test]
+    fn chinese_characters_are_drawn_as_the_language_writes_them() {
+        let mut found = Vec::new();
+        for (language, other_letters) in [
+            ("zh-TW", "ㄅ"),
+            ("zh-CN", "这"),
+            ("ja-JP", "いタ"),
+            ("ko", "한"),
+        ] {
+            let mut ctx = TextContexts::new(false);
+            let latin = drawn(&ctx.label("a", 14.0));
+            ctx.set_language(language);
+            assert_eq!(drawn(&ctx.label("a", 14.0)), latin, "{language}");
+            let Some(family) = ctx.fonts.system_han_font(language) else {
+                continue;
+            };
+            let name = ctx.fonts.collection.family_name(family).unwrap();
+            found.push(name.to_owned());
+            // Its other letters are from the same font: side by side, two
+            // fonts' look like two sizes.
+            for text in ["直", other_letters] {
+                let line = drawn(&ctx.label(text, 14.0));
+                let all = std::mem::replace(&mut ctx.ui_families, vec![family]);
+                assert_eq!(drawn(&ctx.label(text, 14.0)), line, "{language}: {text}");
+                ctx.ui_families = all;
+            }
+        }
+        if cfg!(windows) && found.len() == 4 {
+            found.sort_unstable();
+            found.dedup();
+            assert_eq!(found.len(), 4, "each has its own: {found:?}");
+        }
+    }
+
+    #[test]
+    fn a_language_adds_a_font_of_its_own_if_any() {
+        let mut ctx = TextContexts::new(false);
+        let system_ui = [FontFamily::Generic(GenericFamily::SystemUi)];
+        let system_ui = ctx.fonts.resolve_families_direct(&system_ui);
+        let families = ctx.ui_families.clone();
+        for language in ["ja", "en-US", "zh-CN", "de", "ar", "", "not a language"] {
+            ctx.set_language(language);
+            // The UI's own first, in each.
+            assert!(ctx.ui_families.starts_with(&system_ui), "{language:?}");
+            if !["ja", "zh-CN"].contains(&language) {
+                assert_eq!(ctx.fonts.system_han_font(language), None);
+                assert_eq!(ctx.ui_families, families, "{language:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_language_changes_nothing_with_the_test_fonts() {
+        let mut ctx = TextContexts::new(true);
+        let families = ctx.ui_families.clone();
+        for language in ["ja", "zh-TW", "en-US", "", "not a language"] {
+            ctx.set_language(language);
+            assert_eq!(ctx.ui_families, families, "{language:?}");
+        }
+    }
 
     #[test]
     fn label_style_applies_bold_rtl_and_paint_origin() {

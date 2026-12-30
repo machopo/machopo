@@ -61,7 +61,7 @@ use crate::omnibox::Omnibox;
 use crate::paste_menu::{PasteMenu, PasteMenuKey};
 use crate::popup_bubble::{PopupBubbleState, PopupIndicator};
 use crate::popup_menu::{KeyOutcome, PopupMenu};
-use crate::sad_tab::{self, SadTab};
+use crate::sad_tab::{self, SadTab, SadTabLayout};
 use crate::storage_access_bubble::{
     StorageAccessBubbleState, StorageAccessGrantEntry, StorageAccessIndicator,
 };
@@ -560,7 +560,7 @@ impl BrowserView {
             next_chrome_layer_id: SequenceNumber::starting_at(1000),
             chrome_invalidation: None,
             ui_updates: 0,
-            sad_tab: SadTab::new(),
+            sad_tab: SadTab::default(),
             sad_drawn: Vec::new(),
             surfaces_drawn: Vec::new(),
             scale_drawn: 1.0,
@@ -1069,9 +1069,11 @@ impl BrowserView {
             (None, Some(anchor), Some(web_view)) => {
                 self.close_popup(PopupMenuResult::Canceled { by_press: false });
                 self.dismiss_bubble();
+                let label = self.chrome.strings().paste();
                 self.paste_menu = Some(PasteMenu::new(
                     tab,
                     read.id,
+                    label,
                     anchor,
                     web_view,
                     self.paste_menu_interval,
@@ -1762,6 +1764,26 @@ impl BrowserView {
         self.contents(tab).is_some_and(WebContents::is_crashed)
     }
 
+    /// Why, as far as its sad tab says.
+    fn sad_tab_reason(&self, tab: TabId) -> sad_tab::Reason {
+        let exit = self
+            .contents(tab)
+            .and_then(|contents| contents.renderer_exit(&self.hosts));
+        sad_tab::Reason::of(exit)
+    }
+
+    /// `tab`'s sad tab, if its web view shows one.
+    pub fn sad_tab_layout(&mut self, tab: TabId) -> Option<SadTabLayout> {
+        if !self.crashed(tab) {
+            return None;
+        }
+        let bounds = self.web_view(tab)?.bounds;
+        let size = bounds.to_f32().scale(1.0 / self.scale).size();
+        let reason = self.sad_tab_reason(tab);
+        let (text, strings) = self.chrome.text_and_strings();
+        Some(SadTabLayout::new(text, strings, size, reason))
+    }
+
     fn web_view(&self, tab: TabId) -> Option<&WebView> {
         self.web_views.iter().find(|view| view.contents == tab)
     }
@@ -1840,6 +1862,13 @@ impl BrowserView {
 
     pub fn ui_layout(&self) -> UiLayout {
         self.ui_layout
+    }
+
+    /// The UI's language from now on (not the pages'): what is shown is said
+    /// again in it, an open dialog and a sad tab too.
+    pub fn set_application_locale(&mut self, locale: &l10n::Locale) {
+        self.chrome.set_application_locale(locale);
+        self.update();
     }
 
     /// Paints the UI light or dark from now on (the pages are as they were).
@@ -2644,14 +2673,12 @@ impl BrowserView {
                 }
                 if self.crashed(tab) {
                     // Only its sad tab's button: the renderer has gone.
-                    let size = self
-                        .web_view(tab)
-                        .map(|view| view.bounds.to_f32().scale(1.0 / self.scale).size())
-                        .unwrap_or_default();
-                    if button == MouseButton::Left {
+                    if button == MouseButton::Left
+                        && let Some(layout) = self.sad_tab_layout(tab)
+                    {
                         if pressed {
-                            self.sad_tab.mouse_down(p, size);
-                        } else if self.sad_tab.mouse_up(p, size) {
+                            self.sad_tab.mouse_down(p, &layout);
+                        } else if self.sad_tab.mouse_up(p, &layout) {
                             if let Some((contents, hosts)) = self.contents_and_hosts_mut(tab) {
                                 contents.reload(hosts);
                             }
@@ -3783,7 +3810,8 @@ impl BrowserView {
     }
 
     /// What the UI shows of the browser now: every tab's title, the active
-    /// tab's URL and history, the window's width.
+    /// tab's URL and history, the window's width; but for the dialog, whose
+    /// words are made with the UI's ([`Self::dialog_state`]).
     fn ui_state(&self) -> UiState {
         let active = self.tabs.active();
         let controller = active.controller();
@@ -3831,14 +3859,6 @@ impl BrowserView {
         let external_protocol_bubble = self.bubble_place(Bubble::ExternalProtocol);
         let external_protocol_bubble = external_protocol_bubble
             .map(|place| ExternalProtocolBubbleState { permissions, place });
-        // The page's own first: its script waits in it.
-        let of_page = active
-            .javascript_dialog()
-            .map(|dialog| javascript_dialog::dialog_state(active.tab(), dialog));
-        let dialog = of_page.or_else(|| {
-            let dialog = active.external_protocol_dialog()?;
-            Some(external_protocol_dialog::dialog_state(active.tab(), dialog))
-        });
         UiState {
             titles: self.tabs.iter().map(tab_title).collect(),
             active: self.tabs.active_index(),
@@ -3861,7 +3881,7 @@ impl BrowserView {
             storage_access_bubble,
             external_protocol_indicator,
             external_protocol_bubble,
-            dialog,
+            dialog: None,
             fullscreen: self.tab_fullscreen.is_some(),
             fullscreen_bubble: self.is_fullscreen_bubble_visible(),
             layout: self.ui_layout,
@@ -3870,6 +3890,26 @@ impl BrowserView {
                 .chain(self.others.iter().map(WebContents::tab))
                 .collect(),
         }
+    }
+
+    /// The dialog the active tab shows. The page's own first: its script waits
+    /// in it.
+    fn dialog_state(&mut self) -> Option<DialogState> {
+        let active = self.tabs.active();
+        let strings = self.chrome.strings();
+        if let Some(dialog) = active.javascript_dialog() {
+            return Some(javascript_dialog::dialog_state(
+                active.tab(),
+                dialog,
+                strings,
+            ));
+        }
+        let dialog = active.external_protocol_dialog()?;
+        Some(external_protocol_dialog::dialog_state(
+            active.tab(),
+            dialog,
+            strings,
+        ))
     }
 
     /// The UI follows the browser: described again if what it shows
@@ -3881,7 +3921,10 @@ impl BrowserView {
             // The last of them was taken back.
             self.close_bubble();
         }
-        let state = self.ui_state();
+        let state = UiState {
+            dialog: self.dialog_state(),
+            ..self.ui_state()
+        };
         self.sidebar_floating = state.sidebar_floating;
         let dialog = self.chrome.open_dialog();
         self.chrome.update(state);
@@ -4132,12 +4175,7 @@ impl BrowserView {
             .web_views
             .iter()
             .filter(|view| !view.bounds.is_empty() && self.crashed(view.contents))
-            .map(|view| {
-                let exit = self
-                    .contents(view.contents)
-                    .and_then(|contents| contents.renderer_exit(&self.hosts));
-                (view.bounds, view.radius, sad_tab::Reason::of(exit))
-            })
+            .map(|view| (view.bounds, view.radius, self.sad_tab_reason(view.contents)))
             .collect();
         let surfaces = self.surfaces_by_web_view().into_iter();
         let surfaces: Vec<PlacedSurface> = surfaces.flat_map(|(_, shown)| shown).collect();
@@ -4248,14 +4286,12 @@ impl BrowserView {
                     radii: [SizeF::new(radius, radius); 4],
                     paths: None,
                 });
+                let (text, strings) = self.chrome.text_and_strings();
+                let layout = SadTabLayout::new(text, strings, at.size(), reason);
                 layers.push(Layer::Picture(PictureLayer {
                     id: LayerId(id),
                     bounds: at.size(),
-                    display_list: Arc::new(self.sad_tab.paint(
-                        self.chrome.tree.text(),
-                        at.size(),
-                        reason,
-                    )),
+                    display_list: Arc::new(layout.paint()),
                     contents_opaque: true,
                     background_color: sad_tab::BACKGROUND,
                     invalidation: None,

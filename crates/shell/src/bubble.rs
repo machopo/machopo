@@ -12,12 +12,12 @@ use compositor_paint::{DisplayItemList, PaintFlags, PaintOp};
 use gfx::{PointF, RRectF, RectF, SizeF};
 use ui::taffy::prelude::{auto, length};
 use ui::taffy::{
-    AlignItems, AvailableSpace, FlexDirection, JustifyContent, Position, Rect, Size, Style,
+    AlignItems, AvailableSpace, FlexDirection, Overflow, Point, Position, Rect, Size, Style,
 };
 use ui::{
-    CloseButton, CloseButtonProps, Component, CreateCtx, Cursor, Element, EventCtx, Handled,
-    LayerAway, LayerTransition, MeasureCtx, PaintCtx, PointerButton, PointerEvent, Title,
-    TitleProps, View,
+    CloseButton, CloseButtonProps, Component, ControlColor, CreateCtx, Cursor, Element, EventCtx,
+    Handled, LayerAway, LayerTransition, MeasureCtx, PaintCtx, Paragraph, ParagraphProps,
+    PointerButton, PointerEvent, ScrollView, View,
 };
 
 use crate::card::{SHADOW_MARGIN, card_rect, paint_card};
@@ -32,12 +32,20 @@ pub const CARD_WIDTH: f32 = 320.0;
 const CARD_MAX_HEIGHT: f32 = 320.0;
 
 const CARD_PADDING: f32 = 12.0;
+/// At least: a title may take two lines.
 const HEADER_HEIGHT: f32 = 24.0;
+const TITLE_FONT_SIZE: f32 = 13.5;
+/// Between the title and the close button.
+const TITLE_GAP: f32 = 8.0;
 const CLOSE_SIZE: f32 = 20.0;
 const SECTION_GAP: f32 = 8.0;
 const ANCHOR_GAP: f32 = 4.0;
 const WINDOW_MARGIN: f32 = 8.0;
 const MIN_CARD_HEIGHT: f32 = 80.0;
+
+/// How much a card's list shrinks where there isn't room for all of it, beside
+/// the 1 of [`words_of_a_site`]: nearly all that has to be.
+pub const LIST_SHRINK: f32 = 10_000.0;
 
 /// What an icon at the end of the address field shows, and what a press on
 /// it asks for.
@@ -165,21 +173,76 @@ impl CardPlace {
     }
 }
 
-/// What a bubble has on its card, for its sections to be put in: a row with
-/// its `title`, and a button named `close_name` that sends `on_close`.
-pub fn content(title: &str, close_name: &'static str, on_close: UiMessage) -> Element<BrowserUi> {
-    let title = Element::new::<Title>(TitleProps {
-        text: title.to_owned(),
+/// What a card says, over as many lines as it takes. A site's name in it may be
+/// long, and in some languages what matters comes after it: cut off, nobody
+/// could tell what they allow from what they block.
+pub fn text(text: String, font_size: f32, color: ControlColor) -> Element<BrowserUi> {
+    paragraph(ParagraphProps {
+        text,
+        font_size,
+        bold: false,
+        color,
     })
-    .style(Style {
+}
+
+/// [`text`] that stands out.
+pub fn bold_text(text: String, font_size: f32) -> Element<BrowserUi> {
+    paragraph(ParagraphProps {
+        text,
+        font_size,
+        bold: true,
+        color: ControlColor::Text,
+    })
+}
+
+fn paragraph(props: ParagraphProps) -> Element<BrowserUi> {
+    Element::new::<Paragraph>(props).style(Style {
+        flex_shrink: 0.0,
+        ..Style::default()
+    })
+}
+
+/// What takes the rest of its row, however long what it says is.
+pub fn rest_of_row() -> Style {
+    Style {
         flex_grow: 1.0,
+        flex_shrink: 1.0,
+        flex_basis: length(0.0),
+        min_size: Size {
+            width: length(0.0),
+            height: length(0.0),
+        },
+        ..Style::default()
+    }
+}
+
+/// A section named `name` of what a site's name is in, `gap` between its rows,
+/// for the card to have room for the longest: it scrolls once the card's list
+/// ([`LIST_SHRINK`]) is as small as it gets.
+pub fn words_of_a_site(name: &'static str, gap: f32) -> Element<BrowserUi> {
+    Element::new::<ScrollView>(()).name(name).style(Style {
+        flex_direction: FlexDirection::Column,
         flex_shrink: 1.0,
         min_size: Size {
             width: length(0.0),
-            height: length(HEADER_HEIGHT),
+            height: length(0.0),
+        },
+        overflow: Point {
+            x: Overflow::Visible,
+            y: Overflow::Scroll,
+        },
+        gap: Size {
+            width: length(0.0),
+            height: length(gap),
         },
         ..Style::default()
-    });
+    })
+}
+
+/// What a bubble has on its card, for its sections to be put in: a row with
+/// its `title`, and a button named `close_name` that sends `on_close`.
+pub fn content(title: String, close_name: &'static str, on_close: UiMessage) -> Element<BrowserUi> {
+    let title = bold_text(title, TITLE_FONT_SIZE).style(rest_of_row());
     let close = Element::new::<CloseButton<UiMessage>>(CloseButtonProps { on_press: on_close })
         .name(close_name)
         .style(Style {
@@ -193,9 +256,17 @@ pub fn content(title: &str, close_name: &'static str, on_close: UiMessage) -> El
     let header = Element::container()
         .style(Style {
             flex_direction: FlexDirection::Row,
+            flex_shrink: 0.0,
             align_items: AlignItems::CENTER,
-            justify_content: JustifyContent::SPACE_BETWEEN,
-            ..fixed_row_style(HEADER_HEIGHT)
+            gap: Size {
+                width: length(TITLE_GAP),
+                height: length(0.0),
+            },
+            min_size: Size {
+                width: length(0.0),
+                height: length(HEADER_HEIGHT),
+            },
+            ..Style::default()
         })
         .child(title)
         .child(close);

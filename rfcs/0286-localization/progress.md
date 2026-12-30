@@ -7,9 +7,9 @@
 | 步驟 | 狀態 | 完成日期 |
 | --- | --- | --- |
 | 1a. ICU4X 整組從 2.3 升到 2.4 | ✅ | 2026-12-30 |
-| 1b. `l10n`：build script、檢查、有型別的函式、`en-XA` | | |
-| 1c. 語言從哪裡來：`--lang`、系統的清單 | | |
-| 1d. 介面的字換成 `l10n` 的，四種翻譯，寬度、字型、全螢幕的提示 | | |
+| 1b. `l10n`：build script、檢查、有型別的函式、`en-XA` | ✅ | 2026-12-30 |
+| 1c. 語言從哪裡來：`--lang`、系統的清單 | ✅ | 2026-12-30 |
+| 1d. 介面的字換成 `l10n` 的，四種翻譯，寬度、字型、全螢幕的提示 | ✅ | 2026-12-30 |
 | 2. 網頁看到的：四個地方的語言，表單的提示、按鈕、影音控制列 | | |
 | 3. 錯誤頁 | | |
 | 4. machopo.org（等第 1 段） | | |
@@ -19,6 +19,17 @@
 | 項目 | 怎麼驗證 |
 | --- | --- |
 | 斷行的快速表和 ICU4X 的斷行程式一樣，不是照字的屬性 | `cargo test -p text --lib line_table::` |
+| 每種語言的每一句都排得出來；香港、澳門看到繁體，不認得的語言看到英文；數字、單複數、按鍵分段 | `cargo test -p l10n --lib` |
+| 寫錯的翻譯檔擋下建置，說出是哪一句；沒翻的是警告，顯示英文 | `cargo test -p l10n --test it` |
+| 介面用清單裡第一個有翻譯的語言：讀英式英文的人看到英文，不跳到下一個；都沒有時是英文 | `cargo test -p l10n --lib the_ui_is_in_the_first_language` |
+| `--lang`、系統的清單、自動化的 pipe 不問系統；Linux 的 `C`；不是語言標籤的說錯在哪裡 | `cargo test -p shell --bin machopo -- language` |
+| 換了語言，側邊欄的字跟著換、畫面更新，換回來和原本一樣 | `cargo test -p shell --lib another_language_is_said_at_once`、`cargo test -p shell --test it browser_view::the_ui_changes_its_language_and_back` |
+| 介面沒有寫死的英文；每種語言的每一種氣泡、對話框、選單和當掉的分頁都放得下，網站的名稱很長時也是；按下去做的事和寫的一樣 | `cargo test -p shell --lib language_tests` |
+| 全螢幕的提示，按鍵在那種語言的句子放它的地方 | `cargo test -p shell --lib fullscreen_bubble` |
+| 介面的漢字用那種語言的字型；名稱前後看不見的字元不佔位置、不畫東西 | `cargo test -p ui --lib text::` |
+| 開著的對話框和當掉的分頁也跟著換語言 | `cargo test -p shell --test it browser_view::what_is_shown_is_said_again_in_another_language` |
+| 四種語言各開一次每一種氣泡、對話框、選單和當掉的分頁，留下截圖 | `python3 scripts/test.py scenarios ui-language` |
+| 其他 crate 不直接用 `message-format`；`l10n` 不依賴 Browser 或 renderer 的 crate | `python3 scripts/sanity.py deps` |
 
 ## 做過的檢查
 
@@ -44,3 +55,60 @@
 **測試**：workspace 的測試都過（不畫圖的 7,819 項，畫圖的 4,117 項）；`cargo fmt --check`、clippy、`sanity.py` 的 8 項、`protocol_overview.py --check` 都過。沒有在 macOS 和 Linux 上跑。
 
 **不穩定的測試**：`browser` 的 `external_protocols::a_site_that_always_may_isnt_asked_about` 十次會失敗一次，和升級無關（[RFC 0276](../0276-js-dialogs-and-external-protocols/README.md) 留下的）。開外部程式各在自己的執行緒上，測試沒等第一個開完就開第二個，誰先記下來不一定。改成等第一個。
+
+### 1b. `l10n`（2026-12-30，Windows 11）
+
+有 `en-US`（介面現在的 40 句，三個檔案）、`zh-TW`（都翻了）和 `en-XA`。`zh-CN`、`ja`、`ko` 和把介面換成用它，是 1d。
+
+**和設計不同的**：`en-XA` 只在帶 debug assertion 的建置裡（`dev`、`ci` 兩個 profile），不是只在 `cfg(test)`：用它看介面的是 `shell` 的測試，那時 `l10n` 是一般的依賴，沒有 `cfg(test)`。
+
+**`message-format` 不管的**：`{#key}` 沒有關，或先關再開，它都照樣編，留給畫的程式決定。這樣整句後半會被畫成按鍵，所以 build script 自己檢查。
+
+**手動確認**：弄壞 `zh-TW/browser.toml` 再 `cargo build -p l10n`。少一個 `}` 和打錯的變數都建置失敗，訊息有檔案和句子（語法錯的還有第幾行第幾個字）；刪掉一句是警告 `locales/zh-TW/browser.toml: not translated: paste`，照樣建置。
+
+**Mutation test**：26 條，23 條抓到（`NUMBERS` 少一個，連測試都編不過，算抓到）。沒抓到的 3 條：`en-XA` 有單複數的句子，後面那幾種加長的長度連前面的也算，補了測試；按鍵在最前面時多一段空的，補了測試；把 `en-US` 登記成 `en` 的那一行拿掉也沒差（找不到就是英文），拿掉了。
+
+**依賴**：多 9 個套件（`message-format`、它的 TOML 讀取、`fixed_decimal`，和 ICU4X 的 `icu_decimal`、`icu_locale`、`icu_plurals` 連同資料）；`hashbrown` 從 0.17.1 到 0.17.2（`message-format` 要的）。
+
+**檢查**：`cargo test -p l10n`（25 項）、`cargo fmt --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`sanity.py` 的 8 項都過。整個 workspace 的測試等第 1 段做完再跑：還沒有 crate 用它。
+
+### 1c. 語言從哪裡來（2026-12-30，Windows 11）
+
+`l10n::application_locale` 從使用者讀的語言裡選第一個有翻譯的，`machopo` 給它的清單是 `--lang`、再來是系統的（`sys-locale`）。選好的語言交給 `Chrome`，它擁有那種語言的 `UiStrings`，排 UI 時借出去。為了有東西可以看，側邊欄的「New Tab」先換成用它，其他的字是 1d。
+
+**做的時候才定的**：
+
+- 從系統的清單選語言時，`en-GB` 往上找是 `en-001`、`en`，找不到 `en-US`，會跳過英文選到清單的下一個語言。所以把 `en-US` 登記成 `en`。
+- `--lang` 指定的語言沒有翻譯時接著看系統的清單，和 Chrome 一樣，不是錯誤：同一個捷徑之後換了版本可能就有。不是語言標籤的（`zh_TW`、空的）才是錯誤。
+- Linux 的 `C` 和 `POSIX` 不是語言標籤，會被跳過；當成英文，`LC_ALL=C machopo` 才是英文。
+
+**手動確認**（這台的系統是 `zh-TW`，全新的 profile，側邊欄）：沒有選項時是「新分頁」；`--lang=en-US` 是「New Tab」；`--lang=ja` 還沒有翻譯，照系統的「新分頁」；`--lang=zh_TW` 說錯在哪裡，不啟動。
+
+**Mutation test**：13 條，12 條抓到。沒抓到的一條是「New Tab」那一列就算字一樣也重畫：`ui` 的樹只在內容不相等時才告訴那一列，它自己再比一次是多餘的，拿掉了。
+
+**測試守不住的**：視窗真的讀了系統的清單、選好的語言真的交給了視窗（`docs/test-gaps.md`）。
+
+**依賴**：多一個套件（`sys-locale` 0.3.2）。
+
+**檢查**：`cargo test -p shell -p l10n`（`shell` 的整合測試 1,294 項）、`python3 scripts/test.py scenarios sidebar`（6 次，真的視窗 3 次）、`cargo fmt --check`、clippy、`sanity.py` 的 8 項、`protocol_overview.py --check` 都過。整個 workspace 的測試等 1d。沒有在 macOS 和 Linux 上跑：系統的清單在那裡讀到什麼，1d 看字型時一起看。
+
+### 1d. 介面的字（2026-12-30，Windows 11）
+
+氣泡、對話框、「貼上」的選單、當掉的分頁和全螢幕的提示都從 `UiStrings` 拿字，`zh-CN`、`ja`、`ko` 各 40 句。用詞對照過 Chrome 自己的翻譯，由機器起草，還沒有讀那種語言的人看過；`zh-TW` 對話框的兩句「內嵌網頁」改得順了一點。
+
+**做的時候才定的**：
+
+- **放不下就換行，不再淡出**：日文和韓文的「允許」「封鎖」在網站名稱後面，原本切掉的正好是那幾個字。網站的名稱很長時，有它的那一段自己捲動，按鈕和清單留在原位。
+- **那種語言的字型排在 `sans-serif` 前面**，不是最後：有的系統的 `sans-serif` 自己有漢字。
+- **簡體中文的字型用 `zh-SG` 問**：設計說介面第一件事就問，實際上排任何一段字都會先替漢字問一次「沒說語言」，那一格和 `zh-CN` 共用，得到的是正黑體。`zh-SG` 自己一格，答案一樣是雅黑體。
+- 情境多一個設定 `window lang=<語言>`。
+
+**手動確認**（四種語言，沒有視窗的和真的視窗的截圖，加上全螢幕的提示）：四種語言各是自己的字型，日文的漢字和假名是同一種，沒有字被切掉。全螢幕的提示在自動化時不出現，所以不在情境裡。
+
+**Mutation test**：25 條，19 條抓到。沒抓到的 6 條：4 條補了測試（不寫漢字的語言不該有漢字的字型、介面自己的字型要在最前面、「已允許」的按鈕照字的寬度、按鍵左右各是哪幾個字）；2 條是多餘的程式（換語言時另外再更新一次對話框和當掉的分頁，後面的 `update` 本來就會），拿掉了。補完再跑 6 條，都抓到。
+
+**兩個舊的情境改了點的位置**：`popup-blocker` 和 `external-protocol-tabs` 的氣泡裡，字換行之後下面的列往下移。
+
+**測試守不住的**：翻譯的意思，和 macOS、Linux 選到的字型（`docs/test-gaps.md`）。
+
+**檢查**（第 1 段做完，全部跑一次）：`cargo test --workspace` 12,022 項過。第一次有 6 項失敗，都是 `shell` 的測試還寫著舊的字和位置（名稱前後現在有看不見的字元、`--help` 多列三種語言、氣泡裡的列往下移），改好後 `shell` 整套重跑過了。`cargo fmt --check`、clippy、`sanity.py` 的 8 項、`protocol_overview.py --check` 都過。情境：`ui-language` 四種語言、`popup-blocker`、`external-protocol*`、`storage-access`、`javascript-dialogs`、`sad-tab`、`fullscreen`、`clipboard`、`sidebar*`，沒有視窗的和真的視窗的都過。沒有在 macOS 和 Linux 上跑：系統的語言清單和字型要在那兩個平台上各看一次。

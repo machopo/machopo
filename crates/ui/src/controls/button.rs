@@ -50,6 +50,10 @@ fn label(text: &mut TextContexts, label: &str) -> TextLine {
 }
 
 impl<M> Button<M> {
+    pub fn text(&self) -> &str {
+        &self.props.text
+    }
+
     pub fn is_prominent(&self) -> bool {
         self.props.prominent
     }

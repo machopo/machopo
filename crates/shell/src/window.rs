@@ -355,6 +355,7 @@ struct App {
     /// Light or dark (`--ui-theme`); `None`: as the system is, and as it
     /// changes.
     ui_theme: Option<ColorMode>,
+    application_locale: l10n::Locale,
     test_fonts: bool,
     num_raster_threads: Option<usize>,
     num_style_threads: Option<usize>,
@@ -827,6 +828,9 @@ impl App {
         // A layer Viz draws into elsewhere is the window's size in points,
         // whatever `--scale` lays the UI out at.
         browser.set_output_scale(f32_from_f64(window.scale_factor()));
+        browser
+            .view_mut()
+            .set_application_locale(&self.application_locale);
         // Through the pipe the tab starts with a document, as Chrome's
         // does, and the pipe navigates.
         if automation {
@@ -1524,6 +1528,8 @@ pub struct Options {
     pub ui_layout: UiLayout,
     /// `--ui-theme`; `None`: the system's.
     pub ui_theme: Option<ColorMode>,
+    /// The UI's language (`--lang`, or the system's).
+    pub application_locale: l10n::Locale,
     pub test_fonts: bool,
     pub num_raster_threads: Option<usize>,
     pub num_style_threads: Option<usize>,
@@ -1955,6 +1961,7 @@ pub fn run(options: Options) -> Result<(), String> {
         url,
         ui_layout,
         ui_theme,
+        application_locale,
         test_fonts,
         num_raster_threads,
         num_style_threads,
@@ -1980,6 +1987,7 @@ pub fn run(options: Options) -> Result<(), String> {
         initial_url: url,
         ui_layout,
         ui_theme,
+        application_locale,
         test_fonts,
         num_raster_threads,
         num_style_threads,

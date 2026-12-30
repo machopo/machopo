@@ -315,6 +315,7 @@ impl ui::ControlTheme for BrowserTheme {
     fn control_color(&self, color: ui::ControlColor) -> Color {
         self.color(match color {
             ui::ControlColor::Text => ColorToken::BubbleText,
+            ui::ControlColor::MutedText => ColorToken::BubbleMutedText,
             ui::ControlColor::Separator => ColorToken::BubbleSeparator,
             ui::ControlColor::Icon => ColorToken::Icon,
             ui::ControlColor::IconHover => ColorToken::ButtonHover,
@@ -425,7 +426,7 @@ mod tests {
     fn controls_are_seen_and_their_text_read_in_both_themes() {
         use ui::ControlColor::{
             Accent, Border, ButtonHover, CheckboxBorder, Field, FocusRing, Icon, IconHover,
-            OnAccent, Selection, Separator, Text,
+            MutedText, OnAccent, Selection, Separator, Text,
         };
         use ui::ControlTheme as _;
         for theme in [BrowserTheme::light(), BrowserTheme::dark()] {
@@ -435,6 +436,7 @@ mod tests {
             let color = |c| theme.control_color(c);
             for (text, behind) in [
                 (Text, card),
+                (MutedText, card),
                 (Text, color(ButtonHover)),
                 (Text, color(Field)),
                 (Text, color(Selection)),

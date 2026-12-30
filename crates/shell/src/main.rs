@@ -55,8 +55,8 @@ static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 const DEFAULT_LOG_FILTER: &str = "info,wgpu_core=warn,wgpu_hal=warn,naga=warn";
 
 const USAGE: &str = "\
-usage: machopo [--ui-layout LAYOUT] [--ui-theme THEME] [--scale F] [--test-fonts]
-           [--num-raster-threads N] [--num-style-threads N]
+usage: machopo [--ui-layout LAYOUT] [--ui-theme THEME] [--lang LANGUAGE] [--scale F]
+           [--test-fonts] [--num-raster-threads N] [--num-style-threads N]
            [--num-image-decode-threads N] [--user-data-dir DIR]
            [--use-mock-keychain] [--single-process | --process-per-tab] [--no-sandbox]
            [--disable-audio-output] [--autoplay-policy=POLICY]
@@ -68,7 +68,7 @@ usage: machopo [--ui-layout LAYOUT] [--ui-theme THEME] [--scale F] [--test-fonts
            [URL|PATH]
        machopo --remote-debugging-pipe [--headless [--hang-timeout MS]
            [--wait-for-all-pipeline-stages-before-draw] [--hide-scrollbars]]
-           [--scale F]
+           [--lang LANGUAGE] [--scale F]
            [--host-resolver-rules RULES] [--additional-trust-anchors PEM] [--test-fonts]
            [--num-raster-threads N] [--num-style-threads N]
            [--num-image-decode-threads N] [--user-data-dir DIR]
@@ -106,6 +106,11 @@ Options:
   --ui-theme THEME    In a window (not with --remote-debugging-pipe): light or
                       dark, the UI's colors (not the pages'). By default the
                       system's, changing as it does.
+  --lang LANGUAGE     The UI's language, as Chrome's switch: {languages}.
+                      Without it, or if there is no translation to it, the
+                      first of the system's languages that has one, or else
+                      English. With --remote-debugging-pipe the system isn't
+                      asked.
   --scale F           The device scale factor, as Chromium's
                       --force-device-scale-factor. With --headless it is 1
                       by default, and the pipe's screenshots are the viewport times F, in
@@ -328,6 +333,7 @@ environment):
                            there is none.
 
 Keyboard and mouse shortcuts in the window: see crates/shell/README.md.",
+        languages = l10n::LOCALES_WITH_STRINGS.join(", "),
         threads =
             std::thread::available_parallelism().map_or(1, |n| n.get().saturating_sub(1).max(1)),
         default_profile = browser::default_user_data_dir().map_or_else(
@@ -363,6 +369,8 @@ struct Args {
     ui_layout: UiLayout,
     /// `--ui-theme`; `None`: the system's.
     ui_theme: Option<ColorMode>,
+    /// `--lang`; `None`: the system's.
+    lang: Option<l10n::Locale>,
     test_fonts: bool,
     /// `--remote-debugging-pipe`.
     pipe: Option<PipeArgs>,
@@ -451,6 +459,7 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Command, String>
     let mut url = None;
     let mut ui_layout = None;
     let mut ui_theme = None;
+    let mut lang = None;
     let mut scale = None;
     let mut test_fonts = false;
     let mut pipe = false;
@@ -525,6 +534,12 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Command, String>
                     "dark" => ColorMode::Dark,
                     _ => return Err(format!("--ui-theme wants light or dark, not {v:?}")),
                 });
+            }
+            "--lang" => {
+                let v = value("--lang")?;
+                lang = Some(v.parse::<l10n::Locale>().map_err(|_| {
+                    format!("--lang must be a language's tag, as en-US or zh-TW, not {v:?}")
+                })?);
             }
             "--test-fonts" => test_fonts = true,
             "--num-raster-threads" => {
@@ -754,6 +769,7 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Command, String>
         url: url.map_or_else(|| DEFAULT_URL.to_owned(), |arg| to_url(&arg)),
         ui_layout: ui_layout.unwrap_or_default(),
         ui_theme,
+        lang,
         test_fonts,
         num_raster_threads,
         num_style_threads,
@@ -781,6 +797,27 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Command, String>
             io_pipes,
         }),
     })))
+}
+
+/// The UI's language: `lang` (`--lang`'s), or else the first of the `system`'s
+/// there is a translation to, as Chrome's. What drives machopo through a pipe
+/// sees English unless it says otherwise, so that its screenshots don't change
+/// with the machine.
+fn application_locale(
+    lang: Option<l10n::Locale>,
+    pipe: bool,
+    system: impl FnOnce() -> Vec<String>,
+) -> l10n::Locale {
+    let system = if pipe { Vec::new() } else { system() };
+    let system = system.iter().filter_map(|language| {
+        // On Linux, the locale that translates nothing.
+        let language = match language.as_str() {
+            "C" | "POSIX" => "en-US",
+            language => language,
+        };
+        language.parse().ok()
+    });
+    l10n::application_locale(lang.into_iter().chain(system))
 }
 
 /// The cookie encryption delegate for `profile`: disk profiles encrypt with the
@@ -1201,11 +1238,15 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
+    let application_locale = application_locale(args.lang, args.pipe.is_some(), || {
+        sys_locale::get_locales().collect()
+    });
     let result = match (&args.pipe, pipe) {
         (Some(args_pipe), Some(pipe)) if !args_pipe.headless => window::run(window::Options {
             url: args.url,
             ui_layout: UiLayout::Horizontal,
             ui_theme: Some(ColorMode::Light),
+            application_locale,
             test_fonts: args.test_fonts,
             num_raster_threads: args.num_raster_threads,
             num_style_threads: args.num_style_threads,
@@ -1224,6 +1265,7 @@ fn main() -> ExitCode {
             pipe,
             devtools_pipe_handler::Options {
                 scale: args_pipe.scale,
+                application_locale,
                 test_fonts: args.test_fonts,
                 network,
                 num_raster_threads: args.num_raster_threads,
@@ -1248,6 +1290,7 @@ fn main() -> ExitCode {
             url: args.url,
             ui_layout: args.ui_layout,
             ui_theme: args.ui_theme,
+            application_locale,
             test_fonts: args.test_fonts,
             num_raster_threads: args.num_raster_threads,
             num_style_threads: args.num_style_threads,
@@ -1925,6 +1968,57 @@ mod tests {
             ])
             .contains("only applies")
         );
+    }
+
+    #[test]
+    fn the_language_asked_for() {
+        assert_eq!(run(&[]).lang, None);
+        let lang = |args: &[&str]| run(args).lang.unwrap().to_string();
+        assert_eq!(lang(&["--lang", "zh-TW"]), "zh-TW");
+        assert_eq!(lang(&["--lang=ja"]), "ja");
+        // A test of the UI in another language drives it.
+        let piped = ["--remote-debugging-pipe", "--headless", "--lang=zh-TW"];
+        assert_eq!(lang(&piped), "zh-TW");
+        // One there is no translation to isn't a mistake: another version
+        // may have it.
+        assert_eq!(lang(&["--lang=da"]), "da");
+        for wrong in ["--lang=", "--lang=zh_TW", "--lang=Chinese (Taiwan)"] {
+            let error = parse(&[wrong]).unwrap_err();
+            assert!(error.contains("as en-US or zh-TW"), "{wrong}: {error}");
+        }
+        let help = help();
+        let (_, languages) = help.split_once("as Chrome's switch: en-US").unwrap();
+        let (languages, _) = languages.split_once('.').unwrap();
+        for language in ["zh-TW", "zh-CN", "ja", "ko"] {
+            assert!(languages.contains(language), "{language}: {languages}");
+        }
+    }
+
+    #[test]
+    fn the_language_of_the_ui() {
+        let locale = |lang: Option<&str>, pipe, system: &[&str]| {
+            let system = system.iter().map(|&language| language.to_owned());
+            let lang = lang.map(|lang| lang.parse().unwrap());
+            application_locale(lang, pipe, || system.collect()).to_string()
+        };
+        // The one asked for, whatever the system's.
+        assert_eq!(locale(Some("zh-TW"), false, &["en-US"]), "zh-TW");
+        assert_eq!(locale(Some("en-US"), false, &["zh-TW"]), "en-US");
+        // Else the system's, as for one that isn't there.
+        assert_eq!(locale(None, false, &["zh-TW", "en-US"]), "zh-TW");
+        assert_eq!(locale(Some("da"), false, &["zh-HK"]), "zh-HK");
+        assert_eq!(locale(None, false, &["da-DK", "zh-TW"]), "zh-TW");
+        assert_eq!(locale(None, false, &["da-DK"]), "en-US");
+        assert_eq!(locale(None, false, &[]), "en-US");
+        // What isn't a language's tag is passed over.
+        assert_eq!(locale(None, false, &["", "?", "zh-TW"]), "zh-TW");
+        // `LC_ALL=C machopo`, on a Linux in Chinese.
+        assert_eq!(locale(None, false, &["C", "zh-TW"]), "en-US");
+        assert_eq!(locale(None, false, &["POSIX", "zh-TW"]), "en-US");
+        // What drives the pipe sees English, or what it asks for.
+        assert_eq!(locale(None, true, &["zh-TW"]), "en-US");
+        assert_eq!(locale(Some("zh-TW"), true, &[]), "zh-TW");
+        assert_eq!(locale(Some("da"), true, &["zh-TW"]), "en-US");
     }
 
     #[test]

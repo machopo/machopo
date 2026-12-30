@@ -1,18 +1,15 @@
 //! The sad tab (Chromium's `SadTabView`): what a web view shows once its
 //! renderer has gone, drawn by the browser, with a button that loads the
-//! page again in a new renderer. It knows its size and where the button
-//! is; what the button does is the view's. Its text is laid out with the
-//! fonts the browser UI's tree lends.
+//! page again in a new renderer. It knows where the button is; what the
+//! button does is the view's. Its text is laid out with the fonts the browser
+//! UI's tree lends.
 
 use std::f32::consts::PI;
 
 use compositor_paint::{DisplayItemList, PaintFlags, PaintOp};
 use gfx::{Color, PointF, RRectF, RectF, SizeF};
-use ui::TextContexts;
-
-const TITLE: &str = "This page crashed";
-const MESSAGE: &str = "Something went wrong while showing this page.";
-const RELOAD: &str = "Reload";
+use l10n::UiStrings;
+use ui::{LabelStyle, TextContexts, TextLine};
 
 /// Why a renderer has gone, as far as the sad tab tells them apart.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -61,23 +58,20 @@ impl Reason {
         }
     }
 
-    fn title(self) -> &'static str {
+    fn title(self, strings: &mut UiStrings) -> String {
         match self {
-            Self::Crashed => TITLE,
-            Self::NoSandbox | Self::NotLoaded => "This page can't be shown",
-            Self::OutOfMemory => "This page ran out of memory",
+            Self::Crashed => strings.crashed_title(),
+            Self::NoSandbox | Self::NotLoaded => strings.not_shown_title(),
+            Self::OutOfMemory => strings.out_of_memory_title(),
         }
     }
 
-    fn message(self) -> &'static str {
+    fn message(self, strings: &mut UiStrings) -> String {
         match self {
-            Self::Crashed => MESSAGE,
-            Self::NoSandbox => "Its renderer couldn't enter the system's sandbox: see the log.",
-            Self::NotLoaded => {
-                "Its renderer didn't start. If other software loads into every program, try \
-                 --allow-third-party-modules."
-            }
-            Self::OutOfMemory => "It needed more memory than a page is given, and was ended.",
+            Self::Crashed => strings.crashed_text(),
+            Self::NoSandbox => strings.no_sandbox_text(),
+            Self::NotLoaded => strings.not_loaded_text(),
+            Self::OutOfMemory => strings.out_of_memory_text(),
         }
     }
 }
@@ -89,81 +83,105 @@ const MARGIN: f32 = 24.0;
 const ICON: f32 = 48.0;
 const TITLE_SIZE: f32 = 20.0;
 const MESSAGE_SIZE: f32 = 14.0;
-const BUTTON: SizeF = SizeF::new(88.0, 32.0);
+/// From one line of a text to the next, of its size.
+const LINE_HEIGHT: f32 = 1.4;
+const BUTTON_HEIGHT: f32 = 32.0;
+const BUTTON_MIN_WIDTH: f32 = 88.0;
+/// Between the button's text and its edge.
+const BUTTON_PADDING: f32 = 16.0;
 
 pub const BACKGROUND: Color = Color::rgb(248, 249, 250);
 const TEXT: Color = Color::rgb(32, 33, 36);
 const SECONDARY: Color = Color::rgb(95, 99, 104);
 const BUTTON_COLOR: Color = Color::rgb(26, 115, 232);
 
-pub struct SadTab {
-    /// The primary button went down on the reload button: going up on it
-    /// too reloads.
-    pressed: bool,
+/// A text over as many lines as it takes, and where they start.
+struct Lines {
+    lines: Vec<TextLine>,
+    size: f32,
+    top: f32,
 }
 
-impl SadTab {
-    pub fn new() -> Self {
-        Self { pressed: false }
+impl Lines {
+    fn new(text: &mut TextContexts, words: &str, size: f32, top: f32, width: f32) -> Self {
+        Self {
+            lines: text.lines(words, LabelStyle::new(size), width),
+            size,
+            top,
+        }
     }
 
-    /// Where the content's column starts in a web view `size` CSS px.
-    fn origin(size: SizeF) -> PointF {
-        PointF::new(
-            ((size.width - COLUMN) / 2.0).max(MARGIN),
-            (size.height / 4.0).max(MARGIN),
-        )
+    /// The top of each.
+    fn tops(&self) -> impl Iterator<Item = f32> {
+        let height = (self.size * LINE_HEIGHT).round();
+        std::iter::successors(Some(self.top), move |top| Some(top + height)).take(self.lines.len())
     }
 
-    fn icon_rect(size: SizeF) -> RectF {
-        let at = Self::origin(size);
-        RectF::new(at.x, at.y, ICON, ICON)
+    /// Under the last.
+    fn bottom(&self) -> f32 {
+        self.tops().last().unwrap_or(self.top) + self.size
     }
 
-    fn title_top(size: SizeF) -> f32 {
-        Self::origin(size).y + ICON + 16.0
+    fn paint(&self, list: &mut DisplayItemList, left: f32, color: Color) {
+        for (line, top) in self.lines.iter().zip(self.tops()) {
+            ui::text::paint_glyphs(list, line, PointF::new(left, top), color);
+        }
     }
+}
 
-    fn message_top(size: SizeF) -> f32 {
-        Self::title_top(size) + TITLE_SIZE + 16.0
-    }
+/// A sad tab laid out in its web view.
+pub struct SadTabLayout {
+    /// The web view's, CSS px.
+    size: SizeF,
+    icon: RectF,
+    title: Lines,
+    message: Lines,
+    reload: TextLine,
+    reload_rect: RectF,
+}
 
-    /// The reload button, in a web view `size` CSS px.
-    pub fn reload_rect(size: SizeF) -> RectF {
-        let at = Self::origin(size);
-        RectF::new(
-            at.x,
-            Self::message_top(size) + MESSAGE_SIZE + 28.0,
-            BUTTON.width,
-            BUTTON.height,
-        )
-    }
-
-    /// The primary button went down at `point` in a web view `size` CSS px.
-    pub fn mouse_down(&mut self, point: PointF, size: SizeF) {
-        self.pressed = Self::reload_rect(size).contains(point);
-    }
-
-    /// The primary button went up at `point`: whether that pressed the
-    /// reload button, down and up on it.
-    pub fn mouse_up(&mut self, point: PointF, size: SizeF) -> bool {
-        std::mem::take(&mut self.pressed) && Self::reload_rect(size).contains(point)
-    }
-
-    /// The sad tab for a web view `size` CSS px whose renderer has gone
-    /// for `reason`.
-    pub fn paint(
-        &mut self,
+impl SadTabLayout {
+    /// For a web view `size` CSS px whose renderer has gone for `reason`.
+    pub fn new(
         text: &mut TextContexts,
+        strings: &mut UiStrings,
         size: SizeF,
         reason: Reason,
-    ) -> DisplayItemList {
+    ) -> Self {
+        let left = ((size.width - COLUMN) / 2.0).max(MARGIN);
+        let top = (size.height / 4.0).max(MARGIN);
+        let width = (size.width - 2.0 * left).max(0.0);
+        let icon = RectF::new(left, top, ICON, ICON);
+        let title = reason.title(strings);
+        let title = Lines::new(text, &title, TITLE_SIZE, icon.bottom() + 16.0, width);
+        let message = reason.message(strings);
+        let message_top = title.bottom() + 16.0;
+        let message = Lines::new(text, &message, MESSAGE_SIZE, message_top, width);
+        let reload = text.label(&strings.reload(), MESSAGE_SIZE);
+        let button_width = (reload.width().ceil() + 2.0 * BUTTON_PADDING).max(BUTTON_MIN_WIDTH);
+        let reload_rect = RectF::new(left, message.bottom() + 28.0, button_width, BUTTON_HEIGHT);
+        Self {
+            size,
+            icon,
+            title,
+            message,
+            reload,
+            reload_rect,
+        }
+    }
+
+    /// The reload button, CSS px of the web view.
+    pub fn reload_rect(&self) -> RectF {
+        self.reload_rect
+    }
+
+    pub fn paint(&self) -> DisplayItemList {
         let mut list = DisplayItemList::new();
         list.push_op(PaintOp::DrawRect {
-            rect: RectF::from_size(size),
+            rect: RectF::from_size(self.size),
             flags: PaintFlags::fill(BACKGROUND),
         });
-        let icon = Self::icon_rect(size);
+        let icon = self.icon;
         list.push_op(PaintOp::DrawPath {
             path: gfx::Path::polygons(sad_face(PointF::new(
                 icon.x + icon.width / 2.0,
@@ -171,55 +189,42 @@ impl SadTab {
             ))),
             flags: PaintFlags::fill(SECONDARY),
         });
-        let x = Self::origin(size).x;
-        label(
-            text,
-            &mut list,
-            reason.title(),
-            TITLE_SIZE,
-            PointF::new(x, Self::title_top(size)),
-            TEXT,
-        );
-        label(
-            text,
-            &mut list,
-            reason.message(),
-            MESSAGE_SIZE,
-            PointF::new(x, Self::message_top(size)),
-            SECONDARY,
-        );
-        let button = Self::reload_rect(size);
+        self.title.paint(&mut list, icon.x, TEXT);
+        self.message.paint(&mut list, icon.x, SECONDARY);
+        let button = self.reload_rect;
         list.push_op(PaintOp::DrawRRect {
             rrect: RRectF::uniform(button, 4.0),
             flags: PaintFlags::fill(BUTTON_COLOR),
         });
-        let layout = text.label(RELOAD, MESSAGE_SIZE);
         let at = PointF::new(
-            button.x + ((button.width - layout.width()) / 2.0).round(),
-            button.y + ((button.height - layout.height()) / 2.0).round(),
+            button.x + ((button.width - self.reload.width()) / 2.0).round(),
+            button.y + ((button.height - self.reload.height()) / 2.0).round(),
         );
-        ui::text::paint_glyphs(&mut list, &layout, at, Color::WHITE);
+        ui::text::paint_glyphs(&mut list, &self.reload, at, Color::WHITE);
         list.finalize();
         list
     }
 }
 
-impl Default for SadTab {
-    fn default() -> Self {
-        Self::new()
-    }
+/// What the user does to a sad tab.
+#[derive(Default)]
+pub struct SadTab {
+    /// The primary button went down on the reload button: going up on it
+    /// too reloads.
+    pressed: bool,
 }
 
-fn label(
-    contexts: &mut TextContexts,
-    list: &mut DisplayItemList,
-    text: &str,
-    size: f32,
-    at: PointF,
-    color: Color,
-) {
-    let layout = contexts.label(text, size);
-    ui::text::paint_glyphs(list, &layout, at, color);
+impl SadTab {
+    /// The primary button went down at `point`, CSS px of the web view.
+    pub fn mouse_down(&mut self, point: PointF, layout: &SadTabLayout) {
+        self.pressed = layout.reload_rect.contains(point);
+    }
+
+    /// The primary button went up at `point`: whether that pressed the
+    /// reload button, down and up on it.
+    pub fn mouse_up(&mut self, point: PointF, layout: &SadTabLayout) -> bool {
+        std::mem::take(&mut self.pressed) && layout.reload_rect.contains(point)
+    }
 }
 
 /// A frowning face around `c`, as filled polygons: a ring, two eyes and a
@@ -254,6 +259,26 @@ mod tests {
     use super::*;
 
     const SIZE: SizeF = SizeF::new(800.0, 600.0);
+    const REASONS: [Reason; 4] = [
+        Reason::Crashed,
+        Reason::NoSandbox,
+        Reason::NotLoaded,
+        Reason::OutOfMemory,
+    ];
+
+    fn strings(locale: &str) -> UiStrings {
+        UiStrings::new(&locale.parse().unwrap())
+    }
+
+    /// In English.
+    fn layout(size: SizeF, reason: Reason) -> SadTabLayout {
+        let mut text = TextContexts::new(true);
+        SadTabLayout::new(&mut text, &mut strings("en-US"), size, reason)
+    }
+
+    fn painted(reason: Reason) -> String {
+        format!("{:?}", layout(SIZE, reason).paint().ops())
+    }
 
     fn center(rect: RectF) -> PointF {
         PointF::new(rect.x + rect.width / 2.0, rect.y + rect.height / 2.0)
@@ -261,15 +286,48 @@ mod tests {
 
     #[test]
     fn the_content_is_a_centered_column_a_quarter_down() {
-        assert_eq!(SadTab::origin(SIZE), PointF::new(200.0, 150.0));
+        let wide = layout(SIZE, Reason::Crashed);
+        assert_eq!(wide.icon, RectF::new(200.0, 150.0, ICON, ICON));
+        assert_eq!((wide.title.lines.len(), wide.message.lines.len()), (1, 1));
+        assert_eq!(wide.title.top, 214.0);
+        assert_eq!(wide.message.top, 250.0);
+        assert_eq!(wide.reload_rect(), RectF::new(200.0, 292.0, 88.0, 32.0));
         // Narrow or short: the margins.
-        assert_eq!(
-            SadTab::origin(SizeF::new(300.0, 40.0)),
-            PointF::new(MARGIN, MARGIN)
-        );
-        let button = SadTab::reload_rect(SIZE);
-        assert!(button.y > SadTab::message_top(SIZE) + MESSAGE_SIZE);
-        assert_eq!(button.x, 200.0);
+        let small = layout(SizeF::new(300.0, 40.0), Reason::Crashed);
+        assert_eq!(small.icon, RectF::new(MARGIN, MARGIN, ICON, ICON));
+    }
+
+    #[test]
+    fn long_words_take_more_lines_and_the_button_is_under_them() {
+        for locale in l10n::LOCALES_WITH_STRINGS.iter().chain(&["en-XA"]) {
+            for (size, reason) in REASONS
+                .iter()
+                .flat_map(|&reason| [SIZE, SizeF::new(250.0, 600.0)].map(|size| (size, reason)))
+            {
+                let mut text = TextContexts::new(true);
+                let layout = SadTabLayout::new(&mut text, &mut strings(locale), size, reason);
+                let what = format!("{locale} {reason:?} {size:?}");
+                let right = size.width - layout.icon.x;
+                for lines in [&layout.title, &layout.message] {
+                    for line in &lines.lines {
+                        assert!(layout.icon.x + line.width() <= right, "{what}");
+                    }
+                }
+                assert!(layout.title.bottom() < layout.message.top, "{what}");
+                let button = layout.reload_rect();
+                assert!(layout.message.bottom() < button.y, "{what}");
+                assert!(
+                    layout.reload.width() + 2.0 * BUTTON_PADDING <= button.width,
+                    "{what}"
+                );
+            }
+        }
+        let long = layout(SIZE, Reason::NotLoaded);
+        assert_eq!(long.message.lines.len(), 2);
+        // The second line is under the first.
+        let tops: Vec<f32> = long.message.tops().collect();
+        assert_eq!(tops, [250.0, 270.0]);
+        assert_eq!(long.reload_rect().y, 312.0);
     }
 
     #[test]
@@ -279,8 +337,13 @@ mod tests {
         // Still running, killed by a signal, or exited otherwise.
         assert_eq!(Reason::of_exit(None), Reason::Crashed);
         assert_eq!(Reason::of_exit(Some(4)), Reason::Crashed);
-        assert_ne!(Reason::NoSandbox.title(), Reason::Crashed.title());
-        assert!(Reason::NoSandbox.message().contains("sandbox"));
+        let mut english = strings("en-US");
+        assert_ne!(
+            Reason::NoSandbox.title(&mut english),
+            Reason::Crashed.title(&mut english)
+        );
+        let message = Reason::NoSandbox.message(&mut english);
+        assert!(message.contains("sandbox"), "{message}");
         // A process Windows ended at loading its DLLs.
         for status in [0xC000_0135_u32, 0xC000_0428, 0xC000_0142] {
             assert_eq!(
@@ -294,17 +357,14 @@ mod tests {
             Reason::of_exit(Some(0xC000_0409_u32.cast_signed())),
             Reason::Crashed
         );
-        assert!(
-            Reason::NotLoaded
-                .message()
-                .contains(crate::renderer_sandbox::ALLOW_THIRD_PARTY_MODULES_SWITCH)
-        );
+        // The option is written as it is typed, in every language.
+        for locale in l10n::LOCALES_WITH_STRINGS {
+            let message = Reason::NotLoaded.message(&mut strings(locale));
+            let option = crate::renderer_sandbox::ALLOW_THIRD_PARTY_MODULES_SWITCH;
+            assert!(message.contains(option), "{locale}: {message}");
+        }
         // Each paints its own words: other glyphs.
-        let glyphs = |reason| {
-            let list = SadTab::new().paint(&mut TextContexts::new(true), SIZE, reason);
-            format!("{:?}", list.ops())
-        };
-        assert_ne!(glyphs(Reason::NoSandbox), glyphs(Reason::Crashed));
+        assert_ne!(painted(Reason::NoSandbox), painted(Reason::Crashed));
     }
 
     /// A process's status as having exited with `code`.
@@ -349,32 +409,30 @@ mod tests {
         assert_eq!(ended(Some(v8_ran_out), false), Reason::OutOfMemory);
         assert_eq!(ended(Some(v8_ran_out), true), Reason::OutOfMemory);
         assert_eq!(Reason::of(None), Reason::Crashed);
-        assert!(Reason::OutOfMemory.message().contains("memory"));
-        let glyphs = |reason| {
-            let list = SadTab::new().paint(&mut TextContexts::new(true), SIZE, reason);
-            format!("{:?}", list.ops())
-        };
-        assert_ne!(glyphs(Reason::OutOfMemory), glyphs(Reason::Crashed));
+        let message = Reason::OutOfMemory.message(&mut strings("en-US"));
+        assert!(message.contains("memory"), "{message}");
+        assert_ne!(painted(Reason::OutOfMemory), painted(Reason::Crashed));
     }
 
     #[test]
     fn the_button_reloads_on_down_and_up_on_it() {
-        let mut sad = SadTab::new();
-        let button = center(SadTab::reload_rect(SIZE));
+        let mut sad = SadTab::default();
+        let layout = layout(SIZE, Reason::Crashed);
+        let button = center(layout.reload_rect());
         let elsewhere = PointF::new(10.0, 10.0);
-        sad.mouse_down(button, SIZE);
-        assert!(sad.mouse_up(button, SIZE));
-        assert!(!sad.mouse_up(button, SIZE), "once");
-        sad.mouse_down(button, SIZE);
-        assert!(!sad.mouse_up(elsewhere, SIZE), "moved off");
-        sad.mouse_down(elsewhere, SIZE);
-        assert!(!sad.mouse_up(button, SIZE), "not down on it");
+        sad.mouse_down(button, &layout);
+        assert!(sad.mouse_up(button, &layout));
+        assert!(!sad.mouse_up(button, &layout), "once");
+        sad.mouse_down(button, &layout);
+        assert!(!sad.mouse_up(elsewhere, &layout), "moved off");
+        sad.mouse_down(elsewhere, &layout);
+        assert!(!sad.mouse_up(button, &layout), "not down on it");
     }
 
     #[test]
     fn it_paints_the_page_the_face_the_words_and_the_button() {
-        let mut sad = SadTab::new();
-        let list = sad.paint(&mut TextContexts::new(true), SIZE, Reason::Crashed);
+        let layout = layout(SIZE, Reason::Crashed);
+        let list = layout.paint();
         let ops = list.ops();
         assert!(matches!(
             ops.first(),
@@ -385,7 +443,7 @@ mod tests {
             .filter(|op| matches!(op, PaintOp::DrawGlyphs { .. }))
             .count();
         assert!(glyph_runs >= 3, "the title, the message and the button's");
-        let button = SadTab::reload_rect(SIZE);
+        let button = layout.reload_rect();
         assert!(ops.iter().any(|op| matches!(
             op,
             PaintOp::DrawRRect { rrect, flags } if rrect.rect == button && flags.color == BUTTON_COLOR

@@ -10,6 +10,7 @@ use std::time::Duration;
 
 use compositor_paint::{DisplayItemList, PaintFlags, PaintOp};
 use gfx::{Color, PointF, RRectF, RectF, SizeF};
+use l10n::{Part, UiStrings};
 use ui::taffy::prelude::{auto, length};
 use ui::taffy::{
     AlignItems, AvailableSpace, Display, FlexDirection, JustifyContent, Position, Rect, Size, Style,
@@ -20,7 +21,7 @@ use ui::{
 };
 
 use crate::chrome::BrowserUi;
-use crate::theme::{ColorToken, motion};
+use crate::theme::{BrowserTheme, ColorToken, motion};
 
 /// How long the fullscreen exit hint remains visible before auto-hiding.
 pub const DURATION: Duration = Duration::from_secs(3);
@@ -46,13 +47,14 @@ const KEYCAP_RADIUS: f32 = 4.0;
 const KEY_GAP: f32 = 4.0;
 const SHADOW_COLOR: Color = Color::rgba(0, 0, 0, 72);
 
-const PREFIX_TEXT: &str = "Press";
-const KEY_TEXT: &str = "Esc";
-const SUFFIX_TEXT: &str = "to exit full screen";
+/// The key that ends full screen, as it is written on keyboards.
+const EXIT_KEY: &str = "Esc";
 
 /// Props for [`FullscreenBubble`].
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct FullscreenBubbleProps {
+    /// What it says, in order: a key is drawn as one.
+    pub hint: Vec<Part>,
     /// Current window width in CSS px, used to clamp the pill inside narrow
     /// windows while preserving [`SIDE_MARGIN`] on both sides.
     pub window_width: f32,
@@ -60,7 +62,7 @@ pub struct FullscreenBubbleProps {
 
 /// Builds the floating `Position::Absolute` exit hint overlay to mount as a
 /// child of `Chrome`'s root container.
-pub fn describe_bubble(window_width: f32) -> Element<BrowserUi> {
+pub fn describe_bubble(window_width: f32, strings: &mut UiStrings) -> Element<BrowserUi> {
     Element::container()
         .name("fullscreen-bubble-overlay")
         .style(Style {
@@ -82,50 +84,70 @@ pub fn describe_bubble(window_width: f32) -> Element<BrowserUi> {
             ..Style::default()
         })
         .child(
-            Element::new::<FullscreenBubble>(FullscreenBubbleProps { window_width })
-                .name("fullscreen-bubble")
-                .style(Style {
-                    flex_shrink: 0.0,
-                    ..Style::default()
-                }),
+            Element::new::<FullscreenBubble>(FullscreenBubbleProps {
+                hint: strings.fullscreen_exit(EXIT_KEY),
+                window_width,
+            })
+            .name("fullscreen-bubble")
+            .style(Style {
+                flex_shrink: 0.0,
+                ..Style::default()
+            }),
         )
 }
 
-struct MeasuredParts {
-    prefix: TextLine,
-    key: TextLine,
-    suffix: TextLine,
-    keycap_size: SizeF,
-    natural_pill_size: SizeF,
+/// A stretch of the hint, laid out.
+struct Piece {
+    line: TextLine,
+    is_key: bool,
 }
 
-impl MeasuredParts {
-    fn measure(text: &mut TextContexts) -> Self {
-        let prefix = text.label(PREFIX_TEXT, FONT_SIZE);
-        let key = text.label(KEY_TEXT, FONT_SIZE);
-        let suffix = text.label(SUFFIX_TEXT, FONT_SIZE);
-        let keycap_width = key.width().ceil() + 2.0 * KEYCAP_PADDING_X;
-        let keycap_height = key.height() + 2.0 * KEYCAP_PADDING_Y;
-        let content_width =
-            prefix.width().ceil() + KEY_GAP + keycap_width + KEY_GAP + suffix.width().ceil();
-        let content_height = prefix.height().max(suffix.height()).max(keycap_height);
-        let natural_pill_size = SizeF::new(
-            content_width + 2.0 * PILL_PADDING_X,
-            content_height + 2.0 * PILL_PADDING_Y,
-        );
-        Self {
-            prefix,
-            key,
-            suffix,
-            keycap_size: SizeF::new(keycap_width, keycap_height),
-            natural_pill_size,
+impl Piece {
+    fn size(&self) -> SizeF {
+        let text = SizeF::new(self.line.width().ceil(), self.line.height());
+        if self.is_key {
+            SizeF::new(
+                text.width + 2.0 * KEYCAP_PADDING_X,
+                text.height + 2.0 * KEYCAP_PADDING_Y,
+            )
+        } else {
+            text
         }
     }
 }
 
-/// Non-interactive pill showing `Press [Esc] to exit full screen` in its own
-/// layer (`paints_to_layer() == true`, `hit_test() == false`), which fades in
-/// and out.
+/// `hint`, one piece after another, [`KEY_GAP`] apart: whether its sentence
+/// has spaces around the key is its language's, how far off the key is
+/// drawn isn't.
+fn pieces(hint: &[Part], text: &mut TextContexts) -> Vec<Piece> {
+    hint.iter()
+        .filter_map(|part| {
+            let (words, is_key) = match part {
+                Part::Text(words) => (words.trim(), false),
+                Part::Key(words) => (words.as_str(), true),
+            };
+            (!words.is_empty()).then(|| Piece {
+                line: text.label(words, FONT_SIZE),
+                is_key,
+            })
+        })
+        .collect()
+}
+
+/// The size of the pill that has all of `pieces` in it.
+fn natural_pill_size(pieces: &[Piece]) -> SizeF {
+    let sizes = pieces.iter().map(Piece::size);
+    let width: f32 = sizes.clone().map(|size| size.width + KEY_GAP).sum();
+    let height = sizes.map(|size| size.height).fold(0.0, f32::max);
+    SizeF::new(
+        (width - KEY_GAP).max(0.0) + 2.0 * PILL_PADDING_X,
+        height + 2.0 * PILL_PADDING_Y,
+    )
+}
+
+/// Non-interactive pill showing the hint (`Press [Esc] to exit full screen`) in
+/// its own layer (`paints_to_layer() == true`, `hit_test() == false`), which
+/// fades in and out.
 pub struct FullscreenBubble {
     props: FullscreenBubbleProps,
 }
@@ -142,13 +164,16 @@ impl Component<BrowserUi> for FullscreenBubble {
     type Props = FullscreenBubbleProps;
 
     fn create(props: &FullscreenBubbleProps, _: &mut CreateCtx<'_, BrowserUi>) -> Self {
-        Self { props: *props }
+        Self {
+            props: props.clone(),
+        }
     }
 
     fn set_props(&mut self, props: &FullscreenBubbleProps, ctx: &mut EventCtx<'_, BrowserUi>) {
         if self.props != *props {
-            self.props = *props;
+            self.props = props.clone();
             ctx.request_layout();
+            ctx.request_paint();
         }
     }
 }
@@ -160,16 +185,16 @@ impl View<BrowserUi> for FullscreenBubble {
         _: Size<Option<f32>>,
         _: Size<AvailableSpace>,
     ) -> SizeF {
-        let parts = MeasuredParts::measure(ctx.text());
+        let natural = natural_pill_size(&pieces(&self.props.hint, ctx.text()));
         let pill_width = if self.props.window_width > 0.0 {
             let max_pill_width = (self.props.window_width - 2.0 * SIDE_MARGIN).max(0.0);
-            parts.natural_pill_size.width.min(max_pill_width)
+            natural.width.min(max_pill_width)
         } else {
-            parts.natural_pill_size.width
+            natural.width
         };
         SizeF::new(
             pill_width + 2.0 * SHADOW_MARGIN,
-            parts.natural_pill_size.height + 2.0 * SHADOW_MARGIN,
+            natural.height + 2.0 * SHADOW_MARGIN,
         )
     }
 
@@ -199,7 +224,7 @@ impl View<BrowserUi> for FullscreenBubble {
             return;
         }
         let (text, theme) = ctx.text_and_theme();
-        let parts = MeasuredParts::measure(text);
+        let pieces = pieces(&self.props.hint, text);
         let radius = PILL_RADIUS.min(pill.height / 2.0);
         let rrect = RRectF::uniform(pill, radius);
 
@@ -245,43 +270,42 @@ impl View<BrowserUi> for FullscreenBubble {
         });
 
         let mut x = pill.x + PILL_PADDING_X;
-        let prefix_y = pill.y + ((pill.height - parts.prefix.height()) / 2.0).round();
-        ui::text::paint_glyphs(list, &parts.prefix, PointF::new(x, prefix_y), text_color);
-        x += parts.prefix.width().ceil() + KEY_GAP;
-
-        let keycap_y = pill.y + ((pill.height - parts.keycap_size.height) / 2.0).round();
-        let keycap = RectF::new(
-            x,
-            keycap_y,
-            parts.keycap_size.width,
-            parts.keycap_size.height,
-        );
-        let keycap_rrect = RRectF::uniform(keycap, KEYCAP_RADIUS);
-        list.push(
-            PaintOp::DrawRRect {
-                rrect: keycap_rrect,
-                flags: PaintFlags::fill(theme.color(ColorToken::FullscreenBubbleKeyBackground)),
-            },
-            Some(keycap),
-        );
-        let keycap_border = keycap.inset(0.5);
-        list.push(
-            PaintOp::DrawRRect {
-                rrect: RRectF::uniform(keycap_border, (KEYCAP_RADIUS - 0.5).max(0.0)),
-                flags: PaintFlags::stroke(theme.color(ColorToken::FullscreenBubbleKeyBorder), 1.0),
-            },
-            Some(keycap),
-        );
-        let key_x = keycap.x + ((keycap.width - parts.key.width()) / 2.0).round();
-        let key_y = keycap.y + ((keycap.height - parts.key.height()) / 2.0).round();
-        ui::text::paint_glyphs(list, &parts.key, PointF::new(key_x, key_y), text_color);
-        x += keycap.width + KEY_GAP;
-
-        let suffix_y = pill.y + ((pill.height - parts.suffix.height()) / 2.0).round();
-        ui::text::paint_glyphs(list, &parts.suffix, PointF::new(x, suffix_y), text_color);
+        for piece in &pieces {
+            let size = piece.size();
+            let top = |height: f32| pill.y + ((pill.height - height) / 2.0).round();
+            let mut at = PointF::new(x, top(piece.line.height()));
+            if piece.is_key {
+                let keycap = RectF::new(x, top(size.height), size.width, size.height);
+                paint_keycap(list, keycap, theme);
+                at = PointF::new(
+                    keycap.x + ((keycap.width - piece.line.width()) / 2.0).round(),
+                    keycap.y + ((keycap.height - piece.line.height()) / 2.0).round(),
+                );
+            }
+            ui::text::paint_glyphs(list, &piece.line, at, text_color);
+            x += size.width + KEY_GAP;
+        }
 
         list.push_op(PaintOp::Restore);
     }
+}
+
+/// What is behind a key's name, so that it looks like the key.
+fn paint_keycap(list: &mut DisplayItemList, keycap: RectF, theme: &BrowserTheme) {
+    list.push(
+        PaintOp::DrawRRect {
+            rrect: RRectF::uniform(keycap, KEYCAP_RADIUS),
+            flags: PaintFlags::fill(theme.color(ColorToken::FullscreenBubbleKeyBackground)),
+        },
+        Some(keycap),
+    );
+    list.push(
+        PaintOp::DrawRRect {
+            rrect: RRectF::uniform(keycap.inset(0.5), (KEYCAP_RADIUS - 0.5).max(0.0)),
+            flags: PaintFlags::stroke(theme.color(ColorToken::FullscreenBubbleKeyBorder), 1.0),
+        },
+        Some(keycap),
+    );
 }
 
 #[cfg(test)]
@@ -290,7 +314,7 @@ mod tests {
 
     use super::*;
     use crate::chrome::{Chrome, UiLayout, UiState};
-    use crate::theme::{BrowserTheme, ColorMode};
+    use crate::theme::ColorMode;
 
     struct NoClipboard;
     impl Clipboard for NoClipboard {
@@ -385,6 +409,107 @@ mod tests {
                 180.0 - SIDE_MARGIN
             );
             assert_eq!(chrome.tree.stale_views(), []);
+        }
+    }
+
+    #[test]
+    fn the_spaces_around_a_key_are_no_part_of_the_hint_s_width() {
+        let mut text = TextContexts::new(true);
+        let mut size = |before: &str, after: &str| {
+            let text_part = |words: &str| Part::Text(words.to_owned());
+            let hint = [text_part(before), Part::Key("Esc".into()), text_part(after)];
+            natural_pill_size(&pieces(&hint, &mut text))
+        };
+        let spaced = size("Press ", " now");
+        assert_eq!(size("Press", "now"), spaced);
+        // Nothing before it, and no gap for that.
+        assert!(size("", "now").width < spaced.width - KEY_GAP);
+        assert_eq!(size("", "now"), size(" ", "now"));
+    }
+
+    /// Before all of the sentence, after it or in it.
+    #[test]
+    fn the_key_is_where_the_language_has_it() {
+        let key_color = BrowserTheme::light().color(ColorToken::FullscreenBubbleKeyBackground);
+        for locale in l10n::LOCALES_WITH_STRINGS.iter().chain(&["en-XA"]) {
+            let locale: l10n::Locale = locale.parse().unwrap();
+            let hint = UiStrings::new(&locale).fullscreen_exit(EXIT_KEY);
+            let is_key = |part: &Part| matches!(part, Part::Key(_));
+            let before = hint.iter().position(is_key).unwrap();
+
+            let mut chrome = Chrome::new(true, Box::new(NoClipboard));
+            chrome.set_application_locale(&locale);
+            chrome.update(UiState {
+                width: 1024.0,
+                height: 768.0,
+                fullscreen: true,
+                fullscreen_bubble: true,
+                ..UiState::default()
+            });
+            let frame = chrome.tree.paint().unwrap();
+            let ops = frame.layers[1].display_list.ops();
+            let keycaps: Vec<RectF> = ops
+                .iter()
+                .filter_map(|op| match op {
+                    PaintOp::DrawRRect { rrect, flags } if flags.color == key_color => {
+                        Some(rrect.rect)
+                    }
+                    _ => None,
+                })
+                .collect();
+            let [keycap] = keycaps[..] else {
+                panic!("{locale}: {keycaps:?}");
+            };
+            let runs = |ops: &[PaintOp]| {
+                let runs = ops.iter().filter_map(|op| match op {
+                    PaintOp::DrawGlyphs {
+                        glyphs, positions, ..
+                    } => Some((glyphs.to_vec(), positions.first()?.x, positions.last()?.x)),
+                    _ => None,
+                });
+                runs.collect::<Vec<_>>()
+            };
+            let texts = runs(ops);
+            // What is on each side of the key is what the sentence has there.
+            // (The marks around the key's name are runs too, on the key.)
+            let drawn = |parts: &[Part]| {
+                let mut list = DisplayItemList::new();
+                for piece in pieces(parts, &mut TextContexts::new(true)) {
+                    ui::text::paint_glyphs(&mut list, &piece.line, PointF::default(), key_color);
+                }
+                runs(list.ops())
+                    .into_iter()
+                    .flat_map(|(glyphs, ..)| glyphs)
+                    .collect::<Vec<_>>()
+            };
+            let (mut left, mut right) = (Vec::new(), Vec::new());
+            for (glyphs, first, last) in &texts {
+                if *last < keycap.x {
+                    left.extend_from_slice(glyphs);
+                } else if *first >= keycap.right() + KEY_GAP {
+                    right.extend_from_slice(glyphs);
+                } else {
+                    let on_key = *first > keycap.x && *last < keycap.right();
+                    assert!(on_key, "{locale}: {first} to {last}, {keycap:?}");
+                }
+            }
+            assert_eq!(left, drawn(&hint[..before]), "{locale}");
+            assert_eq!(right, drawn(&hint[before + 1..]), "{locale}");
+            // All of it in the pill.
+            let layer = chrome
+                .tree
+                .absolute_bounds(chrome.fullscreen_bubble_view().unwrap());
+            let pill = FullscreenBubble::pill_rect(layer.unwrap().size());
+            let end = texts
+                .iter()
+                .map(|(.., last)| *last)
+                .fold(keycap.right(), f32::max);
+            let start = texts
+                .iter()
+                .map(|(_, first, _)| *first)
+                .fold(keycap.x, f32::min);
+            assert_eq!(start, pill.x + PILL_PADDING_X, "{locale}");
+            assert!(end <= pill.right() - PILL_PADDING_X, "{locale}");
         }
     }
 }

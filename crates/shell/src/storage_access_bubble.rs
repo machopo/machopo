@@ -4,31 +4,42 @@
 //!
 //! Their button and frame are the other bubbles' too ([`crate::bubble`]).
 
-use browser::StorageAccessPromptResponse;
+use browser::{STORAGE_ACCESS_EXPLICIT_LIFETIME, StorageAccessPromptResponse};
 use compositor_paint::{DisplayItemList, PaintFlags, PaintOp};
 use gfx::{Color, PointF, RRectF, RectF, SizeF};
+use l10n::UiStrings;
 use ui::taffy::prelude::{auto, length};
-use ui::taffy::{AlignItems, FlexDirection, JustifyContent, Overflow, Point, Size, Style};
+use ui::taffy::{
+    AlignItems, AvailableSpace, FlexDirection, JustifyContent, Overflow, Point, Size, Style,
+};
 use ui::{
-    Component, CreateCtx, Cursor, Element, EventCtx, Handled, LabelStyle, PaintCtx, PointerButton,
-    PointerEvent, ScrollView, Separator, TextContexts, TextLine, View,
+    Button, ButtonProps, Component, ControlColor, CreateCtx, Cursor, Element, EventCtx, Handled,
+    MeasureCtx, PaintCtx, PointerButton, PointerEvent, ScrollView, Separator, TextContexts, View,
 };
 
-use crate::bubble::{self, CardPlace, Indicator, fixed_row_style};
+use crate::bubble::{self, CardPlace, Indicator};
 use crate::chrome::{BrowserUi, UiMessage};
 use crate::theme::{BrowserTheme, ColorToken};
 
-const CLOSE_SIZE: f32 = 20.0;
-const SITE_LINE_HEIGHT: f32 = 20.0;
-const NOTE_HEIGHT: f32 = 18.0;
-const ACTION_ROW_HEIGHT: f32 = 28.0;
-const ACTION_BTN_WIDTH: f32 = 76.0;
+const FONT_SIZE: f32 = 12.5;
+const NOTE_FONT_SIZE: f32 = 11.5;
+/// Between what the prompt says.
+const PROMPT_GAP: f32 = 4.0;
+/// Between its buttons.
+const ACTION_GAP: f32 = 8.0;
+const REMOVE_SIZE: f32 = 20.0;
 const ENTRY_ROW_HEIGHT: f32 = 28.0;
-const TOGGLE_PILL_WIDTH: f32 = 72.0;
-const TOGGLE_PILL_HEIGHT: f32 = 22.0;
-const ROW_RADIUS: f32 = 6.0;
+const TOGGLE_FONT_SIZE: f32 = 11.0;
+const TOGGLE_HEIGHT: f32 = 22.0;
+/// So that it stays as wide as it is changed, in most languages.
+const TOGGLE_MIN_WIDTH: f32 = 72.0;
+/// Between its text and its edge.
+const TOGGLE_PADDING: f32 = 10.0;
 const FADE_WIDTH: f32 = 20.0;
 const FADE_STEPS: u8 = 8;
+
+/// How long what the user allows lasts.
+const ALLOWED_DAYS: u64 = STORAGE_ACCESS_EXPLICIT_LIFETIME.as_secs() / (24 * 60 * 60);
 
 /// State of the trailing Storage Access icon inside the address field.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -116,11 +127,16 @@ impl Indicator for StorageAccessIndicator {
 
 /// Builds the floating `Position::Absolute` Storage Access bubble element to
 /// mount as a child of `Chrome`'s root container.
-pub fn describe_bubble(state: &StorageAccessBubbleState) -> Element<BrowserUi> {
+/// `mac`: keys as on macOS.
+pub fn describe_bubble(
+    state: &StorageAccessBubbleState,
+    mac: bool,
+    strings: &mut UiStrings,
+) -> Element<BrowserUi> {
     let title_text = if state.pending.is_some() {
-        "Allow third-party cookies?"
+        strings.cookies_ask()
     } else {
-        "Third-party cookies"
+        strings.cookies_title()
     };
     let mut content = bubble::content(
         title_text,
@@ -129,88 +145,44 @@ pub fn describe_bubble(state: &StorageAccessBubbleState) -> Element<BrowserUi> {
     );
 
     if let Some(embedded_site) = &state.pending {
-        let prompt_body = Element::container()
+        let prompt_body = bubble::words_of_a_site("storage-access-bubble-prompt", PROMPT_GAP)
+            .child(bubble::bold_text(embedded_site.clone(), FONT_SIZE))
+            .child(note(strings.cookies_wants_to_use(&state.top_level_site)))
+            .child(note(strings.cookies_duration(ALLOWED_DAYS)));
+        let action = |text, name, response| {
+            Element::new::<Button<UiMessage>>(ButtonProps {
+                text,
+                prominent: response == StorageAccessPromptResponse::Allow,
+                mac,
+                on_press: UiMessage::RespondStorageAccess(response),
+            })
+            .name(name)
             .style(Style {
-                flex_direction: FlexDirection::Column,
                 flex_shrink: 0.0,
-                gap: Size {
-                    width: length(0.0),
-                    height: length(2.0),
-                },
                 ..Style::default()
             })
-            .child(
-                Element::new::<BubbleLine>(BubbleLineProps {
-                    text: embedded_site.clone(),
-                    bold: true,
-                    muted: false,
-                })
-                .style(fixed_row_style(SITE_LINE_HEIGHT)),
-            )
-            .child(
-                Element::new::<BubbleLine>(BubbleLineProps {
-                    text: format!("wants to use cookies on {}", state.top_level_site),
-                    bold: false,
-                    muted: true,
-                })
-                .style(fixed_row_style(NOTE_HEIGHT)),
-            )
-            .child(
-                Element::new::<BubbleLine>(BubbleLineProps {
-                    text: "Allowed access lasts 30 days.".to_owned(),
-                    bold: false,
-                    muted: true,
-                })
-                .style(fixed_row_style(NOTE_HEIGHT)),
-            );
+        };
         let actions = Element::container()
             .style(Style {
                 flex_direction: FlexDirection::Row,
                 flex_shrink: 0.0,
                 justify_content: JustifyContent::FLEX_END,
-                align_items: AlignItems::CENTER,
                 gap: Size {
-                    width: length(8.0),
+                    width: length(ACTION_GAP),
                     height: length(0.0),
-                },
-                size: Size {
-                    width: auto(),
-                    height: length(ACTION_ROW_HEIGHT),
                 },
                 ..Style::default()
             })
-            .child(
-                Element::new::<PromptActionButton>(PromptActionProps {
-                    label: "Block",
-                    primary: false,
-                    response: StorageAccessPromptResponse::Deny,
-                })
-                .name("storage-access-block-btn")
-                .style(Style {
-                    flex_shrink: 0.0,
-                    size: Size {
-                        width: length(ACTION_BTN_WIDTH),
-                        height: length(ACTION_ROW_HEIGHT),
-                    },
-                    ..Style::default()
-                }),
-            )
-            .child(
-                Element::new::<PromptActionButton>(PromptActionProps {
-                    label: "Allow",
-                    primary: true,
-                    response: StorageAccessPromptResponse::Allow,
-                })
-                .name("storage-access-allow-btn")
-                .style(Style {
-                    flex_shrink: 0.0,
-                    size: Size {
-                        width: length(ACTION_BTN_WIDTH),
-                        height: length(ACTION_ROW_HEIGHT),
-                    },
-                    ..Style::default()
-                }),
-            );
+            .child(action(
+                strings.block(),
+                "storage-access-block-btn",
+                StorageAccessPromptResponse::Deny,
+            ))
+            .child(action(
+                strings.allow(),
+                "storage-access-allow-btn",
+                StorageAccessPromptResponse::Allow,
+            ));
         content = content.child(prompt_body).child(actions);
     }
 
@@ -227,14 +199,7 @@ pub fn describe_bubble(state: &StorageAccessBubbleState) -> Element<BrowserUi> {
 
     if !state.entries.is_empty() {
         if state.pending.is_none() {
-            content = content.child(
-                Element::new::<BubbleLine>(BubbleLineProps {
-                    text: format!("Sites on {}", state.top_level_site),
-                    bold: false,
-                    muted: true,
-                })
-                .style(fixed_row_style(NOTE_HEIGHT)),
-            );
+            content = content.child(note(strings.cookies_sites_on(&state.top_level_site)));
         }
         let rows = state.entries.iter().enumerate().map(|(index, entry)| {
             Element::container()
@@ -254,10 +219,8 @@ pub fn describe_bubble(state: &StorageAccessBubbleState) -> Element<BrowserUi> {
                     ..Style::default()
                 })
                 .child(
-                    Element::new::<BubbleLine>(BubbleLineProps {
-                        text: entry.embedded_site.clone(),
-                        bold: false,
-                        muted: false,
+                    Element::new::<SiteName>(SiteNameProps {
+                        site: entry.embedded_site.clone(),
                     })
                     .style(Style {
                         flex_grow: 1.0,
@@ -273,13 +236,14 @@ pub fn describe_bubble(state: &StorageAccessBubbleState) -> Element<BrowserUi> {
                     Element::new::<EntryToggleButton>(EntryToggleProps {
                         embedded_site: entry.embedded_site.clone(),
                         allowed: entry.allowed,
+                        label: if entry.allowed {
+                            strings.allowed()
+                        } else {
+                            strings.blocked()
+                        },
                     })
                     .style(Style {
                         flex_shrink: 0.0,
-                        size: Size {
-                            width: length(TOGGLE_PILL_WIDTH),
-                            height: length(TOGGLE_PILL_HEIGHT),
-                        },
                         ..Style::default()
                     }),
                 )
@@ -290,8 +254,8 @@ pub fn describe_bubble(state: &StorageAccessBubbleState) -> Element<BrowserUi> {
                     .style(Style {
                         flex_shrink: 0.0,
                         size: Size {
-                            width: length(CLOSE_SIZE),
-                            height: length(CLOSE_SIZE),
+                            width: length(REMOVE_SIZE),
+                            height: length(REMOVE_SIZE),
                         },
                         ..Style::default()
                     }),
@@ -301,7 +265,7 @@ pub fn describe_bubble(state: &StorageAccessBubbleState) -> Element<BrowserUi> {
             .name("storage-access-bubble-list")
             .style(Style {
                 flex_direction: FlexDirection::Column,
-                flex_shrink: 1.0,
+                flex_shrink: bubble::LIST_SHRINK,
                 min_size: Size {
                     width: length(0.0),
                     height: length(0.0),
@@ -323,27 +287,30 @@ pub fn describe_bubble(state: &StorageAccessBubbleState) -> Element<BrowserUi> {
     bubble::describe("storage-access-bubble", state.place, content)
 }
 
+fn note(text: String) -> Element<BrowserUi> {
+    bubble::text(text, NOTE_FONT_SIZE, ControlColor::MutedText)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct BubbleLineProps {
-    text: String,
-    bold: bool,
-    muted: bool,
+struct SiteNameProps {
+    site: String,
 }
 
-struct BubbleLine {
-    props: BubbleLineProps,
+/// The site a row is about, fading out where it is too long for it.
+struct SiteName {
+    props: SiteNameProps,
 }
 
-impl Component<BrowserUi> for BubbleLine {
-    type Props = BubbleLineProps;
+impl Component<BrowserUi> for SiteName {
+    type Props = SiteNameProps;
 
-    fn create(props: &BubbleLineProps, _: &mut CreateCtx<'_, BrowserUi>) -> Self {
+    fn create(props: &SiteNameProps, _: &mut CreateCtx<'_, BrowserUi>) -> Self {
         Self {
             props: props.clone(),
         }
     }
 
-    fn set_props(&mut self, props: &BubbleLineProps, ctx: &mut EventCtx<'_, BrowserUi>) {
+    fn set_props(&mut self, props: &SiteNameProps, ctx: &mut EventCtx<'_, BrowserUi>) {
         if self.props != *props {
             self.props = props.clone();
             ctx.request_paint();
@@ -351,7 +318,7 @@ impl Component<BrowserUi> for BubbleLine {
     }
 }
 
-impl View<BrowserUi> for BubbleLine {
+impl View<BrowserUi> for SiteName {
     fn hit_test(&self, _: PointF) -> bool {
         false
     }
@@ -359,157 +326,39 @@ impl View<BrowserUi> for BubbleLine {
     fn paint(&mut self, ctx: &mut PaintCtx<'_, BrowserUi>, list: &mut DisplayItemList) {
         let area = RectF::from_size(ctx.size());
         let (text, theme) = ctx.text_and_theme();
-        let color = if self.props.muted {
-            theme.color(ColorToken::BubbleMutedText)
-        } else {
-            theme.color(ColorToken::BubbleText)
-        };
-        let background = theme.color(ColorToken::BubbleBackground);
-        let font_size = if self.props.muted { 11.5 } else { 12.5 };
         paint_faded_label(
             list,
             text,
-            &self.props.text,
-            font_size,
-            self.props.bold,
+            &self.props.site,
             area,
-            color,
-            background,
+            theme.color(ColorToken::BubbleText),
+            theme.color(ColorToken::BubbleBackground),
         );
     }
 }
 
-/// Primary ("Allow") or secondary ("Block") action button in the pending
-/// prompt card.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct PromptActionProps {
-    pub label: &'static str,
-    pub primary: bool,
-    pub response: StorageAccessPromptResponse,
-}
-
-pub struct PromptActionButton {
-    props: PromptActionProps,
-    hovered: bool,
-    pressed: bool,
-}
-
-impl Component<BrowserUi> for PromptActionButton {
-    type Props = PromptActionProps;
-
-    fn create(props: &PromptActionProps, _: &mut CreateCtx<'_, BrowserUi>) -> Self {
-        Self {
-            props: *props,
-            hovered: false,
-            pressed: false,
-        }
-    }
-
-    fn set_props(&mut self, props: &PromptActionProps, ctx: &mut EventCtx<'_, BrowserUi>) {
-        if self.props != *props {
-            self.props = *props;
-            ctx.request_paint();
-        }
-    }
-}
-
-impl View<BrowserUi> for PromptActionButton {
-    fn paint(&mut self, ctx: &mut PaintCtx<'_, BrowserUi>, list: &mut DisplayItemList) {
-        let rect = RectF::from_size(ctx.size());
-        let (text, theme) = ctx.text_and_theme();
-        let rrect = RRectF::uniform(rect, ROW_RADIUS);
-        let text_color = if self.props.primary {
-            let fill = theme.color(ColorToken::BubbleAccent);
-            list.push(
-                PaintOp::DrawRRect {
-                    rrect,
-                    flags: PaintFlags::fill(fill),
-                },
-                Some(rect),
-            );
-            if self.hovered {
-                list.push(
-                    PaintOp::DrawRRect {
-                        rrect,
-                        flags: PaintFlags::fill(Color::rgba(0, 0, 0, 28)),
-                    },
-                    Some(rect),
-                );
-            }
-            theme.color(ColorToken::PopupBadgeGlyph)
-        } else {
-            if self.hovered {
-                list.push(
-                    PaintOp::DrawRRect {
-                        rrect,
-                        flags: PaintFlags::fill(theme.color(ColorToken::BubbleRowHover)),
-                    },
-                    Some(rect),
-                );
-            }
-            let border = rect.inset(0.5);
-            list.push(
-                PaintOp::DrawRRect {
-                    rrect: RRectF::uniform(border, (ROW_RADIUS - 0.5).max(0.0)),
-                    flags: PaintFlags::stroke(theme.color(ColorToken::BubbleBorder), 1.0),
-                },
-                Some(rect),
-            );
-            theme.color(ColorToken::BubbleText)
-        };
-        let layout = bold_label(text, self.props.label, 12.0);
-        let left = ((rect.width - layout.width()) / 2.0).round();
-        let top = ((rect.height - layout.height()) / 2.0).round();
-        ui::text::paint_glyphs(list, &layout, PointF::new(left, top), text_color);
-    }
-
-    fn on_pointer(&mut self, ctx: &mut EventCtx<'_, BrowserUi>, event: &PointerEvent) -> Handled {
-        match *event {
-            PointerEvent::Down {
-                button: PointerButton::Primary,
-                ..
-            } => {
-                self.pressed = true;
-                Handled::Yes
-            }
-            PointerEvent::Up {
-                button: PointerButton::Primary,
-                position,
-                ..
-            } if self.pressed => {
-                self.pressed = false;
-                if RectF::from_size(ctx.size()).contains(position) {
-                    ctx.submit(UiMessage::RespondStorageAccess(self.props.response));
-                }
-                Handled::Yes
-            }
-            _ => Handled::No,
-        }
-    }
-
-    fn on_hover(&mut self, ctx: &mut EventCtx<'_, BrowserUi>, hovered: bool) {
-        if self.hovered != hovered {
-            self.hovered = hovered;
-            ctx.request_paint();
-        }
-    }
-
-    fn cursor(&self, _: PointF) -> Cursor {
-        Cursor::Default
-    }
-}
-
-/// Toggle pill ("Allowed" / "Blocked") for an existing Storage Access entry.
+/// The pill at the end of an entry's row, which says whether its site is
+/// allowed, and changes it when it is clicked.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EntryToggleProps {
     pub embedded_site: String,
     pub allowed: bool,
+    /// What it says.
+    pub label: String,
 }
 
 pub struct EntryToggleButton {
     props: EntryToggleProps,
     hovered: bool,
     pressed: bool,
+}
+
+impl EntryToggleButton {
+    /// What it says.
+    #[cfg(test)]
+    pub(crate) fn label(&self) -> &str {
+        &self.props.label
+    }
 }
 
 impl Component<BrowserUi> for EntryToggleButton {
@@ -526,12 +375,27 @@ impl Component<BrowserUi> for EntryToggleButton {
     fn set_props(&mut self, props: &EntryToggleProps, ctx: &mut EventCtx<'_, BrowserUi>) {
         if self.props != *props {
             self.props = props.clone();
+            ctx.request_layout();
             ctx.request_paint();
         }
     }
 }
 
 impl View<BrowserUi> for EntryToggleButton {
+    fn measure(
+        &mut self,
+        ctx: &mut MeasureCtx<'_, BrowserUi>,
+        _: Size<Option<f32>>,
+        _: Size<AvailableSpace>,
+    ) -> SizeF {
+        let text = ctx
+            .text()
+            .label(&self.props.label, TOGGLE_FONT_SIZE)
+            .width();
+        let width = (text.ceil() + 2.0 * TOGGLE_PADDING).max(TOGGLE_MIN_WIDTH);
+        SizeF::new(width, TOGGLE_HEIGHT)
+    }
+
     fn paint(&mut self, ctx: &mut PaintCtx<'_, BrowserUi>, list: &mut DisplayItemList) {
         let rect = RectF::from_size(ctx.size());
         let (text, theme) = ctx.text_and_theme();
@@ -558,12 +422,7 @@ impl View<BrowserUi> for EntryToggleButton {
             },
             Some(rect),
         );
-        let label = if self.props.allowed {
-            "Allowed"
-        } else {
-            "Blocked"
-        };
-        let layout = text.label(label, 11.0);
+        let layout = text.label(&self.props.label, TOGGLE_FONT_SIZE);
         let left = ((rect.width - layout.width()) / 2.0).round();
         let top = ((rect.height - layout.height()) / 2.0).round();
         ui::text::paint_glyphs(list, &layout, PointF::new(left, top), accent);
@@ -703,29 +562,15 @@ impl View<BrowserUi> for EntryRemoveButton {
     }
 }
 
-fn bold_label(text: &mut TextContexts, label: &str, font_size: f32) -> TextLine {
-    text.label_styled(label, LabelStyle::new(font_size).bold(true))
-}
-
-#[expect(
-    clippy::too_many_arguments,
-    reason = "mirrors popup_bubble::paint_faded_label helper parameters"
-)]
 fn paint_faded_label(
     list: &mut DisplayItemList,
     text: &mut TextContexts,
     label: &str,
-    font_size: f32,
-    bold: bool,
     area: RectF,
     color: Color,
     background: Color,
 ) {
-    let layout = if bold {
-        bold_label(text, label, font_size)
-    } else {
-        text.label(label, font_size)
-    };
+    let layout = text.label(label, FONT_SIZE);
     list.push_op(PaintOp::Save);
     list.push_op(PaintOp::ClipRect {
         rect: area,
@@ -908,8 +753,10 @@ mod tests {
             .find::<ScrollView>("storage-access-bubble-list")
             .expect("entries list mounted");
         assert!(chrome.tree.is_within(list_id, bubble_id));
-        assert_eq!(frame.layers.len(), 3);
+        // The root's, the bubble's, the prompt's and the list's.
+        assert_eq!(frame.layers.len(), 4);
         assert_eq!(frame.layers[1].owner, Some(bubble_id.any()));
+        assert_eq!(frame.layers[3].owner, Some(list_id.any()));
 
         let card = chrome.storage_access_bubble_card_rect().unwrap();
         assert_eq!(card.x, 470.0);
@@ -926,11 +773,11 @@ mod tests {
 
         let allow_btn = chrome
             .tree
-            .find::<PromptActionButton>("storage-access-allow-btn")
+            .find::<Button<UiMessage>>("storage-access-allow-btn")
             .unwrap();
         let block_btn = chrome
             .tree
-            .find::<PromptActionButton>("storage-access-block-btn")
+            .find::<Button<UiMessage>>("storage-access-block-btn")
             .unwrap();
         let rows = chrome.tree.children(list_id).to_vec();
         let row0_children = chrome.tree.children(rows[0]).to_vec();
@@ -974,5 +821,34 @@ mod tests {
             matches!(op, PaintOp::DrawRRect { flags, .. } if flags.color == dark_bg)
         }));
         assert_eq!(chrome.tree.stale_views(), []);
+    }
+
+    #[test]
+    fn a_toggle_is_as_wide_as_what_it_says() {
+        let mut tree = ViewTree::<BrowserUi>::new(BrowserTheme::light(), TextContexts::new(true));
+        let toggles = ["No", "Allowed in every place there is"].map(|label| {
+            Element::new::<EntryToggleButton>(EntryToggleProps {
+                embedded_site: String::new(),
+                allowed: true,
+                label: label.to_owned(),
+            })
+            .key(label)
+            .style(Style {
+                flex_shrink: 0.0,
+                ..Style::default()
+            })
+        });
+        tree.describe(Element::container().children(toggles));
+        tree.set_size(SizeF::new(800.0, 600.0));
+        tree.layout();
+        let widths = tree.find_all::<EntryToggleButton>().into_iter().map(|id| {
+            let label = tree.get(id).unwrap().label().to_owned();
+            (label, tree.absolute_bounds(id).unwrap().width)
+        });
+        let widths: Vec<_> = widths.collect();
+        // One of a short word isn't harder to hit.
+        assert_eq!(widths[0].1, TOGGLE_MIN_WIDTH);
+        let text = tree.text().label(&widths[1].0, TOGGLE_FONT_SIZE).width();
+        assert_eq!(widths[1].1, text.ceil() + 2.0 * TOGGLE_PADDING);
     }
 }

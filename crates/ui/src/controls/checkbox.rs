@@ -48,6 +48,10 @@ pub struct CheckboxProps {
 }
 
 impl Checkbox {
+    pub fn text(&self) -> &str {
+        &self.props.text
+    }
+
     pub fn is_checked(&self) -> bool {
         self.checked
     }

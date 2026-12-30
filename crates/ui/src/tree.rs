@@ -304,6 +304,19 @@ impl<A: App> ViewTree<A> {
     /// A new theme: everything is painted again.
     pub fn set_theme(&mut self, theme: A::Theme) {
         self.shared.theme = theme;
+        self.start_over();
+    }
+
+    /// Text is in `language` from now on ([`TextContexts::set_language`]):
+    /// everything is measured and painted again. Lines a view has kept are as
+    /// they were until their text changes.
+    pub fn set_language(&mut self, language: &str) {
+        self.shared.text.set_language(language);
+        self.start_over();
+    }
+
+    /// Every view is measured and painted again.
+    fn start_over(&mut self) {
         for slot in &mut self.slots {
             if let Some(node) = &mut slot.node {
                 node.needs_paint = true;

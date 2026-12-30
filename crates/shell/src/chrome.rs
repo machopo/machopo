@@ -8,6 +8,7 @@
 
 use base::numerics::{clamp_round, saturated_cast};
 use gfx::{PointF, Rect, RectF, SizeF};
+use l10n::UiStrings;
 use protocol::TabId;
 use ui::taffy::prelude::{fr, length, line, minmax, percent};
 use ui::taffy::{
@@ -189,7 +190,11 @@ impl Default for UiState {
 
 /// The browser UI as it is now: the tab strip, then the toolbar's row of
 /// back, forward and reload and the address field, as wide as the window.
-pub fn horizontal(state: &UiState, theme: &BrowserTheme) -> Element<BrowserUi> {
+pub fn horizontal(
+    state: &UiState,
+    theme: &BrowserTheme,
+    strings: &mut UiStrings,
+) -> Element<BrowserUi> {
     let button_size = theme.size(SizeToken::ToolbarButton);
     let button = |button: Button, name, enabled| {
         Element::new::<NavButton>(NavButtonProps { button, enabled })
@@ -246,18 +251,22 @@ pub fn horizontal(state: &UiState, theme: &BrowserTheme) -> Element<BrowserUi> {
                 .child(omnibox_element(state, theme, field_style(theme))),
         )
         .children(first_web_view(state, None))
-        .children(bubble(state))
+        .children(bubble(state, strings))
         .children(
             state
                 .fullscreen_bubble
-                .then(|| fullscreen_bubble::describe_bubble(state.width)),
+                .then(|| fullscreen_bubble::describe_bubble(state.width, strings)),
         )
 }
 
 /// The UI laid out down a sidebar on the left: back, forward and reload,
 /// the address field, a new tab row and a row for each tab; its edge, which
 /// drags; the page right of it.
-pub fn sidebar(state: &UiState, theme: &BrowserTheme) -> Element<BrowserUi> {
+pub fn sidebar(
+    state: &UiState,
+    theme: &BrowserTheme,
+    strings: &mut UiStrings,
+) -> Element<BrowserUi> {
     let padding = theme.size(SizeToken::SidebarPadding);
     let button_size = theme.size(SizeToken::ToolbarButton);
     let fixed = |width, height| Style {
@@ -346,10 +355,14 @@ pub fn sidebar(state: &UiState, theme: &BrowserTheme) -> Element<BrowserUi> {
             length(theme.size(SizeToken::FieldHeight)),
         ),
     ))
-    .child(Element::new::<NewTabRow>(()).name("new-tab").style(fixed(
-        ui::taffy::Dimension::auto(),
-        ui::taffy::Dimension::auto(),
-    )))
+    .child(
+        Element::new::<NewTabRow>(strings.new_tab())
+            .name("new-tab")
+            .style(fixed(
+                ui::taffy::Dimension::auto(),
+                ui::taffy::Dimension::auto(),
+            )),
+    )
     // The rows scroll under the buttons, the field and New
     // Tab, which stay.
     .child(
@@ -415,26 +428,28 @@ pub fn sidebar(state: &UiState, theme: &BrowserTheme) -> Element<BrowserUi> {
         })
         .child(page)
         .child(panel)
-        .children(bubble(state))
+        .children(bubble(state, strings))
         .children(
             state
                 .fullscreen_bubble
-                .then(|| fullscreen_bubble::describe_bubble(state.width)),
+                .then(|| fullscreen_bubble::describe_bubble(state.width, strings)),
         )
 }
 
 /// The bubble open under the address field, if one is.
-fn bubble(state: &UiState) -> Option<Element<BrowserUi>> {
-    let popup = state.popup_bubble.as_ref();
-    let storage_access = state.storage_access_bubble.as_ref();
-    let external_protocol = state.external_protocol_bubble.as_ref();
-    popup
-        .map(popup_bubble::describe_bubble)
-        .or_else(|| storage_access.map(storage_access_bubble::describe_bubble))
-        .or_else(|| {
-            let bubble = external_protocol?;
-            Some(external_protocol_bubble::describe_bubble(bubble, state.mac))
-        })
+fn bubble(state: &UiState, strings: &mut UiStrings) -> Option<Element<BrowserUi>> {
+    if let Some(bubble) = &state.popup_bubble {
+        Some(popup_bubble::describe_bubble(bubble, strings))
+    } else if let Some(bubble) = &state.storage_access_bubble {
+        let mac = state.mac;
+        Some(storage_access_bubble::describe_bubble(bubble, mac, strings))
+    } else {
+        let bubble = state.external_protocol_bubble.as_ref()?;
+        let mac = state.mac;
+        Some(external_protocol_bubble::describe_bubble(
+            bubble, mac, strings,
+        ))
+    }
 }
 
 /// The address field, in both layouts: the URL pill, with
@@ -515,10 +530,14 @@ fn omnibox_element(state: &UiState, theme: &BrowserTheme, mut style: Style) -> E
 }
 
 /// The UI as `state` says it is laid out.
-pub fn describe(state: &UiState, theme: &BrowserTheme) -> Element<BrowserUi> {
+pub fn describe(
+    state: &UiState,
+    theme: &BrowserTheme,
+    strings: &mut UiStrings,
+) -> Element<BrowserUi> {
     match state.layout {
-        UiLayout::Horizontal => horizontal(state, theme),
-        UiLayout::Sidebar => sidebar(state, theme),
+        UiLayout::Horizontal => horizontal(state, theme, strings),
+        UiLayout::Sidebar => sidebar(state, theme, strings),
     }
 }
 
@@ -696,7 +715,7 @@ pub enum UiStack {
 
 /// A layout of the browser's own: the UI for a state, instead of the one
 /// its `layout` names (tests that show two web views lay them out so).
-pub type CustomLayout = Box<dyn Fn(&UiState, &BrowserTheme) -> Element<BrowserUi>>;
+pub type CustomLayout = Box<dyn Fn(&UiState, &BrowserTheme, &mut UiStrings) -> Element<BrowserUi>>;
 
 /// The tree and the views the browser view talks to.
 pub struct Chrome {
@@ -712,16 +731,20 @@ pub struct Chrome {
     pub tab_list: Option<ViewId<ScrollView>>,
     /// What the UI was last described from.
     state: UiState,
+    /// What it says, in the UI's language.
+    strings: UiStrings,
     custom: Option<CustomLayout>,
 }
 
 impl Chrome {
-    /// `test_fonts`: Lato for every family, as the renderer's test fonts.
+    /// In English, until [`Self::set_application_locale`]. `test_fonts`: Lato
+    /// for every family, as the renderer's test fonts.
     pub fn new(test_fonts: bool, clipboard: Box<dyn Clipboard>) -> Self {
         let mut tree = ViewTree::new(BrowserTheme::light(), TextContexts::new(test_fonts));
         tree.set_clipboard(clipboard);
         let state = UiState::default();
-        tree.describe(describe(&state, tree.theme()));
+        let mut strings = UiStrings::new(&l10n::ENGLISH);
+        tree.describe(describe(&state, tree.theme(), &mut strings));
         let mut chrome = Self {
             tab_strip: None,
             toolbar: None,
@@ -734,6 +757,7 @@ impl Chrome {
             omnibox: found(&tree, "omnibox"),
             tree,
             state,
+            strings,
             custom: None,
         };
         chrome.find_views();
@@ -776,6 +800,27 @@ impl Chrome {
 
     pub fn color_mode(&self) -> ColorMode {
         self.tree.theme().mode()
+    }
+
+    /// Says all of it again in the language of `locale`, or English, in that
+    /// language's fonts. Best before anything is shown: a tab's title drawn
+    /// already may stay in the fonts it was in.
+    pub fn set_application_locale(&mut self, locale: &l10n::Locale) {
+        self.strings = UiStrings::new(locale);
+        self.tree.set_language(&locale.to_string());
+        let state = self.state.clone();
+        self.describe(&state);
+    }
+
+    /// What the browser says itself, in the UI's language, for what is
+    /// described outside of it.
+    pub fn strings(&mut self) -> &mut UiStrings {
+        &mut self.strings
+    }
+
+    /// That, and what it is laid out with, for what is drawn beside the tree.
+    pub fn text_and_strings(&mut self) -> (&mut TextContexts, &mut UiStrings) {
+        (self.tree.text(), &mut self.strings)
     }
 
     /// Lays the UI out with `layout` from now on, instead of as the state
@@ -843,8 +888,8 @@ impl Chrome {
     fn describe(&mut self, state: &UiState) {
         self.tree.set_size(SizeF::new(state.width, state.height));
         let element = match &self.custom {
-            Some(layout) => layout(state, self.tree.theme()),
-            None => describe(state, self.tree.theme()),
+            Some(layout) => layout(state, self.tree.theme(), &mut self.strings),
+            None => describe(state, self.tree.theme(), &mut self.strings),
         };
         self.tree.describe(element);
         self.find_views();
@@ -1653,7 +1698,8 @@ mod made_from_props_tests {
             height: 300.0,
             ..UiState::default()
         };
-        tree.describe(horizontal(&state, tree.theme()));
+        let mut strings = UiStrings::new(&l10n::ENGLISH);
+        tree.describe(horizontal(&state, tree.theme(), &mut strings));
         for name in ["back", "forward", "reload"] {
             let button: ViewId<NavButton> = found(&tree, name);
             assert!(tree.get(button).unwrap().is_enabled(), "{name}");
@@ -1918,6 +1964,42 @@ mod sidebar_tests {
             [UiMessage::Command(Command::NewTab)]
         );
         chrome.tree.paint();
+    }
+
+    #[test]
+    fn another_language_is_said_at_once() {
+        let mut chrome = chrome(state());
+        // The glyphs of every layer: the sidebar is one, its tabs' list too.
+        let said = |chrome: &mut Chrome| {
+            let frame = chrome.tree.paint()?;
+            let layers = frame.layers.iter();
+            let ops = layers.flat_map(|layer| layer.display_list.ops());
+            let glyphs = ops.filter_map(|op| match op {
+                compositor_paint::PaintOp::DrawGlyphs { glyphs, .. } => Some(glyphs.to_vec()),
+                _ => None,
+            });
+            Some(glyphs.collect::<Vec<_>>())
+        };
+        // English already.
+        chrome.set_application_locale(&l10n::ENGLISH);
+        let english = said(&mut chrome).unwrap();
+        assert_eq!(said(&mut chrome), None);
+        chrome.set_application_locale(&"zh-TW".parse().unwrap());
+        let chinese = said(&mut chrome).unwrap();
+        // And still is as the state changes.
+        chrome.update(UiState {
+            active: 0,
+            ..state()
+        });
+        chrome.tree.paint();
+        chrome.update(state());
+        assert_eq!(said(&mut chrome).unwrap(), chinese);
+        chrome.set_application_locale(&l10n::ENGLISH);
+        assert_eq!(said(&mut chrome).unwrap(), english);
+        assert_ne!(english, chinese);
+        let mut fresh = Chrome::new(true, Box::new(NoClipboard));
+        fresh.update(state());
+        assert_eq!(said(&mut fresh).unwrap(), english);
     }
 
     #[test]

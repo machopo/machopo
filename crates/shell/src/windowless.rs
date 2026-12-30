@@ -178,7 +178,7 @@ fn browser_options(
 /// Runs `scenario` in a new window, which is closed after.
 pub fn run(scenario: &Scenario, context: &Context, options: &Options) -> Result<(), Failure> {
     let failure = |message: String| Failure { line: 0, message };
-    let window = scenario.window;
+    let window = &scenario.window;
     let options = Options {
         width: window.size.map_or(options.width, |(width, _)| width),
         height: window.size.map_or(options.height, |(_, height)| height),
@@ -189,7 +189,7 @@ pub fn run(scenario: &Scenario, context: &Context, options: &Options) -> Result<
     let size = physical(options.width, options.height, options.scale);
     let (host_tx, host_rx) = unbounded();
     let (mut browser, ui_frame_sink) = start(
-        browser_options(&window, options.renderer_process),
+        browser_options(window, options.renderer_process),
         size,
         options.scale,
         options.gpu_process,
@@ -200,6 +200,9 @@ pub fn run(scenario: &Scenario, context: &Context, options: &Options) -> Result<
     )
     .map_err(failure)?;
     browser.view_mut().set_mac(context.mac);
+    if let Some(lang) = &scenario.window.lang {
+        browser.view_mut().set_application_locale(lang);
+    }
 
     // The scenario's runner is the session's client, in this process.
     let (outbox, messages) = unbounded::<Message>();

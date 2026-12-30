@@ -8,9 +8,10 @@
 use browser::ExternalProtocolPermission;
 use compositor_paint::{DisplayItemList, PaintFlags, PaintOp};
 use gfx::{PointF, SizeF};
+use l10n::{OpenApplicationAllowed, UiStrings};
 use ui::taffy::prelude::length;
 use ui::taffy::{AlignItems, FlexDirection, Overflow, Point, Size, Style};
-use ui::{Button, ButtonProps, Element, Paragraph, ParagraphProps, ScrollView};
+use ui::{Button, ButtonProps, ControlColor, Element, ScrollView};
 
 use crate::bubble::{self, CardPlace, Indicator};
 use crate::chrome::{BrowserUi, UiMessage};
@@ -67,27 +68,20 @@ pub struct ExternalProtocolBubbleState {
 
 /// `state`'s views, to mount as a child of `Chrome`'s root. `mac`: keys as on
 /// macOS.
-pub fn describe_bubble(state: &ExternalProtocolBubbleState, mac: bool) -> Element<BrowserUi> {
+pub fn describe_bubble(
+    state: &ExternalProtocolBubbleState,
+    mac: bool,
+    strings: &mut UiStrings,
+) -> Element<BrowserUi> {
     let rows = state.permissions.iter().map(|permission| {
         let origin = permission.origin.ascii_serialization();
-        let scheme = &permission.scheme;
-        let text = Element::new::<Paragraph>(ParagraphProps {
-            text: format!("{origin} can open {scheme}: links"),
-            font_size: TEXT_FONT_SIZE,
-            bold: false,
-        })
-        .style(Style {
-            flex_grow: 1.0,
-            flex_shrink: 1.0,
-            flex_basis: length(0.0),
-            min_size: Size {
-                width: length(0.0),
-                height: length(0.0),
-            },
-            ..Style::default()
+        let text = strings.open_application_allowed(OpenApplicationAllowed {
+            origin: &origin,
+            scheme: &permission.scheme,
         });
+        let text = bubble::text(text, TEXT_FONT_SIZE, ControlColor::Text);
         let remove = Element::new::<Button<UiMessage>>(ButtonProps {
-            text: "Remove".to_owned(),
+            text: strings.remove(),
             prominent: false,
             mac,
             on_press: UiMessage::DisallowExternalProtocol(permission.clone()),
@@ -107,7 +101,7 @@ pub fn describe_bubble(state: &ExternalProtocolBubbleState, mac: bool) -> Elemen
                 },
                 ..Style::default()
             })
-            .child(text)
+            .child(text.style(bubble::rest_of_row()))
             .child(remove)
     });
     let list = Element::new::<ScrollView>(())
@@ -131,7 +125,7 @@ pub fn describe_bubble(state: &ExternalProtocolBubbleState, mac: bool) -> Elemen
         })
         .children(rows);
     let content = bubble::content(
-        "Opened in other apps without asking",
+        strings.open_application_title(),
         "external-protocol-bubble-close",
         UiMessage::CloseExternalProtocolBubble,
     )
@@ -142,7 +136,9 @@ pub fn describe_bubble(state: &ExternalProtocolBubbleState, mac: bool) -> Elemen
 #[cfg(test)]
 mod tests {
     use gfx::RectF;
-    use ui::{Clipboard, CloseButton, Modifiers, PointerButton, PointerEvent, View, ViewId};
+    use ui::{
+        Clipboard, CloseButton, Modifiers, Paragraph, PointerButton, PointerEvent, View, ViewId,
+    };
 
     use super::*;
     use crate::bubble::CARD_WIDTH;
@@ -267,8 +263,9 @@ mod tests {
         assert_eq!(
             of(two()),
             [
-                "https://a.example can open slack: links",
-                "https://b.example:8443 can open zoom: links",
+                "Opened in other apps without asking",
+                "\u{2068}https://a.example\u{2069} can open \u{2068}slack\u{2069}: links",
+                "\u{2068}https://b.example:8443\u{2069} can open \u{2068}zoom\u{2069}: links",
             ]
         );
     }
@@ -309,7 +306,8 @@ mod tests {
         let chrome = chrome(open(permissions));
         let card = chrome.external_protocol_bubble_card_rect().unwrap();
         assert_eq!(card.height, 220.0);
-        let texts = bounds::<Paragraph>(&chrome);
+        // Below the title.
+        let texts = &bounds::<Paragraph>(&chrome)[1..];
         assert!(texts[0].height > texts[1].height, "{texts:?}");
         let buttons = bounds::<Button<UiMessage>>(&chrome);
         for (text, button) in texts.iter().zip(&buttons) {

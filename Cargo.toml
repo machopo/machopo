@@ -350,6 +350,8 @@ icu_normalizer = { version = "2.4", features = ["compiled_data"] }
 # `l10n` uses it, and takes a new version on purpose.
 message-format = { version = "=0.2.0", default-features = false, features = ["std"] }
 message-format-resource-toml = "=0.2.0"
+# The languages the user reads, from the system.
+sys-locale = "0.3.2"
 # System font enumeration and matching (`text`, unmodified crates.io release).
 fontique = "0.14"
 # OpenType shaping (`text`, pure Rust HarfBuzz port on `read-fonts`).
