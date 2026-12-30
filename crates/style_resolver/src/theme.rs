@@ -5,7 +5,7 @@
 //! or border draws it as CSS does.
 
 use computed_style::{
-    Appearance, ComputedStyle, EffectiveAppearance, ItemAlignment, LengthPercentage,
+    Appearance, ComputedStyle, EffectiveAppearance, ItemAlignment, ItemPosition, LengthPercentage,
     LengthPercentageOrAuto, Size,
 };
 
@@ -99,11 +99,11 @@ pub(crate) fn adjust_menu_list_inner(style: &mut ComputedStyle, select: &Compute
         surround.padding.top = LengthPercentage::Px(1.0);
         surround.padding.bottom = LengthPercentage::Px(1.0);
     }
-    if select.flex.align_items == ItemAlignment::Center {
+    if select.flex.align_items.position == ItemPosition::Center {
         let surround = style.surround_mut();
         surround.margin.top = LengthPercentageOrAuto::Auto;
         surround.margin.bottom = LengthPercentageOrAuto::Auto;
-        style.flex_mut().align_self = Some(ItemAlignment::Start);
+        style.flex_mut().align_self = Some(ItemAlignment::at(ItemPosition::Start));
     }
 }
 

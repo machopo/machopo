@@ -17,7 +17,7 @@
 //!
 //! What it reads of the DOM is a `ControlElement`'s.
 
-use computed_style::{ComputedStyle, EffectiveAppearance, ItemAlignment, LineHeight};
+use computed_style::{ComputedStyle, EffectiveAppearance, ItemPosition, LineHeight};
 use dom::{Cx, NameId, NodeRef, ShadowRootMode, names};
 use gfx::SizeF;
 
@@ -257,7 +257,7 @@ impl Control {
                     ascent: metrics.ascent.round(),
                     line_height,
                     padding: block,
-                    centered: style.flex.align_items == ItemAlignment::Center,
+                    centered: style.flex.align_items.position == ItemPosition::Center,
                 },
                 SizeF::new(widest.ceil() + inline, line_height + 2.0 * block),
             )

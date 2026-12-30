@@ -440,6 +440,7 @@ pub const fn style_group(id: LonghandId) -> StyleGroupMask {
         | GridColumnStart
         | GridColumnEnd
         | Resize
+        | TouchAction
         | ScrollBehavior
         | OverflowAnchor
         | BorderImageSource
@@ -475,6 +476,7 @@ pub const fn style_group(id: LonghandId) -> StyleGroupMask {
         | WebkitUserModify
         | Hyphens
         | ForcedColorAdjust
+        | PrintColorAdjust
         | ColorScheme
         | WebkitTapHighlightColor
         | CaretColor
@@ -917,6 +919,8 @@ discrete!(
     computed_style::UserModify,
     computed_style::Hyphens,
     computed_style::ForcedColorAdjust,
+    computed_style::PrintColorAdjust,
+    computed_style::TouchAction,
     computed_style::ColorScheme,
     computed_style::TextRendering,
     computed_style::FontSmoothing,
@@ -2870,6 +2874,7 @@ fn visit(id: LonghandId, from: &ComputedStyle, to: &ComputedStyle, op: Op<'_>) -
         WebkitUserModify => field!(rare_inherited.user_modify),
         Hyphens => field!(rare_inherited.hyphens),
         ForcedColorAdjust => field!(rare_inherited.forced_color_adjust),
+        PrintColorAdjust => field!(rare_inherited.print_color_adjust),
         ColorScheme => field!(rare_inherited.color_scheme),
         WebkitTapHighlightColor => field!(rare_inherited.tap_highlight_color),
         CaretColor => field!(rare_inherited.caret_color),
@@ -2880,6 +2885,7 @@ fn visit(id: LonghandId, from: &ComputedStyle, to: &ComputedStyle, op: Op<'_>) -
         ScrollBehavior => field!(rare.scroll_behavior),
         OverflowAnchor => field!(rare.overflow_anchor),
         WillChange => field!(rare.will_change),
+        TouchAction => field!(rare.touch_action),
         Cursor => field!(rare_inherited.cursor),
         BorderImageSource => field!(rare.border_image.source),
         BorderImageSlice => field!(rare.border_image.slice),

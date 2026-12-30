@@ -1161,63 +1161,177 @@ pub enum FlexWrap {
     WrapReverse,
 }
 
-/// `justify-content` / `align-content` (css-align 3): how the free space
-/// between and around items or lines is shared. `left` / `right` and the
-/// `safe` / `unsafe` and baseline values are not supported.
+/// css-align 3 § 4.4, "Overflow Alignment": where something goes that is
+/// larger than what it is aligned in (Blink's `OverflowAlignment`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ContentAlignment {
+pub enum OverflowAlignment {
+    /// Neither is given: `unsafe`, but an out-of-flow box is moved to
+    /// overflow as little as it can.
+    Default,
+    /// Where it is aligned, though that loses its start.
+    Unsafe,
+    /// At the start.
+    Safe,
+}
+
+/// `justify-content` / `align-content` (css-align 3): how the free space
+/// between and around items or lines is shared (Blink's
+/// `StyleContentAlignmentData`). The baseline values are not supported.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ContentAlignment {
+    pub position: ContentPosition,
+    /// `Default` for `normal` and the distributed values.
+    pub overflow: OverflowAlignment,
+}
+
+impl ContentAlignment {
+    pub const NORMAL: Self = Self {
+        position: ContentPosition::Normal,
+        overflow: OverflowAlignment::Default,
+    };
+
+    /// The computed value: `flex-start` and `flex-end` are legacy names of
+    /// `flow-start` and `flow-end`.
+    pub fn computed(self) -> Self {
+        let position = match self.position {
+            ContentPosition::FlexStart => ContentPosition::FlowStart,
+            ContentPosition::FlexEnd => ContentPosition::FlowEnd,
+            position => position,
+        };
+        Self { position, ..self }
+    }
+}
+
+/// [`ContentAlignment`]'s position or distribution.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ContentPosition {
     /// What the layout mode does by default: `flex-start` for
     /// `justify-content`, `stretch` for `align-content` in flex.
     Normal,
     Start,
     End,
+    /// As declared only: `FlowStart` and `FlowEnd` in a computed style.
     FlexStart,
     FlexEnd,
+    /// The start and end of the way a flex container lays its items or
+    /// lines out; elsewhere `Start` and `End`.
+    FlowStart,
+    FlowEnd,
     Center,
+    /// `justify-content` only: `start` if the axis isn't the inline one.
+    Left,
+    Right,
     Stretch,
     SpaceBetween,
     SpaceAround,
     SpaceEvenly,
 }
 
-/// `align-items` / `align-self` (css-align 3): where an item goes in the
-/// cross axis. `self-start` and `self-end` compute to `start` and `end`,
-/// the same with no writing modes; `last baseline` is not supported.
+/// `align-items` / `align-self` and `justify-items` / `justify-self`
+/// (css-align 3): where an item goes in the cross axis, or its grid area
+/// (Blink's `StyleSelfAlignmentData`). `last baseline` is not supported.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ItemAlignment {
+pub struct ItemAlignment {
+    pub position: ItemPosition,
+    /// `Default` for `normal`, `stretch` and `baseline`.
+    pub overflow: OverflowAlignment,
+}
+
+impl ItemAlignment {
+    pub const NORMAL: Self = Self::at(ItemPosition::Normal);
+
+    /// At `position`, without `safe` or `unsafe`.
+    pub const fn at(position: ItemPosition) -> Self {
+        Self {
+            position,
+            overflow: OverflowAlignment::Default,
+        }
+    }
+
+    /// The computed value: `flex-start` and `flex-end` are legacy names of
+    /// `flow-start` and `flow-end`.
+    pub fn computed(self) -> Self {
+        let position = match self.position {
+            ItemPosition::FlexStart => ItemPosition::FlowStart,
+            ItemPosition::FlexEnd => ItemPosition::FlowEnd,
+            position => position,
+        };
+        Self { position, ..self }
+    }
+}
+
+/// [`ItemAlignment`]'s position.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ItemPosition {
     /// `stretch` for flex items.
     Normal,
     Stretch,
     Start,
     End,
-    /// `self-start` / `self-end`: the item's own start and end, the same
-    /// as `start` and `end` while every box is horizontal and
-    /// left-to-right.
+    /// `self-start` / `self-end`: the start and end in the item's own
+    /// direction.
     SelfStart,
     SelfEnd,
+    /// As declared only: `FlowStart` and `FlowEnd` in a computed style.
     FlexStart,
     FlexEnd,
+    /// The start and end of the way a flex container lays its lines out;
+    /// elsewhere `Start` and `End`.
+    FlowStart,
+    FlowEnd,
     Center,
+    /// `justify-items` and `justify-self` only.
+    Left,
+    Right,
     Baseline,
 }
 
-/// `float` (CSS 2 § 9.5.1; `inline-start` and `inline-end` aren't
-/// supported).
+/// `float` (CSS 2 § 9.5.1; css-logical 1 § 2.2).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Float {
     None,
     Left,
     Right,
+    /// The start and end in the containing block's direction, not the
+    /// element's own ([`physical`](Self::physical)).
+    InlineStart,
+    InlineEnd,
 }
 
-/// `clear` (CSS 2 § 9.5.2; `inline-start` and `inline-end` aren't
-/// supported).
+impl Float {
+    /// `Left`, `Right` or `None` in a containing block with `direction`
+    /// (Blink's `ComputedStyle::Floating(cb_style)`).
+    pub fn physical(self, direction: Direction) -> Self {
+        match (self, direction) {
+            (Self::InlineStart, Direction::Ltr) | (Self::InlineEnd, Direction::Rtl) => Self::Left,
+            (Self::InlineEnd, Direction::Ltr) | (Self::InlineStart, Direction::Rtl) => Self::Right,
+            (physical, _) => physical,
+        }
+    }
+}
+
+/// `clear` (CSS 2 § 9.5.2; css-logical 1 § 2.2).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Clear {
     None,
     Left,
     Right,
     Both,
+    /// As [`Float`]'s.
+    InlineStart,
+    InlineEnd,
+}
+
+impl Clear {
+    /// `Left`, `Right`, `Both` or `None` in a containing block with
+    /// `direction` (Blink's `ComputedStyle::Clear(cb_style)`).
+    pub fn physical(self, direction: Direction) -> Self {
+        match (self, direction) {
+            (Self::InlineStart, Direction::Ltr) | (Self::InlineEnd, Direction::Rtl) => Self::Left,
+            (Self::InlineEnd, Direction::Ltr) | (Self::InlineStart, Direction::Rtl) => Self::Right,
+            (physical, _) => physical,
+        }
+    }
 }
 
 /// `position` (css-position 3), the values laid out so far.
@@ -3124,6 +3238,55 @@ pub enum ForcedColorAdjust {
     PreserveParentColor,
 }
 
+/// `print-color-adjust` (inherited; css-color-adjust 1). machopo doesn't
+/// print: parsed only.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PrintColorAdjust {
+    Economy,
+    Exact,
+}
+
+/// `touch-action` (Pointer Events 3 § 8). machopo has no touch input: parsed
+/// only.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TouchAction {
+    Auto,
+    None,
+    Manipulation,
+    /// At least one of the three.
+    Pan {
+        x: Option<TouchPan>,
+        y: Option<TouchPan>,
+        pinch_zoom: bool,
+    },
+}
+
+impl TouchAction {
+    /// The computed value: `pan-x pan-y pinch-zoom` is all that
+    /// `manipulation` allows, and is written so.
+    pub fn computed(self) -> Self {
+        match self {
+            Self::Pan {
+                x: Some(TouchPan::Both),
+                y: Some(TouchPan::Both),
+                pinch_zoom: true,
+            } => Self::Manipulation,
+            value => value,
+        }
+    }
+}
+
+/// The ways along an axis that `touch-action` lets a pan start.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TouchPan {
+    /// `pan-x`, `pan-y`.
+    Both,
+    /// `pan-left`, `pan-up`.
+    Start,
+    /// `pan-right`, `pan-down`.
+    End,
+}
+
 /// Resolved color scheme for evaluating `light-dark()` and system colors
 /// (Blink's `mojom::ColorScheme`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -3728,13 +3891,13 @@ impl FlexData {
             flex_shrink: 1.0,
             flex_basis: FlexBasis::Size(Size::Auto),
             order: 0,
-            justify_content: ContentAlignment::Normal,
-            align_content: ContentAlignment::Normal,
-            align_items: ItemAlignment::Normal,
+            justify_content: ContentAlignment::NORMAL,
+            align_content: ContentAlignment::NORMAL,
+            align_items: ItemAlignment::NORMAL,
             align_self: None,
             row_gap: LengthPercentage::ZERO,
             column_gap: LengthPercentage::ZERO,
-            justify_items: ItemAlignment::Normal,
+            justify_items: ItemAlignment::NORMAL,
             justify_self: None,
         }
     }
@@ -3888,6 +4051,7 @@ pub struct RareNonInherited {
     pub perspective_origin: Position2D,
     /// `will-change`: `None` for `auto`, as nearly every style has it.
     pub will_change: Option<Arc<WillChange>>,
+    pub touch_action: TouchAction,
 }
 
 /// `ComputedStyle`'s font properties, in an `Arc` it shares with its parent
@@ -3975,6 +4139,7 @@ pub struct RareInherited {
     pub user_modify: UserModify,
     pub hyphens: Hyphens,
     pub forced_color_adjust: ForcedColorAdjust,
+    pub print_color_adjust: PrintColorAdjust,
     pub color_scheme: ColorScheme,
     pub tap_highlight_color: StyleColor,
     pub text_size_adjust: TextSizeAdjust,
@@ -4481,6 +4646,7 @@ impl ComputedStyle {
                 user_modify: UserModify::ReadOnly,
                 hyphens: Hyphens::Manual,
                 forced_color_adjust: ForcedColorAdjust::Auto,
+                print_color_adjust: PrintColorAdjust::Economy,
                 color_scheme: ColorScheme::Normal,
                 // Chrome's `LayoutTheme::TapHighlightColor`.
                 tap_highlight_color: StyleColor::Rgba(Color::rgba(0, 0, 0, 46)),
@@ -4562,6 +4728,7 @@ impl ComputedStyle {
                 perspective: None,
                 perspective_origin: Position2D::CENTER,
                 will_change: None,
+                touch_action: TouchAction::Auto,
             }),
         }
     }
@@ -4851,6 +5018,7 @@ impl ComputedStyle {
                         perspective: None,
                         perspective_origin: Position2D::CENTER,
                         will_change: None,
+                        touch_action: TouchAction::Auto,
                     }
                 })
             });

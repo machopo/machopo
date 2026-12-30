@@ -1693,6 +1693,7 @@ impl BoxTree {
                 // Its table sets its collapsed borders again.
                 b.collapsed_border = None;
                 b.style = style;
+                self.resolve_in_container(index);
                 self.mark_needs_layout(index);
                 // Its text and anonymous blocks inherit from it: they are
                 // made, and shaped, again. Even with none, as `white-space`
@@ -1873,6 +1874,7 @@ impl BoxTree {
                     webkit_box_item(&b.style, container, &mut b.taffy_style);
                 }
                 b.replaced = Some(replaced);
+                self.resolve_in_container(index);
                 self.mark_needs_layout(index);
                 return;
             }

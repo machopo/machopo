@@ -1,0 +1,684 @@
+# The mutants of stage 3 (`grid`, alignment, `float` and `clear`'s logical
+# values, `touch-action` and `print-color-adjust`), run by `python3
+# scripts/test.py mutate`. Each is tested with the tests of the crate that
+# notices it first.
+test = ["cargo", "test", "-q", "-p", "layout", "--test", "it", "--", "float::", "flex::", "grid::", "position::", "update::"]
+timeout = 600
+
+[[mutant]]
+name = "grid: dense before auto-flow is not kept"
+file = "crates/css/src/properties.rs"
+test = ["cargo", "test", "-q", "-p", "style_resolver", "--test", "it"]
+from = '''        Ok(before || dense(input))'''
+to = '''        Ok(dense(input))'''
+
+[[mutant]]
+name = "grid: dense after auto-flow is not taken"
+file = "crates/css/src/properties.rs"
+test = ["cargo", "test", "-q", "-p", "style_resolver", "--test", "it"]
+from = '''        Ok(before || dense(input))'''
+to = '''        Ok(before)'''
+
+[[mutant]]
+name = "grid: dense is taken twice"
+file = "crates/css/src/properties.rs"
+test = ["cargo", "test", "-q", "-p", "style_resolver", "--test", "it"]
+from = '''        Ok(before || dense(input))'''
+to = '''        Ok(dense(input) || before)'''
+
+[[mutant]]
+name = "grid: auto-flow is not needed after the rows"
+file = "crates/css/src/properties.rs"
+test = ["cargo", "test", "-q", "-p", "style_resolver", "--test", "it"]
+from = '''    let dense = auto_flow(input)?;'''
+to = '''    let dense = auto_flow(input).unwrap_or(false);'''
+
+[[mutant]]
+name = "grid: a row flow is never dense"
+file = "crates/css/src/properties.rs"
+test = ["cargo", "test", "-q", "-p", "style_resolver", "--test", "it"]
+from = '''                GridAutoFlow::RowDense
+            } else {'''
+to = '''                GridAutoFlow::Row
+            } else {'''
+
+[[mutant]]
+name = "grid: a column flow is never dense"
+file = "crates/css/src/properties.rs"
+test = ["cargo", "test", "-q", "-p", "style_resolver", "--test", "it"]
+from = '''            GridAutoFlow::ColumnDense
+        } else {'''
+to = '''            GridAutoFlow::Column
+        } else {'''
+
+[[mutant]]
+name = "grid: the added rows are columns"
+file = "crates/css/src/properties.rs"
+test = ["cargo", "test", "-q", "-p", "style_resolver", "--test", "it"]
+from = '''            Value::TrackSizes(rows),
+            Value::TrackSizes(auto()),'''
+to = '''            Value::TrackSizes(auto()),
+            Value::TrackSizes(rows),'''
+
+[[mutant]]
+name = "grid: the added columns are rows"
+file = "crates/css/src/properties.rs"
+test = ["cargo", "test", "-q", "-p", "style_resolver", "--test", "it"]
+from = '''        Value::TrackSizes(auto()),
+        Value::TrackSizes(columns),'''
+to = '''        Value::TrackSizes(columns),
+        Value::TrackSizes(auto()),'''
+
+[[mutant]]
+name = "grid: the template form flows in columns"
+file = "crates/css/src/properties.rs"
+test = ["cargo", "test", "-q", "-p", "style_resolver", "--test", "it"]
+from = '''            Value::GridAutoFlow(GridAutoFlow::Row),'''
+to = '''            Value::GridAutoFlow(GridAutoFlow::Column),'''
+
+[[mutant]]
+name = "grid: written as a template whatever the flow"
+file = "crates/css/src/serialize.rs"
+test = ["cargo", "test", "-q", "-p", "style_resolver", "--test", "it"]
+from = '''    if *flow == GridAutoFlow::Row && initial(auto_rows)'''
+to = '''    if initial(auto_rows)'''
+
+[[mutant]]
+name = "grid: written as a template with added rows"
+file = "crates/css/src/serialize.rs"
+test = ["cargo", "test", "-q", "-p", "style_resolver", "--test", "it"]
+from = '''GridAutoFlow::Row && initial(auto_rows) && initial(auto_columns)'''
+to = '''GridAutoFlow::Row && initial(auto_columns)'''
+
+[[mutant]]
+name = "grid: written as a template with added columns"
+file = "crates/css/src/serialize.rs"
+test = ["cargo", "test", "-q", "-p", "style_resolver", "--test", "it"]
+from = '''GridAutoFlow::Row && initial(auto_rows) && initial(auto_columns)'''
+to = '''GridAutoFlow::Row && initial(auto_rows)'''
+
+[[mutant]]
+name = "grid: written with a flow and areas"
+file = "crates/css/src/serialize.rs"
+test = ["cargo", "test", "-q", "-p", "style_resolver", "--test", "it"]
+from = '''    if areas.is_some() || !other'''
+to = '''    if !other'''
+
+[[mutant]]
+name = "grid: written with a flow and both tracks"
+file = "crates/css/src/serialize.rs"
+test = ["cargo", "test", "-q", "-p", "style_resolver", "--test", "it"]
+from = '''areas.is_some() || !other.tracks.is_empty() ||'''
+to = '''areas.is_some() ||'''
+
+[[mutant]]
+name = "grid: written with tracks added across the flow"
+file = "crates/css/src/serialize.rs"
+test = ["cargo", "test", "-q", "-p", "style_resolver", "--test", "it"]
+from = ''' || !initial(other_added) {'''
+to = ''' {'''
+
+[[mutant]]
+name = "grid: dense is not written"
+file = "crates/css/src/serialize.rs"
+test = ["cargo", "test", "-q", "-p", "style_resolver", "--test", "it"]
+from = '''    if dense {
+        flow.push_str(" dense");
+    }
+'''
+to = '''    let _ = dense;
+'''
+
+[[mutant]]
+name = "grid: auto tracks are written"
+file = "crates/css/src/serialize.rs"
+test = ["cargo", "test", "-q", "-p", "style_resolver", "--test", "it"]
+from = '''    if !initial(added) {'''
+to = '''    if !added.is_empty() {'''
+
+[[mutant]]
+name = "grid: a column flow is written first"
+file = "crates/css/src/serialize.rs"
+test = ["cargo", "test", "-q", "-p", "style_resolver", "--test", "it"]
+from = '''        format!("{tracks} / {flow}")'''
+to = '''        format!("{flow} / {tracks}")'''
+
+[[mutant]]
+name = "alignment: unsafe is safe"
+file = "crates/css/src/properties.rs"
+test = ["cargo", "test", "-q", "-p", "style_resolver", "--test", "it"]
+from = '''                    "unsafe" => OverflowAlignment::Unsafe,'''
+to = '''                    "unsafe" => OverflowAlignment::Safe,'''
+
+[[mutant]]
+name = "content alignment: safe space-between is taken"
+file = "crates/css/src/properties.rs"
+test = ["cargo", "test", "-q", "-p", "style_resolver", "--test", "it"]
+from = '''            "space-between" if alone => SpaceBetween,'''
+to = '''            "space-between" => SpaceBetween,'''
+
+[[mutant]]
+name = "content alignment: safe space-around is taken"
+file = "crates/css/src/properties.rs"
+test = ["cargo", "test", "-q", "-p", "style_resolver", "--test", "it"]
+from = '''            "space-around" if alone => SpaceAround,'''
+to = '''            "space-around" => SpaceAround,'''
+
+[[mutant]]
+name = "content alignment: safe space-evenly is taken"
+file = "crates/css/src/properties.rs"
+test = ["cargo", "test", "-q", "-p", "style_resolver", "--test", "it"]
+from = '''            "space-evenly" if alone => SpaceEvenly,'''
+to = '''            "space-evenly" => SpaceEvenly,'''
+
+[[mutant]]
+name = "content alignment: safe normal is taken"
+file = "crates/css/src/properties.rs"
+test = ["cargo", "test", "-q", "-p", "style_resolver", "--test", "it"]
+from = '''            "normal" if alone => Normal,
+            "stretch" if alone => Stretch,
+            "space-between"'''
+to = '''            "normal" => Normal,
+            "stretch" if alone => Stretch,
+            "space-between"'''
+
+[[mutant]]
+name = "content alignment: safe stretch is taken"
+file = "crates/css/src/properties.rs"
+test = ["cargo", "test", "-q", "-p", "style_resolver", "--test", "it"]
+from = '''            "stretch" if alone => Stretch,
+            "space-between"'''
+to = '''            "stretch" => Stretch,
+            "space-between"'''
+
+[[mutant]]
+name = "item alignment: safe normal is taken"
+file = "crates/css/src/properties.rs"
+test = ["cargo", "test", "-q", "-p", "style_resolver", "--test", "it"]
+from = '''            "normal" if alone => Normal,
+            "stretch" if alone => Stretch,
+            "baseline"'''
+to = '''            "normal" => Normal,
+            "stretch" if alone => Stretch,
+            "baseline"'''
+
+[[mutant]]
+name = "item alignment: safe stretch is taken"
+file = "crates/css/src/properties.rs"
+test = ["cargo", "test", "-q", "-p", "style_resolver", "--test", "it"]
+from = '''            "stretch" if alone => Stretch,
+            "baseline"'''
+to = '''            "stretch" => Stretch,
+            "baseline"'''
+
+[[mutant]]
+name = "item alignment: safe baseline is taken"
+file = "crates/css/src/properties.rs"
+test = ["cargo", "test", "-q", "-p", "style_resolver", "--test", "it"]
+from = '''            "baseline" if alone => Baseline,'''
+to = '''            "baseline" => Baseline,'''
+
+[[mutant]]
+name = "align-content: left and right are taken"
+file = "crates/css/src/properties.rs"
+test = ["cargo", "test", "-q", "-p", "style_resolver", "--test", "it"]
+from = '''parse_content_alignment(input, self == JustifyContent)?'''
+to = '''parse_content_alignment(input, true)?'''
+
+[[mutant]]
+name = "align-items: left and right are taken"
+file = "crates/css/src/properties.rs"
+test = ["cargo", "test", "-q", "-p", "style_resolver", "--test", "it"]
+from = '''parse_item_alignment(input, self == JustifyItems)?'''
+to = '''parse_item_alignment(input, true)?'''
+
+[[mutant]]
+name = "align-self: left and right are taken"
+file = "crates/css/src/properties.rs"
+test = ["cargo", "test", "-q", "-p", "style_resolver", "--test", "it"]
+from = '''parse_item_alignment(input, self == JustifySelf)?'''
+to = '''parse_item_alignment(input, true)?'''
+
+[[mutant]]
+name = "alignment: safe is not written"
+file = "crates/css/src/serialize.rs"
+test = ["cargo", "test", "-q", "-p", "style_resolver", "--test", "it"]
+from = '''        OverflowAlignment::Safe => "safe ",'''
+to = '''        OverflowAlignment::Safe => "",'''
+
+[[mutant]]
+name = "alignment: unsafe is not written"
+file = "crates/css/src/serialize.rs"
+test = ["cargo", "test", "-q", "-p", "style_resolver", "--test", "it"]
+from = '''        OverflowAlignment::Unsafe => "unsafe ",'''
+to = '''        OverflowAlignment::Unsafe => "",'''
+
+[[mutant]]
+name = "content alignment: flex-start computes to itself"
+file = "crates/computed_style/src/lib.rs"
+test = ["cargo", "test", "-q", "-p", "style", "--test", "it", "--", "computed::", "cascade::"]
+from = '''            ContentPosition::FlexStart => ContentPosition::FlowStart,
+'''
+to = ''
+
+[[mutant]]
+name = "content alignment: flex-end computes to itself"
+file = "crates/computed_style/src/lib.rs"
+test = ["cargo", "test", "-q", "-p", "style", "--test", "it", "--", "computed::", "cascade::"]
+from = '''            ContentPosition::FlexEnd => ContentPosition::FlowEnd,
+'''
+to = ''
+
+[[mutant]]
+name = "item alignment: flex-start computes to itself"
+file = "crates/computed_style/src/lib.rs"
+test = ["cargo", "test", "-q", "-p", "style", "--test", "it", "--", "computed::", "cascade::"]
+from = '''            ItemPosition::FlexStart => ItemPosition::FlowStart,
+'''
+to = ''
+
+[[mutant]]
+name = "item alignment: flex-end computes to itself"
+file = "crates/computed_style/src/lib.rs"
+test = ["cargo", "test", "-q", "-p", "style", "--test", "it", "--", "computed::", "cascade::"]
+from = '''            ItemPosition::FlexEnd => ItemPosition::FlowEnd,
+'''
+to = ''
+
+[[mutant]]
+name = "align-items: applied as declared"
+file = "crates/css/src/properties.rs"
+test = ["cargo", "test", "-q", "-p", "style", "--test", "it", "--", "computed::", "cascade::"]
+from = '''set_flex!(style, align_items, v.computed())'''
+to = '''set_flex!(style, align_items, v)'''
+
+[[mutant]]
+name = "justify-items: applied as declared"
+file = "crates/css/src/properties.rs"
+test = ["cargo", "test", "-q", "-p", "style", "--test", "it", "--", "computed::", "cascade::"]
+from = '''set_flex!(style, justify_items, v.computed())'''
+to = '''set_flex!(style, justify_items, v)'''
+
+[[mutant]]
+name = "align-content: applied as declared"
+file = "crates/css/src/properties.rs"
+test = ["cargo", "test", "-q", "-p", "style", "--test", "it", "--", "computed::", "cascade::"]
+from = '''set_flex!(style, align_content, v.computed())'''
+to = '''set_flex!(style, align_content, v)'''
+
+[[mutant]]
+name = "justify-content: applied as declared"
+file = "crates/css/src/properties.rs"
+test = ["cargo", "test", "-q", "-p", "style", "--test", "it", "--", "computed::", "cascade::"]
+from = '''set_flex!(style, justify_content, v.computed())'''
+to = '''set_flex!(style, justify_content, v)'''
+
+[[mutant]]
+name = "align-self: applied as declared"
+file = "crates/css/src/properties.rs"
+test = ["cargo", "test", "-q", "-p", "style", "--test", "it", "--", "computed::", "cascade::"]
+from = '''set_flex!(style, align_self, v.map(|v| v.computed()))'''
+to = '''set_flex!(style, align_self, v)'''
+
+[[mutant]]
+name = "justify-self: applied as declared"
+file = "crates/css/src/properties.rs"
+test = ["cargo", "test", "-q", "-p", "style", "--test", "it", "--", "computed::", "cascade::"]
+from = '''set_flex!(style, justify_self, v.map(|v| v.computed()))'''
+to = '''set_flex!(style, justify_self, v)'''
+
+[[mutant]]
+name = "float: inline-start is the end"
+file = "crates/css/src/properties.rs"
+test = ["cargo", "test", "-q", "-p", "style_resolver", "--test", "it"]
+from = '''"inline-start" => computed_style::Float::InlineStart,'''
+to = '''"inline-start" => computed_style::Float::InlineEnd,'''
+
+[[mutant]]
+name = "clear: inline-start is the end"
+file = "crates/css/src/properties.rs"
+test = ["cargo", "test", "-q", "-p", "style_resolver", "--test", "it"]
+from = '''"inline-start" => computed_style::Clear::InlineStart,'''
+to = '''"inline-start" => computed_style::Clear::InlineEnd,'''
+
+[[mutant]]
+name = "float: always as from left to right"
+file = "crates/computed_style/src/lib.rs"
+from = '''    /// (Blink's `ComputedStyle::Floating(cb_style)`).
+    pub fn physical(self, direction: Direction) -> Self {
+        match (self, direction) {'''
+to = '''    /// (Blink's `ComputedStyle::Floating(cb_style)`).
+    pub fn physical(self, _: Direction) -> Self {
+        match (self, Direction::Ltr) {'''
+
+[[mutant]]
+name = "clear: always as from left to right"
+file = "crates/computed_style/src/lib.rs"
+from = '''    /// `direction` (Blink's `ComputedStyle::Clear(cb_style)`).
+    pub fn physical(self, direction: Direction) -> Self {
+        match (self, direction) {'''
+to = '''    /// `direction` (Blink's `ComputedStyle::Clear(cb_style)`).
+    pub fn physical(self, _: Direction) -> Self {
+        match (self, Direction::Ltr) {'''
+
+[[mutant]]
+name = "float: by its own direction"
+file = "crates/layout/src/lib.rs"
+from = '''        let direction = container.rare_inherited.direction;'''
+to = '''        let direction = self.boxes[index].style.rare_inherited.direction;'''
+
+[[mutant]]
+name = "float: a table is not floated anew"
+file = "crates/layout/src/lib.rs"
+from = '''        for style in [Some(&mut b.taffy_style), b.block_item_style.as_deref_mut()]'''
+to = '''        for style in [Some(&mut b.taffy_style), None]'''
+
+[[mutant]]
+name = "clear: not resolved"
+file = "crates/layout/src/lib.rs"
+from = '''            style.float = float;
+            style.clear = clear;'''
+to = '''            style.float = float;
+            let _ = clear;'''
+
+[[mutant]]
+name = "float: not resolved in a line"
+file = "crates/layout/src/lib.rs"
+from = '''            self.boxes[usize::from(child)].parent = Some(index);
+            self.resolve_in_container(usize::from(child));'''
+to = '''            self.boxes[usize::from(child)].parent = Some(index);'''
+
+[[mutant]]
+name = "float: not resolved among blocks"
+file = "crates/layout/src/lib.rs"
+from = '''            b.webkit_box_item = webkit_box;
+            self.resolve_in_container(usize::from(child));'''
+to = '''            b.webkit_box_item = webkit_box;'''
+
+[[mutant]]
+name = "float: not resolved for a new style"
+file = "crates/layout/src/tree_builder.rs"
+from = '''                b.style = style;
+                self.resolve_in_container(index);'''
+to = '''                b.style = style;'''
+
+[[mutant]]
+name = "float: not resolved for an svg's new content"
+file = "crates/layout/src/tree_builder.rs"
+from = '''                b.replaced = Some(replaced);
+                self.resolve_in_container(index);'''
+to = '''                b.replaced = Some(replaced);'''
+
+[[mutant]]
+name = "justify-items: for an anonymous block too"
+file = "crates/layout/src/lib.rs"
+test = ["cargo", "test", "-q", "-p", "layout", "--test", "it", "--", "block::", "grid::"]
+from = '''(b.role == BoxRole::AnonymousBlock || b.inside_inline)'''
+to = '''b.inside_inline'''
+
+[[mutant]]
+name = "justify-items: for a block in an inline element too"
+file = "crates/layout/src/lib.rs"
+test = ["cargo", "test", "-q", "-p", "layout", "--test", "it", "--", "block::", "grid::"]
+from = '''(b.role == BoxRole::AnonymousBlock || b.inside_inline)'''
+to = '''b.role == BoxRole::AnonymousBlock'''
+
+[[mutant]]
+name = "justify-items: not for an anonymous grid item"
+file = "crates/layout/src/lib.rs"
+test = ["cargo", "test", "-q", "-p", "layout", "--test", "it", "--", "block::", "grid::"]
+from = '''        } else if !has_items && (b.role'''
+to = '''        } else if (b.role'''
+
+[[mutant]]
+name = "justify-self: not for a block in an inline element"
+file = "crates/layout/src/lib.rs"
+test = ["cargo", "test", "-q", "-p", "layout", "--test", "it", "--", "block::", "grid::"]
+from = '''        let justify_self = if b.style.flex.justify_self.is_some() {'''
+to = '''        let justify_self = if b.style.flex.justify_self.is_some() && !b.inside_inline {'''
+
+[[mutant]]
+name = "grid: an empty one is a leaf"
+file = "crates/layout/src/lib.rs"
+test = ["cargo", "test", "-q", "-p", "layout", "--test", "it", "--", "block::", "grid::"]
+from = '''        } else if children.is_empty() && taffy_style.display != taffy::Display::Grid {'''
+to = '''        } else if children.is_empty() {'''
+
+[[mutant]]
+name = "layout: no safety is unsafe"
+file = "crates/layout/src/lib.rs"
+from = '''        OverflowAlignment::Default => taffy::AlignmentSafety::Default,'''
+to = '''        OverflowAlignment::Default => taffy::AlignmentSafety::Unsafe,'''
+
+[[mutant]]
+name = "layout: unsafe is none"
+file = "crates/layout/src/lib.rs"
+from = '''        OverflowAlignment::Unsafe => taffy::AlignmentSafety::Unsafe,'''
+to = '''        OverflowAlignment::Unsafe => taffy::AlignmentSafety::Default,'''
+
+[[mutant]]
+name = "layout: safe is none"
+file = "crates/layout/src/lib.rs"
+from = '''        OverflowAlignment::Safe => taffy::AlignmentSafety::Safe,'''
+to = '''        OverflowAlignment::Safe => taffy::AlignmentSafety::Default,'''
+
+[[mutant]]
+name = "layout: a grid has a column axis"
+file = "crates/layout/src/lib.rs"
+from = '''    let column = matches!(style.display, Display::Flex | Display::InlineFlex)
+        && matches!('''
+to = '''    let column = true
+        && matches!('''
+
+[[mutant]]
+name = "layout: an inline flex container has no column axis"
+file = "crates/layout/src/lib.rs"
+from = '''    let column = matches!(style.display, Display::Flex | Display::InlineFlex)'''
+to = '''    let column = matches!(style.display, Display::Flex)'''
+
+[[mutant]]
+name = "layout: right is the end of a column"
+file = "crates/layout/src/lib.rs"
+from = '''            ContentPosition::Left | ContentPosition::Right if column => A::START,
+'''
+to = ''
+
+[[mutant]]
+name = "layout: a reversed column is a row"
+file = "crates/layout/src/lib.rs"
+from = '''            FlexDirection::Column | FlexDirection::ColumnReverse
+        );
+    let content_alignment'''
+to = '''            FlexDirection::Column
+        );
+    let content_alignment'''
+
+[[mutant]]
+name = "layout: justify-content left is the start"
+file = "crates/layout/src/lib.rs"
+from = '''            ContentPosition::Left if rtl => A::END,
+'''
+to = ''
+
+[[mutant]]
+name = "layout: justify-content right is the end"
+file = "crates/layout/src/lib.rs"
+from = '''            ContentPosition::Right if rtl => A::START,
+'''
+to = ''
+
+[[mutant]]
+name = "layout: content flow-start is start"
+file = "crates/layout/src/lib.rs"
+from = '''            ContentPosition::FlexStart | ContentPosition::FlowStart => A::FLEX_START,'''
+to = '''            ContentPosition::FlexStart | ContentPosition::FlowStart => A::START,'''
+
+[[mutant]]
+name = "layout: content flow-end is end"
+file = "crates/layout/src/lib.rs"
+from = '''            ContentPosition::FlexEnd | ContentPosition::FlowEnd => A::FLEX_END,'''
+to = '''            ContentPosition::FlexEnd | ContentPosition::FlowEnd => A::END,'''
+
+[[mutant]]
+name = "layout: item flow-start is start"
+file = "crates/layout/src/lib.rs"
+from = '''            ItemPosition::FlexStart | ItemPosition::FlowStart => A::FLEX_START,'''
+to = '''            ItemPosition::FlexStart | ItemPosition::FlowStart => A::START,'''
+
+[[mutant]]
+name = "layout: item flow-end is end"
+file = "crates/layout/src/lib.rs"
+from = '''            ItemPosition::FlexEnd | ItemPosition::FlowEnd => A::FLEX_END,'''
+to = '''            ItemPosition::FlexEnd | ItemPosition::FlowEnd => A::END,'''
+
+[[mutant]]
+name = "layout: self-start is start"
+file = "crates/layout/src/lib.rs"
+from = '''            ItemPosition::SelfStart => A::SELF_START,'''
+to = '''            ItemPosition::SelfStart => A::START,'''
+
+[[mutant]]
+name = "layout: self-end is end"
+file = "crates/layout/src/lib.rs"
+from = '''            ItemPosition::SelfEnd => A::SELF_END,'''
+to = '''            ItemPosition::SelfEnd => A::END,'''
+
+[[mutant]]
+name = "layout: item left is the start"
+file = "crates/layout/src/lib.rs"
+from = '''            ItemPosition::Left => {
+                if rtl {'''
+to = '''            ItemPosition::Left => {
+                if false {'''
+
+[[mutant]]
+name = "layout: item right is the end"
+file = "crates/layout/src/lib.rs"
+from = '''            ItemPosition::Right => {
+                if rtl {'''
+to = '''            ItemPosition::Right => {
+                if false {'''
+
+[[mutant]]
+name = "layout: justify-self's sides go by the container"
+file = "crates/layout/src/lib.rs"
+from = '''            taffy::AlignItems::SELF_START,
+            taffy::AlignItems::SELF_END,'''
+to = '''            taffy::AlignItems::START,
+            taffy::AlignItems::END,'''
+
+[[mutant]]
+name = "layout: justify-items' sides go by the items"
+file = "crates/layout/src/lib.rs"
+from = '''item_alignment(v, taffy::AlignItems::START, taffy::AlignItems::END)'''
+to = '''item_alignment(v, taffy::AlignItems::SELF_START, taffy::AlignItems::SELF_END)'''
+
+[[mutant]]
+name = "touch-action: pan-x is taken again"
+file = "crates/css/src/properties.rs"
+test = ["cargo", "test", "-q", "-p", "style_resolver", "--test", "it"]
+from = '''                "pan-x" if x.is_none() => x = Some(TouchPan::Both),'''
+to = '''                "pan-x" => x = Some(TouchPan::Both),'''
+
+[[mutant]]
+name = "touch-action: pan-left is taken again"
+file = "crates/css/src/properties.rs"
+test = ["cargo", "test", "-q", "-p", "style_resolver", "--test", "it"]
+from = '''                "pan-left" if x.is_none() => x = Some(TouchPan::Start),'''
+to = '''                "pan-left" => x = Some(TouchPan::Start),'''
+
+[[mutant]]
+name = "touch-action: pan-right is taken again"
+file = "crates/css/src/properties.rs"
+test = ["cargo", "test", "-q", "-p", "style_resolver", "--test", "it"]
+from = '''                "pan-right" if x.is_none() => x = Some(TouchPan::End),'''
+to = '''                "pan-right" => x = Some(TouchPan::End),'''
+
+[[mutant]]
+name = "touch-action: pan-y is taken again"
+file = "crates/css/src/properties.rs"
+test = ["cargo", "test", "-q", "-p", "style_resolver", "--test", "it"]
+from = '''                "pan-y" if y.is_none() => y = Some(TouchPan::Both),'''
+to = '''                "pan-y" => y = Some(TouchPan::Both),'''
+
+[[mutant]]
+name = "touch-action: pan-up is taken again"
+file = "crates/css/src/properties.rs"
+test = ["cargo", "test", "-q", "-p", "style_resolver", "--test", "it"]
+from = '''                "pan-up" if y.is_none() => y = Some(TouchPan::Start),'''
+to = '''                "pan-up" => y = Some(TouchPan::Start),'''
+
+[[mutant]]
+name = "touch-action: pan-down is taken again"
+file = "crates/css/src/properties.rs"
+test = ["cargo", "test", "-q", "-p", "style_resolver", "--test", "it"]
+from = '''                "pan-down" if y.is_none() => y = Some(TouchPan::End),'''
+to = '''                "pan-down" => y = Some(TouchPan::End),'''
+
+[[mutant]]
+name = "touch-action: pinch-zoom is taken twice"
+file = "crates/css/src/properties.rs"
+test = ["cargo", "test", "-q", "-p", "style_resolver", "--test", "it"]
+from = '''"pinch-zoom" if !pinch_zoom =>'''
+to = '''"pinch-zoom" =>'''
+
+[[mutant]]
+name = "touch-action: nothing is taken"
+file = "crates/css/src/properties.rs"
+test = ["cargo", "test", "-q", "-p", "style_resolver", "--test", "it"]
+from = '''    pan(input)?;
+'''
+to = ''
+
+[[mutant]]
+name = "touch-action: one pan only"
+file = "crates/css/src/properties.rs"
+test = ["cargo", "test", "-q", "-p", "style_resolver", "--test", "it"]
+from = '''    while input.try_parse(&mut pan).is_ok() {}'''
+to = '''    let _ = input.try_parse(&mut pan).is_ok();'''
+
+[[mutant]]
+name = "touch-action: written up and down first"
+file = "crates/css/src/serialize.rs"
+test = ["cargo", "test", "-q", "-p", "style_resolver", "--test", "it"]
+from = '''[x, y, pinch_zoom.then_some("pinch-zoom")]'''
+to = '''[y, x, pinch_zoom.then_some("pinch-zoom")]'''
+
+[[mutant]]
+name = "touch-action: applied as declared"
+file = "crates/css/src/properties.rs"
+test = ["cargo", "test", "-q", "-p", "style", "--test", "it", "--", "computed::", "cascade::"]
+from = '''style.rare_mut().touch_action = v.computed()'''
+to = '''style.rare_mut().touch_action = v'''
+
+[[mutant]]
+name = "touch-action: all pans without a zoom are manipulation"
+file = "crates/computed_style/src/lib.rs"
+test = ["cargo", "test", "-q", "-p", "style", "--test", "it", "--", "computed::", "cascade::"]
+from = '''                pinch_zoom: true,
+            } => Self::Manipulation,'''
+to = '''                pinch_zoom: _,
+            } => Self::Manipulation,'''
+
+[[mutant]]
+name = "touch-action: lays out"
+file = "crates/layout/src/lib.rs"
+from = '''    *animations == new.animations
+'''
+to = '''    old.touch_action == new.touch_action && *animations == new.animations
+'''
+
+[[mutant]]
+name = "print-color-adjust: no alias"
+file = "crates/css/src/properties.rs"
+test = ["cargo", "test", "-q", "-p", "style_resolver", "--test", "it"]
+from = '''"print-color-adjust" | "-webkit-print-color-adjust" =>'''
+to = '''"print-color-adjust" =>'''
+
+[[mutant]]
+name = "print-color-adjust: not inherited"
+file = "crates/css/src/properties.rs"
+test = ["cargo", "test", "-q", "-p", "style", "--test", "it", "--", "computed::", "cascade::"]
+from = '''                | PrintColorAdjust
+'''
+to = ''

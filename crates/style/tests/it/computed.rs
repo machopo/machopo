@@ -782,7 +782,10 @@ fn float_and_clear() {
       #right { float: RIGHT; clear: right }
       #abs { float: left; position: absolute }
       #fixed { float: right; position: fixed }
-    </style><div id=left><span id=child></span></div><span id=right></span>
+      #start { float: inline-start; clear: inline-end; direction: rtl }
+      #end { float: inline-end; clear: inline-start }
+      #flow-abs { float: inline-end; position: absolute }
+    </style><b id=start></b><b id=end></b><b id=flow-abs></b><div id=left><span id=child></span></div><span id=right></span>
     <div id=abs></div><div id=fixed></div><div id=none></div>"#;
     let v = |id: &str, property: &str| value(html, id, property);
     assert_eq!(
@@ -797,6 +800,17 @@ fn float_and_clear() {
         (v("child", "float"), v("child", "clear")),
         ("none".into(), "none".into())
     );
+    // As written, not the side they are for its containing block.
+    assert_eq!(
+        (v("start", "float"), v("start", "clear")),
+        ("inline-start".into(), "inline-end".into())
+    );
+    assert_eq!(
+        (v("end", "float"), v("end", "clear")),
+        ("inline-end".into(), "inline-start".into())
+    );
+    assert_eq!(v("start", "display"), "block");
+    assert_eq!(v("flow-abs", "float"), "none");
     assert_eq!(v("abs", "float"), "none");
     assert_eq!(v("fixed", "float"), "none");
     assert_eq!(v("none", "float"), "none");
@@ -959,11 +973,16 @@ fn the_properties_parsed_only() {
       #p { user-select: none; -webkit-user-modify: read-write; hyphens: auto;
            forced-color-adjust: none; -webkit-tap-highlight-color: currentcolor;
            color: red; text-size-adjust: none; text-rendering: optimizeLegibility;
-           -webkit-font-smoothing: antialiased; resize: vertical; scroll-behavior: smooth }
+           -webkit-font-smoothing: antialiased; resize: vertical; scroll-behavior: smooth;
+           touch-action: pinch-zoom pan-up; print-color-adjust: exact }
+      #manipulation { touch-action: pan-y pinch-zoom pan-x }
+      #not-all { touch-action: pan-x pan-up pinch-zoom }
+      #no-zoom { touch-action: pan-x pan-y }
       #auto { resize: auto }
-      #unset { user-select: unset; resize: unset }
+      #unset { user-select: unset; resize: unset; print-color-adjust: unset }
     </style><div id=initial></div><div id=p><span id=child></span><span id=unset></span></div>
-    <textarea id=area></textarea><div id=auto></div>"#;
+    <textarea id=area></textarea><div id=auto></div><div id=manipulation></div>
+    <div id=not-all></div><div id=no-zoom></div>"#;
     let styles = styles(html);
     let v = |id: &str, property: &str| {
         computed_value(&styles[id], property).expect("a supported property")
@@ -981,16 +1000,19 @@ fn the_properties_parsed_only() {
         ("text-size-adjust", "auto", "100%"),
         ("text-rendering", "auto", "optimizelegibility"),
         ("-webkit-font-smoothing", "auto", "antialiased"),
+        ("print-color-adjust", "economy", "exact"),
     ] {
         assert_eq!(v("initial", property), initial, "{property}");
         assert_eq!(v("p", property), set, "{property}");
         assert_eq!(v("child", property), set, "{property} is inherited");
     }
     assert_eq!(v("unset", "user-select"), "none", "unset inherits it");
+    assert_eq!(v("unset", "print-color-adjust"), "exact");
     assert_eq!(v("unset", "resize"), "none", "unset makes it initial");
     for (property, initial, set) in [
         ("resize", "none", "vertical"),
         ("scroll-behavior", "auto", "smooth"),
+        ("touch-action", "auto", "pan-up pinch-zoom"),
     ] {
         assert_eq!(v("initial", property), initial, "{property}");
         assert_eq!(v("p", property), set, "{property}");
@@ -998,6 +1020,49 @@ fn the_properties_parsed_only() {
     }
     assert_eq!(v("area", "resize"), "both");
     assert_eq!(v("auto", "resize"), "both");
+    // All that `manipulation` allows.
+    assert_eq!(v("manipulation", "touch-action"), "manipulation");
+    assert_eq!(v("not-all", "touch-action"), "pan-x pan-up pinch-zoom");
+    assert_eq!(v("no-zoom", "touch-action"), "pan-x pan-y");
+}
+
+/// The alignment properties compute to what is written, with `safe` or
+/// `unsafe`, but `flex-start` and `flex-end` to their new names.
+#[test]
+fn alignments_are_computed_as_written_but_the_flex_names() {
+    for property in [
+        "justify-content",
+        "align-content",
+        "justify-items",
+        "align-items",
+        "justify-self",
+        "align-self",
+    ] {
+        for (declared, computed) in [
+            ("flex-start", "flow-start"),
+            ("flex-end", "flow-end"),
+            ("safe flex-start", "safe flow-start"),
+            ("unsafe flex-end", "unsafe flow-end"),
+            ("flow-start", "flow-start"),
+            ("flow-end", "flow-end"),
+            ("safe center", "safe center"),
+            ("unsafe start", "unsafe start"),
+            ("end", "end"),
+            ("stretch", "stretch"),
+            ("normal", "normal"),
+        ] {
+            let html = format!("<div id=d style='{property}: {declared}'></div>");
+            assert_eq!(
+                value(&html, "d", property),
+                computed,
+                "{property}: {declared}"
+            );
+        }
+    }
+    for property in ["justify-content", "justify-items", "justify-self"] {
+        let html = format!("<div id=d style='{property}: safe left'></div>");
+        assert_eq!(value(&html, "d", property), "safe left");
+    }
 }
 
 /// `will-change`: not inherited, but by `inherit`; computed as written.

@@ -6,11 +6,11 @@
 
 use computed_style::{
     BackgroundAttachment, BackgroundBox, BackgroundClip, BackgroundRepeat, BorderStyle, BoxSizing,
-    Clear, ContentAlignment, CounterChange, CounterReset, Display, FlexDirection, FlexWrap, Float,
-    FontStyle, GridLine, ItemAlignment, ListStylePosition, ListStyleType, OverflowWrap, Position,
-    StrokeLinecap, StrokeLinejoin, TableDisplay, TextAlign, TextDecorationLine, TextOverflow,
-    TextTransform, TextWrapMode, VerticalAlign, Visibility, WhiteSpace, WhiteSpaceCollapse,
-    WordBreak,
+    Clear, ContentAlignment, ContentPosition, CounterChange, CounterReset, Display, FlexDirection,
+    FlexWrap, Float, FontStyle, GridLine, ItemAlignment, ItemPosition, ListStylePosition,
+    ListStyleType, OverflowAlignment, OverflowWrap, Position, StrokeLinecap, StrokeLinejoin,
+    TableDisplay, TextAlign, TextDecorationLine, TextOverflow, TextTransform, TextWrapMode,
+    VerticalAlign, Visibility, WhiteSpace, WhiteSpaceCollapse, WordBreak,
 };
 
 use crate::animation::{
@@ -145,10 +145,9 @@ pub(crate) fn value_to_css(value: &Value, dest: &mut String) {
         Value::Integer(v) => dest.push_str(&v.to_string()),
         Value::AutoOrInteger(None) => keyword(dest, "auto"),
         Value::AutoOrInteger(Some(v)) => dest.push_str(&v.to_string()),
-        Value::ContentAlignment(v) => keyword(dest, content_alignment_name(*v)),
-        Value::ItemAlignment(v) => keyword(dest, item_alignment_name(*v)),
-        Value::AlignSelf(None) => keyword(dest, "auto"),
-        Value::AlignSelf(Some(v)) => keyword(dest, item_alignment_name(*v)),
+        Value::ContentAlignment(v) => content_alignment_to_css(*v, dest),
+        Value::ItemAlignment(v) => item_alignment_to_css(Some(*v), dest),
+        Value::AlignSelf(v) => item_alignment_to_css(*v, dest),
         Value::TrackList(v) => track_list_to_css(v, dest),
         Value::Areas(v) => template_areas_to_css(v.as_deref(), dest),
         Value::TrackSizes(v) => track_sizes_to_css(v, dest),
@@ -225,6 +224,8 @@ pub(crate) fn value_to_css(value: &Value, dest: &mut String) {
         Value::ScrollBehavior(v) => keyword(dest, scroll_behavior_name(*v)),
         Value::OverflowAnchor(v) => keyword(dest, overflow_anchor_name(*v)),
         Value::WillChange(v) => crate::will_change::to_css(v.as_deref(), dest),
+        Value::TouchAction(v) => touch_action_to_css(*v, dest),
+        Value::PrintColorAdjust(v) => keyword(dest, print_color_adjust_name(*v)),
         Value::Cursor(v) => v.to_css(dest),
         Value::BorderImageSource(v) => v.to_css(dest),
         Value::BorderImageSlice(v) => crate::border_image::slice_to_css(v, dest),
@@ -457,6 +458,7 @@ pub(crate) fn shorthand_to_css(shorthand: Shorthand, values: &[(&Value, bool)]) 
             grid_lines_to_css(&lines[..count])
         }
         Shorthand::GridTemplate => grid_template_to_css(values)?,
+        Shorthand::Grid => grid_to_css(values)?,
         Shorthand::Transition => transition_to_css(values)?,
         Shorthand::Animation => animation_to_css(values)?,
         Shorthand::AnimationRange => crate::animation::animation_range_to_css(values)?,
@@ -864,6 +866,63 @@ fn grid_template_to_css(values: &[(&Value, bool)]) -> Option<String> {
     Some(text)
 }
 
+/// `grid`, in the first of its syntaxes that sets these longhands:
+/// `grid-template`'s if the implicit tracks and the flow are initial, else
+/// the one with `auto-flow` for the axis the flow adds tracks in. `None` if
+/// no syntax does (Blink's `GetShorthandValueForGrid`).
+fn grid_to_css(values: &[(&Value, bool)]) -> Option<String> {
+    use computed_style::{GridAutoFlow, TrackBreadth, TrackSize};
+
+    let [
+        (Value::TrackList(rows), _),
+        (Value::TrackList(columns), _),
+        (Value::Areas(areas), _),
+        (Value::GridAutoFlow(flow), _),
+        (Value::TrackSizes(auto_rows), _),
+        (Value::TrackSizes(auto_columns), _),
+    ] = values
+    else {
+        unreachable!("grid's longhands")
+    };
+    let initial = |sizes: &[TrackSize<crate::values::LengthPercentage>]| {
+        matches!(sizes, [TrackSize::Breadth(TrackBreadth::Auto)])
+    };
+    if *flow == GridAutoFlow::Row && initial(auto_rows) && initial(auto_columns) {
+        return grid_template_to_css(&values[..3]);
+    }
+    // The tracks given for one axis, and those the flow adds in the other,
+    // whose own are not given.
+    let (column, dense) = match flow {
+        GridAutoFlow::Row => (false, false),
+        GridAutoFlow::RowDense => (false, true),
+        GridAutoFlow::Column => (true, false),
+        GridAutoFlow::ColumnDense => (true, true),
+    };
+    let (given, other, added, other_added) = if column {
+        (rows, columns, auto_columns, auto_rows)
+    } else {
+        (columns, rows, auto_rows, auto_columns)
+    };
+    if areas.is_some() || !other.tracks.is_empty() || !initial(other_added) {
+        return None;
+    }
+    let mut flow = "auto-flow".to_owned();
+    if dense {
+        flow.push_str(" dense");
+    }
+    if !initial(added) {
+        flow.push(' ');
+        track_sizes_to_css(added, &mut flow);
+    }
+    let mut tracks = String::new();
+    track_list_to_css(given, &mut tracks);
+    Some(if column {
+        format!("{tracks} / {flow}")
+    } else {
+        format!("{flow} / {tracks}")
+    })
+}
+
 fn size_to_css(size: &SizeValue, dest: &mut String) {
     match size {
         SizeValue::Auto => dest.push_str("auto"),
@@ -916,6 +975,8 @@ pub(crate) fn float_name(float: Float) -> &'static str {
         Float::None => "none",
         Float::Left => "left",
         Float::Right => "right",
+        Float::InlineStart => "inline-start",
+        Float::InlineEnd => "inline-end",
     }
 }
 
@@ -1005,6 +1066,8 @@ pub(crate) fn clear_name(clear: Clear) -> &'static str {
         Clear::Left => "left",
         Clear::Right => "right",
         Clear::Both => "both",
+        Clear::InlineStart => "inline-start",
+        Clear::InlineEnd => "inline-end",
     }
 }
 
@@ -1104,34 +1167,58 @@ pub(crate) fn flex_wrap_name(wrap: FlexWrap) -> &'static str {
     }
 }
 
-pub(crate) fn content_alignment_name(alignment: ContentAlignment) -> &'static str {
-    match alignment {
-        ContentAlignment::Normal => "normal",
-        ContentAlignment::Start => "start",
-        ContentAlignment::End => "end",
-        ContentAlignment::FlexStart => "flex-start",
-        ContentAlignment::FlexEnd => "flex-end",
-        ContentAlignment::Center => "center",
-        ContentAlignment::Stretch => "stretch",
-        ContentAlignment::SpaceBetween => "space-between",
-        ContentAlignment::SpaceAround => "space-around",
-        ContentAlignment::SpaceEvenly => "space-evenly",
-    }
+/// `safe ` or `unsafe `, before a position.
+fn overflow_alignment_to_css(overflow: OverflowAlignment, dest: &mut String) {
+    dest.push_str(match overflow {
+        OverflowAlignment::Default => "",
+        OverflowAlignment::Unsafe => "unsafe ",
+        OverflowAlignment::Safe => "safe ",
+    });
 }
 
-pub(crate) fn item_alignment_name(alignment: ItemAlignment) -> &'static str {
-    match alignment {
-        ItemAlignment::Normal => "normal",
-        ItemAlignment::Stretch => "stretch",
-        ItemAlignment::Start => "start",
-        ItemAlignment::End => "end",
-        ItemAlignment::SelfStart => "self-start",
-        ItemAlignment::SelfEnd => "self-end",
-        ItemAlignment::FlexStart => "flex-start",
-        ItemAlignment::FlexEnd => "flex-end",
-        ItemAlignment::Center => "center",
-        ItemAlignment::Baseline => "baseline",
-    }
+pub(crate) fn content_alignment_to_css(alignment: ContentAlignment, dest: &mut String) {
+    overflow_alignment_to_css(alignment.overflow, dest);
+    dest.push_str(match alignment.position {
+        ContentPosition::Normal => "normal",
+        ContentPosition::Start => "start",
+        ContentPosition::End => "end",
+        ContentPosition::FlexStart => "flex-start",
+        ContentPosition::FlexEnd => "flex-end",
+        ContentPosition::FlowStart => "flow-start",
+        ContentPosition::FlowEnd => "flow-end",
+        ContentPosition::Center => "center",
+        ContentPosition::Left => "left",
+        ContentPosition::Right => "right",
+        ContentPosition::Stretch => "stretch",
+        ContentPosition::SpaceBetween => "space-between",
+        ContentPosition::SpaceAround => "space-around",
+        ContentPosition::SpaceEvenly => "space-evenly",
+    });
+}
+
+/// `None` is `auto`, `align-self`'s and `justify-self`'s only.
+pub(crate) fn item_alignment_to_css(alignment: Option<ItemAlignment>, dest: &mut String) {
+    let Some(alignment) = alignment else {
+        dest.push_str("auto");
+        return;
+    };
+    overflow_alignment_to_css(alignment.overflow, dest);
+    dest.push_str(match alignment.position {
+        ItemPosition::Normal => "normal",
+        ItemPosition::Stretch => "stretch",
+        ItemPosition::Start => "start",
+        ItemPosition::End => "end",
+        ItemPosition::SelfStart => "self-start",
+        ItemPosition::SelfEnd => "self-end",
+        ItemPosition::FlexStart => "flex-start",
+        ItemPosition::FlexEnd => "flex-end",
+        ItemPosition::FlowStart => "flow-start",
+        ItemPosition::FlowEnd => "flow-end",
+        ItemPosition::Center => "center",
+        ItemPosition::Left => "left",
+        ItemPosition::Right => "right",
+        ItemPosition::Baseline => "baseline",
+    });
 }
 
 pub(crate) fn font_style_name(style: FontStyle) -> &'static str {
@@ -1441,6 +1528,40 @@ pub(crate) fn forced_color_adjust_name(value: computed_style::ForcedColorAdjust)
         None => "none",
         PreserveParentColor => "preserve-parent-color",
     }
+}
+
+pub(crate) fn print_color_adjust_name(value: computed_style::PrintColorAdjust) -> &'static str {
+    match value {
+        computed_style::PrintColorAdjust::Economy => "economy",
+        computed_style::PrintColorAdjust::Exact => "exact",
+    }
+}
+
+/// `touch-action`: the horizontal pan, the vertical one and the zoom, in
+/// that order whatever they were declared in.
+pub(crate) fn touch_action_to_css(value: computed_style::TouchAction, dest: &mut String) {
+    use computed_style::{TouchAction, TouchPan};
+    let (x, y, pinch_zoom) = match value {
+        TouchAction::Auto => return dest.push_str("auto"),
+        TouchAction::None => return dest.push_str("none"),
+        TouchAction::Manipulation => return dest.push_str("manipulation"),
+        TouchAction::Pan { x, y, pinch_zoom } => (x, y, pinch_zoom),
+    };
+    let x = x.map(|pan| match pan {
+        TouchPan::Both => "pan-x",
+        TouchPan::Start => "pan-left",
+        TouchPan::End => "pan-right",
+    });
+    let y = y.map(|pan| match pan {
+        TouchPan::Both => "pan-y",
+        TouchPan::Start => "pan-up",
+        TouchPan::End => "pan-down",
+    });
+    let names: Vec<&str> = [x, y, pinch_zoom.then_some("pinch-zoom")]
+        .into_iter()
+        .flatten()
+        .collect();
+    dest.push_str(&names.join(" "));
 }
 
 /// Serializes `color-scheme` per CSS Color Adjust 1 (`only` always last).

@@ -877,3 +877,4 @@
 - `webgl` 的 `pixels.rs` 把 `RGBA_INTEGER` 的圖片當成和 `RGBA` 一樣（不用重新排像素）：拿掉也看不出，一個一個排出來的 byte 一樣，只是慢。
 - `webgl` 的 `formats.rs` 說 `FLOAT_32_UNSIGNED_INT_24_8_REV` 一個像素幾個 byte：沒有人用到，沒有哪種陣列裝得下它，先是 `INVALID_OPERATION`。留著是因為那張表列的是全部的型別。
 - `viz` 的 `webgl/drawing_buffer.rs` 複製到沒有 alpha 的 canvas 時，只在讀的那個一個像素取樣好幾次、canvas 自己沒有時才先經過另一張：每次都經過也看不出，只是慢；canvas 自己也取樣好幾次時，兩條路的錯誤一樣。
+- `layout` 的 `BoxTree::resolve_in_container` 在盒子不需要 `justify-self: normal` 時把它拿掉（改成留著原本的值看不出來）：只有沿用的盒子從 inline 元素裡換到外面才會留著舊的，而那時盒子一定重建。之後有不重建就能換的路，這一行才有作用。

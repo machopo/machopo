@@ -1109,7 +1109,7 @@ fn a_list_boxs_options_show_their_selection() {
             ("border-top-left-radius", "2px"),
             ("overflow-x", "hidden"),
             ("overflow-y", "scroll"),
-            ("align-items", "flex-start"),
+            ("align-items", "flow-start"),
             ("vertical-align", "text-bottom"),
         ],
     );

@@ -621,3 +621,138 @@ fn lines_beside_floats_are_broken_again() {
         1
     );
 }
+
+/// `inline-start` and `inline-end`: the side is the containing block's, the
+/// block the float is in, whatever its own `direction` or that of an inline
+/// element around it; among blocks, in a line, and as `clear`
+/// (css-logical 1 § 2.2).
+#[test]
+fn flow_relative_floats_go_by_their_containing_block() {
+    let laid = lay_out(&format!(
+        "{RESET}<style>.c {{ width: 300px; display: flow-root }} i {{ width: 50px; height: 20px }}
+           .s {{ float: inline-start }} .e {{ float: inline-end }} .rtl {{ direction: rtl }}
+           .ltr {{ direction: ltr }}</style>
+         <div class=c><i id=ls class='s rtl'></i><i id=le class='e rtl'></i></div>
+         <div class='c rtl'><i id=rs class='s ltr'></i><i id=re class='e ltr'></i></div>
+         <div class=c>x<b class=rtl><i id=lis class=s></i><i id=lie class=e></i></b></div>
+         <div class='c rtl'>x<b class=ltr><i id=ris class=s></i><i id=rie class=e></i></b></div>
+         <div class='c rtl'><table id=table class='s ltr'><tr><td><i style='display: block'>
+           </i></table></div>"
+    ));
+    for (id, x) in [
+        ("ls", 0.0),
+        ("le", 250.0),
+        ("rs", 250.0),
+        ("re", 0.0),
+        ("lis", 0.0),
+        ("lie", 250.0),
+        ("ris", 250.0),
+        ("rie", 0.0),
+    ] {
+        assert_eq!(laid.rect(id).x, x, "{id}");
+    }
+    let table = laid.rect("table");
+    assert_eq!(table.x + table.width, 300.0);
+
+    // Their own direction is the other one.
+    let clears = |direction: &str, clear: &str| {
+        let own = if direction == "ltr" { "rtl" } else { "ltr" };
+        let laid = lay_out(&format!(
+            "{RESET}<div style='width: 300px; direction: {direction}'>
+               <div style='float: left; width: 50px; height: 20px'></div>
+               <div style='float: right; width: 50px; height: 40px'></div>
+               <div id=block style='clear: {clear}; direction: {own}; height: 10px'></div>
+               <div id=float style='clear: {clear}; direction: {own}; float: left; width: 10px;
+                 height: 10px'></div></div>"
+        ));
+        (laid.rect("block").y, laid.rect("float").y)
+    };
+    assert_eq!(clears("ltr", "inline-start").0, 20.0);
+    assert_eq!(clears("ltr", "inline-end"), (40.0, 50.0));
+    assert_eq!(clears("rtl", "inline-start"), (40.0, 50.0));
+    assert_eq!(clears("rtl", "inline-end").0, 20.0);
+
+    // As its container's width is measured, a table that clears the float
+    // before it goes under it.
+    let width = |clear: &str| {
+        lay_out(&format!(
+            "{RESET}<div id=c style='display: inline-block; direction: rtl'>
+               <div style='float: left; width: 50px; height: 20px'></div>
+               <table style='float: left; clear: {clear}; direction: ltr; width: 60px'>
+                 <tr><td></table></div>"
+        ))
+        .rect("c")
+        .width
+    };
+    assert_eq!(width("inline-start"), 110.0);
+    assert_eq!(width("inline-end"), 60.0);
+}
+
+/// A container whose `direction` changes puts its flow-relative floats on
+/// the other side, though their own style is as it was; so does a float
+/// whose own style changes stay by its container's.
+#[test]
+fn flow_relative_floats_change_sides_with_their_containers_direction() {
+    let mut page = Page::new(&format!(
+        "{RESET}<style>i {{ direction: ltr; float: inline-start; width: 50px; height: 20px }}
+           div {{ display: flow-root }}</style><div id=blocks style='width: 300px'><i id=block></i><p></p></div>
+         <div id=line style='width: 300px'>x<i id=inline></i></div>"
+    ));
+    let x = |page: &mut Page, id: &str| page.lay_out().rect(id).x;
+    assert_eq!((x(&mut page, "block"), x(&mut page, "inline")), (0.0, 0.0));
+    for id in ["blocks", "line"] {
+        page.change(|cx, document| {
+            cx.set_attribute(
+                find(cx, document, id),
+                "style",
+                "width: 300px; direction: rtl",
+            )
+        });
+    }
+    page.check();
+    assert_eq!(
+        (x(&mut page, "block"), x(&mut page, "inline")),
+        (250.0, 250.0)
+    );
+    for id in ["block", "inline"] {
+        page.change(|cx, document| {
+            cx.set_attribute(find(cx, document, id), "style", "width: 60px")
+        });
+    }
+    page.check();
+    assert_eq!(
+        (x(&mut page, "block"), x(&mut page, "inline")),
+        (240.0, 240.0)
+    );
+    page.change(|cx, document| {
+        cx.set_attribute(find(cx, document, "blocks"), "style", "width: 300px")
+    });
+    page.check();
+    assert_eq!(
+        (x(&mut page, "block"), x(&mut page, "inline")),
+        (0.0, 240.0)
+    );
+}
+
+/// An `<svg>` whose content changes, which makes its box's style again,
+/// stays floated to its container's side.
+#[test]
+fn a_flow_relative_float_keeps_its_side_when_its_svg_changes() {
+    let mut page = Page::new(&format!(
+        "{RESET}<div style='width: 300px; direction: rtl'>
+           <svg id=svg width=50 height=20 style='float: inline-end; direction: rtl'>
+             <rect id=rect width=10 height=10 /></svg>
+           <svg id=start width=40 height=20 style='float: inline-start; direction: ltr'>
+             <rect id=other width=10 height=10 /></svg></div>"
+    ));
+    let x = |page: &mut Page| {
+        let laid = page.lay_out();
+        (laid.rect("svg").x, laid.rect("start").x)
+    };
+    assert_eq!(x(&mut page), (0.0, 260.0));
+    for id in ["rect", "other"] {
+        page.change(|cx, document| cx.set_attribute(find(cx, document, id), "width", "20"));
+    }
+    page.check();
+    assert_eq!(x(&mut page), (0.0, 260.0));
+}

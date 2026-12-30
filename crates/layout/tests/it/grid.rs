@@ -3,7 +3,7 @@
 
 use gfx::RectF;
 
-use crate::page::lay_out;
+use crate::page::{Page, find, lay_out};
 
 const BODY: &str = "<style>body { margin: 0 } .g > div { min-height: 10px }</style>";
 
@@ -298,4 +298,144 @@ fn names_only_in_a_repeat() {
     // Columns: 50px, then two of 100px, `foo` before each; rows: `bar`
     // after each.
     assert_eq!(laid.rect("a"), RectF::new(150.0, 100.0, 100.0, 100.0));
+}
+
+/// `grid` with `auto-flow`: one axis' tracks, and those the items add in the
+/// other as they fill it.
+#[test]
+fn the_grid_shorthand_flows_items() {
+    let laid = lay_out(&format!(
+        "{BODY}<div style='grid-template-areas: \"x y\"; display: grid; width: 200px;
+           grid: auto-flow 30px / 50px 1fr' class=g>
+           <div id=a></div><div id=b></div><div id=c></div></div>
+         <div style='display: grid; width: 200px; grid: 20px 20px / auto-flow 40px' class=g>
+           <div id=d></div><div id=e></div><div id=f></div></div>"
+    ));
+    assert_eq!((laid.rect("a").x, laid.rect("a").y), (0.0, 0.0));
+    assert_eq!((laid.rect("b").x, laid.rect("b").width), (50.0, 150.0));
+    assert_eq!((laid.rect("c").x, laid.rect("c").y), (0.0, 30.0));
+    let top = laid.rect("d").y;
+    assert_eq!(top, 60.0);
+    assert_eq!((laid.rect("e").x, laid.rect("e").y), (0.0, top + 20.0));
+    assert_eq!((laid.rect("f").x, laid.rect("f").y), (40.0, top));
+}
+
+/// `left` and `right` in a grid are sides, whatever the container's
+/// direction and the item's; `self-start` is the item's own; `safe` keeps an
+/// item's, or the tracks', start in view.
+#[test]
+fn items_align_to_sides_and_safely() {
+    let x = |container: &str, item: &str| {
+        lay_out(&format!(
+            "<style>body {{ margin: 0 }}</style>
+             <div style='display: grid; width: 100px; {container}'>
+               <p id=i style='margin: 0; width: 20px; height: 10px; {item}'></p></div>"
+        ))
+        .rect("i")
+        .x
+    };
+    for (container, item, expected) in [
+        ("justify-items: left", "", 0.0),
+        ("justify-items: right", "", 80.0),
+        ("justify-items: left; direction: rtl", "", 0.0),
+        ("justify-items: right; direction: rtl", "", 80.0),
+        ("justify-items: right", "direction: rtl", 80.0),
+        ("", "justify-self: right", 80.0),
+        ("", "justify-self: left; direction: rtl", 0.0),
+        ("", "justify-self: right; direction: rtl", 80.0),
+        ("direction: rtl", "justify-self: left", 0.0),
+        ("direction: rtl", "justify-self: right", 80.0),
+        ("direction: rtl", "justify-self: left; direction: ltr", 0.0),
+        ("", "justify-self: self-start; direction: rtl", 80.0),
+        ("justify-items: self-end", "direction: rtl", 0.0),
+        ("justify-items: flow-end", "", 80.0),
+        (
+            "justify-content: left; grid-template-columns: 40px; direction: rtl",
+            "direction: ltr; justify-self: start",
+            20.0,
+        ),
+        (
+            "justify-content: right; grid-template-columns: 40px",
+            "",
+            60.0,
+        ),
+        // No column of a flex container's.
+        (
+            "justify-content: right; grid-template-columns: 40px; flex-direction: column",
+            "",
+            60.0,
+        ),
+        // Larger than the container, or its area.
+        (
+            "grid-template-columns: 100px; justify-items: center",
+            "width: 200px",
+            -50.0,
+        ),
+        (
+            "grid-template-columns: 100px; justify-items: safe center",
+            "width: 200px",
+            0.0,
+        ),
+        (
+            "grid-template-columns: 100px",
+            "width: 200px; justify-self: safe right",
+            0.0,
+        ),
+        (
+            "grid-template-columns: 100px",
+            "width: 200px; justify-self: unsafe right",
+            -100.0,
+        ),
+        (
+            "justify-content: safe center; grid-template-columns: 200px",
+            "",
+            0.0,
+        ),
+        (
+            "justify-content: center; grid-template-columns: 200px",
+            "",
+            -50.0,
+        ),
+    ] {
+        assert_eq!(x(container, item), expected, "{container} | {item}");
+    }
+}
+
+/// Text of a grid container's own is in an anonymous item, aligned by the
+/// container's `justify-items` as the elements are.
+#[test]
+fn an_anonymous_grid_item_is_aligned_by_justify_items() {
+    let laid = lay_out(
+        "<style>body { margin: 0; font: 20px/1 Ahem }</style>
+         <div id=g style='display: grid; width: 200px; justify-items: center'>XX</div>",
+    );
+    let item = &laid.fragments["g"].children[0];
+    assert_eq!((item.offset.x, item.fragment.size.width), (80.0, 40.0));
+}
+
+/// A grid container with nothing in it is as large as its tracks.
+#[test]
+fn an_empty_grid_is_as_large_as_its_tracks() {
+    let mut page = Page::new(
+        "<style>body { margin: 0 } div { border: 5px solid; padding: 5px }
+           #block, #inline { grid: 10px 20px / 30px 40px; gap: 2px }</style>
+         <div id=block style='display: grid; width: 200px'></div>
+         <div id=inline style='display: inline-grid'><i id=item style='display: none'></i></div>
+         <div id=float style='display: grid; float: left; grid-template-columns: 30px'></div>
+         <div id=none style='display: inline-grid'></div>",
+    );
+    let size = |page: &mut Page, id: &str| {
+        let rect = page.lay_out().rect(id);
+        (rect.width, rect.height)
+    };
+    assert_eq!(size(&mut page, "block"), (220.0, 52.0));
+    assert_eq!(size(&mut page, "inline"), (92.0, 52.0));
+    assert_eq!(size(&mut page, "float"), (50.0, 20.0));
+    assert_eq!(size(&mut page, "none"), (20.0, 20.0));
+    // With an item in a row after them, and without it again.
+    for (display, height) in [("block", 154.0), ("none", 52.0)] {
+        let style = format!("grid-row: 3; height: 100px; display: {display}");
+        page.change(|cx, document| cx.set_attribute(find(cx, document, "item"), "style", &style));
+        assert_eq!(size(&mut page, "inline"), (92.0, height), "{display}");
+    }
 }

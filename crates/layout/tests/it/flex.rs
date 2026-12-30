@@ -707,3 +707,138 @@ fn a_column_in_a_row_breaks_its_paragraphs_once() {
     // paragraph out at its min-content width too.
     assert_eq!(page("; flex-wrap: wrap"), 6);
 }
+
+/// What overflows its container: `safe` puts it at the start, `unsafe`, and
+/// neither, where it is aligned (css-align 3 § 4.4). With room for it, all
+/// three do.
+#[test]
+fn safe_alignment_keeps_the_start_in_view() {
+    let at = |container: &str, item: &str| {
+        let laid = lay_out(&format!(
+            "<style>body {{ margin: 0 }}</style>
+             <div style='display: flex; width: 100px; height: 100px; {container}'>
+               <p id=i style='margin: 0; flex: none; {item}'></p></div>"
+        ));
+        let rect = laid.rect("i");
+        (rect.x, rect.y)
+    };
+    const LARGE: &str = "width: 200px; height: 140px";
+    const SMALL: &str = "width: 20px; height: 40px";
+    for (container, large, small) in [
+        ("justify-content: center", (-50.0, 0.0), (40.0, 0.0)),
+        ("justify-content: unsafe center", (-50.0, 0.0), (40.0, 0.0)),
+        ("justify-content: safe center", (0.0, 0.0), (40.0, 0.0)),
+        ("justify-content: safe end", (0.0, 0.0), (80.0, 0.0)),
+        ("justify-content: safe right", (0.0, 0.0), (80.0, 0.0)),
+        ("justify-content: safe flow-end", (0.0, 0.0), (80.0, 0.0)),
+        ("align-items: center", (0.0, -20.0), (0.0, 30.0)),
+        ("align-items: unsafe end", (0.0, -40.0), (0.0, 60.0)),
+        ("align-items: safe end", (0.0, 0.0), (0.0, 60.0)),
+        ("align-items: safe self-end", (0.0, 0.0), (0.0, 60.0)),
+        (
+            "flex-wrap: wrap; align-items: start; align-content: safe center",
+            (0.0, 0.0),
+            (0.0, 30.0),
+        ),
+        (
+            "flex-wrap: wrap; align-items: start; align-content: unsafe center",
+            (0.0, -20.0),
+            (0.0, 30.0),
+        ),
+    ] {
+        assert_eq!(at(container, LARGE), large, "{container}");
+        assert_eq!(at(container, SMALL), small, "{container}");
+    }
+    // The item's own.
+    assert_eq!(
+        at("", &format!("align-self: safe center; {LARGE}")),
+        (0.0, 0.0)
+    );
+    assert_eq!(
+        at(
+            "align-items: safe center",
+            &format!("align-self: center; {LARGE}")
+        ),
+        (0.0, -20.0)
+    );
+}
+
+/// `left` and `right` are sides, whatever the direction and the way the
+/// items go; along a column, both are the start (css-align 3 § 4.1).
+/// `flow-start` and `flow-end` go by the way the items go, as `flex-start`
+/// and `flex-end` do.
+#[test]
+fn left_and_right_are_sides_of_a_row() {
+    let at = |style: &str| {
+        let laid = lay_out(&format!(
+            "<style>body {{ margin: 0 }}</style>
+             <div style='display: flex; width: 100px; height: 100px; align-items: start; {style}'>
+               <p id=i style='margin: 0; width: 20px; height: 30px'></p></div>"
+        ));
+        let rect = laid.rect("i");
+        (rect.x, rect.y)
+    };
+    for (style, expected) in [
+        ("justify-content: left", (0.0, 0.0)),
+        ("justify-content: right", (80.0, 0.0)),
+        ("justify-content: left; direction: rtl", (0.0, 0.0)),
+        ("justify-content: right; direction: rtl", (80.0, 0.0)),
+        (
+            "justify-content: left; flex-direction: row-reverse",
+            (0.0, 0.0),
+        ),
+        (
+            "justify-content: right; flex-direction: row-reverse",
+            (80.0, 0.0),
+        ),
+        ("justify-content: left; flex-direction: column", (0.0, 0.0)),
+        ("justify-content: right; flex-direction: column", (0.0, 0.0)),
+        (
+            "justify-content: right; flex-direction: column; display: inline-flex",
+            (0.0, 0.0),
+        ),
+        (
+            "justify-content: right; flex-direction: column-reverse",
+            (0.0, 0.0),
+        ),
+        (
+            "justify-content: left; flex-direction: column; direction: rtl",
+            (80.0, 0.0),
+        ),
+        ("justify-content: flow-end", (80.0, 0.0)),
+        (
+            "justify-content: flow-start; flex-direction: row-reverse",
+            (80.0, 0.0),
+        ),
+        (
+            "justify-content: flow-end; flex-direction: row-reverse",
+            (0.0, 0.0),
+        ),
+        (
+            "align-items: flow-start; flex-wrap: wrap-reverse",
+            (0.0, 70.0),
+        ),
+        ("align-items: flow-end", (0.0, 70.0)),
+        ("align-items: flow-end; flex-wrap: wrap-reverse", (0.0, 0.0)),
+    ] {
+        assert_eq!(at(style), expected, "{style}");
+    }
+}
+
+/// `self-start` and `self-end` go by the item's direction where that is the
+/// axis items are aligned in: a column's.
+#[test]
+fn self_start_goes_by_the_items_direction_in_a_column() {
+    let laid = lay_out(
+        "<style>body { margin: 0 } p { margin: 0; width: 20px; height: 10px }
+           .rtl { direction: rtl }</style>
+         <div style='display: flex; flex-direction: column; width: 100px; align-items: self-start'>
+           <p id=same></p><p id=other class=rtl></p>
+           <p id=end class=rtl style='align-self: self-end'></p>
+           <p id=start class=rtl style='align-self: start'></p></div>",
+    );
+    assert_eq!(laid.rect("same").x, 0.0);
+    assert_eq!(laid.rect("other").x, 80.0);
+    assert_eq!(laid.rect("end").x, 0.0);
+    assert_eq!(laid.rect("start").x, 0.0);
+}

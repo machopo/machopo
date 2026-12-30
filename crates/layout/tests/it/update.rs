@@ -1163,6 +1163,8 @@ fn a_property_parsed_only_lays_nothing_out() {
         "-webkit-font-smoothing: antialiased",
         "resize: both",
         "scroll-behavior: smooth",
+        "touch-action: none",
+        "print-color-adjust: exact",
         "border-image: linear-gradient(red, blue) 10 / 2px / 1px round",
         "cursor: url(a.png) 1 2, move",
     ] {

@@ -83,11 +83,11 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use computed_style::{
-    BorderCollapse, BoxSizing, Clear, ComputedStyle, ContentAlignment, Display, FlexBasis,
-    FlexDirection, FlexWrap, Float, GridAutoFlow, GridLine, GridTemplateAreas, GridTrack,
-    ItemAlignment, LengthPercentage, LengthPercentageOrAuto, LineNames, MaxSize, Overflow,
-    Position, PseudoId, RepeatCount, Sides, Size, TableDisplay, TextOverflow, TrackBreadth,
-    TrackList, TrackSize,
+    BorderCollapse, BoxSizing, Clear, ComputedStyle, ContentAlignment, ContentPosition, Display,
+    FlexBasis, FlexDirection, FlexWrap, Float, GridAutoFlow, GridLine, GridTemplateAreas,
+    GridTrack, ItemAlignment, ItemPosition, LengthPercentage, LengthPercentageOrAuto, LineNames,
+    MaxSize, Overflow, OverflowAlignment, Position, PseudoId, RepeatCount, Sides, Size,
+    TableDisplay, TextOverflow, TrackBreadth, TrackList, TrackSize,
 };
 use gfx::{NodeId, NodeIdHashMap, NodeIdHashSet, PointF, SizeF};
 
@@ -903,6 +903,7 @@ fn rare_inherited_layout_equal(
         user_modify: _,
         cursor: _,
         forced_color_adjust: _,
+        print_color_adjust: _,
         color_scheme: _,
         tap_highlight_color: _,
         text_size_adjust: _,
@@ -988,6 +989,7 @@ fn rare_layout_equal(
         // Only which out-of-flow boxes it contains, as `perspective` does:
         // `BoxTree::restyle` looks at that.
         will_change: _,
+        touch_action: _,
     } = old;
     *animations == new.animations
         && *grid_template_columns == new.grid_template_columns
@@ -1667,8 +1669,47 @@ impl BoxTree {
             .collect();
         for &child in &children {
             self.boxes[usize::from(child)].parent = Some(index);
+            self.resolve_in_container(usize::from(child));
         }
         self.boxes[index].children = children;
+    }
+
+    /// Sets what box `index`'s taffy style takes from the box it is in.
+    ///
+    /// It floats, and clears floats, to the side the flow-relative values of
+    /// `float` and `clear` mean in its containing block, that box, by that
+    /// one's `direction` and not its own. The box around is given its
+    /// content again when its direction changes, so they are resolved again
+    /// too.
+    ///
+    /// A block container's `justify-items` is for the elements that are its
+    /// children: not for an anonymous block, which fills the container's
+    /// width whatever it says (Blink's `IsAnonymousBlockFlow`), nor for a
+    /// block in an inline element, whose parent that one is.
+    fn resolve_in_container(&mut self, index: usize) {
+        let Some(parent) = self.boxes[index].parent else {
+            return;
+        };
+        let container = &self.boxes[parent].style;
+        let direction = container.rare_inherited.direction;
+        let has_items = container.display.is_flexible_or_grid();
+        let b = &mut self.boxes[index];
+        let (float, clear) = taffy_float(&b.style, direction);
+        let justify_self = if b.style.flex.justify_self.is_some() {
+            b.taffy_style.justify_self
+        } else if !has_items && (b.role == BoxRole::AnonymousBlock || b.inside_inline) {
+            Some(taffy::AlignItems::NORMAL)
+        } else {
+            None
+        };
+        for style in [Some(&mut b.taffy_style), b.block_item_style.as_deref_mut()]
+            .into_iter()
+            .flatten()
+        {
+            style.float = float;
+            style.clear = clear;
+            style.justify_self = justify_self;
+        }
     }
 
     /// Gives box `index` its content: an inline formatting context if it
@@ -1791,6 +1832,7 @@ impl BoxTree {
                 webkit_box_item(&b.style, container, &mut b.taffy_style);
             }
             b.webkit_box_item = webkit_box;
+            self.resolve_in_container(usize::from(child));
         }
         self.boxes[index].children = children;
     }
@@ -3326,7 +3368,8 @@ trait LayoutOps: LayoutDriver + Sized {
                 self.lay_out_in_replaced(id, output.size);
             }
             output
-        } else if children.is_empty() {
+        } else if children.is_empty() && taffy_style.display != taffy::Display::Grid {
+            // An empty grid container still is as large as its tracks.
             compute_leaf_layout(
                 inputs,
                 &*taffy_style,
@@ -5081,6 +5124,26 @@ pub(crate) fn border_rect(widths: Sides<f32>) -> taffy::Rect<taffy::LengthPercen
     }
 }
 
+/// `style`'s `float` and `clear` as taffy has them, in a containing block
+/// with `direction`.
+fn taffy_float(
+    style: &ComputedStyle,
+    direction: computed_style::Direction,
+) -> (taffy::Float, taffy::Clear) {
+    let float = match style.float.physical(direction) {
+        Float::Left => taffy::Float::Left,
+        Float::Right => taffy::Float::Right,
+        Float::None | Float::InlineStart | Float::InlineEnd => taffy::Float::None,
+    };
+    let clear = match style.clear.physical(direction) {
+        Clear::Left => taffy::Clear::Left,
+        Clear::Right => taffy::Clear::Right,
+        Clear::Both => taffy::Clear::Both,
+        Clear::None | Clear::InlineStart | Clear::InlineEnd => taffy::Clear::None,
+    };
+    (float, clear)
+}
+
 /// See [`LayoutBox::block_item_style`].
 fn block_item_style(
     style: &ComputedStyle,
@@ -5223,36 +5286,87 @@ fn taffy_style(style: &ComputedStyle, calcs: &CalcValues) -> taffy::Style {
         MaxSize::FitContentLimit(v) => fit_content_limit(v),
         MaxSize::Stretch => Dimension::stretch(),
     };
+    let direction = taffy_direction(style);
+    let rtl = direction == taffy::Direction::Rtl;
+    let safety = |v: OverflowAlignment| match v {
+        OverflowAlignment::Default => taffy::AlignmentSafety::Default,
+        OverflowAlignment::Unsafe => taffy::AlignmentSafety::Unsafe,
+        OverflowAlignment::Safe => taffy::AlignmentSafety::Safe,
+    };
+    // `left` and `right` are the container's start and end along its inline
+    // axis; along a column flex container's main axis both are `start`
+    // (css-align 3 § 4.1).
+    let column = matches!(style.display, Display::Flex | Display::InlineFlex)
+        && matches!(
+            style.flex.flex_direction,
+            FlexDirection::Column | FlexDirection::ColumnReverse
+        );
     let content_alignment = |v: ContentAlignment| {
         use taffy::AlignContent as A;
-        match v {
-            ContentAlignment::Normal => A::NORMAL,
-            ContentAlignment::Start => A::START,
-            ContentAlignment::End => A::END,
-            ContentAlignment::FlexStart => A::FLEX_START,
-            ContentAlignment::FlexEnd => A::FLEX_END,
-            ContentAlignment::Center => A::CENTER,
-            ContentAlignment::Stretch => A::STRETCH,
-            ContentAlignment::SpaceBetween => A::SPACE_BETWEEN,
-            ContentAlignment::SpaceAround => A::SPACE_AROUND,
-            ContentAlignment::SpaceEvenly => A::SPACE_EVENLY,
-        }
+        let position = match v.position {
+            ContentPosition::Normal => A::NORMAL,
+            ContentPosition::Start => A::START,
+            ContentPosition::End => A::END,
+            ContentPosition::FlexStart | ContentPosition::FlowStart => A::FLEX_START,
+            ContentPosition::FlexEnd | ContentPosition::FlowEnd => A::FLEX_END,
+            ContentPosition::Center => A::CENTER,
+            ContentPosition::Left | ContentPosition::Right if column => A::START,
+            ContentPosition::Left if rtl => A::END,
+            ContentPosition::Left => A::START,
+            ContentPosition::Right if rtl => A::START,
+            ContentPosition::Right => A::END,
+            ContentPosition::Stretch => A::STRETCH,
+            ContentPosition::SpaceBetween => A::SPACE_BETWEEN,
+            ContentPosition::SpaceAround => A::SPACE_AROUND,
+            ContentPosition::SpaceEvenly => A::SPACE_EVENLY,
+        };
+        position.with_safety(safety(v.overflow))
     };
-    let item_alignment = |v: ItemAlignment| {
+    // `left` and `right` are the start and end of the box whose style this
+    // is, in its direction: the container's own for its `justify-items`,
+    // the item's (`self-start`, `self-end`) for a `justify-self`, as its
+    // style doesn't know its container's.
+    let item_alignment = |v: ItemAlignment, start: taffy::AlignItems, end: taffy::AlignItems| {
         use taffy::AlignItems as A;
-        match v {
-            ItemAlignment::Normal => A::NORMAL,
-            ItemAlignment::Stretch => A::STRETCH,
-            ItemAlignment::Start | ItemAlignment::SelfStart => A::START,
-            ItemAlignment::End | ItemAlignment::SelfEnd => A::END,
-            ItemAlignment::FlexStart => A::FLEX_START,
-            ItemAlignment::FlexEnd => A::FLEX_END,
-            ItemAlignment::Center => A::CENTER,
-            ItemAlignment::Baseline => A::BASELINE,
-        }
+        let position = match v.position {
+            ItemPosition::Normal => A::NORMAL,
+            ItemPosition::Stretch => A::STRETCH,
+            ItemPosition::Start => A::START,
+            ItemPosition::End => A::END,
+            ItemPosition::SelfStart => A::SELF_START,
+            ItemPosition::SelfEnd => A::SELF_END,
+            ItemPosition::FlexStart | ItemPosition::FlowStart => A::FLEX_START,
+            ItemPosition::FlexEnd | ItemPosition::FlowEnd => A::FLEX_END,
+            ItemPosition::Center => A::CENTER,
+            ItemPosition::Left => {
+                if rtl {
+                    end
+                } else {
+                    start
+                }
+            }
+            ItemPosition::Right => {
+                if rtl {
+                    start
+                } else {
+                    end
+                }
+            }
+            ItemPosition::Baseline => A::BASELINE,
+        };
+        position.with_safety(safety(v.overflow))
     };
+    let items_alignment = |v| item_alignment(v, taffy::AlignItems::START, taffy::AlignItems::END);
+    let self_alignment = |v| {
+        item_alignment(
+            v,
+            taffy::AlignItems::SELF_START,
+            taffy::AlignItems::SELF_END,
+        )
+    };
+    let (float, clear) = taffy_float(style, style.rare_inherited.direction);
     let mut taffy_style = taffy::Style {
-        direction: taffy_direction(style),
+        direction,
         display: match style.display {
             Display::Flex | Display::InlineFlex | Display::WebkitBox | Display::WebkitInlineBox => {
                 taffy::Display::Flex
@@ -5307,8 +5421,8 @@ fn taffy_style(style: &ComputedStyle, calcs: &CalcValues) -> taffy::Style {
             start: grid_line(&style.rare.grid_column_start),
             end: grid_line(&style.rare.grid_column_end),
         },
-        justify_items: item_alignment(style.flex.justify_items),
-        justify_self: style.flex.justify_self.map(item_alignment),
+        justify_items: items_alignment(style.flex.justify_items),
+        justify_self: style.flex.justify_self.map(self_alignment),
         flex_direction: match style.flex.flex_direction {
             FlexDirection::Row => taffy::FlexDirection::Row,
             FlexDirection::RowReverse => taffy::FlexDirection::RowReverse,
@@ -5328,8 +5442,8 @@ fn taffy_style(style: &ComputedStyle, calcs: &CalcValues) -> taffy::Style {
         },
         justify_content: content_alignment(style.flex.justify_content),
         align_content: content_alignment(style.flex.align_content),
-        align_items: item_alignment(style.flex.align_items),
-        align_self: style.flex.align_self.map(item_alignment),
+        align_items: items_alignment(style.flex.align_items),
+        align_self: style.flex.align_self.map(self_alignment),
         gap: taffy::Size {
             width: lp(&style.flex.column_gap),
             height: lp(&style.flex.row_gap),
@@ -5389,17 +5503,8 @@ fn taffy_style(style: &ComputedStyle, calcs: &CalcValues) -> taffy::Style {
         },
         // Read by taffy's block layout only: a flex or grid item doesn't
         // float.
-        float: match style.float {
-            Float::None => taffy::Float::None,
-            Float::Left => taffy::Float::Left,
-            Float::Right => taffy::Float::Right,
-        },
-        clear: match style.clear {
-            Clear::None => taffy::Clear::None,
-            Clear::Left => taffy::Clear::Left,
-            Clear::Right => taffy::Clear::Right,
-            Clear::Both => taffy::Clear::Both,
-        },
+        float,
+        clear,
         padding: taffy::Rect {
             top: lp(&style.surround.padding.top),
             right: lp(&style.surround.padding.right),

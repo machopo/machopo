@@ -651,6 +651,26 @@ fn the_properties_parsed_only() {
         ("resize", "block", "block"),
         ("resize", "inline", "inline"),
         ("scroll-behavior", "smooth", "smooth"),
+        ("touch-action", "auto", "auto"),
+        ("touch-action", "NONE", "none"),
+        ("touch-action", "manipulation", "manipulation"),
+        ("touch-action", "pan-y pan-x", "pan-x pan-y"),
+        (
+            "touch-action",
+            "pinch-zoom pan-up pan-RIGHT",
+            "pan-right pan-up pinch-zoom",
+        ),
+        ("touch-action", "pan-down pan-left", "pan-left pan-down"),
+        ("touch-action", "pinch-zoom", "pinch-zoom"),
+        // `manipulation` only as it computes.
+        (
+            "touch-action",
+            "pan-x pan-y pinch-zoom",
+            "pan-x pan-y pinch-zoom",
+        ),
+        ("print-color-adjust", "EXACT", "exact"),
+        ("print-color-adjust", "economy", "economy"),
+        ("-webkit-print-color-adjust", "exact", "exact"),
     ]);
     for (property, value) in [
         ("user-select", "contain"),
@@ -665,6 +685,21 @@ fn the_properties_parsed_only() {
         ("-webkit-font-smoothing", "grayscale"),
         ("resize", "none both"),
         ("scroll-behavior", "instant"),
+        ("touch-action", ""),
+        ("touch-action", "auto none"),
+        ("touch-action", "manipulation pan-x"),
+        // One of each axis.
+        ("touch-action", "pan-x pan-left"),
+        ("touch-action", "pan-left pan-x"),
+        ("touch-action", "pan-left pan-right"),
+        ("touch-action", "pan-up pan-x pan-down"),
+        ("touch-action", "pan-down pan-y"),
+        ("touch-action", "pan-y pan-up"),
+        ("touch-action", "pinch-zoom pinch-zoom"),
+        ("touch-action", "pan-z"),
+        ("print-color-adjust", "auto"),
+        // Chrome hasn't the property's old name.
+        ("color-adjust", "exact"),
     ] {
         assert_eq!(read_back(property, value), None, "{property}: {value}");
     }
@@ -672,6 +707,7 @@ fn the_properties_parsed_only() {
         css_text("-webkit-user-select: none; -webkit-text-size-adjust: 50%"),
         "user-select: none; text-size-adjust: 50%;"
     );
+    assert_eq!(css_text("touch-action:; resize: both"), "resize: both;");
 }
 
 /// A system font: the shorthand reads back as the keyword, all its
@@ -975,7 +1011,18 @@ fn keywords_read_back_in_lowercase() {
         ("flex-direction", "column-reverse", "column-reverse"),
         ("flex-wrap", "wrap-reverse", "wrap-reverse"),
         ("justify-content", "space-evenly", "space-evenly"),
+        ("justify-content", "SAFE Center", "safe center"),
+        ("justify-content", "unsafe left", "unsafe left"),
+        ("justify-content", "right", "right"),
         ("align-content", "flex-end", "flex-end"),
+        ("align-content", "flow-start", "flow-start"),
+        ("align-content", "safe flow-end", "safe flow-end"),
+        ("align-items", "unsafe flex-start", "unsafe flex-start"),
+        ("align-self", "safe self-end", "safe self-end"),
+        ("align-self", "flow-start", "flow-start"),
+        ("justify-items", "safe right", "safe right"),
+        ("justify-self", "left", "left"),
+        ("justify-self", "unsafe flow-end", "unsafe flow-end"),
         ("align-items", "first baseline", "baseline"),
         ("align-items", "self-start", "self-start"),
         ("justify-items", "self-end", "self-end"),
@@ -1005,8 +1052,12 @@ fn keywords_read_back_in_lowercase() {
         ("text-overflow", "ELLIPSIS", "ellipsis"),
         ("float", "LEFT", "left"),
         ("float", "none", "none"),
+        ("float", "INLINE-start", "inline-start"),
+        ("float", "inline-end", "inline-end"),
         ("clear", "Both", "both"),
         ("clear", "right", "right"),
+        ("clear", "inline-start", "inline-start"),
+        ("clear", "inline-end", "inline-end"),
         ("content", "NORMAL", "normal"),
         ("content", "none", "none"),
         ("content", "'a'", "\"a\""),
@@ -1510,10 +1561,35 @@ fn invalid_values_are_not_set() {
         ("list-style", "url(a.png) url(b.png)"),
         ("list-style-type", "symbols('a')"),
         ("list-style-position", "middle"),
-        // The flow-relative values aren't supported.
-        ("float", "inline-start"),
-        ("clear", "inline-end"),
         ("float", "center"),
+        ("float", "start"),
+        ("float", "both"),
+        ("clear", "inline"),
+        // Before a position only: not a keyword of its own, a stretch, a
+        // distribution or a baseline.
+        ("justify-content", "safe"),
+        ("justify-content", "safe normal"),
+        ("justify-content", "unsafe stretch"),
+        ("align-content", "safe space-between"),
+        ("align-content", "safe space-around"),
+        ("align-content", "safe space-evenly"),
+        ("align-items", "safe baseline"),
+        ("align-items", "safe first baseline"),
+        ("align-items", "unsafe normal"),
+        ("justify-items", "safe stretch"),
+        ("align-self", "safe auto"),
+        ("justify-self", "center safe"),
+        ("justify-self", "safe unsafe center"),
+        // Only along the inline axis.
+        ("align-content", "left"),
+        ("align-items", "right"),
+        ("align-self", "safe left"),
+        ("place-items", "left"),
+        ("place-content", "left start"),
+        // Not a content alignment.
+        ("justify-content", "self-start"),
+        ("justify-content", "baseline"),
+        ("align-items", "last baseline"),
     ] {
         assert_eq!(read_back(property, value), None, "{property}: {value}");
     }
@@ -1614,6 +1690,14 @@ fn shorthands_read_back_from_their_longhands() {
         ("grid-gap", "1px 2px", "1px 2px"),
         ("place-items", "center", "center"),
         ("place-self", "auto center", "auto center"),
+        ("place-self", "safe start", "safe start"),
+        (
+            "place-self",
+            "safe start unsafe start",
+            "safe start unsafe start",
+        ),
+        ("place-items", "end left", "end left"),
+        ("place-content", "center safe right", "center safe right"),
         (
             "place-content",
             "space-between start",
@@ -1641,9 +1725,57 @@ fn shorthands_read_back_from_their_longhands() {
             "\"a\" auto [a] \"b\" auto [b] / 10px",
             "\"a\" [a] \"b\" [b] / 10px",
         ),
+        // `grid`: `grid-template`'s value, or one axis' tracks with the flow
+        // that adds the other's.
+        ("grid", "none", "none"),
+        ("grid", "none / none", "none"),
+        ("grid", "[a] 10px / auto", "[a] 10px / auto"),
+        ("grid", "\"a\" 10px / 20%", "\"a\" 10px / 20%"),
+        ("grid", "auto-flow / 100px", "none / 100px"),
+        ("grid", "auto-flow auto / 100px", "none / 100px"),
+        (
+            "grid",
+            "auto-flow 1fr 2px / none",
+            "auto-flow 1fr 2px / none",
+        ),
+        ("grid", "auto-flow DENSE / 2px", "auto-flow dense / 2px"),
+        (
+            "grid",
+            "dense auto-flow 1fr / 2px",
+            "auto-flow dense 1fr / 2px",
+        ),
+        ("grid", "none / auto-flow", "none / auto-flow"),
+        ("grid", "1px / auto-flow 2px 3px", "1px / auto-flow 2px 3px"),
+        (
+            "grid",
+            "repeat(2, 1px) / dense auto-flow",
+            "repeat(2, 1px) / auto-flow dense",
+        ),
         ("margin", "inherit", "inherit"),
         ("grid-area", "initial", "initial"),
+        ("grid", "unset", "unset"),
     ]);
+    for value in [
+        "",
+        "auto-flow",
+        "auto-flow 1px",
+        "auto-flow / auto-flow",
+        "auto-flow / auto-flow 1px",
+        "auto-flow 1px / 1px 2px [a] [b]",
+        "dense / 1px",
+        "dense auto-flow dense / 1px",
+        "auto-flow repeat(2, 1px) / 1px",
+        "auto-flow none / 1px",
+        "1px / dense",
+        "1px / auto-flow repeat(2, 1px)",
+        "1px / auto-flow 1px / 1px",
+        "\"a\" / auto-flow",
+        "none auto-flow",
+        "auto-flow column / 1px",
+        "1px",
+    ] {
+        assert_eq!(read_back("grid", value), None, "grid: {value}");
+    }
 }
 
 #[test]
@@ -1702,6 +1834,53 @@ fn shorthands_need_all_their_longhands_alike() {
     assert_eq!(block.property_value("grid-template"), "\"a\" 1px \"b\"");
 }
 
+/// `grid` reads back as the first of its syntaxes that sets its longhands,
+/// with others set after it too; as nothing where none does.
+#[test]
+fn grid_reads_back_only_as_one_of_its_syntaxes() {
+    for (css, expected) in [
+        (
+            "grid: auto-flow / 10px; grid-template-rows: 20px",
+            "20px / 10px",
+        ),
+        ("grid: 1px / 2px; grid-auto-flow: row", "1px / 2px"),
+        ("grid: none !important", "none"),
+        ("grid: none / auto-flow !important", "none / auto-flow"),
+        (
+            "grid: 1px / none; grid-auto-flow: column",
+            "1px / auto-flow",
+        ),
+        (
+            "grid: none / 2px; grid-auto-flow: dense",
+            "auto-flow dense / 2px",
+        ),
+        ("grid: none; grid-auto-rows: 3px", "auto-flow 3px / none"),
+        // Tracks along both axes and a flow, or implicit ones.
+        ("grid: 1px / 2px; grid-auto-flow: column", ""),
+        ("grid: 1px / 2px; grid-auto-flow: dense", ""),
+        ("grid: 1px / 2px; grid-auto-rows: 3px", ""),
+        ("grid: 1px / auto-flow 2px; grid-template-columns: 3px", ""),
+        // Implicit ones across the flow.
+        ("grid: auto-flow 1px / 2px; grid-auto-columns: 3px", ""),
+        ("grid: 1px / auto-flow 2px; grid-auto-rows: 3px", ""),
+        ("grid: none; grid-auto-columns: 3px", ""),
+        (
+            "grid: none; grid-auto-flow: column; grid-auto-rows: 3px",
+            "",
+        ),
+        // Areas and a flow, or without rows for them.
+        ("grid: \"a\"; grid-auto-flow: column", ""),
+        ("grid: \"a\"; grid-auto-rows: 1px", ""),
+        ("grid: none / 2px; grid-template-areas: \"a\"", ""),
+        // Not all six.
+        ("grid-template: 1px / 2px", ""),
+        ("grid: 1px / 2px; grid-auto-flow: inherit", ""),
+    ] {
+        let block = CssPropertyValueSet::parse(css);
+        assert_eq!(block.property_value("grid"), expected, "{css}");
+    }
+}
+
 #[test]
 fn css_text_groups_longhands_into_shorthands() {
     for (css, expected) in [
@@ -1716,6 +1895,11 @@ fn css_text_groups_longhands_into_shorthands() {
         (
             "background-color: blue; background: red !important; background-color: green;",
             "background: red !important;",
+        ),
+        ("grid: \"a\" 1px / 2px", "grid: \"a\" 1px / 2px;"),
+        (
+            "grid: 1px / 2px; grid-auto-flow: column",
+            "grid-template: 1px / 2px; grid-auto-rows: auto; grid-auto-columns: auto; grid-auto-flow: column;",
         ),
         // Where the first of the longhands is.
         (

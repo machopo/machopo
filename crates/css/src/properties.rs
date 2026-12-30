@@ -268,6 +268,8 @@ pub enum LonghandId {
     ScrollBehavior,
     OverflowAnchor,
     WillChange,
+    TouchAction,
+    PrintColorAdjust,
     Cursor,
     BorderImageSource,
     BorderImageSlice,
@@ -557,7 +559,7 @@ impl LonghandId {
     }
 
     /// Every longhand, in declaration order.
-    pub const ALL: [Self; 272] = [
+    pub const ALL: [Self; 274] = [
         Display,
         BoxSizing,
         Position,
@@ -772,6 +774,8 @@ impl LonghandId {
         ScrollBehavior,
         OverflowAnchor,
         WillChange,
+        TouchAction,
+        PrintColorAdjust,
         Cursor,
         BorderImageSource,
         BorderImageSlice,
@@ -1072,6 +1076,8 @@ impl LonghandId {
             "scroll-behavior" => ScrollBehavior,
             "overflow-anchor" => OverflowAnchor,
             "will-change" => WillChange,
+            "touch-action" => TouchAction,
+            "print-color-adjust" | "-webkit-print-color-adjust" => PrintColorAdjust,
             "cursor" => Cursor,
             "border-image-source" => BorderImageSource,
             "border-image-slice" => BorderImageSlice,
@@ -1351,6 +1357,8 @@ impl LonghandId {
             ScrollBehavior => "scroll-behavior",
             OverflowAnchor => "overflow-anchor",
             WillChange => "will-change",
+            TouchAction => "touch-action",
+            PrintColorAdjust => "print-color-adjust",
             Cursor => "cursor",
             BorderImageSource => "border-image-source",
             BorderImageSlice => "border-image-slice",
@@ -1852,6 +1860,7 @@ impl LonghandId {
                 | WebkitUserModify
                 | Hyphens
                 | ForcedColorAdjust
+                | PrintColorAdjust
                 | ColorScheme
                 | WebkitTapHighlightColor
                 | CaretColor
@@ -1918,12 +1927,13 @@ impl LonghandId {
                     _ => return None,
                 })
             })?),
-            // The flow-relative values (css-logical 1) aren't supported.
             Float => Value::Float(parse_keyword(input, |k| {
                 Some(match_ignore_ascii_case! { k,
                     "none" => computed_style::Float::None,
                     "left" => computed_style::Float::Left,
                     "right" => computed_style::Float::Right,
+                    "inline-start" => computed_style::Float::InlineStart,
+                    "inline-end" => computed_style::Float::InlineEnd,
                     _ => return None,
                 })
             })?),
@@ -1947,6 +1957,8 @@ impl LonghandId {
                     "none" => computed_style::Clear::None,
                     "left" => computed_style::Clear::Left,
                     "right" => computed_style::Clear::Right,
+                    "inline-start" => computed_style::Clear::InlineStart,
+                    "inline-end" => computed_style::Clear::InlineEnd,
                     "both" => computed_style::Clear::Both,
                     _ => return None,
                 })
@@ -2160,28 +2172,17 @@ impl LonghandId {
                     Some(parse_integer(input)?)
                 },
             ),
-            JustifyContent | AlignContent => Value::ContentAlignment(parse_keyword(input, |k| {
-                use computed_style::ContentAlignment::*;
-                Some(match_ignore_ascii_case! { k,
-                    "normal" => Normal,
-                    "start" => Start,
-                    "end" => End,
-                    "flex-start" => FlexStart,
-                    "flex-end" => FlexEnd,
-                    "center" => Center,
-                    "stretch" => Stretch,
-                    "space-between" => SpaceBetween,
-                    "space-around" => SpaceAround,
-                    "space-evenly" => SpaceEvenly,
-                    _ => return None,
-                })
-            })?),
-            AlignItems | JustifyItems => Value::ItemAlignment(parse_item_alignment(input)?),
+            JustifyContent | AlignContent => {
+                Value::ContentAlignment(parse_content_alignment(input, self == JustifyContent)?)
+            }
+            AlignItems | JustifyItems => {
+                Value::ItemAlignment(parse_item_alignment(input, self == JustifyItems)?)
+            }
             AlignSelf | JustifySelf => Value::AlignSelf(
                 if input.try_parse(|i| i.expect_ident_matching("auto")).is_ok() {
                     None
                 } else {
-                    Some(parse_item_alignment(input)?)
+                    Some(parse_item_alignment(input, self == JustifySelf)?)
                 },
             ),
             RowGap | ColumnGap => Value::Gap(
@@ -2594,6 +2595,14 @@ impl LonghandId {
                 })
             })?),
             WillChange => Value::WillChange(crate::will_change::parse(input)?),
+            TouchAction => Value::TouchAction(parse_touch_action(input)?),
+            PrintColorAdjust => Value::PrintColorAdjust(parse_keyword(input, |k| {
+                Some(match_ignore_ascii_case! { k,
+                    "economy" => computed_style::PrintColorAdjust::Economy,
+                    "exact" => computed_style::PrintColorAdjust::Exact,
+                    _ => return None,
+                })
+            })?),
             Cursor => Value::Cursor(Box::new(crate::cursor::parse(input)?)),
             TransitionProperty => Value::TransitionProperties(parse_transition_property(input)?),
             TransitionDuration => Value::Times(parse_list(input, |i| parse_time(i, true))?),
@@ -3128,34 +3137,131 @@ fn parse_non_negative_number<'i>(input: &mut Parser<'i, '_>) -> ParseResult<'i, 
     parse_number_at_least(input, 0.0)
 }
 
-/// `align-items`' values (`align-self`'s but `auto`).
+/// `<overflow-position>?` (css-align 3 § 4.4): `safe` or `unsafe`, if one
+/// is there. Only a position goes after it.
+fn parse_overflow_alignment(input: &mut Parser) -> computed_style::OverflowAlignment {
+    use computed_style::OverflowAlignment;
+    input
+        .try_parse(|i| {
+            parse_keyword(i, |k| {
+                Some(match_ignore_ascii_case! { k,
+                    "safe" => OverflowAlignment::Safe,
+                    "unsafe" => OverflowAlignment::Unsafe,
+                    _ => return None,
+                })
+            })
+        })
+        .unwrap_or(OverflowAlignment::Default)
+}
+
+/// `align-content`'s values, and `justify-content`'s (if `justify`), which
+/// also have `left` and `right`.
+fn parse_content_alignment<'i>(
+    input: &mut Parser<'i, '_>,
+    justify: bool,
+) -> ParseResult<'i, computed_style::ContentAlignment> {
+    use computed_style::{ContentPosition::*, OverflowAlignment};
+    let overflow = parse_overflow_alignment(input);
+    let alone = overflow == OverflowAlignment::Default;
+    let position = parse_keyword(input, |k| {
+        Some(match_ignore_ascii_case! { k,
+            "normal" if alone => Normal,
+            "stretch" if alone => Stretch,
+            "space-between" if alone => SpaceBetween,
+            "space-around" if alone => SpaceAround,
+            "space-evenly" if alone => SpaceEvenly,
+            "start" => Start,
+            "end" => End,
+            "flex-start" => FlexStart,
+            "flex-end" => FlexEnd,
+            "flow-start" => FlowStart,
+            "flow-end" => FlowEnd,
+            "center" => Center,
+            "left" if justify => Left,
+            "right" if justify => Right,
+            _ => return None,
+        })
+    })?;
+    Ok(computed_style::ContentAlignment { position, overflow })
+}
+
+/// `align-items`' values (`align-self`'s but `auto`), and `justify-items`'
+/// and `justify-self`'s (if `justify`), which also have `left` and `right`.
 fn parse_item_alignment<'i>(
     input: &mut Parser<'i, '_>,
+    justify: bool,
 ) -> ParseResult<'i, computed_style::ItemAlignment> {
-    use computed_style::ItemAlignment::*;
+    use computed_style::{ItemAlignment, ItemPosition::*, OverflowAlignment};
     // `first baseline` is `baseline`.
     if input
         .try_parse(|i| i.expect_ident_matching("first"))
         .is_ok()
     {
         input.expect_ident_matching("baseline")?;
-        return Ok(Baseline);
+        return Ok(ItemAlignment::at(Baseline));
     }
-    parse_keyword(input, |k| {
+    let overflow = parse_overflow_alignment(input);
+    let alone = overflow == OverflowAlignment::Default;
+    let position = parse_keyword(input, |k| {
         Some(match_ignore_ascii_case! { k,
-            "normal" => Normal,
-            "stretch" => Stretch,
+            "normal" if alone => Normal,
+            "stretch" if alone => Stretch,
+            "baseline" if alone => Baseline,
             "start" => Start,
             "end" => End,
             "self-start" => SelfStart,
             "self-end" => SelfEnd,
             "flex-start" => FlexStart,
             "flex-end" => FlexEnd,
+            "flow-start" => FlowStart,
+            "flow-end" => FlowEnd,
             "center" => Center,
-            "baseline" => Baseline,
+            "left" if justify => Left,
+            "right" if justify => Right,
             _ => return None,
         })
-    })
+    })?;
+    Ok(ItemAlignment { position, overflow })
+}
+
+/// `touch-action` (Pointer Events 3 § 8): `auto | none | manipulation | [ [
+/// pan-x | pan-left | pan-right ] || [ pan-y | pan-up | pan-down ] ||
+/// pinch-zoom ]`.
+fn parse_touch_action<'i>(
+    input: &mut Parser<'i, '_>,
+) -> ParseResult<'i, computed_style::TouchAction> {
+    use computed_style::{TouchAction, TouchPan};
+    if let Ok(keyword) = input.try_parse(|i| {
+        parse_keyword(i, |k| {
+            Some(match_ignore_ascii_case! { k,
+                "auto" => TouchAction::Auto,
+                "none" => TouchAction::None,
+                "manipulation" => TouchAction::Manipulation,
+                _ => return None,
+            })
+        })
+    }) {
+        return Ok(keyword);
+    }
+    let (mut x, mut y, mut pinch_zoom) = (None, None, false);
+    let mut pan = |i: &mut Parser<'i, '_>| {
+        parse_keyword(i, |k| {
+            match_ignore_ascii_case! { k,
+                "pan-x" if x.is_none() => x = Some(TouchPan::Both),
+                "pan-left" if x.is_none() => x = Some(TouchPan::Start),
+                "pan-right" if x.is_none() => x = Some(TouchPan::End),
+                "pan-y" if y.is_none() => y = Some(TouchPan::Both),
+                "pan-up" if y.is_none() => y = Some(TouchPan::Start),
+                "pan-down" if y.is_none() => y = Some(TouchPan::End),
+                "pinch-zoom" if !pinch_zoom => pinch_zoom = true,
+                _ => return None,
+            }
+            Some(())
+        })
+    };
+    pan(input)?;
+    while input.try_parse(&mut pan).is_ok() {}
+    Ok(TouchAction::Pan { x, y, pinch_zoom })
 }
 
 /// Which base keyword grammar `SizeValue::parse` accepts.
@@ -3554,6 +3660,8 @@ pub enum Value {
     OverflowAnchor(computed_style::OverflowAnchor),
     /// `will-change`: `None` is `auto`.
     WillChange(Option<Arc<computed_style::WillChange>>),
+    TouchAction(computed_style::TouchAction),
+    PrintColorAdjust(computed_style::PrintColorAdjust),
     Cursor(Box<crate::cursor::SpecifiedCursor>),
     BorderImageSource(Box<SpecifiedImage>),
     BorderImageSlice(Box<computed_style::BorderImageSlice>),
@@ -3766,6 +3874,8 @@ impl Value {
             | Self::ScrollBehavior(_)
             | Self::OverflowAnchor(_)
             | Self::WillChange(_)
+            | Self::TouchAction(_)
+            | Self::PrintColorAdjust(_)
             | Self::Cursor(_)
             | Self::BorderImageSlice(_)
             | Self::BorderImageRepeat(..)
@@ -3998,6 +4108,9 @@ pub enum Shorthand {
     /// `grid-template`: `none`, rows `/` columns, or each row's area
     /// string with its line names and size, then `/` and the columns.
     GridTemplate,
+    /// `grid`: `grid-template`'s value, or one axis' tracks and `auto-flow`
+    /// with the other's implicit ones.
+    Grid,
     /// `place-content` (0) / `-items` (1) / `-self` (2): index into
     /// `PLACE_SHORTHANDS`.
     Place(u8),
@@ -4093,6 +4206,7 @@ impl Shorthand {
             "grid-column" => Self::GridLines(1),
             "grid-area" => Self::GridArea,
             "grid-template" => Self::GridTemplate,
+            "grid" => Self::Grid,
             "place-content" => Self::Place(0),
             "place-items" => Self::Place(1),
             "place-self" => Self::Place(2),
@@ -4141,6 +4255,7 @@ impl Shorthand {
             Self::GridLines(i) => GRID_LINES_SHORTHANDS[usize::from(i)].0,
             Self::GridArea => "grid-area",
             Self::GridTemplate => "grid-template",
+            Self::Grid => "grid",
             Self::Place(i) => PLACE_SHORTHANDS[usize::from(i)].0,
             Self::Pair(i) => PAIRS[usize::from(i)].0,
             Self::FlowBorderSide(i) => [
@@ -4158,7 +4273,7 @@ impl Shorthand {
     }
 
     /// Every shorthand, each once.
-    pub(crate) const ALL: [Self; 60] = [
+    pub(crate) const ALL: [Self; 61] = [
         Self::All,
         Self::Sides(0),
         Self::Sides(1),
@@ -4195,6 +4310,7 @@ impl Shorthand {
         Self::GridLines(1),
         Self::GridArea,
         Self::GridTemplate,
+        Self::Grid,
         Self::Place(0),
         Self::Place(1),
         Self::Place(2),
@@ -4389,6 +4505,14 @@ impl Shorthand {
                 f(GridTemplateRows);
                 f(GridTemplateColumns);
                 f(GridTemplateAreas);
+            }
+            Self::Grid => {
+                f(GridTemplateRows);
+                f(GridTemplateColumns);
+                f(GridTemplateAreas);
+                f(GridAutoFlow);
+                f(GridAutoRows);
+                f(GridAutoColumns);
             }
             Self::Transition => {
                 for &id in &TRANSITION {
@@ -4698,6 +4822,7 @@ impl Shorthand {
                     .collect())
             }
             Self::GridTemplate => parse_grid_template(input),
+            Self::Grid => parse_grid(input),
             Self::Transition => parse_transition(input),
             Self::AnimationRange => parse_animation_range(input),
             Self::Place(i) => {
@@ -5197,6 +5322,76 @@ fn parse_grid_template<'i>(input: &mut Parser<'i, '_>) -> ParseResult<'i, Vec<Va
         Value::TrackList(Box::new(rows)),
         Value::TrackList(Box::new(columns)),
         Value::Areas(Some(areas)),
+    ])
+}
+
+/// The `grid` shorthand: `<'grid-template'>`; `<'grid-template-rows'> / [
+/// auto-flow && dense? ] <'grid-auto-columns'>?`; or `[ auto-flow && dense? ]
+/// <'grid-auto-rows'>? / <'grid-template-columns'>` (css-grid 2, "grid").
+/// What the syntax used leaves out is reset to its initial value.
+fn parse_grid<'i>(input: &mut Parser<'i, '_>) -> ParseResult<'i, Vec<Value>> {
+    use computed_style::{GridAutoFlow, TrackBreadth, TrackList, TrackSize};
+
+    /// `[ auto-flow && dense? ]`: whether it is `dense`.
+    fn auto_flow<'i>(input: &mut Parser<'i, '_>) -> ParseResult<'i, bool> {
+        let dense = |i: &mut Parser<'i, '_>| {
+            i.try_parse(|i| i.expect_ident_matching("dense").map(|_| ()))
+                .is_ok()
+        };
+        let before = dense(input);
+        input.expect_ident_matching("auto-flow")?;
+        Ok(before || dense(input))
+    }
+    let auto = || -> Arc<[TrackSize<LengthPercentage>]> {
+        Arc::new([TrackSize::Breadth(TrackBreadth::Auto)])
+    };
+    let auto_tracks = |i: &mut Parser<'i, '_>| {
+        i.try_parse(crate::grid::parse_track_sizes)
+            .unwrap_or_else(|_| auto())
+    };
+    let tracks = |list: TrackList<LengthPercentage>| Value::TrackList(Box::new(list));
+
+    // It takes `none` only alone, not as the rows of `none / auto-flow`.
+    if let Ok(mut values) = input.try_parse(parse_grid_template) {
+        values.extend([
+            Value::GridAutoFlow(GridAutoFlow::Row),
+            Value::TrackSizes(auto()),
+            Value::TrackSizes(auto()),
+        ]);
+        return Ok(values);
+    }
+    if let Ok(dense) = input.try_parse(auto_flow) {
+        let rows = auto_tracks(input);
+        input.expect_delim('/')?;
+        let columns = parse_track_list(input)?;
+        return Ok(vec![
+            tracks(TrackList::none()),
+            tracks(columns),
+            Value::Areas(None),
+            Value::GridAutoFlow(if dense {
+                GridAutoFlow::RowDense
+            } else {
+                GridAutoFlow::Row
+            }),
+            Value::TrackSizes(rows),
+            Value::TrackSizes(auto()),
+        ]);
+    }
+    let rows = parse_track_list(input)?;
+    input.expect_delim('/')?;
+    let dense = auto_flow(input)?;
+    let columns = auto_tracks(input);
+    Ok(vec![
+        tracks(rows),
+        tracks(TrackList::none()),
+        Value::Areas(None),
+        Value::GridAutoFlow(if dense {
+            GridAutoFlow::ColumnDense
+        } else {
+            GridAutoFlow::Column
+        }),
+        Value::TrackSizes(auto()),
+        Value::TrackSizes(columns),
     ])
 }
 
@@ -5831,10 +6026,14 @@ pub fn apply(
             computed_style::FlexBasis::Size(computed_style::Size::fit_content_limit(v.compute(cx)))
         ),
         (Order, Value::Integer(v)) => set_flex!(style, order, v),
-        (JustifyContent, Value::ContentAlignment(v)) => set_flex!(style, justify_content, v),
-        (AlignContent, Value::ContentAlignment(v)) => set_flex!(style, align_content, v),
-        (AlignItems, Value::ItemAlignment(v)) => set_flex!(style, align_items, v),
-        (AlignSelf, Value::AlignSelf(v)) => set_flex!(style, align_self, v),
+        (JustifyContent, Value::ContentAlignment(v)) => {
+            set_flex!(style, justify_content, v.computed())
+        }
+        (AlignContent, Value::ContentAlignment(v)) => set_flex!(style, align_content, v.computed()),
+        (AlignItems, Value::ItemAlignment(v)) => set_flex!(style, align_items, v.computed()),
+        (AlignSelf, Value::AlignSelf(v)) => {
+            set_flex!(style, align_self, v.map(|v| v.computed()))
+        }
         // `normal` is 0 in flex and grid layout, the only ones with gaps
         // so far.
         (RowGap, Value::Gap(v)) => set_flex!(style, row_gap, v.map_or(ZERO_GAP, |v| v.compute(cx))),
@@ -5860,8 +6059,10 @@ pub fn apply(
         (GridRowEnd, Value::GridLine(v)) => style.rare_mut().grid_row_end = *v,
         (GridColumnStart, Value::GridLine(v)) => style.rare_mut().grid_column_start = *v,
         (GridColumnEnd, Value::GridLine(v)) => style.rare_mut().grid_column_end = *v,
-        (JustifyItems, Value::ItemAlignment(v)) => set_flex!(style, justify_items, v),
-        (JustifySelf, Value::AlignSelf(v)) => set_flex!(style, justify_self, v),
+        (JustifyItems, Value::ItemAlignment(v)) => set_flex!(style, justify_items, v.computed()),
+        (JustifySelf, Value::AlignSelf(v)) => {
+            set_flex!(style, justify_self, v.map(|v| v.computed()))
+        }
         (FontFamily, Value::FontFamily(v)) => set_font!(style, family, v),
         (FontFamily, Value::SystemFont(_)) => set_font!(
             style,
@@ -6078,6 +6279,10 @@ pub fn apply(
         (Resize, Value::Resize(v)) => style.rare_mut().resize = v,
         (ScrollBehavior, Value::ScrollBehavior(v)) => style.rare_mut().scroll_behavior = v,
         (OverflowAnchor, Value::OverflowAnchor(v)) => style.rare_mut().overflow_anchor = v,
+        (TouchAction, Value::TouchAction(v)) => style.rare_mut().touch_action = v.computed(),
+        (PrintColorAdjust, Value::PrintColorAdjust(v)) => {
+            style.rare_inherited_mut().print_color_adjust = v
+        }
         (WillChange, Value::WillChange(v)) => {
             if style.rare.will_change != v {
                 style.rare_mut().will_change = v;
@@ -6601,6 +6806,10 @@ fn copy(id: LonghandId, from: &ComputedStyle, to: &mut ComputedStyle) {
         Resize => to.rare_mut().resize = from.rare.resize,
         ScrollBehavior => to.rare_mut().scroll_behavior = from.rare.scroll_behavior,
         OverflowAnchor => to.rare_mut().overflow_anchor = from.rare.overflow_anchor,
+        TouchAction => to.rare_mut().touch_action = from.rare.touch_action,
+        PrintColorAdjust => {
+            to.rare_inherited_mut().print_color_adjust = from.rare_inherited.print_color_adjust
+        }
         WillChange => {
             if to.rare.will_change != from.rare.will_change {
                 to.rare_mut().will_change = from.rare.will_change.clone();

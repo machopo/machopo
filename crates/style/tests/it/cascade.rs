@@ -11,7 +11,7 @@ use std::sync::Arc;
 use computed_style::{
     BackgroundAttachment, BackgroundBox, BackgroundClip, BackgroundImage, BackgroundRepeat,
     BackgroundSize, BoxSizing, ComputedStyle, Content, ContentItem, Display, FlexBasis,
-    GradientItem, GradientKind, GradientPosition, ItemAlignment, LengthPercentage,
+    GradientItem, GradientKind, GradientPosition, ItemAlignment, ItemPosition, LengthPercentage,
     LengthPercentageOrAuto, LinearDirection, MaxSize, Position2D, PositionComponent, PseudoId,
     RadialShape, RadialSize, Sides, Size, StyleColor, VerticalSide,
 };
@@ -496,9 +496,18 @@ fn atomic_inlines_are_blockified_as_items_and_as_the_root() {
     assert_eq!(style_of(&s, "root").display, Display::Grid);
 }
 
+/// `justify-content` or `align-content` at `position`, without `safe` or
+/// `unsafe`.
+fn content(position: computed_style::ContentPosition) -> computed_style::ContentAlignment {
+    computed_style::ContentAlignment {
+        position,
+        overflow: computed_style::OverflowAlignment::Default,
+    }
+}
+
 #[test]
 fn flex_properties() {
-    use computed_style::{ContentAlignment, FlexDirection, FlexWrap, ItemAlignment};
+    use computed_style::{ContentAlignment, ContentPosition, FlexDirection, FlexWrap};
     let s = styles(
         "<div id=initial></div>
          <div id=longhands style='flex-direction: column-reverse; flex-wrap: wrap-reverse;
@@ -507,7 +516,7 @@ fn flex_properties() {
            align-self: self-end; row-gap: 1em; column-gap: normal'></div>
          <div id=flow style='flex-flow: wrap column; gap: 3px 4%'></div>
          <div id=flow-wrap-only style='flex-flow: wrap; gap: 5px'></div>
-         <div id=invalid style='flex-grow: -1; flex-shrink: 1px; order: 1.5; justify-content: left;
+         <div id=invalid style='flex-grow: -1; flex-shrink: 1px; order: 1.5; justify-content: safe stretch;
            align-items: last baseline; align-self: space-between; row-gap: -1px;
            flex-basis: none; flex-direction: row-reverse; flex-direction: inherit-not'></div>",
     );
@@ -523,9 +532,9 @@ fn flex_properties() {
         (0.0, 1.0, &FlexBasis::Size(Size::Auto))
     );
     assert_eq!(initial.flex.order, 0);
-    assert_eq!(initial.flex.justify_content, ContentAlignment::Normal);
-    assert_eq!(initial.flex.align_content, ContentAlignment::Normal);
-    assert_eq!(initial.flex.align_items, ItemAlignment::Normal);
+    assert_eq!(initial.flex.justify_content, ContentAlignment::NORMAL);
+    assert_eq!(initial.flex.align_content, ContentAlignment::NORMAL);
+    assert_eq!(initial.flex.align_items, ItemAlignment::NORMAL);
     assert_eq!(initial.flex.align_self, None);
     assert_eq!(initial.flex.row_gap, LengthPercentage::ZERO);
     assert_eq!(initial.flex.column_gap, LengthPercentage::ZERO);
@@ -536,10 +545,19 @@ fn flex_properties() {
     assert_eq!((l.flex.flex_grow, l.flex.flex_shrink), (2.5, 0.0));
     assert_eq!(l.flex.flex_basis, FlexBasis::Size(Size::Percent(50.0)));
     assert_eq!(l.flex.order, -2);
-    assert_eq!(l.flex.justify_content, ContentAlignment::SpaceEvenly);
-    assert_eq!(l.flex.align_content, ContentAlignment::FlexEnd);
-    assert_eq!(l.flex.align_items, ItemAlignment::Baseline);
-    assert_eq!(l.flex.align_self, Some(ItemAlignment::SelfEnd));
+    assert_eq!(
+        l.flex.justify_content,
+        content(ContentPosition::SpaceEvenly)
+    );
+    assert_eq!(l.flex.align_content, content(ContentPosition::FlowEnd));
+    assert_eq!(
+        l.flex.align_items,
+        ItemAlignment::at(ItemPosition::Baseline)
+    );
+    assert_eq!(
+        l.flex.align_self,
+        Some(ItemAlignment::at(ItemPosition::SelfEnd))
+    );
     assert_eq!(l.flex.row_gap, LengthPercentage::Px(16.0));
     assert_eq!(l.flex.column_gap, LengthPercentage::ZERO);
 
@@ -579,8 +597,8 @@ fn flex_properties() {
             0.0,
             1.0,
             0,
-            ContentAlignment::Normal,
-            ItemAlignment::Normal,
+            ContentAlignment::NORMAL,
+            ItemAlignment::NORMAL,
             None,
             &LengthPercentage::ZERO,
             &FlexBasis::Size(Size::Auto)
@@ -2374,7 +2392,7 @@ fn grid_properties() {
            grid-template-columns: 1fr repeat(auto-fit, 10px); grid-template-columns: -5px;
            grid-template-columns: minmax(1fr, 10px); grid-row-start: 2; grid-row-start: 0;
            grid-row-start: span; grid-row-start: span 0; grid-auto-flow: row column;
-           justify-self: left'></div>",
+           justify-self: safe auto'></div>",
     );
     let px = |v| TrackBreadth::LengthPercentage(LengthPercentage::Px(v));
     let breadth = TrackSize::Breadth;
@@ -2390,7 +2408,7 @@ fn grid_properties() {
         ),
         (GridLine::Auto, GridLine::Auto)
     );
-    assert_eq!(initial.flex.justify_items, ItemAlignment::Normal);
+    assert_eq!(initial.flex.justify_items, ItemAlignment::NORMAL);
     assert_eq!(initial.flex.justify_self, None);
 
     let g = style_of(&s, "g");
@@ -2441,8 +2459,14 @@ fn grid_properties() {
         ),
         (GridLine::Line(-1), GridLine::Auto)
     );
-    assert_eq!(g.flex.justify_items, ItemAlignment::Center);
-    assert_eq!(g.flex.justify_self, Some(ItemAlignment::End));
+    assert_eq!(
+        g.flex.justify_items,
+        ItemAlignment::at(ItemPosition::Center)
+    );
+    assert_eq!(
+        g.flex.justify_self,
+        Some(ItemAlignment::at(ItemPosition::End))
+    );
 
     let a = style_of(&s, "area");
     assert_eq!(
@@ -2497,7 +2521,7 @@ fn grid_properties() {
 
 #[test]
 fn place_and_gap_shorthands() {
-    use computed_style::ContentAlignment;
+    use computed_style::ContentPosition;
     let s = styles(
         "<div id=one style='place-items: center; place-self: start; place-content: space-between'></div>
          <div id=two style='place-items: end stretch; place-self: auto center;
@@ -2507,31 +2531,43 @@ fn place_and_gap_shorthands() {
     let one = style_of(&s, "one");
     assert_eq!(
         (one.flex.align_items, one.flex.justify_items),
-        (ItemAlignment::Center, ItemAlignment::Center)
+        (
+            ItemAlignment::at(ItemPosition::Center),
+            ItemAlignment::at(ItemPosition::Center)
+        )
     );
     assert_eq!(
         (one.flex.align_self, one.flex.justify_self),
-        (Some(ItemAlignment::Start), Some(ItemAlignment::Start))
+        (
+            Some(ItemAlignment::at(ItemPosition::Start)),
+            Some(ItemAlignment::at(ItemPosition::Start))
+        )
     );
     assert_eq!(
         (one.flex.align_content, one.flex.justify_content),
         (
-            ContentAlignment::SpaceBetween,
-            ContentAlignment::SpaceBetween
+            content(ContentPosition::SpaceBetween),
+            content(ContentPosition::SpaceBetween)
         )
     );
     let two = style_of(&s, "two");
     assert_eq!(
         (two.flex.align_items, two.flex.justify_items),
-        (ItemAlignment::End, ItemAlignment::Stretch)
+        (
+            ItemAlignment::at(ItemPosition::End),
+            ItemAlignment::at(ItemPosition::Stretch)
+        )
     );
     assert_eq!(
         (two.flex.align_self, two.flex.justify_self),
-        (None, Some(ItemAlignment::Center))
+        (None, Some(ItemAlignment::at(ItemPosition::Center)))
     );
     assert_eq!(
         (two.flex.align_content, two.flex.justify_content),
-        (ContentAlignment::Center, ContentAlignment::FlexEnd)
+        (
+            content(ContentPosition::Center),
+            content(ContentPosition::FlowEnd)
+        )
     );
     assert_eq!(
         (&two.flex.row_gap, &two.flex.column_gap),

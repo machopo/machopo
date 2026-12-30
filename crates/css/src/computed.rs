@@ -32,16 +32,17 @@ use crate::property_registry::{PropertyRegistry, resolve_computed_custom_value_c
 use crate::property_set::{CssPropertyValueSet, is_custom_property_name};
 use crate::serialize::{
     border_collapse_name, border_style_name, box_sizing_name, caption_side_name, clear_name,
-    color_scheme_to_css, content_alignment_name, counter_changes, counter_reset, direction_name,
+    color_scheme_to_css, content_alignment_to_css, counter_changes, counter_reset, direction_name,
     display_name, empty_cells_name, fill_rule_name, flex_direction_name, flex_wrap_name,
     float_name, font_smoothing_name, font_style_name, forced_color_adjust_name, hyphens_name,
-    image_rendering_name, item_alignment_name, list_style_position_name, list_style_type,
+    image_rendering_name, item_alignment_to_css, list_style_position_name, list_style_type,
     outline_style_name, overflow_anchor_name, overflow_wrap_name, percent_to_css,
-    pointer_events_name, position_name, resize_name, scroll_behavior_name, stroke_linecap_name,
-    stroke_linejoin_name, table_layout_name, text_align_name, text_decoration_line_to_css,
-    text_overflow_name, text_rendering_name, text_transform_name, text_wrap_mode_name,
-    unicode_bidi_name, user_modify_name, user_select_name, vertical_align_name, visibility_name,
-    white_space_collapse_name, word_break_name,
+    pointer_events_name, position_name, print_color_adjust_name, resize_name, scroll_behavior_name,
+    stroke_linecap_name, stroke_linejoin_name, table_layout_name, text_align_name,
+    text_decoration_line_to_css, text_overflow_name, text_rendering_name, text_transform_name,
+    text_wrap_mode_name, touch_action_to_css, unicode_bidi_name, user_modify_name,
+    user_select_name, vertical_align_name, visibility_name, white_space_collapse_name,
+    word_break_name,
 };
 use crate::svg::{d_to_css, url_to_css};
 use crate::values::write_number;
@@ -892,13 +893,10 @@ fn longhand_to_css(style: &ComputedStyle, id: LonghandId, dest: &mut String) {
             computed_style::FlexBasis::Size(size) => size_to_css(size, dest),
         },
         Order => dest.push_str(&style.flex.order.to_string()),
-        JustifyContent => dest.push_str(content_alignment_name(style.flex.justify_content)),
-        AlignContent => dest.push_str(content_alignment_name(style.flex.align_content)),
-        AlignItems => dest.push_str(item_alignment_name(style.flex.align_items)),
-        AlignSelf => match style.flex.align_self {
-            None => dest.push_str("auto"),
-            Some(alignment) => dest.push_str(item_alignment_name(alignment)),
-        },
+        JustifyContent => content_alignment_to_css(style.flex.justify_content, dest),
+        AlignContent => content_alignment_to_css(style.flex.align_content, dest),
+        AlignItems => item_alignment_to_css(Some(style.flex.align_items), dest),
+        AlignSelf => item_alignment_to_css(style.flex.align_self, dest),
         RowGap => length_percentage(&style.flex.row_gap, dest),
         ColumnGap => length_percentage(&style.flex.column_gap, dest),
         GridTemplateColumns => track_list_to_css(&style.rare.grid_template_columns, dest),
@@ -911,11 +909,8 @@ fn longhand_to_css(style: &ComputedStyle, id: LonghandId, dest: &mut String) {
         GridRowEnd => grid_line_to_css(&style.rare.grid_row_end, dest),
         GridColumnStart => grid_line_to_css(&style.rare.grid_column_start, dest),
         GridColumnEnd => grid_line_to_css(&style.rare.grid_column_end, dest),
-        JustifyItems => dest.push_str(item_alignment_name(style.flex.justify_items)),
-        JustifySelf => match style.flex.justify_self {
-            None => dest.push_str("auto"),
-            Some(alignment) => dest.push_str(item_alignment_name(alignment)),
-        },
+        JustifyItems => item_alignment_to_css(Some(style.flex.justify_items), dest),
+        JustifySelf => item_alignment_to_css(style.flex.justify_self, dest),
         ZIndex => match style.box_data.z_index {
             None => dest.push_str("auto"),
             Some(index) => dest.push_str(&index.to_string()),
@@ -1083,6 +1078,10 @@ fn longhand_to_css(style: &ComputedStyle, id: LonghandId, dest: &mut String) {
         ScrollBehavior => dest.push_str(scroll_behavior_name(style.rare.scroll_behavior)),
         OverflowAnchor => dest.push_str(overflow_anchor_name(style.rare.overflow_anchor)),
         WillChange => crate::will_change::to_css(style.rare.will_change.as_deref(), dest),
+        TouchAction => touch_action_to_css(style.rare.touch_action, dest),
+        PrintColorAdjust => dest.push_str(print_color_adjust_name(
+            style.rare_inherited.print_color_adjust,
+        )),
         Cursor => crate::cursor::to_css(&style.rare_inherited.cursor, dest),
         BorderImageSource => crate::border_image::source_to_css(style, dest),
         BorderImageSlice => crate::border_image::slice_to_css(&style.rare.border_image.slice, dest),

@@ -243,6 +243,41 @@ fn absolute_boxes_are_aligned_and_take_grid_areas() {
     assert_eq!(laid.rects["in-grid"], RectF::new(100.0, 250.0, 100.0, 50.0));
 }
 
+/// An out-of-flow box larger than its containing block: aligned without
+/// `safe` or `unsafe`, it is moved to overflow as little as it can, from the
+/// start; `unsafe` leaves it where it is aligned, and `safe` puts it at the
+/// start (css-align 3 § 4.4.1). `left` and `right` are its containing
+/// block's.
+#[test]
+fn absolute_boxes_are_aligned_safely() {
+    let x = |cb: &str, item: &str| {
+        lay_out(&format!(
+            "<style>body {{ margin: 0 }}</style>
+             <div style='position: relative; width: 100px; height: 100px; margin-left: 100px;
+               {cb}'><div id=i style='position: absolute; inset: 0; height: 10px; {item}'></div>
+             </div>"
+        ))
+        .rect("i")
+        .x - 100.0
+    };
+    for (cb, item, expected) in [
+        ("", "width: 120px; justify-self: center", 0.0),
+        ("", "width: 120px; justify-self: unsafe center", -10.0),
+        ("", "width: 120px; justify-self: safe center", 0.0),
+        ("", "width: 20px; justify-self: safe center", 40.0),
+        ("", "width: 20px; justify-self: right", 80.0),
+        ("", "width: 20px; justify-self: left; direction: rtl", 0.0),
+        ("direction: rtl", "width: 20px; justify-self: left", 0.0),
+        (
+            "direction: rtl",
+            "width: 20px; justify-self: right; direction: ltr",
+            80.0,
+        ),
+    ] {
+        assert_eq!(x(cb, item), expected, "{cb} | {item}");
+    }
+}
+
 /// A fixed box is laid out against the viewport, however deep it sits and
 /// whatever is positioned around it, and is no part of what can be
 /// scrolled to.

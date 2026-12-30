@@ -118,19 +118,23 @@
 2. `<rows> / auto-flow dense? <auto-columns>?`；
 3. `auto-flow dense? <auto-rows>? / <columns>`。
 
-共用現有的 `grid-template` 和 track list 的解析。寫回來時照 Blink：六個 longhand 湊不成其中一種寫法就是空字串。
+共用現有的 `grid-template` 和 track list 的解析。寫回來時，六個 longhand 湊不成其中一種寫法就是空字串。Blink 也這樣，但有一種它漏看：`auto-flow` 寫在欄的時候，另外設的 `grid-auto-rows` 會不見（讀回來的寫法設不回原本的值），這裡寫成空字串。`getComputedStyle()` 的 `grid` 也照規範寫最短的，Chrome 寫六個 longhand。
+
+沒有子元素的 grid 容器也照格線的大小撐開：以前一律當成空的盒子，`grid` 收下之後才露出來（`css-grid/abspos/positioned-grid-items-019.html` 的參考頁是一個空的 `inline-grid`）。
 
 ### 對齊
 
 taffy 已經有 `safe`／`unsafe`（flex、grid、block 的 `justify-self`、絕對定位），現在只是沒有值可以給它，所以這一塊是解析、寫回來和對應。
 
 - `safe center`：放不下時改成靠開頭。`unsafe center`：照樣置中，兩邊都切掉。沒寫的，絕對定位以外和 `unsafe` 一樣。
-- `left`、`right` 只有 `justify-*` 收，照容器的方向換成 `start` 或 `end`；直的 flex 容器裡都是 `start`。
+- `left`、`right` 只有 `justify-*` 收，照容器的方向換成 `start` 或 `end`；直的 flex 容器裡都是 `start`。`justify-self` 的看不到容器，照項目自己的方向換成 `self-start` 或 `self-end`，taffy 再照容器的方向換回來。
+- `self-start`、`self-end` 照項目自己的方向，以前當成容器的 `start`、`end`。
+- `justify-items` 只給容器的子元素：不算到旁邊文字的匿名盒子（Blink 一律撐滿），也不算到 inline 元素裡的 block（它的 parent 是那個 inline 元素）。以前就不對，但只有寫 `center`、`end` 才看得出來；收下 `right` 之後，兩份 WPT 才露出來，所以一起改。
 - `flow-start`、`flow-end` 是 `flex-start`、`flex-end` 的新名字，Chrome 的 `getComputedStyle()` 也改寫成新的（`flex-start` 變成 `flow-start`）。照做。
 
 ### `float` 和 `clear` 的 `inline-start`、`inline-end`
 
-照 containing block 的方向換成左或右，不是元素自己的 `direction`。換的地方在 `layout` 接上父子盒子的時候，那裡知道容器是誰；computed value 維持原樣。容器的 `direction` 變了，它的 float 要跟著重算。
+照 containing block 的方向換成左或右，不是元素自己的 `direction`。換的地方在 `layout` 接上父子盒子的時候（`BoxTree::resolve_in_container`），那裡知道容器是誰；computed value 維持原樣。容器的 `direction` 變了，它的 float 要跟著重算。
 
 ### 只要收下的
 

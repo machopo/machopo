@@ -3,18 +3,21 @@
 # (`10ch`, `2lh`, `1ex + 1cap + 1ic`, and root-relative `1rlh`) and `env()`
 # (a name with a value, and one without, whose fallback is a `var()`), and a
 # `position: fixed` tag in a card with `will-change: transform`, which is
-# placed against the card. Toggling narrows the track (the tag stays at the
-# card's edge), changes the `var()` and enlarges the local font/line-height
-# so local units grow while `1rlh` stays tied to the root element.
+# placed against the card; steps with `justify-content: safe center`, a label
+# with `float: inline-end` and a grid from the `grid` shorthand. Toggling
+# narrows the track (the tag stays at the card's edge, and the steps, which no
+# longer fit, start at theirs instead of losing the first one), changes the
+# `var()` and enlarges the local font/line-height so local units grow while
+# `1rlh` stays tied to the root element.
 navigate about:demo
 wait-loaded
 scroll-to #css-values-demo
-wait-text #cv-note "min=300px, clamp=260px, env=200px+6px, fixed=in the card, 2lh=48px, units=ok."
+wait-text #cv-note "min=300px, clamp=260px, env=200px+6px, fixed=in the card, steps=59px, label=right, grid=1:2, 2lh=48px, units=ok."
 screenshot css-values-initial
 capture initial
 click #cv-toggle
-wait-text #cv-note "min=240px, clamp=180px, env=120px+6px, fixed=in the card, 2lh=72px, units=grown."
+wait-text #cv-note "min=240px, clamp=180px, env=120px+6px, fixed=in the card, steps=0px, label=right, grid=1:2, 2lh=72px, units=grown."
 expect-differs initial #css-values-demo
 screenshot css-values-toggled
 click #cv-toggle
-wait-text #cv-note "min=300px, clamp=260px, env=200px+6px, fixed=in the card, 2lh=48px, units=ok."
+wait-text #cv-note "min=300px, clamp=260px, env=200px+6px, fixed=in the card, steps=59px, label=right, grid=1:2, 2lh=48px, units=ok."

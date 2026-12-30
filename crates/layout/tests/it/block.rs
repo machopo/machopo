@@ -7,7 +7,7 @@ use dom::{Dom, NodeKind};
 use gfx::SizeF;
 use layout::{BoxFragment, BoxTree, TextContext};
 
-use crate::page::{Laid, Page, VIEWPORT, each_node, lay_out, parse, r, style};
+use crate::page::{Laid, Page, VIEWPORT, attach_shadow, each_node, find, lay_out, parse, r, style};
 
 /// `html` and `body` without the margins the UA stylesheet gives them.
 const RESET: &str = "<style>html, body { margin: 0 }</style>";
@@ -725,4 +725,71 @@ fn contain_intrinsic_size_blocks_grids_replaced_and_bounds() {
     });
     let updated = page.lay_out();
     assert_eq!(updated.rect("dyn").size(), SizeF::new(85.0, 95.0));
+}
+
+/// A block container's `justify-items` is for its child elements: text next
+/// to one, in an anonymous block, still starts at its left and wraps at its
+/// width, and a block in an inline element fills it, also once that element
+/// was no inline one; its own `justify-self` counts.
+#[test]
+fn justify_items_is_for_child_elements_only() {
+    let mut page = Page::new(
+        "<style>body { margin: 0; font: 20px/1 Ahem } #c { width: 200px; justify-items: right }
+           i { display: block; height: 10px }</style>
+         <div id=c><i id=child style='min-width: 50px'></i><b id=text style='display: inline-block'>XX</b><i></i>
+           <span id=span><i id=inside style='min-width: 50px'></i>
+             <i id=own style='width: 30px; justify-self: center'></i></span></div>",
+    );
+    let edges = |page: &mut Page, id: &str| {
+        let rect = page.lay_out().rect(id);
+        (rect.x, rect.x + rect.width)
+    };
+    assert_eq!(edges(&mut page, "child"), (150.0, 200.0));
+    assert_eq!(edges(&mut page, "text"), (0.0, 40.0));
+    assert_eq!(edges(&mut page, "inside"), (0.0, 200.0));
+    assert_eq!(edges(&mut page, "own"), (85.0, 115.0));
+    for (display, inside) in [("contents", (150.0, 200.0)), ("inline", (0.0, 200.0))] {
+        page.change(|cx, document| {
+            cx.set_attribute(
+                find(cx, document, "span"),
+                "style",
+                &format!("display: {display}"),
+            )
+        });
+        page.check();
+        assert_eq!(edges(&mut page, "inside"), inside, "{display}");
+    }
+    page.change(|cx, document| {
+        cx.set_attribute(find(cx, document, "inside"), "style", "min-width: 60px")
+    });
+    page.check();
+    assert_eq!(edges(&mut page, "inside"), (0.0, 200.0));
+}
+
+/// An element that goes from a slot in an inline element to one that isn't,
+/// and back, goes by the `justify-items` around it in the latter only.
+#[test]
+fn justify_items_follows_an_element_between_slots() {
+    let mut page = Page::new(
+        "<style>body { margin: 0 } #host { width: 200px; justify-items: right }
+           #light { display: block; height: 10px; min-width: 50px }</style>
+         <div id=host><i id=light slot=in></i></div>",
+    );
+    page.change(|cx, document| {
+        let host = find(cx, document, "host");
+        attach_shadow(
+            cx,
+            host,
+            "<b><slot name=in></slot></b><slot name=out></slot>",
+        );
+    });
+    let mut x = |slot: &str| {
+        page.change(|cx, document| cx.set_attribute(find(cx, document, "light"), "slot", slot));
+        page.check();
+        page.lay_out().rect("light").x
+    };
+    assert_eq!(x("in"), 0.0);
+    assert_eq!(x("out"), 150.0);
+    assert_eq!(x("in"), 0.0);
+    assert_eq!(x("out"), 150.0);
 }
