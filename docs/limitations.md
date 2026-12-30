@@ -202,10 +202,11 @@
 - min-content 寬度（`layout` 的 `inline::compute_content_widths`）：零寬連接字元（U+200D）旁邊的空白之後不能斷行；歐甘文的空白（U+1680）不會掛在行尾。
 - List 和 counter：
   - counter style 只有預先定義的 `disc`、`circle`、`square`、`disclosure-open`、`disclosure-closed`、`decimal`、`decimal-leading-zero`、`lower-roman`、`upper-roman`、`lower-greek`、`lower-alpha` / `lower-latin`、`upper-alpha` / `upper-latin` 和 `none`；其他名稱（`armenian`、`georgian`、CJK 的……）照收、照寫回，畫成 `decimal`（沒定義的 style 的 fallback）；沒有 `@counter-style`、`symbols()`。counter 的值不收 `calc()`。
-  - marker 的圖和內容之間隔 7 CSS px；Chrome 的 7 不乘 device scale factor，2x 時是 3.5 CSS px，兩邊的圖差半個間隔。
-  - outside marker 的圖比第一行高時，把第一行往下推；第一行旁邊的 float 不跟著動，內容是 block、flex 這類盒子而不是行的 list item 也不推（Chrome 兩種都推）。
+  - marker 的圖和內容之間隔 7 CSS px，圓點和三角形隔 8；Chrome 的 7 和 8 不乘 device scale factor，2x 時是 3.5 和 4 CSS px，兩邊差半個間隔。
+  - outside marker 比第一行高時，把第一行往下推；第一行旁邊的 float 不跟著動，內容是 block、flex 這類盒子而不是行的 list item 也不推（Chrome 兩種都推）。
   - 讀回的 `list-style` 省略初始值（Chrome 三個都列出）。
-  - disc、circle、square、disclosure-open、disclosure-closed 畫成 `• `、`◦ `、`▪ `、`▾ `、`▸ ` 這幾個字（從 fallback 的字型，那一行可能跟著變高）；Chrome 畫成照字型大小算的圖形（Blink 的 `TextFragmentPainter::PaintSymbol`）。圓點和方塊的大小和位置差一點；`<summary>` 的三角形小很多，`direction: rtl` 時收合的還是朝右（Chrome 朝左）。
+  - `content` 的 `counter(…, disclosure-open)`、`disclosure-closed` 畫出來的三角形前後可以斷行；Chrome 當它是一個字，照旁邊的字決定。
+  - inside marker 裡面和後面都不能斷行：UA stylesheet 給每個 marker `white-space: pre`，Chrome 只給 outside marker，inside 的繼承 list item 的（WPT 的 `css-pseudo/marker-word-break.html`、`marker-overflow-wrap.html`，預期失敗）。
   - outside marker 放在 list item 第一行的開頭之前（照 float 移，不照 `text-align`）；list item 沒有行時放在 content box 的開頭，旁邊有 float 時 Chrome 放在 float 之後。
   - `::before`、`::after` 是 `display: list-item` 時沒有自己的 marker（`::before::marker`），也不算 `list-item` 的 increment。
   - `::marker` 只套用 css-pseudo 4 列的 property（字型、`color`、`content`、`white-space`、文字的 property），counter 的 property 不套用；沒有 `unicode-bidi`（UA stylesheet 的那一條）。內側的 marker 自己佔一行時（空的 `<li>`），結尾的空白不收掉，底線因此多畫一個空白寬（Chrome 收掉；WPT 的 `css-pseudo/marker-text-decoration-skip-ink.html`，預期失敗）。

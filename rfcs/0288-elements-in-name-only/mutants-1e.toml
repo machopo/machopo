@@ -1,0 +1,248 @@
+# 第 1e 步：清單和 `<summary>` 的符號畫成圖形。
+timeout = 600
+
+[[mutant]]
+name = "the ascent's two thirds aren't rounded down"
+file = "crates/layout/src/replaced.rs"
+from = '''let of_ascent = (ascent * 2.0 / 3.0).floor();'''
+to = '''let of_ascent = ascent * 2.0 / 3.0;'''
+test = ["cargo", "test", "-q", "-p", "layout", "--test", "it", "--", "symbols::"]
+
+[[mutant]]
+name = "a triangle is as big as a bullet"
+file = "crates/layout/src/replaced.rs"
+from = '''let (width, side, x, y, offset) = if symbol.is_disclosure() {'''
+to = '''let (width, side, x, y, offset) = if false {'''
+test = ["cargo", "test", "-q", "-p", "layout", "--test", "it", "--", "symbols::"]
+
+[[mutant]]
+name = "a bullet's side is not rounded down"
+file = "crates/layout/src/replaced.rs"
+from = '''let side = ((of_ascent + 1.0) / 2.0).floor();'''
+to = '''let side = (of_ascent + 1.0) / 2.0;'''
+test = ["cargo", "test", "-q", "-p", "layout", "--test", "it", "--", "symbols::"]
+
+[[mutant]]
+name = "a bullet's top is not rounded down"
+file = "crates/layout/src/replaced.rs"
+from = '''let y = (3.0 * (ascent - of_ascent) / 2.0).floor();'''
+to = '''let y = 3.0 * (ascent - of_ascent) / 2.0;'''
+test = ["cargo", "test", "-q", "-p", "layout", "--test", "it", "--", "symbols::"]
+
+[[mutant]]
+name = "a font of no size has a symbol"
+file = "crates/layout/src/replaced.rs"
+from = '''let width = if font_size == 0.0 {'''
+to = '''let width = if font_size < 0.0 {'''
+test = ["cargo", "test", "-q", "-p", "layout", "--test", "it", "--", "symbols::"]
+
+[[mutant]]
+name = "a counter in content has a marker's room"
+file = "crates/layout/src/tree_builder.rs"
+from = '''let symbol = Replaced::symbol(symbol, style, &line, None);'''
+to = '''let symbol = Replaced::symbol(symbol, style, &line, Some(ListStylePosition::Inside));'''
+test = ["cargo", "test", "-q", "-p", "layout", "--test", "it", "--", "symbols::"]
+
+[[mutant]]
+name = "an inside triangle has a bullet's room"
+file = "crates/layout/src/replaced.rs"
+from = '''Some(ListStylePosition::Inside) if symbol.is_disclosure() => (0.0, 0.4 * font_size),'''
+to = '''Some(ListStylePosition::Inside) if font_size < 0.0 => (0.0, 0.4 * font_size),'''
+test = ["cargo", "test", "-q", "-p", "layout", "--test", "it", "--", "symbols::"]
+
+[[mutant]]
+name = "an inside bullet starts at the line's start"
+file = "crates/layout/src/replaced.rs"
+from = '''Some(ListStylePosition::Inside) => (-1.0, font_size),'''
+to = '''Some(ListStylePosition::Inside) => (0.0, font_size - 1.0),'''
+test = ["cargo", "test", "-q", "-p", "layout", "--test", "it", "--", "symbols::"]
+
+[[mutant]]
+name = "an outside symbol is a pixel nearer"
+file = "crates/layout/src/replaced.rs"
+from = '''(0.0, offset + MARKER_PADDING + 1.0 - width),'''
+to = '''(0.0, offset + MARKER_PADDING - width),'''
+test = ["cargo", "test", "-q", "-p", "layout", "--test", "it", "--", "symbols::"]
+
+[[mutant]]
+name = "the room is on the same side right to left"
+file = "crates/layout/src/replaced.rs"
+from = '''
+            Direction::Ltr => before,
+            Direction::Rtl => after,'''
+to = '''
+            Direction::Ltr => before,
+            Direction::Rtl => before,'''
+test = ["cargo", "test", "-q", "-p", "layout", "--test", "it", "--", "symbols::"]
+
+[[mutant]]
+name = "the shape is from the line's top, not the text's"
+file = "crates/layout/src/replaced.rs"
+from = '''shape: RectF::new(start + x, line.baseline - ascent + y, side, side),'''
+to = '''shape: RectF::new(start + x, y, side, side),'''
+test = ["cargo", "test", "-q", "-p", "layout", "--test", "it", "--", "symbols::"]
+
+[[mutant]]
+name = "a symbol is on the line by its bottom edge"
+file = "crates/layout/src/replaced.rs"
+from = '''self.symbol.map(|of| of.baseline)'''
+to = '''self.symbol.and(None)'''
+test = ["cargo", "test", "-q", "-p", "layout", "--test", "it", "--", "symbols::"]
+
+[[mutant]]
+name = "a symbol's shape fills its box"
+file = "crates/layout/src/replaced.rs"
+from = '''if let Some(SymbolInLine { shape, .. }) = self.symbol {'''
+to = '''if let Some(SymbolInLine { shape, .. }) = self.symbol.filter(|of| of.baseline < 0.0) {'''
+test = ["cargo", "test", "-q", "-p", "layout", "--test", "it", "--", "symbols::"]
+
+[[mutant]]
+name = "a tall marker doesn't push the first line down"
+file = "crates/layout/src/lib.rs"
+from = '''let ascent = self.tree().first_line(marker.into()).map(|line| line.y);'''
+to = '''let ascent = laid_out.baseline.filter(|_| marker_height < 0.0);'''
+test = ["cargo", "test", "-q", "-p", "layout", "--test", "it", "--", "symbols::", "images::"]
+
+[[mutant]]
+name = "a marker's own content doesn't take a symbol's place"
+file = "crates/layout/src/tree_builder.rs"
+from = '''if style.rare.content != Content::Normal {'''
+to = '''if style.rare.content == Content::None {'''
+test = ["cargo", "test", "-q", "-p", "layout", "--test", "it", "--", "symbols::"]
+
+[[mutant]]
+name = "an outside marker's symbol shows with its image"
+file = "crates/layout/src/tree_builder.rs"
+from = '''
+            None => marker_symbol(cx, &style),
+            Some(_) => None,'''
+to = '''
+            None => marker_symbol(cx, &style),
+            Some(_) => marker_symbol(cx, &style),'''
+test = ["cargo", "test", "-q", "-p", "layout", "--test", "it", "--", "symbols::", "images::"]
+
+[[mutant]]
+name = "an outside marker's symbol is in a box in it"
+file = "crates/layout/src/tree_builder.rs"
+from = '''
+            None => marker_symbol(cx, &style),
+            Some(_) => None,'''
+to = '''
+            None => None,
+            Some(_) => None,'''
+test = ["cargo", "test", "-q", "-p", "layout", "--test", "it", "--", "symbols::"]
+
+[[mutant]]
+name = "an inside marker's symbol is its text"
+file = "crates/layout/src/tree_builder.rs"
+from = '''            match marker_symbol(cx, style) {'''
+to = '''            match marker_symbol(cx, style).filter(|_| false) {'''
+test = ["cargo", "test", "-q", "-p", "layout", "--test", "it", "--", "symbols::"]
+
+[[mutant]]
+name = "a counter's triangle is a character"
+file = "crates/layout/src/counters.rs"
+from = '''if !marker && style.symbol().is_some_and(CounterSymbol::is_disclosure) {'''
+to = '''if false {'''
+test = ["cargo", "test", "-q", "-p", "layout", "--test", "it", "--", "symbols::"]
+
+[[mutant]]
+name = "a bullet in content is marked as a triangle is"
+file = "crates/layout/src/counters.rs"
+from = '''if !marker && style.symbol().is_some_and(CounterSymbol::is_disclosure) {'''
+to = '''if !marker && style.symbol().is_some() {'''
+test = ["cargo", "test", "-q", "-p", "layout", "--test", "it", "--", "symbols::"]
+
+[[mutant]]
+name = "a marker's own triangle is marked"
+file = "crates/layout/src/counters.rs"
+from = '''if !marker && style.symbol().is_some_and(CounterSymbol::is_disclosure) {'''
+to = '''if style.symbol().is_some_and(CounterSymbol::is_disclosure) {'''
+test = ["cargo", "test", "-q", "-p", "layout", "--test", "it", "--", "symbols::", "lists::"]
+
+[[mutant]]
+name = "an open triangle in content is a closed one"
+file = "crates/layout/src/counters.rs"
+from = '''Some(OPEN) => Some(Part::Symbol(CounterSymbol::DisclosureOpen)),'''
+to = '''Some(OPEN) => Some(Part::Symbol(CounterSymbol::DisclosureClosed)),'''
+test = ["cargo", "test", "-q", "-p", "layout", "--test", "it", "--", "symbols::"]
+
+[[mutant]]
+name = "a circle's line isn't in the ink"
+file = "crates/layout/src/ink.rs"
+from = '''Some(CounterSymbol::Circle) => 0.5,'''
+to = '''Some(CounterSymbol::Circle) => 0.0,'''
+test = ["cargo", "test", "-q", "-p", "layout", "--test", "it", "--", "symbols::", "ink::"]
+
+[[mutant]]
+name = "a hidden symbol is drawn"
+file = "crates/paint/src/lib.rs"
+from = '''if let Some(symbol) = fragment.symbol.filter(|_| visible) {'''
+to = '''if let Some(symbol) = fragment.symbol {'''
+test = ["cargo", "test", "-q", "-p", "paint", "--test", "it", "--", "symbols::"]
+
+[[mutant]]
+name = "a symbol of no size is drawn"
+file = "crates/paint/src/lib.rs"
+from = '''
+    if rect.is_empty() {
+        return None;
+    }
+    let color = style.resolve(&style.rare_inherited.text_fill_color);'''
+to = '''
+    let color = style.resolve(&style.rare_inherited.text_fill_color);'''
+test = ["cargo", "test", "-q", "-p", "paint", "--test", "it", "--", "symbols::"]
+
+[[mutant]]
+name = "a symbol is in the text's color, not its fill"
+file = "crates/paint/src/lib.rs"
+from = '''
+    let color = style.resolve(&style.rare_inherited.text_fill_color);
+    let snapped = snap(rect, dsf);'''
+to = '''
+    let color = style.resolve(&computed_style::StyleColor::CurrentColor);
+    let snapped = snap(rect, dsf);'''
+test = ["cargo", "test", "-q", "-p", "paint", "--test", "it", "--", "symbols::"]
+
+[[mutant]]
+name = "a bullet isn't on device pixels"
+file = "crates/paint/src/lib.rs"
+from = '''
+    let snapped = snap(rect, dsf);
+    let ellipse'''
+to = '''
+    let snapped = rect;
+    let ellipse'''
+test = ["cargo", "test", "-q", "-p", "paint", "--test", "it", "--", "symbols::"]
+
+[[mutant]]
+name = "a circle's line is a CSS pixel"
+file = "crates/paint/src/lib.rs"
+from = '''
+            let line = 1.0 / dsf;
+            let flags = PaintFlags::stroke(color, line);'''
+to = '''
+            let line = 1.0;
+            let flags = PaintFlags::stroke(color, line);'''
+test = ["cargo", "test", "-q", "-p", "paint", "--test", "it", "--", "symbols::"]
+
+[[mutant]]
+name = "a circle's rect leaves its line out"
+file = "crates/paint/src/lib.rs"
+from = '''snapped.inset(-line / 2.0),'''
+to = '''snapped,'''
+test = ["cargo", "test", "-q", "-p", "paint", "--test", "it", "--", "symbols::"]
+
+[[mutant]]
+name = "a closed triangle points right in right-to-left text"
+file = "crates/paint/src/lib.rs"
+from = '''CounterSymbol::DisclosureClosed if rtl =>'''
+to = '''CounterSymbol::DisclosureClosed if rtl && dsf < 0.0 =>'''
+test = ["cargo", "test", "-q", "-p", "paint", "--test", "it", "--", "symbols::"]
+
+[[mutant]]
+name = "an open triangle points up"
+file = "crates/paint/src/lib.rs"
+from = '''triangle([(0.0, 0.07), (0.5, 0.93), (1.0, 0.07)]),'''
+to = '''triangle([(0.0, 0.93), (0.5, 0.07), (1.0, 0.93)]),'''
+test = ["cargo", "test", "-q", "-p", "paint", "--test", "it", "--", "symbols::"]

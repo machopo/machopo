@@ -40,6 +40,7 @@ mod shaping;
 mod stacking;
 mod sticky;
 mod svg;
+mod symbols;
 mod tables;
 mod text_ink;
 mod text_overflow;

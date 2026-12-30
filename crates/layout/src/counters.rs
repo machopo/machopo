@@ -24,7 +24,7 @@
 use std::sync::Arc;
 
 use computed_style::{
-    ComputedStyle, Contain, Content, ContentItem, Display, ListStyleType, PseudoId,
+    ComputedStyle, Contain, Content, ContentItem, CounterSymbol, Display, ListStyleType, PseudoId,
 };
 use dom::NodeRef;
 
@@ -183,17 +183,54 @@ fn changes_counters(style: &ComputedStyle, lists: bool) -> bool {
             .any(|change| other(&change.name))
 }
 
-/// Where an image is in generated text: what no text of a stylesheet or an
+/// Marks what isn't text in generated text, with the character after it
+/// ([`IMAGE`], or a symbol's own): what no text of a stylesheet or an
 /// attribute has in it (css-syntax 3 reads U+0000 as U+FFFD, and so does
 /// `attr()`'s value).
-pub(crate) const IMAGE: char = '\0';
+const MARK: char = '\0';
+
+/// After a [`MARK`]: an image.
+const IMAGE: char = 'i';
+
+/// What generated text is made of ([`parts`]).
+#[derive(Debug, PartialEq)]
+pub(crate) enum Part<'a> {
+    Text(&'a str),
+    /// The next of the images of the `content`.
+    Image,
+    /// A counter's value that is a symbol.
+    Symbol(CounterSymbol),
+}
+
+/// The text between the marks of generated `text`, and what they mark.
+pub(crate) fn parts(text: &str) -> Vec<Part<'_>> {
+    let mut parts = Vec::new();
+    let mut rest = text;
+    while let Some((before, after)) = rest.split_once(MARK) {
+        if !before.is_empty() {
+            parts.push(Part::Text(before));
+        }
+        let mut chars = after.chars();
+        parts.extend(match chars.next() {
+            Some(OPEN) => Some(Part::Symbol(CounterSymbol::DisclosureOpen)),
+            Some(CLOSED) => Some(Part::Symbol(CounterSymbol::DisclosureClosed)),
+            Some(_) => Some(Part::Image),
+            None => None,
+        });
+        rest = chars.as_str();
+    }
+    if !rest.is_empty() {
+        parts.push(Part::Text(rest));
+    }
+    parts
+}
 
 /// The text that `content`'s items generate, without what the counters show.
 pub(crate) fn text_without_counters(items: &[ContentItem]) -> String {
     let mut text = String::new();
     for item in items {
         match item {
-            ContentItem::Image(_) => text.push(IMAGE),
+            ContentItem::Image(_) => text.extend([MARK, IMAGE]),
             ContentItem::String(string) => text.push_str(string),
             ContentItem::Attr { value, .. } => text.push_str(value),
             ContentItem::Counter { .. } | ContentItem::Counters { .. } => {}
@@ -550,6 +587,10 @@ impl<'gc> Pass<'gc> {
                             text.push_str(separator);
                         }
                         let value = self.value(instance, value);
+                        // A marker's own symbol is known by its style.
+                        if !marker && style.symbol().is_some_and(CounterSymbol::is_disclosure) {
+                            text.push(MARK);
+                        }
                         text.push_str(&represent(value, style));
                     }
                     if *marker {
@@ -591,6 +632,11 @@ pub(crate) fn clamp(value: i64) -> i32 {
     base::numerics::saturated_cast(value)
 }
 
+/// `disclosure-open`'s symbol.
+const OPEN: char = '▾';
+/// `disclosure-closed`'s.
+const CLOSED: char = '▸';
+
 /// `value` in counter style `style` (css-counter-styles 3, the predefined
 /// styles): `decimal` where the style's range doesn't reach (and for a
 /// style machopo doesn't have).
@@ -603,8 +649,8 @@ pub(crate) fn represent(value: i32, style: &ListStyleType) -> String {
         ListStyleType::Disc => "•".into(),
         ListStyleType::Circle => "◦".into(),
         ListStyleType::Square => "▪".into(),
-        ListStyleType::DisclosureOpen => "▾".into(),
-        ListStyleType::DisclosureClosed => "▸".into(),
+        ListStyleType::DisclosureOpen => OPEN.into(),
+        ListStyleType::DisclosureClosed => CLOSED.into(),
         ListStyleType::None | ListStyleType::String(_) => String::new(),
         ListStyleType::DecimalLeadingZero if (-9..=9).contains(&value) => {
             let sign = if value < 0 { "-" } else { "" };
@@ -643,7 +689,7 @@ pub(crate) fn marker_text(style: &ListStyleType, value: i32) -> Option<String> {
 /// number.
 fn suffix(style: &ListStyleType) -> &'static str {
     match style {
-        style if style.is_symbol() => " ",
+        style if style.symbol().is_some() => " ",
         ListStyleType::None | ListStyleType::String(_) => "",
         _ => ". ",
     }
@@ -884,5 +930,37 @@ mod tests {
         assert_eq!(r(5, ListStyleType::Named("armenian".into())), "5");
         assert_eq!(suffix(&ListStyleType::Square), " ");
         assert_eq!(suffix(&ListStyleType::UpperRoman), ". ");
+    }
+
+    #[test]
+    fn marks_are_told_from_the_text_around_them() {
+        let image = String::from_iter([MARK, IMAGE]);
+        let (open, closed) = (
+            String::from_iter([MARK, OPEN]),
+            String::from_iter([MARK, CLOSED]),
+        );
+        let symbol = |symbol| Part::Symbol(symbol);
+        assert_eq!(parts(""), []);
+        assert_eq!(parts("a▸"), [Part::Text("a▸")]);
+        assert_eq!(
+            parts(&format!("{closed}{closed}a{open}")),
+            [
+                symbol(CounterSymbol::DisclosureClosed),
+                symbol(CounterSymbol::DisclosureClosed),
+                Part::Text("a"),
+                symbol(CounterSymbol::DisclosureOpen),
+            ]
+        );
+        // The characters themselves after an image, or the image's mark's.
+        assert_eq!(
+            parts(&format!("{image}▸{image}{image}i")),
+            [
+                Part::Image,
+                Part::Text("▸"),
+                Part::Image,
+                Part::Image,
+                Part::Text("i"),
+            ]
+        );
     }
 }

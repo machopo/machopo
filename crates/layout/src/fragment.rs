@@ -4,7 +4,7 @@
 use std::fmt::Write;
 use std::sync::Arc;
 
-use computed_style::{BorderStyle, ComputedStyle, Gradient, PseudoId, Sides};
+use computed_style::{BorderStyle, ComputedStyle, CounterSymbol, Gradient, PseudoId, Sides};
 use gfx::NodeId;
 use gfx::{Color, FontData, ImageData, PointF, RectF, SizeF};
 use smallvec::SmallVec;
@@ -70,6 +70,9 @@ pub struct BoxFragment {
     /// A gradient drawn into its content box: `content`'s, or a marker's
     /// `list-style-image`'s.
     pub gradient: Option<Arc<Gradient>>,
+    /// A counter style's symbol, drawn as a shape: a bullet, or a
+    /// `<summary>`'s triangle.
+    pub symbol: Option<CounterSymbol>,
     /// A canvas's box (Blink's `LayoutHTMLCanvas`): paint draws its 2D
     /// context's bitmap in its content box, which the canvas, not layout,
     /// has.
@@ -85,8 +88,9 @@ pub struct BoxFragment {
     /// Where a replaced element's content (an image, a canvas's bitmap,
     /// an SVG image) is drawn, from the border box's origin: its content
     /// box, or where `object-fit` and `object-position` put it (which may
-    /// reach past the content box); `None` for other boxes, and for an
-    /// outermost `<svg>`, which lays its content out by its `viewBox`.
+    /// reach past the content box); where a symbol's shape is in its line;
+    /// `None` for other boxes, and for an outermost `<svg>`, which lays its
+    /// content out by its `viewBox`.
     pub object_rect: Option<RectF>,
     /// A table's column groups and columns, which have no fragments of
     /// their own: their backgrounds are painted in the cells they span.
@@ -1359,9 +1363,9 @@ pub enum BoxRole {
     /// the stacking context around. Nothing in it comes over what is over
     /// the video.
     MediaControls,
-    /// An image in what a pseudo-element's `content` generates, or in a
-    /// marker (Blink's anonymous `LayoutImage`): it is hit as its node, like
-    /// that pseudo-element's box, which it isn't.
+    /// An image, or a counter's symbol, in what a pseudo-element's `content`
+    /// generates or in a marker (Blink's anonymous `LayoutImage`): it is hit
+    /// as its node, like that pseudo-element's box, which it isn't.
     GeneratedImage,
     Other,
 }

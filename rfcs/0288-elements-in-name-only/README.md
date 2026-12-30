@@ -77,7 +77,7 @@
 ### `<details>` 和 `<summary>`
 
 - **shadow tree**（`dom` 的 `ua_shadow.rs`，多一種 `Tree`；分配在 `details.rs`）：兩個 slot。第一個 `<summary>` 子元素進第一個，其他的進第二個，照它是什麼分，`slot` 屬性不算（WebKit 的 `DetailsSlotAssignment`）。規範和 Blink 是手動分配，每次子節點進出都要整份重設；照種類分可以用一般的具名 slot 那一套，只重算有變的，結果一樣。沒有 `<summary>` 時，第一個 slot 顯示預設的標題「Details」；字從 [RFC 0286](../0286-localization/README.md) 的翻譯拿，那一份還沒做到之前是英文。第二個 slot 的 shadow pseudo id 是 `details-content`，網頁用 `::details-content` 寫它的樣式。
-- **箭頭**：UA 樣式把第一個 `<summary>` 變成 `list-item`，標記是 `disclosure-closed` 或 `disclosure-open`；這兩個標記已經有了。UA 樣式認它用內部的 pseudo-class（`:-internal-details-summary`），不照三家寫 `summary:first-of-type`：那一條會讓每一頁的兄弟節點進出都多重算 style。
+- **箭頭**：UA 樣式把第一個 `<summary>` 變成 `list-item`，標記是 `disclosure-closed` 或 `disclosure-open`。這兩個標記原本就有，但畫的是 fallback 字型的字，這份改成圖形（「已決定的事項」的 3）：符號是一個自己的盒子，走 `list-style-image` 的圖那條路，和一行文字一樣高，裡面的形狀照字型的大小算；`content` 的 `counter()` 是這兩個三角形時也一樣，圓點和方塊在那裡維持是字，照 Blink。UA 樣式認它用內部的 pseudo-class（`:-internal-details-summary`），不照三家寫 `summary:first-of-type`：那一條會讓每一頁的兄弟節點進出都多重算 style。
 - **`HTMLDetailsElement`**：`open`、`name`。`open` 改變時排一個 `toggle` 的 task；已經有一個在等就改它的新狀態，舊狀態留第一個的。
 - **`name`**：打開一個時，同一棵樹裡同名的另一個打開的就關掉（規範保證最多一個）。插入文件或改 `name` 時，如果已經有同名的開著，關掉的是自己。
 - **`<summary>`**：只有 `<details>` 的第一個才有行為。點它、focus 時按 Enter 或空白鍵會切換；點在它裡面的互動內容（連結、按鈕、`<label>`、有 `usemap` 的圖片……）上不算，照 WebKit 和 Firefox；Blink 只看表單控制項，WPT 的 `interactive-content.html` 要的是前者。能 focus，`tabIndex` 是 0。
@@ -147,7 +147,7 @@ Chrome 連排版也跳過，等 script 問起才做；machopo 現在每次都會
 
 ### 分階段
 
-1. **`<details>`**：元素、`<summary>`、`content-visibility: hidden`、`hidden=until-found`、跳到收合的內容。
+1. **`<details>`**：元素、`<summary>`、`content-visibility: hidden`、`hidden=until-found`、跳到收合的內容；三角形和清單的符號畫成圖形。
 2. **`<fieldset>`**：排版和畫。
 3. **`<progress>` 和 `<meter>`**。
 4. **載入失敗的圖片**。
@@ -175,22 +175,19 @@ Chrome 連排版也跳過，等 script 問起才做；machopo 現在每次都會
 
 1. **一份 RFC，分成「分階段」的四段**（2026-12-31）。不把 `<fieldset>` 拆成另一份：四段互不相依，拆開只多一份文件，其他平台也要多驗證一輪。
 2. **收合的內容用 `content-visibility: hidden` 藏**（2026-12-31），三家現在都這樣。不用 `display: none`：script 量到的都是 0，網頁寫的收合動畫不會動，`hidden=until-found` 做不了，之後還要拆掉重做（Chrome 90 是這樣，後來換掉了）。不先做整個 B9：那是一份 M3 的 RFC，`<details>` 要等它。和三家的差別是這份不跳過收合內容的排版，B9 在上面加。
+3. **`<summary>` 的三角形，和清單的圓點、圓圈、方塊，都畫成圖形**（2026-12-31），大小和位置照字型的大小算（Blink）。原本是從 fallback 的字型拿的字：三角形比 Chrome 小很多，那一行會變高，`rtl` 時方向也不對。五種一起換，因為它們走同一條路。不附一個只有這幾個符號的小字型（Firefox）：多一個字型檔要做、要維護，方向還是得另外處理。不維持現在的字：每一個 `<details>` 看起來都和 Chrome 不一樣。
 
 ## 待決定
 
 照要決定的先後。每一題都寫了 2026-12-31 的看法，還沒確認。
 
-第 1 段結束前（做的時候才看到的）：
-
-1. **`<summary>` 的三角形，和清單的圓點、方塊怎麼畫**：現在是字，從 fallback 的字型拿。三角形比 Chrome 小很多，那一行會變高，`rtl` 時方向也不對。A. 畫成圖形，大小照字型的大小算（Blink）；B. 附一個只有這幾個符號的小字型（Firefox）；C. 維持現在的字。看法：A，五種符號一起換，因為它們走同一條路。
-
 第 2 段之前：
 
-2. **`<fieldset>` 的排版**：A. 規範的匿名內容盒子，有 legend 時才做；B. 不做盒子，在一般的 block 排版裡特別處理 legend。看法：A，比較在 `details.md` 的「`<fieldset>` 的排版」。
+1. **`<fieldset>` 的排版**：A. 規範的匿名內容盒子，有 legend 時才做；B. 不做盒子，在一般的 block 排版裡特別處理 legend。看法：A，比較在 `details.md` 的「`<fieldset>` 的排版」。
 
 第 4 段之前：
 
-3. **失敗的圖片怎麼顯示 `alt`**：A. shadow tree；B. 像 `::before` 那樣生成的內容；C. 圖片的盒子自己畫字。看法：A，比較在 `details.md` 的「失敗的圖片」。
+2. **失敗的圖片怎麼顯示 `alt`**：A. shadow tree；B. 像 `::before` 那樣生成的內容；C. 圖片的盒子自己畫字。看法：A，比較在 `details.md` 的「失敗的圖片」。
 
 ## 之後的可能
 

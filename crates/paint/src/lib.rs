@@ -59,8 +59,8 @@ use base::numerics::saturated_cast;
 use compositor_paint::{Dash, DisplayItemList, FilterQuality, LineCap, PaintFlags, PaintOp};
 use computed_style::{
     AppliedTextDecoration, BackgroundAttachment, BackgroundBox, BackgroundClip, BackgroundImage,
-    BorderStyle, BoxShadow, CaptionSide, ComputedStyle, EmptyCells, OutlineStyle, Overflow, Sides,
-    TableDisplay, WillChangeEffects,
+    BorderStyle, BoxShadow, CaptionSide, ComputedStyle, CounterSymbol, Direction, EmptyCells,
+    OutlineStyle, Overflow, Sides, TableDisplay, WillChangeEffects,
 };
 use gfx::{
     Affine, Color, ImageData, NodeId, NodeIdHashMap, NodeIdHashSet, Path, PointF, RRectF, RectF,
@@ -3628,6 +3628,21 @@ impl Painter<'_> {
                 );
             }
         }
+        // A bullet, or a `<summary>`'s triangle.
+        if let Some(symbol) = fragment.symbol.filter(|_| visible) {
+            let dsf = self.pre.device_scale_factor;
+            if let Some((op, visual_rect)) = symbol_op(symbol, &fragment.style, object, dsf) {
+                self.push(
+                    properties.contents,
+                    Drawing {
+                        client: fragment.node,
+                        kind: DisplayItemKind::Image,
+                        visual_rect,
+                        op,
+                    },
+                );
+            }
+        }
         // An SVG image, its paint scaled into the content box (Blink's
         // `SVGImage` through `ImagePainter`).
         if let Some(image) = fragment.svg_image.filter(|_| visible)
@@ -6093,6 +6108,69 @@ pub(crate) fn snap(rect: RectF, dsf: f32) -> RectF {
 /// `v` (CSS px) at the nearest device pixel.
 fn snap_to(v: f32, dsf: f32) -> f32 {
     (v * dsf).round() / dsf
+}
+
+/// `symbol`, a counter's, filling `rect`, in its text's color, and where it
+/// draws (Blink's `TextFragmentPainter::PaintSymbol`): on device pixels, but
+/// a triangle, which is `rect`'s size and points where `direction` says. A
+/// circle is a line of one device pixel, half inside it.
+fn symbol_op(
+    symbol: CounterSymbol,
+    style: &ComputedStyle,
+    rect: RectF,
+    dsf: f32,
+) -> Option<(PaintOp, RectF)> {
+    if rect.is_empty() {
+        return None;
+    }
+    let color = style.resolve(&style.rare_inherited.text_fill_color);
+    let snapped = snap(rect, dsf);
+    let ellipse = RRectF::uniform(snapped, snapped.width / 2.0);
+    let rtl = style.rare_inherited.direction == Direction::Rtl;
+    // In a square of 1.
+    let triangle = |points: [(f32, f32); 3]| {
+        let points =
+            points.map(|(x, y)| PointF::new(rect.x + x * rect.width, rect.y + y * rect.height));
+        let path = Path::polygons([points]);
+        let flags = PaintFlags::fill(color);
+        (PaintOp::DrawPath { path, flags }, rect)
+    };
+    Some(match symbol {
+        CounterSymbol::Disc => {
+            let flags = PaintFlags::fill(color);
+            (
+                PaintOp::DrawRRect {
+                    rrect: ellipse,
+                    flags,
+                },
+                snapped,
+            )
+        }
+        CounterSymbol::Circle => {
+            let line = 1.0 / dsf;
+            let flags = PaintFlags::stroke(color, line);
+            (
+                PaintOp::DrawRRect {
+                    rrect: ellipse,
+                    flags,
+                },
+                snapped.inset(-line / 2.0),
+            )
+        }
+        CounterSymbol::Square => {
+            let flags = PaintFlags::fill(color);
+            (
+                PaintOp::DrawRect {
+                    rect: snapped,
+                    flags,
+                },
+                snapped,
+            )
+        }
+        CounterSymbol::DisclosureOpen => triangle([(0.0, 0.07), (0.5, 0.93), (1.0, 0.07)]),
+        CounterSymbol::DisclosureClosed if rtl => triangle([(1.0, 0.0), (0.14, 0.5), (1.0, 1.0)]),
+        CounterSymbol::DisclosureClosed => triangle([(0.0, 0.0), (0.86, 0.5), (0.0, 1.0)]),
+    })
 }
 
 /// css-values' "snap as a border width": whole device pixels, rounded

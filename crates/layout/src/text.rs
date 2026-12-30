@@ -111,6 +111,16 @@ impl TextContext {
         self.resolved.font(&mut self.fonts, description)
     }
 
+    /// The metrics of the first available font of `description` (CSS Fonts
+    /// 4), if any of its families has one.
+    pub(crate) fn first_font_metrics(
+        &mut self,
+        description: &Arc<FontDescription>,
+    ) -> Option<ScaledMetrics> {
+        let font = self.font(description);
+        self.resolved.get(font).metrics
+    }
+
     /// How many font descriptions were looked up among the fonts: one for
     /// all the spans, of whatever content, whose descriptions say the same,
     /// for tests.

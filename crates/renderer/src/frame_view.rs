@@ -6940,23 +6940,21 @@ mod tests {
         page.dom.mutate(|cx| {
             cx.set_document_url(document.get(cx.gc), "https://example.test/");
         });
-        let drawn = |page: &Page| -> (Vec<(f32, f32)>, usize) {
+        // A bullet too, which is a shape.
+        let drawn = |page: &Page| -> Vec<(f32, f32)> {
             let artifact = page.view.paint_controller.last_artifact().expect("painted");
-            let of = |kind| artifact.items.iter().filter(move |item| item.kind == kind);
-            let images = of(paint::DisplayItemKind::Image);
-            (
-                images
-                    .map(|item| (item.visual_rect.width, item.visual_rect.height))
-                    .collect(),
-                of(paint::DisplayItemKind::Text).count(),
-            )
+            let items = artifact.items.iter();
+            items
+                .filter(|item| item.kind == paint::DisplayItemKind::Image)
+                .map(|item| (item.visual_rect.width, item.visual_rect.height))
+                .collect()
         };
         page.update(SIZE, 1.0);
         let fetched = page.dom.take_image_fetches();
         let fetched: Vec<_> = fetched.iter().map(|fetch| &*fetch.key.url).collect();
         let [a, f] = ["https://example.test/a.png", "https://example.test/f.png"];
         assert_eq!(fetched, [a, f]);
-        assert_eq!(drawn(&page), (vec![], 0));
+        assert_eq!(drawn(&page), []);
         // One for each that shows it, none for an element whose
         // `list-style-image` is only for its items.
         assert_eq!(page.view.style_images.awaited(), [(a, 3), (f, 1)].into());
@@ -6967,11 +6965,14 @@ mod tests {
         });
         page.view.images_changed();
         page.update(SIZE, 1.0);
-        assert_eq!(drawn(&page), (vec![(30.0, 10.0); 3], 0));
+        assert_eq!(drawn(&page), [(30.0, 10.0); 3]);
         page.dom.mutate(|cx| cx.image_fetched(f, None, true));
         page.view.images_changed();
         page.update(SIZE, 1.0);
-        assert_eq!(drawn(&page), (vec![(30.0, 10.0); 3], 1));
+        let shown = drawn(&page);
+        let (images, bullet) = shown.split_at(3);
+        assert_eq!(images, [(30.0, 10.0); 3]);
+        assert_eq!(bullet, [(5.0, 5.0)]);
         assert!(page.view.style_images.awaited().is_empty());
         assert!(page.dom.take_image_fetches().is_empty());
     }

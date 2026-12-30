@@ -1104,18 +1104,40 @@ pub enum ListStyleType {
 }
 
 impl ListStyleType {
-    /// Whether it is a symbol, the same whatever the counter's value, which
-    /// Blink draws as a shape in a marker (`ListMarker::
-    /// MarkerTextType::kSymbolValue`).
-    pub fn is_symbol(&self) -> bool {
-        matches!(
-            self,
-            Self::Disc
-                | Self::Circle
-                | Self::Square
-                | Self::DisclosureOpen
-                | Self::DisclosureClosed
-        )
+    /// The symbol it is, the same whatever the counter's value, which a
+    /// marker draws as a shape (Blink's `ListMarker::MarkerTextType::
+    /// kSymbolValue`).
+    pub fn symbol(&self) -> Option<CounterSymbol> {
+        match self {
+            Self::Disc => Some(CounterSymbol::Disc),
+            Self::Circle => Some(CounterSymbol::Circle),
+            Self::Square => Some(CounterSymbol::Square),
+            Self::DisclosureOpen => Some(CounterSymbol::DisclosureOpen),
+            Self::DisclosureClosed => Some(CounterSymbol::DisclosureClosed),
+            _ => None,
+        }
+    }
+}
+
+/// A counter style that is a symbol: drawn as a shape of the font's size,
+/// not as a character of whichever font has it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CounterSymbol {
+    Disc,
+    Circle,
+    Square,
+    /// A triangle that points to the block's end.
+    DisclosureOpen,
+    /// A triangle that points to the line's end, as `direction` has it.
+    DisclosureClosed,
+}
+
+impl CounterSymbol {
+    /// Whether it is one of the two triangles, which Blink draws wherever
+    /// a counter shows them, not in a marker alone
+    /// (`CounterStyle::IsDisclosureMarker`).
+    pub fn is_disclosure(self) -> bool {
+        matches!(self, Self::DisclosureOpen | Self::DisclosureClosed)
     }
 }
 

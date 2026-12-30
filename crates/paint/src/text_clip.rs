@@ -8,7 +8,7 @@
 use std::sync::Arc;
 
 use compositor_paint::{BlendMode, DisplayItemList, LayerFlags, PaintOp};
-use computed_style::{AppliedTextDecoration, Content, PseudoId};
+use computed_style::AppliedTextDecoration;
 use gfx::{Color, PointF, RectF};
 use layout::{BoxFragment, InlineBoxFragment, LineFragment, TextFragment};
 
@@ -177,11 +177,7 @@ impl Painter<'_> {
         mask: &mut Vec<(PaintOp, RectF)>,
     ) {
         let style = run.style();
-        // Blink draws a marker that is a symbol as a shape, not as text.
-        let symbol = run.pseudo == Some(PseudoId::Marker)
-            && style.rare.content == Content::Normal
-            && style.rare_inherited.list_style_type.is_symbol();
-        if !style.is_visible() || symbol {
+        if !style.is_visible() {
             return;
         }
         let Some(glyphs) = self.glyph_ops(run, origin, Color::BLACK) else {

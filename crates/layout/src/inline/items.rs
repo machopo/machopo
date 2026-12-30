@@ -6,7 +6,7 @@ use super::break_lines::CommittedLine;
 // Named by the documentation only.
 #[cfg(doc)]
 use super::break_lines::InlineLayout;
-use computed_style::OverflowWrap;
+use computed_style::{ComputedStyle, LineHeight, OverflowWrap};
 use std::ops::Range;
 use text::{ClusterPosition, GlyphSpan, ScaledMetrics, ShapedText, StyleRange};
 
@@ -92,6 +92,15 @@ pub(crate) enum LineHeightSpec {
 }
 
 impl LineHeightSpec {
+    /// `style`'s.
+    pub(super) fn of(style: &ComputedStyle) -> Self {
+        match style.line_height {
+            LineHeight::Normal => Self::Normal,
+            LineHeight::Number(n) => Self::Absolute(LineHeight::number_px(n, style.font.size)),
+            LineHeight::Px(px) => Self::Absolute(px),
+        }
+    }
+
     /// Resolves `line-height` in quantized layout pixels from font metrics.
     #[inline]
     pub(super) fn resolve(self, metrics: &ScaledMetrics) -> f32 {

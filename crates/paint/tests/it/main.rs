@@ -27,6 +27,7 @@ mod raster_invalidation;
 mod skip_ink;
 mod stacking;
 mod svg;
+mod symbols;
 mod tables;
 mod text_clip;
 mod theme;

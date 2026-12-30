@@ -31,10 +31,11 @@ use computed_style::{
 use dom::{Cx, LayoutTreeFlags, LocalToken, NameId, NodeKind, NodeRef, QualifiedName, names};
 
 use crate::control::{self, ControlElement};
+use crate::counters::Part;
 use crate::fragment::ControlState;
 
-use crate::inline::{InlineItem, Owner};
-use crate::replaced::{ImageState, Replaced};
+use crate::inline::{InlineItem, Owner, TextLine};
+use crate::replaced::{ImageState, MARKER_PADDING, Replaced};
 use crate::svg_dom::SvgElement;
 use crate::svg_gradient::Lookups;
 use crate::{
@@ -176,32 +177,18 @@ pub(crate) fn is_replaced<'gc>(
         || replacing_image(dom, element, style).is_some()
 }
 
-/// Generated content: text, which layout shapes, and images, each a box of
-/// its own among it.
-enum Piece<'a> {
-    Text(&'a str),
-    Image(&'a BackgroundImage),
-}
-
-/// `text`, generated from `content`, with the images where it marks them
-/// (`counters::IMAGE`).
-fn pieces<'a>(text: &'a str, content: &'a Content) -> Vec<Piece<'a>> {
-    let mut images = content.images();
-    let mut pieces = Vec::new();
-    for (i, part) in text.split(counters::IMAGE).enumerate() {
-        if i > 0 {
-            pieces.extend(images.next().map(Piece::Image));
-        }
-        if !part.is_empty() {
-            pieces.push(Piece::Text(part));
-        }
+/// The symbol a list item's marker in `style` shows, with no image, if its
+/// `list-style-type` is one and nothing of its own `content` takes its
+/// place: with the room around it that its position gives.
+fn marker_symbol(cx: &mut ContentContext<'_>, style: &ComputedStyle) -> Option<Replaced> {
+    if style.rare.content != Content::Normal {
+        return None;
     }
-    pieces
+    let symbol = style.rare_inherited.list_style_type.symbol()?;
+    let line = TextLine::of(cx.text, style);
+    let position = style.rare_inherited.list_style_position;
+    Some(Replaced::symbol(symbol, style, &line, Some(position)))
 }
-
-/// The room between a marker's image and the list item's content, px
-/// (Blink's `kCMarkerPaddingPx`).
-const MARKER_PADDING: f32 = 7.0;
 
 /// Whether `element` is a video whose UA shadow tree has its controls: boxes
 /// over its pictures (Blink's `LayoutMedia` takes these children alone).
@@ -2293,7 +2280,8 @@ impl BoxTree {
     }
 
     /// Appends what `owner`'s `content` generates to `out`: `text`, in its
-    /// style, `style`, and the images it marks.
+    /// style, `style`, which layout shapes, and the images and symbols it
+    /// marks, each a box of its own among it.
     fn generate(
         &mut self,
         cx: &mut ContentContext<'_>,
@@ -2302,23 +2290,34 @@ impl BoxTree {
         text: &str,
         out: &mut Vec<Child>,
     ) {
-        for piece in pieces(text, &style.rare.content) {
-            out.push(Child::Inline(match piece {
-                Piece::Text(text) => {
+        let mut images = style.rare.content.images();
+        for part in counters::parts(text) {
+            out.push(Child::Inline(match part {
+                Part::Text(text) => {
                     InlineItem::Text(text.to_owned(), style.clone(), Some(owner), None)
                 }
-                Piece::Image(image) => {
+                Part::Image => {
+                    let Some(image) = images.next() else {
+                        continue;
+                    };
                     self.note_image_set(image);
                     let image = Replaced::generated(image, self.device_scale_factor);
                     let style = table::anonymous_style(style, Display::Inline);
-                    self.image_box(cx, owner, style, image)
+                    self.generated_box(cx, owner, style, image)
+                }
+                Part::Symbol(symbol) => {
+                    let line = TextLine::of(cx.text, style);
+                    let symbol = Replaced::symbol(symbol, style, &line, None);
+                    let style = table::anonymous_style(style, Display::Inline);
+                    self.generated_box(cx, owner, style, symbol)
                 }
             }));
         }
     }
 
     /// Appends what a list item's marker shows to `out`: the image of its
-    /// `list-style-image`, or `text` ([`Self::marker_content`]).
+    /// `list-style-image`, its type's symbol, or `text`
+    /// ([`Self::marker_content`]).
     fn generate_marker(
         &mut self,
         cx: &mut ContentContext<'_>,
@@ -2328,7 +2327,13 @@ impl BoxTree {
         out: &mut Vec<Child>,
     ) {
         let Some(image) = self.marker_image(style) else {
-            self.generate(cx, owner, style, text.unwrap_or_default(), out);
+            match marker_symbol(cx, style) {
+                Some(symbol) => {
+                    let item = self.generated_box(cx, owner, style.clone(), symbol);
+                    out.push(Child::Inline(item));
+                }
+                None => self.generate(cx, owner, style, text.unwrap_or_default(), out),
+            }
             return;
         };
         self.note_image_set(image);
@@ -2343,18 +2348,18 @@ impl BoxTree {
             Direction::Ltr => margin.right = padding,
             Direction::Rtl => margin.left = padding,
         }
-        let item = self.image_box(cx, owner, Arc::new(image_style), image);
+        let item = self.generated_box(cx, owner, Arc::new(image_style), image);
         out.push(Child::Inline(item));
     }
 
-    /// An image that `owner` generates, a box of its own on the line
-    /// (Blink's anonymous `LayoutImage`).
-    fn image_box(
+    /// An image or a symbol that `owner` generates, a box of its own on the
+    /// line (Blink's anonymous `LayoutImage`).
+    fn generated_box(
         &mut self,
         cx: &mut ContentContext<'_>,
         owner: Owner,
         style: Arc<ComputedStyle>,
-        image: Replaced,
+        content: Replaced,
     ) -> InlineItem {
         cx.stats.built = cx.stats.built.wrapping_add(1);
         let mut b = LayoutBox::new(
@@ -2364,7 +2369,7 @@ impl BoxTree {
             &self.calcs,
         );
         b.pseudo = owner.pseudo;
-        b.replaced = Some(image);
+        b.replaced = Some(content);
         InlineItem::Atomic(self.allocate(b).into(), style)
     }
 
@@ -2473,8 +2478,8 @@ impl BoxTree {
     }
 
     /// Gives list item box `index` its outside marker, if it shows one: a
-    /// box of its own with the marker's text or image. The one it had is unused
-    /// from now on.
+    /// box of its own with the marker's text or image, or that is its symbol.
+    /// The one it had is unused from now on.
     fn set_marker<'gc>(
         &mut self,
         cx: &mut BuildContext<'_, 'gc>,
@@ -2498,7 +2503,18 @@ impl BoxTree {
         let mut b = LayoutBox::new(Some(id), BoxRole::Other, style.clone(), &self.calcs);
         b.pseudo = Some(PseudoId::Marker);
         b.parent = Some(index);
+        // The box of a symbol is it: nothing is shaped, nor a line broken,
+        // for a bullet.
+        b.replaced = match self.marker_image(&style) {
+            None => marker_symbol(cx, &style),
+            Some(_) => None,
+        };
+        let holds_content = b.replaced.is_none();
         let marker = self.allocate(b);
+        self.boxes[index].marker = Some(marker.into());
+        if !holds_content {
+            return;
+        }
         let owner = Owner {
             node: id,
             pseudo: Some(PseudoId::Marker),
@@ -2506,7 +2522,6 @@ impl BoxTree {
         let mut content = Vec::new();
         self.generate_marker(cx, owner, &style, text.as_deref(), &mut content);
         self.set_content(cx, marker, content);
-        self.boxes[index].marker = Some(marker.into());
     }
 
     /// `element`'s box: the one it has, unless it or an element it is in

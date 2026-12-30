@@ -2200,6 +2200,10 @@ impl BoxTree {
             floating,
             image: b.replaced.as_ref().and_then(|r| r.image.clone()),
             gradient: b.replaced.as_ref().and_then(|r| r.gradient.clone()),
+            symbol: b
+                .replaced
+                .as_ref()
+                .and_then(replaced::Replaced::counter_symbol),
             canvas: b
                 .replaced
                 .as_ref()
@@ -2356,8 +2360,11 @@ impl BoxTree {
                 .first_line()
                 .map(|(start, baseline)| PointF::new(origin.x + start, origin.y + baseline));
         }
-        if b.replaced.is_some() {
-            return None;
+        // An outside marker that is a symbol alone.
+        if let Some(replaced) = &b.replaced {
+            return replaced
+                .baseline()
+                .map(|baseline| PointF::new(0.0, baseline));
         }
         self.layout_children(index).iter().find_map(|&id| {
             let child = &self.boxes[usize::from(id)];
@@ -2813,12 +2820,9 @@ trait LayoutOps: LayoutDriver + Sized {
         if let Some(marker) = self.tree().boxes[index].marker {
             let laid_out = self.lay_out(marker, AvailableSpace::MaxContent, None);
             marker_height = laid_out.margin_box.height;
-            // An image may be taller than the first line, which goes down
-            // for it (Blink's `UnpositionedListMarker::AddToBox`). Not for a
-            // symbol, which Blink draws itself: here it is a glyph of
-            // whichever font has it, as tall as that is.
-            let shows_image = !self.tree().boxes[usize::from(marker)].children.is_empty();
-            let ascent = laid_out.baseline.filter(|_| shows_image);
+            // One taller than the first line pushes it down (Blink's
+            // `UnpositionedListMarker::AddToBox`).
+            let ascent = self.tree().first_line(marker.into()).map(|line| line.y);
             if let Some(inline) = &mut self.tree_mut().boxes[index].inline {
                 inline.set_marker_ascent(ascent);
             }
@@ -5904,6 +5908,7 @@ macro_rules! impl_layout_driver_traits {
                     } else {
                         replaced.content_size(&style, width, height)
                     };
+                    let baseline = replaced.baseline();
                     let border_box = edge.outset(content, false);
                     self.tree_mut().set_atomic_layout(index, border_box, &edge);
                     if !self.tree().boxes[index].children.is_empty() {
@@ -5915,7 +5920,8 @@ macro_rules! impl_layout_driver_traits {
                     }
                     return AtomicLayout {
                         margin_box: with_margin(border_box),
-                        baseline: None,
+                        // A symbol's box has no margin, border or padding.
+                        baseline,
                     };
                 }
                 let margins = m.left + m.right;
@@ -6617,6 +6623,7 @@ mod reach_tests {
             inline_lines: Default::default(),
             image: None,
             gradient: None,
+            symbol: None,
             canvas: false,
             video: false,
             svg: None,

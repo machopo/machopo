@@ -244,8 +244,8 @@ fn out_of_flow_text_is_in_a_containing_block_of_blocks() {
 }
 
 /// The text's underline and other lines are in it, and its stroke, wider
-/// than the glyphs; not its shadow. A list item's marker is, but one Blink
-/// draws as a shape.
+/// than the glyphs; not its shadow. A list item's marker is, but one that
+/// is a symbol, a shape.
 #[test]
 fn decorations_strokes_and_markers_are_text() {
     assert_eq!(

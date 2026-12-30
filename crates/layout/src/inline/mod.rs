@@ -56,4 +56,5 @@ pub(crate) use self::content::{
 };
 pub(crate) use self::fragments::{Edge, relative_offset};
 pub(crate) use self::items::TextStyles;
+pub(crate) use self::line_box::TextLine;
 pub(crate) use self::source::TextSource;

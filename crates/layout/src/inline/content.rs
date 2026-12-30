@@ -1628,13 +1628,6 @@ fn make_span_style(
     brush: u32,
     block: BlockText<'_>,
 ) -> SpanStyle {
-    let line_height = match style.line_height {
-        LineHeight::Normal => LineHeightSpec::Normal,
-        LineHeight::Number(n) => {
-            LineHeightSpec::Absolute(LineHeight::number_px(n, style.font.size))
-        }
-        LineHeight::Px(px) => LineHeightSpec::Absolute(px),
-    };
     // Chrome's `word-break: break-word` is `overflow-wrap: anywhere`.
     let overflow_wrap = match (
         style.rare_inherited.overflow_wrap,
@@ -1646,7 +1639,7 @@ fn make_span_style(
     SpanStyle {
         parent,
         font_size: style.font.size,
-        line_height,
+        line_height: LineHeightSpec::of(style),
         vertical_align,
         wrap: style.text_wrap_mode == computed_style::TextWrapMode::Wrap,
         break_spaces: style.white_space_collapse == WhiteSpaceCollapse::BreakSpaces,

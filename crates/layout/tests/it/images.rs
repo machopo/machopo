@@ -564,8 +564,8 @@ fn an_image_takes_no_number() {
 }
 
 /// An image taller than the first line of an outside marker's list item
-/// pushes the line down, no other; so does one of its `content`, and not
-/// text of another font.
+/// pushes the line down, no other; so does one of its `content`, and text
+/// of a larger font.
 #[test]
 fn a_tall_marker_pushes_the_first_line_down() {
     let mut page = page(
@@ -581,7 +581,8 @@ fn a_tall_marker_pushes_the_first_line_down() {
     assert_eq!(laid.rect("o").height, 84.0);
     assert_eq!(laid.rect("e").height, 64.0);
     assert_eq!(heights("c"), [64.0]);
-    assert_eq!(heights("t"), [20.0]);
+    // 48 above it.
+    assert_eq!(heights("t"), [52.0]);
     // One that is taller already: (100 - 20) / 2 + 16 above it, less than
     // 60, so 4 lower.
     assert_eq!(heights("s"), [104.0]);

@@ -8,8 +8,8 @@
 //! moves an edge a few of them further, and tests the ink grown by that.
 
 use computed_style::{
-    ComputedStyle, FilterFunction, LengthPercentage, OutlineStyle, SvgPaint, TextDecorationLine,
-    TextDecorationStyle, TextDecorationThickness,
+    ComputedStyle, CounterSymbol, FilterFunction, LengthPercentage, OutlineStyle, SvgPaint,
+    TextDecorationLine, TextDecorationStyle, TextDecorationThickness,
 };
 use gfx::{Path, PointF, RectF};
 
@@ -88,7 +88,12 @@ fn of_box(fragment: &BoxFragment, lines: RectF) -> RectF {
         contents = contents.union(&moved(svg_ink(svg), content_origin));
     }
     if let Some(object) = fragment.object_rect {
-        contents = contents.union(&object);
+        // A circle's line is half outside its shape.
+        let line = match fragment.symbol {
+            Some(CounterSymbol::Circle) => 0.5,
+            _ => 0.0,
+        };
+        contents = contents.union(&spread(object, line));
     }
     if crate::clips_content(style) {
         // Cut to its border box: where it clips (its padding box; an

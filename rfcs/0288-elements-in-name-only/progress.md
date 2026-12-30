@@ -10,6 +10,7 @@
 | 1b. `content-visibility: hidden`，收合的內容藏起來 | ✅ | 2026-12-31 |
 | 1c. `hidden=until-found`、`beforematch`，跳到收合的內容 | ✅ | 2026-12-31 |
 | 1d. WPT 的清單、情境、`about:demo`，整段的檢查 | ✅ | 2026-12-31 |
+| 1e. 三角形和清單的符號畫成圖形 | ✅ | 2026-12-31 |
 | 2. `<fieldset>` 和 `<legend>` | ⬜ | |
 | 3. `<progress>` 和 `<meter>` | ⬜ | |
 | 4. 載入失敗的圖片 | ⬜ | |
@@ -32,6 +33,9 @@
 | 1c：上一頁回到別的文件，照原本的位置，不打開 | `cargo test -p shell --test it history::` |
 | 1d：在 `about:demo` 開關、同名的、鍵盤、滑開、點連結打開 | `python3 scripts/test.py scenarios details` |
 | 1d：WPT 的六個目錄和 `hidden-elements.html` | `python3 scripts/test.py wpt css/css-contain/content-visibility html/browsers/browsing-the-web/scroll-to-fragid html/editing/the-hidden-attribute html/rendering/non-replaced-elements/hidden-elements.html html/rendering/the-details-element html/semantics/interactive-elements/the-details-element html/semantics/interactive-elements/the-summary-element` |
+| 1e：符號的大小和位置、改樣式之後、`counter()` 的三角形、比第一行高的標記 | `cargo test -p layout --test it`（`symbols::`、`images::`）；`cargo test -p layout --lib counters::` |
+| 1e：畫成什麼形狀、對齊 device pixel、顏色、`rtl` 的方向 | `cargo test -p paint --test it symbols::` |
+| 1e：WPT 的清單和標記 | `python3 scripts/test.py wpt css/css-lists/ css/CSS2/lists/ css/CSS2/generated-content/ css/css-pseudo/ html/rendering/non-replaced-elements/lists/ html/rendering/the-details-element/` |
 
 ## 做過的檢查
 
@@ -113,4 +117,25 @@
 - **情境**：新的 `details`，兩種快捷鍵都過，真的視窗（`--window`，GNOME Wayland）也過。
 - **整段的檢查**：`cargo test --workspace` 通過（12074 個，13 個 ignored），`cargo fmt --check`、clippy（`--workspace --all-targets`）、八項 `sanity.py`、`protocol_overview.py --check` 通過。
 
-**看截圖時發現的**：`<summary>` 的三角形是從 fallback 的字型拿的字，比 Chrome 的小很多，`rtl` 時方向也不對。做法列在 README 的「待決定」。
+**看截圖時發現的**：`<summary>` 的三角形是從 fallback 的字型拿的字，比 Chrome 的小很多，`rtl` 時方向也不對。1e 改成圖形。
+
+### 1e（2026-12-31，同一台）
+
+**拿 Chrome 160 量過再照做的**（五種符號 × 外側和內側 × `ltr` 和 `rtl`，1x 和 2x）：1x 時大小、位置、字從哪裡開始都和 Chrome 一樣；放大比對，方塊的像素一樣，另外四種佔的像素相同，只有邊緣反鋸齒的深淺不同。2x 時大小一樣，和字的間隔照已知的差別（`docs/limitations.md`）。一起改掉的兩件事：
+
+- 比第一行高的外側標記把那一行往下推，不管標記是圖、符號、數字還是字；原本只有圖會。
+- 內側的圓點後面多空一個字的寬，三角形後面多空 0.4 個字。
+
+**WPT**：
+
+- 清單和標記的目錄 520 個測試：`marker-letter-spacing.html`、`marker-word-spacing.html` 從失敗變成通過，沒有退步。
+- 會用到清單的其他目錄（`css/CSS2`、`css-text`、`css-display`、`css-contain`、`html/rendering`、`html/editing` 等，5071 個測試）：只有 `content-counter-004.xht` 從通過變成失敗。它拿 `content` 裡的方塊（字）和標記的方塊（圖形）比，Chrome 也過不了，記成預期的失敗。其他和預期不同的，拿 1d 的版本跑了同樣的檔案，結果一樣。
+- `marker-word-break.html`、`marker-overflow-wrap.html` 原本寫的原因是符號，符號對了之後還有別的：內側的標記裡面和後面不能斷行（`docs/limitations.md`）。
+
+**machopo 的 reftest**：有清單、counter 或 `<details>` 的目錄 170 個都過。情境 `details` 過。
+
+**mutation test**（`mutants-1e.toml`）：第一輪 31 條抓到 27 條。漏掉的 3 條和一條編不過的：兩條是測試不夠，補上了（圓點的上緣也往下取整；圓圈的線有一半在形狀外面，要算進 ink）；一條弄壞的有一半是多餘的程式（字級是 0 時邊長本來就是 0），拿掉了，剩下的補了測試；編不過的那條改寫了。改完之後 31 條都抓到。
+
+**整段的檢查**（1e 之後再跑一次）：`cargo test --workspace` 通過（12086 個，13 個 ignored），`cargo fmt --check`、clippy（`--workspace --all-targets`）、八項 `sanity.py`、`protocol_overview.py --check` 通過。
+
+**順便看到的**（原本就有，沒有改）：UA stylesheet 給每個標記 `white-space: pre`，Chrome 只給外側的，所以內側的標記不能斷行。

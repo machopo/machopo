@@ -7,7 +7,8 @@ use super::items::{
     LaidOutGlyphRun, LaidOutItem, LaidOutLine, LineHeightSpec, LineMetrics, SpanStyle,
     VerticalAlign,
 };
-use computed_style::TextAlign;
+use crate::text::TextContext;
+use computed_style::{ComputedStyle, TextAlign};
 use std::ops::Range;
 use text::{ClusterPosition, GlyphSpan, RunSpacing, ScaledMetrics, reorder_visual};
 
@@ -34,6 +35,32 @@ impl BoxMetrics {
             descent,
             over,
             under: line_height - over,
+        }
+    }
+}
+
+/// A line of text in one style, of its first available font: what a box
+/// that stands for text on a line is as tall as.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct TextLine {
+    /// The font's, in whole pixels.
+    pub(crate) ascent: f32,
+    /// From the line's top.
+    pub(crate) baseline: f32,
+    pub(crate) height: f32,
+}
+
+impl TextLine {
+    pub(crate) fn of(cx: &mut TextContext, style: &ComputedStyle) -> Self {
+        let font = cx
+            .first_font_metrics(&style.font)
+            .unwrap_or_else(|| fallback_font_metrics(style.font.size));
+        let height = LineHeightSpec::of(style).resolve(&font);
+        let metrics = BoxMetrics::from_font(&font, height);
+        Self {
+            ascent: metrics.ascent,
+            baseline: metrics.over,
+            height,
         }
     }
 }

@@ -4,16 +4,18 @@
 //! bitmap) and an outermost `<svg>` (`LayoutSVGRoot`, whose content is
 //! laid out by [`crate::svg`]); and the images of `content` and
 //! `list-style-image`, which generate a box of their own or replace an
-//! element. Layout doesn't load images; the renderer does.
+//! element, and the symbols of counters, which generate one. Layout doesn't
+//! load images; the renderer does.
 
 use computed_style::{
-    BackgroundImage, BoxSizing, ComputedStyle, Gradient, LengthPercentage, LengthPercentageOrAuto,
-    MaxSize, ObjectFit,
+    BackgroundImage, BoxSizing, ComputedStyle, CounterSymbol, Direction, Gradient,
+    LengthPercentage, LengthPercentageOrAuto, ListStylePosition, MaxSize, ObjectFit,
 };
 use std::sync::Arc;
 
 use gfx::{ImageData, RectF, Size, SizeF};
 
+use crate::inline::TextLine;
 use crate::svg::{SvgNaturalSize, SvgSource};
 
 /// An image element's image as layout sees it (Blink's
@@ -45,6 +47,8 @@ pub(crate) struct Replaced {
     /// A gradient that stands for an image (Blink's `GradientGeneratedImage`):
     /// it has no natural dimensions, nor a default size.
     pub(crate) gradient: Option<Arc<Gradient>>,
+    /// A counter's symbol, in a line of its own.
+    symbol: Option<SymbolInLine>,
     /// What it shows that isn't layout's.
     kind: Option<ReplacedKind>,
     /// The natural size of an image, of a canvas, its bitmap's, or of a video, its
@@ -73,6 +77,21 @@ enum ReplacedKind {
     FillsBlock,
 }
 
+/// A counter's symbol in its box, which is as tall as a line of text in its
+/// style.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct SymbolInLine {
+    symbol: CounterSymbol,
+    /// Where its shape goes, from the box's corner.
+    shape: RectF,
+    /// The line's baseline, from the box's top.
+    baseline: f32,
+}
+
+/// The room between a marker's image or symbol and the list item's content,
+/// px (Blink's `kCMarkerPaddingPx`).
+pub(crate) const MARKER_PADDING: f32 = 7.0;
+
 /// CSS's default object size (css-images 3, "default sizing algorithm").
 const DEFAULT_OBJECT_SIZE: SizeF = SizeF::new(300.0, 150.0);
 
@@ -89,6 +108,7 @@ impl Replaced {
         Self {
             image,
             gradient: None,
+            symbol: None,
             kind: None,
             natural,
             // An SVG image lacking a natural dimension takes the default
@@ -184,6 +204,68 @@ impl Replaced {
         this
     }
 
+    /// `symbol` in `style`, whose text's line is `line`: a box as tall as
+    /// that line, on its baseline, as Blink lays a symbol out as a character
+    /// of its own width (`ListMarker::WidthOfSymbol`) and draws a shape in
+    /// it (`ListMarker::RelativeSymbolMarkerRect`). As wide as the symbol
+    /// and, in a marker with `marker`'s position, the room around it (its
+    /// margins in Blink: `ListMarker::InlineMarginsForInside` and
+    /// `InlineMarginsForOutside`); a counter in `content` has none.
+    pub(crate) fn symbol(
+        symbol: CounterSymbol,
+        style: &ComputedStyle,
+        line: &TextLine,
+        marker: Option<ListStylePosition>,
+    ) -> Self {
+        let font_size = style.font.size;
+        let ascent = line.ascent;
+        // Blink's are integers, each division rounding down.
+        let of_ascent = (ascent * 2.0 / 3.0).floor();
+        // The symbol's width, the shape's side and place in it, from the
+        // text's top, and how far an outside marker starts before the room
+        // that ends it.
+        let (width, side, x, y, offset) = if symbol.is_disclosure() {
+            let side = font_size * 0.66;
+            (side, side, 0.0, ascent - side, side)
+        } else {
+            let side = ((of_ascent + 1.0) / 2.0).floor();
+            let y = (3.0 * (ascent - of_ascent) / 2.0).floor();
+            (side + 2.0, side, 1.0, y, of_ascent)
+        };
+        // Nothing of a font of no size.
+        let width = if font_size == 0.0 { 0.0 } else { width };
+        let (before, after) = match marker {
+            None => (0.0, 0.0),
+            Some(ListStylePosition::Inside) if symbol.is_disclosure() => (0.0, 0.4 * font_size),
+            Some(ListStylePosition::Inside) => (-1.0, font_size),
+            Some(ListStylePosition::Outside) => (0.0, offset + MARKER_PADDING + 1.0 - width),
+        };
+        let start = match style.rare_inherited.direction {
+            Direction::Ltr => before,
+            Direction::Rtl => after,
+        };
+        Self {
+            natural: Some(SizeF::new(before + width + after, line.height)),
+            symbol: Some(SymbolInLine {
+                symbol,
+                shape: RectF::new(start + x, line.baseline - ascent + y, side, side),
+                baseline: line.baseline,
+            }),
+            ..Self::new(None)
+        }
+    }
+
+    /// The counter's symbol it is, if it is one.
+    pub(crate) fn counter_symbol(&self) -> Option<CounterSymbol> {
+        self.symbol.map(|of| of.symbol)
+    }
+
+    /// Its baseline from its box's top, if it is a symbol, which has one: an
+    /// image is on the line by its bottom edge.
+    pub(crate) fn baseline(&self) -> Option<f32> {
+        self.symbol.map(|of| of.baseline)
+    }
+
     /// Whether it is as big as the block it is in.
     pub(crate) fn fills_block(&self) -> bool {
         self.kind == Some(ReplacedKind::FillsBlock)
@@ -196,6 +278,7 @@ impl Replaced {
         Self {
             image: None,
             gradient: None,
+            symbol: None,
             kind: Some(ReplacedKind::Canvas),
             natural: Some(SizeF::new(width as f32, height as f32)),
             default_size: None,
@@ -211,6 +294,7 @@ impl Replaced {
         Self {
             image: None,
             gradient: None,
+            symbol: None,
             kind: Some(ReplacedKind::Video),
             natural: size.map(|size| SizeF::new(size.width as f32, size.height as f32)),
             default_size: Some(DEFAULT_OBJECT_SIZE),
@@ -237,6 +321,7 @@ impl Replaced {
         Self {
             image: None,
             gradient: None,
+            symbol: None,
             kind: None,
             natural: None,
             default_size: Some(DEFAULT_OBJECT_SIZE),
@@ -253,6 +338,7 @@ impl Replaced {
         Self {
             image: None,
             gradient: None,
+            symbol: None,
             kind: Some(ReplacedKind::Control),
             natural: None,
             default_size: Some(content),
@@ -272,6 +358,7 @@ impl Replaced {
         Self {
             image: None,
             gradient: None,
+            symbol: None,
             kind: None,
             natural: None,
             default_size: Some(DEFAULT_OBJECT_SIZE),
@@ -338,8 +425,16 @@ impl Replaced {
     /// `object-fit` and placed by `object-position` (css-images 3, "sizing
     /// objects"; Blink's `LayoutReplaced::ComputeReplacedContentRect`).
     /// Without a natural ratio, `contain` and `cover` fill the box, as
-    /// `fill` does.
+    /// `fill` does. A symbol's shape goes where its line has it.
     pub(crate) fn object_rect(&self, style: &ComputedStyle, content: RectF) -> RectF {
+        if let Some(SymbolInLine { shape, .. }) = self.symbol {
+            return RectF::new(
+                content.x + shape.x,
+                content.y + shape.y,
+                shape.width,
+                shape.height,
+            );
+        }
         let room = content.size();
         let ratio = self.ratio();
         // The largest size of the ratio inside the box, or the smallest
