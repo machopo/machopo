@@ -121,6 +121,8 @@ def main() -> int:
     raster.add_argument("--in-process-gpu", action="store_true",
                         help="Viz threads of machopo's own process (machopo's --in-process-gpu), not the GPU process "
                         "of its own the tools run it with (--gpu-process)")
+    raster.add_argument("--gpu-raster", choices=["off", "gpu", "any"],
+                        help="what draws the tiles (machopo's --gpu-raster; default: machopo's)")
     raster.add_argument("--binary", help="measure this machopo (another commit's build), not this tree's")
     raster.add_argument("--name", help="keep the results in target/bench/raster/NAME/, to compare runs")
     raster.set_defaults(func=cmd_raster)

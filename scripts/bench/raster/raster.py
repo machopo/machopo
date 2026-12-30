@@ -36,10 +36,14 @@ a renderer process's messages (`ChannelHost::OnMessage`; there is none
 with the renderer in the browser's process), what Viz spends putting
 tiles on the GPU and drawing, and, from the log, each frame's time from
 the compositor's `frame submitted` to Viz's `frame arrived` and `frame
-drawn` of the same token. The renderer is a process of its own
-(machopo's default), whose trace is a file of its own beside the
-browser's; with `--single-process` it is threads of the browser's; `--binary` measures another build of machopo (an older
-commit's), and `--name` keeps each run's results in a folder of its own.
+drawn` of the same token. On Linux a fourth table says what the
+tiles took both processes together, whichever drew them
+(`--gpu-raster`), and how much CPU time the threads that draw took, and
+all of the renderer's and the GPU process's. The renderer is a process of
+its own (machopo's default), whose trace is a file of its own beside the
+browser's; with `--single-process` it is threads of the browser's;
+`--binary` measures another build of machopo (an older commit's), and
+`--name` keeps each run's results in a folder of its own.
 
 Besides those pages, real sites (`SITES`), each from what it answered when
 it was recorded (`replay.py`): `--record` records them, live, going
@@ -62,6 +66,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from collections.abc import Callable
 from datetime import date, datetime
 from pathlib import Path
 
@@ -117,7 +122,7 @@ def trace_now() -> int:
 PREPARED = re.compile(r"^(?P<time>\d{4}-\d\d-\d\dT[\d:.]+Z)\s.*prepared tiles (?P<counts>.*)$")
 COUNT = re.compile(r"(\w+)=(\d+)")
 # What the log counts of the tiles a `PrepareTiles` rastered.
-COUNTS = ("rastered", "solid", "skipped", "gpu", "gpu_but_images", "images", "patterns")
+COUNTS = ("rastered", "solid", "skipped", "gpu", "gpu_but_images", "images", "patterns", "on_gpu")
 # The parts of a tile's raster, each a span on the thread that rasters it:
 # the playback (the scene built, then rendered), its pixels read for one
 # color, and put on the GPU (Viz's write and submit, in the upload).
@@ -149,7 +154,7 @@ BROWSER_PARTS = {
     GPU_MAIN_THREAD: ("SharedImage::Write", "SharedImage::WriteTexture", "SharedImage::StageTexture",
                       "SharedImage::StageBuffer", "SharedImage::StageCopy", "SharedImage::StageUnmap",
                       "SharedImage::StageEncode", "SharedImage::CreateTexture", "SharedImage::BindGroups",
-                      "SharedImage::Submit", "CrGpuMain::DrawFrame"),
+                      "SharedImage::Submit", "GpuRaster::Draw", "CrGpuMain::DrawFrame"),
 }
 
 
@@ -166,15 +171,65 @@ def recording_of(site: str) -> Path:
     return replay.RECORDINGS / f"{site}.zip"
 
 
+# Whose CPU time is told: the compositor thread, which rasters, and Viz's GPU
+# thread; and all of a renderer's threads, and of the GPU process's.
+COMPOSITOR_THREAD = "Compositor"
+CPU_OF = (COMPOSITOR_THREAD, GPU_MAIN_THREAD, "renderer", "gpu")
+
+
+# What `CrGpuMain` does for tiles: puts those drawn on a CPU on the GPU, and
+# draws the others.
+TILES_ON_GPU_MAIN = ("SharedImage::Write", "SharedImage::Submit", "GpuRaster::Draw")
+
+
+def process_clock(pid: int) -> int:
+    """The CPU time of all of a process's threads, in ns, of those that have
+    ended too (the clock `clock_getcpuclockid` gives on Linux)."""
+    return time.clock_gettime_ns((~pid << 3) | 2)
+
+
+def cpu_time(browser: int, proc: Path = Path("/proc"), clock: Callable[[int], int] = process_clock,
+             ) -> dict[tuple[str, int], int]:
+    """The CPU time so far, in ns, of `CPU_OF` in each process that `browser`
+    started, by its pid: nothing where there is no `/proc`."""
+    spent = {}
+    for process in proc.glob("[0-9]*"):
+        try:
+            pid = int(process.name)
+            arguments = (process / "cmdline").read_bytes().split(b"\0")
+            parent = int((process / "stat").read_text().rpartition(")")[2].split()[1])
+            kind = next((kind for kind in ("renderer", "gpu") if f"--type={kind}".encode() in arguments), None)
+            if parent != browser or kind is None:
+                continue
+            spent[kind, pid] = clock(pid)
+            draws = {"renderer": COMPOSITOR_THREAD, "gpu": GPU_MAIN_THREAD}[kind]
+            for thread in (process / "task").iterdir():
+                if (thread / "comm").read_text().strip() == draws:
+                    spent[draws, pid] = int((thread / "schedstat").read_text().split()[0])
+        except (OSError, ValueError, IndexError):
+            # It ended meanwhile.
+            continue
+    return spent
+
+
+def cpu_between(before: dict[tuple[str, int], int], after: dict[tuple[str, int], int]) -> dict[str, int]:
+    """What `CPU_OF` spent between two `cpu_time`s: all a process spent that
+    started since, nothing of one that has ended."""
+    return {of: sum(ns - before.get((what, pid), 0) for (what, pid), ns in after.items() if what == of)
+            for of in CPU_OF}
+
+
 def run_page(binary: Path, url: str, folder: Path, name: str, window: bool, scale: float,
              raster_threads: int | None = None, single_process: bool = False, gpu_process: bool = True,
-             pages: replay.PageServer | None = None, picture: Path | None = None) -> dict:
+             pages: replay.PageServer | None = None, picture: Path | None = None,
+             gpu_raster: str | None = None) -> dict:
     """`url` in machopo (with `--num-raster-threads raster_threads`, if given;
     the renderer threads of the browser's process if `single_process`, as
     Viz then; else Viz a GPU process of its own if `gpu_process`, threads
-    of the browser's if not), scrolled then resized: each phase's span, on
-    the trace's clock and the wall clock (the log's), and where its trace
-    and log are. Every host is `pages`, if given; `picture` gets the page
+    of the browser's if not; its tiles drawn as `gpu_raster` says, if
+    given), scrolled then resized: each phase's span, on the trace's clock
+    and the wall clock (the log's), and what CPU time it took, and where its
+    trace and log are. Every host is `pages`, if given; `picture` gets the page
     as it was before the phases."""
     trace = folder / f"{name}.pftrace"
     log_path = folder / f"{name}.log"
@@ -185,6 +240,7 @@ def run_page(binary: Path, url: str, folder: Path, name: str, window: bool, scal
                  *(["--num-raster-threads", str(raster_threads)] if raster_threads else []),
                  *(["--single-process"] if single_process else
                    ["--gpu-process" if gpu_process else "--in-process-gpu"]),
+                 *(["--gpu-raster", gpu_raster] if gpu_raster else []),
                  *(pages.switches() if pages else [])]
     phases = {}
     with open(log_path, "w", encoding="utf-8") as log:
@@ -203,12 +259,13 @@ def run_page(binary: Path, url: str, folder: Path, name: str, window: bool, scal
                 picture.write_bytes(base64.b64decode(shot["data"]))
 
             def phase(label: str, steps) -> None:
-                start = (trace_now(), time.time())
+                start, spent = (trace_now(), time.time()), cpu_time(process.pid)
                 for step in steps:
                     step()
                     time.sleep(PAUSE)
                 time.sleep(0.5)
-                phases[label] = {"trace": (start[0], trace_now()), "wall": (start[1], time.time())}
+                phases[label] = {"trace": (start[0], trace_now()), "wall": (start[1], time.time()),
+                                 "cpu": cpu_between(spent, cpu_time(process.pid))}
 
             wheel = {"type": "mouseWheel", "x": WINDOW[0] // 2, "y": WINDOW[1] // 2, "deltaX": 0,
                      "deltaY": SCROLL_DELTA}
@@ -388,6 +445,7 @@ def analyze(run: dict) -> dict:
                                   if summary(thread, "raster::playback", phase["trace"])["count"]),
             "main_frames": summary(main, "ProxyMain::BeginMainFrame", phase["trace"]),
             "tiles": tiles_in_log(log, phase["wall"]),
+            "cpu_ms": {of: round(ns / 1e6, 2) for of, ns in phase["cpu"].items()},
         }
     return results
 
@@ -446,7 +504,7 @@ def asked_text(pages: replay.PageServer) -> str:
 def write_report(results: dict[str, dict], env: dict, window: bool, scale: float,
                  raster_threads: int | None = None, single_process: bool = False, folder: Path | None = None,
                  binary: Path | None = None, gpu_process: bool = True, runs: int = 1,
-                 replayed: dict[str, str] | None = None) -> Path:
+                 replayed: dict[str, str] | None = None, gpu_raster: str | None = None) -> Path:
     """`raster.md`: for each page and phase, the content updates
     (`PrepareTiles`), the raster's total and each update's mean and
     longest, the main frames', the tiles rastered, what each took and how
@@ -463,7 +521,8 @@ def write_report(results: dict[str, dict], env: dict, window: bool, scale: float
         f"{f'machopo at `{binary}`' if binary else f'machopo {speedometer.git_head()} (the `perf` profile)'}, "
         f"{renderer}, {viz}, "
         f"{'a real window' if window else f'headless, device scale factor {scale:g}'}, "
-        f"{f'{raster_threads} raster threads' if raster_threads else 'the default raster threads'}; "
+        f"{f'{raster_threads} raster threads' if raster_threads else 'the default raster threads'}"
+        f"{f', --gpu-raster={gpu_raster}' if gpu_raster else ''}; "
         f"{env['os']}, {env['cpu']}, power: {env['power']}. "
         f"Scroll: {SCROLL_STEPS} wheel events of {SCROLL_DELTA} px; resize: {WINDOW[0]} × {WINDOW[1]} to "
         f"{SMALLEST[0]} × {SMALLEST[1]} and back, {RESIZE_STEPS} sizes each way. Times in ms; a content update is "
@@ -538,6 +597,27 @@ def write_report(results: dict[str, dict], env: dict, window: bool, scale: float
                          f"{spent('FrameSinkChannel::OnMessage')} | {spent('SharedImage::Write')} | "
                          f"{spent('SharedImage::StageTexture')} | {spent('CrGpuMain::DrawFrame')} | "
                          f"{frames.get('to_screen', {}).get('count', 0)} | {took('to_viz')} | {took('to_screen')} |")
+    if any(any(r.get("cpu_ms", {}).values()) for phases in results.values() for r in phases.values()):
+        lines += [
+            "",
+            "What drawing the tiles took both processes (`PrepareTiles`, and of the GPU process's `CrGpuMain` the "
+            "uploads and what it draws itself, `GpuRaster::Draw`), ms and a tile's µs, and how many of the tiles the GPU "
+            "process drew; and the CPU time in the phase (ms) of the threads that draw, and of all of the renderer's and "
+            "the GPU process's:",
+            "",
+            "| Page | Phase | Tiles, ms | A tile, µs | `GpuRaster::Draw`, ms | On the GPU | `Compositor` | `CrGpuMain` "
+            "| Renderer | GPU process |",
+            "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |",
+        ]
+        for page, phases in results.items():
+            for phase, r in phases.items():
+                spent, tiles, browser = r["cpu_ms"], r["tiles"], r.get("browser", {})
+                on_gpu_main = [browser.get(part, {}).get("total_ms", 0) for part in TILES_ON_GPU_MAIN]
+                drawing = r["prepare_tiles"]["total_ms"] + sum(on_gpu_main)
+                each = f"{1000 * drawing / tiles['rastered']:.0f}" if tiles["rastered"] else ""
+                lines.append(f"| {page} | {phase} | {drawing:.1f} | {each} | "
+                             f"{on_gpu_main[-1]} | {tiles['on_gpu']} | "
+                             f"{' | '.join(str(spent[of]) for of in CPU_OF)} |")
     if replayed:
         lines += ["", "From recordings:", "", *(f"- {page}: {said}" for page, said in replayed.items())]
     folder = folder or RESULTS
@@ -568,7 +648,7 @@ def cmd_raster(args) -> int:
     folder = RESULTS / args.name if args.name else RESULTS
     folder.mkdir(parents=True, exist_ok=True)
     binary = Path(args.binary) if args.binary else speedometer.machopo_binary(speedometer.MACHOPO_PROFILE)
-    gpu_process = not getattr(args, "in_process_gpu", False)
+    gpu_process, gpu_raster = not getattr(args, "in_process_gpu", False), getattr(args, "gpu_raster", None)
     runs = getattr(args, "runs", 1)
     server = speedometer.Server()
     found: dict[str, list[dict]] = {name: [] for name in names}
@@ -591,7 +671,7 @@ def cmd_raster(args) -> int:
                     try:
                         found[name].append(analyze(run_page(
                             binary, url, folder, f"{name}-{run}", args.window, args.scale, args.raster_threads,
-                            args.single_process, gpu_process, pages)))
+                            args.single_process, gpu_process, pages, gpu_raster=gpu_raster)))
                     finally:
                         if pages:
                             pages.close()
@@ -601,6 +681,6 @@ def cmd_raster(args) -> int:
         server.close()
     results = {name: together(each) for name, each in found.items()}
     report = write_report(results, env, args.window, args.scale, args.raster_threads, args.single_process, folder,
-                          Path(args.binary) if args.binary else None, gpu_process, runs, replayed)
+                          Path(args.binary) if args.binary else None, gpu_process, runs, replayed, gpu_raster)
     print(report.read_text(encoding="utf-8"))
     return 0

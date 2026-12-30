@@ -12,8 +12,10 @@ import argparse
 import contextlib
 import io
 import json
+import os
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -134,6 +136,55 @@ class ReadingTests(unittest.TestCase):
         # `pthread_setname_np` takes bytes.
         self.assertEqual(raster.thread_name("VizCompositorTé"), "VizCompositorT")
 
+    def test_the_cpu_time_of_the_threads_that_draw(self):
+        # `browser`'s children: a renderer, a GPU process, and one of another
+        # kind; and a renderer of another machopo's.
+        def process(proc, pid, parent, kind, threads):
+            (proc / str(pid)).mkdir()
+            (proc / str(pid) / "cmdline").write_bytes(f"/a/machopo\0--type={kind}\0".encode())
+            (proc / str(pid) / "stat").write_text(f"{pid} (a) name) S {parent} 1 1 0\n", encoding="utf-8")
+            for tid, (name, ns) in enumerate(threads.items(), pid):
+                thread = proc / str(pid) / "task" / str(tid)
+                thread.mkdir(parents=True)
+                (thread / "comm").write_text(name + "\n", encoding="utf-8")
+                (thread / "schedstat").write_text(f"{ns} 7 3\n", encoding="utf-8")
+
+        with tempfile.TemporaryDirectory() as folder:
+            proc = Path(folder)
+            process(proc, 20, 10, "renderer", {"CrRendererMain": 100, "Compositor": 30})
+            process(proc, 30, 10, "renderer", {"CrRendererMain": 1, "Compositor": 2})
+            process(proc, 40, 10, "gpu", {"CrGpuMain": 500, "Compositor": 60})
+            process(proc, 50, 10, "utility", {"CrGpuMain": 7000})
+            process(proc, 60, 11, "renderer", {"Compositor": 7000})
+            # One that has just ended, and what isn't a process.
+            (proc / "70").mkdir()
+            (proc / "self").mkdir()
+            clock = {20: 131, 30: 3, 40: 561}
+            spent = raster.cpu_time(10, proc, clock.__getitem__)
+            self.assertEqual(spent, {("renderer", 20): 131, ("Compositor", 20): 30, ("renderer", 30): 3,
+                                     ("Compositor", 30): 2, ("gpu", 40): 561, ("CrGpuMain", 40): 500})
+            self.assertEqual(raster.cpu_time(10, proc / "none"), {})
+        # Since then one renderer has ended, and another begun.
+        after = {**spent, ("renderer", 20): 200, ("Compositor", 20): 35, ("renderer", 80): 7, ("Compositor", 80): 1}
+        del after["renderer", 30], after["Compositor", 30]
+        self.assertEqual(raster.cpu_between(spent, after), {"Compositor": 6, "CrGpuMain": 0, "renderer": 76, "gpu": 0})
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Linux's")
+    def test_the_clock_of_a_process(self):
+        # Its threads that have ended too.
+        def work():
+            until = time.thread_time_ns() + 20_000_000
+            while time.thread_time_ns() < until:
+                pass
+
+        before = raster.process_clock(os.getpid())
+        thread = threading.Thread(target=work)
+        thread.start()
+        thread.join()
+        self.assertGreaterEqual(raster.process_clock(os.getpid()) - before, 20_000_000)
+        with self.assertRaises(OSError):
+            raster.process_clock(2**22 + 1)
+
     def test_the_window_shrinks_and_grows_back(self):
         sizes = raster.resize_sizes()
         self.assertEqual(len(sizes), 2 * raster.RESIZE_STEPS)
@@ -163,14 +214,19 @@ class ReadingTests(unittest.TestCase):
                                    "FrameSinkChannel::OnMessage": {"count": 9, "total_ms": 0.9, "max_ms": 0.3},
                                    "SharedImage::Write": {"count": 2, "total_ms": 0.6, "max_ms": 0.4},
                                    "SharedImage::StageTexture": {"count": 1, "total_ms": 0.1, "max_ms": 0.1},
+                                   "SharedImage::Submit": {"count": 2, "total_ms": 0.4, "max_ms": 0.3},
+                                   "GpuRaster::Draw": {"count": 2, "total_ms": 1.6, "max_ms": 0.9},
                                    "CrGpuMain::DrawFrame": {"count": 4, "total_ms": 3.0, "max_ms": 1.0}},
                        "frames": {"to_viz": {"count": 4, "median_ms": 0.05, "p95_ms": 0.2, "max_ms": 0.2},
                                   "to_screen": {"count": 4, "median_ms": 1.2, "p95_ms": 2.5, "max_ms": 2.5}},
-                       "tiles": {"rastered": 8, "solid": 6, "skipped": 12, "gpu": 4, "gpu_but_images": 2, "patterns": 1}},
+                       "cpu_ms": {"Compositor": 5.5, "CrGpuMain": 2.25, "renderer": 7.0, "gpu": 3.0},
+                       "tiles": {"rastered": 8, "solid": 6, "skipped": 12, "gpu": 4, "gpu_but_images": 2, "patterns": 1,
+                                 "on_gpu": 3}},
             "resize": {"prepare_tiles": {"count": 0, "total_ms": 0, "max_ms": 0},
                        "raster": {"count": 0, "total_ms": 0, "max_ms": 0},
                        "main_frames": {"count": 0, "total_ms": 0, "max_ms": 0},
-                       "tiles": {"rastered": 0, "solid": 0, "skipped": 0}},
+                       "cpu_ms": {"Compositor": 0.0, "CrGpuMain": 0.0, "renderer": 0.0, "gpu": 0.0},
+                       "tiles": {"rastered": 0, "solid": 0, "skipped": 0, "on_gpu": 0}},
         }}
         env = {"os": "macOS", "cpu": "arm", "power": "AC"}
         with tempfile.TemporaryDirectory() as folder, mock.patch.object(raster, "RESULTS", Path(folder)):
@@ -187,6 +243,10 @@ class ReadingTests(unittest.TestCase):
             other = other.read_text(encoding="utf-8")
             threads = raster.write_report(results, env, False, 2.0, None, False, named, None, False)
             threads = threads.read_text(encoding="utf-8")
+            on_gpu = raster.write_report(results, env, False, 2.0, gpu_raster="any").read_text(encoding="utf-8")
+            for phase in results["page"].values():
+                phase["cpu_ms"] = dict.fromkeys(phase["cpu_ms"], 0.0)
+            untold = raster.write_report(results, env, False, 2.0).read_text(encoding="utf-8")
         self.assertIn("a renderer process for the tab, Viz in a GPU process, headless", text)
         self.assertIn("a renderer process for the tab, Viz in the browser's process, headless", threads)
         # The path as this platform writes it (`\old\machopo` on Windows).
@@ -205,6 +265,12 @@ class ReadingTests(unittest.TestCase):
         self.assertIn("| page | resize | 0 | 0 | 0.0, 0 | 0 | 0 |  | 0 | 0 |", text)
         self.assertIn("One run;", text)
         self.assertNotIn("From recordings", text)
+        self.assertIn("the default raster threads, --gpu-raster=any;", on_gpu)
+        # Where the CPU time is told.
+        # `PrepareTiles` (10.0), the uploads (0.6 and 0.4) and what is drawn there (1.6).
+        self.assertIn("| page | scroll | 12.6 | 1575 | 1.6 | 3 | 5.5 | 2.25 | 7.0 | 3.0 |", text)
+        self.assertIn("| page | resize | 0.0 |  | 0 | 0 | 0.0 | 0.0 | 0.0 | 0.0 |", text)
+        self.assertNotIn("CPU time in the phase", untold)
         # The parts of the raster, of `PrepareTiles`; the tiles, of those rastered.
         self.assertIn("| page | scroll | 5.0 (50%) | 2.0 (20%) | 0.5 (5%) | 1.0 (10%) (0.6, 0.3) | 4 (50%) | 2 (25%) "
                       "| 1 (12%) |", text)
@@ -379,6 +445,26 @@ class RunTests(unittest.TestCase):
             self.assertGreater(r["browser"]["SharedImage::StageTexture"]["count"], 0, phase)
             self.assertGreater(r["browser"]["CrGpuMain::DrawFrame"]["count"], 0, phase)
 
+    def test_tiles_drawn_by_the_gpu_process(self):
+        page = "<!DOCTYPE html><body style='margin:0'>" + "".join(
+            f"<p style='height:300px;background:#{i % 9}{i % 7}{i % 5}'>line {i}</p>" for i in range(20))
+        with tempfile.TemporaryDirectory() as folder, \
+                mock.patch.object(raster, "SCROLL_STEPS", 4), mock.patch.object(raster, "RESIZE_STEPS", 2):
+            path = Path(folder) / "tall.html"
+            path.write_text(page, encoding="utf-8")
+            run = raster.run_page(self.binary, path.as_uri(), Path(folder), "tall", False, 2.0, gpu_raster="any")
+            results = raster.analyze(run)
+        for phase in ("scroll", "resize"):
+            tiles, cpu_ms = results[phase]["tiles"], results[phase]["cpu_ms"]
+            self.assertGreater(tiles["on_gpu"], 0, phase)
+            self.assertLessEqual(tiles["on_gpu"], tiles["rastered"], phase)
+            if sys.platform.startswith("linux"):
+                self.assertGreater(results[phase]["browser"]["GpuRaster::Draw"]["total_ms"], 0, phase)
+                self.assertGreater(cpu_ms["Compositor"], 0, phase)
+                self.assertGreater(cpu_ms["renderer"], cpu_ms["Compositor"], phase)
+                self.assertGreater(cpu_ms["gpu"], cpu_ms["CrGpuMain"], phase)
+                self.assertGreater(cpu_ms["CrGpuMain"], 0, phase)
+
     def test_tiles_are_rastered_on_the_compositor_thread_unless_asked(self):
         # With Viz threads of the browser's, as the renderer is a process of
         # its own.
@@ -394,7 +480,7 @@ class RunTests(unittest.TestCase):
         for phase in ("scroll", "resize"):
             r = results[phase]
             self.assertGreater(r["raster"]["count"], 0, phase)
-            self.assertEqual(r["raster_threads"], 1, phase)
+            self.assertEqual((r["raster_threads"], r["tiles"]["on_gpu"]), (1, 0), phase)
             # The renderer's messages, its frames' too, are handled on the
             # browser's IO thread, and Viz draws in the browser's process.
             self.assertGreater(r["browser"]["ChannelHost::OnMessage"]["count"], 0, phase)

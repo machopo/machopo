@@ -10,12 +10,12 @@
 | --- | --- | --- |
 | 0 升級 Vello，拿掉不再需要的補丁 | ✅ | 2026-12-29 |
 | 1 原型（不合併） | ✅ | 2026-12-30 |
-| 2 形狀和文字 | 🚧 | |
+| 2 形狀和文字 | ✅ | 2026-12-30 |
 | 　2a fork：記錄和執行的兩半，執行的那一半檢查每一個編號和範圍；字的快取滿了騰位子 | ✅ | 2026-12-30 |
 | 　2b `raster`：同一份 `Player` 畫給 CPU 和 GPU | ✅ | 2026-12-30 |
 | 　2c `protocol` 和 `viz`：「畫這些 tile」的訊息、檢查、在背景編 shader | ✅ | 2026-12-30 |
 | 　2d `compositor` 和 `shell`：字的快取、整頁切換、退路、`--gpu-raster` | ✅ | 2026-12-30 |
-| 　2e 在真的兩個 process 上重量，第一個畫面不能比現在慢 | ⬜ | |
+| 　2e 在真的兩個 process 上重量，第一個畫面不能比現在慢 | ✅ | 2026-12-30 |
 | 3 圖片 | ⬜ | |
 | 4 大的 tile，和剩下的畫法 | ⬜ | |
 | 5 三個平台 | ⬜ | |
@@ -184,5 +184,21 @@
 - **mutation test**：`compositor` 46 條、`shell` 和 `renderer` 5 條。第一次漏 4 條，都是少測了一種情況（還沒看到的 tile、只有一種顏色的網頁、視窗模式的第一個畫面、背景解碼），補了 3 個測試之後都抓到。
 - `test.py browser fuzz` 的五個目標同時各跑 5 分鐘，沒有找到問題（`gpu_to_renderer` 15 萬次、`renderer_to_gpu` 28 萬次）。
 - `sanity.py` 的八項、`protocol_overview.py --check`、`cargo fmt --check`、clippy 都過。
+
+**2e，重量和驗收**（2026-12-30，同一台筆電）。數字在 `details.md` 的「第 2 段：真的兩個 process」和「啟動」。
+
+- 交給 GPU process 畫的 tile，兩個 process 的 CPU 時間合計是現在的一半，和原型一樣。整頁是 0.67：有圖片的 tile 還是 CPU 畫（第 3 段）。
+- 第一個畫面沒有變慢：真的視窗各開 40 次，中位數 180 和 182 ms。
+- pass 多的網頁省得少（CNN、Stripe、YouTube），時間在 `wgpu` 把每個 pass 寫給驅動，第 4 段的大 tile 要處理。
+- `bench.py raster` 加上 `--gpu-raster`，和兩個 process 合計的一張表。第一版的 CPU 時間算錯：thread 結束之後，它的時間就從加總裡不見，Apple 出現負的數字；改讀 process 的時鐘。
+
+整個第 2 段的檢查：
+
+- `cargo test --workspace` 11,729 個都過；clippy、`cargo fmt --check`、`sanity.py` 的八項、`protocol_overview.py --check` 都過；`raster_test.py` 19 個都過。
+- 三個 crate 的 `gpu_raster` 在 lavapipe（`MACHOPO_GPU_ADAPTER=cpu`）上也都過。
+- `test.py reftest` 170 個都過。暫時把 GPU raster 打開再跑一次，168 個過；另外 2 個只差在最後一位的四捨五入：`t1-border-styles` 12 個像素差 1，`r4-rounded-sides` 多 254 個差 1 的像素，剛好超過它允許的個數。
+- 錄下來的 8 個網站各用兩種畫法截圖比：除了會動的內容（CNN 的廣告、Stripe 跳動的數字、Wikipedia 縮放的圓點），最多差 8 階，差超過 2 階的不到 0.02%。
+- `test.py scenarios --window`：130 個裡過 128 個。另外 2 個是測試本身在 `main` 上就有的問題，和這份無關，沒有在這裡改：`demo-script` 的按鈕清單少了後來加的 5 個；`backgrounds` 按的那顆按鈕在這台的視窗裡只露出一點，按下去頁面會捲走，要比的圓餅圖就不在畫面上（截圖看過，圖有照樣變）。
+- `test.py boundary` 整套：84 個情境裡 83 個和預期的一樣。`filtered-elements`（1,500 個有 `blur()` 和 `opacity` 的小元素畫五個畫面）原本預期 10 秒內畫不完，現在 2 秒就過，再跑 3 次也都過：第 0 段升級 Vello 之後，一個小元素的模糊從 4.1 ms 變成 0.43 ms。預期改成要過。`--explore 20` 的 20 個新 seed 都過。
 
 **第 5 段在 Windows 上要看的**：shader 的 thread 沒有第一條 thread 的 token，而且 GPU process 進 sandbox 時它正在編。Linux 上沒有問題（seccomp 一次套到所有的 thread），2d 在真的 GPU process 裡確認過。
