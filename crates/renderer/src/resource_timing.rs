@@ -780,7 +780,10 @@ mod tests {
         let load = asked(base).ended(&end);
         assert_eq!(load.name, "https://a.test/x#f");
         assert!(load.start.elapsed() >= Duration::from_millis(45));
-        assert!(load.start.elapsed() <= base_here.elapsed());
+        // Not to the microsecond: `base` is of another clock, each read a
+        // while after the other.
+        let slack = Duration::from_millis(5);
+        assert!(load.start.elapsed() <= base_here.elapsed().saturating_add(slack));
         let at = |ms: i32| Some(f64::from(ms));
         assert_eq!(
             times(&load),

@@ -4,7 +4,7 @@
 //! say, and which are never sent.
 
 use std::collections::HashMap;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gfx::Size;
 use net::test_server::{Gate, Route, TestServer};
@@ -158,6 +158,87 @@ fn a_page_is_drawn_with_what_it_imports() {
     let frame = headless::render(&server.url("/"), Size::new(50, 50), 1.0, true).unwrap();
     let at = ((10 * frame.size.width + 10) * 4) as usize;
     assert_eq!(frame.first_pixels[at..at + 4], [0, 128, 0, 255]);
+}
+
+/// What script puts in, a `<link>`, a `<style>` that imports (nor what that
+/// imports in turn) or an `@import` in the page's own `<style>`, holds no
+/// frame: the page is drawn before any comes, as it is parsed and once it is
+/// (when it would otherwise stop as it was). Nor does it keep the parser's
+/// scripts.
+#[test]
+fn what_script_puts_in_holds_no_frame() {
+    let page = r#"<!DOCTYPE html>
+<style id="own">#t { width: 20px }</style>
+<script>
+const log = [];
+const link = document.createElement('link');
+link.rel = 'stylesheet';
+link.href = '/link.css';
+const style = document.createElement('style');
+style.textContent = "@import '/style.css';";
+document.head.append(link, style);
+</script>
+<div id="t"></div>
+<script>
+const t = document.getElementById('t');
+const seen = () => `${getComputedStyle(t).width} ${getComputedStyle(t).height}`;
+log.push(`parsed ${seen()}`);
+// Not `requestAnimationFrame`: its callbacks run in a page whose rendering is
+// blocked too.
+const drawn = () => new Promise(resolve => {
+  const observer = new ResizeObserver(() => { observer.disconnect(); resolve(); });
+  observer.observe(t);
+});
+const loaded = new Promise(resolve => { onload = resolve; });
+(async () => {
+  await drawn();
+  log.push('drawn');
+  if (document.readyState === 'loading')
+    await new Promise(resolve => document.addEventListener('DOMContentLoaded', resolve));
+  // Come, what it imports asked for.
+  while (!style.sheet.cssRules[0].styleSheet)
+    await new Promise(resolve => setTimeout(resolve, 10));
+  own.sheet.insertRule('@import "/inserted.css"');
+  t.style.height = '5px';
+  // Asked for once this task is over.
+  await new Promise(resolve => setTimeout(resolve));
+  await drawn();
+  log.push(`drawn ${seen()}`);
+  fetch('/drawn');
+  await loaded;
+  testRunner.reportHarnessResults([...log, `loaded ${seen()}`].join(' / '));
+})();
+</script>"#;
+    let held = Gate::new();
+    let server = server(&[
+        ("/", html(page)),
+        ("/link.css", css("#t { width: 30px }").held(&held)),
+        ("/style.css", css("@import 'nested.css';")),
+        ("/nested.css", css("#t { width: 40px }").held(&held)),
+        (
+            "/inserted.css",
+            css("#t { height: 6px !important }").held(&held),
+        ),
+        ("/drawn", Route::ok("text/plain", "")),
+    ]);
+    let result = std::thread::scope(|scope| {
+        // Once the page says it was drawn; or, if that waits for the
+        // sheets, in the end.
+        scope.spawn(|| {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !asked(&server).iter().any(|target| target == "/drawn")
+                && Instant::now() < deadline
+            {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            held.open();
+        });
+        report(&server.url("/"))
+    });
+    assert_eq!(
+        result,
+        "parsed 20px 0px / drawn / drawn 20px 5px / loaded 40px 6px"
+    );
 }
 
 /// `load` at the element once all its sheet imports has come, `error` if any

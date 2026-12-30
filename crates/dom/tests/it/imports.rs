@@ -72,7 +72,7 @@ fn listed<'gc>(cx: &Cx<'_, 'gc>, body: NodeRef<'gc>, owners: &[NodeRef<'gc>]) ->
         && taken
             .iter()
             .zip(owners)
-            .all(|(taken, owner)| Gc::ptr_eq(*taken, *owner))
+            .all(|(taken, owner)| Gc::ptr_eq(taken.node, *owner))
 }
 
 /// `import` of `owner`'s sheet sent as `request_id`, blocking what the
@@ -512,7 +512,7 @@ fn an_import_script_puts_in_is_asked_for() {
         assert!(
             !cx.take_sheets_to_load(cx.document_of(body))
                 .iter()
-                .any(|&owner| Gc::ptr_eq(owner, style))
+                .any(|owner| Gc::ptr_eq(owner.node, style))
         );
 
         // Its text's, all taken out by script before it is looked at: it

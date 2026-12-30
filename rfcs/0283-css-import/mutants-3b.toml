@@ -1,0 +1,86 @@
+# RFC 0283 第 3b 段的 mutation：`python3 scripts/test.py mutate rfcs/0283-css-import/mutants-3b.toml`。
+timeout = 600
+
+[[mutant]]
+name = "script's elements block rendering"
+file = "crates/dom/src/link_sheet.rs"
+from = '''if self.flag(owner, PARSER_INSERTED)
+            && self.load_progress(document) == crate::LoadProgress::Loading'''
+to = '''if self.load_progress(document) == crate::LoadProgress::Loading'''
+test = ["cargo", "test", "-q", "-p", "dom_api", "--test", "it", "link_style::"]
+
+[[mutant]]
+name = "what is put in once the page is parsed blocks rendering"
+file = "crates/dom/src/link_sheet.rs"
+from = '''if self.flag(owner, PARSER_INSERTED)
+            && self.load_progress(document) == crate::LoadProgress::Loading'''
+to = '''if self.flag(owner, PARSER_INSERTED)'''
+test = ["cargo", "test", "-q", "-p", "dom_api", "--test", "it", "link_style::"]
+
+[[mutant]]
+name = "only a `<body>` ends it"
+file = "crates/dom/src/link_sheet.rs"
+from = '''            && self.load_progress(document) == crate::LoadProgress::Loading'''
+to = '''            && self.body(document).is_none()'''
+test = ["cargo", "test", "-q", "-p", "dom_api", "--test", "it", "link_style::"]
+
+[[mutant]]
+name = "what a sheet imports is listed as blocking though nothing was listed"
+file = "crates/dom/src/link_sheet.rs"
+from = '''        if listed {'''
+to = '''        if listed || true {'''
+test = ["cargo", "test", "-q", "-p", "dom_api", "--test", "it", "link_style::"]
+
+[[mutant]]
+name = "what blocked once blocks from then on"
+file = "crates/dom/src/link_sheet.rs"
+from = '''                    .map(|owner| self.node_id(owner)),
+            );
+            list.clear(self.gc);'''
+to = '''                    .map(|owner| self.node_id(owner)),
+            );'''
+test = ["cargo", "test", "-q", "-p", "dom_api", "--test", "it", "link_style::"]
+
+[[mutant]]
+name = "every sheet of matching media blocks rendering"
+file = "crates/dom_api/src/link_style.rs"
+from = '''let blocks_render = critical && sheet.blocks_render;'''
+to = '''let blocks_render = critical;'''
+test = ["cargo", "test", "-q", "-p", "shell", "--test", "it", "css_imports::what_script"]
+
+[[mutant]]
+name = "a sheet of other media blocks rendering"
+file = "crates/dom_api/src/link_style.rs"
+from = '''let blocks_render = critical && sheet.blocks_render;'''
+to = '''let blocks_render = sheet.blocks_render;'''
+test = ["cargo", "test", "-q", "-p", "dom_api", "--test", "it", "link_style::"]
+
+[[mutant]]
+name = "an alternate or a shadow tree's sheet blocks"
+file = "crates/dom_api/src/link_style.rs"
+from = '''let critical = !sheet.blocks_nothing
+            && environment'''
+to = '''let critical = (!sheet.blocks_nothing || true)
+            && environment'''
+test = ["cargo", "test", "-q", "-p", "dom_api", "--test", "it", "link_style::"]
+
+[[mutant]]
+name = "what doesn't block rendering doesn't block scripts"
+file = "crates/dom_api/src/link_style.rs"
+from = '''let blocks_scripts = critical && sheet.parser_inserted;'''
+to = '''let blocks_scripts = blocks_render && sheet.parser_inserted;'''
+test = ["cargo", "test", "-q", "-p", "dom_api", "--test", "it", "link_style::"]
+
+[[mutant]]
+name = "what a sheet that blocked imports doesn't"
+file = "crates/dom_api/src/document_loader.rs"
+from = '''        if sent.blocks_render {'''
+to = '''        if false {'''
+test = ["cargo", "test", "-q", "-p", "shell", "--test", "it", "css_imports::a_page_is_drawn"]
+
+[[mutant]]
+name = "what a sheet that blocked nothing imports blocks rendering"
+file = "crates/dom_api/src/document_loader.rs"
+from = '''        if sent.blocks_render {'''
+to = '''        if true {'''
+test = ["cargo", "test", "-q", "-p", "shell", "--test", "it", "css_imports::what_script"]

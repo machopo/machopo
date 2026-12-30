@@ -11,18 +11,20 @@
 //! imports others comes (`document_loader`'s `sheet_fetched`).
 
 use css::media::MediaQueryList;
-use dom::{Cx, Dom, NodeId, NodeRef, NodeRoot, ScriptCors, SentImport, SentSheet};
+use dom::{Cx, Dom, NodeId, NodeRef, NodeRoot, ScriptCors, SentImport, SentSheet, SheetOwner};
 
 use crate::{DevToolsFrameToken, FrameId, FrameLayout, LoadSink};
 
 /// A sheet to ask for: its owner, the element it is of or is imported by
 /// the sheet of; whether it blocks nothing (its owner's an alternate one, or
-/// in a shadow tree) and whether the parser made its owner; its media (it
+/// in a shadow tree), whether it blocks rendering otherwise
+/// (`dom::SheetOwner`) and whether the parser made its owner; its media (it
 /// applies only where all of them match); what it is.
 struct SheetToLoad {
     owner: NodeRoot,
     id: NodeId,
     blocks_nothing: bool,
+    blocks_render: bool,
     parser_inserted: bool,
     media: Vec<std::sync::Arc<MediaQueryList>>,
     source: Source,
@@ -46,11 +48,13 @@ struct LinkSource {
 /// The sheets of `frame`'s `document` (its token `token`) to ask for, each
 /// asked for now. One of media that match as it starts loading (`layout`'s
 /// environment: one of a frame given no size yet matches), not alternate and
-/// not a shadow tree's, blocks its rendering, and the parser's scripts if the
-/// parser made its owner (HTML's "a style sheet that is blocking scripts").
-/// Of other media it blocks neither, as nothing on screen is its (Blink's
-/// `critical_style`): pages load sheets late by `media=print` and an
-/// `onload` that changes it. Each delays its `load`. An `href` that
+/// not a shadow tree's, blocks the parser's scripts if the parser made its
+/// owner (HTML's "a style sheet that is blocking scripts"), and its rendering
+/// if that was while it parsed (`dom::SheetOwner`); one script puts in blocks
+/// neither (Blink's `PendingSheetType::kNonBlocking`). Nor does one of other
+/// media, as nothing on screen is its (Blink's `critical_style`): pages load
+/// sheets late by `media=print` and an `onload` that changes it. Each delays
+/// its `load`. An `href` that
 /// doesn't parse sends nothing: the DOM notes it failed. An element with
 /// nothing to wait for after all has its `load` or `error` queued.
 pub fn send_sheet_fetches(
@@ -72,12 +76,15 @@ pub fn send_sheet_fetches(
         for owner in &owners {
             sheets_of(cx, document, *owner, &mut sheets);
         }
-        let owners: Vec<NodeRoot> = owners.into_iter().map(|owner| cx.root(owner)).collect();
+        let owners: Vec<NodeRoot> = owners
+            .into_iter()
+            .map(|owner| cx.root(owner.node))
+            .collect();
         (owners, sheets, cx.node_id(document))
     });
     let environment = layout.and_then(|layout| layout.media_environment(document_id));
     for sheet in sheets {
-        let blocks_render = !sheet.blocks_nothing
+        let critical = !sheet.blocks_nothing
             && environment.as_ref().is_none_or(|environment| {
                 sheet.media.iter().all(|media| media.matches(environment))
             });
@@ -89,7 +96,7 @@ pub fn send_sheet_fetches(
             document,
             document_id,
             sheet,
-            blocks_render,
+            critical,
         );
     }
     dom.mutate(|cx| {
@@ -104,9 +111,13 @@ pub fn send_sheet_fetches(
 fn sheets_of<'gc>(
     cx: &Cx<'_, 'gc>,
     document: NodeRef<'gc>,
-    owner: NodeRef<'gc>,
+    owner: SheetOwner<'gc>,
     sheets: &mut Vec<SheetToLoad>,
 ) {
+    let SheetOwner {
+        node: owner,
+        blocks_render,
+    } = owner;
     let media = cx
         .stylesheet_media(owner)
         .map(|media| std::sync::Arc::new(MediaQueryList::parse(&media)));
@@ -117,6 +128,7 @@ fn sheets_of<'gc>(
             owner: cx.root(owner),
             id: cx.node_id(owner),
             blocks_nothing,
+            blocks_render,
             parser_inserted: cx.script_flags(owner).parser_inserted,
             media,
             source,
@@ -152,7 +164,7 @@ fn sheets_of<'gc>(
 }
 
 /// Asks for `sheet`, of `document` (`document_id`), and has the DOM note its
-/// request, or that it failed.
+/// request, or that it failed. One not `critical` blocks nothing.
 #[expect(
     clippy::too_many_arguments,
     reason = "`send_sheet_fetches`'s body for one sheet"
@@ -165,9 +177,10 @@ fn send(
     document: &NodeRoot,
     document_id: NodeId,
     sheet: SheetToLoad,
-    blocks_render: bool,
+    critical: bool,
 ) {
-    let blocks_scripts = blocks_render && sheet.parser_inserted;
+    let blocks_render = critical && sheet.blocks_render;
+    let blocks_scripts = critical && sheet.parser_inserted;
     let url = match &sheet.source {
         Source::Link(link) => dom.read(|cx| cx.resolve_url(document.get(cx.gc), link.href.trim())),
         Source::Import(import) => import.url.clone(),

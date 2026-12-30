@@ -360,17 +360,16 @@ onload = () => setTimeout(() => {
     assert_eq!(result, "loaded 40px");
 }
 
-/// A child frame's document is render-blocked by a sheet script asked for
-/// after it loaded, as its top-level one would be: while the sheet loads
-/// it isn't styled again, its last frame drawn (the green it had, not the
-/// red script gave it meanwhile).
+/// A child frame's sheet that script asks for after it loaded holds no
+/// frame, as its top-level one's wouldn't: while it loads, what script
+/// changes meanwhile is drawn (the green).
 #[test]
-fn a_child_frames_sheet_asked_for_later_blocks_its_rendering() {
+fn a_child_frames_sheet_script_asks_for_holds_no_frame() {
     let page = r#"<!DOCTYPE html>
         <html class="reftest-wait">
         <style>html, body { margin: 0 } iframe { border: 0; width: 50px; height: 50px }</style>
         <iframe srcdoc="<style>html, body { margin: 0 }</style>
-            <div id=d style='width: 20px; height: 20px; background: green'></div>"></iframe>
+            <div id=d style='width: 20px; height: 20px; background: red'></div>"></iframe>
         <script>
         onload = () => requestAnimationFrame(() => requestAnimationFrame(() => {
             const child = document.querySelector('iframe').contentDocument;
@@ -378,7 +377,7 @@ fn a_child_frames_sheet_asked_for_later_blocks_its_rendering() {
             link.rel = 'stylesheet';
             link.href = '/slow.css';
             child.head.append(link);
-            child.getElementById('d').style.background = 'red';
+            child.getElementById('d').style.background = 'green';
             requestAnimationFrame(() => requestAnimationFrame(() =>
                 document.documentElement.classList.remove('reftest-wait')));
         }));
@@ -393,6 +392,26 @@ fn a_child_frames_sheet_asked_for_later_blocks_its_rendering() {
     ]);
     let frame = render(&server.url("/"));
     assert_eq!(pixel(&frame, 10, 10), GREEN);
+}
+
+/// A `<link>` the parser made in the body blocks rendering too: what comes
+/// after it, which the parser goes on to, is never drawn without its sheet.
+#[test]
+fn a_sheet_in_the_body_blocks_what_comes_after_it() {
+    let page = r#"<!DOCTYPE html>
+        <style>html, body { margin: 0 } div { width: 20px; height: 20px; background: red }</style>
+        <body><link rel="stylesheet" href="/slow.css"><div></div>"#;
+    let server = server(&[
+        ("/", Route::ok("text/html", page)),
+        (
+            "/slow.css",
+            Route::ok("text/css", "div { background: green }")
+                .with_delay(Duration::from_millis(300)),
+        ),
+    ]);
+    let frame = render(&server.url("/"));
+    assert_eq!(pixel(&frame, 10, 10), GREEN);
+    assert_ne!(first_pixel(&frame, 10, 10), [255, 0, 0, 255]);
 }
 
 /// A document isn't drawn till its parser has made its body (Blink's
@@ -619,22 +638,21 @@ onload = () => {
     assert_eq!(result, "true rgb(0, 128, 0)");
 }
 
-/// The same for a frame whose `<link>` script just inserted, before the
-/// renderer started loading it: the frame waits for it all the same, as
-/// Blink's `<link>` starts loading as it is inserted.
+/// The same asked in the task that put the frame's `<link>` in (a mutation
+/// observer told of what the parser inserted), which it is asked for after.
 #[test]
 fn a_frames_media_queries_before_its_link_loads_leave_it_unstyled() {
     let child = r#"<!DOCTYPE html>
 <script>
-const link = document.createElement('link');
-link.rel = 'stylesheet';
-link.href = '/slow.css';
-document.head.append(link);
-const t = document.createElement('div');
-t.id = 't';
-document.documentElement.append(t);
-parent.matched = matchMedia('(max-width: 400px)').matches;
-</script>"#;
+const observer = new MutationObserver(() => {
+  if (!document.getElementById('t'))
+    return;
+  observer.disconnect();
+  parent.matched = matchMedia('(max-width: 400px)').matches;
+});
+observer.observe(document, { childList: true, subtree: true });
+</script>
+<link rel="stylesheet" href="/slow.css"><div id="t">x</div>"#;
     let page = r#"<!DOCTYPE html>
 <iframe id="f" src="/child.html"></iframe>
 <script>

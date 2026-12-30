@@ -1,7 +1,7 @@
 # RFC 0283：`@import`
 
 - 開始日期：2026-12-30
-- 狀態：🚧 已排程：2026-12-30（已決定的事項第 1 到 4 條；第 1 到 3 段做完）
+- 狀態：🚧 已排程：2026-12-30（已決定的事項第 1 到 5 條；第 1 到 3 段做完）
 - 細節：`details.md`；進度和驗收：`progress.md`
 
 [RFC 0278](../0278-html-css-dom-roadmap/README.md) 路線圖的 C8。
@@ -104,7 +104,7 @@
 | CORS | 不用 CORS；別的 origin 的照樣套用，script 讀不到（`SecurityError`） |
 | 編碼的 fallback | 匯入它的那份 sheet 的 |
 | MIME type | `text/css`；quirks mode 的同源例外照 `<link>` |
-| 擋住 render、script | 跟最外面的那個元素一樣；中間任何一層 `@import` 的 media 不符就都不擋（已決定的事項第 2 條） |
+| 擋住 render、script | 跟最外面的那個元素一樣；中間任何一層 `@import` 的 media 不符就都不擋（已決定的事項第 2 條）；script 加的不擋畫面（第 5 條） |
 | 循環 | 往上走，每一層的 URL（不看 fragment）相同就不送，不算失敗 |
 | 太深 | 超過 128 層就不送，不算失敗（已決定的事項第 3 條） |
 | Resource Timing | `initiatorType` 是 `css` |
@@ -169,6 +169,8 @@
    - `<link media>` 不符時原本不擋 script，但照樣擋 render，和 Chromium 不同；`<link media="print" onload="this.media='all'">` 這種延後載入的寫法因此沒有用。
 3. **匯入最多 128 層**：最外面的 sheet 是第 0 層，第 128 層的 sheet 裡的 `@import` 不送請求，也不算失敗，和循環一樣。伺服器可以讓每一份都再匯入一個新的 URL，永遠不停，而走訪匯入的程式是遞迴的：量到 1 萬層沒事、3 萬層用完 stack（`details.md` 的「匯入很多層」）。不選「不設上限」：讀過的 Chromium、WebKit 和 Firefox 的程式都沒有看到上限，但正常的網站不會到這個深度，設了只有好處。128 是 WebKit 對一份 sheet 裡巢狀規則的上限。
 4. **匯入的 sheet 設 `disabled = true` 沒有效果**：讀回來是 `true`，規則照樣套用；最外面的 sheet 設了才全部不套用。理由：Firefox 162 跑起來是這樣，Chromium 和 WebKit 的程式讀起來也是（`details.md` 的「匯入的 sheet 的 `disabled`」），沒有在真的 Chrome 上跑過。不選「照規範的意思，只關掉那一份」：沒有瀏覽器這樣做，頁面在 machopo 上會和別的瀏覽器不一樣。
+5. **script 加的樣式表不擋畫面，`<link>` 一起改成這樣**：只有 parser 做的元素，而且是 parser 還在跑時放進來的，才擋住 render；它們匯入的跟著它們，來得再晚也擋。理由：原本頁面畫出來之後，script 加一個 `<link>` 或用 `insertRule` 加一條 `@import`，整頁就停在原樣等它，Chromium 不會。不選「維持」：慢的樣式表會讓已經看得到的頁面看起來像當掉。
+   - 和 Chromium 剩下的不同：Chromium 只擋到 `<body>` 出現之前，之後 parser 做的改成讓 parser 停下來等。machopo 的 parser 不會為了樣式表停，所以 `<body>` 裡的在 parse 期間照樣擋畫面；不擋的話，它後面的內容會先閃出沒有樣式的樣子。
 
 ## 待決定
 

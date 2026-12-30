@@ -1124,10 +1124,9 @@ fn imported_sheets_coming_and_going_are_told() {
         ("/c.css", Route::ok("text/css", "/* c */")),
     ]);
     assert!(added(&mut page).is_empty());
-    // Not for the screen, or the frame would wait for all it imports.
     evaluate(
         &mut page,
-        "document.body.insertAdjacentHTML('beforeend', '<link rel=stylesheet media=print href=/a.css>')",
+        "document.body.insertAdjacentHTML('beforeend', '<link rel=stylesheet href=/a.css>')",
         None,
     );
     let mut come = || page.event("CSS.styleSheetAdded")["params"]["header"].clone();

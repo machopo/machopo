@@ -865,16 +865,19 @@ pub fn sheet_fetched(
     let imports = contents.has_pending_imports();
     engine.dom_mut().mutate(|cx| {
         let owner = owner.get(cx.gc);
-        let Some(import) = &sent.import else {
-            cx.set_link_sheet(owner, contents, url.as_str(), origin_clean);
-            return;
-        };
-        let imported = if css.is_some() {
-            css::ImportedSheet::Loaded(contents)
+        if let Some(import) = &sent.import {
+            let imported = if css.is_some() {
+                css::ImportedSheet::Loaded(contents)
+            } else {
+                css::ImportedSheet::Failed(contents)
+            };
+            cx.import_came(owner, &import.prelude, &imported);
         } else {
-            css::ImportedSheet::Failed(contents)
-        };
-        cx.import_came(owner, &import.prelude, &imported);
+            cx.set_link_sheet(owner, contents, url.as_str(), origin_clean);
+        }
+        if sent.blocks_render {
+            cx.imports_block_render(owner);
+        }
     });
     // What it imports, before anything it blocked goes on.
     if imports && let Some(root) = engine.local_root_of(frame) {

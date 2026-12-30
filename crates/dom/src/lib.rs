@@ -273,7 +273,7 @@ pub use intersection::{
     IntersectionObserverEntry, IntersectionObserverOptions, IntersectionObserverPurpose,
     IntersectionObserverRoot,
 };
-pub use link_sheet::{SentImport, SentSheet};
+pub use link_sheet::{SentImport, SentSheet, SheetOwner};
 pub use lists::{
     CaretPosition, CssStyleDeclaration, DeclarationOwner, DomImplementation, DomMatrix, DomPoint,
     DomQuad, DomRect, DomRectList, DomStringMap, DomTokenList, NodeList, StyleTarget,
@@ -930,6 +930,9 @@ pub struct DocumentData {
     /// ask for since its host last looked, in the order they came or
     /// changed (`link_sheet`'s `sheet_may_load`), once it has had one.
     pub(crate) sheets_to_load: Member<HeapVector<Node>>,
+    /// Those of `sheets_to_load` whose sheets block its rendering, once it
+    /// has had one.
+    pub(crate) render_blocking_owners: Member<HeapVector<Node>>,
     /// Its `<style>`s whose `load` is to fire, in one task (`cssom`'s
     /// `take_loaded_styles`), once it has had one.
     pub(crate) loaded_styles: Member<HeapVector<Node>>,

@@ -130,7 +130,7 @@ Chromium（讀的程式）和 machopo 不同的地方：
 
 - `data:` 的 sheet Chromium 當場載入，下一行就有 `styleSheet`；machopo 一律之後才來。WPT 的 `css/cssom/CSSImportRule-insertRule-styleSheet-parentStyleSheet.html` 要求當場，所以還不過。
 - 插在匯入的 sheet 裡的，Chromium 來了之後不在元素上觸發事件；machopo 照樣觸發，和插在最外面的一樣。
-- 頁面畫出來之後才插的，Chromium 不擋畫面；machopo 照最外面的元素，會停到它來。script 加的 `<link>` 本來就這樣，不是 `@import` 才有的（`docs/limitations.md` 的「Parser 和載入」）。
+- `<body>` 出現之後、parser 還在跑時，插在 parser 做的元素裡的：Chromium 不擋畫面，parser 停下來等它；machopo 的 parser 不停，擋住畫面（`README.md` 的「已決定的事項」第 5 條）。parse 完之後兩邊都不擋。
 
 ## DevTools 怎麼列
 

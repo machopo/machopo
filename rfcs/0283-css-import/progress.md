@@ -12,6 +12,7 @@
 | 2a `<link media>` 不符時不擋 render | ✅ | 2026-12-30 |
 | 2b 載入：請求、擋住 render 和 script、循環、CSP、referrer、`load` 和 `error` | ✅ | 2026-12-30 |
 | 3 改匯入的 sheet、`insertRule('@import')`、DevTools | ✅ | 2026-12-30 |
+| 3b script 加的樣式表不擋畫面 | ✅ | 2026-12-30 |
 | 4 重複的匯入和收尾 | | |
 
 ## 驗收
@@ -28,6 +29,7 @@
 | 載入 | media 不符的 `<link>` 照樣下載，但不擋 render 和 script；`onload` 改了 `media` 就套用 | `cargo test -p dom_api --test it link_style::`，`cargo test -p shell --test it network::a_sheet_of_other_media` |
 | | 匯入的規則照 `@import` 的先後，不管哪一份先到；網址對自己那份 sheet 解析；巢狀的 | `cargo test -p shell --test it css_imports::rules_apply` |
 | | 擋住 render 和 parser 的 script，跟最外面的元素一樣；一路上任何一層的 media 不符就不擋；文件的 `load` 等每一份 | `cargo test -p dom_api --test it link_style::`，`cargo test -p shell --test it css_imports::` |
+| | script 加的 `<link>`、`<style>` 的 `@import` 和 `insertRule` 的 `@import` 不擋畫面，也不擋 parser 的 script；parser 做的照樣擋，它匯入的來得再晚也擋 | `cargo test -p dom_api --test it link_style::rendering_waits`，`cargo test -p shell --test it css_imports::what_script`，`cargo test -p shell --test it network::` |
 | | 循環（照要的網址和轉址後的網址，不看 fragment）和第 128 層以下的不送，不算失敗 | `cargo test -p css import::`，`cargo test -p shell --test it css_imports::imports_are_fetched_so_deep` |
 | | referrer、referrer policy、CSP（含轉址之後）、編碼照匯入它的 sheet；別的 origin 的讀不到 | `cargo test -p shell --test it css_imports::`，`test.py wpt referrer-policy/css-integration content-security-policy/style-src` |
 | | `<style>` 和 `<link>` 的 `load`、`error`：全部來了才一次；`<style>` 每次改了文字都有 | `cargo test -p dom --test it imports::`，`cargo test -p shell --test it css_imports::`，`test.py wpt html/semantics/document-metadata` |
@@ -135,3 +137,31 @@
 **跑過的檢查**：`cargo test --workspace` 11107 個通過、13 個略過、沒有失敗；`cargo clippy --workspace --all-targets -- -D warnings`、`cargo fmt --check`、`sanity.py` 的 `deps`、`spans`、`boundary`、`tla`、`unsafe`、`tests`、`numerics`、`docs` 都通過；`test.py scenarios css-imports` 通過。
 
 **沒做的**：真的 DevTools 前端沒有看過，只測了協定；由使用者手動看。
+
+### 第 3b 段（2026-12-30，macOS，Apple M4）
+
+第 3 段「找到、沒有動的」那一項，使用者決定先修（`README.md` 的「已決定的事項」第 5 條）。
+
+**改了什麼**：擋不擋 render 在元素列進「要抓 sheet」的清單時決定：parser 做的，parser 又還在跑。不在送出請求時才看，因為小的文件一次就 parse 完，送的時候 parser 已經停了。擋住 render 的那份來了之後，它匯入的也擋。擋 script 的條件沒有變。
+
+**改了的舊測試**：原本拿 script 加的 `<link>` 當成「擋住畫面」的樣式表，現在那種不擋了。
+
+- `network::a_child_frames_sheet_asked_for_later_blocks_its_rendering` 守的就是舊的行為，反過來寫成 `a_child_frames_sheet_script_asks_for_holds_no_frame`。「擋住時留著上一次的排版」還有 `renderer` 的 `a_child_frame_whose_rendering_is_blocked_waits` 守著。
+- `network::a_frames_media_queries_before_its_link_loads_leave_it_unstyled` 和 `geometry::a_render_blocked_document` 改用 HTML 裡的 `<link>`。
+- `browser` 的 `navigation::links::an_ack_waits_through_render_blocking` 和 `a_compositor_scroll_is_acked_while_rendering_is_blocked` 要畫出來之後又被擋住的頁面：點了之後改用 `document.write()` 重寫整頁，帶一個慢的 `<link>`。
+- `devtools_css::imported_sheets_coming_and_going_are_told` 不再需要 `media=print`。
+
+**新的測試**：`dom_api` 的 `link_style.rs` 1 個，`shell` 的 `css_imports.rs` 1 個、`network.rs` 1 個。
+
+**WPT**：兩輪，沒有這一段造成的退步。
+
+- 第一輪 19,851 項：`css/cssom`、`css/css-cascade`、`css/css-values`、`css/mediaqueries`、`content-security-policy` 的樣式和字型、`preload`、`resource-timing`、`navigation-timing` 等。失敗的一項是 `document-write/module-tla-import.html`：單獨跑時改之前的版本也是 6 次都不過，在整個目錄裡跑則時過時不過，頁面裡沒有樣式表。
+- 第二輪（最後的版本）44,469 項：上面和樣式表有關的，加上 `css/css-transitions`、`css/css-animations`、`css/css-fonts`、`css/css-shadow`、`html/semantics/scripting-1`、`shadow-dom`、`dom/nodes`、`intersection-observer`、`resize-observer` 等。沒有失敗的；11 個測試現在會過、預期還寫著失敗，沒有動。
+- `html/dom/render-blocking` 試跑過，不加進清單：要 `blocking` 屬性，或 `PerformancePaintTiming`，兩個都還沒有。
+
+**Mutation test**：`mutants-3b.toml` 11 條，全部抓到。
+
+**跑過的檢查**：`cargo clippy --workspace --all-targets -- -D warnings`、`cargo fmt --check`、`sanity.py` 的 8 項、`test.py scenarios css-imports subresource-integrity` 都通過。`cargo test --workspace` 跑了兩次：
+
+- 第一次失敗 5 個。2 個是上面 `browser` 的那兩個，改好了。`ipc` 的 `inherited_pipe::children_started_at_once_…` 單獨跑 40 次失敗 1 次，以前就記過（[RFC 0178](../0178-dedicated-worker-begin-frame-raf/progress.md)），`ipc` 也不依賴這次改的 crate。`shell` 的 `video_decoders::whatever_a_renderer_does_…`（每次用新的 seed）單獨跑 12 次都過，沒有查原因。最後一個見下一項。
+- 第二次 11109 個通過、13 個略過、失敗 1 個：`renderer` 的 `resource_timing::tests::a_loads_times`，整個 binary 一起跑時 6 次都失敗。測試拿兩個不同的時鐘比，前後各讀一次，差約 1 µs，卻一點誤差都不容許。改成容許 5 ms，之後整個 `renderer` 的 binary 跑 10 次都過；沒有再跑一次整個 workspace。

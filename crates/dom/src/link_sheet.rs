@@ -3,11 +3,14 @@
 //! `StyleRuleImport`'s resources, and `StyleEngine`'s pending sheets):
 //! which elements may have one to ask for (`Cx::take_sheets_to_load`), the
 //! requests the host sent by number, and what each blocks while it loads:
-//! its document's rendering (one of media that matched as it started, not
-//! alternate and not in a shadow tree), its document's parser's scripts
-//! (one of those that the parser made: HTML's "a style sheet that is
-//! blocking scripts"), and its document's `load` (`Cx::add_load_request`).
-//! An `@import`'s blocks what the sheet of its element, its owner here,
+//! its document's parser's scripts (one of an element that the parser made,
+//! of media that matched as it started, not alternate and not in a shadow
+//! tree: HTML's "a style sheet that is blocking scripts"), its document's
+//! rendering (one of those, asked for while the parser is at work: script's
+//! hold no frame, nor do any once the page is parsed, or what is on screen
+//! would stop till they came), and its document's `load`
+//! (`Cx::add_load_request`). An `@import`'s blocks what the sheet it is in
+//! did, or, if script puts it in, what one of its element, its owner here,
 //! would. The owners whose sheets load are kept, in their document's list,
 //! till their responses come: each gets its `load` or `error` then, though
 //! script let go of it, or once all that its sheet imports has come. One
@@ -19,10 +22,12 @@
 
 use std::sync::Arc;
 
-use elise::{Gc, HeapVector};
+use elise::{Gc, HeapVector, Member};
 
 use crate::names::{self, NameId};
-use crate::{ALREADY_STARTED, Cx, Dom, NON_BLOCKING, NodeId, NodeRef, QualifiedName};
+use crate::{
+    ALREADY_STARTED, Cx, Dom, NON_BLOCKING, Node, NodeId, NodeRef, PARSER_INSERTED, QualifiedName,
+};
 
 /// A `<link>`'s: its sheet was asked for in its document (the bit a
 /// script's "already started" takes: a `<link>` is no script). Its
@@ -82,6 +87,15 @@ impl std::fmt::Debug for SentImport {
             .field("charset", &self.charset)
             .finish()
     }
+}
+
+/// An element or a processing instruction that may have a sheet to ask for
+/// (`Cx::take_sheets_to_load`), and whether that blocks its document's
+/// rendering, if its media match and it is in the document's own tree.
+#[derive(Clone, Copy)]
+pub struct SheetOwner<'gc> {
+    pub node: NodeRef<'gc>,
+    pub blocks_render: bool,
 }
 
 impl Dom {
@@ -175,6 +189,15 @@ impl<'gc> Cx<'_, 'gc> {
     /// (`take_sheets_to_load`). Not found by style's marks instead: script
     /// that has the page laid out in the same task has style take those. A
     /// document no window shows loads no sheets.
+    ///
+    /// Whether that blocks rendering is settled here, as the parser may be
+    /// done by the time it is asked for: that of an element the parser made
+    /// does, while it is at work. (Blink's
+    /// `ComputePendingSheetTypeAndRenderBlockingBehavior` and
+    /// `RenderBlockingResourceManager::AddPendingStylesheet`, by which those
+    /// before the `<body>` do, and the parser waits for those after it. Ours
+    /// doesn't, so they block rendering too: what follows them would be
+    /// drawn without them.)
     pub(crate) fn sheet_may_load(&self, owner: NodeRef<'gc>) {
         if self.is_external_stylesheet_owner(owner) && self.stylesheet_link_href(owner).is_none() {
             // No sheet of it: what makes it one lists it.
@@ -185,12 +208,39 @@ impl<'gc> Cx<'_, 'gc> {
             return;
         }
         let data = self.ensure_document_data(document);
-        let list = match data.sheets_to_load.get(self.gc) {
+        if self.flag(owner, PARSER_INSERTED)
+            && self.load_progress(document) == crate::LoadProgress::Loading
+        {
+            self.list_sheet_owner(&data.render_blocking_owners, owner);
+        }
+        self.list_sheet_owner(&data.sheets_to_load, owner);
+    }
+
+    /// A sheet of `owner` that blocked its document's rendering came, and
+    /// what it imports, if anything, was listed (`set_link_sheet`,
+    /// `import_came`): that blocks it too, though the parser may be done by
+    /// now.
+    pub fn imports_block_render(&self, owner: NodeRef<'gc>) {
+        let data = self.ensure_document_data(self.document_of(owner));
+        let listed = data.sheets_to_load.get(self.gc).is_some_and(|list| {
+            (0..list.len()).any(|index| {
+                list.get(self.gc, index)
+                    .is_some_and(|listed| Gc::ptr_eq(listed, owner))
+            })
+        });
+        if listed {
+            self.list_sheet_owner(&data.render_blocking_owners, owner);
+        }
+    }
+
+    /// `owner` added to `list`, one of its document's, made at its first.
+    fn list_sheet_owner(&self, list: &Member<HeapVector<Node>>, owner: NodeRef<'gc>) {
+        let list = match list.get(self.gc) {
             Some(list) => list,
             None => {
-                let list = HeapVector::new(self.gc, 1);
-                data.sheets_to_load.set(self.gc, Some(list));
-                list
+                let made = HeapVector::new(self.gc, 1);
+                list.set(self.gc, Some(made));
+                made
             }
         };
         // Often listed again and again in a row: a `<style>` whose text
@@ -215,14 +265,23 @@ impl<'gc> Cx<'_, 'gc> {
     /// The elements and processing instructions in `document` that may have
     /// a sheet to ask for since this was last asked, each once, in the
     /// order they came or changed.
-    pub fn take_sheets_to_load(&self, document: NodeRef<'gc>) -> Vec<NodeRef<'gc>> {
-        let Some(list) = self
+    pub fn take_sheets_to_load(&self, document: NodeRef<'gc>) -> Vec<SheetOwner<'gc>> {
+        let Some((data, list)) = self
             .document_data(document)
-            .and_then(|data| data.sheets_to_load.get(self.gc))
-            .filter(|list| !list.is_empty())
+            .and_then(|data| Some((data, data.sheets_to_load.get(self.gc)?)))
+            .filter(|(_, list)| !list.is_empty())
         else {
             return Vec::new();
         };
+        let mut blocking = std::collections::HashSet::new();
+        if let Some(list) = data.render_blocking_owners.get(self.gc) {
+            blocking.extend(
+                (0..list.len())
+                    .filter_map(|index| list.get(self.gc, index))
+                    .map(|owner| self.node_id(owner)),
+            );
+            list.clear(self.gc);
+        }
         let mut seen = std::collections::HashSet::new();
         let owners = (0..list.len())
             .filter_map(|index| list.get(self.gc, index))
@@ -230,6 +289,10 @@ impl<'gc> Cx<'_, 'gc> {
                 self.is_connected(owner)
                     && Gc::ptr_eq(self.document_of(owner), document)
                     && seen.insert(self.node_id(owner))
+            })
+            .map(|node| SheetOwner {
+                node,
+                blocks_render: blocking.contains(&self.node_id(node)),
             })
             .collect();
         list.clear(self.gc);

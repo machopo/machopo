@@ -2,8 +2,8 @@
 //! frame's document's tree and its shadow trees once, through the load
 //! sink, its URL against the document's; what each blocks as the DOM keeps
 //! it (one of media that match, not alternate and not a shadow tree's,
-//! blocks its rendering, and its scripts if the parser made it); an
-//! `href` that doesn't parse, or a request that went nowhere, noted as
+//! blocks its scripts if the parser made it, and its rendering if that is
+//! at work); an `href` that doesn't parse, or a request that went nowhere, noted as
 //! failed; one the document's `style-src-elem` refuses handed to the host
 //! refused. And the sheets that those of `<style>`s and `<link>`s import.
 
@@ -150,13 +150,14 @@ fn link<'gc>(
     link
 }
 
-/// A document at `https://example.test/dir/` with a `<head>`: the
-/// document, rooted.
+/// A document at `https://example.test/dir/` with a `<head>`, its parser at
+/// work: the document, rooted.
 fn page(dom: &mut Dom) -> NodeRoot {
     dom.mutate(|cx| {
         let document = cx.create_document(true);
         cx.create_window(document);
         cx.set_document_url(document, "https://example.test/dir/");
+        cx.set_ready_state(document, dom::DocumentReadyState::Loading);
         let html = cx.create_element(document, QualName::html("html"));
         cx.append_child(document, html).unwrap();
         let head = cx.create_element(document, QualName::html("head"));
@@ -278,13 +279,13 @@ fn each_links_sheet_is_asked_for_once_blocking_as_it_is() {
             ),
         ]
     );
-    // One of media that match blocks rendering, and the parser's its
-    // scripts too; one of others, an alternate one and a shadow tree's
-    // block nothing.
+    // The parser's of media that match blocks rendering and its scripts;
+    // one of others, an alternate one, script's and a shadow tree's block
+    // nothing.
     assert_eq!(blocks(&dom, 1), (true, true));
     assert_eq!(blocks(&dom, 2), (false, false));
     assert_eq!(blocks(&dom, 3), (false, false), "print doesn't match");
-    assert_eq!(blocks(&dom, 4), (true, false), "script's");
+    assert_eq!(blocks(&dom, 4), (false, false), "script's");
     assert_eq!(blocks(&dom, 5), (false, false), "a shadow tree's");
     assert_eq!(dom.sent_sheets_of(id), 5);
     dom.mutate(|cx| {
@@ -654,9 +655,9 @@ fn a_link_is_asked_for_once_whatever_its_sheet_imports() {
     assert_eq!(urls, [url, "https://example.test/dir/b.css"]);
 }
 
-/// It blocks what its element's own sheet would: rendering if every media
-/// it is under match, the element's and each `@import`'s; scripts too if
-/// the parser made the element; neither in a shadow tree or an alternate
+/// It blocks what its element's own sheet would, rendering and scripts, if
+/// every media it is under match, the element's and each `@import`'s;
+/// neither if script made the element, in a shadow tree or an alternate
 /// `<link>`'s.
 #[test]
 fn an_import_blocks_as_its_elements_sheet_would() {
@@ -702,10 +703,7 @@ fn an_import_blocks_as_its_elements_sheet_would() {
         (1..=6).map(|request_id| blocks(dom, request_id)).collect()
     };
     let none = (false, false);
-    assert_eq!(
-        blocked(&dom),
-        [(true, true), none, (true, false), none, none, none]
-    );
+    assert_eq!(blocked(&dom), [(true, true), none, none, none, none, none]);
     // Under one of media that match, one of media that don't, and the
     // other way round.
     let context = |url: &str| css::UrlContext::new(url.parse().unwrap(), url);
@@ -721,6 +719,71 @@ fn an_import_blocks_as_its_elements_sheet_would() {
     assert_eq!(blocks(&dom, 7), none);
     assert_eq!(blocks(&dom, 8), (true, true));
     assert_eq!(blocks(&dom, 9), none);
+}
+
+/// Rendering waits for what the parser put in while it was at work,
+/// wherever it is, though asked for once it is done, and for what that
+/// imports, though it comes later still. Not for what is put in or changed
+/// then, whoever made its element: the page may be drawn already. The
+/// parser's scripts, if there were any, would.
+#[test]
+fn rendering_waits_for_what_the_parser_put_in_alone() {
+    let mut dom = Dom::new();
+    let document = page(&mut dom);
+    let own = dom.mutate(|cx| {
+        let head = head(cx, &document);
+        let body = cx.create_element(cx.document_of(head), QualName::html("body"));
+        cx.append_child(cx.parent(head).unwrap(), body).unwrap();
+        link(cx, body, &[("rel", "stylesheet"), ("href", "1")], true);
+        let own = style(cx, head, "@import '2'; @import '3' print;", true);
+        cx.set_ready_state(document.get(cx.gc), dom::DocumentReadyState::Interactive);
+        cx.root(own)
+    });
+    let mut sink = Sink::default();
+    send(&mut dom, &mut sink, &document);
+    assert_eq!(blocks(&dom, 1), (true, true), "in the body");
+    assert_eq!(blocks(&dom, 2), (true, true));
+    assert_eq!(blocks(&dom, 3), (false, false));
+
+    // As `sheet_fetched` does as a sheet comes.
+    let context = |url: &str| css::UrlContext::new(url.parse().unwrap(), url);
+    let blocked = |dom: &mut Dom, request_id, came: &str, nested: &str| {
+        let blocks_render = dom.sent_sheet(request_id).unwrap().blocks_render;
+        come(dom, request_id, context(came), nested);
+        if blocks_render {
+            dom.mutate(|cx| cx.imports_block_render(own.get(cx.gc)));
+        }
+    };
+    blocked(&mut dom, 2, "https://example.test/2", "@import '4';");
+    send(&mut dom, &mut sink, &document);
+    assert_eq!(blocks(&dom, 4), (true, true), "as the one it is in");
+    blocked(&mut dom, 3, "https://example.test/3", "@import '5';");
+    send(&mut dom, &mut sink, &document);
+    assert_eq!(blocks(&dom, 5), (false, false), "print's");
+    // The last, which imports nothing: what comes next is of no account.
+    blocked(&mut dom, 4, "https://example.test/4", "p {}");
+
+    dom.mutate(|cx| {
+        let sheet = cx.owner_sheet(own.get(cx.gc)).unwrap();
+        let edited = cx
+            .style_sheet_contents(sheet)
+            .insert_rule("@import '6';", 0);
+        cx.css_rule_inserted(
+            dom::RuleParent::Sheet(sheet),
+            dom::Rules::Sheet(edited.unwrap()),
+            0,
+        );
+        let head = head(cx, &document);
+        link(cx, head, &[("rel", "stylesheet"), ("href", "7")], true);
+    });
+    send(&mut dom, &mut sink, &document);
+    let urls: Vec<&str> = sink.sheets.iter().map(|(url, ..)| &**url).collect();
+    assert_eq!(
+        urls[5..],
+        ["https://example.test/dir/6", "https://example.test/dir/7"]
+    );
+    assert_eq!(blocks(&dom, 6), (false, true), "script's in the parser's");
+    assert_eq!(blocks(&dom, 7), (false, true), "after the parser");
 }
 
 /// One whose request goes nowhere has failed, as one its document's policy

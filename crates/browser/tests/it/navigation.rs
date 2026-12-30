@@ -3869,17 +3869,16 @@ document.querySelector('base').setAttribute('href', '/later/');
     }
 
     /// An ack waiting for a frame waits through render-blocking: the click
-    /// adds a stylesheet that comes 300 ms later, the main frames until
-    /// then are aborted, and the ack goes with the commit after it loads.
+    /// writes the page anew with a stylesheet that comes 300 ms later, the
+    /// main frames until then are aborted, and the ack goes with the commit
+    /// after it loads.
     #[test]
     fn an_ack_waits_through_render_blocking() {
         let html = "<!DOCTYPE html><div style='height: 100px'></div>\
              <script>\
                document.addEventListener('click', () => {\
-                 const link = document.createElement('link');\
-                 link.setAttribute('rel', 'stylesheet');\
-                 link.setAttribute('href', '/slow.css');\
-                 document.body.appendChild(link);\
+                 document.write('<link rel=stylesheet href=/slow.css><div>new</div>');\
+                 document.close();\
                });\
              </script>";
         let server = server(&[
@@ -4466,10 +4465,8 @@ document.querySelector('base').setAttribute('href', '/later/');
         let html = "<!DOCTYPE html><div style='height: 1000px'></div>\
              <script>\
                document.addEventListener('click', () => {\
-                 const link = document.createElement('link');\
-                 link.setAttribute('rel', 'stylesheet');\
-                 link.setAttribute('href', '/slow.css');\
-                 document.body.appendChild(link);\
+                 document.write('<link rel=stylesheet href=/slow.css><div>new</div>');\
+                 document.close();\
                });\
              </script>";
         let server = server(&[

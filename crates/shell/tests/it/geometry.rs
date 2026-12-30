@@ -315,22 +315,22 @@ onload = () => {
 }
 
 /// A document whose stylesheet is still loading (render-blocked) is laid
-/// out for script all the same, with the styles it has. (One script asked
-/// for: one the parser's `<link>` loads would hold the parser's scripts
-/// back.)
+/// out for script all the same, with the styles it has. (A timer's: the
+/// `<link>`, which must be the parser's to block rendering, holds the
+/// parser's scripts back too.)
 #[test]
 fn a_render_blocked_document() {
     let page = r#"<!DOCTYPE html>
 <style>html, body { margin: 0 }</style>
 <div id="d" style="width: 20px; height: 20px"></div>
 <script>
-const link = document.createElement('link');
-link.rel = 'stylesheet';
-link.href = '/slow.css';
-document.head.append(link);
-setTimeout(() => testRunner.reportHarnessResults(
-    String(document.getElementById('d').getBoundingClientRect().width)), 0);
-</script>"#;
+const report = () => document.querySelector('link')
+    ? testRunner.reportHarnessResults(
+        String(document.getElementById('d').getBoundingClientRect().width))
+    : setTimeout(report);
+report();
+</script>
+<link rel="stylesheet" href="/slow.css">"#;
     let server = TestServer::start(HashMap::from([
         ("/".to_string(), Route::ok("text/html", page)),
         (

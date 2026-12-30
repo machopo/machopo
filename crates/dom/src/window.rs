@@ -2560,6 +2560,7 @@ pub(crate) fn new_document_data<'gc>() -> DocumentDataInit<'gc> {
         in_order_scripts: None,
         pending_sheet_owners: None,
         sheets_to_load: None,
+        render_blocking_owners: None,
         loaded_styles: None,
         pi_sheets: None,
         failed_loads: elise::External::new(Cell::new(Vec::new())),
