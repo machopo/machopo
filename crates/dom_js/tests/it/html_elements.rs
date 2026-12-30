@@ -51,6 +51,37 @@ fn interfaces_by_local_name_and_reflections() {
     );
 }
 
+/// An iframe's obsolete members, which scripts still set (`frameBorder = 0`
+/// takes its border off): strings as written, `longDesc` a URL, and null
+/// the empty string for the margins alone.
+#[test]
+fn an_iframes_obsolete_members_reflect() {
+    let mut page = Page::new("https://example.test/a/");
+    page.eval("var f = document.createElement('iframe')");
+    for (name, attribute, null) in [
+        ("align", "align", "null"),
+        ("scrolling", "scrolling", "null"),
+        ("frameBorder", "frameborder", "null"),
+        ("longDesc", "longdesc", "null"),
+        ("marginHeight", "marginheight", ""),
+        ("marginWidth", "marginwidth", ""),
+    ] {
+        let url = if name == "longDesc" {
+            "https://example.test/a/"
+        } else {
+            ""
+        };
+        assert_eq!(
+            page.eval(&format!(
+                "var r = ['{name}' in f, f.{name}]; f.{name} = 0; r.push(f.getAttribute('{attribute}'), f.{name}); \
+                 f.{name} = null; r.push(f.getAttribute('{attribute}')); r.join()"
+            )),
+            format!("true,,0,{url}0,{null}"),
+            "{name}"
+        );
+    }
+}
+
 /// `ARIAMixin`'s strings: null without the attribute, else the attribute as
 /// written, whatever it is; null and `undefined` remove it. Each name by its
 /// attribute, so a wrong pair shows.

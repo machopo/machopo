@@ -4178,6 +4178,19 @@ crate::declare! {
         attribute contentDocument: Option<Document>, get = frame::content_document;
         attribute contentWindow: Option<WindowProxy>, get = frame::content_window;
         attribute permissionsPolicy: PermissionsPolicy, get = permissions_policy::iframe_permissions_policy;
+        // HTML's obsolete members.
+        #[ce_reactions]
+        attribute align: DomString, get = reflect::string::<{ local::ALIGN }>, set = reflect::set_string::<{ local::ALIGN }>;
+        #[ce_reactions]
+        attribute scrolling: DomString, get = reflect::string::<{ local::SCROLLING }>, set = reflect::set_string::<{ local::SCROLLING }>;
+        #[ce_reactions]
+        attribute frameBorder: DomString, get = reflect::string::<{ local::FRAMEBORDER }>, set = reflect::set_string::<{ local::FRAMEBORDER }>;
+        #[ce_reactions]
+        attribute longDesc: DomString, get = reflect::url::<{ local::LONGDESC }>, set = reflect::set_string::<{ local::LONGDESC }>;
+        #[ce_reactions]
+        attribute marginHeight: DomString, get = reflect::string::<{ local::MARGINHEIGHT }>, set: LegacyNullToEmptyString = reflect::set_string::<{ local::MARGINHEIGHT }>;
+        #[ce_reactions]
+        attribute marginWidth: DomString, get = reflect::string::<{ local::MARGINWIDTH }>, set: LegacyNullToEmptyString = reflect::set_string::<{ local::MARGINWIDTH }>;
     }
 
     // W3C Permissions Policy §9.1 (Blink's `DOMFeaturePolicy`).
