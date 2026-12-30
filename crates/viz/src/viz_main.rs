@@ -1691,6 +1691,7 @@ mod tests {
         let tile = protocol::gpu_raster::BatchTile {
             mailbox: protocol::viz::Mailbox(1),
             size,
+            part: None,
         };
         GpuRasterMsg::Draw(protocol::gpu_raster::TileBatch {
             sink: SINK,

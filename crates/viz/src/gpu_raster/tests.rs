@@ -17,7 +17,7 @@ use raster::{
 };
 
 use super::*;
-use crate::display::DirectRenderer;
+use crate::display::{DirectRenderer, PartToDraw};
 use crate::wgpu_renderer::drawing_tests;
 use crate::{GpuSharedImages, WgpuRenderer};
 
@@ -166,9 +166,22 @@ fn draw_words(
     sizes: &[Size],
     words: &[u32],
 ) -> Result<Vec<SharedImageHandle>, TilesNotDrawn> {
+    let whole = |&size: &Size| TileToDraw { size, part: None };
+    let tiles: Vec<_> = sizes.iter().map(whole).collect();
+    let drawn = draw_parts(renderer, process, &tiles, words)?;
+    Ok(drawn.into_iter().map(Option::unwrap).collect())
+}
+
+/// As [`draw_words`], of `tiles` that may have been there before.
+fn draw_parts(
+    renderer: &mut WgpuRenderer,
+    process: ChildProcessId,
+    tiles: &[TileToDraw<'_>],
+    words: &[u32],
+) -> Result<Vec<Option<SharedImageHandle>>, TilesNotDrawn> {
     renderer.draw_tiles(Tiles {
         process,
-        sizes,
+        tiles,
         words: words.len().try_into().unwrap(),
         commands: regions(words),
     })
@@ -623,7 +636,7 @@ fn words_of_no_recorder_are_refused() {
     assert!(renderer.before_tiles(process, BeforeTiles::Begin));
     let drawn = renderer.draw_tiles(Tiles {
         process,
-        sizes: &[size],
+        tiles: &[TileToDraw { size, part: None }],
         words: words.len().try_into().unwrap(),
         commands: Vec::new(),
     });
@@ -685,6 +698,119 @@ fn a_tiles_texture_is_the_next_tiles() {
     assert_eq!(pooled(), 1, "an upload's is no tile's");
     drop(drawn);
     assert_eq!(pooled(), 3);
+}
+
+/// A part of a tile that is drawn is what is new of it: the rest is as it was,
+/// which stays as it is.
+#[test]
+fn a_part_of_a_tile_is_drawn_over_what_it_was() {
+    let _gpu = drawing_tests::gpu();
+    let images = GpuSharedImages::new();
+    let mut renderer = renderer(&images);
+    let mut process = Process::new(ONE);
+    let (before, after) = (page(Color::BLACK), page(Color::rgb(200, 30, 0)));
+    // Sizes no other test's have: the pool is the process's.
+    let size = Size::new(103, 61);
+    let rects = [gfx::Rect::new(0, 0, 21, 19), gfx::Rect::new(12, 23, 71, 38)];
+    let pool = images.gpu().unwrap().pool.clone();
+    let pooled = |size| pool.sizes().iter().filter(|&&s| s == size).count();
+
+    let whole = params(3.0, 0.0, 103.0, 61.0);
+    let was = process.draw(&mut renderer, &[(&before, whole)]).unwrap();
+    let (old, new) = (
+        process.on_cpu(&before, &whole),
+        process.on_cpu(&after, &whole),
+    );
+    let part = |rect: gfx::Rect| {
+        let (x, y) = (3 + rect.x, rect.y);
+        let part = params(x as f32, y as f32, rect.width as f32, rect.height as f32);
+        (&after, part)
+    };
+    let (words, _) = process.batch(&[part(rects[0]), (&after, whole), part(rects[1])]);
+    let of = |rect| TileToDraw {
+        size,
+        part: Some(PartToDraw {
+            rect,
+            of: Some(&was[0]),
+        }),
+    };
+    let tiles = [of(rects[0]), TileToDraw { size, part: None }, of(rects[1])];
+    let drawn = draw_parts(&mut renderer, ONE, &tiles, &words).unwrap();
+    let expected = |rect: gfx::Rect| {
+        let mut expected = old.clone();
+        let row = size.width as usize * 4;
+        let columns = rect.x as usize * 4..(rect.x as usize + rect.width as usize) * 4;
+        for y in rect.y as usize..rect.y as usize + rect.height as usize {
+            let row = y * row + columns.start..y * row + columns.end;
+            expected[row.clone()].copy_from_slice(&new[row]);
+        }
+        expected
+    };
+    let expected = [expected(rects[0]), new.clone(), expected(rects[1])];
+    for (drawn, expected) in drawn.iter().zip(&expected) {
+        assert_ne!(expected, &old);
+        assert_is(&images, drawn.as_ref().unwrap(), expected);
+    }
+    assert_is(&images, &was[0], &old);
+    // What the parts were drawn on is the next parts'.
+    for rect in rects {
+        assert_eq!(pooled(rect.size()), 1);
+    }
+    let (words, _) = process.batch(&[part(rects[0])]);
+    let again = draw_parts(&mut renderer, ONE, &[of(rects[0])], &words).unwrap();
+    assert_is(&images, again[0].as_ref().unwrap(), &expected[0]);
+    assert_eq!(pooled(rects[0].size()), 1);
+}
+
+/// Where what a tile was isn't there, or is on a device that is lost, there is no
+/// tile, and the others are drawn; where it is of another size, or no tile, no
+/// recorder said so.
+#[test]
+fn a_part_of_what_isnt_that_tile_is_none() {
+    let _gpu = drawing_tests::gpu();
+    let images = GpuSharedImages::new();
+    let mut display = crate::Display::new(renderer(&images), drawing_tests::SINK);
+    display.add_frame_sink(drawing_tests::SINK, ChildProcessId::BROWSER);
+    let page = page(Color::BLACK);
+    let whole = (&page, params(0.0, 0.0, 64.0, 64.0));
+    let size = Size::new(64, 64);
+    let rect = gfx::Rect::new(8, 8, 32, 16);
+    let part = (&page, params(8.0, 8.0, 32.0, 16.0));
+    let of = |of| TileToDraw {
+        size,
+        part: Some(PartToDraw { rect, of }),
+    };
+    let mut process = Process::new(ONE);
+    let was = process.draw(display.renderer_mut(), &[whole]).unwrap();
+    let none_and_whole = |renderer: &mut WgpuRenderer, process: &mut Process, was| {
+        let (words, _) = process.batch(&[part, whole]);
+        let tiles = [of(was), TileToDraw { size, part: None }];
+        let drawn = draw_parts(renderer, ONE, &tiles, &words).unwrap();
+        assert!(drawn[0].is_none());
+        let expected = process.on_cpu(whole.0, &whole.1);
+        assert_is(&images, drawn[1].as_ref().unwrap(), &expected);
+    };
+    none_and_whole(display.renderer_mut(), &mut process, None);
+
+    let narrower = (&page, params(0.0, 0.0, 63.0, 64.0));
+    let narrower = process.draw(display.renderer_mut(), &[narrower]).unwrap();
+    let copied = images.create_shared_image(size, &[9; 64 * 64 * 4]).unwrap();
+    for (id, was) in (3..).map(ChildProcessId).zip([&narrower[0], &copied]) {
+        let (words, _) = Process::new(id).batch(&[part]);
+        let renderer = display.renderer_mut();
+        assert!(renderer.before_tiles(id, BeforeTiles::Begin));
+        let drawn = draw_parts(renderer, id, &[of(Some(was))], &words);
+        assert_eq!(drawn.err(), Some(TilesNotDrawn::Invalid));
+    }
+
+    display.lose_context();
+    let frame = drawing_tests::frame(Size::new(8, 8), Default::default(), Vec::new());
+    display.submit_compositor_frame(drawing_tests::SINK, Default::default(), frame);
+    assert!(display.draw_and_swap());
+    compiled(display.renderer_mut());
+    let mut process = Process::new(ONE);
+    process.draw(display.renderer_mut(), &[whole]).unwrap();
+    none_and_whole(display.renderer_mut(), &mut process, Some(&was[0]));
 }
 
 /// On a new device tiles are drawn once its shaders are compiled, of processes

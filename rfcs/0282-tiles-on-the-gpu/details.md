@@ -451,7 +451,7 @@ Chrome 新的 Graphite 也在處理 A 的問題。Google 說 GPU process 的 mai
 - **Chromium**（`cc/layers/tile_size_calculator.cc`，2026-12-29 讀的）：用 GPU 時寬和畫面一樣，高是四分之一，進位到 32 的倍數。內容比畫面的一半窄時高改成二分之一，比四分之一窄時整個高。
 - **WebKit 的 Linux 版**（`CoordinatedBackingStoreProxy::computeTileSize`）：照 Chromium 的算法，高改成 256 的倍數。**macOS 版**（`TileController`）：高 512，上下捲動的網頁寬度跟著網頁，最寬 4096。
 - **Firefox**（`gfx.webrender.picture-tile-width`、`-height`）：固定 1024×512，Windows 上 512×512，不看螢幕大小。
-- **只重畫有變的部分**：Chromium（`CanPartialRasterIntoProvidedResource`）、WebRender（`local_dirty_rect`）和 WebKit（`tile.dirtyRect`）都有做，machopo 整個 tile 重畫。
+- **只重畫有變的部分**：Chromium（`CanPartialRasterIntoProvidedResource`）、WebRender（`local_dirty_rect`）和 WebKit（`tile.dirtyRect`）都有做。machopo 用 CPU 畫時整個 tile 重畫，用 GPU 畫時從 4b 起也只畫有變的（下面）。
 
 試做的版本，2026-12-30，同一台筆電，第 3 段做完的程式改 tile 的大小，`perf` 的 build，headless，每頁兩次。都是用 GPU 畫，數字是「畫 tile 的時間（renderer 加 GPU process）」和 256×256 比的倍數，8 到 9 頁的中位數：
 
@@ -483,6 +483,16 @@ Chrome 新的 Graphite 也在處理 A 的問題。Google 說 GPU process 的 mai
 CNN 最久的那次多半是當場解碼圖片，一個 tile 越大碰到的圖片越多。GPU 的記憶體有的頁面變多、有的變少，看不出規律。試做的版本把還不能用 GPU 畫的 tile 留白，CNN 有好幾百個，所以 CNN 的倍數會偏好看。
 
 machopo 用 CPU 畫時的 `MAX_SHARED_IMAGE_BYTES` 和給 renderer 的 region 都照 256×256 定。
+
+**只重畫有變的部分之後**（4b，2026-12-30，同一台筆電，機器空著，`perf` 的 build，headless）：同一個一小塊在動的網頁，每格的 ms（renderer 加 GPU process），中位數。1080p 和 4K 跑一到兩次，2560×1600 每種四次。
+
+| | CPU，256×256 | GPU，整塊重畫 | GPU，只畫有變的 |
+| --- | --- | --- | --- |
+| 1080p（scale 1） | 0.92 | 1.36 | 0.34 |
+| 2560×1600（scale 2） | 0.56 | 0.68 | 0.38 |
+| 4K（scale 2） | 0.72 | 0.53 | 0.32 |
+
+renderer 那一側三種螢幕都是 0.14 到 0.17，和 tile 多大無關。GPU process 那一側每次差很多（0.13 到 0.41），2560×1600 四次的合計是 0.27、0.57、0.28、0.48。CPU 那一欄比上面的表高，是同一天裡機器的狀態不同；三欄是交錯跑的，可以互相比。
 
 ## 參考資料
 

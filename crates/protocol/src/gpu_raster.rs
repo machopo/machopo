@@ -143,6 +143,37 @@ pub struct TileBatch {
 pub struct BatchTile {
     pub mailbox: Mailbox,
     pub size: gfx::Size,
+    /// If only this of it is to be drawn.
+    pub part: Option<TilePart>,
+}
+
+/// A part of a tile, which the commands draw as one of its size: the rest is as
+/// it was (Chromium's partial raster).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, MaxWireLen)]
+pub struct TilePart {
+    /// What it was: a tile of the same sink's from an earlier batch, as large. It
+    /// stays as it is, as a frame may show it yet.
+    pub of: Mailbox,
+    /// Where in the tile.
+    pub rect: gfx::Rect,
+}
+
+impl BatchTile {
+    /// Whether a tile can be so large, and the part, if it is one, is of it.
+    fn check(&self) -> bool {
+        let gfx::Size { width, height } = self.size;
+        let is_in = |start: i32, length: u32, side: u32| {
+            let end = u32::try_from(start)
+                .ok()
+                .and_then(|start| start.checked_add(length));
+            length > 0 && end.is_some_and(|end| end <= side)
+        };
+        (1..=MAX_TILE_SIZE.width).contains(&width)
+            && (1..=MAX_TILE_SIZE.height).contains(&height)
+            && self.part.is_none_or(|TilePart { rect, .. }| {
+                is_in(rect.x, rect.width, width) && is_in(rect.y, rect.height, height)
+            })
+    }
 }
 
 /// A message that no renderer makes.
@@ -183,13 +214,9 @@ impl TileBatch {
         let lens = || self.commands.iter().map(RegionBuffer::len);
         let len = lens().fold(0, usize::saturating_add);
         let words = usize::try_from(self.words).unwrap_or(usize::MAX);
-        let can_be = |tile: &BatchTile| {
-            (1..=MAX_TILE_SIZE.width).contains(&tile.size.width)
-                && (1..=MAX_TILE_SIZE.height).contains(&tile.size.height)
-        };
         if words.saturating_mul(size_of::<u32>()) <= len
             && lens().all(|len| len <= TILE_REGION_LEN)
-            && self.tiles.iter().all(can_be)
+            && self.tiles.iter().all(BatchTile::check)
         {
             Ok(())
         } else {
@@ -257,6 +284,7 @@ mod tests {
         let tile = |(number, &size)| BatchTile {
             mailbox: Mailbox(number),
             size,
+            part: None,
         };
         let buffer = |&len| ipc::local::writer(len).unwrap().into();
         GpuRasterMsg::Draw(TileBatch {
@@ -309,6 +337,45 @@ mod tests {
                 wrong.check(),
                 Err(InvalidGpuRasterMsg),
                 "{commands:?}, {words}"
+            );
+        }
+    }
+
+    /// The part of a tile that is drawn is in it, and there is some.
+    #[test]
+    fn a_part_is_of_its_tile() {
+        let part = |x, y, width, height| {
+            let mut msg = batch(&[Size::new(300, 200)], &[], 0);
+            let GpuRasterMsg::Draw(TileBatch { tiles, .. }) = &mut msg else {
+                unreachable!("a batch");
+            };
+            let rect = gfx::Rect::new(x, y, width, height);
+            let of = Mailbox(9);
+            let mut tile = tiles[0];
+            tile.part = Some(TilePart { of, rect });
+            *tiles = BoundedVec::try_new(vec![tile]).unwrap();
+            msg.check()
+        };
+        for (x, y, width, height) in [(0, 0, 300, 200), (299, 199, 1, 1), (0, 100, 5, 100)] {
+            assert_eq!(part(x, y, width, height), Ok(()));
+        }
+        for (x, y, width, height) in [
+            (0, 0, 301, 200),
+            (0, 0, 300, 201),
+            (299, 0, 2, 1),
+            (0, 199, 1, 2),
+            (-1, 0, 1, 1),
+            (0, -1, 1, 1),
+            (0, 0, 0, 1),
+            (0, 0, 1, 0),
+            (1, 0, u32::MAX, 1),
+            (0, 1, 1, u32::MAX),
+        ] {
+            let checked = part(x, y, width, height);
+            assert_eq!(
+                checked,
+                Err(InvalidGpuRasterMsg),
+                "{x}, {y}: {width} by {height}"
             );
         }
     }

@@ -26,9 +26,9 @@ use protocol::viz::ChildProcessId;
 use vello_gpu::remote::{BatchLimits, PlayError, Player, PlayerPrograms};
 use vello_gpu::{MemorySettings, RenderSettings, SizeU16, TextureBindings, TextureId};
 
-use crate::display::{BeforeTiles, SharedImageHandle, Tiles, TilesNotDrawn};
-use crate::gpu_context::{GpuContext, GpuError, ImageRows, RENDER_PASS_FORMAT};
-use crate::wgpu_renderer::shared_image_of_tile;
+use crate::display::{BeforeTiles, SharedImageHandle, TileToDraw, Tiles, TilesNotDrawn};
+use crate::gpu_context::{DRAWN_ON, GpuContext, GpuError, ImageRows, RENDER_PASS_FORMAT};
+use crate::wgpu_renderer::{UploadedResource, shared_image_of_tile, uploaded};
 
 #[cfg(test)]
 mod tests;
@@ -236,13 +236,13 @@ impl GpuRaster {
         &mut self,
         gpu: &GpuContext,
         tiles: Tiles<'_>,
-    ) -> Result<Vec<SharedImageHandle>, TilesNotDrawn> {
+    ) -> Result<Vec<Option<SharedImageHandle>>, TilesNotDrawn> {
         let Programs::Compiled(programs) = &self.programs else {
             return Err(TilesNotDrawn::Dropped);
         };
         let Tiles {
             process,
-            sizes,
+            tiles,
             words,
             commands,
         } = tiles;
@@ -255,12 +255,12 @@ impl GpuRaster {
             // What it builds on is gone.
             None => return Err(TilesNotDrawn::Dropped),
         };
-        let _draw = trace_event::trace_event!("GpuRaster::Draw", tiles = sizes.len());
+        let _draw = trace_event::trace_event!("GpuRaster::Draw", tiles = tiles.len());
         let copied = copy(&commands, words, &mut self.words);
         // The renderer writes its next into them.
         drop(commands);
         let drawn = if copied {
-            client.draw(gpu, programs, &self.words, sizes)
+            client.draw(gpu, programs, &self.words, tiles)
         } else {
             Err(TilesNotDrawn::Invalid)
         };
@@ -387,17 +387,28 @@ impl Drawn {
         }
     }
 
-    /// Has the GPU draw what `words` say on textures of `sizes`.
+    /// Has the GPU draw what `words` say as `tiles`.
     fn draw(
         &mut self,
         gpu: &GpuContext,
         programs: &PlayerPrograms,
         words: &[u32],
-        sizes: &[gfx::Size],
-    ) -> Result<Vec<SharedImageHandle>, TilesNotDrawn> {
+        tiles: &[TileToDraw<'_>],
+    ) -> Result<Vec<Option<SharedImageHandle>>, TilesNotDrawn> {
+        if !tiles.iter().all(|tile| is_of_a_tile(gpu, tile)) {
+            tracing::warn!("viz: a part of what isn't such a tile");
+            return Err(TilesNotDrawn::Invalid);
+        }
         let (played, error) = gpu.scoped("a batch of tiles", || {
-            let tiles: Vec<_> = sizes.iter().map(|&size| gpu.tile(size)).collect();
-            let views: Vec<_> = tiles.iter().map(|tile| tile.view.clone()).collect();
+            let drawn_on = |tile: &TileToDraw<'_>| {
+                gpu.tile(
+                    tile.part
+                        .as_ref()
+                        .map_or(tile.size, |part| part.rect.size()),
+                )
+            };
+            let drawn: Vec<_> = tiles.iter().map(drawn_on).collect();
+            let views: Vec<_> = drawn.iter().map(|drawn| drawn.view.clone()).collect();
             let mut encoder = gpu
                 .device
                 .create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -409,27 +420,72 @@ impl Drawn {
                 self.player
                     .play(programs, &mut encoder, words, &views, &self.images)
             }));
+            let mut made = Vec::with_capacity(tiles.len());
+            let mut parts = Vec::new();
             if let Ok(Ok(())) = played {
+                for (tile, drawn) in tiles.iter().zip(drawn) {
+                    let Some(part) = &tile.part else {
+                        made.push(Some(drawn));
+                        continue;
+                    };
+                    let of = part.of.and_then(|of| uploaded(gpu, of));
+                    made.push(of.map(|of| with_part(gpu, &mut encoder, of, &drawn, part.rect)));
+                    parts.push(drawn);
+                }
                 let copies = self.copies.take().map(|(copies, _)| copies);
                 let commands = copies.into_iter().chain([encoder]);
                 let _submitting = gpu.submit_lock.lock().unwrap_or_else(|e| e.into_inner());
                 gpu.queue.submit(commands.map(wgpu::CommandEncoder::finish));
             }
-            played.map(|played| played.map(|()| tiles))
+            played.map(|played| played.map(|()| (made, parts)))
         });
         if gpu.is_lost() {
             return Err(TilesNotDrawn::Dropped);
         }
         match (played, error) {
-            (Ok(Ok(tiles)), None) => {
-                let image = |tile| shared_image_of_tile(gpu, tile);
-                Ok(tiles.into_iter().map(image).collect())
+            (Ok(Ok((made, parts))), None) => {
+                // They are where they are shown.
+                parts.into_iter().for_each(|part| gpu.pool.put(part));
+                let image = |tile: Option<_>| tile.map(|tile| shared_image_of_tile(gpu, tile));
+                Ok(made.into_iter().map(image).collect())
             }
             (Ok(Err(error)), None) => Err(invalid(error)),
             (_, Some(GpuError::Validation | GpuError::OutOfMemory | GpuError::Internal))
             | (Err(_), None) => Err(TilesNotDrawn::Failed),
         }
     }
+}
+
+/// Whether what `tile` was, if a part of it is drawn and that is on `gpu`, is a
+/// tile as large, that can be copied.
+fn is_of_a_tile(gpu: &GpuContext, tile: &TileToDraw<'_>) -> bool {
+    let of = tile.part.as_ref().and_then(|part| uploaded(gpu, part.of?));
+    of.is_none_or(|of| of.size == tile.size && of.texture.usage() == DRAWN_ON)
+}
+
+/// What `of` is once `part` is what it is in `rect`, as another tile: a frame
+/// that shows `of` may be drawn again.
+fn with_part(
+    gpu: &GpuContext,
+    encoder: &mut wgpu::CommandEncoder,
+    of: &UploadedResource,
+    part: &UploadedResource,
+    rect: gfx::Rect,
+) -> UploadedResource {
+    let made = gpu.tile(of.size);
+    let mut copy = |from: &UploadedResource, x: u32, y: u32| {
+        encoder.copy_texture_to_texture(
+            from.texture.as_image_copy(),
+            wgpu::TexelCopyTextureInfo {
+                origin: wgpu::Origin3d { x, y, z: 0 },
+                ..made.texture.as_image_copy()
+            },
+            from.texture.size(),
+        );
+    };
+    copy(of, 0, 0);
+    copy(part, rect.x.unsigned_abs(), rect.y.unsigned_abs());
+    made
 }
 
 fn invalid(error: PlayError) -> TilesNotDrawn {

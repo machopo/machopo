@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use base::SequenceNumber;
 use crossbeam_channel::Receiver;
-use gfx::Size;
+use gfx::{Rect, Size};
 use ipc::TimeTicks;
 use protocol::gpu_raster::ImagePart;
 use protocol::viz::{
@@ -66,11 +66,24 @@ pub enum BeforeTiles {
 /// (`protocol::gpu_raster::TileBatch`).
 pub struct Tiles<'a> {
     pub process: ChildProcessId,
-    /// Each tile's.
-    pub sizes: &'a [Size],
+    pub tiles: &'a [TileToDraw<'a>],
     /// How many words the commands are, in the buffers one after another.
     pub words: u32,
     pub commands: Vec<SharedBuffer>,
+}
+
+/// A tile of [`Tiles`].
+pub struct TileToDraw<'a> {
+    pub size: Size,
+    pub part: Option<PartToDraw<'a>>,
+}
+
+/// A part of a tile, which the commands draw: the rest is as it was.
+pub struct PartToDraw<'a> {
+    /// Within the tile.
+    pub rect: Rect,
+    /// What the tile was, if it is there.
+    pub of: Option<&'a SharedImageHandle>,
 }
 
 /// Why none of a batch's tiles are drawn.
@@ -183,8 +196,12 @@ pub trait DirectRenderer {
     fn before_tiles(&mut self, _process: ChildProcessId, _what: BeforeTiles) -> bool {
         true
     }
-    /// Draws `tiles`, and gives each one's shared image, or says why not.
-    fn draw_tiles(&mut self, _tiles: Tiles<'_>) -> Result<Vec<SharedImageHandle>, TilesNotDrawn> {
+    /// Draws `tiles`, and gives each one's shared image, or says why not. None
+    /// for one a part of which is drawn, if what it was isn't there.
+    fn draw_tiles(
+        &mut self,
+        _tiles: Tiles<'_>,
+    ) -> Result<Vec<Option<SharedImageHandle>>, TilesNotDrawn> {
         Err(TilesNotDrawn::Dropped)
     }
     /// What hangs up once the shaders that draw tiles are compiled, or can't
@@ -879,6 +896,16 @@ impl DisplayCore {
     /// that they are all gone, unless it has yet to answer that.
     pub(crate) fn lose_images_of(&mut self, process: ChildProcessId) -> TellClient {
         self.refuse(NotMade::NoMemory(process))
+    }
+
+    /// `sink`'s image `mailbox`, if there is one.
+    pub(crate) fn shared_image(
+        &self,
+        sink: FrameSinkId,
+        mailbox: Mailbox,
+    ) -> Option<&SharedImageHandle> {
+        let (image, _) = self.shared_images.get(&(sink, mailbox))?;
+        Some(image)
     }
 
     pub(crate) fn insert_shared_image(

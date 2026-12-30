@@ -2409,7 +2409,10 @@ impl DirectRenderer for WgpuRenderer {
             .ok_or(SharedImageFailure::NoPicture)
     }
 
-    fn draw_tiles(&mut self, tiles: Tiles<'_>) -> Result<Vec<SharedImageHandle>, TilesNotDrawn> {
+    fn draw_tiles(
+        &mut self,
+        tiles: Tiles<'_>,
+    ) -> Result<Vec<Option<SharedImageHandle>>, TilesNotDrawn> {
         self.gpu_raster.draw(&self.context, tiles)
     }
 

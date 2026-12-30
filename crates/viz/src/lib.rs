@@ -95,8 +95,8 @@ pub use begin_frame_source::{BeginFrameClient, BeginFrameSource};
 pub use d3d_video_decoders::D3dVideoDecoders;
 pub use decoded_pictures::{DecodedPicture, DecodedPlanes, DecodingDevice};
 pub use display::{
-    BeforeTiles, CopyFailure, DirectRenderer, Display, HitTestObserver, Pixels, SharedImageFailure,
-    TellClient, Tiles, TilesNotDrawn,
+    BeforeTiles, CopyFailure, DirectRenderer, Display, HitTestObserver, PartToDraw, Pixels,
+    SharedImageFailure, TellClient, TileToDraw, Tiles, TilesNotDrawn,
 };
 pub use display_scheduler::{DEFAULT_MAX_PENDING_SWAPS, DisplayScheduler};
 pub use gpu_watchdog::{

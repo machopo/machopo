@@ -28,6 +28,13 @@ const PAGE: &str = "<!DOCTYPE html><meta charset=utf-8><style>\
             (i % 6 ? '' : '<div></div>'));\
     </script>";
 
+/// What the page does then, one after another: little of it changes.
+const CHANGES: [&str; 3] = [
+    "document.querySelectorAll('b')[8].style.background = '#fa0'",
+    "document.querySelectorAll('i')[5].firstChild.data = 'weigh my oath'",
+    "document.querySelectorAll('b')[8].style.background = ''",
+];
+
 /// A machopo that logs what its renderers' tiles are drawn by.
 struct Machopo {
     browser: Browser,
@@ -47,10 +54,23 @@ impl Machopo {
 
     /// How many times tiles were given the GPU process to draw.
     fn drawn_by_gpu(&self) -> usize {
+        self.logged("on_gpu=")
+    }
+
+    /// How many times there were some of what `count` is the number of.
+    fn logged(&self, count: &str) -> usize {
+        let none = format!("{count}0");
         let log = std::fs::read_to_string(&self.log).unwrap();
         log.lines()
-            .filter(|line| line.contains("on_gpu=") && !line.contains("on_gpu=0"))
+            .filter(|line| line.contains(count) && !line.contains(&none))
             .count()
+    }
+
+    /// The page of `session` does `change`.
+    fn change(&mut self, session: &str, change: &str) {
+        let change = json!({ "expression": change });
+        let done = self.browser.call(Some(session), "Runtime.evaluate", change);
+        assert!(done.unwrap().get("exceptionDetails").is_none());
     }
 
     /// The window, once tiles were given the GPU process more than `before` times.
@@ -71,7 +91,8 @@ fn farthest(a: &[u8], b: &[u8]) -> u8 {
 }
 
 /// The GPU process draws what the page's own process does: the page there is as it begins
-/// to, those that come after, and each again once another GPU process has taken its place.
+/// to, those that come after, what changes of them, a part of a tile at a time, and each
+/// again once another GPU process has taken its place.
 #[test]
 fn the_gpu_process_draws_pages_as_their_own_do() {
     let server = server(&[("/", Route::ok("text/html", PAGE))]);
@@ -79,7 +100,12 @@ fn the_gpu_process_draws_pages_as_their_own_do() {
     let mut cpu = Machopo::start("off", "--gpu-raster=off");
     let session = cpu.browser.attach();
     cpu.browser.navigate(&session, &url);
-    let by_cpu = cpu.browser.capture().1;
+    let mut by_cpu = vec![cpu.browser.capture().1];
+    for change in CHANGES {
+        cpu.change(&session, change);
+        by_cpu.push(cpu.browser.capture().1);
+    }
+    assert!(by_cpu.windows(2).all(|two| two[0] != two[1]));
     assert_eq!(cpu.drawn_by_gpu(), 0);
     assert!(cpu.browser.end().success());
 
@@ -87,8 +113,16 @@ fn the_gpu_process_draws_pages_as_their_own_do() {
     let session = gpu.browser.attach();
     gpu.browser.navigate(&session, &url);
     let by_gpu = gpu.capture_after(0);
-    let off = farthest(&by_gpu, &by_cpu);
+    let off = farthest(&by_gpu, &by_cpu[0]);
     assert!(off <= 4, "{off}");
+    assert_eq!(gpu.logged("parts="), 0);
+    for (change, by_cpu) in CHANGES.iter().zip(&by_cpu[1..]) {
+        let before = gpu.logged("parts=");
+        gpu.change(&session, change);
+        let off = farthest(&gpu.browser.capture().1, by_cpu);
+        assert!(off <= 4, "{change}: {off}");
+        assert_eq!(gpu.logged("parts="), before + 1, "{change}");
+    }
 
     let (process, before) = (gpu_pid(&mut gpu.browser), gpu.drawn_by_gpu());
     let crash = json!({ "url": "about:gpucrash" });
@@ -100,7 +134,7 @@ fn the_gpu_process_draws_pages_as_their_own_do() {
         std::thread::sleep(Duration::from_millis(20));
     }
     let again = gpu.capture_after(before);
-    let off = farthest(&again, &by_cpu);
+    let off = farthest(&again, by_cpu.last().unwrap());
     assert!(off <= 4, "{off}");
     assert!(gpu.browser.end().success());
 }

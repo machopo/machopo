@@ -6,7 +6,8 @@ use std::time::Instant;
 use base::SequenceNumber;
 use base::numerics::{clamp_ceil, clamp_floor};
 use compositor_paint::{ImageFilter, MAX_BLUR_SIGMA};
-use gfx::{Color, PointF, RRectF, RectF, Size, SizeF, Transform, Vector2dF};
+use gfx::{Color, PointF, RRectF, Rect, RectF, Size, SizeF, Transform, Vector2dF};
+use protocol::gpu_raster::TilePart;
 use protocol::input::{InputEvent, MouseButton};
 use protocol::viz::{
     BlendMode, CompositorFrame, CompositorFrameMetadata, CompositorRenderPass, DrawQuad,
@@ -134,6 +135,87 @@ struct Tile {
     /// non-image content appeared immediately; cleared and re-rastered once
     /// the skipped images finish decoding (`cc::CheckerImageTracker`).
     incomplete_images: bool,
+    /// What it was before some of it changed, until it is rastered: if it is
+    /// kept, only that is.
+    invalidated: Option<Invalidated>,
+}
+
+impl Tile {
+    /// One that is yet to be rastered.
+    fn new((content_rect, raster_rect): (RectF, RectF)) -> Self {
+        Self {
+            content_rect,
+            raster_rect,
+            draw_info: None,
+            incomplete_images: false,
+            invalidated: None,
+        }
+    }
+
+    /// It is rastered, or needn't be.
+    fn is_now(&mut self, draw_info: TileDrawInfo) {
+        self.draw_info = Some(draw_info);
+        self.invalidated = None;
+    }
+
+    /// Whether it holds an image: its own, or what it was.
+    fn holds_image(&self) -> bool {
+        self.invalidated.is_some() || matches!(self.draw_info, Some(TileDrawInfo::Resource(..)))
+    }
+
+    /// What an image of it holds: all that it rasters, with its borders.
+    fn image_held(&self) -> Held {
+        Held {
+            bytes: clamp_ceil::<u64>(self.raster_rect.width)
+                .saturating_mul(clamp_ceil(self.raster_rect.height))
+                .saturating_mul(4),
+            images: 1,
+        }
+    }
+}
+
+/// A tile that the GPU process drew, and what of it changed since
+/// (`cc::Tile::invalidated_id` and `invalidated_content_rect`).
+#[derive(Clone)]
+struct Invalidated {
+    was: crate::ClientSharedImage,
+    /// Around all that did, in the layer's content space.
+    rect: RectF,
+}
+
+/// The sides of the part of a tile that is drawn are of so many texels, so that
+/// textures of only a few sizes are made for them.
+const PART_STEP: f64 = 64.0;
+
+/// What of a tile, whose raster rect is `raster`, is drawn for `changed` of it to
+/// be drawn, in the tile and in the layer's content space. `None`, if that is
+/// more than half of it: the rest is copied, which isn't free either.
+fn part_to_draw(raster: RectF, changed: RectF) -> Option<(Rect, RectF)> {
+    let span = |changed: (f32, f32), raster: (f32, f32)| {
+        let (origin, side) = (f64::from(raster.0), f64::from(raster.1));
+        // What is drawn to an edge is a texel past it, where it is smoothed.
+        let start = f64::from(changed.0) - origin - 1.0;
+        let end = f64::from(changed.0) - origin + f64::from(changed.1) + 1.0;
+        let start = ((start / PART_STEP).floor() * PART_STEP).max(0.0);
+        let end = ((end / PART_STEP).ceil() * PART_STEP).min(side);
+        (start, end - start)
+    };
+    let (x, width) = span((changed.x, changed.width), (raster.x, raster.width));
+    let (y, height) = span((changed.y, changed.height), (raster.y, raster.height));
+    if 2.0 * width * height > f64::from(raster.width) * f64::from(raster.height) {
+        return None;
+    }
+    let part = Rect::new(
+        clamp_floor(x),
+        clamp_floor(y),
+        clamp_ceil(width),
+        clamp_ceil(height),
+    );
+    let of_content = part.to_f32().offset(raster.x, raster.y);
+    // Past f32's integers it may not be where that is.
+    let is_there = |at: f32, origin: f32, x: f64| f64::from(at) == f64::from(origin) + x;
+    (is_there(of_content.x, raster.x, x) && is_there(of_content.y, raster.y, y))
+        .then_some((part, of_content))
 }
 
 /// What tiles hold (`cc::TileManager::MemoryUsage`): the bytes of their
@@ -235,6 +317,8 @@ pub(crate) struct TilesPrepared {
     pub(crate) patterns: usize,
     /// Of those rastered, those that the GPU process draws.
     pub(crate) on_gpu: usize,
+    /// Of those rastered, those that only a part is drawn of.
+    pub(crate) parts: usize,
 }
 
 impl TilesPrepared {
@@ -258,14 +342,7 @@ impl TilesPrepared {
 enum TileDrawInfo {
     /// With the shared image it names: held while the tile is, and
     /// destroyed with its last holder.
-    Resource(
-        TransferableResource,
-        #[expect(
-            dead_code,
-            reason = "held for its drop, which destroys the shared image"
-        )]
-        crate::ClientSharedImage,
-    ),
+    Resource(TransferableResource, crate::ClientSharedImage),
     /// Drawn as a `SolidColor` quad; not at all if transparent.
     SolidColor(Color),
     /// Visible, but past the tile memory (cc's `OOM_MODE`): drawn in its
@@ -339,6 +416,8 @@ struct PictureLayerTiling {
     content_size: (f64, f64),
     /// Whoever draws the tiles tells it ([`cut_into`](Self::cut_into)).
     tile_size: Size,
+    /// It is the GPU process.
+    on_gpu: bool,
     /// The tiles there are, by row and column: in row order, as drawn.
     tiles: BTreeMap<(u64, u64), Tile>,
 }
@@ -350,17 +429,18 @@ impl PictureLayerTiling {
             contents_scale,
             content_size: (size(content_size.width), size(content_size.height)),
             tile_size,
+            on_gpu: false,
             tiles: BTreeMap::new(),
         }
     }
 
-    /// Its tiles are of `tile_size` from now on: whether some of another size
-    /// went.
-    fn cut_into(&mut self, tile_size: Size) -> bool {
-        if self.tile_size == tile_size {
+    /// Its tiles are of `tile_size` from now on, drawn by the GPU process if
+    /// `on_gpu`: whether some of another size, or drawn by another, went.
+    fn cut_into(&mut self, tile_size: Size, on_gpu: bool) -> bool {
+        if (self.tile_size, self.on_gpu) == (tile_size, on_gpu) {
             return false;
         }
-        self.tile_size = tile_size;
+        (self.tile_size, self.on_gpu) = (tile_size, on_gpu);
         !std::mem::take(&mut self.tiles).is_empty()
     }
 
@@ -462,7 +542,9 @@ impl PictureLayerTiling {
     /// and whose rastered texels, borders and all, `invalidation` (the
     /// layer's space, CSS px) doesn't touch (cc's `PictureLayerTiling`
     /// taking over the active tree's tiles but the invalidated ones). A
-    /// tile at the edge that grew or shrank is rastered again.
+    /// tile at the edge that grew or shrank is rastered again. Of one that
+    /// the GPU process drew, what it was is kept, for only what is touched to
+    /// be drawn again.
     fn keeping(&self, content_size: SizeF, invalidation: &[RectF]) -> Self {
         let scale = self.contents_scale;
         let invalidated: Vec<RectF> = invalidation
@@ -470,27 +552,27 @@ impl PictureLayerTiling {
             .map(|rect| scale_rect(*rect, scale))
             .collect();
         let mut tiling = Self::new(content_size, scale, self.tile_size);
+        tiling.on_gpu = self.on_gpu;
         for (&index, tile) in &self.tiles {
-            let (rect, raster_rect) = tiling.tile_rects(index);
-            let kept = tile.content_rect == rect
-                && tile.raster_rect == raster_rect
-                && !invalidated
-                    .iter()
-                    .any(|invalid| !invalid.intersect(&raster_rect).is_empty());
-            if kept
-                && !tile.incomplete_images
-                && let Some(draw_info) = &tile.draw_info
-            {
-                tiling.tiles.insert(
-                    index,
-                    Tile {
-                        content_rect: rect,
-                        raster_rect,
-                        draw_info: Some(draw_info.clone()),
-                        incomplete_images: false,
-                    },
-                );
+            let rects = tiling.tile_rects(index);
+            if (tile.content_rect, tile.raster_rect) != rects || tile.incomplete_images {
+                continue;
             }
+            let invalid = invalidated.iter().map(|rect| rect.intersect(&rects.1));
+            let invalid = invalid.fold(RectF::default(), |all, rect| all.union(&rect));
+            if invalid.is_empty() {
+                tiling.tiles.insert(index, tile.clone());
+                continue;
+            }
+            let (was, rect) = match (&tile.draw_info, &tile.invalidated) {
+                (Some(TileDrawInfo::Resource(_, image)), _) if self.on_gpu => (image, invalid),
+                (_, Some(Invalidated { was, rect })) => (was, rect.union(&invalid)),
+                _ => continue,
+            };
+            let was = was.clone();
+            let mut tile = Tile::new(rects);
+            tile.invalidated = Some(Invalidated { was, rect });
+            tiling.tiles.insert(index, tile);
         }
         tiling
     }
@@ -748,6 +830,16 @@ pub(crate) struct RasterJob {
     pub(crate) params: PlaybackParams,
     pub(crate) ops: Vec<usize>,
     pub(crate) expect: Option<Color>,
+    /// What `params` rasters is a part of the tile.
+    pub(crate) part: Option<PartOfTile>,
+}
+
+/// A part of a tile, which the GPU process draws over what the tile was.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct PartOfTile {
+    pub(crate) part: TilePart,
+    /// The whole tile's.
+    pub(crate) tile_size: Size,
 }
 
 /// What a tile came out as: of one color, or its pixels, made a shared
@@ -772,6 +864,8 @@ pub(crate) enum Rastered {
 /// A tile that the CPU drew for the GPU process to have.
 pub(crate) struct DrawnHere {
     pub(crate) pixels: raster::TilePixels,
+    /// As the job's.
+    pub(crate) part: Option<PartOfTile>,
     pub(crate) cpu_only: raster::CpuOnly,
     pub(crate) skipped: Vec<raster::ImageDecodeRequest>,
 }
@@ -943,6 +1037,7 @@ impl TileRasterer<'_> {
         let (cpu_only, skipped) = self.play(job, options, pixels.bytes_mut());
         DrawnHere {
             pixels,
+            part: job.part,
             cpu_only,
             skipped,
         }
@@ -1216,7 +1311,8 @@ impl LayerTreeHostImpl {
         // the pending tree is rastered and activated as soon as it is
         // committed (`ProxyImpl::commit`, `SingleThreadProxy::composite`).
         // The tiles the pending tree took over are its own too (the same
-        // shared images); the others go now, before it rasters, so the two
+        // shared images), as is what others were that only a part of is drawn
+        // again; the rest go now, before it rasters, so the two
         // trees never hold the tile memory twice. A raster that went on
         // while the active tree was drawn (cc's, asynchronous) would need
         // them kept, and the tile memory shared between the trees (cc's
@@ -1390,10 +1486,8 @@ impl LayerTreeHostImpl {
                 match layer {
                     LayerImpl::Picture(layer) => {
                         let before = layer.tiling.tiles.len();
-                        layer.tiling.tiles.retain(|_, tile| {
-                            !tile.incomplete_images
-                                && !matches!(tile.draw_info, Some(TileDrawInfo::Resource(..)))
-                        });
+                        let tiles = &mut layer.tiling.tiles;
+                        tiles.retain(|_, tile| !tile.incomplete_images && !tile.holds_image());
                         released |= layer.tiling.tiles.len() != before;
                     }
                     LayerImpl::Surface(_) | LayerImpl::Texture(_) | LayerImpl::Video(_) => {}
@@ -3239,7 +3333,8 @@ impl LayerTreeHostImpl {
         };
         let limits = self.tile_memory_limits();
         let sink = self.frame_sink.frame_sink_id();
-        let tile_size = self.settings.tile_size(gpu.draws_for(sink));
+        let on_gpu = gpu.draws_for(sink);
+        let tile_size = self.settings.tile_size(on_gpu);
         let Some(tree) = (match mode {
             PrepareTilesMode::PrepaintChunk(_) => self.active_tree.as_mut(),
             PrepareTilesMode::FullInterest | PrepareTilesMode::VisibleOnly => {
@@ -3316,7 +3411,7 @@ impl LayerTreeHostImpl {
                 LayerImpl::Picture(layer) => layer,
                 LayerImpl::Surface(_) | LayerImpl::Texture(_) | LayerImpl::Video(_) => continue,
             };
-            if layer.tiling.cut_into(tile_size)
+            if layer.tiling.cut_into(tile_size, on_gpu)
                 && matches!(mode, PrepareTilesMode::PrepaintChunk(_))
             {
                 // The visible ones went too: they are prepared before the next
@@ -3336,14 +3431,9 @@ impl LayerTreeHostImpl {
                     let (vis_rows, vis_columns) = layer.tiling.tiles_in(vis_rect);
                     for row in vis_rows.clone() {
                         for column in vis_columns.clone() {
-                            let (content_rect, raster_rect) =
-                                layer.tiling.tile_rects((row, column));
-                            let tile = layer.tiling.tiles.entry((row, column)).or_insert(Tile {
-                                content_rect,
-                                raster_rect,
-                                draw_info: None,
-                                incomplete_images: false,
-                            });
+                            let rects = layer.tiling.tile_rects((row, column));
+                            let tile = layer.tiling.tiles.entry((row, column));
+                            let tile = tile.or_insert(Tile::new(rects));
                             if retry_incomplete_visible && tile.incomplete_images {
                                 tile.draw_info = None;
                                 tile.incomplete_images = false;
@@ -3372,14 +3462,9 @@ impl LayerTreeHostImpl {
                 PrepareTilesMode::FullInterest | PrepareTilesMode::PrepaintChunk(_) => {
                     for row in keep_rows {
                         for column in keep_columns.clone() {
-                            let (content_rect, raster_rect) =
-                                layer.tiling.tile_rects((row, column));
-                            layer.tiling.tiles.entry((row, column)).or_insert(Tile {
-                                content_rect,
-                                raster_rect,
-                                draw_info: None,
-                                incomplete_images: false,
-                            });
+                            let rects = layer.tiling.tile_rects((row, column));
+                            let tile = layer.tiling.tiles.entry((row, column));
+                            tile.or_insert(Tile::new(rects));
                         }
                     }
                 }
@@ -3411,6 +3496,7 @@ impl LayerTreeHostImpl {
                             params,
                             ops,
                             predicted,
+                            part,
                         }) = planned.remove(&(index, key))
                         else {
                             // Rastered already, or over.
@@ -3421,7 +3507,7 @@ impl LayerTreeHostImpl {
                         };
                         if let Some(color) = predicted {
                             prepared.skipped = prepared.skipped.saturating_add(1);
-                            tile.draw_info = Some(TileDrawInfo::SolidColor(color));
+                            tile.is_now(TileDrawInfo::SolidColor(color));
                             // Debug builds raster it anyway, to check.
                             if !cfg!(debug_assertions) {
                                 continue;
@@ -3434,6 +3520,7 @@ impl LayerTreeHostImpl {
                             params,
                             ops,
                             expect: predicted,
+                            part,
                         });
                     }
                 }
@@ -3448,6 +3535,7 @@ impl LayerTreeHostImpl {
                         params,
                         ops,
                         predicted,
+                        part,
                     }) = planned.remove(&(index, key))
                     else {
                         continue;
@@ -3461,7 +3549,7 @@ impl LayerTreeHostImpl {
                     if let Some(color) = predicted {
                         if !cfg!(debug_assertions) {
                             prepared.skipped = prepared.skipped.saturating_add(1);
-                            tile.draw_info = Some(TileDrawInfo::SolidColor(color));
+                            tile.is_now(TileDrawInfo::SolidColor(color));
                             continue;
                         }
                         if jobs.len() >= max_jobs {
@@ -3469,7 +3557,7 @@ impl LayerTreeHostImpl {
                             break;
                         }
                         prepared.skipped = prepared.skipped.saturating_add(1);
-                        tile.draw_info = Some(TileDrawInfo::SolidColor(color));
+                        tile.is_now(TileDrawInfo::SolidColor(color));
                     } else if jobs.len() >= max_jobs {
                         has_more_prepaint = true;
                         break;
@@ -3481,6 +3569,7 @@ impl LayerTreeHostImpl {
                         params,
                         ops,
                         expect: predicted,
+                        part,
                     });
                 }
             }
@@ -3576,13 +3665,16 @@ impl LayerTreeHostImpl {
                 .expect("a tile rastered is there");
             tile.incomplete_images = incomplete_images;
             prepared.rastered = prepared.rastered.saturating_add(1);
+            if job.part.is_some() {
+                prepared.parts = prepared.parts.saturating_add(1);
+            }
             let (size, image) = match result {
                 Rastered::Solid {
                     color, cpu_only, ..
                 } => {
                     prepared.solid = prepared.solid.saturating_add(1);
                     prepared.count(cpu_only);
-                    tile.draw_info = Some(TileDrawInfo::SolidColor(color));
+                    tile.is_now(TileDrawInfo::SolidColor(color));
                     continue;
                 }
                 Rastered::Pixels {
@@ -3598,7 +3690,7 @@ impl LayerTreeHostImpl {
             };
             // Numbered here, in the order tiles are drawn.
             let id = ResourceId(self.resource_ids.get_next());
-            tile.draw_info = Some(TileDrawInfo::Resource(
+            tile.is_now(TileDrawInfo::Resource(
                 TransferableResource {
                     id,
                     size,
@@ -3618,6 +3710,7 @@ impl LayerTreeHostImpl {
                 gpu = prepared.gpu,
                 patterns = prepared.patterns,
                 on_gpu = prepared.on_gpu,
+                parts = prepared.parts,
                 "prepared tiles"
             );
         }
@@ -5839,6 +5932,49 @@ struct Planned {
     /// Of one color, if its ops tell (none drawing in it, or an opaque
     /// fill over it): what rastering it would come to.
     predicted: Option<Color>,
+    /// Only this of it is rastered.
+    part: Option<PartOfTile>,
+}
+
+impl Planned {
+    /// How `tile` of `layer` is rastered: only what changed of it, if what it
+    /// was is there and that isn't most of it.
+    fn new(layer: &PictureLayerImpl, tile: &Tile) -> Self {
+        let list = &layer.layer.display_list;
+        let params = |content_rect| PlaybackParams {
+            content_rect,
+            contents_scale: layer.tiling.contents_scale,
+            clear_color: layer.clear_color(),
+        };
+        let raster = tile.raster_rect;
+        let whole = params(raster);
+        let ops = raster::ops_for(list, &whole);
+        let predicted =
+            list.color_if_solid_in_rect(&ops, raster, whole.contents_scale, whole.clear_color);
+        let invalidated = tile.invalidated.as_ref().filter(|_| predicted.is_none());
+        let part = invalidated.and_then(|Invalidated { was, rect }| {
+            let (rect, content_rect) = part_to_draw(raster, *rect)?;
+            let of = was.mailbox();
+            Some((TilePart { of, rect }, params(content_rect)))
+        });
+        match part {
+            Some((part, params)) => Self {
+                ops: raster::ops_for(list, &params),
+                params,
+                predicted,
+                part: Some(PartOfTile {
+                    part,
+                    tile_size: raster::playback_size(&whole),
+                }),
+            },
+            None => Self {
+                params: whole,
+                ops,
+                predicted,
+                part: None,
+            },
+        }
+    }
 }
 
 /// Scope of a tile preparation pass (`cc::TilePriorityBin`).
@@ -5905,13 +6041,10 @@ fn actual_tile_memory(layers: &[LayerImpl], visible: &[Option<RectF>]) -> TileMe
         };
         let vis = vis.unwrap_or_default();
         for tile in layer.tiling.tiles.values() {
-            if !matches!(tile.draw_info, Some(TileDrawInfo::Resource(..))) {
+            if !tile.holds_image() {
                 continue;
             }
-            let bytes = clamp_ceil::<u64>(tile.raster_rect.width)
-                .saturating_mul(clamp_ceil(tile.raster_rect.height))
-                .saturating_mul(4);
-            let held = Held { bytes, images: 1 };
+            let held = tile.image_held();
             if !tile.content_rect.intersect(&vis).is_empty() {
                 mem.visible = mem.visible.plus(held);
             } else {
@@ -5942,43 +6075,25 @@ fn assign_tile_memory(
         let Some(visible) = *visible else {
             continue;
         };
-        let list = &layer.layer.display_list;
-        let contents_scale = layer.tiling.contents_scale;
-        let clear_color = layer.clear_color();
         for (&key, tile) in &layer.tiling.tiles {
-            // What it draws, and what it rasters (with its borders).
-            let (r, raster) = (tile.content_rect, tile.raster_rect);
+            let r = tile.content_rect;
             // Touching the visible rect (0 away) isn't in it.
             let shown = !r.intersect(&visible).is_empty();
-            let mut bytes = clamp_ceil::<u64>(raster.width)
-                .saturating_mul(clamp_ceil(raster.height))
-                .saturating_mul(4);
+            let mut bytes = tile.image_held().bytes;
             match tile.draw_info {
                 Some(TileDrawInfo::SolidColor(_)) => continue,
                 Some(TileDrawInfo::Resource(..)) => {}
                 None | Some(TileDrawInfo::OutOfMemory(_)) => {
-                    if !include_hidden_unrastered && !shown {
+                    if include_hidden_unrastered || shown {
+                        let plan = Planned::new(layer, tile);
+                        if plan.predicted.is_some() {
+                            bytes = 0;
+                        }
+                        planned.insert((index, key), plan);
+                    } else if tile.invalidated.is_none() {
+                        // Not yet, and it holds nothing.
                         continue;
                     }
-                    let params = PlaybackParams {
-                        content_rect: raster,
-                        contents_scale,
-                        clear_color,
-                    };
-                    let ops = raster::ops_for(list, &params);
-                    let predicted =
-                        list.color_if_solid_in_rect(&ops, raster, contents_scale, clear_color);
-                    if predicted.is_some() {
-                        bytes = 0;
-                    }
-                    planned.insert(
-                        (index, key),
-                        Planned {
-                            params,
-                            ops,
-                            predicted,
-                        },
-                    );
                 }
             }
             wanted.push((!shown, distance_between(r, *nearest), index, key, bytes));
@@ -6033,6 +6148,31 @@ fn assign_tile_memory(
         prepared.over_budget = prepared.over_budget.saturating_add(1);
         planned.remove(&(index, key));
         tile.draw_info = (!hidden).then_some(TileDrawInfo::OutOfMemory(clear_color));
+        tile.invalidated = None;
+    }
+    // A tile a part of which is drawn is there twice till it is: where there is
+    // no room for that, all of it is, and what it was goes first.
+    let mut both = held.total();
+    for &(index, key) in &order {
+        let Some(plan) = planned.get_mut(&(index, key)) else {
+            continue;
+        };
+        let Some(LayerImpl::Picture(layer)) = layers.get_mut(index) else {
+            continue;
+        };
+        let Some(tile) = layer.tiling.tiles.get_mut(&key) else {
+            continue;
+        };
+        if plan.part.is_none() {
+            // It isn't needed for this one.
+            tile.invalidated = None;
+        } else if both.fits(tile.image_held(), limits.total) {
+            both = both.plus(tile.image_held());
+        } else {
+            tile.invalidated = None;
+            let tile = tile.clone();
+            *plan = Planned::new(layer, &tile);
+        }
     }
     (planned, order, held)
 }
@@ -7682,6 +7822,63 @@ mod tests {
         assert_eq!(rastered(&frames[1], &frames[2]), 16);
     }
 
+    /// The part of a tile that is drawn is all that changed and a texel around
+    /// it, in steps, within the tile; none, where that is most of it, or where
+    /// f32 can't say where it is.
+    #[test]
+    fn a_part_of_a_tile_is_what_changed_in_steps() {
+        let tile = RectF::new(2046.0, 510.0, 1000.0, 512.0);
+        let part = |x: f32, y: f32, width: f32, height: f32| {
+            let changed = RectF::new(tile.x + x, tile.y + y, width, height);
+            super::part_to_draw(tile, changed).map(|(part, of_content)| {
+                assert_eq!(of_content, part.to_f32().offset(tile.x, tile.y));
+                (part.x, part.y, part.width, part.height)
+            })
+        };
+        for (changed, expected) in [
+            ((1.0, 1.0, 62.0, 62.0), (0, 0, 64, 64)),
+            ((0.5, 0.0, 1.0, 1.0), (0, 0, 64, 64)),
+            ((1.0, 1.0, 62.5, 62.0), (0, 0, 128, 64)),
+            ((1.0, 1.0, 62.0, 62.5), (0, 0, 64, 128)),
+            ((65.0, 129.0, 1.0, 1.0), (64, 128, 64, 64)),
+            ((64.5, 128.5, 1.0, 1.0), (0, 64, 128, 128)),
+            // At its far edges.
+            ((970.0, 460.0, 30.0, 52.0), (960, 448, 40, 64)),
+            ((0.0, 0.0, 1000.0, 200.0), (0, 0, 1000, 256)),
+        ] {
+            let (x, y, width, height) = changed;
+            assert_eq!(part(x, y, width, height), Some(expected), "{changed:?}");
+        }
+        assert_eq!(part(0.0, 0.0, 1000.0, 256.0), None);
+        assert_eq!(part(0.0, 0.0, 1000.0, 512.0), None);
+        let far = RectF::new(16_777_216.0 * 64.0 - 2.0 * 64.0, 0.0, 1024.0, 512.0);
+        assert!(super::part_to_draw(far, RectF::new(far.x, 0.0, 64.0, 9.0)).is_some());
+        let far = 16_777_216.0 * 64.0 - 64.0;
+        for (x, y) in [(far, 0.0), (0.0, far)] {
+            let (far, there) = (
+                RectF::new(x, y, 1024.0, 1024.0),
+                RectF::new(x + 640.0, y + 640.0, 64.0, 64.0),
+            );
+            assert_eq!(super::part_to_draw(far, there), None, "{x}, {y}");
+        }
+    }
+
+    /// A tile that images were left out of is drawn again with the next commit,
+    /// whatever changed.
+    #[test]
+    fn a_tile_without_all_of_its_images_isnt_kept() {
+        let (size, one) = (SizeF::new(300.0, 100.0), gfx::Vector2dF::new(1.0, 1.0));
+        let mut tiling = super::PictureLayerTiling::new(size, one, Size::new(256, 256));
+        for column in 0..2 {
+            let mut tile = super::Tile::new(tiling.tile_rects((0, column)));
+            tile.is_now(super::TileDrawInfo::SolidColor(Color::WHITE));
+            tile.incomplete_images = column == 1;
+            tiling.tiles.insert((0, column), tile);
+        }
+        let kept = tiling.keeping(size, &[]);
+        assert!(kept.tiles.keys().eq(&[(0, 0)]));
+    }
+
     /// A layer that grew keeps the tiles that are where they were and as
     /// big; the ones at its old edge are rastered again.
     #[test]
@@ -8177,8 +8374,15 @@ mod tests {
                 RectF::new(0.0, 58.0, 200.0, 42.0)
             )
         );
-        assert!(!wide.cut_into(Size::new(200, 60)));
-        assert!(!wide.cut_into(Size::new(60, 200)), "there were none");
+        assert!(!wide.cut_into(Size::new(200, 60), false));
+        assert!(!wide.cut_into(Size::new(200, 60), true), "there were none");
+        let tile = super::Tile::new(wide.tile_rects((1, 0)));
+        wide.tiles.insert((1, 0), tile.clone());
+        assert!(!wide.cut_into(Size::new(200, 60), true));
+        assert!(wide.cut_into(Size::new(200, 60), false), "by another");
+        wide.tiles.insert((1, 0), tile);
+        assert!(wide.cut_into(Size::new(60, 200), false));
+        assert!(wide.tiles.is_empty());
         assert_eq!(
             wide.tiles_in(RectF::new(0.0, 0.0, 1000.0, 1000.0)),
             (0..1, 0..6)

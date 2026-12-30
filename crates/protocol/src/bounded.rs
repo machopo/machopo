@@ -236,6 +236,7 @@ impl_fixed_wire_len! {
     gfx::VideoRotation => 1,
     gfx::Vector2dF => 8,
     gfx::Size => 10,
+    gfx::Rect => 20,
     gfx::SizeF => 8,
     gfx::RectF => 16,
     gfx::RRectF => 16 + 4 * 8,
@@ -1187,6 +1188,13 @@ mod tests {
         let _ = (x, y);
         let gfx::Size { width, height } = gfx::Size::new(1, 2);
         let _ = (width, height);
+        let gfx::Rect {
+            x,
+            y,
+            width,
+            height,
+        } = gfx::Rect::new(1, 2, 3, 4);
+        let _ = (x, y, width, height);
         let gfx::SizeF { width, height } = gfx::SizeF::new(1.0, 2.0);
         let _ = (width, height);
         let gfx::RectF {
@@ -1260,6 +1268,10 @@ mod tests {
         assert_tight_bound("gfx::PointF", &gfx::PointF::new(1.0, 2.0));
         assert_tight_bound("gfx::Vector2dF", &gfx::Vector2dF::new(1.0, 2.0));
         assert_tight_bound("gfx::Size", &gfx::Size::new(u32::MAX, u32::MAX));
+        assert_tight_bound(
+            "gfx::Rect",
+            &gfx::Rect::new(i32::MIN, i32::MIN, u32::MAX, u32::MAX),
+        );
         assert_tight_bound("gfx::SizeF", &gfx::SizeF::new(1.0, 2.0));
         assert_tight_bound("gfx::RectF", &gfx::RectF::new(1.0, 2.0, 3.0, 4.0));
         assert_tight_bound(

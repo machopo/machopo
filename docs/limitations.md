@@ -387,7 +387,8 @@
 - border 寬度只在 paint 時取整到 device pixel，layout 照舊用沒取整的寬度（Blink 在 style 時就取整）：border 和裡面的東西之間可能差不到 1 個 device px（layout 不知道 device scale factor）。
 - tile 的 raster 是同步的，預設在 compositor thread 上一個一個畫：raster 慢的頁面（tile 多的，改大小時）frame 變長（Chrome 先畫已經好的 tile，沒好的畫 checkerboard）。`--num-raster-threads N` 讓它平行，但每條 thread 畫一個 tile 的時間比一條時長（節能核心、和其他 thread 搶核心），頁面跑的時候多用 CPU 和記憶體，所以預設不開；開了之後每個分頁一組 thread。上傳到 GPU 也在畫 tile 的那條 thread 上一個一個做（每個 tile 把像素複製進一張 texture，有同樣大小、沒人用的就重用；一輪的 tile 都上傳完才送一次 queue），headless 和視窗都一樣。
 - `--gpu-raster`（GPU process 幫網頁的 tile 上色）預設關著，還沒做完：
-  - 有點陣字、重複貼的漸層或 SVG 圖片、有空隙的圖案的 tile 照樣由 CPU 畫，所以一頁裡兩種畫法會混在一起，模糊和漸層的顏色可能差一點；這種 tile 也是 2048×512，裡面只要有一處這樣的內容，就整塊由 CPU 畫，再當成圖片送過去。
+  - 有重複貼的漸層或 SVG 圖片、有空隙的圖案的 tile 照樣由 CPU 畫，所以一頁裡兩種畫法會混在一起，模糊和漸層的顏色可能差一點；這種 tile 也是 2048×512，裡面只要有一處這樣的內容，就整塊由 CPU 畫，再當成圖片送過去。只重畫一塊時看的是那一塊：同一個 tile 裡旁邊的東西變了，那一塊可能換成 GPU 畫，和原本 CPU 畫的差最多 3 階。
+  - 剛解碼好的圖片換上時，那個 tile 整塊重畫，不是只畫圖片的那一塊（Chromium 把它當成那裡變了）。
   - 只在 Linux 上跑過（AMD 的 Mesa 和 lavapipe）。
   - GPU process 裡每個 renderer 的字的快取（最多 16 MiB）和疊圖層用的 texture（一張最大 4096×2048，最多 8 張，用到多大就長到多大，不縮，到整份放掉為止）不算進 shared image 的上限。
 

@@ -41,7 +41,8 @@ use protocol::viz::{
 use viz_platform::{DEFAULT_VSYNC_INTERVAL, SoftwareVSyncSource, VSyncSource, VSyncTick};
 
 use crate::display::{
-    BeforeTiles, DisplayCore, Pixels, SharedImageFailure, SharedImageHandle, Tiles, TilesNotDrawn,
+    BeforeTiles, DisplayCore, PartToDraw, Pixels, SharedImageFailure, SharedImageHandle,
+    TileToDraw, Tiles, TilesNotDrawn,
 };
 use crate::gpu_watchdog::WatchedThread;
 use crate::raster_images::ImagesRefused;
@@ -76,6 +77,17 @@ struct SharedImageId(u64);
 struct SharedImageLease {
     id: SharedImageId,
     release_tx: Sender<VizToGpu>,
+}
+
+/// A tile for `CrGpuMain` to have drawn.
+struct TileToMake {
+    tile: BatchTile,
+    /// What it is an image as, if it is one: one of a sink that is gone is
+    /// drawn for the glyphs that are drawn with it, which later ones have.
+    id: Option<SharedImageId>,
+    /// What it was, if only a part of it is drawn and there is that image. It
+    /// is released after, however soon its client lets go of it.
+    was: Option<SharedImageId>,
 }
 
 /// The renderer processes whose tiles the GPU may draw, by their ends, and
@@ -171,13 +183,11 @@ enum VizToGpu {
         picture: DecodedPictureId,
         color_space: YuvColorSpace,
     },
-    /// Tiles of `process`'s for the GPU to draw, each with what it is an image
-    /// as, if it is one: one of a sink that is gone is drawn for the glyphs
-    /// that are drawn with it, which later ones have.
+    /// Tiles of `process`'s for the GPU to draw.
     DrawTiles {
         process: ChildProcessId,
         sink: FrameSinkId,
-        tiles: Vec<(BatchTile, Option<SharedImageId>)>,
+        tiles: Vec<TileToMake>,
         words: u32,
         commands: Vec<SharedBuffer>,
     },
@@ -524,43 +534,47 @@ fn run_gpu_main<R: DirectRenderer>(
                 words,
                 commands,
             } => {
-                let sizes: Vec<Size> = tiles.iter().map(|(tile, _)| tile.size).collect();
+                let to_draw = |to_make: &TileToMake| TileToDraw {
+                    size: to_make.tile.size,
+                    part: to_make.tile.part.map(|part| PartToDraw {
+                        rect: part.rect,
+                        of: to_make.was.and_then(|was| gpu_images.get(&was)),
+                    }),
+                };
                 let drawn = renderer.draw_tiles(Tiles {
                     process,
-                    sizes: &sizes,
+                    tiles: &tiles.iter().map(to_draw).collect::<Vec<_>>(),
                     words,
                     commands,
                 });
-                let why = match drawn {
-                    Ok(images) => {
-                        for ((_, id), image) in tiles.into_iter().zip(images) {
-                            if let Some(id) = id {
-                                gpu_images.insert(id, image);
-                            }
-                        }
-                        continue;
-                    }
-                    Err(why) => why,
+                let (images, why) = match drawn {
+                    Ok(images) => (images, None),
+                    Err(why) => (tiles.iter().map(|_| None).collect(), Some(why)),
                 };
-                let mut told: Vec<_> = tiles
-                    .into_iter()
-                    .filter_map(|(tile, id)| {
-                        Some(GpuToViz::SharedImageFailed {
+                let mut told = Vec::new();
+                for (TileToMake { tile, id, .. }, image) in tiles.into_iter().zip(images) {
+                    match (id, image) {
+                        (None, _) => {}
+                        (Some(id), Some(image)) => {
+                            gpu_images.insert(id, image);
+                        }
+                        (Some(id), None) => told.push(GpuToViz::SharedImageFailed {
                             sink,
                             mailbox: tile.mailbox,
-                            id: id?,
-                            // What the process is told of it comes with why.
+                            id,
+                            // What the process is told of it comes with why,
+                            // or came with why what it was isn't there.
                             failure: SharedImageFailure::NoGpu,
-                        })
-                    })
-                    .collect();
+                        }),
+                    }
+                }
                 match why {
-                    TilesNotDrawn::Dropped => {}
-                    TilesNotDrawn::Invalid => {
+                    None | Some(TilesNotDrawn::Dropped) => {}
+                    Some(TilesNotDrawn::Invalid) => {
                         let bad = FrameSinkBadMessage::GpuRaster;
                         host(VizHostMsg::BadMessage(process, bad));
                     }
-                    TilesNotDrawn::Failed => told.push(GpuToViz::GpuRasterFailed(process)),
+                    Some(TilesNotDrawn::Failed) => told.push(GpuToViz::GpuRasterFailed(process)),
                 }
                 if told.into_iter().any(|told| tx.send(told).is_err()) {
                     break;
@@ -1195,7 +1209,12 @@ where
                                 for tile in tiles {
                                     let format = SharedImageFormat::Rgba8Premul;
                                     let bytes = tile.size.checked_byte_size().unwrap_or(usize::MAX);
-                                    let BatchTile { mailbox, size } = tile;
+                                    let BatchTile { mailbox, size, part } = tile;
+                                    // Before it is one itself.
+                                    let was = part
+                                        .and_then(|part| core.shared_image(sink, part.of))
+                                        .and_then(|was| was.downcast_ref::<SharedImageLease>())
+                                        .map(|was| was.id);
                                     let id = match core
                                         .validate_shared_image(sink, mailbox, size, format, bytes)
                                     {
@@ -1214,7 +1233,7 @@ where
                                             None
                                         }
                                     };
-                                    images.push((tile, id));
+                                    images.push(TileToMake { tile, id, was });
                                 }
                                 let draw = VizToGpu::DrawTiles {
                                     process,

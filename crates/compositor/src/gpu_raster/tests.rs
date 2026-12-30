@@ -2,7 +2,7 @@
 //! there: what it draws of that is Viz's to test. The batches are held to
 //! those of a recorder that is given the same tiles.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
@@ -14,6 +14,7 @@ use ipc::core::frame::BadMessage;
 use ipc::endpoint::{Handler, IoLoop, Received};
 use ipc::local::{self, Local};
 use protocol::frame_sink_channel::{self, VizChannel, to_gpu};
+use protocol::gpu_raster::TilePart;
 use protocol::renderer::CompositorMsg;
 use protocol::viz::{
     BeginFrameArgs, CompositorFrame, CompositorFrameSinkClientMsg, CompositorFrameSinkMsg,
@@ -24,6 +25,7 @@ use raster::PlaybackParams;
 
 use super::*;
 use crate::fake_gpu::FakeGpu;
+use crate::layer_tree_host_impl::LayerTreeHostImpl;
 use crate::proxy_impl::tests::large_test_png;
 use crate::{
     ClientSharedImage, CompositorHandle, CompositorSender, LayerId, LayerTreeFrameSink,
@@ -264,6 +266,7 @@ fn job(ops: Vec<PaintOp>) -> RasterJob {
         list: Arc::new(list),
         params,
         expect: None,
+        part: None,
     }
 }
 
@@ -487,6 +490,7 @@ fn a_batch_is_what_its_tiles_are_recorded_as() {
             .map(|(image, job)| BatchTile {
                 mailbox: image.as_ref().unwrap().mailbox(),
                 size: raster::playback_size(&job.params),
+                part: None,
             })
             .collect();
         assert_eq!(batch.tiles[..], tiles);
@@ -561,6 +565,7 @@ fn drawn_here(side: u32, first: u8) -> DrawnHere {
     pixels.bytes_mut()[0] = first;
     DrawnHere {
         pixels,
+        part: None,
         cpu_only: CpuOnly {
             patterns: true,
             ..CpuOnly::default()
@@ -604,6 +609,7 @@ fn what_the_cpu_drew_goes_as_images() {
             }) if is_whole(cpu_only) => BatchTile {
                 mailbox: image.mailbox(),
                 size: *size,
+                part: None,
             },
             _ => panic!("drawn there"),
         })
@@ -627,6 +633,39 @@ fn what_the_cpu_drew_goes_as_images() {
         kept.take(vec![msg]);
     }
     assert_eq!(batches.len(), 2);
+}
+
+/// A part of a tile that the CPU drew goes as one, even if it is of one color.
+#[test]
+fn what_the_cpu_drew_of_a_part_goes_whatever_it_is() {
+    let mut page = Compositor::with_images(64 * 64 * 4);
+    let part = TilePart {
+        of: Mailbox(77),
+        rect: gfx::Rect::new(0, 64, 64, 64),
+    };
+    let tile_size = Size::new(200, 128);
+    let drawn = DrawnHere {
+        part: Some(PartOfTile { part, tile_size }),
+        ..drawn_here(64, 255)
+    };
+    let mut rastered = vec![None];
+    let images = &page.viz.images;
+    page.gpu
+        .raster_pixels(Some(SINK), images, vec![(0, drawn)], &mut rastered);
+    let Some(Rastered::Pixels { size, image, .. }) = &rastered[0] else {
+        panic!("not drawn there");
+    };
+    assert_eq!(*size, tile_size);
+    let tiles = page.sent.take().into_iter().find_map(|msg| match msg {
+        GpuRasterMsg::Draw(batch) => Some(batch.tiles.to_vec()),
+        _ => None,
+    });
+    let tile = BatchTile {
+        mailbox: image.mailbox(),
+        size: tile_size,
+        part: Some(part),
+    };
+    assert_eq!(tiles, Some(vec![tile]));
 }
 
 /// If they can't be sent, the GPU process draws no more tiles.
@@ -1038,6 +1077,398 @@ impl Page {
         assert_eq!(self.to_viz.recv_timeout(TIMEOUT), Ok(ToViz::Needs(false)));
         shown
     }
+}
+
+/// A page of tiles of 512 by 128 of the GPU process's, or of the CPU's of as
+/// many, one below another and as wide as it is: two are seen, and one is near.
+struct Tall {
+    host: LayerTreeHost<()>,
+    compositor: LayerTreeHostImpl,
+    gpu: GpuRaster,
+    sent: Gpu,
+    viz: FakeGpu,
+}
+
+/// How far apart its rows start, but for the first.
+const ROW: f32 = 126.0;
+
+/// What it is to draw a tile with, and what of it: all, or where of which
+/// before.
+type Drawn = (Mailbox, Option<(gfx::Rect, Mailbox)>);
+
+impl Tall {
+    fn new(gpu_draws: bool) -> Self {
+        let (sent, viz) = (Gpu::new(), FakeGpu::default());
+        let mut gpu = GpuRaster::new(Some(sent.link()));
+        gpu.told(ON);
+        if !gpu_draws {
+            gpu.told(GpuRasterClientMsg::Off);
+        }
+        let tile_size = Size::new(512, 128);
+        let settings = LayerTreeSettings {
+            default_tile_size: 128,
+            gpu_tile_size: tile_size,
+            shared_images: viz.images.clone(),
+            ..LayerTreeSettings::default()
+        };
+        let sink = Box::new(Sink(SINK, crossbeam_channel::unbounded().0));
+        let mut host = LayerTreeHost::with_proxy(());
+        host.set_viewport_rect_and_scale(Size::new(500, 200), 1.0, LocalSurfaceId::default());
+        Self {
+            host,
+            compositor: LayerTreeHostImpl::new(settings, sink),
+            gpu,
+            sent,
+            viz,
+        }
+    }
+
+    /// It is this now, what changed of it being `changed`.
+    fn commit(&mut self, list: &Arc<DisplayItemList>, changed: Option<&[RectF]>) {
+        self.host.set_root_layer(PictureLayer {
+            bounds: SizeF::new(500.0, 370.0),
+            display_list: list.clone(),
+            invalidation: changed.map(Arc::from),
+            ..page(0.0)
+        });
+        let state = self.host.take_commit_state().unwrap();
+        self.compositor.commit(state);
+    }
+
+    /// Draws the tiles that are seen, and then the others: what the GPU process
+    /// is sent of each.
+    fn draw(&mut self) -> [Vec<Drawn>; 2] {
+        self.compositor.prepare_tiles_visible(&mut self.gpu);
+        self.compositor.activate();
+        let seen = self.drawn();
+        self.compositor.prepare_tiles(&mut self.gpu);
+        [seen, self.drawn()]
+    }
+
+    fn drawn(&self) -> Vec<Drawn> {
+        let batches = self.sent.batches();
+        let tiles = batches.iter().flat_map(|batch| batch.tiles.iter());
+        let drawn = |tile: &BatchTile| {
+            assert_eq!(tile.size.width, 500);
+            (tile.mailbox, tile.part.map(|part| (part.rect, part.of)))
+        };
+        tiles.map(drawn).collect()
+    }
+
+    /// All of it is drawn: its three tiles.
+    fn draw_whole(&mut self) -> [Mailbox; 3] {
+        let [seen, near] = self.draw();
+        let drawn: Vec<_> = seen.into_iter().chain(near).collect();
+        let drawn: [_; 3] = drawn.try_into().unwrap();
+        drawn.map(|(tile, part)| {
+            assert_eq!(part, None);
+            tile
+        })
+    }
+}
+
+/// Lines across it, and a square where it is said.
+fn lines(square: (f32, f32)) -> Arc<DisplayItemList> {
+    let mut list = DisplayItemList::new();
+    let lines = (0..37).map(|at| RectF::new(3.0, at as f32 * 10.0, 490.0, 5.0));
+    let square = RectF::new(square.0, square.1, 10.0, 10.0);
+    for rect in lines.chain([square]) {
+        list.push_op(PaintOp::DrawRect {
+            rect,
+            flags: PaintFlags::fill(Color::BLACK),
+        });
+    }
+    list.finalize();
+    Arc::new(list)
+}
+
+/// [`lines`], and `image` over them at `dst`.
+fn lines_and(image: ImageData, dst: RectF) -> Arc<DisplayItemList> {
+    let mut list = DisplayItemList::new();
+    for op in lines((20.0, 20.0)).ops() {
+        list.push_op(op.clone());
+    }
+    list.push_op(PaintOp::DrawImage {
+        image,
+        src: None,
+        dst,
+        filter: FilterQuality::Low,
+        flags: None,
+    });
+    list.finalize();
+    Arc::new(list)
+}
+
+/// Of a tile only what changed is drawn again, a texel around it as well, in steps
+/// of 64: the rest is what the tile was, which is let go of once that is sent. The
+/// words are for no more than that.
+#[test]
+fn only_what_changed_of_a_tile_is_drawn_again() {
+    let mut page = Tall::new(true);
+    page.commit(&lines((20.0, 20.0)), None);
+    let before = page.draw_whole();
+    // In the first two, over an edge of a step in the one: the second starts a
+    // texel above its first row.
+    let after = lines((190.0, 150.0));
+    let changed = [
+        RectF::new(20.0, 20.0, 10.0, 10.0),
+        RectF::new(190.0, 150.0, 10.0, 10.0),
+    ];
+    page.commit(&after, Some(&changed));
+    assert!(page.viz.destroyed().is_empty());
+    page.compositor.prepare_tiles_visible(&mut page.gpu);
+    assert_eq!(page.viz.destroyed(), before[..2]);
+    let batches = page.sent.batches();
+    let [batch] = &batches[..] else {
+        panic!("{batches:?}");
+    };
+    let rects = [
+        gfx::Rect::new(0, 0, 64, 64),
+        gfx::Rect::new(128, 0, 128, 64),
+    ];
+    let tiles = [0, 1].map(|at| (Size::new(500, 128), rects[at], before[at]));
+    let of = |tile: &BatchTile| {
+        let TilePart { of, rect } = tile.part.unwrap();
+        (tile.size, rect, of)
+    };
+    assert!(batch.tiles.iter().map(of).eq(tiles));
+
+    let whole = job(Vec::new());
+    let jobs = [0, 1].map(|at| {
+        let params = PlaybackParams {
+            content_rect: rects[at].to_f32().offset(0.0, at as f32 * ROW),
+            ..whole.params
+        };
+        RasterJob {
+            ops: raster::ops_for(&after, &params),
+            list: after.clone(),
+            params,
+            ..job(Vec::new())
+        }
+    });
+    let mut recorder = TileRecorder::new(&limits(0));
+    recorded(&mut recorder, &[&whole]);
+    let expected = recorded(&mut recorder, &[&jobs[0], &jobs[1]]);
+    assert_eq!(words(batch).len(), expected.len());
+    assert_eq!(words(batch), expected);
+
+    page.compositor.activate();
+    // Nothing is left to draw, and nothing changes what they are.
+    page.compositor.prepare_tiles(&mut page.gpu);
+    assert!(page.drawn().is_empty());
+    page.commit(&after, Some(&changed));
+    assert_eq!(page.draw(), [Vec::new(), Vec::new()], "the same list");
+}
+
+/// What changed of a tile that isn't drawn yet since it did is drawn with what
+/// changed first, over what it was before that. Till then that is held.
+#[test]
+fn what_changed_before_a_tile_is_drawn_is_drawn_at_once() {
+    let mut page = Tall::new(true);
+    page.commit(&lines((20.0, 20.0)), None);
+    let before = page.draw_whole();
+    let held = page.compositor.tile_memory();
+    let first = [100.0, 20.0].map(|x| RectF::new(x, 20.0, 10.0, 10.0));
+    page.commit(&lines((100.0, 20.0)), Some(&first));
+    let second = RectF::new(20.0, 100.0, 10.0, 10.0);
+    page.commit(&lines((200.0, 20.0)), Some(&[second]));
+    // This doesn't touch it.
+    let below = RectF::new(20.0, ROW * 2.0 + 20.0, 10.0, 10.0);
+    page.commit(&lines((300.0, 20.0)), Some(&[below]));
+    page.compositor.prepare_tiles_visible(&mut page.gpu);
+    assert_eq!(page.compositor.tiles_prepared().parts, 1);
+    page.compositor.activate();
+    let drawn = page.drawn();
+    let rect = gfx::Rect::new(0, 0, 128, 128);
+    assert!(matches!(drawn[..], [(_, Some(part))] if part == (rect, before[0])));
+    // The one that isn't seen is as it was yet.
+    assert_eq!(page.viz.destroyed(), [before[0]]);
+    assert_eq!(page.compositor.tile_memory(), held);
+
+    // Nor is it lost as another commit comes by.
+    page.commit(&lines((310.0, 20.0)), Some(&[]));
+    let [seen, near] = page.draw();
+    assert!(seen.is_empty());
+    let rect = gfx::Rect::new(0, 0, 64, 64);
+    assert!(matches!(near[..], [(_, Some(part))] if part == (rect, before[2])));
+    assert_eq!(page.viz.destroyed(), [before[0], before[2]]);
+}
+
+/// All of a tile is drawn where most of it changed, where it is of another size,
+/// and where what it was is gone.
+#[test]
+fn all_of_a_tile_is_drawn_where_little_of_it_would_stay() {
+    let changed = RectF::new(20.0, 20.0, 10.0, 10.0);
+    let is_whole = |drawn: [Vec<Drawn>; 2]| {
+        let [seen, near] = drawn;
+        assert!(near.is_empty());
+        matches!(seen[..], [(_, None)])
+    };
+    let mut page = Tall::new(true);
+    page.commit(&lines((20.0, 20.0)), None);
+    let before = page.draw_whole();
+    let most = RectF::new(20.0, 20.0, 300.0, 10.0);
+    page.commit(&lines((30.0, 20.0)), Some(&[most]));
+    assert!(!is_whole(page.draw()), "320 of 500 by a half");
+    let most = RectF::new(20.0, ROW + 20.0, 300.0, 60.0);
+    page.commit(&lines((40.0, 20.0)), Some(&[changed, most]));
+    let [seen, _] = page.draw();
+    let [(first, Some((_, was))), (_, None)] = seen[..] else {
+        panic!("{seen:?}");
+    };
+    // What isn't needed goes before they are drawn.
+    assert_eq!(page.viz.destroyed(), [before[0], before[1], was]);
+    let below = RectF::new(20.0, ROW * 2.0 + 20.0, 10.0, 10.0);
+    page.commit(&Arc::default(), Some(&[below]));
+    assert_eq!(page.draw(), [Vec::new(), Vec::new()], "of one color");
+    assert_eq!(page.viz.destroyed()[3..], [before[2]]);
+    page.commit(&lines((40.0, 20.0)), Some(&[below]));
+    let [_, near] = page.draw();
+    assert!(matches!(near[..], [(_, None)]), "nothing is under it");
+    assert!(!page.viz.destroyed().contains(&first));
+
+    page.commit(&lines((50.0, 20.0)), Some(&[changed]));
+    page.compositor.release_tile_resources();
+    page.gpu.lost_context();
+    page.sent.take();
+    let [seen, near] = page.draw();
+    assert!(seen.iter().chain(&near).all(|(_, part)| part.is_none()));
+    assert_eq!((seen.len(), near.len()), (2, 1));
+
+    page.commit(&Arc::default(), Some(&[changed]));
+    assert_eq!(page.draw(), [Vec::new(), Vec::new()], "of one color");
+    let alive = page.compositor.tile_memory().total().images;
+    assert_eq!(alive, 2, "what it was goes");
+}
+
+/// Where a tile and what it was don't both fit, all of it is drawn, once that is
+/// gone.
+#[test]
+fn a_whole_tile_is_drawn_where_there_is_no_room_for_two() {
+    let changed = [0.0, ROW].map(|y| RectF::new(20.0, y + 20.0, 10.0, 10.0));
+    for (images, wholes) in [(5, [false, false]), (4, [false, true]), (3, [true, true])] {
+        let mut page = Tall::new(true);
+        page.commit(&lines((20.0, 20.0)), None);
+        let before = page.draw_whole();
+        page.compositor.set_tile_image_limit(images);
+        page.commit(&lines((30.0, 20.0)), Some(&changed));
+        let [seen, near] = page.draw();
+        let drawn: Vec<_> = seen.iter().map(|(_, part)| part.is_none()).collect();
+        assert_eq!(drawn, wholes, "{images}");
+        assert!(near.is_empty());
+        // Those drawn whole went before the others.
+        let gone = page.viz.destroyed();
+        let first = if wholes == [false, true] {
+            before[1]
+        } else {
+            before[0]
+        };
+        assert_eq!((gone[0], gone.len()), (first, 2));
+    }
+}
+
+/// What a tile that isn't seen was goes with the first that there is no room for.
+#[test]
+fn what_a_tile_was_goes_where_there_is_no_room() {
+    let mut page = Tall::new(true);
+    page.commit(&lines((20.0, 20.0)), None);
+    let before = page.draw_whole();
+    page.compositor.set_tile_image_limit(2);
+    let below = RectF::new(20.0, ROW * 2.0 + 20.0, 10.0, 10.0);
+    page.commit(&lines((30.0, 20.0)), Some(&[below]));
+    assert_eq!(page.draw(), [Vec::new(), Vec::new()]);
+    assert_eq!(page.viz.destroyed(), [before[2]]);
+    page.compositor.set_tile_image_limit(3);
+    page.commit(&lines((40.0, 20.0)), Some(&[]));
+    let [_, near] = page.draw();
+    assert!(matches!(near[..], [(_, None)]));
+}
+
+/// The CPU draws all of its tiles, and nothing of a tile that the other drew is
+/// kept as it begins to, nor the other way about.
+#[test]
+fn the_cpu_draws_whole_tiles() {
+    let changed = RectF::new(20.0, 20.0, 10.0, 10.0);
+    let mut page = Tall::new(false);
+    page.commit(&lines((20.0, 20.0)), None);
+    assert_eq!(page.draw(), [Vec::new(), Vec::new()]);
+    let made = page.viz.made();
+    page.commit(&lines((30.0, 20.0)), Some(&[changed]));
+    page.compositor.prepare_tiles_visible(&mut page.gpu);
+    assert_eq!(page.viz.made(), made + 1);
+    assert_eq!(page.compositor.tiles_prepared().parts, 0);
+    page.gpu.told(ON);
+    page.commit(&lines((40.0, 20.0)), Some(&[changed]));
+    let before = page.draw_whole();
+    assert_eq!(page.viz.made(), made + 1);
+
+    page.commit(&lines((50.0, 20.0)), Some(&[changed]));
+    page.gpu.told(GpuRasterClientMsg::Off);
+    assert!(page.sent.take().len() == 1, "it lets go");
+    assert_eq!(page.draw(), [Vec::new(), Vec::new()]);
+    let destroyed = page.viz.destroyed();
+    assert!(before.iter().all(|tile| destroyed.contains(tile)));
+}
+
+/// For a part of a tile the images that are drawn there are decoded, not those of
+/// the rest; and what the tile was is held as they are.
+#[test]
+fn a_part_needs_no_more_than_its_own_images() {
+    let mut page = Tall::new(true);
+    page.commit(&lines((20.0, 20.0)), None);
+    let before = page.draw_whole();
+    let held = page.compositor.tile_memory();
+    let below = |x: f32| RectF::new(x, ROW * 2.0 + 20.0, 64.0, 64.0);
+    let png = large_test_png(1);
+    let mut idle = |changed: f32| {
+        let list = lines_and(png.clone(), below(400.0));
+        page.commit(&list, Some(&[below(changed)]));
+        page.compositor.prepare_tiles_visible(&mut page.gpu);
+        page.compositor.activate();
+        assert!(page.drawn().is_empty());
+        let none = HashSet::new();
+        let images = (page.compositor).prepare_prepaint_chunk_or_collect_images(
+            4,
+            Some(&none),
+            &mut page.gpu,
+        );
+        (
+            images.len(),
+            page.drawn().len(),
+            page.compositor.tile_memory(),
+        )
+    };
+    assert_eq!(idle(100.0), (0, 1, held));
+    assert_eq!(idle(400.0), (1, 0, held));
+    assert_eq!(page.viz.destroyed(), [before[2]]);
+}
+
+/// What only the CPU draws of a part is the image of that part.
+#[test]
+fn the_cpu_draws_no_more_of_a_tile_than_the_part() {
+    let mut page = Tall::new(true);
+    page.gpu.told(GpuRasterClientMsg::On {
+        image_bytes: 64 * 64 * 4,
+    });
+    page.commit(&lines((20.0, 20.0)), None);
+    let before = page.draw_whole();
+    // Larger than all that the GPU process keeps.
+    let list = lines_and(image(100, 100), RectF::new(0.0, 0.0, 100.0, 100.0));
+    let changed = RectF::new(5.0, 5.0, 40.0, 40.0);
+    page.commit(&list, Some(&[changed]));
+    page.compositor.prepare_tiles_visible(&mut page.gpu);
+    let sent = page.sent.take();
+    let [GpuRasterMsg::Images(images), GpuRasterMsg::Draw(batch)] = &sent[..] else {
+        panic!("{sent:?}");
+    };
+    let sizes: Vec<_> = images.parts.iter().map(|part| part.size).collect();
+    assert_eq!(sizes, [Size::new(64, 64)]);
+    let rect = gfx::Rect::new(0, 0, 64, 64);
+    let part = Some(TilePart {
+        of: before[0],
+        rect,
+    });
+    assert!(batch.tiles.iter().map(|tile| tile.part).eq([part]));
 }
 
 fn mailboxes(batches: &[Batch]) -> Vec<Mailbox> {

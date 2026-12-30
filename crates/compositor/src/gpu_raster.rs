@@ -29,7 +29,7 @@ use raster::{
 };
 
 use crate::SharedImages;
-use crate::layer_tree_host_impl::{DrawnHere, RasterJob, Rastered, scan};
+use crate::layer_tree_host_impl::{DrawnHere, PartOfTile, RasterJob, Rastered, scan};
 
 #[cfg(test)]
 pub(crate) mod tests;
@@ -147,6 +147,15 @@ struct RecordedTile {
     /// What of it only the CPU draws, and the images left out of it.
     cpu_only: CpuOnly,
     skipped: Vec<ImageDecodeRequest>,
+}
+
+/// A new image, a tile of which so much is drawn: all of it, or `part`.
+fn batch_tile(images: &SharedImages, drawn: Size, part: Option<PartOfTile>) -> BatchTile {
+    BatchTile {
+        mailbox: images.next_mailbox(),
+        size: part.map_or(drawn, |part| part.tile_size),
+        part: part.map(|part| part.part),
+    }
 }
 
 /// Why the GPU process isn't sent something.
@@ -296,10 +305,7 @@ impl GpuRaster {
             match self.record(sink, images, &mut recorded, &mut rastered, record) {
                 Ok(skipped) => recorded.push(RecordedTile {
                     index,
-                    tile: BatchTile {
-                        mailbox: images.next_mailbox(),
-                        size: raster::playback_size(&job.params),
-                    },
+                    tile: batch_tile(images, raster::playback_size(&job.params), job.part),
                     cpu_only: CpuOnly::default(),
                     skipped,
                 }),
@@ -340,10 +346,14 @@ impl GpuRaster {
         for (index, drawn) in drawn {
             let DrawnHere {
                 pixels,
+                part,
                 cpu_only,
                 skipped,
             } = drawn;
-            if let Some(color) = scan(pixels.bytes()) {
+            // One color of a part says nothing of the tile's.
+            if part.is_none()
+                && let Some(color) = scan(pixels.bytes())
+            {
                 rastered[index] = Some(Rastered::Solid {
                     color,
                     cpu_only,
@@ -363,10 +373,7 @@ impl GpuRaster {
             }
             recorded.push(RecordedTile {
                 index,
-                tile: BatchTile {
-                    mailbox: images.next_mailbox(),
-                    size: pixels.size(),
-                },
+                tile: batch_tile(images, pixels.size(), part),
                 cpu_only,
                 skipped,
             });
@@ -431,7 +438,7 @@ impl GpuRaster {
         for recorded in recorded.drain(..) {
             let RecordedTile {
                 index,
-                tile: BatchTile { mailbox, size },
+                tile: BatchTile { mailbox, size, .. },
                 cpu_only,
                 skipped,
             } = recorded;

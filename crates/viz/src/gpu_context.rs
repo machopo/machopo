@@ -416,10 +416,13 @@ pub(crate) const RENDER_PASS_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::
 pub(crate) const UPLOADED: wgpu::TextureUsages =
     wgpu::TextureUsages::TEXTURE_BINDING.union(wgpu::TextureUsages::COPY_DST);
 
-/// Those that a client's tiles are drawn on. Others aren't made for it too:
-/// a driver lays a texture out by what it is made for.
-pub(crate) const DRAWN_ON: wgpu::TextureUsages =
-    wgpu::TextureUsages::TEXTURE_BINDING.union(wgpu::TextureUsages::RENDER_ATTACHMENT);
+/// Those that a client's tiles are drawn on, and copied to the next from where
+/// only a part of it is drawn. Others aren't made for it too: a driver lays a
+/// texture out by what it is made for.
+pub(crate) const DRAWN_ON: wgpu::TextureUsages = wgpu::TextureUsages::TEXTURE_BINDING
+    .union(wgpu::TextureUsages::RENDER_ATTACHMENT)
+    .union(wgpu::TextureUsages::COPY_SRC)
+    .union(wgpu::TextureUsages::COPY_DST);
 
 /// How much the pool keeps: about a screen's worth of tiles twice over at
 /// a device scale factor of 2 (cc's pool keeps what its tile manager's

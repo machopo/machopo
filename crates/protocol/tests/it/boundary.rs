@@ -14,7 +14,7 @@ use protocol::bounded::{MAX_MESSAGE_WIRE_LEN, ROUTED_ENVELOPE_MAX_LEN, WireBudge
 use protocol::broadcast_channel::{BroadcastChannelEvent, BroadcastChannelHostRequest};
 use protocol::gpu_channel::{GpuInit, ToClient, ToGpu, VSyncTick};
 use protocol::gpu_raster::{
-    BatchTile, GpuRasterClientMsg, GpuRasterMsg, MAX_BATCH_TILES, MAX_IMAGES, TileBatch,
+    BatchTile, GpuRasterClientMsg, GpuRasterMsg, MAX_BATCH_TILES, MAX_IMAGES, TileBatch, TilePart,
 };
 use protocol::indexed_db::{
     BoundedIdbDatabases, BoundedIdbMetadata, BoundedIdbName, BoundedIdbOp, BoundedIdbOpResult,
@@ -467,10 +467,15 @@ fn what_a_renderers_tiles_are_drawn_with_round_trips() {
             BatchTile {
                 mailbox: Mailbox(7),
                 size: gfx::Size::new(256, 128),
+                part: None,
             },
             BatchTile {
                 mailbox: Mailbox(u64::MAX),
-                size: gfx::Size::new(1, 2),
+                size: gfx::Size::new(3, 2),
+                part: Some(TilePart {
+                    of: Mailbox(7),
+                    rect: gfx::Rect::new(2, 1, 1, 1),
+                }),
             },
         ])
         .unwrap(),

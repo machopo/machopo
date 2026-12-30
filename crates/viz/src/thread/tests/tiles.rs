@@ -4,8 +4,9 @@
 use std::collections::VecDeque;
 use std::convert::Infallible;
 
+use gfx::Rect;
 use protocol::BoundedVec;
-use protocol::gpu_raster::ImagePart;
+use protocol::gpu_raster::{ImagePart, TilePart};
 use protocol::viz::{SharedImageLimits, SinkGrant};
 
 use super::*;
@@ -34,6 +35,9 @@ enum Did {
         process: ChildProcessId,
         /// Each tile's.
         widths: Vec<u32>,
+        /// Of those a part of which is drawn, how wide what they were was, if
+        /// it was there.
+        parts: Vec<Option<u32>>,
         words: u32,
         commands: Vec<Vec<u8>>,
     },
@@ -92,18 +96,29 @@ impl DirectRenderer for Tiling {
         self.did.send(Did::Make).unwrap();
         Ok(Arc::new(()))
     }
-    fn draw_tiles(&mut self, tiles: Tiles<'_>) -> Result<Vec<SharedImageHandle>, TilesNotDrawn> {
-        let widths: Vec<u32> = tiles.sizes.iter().map(|size| size.width).collect();
+    fn draw_tiles(
+        &mut self,
+        tiles: Tiles<'_>,
+    ) -> Result<Vec<Option<SharedImageHandle>>, TilesNotDrawn> {
+        let was = |part: &PartToDraw<'_>| Some(part.of?.downcast_ref::<Tile>().unwrap().0);
+        let parts = tiles.tiles.iter().filter_map(|tile| tile.part.as_ref());
         let did = Did::Draw {
             process: tiles.process,
-            widths: widths.clone(),
+            widths: tiles.tiles.iter().map(|tile| tile.size.width).collect(),
+            parts: parts.map(was).collect(),
             words: tiles.words,
             commands: tiles.commands.iter().map(bytes_of).collect(),
         };
         self.did.send(did).unwrap();
         self.results.pop_front().unwrap_or(Ok(())).map(|()| {
-            let tile = |width| Arc::new(Tile(width, self.did.clone())) as SharedImageHandle;
-            widths.into_iter().map(tile).collect()
+            let made = |tile: &TileToDraw<'_>| {
+                if let Some(part) = &tile.part {
+                    part.of?;
+                }
+                let made = Tile(tile.size.width, self.did.clone());
+                Some(Arc::new(made) as SharedImageHandle)
+            };
+            tiles.tiles.iter().map(made).collect()
         })
     }
     fn before_tiles(&mut self, process: ChildProcessId, what: BeforeTiles) -> bool {
@@ -233,9 +248,20 @@ impl Viz {
     }
 
     fn tiles(&self, process: ChildProcessId, sink: FrameSinkId, tiles: &[(u64, u32)]) {
-        let tile = |&(mailbox, width)| BatchTile {
+        let whole = |&(mailbox, width)| (mailbox, width, None);
+        let tiles: Vec<_> = tiles.iter().map(whole).collect();
+        self.parts(process, sink, &tiles);
+    }
+
+    /// Tiles, of which some have a part drawn of what was this one before.
+    fn parts(&self, process: ChildProcessId, sink: FrameSinkId, tiles: &[(u64, u32, Option<u64>)]) {
+        let tile = |&(mailbox, width, of): &(_, _, Option<_>)| BatchTile {
             mailbox: Mailbox(mailbox),
             size: Size::new(width, 1),
+            part: of.map(|of| TilePart {
+                of: Mailbox(of),
+                rect: Rect::new(0, 0, 1, 1),
+            }),
         };
         let region = |bytes: &'static [u8]| bytes::Bytes::from_static(bytes).into();
         let batch = TileBatch {
@@ -249,9 +275,15 @@ impl Viz {
 
     /// The renderer's next is to draw such a batch.
     fn drew(&self, process: ChildProcessId, widths: &[u32]) {
+        self.drew_parts(process, widths, &[]);
+    }
+
+    /// Some of which are parts of what was this wide, if it was there.
+    fn drew_parts(&self, process: ChildProcessId, widths: &[u32], parts: &[Option<u32>]) {
         let batch = Did::Draw {
             process,
             widths: widths.to_vec(),
+            parts: parts.to_vec(),
             words: 3,
             commands: vec![vec![1; 8], vec![2; 4]],
         };
@@ -379,6 +411,63 @@ fn a_processs_tiles_are_drawn_and_are_its_images() {
     draw(&viz);
     viz.told(Told::GpuRaster(OTHER, OFF));
     viz.told_of_lost([SUBFRAME, OTHERS]);
+    viz.end();
+}
+
+/// A part of a tile is drawn of the image that it was to its own sink, however soon
+/// after that is let go of. Where that isn't there, it is no image, of which there
+/// is nothing to hear: whoever lost what it was hears of that.
+#[test]
+fn a_part_is_of_what_its_sink_had() {
+    let viz = Viz::new(true, SharedImageLimits::default(), []);
+    let destroy = |sink, mailbox| {
+        let mailbox = Mailbox(mailbox);
+        let destroy = CompositorFrameSinkMsg::DestroySharedImage { mailbox };
+        viz.send(VizMsg::FrameSink(sink, destroy));
+    };
+    viz.tiles(ONE, TAB, &[(1, 10)]);
+    viz.drew(ONE, &[10]);
+    viz.parts(ONE, TAB, &[(2, 20, Some(1)), (3, 30, None)]);
+    destroy(TAB, 1);
+    viz.drew_parts(ONE, &[20, 30], &[Some(10)]);
+    viz.did(Did::Drop(10));
+    for (sink, number, of) in [
+        // Another sink's, itself, one that comes with it, one that never was, and
+        // one that was let go of.
+        (SUBFRAME, 10, 2),
+        (TAB, 20, 21),
+        (TAB, 30, 30),
+        (TAB, 40, 77),
+        (TAB, 50, 1),
+    ] {
+        viz.parts(ONE, sink, &[(number, 40, None), (number + 1, 50, Some(of))]);
+        viz.drew_parts(ONE, &[40, 50], &[None]);
+        viz.parts(ONE, sink, &[(number + 2, 60, Some(number + 1))]);
+        viz.drew_parts(ONE, &[60], &[None]);
+        destroy(sink, number);
+        viz.did(Did::Drop(40));
+    }
+    viz.end();
+}
+
+/// A part of a tile that isn't there takes no room.
+#[test]
+fn a_part_of_what_isnt_there_gives_its_room_back() {
+    let limits = SharedImageLimits {
+        images_per_client: 1,
+        ..SharedImageLimits::default()
+    };
+    // The other's says when what came of the first is heard.
+    let results = [Ok(()), Err(TilesNotDrawn::Failed)];
+    let mut viz = Viz::new(true, limits, results);
+    viz.compile();
+    viz.parts(ONE, TAB, &[(1, 10, Some(77))]);
+    viz.drew_parts(ONE, &[10], &[None]);
+    viz.tiles(OTHER, OTHERS, &[(1, 10)]);
+    viz.drew(OTHER, &[10]);
+    viz.told_of_lost([OTHERS]);
+    viz.tiles(ONE, TAB, &[(2, 10)]);
+    viz.drew(ONE, &[10]);
     viz.end();
 }
 
