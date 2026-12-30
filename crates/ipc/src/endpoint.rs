@@ -264,7 +264,7 @@ pub struct Config {
     /// to them, so say the same here. With some, no region is longer than
     /// they are.
     pub large_regions: Option<LargeRegions>,
-    /// The most bytes that wait to be written
+    /// The most memory that what waits to be written takes
     /// ([`channel::MAX_QUEUED_BYTES`]).
     pub queue_limit: usize,
 }

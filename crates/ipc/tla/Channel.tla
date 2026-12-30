@@ -16,8 +16,8 @@
 EXTENDS Naturals
 
 CONSTANTS
-    Limit,      \* the most bytes that wait in the queue
-    Sizes,      \* the sizes a message can be
+    Limit,      \* the most memory that what waits in the queue takes
+    Sizes,      \* what a message can count for: its bytes and what keeps it
     MaxSends,   \* how many sends are tried in all
     Mutation
 
@@ -30,7 +30,7 @@ None == "none"
 Reasons == {"peer_gone", "bad_message", "queue_full", "closed"}
 
 VARIABLES
-    queued,     \* bytes waiting to be written
+    queued,     \* what the messages waiting to be written count for
     over,       \* why the channel is over, or None
     first,      \* the reason that came first (what `over` must stay)
     told,       \* how many times the IO thread was told
@@ -76,7 +76,9 @@ Send ==
             /\ UNCHANGED <<over, first>>
     /\ UNCHANGED <<told, toldReason, lateDelivery>>
 
-(* The transport takes some of what waits.                                 *)
+(* The transport takes some of what waits. A message counts for all of it  *)
+(* till it is written whole, so `queued` falls by whole messages: any fall *)
+(* is allowed here, which is more than there can be.                       *)
 Flush ==
     /\ over = None /\ queued > 0
     /\ \E n \in 1..queued : queued' = queued - n

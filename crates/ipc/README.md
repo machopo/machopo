@@ -116,7 +116,7 @@ sender.flush(); // 傳輸又有空間時
 ```
 
 - **送不等**：傳輸收得下就當場寫；收不下的（或前面已經有在等的）排進佇列，照順序。一把鎖守著訊息的編號和寫出去的順序，所以好幾條 thread 同時送時，線上的序號還是連續的、一則訊息不會被另一則插進中間。一次 `write` 只給一則訊息的位元組：Mach 訊息那種「整則或沒有」的傳輸不會拿到半則或兩則。
-- **佇列有上限**（`MAX_QUEUED_BYTES`，256 MiB，兩則最大的訊息）：等著的位元組超過它，就是對方不讀了，通道關掉（`Gone::QueueFull`），等著的連同 handle 丟掉。對方「多久沒回應」不是這一層的事。
+- **佇列有上限**（`MAX_QUEUED_BYTES`，256 MiB，約兩則最大的訊息）：算的是等著的訊息佔的記憶體，每則是它的位元組加上佇列為它留的（`waiting_len`），整則寫完才扣掉。只算位元組的話，很多則短的訊息實際佔的會是上限的好幾倍。超過就是對方不讀了，通道關掉（`Gone::QueueFull`），等著的連同 handle 丟掉。對方「多久沒回應」不是這一層的事。
 - **叫醒 IO thread 的 callback 由通道自己拿著**（`Sender::on_wake` 給它，還沒給的時候叫醒沒有作用），傳輸不用知道：佇列從空變成有東西時呼叫一次（IO thread 開始等傳輸有空間，有了就 `flush`），關掉通道時也呼叫；上面一層有事要那條 thread 做時用 `Sender::wake`。一律在放開鎖之後呼叫。
 - **收的一側**：`feed` 把到齊的訊息照順序交給 `sink`；目的地不在 `Config::destinations` 以內的、`sink` 回 `BadMessage::Rejected` 的（內容解不出來）、`core::frame` 擋下來的，都是壞訊息，通道關掉，同一批位元組裡後面的不交出去。
 - **結束只報告一次**：`feed`、`peer_gone`、`woken` 都可能回 `Some(Gone)`，整條通道只有一次、由 IO thread 拿到；理由是第一個發生的（`PeerClosed`、`BadMessage`、`QueueFull`、這一端自己的 `Closed`）。報告之後不再交出訊息，讀到一半的訊息和它的 handle 當場丟掉；`send` 從通道關掉那一刻起就回 `SendError::Gone`。

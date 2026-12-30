@@ -16,8 +16,7 @@
 use std::time::Duration;
 
 use ipc::TimeTicks;
-use ipc::core::channel::MAX_QUEUED_BYTES;
-use ipc::core::frame::HEADER_LEN;
+use ipc::core::channel::{MAX_QUEUED_BYTES, waiting_len};
 use ipc::endpoint::Config;
 use serde::{Deserialize, Serialize};
 
@@ -53,6 +52,10 @@ pub const MAX_OPEN_STREAMS: usize = 128;
 /// while has a few for each stream waiting, far from this many.
 const MAX_WAITING_FOR_RENDERER: usize = 128 * MAX_OPEN_STREAMS;
 
+/// What so many count for, were each as long as any.
+const TO_RENDERER_QUEUE_LIMIT: usize =
+    MAX_WAITING_FOR_RENDERER * waiting_len(AudioClientEvent::MAX_WIRE_LEN);
+
 /// How the browser's end of the channel is made (`browser`), and the
 /// renderer's. Samples go in the message: a piece is shorter than the smallest
 /// region there is, but for a few formats, whose pieces come seldom enough to
@@ -73,7 +76,7 @@ pub const fn config(browser: bool) -> Config {
         peer_region_limit: 0,
         large_regions: None,
         queue_limit: if browser {
-            MAX_WAITING_FOR_RENDERER * (HEADER_LEN + AudioClientEvent::MAX_WIRE_LEN)
+            TO_RENDERER_QUEUE_LIMIT
         } else {
             MAX_QUEUED_BYTES
         },

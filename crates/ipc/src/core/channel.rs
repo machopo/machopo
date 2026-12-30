@@ -11,12 +11,24 @@
 use std::collections::VecDeque;
 
 use super::control::CONTROL_DESTINATION;
-use super::frame::{BadMessage, Decoder, EncodeError, Encoder, Message};
+use super::frame::{BadMessage, Decoder, EncodeError, Encoder, HEADER_LEN, Message};
 use super::sync::{Arc, Mutex, MutexGuard, lock};
 
-/// The most bytes that wait to be written before the peer counts as not
-/// reading: two of the longest messages.
+/// The most memory that messages waiting to be written take before the peer
+/// counts as not reading: about two of the longest. Each counts for
+/// [`waiting_len`].
 pub const MAX_QUEUED_BYTES: usize = 256 << 20;
+
+/// What a message with a payload of `payload` bytes counts for while it
+/// waits: its bytes, and what the queue keeps of it beside them. A peer that
+/// doesn't read has this end keep both, and of a short message the second is
+/// more than the first. (Not its handles: only an end the peer trusts
+/// attaches any.)
+pub const fn waiting_len(payload: usize) -> usize {
+    size_of::<Pending<()>>()
+        .saturating_add(HEADER_LEN)
+        .saturating_add(payload)
+}
 
 /// A send buffer kept between messages is no larger than this: a large
 /// message's is let go.
@@ -107,7 +119,8 @@ struct Outgoing<H> {
     /// Where a message is put together, kept from one to the next.
     scratch: Vec<u8>,
     queue: VecDeque<Pending<H>>,
-    /// The bytes in `queue` not yet written.
+    /// What the messages in `queue` count for, each until it is written
+    /// whole: its memory is kept till then.
     queued: usize,
     /// Why the channel is over: the first reason there was.
     gone: Option<Gone>,
@@ -239,10 +252,9 @@ impl<T: Transport> Sender<T> {
                 return Ok(());
             }
         }
-        let rest = bytes.len().saturating_sub(written);
         let Some(queued) = outgoing
             .queued
-            .checked_add(rest)
+            .checked_add(waiting_len(payload.len()))
             .filter(|&queued| queued <= self.0.queue_limit)
         else {
             return Err(SendError::Gone(self.0.close(outgoing, Gone::QueueFull)));
@@ -282,8 +294,9 @@ impl<T: Transport> Sender<T> {
             }
             let whole = taken == left.len();
             front.written = front.written.saturating_add(taken);
-            outgoing.queued = outgoing.queued.saturating_sub(taken);
             if whole {
+                let payload = front.bytes.len().saturating_sub(HEADER_LEN);
+                outgoing.queued = outgoing.queued.saturating_sub(waiting_len(payload));
                 outgoing.queue.pop_front();
             }
         }
@@ -296,7 +309,7 @@ impl<T: Transport> Sender<T> {
         self.0.close(self.0.outgoing(), Gone::Closed);
     }
 
-    /// How many bytes wait to be written.
+    /// How much of the limit is taken by what waits to be written.
     pub fn queued(&self) -> usize {
         self.0.outgoing().queued
     }
@@ -494,7 +507,7 @@ mod tests {
 
     use super::wire::Wire;
     use super::*;
-    use crate::core::frame::{HEADER_LEN, MAX_PAYLOAD_LEN};
+    use crate::core::frame::MAX_PAYLOAD_LEN;
 
     /// A handle that says which it is, and counts itself when dropped.
     #[derive(Debug)]
@@ -594,7 +607,7 @@ mod tests {
         sender
             .send(1, b"first", vec![TestHandle(7, dropped.clone())])
             .unwrap();
-        assert_eq!(sender.queued(), 3);
+        assert_eq!(sender.queued(), waiting_len(5));
         assert_eq!(
             sender
                 .transport()
@@ -606,7 +619,7 @@ mod tests {
         sender
             .send(2, b"second", vec![TestHandle(8, dropped.clone())])
             .unwrap();
-        assert_eq!(sender.queued(), 3 + HEADER_LEN + 6);
+        assert_eq!(sender.queued(), waiting_len(5) + waiting_len(6));
         // One wake, when the queue stopped being empty.
         assert_eq!(
             sender
@@ -632,18 +645,22 @@ mod tests {
         let (sender, _receiver) = pair(0, CONFIG);
         sender.send(0, &[1; 30], Vec::new()).unwrap();
         sender.send(0, &[2; 30], Vec::new()).unwrap();
-        let all = 2 * (HEADER_LEN + 30);
-        assert_eq!(sender.queued(), all);
+        assert_eq!(sender.queued(), 2 * waiting_len(30));
         assert_eq!(sender.flush(), Flushed::Pending);
-        assert_eq!(sender.queued(), all);
+        assert_eq!(sender.queued(), 2 * waiting_len(30));
         sender.transport().with(|wire| {
-            wire.room = HEADER_LEN + 40;
+            wire.room = HEADER_LEN + 29;
             wire.per_write = 7;
         });
+        // All but the first's last byte: its memory is kept whole.
         assert_eq!(sender.flush(), Flushed::Pending);
-        assert_eq!(sender.queued(), all - (HEADER_LEN + 40));
+        assert_eq!(sender.queued(), 2 * waiting_len(30));
+        sender.transport().with(|wire| wire.room = 11);
+        assert_eq!(sender.flush(), Flushed::Pending);
+        assert_eq!(sender.queued(), waiting_len(30));
         sender.transport().with(|wire| wire.room = usize::MAX);
         assert_eq!(sender.flush(), Flushed::Empty);
+        assert_eq!(sender.queued(), 0);
         assert_eq!(
             read_back(&sender),
             [(0, vec![1; 30], vec![]), (0, vec![2; 30], vec![])]
@@ -667,7 +684,7 @@ mod tests {
             sender.transport().with(|wire| wire.written.len()),
             HEADER_LEN + 10
         );
-        assert_eq!(sender.queued(), HEADER_LEN + 20);
+        assert_eq!(sender.queued(), waiting_len(20));
     }
 
     /// More waiting than the limit: the peer isn't reading, and the
@@ -676,7 +693,7 @@ mod tests {
     #[test]
     fn a_queue_past_its_limit_closes_the_channel() {
         let dropped = Arc::new(AtomicUsize::new(0));
-        let limit = 2 * (HEADER_LEN + 10);
+        let limit = 2 * waiting_len(10);
         let (sender, mut receiver) = pair(
             0,
             Config {
@@ -709,6 +726,32 @@ mod tests {
         assert_eq!(receiver.woken(), Some(Gone::QueueFull));
         assert_eq!(receiver.woken(), None);
         assert_eq!(receiver.peer_gone(), None);
+    }
+
+    /// The limit is of the memory that what waits takes: messages of no
+    /// payload at all reach it too, long before their bytes do.
+    #[test]
+    fn short_messages_reach_the_limit_by_the_memory_they_take() {
+        let limit = 1 << 20;
+        let config = Config {
+            queue_limit: limit,
+            ..CONFIG
+        };
+        let (sender, _receiver) = pair(0, config);
+        sender.send(0, b"", Vec::new()).unwrap();
+        sender.send(0, b"seven b", Vec::new()).unwrap();
+        {
+            let outgoing = sender.0.outgoing();
+            let beside = outgoing.queue.len() * size_of::<Pending<TestHandle>>();
+            let bytes: usize = outgoing.queue.iter().map(|m| m.bytes.len()).sum();
+            assert_eq!(outgoing.queued, beside + bytes);
+        }
+        let room = limit - sender.queued();
+        let sent = (0..=room)
+            .take_while(|_| sender.send(0, b"", Vec::new()).is_ok())
+            .count();
+        assert_eq!(sent, room / waiting_len(0));
+        assert!(sent * HEADER_LEN < limit / 2, "{sent}");
     }
 
     #[test]
@@ -965,7 +1008,6 @@ mod loom_tests {
 
     use super::wire::Wire;
     use super::*;
-    use crate::core::frame::HEADER_LEN;
 
     const CONFIG: Config = Config {
         destinations: 1,
@@ -1049,7 +1091,7 @@ mod loom_tests {
     fn two_senders_and_a_full_queue() {
         loom::model(|| {
             let config = Config {
-                queue_limit: MESSAGE,
+                queue_limit: waiting_len(2),
                 ..CONFIG
             };
             let (sender, mut receiver) = channel(Wire::<()>::new(0), config);
