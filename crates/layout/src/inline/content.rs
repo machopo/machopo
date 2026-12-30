@@ -532,7 +532,10 @@ impl InlineContent {
         };
 
         // The fonts the text falls back to, before it is shaped.
-        cx.resolve_text(&text);
+        let locales = runs
+            .iter()
+            .map(|(_, style, ..)| style.font.locale.as_deref());
+        cx.resolve_text(&text, locales);
         // No number of a resolved font is held here yet.
         cx.resolved.trim();
 

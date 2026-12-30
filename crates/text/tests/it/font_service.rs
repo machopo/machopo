@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
+use gfx::HanLanguage::{self, Japanese, Korean, SimplifiedChinese, TraditionalChinese};
 use text::{
     AHEM, BaseDirection, FaceStyle, FontContext, FontDataService, FontFace, FontFamily,
     FontFamilyFaces, FontFileBytes, FontNames, LATO, ShapeContext, ShapeStyle, shape_line,
@@ -32,7 +33,7 @@ impl FontDataService for FakeService {
             .collect()
     }
 
-    fn fallback(&mut self, script: [u8; 4]) -> Vec<u32> {
+    fn fallback(&mut self, script: [u8; 4], _language: Option<HanLanguage>) -> Vec<u32> {
         self.fallbacks.get(&script).cloned().unwrap_or_default()
     }
 }
@@ -112,7 +113,7 @@ fn served_fonts_loads_families_lazily_and_bumps_generation() {
     assert_eq!(fonts.generation(), gen1);
 
     // Resolve text populates script fallback without re-fetching Lato.
-    fonts.resolve_text("Hello");
+    fonts.resolve_text("Hello", &[None]);
     assert_eq!(*file_calls.lock().unwrap(), 1);
 
     let mut shaper = ShapeContext::new();
@@ -135,9 +136,12 @@ fn served_fonts_loads_families_lazily_and_bumps_generation() {
     assert_ne!(fonts.generation(), gen1);
 }
 
-/// A service of no fonts that writes down the scripts whose fallback
-/// families it is asked for.
-struct AskedScripts(Arc<Mutex<Vec<[u8; 4]>>>);
+/// A script, and of Chinese characters whose shapes, whose fallback families
+/// were asked for.
+type Asked = ([u8; 4], Option<HanLanguage>);
+
+/// A service of no fonts that writes down what it is asked for.
+struct AskedScripts(Arc<Mutex<Vec<Asked>>>);
 
 impl FontDataService for AskedScripts {
     fn family(&mut self, _family: u32) -> Option<FontFamilyFaces> {
@@ -148,13 +152,13 @@ impl FontDataService for AskedScripts {
         files.iter().map(|_| None).collect()
     }
 
-    fn fallback(&mut self, script: [u8; 4]) -> Vec<u32> {
-        self.0.lock().unwrap().push(script);
+    fn fallback(&mut self, script: [u8; 4], language: Option<HanLanguage>) -> Vec<u32> {
+        self.0.lock().unwrap().push((script, language));
         Vec::new()
     }
 }
 
-fn asking_for_scripts() -> (FontContext, Arc<Mutex<Vec<[u8; 4]>>>) {
+fn asking_for_scripts() -> (FontContext, Arc<Mutex<Vec<Asked>>>) {
     let asked = Arc::new(Mutex::new(Vec::new()));
     let names = FontNames {
         names: Vec::new(),
@@ -174,30 +178,70 @@ fn asking_for_scripts() -> (FontContext, Arc<Mutex<Vec<[u8; 4]>>>) {
 #[test]
 fn a_text_asks_for_the_fallbacks_of_its_scripts_once() {
     let (mut fonts, asked) = asking_for_scripts();
-    let take = |asked: &Mutex<Vec<[u8; 4]>>| std::mem::take(&mut *asked.lock().unwrap());
+    let take = |asked: &Mutex<Vec<Asked>>| std::mem::take(&mut *asked.lock().unwrap());
 
     // Quotes and a dash, of no script of their own: Latin's, after Han's
     // that every text asks for.
-    fonts.resolve_text("\u{201C}\u{2014}\u{201D}");
-    assert_eq!(take(&asked), [*b"Hani", *b"Latn"]);
+    fonts.resolve_text("\u{201C}\u{2014}\u{201D}", &[None]);
+    assert_eq!(take(&asked), [(*b"Hani", None), (*b"Latn", None)]);
     // Latin with letters past ASCII, punctuation and signs: asked already.
-    fonts.resolve_text("caf\u{E9} \u{201C}\u{17F}\u{2014}\u{20AC}\u{2192}\u{201D}");
-    assert_eq!(take(&asked), [[0u8; 4]; 0]);
+    fonts.resolve_text(
+        "caf\u{E9} \u{201C}\u{17F}\u{2014}\u{20AC}\u{2192}\u{201D}",
+        &[None],
+    );
+    assert_eq!(take(&asked), []);
     // A letter of another script among them is looked at, wherever it is.
-    fonts.resolve_text("\u{201C}caf\u{E9}\u{201D} \u{3B1}");
-    assert_eq!(take(&asked), [*b"Grek"]);
-    fonts.resolve_text("\u{5D0} caf\u{E9}");
-    assert_eq!(take(&asked), [*b"Hebr"]);
-    fonts.resolve_text("\u{3B1}\u{5D0}\u{4E2D}");
-    assert_eq!(take(&asked), [[0u8; 4]; 0]);
+    fonts.resolve_text("\u{201C}caf\u{E9}\u{201D} \u{3B1}", &[None]);
+    assert_eq!(take(&asked), [(*b"Grek", None)]);
+    fonts.resolve_text("\u{5D0} caf\u{E9}", &[None]);
+    assert_eq!(take(&asked), [(*b"Hebr", None)]);
+    fonts.resolve_text("\u{3B1}\u{5D0}\u{4E2D}", &[None]);
+    assert_eq!(take(&asked), []);
 }
 
 #[test]
 fn a_text_of_another_script_alone_asks_for_no_latin() {
     let (mut fonts, asked) = asking_for_scripts();
-    fonts.resolve_text("\u{3B1}\u{3B2} \u{2014}");
-    assert_eq!(*asked.lock().unwrap(), [*b"Hani", *b"Grek"]);
+    fonts.resolve_text("\u{3B1}\u{3B2} \u{2014}", &[None]);
+    assert_eq!(*asked.lock().unwrap(), [(*b"Hani", None), (*b"Grek", None)]);
     // And one with a Latin letter past ASCII asks for Latin's.
-    fonts.resolve_text("\u{3B1}\u{E9}");
-    assert_eq!(*asked.lock().unwrap(), [*b"Hani", *b"Grek", *b"Latn"]);
+    fonts.resolve_text("\u{3B1}\u{E9}", &[None]);
+    assert_eq!(
+        *asked.lock().unwrap(),
+        [(*b"Hani", None), (*b"Grek", None), (*b"Latn", None)]
+    );
+}
+
+/// Chinese characters are asked for as the text's language writes them, as
+/// the user's does where it says nothing of them, and in Chinese where a
+/// language's font hasn't every one; once each.
+#[test]
+fn chinese_characters_are_asked_for_in_their_language() {
+    let han = |language| (*b"Hani", Some(language));
+    let (mut fonts, asked) = asking_for_scripts();
+    let take = |asked: &Mutex<Vec<Asked>>| std::mem::take(&mut *asked.lock().unwrap());
+    fonts.set_han_language(TraditionalChinese);
+
+    fonts.resolve_text("\u{76F4}", &[None]);
+    assert_eq!(take(&asked), [han(TraditionalChinese)]);
+    fonts.resolve_text("\u{76F4}", &[Some(Japanese)]);
+    assert_eq!(take(&asked), [han(Japanese)]);
+    fonts.resolve_text("\u{76F4}", &[Some(Japanese), None, Some(Korean)]);
+    assert_eq!(take(&asked), [han(Korean)]);
+    // Latin, whose punctuation may be Chinese.
+    fonts.resolve_text("a", &[Some(SimplifiedChinese)]);
+    assert_eq!(take(&asked), [han(SimplifiedChinese), (*b"Latn", None)]);
+
+    // Kana and Bopomofo are in the fonts of who writes them, and none of
+    // their own are asked for.
+    let (mut fonts, asked) = asking_for_scripts();
+    fonts.set_han_language(SimplifiedChinese);
+    fonts.resolve_text("\u{76F4}\u{3042}\u{30A2}", &[None]);
+    assert_eq!(take(&asked), [han(SimplifiedChinese), han(Japanese)]);
+    fonts.resolve_text("\u{3105}", &[None]);
+    assert_eq!(take(&asked), [han(TraditionalChinese)]);
+    let (mut fonts, asked) = asking_for_scripts();
+    fonts.set_han_language(SimplifiedChinese);
+    fonts.resolve_text("\u{3042}\u{3105}", &[Some(TraditionalChinese)]);
+    assert_eq!(take(&asked), [han(TraditionalChinese)]);
 }

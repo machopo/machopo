@@ -407,6 +407,7 @@ mod tests {
             letter_spacing: 0.0,
             word_spacing: 0.0,
             kerning: FontKerning::Auto,
+            locale: None,
         };
         let text = layout::shape_canvas_text(&mut layout::TextContext::new(true), "X", &style);
         let run = text.runs[0].clone();

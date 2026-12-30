@@ -785,6 +785,23 @@ pub(crate) fn language_override_to_css(language: Option<&str>, dest: &mut String
     }
 }
 
+// --- -webkit-locale --------------------------------------------------------
+
+/// `auto | <string>`, any string (Blink's).
+pub(crate) fn parse_locale<'i>(input: &mut Parser<'i, '_>) -> ParseResult<'i, Option<Arc<str>>> {
+    if input.try_parse(|i| i.expect_ident_matching("auto")).is_ok() {
+        return Ok(None);
+    }
+    Ok(Some(input.expect_string()?.as_ref().into()))
+}
+
+pub(crate) fn locale_to_css(locale: Option<&str>, dest: &mut String) {
+    match locale {
+        None => dest.push_str("auto"),
+        Some(locale) => cssparser::serialize_string(locale, dest).expect("writing to a String"),
+    }
+}
+
 // --- font-synthesis --------------------------------------------------------
 
 /// `auto | none`, as whether it is `auto`.
@@ -1060,6 +1077,7 @@ pub(crate) fn font_reset_value(id: LonghandId) -> Option<Value> {
         LonghandId::FontVariantEmoji => Value::FontVariantEmoji(FontVariantEmoji::Normal),
         LonghandId::FontSizeAdjust => Value::FontSizeAdjust(FontSizeAdjust::None),
         LonghandId::FontLanguageOverride => Value::FontLanguageOverride(None),
+        LonghandId::WebkitLocale => Value::WebkitLocale(None),
         LonghandId::FontKerning => Value::FontKerning(FontKerning::Auto),
         LonghandId::FontOpticalSizing => Value::FontOpticalSizing(true),
         LonghandId::FontFeatureSettings => Value::FontFeatureSettings(Arc::new([])),

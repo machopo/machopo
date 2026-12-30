@@ -131,14 +131,20 @@ fn resolve_each(text: &str) -> Vec<FontiqueScript> {
 
         if is_neutral(script) {
             // Check Script_Extensions: if the character has extensions and
-            // does NOT include the current script, wait or pick its first
-            // concrete extension when no current script exists.
+            // does NOT include the current script, wait or pick a concrete
+            // extension when no current script exists: Han if it is one. An
+            // ideographic full stop is Bopomofo's as well, which would come
+            // first, and is in its fonts then; Chrome's is in Han's.
             let exts = scx.get_script_extensions_val(ch);
             if let Some(cur) = current {
                 if exts.contains(&cur) || exts.iter().all(is_neutral) {
                     resolved[idx] = Some(cur);
-                } else if let Some(first_concrete) = exts.iter().find(|&s| !is_neutral(s)) {
-                    script = first_concrete;
+                } else if let Some(concrete) = exts
+                    .contains(&IcuScript::Han)
+                    .then_some(IcuScript::Han)
+                    .or_else(|| exts.iter().find(|&s| !is_neutral(s)))
+                {
+                    script = concrete;
                     current = Some(script);
                     resolved[idx] = Some(script);
                 } else {
@@ -199,6 +205,21 @@ mod tests {
         let scripts = resolve_scripts("a(\u{03B1})");
         let greek = FontiqueScript::from_bytes(*b"Grek");
         assert_eq!(scripts, [LATIN, LATIN, greek, LATIN]);
+    }
+
+    #[test]
+    fn punctuation_written_among_han_is_han_after_another_script() {
+        let han = FontiqueScript::from_bytes(*b"Hani");
+        assert_eq!(resolve_scripts("a\u{3002}"), [LATIN, han]);
+        // It goes with kana, Bopomofo and Hangul it follows.
+        for (letter, script) in [
+            ('\u{3042}', b"Hira"),
+            ('\u{3105}', b"Bopo"),
+            ('\u{AC00}', b"Hang"),
+        ] {
+            let script = FontiqueScript::from_bytes(*script);
+            assert_eq!(resolve_scripts(&format!("{letter}\u{3002}")), [script; 2]);
+        }
     }
 
     #[test]

@@ -9,6 +9,7 @@
 mod analysis;
 mod font_service;
 mod fonts;
+mod han_fonts;
 mod line;
 mod shape_cache;
 mod shape_fonts;

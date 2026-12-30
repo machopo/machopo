@@ -28,7 +28,7 @@ pub fn shape_canvas_text(cx: &mut TextContext, text: &str, style: &CanvasTextSty
 
 fn shape_space_metrics(cx: &mut TextContext, style: &CanvasTextStyle) -> gfx::FontMetrics {
     let fams = &style.font.family;
-    cx.resolve_text(" ");
+    cx.resolve_text(" ", [style.locale.as_deref()]);
     // Measuring the baseline strut space must not trigger web font downloads
     // for code points absent from the caller's actual canvas text.
     let prior_pending = cx.take_pending_web_fonts();
@@ -53,7 +53,7 @@ fn shape(cx: &mut TextContext, text: &str, style: &CanvasTextStyle) -> (Vec<Glyp
         return (Vec::new(), 0.0);
     }
     let fams = &style.font.family;
-    cx.resolve_text(text);
+    cx.resolve_text(text, [style.locale.as_deref()]);
     let (fonts, shaper) = cx.contexts();
     let family_ids = fonts.resolve_family_stack(fams);
     let mut features = Vec::new();
@@ -70,7 +70,7 @@ fn shape(cx: &mut TextContext, text: &str, style: &CanvasTextStyle) -> (Vec<Glyp
 }
 
 fn canvas_shape_style<'a>(
-    style: &CanvasTextStyle,
+    style: &'a CanvasTextStyle,
     family_ids: &'a [text::FamilyId],
     features: &'a [text::FontFeature],
 ) -> ShapeStyle<'a> {
@@ -83,7 +83,7 @@ fn canvas_shape_style<'a>(
         font_style: to_text_style(font.style),
         features,
         variations: &[],
-        language: None,
+        language: style.locale.as_deref(),
         letter_spacing: style.letter_spacing,
         word_spacing: style.word_spacing,
     }
@@ -109,6 +109,7 @@ mod tests {
             letter_spacing: 0.0,
             word_spacing: 0.0,
             kerning: FontKerning::Auto,
+            locale: None,
         }
     }
 

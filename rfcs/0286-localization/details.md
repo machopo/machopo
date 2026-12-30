@@ -224,7 +224,32 @@ Fluent 的文件自己寫的比較（和 ICU MessageFormat 1 比，2019 年）�
 - **問的先後會改變答案**：`zh-CN` 是漢字的預設，和「沒說」共用一格快取。先問「沒說」再問 `zh-CN`，得到的是 JhengHei；反過來，「沒說」得到的是 YaHei。原本打算讓介面第一件事就問，做的時候發現排任何一段字（英文也是）都會先替漢字問一次「沒說」。改用 `zh-SG` 問簡體中文：答案一樣是 YaHei（2026-12-30，Windows 11），不和「沒說」共用。
 - 系統是日文時「沒說」大概就會得到日文的字型，但是 `--lang` 和系統不同時一定要說。macOS 和 Linux 沒有問過，要在那兩個平台上各看一次。
 
-**網頁的漢字**（2026-12-30，同一台，「直骨。」不指定字型）：machopo 不管 `lang` 寫什麼，都是繁體的寫法。Chrome 照 `lang`；沒有寫時照告訴網頁的語言：`--lang=ja` 和寫了 `lang=ja` 的截圖一模一樣，`zh-CN`、`zh-TW` 也是，`en-US` 用簡體。這是原本就有的差別，不在這份裡，記在 `docs/limitations.md`。
+**網頁的漢字，改之前**（2026-12-30，同一台，「直骨。」不指定字型）：machopo 不管 `lang` 寫什麼，都是繁體的寫法。Chrome 照 `lang`；沒有寫時照告訴網頁的語言：`--lang=ja` 和寫了 `lang=ja` 的截圖一模一樣，`zh-CN`、`zh-TW` 也是，`en-US` 用簡體。
+
+**Chrome 159 照語言選哪個字型**（2026-12-31，同一台，用 CDP 的 `CSS.getPlatformFontsForNode` 問）：
+
+| 字 | 元素的語言說了 | 沒有說 |
+| --- | --- | --- |
+| 漢字、「。」、全形的拉丁字母 | 那一種的字型；接在拉丁字母或韓文字母後面也一樣 | 告訴網頁的語言裡第一個說了的，都沒有時是簡體 |
+| 假名 | 那一種的字型 | 日文的 |
+| 注音 | 那一種的字型 | 繁體的 |
+| 韓文字母、泰文 | 自己的字型，不看語言 | 同左 |
+
+哪些標籤說了是哪一種（大小寫、`_` 都可以）：
+
+| | 標籤 |
+| --- | --- |
+| 日文 | `ja`、`ja-US`、`ja-CN`、`ja-Latn-JP`、`zh-Jpan`、`en-JP`、`en-Jpan`、`en-Hira`、`en-US-JP`、`en-x-jp` |
+| 韓文 | `ko`、`ko-KP`、`en-KR`、`en-Kore`、`en-Hang` |
+| 簡體 | `zh`、`zh-CN`、`zh-SG`、`zh-Hans`、`zh-Hans-HK`、`zh-US`、`zh-JP`、`zh-x-tw`、`wuu`、`gan`、`yue-Hans`、`en-u-nu-hans` |
+| 繁體 | `zh-TW`、`zh-HK`、`zh-MO`、`zh-Hant`、`zh-Hant-CN`、`ja-Hant`、`yue`、`yue-CN`、`hak`、`nan`、`lzh`、`en-TW`、`en-HK`、`zh-Latn-TW` |
+| 沒有說 | `ja-Latn`、`ko-Latn`、`zh-Latn`、`zh-Bopo`、`en-CN`、`en-SG`、`en-KP`、`en-Hani`、`vi`、`x-ja`、`jp`、`cn` |
+
+- **`en-JP`、`en-KR`、`en-TW`、`en-HK` 排在使用者的語言後面**：瀏覽器的語言是 `ja` 時，`lang=en-TW` 的漢字是日文的寫法；是 `en-US` 時才是繁體。
+- **`lang` 是會繼承的 `-webkit-locale`**：值是 `auto` 或一個字串，照寫的留著；CSS 可以設，贏過屬性；`lang=""` 是 `auto`；`font` 不會重設它；`getComputedStyle` 列得出來。SVG 的元素也有，MathML 的沒有。有 namespace 的 `xml:lang` 也算，還贏過 `lang`；machopo 沒有做。
+- **一種語言的字型不一定有全部的漢字**：20,902 個基本漢字，微軟雅黑體和正黑體都有，Yu Gothic UI 有 12,709 個，Malgun Gothic 有 7,476 個。所以日文和韓文的後面還要接一個中文的。
+- **`serif` 這些也照語言**：`lang=ja` 的 `serif` 是 Noto Serif JP、`sans-serif` 是 Noto Sans JP、`monospace` 是 BIZ UDGothic；`zh-CN` 是宋體、微軟雅黑體、新宋體；`ko` 都是 Malgun Gothic。`system-ui` 不照。
+- **「。」接在拉丁字母後面**：UAX #24 把它算成注音（它可以是好幾種 script 的，照字母排第一個是注音），machopo 因此用了注音的字型。改成能當漢字的就當漢字，和 Chrome 的結果一樣。
 
 ## machopo.org
 

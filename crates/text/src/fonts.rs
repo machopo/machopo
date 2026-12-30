@@ -5,9 +5,10 @@ use std::sync::Arc;
 
 use fontique::{
     Attributes, Blob, Collection, CollectionOptions, FallbackKey, FamilyId, FontInfo,
-    FontInfoOverride, GenericFamily as FontiqueGenericFamily, Language, Query, QueryFamily,
-    QueryFont, QueryStatus, Script, SourceCache, SourceKind, Synthesis,
+    FontInfoOverride, GenericFamily as FontiqueGenericFamily, Query, QueryFamily, QueryFont,
+    QueryStatus, Script, SourceCache, SourceKind, Synthesis,
 };
+use gfx::HanLanguage;
 use icu_properties::CodePointSetData;
 use icu_properties::props::DefaultIgnorableCodePoint;
 use read_fonts::types::Tag;
@@ -22,6 +23,7 @@ use crate::font_service::{
     FONT_UNIQUE_NAME_MAX_BYTES, FontDataService, FontNames, ServedFonts, extract_unique_font_names,
     fold,
 };
+use crate::han;
 
 /// Built-in test fonts, shared across tests that need deterministic layout.
 pub static AHEM: &[u8] = include_bytes!("../../../resources/test_fonts/Ahem.ttf");
@@ -248,6 +250,12 @@ pub struct FontContext {
     /// Lazy OpenType full/PostScript name cache used for `local()` when no
     /// browser `FontDataService` is attached.
     local_unique_cache: Option<LocalUniqueCache>,
+    /// Whose Chinese characters text is drawn in that is in no language of its
+    /// own; `None`: the system's language's.
+    han_language: Option<HanLanguage>,
+    /// The scripts, and the languages text of them is in, whose fallback
+    /// families are in `collection` (`han::list_key`) as of `generation`.
+    fallback_lists: FxHashSet<(Script, Option<HanLanguage>)>,
     /// Incremented whenever fonts or generic mappings change so shaping caches
     /// invalidate automatically.
     generation: u64,
@@ -296,6 +304,8 @@ impl FontContext {
             document_fonts: None,
             pending_web_fonts: Vec::new(),
             local_unique_cache: None,
+            han_language: None,
+            fallback_lists: FxHashSet::default(),
             generation: 0,
             metrics: KeptMetrics::default(),
             glyph_ink: crate::GlyphInk::default(),
@@ -331,6 +341,8 @@ impl FontContext {
             document_fonts: None,
             pending_web_fonts: Vec::new(),
             local_unique_cache: None,
+            han_language: None,
+            fallback_lists: FxHashSet::default(),
             generation: 0,
             metrics: KeptMetrics::default(),
             glyph_ink: crate::GlyphInk::default(),
@@ -355,6 +367,16 @@ impl FontContext {
     /// next shape call.
     pub fn bump_generation(&mut self) {
         self.generation = self.generation.wrapping_add(1);
+        self.fallback_lists.clear();
+    }
+
+    /// Chinese characters of text whose `lang` doesn't say whose they are are
+    /// drawn as `language` writes them from now on: the first of the languages
+    /// the user reads that does (Blink's `LayoutLocale::LocaleForHan`).
+    pub fn set_han_language(&mut self, language: HanLanguage) {
+        if self.han_language.replace(language) != Some(language) {
+            self.bump_generation();
+        }
     }
 
     /// Registers `blob` into the collection, leaving out fonts without a
@@ -388,24 +410,10 @@ impl FontContext {
         self.bump_generation();
     }
 
-    /// The system's font for Chinese characters as `language` (a BCP 47 tag)
-    /// writes them: the same character is drawn differently in Chinese,
-    /// Japanese and Korean. `None`: the system has none, or the language isn't
-    /// written with them.
-    pub fn system_han_font(&mut self, language: &str) -> Option<FamilyId> {
-        let han = Script::from_bytes(*b"Hani");
-        let language = Language::parse(language).ok()?;
-        let mut key = FallbackKey::new(han, Some(&language));
-        if !key.is_tracked() {
-            return None;
-        }
-        if key.is_default() {
-            // `zh-CN` is what text in no language is taken for, whose font is
-            // the system's language's once any text was shaped. Singapore
-            // writes the same characters, and has a place of its own.
-            let singapore = Language::parse("zh-SG").ok()?;
-            key = FallbackKey::new(han, Some(&singapore));
-        }
+    /// The system's font for Chinese characters as `language` writes them.
+    /// `None`: it has none.
+    pub fn system_han_font(&mut self, language: HanLanguage) -> Option<FamilyId> {
+        let key = han::fallback_key(Some(language));
         self.collection.fallback_families(key).next()
     }
 
@@ -612,15 +620,41 @@ impl FontContext {
     }
 
     /// Prepares script fallback families from `FontDataService` before
-    /// shaping `text`.
-    pub fn resolve_text(&mut self, text: &str) {
+    /// shaping `text`, in styles whose `lang` says `languages`
+    /// ([`HanLanguage::of`]).
+    pub fn resolve_text(&mut self, text: &str, languages: &[Option<HanLanguage>]) {
         if let Some(served) = &mut self.served {
             let before = served.loaded_counts();
-            served.prepare_text(&mut self.collection, text);
+            served.prepare_text(&mut self.collection, text, languages, self.han_language);
             if served.loaded_counts() != before {
                 self.bump_generation();
             }
         }
+    }
+
+    /// Makes the list of families a selector falls back to for text of
+    /// `script` in `language`, of the ones the collection has for the script
+    /// and for Chinese characters.
+    pub(crate) fn prepare_fallbacks(&mut self, script: Script, language: Option<HanLanguage>) {
+        if !self.fallback_lists.insert((script, language)) {
+            return;
+        }
+        let of_script =
+            (!han::is_written_among_han(script)).then(|| FallbackKey::new(script, None));
+        let of_han = han::languages(script, language, self.han_language);
+        let mut families: SmallVec<[FamilyId; 4]> = SmallVec::new();
+        for key in of_script
+            .into_iter()
+            .chain(of_han.into_iter().map(han::fallback_key))
+        {
+            for family in self.collection.fallback_families(key) {
+                if !families.contains(&family) {
+                    families.push(family);
+                }
+            }
+        }
+        self.collection
+            .set_fallbacks(han::list_key(script, language), families.into_iter());
     }
 
     /// Returns the registered name of `id`, if present in this collection.
@@ -821,7 +855,8 @@ impl FontContext {
         std::mem::take(&mut self.metrics.read)
     }
 
-    /// Starts a font selector query over this context's collection.
+    /// Starts a font selector query over this context's collection. It falls
+    /// back to what [`Self::prepare_fallbacks`] was called for before.
     pub(crate) fn selector(&mut self) -> FontSelector<'_> {
         FontSelector::new(
             self.collection.query(&mut self.source_cache),
@@ -1052,7 +1087,8 @@ pub(crate) struct FontSelector<'a> {
     families: Vec<FamilyId>,
     is_emoji: bool,
     attrs: Attributes,
-    script: Script,
+    /// The list it falls back to; `None` before it is told of any text.
+    fallbacks: Option<FallbackKey>,
     /// Cached first font with a charmap and usable `unitsPerEm` for the
     /// current query settings. `None` means uncomputed; `Some(None)` means
     /// the query yields no usable font.
@@ -1067,15 +1103,10 @@ pub(crate) struct FontSelector<'a> {
 
 impl<'a> FontSelector<'a> {
     pub(crate) fn new(
-        mut query: Query<'a>,
+        query: Query<'a>,
         document_fonts: Option<&'a DocumentFontSet>,
         pending_web_fonts: &'a mut Vec<u64>,
     ) -> Self {
-        // A new query has no script to fall back for: the one a selector
-        // starts with is set as any it is given later is, or a text that
-        // starts in it would have none of its fallback fonts.
-        let script = Script::from_bytes(*b"Latn");
-        query.set_fallbacks(FallbackKey::new(script, None));
         Self {
             query,
             document_fonts,
@@ -1085,7 +1116,7 @@ impl<'a> FontSelector<'a> {
             families: Vec::new(),
             is_emoji: false,
             attrs: Attributes::default(),
-            script,
+            fallbacks: None,
             first_font: None,
             last_resort: LastResort::Unresolved,
             fast_path_hits: 0,
@@ -1093,11 +1124,13 @@ impl<'a> FontSelector<'a> {
         }
     }
 
-    /// Configures the fallback script for the upcoming segment.
-    pub(crate) fn set_script(&mut self, script: Script) {
-        if self.script != script {
-            self.script = script;
-            self.query.set_fallbacks(FallbackKey::new(script, None));
+    /// Configures the script and the language the upcoming segment's fallback
+    /// fonts are for ([`FontContext::prepare_fallbacks`]).
+    pub(crate) fn set_script(&mut self, script: Script, language: Option<HanLanguage>) {
+        let key = han::list_key(script, language);
+        if self.fallbacks != Some(key) {
+            self.fallbacks = Some(key);
+            self.query.set_fallbacks(key);
             self.first_font = None;
         }
     }

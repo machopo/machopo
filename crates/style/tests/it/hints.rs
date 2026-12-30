@@ -459,3 +459,78 @@ fn aspect_ratio_presentational_hints() {
         AspectRatio::AutoAndRatio(16.0, 9.0)
     );
 }
+
+/// `lang` says the language of the text below it, whose fonts Chinese
+/// characters are in: HTML's and SVG's elements', `""` that no one says; a
+/// rule wins. The document's own is the root's.
+#[test]
+fn lang_is_the_language_text_is_in() {
+    let mut page = Page::new(
+        "<!doctype html><html id=html><style>.k { -webkit-locale: \"ko\" }</style>\
+         <body id=body><p id=ja lang=ja><b id=in></b><i id=none lang=''><u id=innone></u></i>\
+         <b id=odd lang=' No_Language '></b></p><td id=td></td>\
+         <table><tr><td id=cell lang=zh-TW></table><p id=rule class=k lang=ja></p>\
+         <x-y id=custom lang=yue></x-y><bdi id=bdi lang=he dir=rtl></bdi>\
+         <svg lang=zh-CN><g id=g><text id=text lang=ja></text></g><rect id=rect width=9 /></svg>\
+         <math id=math lang=ja></math><p id=xml xml:lang=ja></p>",
+    );
+    let locale =
+        |page: &mut Page, id: &str| page.style(id).font.locale.as_deref().map(str::to_owned);
+    for (id, want) in [
+        ("html", None),
+        ("ja", Some("ja")),
+        ("in", Some("ja")),
+        ("none", None),
+        ("innone", None),
+        ("odd", Some(" No_Language ")),
+        ("cell", Some("zh-TW")),
+        ("rule", Some("ko")),
+        ("custom", Some("yue")),
+        ("bdi", Some("he")),
+        ("g", Some("zh-CN")),
+        ("text", Some("ja")),
+        ("rect", Some("zh-CN")),
+        // As Chrome.
+        ("math", None),
+        ("xml", None),
+    ] {
+        assert_eq!(locale(&mut page, id).as_deref(), want, "{id}");
+    }
+
+    // As it changes, and goes.
+    page.with("ja", |cx, p| cx.set_attribute(p, "lang", "ko"));
+    page.with("g", |cx, g| cx.set_attribute(g, "lang", "zh-HK"));
+    page.recalc();
+    assert_eq!(locale(&mut page, "in").as_deref(), Some("ko"));
+    assert_eq!(locale(&mut page, "innone"), None);
+    assert_eq!(locale(&mut page, "g").as_deref(), Some("zh-HK"));
+    page.with("ja", |cx, p| cx.remove_attribute(p, "lang"));
+    page.recalc();
+    assert_eq!(locale(&mut page, "in"), None);
+
+    // The document's (its response's, or a `<meta>`'s): what no one else
+    // says.
+    page.change(|cx, document| cx.set_content_language(document, Some("ja")));
+    for (id, want) in [
+        ("html", Some("ja")),
+        ("in", Some("ja")),
+        ("none", None),
+        ("cell", Some("zh-TW")),
+        ("math", Some("ja")),
+    ] {
+        assert_eq!(locale(&mut page, id).as_deref(), want, "{id}");
+    }
+    page.change(|cx, document| cx.set_content_language(document, None));
+    assert_eq!(locale(&mut page, "html"), None);
+}
+
+/// A shadow tree's elements inherit their host's, a slotted one its slot's.
+#[test]
+fn a_shadow_tree_is_in_its_hosts_language() {
+    let mut page = Page::with_shadows(
+        "<!doctype html><div id=host lang=ja><b id=slotted></b></div>",
+        &[("host", "<i id=in></i><p lang=ko><slot></slot></p>")],
+    );
+    assert_eq!(page.style("in").font.locale.as_deref(), Some("ja"));
+    assert_eq!(page.style("slotted").font.locale.as_deref(), Some("ko"));
+}

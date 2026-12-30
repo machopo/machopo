@@ -258,3 +258,44 @@ fn the_font_longhands_inherit() {
     assert!(!font.synthesis_weight && !font.synthesis_style && !font.synthesis_small_caps);
     assert!(!font.optical_sizing);
 }
+
+/// `-webkit-locale`: `auto` or any string, as written; inherited, and not
+/// the `font` shorthand's to reset.
+#[test]
+fn webkit_locale() {
+    let written = [
+        ("auto", "auto"),
+        ("AUTO", "auto"),
+        ("'ja'", "\"ja\""),
+        ("\"zh-Hant-TW\"", "\"zh-Hant-TW\""),
+        ("\"no language\"", "\"no language\""),
+        ("\"\"", "\"\""),
+        ("\"a\\\"b\"", "\"a\\\"b\""),
+    ];
+    assert_read_back("-webkit-locale", &written);
+    assert_computed("-webkit-locale", &written);
+    assert_invalid("-webkit-locale", &["ja", "none", "\"ja\" \"en\"", "1", ""]);
+    let locale = |rule: &str| {
+        let style = style_of(&format!(
+            "<style>div {{ -webkit-locale: \"ja\" }} #t {{ {rule} }}</style>\
+             <div><span id=t></span></div>"
+        ));
+        style.font.locale.as_deref().map(str::to_owned)
+    };
+    assert_eq!(locale("").as_deref(), Some("ja"));
+    assert_eq!(locale("font: 12px serif").as_deref(), Some("ja"));
+    assert_eq!(locale("font: menu").as_deref(), Some("ja"));
+    assert_eq!(locale("-webkit-locale: initial"), None);
+    assert_eq!(locale("-webkit-locale: auto"), None);
+
+    // A list item's marker has its item's, or its own.
+    let mut page = crate::Page::new(
+        "<style>.k::marker { -webkit-locale: \"ko\" }</style>\
+         <ul><li id=item lang=ja></li><li id=own class=k lang=ja></li></ul>",
+    );
+    for (id, want) in [("item", "ja"), ("own", "ko")] {
+        let pseudo = page.pseudo(id).expect("a marker");
+        let marker = pseudo.get(computed_style::PseudoId::Marker).unwrap();
+        assert_eq!(marker.font.locale.as_deref(), Some(want), "{id}");
+    }
+}

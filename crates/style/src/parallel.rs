@@ -1634,7 +1634,11 @@ fn push_node_record<'gc>(
             });
             let has_editing = info.seen_editing && has_any_attr;
             let has_dir = info.seen_dir && (has_any_attr || local == names::local::BDI);
-            if run_html || has_editing || has_dir {
+            let has_lang = has_any_attr
+                && cx
+                    .attribute_value_by_id(element, names::local::LANG)
+                    .is_some();
+            if run_html || has_editing || has_dir || has_lang {
                 needs_html_hints = true;
                 node_flags |= NODE_NEEDS_HINTS;
                 if has_editing

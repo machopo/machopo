@@ -17,6 +17,7 @@ pub mod document_fonts;
 pub mod font_families;
 pub mod font_service;
 pub mod fonts;
+mod han;
 pub mod ink;
 pub mod line;
 pub mod shape;

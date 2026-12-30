@@ -169,6 +169,7 @@ pub(crate) fn value_to_css(value: &Value, dest: &mut String) {
         Value::FontLanguageOverride(v) => {
             crate::font_features::language_override_to_css(v.as_deref(), dest)
         }
+        Value::WebkitLocale(v) => crate::font_features::locale_to_css(v.as_deref(), dest),
         Value::FontKerning(v) => keyword(dest, crate::font_features::kerning_name(*v)),
         Value::FontOpticalSizing(v) => keyword(dest, crate::font_features::auto_or_none(*v)),
         Value::FontFeatureSettings(v) => crate::font_features::feature_settings_to_css(v, dest),

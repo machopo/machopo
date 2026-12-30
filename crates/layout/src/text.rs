@@ -10,6 +10,7 @@ use crate::inline::{TextSource, TextStyles};
 use computed_style::{ComputedStyle, FontDescription};
 use gfx::FontData;
 use rustc_hash::{FxHashMap, FxHasher};
+use smallvec::SmallVec;
 use std::hash::{Hash, Hasher};
 use std::sync::{Arc, OnceLock};
 use text::{
@@ -74,11 +75,35 @@ impl TextContext {
         self.fonts.take_family_names()
     }
 
-    /// `text` is about to be shaped: the fonts have what it falls back to.
+    /// Chinese characters of text whose `lang` doesn't say whose they are are
+    /// drawn as `language` writes them ([`FontContext::set_han_language`]).
+    pub fn set_han_language(&mut self, language: gfx::HanLanguage) {
+        self.fonts.set_han_language(language);
+    }
+
+    /// `text` is about to be shaped, in fonts of `locales` (each
+    /// [`FontDescription::locale`]): the fonts have what it falls back to.
     /// Only the browser's fonts need it: a collection of the system's own
     /// asks the system as it shapes.
-    pub(crate) fn resolve_text(&mut self, text: &str) {
-        self.fonts.resolve_text(text);
+    pub(crate) fn resolve_text<'a>(
+        &mut self,
+        text: &str,
+        locales: impl IntoIterator<Item = Option<&'a str>>,
+    ) {
+        let mut languages: SmallVec<[Option<gfx::HanLanguage>; 2]> = SmallVec::new();
+        // Text is in one language, or in runs of a few.
+        let mut last = None;
+        for locale in locales {
+            if last == Some(locale) {
+                continue;
+            }
+            last = Some(locale);
+            let language = locale.and_then(gfx::HanLanguage::of);
+            if !languages.contains(&language) {
+                languages.push(language);
+            }
+        }
+        self.fonts.resolve_text(text, &languages);
     }
 
     /// The number of `description`'s font among the resolved ones.
@@ -343,6 +368,8 @@ pub(crate) struct OwnedFont {
     font_style: text::FontStyle,
     features: Vec<FontFeature>,
     variations: Vec<gfx::FontVariation>,
+    /// The language its text is in ([`FontDescription::locale`]).
+    locale: Option<Arc<str>>,
     /// The metrics of its first available font (CSS Fonts 4), which a
     /// line's strut and an inline box are measured with: `None` when none
     /// of its families has a font.
@@ -373,6 +400,7 @@ impl OwnedFont {
             font_style,
             features: crate::font_features::features(font),
             variations,
+            locale: font.locale.clone(),
             metrics,
         }
     }
@@ -386,7 +414,7 @@ impl OwnedFont {
             font_style: self.font_style,
             features: &self.features,
             variations: &self.variations,
-            language: None,
+            language: self.locale.as_deref(),
             letter_spacing,
             word_spacing,
         }
@@ -761,7 +789,8 @@ pub(crate) fn shape_svg_runs(
     text: &str,
     spans: &[(std::ops::Range<usize>, &ComputedStyle)],
 ) -> Arc<ShapedText> {
-    cx.resolve_text(text);
+    let locales = spans.iter().map(|(_, style)| style.font.locale.as_deref());
+    cx.resolve_text(text, locales);
     let fonts: Vec<u32> = spans
         .iter()
         .map(|(_, style)| cx.font(&style.font))
@@ -814,7 +843,7 @@ pub(crate) fn shape_single(
     text: &str,
     style: &ComputedStyle,
 ) -> Arc<ShapedText> {
-    cx.resolve_text(text);
+    cx.resolve_text(text, [style.font.locale.as_deref()]);
     let font = cx.font(&style.font);
     let (letter_spacing, word_spacing) = spacing_of(style);
     let shape_style = cx

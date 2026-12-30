@@ -1202,7 +1202,11 @@ mod tests {
             fn family(&mut self, _family: u32) -> Option<FontFamilyFaces> {
                 None
             }
-            fn fallback(&mut self, _script: [u8; 4]) -> Vec<u32> {
+            fn fallback(
+                &mut self,
+                _script: [u8; 4],
+                _language: Option<gfx::HanLanguage>,
+            ) -> Vec<u32> {
                 Vec::new()
             }
             fn files(&mut self, _files: &[u32]) -> Vec<Option<FontFileBytes>> {

@@ -231,6 +231,7 @@ fn a_canvass_text_is_in_its_families() {
             letter_spacing: 0.0,
             word_spacing: 0.0,
             kerning: FontKerning::Auto,
+            locale: None,
         };
         layout::shape_canvas_text(&mut text, "XX", &style).width
     };

@@ -907,7 +907,7 @@ fn a_font_familys_first_use() {
     // The first family Thai text falls back to, as the browser has it: the
     // renderer asks for it as the text's fallback, then knows it by name.
     let thai_family = system
-        .fallback(*b"Thai")
+        .fallback(*b"Thai", None)
         .first()
         .and_then(|&family| system.family(family))
         .map(|family| family.name);

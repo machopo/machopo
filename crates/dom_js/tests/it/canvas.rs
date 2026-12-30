@@ -334,6 +334,8 @@ fn a_size_change_resets_the_context() {
 struct Drawing {
     document: dom::NodeId,
     flushes: Vec<(dom::NodeId, canvas::CanvasFlush)>,
+    /// The language of each text it laid out.
+    locales: Vec<Option<String>>,
 }
 
 impl dom_api::FrameLayout for Drawing {
@@ -358,12 +360,16 @@ impl dom_api::FrameLayout for Drawing {
     fn window_screen_rect(&self) -> Option<gfx::RectF> {
         None
     }
+    /// Of an element with a `lang`, one in that language.
     fn computed_style<'gc>(
         &self,
-        _: &dom::Cx<'_, 'gc>,
-        _: dom::NodeRef<'gc>,
+        cx: &dom::Cx<'_, 'gc>,
+        element: dom::NodeRef<'gc>,
     ) -> Option<std::sync::Arc<computed_style::ComputedStyle>> {
-        None
+        let lang = cx.attribute_value(element, "lang")?;
+        let mut style = computed_style::ComputedStyle::initial();
+        style.font_mut().locale = Some((&*lang.borrow().to_str()).into());
+        Some(style.into())
     }
     fn element_at(&mut self, _: gfx::PointF) -> Option<dom::NodeId> {
         None
@@ -417,6 +423,8 @@ impl dom_api::FrameLayout for Drawing {
         style: &computed_style::CanvasTextStyle,
         ink: bool,
     ) -> Option<gfx::ShapedText> {
+        self.locales
+            .push(style.locale.as_deref().map(str::to_owned));
         let count = text.chars().count();
         let width = 10.0 * count as f32;
         let font = gfx::FontData {
@@ -482,6 +490,7 @@ fn with_drawing(page: &mut Page) {
     page.engine.set_layout(Box::new(Drawing {
         document,
         flushes: Vec::new(),
+        locales: Vec::new(),
     }));
 }
 
@@ -500,6 +509,7 @@ fn too_much_recorded_is_drawn_at_once() {
     page.engine.set_layout(Box::new(Drawing {
         document,
         flushes: Vec::new(),
+        locales: Vec::new(),
     }));
     page.run(
         "for (let i = 0; i < 10001; i++) ctx.fillRect(0, 0, 1, 1);
@@ -1942,6 +1952,34 @@ fn offscreen_canvas_basics_prototypes_and_get_context() {
          true / true / true / true / \
          true / true / true / true / true / true / true / true / true / \
          TypeError / TypeError / TypeError / TypeError"
+    );
+}
+
+/// Text on a canvas is in its element's language as it is now, whenever its
+/// `font` was set; in none on an `OffscreenCanvas`.
+#[test]
+fn canvas_text_is_in_its_elements_language() {
+    let mut page = Page::new();
+    with_drawing(&mut page);
+    page.run(
+        "ctx.font = '20px serif';
+         ctx.fillText('a', 0, 0);
+         ctx.canvas.setAttribute('lang', 'ja');
+         ctx.fillText('a', 0, 0);
+         ctx.canvas.setAttribute('lang', 'zh-TW');
+         ctx.measureText('a');
+         new OffscreenCanvas(1, 1).getContext('2d').fillText('a', 0, 0);",
+    );
+    let (_, layout) = page.engine.dom_and_layout();
+    let drawing = layout
+        .expect("the layout")
+        .as_any_mut()
+        .downcast_mut::<Drawing>()
+        .expect("the tests' layout");
+    let locales = drawing.locales.iter().map(Option::as_deref);
+    assert_eq!(
+        locales.collect::<Vec<_>>(),
+        [None, Some("ja"), Some("zh-TW"), None]
     );
 }
 

@@ -4931,6 +4931,7 @@ impl Frame {
             letter_spacing: 0.0,
             word_spacing: 0.0,
             kerning: computed_style::FontKerning::Auto,
+            locale: None,
         };
         Some(
             self.shared

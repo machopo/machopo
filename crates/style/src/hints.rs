@@ -630,6 +630,7 @@ impl SvgHintTable {
                 "transform" => (SvgHint::Transform, TAG_TRANSFORM, 0),
                 "gradientTransform" => (SvgHint::Transform, TAG_GRADIENT, 0),
                 "patternTransform" => (SvgHint::Transform, TAG_PATTERN, 0),
+                "lang" => (SvgHint::Language, 0, 0),
                 "fill" => (SvgHint::Property, 0, TAG_ANIMATION),
                 "cx" | "cy" => (SvgHint::Property, TAG_CX_CY, 0),
                 "r" => (SvgHint::Property, TAG_CIRCLE, 0),
@@ -765,7 +766,10 @@ pub(crate) fn flat_html_declarations(
     let run_html =
         kind.is_some_and(|k| attr_count > 0 || matches!(k, HintElement::Td | HintElement::Th));
     let has_dir = seen_dir && (attr_count > 0 || local == names::local::BDI);
-    if !run_html && !editable_wrap && !has_dir {
+    let lang = attrs
+        .iter()
+        .find(|attr| attr.ns == names::NONE && attr.local == names::local::LANG);
+    if !run_html && !editable_wrap && !has_dir && lang.is_none() {
         return None;
     }
     let mut hints = match kind {
@@ -787,6 +791,9 @@ pub(crate) fn flat_html_declarations(
     }
     if has_dir {
         flat_dir_declarations(attrs, local, is_dir_auto, directionality, &mut hints);
+    }
+    if let Some(lang) = lang {
+        hints.push(style_resolver::language_declaration(lang.value));
     }
     if hints.is_empty() {
         return None;
@@ -961,6 +968,7 @@ pub(crate) fn flat_svg_declarations(
                     });
                 }
             }
+            SvgHint::Language => out.push(style_resolver::language_declaration(text)),
             SvgHint::Property => {
                 if let Some(declaration) = style_resolver::try_fast_svg_property(spec.name, text) {
                     out.push(declaration);
@@ -1018,7 +1026,10 @@ pub(crate) fn declarations<'gc>(
             let kind = hint_element_local(local);
             let seen_editing = cx.has_seen_content_editable();
             let seen_dir = cx.has_seen_dir();
-            if kind.is_none() && !seen_editing && !seen_dir {
+            // Looked for before the attributes are counted: that writes out a
+            // `style` script has changed.
+            let lang = cx.attribute_value_by_id(element, names::local::LANG);
+            if kind.is_none() && !seen_editing && !seen_dir && lang.is_none() {
                 return None;
             }
             let attr_count = cx.attribute_count(element);
@@ -1026,7 +1037,7 @@ pub(crate) fn declarations<'gc>(
                 .is_some_and(|k| attr_count > 0 || matches!(k, HintElement::Td | HintElement::Th));
             let has_editing = seen_editing && attr_count > 0;
             let has_dir = seen_dir && (attr_count > 0 || local == names::local::BDI);
-            if !run_html && !has_editing && !has_dir {
+            if !run_html && !has_editing && !has_dir && lang.is_none() {
                 return None;
             }
             let mut hints = match kind {
@@ -1051,6 +1062,11 @@ pub(crate) fn declarations<'gc>(
             }
             if has_dir {
                 dir_declarations(cx, element, local, &mut hints);
+            }
+            if let Some(lang) = lang {
+                hints.push(style_resolver::language_declaration(
+                    &lang.borrow().to_str(),
+                ));
             }
             if hints.is_empty() {
                 return None;
@@ -1233,6 +1249,7 @@ fn svg_declarations<'gc>(
                     });
                 }
             }
+            SvgHint::Language => out.push(style_resolver::language_declaration(&text)),
             SvgHint::Property => {
                 if let Some(declaration) = style_resolver::try_fast_svg_property(spec.name, &text) {
                     out.push(declaration);

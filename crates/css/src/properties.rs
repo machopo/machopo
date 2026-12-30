@@ -195,6 +195,8 @@ pub enum LonghandId {
     FontVariantEmoji,
     FontSizeAdjust,
     FontLanguageOverride,
+    /// `lang`'s, as a property (Blink's): what fonts and shaping go by.
+    WebkitLocale,
     FontKerning,
     FontOpticalSizing,
     FontFeatureSettings,
@@ -559,7 +561,7 @@ impl LonghandId {
     }
 
     /// Every longhand, in declaration order.
-    pub const ALL: [Self; 274] = [
+    pub const ALL: [Self; 275] = [
         Display,
         BoxSizing,
         Position,
@@ -701,6 +703,7 @@ impl LonghandId {
         FontVariantEmoji,
         FontSizeAdjust,
         FontLanguageOverride,
+        WebkitLocale,
         FontKerning,
         FontOpticalSizing,
         FontFeatureSettings,
@@ -1002,6 +1005,7 @@ impl LonghandId {
             "font-variant-emoji" => FontVariantEmoji,
             "font-size-adjust" => FontSizeAdjust,
             "font-language-override" => FontLanguageOverride,
+            "-webkit-locale" => WebkitLocale,
             "font-kerning" => FontKerning,
             "font-optical-sizing" => FontOpticalSizing,
             "font-feature-settings" => FontFeatureSettings,
@@ -1284,6 +1288,7 @@ impl LonghandId {
             FontVariantEmoji => "font-variant-emoji",
             FontSizeAdjust => "font-size-adjust",
             FontLanguageOverride => "font-language-override",
+            WebkitLocale => "-webkit-locale",
             FontKerning => "font-kerning",
             FontOpticalSizing => "font-optical-sizing",
             FontFeatureSettings => "font-feature-settings",
@@ -1694,6 +1699,7 @@ impl LonghandId {
                 | FontVariantEmoji
                 | FontSizeAdjust
                 | FontLanguageOverride
+                | WebkitLocale
                 | FontKerning
                 | FontOpticalSizing
                 | FontFeatureSettings
@@ -1805,6 +1811,7 @@ impl LonghandId {
                 | FontVariantEmoji
                 | FontSizeAdjust
                 | FontLanguageOverride
+                | WebkitLocale
                 | FontKerning
                 | FontOpticalSizing
                 | FontFeatureSettings
@@ -2239,6 +2246,7 @@ impl LonghandId {
             FontLanguageOverride => {
                 Value::FontLanguageOverride(crate::font_features::parse_language_override(input)?)
             }
+            WebkitLocale => Value::WebkitLocale(crate::font_features::parse_locale(input)?),
             FontKerning => Value::FontKerning(crate::font_features::parse_kerning(input)?),
             FontOpticalSizing => {
                 Value::FontOpticalSizing(crate::font_features::parse_optical_sizing(input)?)
@@ -3600,6 +3608,8 @@ pub enum Value {
     FontSizeAdjust(computed_style::FontSizeAdjust),
     /// `None` is `normal`.
     FontLanguageOverride(Option<Arc<str>>),
+    /// `-webkit-locale`; `None` is `auto`.
+    WebkitLocale(Option<Arc<str>>),
     FontKerning(computed_style::FontKerning),
     /// `auto`.
     FontOpticalSizing(bool),
@@ -3831,6 +3841,7 @@ impl Value {
             | Self::FontVariantEmoji(_)
             | Self::FontSizeAdjust(_)
             | Self::FontLanguageOverride(_)
+            | Self::WebkitLocale(_)
             | Self::FontKerning(_)
             | Self::FontOpticalSizing(_)
             | Self::FontFeatureSettings(_)
@@ -6123,6 +6134,7 @@ pub fn apply(
         (FontLanguageOverride, Value::FontLanguageOverride(v)) => {
             set_font!(style, language_override, v)
         }
+        (WebkitLocale, Value::WebkitLocale(v)) => set_font!(style, locale, v),
         (FontKerning, Value::FontKerning(v)) => set_font!(style, kerning, v),
         (FontOpticalSizing, Value::FontOpticalSizing(v)) => set_font!(style, optical_sizing, v),
         (FontFeatureSettings, Value::FontFeatureSettings(v)) => set_font!(
@@ -6698,6 +6710,7 @@ fn copy(id: LonghandId, from: &ComputedStyle, to: &mut ComputedStyle) {
         FontLanguageOverride => {
             set_font!(to, language_override, from.font.language_override.clone())
         }
+        WebkitLocale => set_font!(to, locale, from.font.locale.clone()),
         FontKerning => set_font!(to, kerning, from.font.kerning),
         FontOpticalSizing => set_font!(to, optical_sizing, from.font.optical_sizing),
         FontFeatureSettings => {

@@ -9,7 +9,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use computed_style::{CanvasFont, CanvasTextStyle, Direction, FontFamily, FontKerning};
-use gfx::FontData;
+use gfx::{FontData, HanLanguage};
 use layout::{
     BoxFragment, FaceStyle, FontDataService, FontFace, FontFamilyFaces, FontFileBytes, FontNames,
     SvgNode, SvgNodeKind, SystemFontManager, TextContext, shape_canvas_text,
@@ -21,6 +21,7 @@ use crate::page::{Page, VIEWPORT};
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Asked {
     Family(u32),
+    /// A script's, or Chinese characters' as a language writes them.
     Fallback(String),
     Files(Vec<u32>),
 }
@@ -39,11 +40,13 @@ impl FontDataService for Direct {
         self.fonts.family(family)
     }
 
-    fn fallback(&mut self, script: [u8; 4]) -> Vec<u32> {
-        self.log.borrow_mut().push(Asked::Fallback(
-            String::from_utf8_lossy(&script).into_owned(),
-        ));
-        self.fonts.fallback(script)
+    fn fallback(&mut self, script: [u8; 4], language: Option<HanLanguage>) -> Vec<u32> {
+        let mut asked = String::from_utf8_lossy(&script).into_owned();
+        if let Some(language) = language {
+            asked.push_str(&format!(" {language:?}"));
+        }
+        self.log.borrow_mut().push(Asked::Fallback(asked));
+        self.fonts.fallback(script, language)
     }
 
     fn files(&mut self, files: &[u32]) -> Vec<Option<FontFileBytes>> {
@@ -209,6 +212,7 @@ fn canvas_style(family: FontFamily) -> CanvasTextStyle {
         letter_spacing: 0.0,
         word_spacing: 0.0,
         kerning: FontKerning::Auto,
+        locale: None,
     }
 }
 
@@ -311,7 +315,8 @@ fn a_texts_scripts_are_asked_for_before_it_is_shaped() {
         ("a αβγ", &["Hani", "Latn", "Grek"]),
         ("שלום и мир", &["Hani", "Hebr", "Cyrl"]),
         ("中文", &["Hani"]),
-        ("かな", &["Hani", "Hira"]),
+        // In a Japanese font, whoever reads it, and a Chinese one after it.
+        ("かな", &["Hani", "Hani Japanese", "Hani SimplifiedChinese"]),
     ] {
         // In a block's lines.
         let (cx, log, _) = served_test_fonts();
@@ -335,6 +340,70 @@ fn a_texts_scripts_are_asked_for_before_it_is_shaped() {
     }
 }
 
+/// Text in Chinese characters is in the font of the language its element
+/// is in, the user's where no `lang` says: in a block, in SVG and on a
+/// canvas. (Of the test fonts only Ahem has any.)
+#[test]
+fn chinese_characters_are_in_the_font_of_the_elements_language() {
+    let served_with = |user: HanLanguage| {
+        let generics: Vec<(&str, &str)> =
+            GENERICS.iter().map(|&generic| (generic, "Lato")).collect();
+        let fonts = SystemFontManager::for_testing(&[test_fonts()], &generics)
+            .with_han_fonts_for_testing(&[
+                (HanLanguage::Japanese, "Ahem"),
+                (HanLanguage::SimplifiedChinese, "Lato"),
+                (HanLanguage::TraditionalChinese, "Lato"),
+            ]);
+        let (mut cx, log, _) = served(fonts);
+        cx.set_han_language(user);
+        (cx, log)
+    };
+    // Lato has none: its glyph for what it hasn't.
+    let missing = |run: &Run| run.glyphs == [0];
+    let drawn = |html: &str, user: HanLanguage| {
+        let (runs, _) = laid_out(html, served_with(user).0);
+        runs.iter().map(|run| !missing(run)).collect::<Vec<_>>()
+    };
+    let html = "<style>*{font:20px Lato}</style><p lang=ja>水</p><p>水</p><p lang=zh-TW>水</p>\
+         <div lang=ja><p>水</p><p lang=''>水</p></div>\
+         <svg><text y=20 lang=ja>水</text><text y=20>水</text></svg>";
+    let user = HanLanguage::TraditionalChinese;
+    assert_eq!(
+        drawn(html, user),
+        [true, false, false, true, false, true, false]
+    );
+    assert_eq!(
+        drawn(html, HanLanguage::Japanese),
+        [true, true, false, true, true, true, true]
+    );
+
+    // Two on a line, asked for with it.
+    let line = "<p style='font:20px Lato'>水<b lang=ja>水</b>水</p>";
+    assert_eq!(drawn(line, user), [false, true, false]);
+
+    let on_canvas = |cx: &mut TextContext, locale: Option<&str>| {
+        let style = CanvasTextStyle {
+            locale: locale.map(Arc::from),
+            ..canvas_style(FontFamily::Named("Lato".into()))
+        };
+        let shaped = shape_canvas_text(cx, "水", &style);
+        assert_eq!(shaped.runs.len(), 1);
+        shaped.runs[0].glyphs != [0]
+    };
+    let (mut cx, log) = served_with(user);
+    assert!(!on_canvas(&mut cx, None));
+    assert!(on_canvas(&mut cx, Some("ja")));
+    assert!(!on_canvas(&mut cx, Some("zh-CN")));
+    // Each language's asked for once, with the first text in it.
+    assert!(on_canvas(&mut cx, Some("ja-JP")));
+    let asked: Vec<Asked> = log.borrow().clone();
+    let of = |name: &str| Asked::Fallback(format!("Hani {name}"));
+    for name in ["TraditionalChinese", "Japanese", "SimplifiedChinese"] {
+        let times = asked.iter().filter(|asked| **asked == of(name)).count();
+        assert_eq!(times, 1, "{name}: {asked:?}");
+    }
+}
+
 /// A browser of names and families made up for the test: every face's
 /// file is Ahem.
 struct MadeUp {
@@ -350,7 +419,7 @@ impl FontDataService for MadeUp {
         self.families.get(usize::try_from(family).ok()?).cloned()
     }
 
-    fn fallback(&mut self, _: [u8; 4]) -> Vec<u32> {
+    fn fallback(&mut self, _: [u8; 4], _: Option<gfx::HanLanguage>) -> Vec<u32> {
         Vec::new()
     }
 
@@ -481,7 +550,7 @@ impl FontDataService for Mixed {
         })
     }
 
-    fn fallback(&mut self, _: [u8; 4]) -> Vec<u32> {
+    fn fallback(&mut self, _: [u8; 4], _: Option<gfx::HanLanguage>) -> Vec<u32> {
         Vec::new()
     }
 
@@ -543,7 +612,7 @@ impl FontDataService for Collections {
         })
     }
 
-    fn fallback(&mut self, _: [u8; 4]) -> Vec<u32> {
+    fn fallback(&mut self, _: [u8; 4], _: Option<gfx::HanLanguage>) -> Vec<u32> {
         Vec::new()
     }
 

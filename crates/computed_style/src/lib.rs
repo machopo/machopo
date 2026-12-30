@@ -2331,6 +2331,8 @@ pub struct CanvasTextStyle {
     pub letter_spacing: f32,
     pub word_spacing: f32,
     pub kerning: FontKerning,
+    /// The canvas element's `-webkit-locale` ([`FontDescription::locale`]).
+    pub locale: Option<Arc<str>>,
 }
 
 /// A canvas's font as its 2D context computes it from `font` (Blink's
@@ -4084,6 +4086,10 @@ pub struct FontDescription {
     pub size_adjust: FontSizeAdjust,
     /// `font-language-override`: `None` is `normal`.
     pub language_override: Option<Arc<str>>,
+    /// `-webkit-locale`, which `lang` sets: the language text is written in, a
+    /// BCP 47 tag as it is given (Blink's `FontDescription::Locale`). `None` is
+    /// `auto`: it isn't said.
+    pub locale: Option<Arc<str>>,
     /// `font-synthesis-weight`, `-style` and `-small-caps`: whether a bold,
     /// an italic or small caps may be synthesized (`auto`).
     pub synthesis_weight: bool,
@@ -4606,6 +4612,7 @@ impl ComputedStyle {
                 optical_sizing: true,
                 size_adjust: FontSizeAdjust::None,
                 language_override: None,
+                locale: None,
                 synthesis_weight: true,
                 synthesis_style: true,
                 synthesis_small_caps: true,

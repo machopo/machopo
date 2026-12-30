@@ -499,6 +499,7 @@ const CASES: &[Case] = &[
         from: At::Committed,
         sends: |_| RendererHostMsg::GetFontFallback {
             script: *b"1234",
+            language: None,
             request_id: 1,
         },
         comes: Comes::Refused(BadMessageReason::FontRequest),

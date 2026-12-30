@@ -5475,8 +5475,12 @@ impl IoThreadHost {
             RendererHostMsg::GetFontFamily { family, request_id } => {
                 self.ask_fonts(request_id, FontRequest::Family { family });
             }
-            RendererHostMsg::GetFontFallback { script, request_id } => {
-                self.ask_fonts(request_id, FontRequest::Fallback { script });
+            RendererHostMsg::GetFontFallback {
+                script,
+                language,
+                request_id,
+            } => {
+                self.ask_fonts(request_id, FontRequest::Fallback { script, language });
             }
             RendererHostMsg::GetFontFiles { files, request_id } => {
                 self.ask_fonts(request_id, FontRequest::Files { files });
@@ -11843,6 +11847,7 @@ pub(crate) mod tests {
             renderer,
             RendererHostMsg::GetFontFallback {
                 script: *b"Latn",
+                language: None,
                 request_id: 3,
             },
         );
@@ -11944,10 +11949,28 @@ pub(crate) mod tests {
             renderer,
             RendererHostMsg::GetFontFallback {
                 script: *b"La1n",
+                language: None,
                 request_id: 7,
             },
         );
         refused(7);
+        // Chinese characters alone are of a language.
+        for (script, request_id) in [(*b"Hani", 12), (*b"Latn", 13)] {
+            ask(
+                &mut host,
+                renderer,
+                RendererHostMsg::GetFontFallback {
+                    script,
+                    language: Some(gfx::HanLanguage::Japanese),
+                    request_id,
+                },
+            );
+        }
+        assert!(matches!(
+            reply(renderer, 12),
+            RendererMsg::FontFallback { .. }
+        ));
+        refused(13);
         ask(
             &mut host,
             renderer,

@@ -12,12 +12,15 @@ use fontique::{
     Blob, Collection, CollectionOptions, FallbackKey, FamilyId, FontInfoOverride, FontStyle,
     FontWeight, FontWidth, GenericFamily, Script, SourceCache, SourceKind,
 };
+use gfx::HanLanguage;
 use read_fonts::types::NameId;
 use read_fonts::{FileRef, FontRef, TableProvider};
 use rustc_hash::{FxHashMap, FxHashSet};
+use smallvec::SmallVec;
 
 use crate::font_families::FamilyLookup;
 use crate::fonts::{SystemFonts, font_has_usable_em};
+use crate::han;
 
 /// What a renderer is given of the system's fonts at the start: each name
 /// a family goes by and its family number, and the families each generic
@@ -76,8 +79,10 @@ pub trait FontDataService {
     /// The faces of family `family`; none if it has none any more, or
     /// there is no answer.
     fn family(&mut self, family: u32) -> Option<FontFamilyFaces>;
-    /// The families text of `script` (an ISO 15924 tag) falls back to.
-    fn fallback(&mut self, script: [u8; 4]) -> Vec<u32>;
+    /// The families text of `script` (an ISO 15924 tag) falls back to. Of
+    /// Chinese characters alone, `language` is whose shapes they are wanted in,
+    /// or else the system's language's.
+    fn fallback(&mut self, script: [u8; 4], language: Option<HanLanguage>) -> Vec<u32>;
     /// The bytes of each of `files` (at most [`FONT_FILES_PER_CALL`]), in
     /// order: none for one that couldn't be opened.
     fn files(&mut self, files: &[u32]) -> Vec<Option<FontFileBytes>>;
@@ -131,6 +136,17 @@ impl SystemFontManager {
             }
         }
         Self::with_parts(collection, SourceCache::default())
+    }
+
+    /// As though the system's font for Chinese characters in each of `fonts`'
+    /// languages were the family named with it, for tests.
+    pub fn with_han_fonts_for_testing(mut self, fonts: &[(HanLanguage, &str)]) -> Self {
+        for &(language, name) in fonts {
+            let family = self.collection.family_id(name);
+            self.collection
+                .set_fallbacks(han::fallback_key(Some(language)), family.into_iter());
+        }
+        self
     }
 
     fn with_parts(mut collection: Collection, source_cache: SourceCache) -> Self {
@@ -224,9 +240,14 @@ impl SystemFontManager {
         Some(number)
     }
 
-    /// The families text of `script` falls back to.
-    pub fn fallback(&mut self, script: [u8; 4]) -> Vec<u32> {
-        let key = FallbackKey::new(Script::from_bytes(script), None);
+    /// The families text of `script` falls back to
+    /// ([`FontDataService::fallback`]).
+    pub fn fallback(&mut self, script: [u8; 4], language: Option<HanLanguage>) -> Vec<u32> {
+        let key = if script == HAN {
+            han::fallback_key(language)
+        } else {
+            FallbackKey::new(Script::from_bytes(script), None)
+        };
         self.collection
             .fallback_families(key)
             .filter_map(|id| self.numbers.get(&id).copied())
@@ -304,15 +325,16 @@ pub struct ServedFonts {
     /// The font collections registered: each family of its faces, and the
     /// faces' indices.
     collections: FxHashMap<u32, Vec<(FamilyId, Vec<u32>)>>,
-    /// The scripts whose fallback has been set.
-    scripts: FxHashSet<[u8; 4]>,
+    /// The scripts whose fallback has been set; of Chinese characters, for
+    /// each language as [`FontDataService::fallback`] is asked for them.
+    scripts: FxHashSet<([u8; 4], Option<HanLanguage>)>,
     /// Cached `local()` lookups by case-folded full or PostScript name.
     unique_cache: FxHashMap<String, Option<(Blob<u8>, u32)>>,
 }
 
 /// Latin, which text of no script of its own is shaped as.
 const LATIN: [u8; 4] = *b"Latn";
-/// Han, whose fallback is added to every script's.
+/// Chinese characters, whose fallback is added to every script's.
 const HAN: [u8; 4] = *b"Hani";
 
 impl ServedFonts {
@@ -456,74 +478,81 @@ impl ServedFonts {
         ours
     }
 
-    /// Before `text` is shaped: loads the fallback families for every script
-    /// present in `text` (plus Han, and Latin if `text` has no script of its
-    /// own) so the collection can serve fallback queries synchronously.
-    pub fn prepare_text(&mut self, collection: &mut Collection, text: &str) {
-        let mut new: Vec<[u8; 4]> = Vec::new();
-        if !self.scripts.contains(&HAN) {
-            new.push(HAN);
-        }
+    /// Before `text` is shaped in styles whose `lang` says `languages`, for a
+    /// user who reads `user` (`han::languages`): loads the fallback families of
+    /// every script in `text`, Latin's if it has none of its own, and those of
+    /// Chinese characters, so the collection can serve fallback queries
+    /// synchronously.
+    pub fn prepare_text(
+        &mut self,
+        collection: &mut Collection,
+        text: &str,
+        languages: &[Option<HanLanguage>],
+        user: Option<HanLanguage>,
+    ) {
+        let mut new: SmallVec<[([u8; 4], Option<HanLanguage>); 4]> = SmallVec::new();
+        let scripts = &self.scripts;
+        let mut want = |script: [u8; 4], language: Option<HanLanguage>| {
+            if !scripts.contains(&(script, language)) && !new.contains(&(script, language)) {
+                new.push((script, language));
+            }
+        };
+        let han_languages = |script: Script| {
+            let each = move |&language| han::languages(script, language, user);
+            languages.iter().flat_map(each)
+        };
+        han_languages(Script::from_bytes(HAN)).for_each(|language| want(HAN, language));
         let mut any_script = false;
         // A text of Latin and of what takes the script around it (most are:
         // letters with quotes and dashes) asks for Latin's alone, whether a
         // letter of its own or none makes it so, without a script looked up
         // for each of its characters.
-        if text.is_ascii() || text.chars().all(crate::analysis::script::stays_latin) {
-            any_script = true;
-            if !self.scripts.contains(&LATIN) {
-                new.push(LATIN);
-            }
-        } else {
-            let scripts = icu_properties::CodePointMapData::<icu_properties::props::Script>::new();
-            let names = icu_properties::PropertyNamesShort::<icu_properties::props::Script>::new();
+        if !text.is_ascii() && !text.chars().all(crate::analysis::script::stays_latin) {
+            use icu_properties::props::Script as IcuScript;
+            let scripts = icu_properties::CodePointMapData::<IcuScript>::new();
+            let names = icu_properties::PropertyNamesShort::<IcuScript>::new();
+            // The last character's: most are of the script of the one before.
+            let mut last = IcuScript::Common;
             for ch in text.chars() {
-                if ch.is_ascii() {
-                    if ch.is_ascii_alphabetic() {
-                        any_script = true;
-                        if !self.scripts.contains(&LATIN) && !new.contains(&LATIN) {
-                            new.push(LATIN);
-                        }
-                    }
-                    continue;
-                }
                 let script = scripts.get(ch);
-                if matches!(
-                    script,
-                    icu_properties::props::Script::Common
-                        | icu_properties::props::Script::Inherited
-                        | icu_properties::props::Script::Unknown
-                ) {
+                if script == last
+                    || matches!(
+                        script,
+                        IcuScript::Common | IcuScript::Inherited | IcuScript::Unknown
+                    )
+                {
                     continue;
                 }
+                last = script;
                 any_script = true;
-                let Some(tag) = names
-                    .get(script)
-                    .and_then(|name| Script::parse(name).ok())
-                    .map(Script::to_bytes)
+                let Some(script) = names.get(script).and_then(|name| Script::parse(name).ok())
                 else {
                     continue;
                 };
-                if !self.scripts.contains(&tag) && !new.contains(&tag) {
-                    new.push(tag);
+                if han::is_written_among_han(script) {
+                    han_languages(script).for_each(|language| want(HAN, language));
+                } else {
+                    want(script.to_bytes(), None);
                 }
             }
         }
-        if !any_script && !self.scripts.contains(&LATIN) && !new.contains(&LATIN) {
-            new.push(LATIN);
+        if !any_script {
+            want(LATIN, None);
         }
-        for script in new {
-            self.scripts.insert(script);
-            let families = self.service.fallback(script);
+        for (script, language) in new {
+            self.scripts.insert((script, language));
+            let families = self.service.fallback(script, language);
             let ours: Vec<FamilyId> = families
                 .into_iter()
                 .filter_map(|family| self.family(collection, family))
                 .collect();
             if !ours.is_empty() {
-                collection.set_fallbacks(
-                    FallbackKey::new(Script::from_bytes(script), None),
-                    ours.into_iter(),
-                );
+                let key = if script == HAN {
+                    han::fallback_key(language)
+                } else {
+                    FallbackKey::new(Script::from_bytes(script), None)
+                };
+                collection.set_fallbacks(key, ours.into_iter());
             }
         }
     }

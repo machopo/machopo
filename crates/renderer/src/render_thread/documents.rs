@@ -9194,7 +9194,7 @@ mod tests {
             scheduler,
         };
         assert!(fonts.family(0).is_none());
-        assert!(fonts.fallback(*b"Latn").is_empty());
+        assert!(fonts.fallback(*b"Latn", None).is_empty());
         assert!(fonts.files(&[0]).iter().all(Option::is_none));
         assert!(fonts.unique_name("Ahem").is_none());
     }

@@ -837,6 +837,7 @@ fn font_layout_equal(
         optical_sizing,
         size_adjust,
         language_override,
+        locale,
         synthesis_weight,
         synthesis_style,
         synthesis_small_caps,
@@ -862,6 +863,7 @@ fn font_layout_equal(
         && *optical_sizing == new.optical_sizing
         && *size_adjust == new.size_adjust
         && *language_override == new.language_override
+        && *locale == new.locale
         && *synthesis_weight == new.synthesis_weight
         && *synthesis_style == new.synthesis_style
         && *synthesis_small_caps == new.synthesis_small_caps

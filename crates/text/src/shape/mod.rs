@@ -67,7 +67,8 @@ pub struct ShapeStyle<'a> {
     pub font_style: FontStyle,
     pub features: &'a [FontFeature],
     pub variations: &'a [gfx::FontVariation],
-    /// Optional BCP-47 language tag (e.g. `"en"`, `"ja"`, `"ar"`).
+    /// Optional BCP-47 language tag (e.g. `"en"`, `"ja"`, `"ar"`): the shapes a
+    /// font has for the language, and whose fonts Chinese characters are in.
     pub language: Option<&'a str>,
     /// Unscaled CSS `letter-spacing` in px.
     pub letter_spacing: f32,
@@ -89,6 +90,11 @@ impl<'a> ShapeStyle<'a> {
             letter_spacing: 0.0,
             word_spacing: 0.0,
         }
+    }
+
+    /// Whose Chinese characters its language says are meant.
+    fn han_language(&self) -> Option<gfx::HanLanguage> {
+        self.language.and_then(gfx::HanLanguage::of)
     }
 
     fn attributes(&self) -> Attributes {
@@ -1093,11 +1099,15 @@ impl ShapeContext {
             ..ShapedText::default()
         };
 
+        for seg in &segments {
+            let style = &input.styles[seg.style_index];
+            fonts.prepare_fallbacks(seg.script, style.han_language());
+        }
         let mut selector = fonts.selector();
         for seg in &segments {
             let style = &input.styles[seg.style_index];
             let font_style_id = font_styles[seg.style_index];
-            selector.set_script(seg.script);
+            selector.set_script(seg.script, style.han_language());
             selector.configure(style.families, style.attributes(), false);
 
             self.shape_segment(

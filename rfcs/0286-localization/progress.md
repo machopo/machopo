@@ -11,6 +11,7 @@
 | 1c. 語言從哪裡來：`--lang`、系統的清單 | ✅ | 2026-12-30 |
 | 1d. 介面的字換成 `l10n` 的，四種翻譯，寬度、字型、全螢幕的提示 | ✅ | 2026-12-30 |
 | 2. 網頁看到的：四個地方的語言，表單的提示、按鈕、影音控制列 | ✅ | 2026-12-30 |
+| 2b. 網頁的漢字照語言選字型 | ✅ | 2026-12-31 |
 | 3. 錯誤頁 | | |
 | 4. machopo.org（等第 1 段） | | |
 
@@ -33,6 +34,11 @@
 | `navigator`、`Accept-Language`、`Intl`、`systemLanguage` 和表單的提示說同一種語言：頁面、兩種 worker、跨網站的 iframe；`zh-TW`、`ja`、`de`，沒有 `--lang` 時是英文 | `cargo test -p shell --test it languages::` |
 | 瀏覽器放進網頁的字沒有寫死的英文：每種控制項、影音控制列的選單、每一種表單的提示 | `cargo test -p dom --test it -- users_language no_english_of_its_own` |
 | 英文的提示和 Chrome 的一字不差，網頁讀不到看不見的字元 | `cargo test -p dom --test it every_message_in_english` |
+| 語言標籤說的是哪一種漢字，和 Chrome 量到的一樣 | `cargo test -p gfx a_language_tag` |
+| 漢字、假名、注音、標點各用哪種語言的字型，日文和韓文的字型沒有的字接著用中文的；同一個字兩種語言不會混用快取 | `cargo test -p text -- han` |
+| `lang` 會繼承、`lang=""`、改了和拿掉、文件的 content language、SVG；一條 thread 和四條算出來的一樣 | `cargo test -p style --test it -- lang locale` |
+| 排版、SVG 和 canvas 的文字照元素的語言，每種語言只問 Browser 一次 | `cargo test -p layout --test it font_service::`、`cargo test -p dom_js --test it canvas_text_is_in` |
+| renderer 只能替漢字帶語言 | `cargo test -p browser --lib font` |
 | 其他 crate 不直接用 `message-format`；`l10n` 不依賴 Browser 或 renderer 的 crate | `python3 scripts/sanity.py deps` |
 
 ## 做過的檢查
@@ -129,7 +135,7 @@
 - **renderer 和 GPU process 不再拿到 `LANG`、`LC_*`**：唯一會看的是 ICU，現在由 Browser 告訴它。
 - 沒有說的時候 `Intl` 是英文，不問系統，測試在每台機器上結果一樣。
 
-**量到、沒有做的**：網頁的漢字不照 `lang` 也不照使用者的語言選字型，`--lang=ja` 的「送信」用的是系統的繁體字型（`details.md` 的「漢字的字形」）。
+**量到的**：網頁的漢字不照 `lang` 也不照使用者的語言選字型，`--lang=ja` 的「送信」用的是系統的繁體字型（`details.md` 的「漢字的字形」）。下一步 2b 修了。
 
 **手動確認**（四種語言的真視窗截圖）：按鈕、提示和 `systemLanguage` 選到的顏色都對，按鈕照字的寬度。
 
@@ -140,3 +146,27 @@
 **檢查**（第 2 段做完，全部跑一次）：`cargo test --workspace` 全過（整合和單元測試 11,990 項，巨集的 31 項，文件裡的範例）。`cargo fmt --check`、clippy、`sanity.py` 的 8 項、`protocol_overview.py --check` 都過。情境 `ui-language` 四種語言和 `ua-client-hints`，沒有視窗的和真的視窗的都過。WPT 的 `the-navigator-object`、`forms/constraints`、`svg/struct`、`workers/interfaces/WorkerUtils/navigator` 沒有非預期的結果，清單多收了 `svg/struct/systemLanguage-matching.html`（14 項全過；`systemLanguage-parsing.html` 要的 `SVGStringList` 還沒有做）。`test.py boundary` 84 個情境都照預期，`--explore 20` 的新種子也都過。量測工具的五組測試都過（renderer 啟動時多做一件事）。
 
 **還沒做的**：沒有在 macOS 和 Linux 上跑。兩個平台的 `renderer_sandbox` 測試改了預期（`LANG` 不再傳、`Intl` 是 `en-US`），也還沒有跑過。
+
+### 2b. 網頁的漢字（2026-12-31，Windows 11）
+
+`lang` 對到會繼承的 `-webkit-locale`，跟著樣式到排版，選字型時問那種語言的漢字字型；沒有說時照告訴網頁的語言。規則和量到的在 `README.md` 的「網頁的漢字」、`details.md` 的「漢字的字形」。
+
+**做的時候才定的**：
+
+- **一種 script 加一種語言排好一份字型的清單**，放在字型集合裡沒有人用的格子（script 的標籤換幾個字母的大小寫）：`fontique` 一次只查一份清單，後面固定接「沒說語言」的漢字字型，沒辦法照語言換。
+- **`GetFontFallback` 多一個語言的欄位**，只有漢字可以帶，帶錯的是壞訊息。
+- **`lang` 也交給 shaping**，和 Chrome 一樣：字型裡照語言換字形的規則（OpenType 的 `locl`）跟著有作用。
+- **「。」接在拉丁字母後面算漢字**：原本照 UAX #24 的資料取第一個，是注音，會用到繁體的字型。
+- **沒有照 Chrome 的一點**：`en-TW` 這種不是中日韓的語言加地區的，Chrome 先看使用者讀的語言，都沒有說時才看地區；這裡地區直接算數（`en-CN` 也算，Chrome 不算）。差別只有讀日文的人看 `lang="en-TW"` 的漢字這類情形。
+
+**和 Chrome 159 比對**（headless，系統的字型，`Arial`，瀏覽器的語言是 `en-US`、`zh-TW`、`ja` 各一次）：沒有 `lang`、`ja`、`ko`、`zh-CN`、`zh-TW` 的漢字、假名、注音、韓文字母、「a。」和全形的 A，一行混四種語言，兩個 `<input>`，SVG 和 canvas 的文字：每一處的寫法都和 Chrome 的一樣。字型不一定是同一個：machopo 問系統，得到的是介面用的（Yu Gothic UI、微軟正黑體 UI），Chrome 有自己的一張表（這台上是 Noto Sans JP、Noto Sans TC）。
+
+**寫測試時抓到的**：SVG 的 `lang` 在查表時被當成一般的屬性，沒有作用（debug build 的交叉檢查也會抓到）。
+
+**Mutation test**：33 條，抓到 29 條。沒抓到的 4 條：一行有兩種語言時只問第一種、Browser 收下其他 script 帶的語言，補了測試；字的快取裡多記的語言是多餘的，拿掉；標籤裡私人用的部分（`en-x-jp`）本來以為不算，量了 Chrome 是算的，照它重寫。改過的地方再跑 6 條，都抓到。
+
+**跑過的**：整個 workspace 的測試 12,010 項、巨集的 31 項和文件範例，全過；`cargo fmt --check`、clippy、`sanity.py` 的 8 項和 `protocol_overview.py --check`；`text`、`canvas`、`svg`、`inline`、`generated` 的 reftest。
+
+**commit 時還沒跑完的**（merge 前要補）：`test.py boundary`（跑到第 32 個情境，都和預期一樣）和它的 `--explore 20`；`test.py browser fuzz`；相關的 WPT（`css/css-fonts`、`css/css-text`、`css/selectors`、`css/css-pseudo`、`css/css-cascade`、`css/css-lists`、`css/css-writing-modes`、`css/css-text-decor`、`svg/text`、`svg/styling`、`html/canvas/element/text`、`html/dom/elements/global-attributes`；Windows 上一次給全部會超過命令列的長度，要分批）。
+
+**還沒做的**：沒有在 macOS 和 Linux 上跑；那兩個平台的系統給哪種字型要各看一次。`serif`、`sans-serif`、`monospace` 不照語言換（`docs/limitations.md`）。

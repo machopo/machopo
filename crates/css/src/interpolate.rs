@@ -380,6 +380,7 @@ pub const fn style_group(id: LonghandId) -> StyleGroupMask {
         | FontVariantEmoji
         | FontSizeAdjust
         | FontLanguageOverride
+        | WebkitLocale
         | FontKerning
         | FontOpticalSizing
         | FontFeatureSettings
@@ -2811,6 +2812,7 @@ fn visit(id: LonghandId, from: &ComputedStyle, to: &ComputedStyle, op: Op<'_>) -
         FontVariantEmoji => field!(font.variant_emoji),
         FontSizeAdjust => field!(font.size_adjust),
         FontLanguageOverride => field!(font.language_override),
+        WebkitLocale => field!(font.locale),
         FontKerning => field!(font.kerning),
         FontOpticalSizing => field!(font.optical_sizing),
         FontFeatureSettings => field!(font.feature_settings),

@@ -1204,11 +1204,16 @@ fn a_text_indent_lays_out_again() {
         "hyphens: none",
         "text-indent: 20px; text-shadow: 1px 1px red",
         "hyphens: none; text-shadow: 1px 1px red",
+        // Whose fonts its Chinese characters are in.
+        "-webkit-locale: \"ja\"",
     ] {
         let mut page = Page::new(THREE);
         set_style(&mut page, "two", style);
         assert_eq!(page.laid_out(), laid_out(4, 4), "{style}");
     }
+    let mut page = Page::new(THREE);
+    set(&mut page, "two", "lang", "ja");
+    assert_eq!(page.laid_out(), laid_out(4, 4), "lang");
 }
 
 /// A sticky box is laid out where the flow puts it: its insets move it

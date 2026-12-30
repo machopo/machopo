@@ -2981,11 +2981,12 @@ pub(crate) fn set_text_rendering<'gc>(
 
 /// What the state lays text out in: its font, its direction (`inherit`
 /// the canvas's directionality), its spacings in px (`em` and font-relative
-/// units against the canvas's current font and `layout`'s metrics) and its
-/// kerning.
+/// units against the canvas's current font and `layout`'s metrics), its
+/// kerning and `locale`, the canvas element's.
 fn text_style(
     state: &CanvasDrawingState,
     direction: computed_style::Direction,
+    locale: Option<Arc<str>>,
     layout: &dyn crate::FrameLayout,
 ) -> computed_style::CanvasTextStyle {
     let letter = css::parse_canvas_spacing(&state.letter_spacing);
@@ -3014,6 +3015,7 @@ fn text_style(
         letter_spacing: resolve(letter),
         word_spacing: resolve(word),
         kerning: state.font_kerning,
+        locale,
     }
 }
 
@@ -3043,7 +3045,12 @@ fn lay_out_text<'gc>(
             let doc_id = cx.node_id(cx.document_of(canvas));
             let shaped = cx
                 .lend_document_layout(doc_id, |layout| {
-                    let style = text_style(&state, direction, layout);
+                    // As last styled: Blink sets a canvas's font again when
+                    // its element's style changes.
+                    let locale = layout
+                        .computed_style(cx, canvas)
+                        .and_then(|style| style.font.locale.clone());
+                    let style = text_style(&state, direction, locale, layout);
                     layout.shape_canvas_text(&text, &style, ink)
                 })
                 .flatten()?;
@@ -3058,7 +3065,7 @@ fn lay_out_text<'gc>(
                 .and_then(|exec| cx.context_document_id(exec));
             let shaped = cx
                 .lend_frame_layout(doc_id, |layout| {
-                    let style = text_style(&state, direction, layout);
+                    let style = text_style(&state, direction, None, layout);
                     layout.shape_canvas_text(&text, &style, ink)
                 })
                 .flatten()?;

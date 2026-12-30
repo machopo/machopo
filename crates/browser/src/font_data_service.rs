@@ -32,10 +32,19 @@ pub(crate) const SERVES_SYSTEM_FONTS: bool =
 /// A renderer's question.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum FontRequest {
-    Family { family: u32 },
-    Fallback { script: [u8; 4] },
-    Files { files: Vec<u32> },
-    UniqueName { name: String },
+    Family {
+        family: u32,
+    },
+    Fallback {
+        script: [u8; 4],
+        language: Option<gfx::HanLanguage>,
+    },
+    Files {
+        files: Vec<u32>,
+    },
+    UniqueName {
+        name: String,
+    },
 }
 
 /// What answers a renderer's question, once.
@@ -115,8 +124,12 @@ impl FontDataService {
     ) -> Result<(), BadMessageReason> {
         let good = match &request {
             FontRequest::Family { family, .. } => *family < self.names.families,
-            // An ISO 15924 tag: fontique looks it up as it is.
-            FontRequest::Fallback { script, .. } => script.iter().all(u8::is_ascii_alphabetic),
+            // An ISO 15924 tag: fontique looks it up as it is. Only Chinese
+            // characters are asked for in a language's shapes.
+            FontRequest::Fallback { script, language } => {
+                script.iter().all(u8::is_ascii_alphabetic)
+                    && (language.is_none() || script == b"Hani")
+            }
             FontRequest::Files { files, .. } => {
                 let numbered = self.files_numbered.load(Ordering::Acquire);
                 !files.is_empty()
@@ -144,9 +157,9 @@ fn answer(fonts: &mut SystemFontManager, request: FontRequest, request_id: u64) 
             request_id,
             faces: fonts.family(family).map(family_faces),
         },
-        FontRequest::Fallback { script } => RendererMsg::FontFallback {
+        FontRequest::Fallback { script, language } => RendererMsg::FontFallback {
             request_id,
-            families: fonts.fallback(script),
+            families: fonts.fallback(script, language),
         },
         FontRequest::Files { files } => RendererMsg::FontFiles {
             request_id,

@@ -906,3 +906,40 @@ fn deep_tree_10000_chain_and_comb_restyle_in_parallel_without_stack_overflow() {
         vec![("comb initial", snapshot_step(page))]
     });
 }
+
+/// Each `lang`, in a tree of one and of many threads: HTML's (alone on an
+/// element of no other hint, and beside others), SVG's and what has none.
+#[test]
+fn a_wide_tree_in_many_languages() {
+    let languages = ["ja", "ko", "zh-CN", "zh-TW", ""];
+    let mut html = String::from("<!doctype html><div id=top lang=en>");
+    for (i, language) in languages.iter().cycle().take(100).enumerate() {
+        html.push_str(&format!(
+            "<p id=p{i} lang='{language}'><b id=b{i}>x</b></p>\
+             <p id=h{i} lang='{language}' dir=rtl></p><p id=n{i}></p>\
+             <table><tr><td id=t{i} lang='{language}' width=5></table>\
+             <svg><g id=g{i} lang='{language}' fill=red><rect id=r{i} fill=red /></g></svg>"
+        ));
+    }
+    html.push_str("</div>");
+    compare_single_vs_parallel(&html, 8, |page, is_parallel| {
+        page.recalc();
+        if is_parallel {
+            assert!(page.engine.parallel_walks_for_testing() >= 1);
+        }
+        for (i, language) in languages.iter().cycle().take(100).enumerate() {
+            let want = (!language.is_empty()).then_some(*language);
+            for id in ["p", "b", "h", "t", "g", "r"] {
+                let style = page.style(&format!("{id}{i}"));
+                assert_eq!(style.font.locale.as_deref(), want, "{id}{i}");
+            }
+            let style = page.style(&format!("n{i}"));
+            assert_eq!(style.font.locale.as_deref(), Some("en"));
+        }
+        let first = snapshot_step(page);
+        page.with("top", |cx, top| cx.set_attribute(top, "lang", "ja"));
+        page.recalc();
+        assert_eq!(page.style("n7").font.locale.as_deref(), Some("ja"));
+        vec![("languages", first), ("another", snapshot_step(page))]
+    });
+}

@@ -1337,6 +1337,84 @@ pub enum GenericFamily {
     SystemUi,
 }
 
+/// Whose shapes Chinese characters are drawn in (the `UScriptCode` of Blink's
+/// `LayoutLocale::GetScriptForHan`): Unicode has one code for a character that
+/// Chinese, Japanese and Korean each write their own way, so the font decides.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+pub enum HanLanguage {
+    Japanese,
+    Korean,
+    SimplifiedChinese,
+    TraditionalChinese,
+}
+
+impl HanLanguage {
+    /// The one `tag` (a BCP 47 language tag, `_` for `-` too) writes them in,
+    /// or that they are written in where it is from: `ja`, `zh-HK`, `en-Hant`,
+    /// `en-JP`. `None` if it says nothing of them (`en`, `ja-Latn`).
+    ///
+    /// As Chrome has it, but that a region of another language's (`en-TW`)
+    /// comes after the languages the user reads there, and `CN` not at all.
+    pub fn of(tag: &str) -> Option<Self> {
+        let subtags = || tag.split(['-', '_']);
+        let language = subtags().next().unwrap_or_default();
+        // Up to an extension or what is for private use.
+        let of_language = || subtags().skip(1).take_while(|subtag| subtag.len() > 1);
+        let script = of_language()
+            .find(|subtag| subtag.len() == 4 && subtag.bytes().all(|b| b.is_ascii_alphabetic()));
+        let written = match script {
+            Some(script) => Self::of_script(script),
+            None => match &*language.to_ascii_lowercase() {
+                "ja" => Some(Self::Japanese),
+                "ko" => Some(Self::Korean),
+                "yue" | "hak" | "nan" | "lzh" => Some(Self::TraditionalChinese),
+                "cmn" | "gan" | "hsn" | "wuu" => Some(Self::SimplifiedChinese),
+                "zh" if of_language().any(|subtag| subtag.eq_ignore_ascii_case("yue")) => {
+                    Some(Self::TraditionalChinese)
+                }
+                "zh" => of_language()
+                    .find(|subtag| subtag.len() == 2)
+                    .and_then(Self::of_region)
+                    .filter(|written| written.is_chinese())
+                    .or(Some(Self::SimplifiedChinese)),
+                _ => None,
+            },
+        };
+        written.or_else(|| {
+            subtags()
+                .skip(1)
+                .find_map(|subtag| Self::of_script(subtag).or_else(|| Self::of_region(subtag)))
+        })
+    }
+
+    /// Of an ISO 15924 script that has them, or is written among them.
+    fn of_script(script: &str) -> Option<Self> {
+        match &*script.to_ascii_lowercase() {
+            "jpan" | "hira" | "kana" | "hrkt" => Some(Self::Japanese),
+            "kore" | "hang" => Some(Self::Korean),
+            "hans" => Some(Self::SimplifiedChinese),
+            "hant" => Some(Self::TraditionalChinese),
+            _ => None,
+        }
+    }
+
+    fn of_region(region: &str) -> Option<Self> {
+        match &*region.to_ascii_lowercase() {
+            "jp" => Some(Self::Japanese),
+            "kr" => Some(Self::Korean),
+            "cn" => Some(Self::SimplifiedChinese),
+            "tw" | "hk" | "mo" => Some(Self::TraditionalChinese),
+            _ => None,
+        }
+    }
+
+    /// Whether its fonts have every common Chinese character: a Japanese or a
+    /// Korean font has the ones its language uses.
+    pub fn is_chinese(self) -> bool {
+        matches!(self, Self::SimplifiedChinese | Self::TraditionalChinese)
+    }
+}
+
 /// One axis of a variable font and its value, in the axis's units (a
 /// design coordinate: `wght` 700).
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -1795,6 +1873,45 @@ pub type Margins = [MarginLength; 4];
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Each tag's font in Chrome 159 for `lang` it is, of a user who reads
+    /// English, on Windows.
+    #[test]
+    fn a_language_tag_says_whose_chinese_characters_it_has() {
+        for (language, tags) in [
+            (
+                Some(HanLanguage::Japanese),
+                "ja ja-JP JA ja_JP ja-US ja-Latn-JP ja-x-cn ja-CN zh-Jpan en-JP en-Jpan \
+                 en-Hira en-US-JP en-x-jp",
+            ),
+            (
+                Some(HanLanguage::Korean),
+                "ko ko-KP ko-JP en-KR en-Kore en-Hang en-x-kr",
+            ),
+            (
+                Some(HanLanguage::SimplifiedChinese),
+                "zh zh-CN zh-SG zh-Hans zh-Hans-HK zh-Hans-TW zh-US zh-MY zh-JP zh-cmn \
+                 zh-CN-TW zh-x-tw zh-KR wuu wuu-HK cmn-TW gan hsn yue-Hans en-CN en-x-hans \
+                 en-u-nu-hans",
+            ),
+            (
+                Some(HanLanguage::TraditionalChinese),
+                "zh-TW zh-HK zh-MO zh-Hant zh-Hant-CN zh-Hant-SG zh_tw yue yue-CN zh-yue hak \
+                 nan nan-CN lzh ja-Hant und-Hant en-Hant en-TW en-HK en-MO en-x-hant \
+                 zh-Latn-TW zh-tw-x-jp",
+            ),
+            (
+                None,
+                "ja-Latn ko-Latn zh-Latn zh-Bopo ja-Hani en-SG en-KP en-Hani en-yue x-yue x-ja i-hak \
+                 en-u-rg-jpzzzz ain okn vi jp cn de xx en \u{65e5}\u{672c} - ja\u{e9}",
+            ),
+        ] {
+            for tag in tags.split(' ') {
+                assert_eq!(HanLanguage::of(tag), language, "{tag}");
+            }
+        }
+        assert_eq!(HanLanguage::of(""), None);
+    }
 
     /// How much wider bold is goes by the size: a 24th of it up to 9 px,
     /// a 32nd from 36 px, half on each side.

@@ -54,7 +54,8 @@ pub(crate) struct ShapeCache {
 }
 
 /// Subset of a style read by font selection (`families`, `width`, `weight`,
-/// `style`).
+/// `style`). It reads the language too, which a word is kept by anyway
+/// (`words.rs`' `OptionsKey`).
 #[derive(PartialEq, Eq, Hash)]
 struct FontStyleKey {
     doc_fonts_id: u64,

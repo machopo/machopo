@@ -3458,7 +3458,13 @@ pub enum RendererHostMsg {
     /// (`FontDataService::MatchFamilyNameCharacter`, by script). Answered
     /// with `FontFallback`, as `GetFontFamily`.
     /// @boundary size=fixed; reply=RendererMsg::FontFallback (sync); auth=renderer-scope
-    GetFontFallback { script: [u8; 4], request_id: u64 },
+    GetFontFallback {
+        script: [u8; 4],
+        /// Of Chinese characters alone: whose shapes they are wanted in, or
+        /// else the system's language's.
+        language: Option<gfx::HanLanguage>,
+        request_id: u64,
+    },
     /// The font files `files` (numbers of `FontFamily`'s faces, at most
     /// `font::FONT_FILES_PER_CALL`), each the first time a face in it is
     /// registered (Chromium's `MatchFamilyName` answers with the file).

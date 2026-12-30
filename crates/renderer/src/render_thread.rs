@@ -74,28 +74,43 @@ pub struct RendererEndpoints {
 }
 
 /// Builds a `TextContext` from `system_fonts`, preferring built-in test fonts
-/// when `test_fonts` is set. Returns `None` only when `system_fonts` is
-/// [`SystemFontSource::None`] and `test_fonts` is false.
+/// when `test_fonts` is set, for a user who reads `languages`. Returns `None`
+/// only when `system_fonts` is [`SystemFontSource::None`] and `test_fonts` is
+/// false.
 pub(crate) fn build_text_context(
     test_fonts: bool,
     system_fonts: &SystemFontSource,
+    languages: dom::AcceptLanguages,
     to_browser: &BrowserSender,
     scheduler: &Arc<MainThreadScheduler>,
 ) -> Option<TextContext> {
     if test_fonts {
         return Some(TextContext::new(true));
     }
-    match system_fonts {
-        SystemFontSource::None => None,
-        SystemFontSource::Browser(names) => Some(TextContext::with_font_service(
+    let mut text = match system_fonts {
+        SystemFontSource::None => return None,
+        SystemFontSource::Browser(names) => TextContext::with_font_service(
             crate::font_data::font_names(names.clone()),
             Box::new(crate::font_data::BrowserFontDataService {
                 to_browser: to_browser.clone(),
                 scheduler: scheduler.clone(),
             }),
-        )),
-        SystemFontSource::FindHere => Some(TextContext::new(false)),
-    }
+        ),
+        SystemFontSource::FindHere => TextContext::new(false),
+    };
+    text.set_han_language(han_language(languages));
+    Some(text)
+}
+
+/// Whose Chinese characters text is drawn in whose `lang` doesn't say: the
+/// first of `languages`' that does, else Simplified Chinese's, as Chrome on
+/// Windows. The system's language isn't asked: a page could tell from the
+/// widths which one it is, and it is told `languages` alone.
+fn han_language(languages: dom::AcceptLanguages) -> gfx::HanLanguage {
+    let mut languages = languages.languages().iter();
+    languages
+        .find_map(|language| gfx::HanLanguage::of(language))
+        .unwrap_or(gfx::HanLanguage::SimplifiedChinese)
 }
 
 /// Where a renderer's text gets the system's fonts.
@@ -1098,11 +1113,18 @@ impl RenderThread {
         let test_fonts = flags.test_fonts;
         let shared_fonts = Arc::new(system_fonts);
         let main_fonts = shared_fonts.clone();
+        let accept_languages = flags.accept_languages;
         let text_to_browser = to_browser.clone();
         let text_scheduler = scheduler.clone();
         let shared = crate::frame_view::ThreadShared::lazy(dom::LocalToken::new(), move || {
-            build_text_context(test_fonts, &main_fonts, &text_to_browser, &text_scheduler)
-                .expect("worker-only renderer attempted to initialize main-thread TextContext")
+            build_text_context(
+                test_fonts,
+                &main_fonts,
+                accept_languages,
+                &text_to_browser,
+                &text_scheduler,
+            )
+            .expect("worker-only renderer attempted to initialize main-thread TextContext")
         });
         let webgl = scheduler.webgl();
         let webgl = webgl.map(|webgl| webgl.of_main_thread(scheduler.webgl_news()));
@@ -1137,7 +1159,11 @@ impl RenderThread {
             accept_languages: flags.accept_languages,
             webdriver: flags.automation,
         };
-        let worker_fonts = crate::worker_thread::WorkerFonts::new(test_fonts, shared_fonts);
+        let worker_fonts = crate::worker_thread::WorkerFonts::new(
+            test_fonts,
+            shared_fonts,
+            flags.accept_languages,
+        );
         let canvas_encoder = Arc::new(CanvasEncoder::new(scheduler.clone()));
         let crypto_worker = Arc::new(CryptoWorker::new(scheduler.clone()));
         let blob_transport = scheduler
@@ -5204,6 +5230,25 @@ mod tests {
     fn the_flags_can_cross_a_process() {
         fn crosses<T: serde::Serialize + serde::de::DeserializeOwned + Send + 'static>() {}
         crosses::<RendererFlags>();
+    }
+
+    /// The first language the pages are told of that has Chinese characters;
+    /// of who reads none, Simplified Chinese's.
+    #[test]
+    fn whose_chinese_characters_the_user_reads() {
+        use gfx::HanLanguage::*;
+        for (language, reads) in [
+            ("ja", Japanese),
+            ("ko", Korean),
+            ("zh-CN", SimplifiedChinese),
+            ("zh-TW", TraditionalChinese),
+            ("en-US", SimplifiedChinese),
+            ("de", SimplifiedChinese),
+        ] {
+            let languages = dom::AcceptLanguages::of(language.parse());
+            assert_eq!(han_language(languages), reads, "{language}");
+        }
+        assert_eq!(han_language(Default::default()), SimplifiedChinese);
     }
 
     /// Blink's budgets on the desktop: 10 ms for a run after each of the

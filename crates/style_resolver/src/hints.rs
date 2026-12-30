@@ -1081,6 +1081,8 @@ pub enum SvgHint {
     /// Its transform (`transform`, a gradient's `gradientTransform`, a
     /// pattern's `patternTransform`).
     Transform,
+    /// Its `lang`, which is `-webkit-locale`.
+    Language,
     /// The property of its name.
     Property,
 }
@@ -1119,6 +1121,7 @@ pub fn svg_hint(local: &str, attribute: &str) -> Option<SvgHint> {
             matches!(local, "linearGradient" | "radialGradient").then_some(SvgHint::Transform)
         }
         "patternTransform" => (local == "pattern").then_some(SvgHint::Transform),
+        "lang" => Some(SvgHint::Language),
         // The animation elements' `fill` is theirs, not the property.
         "fill" => (!matches!(
             local,
@@ -1221,6 +1224,7 @@ pub fn svg_hint_attribute_names() -> impl Iterator<Item = &'static str> {
         "transform",
         "gradientTransform",
         "patternTransform",
+        "lang",
     ])
 }
 
@@ -1244,7 +1248,17 @@ pub fn svg_hint_declarations(hint: SvgHint, attribute: &str, value: &str) -> Vec
             })
             .into_iter()
             .collect(),
+        SvgHint::Language => vec![language_declaration(value)],
         SvgHint::Property => svg_attribute_declarations(attribute, value),
+    }
+}
+
+/// An element's `lang` as the language its text is in (Blink's
+/// `Element::MapLanguageAttributeToLocale`): empty, no one says.
+pub fn language_declaration(lang: &str) -> Declaration {
+    Declaration {
+        id: LonghandId::WebkitLocale,
+        value: Value::WebkitLocale((!lang.is_empty()).then(|| lang.into())),
     }
 }
 

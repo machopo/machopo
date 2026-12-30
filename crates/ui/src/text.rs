@@ -270,7 +270,8 @@ fn ui_families(fonts: &mut FontContext, language: Option<&str>) -> Vec<FamilyId>
     if families.is_empty() {
         families.clone_from(&sans_serif);
     }
-    families.extend(language.and_then(|language| fonts.system_han_font(language)));
+    let han_language = language.and_then(gfx::HanLanguage::of);
+    families.extend(han_language.and_then(|language| fonts.system_han_font(language)));
     families.extend(sans_serif);
     let mut seen = Vec::new();
     families.retain(|family| {
@@ -371,7 +372,8 @@ mod tests {
             let latin = drawn(&ctx.label("a", 14.0));
             ctx.set_language(language);
             assert_eq!(drawn(&ctx.label("a", 14.0)), latin, "{language}");
-            let Some(family) = ctx.fonts.system_han_font(language) else {
+            let written_as = gfx::HanLanguage::of(language).expect("has the characters");
+            let Some(family) = ctx.fonts.system_han_font(written_as) else {
                 continue;
             };
             let name = ctx.fonts.collection.family_name(family).unwrap();
@@ -403,7 +405,6 @@ mod tests {
             // The UI's own first, in each.
             assert!(ctx.ui_families.starts_with(&system_ui), "{language:?}");
             if !["ja", "zh-CN"].contains(&language) {
-                assert_eq!(ctx.fonts.system_han_font(language), None);
                 assert_eq!(ctx.ui_families, families, "{language:?}");
             }
         }

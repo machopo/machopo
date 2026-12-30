@@ -243,8 +243,9 @@ pub struct StyleEngine {
     preferred: Option<String>,
     /// What cascading sets of declaration blocks gave.
     matched_properties: MatchedPropertiesCache,
-    /// Immutable initial style reused as the root parent across every recalc
-    /// so each recalc avoids allocating a fresh `Arc<ComputedStyle>`.
+    /// Initial style, but for the document's content language
+    /// (`-webkit-locale`), reused as the root parent across every recalc so
+    /// each recalc avoids allocating a fresh `Arc<ComputedStyle>`.
     initial: Arc<ComputedStyle>,
     /// Ancestor bloom filter retained across recalcs (empty between walks) so
     /// each recalc avoids allocating and zeroing its 4 KiB counting array.
@@ -1066,6 +1067,14 @@ impl StyleEngine {
         let id = cx.node_id(document);
         if self.document.replace(id).is_some_and(|was| was != id) {
             self.environment_changed = true;
+        }
+        // The root element inherits the document's language (Blink's
+        // `StyleResolver::InitialStyleForElement`, `Document::
+        // SetContentLanguage`), which styles it again as it changes.
+        let content_language = cx.content_language(document);
+        if self.initial.font.locale.as_deref() != content_language.as_deref() {
+            let initial = Arc::make_mut(&mut self.initial);
+            initial.font_mut().locale = content_language.map(Arc::from);
         }
         let font_generation = font_metrics
             .as_deref()

@@ -947,6 +947,7 @@ fn longhand_to_css(style: &ComputedStyle, id: LonghandId, dest: &mut String) {
             style.font.language_override.as_deref(),
             dest,
         ),
+        WebkitLocale => crate::font_features::locale_to_css(style.font.locale.as_deref(), dest),
         FontKerning => dest.push_str(crate::font_features::kerning_name(style.font.kerning)),
         FontOpticalSizing => dest.push_str(crate::font_features::auto_or_none(
             style.font.optical_sizing,

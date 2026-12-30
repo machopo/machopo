@@ -35,13 +35,16 @@ impl text::FontDataService for BrowserFontDataService {
         }
     }
 
-    fn fallback(&mut self, script: [u8; 4]) -> Vec<u32> {
+    fn fallback(&mut self, script: [u8; 4], language: Option<gfx::HanLanguage>) -> Vec<u32> {
         if !script.iter().all(u8::is_ascii_alphabetic) {
             return Vec::new();
         }
         let reply = self.scheduler.sync_call(|request_id| {
-            self.to_browser
-                .send(RendererHostMsg::GetFontFallback { script, request_id })
+            self.to_browser.send(RendererHostMsg::GetFontFallback {
+                script,
+                language,
+                request_id,
+            })
         });
         match reply {
             Ok(RendererMsg::FontFallback { families, .. }) => families,
@@ -188,8 +191,8 @@ mod tests {
         };
 
         // Non-ASCII-alphabetic script tags are rejected locally without IPC.
-        assert!(service.fallback(*b"1234").is_empty());
-        assert!(service.fallback(*b"Lat!").is_empty());
+        assert!(service.fallback(*b"1234", None).is_empty());
+        assert!(service.fallback(*b"Lat!", None).is_empty());
 
         // Empty file requests and invalid unique names are rejected locally.
         assert!(service.files(&[]).is_empty());

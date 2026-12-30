@@ -76,13 +76,19 @@ use crate::webgl::WebGlOfThread;
 pub(crate) struct WorkerFonts {
     test_fonts: bool,
     system_fonts: Arc<SystemFontSource>,
+    accept_languages: dom::AcceptLanguages,
 }
 
 impl WorkerFonts {
-    pub(crate) fn new(test_fonts: bool, system_fonts: Arc<SystemFontSource>) -> Self {
+    pub(crate) fn new(
+        test_fonts: bool,
+        system_fonts: Arc<SystemFontSource>,
+        accept_languages: dom::AcceptLanguages,
+    ) -> Self {
         Self {
             test_fonts,
             system_fonts,
+            accept_languages,
         }
     }
 }
@@ -204,6 +210,7 @@ impl dom_api::FrameLayout for WorkerCanvasLayout {
                 crate::render_thread::build_text_context(
                     self.fonts.test_fonts,
                     &self.fonts.system_fonts,
+                    self.fonts.accept_languages,
                     &self.to_browser,
                     &self.scheduler,
                 )
@@ -4308,7 +4315,7 @@ mod tests {
             Some(slow),
             EngineSettings { web_tests: false },
             Agent::default(),
-            WorkerFonts::new(true, Arc::new(SystemFontSource::None)),
+            WorkerFonts::new(true, Arc::new(SystemFontSource::None), Default::default()),
             Arc::new(CanvasEncoder::new(scheduler.clone())),
             Arc::new(CryptoWorker::new(scheduler.clone())),
             Arc::new(crate::blob::RendererBlobTransport::new(
@@ -4395,7 +4402,7 @@ mod tests {
             Some(engine),
             EngineSettings { web_tests: false },
             Agent::default(),
-            WorkerFonts::new(true, Arc::new(SystemFontSource::None)),
+            WorkerFonts::new(true, Arc::new(SystemFontSource::None), Default::default()),
             Arc::new(CanvasEncoder::new(scheduler.clone())),
             Arc::new(CryptoWorker::new(scheduler.clone())),
             Arc::new(crate::blob::RendererBlobTransport::new(
@@ -4599,7 +4606,7 @@ mod tests {
                 engine,
                 EngineSettings { web_tests: false },
                 Agent::default(),
-                WorkerFonts::new(true, Arc::new(SystemFontSource::None)),
+                WorkerFonts::new(true, Arc::new(SystemFontSource::None), Default::default()),
                 Arc::new(CanvasEncoder::new(scheduler.clone())),
                 Arc::new(CryptoWorker::new(scheduler.clone())),
                 Arc::new(crate::blob::RendererBlobTransport::new(
@@ -5491,7 +5498,7 @@ mod tests {
             Some(make_reentrant),
             EngineSettings { web_tests: false },
             Agent::default(),
-            WorkerFonts::new(true, Arc::new(SystemFontSource::None)),
+            WorkerFonts::new(true, Arc::new(SystemFontSource::None), Default::default()),
             Arc::new(CanvasEncoder::new(scheduler.clone())),
             Arc::new(CryptoWorker::new(scheduler.clone())),
             Arc::new(crate::blob::RendererBlobTransport::new(
@@ -5789,7 +5796,7 @@ mod tests {
             Some(redirects),
             EngineSettings { web_tests: false },
             Agent::default(),
-            WorkerFonts::new(true, Arc::new(SystemFontSource::None)),
+            WorkerFonts::new(true, Arc::new(SystemFontSource::None), Default::default()),
             Arc::new(CanvasEncoder::new(scheduler.clone())),
             Arc::new(CryptoWorker::new(scheduler.clone())),
             Arc::new(crate::blob::RendererBlobTransport::new(
@@ -6783,7 +6790,7 @@ mod tests {
                 Some(make_spy),
                 EngineSettings { web_tests: false },
                 Agent::default(),
-                WorkerFonts::new(true, Arc::new(SystemFontSource::None)),
+                WorkerFonts::new(true, Arc::new(SystemFontSource::None), Default::default()),
                 Arc::new(CanvasEncoder::new(renderer.scheduler.clone())),
                 Arc::new(CryptoWorker::new(renderer.scheduler.clone())),
                 Arc::new(crate::blob::RendererBlobTransport::new(
@@ -6882,7 +6889,7 @@ mod tests {
                 Some(make_spy),
                 EngineSettings { web_tests: false },
                 Agent::default(),
-                WorkerFonts::new(true, Arc::new(SystemFontSource::None)),
+                WorkerFonts::new(true, Arc::new(SystemFontSource::None), Default::default()),
                 Arc::new(CanvasEncoder::new(renderer.scheduler.clone())),
                 Arc::new(CryptoWorker::new(renderer.scheduler.clone())),
                 Arc::new(crate::blob::RendererBlobTransport::new(
