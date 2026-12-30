@@ -5,7 +5,7 @@
 
 use std::cmp::Ordering;
 
-use computed_style::{Display, TableDisplay, UserSelect};
+use computed_style::{Display, Float, TableDisplay, UserSelect};
 use dom::names::{event, local};
 use dom::{BoundaryPoint, EventFlags, NodeKind, NodeRef, NodeRoot, TargetRef, TargetRoot};
 use elise::{Gc, Persistent};
@@ -760,6 +760,9 @@ struct InlineTextRun<'gc> {
 }
 
 struct InlineRunCollector<'gc> {
+    /// Whether the text goes on over a float or an out-of-flow box, with
+    /// what is in it: a word's does, a paragraph's doesn't, as in Chrome.
+    over_out_of_flow: bool,
     anchor: NodeRef<'gc>,
     anchor_offset: u32,
     found_anchor: bool,
@@ -781,7 +784,17 @@ impl<'gc> InlineRunCollector<'gc> {
         }
     }
 
-    fn walk(&mut self, cx: &ApiCx<'_, 'gc>, container: NodeRef<'gc>, is_root: bool) {
+    /// Whether `node`, a block in what is walked, ends the text before it.
+    fn breaks_at(&self, cx: &ApiCx<'_, 'gc>, node: NodeRef<'gc>) -> bool {
+        is_block_boundary(cx, node)
+            && !(self.over_out_of_flow
+                && computed_style_of(cx, node)
+                    .is_some_and(|style| style.float != Float::None || style.is_out_of_flow()))
+    }
+
+    /// Collects the text in `container`, the block whose lines it is on or
+    /// something in it.
+    fn walk(&mut self, cx: &ApiCx<'_, 'gc>, container: NodeRef<'gc>) {
         if self.stopped {
             return;
         }
@@ -832,7 +845,7 @@ impl<'gc> InlineRunCollector<'gc> {
                         // Hidden elements do not contribute text or split visible inline runs.
                     } else if cx.editing_ignores_content(node)
                         || is_non_selectable_control(cx, node)
-                        || (!is_root && is_block_boundary(cx, node))
+                        || self.breaks_at(cx, node)
                     {
                         self.break_run();
                     } else if computed_style_of(cx, node)
@@ -844,14 +857,14 @@ impl<'gc> InlineRunCollector<'gc> {
                         // while still allowing nested `user-select: text` spans inside it
                         // to be collected if the anchor lies inside them.
                         self.break_run();
-                        self.walk(cx, node, false);
+                        self.walk(cx, node);
                         if self.found_anchor {
                             self.stopped = true;
                         } else {
                             self.break_run();
                         }
                     } else {
-                        self.walk(cx, node, false);
+                        self.walk(cx, node);
                     }
                 }
                 _ => {}
@@ -894,6 +907,7 @@ fn word_bounds_at<'gc>(
     }
     let block = enclosing_block(cx, document, bp.0, editing_host);
     let mut collector = InlineRunCollector {
+        over_out_of_flow: true,
         anchor: bp.0,
         anchor_offset: bp.1,
         found_anchor: false,
@@ -903,7 +917,7 @@ fn word_bounds_at<'gc>(
         concat: String::new(),
         runs: Vec::new(),
     };
-    collector.walk(cx, block, true);
+    collector.walk(cx, block);
     if !collector.found_anchor || collector.runs.is_empty() {
         return (bp, bp);
     }
@@ -968,6 +982,7 @@ fn paragraph_bounds_at<'gc>(
     }
     if cx.kind(bp.0) == NodeKind::Text {
         let mut collector = InlineRunCollector {
+            over_out_of_flow: false,
             anchor: bp.0,
             anchor_offset: bp.1,
             found_anchor: false,
@@ -977,7 +992,7 @@ fn paragraph_bounds_at<'gc>(
             concat: String::new(),
             runs: Vec::new(),
         };
-        collector.walk(cx, block, true);
+        collector.walk(cx, block);
         if collector.found_anchor
             && let (Some(first), Some(last)) = (collector.runs.first(), collector.runs.last())
         {

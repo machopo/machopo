@@ -283,6 +283,86 @@ onload = () => setTimeout(() => {
     );
 }
 
+/// A double click selects a word and a triple click a paragraph up to the
+/// blocks beside the text, those right in its own block too; a word goes on
+/// over a float or an out-of-flow box, with what is in it up to a block. As
+/// in Chrome.
+#[test]
+fn words_and_paragraphs_end_at_the_blocks_beside_them() {
+    use protocol::input::{InputEvent, Modifiers, MouseButton};
+
+    // Each at its own place, 50px down from the one before it.
+    let cases = [
+        ("one<div>x</div>two", "one", "one"),
+        ("one<b><div>x</div></b>two", "one", "one"),
+        ("one<br>two", "one", "one"),
+        (
+            "one<span style='display: inline-block'>x</span>two",
+            "onextwo",
+            "onextwo",
+        ),
+        ("one<i style='float: right'>x</i>two", "one\nx\ntwo", "one"),
+        (
+            "one<b><i style='position: absolute; left: 150px'>x</i></b>two",
+            "one\nx\ntwo",
+            "one",
+        ),
+        ("one<i style='float: right'><p>x</p></i>two", "one", "one"),
+        // A flex container's items are blocks.
+        ("<p style='display: flex'>one<b>x</b></p>", "one", "one"),
+    ];
+    let boxes: String = cases
+        .iter()
+        .zip(0..)
+        .map(|((html, ..), i)| format!("<div class=c style='top: {}px'>{html}</div>", 50 * i))
+        .collect();
+    let url = page(
+        "words-and-paragraphs.html",
+        &format!(
+            "<!DOCTYPE html><style>body, p {{ margin: 0; font: 16px/20px monospace }}
+               .c {{ position: absolute; left: 0; width: 200px }}</style>{boxes}
+             <script>const log = [];
+               onmouseup = event => {{
+                 if (event.detail > 1) log.push(getSelection().toString());
+                 document.title = JSON.stringify(log);
+               }};</script>"
+        ),
+    );
+    let mut input = Vec::new();
+    for (_, i) in cases.iter().zip(0_u16..) {
+        for click_count in [2, 3] {
+            let (x, y) = (5.0, f32::from(i) * 50.0 + 10.0);
+            let (button, modifiers) = (MouseButton::Left, Modifiers::NONE);
+            input.push(InputEvent::MouseDown {
+                x,
+                y,
+                button,
+                buttons: button.buttons_bit(),
+                modifiers,
+                click_count,
+            });
+            input.push(InputEvent::MouseUp {
+                x,
+                y,
+                button,
+                buttons: 0,
+                modifiers,
+                click_count,
+            });
+        }
+    }
+    let frame = headless::render_after_input(&url, Size::new(300, 500), 1.0, true, &input)
+        .expect("the page renders");
+    let want: Vec<_> = cases
+        .iter()
+        .flat_map(|(_, word, paragraph)| [*word, *paragraph])
+        .collect();
+    assert_eq!(
+        frame.title,
+        Some(format!("{want:?}").replace("\", \"", "\",\""))
+    );
+}
+
 /// General page mouse text selection end-to-end: forward/backward drag across
 /// inline spans, Shift+click extend, double-click cross-inline word selection,
 /// triple-click paragraph & `<br>`-split selection, `user-select: none` and
