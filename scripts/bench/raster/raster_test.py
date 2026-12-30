@@ -269,8 +269,9 @@ class ReadingTests(unittest.TestCase):
         # `PrepareTiles` (10.0), the uploads (0.6 and 0.4), and there the images (0.4)
         # and what is drawn with them (1.6).
         self.assertIn("| page | scroll | 13.0 | 1625 | 1.6 | 3 | 5.5 | 2.25 | 7.0 | 3.0 |", text)
-        self.assertIn("| page | resize | 0.0 |  | 0 | 0 | 0.0 | 0.0 | 0.0 | 0.0 |", text)
-        self.assertNotIn("CPU time in the phase", untold)
+        self.assertIn("| page | resize | 0.0 |  | 0 | 0 |  |  |  |  |", text)
+        # Where no CPU time can be read, the rest is told.
+        self.assertIn("| page | scroll | 13.0 | 1625 | 1.6 | 3 |  |  |  |  |", untold)
         # The parts of the raster, of `PrepareTiles`; the tiles, of those rastered.
         self.assertIn("| page | scroll | 5.0 (50%) | 2.0 (20%) | 0.5 (5%) | 1.0 (10%) (0.6, 0.3) | 4 (50%) |",
                       text)
@@ -458,8 +459,8 @@ class RunTests(unittest.TestCase):
             tiles, cpu_ms = results[phase]["tiles"], results[phase]["cpu_ms"]
             self.assertGreater(tiles["on_gpu"], 0, phase)
             self.assertLessEqual(tiles["on_gpu"], tiles["rastered"], phase)
+            self.assertGreater(results[phase]["browser"]["GpuRaster::Draw"]["total_ms"], 0, phase)
             if sys.platform.startswith("linux"):
-                self.assertGreater(results[phase]["browser"]["GpuRaster::Draw"]["total_ms"], 0, phase)
                 self.assertGreater(cpu_ms["Compositor"], 0, phase)
                 self.assertGreater(cpu_ms["renderer"], cpu_ms["Compositor"], phase)
                 self.assertGreater(cpu_ms["gpu"], cpu_ms["CrGpuMain"], phase)

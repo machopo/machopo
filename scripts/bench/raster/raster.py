@@ -36,10 +36,10 @@ a renderer process's messages (`ChannelHost::OnMessage`; there is none
 with the renderer in the browser's process), what Viz spends putting
 tiles on the GPU and drawing, and, from the log, each frame's time from
 the compositor's `frame submitted` to Viz's `frame arrived` and `frame
-drawn` of the same token. On Linux a fourth table says what the
-tiles took both processes together, whichever drew them
-(`--gpu-raster`), and how much CPU time the threads that draw took, and
-all of the renderer's and the GPU process's. The renderer is a process of
+drawn` of the same token. A fourth table says what the tiles took both
+processes together, whichever drew them (`--gpu-raster`), and, on Linux,
+how much CPU time the threads that draw took, and all of the renderer's
+and the GPU process's. The renderer is a process of
 its own (machopo's default), whose trace is a file of its own beside the
 browser's; with `--single-process` it is threads of the browser's;
 `--binary` measures another build of machopo (an older commit's), and
@@ -594,28 +594,27 @@ def write_report(results: dict[str, dict], env: dict, window: bool, scale: float
                          f"{spent('FrameSinkChannel::OnMessage')} | {spent('SharedImage::Write')} | "
                          f"{spent('SharedImage::StageTexture')} | {spent('CrGpuMain::DrawFrame')} | "
                          f"{frames.get('to_screen', {}).get('count', 0)} | {took('to_viz')} | {took('to_screen')} |")
-    if any(any(r.get("cpu_ms", {}).values()) for phases in results.values() for r in phases.values()):
-        lines += [
-            "",
-            "What drawing the tiles took both processes (`PrepareTiles`, and of the GPU process's `CrGpuMain` the "
-            "uploads, the images it draws with, `GpuRaster::Images`, and what it draws, `GpuRaster::Draw`), ms and a "
-            "tile's µs, and how many of the tiles the GPU process drew; and the CPU time in the phase (ms) of the "
-            "threads that draw, and of all of the renderer's and "
-            "the GPU process's:",
-            "",
-            "| Page | Phase | Tiles, ms | A tile, µs | `GpuRaster::Draw`, ms | On the GPU | `Compositor` | `CrGpuMain` "
-            "| Renderer | GPU process |",
-            "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |",
-        ]
-        for page, phases in results.items():
-            for phase, r in phases.items():
-                spent, tiles, browser = r["cpu_ms"], r["tiles"], r.get("browser", {})
-                on_gpu_main = [browser.get(part, {}).get("total_ms", 0) for part in TILES_ON_GPU_MAIN]
-                drawing = r["prepare_tiles"]["total_ms"] + sum(on_gpu_main)
-                each = f"{1000 * drawing / tiles['rastered']:.0f}" if tiles["rastered"] else ""
-                lines.append(f"| {page} | {phase} | {drawing:.1f} | {each} | "
-                             f"{on_gpu_main[-1]} | {tiles['on_gpu']} | "
-                             f"{' | '.join(str(spent[of]) for of in CPU_OF)} |")
+    lines += [
+        "",
+        "What drawing the tiles took both processes (`PrepareTiles`, and of the GPU process's `CrGpuMain` the "
+        "uploads, the images it draws with, `GpuRaster::Images`, and what it draws, `GpuRaster::Draw`), ms and a "
+        "tile's µs, and how many of the tiles the GPU process drew; and the CPU time in the phase (ms) of the "
+        "threads that draw, and of all of the renderer's and the GPU process's, where it could be read (Linux):",
+        "",
+        "| Page | Phase | Tiles, ms | A tile, µs | `GpuRaster::Draw`, ms | On the GPU | `Compositor` | `CrGpuMain` "
+        "| Renderer | GPU process |",
+        "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |",
+    ]
+    for page, phases in results.items():
+        for phase, r in phases.items():
+            spent, tiles, browser = r.get("cpu_ms", {}), r["tiles"], r.get("browser", {})
+            read = any(spent.values())
+            on_gpu_main = [browser.get(part, {}).get("total_ms", 0) for part in TILES_ON_GPU_MAIN]
+            drawing = r["prepare_tiles"]["total_ms"] + sum(on_gpu_main)
+            each = f"{1000 * drawing / tiles['rastered']:.0f}" if tiles["rastered"] else ""
+            lines.append(f"| {page} | {phase} | {drawing:.1f} | {each} | "
+                         f"{on_gpu_main[-1]} | {tiles.get('on_gpu', 0)} | "
+                         f"{' | '.join(str(spent[of]) if read else '' for of in CPU_OF)} |")
     if replayed:
         lines += ["", "From recordings:", "", *(f"- {page}: {said}" for page, said in replayed.items())]
     folder = folder or RESULTS
