@@ -11,7 +11,7 @@
 | 1 解析、cascade、`CSSImportRule`（內容由測試塞，還不載入） | ✅ | 2026-12-30 |
 | 2a `<link media>` 不符時不擋 render | ✅ | 2026-12-30 |
 | 2b 載入：請求、擋住 render 和 script、循環、CSP、referrer、`load` 和 `error` | ✅ | 2026-12-30 |
-| 3 改匯入的 sheet、`insertRule('@import')`、DevTools | | |
+| 3 改匯入的 sheet、`insertRule('@import')`、DevTools | ✅ | 2026-12-30 |
 | 4 重複的匯入和收尾 | | |
 
 ## 驗收
@@ -37,6 +37,11 @@
 | CSSOM | `CSSImportRule` 的成員、`insertRule` 和 `deleteRule` 的位置 | `cargo test -p dom_js --test it style_sheets::import`，`test.py wpt css/cssom` |
 | | 匯入的 `CSSStyleSheet`：每次同一個、`ownerRule`、`parentStyleSheet`、`href`、`media` 是同一個物件、別的 origin 的讀不到、經過 GC 還在 | `cargo test -p dom_js --test it style_sheets::imported` |
 | | 改匯入的 sheet 一路換到最外面，但不算改了最外面的原文；`FontFace` 改 descriptor 找得到匯入的 `@font-face` | `cargo test -p dom --test it sheets::` |
+| | `insertRule('@import')` 會下載：插在 `<style>`、`<link>`、匯入的 sheet 裡；來了再觸發一次 `load` 或 `error`；馬上刪掉的、不屬於任何元素的 sheet 裡的不抓；改過的 sheet 之後再來東西，改的還在 | `cargo test -p dom --test it imports::an_import_script`，`cargo test -p shell --test it css_imports::an_import_script`，`test.py wpt css/cssom/insertRule-from-script.html` |
+| | 匯入的 sheet 的 `disabled` 讀得回來、沒有效果；最外面的關掉就全部關掉 | `cargo test -p shell --test it css_imports::an_import_script` |
+| DevTools | 每份 sheet 後面跟著它匯入的，載入失敗的也列；原文是載入的回應；規則和 `@keyframes` 標在自己的 sheet 和位置上；`@import` 的 media | `cargo test -p shell --test it devtools_css::imported_sheets_are_told_with` |
+| | 匯入的來了、改了、刪了時告知，匯入它的那份不算改了；`insertRule` 加的也列 | `cargo test -p shell --test it devtools_css::imported_sheets_coming` |
+| | DevTools 打開之前就載入的，原文再抓一次：不用 CORS，編碼照原來的 | `cargo test -p shell --test it devtools_css::imported_sheets_loaded` |
 
 ## 做過的檢查
 
@@ -105,3 +110,28 @@
 **跑過的檢查**：`cargo test --workspace` 11100 個通過、13 個略過、沒有失敗（第 1 段的不穩定測試這次也過了，還沒修）；`cargo clippy --workspace --all-targets -- -D warnings`、`cargo fmt --check`、`sanity.py` 的 `deps`、`spans`、`boundary`、`tla`、`unsafe`、`tests`、`numerics`、`docs` 都通過；`test.py scenarios css-imports` 通過；上面列的 WPT 目錄（1367 個測試）照新的預期再跑一次，沒有退步；和預期不同的只有 5 個本來就過時、和 `@import` 無關的（現在會過，預期還寫著失敗：`document-without-browsing-context.html`，`css/css-shadow` 的 `host-is-002`、`-005`、`-006`、`host-multiple-003`），沒有動。
 
 **留到第 3 段的**：`insertRule('@import …')` 加進去的還不下載。DevTools 的 stylesheet 清單沒有匯入的 sheet；`<link>` 匯入的到了之後，留給 DevTools 的原文會丟掉，看的時候再抓一次。
+
+### 第 3 段（2026-12-30，macOS，Apple M4）
+
+**改了什麼**：
+
+- `insertRule` 加的 `@import` 會下載，插在 `<style>`、`<link>` 或匯入的 sheet 裡都是。事件、擋不擋、CSP、循環、取消走的是第 2 段那條路。
+- DevTools 的清單列出匯入的 sheet，規則和 `@keyframes` 標在自己的 sheet 和位置上，`@import` 的 media 列在規則上。
+- `<link>` 匯入的到了之後，留給 DevTools 的原文不再丟掉（第 2 段留下的）；匯入的 sheet 的原文也留著。
+
+**和設計不同的**：`RuleSet` 不加「規則是哪一份匯入的」的對照，DevTools 問的時候再找（`README.md` 的「2. Cascade：建 `RuleSet` 時展開」）。
+
+**新的測試**：`css` 的 `import.rs` 1 個，`dom` 的 `imports.rs` 1 個，`shell` 的 `css_imports.rs` 1 個、`devtools_css.rs` 4 個。
+
+**WPT**：`css/cssom/insertRule-from-script.html` 從失敗變成通過，拿掉它的 `.ini`。`css/cssom`、`css/css-cascade`、`css/CSS2`、`css/css-conditional`、`css/mediaqueries`、`css/css-nesting`、`css/css-font-loading`、`css/css-shadow`、`css/css-text/letter-spacing`、`css-module`、`html/semantics/document-metadata`、`html/semantics/interactions-of-styling-and-scripting`、`html/links/stylesheet`、`content-security-policy/style-src`、`referrer-policy/css-integration`、`shadow-dom/declarative`、`resource-timing`，一共 3533 個測試，沒有這一段造成的退步。和預期不同的：
+
+- 現在會過、預期還寫著失敗的：第 2 段列的 5 個，和 `css/CSS2` 的 `new-fc-beside-adjoining-float`、`new-fc-separates-from-float-2`、`clear-on-parent-and-child`、`margin-collapse-009`、`table-anonymous-objects-214`。都沒有動。
+- 失敗的：`css/CSS2/floats/float-nowrap-8`、`-9`。沒有 script 也沒有 `@import`，在 `main` 上就不過（[RFC 0280](../0280-css-paint-gaps/progress.md) 記過）。
+
+**Mutation test**：`mutants-3.toml`。第一輪 20 條，抓到 19。漏掉的那條是多餘的比較（沒改過的 sheet，id 一樣出處就一樣），拿掉之後剩 19 條，全部抓到（重跑了改過的 3 條）。
+
+**找到、沒有動的**：頁面畫出來之後，script 加的 `<link>` 或 `insertRule` 加的 `@import` 還沒來時，整頁的畫面停住；Chromium 不會。`<link>` 本來就這樣，寫進 `docs/limitations.md` 了。
+
+**跑過的檢查**：`cargo test --workspace` 11107 個通過、13 個略過、沒有失敗；`cargo clippy --workspace --all-targets -- -D warnings`、`cargo fmt --check`、`sanity.py` 的 `deps`、`spans`、`boundary`、`tla`、`unsafe`、`tests`、`numerics`、`docs` 都通過；`test.py scenarios css-imports` 通過。
+
+**沒做的**：真的 DevTools 前端沒有看過，只測了協定；由使用者手動看。

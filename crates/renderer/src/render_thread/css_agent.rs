@@ -10,6 +10,8 @@
 //! element matches comes with its sheet, where it and its declarations are
 //! in the sheet's text (the text parsed again, as Blink's
 //! `InspectorStyleSheet` does), and the `@media` and `@supports` it is in.
+//! A sheet that an `@import` imported is one of its own, told after the one
+//! that imports it; the media of the `@import` are its rules'.
 //! An element's `style` attribute is a sheet of its own, not told.
 
 use std::cell::{Cell, RefCell};
@@ -21,7 +23,7 @@ use std::sync::{Arc, Weak};
 use computed_style::ComputedStyle;
 use css::inspector::{SourceDeclaration, SourceRule};
 use css::{CssPropertyValueSet, CssRule, StyleSheetContents as CssStyleSheetContents};
-use dom::{Cx, Dom, ForcedPseudoClasses, NodeId, NodeKind, NodeRef};
+use dom::{Cx, Dom, ForcedPseudoClasses, NodeId, NodeKind, NodeRef, RuleParent, StyleSheetRef};
 use dom_api::{DevToolsPage, FrameLayout};
 use protocol::control_channel::BrowserSender;
 use protocol::renderer::RendererHostMsg;
@@ -52,9 +54,9 @@ struct Session {
     /// seen.
     tracked: Option<Tracked>,
     /// The sheets it was told of (`styleSheetAdded`), not gone since: their
-    /// ids and their contents' addresses as last told (others now: script
-    /// edited them, `styleSheetChanged`).
-    sheets: Vec<(u64, usize)>,
+    /// ids and what script edited them to (`SheetInfo::edit`) as last told
+    /// (another now: `styleSheetChanged`).
+    sheets: Vec<(u64, Edit)>,
     /// The pseudo-classes it forces (`forcePseudoState`), by the elements'
     /// backend ids: the DOM's are every session's together.
     forced: Vec<(NodeId, ForcedPseudoClasses)>,
@@ -66,8 +68,9 @@ struct Tracked {
     style: Option<Arc<ComputedStyle>>,
 }
 
-/// A `<link>` sheet's contents and its text as it came (`CssAgent::link_texts`).
-type LinkText = (Weak<CssStyleSheetContents>, Option<Rc<str>>);
+/// A fetched sheet's source (`css::StyleSheetContents::source`) and its text
+/// as it came (`CssAgent::fetched_texts`).
+type FetchedText = (Weak<()>, Option<Rc<str>>);
 
 /// Blink's `InspectorCSSAgent`, for every session of the page.
 pub(crate) struct CssAgent {
@@ -85,14 +88,14 @@ pub(crate) struct CssAgent {
     /// sheets were last listed (`style::StyleEngine::sheets_version`): they
     /// are listed again once one moves.
     sheets_versions: RefCell<Vec<(NodeId, u64)>>,
-    /// `<link>` sheets' texts as they came, by their contents: kept once a
-    /// DevTools session is attached (`keep_link_text`), or fetched again
+    /// `<link>`s' and `@import`s' sheets' texts as they came: kept once a
+    /// DevTools session is attached (`keep_text`), or fetched again
     /// for one loaded before (`refetched`). `None`: what came again isn't
     /// what the rules are now (CSSOM writes them, as for a sheet with no
     /// text).
-    link_texts: RefCell<Vec<LinkText>>,
-    /// The `<link>` sheets to fetch again for their texts, and the commands
-    /// that wait for them.
+    fetched_texts: RefCell<Vec<FetchedText>>,
+    /// The sheets to fetch again for their texts, and the commands that wait
+    /// for them.
     refetches: RefCell<Vec<Refetch>>,
     /// Sheets' texts parsed for where their rules are, as DevTools asked:
     /// kept while their contents live and their texts stay.
@@ -164,10 +167,10 @@ impl Lines {
     }
 }
 
-/// A `<link>` sheet loaded before DevTools came, fetched again for its text
-/// as the first command asks for it (`getStyleSheetText`).
+/// A `<link>`'s or an `@import`'s sheet loaded before DevTools came, fetched
+/// again for its text as the first command asks for it (`getStyleSheetText`).
 struct Refetch {
-    contents: Weak<CssStyleSheetContents>,
+    contents: Arc<CssStyleSheetContents>,
     /// Its `href`, its `<link>`'s CORS credentials (none: no CORS), and its
     /// document.
     url: String,
@@ -177,6 +180,24 @@ struct Refetch {
     started: bool,
     /// The commands waiting: their sessions and ids.
     waiting: Vec<(String, Value)>,
+}
+
+impl Refetch {
+    fn key(&self) -> usize {
+        Arc::as_ptr(self.contents.source()).addr()
+    }
+}
+
+/// A sheet for the renderer to fetch again (`CssAgent::take_refetches`).
+pub(crate) struct SheetRefetch {
+    /// Which it is, for `CssAgent::refetched`.
+    pub(crate) key: usize,
+    pub(crate) url: String,
+    /// Its CORS credentials (`true`: `use-credentials`); none, no CORS.
+    pub(crate) cors: Option<bool>,
+    pub(crate) document: NodeId,
+    /// The name of the encoding it was decoded in, if that is known.
+    pub(crate) charset: Option<&'static str>,
 }
 
 impl CssAgent {
@@ -193,7 +214,7 @@ impl CssAgent {
             prefix,
             sessions: RefCell::new(HashMap::new()),
             sheets_versions: RefCell::new(Vec::new()),
-            link_texts: RefCell::new(Vec::new()),
+            fetched_texts: RefCell::new(Vec::new()),
             refetches: RefCell::new(Vec::new()),
             sources: RefCell::new(Vec::new()),
             inline_styles: RefCell::new(Vec::new()),
@@ -201,41 +222,51 @@ impl CssAgent {
         }
     }
 
-    /// A `<link>`'s sheet came with `text`, parsed into `contents`, while
-    /// a DevTools session is attached: kept as its text.
-    pub(crate) fn keep_link_text(&self, contents: &Arc<CssStyleSheetContents>, text: &str) {
-        let mut texts = self.link_texts.borrow_mut();
-        texts.retain(|(kept, _)| kept.strong_count() > 0);
-        texts.push((Arc::downgrade(contents), Some(Rc::from(text))));
+    /// A `<link>`'s or an `@import`'s sheet came with `text`, parsed into
+    /// `contents`, while a DevTools session is attached: kept as its text.
+    pub(crate) fn keep_text(&self, contents: &CssStyleSheetContents, text: &str) {
+        self.keep(contents, Some(Rc::from(text)));
     }
 
-    /// The text kept for the `<link>` sheet of `contents`: `Some(None)` if
-    /// what came again isn't what its rules are.
-    fn link_text(&self, contents: &Arc<CssStyleSheetContents>) -> Option<Option<Rc<str>>> {
-        self.link_texts
+    fn keep(&self, contents: &CssStyleSheetContents, text: Option<Rc<str>>) {
+        let mut texts = self.fetched_texts.borrow_mut();
+        texts.retain(|(kept, _)| kept.strong_count() > 0);
+        texts.push((Arc::downgrade(contents.source()), text));
+    }
+
+    /// The text kept for the fetched sheet of `contents`, which script
+    /// didn't edit: `Some(None)` if what came again isn't what its rules are.
+    fn fetched_text(&self, contents: &CssStyleSheetContents) -> Option<Option<Rc<str>>> {
+        self.fetched_texts
             .borrow()
             .iter()
-            .find(|(kept, _)| std::ptr::eq(kept.as_ptr(), Arc::as_ptr(contents)))
+            .find(|(kept, _)| std::ptr::eq(kept.as_ptr(), Arc::as_ptr(contents.source())))
             .map(|(_, text)| text.clone())
     }
 
-    /// The `<link>` sheets to fetch again now, each once: by a key of their
-    /// own (their contents' address), their `href`, CORS credentials
-    /// (`true`: `use-credentials`) and document.
-    pub(crate) fn take_refetches(&self) -> Vec<(usize, String, Option<bool>, NodeId)> {
+    /// The sheets to fetch again now, each once.
+    pub(crate) fn take_refetches(&self) -> Vec<SheetRefetch> {
         let mut refetches = self.refetches.borrow_mut();
         refetches
             .iter_mut()
             .filter(|refetch| !refetch.started)
             .map(|refetch| {
                 refetch.started = true;
-                let key = refetch.contents.as_ptr().addr();
-                (key, refetch.url.clone(), refetch.cors, refetch.document)
+                SheetRefetch {
+                    key: refetch.key(),
+                    url: refetch.url.clone(),
+                    cors: refetch.cors,
+                    document: refetch.document,
+                    charset: refetch
+                        .contents
+                        .url_context()
+                        .and_then(|context| context.charset),
+                }
             })
             .collect()
     }
 
-    /// The `<link>` sheet fetched again (`take_refetches`' `key`) came with
+    /// The sheet fetched again (`take_refetches`' `key`) came with
     /// `text` (none: it failed), parsed against `base`: kept as its text if
     /// it has the rules the sheet has now; the commands waiting answered.
     pub(crate) fn refetched(
@@ -246,23 +277,14 @@ impl CssAgent {
     ) {
         let refetch = {
             let mut refetches = self.refetches.borrow_mut();
-            let Some(at) = refetches
-                .iter()
-                .position(|refetch| refetch.contents.as_ptr().addr() == key)
-            else {
+            let Some(at) = refetches.iter().position(|refetch| refetch.key() == key) else {
                 return;
             };
             refetches.remove(at)
         };
-        let Some(contents) = refetch.contents.upgrade() else {
-            return;
-        };
+        let contents = refetch.contents;
         let kept = text_if_same(text, base, &contents);
-        {
-            let mut texts = self.link_texts.borrow_mut();
-            texts.retain(|(known, _)| known.strong_count() > 0);
-            texts.push((Arc::downgrade(&contents), kept.clone()));
-        }
+        self.keep(&contents, kept.clone());
         let text = kept.map_or_else(|| serialized(&contents), |text| text.to_string());
         for (session, id) in refetch.waiting {
             self.send(&session, &json!({ "id": id, "result": { "text": text } }));
@@ -287,111 +309,150 @@ impl CssAgent {
                     continue;
                 };
                 let markup = self.page_agent.source_of(&frame.id);
-                let markup = markup.as_deref();
-                let frame = frame.id.as_str();
+                let of = SheetsOf {
+                    document,
+                    frame: &frame.id,
+                    markup: markup.as_deref(),
+                };
                 for scope in scopes(cx, document) {
                     let all = cx
                         .owner_sheets_in(scope)
                         .into_iter()
                         .chain(cx.adopted_style_sheets(scope));
-                    // Each sheet's header (`CSS.CSSStyleSheetHeader`, as
-                    // Blink's `InspectorStyleSheet::BuildObjectForStyleSheetInfo`
-                    // has it) and text.
                     for sheet in all {
-                        let id = cx.style_sheet_id(sheet);
-                        let constructed = cx.style_sheet_is_constructed(sheet);
-                        let owner = cx.style_sheet_owner(sheet);
-                        let href = cx.style_sheet_href(sheet);
-                        let inline = owner.is_some() && href.is_none();
-                        let contents = cx.style_sheet_contents(sheet);
-                        // Its source while script hasn't edited its rules;
-                        // after, as CSSOM writes them.
-                        let edited = cx.style_sheet_edited(sheet);
-                        let text = match owner {
-                            Some(owner) if inline && !edited => {
-                                cx.child_text_content(owner).to_string()
-                            }
-                            // A `<link>`'s as it came, if DevTools has it
-                            // (none of an edited one's: an edit's contents
-                            // are others); else, and a constructed one's
-                            // (Chrome's too), as CSSOM writes its rules.
-                            _ => match self.link_text(contents) {
-                                Some(Some(text)) => text.to_string(),
-                                _ => serialized(contents),
-                            },
-                        };
-                        // A `<link>`'s whose text DevTools hasn't: what to
-                        // fetch it again with.
-                        let refetch = owner
-                            .zip(href)
-                            .filter(|_| !edited && self.link_text(contents).is_none())
-                            .map(|(link, href)| Refetch {
-                                contents: Arc::downgrade(contents),
-                                url: href.to_owned(),
-                                cors: cx.get_attribute(link, "crossorigin").map(|value| {
-                                    value.to_str().eq_ignore_ascii_case("use-credentials")
-                                }),
-                                document: cx.node_id(document),
-                                started: false,
-                                waiting: Vec::new(),
-                            });
-                        let source_url = if constructed {
-                            String::new()
-                        } else {
-                            match href {
-                                Some(href) => href.to_owned(),
-                                None => cx
-                                    .document_url(document)
-                                    .map(|url| url.to_string())
-                                    .unwrap_or_default(),
-                            }
-                        };
-                        // An inline sheet's text where its `<style>`'s is in
-                        // the markup; another's at the start.
-                        let (start_line, start_column) = owner
-                            .filter(|_| inline)
-                            .and_then(|owner| {
-                                let line = cx.text_parser_line(owner)?;
-                                text_position(markup?, line, &text)
-                            })
-                            .unwrap_or((0, 0));
-                        let (end_line, end_column) = text_end(start_line, start_column, &text);
-                        let mut header = json!({
-                            "styleSheetId": self.sheet_id(id),
-                            "frameId": frame,
-                            "sourceURL": source_url,
-                            "origin": "regular",
-                            "title": cx.style_sheet_title(sheet).unwrap_or_default(),
-                            "disabled": cx.style_sheet_disabled(sheet),
-                            "isInline": inline,
-                            "isMutable": constructed,
-                            "isConstructed": constructed,
-                            "startLine": start_line,
-                            "startColumn": start_column,
-                            "length": text.encode_utf16().count(),
-                            "endLine": end_line,
-                            "endColumn": end_column,
-                        });
-                        if let Some(owner) = owner {
-                            header["ownerNode"] = cx.node_id(owner).get().into();
-                        }
-                        if !inline {
-                            header["loadingFailed"] = false.into();
-                        }
-                        let media = cx.style_sheet_media(sheet).0;
-                        sheets.push(SheetInfo {
-                            id,
-                            header,
-                            text,
-                            refetch,
-                            contents: contents.clone(),
-                            media: (owner.is_some() && !media.is_empty()).then(|| media.to_owned()),
-                        });
+                        self.list_sheet(cx, &of, sheet, false, &mut sheets);
                     }
                 }
             }
             sheets
         })
+    }
+
+    /// `sheet`, one of `of`, put in `sheets`, then those it imports, each
+    /// followed by its own (Blink's `InspectorCSSAgent::CollectStyleSheets`).
+    /// `failed`: it is an `@import`'s that didn't load.
+    fn list_sheet<'gc>(
+        &self,
+        cx: &Cx<'_, 'gc>,
+        of: &SheetsOf<'_, 'gc>,
+        sheet: StyleSheetRef<'gc>,
+        failed: bool,
+        sheets: &mut Vec<SheetInfo>,
+    ) {
+        let at = sheets.len();
+        sheets.push(self.sheet_info(cx, of, sheet, failed));
+        let mut imports = Vec::new();
+        for (index, import) in css::imports_of(cx.style_sheet_contents(sheet).rules()) {
+            let Some(imported) = cx
+                .rule_at(RuleParent::Sheet(sheet), index)
+                .and_then(|rule| cx.imported_sheet(rule))
+            else {
+                continue;
+            };
+            imports.push((index, cx.style_sheet_id(imported)));
+            let failed = matches!(import.sheet, css::ImportedSheet::Failed(_));
+            self.list_sheet(cx, of, imported, failed, sheets);
+        }
+        sheets[at].imports = imports;
+    }
+
+    /// `sheet`'s header (`CSS.CSSStyleSheetHeader`, as Blink's
+    /// `InspectorStyleSheet::BuildObjectForStyleSheetInfo` has it) and text.
+    fn sheet_info<'gc>(
+        &self,
+        cx: &Cx<'_, 'gc>,
+        of: &SheetsOf<'_, 'gc>,
+        sheet: StyleSheetRef<'gc>,
+        failed: bool,
+    ) -> SheetInfo {
+        let id = cx.style_sheet_id(sheet);
+        let constructed = cx.style_sheet_is_constructed(sheet);
+        let owner = cx.style_sheet_owner(sheet);
+        let href = cx.style_sheet_href(sheet);
+        let inline = owner.is_some() && href.is_none();
+        let contents = cx.style_sheet_contents(sheet);
+        // Its source while script hasn't edited its rules; after, as CSSOM
+        // writes them.
+        let edited = cx.style_sheet_edited(sheet);
+        // A fetched one's as it came, if DevTools has it.
+        let fetched = (href.is_some() && !edited)
+            .then(|| self.fetched_text(contents))
+            .flatten();
+        let text = match (owner, &fetched) {
+            (Some(owner), _) if inline && !edited => cx.child_text_content(owner).to_string(),
+            (_, Some(Some(text))) => text.to_string(),
+            // Else, and a constructed one's (Chrome's too), as CSSOM writes
+            // its rules.
+            _ => serialized(contents),
+        };
+        // One whose text DevTools hasn't: what to fetch it again with.
+        let refetch = href
+            .filter(|_| !edited && !failed && fetched.is_none())
+            .map(|href| Refetch {
+                contents: contents.clone(),
+                url: href.to_owned(),
+                // An `@import`'s is fetched without CORS.
+                cors: owner
+                    .and_then(|link| cx.get_attribute(link, "crossorigin"))
+                    .map(|value| value.to_str().eq_ignore_ascii_case("use-credentials")),
+                document: cx.node_id(of.document),
+                started: false,
+                waiting: Vec::new(),
+            });
+        let source_url = if constructed {
+            String::new()
+        } else {
+            match href {
+                Some(href) => href.to_owned(),
+                None => cx
+                    .document_url(of.document)
+                    .map(|url| url.to_string())
+                    .unwrap_or_default(),
+            }
+        };
+        // An inline sheet's text where its `<style>`'s is in the markup;
+        // another's at the start.
+        let (start_line, start_column) = owner
+            .filter(|_| inline)
+            .and_then(|owner| {
+                let line = cx.text_parser_line(owner)?;
+                text_position(of.markup?, line, &text)
+            })
+            .unwrap_or((0, 0));
+        let (end_line, end_column) = text_end(start_line, start_column, &text);
+        let mut header = json!({
+            "styleSheetId": self.sheet_id(id),
+            "frameId": of.frame,
+            "sourceURL": source_url,
+            "origin": "regular",
+            "title": cx.style_sheet_title(sheet).unwrap_or_default(),
+            "disabled": cx.style_sheet_disabled(sheet),
+            "isInline": inline,
+            "isMutable": constructed,
+            "isConstructed": constructed,
+            "startLine": start_line,
+            "startColumn": start_column,
+            "length": text.encode_utf16().count(),
+            "endLine": end_line,
+            "endColumn": end_column,
+        });
+        if let Some(owner) = owner {
+            header["ownerNode"] = cx.node_id(owner).get().into();
+        }
+        if !inline {
+            header["loadingFailed"] = failed.into();
+        }
+        let media = cx.style_sheet_media(sheet).0;
+        SheetInfo {
+            id,
+            header,
+            text,
+            edited,
+            refetch,
+            contents: contents.clone(),
+            media: (owner.is_some() && !media.is_empty()).then(|| media.to_owned()),
+            imports: Vec::new(),
+        }
     }
 
     /// `sheet`'s text parsed for where its rules are: the one kept, if its
@@ -444,23 +505,49 @@ impl CssAgent {
             "origin": origin,
             "style": style_block.map_or_else(|| json!({ "cssProperties": [], "shorthandEntries": [] }), style_json),
         });
-        // The sheet it is of: none for the UA's.
-        let Some(sheet) = matched.sheet else {
+        // The sheet it is of: none for the UA's. Style knows the outermost,
+        // an element's or an adopted one; it may be in one that imports.
+        let Some(outermost) = matched.sheet else {
             return rule;
         };
-        let id = self.sheet_id(sheet);
+        let place = find_in(sheets, outermost, &|rules| rule_path(rules, matched));
+        let id = self.sheet_id(place.as_ref().map_or(outermost, |place| place.sheet.id));
         rule["styleSheetId"] = id.clone().into();
         rule["style"]["styleSheetId"] = id.clone().into();
-        let Some(sheet) = sheets.iter().find(|info| info.id == sheet) else {
-            return rule;
-        };
-        let Some(path) = rule_path(sheet.contents.rules(), matched) else {
+        let Some(RulePlace {
+            within,
+            sheet,
+            path,
+        }) = place
+        else {
             return rule;
         };
         let source = self.source(sheet);
         let source_url = sheet.header["sourceURL"].clone();
-        // The group rules it is in, the outermost first, and where it is.
+        // The `@import`s its sheet came by and the group rules it is in, the
+        // outermost first, and where it is.
         let (mut media, mut supports, mut types) = (Vec::new(), Vec::new(), Vec::new());
+        for &(importing, at) in &within {
+            let Some(CssRule::Import(import)) = importing.contents.rules().get(at) else {
+                continue;
+            };
+            if import.media.is_empty() {
+                continue;
+            }
+            let mut entry = json!({
+                "text": import.media.to_css(),
+                "source": "importRule",
+                "sourceURL": importing.header["sourceURL"],
+                "styleSheetId": self.sheet_id(importing.id),
+                "mediaList": [],
+            });
+            let source = self.source(importing);
+            if let Some(here) = source.rules.get(at) {
+                entry["range"] = source.lines.range(&source.text, &here.prelude);
+            }
+            media.push(entry);
+            types.push("MediaRule");
+        }
         let mut rules = sheet.contents.rules();
         let mut sources = Some(&source.rules[..]);
         let mut found = None;
@@ -519,16 +606,17 @@ impl CssAgent {
             }
             sources = here.map(|here| &here.rules[..]);
         }
-        // The innermost first, the sheet's own media last (Blink's
-        // `BuildMediaListChain`).
+        // The innermost first, the outermost sheet's own media last (Blink's
+        // `FillAncestorData`).
         media.reverse();
         supports.reverse();
         types.reverse();
-        if let Some(text) = &sheet.media {
+        let outermost = within.first().map_or(sheet, |&(importing, _)| importing);
+        if let Some(text) = &outermost.media {
             media.push(json!({
                 "text": text,
                 "source": "linkedSheet",
-                "sourceURL": source_url,
+                "sourceURL": outermost.header["sourceURL"],
             }));
             types.push("MediaRule");
         }
@@ -712,7 +800,7 @@ impl CssAgent {
                 let method = match session.sheets.iter().find(|(id, _)| *id == sheet.id) {
                     None => "CSS.styleSheetAdded",
                     // Script edited its rules (Blink's `StyleSheetChanged`).
-                    Some(&(_, contents)) if contents != sheet.key() => "CSS.styleSheetChanged",
+                    Some((_, edit)) if !same_edit(edit, &sheet.edit()) => "CSS.styleSheetChanged",
                     Some(_) => continue,
                 };
                 let params = if method == "CSS.styleSheetAdded" {
@@ -722,7 +810,10 @@ impl CssAgent {
                 };
                 told.push((name.clone(), json!({ "method": method, "params": params })));
             }
-            session.sheets = sheets.iter().map(|sheet| (sheet.id, sheet.key())).collect();
+            session.sheets = sheets
+                .iter()
+                .map(|sheet| (sheet.id, sheet.edit()))
+                .collect();
         }
         for (name, message) in told {
             self.send(&name, &message);
@@ -1138,13 +1229,13 @@ impl CssAgent {
                     .into_iter()
                     .find(|sheet| self.sheet_id(sheet.id) == id)
                     .ok_or("No style sheet with given id found")?;
-                // A `<link>`'s loaded before DevTools came: fetched again,
-                // answered once it comes.
+                // A `<link>`'s or an `@import`'s loaded before DevTools came:
+                // fetched again, answered once it comes.
                 if let Some(refetch) = sheet.refetch {
                     let mut refetches = self.refetches.borrow_mut();
                     let known = refetches
                         .iter_mut()
-                        .find(|known| known.contents.ptr_eq(&refetch.contents));
+                        .find(|known| known.key() == refetch.key());
                     let waiting = (name.to_owned(), command_id.clone());
                     match known {
                         Some(known) => known.waiting.push(waiting),
@@ -1459,28 +1550,86 @@ const PSEUDO_TYPES: [(&str, Option<computed_style::PseudoId>); 5] = [
     ("selection", None),
 ];
 
+/// Whose sheets are listed: a frame's document, the frame's id, and the
+/// document's markup if it is known.
+struct SheetsOf<'a, 'gc> {
+    document: NodeRef<'gc>,
+    frame: &'a str,
+    markup: Option<&'a str>,
+}
+
 /// A sheet as `CSS` tells it: its id (`dom::Cx::style_sheet_id`), its
 /// header and its text.
 struct SheetInfo {
     id: u64,
     header: Value,
     text: String,
-    /// A `<link>`'s whose text DevTools hasn't: to fetch it again with.
+    /// Whether script edited its rules.
+    edited: bool,
+    /// A fetched one's whose text DevTools hasn't: to fetch it again with.
     refetch: Option<Refetch>,
     /// Its rules: what its text is the source of, where its rules are found.
     contents: Arc<CssStyleSheetContents>,
     /// Its own media as written (an element's `media`), if any.
     media: Option<String>,
+    /// The sheets it imports that came: where the `@import` is in its rules,
+    /// and the sheet's id.
+    imports: Vec<(usize, u64)>,
 }
 
 impl SheetInfo {
-    /// Its contents' address: another once script edits its rules.
-    fn key(&self) -> usize {
-        Arc::as_ptr(&self.contents).addr()
+    /// What script edited its rules to, if it did: another each time. Not as
+    /// a sheet it imports comes, though its contents are others then: its
+    /// text is the same.
+    fn edit(&self) -> Edit {
+        self.edited.then(|| Arc::downgrade(&self.contents))
     }
 }
 
-/// `text`, a `<link>`'s fetched again (none: it failed), if it parses
+/// `SheetInfo::edit`: held weakly, not by address alone, so that while a
+/// session has it nothing else is put there.
+type Edit = Option<Weak<CssStyleSheetContents>>;
+
+fn same_edit(one: &Edit, other: &Edit) -> bool {
+    match (one, other) {
+        (None, None) => true,
+        (Some(one), Some(other)) => one.ptr_eq(other),
+        _ => false,
+    }
+}
+
+/// Where a rule is: its sheet, its index in each list of rules down to it
+/// there, and the sheets that one is imported by, the outermost first, each
+/// with where the `@import` is in its rules.
+struct RulePlace<'a> {
+    within: Vec<(&'a SheetInfo, usize)>,
+    sheet: &'a SheetInfo,
+    path: Vec<usize>,
+}
+
+/// The place of the rule that `path` finds, in the sheet of `sheets` whose id
+/// is `id` or one that it imports, at any depth.
+fn find_in<'a>(
+    sheets: &'a [SheetInfo],
+    id: u64,
+    path: &dyn Fn(&[CssRule]) -> Option<Vec<usize>>,
+) -> Option<RulePlace<'a>> {
+    let sheet = sheets.iter().find(|sheet| sheet.id == id)?;
+    if let Some(path) = path(sheet.contents.rules()) {
+        return Some(RulePlace {
+            within: Vec::new(),
+            sheet,
+            path,
+        });
+    }
+    sheet.imports.iter().find_map(|&(at, imported)| {
+        let mut place = find_in(sheets, imported, path)?;
+        place.within.insert(0, (sheet, at));
+        Some(place)
+    })
+}
+
+/// `text`, a sheet's fetched again (none: it failed), if it parses
 /// (against `base`) to the rules the sheet has, `contents`.
 fn text_if_same(
     text: Option<String>,

@@ -928,6 +928,8 @@ pub struct StyleSheetContents {
     /// Whether it keeps `@import`s: a constructed sheet's rules have none,
     /// nor may script put one in.
     imports: ImportRules,
+    /// Which text it was parsed from ([`Self::source`]).
+    source: Arc<()>,
     /// The rules whose conditions held by bucket, made the first time a
     /// document cascades it, and shared by every document that adopts it;
     /// made again when one cascades it in an environment where one of its
@@ -998,6 +1000,7 @@ impl StyleSheetContents {
             rules,
             url_context,
             imports,
+            source: Arc::new(()),
             rule_set: Mutex::new(None),
         }
     }
@@ -1012,6 +1015,13 @@ impl StyleSheetContents {
 
     pub fn url_context(&self) -> Option<&UrlContext> {
         self.url_context.as_ref()
+    }
+
+    /// Which text it was parsed from, no other contents' unless they are a
+    /// version of these: a sheet came to one of its `@import`s, or script
+    /// edited its rules. DevTools keeps the text a sheet came as by it.
+    pub fn source(&self) -> &Arc<()> {
+        &self.source
     }
 
     /// What it does with `@import`s.
@@ -1098,6 +1108,7 @@ impl StyleSheetContents {
             rules,
             url_context: self.url_context.clone(),
             imports: self.imports,
+            source: self.source.clone(),
             rule_set: Mutex::new(None),
         }
     }

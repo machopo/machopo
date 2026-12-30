@@ -1086,6 +1086,24 @@ mod tests {
         assert_eq!(constructed.len(), 2);
     }
 
+    /// What was parsed from one text stays told as such as its `@import`s'
+    /// sheets come and script edits it; the same text parsed again isn't.
+    #[test]
+    fn contents_know_what_they_were_parsed_from() {
+        let css = "@import 'a'; p {}";
+        let parsed = sheet(css);
+        assert!(!Arc::ptr_eq(parsed.source(), sheet(css).source()));
+        let imported = Arc::new(sheet("q {}"));
+        let prelude = &parsed.rules()[0].as_import().unwrap().prelude;
+        let came = parsed.with_imported(prelude, &imported).unwrap();
+        assert!(Arc::ptr_eq(came.source(), parsed.source()));
+        assert!(!Arc::ptr_eq(came.source(), imported.source()));
+        let edited = came.insert_rule("r {}", 1).unwrap();
+        assert!(Arc::ptr_eq(edited.source(), parsed.source()));
+        let without = edited.delete_rule(0).unwrap();
+        assert!(Arc::ptr_eq(without.source(), parsed.source()));
+    }
+
     /// The sheet of an `@import` at any depth comes in its place; the other
     /// rules, and what the rule was written with, are the same.
     #[test]

@@ -240,10 +240,11 @@ impl<'gc> Cx<'_, 'gc> {
     /// those whose sheets are still to come and weren't asked for. What is
     /// never to be fetched is settled here instead: one whose sheet is
     /// itself among those it is in, or too deep, has none; one whose URL
-    /// doesn't parse failed. A `<style>` with none at all has loaded.
+    /// doesn't parse failed. A `<style>` whose text turns out to have none
+    /// has loaded.
     pub fn take_imports_to_load(&self, owner: NodeRef<'gc>) -> Vec<css::PendingImport> {
         if self.style_waits_with_no_import(owner) {
-            self.style_loaded(owner);
+            self.style_imports_nothing(owner);
             return Vec::new();
         }
         let Some(sheet) = self.owner_sheet(owner) else {
@@ -255,7 +256,7 @@ impl<'gc> Cx<'_, 'gc> {
         let mut imports = self.style_sheet_contents(sheet).pending_imports(asked);
         if imports.is_empty() {
             if self.is_style_element(owner) {
-                self.style_loaded(owner);
+                self.style_imports_nothing(owner);
             }
             return imports;
         }
@@ -284,6 +285,18 @@ impl<'gc> Cx<'_, 'gc> {
         imports
     }
 
+    /// `style`, a `<style>` listed as it might import something, has nothing
+    /// to load: it has loaded, if it is its text that was to be looked at,
+    /// not an `@import` that script put in and took out again.
+    fn style_imports_nothing(&self, style: NodeRef<'gc>) {
+        if self
+            .existing_element_data(style)
+            .is_some_and(|data| data.imports_loading.replace(false))
+        {
+            self.style_loaded(style);
+        }
+    }
+
     /// The sheet of the `@import` of `prelude`, one of those `owner`'s sheet
     /// has at any depth, is `imported` now, if it is still there; what that
     /// imports is to be asked for.
@@ -304,8 +317,8 @@ impl<'gc> Cx<'_, 'gc> {
         }
     }
 
-    /// `owner`, whose sheet had `@import`s to load, fires its event once
-    /// they have, or (not `loading`) doesn't.
+    /// `owner`, whose sheet has `@import`s to load, or may, fires its event
+    /// once they have, or (not `loading`) doesn't.
     pub(crate) fn set_imports_loading(&self, owner: NodeRef<'gc>, loading: bool) {
         // A processing instruction has no events.
         if self.kind(owner) != crate::NodeKind::Element {

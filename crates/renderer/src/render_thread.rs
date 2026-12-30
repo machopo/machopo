@@ -969,7 +969,7 @@ struct LocalRootWidget {
     render_frames: render_frame::RenderFrames,
     dom_agent: Rc<dom_agent::DomAgent>,
     css_agent: Rc<css_agent::CssAgent>,
-    css_refetches: std::collections::HashMap<u64, (usize, dom_api::FrameId)>,
+    css_refetches: std::collections::HashMap<u64, (usize, dom_api::FrameId, Option<&'static str>)>,
     overlay_agent: Rc<overlay_agent::OverlayAgent>,
     page_agent: Rc<page_agent::PageAgent>,
     network_agent: Rc<network_agent::NetworkAgent>,
@@ -4997,9 +4997,9 @@ impl ActiveRoot<'_> {
                 .or_else(|| dom.sent_script(request_id).map(|sent| sent.url))
                 .or_else(|| dom.sent_sheet(request_id).map(|sent| sent.url))
         });
-        if let Some((key, frame)) = self.root.css_refetches.remove(&request_id) {
+        if let Some((key, frame, charset)) = self.root.css_refetches.remove(&request_id) {
             self.log_load(request_id, url.as_deref(), &result);
-            self.css_refetched(key, frame, &result);
+            self.css_refetched(key, frame, charset, &result);
             return;
         }
         self.log_load(request_id, url.as_deref(), &result);

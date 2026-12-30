@@ -10,8 +10,8 @@ use std::sync::Arc;
 use css::{ImportedSheet, PendingImport, StyleSheetContents};
 use dom::names::event::{ERROR, LOAD};
 use dom::{
-    Cx, Dom, ElementTaskKind, ListenerFlags, NodeId, NodeRef, QualName, RuleParent, Rules,
-    ScriptFlags, SentImport, SentSheet, ShadowRootInit, ShadowRootMode, SlotAssignmentMode,
+    CssStyleSheet, Cx, Dom, ElementTaskKind, ListenerFlags, NodeId, NodeRef, QualName, RuleParent,
+    Rules, ScriptFlags, SentImport, SentSheet, ShadowRootInit, ShadowRootMode, SlotAssignmentMode,
     TargetRef,
 };
 use elise::Gc;
@@ -424,15 +424,11 @@ fn an_import_is_unwanted_once_it_is_gone() {
         assert!(unwanted(cx).is_empty(), "back within the task");
 
         // One rule gone: the other's sheet is what is left to wait for.
-        let delete = || {
-            let sheet = cx.owner_sheet(style).unwrap();
-            let without = cx.style_sheet_contents(sheet).delete_rule(0).unwrap();
-            cx.css_rule_deleted(RuleParent::Sheet(sheet), Rules::Sheet(without), 0);
-        };
-        delete();
+        let sheet = cx.owner_sheet(style).unwrap();
+        delete(cx, sheet, 0);
         assert_eq!(unwanted(cx), [1]);
         assert_eq!(queued(cx, body), (vec![], 0));
-        delete();
+        delete(cx, sheet, 0);
         assert_eq!(unwanted(cx), [2]);
         assert_eq!(queued(cx, body), (vec![LOAD], 0), "none left");
         assert!(!cx.has_load_requests(document));
@@ -449,6 +445,82 @@ fn an_import_is_unwanted_once_it_is_gone() {
         cx.remove(style);
         assert_eq!(unwanted(cx), [4]);
         assert_eq!(queued(cx, body), (vec![], 0), "it is gone");
+    });
+}
+
+/// `css` put in `sheet` at `index` (`insertRule`).
+fn insert<'gc>(cx: &Cx<'_, 'gc>, sheet: Gc<'gc, CssStyleSheet>, css: &str, index: usize) {
+    let edited = cx.style_sheet_contents(sheet).insert_rule(css, index);
+    let edited = Rules::Sheet(edited.unwrap());
+    cx.css_rule_inserted(RuleParent::Sheet(sheet), edited, index);
+}
+
+/// `sheet`'s rule at `index` taken out (`deleteRule`).
+fn delete<'gc>(cx: &Cx<'_, 'gc>, sheet: Gc<'gc, CssStyleSheet>, index: usize) {
+    let without = cx.style_sheet_contents(sheet).delete_rule(index).unwrap();
+    cx.css_rule_deleted(RuleParent::Sheet(sheet), Rules::Sheet(without), index);
+}
+
+/// An `@import` that script puts in an element's sheet, or in one that
+/// imports, is asked for as those written in it are, and the element has
+/// its event again once it came (as in Blink). None is for one put in where
+/// no element's sheet is, or gone again by the time it is looked at.
+#[test]
+fn an_import_script_puts_in_is_asked_for() {
+    let mut dom = crate::run::dom();
+    dom.mutate(|cx| {
+        let body = page(cx);
+        let style = style(cx, body, "p {}");
+        let sheet = cx.owner_sheet(style).unwrap();
+        assert_eq!(queued(cx, body), (vec![], 1), "its text's");
+        loaded(cx, body, &[]);
+
+        insert(cx, sheet, "q {}", 0);
+        insert(cx, sheet, "@import 'no.css' supports(not (top: 0));", 0);
+        assert!(listed(cx, body, &[]), "nothing to ask for");
+        insert(cx, sheet, "@import 'a.css';", 0);
+        assert!(listed(cx, body, &[style]));
+        assert_eq!(ask(cx, style, 1), ["https://example.test/a.css"]);
+        let a = contents("https://example.test/x/a.css", "a {}");
+        come(cx, 1, &ImportedSheet::Loaded(a));
+        assert_eq!(cx.take_imports_event(style), Some(LOAD));
+
+        // In the imported sheet: its URL against that one's.
+        let rule = cx.rule_at(RuleParent::Sheet(sheet), 0).unwrap();
+        let imported = cx.imported_sheet(rule).unwrap();
+        insert(cx, imported, "@import 'b.css';", 0);
+        assert!(listed(cx, body, &[style]));
+        assert_eq!(ask(cx, style, 2), ["https://example.test/x/b.css"]);
+        come(cx, 2, &ImportedSheet::failed());
+        assert_eq!(cx.take_imports_event(style), Some(ERROR));
+
+        // Taken out again before it is looked at: there is no event of it.
+        insert(cx, sheet, "@import 'c.css';", 0);
+        delete(cx, sheet, 0);
+        assert!(listed(cx, body, &[style]));
+        assert!(ask(cx, style, 3).is_empty());
+        cx.queue_imports_event(style);
+        assert_eq!(queued(cx, body), (vec![], 0));
+
+        // The `@import` it came by gone, or its element.
+        delete(cx, sheet, 0);
+        insert(cx, imported, "@import 'd.css';", 0);
+        assert!(listed(cx, body, &[]));
+        cx.remove(style);
+        insert(cx, sheet, "@import 'e.css';", 0);
+        cx.append_child(body, link(cx, body)).unwrap();
+        assert!(
+            !cx.take_sheets_to_load(cx.document_of(body))
+                .iter()
+                .any(|&owner| Gc::ptr_eq(owner, style))
+        );
+
+        // Its text's, all taken out by script before it is looked at: it
+        // has loaded.
+        let emptied = self::style(cx, body, "@import 'f.css';");
+        delete(cx, cx.owner_sheet(emptied).unwrap(), 0);
+        assert!(ask(cx, emptied, 4).is_empty());
+        assert_eq!(queued(cx, body), (vec![], 1));
     });
 }
 
@@ -491,8 +563,7 @@ fn a_link_keeps_what_its_sheet_imported() {
         assert_eq!(ask(cx, link, 3), ["https://example.test/c.css"]);
         // Script's edit is of that sheet alone; what comes, of both.
         let sheet = cx.owner_sheet(link).unwrap();
-        let without = cx.style_sheet_contents(sheet).delete_rule(3).unwrap();
-        cx.css_rule_deleted(RuleParent::Sheet(sheet), Rules::Sheet(without), 3);
+        delete(cx, sheet, 3);
         come(
             cx,
             3,

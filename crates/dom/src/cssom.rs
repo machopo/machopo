@@ -553,6 +553,7 @@ impl<'gc> Cx<'_, 'gc> {
         } else if !self.is_css_type(style) || self.window_of(self.document_of(style)).is_none() {
             // Nothing to load, and no event.
         } else if self.element_data(style).load_due.get() || self.child_text_may_import(style) {
+            self.set_imports_loading(style, true);
             self.sheet_may_load(style);
         } else {
             self.style_loaded(style);
@@ -945,9 +946,21 @@ impl<'gc> Cx<'_, 'gc> {
     }
 
     /// `parent`'s rules are `new` now, with a rule put in at `index`
-    /// (CSSOM's "insert a CSS rule"): its object made if the others' are.
+    /// (CSSOM's "insert a CSS rule"): its object made if the others' are,
+    /// and an `@import`'s sheet to be asked for.
     pub fn css_rule_inserted(&self, parent: RuleParent<'gc>, new: Rules, index: usize) {
         self.set_rules(parent, new);
+        if let RuleParent::Sheet(sheet) = parent
+            && self
+                .style_sheet_contents(sheet)
+                .rules()
+                .get(index)
+                .and_then(Rule::as_import)
+                .is_some_and(|import| matches!(import.sheet, css::ImportedSheet::Pending))
+            && let Some(owner) = self.outermost_owner(sheet)
+        {
+            self.sheet_may_load(owner);
+        }
         let Some(objects) = self.rule_objects_member(parent).get(self.gc) else {
             return;
         };
@@ -1074,6 +1087,16 @@ impl<'gc> Cx<'_, 'gc> {
     }
 
     // --- Imported sheets.
+
+    /// The element whose sheet `sheet` is, or, at any depth, is imported by:
+    /// none if an `@import` on the way was taken out, or the outermost sheet
+    /// is no element's any more.
+    fn outermost_owner(&self, mut sheet: Gc<'gc, CssStyleSheet>) -> Option<NodeRef<'gc>> {
+        while let Some(rule) = sheet.owner_rule.get(self.gc) {
+            sheet = rule.sheet.get(self.gc)?;
+        }
+        self.style_sheet_owner(sheet)
+    }
 
     /// `rule`'s `styleSheet`, the same each time: `None` if it isn't an
     /// `@import`, or its sheet hasn't come or won't.

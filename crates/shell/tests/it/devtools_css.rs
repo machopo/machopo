@@ -5,8 +5,8 @@
 //! that match, its inline style and presentational hints, its layout
 //! parent; the fonts of its text; its style followed while Computed is
 //! open; the overlay label's styles; all of it while script is paused too;
-//! the style sheets, with their texts, told as they come and go, and the
-//! sheet each rule is of.
+//! the style sheets, those `@import`s imported too, with their texts, told
+//! as they come and go, and the sheet each rule is of.
 
 use net::test_server::Route;
 use serde_json::{Value, json};
@@ -815,6 +815,39 @@ fn a_new_frames_sheet_is_told_though_it_is_drawn_as_it_commits() {
     page.event("CSS.styleSheetRemoved");
 }
 
+/// How many times `server` was asked for `target`.
+fn asked(server: &net::test_server::TestServer, target: &str) -> usize {
+    server
+        .requests()
+        .iter()
+        .filter(|request| request.target == target)
+        .count()
+}
+
+/// The page of `server` at `/`, which asks for `/loaded` once it has: a
+/// session that came after that, with `DOM` and `CSS` on.
+fn loaded_before(server: &net::test_server::TestServer) -> (Machopo, Client) {
+    let machopo = Machopo::start();
+    // A tab of its own, which no session has as it loads.
+    let (status, body) = machopo.http("PUT", &format!("/json/new?{}", server.url("/")));
+    assert_eq!(status, 200, "{body}");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while asked(server, "/loaded") == 0 {
+        assert!(std::time::Instant::now() < deadline, "the page loads");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    let opened: Value = serde_json::from_str(&body).unwrap();
+    let url = format!(
+        "ws://127.0.0.1:{}/devtools/page/{}",
+        machopo.port,
+        opened["id"].as_str().unwrap()
+    );
+    let mut page = machopo.connect(&url, None).expect("connects");
+    result(page.call(None, "DOM.enable", json!({})));
+    result(page.call(None, "CSS.enable", json!({})));
+    (machopo, page)
+}
+
 /// A `<link>`'s sheet loaded before DevTools came is fetched again as its
 /// text is first asked for, as its `<link>` fetched it (with CORS for one
 /// with `crossorigin`): the text as it came now if it has the sheet's
@@ -846,31 +879,8 @@ fn link_sheets_loaded_before_devtools_are_fetched_again() {
         ("/b.css", Route::ok("text/css", "/* b */ p { color: red }")),
         ("/loaded", Route::ok("text/plain", "")),
     ]);
-    let machopo = Machopo::start();
-    // A tab of its own, which no session has as it loads.
-    let (status, body) = machopo.http("PUT", &format!("/json/new?{}", server.url("/")));
-    assert_eq!(status, 200, "{body}");
-    let requests = |target: &str| {
-        server
-            .requests()
-            .iter()
-            .filter(|request| request.target == target)
-            .count()
-    };
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
-    while requests("/loaded") == 0 {
-        assert!(std::time::Instant::now() < deadline, "the page loads");
-        std::thread::sleep(std::time::Duration::from_millis(20));
-    }
-    let opened: Value = serde_json::from_str(&body).unwrap();
-    let url = format!(
-        "ws://127.0.0.1:{}/devtools/page/{}",
-        machopo.port,
-        opened["id"].as_str().unwrap()
-    );
-    let mut page = machopo.connect(&url, None).expect("connects");
-    result(page.call(None, "DOM.enable", json!({})));
-    result(page.call(None, "CSS.enable", json!({})));
+    let requests = |target: &str| asked(&server, target);
+    let (_machopo, mut page) = loaded_before(&server);
     let headers = added(&mut page);
     let d_url = gone.url("/d.css");
     drop(gone);
@@ -926,6 +936,306 @@ fn link_sheets_loaded_before_devtools_are_fetched_again() {
     assert_eq!(origins, [Some(origin.clone()), Some(origin)]);
     // Nothing came: the rules.
     assert_eq!(sheet_text(&mut page, &id(&d_url)), "p { top: 0px; }\n");
+}
+
+/// The paths of `headers`' URLs.
+fn paths(headers: &[Value]) -> Vec<String> {
+    headers
+        .iter()
+        .map(|header| {
+            let url = header["sourceURL"].as_str().unwrap();
+            url::Url::parse(url).unwrap().path().to_owned()
+        })
+        .collect()
+}
+
+/// A sheet that an `@import` imported is told after the one that imports it
+/// and that one's earlier ones (Blink's `CollectStyleSheets`), one that
+/// didn't load too: no element's, at its own URL, its text as it came. A
+/// rule in it, and a `@keyframes`, is of it, where it is in its text; its
+/// media are what it is in there, then its `@import`s', each where it is in
+/// the sheet that has it, the element's last.
+#[test]
+fn imported_sheets_are_told_with_their_rules() {
+    let b = "/* b */\n@import 'd.css' (min-width: 2px);\n.a { left: 1px }";
+    let d = "@media (min-width: 3px) {\n  .a { top: 1px }\n}\n@keyframes k { to { top: 0 } }";
+    let (_machopo, mut page, document, server) = css_site(&[
+        (
+            "/",
+            Route::ok(
+                "text/html",
+                "<!DOCTYPE html><link rel=stylesheet href=/css/a.css media=all>\
+                 <style>@import '/e.css'; p { color: red }</style>\
+                 <p class=a style='animation: k 1s paused'>p</p>",
+            ),
+        ),
+        (
+            "/css/a.css",
+            Route::ok(
+                "text/css",
+                "@import 'b.css' layer(x) screen;\n@import 'gone.css';\n@import 'c.css';",
+            ),
+        ),
+        ("/css/b.css", Route::ok("text/css", b)),
+        ("/css/c.css", Route::ok("text/css", "p { right: 1px }")),
+        ("/css/d.css", Route::ok("text/css", d)),
+        ("/e.css", Route::ok("text/css", ".a { bottom: 1px }")),
+    ]);
+    let headers = added(&mut page);
+    assert_eq!(
+        paths(&headers),
+        [
+            "/css/a.css",
+            "/css/b.css",
+            "/css/d.css",
+            "/css/gone.css",
+            "/css/c.css",
+            "/",
+            "/e.css"
+        ]
+    );
+    let id = |at: usize| headers[at]["styleSheetId"].clone();
+    for (at, header) in headers.iter().enumerate() {
+        assert_eq!(header["isInline"], at == 5, "{header}");
+        assert_eq!(
+            header.get("ownerNode").is_some(),
+            at == 0 || at == 5,
+            "{header}"
+        );
+        assert_eq!(header["isConstructed"], false);
+        assert_eq!(header["frameId"], headers[0]["frameId"]);
+        let failed = (at != 5).then_some(json!(at == 3));
+        assert_eq!(header.get("loadingFailed"), failed.as_ref(), "{header}");
+    }
+    assert_eq!(sheet_text(&mut page, &id(1)), b);
+    assert_eq!(sheet_text(&mut page, &id(2)), d);
+    assert_eq!(sheet_text(&mut page, &id(3)), "");
+    assert_eq!(headers[2]["length"], d.len());
+    // As they came: none fetched again.
+    for target in ["/css/a.css", "/css/b.css", "/css/d.css", "/css/gone.css"] {
+        assert_eq!(asked(&server, target), 1, "{target}");
+    }
+
+    let (rules, _) = author_rules(&mut page, &document, "p");
+    let of = |property: &str| {
+        rules
+            .iter()
+            .find(|rule| rule["style"]["cssProperties"][0]["name"] == property)
+            .unwrap_or_else(|| panic!("{property}: {rules:?}"))
+    };
+    let place = |rule: &Value| range(&rule["selectorList"]["selectors"][0]["range"]);
+    for (property, sheet, at) in [
+        ("left", 1, (2, 0, 2, 2)),
+        ("top", 2, (1, 2, 1, 4)),
+        ("right", 4, (0, 0, 0, 1)),
+        ("color", 5, (0, 17, 0, 18)),
+        ("bottom", 6, (0, 0, 0, 2)),
+    ] {
+        let rule = of(property);
+        assert_eq!(rule["styleSheetId"], id(sheet), "{property}");
+        assert_eq!(rule["style"]["styleSheetId"], id(sheet), "{property}");
+        if property != "color" {
+            assert_eq!(place(rule), at, "{property}");
+        }
+    }
+    let media = |rule: &Value| -> Vec<(Value, Value, Value, Option<SourceRange>)> {
+        rule["media"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|media| {
+                (
+                    media["text"].clone(),
+                    media["source"].clone(),
+                    media["sourceURL"].clone(),
+                    media.get("range").map(range),
+                )
+            })
+            .collect()
+    };
+    let (a_url, b_url, d_url) = (
+        json!(server.url("/css/a.css")),
+        json!(server.url("/css/b.css")),
+        json!(server.url("/css/d.css")),
+    );
+    assert_eq!(
+        media(of("top")),
+        [
+            (
+                json!("(min-width: 3px)"),
+                json!("mediaRule"),
+                d_url,
+                Some((0, 7, 0, 23))
+            ),
+            (
+                json!("(min-width: 2px)"),
+                json!("importRule"),
+                b_url,
+                Some((1, 8, 1, 32))
+            ),
+            (
+                json!("screen"),
+                json!("importRule"),
+                a_url.clone(),
+                Some((0, 8, 0, 31))
+            ),
+            (json!("all"), json!("linkedSheet"), a_url.clone(), None),
+        ]
+    );
+    assert_eq!(of("top")["media"][1]["styleSheetId"], id(1));
+    assert_eq!(of("top")["media"][2]["styleSheetId"], id(0));
+    assert_eq!(
+        of("top")["ruleTypes"],
+        json!(["MediaRule", "MediaRule", "MediaRule", "MediaRule"])
+    );
+    // An `@import` with no media adds none.
+    assert_eq!(
+        media(of("right")),
+        [(json!("all"), json!("linkedSheet"), a_url, None)]
+    );
+    assert_eq!(media(of("bottom")), []);
+
+    let p = node(&mut page, &document, "p");
+    let matched = result(page.call(None, "CSS.getMatchedStylesForNode", json!({ "nodeId": p })));
+    let keyframes = &matched["cssKeyframesRules"][0];
+    assert_eq!(
+        keyframes["keyframes"][0]["styleSheetId"],
+        id(2),
+        "{keyframes}"
+    );
+    assert_eq!(range(&keyframes["animationName"]["range"]), (3, 11, 3, 12));
+}
+
+/// An imported sheet is told come as it loads, which isn't a change of the
+/// one that imports it (its text is the same); script's edit of it is one
+/// of it alone; gone with its `@import`. One that `insertRule` puts in is
+/// told as it loads too.
+#[test]
+fn imported_sheets_coming_and_going_are_told() {
+    let gate = net::test_server::Gate::new();
+    let a = "@import 'b.css'; p { left: 1px }";
+    let (_machopo, mut page, _document, _server) = css_site(&[
+        ("/", Route::ok("text/html", "<!DOCTYPE html><p>p</p>")),
+        ("/a.css", Route::ok("text/css", a)),
+        (
+            "/b.css",
+            Route::ok("text/css", "p { top: 1px }").held(&gate),
+        ),
+        ("/c.css", Route::ok("text/css", "/* c */")),
+    ]);
+    assert!(added(&mut page).is_empty());
+    // Not for the screen, or the frame would wait for all it imports.
+    evaluate(
+        &mut page,
+        "document.body.insertAdjacentHTML('beforeend', '<link rel=stylesheet media=print href=/a.css>')",
+        None,
+    );
+    let mut come = || page.event("CSS.styleSheetAdded")["params"]["header"].clone();
+    let outer = come();
+    gate.open();
+    let inner = come();
+    assert_eq!(paths(&[outer.clone(), inner.clone()]), ["/a.css", "/b.css"]);
+    let (outer, inner) = (&outer["styleSheetId"], &inner["styleSheetId"]);
+    assert_eq!(sheet_text(&mut page, outer), a);
+    two_frames(&mut page);
+    assert!(page.take_events("CSS.styleSheet").is_empty());
+
+    let imported = "document.styleSheets[0].cssRules[0].styleSheet";
+    evaluate(&mut page, &format!("{imported}.deleteRule(0)"), None);
+    assert_eq!(
+        &page.event("CSS.styleSheetChanged")["params"]["styleSheetId"],
+        inner
+    );
+    assert_eq!(sheet_text(&mut page, inner), "");
+    assert_eq!(sheet_text(&mut page, outer), a);
+    two_frames(&mut page);
+    assert!(page.take_events("CSS.styleSheet").is_empty());
+
+    evaluate(
+        &mut page,
+        &format!("{imported}.insertRule('@import \"c.css\"')"),
+        None,
+    );
+    let inserted = page.event("CSS.styleSheetAdded")["params"]["header"].clone();
+    assert_eq!(paths(std::slice::from_ref(&inserted)), ["/c.css"]);
+    assert_eq!(sheet_text(&mut page, &inserted["styleSheetId"]), "/* c */");
+    page.take_events("CSS.styleSheetChanged");
+
+    evaluate(&mut page, "document.styleSheets[0].deleteRule(0)", None);
+    let mut gone =
+        [(); 2].map(|()| page.event("CSS.styleSheetRemoved")["params"]["styleSheetId"].to_string());
+    gone.sort_unstable();
+    let mut expected = [inner, &inserted["styleSheetId"]].map(Value::to_string);
+    expected.sort_unstable();
+    assert_eq!(gone, expected);
+    two_frames(&mut page);
+    assert!(page.take_events("CSS.styleSheetRemoved").is_empty());
+}
+
+/// An imported sheet loaded before DevTools came is fetched again for its
+/// text as its `@import` fetched it: without CORS, whatever its `<link>`
+/// had, and decoded as it was, in the encoding of the sheet that imports it.
+#[test]
+fn imported_sheets_loaded_before_devtools_are_fetched_again() {
+    let latin = b"p { content: '\xe9' }".to_vec();
+    let html = "<!DOCTYPE html><meta charset=utf-8>\
+                <link rel=stylesheet crossorigin href=/a.css>\
+                <p>p</p><script>onload = () => fetch('/loaded');</script>";
+    let server = server(&[
+        ("/", Route::ok("text/html", html)),
+        (
+            "/a.css",
+            Route::ok("text/css; charset=windows-1252", "@import 'b.css';")
+                .with_header("Access-Control-Allow-Origin", "*"),
+        ),
+        ("/b.css", Route::ok("text/css", latin)),
+        ("/loaded", Route::ok("text/plain", "")),
+    ]);
+    let (_machopo, mut page) = loaded_before(&server);
+    let headers = added(&mut page);
+    assert_eq!(paths(&headers), ["/a.css", "/b.css"]);
+    assert_eq!(asked(&server, "/b.css"), 1);
+    assert_eq!(
+        sheet_text(&mut page, &headers[1]["styleSheetId"]),
+        "p { content: 'é' }"
+    );
+    assert_eq!(asked(&server, "/b.css"), 2);
+    let modes: Vec<Option<String>> = server
+        .requests()
+        .iter()
+        .filter(|request| request.target == "/b.css")
+        .map(|request| request.header("sec-fetch-mode").map(str::to_owned))
+        .collect();
+    assert_eq!(
+        modes,
+        [Some("no-cors".to_owned()), Some("no-cors".to_owned())]
+    );
+}
+
+/// Every change of a sheet's text is told, though what it was parsed from is
+/// let go of each time (nothing else is taken for it).
+#[test]
+fn each_replaced_text_is_told_changed() {
+    let (_machopo, mut page, _document, _server) = css_page(
+        "<!DOCTYPE html><p>p</p><script>\
+         const sheet = new CSSStyleSheet(); document.adoptedStyleSheets = [sheet];</script>",
+    );
+    let id = added(&mut page)[0]["styleSheetId"].clone();
+    for at in 0..20 {
+        evaluate(
+            &mut page,
+            &format!("for (let i = 0; i < 4; i++) sheet.replaceSync(`p {{ top: {at}px }}`)"),
+            None,
+        );
+        assert_eq!(
+            page.event("CSS.styleSheetChanged")["params"]["styleSheetId"],
+            id
+        );
+        assert_eq!(
+            sheet_text(&mut page, &id),
+            format!("p {{ top: {at}px; }}\n")
+        );
+    }
 }
 
 /// A `CSS.SourceRange` as (start line, start column, end line, end column).

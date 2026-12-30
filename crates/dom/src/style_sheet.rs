@@ -57,6 +57,9 @@ pub struct CssStyleSheet {
     pub(crate) media_list: Member<crate::cssom::MediaList>,
 }
 
+/// A sheet in an operation, as [`NodeRef`] is a node.
+pub type StyleSheetRef<'gc> = Gc<'gc, CssStyleSheet>;
+
 /// A sheet's contents at one time.
 #[derive(GcObject)]
 pub struct SheetContents {

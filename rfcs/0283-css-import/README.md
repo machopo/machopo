@@ -1,7 +1,7 @@
 # RFC 0283：`@import`
 
 - 開始日期：2026-12-30
-- 狀態：🚧 已排程：2026-12-30（已決定的事項第 1 到 3 條；第 1、2 段做完）
+- 狀態：🚧 已排程：2026-12-30（已決定的事項第 1 到 4 條；第 1 到 3 段做完）
 - 細節：`details.md`；進度和驗收：`progress.md`
 
 [RFC 0278](../0278-html-css-dom-roadmap/README.md) 路線圖的 C8。
@@ -89,7 +89,7 @@
 
 - **失效**：匯入的 sheet 載入完或被改了，換掉的是一整條 `Import`。`changed_rules` 用 `prelude` 認出兩邊是同一條，兩邊的 media 都符合時往裡面比，只算真的來去的規則。media 不符的不往裡面比：它的規則沒有套用，來了也不用重算。
 - **`is_large_rule_list`**：算規則數時把匯入的算進去。
-- **DevTools 的「哪一份 sheet」**：`RuleSet` 的規則現在記的是最外面的 sheet 的編號，要加一份對照，指到匯入的那一份。
+- **DevTools 的「哪一份 sheet」**：`RuleSet` 的規則記的是最外面的 sheet 的編號。DevTools 問的時候，從那一份開始，往它匯入的裡面找到規則為止；不在 `RuleSet` 裡加對照（原本的打算），沒開 DevTools 的頁面就不用付記憶體。
 - **`@scope` 沒有寫 root 時**：是最外面那個 `<style>` 或 `<link>` 的 parent（規範的寫法）。
 - **巢狀的 `scope()`**：外面的 `@import … scope()` 和裡面的都要成立。
 
@@ -116,7 +116,7 @@
 - `CSSImportRule`：`href`、`media`、`styleSheet`、`layerName`、`supportsText`、`cssText`。`styleSheet` 第一次問時才做 `CSSStyleSheet` 物件，之後都是同一個；`media` 和 `styleSheet.media` 是同一個 `MediaList`。
 - 匯入的 `CSSStyleSheet`：`ownerRule` 是那條規則，`parentStyleSheet` 是匯入它的，`ownerNode` 是 `null`，`href` 是解析過的 URL。規則從 sheet 移走之後 `parentStyleSheet` 是 `null`。
 - 改匯入的 sheet（`insertRule`、`style.color = …`）照第 1 節換到最外面。
-- `insertRule('@import …')` 收，並開始載入；位置不對是 `HierarchyRequestError`（其他規則前面不能插到 `@import` 之前，`@import` 不能插到其他規則之後）；constructed sheet 是 `SyntaxError`。
+- `insertRule('@import …')` 收，並開始載入，插在匯入的 sheet 裡也是；來了之後，最外面的元素再觸發一次 `load` 或 `error`（和 Blink 一樣，只有插在匯入的 sheet 裡時 Blink 不觸發）；位置不對是 `HierarchyRequestError`（其他規則前面不能插到 `@import` 之前，`@import` 不能插到其他規則之後）；constructed sheet 是 `SyntaxError`。
 - 條件的寫法照 Chromium：`layer`、`supports()`、`scope()` 照這個順序，`scope()` 裡的 selector 要有括號。css-cascade-6 現在的草稿比較寬（`details.md` 的「規範說的」）。
 
 ### 測試
@@ -168,13 +168,13 @@
    - 不選「符合時才抓」：規範允許，也最省流量，但條件變成符合的那一刻會先閃出沒有樣式的畫面，還要在 media 重新判斷時觸發下載。
    - `<link media>` 不符時原本不擋 script，但照樣擋 render，和 Chromium 不同；`<link media="print" onload="this.media='all'">` 這種延後載入的寫法因此沒有用。
 3. **匯入最多 128 層**：最外面的 sheet 是第 0 層，第 128 層的 sheet 裡的 `@import` 不送請求，也不算失敗，和循環一樣。伺服器可以讓每一份都再匯入一個新的 URL，永遠不停，而走訪匯入的程式是遞迴的：量到 1 萬層沒事、3 萬層用完 stack（`details.md` 的「匯入很多層」）。不選「不設上限」：讀過的 Chromium、WebKit 和 Firefox 的程式都沒有看到上限，但正常的網站不會到這個深度，設了只有好處。128 是 WebKit 對一份 sheet 裡巢狀規則的上限。
+4. **匯入的 sheet 設 `disabled = true` 沒有效果**：讀回來是 `true`，規則照樣套用；最外面的 sheet 設了才全部不套用。理由：Firefox 162 跑起來是這樣，Chromium 和 WebKit 的程式讀起來也是（`details.md` 的「匯入的 sheet 的 `disabled`」），沒有在真的 Chrome 上跑過。不選「照規範的意思，只關掉那一份」：沒有瀏覽器這樣做，頁面在 machopo 上會和別的瀏覽器不一樣。
 
 ## 待決定
 
 一次問一條，在用到它的那一段開始之前。
 
 1. **同一個 URL 匯入很多次**（第 4 段）：照 `<link>` 現在的做法各抓各的，靠 HTTP cache；或同一份 document 裡合併正在抓的，並共用解析好的內容。Blink 只合併下載，每次都重新解析。常見的情況是幾百個 shadow root 的 `<style>` 都匯入同一份。先量再決定。
-2. **匯入的 sheet 的 `disabled = true`**（第 3 段）：照讀到的程式，Blink 建索引時不看它，所以沒有效果；規範的意思是每一份各自獨立。先在 Chrome 上確認。
 
 ## 之後的可能
 

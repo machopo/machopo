@@ -568,8 +568,9 @@ pub struct ElementData {
     /// A `<style>`'s: it is among those whose `load` is to fire
     /// (`DocumentData::loaded_styles`).
     pub(crate) load_due: Cell<bool>,
-    /// Its sheet had `@import`s to load, and it gets its `load` or `error`
-    /// once they have (`link_sheet`'s `take_imports_event`).
+    /// Its sheet has `@import`s to load, or its text may have some, and it
+    /// gets its `load` or `error` once they have (`link_sheet`'s
+    /// `take_imports_event`).
     pub(crate) imports_loading: Cell<bool>,
     /// The states (`AttributeChanges`' bits) matching looked at of it,
     /// only ever added to: a change of another doesn't change what its

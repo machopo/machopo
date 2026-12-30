@@ -303,6 +303,84 @@ onload = async () => {
     never.open();
 }
 
+/// An `@import` that script puts in a sheet (`insertRule`) is loaded, against
+/// that sheet's URL, and applies where it is; its element hears `load` or
+/// `error` again, however deep it is. One deleted at once is never asked
+/// for, nor is one in a sheet no element has any more. Script's edits stay
+/// as sheets come.
+#[test]
+fn an_import_script_puts_in_loads() {
+    let page = r#"<!DOCTYPE html><link rel="stylesheet" href="/dir/link.css"><style></style>
+<div id="t"></div>
+<script>
+onload = async () => {
+  const log = [];
+  const style = getComputedStyle(document.getElementById('t'));
+  const [link, own] = document.styleSheets;
+  const loaded = sheet => new Promise(resolve => {
+    sheet.ownerNode.onload = sheet.ownerNode.onerror = event => resolve(event.type);
+  });
+  own.insertRule('#t { width: 1px }');
+  own.insertRule('@import "/a.css"');
+  log.push(`${own.cssRules[0].styleSheet} ${style.width}`);
+  log.push(`${await loaded(own)} ${style.width} ${style.height}`);
+  const a = own.cssRules[0].styleSheet;
+  log.push(a.ownerRule === own.cssRules[0] && a.parentStyleSheet === own);
+
+  // In a sheet edited by script, which one that comes leaves so.
+  a.insertRule('#t { height: 3px }', a.cssRules.length);
+  a.insertRule('@import "/b.css"');
+  log.push(`${await loaded(own)} ${style.top} ${style.height} ${a.cssRules.length}`);
+  log.push(own.cssRules[0].styleSheet === a);
+
+  link.insertRule('@import "of-link.css"');
+  log.push(`${await loaded(link)} ${style.left}`);
+  link.insertRule('@import "/gone.css"', 1);
+  log.push(`${await loaded(link)} ${link.cssRules[1].styleSheet.cssRules.length}`);
+
+  // Neither of these is asked for.
+  own.insertRule('@import "/never.css"');
+  own.deleteRule(0);
+  own.deleteRule(0);
+  a.insertRule('@import "/never.css"');
+  log.push(style.height);
+  own.insertRule('@import "/last.css"');
+  log.push(`${await loaded(own)} ${style.height}`);
+  // Disabled, an imported sheet applies all the same.
+  const last = own.cssRules[0].styleSheet;
+  last.disabled = true;
+  log.push(`${last.disabled} ${style.height}`);
+  own.disabled = true;
+  log.push(style.height);
+  testRunner.reportHarnessResults(log.join(' / '));
+};
+</script>"#;
+    let server = server(&[
+        ("/", html(page)),
+        ("/dir/link.css", css("#t { position: relative }")),
+        ("/dir/of-link.css", css("#t { left: 5px }")),
+        ("/a.css", css("#t { width: 9px; height: 2px }")),
+        ("/b.css", css("#t { height: 9px; top: 4px }")),
+        ("/last.css", css("#t { height: 6px }")),
+    ]);
+    assert_eq!(
+        report(&server.url("/")),
+        "null 1px / load 1px 2px / true / load 4px 3px 3 / true / load 5px / error 0 / 0px / \
+         load 6px / true 6px / 0px"
+    );
+    assert_eq!(
+        asked(&server),
+        [
+            "/dir/link.css",
+            "/a.css",
+            "/b.css",
+            "/dir/of-link.css",
+            "/gone.css",
+            "/last.css"
+        ]
+    );
+}
+
 /// Each request's referrer is the sheet it is asked by, by that sheet's
 /// policy (its own `Referrer-Policy`; a `<style>`'s, its document's), for a
 /// sheet, by no CORS.

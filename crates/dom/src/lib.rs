@@ -339,7 +339,7 @@ pub use storage::{
     StorageMutation, StorageSetResult,
 };
 pub use storage_manager::StorageManager;
-pub use style_sheet::{CssStyleSheet, SheetContents, SheetMedia};
+pub use style_sheet::{CssStyleSheet, SheetContents, SheetMedia, StyleSheetRef};
 pub use svg::{SvgAnimatedString, SvgMatrix, SvgPoint, SvgRect};
 pub use svg_use::MAX_COPIES;
 pub use task_tokens::TaskTokens;

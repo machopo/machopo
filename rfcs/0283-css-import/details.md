@@ -2,7 +2,7 @@
 
 這份是 `README.md` 的補充，放支撐它的細節。`README.md` 裡的結論和決定以那邊為準，這裡不重複。
 
-Chromium、WebKit、Firefox（含 Stylo）的說法都是 2026-12-30 從它們的 `main` 讀的原始碼，沒有在真的瀏覽器上跑過；標【沒確認】的是從程式推的、或沒有查到的。
+Chromium、WebKit、Firefox（含 Stylo）的說法都是 2026-12-30 從它們的 `main` 讀的原始碼，除了「匯入的 sheet 的 `disabled`」裡的 Firefox，沒有在真的瀏覽器上跑過；標【沒確認】的是從程式推的、或沒有查到的。
 
 ## 匯入的 sheet 放在哪裡：完整的比較
 
@@ -18,7 +18,7 @@ Chromium、WebKit、Firefox（含 Stylo）的說法都是 2026-12-30 從它們�
 | 一份匯入到了或改了 | 重建最外面那份：每條規則約 0.15 到 0.2 µs（[RFC 0080](../0080-style-sheets-and-small-apis/README.md) 量的） | 只建那一份 |
 | 全部重算時 | 索引的數目不變 | 每多一份，每個元素多約 30 ns（同上） |
 | Shadow tree 共用索引 | 照內容的位址共用，照舊 | 鍵要加上條件 |
-| 規則的來源（DevTools） | 索引要多一份對照 | 直接就是那份 sheet |
+| 規則的來源（DevTools） | 問的時候往匯入的裡面找 | 直接就是那份 sheet |
 | 主要動到 | `css` 的展開、`style` 的 `changed_rules` | `style` 的清單、分組、layer、scope、失效 |
 
 算幾個例子（A，照上面的單價推的，還沒量）：
@@ -112,9 +112,38 @@ DOM 的物件、`changed_rules` 和 DevTools 也會往裡面走，沒有量。
 
 不加的：要 `blocking` 屬性的（`html/dom/render-blocking`、`resource-timing/render-blocking-status-link.html`）、`loading/preloader-css-import*`（preload scanner）、`the-style-element/no-browsing-context-import.html`（沒有 window 的文件也載入匯入）。
 
+## 匯入的 sheet 的 `disabled`
+
+script 把 `document.styleSheets[0].cssRules[0].styleSheet.disabled` 設成 `true`：
+
+| | 讀回來 | 匯入的規則 | 怎麼知道的 |
+| --- | --- | --- | --- |
+| Chromium | `true` | 照樣套用 | 讀的程式：只有最外面的 sheet 看 `disabled`（`CSSStyleSheet::CanBeActivated`），`RuleSet` 展開匯入時不看 |
+| WebKit | `true` | 照樣套用 | 讀的程式：`RuleSetBuilder` 展開匯入時不看 |
+| Firefox 162.0.2 | `true` | 照樣套用 | 2026-12-30 用 headless 跑過，巢狀匯入的也一樣；最外面那份設成 `true` 就全部不套用 |
+
+machopo 和它們一樣。
+
+## `insertRule('@import')`
+
+Chromium（讀的程式）和 machopo 不同的地方：
+
+- `data:` 的 sheet Chromium 當場載入，下一行就有 `styleSheet`；machopo 一律之後才來。WPT 的 `css/cssom/CSSImportRule-insertRule-styleSheet-parentStyleSheet.html` 要求當場，所以還不過。
+- 插在匯入的 sheet 裡的，Chromium 來了之後不在元素上觸發事件；machopo 照樣觸發，和插在最外面的一樣。
+- 頁面畫出來之後才插的，Chromium 不擋畫面；machopo 照最外面的元素，會停到它來。script 加的 `<link>` 本來就這樣，不是 `@import` 才有的（`docs/limitations.md` 的「Parser 和載入」）。
+
+## DevTools 怎麼列
+
+照 Chromium 的 `InspectorCSSAgent`（讀的程式）：
+
+- 每份 sheet 後面跟著它匯入的，照規則的順序，一路往裡面；載入失敗的也列，`loadingFailed` 是 `true`。還沒來的不列。
+- 匯入的 sheet 沒有 `ownerNode`，`isInline` 是 `false`，`sourceURL` 是它自己的網址。
+- 規則的 `media` 從最裡面往外排：它那份 sheet 裡的 `@media`，再來是每一層 `@import` 的 media（`source` 是 `importRule`，位置在匯入它的那份裡），最後是元素的。沒有 media 的 `@import` 不列。
+- 匯入的 sheet 來了不算改了匯入它的那份，不送 `styleSheetChanged`。
+
 ## 還沒確認的
 
-- 真的 Chrome 上：巢狀的 `scope()`、匯入的 sheet 的 `disabled`、media 不符時擋不擋 render。這台機器沒有 Chrome；要先下載 Chrome for Testing（`scripts/bench/common.py` 會抓），做到那一段時再問。
+- 真的 Chrome 上：巢狀的 `scope()`、匯入的 sheet 的 `disabled`、media 不符時擋不擋 render。這台機器沒有 Chrome；要先下載 Chrome for Testing（`scripts/bench/common.py` 會抓），要用時再問。
 
 ## 參考資料
 

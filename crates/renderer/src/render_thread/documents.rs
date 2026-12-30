@@ -6037,7 +6037,7 @@ impl ActiveRoot<'_> {
             // Its text as it came, for DevTools (Chrome's from its cache);
             // kept only while a session is attached.
             if let Some((contents, css)) = kept {
-                self.root.css_agent.keep_link_text(&contents, &css);
+                self.root.css_agent.keep_text(&contents, &css);
             }
             engine
         } else {
@@ -6347,11 +6347,18 @@ impl ActiveRoot<'_> {
     /// no rules, as Chrome's), its `url()`s against where it ended up;
     /// then the link's `load` or `error`, the next frame, and the
     /// document's `load` if it waited for this.
-    /// The `<link>` sheets DevTools' `CSS` wants the texts of and hasn't
-    /// (loaded before it came), fetched again as their `<link>`s fetched
-    /// them; their responses go to it (`css_refetched`).
+    /// The sheets DevTools' `CSS` wants the texts of and hasn't (loaded
+    /// before it came), fetched again as their `<link>`s or `@import`s
+    /// fetched them; their responses go to it (`css_refetched`).
     pub(super) fn start_css_refetches(&mut self) {
-        for (key, href, cors, document) in self.root.css_agent.take_refetches() {
+        for refetch in self.root.css_agent.take_refetches() {
+            let super::css_agent::SheetRefetch {
+                key,
+                url: href,
+                cors,
+                document,
+                charset,
+            } = refetch;
             let Some(frame) = self.frame_of_document(document) else {
                 self.root.css_agent.refetched(key, None, None);
                 continue;
@@ -6383,18 +6390,29 @@ impl ActiveRoot<'_> {
                 self.root.css_agent.refetched(key, None, None);
                 continue;
             };
-            self.root.css_refetches.insert(request_id, (key, frame));
+            self.root
+                .css_refetches
+                .insert(request_id, (key, frame, charset));
         }
     }
 
-    /// A sheet DevTools' `CSS` fetched again came: decoded as its `<link>`'s
-    /// was, handed to the agent.
-    pub(super) fn css_refetched(&mut self, key: usize, frame: FrameId, result: &LoadResult) {
+    /// A sheet DevTools' `CSS` fetched again came: decoded as it was (in
+    /// `charset`, if that is known), handed to the agent.
+    pub(super) fn css_refetched(
+        &mut self,
+        key: usize,
+        frame: FrameId,
+        charset: Option<&'static str>,
+        result: &LoadResult,
+    ) {
         let Some(next) = self.doc(frame) else {
             self.root.css_agent.refetched(key, None, None);
             return;
         };
-        let (document, encoding) = (next.document.clone(), next.encoding);
+        let document = next.document.clone();
+        let encoding = charset
+            .and_then(|charset| encoding_rs::Encoding::for_label(charset.as_bytes()))
+            .unwrap_or(next.encoding);
         let quirks = self.engine.as_mut().is_some_and(|engine| {
             engine
                 .dom_mut()
