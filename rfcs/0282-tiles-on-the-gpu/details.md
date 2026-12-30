@@ -449,7 +449,38 @@ Chrome 新的 Graphite 也在處理 A 的問題。Google 說 GPU process 的 mai
 ## tile 的大小
 
 - **Chromium**（`cc/layers/tile_size_calculator.cc`，2026-12-29 讀的）：用 GPU 時寬和畫面一樣，高是四分之一，進位到 32 的倍數。內容比畫面的一半窄時高改成二分之一，比四分之一窄時整個高。
-- **machopo**：256×256。`MAX_SHARED_IMAGE_BYTES` 和給 renderer 的 region 都照它定；用 GPU 畫時不送像素，這兩個只管 CPU 的路。
+- **WebKit 的 Linux 版**（`CoordinatedBackingStoreProxy::computeTileSize`）：照 Chromium 的算法，高改成 256 的倍數。**macOS 版**（`TileController`）：高 512，上下捲動的網頁寬度跟著網頁，最寬 4096。
+- **Firefox**（`gfx.webrender.picture-tile-width`、`-height`）：固定 1024×512，Windows 上 512×512，不看螢幕大小。
+- **只重畫有變的部分**：Chromium（`CanPartialRasterIntoProvidedResource`）、WebRender（`local_dirty_rect`）和 WebKit（`tile.dirtyRect`）都有做，machopo 整個 tile 重畫。
+
+試做的版本，2026-12-30，同一台筆電，第 3 段做完的程式改 tile 的大小，`perf` 的 build，headless，每頁兩次。都是用 GPU 畫，數字是「畫 tile 的時間（renderer 加 GPU process）」和 256×256 比的倍數，8 到 9 頁的中位數：
+
+| | 1024×512 | 2048×512 | Chromium 的 |
+| --- | --- | --- | --- |
+| 捲動，1080p（scale 1） | 0.78 | 0.71 | 0.67 |
+| 捲動，2560×1600（scale 2） | 0.63 | 0.58 | 0.58 |
+| 捲動，4K（scale 2） | 0.49 | 0.41 | 0.48 |
+| 改大小，1080p | 0.83 | 0.84 | 0.80 |
+| 改大小，2560×1600 | 0.69 | 0.62 | 0.65 |
+| 改大小，4K | 0.70 | 0.67 | 0.68 |
+
+512×512 只在 2560×1600 上量過：捲動 0.74，改大小 0.78。4K 的「2048×512」量的是 1952×512。
+
+只有一小塊（12×16 px）在動時每格的 ms，和捲動時最久的一次更新：
+
+| | 現在（CPU，256×256） | 256×256 | 1024×512 | 2048×512 | Chromium 的 |
+| --- | --- | --- | --- | --- | --- |
+| 一小塊在動，1080p | 0.77 | 0.35 | 0.70 | 1.19 | 0.92 |
+| 一小塊在動，2560×1600 | 0.45 | 0.23 | 0.41 | 0.59 | 1.28 |
+| 一小塊在動，4K | 0.48 | 0.28 | 0.43 | 0.56 | 1.81 |
+| CNN 最久的一次，2560×1600 | | 95 | 96 | 91 | 183 |
+| CNN 最久的一次，4K | | 92 | 97 | 96 | 165 |
+| Stripe 最久的一次，2560×1600 | | 34 | 31 | 32 | 62 |
+| YouTube 最久的一次，4K | | 13 | 4 | 5 | 16 |
+
+CNN 最久的那次多半是當場解碼圖片，一個 tile 越大碰到的圖片越多。GPU 的記憶體有的頁面變多、有的變少，看不出規律。試做的版本把還不能用 GPU 畫的 tile 留白，CNN 有好幾百個，所以 CNN 的倍數會偏好看。
+
+machopo 用 CPU 畫時的 `MAX_SHARED_IMAGE_BYTES` 和給 renderer 的 region 都照 256×256 定。
 
 ## 參考資料
 
