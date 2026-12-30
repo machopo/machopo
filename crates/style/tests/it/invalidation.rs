@@ -1217,7 +1217,7 @@ mod noted_names {
     #[test]
     fn a_pseudo_classes_attribute_is_noted() {
         let mut page = Page::new(
-            "<!doctype html><style>details:open { width: 5px }</style><details id=d><summary>s</summary></details>",
+            "<!doctype html><style>details:open { width: 5px }</style><details id=d>s</details>",
         );
         assert_eq!(set_attribute(&mut page, "d", "open", ""), ["d"]);
         assert_eq!(page.style("d").box_data.width, px(5.0));

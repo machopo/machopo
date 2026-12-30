@@ -350,7 +350,7 @@ pub(crate) fn parse_from_string<'gc>(
     let window = cx.dom_parser_window(this);
     let url = window.and_then(|window| cx.document_url(cx.window_document(window)));
     let document = if is_html {
-        html::parser::parse_document_safe_in(cx, string)
+        html::parser::parse_document_safe_in(cx, window, string)
     } else {
         let doc = match html::parser::parse_xml_document_in(cx, string) {
             Ok(doc) => doc,
@@ -363,9 +363,9 @@ pub(crate) fn parse_from_string<'gc>(
         };
         cx.set_document_content_type(doc, mime_type);
         cx.set_document_encoding(doc, encoding_rs::UTF_8);
+        cx.set_document_relevant_window(doc, window);
         doc
     };
-    cx.set_document_relevant_window(document, window);
     // Its window's document's URL and origin.
     crate::frame::commit_document(
         cx,

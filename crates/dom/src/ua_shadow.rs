@@ -13,7 +13,9 @@
 //! (`ListBoxSelectType`); an `<optgroup>` its label before a slot of its
 //! options (`HTMLOptGroupElement`), an `<option>` its label before a slot
 //! of its children, one of the two shown: the label where it has one
-//! (`HTMLOptionElement`). The light children of a menu list (its options,
+//! (`HTMLOptionElement`). A `<details>` has a slot for its main summary,
+//! with a summary of its own for one without, and a slot for its other
+//! children (`HTMLDetailsElement`). The light children of a menu list (its options,
 //! which its popup would show) aren't rendered: nothing slots them, nor a
 //! media element's, whose tree is its controls (`media_controls`). Each
 //! element of the tree has its shadow
@@ -72,6 +74,15 @@ pub const OPTGROUP_LABEL: &str = "-internal-optgroup-label";
 /// it and the slot not shown is hidden.
 const OPTION_LABEL: &str = "-internal-option-label-container";
 const HIDDEN: &str = "display: none";
+/// A `<details>`' own summary, shown while it has none of its children for
+/// one.
+const DETAILS_DEFAULT_SUMMARY: &str = "-internal-details-default-summary";
+/// The slot of a `<details>`' children but its summary, which the page may
+/// style too (`::details-content`). Blink hides it by an inline style; here
+/// the UA stylesheet does, as Firefox's.
+pub const DETAILS_CONTENT: &str = "details-content";
+/// What it says (Chrome's in `en-US`, as `sync_label`'s).
+const DETAILS_DEFAULT_LABEL: &str = "Details";
 
 /// The tree a control has.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -95,6 +106,8 @@ enum Tree {
     Option,
     /// A media element's: its controls, once it is to have any.
     Media,
+    /// A `<details>`': the slot of its summary, and that of its content.
+    Details,
 }
 
 impl<'gc> Cx<'_, 'gc> {
@@ -118,6 +131,9 @@ impl<'gc> Cx<'_, 'gc> {
         }
         if self.is_media(element) {
             return Some(Tree::Media);
+        }
+        if self.is_details(element) {
+            return Some(Tree::Details);
         }
         Some(match self.input_kind(element)? {
             InputKind::Text
@@ -152,7 +168,14 @@ impl<'gc> Cx<'_, 'gc> {
             return Some(Tree::Option);
         }
         if self.is_slot(first) {
-            return Some(Tree::ListBox);
+            let details = self
+                .next_sibling(first)
+                .is_some_and(|next| self.is_part(next, DETAILS_CONTENT));
+            return Some(if details {
+                Tree::Details
+            } else {
+                Tree::ListBox
+            });
         }
         if self.is_part(first, crate::media_controls::CONTROLS) {
             return Some(Tree::Media);
@@ -256,8 +279,8 @@ impl<'gc> Cx<'_, 'gc> {
     }
 
     /// A node connected now, from the first control on (`inserted_connected`):
-    /// an input, a textarea, a select, an optgroup, an option or an
-    /// `<audio>` scheduled.
+    /// an input, a textarea, a select, an optgroup, an option, an `<audio>`
+    /// or a `<details>` scheduled.
     /// Out of line: the insertion's walk stays small.
     #[inline(never)]
     pub(crate) fn schedule_control_tree(&self, node: NodeRef<'gc>) {
@@ -266,12 +289,13 @@ impl<'gc> Cx<'_, 'gc> {
             || self.is_option(node)
             || self.is_optgroup(node)
             || self.is_media(node)
+            || self.is_details(node)
         {
             self.schedule_shadow_tree(node);
         }
     }
 
-    /// `element` (a control) connected: its UA shadow tree built before
+    /// `element` (a control, a `<details>`) connected: its UA shadow tree built before
     /// its document is styled again, if it needs one and its document has
     /// a window (`create_scheduled_shadow_trees`).
     pub(crate) fn schedule_shadow_tree(&self, element: NodeRef<'gc>) {
@@ -416,6 +440,20 @@ impl<'gc> Cx<'_, 'gc> {
                 append(root, label);
                 slot();
             }
+            Tree::Details => {
+                let slot = |name: &str, value: &str| {
+                    let slot = self.create_element(document, crate::QualName::html("slot"));
+                    self.set_attribute(slot, name, value);
+                    slot
+                };
+                let summary = self.create_element(document, crate::QualName::html("summary"));
+                self.set_attribute(summary, "pseudo", DETAILS_DEFAULT_SUMMARY);
+                append(summary, self.create_text(document, DETAILS_DEFAULT_LABEL));
+                let summaries = slot("name", crate::details::SUMMARY_SLOT);
+                append(summaries, summary);
+                append(root, summaries);
+                append(root, slot("pseudo", DETAILS_CONTENT));
+            }
             Tree::Slider => {
                 let container = self.part(document, SLIDER_CONTAINER);
                 let track = self.part(document, SLIDER_TRACK);
@@ -482,6 +520,15 @@ impl<'gc> Cx<'_, 'gc> {
         self.child_part(self.editor_parent(root), PLACEHOLDER)
     }
 
+    /// The slot of `element`'s content, if it is a `<details>` with its UA
+    /// shadow tree.
+    pub fn details_content(&self, element: NodeRef<'gc>) -> Option<NodeRef<'gc>> {
+        if !self.is_details(element) {
+            return None;
+        }
+        self.child_part(self.user_agent_shadow_root(element)?, DETAILS_CONTENT)
+    }
+
     /// Something `element`'s UA shadow tree shows may have changed (its
     /// value, its `placeholder`, `min`, `max` or `step`): the tree brought
     /// up to date, if it has one.
@@ -509,7 +556,7 @@ impl<'gc> Cx<'_, 'gc> {
             Some(Tree::OptGroup) => self.sync_optgroup_label(element, root),
             Some(Tree::Option) => self.sync_option_label(element, root),
             Some(Tree::Media) => self.sync_media_controls(element),
-            Some(Tree::ListBox) | None => {}
+            Some(Tree::ListBox | Tree::Details) | None => {}
         }
     }
 

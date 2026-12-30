@@ -175,7 +175,8 @@ fn step_for_user<H: ScriptHost>(host: &mut H, field: &NodeRoot, n: i32) {
 }
 
 /// Whether a key clicks `element`: Space a check box, a radio button and a
-/// button (an `<input>` of the button types, a `<button>`), Enter a button
+/// button (an `<input>` of the button types, a `<button>`), Enter a button,
+/// both a `<details>`' summary (Blink's `HTMLElement::HandleKeyboardActivation`)
 /// (Blink's `BaseCheckableInputType`, `BaseButtonInputType` and
 /// `HTMLButtonElement` key handling; a check box's Enter is implicit
 /// submission, which there isn't yet).
@@ -189,14 +190,15 @@ fn clicked_by<'gc>(cx: &ApiCx<'_, 'gc>, element: NodeRef<'gc>, enter: bool) -> b
         cx.input_kind(element),
         Some(InputKind::Checkbox | InputKind::Radio)
     );
-    button || (checkable && !enter)
+    button || (checkable && !enter) || cx.details_of_summary(element).is_some()
 }
 
 /// What a key at `target` clicks (`clicked_by`): `target` or the nearest
 /// element around it in the flat tree that the key clicks, as Blink's
 /// `HTMLButtonElement::DefaultEventHandler` takes a key bubbling up from
 /// an element in the button; an `<audio>`'s own play button; none if that is
-/// a disabled form control.
+/// a disabled form control, or a summary and the key is for a control or an
+/// editor in it.
 pub(crate) fn key_clicked<'gc>(
     cx: &ApiCx<'_, 'gc>,
     target: NodeRef<'gc>,
@@ -208,6 +210,11 @@ pub(crate) fn key_clicked<'gc>(
     std::iter::successors(Some(target), |&node| cx.flat_tree_parent(node))
         .find(|&node| clicked_by(cx, node, enter))
         .filter(|&clicked| !cx.is_disabled_form_control(clicked))
+        .filter(|&clicked| {
+            cx.details_of_summary(clicked).is_none()
+                || !(cx.is_editable(target)
+                    || crate::activation::is_in_interactive_content(cx, target, clicked))
+        })
 }
 
 /// The key's simulated click at `element` (Blink's `DispatchSimulatedClick`

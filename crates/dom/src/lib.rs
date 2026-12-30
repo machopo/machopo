@@ -62,6 +62,7 @@ pub use csp::{
 mod crypto;
 mod cssom;
 mod custom_element;
+mod details;
 mod directionality;
 mod dom_undo;
 mod editing;
@@ -2255,6 +2256,10 @@ impl<'gc> Cx<'_, 'gc> {
         }
         if local == names::local::BDI {
             self.bdi_made(element);
+        }
+        // It has a UA shadow tree, as controls have.
+        if local == names::local::DETAILS {
+            self.see(form::CONTROLS_SEEN);
         }
         if local == names::local::BASE {
             self.base_made();

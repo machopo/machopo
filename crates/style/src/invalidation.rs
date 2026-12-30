@@ -46,6 +46,10 @@ pub(crate) fn pseudo_class_state(class: &PseudoClass) -> u32 {
         PseudoClass::Fullscreen => AttributeChanges::FULLSCREEN,
         PseudoClass::InternalMultiSelectFocus => AttributeChanges::MULTI_SELECT_FOCUS,
         PseudoClass::Target => AttributeChanges::TARGET,
+        // `InternalDetailsSummary` has no bit: a summary that becomes its
+        // details' or stops being it moves to another slot, and is styled
+        // again for that (`dom`'s slot assignment).
+        //
         // DevTools forcing them (the DOM's changes are of attributes).
         PseudoClass::Required | PseudoClass::Optional => AttributeChanges::REQUIRED,
         PseudoClass::Valid | PseudoClass::Invalid => AttributeChanges::VALIDITY,

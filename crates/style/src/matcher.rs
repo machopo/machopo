@@ -89,6 +89,7 @@ pub(crate) enum SimplePseudoClass {
     WindowInactive,
     InternalListBox,
     InternalMultiSelectFocus,
+    InternalDetailsSummary,
 }
 
 impl SimplePseudoClass {
@@ -130,6 +131,7 @@ impl SimplePseudoClass {
             Self::WindowInactive => PseudoClass::WindowInactive,
             Self::InternalListBox => PseudoClass::InternalListBox,
             Self::InternalMultiSelectFocus => PseudoClass::InternalMultiSelectFocus,
+            Self::InternalDetailsSummary => PseudoClass::InternalDetailsSummary,
         }
     }
 }
@@ -903,6 +905,9 @@ impl BytecodeStore {
                         PseudoClass::InternalListBox => SimplePseudoClass::InternalListBox,
                         PseudoClass::InternalMultiSelectFocus => {
                             SimplePseudoClass::InternalMultiSelectFocus
+                        }
+                        PseudoClass::InternalDetailsSummary => {
+                            SimplePseudoClass::InternalDetailsSummary
                         }
                         PseudoClass::Lang(_) | PseudoClass::Dir(_) => unreachable!(),
                     };

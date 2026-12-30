@@ -350,8 +350,7 @@ pub(crate) fn parse_html_unsafe<'gc>(
     window: Option<Gc<'gc, dom::Window>>,
     html: &str,
 ) -> Result<NodeRef<'gc>, ApiError> {
-    let document = html::parser::parse_document_unsafe_in(cx, html);
-    cx.set_document_relevant_window(document, window);
+    let document = html::parser::parse_document_unsafe_in(cx, window, html);
     crate::frame::commit_document(
         cx,
         document,

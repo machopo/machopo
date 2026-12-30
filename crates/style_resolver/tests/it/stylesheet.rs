@@ -395,7 +395,8 @@ fn an_edit_resolves_only_its_rules_urls() {
 fn internal_pseudo_classes_are_the_ua_stylesheets() {
     // A page's sheet drops a rule with one.
     let contents = StyleSheetContents::parse(
-        "select:-internal-list-box { } select { } :-INTERNAL-list-box { }          option:-internal-multi-select-focus { }",
+        "select:-internal-list-box { } select { } :-INTERNAL-list-box { }          option:-internal-multi-select-focus { } \
+         summary:-internal-details-summary { }",
         None,
     );
     assert_eq!(selector_texts(contents.rules()), ["select"]);
@@ -475,6 +476,38 @@ fn placeholder_selectors_read_back_as_written() {
             "input::-webkit-outer-spin-button",
             "::-webkit-inner-spin-button:hover",
         ]
+    );
+}
+
+/// `::details-content` is an element: states and a `::before` of its own go
+/// after it, nothing of the tree it is in.
+#[test]
+fn details_content_selectors() {
+    for (selector, valid) in [
+        ("::details-content", true),
+        ("details[open]::details-content", true),
+        ("::details-content:hover", true),
+        ("::details-content::before", true),
+        ("::details-content:hover::after", true),
+        ("::slotted(details)::details-content", true),
+        ("::details-content.a", false),
+        ("::details-content > p", false),
+        ("::details-content:first-child", false),
+        ("::before::details-content", false),
+        (":details-content", false),
+    ] {
+        assert_eq!(
+            css::selector::supports_selector(selector),
+            valid,
+            "{selector}"
+        );
+        let contents = StyleSheetContents::parse(&format!("{selector} {{ }}"), None);
+        assert_eq!(contents.rules().len(), usize::from(valid), "{selector}");
+    }
+    let contents = StyleSheetContents::parse("a::DETAILS-content::Before { }", None);
+    assert_eq!(
+        selector_texts(contents.rules()),
+        ["a::details-content::before"]
     );
 }
 

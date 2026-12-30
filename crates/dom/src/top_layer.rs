@@ -558,8 +558,9 @@ impl<'gc> Cx<'_, 'gc> {
         (effective_old, generation)
     }
 
-    /// Queues (or coalesces) a `<dialog>` element task to fire a
-    /// `ToggleEvent("toggle")` on `element` in its document's window.
+    /// Queues (or coalesces) a `<dialog>`'s or a `<details>`' element task to
+    /// fire a `ToggleEvent("toggle")` on `element` in its document's relevant
+    /// global (nothing without one: no task would take the old state).
     pub fn queue_toggle_event_task(
         &self,
         element: NodeRef<'gc>,
@@ -567,10 +568,10 @@ impl<'gc> Cx<'_, 'gc> {
         new_state: ToggleState,
         source: Option<NodeRef<'gc>>,
     ) {
-        let (_, generation) = self.begin_toggle_task(element, old_state, new_state, source);
-        let Some(window) = self.window_of(self.document_of(element)) else {
+        let Some(window) = self.document_relevant_window(self.document_of(element)) else {
             return;
         };
+        let (_, generation) = self.begin_toggle_task(element, old_state, new_state, source);
         self.push_element_task(
             window,
             element,
@@ -1583,7 +1584,7 @@ impl<'gc> Cx<'_, 'gc> {
             if self.kind(explicit) != NodeKind::Element {
                 return None;
             }
-            let target_root = self.tree_root_uncomposed(explicit);
+            let target_root = self.tree_root(explicit);
             if self.is_shadow_including_inclusive_ancestor(target_root, element) {
                 return Some(explicit);
             }
@@ -1595,7 +1596,7 @@ impl<'gc> Cx<'_, 'gc> {
         if id_str.is_empty() {
             return None;
         }
-        let root = self.tree_root_uncomposed(element);
+        let root = self.tree_root(element);
         if self.kind(root) == NodeKind::Document || self.is_shadow_root(root) {
             return self.element_by_id(root, &id_str);
         }
@@ -1737,7 +1738,9 @@ impl<'gc> Cx<'_, 'gc> {
         }
     }
 
-    fn tree_root_uncomposed(&self, node: NodeRef<'gc>) -> NodeRef<'gc> {
+    /// `node`'s tree's root (DOM's): a shadow root of what is in a shadow
+    /// tree.
+    pub(crate) fn tree_root(&self, node: NodeRef<'gc>) -> NodeRef<'gc> {
         let mut cur = node;
         while let Some(parent) = self.parent(cur) {
             cur = parent;

@@ -14,6 +14,7 @@ mod bloom;
 mod collection;
 mod csp;
 mod custom_elements;
+mod details;
 mod directionality;
 mod editing;
 mod encoding;

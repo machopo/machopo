@@ -4,11 +4,13 @@
 //! document's, or the shadow tree's it is in, not another), styled again
 //! with their host; a control's native look (`effective_appearance`), its
 //! parts' too, none where the author styles it; a media element's controls,
-//! whose own parts' rules win over a page's controls'.
+//! whose own parts' rules win over a page's controls'; a `<details>`' summary
+//! and content (`::details-content`, which has `::before` and states of its
+//! own).
 
 use computed_style::{
     ComputedStyle, CursorKeyword, Display, EffectiveAppearance, LengthPercentage,
-    LengthPercentageOrAuto, Size, Visibility, WhiteSpaceCollapse,
+    LengthPercentageOrAuto, ListStyleType, Size, Visibility, WhiteSpaceCollapse,
 };
 use dom::{MediaControl, ShadowRootInit, ShadowRootMode, SlotAssignmentMode};
 use gfx::Color;
@@ -416,4 +418,106 @@ fn a_videos_controls_out_of_sight() {
         vec![0.0],
     );
     assert_eq!(look("b"), there);
+}
+
+/// Of the `<details>` whose `id` is `id`: its content's slot, or its own
+/// summary.
+fn details_part<'gc>(
+    cx: &dom::Cx<'_, 'gc>,
+    document: dom::NodeRef<'gc>,
+    id: &str,
+    content: bool,
+) -> dom::NodeRef<'gc> {
+    let details = crate::by_id(cx, document, id).expect("the details");
+    if content {
+        return cx.details_content(details).expect("its content's slot");
+    }
+    let root = cx.user_agent_shadow_root(details).expect("its tree");
+    let slot = cx.first_child(root).expect("its summary's slot");
+    cx.first_child(slot).expect("its own summary")
+}
+
+/// The style of a part of a `<details>` (`details_part`).
+fn details_style(page: &mut Page, id: &str, content: bool) -> std::sync::Arc<ComputedStyle> {
+    page.recalc();
+    let token = &page.token;
+    let document = &page.document;
+    page.dom.read(|cx| {
+        let part = details_part(cx, document.get(cx.gc), id, content);
+        cx.computed_style(part, token).expect("styled").clone()
+    })
+}
+
+fn marker(style: &ComputedStyle) -> (Display, ListStyleType) {
+    (style.display, style.rare_inherited.list_style_type.clone())
+}
+
+#[test]
+fn a_details_summary_is_a_list_item() {
+    let closed = (Display::ListItem, ListStyleType::DisclosureClosed);
+    let open = (Display::ListItem, ListStyleType::DisclosureOpen);
+    let mut page = Page::new(
+        "<!doctype html><details id=a><summary id=s>s</summary><summary id=other>o</summary></details>\
+         <details id=b>r</details><summary id=alone>x</summary>",
+    );
+    let trees = |page: &mut Page| {
+        for id in ["a", "b"] {
+            page.with(id, |cx, details| cx.ensure_shadow_tree(details));
+        }
+    };
+    trees(&mut page);
+    page.recalc();
+    assert_eq!(marker(&page.style("s")), closed);
+    assert_eq!(marker(&details_style(&mut page, "b", false)), closed);
+    for id in ["other", "alone"] {
+        assert_eq!(page.style(id).display, Display::Block, "{id}");
+    }
+    for id in ["a", "b"] {
+        page.with(id, |cx, details| cx.toggle_details(details));
+    }
+    page.recalc();
+    assert_eq!(marker(&page.style("s")), open);
+    assert_eq!(marker(&details_style(&mut page, "b", false)), open);
+    // Another is the main one: each styled again, neither having changed.
+    page.with("s", |cx, summary| {
+        let details = cx.parent(summary).unwrap();
+        cx.insert(details, summary, None);
+    });
+    page.recalc();
+    assert_eq!(page.style("s").display, Display::Block);
+    assert_eq!(marker(&page.style("other")), open);
+}
+
+#[test]
+fn a_details_content_is_the_authors_to_style() {
+    let mut page = Page::new(
+        "<!doctype html><style>details::details-content { color: rgb(1, 2, 3) }\
+         .other::details-content { color: rgb(9, 9, 9) }\
+         ::details-content::before { content: 'b'; color: rgb(4, 5, 6) }\
+         details::details-content:hover { opacity: 0.5 }\
+         [open]::details-content { display: grid }</style>\
+         <details id=a>r</details>",
+    );
+    page.with("a", |cx, details| cx.ensure_shadow_tree(details));
+    let style = details_style(&mut page, "a", true);
+    assert_eq!(style.display, Display::Block);
+    assert_eq!(style.color, Color::rgb(1, 2, 3));
+    assert_eq!(style.opacity, 1.0);
+    let before = |page: &Page| {
+        let token = &page.token;
+        page.dom.read(|cx| {
+            let part = details_part(cx, page.document.get(cx.gc), "a", true);
+            let pseudo = cx.element_style(part, token)?.pseudo.as_ref()?;
+            Some(pseudo.get(computed_style::PseudoId::Before)?.color.clone())
+        })
+    };
+    assert!(before(&page).is_some_and(|color| color == Color::rgb(4, 5, 6)));
+    // Its own state, and its host's attributes.
+    page.with("a", |cx, details| {
+        cx.set_hover_element(cx.document_of(details), cx.details_content(details));
+        cx.toggle_details(details);
+    });
+    let style = details_style(&mut page, "a", true);
+    assert_eq!(style.opacity, 0.5);
+    assert_eq!(style.display, Display::Grid);
 }

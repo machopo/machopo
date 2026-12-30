@@ -1,7 +1,7 @@
 # RFC 0288：只有名字的 HTML 元素：`<details>`、`<fieldset>`、`<progress>`、`<meter>` 和圖片的替代文字
 
 - 開始日期：2026-12-31
-- 狀態：📝 草稿
+- 狀態：🚧 已排程：2026-12-31
 - 細節：`details.md`
 
 [RFC 0278](../0278-html-css-dom-roadmap/README.md) 路線圖的 H1。
@@ -76,11 +76,11 @@
 
 ### `<details>` 和 `<summary>`
 
-- **shadow tree**（`dom` 的 `ua_shadow.rs`，多一種 `Tree`）：兩個 slot，手動分配。第一個 `<summary>` 子元素進第一個，其他的進第二個。沒有 `<summary>` 時，第一個 slot 顯示預設的標題「Details」；字從 [RFC 0286](../0286-localization/README.md) 的翻譯拿，那一份還沒做到之前是英文。第二個 slot 的 shadow pseudo id 是 `details-content`，網頁用 `::details-content` 寫它的樣式。
-- **箭頭**：UA 樣式把第一個 `<summary>` 變成 `list-item`，標記是 `disclosure-closed` 或 `disclosure-open`；這兩個標記已經有了。
+- **shadow tree**（`dom` 的 `ua_shadow.rs`，多一種 `Tree`；分配在 `details.rs`）：兩個 slot。第一個 `<summary>` 子元素進第一個，其他的進第二個，照它是什麼分，`slot` 屬性不算（WebKit 的 `DetailsSlotAssignment`）。規範和 Blink 是手動分配，每次子節點進出都要整份重設；照種類分可以用一般的具名 slot 那一套，只重算有變的，結果一樣。沒有 `<summary>` 時，第一個 slot 顯示預設的標題「Details」；字從 [RFC 0286](../0286-localization/README.md) 的翻譯拿，那一份還沒做到之前是英文。第二個 slot 的 shadow pseudo id 是 `details-content`，網頁用 `::details-content` 寫它的樣式。
+- **箭頭**：UA 樣式把第一個 `<summary>` 變成 `list-item`，標記是 `disclosure-closed` 或 `disclosure-open`；這兩個標記已經有了。UA 樣式認它用內部的 pseudo-class（`:-internal-details-summary`），不照三家寫 `summary:first-of-type`：那一條會讓每一頁的兄弟節點進出都多重算 style。
 - **`HTMLDetailsElement`**：`open`、`name`。`open` 改變時排一個 `toggle` 的 task；已經有一個在等就改它的新狀態，舊狀態留第一個的。
-- **`name`**：打開一個時，同一棵樹裡同名的其他打開的都關掉。插入文件或改 `name` 時，如果已經有同名的開著，關掉的是自己。
-- **`<summary>`**：只有 `<details>` 的第一個才有行為。點它、focus 時按 Enter 或空白鍵會切換；點在它裡面的連結或按鈕上不算。能 focus，`tabIndex` 是 0。
+- **`name`**：打開一個時，同一棵樹裡同名的另一個打開的就關掉（規範保證最多一個）。插入文件或改 `name` 時，如果已經有同名的開著，關掉的是自己。
+- **`<summary>`**：只有 `<details>` 的第一個才有行為。點它、focus 時按 Enter 或空白鍵會切換；點在它裡面的互動內容（連結、按鈕、`<label>`、有 `usemap` 的圖片……）上不算，照 WebKit 和 Firefox；Blink 只看表單控制項，WPT 的 `interactive-content.html` 要的是前者。能 focus，`tabIndex` 是 0。
 
 ### 藏住內容：`content-visibility: hidden`
 

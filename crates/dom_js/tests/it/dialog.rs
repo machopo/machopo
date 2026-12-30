@@ -14,7 +14,7 @@ use crate::history::Page;
 /// Test layout where every connected element except closed `<dialog>`s (and
 /// their subtrees) has a box, plus a configurable hit result for testing
 /// `hit_backdrop` vs box hits in `EventHandler`.
-struct DialogLayout {
+pub(crate) struct DialogLayout {
     document: NodeId,
     rendered: Vec<NodeId>,
     hit: Rc<RefCell<Hit>>,
@@ -22,6 +22,16 @@ struct DialogLayout {
 }
 
 impl DialogLayout {
+    /// `document`'s, hitting `hit`.
+    pub(crate) fn new(document: NodeId, hit: Rc<RefCell<Hit>>) -> Self {
+        Self {
+            document,
+            rendered: Vec::new(),
+            hit,
+            scroll_into_view_calls: Rc::default(),
+        }
+    }
+
     fn sync_rendered(&mut self, cx: &dom::Cx<'_, '_>) {
         self.rendered.clear();
         let Some(doc) = cx.node_by_id(self.document) else {
@@ -122,7 +132,7 @@ impl FrameLayout for DialogLayout {
     }
 }
 
-fn key_event(key: &str, down: bool) -> KeyInput {
+pub(crate) fn key_event(key: &str, down: bool) -> KeyInput {
     KeyInput {
         down,
         key: key.to_owned(),
@@ -137,7 +147,7 @@ fn key_event(key: &str, down: bool) -> KeyInput {
     }
 }
 
-fn mouse_click(
+pub(crate) fn mouse_click(
     engine: &mut crate::TestEngine,
     hit_cell: &Rc<RefCell<Hit>>,
     down_hit: Hit,

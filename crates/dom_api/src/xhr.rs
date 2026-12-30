@@ -1351,6 +1351,9 @@ fn get_or_parse_document_response<'gc>(
         return (!is_null).then(|| cx.xhr_response_document(this)).flatten();
     }
 
+    let window = cx
+        .xhr_owner_document(this)
+        .and_then(|owner| cx.window_of(owner));
     let parsed_doc: Option<(NodeRef<'gc>, String, &'static Encoding, String)> = {
         let (response_type, final_mime, response_url, header_encoding, bytes) =
             cx.with_xhr_state(this, |state| {
@@ -1376,7 +1379,7 @@ fn get_or_parse_document_response<'gc>(
                     ),
                 };
                 let (text, _) = enc.decode_without_bom_handling(slice);
-                let doc = html::parser::parse_document_safe_in(cx, &text);
+                let doc = html::parser::parse_document_safe_in(cx, window, &text);
                 Some((doc, final_mime, enc, response_url))
             }
         } else if is_xml_mime_essence(&final_mime) {
@@ -1402,8 +1405,7 @@ fn get_or_parse_document_response<'gc>(
 
     if let Some((doc, content_type, encoding, response_url)) = parsed_doc {
         let owner_doc = cx.xhr_owner_document(this);
-        let relevant_window = owner_doc.and_then(|owner| cx.window_of(owner));
-        cx.set_document_relevant_window(doc, relevant_window);
+        cx.set_document_relevant_window(doc, window);
         cx.set_document_content_type(doc, &content_type);
         cx.set_document_encoding(doc, encoding);
         let url_opt = (!response_url.is_empty()).then_some(response_url.as_str());

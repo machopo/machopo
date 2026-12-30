@@ -150,6 +150,9 @@ pub(crate) const HAS_ARGUMENTS_SEEN: u32 = 1 << 25;
 /// `kLoadListenerAtCapturePhaseOrAtStyleElement`). Most pages have none,
 /// and may put in thousands of `<style>`s.
 pub(crate) const STYLE_LOAD_LISTENERS_SEEN: u32 = 1 << 26;
+/// A `<details>` had an `open` attribute: what is inserted is looked at for
+/// open ones whose name group has another (`details`).
+pub(crate) const OPEN_DETAILS_SEEN: u32 = 1 << 27;
 
 /// Bits in `FormState::seen` that require walking inserted/removed subtrees
 /// for form ownership, fieldset disabled state, datalist ancestry, radio

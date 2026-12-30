@@ -96,6 +96,7 @@ pub enum StyleTarget {
     Element,
     Pseudo(computed_style::PseudoId),
     Placeholder,
+    DetailsContent,
     Selection,
     OtherPseudo,
 }
@@ -112,6 +113,7 @@ impl StyleTarget {
             Self::Selection => 6,
             Self::OtherPseudo => 7,
             Self::Pseudo(PseudoId::Backdrop) => 8,
+            Self::DetailsContent => 9,
         }
     }
 
@@ -126,6 +128,7 @@ impl StyleTarget {
             6 => Self::Selection,
             7 => Self::OtherPseudo,
             8 => Self::Pseudo(PseudoId::Backdrop),
+            9 => Self::DetailsContent,
             _ => return None,
         })
     }

@@ -275,6 +275,9 @@ fn the_pseudo_element_argument() {
     // `::placeholder` of no control: what cascading nothing gives it.
     let placeholder = computed(&mut dom, &window, &div, Some("::placeholder")).unwrap();
     assert_eq!(value(&mut dom, &placeholder, "position"), "static");
+    // `::details-content` of another element, the same.
+    let content = computed(&mut dom, &window, &div, Some("::details-content")).unwrap();
+    assert_eq!(value(&mut dom, &content, "position"), "static");
     // Taken out of its document: no style.
     let style = computed(&mut dom, &window, &div, None).unwrap();
     dom.mutate(|cx| cx.remove(div.get(cx.gc)));

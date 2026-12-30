@@ -280,6 +280,7 @@ impl Element for StyleElement<'_, '_> {
             PseudoClass::InternalListBox => {
                 self.is_html(names::local::SELECT) && !self.cx.select_uses_menu_list(self.node)
             }
+            PseudoClass::InternalDetailsSummary => self.cx.details_of_summary(self.node).is_some(),
             PseudoClass::Open
                 if self.is_html(names::local::DETAILS) || self.is_html(names::local::DIALOG) =>
             {
@@ -773,6 +774,9 @@ impl MatchElement for DomMatchElement<'_, '_> {
             }
             SimplePseudoClass::InternalMultiSelectFocus => {
                 self.cx.matches_multi_select_focus(self.node)
+            }
+            SimplePseudoClass::InternalDetailsSummary => {
+                self.cx.details_of_summary(self.node).is_some()
             }
         }
     }

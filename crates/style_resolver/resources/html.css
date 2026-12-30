@@ -384,6 +384,25 @@ fieldset, details, summary {
   display: block;
 }
 
+/* A summary's marker is its list item's; the one a `<details>` without a
+   summary shows is an element of its shadow tree. */
+summary:-internal-details-summary,
+details::-internal-details-default-summary {
+  display: list-item;
+  counter-increment: list-item 0;
+  list-style: disclosure-closed inside;
+}
+
+details[open] > summary:-internal-details-summary,
+details[open]::-internal-details-default-summary {
+  list-style-type: disclosure-open;
+}
+
+/* The slot of the rest (HTML's rules; an inline style in Blink). */
+details::details-content {
+  display: block;
+}
+
 fieldset {
   margin-inline-start: 2px;
   margin-inline-end: 2px;

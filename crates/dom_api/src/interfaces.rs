@@ -4967,6 +4967,15 @@ crate::declare! {
         attribute labels: NodeList, get = forms::labels;
     }
 
+    interface HTMLDetailsElement : HTMLElement [element html details] {
+        #[ce_reactions]
+        attribute name: DomString, get = reflect::string::<{ local::NAME }>,
+            set = reflect::set_string::<{ local::NAME }>;
+        #[ce_reactions]
+        attribute open: bool, get = reflect::boolean::<{ local::OPEN }>,
+            set = reflect::set_boolean::<{ local::OPEN }>;
+    }
+
     interface HTMLDialogElement : HTMLElement [element html dialog] {
         #[ce_reactions]
         attribute open: bool, get = reflect::boolean::<{ local::OPEN }>,

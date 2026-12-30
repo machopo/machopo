@@ -138,6 +138,7 @@ const STYLE_ELEMENT: QualifiedName = QualifiedName::html(names::local::STYLE);
 const SVG_STYLE_ELEMENT: QualifiedName = QualifiedName::svg(names::local::STYLE);
 const LINK_ELEMENT: QualifiedName = QualifiedName::html(names::local::LINK);
 const HTML_DIALOG: QualifiedName = QualifiedName::html(names::local::DIALOG);
+const HTML_DETAILS: QualifiedName = QualifiedName::html(names::local::DETAILS);
 
 /// What changed of a node for style since the style phase last looked
 /// (Blink's `NodeFlags` for style recalc), a bit each. A node whose flags
@@ -1641,6 +1642,10 @@ impl<'gc> Cx<'_, 'gc> {
             self.form_inserted(parent, node, next);
         }
         self.directionality_inserted(parent, node);
+        // Last: what it closes runs an attribute change's steps.
+        if self.has_seen(crate::form::OPEN_DETAILS_SEEN) {
+            self.details_inserted(node);
+        }
     }
 
     fn inserted_connected(
@@ -2083,6 +2088,11 @@ impl<'gc> Cx<'_, 'gc> {
             }
             self.connected_attribute_changed(element, name, old, new);
         }
+        // Last: what it closes, `element` itself among it, runs these steps
+        // of its own.
+        if element.qualified_name() == HTML_DETAILS {
+            self.details_attribute_changed(element, name, old, new);
+        }
     }
 
     /// `element`'s `style` attribute's declarations, the one copy: parsed
@@ -2300,8 +2310,8 @@ impl<'gc> Cx<'_, 'gc> {
     }
 
     /// An attribute named `name` was added to `element`: an `id`, `style`,
-    /// `contenteditable`, `link`, or `alink` sets its monotonic fast-check
-    /// flag.
+    /// `contenteditable`, `link`, or `alink`, or a `<dialog>`'s or
+    /// `<details>`' `open`, sets its monotonic fast-check flag.
     #[inline]
     pub(crate) fn attribute_added(&self, element: NodeRef<'gc>, name: QualifiedName) {
         if name == ID_ATTRIBUTE {
@@ -2314,8 +2324,12 @@ impl<'gc> Cx<'_, 'gc> {
             self.see(crate::form::LINK_COLORS_SEEN);
         } else if name == INERT_ATTRIBUTE {
             self.see(crate::form::INERT_SEEN);
-        } else if name == OPEN_ATTRIBUTE && element.qualified_name() == HTML_DIALOG {
-            self.see(crate::form::TOP_LAYER_SEEN);
+        } else if name == OPEN_ATTRIBUTE {
+            if element.qualified_name() == HTML_DIALOG {
+                self.see(crate::form::TOP_LAYER_SEEN);
+            } else if element.qualified_name() == HTML_DETAILS {
+                self.see(crate::form::OPEN_DETAILS_SEEN);
+            }
         }
     }
 

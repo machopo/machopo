@@ -26,7 +26,7 @@ use crate::{ApiCx, ApiError, FrameLayout};
 /// The pseudo-elements a selector may name. A declaration asked for one
 /// machopo doesn't have has no style at all, as Blink's has when it has no
 /// style for one; anything else is a `SyntaxError`, as the spec says.
-const PSEUDO_ELEMENTS: [&str; 10] = [
+const PSEUDO_ELEMENTS: [&str; 11] = [
     "before",
     "after",
     "marker",
@@ -34,6 +34,7 @@ const PSEUDO_ELEMENTS: [&str; 10] = [
     "first-letter",
     "backdrop",
     "placeholder",
+    "details-content",
     "selection",
     "file-selector-button",
     "target-text",
@@ -73,6 +74,7 @@ pub(crate) fn get_computed_style<'gc>(
                 "marker" => StyleTarget::Pseudo(PseudoId::Marker),
                 "backdrop" => StyleTarget::Pseudo(PseudoId::Backdrop),
                 "placeholder" => StyleTarget::Placeholder,
+                "details-content" => StyleTarget::DetailsContent,
                 "selection" => StyleTarget::Selection,
                 other if PSEUDO_ELEMENTS.contains(&other) => StyleTarget::OtherPseudo,
                 _ => {
@@ -414,6 +416,11 @@ fn resolve_target_style<'gc>(
         StyleTarget::Placeholder => cx
             .placeholder_element(element)
             .and_then(|placeholder| layout.computed_style(cx, placeholder))
+            .unwrap_or_else(|| Arc::new(ComputedStyle::inherit(&style))),
+        // The slot of a `<details>`' content; the same for other elements.
+        StyleTarget::DetailsContent => cx
+            .details_content(element)
+            .and_then(|content| layout.computed_style(cx, content))
             .unwrap_or_else(|| Arc::new(ComputedStyle::inherit(&style))),
         // The element's style with its highlight's properties (the
         // root's initial ones while no `::selection` rule matches it or

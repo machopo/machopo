@@ -512,7 +512,10 @@ fn inline_delegation_for_shadow_hosts_animations_forms_contents_and_local_recalc
                 <input id='dis' type='text' disabled>
                 <textarea id='ta' placeholder='hint'></textarea>
                 <select id='sel'><option id='opt' selected>O</option></select>
-            </form>",
+            </form>
+            <details id='det'><summary id='sum'>S</summary><summary id='sum2'>T</summary></details>
+            <details id='det2' open>r</details>
+            <summary id='sum3'>U</summary>",
     );
     for i in 0..30 {
         html.push_str(&format!("<div id='pad{i}' class='pad'>p{i}</div>"));
@@ -531,6 +534,12 @@ fn inline_delegation_for_shadow_hosts_animations_forms_contents_and_local_recalc
         page.recalc();
         if is_parallel {
             assert!(page.engine.parallel_walks_for_testing() >= 1);
+        }
+        // The UA's rule for a `<details>`' main summary alone.
+        let list_item = computed_style::Display::ListItem;
+        assert_eq!(page.style("sum").display, list_item);
+        for other in ["sum2", "sum3"] {
+            assert_ne!(page.style(other).display, list_item, "{other}");
         }
         let s1 = snapshot_step(page);
         page.with("root", |cx, root| {

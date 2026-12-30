@@ -2314,6 +2314,14 @@ mod tests {
         for rule in 0..ua.set.rules().len() {
             for sel in ua.set.rule_selectors(rule).slice() {
                 let mut iter = sel.iter();
+                // A part's (`details[open]::details-content`) is matched
+                // whatever attributes the part has: they are its host's.
+                if sel
+                    .pseudo_element()
+                    .is_some_and(|pseudo| pseudo.shadow_pseudo_id().is_some())
+                {
+                    continue;
+                }
                 if sel.pseudo_element().is_some() {
                     for _ in &mut iter {}
                     let _ = iter.next_sequence();

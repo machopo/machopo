@@ -209,6 +209,11 @@ pub enum PseudoClass {
     /// list box the keys moved to without selecting it. The UA
     /// stylesheet's only (Blink's `kPseudoMultiSelectFocus`).
     InternalMultiSelectFocus,
+    /// `:-internal-details-summary`: a `<details>`' main summary. The UA
+    /// stylesheet's only. HTML's rules (and the other engines' sheets) say
+    /// `details > summary:first-of-type`; a rule by position in the UA's
+    /// sheet would have every page's insertions style siblings again.
+    InternalDetailsSummary,
 }
 
 impl PseudoClass {
@@ -253,6 +258,9 @@ impl ToCss for PseudoClass {
             Self::InternalListBox => return dest.write_str(":-internal-list-box"),
             Self::InternalMultiSelectFocus => {
                 return dest.write_str(":-internal-multi-select-focus");
+            }
+            Self::InternalDetailsSummary => {
+                return dest.write_str(":-internal-details-summary");
             }
             _ => {}
         }
@@ -367,8 +375,11 @@ impl selectors::parser::NonTSPseudoClass for PseudoClass {
 /// Pseudo-elements: those whose style is computed with their element's
 /// (`computed_style::PseudoId`), `::selection` (a highlight: its style is
 /// the element's `HighlightStyle`, with nothing of its own to lay out), and
-/// those that are an element of the element's UA shadow tree (Blink's shadow pseudo id): `::placeholder`,
-/// any `::-webkit-` one, and in the UA stylesheet any `::-internal-` one
+/// those that are an element of the element's UA shadow tree (Blink's shadow
+/// pseudo id): `::placeholder`, `::details-content` (which may have
+/// `::before` and `::after` of its own: css-pseudo-4's element-backed
+/// pseudo-elements), any `::-webkit-` one, and in the UA stylesheet any
+/// `::-internal-` one
 /// (the parts no author's selector names), by its name in ASCII lowercase
 /// (Blink's
 /// `kPseudoWebKitCustomElement`: `::-webkit-input-placeholder`,
@@ -382,6 +393,7 @@ pub enum PseudoElement {
     Backdrop,
     Selection,
     Placeholder,
+    DetailsContent,
     Webkit(Box<str>),
 }
 
@@ -394,7 +406,7 @@ impl PseudoElement {
             Self::After => Some(computed_style::PseudoId::After),
             Self::Marker => Some(computed_style::PseudoId::Marker),
             Self::Backdrop => Some(computed_style::PseudoId::Backdrop),
-            Self::Selection | Self::Placeholder | Self::Webkit(_) => None,
+            Self::Selection | Self::Placeholder | Self::DetailsContent | Self::Webkit(_) => None,
         }
     }
 
@@ -403,6 +415,7 @@ impl PseudoElement {
     pub fn shadow_pseudo_id(&self) -> Option<&str> {
         match self {
             Self::Placeholder => Some(PLACEHOLDER_PSEUDO_ID),
+            Self::DetailsContent => Some(DETAILS_CONTENT_PSEUDO_ID),
             Self::Webkit(name) => Some(name),
             Self::Before | Self::After | Self::Marker | Self::Backdrop | Self::Selection => None,
         }
@@ -412,6 +425,10 @@ impl PseudoElement {
 /// The placeholder element's shadow pseudo id (Blink's
 /// `shadow_element_names::kPseudoInputPlaceholder`).
 pub const PLACEHOLDER_PSEUDO_ID: &str = "-webkit-input-placeholder";
+
+/// `::details-content`'s shadow pseudo id: the slot of a `<details>`'
+/// content.
+pub const DETAILS_CONTENT_PSEUDO_ID: &str = "details-content";
 
 /// The `::-webkit-` pseudo-elements Chrome knows (Blink's
 /// `FeatureForWebKitCustomPseudoElement`), in order: `@supports
@@ -480,6 +497,7 @@ impl ToCss for PseudoElement {
             Self::Backdrop => "::backdrop",
             Self::Selection => "::selection",
             Self::Placeholder => "::placeholder",
+            Self::DetailsContent => "::details-content",
             Self::Webkit(name) => return write!(dest, "::{name}"),
         })
     }
@@ -496,7 +514,14 @@ impl selectors::parser::PseudoElement for PseudoElement {
     /// `::selection` (`:window-inactive` only, [`check_list`]); not
     /// `::placeholder`.
     fn accepts_state_pseudo_classes(&self) -> bool {
-        matches!(self, Self::Webkit(_) | Self::Selection)
+        matches!(
+            self,
+            Self::Webkit(_) | Self::Selection | Self::DetailsContent
+        )
+    }
+
+    fn parses_as_element_backed(&self) -> bool {
+        matches!(self, Self::DetailsContent)
     }
 
     /// Each of them but `::selection`, as Chrome (css-scoping 1:
@@ -568,7 +593,7 @@ impl<'i> selectors::parser::Parser<'i> for SelectorParser {
     }
 
     /// `::before`, `::after`, `::marker`, `::selection`, `::placeholder`,
-    /// any `::-webkit-` one, and in the UA stylesheet any `::-internal-`
+    /// `::details-content`, any `::-webkit-` one, and in the UA stylesheet any `::-internal-`
     /// one; `selectors` sends the CSS 2 single-colon forms of the first two
     /// here too (not `:marker`). Not `::-moz-selection`: as in Chrome, it
     /// makes its rule invalid.
@@ -589,6 +614,8 @@ impl<'i> selectors::parser::Parser<'i> for SelectorParser {
             Ok(PseudoElement::Selection)
         } else if name.eq_ignore_ascii_case("placeholder") {
             Ok(PseudoElement::Placeholder)
+        } else if name.eq_ignore_ascii_case("details-content") {
+            Ok(PseudoElement::DetailsContent)
         } else if ["-webkit-", "-internal-"]
             .into_iter()
             .filter(|prefix| self.user_agent || *prefix == "-webkit-")
@@ -620,6 +647,9 @@ impl<'i> selectors::parser::Parser<'i> for SelectorParser {
             }
             if name.eq_ignore_ascii_case("-internal-multi-select-focus") {
                 return Ok(PseudoClass::InternalMultiSelectFocus);
+            }
+            if name.eq_ignore_ascii_case("-internal-details-summary") {
+                return Ok(PseudoClass::InternalDetailsSummary);
             }
         }
         PseudoClass::ALL

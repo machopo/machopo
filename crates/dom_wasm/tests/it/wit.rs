@@ -251,6 +251,7 @@ fn a_guest_gets_the_plain_members() {
             "HTMLDataListElement",
             "HTMLProgressElement",
             "HTMLMeterElement",
+            "HTMLDetailsElement",
             "HTMLDialogElement",
             "CustomElementRegistry",
             "StyleSheet",

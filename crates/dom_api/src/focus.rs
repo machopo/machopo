@@ -68,7 +68,7 @@ fn tabindex<'gc>(cx: &ApiCx<'_, 'gc>, element: NodeRef<'gc>) -> Option<i32> {
 
 /// Whether `element` is focusable, rendering aside: a valid `tabindex`, an
 /// `<a>` or `<area>` with an `href`, a form control (an input whose type
-/// isn't hidden), an `<audio>` with controls, an iframe showing a document (HTML's navigable
+/// isn't hidden), an `<audio>` with controls, a `<details>`' summary, an iframe showing a document (HTML's navigable
 /// container, Blink's `HTMLFrameOwnerElement::SupportsFocus`), an SVG
 /// graphics element listening for focus events; none that
 /// is a disabled form control (Blink's `SupportsFocus`,
@@ -841,7 +841,8 @@ pub(crate) fn tab_index<'gc>(cx: &ApiCx<'_, 'gc>, this: NodeRef<'gc>) -> Result<
             local::TEXTAREA,
         ],
     ) || cx.qualified_name(this) == Some(dom::QualifiedName::svg(local::A))
-        || cx.has_media_controls(this);
+        || cx.has_media_controls(this)
+        || cx.details_of_summary(this).is_some();
     Ok(if default { 0 } else { -1 })
 }
 
@@ -1110,6 +1111,7 @@ fn focusable_by_default<'gc>(cx: &ApiCx<'_, 'gc>, element: NodeRef<'gc>) -> bool
             .is_some_and(|kind| kind != dom::InputKind::Hidden)
         || cx.is_editing_host(element)
         || cx.has_media_controls(element)
+        || cx.details_of_summary(element).is_some()
 }
 
 /// `document`'s sequential focus navigation order (HTML's, Blink's

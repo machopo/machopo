@@ -424,9 +424,9 @@ fn main() {
     // An HTML element of these names has more made with it: a template's
     // contents, a form's and a control's state (any form kind but
     // labelable alone, which is only asked of later), the counts of
-    // iframes and bases.
+    // iframes and bases, a `<details>`' UA shadow tree.
     let mut made_with_more: Vec<bool> = form_kinds.iter().map(|kind| kind & !2 != 0).collect();
-    for name in ["template", "iframe", "base", "bdi"] {
+    for name in ["template", "iframe", "base", "bdi", "details"] {
         made_with_more[numbers_of(&names, name)] = true;
     }
     writeln!(

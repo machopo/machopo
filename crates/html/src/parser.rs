@@ -1183,25 +1183,37 @@ pub fn parse_fragment_unsafe_in<'gc>(
 
 /// A new HTML document of `cx`'s DOM parsed from `input` in the operation,
 /// scripting disabled, declarative shadow roots attached (HTML's "parse
-/// HTML from a string": `Document.parseHTMLUnsafe`'s).
-pub fn parse_document_unsafe_in<'gc>(cx: &Cx<'_, 'gc>, input: &str) -> NodeRef<'gc> {
-    parse_document_in(cx, input, true)
+/// HTML from a string": `Document.parseHTMLUnsafe`'s). `window`, whose
+/// script it is, is its relevant global from the start: an element's task
+/// queued as it is parsed (a `<details open>`'s `toggle`) is that window's.
+pub fn parse_document_unsafe_in<'gc>(
+    cx: &Cx<'_, 'gc>,
+    window: Option<elise::Gc<'gc, dom::Window>>,
+    input: &str,
+) -> NodeRef<'gc> {
+    parse_document_in(cx, window, input, true)
 }
 
 /// `parse_document_unsafe_in` but for declarative shadow roots, which
 /// stay templates (`DOMParser`'s: HTML's "parse HTML from a string" with
 /// them not allowed).
-pub fn parse_document_safe_in<'gc>(cx: &Cx<'_, 'gc>, input: &str) -> NodeRef<'gc> {
-    parse_document_in(cx, input, false)
+pub fn parse_document_safe_in<'gc>(
+    cx: &Cx<'_, 'gc>,
+    window: Option<elise::Gc<'gc, dom::Window>>,
+    input: &str,
+) -> NodeRef<'gc> {
+    parse_document_in(cx, window, input, false)
 }
 
 fn parse_document_in<'gc>(
     cx: &Cx<'_, 'gc>,
+    window: Option<elise::Gc<'gc, dom::Window>>,
     input: &str,
     declarative_shadows: bool,
 ) -> NodeRef<'gc> {
     let _span = trace_event::trace_event!("ParseHTML");
     let document = cx.create_document(true);
+    cx.set_document_relevant_window(document, window);
     if !declarative_shadows && crate::fast_path_build::parse_document(cx, document, input) {
         // What the tokenizer and the tree builder make of it is the same.
         #[cfg(debug_assertions)]

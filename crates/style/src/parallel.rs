@@ -804,6 +804,10 @@ impl MatchElement for FlatMatchElement<'_> {
             P::WindowInactive => return self.tree.window_inactive,
             P::InternalListBox => PSEUDO_INTERNAL_LIST_BOX,
             P::InternalMultiSelectFocus => PSEUDO_INTERNAL_MULTI_SELECT_FOCUS,
+            // A `<details>` is a shadow host: its summary is styled with it on
+            // the main thread, and the UA's rules, the only ones to use this,
+            // ask it of the element they style alone.
+            P::InternalDetailsSummary => return false,
         };
         bits & mask != 0
     }

@@ -11,7 +11,8 @@
 //! Blink's `HTMLLabelElement::DefaultEventHandler`). A button that submits
 //! or resets its form owner has one: a reset button's resets it, a submit
 //! button's does nothing yet. The other inputs and buttons have none: a
-//! click goes on to an ancestor's.
+//! click goes on to an ancestor's. A `<details>`' summary opens and closes
+//! it (Blink's `HTMLSummaryElement::DefaultEventHandler`).
 
 use std::cell::Cell;
 
@@ -51,6 +52,8 @@ pub(crate) enum Activation {
     Button { target: NodeRoot },
     /// An `<a>` or `<area>` with an `href`.
     Hyperlink,
+    /// A `<details>`' summary, and the node the event was dispatched at.
+    Summary { target: NodeRoot },
 }
 
 /// The DOM's "isActivationEvent": a `MouseEvent` whose type is `click`.
@@ -69,6 +72,7 @@ pub(crate) fn has_activation_behavior<'gc>(cx: &ApiCx<'_, 'gc>, target: TargetRe
             && cx.label_control(node).is_some())
         || crate::hyperlink::is_hyperlink(cx, node)
         || crate::media_controls::is_button(cx, node)
+        || cx.details_of_summary(node).is_some()
 }
 
 /// A click's activation target (DOM's): `path`'s target if it has an
@@ -156,6 +160,11 @@ fn legacy_pre_activation<H: ScriptHost>(
         if crate::hyperlink::is_hyperlink(cx, node) {
             return Activation::Hyperlink;
         }
+        if cx.details_of_summary(node).is_some() {
+            return Activation::Summary {
+                target: target.clone(),
+            };
+        }
         match (cx.input_kind(node), cx.input_will_click(node)) {
             (Some(kind), Some(state)) => Activation::Input {
                 kind,
@@ -216,6 +225,14 @@ fn activation_behavior<H: ScriptHost>(
         }
         Activation::Label { target } => label_activation(host, element, &target, event),
         Activation::Hyperlink => crate::hyperlink::follow_hyperlink(host, element, event),
+        Activation::Summary { target } => host.mutate(|cx| {
+            let summary = element.get(cx.gc);
+            if !is_in_interactive_content(cx, target.get(cx.gc), summary)
+                && let Some(details) = cx.details_of_summary(summary)
+            {
+                cx.toggle_details(details);
+            }
+        }),
         // A reset button resets its form owner; a submit / image button submits
         // it (capturing the `<input type=image>` click coordinate during
         // submission so `submit` listeners calling `new FormData(form, sub)`
@@ -367,8 +384,8 @@ fn fire_input_event<H: ScriptHost>(
 }
 
 /// HTML's interactive content (Blink's `IsInteractiveContent`): a click on
-/// it in a label is its own, not the label's control's. `<img usemap>`
-/// isn't yet.
+/// it in a label is its own, not the label's control's; in a `<details>`'
+/// summary, not the summary's.
 fn is_interactive<'gc>(cx: &ApiCx<'_, 'gc>, node: NodeRef<'gc>) -> bool {
     let Some(name) = cx.qualified_name(node) else {
         return false;
@@ -380,6 +397,7 @@ fn is_interactive<'gc>(cx: &ApiCx<'_, 'gc>, node: NodeRef<'gc>) -> bool {
         local::A => cx.attribute_value_by_id(node, local::HREF).is_some(),
         local::INPUT => cx.input_kind(node) != Some(InputKind::Hidden),
         local::AUDIO | local::VIDEO => cx.has_media_controls(node),
+        local::IMG => cx.attribute_value_by_id(node, local::USEMAP).is_some(),
         local::BUTTON
         | local::DETAILS
         | local::EMBED
@@ -389,6 +407,20 @@ fn is_interactive<'gc>(cx: &ApiCx<'_, 'gc>, node: NodeRef<'gc>) -> bool {
         | local::TEXTAREA => true,
         _ => false,
     }
+}
+
+/// Whether what the user did at `node`, in `summary`, is for interactive
+/// content in between: its own, not the summary's (WebKit's
+/// `isInSummaryInteractiveContent` and Firefox's; Blink's `IsClickableControl`
+/// looks at the form controls alone).
+pub(crate) fn is_in_interactive_content<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    node: NodeRef<'gc>,
+    summary: NodeRef<'gc>,
+) -> bool {
+    std::iter::successors(Some(node), |&at| cx.parent_or_shadow_host(at))
+        .take_while(|&at| !Gc::ptr_eq(at, summary))
+        .any(|at| is_interactive(cx, at))
 }
 
 /// A label's activation: if the click wasn't on its labeled control, nor

@@ -59,9 +59,23 @@ impl<'gc> Cx<'_, 'gc> {
         })
     }
 
+    /// The main summary of `host`, if it is a `<details>`: found once for all
+    /// of its children (`slottable_name`).
+    fn host_main_summary(&self, host: NodeRef<'gc>) -> Option<Option<NodeRef<'gc>>> {
+        self.is_details(host).then(|| self.main_summary(host))
+    }
+
     /// A slottable's name for named slots: its `slot` attribute's value,
-    /// empty for a text.
-    fn slottable_name(&self, slottable: NodeRef<'gc>) -> crate::DomString {
+    /// empty for a text. A `<details>`' children (`main_summary` some) have
+    /// theirs by what they are (WebKit's `DetailsSlotAssignment`).
+    fn slottable_name(
+        &self,
+        slottable: NodeRef<'gc>,
+        main_summary: Option<Option<NodeRef<'gc>>>,
+    ) -> crate::DomString {
+        if let Some(main) = main_summary {
+            return crate::DomString::new(self.details_slot_name(slottable, main));
+        }
         match self.attribute_value_by_id(slottable, names::local::SLOT) {
             Some(value) => value.to_owned(),
             None => crate::DomString::new(""),
@@ -136,7 +150,9 @@ impl<'gc> Cx<'_, 'gc> {
                 .filter(|&scope| Gc::ptr_eq(scope, root) && self.is_slot_element(slot))
                 .map(|_| slot);
         }
-        self.find_slot_named(root, &self.slottable_name(slottable).to_str(), slots)
+        let summary = self.host_main_summary(self.shadow_host(root)?);
+        let name = self.slottable_name(slottable, summary);
+        self.find_slot_named(root, &name.to_str(), slots)
     }
 
     /// The first of `root`'s slots named `name` (named mode).
@@ -339,11 +355,12 @@ impl<'gc> Cx<'_, 'gc> {
                 _ => self.slot_name(slot),
             })
             .collect();
+        let summary = self.host_main_summary(host);
         let mut lists = vec![Vec::new(); slots.len()];
         let mut child = self.first_child(host);
         while let Some(at) = child {
             if self.is_slottable(at) {
-                let name = self.slottable_name(at);
+                let name = self.slottable_name(at, summary);
                 if let Some(index) = names
                     .iter()
                     .position(|slot| *slot.to_str() == *name.to_str())
@@ -543,7 +560,12 @@ impl<'gc> Cx<'_, 'gc> {
             .shadow_root_init(root)
             .is_some_and(|init| init.slot_assignment == SlotAssignmentMode::Manual);
         let slots = self.slots_of(root);
-        if let Some(slot) = self.find_slot_in(root, slottable, Some(&slots)) {
+        if self.may_change_main_summary(host, slottable) {
+            // Another summary may leave its slot for this one, or take it.
+            for slot in slots {
+                self.signal_slot_change(slot);
+            }
+        } else if let Some(slot) = self.find_slot_in(root, slottable, Some(&slots)) {
             if inserted && manual {
                 // DOM signals none, but the flat tree changed.
                 self.flat_tree_children_changed(slot);
@@ -618,7 +640,7 @@ impl<'gc> Cx<'_, 'gc> {
         }
         let Some(host) = self
             .parent(element)
-            .filter(|host| host.scope.get() & SHADOW_HOST != 0)
+            .filter(|&host| host.scope.get() & SHADOW_HOST != 0 && !self.is_details(host))
         else {
             return;
         };

@@ -192,6 +192,7 @@ fn interfaces_have_their_parents_and_kinds_parents_first() {
             "HTMLDataListElement",
             "HTMLProgressElement",
             "HTMLMeterElement",
+            "HTMLDetailsElement",
             "HTMLDialogElement",
             "CustomElementRegistry",
             "StyleSheet",
