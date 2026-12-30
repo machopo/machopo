@@ -157,8 +157,9 @@ pub enum DocumentReadiness {
 
 /// HTML's "the end" at `readiness` for `document` (a window's): its
 /// readiness updated (`readystatechange` at it); or `DOMContentLoaded` at
-/// it (bubbling); or, complete, `load` at its window with it as the target
-/// (HTML's legacy target override). The host performs a microtask
+/// it (bubbling), then the scroll to its URL's fragment; or, complete,
+/// `load` at its window with it as the target (HTML's legacy target
+/// override). The host performs a microtask
 /// checkpoint after each event, as each is a task's.
 pub fn document_ready<H: ScriptHost>(
     host: &mut H,
@@ -208,6 +209,7 @@ pub fn document_ready<H: ScriptHost>(
             mark(host, NavigationMilestone::DomContentLoadedEventStart);
             fire_event(host, &target, event::DOM_CONTENT_LOADED, true, false);
             mark(host, NavigationMilestone::DomContentLoadedEventEnd);
+            crate::history::scroll_to_loaded_fragment(host, document);
         }
         DocumentReadiness::Loaded => {
             fire_event(host, &target, event::READYSTATECHANGE, false, false);

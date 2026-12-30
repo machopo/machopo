@@ -104,9 +104,10 @@ pub(crate) fn initiator_allows_javascript_url<'gc>(
 /// entry replacing the current one if `replace` (or if `url` is the
 /// document's URL, or the document is the initial `about:blank`, as HTML's
 /// navigate makes it). To a fragment of the
-/// document: navigated now (its URL, its target element, its history's
-/// state `null`; `hashchange` queued if the fragment changed; `popstate`
-/// as the call ends); else the host navigates, as `initiator` asked.
+/// document: navigated now (its URL, its history's state `null`;
+/// `hashchange` queued if the fragment changed; `popstate` as the call ends,
+/// then the scroll there: `update_navigations`); else the host navigates, as
+/// `initiator` asked.
 /// Nothing if `initiator` may not (`may_navigate`): a link's does nothing,
 /// as Blink finds no frame for it (`location` has thrown before).
 pub(crate) fn navigate<'gc>(
@@ -157,14 +158,6 @@ pub(crate) fn navigate_with_referrer<'gc>(
         && without_fragment(&url) == without_fragment(&current)
     {
         cx.set_document_url(document, url.as_str());
-        // Scrolled to now, as Chrome commits it (`FrameLoader::
-        // StartNavigation`): what the script reads next is where it is.
-        if let Some(target) = fragment_target(cx, document, &url) {
-            let document_id = cx.node_id(document);
-            cx.lend_layout(document, |layout| {
-                layout.scroll_to_fragment(document_id, target);
-            });
-        }
         if let Some(window) = cx.window_of(document) {
             cx.set_window_history_state(window, None);
             if current.fragment() != url.fragment() {
@@ -282,6 +275,66 @@ pub fn fragment_target<'gc>(
         Some(element) => Some(cx.node_id(element)),
         None if top => Some(cx.node_id(document)),
         None => None,
+    }
+}
+
+/// HTML's "scroll to the fragment" of `document` at `url`, but the scroll:
+/// its target element set, what hides that opened (the events of which may
+/// move it, or take it away), and what is to be scrolled to given, if anything
+/// (`fragment_target`).
+pub(crate) fn reveal_fragment_target<H: ScriptHost>(
+    host: &mut H,
+    document: &NodeRoot,
+    url: &Url,
+) -> Option<dom::NodeId> {
+    let (target, element) = host.mutate(|cx| {
+        let document = document.get(cx.gc);
+        let target = fragment_target(cx, document, url)?;
+        let element = cx.target_element(document).map(|element| cx.root(element));
+        Some((target, element))
+    })?;
+    if let Some(element) = element {
+        crate::reveal::reveal_ancestors(host, &element);
+    }
+    Some(target)
+}
+
+/// `document`, navigated to a fragment of its own at `url`, scrolled there
+/// once laid out: what the script reads next is where it is, as in Chrome,
+/// which scrolls as it commits it (`FrameLoader::
+/// ProcessScrollForSameDocumentNavigation`).
+pub(crate) fn scroll_to_fragment<H: ScriptHost>(host: &mut H, document: &NodeRoot, url: &Url) {
+    let Some(target) = reveal_fragment_target(host, document, url) else {
+        return;
+    };
+    host.mutate(|cx| {
+        let document = document.get(cx.gc);
+        let id = cx.node_id(document);
+        cx.lend_layout(document, |layout| layout.scroll_to_fragment(id, target));
+    });
+}
+
+/// `document`, just parsed, scrolled to its URL's fragment once laid out
+/// (Blink's `FrameLoader::FinishedParsing`); if its history entry's scroll
+/// position is restored instead, or script does that itself, its target
+/// element is only set. Nothing for one no frame shows.
+pub(crate) fn scroll_to_loaded_fragment<H: ScriptHost>(host: &mut H, document: &NodeRoot) {
+    let Some((url, scrolls)) = host.mutate(|cx| {
+        let document = document.get(cx.gc);
+        if cx.window_of(document).is_none() || cx.is_discarded(document) {
+            return None;
+        }
+        let url = cx.parsed_document_url(document)?;
+        let id = cx.node_id(document);
+        let scrolls = cx.lend_layout(document, |layout| layout.should_scroll_to_fragment(id));
+        Some((url, scrolls == Some(true)))
+    }) else {
+        return;
+    };
+    if scrolls {
+        scroll_to_fragment(host, document, &url);
+    } else {
+        host.mutate(|cx| update_target_element(cx, document.get(cx.gc), &url));
     }
 }
 
@@ -784,7 +837,7 @@ pub(crate) fn run_hash_change<H: ScriptHost>(
 
 /// What a navigation script asked for comes to, once the call is over: a
 /// fragment's `popstate` fires, then the host is told (`ScriptHost::
-/// navigate`).
+/// navigate`), then a fragment is scrolled to.
 pub(crate) fn update_navigations<H: ScriptHost>(host: &mut H) {
     // Those of frames of other processes: the host's to send on.
     for request in host.mutate(|cx| cx.take_remote_navigation_requests()) {
@@ -826,6 +879,14 @@ pub(crate) fn update_navigations<H: ScriptHost>(host: &mut H) {
             fire_pop_state(host, window);
         }
         let same_document = matches!(request.navigation, FrameNavigation::SameDocument { .. });
+        let fragment_url = match &request.navigation {
+            FrameNavigation::SameDocument {
+                url,
+                pop_state: true,
+                ..
+            } => Url::parse(url).ok(),
+            _ => None,
+        };
         let leaves = match &request.navigation {
             FrameNavigation::To { url, .. } | FrameNavigation::Post { url, .. } => {
                 crate::document_loader::loads_a_document(url)
@@ -852,6 +913,9 @@ pub(crate) fn update_navigations<H: ScriptHost>(host: &mut H) {
         // `FrameLoader::WillStartNavigation`).
         if sent && leaves {
             crate::document_loader::abort_for_navigation(host, &document);
+        }
+        if let Some(url) = fragment_url {
+            scroll_to_fragment(host, &document, &url);
         }
         // Within its document: what changed (its URL, a fragment scrolled
         // to) is drawn at the next frame.
@@ -943,25 +1007,32 @@ pub fn traverse_within_document<H: ScriptHost>(
     // Restore the persisted scroll offset (or fragment if none was saved)
     // synchronously after `popstate` and before the queued `hashchange` task,
     // respecting any `history.scrollRestoration` change made inside `popstate`.
-    host.mutate(|cx| {
+    let fragment_url = host.mutate(|cx| {
         let document = document.get(cx.gc);
         let current_manual = cx
             .window_of(document)
             .is_some_and(|w| cx.window_manual_scroll_restoration(w));
-        if !current_manual {
+        if current_manual {
+            return None;
+        }
+        if let Some(offset) = scroll_offset {
             let id = cx.node_id(document);
-            if let Some(offset) = scroll_offset {
-                cx.with_layout(document, |layout| {
-                    layout.restore_scroll_offset(id, offset);
-                });
-            } else if new_url.fragment().is_some()
-                && let Some(url) = document_url(cx, document)
-                && let Some(target) = fragment_target(cx, document, &url)
-            {
-                cx.with_layout(document, |layout| {
-                    layout.scroll_to_fragment_now(id, target);
-                });
-            }
+            cx.with_layout(document, |layout| {
+                layout.restore_scroll_offset(id, offset);
+            });
+            return None;
+        }
+        new_url.fragment()?;
+        document_url(cx, document)
+    });
+    let target = fragment_url.and_then(|url| reveal_fragment_target(host, document, &url));
+    host.mutate(|cx| {
+        let document = document.get(cx.gc);
+        if let Some(target) = target {
+            let id = cx.node_id(document);
+            cx.with_layout(document, |layout| {
+                layout.scroll_to_fragment_now(id, target);
+            });
         }
         cx.lend_layout(document, |layout| layout.schedule_frame());
     });

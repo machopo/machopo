@@ -219,9 +219,8 @@ pub enum FrameNavigation {
     /// the URL and history update steps of `pushState` and
     /// `replaceState`): its URL is `url` now, its new entry (or the
     /// current one, if `replace`) has `state` (serialized; none: `null`);
-    /// `pop_state`: `popstate` fires at its window now (a fragment's). A
-    /// fragment's was scrolled to as it happened (`dom_api`'s, through the
-    /// frame's layout).
+    /// `pop_state`: `popstate` fires at its window now, and the fragment is
+    /// scrolled to (one's of a navigation to a fragment).
     SameDocument {
         url: String,
         replace: bool,

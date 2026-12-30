@@ -1,5 +1,7 @@
 //! `<details>` in a whole browser: its content's style from script
-//! (`::details-content`), whose shadow tree waits for style.
+//! (`::details-content`), whose shadow tree waits for style; that its
+//! contents are skipped while it is closed; and that one, and a
+//! `hidden=until-found`, opens for a fragment in it, which is scrolled to.
 
 use std::path::PathBuf;
 use std::time::Duration;
@@ -170,4 +172,108 @@ document.addEventListener('dblclick', () => {
         .flat_map(|count| click(5.0, 20.0, count))
         .collect();
     assert_eq!(after(&url, &input).title.as_deref(), Some("foobar"));
+}
+
+/// What hides a fragment's target opens as the document has loaded, after
+/// `DOMContentLoaded`, and it is scrolled to; as the page navigates to
+/// another, before the setter returns, to where the listener has moved it;
+/// not as the user goes back to an entry, which is scrolled as it was left.
+#[test]
+fn a_fragment_opens_it() {
+    let url = page(
+        "fragment.html",
+        r#"<!DOCTYPE html>
+<style>html, body { margin: 0 } .space { height: 3000px }</style>
+<div class="space"></div>
+<details id="d"><summary>s</summary><p id="a">a</p></details>
+<div id="h" hidden="until-found"><p id="b">b</p></div>
+<div class="space" id="end"></div>
+<script>
+const log = [], $ = id => document.getElementById(id);
+const look = what => log.push([
+  what, $('d').open, $('h').hidden, document.querySelector(':target')?.id,
+  Math.round(document.querySelector(':target')?.getBoundingClientRect().y), scrollY > 2000,
+].join(' '));
+document.addEventListener('DOMContentLoaded', () => look('parsed'));
+$('h').onbeforematch = () => { look('match'); document.body.prepend($('h')); };
+onload = () => {
+  look('load');
+  setTimeout(() => {
+    location.hash = 'b';
+    look('b');
+    $('d').open = false;
+    onpopstate = () => setTimeout(() => {
+      look('back');
+      testRunner.reportHarnessResults(log.join('\n'));
+    });
+    history.back();
+  });
+};
+</script>"#,
+    );
+    let report = headless::run_testharness(
+        &format!("{url}#a"),
+        Duration::from_secs(30),
+        Default::default(),
+    )
+    .expect("the page reports");
+    assert_eq!(
+        report,
+        "parsed false until-found  NaN false\n\
+         load true until-found a 0 true\n\
+         match true until-found b 51 true\n\
+         b true false b 0 false\n\
+         back false false a 51 true"
+    );
+}
+
+/// A click on a link to a fragment opens what hides it.
+#[test]
+fn a_link_opens_it() {
+    let url = page(
+        "link.html",
+        r##"<!DOCTYPE html>
+<style>html, body { margin: 0 } a { display: block; width: 100px; height: 100px }</style>
+<a href="#t">to it</a><details id="d"><p id="t">t</p></details>
+<script>
+$ = id => document.getElementById(id);
+$('d').ontoggle = () => document.title = `${location.hash} ${$('d').open}`;
+</script>"##,
+    );
+    assert_eq!(
+        after(&url, &click(50.0, 50.0, 1)).title.as_deref(),
+        Some("#t true")
+    );
+}
+
+/// `hidden` in its states: not displayed, or its contents skipped
+/// (`until-found`, in any case), an `<embed>` neither, without a size; as it
+/// goes from one to the other too.
+#[test]
+fn hidden_and_until_found() {
+    let url = page(
+        "hidden.html",
+        r#"<!DOCTYPE html><div id="d"></div><embed id="e"><script>
+const log = [];
+for (const element of [d, e]) {
+  for (const value of ['', 'until-found', 'Until-FOUND', 'x', null]) {
+    if (value === null) element.removeAttribute('hidden');
+    else element.setAttribute('hidden', value);
+    const style = getComputedStyle(element);
+    log.push(style.display + ' ' + style.contentVisibility);
+  }
+}
+e.hidden = 'until-found';
+log.push(getComputedStyle(e).width, getComputedStyle(e).height);
+document.title = log.join();
+</script>"#,
+    );
+    assert_eq!(
+        after(&url, &[]).title.as_deref(),
+        Some(
+            "none visible,block hidden,block hidden,none visible,block visible,\
+             inline visible,inline visible,inline visible,inline visible,inline visible,\
+             0px,0px"
+        )
+    );
 }

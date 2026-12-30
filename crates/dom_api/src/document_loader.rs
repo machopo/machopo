@@ -1459,24 +1459,10 @@ pub fn run_deferred_scripts(engine: &mut dyn ScriptEngine, frame: FrameId) -> bo
 /// window's `load` once nothing delays it (`finish_load`).
 fn content_loaded(engine: &mut dyn ScriptEngine, frame: FrameId, document: &NodeRoot) {
     engine.document_ready(frame, crate::DocumentReadiness::ContentLoaded);
-    if let Some(root) = engine.local_root_of(frame) {
-        let (dom, layout) = engine.local_root_dom_and_layout(root);
-        let (document_id, target) = dom.mutate(|cx| {
-            let document = document.get(cx.gc);
-            let document_id = cx.node_id(document);
-            let target = cx
-                .parsed_document_url(document)
-                .and_then(|url| crate::fragment_target(cx, document, &url));
-            (document_id, target)
-        });
-        if let Some(layout) = layout {
-            if let Some(element) = target
-                && layout.should_scroll_to_fragment(document_id)
-            {
-                layout.scroll_to_fragment(document_id, element);
-            }
-            layout.schedule_frame();
-        }
+    if let Some(root) = engine.local_root_of(frame)
+        && let (_, Some(layout)) = engine.local_root_dom_and_layout(root)
+    {
+        layout.schedule_frame();
     }
     engine.tell_lifecycle(frame, crate::DocumentLifecycle::DomContentLoaded);
     finish_load(engine, document);

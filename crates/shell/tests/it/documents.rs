@@ -1275,8 +1275,9 @@ fn an_iframes_load_comes_with_its_documents() {
 
 /// A fragment navigated to scrolls as it is navigated to: the same task
 /// reads the new scroll position (Chrome commits a same-document
-/// navigation and scrolls in `FrameLoader::StartNavigation`); a fragment
-/// with no element, or `top`, back to the top.
+/// navigation and scrolls in `FrameLoader::StartNavigation`), after
+/// `popstate`, which finds the last target too; a fragment with no element, or
+/// `top`, back to the top.
 #[test]
 fn a_fragment_scrolls_as_it_is_navigated_to() {
     let url = site(
@@ -1285,12 +1286,14 @@ fn a_fragment_scrolls_as_it_is_navigated_to() {
             "index.html",
             "<!DOCTYPE html><div style='height: 3000px'></div><p id=a>a</p><div style='height: 3000px'></div>\
              <script>onload = () => { const log = [];\
-               location.hash = 'a'; log.push(scrollY > 2000);\
-               location.hash = 'top'; log.push(scrollY);\
+               const look = () => log.push(scrollY > 2000, !!document.querySelector(':target'));\
+               onpopstate = look;\
+               location.hash = 'a'; look();\
+               location.hash = 'top'; look(); log.push(scrollY);\
                testRunner.reportHarnessResults(log.join()); };</script>",
         )],
     );
-    assert_eq!(run(&url), "true,0");
+    assert_eq!(run(&url), "false,false,true,true,true,true,false,false,0");
 }
 
 /// A `javascript:` URL navigated to waits in its document's task; a
@@ -1358,8 +1361,8 @@ fn a_render_blocked_child_frame_has_no_intersections() {
 }
 
 /// An iframe's `src` set to a fragment of the document its frame shows:
-/// its URL that, scrolled there (as its window reads it next); not loaded
-/// again.
+/// its URL that, what hides it opened and scrolled there (as its window reads
+/// it next); not loaded again.
 #[test]
 fn an_iframes_fragment_navigation_scrolls_its_frame() {
     let server = frames_server(
@@ -1368,13 +1371,13 @@ fn an_iframes_fragment_navigation_scrolls_its_frame() {
              f.onload = () => loads++;\
              const before = f.contentWindow.scrollY;\
              f.src = '/child#far';\
-             const w = f.contentWindow;\
+             const w = f.contentWindow, open = w.document.querySelector('details').open;\
              setTimeout(() => testRunner.reportHarnessResults(\
-               [before, w.scrollY > 1000, w.location.hash, loads].join()), 100); };</script>",
-        "<!DOCTYPE html><div style='height: 3000px'></div><p id=far>far</p>",
+               [before, open, w.scrollY > 1000, w.location.hash, loads].join()), 100); };</script>",
+        "<!DOCTYPE html><div style='height: 3000px'></div><details><p id=far>far</p></details>",
         &[],
     );
-    assert_eq!(run(&server.url("/index.html")), "0,true,#far,0");
+    assert_eq!(run(&server.url("/index.html")), "0,true,true,#far,0");
 }
 
 /// An iframe's `javascript:` URL's empty document commits in a task of its

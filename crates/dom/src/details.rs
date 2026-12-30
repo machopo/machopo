@@ -48,6 +48,18 @@ impl<'gc> Cx<'_, 'gc> {
         (self.is_details(host) && self.main_summary(host).is_none()).then_some(host)
     }
 
+    /// The `<details>` `node` is one of the contents of: a child of it, other
+    /// than its main summary, which shows only while it is open (Blink's
+    /// `HTMLDetailsElement::IsAssignedToContentSlot`).
+    pub fn details_with_content(&self, node: NodeRef<'gc>) -> Option<NodeRef<'gc>> {
+        let details = self
+            .parent(node)
+            .filter(|&parent| self.is_details(parent))?;
+        let main = self.main_summary(details);
+        main.is_none_or(|main| !Gc::ptr_eq(main, node))
+            .then_some(details)
+    }
+
     /// Whether `details` is open.
     pub fn is_open_details(&self, details: NodeRef<'gc>) -> bool {
         self.attribute_value_by_id(details, names::local::OPEN)

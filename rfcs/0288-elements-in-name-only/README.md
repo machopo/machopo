@@ -100,8 +100,8 @@ Chrome 連排版也跳過，等 script 問起才做；machopo 現在每次都會
 
 ### 跳到收合的內容，和 `hidden=until-found`
 
-- UA 樣式：`[hidden=until-found i]` 從 `display: none` 換成 `content-visibility: hidden`。
-- 跳到 `#id` 時，`dom_api` 的 `history.rs` 先跑規範的「ancestor revealing algorithm」：從目標往上找，收合的 `<details>` 加上 `open`，`hidden=until-found` 先發 `beforematch` 再拿掉屬性。先收集好整串再一個一個做；事件的 script 可能改掉文件，所以每一步前後都重新檢查。然後才捲過去。
+- UA 樣式：`[hidden=until-found i]` 從 `display: none` 換成 `content-visibility: hidden`。`<embed>` 兩種 `hidden` 都是 0×0 的 inline，照規範。
+- 跳到 `#id` 時，`dom_api` 的 `reveal.rs` 先跑規範的「ancestor revealing algorithm」：從目標往上找，收合的 `<details>` 加上 `open`，`hidden=until-found` 先發 `beforematch` 再拿掉屬性。先收集好整串再一個一個做；事件的 script 可能改掉文件，所以每一步前後都重新檢查。然後才捲過去。
 
 ### `<fieldset>` 和 `<legend>`
 

@@ -158,16 +158,10 @@ pub fn child_navigation_here<'gc>(
 /// script can't tell which the URL was (Blink's
 /// `DocumentLoader::CommitSameDocumentNavigation`).
 pub fn navigate_child_to_fragment<H: ScriptHost>(host: &mut H, owner: &NodeRoot, url: &url::Url) {
-    host.mutate(|cx| {
+    let document = host.mutate(|cx| {
         let owner = owner.get(cx.gc);
-        let Some(document) = cx.content_document(owner) else {
-            return;
-        };
+        let document = cx.content_document(owner)?;
         cx.set_document_url(document, url.as_str());
-        let id = cx.node_id(document);
-        if let Some(target) = crate::history::fragment_target(cx, document, url) {
-            cx.lend_layout(document, |layout| layout.scroll_to_fragment(id, target));
-        }
         if cx.is_completely_loaded(document)
             && !same_origin_domain(cx, document, cx.document_of(owner))
         {
@@ -188,7 +182,11 @@ pub fn navigate_child_to_fragment<H: ScriptHost>(host: &mut H, owner: &NodeRoot,
                 None,
             );
         }
+        Some(cx.root(document))
     });
+    if let Some(document) = document {
+        crate::history::scroll_to_fragment(host, &document, url);
+    }
 }
 
 /// `owner`'s `load` put off as `number` is due (`navigate_child_to_fragment`):

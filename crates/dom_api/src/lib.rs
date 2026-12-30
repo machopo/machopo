@@ -143,6 +143,7 @@ mod range;
 mod reflect;
 pub mod reporting;
 mod request;
+mod reveal;
 mod screen;
 mod simple_dialogs;
 pub use image::element_referrer_policy;

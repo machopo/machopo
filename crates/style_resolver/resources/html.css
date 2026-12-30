@@ -25,8 +25,19 @@ noframes, param, rp, script, style, template, title {
   display: none;
 }
 
-[hidden] {
+[hidden]:not(embed, [hidden="until-found" i]) {
   display: none;
+}
+
+/* Shown once the user is taken to something in it. */
+[hidden="until-found" i]:not(embed) {
+  content-visibility: hidden;
+}
+
+embed[hidden] {
+  display: inline;
+  width: 0;
+  height: 0;
 }
 
 /* Without controls there is nothing to show, whatever the page says. */

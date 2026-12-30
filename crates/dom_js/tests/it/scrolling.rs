@@ -13,7 +13,7 @@ use dom_api::{ClassicScript, EngineSettings, ScriptEngine};
 
 /// A frame's layout of a 100 by 100 viewport scrolled to (5, 6), logging
 /// each scroll asked of it.
-struct Logging(dom::NodeId, Rc<RefCell<Vec<String>>>);
+pub(crate) struct Logging(pub(crate) dom::NodeId, pub(crate) Rc<RefCell<Vec<String>>>);
 
 impl dom_api::FrameLayout for Logging {
     fn shows(&mut self, document: dom::NodeId) -> bool {
@@ -89,6 +89,14 @@ impl dom_api::FrameLayout for Logging {
             "into view {:?} {:?} {}",
             params.block, params.inline, params.nearest_only
         ));
+    }
+    fn scroll_to_fragment_now(&mut self, _: dom::NodeId, _: dom::NodeId) {
+        self.1.borrow_mut().push("fragment".to_owned());
+    }
+    fn restore_scroll_offset(&mut self, _: dom::NodeId, offset: gfx::PointF) {
+        self.1
+            .borrow_mut()
+            .push(format!("restored {} {}", offset.x, offset.y));
     }
     fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
         self

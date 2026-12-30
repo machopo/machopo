@@ -93,6 +93,7 @@ mod remote_opener;
 mod remote_window;
 mod reporting;
 mod resize_observers;
+mod reveal;
 mod screen;
 mod script_members;
 mod scripts;

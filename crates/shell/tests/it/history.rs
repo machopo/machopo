@@ -1,9 +1,11 @@
 //! The classic history API in a whole browser: what
 //! the page reports through `testRunner` (`headless::run_testharness`).
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::Duration;
 
+use net::test_server::{Route, TestServer};
 use shell::headless;
 
 /// A page with `html` in this test's scratch directory; its `file:` URL.
@@ -115,4 +117,37 @@ onload = () => {
 </script>"#,
     );
     assert_eq!(report(&format!("{url}#a")), "none / a / a / b / a");
+}
+
+/// Back at an entry of another document, the page is where it was left: its
+/// fragment's element is `:target` again, and what hides that stays closed.
+#[test]
+fn a_restored_entrys_fragment_opens_nothing() {
+    let html = r#"<!DOCTYPE html>
+<style>html, body { margin: 0 } div { height: 3000px }</style>
+<div></div><details><p id="a">a</p></details><div></div>
+<script>
+const frames = (n, then) => n ? requestAnimationFrame(() => frames(n - 1, then)) : then();
+onload = () => frames(2, () => {
+  const now = [document.querySelector('details').open, document.querySelector(':target')?.id,
+    scrollY > 2900 ? 'there' : Math.round(scrollY)].join(' ');
+  if (history.state) {
+    testRunner.reportHarnessResults([history.state, now].join(' / '));
+    return;
+  }
+  scrollTo(0, 500);
+  history.replaceState(now, '');
+  frames(2, () => location.href = '/other');
+});
+</script>"#;
+    let other = "<!DOCTYPE html><script>onload = () => setTimeout(() => history.back());</script>";
+    let server = TestServer::start(HashMap::from([
+        ("/index.html".to_owned(), Route::ok("text/html", html)),
+        ("/other".to_owned(), Route::ok("text/html", other)),
+    ]))
+    .expect("the server");
+    assert_eq!(
+        report(&server.url("/index.html#a")),
+        "true a there / false a 500"
+    );
 }

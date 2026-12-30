@@ -8,7 +8,7 @@
 | --- | --- | --- |
 | 1a. `<details>` 和 `<summary>`：元素、開關、`name`、`::details-content` | ✅ | 2026-12-31 |
 | 1b. `content-visibility: hidden`，收合的內容藏起來 | ✅ | 2026-12-31 |
-| 1c. `hidden=until-found`、`beforematch`，跳到收合的內容 | ⬜ | |
+| 1c. `hidden=until-found`、`beforematch`，跳到收合的內容 | ✅ | 2026-12-31 |
 | 1d. WPT 的清單、情境、`about:demo`，整段的檢查 | ⬜ | |
 | 2. `<fieldset>` 和 `<legend>` | ⬜ | |
 | 3. `<progress>` 和 `<meter>` | ⬜ | |
@@ -27,6 +27,9 @@
 | 1b：不畫、點不到、不相交 | `cargo test -p paint --test it` |
 | 1b：收合的 `<details>` 裡 focus、選取、`checkVisibility()`、`ResizeObserver`、延遲載入的圖 | `cargo test -p shell --test it`（`details::`、`geometry::`、`resize_observers::`、`lazy_images::`） |
 | 1b：捲不到藏著的元素 | `cargo test -p renderer --lib scroll::` |
+| 1c：打開的順序、`beforematch`、中途被 script 改掉、shadow tree、回到同一份文件的項目 | `cargo test -p dom_js --test it reveal::` |
+| 1c：網址帶 fragment 打開、點連結、iframe、`popstate` 和捲動的先後、`hidden` 的樣式 | `cargo test -p shell --test it`（`details::`、`documents::`） |
+| 1c：上一頁回到別的文件，照原本的位置，不打開 | `cargo test -p shell --test it history::` |
 
 ## 做過的檢查
 
@@ -81,3 +84,23 @@
 改完之後 49 條都抓到。
 
 **順便看到的**（原本就有，沒有改）：雙擊選字時，外層區塊直接的子區塊沒有斷開（`one<div>x</div>two` 雙擊「one」會連「two」一起選）。
+
+### 1c（2026-12-31，同一台）
+
+**WPT**（後兩個沒有量做之前的）：
+
+| 目錄 | 之前 | 1c |
+| --- | --- | --- |
+| `html/editing/the-hidden-attribute` | 12/25（這份開始前） | 23/25 |
+| `html/semantics/interactive-elements/the-details-element` 和 `html/rendering/the-details-element` | 46/53（1b） | 47/53 |
+| `html/browsers/browsing-the-web/scroll-to-fragid` | — | 21/24 |
+| `html/rendering/non-replaced-elements/hidden-elements.html` | — | 1/1 |
+
+- 剩的：`the-hidden-attribute` 的 2 個和 `auto-expand-details-text-fragment.html` 要 text fragment；`focus-changes-after-scroll-to-fragment.html` 要導覽時移動焦點（`docs/limitations.md`）；`scroll-position-vertical-{lr,rl}.html` 要 `writing-mode`。
+- 清單裡原本有的測試（`html/browsers`、`html/editing`、`html/rendering`、`html/semantics/interactive-elements`、`html/dom`、`css/css-contain`、`css/selectors`，1556 個）：沒有退步。和預期不同的 11 個在 `main` 上就是這樣，其中 `cross-document-traversal-cross-document-nav.html` 兩種結果輪流出現（連跑 6 次有 2 次失敗）。
+
+**拿 Chrome 160 問過的**：`location.hash` 設了之後，`popstate` 的 handler 看到的還是舊的捲動位置和舊的 `:target`，之後才打開、捲過去（machopo 原本先捲，改成一樣）；上一頁回到別的文件時，捲回原本的位置，`:target` 照樣有，收合的內容不打開；`history.scrollRestoration` 是 `manual` 的新頁面照樣打開、捲過去。
+
+一個地方刻意和 Chrome 不同：上一頁回到**同一份文件**裡、有存捲動位置的項目時，machopo 只捲回原位，不打開收合的內容。Chrome 第一次會打開，之後不會：它的捲動是等下一次排版才還原，那時還不知道有位置可以還原。規範寫的是還原了位置就不處理 fragment。
+
+**mutation test**（`mutants-1c.toml`）：第一輪 34 條抓到 30 條。漏掉的 4 條都是測試不夠，補上了：打開的路上有一個本來就開著的 `<details>`；上一頁回到別的文件時不打開，也還有 `:target`；回到同一份文件裡沒有存位置的項目時捲到 fragment。補完之後 34 條都抓到。

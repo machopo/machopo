@@ -364,12 +364,11 @@ pub(crate) fn hidden<'gc>(
     cx: &ApiCx<'_, 'gc>,
     this: NodeRef<'gc>,
 ) -> Result<crate::typed::HiddenState, ApiError> {
-    Ok(match cx.attribute_value_by_id(this, names::local::HIDDEN) {
-        Some(value) if value.borrow().to_str().eq_ignore_ascii_case("until-found") => {
-            crate::typed::HiddenState::UntilFound
-        }
-        value => crate::typed::HiddenState::Hidden(value.is_some()),
-    })
+    if crate::reveal::is_until_found(cx, this) {
+        return Ok(crate::typed::HiddenState::UntilFound);
+    }
+    let hidden = cx.attribute_value_by_id(this, names::local::HIDDEN);
+    Ok(crate::typed::HiddenState::Hidden(hidden.is_some()))
 }
 
 /// Setting `hidden`: `"until-found"` (any case) is that state; `false`,
