@@ -138,4 +138,4 @@
 
 **整段的檢查**（1e 之後再跑一次）：`cargo test --workspace` 通過（12086 個，13 個 ignored），`cargo fmt --check`、clippy（`--workspace --all-targets`）、八項 `sanity.py`、`protocol_overview.py --check` 通過。
 
-**順便看到的**（原本就有，沒有改）：UA stylesheet 給每個標記 `white-space: pre`，Chrome 只給外側的，所以內側的標記不能斷行。
+**順便看到的**（原本就有，2026-12-31 決定不改）：UA stylesheet 給每個標記 `white-space: pre`，Chrome 只給外側的，所以內側的標記不能斷行。規範和 Firefox 都是每個標記都給；照 Chrome 改會多過 1 個 WPT 測試，少過 4 個子測試。

@@ -206,10 +206,10 @@
   - outside marker 比第一行高時，把第一行往下推；第一行旁邊的 float 不跟著動，內容是 block、flex 這類盒子而不是行的 list item 也不推（Chrome 兩種都推）。
   - 讀回的 `list-style` 省略初始值（Chrome 三個都列出）。
   - `content` 的 `counter(…, disclosure-open)`、`disclosure-closed` 畫出來的三角形前後可以斷行；Chrome 當它是一個字，照旁邊的字決定。
-  - inside marker 裡面和後面都不能斷行：UA stylesheet 給每個 marker `white-space: pre`，Chrome 只給 outside marker，inside 的繼承 list item 的（WPT 的 `css-pseudo/marker-word-break.html`、`marker-overflow-wrap.html`，預期失敗）。
+  - inside marker 裡面和後面都不能斷行，刻意照規範：UA stylesheet 給每個 marker `white-space: pre`，Firefox 也是。Chrome 只給 outside marker，inside 的繼承 list item 的，裡面和後面都能斷；WebKit 只有後面能斷。看得出來的只有窄到第一個字放不下的欄位（WPT 的 `css-pseudo/marker-word-break.html`、`marker-overflow-wrap.html` 照 Chrome，預期失敗）。
   - outside marker 放在 list item 第一行的開頭之前（照 float 移，不照 `text-align`）；list item 沒有行時放在 content box 的開頭，旁邊有 float 時 Chrome 放在 float 之後。
   - `::before`、`::after` 是 `display: list-item` 時沒有自己的 marker（`::before::marker`），也不算 `list-item` 的 increment。
-  - `::marker` 只套用 css-pseudo 4 列的 property（字型、`color`、`content`、`white-space`、文字的 property），counter 的 property 不套用；沒有 `unicode-bidi`（UA stylesheet 的那一條）。內側的 marker 自己佔一行時（空的 `<li>`），結尾的空白不收掉，底線因此多畫一個空白寬（Chrome 收掉；WPT 的 `css-pseudo/marker-text-decoration-skip-ink.html`，預期失敗）。
+  - `::marker` 只套用 css-pseudo 4 列的 property（字型、`color`、`content`、`white-space`、文字的 property），counter 的 property 不套用；沒有 `unicode-bidi`（UA stylesheet 的那一條）。內側的 marker 自己佔一行時（空的 `<li>`），結尾的空白不收掉，底線因此多畫一個空白寬（同樣是因為 `white-space: pre`，Chrome 收掉；WPT 的 `css-pseudo/marker-text-decoration-skip-ink.html`，預期失敗）。
   - quirks mode 的 `li { list-style-position: inside }`（在清單外的 `<li>`）沒有。
   - counter 照 css-lists 3 的「Inheriting Counters」（和 Chrome 一樣，前一個兄弟 reset 的 counter 在父元素已經有同名的時候不繼承）；照舊 CSS 2 scope 的 WPT（`counter-list-item-2.html`、`counter-reset-reversed-siblings-003.html`）和 Chrome 一樣失敗。
   - 文件有 counter 時，每次 layout 有內容要重新收集（插入、移除、不只影響繪製的 style 變化），就整份文件重算一次 counter（Blink 只在 counter 相關的改動時重算）：只走 DOM 和讀 computed style，但大的文件每次都多一趟。
