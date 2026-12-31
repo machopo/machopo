@@ -758,6 +758,9 @@ struct ThreadState {
     /// Kept last so every `FrameWidget` drops (posting `Shutdown(token)`)
     /// before `CompositorHandle` posts `Exit` and joins.
     compositor_handle: Option<CompositorHandle>,
+    /// The process's canvases that the GPU process draws, every local root's, made with
+    /// that.
+    gpu_canvases: Option<Arc<compositor::GpuCanvases>>,
 }
 
 /// Maximum legacy CSP `report-uri` POST requests dispatched per document so
@@ -1362,6 +1365,7 @@ impl RenderThread {
                 csp_report_uri_sent: std::collections::HashMap::new(),
                 compositor_barriers: std::collections::VecDeque::new(),
                 compositor_handle: None,
+                gpu_canvases: None,
             },
         }
     }
@@ -2379,13 +2383,20 @@ impl RenderThread {
                 .compositor_flags
                 .num_image_decode_threads
                 .unwrap_or_else(compositor::default_image_decode_threads);
-            // The GPU process says whether it draws the tiles, once there is
-            // one.
-            let (to_gpu, regions) = (self.thread.viz.clone(), self.thread.viz.clone());
-            let compositor = compositor.draw_tiles_by(compositor::GpuRasterLink::new(
-                move |msg| to_gpu.send_gpu_raster(msg),
-                move |len| regions.wait_region(len),
-            ));
+            // The GPU process says whether it draws the tiles and the canvases, once
+            // there is one.
+            let link = || {
+                let (to_gpu, regions) = (self.thread.viz.clone(), self.thread.viz.clone());
+                compositor::GpuRasterLink::new(
+                    move |msg| to_gpu.send_gpu_raster(msg),
+                    move |len| regions.wait_region(len),
+                )
+            };
+            let canvases = compositor::GpuCanvases::new(link());
+            let compositor = compositor
+                .draw_tiles_by(link())
+                .draw_canvases_by(canvases.clone());
+            self.thread.gpu_canvases = Some(canvases);
             match CompositorHandle::spawn(compositor, num_raster_threads, num_image_decode_threads)
             {
                 Ok(handle) => {
@@ -2413,6 +2424,9 @@ impl RenderThread {
                         move |len| regions.wait_region(len),
                     )
                 };
+                let canvas_sink = self.thread.gpu_canvases.clone().map(|canvases| {
+                    compositor::CanvasSink::new(canvases, shared_images.clone(), frame_sink_id)
+                });
                 let frame_sink = ChannelLayerTreeFrameSink::new(viz);
                 let defaults = LayerTreeSettings::default();
                 let to_main = self.thread.scheduler.clone();
@@ -2462,7 +2476,7 @@ impl RenderThread {
                     },
                     bound.clone(),
                 );
-                FrameWidget::new(layer_tree_host)
+                FrameWidget::new(layer_tree_host, canvas_sink)
             })
     }
 

@@ -70,8 +70,8 @@
 | --- | --- | --- |
 | 算形狀、送過去、檢查 | RFC 0282 的記錄和執行兩半、`protocol::gpu_raster` 的資料格式和上限 | 目標從 tile 換成一直留著的畫布 |
 | 在哪條 thread 算 | 現在的 `CanvasRaster` thread | 它改成記錄，不上色 |
-| 給 Viz 看 | WebGL 的 layer 和等圖的機制 | 上下不用翻 |
-| 頁面的 frame 等畫布 | 只有那一頁等（RFC 0277 第 4 條） | 無 |
+| 給 Viz 看 | WebGL 的 layer | 上下不用翻 |
+| 頁面的 frame 等畫布 | commit 等圖片解碼的位置（`details.md` 的「頁面怎麼等畫布」） | 等的是圖送出去，不是畫完 |
 | 讀回像素 | WebGL 的讀回 | 無 |
 
 **形狀在 renderer 算**，不把繪圖指令交給 GPU process。這是 RFC 0282 第 1 條選的邊界，理由對畫布一樣成立，兩種畫法並存只會多一條路，所以這裡不再問。

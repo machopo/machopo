@@ -167,7 +167,7 @@ pub(crate) struct FrameView {
     pre_paints: u64,
     /// Each canvas's snapshot as it was last drawn (`canvases_drawn`): what
     /// paint draws (the snapshots are in the DOM, which paint doesn't
-    /// reach).
+    /// reach). None of those that have a layer of their own.
     canvases: HashMap<NodeId, gfx::ImageData>,
     /// Whether this view's local root is the tab's top-level main frame (as
     /// opposed to an out-of-process subframe local root, which paints onto a
@@ -178,9 +178,9 @@ pub(crate) struct FrameView {
     remote_frames: HashMap<NodeId, RemoteFramePaintState>,
     /// What shows each `<video>`'s pictures ([`Self::sync_videos`]).
     videos: HashMap<NodeId, ShownVideo>,
-    /// The canvases in the frame tree that WebGL draws on, and what each shows, once it
-    /// has been shown.
-    webgl: HashMap<NodeId, Option<Texture>>,
+    /// The canvases in the frame tree that the GPU draws, by WebGL or as a 2D context's,
+    /// and what each shows in its layer, once it has been shown.
+    canvas_layers: HashMap<NodeId, Option<Texture>>,
     /// Latest attached remote frames supplied by the engine via
     /// [`Self::sync_remote_frames`], preserved for `PrePaint -> Paint`
     /// parent-side `LocalSurfaceId` allocation.
@@ -431,6 +431,15 @@ impl SvgImages {
     }
 }
 
+/// What shows a canvas that is not WebGL's.
+#[derive(Debug)]
+pub(crate) enum ShownCanvas {
+    /// The tiles that it is in, painted with its pixels: none, if it shows nothing.
+    InTiles(Option<gfx::ImageData>),
+    /// A layer of its own, with the picture that the GPU process draws.
+    OnLayer(Texture),
+}
+
 /// What paint reads of the document besides the fragments: the SVG images
 /// (those it asks for at a size not painted yet noted, `missing`), its
 /// canvases' snapshots, the selection and the caret.
@@ -441,7 +450,7 @@ struct FrameImages<'a> {
     canvases: &'a HashMap<NodeId, gfx::ImageData>,
     remote_frames: &'a HashMap<NodeId, RemoteFramePaintState>,
     videos: &'a HashMap<NodeId, ShownVideo>,
-    webgl: &'a HashMap<NodeId, Option<Texture>>,
+    canvas_layers: &'a HashMap<NodeId, Option<Texture>>,
     /// Each frame's selected text, the tree's.
     selected: Vec<&'a HashMap<NodeId, paint::TextSelection>>,
     composition: Option<(NodeId, paint::CompositionUnderline)>,
@@ -491,8 +500,8 @@ impl paint::PaintImages for FrameImages<'_> {
         }
     }
 
-    fn webgl(&self, element: NodeId) -> bool {
-        self.webgl.contains_key(&element)
+    fn canvas_layer(&self, element: NodeId) -> bool {
+        self.canvas_layers.contains_key(&element)
     }
 
     fn video(&self, element: NodeId) -> bool {
@@ -579,7 +588,7 @@ impl FrameView {
             is_main_frame: true,
             remote_frames: HashMap::new(),
             videos: HashMap::new(),
-            webgl: HashMap::new(),
+            canvas_layers: HashMap::new(),
             remote_attachments: Vec::new(),
             remote_visual_sync: HashMap::new(),
             last_sent_child_visuals: HashMap::new(),
@@ -3008,7 +3017,7 @@ impl FrameView {
             canvases: &self.canvases,
             remote_frames: &self.remote_frames,
             videos: &self.videos,
-            webgl: &self.webgl,
+            canvas_layers: &self.canvas_layers,
             selected: selection_tables(&self.selected, &self.children),
             composition: self.composition.clone(),
             caret: self.caret.filter(|_| self.caret_shown),
@@ -3122,18 +3131,27 @@ impl FrameView {
         self.remote_surfaces_updated.clear();
     }
 
-    /// The canvases drawn before this frame (the renderer flushed them):
-    /// each one's new snapshot, none for one that shows nothing (reset,
-    /// transparent). Each is painted again, its snapshot an image in the
+    /// The canvases drawn before this frame (the renderer flushed them), each with what it
+    /// shows now. One in the tiles is painted again, its snapshot an image in the
     /// layer it is in, so the tiles it covers are rastered again (Blink's
     /// canvas drawn on the CPU while Viz composites on the GPU, not
-    /// composited).
-    pub(crate) fn canvases_drawn(&mut self, drawn: Vec<(NodeId, Option<gfx::ImageData>)>) {
-        for (canvas, snapshot) in drawn {
-            match snapshot {
-                Some(snapshot) => self.canvases.insert(canvas, snapshot),
-                None => self.canvases.remove(&canvas),
-            };
+    /// composited). One that has a layer isn't.
+    pub(crate) fn canvases_drawn(&mut self, drawn: Vec<(NodeId, ShownCanvas)>) {
+        for (canvas, shown) in drawn {
+            match shown {
+                ShownCanvas::OnLayer(texture) => {
+                    self.add_canvas_layer(canvas);
+                    self.canvas_layers.insert(canvas, Some(texture));
+                    continue;
+                }
+                ShownCanvas::InTiles(snapshot) => {
+                    self.canvas_layers.remove(&canvas);
+                    match snapshot {
+                        Some(snapshot) => self.canvases.insert(canvas, snapshot),
+                        None => self.canvases.remove(&canvas),
+                    };
+                }
+            }
             self.paint_controller.invalidate([canvas]);
             self.paint_dirty = true;
         }
@@ -3142,45 +3160,49 @@ impl FrameView {
     /// The snapshots of the canvases that are gone, let go of.
     pub(crate) fn forget_canvases(&mut self, gone: impl Fn(NodeId) -> bool) {
         self.canvases.retain(|&canvas, _| !gone(canvas));
-        self.webgl.retain(|&canvas, _| !gone(canvas));
+        self.canvas_layers.retain(|&canvas, _| !gone(canvas));
     }
 
-    /// WebGL draws on `canvas`: there is a layer for what it does, from the next paint on.
-    fn add_webgl_canvas(&mut self, canvas: NodeId) {
-        if let Entry::Vacant(new) = self.webgl.entry(canvas) {
+    /// The GPU draws `canvas`: there is a layer for that, from the next paint on.
+    fn add_canvas_layer(&mut self, canvas: NodeId) {
+        if let Entry::Vacant(new) = self.canvas_layers.entry(canvas) {
             new.insert(None);
+            self.canvases.remove(&canvas);
             self.paint_controller.invalidate([canvas]);
             self.paint_dirty = true;
         }
     }
 
-    /// What the canvases that WebGL draws on show, each with its layer, once a frame's
-    /// layers are made. One that drew since the last frame shows that from this one on,
-    /// which waits for it in Viz's process; one with no layer, as it isn't shown, keeps
+    /// What the canvases that the GPU draws show, each with its layer, once a frame's
+    /// layers are made. One that WebGL drew on since the last frame shows that from this one
+    /// on, which waits for it in Viz's process; one with no layer, as it isn't shown, keeps
     /// what it drew. There is nothing on one whose context is lost. One that an
     /// `OffscreenCanvas` draws on shows whatever that has presented, which no frame waits for.
-    pub(crate) fn show_webgl(
+    /// And a 2D one shows what [`Self::canvases_drawn`] was told.
+    pub(crate) fn show_canvas_layers(
         &mut self,
         dom: &Dom,
         images: &Arc<SharedImages>,
     ) -> impl Iterator<Item = (LayerId, Option<&Texture>)> {
         let compositor = &self.compositor;
-        self.webgl.iter_mut().filter_map(|(&canvas, shown)| {
-            let layer = compositor.foreign_layer(canvas)?;
-            dom.read(|cx| {
-                let canvas = cx.node_by_id(canvas)?;
-                if cx.is_canvas_placeholder(canvas) {
-                    *shown = cx.canvas_presented(canvas).map(Texture::Presented);
-                } else if let Some(picture) = cx.show_webgl(canvas) {
-                    *shown = picture.map(|(picture, size)| {
-                        let image = images.create_webgl(picture);
-                        Texture::Image { image, size }
-                    });
-                }
-                Some(())
-            });
-            Some((layer, shown.as_ref()))
-        })
+        self.canvas_layers
+            .iter_mut()
+            .filter_map(|(&canvas, shown)| {
+                let layer = compositor.foreign_layer(canvas)?;
+                dom.read(|cx| {
+                    let canvas = cx.node_by_id(canvas)?;
+                    if cx.is_canvas_placeholder(canvas) {
+                        *shown = cx.canvas_presented(canvas).map(Texture::Presented);
+                    } else if let Some(picture) = cx.show_webgl(canvas) {
+                        *shown = picture.map(|(picture, size)| {
+                            let image = images.create_webgl(picture);
+                            Texture::Image { image, size }
+                        });
+                    }
+                    Some(())
+                });
+                Some((layer, shown.as_ref()))
+            })
     }
 
     /// Finds again what is drawn as selected, active IME composition underline,
@@ -4590,6 +4612,7 @@ impl Frame {
         widget: crate::frame_widget::FrameWidget,
         local_root: LocalFrameToken,
     ) -> Self {
+        let canvas_raster = crate::canvas_raster::CanvasRaster::new(widget.canvas_sink.clone());
         Self {
             view,
             document,
@@ -4604,7 +4627,7 @@ impl Frame {
             window_screen_rect: None,
             screen_info: None,
             last_screen_portrait: None,
-            canvas_raster: crate::canvas_raster::CanvasRaster::default(),
+            canvas_raster,
             selected: document,
         }
     }
@@ -4624,26 +4647,55 @@ impl Frame {
 
     /// Draws what `canvas`'s context recorded onto its bitmap, or sends it
     /// to the canvas raster thread, as `flush` says (`canvas::flush_data`);
-    /// nothing for an element with no context. Its new snapshot, if it has
-    /// one.
-    pub(crate) fn flush_canvas(
+    /// nothing for an element with no context.
+    fn flush_canvas(
         &mut self,
         cx: &Cx<'_, '_>,
         canvas: NodeId,
         flush: canvas::CanvasFlush,
         items: &mut Vec<crate::canvas_raster::Item>,
-    ) -> Option<gfx::ImageData> {
+    ) {
+        let context = cx.node_by_id(canvas).and_then(|it| cx.canvas_context(it));
+        if let Some(context) = context {
+            let settings = cx.canvas_context_settings(context);
+            let raster = &mut self.canvas_raster;
+            cx.with_canvas_data(context, |data| {
+                crate::canvas::flush_data(data, settings, flush, true, raster, items);
+            });
+        }
+    }
+
+    /// Draws what `canvas`'s context recorded, as [`Self::flush_canvas`] does, for a frame
+    /// to show.
+    fn draw_shown_canvas(
+        &mut self,
+        cx: &Cx<'_, '_>,
+        canvas: NodeId,
+        items: &mut Vec<crate::canvas_raster::Item>,
+    ) -> ShownCanvas {
+        let context = cx.node_by_id(canvas).and_then(|it| cx.canvas_context(it));
+        if let Some(context) = context {
+            self.flush_canvas(cx, canvas, canvas::CanvasFlush::Draw, items);
+            let resource = cx.with_canvas_data(context, |data| data.resource.clone());
+            let texture = resource.and_then(|it| self.canvas_raster.texture(it.id()));
+            if let Some(texture) = texture {
+                return ShownCanvas::OnLayer(texture);
+            }
+        }
+        self.flush_canvas(cx, canvas, canvas::CanvasFlush::Read, items);
+        ShownCanvas::InTiles(self.canvas_snapshot(cx, canvas))
+    }
+
+    /// What `canvas` shows now that all of it is drawn, or on its way to be: `None` for
+    /// nothing.
+    fn canvas_snapshot(&self, cx: &Cx<'_, '_>, canvas: NodeId) -> Option<gfx::ImageData> {
         let element = cx.node_by_id(canvas)?;
         if let Some(snapshot) = cx.canvas_placeholder_snapshot(element) {
             return snapshot.image.map(|(image, _)| image);
         }
         if let Some(context) = cx.canvas_context(element) {
-            let settings = cx.canvas_context_settings(context);
-            let raster = &mut self.canvas_raster;
-            return cx.with_canvas_data(context, |data| {
-                crate::canvas::flush_data(data, settings, flush, raster, items);
-                data.snapshot(canvas::background(settings))
-            });
+            let background = canvas::background(cx.canvas_context_settings(context));
+            return cx.with_canvas_data(context, |data| data.snapshot(background));
         }
         let renderer = cx.canvas_bitmap_renderer(element)?;
         let alpha = cx.bitmap_renderer_alpha(renderer);
@@ -4704,12 +4756,9 @@ impl Frame {
                 if !shown {
                     kept.push(canvas);
                 } else if is_webgl(canvas) {
-                    self.view.add_webgl_canvas(canvas);
+                    self.view.add_canvas_layer(canvas);
                 } else {
-                    drawn.push((
-                        canvas,
-                        self.flush_canvas(cx, canvas, canvas::CanvasFlush::Read, &mut items),
-                    ));
+                    drawn.push((canvas, self.draw_shown_canvas(cx, canvas, &mut items)));
                 }
             }
             cx.keep_canvas_draws(kept);
@@ -5490,7 +5539,8 @@ impl dom_api::FrameLayout for Frame {
         flush: canvas::CanvasFlush,
     ) {
         let mut items = self.canvas_raster.releases();
-        crate::canvas::flush_data(data, settings, flush, &mut self.canvas_raster, &mut items);
+        let raster = &mut self.canvas_raster;
+        crate::canvas::flush_data(data, settings, flush, false, raster, &mut items);
         self.canvas_raster.send(items, false);
     }
 
@@ -8352,6 +8402,7 @@ mod tests {
                         data,
                         settings,
                         canvas::CanvasFlush::Read,
+                        true,
                         &mut raster,
                         &mut items,
                     );
@@ -8382,7 +8433,8 @@ mod tests {
                 .collect::<Vec<_>>()
         };
         let red = fill(&mut page.dom, Color::rgb(255, 0, 0));
-        page.view.canvases_drawn(vec![(canvas, red)]);
+        page.view
+            .canvases_drawn(vec![(canvas, ShownCanvas::InTiles(red))]);
         let first = page.update(SIZE, 1.0);
         let red = page.view.canvases[&canvas].id;
         let first = pictures(&first);
@@ -8390,7 +8442,8 @@ mod tests {
         assert_eq!(first[0].1, [red]);
 
         let blue = fill(&mut page.dom, Color::rgb(0, 0, 255));
-        page.view.canvases_drawn(vec![(canvas, blue)]);
+        page.view
+            .canvases_drawn(vec![(canvas, ShownCanvas::InTiles(blue))]);
         assert!(page.view.paint_dirty, "painted again");
         let second = pictures(&page.update(SIZE, 1.0));
         let blue = page.view.canvases[&canvas].id;
@@ -8410,7 +8463,8 @@ mod tests {
         });
         page.update(SIZE, 1.0);
         let green = fill(&mut page.dom, Color::rgb(0, 128, 0));
-        page.view.canvases_drawn(vec![(canvas, green)]);
+        page.view
+            .canvases_drawn(vec![(canvas, ShownCanvas::InTiles(green))]);
         assert!(page.view.paint_dirty, "painted again");
         let fourth = pictures(&page.update(SIZE, 1.0));
         let drawn: Vec<u64> = fourth
@@ -8676,14 +8730,14 @@ mod tests {
                 .collect()
         };
         let shows = |page: &mut Page| -> Vec<(LayerId, Texture)> {
-            let shown = page.view.show_webgl(&page.dom, &images);
+            let shown = page.view.show_canvas_layers(&page.dom, &images);
             shown
                 .filter_map(|(layer, texture)| Some((layer, texture?.clone())))
                 .collect()
         };
         assert!(layers_of(&page.update(SIZE, 1.0)).is_empty());
         assert!(shows(&mut page).is_empty());
-        page.view.add_webgl_canvas(canvas);
+        page.view.add_canvas_layer(canvas);
         assert!(page.view.paint_dirty);
         let painted = page.update(SIZE, 1.0);
         let [(layer, bounds)] = layers_of(&painted)[..] else {
@@ -8702,7 +8756,7 @@ mod tests {
             });
         };
         draw(&mut page);
-        page.view.add_webgl_canvas(canvas);
+        page.view.add_canvas_layer(canvas);
         assert!(!page.view.paint_dirty);
         assert!(Arc::ptr_eq(&page.update(SIZE, 1.0), &painted));
         let second = shows(&mut page);
@@ -8727,7 +8781,7 @@ mod tests {
         is_lost.store(true, std::sync::atomic::Ordering::Relaxed);
         page.dom.mutate(|cx| cx.webgl_news());
         for _ in 0..2 {
-            let shown: Vec<_> = page.view.show_webgl(&page.dom, &images).collect();
+            let shown: Vec<_> = page.view.show_canvas_layers(&page.dom, &images).collect();
             assert_eq!(shown, [(third[0].0, None)]);
         }
         page.view.forget_canvases(|id| id == canvas);
@@ -8741,6 +8795,73 @@ mod tests {
         use protocol::viz::CompositorFrameSinkMsg::{CreateWebGlImage, DestroySharedImage};
         assert_eq!(count(|msg| matches!(msg, CreateWebGlImage { .. })), 3);
         assert_eq!(count(|msg| matches!(msg, DestroySharedImage { .. })), 3);
+    }
+
+    /// Nor is a 2D one painted again that the GPU process draws, as long as it does: it is
+    /// in the tiles once that doesn't any more, and before.
+    #[test]
+    fn a_canvas_goes_from_the_tiles_to_a_layer_and_back() {
+        let mut page = Page::new(
+            "<style>body { margin: 0 } canvas { display: block }</style><p>Before</p>\
+             <canvas id=c width=20 height=10 style='image-rendering: pixelated'></canvas>",
+        );
+        let images = SharedImages::new(|_| Ok(()));
+        let canvas = page.dom.read(|cx| {
+            let document = page.view.document.get(cx.gc);
+            cx.node_id(cx.element_by_id(document, "c").unwrap())
+        });
+        // The images painted, and the layers of canvases.
+        let shown = |output: &PaintOutput| {
+            let is_image = |op: &compositor_paint::PaintOp| {
+                matches!(op, compositor_paint::PaintOp::DrawImage { .. })
+            };
+            let (mut painted, mut layers) = (0, Vec::new());
+            for layer in &output.layers {
+                match layer {
+                    Layer::Picture(layer) => {
+                        let ops = layer.display_list.ops().iter();
+                        painted += ops.filter(|op| is_image(op)).count();
+                    }
+                    Layer::Texture(layer) => layers.push(layer.nearest_neighbor),
+                    _ => {}
+                }
+            }
+            (painted, layers)
+        };
+        let size = gfx::Size::new(20, 10);
+        let mut snapshots = (0..).map(|at| {
+            let pixels = [at, 0, 0, 255].repeat(20 * 10);
+            ShownCanvas::InTiles(Some(gfx::ImageData::decoded(size, pixels)))
+        });
+        let mut pictures = (1..).map(|number| {
+            let context = protocol::webgl::WebGlContextId(1);
+            let image = images.create_webgl(webgl::WebGlPictureId { context, number });
+            Texture::Image { image, size }
+        });
+        let mut snapshot = || snapshots.next().unwrap();
+        let mut picture = || pictures.next().unwrap();
+
+        page.view.canvases_drawn(vec![(canvas, snapshot())]);
+        assert_eq!(shown(&page.update(SIZE, 1.0)), (1, Vec::new()));
+
+        let (first, second) = (picture(), picture());
+        let on_layer = |picture: &Texture| ShownCanvas::OnLayer(picture.clone());
+        page.view.canvases_drawn(vec![(canvas, on_layer(&first))]);
+        let painted = page.update(SIZE, 1.0);
+        assert_eq!(shown(&painted), (0, vec![true]));
+        page.view.canvases_drawn(vec![(canvas, on_layer(&second))]);
+        assert!(Arc::ptr_eq(&page.update(SIZE, 1.0), &painted));
+        let texture: Vec<_> = page.view.show_canvas_layers(&page.dom, &images).collect();
+        assert!(matches!(texture[..], [(_, Some(it))] if *it == second));
+
+        for (canvases, wanted) in [
+            (snapshot(), (1, Vec::new())),
+            (on_layer(&first), (0, vec![true])),
+            (ShownCanvas::InTiles(None), (0, Vec::new())),
+        ] {
+            page.view.canvases_drawn(vec![(canvas, canvases)]);
+            assert_eq!(shown(&page.update(SIZE, 1.0)), wanted);
+        }
     }
 
     /// The id of the element `id` names in `document`, then its

@@ -5,6 +5,10 @@
 //! waits only when script reads the pixels, or when the thread falls too
 //! far behind. The thread waits for nobody: what it is sent only refers to
 //! snapshots it was sent the making of before.
+//!
+//! A canvas that the GPU process draws has no bitmap here: the thread records what the
+//! context did for it, as a picture in the GPU process that the compositor shows in a
+//! layer of the canvas's own.
 
 use std::collections::HashMap;
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -13,6 +17,7 @@ use std::thread::JoinHandle;
 
 use base::SequenceNumber;
 use canvas::CanvasResource;
+use compositor::{CanvasSink, CanvasToDraw, ClientSharedImage, GpuCanvas, Texture};
 use compositor_paint::{DisplayItemList, PaintOp};
 use gfx::{PixelsFiller, Size};
 use raster::RasterCache;
@@ -43,6 +48,8 @@ pub(crate) enum Item {
     },
     /// What a context recorded, drawn onto the bitmap.
     Draw { id: u64, ops: Vec<PaintOp> },
+    /// What a context recorded, for the GPU process to draw over the canvas's picture.
+    DrawOnGpu(CanvasToDraw),
     /// The bitmap's pixels as they are now, shared until it is drawn on
     /// again: a snapshot's filled in with them.
     Snapshot { id: u64, filler: PixelsFiller },
@@ -163,22 +170,47 @@ pub(crate) struct CanvasRaster {
     cache: Arc<RasterCache>,
     thread: Option<RasterThread>,
     ids: SequenceNumber<u64>,
-    /// The bitmaps the thread has, each with what its context holds:
-    /// gone, the bitmap is let go of at the next frame.
-    resources: Vec<(Weak<CanvasResource>, u64)>,
+    /// The bitmaps that the thread or the GPU process has, by their ids.
+    resources: HashMap<u64, Resource>,
+    /// The way to the GPU process, for those that it draws.
+    sink: Option<CanvasSink>,
     /// How many batches were sent (or dropped, with no thread), for tests.
     batches_sent: usize,
 }
 
+/// A bitmap that is not on the main thread.
+struct Resource {
+    /// What its context holds: gone, the bitmap is let go of at the next frame.
+    held: Weak<CanvasResource>,
+    /// The GPU process has it, not the thread.
+    on_gpu: Option<OnGpu>,
+}
+
+struct OnGpu {
+    canvas: GpuCanvas,
+    size: Size,
+    /// What it was last drawn as, if it was.
+    picture: Option<ClientSharedImage>,
+}
+
+impl OnGpu {
+    fn new(sink: Option<&CanvasSink>, size: Size) -> Option<Self> {
+        Some(Self {
+            canvas: sink?.canvas(size)?,
+            size,
+            picture: None,
+        })
+    }
+
+    /// Its size, if the GPU process lost it.
+    fn lost(&self) -> Option<Size> {
+        self.canvas.is_lost().then_some(self.size)
+    }
+}
+
 impl Default for CanvasRaster {
     fn default() -> Self {
-        Self {
-            cache: Arc::default(),
-            thread: None,
-            ids: SequenceNumber::starting_at(1),
-            resources: Vec::new(),
-            batches_sent: 0,
-        }
+        Self::new(None)
     }
 }
 
@@ -192,6 +224,18 @@ impl std::fmt::Debug for CanvasRaster {
 }
 
 impl CanvasRaster {
+    /// With `sink`, the GPU process draws the canvases that it is for.
+    pub(crate) fn new(sink: Option<CanvasSink>) -> Self {
+        Self {
+            cache: Arc::default(),
+            thread: None,
+            ids: SequenceNumber::starting_at(1),
+            resources: HashMap::new(),
+            sink,
+            batches_sent: 0,
+        }
+    }
+
     pub(crate) fn cache(&self) -> &RasterCache {
         &self.cache
     }
@@ -199,21 +243,84 @@ impl CanvasRaster {
     /// A new bitmap for the thread, and what the context holds it by; the
     /// `Create` for it is the caller's to send.
     pub(crate) fn new_resource(&mut self) -> Arc<CanvasResource> {
+        self.add(None)
+    }
+
+    /// As [`Self::new_resource`], but the GPU process has it, transparent, and there is
+    /// nothing to send. `None` if it isn't to draw one of `size`.
+    pub(crate) fn new_resource_on_gpu(&mut self, size: Size) -> Option<Arc<CanvasResource>> {
+        let on_gpu = OnGpu::new(self.sink.as_ref(), size)?;
+        Some(self.add(Some(on_gpu)))
+    }
+
+    fn add(&mut self, on_gpu: Option<OnGpu>) -> Arc<CanvasResource> {
         let id = self.ids.get_next();
         let resource = Arc::new(CanvasResource::new(id));
-        self.resources.push((Arc::downgrade(&resource), id));
+        let held = Arc::downgrade(&resource);
+        self.resources.insert(id, Resource { held, on_gpu });
         resource
+    }
+
+    /// Has `ops` drawn, by `items`, on the bitmap `id`: over the last picture of one that
+    /// the GPU process has. If that lost it, this is all there is on it, over `background`
+    /// (premultiplied), wherever it is now to be drawn.
+    pub(crate) fn draw(
+        &mut self,
+        id: u64,
+        ops: Vec<PaintOp>,
+        opaque: bool,
+        background: [u8; 4],
+        items: &mut Vec<Item>,
+    ) {
+        let Some(Resource { on_gpu, .. }) = self.resources.get_mut(&id) else {
+            return;
+        };
+        if let Some(size) = on_gpu.as_ref().and_then(OnGpu::lost) {
+            // What it took is given back first.
+            *on_gpu = None;
+            *on_gpu = OnGpu::new(self.sink.as_ref(), size);
+            if on_gpu.is_none() {
+                items.push(Item::Create {
+                    id,
+                    size,
+                    opaque,
+                    background,
+                    pixels: None,
+                });
+            }
+        }
+        items.push(match on_gpu {
+            Some(on_gpu) => {
+                let (image, picture) = on_gpu.canvas.next_picture();
+                Item::DrawOnGpu(CanvasToDraw {
+                    picture,
+                    over: on_gpu.picture.replace(image),
+                    ops,
+                    opaque,
+                })
+            }
+            None => Item::Draw { id, ops },
+        });
+    }
+
+    /// What the GPU process last drew the bitmap `id` as, if it has that.
+    pub(crate) fn texture(&self, id: u64) -> Option<Texture> {
+        let OnGpu { size, picture, .. } = self.resources.get(&id)?.on_gpu.as_ref()?;
+        Some(Texture::Image {
+            image: picture.clone()?,
+            size: *size,
+        })
     }
 
     /// `Release`s for the bitmaps whose contexts let go of them.
     pub(crate) fn releases(&mut self) -> Vec<Item> {
         let mut released = Vec::new();
-        self.resources.retain(|(resource, id)| {
-            let held = resource.strong_count() > 0;
-            if !held {
-                released.push(Item::Release { id: *id });
+        self.resources.retain(|&id, resource| {
+            let is_held = resource.held.strong_count() > 0;
+            if !is_held && resource.on_gpu.is_none() {
+                released.push(Item::Release { id });
             }
-            held
+            is_held
         });
         released
     }
@@ -228,7 +335,7 @@ impl CanvasRaster {
         let ops = items
             .iter()
             .map(|item| match item {
-                Item::Draw { ops, .. } => ops.len(),
+                Item::Draw { ops, .. } | Item::DrawOnGpu(CanvasToDraw { ops, .. }) => ops.len(),
                 _ => 0,
             })
             .fold(0, usize::saturating_add);
@@ -258,7 +365,8 @@ impl CanvasRaster {
                 .spawn({
                     let backlog = backlog.clone();
                     let cache = self.cache.clone();
-                    move || run(&receiver, &backlog, &cache)
+                    let sink = self.sink.clone();
+                    move || run(&receiver, &backlog, &cache, sink.as_ref())
                 });
             let handle = match handle {
                 Ok(handle) => handle,
@@ -327,7 +435,12 @@ struct Bitmap {
     pixels: Arc<Vec<u8>>,
 }
 
-fn run(receiver: &Receiver<Batch>, backlog: &Arc<Backlog>, cache: &RasterCache) {
+fn run(
+    receiver: &Receiver<Batch>,
+    backlog: &Arc<Backlog>,
+    cache: &RasterCache,
+    sink: Option<&CanvasSink>,
+) {
     let _close = CloseOnExit(backlog.clone());
     let mut bitmaps: HashMap<u64, Bitmap> = HashMap::new();
     while let Ok(batch) = receiver.recv() {
@@ -335,9 +448,22 @@ fn run(receiver: &Receiver<Batch>, backlog: &Arc<Backlog>, cache: &RasterCache) 
             return;
         }
         let _span = trace_event::trace_event!("CanvasRaster::batch", ops = batch.ops);
+        // Those after each other go to the GPU process as one.
+        let mut on_gpu = Vec::new();
+        let draw_on_gpu = |canvases: &mut Vec<CanvasToDraw>| {
+            if let Some(sink) = sink {
+                sink.draw(std::mem::take(canvases), cache);
+            }
+        };
         for item in batch.items {
+            if let Item::DrawOnGpu(canvas) = item {
+                on_gpu.push(canvas);
+                continue;
+            }
+            draw_on_gpu(&mut on_gpu);
             run_item(item, &mut bitmaps, cache);
         }
+        draw_on_gpu(&mut on_gpu);
         backlog.done(batch.ops, batch.frame);
     }
 }
@@ -389,6 +515,8 @@ fn run_item(item: Item, bitmaps: &mut HashMap<u64, Bitmap>, cache: &RasterCache)
             list.finalize();
             raster::draw_into(&list, cache, bitmap.size, bitmap.opaque, pixels);
         }
+        // `run`'s, with those after it.
+        Item::DrawOnGpu(_) => {}
         Item::Snapshot { id, filler } => {
             // No bitmap: the filler dropped says the pixels never come.
             if let Some(bitmap) = bitmaps.get(&id) {
@@ -418,8 +546,11 @@ fn filled(size: Size, background: [u8; 4]) -> Option<Vec<u8>> {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    use compositor::{GpuCanvases, GpuRasterLink, SharedImages};
     use compositor_paint::{FilterQuality, PaintFlags};
     use gfx::{Affine, Color, ImageData, RectF};
+    use protocol::gpu_raster::GpuRasterClientMsg;
+    use protocol::viz::{CANVAS_PICTURES, FrameSinkId, NoRegion};
 
     use super::*;
 
@@ -617,6 +748,110 @@ pub(crate) mod tests {
         assert!(!snapshot(&mut raster, gone).wait_ready());
         assert!(snapshot(&mut raster, kept).wait_ready());
         assert_eq!(held.id(), kept);
+    }
+
+    /// One that is drawn there, however large.
+    const ON: GpuRasterClientMsg = GpuRasterClientMsg::On {
+        image_bytes: 0,
+        canvas_bytes: 1 << 30,
+    };
+
+    /// With a GPU process that says that it draws canvases: what it is sent is counted, and
+    /// nothing is drawn of it, as there is no room on the way.
+    pub(crate) fn on_gpu() -> (CanvasRaster, Arc<GpuCanvases>, Arc<Mutex<usize>>) {
+        let sent = Arc::new(Mutex::new(0));
+        let count = sent.clone();
+        let link = GpuRasterLink::new(
+            move |_| {
+                *count.lock().unwrap() += 1;
+                Ok(())
+            },
+            |_| Err(NoRegion::Gone),
+        );
+        let canvases = GpuCanvases::new(link);
+        canvases.told(ON);
+        let images = SharedImages::new(|_| Ok(()));
+        let sink = FrameSinkId {
+            client_id: 1,
+            sink_id: 1,
+        };
+        let sink = CanvasSink::new(canvases.clone(), images, sink);
+        (CanvasRaster::new(Some(sink)), canvases, sent)
+    }
+
+    /// The least size that the GPU process draws.
+    const ON_GPU: Size = Size::new(128, 128);
+
+    /// What a bitmap has there is let go of with its context, and the thread hears nothing
+    /// of that, which has none.
+    #[test]
+    fn a_bitmap_the_gpu_has_goes_with_its_context() {
+        let (mut raster, canvases, _) = on_gpu();
+        canvases.told(GpuRasterClientMsg::On {
+            image_bytes: 0,
+            canvas_bytes: 128 * 128 * 4 * CANVAS_PICTURES as u64,
+        });
+        let resource = raster.new_resource_on_gpu(ON_GPU).unwrap();
+        assert!(raster.new_resource_on_gpu(ON_GPU).is_none());
+        assert!(raster.releases().is_empty());
+        assert!(raster.new_resource_on_gpu(ON_GPU).is_none());
+        drop(resource);
+        assert!(raster.releases().is_empty());
+        assert!(raster.new_resource_on_gpu(ON_GPU).is_some());
+        assert!(
+            CanvasRaster::default()
+                .new_resource_on_gpu(ON_GPU)
+                .is_none()
+        );
+    }
+
+    /// The thread gives the GPU process what it is to draw in its turn: after what was sent
+    /// before it, whose snapshots it may draw, and before what is sent after.
+    #[test]
+    fn what_the_gpu_draws_is_sent_there_in_order() {
+        let (mut raster, _, sent) = on_gpu();
+        let (_resource, on_thread) = bitmap(&mut raster);
+        let there = raster.new_resource_on_gpu(ON_GPU).unwrap();
+        let mut items = Vec::new();
+        let draw = |raster: &mut CanvasRaster, items: &mut _| {
+            raster.draw(there.id(), fill(Color::BLACK), false, [0; 4], items);
+        };
+        let pause = |items: &mut Vec<Item>| {
+            let (resume, paused) = mpsc::channel();
+            items.push(Item::Pause(paused));
+            resume
+        };
+        let before = pause(&mut items);
+        draw(&mut raster, &mut items);
+        let (image, filler) = ImageData::pending(SIZE);
+        items.push(Item::Snapshot {
+            id: on_thread,
+            filler,
+        });
+        let after = pause(&mut items);
+        draw(&mut raster, &mut items);
+        raster.send(items, true);
+        assert_eq!(*sent.lock().unwrap(), 0);
+        before.send(()).unwrap();
+        assert!(image.wait_ready());
+        let one = *sent.lock().unwrap();
+        assert!(one > 0);
+        after.send(()).unwrap();
+        raster.wait_for_idle_for_testing();
+        assert!(*sent.lock().unwrap() > one);
+    }
+
+    /// What it is to draw counts as what the thread is.
+    #[test]
+    fn what_the_gpu_is_to_draw_is_in_the_backlog() {
+        let (mut raster, _, _) = on_gpu();
+        let there = raster.new_resource_on_gpu(ON_GPU).unwrap();
+        let resume = pause(&mut raster);
+        let mut items = Vec::new();
+        raster.draw(there.id(), fill(Color::BLACK), false, [0; 4], &mut items);
+        raster.send(items, false);
+        assert_eq!(raster.backlog_for_testing(), (2, 0));
+        drop(resume);
     }
 
     /// The thread held until the sender returned is dropped (or told to go

@@ -13,7 +13,7 @@
 | 1a　fork：內建的混色，每種底都對 | ✅ | 2027-01-01 |
 | 1b　`raster`：把畫布錄下來的指令算成 GPU 的形狀 | ✅ | 2027-01-01 |
 | 1c　`protocol` 和 `viz`：送過去、檢查、畫在畫布上、算記憶體 | ✅ | 2027-01-01 |
-| 1d　`renderer` 和 `compositor`：哪些用 GPU、自己的 layer、太大的一格分段 | | |
+| 1d　`renderer` 和 `compositor`：哪些用 GPU、自己的 layer、太大的一格分段 | ✅ | 2027-01-01 |
 | 1e　讀回，兩邊搬來搬去 | | |
 | 1f　GPU process 換掉：清空、`contextlost` 和 `contextrestored` | | |
 | 1g　很多重疊的 `multiply` 這類 | | |
@@ -26,6 +26,7 @@
 
 | 項目 | 怎麼驗證 |
 | --- | --- |
+| 頁面裡的畫布用 GPU 畫，和用 CPU 畫的一樣：漸層、文字、圖片、混色、沒有 alpha 的、放大的、一次畫幾萬筆的、每格重來的 | `cargo test -p shell --test it gpu_raster::the_gpu_process_draws_canvases_as_the_cpu_does` |
 
 ## 做過的檢查
 
@@ -79,3 +80,14 @@
 - 放掉的畫布的 texture 留給下一張用，另外放，不和 tile 的混在一起；留著的不超過正在用的那些的大小。
 - `viz` 523 個測試在 Radeon 上過，`gpu_raster` 的 23 個在 lavapipe 上也過；`protocol`、`compositor`、`browser`、`renderer`，和 `shell` 的 `--lib` 都過。clippy 和八項 `sanity.py` 都過。`test.py browser fuzz` 五個各跑 3 分鐘，沒有失敗。
 - mutation test 38 個都抓到（`mutants-viz.toml`、`mutants-protocol.toml`）。第一輪 39 個漏掉 3 個：兩個補了測試；一個是「畫布的上一張和同一批的圖片用了同一個編號」，那個檢查併進「和留著的圖片用了同一個編號」，不再是分開的程式。
+
+**1d，`renderer` 和 `compositor`**（2027-01-01）。第一次接到頁面上，用暫時的開關 `--gpu-canvas` 打開（第 4 段拿掉），沒有它時和以前一樣：
+
+- 哪些用 GPU、圖怎麼送、commit 怎麼等，寫在 `docs/architecture.md` 的「2D 的 canvas 也可以由 GPU process 上色」。頁面怎麼等，和 README 原本寫的不同，理由在 `details.md` 的「頁面怎麼等畫布」。
+- **還沒做的**：讀回像素（`getImageData()`、`toDataURL()`、當成別的畫布的來源）在用 GPU 的畫布上只記一行錯誤，拿到的是空的（1e）；內容不見時沒有事件，只是從空的開始（1f）。
+- 一個 canvas 照四張圖算記憶體，這個數字夠：Viz 收到 `DestroySharedImage` 就把帳還回來，同時活著的最多是畫面上的、等著換上的 commit 的、最後畫好的和正在畫的各一張，而有 commit 在等時不會開始下一個 main frame。
+- 2560×1452、放大 2 倍，每一格的 CPU 時間和原型差不多，都是 60 fps：空白的 1.5 ms、折線和字 3.8、圓 8.0、小圖 2.2、漸層 4.0、`lighter` 5.9（原型是 1.5、3.6、7.7、1.9、4.3、5.5）。這是各量 4 秒的一次，正式的在 1h 量。
+- 和 CPU 畫的比：上面六種加上 `multiply`，各在同一格停下來比整個畫面。大部分最多差 2%；超過的，`lighter` 有 203 個像素，最多 8%（1b 說的邊緣）；漸層有 3 個，最多 17%，在矩形的角上，座標不是整數，那個像素只蓋到一點點。
+- `compositor` 347、`renderer` 529、`paint` 23 + 570、`viz` 523、`protocol` 156 + 28、`browser` 425 + 604、`raster` 186、`shell` 的 `--lib --bins` 225 + 26 個測試都過；格式、clippy、八項 `sanity.py` 都過。`test.py browser fuzz` 五個各跑 3 分鐘，沒有失敗。`shell` 的那個比較測試在 lavapipe 上也過。
+- 沒有打開開關時：reftest 的 `canvas`、`effects`、`images` 43 個都過；WPT 的 `html/canvas/element`、`html/canvas/offscreen` 和 `the-canvas-element` 3,439 項都和預期一樣。
+- mutation test 61 個都抓到（`mutants-canvases.toml`），其中一個是停不下來的迴圈，靠逾時發現。第一輪漏掉 3 個，都補了測試：切成幾段的後面還有別的畫布、沒有 alpha 的畫布、很大的畫布的圖層。

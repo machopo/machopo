@@ -5487,7 +5487,8 @@ impl Drawing<'_> {
                     return None;
                 }
                 let material = match texture {
-                    Texture::Image { .. } => {
+                    Texture::Image { image, .. } => {
+                        image.wait_until_sent();
                         let resource = layer.resource.as_ref()?;
                         resources.push(resource.clone());
                         let texels = Vector2dF::new(
@@ -5497,7 +5498,7 @@ impl Drawing<'_> {
                         Material::Texture {
                             resource_id: resource.id,
                             tex_coord_rect: scale_rect(rect, texels),
-                            nearest_neighbor: false,
+                            nearest_neighbor: layer.layer.nearest_neighbor,
                         }
                     }
                     Texture::Presented(context) => Material::WebGl {
@@ -9112,6 +9113,7 @@ mod tests {
             id,
             bounds,
             texture: None,
+            nearest_neighbor: false,
             properties,
         }
     }
@@ -9205,6 +9207,19 @@ mod tests {
             matches!(first, Material::Texture { resource_id, .. } if *resource_id == resource.id)
         );
         assert!(quads.len() > 1, "over the page's");
+        for nearest_neighbor in [false, true] {
+            let layer = crate::TextureLayer {
+                nearest_neighbor,
+                ..texture_layer()
+            };
+            let (mut host, frames) = host_with(images.clone());
+            draw_with_texture(&mut host, &page, layer, Some(&picture), Default::default());
+            let frames = frames.lock().unwrap();
+            let first = &frames[0].root_pass().unwrap().quad_list[0].material;
+            assert!(
+                matches!(first, Material::Texture { nearest_neighbor: it, .. } if *it == nearest_neighbor)
+            );
+        }
 
         let mut flat = texture_layer();
         flat.bounds.width = 0.0;

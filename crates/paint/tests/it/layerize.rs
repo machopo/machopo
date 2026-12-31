@@ -2713,7 +2713,7 @@ fn preserve_3d_layerizes_distinct_planes_merges_coplanar_and_flattens_nested_3d(
 }
 
 /// Those that would have something that shows their pictures, if they were videos, and that
-/// WebGL would draw on, if they were canvases.
+/// the GPU would draw, if they were canvases.
 struct Shown(Vec<gfx::NodeId>);
 
 impl paint::PaintImages for Shown {
@@ -2721,13 +2721,13 @@ impl paint::PaintImages for Shown {
         self.0.contains(&element)
     }
 
-    fn webgl(&self, element: gfx::NodeId) -> bool {
+    fn canvas_layer(&self, element: gfx::NodeId) -> bool {
         self.0.contains(&element)
     }
 }
 
-/// `html` painted with the videos that have an `id` shown by something, and WebGL drawing
-/// on the canvases that have.
+/// `html` painted with the videos that have an `id` shown by something, and the GPU drawing
+/// the canvases that have.
 fn paint_video(html: &str) -> Painted {
     let html = format!(
         "<style>html, body {{ margin: 0 }} video, canvas {{ display: block }}</style>{html}"
@@ -2778,9 +2778,9 @@ fn a_video_is_a_layer_of_its_own() {
     assert_eq!(items[0].kind, paint::DisplayItemKind::Video);
 }
 
-/// A canvas that WebGL draws on is one, too; another is painted with what is around it.
+/// A canvas that the GPU draws is one, too; another is painted with what is around it.
 #[test]
-fn a_canvas_of_webgls_is_a_layer_of_its_own() {
+fn a_canvas_the_gpu_draws_is_a_layer_of_its_own() {
     let p = paint_video(
         "<p>Before</p><canvas id=c width=20 height=10
            style='width: 80px; height: 60px; border: 2px solid; background: red'></canvas>
@@ -2794,11 +2794,34 @@ fn a_canvas_of_webgls_is_a_layer_of_its_own() {
     assert!(before.foreign.is_none() && after.foreign.is_none());
     let foreign = canvas.foreign.expect("the canvas'");
     assert_eq!(foreign.element, p.ids["c"]);
-    assert_eq!(foreign.content, paint::ForeignContent::WebGl);
+    let smooth = paint::ForeignContent::Canvas {
+        nearest_neighbor: false,
+    };
+    assert_eq!(foreign.content, smooth);
     assert_eq!((canvas.bounds.width, canvas.bounds.height), (80.0, 60.0));
     let chunk = &p.artifact.chunks[canvas.chunks.start];
     let items = &p.artifact.items[chunk.items.clone()];
-    assert!(matches!(items, [item] if item.kind == paint::DisplayItemKind::WebGl));
+    let [item] = items else { panic!("{items:?}") };
+    assert!(matches!(
+        item.kind,
+        paint::DisplayItemKind::CanvasLayer { .. }
+    ));
+}
+
+/// And one whose pixels are to be seen as they are says so.
+#[test]
+fn a_pixelated_canvass_layer_has_nothing_between_its_pixels() {
+    let content = |rendering: &str| {
+        let p = paint_video(&format!(
+            "<canvas id=c width=20 height=10 style='image-rendering: {rendering}'></canvas>"
+        ));
+        let layers = layers_of(&p);
+        let foreign = layers.iter().find_map(|layer| layer.foreign);
+        foreign.expect("the canvas'").content
+    };
+    let canvas = |nearest_neighbor| paint::ForeignContent::Canvas { nearest_neighbor };
+    assert_eq!(content("pixelated"), canvas(true));
+    assert_eq!(content("auto"), canvas(false));
 }
 
 /// The mask of one can't be painted in its layer: it is another, over it, in

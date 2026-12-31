@@ -29,9 +29,11 @@ use raster::{
     PlaybackOptions, RasterCache, TileRecorder,
 };
 
+use self::canvases::GpuCanvases;
 use crate::SharedImages;
 use crate::layer_tree_host_impl::{DrawnHere, PartOfTile, RasterJob, Rastered, scan};
 
+pub(crate) mod canvases;
 #[cfg(test)]
 pub(crate) mod tests;
 
@@ -45,15 +47,15 @@ const MAX_BROKEN: u32 = 3;
 )]
 const MAX_TEXTURE_SIDE: u16 = MAX_TEXTURE_SIZE as u16;
 
-/// What the GPU process's half is made with, which the recorder keeps to. How
+/// What the GPU process's half of `recorder` is made with, which that keeps to. How
 /// much images may take there, `image_bytes`, it says itself.
-fn limits(image_bytes: usize) -> GpuRasterLimits {
+fn limits(recorder: RasterRecorder, image_bytes: usize) -> GpuRasterLimits {
     GpuRasterLimits {
         max_texture_side: MAX_TEXTURE_SIDE,
         glyph_pages: GLYPH_PAGES,
         glyph_page_side: GLYPH_PAGE_SIDE,
         layer_textures: LAYER_TEXTURES,
-        layer_size: RasterRecorder::Tiles.layer_size(),
+        layer_size: recorder.layer_size(),
         batch_commands: MAX_BATCH_COMMANDS,
         batch_bytes: MAX_BATCH_BYTES,
         image_bytes,
@@ -62,7 +64,7 @@ fn limits(image_bytes: usize) -> GpuRasterLimits {
     }
 }
 
-/// A renderer process's way to the GPU process that draws its tiles.
+/// A renderer process's way to the GPU process that draws its tiles and canvases.
 pub struct GpuRasterLink {
     send: Box<dyn Fn(ToGpuRaster) -> Result<(), SendError> + Send + Sync>,
     wait_region: Box<dyn Fn(usize) -> Result<SharedBufferWriter, NoRegion> + Send + Sync>,
@@ -112,6 +114,22 @@ impl GpuRasterLink {
         let regions = BoundedVec::try_new(regions);
         Ok(regions.expect("a recorder's batch is no longer than its limit"))
     }
+
+    /// `msg` of `recorder`'s to the GPU process, as [`SharedImages::send`] sends Viz
+    /// its own: with none there, the local roots are told their context is lost.
+    fn send(&self, recorder: RasterRecorder, msg: GpuRasterMsg) -> Result<(), NotSent> {
+        match (self.send)(ToGpuRaster { recorder, msg }) {
+            Ok(()) => return Ok(()),
+            Err(SendError::Gone) => {}
+            Err(SendError::Refused) => {
+                if cfg!(debug_assertions) {
+                    panic!("a message to the GPU process about tiles was refused");
+                }
+                tracing::error!("a message to the GPU process about tiles was refused");
+            }
+        }
+        Err(NotSent::Gone)
+    }
 }
 
 /// The renderer's half of what draws its tiles in the GPU process. The
@@ -119,6 +137,8 @@ impl GpuRasterLink {
 #[derive(Default)]
 pub(crate) struct GpuRaster {
     link: Option<GpuRasterLink>,
+    /// The process's canvases, which are recorded apart, and hear what this does.
+    canvases: Option<Arc<GpuCanvases>>,
     /// The GPU process said that it draws them.
     on: bool,
     /// And how many bytes of images it keeps for it.
@@ -128,15 +148,87 @@ pub(crate) struct GpuRaster {
     recording: Option<Recording>,
     /// How many recorders broke.
     broken: u32,
+}
+
+/// What tiles or canvases are recorded with, for the GPU process's half of it to draw.
+struct Recording {
+    recorder: TileRecorder,
+    of: RasterRecorder,
+    /// The GPU process was told that it began: from then on it has something of
+    /// its.
+    begun: bool,
     /// What a batch is written into before it is in regions.
     words: Vec<u32>,
 }
 
-struct Recording {
-    recorder: TileRecorder,
-    /// The GPU process was told that it began: from then on it has something of
-    /// its.
-    begun: bool,
+impl Recording {
+    fn new(of: RasterRecorder, image_bytes: usize) -> Self {
+        Self {
+            recorder: TileRecorder::new(&limits(of, image_bytes)),
+            of,
+            begun: false,
+            words: Vec::new(),
+        }
+    }
+
+    /// Ends the batch, and sends it by `link` as `tiles` of `sink`'s, after what has
+    /// to be done before it is drawn. If it can't, there is nothing to build on.
+    fn send_batch(
+        &mut self,
+        link: &GpuRasterLink,
+        sink: FrameSinkId,
+        tiles: Vec<BatchTile>,
+    ) -> Result<(), NotSent> {
+        self.words.clear();
+        let ImageChanges { gone, new, drawn } = self.recorder.finish(&mut self.words);
+        if !std::mem::replace(&mut self.begun, true) {
+            link.send(self.of, GpuRasterMsg::Begin)?;
+        }
+        if !gone.is_empty() {
+            let gone = BoundedVec::try_new(gone).expect("no more than there may be");
+            link.send(self.of, GpuRasterMsg::LetGoOfImages(gone))?;
+        }
+        self.send_images(link, &new)?;
+        let commands = link.regions(&self.words)?;
+        let words = u32::try_from(self.words.len());
+        let image = |&DrawnImage { id, size, after }: &_| BatchImage {
+            image: id,
+            size,
+            after,
+        };
+        let drawn = drawn.iter().map(image).collect();
+        let batch = TileBatch {
+            sink,
+            tiles: BoundedVec::try_new(tiles).expect("no more than a batch has"),
+            images: BoundedVec::try_new(drawn).expect("no more than a batch draws"),
+            words: words.expect("a recorder's batch is no longer than its limit"),
+            commands,
+        };
+        link.send(self.of, GpuRasterMsg::Draw(batch))
+    }
+
+    /// Sends the pixels of `images`: a region is on its way before the next is
+    /// waited for.
+    fn send_images(&self, link: &GpuRasterLink, images: &[NewImage]) -> Result<(), NotSent> {
+        if images.is_empty() {
+            return Ok(());
+        }
+        let _span = trace_event::trace_event!("GpuRaster::SendImages", images = images.len());
+        for Packed { parts, rows, .. } in pack(images) {
+            let pixels = link.region(rows)?;
+            let parts = BoundedVec::try_new(parts).expect("no more than a region has");
+            link.send(self.of, GpuRasterMsg::Images(ImagePixels { parts, pixels }))?;
+        }
+        Ok(())
+    }
+
+    /// What it drew with goes, here and in the GPU process.
+    fn let_go(self, link: &GpuRasterLink) {
+        if self.begun {
+            // With the GPU process gone, there is nothing that it keeps.
+            link.send(self.of, GpuRasterMsg::LetGo).ok();
+        }
+    }
 }
 
 /// The tiles recorded since the last batch.
@@ -216,9 +308,10 @@ fn pack(images: &[NewImage]) -> Vec<Packed<'_>> {
 }
 
 impl GpuRaster {
-    pub(crate) fn new(link: Option<GpuRasterLink>) -> Self {
+    pub(crate) fn new(link: Option<GpuRasterLink>, canvases: Option<Arc<GpuCanvases>>) -> Self {
         Self {
             link,
+            canvases,
             ..Self::default()
         }
     }
@@ -227,9 +320,12 @@ impl GpuRaster {
     /// on, and didn't: those there are are then to be drawn again, so that a
     /// page's are all drawn the same way.
     pub(crate) fn told(&mut self, msg: GpuRasterClientMsg) -> bool {
+        if let Some(canvases) = &self.canvases {
+            canvases.told(msg);
+        }
         self.let_go();
         let on = match msg {
-            GpuRasterClientMsg::On { image_bytes } => {
+            GpuRasterClientMsg::On { image_bytes, .. } => {
                 self.image_bytes = usize::try_from(image_bytes).unwrap_or(usize::MAX);
                 self.link.is_some() && self.broken < MAX_BROKEN
             }
@@ -243,6 +339,9 @@ impl GpuRaster {
     /// some of it may not have been drawn, and none that builds on it is: the
     /// next is the first of another recorder's.
     pub(crate) fn lost_context(&mut self) {
+        if let Some(canvases) = &self.canvases {
+            canvases.lost_context();
+        }
         self.let_go();
     }
 
@@ -265,13 +364,8 @@ impl GpuRaster {
     /// What the tiles are drawn with goes, here and in the GPU process: none of
     /// the process's local roots is shown, or nothing is to build on it.
     pub(crate) fn let_go(&mut self) {
-        let Some(Recording { begun, .. }) = self.recording.take() else {
-            return;
-        };
-        self.words = Vec::new();
-        if begun {
-            // With it gone, there is nothing that it keeps.
-            self.send(GpuRasterMsg::LetGo).ok();
+        if let Some((recording, link)) = self.recording.take().zip(self.link.as_ref()) {
+            recording.let_go(link);
         }
     }
 
@@ -404,10 +498,8 @@ impl GpuRaster {
         let image_bytes = self.image_bytes;
         let once = |recording: &mut Option<Recording>, target: usize| {
             let target = u32::try_from(target).map_err(|_| NotRecorded::BatchFull)?;
-            let recording = recording.get_or_insert_with(|| Recording {
-                recorder: TileRecorder::new(&limits(image_bytes)),
-                begun: false,
-            });
+            let recording =
+                recording.get_or_insert_with(|| Recording::new(RasterRecorder::Tiles, image_bytes));
             record(&mut recording.recorder, target)
         };
         match once(&mut self.recording, recorded.len()) {
@@ -429,12 +521,18 @@ impl GpuRaster {
         rastered: &mut [Option<Rastered>],
     ) {
         let tiles = recorded.iter().map(|recorded| recorded.tile).collect();
-        if let Err(NotSent::NoRegion) = self.send_tiles(sink, tiles) {
+        let sent = match (&mut self.recording, &self.link) {
+            (Some(recording), Some(link)) => recording.send_batch(link, sink, tiles),
+            _ => Ok(()),
+        };
+        if sent.is_err() {
+            self.recording = None;
+        }
+        if let Err(NotSent::NoRegion) = sent {
             // They go nowhere, as those drawn here don't. Another GPU process
             // says itself that it draws tiles, once the local roots lost what
             // the one before had.
             self.on = false;
-            self.recording = None;
             for RecordedTile { index, .. } in recorded.drain(..) {
                 rastered[index] = Some(Rastered::Gone);
             }
@@ -454,75 +552,6 @@ impl GpuRaster {
                 skipped,
             });
         }
-    }
-
-    /// Ends the batch, and sends it as `tiles` of `sink`'s, after what has to
-    /// be done before it is drawn.
-    fn send_tiles(&mut self, sink: FrameSinkId, tiles: Vec<BatchTile>) -> Result<(), NotSent> {
-        let Some(recording) = &mut self.recording else {
-            return Ok(());
-        };
-        self.words.clear();
-        let ImageChanges { gone, new, drawn } = recording.recorder.finish(&mut self.words);
-        if !std::mem::replace(&mut recording.begun, true) {
-            self.send(GpuRasterMsg::Begin)?;
-        }
-        if !gone.is_empty() {
-            let gone = BoundedVec::try_new(gone).expect("no more than there may be");
-            self.send(GpuRasterMsg::LetGoOfImages(gone))?;
-        }
-        self.send_images(&new)?;
-        let link = self.link.as_ref().ok_or(NotSent::Gone)?;
-        let commands = link.regions(&self.words)?;
-        let words = u32::try_from(self.words.len());
-        let image = |&DrawnImage { id, size, after }: &_| BatchImage {
-            image: id,
-            size,
-            after,
-        };
-        let drawn = drawn.iter().map(image).collect();
-        self.send(GpuRasterMsg::Draw(TileBatch {
-            sink,
-            tiles: BoundedVec::try_new(tiles).expect("no more than a batch has"),
-            images: BoundedVec::try_new(drawn).expect("no more than a batch draws"),
-            words: words.expect("a recorder's batch is no longer than its limit"),
-            commands,
-        }))
-    }
-
-    /// Sends the pixels of `images`: a region is on its way before the next is
-    /// waited for.
-    fn send_images(&mut self, images: &[NewImage]) -> Result<(), NotSent> {
-        if images.is_empty() {
-            return Ok(());
-        }
-        let _span = trace_event::trace_event!("GpuRaster::SendImages", images = images.len());
-        for Packed { parts, rows, .. } in pack(images) {
-            let link = self.link.as_ref().ok_or(NotSent::Gone)?;
-            let pixels = link.region(rows)?;
-            let parts = BoundedVec::try_new(parts).expect("no more than a region has");
-            self.send(GpuRasterMsg::Images(ImagePixels { parts, pixels }))?;
-        }
-        Ok(())
-    }
-
-    /// `msg` to the GPU process, as [`SharedImages::send`] sends Viz its own:
-    /// with none there, the local roots are told their context is lost.
-    fn send(&mut self, msg: GpuRasterMsg) -> Result<(), NotSent> {
-        let link = self.link.as_ref().ok_or(NotSent::Gone)?;
-        let recorder = RasterRecorder::Tiles;
-        match (link.send)(ToGpuRaster { recorder, msg }) {
-            Ok(()) => return Ok(()),
-            Err(SendError::Gone) => {}
-            Err(SendError::Refused) => {
-                if cfg!(debug_assertions) {
-                    panic!("a message to the GPU process about tiles was refused");
-                }
-                tracing::error!("a message to the GPU process about tiles was refused");
-            }
-        }
-        self.recording = None;
-        Err(NotSent::Gone)
     }
 
     /// The recorder broke, with what it recorded since the last batch.

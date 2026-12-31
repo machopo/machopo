@@ -117,8 +117,11 @@ pub enum ForeignContent {
     },
     /// A video's pictures: a `VideoLayer`.
     Video,
-    /// What WebGL draws on a canvas: a `TextureLayer`.
-    WebGl,
+    /// A canvas's pictures that the GPU draws: a `TextureLayer`.
+    Canvas {
+        /// Whether they are scaled without anything between their pixels.
+        nearest_neighbor: bool,
+    },
 }
 
 /// Whether content under `transform` can be a layer of its own: its space
@@ -173,7 +176,9 @@ fn foreign_layer(
     let content = match item.kind {
         DisplayItemKind::RemoteFrame { hittable } => ForeignContent::RemoteFrame { hittable },
         DisplayItemKind::Video => ForeignContent::Video,
-        DisplayItemKind::WebGl => ForeignContent::WebGl,
+        DisplayItemKind::CanvasLayer { nearest_neighbor } => {
+            ForeignContent::Canvas { nearest_neighbor }
+        }
         _ => return None,
     };
     can_be_layer(trees, state.transform).then_some(ForeignLayer {

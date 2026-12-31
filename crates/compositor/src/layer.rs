@@ -173,7 +173,8 @@ pub struct SurfaceLayer {
 }
 
 /// A picture that another than the compositor draws (cc's `TextureLayer`): a
-/// canvas' that WebGL draws on. Nothing is drawn while it has none.
+/// canvas' that WebGL draws on, or a 2D one's that the GPU process draws. Nothing is
+/// drawn while it has none.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TextureLayer {
     pub id: LayerId,
@@ -183,6 +184,9 @@ pub struct TextureLayer {
     /// ([`LayerTreeHost::set_texture`](crate::LayerTreeHost::set_texture)): there is
     /// another without anything painted.
     pub texture: Option<Texture>,
+    /// Whether an image is scaled to the layer without anything between its pixels
+    /// (`image-rendering: pixelated`; cc's `SetNearestNeighbor`).
+    pub nearest_neighbor: bool,
     /// Where the layer is: its nodes in the host's property trees.
     pub properties: LayerProperties,
 }

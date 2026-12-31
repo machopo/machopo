@@ -5,6 +5,7 @@
 //! renderer, so they go through what the window does, its `RendererFlags`
 //! and Viz's own `BeginFrame`s included.
 
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -118,7 +119,10 @@ impl BrowserWindow {
         // tiles, and Viz's limits on every client's shared images.
         let memory = ipc::platform::amount_of_physical_memory();
         let tile_memory_limit = browser::tile_memory_limit(options.screen.unwrap_or(size), memory);
-        let shared_image_limits = browser::shared_image_limits(tile_memory_limit, memory);
+        let mut shared_image_limits = browser::shared_image_limits(tile_memory_limit, memory);
+        if !crate::GPU_CANVAS.load(Ordering::Relaxed) {
+            shared_image_limits.canvas_bytes_per_client = 0;
+        }
         tracing::debug!(tile_memory_limit, ?shared_image_limits, "the GPU's memory");
         let on_message = Arc::new(Mutex::new(on_message));
 

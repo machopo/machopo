@@ -19,7 +19,9 @@ use crate::gpu_raster::GpuRaster;
 use crate::image_decode_pool::{DecodeCancelToken, DecodePriority, ImageDecodeScheduler};
 use crate::input_handler::{self, EventDisposition};
 use crate::layer_tree_host_impl::{CommitState, LayerTreeHostImpl};
-use crate::{ElementId, LayerTreeFrameSink, LayerTreeSettings, SwapPromise};
+use crate::{
+    ElementId, Layer, LayerTreeFrameSink, LayerTreeSettings, SwapPromise, Texture, TextureLayer,
+};
 
 /// What the compositor thread asks of the main thread. A main frame and
 /// an input event each carry what the compositor scrolled since it last
@@ -151,12 +153,14 @@ const MAX_PREPAINT_ATTEMPTED: usize = 4_096;
 const MAX_CHECKER_ATTEMPTED: usize = 4_096;
 
 /// A main-frame commit held off `active_tree` while its visible async-eligible
-/// images decode on `ImageDecodePool` (so scrolling and input keep running at
+/// images decode on `ImageDecodePool`, and then till the pictures of its canvases that
+/// the GPU process draws are sent there (so scrolling and input keep running at
 /// 60 fps against `active_tree`).
 struct PendingCommit {
     state: Box<CommitState>,
     generation: u64,
-    cancel: DecodeCancelToken,
+    /// The images' decode, if it is what is waited for.
+    cancel: Option<DecodeCancelToken>,
 }
 
 /// An in-flight low-priority decode batch (`PrepaintChunk` or animated
@@ -189,7 +193,8 @@ struct PendingCheckerDecode {
 /// main threads still leave scrolling unblocked. When a non-sync commit
 /// contains uncached visible images eligible for async decoding, it is held in
 /// `pending_commit` while worker threads decode into `RasterCache` and
-/// activates as soon as the batch finishes.
+/// activates as soon as the batch finishes; so it is while a canvas that it shows has
+/// yet to be recorded for the GPU process to draw.
 ///
 /// Plain methods, no thread: the compositor thread calls one for each task,
 /// and tests drive them step by step.
@@ -208,7 +213,8 @@ pub(crate) struct ProxyImpl {
     /// Monotonic generation tag distinguishing current async decode batches
     /// from cancelled or superseded completions.
     next_decode_generation: SequenceNumber<u64>,
-    /// Main-frame commit waiting for visible image decodes before activating.
+    /// Main-frame commit waiting for visible image decodes, or for canvases' pictures,
+    /// before activating.
     pending_commit: Option<PendingCommit>,
     /// In-flight offscreen prepaint image decode batch (at most one per local
     /// root).
@@ -462,7 +468,9 @@ impl ProxyImpl {
         } else {
             self.cancel_decodes_for_tiles();
             if let Some(pending) = self.pending_commit.take() {
-                pending.cancel.cancel();
+                if let Some(cancel) = pending.cancel {
+                    cancel.cancel();
+                }
                 // Commit and activate without rastering tiles (tile memory
                 // limit is zero while hidden) so the main-frame pipeline
                 // unlocks and pending input acks break immediately below.
@@ -852,14 +860,46 @@ impl ProxyImpl {
                 self.pending_commit = Some(PendingCommit {
                     state: Box::new(state),
                     generation,
-                    cancel,
+                    cancel: Some(cancel),
                 });
                 self.update_needs_begin_frame();
                 return;
             }
         }
         self.cancel_decodes_for_tiles();
-        self.finish_commit_at(state, now, gpu);
+        if let Some(state) = self.unless_canvases_are_to_come(state) {
+            self.finish_commit_at(state, now, gpu);
+        }
+    }
+
+    /// `state`, unless it shows a canvas's picture that another thread has yet to have
+    /// sent: then it is held till that is. Where the draw waits for everything there is
+    /// nothing to hold it for, nor is there for what isn't drawn now.
+    fn unless_canvases_are_to_come(&mut self, state: CommitState) -> Option<CommitState> {
+        if self.wait_for_all_pipeline_stages_before_draw || !self.visible {
+            return Some(state);
+        }
+        let generation = self.next_decode_generation.get_next();
+        let is_to_come = state.layers.iter().any(|layer| match layer {
+            Layer::Texture(TextureLayer {
+                texture: Some(Texture::Image { image, .. }),
+                ..
+            }) => {
+                let notify = Arc::clone(&self.notify_decode_done);
+                image.when_sent(move || notify(DecodeKind::PendingCommit, generation))
+            }
+            _ => false,
+        });
+        if !is_to_come {
+            return Some(state);
+        }
+        self.pending_commit = Some(PendingCommit {
+            state: Box::new(state),
+            generation,
+            cancel: None,
+        });
+        self.update_needs_begin_frame();
+        None
     }
 
     fn finish_commit_at(&mut self, mut state: CommitState, now: Instant, gpu: &mut GpuRaster) {
@@ -946,7 +986,9 @@ impl ProxyImpl {
                     self.update_needs_begin_frame();
                     return;
                 }
-                self.finish_commit_at(*pending.state, now, gpu);
+                if let Some(state) = self.unless_canvases_are_to_come(*pending.state) {
+                    self.finish_commit_at(state, now, gpu);
+                }
             }
             DecodeKind::Prepaint => {
                 if self
@@ -1162,8 +1204,12 @@ impl ProxyImpl {
 
 impl Drop for ProxyImpl {
     fn drop(&mut self) {
-        if let Some(pending) = self.pending_commit.take() {
-            pending.cancel.cancel();
+        if let Some(cancel) = self
+            .pending_commit
+            .take()
+            .and_then(|pending| pending.cancel)
+        {
+            cancel.cancel();
         }
         self.cancel_pending_prepaint();
         self.cancel_pending_checker();
@@ -4153,6 +4199,150 @@ pub(crate) mod tests {
         ));
     }
 
+    /// `s`'s host shows `count` canvases over `page`, whose pictures another thread is to
+    /// have sent.
+    fn show_canvases_to_come(
+        s: &mut Setup,
+        images: &Arc<crate::SharedImages>,
+        page: PictureLayer,
+        count: u64,
+    ) -> Vec<crate::shared_image::ToCome> {
+        let (textures, to_come): (Vec<_>, Vec<_>) = (0..count).map(|_| images.to_come(())).unzip();
+        let canvas = |(id, image)| {
+            Layer::Texture(TextureLayer {
+                id: LayerId(id),
+                bounds: SizeF::new(50.0, 50.0),
+                texture: Some(Texture::Image {
+                    image,
+                    size: Size::new(50, 50),
+                }),
+                nearest_neighbor: false,
+                properties: Default::default(),
+            })
+        };
+        let canvases = (2..).zip(textures).map(canvas);
+        let layers = std::iter::once(Layer::from(page)).chain(canvases);
+        s.host.set_layers(layers, Default::default());
+        to_come
+    }
+
+    /// How many canvases are in the last frame, if there is one since last asked.
+    fn canvases_drawn(viz: &Viz) -> Option<usize> {
+        let frame = viz.2.lock().unwrap().take()?;
+        let sizes = frame.resource_list.iter().map(|resource| resource.size);
+        Some(sizes.filter(|size| *size == Size::new(50, 50)).count())
+    }
+
+    /// A commit that shows canvases another thread has yet to have drawn is held till they
+    /// all are, its images decoded before; the page before it scrolls on meanwhile.
+    #[test]
+    fn a_commit_waits_for_its_canvases_while_the_page_scrolls() {
+        let (mut s, scheduler, notified) = setup_async_decode(false, None);
+        let images = crate::fake_gpu::FakeGpu::default().images;
+        let now = Instant::now();
+        s.host.set_viewport_scroll_node(Some(viewport_node()));
+        s.proxy.send_begin_main_frame(args(0));
+        s.proxy.commit_at(commit(&mut s.host, Vec::new()), now);
+        s.proxy.begin_frame_at(args(1), now);
+        assert_eq!(canvases_drawn(&s.viz), Some(0));
+
+        let page = layer(display_list_with_image(
+            Color::rgb(0, 200, 0),
+            large_test_png(1),
+            RectF::new(0.0, 0.0, 64.0, 64.0),
+        ));
+        let mut to_come = show_canvases_to_come(&mut s, &images, page, 2);
+        let next_told = |s: &mut Setup| {
+            let told = std::mem::take(&mut *notified.lock().unwrap());
+            let [(DecodeKind::PendingCommit, generation)] = told[..] else {
+                panic!("{told:?}");
+            };
+            s.proxy
+                .on_image_decode_finished_at(DecodeKind::PendingCommit, generation, now);
+        };
+        s.proxy.send_begin_main_frame(args(0));
+        s.proxy.commit_at(commit(&mut s.host, Vec::new()), now);
+        assert!(scheduler.complete_next(true));
+        next_told(&mut s);
+        assert!(s.proxy.pending_commit.is_some());
+
+        assert!(s.proxy.scroll_viewport(down(30.0)));
+        s.proxy.begin_frame_at(args(2), now);
+        assert_eq!(canvases_drawn(&s.viz), Some(0));
+
+        drop(to_come.pop());
+        assert!(
+            notified.lock().unwrap().is_empty(),
+            "the first is waited for"
+        );
+        drop(to_come.pop());
+        next_told(&mut s);
+        assert!(s.proxy.pending_commit.is_none());
+        s.proxy.begin_frame_at(args(3), now);
+        assert_eq!(canvases_drawn(&s.viz), Some(2));
+    }
+
+    /// Nor is one held that isn't drawn, as the page is hidden, or once it is.
+    #[test]
+    fn a_hidden_pages_commit_waits_for_no_canvas() {
+        let (mut s, _, notified) = setup_async_decode(false, None);
+        let images = crate::fake_gpu::FakeGpu::default().images;
+        let page = || layer(display_list(Color::rgb(0, 200, 0)));
+        let now = Instant::now();
+        let to_come = show_canvases_to_come(&mut s, &images, page(), 1);
+        s.proxy.send_begin_main_frame(args(0));
+        s.proxy.commit_at(commit(&mut s.host, Vec::new()), now);
+        assert!(s.proxy.pending_commit.is_some());
+        s.proxy.set_visible(false);
+        assert!(s.proxy.pending_commit.is_none());
+        drop(to_come);
+        let told = std::mem::take(&mut *notified.lock().unwrap());
+        for (kind, generation) in told {
+            s.proxy.on_image_decode_finished_at(kind, generation, now);
+        }
+
+        let _to_come = show_canvases_to_come(&mut s, &images, page(), 1);
+        s.proxy.send_begin_main_frame(args(0));
+        s.proxy.commit_at(commit(&mut s.host, Vec::new()), now);
+        assert!(s.proxy.pending_commit.is_none());
+        assert!(notified.lock().unwrap().is_empty());
+    }
+
+    /// Where a frame waits for all that is in it, drawing one waits for its canvases: no
+    /// frame names a picture before Viz was told of it.
+    #[test]
+    fn a_frame_is_sent_after_its_canvases() {
+        let (mut s, _, notified) = setup_async_decode(true, None);
+        let images = crate::fake_gpu::FakeGpu::default().images;
+        let page = layer(display_list(Color::rgb(0, 200, 0)));
+        let to_come = show_canvases_to_come(&mut s, &images, page, 1);
+        let committed = commit(&mut s.host, Vec::new());
+        let texture = committed.layers.iter().find_map(|layer| match layer {
+            Layer::Texture(layer) => layer.texture.clone(),
+            _ => None,
+        });
+        let Some(Texture::Image { image, .. }) = texture else {
+            panic!("{:?}", committed.layers);
+        };
+        let (viz, is_drawn) = (s.viz.clone(), Arc::new(AtomicBool::new(false)));
+        std::thread::scope(|scope| {
+            let is_drawn = is_drawn.clone();
+            scope.spawn(move || {
+                while image.waiting() == 0 && canvases_drawn(&viz).is_none() {
+                    std::thread::yield_now();
+                }
+                is_drawn.store(canvases_drawn(&viz).is_some(), Ordering::Relaxed);
+                drop(to_come);
+            });
+            s.proxy.set_needs_begin_main_frame(true);
+            s.proxy.begin_frame_at(args(1), Instant::now());
+            s.proxy.commit_at(committed, Instant::now());
+        });
+        assert!(!is_drawn.load(Ordering::Relaxed));
+        assert_eq!(canvases_drawn(&s.viz), Some(1));
+        assert!(notified.lock().unwrap().is_empty());
+    }
+
     #[test]
     fn pending_commit_fast_decode_draws_within_deadline_and_programmatic_scroll_scans_new_tiles() {
         let deadline = Duration::from_millis(8);
@@ -4977,9 +5167,12 @@ pub(crate) mod tests {
     #[test]
     fn an_image_on_the_gpu_is_decoded_for_no_page() {
         let sent = Gpu::new();
-        let mut gpu = GpuRaster::new(Some(sent.link()));
+        let mut gpu = GpuRaster::new(Some(sent.link()), None);
         let image_bytes = 1 << 20;
-        assert!(gpu.told(GpuRasterClientMsg::On { image_bytes }));
+        assert!(gpu.told(GpuRasterClientMsg::On {
+            image_bytes,
+            canvas_bytes: 0
+        }));
         let (seen, below) = (large_test_png(61), large_test_png(62));
         let (visible, ahead) = (DecodePriority::Visible, DecodePriority::Prepaint);
         for expected in [vec![visible, ahead], vec![]] {
@@ -5019,9 +5212,12 @@ pub(crate) mod tests {
     #[test]
     fn a_fast_scroll_waits_for_no_image_the_gpu_process_draws() {
         let sent = Gpu::new();
-        let mut gpu = GpuRaster::new(Some(sent.link()));
+        let mut gpu = GpuRaster::new(Some(sent.link()), None);
         let image_bytes = 1 << 20;
-        assert!(gpu.told(GpuRasterClientMsg::On { image_bytes }));
+        assert!(gpu.told(GpuRasterClientMsg::On {
+            image_bytes,
+            canvas_bytes: 0
+        }));
         let (image, let_go) = (large_test_png(63), large_test_png(64));
         for (image, left_out, is_kept) in [
             (&image, true, true),
@@ -5092,8 +5288,11 @@ pub(crate) mod tests {
             num_raster_threads: 3,
             ..LayerTreeSettings::default()
         });
-        s.proxy.gpu = GpuRaster::new(Some(sent.link()));
-        assert!(s.proxy.gpu.told(GpuRasterClientMsg::On { image_bytes: 0 }));
+        s.proxy.gpu = GpuRaster::new(Some(sent.link()), None);
+        assert!(s.proxy.gpu.told(GpuRasterClientMsg::On {
+            image_bytes: 0,
+            canvas_bytes: 0
+        }));
         s.proxy.set_needs_begin_main_frame(true);
         s.proxy.begin_frame(args(1));
         s.proxy.commit(commit(&mut s.host, Vec::new()));

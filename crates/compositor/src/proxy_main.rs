@@ -18,6 +18,7 @@ use protocol::viz::{CompositorFrameSinkClientMsg, FrameSinkId, VideoFramesShown}
 
 use crate::begin_frame_observers::{BeginFrameRegistrar, ObserverOp};
 use crate::gpu_raster::GpuRaster;
+use crate::gpu_raster::canvases::GpuCanvases;
 use crate::layer_tree_host_impl::{CommitState, TileMemory};
 use crate::proxy_impl::{DecodeKind, NotifyDecodeDone, ProxyImpl, ToMainThread};
 use crate::{
@@ -53,7 +54,8 @@ pub(crate) enum CompositorTask {
     /// Register, update, acknowledge, or remove an in-process `BeginFrame`
     /// observer bound to a local root.
     Observer(LocalFrameToken, ObserverOp),
-    /// An off-compositor image decode batch finished on `ImageDecodePool`.
+    /// An off-compositor image decode batch finished on `ImageDecodePool`, or a canvas's
+    /// picture was sent, that a commit waits for.
     ImageDecodeFinished {
         local_root: LocalFrameToken,
         kind: DecodeKind,
@@ -82,6 +84,7 @@ pub fn channel() -> (CompositorSender, CompositorReceiver) {
             tx,
             videos,
             gpu_raster: None,
+            canvases: None,
         },
     )
 }
@@ -229,6 +232,7 @@ pub struct CompositorReceiver {
     /// For the `ProxyMain`s too.
     videos: Arc<VideoRoutes>,
     gpu_raster: Option<GpuRasterLink>,
+    canvases: Option<Arc<GpuCanvases>>,
 }
 
 impl CompositorReceiver {
@@ -238,6 +242,16 @@ impl CompositorReceiver {
     pub fn draw_tiles_by(self, link: GpuRasterLink) -> Self {
         Self {
             gpu_raster: Some(link),
+            ..self
+        }
+    }
+
+    /// Tells `canvases`, which are drawn by the same GPU process, whenever it says
+    /// whether it draws, or has lost what it had drawn.
+    #[must_use]
+    pub fn draw_canvases_by(self, canvases: Arc<GpuCanvases>) -> Self {
+        Self {
+            canvases: Some(canvases),
             ..self
         }
     }
@@ -255,6 +269,7 @@ impl CompositorReceiver {
             tx,
             videos,
             gpu_raster,
+            canvases,
         } = self;
         (
             CompositorHandle {
@@ -267,7 +282,7 @@ impl CompositorReceiver {
             },
             CompositorRunner {
                 rx,
-                gpu: GpuRaster::new(gpu_raster),
+                gpu: GpuRaster::new(gpu_raster, canvases),
             },
         )
     }
